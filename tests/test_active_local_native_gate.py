@@ -142,6 +142,16 @@ def raw_cases(platform):
             loud[tag] = bool(ok.all())
             got["device"] = jax.jit(lambda A, B, BD, W, C: dvc.active_local_device(
                 A, B, BD, W, C if beta != 0 else None, alpha=alpha, beta=beta))(A, B, BD, W, C)
+            if name == "mixed" and beta != 0:
+                # A distributed panel accumulation can supply distinct input and output buffers.
+                separate = jax.ffi.ffi_call(dvc._TARGET, jax.ShapeDtypeStruct(C.shape, C.dtype),
+                                            vmap_method="sequential")
+                got["device_separate"] = separate(
+                    A, B, W, BD, C, nq=nq, m=m, k=k, n=n, weighted=1, conj_b=0,
+                    alpha_re=float(alpha.real), alpha_im=float(alpha.imag),
+                    beta_re=float(beta.real), beta_im=float(beta.imag),
+                    cubin_dir=dvc._cache_dir()).block_until_ready()
+                np.testing.assert_array_equal(np.asarray(C), c)
             # conj_b: the kernel reads conj(Bc) on load; on Bc = conj(b) it must reproduce the
             # plain call bit for bit (the same products in the same order).
             Bc = put(np.conj(b))

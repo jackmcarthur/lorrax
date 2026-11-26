@@ -11,7 +11,8 @@
 // active width and no inactive column of A, row of B or entry of w is ever loaded (NaN or
 // garbage there never enters arithmetic: the masked route's contract without its operand
 // copies).  W == nullptr: unweighted.  Invalid bounds (any pair outside 0 <= lo <= hi <= K)
-// give an all-NaN C (the guarded arm's contract).  read_c == 0: C is written, never read
+// give an all-NaN C (the guarded arm's contract).  C and C_in may share storage. Each thread
+// reads and writes only its own output elements. read_c == 0 skips the C_in read
 // (beta 0, or the no-C binding: every row is written, empty intervals as zeros).
 //
 // Tiling: a TM x TN tile of C per block of LRX_NT = 256 threads (16 x 16, 4 x 4 outputs each:
@@ -68,7 +69,7 @@ __device__ __forceinline__ lrx_z lrx_nan(lrx_z) { lrx_z z; z.re = lrx_qnan(); z.
 template <typename T, bool CJ>
 __device__ __forceinline__ void lrx_active_gemm(
     const T* __restrict__ A, const T* __restrict__ B, const T* __restrict__ W,
-    const int* __restrict__ bounds, int bstride, int nb, T* C, int m, int k, int n,
+    const int* __restrict__ bounds, int bstride, int nb, const T* C_in, T* C, int m, int k, int n,
     double alpha_re, double alpha_im, double beta_re, double beta_im, int read_c) {
     __shared__ T As[LRX_TK][LRX_TM + 1];
     __shared__ T Bs[LRX_TK][LRX_TN + 1];
@@ -134,7 +135,9 @@ __device__ __forceinline__ void lrx_active_gemm(
 
     const T alpha = lrx_scalar(alpha_re, alpha_im, T());
     const T beta = lrx_scalar(beta_re, beta_im, T());
-    T* Cq = C + q * (long long)m * n;
+    const long long offset = q * (long long)m * n;
+    const T* Cinq = C_in + offset;
+    T* Cq = C + offset;
 #pragma unroll
     for (int r = 0; r < 4; ++r) {
         const int i = row0 + ty + 16 * r;
@@ -149,7 +152,7 @@ __device__ __forceinline__ void lrx_active_gemm(
                 v = lrx_nan(T());
             } else {
                 v = lrx_mul(alpha, acc[r][c]);
-                if (read_c) v = lrx_add(v, lrx_mul(beta, Cq[o]));
+                if (read_c) v = lrx_add(v, lrx_mul(beta, Cinq[o]));
             }
             Cq[o] = v;
         }
@@ -222,7 +225,7 @@ __device__ __forceinline__ lrx_z lrx_acc(double re, double im, lrx_z) { lrx_z z;
 template <typename T, int WT, bool CJ>
 __device__ __forceinline__ void lrx_active_gemm_mfma(
     const T* __restrict__ A, const T* __restrict__ B, const T* __restrict__ W,
-    const int* __restrict__ bounds, int bstride, int nb, T* C, int m, int k, int n,
+    const int* __restrict__ bounds, int bstride, int nb, const T* C_in, T* C, int m, int k, int n,
     double alpha_re, double alpha_im, double beta_re, double beta_im, int read_c) {
     constexpr int NT = WT / 16, KP = NT == 1 ? 2 : 1, BM = 2 * WT, BN = 2 * WT;
     __shared__ T As[LRX_TK][BM + 1];
@@ -309,7 +312,9 @@ __device__ __forceinline__ void lrx_active_gemm_mfma(
     }
     const T alpha = lrx_scalar(alpha_re, alpha_im, T());
     const T beta = lrx_scalar(beta_re, beta_im, T());
-    T* Cq = C + q * (long long)m * n;
+    const long long offset = q * (long long)m * n;
+    const T* Cinq = C_in + offset;
+    T* Cq = C + offset;
 #pragma unroll
     for (int rt = 0; rt < NT; ++rt)
 #pragma unroll
@@ -328,7 +333,7 @@ __device__ __forceinline__ void lrx_active_gemm_mfma(
                     v = lrx_nan(T());
                 } else {
                     v = lrx_mul(alpha, lrx_acc(re, im, T()));
-                    if (read_c) v = lrx_add(v, lrx_mul(beta, Cq[o]));
+                    if (read_c) v = lrx_add(v, lrx_mul(beta, Cinq[o]));
                 }
                 Cq[o] = v;
             }
@@ -396,7 +401,7 @@ __device__ __forceinline__ lrx_z lrx_dacc(double re, double im, lrx_z) { lrx_z z
 template <typename T, int BM, int BN, bool CJ>
 __device__ __forceinline__ void lrx_active_gemm_dmma(
     const T* __restrict__ A, const T* __restrict__ B, const T* __restrict__ W,
-    const int* __restrict__ bounds, int bstride, int nb, T* C, int m, int k, int n,
+    const int* __restrict__ bounds, int bstride, int nb, const T* C_in, T* C, int m, int k, int n,
     double alpha_re, double alpha_im, double beta_re, double beta_im, int read_c) {
     constexpr int WM = BM / 2, WN = BN / 4, RT = WM / 8, CT = WN / 8;
     static_assert(RT * 8 * 2 == BM && CT * 8 * 4 == BN, "block tile / warp grid");
@@ -475,7 +480,9 @@ __device__ __forceinline__ void lrx_active_gemm_dmma(
     }
     const T alpha = lrx_scalar(alpha_re, alpha_im, T());
     const T beta = lrx_scalar(beta_re, beta_im, T());
-    T* Cq = C + q * (long long)m * n;
+    const long long offset = q * (long long)m * n;
+    const T* Cinq = C_in + offset;
+    T* Cq = C + offset;
 #pragma unroll
     for (int rt = 0; rt < RT; ++rt)
 #pragma unroll
@@ -492,7 +499,7 @@ __device__ __forceinline__ void lrx_active_gemm_dmma(
                     v = lrx_nan(T());
                 } else {
                     v = lrx_mul(alpha, lrx_dacc(cr[rt][ct][h], ci[rt][ct][h], T()));
-                    if (read_c) v = lrx_add(v, lrx_mul(beta, Cq[o]));
+                    if (read_c) v = lrx_add(v, lrx_mul(beta, Cinq[o]));
                 }
                 Cq[o] = v;
             }
@@ -508,11 +515,11 @@ __device__ __forceinline__ void lrx_active_gemm_dmma(
 
 #define LRX_ACTIVE_GEMM_ENTRY(name, T, BODY)                                                  \
     extern "C" __global__ void __launch_bounds__(LRX_NT) name(                                \
-        const T* A, const T* B, const T* W, const int* bounds, int bstride, int nb, T* C,     \
-        int m, int k, int n, double alpha_re, double alpha_im, double beta_re,                \
-        double beta_im, int read_c) {                                                         \
-        BODY(A, B, W, bounds, bstride, nb, C, m, k, n, alpha_re, alpha_im, beta_re, beta_im,  \
-             read_c);                                                                         \
+        const T* A, const T* B, const T* W, const int* bounds, int bstride, int nb,           \
+        const T* C_in, T* C, int m, int k, int n, double alpha_re, double alpha_im,           \
+        double beta_re, double beta_im, int read_c) {                                         \
+        BODY(A, B, W, bounds, bstride, nb, C_in, C, m, k, n, alpha_re, alpha_im, beta_re,     \
+             beta_im, read_c);                                                                \
     }
 
 // 64 x 64 block tile (both paths).
