@@ -1,6 +1,6 @@
 // active_gemm_device_ffi.cc -- the active-range local GEMM with DEVICE-side bounds.
 //
-//   lorrax_active_gemm_device      C = alpha A[:, :, lo:hi] diag(w) B[:, lo:hi] + beta C  (C aliased)
+//   lorrax_active_gemm_device      C = alpha A[:, :, lo:hi] diag(w) B[:, lo:hi] + beta C_in
 //   lorrax_active_gemm_device_out  the same with no C operand (beta 0; every row written)
 //
 // The same operation, operands and layouts as cublas/local_active_gemm_ffi.cc (the
@@ -160,8 +160,11 @@ static ffi::Error Launch(lrx::gpu::Stream stream, ffi::AnyBuffer a, ffi::AnyBuff
     if (ad.size() != 3 || bd.size() != 3 || od.size() != 3 || ad[0] != nq || ad[1] != m ||
         ad[2] != k || bd[0] != nq || bd[1] != k || bd[2] != n || od[0] != nq || od[1] != m || od[2] != n)
         return bad("want A (nq,m,K), B (nq,K,n), C (nq,m,n)");
-    if (c_in && c_in->untyped_data() != c_out->untyped_data())
-        return bad("want the declared C input/output alias");
+    if (c_in) {
+        const auto cd = c_in->dimensions();
+        if (cd.size() != 3 || cd[0] != nq || cd[1] != m || cd[2] != n)
+            return bad("want the C input to match the result shape (nq,m,n)");
+    }
     if (!c_in && (beta_re != 0.0 || beta_im != 0.0))
         return bad("the no-C binding requires beta = 0");
     if (dt == ffi::DataType::F64 && (alpha_im != 0.0 || beta_im != 0.0))
@@ -192,10 +195,11 @@ static ffi::Error Launch(lrx::gpu::Stream stream, ffi::AnyBuffer a, ffi::AnyBuff
     const void* W = weighted ? w.untyped_data() : nullptr;
     const int* BD = bounds.typed_data();
     void* C = c_out->untyped_data();
+    const void* C_in = c_in ? c_in->untyped_data() : C;
     int bstride = bnd[0] == 1 ? 0 : 2, nb = static_cast<int>(bnd[0]);
     int mi = static_cast<int>(m), ki = static_cast<int>(k), ni = static_cast<int>(n);
     int read_c = (c_in && (beta_re != 0.0 || beta_im != 0.0)) ? 1 : 0;
-    void* args[] = {&A, &B, &W, &BD, &bstride, &nb, &C, &mi, &ki, &ni,
+    void* args[] = {&A, &B, &W, &BD, &bstride, &nb, &C_in, &C, &mi, &ki, &ni,
                     &alpha_re, &alpha_im, &beta_re, &beta_im, &read_c};
     const unsigned gx = static_cast<unsigned>((n + bt - 1) / bt);
     const unsigned gy = static_cast<unsigned>((m + bt - 1) / bt);
@@ -237,7 +241,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Arg<xla::ffi::AnyBuffer>()                    // B (nq, K, n)
         .Arg<xla::ffi::AnyBuffer>()                    // w (nq, K), or any 1-element buffer
         .Arg<xla::ffi::BufferR2<xla::ffi::S32>>()      // bounds (1|nq, 2), read on the device
-        .Arg<xla::ffi::AnyBuffer>()                    // C (aliased to the result)
+        .Arg<xla::ffi::AnyBuffer>()                    // C input (may share storage with the result)
         .Ret<xla::ffi::AnyBuffer>()
         .Attr<int64_t>("nq")
         .Attr<int64_t>("m")
