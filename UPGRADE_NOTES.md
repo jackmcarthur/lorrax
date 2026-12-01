@@ -5,6 +5,78 @@ results move, and what a user must change in decks, environment or files.
 The binding rulings behind breaking changes are in
 `docs/architecture/decisions.md`; older history is in git.
 
+## 2026-12-01 — BSE: Davidson by default for the full BSE; three non-production routes retired; silent fallbacks stop the run
+
+A pass over the BSE drivers for what a user can report and explain. One default changes, three
+routes that were diagnostics or duplicates are gone, and the places where a run quietly did
+something other than its input file said now stop with a message. No exciton energy moves.
+
+**The default that changes**
+
+- `full_bse = true` runs the structure-preserving Davidson (`full_bse_solver = davidson`) in
+  `bse.bse_jax` and `bse.exciton_bands`: no 4096-transition limit, roots to the residual stop
+  `davidson_tol_mev` (0.01 meV), and `solver_max_iter` and the `davidson_*` keys are read.
+  `full_bse_solver = dense` stays as the reference solve.
+
+**Retired; each stops the run by name**
+
+- **The KPM density of states** (`kpm_dos` and every `kpm_*` key; `src/bse/bse_kpm.py`). A stochastic
+  trace with no test on a BSE operator. The spectrum comes from `haydock`, the energies from the
+  eigensolve. `GATE bse_retired_key`.
+- **The standalone command `python -m bse.absorption_haydock`.** The Haydock spectrum is computed
+  inside `bse.bse_jax` with `haydock = true` (after the eigensolve, Tamm–Dancoff). The standalone
+  command placed its independent-particle column at DFT transition energies where the in-driver
+  one uses the quasiparticle energies, and it never read the `band_degeneracy` keys.
+  `GATE bse_retired_entry`.
+- **Diagnostic and duplicate flags of `bse.exciton_bands`:** `--vq-mode both` with `--refit-points`,
+  `--rerun-check`, `--skip-rerun-check`, `--extra-q`, and the command-line duplicates
+  `--head-minibz-average` and `--w-head-densify` of input keys. The driver no longer reads
+  `sigma_freq_debug_output`. `--vq-mode` keeps `interp`, `refit` and `ongrid`.
+
+**Stops where it used to go on**
+
+- **Band counts.** `number_val_bands_fine` or `number_cond_bands_fine` above what the ISDF tensor
+  file holds were cut without a word; now `GATE bse_band_count`.
+- **The $\bq \to 0$ head.** An ISDF tensor file that lacks a piece of the head the load needs (the
+  $\bG = 0$ vector, the cell volume or a head value) used to run on without the head, with a
+  warning at most; now `GATE bse_q0_head`, which names the missing piece. A GW run made with
+  `head_correction = off` still runs, and `bse.out` says once that it has no $\bq = 0$ head.
+- **`key value` lines.** `wfn_file`, `vhead` and `whead_0freq` written in BerkeleyGW's `key value`
+  form (or `key: value`) were honoured by GW and ignored by the BSE, which then took `WFN.h5` and
+  the stored head. The BSE now reads them as GW does; an empty head override stops the run
+  (`GATE bse_head_override`).
+- **`bse.exciton_bands`.** The on-grid check of the interpolated conduction energies stopped through
+  an `assert`, which `python -O` removes; it is a refusal now (`GATE exb_htransform_on_grid`, same
+  thresholds). `degeneracy_check_override` together with an explicit `band_degeneracy` stops the
+  run, as in `bse.bse_jax`.
+- **The kernel export** `bse.bsemat_cli` refuses retired BSE keys, as the solvers do.
+
+**Files**
+
+- **Haydock text files.** Column 4 is headed `eps2(omega) without electron-hole interaction` (it
+  said `JDOS(omega)`; the numbers are unchanged, and the HDF5 dataset is still `jdos`). With
+  `--out-prefix P` every Haydock file is named `P_haydock…`; the text files used to keep the
+  fixed names `absorption_haydock_*_eh.dat`, so a second run overwrote them. Without the flag the
+  names are as before.
+- **`<prefix>.dat` of `bse.exciton_bands`.** The `mode` column names the route that produced each
+  row (`interp`, `refit`, `ongrid`, or `gamma` at a reciprocal-lattice point). It read `interp` on
+  every row.
+- **`bse.out`** says, for each spectrum file, the broadening profile and width, and for
+  `absorption_eh.dat` the number of states it sums and the energy below which it is complete; it
+  lists `eigenvalues*_noeh.dat`.
+
+**What a user must change.** Remove the retired keys and flags (the message names the
+replacement). Replace `python -m bse.absorption_haydock -i gw.in` by `haydock = true` in the input
+file of `bse.bse_jax`. Ask for band counts the GW run kept. A script that reads column 4 of a
+Haydock file by its header text, or the Haydock files of a run with `--out-prefix`, needs the new
+names.
+
+**Results that move.** None of the energies or spectra. With `full_bse = true` and no
+`full_bse_solver`, the roots now come from the Davidson and agree with the dense solve within
+`davidson_tol_mev`. On Si with spin–orbit coupling (the `examples/Si_soc` inputs, 6 × 6 × 6, 8 × 8
+bands, four GPU ranks) the ten lowest Tamm–Dancoff excitons start at 3.0678 eV and the full-BSE
+ones at 3.0671 eV.
+
 ## 2026-11-27 — BSE: superseded eigensolver routes retired; two modules renamed
 
 The BSE has two iterative eigensolvers left, both Davidsons: the Tamm–Dancoff one

@@ -165,7 +165,10 @@ values come from the rebuilt head, else the bundle's `vhead`/`whead`; deck keys
 `vhead` and `whead_0freq` override both (`bse_head._resolve_head_params`), read as the GW side reads
 them (`key = value`, `key: value` and BerkeleyGW's `key value`; an empty value refuses with
 `GATE bse_head_override`). A
-rebuild on a bundle without `G0_mu_nu` refuses.
+rebuild on a bundle without `G0_mu_nu` refuses, and so does a load whose head cannot be built: no
+`G0_mu_nu`, no cell volume, or no head value beside a stored $W(0)$ (`GATE bse_q0_head`). A GW run
+made with `head_correction = off` stores exact zeros; it loads, and the report says once that the
+run has no $q = 0$ head.
 
 ## Hamiltonian
 
@@ -1184,6 +1187,7 @@ a frozen-kernel approximation, not that self-consistent ladder map.
 | `GATE bse_retired_entry` | `absorption_haydock` (as `__main__`) | `python -m bse.absorption_haydock`; the message names `haydock = true` in the input file of `bse.bse_jax` |
 | `GATE bse_band_count` | `bse_loading.require_band_counts` | `number_val_bands_fine` or `number_cond_bands_fine` (`number_val_bands`, `number_cond_bands` for the kernel export) above the valence or conduction bands the ISDF tensor file holds; the message gives the most it holds on each side |
 | `GATE bse_head_override` | `bse_head` | `vhead` or `whead_0freq` in the input file with an empty or non-numeric value |
+| `GATE bse_q0_head` | `bse_loading.load_bse_data_from_restart_sharded` | the ISDF tensor file lacks a piece of the $q = 0$ head the load needs: the head vector `G0_mu_nu`, the cell volume, or a head value; the message names the piece |
 | `GATE exb_htransform_on_grid` | `bse.exciton_bands` (the on-grid check of the htransform conduction cache) | the largest on-grid conduction-energy error $\max\lvert\Delta\varepsilon_c\rvert$ at or above 0.05 Ry, or a smallest overlap singular value at or below 0.5, against the stored grid; the message gives both numbers |
 vert \ge 0.05$ Ry or minimum overlap singular value $\le 0.5$ against the stored grid; the message gives both numbers |
 
