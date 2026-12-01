@@ -440,7 +440,9 @@ def _preview_lanczos(
                               f"eigenvectors.h5, {int(n_write)} states"
                               + (" with <0|r|S>" if dipoles is not None else "")),
                 roots_file=_files_text(roots_files), trim=trim,
-                extra_rows=(() if stopped is None else (("eigensolve", stopped),))
+                extra_rows=(() if not data.get("q0_head_text") else
+                            (("q = 0 head", str(data["q0_head_text"])),))
+                + (() if stopped is None else (("eigensolve", stopped),))
                 + tuple(stability_rows) + tuple(spectra))
         # One row per spectrum file: its line shape (one energy_resolution
         # feeds a Gaussian or Lorentzian here and a Lorentzian in Haydock) and,

@@ -72,6 +72,64 @@ def require_band_counts(n_val, n_cond, n_occ: int, nb_total: int) -> tuple[int, 
     return n_val, n_cond
 
 
+def require_q0_head(restart_file, input_file, *, head_vector: bool, cell_volume,
+                    vhead, whead, w_series: str = "w_rpa") -> None:
+    """GATE bse_q0_head: every piece of the q = 0 head the run takes must resolve.
+
+    ``vhead`` / ``whead`` are the resolved scalars, ``None`` when missing and
+    ``False`` when this load does not take that channel (no exchange head
+    asked for; no screened direct term).  A file written by the current GW
+    code always holds ``G0_mu_nu`` and, beside a stored W0, ``vhead`` and
+    ``whead``; a GW run with ``head_correction = off`` writes them as zeros,
+    which is a head-less run and passes (:func:`q0_head_absent_text`).  So a
+    missing piece is an old, partial or hand-made file, or an unreadable WFN,
+    and the head the GW run used cannot be reproduced here.
+    """
+    missing, fixes = [], []
+    if not head_vector:
+        missing.append("the ISDF G = 0 vector G0_mu_nu")
+        fixes.append("rewrite the ISDF tensor file with the current GW code (it always "
+                     "writes G0_mu_nu)")
+    else:
+        if cell_volume is None:
+            missing.append("the cell volume (wfn_file = "
+                           f"{_parse_wfn_path(input_file) if input_file else '?'} "
+                           "could not be read)")
+            fixes.append("point wfn_file at the GW run's readable WFN.h5")
+        absent = [name for name, value in (("vhead", vhead), (
+            "whead" if w_series == "w_rpa" else "whead_ladder", whead)) if value is None]
+        if absent:
+            missing.append(" and ".join(absent) + " (no input-file override, none in "
+                           "the ISDF tensor file)")
+            fixes.append("rerun GW with write_restart_tensors = true so the head is "
+                         "written beside W0, or give vhead / whead_0freq in the input "
+                         "file (the GW run's values, from its report)")
+    if missing:
+        raise ValueError(
+            f"GATE bse_q0_head: got {restart_file} without {'; '.join(missing)}; want "
+            f"the q = 0 head the GW run used.  why: the head is the whole q -> 0 part of "
+            f"the exchange (vhead) and of the screened direct term (whead / (Omega N_k)); "
+            f"without it the binding energies are not those of the GW run's interaction.  "
+            f"fix: {'; '.join(fixes)}.")
+
+
+def q0_head_absent_text(vhead, whead, head_src: str):
+    """The report text of a run with no q = 0 head, or ``None`` when it has one.
+
+    No head: every channel taken is exactly zero, which is what a GW run with
+    ``head_correction = off`` writes (``gw.head_correction.HeadResolver.at``).
+    """
+    used = [complex(vhead)] if vhead is not None else []
+    if whead is not None:
+        used.append(complex(np.asarray(whead).reshape(-1)[0]))
+    if not used or any(value != 0 for value in used):
+        return None
+    if "deck" in str(head_src):
+        return "no q = 0 head: the input file sets vhead / whead_0freq to zero"
+    return ("no q = 0 head: the GW run was made without it (head_correction = off; "
+            "the ISDF tensor file holds a zero head)")
+
+
 def no_w_operand(mesh_xy: Mesh) -> jax.Array:
     """The W slot of a kernel without the screened direct term: a (p_x, p_y, 1, 1, 1)
     zero tile at ``P('x','y',None,None,None)``.  No matvec reads it (``kernel='rpa'``
@@ -437,56 +495,47 @@ def load_bse_data_from_restart_sharded(
     if inject_w_head is True and (not need_W or not w0_ready or g0_X is None):
         raise ValueError("GATE bse_screened_head: an explicitly requested screened head "
                          "requires screened W0 and its G=0 vector")
-    if g0_X is not None and (inject_head or apply_w_head):
-        vhead, whead, cell_volume, head_src = _resolve_head_params(
-            input_file, vhead_restart, whead_restart, cell_volume)
+    q0_head_text = None
+    if inject_head or apply_w_head:
+        vhead = whead = None
+        head_src = "none"
+        if g0_X is not None:
+            vhead, whead, cell_volume, head_src = _resolve_head_params(
+                input_file, vhead_restart, whead_restart, cell_volume)
         vhead = vhead if inject_head else None
         whead = whead if apply_w_head else None
         if inject_w_head is True and (whead is None or cell_volume is None):
             raise ValueError("GATE bse_screened_head: an explicitly requested screened head "
                              "requires whead and cell_volume (Bohr^3)")
-
-        if cell_volume is not None and (vhead is not None or whead is not None):
-            # whead goes on a SCREENED W or nowhere — same gate, same helper,
-            # as the single-device loader.
-            V_q0, W_q, q0_head_ry, head_str = _inject_q0_head(
-                V_q0, W_q, g0_X, g0_Y, vhead, whead, cell_volume,
-                w0_ready=w0_ready, nk=nkx * nky * nkz, q0_head=q0_head,
-                defer_whead=defer_whead)
+        # whead belongs to W: needed when the direct term runs on a screened W.
+        need_whead = apply_w_head and need_W and w0_ready
+        require_q0_head(
+            restart_file, input_file, head_vector=g0_X is not None,
+            cell_volume=cell_volume, vhead=vhead if inject_head else False,
+            whead=whead if need_whead else False, w_series=w_series)
+        # whead goes on a SCREENED W or nowhere — same gate, same helper,
+        # as the single-device loader.
+        V_q0, W_q, q0_head_ry, head_str = _inject_q0_head(
+            V_q0, W_q, g0_X, g0_Y, vhead, whead, cell_volume,
+            w0_ready=w0_ready, nk=nkx * nky * nkz, q0_head=q0_head,
+            defer_whead=defer_whead)
+        q0_head_text = q0_head_absent_text(
+            vhead, whead if need_whead else None, head_src)
+        if q0_head_text is None:
+            q0_head_text = f"{head_str} [source: {head_src}]"
             log.info(f"BSE-sharded: q=0 head injected (rank-1, dual-sharded G0, "
-                     f"V_cell={cell_volume:.2f}): {head_str} "
-                     f"[source: {head_src}]")
-            if defer_whead and w0_ready and whead is not None:
-                refuse_zero_head_densify(complex(whead[0]).real, fine_grid)
-                head_channel = {
-                    "whead": float(complex(whead[0]).real),
-                    "cell_volume": float(cell_volume),
-                    "gamma_cell": w_head_gamma_cell,
-                    "static_sample": built_head,
-                    "q0_head": q0_head,
-                }
+                     f"V_cell={cell_volume:.2f}): {q0_head_text}")
         else:
-            # G0_mu_nu is present and inject_head is True, but the head cannot
-            # be built.  The loader has no wfn/meta/sym/S_cart with which to
-            # recompute <v>_mBZ, so the only honest move is to warn loudly and
-            # name the fix; silence here leaves a head-LESS q=0 tile no trace.
-            import warnings
-            reasons = []
-            if cell_volume is None:
-                reasons.append("cell_volume unknown (WFN not passed)")
-            if vhead is None and whead is None:
-                reasons.append("vhead/whead both unresolved "
-                               "(no cohsex.in override, no restart scalars)")
-            msg = (
-                "BSE q=0 head NOT injected though G0_mu_nu is present and "
-                f"inject_head=True: {', '.join(reasons)}.  The q=0 exchange "
-                "tile is HEAD-LESS (missing the rank-1 (vhead/V_cell)·conj(g0)g0 "
-                "term) — exciton binding energies will be under-bound at the "
-                "zone centre.  FIX: add ``vhead``/``whead_0freq`` to cohsex.in, "
-                "or write ``vhead``/``whead`` datasets into the restart.  "
-                "(Recompute-from-WFN is not available at the loader.)")
-            warnings.warn(msg, RuntimeWarning, stacklevel=2)
-            log.debug(f"BSE-sharded: [WARN] {msg}")   # warnings.warn above carries the warning
+            log.info(f"BSE-sharded: {q0_head_text}")
+        if defer_whead and w0_ready and whead is not None:
+            refuse_zero_head_densify(complex(whead[0]).real, fine_grid)
+            head_channel = {
+                "whead": float(complex(whead[0]).real),
+                "cell_volume": float(cell_volume),
+                "gamma_cell": w_head_gamma_cell,
+                "static_sample": built_head,
+                "q0_head": q0_head,
+            }
 
     # Exchange pair amplitude M(k,c,v,μ) = Σ_s conj(ψ_c) ψ_v, hoisted so the
     # per-iteration matvec receives it instead of rebuilding it from ψ.  ONE
@@ -521,6 +570,9 @@ def load_bse_data_from_restart_sharded(
         "n_cond_pad": n_cond_pad,
         "fermi_energy": fermi_energy,
         "qp_rotation": qp_rotation,
+        # The q = 0 head this load took, as one report line (None: no head
+        # asked for, inject_head = inject_w_head = False).
+        "q0_head_text": q0_head_text,
         # Where W's screened q=0 head lives (bse_head module docstring):
         # "rank1" on the W tile (default), or "diagonal" as q0_head_ry (Ry),
         # which operators read through bse_head.head_shifted_eps_c.  The

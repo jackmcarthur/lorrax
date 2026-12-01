@@ -159,15 +159,6 @@ def _legacy_message(text: str) -> tuple[Message, bool]:
             needs="agreement within 5%; the head keeps the injected scale",
             fix="check vhead/whead_0freq overrides, head_minibz_average and "
                 "wcoul0_source against the GW run"), False
-    match = re.match(r"BSE q=0 head NOT injected though G0_mu_nu is present and "
-                     r"inject_head=True: (.*?)\. The q=0 ", body)
-    if match:
-        return Message(
-            "WARNING", "bse_head_not_injected",
-            "the q=0 exchange tile has no head: binding energies are under-bound",
-            found=("head inputs", match.group(1)),
-            fix="add vhead/whead_0freq to cohsex.in, or write vhead/whead "
-                "into the restart"), False
     gate = re.search(r"GATE (\w+):?\s*", body)
     if gate:
         rest = (body[:gate.start()] + body[gate.end():]).strip(" ;:()")
