@@ -30,7 +30,8 @@ $N_\mu$ (`assert_restart_window_matches`), and the parent rows.
 **Band window.** The occupied-band count $n_{occ}$ is `highest_occupied_band` (Lanczos
 route), else the deck WFN's `ifmax` (`WfnLoader.nelec`,
 `bse_window.resolve_n_occ`). The window is
-$[n_{occ} - n_v,\; n_{occ} + n_c)$, clamped to the stored bands. An edge inside
+$[n_{occ} - n_v,\; n_{occ} + n_c)$; a window that reaches beyond the stored bands
+refuses (`GATE bse_band_count`). An edge inside
 a multiplet follows `band_degeneracy` (`common.band_degeneracy`). Every band
 of the window must lie in both legs of the ζ fit, because the direct term reads
 $v\times v'$ and $c\times c'$ pair densities
@@ -161,7 +162,9 @@ exciton spectrum has been validated.
 $(v_{head}/\Omega)\,g_0^*g_0$ to the q = 0 exchange tile, and $w_{head}$ to the
 q = 0 W tile only when W is screened (`bse_head._inject_q0_head`). The
 values come from the rebuilt head, else the bundle's `vhead`/`whead`; deck keys
-`vhead` and `whead_0freq` override both (`bse_head._resolve_head_params`). A
+`vhead` and `whead_0freq` override both (`bse_head._resolve_head_params`), read as the GW side reads
+them (`key = value`, `key: value` and BerkeleyGW's `key value`; an empty value refuses with
+`GATE bse_head_override`). A
 rebuild on a bundle without `G0_mu_nu` refuses.
 
 ## Hamiltonian
@@ -460,7 +463,7 @@ per rank. The fused kernel runs at 2.27× the flop floor.
 | Davidson (default) | `full_bse = false` (no route flag; `the eigensolve` is an alias) | `solvers.davidson.davidson` with `lock_converged`, the exact diagonal preconditioner and start subspace from `bse.bse_davidson_helpers` | lowest `number_eigenvalues` roots, stopped when every residual is below `davidson_tol_mev` (0.01 meV) |
 | full BSE, dense (reference) | `full_bse = true full_bse_solver = dense` (also `bse.exciton_bands`' input key) | `bse.bse_nontda`, dense build | structure-preserving non-TDA solve of the assembled $A$ and $B$, N ≤ 4096; at a finite pair momentum, of the four assembled blocks of $\mathcal K$ |
 | full BSE, Davidson (default) | `full_bse = true` (`full_bse_solver = davidson`, the default; also `bse.exciton_bands`' input key) | `solvers.bse_sp_davidson` through `bse.bse_nontda`, with the exact diagonal ($[D; -D]$, or $[D; -D']$ at finite $Q$) and the start subspace of `bse.bse_davidson_helpers` | lowest `number_eigenvalues` roots with their $(X, Y)$, no assembly and no size limit, stopped when every residual is below `davidson_tol_mev` (0.01 meV); reports $\lambda_{\min}(\mathcal K)$; at finite $Q$ the unpaired form |
-| absorption | `python -m bse.absorption_haydock`, or `haydock = true` with `number_iterations` after the eigensolve | `bse.absorption_haydock` | ε₂(ω) by continued fraction on the TDA BSE (D + V − W), no eigenvectors |
+| absorption | `haydock = true` with `number_iterations`, after the eigensolve | `bse.absorption_haydock` (library code `bse.bse_jax` calls) | ε₂(ω) by continued fraction on the TDA BSE (D + V − W), no eigenvectors |
 
 Both full routes serve a finite pair momentum through `bse.exciton_bands`
 ([the form](#the-full-bse-at-a-finite-pair-momentum); the driver's keys are under *Exciton bands with
@@ -474,7 +477,8 @@ default. Under `dense` so do `davidson_tol_mev` and `solver_max_iter`; the refus
 `full_bse_solver` or the key to drop. The keys of the retired Lanczos routes (`block_size`,
 `lanczos_rtol`, `lanczos_check_every`, `lanczos_n_reorth`, `trlan_m_max`, `trlan_n_keep`) and the
 values `solver = block_lanczos` and `solver = trlan` refuse on every route
-(`GATE bse_retired_key`, retired 2026-11-27). The dense solve reduces
+(`GATE bse_retired_key`, retired 2026-11-27), and so do `kpm_dos` and every `kpm_*` key
+(retired 2026-12-01; the spectrum comes from `haydock`, the energies from the eigensolve). The dense solve reduces
 $\mathcal K z = \Omega\,\Sigma z$, $\mathcal K = \begin{pmatrix} A & B \\ B^* & A^* \end{pmatrix}$,
 $\Sigma = \mathrm{diag}(1, -1)$, by a Cholesky factor $\mathcal K = LL^\dagger$ and the Hermitian
 $L^{-1}\Sigma L^{-\dagger}$ (Shao et al., Linear Algebra Appl. 488 (2016) 148, Algorithm 1). It
@@ -756,14 +760,12 @@ order in $\theta$; the pure DFT velocity $U^\dagger v^\mathrm{DFT}U/\Delta E'$ w
 also drop $[\Delta H, \mathcal W]$, which for a diagonal $\Delta H$ is the term
 that keeps $r^{QP} = r^\mathrm{DFT}$. The dipole must carry $-i[r, V_\mathrm{NL}]$.
 
-`absorption_haydock` always uses the TDA BSE kernel, D + V − W, and needs at
-least two devices. It seeds one Lanczos recursion per polarization; the seeds
-(`--pol`, default `xyz`; each costs one matvec per step, and `x` alone is the
-spectrum of a cubic crystal) are one trial block of the stack matvec. The
-recursion (`haydock_coefficients`) reuses a payload's `W_R` when the eigensolve
-kept it, which is how `bse_jax haydock = true` runs it in the same process;
-the standalone route transforms `W_q` once with it donated, as the eigensolve
-does. It does not reorthogonalize and
+The Haydock recursion (`bse.absorption_haydock`, run by `bse.bse_jax` with
+`haydock = true`) always uses the TDA BSE kernel, D + V − W. It seeds one
+Lanczos recursion per polarization; the seeds (the `polarization` key, default
+the three axes `b1`, `b2`, `b3`; each costs one matvec per step) are one trial
+block of the stack matvec. The recursion (`haydock_coefficients`) reuses the
+payload's `W_R` that the eigensolve kept, in the same process. It does not reorthogonalize and
 runs 200 steps by default. Claim 2848 measured the solver on CrI3 8×8×1 SOC
 (with bare V as W) against a 500-state sum over states plus a
 deflated CGS2 tail: at 200 steps both the plain and the CGS2 recursion agree
@@ -807,7 +809,9 @@ same field ([TD-aGW end to end](../how-to/td-agw-workflow.md#circular-drives)).
 
 ## Outputs
 
-- `bse.out`: the run report of the `the eigensolve` route (`--report-file`).
+- `bse.out`: the run report of the `the eigensolve` route (`--report-file`). For each spectrum file it
+  says the broadening profile and width; for `absorption_eh.dat` it also says the number of states the
+  file sums and the energy below which it is complete; it lists `eigenvalues*_noeh.dat`.
 - `eigenvectors.h5` (`write_eigenvectors`), rank 0, BerkeleyGW layout
   (`src/bse/eigenvectors.h5.spec`) through `bse_window.write_eigenvectors_stream`:
   `exciton_data/eigenvalues` in eV; `exciton_data/eigenvectors`
@@ -827,9 +831,11 @@ same field ([TD-aGW end to end](../how-to/td-agw-workflow.md#circular-drives)).
   Under `qp_rotations_file` the amplitudes are on QP states and `exciton_header`
   carries `transition_basis = qp_rotations` and `qp_rotations_file`; `nv`/`nc`
   then do not index `dipole.h5`.
-- `absorption_haydock.h5` (ε₂, ε₁, JDOS, α, β, norms; with `--no-eps1` the
+- `absorption_haydock.h5` (ε₂, ε₁, `jdos`, α, β, norms; with `no_eps1 = true` the
   ε₁ dataset is ones) and one `absorption_haydock_<pol>_eh.dat` per
-  polarization, `<pol>` = `b1`, `b2`, `b3`.
+  polarization, `<pol>` = `b1`, `b2`, `b3`. Column 4 of the text files is headed
+  `eps2(omega) without electron-hole interaction`. With `--out-prefix P` every
+  Haydock file is named `P_haydock…`.
 
 ## W_BSE: the ladder in GW screening
 
@@ -1174,7 +1180,12 @@ a frozen-kernel approximation, not that self-consistent ladder map.
 | `GATE exb_unserved_key` | `bse.exciton_bands.deck_settings` | `qp_rotations_file` or `highest_occupied_band` named (and not false) in an exciton-bands input file: `bse.bse_jax` keys that change the Hamiltonian and that this driver does not read |
 | `GATE exb_full_bse_valence_window` | `bse.exciton_bands._htransform_window` | `full_bse = true` with `nval` below `number_val_bands_fine`: the htransform must fit the BSE valence bands for the antiresonant pair's hole state |
 | `GATE bse_w_block_operand` | `bse_stack_matvec.plan_w_blocks` | an 8 × 8 (μ, ν) W-term block whose outer-load handler call still has an operand of $2^{31}$ elements or more (a k grid near $8\cdot 10^6$ points at $n_s$ = 2) |
-| Haydock device count | `absorption_haydock.run_haydock` | fewer than two devices |
+| `GATE bse_retired_key` | `bse_deck` (`bse.bsemat_cli` too) | an input key or `solver` value of a retired route (the Lanczos routes, FEAST, the KPM density of states); the message names the replacement |
+| `GATE bse_retired_entry` | `absorption_haydock` (as `__main__`) | `python -m bse.absorption_haydock`; the message names `haydock = true` in the input file of `bse.bse_jax` |
+| `GATE bse_band_count` | `bse_loading.require_band_counts` | `number_val_bands_fine` or `number_cond_bands_fine` (`number_val_bands`, `number_cond_bands` for the kernel export) above the valence or conduction bands the ISDF tensor file holds; the message gives the most it holds on each side |
+| `GATE bse_head_override` | `bse_head` | `vhead` or `whead_0freq` in the input file with an empty or non-numeric value |
+| `GATE exb_htransform_on_grid` | `bse.exciton_bands` (the on-grid check of the htransform conduction cache) | the largest on-grid conduction-energy error $\max\lvert\Delta\varepsilon_c\rvert$ at or above 0.05 Ry, or a smallest overlap singular value at or below 0.5, against the stored grid; the message gives both numbers |
+vert \ge 0.05$ Ry or minimum overlap singular value $\le 0.5$ against the stored grid; the message gives both numbers |
 
 ## Limits
 

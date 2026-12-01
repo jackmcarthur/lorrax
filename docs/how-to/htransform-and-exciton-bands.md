@@ -402,7 +402,6 @@ with the exchange $V_Q$ weighted as in `bse.bse_jax`
 |---|---|---|
 | `interp` (default) | a closed-form interpolant of the coarse tiles: Tikhonov-cleaned short-range tiles on a lattice stencil plus one least-squares model of the long-range form factors | slab decks only (`sys_dim = 2`, $q_z = 0$ grids; refuses a bulk deck); needs full-BZ `zeta_q.h5` |
 | `refit` | a new ISDF fit $\zeta'$ at each $Q$ from the htransform states, contracted with the producer's own Coulomb kernel | any dimension; the arbitrary-$Q$ route for bulk crystals; expensive |
-| `both` | `interp` on the whole path plus `refit` at `--refit-points`, solved in the same scan | for measuring the interpolation error |
 | `ongrid` | the stored tile $V_{\mathrm{wrap}(+Q)}$ | exact, but only at $Q$ on the coarse grid; refuses off-grid $Q$ |
 
 **The refit window and its certificate.** `--refit-window zeta` (default)
@@ -434,10 +433,7 @@ deck's counts. The cost that grows with the number of $Q$ is the htransform
 of $\psi_c(k+Q)$.
 
 **The symmetry test.** $E_S(Q)$ must be equal at $Q$ and at its point-group
-images, and an interpolation error breaks this. `--extra-q "x,y,z;x,y,z"`
-appends points to the same scan (written to the `.dat` with mode `extra`, not
-plotted). Passing the images of a few off-grid path points measures the
-interpolation error without an external reference. Gates evaluated only on
+images, and an interpolation error breaks this. Gates evaluated only on
 grid points cannot see off-grid errors, for the reason given in §3.
 
 **The full BSE along the path.** <a id="the-full-bse-along-the-path"></a>With `full_bse = true`
@@ -469,9 +465,10 @@ and the path nodes, then one row per $Q$:
 # iQ  s_path  Qx  Qy  Qz  mode  E_1..E_neig (eV)
 ```
 
-with $Q$ in crystal coordinates and $E_S$ in eV. Refit spot checks follow as
-rows with mode `refit`. `<prefix>.png` plots the bands with the refit points
-as markers.
+with $Q$ in crystal coordinates and $E_S$ in eV. The `mode` column names the
+route that produced the row's exchange tile (`interp`, `refit` or `ongrid`),
+or `gamma` at a reciprocal-lattice point, where the production $q = 0$ tile is used.
+`<prefix>.png` plots the bands.
 
 | flag | default | meaning |
 |---|---|---|
@@ -481,9 +478,7 @@ as markers.
 | `--band-degeneracy` | `strict` | a window edge inside a multiplet refuses (`snap` widens it, `off` proceeds); checked on the loader window and the htransform conduction window |
 | `--refit-guard-bands` | 4 | guard bands of the refit's $f(H)$ window above the ζ window; 0 must fail the tile identity |
 | `--a-band` | top band | band whose bandwidth sets $a$ in $f$ (§3) |
-| `--head-minibz-average` | the deck's `head_minibz_average` | per-$Q$ mini-BZ average of the finite-$Q$ exchange head |
-| `--w-coarse-grid` / `--w-head-densify` | unset / `srlr` | sample W on a coarse sub-grid and trigonometrically interpolate it to the BSE grid with the srlr long-range model fitted on the sub-grid (the restart's `W0_lr` decimated to it); `c1` and `--w-head-gamma-cell` were removed and refuse |
-| `--rerun-check` | off | a second warm solve pass: a reproducibility assert and per-$Q$ timing |
+| `--w-coarse-grid` | unset | sample W on a coarse sub-grid and trigonometrically interpolate it to the BSE grid with the srlr long-range model fitted on the sub-grid (the restart's `W0_lr` decimated to it); the model is the deck key `w_head_densify`, whose only value is `srlr` |
 
 A downfolded GW bundle ([downfold](../downfold.md)) works here too: the driver
 takes the parent centroid table from the bundle's provenance.

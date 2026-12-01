@@ -66,7 +66,7 @@ load (`wfn_loader.WfnLoader`); use a noncollinear calculation for magnetism.
 | `no_symmetries_q_grid` | none | LORRAX uses every symmetry QE reports |
 | k-point list (sigma) | none | every k of the WFN wedge |
 | `degeneracy_check_override` | `degeneracy_check_override` (BSE) = `band_degeneracy = off` | GW: a band count that cuts a degenerate multiplet refuses |
-| absorption.inp keys | the same deck keys in the GW deck, read by `bse.bse_jax` and `bse.absorption_haydock` | BerkeleyGW's `key value` and bare-flag lines are accepted; [BSE keywords](../drivers.md#bse-bsebse_jax), §7 |
+| absorption.inp keys | the same deck keys in the GW deck, read by `bse.bse_jax` (`haydock = true` gives the Haydock spectrum) | BerkeleyGW's `key value` and bare-flag lines are accepted; [BSE keywords](../drivers.md#bse-bsebse_jax), §7 |
 | `number_val_bands_fine`, `number_cond_bands_fine`, `number_cond_bands_coarse` | same | the BSE window and the coarse bands of the band interpolation; `number_val_bands_coarse` is ignored (every valence band is fitted) |
 | `WFN_fi` grid and its kgrid.x shift | `kgrid_fine`, `kgrid_fine_shift` | no fine-grid DFT: the H-transform fills the grid |
 | `eqp_corrections`, `eqp_co_corrections` | same | without / with `kgrid_fine`; a value may name the file (`eqp1.dat`) |
@@ -376,6 +376,9 @@ An override applies only when `vhead` and the $W$ value of that frequency are
 both set (`gw.head_correction.resolve_head_override`). A GN-PPM deck with
 `vhead` and `whead_0freq` but no `whead_imfreq` mixes an overridden static
 head with a computed dynamic one and prints `[head] MIXED HEAD`.
+`bse.bse_jax` reads `vhead` and `whead_0freq` from the same input file by the
+same line rules, so `key value`, `key: value` and `key = value` all count; an
+empty or non-numeric value refuses (`GATE bse_head_override`).
 `wcoul0_source = epshead` instead reads `eps0mat.h5` (beside the deck)
 directly; it is static only, reusing $\varepsilon^{-1}_{00}(0)$ at every
 frequency, so it is right for COHSEX and wrong for a dynamic $\Sigma$.
@@ -544,7 +547,8 @@ conventions (§4.1–4.2) carry into the kernel. To compare with BerkeleyGW's
   included, as BerkeleyGW's `number_val_bands` and `number_cond_bands` do. The
   occupied count comes from the WFN's `ifmax` or `highest_occupied_band`. A window edge
   inside a degenerate multiplet (a Kramers pair under spin–orbit coupling)
-  refuses unless `band_degeneracy = snap` widens it.
+  refuses unless `band_degeneracy = snap` widens it. A count above what the
+  ISDF tensor file holds refuses (`GATE bse_band_count`).
 - **Spectrum.** The dipole of a transition $t = (v, c, k)$ is the position
   matrix element, obtained from the velocity in `dipole.h5`:
   $d^\alpha_t = \langle ck|\hat r_\alpha|vk\rangle = v^\alpha_{cv}/\big(i(E_c - E_v)\big)$
@@ -557,12 +561,14 @@ conventions (§4.1–4.2) carry into the kernel. To compare with BerkeleyGW's
   $d^\alpha/\lVert d^\alpha\rVert$, and
   $\varepsilon_2^\alpha(\omega) = \frac{16\pi^2}{V N_k n_\mathrm{spin}
   n_\mathrm{spinor}}\lVert d^\alpha\rVert^2\,\big(-\mathrm{Im}\,g^\alpha(\omega+i\eta)/\pi\big)$,
-  BerkeleyGW's Haydock formula (`bse.absorption_haydock`, `python -m
-  bse.absorption_haydock`), with `energy_resolution` and `number_iterations`
-  as in absorption.inp; the cell volume and the spinor count come from the
+  BerkeleyGW's Haydock formula (`haydock = true` in the input file of
+  `bse.bse_jax`, run after the eigensolve on the Tamm–Dancoff BSE), with
+  `energy_resolution` and `number_iterations` as in absorption.inp; the cell volume and the spinor count come from the
   WFN. The outputs `absorption_haydock_b1_eh.dat` (b2, b3) are the three
   Cartesian polarizations, or `absorption_haydock_eh.dat` for a deck
-  `polarization`. With `dipole_file` the eigensolve also writes
+  `polarization`; with `--out-prefix P` the names start `P_haydock`. In the
+  text files column 4 is `eps2(omega) without electron-hole interaction`.
+  With `dipole_file` the eigensolve also writes
   `absorption_eh.dat` and `absorption_noeh.dat` from its computed states
   (Gaussian by default, as BerkeleyGW's diagonalization). Compare $\varepsilon_2(\omega)$, not raw sums of $|d|^2$.
 - **Kernel files.** `python -m bse.bsemat_cli` writes `bsemat.h5` from the GW

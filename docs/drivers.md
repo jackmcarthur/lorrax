@@ -281,7 +281,9 @@ density is formed. Invoke:
 on a square mesh. `--wfn-co` is the explicit full-grid WFN that BerkeleyGW's
 absorption reads (`no_symmetries_coarse_grid`); the file is written in its
 coefficient gauge and k order. `--bgw-eps` supplies the q list that fixes
-BerkeleyGW's head slot at zone-boundary ties. The run prints BerkeleyGW's
+BerkeleyGW's head slot at zone-boundary ties. A retired BSE key in the input file refuses with
+`GATE bse_retired_key`, as in `bse.bse_jax`, and a band count above what the ISDF tensor file holds
+refuses with `GATE bse_band_count`. The run prints BerkeleyGW's
 `kernel.out` Frobenius lines and writes `<output>.json` with every gate's
 measured value. `--mu-small` (default `off`) first downfolds the bundle onto the
 file's band window (an integer, `kx` = k·N_b of the parent's centroids with
@@ -344,13 +346,14 @@ accepted. The command line keeps `-i`, `--px`/`--py` (square, every device),
 A key that only another solver reads refuses. The keys of the FEAST route,
 retired 2026-11-27 (`feast`, `feast_*`, `gmres_*`), and of the KPM
 density-of-states route, retired 2026-12-01 (`kpm_dos`, `kpm_*`), refuse too,
-with `GATE bse_retired_key`; `full_bse = true` with
+with `GATE bse_retired_key`, and `python -m bse.absorption_haydock` stops with `GATE bse_retired_entry`;
+`full_bse = true` with
 `full_bse_solver = davidson` solves the full BSE, `haydock = true` gives the
 absorption spectrum.
 
 | deck key | default | meaning |
 |---|---|---|
-| `number_val_bands_fine` / `number_cond_bands_fine` | required | the BSE window, counted from the occupied boundary (BerkeleyGW's names) |
+| `number_val_bands_fine` / `number_cond_bands_fine` | required | the BSE window, counted from the occupied boundary (BerkeleyGW's names); a count above what the ISDF tensor file holds refuses (`GATE bse_band_count`) |
 | `highest_occupied_band` | the WFN's `ifmax` | occupied-band count |
 | `full_bse` | false | the full BSE at $Q = 0$ (`bse_nontda`; the structure-preserving Davidson unless `full_bse_solver = dense`); off = TDA. `bse.exciton_bands` reads the same three keys for the full BSE at finite $Q$ ([below](#exciton-bands-bseexciton_bands)) |
 | `full_bse_solver` | `davidson` | read with `full_bse = true` only. `davidson` (the default): the structure-preserving Davidson over the pair applier ([BSE](architecture/bse.md#solvers)), no size limit, residual stop `davidson_tol_mev` (`GATE nontda_davidson_converged`); it reads `solver_max_iter`, `davidson_tol_mev`, `davidson_margin`, `davidson_margin_tol_mev`, `davidson_precond`, `davidson_eps_shift`, `davidson_olsen` (the Olsen correction in the metric $\Sigma$) and `davidson_m_max` (here the basis capacity in real-form vectors, default 20·n_eig, storage twice that), and refuses every `lanczos_*` / `trlan_*` key. `dense`: the reference, $A$ and $B$ assembled, host eigensolve, N ≤ 4096 (`GATE nontda_dense_size`). Under either value `solver` other than its default and `block_size` other than 1 refuse (neither route reads them); under `dense`, `solver_max_iter` and `davidson_tol_mev` refuse too |
@@ -367,11 +370,11 @@ absorption spectrum.
 | `number_eigenvalues` / `solver_max_iter` | 5 / auto | roots; iteration budget of every Tamm–Dancoff solver, and of `full_bse_solver = davidson` (refused under `full_bse_solver = dense`) |
 | `davidson_margin` / `davidson_margin_tol_mev` / `davidson_precond` / `davidson_m_max` | 8 / `davidson_tol_mev` / `exact` / 10·n_eig | Davidson internals |
 | `dipole_file` | none | per-state dipoles $\langle 0\lvert\hat r\rvert S\rangle$ (`eigenvalues_b1..3.dat`; under `full_bse` from both halves, $\sum_t X_t d^*_t - Y_t d_t$), the spectra below and, on the TDA, the Haydock seed. Under `kgrid_fine` the coarse WFN's file, carried through the band interpolation ([dipoles](architecture/bse.md#dipoles-and-absorption)); `dipole_position_fix` gives the exact position of fine QP states. `use_momentum` / `use_velocity` assert the file's operator |
-| `energy_resolution` / `gaussian_broadening` / `lorentzian_broadening` | 0.1 eV / on / off | broadening of `absorption_eh.dat` and `absorption_noeh.dat` (BerkeleyGW's files, from the computed states and the window's transitions; complete below the highest root) |
-| `polarization` / `omega_min_ev` / `omega_max_ev` / `delta_frequency` / `no_eps1` | the three axes / 0 / 15 / 0.01 / false | polarization along b1 b2 b3 (the Cartesian vector is normalized); the frequency grid in eV |
+| `energy_resolution` / `gaussian_broadening` / `lorentzian_broadening` | 0.1 eV / on / off | broadening of `absorption_eh.dat` and `absorption_noeh.dat` (BerkeleyGW's files, from the computed states and the window's transitions; `bse.out` states the broadening of each spectrum file; complete below the highest root) |
+| `polarization` / `omega_min_ev` / `omega_max_ev` / `delta_frequency` / `no_eps1` | the three axes / 0 / 15 / 0.01 / false | polarization along b1 b2 b3 (the Cartesian vector is normalized); the frequency grid in eV; `no_eps1 = true` writes ε₁ as ones in the Haydock HDF5 |
 | `write_eigenvectors` | 0 | `eigenvectors.h5`: 0 none, N > 0 the lowest N, < 0 every computed state |
 | `helicity_table` | false | with `dipole_file`: in-plane circular strengths $I_\pm = \lvert D_x \mp i D_y\rvert^2/(2N_k)$ in `bse.out` ([helicity](architecture/bse.md#dipoles-and-absorption)) |
-| `haydock` / `number_iterations` | false / 200 | after the eigensolve, Haydock steps on the same payload; writes `absorption_haydock.h5` and `absorption_haydock*_eh.dat` |
+| `haydock` / `number_iterations` | false / 200 | after the eigensolve, Haydock steps on the same payload; writes `absorption_haydock.h5` and `absorption_haydock*_eh.dat`; with `--out-prefix P` the files are `P_haydock…`. Column 4 of the text files is `eps2(omega) without electron-hole interaction` |
 
 `python -m bse.dump_window_dipoles -i deck.in --n-val NV --n-cond NC [--n-occ N] --dipole FILE [--eqp EQP] [--dipole-position-fix] [--full-window] --out d.h5 [--check-eigenvectors eigenvectors.h5 --check-key d_alpha_rq]`
 writes the window dipoles in the run's gauge for re-contracting a saved
@@ -392,7 +395,7 @@ the path, residual stop, a $Q$ that does not converge refuses).
 The full BSE takes `full_bse_solver = davidson` (the default: the unpaired structure-preserving
 Davidson) or `dense` (the reference). Writes `<prefix>.dat` and `<prefix>.png` (rank 0).
 
-Invoke: `python -u -m bse.exciton_bands -i cohsex.in`, with the BSE deck keys it shares with `bse.bse_jax` (`number_val_bands_fine`, `number_cond_bands_fine`, `number_eigenvalues`, `solver`, `solver_max_iter`, `davidson_tol_mev`, `eqp_corrections`, `dipole_file`, `full_bse`, `full_bse_solver`, `full_bse_instability`, and the Davidson's tuning keys `davidson_precond`, `davidson_olsen`, `davidson_eps_shift`, `davidson_margin`, `davidson_margin_tol_mev`, `davidson_m_max`) in the deck; the exciton-band flags stay on the command line. The tuning keys refuse under the dense full solve. A `kgrid_fine_shift` refuses. With `full_bse = true`, `full_bse_solver` defaults to `dense` (at most 4096 transitions per $Q$), `full_bse_instability` is read under `davidson` only, and `nval` must cover `number_val_bands_fine` (`GATE exb_full_bse_key`, `GATE exb_full_bse_valence_window`). `qp_rotations_file` and `highest_occupied_band` refuse here (`GATE exb_unserved_key`).
+Invoke: `python -u -m bse.exciton_bands -i cohsex.in`, with the BSE deck keys it shares with `bse.bse_jax` (`number_val_bands_fine`, `number_cond_bands_fine`, `number_eigenvalues`, `solver`, `solver_max_iter`, `davidson_tol_mev`, `eqp_corrections`, `dipole_file`, `full_bse`, `full_bse_solver`, `full_bse_instability`, and the Davidson's tuning keys `davidson_precond`, `davidson_olsen`, `davidson_eps_shift`, `davidson_margin`, `davidson_margin_tol_mev`, `davidson_m_max`) in the deck; the exciton-band flags stay on the command line. The tuning keys refuse under the dense full solve. A `kgrid_fine_shift` refuses. With `full_bse = true`, `full_bse_solver` defaults to `davidson` (`dense` is the reference, at most 4096 transitions per $Q$), `full_bse_instability` is read under `davidson` only, and `nval` must cover `number_val_bands_fine` (`GATE exb_full_bse_key`, `GATE exb_full_bse_valence_window`). `qp_rotations_file` and `highest_occupied_band` refuse here (`GATE exb_unserved_key`).
 
 [Band interpolation and exciton bands](how-to/htransform-and-exciton-bands.md#7-exciton-bands)
 owns the method, the exchange routes (`--vq-mode`) and their certification,

@@ -76,7 +76,7 @@ module-level `resolve*` function, and only the variables pinned to it
 
 ## 2. L2 — numerical routines
 
-`solvers/` (Davidson, Lanczos, Chebyshev, MINRES, contour quadrature, KPM DOS,
+`solvers/` (Davidson, Lanczos, Chebyshev, MINRES, KPM DOS,
 pseudobands, subspace projectors, the Sternheimer preconditioner) · `mixing/`
 (fixed-point acceleration) · `common/rank_criterion.py` (the pseudo-inverse
 truncation criterion) · `common/spectral_closure.py` (where that truncation
