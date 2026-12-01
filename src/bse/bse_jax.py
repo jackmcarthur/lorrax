@@ -35,7 +35,7 @@ from .bse_ring_comm import create_mesh_2d, create_mesh_xy_from_flags
 from file_io.restart_bundle import (_find_restart_file)
 from .bse_io import write_eigenvectors_stream
 from .report_lines import (bse_results_lines, galerkin_rows, locality_rows,
-                           window_direct_gap)
+                           spectrum_rows, window_direct_gap)
 
 log = get_logger(__name__)
 
@@ -383,6 +383,7 @@ def _preview_lanczos(
             omegas_eV=spectrum["omegas_ev"], no_eps1=spectrum["no_eps1"],
             prefix=spectrum["prefix"])
         log.info(f"absorption spectra from {int(n_eig)} states: {', '.join(spectrum_files)}")
+    haydock_files = []
     if haydock is not None:
         # ε₂(ω) by the Haydock recursion on THIS payload: the loaded bundle,
         # the eigensolve's W_R (keep_W_R) and the same matvec, so the second
@@ -404,7 +405,7 @@ def _preview_lanczos(
                 d_alpha, n_cond_pad=nc_pad, n_val_pad=nv_pad), directions)
             alphas, betas, norms = haydock_coefficients(
                 data, mesh_xy, d_block, int(haydock["n_iter"]))
-            write_haydock_outputs(
+            haydock_files = write_haydock_outputs(
                 out_prefix=haydock["out_prefix"], directions=directions,
                 labels=labels, alphas=alphas,
                 betas=betas, norms=norms, d_alpha=d_alpha, de_cv=de_op,
@@ -440,7 +441,18 @@ def _preview_lanczos(
                               + (" with <0|r|S>" if dipoles is not None else "")),
                 roots_file=_files_text(roots_files), trim=trim,
                 extra_rows=(() if stopped is None else (("eigensolve", stopped),))
-                + tuple(stability_rows))
+                + tuple(stability_rows) + tuple(spectra))
+        # One row per spectrum file: its line shape (one energy_resolution
+        # feeds a Gaussian or Lorentzian here and a Lorentzian in Haydock) and,
+        # for absorption*_eh.dat, the states it sums and where it is complete.
+        spectra = spectrum_rows(
+            spectrum_files,
+            kind=(spectrum or {}).get("kind", "gaussian"),
+            width_ev=(spectrum or {}).get("width_ev", 0.0), n_states=int(n_eig),
+            complete_ev=float(energies_ev.max()) if energies_ev.size else float("nan"),
+            haydock_files=haydock_files,
+            haydock_eta_ev=(haydock or {}).get("eta_ev", 0.0),
+            haydock_steps=(haydock or {}).get("n_iter", 0))
         _emit_results(report, results(True), results(False))
 
     return {
@@ -453,7 +465,13 @@ def _preview_lanczos(
         "haydock_file": (None if haydock is None
                          else f"{haydock['out_prefix']}.h5"),
         "roots_files": tuple(roots_files),
+        # eigenvalues*_noeh.dat: written beside the roots files whenever the
+        # window dipoles are (absorption_common.write_bgw_eigenvalues_noeh
+        # names them by the same rule).
+        "noeh_files": (tuple(str(p).replace(".dat", "_noeh.dat") for p in roots_files)
+                       if noeh is not None else ()),
         "spectrum_files": tuple(spectrum_files),
+        "haydock_files": tuple(haydock_files or ()),
     }
 
 
@@ -1128,8 +1146,12 @@ def _file_rows(result, wfn_path, args):
         ("Haydock absorption", result["haydock_file"])) if path]
     rows += [("exciton energies, all roots", "written", path)
              for path in result["roots_files"]]
+    rows += [("window transitions", "written", path)
+             for path in result.get("noeh_files", ())]
     rows += [("absorption spectrum", "written", path)
              for path in result.get("spectrum_files", ())]
+    rows += [("Haydock absorption", "written", path)
+             for path in result.get("haydock_files", ())]
     rows += [(label, "read", path) for label, path in (
         ("QP corrections", args.eqp), ("QP rotations", args.qp_rotations)) if path]
     rows.append(("input deck", "read", args.input))

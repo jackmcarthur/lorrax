@@ -192,6 +192,7 @@ def write_haydock_outputs(*, out_prefix, directions, labels, alphas, betas, norm
     recursions run (rows of ``alphas``, ``absorption_common.polarization_directions``)
     and ``labels`` their names: ``b1 b2 b3`` for the three axes, ``e`` for a
     deck ``polarization``.  The h5 arrays carry one column per direction.
+    Returns the ``.dat`` paths (on every rank).
     """
     omegas_eV = np.linspace(omega_min_eV, omega_max_eV, n_omega)
     omegas_Ry = omegas_eV / RYD2EV
@@ -210,14 +211,15 @@ def write_haydock_outputs(*, out_prefix, directions, labels, alphas, betas, norm
     # spectrum; at P>1 four ranks truncating the same h5 collided ("Unable to
     # synchronously create file (file signature not found)", rc 137 on
     # 2026-09-24's P4 gate run, before and after the stack-matvec move).
-    if jax.process_index() != 0:
-        return
     out_prefix_p = Path(out_prefix)
+    # every Haydock file carries the prefix: <prefix>_b1_eh.dat ... and <prefix>.h5
+    dat_paths = [str(out_prefix_p.with_name(
+        f"{out_prefix_p.name}_eh.dat" if label == "e"
+        else f"{out_prefix_p.name}_{label}_eh.dat")) for label in labels]
+    if jax.process_index() != 0:
+        return dat_paths
     for col, label in enumerate(labels):
-        # every Haydock file carries the prefix: <prefix>_b1_eh.dat ... and <prefix>.h5
-        name = (f"{out_prefix_p.name}_eh.dat" if label == "e"
-                else f"{out_prefix_p.name}_{label}_eh.dat")
-        out_dat = out_prefix_p.with_name(name)
+        out_dat = dat_paths[col]
         # BerkeleyGW's four header lines only; the run's facts go to the log
         # and to the .h5 below.
         e = np.asarray(directions[col], dtype=np.float64)
@@ -247,6 +249,7 @@ def write_haydock_outputs(*, out_prefix, directions, labels, alphas, betas, norm
         },
     )
     log.info(f"[haydock] wrote {out_h5}")
+    return dat_paths
 
 
 def absorption_from_haydock(

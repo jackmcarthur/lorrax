@@ -138,6 +138,44 @@ def bse_results_lines(energies_ev, *, gap=None, dipoles=None, n_k: int = 1,
     return results_lines(rows, table=table)
 
 
+def broadening_text(kind: str, width_ev: float) -> str:
+    """``Gaussian, standard deviation 0.1000 eV`` / ``Lorentzian, half width 0.1000 eV``."""
+    if kind == "gaussian":
+        return f"Gaussian, standard deviation {float(width_ev):.4f} eV"
+    if kind == "lorentzian":
+        return f"Lorentzian, half width {float(width_ev):.4f} eV"
+    raise ValueError(f"broadening {kind!r}: want lorentzian or gaussian")
+
+
+def spectrum_rows(state_files: Sequence[str] = (), *, kind: str = "gaussian",
+                  width_ev: float = 0.0, n_states: int = 0, complete_ev: float = 0.0,
+                  haydock_files: Sequence[str] = (), haydock_eta_ev: float = 0.0,
+                  haydock_steps: int = 0) -> list[tuple[str, str]]:
+    """One RESULTS ``spectrum`` row per spectrum file: its line shape and what it sums.
+
+    ``state_files`` are ``absorption*_eh.dat`` / ``*_noeh.dat`` of the
+    eigensolve (``absorption_common.write_state_spectra``): the eh file sums
+    the ``n_states`` computed states, so it is complete only below the highest
+    of them (``complete_ev``), and its Kramers-Kronig eps1 lacks every state
+    above; the noeh file sums every window transition.  ``haydock_files`` are
+    the continued-fraction spectra, Lorentzian of half width ``haydock_eta_ev``.
+    """
+    shape = broadening_text(kind, width_ev)
+    rows = []
+    for path in state_files:
+        name = str(path).rsplit("/", 1)[-1]
+        what = ("every window transition" if name.endswith("_noeh.dat") else
+                f"the {int(n_states)} computed states, complete below "
+                f"{float(complete_ev):.4f} eV (no state above it in eps2 or in "
+                f"its Kramers-Kronig eps1)")
+        rows.append(("spectrum", f"{name}: {shape}; {what}"))
+    for path in haydock_files:
+        name = str(path).rsplit("/", 1)[-1]
+        rows.append(("spectrum", f"{name}: {broadening_text('lorentzian', haydock_eta_ev)}; "
+                                 f"Haydock recursion, {int(haydock_steps)} steps"))
+    return rows
+
+
 def window_direct_gap(eps_v, eps_c, *, n_val: int, n_cond: int):
     """``(E_gap Ry, k index 1-based)``: the lowest direct transition of the
     window's physical bands (host arrays ``(nk, n_val_pad)``, ``(nk,
@@ -220,6 +258,7 @@ __all__ = [
     "BSE_ROOTS_LISTED",
     "PATH_LEVELS_SHOWN",
     "PATH_ROWS_MAX",
+    "broadening_text",
     "brightest_lines",
     "brightest_states",
     "bse_results_lines",
@@ -231,5 +270,6 @@ __all__ = [
     "locality_rows",
     "oscillator_lines",
     "path_node_lines",
+    "spectrum_rows",
     "window_direct_gap",
 ]
