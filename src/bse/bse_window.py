@@ -29,6 +29,7 @@ window narrower than the one that was solved.
 from __future__ import annotations
 
 import os
+from functools import lru_cache
 from file_io.restart_bundle import apply_eqp_corrections
 from typing import Optional
 
@@ -480,20 +481,41 @@ def write_eigenvectors_stream(
 
 
 
+@lru_cache(maxsize=32)
+def _deck_section_cached(path: str, mtime_ns: int, size: int) -> dict:
+    import configparser
+    from gw.gw_config import _locate_input_blocks, _read_input_section
+    with open(path) as fh:
+        lines = fh.readlines()
+    start, end, kp_idx, kp_end = _locate_input_blocks(lines)
+    if start is None:
+        return {}
+    try:
+        section, _ = _read_input_section(end, kp_end, kp_idx, lines, start, path)
+        return {key: section[key] for key in section}
+    except configparser.Error as exc:
+        raise ValueError(f"{path}: {exc}") from None
+
+
+def deck_raw_values(input_file: str) -> dict:
+    """The input file's ``key -> raw value string``, read as the GW side reads it.
+
+    The section ``gw.gw_config.read_lorrax_input`` reads (``[cohsex]``, else the
+    first), with its line rules: ``key = value``, ``key: value`` and BerkeleyGW's
+    ``key value``, ``#`` inline comments, keys lower-cased; a repeated key is a
+    refusal.  No typing or validation of the whole deck, so it is cheap and
+    callable before the full parse; cached on the file's path, mtime and size.
+    """
+    st = os.stat(input_file)
+    return _deck_section_cached(os.path.abspath(input_file), st.st_mtime_ns, st.st_size)
+
+
 def _parse_wfn_path(input_file: str) -> str:
-    """Extract ``wfn_file`` from ``cohsex.in`` and resolve relative paths."""
+    """``wfn_file`` of the input file (:func:`deck_raw_values`), resolved against
+    the file's directory; ``WFN.h5`` beside it when the key is absent."""
 
     input_dir = os.path.dirname(os.path.abspath(input_file))
-    wfn_file = "WFN.h5"
-    with open(input_file) as f:
-        for line in f:
-            stripped = line.strip()
-            if stripped.startswith("#") or "=" not in stripped:
-                continue
-            key, _, val = stripped.partition("=")
-            if key.strip() == "wfn_file":
-                wfn_file = val.strip()
-                break
+    wfn_file = deck_raw_values(input_file).get("wfn_file", "WFN.h5").strip()
     if not os.path.isabs(wfn_file):
         wfn_file = os.path.join(input_dir, wfn_file)
     return wfn_file

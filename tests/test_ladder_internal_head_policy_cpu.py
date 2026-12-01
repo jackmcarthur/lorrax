@@ -94,7 +94,7 @@ def test_static_head_identity_binds_resolved_scalar_geometry_and_policy(monkeypa
         header[name] = old
     assert identity(volume=21.) != original
     deck = tmp_path / "cohsex.in"
-    deck.write_text("whead_0freq = 23\n")
+    deck.write_text("[cohsex]\nwhead_0freq = 23\n")
     overridden = identity(deck=str(deck))
     assert overridden["whead_ry_bohr3"] == [23., 0.]
     assert overridden["q0_head_ry"] == 23./(20.*9)

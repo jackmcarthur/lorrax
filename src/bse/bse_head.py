@@ -57,7 +57,7 @@ from typing import Optional
 import jax.numpy as jnp
 
 from common.units import RYD_TO_EV
-from .bse_window import _parse_wfn_path
+from .bse_window import _parse_wfn_path, deck_raw_values
 from common.log import get_logger, message
 
 log = get_logger(__name__)
@@ -71,56 +71,40 @@ def _parse_head_overrides(input_file: Optional[str]):
     restart-file head values when assembling the q=0 rank-1 update.
 
     These are the SAME two deck keys the GW side reads
-    (``gw_config.HeadConfig.vhead`` / ``.whead_0freq``), so this reader
-    holds itself to the GW reader's parsing contract: the two sides agree
-    on any deck or neither does, which
-    ``tests/test_bse_head_override.py`` asserts against ``gw_config``'s
-    own reader deck by deck.  Two rules follow:
+    (``gw_config.HeadConfig.vhead`` / ``.whead_0freq``), so they are read
+    from the same section by the same line rules
+    (:func:`bse.bse_window.deck_raw_values`, on ``gw_config``'s own section
+    reader): ``key = value``, ``key: value`` and BerkeleyGW's ``key value``,
+    ``#`` inline comments stripped, a repeated key refused.  Otherwise a deck
+    line GW honours could pin Σ's head and not the BSE's — one run screening
+    with two q=0 heads.
 
-    * **Inline comments are stripped**, because ``gw_config`` builds its
-      ``ConfigParser`` with ``inline_comment_prefixes=('#',)``.  A deck
-      line written ``vhead = 3303.748102  # BGW`` would otherwise pin Σ's
-      head and not the BSE's — one run screening with two q=0 heads.
-    * **A malformed value refuses**, naming the file, line and key,
-      rather than falling back to the restart.  A validation knob that
-      no-ops without a word is worse than no knob at all.  That refusal
-      is also why this reader is not simply ``read_lorrax_input``, whose
-      ValueError names neither the key nor the line
-      (``tests/known_failures/2026-08-11-bse-head-deck-reader-duplication.md``).
+    An empty or non-numeric value refuses (``GATE bse_head_override``),
+    naming the file and key, rather than falling back to the restart: a
+    validation knob that no-ops without a word is worse than no knob at all.
     """
     if input_file is None or not os.path.isfile(input_file):
         return None, None
-    vhead = None
-    whead0 = None
-    with open(input_file) as fh:
-        for lineno, line in enumerate(fh, 1):
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#") or "=" not in stripped:
-                continue
-            key, _, val = stripped.partition("=")
-            key = key.strip().lower()
-            if key not in ("vhead", "whead_0freq"):
-                continue
-            val = val.partition("#")[0].strip()   # GW-parity: inline comment
+    raw = deck_raw_values(input_file)
+    found = {}
+    for key in ("vhead", "whead_0freq"):
+        if key not in raw:
+            continue
+        val = str(raw[key]).strip()
+        try:
             if not val:
-                continue
-            try:
-                parsed = complex(float(val))
-            except ValueError:
-                raise ValueError(
-                    f"{input_file}:{lineno}: q=0 head override {key!r} has a "
-                    f"non-numeric value {val!r}.  This key pins the q=0 "
-                    f"Coulomb head to an externally supplied scalar (e.g. "
-                    f"BerkeleyGW's) and is read by BOTH the GW and the BSE "
-                    f"side; refusing rather than silently falling back to the "
-                    f"restart's own head, which would leave the two sides "
-                    f"screening with different q=0 heads."
-                ) from None
-            if key == "vhead":
-                vhead = parsed
-            else:
-                whead0 = parsed
-    return vhead, whead0
+                raise ValueError
+            found[key] = complex(float(val))
+        except ValueError:
+            raise ValueError(
+                f"GATE bse_head_override: got `{key} = {val}` in {input_file}; want a "
+                f"number (Ry bohr^3) or the key absent.  why: this key pins the q=0 "
+                f"Coulomb head to an externally supplied scalar (e.g. BerkeleyGW's) "
+                f"and is read by both the GW and the BSE side; falling back to the "
+                f"ISDF tensor file's own head would leave the two sides screening "
+                f"with different q=0 heads.  fix: give the value, or delete the line."
+            ) from None
+    return found.get("vhead"), found.get("whead_0freq")
 
 
 def _resolve_head_params(

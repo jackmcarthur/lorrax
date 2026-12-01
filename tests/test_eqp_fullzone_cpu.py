@@ -53,7 +53,7 @@ def case():
 
 def _deck(tmp_path):
     path = tmp_path / "deck.in"
-    path.write_text(f"wfn_file = {WFN}\n")
+    path.write_text(f"[cohsex]\nwfn_file = {WFN}\n")
     return str(path)
 
 
