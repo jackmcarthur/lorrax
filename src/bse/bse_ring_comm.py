@@ -93,11 +93,9 @@ def create_mesh_xy(px: int, py: int, devices: Optional[list] = None) -> Mesh:
     while ``single_device_mesh()`` returns a 1x1 at every count).
 
     Why this function exists at all.  Four byte-identical
-    ``_create_mesh_xy(px, py)`` bodies used to live in ``bse_w_exact``,
-    ``bse_feast``, ``bse_pseudopoles`` (and, by import, ``bse_kpm``), none of
-    which warmed anything, while only ``create_mesh_2d`` did.  So five BSE
-    drivers — ``exciton_bands``, ``bse_w_exact``, ``bse_feast``, ``bse_kpm``,
-    ``bse_pseudopoles`` — silently ran WITHOUT the clique warm-up that
+    ``_create_mesh_xy(px, py)`` bodies used to live in the BSE driver modules,
+    none of which warmed anything, while only ``create_mesh_2d`` did.  So
+    every one of those drivers silently ran WITHOUT the clique warm-up that
     ``bse_jax`` depends on, and each one dies at P>1 under
     ``JAX_CPU_COLLECTIVES_IMPLEMENTATION=mpi`` the moment a collective is
     first issued from inside a jitted program (see
@@ -270,9 +268,9 @@ def create_mesh_xy_from_flags(px: Optional[int],
     """Resolve ``--px/--py`` for every BSE driver's ``main()``.
 
     Omitted means the run's mesh.  ``px is None and py is None`` — the
-    argparse default in all four bse-family drivers since 2026-08-27
-    (``bse_jax``, ``bse_kpm``, ``bse_w_exact``,
-    ``exciton_bands``: 8 declarations, gated by
+    argparse default in all three bse-family drivers since 2026-08-27
+    (``bse_jax``, ``bse_w_exact``,
+    ``exciton_bands``: 6 declarations, gated by
     ``tools/lint/test_layering.py::test_no_bse_driver_defaults_its_mesh_shape``) —
     is a request for the job's canonical square mesh, i.e. exactly what
     ``runtime.initialize_communicator_stack`` already built and announced in
@@ -296,9 +294,9 @@ def create_mesh_xy_from_flags(px: Optional[int],
     embedded in each ``NamedSharding``.
 
     The ``None`` arm goes through :func:`create_mesh_2d`, not through a bare
-    ``resolve_mesh()``, because ``bse_w_exact`` / ``bse_kpm``
-    call only ``runtime.bootstrap()`` and hold no
-    ``RuntimeStack``: for them a bare resolve would hand back an unwarmed
+    ``resolve_mesh()``, because ``bse_w_exact``
+    calls only ``runtime.bootstrap()`` and holds no
+    ``RuntimeStack``: for it a bare resolve would hand back an unwarmed
     mesh and drop both :func:`common.collectives.prepare_mesh`'s cliques and
     the :func:`_warm_process_allgather` warm-up this module documents (32
     refusals at P=16, job 7881216; 4-of-4 cells at P=16, job 7882523).  Same

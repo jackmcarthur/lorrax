@@ -94,6 +94,10 @@ _BSE_SOLVERS = ("bse.bse_jax", "bse.absorption_haydock", "bse.exciton_bands")
 _FEAST_RETIRED = Rename("", "the FEAST route was retired 2026-11-27; full_bse = true with "
                             "full_bse_solver = davidson solves the full BSE")
 
+#: The flags of the KPM density-of-states route (``--kpm-dos``, ``--kpm-*``).
+_KPM_RETIRED = Rename("", "the KPM density-of-states route was retired 2026-12-01; the absorption "
+                          "spectrum comes from haydock = true, the exciton energies from the eigensolve")
+
 
 def _bse_flags(programs, rows: dict[str, str | Rename]) -> None:
     for prog in programs:
@@ -127,7 +131,7 @@ _bse_flags(("bse.bse_jax",), {
     "--rpa": Rename("local_fields", "local_fields = true drops W"),
     "--lanczos": Rename("", "it changed nothing; the eigensolve is the default route"),
     "--feast": _FEAST_RETIRED,
-    "--kpm-dos": "kpm_dos",
+    "--kpm-dos": _KPM_RETIRED,
     "--solver": Rename("solver", "the value davidson (the only one)"),
     "--write-eigs": Rename("write_eigenvectors", "BerkeleyGW's sign convention: < 0 writes "
                                                  "every computed state"),
@@ -158,13 +162,13 @@ _bse_flags(("bse.bse_jax",), {
                                    "comes from the WFN"),
     "--haydock-no-eps1": "no_eps1",
     "--haydock-out-prefix": "--out-prefix",
-    "--kpm-window-count": "kpm_window_count",
-    "--kpm-n-moments": "kpm_n_moments",
-    "--kpm-n-random": "kpm_n_random",
-    "--kpm-n-lanczos": "kpm_n_lanczos",
-    "--kpm-emin-ev": "kpm_emin_ev",
-    "--kpm-emax-ev": "kpm_emax_ev",
-    "--kpm-plot-file": "kpm_plot_file",
+    "--kpm-window-count": _KPM_RETIRED,
+    "--kpm-n-moments": _KPM_RETIRED,
+    "--kpm-n-random": _KPM_RETIRED,
+    "--kpm-n-lanczos": _KPM_RETIRED,
+    "--kpm-emin-ev": _KPM_RETIRED,
+    "--kpm-emax-ev": _KPM_RETIRED,
+    "--kpm-plot-file": _KPM_RETIRED,
     "--feast-n-lanczos": _FEAST_RETIRED,
     "--feast-buffer": _FEAST_RETIRED,
     "--feast-n-quad1": _FEAST_RETIRED,

@@ -29,7 +29,7 @@ else.
 | package | level | owns | entry points | imported by |
 |---|---|---|---|---|
 | `gw` | L1 | the GW and QSGW driver: ζ orchestration, $V_q$, screening (tangential, MPA, plasmon pole, ladder), Σ, the $q\to0$ heads, SC maps, downfolding | `python -m gw.gw_jax`, `gw.kin_ion_io`, `gw.downfold_cli`, `gw.epsmat_cli`, `gw.eqp_bgw`, `gw.plane_wave_pipeline` (opt-in) | `bse`, `bandstructure`, `file_io`, `psp`, `centroid`, `isdf`, `lxkit.deck_doctor` |
-| `bse` | L1 | the Bethe–Salpeter equation: kernels, TDA and full solvers, absorption, exciton bands, the $W_\mathrm{BSE}$ ladder | `python -m bse.bse_jax`, `bse.exciton_bands`, `bse.absorption_haydock`, `bse.bse_kpm`, `bse.bse_w_exact` | `gw.screening_bse`, `file_io.restart_bundle` (both lazily) |
+| `bse` | L1 | the Bethe–Salpeter equation: kernels, TDA and full solvers, absorption, exciton bands, the $W_\mathrm{BSE}$ ladder | `python -m bse.bse_jax`, `bse.exciton_bands`, `bse.absorption_haydock`, `bse.bse_w_exact` | `gw.screening_bse`, `file_io.restart_bundle` (both lazily) |
 | `bandstructure` | L1 | band interpolation (htransform), fine-k wavefunctions for the BSE, band operators | `python -m bandstructure.htransform` | `bse` |
 | `centroid` | L1 (`kmeans_isdf` L2, `distribution` L3) | ISDF centroid selection: weighted k-means, sketched QRCP pruning, the sampling metric | `python -m centroid.kmeans_cli` | `gw`, `bandstructure` (htransform nodes) |
 | `isdf` | L1 | ζ-fit primitives (pair Grams, $C_q$ conditioning, the μ-batch route) and the nodal htransform basis | library | `gw`, `bandstructure`, `bse`, `centroid` |
@@ -264,11 +264,10 @@ The BSE contract is [BSE](architecture/bse.md); this table only says where each 
 | `absorption_haydock.py` | ε₂(ω) by the Haydock continued fraction on the TDA BSE; `python -m bse.absorption_haydock`. |
 | `bse_davidson_helpers.py` | Start subspace and diagonal preconditioners for `solvers.davidson.davidson` on the BSE vector layout. |
 | `bse_densify.py` | Coarse-to-fine densification of the BSE bundle under `kgrid_fine`, its window dipoles included. |
-| `bse_gmres.py` | Shared matvec operands, the GMRES resolvent solve with the spectral deflation the W_BSE ladder reuses, the diagonal preconditioner and the spectral bounds. The FEAST eigensolver was retired 2026-11-27; the file name is historical. |
+| `bse_gmres.py` | Shared matvec operands, the GMRES resolvent solve with the spectral deflation the W_BSE ladder reuses, and the diagonal preconditioner. The FEAST eigensolver was retired 2026-11-27; the file name is historical. |
 | `bse_head.py` | The q = 0 Coulomb head: its scalars and their rank-one injection. |
 | `bse_io.py` | Compatibility facade: re-exports names from `bse_window`, `bse_head`, `bse_densify`, `bse_loading` and the window names of `common.band_degeneracy`. |
 | `bse_jax.py` | The BSE driver: `python -m bse.bse_jax`. |
-| `bse_kpm.py` | KPM Chebyshev density of states of the BSE Hamiltonian. |
 | `bse_solve.py` | `solve_bse_sharded`: the TDA Davidson; non-TDA hands off to `bse_nontda` (dense, or the Davidson with `full_solver='davidson'`). |
 | `bse_loading.py` | Reads a GW restart into a BSE bundle: window, padding and q = 0 head; builds a missing static W(0) through `gw.static_screening` when the restart has none. |
 | `bse_nontda.py` | Structure-preserving full (non-TDA) eigensolver: the Davidson route (`full_bse_solver = davidson`, the default) and the dense build (`full_bse_solver = dense`, the reference). At a finite pair momentum (`data['partner']`) it builds the two operand sets of $\mathcal K$ (`operand_sets`), measures all four dense blocks and runs the Davidson's unpaired form. |

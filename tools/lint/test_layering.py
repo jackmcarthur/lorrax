@@ -625,7 +625,6 @@ _DRIVER_PLUMBING_BUDGET = {
     # gated in section 5b, not described here.
     "bse.bse_gmres": 1,
     "bse.bse_w_exact": 1,
-    "bse.bse_kpm": 1,
 }
 
 
@@ -713,7 +712,7 @@ def test_the_plumbing_scan_does_not_cry_wolf():
 
 _DRIVER_MAIN_STATEMENTS = {
     "gw.gw_jax": (("main", "_run_gw_stages"), 57),
-    "bse.bse_jax": (("main",), 20),
+    "bse.bse_jax": (("main",), 15),
     "bse.exciton_bands": (("main",), 377),
     "bandstructure.htransform": (("main",), 117),
     "gw.kin_ion_io": (("main",), 119),
@@ -1374,7 +1373,7 @@ def test_the_mesh_scan_can_fail():
 # The second rule below is the one this bundle exists for, and rule 4 cannot
 # see it: a driver does not need to say ``Mesh(`` to end up on the wrong mesh.
 # Until 2026-08-27 the bse-family drivers declared ``--px``/``--py`` with
-# ``default=1`` — ``bse_jax``, ``bse_gmres``, ``bse_kpm``, ``bse_w_exact``,
+# ``default=1`` — ``bse_jax``, ``bse_gmres``, ``bse_w_exact``,
 # ``exciton_bands`` and a since-deleted pseudopole driver, two each —
 # so a run with no flags asked the (correct, shared) factory for
 # a 1x1 — the whole BSE on one device of a four-GPU node, while the startup
@@ -1468,12 +1467,13 @@ def test_no_bse_driver_defaults_its_mesh_shape(sources):
     # gate still green — a driver losing its --px/--py silently reverts to
     # whatever its main() does with the missing attribute, which is the class
     # of defect this section exists for.  Four drivers x two flags = 8 (the FEAST
-    # driver, ``bse_feast``'s ``__main__``, was retired 2026-11-27); if another
+    # driver, ``bse_feast``'s ``__main__``, was retired 2026-11-27, and the KPM
+    # driver, ``bse_kpm``, 2026-12-01); if another
     # driver is added, edit this literal deliberately (rule: prefer
     # the sufficient check over the merely necessary one).
-    assert len(seen) == 8, (
-        f"{len(seen)} --px/--py declarations found in src/bse/, expected 8 "
-        f"(four drivers x two flags): {seen}.  Either a driver stopped "
+    assert len(seen) == 6, (
+        f"{len(seen)} --px/--py declarations found in src/bse/, expected 6 "
+        f"(three drivers x two flags): {seen}.  Either a driver stopped "
         f"declaring its mesh flags, or one was added and this literal is "
         f"stale — both need a human, neither is a pass")
     assert not bad, (

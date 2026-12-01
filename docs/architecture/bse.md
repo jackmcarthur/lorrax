@@ -290,9 +290,8 @@ $\mathcal K z = \Omega\,\Sigma z$ as it stands: the dense solve, and the
 
 ## The matvec
 
-`bse_stack_matvec.build_bse_stack_matvec` is the TDA matvec: Lanczos,
-Davidson and KPM under `full_bse = false`, the
-spectral-bound Lanczos of KPM on either route, Haydock, and
+`bse_stack_matvec.build_bse_stack_matvec` is the TDA matvec: the
+Davidson under `full_bse = false`, Haydock, and
 `bse.exciton_bands` (its `full_bse = true` scan takes the pair applier below).
 It and the pair applier are two entries of one assembly
 (`bse_stack_matvec._build_applier` for $D$, the exchange, the head tensor and
@@ -415,8 +414,7 @@ Jornada–Yang, Algorithm 4): the B encode swaps the two ζ legs, so $T_A + s\,T
 goes through one convolution and one decode, and the sign rides each trial.
 `build_bse_stack_matvec_full` is $H[X; Y]$ from one pair call on the $2b$
 trials $z = X + \bar Y$ ($s = +1$) and $w = X - \bar Y$ ($s = -1$):
-$F + G = 2(AX + BY)$ and $\overline{G - F} = 2Y_{out}$, exact. It is the
-operator of KPM with `full_bse = true`; `bse_nontda` builds the dense
+$F + G = 2(AX + BY)$ and $\overline{G - F} = 2Y_{out}$, exact. `bse_nontda` builds the dense
 $(A, B)$ (N ≤ 4096) from pair calls on real identity columns,
 $A = (F + G)/2$, $B = (F - G)/2$, 256 columns a call, and its Davidson
 route runs on the same applier (with $s = +1$ only:
@@ -462,7 +460,6 @@ per rank. The fused kernel runs at 2.27× the flop floor.
 | Davidson (default) | `full_bse = false` (no route flag; `the eigensolve` is an alias) | `solvers.davidson.davidson` with `lock_converged`, the exact diagonal preconditioner and start subspace from `bse.bse_davidson_helpers` | lowest `number_eigenvalues` roots, stopped when every residual is below `davidson_tol_mev` (0.01 meV) |
 | full BSE, dense (reference) | `full_bse = true full_bse_solver = dense` (also `bse.exciton_bands`' input key) | `bse.bse_nontda`, dense build | structure-preserving non-TDA solve of the assembled $A$ and $B$, N ≤ 4096; at a finite pair momentum, of the four assembled blocks of $\mathcal K$ |
 | full BSE, Davidson (default) | `full_bse = true` (`full_bse_solver = davidson`, the default; also `bse.exciton_bands`' input key) | `solvers.bse_sp_davidson` through `bse.bse_nontda`, with the exact diagonal ($[D; -D]$, or $[D; -D']$ at finite $Q$) and the start subspace of `bse.bse_davidson_helpers` | lowest `number_eigenvalues` roots with their $(X, Y)$, no assembly and no size limit, stopped when every residual is below `davidson_tol_mev` (0.01 meV); reports $\lambda_{\min}(\mathcal K)$; at finite $Q$ the unpaired form |
-| density of states | `--kpm-dos`; `--tda` or not | `bse.bse_kpm` | KPM Chebyshev moments |
 | absorption | `python -m bse.absorption_haydock`, or `haydock = true` with `number_iterations` after the eigensolve | `bse.absorption_haydock` | ε₂(ω) by continued fraction on the TDA BSE (D + V − W), no eigenvectors |
 
 Both full routes serve a finite pair momentum through `bse.exciton_bands`
@@ -605,9 +602,7 @@ Random seeds name physical support by its logical band/k extents,
 not a host transition mask or index list
 (`solvers.lanczos._supported_start_block`). The existing subspace layout
 constrains the logical-shaped Gaussian draw before zero-padding; physical
-draw order and the supported-space exhaustion count are unchanged. KPM and
-spectral-bound seeds retain their padded-shape draws and restrict them by
-band counts inside the seed program.
+draw order and the supported-space exhaustion count are unchanged.
 
 Davidson selects its lowest-energy unit starts on the distributed band
 tiles. Only bounded score/index candidates are gathered; neither the full
@@ -812,8 +807,7 @@ same field ([TD-aGW end to end](../how-to/td-agw-workflow.md#circular-drives)).
 
 ## Outputs
 
-- `bse.out`: the run report of the `the eigensolve` route (`--report-file`;
-  KPM refuses that flag).
+- `bse.out`: the run report of the `the eigensolve` route (`--report-file`).
 - `eigenvectors.h5` (`write_eigenvectors`), rank 0, BerkeleyGW layout
   (`src/bse/eigenvectors.h5.spec`) through `bse_window.write_eigenvectors_stream`:
   `exciton_data/eigenvalues` in eV; `exciton_data/eigenvectors`

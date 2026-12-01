@@ -9,9 +9,7 @@ Usage:
     lx run -N 1 -G 1 -n 1 -- env PYTHONPATH="$LORRAX_CHECKOUT/src" \\
         python3 -u -m psp.kpm_dos --save qe/nscf/silicon.save --nk 4 4 4
 
-The structure mirrors bse_kpm.py as closely as possible — the only
-differences are the Hamiltonian construction (DFT vs BSE) and k-point
-handling (explicit loop here vs ring communication in BSE).
+The moments come from ``solvers.chebyshev``; k points are an explicit loop.
 """
 from __future__ import annotations
 

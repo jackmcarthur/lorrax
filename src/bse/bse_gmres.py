@@ -1,6 +1,6 @@
 """Shared operands and the shifted GMRES resolvent solve of the sharded ISDF-BSE.
 
-What the BSE drivers (``bse_kpm``, ``bse_w_exact``, ``w_ladder``,
+What the BSE drivers (``bse_w_exact``, ``w_ladder``,
 ``head_resolvent``, ``bse_davidson_helpers``, ``tdagw.model``) import from here:
 
 * the operands of the ring/stack matvec: :func:`ensure_W_R` (reciprocal ``W_q`` to
@@ -9,9 +9,7 @@ What the BSE drivers (``bse_kpm``, ``bse_w_exact``, ``w_ladder``,
 * the GMRES resolvent solve ``(z - H)^{-1} b``: :func:`_gmres_solve_core`
   (diagonally right-preconditioned, while-loop exit), with the rank-k spectral
   deflation (:func:`harvest_spectral_deflation`, :func:`apply_spectral_deflation`)
-  and the diagonal preconditioner :func:`build_preconditioner_diagonal_sharded`;
-* :func:`estimate_spectral_bounds_sharded`: ``E_min`` and ``E_max`` of the
-  operator from a short adaptive Lanczos run.
+  and the diagonal preconditioner :func:`build_preconditioner_diagonal_sharded`.
 
 The module was ``bse_feast`` until 2026-11-27: the FEAST contour eigensolver
 (``feast = true``: GMRES solves at quadrature nodes plus Rayleigh-Ritz) and
@@ -34,14 +32,11 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from distrib_la import lstsq_hessenberg_local
 from .bse_ring_comm import make_bse_shardings
-from .bse_stack_matvec import build_bse_stack_matvec
-from .bse_preconditioner import energy_diff_cv_k
 from .bse_head import head_shifted_eps_c
 from .bse_preconditioner import compute_pair_amplitude
 from .bse_davidson_helpers import build_bse_exact_diagonal
 from common.units import RYD_TO_EV
 from .bse_io import make_w_densifier
-from .bse_window import restrict_to_physical_transitions
 
 jax.config.update("jax_enable_x64", True)
 
@@ -545,168 +540,3 @@ def _gmres_solve_core(matvec, b, diag_h, z, operands, max_iter, tol, *,
     x = x0 + jnp.tensordot(y, Z, axes=(0, 0))
     return x, k_final
 
-
-def estimate_spectral_bounds_sharded(
-    data: dict,
-    mesh_xy: Mesh,
-    n_lanczos: int = 20,
-    n_lanczos_max: int | None = None,
-    emax_rtol: float = 5e-4,
-    emax_atol: float = 0.0,
-    emax_patience: int = 2,
-    seed: int = 0,
-    include_W: bool = True,
-    use_tda: bool = True,
-) -> dict:
-    """Estimate E_min and E_max (Ry) using diagonal gap and short Lanczos.
-
-    Uses an adaptive Lanczos run that stops when the largest Ritz value
-    (of the tridiagonal) converges to within the specified tolerances.
-
-    In complex128, on the payload's own operands (its ``W_R`` when it has one):
-    the W term's fused outer-product kernel serves complex128 only, so the
-    complex64 copy this used to build refused on the GPU route
-    (``kconv_outer ... operands must all be complex128``), and it held a second
-    W in each precision besides.
-    """
-    data_b = data if data.get("W_R") is not None else ensure_W_R(dict(data), include_W, mesh_xy)
-
-    eps_c = head_shifted_eps_c(data_b["eps_c"], data_b)
-    eps_v = data_b["eps_v"]
-    n_cond = int(data["n_cond"])
-    n_val = int(data["n_val"])
-
-    eps_c_use = eps_c[:, :n_cond]
-    eps_v_use = eps_v[:, :n_val]
-    eps_c_min = jnp.min(eps_c_use)
-    eps_v_max = jnp.max(eps_v_use)
-    e_min_ry = (eps_c_min - eps_v_max).real
-
-    nk = int(data["nkx"] * data["nky"] * data["nkz"])
-    n_cond_pad = int(data["n_cond_pad"])
-    n_val_pad = int(data["n_val_pad"])
-
-    sh = make_bse_shardings(mesh_xy)
-    matvec = build_bse_stack_matvec(
-        mesh_xy,
-        data["nkx"],
-        data["nky"],
-        data["nkz"],
-        kernel="bse" if include_W else "rpa",
-        exchange_channel=data.get("exchange_channel", "singlet"),
-    )
-
-    key = jax.random.PRNGKey(seed)
-
-    # The Lanczos start vector must have NO support on the padded block.
-    # e_min above is already taken on the logical slices; e_max comes from
-    # this Krylov space, and the pad block is decoupled with a diagonal at
-    # ``PAD_EPS_GUARD_RY`` (~1e3 Ry) — an unmasked start would return that
-    # as e_max and blow the Chebyshev half-width every KPM consumer
-    # of this function scales by.  The mask is BY COUNT, from the logical
-    # extents the loader put in the bundle.
-    @jax.jit
-    def _make_random_vector(key_in):
-        k1, k2 = jax.random.split(key_in)
-        q = jax.random.normal(k1, (1, n_cond_pad, n_val_pad, nk), dtype=jnp.float64)
-        q = q + 1j * jax.random.normal(k2, (1, n_cond_pad, n_val_pad, nk), dtype=jnp.float64)
-        q = restrict_to_physical_transitions(q, n_cond, n_val)
-        q = q / jnp.linalg.norm(q)
-        return jax.lax.with_sharding_constraint(q, sh.X)
-
-    def _tridiag_emax(alpha_seq: list[float], beta_seq: list[float]) -> float:
-        t_dim = len(alpha_seq)
-        T = np.zeros((t_dim, t_dim), dtype=np.float64)
-        for i, alpha in enumerate(alpha_seq):
-            T[i, i] = alpha
-            if i < t_dim - 1:
-                T[i, i + 1] = beta_seq[i]
-                T[i + 1, i] = beta_seq[i]
-        evals = np.linalg.eigvalsh(T)
-        return float(np.max(evals))
-
-    if n_lanczos_max is None:
-        n_lanczos_max = n_lanczos
-
-    q = _make_random_vector(key)
-    q_prev = jnp.zeros_like(q)
-    beta_prev = 0.0
-
-    alphas: list[float] = []
-    betas: list[float] = []
-    emax_seq: list[float] = []
-    converged = False
-    stable = 0
-    prev_emax: float | None = None
-
-    for _ in range(n_lanczos_max):
-        z = matvec(
-            q,
-            data_b["psi_c_X"],
-            data_b["psi_c_Y"],
-            data_b["psi_v_X"],
-            data_b["psi_v_Y"],
-            eps_c,
-            eps_v,
-            data_b["W_R"],
-            data_b["V_q0"],
-            data_b["M"],  # hoisted V-term pair amplitude (audit P3)
-        )
-
-        alpha = jnp.vdot(q, z).real
-        z = z - alpha * q - beta_prev * q_prev
-        beta = jnp.linalg.norm(z)
-
-        alpha_f = float(jax.device_get(alpha))
-        beta_f = float(jax.device_get(beta))
-        alphas.append(alpha_f)
-        betas.append(beta_f)
-
-        if beta_f == 0.0:
-            converged = True
-            break
-
-        q_prev = q
-        q = z / beta
-        beta_prev = beta
-
-        if len(alphas) >= n_lanczos:
-            emax = _tridiag_emax(alphas, betas)
-            emax_seq.append(emax)
-            if prev_emax is not None:
-                delta = abs(emax - prev_emax)
-                thresh = float(emax_atol) + float(emax_rtol) * abs(emax)
-                if delta <= thresh:
-                    stable += 1
-                else:
-                    stable = 0
-            prev_emax = emax
-            if stable >= emax_patience:
-                converged = True
-                break
-
-    if not emax_seq:
-        emax_seq.append(_tridiag_emax(alphas, betas))
-    e_max_ry = float(emax_seq[-1])
-    if not use_tda:
-        e_min_ry = -abs(e_max_ry)
-
-    # Count diagonal elements (non-interacting transitions) as a function of energy.
-    delta_E = energy_diff_cv_k(eps_c_use, eps_v_use)  # (n_cond, n_val, nk)
-    diag_flat = np.asarray(jax.device_get(delta_E.real)).ravel()
-    if not use_tda:
-        diag_flat = np.concatenate([diag_flat, -diag_flat])
-
-    return {
-        "e_min_ry": float(jax.device_get(e_min_ry)),
-        "e_max_ry_raw": e_max_ry,
-        "n_lanczos_used": len(alphas),
-        "n_lanczos_min": int(n_lanczos),
-        "n_lanczos_max": int(n_lanczos_max),
-        "emax_rtol": float(emax_rtol),
-        "emax_atol": float(emax_atol),
-        "emax_patience": int(emax_patience),
-        "emax_converged": bool(converged),
-        "emax_seq": np.array(emax_seq, dtype=np.float64),
-        "diag_energies_ry": diag_flat,
-    }

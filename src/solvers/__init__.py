@@ -7,7 +7,6 @@ from solvers.chebyshev import (
     make_chebyshev_recurrence,
     chebyshev_moments,
     reconstruct_dos,
-    partition_windows,
 )
 from solvers.dos import compute_dos, estimate_spectrum, dos_weighted_windows, geometric_windows, compute_window_partition, DOSResult, WindowPartition
 from solvers.pseudobands import ritz_pseudobands, PseudobandsResult
@@ -22,7 +21,6 @@ __all__ = [
     "make_chebyshev_recurrence",
     "chebyshev_moments",
     "reconstruct_dos",
-    "partition_windows",
     "compute_dos",
     "estimate_spectrum",
     "dos_weighted_windows",

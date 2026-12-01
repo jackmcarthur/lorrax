@@ -1619,7 +1619,7 @@ _DEFAULTS = {
     # BSE problem — ψ, QP ε (htransform fH), V_Q exchange (vq_interp), and the
     # W direct term (per-pair WS embedding in R) — from the coarse grid onto this fine grid
     # BEFORE any solve, so EVERY BSE solver (exciton_bands / nontda /
-    # kpm / resolvent) transparently runs on the fine grid.  Each fine length
+    # resolvent) transparently runs on the fine grid.  Each fine length
     # must be at least the matching coarse length; integer nesting is not
     # required (8x8x1→12x12x1 evaluates the same coarse Fourier polynomial).
     # Empty (default) or == the coarse grid → the coarse ``data`` bundle is
@@ -2006,7 +2006,7 @@ BSE_DECK_KEYS = (
     "haydock", "number_iterations", "energy_resolution", "omega_min_ev",
     "omega_max_ev", "delta_frequency", "no_eps1", "polarization", "lorentzian_broadening",
     "gaussian_broadening",
-    # KPM density of states; the FEAST keys (feast*, gmres_*) are retired and
+    # The KPM keys (kpm_*) and the FEAST keys (feast*, gmres_*) are retired and
     # stay readable only so the BSE drivers refuse them by name
     # (``bse.bse_deck.RETIRED_KEYS``)
     "kpm_dos", "kpm_window_count", "kpm_n_moments", "kpm_n_random",

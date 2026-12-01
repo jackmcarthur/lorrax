@@ -36,8 +36,3 @@ def test_every_feast_key_is_retired(key):
     with pytest.raises(DeckError, match=f"GATE bse_retired_key: `{key}`"):
         refuse_retired_keys({key: "1"}, {key})
 
-
-def test_the_kpm_density_of_states_route_is_untouched():
-    _, args = bse_jax.parse_args(["-i", _toy_deck(["kpm_dos = true", "kpm_window_count = 3"])])
-    assert args.kpm_dos and args.kpm_window_count == 3
-    assert not any(key.startswith("kpm_") for key in RETIRED_KEYS)

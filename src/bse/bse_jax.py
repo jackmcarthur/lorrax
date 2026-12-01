@@ -607,8 +607,6 @@ def _settings_parser():
                         help="Use RPA kernel (D+V only), skip W0 term entirely.")
     parser.add_argument("--bse", action="store_true",
                         help="Use full BSE kernel (D+V-W). Overrides default RPA.")
-    parser.add_argument("--kpm-window-count", type=int, default=4,
-                        help="Number of DOS-weighted windows the KPM route reports.")
     parser.add_argument(
         "--write-eigs",
         nargs="?",
@@ -754,13 +752,6 @@ def _settings_parser():
     parser.add_argument("--haydock-out-prefix", default="absorption_haydock",
                         help="with --haydock-iter: output prefix (h5 and the "
                              "absorption_haydock_b<1-3>_eh.dat files beside it)")
-    parser.add_argument("--kpm-dos", action="store_true", help="Run KPM Chebyshev DOS and exit.")
-    parser.add_argument("--kpm-n-moments", type=int, default=100, help="Chebyshev moments M for KPM.")
-    parser.add_argument("--kpm-n-random", type=int, default=4, help="Stochastic trace vectors R for KPM.")
-    parser.add_argument("--kpm-n-lanczos", type=int, default=100, help="Lanczos steps for KPM spectral bounds.")
-    parser.add_argument("--kpm-emin-ev", type=float, default=None, help="Override KPM E_min (eV).")
-    parser.add_argument("--kpm-emax-ev", type=float, default=None, help="Override KPM E_max (eV).")
-    parser.add_argument("--kpm-plot-file", type=str, default="bse_dos_kpm.png", help="KPM DOS plot output file.")
     parser.add_argument("--eqp", type=str, default=None, help="QP energy file (eqp1.dat format).")
     parser.add_argument(
         "--qp-rotations", default=None, metavar="QP_ROTATIONS_H5",
@@ -826,14 +817,6 @@ BSE_KEYS = {
     "lorentzian_broadening": Key("lorentzian_broadening", "bool"),
     "gaussian_broadening": Key("gaussian_broadening", "bool"),
     "polarization": Key("polarization", "floats"),
-    "kpm_dos": Key("kpm_dos", "bool"),
-    "kpm_window_count": Key("kpm_window_count", "int"),
-    "kpm_n_moments": Key("kpm_n_moments", "int"),
-    "kpm_n_random": Key("kpm_n_random", "int"),
-    "kpm_n_lanczos": Key("kpm_n_lanczos", "int"),
-    "kpm_emin_ev": Key("kpm_emin_ev", "float"),
-    "kpm_emax_ev": Key("kpm_emax_ev", "float"),
-    "kpm_plot_file": Key("kpm_plot_file", "str"),
 }
 
 #: Deck keys the other BSE drivers also read (bse.absorption_haydock,
@@ -852,12 +835,8 @@ _SHARED_KEYS = frozenset({
 #: the deck sets on a route that does not read it refuses by name: a route
 #: that drops the QP energies, the root count, the occupations or the solver
 #: settings silently would come back on DFT energies.
-_COMMON_DESTS = {"input", "n_val", "n_cond", "px", "py", "rpa", "bse", "tda",
-                 "kpm_dos"}
+_COMMON_DESTS = {"input", "n_val", "n_cond", "px", "py", "rpa", "bse", "tda"}
 _ROUTE_DESTS = {
-    "kpm": {
-        "kpm_n_moments", "kpm_n_random", "kpm_n_lanczos", "kpm_window_count",
-        "kpm_plot_file", "kpm_emin_ev", "kpm_emax_ev"},
     "lanczos": {
         "n_eig", "write_eigs", "report_file", "max_lanczos_iter", "solver",
         "davidson_precond", "davidson_olsen", "davidson_eps_shift",
@@ -874,7 +853,7 @@ _ROUTE_DESTS = {
 }
 
 #: The route names the refusals print ("lanczos" is the eigensolve).
-_ROUTE_NAMES = {"lanczos": "eigensolve", "kpm": "kpm_dos"}
+_ROUTE_NAMES = {"lanczos": "eigensolve"}
 
 #: The Davidson settings ``full_bse_solver = davidson`` reads (with the shared
 #: ``davidson_tol_mev`` and ``solver_max_iter``).
@@ -950,7 +929,7 @@ def parse_args(argv=None):
     by_key = key_of(BSE_KEYS)
     name = lambda dest: "eqp_corrections" if dest == "eqp" else by_key(dest)  # noqa: E731
     schema_dests = set(vars(schema.parse_args([])))
-    route = "kpm" if args.kpm_dos else "lanczos"
+    route = "lanczos"
     ignored = sorted(
         f"`{name(dest)}`" for dest, value in vars(args).items()
         if dest not in _COMMON_DESTS | _ROUTE_DESTS[route]
@@ -962,10 +941,8 @@ def parse_args(argv=None):
         parser.error(
             f"{', '.join(ignored)} {'is' if len(ignored) == 1 else 'are'} not "
             f"read by the {_ROUTE_NAMES[route]} route and would be ignored; drop "
-            f"{'it' if len(ignored) == 1 else 'them'} or choose the route "
-            f"that reads {'it' if len(ignored) == 1 else 'them'} (the default, "
-            f"the eigensolve with QP energies and eigenvectors; kpm_dos = true for "
-            f"the density of states)")
+            f"{'it' if len(ignored) == 1 else 'them'} or choose the setting "
+            f"that reads {'it' if len(ignored) == 1 else 'them'}")
     if args.eqp is not None and args.qp_rotations is not None:
         parser.error("eqp_corrections and qp_rotations_file are two descriptions "
                      "of the QP state: the first relabels DFT bands with diagonal "
@@ -1184,26 +1161,13 @@ def _report_environment(report, args):
 
 
 def main(argv=None) -> int:
-    route, args = parse_args(argv)
+    _, args = parse_args(argv)
 
     # Omitted --px/--py = the run's canonical square mesh, not 1x1.  A shape
-    # that is not the job's refuses here, above every route, and the KPM
-    # route is handed the resolved shape.
+    # that is not the job's refuses here, above the solve.
     mesh_xy = create_mesh_xy_from_flags(args.px, args.py)
     args.px, args.py = tuple(int(n) for n in mesh_xy.devices.shape)
     use_tda = args.tda
-    use_rpa = args.rpa or not args.bse
-
-    if route == "kpm":
-        from . import bse_kpm
-        bse_kpm.run(bse_kpm.settings(
-            args.input, n_val=args.n_val, n_cond=args.n_cond, px=args.px,
-            py=args.py, n_moments=args.kpm_n_moments,
-            n_random=args.kpm_n_random, n_lanczos=args.kpm_n_lanczos,
-            n_windows=args.kpm_window_count, plot_file=args.kpm_plot_file,
-            rpa=use_rpa, tda=use_tda, emin_ev=args.kpm_emin_ev,
-            emax_ev=args.kpm_emax_ev))
-        return 0
 
     # Non-TDA (full BSE) now flows through the same preview via the
     # ``solve_bse_sharded(tda=False)`` dispatch -> ``bse_nontda`` (structure-

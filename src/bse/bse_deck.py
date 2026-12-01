@@ -98,10 +98,26 @@ def deck_params(deck_path: str) -> dict:
 _FEAST_FIX = ("remove the key; `full_bse = true` with `full_bse_solver = davidson` "
               "solves the full BSE")
 
+_KPM_FIX = ("remove the key; the absorption spectrum comes from `haydock = true` (or "
+            "`python -m bse.absorption_haydock`), the exciton energies from the eigensolve")
+
+#: Retirement date of the keys that were not retired 2026-11-27.
+_RETIRED_ON = dict.fromkeys(
+    ("kpm_dos", "kpm_window_count", "kpm_n_moments", "kpm_n_random", "kpm_n_lanczos",
+     "kpm_emin_ev", "kpm_emax_ev", "kpm_plot_file"), "2026-12-01")
+
 #: Input keys of retired BSE routes.  Named in an input file they refuse:
 #: an unknown key is otherwise left alone, and the run would silently be another one.
 RETIRED_KEYS = {
     # key: (what it selected, what to do instead)
+    "kpm_dos": ("the KPM density-of-states route", _KPM_FIX),
+    "kpm_window_count": ("the DOS-weighted window count of the KPM route", _KPM_FIX),
+    "kpm_n_moments": ("the Chebyshev moment count of the KPM route", _KPM_FIX),
+    "kpm_n_random": ("the stochastic trace vectors of the KPM route", _KPM_FIX),
+    "kpm_n_lanczos": ("the Lanczos steps of the KPM spectral bounds", _KPM_FIX),
+    "kpm_emin_ev": ("the lower spectral bound of the KPM route", _KPM_FIX),
+    "kpm_emax_ev": ("the upper spectral bound of the KPM route", _KPM_FIX),
+    "kpm_plot_file": ("the plot file of the KPM route", _KPM_FIX),
     "feast": ("the FEAST contour eigensolver route", _FEAST_FIX),
     "feast_n_lanczos": ("the Lanczos steps of the FEAST spectral bounds", _FEAST_FIX),
     "feast_buffer": ("the E_max buffer of the FEAST windows", _FEAST_FIX),
@@ -138,7 +154,8 @@ def refuse_retired_keys(params, named, *, error=DeckError):
     for key in sorted(named):
         if key in RETIRED_KEYS:
             what, fix = RETIRED_KEYS[key]
-            raise error(f"GATE bse_retired_key: `{key}` selected {what}, retired 2026-11-27 "
+            raise error(f"GATE bse_retired_key: `{key}` selected {what}, retired "
+                        f"{_RETIRED_ON.get(key, '2026-11-27')} "
                         f"(got: `{key} = {params.get(key)}`; want: the key absent).  "
                         f"Why: an input key no driver reads is left alone, so the run would "
                         f"silently be a different calculation.  Fix: {fix}")

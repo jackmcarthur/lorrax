@@ -66,12 +66,10 @@ The W term alone is :func:`make_w_term`; the TD-aGW interaction model
 whole TD band window, and reuses :func:`exchange_encode` /
 :func:`exchange_decode` for its G-space Hartree term.
 
-Consumers: ``bse_solve.solve_bse_sharded`` (the Davidson), ``bse_gmres`` (the
-spectral bounds), ``bse_kpm`` and the Haydock recursion.  The full (non-TDA)
+Consumers: ``bse_solve.solve_bse_sharded`` (the Davidson) and the Haydock recursion.  The full (non-TDA)
 BSE runs on the same kernels: :func:`build_bse_stack_pair_matvec` is the coupling
 block's applier, and :func:`build_bse_stack_matvec_full` is ``H [X; Y]`` as two
-of its applications in one call (KPM without TDA, ``bse_nontda``'s dense
-build).  ``bse_ring_comm.build_bse_ring_matvec_full`` is the
+of its applications in one call (``bse_nontda``'s dense build).  ``bse_ring_comm.build_bse_ring_matvec_full`` is the
 screening operator only (``w_ladder``, ``bse_w_exact``).
 ``bse_preconditioner.exchange_spin_weight`` owns the exchange weight for all.
 

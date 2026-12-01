@@ -100,7 +100,7 @@ def _log0(*a, **k):
 # finite ``max(real ε) + 1 Ry``.
 #
 # 1e3 Ry ≈ 13.6 keV is seven orders above the widest QP window this code
-# will ever see and keeps the float32 KPM leg's ΔE well inside single
+# will ever see and keeps a float32 leg's ΔE well inside single
 # precision.  ``exciton_bands`` asserts the ε_v pad is below
 # ``-0.5 * PAD_EPS_GUARD_RY``, i.e. that the loader signed it at all.
 PAD_EPS_GUARD_RY = 1.0e3

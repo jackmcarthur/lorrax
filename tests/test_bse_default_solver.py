@@ -18,8 +18,8 @@ the loader's shardings, the screened kernel real in R space (so H is Hermitian):
    passes them on 16.
 6. Margin roots locked at 1 meV (``davidson_margin_tol_mev = 1``) stop CONVERGED with the same
    lowest 8 (0.01 meV from dense) in fewer H applications than the default lock.
-7. Routes: no route key is the eigensolve (Davidson), ``kpm_dos = true`` the KPM density of
-   states; ``feast = true`` and ``feast_n_quad1`` (retired 2026-11-27) refuse.  ``GATE
+7. Routes: no route key is the eigensolve (Davidson); ``feast = true`` and ``feast_n_quad1``
+   (retired 2026-11-27) and ``kpm_dos = true`` (retired 2026-12-01) refuse.  ``GATE
    nontda_dense_size``: a non-TDA window over 4096 states refuses before the restart load.
 
 A script on a 1x1 mesh (login node, <= 4 threads) or a 2x2 mesh of four host devices
@@ -211,7 +211,7 @@ def _driver_cases(mesh, ops):
         bse_io.load_bse_data_from_restart_sharded = real_load
     routes = [route([]), route(["kpm_dos = true"]), route(["feast = true"]),
               route(["feast_n_quad1 = 6"])]
-    return {"routes": routes == ["eigensolve/davidson", "kpm", "refused", "refused"]
+    return {"routes": routes == ["eigensolve/davidson", "refused", "refused", "refused"]
             and "_DENSE_N_MAX" in dense_gate and "N=8192" in dense_gate and "full_bse" in dense_gate
             and loads == [],
             "dipole_position_fix_reaches_loader": seen.get("velocity_file") == "/toy/toy_dipole.h5"
@@ -246,7 +246,7 @@ def main() -> int:
         f"6 margin locked at 1 meV: CONVERGED, <= {TOL_MEV} meV from dense, fewer H applications":
             out["margin_lock_converged"] and out["margin_lock_vs_dense_meV"] <= TOL_MEV
             and out["margin_lock_matvecs"] < out["davidson_matvecs"],
-        "7 routes (eigensolve, kpm_dos; feast keys refuse), GATE nontda_dense_size before the load":
+        "7 routes (eigensolve; feast and kpm_dos keys refuse), GATE nontda_dense_size before the load":
             out["routes"],
     }
     ok = all(checks.values())

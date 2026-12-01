@@ -5,7 +5,6 @@ Provides the Kernel Polynomial Method (KPM) building blocks:
   - Jackson damping coefficients
   - Chebyshev moment computation via stochastic trace estimation
   - DOS reconstruction from damped moments
-  - Spectral window partitioning from a DOS
 
 No physics knowledge — works for any Hermitian operator given a matvec
 that acts on the rescaled H_tilde = (H - center) / half_width with
@@ -84,9 +83,9 @@ def make_chebyshev_recurrence(
     #
     # This used to be a single ``@jax.jit def recurrence(x_rand)`` closing over
     # ``apply_h_tilde``.  Closing over a *callable* is legal.  The problem is
-    # what the callable closes over: on the BSE path
-    # (``bse.bse_kpm.make_bse_h_tilde``) it is itself jitted and captures the
-    # nine MESH-SHARDED operands ``psi_c_X … M``.  Tracing inlines those, and
+    # what the callable closes over: when it is itself jitted and captures
+    # MESH-SHARDED operands (a distributed matvec's ``psi_c_X … M``), tracing
+    # inlines those, and
     # at P>1 jax refuses -- "Closing over jax.Array that spans non-addressable
     # devices" -- at TRACE time, before any of the P>1 ``device_get`` fixes
     # downstream can matter.
@@ -259,72 +258,3 @@ def reconstruct_dos(
 
     rho = cheb_sum / (np.pi * half_width * np.sqrt(1 - E_tilde**2))
     return rho
-
-
-# ═══════════════════════════════════════════════════════════════════════
-#  Spectral window partitioning (pure NumPy)
-# ═══════════════════════════════════════════════════════════════════════
-
-def partition_windows(
-    energy_grid: np.ndarray,
-    dos: np.ndarray,
-    n_windows: int,
-    *,
-    energy_min: float | None = None,
-    energy_max: float | None = None,
-) -> np.ndarray:
-    """Partition the spectrum into equal-weight windows from a DOS.
-
-    Integrates the DOS to build a CDF, then places window edges at
-    equal-mass quantiles.
-
-    Parameters
-    ----------
-    energy_grid : ndarray
-        Energy grid (monotone or unordered).
-    dos : ndarray
-        Density of states on the grid (same units as 1/energy_grid).
-    n_windows : int
-        Number of windows.
-    energy_min, energy_max : float, optional
-        Bounds on the grid to use.
-
-    Returns
-    -------
-    windows : ndarray of shape (n_windows, 2)
-        Window bounds [E_min, E_max] in the same units as energy_grid.
-    """
-    if n_windows < 1:
-        raise ValueError("n_windows must be >= 1")
-
-    energy_grid = np.asarray(energy_grid, dtype=float)
-    dos = np.asarray(dos, dtype=float)
-    if energy_grid.shape != dos.shape:
-        raise ValueError("energy_grid and dos must have the same shape")
-
-    mask = np.ones_like(energy_grid, dtype=bool)
-    if energy_min is not None:
-        mask &= energy_grid >= energy_min
-    if energy_max is not None:
-        mask &= energy_grid <= energy_max
-    energy_grid = energy_grid[mask]
-    dos = dos[mask]
-    if energy_grid.size < 2:
-        raise ValueError("energy grid must contain at least two points after masking")
-
-    order = np.argsort(energy_grid)
-    energy_grid = energy_grid[order]
-    dos = dos[order]
-    dos = np.maximum(dos, 0.0)
-
-    d_energy = np.diff(energy_grid)
-    avg = 0.5 * (dos[1:] + dos[:-1])
-    cdf = np.concatenate(([0.0], np.cumsum(avg * d_energy)))
-    total = cdf[-1]
-    if total <= 0.0:
-        raise ValueError("non-positive total integral; check inputs")
-
-    targets = np.linspace(0.0, total, n_windows + 1)
-    edges = np.interp(targets, cdf, energy_grid)
-
-    return np.column_stack((edges[:-1], edges[1:]))
