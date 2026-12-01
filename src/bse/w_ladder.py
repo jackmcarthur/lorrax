@@ -839,7 +839,7 @@ def prepare_ladder_head(restart_path, mesh_xy, *, input_file, head_dipole_path,
         if include_w:
             require_rpa_rung(restart_path)
         data = load_bse_data_from_restart_sharded(
-            restart_path, n_val=10**9, n_cond=10**9, mesh_xy=mesh_xy,
+            restart_path, n_val=None, n_cond=None, mesh_xy=mesh_xy,
             input_file=input_file, inject_head=False, inject_w_head=include_w,
             q0_head="diagonal", load_v_full=False, native_grid_only=True,
             need_W=include_w, exchange_channel="singlet", w_series="w_rpa")
@@ -1002,7 +1002,7 @@ def compute_wc_qwedge(
     # window the GW chi0 consumed, or the ladder resolvent is solving a smaller
     # problem than the W_R kernel it is fed (band-window parity, bse_w_exact.main).
     data = load_bse_data_from_restart_sharded(
-        restart_path, n_val=10**9, n_cond=10**9, mesh_xy=mesh_xy,
+        restart_path, n_val=None, n_cond=None, mesh_xy=mesh_xy,
         input_file=input_file, inject_head=False, inject_w_head=include_w,
         q0_head="diagonal", load_v_full=True, native_grid_only=True,
         need_W=include_w, exchange_channel="singlet", w_series="w_rpa")

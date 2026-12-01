@@ -1488,11 +1488,10 @@ def main(argv=None) -> None:
 
     # BAND-WINDOW PARITY: the Casida pair basis must span the SAME band window the
     # GW chi0 (compute_screening) consumed = ALL occupied x ALL conduction bands
-    # stored in the restart (n_val=n_occ, n_cond=nb-n_occ).  Default None -> pass a
-    # large count so the loader clamps to the full window.  A smaller hand window
+    # stored in the restart (n_val=n_occ, n_cond=nb-n_occ).  Default None -> the loader
+    # takes every band the file holds on that side.  A smaller hand window
     # would drop transitions chi0 included and fail by construction.
-    n_val = args.n_val if args.n_val is not None else 10**9
-    n_cond = args.n_cond if args.n_cond is not None else 10**9
+    n_val, n_cond = args.n_val, args.n_cond
 
     # Both the rung and the cross-check target are the stored RPA W(0).
     from file_io.restart_bundle import require_w0_series

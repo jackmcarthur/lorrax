@@ -47,6 +47,31 @@ def refuse_zero_head_densify(whead_ry_bohr3: float, fine_grid) -> None:
             f"GW grid (no kgrid_fine).")
 
 
+def require_band_counts(n_val, n_cond, n_occ: int, nb_total: int) -> tuple[int, int]:
+    """GATE bse_band_count: the window asked for must fit in the ISDF tensor file.
+
+    ``n_val`` valence bands below the ``n_occ``-th and ``n_cond`` conduction
+    bands above it, out of the file's ``nb_total`` bands.  ``None`` takes every
+    band the file holds on that side (the GW chi0 window of the ladder and the
+    W(0) cross-check).  A count above what the file holds is refused, not cut:
+    the band count a result is reported with must be the one solved.
+    """
+    have_v, have_c = int(n_occ), int(nb_total) - int(n_occ)
+    n_val = have_v if n_val is None else int(n_val)
+    n_cond = have_c if n_cond is None else int(n_cond)
+    if n_val > have_v or n_cond > have_c:
+        raise ValueError(
+            f"GATE bse_band_count: got {n_val} valence and {n_cond} conduction bands "
+            f"(number_val_bands_fine / number_cond_bands_fine; number_val_bands / "
+            f"number_cond_bands for the kernel export); the ISDF tensor file holds "
+            f"{int(nb_total)} bands with {have_v} occupied, so at most {have_v} valence "
+            f"and {have_c} conduction bands.  why: the band count a result is reported "
+            f"with must be the one solved; cutting it to what the file holds would "
+            f"make a band-convergence statement from the input file false.  fix: ask for at most {have_v} valence "
+            f"and {have_c} conduction bands, or rerun GW with more bands.")
+    return n_val, n_cond
+
+
 def no_w_operand(mesh_xy: Mesh) -> jax.Array:
     """The W slot of a kernel without the screened direct term: a (p_x, p_y, 1, 1, 1)
     zero tile at ``P('x','y',None,None,None)``.  No matvec reads it (``kernel='rpa'``
@@ -132,8 +157,8 @@ def _pad_first_two_axes(x: jax.Array, target: int) -> jax.Array:
 
 def load_bse_data_from_restart_sharded(
     restart_file: str,
-    n_val: int = 4,
-    n_cond: int = 4,
+    n_val: Optional[int] = 4,
+    n_cond: Optional[int] = 4,
     fermi_energy: float = 0.0,
     mesh_xy: Optional[Mesh] = None,
     pad_bands: bool = True,
@@ -169,6 +194,9 @@ def load_bse_data_from_restart_sharded(
     w_series: Optional[str] = None,
 ) -> dict:
     """Load BSE tensors from canonical gw_jax restart state (psi_parent_y/enk_full).
+
+    ``n_val`` / ``n_cond`` above what the file holds are refused
+    (:func:`require_band_counts`); ``None`` takes every band on that side.
 
     ``exchange_channel`` is recorded in the returned plain-array bundle.
     None resolves the existing optical deck choice, or singlet without a
@@ -293,8 +321,8 @@ def load_bse_data_from_restart_sharded(
         w0_ready = True
     n_occ = resolve_n_occ(enk_full, n_occ=n_occ, input_file=input_file,
         fermi_energy=fermi_energy if fermi_energy != 0.0 else None)
-    nb_total = header["logical_band_count"]
-    n_val, n_cond = min(n_val, n_occ), min(n_cond, nb_total-n_occ)
+    n_val, n_cond = require_band_counts(n_val, n_cond, n_occ,
+                                        header["logical_band_count"])
     if n_val <= 0 or n_cond <= 0:
         raise ValueError("BSE window contains no valence or conduction states")
     # ── Is a coarse→fine densification pending?  Resolved before the window
