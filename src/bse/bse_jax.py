@@ -923,7 +923,8 @@ def parse_args(argv=None):
     args.input, args.px, args.py = cli.input, cli.px, cli.py
     args.report_file = cli.report_file
     if cli.out_prefix is not None:
-        args.haydock_out_prefix = cli.out_prefix
+        # --out-prefix P names the spectra P_*.dat and the Haydock files P_haydock*
+        args.haydock_out_prefix = f"{cli.out_prefix}_haydock"
     args.deck_named = frozenset(named)
     by_key = key_of(BSE_KEYS)
     name = lambda dest: "eqp_corrections" if dest == "eqp" else by_key(dest)  # noqa: E731

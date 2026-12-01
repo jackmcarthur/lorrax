@@ -214,8 +214,9 @@ def write_haydock_outputs(*, out_prefix, directions, labels, alphas, betas, norm
         return
     out_prefix_p = Path(out_prefix)
     for col, label in enumerate(labels):
-        name = ("absorption_haydock_eh.dat" if label == "e"
-                else f"absorption_haydock_{label}_eh.dat")
+        # every Haydock file carries the prefix: <prefix>_b1_eh.dat ... and <prefix>.h5
+        name = (f"{out_prefix_p.name}_eh.dat" if label == "e"
+                else f"{out_prefix_p.name}_{label}_eh.dat")
         out_dat = out_prefix_p.with_name(name)
         # BerkeleyGW's four header lines only; the run's facts go to the log
         # and to the .h5 below.
