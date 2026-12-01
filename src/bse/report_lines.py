@@ -191,7 +191,7 @@ def exciton_band_table(path_ev, Qpath, node_idx, node_labels, *,
 
 
 def exciton_band_results_lines(path_ev, Qpath, node_idx, node_labels, *,
-                               n_extra: int = 0, hermiticity: str,
+                               hermiticity: str,
                                certificate: str, files: str) -> list[str]:
     """The exciton-band RESULTS block: the per-Q table, then the lowest level,
     the energy range, the alpha-Hermiticity verdict, the refit certificate
@@ -202,8 +202,7 @@ def exciton_band_results_lines(path_ev, Qpath, node_idx, node_labels, *,
     iq, _ = np.unravel_index(int(np.argmin(levels)), levels.shape)
     where = labels.get(int(iq)) or f"iQ {int(iq) + 1}"
     rows = [
-        ("levels", f"{n_eig} per Q at {n_q} path points"
-                   + (f" (+{int(n_extra)} extra Q, in the .dat file)" if n_extra else "")),
+        ("levels", f"{n_eig} per Q at {n_q} path points"),
         ("lowest E_S", f"{float(levels.min()):.5f} eV at {where}"
                        + (f" (iQ {int(iq) + 1})" if labels.get(int(iq)) else "")),
         ("energy range", f"{float(levels.min()):.5f} .. {float(levels.max()):.5f} eV"),

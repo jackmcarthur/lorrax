@@ -51,9 +51,8 @@ def test_exchange_storage_preflight_reads_counts_and_precedes_wavefunctions(tmp_
     monkeypatch.setattr(h5py.Dataset, "__getitem__", scalar_metadata)
     assert owner(restart, "ongrid", (3, 3, 1)) == "" and not seen
     assert owner(restart, "refit", (3, 3, 1)) == str(zeta)
-    for mode in ("interp", "both"):
-        with pytest.raises(SystemExit, match=r"3 of 9.*--vq-mode=refit"):
-            owner(restart, mode, (3, 3, 1))
+    with pytest.raises(SystemExit, match=r"3 of 9.*--vq-mode=refit"):
+        owner(restart, "interp", (3, 3, 1))
     with pytest.raises(SystemExit, match="coarse WFN grid"):
         owner(restart, "refit", (9, 1, 1))
     _zeta(zeta, 9)

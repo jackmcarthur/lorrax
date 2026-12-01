@@ -88,6 +88,11 @@ DECK_VALUES: dict[tuple[str, str, str], str | Rename] = {
 #: ``--old v`` are all refused before the driver's parser runs.
 CLI_FLAGS: dict[tuple[str, str], str | Rename] = {}
 
+#: Command-line flag values: {(program, flag, old value): Rename}.  A flag that
+#: stays but lost one of its values; ``--flag value`` and ``--flag=value`` are
+#: both refused before the driver's parser runs.
+CLI_VALUES: dict[tuple[str, str, str], Rename] = {}
+
 _BSE_SOLVERS = ("bse.bse_jax", "bse.exciton_bands")
 
 #: The flags of the FEAST route (``--feast``, ``--feast-*``, ``--gmres-*``).
@@ -192,6 +197,20 @@ _bse_flags(("bse.exciton_bands",), {
     # 2026-10-22: it picked the Γ cell of the c1 head model, removed with c1.
     "--w-head-gamma-cell": Rename("", "it tuned the removed c1 head model; srlr is the "
                                       "only model"),
+    # 2026-12-01: the diagnostic and duplicate flags.
+    "--refit-points": Rename("", "retired 2026-12-01 with --vq-mode both; run --vq-mode refit"),
+    "--rerun-check": Rename("", "retired 2026-12-01; the Q scan is solved once"),
+    "--skip-rerun-check": Rename("", "retired 2026-12-01; the Q scan is always solved once, "
+                                     "so drop the flag"),
+    "--extra-q": Rename("", "retired 2026-12-01; add the Q to the K_POINTS crystal_b path"),
+    "--head-minibz-average": Rename("head_minibz_average", "retired 2026-12-01; set "
+                                    "`head_minibz_average = true` in the input file"),
+    "--w-head-densify": Rename("w_head_densify", "retired 2026-12-01; srlr is the only "
+                                                 "value, so drop it"),
+})
+CLI_VALUES.update({
+    ("bse.exciton_bands", "--vq-mode", "both"): Rename(
+        "", "retired 2026-12-01 (interpolation with refit spot checks); run `--vq-mode refit`"),
 })
 # kernel.x's names for the exported kernel (bsemat_cli writes absorption.x's
 # bsemat.h5): deck keys, as kernel.inp's.
@@ -291,15 +310,22 @@ def main_program() -> str:
 
 def old_cli_flags(argv: list[str], program: str | None = None) -> list[str]:
     """One refusal line per old flag of :data:`CLI_FLAGS` in ``argv`` (no program name)."""
-    if not CLI_FLAGS:
+    if not CLI_FLAGS and not CLI_VALUES:
         return []
     program = main_program() if program is None else program
     rows = {old: v for (prog, old), v in CLI_FLAGS.items() if prog in ("*", program)}
+    values = {(flag, val): v for (prog, flag, val), v in CLI_VALUES.items()
+              if prog in ("*", program)}
     lines = []
-    for arg in argv:
-        flag = arg.partition("=")[0]
+    for i, arg in enumerate(argv):
+        flag, eq, value = arg.partition("=")
         if arg.startswith("--") and flag in rows:
             lines.append(refusal(flag, rows[flag], flag=True))
+        elif arg.startswith("--") and values:
+            if not eq and i + 1 < len(argv):
+                value = argv[i + 1]
+            if (flag, value) in values:
+                lines.append(refusal(f"{flag} {value}", values[(flag, value)], flag=True))
     return lines
 
 

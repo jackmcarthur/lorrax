@@ -48,10 +48,6 @@ The rest of this docstring describes both:
                             with the PRODUCER's own Coulomb entry point, so it is
                             the arbitrary-Q exchange a bulk crystal runs,
                             not merely a checking mode.
-      ``--vq-mode=both``    interp on the full path + refit on
-                            ``--refit-points`` spot checks, solved in the
-                            SAME compiled scan (extra scan rows) so the
-                            interp-vs-refit ΔE_S table is apples-to-apples.
       ``--vq-mode=ongrid``  no model at all: the stored ``V_qmunu[wrap(+Q)]``
                             tile, exact, but only at Q on the coarse
                             exchange-tile grid — which ``--q-per-segment``
@@ -99,9 +95,9 @@ The rest of this docstring describes both:
     Interpolated V_Q are Hermitized (0.5(V+V^H)) — commutes with the pair
     contraction; the anti-Hermitian residue is stencil noise.
 
-Outputs: ``<prefix>.dat`` (path distance, Q, lowest n_eig in eV, labeled
-header; refit rows flagged) and ``<prefix>.png`` (bands along the path,
-high-symmetry ticks; refit spot checks overlaid as markers).
+Outputs: ``<prefix>.dat`` (path distance, Q, the route that produced each
+row, lowest n_eig in eV, labeled header) and ``<prefix>.png`` (bands along
+the path, high-symmetry ticks).
 
 Band-pad guard: mesh padding adds ψ=0 conduction/valence slots; with ε=0
 they would alias into the LOW spectrum (ε_c,pad − ε_v ≈ −ε_v).  Pad
@@ -110,7 +106,7 @@ pad transitions then sit at +2e3 Ry, harmless to the lowest n_eig.  (No-op
 at 1×1 mesh: there are no pads.)
 
 Run (never on a login node; module-free srun+shifter runner):
-    python -m bse.exciton_bands -i cohsex.in --vq-mode both --refit-points 0,8,15,22,29
+    python -m bse.exciton_bands -i cohsex.in --vq-mode refit
 The input file must carry a K_POINTS crystal_b block (the Q path) and the BSE
 deck keys it shares with bse.bse_jax (number_val_bands_fine,
 number_cond_bands_fine, number_eigenvalues, solver, eqp_corrections ...).
@@ -956,7 +952,7 @@ def require_zeta_for_interp(restart_file, vq_mode, kgrid) -> str:
         if storage['n_q'] > full:
             raise SystemExit(
                 f"exciton_bands: ζ has {storage['n_q']} rows for a {full}-q grid: {path}")
-        if vq_mode in ('interp', 'both') and storage['n_q'] != full:
+        if vq_mode == 'interp' and storage['n_q'] != full:
             raise SystemExit(
                 f"exciton_bands: --vq-mode={vq_mode} requires full-BZ ζ "
                 f"storage, but {path} contains {storage['n_q']} of {full} q "
@@ -1381,11 +1377,10 @@ _PROBE_TICK = None      # instrument: set by an out-of-tree profiling probe
 def settings_rows(args, *, source) -> tuple:
     """The exciton-band SETTINGS rows from the command line and the deck;
     ``source(*names)`` says where each came from."""
-    rerun = rerun_check_enabled(args)
     return (
         Setting("--vq-mode", str(args.vq_mode), source("--vq-mode"),
                 "exchange V_Q of the finite-Q BSE (D_Q + V_Q - W); other "
-                "choices interp, refit, both, ongrid"),
+                "choices interp, refit, ongrid"),
         Setting("full_bse", "true" if getattr(args, "full_bse", False) else "false",
                 source("full_bse"),
                 (f"full BSE at every Q, K = [[A(Q), B(Q)], [B(Q)^H, conj A(-Q)]]; "
@@ -1411,9 +1406,6 @@ def settings_rows(args, *, source) -> tuple:
                 f"refit certificate gate {CERT_TOL_BY_GRADE[args.cert_grade]:g} meV"
                 if args.cert_grade in CERT_TOL_BY_GRADE else
                 "refit certificate: " + policy(args.cert_grade, tuple(CERT_TOL_BY_GRADE))),
-        Setting("--rerun-check", "on" if rerun else "off", source("--rerun-check"),
-                "the Q scan is solved twice, a reproducibility check" if rerun
-                else "the Q scan is solved once"),
     )
 
 
@@ -1427,32 +1419,6 @@ def _settings_source(args):
             return deck(*names)
         return ProductionReport.flag_source(*names)
     return source
-
-
-def rerun_check_enabled(args) -> bool:
-    """Is the diagnostic warm re-run of the solve scan switched on?
-
-    The re-run is a pure reproducibility assert: it re-solves the ENTIRE Q
-    scan a second time and compares the two tables.  It buys no physics, and
-    it was measured at **37.7 % of driver wall** at P=4 / 41 Q (and 38.1 % at
-    P=64 / 91 Q, job 7882533) — the single largest row in the stage table.
-    That is why the default flipped OFF on 2026-08-08 and the check now has to
-    be asked for, with ``--rerun-check``.
-
-    ``--skip-rerun-check`` predates the flip and is still accepted, because
-    the campaign harnesses and the archived launch recipes pass it.  It now
-    *names* the default instead of changing it, and it still wins if both
-    flags are given: a flag whose name says "skip" must never switch the
-    re-run on.
-
-    This predicate is the ONE place the decision is taken — the driver calls
-    it rather than inlining the boolean, so that
-    ``tests/test_exciton_bands_rerun_default.py`` gates the expression the
-    driver actually evaluates rather than a copy of it.
-    """
-    if getattr(args, "skip_rerun_check", False):
-        return False
-    return bool(getattr(args, "rerun_check", False))
 
 
 #: Deck key -> setting: the BSE keys this driver shares with bse.bse_jax
@@ -1657,11 +1623,8 @@ def build_parser():
                          "cheap; it is the htransform ψ_c(k+Q) cache that "
                          "grows linearly, and that is what to watch on a "
                          "densified (kgrid_fine) bundle.")
-    ap.add_argument("--vq-mode", choices=("interp", "refit", "both", "ongrid"),
+    ap.add_argument("--vq-mode", choices=("interp", "refit", "ongrid"),
                     default="interp")
-    ap.add_argument("--refit-points", type=str, default=None,
-                    help="comma list of path indices to refit "
-                         "(vq-mode=both; default ~5 evenly spaced)")
     ap.add_argument("--refit-window", choices=("zeta", "bse"), default="zeta",
                     help="which band window the per-Q exchange REFIT fits "
                          "zeta' on.  'zeta' (default, unchanged): the "
@@ -1736,41 +1699,11 @@ def build_parser():
                          "can collapse off-grid eps_c(k+Q) by eV).")
     ap.add_argument("--alpha", type=float, default=vq_interp.ALPHA)
     ap.add_argument("--eps-tik", type=float, default=vq_interp.EPS_TIK)
-    ap.add_argument("--head-minibz-average", action="store_true", default=None,
-                    help="Per-Q mini-BZ Coulomb head cell-averaging: replace "
-                         "the finite-Q exchange head POINT value v(Q+G*) with "
-                         "the mini-BZ cell average <v_LR(Q+G*)>_mBZ (fixes the "
-                         "4-13%% near-Γ/zone-boundary head error, "
-                         "arbitrary_q_bse.md §16.4).  Overrides the cohsex.in "
-                         "``head_minibz_average`` key; default (unset) uses it.")
     ap.add_argument("--px", type=int, default=None,
                     help="mesh rows; default = the run's square startup mesh")
     ap.add_argument("--py", type=int, default=None,
                     help="mesh columns; must equal --px, and px*py must be "
                          "the job's device count")
-    ap.add_argument("--rerun-check", action="store_true",
-                    help="RUN the diagnostic warm re-run of the solve scan "
-                         "(reproducibility assert + dispatch-only per-Q "
-                         "timing).  OFF by default since 2026-08-08: the "
-                         "re-run is a full second solve pass and measured "
-                         "37.7%% of driver wall at P=4/41 Q.  Ask for it when "
-                         "a configuration is new or under suspicion.")
-    ap.add_argument("--skip-rerun-check", action="store_true",
-                    help="skip the diagnostic warm re-run.  This is now the "
-                         "DEFAULT and the flag is a no-op kept so existing "
-                         "harnesses and launch recipes keep parsing; it wins "
-                         "over --rerun-check if both are passed.")
-    ap.add_argument("--extra-q", type=str, default=None,
-                    help="';'-separated extra fractional Q (each 'x,y,z') "
-                         "appended to the path and solved in the SAME scan "
-                         "(one compile, no extra cost per point beyond the "
-                         "scan row).  They are NOT plotted; they are written "
-                         "to the .dat with mode 'extra'.  The intended use is "
-                         "the reference-free SYMMETRY test: pass the "
-                         "point-group images of a few off-grid path Q — "
-                         "symmetry-equivalent Q must give identical E_S, so "
-                         "any disagreement is off-grid interpolation error, "
-                         "and its size localises the leg.")
     ap.add_argument("--out-prefix", type=str, default="exciton_bands")
     ap.add_argument(
         "--report-file", type=str, default=None,
@@ -1782,12 +1715,6 @@ def build_parser():
                          "fine grid (trig interpolation) for the direct term.  Enables cheap "
                          "coarse-W + fine exciton sampling.  Default (unset) "
                          "keeps the native fine W byte-identical.")
-    ap.add_argument("--w-head-densify", type=str, default=None,
-                    help="The coarse→fine W interpolation: 'srlr', the only "
-                         "model (W's long-range part fitted on the coarse "
-                         "sub-grid and added back at every fine q).  The old "
-                         "'c1' and 'legacy' refuse.  No effect without "
-                         "--w-coarse-grid.")
     return ap
 
 
@@ -2065,19 +1992,8 @@ def main(argv=None):
             wfn, params)
         Qpath = np.asarray(kpath_frac, dtype=np.float64)
         nQ_path = Qpath.shape[0]
-        # --extra-q rows ride the SAME scan (extra xs rows, one compile).  They are
-        # appended to Qpath so every Q-dependent stage — htransform caches, V_Q,
-        # the solve — treats them exactly like path points; only the plot and the
-        # path-distance axis stop at nQ_path.
-        Q_extra = np.zeros((0, 3))
-        if args.extra_q:
-            Q_extra = np.array([[float(v) for v in seg.split(",")]
-                                for seg in args.extra_q.split(";") if seg.strip()],
-                               dtype=np.float64)
-            Qpath = np.concatenate([Qpath, Q_extra], axis=0)
-            log(f"  +{Q_extra.shape[0]} --extra-q point(s) appended to the scan")
-        nQ = Qpath.shape[0]
-        log(f"Q path: {nQ_path} path points (+{nQ - nQ_path} extra), nodes at "
+        nQ = nQ_path
+        log(f"Q path: {nQ_path} path points, nodes at "
             f"{list(map(int, node_idx))} labels {node_labels}")
         tick("htransform_setup", t0)
         if len(_path_rank_records) != 1:
@@ -2087,9 +2003,7 @@ def main(argv=None):
         _record_htransform_receipts("exciton_bands.path_htransform",
                                     _path_rank_records)
         stage_row("Q path", "\n".join(
-            [f"{int(nQ_path)} points" + (f" (+{int(nQ - nQ_path)} extra)"
-                                         if nQ > nQ_path else "")]
-            + path_node_lines(Qpath, node_idx, node_labels)))
+            [f"{int(nQ_path)} points"] + path_node_lines(Qpath, node_idx, node_labels)))
 
         # ── conduction caches ψ_c(k+Q), ε_c(k+Q) for the whole path ──────────
         # fH is built from every band of ``ctilde``; the BSE conduction bands
@@ -2206,11 +2120,8 @@ def main(argv=None):
         if args.refit_window == "bse" and not pure_refit:
             raise SystemExit(
                 f"exciton_bands: --refit-window=bse only means anything under "
-                f"--vq-mode=refit, and this run is --vq-mode={args.vq_mode}.  In "
-                f"--vq-mode=both the refit rows are the GROUND TRUTH the "
-                f"interpolation model is scored against, so re-fitting them on a "
-                f"different window would score interp against a moved reference; "
-                f"in ongrid/interp no refit runs at all.")
+                f"--vq-mode=refit, and this run is --vq-mode={args.vq_mode}: in "
+                f"ongrid/interp no refit runs at all.")
         kgrid_bse = np.array([nkx, nky, nkz], dtype=np.int64)
         # WHICH GRID INDEXES THE EXCHANGE TILES.  Normally the bundle's own.  After
         # a ``kgrid_fine`` coarse→fine densification the bundle's grid is the FINE
@@ -2258,11 +2169,9 @@ def main(argv=None):
             head_mbz = False
             zx = prep = eval_vq = pinvF = coeffs_packed = None
         else:
-            # Per-Q mini-BZ head cell-averaging: CLI --head-minibz-average overrides
-            # the cohsex.in ``head_minibz_average`` key (default off = point value).
-            head_mbz = (bool(args.head_minibz_average)
-                        if args.head_minibz_average is not None
-                        else bool(params.get("head_minibz_average", False)))
+            # Per-Q mini-BZ head cell-averaging: the deck's ``head_minibz_average``
+            # key (default off = point value).
+            head_mbz = bool(params.get("head_minibz_average", False))
             log(f"  arbitrary-Q head: {'mini-BZ cell average' if head_mbz else 'point value'} "
                 f"(head_minibz_average={head_mbz})")
             if pure_refit:
@@ -2278,18 +2187,17 @@ def main(argv=None):
                 prep = eval_vq = pinvF = coeffs_packed = None
                 if head_mbz:
                     raise SystemExit(
-                        "exciton_bands: --head-minibz-average needs the "
+                        "exciton_bands: head_minibz_average needs the "
                         "interpolation model's long-range pieces (minibz_head_vlr "
                         "reads prep), which --vq-mode=refit does not build.  The "
                         "refit keeps the full v(Q+G) including G=0 at every Q, "
-                        "which is the pointwise head this flag would replace.")
+                        "which is the pointwise head this key would replace.")
             else:
                 vqm = vq_interp.build_vq_evaluator(
                     restart_file, mesh_xy, n_rmu_pad, input_file=args.input, alpha=args.alpha,
                     eps_tik=args.eps_tik, eigh_backend=args.eigh_backend,
                     distrib_la_batched_route=args.distrib_la_batched_route,
-                    head_minibz_average=head_mbz, log_fn=log,
-                    run_diagnostics=bool(params["sigma_freq_debug_output"]))
+                    head_minibz_average=head_mbz, log_fn=log)
                 zx, prep = vqm.zx, vqm.prep
                 eval_vq, pinvF, coeffs_packed = (vqm.eval_vq, vqm.pinvF,
                                                  vqm.coeffs_packed)
@@ -2464,24 +2372,10 @@ def main(argv=None):
             tick("refit_prepare_and_null", t0)
 
         t0 = time.time()
-        refit_idx = []
-        if args.vq_mode == "both":
-            refit_idx = (sorted({int(s) for s in args.refit_points.split(",")
-                                 if s.strip() != ""}) if args.refit_points
-                         else sorted({int(i) for i in
-                                      np.linspace(1, nQ - 2, 5).round()}))
-            rst = vq_interp.refit_prepare(args.input, mesh_xy, zx,
-                                          r_chunk=args.refit_r_chunk,
-                                          policy=zx.get("policy"),
-                                          keep_idx=keep_idx,
-                                          n_guard=args.refit_guard_bands,
-                                          distrib_la_batched_route=(
-                                              args.distrib_la_batched_route))
         # V_Q at every solve row.  Row order, fixed by exchange_tiles:
-        #   [0, nQ)                                   the path (+ --extra-q)
+        #   [0, nQ)                                   the path
         #   [nQ, nQ + n_cert)                         certification twins, stored
         #                                             tile at cert_idx[j]
-        #   [nQ + n_cert, nQ + n_cert + n_refit)      --vq-mode=both refit spots
         V_stack, M_stack, head_scalars, n_eval_calls = exchange_tiles(
             Qpath, route=("ongrid" if ongrid else
                           "refit" if pure_refit else "interp"),
@@ -2491,7 +2385,6 @@ def main(argv=None):
             interp=(None if ongrid or pure_refit else
                     (zx, prep, eval_vq, pinvF, coeffs_packed)),
             head_mbz=head_mbz, alpha=args.alpha, cert_idx=cert_idx,
-            both_refit=(zx, rst) if refit_idx else None, both_idx=refit_idx,
             log_fn=log)
         if pure_refit:
             log(f"  exchange: per-Q ζ REFIT at all {n_eval_calls} finite Q "
@@ -2501,7 +2394,7 @@ def main(argv=None):
                    f"ζ' on bands {rst['window_abs']}; certification is the "
                    f"contracted eigenvalue gate after the scan"))
         n_cert = len(cert_idx)
-        n_solve = nQ + n_cert + len(refit_idx)
+        n_solve = nQ + n_cert
         for iQ, hv, trM in head_scalars[:4]:
             log(f"  [head-tensor] Q#{iQ}: <v_LR>_mBZ = {hv:.6f}, "
                 f"tr M_ab = {trM * RY2EV:.6e} eV/bohr^2")
@@ -2511,13 +2404,13 @@ def main(argv=None):
         stages.result(f"V_Q tiles at {nQ} Q" + (f" (+{n_cert} certification twins)"
                                                 if n_cert else ""))
 
-        # cert twins and refit rows reuse their Q's conduction caches: extend the
-        # scan xs in the row order fixed above.  This is what makes the twin an
-        # exchange-only comparison — the ψ_c(k+Q), ε_c(k+Q) operands are literally
-        # the same rows, not a recomputation of them.
-        if cert_idx or refit_idx:
+        # cert twins reuse their Q's conduction caches: extend the scan xs in the
+        # row order fixed above.  This is what makes the twin an exchange-only
+        # comparison — the ψ_c(k+Q), ε_c(k+Q) operands are literally the same
+        # rows, not a recomputation of them.
+        if cert_idx:
             psi_cQ_X, psi_cQ_Y, eps_cQ = _take_rows(
-                list(range(nQ)) + list(cert_idx) + refit_idx, psi_cQ_X, psi_cQ_Y, eps_cQ, partner)
+                list(range(nQ)) + list(cert_idx), psi_cQ_X, psi_cQ_Y, eps_cQ, partner)
 
         # ── W_R once (the k-convolution router's k-minor factory), then the single-compile scan ──
         stages.begin(4, "Direct kernel W_R and the Q-scan solver",
@@ -2566,7 +2459,7 @@ def main(argv=None):
                 # Γ is on both grids and stays exact; its screened head is the
                 # loader's exact diagonal ``data["q0_head_ry"]``, not on W_q.
                 from .bse_densify import _add_rank_lr, _srlr_terms, densify_w
-                w_head_mode = resolve_w_head_densify(args.w_head_densify, params)
+                w_head_mode = resolve_w_head_densify(None, params)
                 W_q, data["W_q"] = data["W_q"], None
                 r_mu, _geom = _w_tile_gauge(
                     wfn, centroids_path, keep_idx, n_rmu, restart_file, log)
@@ -2631,39 +2524,11 @@ def main(argv=None):
         evs_all = _gather_host(evs_dev)                   # (n_solve, n_eig) Ry
         t_first = time.time() - t_c0
         tick("solve_scan_cold", t_c0)
-        if rerun_check_enabled(args):
-            # warm re-run: census-clean per-Q cost + reproducibility assert.
-            # Pure diagnostic — it re-executes the ENTIRE Q scan a second time.
-            # Measured share of the wall when it is on: 1767.17 s of a 4633.36 s
-            # run = 38.1% at P=64/91 Q (job 7882533), 47.74 s of 126.46 s = 37.7%
-            # at P=4/41 Q — the single largest row in the table either way.  Which
-            # is why it is OFF unless ``--rerun-check`` asks for it; see
-            # ``rerun_check_enabled`` for the whole decision.
-            t_w0 = time.time()
-            evs2 = _gather_host(
-                solver(psi_cQ_X, psi_cQ_Y, eps_cQ, V_stack,
-                       data["psi_v_X"], data["psi_v_Y"], data["eps_v"], W_R,
-                       *head_args, **({} if partner is None else {"partner": partner}))[0])
-            t_warm = time.time() - t_w0
-            tick("solve_scan_warm", t_w0)
-            assert np.allclose(evs2, evs_all, atol=1e-10), \
-                "scan re-run not reproducible"
-            log(f"solve_path: cold {t_first:.2f}s (incl. ONE compile), warm "
-                f"{t_warm:.2f}s = {t_warm/n_solve*1e3:.1f} ms/Q over {n_solve} Q")
-            log(f"  [diagnostic cost] the warm re-run is a REPRODUCIBILITY CHECK, "
-                f"not physics: it re-solves all {n_solve} Q and is "
-                f"{100.0*t_warm/max(time.time()-t_wall, 1e-9):.0f}% of the wall so "
-                f"far.  Drop --rerun-check once this configuration is trusted.")
-        else:
-            log(f"solve_path: cold {t_first:.2f}s (incl. ONE compile) over "
-                f"{n_solve} Q; warm re-run check SKIPPED (the default since "
-                f"2026-08-08 — pass --rerun-check to run it)")
+        log(f"solve_path: cold {t_first:.2f}s (incl. ONE compile) over {n_solve} Q")
         # (The Davidson route is priced in bse_solve.)
         t_out0 = time.time()
 
         evs_path = evs_all[:nQ]
-        evs_refit = {iQ: evs_all[nQ + n_cert + j]
-                     for j, iQ in enumerate(refit_idx)}
 
         # ── THE CONTRACTED CERTIFICATION, before a single number is written.
         #    Refit route (already in ``evs_path``) against stored route (the twin
@@ -2689,7 +2554,7 @@ def main(argv=None):
         if cert_worst is not None:
             _cert_text = (f"{args.cert_grade} grade: worst {float(cert_worst):.5f} meV "
                           f"over {len(cert_rows)} on-grid Q points")
-        elif args.vq_mode in ("refit", "both"):
+        elif args.vq_mode == "refit":
             _cert_text = ("tile-level certification completed for the producer "
                           "zeta window")
         else:
@@ -2760,37 +2625,18 @@ def main(argv=None):
                 fh.write("# iQ  s_path  Qx  Qy  Qz  mode  E_1..E_neig (eV)\n")
                 for iQ in range(nQ):
                     row = " ".join(f"{e*RY2EV:.6f}" for e in evs_path[iQ])
-                    # extras have no path distance: reuse the last path x so the
-                    # column stays numeric, and flag them in the mode column.
-                    sx = x_path[iQ] if iQ < nQ_path else x_path[nQ_path - 1]
-                    mode = "interp" if iQ < nQ_path else "extra "
-                    fh.write(f"{iQ:4d} {sx:.6f} "
-                             f"{Qpath[iQ][0]: .6f} {Qpath[iQ][1]: .6f} "
-                             f"{Qpath[iQ][2]: .6f} {mode} {row}\n")
-                for iQ in refit_idx:
-                    row = " ".join(f"{e*RY2EV:.6f}" for e in evs_refit[iQ])
+                    mode = "interp"
                     fh.write(f"{iQ:4d} {x_path[iQ]:.6f} "
                              f"{Qpath[iQ][0]: .6f} {Qpath[iQ][1]: .6f} "
-                             f"{Qpath[iQ][2]: .6f} refit  {row}\n")
+                             f"{Qpath[iQ][2]: .6f} {mode} {row}\n")
             np.savetxt(
                 args.out_prefix + "_continuum.dat",
-                np.column_stack((np.arange(nQ), np.concatenate((x_path,
-                    np.full(nQ - nQ_path, x_path[-1]))), Qpath, _continuum_ev)),
+                np.column_stack((np.arange(nQ), x_path, Qpath, _continuum_ev)),
                 fmt=("%4d", "%.9f", "%.9f", "%.9f", "%.9f", "%.9f"),
                 header=("Independent-particle QP continuum before the W-head kernel shift\n"
                         + provenance_header().strip("# \n")
                         + "\niQ s_path Qx Qy Qz Econt_eV"))
             _LOGGER.info(f"Wrote {dat} and {args.out_prefix}_continuum.dat")
-
-            if refit_idx:
-                _LOGGER.info("\ninterp vs refit (ground truth) at spot-check Q:")
-                hdr = f"{'iQ':>4} {'s':>8} " + " ".join(
-                    f"{'dE'+str(j+1)+'(meV)':>10}" for j in range(args.n_eig))
-                _LOGGER.info(hdr)
-                for iQ in refit_idx:
-                    d = (evs_path[iQ] - evs_refit[iQ]) * RY2EV * 1e3
-                    _LOGGER.info(f"{iQ:4d} {x_path[iQ]:8.4f} "
-                                 + " ".join(f"{v:10.3f}" for v in d))
 
             # plot (Agg; no display)
             import matplotlib
@@ -2800,10 +2646,6 @@ def main(argv=None):
             for b in range(args.n_eig):
                 ax.plot(x_path, evs_path[:nQ_path, b] * RY2EV, lw=1.2, color="C0",
                         alpha=0.9, label="interp" if b == 0 else None)
-            for iQ in refit_idx:
-                ax.scatter(np.full(args.n_eig, x_path[iQ]), evs_refit[iQ] * RY2EV,
-                           s=22, facecolors="none", edgecolors="C3", zorder=5,
-                           label="refit (ground truth)" if iQ == refit_idx[0] else None)
             ticks = x_path[np.asarray(node_idx, dtype=int)]
             for xpos in ticks:
                 ax.axvline(xpos, color="k", lw=0.6, alpha=0.3)
@@ -2846,7 +2688,6 @@ def main(argv=None):
         stages.end()
         report.emit_lines(exciton_band_results_lines(
             _path_ev, Qpath[:nQ_path], node_idx, node_labels,
-            n_extra=int(nQ - nQ_path),
             hermiticity=(f"not tested (Davidson; every Q's residual below "
                          f"{float(args.davidson_tol_mev):g} meV)"),
             certificate=_cert_text,
@@ -2854,7 +2695,7 @@ def main(argv=None):
                   f"{os.path.basename(args.out_prefix)}.png"))
 
         # LEAVE TOGETHER.  Everything above this line inside ``if _rank0`` — the
-        # .dat write, the interp-vs-refit table, matplotlib — is rank-0 only and
+        # .dat write, matplotlib — is rank-0 only and
         # takes seconds.  Without this barrier ranks 1..P-1 return from main(),
         # exit, and tear their MPI process down while rank 0 is still in
         # matplotlib; MPI aborts the surviving rank and the job exits 134 (SIGABRT)

@@ -2508,7 +2508,6 @@ def refit_prepare(input_file: str, mesh_xy: Mesh, zx, log_fn=log.debug,
             "r_chunk": int(r_chunk), "galerkin_rel": gal,
             "galerkin_rel_zeta": gal_zeta,
             "rank": rank,
-            "gflat_chunk_size": int(params.get("gflat_chunk_size", 0)),
             "distrib_la_batched_route": _distrib_la_batched_route,
             "v_on_set": v_on_set}
 
@@ -2863,8 +2862,7 @@ def refit_vq(zx, rst, q_tile_frac, mesh_xy: Mesh, log_fn=log.debug,
             rchunk=zeta_chunk, gflat_acc=gflat_acc, mesh=mesh_xy,
             fft_grid=(zx["nx"], zx["ny"], zx["nz"]), r0=r0,
             sphere_idx=sphere_idx, qvec_frac=qw[None, :],
-            norm="backward",
-            chunk_size=(rst["gflat_chunk_size"] or None))
+            norm="backward")
         del basis_chunk, psi_parts, Z, zeta_chunk
     if receipt:
         rst["galerkin_rel"], rst["galerkin_rel_zeta"] = (

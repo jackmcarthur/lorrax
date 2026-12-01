@@ -83,8 +83,8 @@ def test_native_exchange_and_certificate_match_plane_wave_sum(monkeypatch, route
         V_q0=gamma, V_ongrid=stored, kgrid_vq=grid, n_rmu=n, n_rmu_pad=n,
         refit=(None, None), interp=(None, {"V_SRc": None},
             lambda momentum, *_a: metric(momentum), None, None),
-        cert_idx=(0,), both_refit=(None, None), both_idx=(0,))
-    for index in (0, 2, 3):  # Native solve, on-grid certificate and refit spot.
+        cert_idx=(0,))
+    for index in (0, 2):  # Native solve and on-grid certificate.
         actual = pair @ rows[index] @ pair.conj().T
         np.testing.assert_allclose(actual, literal(q), rtol=2e-14, atol=1e-12)
     np.testing.assert_array_equal(rows[1], gamma)

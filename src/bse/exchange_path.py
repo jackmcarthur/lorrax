@@ -18,8 +18,8 @@ conj(ψ_c,k+Q) ψ_v,k on the left of the exchange tile at q = wrap(+Q)
 
 Every tile is Hermitised, 0.5 (V + V†); the anti-Hermitian residue is fit or
 stencil noise.  After the path rows come the certification twins (the stored
-tile at each ``cert_idx``) and the ``--vq-mode=both`` refit spot checks, in
-that order; ``exciton_bands`` indexes its solve rows off that layout.
+tile at each ``cert_idx``); ``exciton_bands`` indexes its solve rows off that
+layout.
 
 Placement.  The stored tiles are committed device arrays from the restart
 reader (``V_q0`` from ``read_interaction``; the ``(μ, ν, nkx, nky, nkz)``
@@ -67,15 +67,13 @@ def _tile_index(q_tile, kgrid):
 
 def exchange_tiles(Qpath, *, route, mesh_xy, V_q0, V_ongrid, kgrid_vq,
                    n_rmu, n_rmu_pad, refit=None, interp=None, head_mbz=False,
-                   alpha=None, cert_idx=(), both_refit=None, both_idx=(),
-                   log_fn=log.info):
+                   alpha=None, cert_idx=(), log_fn=log.info):
     """``(V_stack, M_stack, head_scalars, n_eval_calls)`` for the path.
 
     ``Qpath`` is ``(nQ, 3)`` fractional.  ``route`` is ``"ongrid"``,
     ``"refit"`` or ``"interp"``.  ``refit`` is ``(zx_fit, rst)`` for the
     refit route; ``interp`` is ``(zx, prep, eval_vq, pinvF, coeffs_packed)``.
-    ``both_refit`` is ``(zx, rst)`` for the ``--vq-mode=both`` spot checks
-    at ``both_idx``.  ``V_stack`` is ``(n_solve, n_rmu_pad, n_rmu_pad)`` at
+    ``V_stack`` is ``(n_solve, n_rmu_pad, n_rmu_pad)`` at
     ``P(None,'x','y')``; ``M_stack`` is the per-row head moment
     ``(n_solve, 3, 3)`` when ``head_mbz``, else ``None``.
     """
@@ -129,18 +127,12 @@ def exchange_tiles(Qpath, *, route, mesh_xy, V_q0, V_ongrid, kgrid_vq,
         ix, iy, iz = _tile_index(exchange_tile_momentum(Qpath[iQ]), kgrid_vq)
         V_rows.append(_hermitize(
             jax.device_put(V_ongrid[:, :, ix, iy, iz], grid_xy)))
-    # --vq-mode=both spot checks: the refit ground truth at both_idx.
-    for iQ in both_idx:
-        zx, rst = both_refit
-        V = vq_interp.refit_vq(zx, rst, exchange_tile_momentum(Qpath[iQ]), mesh_xy,
-                              n_mu_out=n_rmu_pad)
-        V_rows.append(_hermitize(V))
     V_stack = jax.device_put(jnp.stack(V_rows),
                              NamedSharding(mesh_xy, P(None, "x", "y")))
     M_stack = None
     if head_mbz:
-        # Twin and spot-check rows carry no head tensor (they are point-value
-        # comparisons); zero is an exact no-op in the term.
+        # Twin rows carry no head tensor (they are point-value comparisons);
+        # zero is an exact no-op in the term.
         M_stack = np.concatenate(
-            [M_rows, np.zeros((len(cert_idx) + len(both_idx), 3, 3))], axis=0)
+            [M_rows, np.zeros((len(cert_idx), 3, 3))], axis=0)
     return V_stack, M_stack, head_scalars, n_eval_calls

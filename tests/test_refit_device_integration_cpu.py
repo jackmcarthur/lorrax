@@ -63,7 +63,7 @@ def test_streamed_refit_has_no_zeta_or_matrix_host_gather(monkeypatch, side, ns)
     rst = dict(rank=carrier,zeta_solve=('rank_truncate',1e-12),
         sym=SimpleNamespace(find_qpoint_index=lambda k:0), k_frac=np.zeros((1,3)),
         psi_source=Source(),basis=basis,meta=SimpleNamespace(nspinor=ns,n_rtot=nr),
-        r_chunk_ranges=((0,4),(4,nr)),window_abs=(0,nb),galerkin_rel=0.,gflat_chunk_size=0,
+        r_chunk_ranges=((0,4),(4,nr)),window_abs=(0,nb),galerkin_rel=0.,
         v_on_set=lambda q,gs:1.+.1*gs[0]**2)
 
     def no_host(*a, **kw):
