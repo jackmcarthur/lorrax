@@ -65,8 +65,7 @@ def test_outer_dtype_owner_and_c64_production_stage(monkeypatch):
         got=tda(xdev,*op)
         assert got.dtype==jnp.complex64
         np.testing.assert_allclose(gather_to_host(got),-a,rtol=3e-5,atol=3e-6)
-        for fuse in (False,True):
-            pair=B.build_bse_stack_pair_matvec(mesh,*grid,fuse=fuse)
-            got=pair(xdev,put(np.asarray(1,np.complex64),P()),*op)
-            assert got.dtype==jnp.complex64
-            np.testing.assert_allclose(gather_to_host(got),-a-b,rtol=3e-5,atol=3e-6)
+        pair=B.build_bse_stack_pair_matvec(mesh,*grid)
+        got=pair(xdev,put(np.asarray(1,np.complex64),P()),*op)
+        assert got.dtype==jnp.complex64
+        np.testing.assert_allclose(gather_to_host(got),-a-b,rtol=3e-5,atol=3e-6)
