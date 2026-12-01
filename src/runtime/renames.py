@@ -88,7 +88,7 @@ DECK_VALUES: dict[tuple[str, str, str], str | Rename] = {
 #: ``--old v`` are all refused before the driver's parser runs.
 CLI_FLAGS: dict[tuple[str, str], str | Rename] = {}
 
-_BSE_SOLVERS = ("bse.bse_jax", "bse.absorption_haydock", "bse.exciton_bands")
+_BSE_SOLVERS = ("bse.bse_jax", "bse.exciton_bands")
 
 #: The flags of the FEAST route (``--feast``, ``--feast-*``, ``--gmres-*``).
 _FEAST_RETIRED = Rename("", "the FEAST route was retired 2026-11-27; full_bse = true with "
@@ -121,7 +121,7 @@ _bse_flags(_BSE_SOLVERS, {
     "--n-eig": "number_eigenvalues",
     "--block-size": Rename("", "the block Lanczos was retired 2026-11-27; the Davidson is the Tamm-Dancoff eigensolver"),
 })
-_bse_flags(("bse.bse_jax", "bse.absorption_haydock"), {
+_bse_flags(("bse.bse_jax",), {
     "--dipole-position-fix": "dipole_position_fix",
 })
 _bse_flags(("bse.bse_jax",), {
@@ -184,19 +184,6 @@ _bse_flags(("bse.bse_jax",), {
     "--gmres-seed": _FEAST_RETIRED,
     "--gmres-fp32": _FEAST_RETIRED,
     "--ring-timing": Rename("", "time the matvec with common.timing"),
-})
-_bse_flags(("bse.absorption_haydock",), {
-    "--n-iter": "number_iterations",
-    "--eta-eV": Rename("energy_resolution", "eV, Lorentzian"),
-    "--omega-min-eV": "omega_min_ev",
-    "--omega-max-eV": "omega_max_ev",
-    "--n-omega": Rename("delta_frequency", "the step in eV replaces the count"),
-    "--no-eps1": "no_eps1",
-    "--pol": Rename("polarization", "a vector along b1 b2 b3; unset computes x, y, z"),
-    "--V-cell": Rename("", "the cell volume is read from the WFN"),
-    "--n-spinor": Rename("", "the spinor count is read from the WFN; spinor = true asserts it"),
-    "--n-spin": Rename("", "LORRAX runs spinor or non-spinor WFNs; the spin factor comes "
-                           "from the WFN"),
 })
 _bse_flags(("bse.exciton_bands",), {
     "--max-iter": "solver_max_iter",

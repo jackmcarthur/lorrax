@@ -1,5 +1,10 @@
 """ε₂(ω) via Haydock continued fraction — eigenvector-free route.
 
+LIBRARY ONLY since 2026-12-01.  ``python -m bse.absorption_haydock`` was
+retired: ``haydock = true`` in the input file of ``python -m bse.bse_jax`` runs
+this recursion on the eigensolve's payload (:func:`haydock_coefficients`,
+:func:`write_haydock_outputs`).
+
 Mirrors BGW's ``BSE/haydock.f90 → iterate.f90 → absh.f90`` pathway:
 
   - seed Lanczos at the dipole vector ``|d^α⟩``, one per polarisation
@@ -35,34 +40,35 @@ collinear spin-polarised calcs.  For our spinor calcs ``n_spin = 1`` and
 """
 from __future__ import annotations
 
+if __name__ == "__main__":  # retired entry point: refuse before importing jax
+    raise SystemExit(
+        "GATE bse_retired_entry: `python -m bse.absorption_haydock` was retired 2026-12-01 "
+        "(got: the standalone command; want: `haydock = true` in the input file of "
+        "`python -m bse.bse_jax`).  Why: the standalone run placed its independent-particle "
+        "column at DFT transition energies and skipped the band_degeneracy and retired-key "
+        "checks the main driver makes.  Fix: add `haydock = true` (with `number_iterations`, "
+        "`energy_resolution`, `dipole_file`) to the input file and run `python -m bse.bse_jax`.")
+
 # Canonical JAX GPU/CPU bootstrap — single-sourced in runtime.bootstrap()
 # (env defaults + jax.distributed init + CPU fallback; all idempotent).
 # MUST run before this module's own `import jax`.
 from runtime import bootstrap
 bootstrap()
 
-import argparse
-import os
 from functools import partial
 from pathlib import Path
 
-import h5py
 import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import lax
-from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+from jax.sharding import NamedSharding, PartitionSpec as P
 
 
-from .absorption_common import (RYD2EV, build_dipole_vector_bse, jdos_from_transitions, kramers_kronig_eps1, polarization_directions, project_dipoles, window_dipoles, write_absorption_dat, write_absorption_h5)
-from .bse_deck import (DeckError, Key, check_dipole_operator, check_fine_grid_keys, deck_params, eqp_file,
-                       omega_count, read_settings, spin_kernel)
+from .absorption_common import (RYD2EV, jdos_from_transitions, kramers_kronig_eps1, project_dipoles, write_absorption_dat, write_absorption_h5)
 from .bse_davidson_helpers import payload_w_r
 from .bse_head import head_shifted_eps_c
-from .bse_window import _parse_wfn_path
-from .bse_io import (load_bse_data_from_restart_sharded)
-from file_io.restart_bundle import (_find_restart_file)
-from .bse_ring_comm import create_mesh_2d, make_bse_shardings
+from .bse_ring_comm import make_bse_shardings
 from .bse_stack_matvec import build_bse_stack_matvec
 from common.log import get_logger
 
@@ -169,11 +175,17 @@ def haydock_coefficients(data, mesh_xy, d_block_np, n_iter):
     return np.asarray(alphas), np.asarray(betas), np.asarray(norms)
 
 
+#: Header of column 4 of ``absorption_haydock*_eh.dat``: the transition sum at
+#: the DFT/QP transition energies with the same prefactor and broadening as ε₂.
+HAYDOCK_COLUMN4 = "eps2(omega) without electron-hole interaction"
+
+
 def write_haydock_outputs(*, out_prefix, directions, labels, alphas, betas, norms,
                           d_alpha, de_cv, V_cell, nk, eta_eV, n_spin, n_spinor,
                           omega_min_eV, omega_max_eV, n_omega, no_eps1,
                           n_iter, metadata=None):
-    """ε₂ (continued fraction), the IP JDOS, optionally ε₁ (Kramers-Kronig), and
+    """ε₂ (continued fraction), the independent-particle ε₂ (column 4 of the
+    ``.dat``, h5 dataset ``jdos``), optionally ε₁ (Kramers-Kronig), and
     the per-polarization ``.dat`` files plus ``<out_prefix>.h5``; rank 0 writes.
 
     ``directions`` (n_pol, 3) are the Cartesian unit polarizations of the
@@ -209,7 +221,7 @@ def write_haydock_outputs(*, out_prefix, directions, labels, alphas, betas, norm
         # and to the .h5 below.
         e = np.asarray(directions[col], dtype=np.float64)
         write_absorption_dat(out_dat, omegas_eV, eps2[:, col], eps1[:, col],
-                             jdos[:, col])
+                             jdos[:, col], col4=HAYDOCK_COLUMN4)
         log.info(f"[haydock] wrote {out_dat}: polarization {label} = Cartesian "
                  f"({e[0]:.6f}, {e[1]:.6f}, {e[2]:.6f}), V_cell = {V_cell:.6f} bohr^3, "
                  f"N_k = {nk}, eta = {eta_eV:.4f} eV, n_spin = {n_spin}, "
@@ -258,214 +270,3 @@ def absorption_from_haydock(
         g = 1.0 / (z - alphas[a, 0] - cf)
         eps2[:, a] = -pref * (norms[a] ** 2) * g.imag / np.pi
     return eps2
-
-
-def run_haydock(
-    *,
-    input_file: str,
-    n_val: int,
-    n_cond: int,
-    n_occ: int,
-    eqp_file: str | None,
-    dipole_file: str,
-    dipole_position_fix: bool = False,
-    V_cell: float,
-    n_iter: int,
-    eta_eV: float,
-    n_spin: int,
-    n_spinor: int,
-    omega_min_eV: float,
-    omega_max_eV: float,
-    n_omega: int,
-    out_prefix: str,
-    no_eps1: bool,
-    polarization=None,
-):
-    """End-to-end Haydock absorption: load BSE data, run the block recursion over
-    the requested polarizations, evaluate the continued fraction, write outputs.
-    ``bse.bse_jax haydock = true`` runs the same recursion on the eigensolve's
-    payload in the same process."""
-    restart_file = _find_restart_file(input_file)
-    n_devices = jax.device_count()
-    if n_devices < 2:
-        raise RuntimeError(
-            "Haydock route currently requires the sharded matvec (≥2 devices).")
-    mesh_xy = create_mesh_2d()
-    grid_x, grid_y = mesh_xy.devices.shape
-
-    log.info(f"[haydock] loading BSE data from {restart_file}")
-    data = load_bse_data_from_restart_sharded(
-        restart_file, n_val=n_val, n_cond=n_cond, mesh_xy=mesh_xy,
-        input_file=input_file, n_occ=n_occ, eqp_file=eqp_file,
-        velocity_file=dipole_file,
-        velocity_position_fix=dipole_position_fix,
-        q0_head="diagonal",           # operands via bse_head.head_shifted_eps_c
-        coupling_legs=False,          # TDA recursion: psi_c_Y / psi_v_X unread
-    )
-    # Resolve n_occ for the downstream dipole slice — same source as the
-    # loader used (WFN.h5 ifmax → largest-gap fallback).
-    from file_io.restart_bundle import read_metadata
-    enk_full_np = read_metadata(restart_file)["energies"]
-    from .bse_io import resolve_n_occ
-    n_occ = resolve_n_occ(enk_full_np, n_occ=n_occ, input_file=input_file)
-    if eqp_file is not None and not data["densified"]:
-        # (A kgrid_fine bundle took the QP energies inside its htransform.)
-        # Re-slice the band window AND re-resolve n_occ on the eqp-corrected
-        # energies (a QP shift can move the gap). Overwrite n_occ so the
-        # downstream dipole slice below uses the corrected value too, rather
-        # than the stale pre-correction n_occ resolved above.
-        from .bse_io import apply_eqp_and_reslice_bands
-        data["eps_v"], data["eps_c"], n_occ = apply_eqp_and_reslice_bands(
-            restart_file, eqp_file, input_file,
-            int(data["n_val"]), int(data["n_cond"]), n_occ, grid_x, grid_y)
-
-    nkx, nky, nkz = int(data["nkx"]), int(data["nky"]), int(data["nkz"])
-    nk = nkx * nky * nkz
-    nc_pad = int(data["n_cond_pad"])
-    nv_pad = int(data["n_val_pad"])
-    # The window the loader RESOLVED — clamped to the file and then widened by
-    # ``band_degeneracy`` at a cut multiplet.  The dipole slice below has to
-    # agree with the Hamiltonian's window band-for-band, so it reads these and
-    # not the ``n_val``/``n_cond`` REQUEST: on a snapping deck the request cuts
-    # the dipole over a narrower, differently-placed window and
-    # ``build_dipole_vector_bse`` then zero-pads the slots the BSE window is
-    # really using.  That is silently wrong absorption, not a crash — the same
-    # pre-snap assumption ``bse_jax``'s ``write_eigenvectors`` path made loudly.
-    n_val_eff = int(data["n_val"])
-    n_cond_eff = int(data["n_cond"])
-    log.info(f"[haydock] mesh {grid_x}x{grid_y}, problem "
-             f"{nc_pad} cond × {nv_pad} val × {nk} k = {nc_pad * nv_pad * nk}")
-
-    d_alpha, de_cv = window_dipoles(data, dipole_file, n_occ=n_occ,
-                                    wfn_path=_parse_wfn_path(input_file))
-    log.debug(f"[haydock] dipole sliced → (3, nk={nk}, nc={n_cond_eff}, "
-              f"nv={n_val_eff})")
-    d_block_np = build_dipole_vector_bse(d_alpha, n_cond_pad=nc_pad, n_val_pad=nv_pad)
-    directions, labels = polarization_directions(polarization, _parse_wfn_path(input_file))
-
-    log.info(f"[haydock] running {len(labels)}-block recurrence × {n_iter} iters "
-             f"(polarizations {' '.join(labels)}) …")
-    alphas, betas, norms = haydock_coefficients(
-        data, mesh_xy, project_dipoles(d_block_np, directions), n_iter)
-    log.debug(f"[haydock] α_1 = {alphas[:, 0]}  (Ry)")
-    log.debug(f"[haydock] β_1 = {betas[:, 0]}  (Ry)")
-    log.debug(f"[haydock] ‖d‖ = {norms}")
-
-    write_haydock_outputs(
-        out_prefix=out_prefix, directions=directions, labels=labels,
-        alphas=alphas, betas=betas,
-        norms=norms, d_alpha=d_alpha, de_cv=de_cv, V_cell=V_cell, nk=nk,
-        eta_eV=eta_eV, n_spin=n_spin, n_spinor=n_spinor,
-        omega_min_eV=omega_min_eV, omega_max_eV=omega_max_eV, n_omega=n_omega,
-        no_eps1=no_eps1, n_iter=n_iter,
-        metadata=({"dipole_route": data["dipoles"]["route"],
-                   "dipole_source": data["dipoles"]["source"],
-                   "dipole_on_grid_rel": data["dipoles"]["on_grid_rel"]}
-                  if data["densified"] else None))
-
-
-#: Deck key -> setting of the Haydock driver (BerkeleyGW absorption.x names).
-HAYDOCK_KEYS = {
-    "number_val_bands_fine": Key("n_val", "int"),
-    "number_cond_bands_fine": Key("n_cond", "int"),
-    "highest_occupied_band": Key("n_occ", "int"),
-    "dipole_file": Key("dipole", "path"),
-    "dipole_position_fix": Key("dipole_position_fix", "bool"),
-    "number_iterations": Key("n_iter", "int"),
-    "energy_resolution": Key("eta_eV", "float"),
-    "omega_min_ev": Key("omega_min_eV", "float"),
-    "omega_max_ev": Key("omega_max_eV", "float"),
-    "delta_frequency": Key("delta_frequency", "float"),
-    "no_eps1": Key("no_eps1", "bool"),
-    "polarization": Key("polarization", "floats"),
-    "gaussian_broadening": Key("gaussian_broadening", "bool"),
-}
-
-
-def build_parser():
-    """The Haydock driver's command line: the deck and the output prefix.
-
-    Every physics setting is a deck key (``HAYDOCK_KEYS``); the cell volume
-    and the spinor count are read from the WFN."""
-    p = argparse.ArgumentParser(
-        allow_abbrev=False,
-        description="Haydock-route BSE absorption (continued fraction; no "
-                    "eigenvectors); settings are deck keys in the deck passed with -i")
-    p.add_argument("-i", "--input", required=True,
-                   help="the GW deck, which also carries the BSE keys")
-    p.add_argument("--out-prefix", default="absorption_haydock")
-    return p
-
-
-def _defaults():
-    return argparse.Namespace(
-        n_val=None, n_cond=None, n_occ=None, dipole=None, dipole_position_fix=False,
-        n_iter=200, eta_eV=0.1, omega_min_eV=0.0, omega_max_eV=15.0, n_omega=1500,
-        delta_frequency=None, no_eps1=False, polarization=None,
-        gaussian_broadening=False)
-
-
-def main(argv=None):
-    p = build_parser()
-    cli = p.parse_args(argv)
-    try:
-        params, named = deck_params(cli.input)
-        args, named = read_settings(
-            cli.input, _defaults(), HAYDOCK_KEYS,
-            required=("number_val_bands_fine", "number_cond_bands_fine"),
-            params=params, named=named)
-        eqp = eqp_file(params, named, cli.input)
-        if args.dipole is None:
-            args.dipole = os.path.join(os.path.dirname(os.path.abspath(cli.input)),
-                                       "dipole.h5")
-        if args.delta_frequency:
-            args.n_omega = omega_count(args.omega_min_eV, args.omega_max_eV,
-                                       float(args.delta_frequency))
-        check_dipole_operator(params, named, args.dipole)
-        check_fine_grid_keys(params, named)
-        kernel = spin_kernel(params, named, _parse_wfn_path(cli.input))
-        if not kernel["include_w"]:
-            raise DeckError("bse.absorption_haydock runs the screened TDA recursion "
-                            "(D + w V - W): drop local_fields")
-        from .bse_deck import _FALSE
-        for key, why in (("full_bse", "the recursion is on the Tamm-Dancoff operator"),
-                         ("qp_rotations_file", "the loaded states are not rotated into the "
-                                               "QP basis here (bse.bse_jax refuses haydock "
-                                               "with it for the same reason)")):
-            if key in named and str(params.get(key, "") or "").strip().lower() not in _FALSE:
-                raise DeckError(
-                    f"GATE haydock_unserved_key: bse.absorption_haydock cannot honour `{key}` "
-                    f"(got: `{key} = {params[key]}`; want: the key absent).  Why: {why}, so "
-                    f"the spectrum would be that of another Hamiltonian than the input file "
-                    f"states.  Fix: remove `{key}` for this driver.")
-    except DeckError as exc:
-        p.error(str(exc))
-    if args.gaussian_broadening:
-        p.error("the Haydock continued fraction is Lorentzian only (as BerkeleyGW's "
-                "haydock): drop gaussian_broadening")
-    if args.n_iter <= 0:
-        p.error("number_iterations must be > 0")
-
-    from wfn_loader import WfnLoader
-    wfn = WfnLoader(_parse_wfn_path(cli.input))
-    try:
-        V_cell, n_spinor = float(wfn.cell_volume), int(wfn.nspinor)
-    finally:
-        wfn.close()
-
-    run_haydock(
-        input_file=cli.input,
-        n_val=args.n_val, n_cond=args.n_cond, n_occ=args.n_occ,
-        eqp_file=eqp, dipole_file=args.dipole,
-        dipole_position_fix=args.dipole_position_fix,
-        V_cell=V_cell, n_iter=args.n_iter,
-        eta_eV=args.eta_eV, n_spin=1, n_spinor=n_spinor,
-        omega_min_eV=args.omega_min_eV, omega_max_eV=args.omega_max_eV,
-        n_omega=args.n_omega,
-        out_prefix=cli.out_prefix, no_eps1=args.no_eps1,
-        polarization=args.polarization,
-    )
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

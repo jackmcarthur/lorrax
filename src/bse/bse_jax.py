@@ -617,7 +617,7 @@ def _settings_parser():
     parser.add_argument(
         "--dipole", default=None, metavar="DIPOLE_H5",
         help="contract each computed state against this dipole.h5 "
-             "(psp.get_dipole_mtxels, the file absorption_haydock reads): "
+             "(psp.get_dipole_mtxels, the file the Haydock recursion reads): "
              "the TDA's X, or both halves of the full BSE's (X, Y), "
              "sum_t X_t d_t* - Y_t d_t.  <0|r|S> goes to the eigenvalue "
              "files, the absorption spectra and, with --write-eigs, "
@@ -729,11 +729,11 @@ def _settings_parser():
     parser.add_argument(
         "--haydock-iter", type=int, default=0,
         help="with --tda --dipole: after the eigensolve, run N steps of the "
-             "Haydock recursion (bse.absorption_haydock's) on the same loaded "
+             "Haydock recursion on the same loaded "
              "payload and kernel, in this process, and write "
              "--haydock-out-prefix.h5 plus one .dat per polarization.  0 "
-             "(default) = off.  Same physics and outputs as the separate "
-             "driver, without its startup, load and W transform.")
+             "(default) = off.  The only Haydock route since the standalone "
+             "bse.absorption_haydock command was retired 2026-12-01.")
     parser.add_argument("--haydock-pol", default="xyz",
                         help="with --haydock-iter: Cartesian polarizations to "
                              "recurse, a subset of 'xyz' (default all); one "
@@ -819,8 +819,7 @@ BSE_KEYS = {
     "polarization": Key("polarization", "floats"),
 }
 
-#: Deck keys the other BSE drivers also read (bse.absorption_haydock,
-#: bse.exciton_bands, bse.bsemat_cli).  One deck serves them all, so a route of
+#: Deck keys the other BSE drivers also read (bse.exciton_bands, bse.bsemat_cli).  One deck serves them all, so a route of
 #: this driver that does not read one of these leaves it alone.
 _SHARED_KEYS = frozenset({
     "number_val_bands_fine", "number_cond_bands_fine", "highest_occupied_band",
@@ -908,7 +907,7 @@ def _deck_settings(input_file, parser):
 
 
 #: Haydock steps when ``haydock = true`` names no ``number_iterations``
-#: (bse.absorption_haydock's default).
+#: (the Haydock default).
 _HAYDOCK_DEFAULT_ITER = 200
 
 
@@ -1017,11 +1016,11 @@ def parse_args(argv=None):
                          "by the window dipoles: it needs the TDA (no full_bse) "
                          "and dipole_file")
         if args.rpa:
-            parser.error("haydock = true runs absorption_haydock's screened "
+            parser.error("haydock = true runs the screened "
                          "recursion (D + w V - W): drop local_fields")
         if args.qp_rotations is not None:
             parser.error("haydock = true on a qp_rotations_file bundle is not "
-                         "supported: run bse.absorption_haydock's inputs")
+                         "supported")
     if args.lorentzian_broadening and args.gaussian_broadening:
         parser.error("lorentzian_broadening and gaussian_broadening name two "
                      "profiles; keep one (the default is gaussian, as BerkeleyGW's "

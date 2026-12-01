@@ -839,18 +839,20 @@ def kramers_kronig_eps1(omegas, eps2):
     return eps1
 
 
-def write_absorption_dat(path, omegas_eV, eps2, eps1, jdos):
+def write_absorption_dat(path, omegas_eV, eps2, eps1, jdos, col4="JDOS(omega)"):
     """BerkeleyGW's ``absorption_*.dat``, byte for byte in layout.
 
     ``BSE/absp.f90``: four list-directed header lines (``write(10,*)``, hence
     the leading blank) and rows ``100 format(4f16.9)``: ω (eV), ε₂(ω), ε₁(ω),
     JDOS(ω).  Nothing else, so a reader that skips four lines reads it.
+    ``col4`` is the name in the fourth header line; only the Haydock files
+    change it (their column 4 is the independent-particle ε₂, not a JDOS).
     """
     with open(str(path), "w") as f:
         f.write(" # Column 1: omega\n")
         f.write(" # Column 2: eps2(omega)\n")
         f.write(" # Column 3: eps1(omega)\n")
-        f.write(" # Column 4: JDOS(omega)\n")
+        f.write(f" # Column 4: {col4}\n")
         for o, e2, e1, jd in zip(omegas_eV, eps2, eps1, jdos):
             f.write(f"{o:16.9f}{e2:16.9f}{e1:16.9f}{jd:16.9f}\n")
 
