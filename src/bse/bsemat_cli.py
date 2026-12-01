@@ -91,7 +91,8 @@ def build_parser():
 def kernel_settings(ap, a):
     """kernel.x's deck keys onto ``a``: ``n_val``, ``n_cond``, ``extended_kernel``,
     ``exciton_Q`` (the exciton momentum, ``-(Qx, Qy, Qz)`` of ``exciton_Q_shift``)."""
-    from .bse_deck import DeckError, Key, deck_params, read_settings
+    from .bse_deck import (DeckError, Key, deck_params, read_settings,
+                           refuse_retired_keys, refuse_retired_solver)
     keys = {"number_val_bands": Key("n_val", "int"),
             "number_cond_bands": Key("n_cond", "int"),
             "extended_kernel": Key("extended_kernel", "bool"),
@@ -100,6 +101,8 @@ def kernel_settings(ap, a):
                                   exciton_Q_shift=[1.0, 0.0, 0.0, 0.0])
     try:
         params, named = deck_params(a.input)
+        refuse_retired_keys(params, named)        # GATE bse_retired_key, as bse_jax
+        refuse_retired_solver(params, named)
         settings, _ = read_settings(a.input, defaults, keys,
                                     required=("number_val_bands", "number_cond_bands"),
                                     params=params, named=named)
