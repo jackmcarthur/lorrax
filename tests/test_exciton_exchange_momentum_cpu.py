@@ -33,7 +33,8 @@ def _host_owners(monkeypatch, metric):
                      NamedSharding=lambda *_a: None, P=lambda *_a: None,
                      device_put_process_local=put, log=SimpleNamespace(info=lambda *_: None))
     _functions(root/"src/bse/exchange_path.py",
-               {"exchange_tile_momentum", "_tile_index", "_host_tile", "_hermitize", "exchange_tiles"},
+               {"exchange_tile_momentum", "_tile_index", "_host_tile", "_hermitize", "is_gamma_q",
+                "exchange_tiles"},
                namespace)
     owner.__dict__.update(namespace)
     exporter = dict(namespace, _log=lambda *_: None)

@@ -39,7 +39,7 @@ from common.log import get_logger
 
 log = get_logger(__name__)
 
-__all__ = ["exchange_tiles", "exchange_tile_momentum"]
+__all__ = ["exchange_tiles", "exchange_tile_momentum", "is_gamma_q", "path_routes"]
 
 
 def exchange_tile_momentum(Q):
@@ -53,6 +53,20 @@ def exchange_tile_momentum(Q):
     """
     q = np.asarray(Q, dtype=np.float64).reshape(3)
     return q - np.round(q)
+
+
+def is_gamma_q(Q) -> bool:
+    """Is ``Q`` a reciprocal-lattice point, where the production q = 0 tile is used?"""
+    Q = np.asarray(Q, dtype=np.float64)
+    return bool(np.linalg.norm(Q - np.round(Q)) < 1e-9)
+
+
+def path_routes(Qpath, route):
+    """The name of the route that produced each path row's exchange tile:
+    ``route`` (``"ongrid"``, ``"refit"`` or ``"interp"``), or ``"gamma"`` at a
+    reciprocal-lattice point, which every route takes from the production
+    q = 0 tile (:func:`exchange_tiles`)."""
+    return ["gamma" if is_gamma_q(Q) else route for Q in np.asarray(Qpath)]
 
 
 def _hermitize(V):
@@ -90,8 +104,7 @@ def exchange_tiles(Qpath, *, route, mesh_xy, V_q0, V_ongrid, kgrid_vq,
     v_gamma = jax.device_put(V_q0, grid_xy)
     n_eval_calls = 0
     for iQ in range(nQ):
-        Qw = Qpath[iQ] - np.round(Qpath[iQ])
-        if np.linalg.norm(Qw) < 1e-9:
+        if is_gamma_q(Qpath[iQ]):
             V_rows.append(_hermitize(v_gamma))       # production q=0 tile
             continue
         q_tile_np = exchange_tile_momentum(Qpath[iQ])

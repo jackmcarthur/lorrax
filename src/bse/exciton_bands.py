@@ -164,7 +164,7 @@ from .bse_ring_comm import create_mesh_xy_from_flags, make_bse_shardings
 log = get_logger(__name__)
 _LOGGER = log     # the module logger, where a ``log`` parameter or local shadows it
 from .bse_preconditioner import compute_pair_amplitude
-from .exchange_path import exchange_tiles, exchange_tile_momentum
+from .exchange_path import (exchange_tiles, exchange_tile_momentum, path_routes)
 from .bse_window import (apply_eqp_to_bse_window,
                          require_valence_pad_guard)
 from . import vq_interp
@@ -523,6 +523,15 @@ def _dat_title(args, solver, nQ) -> str:
                   f"unstable or non-positive roots (full_bse_instability = "
                   f"{args.full_instability}); the rows hold the positive roots above them\n")
     return title
+
+
+def _dat_rows(evs, x_path, Qpath, routes) -> list:
+    """The ``.dat`` table rows: iQ, path distance, Q, the route that produced the
+    row's exchange tile (``exchange_path.path_routes``), the levels in eV."""
+    return [f"{iQ:4d} {x_path[iQ]:.6f} "
+            f"{Qpath[iQ][0]: .6f} {Qpath[iQ][1]: .6f} {Qpath[iQ][2]: .6f} "
+            f"{routes[iQ]:<6} " + " ".join(f"{e * RY2EV:.6f}" for e in evs[iQ])
+            for iQ in range(len(routes))]
 
 
 def _log_stability(solver, nQ, log):
@@ -1358,13 +1367,16 @@ def gate_htransform_vs_stored(
                 needs="about 1-2 meV, the htransform floor",
                 fix="reduce nband toward the BSE window, or raise the node "
                     "count (N_node >= 22 x fitted bands)"))
-    assert d_eps < 0.05 and smin > 0.5, (
-        f"htransform conduction cache grossly inconsistent with the stored grid "
-        f"(max|Δε_c|={d_meV:.1f} meV, min-sval={smin:.3f}) — interp basis broken. "
-        f"Check the all-coarse transformed-energy receipt and the [nodes] "
-        f"metric eps line (historical window finding: "
-        f"runs/MoS2/04_mos2_12x12_bands_2026-07-18/"
-        f"10_lorrax_exciton_bands_80interp_8v8c).")
+    if not (d_eps < 0.05 and smin > 0.5):
+        raise RuntimeError(
+            f"GATE exb_htransform_on_grid: the htransform conduction cache is grossly "
+            f"inconsistent with the stored grid (got: max|Δε_c| = {d_meV:.1f} meV, "
+            f"min-sval = {smin:.3f}; want: max|Δε_c| < {0.05 * RY2EV * 1e3:.1f} meV "
+            f"(0.05 Ry) and min-sval > 0.5).  Why: the interpolation basis is broken.  "
+            f"Fix: check the all-coarse transformed-energy receipt and the [nodes] "
+            f"metric eps line (historical window finding: "
+            f"runs/MoS2/04_mos2_12x12_bands_2026-07-18/"
+            f"10_lorrax_exciton_bands_80interp_8v8c).")
     return d_eps, smin
 
 
@@ -1569,6 +1581,10 @@ def deck_settings(ap, args):
         require_deck_keys(named, "band_request", "centroids_file", error=DeckError)
         settings.eqp = eqp_file(params, named, args.input)
         if settings.degeneracy_check_override:
+            if "band_degeneracy" in named and settings.band_degeneracy != "off":
+                raise DeckError("`degeneracy_check_override` is band_degeneracy = off; "
+                                "the deck also sets band_degeneracy = "
+                                f"{settings.band_degeneracy}")
             settings.band_degeneracy = "off"
         check_fine_grid_keys(params, named)
         from .bse_window import _parse_wfn_path
@@ -2376,9 +2392,9 @@ def main(argv=None):
         #   [0, nQ)                                   the path
         #   [nQ, nQ + n_cert)                         certification twins, stored
         #                                             tile at cert_idx[j]
+        route = "ongrid" if ongrid else "refit" if pure_refit else "interp"
         V_stack, M_stack, head_scalars, n_eval_calls = exchange_tiles(
-            Qpath, route=("ongrid" if ongrid else
-                          "refit" if pure_refit else "interp"),
+            Qpath, route=route,
             mesh_xy=mesh_xy, V_q0=data["V_q0"], V_ongrid=V_ongrid,
             kgrid_vq=kgrid_vq, n_rmu=n_rmu, n_rmu_pad=n_rmu_pad,
             refit=(zx_fit, rst) if pure_refit else None,
@@ -2622,13 +2638,12 @@ def main(argv=None):
                          "keeps G=0 at finite Q (energy_loss); Gamma uses the "
                          "production q=0 head-body tile; energies in eV\n")
                 fh.write(f"# nodes: {' '.join(f'{int(i)}:{l}' for i, l in zip(node_idx, labels))}\n")
+                fh.write("# mode: the route that produced the row's exchange tile (interp, "
+                         "refit or ongrid); gamma = Q at a reciprocal-lattice point, "
+                         "the production q=0 tile\n")
                 fh.write("# iQ  s_path  Qx  Qy  Qz  mode  E_1..E_neig (eV)\n")
-                for iQ in range(nQ):
-                    row = " ".join(f"{e*RY2EV:.6f}" for e in evs_path[iQ])
-                    mode = "interp"
-                    fh.write(f"{iQ:4d} {x_path[iQ]:.6f} "
-                             f"{Qpath[iQ][0]: .6f} {Qpath[iQ][1]: .6f} "
-                             f"{Qpath[iQ][2]: .6f} {mode} {row}\n")
+                for line in _dat_rows(evs_path, x_path, Qpath, path_routes(Qpath, route)):
+                    fh.write(line + "\n")
             np.savetxt(
                 args.out_prefix + "_continuum.dat",
                 np.column_stack((np.arange(nQ), x_path, Qpath, _continuum_ev)),
@@ -2645,7 +2660,7 @@ def main(argv=None):
             fig, ax = plt.subplots(figsize=(6.4, 4.4))
             for b in range(args.n_eig):
                 ax.plot(x_path, evs_path[:nQ_path, b] * RY2EV, lw=1.2, color="C0",
-                        alpha=0.9, label="interp" if b == 0 else None)
+                        alpha=0.9, label=args.vq_mode if b == 0 else None)
             ticks = x_path[np.asarray(node_idx, dtype=int)]
             for xpos in ticks:
                 ax.axvline(xpos, color="k", lw=0.6, alpha=0.3)
