@@ -44,6 +44,13 @@ def build_parser() -> argparse.ArgumentParser:
                         "shared by candidate construction and pruning "
                         "(for example 0:16,0:28), in place of the deck's. "
                         "Physical occupancy still comes from WFN.nelec.")
+    p.add_argument("--centroid-lattice", type=str, default="fft", metavar="L",
+                   help="lattice the centroids are placed on: 'fft' (the FFT box, default), "
+                        "'auto' (the FFT box when every operation maps it onto itself, else a "
+                        "fine uniform lattice), 'fine', or M / M1,M2,M3 (PROTOTYPE)")
+    p.add_argument("--merge-spacing", type=float, default=1.0, metavar="S",
+                   help="off the FFT box: a representative within S FFT-grid spacings of a "
+                        "symmetry element is moved onto it (default 1)")
     p.add_argument("--no-symmetries", action="store_true",
                    help="Select literal points without imposing the crystal's "
                         "symmetries. By default the points are closed under "
@@ -320,6 +327,60 @@ def _resolve_symmetry(args, wfn):
     return None, None, None, 1, False
 
 
+def _resolve_centroid_lattice(args, fft_grid, Rinv, tau, orbit_aware):
+    """The lattice the candidates are placed on, and whether the FFT box is
+    mapped onto itself by every operation (integer test).
+
+    Declares the lattice to the run (``common.centroid_lattice``), so the
+    candidate faces are sampled at lattice points.
+    """
+    from common.centroid_lattice import set_centroid_lattice
+    from .lattice_orbits import auto_lattice, fft_grid_invariant
+    box = tuple(int(v) for v in fft_grid)
+    box_invariant = (not orbit_aware) or fft_grid_invariant(box, Rinv, tau)
+    spec = str(getattr(args, "centroid_lattice", "fft")).strip().lower()
+    translations = tau if orbit_aware else np.zeros((1, 3))
+    if spec == "fft":
+        lattice = box
+    elif spec == "auto":
+        lattice = box if box_invariant else auto_lattice(translations)
+    elif spec == "fine":
+        lattice = auto_lattice(translations)
+    else:
+        parts = [int(v) for v in spec.replace("x", ",").split(",") if v.strip()]
+        if len(parts) not in (1, 3):
+            raise ValueError(
+                f"--centroid-lattice wants fft, auto, fine, M or M1,M2,M3; got {spec!r}")
+        lattice = tuple(parts * 3) if len(parts) == 1 else tuple(parts)
+    set_centroid_lattice(None if lattice == box else lattice)
+    log.info(f"centroid lattice: {lattice[0]} x {lattice[1]} x {lattice[2]}"
+             + (" (the FFT box)" if lattice == box else
+                f" (FFT box {box[0]} x {box[1]} x {box[2]}"
+                + (", which every operation maps onto itself)" if box_invariant
+                   else ", which not every operation maps onto itself)")))
+    return lattice, box_invariant
+
+
+def _unfold_off_box(centroids_frac, lattice, fft_grid, avec_ang, orbit_aware,
+                    Rinv, tau, merge_spacing):
+    """Lloyd representatives -> rows on a centroid lattice that is not the
+    FFT box.  Returns ``(rows, fractional, n, orbit_id)``."""
+    lat = np.asarray(lattice, dtype=np.int64)
+    if not orbit_aware:
+        rows = np.unique(np.rint(np.asarray(centroids_frac) * lat).astype(np.int64) % lat, axis=0)
+        return rows, rows / lat.astype(float), rows.shape[0], None
+    from .lattice_orbits import unfold_on_lattice
+    spacing = float(max(np.linalg.norm(avec_ang[a]) / int(fft_grid[a]) for a in range(3)))
+    rows, orbit_id, info = unfold_on_lattice(
+        centroids_frac, lattice, Rinv, tau, avec_ang, float(merge_spacing) * spacing)
+    log.info(
+        f"Candidate pool on the centroid lattice: {rows.shape[0]} points in "
+        f"{info['n_orbits']} exact orbits ({info['n_special']} representatives on symmetry "
+        f"elements, {info['n_repaired']} moved to an exactly fixed lattice point, "
+        f"{info['n_dropped']} dropped, {info['n_duplicate']} repeated orbits removed)")
+    return rows, rows / lat.astype(float), rows.shape[0], orbit_id
+
+
 def _resolve_weight(args, wfn, sym, R, tau, dist_mesh=None):
     """Build the feature-row norm used by both k-means and pruning.
 
@@ -555,10 +616,18 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
     wfn.adopt_mesh(mesh)
 
     R, Rinv, tau, n_sym, orbit_aware = _resolve_symmetry(args, wfn)
+    lattice, box_invariant = _resolve_centroid_lattice(
+        args, fft_grid, Rinv, tau, orbit_aware)
+    on_box = tuple(lattice) == tuple(fft_grid)
+    # On the box the grid operations are used as on main.  Off it they are used
+    # only when the box really is mapped onto itself: the weight is then
+    # symmetrised on the grid and Lloyd runs over grid orbits; otherwise the
+    # grid is a plain quadrature and only the representatives carry symmetry.
+    use_grid_ops = on_box or box_invariant
 
     with timing.section("setup.weight"):
         weight, weight_label, weight_band_ranges = _resolve_weight(
-            args, wfn, sym, R, tau, dist_mesh=mesh)
+            args, wfn, sym, R if use_grid_ops else None, tau, dist_mesh=mesh)
     row("windows", f"left {weight_band_ranges[0][0] + 1}-{weight_band_ranges[0][1]} x "
                    f"right {weight_band_ranges[1][0] + 1}-{weight_band_ranges[1][1]} "
                    f"over {int(np.asarray(sym.nk_tot))} k, unit band weights")
@@ -606,6 +675,7 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
             init_method=init_method,
             R=R, Rinv=Rinv, tau=tau,
             return_labels=False,
+            grid_orbits=use_grid_ops,
         )
         # The host materialises ``centroids`` immediately below.  Watch every
         # returned device value here so this phase measures completion rather
@@ -616,9 +686,14 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
     centroids_frac = np.asarray(centroids)
 
     with timing.section("snap_unfold"):
-        centroid_indices, centroids_snapped, n_unique, orbit_id_arr = \
-            _snap_and_unfold(centroids_frac, fft_grid, weight, orbit_aware,
-                             Rinv, tau, n_sym, M_cand)
+        if on_box:
+            centroid_indices, centroids_snapped, n_unique, orbit_id_arr = \
+                _snap_and_unfold(centroids_frac, fft_grid, weight, orbit_aware,
+                                 Rinv, tau, n_sym, M_cand)
+        else:
+            centroid_indices, centroids_snapped, n_unique, orbit_id_arr = \
+                _unfold_off_box(centroids_frac, lattice, fft_grid, avec_ang,
+                                orbit_aware, Rinv, tau, args.merge_spacing)
 
     stages.result(f"pool of {int(n_unique)} grid points after "
                   + ("orbit unfold and " if orbit_aware else "") + "FFT snap")
@@ -642,7 +717,7 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
             args, wfn, sym, mesh, centroid_indices, orbit_id_arr,
             n_unique, N_c)
         n_unique = int(centroid_indices.shape[0])
-        centroids_snapped = centroid_indices.astype(float) / np.asarray(fft_grid)
+        centroids_snapped = centroid_indices.astype(float) / np.asarray(lattice)
         pruned = True
         prune_rank = int(rank)
 
@@ -659,7 +734,8 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
         pruned=pruned, prune_rank=prune_rank, unpicked=unpicked,
         weight=weight, weight_label=weight_label,
         weight_band_ranges=weight_band_ranges, M_cand=M_cand,
-        orbit_aware=orbit_aware, n_sym=n_sym, fft_grid=fft_grid, N_c=N_c)
+        orbit_aware=orbit_aware, n_sym=n_sym, fft_grid=fft_grid, N_c=N_c,
+        lattice=tuple(int(v) for v in lattice))
 
 
 def orbit_kmeans_points(wfn_path, n_points: int, *, fit_window, seed: int = 0):
@@ -779,11 +855,16 @@ def _select_and_report(args, run, stages):
     # is a pure function of the WFN + seed + candidate list and is identical on
     # every rank, so rank 0's file is the file any rank would have written.
     # No collective below this point, so gating cannot deadlock.
+    off_box = tuple(sel.lattice) != tuple(int(v) for v in fft_grid)
+    if off_box:
+        # The reader places the rows on this lattice (file_io.centroids).
+        header += (f"\ncentroid lattice: {sel.lattice[0]} {sel.lattice[1]} {sel.lattice[2]}"
+                   " (coordinates are multiples of 1/M on this lattice, not FFT-box cells)")
     if process_rank() == 0:
         np.savetxt(
             out_file, centroids_snapped,
             header=header,
-            fmt="%.6f", delimiter=" ", comments="# ",
+            fmt="%.12f" if off_box else "%.6f", delimiter=" ", comments="# ",
         )
         log.info(f"Saved centroids to {out_file}")
         # The table's own header is the selection's full record.

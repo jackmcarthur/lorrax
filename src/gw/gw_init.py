@@ -23,6 +23,7 @@ import h5py
 
 import common.timing as timing
 from common.log import get_logger
+from common.centroid_lattice import centroid_lattice as _centroid_lattice
 
 log = get_logger(__name__)
 
@@ -1441,7 +1442,8 @@ def _resolve_zeta_fit_contract(
 
 	zeta_h5_path = os.path.join(tmp_dir, "zeta_q.h5")
 	_check_zeta_h5_matches_basis(
-		zeta_h5_path, int(meta.n_rmu), print_fn, fft_grid=meta.fft_grid)
+		zeta_h5_path, int(meta.n_rmu), print_fn,
+		fft_grid=_centroid_lattice(meta.fft_grid))
 	band_norms = getattr(wfn, "band_norms", None)
 
 	write_ibz_only_charge = True

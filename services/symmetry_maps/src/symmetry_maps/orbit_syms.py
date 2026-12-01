@@ -796,6 +796,11 @@ def snap_to_grid_and_split_wrap(images_frac, fft_grid):
     return images_int - L * g, L
 
 
+#: Largest lattice (in cells) for which :func:`centroid_source_map_and_wrap`
+#: keeps the dense cell -> row table (8 bytes per cell): every FFT box in use.
+_DENSE_CELL_TABLE_MAX = 1 << 28
+
+
 def centroid_source_map_and_wrap(
     r_mu_fft_idx: np.ndarray,
     sym_matrices: np.ndarray,
@@ -952,10 +957,23 @@ def centroid_source_map_and_wrap(
     cent_flat = _flat(idx)                                       # (n_rmu,)
     img_flat = _flat(img_idx)                                    # (n_sym, n_rmu)
 
-    flat_to_mu = -np.ones(int(fft_grid_np.prod()), dtype=np.int64)
-    flat_to_mu[cent_flat] = np.arange(n_rmu, dtype=np.int64)
-
-    sym_perm = flat_to_mu[img_flat]                              # (n_sym, n_rmu)
+    n_cells = int(np.prod([int(v) for v in fft_grid_np], dtype=object))
+    if n_cells <= _DENSE_CELL_TABLE_MAX:
+        flat_to_mu = -np.ones(n_cells, dtype=np.int64)
+        flat_to_mu[cent_flat] = np.arange(n_rmu, dtype=np.int64)
+        sym_perm = flat_to_mu[img_flat]                          # (n_sym, n_rmu)
+    else:
+        # A lattice with more cells than a dense table can hold (a centroid
+        # lattice finer than any FFT box): the same cell -> row map by a
+        # sorted search.  Keys are exact int64 (callers bound the extents).
+        if n_cells >= 1 << 63:
+            raise ValueError(
+                "centroid_source_map_and_wrap: lattice "
+                f"{fft_grid_np.tolist()} has more than 2^63 cells")
+        order = np.argsort(cent_flat, kind="stable")
+        keys = cent_flat[order]
+        pos = np.clip(np.searchsorted(keys, img_flat), 0, max(n_rmu - 1, 0))
+        sym_perm = np.where(keys[pos] == img_flat, order[pos], -1)
 
     required = np.arange(n_sym, dtype=np.int32)
     if required_rows is not None:

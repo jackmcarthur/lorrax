@@ -59,12 +59,14 @@ class PackedCentroidBasis:
         if not identity:
             from symmetry_maps import (
                 centroid_source_map_and_wrap, permutation_orbit_labels)
+            from common.centroid_lattice import centroid_lattice
             n_spatial = int(np.asarray(sym.sym_matrices).shape[0])
             try:
                 perm, _ = centroid_source_map_and_wrap(
                     idx, np.asarray(sym.sym_matrices)[:n_spatial],
                     np.asarray(sym.translations)[:n_spatial],
-                    np.asarray(fft_grid, dtype=np.int32), extend_trs=True, validate=False)
+                    np.asarray(centroid_lattice(fft_grid), dtype=np.int32),
+                    extend_trs=True, validate=False)
                 available = np.all(np.sort(perm, axis=1) == np.arange(idx.shape[0]), axis=1)
                 if np.any(available):
                     groups = permutation_orbit_labels(perm[available])

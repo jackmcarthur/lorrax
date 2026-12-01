@@ -191,8 +191,13 @@ def load_centroids(
     verdict.
     """
     centroids_frac = _read_centroid_coordinates(centroids_file)
+    # The rows index the centroid lattice the file declares (header line
+    # "centroid lattice: M1 M2 M3"), else the FFT box (common.centroid_lattice).
+    from common.centroid_lattice import (
+        centroid_lattice, read_lattice_header, set_centroid_lattice)
+    set_centroid_lattice(read_lattice_header(centroids_file))
     _grid, centroid_indices = _centroid_grid_indices(
-        centroids_frac, fft_grid)
+        centroids_frac, centroid_lattice(fft_grid))
     return centroids_frac, centroid_indices, int(centroids_frac.shape[0])
 
 
@@ -218,7 +223,8 @@ def load_centroid_basis(
         centroids_frac = centroids_frac[selection]
         centroid_indices = centroid_indices[selection]
     n_rmu = int(centroid_indices.shape[0])
-    grid = np.asarray(fft_grid, dtype=np.int64).reshape(3)
+    from common.centroid_lattice import centroid_lattice
+    grid = np.asarray(centroid_lattice(fft_grid), dtype=np.int64).reshape(3)
 
     # Import through the service's public API, never through an implementation
     # submodule.  Measure the grid rows the kernels consume rather than the

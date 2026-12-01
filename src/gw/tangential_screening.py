@@ -523,9 +523,10 @@ def _tangential_tables(meta, sym, centroid_indices):
     """Build raw-parent tables through the canonical symmetry service."""
     from symmetry_maps import (QirrTables, centroid_source_map_and_wrap,
                                bgw_integer_q_to_fractional)
+    from common.centroid_lattice import centroid_lattice
     perm, wraps = centroid_source_map_and_wrap(
         np.asarray(centroid_indices), sym.sym_matrices, sym.translations,
-        np.asarray(meta.fft_grid), extend_trs=True)
+        np.asarray(centroid_lattice(meta.fft_grid)), extend_trs=True)
     qt = QirrTables(irr_idx_q=sym.irr_idx_q, sym_idx_q=sym.sym_idx_q,
         q_irr_frac=bgw_integer_q_to_fractional(
             sym.q_irr_kgrid_int, (meta.nkx, meta.nky, meta.nkz)),

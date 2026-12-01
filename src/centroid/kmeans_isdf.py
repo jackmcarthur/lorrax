@@ -748,8 +748,14 @@ def weighted_kmeans_jax(
     Rinv=None,
     tau=None,
     return_labels: bool = True,
+    grid_orbits: bool = True,
 ):
     """Density-weighted PBC k-means over the real-space FFT grid.
+
+    ``grid_orbits=False`` keeps every grid point in the orbit Lloyd step
+    instead of one point per grid orbit: required when the operations do not
+    map the FFT grid onto itself (the grid is then only a quadrature for the
+    weight; the representatives and their images stay exact).
 
     Seed the centroids (k-means++ on ρ, or an i.i.d. ρ-weighted draw),
     then Lloyd-iterate to convergence: assign every grid point to its
@@ -821,8 +827,8 @@ def weighted_kmeans_jax(
     # Orbit mode: Lloyd over one grid point per spatial orbit, carrying the
     # orbit's summed weight -- n_sym times fewer points, same accumulators.
     lloyd_positions, lloyd_rho = positions, rho_flat
-    reduced = (grid_orbit_representatives(rho, Rinv, tau) if orbit_aware
-               else None)
+    reduced = (grid_orbit_representatives(rho, Rinv, tau)
+               if orbit_aware and grid_orbits else None)
     if reduced is not None:
         lloyd_positions, lloyd_rho, _ = dist.place_points(
             reduced[0], reduced[1], rho.shape, mesh, mesh_axis)

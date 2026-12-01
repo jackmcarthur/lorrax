@@ -183,11 +183,17 @@ def _fit_mubatch(
         flat = np.where(sphere_par < int(np.prod(fgv)), sphere_par, 0)
         g3 = np.stack([flat // (fgv[1] * fgv[2]), (flat // fgv[2]) % fgv[1],
                        flat % fgv[2]], axis=-1).astype(np.int32)
+        from common.centroid_lattice import centroid_lattice, off_fft_grid
+        if off_fft_grid(fft_grid):
+            # exp(2 pi i G.x) with the box residue of G is right only at box cells (x a multiple of
+            # 1/N); at any other position the true Miller index is needed.
+            g3 = np.where(2 * g3 >= fgv[None, None, :], g3 - fgv[None, None, :], g3).astype(np.int32)
         g3 = jax.make_array_from_callback(
             g3.shape, NamedSharding(mesh_xy, P(None, ('x', 'y'), None)),
             lambda idx: g3[idx])
         pslot, phase, anti = zmb.typed_child_G_tables(
-            k_unfold_plan, fft_grid=fft_grid, sphere_par=sphere_par,
+            k_unfold_plan, fft_grid=fft_grid, tau_lattice=centroid_lattice(fft_grid),
+            sphere_par=sphere_par,
             gvec_child=np.asarray(wfn.gvecs(k="full_bz")),
             ngk_child=np.asarray(wfn.ngk_valid(k="full_bz")), k_child=kv)
         unf = tuple(_device_put_process_local(np.asarray(a), rep) for a in (
@@ -218,7 +224,9 @@ def _fit_mubatch(
                                        zstore_layout, _ZSTORE_HOST_FRAC)
     plane_from_col = np.asarray(jax.device_get(cyl[2]))
     canon = np.asarray(k_unfold_plan.layout.axis.packed_to_canonical)
-    x_cent = np.asarray(centroid_indices, dtype=np.float64) / np.asarray(fft_grid)
+    from common.centroid_lattice import centroid_lattice
+    x_cent = (np.asarray(centroid_indices, dtype=np.float64)
+              / np.asarray(centroid_lattice(fft_grid), dtype=np.float64))
     ops = (_device_put_process_local(w_l, rep), _device_put_process_local(w_r, rep),
            _device_put_process_local(kpar, rep))
     rank_sh = NamedSharding(mesh_xy, P(('x', 'y')))
@@ -775,8 +783,9 @@ def fit_zeta_to_h5(
         # after the loop, one file at a time (_fit_mubatch).
         if _write_file:
             path = output_files[v]
+            from common.centroid_lattice import centroid_lattice as _centroid_lattice
             _isdf_hdr = IsdfHeader.build(
-                r_mu_fft_idx=_cent_idx_np, fft_grid=meta.fft_grid,
+                r_mu_fft_idx=_cent_idx_np, fft_grid=_centroid_lattice(meta.fft_grid),
                 density='scalar' if v == 0 else 'current', vertex_mu_L=v,
                 zeta_layout='G_flat', gvec_components=_gflat_gvec_components,
                 ngk_per_q=_gflat_ngk_per_q, zeta_cutoff_ry=float(zeta_cutoff_ry))

@@ -1,0 +1,62 @@
+"""Check of centroid.lattice_orbits on the Si (Fd-3m, 48 operations, 24 with a fractional translation) and
+rock-salt short-vector cells: exact closure, special positions, and that the result feeds
+centroid_source_map_and_wrap (the GW path's permutation builder) without a refusal."""
+import sys
+import numpy as np
+import symmetry_maps as sm
+from centroid.lattice_orbits import auto_lattice, fft_grid_invariant, lattice_action, unfold_on_lattice
+
+A0 = 0.529177210544
+
+
+def run(name, avec, atoms, types, fft_grid, n_rep=40, seed=0):
+    R, Rinv, tau = (np.asarray(x) for x in sm.recover_atomic_space_group(avec, atoms, types))
+    n_sym = len(R)
+    print(f"{name}: {n_sym} operations; FFT box {fft_grid} mapped onto itself by every one: "
+          f"{fft_grid_invariant(fft_grid, Rinv, tau)}")
+    lattice = auto_lattice(tau)
+    rng = np.random.default_rng(seed)
+    reps = rng.random((n_rep, 3))
+    reps[:6] = atoms[rng.integers(0, len(atoms), 6)] + 0.004 * rng.standard_normal((6, 3))   # near atoms
+    reps[6:10, 0] = reps[6:10, 1] + 1e-3 * rng.standard_normal(4)                             # near a plane
+    spacing = max(np.linalg.norm(avec[a]) / fft_grid[a] for a in range(3)) * A0
+    rows, oid, info = unfold_on_lattice(reps, lattice, Rinv, tau, avec * A0, spacing)
+    act, shift, ok = lattice_action(lattice, Rinv, tau)
+    lat = np.asarray(lattice)
+    keys = {tuple(r) for r in rows.tolist()}
+    assert len(keys) == len(rows), "repeated rows"
+    for s in range(n_sym):
+        img = (rows @ act[s].T + shift[s]) % lat
+        assert all(tuple(r) in keys for r in img.tolist()), f"not closed under operation {s}"
+    sizes = np.bincount(oid)
+    # nearest distance between distinct points (min image, brute force on a sample)
+    frac = rows / lat
+    d = frac[:, None, :] - frac[None, :, :]
+    d -= np.round(d)
+    best = np.inf
+    for n in np.array(np.meshgrid(*[[-1, 0, 1]] * 3)).reshape(3, -1).T:
+        l = np.linalg.norm((d + n) @ (avec * A0), axis=-1)
+        l[np.arange(len(rows)), np.arange(len(rows))] = np.inf
+        best = min(best, l.min())
+    print(f"  lattice {lattice}: {len(rows)} points, {info}; orbit sizes {sorted(set(sizes.tolist()))}; "
+          f"closed under all {n_sym} operations (integer test); nearest pair {best:.3f} A "
+          f"(merge distance {spacing:.3f} A)")
+    # the GW path's permutation builder, BGW convention: sym_matrices = inv(Rinv), translations = 2 pi tau
+    S = np.rint(np.linalg.inv(Rinv)).astype(np.int64)
+    perm, wraps = sm.centroid_source_map_and_wrap(rows, S, 2 * np.pi * tau, np.asarray(lattice), extend_trs=True)
+    assert np.all(np.sort(perm, axis=1) == np.arange(len(rows))), "not permutations"
+    print(f"  centroid_source_map_and_wrap on the lattice: {perm.shape[0]} permutation rows, wraps in "
+          f"[{wraps.min()}, {wraps.max()}]")
+
+
+# Si diamond, BGW basis of the laptop WFN
+run("Si", np.array([[-0.5, 0.0, 0.5], [0.0, 0.5, 0.5], [-0.5, 0.5, 0.0]]) * 10.26,
+    np.array([[0.0, 0.0, 0.0], [0.25, 0.25, 0.25]]), np.array([14, 14]), (36, 36, 36))
+# rock salt (AFM NiO) in the short-vector cell: B1 = A1 - A2, B2 = A2 - A3, B3 = A3 of the rhombohedral cell
+a = 7.88
+A = a * np.array([[1.0, 0.5, 0.5], [0.5, 1.0, 0.5], [0.5, 0.5, 1.0]])
+B = np.array([A[0] - A[1], A[1] - A[2], A[2]])
+atoms = np.array([[0, 0, 0], [0.5, 0, 0.5], [0.25, 0.5, 0.75], [0.75, 0.5, 0.25]], float)
+run("NiO short-vector cell, 48 x 48 x 80", B, atoms, np.array([28, 28, 8, 8]), (48, 48, 80))
+run("NiO short-vector cell, 60^3", B, atoms, np.array([28, 28, 8, 8]), (60, 60, 60))
+print("LATTICE_ORBITS PASS")

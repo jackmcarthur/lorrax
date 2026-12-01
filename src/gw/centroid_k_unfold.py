@@ -457,12 +457,13 @@ def build_centroid_k_unfold_plan(
         raise ValueError(
             f"build_centroid_k_unfold_plan: nspinor must be 1, 2 or 4; got {ns}.")
 
+    from common.centroid_lattice import centroid_lattice
     n_spatial = int(np.asarray(sym.sym_matrices).shape[0])
     sym_perm, wraps = centroid_source_map_and_wrap(
         np.asarray(centroid_fft_idx, dtype=np.int32),
         np.asarray(sym.sym_matrices)[:n_spatial],
         np.asarray(sym.translations)[:n_spatial],
-        np.asarray(fft_grid, dtype=np.int32),
+        np.asarray(centroid_lattice(fft_grid), dtype=np.int32),
         extend_trs=True, required_rows=np.asarray(sym.sym_idx_k),
     )
     available = np.all(sym_perm >= 0, axis=1)

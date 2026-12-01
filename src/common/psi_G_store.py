@@ -962,7 +962,8 @@ def _pad_sphere_index(sphere_index: np.ndarray, width: int, n_rtot: int) -> np.n
 
 @lru_cache(maxsize=None)
 def _gslot_face_kernel(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
-                       ngk_c: int, mu_pad: int, mu_t: int, with_faces: bool):
+                       ngk_c: int, mu_pad: int, mu_t: int, with_faces: bool,
+                       lattice: tuple | None = None):
     """Band-sharded ψ chunk → G-slot chunk (+ centroid DFT into the faces).
 
     Per rank: ONE all-to-all moves the chunk from ``bands_XY`` to
@@ -976,6 +977,12 @@ def _gslot_face_kernel(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
     collective permute of 1/P (:func:`_gslot_faces_kernel` lands both on
     the faces).  The phase is formed from integer residues
     ``(G_a r_a mod n_a)/n_a``, the twiddles the FFT itself uses.
+
+    ``lattice`` (default: the FFT box) is the lattice the rows of ``r_mu``
+    index (``common.centroid_lattice``): ``u_mu = r_mu / lattice``.  On a
+    lattice other than the box the residue is ``(G_a r_a mod M_a)/M_a`` with
+    ``G_a`` the TRUE Miller index (the box residue of ``G`` is right only at
+    box cells); still exact integer arithmetic, the same GEMM, the same cost.
     """
     nx, ny, nz = fft_grid
     n_rtot = nx * ny * nz
@@ -999,7 +1006,12 @@ def _gslot_face_kernel(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
         valid = idx < n_rtot
         c = jnp.where(valid, idx, 0)
         G = jnp.stack([c // (ny * nz), (c // nz) % ny, c % nz], axis=-1)  # (nk, ngk_l, 3)
-        grid = jnp.asarray((nx, ny, nz), dtype=jnp.int32)
+        box = jnp.asarray((nx, ny, nz), dtype=jnp.int32)
+        if lattice is None or tuple(int(v) for v in lattice) == (nx, ny, nz):
+            grid = box                      # centroids are box cells: the arithmetic of main, bit for bit
+        else:
+            grid = jnp.asarray(tuple(int(v) for v in lattice), dtype=jnp.int32)
+            G = jnp.where(2 * G >= box, G - box, G)          # signed Miller index
         r_t = r_mu.reshape(n_t, mu_t, 3)
         w_t = w_mu.reshape(n_t, mu_t)
 
@@ -1231,8 +1243,10 @@ def load_parent_psi_G(
         chunk_shape = (nk, wc, ns, ngk_c)
         chunk_bytes = nk * wc * ns * ngk_c * 16 // P_
         if wc not in consumers:
+            from common.centroid_lattice import centroid_lattice
             kern = _gslot_face_kernel(mesh_xy, fft_grid, nk, wc, ns, ngk_c,
-                                      int(mu_pad), int(mu_t), with_faces)
+                                      int(mu_pad), int(mu_t), with_faces,
+                                      lattice=centroid_lattice(fft_grid))
             abstract = jax.ShapeDtypeStruct(chunk_shape, jnp.complex128,
                 sharding=NamedSharding(mesh_xy, band_sphere_spec()))
             args = (abstract, sidx, kvecs_dev, r_mu_dev, w_mu_dev, acc_y, acc_x, jnp.int32(0))

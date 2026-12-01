@@ -131,7 +131,7 @@ def best_owner_orbit_batches(plan, mu_pad: int, n_ranks: int, *, c_max: int):
 
 
 def typed_child_G_tables(plan, *, fft_grid, sphere_par, gvec_child,
-                         ngk_child, k_child):
+                         ngk_child, k_child, tau_lattice=None):
     """The r-space typed ψ action (:func:`symmetry_maps.unfold_wavefunction_local`)
     as G-space tables, its exact Fourier image.
 
@@ -146,6 +146,9 @@ def typed_child_G_tables(plan, *, fft_grid, sphere_par, gvec_child,
     slots), ``phase (nk, ngk_c)`` ``e^{-2πi (k̄+G)·t}``, ``anti (nk,) bool)``.
     """
     fg = np.asarray(fft_grid, dtype=np.int64)
+    # The translation is snapped on the lattice the centroid permutation used (the centroid lattice,
+    # common.centroid_lattice); the FFT box when the points are box cells.
+    tg = fg if tau_lattice is None else np.asarray(tau_lattice, dtype=np.int64)
     S_all = np.asarray(plan.spatial_ops, dtype=np.int64)
     tau = np.asarray(plan.translations, dtype=np.float64) / (2.0 * np.pi)
     n_sym = int(plan.n_sym_spatial)
@@ -167,7 +170,7 @@ def typed_child_G_tables(plan, *, fft_grid, sphere_par, gvec_child,
         p, s = int(plan.irr_idx[k]), int(plan.sym_idx[k])
         S = S_all[s % n_sym]
         anti[k] = s >= n_sym
-        t = np.rint(fg * (S @ tau[s % n_sym])) / fg
+        t = np.rint(tg * (S @ tau[s % n_sym])) / tg
         live = np.arange(ngk_c) < int(ngk_child[k])
         K = (kc[k][None, :] + gvc[k]) * (-1.0 if anti[k] else 1.0)   # = S^T (k̄+G)
         kg = np.linalg.solve(S.T.astype(np.float64), K.T).T            # k̄ + G
