@@ -16,6 +16,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.sharding import NamedSharding, PartitionSpec as P
 
+from distrib_la import eigh_local
 from tdagw import collision as C
 from tdagw import keldysh_rational as kr
 from tdagw import propagate as tp
@@ -108,7 +109,7 @@ def prepare_projected_source(source, mesh, *, rank=8):
             jnp.linalg.norm(partner_y), 1e-300)
         gram = jnp.conj(sketch.T) @ y
         gram = 0.5 * (gram + jnp.conj(gram.T))
-        values, vectors = jnp.linalg.eigh(gram)
+        values, vectors = eigh_local(gram)
         scale = jnp.maximum(jnp.max(jnp.abs(values)), 1e-300)
         keep = values > 1e-12 * scale
         inverse = jnp.where(keep, 1.0 / jnp.sqrt(jnp.maximum(values, 1e-300)), 0.0)

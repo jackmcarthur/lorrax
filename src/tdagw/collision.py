@@ -29,6 +29,8 @@ from typing import NamedTuple
 import numpy as np
 import jax.numpy as jnp
 
+from distrib_la import eigh_local
+
 __all__ = ["FORMS", "HERMITIAN_MODES", "Dissipator", "RefreshPolicy",
            "dagger", "width", "hermitian_part", "branch_operators", "collision",
            "source", "dissipator", "phi1", "flow", "rate", "hermitian_update", "trace_rates",
@@ -123,7 +125,7 @@ class Dissipator(NamedTuple):
 
 def dissipator(gamma, src, *, eigh=None) -> Dissipator:
     """The :class:`Dissipator` of total rate ``gamma`` and source ``src`` (eigh per leading index)."""
-    eigh = jnp.linalg.eigh if eigh is None else eigh
+    eigh = eigh_local if eigh is None else eigh
     vals, vecs = eigh(hermitian_part(gamma))
     return Dissipator(vecs=vecs, vals=vals, source=dagger(vecs) @ src @ vecs)
 
