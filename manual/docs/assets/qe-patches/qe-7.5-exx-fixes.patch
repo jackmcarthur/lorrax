@@ -1,18 +1,18 @@
-Exact-exchange (EXX) run-time fixes for Quantum ESPRESSO 7.5
-=============================================================
+Exact-exchange (EXX) run-time fixes for Quantum ESPRESSO 7.5, version 2 (2026-12-01)
+====================================================================================
 
 Applies to the qe-7.5 release source. Files changed:
 
     Modules/mp_exx.f90   sha256 before 012fd545051608820db79caa0a57b978e605eb8bd8183e16f9845f961e5ac51a
                          sha256 after  1f18defbf35cd85cab1503c6560ee3dc840c58153d0a6a1ea0d966e9f32d669d
     PW/src/exx.f90       sha256 before 9ce3e0fa836a11f6e3d8dda36ab92c1f39082fbf0587fc56a36fcc3f88b57bdf
-                         sha256 after  bb818073569bebf28f1f24af1265d9b9b52522e862cd3f7888dc6a961c103894
+                         sha256 after  e9ce9ac6f99b076cf83412b0aa9350efcfb247b317b1a8c6dd9ad6c302c6333d
 
 Apply from the top of the source tree, before configure:
 
     patch -p1 < qe-7.5-exx-fixes.patch
 
-Three changes. Each removes run time only; none changes a computed result.
+Four changes. Each removes run time only; none changes a computed result.
 
 1. Occupied-only exchange (exxinit, init_index_over_band). The exchange
    buffer and the partner-band loop stop at the highest occupied band.
@@ -27,11 +27,22 @@ Three changes. Each removes run time only; none changes a computed result.
    once per call. Stock code rescans all nbnd*m pair entries for every band
    inside the q and band-block loops. The CPU routine vexx_k contains the
    same scan and is NOT changed by this patch.
+4. (new in version 2) vexx_k_gpu, run-time switches read from the
+   environment. With none set, the code path is that of version 1.
+       EXX_BLOCK     partner bands per block (stock: 7)
+       EXX_BLOCK_MB  instead: block sized to this many MB of pair densities
+       EXX_NFFT      pair densities per FFT call (stock: 16)
+       EXX_FUSE      1 = one accumulation kernel per block
+   Recommended: EXX_BLOCK_MB=128 EXX_FUSE=1. The first exchange call prints
+   "EXX batch: <block> partner bands per block, <n> per FFT call, fused
+   accumulation <0|1>".
 
 Status: not part of Quantum ESPRESSO; not submitted to or reviewed by its
-developers. Tested on noncollinear spin-orbit HSE06 insulators. Tests and
-timings are on the LORRAX manual page "HSE06 references with Quantum
-ESPRESSO".
+developers. Tested on norm-conserving HSE06 insulators with k-points:
+noncollinear with spin-orbit coupling and collinear spin-polarised, GPU
+(one and two nodes) and CPU (gfortran), against unpatched QE 7.5 in the
+same parallel layout, SCF and NSCF with empty bands. Not run: Gamma-only,
+ultrasoft/PAW, stress.
 
 Quantum ESPRESSO is distributed under the GNU General Public License (the
 file License in its source tree). This patch modifies that code and is
@@ -100,15 +111,18 @@ distributed under the same terms.
      !
      DEALLOCATE( psic_exx )
      IF (noncolin) THEN
-@@ -2263,6 +2270,7 @@
+@@ -2263,6 +2270,10 @@
  #endif
      INTEGER :: ir_out, ipair, jbnd
      INTEGER :: ii, jstart, jend, jcount, jind, jcurr
 +    INTEGER, ALLOCATABLE :: pr_js(:), pr_je(:)   ! PAIRFIX: j-range per band, built once
++    INTEGER :: jblk, nfftb, ifuse, mbblk, ienv, nspan, itmp   ! BATCH: run-time block size, FFT batch, fused accumulation
++    CHARACTER(LEN=32) :: envbuf                               ! BATCH
++    LOGICAL, SAVE :: batch_msg = .TRUE.                       ! BATCH
      INTEGER :: ialloc, ending_im
      INTEGER :: ijt, njt, jblock_start, jblock_end
      INTEGER :: iegrp, wegrp
-@@ -2276,6 +2284,21 @@
+@@ -2276,6 +2287,21 @@
      dfftt__nl=>dfftt%nl_d
      !
      CALL start_clock( 'vexx_k_setup' )
@@ -130,7 +144,71 @@ distributed under the same terms.
  
      ialloc = nibands(my_egrp_id+1)
      !
-@@ -2404,18 +2427,12 @@
+@@ -2312,9 +2338,45 @@
+     allocate(big_result_d(n*npol,m))
+     big_result_d = 0.0_DP
+     !
++    ! BATCH: the stock code takes the partner bands in blocks of jblock (7) and transforms at most
++    ! many_fft (16) pair densities per FFT call. Block size, FFT batch and a fused accumulation
++    ! kernel are run-time choices here; with no environment variable set the stock behaviour is kept.
++    !   EXX_BLOCK     partner bands per block
++    !   EXX_BLOCK_MB  instead: block sized so that one block of pair densities takes this many MB
++    !   EXX_NFFT      pair densities per FFT call (default: the whole block when the block is changed)
++    !   EXX_FUSE      1 = one accumulation kernel per block instead of one per partner band
++    jblk = jblock
++    nfftb = many_fft
++    ifuse = 0
++    mbblk = 0
++    CALL get_environment_variable('EXX_BLOCK_MB', envbuf, STATUS=ienv)
++    IF (ienv == 0) READ(envbuf,*,IOSTAT=ienv) mbblk
++    IF (ienv /= 0 .OR. mbblk < 0) mbblk = 0
++    IF (mbblk > 0) jblk = MAX( jblock, INT( REAL(mbblk,DP)*1048576.0_DP / (16.0_DP*REAL(nrxxs,DP)) ) )
++    CALL get_environment_variable('EXX_BLOCK', envbuf, STATUS=ienv)
++    IF (ienv == 0) THEN
++       READ(envbuf,*,IOSTAT=ienv) itmp
++       IF (ienv == 0 .AND. itmp >= 1) jblk = itmp
++    END IF
++    nspan = MAX( 1, MAXVAL( all_end(1:negrp) - all_start(1:negrp) + 1 ) )
++    jblk = MAX( 1, MIN( jblk, nspan ) )
++    IF (jblk /= jblock) nfftb = jblk
++    CALL get_environment_variable('EXX_NFFT', envbuf, STATUS=ienv)
++    IF (ienv == 0) THEN
++       READ(envbuf,*,IOSTAT=ienv) itmp
++       IF (ienv == 0 .AND. itmp >= 1) nfftb = itmp
++    END IF
++    CALL get_environment_variable('EXX_FUSE', envbuf, STATUS=ienv)
++    IF (ienv == 0) READ(envbuf,*,IOSTAT=ienv) ifuse
++    IF (ienv /= 0) ifuse = 0
++    IF (batch_msg) THEN
++       WRITE(stdout,'(5x,"EXX batch: ",i0," partner bands per block, ",i0," per FFT call, fused accumulation ",i0)') &
++            jblk, nfftb, ifuse
++       batch_msg = .FALSE.
++    END IF
+     !allocate arrays for rhoc and vc
+-    ALLOCATE(rhoc_d(nrxxs,jblock), vc_d(nrxxs,jblock))
+-    ALLOCATE(rhoc(nrxxs,jblock), vc(nrxxs,jblock))
++    ALLOCATE(rhoc_d(nrxxs,jblk), vc_d(nrxxs,jblk))
++    ALLOCATE(rhoc(nrxxs,jblk), vc(nrxxs,jblk))
+     
+     !
+     
+@@ -2390,12 +2452,12 @@
+           !
+           ! compute the id of group whose data is currently worked on
+           wegrp = MOD(iegrp+my_egrp_id-1, negrp)+1
+-          njt = (all_end(wegrp)-all_start(wegrp)+jblock)/jblock
++          njt = (all_end(wegrp)-all_start(wegrp)+jblk)/jblk   ! BATCH: jblk for jblock
+           !
+           DO ijt=1, njt
+              !
+-             jblock_start = (ijt - 1) * jblock + all_start(wegrp)
+-             jblock_end = min(jblock_start+jblock-1,all_end(wegrp))
++             jblock_start = (ijt - 1) * jblk + all_start(wegrp)
++             jblock_end = min(jblock_start+jblk-1,all_end(wegrp))
+              !
+              DO ii=1, nibands(my_egrp_id+1)
+                 !
+@@ -2404,18 +2466,12 @@
                  IF (ibnd.eq.0.or.ibnd.gt.m) CYCLE
                  !
                  !determine which j-bands to calculate
@@ -154,3 +232,61 @@ distributed under the same terms.
                  !
                  jstart = max(jstart,jblock_start)
                  jend = min(jend,jblock_end)
+@@ -2460,8 +2516,8 @@
+                 !
+                 !   >>>> brings it to G-space
+                 !
+-                DO jbnd=jstart, jend, many_fft
+-                  jcurr = min(many_fft, jend-jbnd+1)
++                DO jbnd=jstart, jend, nfftb
++                  jcurr = min(nfftb, jend-jbnd+1)
+                   prhoc_d(1:nrxxs*jcurr) => rhoc_d(:,jbnd-jstart+1:jbnd-jstart+jcurr)
+                   CALL fwfft ('Rho', prhoc_d, dfftt, howmany=jcurr)
+                 ENDDO
+@@ -2499,8 +2555,8 @@
+                 ENDIF
+                 !
+                 !brings back v in real space
+-                DO jbnd=jstart, jend, many_fft
+-                  jcurr = min(many_fft, jend-jbnd+1)
++                DO jbnd=jstart, jend, nfftb
++                  jcurr = min(nfftb, jend-jbnd+1)
+                   pvc_d(1:nrxxs*jcurr) => vc_d(:,jbnd-jstart+1:jbnd-jstart+jcurr)
+                   CALL invfft ('Rho', pvc_d, dfftt, howmany=jcurr)
+                 ENDDO
+@@ -2528,6 +2584,27 @@
+ 
+ associate(exxbuff=>exxbuff_d, vc=>vc_d)
+                 all_start_tmp=all_start(wegrp)
++                IF (ifuse == 1) THEN   ! BATCH: one kernel per block, partner bands summed inside it in the same order
++                   IF (noncolin) THEN
++                      !$cuf kernel do (1)
++                      DO ir = 1, nrxxs
++                         DO jbnd = jstart, jend
++                            result_nc_d(ir,1,ii) = result_nc_d(ir,1,ii) &
++                                 + vc(ir,jbnd-jstart+1) * exxbuff(ir,jbnd-all_start_tmp+iexx_start,ikq)
++                            result_nc_d(ir,2,ii) = result_nc_d(ir,2,ii) &
++                                 + vc(ir,jbnd-jstart+1) * exxbuff(ir+nrxxs,jbnd-all_start_tmp+iexx_start,ikq)
++                         ENDDO
++                      ENDDO
++                   ELSE
++                      !$cuf kernel do (1)
++                      DO ir = 1, nrxxs
++                         DO jbnd = jstart, jend
++                            result_d(ir,ii) = result_d(ir,ii) &
++                                 + vc(ir,jbnd-jstart+1)*exxbuff(ir,jbnd-all_start_tmp+iexx_start,ikq)
++                         ENDDO
++                      ENDDO
++                   ENDIF
++                ELSE
+                 DO jbnd=jstart, jend
+                    !$cuf kernel do (1)
+                    DO ir = 1, nrxxs
+@@ -2542,6 +2619,7 @@
+                       ENDIF
+                    ENDDO
+                 ENDDO
++                END IF   ! BATCH
+ end associate
+                 !
+                 !----------------------------------------------------------------------!
