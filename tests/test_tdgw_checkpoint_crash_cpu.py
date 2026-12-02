@@ -126,6 +126,8 @@ def test_sigkill_anywhere_leaves_one_checkpoint(tmp_path):
                              stdout=subprocess.PIPE, text=True,
                              env={**os.environ, "HDF5_USE_FILE_LOCKING": "FALSE"})
         first = p.stdout.readline()                        # one checkpoint committed
+        while first.strip() and not first.strip().isdigit():
+            first = p.stdout.readline()                    # the source-closure banner of a first file_io import
         assert first.strip(), "writer died before its first checkpoint"
         time.sleep(float(rng.uniform(0.0, 0.05)))
         p.send_signal(signal.SIGKILL)
