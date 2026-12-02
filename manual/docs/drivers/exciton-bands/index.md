@@ -3,147 +3,106 @@ driver: exciton-bands
 page: overview
 ---
 
-# exciton-bands driver
+# Exciton bands
 
-`bse.exciton_bands` Exciton dispersion $\Omega_S(\bQ)$ of the finite-momentum BSE along a path of $\bQ$, Tamm–Dancoff or full.
+`bse.exciton_bands` Exciton energies $\Omega_S(\bQ)$ along a path of exciton momentum $\bQ$.
 {: .page-summary }
 
 <div class="workflow-map" data-driver="exciton-bands" data-page="overview"></div>
 
-Computes the lowest exciton energies $\Omega_S(\bQ)$ at every point of a high-symmetry path of exciton momenta $\bQ$, from one GW ISDF tensor file on a uniform $\bk$ grid. It runs after `gw.gw_jax` and is the finite-$\bQ$ sibling of the optical [`bse`](../bse/index.md) driver.
+The exciton-bands driver solves the Bethe–Salpeter equation at finite exciton momentum $\bQ$, with the electron at $\bk + \bQ$ and the hole at $\bk$, at every point of a path. It runs in the GW run directory on the same stored interactions as the optical [BSE](../bse/index.md), and it reads the path from the input file. The conduction states at $\bk + \bQ$ come from band interpolation, so no shifted DFT calculation is needed.
 {: .lead }
 
-<div class="glance" markdown>
+## A first run {: #run }
 
-Invoke
-:   `python -u -m bse.exciton_bands -i cohsex.in` (input keys: `number_val_bands_fine = 4`, `number_cond_bands_fine = 4`, `number_eigenvalues = 6`)
-Reads
-:   input file with a `K_POINTS` path, `isdf_tensors_<N_mu>.h5`, `zeta_q.h5`, `WFN.h5`, `centroids_file`; optional `eqp1.dat`, `dipole.h5`
-
-Writes
-:   `<prefix>.dat`, `<prefix>.png`, `<prefix>.out`
-
-Exchange at $\bQ$
-:   `interp` · `refit` · `both` · `ongrid`
-
-</div>
-
-## What it computes {: #what }
-
-<figure class="flowchart" markdown>
-[![Exciton bands at finite momentum](../../assets/figures/x1.png)](../../assets/figures/x1.png)
-<figcaption><strong>Fig. X1.</strong> One run in four stages: conduction states at $\bk+\bQ$ by H-transform interpolation; the exchange $V_\bQ$; the static $W$, optionally interpolated in two branches as in Fig. B1, the short-range part Fourier-interpolated through $\bR$ and the long-range part built on the long-range plane waves $\bG_L$, fitted in $\bq$, screened and windowed; then the matrix-free product $H_\bQ X$ (exchange row above, direct row below), diagonalized once per path point.</figcaption>
-</figure>
-
-<div class="stages" markdown>
-
-1. **Q path**
-   The input file's `K_POINTS` block gives the path corners. Each segment is raised to at least `--q-per-segment` points (16).
-2. **Conduction states at k + Q**
-   One H-transform over the input file's band window gives $\psi_{c\,\bk+\bQ}(\br_\mu)$ and $E^{\mathrm{QP}}_{c\,\bk+\bQ}$ for every grid $\bk$ and every path $\bQ$. No shifted DFT run is needed.
-3. **Kernels at Q**
-   The exchange $V_\bQ(\mu,\nu)$ comes from the route `--vq-mode` selects. The direct $W_\bq(\mu,\nu;0)$ is the restart's, unchanged, because every momentum transfer $\bk-\bk'$ stays on the grid.
-4. **Solve along the path**
-   The block Davidson over the production BSE matvec at every $\bQ$, eigenvalues only. With `full_bse = true` the full BSE is solved at every $\bQ$ instead ([Theory](theory.md#full)). Rank 0 writes the table and the plot.
-
-</div>
-
-!!! note
-    At finite $\bQ$ the $\bG=0$ term of $v(\bQ+\bG)$ is kept, so the longitudinal exciton branch is non-analytic at $\Gamma$: $\Omega_S(\bQ\to0)$ need not equal $\Omega_S(\Gamma)$. At exactly $\Gamma$ the optical $\bq=0$ tile and head are used.
-
-## Running {: #run }
-
-=== "Local"
-    ```bash
-    # input keys in the -i input file: number_val_bands_fine = 4, number_cond_bands_fine = 4, number_eigenvalues = 6
-    uv run python -u -m bse.exciton_bands -i cohsex.in --vq-mode refit
-    ```
-=== "Perlmutter"
-    ```bash
-    # input keys in the -i input file: number_val_bands_fine = 4, number_cond_bands_fine = 4, number_eigenvalues = 6
-    srun -n 4 python -u -m bse.exciton_bands -i cohsex.in --vq-mode refit
-    ```
-=== "Frontera"
-    ```bash
-    sbatch exciton_bands_dev.sbatch   # gw_dev.sbatch with "-m bse.exciton_bands ..." on its exec line
-    ```
-
-Run it in the GW run directory: the input file locates the one ISDF tensor file beside it or in `tmp/`. The device mesh is the run's square startup mesh. The input file is the GW input file plus a `K_POINTS` block. A minimal production input file for a bulk crystal:
+Add the BSE keys and a path to the GW input file. These lines are those of the MoS₂ example in the repository ([`examples/MoS2_SOC_2026`](https://github.com/jackmcarthur/lorrax/tree/main/examples/MoS2_SOC_2026)): a monolayer with spin–orbit coupling, GW on a 3 × 3 × 1 grid, the electron–hole sum on 18 × 18 × 1.
 
 ```ini
 [cohsex]
-wfn_file        = WFN.h5
-centroids_file  = centroids_frac_400.txt
-sys_dim         = 3
-nval            = 4
-ncond           = 12
+# ... the keys of the GW run, unchanged ...
+
+kgrid_fine               = 18 18 1
+number_val_bands_fine    = 6
+number_cond_bands_fine   = 8
+number_cond_bands_coarse = 22
+eqp_co_corrections       = eqp1.dat   # quasiparticle energies from the GW run
+number_eigenvalues       = 8          # exciton levels at each Q
 
 K_POINTS crystal_b
-4
-  0.000 0.000 0.000 16   #G
-  0.500 0.000 0.500 16   #X
-  0.375 0.375 0.750 16   #K
-  0.000 0.000 0.000  1   #G
+3
+  0.000000000000 0.000000000000 0.000  2   #G
+  0.003000000000 0.003000000000 0.000  4
+  0.333333333333 0.333333333333 0.000  1   #K
 ```
 
-`nval` and `ncond` set the H-transform window. It must hold the BSE window (`number_val_bands_fine`, `number_cond_bands_fine`) with at least four conduction guard bands above it, and under the default `--refit-window zeta` it must be the GW run's ζ-fit window. The count on a corner's line is the number of steps from that corner to the next one, as in Quantum ESPRESSO's `crystal_b`, and the last corner's count is unused ([Q path](theory.md#path)).
+```bash
+python -m bse.exciton_bands -i gw.in --vq-mode refit --refit-window bse \
+    --cert-grade visualization --q-per-segment 1
+```
 
-## Choosing an exchange route {: #route }
+The path is written as in Quantum ESPRESSO's `crystal_b`: three crystal coordinates for each corner and the number of steps from that corner to the next. The count on the last corner is not used. The first segment here is a short step away from Γ, because the bands are not analytic there ([below](#notes)).
 
-`--vq-mode` selects where the off-grid exchange tile $V_\bQ$ comes from. The conduction states and $W$ are the same on every route. Details are on the [Theory](theory.md#exchange) page.
+- **Without a finer grid.** Leave out `kgrid_fine` and `number_cond_bands_coarse`, and give the quasiparticle energies with `eqp_corrections`.
+- **The full BSE.** `full_bse = true` solves the full problem at every $\bQ$, with the coupling between excitations at $\bQ$ and de-excitations at $-\bQ$.
 
-???+ treatment production "refit · per-Q ISDF refit · any dimension"
-    A new ζ fit at each $\bQ$ from the H-transform states, contracted with the GW run's own Coulomb kernel. The off-grid route for bulk crystals. Certified against the stored tiles at the on-grid path points before any number is written.
+## The exchange at finite Q {: #route }
 
-    ```ini
-    --vq-mode refit
-    ```
+The direct term needs nothing new: every momentum transfer $\bk - \bk'$ lies on the grid, so the stored $W$ is used as it is. The exchange needs the bare interaction $V_\bQ$ at momenta that are not on the grid. `--vq-mode` chooses where it comes from.
 
-    **Note** The default `--refit-window zeta` needs the input file's `nval`/`ncond` to reach exactly the GW run's ζ-fit window.
+| `--vq-mode` | Use it for | What it does |
+|---|---|---|
+| `refit` | any system | A new ISDF fit at each $\bQ$ from the interpolated states, with the Coulomb interaction of the GW run. Before anything is written the result is checked at the path points that lie on the grid, and the run stops if the check fails. |
+| `interp` (the default) | slabs | Interpolates the stored $V_\bq$ in $\bQ$: a short-range part on a lattice stencil, and a long-range part from a model of the form factors. One evaluation for each $\bQ$. It is not available for bulk crystals. |
+| `ongrid` | momenta on the k grid | The stored $V_\bQ$ itself, with no fit and no model. Every $\bQ$ of the path must lie on the k grid: put the corners on the grid and set `--q-per-segment 1`. |
 
-??? treatment production "interp · closed-form interpolant · slab only (default)"
-    The coarse tiles split into a short-range part, interpolated on a lattice stencil, and a long-range part, fitted once by a polynomial model of the form factors. One dispatch per $\bQ$. Refuses a bundle not built as a slab (judged from its Coulomb stamp and the cell, not the input file) and IBZ-only ζ storage.
+`refit` has two forms. By default it fits on the band window the GW run fitted its ISDF on, which requires `nval` + `ncond` of the input file to equal the band count of that fit; a GW run with many more bands in its sums than in its quasiparticle window does not meet this. `--refit-window bse` fits on the bands of the input file instead. Its check is made on the exciton energies at the path points that lie on the grid, to the tolerance of `--cert-grade`: 0.01 meV (`reference`, the default) or 1 meV (`visualization`).
 
-    ```ini
-    --vq-mode interp
-    ```
+!!! note
+    **Bulk crystals.** In the silicon example of the repository (GW on 6 × 6 × 6, 60 bands in the sums, 28 in the quasiparticle window) `ongrid` runs, the default `refit` does not apply, and `--refit-window bse` misses its check by 2.7 meV, so momenta off the grid are not served there. The MoS₂ example above passes at the `visualization` tolerance.
 
-??? treatment supported "both · interp with refit spot checks · slab only"
-    `interp` on the whole path plus `refit` at `--refit-points`, solved in the same scan. The refit rows go to the table and the per-level difference is printed. Use it to measure the interpolation error.
+## The settings you will use {: #keys }
 
-    ```ini
-    --vq-mode both --refit-points 0,8,15,22,29
-    ```
+| Setting | What it sets |
+|---|---|
+| `number_val_bands_fine`, `number_cond_bands_fine` | The bands in the BSE, as in the BSE driver. |
+| `number_eigenvalues` | Exciton levels at each $\bQ$. The default is 6. |
+| `eqp_corrections`, `eqp_co_corrections` | The quasiparticle energies, as in the BSE driver. |
+| `kgrid_fine` | A finer grid for the electron–hole sum, as in the BSE driver. |
+| `K_POINTS` | The path. |
+| `--vq-mode`, `--refit-window`, `--cert-grade` | Where the exchange at $\bQ$ comes from and how it is checked; see above. |
+| `--q-per-segment` | The least number of $\bQ$ on each segment of the path, 16 by default. Segments with fewer points in the input file are filled up to it. `1` keeps the counts of the input file. |
+| `--out-prefix` | Prefix of the output files. The default is `exciton_bands`. |
 
-??? treatment supported "ongrid · stored tiles · exact on the grid only"
-    The stored tile at $\mathrm{wrap}(-\bQ)$, with no model and no ζ. Refuses any $\bQ$ off the exchange-tile grid, so the path corners must lie on the grid and the floor must be lifted.
+`nval` and `ncond` of the GW part of the input file set the band window of the interpolation. It must contain the bands of the BSE, and four or more conduction bands above them are advised. All settings are on [Input keywords](keywords.md).
 
-    ```ini
-    --vq-mode ongrid --q-per-segment 1
-    ```
+## What it writes {: #files }
 
-## Refusals {: #refusals }
+| File | Holds |
+|---|---|
+| `exciton_bands.dat` | One row for each $\bQ$: the distance along the path, the coordinates of $\bQ$, where its exchange came from, and the exciton energies in eV. The header records the settings. |
+| `exciton_bands.png` | The bands along the path. |
+| `exciton_bands.out` | The run report. |
+
+## Two things to know {: #notes }
+
+- **The limit $\bQ \to 0$.** At finite $\bQ$ the long-range term of the exchange, $v(\bQ + \bG)$ at $\bG = 0$, is kept. The longitudinal exciton branch is therefore not analytic at Γ, and $\Omega_S(\bQ \to 0)$ need not equal $\Omega_S(\Gamma)$. At exactly Γ the driver solves the optical problem.
+- **Keys of the BSE driver that are not accepted here.** `qp_rotations_file`, `highest_occupied_band`, a nonzero `kgrid_fine_shift` and `local_fields`.
+
+<figure class="flowchart" markdown>
+[![Exciton bands at finite momentum](../../assets/figures/x1.png)](../../assets/figures/x1.png)
+<figcaption><strong>Fig. X1.</strong> One run in four stages: the conduction states at $\bk+\bQ$ by band interpolation; the exchange $V_\bQ$; the static $W$, interpolated to a finer grid when one is set; the product of the Hamiltonian with a trial vector, solved once for each point of the path.</figcaption>
+</figure>
+
+The equations are on [Theory](theory.md).
+
+## When the run stops {: #refusals }
 
 !!! refuses
-    - An input file without `nval` and `ncond` (or `number_bands_protected`) or `centroids_file`, with one line per key (`centroids_file is required`).
-    - An input file with no `K_POINTS` block. Add the path block.
-    - No `isdf_tensors_*.h5` beside the input file or in its `tmp/`, or more than one. Leave exactly one.
-    - A `centroids_file` that does not exist, or whose point count differs from the restart's $N_\mu$. Point it at the table the restart was built on.
-    - A downfolded bundle with no `keep_idx`, or no readable parent centroid table. Re-run [downfold](../../utilities/downfold.md#parent_centroids_file) with `parent_centroids_file` set.
-    - Any route but `ongrid` with no `zeta_q.h5` beside the restart. `interp` or `both` on a bundle whose Coulomb stamp is not `sys_dim = 2` (unstamped passes), on a cell that is not slab-separable or a $\bq$ grid that is not planar, or with IBZ-only `zeta_q.h5`. Use `refit` or `ongrid`.
-    - `ongrid` with a $\bQ$ off the exchange-tile grid, or on a bundle with no stored exchange tensor.
-    - `refit` on a bundle with no stored exchange tensor, or whose ζ provenance lacks the rank-truncated solve and its `zeta_rcond`.
-    - `--refit-window zeta` with an input file window other than the GW run's ζ-fit window. `--refit-window bse` with an input file window outside it, with `--vq-mode` other than `refit`, or with no finite on-grid $\bQ$ on the path.
-    - A refit whose on-grid tiles miss the stored ones by more than 5 % (relative), or whose on-grid eigenvalues miss the stored-tile eigenvalues by more than the `--cert-grade` tolerance (0.01 meV, or 1.0 meV).
-    - `--head-minibz-average`, or the input file's `head_minibz_average = true`, with `--vq-mode refit`. A `dipole.h5` whose $\bk$ count differs from the BSE grid.
-    - A BSE window edge inside a degenerate multiplet (`band_degeneracy = strict`), on the loaded window or on the H-transform conduction window.
-    - A BSE conduction window that does not fit inside the input file's H-transform window. Raise `ncond`.
-    - H-transform conduction energies at $\Gamma$ more than 0.05 Ry from the stored ones, or a conduction-subspace overlap below 0.5.
-    - `eqp_corrections` on a QP wavefunction, or together with `kgrid_fine` densification. Remove `eqp_corrections`.
-    - A `--w-coarse-grid` that does not divide the BSE grid, or on a downfolded bundle (`GATE srlr_downfold`). A restart without `W0_lr` under `--w-coarse-grid` or `kgrid_fine` (`GATE srlr_restart_channels`). `w_head_densify = c1` or `legacy`, and `--w-head-gamma-cell`.
-    - `--q-per-segment` below 1.
-    - `qp_rotations_file` or `highest_occupied_band` in the input file (`GATE exb_unserved_key`). Remove the key for this driver.
-    - `solver = block_lanczos` or `block_size`, retired with the block Lanczos on 2026-11-27 (`GATE bse_retired_key`). Remove the key.
-    - `full_bse_solver` or `full_bse_instability` without `full_bse = true`; `full_bse = true` with `nval` below `number_val_bands_fine` (`GATE exb_full_bse_valence_window`).
-    - Under `full_bse = true`: a stability matrix that is not positive definite at some $\bQ$, on the dense solve always and on the Davidson unless `full_bse_instability = continue`; more than 4096 transitions per $\bQ$ on the dense solve.
-
+    - The input file has no `K_POINTS` block.
+    - `--vq-mode interp` on a bulk crystal. Use `refit` or `ongrid`.
+    - `--vq-mode ongrid` with a $\bQ$ that is not on the k grid.
+    - `refit` when `nval` + `ncond` of the input file is not the band count the GW run fitted its ISDF on. Use `--refit-window bse`.
+    - The check of a refit fails: the fitted $V$ differs from the stored one by more than 5 %, or the exciton energies differ by more than the tolerance of `--cert-grade`.
+    - The band window of the BSE cuts a degenerate multiplet, or does not fit inside the band window of the interpolation. The message names band counts that work.
+    - The interpolated conduction energies at Γ differ from the stored ones by more than 0.05 Ry.
+    - The Davidson did not converge at some $\bQ$. Nothing is written.

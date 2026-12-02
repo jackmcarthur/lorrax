@@ -681,7 +681,7 @@ Sphere of the plane-wave $\chi_\bq(\bG,\bG')$ path, in Ry. No driver reads it.
 [BSE](../bse/keywords.md#fine-grid) and [htransform](../../utilities/htransform-fine-grid.md): fine k grid onto which the BSE problem (or the htransform's fine bands) is interpolated.
 
 ### `w_head_densify` {: .kw data-type="enum" data-default="srlr" }
-[BSE](../bse/keywords.md#w_head_densify): coarse-to-fine interpolation of $W$. `srlr` is the only model. The removed values `c1` and `legacy` refuse with one line.
+[BSE](../bse/keywords.md#fine-grid): coarse-to-fine interpolation of $W$. `srlr` is the only model. The removed values `c1` and `legacy` refuse with one line.
 
 ### `htransform_rank_multiplier` {: .kw data-type="float" data-default="20.0" }
 [htransform](../../utilities/htransform.md): search ceiling of the QRCP basis.

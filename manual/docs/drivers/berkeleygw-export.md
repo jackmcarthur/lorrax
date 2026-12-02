@@ -113,22 +113,25 @@ The silicon test below shows what to expect: Si 4 × 4 × 4 with spin–orbit co
 ## BSE kernel {: #bsemat }
 
 ```
-# input keys in the -i input file: number_val_bands_fine = 4, number_cond_bands_fine = 4
+# input keys in the -i input file, with kernel.x's names: number_val_bands = 4, number_cond_bands = 4
 python -m bse.bsemat_cli -i ../gw/gw.in --wfn-co WFN_co.h5 -o bsemat.h5
 ```
 
-The file holds the direct and exchange kernels of the static BSE on the coarse grid, in BerkeleyGW 4.0 layout. `absorption.x` reads it in place of `kernel.x`'s output. `--wfn-co` is the explicit full-grid coarse WFN that absorption reads (`no_symmetries_coarse_grid`). The kernel is written in that file's coefficient gauge and k order, so BerkeleyGW's interpolation to the fine grid applies unchanged. The direct kernel is screened with the RPA $W(0)$ of the ISDF tensor file, and the log line `W0 provenance:` says so. An input file with [`bse_screening_diagrams = w_bse`](bse/keywords.md#bse_screening_diagrams) refuses (`GATE bsemat_ladder_w0`): the export splits the $\bq\to0$ head with the stored RPA head, which the ladder $W(0)$ does not have.
+The file holds the direct and exchange kernels of the static BSE on the coarse grid, in BerkeleyGW 4.0 layout. `absorption.x` reads it in place of `kernel.x`'s output. `--wfn-co` is required. It is the explicit full-grid coarse WFN that absorption reads (`no_symmetries_coarse_grid`). The kernel is written in that file's coefficient gauge and k order, so BerkeleyGW's interpolation to the fine grid applies unchanged. The direct kernel is screened with the RPA $W(0)$ of the ISDF tensor file, and the log line `W0 provenance:` says so. An input file with [`bse_screening_diagrams = w_bse`](bse/keywords.md#bse_screening_diagrams) stops with a message (`GATE bsemat_ladder_w0`), because the export splits the $\bq\to0$ head with the stored RPA head, which the ladder $W(0)$ does not have. A GW run with `mc_average_vcoul_body = true` or with `compute_mode = mpa` cannot be exported either.
 
+- `number_val_bands` and `number_cond_bands` are required input keys. They set the bands of the kernel.
 - `--bgw-eps epsmat.h5` places the $\bq=0$ head exactly as `kernel.x` does at zone-boundary ties.
 - `extended_kernel = true` writes every band block, for absorption beyond the Tamm–Dancoff approximation.
-- `exciton_Q_shift Q1 Q2 Q3` writes the finite-momentum kernel of the pairs $|v\,\mathbf k-\mathbf Q,\,c\,\mathbf k\rangle$.
-- Several values of `--kernel`, `--gauge`, `--q0-body` or `--mu-small` write one file each from a single load.
+- `exciton_Q_shift Qflag Qx Qy Qz` is kernel.x's key, with the default `1 0 0 0`. It writes the finite-momentum kernel of the pairs $|v\,\mathbf k-\mathbf Q,\,c\,\mathbf k\rangle$, where the exciton momentum is $-(Q_x, Q_y, Q_z)$. `Qflag 0` also needs `--wfnq-co`. A finite $\bQ$ is not accepted together with `extended_kernel`.
+- Several values of `--gauge`, `--q0-body` or `--mu-small` write one file each from a single load, named `<stem>_<tag><ext>` with the tags `map`/`nomap`, `q0hl`/`q0dip` and `mu<value>`.
+
+Each file gets a `<file>.json` summary beside it, with its checks, norms and stage times.
 
 ## What carries over {: #interop }
 
 - **One mean field.** Both codes must read the same `WFN.h5`, and BerkeleyGW's coarse grid must be the explicit, unreduced `WFN_co.h5` passed to `--wfn-co`.
 - **Static screening only.** The exported $\varepsilon^{-1}$ is at $\omega=0$. It serves BerkeleyGW's plasmon-pole Σ (`sigma.x` builds its own pole model from it) and the static BSE kernel, but not a full-frequency Σ.
-- **The same Coulomb interaction.** The export rebuilds $V$ from $\zeta$ and refuses unless it equals the stored $V$ to $10^{-9}$, so a GW run made with [`use_bgw_vcoul`](gw/keywords.md#use_bgw_vcoul) or a Monte Carlo average placement cannot be exported.
+- **The same Coulomb interaction.** The dielectric-matrix export rebuilds $V$ from $\zeta$ and stops unless it equals the stored $V$ to $10^{-9}$, so a GW run made with [`use_bgw_vcoul`](gw/keywords.md#use_bgw_vcoul) or a Monte Carlo average placement cannot be exported. The kernel export does not accept a GW run made with `mc_average_vcoul_body = true`.
 - **Spinors.** Two-component (spin–orbit) wavefunctions are supported, with bands counted as spinor bands, as in BerkeleyGW.
 
 A worked comparison of the two codes on the same mean field, with every input file, is in the repository's [`examples/Si_soc`](https://github.com/jackmcarthur/lorrax/tree/main/examples/Si_soc).

@@ -11,7 +11,7 @@ The BerkeleyGW plane-wave implementation is a Fortran code whose GW module consi
 |---|---|---|
 | `epsilon.x` and `sigma.x` | [`gw.gw_jax`](../drivers/gw/index.md) | One run builds $\chi^0$, $W$ and $\Sigma$; no dielectric file passes between them. |
 | `kernel.x` and `absorption.x` (diagonalization) | [`bse.bse_jax`](../drivers/bse/index.md) | No kernel file: $H$ is applied matrix-free in every run. |
-| `absorption.x` (`haydock`, `lanczos`) | `bse.absorption_haydock` | Same input file and ISDF tensor file as `bse.bse_jax`. |
+| `absorption.x` (`haydock`) | `bse.bse_jax` with `haydock = true` | The Haydock spectrum is computed after the eigensolve, in the same run. |
 | `inteqp.x` | [`htransform`](../utilities/htransform.md) | QP bands on arbitrary $\bk$. |
 | `kernel.x` with `exciton_Q_shift` | [`exciton-bands`](../drivers/exciton-bands/index.md) | Finite-$\bQ$ excitons. |
 | `WFNq`, shifted $\bq_0$ | [`dipole`](../utilities/dipole.md) | `dipole.h5` supplies the $\bq\to0$ head. |
@@ -128,7 +128,7 @@ LORRAX uses more memory than BerkeleyGW, largely because it stores the Green's f
 
 ## kernel.inp {: #kernel }
 
-There is no kernel step for the solve. `bse.bse_jax` and `bse.absorption_haydock` read $V_\bq(\mu,\nu)$, $W_\bq(\mu,\nu;0)$ and the head from the ISDF tensor file from GW and apply the kernel matrix-free ([BSE overview](../drivers/bse/index.md#kernel)). kernel.x's own keys are read by [`bse.bsemat_cli`](../drivers/berkeleygw-export.md#bsemat), which writes BerkeleyGW's `bsemat.h5`.
+There is no kernel step for the solve. `bse.bse_jax` reads $V_\bq(\mu,\nu)$, $W_\bq(\mu,\nu;0)$ and the head from the ISDF tensor file from GW and applies the kernel matrix-free ([BSE overview](../drivers/bse/index.md#what)). kernel.x's own keys are read by [`bse.bsemat_cli`](../drivers/berkeleygw-export.md#bsemat), which writes BerkeleyGW's `bsemat.h5`.
 
 | BerkeleyGW key | LORRAX | Note |
 |---|---|---|
@@ -141,7 +141,7 @@ There is no kernel step for the solve. `bse.bse_jax` and `bse.absorption_haydock
 | `cell_slab_truncation` and the other truncations | [`sys_dim`](../drivers/gw/keywords.md#sys_dim) | The input file's value, as in the GW run. |
 | `screening_semiconductor`, `screening_metal` | none | |
 | `tddft`, `screen_exchange`, `short_range_frac_fock`, `long_range_frac_fock`, `screening_length` | none | |
-| `low_comm`, `low_memory`, `high_memory`, `n_ffts_per_batch` | [`--px`, `--py`](../drivers/bse/keywords.md#-px-py) | Device mesh only. |
+| `low_comm`, `low_memory`, `high_memory`, `n_ffts_per_batch` | [`--px`, `--py`](../drivers/bse/keywords.md#cli) | Device mesh only. |
 
 ## absorption.inp {: #absorption }
 
@@ -157,8 +157,8 @@ The keys below are input keys of the GW input file, with absorption.inp's names;
 | `WFN_fi` grid, its kgrid.x shift | [`kgrid_fine`](../drivers/bse/keywords.md#kgrid_fine), [`kgrid_fine_shift`](../drivers/bse/keywords.md#kgrid_fine_shift) | $\psi$, $E^{\mathrm{QP}}$ and $W$ move to $\bk_{\mathrm{fi}}$ by band interpolation; no fine-grid WFN is read. `kgrid_fine_shift` is kgrid.x's `dk`, in fractions of one step of the fine Monkhorst–Pack grid. |
 | `kernel_k_interpolation`, `delaunay_interpolation`, `greedy_interpolation`, `use_symmetries_fine_grid`, `no_symmetries_fine_grid` | none | |
 | `eqp_corrections`, `eqp_co_corrections` | same | Without / with `kgrid_fine`. A bare key reads `eqp.dat` / `eqp_co.dat`; a value names the file (`eqp1.dat`, LORRAX's or BerkeleyGW's, on the WFN wedge). |
-| `diagonalization`, `diagonalization_primme` | [`solver`](../drivers/bse/keywords.md#solver) with [`number_eigenvalues`](../drivers/bse/keywords.md#number_eigenvalues) | Iterative solvers for the lowest states (`davidson` by default; its exact diagonal is what BerkeleyGW hands PRIMME); no dense TDA diagonalization. |
-| `haydock`, `number_iterations` | same | Or `bse.absorption_haydock`. Lorentzian; `lanczos` (a Lanczos spectrum) has no counterpart. |
+| `diagonalization`, `diagonalization_primme` | [`solver`](../drivers/bse/keywords.md#numerics) with [`number_eigenvalues`](../drivers/bse/keywords.md#number_eigenvalues) | Iterative solvers for the lowest states (`davidson` by default; its exact diagonal is what BerkeleyGW hands PRIMME); no dense TDA diagonalization. |
+| `haydock`, `number_iterations` | same | Lorentzian. `lanczos` (a Lanczos spectrum) has no counterpart. |
 | `full_bse` | same | TDA is the default, as in BerkeleyGW. |
 | `spin_singlet`, `spin_triplet` | same | Non-spinor WFN only (exchange weight 2, 0); a spinor WFN has one kernel and refuses them. |
 | `local_fields` | same | Kernel $D+w_xV$, no $W$. |
@@ -169,9 +169,9 @@ The keys below are input keys of the GW input file, with absorption.inp's names;
 | `delta_frequency` | same | Plus `omega_min_ev`, `omega_max_ev` (0, 15 eV). |
 | `number_eigenvalues`, `write_eigenvectors` | same | `write_eigenvectors` < 0 writes every computed state. |
 | `noeh_only` | none | `absorption_noeh.dat` and `eigenvalues*_noeh.dat` are written beside the excitonic files. |
-| `use_dos` | [`kpm_dos = true`](../drivers/bse/keywords.md#kpm_dos) | BerkeleyGW's `use_dos` replaces the dipole operator by unity, so its spectrum becomes the density of exciton states. `kpm_dos = true` gives that density of states of $H$ by the kernel polynomial method. |
-| `degeneracy_check_override` | same | `band_degeneracy = off`; `bse.absorption_haydock` always checks `strict`. |
-| `cell_average_cutoff`, `average_w` | none | The heads come from the bundle; under `kgrid_fine`, [`head_minibz_average`](../drivers/bse/keywords.md#head_minibz_average) must match the GW run. |
+| `use_dos` | none | BerkeleyGW's `use_dos` replaces the dipole operator by unity, so its spectrum becomes the density of exciton states. LORRAX has no counterpart. |
+| `degeneracy_check_override` | same | `band_degeneracy = off`. |
+| `cell_average_cutoff`, `average_w` | none | The heads come from the bundle; under `kgrid_fine`, [`head_minibz_average`](../drivers/bse/keywords.md#numerics) must match the GW run. |
 | `exchange_factor`, `direct_factor`, `kernel_scaling` | none | |
 
 ## Conventions that move numbers {: #conventions }
@@ -287,7 +287,7 @@ The BSE step of a `kernel.inp` with `number_val_bands 4` and `number_cond_bands 
 
 ```bash
 $RUN psp.get_dipole_mtxels -i gw.in --skip-vnl --out dipole_p_only.h5
-$RUN bse.absorption_haydock -i gw.in
+$RUN bse.bse_jax -i gw.in
 ```
 
 with these lines in `gw.in`, absorption.inp's own:
@@ -298,6 +298,7 @@ number_cond_bands_fine 4
 use_momentum
 dipole_file dipole_p_only.h5
 eqp_corrections eqp1.dat
+haydock
 number_iterations 200
 energy_resolution 0.1
 ```

@@ -248,7 +248,7 @@ The densification runs in the BSE loader whenever the input file's `kgrid_fine` 
 | Key | Default | Role here |
 |---|---|---|
 | [`kgrid_fine`](../drivers/bse/keywords.md#kgrid_fine) | empty | the fine grid; empty or equal to the coarse grid skips the densification |
-| [`w_head_densify`](../drivers/bse/keywords.md#w_head_densify) | `srlr` | the only model (§2 to §4); `c1` and `legacy` were removed and refuse with one line |
+| [`w_head_densify`](../drivers/bse/keywords.md#fine-grid) | `srlr` | the only model (§2 to §4); `c1` and `legacy` were removed and refuse with one line |
 | `head_minibz_average` | `false` | must match the GW run; enters the Γ-cell average of the head |
 | `mc_average_vcoul_body` | `true` | read by GW; decides the averaged head kernel of §2 |
 

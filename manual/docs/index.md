@@ -29,7 +29,7 @@ LORRAX computes quasiparticle energies $E^{\mathrm{QP}}_{n\bk}$ in the GW approx
 |---|---|---|---|
 | [`nscf`](drivers/nscf/index.md) | `psp.run_nscf` | Kohn–Sham bands from a QE scf density, written as `WFN.h5` | [keywords](drivers/nscf/keywords.md) · [theory](drivers/nscf/theory.md) · [files](drivers/nscf/files.md) · [dependencies](drivers/nscf/dependencies.md) |
 | [`gw`](drivers/gw/index.md) | `gw.gw_jax` | One-shot and self-consistent GW quasiparticle energies | [keywords](drivers/gw/keywords.md) · [theory](drivers/gw/theory.md) · [files](drivers/gw/files.md) · [dependencies](drivers/gw/dependencies.md) |
-| [`bse`](drivers/bse/index.md) | `bse.bse_jax` | Optical exciton energies and eigenvectors; the absorption spectrum through `bse.absorption_haydock` | [keywords](drivers/bse/keywords.md) · [theory](drivers/bse/theory.md) · [files](drivers/bse/files.md) · [dependencies](drivers/bse/dependencies.md) |
+| [`bse`](drivers/bse/index.md) | `bse.bse_jax` | Optical exciton energies, eigenvectors and the absorption spectrum | [keywords](drivers/bse/keywords.md) · [theory](drivers/bse/theory.md) · [files](drivers/bse/files.md) · [dependencies](drivers/bse/dependencies.md) |
 | [`exciton-bands`](drivers/exciton-bands/index.md) | `bse.exciton_bands` | Exciton dispersion $\Omega_S(\bQ)$ along a $\bQ$ path | [keywords](drivers/exciton-bands/keywords.md) · [theory](drivers/exciton-bands/theory.md) · [files](drivers/exciton-bands/files.md) · [dependencies](drivers/exciton-bands/dependencies.md) |
 
 ## Utilities {: #utilities }

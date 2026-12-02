@@ -63,7 +63,7 @@
 - [Dependencies](https://jackmcarthur.github.io/lorrax/drivers/bse/dependencies/): manual/docs/drivers/bse/dependencies.md
 - [Dependencies](https://jackmcarthur.github.io/lorrax/drivers/exciton-bands/dependencies/): manual/docs/drivers/exciton-bands/dependencies.md
 - [Files](https://jackmcarthur.github.io/lorrax/drivers/exciton-bands/files/): manual/docs/drivers/exciton-bands/files.md
-- [exciton-bands driver](https://jackmcarthur.github.io/lorrax/drivers/exciton-bands/): manual/docs/drivers/exciton-bands/index.md
+- [Exciton bands](https://jackmcarthur.github.io/lorrax/drivers/exciton-bands/): manual/docs/drivers/exciton-bands/index.md
 - [Input keywords](https://jackmcarthur.github.io/lorrax/drivers/exciton-bands/keywords/): manual/docs/drivers/exciton-bands/keywords.md
 - [Theory](https://jackmcarthur.github.io/lorrax/drivers/exciton-bands/theory/): manual/docs/drivers/exciton-bands/theory.md
 - [Dependencies](https://jackmcarthur.github.io/lorrax/drivers/gw/dependencies/): manual/docs/drivers/gw/dependencies.md

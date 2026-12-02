@@ -251,7 +251,7 @@ dipole.h5
 
 - **GW full head** (`GATE dft_head_dipole_provenance`): refuses a file built for another WFN, band window, spinor model or velocity operator.
 - **GW direct and static heads**: refuse a different DFT/QP basis or velocity operator (`GATE dipole_basis`, `GATE static_head_dipole_operator`); another WFN fingerprint, band window or k count only warns, unless `LORRAX_SANITY=strict`.
-- **`bse.bse_jax`, `bse.absorption_haydock`, `bse.exciton_bands`**: compare only `basis` against the WFN (`exciton_bands` also the k count); the WFN fingerprint is not read.
+- **`bse.bse_jax`, `bse.exciton_bands`**: compare only `basis` against the WFN (`exciton_bands` also the k count); the WFN fingerprint is not read.
 
 The fix in every case is to rerun this utility with the run's input file.
 

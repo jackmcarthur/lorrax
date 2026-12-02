@@ -5,7 +5,7 @@ page: theory
 
 # Theory
 
-`bse.bse_jax` The equations each stage of the BSE driver and `bse.absorption_haydock` evaluate.
+`bse.bse_jax` The equations each stage of the BSE driver evaluates.
 {: .page-summary }
 
 <div class="workflow-map" data-driver="bse" data-page="theory"></div>
@@ -28,23 +28,23 @@ $$
 v \in [\,n_{\mathrm{occ}} - n_v,\; n_{\mathrm{occ}}\,), \qquad c \in [\,n_{\mathrm{occ}},\; n_{\mathrm{occ}} + n_c\,), \qquad N = n_c\, n_v\, N_k \tag{1.1}
 $$
 
-Every window band must lie in both band windows of the GW run's ζ fit, because the direct term reads $v v'$ and $c c'$ pair densities. $n_c$ and $n_v$ are padded to the device mesh with zero ψ and energies of $\pm 10^3$ Ry, so pad states decouple and are dropped on output.
+Every window band must lie in both band windows of the GW run's ζ fit, because the direct term reads $v v'$ and $c c'$ pair densities. $n_c$ and $n_v$ are padded to the device mesh with zero ψ and energies of $\pm 10^3$ Ry. The pad states decouple and are dropped on output.
 
 !!! note
-    A window edge inside a degenerate multiplet refuses under `band_degeneracy = strict`. `snap` widens the window outward; the widened window is what the run solves and what `eigenvectors.h5` records.
+    A window edge inside a degenerate multiplet is not accepted under `band_degeneracy = strict`. `snap` widens the window outward. The run solves the widened window and `eigenvectors.h5` records it.
 
 ### <span class="n">1.2</span> Quasiparticle energies {: #grid-qp }
 
 `restart_bundle.apply_eqp_corrections`
 {: .in-code }
 
-The bundle holds mean-field energies $E_{n\bk}$ on the full grid. `eqp_corrections` reads `eqp1.dat` on the irreducible wedge and unfolds it through the symmetry service, so for $\bk = S\bk_{\mathrm{irr}}$:
+The ISDF tensor file holds mean-field energies $E_{n\bk}$ on the full grid. `eqp_corrections` reads `eqp1.dat`, on the irreducible wedge or the full zone, and unfolds a wedge file through the symmetry service, so for $\bk = S\bk_{\mathrm{irr}}$:
 
 $$
 E^{\mathrm{QP}}_{n\bk} = E^{\mathrm{QP}}_{n\bk_{\mathrm{irr}}} \quad (n \text{ in the file}), \qquad E^{\mathrm{QP}}_{n\bk} = E_{n\bk} \quad (\text{otherwise}) \tag{1.2}
 $$
 
-Only energies change; ψ always comes from the bundle. Without `kgrid_fine` the window is re-sliced on the corrected spectrum, since a QP shift can move the gap. With it, the QP energies enter the band interpolation of §1.3.
+Only energies change. ψ always comes from the file. Without `kgrid_fine` the window is re-sliced on the corrected spectrum, because a QP shift can move the gap. With it, the QP energies enter the band interpolation of §1.3.
 
 ### <span class="n">1.3</span> Band interpolation {: #grid-bands }
 
@@ -64,7 +64,7 @@ The method, its basis keys and its quality checks are on the [htransform](../../
 `bse_head._inject_q0_head` · `bse_densify.make_w_densifier`
 {: .in-code }
 
-$W_\bq(\mu,\nu;0)$ is the bundle's stored W0 (a Dyson $W(0)$, which a one-shot tangential run also stores, or $V + W^c(0)$ of the tangential model on a QSGW or bispinor run), or, without one, a static Dyson rebuild on every call. The $\bq \to 0$ head enters as a rank-one term on the $\bq = 0$ tiles, with $g_0(\mu) = \zeta_{\bq=0,\mu}(\bG = 0)$; input file `vhead` and `whead_0freq` override the bundle's values:
+$W_\bq(\mu,\nu;0)$ is the W0 stored in the ISDF tensor file. It is a Dyson $W(0)$, which a one-shot tangential run also stores, or $V + W^c(0)$ of the tangential model on a QSGW or bispinor run. Without a stored W0 the run rebuilds a static Dyson $W$ on every call. The $\bq \to 0$ head enters as a rank-one term on the $\bq = 0$ tiles, with $g_0(\mu) = \zeta_{\bq=0,\mu}(\bG = 0)$. The input keys `vhead` and `whead_0freq` override the stored values:
 
 $$
 V_{\bq=0}(\mu,\nu) \mathrel{+}= \frac{V^{\mathrm{head}}}{\Omega_{\mathrm{cell}}}\, g_0^*(\mu)\, g_0(\nu), \qquad
@@ -77,7 +77,7 @@ $$
 W_{\bq_{\mathrm{fi}}}(\mu,\nu;0) = \underbrace{\mathrm{FFT}_{\bR \to \bq_{\mathrm{fi}}}\,\mathrm{IFFT}_{\bq_{\mathrm{co}} \to \bR}\big[W_{\bq_{\mathrm{co}}} - W^{\mathrm{LR}}_{\bq_{\mathrm{co}}}\big]}_{[W^{\mathrm{SR}}]^{\mathrm{interp}}_{\bq_{\mathrm{fi}}}} + W^{\mathrm{LR}}_{\bq_{\mathrm{fi}}} \tag{1.5}
 $$
 
-The long-range part is the `srlr` model (`w_head_densify = srlr`, the only model), $W^{\mathrm{LR}}_\bq = w(|\bq|)\,\tilde\zeta^\dagger_\bq D_\bq\tilde\zeta_\bq/\Omega_{\mathrm{cell}}$ with $D_\bq = [v_L^{-1} - P_\bq]^{-1}$, built from the ISDF coefficients $\zeta_{\bq\mu}(\bG_L)$ at the long-range plane waves $\bG_L$, dressed by the short-range local fields and fitted from the bundle's `W0_lr`. Γ lies on both grids and takes the head $h(\bq) = \bar W_{00}\,s(\bq)/\langle s\rangle_{\Gamma_c}$, with $s(\bq) = v(\bq)/\big(1 - v(\bq)\,\bq\cdot S\cdot\bq\big)$, averaged over the fine grid's Γ cell. Here $\bar W_{00}$ is the $W^{\mathrm{head}}$ of (1.4) and $\Gamma_c$ is the coarse Γ cell. The model, the plane waves $\bG_L$, the window and the Γ head are derived on [Short- and long-range W](../../theory/w-range-splitting.md). Without `kgrid_fine` only the last transform, $W_\bR = \mathrm{IFFT}_{\bq\to\bR}W_\bq$, runs.
+The long-range part is the `srlr` model (`w_head_densify = srlr`, the only model), $W^{\mathrm{LR}}_\bq = w(|\bq|)\,\tilde\zeta^\dagger_\bq D_\bq\tilde\zeta_\bq/\Omega_{\mathrm{cell}}$ with $D_\bq = [v_L^{-1} - P_\bq]^{-1}$, built from the ISDF coefficients $\zeta_{\bq\mu}(\bG_L)$ at the long-range plane waves $\bG_L$, dressed by the short-range local fields and fitted from the file's `W0_lr`. Γ lies on both grids and takes the head $h(\bq) = \bar W_{00}\,s(\bq)/\langle s\rangle_{\Gamma_c}$, with $s(\bq) = v(\bq)/\big(1 - v(\bq)\,\bq\cdot S\cdot\bq\big)$, averaged over the fine grid's Γ cell. Here $\bar W_{00}$ is the $W^{\mathrm{head}}$ of (1.4) and $\Gamma_c$ is the coarse Γ cell. The model, the plane waves $\bG_L$, the window and the Γ head are derived on [Short- and long-range W](../../theory/w-range-splitting.md). Without `kgrid_fine` only the last transform, $W_\bR = \mathrm{IFFT}_{\bq\to\bR}W_\bq$, runs.
 
 <figure class="flowchart" markdown>
 [![Static W for the BSE](../../assets/figures/b4.png)](../../assets/figures/b4.png)
@@ -126,7 +126,7 @@ $$
 \end{aligned} \tag{2.2}
 $$
 
-$s$, $t$ are spinor components. $W$ is the charge-sector interaction, one $W$ for every spinor pair; a four-current bundle contributes its $W_{CC}(0)$.
+$s$, $t$ are spinor components. $W$ is the charge-sector interaction, one $W$ for every spinor pair. A four-current run contributes its $W_{CC}(0)$.
 
 ### <span class="n">2.3</span> The full problem {: #ham-full }
 
@@ -176,7 +176,7 @@ The net factor is $w_x/N_k$, which reproduces the exchange of Eq. (2.2). It runs
 
 ### <span class="n">3.2</span> Direct term {: #hx-d }
 
-`bse_stack_matvec._encode_T_A` · `_conv_decode`
+`bse_stack_matvec._encode_T_A` · `_decode_tm`
 {: .in-code }
 
 The trial vector becomes an electron–hole amplitude in real space (electron at $\br_\mu$, hole at $\br_\nu$); the $\bk'$ sum against $W_{\bk-\bk'}$ is a convolution, done with unitary FFTs and $W_\bR$ formed once per solve:
@@ -234,8 +234,8 @@ The tabs give each route's update or projection.
 | Route | Flags | Hamiltonian | Returns | Limits |
 |---|---|---|---|---|
 | Davidson | default | TDA | $\Omega_S$, $A^S$ | memory $2m_{\max}$ vectors |
-| Full BSE, dense | `full_bse = true` | full | $\Omega_S$, $(X^S, Y^S)$ | $N \le 4096$ |
-| Full BSE, Davidson | `full_bse = true`, `full_bse_solver = davidson` | full | $\Omega_S$, $(X^S, Y^S)$ | positive definite stability matrix, or `full_bse_instability = continue` |
+| Full BSE, Davidson | `full_bse = true` | full | $\Omega_S$, $(X^S, Y^S)$ | positive definite stability matrix, or `full_bse_instability = continue` |
+| Full BSE, dense | `full_bse = true`, `full_bse_solver = dense` | full | $\Omega_S$, $(X^S, Y^S)$ | $N \le 4096$, counted on the mesh-padded transition dimension |
 
 === "Davidson"
     **Block Davidson** <span class="status production">Production</span>
@@ -258,48 +258,34 @@ The tabs give each route's update or projection.
 === "Full BSE, Davidson"
     **Structure-preserving Davidson** <span class="status supported">Supported</span>
 
-    The pencil of the dense route, solved without assembling $A$ and $B$. Each trial vector $(X, Y)$ enters the basis with its partner $(\bar Y, \bar X)$, so the projected problem keeps the $\pm\Omega_S$ pairing; every product comes from the pair applier of §3.3.
+    The default solver of `full_bse = true`. It solves the pencil of the dense route without assembling $A$ and $B$. Each trial vector $(X, Y)$ enters the basis with its partner $(\bar Y, \bar X)$, so the projected problem keeps the $\pm\Omega_S$ pairing. Every product comes from the pair applier of §3.3.
 
-    The stability matrix must be positive definite; `full_bse_instability = continue` reports the unstable roots and returns the positive ones.
+    The stability matrix must be positive definite. `full_bse_instability = continue` reports the unstable roots and returns the positive ones.
 
     Subspace
     :   paired residual corrections, exact diagonal preconditioner
 
     ```bash
-    # input keys in the -i input file: full_bse = true, full_bse_solver = davidson
+    # input key in the -i input file: full_bse = true
     python -m bse.bse_jax -i gw.in
     ```
 
 === "Full BSE, dense"
     **Dense definite pencil** <span class="status supported">Supported</span>
 
-    $A$ and $B$ are read off the full matvec column by column, and Eq. (2.3) is solved as a Hermitian-definite pencil.
-
-    $K$ must be positive definite (a stable spectrum); the run refuses otherwise.
+    $A$ and $B$ are read off the full matvec column by column, and Eq. (2.3) is solved as a Hermitian-definite pencil. $K$ must be positive definite, which means a stable spectrum. The run stops with a message otherwise.
 
     $$
-    \begin{pmatrix} A & B \\ B^* & A^* \end{pmatrix}\begin{pmatrix} X \\ Y \end{pmatrix} = \Omega_S \begin{pmatrix} 1 & 0 \\ 0 & -1 \end{pmatrix}\begin{pmatrix} X \\ Y \end{pmatrix} \tag{4.2}
+    \begin{pmatrix} A & B \\ B^* & A^* \end{pmatrix}\begin{pmatrix} X \\ Y \end{pmatrix} = \Omega_S \begin{pmatrix} 1 & 0 \\ 0 & -1 \end{pmatrix}\begin{pmatrix} X \\ Y \end{pmatrix} \tag{4.3}
     $$
 
     Subspace
-    :   the whole transition space, $N \le 4096$
+    :   the whole transition space, $N \le 4096$ on the mesh-padded transition dimension
 
     ```bash
+    # input keys in the -i input file: full_bse = true, full_bse_solver = dense
     python -m bse.bse_jax -i gw.in
     ```
-
-### <span class="n">4.3</span> Exciton density of states and windows {: #solve-kpm }
-
-`bse_kpm.run_kpm_dos`
-{: .in-code }
-
-With $H$ scaled to $[-1, 1]$ by Lanczos bounds, stochastic Chebyshev moments over $R$ random vectors give a Jackson-damped density of states, whose integral divides the spectrum into `kpm_window_count` windows of equal state count:
-
-$$
-\mu_n = \frac{1}{R}\sum_{r}\langle r|T_n(\tilde H)|r\rangle, \qquad \rho(E) \propto \sum_{n=0}^{M} g_n\,\mu_n\,T_n(\tilde E) \tag{4.3}
-$$
-
-`kpm_dos = true` stops here and writes the density of states.
 
 ## <span class="n">5</span> Dipoles and the absorption spectrum {: #abs }
 
@@ -345,20 +331,20 @@ With the local-field kernel alone (`local_fields`) on a time-reversal-symmetric 
 `absorption_common.eps2_from_exciton_dipoles`
 {: .in-code }
 
-The imaginary part of the dielectric function is a Lorentzian-broadened sum over excitons,
+The imaginary part of the dielectric function is a broadened sum over excitons. The line shape is a Gaussian by default and a Lorentzian with `lorentzian_broadening`. Eq. (5.3) is the Lorentzian,
 
 $$
 \varepsilon^\alpha_2(\omega) = \kappa\sum_S |d^\alpha_S|^2\, L_\eta(\omega - \Omega_S), \qquad L_\eta(x) = \frac{\eta/\pi}{x^2 + \eta^2}, \qquad \kappa = \frac{16\pi^2}{\Omega_{\mathrm{cell}}\, N_k\, n_{\mathrm{spin}}\, n_{\mathrm{spinor}}} \tag{5.3}
 $$
 
-with $N_k$ the BSE grid and $\eta$ = `energy_resolution`. For spinors $\kappa = 8\pi^2/(\Omega_{\mathrm{cell}} N_k)$. Under `full_bse` the sum runs over the positive roots; the mirror pole at $-\Omega_S$, of equal weight, is left out, as under the TDA and in BerkeleyGW.
+with $N_k$ the BSE grid and $\eta$ = `energy_resolution`. The Gaussian has the standard deviation `energy_resolution`. For spinors $\kappa = 8\pi^2/(\Omega_{\mathrm{cell}} N_k)$. Under `full_bse` the sum runs over the positive roots. The mirror pole at $-\Omega_S$, of equal weight, is left out, as under the TDA and in BerkeleyGW.
 
 ### <span class="n">5.4</span> Haydock continued fraction {: #abs-haydock }
 
 `absorption_haydock.haydock_recursion_block`
 {: .in-code }
 
-`bse.absorption_haydock` evaluates the same sum without eigenvectors. It runs a Lanczos recursion on the TDA Hamiltonian $D + w_x V - W$ from the dipole vector $|d_\alpha\rangle = \sum_{cv\bk} d^\alpha_{cv\bk}|cv\bk\rangle$, one per Cartesian direction, and keeps `--n-iter` coefficients $a_n$, $b_n$,
+With `haydock = true`, `bse.bse_jax` evaluates the same sum without eigenvectors, after the eigensolve. It runs a Lanczos recursion on the TDA Hamiltonian $D + w_x V - W$ from the dipole vector $|d_\alpha\rangle = \sum_{cv\bk} d^\alpha_{cv\bk}|cv\bk\rangle$, one for each polarization, and keeps `number_iterations` coefficients $a_n$, $b_n$,
 
 $$
 \varepsilon^\alpha_2(\omega) = -\frac{\kappa}{\pi}\,\lVert d_\alpha\rVert^2\,\mathrm{Im}\,g^\alpha(\omega + i\eta), \qquad g^\alpha(z) = \cfrac{1}{z - a_1 - \cfrac{b_1^2}{z - a_2 - \cfrac{b_2^2}{z - a_3 - \cdots}}} \tag{5.4}
@@ -403,9 +389,6 @@ $$
 3. J. Deslippe et al., Comput. Phys. Commun. 183, 1269 (2012).
 4. R. Haydock, V. Heine and M. J. Kelly, J. Phys. C 5, 2845 (1972).
 5. E. R. Davidson, J. Comput. Phys. 17, 87 (1975).
-6. K. Wu and H. Simon, SIAM J. Matrix Anal. Appl. 22, 602 (2000).
-7. E. Polizzi, Phys. Rev. B 79, 115112 (2009).
-8. A. Weiße, G. Wellein, A. Alvermann and H. Fehske, Rev. Mod. Phys. 78, 275 (2006).
-9. M. Shao, F. H. da Jornada, C. Yang, J. Deslippe and S. G. Louie, Linear Algebra Appl. 488, 148 (2016).
-10. J. Lu and L. Ying, J. Comput. Phys. 302, 329 (2015).
+6. M. Shao, F. H. da Jornada, C. Yang, J. Deslippe and S. G. Louie, Linear Algebra Appl. 488, 148 (2016).
+7. J. Lu and L. Ying, J. Comput. Phys. 302, 329 (2015).
 
