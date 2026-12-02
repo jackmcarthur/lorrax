@@ -254,12 +254,16 @@ class WavefunctionBasisReceipt:
             raise ValueError(
                 "WavefunctionBasisReceipt logical centroid extent differs "
                 f"from the exact table: {logical} vs {centroids.shape[0]}")
-        grid_array = np.asarray(grid, dtype=np.int64)
+        # Centroid rows index the centroid lattice (common.centroid_lattice):
+        # the FFT box unless the centroid file declared another.
+        from common.centroid_lattice import centroid_lattice
+        lattice = centroid_lattice(grid)
+        grid_array = np.asarray(lattice, dtype=np.int64)
         if (np.any(centroids < 0)
                 or np.any(centroids >= grid_array[None, :])):
             raise ValueError(
                 "WavefunctionBasisReceipt centroid indices must lie inside "
-                f"fft_grid={grid}")
+                f"the centroid lattice {tuple(lattice)} (fft_grid={grid})")
         fingerprint = (
             wfn_fingerprint(wfn)
             if wfn_fingerprint_binding is None
