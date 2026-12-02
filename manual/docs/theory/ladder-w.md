@@ -16,7 +16,7 @@ $$
 W^c_\bq(z)=\phi_\bq\,(z-H_\bq)^{-1}\sigma\,\phi_\bq^\dagger,\qquad \phi_{mn\bk\bq}(\mu)=\sum_{\mu'}V_\bq(\mu,\mu')\,\psi^*_{m\bk}(\br_{\mu'})\,\psi_{n\bk+\bq}(\br_{\mu'}) \tag{1.1}
 $$
 
-with $\sigma$ the occupation differences. With $H_\bq=H^{\mathrm{RPA}}$, the transition energies plus the Coulomb exchange, (1.1) is the RPA screened interaction. With $H_\bq=H^{\mathrm{BSE}}$, which adds the direct term of the statically screened interaction $W(0)$, it is the screened interaction with the full ladder of electron–hole attraction. The second choice is the vertex-corrected $W$ of quasiparticle self-consistent GW with ladder diagrams [4].
+with $\sigma$ the occupation differences. With $H_\bq=H^{\mathrm{RPA}}$, the transition energies plus the Coulomb exchange, (1.1) is the RPA screened interaction. With $H_\bq=H^{\mathrm{BSE}}$, which adds the direct term of the statically screened interaction $W(0)$, it is the screened interaction with the full ladder of electron–hole attraction. The second choice is the vertex-corrected $W$ of quasiparticle self-consistent GW with ladder diagrams [4]. LORRAX evaluates it in a one-shot calculation, with the RPA $W(0)$ as the static rung and $\Sigma=iGW$. It does not iterate the ladder to self-consistency as in [4], and the self-energy itself carries no vertex. The size and sign of the correction for a given material therefore have to be calculated.
 
 ## <span class="n">2</span> Resolvent solves with matrix-free products {: #products }
 
@@ -29,11 +29,39 @@ $$
 \mathcal C_{HX}\sim N_kN_\mu^2\,(n_v+n_c)+N_\mu^2\,N_k\log N_k,\qquad \mathcal M_{HX}\sim 16\,N_\mu^2N_k\ \text{bytes} \tag{2.1}
 $$
 
-for the band contractions, the k-convolution and the storage of $W_\bR$ and one $\Phi$. A two-component calculation multiplies the $\Phi$ storage by four. For each probe direction $r$ on the points, the applied resolvent $(z-H_\bq)^{-1}\sigma\phi^\dagger_\bq r$ follows from a few tens of such products by GMRES at each $z$.
+for the band contractions, the k-convolution and the storage of $W_\bR$ and one $\Phi$. These are leading global terms, divided over the processor mesh. A two-component calculation multiplies the $\Phi$ storage by four, and the Krylov vectors and their deflation add to it. For each probe direction $r$ on the points, the applied resolvent $(z-H_\bq)^{-1}\sigma\phi^\dagger_\bq r$ follows from GMRES at each $z$, one product per iteration. Every solve checks its true residual, and every frequency, probe column and derivative adds solves.
+
+### <span class="n">2.1</span> Resonant and antiresonant branches {: #branches }
+
+At finite $\bq$ the resonant pair is $c(\bk+\bq)\,v(\bk)$ and the antiresonant pair is $v(\bk+\bq)\,c(\bk)$. The two branches keep their own band values, energies and density vertices, and the source and readout of (1.1) use the same vertices as the Hamiltonian. No time-reversal pairing of the branches and no real-orbital assumption enter the operator. Whether the resulting response is even in $z$, as the [tangential W model](tangential-w.md) requires, is checked on the computed samples.
+
+### <span class="n">2.2</span> Spin-restricted scalar wavefunctions {: #scalar-spin }
+
+For a nonmagnetic closed shell without spin–orbit coupling, the Bethe–Salpeter Hamiltonian separates into a singlet and three equivalent triplets [5]. With the bare exchange $V$ and the screened direct attraction $W_d$, their resonant blocks are
+
+$$
+A_S=D+2V-W_d,\qquad A_T=D-W_d \tag{2.2}
+$$
+
+and the coupling blocks carry the same exchange weights, 2 and 0. The charge vertex is the identity in spin space. It projects onto the normalized singlet with amplitude $\sqrt2$ and has no projection onto any triplet, so $W=v+v\chi v$ needs only the singlet resolvent. The spin sum supplies the factor 2 of the charge response and does not multiply the screened direct rung. `w_bse` on a scalar WFN solves this singlet problem. The optical `spin_triplet` flag of the BSE driver selects a separate excitation problem, and triplet fluctuations in the self-energy would need a spin-resolved vertex beyond $\Sigma=iGW$.
+
+### <span class="n">2.3</span> Frequency treatments and the head {: #head }
+
+Under `compute_mode = tangential`, the resolvent solves supply $W^c$, its exact derivative $\partial_sW^c$ and the high-frequency moments of the [tangential W model](tangential-w.md). The moments come from the ladder Hamiltonian itself, $M_1=\mathcal CH\mathcal B/2$ and $M_3=\mathcal CH^3\mathcal B/2$ in the transfer-function form of [Analytic structure of W §4](w-structure.md#transfer). The RPA formulas (3.2) of that page do not apply to them. The GMRES tolerance is set below the tolerance of the tangential fit, and a solve that misses it refuses (`GATE ladder_tangential_solve`) instead of entering the fit. The common tangential constructor and the common self-energy then proceed as for the RPA.
+
+The long-wavelength head comes from the same Hamiltonian. Velocity matrix elements give the source and readout of a $3\times3$ tensor $\Xi(z)$, which already contains the microscopic local fields and the static direct rung. Only the macroscopic Coulomb channel is missing from it, so the head restores that channel once and then averages over the singular cell,
+
+$$
+\bar W^c_{00}(z)=\Big\langle\frac{v(\bq)^2\,q_a\Xi_{ab}(z)\,q_b}{1-v(\bq)\,q_a\Xi_{ab}(z)\,q_b}\Big\rangle_{\mathrm{mBZ}} \tag{2.3}
+$$
+
+A second fold with the RPA wings and body would count the local fields twice ([the q → 0 head §1.4](q0-head.md#sources)). The same completion gives the derivative and the moments of the head, whose $z^{-4}$ coefficient contains the square of the leading microscopic moment. Under the tangential model the head is fitted by a positive scalar pole sum on its own samples. The fit is checked against held-out values and derivatives, the static limit, the inverse-frequency moment that Σ uses and the high-frequency moments, and it refuses rather than adjusting poles or residues. These checks cover the sampled frequencies only and are not a uniform error bound on the real axis. The tangential ladder head refuses the constant overrides `vhead`, `whead_0freq` and `whead_imfreq` and the analytic sphere of `head_minibz_average = true`. Every `w_bse` run refuses `mc_average_placement` other than `off`.
+
+`w_bse` runs under `cohsex`, `gn_ppm`, `mpa` and `tangential`. The [keyword entry](../drivers/gw/keywords.md#screening_diagrams) lists the refusals.
 
 ## <span class="n">3</span> Cost against a dense kernel {: #scaling }
 
-The dense alternative builds the kernel as an $N_t\times N_t$ matrix at every $\bq$ and inverts or diagonalizes it, at $16N_t^2$ bytes and $\mathcal O(N_t^3)$ operations. The matrix-free cost grows as $N_k\log N_k$ per $\bq$, where the dense one grows as $N_k^2$ in memory and $N_k^3$ in time. Because the products never restrict the transition space, the resolvent runs over every pair of the $\chi^0$ band sum. In effect the Bethe–Salpeter equation is solved over hundreds of bands, and the screened interaction is converged with respect to the choice of transition subspace.
+The dense alternative builds the kernel as an $N_t\times N_t$ matrix at every $\bq$ and inverts or diagonalizes it, at $16N_t^2$ bytes and $\mathcal O(N_t^3)$ operations. The matrix-free cost grows as $N_k\log N_k$ per $\bq$, where the dense one grows as $N_k^2$ in memory and $N_k^3$ in time. Because the products never restrict the transition space, the resolvent runs over every pair of the $\chi^0$ band sum. In effect the Bethe–Salpeter equation is solved over hundreds of bands, and the screened interaction is converged with respect to the choice of transition subspace. The band window itself still has to be converged. The full cost of the response also counts the probe columns, the frequencies and the Krylov iterations, with their orthogonalization and stored vectors.
 
 | One $\bq$, $n_v=100$, $n_c=900$, $N_k=12^3$, $N_\mu=4000$ | Memory |
 |---|---|
@@ -41,7 +69,7 @@ The dense alternative builds the kernel as an $N_t\times N_t$ matrix at every $\
 | Matrix-free: $W_\bR$ and one $\Phi$ | $2\times16N_\mu^2N_k\approx0.88$ TB |
 | Matrix-free: band values $\psi$ at the points | $16N_k(n_v+n_c)N_\mu\approx0.11$ TB |
 
-The dense kernel would be needed at every irreducible $\bq$, and its diagonalization would take about $N_t^3\approx4\times10^{24}$ operations.
+The matrix-free rows count only the listed tensors for one scalar trial vector and are not a prediction of the peak memory, to which spinor branches, the probe width and the Krylov storage add. The dense kernel would be needed at every irreducible $\bq$, and its diagonalization would take about $N_t^3\approx4\times10^{24}$ operations.
 
 ## <span class="n">4</span> In LORRAX {: #lorrax }
 
@@ -75,3 +103,4 @@ The dense kernel would be needed at every irreducible $\bq$, and its diagonaliza
 2. G. Onida, L. Reining and A. Rubio, Rev. Mod. Phys. 74, 601 (2002). doi:10.1103/RevModPhys.74.601
 3. M. Shishkin, M. Marsman and G. Kresse, Phys. Rev. Lett. 99, 246403 (2007). doi:10.1103/PhysRevLett.99.246403
 4. B. Cunningham, M. Grüning, D. Pashov and M. van Schilfgaarde, Phys. Rev. B 108, 165104 (2023). doi:10.1103/PhysRevB.108.165104
+5. M. Marsili, A. Molina-Sánchez, M. Palummo, D. Sangalli and A. Marini, Phys. Rev. B 103, 155152 (2021). doi:10.1103/PhysRevB.103.155152

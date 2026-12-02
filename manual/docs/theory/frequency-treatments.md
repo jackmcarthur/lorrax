@@ -241,7 +241,7 @@ The tangential model is the preferred full-frequency treatment for every materia
 | production, insulator, plasmon pole | GN-PPM |
 | metal | tangential (GN, HL, COHSEX refuse) |
 | time-reversal-broken insulator | tangential or GN-PPM (two-residue fit); HL refuses |
-| time-reversal-broken metal | tangential with `head_correction = no_local_fields` |
+| time-reversal-broken metal | tangential |
 | fast static estimate | COHSEX |
 
 ## <span class="n">3</span> Static treatments {: #static }

@@ -15,7 +15,7 @@ Every driver runs on one square mesh of $P = p_x\times p_y$ devices, one process
 `common.collectives.resolve_mesh`
 {: .in-code }
 
-The run builds one mesh with axes `x` and `y`, $p_x = p_y = \sqrt{P}$, at startup. A device count that is not a perfect square refuses and names the two nearest square counts. A process that addresses more than one GPU at $P>1$ refuses (`GATE one_gpu_per_process`): SlabIO, NCCL and the distributed solvers assume one process per GPU.
+The run builds one mesh with axes `x` and `y`, $p_x = p_y = \sqrt{P}$, at startup. A device count that is not a perfect square refuses and names the two nearest square counts. A process that addresses more than one GPU at $P>1$ refuses (`GATE one_gpu_per_process`): SlabIO, NCCL and the distributed solvers assume one process per GPU. Operator faces divide their leading storage by $P$, while whole-matrix batches, gathered panels and padded carriers add terms with minimum sizes of their own.
 
 ### <span class="n">1.2</span> Faces {: #par-mesh-faces }
 
@@ -80,7 +80,7 @@ CUDA runs each kernel as one fused nvidia-mathdx pass; ROCm runs the same modes 
 `gw.subtile_stream.plan_windows`
 {: .in-code }
 
-Σ and the χ⁰ bank are linear in the left index $\mu$, so a rank's $(\mu_x,\nu_y)$ tile is processed in row passes: windows of $R$ local rows, each ending on a whole symmetry orbit of centroids so that the unfold stays local. $R$ is the most rows whose working set fits the fixed tile of §[6.2](#par-mem-tile). The passes run as one `lax.scan` over a table of windows, so the compiled scan body does not grow with the pass count; the window metadata table still grows. A short terminal window retains the compiled carrier width and masks its inactive rows. A fitting axis layout uses band-complete ψ for local Green GEMMs; the face layout streams bounded SUMMA panels instead.
+Σ and the χ⁰ bank are linear in the left index $\mu$, so a rank's $(\mu_x,\nu_y)$ tile is processed in row passes: windows of $R$ local rows, each ending on a whole symmetry orbit of centroids so that the unfold stays local. $R$ is the most rows whose working set fits the fixed tile of §[6.2](#par-mem-tile). The passes run as one `lax.scan` over a table of windows, so the compiled scan body does not grow with the pass count; the window metadata table still grows. A short terminal window retains the compiled carrier width and masks its inactive rows. A fitting axis layout uses band-complete ψ for local Green GEMMs; the face layout streams bounded SUMMA panels instead. Full-span and row-window charge convolutions share their symmetry and transport tables through one bounded operator cache, so a new window may need another executable but not another copy of the tables.
 
 ## <span class="n">3</span> The ζ fit in G space {: #par-zeta }
 
@@ -145,7 +145,8 @@ The planner prints its choices as `ISDF μ-batch plan` in `gwjax.out`. Per rank,
 | Object or step | Bytes or work per rank | Lives |
 |---|---|---|
 | $\overline{\psi(\bG)}$ slice | $16\,n_pn_bn_sN_{G\psi}/P$ | whole fit, on device |
-| $C_\bq^{+}$ factor | $16\,Q N_\mu^2/P$ | whole fit, on device |
+| $C_\bq^{+}$ factor, face-tiled | $16\,Q N_\mu^2/P$ | whole fit, on device |
+| $C_\bq^{+}$ factor, whole q per owner, when selected | $16\,\lceil Q/P\rceil N_\mu^2$, before pivots and workspace | whole fit, on the q owners |
 | one batch | the largest of its three stages (projector exchange; unfold cylinder; plane groups) | per batch |
 | Z store | $16\,Q N_\mu N_\bG/P$ | host or disk |
 | finalize tile proposal | $6\cdot16\,\lceil Q/P\rceil N_\mu G_{\mathrm{tile}}$, targeted below a quarter of the budget; the complete compiled pass is admitted separately | per tile |
@@ -204,7 +205,7 @@ $$
 \Sigma^c_{mn\bk}(\omega_{m\bk})\mathrel{+}=c_\ell(\omega_{m\bk})\,\langle m\bk|\Sigma^c_\bk(t_\ell)|n\bk\rangle, \qquad c_\ell(\omega) = p\,\alpha_\ell\,e^{-i(E_{\mathrm{ref}}-s\,\omega)t_\ell} \tag{4.2}
 $$
 
-and likewise at $\omega_{n\bk}$, on the band diagonal, and for the exact $\partial_\omega$; $s=\pm1$ is the branch and $p$ the window's prefactor. The total is $(2, N_k, N_b, N_b)$ plus diagonals; no history of $\Sigma^c(t)$ is kept, and a frequency grid $(n_\omega, N_k, N_b, N_b)$ exists only under `sigma_omega_grid_debug = true`. On CUDA the loop runs two nodes per trip, so one node's $W$ synthesis and exchange overlap the other's k-convolutions, when the paired program fits the budget.
+and likewise at $\omega_{n\bk}$, on the band diagonal, and for the exact $\partial_\omega$; $s=\pm1$ is the branch and $p$ the window's prefactor. Here $N_b$ is the number of requested target bands, distinct from the bands summed in $G$. The total is $(2, N_k, N_b, N_b)$ plus diagonals; no history of $\Sigma^c(t)$ is kept, and a frequency grid $(n_\omega, N_k, N_b, N_b)$ exists only under `sigma_omega_grid_debug = true`. On CUDA the loop runs two nodes per trip, so one node's $W$ synthesis and exchange overlap the other's k-convolutions, when the paired program fits the budget.
 
 <figure class="flowchart" markdown>
 [![Σ at one time node: the G·W kernel](../assets/figures/g4.png)](../assets/figures/g4.png)
@@ -271,7 +272,9 @@ The default $T_{\mathrm{ord}}$ is 16 MiB. The minimum over processes is used, so
 `runtime.tiles.tile_units`
 {: .in-code }
 
-A loop that streams over $\bk$, $\bq$, bands, centroids, samples or rows takes the most units whose bytes per rank fit 1 GiB. The count comes from the loop's shapes alone, never from free memory or the budget, so every rank compiles the same loop and results do not depend on the memory a run was given. Some planners still size from the budget: the ζ batch and $\bG$ tile, the response sample group and the tangential synthesis panels.
+A loop that streams over $\bk$, $\bq$, bands, centroids, samples or rows takes the most units whose bytes per rank fit 1 GiB. The count comes from the loop's shapes alone, never from free memory or the budget, so every rank compiles the same loop and results do not depend on the memory a run was given. Some planners still size from the budget: the ζ batch and $\bG$ tile, the response sample group and the tangential synthesis panels. A single indivisible unit can exceed the tile, and a response group's width is agreed across ranks before any program that depends on it is compiled.
+
+Shape formulas propose a batch, and the compiled program, together with the native workspace queries, prices its execution beside the live operands. A tile bounds that streamed workspace, not the resident inputs, final outputs, solver workspaces or the whole process. The opt-in ROCm fused outer decode (`LORRAX_KDFT_OUTER=all`) is the one route whose scratch the price does not include. The [cluster guide](../using/clusters.md#resident-memory) separates resident-array tallies from measured peaks.
 
 The centroid loader's FFT scan additionally caps that tile by the agreed current room beside its new persistent fields. At least one FFT row runs with a warning if even that floor does not fit. Retained Σ outputs are admitted before allocation: row panels cannot shrink the complete corrected-band matrices, the diagnostic frequency extent, or the complete QP projector. Increasing the summed-band count and increasing the corrected-band window have different memory costs.
 

@@ -159,7 +159,7 @@ A folded head (`head_correction = full`) uses the folded $S(0)$ and the static f
 
 ### <span class="n">3.4</span> Head routes on a metal {: #head-routes }
 
-The metallic head is bulk only: a `sys_dim = 2` metal refuses in the cell average. Both `head_correction = no_local_fields` (the direct head) and `full` (scalar input files) are admitted; a time-reversal-broken metal refuses `full` on the tangential route (`GATE tangential_head_ordered`): its static $z=0$ slot is not certified without time reversal. Every metallic head, including the frozen DFT head of `sc_head_update = off`, uses the fixed-N Fermi–Dirac state of §1. On a self-consistent run the per-map heads `dft_velocity` and `parallel_transport` require `compute_mode = tangential`.
+The metallic head is bulk only: a `sys_dim = 2` metal refuses in the cell average. `head_correction = full` folds the metallic head on every route, including a time-reversal-broken metal on the tangential route, whose fold uses the static Thomas–Fermi row as its $z=0$ sample. Every metallic head, including the frozen DFT head of `sc_head_update = off`, uses the fixed-N Fermi–Dirac state of §1. On a self-consistent run the per-map heads `dft_velocity` and `parallel_transport` require `compute_mode = tangential`.
 
 ## <span class="n">4</span> Screening and Σ on a metal {: #sigma }
 
@@ -221,7 +221,6 @@ Treatments and routes that assume a gap or integer occupations refuse a metallic
     - `occ_smearing_family` named. Remove it; metals are always Fermi–Dirac.
     - `occ_broadening > 0` beside `occ_smearing_width_ry`.
     - `sys_dim = 2`: the metallic head is bulk only.
-    - `head_correction = full` on a time-reversal-broken metal, tangential route. Use `no_local_fields`.
     - A per-map velocity head (`dft_velocity`, `parallel_transport`) without `compute_mode = tangential`, or on a route with no metallic completion.
     - A `dipole.h5` built with another velocity operator, on every head route; one written for another WFN or band window, on the folded `full` head (`GATE dft_head_dipole_provenance`; the direct head only warns unless `LORRAX_SANITY=strict`, [The q → 0 head §1.4](q0-head.md#sources)). Rerun the [dipole utility](../utilities/dipole.md) after fixing the window.
 

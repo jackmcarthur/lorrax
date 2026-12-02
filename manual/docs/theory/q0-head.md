@@ -61,18 +61,19 @@ The product $Y W^{\mathrm{body}}_\Gamma Z$ is contracted over $(\mu,\nu)$. `head
 
 | `head_correction` | Head response | Use |
 |---|---|---|
-| `full` (default) | $S^{\mathrm{eff}}$: $S$ folded once against $W^{\mathrm{body}}_\Gamma$ | production |
-| `no_local_fields` | $S$ alone, no wings and no fold (the direct head) | metals on four-current input files; comparison |
+| `full` (default) | RPA: $S^{\mathrm{eff}}$, $S$ folded once against $W^{\mathrm{body}}_\Gamma$. Ladder: the tensor $\Xi$ of the ladder resolvent, with no fold | production |
 | `off` | no head: $\bar v_{00}=\bar W_{00}=0$ | debugging brute-force k convergence |
 
-Under `bispinor_gw = full_tangential` an unset `head_correction` resolves to `no_local_fields`, and an explicit `full` refuses. On a time-reversal-broken (ordered) tangential store `full` folds the signed Γ body $b\,D_+b^\dagger-[b\,D_-b^\dagger]^{\mathsf T}$, $D_\pm(z)=1/(z\mp\Omega)$, against wings summed over both orders of every band pair; on an ordered metal `full` refuses (`GATE tangential_head_ordered`) and `no_local_fields` is the route. The retired `do_G0` maps `false` to `off` and `true` to `full`. The four-current routes carry further Lorentz channels; this page covers the scalar charge head.
+`full` and `off` are the two values. The former `no_local_fields` was removed and now refuses as an unknown value.
+
+Under `bispinor_gw = full_tangential`, `full` is the direct head of the four-current sector bank, which has no local-field fold. On a time-reversal-broken (ordered) tangential store `full` folds the signed Γ body $b\,D_+b^\dagger-[b\,D_-b^\dagger]^{\mathsf T}$, $D_\pm(z)=1/(z\mp\Omega)$, against wings summed over both orders of every band pair. An ordered metal folds in the same way, with the static Thomas–Fermi row as its $z=0$ sample ([Metals §3](metals.md#head)). The retired `do_G0` maps `false` to `off` and `true` to `full`. The four-current routes carry further Lorentz channels; this page covers the scalar charge head.
 
 ### <span class="n">1.4</span> Where the head response comes from {: #sources }
 
 `qsgw_head.build_dft_head_response`
 {: .in-code }
 
-Three producers return $S$ in the convention of (1.2). One-shot runs with `head_correction = full` build $S$, the wings and the fold from `dipole.h5` on the run's own occupations. The direct resolver serves `no_local_fields`, `x_only` and the exchange head of self-consistent runs; its source is `wcoul0_source` (default `s_tensor`, which reads `dipole.h5`). QSGW maps rebuild $S$ from the QP-rotated velocity when `sc_head_update` asks for it ([Quasiparticle self-consistency](qsgw.md)).
+Three producers return $S$ in the convention of (1.2). One-shot RPA runs with `head_correction = full` build $S$, the wings and the fold from `dipole.h5` on the run's own occupations. Under `screening_diagrams = w_bse` the head instead comes from the ladder resolvent itself, as a tensor $\Xi(z)$ that already contains the local fields and the static rung. Only the macroscopic Coulomb channel is restored before the same cell average, and a second fold of (1.3) would count the screening twice ([Ladder vertex corrections §2.3](ladder-w.md#head)). The direct resolver serves `x_only` and the exchange head of self-consistent runs; its source is `wcoul0_source` (default `s_tensor`, which reads `dipole.h5`). QSGW maps rebuild $S$ from the QP-rotated velocity when `sc_head_update` asks for it ([Quasiparticle self-consistency](qsgw.md)).
 
 !!! note
     `dipole.h5` must exist on every route that reads the direct resolver. A `dipole.h5` built with another velocity operator, with or without the nonlocal commutator, refuses on every route (`GATE static_head_dipole_operator`, `GATE dft_head_dipole_provenance`). One written for another WFN or band window refuses on the folded `full` head (`GATE dft_head_dipole_provenance`); on the direct resolver it only warns, unless `LORRAX_SANITY=strict`. Rerun the [dipole utility](../utilities/dipole.md).
@@ -120,7 +121,7 @@ $$
 v(\bq)=\frac{8\pi}{q^2}\big(1-e^{-z_c q}\big)\;\xrightarrow{q\to0}\;\frac{8\pi z_c}{q} \tag{2.3}
 $$
 
-The integrand is a $1/q$ cusp, not a pole. Both averages of (2.1) run on the exact Wigner–Seitz polygon of the mini-lattice, cut into Γ-to-edge triangles with the Duffy map, whose Jacobian cancels the cusp, on a fixed 16/24/32-point Gauss–Legendre ladder. The call refuses when the 24→32 pair misses its tolerance. Sobol sampling is a named debug rule on a slab and is never selected. `head_minibz_average` refuses on a slab.
+The integrand is a $1/q$ cusp, not a pole. Both averages of (2.1) run on the exact Wigner–Seitz polygon of the mini-lattice, cut into Γ-to-edge triangles with the Duffy map, whose Jacobian cancels the cusp, on a fixed 16/24/32-point Gauss–Legendre ladder in graded radial panels. The call refuses when the 24→32 pair misses its tolerance for either the bare or the screened average. The scalar head and the packed bispinor photon head use this same rule. Sobol sampling is a named debug rule on a slab and is never selected. `head_minibz_average` refuses on a slab.
 
 ### <span class="n">2.4</span> The heads in the ζ basis {: #zeta }
 

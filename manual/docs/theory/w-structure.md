@@ -35,23 +35,23 @@ $$
 W^c_\bq(z)=\phi\,(z-H_\bq)^{-1}\sigma\phi^\dagger=\sum_S\mathrm{sgn}(\Omega_S)\,\frac{b_S\,b_S^\dagger}{z-\Omega_S},\qquad b_S=\sum_{mn\bk}x_S^{mn\bk}\,\phi_{mn\bk\bq} \tag{2.2}
 $$
 
-where $\phi$ collects the pair potentials as columns and $(\Omega_S,x_S)$ are the eigenpairs of $H_\bq$. Each neutral excitation $S$ of the system contributes one pole, and its residue is the outer product of the potential $b_S$ of its transition density [1, 2]. The plasmon of a plasmon-pole model is one such excitation, or a weighted average over many of them.
+where $\phi$ collects the pair potentials as columns and $(\Omega_S,x_S)$ are the eigenpairs of $H_\bq$. Only transitions with a nonzero occupation difference are kept. $H_\bq$ is in general not Hermitian in the Euclidean inner product. In a stable system its eigenvectors are normalized in the metric $\sigma^{-1}$, $x_S^\dagger\sigma^{-1}x_{S'}=\mathrm{sgn}(\Omega_S)\,\delta_{SS'}$, and (2.2) uses this normalization. For integer occupations the metric reduces to the signature of the resonant and antiresonant blocks. Spin weights and the cell and k-point normalizations are suppressed here, and the implementation includes them in its vertices and prefactors. Each neutral excitation $S$ of the system contributes one pole, and its residue is the outer product of the potential $b_S$ of its transition density [1, 2]. The plasmon of a plasmon-pole model is one such excitation, or a weighted average over many of them.
 
 ## <span class="n">3</span> Positivity and moments {: #positivity }
 
-With time reversal, the antiresonant transitions mirror the resonant ones and $W^c$ depends on $z$ only through $s=z^2$. On the $N_t$ resonant transitions, with $\Delta$ their energies and $K$ their Coulomb integrals,
+With time reversal, the antiresonant transitions mirror the resonant ones and $W^c$ depends on $z$ only through $s=z^2$. For the RPA with integer occupations, on the $N_t$ resonant transitions with $\Delta$ their energies and $K$ their Coulomb integrals,
 
 $$
 W^c_\bq(s)=F^\dagger\,(s-C_\bq)^{-1}F,\qquad C_\bq=\Delta^{1/2}(\Delta+2K)\Delta^{1/2},\qquad F=\sqrt2\,\Delta^{1/2}\phi^\dagger \tag{3.1}
 $$
 
-$C_\bq$ is Hermitian and, for an insulator, positive definite, with eigenvalues $\Omega_S^2$. Three properties follow directly. The poles in $s$ are real and lie between the smallest and the largest $\Omega_S^2$. Every residue is positive semidefinite, so $-W^c$ is a matrix Stieltjes function of $-s$. The expansion in $1/s$ gives the exact high-frequency moments,
+$C_\bq$ is Hermitian and, for an insulator, positive definite, with eigenvalues $\Omega_S^2$. A different Hamiltonian, such as one with the attractive ladder, needs its own stability check, since a band gap alone does not guarantee it. Three properties follow directly. The poles in $s$ are real and lie between the smallest and the largest $\Omega_S^2$. Every residue is positive semidefinite, so $-W^c$ is a matrix Stieltjes function of $-s$. The expansion in $1/s$ gives the exact high-frequency moments,
 
 $$
 W^c_\bq(z)=\frac{2M_1}{z^2}+\frac{2M_3}{z^4}+\dots,\qquad M_1=\phi\Delta\phi^\dagger,\qquad M_3=\phi\Delta^{1/2}C_\bq\Delta^{1/2}\phi^\dagger \tag{3.2}
 $$
 
-$2M_1$ is the $f$-sum weight. Neither moment requires a Dyson solve. An approximation of $W^c$ that keeps real poles, positive residues and these moments is physical by construction.
+$2M_1$ is the $f$-sum weight of the band window. Neither moment requires a Dyson solve. An approximation of $W^c$ that keeps real poles, positive residues and these moments is physical by construction, although these properties alone do not bound its error between sampled frequencies. With the ladder in $H_\bq$, the moments come instead from the full Hamiltonian, $M_1=\mathcal C\mathcal A\mathcal B/2$ and $M_3=\mathcal C\mathcal A^3\mathcal B/2$ in the notation of (4.1) ([Ladder vertex corrections §2.3](ladder-w.md#head)).
 
 ## <span class="n">4</span> W as a transfer function {: #transfer }
 
@@ -61,7 +61,7 @@ $$
 W^c_\bq(z)=\mathcal C\,(z-\mathcal A)^{-1}\mathcal B,\qquad \mathcal C=\phi,\quad \mathcal A=H_\bq,\quad \mathcal B=\sigma\phi^\dagger \tag{4.1}
 $$
 
-$N_t$ runs to millions in a converged GW calculation, so $H_\bq$ cannot be diagonalized. A value of $W^c$ at one complex $z$ is nevertheless cheap. The Coulomb term of (2.1) has rank at most $N_\mu$, and the Woodbury identity reduces the resolvent to the $N_\mu\times N_\mu$ Dyson solve (1.1). One such sample, applied to a chosen vector $r$ on the points, is the action of the resolvent on the known vector $\sigma\phi^\dagger r$ read out through $\phi$. Samples of $W$ therefore probe $H_\bq$ through its resolvent, without the matrix ever being formed.
+$N_t$ runs to millions in a converged GW calculation, so $H_\bq$ cannot be diagonalized. A value of $W^c$ at one complex $z$ is nevertheless cheap. The Coulomb term of (2.1) has rank at most $N_\mu$, and the Woodbury identity reduces the resolvent to the $N_\mu\times N_\mu$ Dyson solve (1.1). One such sample, applied to a chosen vector $r$ on the points, is the action of the resolvent on the known vector $\sigma\phi^\dagger r$ read out through $\phi$. Samples of $W$ therefore probe $H_\bq$ through its resolvent, without the matrix ever being formed. This small Dyson reduction holds for the RPA kernel. The statically screened ladder is not of low rank, and its resolvent is applied by Krylov solves built from the products of §5.
 
 ## <span class="n">5</span> Products with the particle–hole Hamiltonian {: #products }
 

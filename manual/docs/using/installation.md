@@ -613,7 +613,7 @@ Each setting below prevents a failure that a straightforward build or launch run
 
 The runtime also chooses the JAX coordinator (the step's first host, on a port derived from the job and step ids; `JAX_COORDINATOR_ADDRESS` overrides it) and appends its flags to `XLA_FLAGS`: on NVIDIA GPUs `--xla_gpu_autotune_level=0` and `--xla_gpu_enable_triton_gemm=false`, and the rematerialization pass off. Without the Triton switch, XLA sends real float64 dots to an untuned Triton GEMM that runs about 5 times slower on an A100. A value you set wins. Do not set XLA's allocator or memory-fraction variables.
 
-A multi-process CPU run additionally sources `config/perlmutter/cpu_mpi_env.sh`, which sets `JAX_CPU_COLLECTIVES_IMPLEMENTATION=mpi`, `MPITRAMPOLINE_LIB` to the MPIwrapper library, `LD_PRELOAD=/opt/cray/pe/lib64/libpmi.so.0`, `JAX_NUM_CPU_DEVICES=1` and `MPICH_ASYNC_PROGRESS=1`.
+A multi-process CPU run additionally sources `config/perlmutter/cpu_mpi_env.sh`, which sets `JAX_CPU_COLLECTIVES_IMPLEMENTATION=mpi`, `MPITRAMPOLINE_LIB` to the MPIwrapper library, `LD_PRELOAD=/opt/cray/pe/lib64/libpmi.so.0`, `JAX_NUM_CPU_DEVICES=1` and `MPICH_ASYNC_PROGRESS=1`. The MPIwrapper build writes a manifest that fingerprints `cpu_mpi_config.sh`, the builder, this prelude and the one-MPI gate. When one of them changes, the prelude refuses and asks for `config/perlmutter/build_mpiwrapper.sh`, which you run once on a CPU compute node. Changes to CUDA-only site defaults leave the adapter valid.
 
 ### Perlmutter: the module {: #perlmutter-module }
 

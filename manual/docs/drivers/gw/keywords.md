@@ -97,7 +97,7 @@ Frequency integration of $\Sigma^c$.
 ### `screening_diagrams` {: .kw data-type="enum" data-default="w_rpa" }
 Diagrams summed by $W$: the RPA Dyson series, the ladder-corrected resolvent, or the RPA resolvent.
 
-`w_bse` runs one-shot under `cohsex` and `gn_ppm` (and [one other W model](../../theory/multipole-w.md#sigma)) on a time-reversal-symmetric WFN, and refuses `bispinor = true` (`GATE w_bse_bispinor_uncertified`); `w_rpa_resolvent` under `cohsex` and `gn_ppm` only. Both need an orbit-closed centroid set. The ISDF tensor file keeps the RPA $W(0)$ that the ladder uses as its rung and, under `cohsex` and `gn_ppm`, the ladder $W(0)$ beside it. A BSE run on that file screens its kernel with the RPA $W(0)$ unless its input file sets [`bse_screening_diagrams = w_bse`](../bse/keywords.md#bse_screening_diagrams); the log of every reader says which $W$ it reads.
+`w_bse` runs one-shot under `cohsex`, `gn_ppm`, `mpa` and `tangential` on a time-reversal-symmetric WFN. It refuses `bispinor = true` (`GATE w_bse_bispinor_uncertified`), `hl_ppm`, `mc_average_placement` other than `off`, and under `tangential` the head overrides `vhead`, `whead_0freq` and `whead_imfreq` ([Ladder vertex corrections](../../theory/ladder-w.md#head)). `w_rpa_resolvent` runs under `cohsex` and `gn_ppm` only. Both need an orbit-closed centroid set. The ISDF tensor file keeps the RPA $W(0)$ that the ladder uses as its rung and, under `cohsex` and `gn_ppm`, the ladder $W(0)$ beside it. A BSE run on that file screens its kernel with the RPA $W(0)$ unless its input file sets [`bse_screening_diagrams = w_bse`](../bse/keywords.md#bse_screening_diagrams); the log of every reader says which $W$ it reads.
 {: .kw-details }
 
 `w_rpa` `w_bse` `w_rpa_resolvent`
@@ -353,10 +353,10 @@ The $\bq \to 0$ keys. Their physics is on [the q → 0 head](../../theory/q0-hea
 ### `head_correction` {: .kw data-type="enum" data-default="full" }
 Γ-cell policy.
 
-`full` is the macroscopic head with wings and body fold, `no_local_fields` the direct head only, `off` a debug skip. Unset on `bispinor_gw = full_tangential` it becomes `no_local_fields`. On a time-reversal-broken metal the tangential route refuses `full`.
+`full` is the macroscopic head with wings and body fold, `off` a debug skip. On `bispinor_gw = full_tangential`, `full` is the direct head of the four-current sector bank, and under `screening_diagrams = w_bse` it is the head of the ladder resolvent ([the q → 0 head §1.3](../../theory/q0-head.md#schur)). The former `no_local_fields` refuses as an unknown value.
 {: .kw-details }
 
-`full` `no_local_fields` `off`
+`full` `off`
 {: .kw-values }
 
 ### `head_minibz_average` {: .kw data-type="bool" data-default="false" }
@@ -530,12 +530,12 @@ k set of `qp_wfn_rotations.h5`.
 {: #solver }
 
 ### `memory_per_device_gb` {: .kw data-type="float" data-default="0.0" }
-Per-device memory budget for the chunk planners, in GB. `0` detects it.
+Per-device memory budget for the chunk planners, in decimal GB. `0` detects it, and a positive value can lower the automatic budget but not raise it. It is a planning budget, not an allocator limit, and does not guarantee that the smallest batch fits ([memory budget](../../using/clusters.md#budget)).
 
 ### `linalg` {: .kw data-type="enum" data-default="local" }
 Layout of the dense solves (ζ, the $W$ Dyson solve, eigensolvers).
 
-`local` keeps whole $N_\mu \times N_\mu$ matrices per task; `distributed` block-distributes them. Changes no result and does not invalidate a restart.
+`local` requests whole $N_\mu \times N_\mu$ matrices per task for the $W$ Dyson solve and the eigensolvers, and a stage may still use a whole-mesh solver when a local matrix does not fit. `distributed` requests the platform's distributed solvers, subject to the providers it has and their size rules. The report names the route each stage took ([local or distributed linear algebra](../../using/clusters.md#linalg)). Changes no result and does not invalidate a restart.
 {: .kw-details }
 
 `local` `distributed`
