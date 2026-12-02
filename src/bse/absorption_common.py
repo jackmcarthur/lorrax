@@ -703,6 +703,7 @@ def _transition_spectrum_program(mesh, kind):
     import jax
     import jax.numpy as jnp
     from jax.sharding import NamedSharding, PartitionSpec as P
+    from lxkit import ordered_psum
     def local(d, de, omega, width):
         live = jnp.isfinite(de)
         centers = jnp.where(live, de, 0.)
@@ -717,7 +718,7 @@ def _transition_spectrum_program(mesh, kind):
             values = jnp.concatenate([jnp.sum(weights * kernel[None], axis=(1, 2, 3)),
                                       jnp.sum(kernel)[None]])
             return None, values
-        return jax.lax.psum(jax.lax.scan(one, None, omega)[1], ("x", "y"))
+        return ordered_psum(jax.lax.scan(one, None, omega)[1], ("x", "y"))
     program = jax.shard_map(local, mesh=mesh,
         in_specs=(P(None, None, "x", "y"), P(None, "x", "y"), P(), P()),
         out_specs=P(), check_vma=False)
@@ -1081,7 +1082,7 @@ def _noeh_block_program(mesh, nc, nv):
         owned = (ic >= c0) & (ic < c0 + d.shape[2]) & (iv >= v0) & (iv < v0 + d.shape[3])
         values = d[:, ik, jnp.clip(ic - c0, 0, d.shape[2] - 1),
                    jnp.clip(iv - v0, 0, d.shape[3] - 1)]
-        return jax.lax.psum(jnp.where(owned[None], values, 0.), ("x", "y"))
+        return jax.lax.psum(jnp.where(owned[None], values, 0.), ("x", "y"))  # exact-reduce: one owner (x, y) tile per requested element, zeros elsewhere
     program = jax.shard_map(local, mesh=mesh,
         in_specs=(P(None, None, "x", "y"), P()), out_specs=P(), check_vma=False)
     return jax.jit(program, out_shardings=NamedSharding(mesh, P()))

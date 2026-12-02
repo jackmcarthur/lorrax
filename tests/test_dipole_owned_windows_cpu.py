@@ -231,8 +231,10 @@ def test_text_and_spectrum_programs_keep_only_owned_input_tiles():
         assert max(math.prod(map(int,dims.split(','))) for dims in complex_shapes)<=local_elements
     # The local frequency scan contains no communication. Its small completed
     # spectrum is reduced once, independently of the number of frequencies.
+    # lxkit.ordered_psum gathers the per-rank terms (one all-gather of the
+    # nrank * spectrum bank) and adds them in rank order on each device.
     before_entry,entry=programs[-1].as_text().split("\nENTRY ",1)
-    collective=r"(?m)^.* = .*all-reduce\("
+    collective=r"(?m)^.* = .*(?:all-reduce|all-gather)\("
     assert not re.findall(collective,before_entry)
     assert len(re.findall(collective,entry))==1
 

@@ -17,6 +17,7 @@ import numpy as np
 from jax.sharding import NamedSharding, PartitionSpec as P
 
 from distrib_la import eigh_local
+from lxkit import ordered_psum
 from tdagw import collision as C
 from tdagw import keldysh_rational as kr
 from tdagw import propagate as tp
@@ -134,7 +135,7 @@ def prepare_projected_source(source, mesh, *, rank=8):
             return local.at[k].set(block), None
 
         local = jax.lax.scan(one_k, zero, jnp.arange(p.shape[0]))[0]
-        return jax.lax.psum(local, axes)
+        return ordered_psum(local, axes)
 
     project_fn = jax.jit(jax.shard_map(project, mesh=mesh,
         in_specs=(P(None, None, None, axes), P(axes, None), P()),

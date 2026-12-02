@@ -989,7 +989,7 @@ def _operator_digest_program(mesh_xy, shape):
         first = jnp.sum(jnp.where(valid, mix(words), 0), dtype=jnp.uint64)
         second = jnp.sum(jnp.where(valid, mix(words+jnp.uint64(0xd1b54a32d192ed03)), 0),
                          dtype=jnp.uint64)
-        return jax.lax.psum(jnp.stack([first, second]), ("x", "y"))
+        return jax.lax.psum(jnp.stack([first, second]), ("x", "y"))  # exact-reduce: uint64 sum is integer arithmetic
     return jax.jit(shard_map(local, mesh=mesh_xy,
         in_specs=P() if flat is not None else P(None, "x", "y"),
         out_specs=P(), check_vma=False))

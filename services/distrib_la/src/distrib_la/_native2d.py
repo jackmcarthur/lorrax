@@ -313,14 +313,14 @@ def _lu_kernel(mesh, n, nrhs, width):
             idx = col - y * nc
             owned = (idx >= 0) & (idx < nc) & (col < n)
             panel = jnp.take(a, jnp.clip(idx, 0, nc - 1), axis=1)
-            return lax.psum(jnp.where(owned[None, :], panel, 0), "y")
+            return lax.psum(jnp.where(owned[None, :], panel, 0), "y")  # exact-reduce: one owner y-rank per column slot, zeros elsewhere
 
         def row_panel(a, start):
             row = start + slots
             idx = row - x * m
             owned = (idx >= 0) & (idx < m) & (row < n)
             panel = jnp.take(a, jnp.clip(idx, 0, m - 1), axis=0)
-            return lax.psum(jnp.where(owned[:, None], panel, 0), "x")
+            return lax.psum(jnp.where(owned[:, None], panel, 0), "x")  # exact-reduce: one owner x-rank per row slot, zeros elsewhere
 
         def store_rows(a, values, start):
             row = start + slots
@@ -362,7 +362,7 @@ def _lu_kernel(mesh, n, nrhs, width):
                         rr = jnp.stack((k, p))
                         idx = jnp.clip(rr - x * m, 0, m - 1)
                         owned = (rr // m == x)[:, None]
-                        selected = lax.psum(jnp.where(owned, panel[idx], 0), "x")
+                        selected = lax.psum(jnp.where(owned, panel[idx], 0), "x")  # exact-reduce: one owner x-rank per pivot row, zeros elsewhere
                         last = selected[1]
                         dest = jnp.where(rr // m == x, rr - x * m, m)
                         panel = panel.at[dest].set(selected[::-1], mode="drop")
@@ -391,7 +391,7 @@ def _lu_kernel(mesh, n, nrhs, width):
                 idx = jnp.clip(origins - x * m, 0, m - 1)
                 owned = (origins < n) & (origins // m == x)
                 values = jnp.concatenate((a[idx], b[idx]), axis=1)
-                values = lax.psum(jnp.where(owned[:, None], values, 0), "x")
+                values = lax.psum(jnp.where(owned[:, None], values, 0), "x")  # exact-reduce: one owner x-rank per swapped row, zeros elsewhere
                 dest = targets - x * m
                 dest = jnp.where((dest >= 0) & (dest < m) & (targets < n), dest, m)
                 a = a.at[dest].set(values[:, :nc], mode="drop")

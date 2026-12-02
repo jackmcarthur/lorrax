@@ -190,11 +190,12 @@ def _lr_programs(mesh_xy):
     chif = jax.jit(right, out_shardings=column)
     fw = jax.jit(lambda f, w: left(f, w, 1.), out_shardings=row)
     from jax import shard_map
+    from lxkit import ordered_psum
     def local_dressing(F, Fchi, chiFh, FchiW, v):
         G = F+FchiW
         # Only the channel-pair matrix is reduced. The small solve sees
         # local mu RHS columns inside this manual region, never global G.
-        Q = jax.lax.psum(G@chiFh, ('x', 'y'))
+        Q = ordered_psum(G@chiFh, ('x', 'y'))
         return _solve_dressed_rows(G, Q, v)
     dressed = jax.jit(shard_map(local_dressing, mesh=mesh_xy,
         in_specs=(row.spec, row.spec, column.spec, row.spec, P()),
