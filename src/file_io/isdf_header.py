@@ -302,6 +302,11 @@ def write_centroid_coordinates(group, r_mu_fft_idx, r_mu_crystal):
     c = group.create_group('centroids')
     c.create_dataset('r_mu_fft_idx', data=r_mu_fft_idx)
     c.create_dataset('r_mu_crystal', data=r_mu_crystal)
+    # Rows on a centroid lattice other than the FFT box: name the lattice, so a
+    # reader that expects box cells can tell (common.centroid_lattice).
+    from common.centroid_lattice import declared_lattice
+    if declared_lattice() is not None:
+        c.attrs['centroid_lattice'] = np.asarray(declared_lattice(), dtype=np.int64)
 
 
 def write_isdf_header(

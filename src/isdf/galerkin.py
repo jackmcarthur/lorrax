@@ -789,6 +789,8 @@ def _orbit_labels(indices, sym, meta, what: str):
     otherwise, naming the remedy)."""
     from symmetry_maps import (centroid_source_map_and_wrap,
                                permutation_orbit_labels)
+    from common.centroid_lattice import refuse_unless_fft_box
+    refuse_unless_fft_box(meta.fft_grid, "isdf.galerkin orbit labels (htransform nodes)")
     sym_matrices = np.asarray(sym.sym_matrices)
     try:
         perm, _wrap = centroid_source_map_and_wrap(

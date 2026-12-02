@@ -5259,6 +5259,14 @@ def _read_isdf_group(f: h5py.File) -> IsdfHeader:
               if 'zeta_cutoff_ry' in g else None)
     prov = (_decode_isdf_str(g['fit_provenance'][()])
             if 'fit_provenance' in g else None)
+    # A zeta file fitted on a centroid lattice other than the FFT box records
+    # it (file_io.isdf_header.write_centroid_coordinates).  Every reader of
+    # the header adopts it, so rows are read on the lattice they index and the
+    # consumers that still expect box cells refuse by name.
+    recorded = g['centroids'].attrs.get('centroid_lattice')
+    if recorded is not None:
+        from common.centroid_lattice import set_centroid_lattice
+        set_centroid_lattice(tuple(int(v) for v in np.asarray(recorded).reshape(3)))
     return IsdfHeader(
         density=_decode_isdf_str(g['density'][()]),
         vertex_mu_L=int(g['vertex_mu_L'][()]),

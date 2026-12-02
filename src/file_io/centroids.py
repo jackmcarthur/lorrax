@@ -194,10 +194,43 @@ def load_centroids(
     # The rows index the centroid lattice the file declares (header line
     # "centroid lattice: M1 M2 M3"), else the FFT box (common.centroid_lattice).
     from common.centroid_lattice import (
-        centroid_lattice, read_lattice_header, set_centroid_lattice)
-    set_centroid_lattice(read_lattice_header(centroids_file))
-    _grid, centroid_indices = _centroid_grid_indices(
-        centroids_frac, centroid_lattice(fft_grid))
+        centroid_lattice, note_box_table, read_lattice_header,
+        set_centroid_lattice)
+    declared = read_lattice_header(centroids_file)
+    box = tuple(int(v) for v in np.asarray(fft_grid).reshape(3))
+    if declared == box:
+        declared = None                   # the FFT box named as the lattice declares nothing
+    set_centroid_lattice(declared)
+    note_box_table(fft_grid)
+    lattice = centroid_lattice(fft_grid)
+    if declared is None and tuple(lattice) != box and any(
+            m % n for m, n in zip(lattice, box)):
+        raise ValueError(
+            f"GATE centroid_lattice_single: got: {centroids_file} with FFT-box points "
+            f"(box {box}) in a run whose centroid lattice is {tuple(lattice)}; want: every "
+            "centroid table of a run on one lattice, or a lattice that is a multiple of "
+            "the FFT box; why: box points that are not lattice points would be moved to "
+            "the nearest lattice point without notice; fix: select both tables with the "
+            "same --centroid-lattice.")
+    if declared is None and tuple(lattice) != box:
+        # Box points read on a lattice that is a multiple of the box: through
+        # the box cells, which is exact whatever the text precision.
+        _grid, cells = _centroid_grid_indices(centroids_frac, box)
+        centroid_indices = cells * (np.asarray(lattice, dtype=np.int64)
+                                    // np.asarray(box, dtype=np.int64))[None, :]
+    else:
+        _grid, centroid_indices = _centroid_grid_indices(centroids_frac, lattice)
+    if declared is not None:
+        scaled = centroids_frac * np.asarray(lattice, dtype=np.float64)[None, :]
+        residue = float(np.max(np.abs(scaled - np.rint(scaled))))
+        if residue > 1.0e-3:
+            raise ValueError(
+                f"GATE centroid_lattice_rows: got: {centroids_file} declaring the centroid "
+                f"lattice {tuple(lattice)} with a coordinate {residue:.3g} lattice steps "
+                "away from a lattice point; want: coordinates that are multiples of 1/M "
+                "(the selector writes 12 decimals); why: rounding such a coordinate picks "
+                "a lattice point the file did not name; fix: regenerate the table, or "
+                "remove the 'centroid lattice' header line if the points are FFT-box cells.")
     return centroids_frac, centroid_indices, int(centroids_frac.shape[0])
 
 
@@ -242,10 +275,13 @@ def load_centroid_basis(
             f"translations={translations.shape}.")
     consumed_frac = (
         centroid_indices.astype(np.float64) / grid[None, :].astype(np.float64))
+    # A quarter of a lattice step at most: the default 1e-5 is five steps of a
+    # fine centroid lattice and could not tell a closed set from a shifted one.
     closure = verify_centroid_orbit_closure(
         consumed_frac,
         sym_matrices,
         tnp=translations[:n_sym],
+        tol=min(1.0e-5, 0.25 / float(np.max(grid))),
     )
     return LoadedCentroids(
         path=os.path.abspath(centroids_file),

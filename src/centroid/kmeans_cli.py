@@ -365,10 +365,9 @@ def _unfold_off_box(centroids_frac, lattice, fft_grid, avec_ang, orbit_aware,
                     Rinv, tau, merge_spacing):
     """Lloyd representatives -> rows on a centroid lattice that is not the
     FFT box.  Returns ``(rows, fractional, n, orbit_id)``."""
-    lat = np.asarray(lattice, dtype=np.int64)
     if not orbit_aware:
-        rows = np.unique(np.rint(np.asarray(centroids_frac) * lat).astype(np.int64) % lat, axis=0)
-        return rows, rows / lat.astype(float), rows.shape[0], None
+        rows, snapped, _ = snap_centroids_to_grid(centroids_frac, lattice, deduplicate=True)
+        return rows, snapped, rows.shape[0], None
     from .lattice_orbits import unfold_on_lattice
     spacing = float(max(np.linalg.norm(avec_ang[a]) / int(fft_grid[a]) for a in range(3)))
     rows, orbit_id, info = unfold_on_lattice(

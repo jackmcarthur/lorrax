@@ -47,6 +47,23 @@ def run(name, avec, atoms, types, fft_grid, n_rep=40, seed=0):
     assert np.all(np.sort(perm, axis=1) == np.arange(len(rows))), "not permutations"
     print(f"  centroid_source_map_and_wrap on the lattice: {perm.shape[0]} permutation rows, wraps in "
           f"[{wraps.min()}, {wraps.max()}]")
+    # independent closure measurement in floating point (the service's verifier, a quarter-step tolerance)
+    verdict = sm.verify_centroid_orbit_closure(rows / lat, S, tau=tau, tol=0.25 / float(lat.max()))
+    assert verdict.closed, verdict
+    # negative controls: one row removed from an orbit larger than one is no longer closed, by both tests;
+    # one row moved by a single lattice step likewise
+    big = int(np.flatnonzero(sizes[oid] > 1)[0])
+    for broken in (np.delete(rows, big, axis=0),
+                   np.concatenate([rows[:big], (rows[big:big + 1] + [1, 0, 0]) % lat, rows[big + 1:]])):
+        assert not sm.verify_centroid_orbit_closure(broken / lat, S, tau=tau, tol=0.25 / float(lat.max())).closed
+        try:
+            sm.centroid_source_map_and_wrap(broken, S, 2 * np.pi * tau, np.asarray(lattice), extend_trs=True)
+        except (ValueError, RuntimeError):
+            pass
+        else:
+            raise AssertionError("an unclosed set was accepted by centroid_source_map_and_wrap")
+    print("  negative controls: a removed row and a row moved by one lattice step are both refused")
+    return R, Rinv, tau
 
 
 # Si diamond, BGW basis of the laptop WFN
@@ -57,6 +74,20 @@ a = 7.88
 A = a * np.array([[1.0, 0.5, 0.5], [0.5, 1.0, 0.5], [0.5, 0.5, 1.0]])
 B = np.array([A[0] - A[1], A[1] - A[2], A[2]])
 atoms = np.array([[0, 0, 0], [0.5, 0, 0.5], [0.25, 0.5, 0.75], [0.75, 0.5, 0.25]], float)
-run("NiO short-vector cell, 48 x 48 x 80", B, atoms, np.array([28, 28, 8, 8]), (48, 48, 80))
+_, Rinv_n, tau_n = run("NiO short-vector cell, 48 x 48 x 80", B, atoms, np.array([28, 28, 8, 8]), (48, 48, 80))
 run("NiO short-vector cell, 60^3", B, atoms, np.array([28, 28, 8, 8]), (60, 60, 60))
+# negative control: the 48 x 48 x 80 box is not mapped onto itself, and asking for orbits on it refuses by name
+try:
+    unfold_on_lattice(np.random.default_rng(1).random((4, 3)), (48, 48, 80), Rinv_n, tau_n, B * A0, 0.1)
+except ValueError as err:
+    assert "GATE centroid_lattice_invariance" in str(err) and "why:" in str(err), err
+    print("negative control: orbits on the 48 x 48 x 80 box refuse (GATE centroid_lattice_invariance)")
+else:
+    raise AssertionError("orbits were built on a lattice the group does not map onto itself")
+# translations typed to nine digits are the same operations on the 483840 lattice (1e-4 of a step)
+act0, shift0, ok0 = lattice_action((483840,) * 3, Rinv_n, tau_n)
+act1, shift1, ok1 = lattice_action((483840,) * 3, Rinv_n, tau_n + 2.3e-10)
+assert ok0.all() and ok1.all() and np.array_equal(shift0, shift1)
+# ... and a translation a tenth of a step off is not
+assert not lattice_action((483840,) * 3, Rinv_n, tau_n + 0.1 / 483840)[2].all()
 print("LATTICE_ORBITS PASS")

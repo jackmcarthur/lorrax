@@ -26,11 +26,16 @@ import re
 import numpy as np
 
 _LATTICE: tuple[int, int, int] | None = None
-_HEADER = re.compile(r"centroid lattice:\s*\(?\s*(\d+)[,\sx]+(\d+)[,\sx]+(\d+)")
+#: FFT box of a centroid table this process already read as box cells, or ``None``.
+_BOX_TABLE: tuple[int, int, int] | None = None
+_HEADER_NAME = re.compile(r"centroid\s+lattice", re.IGNORECASE)
+_HEADER = re.compile(
+    r"centroid\s+lattice\s*:\s*\(?\s*(\d+)[,\sx\u00d7]+(\d+)[,\sx\u00d7]+(\d+)", re.IGNORECASE)
 
-#: Largest extent per axis: flat keys ``(i*M2 + j)*M3 + k`` stay below 2**63, and the face kernel forms
-#: ``G_a * r_a`` in int32 for ``|G_a| < 2**10``.
-MAX_EXTENT = 1 << 21
+#: Largest extent per axis: the cell count ``M1 M2 M3`` and the flat keys ``(i*M2 + j)*M3 + k`` stay below
+#: 2**63 (the bound ``symmetry_maps.centroid_source_map_and_wrap`` enforces).  The int32 range of the phase
+#: residue ``G_a r_a`` depends on the FFT box as well and is checked by :func:`check_residue_range`.
+MAX_EXTENT = (1 << 21) - 1
 
 
 def set_centroid_lattice(lattice) -> None:
@@ -46,9 +51,26 @@ def set_centroid_lattice(lattice) -> None:
         raise ValueError(
             f"GATE centroid_lattice_single: got: centroid lattices {_LATTICE} and {new} in one process; "
             "want: one lattice for every centroid table of a run (prototype limit); "
-            "fix: select both centroid sets on the same lattice.")
+            "why: the lattice is one process-wide value here, so rows of the second table "
+            "would be read on the first table's lattice; "
+            "fix: select both centroid sets with the same --centroid-lattice.")
+    if new is not None and _BOX_TABLE is not None and new != _BOX_TABLE:
+        raise ValueError(
+            f"GATE centroid_lattice_single: got: centroid lattice {new} declared (by a centroid file or "
+            f"a zeta file header) after a centroid table was read as cells of the FFT box {_BOX_TABLE}; "
+            "want: one lattice for every centroid table of a run (prototype limit); why: the earlier "
+            "table's rows are box cells and would be read as rows of the lattice from here on; fix: "
+            "select both centroid sets with the same --centroid-lattice, and use the zeta file with "
+            "the centroid file it was fitted on.")
     if new is not None or _LATTICE is None:
         _LATTICE = new
+
+
+def note_box_table(fft_grid) -> None:
+    """Record that a centroid table was read as cells of ``fft_grid`` (no lattice declared)."""
+    global _BOX_TABLE
+    if _LATTICE is None:
+        _BOX_TABLE = tuple(int(v) for v in np.asarray(fft_grid).reshape(3))
 
 
 def centroid_lattice(fft_grid) -> tuple[int, int, int]:
@@ -82,13 +104,42 @@ def refuse_unless_fft_box(fft_grid, who: str) -> None:
             "without a 'centroid lattice' header line.")
 
 
+def declared_lattice():
+    """The lattice a centroid file declared in this process, or ``None`` (FFT box)."""
+    return _LATTICE
+
+
+def check_residue_range(fft_grid, lattice, who: str) -> None:
+    """Refuse when ``G_a r_a`` could leave int32 in the phase kernels
+    (``common.fft_helpers.lattice_phase_tile``): ``|G_a| <= n_a / 2`` and
+    ``r_a < M_a``, so the bound is ``(n_a // 2 + 1) M_a < 2**31``."""
+    box = [int(v) for v in np.asarray(fft_grid).reshape(3)]
+    lat = [int(v) for v in np.asarray(lattice).reshape(3)]
+    if any((n // 2 + 1) * m >= 2 ** 31 for n, m in zip(box, lat)):
+        raise ValueError(
+            f"GATE centroid_lattice_int32: got: {who} with FFT box {tuple(box)} and centroid "
+            f"lattice {tuple(lat)}; want: (n_a / 2 + 1) M_a < 2^31 on every axis; why: the "
+            "phase residue G_a r_a mod M_a is formed in int32 and would wrap; fix: a "
+            "coarser centroid lattice.")
+
+
 def read_lattice_header(path: str):
     """``(M1, M2, M3)`` from a centroid file header, or ``None``."""
     with open(path, "r", encoding="utf-8") as stream:
         for line in stream:
-            if not line.lstrip().startswith("#"):
+            text = line.strip()
+            if not text:
+                continue
+            if not text.startswith("#"):
                 break
-            hit = _HEADER.search(line)
+            hit = _HEADER.search(text)
             if hit:
                 return tuple(int(v) for v in hit.groups())
+            if _HEADER_NAME.search(text):
+                raise ValueError(
+                    f"GATE centroid_lattice_header: got: {path} with the header line {text!r}; "
+                    "want: '# centroid lattice: M1 M2 M3' with three positive integers; why: a "
+                    "lattice line that is not read would leave the points to be moved onto the "
+                    "FFT box without notice; fix: write the three extents after the colon, "
+                    "separated by spaces, commas or x.")
     return None

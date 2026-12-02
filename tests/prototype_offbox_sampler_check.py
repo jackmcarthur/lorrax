@@ -84,6 +84,29 @@ for lattice in ((483840,) * 3, (2 ** 21,) * 3, (60, 60, 60), (5, 4, 3), (3, 3, 3
             for cs in (1, 3, nk * nb):
                 worst["direct"] = max(worst["direct"],
                                       np.abs(run(lattice, rmu, phase, norm, cs, 8) - oracle(lattice, rmu, phase, sc)).max())
+# 4. the direct sum over several centroid tiles with a ragged last one: the tile bound made small, so that
+#    29 points take 2 to 5 tiles depending on the band chunk (one tile in every case above)
+import runtime.tiles as tiles
+tile_bytes = tiles.TILE_BYTES
+tiles.TILE_BYTES = 16 * ng * 3 * 7
+try:
+    worst["tiled"] = 0.0
+    for lattice in ((483840,) * 3, (9, 7, 5)):
+        rmu = np.column_stack([rng.integers(0, m, 29) for m in lattice]).astype(np.int32)
+        for phase in (False, True):
+            for cs in (1, 3, 5, nk * nb):
+                worst["tiled"] = max(worst["tiled"], np.abs(
+                    run(lattice, rmu, phase, "ortho", cs, 0) - oracle(lattice, rmu, phase, scales["ortho"])).max())
+finally:
+    tiles.TILE_BYTES = tile_bytes
+# 5. negative control: the oracle at the neighbouring lattice point is far from the sampler's value, so a
+#    row misread by one lattice step would not pass
+lattice = (9, 7, 5)
+rmu = np.column_stack([rng.integers(0, m, 29) for m in lattice]).astype(np.int32)
+shifted = (rmu + 1) % np.asarray(lattice)
+off = np.abs(run(lattice, rmu, True, "ortho", 3, 8) - oracle(lattice, shifted, True, scales["ortho"])).max()
+assert off > 1e-2, off
+print(f"negative control (rows shifted by one lattice step): max |diff| = {off:.2e}")
 for name, w in worst.items():
     print(f"{name:6s} path against the explicit Fourier sum: max |diff| = {w:.2e}")
     assert w < 2e-13, name

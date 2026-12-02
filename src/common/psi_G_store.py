@@ -1241,7 +1241,8 @@ def load_parent_psi_G(
         chunk_shape = (nk, wc, ns, ngk_c)
         chunk_bytes = nk * wc * ns * ngk_c * 16 // P_
         if wc not in consumers:
-            from common.centroid_lattice import centroid_lattice
+            from common.centroid_lattice import centroid_lattice, check_residue_range
+            check_residue_range(fft_grid, centroid_lattice(fft_grid), "load_parent_psi_G")
             kern = _gslot_face_kernel(mesh_xy, fft_grid, nk, wc, ns, ngk_c,
                                       int(mu_pad), int(mu_t), with_faces,
                                       lattice=centroid_lattice(fft_grid))

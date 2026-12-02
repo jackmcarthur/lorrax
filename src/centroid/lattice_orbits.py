@@ -32,12 +32,17 @@ def lattice_action(lattice, Rinv, tau):
 
     Returns ``(A (n_sym, 3, 3) int64, t (n_sym, 3) int64, ok (n_sym,) bool)``; ``ok[s]`` is False when
     operation ``s`` does not map the lattice onto itself (non-integer ``M_a Rinv[a,b] / M_b`` or ``M_a tau_a``).
+
+    The rotation ratio is an exact integer test.  The translation is tested in lattice steps with
+    ``TAU_STEP_TOL`` (1e-2 of a step, the tolerance ``symmetry_maps`` applies to centroid rows): atom
+    positions typed to nine digits give ``M tau`` a residue of 1e-4 steps on a 5e5 lattice, which is the
+    same operation, while an irrational translation is uniformly far from every lattice point.
     """
     lat = np.asarray(lattice, dtype=np.float64)
     a = lat[None, :, None] * np.asarray(Rinv, dtype=np.float64) / lat[None, None, :]
     t = lat[None, :] * np.asarray(tau, dtype=np.float64)
     ok = (np.all(np.abs(a - np.rint(a)) < 1e-9, axis=(1, 2))
-          & np.all(np.abs(t - np.rint(t)) < 1e-6, axis=1))
+          & np.all(np.abs(t - np.rint(t)) < TAU_STEP_TOL, axis=1))
     return np.rint(a).astype(np.int64), np.rint(t).astype(np.int64), ok
 
 
@@ -46,13 +51,16 @@ def fft_grid_invariant(fft_grid, Rinv, tau) -> bool:
     return bool(np.all(lattice_action(fft_grid, Rinv, tau)[2]))
 
 
+#: Largest residue of ``M tau`` (in lattice steps) for a translation to count as on the lattice.
+TAU_STEP_TOL = 1.0e-2
+
+
 def _min_image(d, metric, offsets):
-    d0 = d - np.round(d)
-    cand = d0[..., None, :] + offsets
-    l2 = np.einsum("...i,ij,...j->...", cand, metric, cand)
-    best = np.argmin(l2, axis=-1)
-    disp = np.take_along_axis(cand, best[..., None, None], axis=-2)[..., 0, :]
-    return disp, np.sqrt(np.take_along_axis(l2, best[..., None], axis=-1)[..., 0])
+    """Minimum-image displacement (fractional) and its length, through the selector's own routine
+    (:func:`centroid.kmeans_isdf._min_image_delta`); ``offsets`` is its static offset tuple."""
+    from .kmeans_isdf import _min_image_delta
+    disp = np.asarray(_min_image_delta(np.asarray(d, dtype=np.float64), metric, offsets))
+    return disp, np.sqrt(np.einsum("...i,ij,...j->...", disp, metric, disp))
 
 
 def _project(rep, Rinv, tau, metric, offsets, tol):
@@ -76,7 +84,7 @@ def unfold_on_lattice(reps_frac, lattice, Rinv, tau, avec, tol):
     ``avec`` rows are the lattice vectors and ``tol`` the merge distance, in the same length unit.
     Returns ``(rows (n, 3) int64, orbit_id (n,) int32, info)``.
     """
-    from .kmeans_isdf import build_min_image_offsets
+    from .kmeans_isdf import build_min_image_offsets, static_offsets
     lat = np.asarray(lattice, dtype=np.int64)
     Rinv = np.asarray(Rinv, dtype=np.float64)
     tau = np.asarray(tau, dtype=np.float64)
@@ -87,10 +95,12 @@ def unfold_on_lattice(reps_frac, lattice, Rinv, tau, avec, tol):
             f"GATE centroid_lattice_invariance: got: centroid lattice {lat.tolist()}, which "
             f"{int(np.sum(~ok))} of the {len(ok)} spatial operations do not map onto itself (first: operation "
             f"{s}, Rinv = {np.rint(Rinv[s]).astype(int).tolist()}, tau = {tau[s].tolist()}); want: "
-            "M_a Rinv[a,b] / M_b and M_a tau_a integer for every operation; fix: a uniform lattice M x M x M "
-            "with M a multiple of the denominators of the fractional translations (--centroid-lattice auto).")
+            "M_a Rinv[a,b] / M_b and M_a tau_a integer for every operation; why: the image of a lattice "
+            "point is otherwise not a lattice point, so the set cannot be closed in integers; fix: a "
+            "uniform lattice M x M x M with M a multiple of the denominators of the fractional "
+            "translations (--centroid-lattice auto).")
     metric = np.asarray(avec, dtype=np.float64) @ np.asarray(avec, dtype=np.float64).T
-    offsets = np.asarray(build_min_image_offsets(metric), dtype=np.float64)
+    offsets = static_offsets(build_min_image_offsets(metric))
     neighbours = np.array(list(itertools.product(range(-2, 3), repeat=3)), dtype=np.int64)
     seen: set = set()
     rows, oid = [], []
@@ -134,9 +144,10 @@ def auto_lattice(tau, extent: int = 483840):
     m = int(extent)
     for mult in range(1, 65):
         t = m * mult * tau
-        if np.all(np.abs(t - np.rint(t)) < 1e-6):
+        if np.all(np.abs(t - np.rint(t)) < TAU_STEP_TOL):
             return (m * mult,) * 3
     raise ValueError(
         "GATE centroid_lattice_translations: got: fractional translations that no multiple up to 64 of "
-        f"{m} makes integer; want: rational translations; fix: pass --no-symmetries, or shift the origin so "
-        "the translations are rational.")
+        f"{m} puts on a lattice; want: rational translations; why: an operation whose translation is not "
+        "a lattice vector does not map the centroid lattice onto itself; fix: pass --no-symmetries, or "
+        "shift the origin so the translations are rational.")

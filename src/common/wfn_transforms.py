@@ -415,6 +415,8 @@ def to_rmu(
     kvecs_frac: np.ndarray | jax.Array | None = None,
 ) -> jax.Array:
     """ψ in r-space at the centroid FFT-grid indices ``r_mu``; see docs/architecture/zeta_fit_face_psi_cct.md."""
+    from common.centroid_lattice import refuse_unless_fft_box
+    refuse_unless_fft_box(fft_grid, "common.wfn_transforms.to_rmu (box gather)")
     ngkmax = int(psi.shape[-1])
     fft_grid_t = tuple(int(s) for s in fft_grid)
     n_rmu = int(np.shape(r_mu)[0])
@@ -864,6 +866,8 @@ def to_rmu_inner(
     kvecs_frac: jax.Array | None = None,
 ) -> jax.Array:
     """Per-rank-local body of :func:`to_rmu`: G-flat → FFT-box → IFFT → centroid sample → optional Bloch phase; see docs/architecture/zeta_fit_face_psi_cct.md."""
+    from common.centroid_lattice import refuse_unless_fft_box
+    refuse_unless_fft_box(fft_grid, "common.wfn_transforms.to_rmu_inner (box gather)")
     ngkmax = int(psi.shape[-1])
     fft_grid_t = tuple(int(s) for s in fft_grid)
     box = _box_kernel(psi, g_index, fft_grid=fft_grid_t)
@@ -1020,7 +1024,12 @@ def gflat_to_rmu(
     phase_at_mu = 3 * n_rmu <= nx + ny + nz
     # Direct-sum path (centroids off the FFT box): centroid tiles such that one phase tile per k row of
     # the span stays near 256 MB, and the scale the inverse FFT would have applied.
-    mu_tile = max(1, min(n_rmu, (256 << 20) // (16 * max(ngkmax, 1) * k_span)))
+    # One phase tile per k row of the span: 16 * ngkmax * k_span bytes per centroid.
+    from runtime.tiles import tile_units
+    mu_tile = tile_units(16 * max(ngkmax, 1) * k_span, n_rmu)
+    if off_box:
+        from common.centroid_lattice import check_residue_range
+        check_residue_range(fft_grid_t, lattice_t, "gflat_to_rmu")
     n_mu_tiles = -(-n_rmu // mu_tile)
     mu_pad_n = n_mu_tiles * mu_tile - n_rmu
     dft_scale = {"backward": 1.0 / n_rtot, "ortho": 1.0 / np.sqrt(float(n_rtot)),
