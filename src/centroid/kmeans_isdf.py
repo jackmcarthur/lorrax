@@ -393,6 +393,28 @@ def _min_image_delta(delta, metric_tensor, offsets):
     return best_delta
 
 
+def _min_image_delta_host(delta, metric_tensor, offsets):
+    """Host (numpy) twin of :func:`_min_image_delta`: the same first strict
+    minimum over the same :func:`static_offsets` tuple.
+
+    For host loops over a few points (``centroid.lattice_orbits``), where an
+    eager device call per point costs milliseconds.  ``delta`` is
+    ``(..., 3)`` fractional; returns the ``(..., 3)`` minimum image.
+    """
+    delta = np.asarray(delta, dtype=np.float64)
+    delta = delta - np.round(delta)
+    g = np.asarray(metric_tensor, dtype=np.float64)
+    best_d2 = np.full(delta.shape[:-1], np.inf)
+    best_delta = delta
+    for offset in offsets:
+        cand = delta + np.asarray(offset, dtype=np.float64)
+        d2 = np.einsum("...i,ij,...j->...", cand, g, cand)
+        better = d2 < best_d2
+        best_d2 = np.where(better, d2, best_d2)
+        best_delta = np.where(better[..., None], cand, best_delta)
+    return best_delta
+
+
 def _local_update_accumulators(positions_frac, centroids_frac, rho_flat,
                                labels, n_c, metric_tensor, offsets):
     """Per-centroid weighted-sum accumulators; O(P+C) memory."""

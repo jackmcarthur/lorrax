@@ -84,6 +84,25 @@ except ValueError as err:
     print("negative control: orbits on the 48 x 48 x 80 box refuse (GATE centroid_lattice_invariance)")
 else:
     raise AssertionError("orbits were built on a lattice the group does not map onto itself")
+# the host minimum-image twin against the selector's JAX routine it mirrors, and the time of a production-size
+# unfold (265 representatives x 24 operations, the NiO selector's pool): it must stay a host-side second
+import time
+import jax
+jax.config.update("jax_enable_x64", True)
+from centroid.kmeans_isdf import (_min_image_delta, _min_image_delta_host, build_min_image_offsets,
+                                  static_offsets)
+metric = (B * A0) @ (B * A0).T
+offs = static_offsets(build_min_image_offsets(metric))
+dd = np.random.default_rng(3).uniform(-1.5, 1.5, (4000, 3))
+twin = np.abs(_min_image_delta_host(dd, metric, offs) - np.asarray(_min_image_delta(dd, metric, offs))).max()
+assert twin < 1e-14, twin
+t0 = time.perf_counter()
+rows265, _, info265 = unfold_on_lattice(np.random.default_rng(4).random((265, 3)), auto_lattice(tau_n), Rinv_n, tau_n,
+                                        B * A0, 0.06)
+dt = time.perf_counter() - t0
+print(f"host minimum-image twin against the JAX routine: max |diff| = {twin:.1e} ({len(offs)} offsets); "
+      f"unfold of 265 representatives ({len(rows265)} points): {dt:.2f} s")
+assert dt < 5.0, dt
 # translations typed to nine digits are the same operations on the 483840 lattice (1e-4 of a step)
 act0, shift0, ok0 = lattice_action((483840,) * 3, Rinv_n, tau_n)
 act1, shift1, ok1 = lattice_action((483840,) * 3, Rinv_n, tau_n + 2.3e-10)

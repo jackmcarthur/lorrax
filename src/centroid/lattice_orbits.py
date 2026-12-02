@@ -56,10 +56,10 @@ TAU_STEP_TOL = 1.0e-2
 
 
 def _min_image(d, metric, offsets):
-    """Minimum-image displacement (fractional) and its length, through the selector's own routine
-    (:func:`centroid.kmeans_isdf._min_image_delta`); ``offsets`` is its static offset tuple."""
-    from .kmeans_isdf import _min_image_delta
-    disp = np.asarray(_min_image_delta(np.asarray(d, dtype=np.float64), metric, offsets))
+    """Minimum-image displacement (fractional) and its length, through the host twin of the selector's
+    own routine (:func:`centroid.kmeans_isdf._min_image_delta_host`); ``offsets`` is its static offset tuple."""
+    from .kmeans_isdf import _min_image_delta_host
+    disp = _min_image_delta_host(d, metric, offsets)
     return disp, np.sqrt(np.einsum("...i,ij,...j->...", disp, metric, disp))
 
 
