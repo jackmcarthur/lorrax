@@ -48,9 +48,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="lattice the centroids are placed on: 'fft' (the FFT box, default), "
                         "'auto' (the FFT box when every operation maps it onto itself, else a "
                         "fine uniform lattice), 'fine', or M / M1,M2,M3 (PROTOTYPE)")
-    p.add_argument("--merge-spacing", type=float, default=1.0, metavar="S",
-                   help="off the FFT box: a representative within S FFT-grid spacings of a "
-                        "symmetry element is moved onto it (default 1)")
+    p.add_argument("--merge-spacing", type=float, default=None, metavar="S",
+                   help="off the FFT box, with symmetry: a representative within S FFT-grid "
+                        "spacings of a symmetry element is moved onto it (default 1); refused "
+                        "where it has nothing to act on (PROTOTYPE)")
     p.add_argument("--no-symmetries", action="store_true",
                    help="Select literal points without imposing the crystal's "
                         "symmetries. By default the points are closed under "
@@ -618,6 +619,14 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
     lattice, box_invariant = _resolve_centroid_lattice(
         args, fft_grid, Rinv, tau, orbit_aware)
     on_box = tuple(lattice) == tuple(fft_grid)
+    if args.merge_spacing is not None and (on_box or not orbit_aware):
+        raise ValueError(
+            f"GATE merge_spacing_unused: got: --merge-spacing {args.merge_spacing} with "
+            + ("the FFT box as the centroid lattice" if on_box else "--no-symmetries")
+            + "; want: a centroid lattice other than the FFT box, with symmetry; why: the "
+            "merge distance acts only where representatives are moved onto symmetry "
+            "elements of a centroid lattice, so here the flag would change nothing; fix: "
+            "drop the flag, or select with --centroid-lattice auto, fine or M.")
     # On the box the grid operations are used as on main.  Off it they are used
     # only when the box really is mapped onto itself: the weight is then
     # symmetrised on the grid and Lloyd runs over grid orbits; otherwise the
@@ -692,7 +701,9 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
         else:
             centroid_indices, centroids_snapped, n_unique, orbit_id_arr = \
                 _unfold_off_box(centroids_frac, lattice, fft_grid, avec_ang,
-                                orbit_aware, Rinv, tau, args.merge_spacing)
+                                orbit_aware, Rinv, tau,
+                                1.0 if args.merge_spacing is None
+                                else args.merge_spacing)
 
     stages.result(f"pool of {int(n_unique)} grid points after "
                   + ("orbit unfold and " if orbit_aware else "") + "FFT snap")

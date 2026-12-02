@@ -85,6 +85,8 @@ refused before loading if they do not fit.
 | `--fit-window L0:L1,R0:R1` | unset | explicit left/right windows for candidates and pruning, in place of the deck's |
 | `--density-mode` | `scalar` | `scalar` charge Gram; `current` transverse three-current Gram (needs the symmetries; suffix `_current`) |
 | `--no-symmetries` | off | literal points; by default the set is closed under the atom group whenever it has more than one operation |
+| `--centroid-lattice L` | `fft` | PROTOTYPE. Lattice the centroid rows index: `fft` the FFT box; `auto` the FFT box when every operation maps it onto itself, else a fine uniform lattice; `fine` that fine lattice always; `M` or `M1,M2,M3` a given lattice (every operation must map it onto itself). Off the box the table carries the header line `# centroid lattice: M1 M2 M3` and 12 decimals |
+| `--merge-spacing S` | 1 | PROTOTYPE. Off the FFT box, with symmetry: a k-means representative within $S$ FFT-grid spacings of a symmetry element is moved onto it; refused on the FFT box and with `--no-symmetries` |
 | `--weight-power P` | 5/6 | k-means mass $= (\operatorname{diag} K_{q=0})^P$ |
 | `--sketch-rows` | 0 (auto) | sketch rows $r' \ge N_\mu$; auto $N_\mu + \max(64, \lceil 0.1 N_\mu\rceil)$ |
 | `--sketch-block` | 0 (auto) | orbits per select block; auto $\max(1, \lfloor m_b / \lvert O\rvert_{\max}\rfloor)$, $m_b \le 1024$ columns and one fixed tile of $r'$ rows |
