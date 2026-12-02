@@ -4,8 +4,10 @@ against an explicit Fourier sum (same construction as tests/test_wfn_fft_scan_re
 Three code paths are exercised and named in the output:
   box     the lattice is the FFT box (main: sphere -> box, inverse FFT, cell gather)
   cbox    the lattice is another box that holds the sphere: the same box path on that box
-  direct  any other lattice: the direct plane-wave sum (also forced on the small lattices by setting the
-          centroid-box ratio to zero, so both paths are checked on the same points)
+  direct  the direct plane-wave sum
+The code chooses between cbox and direct by cost (wfn_transforms._CBOX_PAIRS_PER_CELL); here each is forced
+in turn on the same points (CBOX, DIRECT), and the shipped rule (RULE) is run on the lattices it must send to
+the direct sum.
 """
 import numpy as np
 import jax
@@ -47,13 +49,17 @@ def oracle(lattice, rmu, phase, norm_scale):
     return out
 
 
-def run(lattice, rmu, phase, norm, cs, ratio):
-    wt._CENTROID_BOX_MAX_RATIO = ratio
+RULE = wt._CBOX_PAIRS_PER_CELL        # the cost rule as shipped
+CBOX, DIRECT = 0.0, float("inf")      # force the centroid-box FFT (when the sphere fits) / the direct sum
+
+
+def run(lattice, rmu, phase, norm, cs, pairs_per_cell):
+    wt._CBOX_PAIRS_PER_CELL = pairs_per_cell
     try:
         return np.asarray(gflat_to_rmu(psi, gidx.astype(np.int32), rmu, mesh=mesh, fft_grid=grid, norm=norm,
                                        chunk_size=cs, kvecs_frac=kvec if phase else None, lattice=lattice))
     finally:
-        wt._CENTROID_BOX_MAX_RATIO = 8
+        wt._CBOX_PAIRS_PER_CELL = RULE
 
 
 worst = {"box": 0.0, "cbox": 0.0, "direct": 0.0}
@@ -63,7 +69,7 @@ cells = np.column_stack(np.unravel_index(rng.choice(total, 17, replace=False), g
 for phase in (False, True):
     for norm, sc in scales.items():
         for cs in (1, 2, 3, 5, nk * nb):
-            a = run(grid, cells, phase, norm, cs, 8)
+            a = run(grid, cells, phase, norm, cs, RULE)
             worst["box"] = max(worst["box"], np.abs(a - oracle(grid, cells, phase, sc)).max())
 # 2. lattices that hold the sphere (|G| <= 3, 2, 2 here): the box path on the lattice, and the direct sum forced
 for lattice in ((14, 10, 8), (8, 6, 6), (9, 7, 5), (10, 12, 9)):
@@ -73,8 +79,8 @@ for lattice in ((14, 10, 8), (8, 6, 6), (9, 7, 5), (10, 12, 9)):
         for norm, sc in scales.items():
             for cs in (1, 3, nk * nb):
                 ref = oracle(lattice, rmu, phase, sc)
-                worst["cbox"] = max(worst["cbox"], np.abs(run(lattice, rmu, phase, norm, cs, 8) - ref).max())
-                worst["direct"] = max(worst["direct"], np.abs(run(lattice, rmu, phase, norm, cs, 0) - ref).max())
+                worst["cbox"] = max(worst["cbox"], np.abs(run(lattice, rmu, phase, norm, cs, CBOX) - ref).max())
+                worst["direct"] = max(worst["direct"], np.abs(run(lattice, rmu, phase, norm, cs, DIRECT) - ref).max())
 # 3. lattices that do not hold the sphere or are too large to transform on: the direct sum
 for lattice in ((483840,) * 3, (2 ** 21,) * 3, (60, 60, 60), (5, 4, 3), (3, 3, 3)):
     rmu = np.column_stack([rng.integers(0, m, 29) for m in lattice]).astype(np.int32)
@@ -83,7 +89,7 @@ for lattice in ((483840,) * 3, (2 ** 21,) * 3, (60, 60, 60), (5, 4, 3), (3, 3, 3
         for norm, sc in scales.items():
             for cs in (1, 3, nk * nb):
                 worst["direct"] = max(worst["direct"],
-                                      np.abs(run(lattice, rmu, phase, norm, cs, 8) - oracle(lattice, rmu, phase, sc)).max())
+                                      np.abs(run(lattice, rmu, phase, norm, cs, RULE) - oracle(lattice, rmu, phase, sc)).max())
 # 4. the direct sum over several centroid tiles with a ragged last one: the tile bound made small, so that
 #    29 points take 2 to 5 tiles depending on the band chunk (one tile in every case above)
 import runtime.tiles as tiles
@@ -96,7 +102,7 @@ try:
         for phase in (False, True):
             for cs in (1, 3, 5, nk * nb):
                 worst["tiled"] = max(worst["tiled"], np.abs(
-                    run(lattice, rmu, phase, "ortho", cs, 0) - oracle(lattice, rmu, phase, scales["ortho"])).max())
+                    run(lattice, rmu, phase, "ortho", cs, DIRECT) - oracle(lattice, rmu, phase, scales["ortho"])).max())
 finally:
     tiles.TILE_BYTES = tile_bytes
 # 5. negative control: the oracle at the neighbouring lattice point is far from the sampler's value, so a
@@ -104,7 +110,7 @@ finally:
 lattice = (9, 7, 5)
 rmu = np.column_stack([rng.integers(0, m, 29) for m in lattice]).astype(np.int32)
 shifted = (rmu + 1) % np.asarray(lattice)
-off = np.abs(run(lattice, rmu, True, "ortho", 3, 8) - oracle(lattice, shifted, True, scales["ortho"])).max()
+off = np.abs(run(lattice, rmu, True, "ortho", 3, CBOX) - oracle(lattice, shifted, True, scales["ortho"])).max()
 assert off > 1e-2, off
 print(f"negative control (rows shifted by one lattice step): max |diff| = {off:.2e}")
 for name, w in worst.items():

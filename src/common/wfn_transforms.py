@@ -23,7 +23,16 @@ _LOG = logging.getLogger("lorrax.wfn_transforms")
 #: A centroid lattice is sampled by an FFT on that lattice (not by the direct
 #: sum) when it holds the sphere and has at most this many times the cells of
 #: the wavefunction FFT box.
-_CENTROID_BOX_MAX_RATIO = 8
+#: Off the FFT box, the centroid-box FFT against the direct sum, by cost.  The
+#: box path is one inverse FFT per band on the centroid box (cost ~ its cell
+#: count n_lat); the direct sum is one GEMM per band chunk against an
+#: (ngk, n_rmu) phase matrix (cost ~ ngk * n_rmu).  Measured on the NiO
+#: short-cell geometries, complex128, band chunk 16 (lane
+#: isdf_offgrid_20261201, report section 7.1): one box cell costs as much as
+#: 65 to 78 (G, point) pairs on four A100 and as 15 to 19 on an RTX 5070.
+#: The box path is taken when ``n_lat * _CBOX_PAIRS_PER_CELL <= ngk * n_rmu``
+#: and the lattice holds the plane-wave sphere.
+_CBOX_PAIRS_PER_CELL = 64
 
 if TYPE_CHECKING:
     from common.meta import Meta
@@ -973,12 +982,13 @@ def gflat_to_rmu(
                 f"centroid lattice {lattice_t}.")
 
     if off_box:
-        # A centroid lattice that is itself a transformable box: rewrite the
-        # sphere index for that box and take the box path on it.  The sphere
-        # must fit (|G_a| < M_a / 2); the table is small (nk x ngk int32), so
-        # reading it on the host is cheap beside the transform.
+        # A centroid lattice that is itself a box cheap enough to transform on
+        # (see _CBOX_PAIRS_PER_CELL): rewrite the sphere index for that box and
+        # take the box path on it.  The sphere must fit (|G_a| < M_a / 2); the
+        # table is small (nk x ngk int32), so reading it on the host is cheap
+        # beside the transform.
         n_lat = lattice_t[0] * lattice_t[1] * lattice_t[2]
-        if n_lat <= _CENTROID_BOX_MAX_RATIO * n_rtot:
+        if n_lat * _CBOX_PAIRS_PER_CELL <= ngkmax * n_rmu:
             # The sphere index is replicated: this process's copy is the table.
             cells_host = (np.asarray(g_index.addressable_data(0))
                           if isinstance(g_index, jax.Array) else np.asarray(g_index))
