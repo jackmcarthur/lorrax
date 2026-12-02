@@ -378,7 +378,8 @@ def _unfold_off_box(centroids_frac, lattice, fft_grid, avec_ang, orbit_aware,
         f"{info['n_orbits']} exact orbits ({info['n_special']} representatives on symmetry "
         f"elements, {info['n_repaired']} moved to an exactly fixed lattice point, "
         f"{info['n_dropped']} dropped, {info['n_duplicate']} repeated orbits removed)")
-    return rows, rows / lat.astype(float), rows.shape[0], orbit_id
+    return (rows, rows / np.asarray(lattice, dtype=np.float64)[None, :],
+            rows.shape[0], orbit_id)
 
 
 def _resolve_weight(args, wfn, sym, R, tau, dist_mesh=None):
