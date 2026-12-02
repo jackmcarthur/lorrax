@@ -527,6 +527,8 @@ def _node_interp(node_indices, nodal, *, meta, wfn, nspinor: int,
     """The :class:`NodalInterp` of the nodes around ``nodal``; with
     ``target`` the states at the ISDF centroids ``centroid_indices``."""
     from common.ws_images import lattice_bohr
+    from common.centroid_lattice import refuse_unless_fft_box
+    refuse_unless_fft_box(meta.fft_grid, "isdf.galerkin nodal interpolation (htransform, exciton bands)")
     grid = np.asarray(meta.fft_grid, dtype=np.float64)[None, :]
     frac = lambda idx: np.asarray(idx, dtype=np.int64).reshape(-1, 3) / grid
     return NodalInterp(nodal, frac(node_indices), lattice_bohr(wfn),

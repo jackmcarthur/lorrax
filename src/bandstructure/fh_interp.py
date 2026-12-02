@@ -1728,6 +1728,8 @@ def initialize_wfns(input_path: str, params: dict, log_fn, eqp_file: str | None 
     centroid_basis = load_centroid_basis(
         centroid_path, tuple(int(x) for x in wfn.fft_grid), sym=sym,
         selection=centroid_subset_idx)
+    from common.centroid_lattice import refuse_unless_fft_box
+    refuse_unless_fft_box(wfn.fft_grid, "bandstructure.fh_interp (htransform)")
     centroid_indices = centroid_basis.centroid_indices
     if not centroid_basis.orbit_closed:
         raise ValueError(

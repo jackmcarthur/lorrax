@@ -63,6 +63,25 @@ def off_fft_grid(fft_grid) -> bool:
     return centroid_lattice(fft_grid) != tuple(int(v) for v in np.asarray(fft_grid).reshape(3))
 
 
+def refuse_unless_fft_box(fft_grid, who: str) -> None:
+    """Refuse in a consumer that still reads centroid rows as FFT-box cells.
+
+    The GW path (faces, zeta fit, symmetry tables) reads rows on the centroid
+    lattice.  The consumers that call this have not been ported: with a
+    centroid lattice declared they would place every centroid at
+    ``row / fft_grid``, a silently wrong position.
+    """
+    if off_fft_grid(fft_grid):
+        box = tuple(int(v) for v in np.asarray(fft_grid).reshape(3))
+        raise ValueError(
+            f"GATE centroid_lattice_unported: got: {who} with centroid rows on the "
+            f"centroid lattice {centroid_lattice(fft_grid)} (FFT box {box}); want: "
+            "centroid rows that are FFT-box cells; why: this consumer converts "
+            "centroid rows to positions with the FFT box and would read every "
+            "centroid at the wrong position; fix: give this driver a centroid file "
+            "without a 'centroid lattice' header line.")
+
+
 def read_lattice_header(path: str):
     """``(M1, M2, M3)`` from a centroid file header, or ``None``."""
     with open(path, "r", encoding="utf-8") as stream:

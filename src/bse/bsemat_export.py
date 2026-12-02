@@ -792,6 +792,8 @@ def gauge_map(psi, *, wfn_co, k_rows, bands_abs, centroid_frac, fft_grid, nv, en
     from runtime.padding import padded_axis
     t0 = time.time()
     grid = tuple(int(n) for n in fft_grid)
+    from common.centroid_lattice import refuse_unless_fft_box
+    refuse_unless_fft_box(grid, "bse.bsemat_export gauge map")
     r_mu = np.mod(np.rint(np.asarray(centroid_frac) * np.asarray(grid)[None, :]).astype(np.int64),
                   np.asarray(grid)[None, :]).astype(np.int32)
     nb, ns, n_mu = int(psi.shape[1]), int(psi.shape[2]), len(r_mu)

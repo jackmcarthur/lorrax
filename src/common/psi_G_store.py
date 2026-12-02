@@ -43,6 +43,8 @@ from jax import shard_map
 from common.wfn_layout import (band_sphere_spec, PSI_NMU_SPEC, PSI_MUNT_SPEC,
                                PSI_NMU_ACC_SPEC, PSI_MUNT_ACC_SPEC)
 from common.wfn_transforms import _priced_executable
+from common.fft_helpers import lattice_phase_tile
+from common.gvec_fft_box import box_cells_to_miller
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 from runtime.padding import spec_divisor
 
@@ -979,10 +981,10 @@ def _gslot_face_kernel(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
     ``(G_a r_a mod n_a)/n_a``, the twiddles the FFT itself uses.
 
     ``lattice`` (default: the FFT box) is the lattice the rows of ``r_mu``
-    index (``common.centroid_lattice``): ``u_mu = r_mu / lattice``.  On a
-    lattice other than the box the residue is ``(G_a r_a mod M_a)/M_a`` with
-    ``G_a`` the TRUE Miller index (the box residue of ``G`` is right only at
-    box cells); still exact integer arithmetic, the same GEMM, the same cost.
+    index (``common.centroid_lattice``): ``u_mu = r_mu / lattice``.  The
+    phase tile is :func:`common.fft_helpers.lattice_phase_tile` on the signed
+    Miller indices: one formula for every lattice, the same GEMM, the same
+    cost, and on the box the same bits as before.
     """
     nx, ny, nz = fft_grid
     n_rtot = nx * ny * nz
@@ -1003,15 +1005,14 @@ def _gslot_face_kernel(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
             return g, acc_y, acc_x
         p = jax.lax.axis_index('x') * py + jax.lax.axis_index('y')
         idx = jax.lax.dynamic_slice_in_dim(sidx, p * ngk_l, ngk_l, axis=1)
-        valid = idx < n_rtot
-        c = jnp.where(valid, idx, 0)
-        G = jnp.stack([c // (ny * nz), (c // nz) % ny, c % nz], axis=-1)  # (nk, ngk_l, 3)
-        box = jnp.asarray((nx, ny, nz), dtype=jnp.int32)
-        if lattice is None or tuple(int(v) for v in lattice) == (nx, ny, nz):
-            grid = box                      # centroids are box cells: the arithmetic of main, bit for bit
-        else:
-            grid = jnp.asarray(tuple(int(v) for v in lattice), dtype=jnp.int32)
-            G = jnp.where(2 * G >= box, G - box, G)          # signed Miller index
+        # Signed Miller indices of this rank's slots.  On the FFT box the
+        # integer residue (G_a r_a mod n_a) is the same integer for the signed
+        # index and for the box residue of G, so box centroids keep main's
+        # phases bit for bit and one formula serves every centroid lattice.
+        G, valid = box_cells_to_miller(idx, (nx, ny, nz), xp=jnp)         # (nk, ngk_l, 3)
+        grid = jnp.asarray(
+            (nx, ny, nz) if lattice is None else tuple(int(v) for v in lattice),
+            dtype=jnp.int32)
         r_t = r_mu.reshape(n_t, mu_t, 3)
         w_t = w_mu.reshape(n_t, mu_t)
 
@@ -1025,10 +1026,7 @@ def _gslot_face_kernel(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
             # chunks or built separably from 1-D tables: one direct formula.
             def one_tile(args):
                 r, w = args                                   # (mu_t, 3), (mu_t,)
-                frac = jnp.sum(
-                    (jnp.mod(Gk[:, None, :] * r[None, :, :], grid)
-                     ).astype(jnp.float64) / grid.astype(jnp.float64), axis=-1)
-                E = jnp.where(vk[:, None], jnp.exp(2j * jnp.pi * frac), 0)
+                E = lattice_phase_tile(Gk, vk, r, grid)
                 bloch = jnp.exp(2j * jnp.pi * jnp.sum(
                     kv[None, :] * r.astype(jnp.float64)
                     / grid.astype(jnp.float64), axis=-1)) * w * inv_sqrt_n

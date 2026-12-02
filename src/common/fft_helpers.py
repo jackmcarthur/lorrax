@@ -20,6 +20,16 @@ Two families, which never mix:
   (kz fastest); a ``PartitionSpec`` is written on the 3-D form
   ``(nkx, nky, nkz, *trail)`` with the three k axes ``None``.
 
+A third, small family serves points that are not cells of the box being
+transformed:
+
+* **Sphere to lattice points** (``lattice_phase_tile``): the phase matrix of
+  the direct transform ``ψ(u) = Σ_G c(G) e^{2πi G·u}`` at points
+  ``u = rows / lattice``.  The callers (``common.psi_G_store`` for the
+  centroid faces, ``common.wfn_transforms.gflat_to_rmu`` for a centroid
+  lattice too large to transform on) multiply ψ(G) by it; when the lattice
+  is an FFT-sized box the box family above is used on that box instead.
+
 ``norm`` follows ``jnp.fft`` ('backward'/None, 'ortho', 'forward') on every
 route; the native handlers receive one precomputed scale
 (``ffi.fft.ffi_fft_scale``).  Contracts: ``docs/architecture/kconv.md``
@@ -37,6 +47,41 @@ from jax import shard_map
 # registered Sigma-path class (``docs/architecture/ffi_layout.md``, the
 # engine-swap parity rule), not a bit-equality promise between FFT engines.
 FLAT_K_FFT_VALUE_RTOL = 1.0e-12
+
+
+# ============================================================================
+# Sphere -> lattice points: the phase matrix of the direct transform
+# ============================================================================
+
+def lattice_phase_tile(miller, live, rows, lattice):
+    """``E[g, μ] = exp(2πi G_g · r_μ / M)``, zero on pad slots; exact residues.
+
+    The kernel of ``ψ(u_μ) = Σ_G c(G) e^{2πi G·u_μ}`` for points
+    ``u_μ = r_μ / M`` of a lattice ``M = (M_1, M_2, M_3)``.  The residue
+    ``(G_a r_{μa} mod M_a) / M_a`` is formed in integers, the twiddles an FFT
+    on that lattice uses, so the phase carries no rounding from ``G·u``.
+
+    Parameters
+    ----------
+    miller : (n_g, 3) int32
+        Signed Miller indices (:func:`common.gvec_fft_box.box_cells_to_miller`).
+    live : (n_g,) bool
+        False on pad slots (their column of E is zero).
+    rows : (n_μ, 3) int32
+        Lattice rows in ``[0, M_a)``.
+    lattice : (3,) int32
+        Lattice extents; ``|G_a| r_a`` must stay below 2³¹ (extents up to
+        2²¹ for ``|G_a| < 2¹⁰``).
+
+    Returns
+    -------
+    (n_g, n_μ) complex128, unsharded: call inside a ``shard_map`` on one
+    rank's slots and one centroid tile (``16·n_g·n_μ`` bytes).
+    """
+    frac = jnp.sum(
+        (jnp.mod(miller[:, None, :] * rows[None, :, :], lattice)
+         ).astype(jnp.float64) / lattice.astype(jnp.float64), axis=-1)
+    return jnp.where(live[:, None], jnp.exp(2j * jnp.pi * frac), 0)
 
 
 # ============================================================================

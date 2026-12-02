@@ -15,9 +15,15 @@ from jax import shard_map
 from common.staged_reshard import band_to_product_r_reshard
 from common.wfn_layout import band_sphere_spec
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
-from common.fft_helpers import local_fftn3, local_ifftn3
+from common.fft_helpers import lattice_phase_tile, local_fftn3, local_ifftn3
+from common.gvec_fft_box import box_cells_to_miller
 
 _LOG = logging.getLogger("lorrax.wfn_transforms")
+
+#: A centroid lattice is sampled by an FFT on that lattice (not by the direct
+#: sum) when it holds the sphere and has at most this many times the cells of
+#: the wavefunction FFT box.
+_CENTROID_BOX_MAX_RATIO = 8
 
 if TYPE_CHECKING:
     from common.meta import Meta
@@ -895,11 +901,14 @@ def gflat_to_rmu(
     """ψ(G-flat) → ψ at centroid grid points, fused over all (k, n); see docs/architecture/zeta_fit_face_psi_cct.md.
 
     ``lattice`` is the lattice the rows of ``r_mu`` index (default: the run's centroid lattice,
-    ``common.centroid_lattice``; the FFT box unless a centroid file declared another).  Box cells are sampled
-    as on main (sphere -> box, inverse FFT, cell gather).  Points of any other lattice are sampled by the
-    direct sum ``psi(u) = norm * sum_G c(G) exp(2 pi i (k+G).u)``: per k row one GEMM of the band chunk
-    against a ``(ngk, mu_tile)`` phase tile built from exact integer residues ``(G_a r_a mod M_a)/M_a``; no
-    FFT box is formed.
+    ``common.centroid_lattice``; the FFT box unless a centroid file declared another).  Three cases, all
+    returning ``psi(u_mu) = norm * sum_G c(G) exp(2 pi i (k+G).u_mu)``, ``u_mu = r_mu / lattice``:
+
+    * the lattice is the FFT box: sphere -> box, inverse FFT, cell gather (main);
+    * the lattice is another box that holds the sphere (every ``|G_a| < M_a / 2``) and is at most 8 times
+      the FFT box: the SAME box path on that box (the sphere index is rewritten for it), FFT cost;
+    * any other lattice: per k row one GEMM of the band chunk against a ``(ngk, mu_tile)`` phase tile
+      (:func:`common.fft_helpers.lattice_phase_tile`); no box is formed.
     """
     fft_grid_t = tuple(int(s) for s in fft_grid)
     nx, ny, nz = fft_grid_t
@@ -958,6 +967,40 @@ def gflat_to_rmu(
             raise ValueError(
                 f"gflat_to_rmu: r_mu has out-of-range coords for "
                 f"centroid lattice {lattice_t}.")
+
+    if off_box:
+        # A centroid lattice that is itself a transformable box: rewrite the
+        # sphere index for that box and take the box path on it.  The sphere
+        # must fit (|G_a| < M_a / 2); the table is small (nk x ngk int32), so
+        # reading it on the host is cheap beside the transform.
+        n_lat = lattice_t[0] * lattice_t[1] * lattice_t[2]
+        if n_lat <= _CENTROID_BOX_MAX_RATIO * n_rtot:
+            # The sphere index is replicated: this process's copy is the table.
+            cells_host = (np.asarray(g_index.addressable_data(0))
+                          if isinstance(g_index, jax.Array) else np.asarray(g_index))
+            if tuple(cells_host.shape) != g_shape:
+                raise ValueError(
+                    "gflat_to_rmu: the sphere index must be replicated to be "
+                    f"rewritten for the centroid box; this process holds {cells_host.shape} "
+                    f"of {g_shape}.")
+            miller, live = box_cells_to_miller(cells_host, fft_grid_t)
+            gmax = np.abs(np.where(live[..., None], miller, 0)).reshape(-1, 3).max(axis=0)
+            if all(2 * int(gmax[a]) < lattice_t[a] for a in range(3)):
+                lat = np.asarray(lattice_t, dtype=np.int64)
+                m = miller.astype(np.int64) % lat
+                cells_lat = (m[..., 0] * lat[1] + m[..., 1]) * lat[2] + m[..., 2]
+                slots = np.arange(cells_host.shape[-1], dtype=np.int64)
+                cells_lat = np.where(live, cells_lat, n_lat + slots).astype(np.int32)
+                chunk_lat = (None if chunk_size is None
+                             else max(1, int(chunk_size) * n_rtot // n_lat))
+                out = gflat_to_rmu(
+                    psi_G, cells_lat, r_mu, mesh=mesh, fft_grid=lattice_t,
+                    kvecs_frac=kvecs_frac, k_row_map=k_row_map, norm=norm,
+                    chunk_size=chunk_lat, lattice=lattice_t)
+                # the inverse FFT on the lattice box scaled by its own cell count
+                fix = {"backward": n_lat / n_rtot, "ortho": float(np.sqrt(n_lat / n_rtot)),
+                       "forward": 1.0}[norm]
+                return out * fix
 
     # Clamp the chunk to the actual row count: a chunk larger than the
     # data only inflates the flat-axis zero-pad — and with it the
@@ -1073,12 +1116,8 @@ def gflat_to_rmu(
                                else k_row_map_[span_rows])
                 if off_box:
                     # Direct sum: the span's signed Miller indices and Bloch phases at the points.
-                    sidx = g_index_[mapped_span]                       # (k_span, ngk)
-                    valid = sidx < n_rtot
-                    cell = jnp.where(valid, sidx, 0)
-                    box = jnp.asarray(fft_grid_t, dtype=jnp.int32)
-                    G = jnp.stack([cell // (ny * nz), (cell // nz) % ny, cell % nz], axis=-1)
-                    G = jnp.where(2 * G >= box, G - box, G).astype(jnp.int32)
+                    G, valid = box_cells_to_miller(
+                        g_index_[mapped_span], fft_grid_t, xp=jnp)     # (k_span, ngk, 3)
                     if kvecs_ is None:
                         return (G, valid), None
                     lat_f = jnp.asarray(lattice_t, dtype=jnp.float64)
@@ -1109,18 +1148,13 @@ def gflat_to_rmu(
                 if off_box:
                     G, valid = inverse
                     lat = jnp.asarray(lattice_t, dtype=jnp.int32)
-                    lat_f = lat.astype(jnp.float64)
                     r_pad = (jnp.pad(r_mu_, ((0, mu_pad_n), (0, 0))) if mu_pad_n
                              else r_mu_).reshape(n_mu_tiles, mu_tile, 3)
 
                     def one_tile(r):                                    # (mu_tile, 3)
                         acc = jnp.zeros((cs, ns, mu_tile), dtype=sub.dtype)
                         for j in range(int(G.shape[0])):                # the k rows of this span
-                            frac = jnp.sum(jnp.mod(
-                                G[j][:, None, :] * r[None, :, :], lat
-                            ).astype(jnp.float64) / lat_f, axis=-1)     # (ngk, mu_tile)
-                            E = jnp.where(valid[j][:, None],
-                                          jnp.exp(2j * jnp.pi * frac), 0)
+                            E = lattice_phase_tile(G[j], valid[j], r, lat)   # (ngk, mu_tile)
                             mine = (within_span == j).astype(sub.dtype)
                             acc = acc + (sub * mine[:, None, None]) @ E
                         return acc

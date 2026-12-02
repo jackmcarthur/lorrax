@@ -407,6 +407,26 @@ def refuse_padded_gvecs_without_mask(
 #  The gather index
 # ===========================================================================
 
+def box_cells_to_miller(cells, fft_grid, *, xp=np):
+    """Inverse of :func:`build_sphere_box_index` on live slots.
+
+    ``cells`` ``(...)`` int: flat C-order FFT-box cells of sphere slots, a
+    value ``>= n_rtot`` on a pad slot.  Returns ``(miller (..., 3) int32,
+    live (...) bool)``: the signed Miller index ``G`` of every live slot
+    (``(0, 0, 0)`` on a pad slot) in the ``fftfreq`` convention, a box
+    component ``c`` in ``[0, n)`` meaning ``c - n`` when ``2c >= n``.  A
+    wavefunction sphere never reaches the Nyquist component, so this is the
+    ``G`` the file stored.  ``xp`` is ``numpy`` (host tables) or
+    ``jax.numpy`` (inside a kernel, on the replicated sphere index).
+    """
+    nx, ny, nz = (int(v) for v in fft_grid)
+    live = cells < nx * ny * nz
+    c = xp.where(live, cells, 0)
+    comp = xp.stack([c // (ny * nz), (c // nz) % ny, c % nz], axis=-1)
+    box = xp.asarray((nx, ny, nz), dtype=comp.dtype)
+    return xp.where(2 * comp >= box, comp - box, comp).astype(xp.int32), live
+
+
 def build_sphere_box_index(
     gvecs_per_k: Sequence[np.ndarray] | np.ndarray,
     fft_grid: tuple[int, int, int],

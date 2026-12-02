@@ -137,6 +137,8 @@ def w_tile_centroid_frac(wfn, centroids_file, keep_idx, n_mu: int, *,
     grid = np.asarray(tuple(int(x) for x in wfn.fft_grid), dtype=np.int64)
     idx = np.asarray(load_centroids(centroids_file, tuple(grid))[1],
                      dtype=np.int64)
+    from common.centroid_lattice import refuse_unless_fft_box
+    refuse_unless_fft_box(grid, "bse.bse_densify.w_tile_centroid_frac")
     if keep_idx is not None:
         idx = idx[np.asarray(keep_idx, dtype=np.int64)]
     if idx.shape[0] != int(n_mu):

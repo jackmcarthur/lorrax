@@ -4576,6 +4576,8 @@ def read_vq_payload(restart_file: str, zeta_file: str, *,
     zx["k_lookup"] = {tuple(v): i for i, v in enumerate(zx["k_int"])}
     assert len(zx["k_lookup"]) == zx["nq"], "duplicate k labels in rk list"
     dims = np.array([zx["nx"], zx["ny"], zx["nz"]])
+    from common.centroid_lattice import refuse_unless_fft_box
+    refuse_unless_fft_box(dims, "file_io.restart_bundle zeta header (BSE V_q interpolation)")
     zx["rmu_frac"] = rmu_idx / dims[None, :]     # centroid frac coords s_μ
     zx["rmu_flat"] = ((rmu_idx[:, 0] * zx["ny"]) + rmu_idx[:, 1]) * zx["nz"] \
         + rmu_idx[:, 2]

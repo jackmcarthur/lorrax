@@ -1501,6 +1501,8 @@ def _frac_to_fft_idx(rows, fft_grid):
     :func:`file_io.wfn_basis.centroid_table_md5` owner.
     """
     fg = np.asarray(fft_grid, dtype=np.int64).reshape(3)
+    from common.centroid_lattice import refuse_unless_fft_box
+    refuse_unless_fft_box(fg, "gw.downfold_run (centroid coordinate tables)")
     idx = np.rint(np.asarray(rows, dtype=np.float64)[:, :3]
                   * fg[None, :]).astype(np.int64)
     for a in range(3):

@@ -186,8 +186,10 @@ def _fit_mubatch(
         from common.centroid_lattice import centroid_lattice, off_fft_grid
         if off_fft_grid(fft_grid):
             # exp(2 pi i G.x) with the box residue of G is right only at box cells (x a multiple of
-            # 1/N); at any other position the true Miller index is needed.
-            g3 = np.where(2 * g3 >= fgv[None, None, :], g3 - fgv[None, None, :], g3).astype(np.int32)
+            # 1/N); at any other position the true Miller index is needed.  (On the box the residue
+            # is kept: the float phase differs in the last bit and the fit amplifies it.)
+            from common.gvec_fft_box import box_cells_to_miller
+            g3 = box_cells_to_miller(sphere_par, fft_grid)[0]
         g3 = jax.make_array_from_callback(
             g3.shape, NamedSharding(mesh_xy, P(None, ('x', 'y'), None)),
             lambda idx: g3[idx])
