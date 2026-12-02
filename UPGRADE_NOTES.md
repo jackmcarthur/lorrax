@@ -5,6 +5,21 @@ results move, and what a user must change in decks, environment or files.
 The binding rulings behind breaking changes are in
 `docs/architecture/decisions.md`; older history is in git.
 
+## 2026-12-02 — I/O: serial HDF5 opens wait out a short file view; the bispinor V can stay in the process
+
+Two changes to how a run reads and writes its files. No number moves and no input file has to change.
+
+- **Serial opens are settled.** Every serial open of an existing HDF5 file goes through
+  `file_io.commit_state.open_h5_settled`. When a parallel file system shows a just-written file
+  shorter than its own end of file ("truncated file"), the open is retried for a bounded time
+  (60 s; 5 s for guard and resume readers) and then stops with a message that names the file, the
+  wait and the cause. Any other error is raised at once. The settled-open entry of 2026-11-22
+  below has the details.
+- **`write_restart_tensors = false` on a bispinor run keeps the Coulomb tensor in the process.**
+  The run no longer writes `tmp/v_q_bispinor.h5`: it holds the seven unique four-current tiles in
+  host memory and every consumer reads them from there. The default (`true`) is unchanged,
+  including the file and its identity. With `restart = true` the in-process tensor is not used.
+
 ## 2026-12-01 — BSE: Davidson by default for the full BSE; three non-production routes retired; silent fallbacks stop the run
 
 A pass over the BSE drivers for what a user can report and explain. One default changes, three
