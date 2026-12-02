@@ -15,14 +15,17 @@ does not scan ``tools/``, ``scripts/`` or ``tests/``.
 
 The second opener is ``zeta_loader.format._open_settled``: the never-raising
 ζ probe promises no jax and no LORRAX, so it carries its own copy of the
-retry at the guard bound.
+retry at the guard bound.  The third is ``symmetry_maps.qirr_store._open_settled``:
+that service does not depend on ``file_io``, so it carries its own copy at the
+default bound.
 """
 import ast
 from pathlib import Path
 
 _REPO = Path(__file__).resolve().parents[1]
 _OPENERS = {"src/file_io/commit_state.py",
-            "services/zeta_loader/src/zeta_loader/format.py"}
+            "services/zeta_loader/src/zeta_loader/format.py",
+            "services/symmetry_maps/src/symmetry_maps/qirr_store.py"}
 
 
 def _sources():

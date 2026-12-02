@@ -454,6 +454,35 @@ def _require_h5py():
     return h5py
 
 
+#: Bound on a transiently short size view of a just-written file; the same
+#: number as ``file_io.commit_state.SETTLE_TIMEOUT_S``.
+_SETTLE_S = 60.0
+
+
+def _open_settled(target, mode):
+    """``h5py.File(target, mode)``, reopened while HDF5 refuses it as "truncated file".
+
+    A dependency-free copy of ``file_io.commit_state.open_h5_settled``: this
+    service does not depend on ``file_io`` (``pyproject.toml``).  A parallel
+    file system client can see a just-written file shorter than the end of
+    file its superblock records for a fraction of a second.  A file still
+    short after ``_SETTLE_S`` raises HDF5's own error; any other error is
+    raised at once.
+    """
+    import time
+    h5py = _require_h5py()
+    t0, nap = time.monotonic(), 0.01
+    while True:
+        try:
+            return h5py.File(target, mode)
+        except OSError as exc:
+            if ("truncated file" not in str(exc)
+                    or time.monotonic() - t0 > _SETTLE_S):
+                raise
+            time.sleep(nap)
+            nap = min(2 * nap, 0.2)
+
+
 class QirrDest:
     """Context manager over "an h5 group, or a path to open one"."""
 
@@ -463,7 +492,6 @@ class QirrDest:
         self._owned = None
 
     def __enter__(self):
-        from file_io.commit_state import open_h5_settled
         h5py = _require_h5py()
         if isinstance(self._target, (h5py.File, h5py.Group)):
             return self._target
@@ -471,7 +499,7 @@ class QirrDest:
             raise TypeError(
                 f"qirr_store: expected an h5py File/Group or a path, got "
                 f"{type(self._target).__name__}")
-        self._owned = open_h5_settled(self._target, self._mode)
+        self._owned = _open_settled(self._target, self._mode)
         return self._owned
 
     def __exit__(self, *exc):
