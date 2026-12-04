@@ -411,10 +411,21 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                                                for value in round_retained.values()):
                         raise ValueError(f"GATE tangential_retained_moments: got: failed at q={q}; want: projected latent moment identity <=1e-10; why: corrected Ritz algebra")
                 reductions = own_extent_receipts(round_reduction, tables["own"][:real])
+            tail_bound = None
             with phase("coulomb"):
                 budget.batch_width = len(ids)
                 model_row = budget.plan(side, phase="model", sample_batch=len(held_ids))
                 budget.live((*round_model, *round_signed, qi))
+                if 'tail_compression' in recipe:
+                    from gw.tangential_tail import reduce_tail_round
+                    before_tail = active.sum(axis=-1)
+                    with timing.section('spole.separated_tail'):
+                        round_model, (poles, active), tail_bound = reduce_tail_round(
+                            round_model, poles, active, recipe, mesh=mesh_xy, local=execution == 'local',
+                            budget=budget, row=model_row, column_extent=column_extent)
+                    vectors = jax.device_put(round_model[1:], NamedSharding(mesh_xy, P()))
+                    round_permutation = np.broadcast_to(np.arange(poles.shape[-1]), poles.shape)
+                    budget.live((*round_model, *round_signed, qi))
                 # V^-1/2 of the round's parents: one owner call per contiguous run of ids, rows in slot order.
                 runs = []
                 for q in sorted(ids[:real]):
@@ -495,6 +506,11 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         gates=gates, nspinor=int(meta.nspinor), logical_n=logical_n,
                         ordered=ordered, odd_moments=odd_moments,
                         detail=bool(config.debug.sigma_freq_debug_output))
+                    if tail_bound is not None:
+                        row['diagnostic_operator'] = 'delivered positive-tail model'
+                        row['positive_tail'] = dict(parent_count=int(before_tail[slot]),
+                            positive_branch_absolute_bound_ry=float(tail_bound[slot]),
+                            retained_moment_relative_scope='projected pencil before tail compression')
                     receipt = construction_receipt(
                         measurements, capacity=ledger,
                         capacity_entry_start=receipt_entry_start, ordered=ordered,

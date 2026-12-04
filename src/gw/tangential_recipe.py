@@ -1409,7 +1409,16 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
              f"live outside the ledger at bind (the driver's arrays); admissions see "
              f"{(budget - baseline) / 1e9:.2f} GB/rank")
     recipe = shared_real_pole_v1_r3b
-    tier = config.sigma.w_accuracy
+    requested_tier = config.sigma.w_accuracy
+    optical = requested_tier == 'optical'
+    tier = requested_tier
+    if optical:
+        if not census['trs_allowed'] or photon or charge4:
+            raise ValueError("The optical far-pole projection requires reciprocal scalar charge screening.")
+        # The slab benchmark resolves its near resonances with the full sample row.
+        tier = 'production' if config.sys_dim == 2 else 'compact'
+        if required_reads_ev is None:
+            raise ValueError("The optical recipe needs its requested window in the Sigma energy frame.")
     policy = recipe[tier]
     narrow = tier == 'compact_narrow'
     compact = tier in ('compact', 'compact_narrow')
@@ -1430,7 +1439,7 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
     umin = max(recipe['height_eta_factor'] * eta, census['gap_ev'])
     umax = max(recipe['imaginary_floor_max_ev'], top)
     reads_abs = np.asarray(support_reads_ev, dtype=np.float64).ravel()
-    if compact:
+    if compact or optical:
         required_abs = reads_abs if required_reads_ev is None else np.asarray(
             required_reads_ev, dtype=np.float64).ravel()
         if not required_abs.size or not np.isfinite(required_abs).all():
@@ -1445,7 +1454,7 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
         raise ValueError(f"GATE tangential_interval: got: u_min={umin} >= u_max={umax} eV; want: u_min < u_max; why: imaginary support interval is unresolved")
     support_receipt = None
     if support_session is not None:
-        key = (policy_hash, tier, eta, int(meta.nspinor), int(meta.n_rmu),
+        key = (policy_hash, requested_tier, eta, int(meta.nspinor), int(meta.n_rmu),
                census['logical_band_count'],
                '' if override is None else override['text'])
         support_receipt = _support_envelope(
@@ -1462,7 +1471,7 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
     prior_top = (max(float(np.max(np.abs(reads))), 2. * height) if tier == 'relaxed'
                  else _histogram_top(equilibrium, height, reads))
     physical_reach = 0.
-    if compact:
+    if compact or optical:
         occupations = np.asarray(wfns.occ if occupation_state is None else
                                  occupation_state.f_kn, dtype=np.float64)[:, :stop]
         if ((occupation_state is None) != (census['occupation_source'] == 'logical insulating step')
@@ -1540,7 +1549,7 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
     if narrow_height:
         height = math.sqrt(height * _midpoint_height(line, eta))
     coverage = {}
-    if compact:
+    if compact or optical:
         transfer_coverage = dict(empty_max_ev=electron_reach, occupied_max_ev=hole_reach,
                                  max_ev=physical_reach, line_top_ev=float(line[-1]),
                                  beyond_line_ev=max(0.0, physical_reach - float(line[-1])))
@@ -1682,6 +1691,18 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
             result['pole_budget'] = min(n, 2 * math.ceil(n * policy['conservative_pole_fraction'] / 2))
         if wide:
             result['line_height_slope'] = slope
+    if optical:
+        # Delta E = E-epsilon_m on the empty branch and epsilon_m-E on the
+        # occupied branch. Fractional occupations can extend the reach beyond
+        # the stated window even when that window is centered on the Fermi level.
+        window = config.sigma.w_qp_window_ev
+        transfer = max(physical_reach, abs(window[0]), abs(window[1]))
+        spec = dict(policy="total_fraction", fraction=0.5, transfer_ev=transfer,
+                    cutoff_ev=transfer + 2 * eta, projection="positive-balanced-v1",
+                    qp_window_ev=list(window), parent_accuracy=tier,
+                    parent_recipe_hash=result['recipe_hash'])
+        result.update(accuracy=requested_tier, tail_compression=spec,
+                      recipe_hash=table_hash(spec), recipe_version=result['recipe_version'] + '+optical-v1')
     if charge4:
         result['charge_operator'] = 'four-component-spin-traced-v1'
     if support_receipt is not None:
