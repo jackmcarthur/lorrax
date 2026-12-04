@@ -692,8 +692,8 @@ extern "C" __global__ void __launch_bounds__(LRX_THREADS, 1) lrx_kconv_outer_dec
 #pragma unroll
         for (int mb = 0; mb < MB; ++mb) acc[kk][mb][0] = acc[kk][mb][1] = acc[kk][mb][2] = acc[kk][mb][3] = 0.0;
     for (int blk = blockIdx.x; blk < n_work; blk += gridDim.x) {
-        const int tg = blk / n_combos, c = blk - tg * n_combos;
-        const int t_beg = (tg * bt) / t_groups, t_end = ((tg + 1) * bt) / t_groups;
+        const int tgrp = blk / n_combos, c = blk - tgrp * n_combos;
+        const int t_beg = (tgrp * bt) / t_groups, t_end = ((tgrp + 1) * bt) / t_groups;
         const int ph = c / items, it = c % items;
         const int b = it % nb, yb = it / nb;
         const int p0_ph = ph * (int)g.per, p1_ph = min((int)g.pairs, p0_ph + (int)g.per);
