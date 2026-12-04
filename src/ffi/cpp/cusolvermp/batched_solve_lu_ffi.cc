@@ -249,11 +249,39 @@ static void debug_lu_layout(const char* kind, int64_t n, int64_t nrhs, int64_t m
                  ws_f < 0 ? "n/a" : std::to_string(ws_f / 1e9).substr(0, 5).c_str(), ws_s / 1e9);
 }
 
+static inline size_t align256(size_t n) { return (n + 255) & ~size_t(255); }
+static inline size_t align64(size_t n) { return (n + 63) & ~size_t(63); }
+
+// Read per-call device info slots back to the host in one D2H + sync, after
+// reducing positive pivot errors across ranks with ncclMax: cusolverMpGetrf
+// writes d_info > 0 only on the rank owning the zero diagonal pivot, so a
+// rank-local check would fail one rank while peers enter the next collective.
+static ffi::Error read_infos_agreed(LorraxCusolverMpCtx* ctx, int* d_infos, int64_t n_slots,
+                                    std::vector<int>* out) {
+    out->assign(static_cast<size_t>(n_slots), 0);
+    if (n_slots <= 0) return ffi::Error::Success();
+    int* d_max = d_infos + n_slots;
+    if (ncclAllReduce(d_infos, d_max, static_cast<size_t>(n_slots), ncclInt, ncclMax,
+                      ctx->nccl_comm, ctx->stream) != ncclSuccess) {
+        return ffi::Error(ffi::ErrorCode::kInternal, "cuSOLVERMp LU: ncclAllReduce(infos) failed");
+    }
+    std::vector<int> both(static_cast<size_t>(2 * n_slots), 0);
+    LORRAX_GPU_CHECK(cudaMemcpyAsync(both.data(), d_infos,
+                                     static_cast<size_t>(2 * n_slots) * sizeof(int),
+                                     cudaMemcpyDeviceToHost, ctx->stream));
+    LORRAX_GPU_CHECK(cudaStreamSynchronize(ctx->stream));
+    for (int64_t i = 0; i < n_slots; ++i) {
+        (*out)[i] = both[i] != 0 ? both[i] : both[n_slots + i];
+    }
+    return ffi::Error::Success();
+}
+
 template <typename T>
 static ffi::Error BatchedSolveLuImpl(
     int64_t nq, int64_t n, int64_t nrhs,
     int64_t mb_a, int64_t nb_a, int64_t mb_b, int64_t nb_b,
     cudaStream_t xla_stream,
+    ffi::ScratchAllocator& scratch,
     LorraxCusolverMpCtx* ctx,
     const T* d_A_in, const T* d_B_in,
     T* d_A_factored_out, T* d_X_out)
@@ -268,14 +296,10 @@ static ffi::Error BatchedSolveLuImpl(
     const int64_t B_local_cols = (nrhs + Py - 1) / Py;
     const int64_t A_slice = lld_A * A_local_cols;
     const int64_t B_slice = lld_A * B_local_cols;
-    // Per-slice local ipiv length.  The cuSOLVERMp Getrf/Getrs contract is
-    // LOCr(M_A) + MB_A, not LOCc(N).  This one-block-per-process-row
-    // descriptor has LOCr(M_A) == lld_A.
+    // Per-slice local ipiv length: cuSOLVERMp Getrf/Getrs requires LOCr(M_A) + MB_A.
     const int64_t ipiv_slice = lld_A + mb_a;
 
-    // Copy A into A_factored_out (unless aliased); copy B into X_out
-    // (unless aliased).  getrf and getrs are in-place on their output
-    // buffers.
+    // Copy A into A_factored_out (unless aliased); copy B into X_out (unless aliased).
     if (d_A_factored_out != static_cast<const T*>(d_A_in)) {
         LORRAX_GPU_CHECK(cudaMemcpyAsync(
             d_A_factored_out, d_A_in,
@@ -289,101 +313,80 @@ static ffi::Error BatchedSolveLuImpl(
             cudaMemcpyDeviceToDevice, ctx->stream));
     }
 
-    // The pivots and one info slot per call (getrf and every getrs chunk of every slice, so
-    // none is read before the last call) in one per-call allocation.  Plain cudaMalloc: the
-    // pool-based async path correlated with non-deterministic wrong answers on 2D grids.
-    const int64_t blk = B_local_cols / std::max<int64_t>(1, nb_b);   // most chunks per slice
-    const int64_t n_slots = nq * (1 + blk);
-    const size_t ipiv_bytes = static_cast<size_t>(nq) * ipiv_slice * sizeof(int64_t);
-    const size_t scratch_bytes = ipiv_bytes + size_t(n_slots) * sizeof(int);
-    int64_t* d_ipiv = nullptr;
-    LORRAX_GPU_CHECK(cudaMalloc(reinterpret_cast<void**>(&d_ipiv), scratch_bytes));
-    int* d_infos = reinterpret_cast<int*>(reinterpret_cast<char*>(d_ipiv) + ipiv_bytes);
-    auto cleanup = [&]() { cudaFree(d_ipiv); };
-    if (cudaMemsetAsync(d_ipiv, 0, scratch_bytes, ctx->stream) != cudaSuccess) {
-        cleanup();
-        return ffi::Error(ffi::ErrorCode::kInternal, "cuSOLVERMp LU: cudaMemsetAsync(pivots)");
-    }
-
-    // The descriptors and the vendor's workspace sizes, once per shape (lu_plan, getrs_chunk):
-    // no bufferSize query, and so no cuBLASMp grid or communicator, once a width is sized.  The
-    // cap is the smallest rank's, so every rank solves in the same chunks (one 8-byte allreduce
-    // and host read before getrf; another agrees the allocations below).
+    // Descriptors and vendor workspace sizes, cached once per shape (lu_plan, getrs_chunk).
+    // BufferSize reads no pivot values but rejects null pointers: ctx->d_info is the token.
+    int64_t* piv_tok = reinterpret_cast<int64_t*>(ctx->d_info);
     LuPlan* plan = nullptr;
+    const int64_t blk = B_local_cols / std::max<int64_t>(1, nb_b);
     uint64_t cap = getrs_cap(n, nrhs);
     int64_t kc = 1;
     const GetrsChunk* chunk = nullptr;
-    ffi::Error planned = lu_plan<T>(ctx, n, nrhs, mb_a, nb_a, mb_b, nb_b, true, true,
-                                    d_A_factored_out, d_ipiv, &plan);
-    if (planned.success()) planned = agree(ctx, plan->d_agree, &cap, 1, ncclMin);
-    if (planned.success())
-        planned = getrs_chunk<T>(ctx, *plan, n, nrhs, mb_b, nb_b, d_A_factored_out, d_ipiv,
-                                 d_X_out, cap, &kc, &chunk);
-    if (!planned.success()) { cleanup(); return planned; }
+    FFI_RETURN_IF_ERROR(lu_plan<T>(ctx, n, nrhs, mb_a, nb_a, mb_b, nb_b, true, true,
+                                   d_A_factored_out, piv_tok, &plan));
+    // Only multi-block RHS layouts can chunk; skip the collective cap agreement for blk == 1.
+    if (blk > 1) {
+        FFI_RETURN_IF_ERROR(agree(ctx, plan->d_agree, &cap, 1, ncclMin));
+    }
+    FFI_RETURN_IF_ERROR(getrs_chunk<T>(ctx, *plan, n, nrhs, mb_b, nb_b, d_A_factored_out,
+                                       piv_tok, d_X_out, cap, &kc, &chunk));
     cusolverMpMatrixDescriptor_t descA = plan->descA, descB = chunk->descB;
-    // The NVIDIA mp_getrf_getrs sample allocates SEPARATE workspaces for Getrf and Getrs --
-    // sharing one workspace buffer gave non-deterministic wrong answers on 2D grids. Both are
-    // allocated per call via cudaMallocAsync so the CUDA pool can recycle them.
     const size_t d_ws_f = plan->d_ws_f, h_ws_f = plan->h_ws_f;
     const size_t d_ws_s = chunk->d_ws, h_ws_s = chunk->h_ws;
-    cusolverStatus_t mp_st = CUSOLVER_STATUS_SUCCESS;
-    const int64_t chunk_cols = kc * nb_b;                         // local columns per chunk
+    const int64_t chunk_cols = kc * nb_b;
     const int64_t n_chunks = blk / kc;
-    debug_lu_layout("solve_lu", n, nrhs, mb_a, nb_a, mb_b, nb_b, n_chunks, chunk_cols, double(d_ws_f), double(d_ws_s));
+    debug_lu_layout("solve_lu", n, nrhs, mb_a, nb_a, mb_b, nb_b, n_chunks, chunk_cols,
+                    double(d_ws_f), double(d_ws_s));
+
+    // All device temporaries (pivots, per-call info slots, and SEPARATE getrf/getrs
+    // workspaces — sharing one workspace buffer gave wrong answers on 2D grids) come
+    // from XLA's ScratchAllocator inside the GPU pool (zero blocking cudaMalloc/cudaFree).
+    const int64_t n_slots = nq * (1 + n_chunks);
+    const size_t ipiv_bytes = nq > 0 ? static_cast<size_t>(nq) * ipiv_slice * sizeof(int64_t) : 0;
+    const size_t info_bytes = n_slots > 0 ? static_cast<size_t>(2 * n_slots) * sizeof(int) : 0;
+    const size_t ipiv_aligned = align256(ipiv_bytes);
+    const size_t info_aligned = align256(info_bytes);
+    const size_t wsf_aligned = align256(d_ws_f);
+    const size_t total_dev = ipiv_aligned + info_aligned + wsf_aligned + d_ws_s;
+
+    int64_t* d_ipiv = nullptr;
+    int* d_infos = nullptr;
     void* d_ws_f_buf = nullptr;
     void* d_ws_s_buf = nullptr;
-    void* h_ws_f_buf = nullptr;
-    void* h_ws_s_buf = nullptr;
-    auto cleanup_ws = [&]() {
-        if (d_ws_f_buf) cudaFreeAsync(d_ws_f_buf, ctx->stream);
-        if (d_ws_s_buf) cudaFreeAsync(d_ws_s_buf, ctx->stream);
-        if (h_ws_f_buf) std::free(h_ws_f_buf);
-        if (h_ws_s_buf) std::free(h_ws_s_buf);
-        d_ws_f_buf = d_ws_s_buf = h_ws_f_buf = h_ws_s_buf = nullptr;
-    };
-    // A failed workspace allocation releases what this call already holds (the
-    // getrf workspace, d_ipiv, the descriptors).  It used to return through
-    // LORRAX_GPU_CHECK with all of them live: on A100-80GB P4 the n=30720 c128
-    // getrs workspace failed, and the leaked getrf workspace then failed every
-    // later solve, potrf and eigh in the process (dlascale pmA / pmB).  The outcome
-    // is agreed before the first collective call, so a rank that cannot allocate
-    // fails the solve on every rank instead of leaving the others in getrf.
-    std::string refused;
-    auto ws_alloc = [&](void** buf, size_t bytes, const char* what) {
-        if (bytes == 0 || !refused.empty()) return;
-        cudaError_t st = cudaMallocAsync(buf, bytes, ctx->stream);
-        if (st == cudaSuccess) return;
-        *buf = nullptr;
-        cudaGetLastError();                      // clear the sticky-free OOM status
-        std::ostringstream os;
-        os << "cudaMallocAsync(" << what << ", " << bytes << " bytes) failed: "
-           << cudaGetErrorName(st);
-        refused = os.str();
-    };
-    ws_alloc(&d_ws_f_buf, d_ws_f, "getrf workspace");
-    ws_alloc(&d_ws_s_buf, d_ws_s, "getrs workspace");
-    if (refused.empty() && h_ws_f > 0 && !(h_ws_f_buf = std::malloc(h_ws_f)))
-        refused = "malloc(h_ws_getrf) failed";
-    if (refused.empty() && h_ws_s > 0 && !(h_ws_s_buf = std::malloc(h_ws_s)))
-        refused = "malloc(h_ws_getrs) failed";
-    uint64_t allocated = refused.empty() ? 1 : 0;
-    ffi::Error agreed = agree(ctx, plan->d_agree, &allocated, 1, ncclMin);
-    if (!agreed.success() || !allocated) {
-        cleanup_ws(); cleanup();
-        if (!agreed.success()) return agreed;
-        std::ostringstream os;
-        os << "cuSOLVERMp LU: " << (refused.empty() ? "another rank's workspace allocation failed"
-                                                     : refused)
-           << " (n=" << n << ", nrhs=" << nrhs << ", blocks " << mb_a << "x" << nb_a
-           << ", getrs chunk " << chunk_cols << " local columns, rank " << ctx->rank << ")";
-        return ffi::Error(ffi::ErrorCode::kResourceExhausted, os.str());
+    if (total_dev > 0) {
+        auto ws_opt = scratch.Allocate(total_dev);
+        if (!ws_opt.has_value()) {
+            std::ostringstream os;
+            os << "cuSOLVERMp LU: XLA scratch allocator failed to provide " << total_dev
+               << " bytes (n=" << n << ", nrhs=" << nrhs << ", blocks " << mb_a << "x" << nb_a
+               << ", getrs chunk " << chunk_cols << " local columns, rank " << ctx->rank << ")";
+            return ffi::Error(ffi::ErrorCode::kResourceExhausted, os.str());
+        }
+        char* base = static_cast<char*>(*ws_opt);
+        if (ipiv_bytes > 0) d_ipiv = reinterpret_cast<int64_t*>(base);
+        if (info_bytes > 0) d_infos = reinterpret_cast<int*>(base + ipiv_aligned);
+        if (d_ws_f > 0) d_ws_f_buf = base + ipiv_aligned + info_aligned;
+        if (d_ws_s > 0) d_ws_s_buf = base + ipiv_aligned + info_aligned + wsf_aligned;
+        if (ipiv_aligned + info_bytes > 0) {
+            LORRAX_GPU_CHECK(cudaMemsetAsync(base, 0, ipiv_aligned + info_bytes, ctx->stream));
+        }
     }
 
+    // Separate non-overlapping host workspaces from the persistent context buffer (no per-call malloc).
+    const size_t hwsf_aligned = align64(h_ws_f);
+    try {
+        ensure_workspace(ctx, 0, hwsf_aligned + h_ws_s);
+    } catch (const std::exception& ex) {
+        return ffi::Error(ffi::ErrorCode::kResourceExhausted, ex.what());
+    }
+    void* h_ws_f_buf = h_ws_f > 0 ? ctx->h_workspace : nullptr;
+    void* h_ws_s_buf = h_ws_s > 0 ? (static_cast<char*>(ctx->h_workspace) + hwsf_aligned) : nullptr;
+
+    cusolverStatus_t mp_st = CUSOLVER_STATUS_SUCCESS;
     for (int64_t q = 0; q < nq; ++q) {
         T* A_slice_ptr = d_A_factored_out + q * A_slice;
         T* X_slice_ptr = d_X_out + q * B_slice;
         int64_t* ipiv_slice_ptr = d_ipiv + q * ipiv_slice;
-        int* info_q = d_infos + q * (1 + blk);           // getrf's, then one per chunk
+        int* info_q = d_infos + q * (1 + n_chunks);      // getrf's, then one per chunk
 
         mp_st = mp::Getrf<T>(
             ctx->handle, n, n,
@@ -393,7 +396,6 @@ static ffi::Error BatchedSolveLuImpl(
             h_ws_f_buf, h_ws_f,
             info_q);
         if (mp_st != CUSOLVER_STATUS_SUCCESS) {
-            cleanup_ws(); cleanup();
             std::ostringstream os;
             os << "cusolverMpGetrf (q=" << q << ") failed: status=" << (int)mp_st;
             return ffi::Error(ffi::ErrorCode::kInternal, os.str());
@@ -408,7 +410,6 @@ static ffi::Error BatchedSolveLuImpl(
                 h_ws_s_buf, h_ws_s,
                 info_q + 1 + c);
             if (mp_st != CUSOLVER_STATUS_SUCCESS) {
-                cleanup_ws(); cleanup();
                 std::ostringstream os;
                 os << "cusolverMpGetrs (q=" << q << ", chunk " << c << ") failed: status="
                    << (int)mp_st;
@@ -418,22 +419,18 @@ static ffi::Error BatchedSolveLuImpl(
     }
 
     // One status read per solve, after the last call: no host sync between the calls.
-    cleanup_ws();
-    std::vector<int> infos(n_slots, 0);
-    cudaError_t rd = cudaMemcpyAsync(infos.data(), d_infos, n_slots * sizeof(int),
-                                     cudaMemcpyDeviceToHost, ctx->stream);
-    if (rd == cudaSuccess) rd = cudaStreamSynchronize(ctx->stream);
-    cleanup();
-    if (rd != cudaSuccess)
-        return ffi::Error(ffi::ErrorCode::kInternal,
-                          std::string("cuSOLVERMp LU: info read failed: ") + cudaGetErrorName(rd));
-    for (int64_t q = 0; q < nq; ++q)
-        for (int64_t c = 0; c <= n_chunks; ++c)
-            if (int info = infos[q * (1 + blk) + c]; info != 0)
-                return c == 0 ? info_error(ctx, "cusolverMpGetrf",
-                                           "U has an exactly zero diagonal entry", info, n, mb_a, q)
-                              : info_error(ctx, "cusolverMpGetrs", "the solve failed", info,
-                                           n, mb_a, q);
+    if (n_slots > 0) {
+        std::vector<int> infos;
+        FFI_RETURN_IF_ERROR(read_infos_agreed(ctx, d_infos, n_slots, &infos));
+        for (int64_t q = 0; q < nq; ++q)
+            for (int64_t c = 0; c <= n_chunks; ++c)
+                if (int info = infos[q * (1 + n_chunks) + c]; info != 0)
+                    return c == 0
+                        ? info_error(ctx, "cusolverMpGetrf",
+                                     "U has an exactly zero diagonal entry", info, n, mb_a, q)
+                        : info_error(ctx, "cusolverMpGetrs", "the solve failed", info,
+                                     n, mb_a, q);
+    }
 
     FFI_RETURN_IF_ERROR(cross_stream_wait_pooled(
         xla_stream, ctx->stream, ctx->ev_ctx_out));
@@ -449,7 +446,7 @@ static ffi::Error BatchedSolveLuImpl(
 template <typename T>
 static ffi::Error BatchedGetrfImpl(
     int64_t nq, int64_t n, int64_t mb, int64_t nb, int64_t ipiv_len,
-    cudaStream_t xla_stream, LorraxCusolverMpCtx* ctx,
+    cudaStream_t xla_stream, ffi::ScratchAllocator& scratch, LorraxCusolverMpCtx* ctx,
     const T* d_A_in, T* d_LU_out, int64_t* d_ipiv_out)
 {
     FFI_RETURN_IF_ERROR(cross_stream_wait_pooled(
@@ -482,32 +479,51 @@ static ffi::Error BatchedGetrfImpl(
         return e;
     cusolverMpMatrixDescriptor_t descA = plan->descA;
     const size_t d_ws = plan->d_ws_f, h_ws = plan->h_ws_f;
-    cusolverStatus_t mp_st = CUSOLVER_STATUS_SUCCESS;
     try {
-        ensure_workspace(ctx, d_ws, h_ws);
+        ensure_workspace(ctx, 0, h_ws);
     } catch (const std::exception& ex) {
         return ffi::Error(ffi::ErrorCode::kResourceExhausted, ex.what());
+    }
+    const size_t work_aligned = align256(d_ws);
+    const size_t info_bytes = nq > 0 ? static_cast<size_t>(2 * nq) * sizeof(int) : 0;
+    void* d_work = nullptr;
+    int* d_infos = nullptr;
+    if (work_aligned + info_bytes > 0) {
+        auto ws_opt = scratch.Allocate(work_aligned + info_bytes);
+        if (!ws_opt.has_value()) {
+            std::ostringstream os;
+            os << "cuSOLVERMp getrf: XLA scratch allocator failed to provide "
+               << (work_aligned + info_bytes) << " bytes (n=" << n << ")";
+            return ffi::Error(ffi::ErrorCode::kResourceExhausted, os.str());
+        }
+        char* base = static_cast<char*>(*ws_opt);
+        if (d_ws > 0) d_work = base;
+        if (info_bytes > 0) {
+            d_infos = reinterpret_cast<int*>(base + work_aligned);
+            LORRAX_GPU_CHECK(cudaMemsetAsync(d_infos, 0, info_bytes, ctx->stream));
+        }
     }
     for (int64_t q = 0; q < nq; ++q) {
         T* LU_q = d_LU_out + q * A_slice;
         int64_t* piv_q = d_ipiv_out + q * ipiv_len;
-        if (auto err = reset_info(ctx); !err.success()) {
-            return err;
-        }
-        mp_st = mp::Getrf<T>(
+        cusolverStatus_t mp_st = mp::Getrf<T>(
             ctx->handle, n, n, LU_q, 1, 1, descA, piv_q,
-            ctx->d_workspace, ctx->d_workspace_bytes,
-            ctx->h_workspace, ctx->h_workspace_bytes, ctx->d_info);
+            d_work, d_ws,
+            ctx->h_workspace, ctx->h_workspace_bytes, d_infos + q);
         if (mp_st != CUSOLVER_STATUS_SUCCESS) {
             std::ostringstream os;
             os << "cusolverMpGetrf (q=" << q << ") failed: status="
                << (int)mp_st;
             return ffi::Error(ffi::ErrorCode::kInternal, os.str());
         }
-        if (auto err = read_info(ctx, "cusolverMpGetrf", "U has an exactly zero diagonal entry",
-                                 n, mb, q); !err.success()) {
-            return err;
-        }
+    }
+    if (nq > 0) {
+        std::vector<int> infos;
+        FFI_RETURN_IF_ERROR(read_infos_agreed(ctx, d_infos, nq, &infos));
+        for (int64_t q = 0; q < nq; ++q)
+            if (infos[q] != 0)
+                return info_error(ctx, "cusolverMpGetrf",
+                                  "U has an exactly zero diagonal entry", infos[q], n, mb, q);
     }
     FFI_RETURN_IF_ERROR(cross_stream_wait_pooled(
         xla_stream, ctx->stream, ctx->ev_ctx_out));
@@ -518,7 +534,8 @@ template <typename T>
 static ffi::Error BatchedGetrsImpl(
     int64_t nq, int64_t n, int64_t nrhs,
     int64_t mb_a, int64_t nb_a, int64_t mb_b, int64_t nb_b,
-    int64_t ipiv_len, cudaStream_t xla_stream, LorraxCusolverMpCtx* ctx,
+    int64_t ipiv_len, cudaStream_t xla_stream, ffi::ScratchAllocator& scratch,
+    LorraxCusolverMpCtx* ctx,
     const T* d_LU, const int64_t* d_ipiv, const T* d_B_in, T* d_X_out)
 {
     FFI_RETURN_IF_ERROR(cross_stream_wait_pooled(
@@ -543,8 +560,6 @@ static ffi::Error BatchedGetrsImpl(
             cudaMemcpyDeviceToDevice, ctx->stream));
     }
     int64_t* piv0 = const_cast<int64_t*>(d_ipiv);
-    // The descriptors and the vendor's workspace size, once per shape (lu_plan).
-    // Always at the default cap: this workspace is the context's persistent buffer.
     LuPlan* plan = nullptr;
     int64_t kc = 1;
     const GetrsChunk* chunk = nullptr;
@@ -556,45 +571,62 @@ static ffi::Error BatchedGetrsImpl(
         return e;
     cusolverMpMatrixDescriptor_t descA = plan->descA, descB = chunk->descB;
     const size_t d_ws = chunk->d_ws, h_ws = chunk->h_ws;
-    cusolverStatus_t mp_st = CUSOLVER_STATUS_SUCCESS;
     const int64_t chunk_cols = kc * nb_b;
     const int64_t n_chunks = (B_local_cols / nb_b) / kc;
     debug_lu_layout("getrs", n, nrhs, mb_a, nb_a, mb_b, nb_b, n_chunks, chunk_cols, -1.0, double(d_ws));
-    // This workspace may be the same persistent allocation getrf used.
-    // Reuse is safe across the SPLIT handlers because getrf records
-    // ev_ctx_out and makes the XLA stream wait before returning its LU/ipiv;
-    // this getrs cannot begin until those inputs are ready, then its opening
-    // xla->ctx event orders the context stream after that completion.  The
-    // fused handler cannot establish that FFI boundary and therefore keeps
-    // two simultaneous workspaces (see its measured 2-D-grid warning above).
     try {
-        ensure_workspace(ctx, d_ws, h_ws);
+        ensure_workspace(ctx, 0, h_ws);
     } catch (const std::exception& ex) {
         return ffi::Error(ffi::ErrorCode::kResourceExhausted, ex.what());
+    }
+    // One d_info slot per (q, chunk) so a later chunk cannot clobber an earlier error,
+    // and one D2H check after the whole batch instead of syncing inside the q loop.
+    const int64_t n_slots = nq * n_chunks;
+    const size_t work_aligned = align256(d_ws);
+    const size_t info_bytes = n_slots > 0 ? static_cast<size_t>(2 * n_slots) * sizeof(int) : 0;
+    void* d_work = nullptr;
+    int* d_infos = nullptr;
+    if (work_aligned + info_bytes > 0) {
+        auto ws_opt = scratch.Allocate(work_aligned + info_bytes);
+        if (!ws_opt.has_value()) {
+            std::ostringstream os;
+            os << "cuSOLVERMp getrs: XLA scratch allocator failed to provide "
+               << (work_aligned + info_bytes) << " bytes (n=" << n << ", nrhs=" << nrhs << ")";
+            return ffi::Error(ffi::ErrorCode::kResourceExhausted, os.str());
+        }
+        char* base = static_cast<char*>(*ws_opt);
+        if (d_ws > 0) d_work = base;
+        if (info_bytes > 0) {
+            d_infos = reinterpret_cast<int*>(base + work_aligned);
+            LORRAX_GPU_CHECK(cudaMemsetAsync(d_infos, 0, info_bytes, ctx->stream));
+        }
     }
     for (int64_t q = 0; q < nq; ++q) {
         T* LU_q = const_cast<T*>(d_LU) + q * A_slice;
         T* X_q = d_X_out + q * B_slice;
         int64_t* piv_q = const_cast<int64_t*>(d_ipiv) + q * ipiv_len;
-        if (auto err = reset_info(ctx); !err.success()) {
-            return err;
-        }
-        for (int64_t c = 0; c < n_chunks && mp_st == CUSOLVER_STATUS_SUCCESS; ++c)
-            mp_st = mp::Getrs<T>(
+        int* info_q = d_infos + q * n_chunks;
+        for (int64_t c = 0; c < n_chunks; ++c) {
+            cusolverStatus_t mp_st = mp::Getrs<T>(
                 ctx->handle, CUBLAS_OP_N, n, chunk_cols * Py, LU_q, 1, 1, descA, piv_q,
                 X_q + c * chunk_cols * lld_A, 1, 1, descB,
-                ctx->d_workspace, ctx->d_workspace_bytes,
-                ctx->h_workspace, ctx->h_workspace_bytes, ctx->d_info);
-        if (mp_st != CUSOLVER_STATUS_SUCCESS) {
-            std::ostringstream os;
-            os << "cusolverMpGetrs (q=" << q << ") failed: status="
-               << (int)mp_st;
-            return ffi::Error(ffi::ErrorCode::kInternal, os.str());
+                d_work, d_ws,
+                ctx->h_workspace, ctx->h_workspace_bytes, info_q + c);
+            if (mp_st != CUSOLVER_STATUS_SUCCESS) {
+                std::ostringstream os;
+                os << "cusolverMpGetrs (q=" << q << ", chunk " << c << ") failed: status="
+                   << (int)mp_st;
+                return ffi::Error(ffi::ErrorCode::kInternal, os.str());
+            }
         }
-        if (auto err = read_info(ctx, "cusolverMpGetrs", "the solve failed", n, mb_a, q);
-                !err.success()) {
-            return err;
-        }
+    }
+    if (n_slots > 0) {
+        std::vector<int> infos;
+        FFI_RETURN_IF_ERROR(read_infos_agreed(ctx, d_infos, n_slots, &infos));
+        for (int64_t q = 0; q < nq; ++q)
+            for (int64_t c = 0; c < n_chunks; ++c)
+                if (int info = infos[q * n_chunks + c]; info != 0)
+                    return info_error(ctx, "cusolverMpGetrs", "the solve failed", info, n, mb_a, q);
     }
     FFI_RETURN_IF_ERROR(cross_stream_wait_pooled(
         xla_stream, ctx->stream, ctx->ev_ctx_out));
@@ -602,7 +634,7 @@ static ffi::Error BatchedGetrsImpl(
 }
 
 static ffi::Error BatchedGetrfDispatch(
-    cudaStream_t stream, ffi::AnyBuffer A,
+    cudaStream_t stream, ffi::ScratchAllocator scratch, ffi::AnyBuffer A,
     ffi::Result<ffi::AnyBuffer> LU_out,
     ffi::Result<ffi::AnyBuffer> ipiv_out,
     int64_t nq, int64_t n, int64_t mb, int64_t nb, int64_t ipiv_len,
@@ -629,14 +661,14 @@ static ffi::Error BatchedGetrfDispatch(
     switch (dtype) {
         case ffi::DataType::F64:
             return BatchedGetrfImpl<double>(
-                nq, n, mb, nb, ipiv_len, stream, ctx,
+                nq, n, mb, nb, ipiv_len, stream, scratch, ctx,
                 static_cast<const double*>(A.untyped_data()),
                 static_cast<double*>(LU_out->untyped_data()),
                 static_cast<int64_t*>(ipiv_out->untyped_data()));
         case ffi::DataType::C128: {
             using C128 = std::complex<double>;
             return BatchedGetrfImpl<C128>(
-                nq, n, mb, nb, ipiv_len, stream, ctx,
+                nq, n, mb, nb, ipiv_len, stream, scratch, ctx,
                 static_cast<const C128*>(A.untyped_data()),
                 static_cast<C128*>(LU_out->untyped_data()),
                 static_cast<int64_t*>(ipiv_out->untyped_data()));
@@ -648,7 +680,7 @@ static ffi::Error BatchedGetrfDispatch(
 }
 
 static ffi::Error BatchedGetrsDispatch(
-    cudaStream_t stream, ffi::AnyBuffer LU, ffi::AnyBuffer ipiv,
+    cudaStream_t stream, ffi::ScratchAllocator scratch, ffi::AnyBuffer LU, ffi::AnyBuffer ipiv,
     ffi::AnyBuffer B, ffi::Result<ffi::AnyBuffer> X_out,
     int64_t nq, int64_t n, int64_t nrhs,
     int64_t mb_a, int64_t nb_a, int64_t mb_b, int64_t nb_b,
@@ -676,7 +708,7 @@ static ffi::Error BatchedGetrsDispatch(
         case ffi::DataType::F64:
             return BatchedGetrsImpl<double>(
                 nq, n, nrhs, mb_a, nb_a, mb_b, nb_b, ipiv_len,
-                stream, ctx,
+                stream, scratch, ctx,
                 static_cast<const double*>(LU.untyped_data()),
                 static_cast<const int64_t*>(ipiv.untyped_data()),
                 static_cast<const double*>(B.untyped_data()),
@@ -685,7 +717,7 @@ static ffi::Error BatchedGetrsDispatch(
             using C128 = std::complex<double>;
             return BatchedGetrsImpl<C128>(
                 nq, n, nrhs, mb_a, nb_a, mb_b, nb_b, ipiv_len,
-                stream, ctx,
+                stream, scratch, ctx,
                 static_cast<const C128*>(LU.untyped_data()),
                 static_cast<const int64_t*>(ipiv.untyped_data()),
                 static_cast<const C128*>(B.untyped_data()),
@@ -699,6 +731,7 @@ static ffi::Error BatchedGetrsDispatch(
 
 static ffi::Error BatchedSolveLu(
     cudaStream_t stream,
+    ffi::ScratchAllocator& scratch,
     ffi::AnyBuffer A,
     ffi::AnyBuffer B,
     ffi::Result<ffi::AnyBuffer> X_out,
@@ -721,7 +754,7 @@ static ffi::Error BatchedSolveLu(
     switch (dtype) {
         case ffi::DataType::F64:
             return BatchedSolveLuImpl<double>(
-                nq, n, nrhs, mb_a, nb_a, mb_b, nb_b, stream, ctx,
+                nq, n, nrhs, mb_a, nb_a, mb_b, nb_b, stream, scratch, ctx,
                 static_cast<const double*>(A.untyped_data()),
                 static_cast<const double*>(B.untyped_data()),
                 static_cast<double*>(lu),
@@ -729,7 +762,7 @@ static ffi::Error BatchedSolveLu(
         case ffi::DataType::C128:
             using C128 = std::complex<double>;
             return BatchedSolveLuImpl<C128>(
-                nq, n, nrhs, mb_a, nb_a, mb_b, nb_b, stream, ctx,
+                nq, n, nrhs, mb_a, nb_a, mb_b, nb_b, stream, scratch, ctx,
                 static_cast<const C128*>(A.untyped_data()),
                 static_cast<const C128*>(B.untyped_data()),
                 static_cast<C128*>(lu),
@@ -744,23 +777,23 @@ static ffi::Error BatchedSolveLu(
 }
 
 static ffi::Error BatchedSolveLuFactorsDispatch(
-    cudaStream_t stream, ffi::AnyBuffer A, ffi::AnyBuffer B,
+    cudaStream_t stream, ffi::ScratchAllocator scratch, ffi::AnyBuffer A, ffi::AnyBuffer B,
     ffi::Result<ffi::AnyBuffer> X_out, ffi::Result<ffi::AnyBuffer> LU_out,
     int64_t nq, int64_t n, int64_t nrhs,
     int64_t mb_a, int64_t nb_a, int64_t mb_b, int64_t nb_b, int64_t ctx_key)
 {
-    return BatchedSolveLu(stream, A, B, X_out, LU_out->untyped_data(), LU_out->element_type(),
-                          nq, n, nrhs, mb_a, nb_a, mb_b, nb_b, ctx_key);
+    return BatchedSolveLu(stream, scratch, A, B, X_out, LU_out->untyped_data(),
+                          LU_out->element_type(), nq, n, nrhs, mb_a, nb_a, mb_b, nb_b, ctx_key);
 }
 
 // The factors land in A, which this target does not declare as an output.
 static ffi::Error BatchedSolveLuDispatch(
-    cudaStream_t stream, ffi::AnyBuffer A, ffi::AnyBuffer B,
+    cudaStream_t stream, ffi::ScratchAllocator scratch, ffi::AnyBuffer A, ffi::AnyBuffer B,
     ffi::Result<ffi::AnyBuffer> X_out,
     int64_t nq, int64_t n, int64_t nrhs,
     int64_t mb_a, int64_t nb_a, int64_t mb_b, int64_t nb_b, int64_t ctx_key)
 {
-    return BatchedSolveLu(stream, A, B, X_out, A.untyped_data(), A.element_type(),
+    return BatchedSolveLu(stream, scratch, A, B, X_out, A.untyped_data(), A.element_type(),
                           nq, n, nrhs, mb_a, nb_a, mb_b, nb_b, ctx_key);
 }
 
@@ -825,6 +858,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
     lorrax_ffi::cusolvermp_batched_solve_lu::BatchedSolveLuFactorsDispatch,
     xla::ffi::Ffi::Bind()
         .Ctx<xla::ffi::PlatformStream<cudaStream_t>>()
+        .Ctx<xla::ffi::ScratchAllocator>()
         .Arg<xla::ffi::AnyBuffer>()      // A
         .Arg<xla::ffi::AnyBuffer>()      // B
         .Ret<xla::ffi::AnyBuffer>()      // X (aliased to B)
@@ -844,6 +878,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
     lorrax_ffi::cusolvermp_batched_solve_lu::BatchedSolveLuDispatch,
     xla::ffi::Ffi::Bind()
         .Ctx<xla::ffi::PlatformStream<cudaStream_t>>()
+        .Ctx<xla::ffi::ScratchAllocator>()
         .Arg<xla::ffi::AnyBuffer>()      // A (the factors overwrite it)
         .Arg<xla::ffi::AnyBuffer>()      // B
         .Ret<xla::ffi::AnyBuffer>()      // X (aliased to B)
@@ -861,6 +896,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
     lorrax_ffi::cusolvermp_batched_solve_lu::BatchedGetrfDispatch,
     xla::ffi::Ffi::Bind()
         .Ctx<xla::ffi::PlatformStream<cudaStream_t>>()
+        .Ctx<xla::ffi::ScratchAllocator>()
         .Arg<xla::ffi::AnyBuffer>()
         .Ret<xla::ffi::AnyBuffer>()
         .Ret<xla::ffi::AnyBuffer>()
@@ -876,6 +912,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
     lorrax_ffi::cusolvermp_batched_solve_lu::BatchedGetrsDispatch,
     xla::ffi::Ffi::Bind()
         .Ctx<xla::ffi::PlatformStream<cudaStream_t>>()
+        .Ctx<xla::ffi::ScratchAllocator>()
         .Arg<xla::ffi::AnyBuffer>()
         .Arg<xla::ffi::AnyBuffer>()
         .Arg<xla::ffi::AnyBuffer>()

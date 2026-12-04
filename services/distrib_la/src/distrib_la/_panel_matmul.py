@@ -135,16 +135,25 @@ def _panel_contraction(mesh, active=True):
     """``(left, right, bounds, c)``: ``c + left[:, :, lo:hi] @ right[:, lo:hi]`` per row
     (``c=None``: a fresh product), the local active-range GEMM of this mesh's platform,
     accumulating in place (beta = 1, ``c`` aliased to the result).  ``bounds=None``
-    (``active=False``): every column into a given ``c``, through the prepared target,
-    whose interval is an attribute, so no bounds are read and the stream does not wait.
+    (``active=False``): every column into a given ``c``, through the prepared cuBLAS/rocBLAS
+    target, whose interval is a compile-time attribute (full vendor GEMM throughput, in-place
+    beta = 1, no host bounds read and no stream sync).
     The bounds are valid by construction (``_interleaved_kernel``), so no guard runs."""
     one = np.complex128(1.0)
     platform = mesh_platform(mesh)
-    if active_local_route(platform) == "native":
-        from ._active_local_cuda import (_native, _native_out, _prepared_native,
-                                         require_active_local_cuda,
+    route = active_local_route(platform)
+    if not active and route in ("native", "device"):
+        from ._active_local_cuda import (_prepared_native,
                                          require_prepared_active_local_cuda)
-        (require_active_local_cuda if active else require_prepared_active_local_cuda)(platform)
+        require_prepared_active_local_cuda(platform)
+
+        def contract(left, right, bounds, c):
+            every = np.array([0, left.shape[2]], np.int64)
+            return _prepared_native(left, right, c, active_bounds=every, alpha=one, beta=one)
+    elif route == "native":
+        from ._active_local_cuda import (_native, _native_out, _prepared_native,
+                                         require_active_local_cuda)
+        require_active_local_cuda(platform)
 
         def contract(left, right, bounds, c):
             if bounds is None:
@@ -153,17 +162,12 @@ def _panel_contraction(mesh, active=True):
             if c is None:
                 return _native_out(left, right, bounds, alpha=one)
             return _native(left, right, bounds, c, alpha=one, beta=one)
-    elif active_local_route(platform) == "device":
+    elif route == "device":
         from ._active_local_device import device_call, require_active_local_device
         require_active_local_device(platform)
 
         def contract(left, right, bounds, c):
             if bounds is None:
-                # Every column into ``c``, accumulated IN PLACE (``c`` aliased to the result,
-                # beta = 1), as the native route's prepared target does.  Not ``c + left @
-                # right``: inside the panel scan XLA keeps that add beside the running sum,
-                # one more output tile per rank (A100 Fe V2 P=4: spole moments 1.07 vs 1.05
-                # GB on the native/library route).  Full-interval bounds, a host constant.
                 every = np.broadcast_to(np.array([0, left.shape[2]], np.int32),
                                         (left.shape[0], 2))
                 return device_call(left, right, jnp.asarray(every), None, c, alpha=one, beta=one)

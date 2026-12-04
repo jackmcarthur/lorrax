@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <sstream>
+#include <vector>
 
 #include <cuda_runtime.h>
 #include <cusolverMp.h>
@@ -131,16 +132,24 @@ static ffi::Error BatchedPotrsImpl(
     } catch (const std::exception& ex) {
         return ffi::Error(ffi::ErrorCode::kResourceExhausted, ex.what());
     }
+    const size_t work_aligned = (d_ws + 255) & ~size_t(255);
+    const size_t info_bytes = nq > 0 ? static_cast<size_t>(2 * nq) * sizeof(int) : 0;
     void* d_work = nullptr;
-    if (d_ws > 0) {
-        auto ws_opt = scratch.Allocate(d_ws);
+    int* d_infos = nullptr;
+    if (work_aligned + info_bytes > 0) {
+        auto ws_opt = scratch.Allocate(work_aligned + info_bytes);
         if (!ws_opt.has_value()) {
             std::ostringstream os;
-            os << "cuSOLVERMp potrs: XLA scratch allocator failed to provide " << d_ws
-               << " bytes of workspace (n=" << n << ")";
+            os << "cuSOLVERMp potrs: XLA scratch allocator failed to provide "
+               << (work_aligned + info_bytes) << " bytes of workspace (n=" << n << ")";
             return ffi::Error(ffi::ErrorCode::kResourceExhausted, os.str());
         }
-        d_work = *ws_opt;
+        char* base = static_cast<char*>(*ws_opt);
+        if (d_ws > 0) d_work = base;
+        if (info_bytes > 0) {
+            d_infos = reinterpret_cast<int*>(base + work_aligned);
+            LORRAX_GPU_CHECK(cudaMemsetAsync(d_infos, 0, info_bytes, ctx->stream));
+        }
     }
 
     for (int64_t q = 0; q < nq; ++q) {
@@ -150,32 +159,36 @@ static ffi::Error BatchedPotrsImpl(
         NvtxRange range(tag);
         T* A_slice_ptr = const_cast<T*>(d_L) + q * A_slice;
         T* X_slice_ptr = d_X_out + q * B_slice;
-        if (auto err = reset_info(ctx); !err.success()) {
-            return err;
-        }
         mp_st = mp::Potrs<T>(
             ctx->handle, CUBLAS_FILL_MODE_LOWER, n, mrhs,
             A_slice_ptr, 1, 1, descA,
             X_slice_ptr, 1, 1, descB,
             d_work, d_ws,
             ctx->h_workspace, ctx->h_workspace_bytes,
-            ctx->d_info);
+            d_infos + q);
         if (mp_st != CUSOLVER_STATUS_SUCCESS) {
             std::ostringstream os;
             os << "cusolverMpPotrs (q=" << q << ") failed: status=" << (int)mp_st;
             return ffi::Error(ffi::ErrorCode::kInternal, os.str());
         }
-        if (auto err = read_info(ctx, "cusolverMpPotrs", "the solve failed", n, mb_a, q);
-                !err.success()) {
-            return err;
-        }
     }
 
-    {
-        NvtxRange range("potrs.DestroyMatrixDesc[A]");
-    }
-    {
-        NvtxRange range("potrs.DestroyMatrixDesc[B]");
+    if (nq > 0) {
+        int* d_max = d_infos + nq;
+        if (ncclAllReduce(d_infos, d_max, static_cast<size_t>(nq), ncclInt, ncclMax,
+                          ctx->nccl_comm, ctx->stream) != ncclSuccess) {
+            return ffi::Error(ffi::ErrorCode::kInternal, "cuSOLVERMp potrs: ncclAllReduce(infos) failed");
+        }
+        std::vector<int> both(static_cast<size_t>(2 * nq), 0);
+        LORRAX_GPU_CHECK(cudaMemcpyAsync(both.data(), d_infos, info_bytes,
+                                         cudaMemcpyDeviceToHost, ctx->stream));
+        LORRAX_GPU_CHECK(cudaStreamSynchronize(ctx->stream));
+        for (int64_t q = 0; q < nq; ++q) {
+            const int info = both[q] != 0 ? both[q] : both[nq + q];
+            if (info != 0)
+                return info_error(ctx, "cusolverMpPotrs", "the solve failed",
+                                  info, n, mb_a, q);
+        }
     }
 
     FFI_RETURN_IF_ERROR(cross_stream_wait_pooled(

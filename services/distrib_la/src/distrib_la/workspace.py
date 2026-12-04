@@ -2,6 +2,7 @@
 from functools import lru_cache
 import ctypes
 import operator
+import threading
 
 import numpy as np
 
@@ -393,6 +394,13 @@ def lu_workspace_bytes(mesh, n, dtype, room=None) -> int:
     return int(lu_workspace_model(n, mesh.shape['x'], mesh.shape['y'], np.dtype(dtype).itemsize, room).fixed)
 
 
+_CUSOLVER_DN_LOCK = threading.Lock()
+# One process-lifetime cusolverDn handle per loaded library, never destroyed:
+# cusolverDnDestroy synchronizes the entire CUDA context (cuCtxSynchronize),
+# stalling active XLA GPU streams (same rule as cusolvermp/eigh_ffi.cc).
+_CUSOLVER_DN_HANDLES: dict = {}
+
+
 @lru_cache(maxsize=128)
 def local_lu_workspace(mesh, n, dtype) -> int:
     """Dynamic scratch of one CUDA JAX GETRF, beside its compiled buffers.
@@ -414,24 +422,25 @@ def local_lu_workspace(mesh, n, dtype) -> int:
     from distrib_la.loader import get_lib
     letter = letters[dtype.name]
     lib = get_lib('CUDA')
-    create, destroy = lib.cusolverDnCreate, lib.cusolverDnDestroy
-    create.argtypes, create.restype = [ctypes.POINTER(ctypes.c_void_p)], ctypes.c_int
-    destroy.argtypes, destroy.restype = [ctypes.c_void_p], ctypes.c_int
     query = getattr(lib, f'cusolverDn{letter}getrf_bufferSize')
     query.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
                       ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
     query.restype = ctypes.c_int
-    handle, size = ctypes.c_void_p(), ctypes.c_int()
-    rc = create(ctypes.byref(handle))
-    if rc:
-        raise RuntimeError(f'cusolverDnCreate failed with status {rc}')
-    try:
+    size = ctypes.c_int()
+    with _CUSOLVER_DN_LOCK:
+        handle = _CUSOLVER_DN_HANDLES.get(id(lib))
+        if handle is None:
+            create = lib.cusolverDnCreate
+            create.argtypes, create.restype = [ctypes.POINTER(ctypes.c_void_p)], ctypes.c_int
+            handle = ctypes.c_void_p()
+            rc = create(ctypes.byref(handle))
+            if rc:
+                raise RuntimeError(f'cusolverDnCreate failed with status {rc}')
+            _CUSOLVER_DN_HANDLES[id(lib)] = handle
         rc = query(handle, int(n), int(n), None, int(n), ctypes.byref(size))
-        if rc or size.value < 0:
-            raise RuntimeError(f'local LU workspace query failed with status {rc}, n={n}, size={size.value}')
-        return int(size.value) * dtype.itemsize
-    finally:
-        destroy(handle)
+    if rc or size.value < 0:
+        raise RuntimeError(f'local LU workspace query failed with status {rc}, n={n}, size={size.value}')
+    return int(size.value) * dtype.itemsize
 
 
 def lu_workspace_query(mesh, n, nrhs, dtype, cap, room=None) -> int:

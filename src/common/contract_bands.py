@@ -530,6 +530,30 @@ def _projector_shapes(mesh_xy, face_shape, axes, channels, right_face_shape,
     return nk, nb, ns, rb, mu_l, mu_r, px, py
 
 
+def _right_channels(O, r, channels: str):
+    """Right contraction ``T[e, k, s, μ, c] = Σ_{t, n} O_e[k, s, μ, t, n] r[k, t, n, c]``.
+
+    Implements policy 3 for face/axis projectors: ``channels='split_reim'`` and real
+    ``O`` with complex ``r`` contract in real (float64/float32) GEMMs over stacked
+    ``(Re r, Im r)`` and recombine with ``lax.complex`` — avoiding complex promotion
+    of real operator channels (half the FLOPs and half the operator bandwidth).
+    """
+    if channels == "split_reim":
+        if jnp.iscomplexobj(r):
+            r_ri = jnp.stack([jnp.real(r), jnp.imag(r)], axis=-1)
+            re_p = jnp.einsum("ksmtn,ktncp->ksmcp", jnp.real(O), r_ri)
+            im_p = jnp.einsum("ksmtn,ktncp->ksmcp", jnp.imag(O), r_ri)
+            return jnp.stack([jax.lax.complex(re_p[..., 0], re_p[..., 1]),
+                              jax.lax.complex(im_p[..., 0], im_p[..., 1])])
+        return jnp.stack([jnp.einsum("ksmtn,ktnc->ksmc", jnp.real(O), r),
+                          jnp.einsum("ksmtn,ktnc->ksmc", jnp.imag(O), r)])
+    if not jnp.iscomplexobj(O) and jnp.iscomplexobj(r):
+        r_ri = jnp.stack([jnp.real(r), jnp.imag(r)], axis=-1)
+        p = jnp.einsum("ksmtn,ktncp->ksmcp", O, r_ri)
+        return jax.lax.complex(p[..., 0], p[..., 1])[None]
+    return jnp.einsum("ksmtn,ktnc->ksmc", O, r)[None]
+
+
 def _band_block_finish(mesh_xy, axes, px, py, nch):
     """``acc`` ``(nch, P·nk, nb, nb)`` partials → ``(nch, nk, m_X, n_Y)``."""
     from jax import shard_map
@@ -617,18 +641,16 @@ def _face_project_kernel(mesh_xy: Mesh, face_shape, axes, *,
     def accumulate_body(slab, rt, O, acc, *, rows):
         if rows is not None:                 # the block's rows of each slab piece
             slab = slab[..., rows[0]:rows[0] + rows[1]]
-        ops = ((O,) if channels == "none" else
-               (jnp.real(O).astype(O.dtype), jnp.imag(O).astype(O.dtype)))
         if acc is None:
-            acc = jnp.zeros((nch, nk, nb, nb), O.dtype)
+            acc = jnp.zeros((nch, nk, nb, nb),
+                            jnp.result_type(O.dtype, slab.dtype, rt.dtype))
 
         def gather(j):
             cols = jax.lax.dynamic_slice_in_dim(rt, j * w, w, axis=3)
             return jax.lax.all_gather(cols, ax_x, axis=3, tiled=True)
 
         def chunk_part(r_chunk):
-            t = jnp.stack([jnp.einsum("ksmtn,ktnc->ksmc", o, r_chunk)
-                           for o in ops])
+            t = _right_channels(O, r_chunk, channels)
             if rows is None:                 # x blocks carry their padding rows
                 t = jnp.pad(t, ((0, 0),) * 3 + ((0, slab_pad), (0, 0)))
             t = ordered_psum_scatter(t, ax_y, scatter_dimension=3,
@@ -738,12 +760,10 @@ def _axis_project_kernel(mesh_xy: Mesh, face_shape, axes, *,
             keep = jnp.asarray(idx < mul)[None, None, None, :]
             psi_l = jnp.where(keep, jnp.take(
                 psi_l, jnp.asarray(np.minimum(idx, mul - 1)), axis=3), 0)
-        ops = ((O,) if channels == "none" else
-               (jnp.real(O).astype(O.dtype), jnp.imag(O).astype(O.dtype)))
-        part = jnp.stack([
-            jnp.einsum("kasm,ksmb->kab", psi_l,
-                       jnp.einsum("ksmtn,ktnb->ksmb", o, psi_r))
-            for o in ops])
+        t = _right_channels(O, psi_r, channels)
+        part = jnp.einsum("kasm,eksmb->ekab", psi_l, t)
+        if channels == "split_reim":
+            part = part.astype(jnp.result_type(O.dtype, part.dtype))
         return part if acc is None else acc + part
 
     compiled = {}

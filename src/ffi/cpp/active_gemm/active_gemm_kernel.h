@@ -361,33 +361,70 @@ __device__ __forceinline__ void lrx_dmma(double (&d)[2], double a, double b) {
     asm volatile("mma.sync.aligned.m8n8k4.row.col.f64.f64.f64.f64 {%0, %1}, {%2}, {%3}, {%0, %1};"
                  : "+d"(d[0]), "+d"(d[1]) : "d"(a), "d"(b));
 }
-template <int RT, int CT>
-__device__ __forceinline__ void lrx_dmma_step(double (&cr)[RT][CT][2], double (&)[RT][CT][2],
-                                              const double (&a)[RT], const double (&b)[CT]) {
-#pragma unroll
-    for (int rt = 0; rt < RT; ++rt)
-#pragma unroll
-        for (int ct = 0; ct < CT; ++ct) lrx_dmma(cr[rt][ct], a[rt], b[ct]);
+// Swizzled SoA double shared-memory slabs for DMMA (8 B = 2 banks, 16-lane half-warps):
+// col_swiz = col ^ ((k & 3) << 2) ^ (((k >> 2) & 1) << 1) on unpadded width BM/BN (multiple of 16).
+// Eliminates bank conflicts on all four SMEM phases (As store/load, Bs store/load) and allows
+// sequential scalar A.re / A.im DMMA passes (bit-exact 4M accumulation order) so 64x64 complex128
+// compiles <= 128 regs (2 blocks/SM = 2x occupancy on sm_80) with zero spills.
+__device__ __forceinline__ int lrx_dmma_swiz(int k) {
+    return ((k & 3) << 2) ^ (((k >> 2) & 1) << 1);
 }
-template <int RT, int CT>
-__device__ __forceinline__ void lrx_dmma_step(double (&cr)[RT][CT][2], double (&ci)[RT][CT][2],
-                                              const lrx_z (&a)[RT], const lrx_z (&b)[CT]) {
+template <typename T, int K, int N>
+struct lrx_dmma_smem {
+    double re[K][N];
+    __device__ __forceinline__ void store(int k, int c, double v) { re[k][c] = v; }
+};
+template <int K, int N>
+struct lrx_dmma_smem<lrx_z, K, N> {
+    double re[K][N];
+    double im[K][N];
+    __device__ __forceinline__ void store(int k, int c, lrx_z v) { re[k][c] = v.re; im[k][c] = v.im; }
+};
+template <int RT, int CT, int BM, int BN>
+__device__ __forceinline__ void lrx_dmma_k4(
+    double (&cr)[RT][CT][2], double (&)[RT][CT][2],
+    const lrx_dmma_smem<double, LRX_TK, BM>& As, const lrx_dmma_smem<double, LRX_TK, BN>& Bs,
+    int kc, int sw, int row_base, int col_base, int g) {
+    double br[CT];
 #pragma unroll
-    for (int rt = 0; rt < RT; ++rt)
+    for (int ct = 0; ct < CT; ++ct) br[ct] = Bs.re[kc][(col_base + ct * 8 + g) ^ sw];
 #pragma unroll
-        for (int ct = 0; ct < CT; ++ct) lrx_dmma(cr[rt][ct], a[rt].re, b[ct].re);
+    for (int rt = 0; rt < RT; ++rt) {
+        const double ar = As.re[kc][(row_base + rt * 8 + g) ^ sw];
 #pragma unroll
-    for (int rt = 0; rt < RT; ++rt)
+        for (int ct = 0; ct < CT; ++ct) lrx_dmma(cr[rt][ct], ar, br[ct]);
+    }
+}
+template <int RT, int CT, int BM, int BN>
+__device__ __forceinline__ void lrx_dmma_k4(
+    double (&cr)[RT][CT][2], double (&ci)[RT][CT][2],
+    const lrx_dmma_smem<lrx_z, LRX_TK, BM>& As, const lrx_dmma_smem<lrx_z, LRX_TK, BN>& Bs,
+    int kc, int sw, int row_base, int col_base, int g) {
+    double br[CT], bi[CT];
 #pragma unroll
-        for (int ct = 0; ct < CT; ++ct) lrx_dmma(ci[rt][ct], a[rt].re, b[ct].im);
+    for (int ct = 0; ct < CT; ++ct) {
+        const int c = (col_base + ct * 8 + g) ^ sw;
+        br[ct] = Bs.re[kc][c];
+        bi[ct] = Bs.im[kc][c];
+    }
 #pragma unroll
-    for (int rt = 0; rt < RT; ++rt)
+    for (int rt = 0; rt < RT; ++rt) {
+        const double ar = As.re[kc][(row_base + rt * 8 + g) ^ sw];
 #pragma unroll
-        for (int ct = 0; ct < CT; ++ct) lrx_dmma(cr[rt][ct], -a[rt].im, b[ct].im);
+        for (int ct = 0; ct < CT; ++ct) {
+            lrx_dmma(cr[rt][ct], ar, br[ct]);
+            lrx_dmma(ci[rt][ct], ar, bi[ct]);
+        }
+    }
 #pragma unroll
-    for (int rt = 0; rt < RT; ++rt)
+    for (int rt = 0; rt < RT; ++rt) {
+        const double ai = As.im[kc][(row_base + rt * 8 + g) ^ sw];
 #pragma unroll
-        for (int ct = 0; ct < CT; ++ct) lrx_dmma(ci[rt][ct], a[rt].im, b[ct].re);
+        for (int ct = 0; ct < CT; ++ct) {
+            lrx_dmma(cr[rt][ct], -ai, bi[ct]);
+            lrx_dmma(ci[rt][ct],  ai, br[ct]);
+        }
+    }
 }
 __device__ __forceinline__ double lrx_dacc(double re, double, double) { return re; }
 __device__ __forceinline__ lrx_z lrx_dacc(double re, double im, lrx_z) { lrx_z z; z.re = re; z.im = im; return z; }
@@ -400,8 +437,9 @@ __device__ __forceinline__ void lrx_active_gemm_dmma(
     double alpha_re, double alpha_im, double beta_re, double beta_im, int read_c) {
     constexpr int WM = BM / 2, WN = BN / 4, RT = WM / 8, CT = WN / 8;
     static_assert(RT * 8 * 2 == BM && CT * 8 * 4 == BN, "block tile / warp grid");
-    __shared__ T As[LRX_TK][BM + 1];
-    __shared__ T Bs[LRX_TK][BN + 1];
+    static_assert((BM % 16) == 0 && (BN % 16) == 0, "DMMA swizzle tile alignment");
+    __shared__ lrx_dmma_smem<T, LRX_TK, BM> As;
+    __shared__ lrx_dmma_smem<T, LRX_TK, BN> Bs;
     const T zero = lrx_zero(T());
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int wr = warp >> 2, wc = warp & 3, g = lane >> 2, kq = lane & 3;
@@ -449,27 +487,25 @@ __device__ __forceinline__ void lrx_active_gemm_dmma(
         }
     };
     if (lo < hi) fetch(lo);
+    const int row_base = wr * WM, col_base = wc * WN;
     for (int k0 = lo; k0 < hi; k0 += LRX_TK) {             // uniform per block
 #pragma unroll
         for (int x = 0; x < EA; ++x) {
-            const int e = t + x * LRX_NT, r = e / LRX_TK;
-            if (e < BM * LRX_TK) As[e - r * LRX_TK][r] = ra[x];
+            const int e = t + x * LRX_NT, r = e / LRX_TK, kc = e - r * LRX_TK;
+            if (e < BM * LRX_TK) As.store(kc, r ^ lrx_dmma_swiz(kc), ra[x]);
         }
 #pragma unroll
         for (int x = 0; x < EB; ++x) {
-            const int e = t + x * LRX_NT, kr = e / BN;
-            if (e < LRX_TK * BN) Bs[kr][e - kr * BN] = rb[x];
+            const int e = t + x * LRX_NT, kr = e / BN, jc = e - kr * BN;
+            if (e < LRX_TK * BN) Bs.store(kr, jc ^ lrx_dmma_swiz(kr), rb[x]);
         }
         __syncthreads();
         if (k0 + LRX_TK < hi) fetch(k0 + LRX_TK);
 #pragma unroll
         for (int ks = 0; ks < LRX_TK; ks += 4) {
-            T a[RT], b[CT];
-#pragma unroll
-            for (int rt = 0; rt < RT; ++rt) a[rt] = As[ks + kq][wr * WM + rt * 8 + g];
-#pragma unroll
-            for (int ct = 0; ct < CT; ++ct) b[ct] = Bs[ks + kq][wc * WN + ct * 8 + g];
-            lrx_dmma_step<RT, CT>(cr, ci, a, b);
+            const int kc = ks + kq;
+            lrx_dmma_k4<RT, CT, BM, BN>(cr, ci, As, Bs, kc, lrx_dmma_swiz(kc),
+                                        row_base, col_base, g);
         }
         __syncthreads();
     }
@@ -506,14 +542,24 @@ __device__ __forceinline__ void lrx_active_gemm_dmma(
 #define LRX_GEMM_BODY(T, CJ) lrx_active_gemm<T, CJ>
 #endif
 
-#define LRX_ACTIVE_GEMM_ENTRY(name, T, BODY)                                                  \
-    extern "C" __global__ void __launch_bounds__(LRX_NT) name(                                \
+#if LRX_DMMA
+#define LRX_LAUNCH_BOUNDS_64 __launch_bounds__(LRX_NT, 2)
+#define LRX_LAUNCH_BOUNDS_32 __launch_bounds__(LRX_NT, 4)
+#else
+#define LRX_LAUNCH_BOUNDS_64 __launch_bounds__(LRX_NT)
+#define LRX_LAUNCH_BOUNDS_32 __launch_bounds__(LRX_NT)
+#endif
+
+#define LRX_ACTIVE_GEMM_ENTRY_LB(name, T, BODY, LB)                                           \
+    extern "C" __global__ void LB name(                                                       \
         const T* A, const T* B, const T* W, const int* bounds, int bstride, int nb, T* C,     \
         int m, int k, int n, double alpha_re, double alpha_im, double beta_re,                \
         double beta_im, int read_c) {                                                         \
         BODY(A, B, W, bounds, bstride, nb, C, m, k, n, alpha_re, alpha_im, beta_re, beta_im,  \
              read_c);                                                                         \
     }
+#define LRX_ACTIVE_GEMM_ENTRY(name, T, BODY)                                                  \
+    LRX_ACTIVE_GEMM_ENTRY_LB(name, T, BODY, LRX_LAUNCH_BOUNDS_64)
 
 // 64 x 64 block tile (both paths).
 LRX_ACTIVE_GEMM_ENTRY(lrx_active_gemm_z, lrx_z, (LRX_GEMM_BODY(lrx_z, false)))
@@ -526,7 +572,7 @@ LRX_ACTIVE_GEMM_ENTRY(lrx_active_gemm_z32, lrx_z, (lrx_active_gemm_mfma<lrx_z, 1
 LRX_ACTIVE_GEMM_ENTRY(lrx_active_gemm_d32, double, (lrx_active_gemm_mfma<double, 16, false>))
 LRX_ACTIVE_GEMM_ENTRY(lrx_active_gemm_z32c, lrx_z, (lrx_active_gemm_mfma<lrx_z, 16, true>))
 #elif LRX_DMMA
-LRX_ACTIVE_GEMM_ENTRY(lrx_active_gemm_z32, lrx_z, (lrx_active_gemm_dmma<lrx_z, 32, 32, false>))
-LRX_ACTIVE_GEMM_ENTRY(lrx_active_gemm_d32, double, (lrx_active_gemm_dmma<double, 32, 32, false>))
-LRX_ACTIVE_GEMM_ENTRY(lrx_active_gemm_z32c, lrx_z, (lrx_active_gemm_dmma<lrx_z, 32, 32, true>))
+LRX_ACTIVE_GEMM_ENTRY_LB(lrx_active_gemm_z32, lrx_z, (lrx_active_gemm_dmma<lrx_z, 32, 32, false>), LRX_LAUNCH_BOUNDS_32)
+LRX_ACTIVE_GEMM_ENTRY_LB(lrx_active_gemm_d32, double, (lrx_active_gemm_dmma<double, 32, 32, false>), LRX_LAUNCH_BOUNDS_32)
+LRX_ACTIVE_GEMM_ENTRY_LB(lrx_active_gemm_z32c, lrx_z, (lrx_active_gemm_dmma<lrx_z, 32, 32, true>), LRX_LAUNCH_BOUNDS_32)
 #endif
