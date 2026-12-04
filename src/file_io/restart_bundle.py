@@ -3956,7 +3956,8 @@ def _load_matrix_submatrix(
 	mesh: Mesh | None,
 ) -> jax.Array:
 	"""Format-owned collective slab read plus authenticated star unfold."""
-	from file_io.kin_ion import (SlabIO, _unfold_if_ibz)
+	from file_io.kin_ion import _unfold_if_ibz
+	from file_io.slab_io import SlabIO
 	if band_stop <= band_start:
 		raise ValueError(f"Invalid band slice [{band_start}, {band_stop})")
 	# Authenticate the dataset's own k-storage stamp and star tables once on
