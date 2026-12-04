@@ -49,7 +49,12 @@ from common.fft_helpers import (
     make_local_flat_k_fftn,
 )
 from jax import shard_map
-from common.staged_reshard import concatenate_sharded_axis, face_to_batch_reshard
+from common.staged_reshard import (
+    concatenate_sharded_axis,
+    face_to_batch_reshard,
+    face_to_batch_reshard_supported,
+)
+from common.sharding_fit import fit_sharding as _fit
 # Q's free r axis is zero-padded through ``runtime.padding`` and split over
 # the full mesh product.  ``common.staged_reshard`` owns the exact
 # product-band → product-r exchange used to put streamed wavefunctions there.
@@ -60,9 +65,11 @@ from common.collectives import (
     gather_to_host,
     restore_from_host,
     spill_to_host,
+    to_transpose_partner,
+    transpose_xy,
 )
 from runtime.padding import padded_axis
-from distrib_la import eigh_local
+from distrib_la import eigh_local, mesh_key as _mesh_key
 
 logger = get_logger(__name__)
 
@@ -312,8 +319,15 @@ def _f_params_jit(enk_nb_nk: jax.Array, top_band_index: int,
                       jnp.max(E_a_k) - jnp.min(E_a_k) + 1e-14])
 
 
-@partial(jax.jit, static_argnames=('a', 'n', 'shift'))
-def _fun_jit(a: float, n: float, shift: float, x: jax.Array) -> jax.Array:
+def _f_prep(a, n, shift, x):
+    dtype = jnp.result_type(x, 0.0)
+    return (jnp.asarray(a, dtype=dtype), jnp.asarray(n, dtype=dtype),
+            jnp.asarray(shift, dtype=dtype), jnp.asarray(x, dtype=dtype))
+
+
+@jax.jit
+def _fun_jit(a, n, shift, x: jax.Array) -> jax.Array:
+    a, n, shift, x = _f_prep(a, n, shift, x)
     erf_half = erf(n * 0.5)
     y = x - shift
     cond_left = y <= -a
@@ -331,11 +345,12 @@ def _fun_jit(a: float, n: float, shift: float, x: jax.Array) -> jax.Array:
 
 def fun(a: float, n: float, shift: float, x: jax.Array) -> jax.Array:
     """Transform function f(x) — matches Fortran fun(). Works in unshifted space."""
-    return _fun_jit(float(a), float(n), float(shift), x)
+    return _fun_jit(a, n, shift, jnp.asarray(x))
 
 
-@partial(jax.jit, static_argnames=('a', 'n', 'shift'))
-def _dfun_jit(a: float, n: float, shift: float, x: jax.Array) -> jax.Array:
+@jax.jit
+def _dfun_jit(a, n, shift, x: jax.Array) -> jax.Array:
+    a, n, shift, x = _f_prep(a, n, shift, x)
     erf_half = erf(n * 0.5)
     y = x - shift
     cond_left = y <= -a
@@ -349,7 +364,7 @@ def _dfun_jit(a: float, n: float, shift: float, x: jax.Array) -> jax.Array:
 
 def dfun(a: float, n: float, shift: float, x: jax.Array) -> jax.Array:
     """Derivative of transform function — matches Fortran dfun()."""
-    return _dfun_jit(float(a), float(n), float(shift), x)
+    return _dfun_jit(a, n, shift, jnp.asarray(x))
 
 
 def f_transform_eigs(enk_nb_nk: jax.Array,
@@ -444,7 +459,7 @@ def node_pair_table(B_at_mu, kgrid, mesh_xy: Mesh) -> dict:
                np.asarray(B_at_mu.target_frac, dtype=np.float64))
     rank, ns = int(B_at_mu.shape[0]), int(B_at_mu.shape[1])
     t_carrier = rank if targets is None else int(B_at_mu.target.shape[2])
-    key = (id(mesh_xy), tuple(int(v) for v in kgrid), nodes.tobytes(),
+    key = (_mesh_key(mesh_xy), tuple(int(v) for v in kgrid), nodes.tobytes(),
            None if targets is None else targets.tobytes(),
            np.asarray(B_at_mu.lattice_bohr).tobytes(), int(B_at_mu.sys_dim),
            rank, ns, t_carrier)
@@ -513,7 +528,8 @@ def node_pair_table(B_at_mu, kgrid, mesh_xy: Mesh) -> dict:
     # The staged face→q exchange factory issues a collective, so it is built
     # here, synchronously on every rank and outside every jit.
     table = dict(scalar, code=code, target_code=target_code,
-                 exchange=face_to_batch_reshard(mesh_xy))
+                 exchange=face_to_batch_reshard(mesh_xy),
+                 _cache_key=key)
     _NODE_TABLES[key] = table
     return table
 
@@ -524,31 +540,86 @@ def node_pair_table(B_at_mu, kgrid, mesh_xy: Mesh) -> dict:
 #: q at a time with every matrix tiled over the mesh, the mesh route beside it.
 NODE_ROUTES = ("q-batched", "face")
 
+_COMPILED_CACHE: dict = {}
+
+
+def _operand_signature(operands) -> tuple:
+    """Hashable static signature ``(shape, dtype, sharding)`` for AOT cache reuse."""
+    def _sig(x):
+        if x is None:
+            return None
+        if hasattr(x, "shape") and hasattr(x, "dtype"):
+            sh = getattr(x, "sharding", None)
+            sh_key = (_mesh_key(sh.mesh), tuple(sh.spec)) if isinstance(sh, NamedSharding) else sh
+            return (tuple(int(s) for s in x.shape), str(x.dtype), sh_key)
+        return (type(x).__name__, x)
+    return tuple(_sig(x) for x in operands)
+
+
+def compile_and_price(cache_key, build_fn, operands):
+    """Compile ``build_fn().lower(*operands).compile()`` and price bytes once per signature.
+
+    Shared single source of truth across ``admit_node_route``, ``build_fH_R``,
+    and ``bse_setup.compute_wfns_fi``: caches ``(executable, max_rank_bytes)``
+    when ``cache_key is not None`` so repeated calls skip re-lowering,
+    re-compiling, and the ``agreed_chunk`` collective.
+    """
+    from runtime.aot_memory import agreed_chunk, compiled_new_bytes
+    ckey = (cache_key, _operand_signature(operands)) if cache_key is not None else None
+    if ckey is not None and ckey in _COMPILED_CACHE:
+        return _COMPILED_CACHE[ckey]
+    ex = build_fn().lower(*operands).compile()
+    got = float(-agreed_chunk(-compiled_new_bytes(ex)))
+    if ckey is not None:
+        _COMPILED_CACHE[ckey] = (ex, got)
+    return ex, got
+
+
+def hermitize_face(x, mesh_xy: Mesh):
+    """``0.5 * (x + x^H)`` on a ``P(..., 'x', 'y')`` face without all-gather.
+
+    Uses point-to-point :func:`common.collectives.transpose_xy` whenever the
+    last two axes are tiled across a square ``('x', 'y')`` mesh, so per-rank
+    collective bytes fall as ``1/P`` instead of GSPMD all-gathering a replica.
+    """
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    if (px == py and int(mesh_xy.size) > 1
+            and x.shape[-2] % px == 0 and x.shape[-1] % py == 0):
+        return 0.5 * (x + transpose_xy(x, mesh_xy).conj())
+    return 0.5 * (x + jnp.swapaxes(x, -1, -2).conj())
+
 
 def node_fourier(batch_k, operator_R, code, table, mesh_xy: Mesh, *,
-                 route: str = "q-batched"):
-    """The one node-pair R→k' sum (traceable), Hermitized.
+                 route: str = "q-batched", hermitian: bool = True):
+    """The one node-pair R→k' sum (traceable), optionally Hermitized.
 
-    ``operator_R`` ``(nk, rank, rank)`` on ``P(None,'x','y')`` (class-major
-    ``ifftn`` R order) and ``code`` (``table['code']``, passed as a traced
-    argument so it is never a compile-time constant); the per-pair weights
-    act elementwise through ``pair_ws_code_fourier``, which is local on the
-    matrix face.  ``route`` (:data:`NODE_ROUTES`): ``q-batched``, one staged
-    face→q exchange follows (whole matrices of the rank's q rows); ``face``,
-    the batch stays on ``P(None,'x','y')`` and the Hermitian transpose is a
-    face collective.
+    ``operator_R`` ``(nk, m, rank)`` on ``P(None,'x','y')`` (class-major
+    ``ifftn`` R order) and ``code`` (``table['code']`` or ``table['target_code']``,
+    passed as a traced argument so it is never a compile-time constant); the
+    per-pair weights act elementwise through ``pair_ws_code_fourier``, which is
+    local on the matrix face.  ``route`` (:data:`NODE_ROUTES`): ``q-batched``,
+    one staged face→q exchange follows (whole matrices of the rank's q rows),
+    after which Hermitization is local; ``face``, the batch stays on
+    ``P(None,'x','y')`` and Hermitization uses point-to-point
+    :func:`common.collectives.transpose_xy` (zero all-gather).
     """
-    face = NamedSharding(mesh_xy, P(None, 'x', 'y'))
-    pin = lambda x: jax.lax.with_sharding_constraint(x, face)
-    mat = 0.5 * pair_ws_code_fourier(operator_R, table, batch_k, code=code,
-                                     pin=pin)
+    pin = lambda x: jax.lax.with_sharding_constraint(
+        x, _fit(mesh_xy, P(None, 'x', 'y'), x.shape, "node_fourier.X_q(face)"))
+    mat = pin(pair_ws_code_fourier(operator_R, table, batch_k, code=code,
+                                   pin=pin))
     if route == "face":
-        mat = pin(mat)
-        return pin(mat + jnp.swapaxes(mat, -1, -2).conj())
+        return pin(hermitize_face(mat, mesh_xy)) if hermitian else mat
     if route != "q-batched":
         raise ValueError(f"node_fourier: route {route!r} not in {NODE_ROUTES}")
-    mat = table["exchange"](pin(mat))
-    return mat + jnp.swapaxes(mat, -1, -2).conj()
+    if face_to_batch_reshard_supported(mesh_xy, mat.shape, axes=("x", "y")):
+        mat = table["exchange"](mat)
+    else:
+        mat = jax.lax.with_sharding_constraint(
+            mat, _fit(mesh_xy, P(('x', 'y'), None, None), mat.shape,
+                      "node_fourier.X_q(qbatch)"))
+    if not hermitian:
+        return mat
+    return 0.5 * (mat + jnp.swapaxes(mat, -1, -2).conj())
 
 
 def node_route_map(route: str, fn, *xs):
@@ -566,30 +637,22 @@ def node_route_map(route: str, fn, *xs):
 
 
 def admit_node_route(stage: str, program, operands, *, rank: int,
-                     mesh_xy: Mesh, routes=NODE_ROUTES):
-    """THE route of one node-pair stage, admitted by ``lxkit.memory``.
-
-    ``program(route)`` builds the stage's jitted kernel on a route of
-    :data:`NODE_ROUTES`; each route is priced by that kernel compiled (never
-    run) at ``operands`` (``runtime.aot_memory.compiled_new_bytes``, the
-    largest any rank read), in the room beside what is live.  ``q-batched``
-    holds whole ``(rank, rank)`` matrices on a rank (``Price.whole``) and
-    ``face`` is its mesh route (route completeness, GATE nmu2_no_backup).
-    ``routes`` narrows the candidates (``("face",)``: the deck's ``linalg =
-    distributed``, no whole matrix on any rank).  Returns ``(route,
-    executable)``: the admitted route's compiled kernel, which the caller
-    runs, so a price costs no second compile.  Every process must enter.
-    """
+                     mesh_xy: Mesh, routes=NODE_ROUTES, cache_key=None):
+    """THE route of one node-pair stage, admitted by ``lxkit.memory``."""
     from lxkit import memory
     from common.gpu_utils import shared_device_room
-    from runtime.aot_memory import agreed_chunk, compiled_new_bytes
     ranks = int(mesh_xy.size)
     built = {}
 
+    def _get(route):
+        if route not in built:
+            rkey = (cache_key, route) if cache_key is not None else None
+            built[route] = compile_and_price(rkey, lambda r=route: program(r), operands)
+        return built[route]
+
     def priced(route):
         def price():
-            ex = built[route] = program(route).lower(*operands).compile()
-            got = float(-agreed_chunk(-compiled_new_bytes(ex)))
+            _ex, got = _get(route)
             src = f"{stage}, {route} kernel (compiled, never run)"
             if route == "face":
                 return memory.Price(xla=memory.Term(0.0, got * ranks, src),
@@ -601,9 +664,7 @@ def admit_node_route(stage: str, program, operands, *, rank: int,
     room = shared_device_room(stage)
     room = int(room) if isinstance(room, (int, np.integer)) else 0
     route = memory.admit(stage, tuple((r, priced(r)) for r in routes), room)
-    if route not in built:
-        built[route] = program(route).lower(*operands).compile()
-    return route, built[route]
+    return route, _get(route)[0]
 
 
 #: Top-block eigensolver of the interpolated fH(q).  fH(q) is numerically of
@@ -680,33 +741,38 @@ def top_block_eigh(K, X0, window, *, tol: float = TOP_BLOCK_TOL,
     ascending, ``V (..., n, b)``, steps, max window residual)``.
     """
     lo, hi = (int(v) for v in window)
-    A = -K
     herm = lambda m: jnp.swapaxes(m, -1, -2).conj()
+    # Negate only the skinny (..., n, b) product -(K @ X), never K itself,
+    # avoiding an extra (..., n, n) HBM copy.
     X = jnp.linalg.qr(X0)[0]
     for _ in range(int(power)):
-        X = jnp.linalg.qr(A @ X)[0]
+        X = jnp.linalg.qr(-(K @ X))[0]
 
     def ritz(X, step):
-        Y = A @ X
+        Y = -(K @ X)
         H = herm(X) @ Y
         mu, U = eigh_local(0.5 * (H + herm(H)))
         mu, U = mu[..., ::-1], U[..., ::-1]
-        V = X @ U
-        R = Y @ U - V * mu[..., None, :]
+        # Compute residuals ONLY on the requested window [lo:hi] and defer the
+        # full V = X @ U rotation until after convergence (cuts loop GEMMs and
+        # avoids carrying an extra (..., n, b) matrix across iterations).
+        U_win = U[..., lo:hi]
+        R_win = Y @ U_win - (X @ U_win) * mu[..., None, lo:hi]
         floor = TOP_BLOCK_FLOOR * jnp.max(jnp.abs(mu), axis=-1, keepdims=True)
-        res = (jnp.linalg.norm(R[..., lo:hi], axis=-2)
+        res = (jnp.linalg.norm(R_win, axis=-2)
                / jnp.maximum(jnp.maximum(jnp.abs(mu[..., lo:hi]), floor),
                              1e-300))
-        return Y, mu, V, jnp.int32(step), jnp.max(res)
+        return X, Y, mu, U, jnp.int32(step), jnp.max(res)
 
     def more(carry):
-        return (carry[4] > tol) & (carry[3] < max_iter)
+        return (carry[5] > tol) & (carry[4] < max_iter)
 
     def step(carry):
-        return ritz(jnp.linalg.qr(carry[0])[0], carry[3] + 1)
+        return ritz(jnp.linalg.qr(carry[1])[0], carry[4] + 1)
 
-    _, mu, V, steps, res = lax.while_loop(more, step, ritz(X, int(power)))
-    return -mu, V, steps, res
+    X_fin, _, mu, U, steps, res = lax.while_loop(
+        more, step, ritz(X, int(power)))
+    return -mu, X_fin @ U, steps, res
 
 
 def log_top_block(log_fn, where: str, n_fit: int, steps, residual) -> None:
@@ -858,6 +924,174 @@ def select_active_eigenpairs(eigenvalues: jax.Array,
     return out
 
 
+_FH_KERNELS: dict = {}
+
+
+def _cached(key, build):
+    fn = _FH_KERNELS.get(key)
+    if fn is None:
+        fn = _FH_KERNELS[key] = build()
+    return fn
+
+
+def _ctilde_x_to_y_kernel(mesh_xy: Mesh):
+    def _build():
+        px = int(mesh_xy.shape["x"])
+        coeff_x = NamedSharding(mesh_xy, P(None, None, "x"))
+        coeff_y = NamedSharding(mesh_xy, P(None, None, "y"))
+
+        def _move(a):
+            return to_transpose_partner(a, px)
+
+        return jax.jit(
+            shard_map(_move, mesh=mesh_xy, in_specs=coeff_x.spec,
+                      out_specs=coeff_y.spec, check_vma=False),
+            out_shardings=coeff_y)
+    return _cached(("ctilde_x_to_y", _mesh_key(mesh_xy)), _build)
+
+
+def _build_R_image_kernel(mesh_xy: Mesh, kgrid_co: tuple[int, int, int],
+                          *, has_backmap: bool = False,
+                          active_slice: tuple[int, int] | None = None):
+    """Cached contraction + in-place flat-k IFFT kernel for ``fH_R`` / ``L_R`` / ``active_R``."""
+    kgrid_t = tuple(int(v) for v in kgrid_co)
+
+    def _build():
+        flat_xy = NamedSharding(mesh_xy, P(None, "x", "y"))
+        coeff_x = NamedSharding(mesh_xy, P(None, None, "x"))
+        coeff_y = NamedSharding(mesh_xy, P(None, None, "y"))
+        rep_ = NamedSharding(mesh_xy, P())
+        local_ifftn = make_flat_k_ifftn(
+            mesh_xy, kgrid_t, P(None, None, None, "x", "y"), norm="backward")
+        if active_slice is not None:
+            s0, s1 = active_slice
+
+            @partial(jax.jit, in_shardings=(coeff_x, coeff_y), out_shardings=flat_xy)
+            def _active_fn(ctilde_i, ctilde_j):
+                active_k = jnp.einsum(
+                    "kim,kin->kmn", ctilde_i[:, s0:s1, :],
+                    jnp.conj(ctilde_j[:, s0:s1, :]), optimize=True)
+                return local_ifftn(jax.lax.with_sharding_constraint(active_k, flat_xy))
+            return _active_fn
+
+        @partial(jax.jit,
+                 in_shardings=(coeff_x, coeff_y, rep_) + (
+                     (coeff_x,) if has_backmap else ()),
+                 out_shardings=(flat_xy, flat_xy) if has_backmap else flat_xy)
+        def _fh_fn(ctilde_i, ctilde_j, f_eps_in, *target):
+            neg_f = jnp.clip(-f_eps_in.T, 0.0, None)
+            bw = jnp.sqrt(neg_f)
+            fH_k = -jnp.einsum(
+                "kim,kin->kmn", ctilde_i * bw[..., None],
+                jnp.conj(ctilde_j * bw[..., None]), optimize=True)
+            fH_k = jax.lax.with_sharding_constraint(fH_k, flat_xy)
+            if not target:
+                return local_ifftn(fH_k)
+            L_k = jnp.einsum("kna,kn,knb->kab", target[0], neg_f,
+                             jnp.conj(ctilde_j), optimize=True)
+            return local_ifftn(fH_k), local_ifftn(
+                jax.lax.with_sharding_constraint(L_k, flat_xy))
+        return _fh_fn
+
+    return _cached(("build_R_image", _mesh_key(mesh_xy), kgrid_t,
+                    bool(has_backmap), active_slice), _build)
+
+
+def _state_and_ortho_receipt_kernel(mesh_xy: Mesh, k_chunk: int):
+    """Fused k-chunked ``max|C C^H - I|`` + coarse-spectrum receipt."""
+    def _build():
+        coeff_x = NamedSharding(mesh_xy, P(None, None, "x"))
+        rep_ = NamedSharding(mesh_xy, P())
+
+        @partial(jax.jit, in_shardings=(coeff_x, rep_, rep_, rep_),
+                 out_shardings=(rep_, rep_, rep_, rep_))
+        def _receipt(ctilde_i, f_eps_in, enk_in, f_params):
+            nk, nb_ = int(ctilde_i.shape[0]), int(ctilde_i.shape[1])
+            chunk = min(int(k_chunk), nk)
+            n_chunks = (nk + chunk - 1) // chunk
+            a_f, n_f, shift = f_params[0], f_params[1], f_params[2]
+            eye_nb = jnp.eye(nb_, dtype=ctilde_i.dtype)[None]
+            f_eps_T, enk_T = f_eps_in.T, enk_in.T
+            bw_all = jnp.sqrt(jnp.clip(-f_eps_T, 0.0, None))
+            out_dtype = jnp.result_type(enk_in.dtype, ctilde_i.real.dtype)
+
+            def _one_chunk(i, acc):
+                start = jnp.minimum(i * chunk, nk - chunk)
+                c_blk = lax.dynamic_slice_in_dim(ctilde_i, start, chunk, axis=0)
+                f_blk = lax.dynamic_slice_in_dim(f_eps_T, start, chunk, axis=0)
+                e_blk = lax.dynamic_slice_in_dim(enk_T, start, chunk, axis=0)
+                bw_blk = lax.dynamic_slice_in_dim(bw_all, start, chunk, axis=0)
+                G = jnp.einsum("kim,kjm->kij", c_blk, jnp.conj(c_blk),
+                               optimize=True)
+                proj_err = jnp.max(jnp.abs(G - eye_nb)).astype(out_dtype)
+                small_fH = -bw_blk[:, :, None] * G * bw_blk[:, None, :]
+                small_fH = 0.5 * (small_fH + jnp.swapaxes(small_fH, -1, -2).conj())
+                recovered_f = jax.vmap(jnp.linalg.eigvalsh)(small_fH)
+                f_err = jnp.max(jnp.abs(
+                    recovered_f - jnp.sort(f_blk, axis=1))).astype(out_dtype)
+                recovered_e, inv_res = newton_inv(a_f, n_f, shift, recovered_f.real)
+                e_err = jnp.max(jnp.abs(
+                    jnp.sort(recovered_e, axis=1)
+                    - jnp.sort(e_blk, axis=1))).astype(out_dtype)
+                return tuple(jnp.maximum(a, b) for a, b in zip(
+                    acc, (proj_err, f_err, e_err, jnp.max(inv_res).astype(out_dtype))))
+
+            zero = jnp.asarray(0.0, dtype=out_dtype)
+            return lax.fori_loop(0, n_chunks, _one_chunk, (zero,) * 4)
+        return _receipt
+
+    return _cached(("state_ortho_receipt", _mesh_key(mesh_xy), int(k_chunk)), _build)
+
+
+def _fft_receipt_kernel(mesh_xy: Mesh, kgrid_co: tuple[int, int, int],
+                        active_slice: tuple[int, int] | None = None):
+    """Unified slab-streamed FFT round-trip receipt for ``fH_R`` or ``active_R``."""
+    kgrid_t = tuple(int(v) for v in kgrid_co)
+
+    def _build():
+        local_fftn_slab = make_local_flat_k_fftn(mesh_xy, kgrid_t, norm="backward")
+        axes = tuple(mesh_xy.axis_names)
+
+        def _local(operator_R_local, ctilde_i, ctilde_j, *extra):
+            local_rank = int(operator_R_local.shape[-2])
+            rows = max(1, (local_rank + 15) // 16)
+            slabs = (local_rank + rows - 1) // rows
+            if active_slice is None:
+                bw = jnp.sqrt(jnp.clip(-extra[0].T, 0.0, None))
+                rhs_j = jnp.conj(ctilde_j * bw[..., None])
+            else:
+                s0, s1 = active_slice
+                bw, rhs_j = None, jnp.conj(ctilde_j[:, s0:s1, :])
+
+            def _slab_receipt(i, maxima):
+                start = jnp.minimum(i * rows, local_rank - rows)
+                r_slab = lax.dynamic_slice_in_dim(operator_R_local, start, rows, axis=1)
+                c_slab = lax.dynamic_slice_in_dim(ctilde_i, start, rows, axis=2)
+                if active_slice is None:
+                    expected_k = -jnp.einsum(
+                        "kim,kin->kmn", c_slab * bw[..., None], rhs_j, optimize=True)
+                else:
+                    s0, s1 = active_slice
+                    expected_k = jnp.einsum(
+                        "kim,kin->kmn", c_slab[:, s0:s1, :], rhs_j, optimize=True)
+                rec = local_fftn_slab(r_slab)
+                return (jnp.maximum(maxima[0], jnp.max(jnp.abs(rec - expected_k))),
+                        jnp.maximum(maxima[1], jnp.max(jnp.abs(expected_k))))
+
+            zero = jnp.asarray(0.0, dtype=operator_R_local.real.dtype)
+            abs_err, scale = lax.fori_loop(0, slabs, _slab_receipt, (zero, zero))
+            return (lax.pmax(abs_err, axis_name=axes),
+                    lax.pmax(scale, axis_name=axes))
+
+        in_specs = (P(None, "x", "y"), P(None, None, "x"), P(None, None, "y")) + (
+            (P(),) if active_slice is None else ())
+        return jax.jit(shard_map(
+            _local, mesh=mesh_xy, in_specs=in_specs,
+            out_specs=(P(), P()), check_vma=False))
+
+    return _cached(("fft_receipt", _mesh_key(mesh_xy), kgrid_t, active_slice), _build)
+
+
 def build_fH_R(ctilde: jax.Array, enk_sigma: jax.Array,
                kgrid_co: tuple[int, int, int], mesh_xy: Mesh,
                *, a_band_index: int | None = None,
@@ -925,19 +1159,10 @@ def build_fH_R(ctilde: jax.Array, enk_sigma: jax.Array,
            f"shift={shift * RYD_TO_EV:.5f} eV"
            + (f" (a from band {a_band_index})" if a_band_index is not None else ""))
 
-    flat_xy = NamedSharding(mesh_xy, P(None, 'x', 'y'))
     coeff_x = NamedSharding(mesh_xy, P(None, None, 'x'))
-    coeff_y = NamedSharding(mesh_xy, P(None, None, 'y'))
-    spec_3d = P(None, None, None, 'x', 'y')
     rep_ = NamedSharding(mesh_xy, P())
-    # 'backward' = 1/N normalisation in IFFT — matches Σ_R e^{-2πik·R} fH_R = fH_k.
-    local_ifftn = make_flat_k_ifftn(mesh_xy, kgrid_co, spec_3d, norm='backward')
-    local_fftn_slab = make_local_flat_k_fftn(
-        mesh_xy, kgrid_co, norm='backward')
+    kgrid_t = tuple(int(v) for v in kgrid_co)
 
-    # ``f_eps.T`` at the call site was its own eager ``transpose`` module;
-    # transposing inside costs nothing and removes one compile (exact — a
-    # transpose is a permutation of the same f64 values).
     if active_band_range is not None:
         active_start, active_stop = map(int, active_band_range)
         if not (0 <= active_start < active_stop <= int(ctilde.shape[1])):
@@ -953,164 +1178,13 @@ def build_fH_R(ctilde: jax.Array, enk_sigma: jax.Array,
     else:
         active_start = active_stop = 0
 
-    # A replicated (nk, nb, rank) coefficient carrier scales with the coarse
-    # grid and was the last dense-grid wall: MoS2 64x64x1 / 80 bands / rank
-    # 1656 occupied 8.68 GiB on EVERY device, then made build_fH_R compile a
-    # 52.31-GiB module and request a 20.92-GiB contiguous allocation.  Keep
-    # one rank-sharded view for each output matrix axis instead.  The band
-    # contraction is local and each device constructs its own (alpha, beta)
-    # tile directly; only the Hermitian transpose uses the mesh collective.
-    # This changes placement only: the two operands contain identical values
-    # and preserve the incumbent einsum order over the unsharded band axis.
+    # Keep one rank-sharded view for each output matrix axis instead of a
+    # replicated (nk, nb, rank) carrier.
     ctilde_x = jax.device_put(ctilde, coeff_x)
-    # These rank faces differ only by their mesh owner. Generic resharding
-    # may gather the entire rank axis; exchange each local tile once.
-    from common.collectives import to_transpose_partner
-    ctilde_y = jax.jit(shard_map(
-        lambda a: to_transpose_partner(a, int(mesh_xy.shape['x'])),
-        mesh=mesh_xy, in_specs=coeff_x.spec, out_specs=coeff_y.spec,
-        check_vma=False), out_shardings=coeff_y)(ctilde_x)
-    jax.block_until_ready((ctilde_x, ctilde_y))
+    ctilde_y = _ctilde_x_to_y_kernel(mesh_xy)(ctilde_x)
     log_fn(
         "  [route] Galerkin coefficient carrier: paired rank shards "
         "P(None,None,'x') / P(None,None,'y'); no replicated ctilde in fH")
-
-    @partial(jax.jit,
-             in_shardings=(coeff_x, coeff_y, rep_) + (
-                 (coeff_x,) if backmap is not None else ()),
-             out_shardings=flat_xy if backmap is None else (flat_xy, flat_xy))
-    def _build_fH_R(ctilde_i, ctilde_j, f_eps_in, *target):
-        """Contract fH(k) (and the back-map L(k)) and consume each internal
-        buffer in its IFFT."""
-        f_eps_T = f_eps_in.T
-        f_eps_ki = jnp.where(f_eps_T > 0, 0.0, f_eps_T)
-        bw = jnp.sqrt(jnp.clip(-f_eps_ki, 0.0, None))
-        weighted_i = ctilde_i * bw[..., None]
-        weighted_j = ctilde_j * bw[..., None]
-        fH_k = -jnp.einsum(
-            'kim,kin->kmn', weighted_i, jnp.conj(weighted_j),
-            optimize=True)
-        # Constrain the contraction output.  The Gram product is Hermitian by
-        # construction; explicitly adding its distributed transpose used to
-        # materialize another full dense-grid operator without changing the
-        # mathematical result.  Fine-q reconstruction is Hermitized at its
-        # consumer seam, as it was before this placement repair.
-        # The paired input views already place m on x and n on y, so this is
-        # the natural output layout and no full rank-by-rank product exists.
-        fH_k = jax.lax.with_sharding_constraint(fH_k, flat_xy)
-        if not target:
-            return local_ifftn(fH_k)
-        # L_k = Phi^T_k (-f(E_k)) C_k^H maps C_k e_n to -f_n psi_nk at the
-        # targets: rows on x (target states), columns on y (coefficients).
-        L_k = jnp.einsum('kna,kn,knb->kab', target[0],
-                         jnp.clip(-f_eps_T, 0.0, None), jnp.conj(ctilde_j),
-                         optimize=True)
-        L_k = jax.lax.with_sharding_constraint(L_k, flat_xy)
-        return local_ifftn(fH_k), local_ifftn(L_k)
-
-    @partial(jax.jit,
-             in_shardings=(coeff_x, rep_, rep_),
-             out_shardings=(rep_, rep_, rep_))
-    def _fH_state_receipt(ctilde_i, f_eps_in, enk_in):
-        """Recover one bounded k chunk in the nb-by-nb state space."""
-        f_eps_T = f_eps_in.T
-        f_eps_ki = jnp.where(f_eps_T > 0, 0.0, f_eps_T)
-        bw = jnp.sqrt(jnp.clip(-f_eps_ki, 0.0, None))
-        weighted_i = ctilde_i * bw[..., None]
-        # The rank-by-rank fH eigensolve is not needed to certify its coarse
-        # spectrum.  If A = sqrt(-f(eps)) C, the nonzero eigenvalues of
-        # -A^H A are exactly those of the much smaller -A A^H.  This checks
-        # every coarse k in the nb-by-nb state space.  The caller streams k
-        # chunks so the syevBatched workspace never overlaps a dense-grid
-        # rank-by-rank operator.
-        small_fH = -jnp.einsum(
-            'kim,kjm->kij', weighted_i, jnp.conj(weighted_i), optimize=True)
-        small_fH = 0.5 * (small_fH + jnp.swapaxes(small_fH, -1, -2).conj())
-        recovered_f = jax.vmap(jnp.linalg.eigvalsh)(small_fH)
-        expected_f = jnp.sort(f_eps_T, axis=1)
-        f_recovery_error = jnp.max(jnp.abs(recovered_f - expected_f))
-        recovered_e, inverse_residual = newton_inv(
-            a_f, n_f, shift, recovered_f.real)
-        energy_recovery_error = jnp.max(
-            jnp.abs(jnp.sort(recovered_e, axis=1)
-                    - jnp.sort(enk_in.T, axis=1)))
-        return (f_recovery_error, energy_recovery_error,
-                jnp.max(inverse_residual))
-
-    def _active_fft_receipt_local(operator_R_local, ctilde_i, ctilde_j):
-        """Compare every local active-operator tile in bounded row slabs."""
-        local_rank = int(operator_R_local.shape[-2])
-        rows = max(1, (local_rank + 15) // 16)
-        slabs = (local_rank + rows - 1) // rows
-
-        def _slab_receipt(i, maxima):
-            start = jnp.minimum(i * rows, local_rank - rows)
-            operator_R_slab = lax.dynamic_slice_in_dim(
-                operator_R_local, start, rows, axis=1)
-            ctilde_i_slab = lax.dynamic_slice_in_dim(
-                ctilde_i, start, rows, axis=2)
-            expected_k = jnp.einsum(
-                'kim,kin->kmn',
-                ctilde_i_slab[:, active_start:active_stop, :],
-                jnp.conj(ctilde_j[:, active_start:active_stop, :]),
-                optimize=True)
-            reconstructed_k = local_fftn_slab(operator_R_slab)
-            slab_abs = jnp.max(jnp.abs(reconstructed_k - expected_k))
-            slab_scale = jnp.max(jnp.abs(expected_k))
-            return (jnp.maximum(maxima[0], slab_abs),
-                    jnp.maximum(maxima[1], slab_scale))
-
-        fft_roundtrip_abs, fft_scale = lax.fori_loop(
-            0, slabs, _slab_receipt,
-            (jnp.asarray(0.0), jnp.asarray(0.0)))
-        axes = tuple(mesh_xy.axis_names)
-        return (lax.pmax(fft_roundtrip_abs, axis_name=axes),
-                lax.pmax(fft_scale, axis_name=axes))
-
-    def _fH_fft_receipt_local(operator_R_local, ctilde_i, ctilde_j,
-                              f_eps_in):
-        """Compare every local fH tile to its formula in bounded row slabs."""
-        local_rank = int(operator_R_local.shape[-2])
-        rows = max(1, (local_rank + 15) // 16)
-        slabs = (local_rank + rows - 1) // rows
-        f_eps_T = f_eps_in.T
-        f_eps_ki = jnp.where(f_eps_T > 0, 0.0, f_eps_T)
-        bw = jnp.sqrt(jnp.clip(-f_eps_ki, 0.0, None))
-        weighted_j = ctilde_j * bw[..., None]
-
-        def _slab_receipt(i, maxima):
-            start = jnp.minimum(i * rows, local_rank - rows)
-            operator_R_slab = lax.dynamic_slice_in_dim(
-                operator_R_local, start, rows, axis=1)
-            ctilde_i_slab = lax.dynamic_slice_in_dim(
-                ctilde_i, start, rows, axis=2)
-            weighted_i = ctilde_i_slab * bw[..., None]
-            expected_k = -jnp.einsum(
-                'kim,kin->kmn', weighted_i, jnp.conj(weighted_j),
-                optimize=True)
-            reconstructed_k = local_fftn_slab(operator_R_slab)
-            slab_abs = jnp.max(jnp.abs(reconstructed_k - expected_k))
-            slab_scale = jnp.max(jnp.abs(expected_k))
-            return (jnp.maximum(maxima[0], slab_abs),
-                    jnp.maximum(maxima[1], slab_scale))
-
-        fft_roundtrip_abs, fft_scale = lax.fori_loop(
-            0, slabs, _slab_receipt,
-            (jnp.asarray(0.0), jnp.asarray(0.0)))
-        axes = tuple(mesh_xy.axis_names)
-        return (lax.pmax(fft_roundtrip_abs, axis_name=axes),
-                lax.pmax(fft_scale, axis_name=axes))
-
-    _active_fft_abs_scale = jax.jit(shard_map(
-        _active_fft_receipt_local, mesh=mesh_xy,
-        in_specs=(P(None, 'x', 'y'), P(None, None, 'x'),
-                  P(None, None, 'y')),
-        out_specs=(P(), P()), check_vma=False))
-    _fH_fft_abs_scale = jax.jit(shard_map(
-        _fH_fft_receipt_local, mesh=mesh_xy,
-        in_specs=(P(None, 'x', 'y'), P(None, None, 'x'),
-                  P(None, None, 'y'), P()),
-        out_specs=(P(), P()), check_vma=False))
 
     def _relative_from_abs_scale(abs_scale):
         fft_roundtrip_abs, fft_scale = jax.device_get(abs_scale)
@@ -1119,70 +1193,34 @@ def build_fH_R(ctilde: jax.Array, enk_sigma: jax.Array,
         return (fft_roundtrip_abs / fft_scale
                 if fft_scale > 0.0 else fft_roundtrip_abs)
 
-    @partial(jax.jit,
-             in_shardings=(coeff_x, coeff_y),
-             out_shardings=flat_xy)
-    def _build_active_R(ctilde_i, ctilde_j):
-        """Contract P_A(k) and consume its internal buffer in the IFFT."""
-        active_rows_i = ctilde_i[:, active_start:active_stop, :]
-        active_rows_j = ctilde_j[:, active_start:active_stop, :]
-        active_k = jnp.einsum(
-            'kim,kin->kmn', active_rows_i, jnp.conj(active_rows_j),
-            optimize=True)
-        active_k = jax.lax.with_sharding_constraint(active_k, flat_xy)
-        return local_ifftn(active_k)
-
-    # Orthonormality receipt of the coefficients.  The per-k Loewdin step of
-    # the nodal fit makes C_k^H C_k = 1 exactly, so this reads rounding; a
-    # larger value means the coefficients did not come from that fit.
-    @partial(jax.jit, in_shardings=coeff_x, out_shardings=rep_)
-    def _ortho_all_k(c):
-        nb_ = c.shape[1]
-        G = jnp.einsum('kim,kjm->kij', c, jnp.conj(c), optimize=True)
-        return jnp.max(jnp.abs(G - jnp.eye(nb_, dtype=G.dtype)[None]))
-
-    _projection_defect = float(_ortho_all_k(ctilde_x))
+    # Certify coefficient orthonormality and the complete coarse spectrum in
+    # ONE k-chunked pass before any dense-grid operator is live.  Chunk size
+    # bounds the replicated (k_chunk, nb, nb) scratch to <= 128 MiB so
+    # 10,000-band windows stay bounded while small windows stay at <= 256.
+    nk_co, nb_co = int(ctilde.shape[0]), int(ctilde.shape[1])
+    state_k_chunk = min(
+        nk_co, 256, max(1, (128 * 1024 * 1024) // max(1, nb_co * nb_co * 16)))
+    f_params_dev = device_put_process_local(
+        np.array([a_f, n_f, shift], dtype=np.float64), rep_)
+    _proj_err, _f_err, _e_err, _inv_res = jax.device_get(
+        _state_and_ortho_receipt_kernel(mesh_xy, state_k_chunk)(
+            ctilde_x, f_eps, enk_sigma, f_params_dev))
+    _projection_defect = float(_proj_err)
+    f_recovery_error = float(_f_err)
+    energy_recovery_error = float(_e_err)
+    inverse_residual = float(_inv_res)
     log_fn(
         f"  [receipt] coefficient orthonormality over all "
-        f"{int(ctilde.shape[0])} coarse k: max|C Cᴴ − I|="
-        f"{_projection_defect:.3e}")
+        f"{nk_co} coarse k: max|C Cᴴ − I|={_projection_defect:.3e}")
 
-    # Certify the complete coarse spectrum before any dense-grid operator is
-    # live.  The incumbent one-shot 5184-way syevBatched needed an 11.29-GiB
-    # workspace beside a 13.18-GiB fH output on MoS2-72.  Chunking only the
-    # independent k batch is algebraically exact and bounds that workspace.
-    state_k_chunk = 256
-    f_recovery_error = 0.0
-    energy_recovery_error = 0.0
-    inverse_residual = 0.0
-    for k_start in range(0, int(ctilde.shape[0]), state_k_chunk):
-        k_stop = min(int(ctilde.shape[0]), k_start + state_k_chunk)
-        chunk_receipts = jax.device_get(_fH_state_receipt(
-            ctilde_x[k_start:k_stop], f_eps[:, k_start:k_stop],
-            enk_sigma[:, k_start:k_stop]))
-        f_recovery_error = max(f_recovery_error,
-                               float(chunk_receipts[0]))
-        energy_recovery_error = max(energy_recovery_error,
-                                    float(chunk_receipts[1]))
-        inverse_residual = max(inverse_residual,
-                               float(chunk_receipts[2]))
-
-    # Each contraction and inverse FFI share one JIT so the custom-call alias
-    # consumes the internal dead k-space carrier.  For the value-level
-    # receipt, forward-transform bounded local matrix-row slabs and compare
-    # them directly with the Galerkin formula.  This covers every tile without
-    # constructing a second 11--14-GiB k-space operator beside the retained
-    # R image.  Only the two scalar maxima are replicated or transferred to
-    # the host.
     if active_band_range is not None:
-        active_R = _build_active_R(ctilde_x, ctilde_y)
+        active_R = _build_R_image_kernel(
+            mesh_xy, kgrid_t, active_slice=(active_start, active_stop))(
+            ctilde_x, ctilde_y)
         active_fft_rel = _relative_from_abs_scale(
-            _active_fft_abs_scale(active_R, ctilde_x, ctilde_y))
-        # The path selector needs both operators mathematically, but not at
-        # the same time: first solve fH(q) and retain only its fitted-state
-        # eigenspaces, then score those states with P_A(q).  Spill P_A here,
-        # before fH_R exists, so a dense operator is never restored beside
-        # another one.  Each process moves only its own matrix-face shards.
+            _fft_receipt_kernel(
+                mesh_xy, kgrid_t, (active_start, active_stop))(
+                active_R, ctilde_x, ctilde_y))
         log_fn(
             "  [route] dual dense operators: process-local active_R host "
             "spill; fH eigenspaces and active character evaluated in "
@@ -1194,15 +1232,16 @@ def build_fH_R(ctilde: jax.Array, enk_sigma: jax.Array,
 
     from lxkit import memory
     from common.gpu_utils import shared_device_room
-    from runtime.aot_memory import agreed_chunk, compiled_new_bytes
     operands = (ctilde_x, ctilde_y, f_eps) + (
         () if backmap is None else (jax.device_put(backmap, coeff_x),))
-    executable = _build_fH_R.lower(*operands).compile()
+    executable, _got = compile_and_price(
+        ("build_fH_R", _mesh_key(mesh_xy), kgrid_t, backmap is not None),
+        lambda: _build_R_image_kernel(mesh_xy, kgrid_t, has_backmap=backmap is not None),
+        operands)
     _rank = int(ctilde.shape[2])
-    _stage = (f"htransform R images ({int(ctilde.shape[0])} x {_rank}^2"
+    _stage = (f"htransform R images ({nk_co} x {_rank}^2"
               + ("" if backmap is None else
                  f" + {int(backmap.shape[2])} x {_rank} back-map") + ")")
-    _got = float(-agreed_chunk(-compiled_new_bytes(executable)))
     _room = shared_device_room(_stage)
     memory.admit(_stage, (("face", memory.Price(
         xla=memory.Term(0.0, _got * int(mesh_xy.size),
@@ -1215,10 +1254,11 @@ def build_fH_R(ctilde: jax.Array, enk_sigma: jax.Array,
     if backmap is not None:
         fH_R, L_R = fH_R
     fft_rel = _relative_from_abs_scale(
-        _fH_fft_abs_scale(fH_R, ctilde_x, ctilde_y, f_eps))
+        _fft_receipt_kernel(mesh_xy, kgrid_t, None)(
+            fH_R, ctilde_x, ctilde_y, f_eps))
     del ctilde_x, ctilde_y
     log_fn(
-        f"  [receipt] all-{int(ctilde.shape[0])}-coarse-k canonical FFT "
+        f"  [receipt] all-{nk_co}-coarse-k canonical FFT "
         f"round-trip scale-relative max|FFT(IFFT(fH))-fH|="
         f"{fft_rel:.3e} "
         f"(limit {FLAT_K_FFT_VALUE_RTOL:.1e})")
@@ -1247,12 +1287,12 @@ def build_fH_R(ctilde: jax.Array, enk_sigma: jax.Array,
                 "an active returned subspace.")
     log_fn(
         f"  [receipt] all-coarse transformed spectrum: "
-        f"max|eig(-A A^H)-f(eps)|={float(f_recovery_error):.3e} Ry; "
+        f"max|eig(-A A^H)-f(eps)|={f_recovery_error:.3e} Ry; "
         f"max recovered-energy residual="
-        f"{float(energy_recovery_error):.3e} Ry; Newton residual="
-        f"{float(inverse_residual):.3e} Ry")
+        f"{energy_recovery_error:.3e} Ry; Newton residual="
+        f"{inverse_residual:.3e} Ry")
     require_newton_converged(
-        float(inverse_residual), where="build_fH_R all-coarse recovery")
+        inverse_residual, where="build_fH_R all-coarse recovery")
     if quality_record_fn is not None:
         from time import perf_counter as _quality_clock
         _quality_t0 = _quality_clock()
@@ -1926,6 +1966,121 @@ def compact_galerkin_state(ctilde, mesh_xy: Mesh, *, log_fn=print):
     return ctilde
 
 
+def _order_path_state_carriers(energies, coefficient_batches, nq: int,
+                               nb_keep: int, mesh_xy: Mesh,
+                               batch_eig_shard, batch_vec_shard):
+    """Apply one stable band permutation to energies and vectors."""
+    order = jax.lax.with_sharding_constraint(
+        jnp.argsort(energies, axis=1, stable=True), batch_eig_shard)
+    ordered_energies = jnp.take_along_axis(
+        energies[:nq], order[:nq], axis=1)[:, :nb_keep]
+    coefficients = concatenate_sharded_axis(
+        coefficient_batches, 0, mesh_xy, batch_vec_shard.spec)
+    gather_index = jnp.broadcast_to(
+        order[:, None, :], coefficients.shape)
+    ordered_coefficients = jnp.take_along_axis(
+        coefficients, gather_index, axis=2)[:, :, :nb_keep]
+    return ordered_energies, ordered_coefficients
+
+
+def _active_kpath_kernel(mesh_xy: Mesh, route: str, ws_table: dict,
+                         n_qp_corrected: int, states: int, nb_keep: int,
+                         return_coeffs: bool):
+    """Cached active-character scoring kernel for the second path pass."""
+    def _build():
+        batch_eig_shard = NamedSharding(mesh_xy, P(("x", "y"), None))
+        batch_scalar_shard = NamedSharding(mesh_xy, P(("x", "y"),))
+        batch_vec_shard = NamedSharding(mesh_xy, P(("x", "y"), None, None))
+        out_sh = (batch_eig_shard, batch_eig_shard, batch_scalar_shard,
+                  batch_scalar_shard, batch_eig_shard, batch_eig_shard,
+                  batch_scalar_shard) + ((batch_vec_shard,) if return_coeffs else ())
+
+        @partial(jax.jit, out_shardings=out_sh)
+        def _active_kpath_batch(batch_k, values, vectors, active_R, code):
+            def one(k, lam, vec):
+                return select_active_eigenpairs(
+                    lam, vec, node_fourier(k, active_R, code, ws_table,
+                                           mesh_xy, route=route),
+                    n_qp_corrected, n_physical=states, n_return=nb_keep,
+                    return_vectors=return_coeffs)
+            return node_route_map(route, one, batch_k, values, vectors)
+        return _active_kpath_batch
+
+    return _cached(("ht_active", _mesh_key(mesh_xy), route, ws_table["_cache_key"],
+                    int(n_qp_corrected), int(states), int(nb_keep),
+                    bool(return_coeffs)), _build)
+
+
+def _post_kpath_kernel(mesh_xy: Mesh, states: int, nb_keep: int,
+                       use_active: bool, return_coeffs: bool):
+    """Cached post-kpath Newton inverse + sorting kernel (traced f_params)."""
+    def _build():
+        rep = NamedSharding(mesh_xy, P())
+        batch_eig_shard = NamedSharding(mesh_xy, P(("x", "y"), None))
+        batch_vec_shard = NamedSharding(mesh_xy, P(("x", "y"), None, None))
+
+        if not use_active:
+            out_sh = (rep, rep, batch_vec_shard) if return_coeffs else (rep, rep)
+
+            @partial(jax.jit, static_argnames=("nq",), out_shardings=out_sh)
+            def _post_kpath(batches, coefficient_batches, f_params, nq):
+                a_f, n_f, shift = f_params[0], f_params[1], f_params[2]
+                lam = jnp.concatenate(batches, axis=0)[:, :states]
+                energies, inv_res = newton_inv(
+                    a_f, n_f, shift, (lam if return_coeffs else lam[:nq]).real)
+                if return_coeffs:
+                    e_ord, c_ord = _order_path_state_carriers(
+                        energies, coefficient_batches, nq, nb_keep, mesh_xy,
+                        batch_eig_shard, batch_vec_shard)
+                    return e_ord, inv_res, c_ord
+                return jnp.sort(energies, axis=1)[:, :nb_keep], inv_res
+            return _post_kpath
+
+        out_sh = (rep, rep, rep, batch_vec_shard) if return_coeffs else (rep, rep, rep)
+
+        @partial(jax.jit, static_argnames=("nq",), out_shardings=out_sh)
+        def _post_active_kpath(batches, selection, coefficient_batches, f_params, nq):
+            a_f, n_f, shift = f_params[0], f_params[1], f_params[2]
+            lam_car = jnp.concatenate(batches, axis=0)
+            (selected_scores, score_gap, score_tol, cluster_lambda,
+             cluster_mask, min_nonreturned_lambda) = (
+                jnp.concatenate(tuple(x[k] for x in selection), axis=0)[:nq]
+                for k in range(6))
+            energies, inv_res = newton_inv(
+                a_f, n_f, shift, (lam_car if return_coeffs else lam_car[:nq]).real)
+            cluster_e, cluster_res = newton_inv(a_f, n_f, shift, cluster_lambda.real)
+            min_out_e, out_res = newton_inv(a_f, n_f, shift, min_nonreturned_lambda.real)
+            if return_coeffs:
+                ret_e, c_ord = _order_path_state_carriers(
+                    energies, coefficient_batches, nq, nb_keep, mesh_xy,
+                    batch_eig_shard, batch_vec_shard)
+            else:
+                ret_e = jnp.sort(energies, axis=1)[:, :nb_keep]
+            ambiguous = score_gap <= score_tol
+            span = jnp.where(
+                ambiguous,
+                jnp.max(jnp.where(cluster_mask, cluster_e, -jnp.inf), axis=1)
+                - jnp.min(jnp.where(cluster_mask, cluster_e, jnp.inf), axis=1),
+                0.0)
+            unsafe = jnp.logical_and(ambiguous, span > DEGENERACY_TOL_RY)
+            min_sel = jnp.min(selected_scores, axis=1)
+            diagnostics = jnp.stack((
+                jnp.min(score_gap), jnp.max(score_tol),
+                jnp.min(min_sel), jnp.max(min_sel - score_gap),
+                jnp.sum(ambiguous),
+                jnp.sum(jnp.logical_and(ambiguous, span <= DEGENERACY_TOL_RY)),
+                jnp.max(jnp.where(unsafe, span, 0.0)),
+                jnp.min(min_out_e - ret_e[:, -1]),
+            ))
+            out = (ret_e, jnp.maximum(jnp.maximum(inv_res, cluster_res), out_res),
+                   diagnostics)
+            return out + (c_ord,) if return_coeffs else out
+        return _post_active_kpath
+
+    return _cached(("ht_post", _mesh_key(mesh_xy), int(states), int(nb_keep),
+                    bool(use_active), bool(return_coeffs)), _build)
+
+
 def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
                 a_band_index: int | None = None,
                 band_start: int = 0, n_return_bands: int | None = None,
@@ -2062,7 +2217,7 @@ def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
     # Sharding specs for batched (bs, rank, rank) → (bs, rank) eigvalsh.
     batch_mat_shard = NamedSharding(mesh_xy, P(('x', 'y'), None, None))
     batch_eig_shard = NamedSharding(mesh_xy, P(('x', 'y'), None))
-    batch_scalar_shard = NamedSharding(mesh_xy, P(('x', 'y'),))
+    batch_vec_shard = NamedSharding(mesh_xy, P(('x', 'y'), None, None))
 
     def _top_block(batch_k, fH_R, code, coeffs, columns, route):
         """Fitted-state eigenpairs of fH(q) (:func:`top_block_eigh`) on one
@@ -2077,16 +2232,13 @@ def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
             return values[:, :states], vectors[:, :, :states], steps, res
         return node_route_map(route, one, batch_k)
 
-    batch_vec_shard = NamedSharding(mesh_xy, P(('x', 'y'), None, None))
     # One kernel per route; ``admit_node_route`` below prices each by its
-    # compiled program and returns the admitted one's executable.
+    # compiled program and returns the admitted one's executable (cached by
+    # geometry + WS table).
     if not use_active and not return_coeffs:
         def _kpath_program(route):
             @partial(jax.jit, out_shardings=(batch_eig_shard, rep, rep))
             def _kpath_batch(batch_k, fH_R, code, coeffs, columns):
-                # batch_k: (bs, 3) replicated; fH_R is face-sharded.  The
-                # R-only contraction is local; on the q-batched route the one
-                # face→q reshard gives each device whole matrices.
                 values, _, steps, res = _top_block(batch_k, fH_R, code,
                                                    coeffs, columns, route)
                 return values, steps, res
@@ -2097,34 +2249,8 @@ def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
                 jax.jit,
                 out_shardings=(batch_eig_shard, batch_vec_shard, rep, rep))
             def _kpath_batch(batch_k, fH_R, code, coeffs, columns):
-                """The ordered eigenvectors used by the path bands (and,
-                with the active character, retained before fH_R is
-                released)."""
-                return _top_block(batch_k, fH_R, code, coeffs, columns,
-                                  route)
+                return _top_block(batch_k, fH_R, code, coeffs, columns, route)
             return _kpath_batch
-
-    if use_active:
-        _active_out_shardings = (
-            batch_eig_shard, batch_eig_shard,
-            batch_scalar_shard, batch_scalar_shard,
-            batch_eig_shard, batch_eig_shard,
-            batch_scalar_shard)
-        if return_coeffs:
-            _active_out_shardings += (batch_vec_shard,)
-
-        def _active_program(route):
-            @partial(jax.jit, out_shardings=_active_out_shardings)
-            def _active_kpath_batch(batch_k, values, vectors, active_R, code):
-                """Score retained fH eigenspaces after restoring only P_A(R)."""
-                def one(k, lam, vec):
-                    return select_active_eigenpairs(
-                        lam, vec, node_fourier(k, active_R, code, ws_table,
-                                               mesh_xy, route=route),
-                        n_qp_corrected, n_physical=states, n_return=nb_keep,
-                        return_vectors=return_coeffs)
-                return node_route_map(route, one, batch_k, values, vectors)
-            return _active_kpath_batch
 
     fermi_energy = float(wfn.efermi)
     # Exact scalar subtracted from every reported path energy below.  Keep it
@@ -2146,39 +2272,9 @@ def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
     coeffs_on_path = None
 
     if kpath_frac is not None:
-        # Wrap + pad in ONE jit.  Eagerly this was five single-primitive
-        # modules — ``add``, ``remainder``, ``subtract`` for the wrap and
-        # ``broadcast_in_dim`` + ``concatenate`` for the pad (job 7884866).
-        # Op-for-op identical, so the k-points fed to ``_kpath_batch`` are
-        # bit-unchanged: an add feeding a remainder feeding a subtract, with
-        # no multiply anywhere for a fusion to contract into an FMA.
-        @partial(jax.jit, static_argnames=('n_pad',))
-        def _prep_kpath(kf, n_pad):
-            wk = (kf + 0.5) % 1.0 - 0.5
-            if n_pad:
-                wk = jnp.concatenate(
-                    [wk, jnp.zeros((n_pad, 3), dtype=wk.dtype)], axis=0)
-            return wk
-
-        # Pad nq to a multiple of batch_size — every batch has the same
-        # shape, _kpath_batch compiles ONCE.
-        #
-        # The q axis is split over the WHOLE mesh by
-        # ``P(('x','y'), None, None)``.  Its smallest legal nonempty extent is
-        # therefore exactly ndev, which gives each device ONE whole
-        # ``(rank, rank)`` matrix.  A fixed width of 32 was placement-legal at
-        # P16 but assigned TWO rank-4800 matrices/device; the native eigvalsh
-        # workspace then requested 13.73 GiB and killed the CrI3 200-band arm
-        # after every fH/Gamma gate had passed (JID 57538651).  This is the
-        # native path's memory plan: minimize concurrent whole matrices while
-        # retaining ndev-way q parallelism.  Its mesh route is the face route
-        # of ``admit_node_route`` (one q at a time, every matrix tiled).
-        #
-        # ``padded_axis`` is the canonical placement owner also used by
-        # bse_setup.  Starting from one means this policy cannot drift from
-        # the divisor that judges the actual NamedSharding.  Extra q are zero
-        # rows and ``_post_kpath[:nq]`` discards them, so only scheduling and
-        # the static executable shape change, never a retained value.
+        # Wrap + pad the tiny (nq, 3) path coordinate table on host (zero XLA
+        # compiles and zero D2H round-trip at the coincidence receipt below),
+        # then commit once with device_put_process_local.
         _t0 = _perf()                                      # instrument:
         batch_size = padded_axis(
             1, mesh_xy, name="htransform q batch",
@@ -2187,21 +2283,26 @@ def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
         nq = int(kpath_frac.shape[0])
         n_pad = padded_axis(
             nq, batch_size, name="htransform path-q carrier").pad
-        wrapped_k = _prep_kpath(kpath_frac, int(n_pad))
-        nq_padded = wrapped_k.shape[0]
-        from common.collectives import device_put_process_local
+        _k_np = (np.asarray(kpath_frac, dtype=np.float64) + 0.5) % 1.0 - 0.5
+        wrapped_pad_np = (
+            np.pad(_k_np, ((0, int(n_pad)), (0, 0))) if n_pad else _k_np)
+        wrapped_k = device_put_process_local(wrapped_pad_np, rep)
+        nq_padded = int(wrapped_pad_np.shape[0])
         columns = device_put_process_local(start_columns(
             rank, int(coeffs.shape[1])), rep)
         route, _kpath_batch = admit_node_route(
             f"htransform path fH(q) top block ({rank}^2)", _kpath_program,
             (wrapped_k[:batch_size], fH_R, ws_code, coeffs, columns),
-            rank=rank, mesh_xy=mesh_xy)
+            rank=rank, mesh_xy=mesh_xy,
+            cache_key=("ht_kpath", _mesh_key(mesh_xy),
+                       tuple(int(v) for v in kgrid), int(states),
+                       int(nb_keep), bool(use_active), bool(return_coeffs),
+                       ws_table["_cache_key"]))
         log_fn(
             f"  kpath fH(q) route {route}: q-batch={batch_size}, ndev={ndev}, "
             + (f"whole ({rank}, {rank}) matrices/device="
                f"{batch_size // ndev}" if route == "q-batched" else
                f"one q at a time, ({rank}, {rank}) tiled over the mesh"))
-        jax.block_until_ready(wrapped_k)                   # instrument:
         timing.record("ht.kpath_prep", _perf() - _t0)      # instrument:
         _t0 = _perf()                                      # instrument:
         lambda_q_list = []
@@ -2217,35 +2318,26 @@ def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
             enabled=progress_fn is not None).start()
         block_stats = []
         for i in range(0, nq_padded, batch_size):
-            if not use_active:
-                *batch_result, steps, res = _kpath_batch(
-                    wrapped_k[i:i+batch_size], fH_R, ws_code, coeffs, columns)
-                block_stats.append((steps, res))
-                batch_result = (tuple(batch_result) if return_coeffs
-                                else batch_result[0])
-                if return_coeffs:
-                    lambda_q_list.append(batch_result[0])
-                    # Retain every physical candidate until the transformed
-                    # energies have passed through ``newton_inv``.  The final
-                    # stable energy permutation below owns both the published
-                    # energies and their coefficient columns.
-                    path_coeff_chunks.append(
-                        batch_result[1][:, :, :states])
-                else:
-                    lambda_q_list.append(batch_result)
-                jax.block_until_ready(batch_result)
+            *batch_out, steps, res = _kpath_batch(
+                wrapped_k[i:i+batch_size], fH_R, ws_code, coeffs, columns)
+            block_stats.append((steps, res))
+            if use_active:
+                batch_pair = tuple(batch_out)
+                physical_eigenpairs.append(batch_pair)
+                jax.block_until_ready(batch_pair)
+            elif return_coeffs:
+                lambda_q_list.append(batch_out[0])
+                path_coeff_chunks.append(batch_out[1][:, :, :states])
+                jax.block_until_ready(batch_out)
             else:
-                *batch_eigenpairs, steps, res = _kpath_batch(
-                    wrapped_k[i:i+batch_size], fH_R, ws_code, coeffs, columns)
-                block_stats.append((steps, res))
-                batch_eigenpairs = tuple(batch_eigenpairs)
-                physical_eigenpairs.append(batch_eigenpairs)
-                jax.block_until_ready(batch_eigenpairs)
+                lambda_q_list.append(batch_out[0])
+                jax.block_until_ready(batch_out[0])
             _path_progress.step()
         _path_progress.finish()
+        _stats_host = jax.device_get(block_stats)
         log_top_block(log_fn, "htransform path", states,
-                      [np.asarray(s) for s, _ in block_stats],
-                      [np.asarray(r) for _, r in block_stats])
+                      [s for s, _ in _stats_host],
+                      [r for _, r in _stats_host])
         if use_active:
             # ``Array.delete`` is deliberate: a Python ``del`` would leave
             # release timing to refcounts and could overlap the 13.18-GiB
@@ -2259,7 +2351,9 @@ def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
             log_fn(
                 "  [route] released fH_R before active_R restore; scoring "
                 "retained fitted-state eigenspaces in a second path pass")
-            _active_kpath_batch = _active_program(route)
+            _active_kpath_batch = _active_kpath_kernel(
+                mesh_xy, route, ws_table, n_qp_corrected, states, nb_keep,
+                return_coeffs)
             for i, (values, vectors) in zip(
                     range(0, nq_padded, batch_size), physical_eigenpairs):
                 batch_result = _active_kpath_batch(
@@ -2276,163 +2370,21 @@ def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
             del active_R
         timing.record("ht.kpath_loop", _perf() - _t0,      # instrument:
                       count=len(lambda_q_list))            # instrument:
-        # Bundle concat + physical-state slice + newton_inv + sort into ONE
-        # jit so the post-loop processing emits one compile rather than 4
-        # (concatenate, sort, gather, Newton loop).
-        # ``out_shardings=(rep, rep)`` is a CORRECTNESS requirement at
-        # P>1, not
-        # a placement preference.  ``batches`` arrive q-sharded
-        # (``batch_eig_shard = P(('x','y'), None)``); left to inference the
-        # concatenate propagates that sharding onto the outputs, and whether
-        # the SPMD partitioner then replicates them or leaves them split is
-        # decided by whether ``nq`` divides the device count.  When it does,
-        # the ``np.asarray`` on the next line raises
-        #     RuntimeError: Fetching value for `jax.Array` that spans
-        #     non-addressable (non process local) devices is not possible.
-        # — the whole kpath solve completes and the run dies on the final host
-        # fetch.  Measured on the survey's own reference path lengths at P=4
-        # (2x2 mesh): nq=13 OK, nq=40 DIED, nq=139 OK, i.e. TWO OF THE FOUR
-        # reference decks could not run multi-process at all
-        # (PROFILE_htransform_exciton §1.5).
-        #
-        # Replication is the right answer and not merely the safe one: the
-        # retained energy array is consumed on the host by every process
-        # immediately below (``gather_to_host``, ``np.max``, the writer gate),
-        # and the second output is one scalar Newton receipt.  It is small —
-        # ``energies_sorted`` is (nq, nb_keep), 13 KB at nq=139 / nb_keep=12,
-        # against the (nk, rank, rank) 576 MiB arrays this driver already holds.
-        # Values are untouched: ``out_shardings`` moves data, it does not
-        # compute.
-        # Gate: ``tests/test_htransform_kpath_gates.py``.
-        def _order_path_state_carriers(energies, coefficient_batches, nq):
-            """Apply one stable band permutation to energies and vectors."""
-            order = jax.lax.with_sharding_constraint(
-                jnp.argsort(energies, axis=1, stable=True), batch_eig_shard)
-            ordered_energies = jnp.take_along_axis(
-                energies[:nq], order[:nq], axis=1)[:, :nb_keep]
-            coefficients = concatenate_sharded_axis(
-                coefficient_batches, 0, mesh_xy, batch_vec_shard.spec)
-            gather_index = jnp.broadcast_to(
-                order[:, None, :], coefficients.shape)
-            ordered_coefficients = jnp.take_along_axis(
-                coefficients, gather_index, axis=2)[:, :, :nb_keep]
-            return ordered_energies, ordered_coefficients
-
-        if not use_active:
-            _post_out_shardings = ((rep, rep, batch_vec_shard)
-                                   if return_coeffs else (rep, rep))
-
-            @partial(jax.jit, static_argnames=('nq', 'nb_keep'),
-                     out_shardings=_post_out_shardings)
-            def _post_kpath(batches, coefficient_batches, nq, nb_keep):
-                # With no wider fitted guard window, the archived lowest-state
-                # selection remains the complete physical output contract.
-                lambda_carrier = jnp.concatenate(
-                    batches, axis=0)[:, :states]
-                if return_coeffs:
-                    # Keep a mesh-legal padded permutation for the coefficient
-                    # carrier.  Only the logical rows feed published energies.
-                    energies, inverse_residual = newton_inv(
-                        a_f, n_f, shift, lambda_carrier.real)
-                    (energies_sorted,
-                     ordered_coefficients) = _order_path_state_carriers(
-                         energies, coefficient_batches, nq)
-                    return (energies_sorted, inverse_residual,
-                            ordered_coefficients)
-                energies, inverse_residual = newton_inv(
-                    a_f, n_f, shift, lambda_carrier[:nq].real)
-                energies_sorted = jnp.sort(energies, axis=1)[:, :nb_keep]
-                return energies_sorted, inverse_residual
-        else:
-            _post_active_out_shardings = (
-                (rep, rep, rep, batch_vec_shard) if return_coeffs
-                else (rep, rep, rep))
-
-            @partial(jax.jit, static_argnames=('nq',),
-                     out_shardings=_post_active_out_shardings)
-            def _post_active_kpath(
-                    batches, selection, coefficient_batches, nq):
-                lambda_q_carrier = jnp.concatenate(batches, axis=0)
-                lambda_q = lambda_q_carrier[:nq]
-                selected_scores = jnp.concatenate(
-                    tuple(x[0] for x in selection), axis=0)[:nq]
-                score_gap = jnp.concatenate(
-                    tuple(x[1] for x in selection), axis=0)[:nq]
-                score_tol = jnp.concatenate(
-                    tuple(x[2] for x in selection), axis=0)[:nq]
-                cluster_lambda = jnp.concatenate(
-                    tuple(x[3] for x in selection), axis=0)[:nq]
-                cluster_mask = jnp.concatenate(
-                    tuple(x[4] for x in selection), axis=0)[:nq]
-                min_nonreturned_lambda = jnp.concatenate(
-                    tuple(x[5] for x in selection), axis=0)[:nq]
-
-                if return_coeffs:
-                    carrier_energies, inverse_residual = newton_inv(
-                        a_f, n_f, shift, lambda_q_carrier.real)
-                    energies = carrier_energies[:nq]
-                else:
-                    energies, inverse_residual = newton_inv(
-                        a_f, n_f, shift, lambda_q.real)
-                cluster_energies, cluster_inverse_residual = newton_inv(
-                    a_f, n_f, shift, cluster_lambda.real)
-                min_nonreturned_energy, outside_inverse_residual = newton_inv(
-                    a_f, n_f, shift, min_nonreturned_lambda.real)
-                if return_coeffs:
-                    (returned_energies,
-                     ordered_coefficients) = _order_path_state_carriers(
-                         carrier_energies, coefficient_batches, nq)
-                else:
-                    returned_energies = jnp.sort(
-                        energies, axis=1)[:, :nb_keep]
-                interior_margin = (
-                    min_nonreturned_energy - returned_energies[:, -1])
-
-                ambiguous = score_gap <= score_tol
-                cluster_min = jnp.min(jnp.where(
-                    cluster_mask, cluster_energies, jnp.inf), axis=1)
-                cluster_max = jnp.max(jnp.where(
-                    cluster_mask, cluster_energies, -jnp.inf), axis=1)
-                cluster_energy_span = jnp.where(
-                    ambiguous, cluster_max - cluster_min, 0.0)
-                unsafe = jnp.logical_and(
-                    ambiguous, cluster_energy_span > DEGENERACY_TOL_RY)
-                min_selected = jnp.min(selected_scores, axis=1)
-                max_rejected = min_selected - score_gap
-                diagnostics = jnp.stack((
-                    jnp.min(score_gap),
-                    jnp.max(score_tol),
-                    jnp.min(min_selected),
-                    jnp.max(max_rejected),
-                    jnp.sum(ambiguous),
-                    jnp.sum(jnp.logical_and(
-                        ambiguous,
-                        cluster_energy_span <= DEGENERACY_TOL_RY)),
-                    jnp.max(jnp.where(
-                        unsafe, cluster_energy_span, 0.0)),
-                    jnp.min(interior_margin),
-                ))
-                out = (returned_energies,
-                       jnp.maximum(
-                           jnp.maximum(inverse_residual,
-                                       cluster_inverse_residual),
-                           outside_inverse_residual),
-                       diagnostics)
-                if return_coeffs:
-                    return out + (ordered_coefficients,)
-                return out
-
         _t0 = _perf()                                      # instrument:
+        f_params_dev = device_put_process_local(
+            np.array([a_f, n_f, shift], dtype=np.float64), rep)
+        _post_fn = _post_kpath_kernel(
+            mesh_xy, int(states), int(nb_keep), use_active, return_coeffs)
         if not use_active:
-            post_result = _post_kpath(
+            post_result = _post_fn(
                 tuple(lambda_q_list), tuple(path_coeff_chunks),
-                int(nq), int(nb_keep))
+                f_params_dev, int(nq))
             energies_sorted_jax, inverse_residual = post_result[:2]
             coeffs_on_path = post_result[2] if return_coeffs else None
         else:
-            post_result = _post_active_kpath(
+            post_result = _post_fn(
                 tuple(lambda_q_list), tuple(active_selection_list),
-                tuple(path_coeff_chunks), int(nq))
+                tuple(path_coeff_chunks), f_params_dev, int(nq))
             (energies_sorted_jax, inverse_residual,
              selection_diagnostics) = post_result[:3]
             coeffs_on_path = post_result[3] if return_coeffs else None
@@ -2440,7 +2392,7 @@ def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
              max_rejected_character, n_ambiguous, n_degenerate_safe,
              max_unsafe_energy_span,
              min_returned_interior_margin) = map(
-                 float, selection_diagnostics)
+                 float, np.asarray(jax.device_get(selection_diagnostics)))
             log_fn(
                 "  [gate] active/guard character selection: "
                 f"min score gap={min_score_gap:.6e} (max numerical floor "
@@ -2467,14 +2419,6 @@ def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
                     "Supply QP U/E through every interleaving guard or widen "
                     "the active state block; do not publish a round-off-chosen "
                     "band assignment.")
-            # Owner 2026-09-23: htransform does NOT need a global energy gap
-            # between returned and non-returned fitted states.  The returned
-            # bands are chosen by active-subspace CHARACTER (the gate above,
-            # and test_active_character_follows_state_through_guard_energy_
-            # crossing), not by energy order, so an interleaving DFT guard or
-            # corrected margin state cannot displace them.  The margin is a
-            # diagnostic; it refused VI3 12x12 QP returns above band 70
-            # because the QP conduction continuum has no global gap.
             if (require_qp_interior_margin
                     and min_returned_interior_margin <= DEGENERACY_TOL_RY):
                 log_fn(
@@ -2482,40 +2426,19 @@ def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
                     "non-returned fitted states (margin "
                     f"{min_returned_interior_margin:.6e} Ry); selection is by "
                     "active character, so the published bands are unaffected")
-        if coeffs_on_path is not None:
-            jax.block_until_ready(coeffs_on_path)
         energies_on_path = energies_sorted_jax
         require_newton_converged(
             float(inverse_residual), where="htransform path")
-        # Report the sharding that was ACTUALLY produced, not the one asked
-        # for.  Anything other than ``P()`` here is the non-addressable-fetch
-        # crash of PROFILE_htransform_exciton §1.5 waiting for a P>1 run with
-        # nq divisible by the device count.  ``_post_kpath`` now pins
-        # ``out_shardings=(rep, rep)``, so this line should always read
-        # ``P()``;
-        # it earns its keep by reporting the spec that came back rather than
-        # the one that was requested.  Gated by
-        # ``tests/test_htransform_kpath_gates.py::test_post_kpath_outputs_are_replicated``.
         log_fn(f"  [gate] _post_kpath out spec: "
                f"{energies_sorted_jax.sharding.spec} "
                f"(must be P() — a q-sharded fetch dies at P>1)")
-        # ``gather_to_host``, not ``np.asarray``: the line above DECLARES the
-        # convention, this one SURVIVES its violation.  ``np.asarray`` goes
-        # through the same ``_value`` path ``device_get`` does and raises
-        # identically at P>1, so a future edit that drops the ``out_shardings``
-        # pin would turn the gate line into a crash on the very next statement
-        # instead of a report.  Both halves are kept deliberately.
         energies_sorted = gather_to_host(energies_sorted_jax)
         timing.record("ht.post_kpath", _perf() - _t0)      # instrument:
         _t0 = _perf()                                      # instrument:
-        # The VBM index is LOCAL to the fitted band window.  Using the
-        # absolute electron count here silently selected a conduction level
-        # whenever the window started above band zero.
         fermi_energy = (float(np.max(energies_sorted[:, fermi_band_idx]))
                         if metal_efermi_ry is None
                         else float(metal_efermi_ry))
         energy_reference_ry = fermi_energy
-        _k_np = np.asarray(jax.device_get(wrapped_k))[:nq]
         if not np.all(np.isfinite(_k_np)):
             raise ValueError(
                 "htransform path contains non-finite crystal coordinates; "

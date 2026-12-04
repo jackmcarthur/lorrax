@@ -287,6 +287,38 @@ def _gather_host(x):
     return gather_to_host(x)
 
 
+from common.collectives import device_put_process_local
+from distrib_la import mesh_key as _mesh_key
+
+_EXB_KERNELS: dict = {}
+
+
+def _q_row_payload_kernel(mesh_xy: Mesh, has_head: bool, has_partner: bool):
+    """Fused, cached per-Q slice + pair-amplitude kernel (replaces 5–8 jits/Q)."""
+    key = ("q_row_payload", _mesh_key(mesh_xy), bool(has_head), bool(has_partner))
+    if key in _EXB_KERNELS:
+        return _EXB_KERNELS[key]
+    sh = make_bse_shardings(mesh_xy)
+    out_sh = ((sh.psi_x, sh.psi_y, sh.eps, sh.V, sh.M)
+              + ((NamedSharding(mesh_xy, P()),) if has_head else ())
+              + ((sh.psi_x, sh.psi_y, sh.eps) if has_partner else ()))
+
+    @partial(jax.jit, out_shardings=out_sh)
+    def _slice_and_pair(psi_cQ_X, psi_cQ_Y, eps_cQ, V_Q, psi_v_X, i, *extra):
+        c_X = lax.dynamic_index_in_dim(psi_cQ_X, i, 0, keepdims=False)
+        return (
+            c_X,
+            lax.dynamic_index_in_dim(psi_cQ_Y, i, 0, keepdims=False),
+            lax.dynamic_index_in_dim(eps_cQ, i, 0, keepdims=False),
+            lax.dynamic_index_in_dim(V_Q, i, 0, keepdims=False),
+            compute_pair_amplitude(c_X, psi_v_X),
+            *(lax.dynamic_index_in_dim(a, i, 0, keepdims=False) for a in extra),
+        )
+
+    _EXB_KERNELS[key] = _slice_and_pair
+    return _slice_and_pair
+
+
 def build_path_solver_davidson(mesh_xy: Mesh, nkx: int, nky: int, nkz: int,
                                nc_pad: int, nv_pad: int, n_cond: int, n_val: int,
                                *, n_eig: int, max_iter: int, tol_mev: float, W_q0,
@@ -327,21 +359,11 @@ def build_path_solver_davidson(mesh_xy: Mesh, nkx: int, nky: int, nkz: int,
     from common.collectives import replicate_to_mesh
     from .bse_solve import RY_TO_MEV, davidson_stop_line, solve_bse_sharded
     from solvers.davidson import LAST_RUN
-    sh = make_bse_shardings(mesh_xy)
-    rows_of = {}
     stability = []
     tuning = {"davidson_precond": "exact", **(davidson or {})}
-
-    def _row(a, i, sharding):
-        if sharding not in rows_of:
-            rows_of[sharding] = jax.jit(
-                lambda a, i: lax.dynamic_index_in_dim(a, i, 0, keepdims=False),
-                out_shardings=sharding)
-        return rows_of[sharding](a, i)
-
-    pair = jax.jit(compute_pair_amplitude, out_shardings=sh.M)
     static = dict(nkx=nkx, nky=nky, nkz=nkz, n_cond=n_cond, n_val=n_val,
                   n_cond_pad=nc_pad, n_val_pad=nv_pad, exchange_channel=exchange_channel)
+    rep = NamedSharding(mesh_xy, P())
 
     def _solve_full(payload, row_tol, iQ):
         """One Q of the full BSE; returns the roots and the residuals in meV
@@ -374,25 +396,32 @@ def build_path_solver_davidson(mesh_xy: Mesh, nkx: int, nky: int, nkz: int,
         if (full is None) != (partner is None):
             raise ValueError("build_path_solver_davidson: the antiresonant operands "
                              "(partner) go with full = dict(...), and only with it")
+        has_head = D_head is not None
+        has_partner = partner is not None
+        row_kernel = _q_row_payload_kernel(mesh_xy, has_head, has_partner)
+        extra_args = ((M_Q,) if has_head else ()) + (
+            (partner["psi_vQ_X"], partner["psi_vQ_Y"], partner["eps_vQ"])
+            if has_partner else ())
         for iQ in range(int(psi_cQ_X.shape[0])):
             row_tol = (min(tol_mev, cert_tol_mev)
                        if cert_tol_mev is not None and iQ in cert_rows else tol_mev)
-            i = jnp.int32(iQ)
-            c_X = _row(psi_cQ_X, i, sh.psi_x)
-            payload = dict(static, psi_c_X=c_X, psi_c_Y=_row(psi_cQ_Y, i, sh.psi_y),
-                           eps_c=_row(eps_cQ, i, sh.eps), V_q0=_row(V_Q, i, sh.V),
+            i = device_put_process_local(np.int32(iQ), rep)
+            sliced = row_kernel(psi_cQ_X, psi_cQ_Y, eps_cQ, V_Q, psi_v_X, i, *extra_args)
+            c_X, c_Y, eps_c, v_q, M = sliced[:5]
+            payload = dict(static, psi_c_X=c_X, psi_c_Y=c_Y, eps_c=eps_c, V_q0=v_q,
                            psi_v_X=psi_v_X, psi_v_Y=psi_v_Y, eps_v=eps_v, W_R=W_R,
-                           W_q=None, M=pair(c_X, psi_v_X), _W_q0_for_precond=W_q0)
-            if D_head is not None:
-                payload["head_tensor"] = (D_head, _row(M_Q, i, NamedSharding(mesh_xy, P())))
-            if partner is not None:
+                           W_q=None, M=M, _W_q0_for_precond=W_q0)
+            pos = 5
+            if has_head:
+                payload["head_tensor"] = (D_head, sliced[pos])
+                pos += 1
+            if has_partner:
                 # The antiresonant pair (v at k+Q, c at k), bse_nontda.operand_sets.
                 payload["partner"] = dict(
                     psi_c_X=partner["psi_c_X"], psi_c_Y=partner["psi_c_Y"],
                     eps_c=partner["eps_c"],
-                    psi_v_X=_row(partner["psi_vQ_X"], i, sh.psi_x),
-                    psi_v_Y=_row(partner["psi_vQ_Y"], i, sh.psi_y),
-                    eps_v=_row(partner["eps_vQ"], i, sh.eps))
+                    psi_v_X=sliced[pos], psi_v_Y=sliced[pos + 1],
+                    eps_v=sliced[pos + 2])
             for attempt in range(2):
                 if full is not None:
                     ev, residual = _solve_full(payload, row_tol, iQ)
@@ -497,14 +526,43 @@ def _path_stacks(args, bundle, data, nQ, nk, n_rmu, mesh_xy):
                             eps_c=head_shifted_eps_c(data["eps_c"], data))
 
 
+def _take_axis0_sharded(arr, rows_np: np.ndarray):
+    """Gather axis-0 rows preserving ``arr``'s NamedSharding (zero all-gather)."""
+    sh = getattr(arr, "sharding", None)
+    if not isinstance(sh, NamedSharding):
+        return jnp.take(arr, jnp.asarray(rows_np, dtype=jnp.int32), axis=0)
+    key = ("take_axis0", _mesh_key(sh.mesh), tuple(sh.spec))
+    fn = _EXB_KERNELS.get(key)
+    if fn is None:
+        @partial(jax.jit, out_shardings=sh)
+        def _take(x, sel):
+            return jnp.take(x, sel, axis=0)
+
+        fn = _EXB_KERNELS[key] = _take
+    sel = device_put_process_local(rows_np, NamedSharding(sh.mesh, P()))
+    return fn(arr, sel)
+
+
 def _take_rows(rows, psi_cQ_X, psi_cQ_Y, eps_cQ, partner):
     """The scan's rows ``rows`` of the conduction stacks (certification twins
     and refit rows reuse their Q's caches), and of the partner's valence
     stacks in place."""
-    sel = jnp.asarray(rows)
+    rows_np = np.asarray(rows, dtype=np.int32)
     if partner is not None:
-        partner.update({key: partner[key][sel] for key in ("psi_vQ_X", "psi_vQ_Y", "eps_vQ")})
-    return psi_cQ_X[sel], psi_cQ_Y[sel], eps_cQ[sel]
+        partner.update({key: _take_axis0_sharded(partner[key], rows_np)
+                        for key in ("psi_vQ_X", "psi_vQ_Y", "eps_vQ")})
+    return (_take_axis0_sharded(psi_cQ_X, rows_np),
+            _take_axis0_sharded(psi_cQ_Y, rows_np),
+            _take_axis0_sharded(eps_cQ, rows_np))
+
+
+def _stability_summary(solver, nQ):
+    """``(iq, lam_min_mev, n_unstable)`` for full-BSE Davidson, or ``None``."""
+    stab = np.asarray(getattr(solver, "stability", ()), dtype=float).reshape(-1, 2)[:nQ]
+    if not (stab.size and np.all(np.isfinite(stab[:, 0]))):
+        return None
+    iq = int(np.argmin(stab[:, 0]))
+    return iq, float(stab[iq, 0] * RY2EV * 1e3), int(np.sum(stab[:, 1] > 0))
 
 
 def _dat_title(args, solver, nQ) -> str:
@@ -515,11 +573,11 @@ def _dat_title(args, solver, nQ) -> str:
         return "# Exciton bandstructure E_S(Q), TDA, LORRAX\n"
     title = ("# Exciton bandstructure E_S(Q), full BSE (K z = omega Sigma z, "
              f"K = [[A(Q), B(Q)], [B(Q)^H, conj A(-Q)]]; {args.full_solver} solve), LORRAX\n")
-    stab = np.asarray(getattr(solver, "stability", ()), dtype=float).reshape(-1, 2)[:nQ]
-    if stab.size and np.all(np.isfinite(stab[:, 0])):
-        iq = int(np.argmin(stab[:, 0]))
-        title += (f"# stability: smallest lam_min = {stab[iq, 0] * RY2EV * 1e3:.4f} meV at Q row "
-                  f"{iq} (lam_min(K) is at or below it); {int(np.sum(stab[:, 1] > 0))} Q with "
+    summary = _stability_summary(solver, nQ)
+    if summary is not None:
+        iq, lam_min_mev, n_bad = summary
+        title += (f"# stability: smallest lam_min = {lam_min_mev:.4f} meV at Q row "
+                  f"{iq} (lam_min(K) is at or below it); {n_bad} Q with "
                   f"unstable or non-positive roots (full_bse_instability = "
                   f"{args.full_instability}); the rows hold the positive roots above them\n")
     return title
@@ -535,15 +593,12 @@ def _dat_rows(evs, x_path, Qpath, routes) -> list:
 
 
 def _log_stability(solver, nQ, log):
-    """One line on the full solve's stability margins over the path: the
-    smallest ``lam_min`` (``lam_min(K)`` is at or below it) and the Q with
-    unstable or non-positive roots.  Nothing on the Tamm-Dancoff scan."""
-    stab = np.asarray(getattr(solver, "stability", ()), dtype=float).reshape(-1, 2)[:nQ]
-    if stab.size and np.all(np.isfinite(stab[:, 0])):
-        iq = int(np.argmin(stab[:, 0]))
-        log(f"full BSE: smallest stability margin lam_min = {stab[iq, 0] * RY2EV * 1e3:.4f} "
-            f"meV at Q row {iq} ({int(np.sum(stab[:, 1] > 0))} Q with unstable or "
-            f"non-positive roots)")
+    """One line on the full solve's stability margins over the path."""
+    summary = _stability_summary(solver, nQ)
+    if summary is not None:
+        iq, lam_min_mev, n_bad = summary
+        log(f"full BSE: smallest stability margin lam_min = {lam_min_mev:.4f} "
+            f"meV at Q row {iq} ({n_bad} Q with unstable or non-positive roots)")
 
 
 def _band_solver(args, mesh_xy, nkx, nky, nkz, nc_pad, nv_pad, n_cond, n_val, W_q0,
@@ -1085,32 +1140,39 @@ def build_pair_stacks(bundle, nQ, nk, n_val, n_cond, n_val_pad, n_cond_pad, n_rm
     shape = (nQ, nk, n_bands, int(bundle.psi_rmu_Y.shape[2]), n_rmu_src)
     psi, eps = bundle.psi_rmu_Y, bundle.enk_full
     bundle.psi_rmuT_X = bundle.psi_rmu_Y = bundle.enk_full = None
-    conduction = _band_stack_program(mesh_xy, shape, (n_val, n_bands), (n_cond_pad, n_rmu_pad),
-                                     PAD_EPS_GUARD_RY)
-    valence = _band_stack_program(mesh_xy, shape, (0, n_val), (n_val_pad, n_rmu_pad),
-                                  -PAD_EPS_GUARD_RY)
-    return conduction(psi, eps) + valence(psi, eps)
+    return _pair_stack_program(
+        mesh_xy, shape, n_val, n_cond, n_val_pad, n_cond_pad, n_rmu_pad)(psi, eps)
 
 
-def _band_stack_program(mesh_xy, shape, bands, padded, pad_eps):
-    """Reshape, slice the band range ``bands = (b0, b1)`` and pad: the
-    geometry-only program of one band set of a joint-window bundle."""
+def _pair_stack_program(mesh_xy, shape, n_val, n_cond, n_val_pad, n_cond_pad, n_rmu_pad):
+    """Fused, cached conduction + valence slice/pad program for a joint bundle."""
     nQ, nk, n_bands, ns, n_rmu = shape
-    b0, b1 = bands
-    n_pad, n_rmu_pad = padded
+    key = ("pair_stack", _mesh_key(mesh_xy), shape,
+           int(n_val), int(n_cond), int(n_val_pad), int(n_cond_pad), int(n_rmu_pad))
+    if key in _EXB_KERNELS:
+        return _EXB_KERNELS[key]
     x5 = NamedSharding(mesh_xy, P(None, None, None, None, "x"))
     y5 = NamedSharding(mesh_xy, P(None, None, None, None, "y"))
     rep = NamedSharding(mesh_xy, P())
 
-    @partial(jax.jit, out_shardings=(x5, y5, rep))
+    @partial(jax.jit, out_shardings=(x5, y5, rep, x5, y5, rep))
     def _stacks(psi, eps):
-        psi = psi.reshape(shape)[:, :, b0:b1]
-        eps = eps.reshape(nQ, nk, n_bands)[:, :, b0:b1]
-        psi = jnp.pad(psi, ((0, 0), (0, 0), (0, n_pad - (b1 - b0)),
-                            (0, 0), (0, n_rmu_pad - n_rmu)))
-        eps = jnp.pad(eps, ((0, 0), (0, 0), (0, n_pad - (b1 - b0))), constant_values=pad_eps)
-        return psi, psi, eps
+        psi = psi.reshape(shape)
+        eps = eps.reshape(nQ, nk, n_bands)
 
+        def _slice(b0, b1, nb_pad, pad_eps):
+            p = jnp.pad(psi[:, :, b0:b1],
+                        ((0, 0), (0, 0), (0, nb_pad - (b1 - b0)),
+                         (0, 0), (0, n_rmu_pad - n_rmu)))
+            e = jnp.pad(eps[:, :, b0:b1],
+                        ((0, 0), (0, 0), (0, nb_pad - (b1 - b0))),
+                        constant_values=pad_eps)
+            return p, p, e
+
+        return (*_slice(n_val, n_bands, n_cond_pad, PAD_EPS_GUARD_RY),
+                *_slice(0, n_val, n_val_pad, -PAD_EPS_GUARD_RY))
+
+    _EXB_KERNELS[key] = _stacks
     return _stacks
 
 
@@ -1138,92 +1200,60 @@ def _conduction_stack_program(mesh_xy, shape, padded):
     return _stacks
 
 
+def _gate_stats_kernel(mesh_xy: Mesh, nc: int, has_indices: bool):
+    """Cached on-device gate kernel (normalizes the tiny Gram matrix, not psi)."""
+    key = ("gate_stats", _mesh_key(mesh_xy), int(nc), bool(has_indices))
+    fn = _EXB_KERNELS.get(key)
+    if fn is not None:
+        return fn
+    rep = NamedSharding(mesh_xy, P())
+
+    @partial(jax.jit, out_shardings=(rep, rep, rep))
+    def _f(e_ht, e_st, A, B, *idx):
+        if has_indices:
+            ht_idx, st_idx = idx
+            e_ht = jnp.take(e_ht, ht_idx, axis=0)
+            A = jnp.take(A, ht_idx, axis=0)
+            e_st = jnp.take(e_st, st_idx, axis=0)
+            B = jnp.take(B, st_idx, axis=0)
+        d = jnp.max(jnp.abs(jnp.sort(e_ht[:, :nc], axis=-1)
+                            - jnp.sort(e_st[:, :nc], axis=-1)))
+        d_idx = jnp.max(jnp.abs(e_ht[:, :nc] - e_st[:, :nc]))
+        A = A[:, :nc]
+        B = B[:, :nc]
+        # Scale the tiny (nk, nc, nc) Gram instead of allocating two full
+        # (nk, nc, ns, n_rmu_pad) normalized wavefunction copies.
+        nA = jnp.sqrt(jnp.sum(jnp.abs(A) ** 2, axis=(2, 3)))
+        nB = jnp.sqrt(jnp.sum(jnp.abs(B) ** 2, axis=(2, 3)))
+        G = jnp.einsum("kasm,kbsm->kab", jnp.conj(A), B) / (
+            nA[:, :, None] * nB[:, None, :])
+        return d, d_idx, G
+
+    _EXB_KERNELS[key] = _f
+    return _f
+
+
 def _gate_stats_on_device(
     eps_ht, eps_st, psi_ht, psi_st, nc, mesh_xy,
     *, htransform_k_indices=None, stored_k_indices=None,
 ):
     """Both gate numbers computed ON DEVICE; only replicated results read back.
 
-    Returns ``(max|Δε_c|, Gram(nk, nc, nc))`` as REPLICATED arrays, read with
-    ``addressable_data(0)`` — a purely local buffer read that issues no
-    collective at all.
-
-    WHY NOT ``gather_to_host``.  Three separate attempts to make a host gather
-    work here failed on hardware at P=16 under
-    ``JAX_CPU_COLLECTIVES_IMPLEMENTATION=mpi``, always in the same frame and
-    always with "Communicator requested from a thread that is not the one MPI
-    was initialized from": the mesh-clique warm-up did not cover it (job
-    7882523), a ``process_allgather`` warm-up on a host operand did not (job
-    7882531), and a path-exact warm-up on a genuinely sharded operand did not
-    either (job 7882555/7882561).  ``multihost_utils.process_allgather``
-    identity-jits to ``P()``, and at this point in the program that jit
-    acquires a communicator from an intra-op pool worker; the warm-up
-    mechanism that fixes ``shard_map(psum)`` cliques does not fix it.
-
-    So stop trying to gather.  The μ contraction rides a mesh-AXIS psum, which
-    IS warmed and works; everything else here is already replicated, so the
-    host side needs no collective whatsoever.  This is also strictly cheaper:
-    the old code pulled ``nk·nc·ns·n_μ`` complex numbers to every process
-    inside a diagnostic, on the one axis the whole BSE is sharded over.
-
-    Pad slots are exact zeros on both ψ legs, so the padded μ extent is
-    carried through rather than sliced — slicing a sharded axis would be a
-    reshard, and adding zeros changes neither a norm nor an inner product.
+    Returns ``(max|Δε_c|, max|Δε_c|_idx, Gram(nk, nc, nc))`` as REPLICATED arrays,
+    read with ``addressable_data(0)`` — a purely local buffer read that issues no
+    collective at all.  Pad slots are exact zeros on both ψ legs, so the padded μ
+    extent is carried through rather than sliced.
     """
-    rep = NamedSharding(mesh_xy, P())
-    ht_idx = (None if htransform_k_indices is None else
-              np.asarray(htransform_k_indices, dtype=np.int32))
-    st_idx = (None if stored_k_indices is None else
-              np.asarray(stored_k_indices, dtype=np.int32))
-
-    @partial(jax.jit, out_shardings=(rep, rep, rep))
-    def _f(e_ht, e_st, A, B):
-        # A diagnostic caller may hold two internally coherent native tables
-        # on different grids.  Select its paired physical rows ON DEVICE
-        # before any subtraction or mu contraction.  The index tables are
-        # closed-over integer metadata from symmetry_maps, so this remains one
-        # jit and neither mu-sharded wavefunction is gathered.  The production
-        # kgrid_fine path is NOT such a caller: its general loader has already
-        # rebuilt both operands on the fine grid and compares every row.
-        if ht_idx is not None:
-            e_ht = jnp.take(e_ht, ht_idx, axis=0)
-            A = jnp.take(A, ht_idx, axis=0)
-            e_st = jnp.take(e_st, st_idx, axis=0)
-            B = jnp.take(B, st_idx, axis=0)
-        # ORDER.  htransform returns eigenvalues ASCENDING (they come out of an
-        # eigensolve); the stored restart holds them in DFT-BAND-INDEX order.
-        # QP corrections reorder bands, so those two orders differ BY
-        # CONSTRUCTION, not by error.  Differencing them index-by-index — which
-        # is what this gate did — measures the permutation, not the
-        # interpolation.
-        #
-        # Measured on run_EXB_c785 (2026-07-31): the index-wise number is
-        # 80.694 meV and is reproducible from ``eqp1.dat`` ALONE, with no
-        # htransform, no Galerkin basis and no interpolation in the arithmetic:
-        #   max_k max_{b in [26,34)} |sort(EQP)[b] - EQP[b]| = 80.6935 meV
-        #   at k=(0.25,-0.5,0), band 30, where the QP shifts push band 30 above
-        #   31 and 32.
-        # The order-matched number on the same run is 6.5e-11 meV.  The 80.694
-        # was read as this path's accuracy limit for a whole campaign.  The
-        # Perlmutter campaign hit the identical trap at a fixed 57.902 meV.
-        #
-        # ``d`` is therefore the SET comparison — did htransform recover the
-        # same conduction manifold — which is the question this gate asks.
-        # ``d_idx`` is kept and reported alongside so the permutation stays
-        # VISIBLE rather than silently folded into the accuracy number: a large
-        # d_idx with a tiny d is band reordering and is expected; a large d is
-        # the interpolation basis failing.
-        d = jnp.max(jnp.abs(jnp.sort(e_ht[:, :nc], axis=-1)
-                            - jnp.sort(e_st[:, :nc], axis=-1)))
-        d_idx = jnp.max(jnp.abs(e_ht[:, :nc] - e_st[:, :nc]))
-        A = A[:, :nc]
-        B = B[:, :nc]
-        nA = jnp.sqrt(jnp.sum(jnp.abs(A) ** 2, axis=(2, 3)))[:, :, None, None]
-        nB = jnp.sqrt(jnp.sum(jnp.abs(B) ** 2, axis=(2, 3)))[:, :, None, None]
-        G = jnp.einsum("kasm,kbsm->kab", jnp.conj(A / nA), B / nB)
-        return d, d_idx, G
-
-    return _f(eps_ht, eps_st, psi_ht, psi_st)
+    has_idx = htransform_k_indices is not None
+    kernel = _gate_stats_kernel(mesh_xy, int(nc), has_idx)
+    if has_idx:
+        rep = NamedSharding(mesh_xy, P())
+        ht_idx = device_put_process_local(
+            np.asarray(htransform_k_indices, dtype=np.int32), rep)
+        st_idx = device_put_process_local(
+            np.asarray(stored_k_indices, dtype=np.int32), rep)
+        return kernel(eps_ht, eps_st, psi_ht, psi_st, ht_idx, st_idx)
+    return kernel(eps_ht, eps_st, psi_ht, psi_st)
 
 
 def _local(x):
@@ -1323,10 +1353,12 @@ def gate_htransform_vs_stored(
     smin = 1.0
     k_worst = -1
     sv_worst = None
-    for k in range(G.shape[0]):
-        sv = np.linalg.svd(G[k], compute_uv=False)
-        if float(sv.min()) < smin:
-            smin, k_worst, sv_worst = float(sv.min()), k, sv
+    if G.shape[0]:
+        sv_all = np.linalg.svd(G, compute_uv=False)
+        mins = sv_all.min(axis=-1)
+        idx_min = int(np.argmin(mins))
+        if float(mins[idx_min]) < smin:
+            smin, k_worst, sv_worst = float(mins[idx_min]), idx_min, sv_all[idx_min]
     d_meV = d_eps * RY2EV * 1e3
     d_meV_idx = d_eps_idx * RY2EV * 1e3
     log(f"  [gate] htransform@Γ vs stored: max|Δε_c| = {d_meV:.6f} meV "
