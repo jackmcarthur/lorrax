@@ -9,19 +9,13 @@ import numpy as np
 from gw.tangential_pencil import _matrix_take_columns
 
 
-def tail_counts(totals, low, n_mu, *, policy, fraction=.75, target=None):
-    """Return per-parent total targets and [low, far, requested far] native counts."""
-    high = totals - low
-    if policy == 'far_fraction':
-        targets = low + np.ceil(fraction*high).astype(np.int64)
-    elif policy == 'total_fraction':
-        targets = np.full_like(totals, int(np.ceil(fraction*n_mu)))
-    elif policy == 'fixed_total' and target is not None:
-        targets = np.broadcast_to(target, totals.shape)
-    else:
-        raise ValueError(f'unknown tail rank prescription {policy!r}')
-    requested = np.where((low < targets) & (targets < totals), targets-low, 0)
-    return targets, np.stack((low, high, requested), axis=1)
+def projection_counts(totals, low, target):
+    """Count copied and projected poles for one shared file width.
+
+    A q already fitting in the common width retains its original poles.
+    """
+    requested = np.where((low < target) & (target < totals), target - low, 0)
+    return np.stack((low, totals - low, requested), axis=1)
 
 
 def herm(h):
@@ -127,7 +121,7 @@ def _program(mesh, far, kept, local, plans, room_key, tolerance):
     return face_program(core, mesh, outputs='mixed')
 
 
-def reduce_tail_round(model, poles, active, recipe, *, mesh, local, budget, row, column_extent):
+def reduce_tail_round(model, poles, active, recipe, *, target, mesh, local, budget, row, column_extent):
     """Use the current constructor's q-local or distributed matrix layout; preserve it."""
     from common.units import RYD_TO_EV
     from gw.tangential_execution import compiled_for, face_compiled, plan_room, price_round
@@ -136,8 +130,7 @@ def reduce_tail_round(model, poles, active, recipe, *, mesh, local, budget, row,
     spec = recipe['tail_compression']
     totals = np.sum(active, axis=-1)
     low = np.sum(active & (poles <= (spec['cutoff_ev'] / RYD_TO_EV) ** 2), axis=-1)
-    _, counts = tail_counts(totals, low, recipe['n'], policy=spec.get('policy', 'fixed_total'),
-                            fraction=spec.get('fraction', .75), target=spec.get('target'))
+    counts = projection_counts(totals, low, target)
     _, high, requested = counts.T
     if not np.any(requested):
         return model, (poles, active), np.zeros(len(low))

@@ -83,7 +83,7 @@ def test_face_and_q_owned_positive_tails_represent_the_same_w():
 def test_common_trace_uses_all_q_and_fills_whole_multiplets_in_both_layouts():
     from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
     from gw.tangential_capacity import _local_eigenplan
-    from gw.tangential_tail import _program, _trace_program, tail_counts
+    from gw.tangential_tail import _program, _trace_program, projection_counts
 
     ndev = 4 if len(jax.devices()) >= 4 else 1
     mesh = Mesh(np.array(jax.devices()[:ndev]).reshape((2, 2) if ndev == 4 else (1, 1)), ('x', 'y'))
@@ -109,7 +109,7 @@ def test_common_trace_uses_all_q_and_fills_whole_multiplets_in_both_layouts():
             choose = _trace_program(mesh, 4, local, plans[0], (0, 'test'), 1.e-6, .001)
             minima = np.asarray(choose(ports, energy, jax.device_put(np.stack((low, high, high), axis=1), vec), limit))
             np.testing.assert_array_equal(minima, [2, 4, 2, 1])
-            _, counts = tail_counts(totals, low, 6, policy='fixed_total', target=minima.max())
+            counts = projection_counts(totals, low, minima.max())
             project = _program(mesh, 4, 4, local, plans, (0, 'test'), 1.e-6)
             _, _, live, _ = project(ports, energy, jax.device_put(active, vec), jax.device_put(counts, vec), limit)
             np.testing.assert_array_equal(np.asarray(live).sum(axis=1), [4, 4, 4, 1])
