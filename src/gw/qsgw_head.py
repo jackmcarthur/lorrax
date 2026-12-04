@@ -3550,8 +3550,16 @@ def finalize_iteration_head_rows(response, terms, *, wfn, meta, config):
     if len({(t["response_kind"], t["source_prefix"]) for t in terms}) != 1:
         raise ValueError("head rows of one call must share their fold policy")
     static = [t["static_kappa2"] for t in terms if t["static_row"]]
+    s_items = [t["S_effective"] for t in terms]
+    if any(isinstance(x, jax.Array) for x in s_items):
+        # Single batched D2H transfer for all frequency rows (avoids 32-40 per-row stalls).
+        s_all = np.asarray(
+            jax.device_get(jnp.stack([jnp.asarray(x, dtype=jnp.complex128) for x in s_items])),
+            dtype=np.complex128)
+    else:
+        s_all = np.stack([np.asarray(x, dtype=np.complex128) for x in s_items])
     return head_samples_from_s(
-        np.stack([np.asarray(t["S_effective"], dtype=np.complex128) for t in terms]),
+        s_all,
         tuple(t["omega"] for t in terms),
         wfn=wfn,
         meta=meta,
@@ -3636,7 +3644,9 @@ def iteration_head_sample_terms(
     return dict(
         omega=complex(response.omegas[index]),
         static_row=static_row,
-        S_effective=np.asarray(S_effective, dtype=np.complex128),
+        # Keep on device so callers looping over 32-40 frequencies batch one D2H transfer
+        # in finalize_iteration_head_rows instead of stalling host/device per row.
+        S_effective=S_effective,
         static_kappa2=static_kappa2,
         response_kind=("full_local_fields" if use_fold
                        else "direct_irreducible"),
@@ -4544,43 +4554,34 @@ def read_authenticated_dipole_velocity(
             "velocity operator as the finite-q charge response")
     sym = wfn.symmetry()
     b0, b4 = int(meta.b_id_0), int(meta.b_id_4_chi_user)
+    nb = b4 - b0
+    nk = int(sym.nk_tot)
+    carrier = head_storage_extent(mesh, nb)
     from file_io.restart_bundle import read_dipole_parent_window
     parents = read_dipole_parent_window(
-        dipole_path, sym.kirr_fullids, b0, b4, nk_full=sym.nk_tot, mesh=mesh)
-    return _velocity_on_head_carrier(
-        int(sym.nk_tot), b4 - b0, mesh,
-        lambda rows: unfold_file_wedge_polar_matrix(sym, parents, rows=rows))
-
-
-def _velocity_on_head_carrier(nk: int, nb: int, mesh: Mesh, rows_of):
-    """``(3, nk, S, S)`` at ``P(None, None, 'x', 'y')`` from host k-row blocks.
-
-    ``rows_of(rows)`` returns the ``(len(rows), 3, nb, nb)`` host velocity of
-    those full-BZ rows.  Each process places only its own band tile, one
-    bounded block of k at a time (``2^28`` B of rows); rows and columns past
-    ``nb`` on the head carrier ``S = head_storage_extent(mesh, nb)`` are zero.
-    """
-    from common.collectives import device_put_process_tiles
-    carrier = head_storage_extent(mesh, nb)
-    step = max(1, (1 << 28) // (48 * nb * nb))
-
-    def tile(index):
-        """This device's band tile over every k; rows and columns past nb are zero."""
-        r0, r1, _ = index[2].indices(carrier)
-        c0, c1, _ = index[3].indices(carrier)
-        out = np.zeros((3, nk, r1 - r0, c1 - c0), dtype=np.complex128)
-        rn, cn = max(0, min(r1, nb) - r0), max(0, min(c1, nb) - c0)
-        if rn and cn:
-            for k0 in range(0, nk, step):
-                k1 = min(nk, k0 + step)
-                block = rows_of(np.arange(k0, k1))
-                out[:, k0:k1, :rn, :cn] = np.moveaxis(block, 1, 0)[
-                    :, :, r0:r0 + rn, c0:c0 + cn]
-        return out
-
-    return device_put_process_tiles(
-        (3, nk, carrier, carrier),
-        NamedSharding(mesh, P(None, None, "x", "y")), tile)
+        dipole_path, sym.kirr_fullids, b0, b4, nk_full=nk, mesh=mesh,
+        carrier=carrier)
+    # Each device already holds only its (1/P) band tile (3, n_parent, r_loc, c_loc)
+    # zero-padded past nb; unfold each local tile through the single symmetry owner
+    # without ever gathering full (nb, nb) matrices on any rank.
+    sharding = NamedSharding(mesh, P(None, None, "x", "y"))
+    tiles = {shard.device: np.moveaxis(np.asarray(shard.data), 1, 0)
+             for shard in parents.addressable_shards}
+    del parents
+    local_arrays = []
+    for dev in mesh.local_devices:
+        p_tile = tiles.pop(dev)                         # (n_parent, 3, r_loc, c_loc)
+        r_loc, c_loc = p_tile.shape[-2], p_tile.shape[-1]
+        step = max(1, (1 << 28) // max(1, 48 * r_loc * c_loc))
+        out = np.empty((3, nk, r_loc, c_loc), dtype=np.complex128)
+        for k0 in range(0, nk, step):
+            k1 = min(nk, k0 + step)
+            block = unfold_file_wedge_polar_matrix(sym, p_tile, rows=np.arange(k0, k1))
+            out[:, k0:k1] = np.moveaxis(block, 1, 0)
+        local_arrays.append(jax.device_put(out, dev))
+        del p_tile, out
+    return jax.make_array_from_single_device_arrays(
+        (3, nk, carrier, carrier), sharding, local_arrays)
 
 
 #: Conduction bands a dense head sum set must hold above the occupied ones
@@ -4742,10 +4743,9 @@ def read_head_sum_set(source: HeadSource, *, mesh: Mesh):
     from file_io.restart_bundle import read_dipole_parent_window
     b0, b4 = source.band_window
     nk = int(source.nk_sum)
-    table = read_dipole_parent_window(
-        source.velocity_path, np.arange(nk), b0, b4, nk_full=nk, mesh=mesh)
-    velocity = _velocity_on_head_carrier(nk, b4 - b0, mesh,
-                                         lambda rows: table[rows])
+    velocity = read_dipole_parent_window(
+        source.velocity_path, np.arange(nk), b0, b4, nk_full=nk, mesh=mesh,
+        carrier=head_storage_extent(mesh, b4 - b0))
     energies = read_band_energies(source.velocity_path)[:, b0:b4]
     if energies.shape != (nk, b4 - b0):
         raise ValueError(

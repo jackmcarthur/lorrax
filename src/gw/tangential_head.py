@@ -59,7 +59,7 @@ common fold owner dresses it, on this route as on the MPA route
 ``tests/test_metal_static_fold.py``).
 """
 from types import SimpleNamespace
-from functools import lru_cache
+from functools import lru_cache, partial
 
 
 import jax
@@ -152,6 +152,163 @@ def _realized_gamma_body(mesh, realize, route, ordered=False):
     return evaluate
 
 
+@lru_cache(maxsize=None)
+def _factored_gamma_head_fold(mesh, ordered=False, has_sym=True):
+    """Exact 3x3 head fold ``Y (V + Pi_G[Wc(z)]) Z / Omega`` without materializing W(Gamma, z).
+
+    Evaluates all ``n_w`` frequencies in one sharded pass over the already-resident
+    ``V_gamma`` (``[n_mu, n_mu]`` at ``P('x','y')``) and factor ``b`` (``[1, n_mu, K]``
+    at ``P(None,'x','y')``) in ``O(3 n_w N_mu K)`` FLOPs instead of materializing
+    ``n_w`` dense ``N_mu x N_mu`` matrices.  At ``q = Gamma``, umklapp phases are
+    identically 1 and ``Pi_G`` averages ``P_g Wc P_g^T`` (unitary ``g``) and
+    ``P_g Wc^T P_g^T`` (antiunitary ``g``), so pushing ``P_g`` onto the 3-component
+    wings ``Y, Z`` preserves the Reynolds projection identically to machine precision.
+    """
+    from jax import shard_map
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from lxkit import ordered_psum
+    rep = NamedSharding(mesh, P())
+    face2 = P("x", "y")
+    face3 = P(None, "x", "y")
+
+    def _bare_local(y_loc, v_loc, z_loc):
+        local = jnp.einsum("wam,mn,wnb->wab", y_loc, v_loc, z_loc, optimize=True)
+        return ordered_psum(local, ("x", "y"))
+
+    def _gather_y(y_loc):
+        return jax.lax.all_gather(y_loc, "x", axis=-1, tiled=True)
+
+    def _gather_z(z_loc):
+        return jax.lax.all_gather(z_loc, "y", axis=-2, tiled=True)
+
+    @partial(jax.jit, out_shardings=rep)
+    def fold_all(z_nodes, y_x, z_y, v_gamma, b, poles, counts, perms, anti, volume):
+        bare = shard_map(
+            _bare_local, mesh=mesh,
+            in_specs=(P(None, None, "x"), face2, P(None, "y", None)),
+            out_specs=P(None, None, None), check_vma=False,
+        )(y_x, v_gamma, z_y)
+
+        if has_sym:
+            y_full = shard_map(
+                _gather_y, mesh=mesh,
+                in_specs=(P(None, None, "x"),), out_specs=P(None, None, None),
+                check_vma=False)(y_x)
+            z_full = shard_map(
+                _gather_z, mesh=mesh,
+                in_specs=(P(None, "y", None),), out_specs=P(None, None, None),
+                check_vma=False)(z_y)
+
+            def _wc_sym_local(b_loc, poles_all, counts_all, z_all, y_all, z_r_all,
+                              perms_all, anti_all):
+                b0 = b_loc[0]                           # (m_loc, k_loc)
+                m_loc, k_loc = b0.shape
+                ix, iy = jax.lax.axis_index("x"), jax.lax.axis_index("y")
+                m0, k0 = ix * m_loc, iy * k_loc
+                p_loc = jax.lax.dynamic_slice_in_dim(poles_all[0], k0, k_loc, axis=0)
+                active = (k0 + jnp.arange(k_loc)) < counts_all[0]
+                if not ordered:
+                    w_even = jnp.where(active[None, :], 1.0 / (z_all[:, None] ** 2 - p_loc[None, :]), 0.0)
+                else:
+                    om = jnp.sqrt(p_loc)
+                    wp = jnp.where(active[None, :], 1.0 / (2.0 * om[None, :] * (z_all[:, None] - om[None, :])), 0.0)
+                    wm = jnp.where(active[None, :], 1.0 / (2.0 * om[None, :] * (z_all[:, None] + om[None, :])), 0.0)
+                n_ops = int(perms_all.shape[0])
+                inv_n = 1.0 / float(n_ops)
+                b0_conj = jnp.conj(b0)
+
+                def step(g, acc):
+                    pg = perms_all[g]
+                    yg = jnp.zeros_like(y_all).at[:, :, pg].add(y_all)
+                    zg = jnp.zeros_like(z_r_all).at[:, pg, :].add(z_r_all)
+                    yx_g = jax.lax.dynamic_slice_in_dim(yg, m0, m_loc, axis=2)
+                    zx_g = jax.lax.dynamic_slice_in_dim(zg, m0, m_loc, axis=1)
+                    u = ordered_psum(jnp.einsum("wam,mk->wak", yx_g, b0), "x")
+                    v = ordered_psum(jnp.einsum("mk,wmb->wkb", b0_conj, zx_g), "x")
+                    ut = ordered_psum(jnp.einsum("wam,mk->wak", yx_g, b0_conj), "x")
+                    vt = ordered_psum(jnp.einsum("mk,wmb->wkb", b0, zx_g), "x")
+                    if not ordered:
+                        direct = jnp.einsum("wak,wk,wkb->wab", u, w_even, v)
+                        trans = jnp.einsum("wak,wk,wkb->wab", ut, w_even, vt)
+                        term = jnp.where(anti_all[g], trans, direct)
+                    else:
+                        d_p = jnp.einsum("wak,wk,wkb->wab", u, wp, v)
+                        d_m = jnp.einsum("wak,wk,wkb->wab", ut, wm, vt)
+                        t_p = jnp.einsum("wak,wk,wkb->wab", ut, wp, vt)
+                        t_m = jnp.einsum("wak,wk,wkb->wab", u, wm, v)
+                        term = jnp.where(anti_all[g], t_p - t_m, d_p - d_m)
+                    return acc + inv_n * term
+
+                acc0 = jnp.zeros((z_all.shape[0], 3, 3), dtype=jnp.complex128)
+                total = jax.lax.fori_loop(0, n_ops, step, acc0)
+                return ordered_psum(total, "y")
+
+            wc_fold = shard_map(
+                _wc_sym_local, mesh=mesh,
+                in_specs=(face3, P(), P(), P(), P(), P(), P(), P()),
+                out_specs=P(), check_vma=False,
+            )(b, poles, counts, z_nodes, y_full, z_full, perms, anti)
+        else:
+            # Identity-only little group: Y_x is already sharded on 'x'; transpose Z_y
+            # from 'y' onto 'x' via a tiny O(n_w * N_mu / sqrt(P)) all-gather + slice.
+            z_full = shard_map(
+                _gather_z, mesh=mesh,
+                in_specs=(P(None, "y", None),), out_specs=P(None, None, None),
+                check_vma=False)(z_y)
+
+            def _wc_id_local(b_loc, poles_all, counts_all, z_all, y_loc, z_r_all):
+                b0 = b_loc[0]
+                m_loc, k_loc = b0.shape
+                ix, iy = jax.lax.axis_index("x"), jax.lax.axis_index("y")
+                m0, k0 = ix * m_loc, iy * k_loc
+                p_loc = jax.lax.dynamic_slice_in_dim(poles_all[0], k0, k_loc, axis=0)
+                active = (k0 + jnp.arange(k_loc)) < counts_all[0]
+                zx = jax.lax.dynamic_slice_in_dim(z_r_all, m0, m_loc, axis=1)
+                b0_conj = jnp.conj(b0)
+                u = ordered_psum(jnp.einsum("wam,mk->wak", y_loc, b0), "x")
+                v = ordered_psum(jnp.einsum("mk,wmb->wkb", b0_conj, zx), "x")
+                if not ordered:
+                    w_even = jnp.where(active[None, :], 1.0 / (z_all[:, None] ** 2 - p_loc[None, :]), 0.0)
+                    total = jnp.einsum("wak,wk,wkb->wab", u, w_even, v)
+                else:
+                    om = jnp.sqrt(p_loc)
+                    wp = jnp.where(active[None, :], 1.0 / (2.0 * om[None, :] * (z_all[:, None] - om[None, :])), 0.0)
+                    wm = jnp.where(active[None, :], 1.0 / (2.0 * om[None, :] * (z_all[:, None] + om[None, :])), 0.0)
+                    ut = ordered_psum(jnp.einsum("wam,mk->wak", y_loc, b0_conj), "x")
+                    vt = ordered_psum(jnp.einsum("mk,wmb->wkb", b0, zx), "x")
+                    total = (jnp.einsum("wak,wk,wkb->wab", u, wp, v)
+                             - jnp.einsum("wak,wk,wkb->wab", ut, wm, vt))
+                return ordered_psum(total, "y")
+
+            wc_fold = shard_map(
+                _wc_id_local, mesh=mesh,
+                in_specs=(face3, P(), P(), P(), P(None, None, "x"), P()),
+                out_specs=P(), check_vma=False,
+            )(b, poles, counts, z_nodes, y_x, z_full)
+
+        return (bare + wc_fold) / volume
+
+    return fold_all
+
+
+def _gamma_stabilizer_tables(meta, header):
+    """Packed centroid permutations and antiunitary flags for the Gamma little group."""
+    basis = meta.mu_basis
+    qt, operations = header["qirr"], header["operations"]
+    nsp = int(qt["n_sym_spatial"])
+    active = np.unique(np.asarray(operations["authorized_rows"], dtype=np.int32))
+    sym_perm = basis.layout.axis.pack_permutations_host(
+        np.asarray(qt["sym_perm"], dtype=np.int32), require_local=False)
+    perms = np.ascontiguousarray(sym_perm[active], dtype=np.int32)
+    anti = np.ascontiguousarray(active >= nsp, dtype=bool)
+    is_identity = (
+        perms.shape[0] == 1
+        and not bool(anti[0])
+        and np.array_equal(perms[0], np.arange(perms.shape[1], dtype=np.int32))
+    )
+    return perms, anti, (not is_identity)
+
+
 def tangential_head_plan(config, recipe, *, material_class):
     """Use the MPA sample-plan owner on the current logical energy span.
 
@@ -234,6 +391,9 @@ def build_tangential_head(handle, header, V_q, wfns, meta, config, *,
     ledger = meta.tangential_capacity
     ambient = ledger.live_stages
     samples = []
+    factored_s_by_idx = {}
+    evaluate_compiled = None
+    args = None
     if full and not micro:
         if header is None:
             from file_io.tangential_store import validate_tangential_model
@@ -260,34 +420,73 @@ def build_tangential_head(handle, header, V_q, wfns, meta, config, *,
             memory.admit("tangential head Gamma projection (all-P logical bound)",
                          memory.priced(projection_bytes, "closed form"), logical, device=False)
         iq = int(parents[0])
+        # Always authenticate the store's operator realization & symmetry tables.
         realize = tangential_operator_realizer(meta, header,
             q_full_idx=np.asarray([0]), mesh_xy=mesh_xy)
         with open_tangential_model(handle["path"], mesh_xy=mesh_xy) as io:
             b, poles, counts = read_tangential_matrix(io, (iq, iq+1), meta=meta, header=header)
-        # The linalg service owns the distributed rectangular products and
-        # workspace estimate. The GEMM route is a capacity decision against
-        # the ledger's room (_gamma_gemm_route), and the reservation prices
-        # that route's workspace.
-        resident = int(b.size*b.dtype.itemsize//mesh_xy.size + poles.size*8)
-        route = _gamma_gemm_route(mesh_xy, b.shape,
-                                  ledger.room_bytes_per_rank(ambient) - resident)
-        evaluate = _realized_gamma_body(mesh_xy, realize, route, ordered)
         from symmetry_maps import QirrOperator
+        from .qsgw_head import _metal_intraband, _static_rows
+        from .head_correction import scaled_head_fold
         # q = 0 is its own orbit: its wedge row is the full-zone row.
-        args = (b, poles, counts, QirrOperator.of(V_q).representative_row(0)[None])
-        stats = evaluate.lower(jnp.asarray(1j, jnp.complex128), *args).compile().memory_analysis()
-        if stats is None:
-            raise ValueError("GATE tangential_head: matrix evaluation memory unavailable")
-        native = distrib_la.matmul_workspace_bytes_per_rank(
-            mesh_xy, (b.shape, (b.shape[0], b.shape[2], b.shape[1])), np.complex128,
-            backend=route[0], batched_route=route[1])
-        # A metal static row's dressing solve (metal_static_gamma_body) admits its own Dyson route.
-        name, _ = _reserve(meta, "head", resident,
-            3*stats.output_size_in_bytes+stats.temp_size_in_bytes+native)
-        ledger.live_stages = ambient+(name,)
-    # Each point's Gamma body is resident only while its 3x3 fold is formed;
-    # the mini-BZ cell averages of all points then share one draw
-    # (finalize_iteration_head_rows), bit-identical to one call per point.
+        v_gamma = QirrOperator.of(V_q).representative_row(0)
+        intraband = _metal_intraband(response)
+        static_flags = _static_rows(points, config, metal=intraband is not None)
+        static_metal_indices = [i for i, sf in enumerate(static_flags) if sf and intraband is not None]
+        dyn_indices = [i for i in range(len(points)) if i not in static_metal_indices]
+        resident = int(b.size*b.dtype.itemsize//mesh_xy.size + poles.size*8)
+        if dyn_indices:
+            if response.Y_x is None or response.Z_y is None:
+                raise ValueError("body-screened QSGW head requested without head/body wings")
+            if (int(v_gamma.shape[-2]) != int(response.Y_x.shape[-1])
+                    or int(v_gamma.shape[-1]) != int(response.Z_y.shape[-2])):
+                raise ValueError(
+                    "QSGW head-wing centroid extents do not match W(Gamma): "
+                    f"Y={response.Y_x.shape}, W={v_gamma.shape}, Z={response.Z_y.shape}")
+            perms, anti, has_sym = _gamma_stabilizer_tables(meta, header)
+            fold_fn = _factored_gamma_head_fold(mesh_xy, ordered=ordered, has_sym=has_sym)
+            all_dyn = len(dyn_indices) == len(points)
+            idx_arr = None if all_dyn else np.asarray(dyn_indices, dtype=np.int32)
+            z_dyn = jnp.asarray([nodes[i] for i in dyn_indices], dtype=jnp.complex128)
+            y_dyn = response.Y_x if all_dyn else response.Y_x[idx_arr]
+            z_y_dyn = response.Z_y if all_dyn else response.Z_y[idx_arr]
+            fold_dyn = fold_fn(
+                z_dyn, y_dyn, z_y_dyn, v_gamma, b, poles, counts,
+                jnp.asarray(perms, dtype=jnp.int32), jnp.asarray(anti, dtype=bool),
+                jnp.asarray(float(meta.cell_volume), dtype=jnp.float64),
+            )
+            s_direct_dyn = response.S_direct if all_dyn else response.S_direct[idx_arr]
+            if response.fold_scale is None:
+                s_eff_dyn = s_direct_dyn + fold_dyn
+            else:
+                fs_dyn = response.fold_scale if all_dyn else response.fold_scale[idx_arr]
+                s_eff_dyn = scaled_head_fold(s_direct_dyn, fold_dyn, fs_dyn)
+            for k, i in enumerate(dyn_indices):
+                factored_s_by_idx[i] = s_eff_dyn[k]
+        if static_metal_indices:
+            # A metal's static row dresses W(Gamma, 0) through metal_static_gamma_body
+            # (requires the single dense N_mu x N_mu matrix at z = 0). Reuse the
+            # compiled executable rather than discarding the AOT compile.
+            route = _gamma_gemm_route(mesh_xy, b.shape,
+                                      ledger.room_bytes_per_rank(ambient) - resident)
+            evaluate = _realized_gamma_body(mesh_xy, realize, route, ordered)
+            args = (b, poles, counts, v_gamma[None])
+            evaluate_compiled = evaluate.lower(jnp.asarray(1j, jnp.complex128), *args).compile()
+            stats = evaluate_compiled.memory_analysis()
+            if stats is None:
+                raise ValueError("GATE tangential_head: matrix evaluation memory unavailable")
+            native = distrib_la.matmul_workspace_bytes_per_rank(
+                mesh_xy, (b.shape, (b.shape[0], b.shape[2], b.shape[1])), np.complex128,
+                backend=route[0], batched_route=route[1])
+            name, _ = _reserve(meta, "head", resident,
+                3*stats.output_size_in_bytes+stats.temp_size_in_bytes+native)
+            ledger.live_stages = ambient+(name,)
+        else:
+            name, _ = _reserve(meta, "head", resident, 0)
+            ledger.live_stages = ambient+(name,)
+    # Non-static-metal rows already folded directly in O(3 N_mu K) above;
+    # any metal static row evaluates W(Gamma, 0) once via the retained executable.
+    # The mini-BZ cell averages of all points share one draw and one batched D2H transfer.
     terms = []
     with timing.section("head.sample_terms", announce=True,
                         label="tangential head sample terms"):
@@ -298,9 +497,19 @@ def build_tangential_head(handle, header, V_q, wfns, meta, config, *,
                 # macroscopic Coulomb term; a Schur fold here counts twice.
                 samples.append(response_samples[index])
                 continue
+            if full and index in factored_s_by_idx:
+                terms.append(dict(
+                    omega=complex(response.omegas[index]),
+                    static_row=bool(static_flags[index]),
+                    S_effective=factored_s_by_idx[index],
+                    static_kappa2=response.static_kappa2_bohr2,
+                    response_kind="full_local_fields",
+                    source_prefix="head_schur",
+                ))
+                continue
             total = None
             if full:
-                value = evaluate(jnp.asarray(nodes[index], jnp.complex128), *args)
+                value = evaluate_compiled(jnp.asarray(nodes[index], jnp.complex128), *args)
                 total = value[0]
             if response is None:
                 samples.append(head_resolver.at(point))
@@ -311,7 +520,9 @@ def build_tangential_head(handle, header, V_q, wfns, meta, config, *,
             if full:
                 del value
         if full and not micro:
-            del args, b, poles, counts
+            del b, poles, counts, factored_s_by_idx
+            if args is not None:
+                del args, evaluate_compiled
     if terms:
         rows = [t for t in terms if isinstance(t, dict)]
         with timing.section("head.cell_average", announce=True,

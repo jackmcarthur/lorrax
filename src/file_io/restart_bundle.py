@@ -2999,21 +2999,45 @@ def _parent_window_gather(nb: int, mesh: Mesh):
                    out_shardings=NamedSharding(mesh, P()))
 
 
+@functools.lru_cache(maxsize=8)
+def _parent_window_tile_squeeze(mesh: Mesh):
+    """Drop the size-1 slab axis of a 2D-sharded parent tile without moving bytes."""
+    from jax import shard_map
+    return jax.jit(shard_map(
+        lambda a: a[:, :, 0, :, :],
+        mesh=mesh,
+        in_specs=P(None, None, None, "x", "y"),
+        out_specs=P(None, None, "x", "y"),
+        check_vma=False))
+
+
+@functools.lru_cache(maxsize=8)
+def _parent_window_tile_reorder(mesh: Mesh):
+    """Drop the size-1 slab axis and permute parent rows locally on each 2D band tile."""
+    from jax import shard_map
+    return jax.jit(shard_map(
+        lambda a, inv: jnp.take(a[:, :, 0, :, :], inv, axis=1),
+        mesh=mesh,
+        in_specs=(P(None, None, None, "x", "y"), P()),
+        out_specs=P(None, None, "x", "y"),
+        check_vma=False))
+
+
 def read_dipole_parent_window(path, parent_rows, band_start, band_stop, *,
-                              nk_full, mesh: Mesh):
-    """Parent-indexed Cartesian velocity blocks ``(parent, cart, band, band)``.
+                              nk_full, mesh: Mesh, carrier: int | None = None):
+    """Parent-indexed Cartesian velocity blocks ``(parent, cart, band, band)`` or 2D-sharded tiles.
 
-    Read through SlabIO: one collective read of the parent rows, in which each
-    rank reads only its share of the band rows, then one all-gather of the
-    ``(3, n_parent, nb, nb)`` window.  The return is a host array on every
-    rank, element for element the h5py slice it replaces.  Before, every rank
-    read the whole window itself (``3 n_parent nb^2 16`` B per rank; the Fe
-    8^3 P64 head read it on 64 ranks, claim 2592).  COLLECTIVE over ``mesh``.
+    Read through SlabIO: one collective read of the parent rows.
 
-    Bytes per rank: the file read is ``48 n_parent nbp nb / P`` (``nbp`` = nb
-    rounded up to P); the gathered device window and the host return are
-    ``48 n_parent nb^2`` each, transient.  The caller's full-BZ unfold,
-    ``48 nk_tot nb^2``, is the larger object.
+    * When ``carrier`` is given (e.g. ``head_storage_extent(mesh, nb)``), each
+      rank reads ONLY its own ``(carrier/Px, carrier/Py)`` band tile via
+      ``partition_spec=P(None, None, 'x', 'y')`` (zero-padded past ``nb`` by
+      SlabIO) and returns a ``jax.Array`` of shape ``(3, n_parent, carrier,
+      carrier)`` at ``P(None, None, 'x', 'y')`` in the caller's ``parent_rows``
+      order.  Zero all-gather and ``O(1/P)`` memory per rank.
+    * When ``carrier`` is ``None`` (replicated host consumers such as
+      ``bandstructure.orbital``), reads ``P(None, None, ('x','y'), None)`` and
+      gathers the host ``(n_parent, 3, nb, nb)`` array.  COLLECTIVE over ``mesh``.
     """
     from runtime.padding import padded_axis
     from .dipole import DIPOLE_DATASET, require_dipole_format
@@ -3036,6 +3060,37 @@ def read_dipole_parent_window(path, parent_rows, band_start, band_stop, *,
     if sorted_rows.size and np.any(np.diff(sorted_rows) == 0):
         raise ValueError("dipole parent rows must be distinct")
     nb = b1 - b0
+    if carrier is not None:
+        c = int(carrier)
+        if c < nb:
+            raise ValueError(
+                f"dipole carrier {c} smaller than band window width {nb}")
+        if sorted_rows.size == 0:
+            return jnp.zeros((3, 0, c, c), dtype=np.complex128,
+                             device=NamedSharding(mesh, P(None, None, "x", "y")))
+        with SlabIO(path, mode="r", mesh=mesh) as io:
+            if (sorted_rows.size == int(nk_file)
+                    and np.array_equal(sorted_rows, np.arange(nk_file, dtype=np.int64))
+                    and np.array_equal(order, np.arange(nk_file, dtype=np.int64))):
+                # Contiguous full-BZ read in file order: one single contiguous hyperslab.
+                return io.read_slab(
+                    DIPOLE_DATASET,
+                    shape=(3, int(nk_file), c, c),
+                    offset=(0, 0, b0, b0),
+                    valid_shape=(3, int(nk_file), nb, nb),
+                    partition_spec=P(None, None, "x", "y"),
+                    dtype=np.complex128)
+            offsets = np.asarray([(0, int(r), b0, b0) for r in sorted_rows], np.int64)
+            valid = np.asarray([(3, 1, nb, nb)] * len(sorted_rows), np.int64)
+            v = io.read_slabs(DIPOLE_DATASET, shape=(3, 1, c, c),
+                              offsets=offsets, valid_shapes=valid,
+                              partition_spec=P(None, None, "x", "y"),
+                              window_axis=1, dtype=np.complex128)
+        if np.array_equal(order, np.arange(len(rows), dtype=np.int64)):
+            return _parent_window_tile_squeeze(mesh)(v)
+        inv = device_put_process_local(
+            np.argsort(order).astype(np.int32), NamedSharding(mesh, P()))
+        return _parent_window_tile_reorder(mesh)(v, inv)
     xy = tuple(mesh.axis_names)
     nbp = int(padded_axis(nb, mesh, name="dipole parent band rows").carrier)
     offsets = np.asarray([(0, int(r), b0, b0) for r in sorted_rows], np.int64)

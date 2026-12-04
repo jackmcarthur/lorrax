@@ -776,13 +776,9 @@ def solve_parent_pencil(points, q, o, d, infinity, active, *, eigh, matmul,
             pencil, active, eigh=eigh, matmul=matmul, gates=gates, keep_budget=keep_budget,
             rounding=rounding)
         model, zero = apply_tangential_zero_policy(model, gates=gates)
-        # E selects the infinity block, the last columns of X.
-        side, width = pencil[0].shape[-1], infinity[0].shape[-1]
-        selector = (jnp.arange(side)[:, None] == jnp.arange(side - width, side)[None, :])
-        # One selector per parent: the whole-mesh service matmul does not broadcast batches.
-        selector = jnp.broadcast_to(selector, (pencil[0].shape[0],) + selector.shape)
-        retained = retained_moment_identity(pencil, coefficients, model, selector.astype(jnp.complex128),
-                                            matmul=matmul)
+        # The infinity block occupies the last r_inf columns of X; slice directly.
+        retained = retained_moment_identity(pencil, coefficients, model,
+                                            int(infinity[0].shape[-1]), matmul=matmul)
         signed = ()
     result = model, signed, (reduction, zero, retained)
     if retain_span:
@@ -1030,6 +1026,10 @@ def _round_check_equations(model, signed, inverse, wc, dw, z, eta, m1, m3, qi,
         slopes = -weights ** 2
         moment_model = model
 
+    # Face programs pass a bound Plan.batched carrying the 2D mesh; local batch
+    # checks pass a plain rank-local function inside shard_map (mesh is None).
+    face_mesh = getattr(getattr(eigh, "__self__", None), "mesh", None)
+
     def sample(args):
         weight, slope, w, d = args
         errors, reciprocity, predicted = [], [], []
@@ -1040,7 +1040,7 @@ def _round_check_equations(model, signed, inverse, wc, dw, z, eta, m1, m3, qi,
                           / jnp.maximum(jnp.linalg.norm(exact),
                                         jnp.finfo(jnp.float64).tiny))
             reciprocity.append({} if ordered else
-                tangential_reciprocity(value, exact, gates=gates))
+                tangential_reciprocity(value, exact, gates=gates, mesh=face_mesh))
             if return_samples:
                 predicted.append(value)
         result = (jnp.stack(errors), jax.tree.map(lambda *v: jnp.stack(v), *reciprocity))

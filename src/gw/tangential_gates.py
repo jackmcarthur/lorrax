@@ -58,14 +58,19 @@ def retained_moment_identity(pencil, coefficients, model, infinity_selector, *, 
     retained latent states, not the discarded original infinity components.
 
     ``pencil=(G,H,O)`` has face tiles [b,R,R]/[b,n,R]; coefficients is
-    [b,R,Kp], model=(b,Lambda,active), and infinity_selector E [b,R,r_inf].
+    [b,R,Kp], model=(b,Lambda,active), and ``infinity_selector`` is either an
+    integer trailing-column count ``r_inf`` (selecting ``G[..., -r_inf:]``
+    directly without a selector GEMM) or an explicit matrix E [b,R,r_inf].
     All arrays are complex128 face tiles except replicated real Lambda and
     boolean active. Returns relative Frobenius defects, one per q and moment.
     """
     g, h, _ = pencil
     _, poles, active = model
     y = coefficients * active[:, None, :]
-    a = matmul(y, matmul(g, infinity_selector), transa="C")
+    g_inf = (g[..., -int(infinity_selector):]
+             if isinstance(infinity_selector, (int, np.integer))
+             else matmul(g, infinity_selector))
+    a = matmul(y, g_inf, transa="C")
     projected = matmul(y, a)
     rows = {}
     for name, operator, weight in (("M1", g, jnp.ones_like(poles)), ("M3", h, poles)):
@@ -233,7 +238,7 @@ def passivity_refusal(passive, slot, q, *, gates, eta_ev, ordered, gate_hash):
         "  why:  passive screening")
 
 
-def tangential_reciprocity(value, reference, *, gates):
+def tangential_reciprocity(value, reference, *, gates, mesh=None):
     """Check W(s).T=W(s) where held input data have this extra symmetry.
 
     ``value`` and ``reference`` are matching [...,n,n] complex128 response
@@ -243,11 +248,41 @@ def tangential_reciprocity(value, reference, *, gates):
     s axis is equivalent to entrywise realness on the negative s axis.
     Scalar TRS alone does not impose this symmetry at a generic fixed q.
     This is a sampled model gate, not a certificate at every frequency.
+    When ``value`` is 2D-sharded across ``('x', 'y')`` (``mesh`` passed or
+    read from ``value``), the transpose runs via ``to_transpose_partner``
+    inside ``shard_map`` so GSPMD never replicates the full matrix.
     """
+    from common.collectives import xy_tile_mesh
     threshold = gates["model_reciprocity"]["threshold"]
-    def defect(a):
-        return jnp.linalg.norm(a-jnp.swapaxes(a, -1, -2), axis=(-2, -1)) / jnp.maximum(
-            jnp.linalg.norm(a, axis=(-2, -1)), jnp.finfo(jnp.float64).tiny)
+    xy_mesh = mesh if mesh is not None else xy_tile_mesh(value)
+    if xy_mesh is not None:
+        from jax import shard_map
+        from jax.sharding import PartitionSpec as P
+        from lxkit import ordered_psum
+        from common.collectives import to_transpose_partner
+        p = int(xy_mesh.shape["x"])
+        if int(xy_mesh.shape["y"]) != p:
+            raise ValueError(
+                f"tangential_reciprocity: mesh {dict(xy_mesh.shape)} is not square")
+        spec = P(*((None,) * (value.ndim - 2)), "x", "y")
+        out_spec = P(*((None,) * (value.ndim - 2)))
+
+        def defect(a):
+            def _local(t):
+                diff = t - to_transpose_partner(jnp.swapaxes(t, -1, -2), p)
+                sums = jnp.stack((
+                    jnp.sum(jnp.real(diff * jnp.conj(diff)), axis=(-2, -1)),
+                    jnp.sum(jnp.real(t * jnp.conj(t)), axis=(-2, -1)),
+                ))
+                num2, den2 = ordered_psum(sums, ("x", "y"))
+                return jnp.sqrt(num2) / jnp.maximum(
+                    jnp.sqrt(den2), jnp.finfo(jnp.float64).tiny)
+            return shard_map(_local, mesh=xy_mesh, in_specs=spec,
+                             out_specs=out_spec, check_vma=False)(a)
+    else:
+        def defect(a):
+            return jnp.linalg.norm(a - jnp.swapaxes(a, -1, -2), axis=(-2, -1)) / jnp.maximum(
+                jnp.linalg.norm(a, axis=(-2, -1)), jnp.finfo(jnp.float64).tiny)
     exact, measured = defect(reference), defect(value)
     applicable = exact <= threshold["reference_relative_max"]
     passed = (jnp.isfinite(exact) & jnp.isfinite(measured)

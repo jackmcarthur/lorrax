@@ -567,24 +567,40 @@ def _shape(mesh, spec, shape):
 def _read_programs(st):
     """The store read's executed device phases and full allocated-slot peak.
 
-    Host placement first uploads its mu-owned tile; disk placement returns a
-    q-owned slab. Both preserve ``n_batch*b`` slots until the final packed gather.
-    In particular neither intermediate is bounded by the smaller returned tile.
+    Host placement first uploads its mu-owned tile; disk placement reads a
+    slab.  Both preserve ``n_batch*b`` slots until the final packed gather.
+    When ``st._read_layout == 'face'`` (used by face-factor channels so
+    ``Q < P`` such as Gamma-only ``Q = 1, P = 64`` never funnels all ``P``
+    ranks' rows onto rank 0), the tile stays strictly ``O(1/P)`` per rank
+    through the read and lands directly at ``P(None, 'x', 'y')``.
     """
     slots = st.n_batch * st.b
-    key = ('store_read', _mesh_id(st.mesh), st.placement, st.Q, st.Q_pad,
+    layout = getattr(st, '_read_layout', 'q')
+    key = ('store_read', _mesh_id(st.mesh), st.placement, layout, st.Q, st.Q_pad,
            slots, st.mu_pad, st.g_tile)
     if key not in _kernel_cache:
-        if st.placement == 'host':
-            raw = _shape(st.mesh, P(None, _XY, None), (st.Q, slots, st.g_tile))
-            move = _rows_to_q_local(st.mesh, st.P, st.n_batch, st.c, slots, st.q_axis)
-        else:
-            raw = _shape(st.mesh, P(None, _XY, None, None), (1, st.Q_pad, slots, st.g_tile))
-            move = _disk_tile(st.mesh, slots)
-        first, moved = _compile_phase(move, raw)
         pfs = jax.ShapeDtypeStruct((st.mu_pad,), jnp.int32,
-                                  sharding=NamedSharding(st.mesh, P()))
-        second, tile = _compile_phase(_slots_to_packed(st.mesh), moved, pfs)
+                                   sharding=NamedSharding(st.mesh, P()))
+        if layout == 'face':
+            if st.placement == 'host':
+                raw = _shape(st.mesh, P(None, _XY, None), (st.Q, slots, st.g_tile))
+                move = _rows_to_face_slots(st.mesh, st.Q, slots, st.g_tile, from_disk=False)
+            else:
+                raw = _shape(st.mesh, P(None, None, _XY, None), (1, st.Q, slots, st.g_tile))
+                move = _rows_to_face_slots(st.mesh, st.Q, slots, st.g_tile, from_disk=True)
+            first, moved = _compile_phase(move, raw)
+            second, tile = _compile_phase(
+                _face_slots_to_packed(st.mesh, st.Q, slots, st.mu_pad, st.g_tile),
+                moved, pfs)
+        else:
+            if st.placement == 'host':
+                raw = _shape(st.mesh, P(None, _XY, None), (st.Q, slots, st.g_tile))
+                move = _rows_to_q_local(st.mesh, st.P, st.n_batch, st.c, slots, st.q_axis)
+            else:
+                raw = _shape(st.mesh, P(None, _XY, None, None), (1, st.Q_pad, slots, st.g_tile))
+                move = _disk_tile(st.mesh, slots)
+            first, moved = _compile_phase(move, raw)
+            second, tile = _compile_phase(_slots_to_packed(st.mesh), moved, pfs)
         peak = max(_local_bytes(raw) + _new_bytes(first),
                    _local_bytes(raw) + _local_bytes(moved) + _local_bytes(pfs) + _new_bytes(second))
         _kernel_cache[key] = first, second, tile, peak
@@ -720,6 +736,13 @@ class ZStore:
         if pfs.shape != (self.mu_pad,):
             raise ValueError(f"ZStore: packed_from_slot has shape {pfs.shape}")
         self._pfs = pfs
+        # Rank-major source index for direct O(1/P) host->face reads without q-local funnel.
+        nc = self.n_batch * self.c
+        self._face_host_pfs = np.where(
+            pfs >= 0,
+            ((pfs // self.c) % self.P) * nc + (pfs // self.b) * self.c + (pfs % self.c),
+            -1).astype(np.int32)
+        self._read_layout = 'q'
         self.bytes_written = 0
         self.bytes_read = 0
         self.t_write = 0.0
@@ -777,16 +800,23 @@ class ZStore:
 
     # -- read -------------------------------------------------------------
     def read_tile(self, t: int) -> jax.Array:
-        """G tile ``t``, q-local (see class doc)."""
+        """G tile ``t``, q-local or directly on the face (``self._read_layout``)."""
         t0 = time.perf_counter()
         t = int(t)
         move, pack, _tile, _peak = _read_programs(self)
+        face_layout = getattr(self, '_read_layout', 'q') == 'face'
         if self.placement == 'disk':
             self._io.sync_writes()
-            raw = self._io.read_slab(
-                'Z', shape=(1, self.Q_pad, self.n_batch * self.b, self.g_tile),
-                offset=(t, 0, 0, 0), mesh=self.mesh,
-                partition_spec=P(None, _XY, None, None))
+            if face_layout:
+                raw = self._io.read_slab(
+                    'Z', shape=(1, self.Q, self.n_batch * self.b, self.g_tile),
+                    offset=(t, 0, 0, 0), mesh=self.mesh,
+                    partition_spec=P(None, None, _XY, None))
+            else:
+                raw = self._io.read_slab(
+                    'Z', shape=(1, self.Q_pad, self.n_batch * self.b, self.g_tile),
+                    offset=(t, 0, 0, 0), mesh=self.mesh,
+                    partition_spec=P(None, _XY, None, None))
             out = move(raw)
         else:
             nc = self.n_batch * self.c
@@ -798,7 +828,9 @@ class ZStore:
         # Store slot order → packed centroid order (a prefix for contiguous
         # batches, a gather for orbit batches).
         from common.collectives import device_put_process_local
-        pfs = device_put_process_local(self._pfs, NamedSharding(self.mesh, P()))
+        src_pfs = (self._face_host_pfs if (face_layout and self.placement == 'host')
+                   else self._pfs)
+        pfs = device_put_process_local(src_pfs, NamedSharding(self.mesh, P()))
         out = pack(out, pfs)
         # Not blocked: the caller prefetches tile t+1 behind tile t's work.
         self.bytes_read += self.Q * self.mu_pad * self.g_tile * 16
@@ -872,6 +904,61 @@ def _disk_tile(mesh, mu_pad):
     return fn
 
 
+def _rows_to_face_slots(mesh, Q, slots, g_tile, *, from_disk: bool):
+    """μ-sharded ``(Q, slots, g_tile)`` at ``P(None, _XY, None)`` → ``P(None, 'x', 'y')``
+    in ONE ``'y'`` all-to-all (strictly ``O(1/P)`` per rank for every ``Q`` including ``Q = 1``)."""
+    key = ('rows_to_face_slots', _mesh_id(mesh), int(Q), int(slots), int(g_tile), bool(from_disk))
+    fn = _kernel_cache.get(key)
+    if fn is None:
+        py = int(mesh.shape['y'])
+        in_spec = P(None, None, _XY, None) if from_disk else P(None, _XY, None)
+
+        @partial(shard_map, mesh=mesh, in_specs=(in_spec,),
+                 out_specs=P(None, 'x', 'y'), check_vma=False)
+        def _f(x):
+            if from_disk:
+                x = x[0]                                    # (Q, slots/P, g_tile)
+            if py == 1:
+                return x
+            return jax.lax.all_to_all(x, 'y', split_axis=2, concat_axis=1, tiled=True)
+        fn = jax.jit(_f)
+        _kernel_cache[key] = fn
+    return fn
+
+
+def _face_slots_to_packed(mesh, Q, slots, mu_pad, g_tile):
+    """Permute/crop ``(Q, slots, g_tile)`` → ``(Q, mu_pad, g_tile)`` on ``P(None, 'x', 'y')``
+    in strictly ``O(1/P)`` memory per rank using two ``'x'`` all-to-alls."""
+    key = ('face_slots_to_packed', _mesh_id(mesh), int(Q), int(slots), int(mu_pad), int(g_tile))
+    fn = _kernel_cache.get(key)
+    if fn is None:
+        px, py = int(mesh.shape['x']), int(mesh.shape['y'])
+        m_y = int(g_tile) // py
+        M = int(Q) * m_y
+        M_pad = -(-M // px) * px
+        spec = P(None, 'x', 'y')
+
+        @partial(shard_map, mesh=mesh, in_specs=(spec, P()),
+                 out_specs=spec, check_vma=False)
+        def _g(x, pfs):                                     # x: (Q, slots/px, g_tile/py)
+            if px == 1:
+                y = jnp.take(x, jnp.clip(pfs, 0, None), axis=1)
+                return jnp.where((pfs >= 0)[None, :, None], y, 0)
+            flat = jnp.moveaxis(x, 1, 0).reshape(int(slots) // px, M)
+            if M_pad > M:
+                flat = jnp.pad(flat, ((0, 0), (0, M_pad - M)))
+            flat = jax.lax.all_to_all(flat, 'x', split_axis=1, concat_axis=0, tiled=True)
+            gathered = jnp.take(flat, jnp.clip(pfs, 0, None), axis=0)
+            gathered = jnp.where((pfs >= 0)[:, None], gathered, 0)
+            out = jax.lax.all_to_all(gathered, 'x', split_axis=0, concat_axis=1, tiled=True)
+            if M_pad > M:
+                out = out[:, :M]
+            return jnp.moveaxis(out.reshape(int(mu_pad) // px, int(Q), m_y), 0, 1)
+        fn = jax.jit(_g)
+        _kernel_cache[key] = fn
+    return fn
+
+
 # ---------------------------------------------------------------------------
 # ζ held as (Z store, C⁺): formed tile by tile, never materialized whole
 # ---------------------------------------------------------------------------
@@ -923,6 +1010,10 @@ class ZetaG:
         self.L_q, self.lu_piv = L_q, lu_piv
         # The hoisted transverse LU travels as (LU, pivots): the 'lu' seam.
         self.solver_kind = 'lu' if lu_piv is not None else str(solver_kind)
+        if self.solver_kind in _FACE_KINDS and (store.g_tile % int(mesh.shape['y']) == 0):
+            # Read tiles directly into P(None, 'x', 'y') in O(1/P) memory per rank:
+            # prevents the Q < P (e.g. Gamma-only Q=1, P=64) rank-0 O(P) funnel.
+            store._read_layout = 'face'
         self.batched_route = str(batched_route)
         self.n_rmu_solve = int(n_rmu_solve)
         self.n_rmu = int(n_rmu)
@@ -1102,11 +1193,18 @@ class ZetaG:
                  _shape(mesh, P(None, _XY, None), (Q, mu, int(sl.shape[1]))))
         zeros = _zero_program(carry)
         _, _, tile_shape, read_peak = _read_programs(st)
-        e1, face = _compile_phase(to_face, tile_shape)
-        e2, applied = _compile_phase(apply, self.factor, face)
-        e3, outputs = _compile_phase(acc, applied, v, ngk, sl, jnp.int32(0), *carry)
-        step = max(_new_bytes(e1), _local_bytes(face) + _new_bytes(e2),
-                   _local_bytes(applied) + _new_bytes(e3))
+        direct_face = getattr(st, '_read_layout', 'q') == 'face'
+        if direct_face:
+            e1, face = None, tile_shape
+            e2, applied = _compile_phase(apply, self.factor, face)
+            e3, outputs = _compile_phase(acc, applied, v, ngk, sl, jnp.int32(0), *carry)
+            step = max(_new_bytes(e2), _local_bytes(applied) + _new_bytes(e3))
+        else:
+            e1, face = _compile_phase(to_face, tile_shape)
+            e2, applied = _compile_phase(apply, self.factor, face)
+            e3, outputs = _compile_phase(acc, applied, v, ngk, sl, jnp.int32(0), *carry)
+            step = max(_new_bytes(e1), _local_bytes(face) + _new_bytes(e2),
+                       _local_bytes(applied) + _new_bytes(e3))
         tail, tail_peak = _tail_plan([self], [carry[0]] if with_v else [],
                                       [carry[1]] if with_v else [], q_owned=False)
         writer = _write_program(self, outputs[2], q_owned=False) if zeta_io is not None else None
@@ -1118,7 +1216,8 @@ class ZetaG:
         for t in range(st.n_Gt):
             Zt = nxt
             nxt = st.read_tile(t + 1) if t + 1 < st.n_Gt else None
-            V, S, zt = e3(e2(self.factor, e1(Zt)), v, ngk, sl, jnp.int32(t), V, S)
+            Z_face = Zt if direct_face else e1(Zt)
+            V, S, zt = e3(e2(self.factor, Z_face), v, ngk, sl, jnp.int32(t), V, S)
             if zeta_io is not None:      # zt is already in the writer's layout (P(None,('x','y'),None), Q rows)
                 self._write_tile(zeta_io, zt, t * st.g_tile, program=writer[0])
                 if st.placement == 'disk':
@@ -1231,7 +1330,10 @@ def _face_kernels(mesh, Q, g_tile, with_v, inverse=False):
     # (distrib_la.matmul.staged_fits: compiled; Q < P only within its small-matrix cap), else the face SUMMA.
     # The default staged route put a whole B (mu x mu) and Z tile on one rank at Q = 1.
     from common.gpu_utils import shared_device_room
-    room = int(shared_device_room("isdf zeta face apply"))
+    raw_room = int(shared_device_room("isdf zeta face apply"))
+    # Quantize multi-GiB room budgets into 256 MiB buckets (rounding down) so
+    # free-HBM jitter does not cause cache misses; keep tiny test rooms exact.
+    room = raw_room if raw_room < (1 << 28) else (raw_room >> 28) << 28
     key = ('face', _mesh_id(mesh), int(Q), int(g_tile), bool(with_v), room, bool(inverse))
     hit = _kernel_cache.get(key)
     if hit is not None:
@@ -1387,9 +1489,14 @@ def _contract_v_group_face(zetas, pairs, v_tables, keep, t0):
         elif z.solver_kind in _FACE_KINDS:
             to_face, apply = _face_kernels(
                 mesh, Q, st0.g_tile, False, inverse=z.solver_kind == 'inverse')[:2]
-            move, value = _compile_phase(to_face, tile)
-            solve, applied = _compile_phase(apply, z.factor, value)
-            chain = max(_new_bytes(move), _local_bytes(value) + _new_bytes(solve))
+            if getattr(z.store, '_read_layout', 'q') == 'face':
+                move = None
+                solve, applied = _compile_phase(apply, z.factor, tile)
+                chain = _new_bytes(solve)
+            else:
+                move, value = _compile_phase(to_face, tile)
+                solve, applied = _compile_phase(apply, z.factor, value)
+                chain = max(_new_bytes(move), _local_bytes(value) + _new_bytes(solve))
         else:
             raise ValueError(f"unknown grouped zeta factor {z.solver_kind!r}")
         peak = max(peak, held + read_peak, held + _local_bytes(tile) + chain)
@@ -1407,7 +1514,7 @@ def _contract_v_group_face(zetas, pairs, v_tables, keep, t0):
         for z, (move, solve) in zip(zetas, programs):
             Z = z.store.read_tile(t)
             zt.append(move(solve(z.factor, Z, qngk, jnp.int32(t))) if z.solver_kind == 'lu'
-                      else solve(z.factor, move(Z)))
+                      else solve(z.factor, Z if move is None else move(Z)))
             del Z
         zt = tuple(zt)
         V, S = step(zt, v, ngk, sl, jnp.int32(t), V, S)

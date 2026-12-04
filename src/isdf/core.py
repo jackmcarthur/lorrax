@@ -86,6 +86,17 @@ def _ordered_pair_normal_equations(normal_eq, q_neg_idx):
 	return normal_eq + jnp.conj(jnp.take(normal_eq, q_neg_idx, axis=0))
 
 
+@lru_cache(maxsize=16)
+def _ordered_pair_normal_equations_sharded_kernel(mesh, spec):
+	"""Cached rank-local LR+RL completion kernel for leading-replicated q arrays."""
+	def _local(c, idx):
+		return c + jnp.conj(jnp.take(c, idx, axis=0))
+
+	return jax.jit(shard_map(
+		_local, mesh=mesh, in_specs=(spec, P()),
+		out_specs=spec, check_vma=False), donate_argnums=(0,))
+
+
 def _ordered_pair_normal_equations_sharded(normal_eq, q_neg_idx, sharding):
 	"""The same sum on a carrier whose leading q axis is replicated: rank-local.
 
@@ -93,15 +104,8 @@ def _ordered_pair_normal_equations_sharded(normal_eq, q_neg_idx, sharding):
 	``(mu_X, nu_Y)`` tile from its own rows; the elementwise conjugate keeps
 	the tile in place.  No cross-rank value is formed (2026-09-21).
 	"""
-	spec = sharding.spec
-
-	def _local(c, idx):
-		return c + jnp.conj(jnp.take(c, idx, axis=0))
-
-	kernel = jax.jit(shard_map(
-		_local, mesh=sharding.mesh, in_specs=(spec, P()),
-		out_specs=spec, check_vma=False), donate_argnums=(0,))
-	return kernel(normal_eq, q_neg_idx)
+	return _ordered_pair_normal_equations_sharded_kernel(
+		sharding.mesh, sharding.spec)(normal_eq, q_neg_idx)
 
 
 def complete_ordered_pair_normal_equations(normal_eq, q_neg_idx):
@@ -788,21 +792,18 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT)
     def price(rounds, phase):
         key = rounds, phase
         if key not in prices:
-            eig, program, first, whole, runner = prepare(rounds)
+            eig, program, get_phase = prepare(rounds)
+            compiled = get_phase(phase)
             route = eig.stack_route(C_q.shape, C_q.dtype, traced=False)
             local = (eig.is_native or eig.backend == 'one_device'
                 or phase == 'first' and route.route == ROUTE_BATCH_RESHARD)
             native = _charge_factor_workspace(eig, C_q.shape, C_q.dtype,
                                                first=phase == 'first', rounds=rounds)
-            priced = compiled_price(compiled=first if phase == 'first' else whole, extra=native,
+            priced = compiled_price(compiled=compiled, extra=native,
                 ranks=int(mesh_xy.size), face=True, contexts=int(mesh_xy.size) > 1,
                 source=f"complete Cplus {phase} program plus queried native workspace")
             prices[key] = replace(priced, whole=int(n) if local else 0)
         return prices[key]
-
-    def first_with_backup(rounds):
-        quoted = max((price(rounds, 'first'), price(rounds, 'whole')), key=lambda p: p.bytes())
-        return replace(quoted, whole=price(rounds, 'first').whole)
 
     eig = prepare(None)[0]
     route = eig.stack_route(C_q.shape, C_q.dtype, traced=False)
@@ -812,11 +813,15 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT)
                        if r > route.rounds and share < route.per_rank]
     names = {r: 'first' if r is None else f'{r} rounds' for r in candidates}
     chosen = memory.admit("charge Cplus factor",
-        [(names[r], lambda r=r: first_with_backup(r)) for r in candidates]
+        [(names[r], lambda r=r: price(r, 'first')) for r in candidates]
         + [('whole', lambda: price(None, 'whole'))], int(room))
     rounds = next((r for r in candidates if names[r] == chosen), None)
-    eig, program, first, whole, runner = prepare(rounds)
-    B, figures = (program.finish((C_q,), whole(C_q)) if chosen == 'whole' else runner(C_q))
+    eig, program, get_phase = prepare(rounds)
+    if chosen == 'whole':
+        B, figures = program.finish((C_q,), get_phase('whole')(C_q))
+    else:
+        # Compile the whole-mesh retry lazily only if the first attempt's check fails.
+        B, figures = program.runner(get_phase('first'))(C_q)
     cplus.report(figures, rcond=rcond, n_log=n_log)
     return B
 
@@ -836,11 +841,13 @@ def _charge_factor_workspace(eig, shape, dtype, *, first, rounds=None):
 
 
 def _charge_factor_program(C_q, mesh_xy, n_log, rcond, room, rounds=None):
-    """The single factor equation, compiled once per class of equivalent room decisions."""
+    """The single factor equation, compiling each phase lazily once per room class."""
     from distrib_la import checked_program, plan, room_class, RoomExhausted
     from isdf import cplus
     nq, n, _ = C_q.shape
     face, rep = NamedSharding(mesh_xy, P(None, 'x', 'y')), NamedSharding(mesh_xy, P())
+    # Abstract operand so lazy compilation never retains a reference to concrete C_q.
+    abstract_c = jax.ShapeDtypeStruct(C_q.shape, C_q.dtype, sharding=C_q.sharding)
     key = (_mesh_key(mesh_xy), tuple(C_q.shape), str(C_q.dtype), str(getattr(C_q, 'format', None)),
            C_q.sharding, int(n_log), float(rcond), rounds,
            room if isinstance(room, RoomExhausted) else None)
@@ -854,9 +861,16 @@ def _charge_factor_program(C_q, mesh_xy, n_log, rcond, room, rounds=None):
             B, figures = cplus.factor(C, rcond=rcond, rank_log=True, n_log=n_log,
                 eigh=lambda c: eig.batched(c, cut=rcond, _rounds=rounds))
             return B, figures
-        first, _ = _fn.compiled(C_q)
-        whole = _fn.lower(C_q).compile()
-        return eig, _fn, first, whole, _fn.runner(first, retry=whole)
+        compiled = {}
+
+        def get_phase(phase):
+            ex = compiled.get(phase)
+            if ex is None:
+                ex = _fn.compiled(abstract_c)[0] if phase == 'first' else _fn.lower(abstract_c).compile()
+                compiled[phase] = ex
+            return ex
+
+        return eig, _fn, get_phase
 
     return room_class(_charge_face_cache, key, int(room), build)
 
@@ -1138,16 +1152,11 @@ def transverse_factor_layout(nq: int, n_rmu: int, mesh_xy: Mesh, n_rmu_logical: 
         int(shared_device_room("transverse zeta factor")))
 
 
-def _factor_c_q_transverse_inverse(C_q: jax.Array, mesh_xy: Mesh, n_rmu_logical: int):
-    """The mesh route of the transverse factor: C_reg⁻¹ [nq, n, n] on the face, with the same
-    sign-aware ridge on the logical block as the LU route and a zero pad block (ζ pad rows
-    zero), by distrib_la's mesh LU solve against I. Returns ``(C⁻¹, figures)``, the per-q
-    ``[eta, kappa]`` of :func:`_transverse_lu_math` on the logical block."""
-    import distrib_la
-    from common.gpu_utils import shared_device_room
-    nq, n, _ = C_q.shape
-    n_log = int(n_rmu_logical)
+@lru_cache(maxsize=16)
+def _transverse_inverse_kernels(mesh_xy: Mesh, n: int, n_log: int):
+    """Hoisted JIT kernels for :func:`_factor_c_q_transverse_inverse`."""
     face = NamedSharding(mesh_xy, P(None, 'x', 'y'))
+    rep = NamedSharding(mesh_xy, P())
     # Masks are traced iotas, never host constants: an (n, n) constant is a whole n^2 per rank.
     masks = lambda: (lambda live: (live, live[:, None] & live[None, :]))(jnp.arange(n) < n_log)
 
@@ -1158,15 +1167,10 @@ def _factor_c_q_transverse_inverse(C_q: jax.Array, mesh_xy: Mesh, n_rmu_logical:
         ridge = _transverse_lu_ridge(trace, n_log)
         C = C + ridge[:, None, None] * jnp.diag(live.astype(C.dtype))[None]
         return C, jnp.broadcast_to(jnp.eye(n, dtype=C.dtype), C.shape)
-    C_reg, eye = ridged(C_q)
-    lu = distrib_la.plan("solve_lu", mesh_xy, backend="distributed", n=int(n),
-                         batched_route="auto",
-                         budget_bytes=shared_device_room("transverse zeta inverse"))
-    # The solve consumes its operands (LU in place of A, X of B): it gets a copy of C_reg,
-    # which the probe below reads.
-    inverse = lu.batched(jax.jit(jnp.copy, out_shardings=face)(C_reg), eye)
 
-    @partial(jax.jit, out_shardings=(face, NamedSharding(mesh_xy, P())))
+    copy_face = jax.jit(jnp.copy, out_shardings=face)
+
+    @partial(jax.jit, out_shardings=(face, rep))
     def figures(C, X):
         live, block = masks()
         X = jnp.where(block[None], X, 0)
@@ -1180,6 +1184,26 @@ def _factor_c_q_transverse_inverse(C_q: jax.Array, mesh_xy: Mesh, n_rmu_logical:
         eta = norm(r) / (norm(Cl) * norm(x) + norm(b))
         kappa = jax.vmap(lambda c, inv: _kappa_1_lower(c, lambda v: inv @ v, n_log))(Cl, X)
         return X, jnp.stack([eta.astype(jnp.float64), kappa], axis=-1)
+
+    return ridged, copy_face, figures
+
+
+def _factor_c_q_transverse_inverse(C_q: jax.Array, mesh_xy: Mesh, n_rmu_logical: int):
+    """The mesh route of the transverse factor: C_reg⁻¹ [nq, n, n] on the face, with the same
+    sign-aware ridge on the logical block as the LU route and a zero pad block (ζ pad rows
+    zero), by distrib_la's mesh LU solve against I. Returns ``(C⁻¹, figures)``, the per-q
+    ``[eta, kappa]`` of :func:`_transverse_lu_math` on the logical block."""
+    import distrib_la
+    from common.gpu_utils import shared_device_room
+    _, n, _ = C_q.shape
+    ridged, copy_face, figures = _transverse_inverse_kernels(mesh_xy, int(n), int(n_rmu_logical))
+    C_reg, eye = ridged(C_q)
+    lu = distrib_la.plan("solve_lu", mesh_xy, backend="distributed", n=int(n),
+                         batched_route="auto",
+                         budget_bytes=shared_device_room("transverse zeta inverse"))
+    # The solve consumes its operands (LU in place of A, X of B): it gets a copy of C_reg,
+    # which the probe below reads.
+    inverse = lu.batched(copy_face(C_reg), eye)
     return figures(C_reg, inverse)
 
 

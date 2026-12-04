@@ -11,7 +11,8 @@ sample only, so the producer selects them and stores the states
 
 from __future__ import annotations
 
-from functools import lru_cache
+import math
+from functools import lru_cache, partial
 
 import distrib_la
 import jax
@@ -275,21 +276,283 @@ def _role_entries(recipe):
     return entries
 
 
+#: Minimum matrix size and power iterations for deterministic block subspace
+#: iteration (randomized SVD) in line-direction selection. Replaces full
+#: O(N_mu^3) dense eigh(W^H W) with O(N_mu^2 r) batched GEMMs + tall-skinny QR
+#: + tiny r x r SVD whenever the oversampled target rank is well below N_mu/2.
+_RSVD_MIN_N = 64
+_RSVD_POWER_STEPS = 6
+_RSVD_SEED = 20261203
+
+
+def _close_rsvd_cut(row, count, multiplet_tol):
+    """Expand ``count`` over any degenerate boundary multiplet (matches distrib_la.polar)."""
+    n = len(row)
+    while 0 < count < n and (row[count - 1] - row[count]) <= multiplet_tol * row[count - 1]:
+        count += 1
+    return count
+
+
+@lru_cache(maxsize=32)
+def _rsvd_batch_kernel(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_STEPS):
+    """Deterministic rank-local block subspace iteration for batch-layout W ``[B, n, n]``.
+
+    Runs ``n_power`` iterations of ``V <- orth(W^H (W V))`` (one QR per
+    ``W^H W`` pair -> exponent ``2*n_power`` on the subspace angle with half
+    the QR calls), then exact Rayleigh-Ritz ``Q_y, R_y = qr(W V)``,
+    ``svd(R_y)`` without squaring ``W`` in the final projection.
+    """
+    from jax import shard_map
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    py = int(mesh.shape["y"])
+    batch = P(("x", "y"), None, None)
+    rep = NamedSharding(mesh, P())
+    out_v = NamedSharding(mesh, batch)
+
+    def _local(w_loc, real_rows):
+        local_b = int(w_loc.shape[0])
+        r = jax.lax.axis_index("x") * py + jax.lax.axis_index("y")
+        live = (r * local_b + jnp.arange(local_b)) < real_rows
+        w = jnp.where(live[:, None, None], w_loc, 0.0)
+        wh = jnp.conj(jnp.swapaxes(w, -1, -2))
+        k1, k2 = jax.random.split(jax.random.PRNGKey(_RSVD_SEED))
+        omega = (jax.random.normal(k1, (n, ell), dtype=jnp.float64)
+                 + 1j * jax.random.normal(k2, (n, ell), dtype=jnp.float64)) / jnp.sqrt(2.0)
+        qr_batch = jax.vmap(lambda a: jnp.linalg.qr(a, mode="reduced"))
+        v, _ = qr_batch(jnp.matmul(wh, jnp.matmul(w, omega[None])))
+        for _ in range(n_power - 1):
+            v, _ = qr_batch(jnp.matmul(wh, jnp.matmul(w, v)))
+        _, r_mat = qr_batch(jnp.matmul(w, v))
+        _, s_loc, vh_r = jax.vmap(lambda a: jnp.linalg.svd(a, full_matrices=False))(r_mat)
+        v_loc = jnp.matmul(v, jnp.conj(jnp.swapaxes(vh_r, -1, -2)))
+        s_loc = jnp.where(live[:, None], s_loc, 0.0)
+        v_loc = jnp.where(live[:, None, None], v_loc, 0.0)
+        s_all = jax.lax.all_gather(s_loc, ("x", "y"), axis=0, tiled=True)
+        return s_all, v_loc
+
+    mapped = shard_map(_local, mesh=mesh, in_specs=(batch, P()),
+                       out_specs=(P(), batch), check_vma=False)
+    return jax.jit(mapped, out_shardings=(rep, out_v))
+
+
+@lru_cache(maxsize=32)
+def _rsvd_select_batch_columns(mesh, extent: int):
+    """Slice/pad batch-layout right singular vectors ``[B, n, ell]`` to ``[B, n, extent]``."""
+    from jax import shard_map
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    py = int(mesh.shape["y"])
+    batch = P(("x", "y"), None, None)
+
+    def _local(v_loc, counts_all):
+        local_b = int(v_loc.shape[0])
+        r = jax.lax.axis_index("x") * py + jax.lax.axis_index("y")
+        c_loc = jax.lax.dynamic_slice_in_dim(counts_all, r * local_b, local_b, axis=0)
+        ell = int(v_loc.shape[-1])
+        if extent <= ell:
+            v = v_loc[:, :, :extent]
+        else:
+            v = jnp.pad(v_loc, ((0, 0), (0, 0), (0, extent - ell)))
+        mask = jnp.arange(extent, dtype=jnp.int64)[None, None, :] < c_loc[:, None, None]
+        return jnp.where(mask, v, 0.0)
+
+    return jax.jit(
+        shard_map(_local, mesh=mesh, in_specs=(batch, P()), out_specs=batch, check_vma=False),
+        out_shardings=NamedSharding(mesh, batch))
+
+
+@lru_cache(maxsize=32)
+def _rsvd_face_kernel(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_STEPS):
+    """Deterministic face-sharded block subspace iteration for ``W [b, n, n]`` at ``P(None,'x','y')``."""
+    from jax import shard_map
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    rep = NamedSharding(mesh, P())
+    m_loc, k_loc = n // px, ell // py
+
+    def _probe_local(w_ref):
+        b = int(w_ref.shape[0])
+        ix, iy = jax.lax.axis_index("x"), jax.lax.axis_index("y")
+        k1, k2 = jax.random.split(jax.random.PRNGKey(_RSVD_SEED))
+        full = (jax.random.normal(k1, (n, ell), dtype=jnp.float64)
+                + 1j * jax.random.normal(k2, (n, ell), dtype=jnp.float64)) / jnp.sqrt(2.0)
+        tile = jax.lax.dynamic_slice(full, (ix * m_loc, iy * k_loc), (m_loc, k_loc))
+        return jnp.broadcast_to(tile[None], (b, m_loc, k_loc))
+
+    def _tile_small(mat_rep):
+        ix, iy = jax.lax.axis_index("x"), jax.lax.axis_index("y")
+        rl, cl = ell // px, ell // py
+        return jax.lax.dynamic_slice(
+            mat_rep, (jnp.int32(0), ix * rl, iy * cl), (mat_rep.shape[0], rl, cl))
+
+    def _gather_small(mat_face):
+        g = jax.lax.all_gather(mat_face, "x", axis=1, tiled=True)
+        return jax.lax.all_gather(g, "y", axis=2, tiled=True)
+
+    mm = lambda a, b, **kw: distrib_la.matmul(
+        a, b, mesh=mesh, backend="distributed", batched_route="auto", **kw)
+
+    def _ortho(y):
+        # Two-pass Cholesky/eig orthogonalization on the tiny [b, ell, ell] Gram matrix.
+        for _ in range(2):
+            gram = shard_map(
+                _gather_small, mesh=mesh, in_specs=(P(None, "x", "y"),),
+                out_specs=P(), check_vma=False)(mm(y, y, transa="C"))
+            gram = 0.5 * (gram + jnp.conj(jnp.swapaxes(gram, -1, -2)))
+            lam, u = jax.vmap(jnp.linalg.eigh)(gram)
+            scale = jnp.max(jnp.abs(lam), axis=-1, keepdims=True)
+            keep = lam > (ell * np.finfo(np.float64).eps) * scale
+            inv_rt = jnp.where(keep, 1.0 / jnp.sqrt(jnp.where(keep, lam, 1.0)), 0.0)
+            t_rep = u * inv_rt[:, None, :]
+            t_face = shard_map(
+                _tile_small, mesh=mesh, in_specs=(P(),),
+                out_specs=P(None, "x", "y"), check_vma=False)(t_rep)
+            y = mm(y, t_face)
+        return y
+
+    @partial(jax.jit, out_shardings=(rep, face))
+    def _run(w):
+        omega = shard_map(
+            _probe_local, mesh=mesh, in_specs=(P(None, "x", "y"),),
+            out_specs=P(None, "x", "y"), check_vma=False)(w)
+        v = _ortho(mm(w, mm(w, omega), transa="C"))
+        for _ in range(n_power - 1):
+            v = _ortho(mm(w, mm(w, v), transa="C"))
+        y = mm(w, v)
+        gy = shard_map(
+            _gather_small, mesh=mesh, in_specs=(P(None, "x", "y"),),
+            out_specs=P(), check_vma=False)(mm(y, y, transa="C"))
+        gy = 0.5 * (gy + jnp.conj(jnp.swapaxes(gy, -1, -2)))
+        lam, u = jax.vmap(jnp.linalg.eigh)(gy)
+        lam = lam[:, ::-1]
+        u = u[:, :, ::-1]
+        s = jnp.sqrt(jnp.maximum(lam, 0.0))
+        t_face = shard_map(
+            _tile_small, mesh=mesh, in_specs=(P(),),
+            out_specs=P(None, "x", "y"), check_vma=False)(u)
+        v_right = mm(v, t_face)
+        return s, v_right
+
+    return _run
+
+
+@lru_cache(maxsize=32)
+def _rsvd_select_face_columns(mesh, extent: int):
+    """Slice/pad face-layout right singular vectors ``[b, n, ell]`` to ``[b, n, extent]``."""
+    from jax import shard_map
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    py = int(mesh.shape["y"])
+    face = P(None, "x", "y")
+
+    def _local(v_loc, counts_all):
+        # v_loc is (b, n/px, ell/py) sharded on ('x','y'); gather y-columns, slice/pad, reshard.
+        v_full = jax.lax.all_gather(v_loc, "y", axis=2, tiled=True)
+        ell = int(v_full.shape[-1])
+        if extent <= ell:
+            v = v_full[:, :, :extent]
+        else:
+            v = jnp.pad(v_full, ((0, 0), (0, 0), (0, extent - ell)))
+        mask = jnp.arange(extent, dtype=jnp.int64)[None, None, :] < counts_all[:, None, None]
+        v = jnp.where(mask, v, 0.0)
+        iy = jax.lax.axis_index("y")
+        w_loc = extent // py
+        return jax.lax.dynamic_slice_in_dim(v, iy * w_loc, w_loc, axis=2)
+
+    return jax.jit(
+        shard_map(_local, mesh=mesh, in_specs=(face, P()), out_specs=face, check_vma=False),
+        out_shardings=NamedSharding(mesh, face))
+
+
+def _randomized_right_singular_vectors(
+    W, tau, *, eigh_plan, column_extent, multiplet_tol=1e-6, real_rows=None, max_rank=None,
+):
+    """Fast deterministic block subspace iteration for top-``r`` right singular vectors.
+
+    Matches :func:`distrib_la.right_singular_vectors`'s exact contract (cutoff,
+    ``max_rank`` cap, multiplet closure, synthetic-row zeroing, caller column
+    padding) at ``O(N_mu^2 r)`` instead of ``O(N_mu^3)`` dense ``eigh(W^H W)``.
+    Self-certifies multiplet closure within the oversampled subspace and falls
+    back transparently to exact ``distrib_la.right_singular_vectors`` whenever
+    ``max_rank`` is absent, ``n`` is small, or a boundary multiplet reaches the
+    oversampled edge.
+    """
+    fallback = lambda: distrib_la.right_singular_vectors(
+        W, tau, eigh_plan=eigh_plan, column_extent=column_extent,
+        multiplet_tol=multiplet_tol, real_rows=real_rows, max_rank=max_rank)
+    if max_rank is None or W.ndim != 3:
+        return fallback()
+    n = int(W.shape[-1])
+    cap = int(max_rank)
+    if n < _RSVD_MIN_N or cap < 1:
+        return fallback()
+    mesh = eigh_plan.mesh
+    face_mode = is_face_stack(W)
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    oversample = max(32, cap // 2)
+    ell = cap + oversample
+    if face_mode:
+        step = math.lcm(px, py)
+        ell = -(-ell // step) * step
+    if ell >= n // 2:
+        return fallback()
+    tau = float(tau)
+    multiplet_tol = float(multiplet_tol)
+    n_batch = int(W.shape[0])
+    n_real = n_batch if (face_mode or real_rows is None) else int(real_rows)
+    if face_mode:
+        s_dev, v_dev = _rsvd_face_kernel(mesh, n, ell)(W)
+    else:
+        s_dev, v_dev = _rsvd_batch_kernel(mesh, n, ell)(W, jnp.int32(n_real))
+    s_host = np.asarray(jax.device_get(s_dev), dtype=np.float64)
+    if not np.all(np.isfinite(s_host)):
+        return fallback()
+    counts = []
+    for i in range(n_batch):
+        if i >= n_real:
+            counts.append(0)
+            continue
+        row = s_host[i]
+        if row[0] <= 0.0:
+            return fallback()
+        above = int(np.count_nonzero(row > tau * row[0]))
+        c = min(above, cap)
+        c = _close_rsvd_cut(row, c, multiplet_tol)
+        # If the cutoff or boundary multiplet hit the end of our oversampled
+        # subspace, fall back to exact full eigh so no multiplet is ever split.
+        if c >= ell or (c < cap and above >= ell):
+            return fallback()
+        counts.append(int(c))
+    largest = max(counts) if counts else 0
+    extent = int(column_extent(largest))
+    from common.collectives import device_put_process_local
+    counts_dev = device_put_process_local(
+        np.asarray(counts, dtype=np.int64), NamedSharding(mesh, P()))
+    if face_mode:
+        q_out = _rsvd_select_face_columns(mesh, extent)(v_dev, counts_dev)
+    else:
+        q_out = _rsvd_select_batch_columns(mesh, extent)(v_dev, counts_dev)
+    spectra = tuple(
+        np.array(s_host[i, :c], dtype=np.float64, copy=True)
+        for i, c in enumerate(counts))
+    return q_out, spectra
+
+
 def _select(k, W, entries, kind, index, recipe, *, real, eigh_plan, column_extent, logical_n):
     """Directions of every ``kind`` entry, one batched service call over [parent x sample].
 
     Line supports take the right singular vectors of W above the relative cutoff,
-    at most the line cap, closed over the boundary multiplet (the n x n eigh of
-    W^H W: the 1e-3 production cut is 1e-6 on its spectrum); imaginary supports
-    the leading eigenvectors of -Herm W. Each row's count and multiplet closure
-    read that row's own spectrum only. Returns ``(Q [.., e, n, r], spectra)``.
+    at most the line cap, closed over the boundary multiplet (computed via
+    deterministic block subspace iteration at ``O(N_mu^2 r)`` with automatic
+    exact fallback); imaginary supports take the leading eigenvectors of -Herm W.
+    Each row's count and multiplet closure read that row's own spectrum only.
+    Returns ``(Q [.., e, n, r], spectra)``.
     """
     spectral_rows = None if is_face_stack(W) else real
     tol = recipe["multiplet_relative_tolerance"]
     # A one-sample stack [.., n, n] is its own selection stack (no copy); Q is then [.., n, r].
     stack = W if W.ndim == 3 and len(entries) == 1 else k.take(tuple(index[sid] for sid, _ in entries))(W)
     if kind == "line":
-        return distrib_la.right_singular_vectors(
+        return _randomized_right_singular_vectors(
             stack, recipe["direction_cutoff"], eigh_plan=eigh_plan, column_extent=column_extent,
             multiplet_tol=tol, real_rows=spectral_rows, max_rank=recipe.get("line_direction_cap"))
     width = min(logical_n, max(1, int(recipe["imaginary_width"])))

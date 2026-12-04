@@ -973,15 +973,30 @@ def _compute_V_q_g_flat_tiles(
         zeta = lambda c, mu: jax.ShapeDtypeStruct((c, mu, ngkmax), jnp.complex128, sharding=z_sh)
         per_q = 16.0 * sum(mu_pad) * ngkmax / mesh_xy.devices.size
 
+        compiled_q_tiles = {}
+
+        def _q_tile_key(s, c):
+            return (int(c), int(s['nL']), int(s['nR']),
+                    bool(s['write_g0'] and not use_ibz), bool(s['same_zeta']))
+
         def build(c):
             from runtime.aot_memory import compiled_new_bytes
-            return max((_make_q_tile_kernel(
-                mesh_xy, s['nL'], s['nR'], ngkmax, g_chunk, c, write_g0=bool(s['write_g0'] and not use_ibz),
-                same_zeta=s['same_zeta']).lower(
-                    s['V'], s['g0'], zeta(c, mu_pad[slot(s['L'])]),
-                    zeta(c, mu_pad[slot(s['L'] if s['same_zeta'] else s['R'])]),
-                    jax.ShapeDtypeStruct((c, ngkmax), jnp.complex128, sharding=v_rows_sh),
-                    jnp.int32(0)).compile() for s in specs), key=compiled_new_bytes)
+            built = []
+            for s in specs:
+                k = _q_tile_key(s, c)
+                ex = compiled_q_tiles.get(k)
+                if ex is None:
+                    ex = _make_q_tile_kernel(
+                        mesh_xy, s['nL'], s['nR'], ngkmax, g_chunk, c,
+                        write_g0=bool(s['write_g0'] and not use_ibz),
+                        same_zeta=s['same_zeta']).lower(
+                            s['V'], s['g0'], zeta(c, mu_pad[slot(s['L'])]),
+                            zeta(c, mu_pad[slot(s['L'] if s['same_zeta'] else s['R'])]),
+                            jax.ShapeDtypeStruct((c, ngkmax), jnp.complex128, sharding=v_rows_sh),
+                            jnp.int32(0)).compile()
+                    compiled_q_tiles[k] = ex
+                built.append(ex)
+            return max(built, key=compiled_new_bytes)
         resident = priced['priced'] - priced['work'] - q_tile * priced['per_q']   # the accumulators
         room = (budget - resident if budget is not None
                 else memory.room() if memory.run() else float("inf"))
@@ -1003,16 +1018,21 @@ def _compute_V_q_g_flat_tiles(
             _t1 = _t.perf_counter()
             _read_total += _t1 - _t0
             for s in specs:
-                kernel = _make_q_tile_kernel(
-                    mesh_xy, s['nL'], s['nR'], ngkmax, g_chunk, qn,
-                    write_g0=bool(s['write_g0'] and not use_ibz),
-                    same_zeta=s['same_zeta'])
                 z_L = zt[slot(s['L'])]
                 z_R = z_L if s['same_zeta'] else zt[slot(s['R'])]
                 v_tile = device_put_process_local(
                     np.ascontiguousarray(s['v'][q0:q0 + qn]), v_rows_sh)
-                s['V'], s['g0'] = kernel(
-                    s['V'], s['g0'], z_L, z_R, v_tile, jnp.int32(q0))
+                executable = compiled_q_tiles.get(_q_tile_key(s, qn))
+                if executable is not None:
+                    s['V'], s['g0'] = executable(
+                        s['V'], s['g0'], z_L, z_R, v_tile, jnp.int32(q0))
+                else:
+                    kernel = _make_q_tile_kernel(
+                        mesh_xy, s['nL'], s['nR'], ngkmax, g_chunk, qn,
+                        write_g0=bool(s['write_g0'] and not use_ibz),
+                        same_zeta=s['same_zeta'])
+                    s['V'], s['g0'] = kernel(
+                        s['V'], s['g0'], z_L, z_R, v_tile, jnp.int32(q0))
                 if s['one_leg']:
                     s['parts'].append(take_cols(
                         z_L, device_put_process_local(
@@ -1031,6 +1051,7 @@ def _compute_V_q_g_flat_tiles(
                       f"(q {q0}..{q0 + qn - 1}): read={_t1 - _t0:.2f}s "
                       f"kernel={_t.perf_counter() - _t1:.2f}s "
                       f"({(_t.perf_counter() - _t1) / qn:.3f}s/q)")
+        del compiled_q_tiles
         if verbose and jax.process_index() == 0:
             log.debug(f"    [{label}] {n_q_ibz} IBZ q in {n_tiles} tile(s): "
                   f"read={_read_total:.2f}s kernel={_kernel_total:.2f}s "

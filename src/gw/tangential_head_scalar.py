@@ -30,6 +30,9 @@ def _one_parent_eigh(a,*,cut=None):
     return values[None],vectors[None]
 
 
+_SCALAR_HEAD_COMPILED: dict = {}
+
+
 def _execute(program,args,*,mesh,side,label):
     """Admit the actual replicated small program and its provider workspace."""
     if not jax.config.jax_enable_x64:
@@ -43,7 +46,12 @@ def _execute(program,args,*,mesh,side,label):
     from lxkit import memory
     from runtime.aot_memory import compiled_new_bytes
     from common.gpu_utils import device_budget_bytes
-    executable=program.lower(*args).compile()
+    key = (program, jax.tree.structure(args), tuple(
+        (tuple(x.shape), str(x.dtype), getattr(x, 'sharding', None))
+        if hasattr(x, 'shape') else x for x in jax.tree.leaves(args)))
+    executable = _SCALAR_HEAD_COMPILED.get(key)
+    if executable is None:
+        executable = _SCALAR_HEAD_COMPILED[key] = program.lower(*args).compile()
     # Prepared H, its RHS, the body state and these concrete scalar inputs
     # coexist with this execution. The allocator room already charges all
     # of them; only the executable's NEW buffers and provider scratch remain.
@@ -99,8 +107,7 @@ def _scalar_ritz_program():
         model, diagnostics, coefficients = reduce_tangential_pencil(
             pencil,active,eigh=_one_parent_eigh,matmul=_mm,gates=gates)
         model,zero = apply_tangential_zero_policy(model,gates=gates)
-        selector = jnp.eye(points.size+1,dtype=jnp.complex128)[None,:,-1:]
-        retained = retained_moment_identity(pencil,coefficients,model,selector,matmul=_mm)
+        retained = retained_moment_identity(pencil,coefficients,model,1,matmul=_mm)
         return model,diagnostics,zero,retained
     return execute
 

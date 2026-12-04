@@ -91,8 +91,15 @@ def _program(shape):
     return _PROGRAMS[shape]
 
 
+#: Shift pencils at or below this row extent run directly on host SciPy
+#: (``minimax.host_pencils``: <3 ms, full bidiagonal SVD precision, zero XLA
+#: compiles). Larger pencils (e.g. Fe V2 size 1460, ~1.3 s/geometry on CPU)
+#: compile and run on the process's accelerator.
+_HOST_PENCIL_MAX_SIZE = 256
+
+
 class DevicePencils:
-    """``minimax.host_pencils`` on the default device, on executables compiled ahead."""
+    """``minimax.host_pencils`` on host SciPy for small pencils, device dilation for large ones."""
 
     #: Absolute singular-value error of the dilation, in units of sigma_max
     #: (Fe V2 [0:22], geometry 3: sigma_80 = 8.9e-15 sigma_1 off by 17 %, ~7 eps);
@@ -103,13 +110,15 @@ class DevicePencils:
         self._ready = {}                                   # (size, poles, columns) -> Future[Compiled]
 
     def prepare(self, shapes):
-        """Compile the ``(size, poles, columns)`` shapes not yet compiled, in the given order.
+        """Compile the large ``(size, poles, columns)`` shapes not yet compiled, in order.
 
-        Every rank must call this with the same shapes at the same point of its
-        program: each shape takes one compile request number (INVARIANTS 21).
-        Returns the number of compiles requested."""
+        Shapes with ``size <= _HOST_PENCIL_MAX_SIZE`` run on host SciPy with
+        zero XLA compiles. Every rank must call this with the same shapes at
+        the same point of its program: each compiled shape takes one compile
+        request number (INVARIANTS 21). Returns the number of compiles requested."""
         from common.jax_compile_cache import compile_ahead
-        todo = [s for s in dict.fromkeys(tuple(map(int, s)) for s in shapes) if s not in self._ready]
+        todo = [s for s in dict.fromkeys(tuple(map(int, s)) for s in shapes)
+                if s[0] > _HOST_PENCIL_MAX_SIZE and s not in self._ready]
         for shape in todo:
             fn, avals = _program(shape)
             self._ready[shape] = compile_ahead(fn, *avals)
@@ -128,7 +137,34 @@ class DevicePencils:
         if not jax.config.jax_enable_x64:
             raise ValueError("GATE response_pencil_x64: jax_enable_x64 is off, so the device pencil "
                              "would run in complex64 and every rule decision would move; refusing.")
-        shape = (int(size), len(zps), len(columns))
+        size = int(size)
+        if size <= _HOST_PENCIL_MAX_SIZE:
+            import scipy.linalg as sla
+            from minimax import RESPONSE_RULE_CAPACITY
+            zps_arr = np.asarray(zps, dtype=np.complex128)
+            cols = np.asarray(columns, dtype=np.int64)
+            rows = np.arange(size, dtype=np.float64)[:, None]
+            rank = min(RESPONSE_RULE_CAPACITY, len(zps_arr) * len(cols), size)
+            for j, (padding, step) in enumerate(steps):
+                base = -float(padding) + (rows + cols[None, :].astype(np.float64)) * float(step)
+                blocks, shifted = [], []
+                for zp in zps_arr:
+                    block = 1.0 / (base - zp)
+                    scale = 1.0 / sla.norm(block)
+                    blocks.append(scale * block)
+                    shifted.append(scale / (base + float(step) - zp))
+                q, r = sla.qr(np.hstack(blocks).conj().T, mode="economic", check_finite=False)
+                u, s, wh = sla.svd(r.conj().T, check_finite=False)
+                rk = min(rank, len(s))
+                s_out = s[:rk]
+                shift = u[:, :rk].conj().T @ (np.hstack(shifted) @ q) @ wh[:rk].conj().T
+                if not (np.isfinite(s_out).all() and np.isfinite(shift).all()):
+                    raise ValueError(
+                        f"GATE response_pencil_finite: the host shift pencil of geometry {j} "
+                        f"(size {size}, {len(zps_arr)} poles) is not finite; refusing.")
+                yield s_out, shift
+            return
+        shape = (size, len(zps), len(columns))
         if shape not in self._ready:
             if jax.process_count() > 1:
                 raise ValueError(
