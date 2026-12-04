@@ -836,24 +836,26 @@ with their measured symmetry and selects the identity computational group
 for screening and the self-energy. Wavefunction-indexed output files retain
 the original input coordinates. Each physical q incurs a response solve.
 
-This tier was tested with `qp_solver = one_shot_dft`, RPA charge screening,
-`head_correction = off`, a complete physical q grid, and a self-energy
-broadening of 0.25 eV. Fe with 839 centroids and 35 external bands gave mean
-absolute errors of 4.28 and 4.39 meV on 420 and 484 eigenvalues with input
-DFT energies within 2.0 and 2.5 eV of the Fermi level. The reference uses
-the same spatial inputs and an independent all-q orbital contour integral.
-The 5 eV total window has a 95th percentile of 8.31 meV and a maximum of
-34.54 meV. All 2,240 external eigenvalues together give 106.71 meV mean.
-The ceiling on positive columns controls storage; the delivered diagnostics
-and the optical error measure different quantities.
+At $\eta=0.25$ eV, the ordinary one-shot scalar RPA driver with
+`head_correction = off` gave the following mean absolute errors against
+independent orbital contour deformation at identical spatial inputs. All runs
+used 64 q and diagonalized the complete quasiparticle Hamiltonian. Each
+optical mask selects the sorted eigenvalue indices from DFT energies about
+the Fermi level before the fit.
 
-Nickel with 348 centroids, 40 external bands and the same acquisition and
-projection rule gave 12.94 and 12.45 meV in those two windows. Its 696-pole
-parent already gave 12.71 and 12.19 meV. A second Ni basis with 1,188
-centroids and an independent exchange check gave 3.12 and 3.13 meV at
-the same 1.5-times-centroid storage ceiling and the same 0.25 eV broadening.
-Both Ni measurements used all 64 physical q. These results qualify individual
-spatial fixtures and broadenings. The input gate requires a one-shot scalar RPA run with the macroscopic head disabled. At 0.05 eV the Fe 2Nμ parent has about 15–16 meV mean error in these optical windows. A denser parent is a research control and the common-width tier refuses an oversized copied sector or an unresolved first complete multiplet.
+| Case | External bands | Active positive poles per q | MAE within ±2 eV (meV) | MAE within ±2.5 eV (meV) |
+|---|---:|---:|---:|---:|
+| Fe, 839 centroids | 35 | 1,251–1,258 | 4.284 (420 states) | 4.391 (484 states) |
+| Ni, 1,188 centroids | 40 | 1,772–1,780 | 3.146 (335 states) | 3.152 (427 states) |
+| Ni, 348 centroids | 40 | 520–522 | 12.976 (335 states) | 12.484 (427 states) |
+
+The 5 eV total window has a 95th percentile / maximum error of 8.31 / 34.56
+meV in Fe and 7.40 / 11.23 meV in the higher-spatial-resolution Ni fixture.
+The mean over all 2,240 Fe levels is 106.72 meV. Reducing the Ni spatial
+basis changes the accuracy even with the same W construction rule. The
+distinct, freshly sampled 37-site Fe parent at $\eta=0.05$ eV gave 15.44 /
+15.94 meV in these windows. The broadening is an input; these measurements
+qualify only the indicated states, broadening and spatial inputs.
 
 The version-2 ordered model requires passive occupations: across distinct
 screening energies the occupation must be nonincreasing. Let $D$ be the largest
@@ -870,6 +872,6 @@ projected counts above $U(1+10^{-8})$, removes those projected poles and
 rechecks the delivered positive q and conjugated negative partner. The bound
 costs two matrix norm measurements per q, with no new frequency or Green
 function evaluations. The versioned recipe prevents reuse of unsupported
-version-1 files. The optical errors above were measured before this repair.
+version-1 files. It removed 17 projected poles in Fe839, 441 in Ni1188 and 13 in Ni348.
 
-The parent uses the bank's M0, M1, M2 and M3 constraints on its original infinity directions. Those projected identities hold for the full retained Galerkin span. Both rank reductions can move them. The returned model reports each order against its own independent reference on that subspace and on the full charge basis. In the version-1 Fe run the q=0 full M2 reference had Frobenius norm 2,713.34 and absolute defect 45,727.91, or 6.98% of the sum of its two fitted branch norms. Full M3 had reference norm 3,312,816.95 and absolute defect 5,866,112.39 (76.39% of the branch sum). The 4–5 eV optical quasiparticle measurements qualify the one-shot RPA readout. High-frequency screening and BSE require separate qualification.
+The parent uses the bank's M0, M1, M2 and M3 constraints on its original infinity directions. Those projected identities hold for the full retained Galerkin span. Both rank reductions can move them. The returned model reports each order against its own independent reference on that subspace and on the full charge basis. The earlier unbounded Ni fit returned a 310,429 eV pole at q=(2,2,0) on its 4³ grid. Version 2 bounds the spectrum there at approximately 180 eV. Over all q, the largest returned full relative Frobenius defects for M0/M1/M2/M3 are 0.0829/0.00139/0.565/0.00776 in Fe839 and 0.0633/0.000248/0.529/0.00142 in Ni1188. Fe at q=0 has an M2 absolute defect of 1,534.07 against reference norm 2,713.34. Independent time-ordered Fe on-shell correlation diagonals at ±2 eV have mean real and imaginary errors of 4.24 and 7.51 meV across 420 states. The 4–5 eV optical quasiparticle measurements qualify the one-shot RPA readout. High-frequency screening and BSE require separate qualification.
