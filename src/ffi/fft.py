@@ -458,8 +458,10 @@ def stage_nvrtc_headers() -> str:
     base = f"/tmp/lorrax-{user}/nvrtc-include/{_nvrtc_stage_key(src, cinc)}"
     _NVRTC_STAGE.append(base)
     if not os.path.exists(os.path.join(base, ".complete")):
-        threading.Thread(target=_copy_nvrtc_headers, args=(src, cinc, base),
+        ready = threading.Event()
+        threading.Thread(target=_copy_nvrtc_headers, args=(src, cinc, base, ready),
                          name="lorrax-nvrtc-headers", daemon=True).start()
+        ready.wait(timeout=1.0)
     return base
 
 
@@ -495,28 +497,108 @@ def _nvrtc_stage_key(src: str, cinc: str) -> str:
     return f"{h:016x}"
 
 
-def _copy_nvrtc_headers(src: str, cinc: str, base: str) -> None:
+def _parallel_copy_tree(pool, roots: list, extra_files: list = ()) -> None:
+    """Parallel BFS directory scan + raw-byte file copy (avoids slow per-file copystat RPCs on DVS/CFS)."""
+    import os
+    from collections import deque
+    pending = deque(roots)
+    files = list(extra_files)
+
+    def scan_dir(item):
+        sdir, ddir, skip = item
+        os.makedirs(ddir, exist_ok=True)
+        subdirs, local_files = [], []
+        for e in os.scandir(sdir):
+            if e.name in skip:
+                continue
+            dp = os.path.join(ddir, e.name)
+            if e.is_dir(follow_symlinks=False):
+                subdirs.append((e.path, dp, ()))
+            elif e.is_file(follow_symlinks=False):
+                local_files.append((e.path, dp))
+        return subdirs, local_files
+
+    while pending:
+        batch = [pending.popleft() for _ in range(len(pending))]
+        for subdirs, local_files in pool.map(scan_dir, batch):
+            pending.extend(subdirs)
+            files.extend(local_files)
+
+    def copy_one(pair):
+        with open(pair[0], "rb") as rf, open(pair[1], "wb") as wf:
+            wf.write(rf.read())
+
+    for _ in pool.map(copy_one, files):
+        pass
+
+
+def _copy_nvrtc_headers(src: str, cinc: str, base: str, ready=None) -> None:
+    import concurrent.futures
     import fcntl
     import os
     import shutil
     import socket
     try:
         os.makedirs(os.path.dirname(base), exist_ok=True)
-        with open(base + ".lock", "w") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            if os.path.exists(os.path.join(base, ".complete")):
-                return
-            tmp = f"{base}.tmp.{socket.gethostname()}.{os.getpid()}"
-            shutil.rmtree(tmp, ignore_errors=True)
-            shutil.copytree(os.path.join(src, "include"), os.path.join(tmp, "nvidia/mathdx/include"))
-            shutil.copytree(os.path.join(src, "external/cutlass/include"),
-                            os.path.join(tmp, "nvidia/mathdx/external/cutlass/include"))
-            shutil.copytree(cinc, os.path.join(tmp, "cuda_include"))
-            open(os.path.join(tmp, ".complete"), "w").close()
-            shutil.rmtree(base, ignore_errors=True)   # a torn earlier copy without its marker
-            os.rename(tmp, base)
+        with open(base + ".lock", "a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if ready is not None:
+                    ready.set()
+            except BlockingIOError:
+                if ready is not None:
+                    ready.set()  # another rank already holds the lock
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=32) as pool:
+                if not (os.path.exists(os.path.join(base, ".complete"))
+                        or os.path.exists(os.path.join(base, ".complete_cufftdx"))):
+                    tmp = f"{base}.tmp.{socket.gethostname()}.{os.getpid()}"
+                    shutil.rmtree(tmp, ignore_errors=True)
+                    # Phase 1: cuFFTDx + commonDx + CCCL cuda/nv + top-level CUDA headers (~2-3 s).
+                    skip_dx = ("cublasdx", "cublasdx.hpp", "curanddx", "curanddx.hpp",
+                               "cusolverdx", "cusolverdx.hpp", "nvcompdx", "nvcompdx.hpp")
+                    roots = [(os.path.join(src, "include"), os.path.join(tmp, "nvidia/mathdx/include"), skip_dx)]
+                    cccl_dir = os.path.join(cinc, "cccl")
+                    if os.path.isdir(cccl_dir):
+                        for sub in ("cuda", "nv"):
+                            sp = os.path.join(cccl_dir, sub)
+                            if os.path.isdir(sp):
+                                roots.append((sp, os.path.join(tmp, "cuda_include/cccl", sub), ()))
+                    else:
+                        for sub in ("cuda", "nv"):
+                            sp = os.path.join(cinc, sub)
+                            if os.path.isdir(sp):
+                                roots.append((sp, os.path.join(tmp, "cuda_include", sub), ()))
+                    crt_dir = os.path.join(cinc, "crt")
+                    if os.path.isdir(crt_dir):
+                        roots.append((crt_dir, os.path.join(tmp, "cuda_include/crt"), ()))
+                    dst_cinc = os.path.join(tmp, "cuda_include")
+                    os.makedirs(dst_cinc, exist_ok=True)
+                    top_files = [(e.path, os.path.join(dst_cinc, e.name))
+                                 for e in os.scandir(cinc) if e.is_file(follow_symlinks=False)]
+                    _parallel_copy_tree(pool, roots, top_files)
+                    open(os.path.join(tmp, ".complete_cufftdx"), "w").close()
+                    shutil.rmtree(base, ignore_errors=True)
+                    os.rename(tmp, base)
+                if not os.path.exists(os.path.join(base, ".complete")):
+                    # Phase 2: cuBLASDx + CUTLASS headers (for LocalFourierPlan fused pair / kconv_outer).
+                    roots2, files2 = [], []
+                    for name in ("cublasdx",):
+                        sp = os.path.join(src, "include", name)
+                        if os.path.isdir(sp):
+                            roots2.append((sp, os.path.join(base, "nvidia/mathdx/include", name), ()))
+                    hpp = os.path.join(src, "include", "cublasdx.hpp")
+                    if os.path.isfile(hpp):
+                        files2.append((hpp, os.path.join(base, "nvidia/mathdx/include/cublasdx.hpp")))
+                    cut_src = os.path.join(src, "external/cutlass/include")
+                    if os.path.isdir(cut_src):
+                        roots2.append((cut_src, os.path.join(base, "nvidia/mathdx/external/cutlass/include"), ()))
+                    if roots2 or files2:
+                        _parallel_copy_tree(pool, roots2, files2)
+                    open(os.path.join(base, ".complete"), "w").close()
     except Exception:                                         # noqa: BLE001
-        pass                                                  # the wheel path stays in use
+        if ready is not None:
+            ready.set()                                       # never block caller; wheel path stays in use
 
 
 #: Non-empty inside :func:`xla_reference`.
@@ -1086,6 +1168,14 @@ def _require_kdft_targets() -> None:
         _require_target(target, "ROCM")
 
 
+@partial(jax.jit, static_argnums=(1,))
+def _probe_kdft_jit(x, cubin_dir: str):
+    return jax.ffi.ffi_call(
+        KDFT_KFFT_KLEAD_TARGET, jax.ShapeDtypeStruct(x.shape, x.dtype), input_output_aliases={0: 0}
+    )(x, nkx=np.int64(2), nky=np.int64(1), nkz=np.int64(1), scale=np.float64(1.0),
+      forward=np.int64(1), cubin_dir=cubin_dir)
+
+
 def _probe_kdft(mesh: Mesh) -> None:
     """Build and run the kdft transform once (mode 3, k-grid 2x1x1) on this process's first mesh
     device: a device hipRTC cannot compile for is found at startup.  Raises ``GATE kdft-probe``."""
@@ -1093,9 +1183,7 @@ def _probe_kdft(mesh: Mesh) -> None:
     dev = local[0] if local else jax.local_devices()[0]
     try:
         with jax.default_device(dev):
-            y = np.asarray(jax.jit(lambda x: _kdft_rows_call(
-                KDFT_KFFT_KLEAD_TARGET, x, (2, 1, 1), forward=True, scale=1.0))(
-                jnp.asarray([[1.0], [0.0]], jnp.complex128)))
+            y = np.asarray(_probe_kdft_jit(jnp.asarray([[1.0], [0.0]], jnp.complex128), cubin_cache_dir()))
         err = "" if np.allclose(y.ravel(), [1.0, 1.0]) else f"wrong result: FFT [1, 0] -> {y.ravel().tolist()}"
     except Exception as e:                                          # noqa: BLE001
         err = f"{type(e).__name__}: {e}"
@@ -1213,19 +1301,28 @@ def _require_sm80() -> None:
 #: backend on that leg.  A leg with no row has no device precondition.
 _KCONV_DEVICE_PRECONDITION = {"CUDA": _require_sm80, "ROCM": _require_kdft_targets}
 
+@jax.jit
+def _probe_host_fft_jit(x):
+    return _host_flat_k(x, (2, 1, 1), "fftn")
+
+
+@jax.jit
+def _probe_host_gemm_jit(a, b):
+    from ffi.gemm import gemm_batch
+    return gemm_batch(a, b)
+
+
 def _probe_host_engines(mesh: Mesh) -> None:
     """Run the plan backend's host engines once at startup: a 2-point FFT on
     the FFTW3-ABI handler and, when ``LORRAX_BANDS_GEMM_FFI`` is on, a 1x1
     batched GEMM.  The handlers bind their engines at the first call, so a
     missing engine library refuses here instead of at the first transform."""
-    from ffi.gemm import gemm_batch, gemm_ffi_enabled
+    from ffi.gemm import gemm_ffi_enabled
     local = [d for d in mesh.devices.flat if d.process_index == jax.process_index()]
     with jax.default_device(local[0] if local else jax.local_devices()[0]):
         try:
-            fft = np.asarray(jax.jit(lambda x: _host_flat_k(x, (2, 1, 1), "fftn"))(
-                jnp.asarray([1.0, 0.0], jnp.complex128)))
-            gemm = (np.asarray(jax.jit(gemm_batch)(jnp.full((1, 1, 1), 2.0),
-                                                   jnp.full((1, 1, 1), 3.0)))
+            fft = np.asarray(_probe_host_fft_jit(jnp.asarray([1.0, 0.0], jnp.complex128)))
+            gemm = (np.asarray(_probe_host_gemm_jit(jnp.full((1, 1, 1), 2.0), jnp.full((1, 1, 1), 3.0)))
                     if gemm_ffi_enabled() else np.full((1, 1, 1), 6.0))
             err = "" if (np.allclose(fft, [1.0, 1.0]) and np.allclose(gemm, 6.0)) else (
                 f"wrong results: FFT [1, 0] -> {fft.tolist()}, GEMM 2*3 -> {gemm.ravel().tolist()}")
@@ -1239,6 +1336,15 @@ def _probe_host_engines(mesh: Mesh) -> None:
             "on LD_LIBRARY_PATH (docs/architecture/ffi_layout.md#3c-which-fft-engine-the-host-library-binds).")
 
 
+@partial(jax.jit, static_argnums=(0, 1))
+def _probe_kconv_jit(root: str, cubin_dir: str):
+    x = jnp.zeros((2, 1), jnp.complex128)
+    return jax.ffi.ffi_call(
+        KFFT_KLEAD_TARGET, jax.ShapeDtypeStruct(x.shape, x.dtype), input_output_aliases={0: 0}
+    )(x, nkx=np.int64(2), nky=np.int64(1), nkz=np.int64(1), scale=np.float64(1.0),
+      forward=np.int64(1), mathdx_root=root, cubin_dir=cubin_dir)
+
+
 def _probe_kconv_compile(mesh: Mesh) -> None:
     """Compile and run one tiny mathdx kernel (mode 3, k-grid 2x1x1) on this
     process's first mesh device (else its first local device), so a device the installed cuFFTDx cannot
@@ -1250,9 +1356,7 @@ def _probe_kconv_compile(mesh: Mesh) -> None:
     dev = local[0] if local else jax.local_devices()[0]
     try:
         with jax.default_device(dev):
-            jax.block_until_ready(jax.jit(lambda: _rows_kfft_call(
-                KFFT_KLEAD_TARGET, jnp.zeros((2, 1), jnp.complex128), (2, 1, 1),
-                forward=True, scale=1.0))())
+            jax.block_until_ready(_probe_kconv_jit(mathdx_root(), cubin_cache_dir()))
     except Exception as e:                                          # noqa: BLE001
         from importlib import metadata
         try:
@@ -1330,6 +1434,27 @@ def _mathdx_common() -> dict:
     header copy (:func:`stage_nvrtc_headers`), which changes neither."""
     stage_nvrtc_headers()
     return dict(mathdx_root=mathdx_root(), cubin_dir=cubin_cache_dir())
+
+
+def _prewarm_mathdx(mesh: Mesh, kind: str, *ints: int) -> None:
+    """Fire-and-forget background NVRTC precompile into the disk cubin cache at factory construction,
+    overlapping NVRTC with JAX/XLA compilation and distributing sibling builds across peer ranks."""
+    import ctypes
+    try:
+        from ffi.common import ffi_loader
+        lib = ffi_loader.get_lib("CUDA")
+        sym = "lrx_kconv_prewarm_plane" if kind == "plane" else "lrx_kconv_prewarm_grid"
+        fn = getattr(lib, sym, None)
+        if fn is None:
+            return
+        local = [d for d in mesh.devices.flat if d.process_index == jax.process_index()]
+        dev = int(getattr(local[0], "local_hardware_id", 0)) if local else 0
+        common = _mathdx_common()
+        fn.argtypes = [ctypes.c_int] * (1 + len(ints)) + [ctypes.c_char_p, ctypes.c_char_p]
+        fn.restype = None
+        fn(dev, *(int(v) for v in ints), common["mathdx_root"].encode(), common["cubin_dir"].encode())
+    except Exception:                                         # noqa: BLE001
+        pass
 
 
 def cubin_cache_dir() -> str:
@@ -1773,6 +1898,7 @@ def make_fused_conv_kparent(mesh, kgrid, ns, trailing_shape, *,
         return _staged_kparent(mesh, kgrid, ns, perm_l, phase_l, perm_r, phase_r, scale)
     if backend == "mathdx":
         _require_target(KCONV_PARENT_TARGET, "CUDA")
+        _prewarm_mathdx(mesh, "grid", 1, nkx, nky, nkz, ns)
         attrs = _mathdx_attrs(kgrid, ns, perm_l, phase_l, perm_r, phase_r, scale)
         attrs["centroid_major"] = np.int64(bool(centroid_major))
         layout = (0, 4, 3, 2, 1) if centroid_major else None
@@ -1865,6 +1991,7 @@ def make_fused_conv_kplane(mesh, kgrid, ns, *, perm_l, phase_l, perm_r, phase_r)
         return _staged
     if backend == "mathdx":
         _require_target(KCONV_PLANE_TARGET, "CUDA")
+        _prewarm_mathdx(mesh, "grid", 6, nkx, nky, nkz, ns)
         attrs = _mathdx_attrs(kgrid, ns, perm_l, phase_l, perm_r, phase_r, scale)
 
         def _mathdx(D, F):
@@ -2116,14 +2243,14 @@ def make_kfft_kminor(mesh: Mesh, kgrid, spec: P, *, kind: str, norm: str | None)
 
 
 
-def plane_fft_split(n: int) -> tuple[int, int] | None:
-    """The Good-Thomas split ``n = n1·n2`` mode 10 transforms an axis of ``n`` points as.
+def plane_fft_split(n: int, *, allow_noncoprime: bool = False) -> tuple[int, int] | None:
+    """The 2-factor split ``n = n1·n2`` mode 10 transforms an axis of ``n`` points as.
 
-    The most balanced coprime ``n1 >= n2 >= 2`` with ``n1 <= KCONV_AXIS_MAX``
-    (shorter cuFFTDx thread FFTs and more lines per pass); ``(n, 1)`` for a
-    prime power ``2 <= n <= KCONV_AXIS_MAX`` (one thread FFT); ``None`` when
-    neither exists: a prime power above the thread-FFT limit (64, 81, 125,
-    128, …) or a prime factor above it.
+    Prefers the most balanced coprime Good-Thomas split ``n1 >= n2 >= 2`` with
+    ``n1 <= KCONV_AXIS_MAX`` (zero twiddles); else ``(n, 1)`` for ``2 <= n <= KCONV_AXIS_MAX``
+    (one thread FFT); else, when ``allow_noncoprime=True`` (CUDA mode 10 Cooley-Tukey),
+    the most balanced composite split ``n = n1·n2`` with ``2 <= n2 <= n1 <= KCONV_AXIS_MAX``
+    (covering prime powers 64, 81, 125, 128 and supercell grids up to 40^2).
     """
     n = int(n)
     best = None
@@ -2133,6 +2260,11 @@ def plane_fft_split(n: int) -> tuple[int, int] | None:
             best = (n1, n2)
     if best is None and 2 <= n <= KCONV_AXIS_MAX:
         best = (n, 1)
+    if best is None and allow_noncoprime:
+        for n1 in range(2, min(n, KCONV_AXIS_MAX + 1)):
+            n2 = n // n1
+            if n % n1 == 0 and 2 <= n2 <= n1 and (best is None or n1 < best[0]):
+                best = (n1, n2)
     return best
 
 
@@ -2239,9 +2371,9 @@ def make_plane_fft_gather(mesh: Mesh, plane_from_col, n_col: int, plane_shape) -
         target = rocm_plane_fft_target(mesh, nb, nc, n_rows)
         return _xla if target is None else _kdft_plane_fft_fn(target, pfc, n_col, nb, nc)
     from ffi.gate import announce_once
-    sb, sc = plane_fft_split(nb), plane_fft_split(nc)
+    sb, sc = plane_fft_split(nb, allow_noncoprime=True), plane_fft_split(nc, allow_noncoprime=True)
     need, have = plane_resident_bytes(nb, nc), _optin_smem_bytes()
-    why = ("an axis has no coprime split into cuFFTDx thread FFTs (<= "
+    why = ("an axis has no 2-factor split into cuFFTDx thread FFTs (<= "
            f"{KCONV_AXIS_MAX})" if sb is None or sc is None else
            f"the resident plane needs {need} B > {have} B of opt-in shared memory"
            if have is None or need > have else "")
@@ -2252,6 +2384,7 @@ def make_plane_fft_gather(mesh: Mesh, plane_from_col, n_col: int, plane_shape) -
         return _xla
     _require_target(PLANE_FFT_GATHER_TARGET, "CUDA")
     rows, gidx = _plane_gather_tables(pfc, n_col, nb, nc)
+    _prewarm_mathdx(mesh, "plane", nb, nc, sb[0], sc[0], max(1, int(rows.size)))
     attrs = dict(nb=np.int64(nb), nc=np.int64(nc), b1=np.int64(sb[0]), c1=np.int64(sc[0]),
                  **_mathdx_common())
     announce_once(("plane_fft", nb, nc),

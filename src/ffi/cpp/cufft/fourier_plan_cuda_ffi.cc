@@ -54,6 +54,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -86,7 +87,7 @@ struct Step {
     int threads = 0, smem = 0, grid = 0;   // pair: its launch
     RemapShape remap{};                    // remap geometry (maps are device pointers)
     double sr = 1.0, si = 0.0;             // remap scale, or GEMM alpha
-    std::vector<cufftHandle> ffts;         // one contiguous FFT run: one handle, looped `loops` times
+    cufftHandle fft = 0;                   // one contiguous FFT run: one handle, looped `loops` times (0 = box==1 copy)
     int64_t loops = 1, loop_stride = 0;
     size_t work = 0;                       // its cuFFT work area, bytes (from XLA scratch per call)
     int64_t in_ext[3]{}, out_ext[3]{};     // current extents before / after the step
@@ -102,6 +103,33 @@ struct Plan {
     std::vector<void*> owned;              // device allocations
 };
 
+struct PlanMeta {
+    int dev = 0;
+    int64_t batch = 0, sign = 0;
+    std::vector<int64_t> n, kin, kout, in_idx, out_idx, sup_in, sup_out, gemm, order;
+    std::vector<double> scale;
+    std::string mathdx_root, cubin_dir;
+
+    template <class T>
+    static bool eq(const std::vector<T>& v, ffi::Span<const T> s) {
+        return v.size() == s.size() && std::equal(v.begin(), v.end(), s.begin());
+    }
+    bool matches(int d, int64_t b, ffi::Span<const int64_t> n_, ffi::Span<const int64_t> kin_,
+                 ffi::Span<const int64_t> kout_, ffi::Span<const int64_t> ii, ffi::Span<const int64_t> oi,
+                 ffi::Span<const int64_t> si_, ffi::Span<const int64_t> so_, ffi::Span<const int64_t> g_,
+                 ffi::Span<const double> sc_, ffi::Span<const int64_t> ord_, int64_t sgn,
+                 std::string_view mr, std::string_view cd) const {
+        return dev == d && batch == b && sign == sgn && mathdx_root == mr && cubin_dir == cd &&
+               eq(n, n_) && eq(kin, kin_) && eq(kout, kout_) && eq(in_idx, ii) && eq(out_idx, oi) &&
+               eq(sup_in, si_) && eq(sup_out, so_) && eq(gemm, g_) && eq(order, ord_) && eq(scale, sc_);
+    }
+};
+
+struct PlanEntry {
+    PlanMeta meta;
+    std::unique_ptr<Plan> plan;
+};
+
 constexpr int64_t kIntMax = 2147483647LL;
 
 // cuFFT's plan API and cuBLAS take int sizes: refuse, by name, anything past INT_MAX.
@@ -113,7 +141,7 @@ static bool fits_int(std::initializer_list<int64_t> v) {
 constexpr double kPi = 3.14159265358979323846;
 
 static std::mutex g_mu;
-static std::map<std::string, std::unique_ptr<Plan>> g_plans;
+static std::unordered_map<uint64_t, std::vector<PlanEntry>> g_plans;
 
 // A[j', j] = s·exp(sign·2πi·(o[j']·i[j] mod n)/n), row-major (n_out × n_in).
 static std::vector<cuDoubleComplex> fourier_matrix(int64_t n, const int64_t* o, int64_t n_out,
@@ -443,6 +471,12 @@ static ffi::Error build_plan(Plan& p, int dev, int64_t batch, ffi::Span<const in
                       "the batch";
                 return bad(os.str());
             }
+            if (box == 1) {
+                for (int b = 0; b < d; ++b) st.in_ext[b] = st.out_ext[b] = cur[b];
+                p.steps.push_back(st);
+                f0 = f1 + 1;
+                continue;
+            }
             cufftHandle h;
             if (cufftCreate(&h) != CUFFT_SUCCESS) return err("cufftCreate");
             // The work area comes from XLA's scratch allocator on every call.
@@ -470,7 +504,7 @@ static ffi::Error build_plan(Plan& p, int dev, int64_t batch, ffi::Span<const in
                 os << "cufftMakePlanMany failed (" << int(r) << ")";
                 return err(os.str());
             }
-            st.ffts.push_back(h);
+            st.fft = h;
             st.work = work;
             p.max_work = std::max(p.max_work, work);
             for (int b = 0; b < d; ++b) st.in_ext[b] = st.out_ext[b] = cur[b];
@@ -500,15 +534,18 @@ static ffi::Error build_plan(Plan& p, int dev, int64_t batch, ffi::Span<const in
     return ffi::Error::Success();
 }
 
-static std::string plan_key(int dev, int64_t batch, ffi::Span<const int64_t> n,
-                            ffi::Span<const int64_t> kin, ffi::Span<const int64_t> kout,
-                            ffi::Span<const int64_t> in_idx, ffi::Span<const int64_t> out_idx,
-                            ffi::Span<const int64_t> sup_in, ffi::Span<const int64_t> sup_out,
-                            ffi::Span<const int64_t> gemm, ffi::Span<const double> scale,
-                            ffi::Span<const int64_t> order, int64_t sign, std::string_view mathdx_root,
-                            std::string_view cubin_dir) {
-    std::string k;
-    auto add = [&](const void* p, size_t bytes) { k.append(static_cast<const char*>(p), bytes); };
+// Zero-allocation FNV-1a hash over the plan attributes (verified by PlanMeta::matches).
+static uint64_t plan_hash(int dev, int64_t batch, ffi::Span<const int64_t> n,
+                          ffi::Span<const int64_t> kin, ffi::Span<const int64_t> kout,
+                          ffi::Span<const int64_t> in_idx, ffi::Span<const int64_t> out_idx,
+                          ffi::Span<const int64_t> sup_in, ffi::Span<const int64_t> sup_out,
+                          ffi::Span<const int64_t> gemm, ffi::Span<const double> scale,
+                          ffi::Span<const int64_t> order, int64_t sign, std::string_view mathdx_root,
+                          std::string_view cubin_dir) {
+    uint64_t h = 1469598103934665603ULL;
+    auto add = [&](const void* p, size_t bytes) {
+        h = rtc::fnv1a(std::string_view(static_cast<const char*>(p), bytes), h);
+    };
     add(&dev, sizeof dev);
     add(&batch, sizeof batch);
     add(&sign, sizeof sign);
@@ -523,7 +560,7 @@ static std::string plan_key(int dev, int64_t batch, ffi::Span<const int64_t> n,
         add(&len, sizeof len);
         add(v.data(), v.size());
     }
-    return k;
+    return h;
 }
 
 static ffi::Error run(cudaStream_t stream, ffi::ScratchAllocator scratch, ffi::AnyBuffer x,
@@ -547,28 +584,46 @@ static ffi::Error run(cudaStream_t stream, ffi::ScratchAllocator scratch, ffi::A
 
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return err("cudaGetDevice");
-    const std::string key =
-        plan_key(dev, batch, n, kin, kout, in_idx, out_idx, sup_in, sup_out, gemm, scale, order, sign,
-                 mathdx_root, cubin_dir);
+    const uint64_t hash =
+        plan_hash(dev, batch, n, kin, kout, in_idx, out_idx, sup_in, sup_out, gemm, scale, order, sign,
+                  mathdx_root, cubin_dir);
     Plan* p = nullptr;
     {
         std::lock_guard<std::mutex> lock(g_mu);
-        auto it = g_plans.find(key);
-        if (it == g_plans.end()) {
+        auto& bucket = g_plans[hash];
+        for (const auto& entry : bucket) {
+            if (entry.meta.matches(dev, batch, n, kin, kout, in_idx, out_idx, sup_in, sup_out, gemm, scale,
+                                   order, sign, mathdx_root, cubin_dir)) {
+                p = entry.plan.get();
+                break;
+            }
+        }
+        if (p == nullptr) {
             auto np = std::make_unique<Plan>();
             if (auto e = build_plan(*np, dev, batch, n, kin, kout, in_idx, out_idx, sup_in, sup_out,
                                     gemm, scale, order, int(sign), std::string(mathdx_root),
                                     std::string(cubin_dir));
                 e.failure())
                 return e;
-            it = g_plans.emplace(key, std::move(np)).first;
+            auto vec = [](auto s) { return std::vector(s.begin(), s.end()); };
+            PlanMeta meta{dev, batch, sign, vec(n), vec(kin), vec(kout), vec(in_idx), vec(out_idx),
+                          vec(sup_in), vec(sup_out), vec(gemm), vec(order), vec(scale),
+                          std::string(mathdx_root), std::string(cubin_dir)};
+            p = np.get();
+            bucket.push_back(PlanEntry{std::move(meta), std::move(np)});
         }
-        p = it->second.get();
     }
 
+    thread_local int last_dev = -1;
+    thread_local cublasHandle_t last_hb = nullptr;
     thread_local std::map<int, cublasHandle_t> handles;
-    cublasHandle_t& hb = handles[dev];
-    if (hb == nullptr && cublasCreate(&hb) != CUBLAS_STATUS_SUCCESS) return err("cublasCreate");
+    cublasHandle_t hb = (dev == last_dev && last_hb != nullptr) ? last_hb : handles[dev];
+    if (hb == nullptr) {
+        if (cublasCreate(&hb) != CUBLAS_STATUS_SUCCESS) return err("cublasCreate");
+        handles[dev] = hb;
+    }
+    last_dev = dev;
+    last_hb = hb;
     if (cublasSetStream(hb, stream) != CUBLAS_STATUS_SUCCESS) return err("cublasSetStream");
 
     // cuFFT's work area for this call, from XLA's scratch allocator.
@@ -642,9 +697,14 @@ static ffi::Error run(cudaStream_t stream, ffi::ScratchAllocator scratch, ffi::A
             if (cr != CUDA_SUCCESS) return err("pair launch: " + rtc::err_string(cr));
         } else if (st.kind == Step::kRemap) {
             launch_remap(src, dst, st.remap, st.sr, st.si, stream);
+        } else if (st.fft == 0) {
+            if (src != dst &&
+                cudaMemcpyAsync(dst, src, size_t(batch) * prod(st.in_ext, d) * sizeof(cuDoubleComplex),
+                                cudaMemcpyDeviceToDevice, stream) != cudaSuccess)
+                return err("cudaMemcpyAsync");
         } else {
             const auto dir = p->sign < 0 ? CUFFT_FORWARD : CUFFT_INVERSE;
-            cufftHandle h = st.ffts[0];
+            cufftHandle h = st.fft;
             if (cufftSetStream(h, stream) != CUFFT_SUCCESS) return err("cufftSetStream");
             if (st.work > 0 && cufftSetWorkArea(h, work) != CUFFT_SUCCESS) return err("cufftSetWorkArea");
             auto* in = const_cast<cufftDoubleComplex*>(static_cast<const cufftDoubleComplex*>(src));

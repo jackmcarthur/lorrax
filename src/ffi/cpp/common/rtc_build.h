@@ -113,7 +113,8 @@ struct Program {
     std::vector<std::string> includes;                           // -I directories (not keyed)
     std::vector<std::string> version_files;                      // toolchain version headers
     std::string extra_key;                                       // hashed last
-    std::string header_stage_dir;                                // optional node-local header stage awaiting .complete
+    std::string header_stage_dir;                                // optional node-local header stage awaiting marker
+    bool header_stage_no_cutlass = false;                        // true: cuFFTDx without CUTLASS (.complete_cufftdx)
     const char* kernel = nullptr;                                // entry point
     std::vector<const char*> entries;                            // further entry points
 };
@@ -157,5 +158,11 @@ struct Image {
 // the step and *err the reason.
 bool build(const Program& p, const std::string& cache_dir, const std::string& cache_path,
            const std::string& key_hex, Image* out, std::string* where, std::string* err);
+
+// Pure-CPU background precompile into `cache_path`: returns immediately if `cache_path` already
+// exists or another rank/thread already holds `cache_path + ".lock"` (non-blocking O_CREAT|O_EXCL).
+// Never touches CUDA/HIP driver state (no ModuleLoadData).  Returns true iff compiled and stored.
+bool try_precompile(const Program& p, const std::string& cache_dir, const std::string& cache_path,
+                    const std::string& key_hex);
 
 }  // namespace lorrax_ffi::rtc

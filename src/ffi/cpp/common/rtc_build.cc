@@ -295,20 +295,26 @@ static std::string node_header_stage_path(const std::string& root, const std::st
     return it->second;
 }
 
-static std::vector<std::string> staged_mathdx_includes(const std::string& stage) {
+static std::vector<std::string> staged_mathdx_includes(const std::string& stage, bool no_cutlass) {
+    if (no_cutlass)
+        return {stage + "/nvidia/mathdx/include", stage + "/cuda_include/cccl", stage + "/cuda_include"};
     return {stage + "/nvidia/mathdx/include", stage + "/nvidia/mathdx/external/cutlass/include",
-            stage + "/cuda_include", stage + "/cuda_include/cccl"};
+            stage + "/cuda_include/cccl", stage + "/cuda_include"};
+}
+
+static bool header_stage_ready(const std::string& stage, bool no_cutlass) {
+    return exists(stage + "/.complete") || (no_cutlass && exists(stage + "/.complete_cufftdx"));
 }
 
 // On a cold NVRTC miss only, if ffi.fft.stage_nvrtc_headers() is actively copying headers to /tmp
 // right now (holding flock on stage + ".lock"), wait briefly so NVRTC reads /tmp instead of CFS/DVS.
-static bool await_header_stage(const std::string& stage) {
+static bool await_header_stage(const std::string& stage, bool no_cutlass) {
     if (stage.empty()) return false;
-    if (exists(stage + "/.complete")) return true;
+    if (header_stage_ready(stage, no_cutlass)) return true;
     const std::string lock_path = stage + ".lock";
     if (!exists(lock_path)) return false;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-    while (!exists(stage + "/.complete") && std::chrono::steady_clock::now() < deadline) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (!header_stage_ready(stage, no_cutlass) && std::chrono::steady_clock::now() < deadline) {
         const int fd = open(lock_path.c_str(), O_RDONLY);
         if (fd < 0) break;
         const int fl = flock(fd, LOCK_EX | LOCK_NB);
@@ -318,9 +324,9 @@ static bool await_header_stage(const std::string& stage) {
             break;  // staging finished or failed; don't wait
         }
         close(fd);
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
     }
-    return exists(stage + "/.complete");
+    return header_stage_ready(stage, no_cutlass);
 }
 
 void mathdx_toolchain(const std::string& root, const std::string& cuda_inc, const char* dx,
@@ -328,14 +334,19 @@ void mathdx_toolchain(const std::string& root, const std::string& cuda_inc, cons
     const std::string inc = root + "/include", cutlass = root + "/external/cutlass/include";
     const std::string cccl = exists(cuda_inc + "/cccl/cuda/std/__cccl/version.h")
         ? cuda_inc + "/cccl/cuda/std/__cccl/version.h" : cuda_inc + "/cuda/std/__cccl/version.h";
-    // NVRTC opens ~2900 headers per build through these -I paths (strace, 2026-10-23); a node-local copy
-    // of the same bytes serves them when present.  The include paths are not keyed and the version files
-    // stay the wheel's, so the image key is unchanged.
+    const bool no_cutlass = std::string_view(dx) == "cufftdx" &&
+        std::find(p->defs.begin(), p->defs.end(), "-DCUFFTDX_DISABLE_CUTLASS_DEPENDENCY") != p->defs.end();
+    // NVRTC opens ~2900 headers per build through these -I paths; a node-local copy of the same
+    // bytes serves them when present.  Put cuda_inc/cccl before cuda_inc so <cuda/std/...> hits
+    // without searching cuda_inc first.  Include paths are not keyed and version files stay the
+    // wheel's, so the image key is unchanged.
     const std::string stage = node_header_stage_path(root, cuda_inc, cccl);
-    if (exists(stage + "/.complete")) {
-        p->includes = staged_mathdx_includes(stage);
+    p->header_stage_no_cutlass = no_cutlass;
+    if (header_stage_ready(stage, no_cutlass)) {
+        p->includes = staged_mathdx_includes(stage, no_cutlass);
     } else {
-        p->includes = {inc, cutlass, cuda_inc, cuda_inc + "/cccl"};
+        if (no_cutlass) p->includes = {inc, cuda_inc + "/cccl", cuda_inc};
+        else p->includes = {inc, cutlass, cuda_inc + "/cccl", cuda_inc};
         p->header_stage_dir = stage;
     }
     p->version_files = {inc + "/" + dx + "/" + dx + "_version.hpp", inc + "/commondx/commondx_version.hpp",
@@ -519,13 +530,34 @@ struct LockFile {
 
 static bool compile_with_stage(const Program& p, std::vector<char>* image, std::string* where, std::string* err) {
 #if defined(LRX_LEG_CUDA)
-    if (!p.header_stage_dir.empty() && await_header_stage(p.header_stage_dir)) {
+    if (!p.header_stage_dir.empty() && await_header_stage(p.header_stage_dir, p.header_stage_no_cutlass)) {
         Program staged = p;
-        staged.includes = staged_mathdx_includes(p.header_stage_dir);
+        staged.includes = staged_mathdx_includes(p.header_stage_dir, p.header_stage_no_cutlass);
         return compile(staged, image, where, err);
     }
 #endif
     return compile(p, image, where, err);
+}
+
+bool try_precompile(const Program& p, const std::string& cache_dir, const std::string& cache_path,
+                    const std::string& key_hex) {
+    if (cache_path.empty() || cache_dir.empty() || exists(cache_path)) return false;
+    if (!make_dirs(cache_dir)) return false;
+    LockFile lf{cache_path + ".lock", false};
+    const int fd = open(lf.path.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0664);
+    if (fd < 0) {
+        if (errno == EEXIST && lock_is_stale(lf.path)) unlink(lf.path.c_str());
+        return false;
+    }
+    lf.held = true;
+    const std::string tag = host_name() + ":" + std::to_string(getpid()) + "\n";
+    if (write(fd, tag.data(), tag.size()) < 0) {}
+    close(fd);
+    if (exists(cache_path)) return false;
+    std::vector<char> image;
+    std::string where, err;
+    if (!compile_with_stage(p, &image, &where, &err)) return false;
+    return disk_store(cache_dir, cache_path, key_hex, image);
 }
 
 bool build(const Program& p, const std::string& cache_dir, const std::string& cache_path,
