@@ -220,7 +220,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
             for i, factor in enumerate(factors):
                 if i != skip:
                     panels.append(factor)
-                    if common_tail:
+                    if common_tail or ordered_tail:
                         panels.extend(store_poles[i][0])
             return tuple(panels)
         held_ids = [int(i) for i in recipe["held_ids"]]

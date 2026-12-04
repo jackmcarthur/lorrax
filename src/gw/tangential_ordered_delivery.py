@@ -45,7 +45,8 @@ def project_ordered_round(
         p = jax.device_put(model[1], rep)[slot : slot + 1]
 
         def admit(executable, arrays):
-            budget.live((*model, face, *(part[0][0] for part in result), *arrays))
+            previous = tuple(a for child, _ in result for a in child)
+            budget.live((*model, face, *previous, *arrays))
             price_round(executable, mesh, ledger.price(ledger.entries[-1]))
 
         out, squared, keep, record = project_ordered_branch(
@@ -67,6 +68,7 @@ def project_ordered_round(
         active = jax.device_put(np.arange(width)[None] < keep, rep)
         child = (face_rows(mesh, (0,), width)(out), squared[:, :width], active)
         result.append((child, record))
+        del b, p, out, squared, active, child
     return result
 
 
@@ -109,7 +111,7 @@ def check_ordered_delivery(
         _sample_point,
         infinity_directions,
     )
-    from gw.tangential_execution import face_eigh
+    from gw.tangential_execution import face_eigh, price_round
     from gw.tangential_local import check_round
     from gw.tangential_gates import passivity_refusal
     from gw.w_isdf import response_coulomb_powers
@@ -141,7 +143,10 @@ def check_ordered_delivery(
         for q, mate in enumerate(partners):
             budget.live(())
             positive = models[q]
-            signed = _pair(mesh)(positive, models[int(mate)])
+            partner = models[int(mate)]
+            pair_program = _pair(mesh).lower(positive, partner).compile()
+            price_round(pair_program, mesh, ledger.price(ledger.entries[-1]))
+            signed = pair_program(positive, partner)
             budget.live(signed)
             root, inverse, _ = response_coulomb_powers(
                 meta, config, mesh_xy=mesh, bank_io=bank, q_span=(q, q + 1)
@@ -151,6 +156,7 @@ def check_ordered_delivery(
             h = load(bank_reader, header, q, ("Wc", "dWc_ds"), sample_ids=held_ids)
             budget.live((*signed, inverse, *h.values()))
             m = load(moment_reader, moment_header, q, ("M1", "M3"))
+            budget.live((*signed, inverse, *h.values(), *m.values()))
             plan = face_eigh(
                 mesh, int(meta.n_rmu_padded), room=memory.room(), backend=backend
             )
@@ -253,3 +259,4 @@ def check_ordered_delivery(
                 raise ValueError(
                     f"ordered_optical q={q}: nonfinite held response or moment diagnostic"
                 )
+            del signed, inverse, h, m, qi
