@@ -5,6 +5,42 @@ results move, and what a user must change in decks, environment or files.
 The binding rulings behind breaking changes are in
 `docs/architecture/decisions.md`; older history is in git.
 
+## 2026-12-03 — ISDF centroids: the centroid file and the tensor file header can name a lattice other than the FFT box
+
+Centroid positions are integer rows on a lattice `(M1, M2, M3)`, position `n_a / M_a`, and the
+lattice travels with the rows (centroid file, `LoadedCentroids.lattice`,
+`PackedCentroidBasis.lattice`, the `isdf_header` of the tensor file). With the lattice equal to
+the FFT grid everything is as before: no number moves, no input file has to change, and a
+centroid file or tensor file of FFT-box points is written with the same bytes.
+
+- **Centroid file.** A file of FFT-box points is unchanged (`%.6f` fractional coordinates, rounded
+  to box cells on reading). A file on another lattice ends its header with the line
+  `# centroid lattice: M1 M2 M3` and writes every row as `n1/M1 n2/M2 n3/M3`, exact integers with
+  `0 <= n < M` and `M` up to 2097151. One reader (`file_io.centroids.read_centroid_table`,
+  header through `read_centroid_header`) and one writer (`write_centroid_file`). A program from
+  before this entry cannot read a lattice file: `np.loadtxt` stops at the first `/`, it does not
+  round the points onto box cells. A malformed lattice line, a row that is not `n/M` with the
+  declared `M`, or a repeated row stops the read: `GATE centroid_lattice_header`,
+  `GATE centroid_lattice_rows`, `GATE centroid_rows_duplicate`.
+- **Tensor file header.** `isdf_header/centroids` (and the exported `poles_header` and `w_header` groups)
+  carries the int64 attribute `centroid_lattice` only when the rows index a lattice other than
+  the FFT box; `r_mu_crystal` is then `rows / M`. Every reader states the lattice it reads rows on
+  (`read_isdf_header(path, centroid_lattice=...)`, default FFT-box cells) and a difference stops
+  the read: `GATE isdf_centroid_lattice`. Files without the attribute read as before.
+- **ψ at lattice rows.** `common.psi_G_store.load_parent_psi_G` evaluates the faces at rows of the
+  bundle's lattice (or of `centroid_lattice=` for rows without a bundle) through the same face
+  kernel; on the FFT box the faces are the same bits. A lattice whose integer phase residues
+  leave int32 (`(n_a // 2) * M_a >= 2**31`) stops: `GATE centroid_lattice_int32`.
+- **No driver takes a lattice file yet.** `lorrax-gw`, the BSE parent reader, static screening,
+  the Fourier-Hamiltonian interpolation, TD-GW sampling and every `load_centroids` caller
+  (`lx doctor`, BSE densify, bsemat export, the transverse centroid set) stop on a centroid file
+  whose lattice is not the FFT grid: `GATE centroid_lattice_unported`. Use a centroid file of
+  FFT-box points with them.
+- **Code that builds the bundle by hand.** `PackedCentroidBasis` has a required last field
+  `lattice`, and `PackedCentroidBasis.build(centroid_indices, sym, lattice, mesh_xy)` takes it
+  third; `write_centroid_coordinates(group, rows, crystal, centroid_lattice)` takes the header's
+  lattice (`None` for box cells).
+
 ## 2026-12-02 — I/O: serial HDF5 opens wait out a short file view; the bispinor V can stay in the process
 
 Two changes to how a run reads and writes its files. No number moves and no input file has to change.
