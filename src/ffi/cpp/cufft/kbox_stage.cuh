@@ -199,10 +199,10 @@ template <int BYTES>
 __device__ __forceinline__ void cp_async(void* smem, const void* gmem) {
     static_assert(BYTES == 8 || BYTES == 16, "cp.async element size");
     const unsigned s = (unsigned)__cvta_generic_to_shared(smem);
-    asm volatile("cp.async.ca.shared.global [%0], [%1], %2;\n" ::"r"(s), "l"(gmem), "n"(BYTES));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], %2;\n" :: "r"(s), "l"(gmem), "n"(BYTES) : "memory");
 }
-__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-__device__ __forceinline__ void cp_async_wait_all() { asm volatile("cp.async.wait_group 0;\n" ::); }
+__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
+__device__ __forceinline__ void cp_async_wait_all() { asm volatile("cp.async.wait_group 0;\n" ::: "memory"); }
 #endif
 
 #if LRX_KBOX_DIRECT_DFT
@@ -371,13 +371,14 @@ __device__ __forceinline__ void plane_zy(C* sm) {
 // sources are the pair's orbit images, so the blocks of a wave of tiles share their parent sources
 // in L2.  Which pairs share a tile changes no pair's arithmetic.
 constexpr int kOBX = 16, kOBY = 32;
-__device__ __forceinline__ void orbit_pair(int q, int nrow, int my, int& r, int& y) {
-    const int rb = q / (kOBX * my), r0 = rb * kOBX, h = min(kOBX, nrow - r0);
-    int rem = q - rb * kOBX * my;
-    const int cbk = rem / (h * kOBY), c0 = cbk * kOBY, w = min(kOBY, my - c0);
-    rem -= cbk * h * kOBY;
-    r = r0 + rem / w;
-    y = c0 + rem % w;
+__device__ __forceinline__ void orbit_pair(long long q, int nrow, int my, int& r, int& y) {
+    const long long stripe = (long long)kOBX * my, rb = q / stripe;
+    const int r0 = int(rb * kOBX), h = min(kOBX, nrow - r0);
+    const long long rem = q - rb * stripe, blk = (long long)h * kOBY;
+    const int cbk = int(rem / blk), c0 = cbk * kOBY, w = min(kOBY, my - c0);
+    const int rem2 = int(rem - (long long)cbk * blk);
+    r = r0 + rem2 / w;
+    y = c0 + rem2 % w;
 }
 // A tile pair, formed once per tile: left centroid, right centroid, block row, flags (bit 0 live,
 // bit 1 a real source pair).
@@ -505,11 +506,12 @@ __device__ void store_tile(const C* bank, long long col0, long long ncols, const
 template <int NK, class C, class Store>
 __device__ void zero_dead(long long ncols, const Live& lv, const Store& st) {
     if (!lv.zero) return;
-    const long long b = lv.b(), n = lv.e(ncols) - b;
-    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < (ncols - n) * NK;
+    const long long b = lv.b(), n = lv.e(ncols) - b, nd = ncols - n;
+    if (nd <= 0) return;
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < nd * NK;
          i += (long long)gridDim.x * blockDim.x) {
-        const long long d = i / NK;
-        st.put(int(i % NK), d < b ? d : d + n, C{});
+        const long long d = i % nd;
+        st.put(int(i / nd), d < b ? d : d + n, C{});
     }
 }
 

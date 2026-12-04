@@ -9,14 +9,19 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <ctime>
 #include <fstream>
 #include <map>
 #include <mutex>
 #include <random>
 #include <sstream>
+#include <thread>
 
 #include <dirent.h>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -75,8 +80,9 @@ const DriverApi& driver_api() {
         a.CtxGetCurrent = reinterpret_cast<decltype(a.CtxGetCurrent)>(need("cuCtxGetCurrent"));
         a.GetErrorString = reinterpret_cast<decltype(a.GetErrorString)>(need("cuGetErrorString"));
         a.FuncSetAttribute = reinterpret_cast<decltype(a.FuncSetAttribute)>(need("cuFuncSetAttribute"));
+        a.FuncGetAttribute = reinterpret_cast<decltype(a.FuncGetAttribute)>(need("cuFuncGetAttribute"));
         a.ok = a.ModuleLoadData && a.ModuleGetFunction && a.LaunchKernel &&
-               a.CtxGetCurrent && a.GetErrorString && a.FuncSetAttribute;
+               a.CtxGetCurrent && a.GetErrorString && a.FuncSetAttribute && a.FuncGetAttribute;
         return a;
     }();
     return api;
@@ -268,29 +274,53 @@ static std::string mathdx_dist_info(const std::string& root) {
 // dist-info names -- the toolchain the image key already hashes; ffi/fft.py
 // _nvrtc_stage_key computes the same.  The path is computed once per header root and
 // the marker is checked on every call, so a copy that lands mid-run is used from then on.
-static std::string node_header_stage(const std::string& root, const std::string& cuda_inc,
-                                     const std::string& cccl) {
+static std::string node_header_stage_path(const std::string& root, const std::string& cuda_inc,
+                                          const std::string& cccl) {
     static std::mutex mu;
     static std::map<std::string, std::string> paths;
-    std::string path;
-    {
-        std::lock_guard<std::mutex> lock(mu);
-        auto it = paths.find(root + "|" + cuda_inc);
-        if (it == paths.end()) {
-            const std::string inc = root + "/include";
-            uint64_t h = fnv1a("");
-            for (const std::string& f : {inc + "/cufftdx/cufftdx_version.hpp", inc + "/commondx/commondx_version.hpp",
-                                         root + "/external/cutlass/include/cutlass/version.h", cccl})
-                h = fnv1a(f.substr(f.find_last_of('/') + 1) + "\x1e" + read_file(f), h);
-            h = fnv1a("mathdx-dist:" + mathdx_dist_info(root), h);
-            const char* user = std::getenv("USER");
-            it = paths.emplace(root + "|" + cuda_inc,
-                               "/tmp/lorrax-" + (user && *user ? std::string(user) : std::to_string(getuid())) +
-                                   "/nvrtc-include/" + hex16(h)).first;
-        }
-        path = it->second;
+    std::lock_guard<std::mutex> lock(mu);
+    auto it = paths.find(root + "|" + cuda_inc);
+    if (it == paths.end()) {
+        const std::string inc = root + "/include";
+        uint64_t h = fnv1a("");
+        for (const std::string& f : {inc + "/cufftdx/cufftdx_version.hpp", inc + "/commondx/commondx_version.hpp",
+                                     root + "/external/cutlass/include/cutlass/version.h", cccl})
+            h = fnv1a(f.substr(f.find_last_of('/') + 1) + "\x1e" + read_file(f), h);
+        h = fnv1a("mathdx-dist:" + mathdx_dist_info(root), h);
+        const char* user = std::getenv("USER");
+        it = paths.emplace(root + "|" + cuda_inc,
+                           "/tmp/lorrax-" + (user && *user ? std::string(user) : std::to_string(getuid())) +
+                               "/nvrtc-include/" + hex16(h)).first;
     }
-    return exists(path + "/.complete") ? path : std::string();
+    return it->second;
+}
+
+static std::vector<std::string> staged_mathdx_includes(const std::string& stage) {
+    return {stage + "/nvidia/mathdx/include", stage + "/nvidia/mathdx/external/cutlass/include",
+            stage + "/cuda_include", stage + "/cuda_include/cccl"};
+}
+
+// On a cold NVRTC miss only, if ffi.fft.stage_nvrtc_headers() is actively copying headers to /tmp
+// right now (holding flock on stage + ".lock"), wait briefly so NVRTC reads /tmp instead of CFS/DVS.
+static bool await_header_stage(const std::string& stage) {
+    if (stage.empty()) return false;
+    if (exists(stage + "/.complete")) return true;
+    const std::string lock_path = stage + ".lock";
+    if (!exists(lock_path)) return false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (!exists(stage + "/.complete") && std::chrono::steady_clock::now() < deadline) {
+        const int fd = open(lock_path.c_str(), O_RDONLY);
+        if (fd < 0) break;
+        const int fl = flock(fd, LOCK_EX | LOCK_NB);
+        if (fl == 0) {
+            flock(fd, LOCK_UN);
+            close(fd);
+            break;  // staging finished or failed; don't wait
+        }
+        close(fd);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    return exists(stage + "/.complete");
 }
 
 void mathdx_toolchain(const std::string& root, const std::string& cuda_inc, const char* dx,
@@ -301,12 +331,13 @@ void mathdx_toolchain(const std::string& root, const std::string& cuda_inc, cons
     // NVRTC opens ~2900 headers per build through these -I paths (strace, 2026-10-23); a node-local copy
     // of the same bytes serves them when present.  The include paths are not keyed and the version files
     // stay the wheel's, so the image key is unchanged.
-    const std::string stage = node_header_stage(root, cuda_inc, cccl);
-    if (!stage.empty())
-        p->includes = {stage + "/nvidia/mathdx/include", stage + "/nvidia/mathdx/external/cutlass/include",
-                       stage + "/cuda_include", stage + "/cuda_include/cccl"};
-    else
+    const std::string stage = node_header_stage_path(root, cuda_inc, cccl);
+    if (exists(stage + "/.complete")) {
+        p->includes = staged_mathdx_includes(stage);
+    } else {
         p->includes = {inc, cutlass, cuda_inc, cuda_inc + "/cccl"};
+        p->header_stage_dir = stage;
+    }
     p->version_files = {inc + "/" + dx + "/" + dx + "_version.hpp", inc + "/commondx/commondx_version.hpp",
                         cutlass + "/cutlass/version.h", cccl};
     p->extra_key = "mathdx-dist:" + mathdx_dist_info(root);
@@ -459,6 +490,44 @@ static bool compile(const Program& p, std::vector<char>* image, std::string* whe
     return true;
 }
 
+static std::string host_name() {
+    static const std::string h = [] {
+        char buf[256] = {};
+        return gethostname(buf, sizeof(buf) - 1) == 0 ? std::string(buf) : std::string("unknown");
+    }();
+    return h;
+}
+
+// True when `lock_path` belongs to a dead local process or is older than 180 s (stale lock).
+static bool lock_is_stale(const std::string& lock_path) {
+    struct stat st{};
+    if (stat(lock_path.c_str(), &st) != 0) return false;
+    if (std::time(nullptr) - st.st_mtime > 180) return true;
+    const std::string body = read_file(lock_path);
+    const size_t colon = body.find(':');
+    if (colon == std::string::npos || body.compare(0, colon, host_name()) != 0) return false;
+    char* end = nullptr;
+    const long pid = std::strtol(body.c_str() + colon + 1, &end, 10);
+    return end != body.c_str() + colon + 1 && pid > 0 && kill(static_cast<pid_t>(pid), 0) == -1 && errno == ESRCH;
+}
+
+struct LockFile {
+    std::string path;
+    bool held = false;
+    ~LockFile() { if (held) unlink(path.c_str()); }
+};
+
+static bool compile_with_stage(const Program& p, std::vector<char>* image, std::string* where, std::string* err) {
+#if defined(LRX_LEG_CUDA)
+    if (!p.header_stage_dir.empty() && await_header_stage(p.header_stage_dir)) {
+        Program staged = p;
+        staged.includes = staged_mathdx_includes(p.header_stage_dir);
+        return compile(staged, image, where, err);
+    }
+#endif
+    return compile(p, image, where, err);
+}
+
 bool build(const Program& p, const std::string& cache_dir, const std::string& cache_path,
            const std::string& key_hex, Image* out, std::string* where, std::string* err) {
     const DriverApi& api = driver_api();
@@ -470,15 +539,40 @@ bool build(const Program& p, const std::string& cache_dir, const std::string& ca
     bool from_disk = !cache_path.empty() && disk_load(cache_path, key_hex, &image) && is_image(image);
     bool stored = false, rebuilt_bad = false;
     if (!from_disk) {
-        if (!compile(p, &image, where, err)) return false;
-        if (!cache_path.empty()) stored = disk_store(cache_dir, cache_path, key_hex, image);
+        // Coordinate cold builds across ranks sharing cache_path: one rank claims cache_path.lock
+        // atomically (O_CREAT|O_EXCL), compiles once and publishes via atomic rename; peer ranks
+        // wait briefly and load the published cubin instead of running redundant concurrent builds.
+        LockFile lf{cache_path + ".lock", false};
+        if (!cache_path.empty() && make_dirs(cache_dir)) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+            while (!from_disk) {
+                const int fd = open(lf.path.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0664);
+                if (fd >= 0) {
+                    lf.held = true;
+                    const std::string tag = host_name() + ":" + std::to_string(getpid()) + "\n";
+                    if (write(fd, tag.data(), tag.size()) < 0) {}
+                    close(fd);
+                    from_disk = disk_load(cache_path, key_hex, &image) && is_image(image);
+                    break;
+                }
+                if (errno != EEXIST) break;
+                if (disk_load(cache_path, key_hex, &image) && is_image(image)) { from_disk = true; break; }
+                if (lock_is_stale(lf.path)) { unlink(lf.path.c_str()); continue; }
+                if (std::chrono::steady_clock::now() >= deadline) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+        }
+        if (!from_disk) {
+            if (!compile_with_stage(p, &image, where, err)) return false;
+            if (!cache_path.empty()) stored = disk_store(cache_dir, cache_path, key_hex, image);
+        }
     }
     Module module = nullptr;
     Result cr = api.ModuleLoadData(&module, image.data());
     if (cr != kOk && from_disk) {
         unlink(cache_path.c_str());
         from_disk = false; rebuilt_bad = true;
-        if (!compile(p, &image, where, err)) return false;
+        if (!compile_with_stage(p, &image, where, err)) return false;
         stored = disk_store(cache_dir, cache_path, key_hex, image);
         cr = api.ModuleLoadData(&module, image.data());
     }
