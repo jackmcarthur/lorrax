@@ -5,9 +5,10 @@ probes by place_probes_fast.fast_probes, value and gradient by place_fast.FastOb
 optimiser place_opt.lbfgs_sym.  Check: t24_place_fast_cli.py.
 
 usage: place_fast_cli.py WFN.h5 centroids_in.txt centroids_out.txt [--left 0:64] [--right 0:606] [--nocc N]
-           [--n-probe 8] [--star] [--maxiter 40] [--stop W,R] [--seed 0] [--objective auto|fast|series]
+           [--n-probe 15] [--star|--no-star] [--maxiter 60] [--stop 5,0.03|none] [--seed 0] [--objective auto|fast|series]
            [--optimiser lbfgs_sym|present] [--occ-weight 0.5] [--lattice 483840] [--ranks] [--jit-cache DIR]
-  --n-probe    random Coulomb probes per q (one deterministic probe is added, as everywhere in place_lib)
+  --n-probe    random Coulomb probes per q (one deterministic probe is added, as everywhere in place_lib).
+               Defaults = the campaign default of notes/O.md: 16 probes per q, star, lbfgs_sym, stop (5, 0.03), cap 60
   --star       probes on one q per star only, weighted with the star multiplicity (place_probes_fast.q_stars)
   --stop       W,R: lbfgs_sym stops at the first iteration k >= W with J_{k-W} - J_k < R J_k (place_opt.lbfgs_sym)
   --objective  fast: b by the contraction with psi at the points;  series: b from the Fourier series of the probe
@@ -39,10 +40,10 @@ p = argparse.ArgumentParser()
 p.add_argument("wfn"); p.add_argument("cin"); p.add_argument("cout")
 p.add_argument("--left", default="0:64"); p.add_argument("--right", default="0:606")
 p.add_argument("--nocc", type=int, default=None)
-p.add_argument("--n-probe", type=int, default=8)
-p.add_argument("--star", action="store_true")
-p.add_argument("--maxiter", type=int, default=40)
-p.add_argument("--stop", default=None)
+p.add_argument("--n-probe", type=int, default=15)              # random probes per q; one deterministic is added
+p.add_argument("--star", action=argparse.BooleanOptionalAction, default=True)
+p.add_argument("--maxiter", type=int, default=60)
+p.add_argument("--stop", default="5,0.03")                     # "none" switches the rule off
 p.add_argument("--seed", type=int, default=0)
 p.add_argument("--objective", default="auto", choices=("auto", "fast", "series"))
 p.add_argument("--optimiser", default="lbfgs_sym", choices=("lbfgs_sym", "present"))
@@ -127,6 +128,8 @@ if not a.ranks and a.jit_cache != "":
     n_cached = len(os.listdir(jit_cache))
 rank0 = jax.process_index() == 0
 tick("devices")
+if a.left.split(":")[0] != "0" or a.right.split(":")[0] != "0":
+    raise SystemExit("place_fast_cli: --left and --right must start at band 0 (windows 0:L, 0:B)")
 nl, nb = (int(s.split(":")[1]) for s in (a.left, a.right))
 ctx = pn.light_context(a.wfn, nl, nb, nocc=a.nocc)
 w = ctx.wfn
@@ -168,7 +171,7 @@ def vg(pts):                                            # fingerprint of the fir
 
 obj.value_and_grad = vg
 if a.optimiser == "lbfgs_sym":
-    stop = (int(a.stop.split(",")[0]), float(a.stop.split(",")[1])) if a.stop else None
+    stop = (int(a.stop.split(",")[0]), float(a.stop.split(",")[1])) if a.stop and a.stop != "none" else None
     pts1, orbit1, info = po.lbfgs_sym(obj, pts0, oid, sym, w.avec, maxiter=a.maxiter, verbose=rank0, stop=stop)
 else:
     pts1, orbit1, info = obj.optimise_symmetric(pts0, oid, sym, w.avec, maxiter=a.maxiter, verbose=rank0)

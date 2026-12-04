@@ -79,7 +79,10 @@ if name == "nio":
     tol_g, S = 1e-6, None
 else:
     import exp_common as ec
-    import mat_common  # noqa: F401
+    try:
+        import mat_common  # noqa: F401  (registers the ten table crystals; only in the first campaign's lane)
+    except ImportError:
+        pass
     S = ec.Setup(name)
     ctx = S.ctx
     P = pl.Probes(ctx, n_rand=8, seed=0, q_subset=S.q_subset)

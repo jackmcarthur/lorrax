@@ -21,7 +21,10 @@ import numpy as np
 import jax.numpy as jnp
 
 import exp_common as ec
-import mat_common  # noqa: F401
+try:
+    import mat_common  # noqa: F401  (registers the ten table crystals; only in the first campaign's lane)
+except ImportError:
+    pass
 import place_lib as pl
 import place_opt as po
 
