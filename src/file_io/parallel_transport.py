@@ -60,6 +60,40 @@ COLLAPSED_POSITION_DATASET = "collapsed_position_reduced"
 ENERGIES_DATASET = "dft_energies_ry_full"
 OCCUPATIONS_DATASET = "dft_occupations_full"
 
+@lru_cache(maxsize=None)
+def _stack_faces_fn(mesh):
+    def _stack_faces(*faces):
+        return jnp.stack(faces)
+
+    return jax.jit(
+        _stack_faces, out_shardings=NamedSharding(mesh, P(None, "x", "y")))
+
+
+@lru_cache(maxsize=None)
+def _stack_centres_fn(mesh, nd: int):
+    nd_eff = max(int(nd), 1)
+
+    def _stack_centres(*rows):
+        return jnp.stack(rows).reshape(
+            (len(rows) // nd_eff, nd_eff) + rows[0].shape)
+
+    return jax.jit(
+        _stack_centres,
+        out_shardings=NamedSharding(mesh, P(None, None, "x", "y")))
+
+
+@lru_cache(maxsize=None)
+def _diagonal_hamiltonian_fn(mesh, dtype):
+    target_dtype = jnp.dtype(dtype)
+
+    def _diagonal_hamiltonian(e):
+        return jax.vmap(jnp.diag)(e).astype(target_dtype)
+
+    return jax.jit(
+        _diagonal_hamiltonian,
+        out_shardings=NamedSharding(mesh, P(None, "x", "y")))
+
+
 def wfn_link_stencil(wfn):
     """:func:`common.parallel_transport.link_stencil` on this WFN's mesh."""
     return link_stencil(
@@ -566,19 +600,14 @@ def _write_link_stage(
     overlaps, edge_ids = [], []
     # Bind the stack's layout in the executable: on a 1 x 1 mesh an eager
     # stack of P('x','y') faces carries no named layout.
-    stack_faces = jax.jit(
-        lambda *faces: jnp.stack(faces),
-        out_shardings=NamedSharding(mesh, P(None, "x", "y")))
+    stack_faces = _stack_faces_fn(mesh)
 
     # Solved links wait here, one row per edge in (centre, direction) order,
     # until whole centres are complete; each run of complete centres is one
     # hyperslab write, not one write per edge.
     solved = []
     written = [0]
-    stack_centres = jax.jit(
-        lambda *rows: jnp.stack(rows).reshape(
-            (len(rows) // max(nd, 1), max(nd, 1)) + rows[0].shape),
-        out_shardings=NamedSharding(mesh, P(None, None, "x", "y")))
+    stack_centres = _stack_centres_fn(mesh, nd)
 
     with SlabIO(path, mode="a", mesh=mesh) as io:
         def flush():
@@ -1164,15 +1193,9 @@ def complete_velocity_validation(
     if plus.shape != (nk, nd):
         raise ValueError(
             f"forward_neighbors must be ({nk}, {nd}); got {plus.shape}")
-    h_sharding = NamedSharding(mesh, P(None, "x", "y"))
     band_matmul = make_distributed_band_matmul(mesh, n_batch_axes=1)
-
-    def _diagonal_hamiltonian(e):
-        return jax.vmap(jnp.diag)(e).astype(links.dtype)
-
-    _diagonal_hamiltonian = jax.jit(
-        _diagonal_hamiltonian, out_shardings=h_sharding)
-    H = _diagonal_hamiltonian(energies.astype(links.real.dtype))
+    H = _diagonal_hamiltonian_fn(mesh, links.dtype)(
+        energies.astype(links.real.dtype))
     orders = link_stencil_orders(grid)
     reduced = link_covariant_derivative(
         H, links, plus, stencil, band_matmul=band_matmul,
@@ -1197,24 +1220,18 @@ def complete_velocity_validation(
     # The link error the QSGW head bound multiplies by its Sigma correction
     # (gw.qsgw_head.link_correction_bound), on the elements the head reads.
     head_set = head_velocity_set(occupations)[None]
-    metrics["head_set_relative_l2"] = float(jax.device_get(
-        jnp.sqrt(ordered_sum(jnp.where(head_set, jnp.abs(reconstructed - exact) ** 2, 0.0))
-                 / jnp.maximum(ordered_sum(jnp.where(head_set, jnp.abs(exact) ** 2, 0.0)),
-                               1.0e-60))))
+    head_set_rel = jnp.sqrt(
+        ordered_sum(jnp.where(head_set, jnp.abs(reconstructed - exact) ** 2, 0.0))
+        / jnp.maximum(ordered_sum(jnp.where(head_set, jnp.abs(exact) ** 2, 0.0)),
+                      1.0e-60))
     metrics["entrywise_passed"] = bool(metrics["passed"])
     metrics["stencil_orders"] = tuple(int(o) for o in orders)
     metrics["link_directions"] = int(stencil.ndir)
     # Per-Cartesian-axis reduction of the same error, so a slab's collapsed
     # axis (position operator) and its stencil axes are judged separately.
     axis_error = jnp.abs(reconstructed - exact)
-    metrics["max_abs_by_axis"] = tuple(
-        float(v) for v in jax.device_get(
-            jnp.max(axis_error.reshape(3, -1), axis=1)))
-    metrics["exact_max_abs_by_axis"] = tuple(
-        float(v) for v in jax.device_get(
-            jnp.max(jnp.abs(exact).reshape(3, -1), axis=1)))
-    for name, value in zip("xyz", metrics["max_abs_by_axis"]):
-        metrics[f"max_abs_axis_{name}"] = float(value)
+    max_abs_by_axis_dev = jnp.max(axis_error.reshape(3, -1), axis=1)
+    exact_max_by_axis_dev = jnp.max(jnp.abs(exact).reshape(3, -1), axis=1)
 
     delta_e = energies[:, :, None] - energies[:, None, :]
     occupation_difference = (
@@ -1232,10 +1249,23 @@ def complete_velocity_validation(
         transition, jnp.conj(exact) * reconstructed, 0.0 + 0.0j))
     overlap = overlap / jnp.maximum(
         exact_norm * reconstructed_norm, jnp.asarray(1.0e-30))
-    metrics["transition_relative_l2"] = float(jax.device_get(
-        transition_error / jnp.maximum(exact_norm, 1.0e-30)))
-    metrics["transition_overlap_real"] = float(jax.device_get(jnp.real(overlap)))
-    metrics["transition_overlap_imag"] = float(jax.device_get(jnp.imag(overlap)))
+    (head_set_rel_h, max_abs_by_axis_h, exact_max_by_axis_h,
+     trans_rel_h, overlap_re_h, overlap_im_h) = jax.device_get((
+        head_set_rel,
+        max_abs_by_axis_dev,
+        exact_max_by_axis_dev,
+        transition_error / jnp.maximum(exact_norm, 1.0e-30),
+        jnp.real(overlap),
+        jnp.imag(overlap),
+    ))
+    metrics["head_set_relative_l2"] = float(head_set_rel_h)
+    metrics["max_abs_by_axis"] = tuple(float(v) for v in max_abs_by_axis_h)
+    metrics["exact_max_abs_by_axis"] = tuple(float(v) for v in exact_max_by_axis_h)
+    for name, value in zip("xyz", metrics["max_abs_by_axis"]):
+        metrics[f"max_abs_axis_{name}"] = float(value)
+    metrics["transition_relative_l2"] = float(trans_rel_h)
+    metrics["transition_overlap_real"] = float(overlap_re_h)
+    metrics["transition_overlap_imag"] = float(overlap_im_h)
 
     response_kwargs = dict(
         mesh=mesh,
@@ -1264,16 +1294,16 @@ def complete_velocity_validation(
     )
     response_trace_ratio = (
         jnp.real(jnp.trace(reconstructed_response)) / safe_exact_trace)
-    metrics["head_response_relative_frobenius"] = float(
-        jax.device_get(response_relative))
-    metrics["head_response_trace_ratio"] = float(
-        jax.device_get(response_trace_ratio))
-    # Per Cartesian axis, the diagonal head component reconstructed over
-    # exact (diagnostic): which axis's rule the Frobenius gate is failing on.
-    diag_ratio = jax.device_get(
+    diag_ratio_dev = (
         jnp.real(jnp.diagonal(reconstructed_response))
         / jnp.where(jnp.abs(jnp.real(jnp.diagonal(exact_response))) > 1.0e-30,
                     jnp.real(jnp.diagonal(exact_response)), 1.0e-30))
+    response_rel_h, trace_ratio_h, diag_ratio = jax.device_get((
+        response_relative, response_trace_ratio, diag_ratio_dev))
+    metrics["head_response_relative_frobenius"] = float(response_rel_h)
+    metrics["head_response_trace_ratio"] = float(trace_ratio_h)
+    # Per Cartesian axis, the diagonal head component reconstructed over
+    # exact (diagnostic): which axis's rule the Frobenius gate is failing on.
     metrics["head_response_ratio_by_axis"] = tuple(
         float(v) for v in diag_ratio)
     metrics["passed"] = bool(
@@ -1529,22 +1559,21 @@ def _velocity_error_metrics(
     nband = exact.shape[-1]
     diagonal = np.eye(nband, dtype=bool)[None, None, :, :]
     off_diagonal = ~diagonal
-    max_abs = float(jax.device_get(jnp.max(error)))
-    max_rel = float(jax.device_get(jnp.max(relative)))
-    max_abs_diag = float(jax.device_get(jnp.max(
-        jnp.where(diagonal, error, 0.0))))
-    max_abs_offdiag = float(jax.device_get(jnp.max(
-        jnp.where(off_diagonal, error, 0.0))))
-    passed = bool(jax.device_get(jnp.all(
-        error <= float(atol) + float(rtol) * jnp.abs(exact))))
+    max_abs_h, max_rel_h, max_diag_h, max_off_h, passed_h = jax.device_get((
+        jnp.max(error),
+        jnp.max(relative),
+        jnp.max(jnp.where(diagonal, error, 0.0)),
+        jnp.max(jnp.where(off_diagonal, error, 0.0)),
+        jnp.all(error <= float(atol) + float(rtol) * jnp.abs(exact)),
+    ))
     return {
-        "passed": passed,
+        "passed": bool(passed_h),
         "atol": float(atol),
         "rtol": float(rtol),
-        "max_abs": max_abs,
-        "max_rel": max_rel,
-        "max_abs_diagonal": max_abs_diag,
-        "max_abs_offdiagonal": max_abs_offdiag,
+        "max_abs": float(max_abs_h),
+        "max_rel": float(max_rel_h),
+        "max_abs_diagonal": float(max_diag_h),
+        "max_abs_offdiagonal": float(max_off_h),
     }
 
 

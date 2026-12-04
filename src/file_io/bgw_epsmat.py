@@ -28,11 +28,12 @@ Logical datasets are int32 0/1.
 """
 from __future__ import annotations
 
+import math
 from typing import NamedTuple
 
 import h5py
 import numpy as np
-from .commit_state import open_h5_settled
+from .commit_state import open_h5_settled, prestripe_new_file
 
 __all__ = [
     "MATRIX", "DIAGONAL", "TOL_ZERO", "VERSION", "ICUTV_OF_SYS_DIM",
@@ -208,6 +209,7 @@ def create_epsmat_file(path, *, wfn_file, qpts, qgrid, nmtx, ecuts, nband,
     nmtx = np.asarray(nmtx, dtype=np.int32).reshape(-1)
     freqs = np.asarray(freqs_ev, dtype=np.float64).reshape(-1, 2)
     nq, nfreq, nmax = qpts.shape[0], freqs.shape[0], int(nmtx.max())
+    prestripe_new_file(path, expected_bytes=math.prod(matrix_shape(nq, nmax, nfreq)) * 8)
     with open_h5_settled(wfn_file, "r") as w, h5py.File(path, "w") as f:
         w.copy("mf_header", f)
         ng = int(np.asarray(f["mf_header/gspace/ng"][()]))

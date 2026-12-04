@@ -39,6 +39,8 @@ writer wrote them.
 """
 from __future__ import annotations
 
+import functools
+
 import numpy as np
 from .commit_state import open_h5_settled
 
@@ -304,6 +306,19 @@ def velocity_stamp(path, *, wfn, wfn_path) -> tuple[str, str, np.ndarray]:
     return str(label), str(text(attrs.get(DIPOLE_BASIS_ATTR, "dft"))), energies
 
 
+@functools.lru_cache(maxsize=None)
+def _moveaxis_1_0(mesh):
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    def _move(v):
+        return jnp.moveaxis(v, 1, 0)
+
+    return jax.jit(
+        _move, out_shardings=NamedSharding(mesh, P(None, None, "x", "y")))
+
+
 def write_dipole(path, velocity_kmajor, band_energies, *, mesh, attrs,
                  finite_q=None) -> None:
     """Write ``dipole.h5`` through SlabIO.  COLLECTIVE over ``mesh``.
@@ -330,10 +345,7 @@ def write_dipole(path, velocity_kmajor, band_energies, *, mesh, attrs,
             f"velocity must be (nk={nk}, 3, >= {nb}, >= {nb}); got "
             f"{tuple(velocity_kmajor.shape)}")
     if isinstance(velocity_kmajor, jax.Array):
-        velocity = jax.jit(
-            lambda v: jnp.moveaxis(v, 1, 0),
-            out_shardings=NamedSharding(mesh, P(None, None, "x", "y")),
-        )(velocity_kmajor)
+        velocity = _moveaxis_1_0(mesh)(velocity_kmajor)
     else:
         velocity = np.ascontiguousarray(np.moveaxis(
             np.asarray(velocity_kmajor, dtype=np.complex128), 1, 0))

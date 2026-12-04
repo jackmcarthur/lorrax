@@ -148,3 +148,357 @@ def set_commit_state(h5, committed):
         h5.create_dataset(COMMIT_STATE, shape=(1,), dtype='int32')
     h5[COMMIT_STATE][0] = int(committed)
     h5.flush()
+
+
+_COMPRESS_THRESHOLD = 4096
+
+
+def _encode_payload(value):
+    """Encode plain Python + NumPy metadata into JSON-safe structured form."""
+    import base64
+    import zlib
+    import numpy as np
+
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, bytes):
+        return {"__t__": "b", "v": base64.b64encode(value).decode("ascii")}
+    if isinstance(value, complex):
+        return {"__t__": "c", "r": float(value.real), "i": float(value.imag)}
+    if isinstance(value, np.dtype):
+        return {"__t__": "dt", "v": value.str}
+    if isinstance(value, np.ndarray):
+        arr = np.ascontiguousarray(value)
+        if arr.dtype == object:
+            return {"__t__": "nd_obj", "s": list(arr.shape),
+                    "v": [_encode_payload(v) for v in arr.ravel().tolist()]}
+        raw = arr.tobytes()
+        compressed = len(raw) > _COMPRESS_THRESHOLD
+        payload = zlib.compress(raw, level=1) if compressed else raw
+        return {
+            "__t__": "nd",
+            "d": arr.dtype.str,
+            "s": list(arr.shape),
+            "z": 1 if compressed else 0,
+            "v": base64.b64encode(payload).decode("ascii"),
+        }
+    if isinstance(value, np.generic):
+        if isinstance(value, np.bool_):
+            return bool(value)
+        if isinstance(value, (np.bytes_, np.str_)):
+            return _encode_payload(value.item())
+        return {
+            "__t__": "s",
+            "d": value.dtype.str,
+            "v": base64.b64encode(np.asarray(value).tobytes()).decode("ascii"),
+        }
+    if isinstance(value, tuple):
+        return {"__t__": "tu", "v": [_encode_payload(v) for v in value]}
+    if isinstance(value, list):
+        return [_encode_payload(v) for v in value]
+    if isinstance(value, dict):
+        if "__t__" in value or any(not isinstance(k, str) for k in value):
+            return {"__t__": "d",
+                    "v": [[_encode_payload(k), _encode_payload(v)]
+                          for k, v in value.items()]}
+        return {k: _encode_payload(v) for k, v in value.items()}
+    raise TypeError(f"rank0_read_payload: unsupported metadata type {type(value).__name__}")
+
+
+def _decode_payload(value):
+    """Invert :func:`_encode_payload` with exact NumPy dtypes and tuples."""
+    import base64
+    import zlib
+    import numpy as np
+
+    if isinstance(value, list):
+        return [_decode_payload(v) for v in value]
+    if not isinstance(value, dict):
+        return value
+    tag = value.get("__t__")
+    if tag is None:
+        return {k: _decode_payload(v) for k, v in value.items()}
+    if tag == "b":
+        return base64.b64decode(value["v"])
+    if tag == "c":
+        return complex(value["r"], value["i"])
+    if tag == "dt":
+        return np.dtype(value["v"])
+    if tag == "nd":
+        raw = base64.b64decode(value["v"])
+        if value["z"]:
+            raw = zlib.decompress(raw)
+        return np.frombuffer(raw, dtype=np.dtype(value["d"])).reshape(
+            tuple(value["s"])).copy()
+    if tag == "nd_obj":
+        items = [_decode_payload(v) for v in value["v"]]
+        out = np.empty(len(items), dtype=object)
+        out[:] = items
+        return out.reshape(tuple(value["s"]))
+    if tag == "s":
+        return np.frombuffer(
+            base64.b64decode(value["v"]), dtype=np.dtype(value["d"]))[0]
+    if tag == "tu":
+        return tuple(_decode_payload(v) for v in value["v"])
+    if tag == "d":
+        return {_decode_payload(k): _decode_payload(v) for k, v in value["v"]}
+    raise ValueError(f"rank0_read_payload: unknown tag {tag!r}")
+
+
+def rank0_read_payload(path, *, stage, read, mesh=None):
+    """Run ``read()`` on rank 0 alone and broadcast plain/NumPy metadata to all ranks.
+
+    Built directly on :func:`common.collectives.rank0_read` so P ranks never
+    storm Lustre MDS with concurrent serial HDF5 metadata opens.  Must ONLY
+    be called from a collective path that every rank reaches in the same order.
+    Single-process and emulated-mesh runs call ``read()`` directly with zero
+    serialization overhead.
+    """
+    from common.collectives import mesh_is_emulated, process_count, rank0_read
+
+    if process_count() <= 1 or (mesh is not None and mesh_is_emulated(mesh)):
+        return read()
+    encoded = rank0_read(path, stage=stage, read=lambda: _encode_payload(read()))
+    return _decode_payload(encoded)
+
+
+# ---------------------------------------------------------------------------
+# Lustre striping policy — ONE zero-JAX owner for SlabIO + serial creators
+# ---------------------------------------------------------------------------
+
+_STRIPE_COUNT_MIN = 4
+_STRIPE_COUNT_MAX = 128
+_STRIPE_UNIT_MIN = 1 << 20
+_STRIPE_UNIT_MAX = 4 << 20
+_MIN_STRIPED_BYTES = 4 << 20
+
+#: Lustre user-space ioctl constants (Linux x86_64 ``linux/lustre/lustre_user.h``).
+#: ``O_LOV_DELAY_CREATE = 0100000000 | O_NOCTTY (0x100) | FASYNC (0x2000)``.
+_O_LOV_DELAY_CREATE = 0x01002100
+_LL_IOC_LOV_SETSTRIPE = 0x4008669A
+_LOV_USER_MAGIC_V1 = 0x0BD10BD0
+
+
+def _default_nranks() -> int:
+    import sys
+    jax_mod = sys.modules.get("jax")
+    if jax_mod is not None:
+        return int(jax_mod.process_count())
+    return 1
+
+
+def _stripe_policy(nranks: int) -> tuple[int, int]:
+    """``(striping_factor, striping_unit_bytes)`` for a world of ``nranks``.
+
+    Pure function of the rank count — no env, no MPI, no filesystem — matching
+    ``stripe_policy_count`` / ``stripe_policy_unit`` in ``ffi/cpp/phdf5/context.cc``.
+    """
+    n = max(1, int(nranks))
+    count = min(max(n, _STRIPE_COUNT_MIN), _STRIPE_COUNT_MAX)
+    unit = _STRIPE_UNIT_MIN
+    while unit < _STRIPE_UNIT_MAX and 2 * n * n > (
+            (unit // _STRIPE_UNIT_MIN) * 32) ** 2:
+        unit *= 2
+    return count, unit
+
+
+def _stripe_count(nranks: int | None = None) -> int:
+    """Lustre ``striping_factor`` in force: the policy, or the env override."""
+    import os
+    raw = os.environ.get("LORRAX_PHDF5_STRIPE_COUNT", "").strip()
+    if not raw:
+        return _stripe_policy(
+            _default_nranks() if nranks is None else nranks)[0]
+    try:
+        val = int(raw)
+    except ValueError:
+        raise ValueError(
+            f"LORRAX_PHDF5_STRIPE_COUNT={raw!r} is not a valid stripe "
+            f"count: expected a plain integer (e.g. 16; 0 disables the "
+            f"striping hints; -1 is refused, see below).") from None
+    if val < 0:
+        raise ValueError(
+            f"LORRAX_PHDF5_STRIPE_COUNT={raw!r} is refused.  A negative "
+            f"striping_factor means 'every OST on the filesystem', which "
+            f"is the maximum-CONTENTION layout and measures like one: "
+            f"0.105 GiB/s at 64 ranks writing 32 GiB, and 1.118 GiB/s at "
+            f"16 ranks writing 8 GiB, against 10.63 and 3.15 for "
+            f"stripe=nranks (job 56389339).  Pass a positive count, or "
+            f"unset the variable and let the policy pick "
+            f"min(max(nranks, {_STRIPE_COUNT_MIN}), {_STRIPE_COUNT_MAX}).")
+    return val
+
+
+def _stripe_size_bytes(nranks: int | None = None) -> int:
+    """Lustre ``striping_unit`` in force, in bytes."""
+    import os
+    raw = os.environ.get("LORRAX_PHDF5_STRIPE_SIZE_FS", "").strip()
+    if not raw:
+        return _stripe_policy(
+            _default_nranks() if nranks is None else nranks)[1]
+    mult = 1
+    base = raw
+    if raw and raw[-1] in "kKmMgG":
+        mult = {"k": 1 << 10, "m": 1 << 20, "g": 1 << 30}[raw[-1].lower()]
+        base = raw[:-1]
+    try:
+        return int(float(base) * mult)
+    except ValueError:
+        raise ValueError(
+            f"LORRAX_PHDF5_STRIPE_SIZE_FS={raw!r} is not a valid stripe "
+            f"size: expected '<number>[k|M|G]' in the `lfs setstripe -S` "
+            f"single-letter-suffix grammar (e.g. '4M', '512k'; "
+            f"'MiB'/'MB' spellings are not accepted).") from None
+
+
+def _resolve_striping(nranks: int | None = None) -> tuple[int, int]:
+    """Validate operator striping overrides and return ``(count, unit_bytes)``."""
+    return _stripe_count(nranks), _stripe_size_bytes(nranks)
+
+
+def size_aware_stripe_policy(
+    nranks: int,
+    expected_bytes: int | None = None,
+    *,
+    min_striped_bytes: int = _MIN_STRIPED_BYTES,
+) -> tuple[int, int]:
+    """``(stripe_count, stripe_unit_bytes)`` aware of expected file size.
+
+    Honours explicit ``LORRAX_PHDF5_STRIPE_COUNT`` / ``LORRAX_PHDF5_STRIPE_SIZE_FS``
+    overrides verbatim (including ``0`` to disable striping).  When the count
+    is unset and ``expected_bytes`` is supplied:
+
+    * files below ``min_striped_bytes`` (default 4 MiB) return ``(1, 1 MiB)``
+      so small metadata/checkpoint files never waste OST inodes;
+    * large files written by low-rank preprocessors (e.g. ``WFNWriter``,
+      ``create_bsemat_file``, ``create_epsmat_file``) scale up to 64 stripes
+      by size (1 stripe per 64 MiB) so a subsequent high-rank parallel read
+      never bottlenecks on a 1-stripe inode;
+    * medium files are capped to ``ceil(expected_bytes / unit)`` stripes so a
+      12 MiB file never claims 128 OSTs.
+    """
+    import os
+    count = _stripe_count(nranks)
+    unit = _stripe_size_bytes(nranks)
+    if count == 0:
+        return 0, unit
+    explicit_count = bool(os.environ.get("LORRAX_PHDF5_STRIPE_COUNT", "").strip())
+    explicit_unit = bool(os.environ.get("LORRAX_PHDF5_STRIPE_SIZE_FS", "").strip())
+    if explicit_count or expected_bytes is None:
+        return count, unit
+    nbytes = max(0, int(expected_bytes))
+    if nbytes < int(min_striped_bytes):
+        return 1, _STRIPE_UNIT_MIN
+    size_target = min(64, nbytes // (64 << 20))
+    target = max(count, size_target)
+    if not explicit_unit and target >= 32:
+        unit = max(unit, _STRIPE_UNIT_MAX)
+    max_useful = max(1, -(-nbytes // unit))
+    count = min(_STRIPE_COUNT_MAX, target, max_useful)
+    return int(count), int(unit)
+
+
+def _is_lustre_path(path: str, *, mounts=None) -> bool:
+    """True when ``path``'s containing mount has fstype ``lustre``."""
+    import os
+    from .paths import _mount_table, _under
+    parent = os.path.dirname(os.path.abspath(os.fspath(path))) or "."
+    real = os.path.realpath(parent)
+    rows = _mount_table() if mounts is None else tuple(mounts)
+    holding = [m for m in rows if _under(real, m[0])]
+    if not holding:
+        return False
+    _point, fstype = max(holding, key=lambda m: len(m[0].rstrip("/")))
+    return fstype == "lustre"
+
+
+def _create_striped_inode_ioctl(path: str, count: int, unit: int) -> bool:
+    """Create a 0-byte Lustre inode with ``(count, unit)`` via ``LL_IOC_LOV_SETSTRIPE``."""
+    import fcntl
+    import os
+    import struct
+    fd = None
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR | _O_LOV_DELAY_CREATE, 0o666)
+        # struct lov_user_md_v1: magic(u32), pattern(u32), object_id(u64),
+        # object_seq(u64), stripe_size(u32), stripe_count(u16), stripe_offset(u16).
+        lum = struct.pack(
+            "<IIQQIHH",
+            _LOV_USER_MAGIC_V1, 0, 0, 0, int(unit), int(count), 0xFFFF,
+        )
+        fcntl.ioctl(fd, _LL_IOC_LOV_SETSTRIPE, lum)
+        return True
+    except OSError:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            fd = None
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        return False
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def prestripe_new_file(
+    path,
+    *,
+    expected_bytes: int | None = None,
+    stripe_count: int | None = None,
+    stripe_size: int | None = None,
+    nranks: int | None = None,
+) -> tuple[int, int] | None:
+    """Pre-create a fresh Lustre-striped inode before serial ``h5py.File(path, 'w')``.
+
+    A Lustre stripe layout is immutable after inode creation: rank-0 ``h5py.File(..., 'w')``
+    without pre-striping lands on the directory's 1-stripe default, capping every later
+    collective ``SlabIO(mode='a'|'r')`` at ``cb_nodes = 1``.  Calling this before
+    ``h5py.File(path, 'w')`` unlinks any stale inode and creates an empty striped inode
+    which ``H5F_ACC_TRUNC`` then truncates in place while preserving its stripe layout.
+
+    No-op (returns ``None``) outside Lustre, or when striping is disabled (``count == 0``).
+    Uses the native Linux Lustre ioctl first (zero fork/exec; works in containers without
+    ``lfs``) and falls back to ``lfs setstripe`` when present.
+    """
+    import os
+    import shutil
+    import subprocess
+    from common.log import get_logger, message as log_message
+
+    target = os.fspath(path)
+    parent = os.path.dirname(os.path.abspath(target)) or "."
+    if not os.path.isdir(parent) or not _is_lustre_path(target):
+        return None
+    if stripe_count is None:
+        ranks = _default_nranks() if nranks is None else int(nranks)
+        count, unit = size_aware_stripe_policy(ranks, expected_bytes)
+    else:
+        count = int(stripe_count)
+        unit = int(_STRIPE_UNIT_MAX if stripe_size is None else stripe_size)
+    if count <= 0:
+        return None
+    if os.path.lexists(target):
+        os.unlink(target)
+    if _create_striped_inode_ioctl(target, count, unit):
+        return count, unit
+    if count == 1:
+        return 1, unit
+    if shutil.which("lfs"):
+        done = subprocess.run(
+            ["lfs", "setstripe", "-c", str(count), "-S", str(unit), target],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=False,
+        )
+        if done.returncode == 0:
+            return count, unit
+        get_logger(__name__).warning(
+            f"[slab_io] lfs setstripe -c {count} -S {unit} failed for {target} "
+            f"(rc {done.returncode}): {done.stderr.decode(errors='replace').strip()[:200]}; "
+            "default layout",
+            extra=log_message("slabio_lfs_setstripe_failed"),
+        )
+    return None

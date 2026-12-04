@@ -716,6 +716,14 @@ static ffi::Future WriteDispatchImpl(
         }
     }
 
+    bool empty_selection = false;
+    for (size_t d = 0; d < N; ++d) {
+        if (file_count[d] == 0) {
+            empty_selection = true;
+            break;
+        }
+    }
+
     // ---- Seam 3: get the local shard to a host pointer H5Dwrite can read.
 #if !LRX_LEG_DEVICE
     // Host platform: the XLA buffer already IS host memory.  H5Dwrite reads
@@ -726,68 +734,56 @@ static ffi::Future WriteDispatchImpl(
     void* src_buf = A.untyped_data();
     const bool wait_for_d2h = false;
     (void)bytes;
+    (void)empty_selection;
 #else
-    // Reuse ``ctx->pinned_buf``, growing on demand.  Safe because the
-    // Python worker thread serializes write_slab calls: the prior
-    // H5Dwrite has already completed (buffer released) by the time
-    // the next dispatch reaches us.  ``cudaMallocHost`` at 270 MB is
-    // ~50-100 ms — a per-call cost we can't afford.
-    // NOTE (rank-invariance): this is the one dispatch-level refusal in this
-    // handler whose input is NOT replicated — a host-memory OOM is per-rank.
-    // A rank that hits it never enters the collective H5Dwrite, so the job
-    // hangs rather than reporting.  Closing that needs a cross-rank error
-    // rendezvous on a communicator of our own, an open limitation not
-    // attempted here.  The announce is what makes
-    // it diagnosable in the meantime.  CUDA build only: the host build stages
-    // nothing on the write path.
-    if (!ensure_pinned(ctx, bytes)) {
-        std::ostringstream os;
-        os << "phdf5 write: ensure_pinned(" << bytes << ") failed";
-        return fail(ffi::ErrorCode::kResourceExhausted, os.str());
-    }
-    void* src_buf = ctx->pinned_buf;
-    const bool wait_for_d2h = true;
-
-    // D2H: cudaMemcpyAsync on ctx's private stream, then record the
-    // ctx's REUSABLE d2h_event so the writer thread can sync on it.
-    // Handler returns immediately after dispatching the copy.
-    //
-    // We deliberately do NOT cudaStreamWaitEvent(xla_stream, ev) to
-    // guard A from XLA buffer donation.  Doing so, combined with
-    // per-call event creation, caused cudaEventDestroy in the writer
-    // thread to block ~800 ms on non-rank-0 processes (measured
-    // 2026-04-18, likely an interaction with the cuda_async
-    // stream-ordered allocator).  Using a single ctx-owned event
-    // reused across writes avoids the per-call destroy entirely; the
-    // event is destroyed once in close_ctx.  Correctness: the order_event fence
-    // below puts the D2H behind A's producer on xla_stream (device side); the
-    // Python worker serialises writes so by the time the next
-    // handler runs, the previous H5Dwrite has already consumed
-    // pinned_buf.
-    // ABI 7: the D2H must follow A's producer on xla_stream.  Until ABI 6
-    // the control copy-in's xla_stream sync ordered it (on the host); now a
-    // device-side fence does (ctx.h order_event), so the handler still
-    // returns without a host wait.
-    {
-        lrx::gpu::Error oe = lrx::gpu::event_record(ctx->order_event, xla_stream);
-        if (oe == lrx::gpu::kSuccess)
-            oe = lrx::gpu::stream_wait_event(ctx->stream, ctx->order_event, 0);
-        if (oe != lrx::gpu::kSuccess) {
+    void* src_buf = nullptr;
+    bool wait_for_d2h = false;
+    // Empty selections (non-canonical replicas or padding-only ranks) enter
+    // H5Dwrite with H5Sselect_none and transfer zero bytes.  When no finite
+    // scan is requested, skip pinned-host allocation and the PCIe D2H copy
+    // completely — saving (P-1)/P (or (Py-1)/Py) of staging RAM & PCIe traffic.
+    if (empty_selection && finite_width == 0) {
+        static uint64_t kEmptySelectionDummy = 0;
+        src_buf = &kEmptySelectionDummy;
+    } else {
+        // Reuse ``ctx->pinned_buf``, growing on demand.  Safe because the
+        // Python worker thread serializes write_slab calls: the prior
+        // H5Dwrite has already completed (buffer released) by the time
+        // the next dispatch reaches us.  ``cudaMallocHost`` at 270 MB is
+        // ~50-100 ms — a per-call cost we can't afford.
+        if (!ensure_pinned(ctx, bytes)) {
             std::ostringstream os;
-            os << "phdf5 write: " LRX_GPU_API "order fence failed: "
-               << lrx::gpu::error_string(oe);
+            os << "phdf5 write: ensure_pinned(" << bytes << ") failed";
+            return fail(ffi::ErrorCode::kResourceExhausted, os.str());
+        }
+        src_buf = ctx->pinned_buf;
+        wait_for_d2h = true;
+
+        // D2H: cudaMemcpyAsync on ctx's private stream, then record the
+        // ctx's REUSABLE d2h_event so the writer thread can sync on it.
+        // ABI 7: the device-side order_event fence puts the D2H behind A's
+        // producer on xla_stream without stalling the host thread.
+        {
+            lrx::gpu::Error oe = lrx::gpu::event_record(ctx->order_event, xla_stream);
+            if (oe == lrx::gpu::kSuccess)
+                oe = lrx::gpu::stream_wait_event(ctx->stream, ctx->order_event, 0);
+            if (oe != lrx::gpu::kSuccess) {
+                std::ostringstream os;
+                os << "phdf5 write: " LRX_GPU_API "order fence failed: "
+                   << lrx::gpu::error_string(oe);
+                return fail(ffi::ErrorCode::kInternal, os.str());
+            }
+        }
+        lrx::gpu::Error ce = lrx::gpu::memcpy_async(src_buf, A.untyped_data(), bytes,
+                                         lrx::gpu::kDeviceToHost, ctx->stream);
+        if (ce != lrx::gpu::kSuccess) {
+            std::ostringstream os;
+            os << "phdf5 write: " LRX_GPU_API "MemcpyAsync D2H failed: "
+               << lrx::gpu::error_string(ce);
             return fail(ffi::ErrorCode::kInternal, os.str());
         }
+        (void)lrx::gpu::event_record(ctx->d2h_event, ctx->stream);
     }
-    lrx::gpu::Error ce = lrx::gpu::memcpy_async(src_buf, A.untyped_data(), bytes,
-                                     lrx::gpu::kDeviceToHost, ctx->stream);
-    if (ce != lrx::gpu::kSuccess) {
-        std::ostringstream os;
-        os << "phdf5 write: " LRX_GPU_API "MemcpyAsync D2H failed: "
-           << lrx::gpu::error_string(ce);
-        return fail(ffi::ErrorCode::kInternal, os.str());
-    }
-    (void)lrx::gpu::event_record(ctx->d2h_event, ctx->stream);
 #endif  // !LRX_LEG_DEVICE
 
     // Standard Promise/Future handshake: construct promise, construct

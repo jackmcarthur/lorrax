@@ -568,6 +568,9 @@ def write_qp_rotations_h5(
                 f"{nk_full} -> {len(kirr_full_bz)} rows; the round trip "
                 f"reproduces every dataset exactly (max|Δ| = 0).")
 
+    from .commit_state import prestripe_new_file
+    expected_bytes = sum(int(np.asarray(v).nbytes) for v in payload.values())
+    prestripe_new_file(filepath, expected_bytes=expected_bytes)
     with h5py.File(filepath, 'w') as f:
         # Main data
         f.create_dataset('U_mnk', data=payload["U_mnk"], dtype=np.complex128)

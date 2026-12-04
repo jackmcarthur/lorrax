@@ -1611,12 +1611,28 @@ class WfnLoader:
                 "WfnLoader typed-action parent row outside the raw WFN k "
                 f"axis [0,{int(self.nkpts)}); got {parents.tolist()}.")
 
+        # Check translations BEFORE touching file-backed G vectors: on every
+        # symmorphic crystal (or symmorphic row subset), all τ = 0 so the
+        # phase is identically 1 and zero G-vector HDF5 reads or H2D transfers
+        # are needed.
+        _, translations, _ = sym.operation_rows(sym_rows)
+        nonzero = np.flatnonzero(
+            np.any(np.abs(np.asarray(translations, dtype=np.float64)) > 1e-12,
+                   axis=1))
+        if nonzero.size == 0:
+            return None
+
         ngkmax = int(self.ngkmax)
         phase = np.ones((len(rows), ngkmax), dtype=np.complex128)
-        for out, (sym_row, parent) in enumerate(zip(sym_rows, parents)):
-            ngk_k = int(self.ngk[int(parent)])
-            g_parent = self.get_gvec_nk(int(parent))
-            phase_valid = sym.reciprocal_phase(int(sym_row), g_parent)
+        # Group nonzero-translation rows by parent so the single-slot
+        # _parent_g_host_cache hits for every star member of each parent.
+        order = nonzero[np.argsort(parents[nonzero], kind="stable")]
+        for out in order:
+            sym_row = int(sym_rows[out])
+            parent = int(parents[out])
+            ngk_k = int(self.ngk[parent])
+            g_parent = self.get_gvec_nk(parent)
+            phase_valid = sym.reciprocal_phase(sym_row, g_parent)
             if phase_valid is not None:
                 phase_valid = np.asarray(phase_valid, dtype=np.complex128)
                 if (phase_valid.shape != (ngk_k,)
@@ -1625,7 +1641,7 @@ class WfnLoader:
                         "SymMaps.reciprocal_phase returned an invalid row: "
                         f"shape={phase_valid.shape}, want {(ngk_k,)}, "
                         f"finite={bool(np.all(np.isfinite(phase_valid)))}.")
-                phase[out, :ngk_k] = phase_valid
+                phase[int(out), :ngk_k] = phase_valid
         return np.ascontiguousarray(phase)
 
     def _ensure_phdf5_static(self) -> dict:
@@ -1835,9 +1851,10 @@ class WfnLoader:
         ``_eager_build`` (``tests/test_wfn_loader_eager.py``).
         """
         static = self._ensure_phdf5_static()
+        has_phase = bool(unfold and phase_rows is not None)
         unfold_jit = _phdf5_unfold_kernel(
             self._mesh, n_reads=n_reads, n_k=n_k, bands_per_rank=bands_per_rank,
-            nspinor=ns, ngkmax=ngkmax, unfold=unfold)
+            nspinor=ns, ngkmax=ngkmax, unfold=unfold, has_phase=has_phase)
         rep1 = NamedSharding(self._mesh, P(None))
         position_in_reads_dev = device_put_process_local(
             np.asarray(position_in_reads, dtype=np.int32), rep1)
@@ -1845,13 +1862,17 @@ class WfnLoader:
         if unfold:
             U_k = jnp.take(static["U_per_full"],
                            jnp.asarray(k_idxs, dtype=jnp.int32), axis=0)
-            phase_sh = NamedSharding(self._mesh, P(None, None))
-            phase_k = device_put_process_local(
-                phase_rows, phase_sh)
             tr_mask_k = jnp.take(static["tr_mask_per_full"],
                                   jnp.asarray(k_idxs, dtype=jnp.int32), axis=0)
-            psi = unfold_jit(cnk_at_ibz, U_k, phase_k, tr_mask_k,
-                              position_in_reads_dev)
+            if has_phase:
+                phase_sh = NamedSharding(self._mesh, P(None, None))
+                phase_k = device_put_process_local(
+                    phase_rows, phase_sh)
+                psi = unfold_jit(cnk_at_ibz, U_k, phase_k, tr_mask_k,
+                                  position_in_reads_dev)
+            else:
+                psi = unfold_jit(cnk_at_ibz, U_k, tr_mask_k,
+                                  position_in_reads_dev)
         else:
             psi = unfold_jit(cnk_at_ibz, position_in_reads_dev)
 
@@ -2203,22 +2224,31 @@ class WfnLoader:
                     raw[..., 0] + 1j * raw[..., 1])
             return out
 
-        # Full-BZ unfold path.
+        # Full-BZ unfold path: group by unique IBZ parent kbar so each parent's
+        # coeffs slab (and G-vectors, when non-symmorphic) is read from HDF5
+        # once instead of up to 48x redundantly across its star.
         sym = self._ensure_sym()
-        for j, nk in enumerate(k_idxs):
-            nk_int = int(nk)
-            sym_idx = int(sym.sym_idx_k[nk_int])
-            kbar = int(sym.irr_idx_k[nk_int])
+        k_arr = np.asarray(k_idxs, dtype=np.int64)
+        parents_k = np.asarray(sym.irr_idx_k[k_arr], dtype=np.int64)
+        sym_rows_k = np.asarray(sym.sym_idx_k[k_arr], dtype=np.int64)
+        _, trans_k, _ = sym.operation_rows(sym_rows_k)
+        needs_g_k = np.any(
+            np.abs(np.asarray(trans_k, dtype=np.float64)) > 1e-12, axis=1)
+        parent_groups: dict[int, list[int]] = {}
+        for j, kbar in enumerate(parents_k):
+            parent_groups.setdefault(int(kbar), []).append(j)
+        for kbar, positions in parent_groups.items():
             ngk_k = int(self.ngk[kbar])
-
             start = int(self._kpt_starts[kbar])
             end = start + ngk_k
             raw = self._coeffs_ds[b_lo:b_hi, :, start:end, :]
-            cnk = raw[..., 0] + 1j * raw[..., 1]                    # (nb, ns, ngk_k)
-            g_bar = self.get_gvec_nk(kbar)                         # (ngk_k, 3)
-            cnk = sym.unfold_wavefunction(
-                cnk, row=sym_idx, g_parent=g_bar)
-            out[j, :nb_logical, :, :ngk_k] = cnk
+            cnk_parent = raw[..., 0] + 1j * raw[..., 1]             # (nb, ns, ngk_k)
+            g_bar = (self.get_gvec_nk(kbar)
+                     if any(needs_g_k[j] for j in positions) else None)
+            for j in positions:
+                cnk = sym.unfold_wavefunction(
+                    cnk_parent, row=int(sym_rows_k[j]), g_parent=g_bar)
+                out[j, :nb_logical, :, :ngk_k] = cnk
         return out
 
 
@@ -2339,6 +2369,7 @@ def _phdf5_unfold_kernel(
     nspinor: int,
     ngkmax: int,
     unfold: bool,
+    has_phase: bool = True,
 ):
     """Jitted shard_map that takes the FFI's re/im-packed IBZ read and
     returns G-flat ψ in WfnLoader's output layout.
@@ -2351,8 +2382,8 @@ def _phdf5_unfold_kernel(
       2. ``jnp.take(axis=2, indices=position_in_reads)`` expands the
          IBZ-union axis to the full requested k-set.
       3. If ``unfold``: apply ``where(tr_mask, conj, identity)`` then
-         multiply by τ-phase then ``U_spinor`` spinor rotation.  If not
-         ``unfold`` (IBZ raw mode): skip step 3.
+         (when ``has_phase``) multiply by τ-phase then ``U_spinor`` spinor
+         rotation.  If not ``unfold`` (IBZ raw mode): skip step 3.
       4. Transpose ``(bpr, ns, n_k, ngkmax) → (n_k, bpr, ns, ngkmax)``;
          the rank's ``bpr`` slab becomes the local shard of the global
          band axis.
@@ -2360,14 +2391,11 @@ def _phdf5_unfold_kernel(
     Output sharding ``P(None, ('x','y'), None, None)`` on global shape
     ``(n_k, nb_padded, ns, ngkmax)``.
     """
-    if unfold:
+    if unfold and has_phase:
         def _per_rank(cnk_at_ibz, U_per_k, phase_per_k, tr_mask_per_k,
                        position_in_reads):
             cnk = cnk_at_ibz[..., 0] + 1j * cnk_at_ibz[..., 1]
             cnk = jnp.take(cnk, position_in_reads, axis=2)
-            # Normalize to spinor-last so symmetry_maps owns the same static
-            # ns=1/ns=2 application as the eager host unfold.  U's inserted
-            # singleton axes align k without materializing a broadcast.
             cnk_last = jnp.transpose(cnk, (0, 2, 3, 1))
             cnk_last = _apply_typed_2c_action(
                 cnk_last,
@@ -2375,13 +2403,32 @@ def _phdf5_unfold_kernel(
                 phase_per_k[None, :, :, None],
                 tr_mask_per_k[None, :, None, None],
             )
-            # (bpr, n_k, ngkmax, ns) → (n_k, bpr, ns, ngkmax)
             return jnp.transpose(cnk_last, (1, 0, 3, 2))
 
         in_specs = (
             P(("x", "y"), None, None, None, None),     # cnk_at_ibz
             P(None, None, None),                        # U_per_k
             P(None, None),                              # phase_per_k
+            P(None),                                    # tr_mask_per_k
+            P(None),                                    # position_in_reads
+        )
+    elif unfold:
+        def _per_rank(cnk_at_ibz, U_per_k, tr_mask_per_k,  # type: ignore[misc]
+                       position_in_reads):
+            cnk = cnk_at_ibz[..., 0] + 1j * cnk_at_ibz[..., 1]
+            cnk = jnp.take(cnk, position_in_reads, axis=2)
+            cnk_last = jnp.transpose(cnk, (0, 2, 3, 1))
+            cnk_last = _apply_typed_2c_action(
+                cnk_last,
+                U_per_k[None, :, None, :, :],
+                None,
+                tr_mask_per_k[None, :, None, None],
+            )
+            return jnp.transpose(cnk_last, (1, 0, 3, 2))
+
+        in_specs = (
+            P(("x", "y"), None, None, None, None),     # cnk_at_ibz
+            P(None, None, None),                        # U_per_k
             P(None),                                    # tr_mask_per_k
             P(None),                                    # position_in_reads
         )

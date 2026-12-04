@@ -4,6 +4,7 @@ This module reads/writes HDF5 restart files in the v2 format used by gw_jax.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import time
 import os
@@ -16,7 +17,7 @@ import h5py
 from jax.sharding import NamedSharding, PartitionSpec as P
 
 from common.collectives import (
-    all_gather_processes, barrier, rank0_transaction,
+    barrier, rank0_read, rank0_transaction,
 )
 from common.log import get_logger
 from .commit_state import set_commit_state
@@ -203,34 +204,34 @@ def read_tangential_restart_member(
         the exact validator diagnostic. Never classified as missing, and
         never permission to replace an immutable member.
     """
-    from .commit_state import agree_io_refusal, assert_committed
+    from .commit_state import assert_committed
     from .tangential_store import validate_tangential_model
 
     try:
-        # Agree after serial metadata I/O and before the validator enters
-        # its collective payload digest. Missing is rebuildable only when
-        # every reader sees the same committed bundle with no member.
+        # Rank 0 reads the committed bundle's membership metadata once and
+        # broadcasts the agreed record to all ranks before the validator enters
+        # its collective payload digest (no P-way Lustre MDS storm).
         restart_path = Path(restart_path).absolute()
-        member, error = None, None
-        try:
-            restart_path = restart_path.resolve()
-            with open_h5_settled(restart_path, "r") as h5:
-                assert_committed(h5, path=restart_path)
-                present = _member_dataset(h5)
-                if present is not None:
-                    member = _tangential_member_record(h5[present][()])
-        except Exception as exc:
-            error = ValueError(exc.reason) if isinstance(exc, TangentialMemberRefused) else exc
-        agree_io_refusal(error, path=restart_path,
-                         stage="restart.tangential_member/read")
-        receipt = hashlib.sha256(repr(member).encode("utf-8")).digest()
-        receipts = np.asarray(all_gather_processes(np.frombuffer(receipt, np.uint8)))
-        if not np.all(receipts == receipts.reshape(-1, 32)[0]):
-            raise TangentialMemberRefused("GATE tangential_member: ranks read different membership receipts")
+
+        def _read_member():
+            resolved = restart_path.resolve()
+            try:
+                with open_h5_settled(resolved, "r") as h5:
+                    assert_committed(h5, path=resolved)
+                    present = _member_dataset(h5)
+                    if present is None:
+                        return None
+                    return _tangential_member_record(h5[present][()])
+            except TangentialMemberRefused as exc:
+                raise ValueError(exc.reason) from exc
+
+        member = rank0_read(
+            restart_path, stage="restart.tangential_member/read",
+            read=_read_member)
         if member is None:
             raise TangentialMemberMissing("GATE tangential_member: restart has no model member")
         header = validate_tangential_model(
-            restart_path.parent / member["path"],
+            restart_path.resolve().parent / member["path"],
             expected_identity=expected_identity, mesh_xy=mesh_xy,
             **({"capacity":capacity} if capacity is not None else {}))
         if header.get("validation_receipt", {}).get("status") == "NOT_MEASURED":
@@ -774,22 +775,26 @@ def write_restart_state_to_h5(
         # psi faces to the same portable disk extent.  A legacy file has no
         # way to distinguish physical rows from its mesh pad and stays on its
         # historical full-carrier storage path.
-        barrier("restart_band_receipt_before_read")
-        with open_h5_settled(filename, "r") as f:
-            schema = (int(np.asarray(f[BAND_WINDOW_SCHEMA_DATASET])[()])
-                      if BAND_WINDOW_SCHEMA_DATASET in f else None)
-            if schema == BAND_WINDOW_SCHEMA_VERSION and "band_window" in f:
-                stored_logical = tuple(
-                    int(v) for v in np.asarray(f["band_window"]).reshape(-1))
-                if len(stored_logical) != 5:
+        def _read_band_window():
+            with open_h5_settled(filename, "r") as f:
+                schema = (int(np.asarray(f[BAND_WINDOW_SCHEMA_DATASET])[()])
+                          if BAND_WINDOW_SCHEMA_DATASET in f else None)
+                if schema != BAND_WINDOW_SCHEMA_VERSION or "band_window" not in f:
+                    return None
+                stored = [int(v) for v in np.asarray(f["band_window"]).reshape(-1)]
+                if len(stored) != 5:
                     raise ValueError(
                         f"Restart file {filename}: schema-{schema} band_window "
-                        f"has {len(stored_logical)} entries, expected 5.")
-                n_band_logical = stored_logical[4] - stored_logical[0]
-                loaded_band_tag = _loaded_band_axis(
-                    n_band_logical,
-                    mesh if mesh is not None else carrier_divisor)
-        barrier("restart_band_receipt_after_read")
+                        f"has {len(stored)} entries, expected 5.")
+                return stored
+
+        stored_logical = rank0_read(
+            filename, stage="restart.band_receipt/read", read=_read_band_window)
+        if stored_logical is not None:
+            n_band_logical = int(stored_logical[4]) - int(stored_logical[0])
+            loaded_band_tag = _loaded_band_axis(
+                n_band_logical,
+                mesh if mesh is not None else carrier_divisor)
 
     if ((psi_parent_y_transverse is not None
          or psi_parent_y_transverse_mun is not None)
@@ -1442,17 +1447,26 @@ def write_head_scalars_to_h5(
 
 
 
+@functools.lru_cache(maxsize=None)
+def _parent_face_orientations(mesh):
+    from common.wfn_layout import psi_specs
+    nmu, mun = psi_specs("axis")
+
+    def _orient(a):
+        return a, a.transpose(0, 2, 3, 1)
+
+    return jax.jit(
+        _orient,
+        out_shardings=(NamedSharding(mesh, nmu), NamedSharding(mesh, mun)))
+
+
 def write_parent_wavefunctions(filename, psi, *, n_rmu_logical, mesh):
     """Persist an unreduced parent set in both canonical face orientations.
 
     ``psi`` is (parent_k, band, spin, centroid) in canonical centroid order.
     An unreduced downfold has every k as a parent and needs no new k action.
     """
-    from common.wfn_layout import psi_specs
-    nmu, mun = psi_specs("axis")
-    y = jax.jit(lambda a: a, out_shardings=NamedSharding(mesh, nmu))(psi)
-    x = jax.jit(lambda a: a.transpose(0, 2, 3, 1),
-                out_shardings=NamedSharding(mesh, mun))(psi)
+    y, x = _parent_face_orientations(mesh)(psi)
     write_restart_state_to_h5(filename, n_rmu_logical=n_rmu_logical,
         psi_parent_y=y, psi_parent_y_mun=x,
         parent_k_rows=np.arange(psi.shape[0]), psi_layout="axis", mesh=mesh, mode="a")
