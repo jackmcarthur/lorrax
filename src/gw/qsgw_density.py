@@ -556,6 +556,89 @@ def plan_density_scan(*, mesh: Mesh, n_k: int, nb_carrier: int,
                                               ns=ns, n_grid=n_grid))
 
 
+def _density_components_from_psi_r(
+    psi_r: jnp.ndarray,
+    band_occupations: jnp.ndarray | None = None,
+    *,
+    include_dirac_current: bool = False,
+    charge_nspinor: int | None = None,
+    return_spin_density_matrix: bool = False,
+) -> jnp.ndarray:
+    """Contract real-space spinors ``(nb, ns, nx, ny, nz)`` into charge/current/spin density.
+
+    Matches ``psp.get_DFT_mtxels.density_components_from_psi_r`` without
+    pulling the pseudopotential/UPF ``xsdata`` import graph into live GW.
+    """
+    psi = jnp.asarray(psi_r)
+    if psi.ndim != 5:
+        raise ValueError(
+            "density_components_from_psi_r requires "
+            f"(nb,nspinor,nx,ny,nz); got shape={psi.shape}")
+    ns = int(psi.shape[1])
+    charge_ns = ns if charge_nspinor is None else int(charge_nspinor)
+    if not 0 < charge_ns <= ns:
+        raise ValueError(
+            "charge_nspinor must select a nonempty leading spinor block; "
+            f"got {charge_nspinor} for nspinor={ns}")
+    if return_spin_density_matrix and include_dirac_current:
+        raise ValueError(
+            "return_spin_density_matrix and include_dirac_current are "
+            "mutually exclusive density representations")
+    if include_dirac_current and ns != 4:
+        raise ValueError(
+            "Dirac current requires four-component kinetic-balance "
+            f"bispinors; got nspinor={ns}")
+    if return_spin_density_matrix and ns not in (2, 4):
+        raise ValueError(
+            "spin-density matrix requires exactly two-component Pauli or "
+            f"four-component bispinor spinors; got nspinor={ns}")
+    if return_spin_density_matrix and charge_nspinor is not None:
+        raise ValueError(
+            "charge_nspinor does not apply when returning the complete "
+            "two-component spin-density matrix")
+
+    occ_band = None
+    if band_occupations is not None:
+        occ_band = jnp.asarray(band_occupations, dtype=jnp.float64)
+        if occ_band.ndim != 1 or int(occ_band.shape[0]) != int(psi.shape[0]):
+            raise ValueError(
+                "band_occupations must have one entry per real-space "
+                f"orbital; got {occ_band.shape}, expected ({int(psi.shape[0])},)")
+
+    if return_spin_density_matrix:
+        occ_grid = None if occ_band is None else occ_band[:, None, None, None]
+
+        def weighted_sum(terms):
+            return jnp.sum(terms if occ_grid is None else occ_grid * terms, axis=0)
+
+        upper = {}
+        for a in range(ns):
+            upper[a, a] = weighted_sum(jnp.real(jnp.conj(psi[:, a]) * psi[:, a]))
+            for b in range(a + 1, ns):
+                upper[a, b] = weighted_sum(psi[:, a] * jnp.conj(psi[:, b]))
+        return jnp.stack([
+            jnp.stack([upper[a, b] if a <= b else jnp.conj(upper[b, a])
+                       for b in range(ns)])
+            for a in range(ns)])
+
+    occ = None if occ_band is None else occ_band[:, None, None, None, None]
+    psi_charge = psi[:, :charge_ns]
+    charge_terms = jnp.real(jnp.conj(psi_charge) * psi_charge)
+    rho = jnp.sum(charge_terms if occ is None else occ * charge_terms, axis=(0, 1))
+    if not include_dirac_current:
+        return rho
+
+    from common.gamma_matrices import gamma_apply, gamma_perm_phase
+
+    psi_dag = jnp.conj(psi)
+    currents = []
+    for mu in (1, 2, 3):
+        perm, phase = gamma_perm_phase(mu)
+        terms = jnp.real(psi_dag * gamma_apply(psi, perm, phase, axis=1))
+        currents.append(jnp.sum(terms if occ is None else occ * terms, axis=(0, 1)))
+    return jnp.stack((rho, *currents))
+
+
 def _density_scan_body(mesh: Mesh, plan: DensityScanPlan, *, n_k: int,
                        nb_carrier: int, ns: int, ngkmax: int, grid, scale,
                        f_spin, include_current, charge_ns,
@@ -579,7 +662,7 @@ def _density_scan_body(mesh: Mesh, plan: DensityScanPlan, *, n_k: int,
       reduce-scatter over 'x' splits the 'y' block U's columns put there.
     """
     from common.fft_helpers import local_ifftn3
-    from psp.get_DFT_mtxels import density_components_from_psi_r
+    density_components_from_psi_r = _density_components_from_psi_r
 
     band_axes = ("x", "y")
     p_y = int(mesh.shape["y"])
@@ -1234,22 +1317,18 @@ def hartree_from_orbitals(psi_G, occ, kweights, wfn, *, mesh: Mesh,
     is the only check that a rotated, re-occupied density still holds the
     right charge, and V_H is a ~400 Ry term.
     """
-    from psp.get_DFT_mtxels import build_hartree_potential
+    from gw.hartree import hartree_potential_from_rho
 
     rho_r = rho_from_wfns(psi_G, occ, kweights, mesh=mesh,
                           box_index=box_index, fft_grid=fft_grid,
                           cell_volume=float(wfn.cell_volume),
                           spin_degeneracy=spin_degeneracy,
                           U=None, sym_perm=sym_perm)
-    # NO FORCED SYNC NEEDED — this stage is synchronous by construction.
-    # ``build_hartree_potential`` computes ``float(jnp.sum(rho_r))`` for the
-    # charge check on entry and ``float(jnp.sum(rho_r * V_H_r))`` for the
-    # Hartree energy on exit; both are host readbacks, so the row already
-    # ends after V_H(r) exists.  ρ's own compute is charged to ``vh.rho``,
-    # which blocks before this section opens, so what is left here is the
-    # 1/G² solve and its two reductions.
     with timing.section("vh.poisson"):
-        V_H_r = build_hartree_potential(
+        V_H_r = hartree_potential_from_rho(
             rho_r, wfn, truncation_2d=bool(truncation_2d),
-            expected_electrons=expected_electrons, print_fn=print_fn)
+            expected_electrons=expected_electrons,
+            already_symmetrized=(sym_perm is not None),
+            mesh=mesh,
+            print_fn=print_fn)
     return rho_r, V_H_r

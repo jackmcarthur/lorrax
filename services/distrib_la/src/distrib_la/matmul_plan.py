@@ -554,11 +554,26 @@ def _panel_plan(mesh: Mesh, *, m, k, n, nq, dtype, alpha, beta) -> GemmPlan:
         return panel_matmul(a, b, mesh=mesh, panel_bytes=tile, bounds=bounds, weights=weights)
 
     face = NamedSharding(mesh, P(None, "x", "y"))
-    with_c = jax.jit(lambda a, b, c: finish(product(a, b), c))
-    no_c = jax.jit(lambda a, b: finish(product(a, b), None)) if beta == 0 else None
-    active_with_c = jax.jit(lambda a, b, bounds, w, c: finish(product(a, b, bounds, w), c))
-    active_no_c = (jax.jit(lambda a, b, bounds, w: finish(product(a, b, bounds, w), None))
-                   if beta == 0 else None)
+
+    @jax.jit
+    def with_c(a, b, c):
+        return finish(product(a, b), c)
+
+    @jax.jit
+    def active_with_c(a, b, bounds, w, c):
+        return finish(product(a, b, bounds, w), c)
+
+    if beta == 0:
+        @jax.jit
+        def no_c(a, b):
+            return finish(product(a, b), None)
+
+        @jax.jit
+        def active_no_c(a, b, bounds, w):
+            return finish(product(a, b, bounds, w), None)
+    else:
+        no_c = None
+        active_no_c = None
     return GemmPlan(mesh=mesh, backend="panel_matmul", m=m, k=k, n=n, nq=nq, dtype=dtype,
                     alpha=alpha, beta=beta, in_sharding_a=face, in_sharding_b=face,
                     out_sharding=face, ctx_handle=0, _fn_with_c=with_c, _fn_no_c=no_c,

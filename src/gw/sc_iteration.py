@@ -1485,6 +1485,38 @@ def _sc_eigh_bands(H: jax.Array, *, kind: str, mesh_xy: Mesh, config):
         f"{kind!r}.")
 
 
+_SMALL_REPLICATED_QP_MAX_BYTES = 32 * 1024 * 1024
+_SMALL_REPLICATED_QP_MAX_NB = 128
+
+
+def _is_small_replicated_band_stack(arr) -> bool:
+    """True for a replicated/host ``(nk, nb, nb)`` stack cheap enough to solve on host."""
+    shape = getattr(arr, "shape", None)
+    if shape is None or len(shape) != 3 or int(shape[1]) != int(shape[2]):
+        return False
+    nk, nb = int(shape[0]), int(shape[1])
+    if nb > _SMALL_REPLICATED_QP_MAX_NB:
+        return False
+    if nk * nb * nb * int(np.dtype(arr.dtype).itemsize) > _SMALL_REPLICATED_QP_MAX_BYTES:
+        return False
+    if not isinstance(arr, jax.Array):
+        return True
+    sharding = getattr(arr, "sharding", None)
+    if sharding is None or getattr(sharding, "is_fully_replicated", False):
+        return True
+    spec = getattr(sharding, "spec", None)
+    return spec is not None and all(p is None for p in spec)
+
+
+def _replicated_to_host(arr) -> np.ndarray:
+    """Fetch a replicated ``jax.Array`` (or host array) locally with zero collectives."""
+    if isinstance(arr, jax.Array):
+        shards = getattr(arr, "addressable_shards", None)
+        if shards:
+            return np.asarray(shards[0].data)
+    return np.asarray(arr)
+
+
 def qp_eigh(H: jax.Array, *, mesh_xy: Mesh, config, print_fn):
     """``(E, U)`` of a QP Hamiltonian stack through :func:`_sc_eigh_bands`.
 
@@ -1494,8 +1526,16 @@ def qp_eigh(H: jax.Array, *, mesh_xy: Mesh, config, print_fn):
     staged over the mesh (or each tile distributed, per
     :func:`_resolve_sc_eigh`), ``E`` returns replicated and ``U`` is
     replicated for the host writers -- 16 nk nb^2 B per device, the TASTE 1
-    Σ-window figure the kin_ion loader states.
+    Σ-window figure the kin_ion loader states.  Small replicated stacks
+    (``nb <= 128`` and ``<= 32 MiB``) solve directly on host with ``np.linalg.eigh``
+    (bit-identical across ranks, zero XLA compiles, zero collectives).
     """
+    requested = str(getattr(getattr(config, "sc", None), "eigh", "auto"))
+    if requested != "distributed" and _is_small_replicated_band_stack(H):
+        H_host = np.asarray(_replicated_to_host(H), dtype=np.complex128)
+        H_host = 0.5 * (H_host + np.swapaxes(np.conj(H_host), -1, -2))
+        E_host, U_host = np.linalg.eigh(H_host)
+        return E_host, U_host
     kind = _resolve_sc_eigh(int(H.shape[1]), mesh_xy, config, print_fn=print_fn,
                             nk=int(H.shape[0]))
     E, U = _sc_eigh_bands(H, kind=kind, mesh_xy=mesh_xy, config=config)

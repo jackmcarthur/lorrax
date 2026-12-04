@@ -777,7 +777,7 @@ def agreed_chunks(*chunks: int) -> tuple[int, ...]:
 
 
 def step_up(value: int, top: int, *, build, compiled, figure, room: float, stage: str = "",
-            snap=lambda v: v):
+            snap=lambda v: v, initial_bytes: int | None = None):
     """Raise ``value`` (to at most ``top``) while the compiled figure is over
     ``room`` and each step lowers it; past that something the value does not
     touch binds.  Each step goes to the value the figure implies, bytes =
@@ -785,9 +785,13 @@ def step_up(value: int, top: int, *, build, compiled, figure, room: float, stage
     when ``a`` is over the room), rounded up by ``snap`` to the caller's next
     distinct value.  ``build(v)`` compiles at ``v``, ``figure(compiled)`` reads
     its bytes.  Every rank decides on the largest figure, so all ranks step in
-    lockstep (INVARIANTS 21).  Returns ``(value, compiled)`` that run."""
+    lockstep (INVARIANTS 21).  When ``initial_bytes`` supplies the already-agreed
+    figure of ``compiled`` (e.g. from :func:`check_chunk`), an immediate fit
+    skips the redundant ``agreed_chunk`` collective.  Returns ``(value, compiled)``
+    that run."""
     agreed_max = lambda ex: -agreed_chunk(-int(figure(ex)))
-    got, prev = agreed_max(compiled), None
+    got = agreed_max(compiled) if initial_bytes is None else int(initial_bytes)
+    prev = None
     while got > room and value < top:
         a = 0.0 if prev is None else (got * value - prev[1] * prev[0]) / (value - prev[0])
         want = -(-value * (got - a) // (room - a)) if room > a else 2 * int(value)

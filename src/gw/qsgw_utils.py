@@ -662,7 +662,15 @@ def static_sigma_diag_to_host(sigma_knn, mesh_xy: Mesh) -> np.ndarray:
     """
     from common.collectives import gather_to_host
 
-    arr = jnp.asarray(sigma_knn)
+    if not isinstance(sigma_knn, jax.Array):
+        host = np.asarray(sigma_knn)
+        if host.ndim != 3 or int(host.shape[1]) != int(host.shape[2]):
+            raise ValueError(
+                "static Sigma diagonal extraction requires (nk,nb,nb); got "
+                f"{host.shape}")
+        return np.diagonal(host, axis1=1, axis2=2).copy()
+
+    arr = sigma_knn
     if arr.ndim != 3 or int(arr.shape[1]) != int(arr.shape[2]):
         raise ValueError(
             "static Sigma diagonal extraction requires (nk,nb,nb); got "
@@ -681,6 +689,10 @@ def static_sigma_diag_to_host(sigma_knn, mesh_xy: Mesh) -> np.ndarray:
                 NamedSharding(mesh_xy, P(None, None, "x", "y")))
             return np.asarray(gather_to_host(
                 _extract_diag_sharded_kernel(mesh_xy)(arr4)))[0]
+        shards = getattr(arr, "addressable_shards", None)
+        if shards:
+            host = np.asarray(shards[0].data)
+            return np.diagonal(host, axis1=1, axis2=2).copy()
     host = np.asarray(gather_to_host(arr))
     return np.diagonal(host, axis1=1, axis2=2).copy()
 

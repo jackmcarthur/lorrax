@@ -305,6 +305,7 @@ def _fit_mubatch(
     # slow path stays reachable.
     from runtime.aot_memory import compiled_new_bytes, step_up
     n_grp = -(-int(plan.n_planes) // n_pg_plan)
+    check_bytes = check.price if check.recompiled else check.compiled_bytes
     n_run, batch_executable = step_up(
         n_blk, n_grp, compiled=batch_executable,
         # the fewest blocks ≥ v holding fewer plane groups each (the kernel's ceil(n_grp / n_blk))
@@ -312,7 +313,8 @@ def _fit_mubatch(
         build=lambda n: build(agreed, n_blk=n), room=room,
         figure=lambda ex: compiled_new_bytes(
             ex, extra=int(ex.memory_analysis().output_size_in_bytes)),
-        stage="zeta route-G mu batch, plane blocks")
+        stage="zeta route-G mu batch, plane blocks",
+        initial_bytes=check_bytes)
     # The stage's price: the batch executable's compiled figure beside the resident set (the
     # analytic working set only chose the chunk).
     fit_new_bytes = compiled_new_bytes(batch_executable, extra=int(
@@ -717,6 +719,8 @@ def fit_zeta_to_h5(
             # weighting it, as route G completes the corresponding Z pair.
             # This is linear-equivalent for real weights and essential for
             # complex circular weights. Only the stored q rows are assembled.
+            need_pad_diag = (n_rmu_solve == n_rmu_padded and n_rmu_padded > n_rmu)
+            fuse_pad_diag = (need_pad_diag and len(terms) == 1 and terms[0][0] == 1.0)
             for w, i, j in terms:
                 part = c_q_from_psi_sm(
                     kgrid=kgrid, mesh_xy=mesh_xy,
@@ -724,7 +728,9 @@ def fit_zeta_to_h5(
                     weight_l=weight_l_face, weight_r=weight_r_face,
                     gemm=_face_gemm, k_unfold_plan=k_unfold_plan,
                     gamma_L=i, gamma_R=j, q_rows=q_irr_full_idx,
-                    q_neg_idx=_q_neg_idx)
+                    q_neg_idx=_q_neg_idx,
+                    pad_active_mask=(mu_basis.active_mask if fuse_pad_diag else None),
+                    n_logical=(float(n_rmu) if fuse_pad_diag else None))
                 if len(terms) > 1 or w != 1.0:
                     part = w * part
                 C_q = part if C_q is None else C_q + part
@@ -734,7 +740,7 @@ def fit_zeta_to_h5(
             C_q_flat = ensure_sharding(
                 C_q.reshape(n_q_disk, n_rmu_padded, n_rmu_padded), flat_shard)
             del C_q
-            if n_rmu_solve == n_rmu_padded and n_rmu_padded > n_rmu:
+            if need_pad_diag and not fuse_pad_diag:
                 # Interleaved pad slots (orbit-packed order): C_q's pad rows and
                 # columns are exact zeros.  Put C's own MEAN DIAGONAL (tr C/n per
                 # q) on the pad diagonal: the factor is nonsingular, Z's zero pad

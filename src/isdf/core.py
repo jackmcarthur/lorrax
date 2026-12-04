@@ -344,11 +344,11 @@ def c_q_downfold(
 		take_q = None if order is None else np.asarray(order, dtype=np.int32)
 
 		@partial(shard_map, mesh=mesh_xy,
-		         in_specs=(out_spec, L_spec, R_spec, L_spec, R_spec,
+		         in_specs=(L_spec, R_spec, L_spec, R_spec,
 		                   P(), P(), P(), P()),
 		         out_specs=out_spec,
 		         check_vma=False)
-		def _local(C0, psi_l_X_, psi_l_Y_, psi_r_X_, psi_r_Y_,
+		def _local(psi_l_X_, psi_l_Y_, psi_r_X_, psi_r_Y_,
 		           perm_L_, phase_L_, perm_R_, phase_R_):
 			# Per-rank: psi_*_X_ (nk, μ_loc, nb, ns), psi_*_Y_ (nk, nb, ns, col_loc).
 			# The einsum's output order ``'karmb'`` (k, ns_l, col, μ, ns_r) is
@@ -369,19 +369,18 @@ def c_q_downfold(
 					U = jnp.take(U, jnp.asarray(take_q), axis=0)
 				return jax.lax.dynamic_update_slice_in_dim(C, U, c0, axis=2), None
 
+			C0 = jnp.zeros((nkx * nky * nkz, mu_loc, col_loc), dtype=psi_l_X_.dtype)
 			C, _ = jax.lax.scan(_tile, C0, jnp.asarray(col_starts), unroll=1)
 			return C
 
 		face = NamedSharding(mesh_xy, out_spec)
 
-		@partial(jax.jit, donate_argnums=0, out_shardings=face)
-		def fn(C0, psi_l_X_, psi_l_Y_, psi_r_X_, psi_r_Y_, pL, phL, pR, phR):
-			return _local(C0, psi_l_X_, psi_l_Y_, psi_r_X_, psi_r_Y_,
+		@partial(jax.jit, out_shardings=face)
+		def fn(psi_l_X_, psi_l_Y_, psi_r_X_, psi_r_Y_, pL, phL, pR, phR):
+			return _local(psi_l_X_, psi_l_Y_, psi_r_X_, psi_r_Y_,
 			              pL, phL, pR, phR)
 
-		zeros = jax.jit(lambda: jnp.zeros((nkx * nky * nkz, n_rmu, n_col),
-		                                  dtype=psi_l_X.dtype), out_shardings=face)
-		_pair_pipeline_sm_cache[cache_key] = (zeros, fn)
+		_pair_pipeline_sm_cache[cache_key] = fn
 
 	if lhs_id:
 		perm_L = jnp.arange(ns, dtype=jnp.int32)
@@ -394,8 +393,8 @@ def c_q_downfold(
 	else:
 		perm_R, phase_R = gamma_R
 
-	zeros, fn = _pair_pipeline_sm_cache[cache_key]
-	return fn(zeros(), psi_l_X, psi_l_Y, psi_r_X, psi_r_Y,
+	fn = _pair_pipeline_sm_cache[cache_key]
+	return fn(psi_l_X, psi_l_Y, psi_r_X, psi_r_Y,
 	          perm_L, phase_L, perm_R, phase_R)
 
 
@@ -410,7 +409,17 @@ def c_q_downfold(
 # ============================================================================
 
 
-def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width):
+@lru_cache(maxsize=32)
+def _zero_face_program(out_sharding, nq: int, mu: int, dtype):
+    """Cached named zero-fill for a ``(nq, mu, mu)`` face carrier."""
+    @partial(jax.jit, out_shardings=out_sharding)
+    def _zero():
+        return jnp.zeros((nq, mu, mu), dtype)
+    return _zero
+
+
+def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
+                        *, init_zero: bool = False, fuse_pad_diag: bool = False):
     """One SUMMA/typed-parent column stream; all cached closures are metadata."""
     from distrib_la import gemm_plan
     from common.fft_helpers import make_fused_conv_kparent
@@ -473,8 +482,23 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width):
         idx = jnp.where(idx >= 0, idx - jax.lax.axis_index('y') * nl, nl)
         return c.at[:, :, idx].set(u, mode='drop', unique_indices=True)
 
-    @partial(jax.jit, donate_argnums=(0,), in_shardings=(out, mun, nmu, rep, rep, rep, rep, rep), out_shardings=out)
-    def run(c0, pm, pn, wl, wr, gamma, qrows, partners):
+    if fuse_pad_diag:
+        from lxkit import ordered_psum
+
+        @partial(shard_map, mesh=mesh, in_specs=(out.spec, P(), P()),
+                 out_specs=out.spec, check_vma=False)
+        def apply_pad_diag(c, pad_rows_full, inv_n):
+            rows = jax.lax.axis_index('x') * ml + jnp.arange(ml)
+            cols = jax.lax.axis_index('y') * nl + jnp.arange(nl)
+            on_diag = rows[:, None] == cols[None, :]
+            local_trace = jnp.sum(jnp.where(on_diag[None], c, 0), axis=(-2, -1))
+            trace = ordered_psum(local_trace, ('x', 'y'))
+            scale = (trace.real * inv_n).astype(c.dtype)
+            pad_here = jnp.take(pad_rows_full, rows)
+            mask = (on_diag & pad_here[:, None]).astype(c.dtype)
+            return c + scale[:, None, None] * mask[None]
+
+    def _run_body(c0, pm, pn, wl, wr, gamma, qrows, partners):
         def tile(c, beta):
             pn_tile = take_columns(pn, beta)
             def projector(w, h, g):
@@ -498,13 +522,31 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width):
             return put_columns(c, u, beta), None
         return jax.lax.scan(tile, c0, jnp.arange(nt, dtype=jnp.int32), unroll=1)[0]
 
-    zero = jax.jit(lambda: jnp.zeros((nq, mu, mu), dtype), out_shardings=out)
+    if init_zero:
+        if fuse_pad_diag:
+            @partial(jax.jit, in_shardings=(mun, nmu, rep, rep, rep, rep, rep, rep, rep), out_shardings=out)
+            def run(pm, pn, wl, wr, gamma, qrows, partners, pad_rows_full, inv_n):
+                c0 = jax.lax.with_sharding_constraint(jnp.zeros((nq, mu, mu), dtype), out)
+                return apply_pad_diag(_run_body(c0, pm, pn, wl, wr, gamma, qrows, partners), pad_rows_full, inv_n)
+        else:
+            @partial(jax.jit, in_shardings=(mun, nmu, rep, rep, rep, rep, rep), out_shardings=out)
+            def run(pm, pn, wl, wr, gamma, qrows, partners):
+                c0 = jax.lax.with_sharding_constraint(jnp.zeros((nq, mu, mu), dtype), out)
+                return _run_body(c0, pm, pn, wl, wr, gamma, qrows, partners)
+        return run, None, dict(tiles=nt, width=width, output_shape=(nq, mu, mu), sharding=out)
+
+    @partial(jax.jit, donate_argnums=(0,), in_shardings=(out, mun, nmu, rep, rep, rep, rep, rep), out_shardings=out)
+    def run(c0, pm, pn, wl, wr, gamma, qrows, partners):
+        return _run_body(c0, pm, pn, wl, wr, gamma, qrows, partners)
+
+    zero = _zero_face_program(out, int(nq), int(mu), dtype)
     return run, zero, dict(tiles=nt, width=width, output_shape=(nq, mu, mu), sharding=out)
 
 
 def c_q_from_psi_sm(
     psi_mun_parent, psi_nmu_parent, weight_l, weight_r, *, k_unfold_plan,
     kgrid, mesh_xy, gemm, gamma_L=0, gamma_R=0, q_rows=None, q_neg_idx=None,
+    pad_active_mask=None, n_logical: float | None = None,
 ):
     """Parent Gram on ``C_q(mu_X,nu_Y)``, with bounded symmetry-closed columns.
 
@@ -548,10 +590,26 @@ def c_q_from_psi_sm(
             raise ValueError("CCT current vertices require four-spinor faces")
         gamma = (np.zeros((2, ns), np.int32), np.ones((2, ns), np.complex128), np.zeros(2, np.int32))
     wl, wr = jnp.asarray(weight_l, jnp.float64), jnp.asarray(weight_r, jnp.float64)
-    args = (psi_mun_parent, psi_nmu_parent, wl, wr, gamma, rows,
-            np.empty((0,), np.int32) if partners is None else partners)
+    fuse_pad = pad_active_mask is not None
+    if fuse_pad:
+        from common.collectives import device_put_process_local
+        pad_host = ~np.asarray(pad_active_mask, dtype=bool)
+        if pad_host.shape != (mu,):
+            raise ValueError(
+                f"c_q_from_psi_sm: pad_active_mask has shape {pad_host.shape}, want ({mu},)")
+        if n_logical is None:
+            raise ValueError("c_q_from_psi_sm: n_logical is required with pad_active_mask")
+        rep_sh = NamedSharding(mesh_xy, P())
+        pad_dev = device_put_process_local(pad_host, rep_sh)
+        inv_n_dev = device_put_process_local(np.float64(1.0 / float(n_logical)), rep_sh)
+        args = (psi_mun_parent, psi_nmu_parent, wl, wr, gamma, rows,
+                np.empty((0,), np.int32) if partners is None else partners,
+                pad_dev, inv_n_dev)
+    else:
+        args = (psi_mun_parent, psi_nmu_parent, wl, wr, gamma, rows,
+                np.empty((0,), np.int32) if partners is None else partners)
     key = ('cct_parent_columns', plan, gemm, tuple(kgrid), tuple(psi_mun_parent.shape),
-           str(psi_mun_parent.dtype), len(rows), partners is not None)
+           str(psi_mun_parent.dtype), fuse_pad, len(rows), partners is not None)
     room = agreed_chunk(int(memory.room()))
     world = int(mesh_xy.size)
     output_bytes = len(rows) * mu * mu * int(psi_mun_parent.dtype.itemsize) // world
@@ -577,13 +635,13 @@ def c_q_from_psi_sm(
             # wavefunctions and normal matrices never enter it.
             variant_key = (key, width)
             if variant_key not in _isdf_pipeline_cache:
-                run, zero, meta = _c_q_parent_program(plan, tuple(kgrid), gemm,
-                    tuple(psi_mun_parent.shape), psi_mun_parent.dtype, len(rows), partners is not None, width)
-                aval = jax.ShapeDtypeStruct(meta['output_shape'], psi_mun_parent.dtype,
-                                           sharding=meta['sharding'])
+                run, zero, meta = _c_q_parent_program(
+                    plan, tuple(kgrid), gemm, tuple(psi_mun_parent.shape),
+                    psi_mun_parent.dtype, len(rows), partners is not None, width,
+                    init_zero=True, fuse_pad_diag=fuse_pad)
                 try:
-                    executable = run.lower(aval, *args).compile()
-                    need = -agreed_chunk(-compiled_new_bytes(executable, extra=output_bytes))
+                    executable = run.lower(*args).compile()
+                    need = -agreed_chunk(-compiled_new_bytes(executable))
                 except ModuleDoesNotFit:
                     executable, need = None, 1 << 62
                 _isdf_pipeline_cache[variant_key] = (executable, zero, meta, need)
@@ -601,7 +659,7 @@ def c_q_from_psi_sm(
         _isdf_pipeline_cache, ('cct_room', key), room, decide)
     source = f"CCT {len(rows)}/{nk} q rows, {meta['tiles']} symmetry-closed column tiles"
     memory.admit(source, [(source, memory.priced(0, source, spread=need*world, ranks=world))], room)
-    return executable(zero(), *args)
+    return executable(*args)
 
 
 def _identity_pad_block_diagonal(
@@ -780,19 +838,29 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT)
     plan_room = room_or_exhausted(max(0, int(room)-int(reserve)),
         stage="isdf charge factor provider contexts", priced_bytes=int(reserve),
         available_bytes=int(room)) if int(room) > 0 else room
-    from distrib_la import ROUTE_BATCH_RESHARD, eigh_rounds
+    from distrib_la import ROUTE_BATCH_RESHARD, eigh_rounds, eigh_stack_proposal
+    local_linalg = memory.run().get("linalg", "local") == "local"
+    prefer_local_batch = (
+        local_linalg
+        and int(plan_room) > 0
+        and int(n) % int(mesh_xy.shape["x"]) == 0
+        and int(n) % int(mesh_xy.shape["y"]) == 0
+        and eigh_stack_proposal(mesh_xy, C_q.shape, C_q.dtype) <= int(plan_room)
+    )
     variants, prices = {}, {}
 
-    def prepare(rounds):
-        if rounds not in variants:
-            variants[rounds] = _charge_factor_program(
-                C_q, mesh_xy, n_log, float(rcond), plan_room, rounds)
-        return variants[rounds]
+    def prepare(rounds, *, whole_plan: bool = False):
+        vkey = (rounds, bool(whole_plan))
+        if vkey not in variants:
+            variants[vkey] = _charge_factor_program(
+                C_q, mesh_xy, n_log, float(rcond), plan_room, rounds,
+                prefer_local_batch=(prefer_local_batch and not whole_plan))
+        return variants[vkey]
 
     def price(rounds, phase):
         key = rounds, phase
         if key not in prices:
-            eig, program, get_phase = prepare(rounds)
+            eig, program, get_phase = prepare(rounds, whole_plan=(phase == 'whole'))
             compiled = get_phase(phase)
             route = eig.stack_route(C_q.shape, C_q.dtype, traced=False)
             local = (eig.is_native or eig.backend == 'one_device'
@@ -800,7 +868,7 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT)
             native = _charge_factor_workspace(eig, C_q.shape, C_q.dtype,
                                                first=phase == 'first', rounds=rounds)
             priced = compiled_price(compiled=compiled, extra=native,
-                ranks=int(mesh_xy.size), face=True, contexts=int(mesh_xy.size) > 1,
+                ranks=int(mesh_xy.size), face=True, contexts=(not local and int(mesh_xy.size) > 1),
                 source=f"complete Cplus {phase} program plus queried native workspace")
             prices[key] = replace(priced, whole=int(n) if local else 0)
         return prices[key]
@@ -816,7 +884,7 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT)
         [(names[r], lambda r=r: price(r, 'first')) for r in candidates]
         + [('whole', lambda: price(None, 'whole'))], int(room))
     rounds = next((r for r in candidates if names[r] == chosen), None)
-    eig, program, get_phase = prepare(rounds)
+    eig, program, get_phase = prepare(rounds, whole_plan=(chosen == 'whole'))
     if chosen == 'whole':
         B, figures = program.finish((C_q,), get_phase('whole')(C_q))
     else:
@@ -840,20 +908,24 @@ def _charge_factor_workspace(eig, shape, dtype, *, first, rounds=None):
     return workspace_bytes_per_rank(eig, 'eigh', (tuple(shape[-2:]),), dtype, checked=not first)
 
 
-def _charge_factor_program(C_q, mesh_xy, n_log, rcond, room, rounds=None):
+def _charge_factor_program(C_q, mesh_xy, n_log, rcond, room, rounds=None,
+                           *, prefer_local_batch: bool = False):
     """The single factor equation, compiling each phase lazily once per room class."""
-    from distrib_la import checked_program, plan, room_class, RoomExhausted
+    from distrib_la import ROUTE_BATCH_RESHARD, checked_program, plan, room_class, RoomExhausted
     from isdf import cplus
     nq, n, _ = C_q.shape
     face, rep = NamedSharding(mesh_xy, P(None, 'x', 'y')), NamedSharding(mesh_xy, P())
     # Abstract operand so lazy compilation never retains a reference to concrete C_q.
     abstract_c = jax.ShapeDtypeStruct(C_q.shape, C_q.dtype, sharding=C_q.sharding)
     key = (_mesh_key(mesh_xy), tuple(C_q.shape), str(C_q.dtype), str(getattr(C_q, 'format', None)),
-           C_q.sharding, int(n_log), float(rcond), rounds,
+           C_q.sharding, int(n_log), float(rcond), rounds, bool(prefer_local_batch),
            room if isinstance(room, RoomExhausted) else None)
 
     def build():
-        eig = plan("eigh", mesh_xy, n=int(n), budget_bytes=room)
+        if prefer_local_batch:
+            eig = plan("eigh", mesh_xy, backend="off", batched_route=ROUTE_BATCH_RESHARD, n=int(n))
+        else:
+            eig = plan("eigh", mesh_xy, n=int(n), budget_bytes=room)
         @partial(checked_program, mesh=mesh_xy, out_shardings=(face, rep), in_shardings=(face,))
         def _fn(C):
             live = jnp.arange(int(n)) < n_log
