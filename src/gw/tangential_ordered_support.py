@@ -12,14 +12,12 @@ POLICY = "passive-bare-two-moment-norms-v1"
 RELATIVE_MARGIN = 1.0e-8
 
 
-def transition_spans(energies, occupations, partners):
-    """Largest nominal |Δ| at each physical q. Equal-energy occupations may differ."""
+def transition_span(energies, occupations):
+    """Global transfer bound from physical [k,band] energies in Ry. Equal-energy occupations may differ."""
     e, f = np.asarray(energies), np.asarray(occupations)
-    kq = np.asarray(partners)
-    if (e.ndim != 2 or f.shape != e.shape or kq.ndim != 2 or kq.shape[0] != len(e)
-            or np.any(kq < 0) or np.any(kq >= len(e)) or not np.isfinite(e).all()
+    if (e.ndim != 2 or f.shape != e.shape or not e.size or not np.isfinite(e).all()
             or not np.isfinite(f).all() or np.any((f < 0) | (f > 1))):
-        raise ValueError("ordered_optical support requires finite physical energies, Pauli occupations and a complete k−q map")
+        raise ValueError("ordered_optical support requires finite physical energies, Pauli occupations")
     order = np.argsort(e, axis=None)
     sorted_e, sorted_f = e.ravel()[order], f.ravel()[order]
     starts = np.r_[0, 1 + np.flatnonzero(np.diff(sorted_e))]
@@ -27,9 +25,7 @@ def transition_spans(energies, occupations, partners):
     max_occ = np.maximum.reduceat(sorted_f, starts)
     if np.any(max_occ[1:] > np.minimum.accumulate(min_occ)[:-1]):
         raise ValueError("ordered_optical spectral support requires occupations nonincreasing across distinct energies")
-    lo, hi = e.min(axis=1), e.max(axis=1)
-    # One q at a time: the estimate need not allocate another nk × nq table.
-    return np.array([max(np.max(hi[k] - lo), np.max(hi - lo[k])) for k in kq.T])
+    return float(np.max(e) - np.min(e))
 
 
 @lru_cache(maxsize=8)
@@ -46,14 +42,14 @@ def norm_program(mesh):
                    out_shardings=NamedSharding(mesh, P()))
 
 
-def bounds(gaps, norms):
+def bounds(gap, norms):
     """Solve a/x+b/[x(x−D)] < 1 using the raw V-whitened O0 and A0, in Ry."""
     values = np.asarray(norms, dtype=float)
-    gaps = np.asarray(gaps, dtype=float)
-    if values.shape != (gaps.size, 2) or gaps.ndim != 1 or not np.isfinite(values).all() or not np.isfinite(gaps).all() or np.any(values < 0) or np.any(gaps < 0):
+    if (values.ndim != 2 or values.shape[1] != 2 or not np.isfinite(values).all()
+            or not np.isfinite(gap) or np.any(values < 0) or gap < 0):
         raise ValueError("ordered_optical received invalid transition spans or bare moment norms")
     a, b = values.T
-    return (gaps + a + np.hypot(gaps - a, 2 * np.sqrt(b))) / 2
+    return (gap + a + np.hypot(gap - a, 2 * np.sqrt(b))) / 2
 
 
 def supported_count(poles2, count, upper):

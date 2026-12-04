@@ -857,7 +857,7 @@ spatial fixtures and broadenings. The input gate requires a one-shot scalar RPA 
 
 The version-2 ordered model requires passive occupations: across distinct
 screening energies the occupation must be nonincreasing. Let $D$ be the largest
-nominal magnitude of a one-particle transfer at this q and $X_0,X_1$ the
+difference between screening-band energies on the full k mesh and $X_0,X_1$ the
 first two bare susceptibility moments after Coulomb whitening. The same
 matrices already appear in the native signed Dyson recurrence. For $x>D$,
 each bare denominator gives

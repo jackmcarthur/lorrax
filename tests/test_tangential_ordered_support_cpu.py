@@ -5,17 +5,16 @@ import jax
 import numpy as np
 import pytest
 
-from gw.tangential_ordered_support import bounds, mask_tail, norm_program, supported_count, transition_spans
+from gw.tangential_ordered_support import bounds, mask_tail, norm_program, supported_count, transition_span
 
 
-def test_population_condition_and_kminusq_energy_envelope():
+def test_population_condition_and_global_energy_envelope():
     e = np.array([[0., 2., 2.], [0.3, 1., 3.]])
     f = np.array([[1., 0.3, 0.2], [0.8, 0.4, 0.]])
-    maps = np.array([[0, 1], [1, 0]])
-    np.testing.assert_array_equal(transition_spans(e, f, maps), [2.7, 3.])
+    assert transition_span(e, f) == 3.
     f[1, 2] = 0.21
     with pytest.raises(ValueError, match="nonincreasing"):
-        transition_spans(e, f, maps)
+        transition_span(e, f)
 
 
 def test_two_native_whitened_moments_bound_a_signed_transition_realization():
@@ -32,9 +31,9 @@ def test_two_native_whitened_moments_bound_a_signed_transition_realization():
     with jax.enable_x64(True):
         norms = np.asarray(norm_program(mesh)(put(x0), put(x1)))
     np.testing.assert_allclose(norms[0], [min(np.linalg.norm(x), np.linalg.norm(x, np.inf)) for x in (x0, x1)], rtol=1e-13)
-    ceiling, = bounds([t.max()], norms)
+    ceiling, = bounds(t.max(), norms)
     assert max(abs(roots.imag)) < 1e-12 and max(abs(roots.real)) < ceiling
-    np.testing.assert_allclose(bounds([3.], [[0.,0.]]),[3.])
+    np.testing.assert_allclose(bounds(3., [[0.,0.]]),[3.])
 
 
 def test_prefix_removal_keeps_complete_equal_frequency_poles_and_safe_inactive_columns():

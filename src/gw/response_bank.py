@@ -706,7 +706,7 @@ ODD_MOMENT_TERMS = (((1., 0, 0),), ((1., 2, 0), (-2., 1, 1), (1., 0, 2)))
 
 
 def exact_bare_moments(wfns, meta, *, mesh_xy, q_ids, execute, ordered=False,
-                       vertex=None):
+                       vertex=None, first_pair_only=False):
     """Compute A0/A1 of scaled chi=A0/s+A1/s² by six correlations.
 
     The binomial coefficients expand ``(E_u-E_f)`` and its cube. Imaginary
@@ -724,7 +724,9 @@ def exact_bare_moments(wfns, meta, *, mesh_xy, q_ids, execute, ordered=False,
                                     q_ids=q_ids, n_outputs=1, ordered=ordered,
                                     vertex=vertex)
     totals = []
-    for moment_terms in EVEN_MOMENT_TERMS:
+    if first_pair_only and not ordered:
+        raise ValueError("the first signed moment pair requires an ordered response")
+    for moment_terms in EVEN_MOMENT_TERMS[:1] if first_pair_only else EVEN_MOMENT_TERMS:
         total = None
         for coefficient, a, b in moment_terms:
             weight_f = stream_weights(wfns, f * erel**a, mesh_xy)
@@ -742,7 +744,7 @@ def exact_bare_moments(wfns, meta, *, mesh_xy, q_ids, execute, ordered=False,
     # Odd coefficients of 1/z and 1/z^3: sum (P - conj P_{-q}) Delta^m, m=0,2.
     # Real particle weights keep the retarded difference -i(X - conj X), so
     # the chi coefficient is i*raw. Four more correlations, same kernel.
-    for moment_terms in ODD_MOMENT_TERMS:
+    for moment_terms in ODD_MOMENT_TERMS[:1] if first_pair_only else ODD_MOMENT_TERMS:
         total = None
         for coefficient, a, b in moment_terms:
             weight_f = stream_weights(wfns, f * erel**a, mesh_xy)
@@ -822,7 +824,7 @@ def _record_odd_moments(q0, M0, M1, M2, M3, receipt):
     receipt.setdefault("odd_moments", []).extend(rows)
 
 
-def _bank_context(wfns, meta, sym, bank_io, mesh_xy):
+def _bank_context(wfns, meta, sym, bank_io, mesh_xy, *, census=None):
     """Authenticate A/B's existing scratch transaction and physical state."""
     from file_io.tangential_store import (charge_representation,
                                            validate_tangential_bank)
@@ -838,7 +840,8 @@ def _bank_context(wfns, meta, sym, bank_io, mesh_xy):
     if not np.array_equal(qids, header["q_irr_full_idx"]):
         raise ValueError("GATE response_q_identity: scratch parent order differs")
     authenticate_coulomb(bank_io, qids)
-    _, _, _, _, census = response_weights(wfns, meta)
+    if census is None:
+        _, _, _, _, census = response_weights(wfns, meta)
     for name, field in (("energies", "energy_sha256"),
                         ("occupations", "occupation_sha256")):
         if bank_io["identity"][name] != census[field]:
@@ -1777,7 +1780,8 @@ def compute_moment_bank(wfns, meta, config, *, mesh_xy, sym, bank_io,
                         vertex=None, contact=None, direct_head=None):
     """Stage B: six exact correlations, physical recurrence, scratch write."""
     from file_io.tangential_store import write_tangential_bank
-    header, qids, census = _bank_context(wfns, meta, sym, bank_io, mesh_xy)
+    state = response_weights(wfns, meta)
+    header, qids, census = _bank_context(wfns, meta, sym, bank_io, mesh_xy, census=state[-1])
     receipt = _receipt("moments", census, bank_io)
     if not bool(sym.trs_allowed):
         # M1/M3 are the 1/s and 1/s^2 coefficients; the odd channel starts at
@@ -1795,20 +1799,21 @@ def compute_moment_bank(wfns, meta, config, *, mesh_xy, sym, bank_io,
         mesh_xy=mesh_xy, n=n, ordered=ordered, photon=vertex is not None)
     support_policy = (header["recipe"].get("tail_compression") or {}).get("physical_support")
     if support_policy is not None:
-        from .tangential_ordered_support import POLICY, bounds, norm_program, transition_spans
+        from .tangential_ordered_support import POLICY, bounds, norm_program, transition_span
         if support_policy != POLICY or not ordered or vertex is not None:
             raise ValueError("ordered_optical support policy requires ordered scalar charge moments")
-        energy, occ, _, _, state = response_weights(wfns, meta)
-        n_band = state["band_stop"] - state["band_start"]
-        gaps = transition_spans(energy[:, :n_band], occ[:, :n_band], sym.kqfull_map)
+        energy, occ = state[:2]
+        n_band = census["band_stop"] - census["band_start"]
+        gap = transition_span(energy[:, :n_band], occ[:, :n_band])
         support_rows = {}
         receipt["physical_support"] = dict(policy=POLICY, rows=support_rows)
+    del state
 
     def record_support(x0, x1):
         norm = np.asarray(execute(norm_program(mesh_xy), (x0, x1), "support_norm"))
         ids = qids[q0:q1]
-        for q, (a, b), upper in zip(ids, norm, bounds(gaps[ids], norm), strict=True):
-            support_rows[str(int(q))] = dict(transfer_ry=float(gaps[q]), bare_0_upper_ry=float(a),
+        for q, (a, b), upper in zip(ids, norm, bounds(gap, norm), strict=True):
+            support_rows[str(int(q))] = dict(transfer_ry=gap, bare_0_upper_ry=float(a),
                                              bare_1_upper_ry2=float(b), upper_ry=float(upper))
 
     # Every parent's totals in one stream (correlations outer would repeat each
@@ -1853,7 +1858,21 @@ def compute_moment_bank(wfns, meta, config, *, mesh_xy, sym, bank_io,
             ledger.live_stages = ambient
             name,_ = _reserve(meta,"bank_outputs_moments",(per_q*(q1-q0)+16)*face_bytes, book=False)
             ledger.live_stages = ambient+(name,)
-            if not np.asarray(header["moment_written"])[q0:q1].all():
+            complete = np.asarray(header["moment_written"])[q0:q1].all()
+            if complete and support_policy is not None:
+                # A partially completed bank can resume without its atomically
+                # committed per-q support receipt. Its stored Mj are *dressed*.
+                # Recover only the three equal-time terms in bare O0 and A0;
+                # the completed four physical moment arrays stay untouched.
+                with _moment_phase(receipt, "support_recovery"):
+                    h, _, _ = _coulomb_batch(meta, config, bank_io, mesh_xy, (q0, q1), execute)
+                    a0, o0, _ = exact_bare_moments(wfns, meta, mesh_xy=mesh_xy, q_ids=tuple(qids[q0:q1]),
+                                                   execute=execute, ordered=True, first_pair_only=True)
+                    record_support(execute(moments.term, (h, o0), "moment_dyson"),
+                                   execute(moments.term, (h, a0), "moment_dyson"))
+                    del h, o0, a0
+                    receipt["correlation_count"] += 3
+            if not complete:
                 # The roots first: their factorization runs beside no total.
                 with _moment_phase(receipt, "coulomb"):
                     h, hi, ranks = _coulomb_batch(meta, config, bank_io, mesh_xy, (q0,q1), execute)
