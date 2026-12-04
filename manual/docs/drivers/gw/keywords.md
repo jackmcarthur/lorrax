@@ -77,12 +77,10 @@ Optional
 {: .kw-values }
 
 ### `sigma_w_accuracy` {: .kw data-type="enum" data-default="production" }
-Tier of the tangential recipe.
-
-`relaxed` also sets an omitted `sigma_quadrature_eps` to `5e-4`. Applies under `compute_mode = tangential`, and refuses without it.
+Sampling and pole budget for `compute_mode = tangential`. `production` is the default. `compact` chooses a smaller set of frequencies and a pole budget from the centroid count. `compact_narrow` also moves samples closer to the real axis for reciprocal charge screening. `relaxed` sets an omitted `sigma_quadrature_eps` to `5e-4`. See the [tested energy windows and broadenings](../../theory/tangential-w.md#sup-line).
 {: .kw-details }
 
-`production` `relaxed`
+`production` `compact` `compact_narrow` `relaxed`
 {: .kw-values }
 
 ### `sigma_frequency_integration` {: .kw data-type="enum" data-default="pole_model" }
