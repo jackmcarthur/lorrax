@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import dataclasses
 from dataclasses import dataclass
 from functools import partial
+import hashlib
+import threading
 from typing import Callable
 
 import jax
@@ -84,6 +87,89 @@ __all__ = [
 # has yet measured that floor.
 _TRS_VELOCITY_PARITY_BREAK = 1.0
 _TRS_VELOCITY_PARITY_FLOOR = 1.0e-6
+
+
+#: Bounded LRU cache for ``vcoul.minibz_coulomb_moment`` (avoids recomputing
+#: 8,192 Fibonacci directions x 124 lattice shifts on every metallic head build).
+_MINIBZ_MOMENT_CACHE_MAX = 64
+_MINIBZ_MOMENT_CACHE: OrderedDict[tuple, np.ndarray] = OrderedDict()
+_MINIBZ_MOMENT_LOCK = threading.Lock()
+_MINIBZ_MOMENT_STATS = {"hits": 0, "misses": 0}
+
+
+def minibz_moment_cache_info() -> dict[str, int]:
+    """Return hit/miss/size counters for the cached mini-BZ Coulomb moment."""
+    with _MINIBZ_MOMENT_LOCK:
+        return {
+            "hits": int(_MINIBZ_MOMENT_STATS["hits"]),
+            "misses": int(_MINIBZ_MOMENT_STATS["misses"]),
+            "currsize": len(_MINIBZ_MOMENT_CACHE),
+            "maxsize": _MINIBZ_MOMENT_CACHE_MAX,
+        }
+
+
+def clear_minibz_moment_cache() -> None:
+    """Clear the cached mini-BZ Coulomb moments and reset counters."""
+    with _MINIBZ_MOMENT_LOCK:
+        _MINIBZ_MOMENT_CACHE.clear()
+        _MINIBZ_MOMENT_STATS["hits"] = 0
+        _MINIBZ_MOMENT_STATS["misses"] = 0
+
+
+def _cached_minibz_coulomb_moment(
+    bvec_cart, kgrid, *, is_2d: bool = False, ndirections: int = 8192,
+) -> np.ndarray:
+    """Cached wrapper around :func:`vcoul.minibz_coulomb_moment`."""
+    bvec = np.ascontiguousarray(np.asarray(bvec_cart, dtype=np.float64))
+    grid = tuple(int(n) for n in np.ravel(kgrid))
+    key = (grid, bvec.shape, bvec.tobytes(), bool(is_2d), int(ndirections))
+    with _MINIBZ_MOMENT_LOCK:
+        hit = _MINIBZ_MOMENT_CACHE.get(key)
+        if hit is not None:
+            _MINIBZ_MOMENT_CACHE.move_to_end(key)
+            _MINIBZ_MOMENT_STATS["hits"] += 1
+            return hit.copy()
+
+    from ffi import _services
+    _services.ensure_on_path()
+    from vcoul import minibz_coulomb_moment
+
+    moment = np.ascontiguousarray(
+        minibz_coulomb_moment(
+            bvec, grid, is_2d=bool(is_2d), ndirections=int(ndirections)),
+        dtype=np.float64,
+    )
+    moment.setflags(write=False)
+    with _MINIBZ_MOMENT_LOCK:
+        _MINIBZ_MOMENT_CACHE[key] = moment
+        _MINIBZ_MOMENT_CACHE.move_to_end(key)
+        while len(_MINIBZ_MOMENT_CACHE) > _MINIBZ_MOMENT_CACHE_MAX:
+            _MINIBZ_MOMENT_CACHE.popitem(last=False)
+        _MINIBZ_MOMENT_STATS["misses"] += 1
+    return moment.copy()
+
+
+def _static_swap_cache_key(
+    wfns, fd_weight_kn, nb_logical: int, nspin: int, nspinor: int,
+) -> tuple:
+    """Authenticate a precomputed ``chi_FS - chi_FS^FD`` block against operands."""
+    if wfns.psi_mun is None and getattr(wfns, "green_parent", None) is not None:
+        face = wfns.green_parent
+        plan_id = id(getattr(face, "plan", None))
+    else:
+        face = wfns
+        plan_id = 0
+    fd_c = np.ascontiguousarray(np.asarray(fd_weight_kn, dtype=np.float64))
+    return (
+        id(face.psi_mun),
+        id(face.psi_nmu),
+        plan_id,
+        hashlib.sha256(fd_c.tobytes()).digest(),
+        fd_c.shape,
+        int(nb_logical),
+        int(nspin),
+        int(nspinor),
+    )
 
 
 # Factory results are keyed by the mesh identity and static shape facts.  The
@@ -2788,8 +2874,276 @@ def _static_intraband_body_kernel(mesh: Mesh, layout: str, classes: bool,
     return kernel
 
 
+def _static_metal_head_kernel(
+    mesh: Mesh, layout: str, classes: bool,
+    window: tuple[int, int], with_swap: bool,
+) -> Callable:
+    """Single-pass fused static metal head kernel over ``u = sum_s |psi|^2``.
+
+    Scans the active Fermi-surface band window ``[lo, hi)`` in byte-bounded
+    panels ONCE, forming ``left_p = sum_s |psi_mun|^2`` and
+    ``right_p = sum_s |psi_nmu|^2`` once per panel, and simultaneously
+    accumulates:
+
+    1. Static density wings ``Y_x`` (``P('x')``) and ``Z_y`` (``P('y')``);
+    2. Static intraband Gamma body ``chi_FS = -C sum w_tet u u^T``
+       (``P(None, 'x', 'y')``);
+    3. When ``with_swap=True``, the static screening role's swap block
+       ``chi_FS - chi_FS^FD = -C sum (w_tet - w_fd) u u^T``
+       (``P(None, 'x', 'y')``).
+
+    Replaces three separate full passes over ``psi_mun`` / ``psi_nmu``
+    (``static_head_wings_sharded``, ``static_intraband_body_sharded``, and
+    ``static_fermi_surface_swap``) with ONE pass at identical
+    ``O(n_mu^2/P + n_mu * panel_n / sqrt(P))`` peak memory.
+    """
+    key = ("static_metal_head_fused", id(mesh), layout, bool(classes),
+           tuple(int(v) for v in window), bool(with_swap))
+    hit = _KERNEL_CACHE.get(key)
+    if hit is not None:
+        return hit
+    ax_x, ax_y = _mesh_xy(mesh)
+    from common.wfn_layout import psi_specs
+    from runtime.tiles import TILE_BYTES
+    nmu_spec, mun_spec = psi_specs(layout)
+    distributed_bands = layout == "face"
+    lo, hi = (int(v) for v in window)
+
+    def _local(psi_mun_local, psi_nmu_local, weight_rows, perm, prefactor, *opt_swap):
+        mu_x, nu_y = int(psi_mun_local.shape[2]), int(psi_nmu_local.shape[3])
+        win_n = hi - lo
+        if win_n <= 0:
+            y0_out = jnp.zeros((mu_x,), dtype=jnp.float64)
+            z0_out = jnp.zeros((nu_y,), dtype=jnp.float64)
+            b0_out = jnp.zeros((1, mu_x, nu_y), dtype=jnp.complex128)
+            if with_swap:
+                return y0_out, z0_out, b0_out, b0_out
+            return y0_out, z0_out, b0_out
+
+        nb_loc_y = int(psi_mun_local.shape[3])
+        nb_loc_x = int(psi_nmu_local.shape[1])
+        if classes:
+            perm_x = jax.lax.dynamic_slice_in_dim(
+                perm, jax.lax.axis_index(ax_x) * mu_x, mu_x, axis=1)
+            perm_y = jax.lax.dynamic_slice_in_dim(
+                perm, jax.lax.axis_index(ax_y) * nu_y, nu_y, axis=1)
+
+        per_band = max(1, 8 * (mu_x + nu_y))
+        panel_n = min(win_n, max(1, min(256, int(TILE_BYTES) // per_band)))
+        n_panels = -(-win_n // panel_n)
+        pad_n = n_panels * panel_n - win_n
+        y0 = jax.lax.axis_index(ax_y) * nb_loc_y
+        x0 = jax.lax.axis_index(ax_x) * nb_loc_x
+        p_offsets = jnp.arange(panel_n, dtype=jnp.int32)
+
+        def _panel_weights(w):
+            w_win = w[:, lo:hi]
+            if pad_n:
+                w_win = jnp.pad(w_win, ((0, 0), (0, pad_n)))
+            return jnp.swapaxes(
+                w_win.reshape(w_win.shape[0], n_panels, panel_n), 0, 1)
+
+        def _contract_panel(carry_p, left_p, right_p, w_p, ws_p):
+            if not classes:
+                w0 = w_p[0]
+                if with_swap:
+                    y_acc, z_acc, b_acc, s_acc = carry_p
+                    return (
+                        y_acc + left_p @ w0,
+                        z_acc + w0 @ right_p,
+                        b_acc + (left_p * w0[None, :]) @ right_p,
+                        s_acc + (left_p * ws_p[0][None, :]) @ right_p,
+                    )
+                y_acc, z_acc, b_acc = carry_p
+                return (
+                    y_acc + left_p @ w0,
+                    z_acc + w0 @ right_p,
+                    b_acc + (left_p * w0[None, :]) @ right_p,
+                )
+
+            if with_swap:
+                def _class_step(c_acc, c_xs):
+                    y_c, z_c, b_c, s_c = c_acc
+                    px_c, py_c, w_c, ws_c = c_xs
+                    lp_c = left_p[px_c]
+                    rp_c = right_p[:, py_c]
+                    return (
+                        y_c + lp_c @ w_c,
+                        z_c + w_c @ rp_c,
+                        b_c + (lp_c * w_c[None, :]) @ rp_c,
+                        s_c + (lp_c * ws_c[None, :]) @ rp_c,
+                    ), None
+
+                carry_p, _ = jax.lax.scan(
+                    _class_step, carry_p, (perm_x, perm_y, w_p, ws_p))
+                return carry_p
+
+            def _class_step(c_acc, c_xs):
+                y_c, z_c, b_c = c_acc
+                px_c, py_c, w_c = c_xs
+                lp_c = left_p[px_c]
+                rp_c = right_p[:, py_c]
+                return (
+                    y_c + lp_c @ w_c,
+                    z_c + w_c @ rp_c,
+                    b_c + (lp_c * w_c[None, :]) @ rp_c,
+                ), None
+
+            carry_p, _ = jax.lax.scan(
+                _class_step, carry_p, (perm_x, perm_y, w_p))
+            return carry_p
+
+        def row(acc, xs):
+            if with_swap:
+                mun, nmu, w, ws = xs
+                ws_panels = _panel_weights(ws)
+            else:
+                mun, nmu, w = xs
+                ws_panels = None
+            w_panels = _panel_weights(w)
+
+            def _panel_step(carry_p, p_xs):
+                if with_swap:
+                    p_idx, w_p, ws_p = p_xs
+                else:
+                    p_idx, w_p = p_xs
+                    ws_p = None
+                g = lo + p_idx * panel_n + p_offsets
+                in_win = g < hi
+                if distributed_bands:
+                    loc_y = g - y0
+                    own_y = in_win & (loc_y >= 0) & (loc_y < nb_loc_y)
+                    mun_p = jnp.take(mun, jnp.clip(loc_y, 0, nb_loc_y - 1), axis=2)
+                    left_p = jnp.where(
+                        own_y[None, :],
+                        jnp.sum(jnp.square(jnp.abs(mun_p)), axis=0),
+                        0.0,
+                    )
+                    left_p = jax.lax.psum(left_p, ax_y)  # exact-reduce: one owner per band column, zeros elsewhere
+
+                    loc_x = g - x0
+                    own_x = in_win & (loc_x >= 0) & (loc_x < nb_loc_x)
+                    nmu_p = jnp.take(nmu, jnp.clip(loc_x, 0, nb_loc_x - 1), axis=0)
+                    right_p = jnp.where(
+                        own_x[:, None],
+                        jnp.sum(jnp.square(jnp.abs(nmu_p)), axis=1),
+                        0.0,
+                    )
+                    right_p = jax.lax.psum(right_p, ax_x)  # exact-reduce: one owner per band row, zeros elsewhere
+                else:
+                    idx = jnp.clip(g, 0, nb_loc_y - 1)
+                    left_p = jnp.where(
+                        in_win[None, :],
+                        jnp.sum(jnp.square(jnp.abs(jnp.take(mun, idx, axis=2))), axis=0),
+                        0.0,
+                    )
+                    right_p = jnp.where(
+                        in_win[:, None],
+                        jnp.sum(jnp.square(jnp.abs(jnp.take(nmu, idx, axis=0))), axis=1),
+                        0.0,
+                    )
+                return _contract_panel(carry_p, left_p, right_p, w_p, ws_p), None
+
+            p_seq = ((jnp.arange(n_panels, dtype=jnp.int32), w_panels, ws_panels)
+                     if with_swap else
+                     (jnp.arange(n_panels, dtype=jnp.int32), w_panels))
+            acc, _ = jax.lax.scan(_panel_step, acc, p_seq)
+            return acc, None
+
+        init = (
+            jnp.zeros((mu_x,), dtype=jnp.float64),
+            jnp.zeros((nu_y,), dtype=jnp.float64),
+            jnp.zeros((mu_x, nu_y), dtype=jnp.float64),
+        )
+        if with_swap:
+            init = init + (jnp.zeros((mu_x, nu_y), dtype=jnp.float64),)
+            row_xs = (psi_mun_local, psi_nmu_local, weight_rows, opt_swap[0])
+        else:
+            row_xs = (psi_mun_local, psi_nmu_local, weight_rows)
+
+        acc, _ = jax.lax.scan(row, init, row_xs)
+        y_out = prefactor * acc[0]
+        z_out = prefactor * acc[1]
+        b_out = (prefactor * acc[2]).astype(jnp.complex128)[None]
+        if with_swap:
+            s_out = (prefactor * acc[3]).astype(jnp.complex128)[None]
+            return y_out, z_out, b_out, s_out
+        return y_out, z_out, b_out
+
+    in_specs = (mun_spec, nmu_spec, P(), P(), P()) + ((P(),) if with_swap else ())
+    out_specs = (P("x"), P("y"), P(None, "x", "y")) + (
+        (P(None, "x", "y"),) if with_swap else ())
+    kernel = jax.jit(shard_map(
+        _local, mesh=mesh,
+        in_specs=in_specs,
+        out_specs=out_specs, check_vma=False))
+    _KERNEL_CACHE[key] = kernel
+    return kernel
+
+
+def static_metal_head_blocks_sharded(
+    wfns,
+    surface_weight_kn,
+    *,
+    mesh: Mesh,
+    nb_logical: int,
+    nk_tot: int,
+    nspin: int,
+    nspinor: int,
+    fd_weight_kn=None,
+):
+    """Fused single-pass static metal head wings, ``chi_FS``, and optional swap.
+
+    Computes ``(Y_x, Z_y, chi_FS)`` — or ``(Y_x, Z_y, chi_FS, chi_FS - chi_FS^FD)``
+    when ``fd_weight_kn`` is supplied — from a SINGLE pass of ``u = sum_s |psi|^2``
+    over the active band window.
+    """
+    if getattr(wfns, "layout", None) not in ("face", "axis"):
+        raise ValueError(
+            "static_metal_head_blocks_sharded requires a canonical face or axis layout")
+    face, weight, plan, classes = _static_surface_operands(
+        wfns, surface_weight_kn, nb_logical=nb_logical)
+    host = np.asarray(weight)
+    active = np.any(host.reshape(-1, host.shape[-1]) != 0.0, axis=0)
+    with_swap = fd_weight_kn is not None
+    if with_swap:
+        swap_raw = (np.asarray(surface_weight_kn, dtype=np.float64)[:, :int(nb_logical)]
+                    - np.asarray(fd_weight_kn, dtype=np.float64)[:, :int(nb_logical)])
+        _, swap_weight, _, _ = _static_surface_operands(
+            wfns, swap_raw, nb_logical=nb_logical)
+        host_swap = np.asarray(swap_weight)
+        active = active | np.any(host_swap.reshape(-1, host_swap.shape[-1]) != 0.0, axis=0)
+    support = np.flatnonzero(active)
+    window = ((int(support[0]), int(support[-1]) + 1) if support.size else (0, 0))
+    if plan is None:
+        rows, perm = weight[:, None, :], np.zeros((1, 1), dtype=np.int32)
+        swap_rows = (swap_weight[:, None, :] if with_swap else None)
+    else:
+        rows = jnp.moveaxis(weight, 1, 0)
+        perm = np.asarray(classes.local_perm, dtype=np.int32)
+        swap_rows = (jnp.moveaxis(swap_weight, 1, 0) if with_swap else None)
+    prefactor = -2.0 / (
+        float(nk_tot)
+        * float(max(int(nspin), 1))
+        * float(max(int(nspinor), 1))
+    )
+    replicated = NamedSharding(mesh, P())
+    operands = (
+        face.psi_mun,
+        face.psi_nmu,
+        device_put_process_local(rows, replicated),
+        device_put_process_local(jnp.asarray(perm), replicated),
+        device_put_process_local(jnp.asarray(prefactor, jnp.float64), replicated),
+    )
+    if with_swap:
+        operands = operands + (device_put_process_local(swap_rows, replicated),)
+    return _static_metal_head_kernel(
+        mesh, face.layout, plan is not None, window, with_swap)(*operands)
+
+
 def _drude_tensor_kernel(mesh: Mesh, *, nb_logical: int,
-                         metal_split: bool = False) -> Callable:
+                         metal_split: bool = False,
+                         include_physical: bool = False) -> Callable:
     """Compile the Fermi-surface velocity contraction once per band shape.
 
     With ``metal_split`` each pair enters with its Fermi-surface share
@@ -2797,9 +3151,13 @@ def _drude_tensor_kernel(mesh: Mesh, *, nb_logical: int,
     ``1 - phi``), and the kernel also returns each state's intraband
     velocity spread ``sum_{m != n} phi_nm Re(v_nm^* v_nm^T)``,
     ``(nk, nb, 3, 3)`` sharded over x (``FermiSurfaceIntraband`` splits its
-    atoms with it).
+    atoms with it).  When ``include_physical=True`` (requires ``metal_split``),
+    the exact-multiplet physical Drude tensor (``phi -> 0`` limit) is
+    accumulated in the SAME single pass over ``v_local`` and stacked as
+    ``(2, 3, 3)`` = ``[D_cell, D_phys]``, eliminating the second pass.
     """
-    key = ("head_drude", id(mesh), int(nb_logical), bool(metal_split))
+    key = ("head_drude", id(mesh), int(nb_logical),
+           bool(metal_split), bool(include_physical))
     hit = _KERNEL_CACHE.get(key)
     if hit is not None:
         return hit
@@ -2811,22 +3169,30 @@ def _drude_tensor_kernel(mesh: Mesh, *, nb_logical: int,
         iy = jax.lax.axis_index(ax_y) * ny + jnp.arange(ny)
         logical = ((ix[:, None] < nb_logical)
                    & (iy[None, :] < nb_logical))[None, :, :]
+        dE = e_x[:, :, None] - e_y[:, None, :]
+        exact_share = (logical & (jnp.abs(dE) < TOL_DEGENERACY_RY)).astype(jnp.float64)
         if metal_split:
             from gw.fermi_surface import intraband_pair_fraction
             d_x, d_y, moment = split
             share = jnp.where(logical, intraband_pair_fraction(
-                v_local, e_x[:, :, None] - e_y[:, None, :], d_x, d_y,
+                v_local, dE, d_x, d_y,
                 s_x, s_y, moment, TOL_DEGENERACY_RY), 0.0)
         else:
-            share = (logical & (
-                jnp.abs(e_x[:, :, None] - e_y[:, None, :]) < TOL_DEGENERACY_RY)
-            ).astype(jnp.float64)
-        weight = share * 0.5 * (s_x[:, :, None] + s_y[:, None, :])
+            share = exact_share
+        wbar = 0.5 * (s_x[:, :, None] + s_y[:, None, :])
         local = prefactor * jnp.einsum(
             "akij,kij,bkij->ab",
-            jnp.conj(v_local), weight, v_local, optimize=True,
+            jnp.conj(v_local), share * wbar, v_local, optimize=True,
         )
-        tensor = ordered_psum(local, (ax_x, ax_y))
+        if include_physical:
+            local_phys = prefactor * jnp.einsum(
+                "akij,kij,bkij->ab",
+                jnp.conj(v_local), exact_share * wbar, v_local, optimize=True,
+            )
+            tensor = ordered_psum(
+                jnp.stack((local, local_phys), axis=0), (ax_x, ax_y))
+        else:
+            tensor = ordered_psum(local, (ax_x, ax_y))
         if not metal_split:
             return tensor
         partner = jnp.where((ix[:, None] != iy[None, :])[None], share, 0.0)
@@ -2837,13 +3203,14 @@ def _drude_tensor_kernel(mesh: Mesh, *, nb_logical: int,
 
     split_specs = ((P(None, None, "x"), P(None, None, "y"), P(None, None))
                    if metal_split else ())
+    tensor_spec = P(None, None, None) if include_physical else P(None, None)
     sm = shard_map(
         _local,
         mesh=mesh,
         in_specs=(P(None, None, "x", "y"), P(None, "x"), P(None, "y"),
                   P(None, "x"), P(None, "y"), P()) + split_specs,
-        out_specs=((P(None, None), P(None, "x", None, None)) if metal_split
-                   else P(None, None)),
+        out_specs=((tensor_spec, P(None, "x", None, None)) if metal_split
+                   else tensor_spec),
         check_vma=False,
     )
     kernel = jax.jit(sm)
@@ -2864,6 +3231,7 @@ def head_drude_tensor_sharded(
     nspinor: int,
     pair_split: "MetalPairSplit | None" = None,
     with_spread: bool = False,
+    with_physical: bool = False,
 ):
     r"""Return the ab-initio Drude tensor ``D_ab`` in Rydberg units.
 
@@ -2888,10 +3256,14 @@ def head_drude_tensor_sharded(
     its Fermi-surface share ``phi`` (``fermi_surface.intraband_pair_fraction``;
     an exact multiplet has ``phi = 1``);
     ``with_spread`` also returns each state's intraband velocity spread
-    ``(nk, nb_storage, 3, 3)`` on the host.
+    ``(nk, nb_storage, 3, 3)`` on the host; ``with_physical`` also returns
+    the exact-multiplet (``phi -> 0``) physical Drude tensor from the SAME
+    single sharded pass over ``velocity_cart``.
     """
-    if with_spread and pair_split is None:
-        raise ValueError("the intraband velocity spread needs a metal pair split")
+    if (with_spread or with_physical) and pair_split is None:
+        raise ValueError(
+            "the intraband velocity spread / fused physical Drude tensor "
+            "needs a metal pair split")
     v = jnp.asarray(velocity_cart, dtype=jnp.complex128)
     surface = np.asarray(surface_weight_kn, dtype=np.float64)
     energies = np.asarray(energies_kn_ry, dtype=np.float64)
@@ -2917,9 +3289,19 @@ def head_drude_tensor_sharded(
     )
     split = () if pair_split is None else pair_split.operands(v)
     result = _drude_tensor_kernel(
-        mesh, nb_logical=int(nb_logical), metal_split=pair_split is not None)(
+        mesh, nb_logical=int(nb_logical),
+        metal_split=pair_split is not None,
+        include_physical=bool(with_physical))(
         v, energies, energies, surface, surface,
         jnp.asarray(pref, dtype=jnp.complex128), *split)
+    if with_physical:
+        tensors = result[0]
+        tensor = 0.5 * (tensors[0] + jnp.conj(tensors[0].T))
+        physical = 0.5 * (tensors[1] + jnp.conj(tensors[1].T))
+        if not with_spread:
+            return tensor, physical
+        from common.collectives import gather_to_host
+        return tensor, np.asarray(gather_to_host(result[1])), physical
     tensor = result if pair_split is None else result[0]
     tensor = 0.5 * (tensor + jnp.conj(tensor.T))
     if not with_spread:
@@ -2983,18 +3365,14 @@ def metal_pair_split(velocity_cart, *, mesh: Mesh, bvec_cart, kgrid,
     """Build the :class:`MetalPairSplit` of one velocity operator.
 
     ``is_2d`` reads the pair scale on the slab's in-plane polygon cell
-    (``vcoul.minibz_coulomb_moment``)."""
-    from ffi import _services
-    _services.ensure_on_path()
-    from vcoul import minibz_coulomb_moment
+    (cached via :func:`_cached_minibz_coulomb_moment`)."""
     from common.collectives import gather_to_host
 
     v = jnp.asarray(velocity_cart, dtype=jnp.complex128)
     e = np.zeros(v.shape[1:3])
     v, _e, _f, _s = _pad_head_band_manifold(v, e, e, e, mesh=mesh)
     diag = np.asarray(gather_to_host(_velocity_diagonal_kernel(mesh)(v)))
-    moment = minibz_coulomb_moment(np.asarray(bvec_cart, dtype=np.float64),
-                                   tuple(int(n) for n in kgrid), is_2d=is_2d)
+    moment = _cached_minibz_coulomb_moment(bvec_cart, kgrid, is_2d=is_2d)
     replicated = device_put_process_local(diag, NamedSharding(mesh, P()))
     return MetalPairSplit(diag=replicated, moment=moment, diag_host=diag)
 
@@ -3014,6 +3392,7 @@ def head_s_tensor_sharded(
     eta_ry: float = 0.0,
     surface_weight_kn=None,
     pair_split: "MetalPairSplit | None" = None,
+    drude_tensor=None,
 ):
     """Build interband plus optional Drude ``S(omega)`` from current velocity.
 
@@ -3100,18 +3479,25 @@ def head_s_tensor_sharded(
             "packed energy-scaled transition jets do not yet have a derived "
             "metallic Drude completion; surface_weight_kn is admitted only "
             "for the incumbent three-Cartesian-velocity path")
-    drude = head_drude_tensor_sharded(
-        v,
-        surface,
-        e,
-        mesh=mesh,
-        nb_logical=int(nb_logical),
-        cell_volume=float(cell_volume),
-        nk_tot=int(nk_tot),
-        nspin=int(nspin),
-        nspinor=int(nspinor),
-        pair_split=pair_split,
-    )
+    if drude_tensor is not None:
+        drude = jnp.asarray(drude_tensor, dtype=jnp.complex128)
+        if drude.shape != (3, 3):
+            raise ValueError(
+                "head_s_tensor_sharded: drude_tensor must be (3, 3), got "
+                f"{drude.shape}.")
+    else:
+        drude = head_drude_tensor_sharded(
+            v,
+            surface,
+            e,
+            mesh=mesh,
+            nb_logical=int(nb_logical),
+            cell_volume=float(cell_volume),
+            nk_tot=int(nk_tot),
+            nspin=int(nspin),
+            nspinor=int(nspinor),
+            pair_split=pair_split,
+        )
     z = omega + 1j * jnp.asarray(float(eta_ry), dtype=jnp.float64)
     # The exact static metallic limit is Thomas-Fermi, not the omega->0
     # value of the dynamic Drude expression.  Leave an exact zero-frequency
@@ -3502,6 +3888,11 @@ class IterationHeadResponse:
     #: ``(nb_logical, nspin, nspinor)`` of ``static_chi_fs`` (its band window
     #: and capacity), read by :func:`static_fermi_surface_swap`.
     static_fs_shape: tuple | None = None
+    #: Metals with a static row and FD smearing: ``chi_FS - chi_FS^FD`` fused
+    #: in the same single ``u = sum_s |psi|^2`` pass as ``static_Y_x`` and
+    #: ``static_chi_fs``, plus its content/carrier authentication key.
+    static_chi_fs_swap: jax.Array | None = None
+    static_chi_fs_swap_key: tuple | None = None
 
 
 @dataclass(frozen=True)
@@ -3545,8 +3936,9 @@ def metal_intraband_model(velocity_cart, surface_weight_kn, energies_kn_ry, *,
     """``(D, atoms, split)`` of a metal: one pair split, one surface table.
 
     The split (:func:`metal_pair_split`) is built once from this velocity and
-    handed to every kernel that cuts pairs; ``D`` and each state's intraband
-    velocity spread come from the same masked contraction, and the atoms
+    handed to every kernel that cuts pairs; ``D``, each state's intraband
+    velocity spread, and the exact-multiplet ``physical_drude`` (``phi -> 0``)
+    all come from ONE single sharded pass over ``velocity_cart``, and the atoms
     (``fermi_surface.FermiSurfaceIntraband``) reproduce ``Re D`` and ``N0``.
     """
     from gw.fermi_surface import FermiSurfaceIntraband
@@ -3554,26 +3946,18 @@ def metal_intraband_model(velocity_cart, surface_weight_kn, energies_kn_ry, *,
     split = metal_pair_split(velocity_cart, mesh=mesh, bvec_cart=bvec_cart,
                              kgrid=kgrid, is_2d=is_2d)
     surface = jnp.asarray(surface_weight_kn, dtype=jnp.float64)
-    drude, spread = head_drude_tensor_sharded(
+    drude, spread, physical_drude = head_drude_tensor_sharded(
         velocity_cart, surface, energies_kn_ry, mesh=mesh,
         nb_logical=int(nb_logical), cell_volume=float(cell_volume),
         nk_tot=int(nk_tot), nspin=int(nspin), nspinor=int(nspinor),
-        pair_split=split, with_spread=True)
+        pair_split=split, with_spread=True, with_physical=True)
     drude = np.asarray(drude)
     capacity = 2.0 / (float(max(int(nspin), 1)) * float(max(int(nspinor), 1)))
     atoms = FermiSurfaceIntraband(
         np.asarray(surface_weight_kn, dtype=np.float64)[:, :int(nb_logical)],
         split.diag_host, spread, drude, capacity=capacity,
         cell_volume=float(cell_volume), nk_tot=int(nk_tot))
-    # The physical Drude tensor is the phi -> 0 (vanishing cell) limit: only
-    # exact multiplets are intraband.  The cell-effective D above approaches
-    # it as the cell shrinks (docs/theory/metal-q0-head.md section 2).
-    physical = dataclasses.replace(split, moment=np.zeros_like(split.moment))
-    atoms.physical_drude = np.asarray(head_drude_tensor_sharded(
-        velocity_cart, surface, energies_kn_ry, mesh=mesh,
-        nb_logical=int(nb_logical), cell_volume=float(cell_volume),
-        nk_tot=int(nk_tot), nspin=int(nspin), nspinor=int(nspinor),
-        pair_split=physical))
+    atoms.physical_drude = np.asarray(physical_drude)
     return drude, atoms, split
 
 
@@ -4220,7 +4604,8 @@ def drude_memory_damping(z, config):
 
 
 def _metal_static_head(wfns, surface, omegas, *, mesh,
-                       meta, config, nb_logical, nspin, nspinor):
+                       meta, config, nb_logical, nspin, nspinor,
+                       fd_weight_kn=None):
     """The static Fermi-surface block of a metal's head: the one owner.
 
     The ``z -> 0`` limit at fixed ``q`` of the intraband (diagonal-pair) response
@@ -4235,23 +4620,30 @@ def _metal_static_head(wfns, surface, omegas, *, mesh,
       tangential model and every MPA sample at ``z != 0`` have no diagonal
       pairs, so they continue to the interband body only.
 
-    Wings and ``chi_FS`` exist when the head carries wings (``wfns`` given) and
-    the plan has a static row (:func:`metal_static_rows`).  Both metallic head
-    builders take this one owner.
+    Wings, ``chi_FS``, and (when ``fd_weight_kn`` is supplied) the static
+    screening swap ``chi_FS - chi_FS^FD`` are fused into ONE single pass of
+    ``u = sum_s |psi|^2`` (:func:`static_metal_head_blocks_sharded`).
+    Returns ``(kappa2, static_Y_x, static_Z_y, static_chi_fs)`` when
+    ``fd_weight_kn is None``, or adds ``static_chi_fs_swap`` as a 5th element
+    when ``fd_weight_kn`` is supplied.
     """
     capacity = 2.0 / (float(max(int(nspin), 1)) * float(max(int(nspinor), 1)))
     kappa2 = (8.0 * np.pi * capacity
               * float(np.sum(np.asarray(surface, dtype=np.float64)))
               / float(meta.nk_tot) / float(meta.cell_volume))
-    static_Y_x = static_Z_y = static_chi_fs = None
+    static_Y_x = static_Z_y = static_chi_fs = static_chi_fs_swap = None
     if wfns is not None and metal_static_rows(omegas, config).any():
-        static_Y_x, static_Z_y = static_head_wings_sharded(
+        blocks = static_metal_head_blocks_sharded(
             wfns, surface, mesh=mesh, nb_logical=int(nb_logical),
-            nk_tot=int(meta.nk_tot), nspin=int(nspin), nspinor=int(nspinor))
-        static_chi_fs = static_intraband_body_sharded(
-            wfns, surface, mesh=mesh, nb_logical=int(nb_logical),
-            nk_tot=int(meta.nk_tot), nspin=int(nspin), nspinor=int(nspinor))
-    return kappa2, static_Y_x, static_Z_y, static_chi_fs
+            nk_tot=int(meta.nk_tot), nspin=int(nspin), nspinor=int(nspinor),
+            fd_weight_kn=fd_weight_kn)
+        if fd_weight_kn is None:
+            static_Y_x, static_Z_y, static_chi_fs = blocks
+        else:
+            static_Y_x, static_Z_y, static_chi_fs, static_chi_fs_swap = blocks
+    if fd_weight_kn is None:
+        return kappa2, static_Y_x, static_Z_y, static_chi_fs
+    return kappa2, static_Y_x, static_Z_y, static_chi_fs, static_chi_fs_swap
 
 
 def metal_static_gamma_body(W_gamma, response, *, meta, config, mesh: Mesh):
@@ -4288,14 +4680,25 @@ def static_fermi_surface_swap(response, wfns, occupation_state, *, meta, mesh: M
     :func:`metal_static_gamma_body` of its interband body, the static Gamma
     body of every other route.  ``None`` without a static block (no static row,
     head off) or without a Fermi-Dirac state.
+
+    When :func:`_metal_static_head` already fused this swap block into its
+    single ``u = sum_s |psi|^2`` pass on the same ``(wfns, f_kn, kT)`` state,
+    reuses ``response.static_chi_fs_swap`` directly with zero extra pass.
     """
     if (response is None or response.static_chi_fs is None
             or occupation_state is None or occupation_state.smearing_family != "fd"):
         return None
     nb_logical, nspin, nspinor = response.static_fs_shape
     f = np.asarray(occupation_state.f_kn, dtype=np.float64)[:, :int(nb_logical)]
+    fd_weight = f * (1.0 - f) / float(occupation_state.smearing_width_ry)
+    fused_swap = getattr(response, "static_chi_fs_swap", None)
+    if fused_swap is not None:
+        want_key = _static_swap_cache_key(
+            wfns, fd_weight, int(nb_logical), int(nspin), int(nspinor))
+        if getattr(response, "static_chi_fs_swap_key", None) == want_key:
+            return fused_swap
     fd = static_intraband_body_sharded(
-        wfns, f * (1.0 - f) / float(occupation_state.smearing_width_ry), mesh=mesh,
+        wfns, fd_weight, mesh=mesh,
         nb_logical=int(nb_logical), nk_tot=int(meta.nk_tot), nspin=int(nspin),
         nspinor=int(nspinor))
     return response.static_chi_fs - fd
@@ -4533,6 +4936,7 @@ def build_iteration_head_response(
         eta_ry=resolved_eta_ry,
         surface_weight_kn=surface_weight_qp_kn,
         pair_split=pair_split,
+        drude_tensor=drude_tensor,
     )
     Y_x = Z_y = None
     if wfns_qp is not None:
@@ -4553,12 +4957,32 @@ def build_iteration_head_response(
         )
     omegas = tuple(complex(z) for z in np.asarray(omegas_ry).reshape(-1))
     static_Y_x = static_Z_y = static_chi_fs = None
+    static_chi_fs_swap = static_chi_fs_swap_key = None
     static_kappa2 = None
     if surface_weight_qp_kn is not None:
-        static_kappa2, static_Y_x, static_Z_y, static_chi_fs = _metal_static_head(
-            wfns_qp, surface_weight_qp_kn, omegas,
-            mesh=mesh, meta=meta, config=config, nb_logical=nb_logical,
-            nspin=int(wfn.nspin), nspinor=normalization_nspinor)
+        fd_weight = None
+        if (wfns_qp is not None
+                and getattr(config, "occ_smearing_family", None) == "fd"):
+            width_ry = getattr(config, "occ_broadening_ry", None)
+            if width_ry is not None and float(width_ry) > 0.0:
+                f_log = np.asarray(occupations_qp_kn, dtype=np.float64)[:, :int(nb_logical)]
+                fd_weight = f_log * (1.0 - f_log) / float(width_ry)
+        if fd_weight is not None:
+            (static_kappa2, static_Y_x, static_Z_y,
+             static_chi_fs, static_chi_fs_swap) = _metal_static_head(
+                wfns_qp, surface_weight_qp_kn, omegas,
+                mesh=mesh, meta=meta, config=config, nb_logical=nb_logical,
+                nspin=int(wfn.nspin), nspinor=normalization_nspinor,
+                fd_weight_kn=fd_weight)
+            if static_chi_fs_swap is not None:
+                static_chi_fs_swap_key = _static_swap_cache_key(
+                    wfns_qp, fd_weight, int(nb_logical),
+                    int(wfn.nspin), normalization_nspinor)
+        else:
+            static_kappa2, static_Y_x, static_Z_y, static_chi_fs = _metal_static_head(
+                wfns_qp, surface_weight_qp_kn, omegas,
+                mesh=mesh, meta=meta, config=config, nb_logical=nb_logical,
+                nspin=int(wfn.nspin), nspinor=normalization_nspinor)
     return IterationHeadResponse(
         omegas=omegas,
         S_direct=S,
@@ -4578,6 +5002,8 @@ def build_iteration_head_response(
         static_chi_fs=static_chi_fs,
         static_fs_shape=(None if static_chi_fs is None else
                          (int(nb_logical), int(wfn.nspin), normalization_nspinor)),
+        static_chi_fs_swap=static_chi_fs_swap,
+        static_chi_fs_swap_key=static_chi_fs_swap_key,
     )
 
 
@@ -5003,6 +5429,7 @@ def build_dft_head_response(
     surface = None
     static_kappa2 = None
     static_Y_x = static_Z_y = static_chi_fs = None
+    static_chi_fs_swap = static_chi_fs_swap_key = None
     drude_tensor = fermi_surface = pair_split = None
     if occupation_state is not None:
         if b0 != 0:
@@ -5029,13 +5456,33 @@ def build_dft_head_response(
                 nk_tot=int(meta.nk_tot), nspin=int(wfn.nspin),
                 nspinor=normalization_nspinor, bvec_cart=_head_bvec(wfn),
                 kgrid=wfn.kgrid)
-            static_kappa2, static_Y_x, static_Z_y, static_chi_fs = _metal_static_head(
-                wfns, surface, z,
-                mesh=mesh, meta=meta, config=config, nb_logical=nb_logical,
-                nspin=int(wfn.nspin), nspinor=normalization_nspinor)
+            fd_weight = None
+            if (wfns is not None
+                    and occupation_state.smearing_family == "fd"
+                    and float(occupation_state.smearing_width_ry) > 0.0):
+                f_log = f_state[:, :nb_logical]
+                fd_weight = (f_log * (1.0 - f_log)
+                             / float(occupation_state.smearing_width_ry))
+            if fd_weight is not None:
+                (static_kappa2, static_Y_x, static_Z_y,
+                 static_chi_fs, static_chi_fs_swap) = _metal_static_head(
+                    wfns, surface, z,
+                    mesh=mesh, meta=meta, config=config, nb_logical=nb_logical,
+                    nspin=int(wfn.nspin), nspinor=normalization_nspinor,
+                    fd_weight_kn=fd_weight)
+                if static_chi_fs_swap is not None:
+                    static_chi_fs_swap_key = _static_swap_cache_key(
+                        wfns, fd_weight, int(nb_logical),
+                        int(wfn.nspin), normalization_nspinor)
+            else:
+                static_kappa2, static_Y_x, static_Z_y, static_chi_fs = _metal_static_head(
+                    wfns, surface, z,
+                    mesh=mesh, meta=meta, config=config, nb_logical=nb_logical,
+                    nspin=int(wfn.nspin), nspinor=normalization_nspinor)
         else:
             (surface, drude_tensor, fermi_surface, pair_split, static_kappa2,
-             static_Y_x, static_Z_y, static_chi_fs) = parts["metal"]
+             static_Y_x, static_Z_y, static_chi_fs,
+             static_chi_fs_swap, static_chi_fs_swap_key) = parts["metal"]
     sum_set = None
     if source.dense:
         sum_set = (read_head_sum_set(source, mesh=mesh) if parts is None
@@ -5045,7 +5492,8 @@ def build_dft_head_response(
         frozen_parts[parts_key] = dict(
             velocity_cart=velocity_cart,
             metal=(surface, drude_tensor, fermi_surface, pair_split,
-                   static_kappa2, static_Y_x, static_Z_y, static_chi_fs),
+                   static_kappa2, static_Y_x, static_Z_y, static_chi_fs,
+                   static_chi_fs_swap, static_chi_fs_swap_key),
             sum_set=sum_set)
     surface_c = None if surface is None else on_carrier(surface)
     S = head_s_tensor_sharded(
@@ -5054,7 +5502,7 @@ def build_dft_head_response(
         cell_volume=float(meta.cell_volume), nk_tot=int(meta.nk_tot),
         nspin=int(wfn.nspin), nspinor=normalization_nspinor,
         eta_ry=float(config.head.wcoul0_eta), surface_weight_kn=surface_c,
-        pair_split=pair_split)
+        pair_split=pair_split, drude_tensor=drude_tensor)
     Y_x, Z_y = head_wings_sharded(
         velocity_cart, wfns, on_carrier(energies), on_carrier(occupations), nodes,
         mesh=mesh, nb_logical=nb_logical, nk_tot=int(meta.nk_tot),
@@ -5108,7 +5556,9 @@ def build_dft_head_response(
         fermi_surface=fermi_surface, fold_scale=fold_scale,
         static_chi_fs=static_chi_fs,
         static_fs_shape=(None if static_chi_fs is None else
-                         (int(nb_logical), int(wfn.nspin), normalization_nspinor)))
+                         (int(nb_logical), int(wfn.nspin), normalization_nspinor)),
+        static_chi_fs_swap=static_chi_fs_swap,
+        static_chi_fs_swap_key=static_chi_fs_swap_key)
 
 
 def _head_bvec(wfn):

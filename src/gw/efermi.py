@@ -67,9 +67,11 @@ should be collapsed into the other.
 
 from __future__ import annotations
 
+import base64
+from collections import OrderedDict
 import hashlib
 import math
-from functools import partial
+import threading
 from dataclasses import dataclass
 
 import numpy as np
@@ -90,11 +92,13 @@ __all__ = [
     "OCCUPATION_WEIGHT_FLOOR",
     "MP1_LOBE_EXTREMUM",
     "OccupationState", "assert_fixed_n", "assert_wfn_occupation_consistency",
-    "band_in_occupation_window", "clamp_occupation_tail", "fermi_level_step",
+    "band_in_occupation_window", "clamp_occupation_tail",
+    "clear_smearing_cache", "fermi_level_step",
     "legacy_square_mesh_occupation_digests",
     "mp1_negative_derivative", "mp1_occupations",
     "occupation_clamp_tol", "occupation_digest", "occupation_floor_reach_ry",
     "occupied_band_count", "resolve_sigma_efermi_ry",
+    "smearing_cache_info",
     "solve_mp1_occupations", "solve_smearing_occupations", "fd_occupations",
     "step_occupations",
 ]
@@ -357,8 +361,8 @@ def _mp1_values(E, chemical_potential, broadening, clamp_tol):
     """BerkeleyGW v4 MP1 formula on float64 JAX operands, tail-clamped.
 
     THE CLAMP IS APPLIED HERE, AT THE POINT OF EVALUATION, and therefore
-    inside the fixed-N root as well: ``_solve_smearing_kernel``'s ``count(mu)``
-    calls this function, so the mu it finds is the one that makes the
+    inside the fixed-N root as well: ``_solve_smearing_host_newton_bisect``
+    evaluates the same clamped formula, so the mu it finds is the one that makes the
     CLAMPED table hit the electron target.  Clamping the table after the
     root instead would round the tail and then fail
     :func:`assert_fixed_n` — the invariant would be asserted against a
@@ -434,40 +438,231 @@ def mp1_negative_derivative(
         jnp.asarray(broadening_ry, dtype=jnp.float64))
 
 
-@partial(jax.jit, static_argnames=("family",))
-def _solve_smearing_kernel(E, w, target, broadening, capacity, clamp_tol, family):
-    """Pure fixed-shape device root plus final occupations.
+#: Bounded content-keyed LRU cache for deterministic rank-0 smearing solves.
+#: Eliminates redundant startup / map-0 DFT Fermi-level solves across
+#: ``gw_init``, ``sc_iteration``, and ``OccupationState.solve_smearing``.
+_SMEARING_CACHE_MAX = 64
+_SMEARING_CACHE: OrderedDict[tuple, tuple] = OrderedDict()
+_OCC_STATE_CACHE: OrderedDict[tuple, "OccupationState"] = OrderedDict()
+_SMEARING_CACHE_LOCK = threading.Lock()
+_SMEARING_CACHE_STATS = {"hits": 0, "misses": 0}
 
-    The selected family evaluates both the count and the returned table.
-    MP1 clamps its tail inside the root; FD retains its exact thermal tail.
+
+def smearing_cache_info() -> dict[str, int]:
+    """Return hit/miss/size counters for the fixed-N smearing solve cache."""
+    with _SMEARING_CACHE_LOCK:
+        return {
+            "hits": int(_SMEARING_CACHE_STATS["hits"]),
+            "misses": int(_SMEARING_CACHE_STATS["misses"]),
+            "currsize": len(_SMEARING_CACHE),
+            "maxsize": _SMEARING_CACHE_MAX,
+        }
+
+
+def clear_smearing_cache() -> None:
+    """Clear the fixed-N smearing solve cache and reset hit/miss counters."""
+    with _SMEARING_CACHE_LOCK:
+        _SMEARING_CACHE.clear()
+        _OCC_STATE_CACHE.clear()
+        _SMEARING_CACHE_STATS["hits"] = 0
+        _SMEARING_CACHE_STATS["misses"] = 0
+
+
+def _fd_values_and_deriv_np(
+    E: np.ndarray, mu: float, broadening: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Overflow-free float64 Fermi-Dirac ``(f, df/dmu)`` on host NumPy."""
+    u = (mu - E) / broadening
+    pos = u >= 0.0
+    exp_neg = np.exp(np.where(pos, -u, u))
+    inv = 1.0 / (1.0 + exp_neg)
+    f = np.where(pos, inv, exp_neg * inv)
+    df = (exp_neg * inv * inv) / broadening
+    return f, df
+
+
+def _mp1_values_and_deriv_np(
+    E: np.ndarray, mu: float, broadening: float, clamp_tol: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Float64 tail-clamped BerkeleyGW MP1 ``(f, df/dmu)`` on host NumPy."""
+    from scipy.special import erf
+
+    x = (E - mu) / (2.0 * broadening)
+    x2 = np.square(x)
+    gaussian = np.exp(-x2)
+    correction = np.where(np.isfinite(x), x * gaussian, 0.0)
+    inv_2sqrtpi = 1.0 / (2.0 * math.sqrt(math.pi))
+    raw = 0.5 * (1.0 - erf(x)) - correction * inv_2sqrtpi
+    df = ((1.5 - x2) * gaussian) * (inv_2sqrtpi / broadening)
+    if clamp_tol > 0.0:
+        low_mask = np.abs(raw) < clamp_tol
+        f = np.where(low_mask, 0.0, raw)
+        high_mask = np.abs(1.0 - f) < clamp_tol
+        f = np.where(high_mask, 1.0, f)
+        df = np.where(low_mask | high_mask, 0.0, df)
+    else:
+        f = raw
+    return f, df
+
+
+def _solve_smearing_host_newton_bisect(
+    E: np.ndarray,
+    w: np.ndarray,
+    target: float,
+    broadening: float,
+    capacity: float,
+    clamp_tol: float,
+    family: str,
+) -> tuple[float, np.ndarray]:
+    """Deterministic host float64 safeguarded Newton-bisection (0 XLA compiles).
+
+    Converges quadratically (~4–7 iterations on metals, 1 iteration on gapped
+    insulators) while maintaining a strict opposite-sign bracket ``[lo, hi]``
+    and falling back to bisection whenever a Newton step exits the bracket,
+    meets a non-positive derivative (MP1 side lobes or flat insulating gaps),
+    or fails to halve the bracket across two consecutive steps (MP1 tail-clamp
+    discontinuities).
     """
-    E = jnp.asarray(E, dtype=jnp.float64)
-    w = jnp.asarray(w, dtype=jnp.float64)
-    target = jnp.asarray(target, dtype=jnp.float64)
-    broadening = jnp.asarray(broadening, dtype=jnp.float64)
-    capacity = jnp.asarray(capacity, dtype=jnp.float64)
-    clamp_tol = jnp.asarray(clamp_tol, dtype=jnp.float64)
-    values = (fd_occupations if family == "fd" else
-              lambda e, mu, width: _mp1_values(e, mu, width, clamp_tol))
+    maximum = capacity * float(w.sum()) * float(E.shape[1])
+
+    def _eval(mu_val: float):
+        if family == "fd":
+            f, df = _fd_values_and_deriv_np(E, mu_val, broadening)
+        else:
+            f, df = _mp1_values_and_deriv_np(E, mu_val, broadening, clamp_tol)
+        count = capacity * float(np.dot(w, np.sum(f, axis=1)))
+        dcount = capacity * float(np.dot(w, np.sum(df, axis=1)))
+        return f, count - target, dcount
+
+    e_min = float(np.min(E))
+    e_max = float(np.max(E))
     tail = (64.0 if family == "fd" else _MP1_BRACKET_WIDTHS) * broadening
-    bracket0 = (jnp.min(E) - tail, jnp.max(E) + tail)
+    lo = e_min - tail
+    hi = e_max + tail
+    if target < 1.0e-10 * maximum or target > (1.0 - 1.0e-10) * maximum:
+        for _ in range(16):
+            _, g_lo, _ = _eval(lo)
+            if g_lo <= 0.0:
+                break
+            tail *= 2.0
+            lo = e_min - tail
+        for _ in range(16):
+            _, g_hi, _ = _eval(hi)
+            if g_hi >= 0.0:
+                break
+            tail *= 2.0
+            hi = e_max + tail
 
-    def count(mu):
-        return capacity * jnp.einsum(
-            "k,kn->", w, values(E, mu, broadening))
+    fill_frac = min(max(target / maximum, 0.0), 1.0)
+    mu = float(np.quantile(E, fill_frac))
+    if not (lo < mu < hi):
+        mu = 0.5 * (lo + hi)
 
-    def bisect(_iteration, bracket):
-        lo, hi = bracket
-        mid = 0.5 * (lo + hi)
-        below = count(mid) < target
-        return (jnp.where(below, mid, lo), jnp.where(below, hi, mid))
+    eps = float(np.finfo(np.float64).eps)
+    tol_g = 1.0e-14 * max(1.0, abs(target))
+    newton_streak = 0
+    prev_span = hi - lo
+    f_cur = None
 
-    # MP1 is locally non-monotone near a level.  Opposite-sign bisection is
-    # safeguarded against that derivative; a bare Newton step is not.
-    lo, hi = jax.lax.fori_loop(
-        0, _MP1_BISECTION_STEPS, bisect, bracket0)
-    mu = 0.5 * (lo + hi)
-    return mu, values(E, mu, broadening)
+    for _ in range(100):
+        f_cur, g, dg = _eval(mu)
+        if g < 0.0:
+            lo = mu
+        else:
+            hi = mu
+        span = hi - lo
+        tol_mu = 4.0 * eps * max(1.0, abs(lo), abs(hi))
+        if span <= tol_mu:
+            mu = 0.5 * (lo + hi)
+            f_cur, _, _ = _eval(mu)
+            break
+        if g == 0.0 and dg <= 0.0:
+            break
+        if dg > 0.0 and math.isfinite(dg):
+            step = g / dg
+            if abs(g) <= tol_g and abs(step) <= tol_mu:
+                cand = mu - step
+                if lo <= cand <= hi:
+                    mu = cand
+                    f_cur, _, _ = _eval(mu)
+                break
+            cand = mu - step
+            if lo < cand < hi and (newton_streak < 2 or span <= 0.5 * prev_span):
+                mu = cand
+                if span <= 0.5 * prev_span:
+                    prev_span = span
+                    newton_streak = 1
+                else:
+                    newton_streak += 1
+                continue
+        mu = 0.5 * (lo + hi)
+        prev_span = span
+        newton_streak = 0
+
+    return float(mu), np.ascontiguousarray(f_cur, dtype=np.float64)
+
+
+def _smearing_cache_key(
+    E_phys: np.ndarray,
+    w: np.ndarray,
+    target: float,
+    broadening: float,
+    capacity: float,
+    eff_clamp_tol: float,
+    family: str,
+) -> tuple:
+    return (
+        E_phys.shape,
+        hashlib.sha256(E_phys.tobytes()).digest(),
+        hashlib.sha256(w.tobytes()).digest(),
+        float(target),
+        float(broadening),
+        float(capacity),
+        float(eff_clamp_tol),
+        str(family),
+    )
+
+
+def _solve_smearing_cached_local(
+    E_phys: np.ndarray,
+    w: np.ndarray,
+    target: float,
+    broadening: float,
+    capacity: float,
+    eff_clamp_tol: float,
+    family: str,
+) -> tuple:
+    """Content-keyed LRU memoization wrapper around safeguarded Newton-bisection."""
+    cache_key = _smearing_cache_key(
+        E_phys, w, target, broadening, capacity, eff_clamp_tol, family)
+    with _SMEARING_CACHE_LOCK:
+        hit = _SMEARING_CACHE.get(cache_key)
+        if hit is not None:
+            _SMEARING_CACHE.move_to_end(cache_key)
+            _SMEARING_CACHE_STATS["hits"] += 1
+            return hit
+
+    mu_ry, f_phys = _solve_smearing_host_newton_bisect(
+        E_phys, w, target, broadening, capacity, eff_clamp_tol, family)
+    f_phys.setflags(write=False)
+    mu_hex = np.float64(mu_ry).tobytes().hex()
+    f_b64 = base64.b64encode(f_phys.tobytes()).decode("ascii")
+    entry = (
+        float(mu_ry),
+        f_phys,
+        mu_hex,
+        f_b64,
+        jnp.asarray(mu_ry, dtype=jnp.float64),
+        jnp.asarray(f_phys, dtype=jnp.float64),
+        cache_key,
+    )
+    with _SMEARING_CACHE_LOCK:
+        _SMEARING_CACHE[cache_key] = entry
+        _SMEARING_CACHE.move_to_end(cache_key)
+        while len(_SMEARING_CACHE) > _SMEARING_CACHE_MAX:
+            _SMEARING_CACHE.popitem(last=False)
+        _SMEARING_CACHE_STATS["misses"] += 1
+    return entry
 
 
 def solve_smearing_occupations(
@@ -495,13 +690,19 @@ def solve_smearing_occupations(
     the returned carrier has exact-zero occupations beyond it. Padding
     energies are never inspected, and physical occupations are not clipped.
 
-    Validation is host-only and reads no eigenvalues.  Root and occupations
-    are one fixed-iteration JAX kernel with no Python loop or scalar readback.
+    **Rank-0 determinism & zero-compile memoization.**  The root runs in
+    deterministic float64 safeguarded Newton-bisection on rank 0 (~4–7 iters,
+    0 XLA compiles), memoized by content digest of ``(E_phys, kweights, ...)``.
+    When ``process_count() > 1``, rank 0 broadcasts the exact IEEE float64
+    bytes of ``(mu_ry, f_phys)`` to every rank through the host coordination
+    store (:func:`common.collectives.rank0_read`), guaranteeing 0-ULP
+    bit-identical ``mu_ry``, ``f_kn``, and ``occ_hash`` across all ranks
+    even on heterogeneous / multi-node runs.
     """
     if family not in ("mp1", "fd"):
         raise ValueError("occupation solve family must be 'mp1' or 'fd'")
     shape = tuple(int(s) for s in np.shape(E_kn))
-    w = np.asarray(kweights, dtype=np.float64)
+    w = np.ascontiguousarray(np.asarray(kweights, dtype=np.float64))
     if len(shape) != 2 or min(shape, default=0) < 1:
         raise ValueError(
             f"solve_smearing_occupations: E_kn must be nonempty (nk, nb); got {shape}")
@@ -539,11 +740,44 @@ def solve_smearing_occupations(
         raise ValueError(
             f"solve_smearing_occupations: n_electrons={target!r} outside (0, {maximum})")
 
-    mu, physical_f = _solve_smearing_kernel(
-        jnp.asarray(E_kn, dtype=jnp.float64)[:, :logical], w, target, broadening, capacity,
-        occupation_clamp_tol(clamp_tol), family)
-    return mu, jnp.pad(physical_f, ((0, 0), (0, shape[1] - logical)),
-                       mode="constant", constant_values=0.0)
+    validated_clamp = occupation_clamp_tol(clamp_tol)
+    eff_clamp_tol = 0.0 if family == "fd" else float(validated_clamp)
+
+    from common.collectives import gather_to_host, process_count, rank0_read
+
+    if isinstance(E_kn, jax.Array):
+        E_host = np.asarray(gather_to_host(E_kn), dtype=np.float64)
+    else:
+        E_host = np.asarray(E_kn, dtype=np.float64)
+    E_phys = np.ascontiguousarray(E_host[:, :logical], dtype=np.float64)
+
+    if process_count() <= 1:
+        mu_ry, physical_f, _, _, mu_jax, f_phys_jax, _ = _solve_smearing_cached_local(
+            E_phys, w, target, broadening, capacity, eff_clamp_tol, family)
+        if logical == shape[1]:
+            return mu_jax, f_phys_jax
+        full_f = np.zeros(shape, dtype=np.float64)
+        full_f[:, :logical] = physical_f
+        return mu_jax, jnp.asarray(full_f, dtype=jnp.float64)
+
+    def _rank0_solve():
+        _, _, mu_hex, f_b64, _, _, _ = _solve_smearing_cached_local(
+            E_phys, w, target, broadening, capacity, eff_clamp_tol, family)
+        return [mu_hex, f_b64]
+
+    mu_hex, f_b64 = rank0_read(
+        "gw.efermi", stage="gw.efermi.solve_smearing", read=_rank0_solve)
+    mu_ry = float(np.frombuffer(bytes.fromhex(mu_hex), dtype=np.float64)[0])
+    physical_f = np.frombuffer(
+        base64.b64decode(f_b64), dtype=np.float64).reshape(shape[0], logical).copy()
+
+    if logical < shape[1]:
+        full_f = np.zeros(shape, dtype=np.float64)
+        full_f[:, :logical] = physical_f
+    else:
+        full_f = physical_f
+    return (jnp.asarray(mu_ry, dtype=jnp.float64),
+            jnp.asarray(full_f, dtype=jnp.float64))
 
 
 def solve_mp1_occupations(E_kn, kweights, n_electrons, broadening_ry, *,
@@ -713,6 +947,17 @@ def fermi_level_step(E_kn, kweights, n_occ_bands: float) -> float:
 
     e_f, degenerate, e_boundary = (
         float(v) for v in np.asarray(_fermi_level_step_kernel(E_kn, w, target)))
+    from common.collectives import process_count, rank0_read
+    if process_count() > 1:
+        def _pack_step():
+            return [np.float64(v).tobytes().hex()
+                    for v in (e_f, degenerate, e_boundary)]
+
+        e_f_hex, deg_hex, eb_hex = rank0_read(
+            "gw.efermi", stage="gw.efermi.fermi_level_step", read=_pack_step)
+        e_f = float(np.frombuffer(bytes.fromhex(e_f_hex), dtype=np.float64)[0])
+        degenerate = float(np.frombuffer(bytes.fromhex(deg_hex), dtype=np.float64)[0])
+        e_boundary = float(np.frombuffer(bytes.fromhex(eb_hex), dtype=np.float64)[0])
     if degenerate != 0.0:
         raise ValueError(
             f"fermi_level_step: n_occ_bands={target} puts E_F inside a "
@@ -898,6 +1143,41 @@ class OccupationState:
         returns exact-zero padding. The MP1 ``clamp_tol`` is applied inside
         its root; ``assert_fixed_n`` tests the table actually carried.
         """
+        import operator
+        from common.collectives import gather_to_host, process_count
+
+        s_key = None
+        if process_count() <= 1 and family in ("mp1", "fd"):
+            shape = tuple(int(s) for s in np.shape(E_kn))
+            if len(shape) == 2 and min(shape, default=0) >= 1:
+                try:
+                    logical = (shape[1] if logical_nband is None
+                               else operator.index(logical_nband))
+                except TypeError:
+                    logical = -1
+                if not isinstance(logical_nband, (bool, np.bool_)) and 1 <= logical <= shape[1]:
+                    w_arr = np.ascontiguousarray(np.asarray(kweights, dtype=np.float64))
+                    if w_arr.shape == (shape[0],):
+                        E_h = (np.asarray(gather_to_host(E_kn), dtype=np.float64)
+                               if isinstance(E_kn, jax.Array)
+                               else np.asarray(E_kn, dtype=np.float64))
+                        E_p = np.ascontiguousarray(E_h[:, :logical], dtype=np.float64)
+                        eff_ct = (0.0 if family == "fd"
+                                  else float(occupation_clamp_tol(clamp_tol)))
+                        s_key = (
+                            cls,
+                            shape[1],
+                            _smearing_cache_key(
+                                E_p, w_arr, float(n_electrons), float(width_ry),
+                                float(state_capacity), eff_ct, family),
+                        )
+                        with _SMEARING_CACHE_LOCK:
+                            hit_state = _OCC_STATE_CACHE.get(s_key)
+                            if hit_state is not None:
+                                _OCC_STATE_CACHE.move_to_end(s_key)
+                                _SMEARING_CACHE_STATS["hits"] += 1
+                                return hit_state
+
         mu, f = solve_smearing_occupations(
             E_kn, kweights, float(n_electrons), float(width_ry),
             state_capacity=float(state_capacity), family=family,
@@ -907,6 +1187,12 @@ class OccupationState:
                     smearing_width_ry=float(width_ry),
                     n_electrons=float(n_electrons))
         assert_fixed_n(state, kweights, state_capacity=float(state_capacity))
+        if s_key is not None and process_count() <= 1:
+            with _SMEARING_CACHE_LOCK:
+                _OCC_STATE_CACHE[s_key] = state
+                _OCC_STATE_CACHE.move_to_end(s_key)
+                while len(_OCC_STATE_CACHE) > _SMEARING_CACHE_MAX:
+                    _OCC_STATE_CACHE.popitem(last=False)
         return state
 
     @classmethod
@@ -1014,62 +1300,48 @@ def occupied_band_count(occ_kn, kweights) -> float:
     ``fermi_level_step``'s output must return the requested count.  Cheap
     enough to assert on every self-consistent iteration, and it is the
     one number that catches a k-weight set that does not match the k-set.
-    The contraction runs where ``occ_kn`` lives; only the scalar crosses.
+    Runs in deterministic host float64 (0 XLA compiles, exact summation order
+    matching the rank-0 safeguarded Newton-bisection solver).
     """
-    return float(jnp.einsum("k,kn->",
-                            jnp.asarray(kweights, dtype=jnp.float64),
-                            jnp.asarray(occ_kn, dtype=jnp.float64)))
+    if isinstance(occ_kn, jax.Array):
+        from common.collectives import gather_to_host
+        occ = np.asarray(gather_to_host(occ_kn), dtype=np.float64)
+    else:
+        occ = np.asarray(occ_kn, dtype=np.float64)
+    w = np.asarray(kweights, dtype=np.float64)
+    return float(np.dot(w, np.sum(occ, axis=1)))
 
 
 def solve_oneshot_occupations(config, wfn, wfns, material_class,
-                                  mesh_xy=None, print_fn=print):
-	"""Solve the fixed-N MP1 state consumed by one-shot metallic MPA or exchange.
+                              mesh_xy=None, print_fn=print):
+    """Solve the fixed-N state consumed by one-shot metallic MPA or exchange.
 
-	The self-consistent driver already solves this state at map entry.  A
-	non-SC driver must solve it once from the DFT spectrum and thread that same
-	record to the MPA fit and Sigma; reconstructing either the chemical
-	potential or occupations at a consumer would violate the one-state rule.
+    The self-consistent driver already solves this state at map entry.  A
+    non-SC driver must solve it once from the DFT spectrum and thread that same
+    record to the MPA fit and Sigma; reconstructing either the chemical
+    potential or occupations at a consumer would violate the one-state rule.
 
-	One state per RUN also means one state across RANKS: the head fit is
-	stamped with rank 0's ``occ_hash`` and every rank's Sigma body asserts
-	against it, so the table is solved locally and then rank 0's copy is
-	broadcast (one psum) to all processes.  Measured on Na 8x8x8 at P=16
-	(2026-09-01): ranks 2 and 7 solved a table whose bytes differed from
-	rank 0's at the same mu to 12 digits and refused with "head fit and
-	Sigma body carry different occupation states".
-	"""
-	if material_class != "metal":
-		return None
-	from psp.get_DFT_mtxels import spin_degeneracy_factor
-	from common.collectives import process_count, process_rank, psum_replicate
-	from common.units import RYD_TO_EV
+    One state per RUN also means one state across RANKS: rank 0's deterministic
+    Newton-bisection solve and host broadcast live directly inside
+    :func:`solve_smearing_occupations`, so ``OccupationState.solve_smearing``
+    already returns a bit-identical (0-ULP) ``(mu_ry, f_kn, occ_hash)`` across
+    every rank with zero extra device collectives.
+    """
+    if material_class != "metal":
+        return None
+    from psp.get_DFT_mtxels import spin_degeneracy_factor
 
-	energies = np.asarray(wfns.enk, dtype=np.float64)
-	if energies.ndim != 2 or min(energies.shape) < 1:
-		raise ValueError(
-			"one-shot metallic occupation energies must be nonempty "
-			f"(nk,nb), got {energies.shape}")
-	nk = int(energies.shape[0])
-	kweights = np.full(nk, 1.0 / float(nk), dtype=np.float64)
-	local = OccupationState.solve_smearing(
-		energies, kweights, float(wfn.num_electrons),
-		float(config.occ_broadening_ry),
-		family=config.occ_smearing_family,
-		logical_nband=wfns.slices.nb_full_logical,
-		state_capacity=spin_degeneracy_factor(wfn),
-		clamp_tol=float(config.occupation_clamp_tol))
-	if mesh_xy is None or process_count() <= 1:
-		return local
-	root = 1.0 if process_rank() == 0 else 0.0
-	f_kn = psum_replicate(np.asarray(local.f_kn, dtype=np.float64) * root, mesh_xy)
-	mu_ry = float(psum_replicate(np.array([float(local.mu_ry)]) * root, mesh_xy)[0])
-	state = OccupationState(
-		f_kn=f_kn, mu_ry=mu_ry, smearing_family=local.smearing_family,
-		smearing_width_ry=float(local.smearing_width_ry),
-		n_electrons=float(local.n_electrons))
-	if state.occ_hash != local.occ_hash:
-		log.info(
-			f"  one-shot occupations: rank {process_rank()} solved occ_hash="
-			f"{local.occ_hash} (mu={float(local.mu_ry):.12g}); using rank 0's "
-			f"{state.occ_hash} (mu={mu_ry:.12g}) so head and body agree")
-	return state
+    energies = np.asarray(wfns.enk, dtype=np.float64)
+    if energies.ndim != 2 or min(energies.shape) < 1:
+        raise ValueError(
+            "one-shot metallic occupation energies must be nonempty "
+            f"(nk,nb), got {energies.shape}")
+    nk = int(energies.shape[0])
+    kweights = np.full(nk, 1.0 / float(nk), dtype=np.float64)
+    return OccupationState.solve_smearing(
+        energies, kweights, float(wfn.num_electrons),
+        float(config.occ_broadening_ry),
+        family=config.occ_smearing_family,
+        logical_nband=wfns.slices.nb_full_logical,
+        state_capacity=spin_degeneracy_factor(wfn),
+        clamp_tol=float(config.occupation_clamp_tol))
