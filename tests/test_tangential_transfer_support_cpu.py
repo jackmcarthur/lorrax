@@ -267,6 +267,8 @@ def test_optical_window_and_parent_have_distinct_restart_identities(monkeypatch)
     for result, parent in ((bulk, "compact"), (slab, "production")):
         tail = result["tail_compression"]
         assert tail["parent_accuracy"] == parent
+        assert tail["policy"] == "common_trace" and tail["trace_fraction"] == .001
+        assert "target" not in tail
         assert tail["transfer_ev"] == pytest.approx(9.)
         assert tail["cutoff_ev"] == pytest.approx(9.5)
         assert result["recipe_hash"] != tail["parent_recipe_hash"]

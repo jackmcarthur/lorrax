@@ -1697,7 +1697,7 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
         # the stated window even when that window is centered on the Fermi level.
         window = config.sigma.w_qp_window_ev
         transfer = max(physical_reach, abs(window[0]), abs(window[1]))
-        spec = dict(policy="total_fraction", fraction=0.5, transfer_ev=transfer,
+        spec = dict(policy="common_trace", trace_fraction=1.e-3, transfer_ev=transfer,
                     cutoff_ev=transfer + 2 * eta, projection="positive-balanced-v1",
                     qp_window_ev=list(window), parent_accuracy=tier,
                     parent_recipe_hash=result['recipe_hash'])

@@ -78,3 +78,76 @@ def test_face_and_q_owned_positive_tails_represent_the_same_w():
             z = 1.1j
             kernels.append((bv * np.where(active, 1/(z*z-pv),0)[:,None,:]) @ bv.conj().swapaxes(-1,-2))
     np.testing.assert_allclose(kernels[0],kernels[1],rtol=1e-10,atol=1e-10)
+
+
+def test_common_trace_uses_all_q_and_fills_whole_multiplets_in_both_layouts():
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from gw.tangential_capacity import _local_eigenplan
+    from gw.tangential_tail import _program, _trace_program, tail_counts
+
+    ndev = 4 if len(jax.devices()) >= 4 else 1
+    mesh = Mesh(np.array(jax.devices()[:ndev]).reshape((2, 2) if ndev == 4 else (1, 1)), ('x', 'y'))
+    # Four high poles at 2 Ry. Their diagonal Gram is proportional to these
+    # weights. The second q must include an entire doublet to meet 0.1%.
+    weights = [[1000, .3, .2, .1], [900, 40, 40, .05], [1000, .002, .001, .0001], [0, 0, 0, 0]]
+    b = np.zeros((4, 6, 6), dtype=complex)
+    b[:, 0, 0] = 1
+    b[:, np.arange(1, 5), np.arange(1, 5)] = np.sqrt(weights)
+    poles = np.tile([.1, 4., 4., 4., 4., 1.], (4, 1))
+    totals = np.array([5, 5, 5, 1])
+    active = np.arange(6)[None, :] < totals[:, None]
+    low = np.ones(4, dtype=int)
+    high = totals - low
+    plans = tuple(_local_eigenplan(mesh, k) for k in (4, 4))
+    with jax.enable_x64(True):
+        for local in (True, False):
+            batch = P(('x', 'y'))
+            vec = NamedSharding(mesh, batch if local else P())
+            mat = NamedSharding(mesh, batch if local else P(None, 'x', 'y'))
+            ports, energy = jax.device_put(b, mat), jax.device_put(poles, vec)
+            limit = jax.device_put(.5, NamedSharding(mesh, P()))
+            choose = _trace_program(mesh, 4, local, plans[0], (0, 'test'), 1.e-6, .001)
+            minima = np.asarray(choose(ports, energy, jax.device_put(np.stack((low, high, high), axis=1), vec), limit))
+            np.testing.assert_array_equal(minima, [2, 4, 2, 1])
+            _, counts = tail_counts(totals, low, 6, policy='fixed_total', target=minima.max())
+            project = _program(mesh, 4, 4, local, plans, (0, 'test'), 1.e-6)
+            _, _, live, _ = project(ports, energy, jax.device_put(active, vec), jax.device_put(counts, vec), limit)
+            np.testing.assert_array_equal(np.asarray(live).sum(axis=1), [4, 4, 4, 1])
+
+
+def test_trace_rank_preserves_null_and_indivisible_far_spectra():
+    from gw.tangential_tail import _trace_rank
+
+    with jax.enable_x64(True):
+        factor = jnp.stack([jnp.diag(jnp.array([1., 0., 0., 0.])), jnp.eye(4)]).astype(jnp.complex128)
+        poles = jnp.tile(jnp.array([.1, 4., 4., 4.]), (2, 1))
+        counts = jnp.tile(jnp.array([1, 3, 3]), (2, 1))
+        width = _trace_rank(factor, poles, counts, .5, far=4, matmul=_mm,
+                            eigen=eigh_local, matrix_sharding=None, multiplet_tol=1.e-6, trace_fraction=.001)
+        np.testing.assert_array_equal(width, [4, 4])
+
+
+def test_delivered_held_reciprocity_compares_w_and_derivative_in_both_layouts():
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from gw.tangential_tail import _reciprocity_program
+
+    ndev = 4 if len(jax.devices()) >= 4 else 1
+    mesh = Mesh(np.array(jax.devices()[:ndev]).reshape((2, 2) if ndev == 4 else (1, 1)), ('x', 'y'))
+    b = np.tile(np.eye(4, dtype=complex), (4, 1, 1))
+    b[1, 0, 1] = .5j
+    p = np.tile([.4, 1., 2., 3.], (4, 1))
+    z = np.array([2+.2j, 1j])
+    expected = np.empty((4, 2, 2))
+    for i, node in enumerate(z):
+        w = 1 / (node**2-p)
+        for j, coeff in enumerate((w, -w*w)):
+            val = (b*coeff[:, None, :]) @ b.conj().swapaxes(1, 2)
+            expected[:, i, j] = np.linalg.norm(val-val.swapaxes(1,2),axis=(1,2)) / np.linalg.norm(val,axis=(1,2))
+    with jax.enable_x64(True):
+        for local in (True, False):
+            mat = NamedSharding(mesh, P(('x','y')) if local else P(None,'x','y'))
+            vec = NamedSharding(mesh, P(('x','y')) if local else P())
+            got = _reciprocity_program(mesh,local)(jax.device_put(b,mat),jax.device_put(p,vec),
+                jax.device_put(np.ones_like(p,bool),vec),jax.device_put(z,NamedSharding(mesh,P())))
+            np.testing.assert_allclose(got,expected,atol=1.e-13)
+    assert expected[1].min() > 1.e-3

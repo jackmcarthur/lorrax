@@ -197,7 +197,19 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
         # A face plan waits for its room (face_eigh_room, below).
         eig = budget.eigenplan(n) if execution != 'face' else None
         receipts, factors, store_poles, store_counts, placed = {}, [], [], [], []
+        common_tail = recipe.get('tail_compression', {}).get('policy') == 'common_trace'
+        required_counts = {}
         receipt_entry_start = 0
+
+        def retained_models(skip=None):
+            # During common-cap selection both the factor and its two pole rows survive.
+            panels = []
+            for i, factor in enumerate(factors):
+                if i != skip:
+                    panels.append(factor)
+                    if common_tail:
+                        panels.extend(store_poles[i][0])
+            return tuple(panels)
         held_ids = [int(i) for i in recipe["held_ids"]]
         if not held_ids:
             raise ValueError("GATE tangential_held: got: no held samples; want: at least one held support; why: the model checks compare W and dW/ds there")
@@ -257,7 +269,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
         for ids, real, slots in rounds:
             with phase("batch_admission"):
                 budget.batch_width = len(ids)
-                budget.retained_panels = tuple(factors)
+                budget.retained_panels = retained_models()
                 budget.plan(
                     conservative_side, phase="selection",
                     sample_batch=len(dense_fit), selection_faces=selection_faces,
@@ -301,7 +313,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 del samples, line, line_states, qi
             with phase("reduction_admission"):
                 infinity_counts = [int(v.shape[-1]) for v in round_infinity_values]
-                budget.retained_panels = tuple(factors)
+                budget.retained_panels = retained_models()
                 budget.batch_width = len(ids)
                 # Every state panel is padded to its recipe carrier, so the round
                 # program's inputs have one shape; the pencil extent is grow-only
@@ -373,7 +385,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                     (round_reduction, round_zero, round_retained, round_permutation), (poles, active) = host_tree(
                         (tuple(round_diagnostics), tuple(vectors)))
                 del round_states, infinity
-                budget.retained_panels = tuple(factors)
+                budget.retained_panels = retained_models()
             with phase("gates"):
                 import numpy as np
                 # Host-side context for the zero-Ritz refusal: the round's own diagnostics.
@@ -416,7 +428,14 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 budget.batch_width = len(ids)
                 model_row = budget.plan(side, phase="model", sample_batch=len(held_ids))
                 budget.live((*round_model, *round_signed, qi))
-                if 'tail_compression' in recipe:
+                if common_tail:
+                    from gw.tangential_tail import required_tail_counts
+                    with phase('common_tail_selection'):
+                        required = required_tail_counts(round_model, poles, active, recipe,
+                            mesh=mesh_xy, local=execution == 'local', budget=budget,
+                            row=model_row, column_extent=column_extent)
+                    required_counts.update((q, int(k)) for q, k in zip(ids[:real], required[:real]))
+                elif 'tail_compression' in recipe:
                     from gw.tangential_tail import reduce_tail_round
                     before_tail = active.sum(axis=-1)
                     with timing.section('spole.separated_tail'):
@@ -483,7 +502,9 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         raise ValueError(passivity_refusal(
                             passive, slot, q, gates=gates, eta_ev=float(recipe["eta_ev"]),
                             ordered=ordered, gate_hash=recipe["gate_hash"]))
-                    if not ordered and not np.all(reciprocity["passed"][slot]):
+                    # The globally selected model is checked at the same held nodes after
+                    # the common projection. Keep this intermediate parent's measured row.
+                    if not ordered and not common_tail and not np.all(reciprocity["passed"][slot]):
                         raise ValueError(f"GATE tangential_model_reciprocity: got: { {k: v[slot].tolist() for k, v in reciprocity.items()} } at q={q}; want: model preserves transpose symmetry of symmetric held data; why: conjugate-port closure must survive reduction")
             with phase("receipts"):
                 price = budget.plan(side)
@@ -522,15 +543,85 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
             with phase("export_prepare"):
                 # The sorted model is an active prefix: keep the round's widest K, then restore to the face.
                 width = column_extent(int(counts[:real].max()))
-                factors.append(face_rows(mesh_xy, tuple(range(real)), width)(round_model[0]) if execution == 'face' else
-                               face_rows(mesh_xy, tuple(range(real)), width)(to_face(round_model[0])))
-                # The round's sorted poles stay on the device; the writer joins them there.
-                store_poles.append(((vectors[0], vectors[1]), (int(real), int(width))))
+                if common_tail:
+                    # Keep this round in its solver layout until every physical q has voted.
+                    factors.append(round_model[0][..., :width])
+                    pair = tuple(a[..., :width] for a in round_model[1:])
+                else:
+                    factor = round_model[0] if execution == 'face' else to_face(round_model[0])
+                    factors.append(face_rows(mesh_xy, tuple(range(real)), width)(factor))
+                    del factor
+                    pair = vectors
+                store_poles.append((pair, (int(real), int(width))))
+                del pair
                 store_counts.append(counts[:real])
                 placed += list(ids[:real])
                 del round_model, round_signed, qi, reductions, vectors
                 ledger.live_stages = upstream
-                budget.retained_panels = tuple(factors)
+                budget.retained_panels = retained_models()
+    if common_tail:
+        from gw.tangential_tail import reduce_tail_round, tail_reciprocity_round
+        from gw.tangential_recipe import reciprocity_row_verdict, gate_receipt
+        from gw.tangential_gates import reciprocity_from_defects
+        if sorted(required_counts) != list(range(nq)):
+            raise ValueError("GATE common optical width: missing q in far-tail trace counts")
+        target = max(required_counts.values())
+        fixed = dict(recipe, tail_compression=dict(recipe['tail_compression'],
+                                                   policy='fixed_total', target=target))
+        replicated = NamedSharding(mesh_xy, P())
+        with phase('common_tail_projection'):
+            for i, (ids, real, _) in enumerate(rounds):
+                parent = (factors[i], *store_poles[i][0])
+                budget.batch_width = len(ids)
+                budget.retained_panels = retained_models(skip=i)
+                model_row = budget.plan(parent[0].shape[-1], phase='model')
+                budget.live(parent)
+                poles, active = jax.device_get(jax.device_put(parent[1:], replicated))
+                child, (poles, active), bound = reduce_tail_round(
+                    parent, poles, active, fixed, mesh=mesh_xy, local=execution == 'local',
+                    budget=budget, row=model_row, column_extent=column_extent)
+                counts = active[:real].sum(axis=1, dtype=np.int64)
+                # The first sweep already measured the held input's transpose defects.
+                # Recheck the delivered factors against those scalars on the original nodes.
+                model_defects = tail_reciprocity_round(child, [_sample_point(recipe, j) for j in held_ids],
+                    mesh=mesh_xy, local=execution == 'local', budget=budget, row=model_row)
+                for slot, q in enumerate(ids[:real]):
+                    count = int(counts[slot])
+                    if not required_counts[q] <= count <= target:
+                        raise ValueError(f"GATE common optical width: q={q} needs {required_counts[q]} "
+                                         f"through {target} poles, got {count}")
+                    gates_q = receipts[q]['gates']
+                    loc = next(j for j, g in enumerate(gates_q) if g['name'] == 'model_reciprocity')
+                    old_gate = gates_q[loc]
+                    exact = np.asarray(old_gate['value']['reference_relative'])
+                    measured = model_defects[slot].reshape(exact.shape)
+                    check = {k: np.asarray(v).tolist() for k, v in
+                             reciprocity_from_defects(measured, exact, gates=gates, xp=np).items()}
+                    if not np.all(check['passed']):
+                        raise ValueError(f"GATE tangential_model_reciprocity: delivered common-width "
+                                         f"model fails held W/dW transpose symmetry at q={q}: {check}")
+                    gates_q[loc] = gate_receipt('model_reciprocity', check, table=gates,
+                        passed=reciprocity_row_verdict(check), reason='delivered common-width W and dW/ds at held nodes')
+                    receipts[q]['gate_operator'] = 'unreduced parent except delivered model_reciprocity'
+                    row = receipts[q]['constructor']
+                    parent_distinct = row['J']
+                    row['diagnostic_operator'] = 'unreduced parent except delivered K, J, storage and reciprocity'
+                    row.update(K=[count], J=int(np.unique(poles[slot, active[slot]]).size),
+                               storage_bytes=count*(16*logical_n + 8))
+                    row['positive_tail'] = dict(parent_count=int(store_counts[i][slot]),
+                        parent_distinct_poles=parent_distinct, minimum_count=required_counts[q],
+                        common_target=target, delivered_count=count,
+                        positive_branch_absolute_bound_ry=float(bound[slot]),
+                        held_errors_passivity_moments_scope='unreduced parent',
+                        parent_reciprocity=old_gate, reciprocity_scope='delivered model')
+                width = column_extent(int(counts.max()))
+                factor = child[0] if execution == 'face' else to_face(child[0])
+                factors[i] = face_rows(mesh_xy, tuple(range(real)), width)(factor)
+                store_poles[i] = (jax.device_put(child[1:], replicated), (int(real), int(width)))
+                store_counts[i] = counts
+                del parent, child, factor
+                ledger.live_stages = upstream
+            budget.retained_panels = retained_models()
     with phase("writer_stack"):
         if sorted(placed) != list(range(nq)):
             raise ValueError(f"GATE tangential_rounds: got: parents {sorted(placed)}; want: each of {nq} parents once; why: one canonical store")

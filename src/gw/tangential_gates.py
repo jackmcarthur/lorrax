@@ -233,6 +233,12 @@ def passivity_refusal(passive, slot, q, *, gates, eta_ev, ordered, gate_hash):
         "  why:  passive screening")
 
 
+def transpose_defect(value):
+    """Relative Frobenius norm of the transpose defect of each response face."""
+    return jnp.linalg.norm(value-jnp.swapaxes(value, -1, -2), axis=(-2, -1)) / jnp.maximum(
+        jnp.linalg.norm(value, axis=(-2, -1)), jnp.finfo(jnp.float64).tiny)
+
+
 def tangential_reciprocity(value, reference, *, gates):
     """Check W(s).T=W(s) where held input data have this extra symmetry.
 
@@ -244,13 +250,14 @@ def tangential_reciprocity(value, reference, *, gates):
     Scalar TRS alone does not impose this symmetry at a generic fixed q.
     This is a sampled model gate, not a certificate at every frequency.
     """
+    return reciprocity_from_defects(transpose_defect(value), transpose_defect(reference), gates=gates)
+
+
+def reciprocity_from_defects(measured, exact, *, gates, xp=jnp):
+    """Apply the same held-reference eligibility and model tolerance to measured defects."""
     threshold = gates["model_reciprocity"]["threshold"]
-    def defect(a):
-        return jnp.linalg.norm(a-jnp.swapaxes(a, -1, -2), axis=(-2, -1)) / jnp.maximum(
-            jnp.linalg.norm(a, axis=(-2, -1)), jnp.finfo(jnp.float64).tiny)
-    exact, measured = defect(reference), defect(value)
     applicable = exact <= threshold["reference_relative_max"]
-    passed = (jnp.isfinite(exact) & jnp.isfinite(measured)
+    passed = (xp.isfinite(exact) & xp.isfinite(measured)
               & (~applicable | (measured <= threshold["model_relative_max"])))
     return {"passed": passed, "applicable": applicable,
             "reference_relative": exact, "model_relative": measured}
