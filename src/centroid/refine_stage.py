@@ -171,7 +171,10 @@ def q_stars(sym, rows, fft_grid):
     if not res.use_ibz:
         return np.arange(n_q), np.ones(n_q), False
     reps = np.asarray(sym.q_irr_full_idx, dtype=np.int64)
-    weights = np.bincount(np.asarray(sym.irr_idx_q, dtype=np.int64), minlength=len(reps)).astype(np.float64)
+    parent = np.asarray(sym.irr_idx_q, dtype=np.int64)                  # (n_q,) star of every full-grid q
+    weights = np.array([np.count_nonzero(parent == parent[r]) for r in reps], dtype=np.float64)
+    if weights.sum() != n_q:
+        raise AssertionError(f"q stars do not partition the grid: sizes {weights.tolist()} for {n_q} q")
     return reps, weights, True
 
 
