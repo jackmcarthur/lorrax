@@ -33,7 +33,8 @@ LORRAX library (ROCm) has no engine for that operation.
 | **ζ-fit pair Gram** `C_q`: the pair convolution `s·FFT_k Σ_ab φ_a φ_b conj(IFFT_k P^L)·IFFT_k P^R` of the band projectors `P_k(μ,ν)` (mode 0 in the [mode table](kconv.md#modes)) | gwjax face-ψ ζ fit (`gw.isdf_fitting`, one C_q per channel), `gw.downfold` | mode 1, the typed parent load ([mode 1](kconv.md#mode-1)); mode 0 on full-k operands | typed parent load in XLA (a full-k open-spin copy per side), host transforms, spin contraction in XLA | typed parent load in XLA (a full-k open-spin copy per side), the transforms and the spin contraction | `tests/test_kconv_xla_gate.py` (mode 0) | `ffi.fft.make_fused_conv_kparent`, `make_fused_conv_kpair` ← `isdf.core.c_q_from_psi_sm`, `c_q_downfold` |
 | **Route-G plane pair contraction**: mode 0 read from the D-plane FFT output, Bloch phase and L/R split applied on load | gwjax charge ζ fit, route G: `isdf.zeta_mubatch`, `isdf.pair_kernels`, `gw.centroid_k_unfold` → the Z_q store | mode 6 | phase, split and transpose in XLA, then the host pair tail | phase, split and transpose in XLA, then mode 0's composition | — | `ffi.fft.make_fused_conv_kplane` |
 | **Route-G plane FFT**: `Y = FFT₂(P)`, P the plane scattered from its occupied cylinder | gwjax charge ζ fit, route G (`isdf.zeta_mubatch`) | mode 10 iff both sides split into thread FFTs of ≤ 40 points and plane + row tables fit the opt-in shared memory: squares to 100 on sm_80/87, 78 on sm_86/89/120, 119 on sm_90/100; every other plane takes the XLA route ([mode 10](kconv.md#mode-10)) | the XLA route | static-run concatenate, then `jnp.fft.fftn` | — | `LocalFourierPlan(in_gather=…)` → `ffi.fft.make_plane_fft_gather` |
-| **BSE W term, trial-stack matvec**: `U = s·FFT_k(IFFT_k T · W_R)` with `T = Σ_K L R`, `K = min(n_c, n_v)`, formed on the load; the decode's (t, μ) contraction in the store | `bse.bse_stack_matvec.build_bse_stack_matvec`: the TDA Davidson, Haydock, `bse.exciton_bands`; `build_bse_stack_pair_matvec`: the full-BSE solves of `bse.bse_nontda` (dense and Davidson, with `partner=True` at a finite pair momentum in `bse.exciton_bands`) | the first that serves: `lorrax_mathdx_kconv_klead_outer_decode` (T and U never stored; two 8-warp groups ping-pong on two banks; K sum on the fp64 tensor cores, or the FMA pipe under `LORRAX_BSE_OUTER_KSUM=fma`); `lorrax_mathdx_kconv_klead_outer` with the decode in XLA (`lorrax_mathdx_kconv_klead_outer_ksum` under `LORRAX_BSE_OUTER_KSUM=fma`); the XLA encode and mode 2 (`lorrax_mathdx_kconv_klead`). The route is announced once (`[bse] W term`) | the einsum for T, `lorrax_mklfft_kconv_klead` with bounded per-thread FFTW scratch, the decode einsum | the einsum for T, the composition of `make_local_kconv_klead`, the decode einsum | — | `ffi.fft.make_local_kconv_klead_outer_decode`, `make_local_kconv_klead_outer`, `make_local_kconv_klead`, `klead_outer_refusal`, `klead_outer_decode_refusal` ([BSE](bse.md#the-matvec)) |
+| **Little-group Reynolds projection**: `W_q = (1/|G_q|) Σ_g g W_q g†` (+ `fixed_q_trs`, optional `raw_partner` transpose fusion) | tangential Σ W(τ) synthesis (`gw.mpa.sigma`, `symmetry_maps.project_little_group_operator`) | `lorrax_lg_project` (NVRTC, 1 launch per τ node; ROCm: hipRTC) | `lorrax_lg_project` (OpenMP host handler) | `ffi.lg_project.xla_reference` (XLA gather/phase/spin sum) | `tests/test_w6_lg_project_and_sigma.py` | `ffi.lg_project` (`src/ffi/cpp/lg_project/`) |
+| **BSE W term, trial-stack matvec**: `U = s·FFT_k(IFFT_k T · W_R)` with `T = Σ_K L R`, `K = min(n_c, n_v)`, formed on the load; the decode's (t, μ) contraction in the store | `bse.bse_stack_matvec.build_bse_stack_matvec`: the TDA Davidson, Haydock, `bse.exciton_bands`; `build_bse_stack_pair_matvec`: the full-BSE solves of `bse.bse_nontda` (dense and Davidson, with `partner=True` at a finite pair momentum in `bse.exciton_bands`) | the first that serves: `lorrax_mathdx_kconv_klead_outer_decode` (T and U never stored; batched multi-trial decode with `t_groups` SM wave-tail balancing, real `float64` `W_R` halving BSE HBM traffic, two 8-warp groups ping-pong on two banks, K sum on fp64 tensor cores or FMA under `LORRAX_BSE_OUTER_KSUM=fma`); `lorrax_mathdx_kconv_klead_outer` with the decode in XLA (`lorrax_mathdx_kconv_klead_outer_ksum` under `LORRAX_BSE_OUTER_KSUM=fma`); the XLA encode and mode 2 (`lorrax_mathdx_kconv_klead`). The route is announced once (`[bse] W term`) | the einsum for T, `lorrax_mklfft_kconv_klead` with bounded per-thread FFTW scratch, the decode einsum | the einsum for T, the composition of `make_local_kconv_klead`, the decode einsum | `tests/test_w7_bse_matvec_and_p0.py` | `ffi.fft.make_local_kconv_klead_outer_decode`, `make_local_kconv_klead_outer`, `make_local_kconv_klead`, `klead_outer_refusal`, `klead_outer_decode_refusal` ([BSE](bse.md#the-matvec)) |
 | **BSE W term, ring matvec**: `U = s·FFT_k(IFFT_k X · K_R)`, k trailing | `bse.bse_ring_comm.build_bse_ring_matvec_full`: the full (non-TDA) operator of the dense `bse.bse_nontda` build; the screening resolvents of `bse.w_ladder` (`w_bse`), `bse.bse_w_exact` and `bse.w_omega_chain`; the dense (A, B) oracle of the equality gates | mode 4 | `lorrax_mklfft_kconv_kminor`: bounded FFTW chunks over contiguous k rows, product with stored K_R, optional permuted store; complex128 only | k moved to the front, the transforms and the product, k moved back | `tests/test_kconv_xla_gate.py` (mode 4) | `ffi.fft.make_kconv_kminor`, `make_local_kconv_kminor` |
 | **Sphere ↔ box 3-D FFT**: ψ_nk(G) ↔ ψ_nk(r), densities, plane-wave matrix elements | ψ at the centroids (`common.wfn_transforms`), the kmeans valence density (`psp.get_DFT_mtxels`), the V_H, kin_ion and dipole matrix elements (`common.mtxel_sweep`), the QSGW density (`gw.qsgw_density`), DFT operators (`psp.dft_operators`) | XLA `fft` → cuFFT inside jaxlib | XLA:CPU `fft` | this row: `jnp.fft` inside the caller's `shard_map`; no FFI route reaches it | none on numerics; `tools/lint/test_fft_shardmap_context.py` checks only that call sites sit inside a `shard_map` | `common.fft_helpers.local_fftn3`, `local_ifftn3`, `make_sharded_fftn_3d`, `make_sharded_ifftn_3d` |
 | **Separable local DFT with supports**: `y = R_out·F·E_in·x`, ≤ 3 axes | `gw.plane_wave_pipeline` (the plane-wave K4 driver: both `MixedBasisPairConvolution`s' sphere↔box transforms); the route-G plane FFT's `in_gather` form | `lorrax_fourier_plan_mathdx`: cuBLAS ZGEMM axes, the fused cuBLASDx pair when it fits the opt-in shared memory, one cuFFT group; startup refuses an nvidia-mathdx other than 25.6.0 (`GATE mathdx-pair-wheel`); cuFFT/cuBLAS sizes below 2³¹ (`GATE fourier-plan-int32`) ([plan](#local-fourier-plan-localfourierplan)) | the XLA leg | `dot_general` GEMM axes and one `jnp.fft` group, on every lowering without a route row (ROCM: `lorrax_fourier_plan_rocm`, [plan](#local-fourier-plan-localfourierplan)) | `tests/test_fourier_plan_xla_gate.py` | `common.fourier_plan.LocalFourierPlan` ([service](../dev/fourier_plan.md)) |
@@ -45,11 +46,13 @@ LORRAX library (ROCm) has no engine for that operation.
 | **Parallel HDF5 slab I/O** | every sharded array read or written through `file_io.slab_io` | `phdf5_{read, read_kchunk_union, write, write_independent}`, staged through the CUDA runtime | the same handlers on the host leg | none: one transport, and a deployment that cannot serve it refuses at open | GATE 7, GATE 10 | `ffi.io` ← `file_io.slab_io` ([§5](#5-parallel-hdf5-the-ffi-side), [SlabIO](slab_io.md)) |
 
 **Every mathdx kernel** (the k-axis rows and mode 10) is NVRTC-built for the
-device's own `sm_<cc>`, and `require_kconv` probe-compiles one at startup. A
-grid the family cannot serve on the device (an axis above 40, a k-box plane
-tile beyond the opt-in shared memory, a failed probe; `ffi.fft.mathdx_refusal`)
-takes the XLA backend with one warning ([router](kconv.md#router)). Operands are
-complex128; modes 2–5 also take complex64 on CUDA.
+device's own `sm_<cc>`, and `require_kconv` verifies a content-keyed readiness
+stamp (`sm_arch`, `mathdx_version`, `nvrtc_version`, `liblorrax_ffi_sha256`)
+before probe-compiling one at startup. A grid the family cannot serve on the
+device (an axis above 40, a k-box plane tile beyond the opt-in shared memory, a
+failed probe; `ffi.fft.mathdx_refusal`) takes the XLA backend with one warning
+([router](kconv.md#router)). Operands are complex128; modes 2–5 also take
+complex64 on CUDA.
 
 **Gaps.**
 
@@ -85,19 +88,20 @@ its sources, its build and its target strings.
 
 | family | source (`src/ffi/cpp/`) | leg; build | targets (`lorrax_…`) |
 |---|---|---|---|
-| mathdx k-convolution | `cufft/kconv_mathdx_cuda_ffi.cc`, `cufft/kbox_stage.cuh` | CUDA; NVRTC for the device's own `sm_<cc>` at first use, disk-cached | `mathdx_kconv_{pair, parent, plane, klead, klead_unfold_kf, klead_lorentz_conj, chi_unfold, chi_unfold_q, kminor}`, `mathdx_kfft_{klead, klead_unfold, kminor}`; older trees: `mathdx_kconv_klead_{unfold, lorentz}[_rows]`, `mathdx_kconv_klead_unfold_{block, xblock}` |
+| mathdx k-convolution | `cufft/kconv_mathdx_cuda_ffi.cc`, `cufft/kbox_stage.cuh` | CUDA; NVRTC for the device's own `sm_<cc>` at first use, disk-cached | `mathdx_kconv_{pair, parent, plane, klead, klead_unfold_kf, klead_lorentz_wparent, klead_lorentz_conj, chi_unfold, chi_unfold_q, chi_vertex, kminor}`, `mathdx_kfft_{klead, klead_unfold, kminor}`; older trees: `mathdx_kconv_klead_{unfold, lorentz}[_rows]`, `mathdx_kconv_klead_unfold_{block, xblock}` |
+| BSE outer-product k-convolution | `cufft/kconv_outer_cuda_ffi.cc`, `kdft/kconv_outer_{rocm_ffi.cc,kernel.h}` | CUDA (NVRTC, DMMA + batched multi-trial decode + real `float64` `W_R` + `t_groups` SM balancing) and ROCM (hipRTC, real `float64` `W_R` + batched trials) | `mathdx_kconv_klead_outer[_ksum|_decode]`, `kdft_kconv_klead_outer[_decode]` |
 | plane FFT (mode 10) | the same file (`kPlaneSrc`) | CUDA; NVRTC | `mathdx_plane_fft_gather` |
+| little-group Reynolds projector | `lg_project/lg_project_{device_ffi.cc,host_ffi.cc,kernel.h}` | CUDA (NVRTC), ROCM (hipRTC) and host (OpenMP C++); shard-local projection + `fixed_q_trs` + optional `raw_partner` transpose fusion | `lg_project` |
 | Local Fourier plan | `cufft/fourier_plan_cuda_ffi.cc`, `cufft/fourier_plan.cu` | CUDA; C++ (cuBLAS, cuFFT), nvcc remap kernel, NVRTC cuBLASDx pair | `fourier_plan_mathdx`; older trees: `fourier_plan` |
 | Local Fourier plan, ROCM leg | `hipfft/fourier_plan_rocm_ffi.cc` (remap kernel text inside, hipRTC) | ROCM; C++ over rocBLAS + hipFFT resolved by `dlsym` from the wheel copies JAX mapped (not linked); the port of the CUDA leg without the fused pair | `fourier_plan_rocm` |
-| run-time compilation service | `common/rtc_build.{h,cc}`, `common/lrx_async_gather.h`, `cufft/kbox_stage_src.h.in` | CUDA (NVRTC) and ROCM (hipRTC); C++ | none ([the cubin cache](compilation.md#2-native-kernels-and-nvrtc-images)) |
-| kdft k-leading pair (modes 2, 3) | `kdft/kdft_klead_ffi.cc`, `kdft/kdft_klead_kernel.h` (device text, `kdft_klead_src.h.in`) | ROCM; hipRTC for the device's target id at first use, disk-cached; leg-neutral source | `kdft_kconv_klead`, `kdft_kfft_klead` |
-| kdft k-minor pair (modes 4, 5) | `kdft/kdft_kminor_ffi.cc`, `kdft/kdft_kminor_kernel.h` (device text, `kdft_kminor_src.h.in`) | ROCM; as the k-leading pair | `kdft_kconv_kminor`, `kdft_kfft_kminor` |
-| kdft parent-load pair convolution and plane FFT (modes 1, 10) | `kdft/kbox_parent_ffi.cc`, `kdft/plane_gather_ffi.cc` and their kernel headers | ROCM; hipRTC, disk-cached; the ports of the CUDA mathdx modes ([ROCm leg §2](rocm_leg.md#kdft)) | `kdft_kconv_parent`, `kdft_plane_fft_gather` |
+| run-time compilation service | `common/rtc_build.{h,cc}`, `common/lrx_async_gather.h`, `cufft/kbox_stage_src.h.in` | CUDA (NVRTC) and ROCM (hipRTC); C++ (caches version header/dist-info lookups) | none ([the cubin cache](compilation.md#2-native-kernels-and-nvrtc-images)) |
+| kdft k-leading & k-minor pairs (modes 2–5) | `kdft/kdft_{klead,kminor}_{ffi.cc,kernel.h,plan.h}`, `kdft/kdft_{core,plan}.h` | ROCM; hipRTC, compile-time $O(N\log N)$ mixed-radix Stockham + Winograd `{2,3,4,5,8,16,32}` + conjugate-pair `{7}` + Rader `{11..37}` for $N \le 40$ | `kdft_kconv_{klead,kminor}`, `kdft_kfft_{klead,kminor}` |
+| kdft k-box modes 1, 6, 7, 9, 10, 11 | `kdft/kbox_{parent,plane,unfold,rspace}_{ffi.cc,kernel.h}`, `kdft/plane_gather_{ffi.cc,kernel.h}` | ROCM; hipRTC, $O(N\log N)$ `line_fft` ($N \le 40$); ports CUDA Wave 5–7 wins (Mode 7 `m7f`/split/`W_wedge`, Modes 1/6 `2*Re`, Mode 11 universal `m11f`/`m11q` + `f64` acc; [ROCm leg §2](rocm_leg.md#kdft)) | `kdft_kconv_{parent,plane,klead_unfold,klead_unfold_wparent,chi_unfold,chi_unfold_q,chi_vertex}`, `kdft_kfft_klead_unfold`, `kdft_plane_fft_gather` |
 | host flat-k FFT | `fftw/fft_flat_k_ffi.cc` | host; C++, the FFTW3 ABI bound by `dlsym` | `mklfft_flat_k`, `mklfft_gw_conv`, `mklfft_kconv_klead`, `mklfft_kconv_kminor` |
 | host CBLAS GEMM | `cblas/gemm_batch_ffi.cc` | host; C++ | `mklblas_gemm_batch` |
-| distributed dense LA | `cusolvermp/`, `scalapack/`, `elpa/`, `mesh/` | CUDA: cuSOLVERMp; host: ScaLAPACK; ROCM: ELPA eigh | [below](#dense-linear-algebra-targets) |
+| distributed dense LA | `cusolvermp/`, `scalapack/`, `elpa/`, `mesh/` | CUDA: cuSOLVERMp (2 GiB-capped persistent high-water workspace reuse on `LorraxCusolverMpCtx` with `ScratchAllocator` fallback); host: ScaLAPACK; ROCM: ELPA eigh | [below](#dense-linear-algebra-targets) |
 | local active-range GEMM | `cublas/local_active_gemm_ffi.cc` (leg-neutral over `common/gpu_blas.h`) | CUDA (cuBLAS), ROCM (rocBLAS, the mapped `librocblas.so.5`); C++ | `cublas_local_active_range_gemm` (C aliased, beta), `cublas_local_active_range_gemm_out` (no C, beta = 0: writes every row), `cublas_local_prepared_active_range_gemm` |
-| active-range GEMM, device bounds | `active_gemm/active_gemm_device_ffi.cc` (kernel text `active_gemm/active_gemm_kernel.h`) | CUDA and ROCM (`ACTIVE_LOCAL_ROUTE` row `device`, the default on both); NVRTC/hipRTC for the device's target, FP64 DMMA tiles on sm_80+, MFMA tiles on gfx90a/gfx94x, FMA elsewhere; leg-neutral source ([ROCm leg §1](rocm_leg.md#active-gemm)) | `active_gemm_device` (C aliased), `active_gemm_device_out` |
+| active-range GEMM, device bounds | `active_gemm/active_gemm_device_ffi.cc` (kernel text `active_gemm/active_gemm_kernel.h`) | CUDA and ROCM (`ACTIVE_LOCAL_ROUTE` row `device`, default on both); NVRTC/hipRTC: 3-stage `cp.async` pipelined DMMA (`LRX_DMMA_STAGES=3`, 2 blocks/SM) on CUDA sm_80+, unpadded double-buffered XOR-swizzled LDS MFMA (0 bank conflicts, hoisted `Wq`, 2 blocks/CU at 64×64, 4 at 32×32) on ROCm gfx90a/gfx94x, FMA elsewhere ([ROCm leg §1](rocm_leg.md#active-gemm)) | `active_gemm_device` (C aliased), `active_gemm_device_out` |
 | active subspace | `active_subspace/active_{eigh,ops}.cc` | CUDA; C++ (cuBLAS, cuSOLVER, NCCL) | `active_subspace_{store, eigh, project, reconstruct, gram, ortho, distributed_ortho, subtract, subtract_gram}` |
 | active subspace, device descriptors | `active_subspace/active_devsize.cc` (kernel text `active_dev_kernel.h`) | ROCM (`NATIVE_HANDLERS` row `devsize`); hipRTC; the capacity eigensolve through `rocsolver_batched_eigh` ([ROCm leg §4](rocm_leg.md#active-subspace)) | the `active_subspace_*` operations without `distributed_ortho` |
 | batched local eigh | `rocsolver/batched_eigh_ffi.cc` | ROCM; C++ over the mapped rocSOLVER; one strided-batched `heevd`/`syevd` per stack (`distrib_la.local_eigh.BATCHED_EIGH_ROUTE`, [ROCm leg §3](rocm_leg.md#batched-eigh)) | `rocsolver_batched_eigh` |
@@ -185,7 +189,8 @@ each announces which entry it bound.
 
 * **Real modules:** `ffi/io.py` (parallel HDF5), `ffi/fft.py` (the
   [k-convolution router](kconv.md#router), the plane factory and the
-  Fourier-plan call), `ffi/gemm.py` (host batched GEMM), `ffi/gate.py` (the
+  Fourier-plan call), `ffi/gemm.py` (host batched GEMM), `ffi/lg_project.py`
+  (fused little-group Reynolds projector), `ffi/gate.py` (the
   binding of `lxkit.gate`) and `ffi/common/ffi_loader.py`. Distributed dense
   linear algebra and the active subspace are `services/distrib_la`, which
   opens the same libraries through its own `distrib_la.loader`.
@@ -250,9 +255,11 @@ src/ffi/cpp/
 ├── common/                  plumbing every family shares: C ABI naming, ABI and build-config
 │                            stamps, the ctx registry, env/announce and thread-pin helpers,
 │                            the NVRTC build service and the async-gather device header
-├── phdf5/  mesh/                                     both legs
+├── phdf5/  mesh/  lg_project/                        all legs
 ├── fftw/  cblas/  scalapack/                         host leg
-└── cusolvermp/  cublas/  cufft/  active_subspace/   CUDA leg
+├── active_gemm/  active_subspace/                    CUDA & ROCM legs
+├── kdft/  hipfft/  rocsolver/  elpa/                 ROCM leg
+└── cusolvermp/  cublas/  cufft/                      CUDA leg
 ```
 
 `cufft/` holds the mathdx k-convolution family and the Fourier plan (cuFFT's
@@ -387,6 +394,11 @@ prints `[lorrax cusolverMp] library X.Y.Z, NCCL …, comm path: NCCL|CAL`.
   The onset depends on the grid, so LORRAX requires the fixed release rather
   than guessing a safe matrix-size threshold. The CAL rows above describe
   historical ABI compatibility, not a supported older provider.
+* **Persistent high-water-mark workspace reuse.** `LorraxCusolverMpCtx`
+  (`cusolvermp/ctx.h`, `context.cc`, `eigh_ffi.cc`, `batched_{solve_lu,potrf,potrs}_ffi.cc`)
+  reuses a persistent device/host workspace capped at 2 GiB per context across
+  repeated solves to avoid CUDA IPC / allocator churn; requests above the 2 GiB
+  cap fall back automatically to XLA's `ScratchAllocator`.
 * **Use the matching released pair and NCCL.** Both CUDA extras pin
   cuSOLVERMp 0.9.1 and cuBLASMp 0.10.0; that pair requires NCCL ≥ 2.29.2.
   A new native CUDA build is required when changing the provider stage.
@@ -412,10 +424,16 @@ and the measured failure signatures. This section holds only the FFI facts.
   mesh; a deployment that cannot serve the tile path refuses at open, naming
   the probe that declined ([availability](slab_io.md#availability)).
 * **One C++ source, both legs.** The `phdf5/` sources compile into both
-  libraries. On the host leg the device staging collapses: the read tail is a
-  `memcpy` into the host XLA buffer and the write hands `H5Dwrite` the XLA
-  buffer directly. The control-operand stream race
-  ([`slab_io.md`](slab_io.md#stream-race)) is therefore CUDA-leg only.
+  libraries. On the device legs (`phdf5/read_ffi.cc`), staged reads synchronize
+  with the XLA compute stream via non-blocking `stream_wait_event` and recycle
+  pinned host buffers on a background `PinnedBufSettler` thread rather than
+  calling blocking `event_synchronize` before `promise.SetAvailable()`. On the
+  host leg the device staging collapses: the read tail is a `memcpy` into the
+  host XLA buffer and the write hands `H5Dwrite` the XLA buffer directly. The
+  control-operand stream race ([`slab_io.md`](slab_io.md#stream-race)) is
+  therefore device-leg only. Read-only opens enable collective metadata
+  (`coll_metadata`) automatically, and Lustre striping is applied via native
+  `ioctl` before creation (`slab_io.md`).
 * **The legs' entry points are not interchangeable.** The host leg's C entry
   points end in `_host`, and each leg localises its internals, because one
   `PhdfCtx` name has two struct layouts. A library built without them exports

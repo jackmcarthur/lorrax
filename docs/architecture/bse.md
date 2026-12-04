@@ -308,8 +308,12 @@ before the two were joined, character for character, on every W route. Per trial
 
 1. one all-gather of the block over `'y'` then `'x'`: each rank holds every
    trial whole, $(n_c, n_v, N_k)$;
-2. a `lax.scan` over trials with no collective in the body: the W term into the
-   rank's $(\mu_{loc}, \nu_{loc})$ partial of $(n_c, n_v, N_k)$;
+2. the screened direct W term into the rank's $(\mu_{loc}, \nu_{loc})$ partial
+   of $(n_c, n_v, N_k)$ with no collective in the body: on the fused outer
+   decode path (`lorrax_mathdx_kconv_klead_outer_decode` / `kdft`), multiple
+   trials share one real `float64` `W_R` load (`output='R'` from `srlr`,
+   halving BSE `W_R` HBM capacity and traffic) with `t_groups` SM wave-tail
+   balancing;
 3. one reduce-scatter back to the `X` layout.
 
 The exchange runs outside the scan: a k-summed encode to

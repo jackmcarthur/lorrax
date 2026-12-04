@@ -85,16 +85,20 @@ with (`typed_child_G_tables`). It applies the rotation as a permutation of
 sphere slots and the phase e^{-2πi(k̄+G)·t} with t = round(N·Sτ)/N. It then
 applies the spinor rotation U_k, conjugation on antiunitary rows, and the
 centroid permutation and lattice wrap from the owner's orbit tables. Because
-each owner holds whole orbits, the centroid gather is local. The bin width c
+each owner holds whole orbits (strictly no orbit splitting; $c_{\rm orb} \le 48$
+always), the centroid gather is local. The bin width c
 is therefore at least the widest orbit, while steps 4–5 hold the D cylinder,
 one plane group and the k-convolution for the rows in flight: the owner
 streams its c rows through them in balanced chunks of c_out (the planned
-width, `route_g_plane_chunk`), each chunk unfolding its rows from the
-whole-orbit D̃ the all-to-all delivered. One row's all-plane cylinder can
-itself exceed the device (CrI3 16×16 bispinor: N_k·n_a'·ns²·2·n_col·16 =
-33 GB); the plane axis is then cut into n_blk blocks, each block's axis DFT a
-GEMM onto its own planes, and the unfold and cylinder gather are redone per
-block. Both counts are 1 when everything fits. They come from the run
+width, `route_g_plane_chunk`, strictly respecting `TILE_BYTES` invariance),
+each chunk unfolding its rows from the whole-orbit D̃ the all-to-all delivered.
+The `cyl_k` unfold is batched across parent blocks and hoisted outside the
+multi-block plane loop (`isdf.zeta_mubatch`) so multi-block plane streams do
+not repeatedly re-unfold the same G-cylinder rows. One row's all-plane cylinder
+can itself exceed the device (CrI3 16×16 bispinor:
+N_k·n_a'·ns²·2·n_col·16 = 33 GB); the plane axis is then cut into n_blk blocks,
+each block's axis DFT a GEMM onto its own planes. Both counts are 1 when
+everything fits. They come from the run
 budget (`gflat_memory_model.route_g_plane_chunk`, see
 [Memory per rank and the planner](#memory-per-rank-and-the-planner)), not
 from the fixed tile; this planner is one of those the
@@ -104,12 +108,13 @@ The k-convolution in step 5 is the pair convolution on the identity plan,
 where every k is its own parent: `ffi.fft.make_fused_conv_kplane(D, F)`. It
 reads the 2D-FFT output `D (N_k, n_pg, ns, 2c, ns, p)` where the FFT left it
 and applies the Bloch phase `F (N_k, n_pg, p)`, the L | R split of the 2c
-slots and the channel's vertex (the static `(perm, phase)` of γ̃^{μ_L} on
+slots, the channel's vertex (the static `(perm, phase)` of γ̃^{μ_L} on
 both endpoints' output spins, as `isdf.core.c_q_from_psi_sm` applies it to
-C_q) on its load (mathdx mode 6 on CUDA; the XLA composition and the host
-plans on CPU), so no phased, split, vertex-folded or transposed copy of D is
-written. It
-correlates over k by FFTs on the k grid, at O(N_k log N_k) per (μ, r) point.
+C_q), and the fused `2 * Re(accum)` conjugation closure (`LRX_CONJ_CLOSE`) when
+Hermitian-closed on its load (mathdx mode 6 on CUDA, kdft mode 6 on ROCm, and
+the XLA composition / host plans on CPU), so no phased, split, vertex-folded or
+transposed copy of D is written. It correlates over k by FFTs on the k grid, at
+O(N_k log N_k) per (μ, r) point.
 Kernel contracts (modes 6 and 10) are on [the k-convolution page](kconv.md#modes).
 
 **Cost per batch and rank** (n_b fit bands, n_⊥ = N_r/n_a points per plane,

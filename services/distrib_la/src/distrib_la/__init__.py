@@ -129,20 +129,33 @@ from distrib_la._panel_matmul import batch_gram, panel_matmul
 from distrib_la._column_panels import column_norms, project_out, replicated_gram
 from distrib_la.plan import RoomExhausted, room_class, room_or_exhausted, room_test, workspace_bytes_per_rank  # noqa: E402
 from distrib_la.plan import (
+    ANALYTIC_TILE_BYTES,
+    BATCH_EIGH_TILES,
     BATCHED_ROUTE_CHOICES,
     BATCHED_ROUTE_DEFAULT,
     BATCHED_ROUTES,
     BATCHED_SCAN_UNROLL,
+    CHOLESKY_LOCAL_TILES,
     DONATES,
+    ONE_DEVICE_LU_TILES,
     ROUTE_BACKEND_BATCHED,
     ROUTE_BATCH_RESHARD,
     ROUTE_SCAN,
+    SINGLE_MATRIX_DISTRIBUTE_BYTES,
     Plan,
+    RouteDecision,
+    RoutingDecision,
     StackRoute,
+    analytic_op_bytes,
+    analytic_single_matrix_bytes,
+    decide_route,
     eigh_rounds,
     ensure_sharding,
     new_stack_routes,
     plan,
+    record_routing_decision,
+    reset_routing_decisions,
+    routing_decisions,
 )
 from distrib_la.polar import (PolarPlan, plan_polar_factor, polar_factor,
                              right_singular_vectors, leading_eigenvectors,
@@ -153,13 +166,18 @@ from distrib_la.resolve import (
     EIGH_BACKENDS,
     LU_BACKENDS,
     NATIVE,
+    NATIVE2D,
+    ONE_DEVICE,
     OPS,
     backend_module,
     list_backends,
     mesh_is_cpu,
     mesh_key,
     mesh_platform,
+    one_device_max_n,
+    one_device_round_n,
     resolve_backend,
+    size_route_note,
 )
 
 from ._active_local import active_weights_on_load
@@ -175,6 +193,7 @@ from distrib_la.chol_qr import (
     batched_chol_qr2,
     batched_gram_right_svd,
     batched_hermitian_subspace_eigh,
+    chol_qr2,
     distributed_chol_qr2,
 )
 
@@ -189,8 +208,15 @@ __all__ = [
     # face-pinned block glue for stacked [b, R, R] operators
     "face_sharding", "on_face", "hermitian_part", "hermitian_block",
     "join_columns", "diagonal_like",
-    # plan
-    "Plan", "plan", "StackRoute", "eigh_rounds", "RoomExhausted", "room_class", "room_or_exhausted", "room_test", "new_stack_routes", "ensure_sharding", "DONATES", "checked_program", "checked_shapes", "native_eigh_jacobi",
+    # plan & unified analytic byte-driven routing
+    "Plan", "plan", "StackRoute", "RouteDecision", "RoutingDecision",
+    "ANALYTIC_TILE_BYTES", "SINGLE_MATRIX_DISTRIBUTE_BYTES",
+    "BATCH_EIGH_TILES", "ONE_DEVICE_LU_TILES", "CHOLESKY_LOCAL_TILES",
+    "analytic_op_bytes", "analytic_single_matrix_bytes", "decide_route",
+    "record_routing_decision", "routing_decisions", "reset_routing_decisions",
+    "eigh_rounds", "RoomExhausted", "room_class", "room_or_exhausted", "room_test",
+    "new_stack_routes", "ensure_sharding", "DONATES",
+    "checked_program", "checked_shapes", "native_eigh_jacobi",
     # native dense workspace queries (no allocation)
     "workspace_bytes_per_rank", "matmul_workspace_bytes_per_rank", "local_eigh_workspace", "local_lu_workspace", "eigh_stack_bytes", "eigh_stack_proposal", "lu_workspace_bytes", "lu_workspace_model", "lu_workspace_query", "route_bytes", "staged_fits", "provider_contexts",
     # polar / SVD
@@ -210,7 +236,9 @@ __all__ = [
     # resolution
     "resolve_backend", "list_backends", "backend_module",
     "BACKEND_CHOICES", "EIGH_BACKENDS", "CHOLESKY_BACKENDS", "LU_BACKENDS",
-    "OPS", "NATIVE", "mesh_platform", "mesh_is_cpu", "mesh_key",
+    "OPS", "NATIVE", "NATIVE2D", "ONE_DEVICE",
+    "one_device_max_n", "one_device_round_n", "size_route_note",
+    "mesh_platform", "mesh_is_cpu", "mesh_key",
     # whether a platform's active-range GEMM weights its operand as it loads it
     "active_weights_on_load",
     # capability
@@ -218,6 +246,6 @@ __all__ = [
     # round-off tolerance of every linear-algebra check
     "roundoff_tol", "ROUNDOFF_MARGIN",
     # backend-neutral batched and distributed 2-pass Cholesky-QR
-    "batched_chol_qr2", "batched_gram_right_svd",
+    "chol_qr2", "batched_chol_qr2", "batched_gram_right_svd",
     "batched_hermitian_subspace_eigh", "distributed_chol_qr2",
 ]

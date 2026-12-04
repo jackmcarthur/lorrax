@@ -106,9 +106,12 @@ overrides it and refuses anything but `highest` or `float32` (`high` is a
 3-pass TF32 decomposition on XLA:GPU). complex128, the GW/BSE production
 dtype, is unaffected.
 
-**Compilation.** What a run compiles, the persistent cache and its key, the
-cross-rank compile agreement and the runtime's XLA flags are
-[Compilation](../architecture/compilation.md); the cache's variables are
+**Compilation & host arena reclamation.** What a run compiles, the persistent
+cache (including multi-node auto-detection of shared vs node-local `/tmp`
+directories with per-node local-rank-0 writer election and GPU/CPU glibc
+`malloc_trim(0)` after real cold compiles), the cross-rank compile agreement
+and the runtime's XLA flags are in [Compilation](../architecture/compilation.md);
+the cache's variables are in
 [`env_vars.md` §2e](../reference/env_vars.md#2e-compile-cache).
 
 ### 2.1 The GPU memory pool {#gpu-pool}

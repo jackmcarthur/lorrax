@@ -42,7 +42,8 @@ are `P(None,'x','y')` on the square X/Y mesh with `P = Px·Py`.
    (theory §5.1). It fixes `direction_cutoff`, `imaginary_width`
    $=\lceil n/4\rceil$, `infinity_width` $=\lceil n/8\rceil$,
    `line_direction_cap` $=\lceil n/16\rceil$, `pole_budget`
-   $=\lceil1.8n\rceil$ and `bank_rule_tolerance` $10^{-8}$ for `production`;
+   $=\lceil 1.0\,n\rceil$ (owner ruling 2026-10-22) and
+   `bank_rule_tolerance` $10^{-8}$ for `production`;
    `relaxed` uses 8 uniform line sites, 2 imaginary sites, cutoff $10^{-2}$,
    no cap, no budget, and bank tolerance $10^{-7}$. The Σ quadrature reads
    `sigma_quadrature_eps` from the deck as every Σ route does; `relaxed` only
@@ -96,8 +97,10 @@ are `P(None,'x','y')` on the square X/Y mesh with `P = Px·Py`.
 5. **Σ** (§8) synthesizes $W_c(\tau)$ from the factors.
 
 Every map rebuilds samples, directions, poles and ranks from the current
-state; only quadrature rules and support geometry are retained across SC maps.
-No χ bank, W bank or streamed store survives its map.
+state; quadrature rules, support geometry and the direct-stream executable
+shapes are retained across SC maps, so QSGW reaches a zero-recompile steady
+state (`real = 0`) from map 2 onward when band/node capacities stay inside
+the map-0 buckets. No χ bank, W bank or streamed store survives its map.
 
 ## 2 The response bank
 
@@ -153,7 +156,10 @@ stacked Hankel QR, the SVD of its $R^\dagger$ and the projected shift) depends o
 the geometry only, never on a decision. On a device leg it runs on the rank's
 GPU (`gw.response_pencil.DEVICE_PENCILS`, a source with the contract of
 `minimax.host_pencils`):
-- QR is `jnp.linalg.qr`. The SVD is the Hermitian dilation
+- QR uses `distrib_la.batched_chol_qr2` (two-pass Cholesky-QR2 with automatic
+  rank-deficient fallback to Householder QR, avoiding slow sequential `geqrf`/
+  `orgqr` on tall-skinny Hankel stacks while preserving $\lVert Q^\dagger Q - I
+  \rVert \le 10^{-13}$). The SVD is the Hermitian dilation
   $\left[\begin{smallmatrix}0&R^\dagger\\R&0\end{smallmatrix}\right]$ solved by
   `distrib_la.eigh_local`. The projected shift is GEMMs.
 - The next geometry is dispatched before the current one is read, so the
@@ -234,10 +240,16 @@ per-field write masks let a value commit before its derivative, and a restart
 skips committed fields. Charge stores $W-V$; photon stores $W-W_\infty$ with
 the constant separate.
 
-**Moments.** `exact_bare_moments` forms the band-sum coefficients and
-`response_algebra.moments` applies (W 12): $M_1=C_2/2$, $M_3=C_4/2$, and for an
-ordered bank $M_0,M_2$. The Coulomb prefactor and orthonormal FFT together
-scale them by $1/N_k$.
+**Moments.** `exact_bare_moments` forms the band-sum coefficients from the
+binomial expansions of $(E_u - E_f)^p$ ($p = 1, 3$ for even $A_0, A_1$, and
+$p = 0, 2$ for odd $O_0, O_1$ on an ordered bank — 6 even or 10 ordered
+correlations assembled from just 8 unique energy-weighted Green factors
+$G^{(a)}_{\rm occ}$, $G^{(b)}_{\rm unocc}$ for $a, b \in \{0, 1, 2, 3\}$), and
+`streamed_moment_totals` reuses the already-compiled direct-stream executable
+(`node_poly=True`) when all parents fit in one device carry.
+`response_algebra.moments` then applies (W 12): $M_1=C_2/2$, $M_3=C_4/2$, and
+for an ordered bank $M_0,M_2$. The Coulomb prefactor and orthonormal FFT
+together scale them by $1/N_k$.
 
 **Cost.** Green-pair evaluations $\approx\sum_{\rm passes}(\text{rule nodes})$, each
 one flat-k FFT convolution producing all members; Dyson is one batched solve per
@@ -250,9 +262,14 @@ sample and parent span.
 `direction_cutoff` (at most `line_direction_cap`, whole multiplets within
 $10^{-6}$), leading eigenvectors of $-\operatorname{Herm}W_c(iu)$ to
 `imaginary_width`, and of $M_1$ to `infinity_width`, with the rank floor at
-$n\epsilon_{64}$. Each state is `(node, Q, O = W Q, D = W' Q)`. Direction ranks
-sit on the padded-extent ladder (`runtime.padding.ladder_extent`) so selection
-and round programs repeat across rounds and maps.
+$n\epsilon_{64}$. For large batch-layout stacks ($n \ge$ `_SUBSPACE_EIGH_MIN_N`
+`= 4096`) whose leading cap is small relative to $n$, direction selection uses
+`distrib_la.batched_gram_right_svd` / `distrib_la.batched_hermitian_subspace_eigh`
+(backed by `batched_chol_qr2`) instead of a full $n\times n$ dense `eigh`;
+below `4096` the dense `eigh` stays faster and is kept directly. Each state is
+`(node, Q, O = W Q, D = W' Q)`. Direction ranks sit on the padded-extent ladder
+(`runtime.padding.ladder_extent`) so selection and round programs repeat across
+rounds and maps.
 
 **Line supports are selected by the producer.** A fitted line support with
 $\operatorname{Re}z\ne0$ reads nothing but its own sample: $Q$ is cut from the

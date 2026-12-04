@@ -14,6 +14,7 @@ from dataclasses import dataclass
 import jax
 import jax.numpy as jnp
 
+from distrib_la.chol_qr import batched_chol_qr2
 from distrib_la.loader import active_eigh_workspace, probe_target
 from lxkit import device_vendor
 
@@ -71,13 +72,13 @@ class LocalSubspacePlan:
     cubin_dir: str = ''
 
     def qr(self, rows):
-        """Reduced QR of a row-vector block; no capacity buffer is involved."""
+        """Reduced QR of a row-vector block via 2-pass CholQR2 (exact QR fallback)."""
         if rows.shape[0] > (self.max_block_size or self.n_eig):
             raise ValueError('QR block exceeds planned scratch width')
         flat = self._flat(rows)
         if flat.shape[1] < rows.shape[0]:
             raise ValueError('QR needs at least as many vector entries as rows')
-        q, r = jnp.linalg.qr(flat.T, mode='reduced')
+        q, r = batched_chol_qr2(flat.T)
         return q.T.reshape(rows.shape), r
 
     def constrain(self, vectors):

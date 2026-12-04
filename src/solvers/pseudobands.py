@@ -38,7 +38,7 @@ from solvers.dos import (
     compute_dos, dos_weighted_windows, geometric_windows,
     compute_window_partition, DOSResult, WindowPartition,
 )
-from distrib_la import eigh_local
+from distrib_la import batched_chol_qr2, eigh_local
 from common.log import get_logger
 
 log = get_logger(__name__)
@@ -229,9 +229,8 @@ def _galerkin_ritz(
         overlap = jnp.einsum('pd,kd->pk', jnp.conj(Q_prev), Y_j)
         Y_j = Y_j - jnp.einsum('pk,pd->kd', overlap, Q_prev)
 
-    # Economy QR
-    Q, R = jnp.linalg.qr(Y_j.T)  # Q: (dim, k), R: (k, k)
-    Q = Q.T  # (k, dim) — orthonormal rows
+    # Economy QR (tall-skinny via 2-pass CholQR2 with automatic exact QR fallback)
+    Q = batched_chol_qr2(Y_j.T, return_r=False).T  # (k, dim) — orthonormal rows
 
     # Galerkin matrix: H_proj = Q† H Q
     HQ = apply_H(Q)  # (k, dim)

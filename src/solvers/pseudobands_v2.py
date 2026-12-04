@@ -27,7 +27,7 @@ from functools import partial
 
 from solvers.chebyshev import jackson_coefficients
 from solvers.dos import compute_dos, dos_weighted_windows, compute_window_partition, DOSResult
-from distrib_la import eigh_local
+from distrib_la import batched_chol_qr2, eigh_local
 from common.log import get_logger
 
 log = get_logger(__name__)
@@ -293,9 +293,8 @@ def _galerkin_ritz_cj(
         overlap = jnp.einsum('nd,kd->nk', jnp.conj(Phi_dav), Y_j)
         Y_j = Y_j - jnp.einsum('nk,nd->kd', overlap, Phi_dav)
 
-    # Economy QR
-    Q, R = jnp.linalg.qr(Y_j.T)
-    Q = Q.T  # (k, dim)
+    # Economy QR (tall-skinny via 2-pass CholQR2 with automatic exact QR fallback)
+    Q = batched_chol_qr2(Y_j.T, return_r=False).T  # (k, dim)
 
     # Galerkin: H_proj = Q† H Q
     HQ = apply_H(Q)
@@ -335,9 +334,8 @@ def _galerkin_ritz_dav(
     Phi_j = jnp.asarray(Phi_window, dtype=jnp.complex128)
     Z = jnp.einsum('nd,na->ad', Phi_j, R)  # (k, dim)
 
-    # QR
-    Q, _ = jnp.linalg.qr(Z.T)
-    Q = Q.T  # (k, dim)
+    # Economy QR (tall-skinny via 2-pass CholQR2 with automatic exact QR fallback)
+    Q = batched_chol_qr2(Z.T, return_r=False).T  # (k, dim)
 
     # Galerkin from stored eigenvalues: H_proj = (Φ†Q)† diag(E) (Φ†Q)
     overlap = jnp.einsum('nd,kd->nk', jnp.conj(Phi_j), Q)  # (n, k)

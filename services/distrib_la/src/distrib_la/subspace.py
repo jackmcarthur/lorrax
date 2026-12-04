@@ -142,7 +142,7 @@ class CpuSubspacePlan:
         flat = rows.reshape(rows.shape[0], -1)
         if flat.shape[1] < rows.shape[0]:
             raise ValueError('QR needs at least as many vector entries as rows')
-        q, r = jnp.linalg.qr(flat.T, mode='reduced')
+        q, r = batched_chol_qr2(flat.T)
         return q.T.reshape(rows.shape), r
 
     constrain = LocalSubspacePlan.constrain

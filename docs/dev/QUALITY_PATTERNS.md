@@ -64,11 +64,15 @@ values, so the result is bitwise the same.
 ## 5. Hidden framework cost: the stack below has unpriced O(P) costs
 
 `device_put` onto a multi-process sharding all-gathers to assert equality
-([the page](device_put_hidden_allgather.md)); glibc arena retention grows RSS
-with FLOPs executed; an AOT cache compiled for another machine. **Below-the-API
-costs are found only by byte-exact reconciliation of observed against modelled
-resources.** "Overhead" is not a resolution: the delta has a closed form and a
-line number.
+([the page](device_put_hidden_allgather.md)); `tools/lint/test_no_raw_device_put.py`
+enforces that no raw `jax.device_put` lands outside the sanctioned wrappers
+(`common.collectives` / `lxkit`), and `tools/lint/test_runtime_cli_imports.py`
+enforces runtime-first CLI imports. Glibc arena retention grows RSS with FLOPs
+executed (reclaimed via `malloc_trim(0)` with RSS/free-heap hysteresis after
+real cold compiles on both CPU and GPU); an AOT cache compiled for another
+machine. **Below-the-API costs are found only by byte-exact reconciliation of
+observed against modelled resources.** "Overhead" is not a resolution: the
+delta has a closed form and a line number.
 
 ### Compiled-object lifetime in services
 

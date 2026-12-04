@@ -290,8 +290,9 @@ returns the updated $V$, $W$ and a `StaticSlabPhotonHeadCompletion`
 | Hall artifact (optional) | `file_io.static_gauge_head.load_static_gauge_hall_artifact`; sole writer `write_static_gauge_hall_artifact`, run by `psp.get_dipole_mtxels --static-gauge-hall-only` | `sigma_H_cart (3,)` f64, schema 2 (velocity-operator stamps, checked against `gw.qsgw_head.head_hall_operator_stamps` by the loader and the response builder) | replicated |
 | literal-Γ vectors | `photon_layout.pack_photon_channel_vectors` | `(4, N_packed)` each | `g0_X` at `P(None,'x')`, `g0_Y` at `P(None,'y')` |
 
-Steps: fold $S$ through the body's $W[q=0]$ (`_fold_photon_q0_response`),
-canonicalize to the coordinate-symmetric form, and check Ward and
+Steps: fold $S$ through the body's $W[q=0]$ (`_fold_photon_q0_from_yw`,
+computing the $O(N_{\rm body})$ contraction directly from the sharded $Y, Z$
+factors rather than materializing a full dense fold), canonicalize to the coordinate-symmetric form, and check Ward and
 Hermiticity. Then solve the coupled 4×4 Dyson equation on each of the
 three rules (`static_slab_photon_head_moment_chunk`, one fixed padded
 shape, so one compile). Certify the ladder, transport each factor pair

@@ -124,6 +124,7 @@ else.
 | `qsgw_utils.py` | The QSGW Σ_xc build, the one-shot `solve_qp` seam (Σ_xc + V_H, no QP root) and matrix I/O helpers. |
 | `quadrature_log.py` | Records the quadrature rules a run used, for the production report. |
 | `response_bank.py` | Response-bank algebra for the tangential construction. |
+| `response_pencil.py` | Device-side Hankel shift pencils (`batched_chol_qr2` + Hermitian dilation `eigh_local`) for tangential rule construction. |
 | `restart_q_storage.py` | Stores the producer's q parents and the record that authenticates their unfold. |
 | `sc_iteration.py` | Runs one self-consistent iteration map. |
 | `sc_state_identity.py` | Map-0 QP identities from multiplet-projector overlaps. |
@@ -232,7 +233,6 @@ else.
 | `epsreader.py` | Reads BerkeleyGW `eps0mat.h5` / `epsmat.h5` (the `wcoul0_source = epshead` head). |
 | `h5_journal.py` | Records bounded HDF5 operation journals. |
 | `hdf5_owner.py` | Enforces one process owner for an HDF5 file. |
-| `host_tile_store.py` | Tile-major pinned host store for a grid of sharded tiles (not wired). |
 | `io_timing.py` | Optional per-rank SlabIO wall trace. |
 | `isdf_header.py` | Reads and validates ISDF HDF5 headers. |
 | `kin_ion.py` | Writes `kin_ion.h5`; its readers are in `restart_bundle`. |
@@ -242,8 +242,7 @@ else.
 | `paths.py` | Resolves configured input and output paths. |
 | `qe_save_reader.py` | Reads bounded Quantum ESPRESSO save-directory metadata. |
 | `qp_wfn.py` | Reads and writes quasiparticle wavefunction data. |
-| `read_bgw_vcoul.py` | Compatibility shim over the `vcoul` service's parser of BerkeleyGW's `vcoul` file. |
-| `restart_bundle.py` | Reads the GW restart bundle. |
+| `restart_bundle.py` | Reads the GW restart bundle (`file_io` re-exports `read_bgw_vcoul` from `vcoul`). |
 | `tangential_store.py` | Tangential model and construction-scratch I/O. |
 | `sigma_checkpoint.py` | The sweep-checkpoint schema, written by a one-shot tangential sweep: on shell `tmp/sigma_checkpoint_oneshot_on_shell.h5` (pair and slots), under `sigma_omega_grid_debug = true` `tmp/sigma_checkpoint_oneshot.h5` (cubes); and the SC loop's `sc_seed/sc_checkpoint.h5`. |
 | `sigma_output.py` | Writes self-energy and quasiparticle outputs. |
@@ -423,10 +422,10 @@ The design, every native target and the build: [the FFI layer](architecture/ffi_
 | `gate.py` | `Gate`: one environment-gated, rank-local native capability; announce or refuse. |
 | `fft.py` | Batched flat-k 3-D FFT and the k-convolution router. |
 | `gemm.py` | Vendor-BLAS batched GEMM. |
-| `contour.py` | The contour accumulator, $A[o,q,m,n] \mathrel{+}= p[o]\,c[q,m,n]$. |
+| `lg_project.py` | Fused shard-local little-group Reynolds projector (`lorrax_lg_project`: CUDA NVRTC, ROCm hipRTC, CPU OpenMP) with exact XLA reference. |
 | `io.py` | Parallel-HDF5 (MPI-IO) transport, behind SlabIO. |
-| `common/` | Locating, loading and registering the shared libraries (`ffi_loader`); dtype helpers; a byte-exact broadcast through the JAX distributed store. |
-| `cpp/` | The C++ sources by target (`cufft`, `fftw`, `cublas`, `cblas`, `cusolvermp`, `scalapack`, `elpa`, `mesh`, `phdf5`, `active_subspace`), the build scripts, the build gates, and `stage/seal_bundle.py`, which seals a two-library bundle. |
+| `common/` | Locating, loading and registering the shared libraries (`ffi_loader`, `families`); dtype helpers; a byte-exact broadcast through the JAX distributed store. |
+| `cpp/` | The C++ sources by target (`cufft`, `kdft`, `hipfft`, `fftw`, `cublas`, `cblas`, `active_gemm`, `cusolvermp`, `rocsolver`, `scalapack`, `elpa`, `mesh`, `phdf5`, `lg_project`, `active_subspace`), the build scripts, the build gates, and `stage/seal_bundle.py`, which seals a two-library bundle. |
 | `phdf5/` | `ARCHITECTURE.md` of the parallel-HDF5 backend. |
 
 ## `services/`

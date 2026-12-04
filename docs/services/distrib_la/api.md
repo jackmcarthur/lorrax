@@ -311,9 +311,11 @@ then equals the explicit one) and otherwise none: the plan is native, runs
 route (c), and refuses by name at the first stack that needs the whole mesh
 (`GATE eigh_capacity_route`, `Plan.require_capacity`), announced once on rank 0.
 
-- **Route (c)** when the program that runs the stack, compiled at the abstract
-  face stack (`_stack_bytes`; about 8 n² per whole matrix a rank holds, plus the
-  checked chain's temporaries), fits the room. An eager call's
+- **Route (c)** when the unified analytic byte model
+  (`analytic_op_bytes` / `decide_route`, identical across CUDA, ROCm and CPU:
+  `8·n²·item` per local matrix for `eigh`, `5·n²·item` for `solve_lu`,
+  `4·n²·item` for `cholesky`, with `SINGLE_MATRIX_DISTRIBUTE_BYTES = 3.0 GiB`
+  for `B == 1`) admits the local batch in the room. An eager call's
   program, and a traced one inside `checked_program`'s first program, holds
   its first attempt, and the retries run as a second program only when that
   check fails (`checked_program`'s retry runs on the whole mesh); any other
@@ -323,9 +325,10 @@ route (c), and refuses by name at the first stack that needs the whole mesh
   the face outputs in place.
 - **The whole-mesh provider** otherwise, including room 0 (an `auto` plan
   with no provider refuses here; its checked retry stays on route (c)).
-- **Every rank decides alike.** The candidates and their prices follow from
-  the shape and the room only: nothing is compiled to be measured and no size
-  is exchanged between ranks.
+- **Every rank decides alike.** The candidates and their prices follow purely
+  from `(op, B, n, dtype, P, room)` in closed form (`analytic_op_bytes` and
+  `decide_route`): nothing is compiled to be measured and no size is exchanged
+  between ranks.
 - **One plan per room.** A plan carries one room; a caller that keys
   programs on the plan (the scalar face constructor floors its rooms to whole
   GiB) compiles again when its room changes. A caller that keys them on the
@@ -333,17 +336,21 @@ route (c), and refuses by name at the first stack that needs the whole mesh
 - **Decision-keyed programs.** `Plan.decision(A, *args)` returns, host-side
   on arrays or `jax.ShapeDtypeStruct`s, the `(backend, route, rounds)` that
   `batched` traces for that call signature: the route (`route_for`) and, on
-  `one_device`'s stacked entry, its round count (the
-  [measured size route's](backends.md#measured-route), else the round rule
-  against the bound). `batched` runs from the same private `Plan._decide`, so
-  the two cannot disagree. The room enters a program only through this tuple:
-  a caller that caches programs per (signature, decision) compiles once per
-  decision, not per room (`gw.response_bank`'s Dyson programs do). An eigh plan
-  with a room decides per stack (`stack_route`) and refuses `decision`.
-- **Reporting.** Each decision is printed once per (op, B, n, dtype, room,
-  phase: first attempt or whole chain) by `new_stack_routes()`, which a driver prints through its
-  reporter, and listed by `describe()`. `known_route` is the pure query for
-  pricing: the decided route, or the provider when none was made.
+  `one_device`'s stacked entry, its round count (`decide_route`). `batched`
+  runs from the same private `Plan._decide`, so the two cannot disagree. The
+  room enters a program only through this tuple: a caller that caches programs
+  per (signature, decision) compiles once per decision, not per room
+  (`gw.response_bank`'s Dyson programs do). An eigh plan with a room decides
+  per stack (`stack_route`) and refuses `decision`.
+- **Unified reporting ledger.** Every routing decision (size-routed backend
+  resolution, stack placement, compound local-batch admission, and one-device
+  round counts) is captured in `Plan.routing_decisions()` (resettable via
+  `Plan.reset_routing_decisions()`; also exported at top level as
+  `routing_decisions`, `record_routing_decision`, `reset_routing_decisions`,
+  and `RoutingDecision`). `new_stack_routes()` remains available for per-stage
+  log lines, and `gw.production_report` formats the unified ledger as the QC
+  `ROUTING SUMMARY` table. `known_route` is the pure query for pricing: the
+  decided route, or the provider when none was made.
 - There are no sub-meshes or rank groups: whole mesh or whole matrices per
   rank. `_route=` on `batched` is the test-only override.
 - **A caller may decide the route itself, from the shapes.**
@@ -779,7 +786,10 @@ such as a missing conjugate or an unsymmetrized product, and never round-off.
 
 | name | purpose |
 |---|---|
-| `BACKEND_CHOICES`, `EIGH_BACKENDS`, `CHOLESKY_BACKENDS`, `LU_BACKENDS`, `OPS`, `NATIVE`, `MATMUL_BACKEND_CHOICES`, `BATCHED_ROUTES`, `BATCHED_ROUTE_CHOICES`, `BATCHED_ROUTE_DEFAULT` | the vocabularies, importable with no native library so a deck parser needs no FFI |
+| `BACKEND_CHOICES`, `EIGH_BACKENDS`, `CHOLESKY_BACKENDS`, `LU_BACKENDS`, `OPS`, `NATIVE`, `NATIVE2D`, `ONE_DEVICE`, `MATMUL_BACKEND_CHOICES`, `BATCHED_ROUTES`, `BATCHED_ROUTE_CHOICES`, `BATCHED_ROUTE_DEFAULT` | the vocabularies, importable with no native library so a deck parser needs no FFI |
+| `analytic_op_bytes`, `analytic_single_matrix_bytes`, `decide_route`, `RouteDecision`, `ANALYTIC_TILE_BYTES`, `SINGLE_MATRIX_DISTRIBUTE_BYTES`, `BATCH_EIGH_TILES`, `ONE_DEVICE_LU_TILES`, `CHOLESKY_LOCAL_TILES`, `one_device_max_n`, `one_device_round_n`, `size_route_note` | the unified analytic byte model and local-vs-distributed routing decision rule (shared across CUDA, ROCm and CPU; zero hardcoded matrix-size thresholds) |
+| `RoutingDecision`, `record_routing_decision`, `routing_decisions`, `reset_routing_decisions` (also `Plan.routing_decisions()` / `Plan.reset_routing_decisions()`) | the unified routing ledger consumed by `gw.production_report`'s QC `ROUTING SUMMARY` table |
+| `chol_qr2`, `batched_chol_qr2`, `batched_gram_right_svd`, `batched_hermitian_subspace_eigh`, `distributed_chol_qr2` | shared two-pass Cholesky-QR2 orthonormalization (with automatic rank-deficient fallback to Householder QR, $\lVert Q^\dagger Q - I\rVert \le 10^{-13}$) and low-rank Gram SVD / Hermitian subspace eigensolvers used across `active_subspace`, `gw.response_pencil`, `gw.tangential_directions`, `bandstructure.fh_interp` and `solvers.pseudobands{,_v2}` |
 | `resolve_backend(op, requested, mesh, *, n=None, compute_evecs=True)` | the raising probe |
 | `list_backends(op, mesh)` | the never-raising report, for startup banners |
 | `resolve_matmul_backend(requested, mesh, *, batched_route)` | the GEMM route a request names (`panel_matmul` or `off`) |
