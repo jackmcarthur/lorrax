@@ -278,7 +278,7 @@ class WfnLoader:
         backend: Literal["auto", "eager", "phdf5"] = "auto",
         qe_schema: str | Path | None = None,
     ) -> None:
-        from file_io.commit_state import open_h5_settled
+        from file_io.commit_state import assert_committed, open_h5_settled
         self._path = str(path)
         self._filename = self._path  # legacy WFNReader compat
         self._mesh = mesh
@@ -320,6 +320,11 @@ class WfnLoader:
 
         self.sync_read_staging()
         self._file = open_h5_settled(self._path, "r")
+        try:
+            assert_committed(self._file, path=self._path)
+        except BaseException:
+            self._file.close()
+            raise
 
         # The collective read handle (lazy on first load).  Held here so
         # the file is kept open for the loader's lifetime.
@@ -1731,8 +1736,10 @@ class WfnLoader:
         H5Fopen (measured on the step-0 legs: both handles printed equal).
         """
         if self._slab_io is None:
+            from file_io._slab_io_ffi import prechecked_ro_open
             from file_io.slab_io import SlabIO
-            self._slab_io = SlabIO(self._path, mode="r", mesh=self._mesh)
+            with prechecked_ro_open(self._path):
+                self._slab_io = SlabIO(self._path, mode="r", mesh=self._mesh)
         return self._slab_io
 
     def _phdf5_build(

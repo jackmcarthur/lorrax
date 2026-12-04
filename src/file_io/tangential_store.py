@@ -953,8 +953,9 @@ def _model_digest(path, header, mesh, *, capacity, device_counts=None):
             for row, count in zip(host_poles, active_counts):
                 if np.any(np.diff(row[:count]) < 0):
                     _refuse("active poles are unsorted across column panels")
-            hashers = [{} for _ in range(batch)]
+            shard_hashers: dict[int, list[list]] = {}
             local_bad = False
+            n_q_new = max(0, batch - q_new)
             for c0, c_new in _covering_windows(kmax, width):
                 c1 = c0+width
                 with timing.section('factor_read_and_validation'):
@@ -968,27 +969,55 @@ def _model_digest(path, header, mesh, *, capacity, device_counts=None):
                     if not _poles_valid_host(host_poles[:, c0:c1], counts):
                         _refuse_invalid([False])
                 with timing.section('host_digest_hashing'):
-                    active_c = np.arange(width)[None, :] < counts[:, None]
+                    inactive_qs = np.flatnonzero(counts < width)
                     for shard in b.addressable_shards:
                         if shard.replica_id != 0:
                             continue
                         start = shard.index[1].start or 0
                         local = np.asarray(shard.data)
-                        if not (np.all(np.isfinite(local))
-                                and np.all(np.where(active_c[:, None, None, :], True, local == 0))):
+                        if not np.all(np.isfinite(local)):
                             local_bad = True
-                        for q in range(q_new, batch):
-                            for i in range(min(local.shape[1], nmu-start)):
-                                for component in range(components):
-                                    row = (start+i)*components+component
-                                    hasher = hashers[q].setdefault(row, hashlib.sha256())
-                                    hasher.update(np.asarray(local[q,i,component,c_new:], dtype="<c16").tobytes())
+                        elif inactive_qs.size:
+                            for iq in inactive_qs:
+                                if np.any(local[iq, :, :, int(counts[iq]):] != 0):
+                                    local_bad = True
+                                    break
+                        rows_n = max(0, min(local.shape[1], nmu - start))
+                        if n_q_new > 0 and rows_n > 0:
+                            n_rows = rows_n * components
+                            row_bytes = (width - c_new) * 16
+                            chunk = np.ascontiguousarray(
+                                local[q_new:batch, :rows_n, :, c_new:], dtype="<c16")
+                            mv = memoryview(chunk.view(np.uint8).ravel())
+                            q_lists = shard_hashers.get(start)
+                            if q_lists is None:
+                                sha256 = hashlib.sha256
+                                shard_hashers[start] = [
+                                    [sha256(mv[off:off + row_bytes])
+                                     for off in range(
+                                         dq * n_rows * row_bytes,
+                                         (dq + 1) * n_rows * row_bytes,
+                                         row_bytes)]
+                                    if row_bytes else [sha256() for _ in range(n_rows)]
+                                    for dq in range(n_q_new)
+                                ]
+                            elif row_bytes:
+                                for dq in range(n_q_new):
+                                    h_row = q_lists[dq]
+                                    base = dq * n_rows * row_bytes
+                                    for r, hasher in enumerate(h_row):
+                                        off = base + r * row_bytes
+                                        hasher.update(mv[off:off + row_bytes])
                     shard = local = None
                     del b
             row_hash = np.zeros((batch, nmu*components + 1, 32), np.uint32)
-            for q in range(batch):
-                for row, hasher in hashers[q].items():
-                    row_hash[q,row] = np.frombuffer(hasher.digest(), np.uint8)
+            for start, q_lists in shard_hashers.items():
+                row_lo = start * components
+                for dq, h_row in enumerate(q_lists):
+                    if h_row:
+                        buf = b"".join(h.digest() for h in h_row)
+                        row_hash[q_new + dq, row_lo:row_lo + len(h_row)] = (
+                            np.frombuffer(buf, np.uint8).reshape(len(h_row), 32))
             if local_bad:
                 row_hash[0, -1, 0] = np.uint32(1)
             # Reduced once for every batch after the loop (one exchange, not one per batch).

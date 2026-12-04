@@ -25,7 +25,7 @@ import jax
 import numpy as np
 from jax.sharding import Mesh
 
-from common.collectives import barrier
+from common.collectives import barrier, rank0_transaction
 from common.parallel_transport import (
     fingerprint_from_binding,
     wfn_fingerprint,
@@ -232,25 +232,51 @@ def write_static_gauge_hall_artifact(
             "StaticGaugeHall sigma_H must be three finite real numbers")
     final_path, partial_path = _immutable_partial_paths(
         path, artifact_name="StaticGaugeHall")
-    with SlabIO(str(partial_path), mode="w", mesh=mesh_xy) as io:
-        io.write_attr(
-            "schema_version", np.int32(STATIC_GAUGE_HALL_SCHEMA_VERSION))
-        io.write_attr("complete", np.int32(1))
-        io.write_attr(
-            "wfn_fingerprint_i32",
-            _text_i32(wfn_sha256, encoding="ascii"))
-        io.write_attr(
-            "hamiltonian_config_operator_fingerprint_i32",
-            _text_i32(operator_sha256, encoding="ascii"))
-        io.write_attr("band_stop", np.int32(stop))
-        io.write_attr("nk_tot", np.int32(nk_tot))
-        io.write_attr("sigma_H_cart", sigma_H)
-        io.write_attr("prov_skip_vnl",
-                      np.int32(bool(operator_stamps["prov_skip_vnl"])))
-        io.write_attr("prov_vnl_mode",
-                      _text_i32(operator_stamps["prov_vnl_mode"], encoding="ascii"))
-        io.write_attr("prov_kinetic_balance_lift",
-                      _text_i32(operator_stamps["prov_kinetic_balance_lift"]))
+    # Every rank must finish the create-once preflight before rank 0 creates
+    # partial_path; otherwise a slower rank sees rank 0's partial as stale.
+    barrier("static_gauge_hall_preflight")
+    payload = (
+        ("schema_version", np.int32(STATIC_GAUGE_HALL_SCHEMA_VERSION)),
+        ("complete", np.int32(1)),
+        ("wfn_fingerprint_i32", _text_i32(wfn_sha256, encoding="ascii")),
+        ("hamiltonian_config_operator_fingerprint_i32",
+         _text_i32(operator_sha256, encoding="ascii")),
+        ("band_stop", np.int32(stop)),
+        ("nk_tot", np.int32(nk_tot)),
+        ("sigma_H_cart", sigma_H),
+        ("prov_skip_vnl", np.int32(bool(operator_stamps["prov_skip_vnl"]))),
+        ("prov_vnl_mode",
+         _text_i32(operator_stamps["prov_vnl_mode"], encoding="ascii")),
+        ("prov_kinetic_balance_lift",
+         _text_i32(operator_stamps["prov_kinetic_balance_lift"])),
+    )
+
+    def _write_partial() -> None:
+        import h5py
+        from file_io.commit_state import prestripe_new_file, set_commit_state
+        from file_io.hdf5_owner import STACK_H5PY, open_scope
+
+        # ~4 KB metadata artifact: size-aware prestriping requests 1 Lustre OST
+        # instead of opening a collective SlabIO writer spanning clamp(P,4,128) OSTs.
+        try:
+            prestripe_new_file(
+                partial_path, expected_bytes=4096, nranks=int(mesh_xy.size))
+            with open_scope(str(partial_path), STACK_H5PY, "w",
+                            where="StaticGaugeHall.write"), \
+                    h5py.File(str(partial_path), "w") as h5:
+                for name, value in payload:
+                    h5.create_dataset(name, data=np.asarray(value))
+                h5.flush()
+                set_commit_state(h5, True)
+        except BaseException:
+            try:
+                os.unlink(partial_path)
+            except FileNotFoundError:
+                pass
+            raise
+
+    rank0_transaction(
+        str(partial_path), stage="StaticGaugeHall.write", write=_write_partial)
 
     _publish_completed_partial(
         partial_path, final_path, artifact_name="StaticGaugeHall",
