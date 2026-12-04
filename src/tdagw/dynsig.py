@@ -1279,13 +1279,16 @@ def _spm_recipe(scr: dict, f_kn) -> dict:
     from gw.tangential_recipe import bind_tangential_census, resolve_tangential_recipe
     inp, rin = scr["inputs"], scr["recipe_inputs"]
     meta = _copy.copy(inp["meta"])
-    bind_tangential_census(inp["wfns"], meta, occupation_state=_occupation_duck(f_kn, scr["mu_ry"]),
+    occupation_state = _occupation_duck(f_kn, scr["mu_ry"])
+    bind_tangential_census(inp["wfns"], meta, occupation_state=occupation_state,
                             trs_allowed=rin["trs_allowed"], state_capacity=rin["state_capacity"],
                             kweights=rin["kweights"])
     recipe = resolve_tangential_recipe(scr["config"], inp["wfns"], meta,
                                         mesh_xy=inp["kwargs"]["mesh_xy"],
                                         print_fn=lambda *a, **k: None,
-                                        support_reads_ev=rin["support_reads_ev"])
+                                        support_reads_ev=rin["support_reads_ev"],
+                                        required_reads_ev=rin.get("required_reads_ev"),
+                                        occupation_state=occupation_state)
     scr["meta"].tangential_census = meta.tangential_census
     scr["meta"].tangential_capacity = meta.tangential_capacity
     return recipe

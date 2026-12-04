@@ -135,6 +135,14 @@ def union_envelope(first, second):
     return (min(first[0], second[0]), max(first[1], second[1]))
 
 
+def required_transfer_reads_ev(sigma, energy_relative_ev, requested_kn):
+    """Physical W coverage for the explicit Sigma range and protected states with the native pad."""
+    from .gw_config import sigma_requested_edges_ev
+    return np.asarray(union_envelope(
+        sigma_requested_edges_ev(sigma),
+        support_envelope_ev(energy_relative_ev, requested_kn, SUPPORT_PAD_EV)))
+
+
 def assert_support_in_envelope(grid_ev, deck_grid_ev, envelope_ev, step_ev, *,
                                context):
     """Refuse a sampled support that leaves ``D ∪ envelope`` (module docstring).

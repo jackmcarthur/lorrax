@@ -54,7 +54,7 @@ def run(fn, *, count, room, resident, workspace, compiled, selection=None):
     module.face_eigh_room=lambda row,*a,**kw:row['available_device_bytes_per_rank']-row['aggregate_bytes_per_rank']
     def quote(width,room):
         calls.append(width)
-        return compiled(width)
+        return compiled(width), 0
     with patch.dict(sys.modules,{'gw.tangential_capacity':module}):
         result=fn(None,None,mesh=None,ledger=Ledger(),upstream=(),side=1,nq=count,
                   compiled=quote,selection=selection)

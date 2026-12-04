@@ -340,6 +340,13 @@ $$
 
 $E$ runs over the reads, each requested state's energy plus multiples of `sigma_omega_step_ev` within ±5 eV, and $\Omega_R=\max|E-E_F|$ is their reach. The requested states are set by `sigma_out_of_grid` (under `cover`, every active band above `sc_frozen_core_bands`), `sigma_omega_min_ev` and `sigma_omega_max_ev`. Under `qp_solver = self_consistent` a requested state must also be a quasiparticle, $Z\in(0,1]$; that class is taken at map 1 and held, so a state whose $Z$ crosses the bound between maps never moves the line. With $\epsilon=10^{-3}$ and $h=2.6$ eV the spacing $\pi h/\ln(4/\epsilon)$ is 0.98 eV. The sites run from $\max(h,\text{first spacing})$ to the largest crossing, and crossings at or below $h$ count as none. The clamp keeps at least 18 supports in the pencil, line and imaginary together, and at most 40 bank samples, held supports included, and where the two conflict the floor wins.
 
+With `sigma_w_accuracy = compact`, the initial row also accounts for the occupations in the physical Σ sum. A partially occupied intermediate level can resonate on either branch. If the established row ends before any transfer in the requested Σ interval, its endpoint is extended to cover that transfer. The header records the furthest reachable transfer and the actual endpoint. Compact then retains a subset of the row, including both endpoints, with the imaginary supports and the moment constraints described below. The list of retained sites and the cap on the number of poles are described in the [compact model prescription](https://github.com/jackmcarthur/lorrax/blob/main/docs/theory/tangential-w-model.md#compact-frequency-sampling).
+
+**Choosing an accuracy**
+
+- With 0.25 eV broadening, `sigma_w_accuracy = compact` gave mean on-shell quasiparticle errors of 2.36, 3.29 and 1.45 meV in 16-band Si, MgO and diamond against contour deformation. The respective largest errors were 21.5, 72.7 and 40.7 meV. Screening used 100, 200 and 60 bands.
+- For a 1 meV target, a wide metal window, or a small broadening, converge the requested QP bands against contour deformation. At 0.05 eV in Si, `compact_narrow` reduced the 16-band mean from 16.09 to 14.19 meV. The 174 states within 2 eV of the Fermi energy averaged 0.33 meV.
+
 ### <span class="n">7.2</span> Imaginary supports {: #sup-imag }
 
 `gw.tangential_recipe.imaginary_sample_count`
@@ -528,7 +535,7 @@ The synthesis of (6.1) with the weight $-1/\Omega_j$ in place of the time factor
 
 ### <span class="n">8.4</span> Recipe constants {: #keys-recipe }
 
-No input key reaches the constants below. `sigma_w_accuracy` picks a column of the hashed recipe table `shared_real_pole_v1_r3b` (`RECIPE_VERSION = shared_real_pole_v1_r5`). The table hash enters the model identity, so a store built under another recipe is rebuilt on restart, not reused.
+No input key reaches the constants below. `sigma_w_accuracy` picks a column of the hashed recipe table `shared_real_pole_v1_r3b` (`RECIPE_VERSION = shared_real_pole_v1_r5`). The R5 identity applies to the `production` and `relaxed` columns. The compact tier authenticates its own reduction rule, delivered frequencies and line heights in the model identity.
 
 | Constant | `production` | `relaxed` | Role |
 |---|---|---|---|

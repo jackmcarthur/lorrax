@@ -341,13 +341,13 @@ its action from $O_a$.
 ### 5.2 The Hermite pencil
 
 Write the model as $F(s)=B^\dagger(sI-S)^{-1}B$ with $B=b^\dagger$, and take
-rational Krylov states $X_a=(s_aI-S)^{-1}B^\dagger Q_a$. The resolvent identity
+rational Krylov states $X_a=(s_aI-S)^{-1}BQ_a$. The resolvent identity
 gives every pencil entry from sample actions alone (Appendix A):
 
 $$
-G_{ab}=X_a^\dagger X_b=\frac{Q_a^\dagger O_b-O_a^\dagger Q_b}{s_b-\bar s_a},
+G_{ab}=X_a^\dagger X_b=\frac{O_a^\dagger Q_b-Q_a^\dagger O_b}{s_b-\bar s_a},
 \qquad
-H_{ab}=X_a^\dagger SX_b=s_b\,G_{ab}-Q_a^\dagger O_b,
+H_{ab}=X_a^\dagger SX_b=s_b\,G_{ab}-O_a^\dagger Q_b,
 \tag{W 18}
 $$
 
@@ -632,17 +632,23 @@ The retained rank is the smaller of
 
 1. the **natural rank**: equilibrated-Gram directions with
    $\gamma>10^{-8}\gamma_{\max}$ at the recipe's direction widths; and
-2. the **pole budget** $\lceil1.8\,N_\mu\rceil$, largest first, per parent.
-   The cut never splits a degenerate multiplet: a member tied to its
-   neighbour below the cut leaves with it, so $K$ can sit a few below the
-   budget at a high-symmetry parent (`gw.tangential_reduction`).
+2. the **pole budget**, largest first, per parent. For production this is $N_\mu$.
+   Compact uses $\lceil3N_\mu/4\rceil$ for short reciprocal lines and up to
+   $15N_\mu/16$, rounded up to an even size and capped at $N_\mu$, for capped
+   lines or ordered spectra. The relaxed tier has no explicit pole budget.
+
+A multiplet crossing the cut is dropped when higher complete multiplets can
+still be kept. If the entire leading budget is tied to the next state, the
+index cut stays. A rank smaller than that multiplet cannot select an
+invariant part of it. The retained projector can depend on the eigensolver
+basis in this exceptional case.
 
 Where the port-space spectrum is rich the budget binds; where it cuts first
 the natural rank does. $K/N_\mu$ alone does not say which.
 
 ### 8.3 The heuristic, and why the cap is where it is
 
-On the decks measured, the pole count that brings the self-energy at each
+In the earlier rank-convergence sweep, the pole count that brings the self-energy at each
 state's own energy to about 1 meV lies in $K\approx(1.4\text{–}2)\,N_\mu$.
 The ISDF basis is an $N_\mu$-dimensional compression of the pair densities; a
 fixed relative sup-norm accuracy on an $N_\mu$-dimensional matrix Stieltjes
@@ -757,3 +763,53 @@ $O_\perp=O-Q(Q^\dagger O)$.
 - C. Beattie and S. Gugercin, "Model reduction by rational interpolation", in
   *Model Reduction and Approximation* (SIAM, 2017), Theorem 3.1 and
   Algorithm 4.1 (tangential interpolation conditions).
+
+### Compact frequency sampling
+
+For an on-shell calculation, `sigma_w_accuracy = compact` extends the upper endpoint of the production frequency line when the accessible particle or hole transfers exceed it. It keeps the endpoints of this line, the imaginary-axis prescription, the per-frequency spatial limits and the high-frequency moments. Fewer full screening matrices and a smaller final Ritz problem reduce the construction cost.
+
+The two endpoints are included first. Each subsequent site is the original trial frequency where the scalar resolvent is least well represented by the retained values and slopes. Write \(z_j=x_j+ih\) for a retained frequency and let
+
+\[
+b(z)=\prod_j\left(\frac{z-z_j}{z-\bar z_j}\right)^2 .
+\]
+
+For real excitation energy \(t\), the function \([1-b(z)/b(t)]/(z-t)\) has only simple and double poles at the retained \(z_j\) as a function of \(t\). The apparent pole at \(t=z\) cancels. Consequently it is a linear combination of the sampled resolvents and their derivatives. Its pointwise error divided by \(|1/(z-t)|\) is exactly \(|b(z)|\). Place the next site at the largest value of this product over the original trial line. Let $n$ denote the trial line count after covering the requested transfers and $n_0$ the ordinary line count before that extension. The nominal retained count is $\min(\lceil f n\rceil,\lceil 7n_0/8\rceil)$, with $f=3/4$ for a short line and $7/8$ for a line at its cap. Continue adding sites if the maximum product on the unused trial sites exceeds $10^{-3}$. At the cap the fitted and held line sites use heights $h(x)=\sqrt{h_0^2+(x/48)^2}$. Increasing the height shortens the real-time integrations at large transfer energies. A user-supplied list and height are honored exactly. The narrow reciprocal pole budget is $\lceil 3N_\mu/4\rceil$. Wide or time-reversal-broken spectra use $15N_\mu/16$, rounded up to an even integer and capped at $N_\mu$. These fractions set computational budgets. Held samples provide independent measurements of the resulting screening error.
+
+The flat-line product is also a conservative upper bound on the curved line. Write $x=h_0\sinh u/\alpha$ and $h=h_0\cosh u$, with $\alpha=1/48$. For two sites, $\Delta h/\Delta x=\alpha\tanh[(u_i+u_j)/2]$, and $h_i h_j/h_0^2\ge 1+(\Delta h/\Delta x)^2$. Substitution in $|(z_i-z_j)/(z_i-\bar z_j)|^2$ bounds each curved factor by the flat one.
+
+This argument controls the frequency dependence of a single resolvent on the sampling line. Projection onto a finite set of spatial directions, the pole budget, and evaluating a self-energy closer to the real axis introduce additional errors. In particular, a broad energy window in a metal and a small self-energy broadening both require separate convergence evidence.
+
+For reciprocal charge screening at small self-energy broadening, `sigma_w_accuracy = compact_narrow` retains three quarters of the native line sites including both endpoints, both ends of the imaginary ladder, and the usual first and third moments. It uses the compact phase-based spatial selection and limits the positive poles to $\lceil 3N_\mu/4\rceil$ during the Ritz construction.
+
+For a read at height $\eta$ midway between samples spaced by $d$, the scalar Hermite error factor from either sample is $[(d/2)^2+(h-\eta)^2]/[(d/2)^2+(h+\eta)^2]$. It is minimized at $h_*(d)=\sqrt{\eta^2+(d/2)^2}$. Use the root-mean-square spacing of the native line for the Hermite subset selection. On the retained row, use the geometric mean of its midpoint estimate and the native height. This choice moderates the extra Green-function work required closer to the real axis. Beyond the largest resonant transfer $L$, the line height rises to $\sqrt{h^2+(x-L)^2}$. A literal height supplied by the user applies at every line site.
+
+The midpoint argument applies to each scalar resolvent. In a 100-band Si calculation at $\eta=0.05$ eV using this rule, the mean error of the 16-band quasiparticle Hamiltonian eigenvalues was 14.2 meV and the largest error was 266 meV. The means within 2 eV of the Fermi level and at least 10 eV below it were 0.33 and 33.9 meV, respectively.
+
+For reciprocal screening, write the sampled states as \(X\), the squared excitation Hamiltonian as \(S\), and the outgoing charge as \(O=CX\). The Hermite pencil gives \(G=X^\dagger X\) and \(H=X^\dagger S X\). Two excitations can have cancelling instantaneous densities, although they respond differently at a later time. Each measured complex support \(a=z^2\), including its conjugate, supplies a phase that separates nearby excitation energies. Let \(P_a\) project onto the incident spatial directions retained at that site. Measure
+\[
+Z_a=(1-P_a)CX+P_a C U_a X,\qquad U_a=(S-a)(S-\bar a)^{-1}.
+\]
+The phase has unit modulus on every real eigenvalue of \(S\). For two excitations of squared energies \(t,u\) with cancelling charge contributions \(b,-b\), the norm after this read is
+\[
+ \|Z_a\|=2|\operatorname{Im}a|\,\|P_a b\|\,
+ \left|\frac{1}{a-t}-\frac{1}{a-u}\right|.
+\]
+Their weight follows exactly the difference between the two scalar resolvents at the measured resolution. A single excitation retains its charge norm. For a superposition \(x\) with \(Cx=0\), write \(\widehat X_a=(a-S)^{-1}C^\dagger\widehat Q_a\), with \(\widehat Q_a\) an orthonormal basis of the incident directions. Its observed norm is \(2|\operatorname{Im}a|\,\|\widehat X_a^\dagger x\|\). Thus the measured phases can detect density cancellations between excitations even when the instantaneous charge vanishes.
+
+For a measured singular multiplet \(I\) at one frequency, set
+\[
+s_I^2=|I|/\operatorname{tr}G_I,\qquad
+p_I=\frac{\sum_a\|(Z_a)_I\|_F^2}{N_{\rm sites}\,\operatorname{tr}G_I},\qquad Y_I=s_I X_I .
+\]
+Each nonempty complex support enters once, independent of its number of columns. With no such support, use \(Z=CX\). The leading \(K\) eigenvectors of \(\sum_I p_I Y_IY_I^\dagger\) minimize \(\sum_I p_I\|(1-P)Y_I\|_F^2\) over rank-\(K\) orthogonal projections \(P\). The Hermite Gram supplies them after scaling each group of columns by \(s_I\sqrt{p_I}\) and normalizing its total trace. If every observed strength vanishes, the fit uses the unit-state scales \(s_I\).
+
+The phase requires two row reductions of the existing pencil. For tangent row \(i\) at site \(a\), \(Q_i^\dagger CX_j=\bar a G_{ij}-H_{ij}\), while \(Q_i^\dagger C U_aX_j=aG_{ij}-H_{ij}\). The change in the squared output at this row is
+\[
+\frac{4\operatorname{Im}(a)\,\operatorname{Im}(G_{ij}\overline{H_{ij}})}{\|Q_i\|^2}.
+\]
+The positive line uses unit right singular vectors. The reflected line uses \(WQ_i\) as its incident port and retains its measured norm. For a finite multiplet at its own complex support, Cauchy–Schwarz on \(\operatorname{tr}(Q_I^\dagger CU_aX_I)= (a-\operatorname{tr}H_I/\operatorname{tr}G_I)\operatorname{tr}G_I\) gives the lower bound \(s_I^2 p_I\ge |I|\operatorname{dist}(a,[0,\infty))^2/(N_{\rm sites}\|Q_I\|_F^2)\).
+
+Both traces are invariant under rotations within exactly degenerate measured subspaces. Independent identical copies repeat the covariance in direct sum. Repeating the sample and pole budgets therefore preserves each copy's fitted response when the cut retains complete multiplets. This objective measures a projection error on the sampled states. Quasiparticle errors depend additionally on the transfer energies and broadening.
+
+For an ordered charge response the sampled state has two components, $v$ and $w=Tv$, where $T$ is the signed excitation operator. Let $g_v=\sum_I\|v\|^2$, $g_w=\sum_I\|w\|^2$, and $\nu_I^2=g_w/g_v$. The common output strength is $p_I=(\|B^\dagger w_I\|_F^2+\nu_I^2\|B^\dagger v_I\|_F^2)/g_v$. The factor $\nu_I^2$ gives both terms the same dimensions. The ordered Ritz pencil then uses its native paired positive- and negative-frequency construction.

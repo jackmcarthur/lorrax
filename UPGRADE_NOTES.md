@@ -160,6 +160,15 @@ names.
 bands, four GPU ranks) the ten lowest Tamm–Dancoff excitons start at 3.0678 eV and the full-BSE
 ones at 3.0671 eV.
 
+## 2026-11-28 — Compact tangential screening
+
+For `compute_mode = tangential`, set `sigma_w_accuracy = compact` to reduce the number of
+frequency samples and positive poles. The compact model selects directions from the measured
+charge response before its final Ritz solve. `compact_narrow` uses the same reduction with
+a different frequency grid for reciprocal scalar screening at small broadening. The input
+reference gives their budgets, and the manual tabulates the measured quasiparticle accuracy.
+The default `production` and the `relaxed` tier retain their R5 sampling and restart identities.
+
 ## 2026-11-27 — BSE: superseded eigensolver routes retired; two modules renamed
 
 The BSE has two iterative eigensolvers left, both Davidsons: the Tamm–Dancoff one

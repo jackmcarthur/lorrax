@@ -338,6 +338,7 @@ class ConstructorCapacity:
         self.face_room = None
         # Face route: the reduction program's price per rank (the batch admission).
         self.program_bytes = None
+        self.resharded_eigh_scratch = 0
 
     def eigenplan(self, side):
         """One service plan per configured execution layout and actual side;
@@ -418,6 +419,8 @@ class ConstructorCapacity:
         # provider's workspace query: the room distrib_la reads to run a stack one whole
         # matrix per rank is what this admission leaves over.
         self._native_maxima["eigh"] = max(self.eigh_bytes(e) for e in sorted(extents)) if eigh else 0
+        if eigh and phase == "reduction":
+            self._native_maxima["eigh"] = max(self._native_maxima["eigh"], self.resharded_eigh_scratch)
         self._workspace = sum(self._native_maxima.values())
 
         return price, dict(self._native_maxima)

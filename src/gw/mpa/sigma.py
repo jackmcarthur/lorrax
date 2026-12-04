@@ -525,6 +525,10 @@ def _w_orientation(all_identity, reads_w, reads_wt, *, weights_on_load=True):
     return "plus" if reads_w else "transpose"
 
 
+def _scalar_pole_factors(factors):
+    return factors[:, :, 0, :]
+
+
 def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy, layout="face",
                              weights_fn=_tangential_weights, stage="sigma"):
     """Read the factors once and bind W(τ) on the irreducible q for the window executable.
@@ -659,8 +663,7 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
             # Both faces store the same physical b: one copy, whole parents
             # per rank (distrib_la.batch_layout), placed once per Σ call.
             from distrib_la import batch_layout
-            x = jax.jit(lambda a: a[:, :, 0, :],
-                        out_shardings=NamedSharding(mesh_xy, P(None, "x", "y")))(x)
+            x = jax.jit(_scalar_pole_factors, out_shardings=NamedSharding(mesh_xy, P(None, "x", "y")))(x)
             x, y, poles = batch_layout(x, mesh_xy), None, batch_layout(poles, mesh_xy)
         else:
             # The placed copies are made while the read faces are live.

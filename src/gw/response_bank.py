@@ -2116,7 +2116,8 @@ def _rule_round(trees, known, world):
         candidates = []
 
         def descend(i, node, odds, depth):
-            for half in trees[i].children(node):
+            tree = trees[i]
+            for half in getattr(tree, "speculative_children", tree.children)(node):
                 if trees[i].tried(half):
                     if half not in known[i]:
                         candidates.append((-odds, depth, len(candidates), i, half))
@@ -2421,8 +2422,9 @@ def response_quadrature(meta, sample_plan, receipt, support, *, group_size, prin
 
     Each node is ONE Green-pair evaluation that serves every member's forward
     and reverse orientation (see ``minimax.response_group_rules``).  The rule
-    is fitted on all samples at once, so its nodes and eqp do not depend on
-    ``group_size``; the evaluation streams the rule's nodes for at most
+    is fitted on the requested samples. A fresh compact, insulating bank can
+    coalesce a costly line when all sample rows fit. Held rules keep their
+    time nodes when memory changes. Evaluation streams at most
     ``group_size`` members per pass (``groups``).  A support with ``blocks``
     (the TD refit) takes :func:`_block_quadrature`.
 
@@ -2440,6 +2442,7 @@ def response_quadrature(meta, sample_plan, receipt, support, *, group_size, prin
                                  group_size=group_size, print_fn=print_fn)
     import minimax
     from .sigma_box_plan import snap_outward
+    from .tangential_recipe import SHARED_LINE_TIME_RULE
     z = bank_points(sample_plan)
     f, u, refs = support["f"], support["u"], support["refs"].copy()
     mu = support["mu"]
@@ -2451,6 +2454,16 @@ def response_quadrature(meta, sample_plan, receipt, support, *, group_size, prin
     session = getattr(meta, "tangential_response_rules", None)
     old = None if session is None else session.get("frequency")
     metallic = sample_plan["census"]["partial_at_mu"]
+    packet_rule = sample_plan.get("response_time_rule") if requests is None and not rule_options else None
+    requests = (response_groups(z, len(z)) if requests is None
+                else [[int(m) for m in members] for members in requests])
+    options = dict(rule_options or {})
+    # Packet slots only batch evaluation. Accuracy, requested members and construction gates
+    # determine which scalar rows were certified and belong to the held rule.
+    rule_request = (float(sample_plan["bank_rule_tolerance"]), tuple(map(tuple, requests)), options)
+    if packet_rule:
+        rule_request += (packet_rule,)
+    same_request = old is not None and old.get("rule_request") == rule_request
     failed = [] if old is None else [
         text for text, held in (
             (f"lo {old['lo']:.6g} -> {lo:.6g} Ry", old["lo"] <= lo),
@@ -2459,6 +2472,7 @@ def response_quadrature(meta, sample_plan, receipt, support, *, group_size, prin
              old["decay_rate"] <= decay_rate),
             (f"amplitude {old['amplitude']:.6g} -> {amplitude:.6g}", old["amplitude"] >= amplitude),
             (f"metallic {old['metallic']} -> {metallic}", old["metallic"] == metallic),
+            ("rule tolerance, member groups or options changed", same_request),
             (f"z moved (max {np.max(np.abs(old['z']-z))*RYD_TO_EV:.3g} eV)"
              if np.shape(old["z"]) == np.shape(z) else "z sample count changed",
              np.array_equal(old["z"], z)))
@@ -2473,16 +2487,11 @@ def response_quadrature(meta, sample_plan, receipt, support, *, group_size, prin
         pad = RESPONSE_HOLD_PAD_EV/RYD_TO_EV if session is not None else 0.
         plan = dict(lo=snap_outward(support["lo"]-pad, 1., -1),
                     hi=snap_outward(support["hi"]+pad, 1., +1), z=z, metallic=metallic,
-                    decay_rate=decay_rate, amplitude=amplitude)
+                    decay_rate=decay_rate, amplitude=amplitude, rule_request=rule_request)
         plan["reference"] = 0. if decay_rate else plan["lo"]
-        # One rule on every sample, whatever the evaluation group: the node set
-        # (and so eqp) never depends on the memory budget; the group only
-        # batches the evaluation below.
-        requests = (response_groups(z, len(z)) if requests is None
-                    else [[int(m) for m in r] for r in requests])
-        previous = [] if old is None else old["rule_groups"]
+        # A held rule certifies the same samples when evaluation batches shrink.
+        previous = old["rule_groups"] if same_request else []
         from .response_pencil import response_pencil_source
-        options = dict(rule_options or {})
         pencil = response_pencil_source()
         if options.get("capacity") not in (None, minimax.RESPONSE_RULE_CAPACITY):
             pencil = None                     # the device pencils serve the bank's rank only
@@ -2492,11 +2501,12 @@ def response_quadrature(meta, sample_plan, receipt, support, *, group_size, prin
         def tree(members):
             local = {m: i for i, m in enumerate(members)}
             warm = [dict(rule, members=[local[m] for m in rule["members"]])
-                    for rule in previous if set(rule["members"]) <= set(members)]
+                    for rule in previous if "causal_orders" not in rule and set(rule["members"]) <= set(members)]
             return minimax.ResponseGroupTree(
                 plan["lo"], plan["hi"], z[members],
                 rel_tol=sample_plan["bank_rule_tolerance"]/amplitude,
-                decay_rate=decay_rate, previous=warm, pencil=pencil, **options)
+                decay_rate=decay_rate, previous=warm, pencil=pencil, causal_packets=bool(packet_rule),
+                share_line=(packet_rule == SHARED_LINE_TIME_RULE and len(members) <= group_size), **options)
 
         with timing.section("bank.rule_construction", announce=True):
             plan["rule_groups"] = [
@@ -2516,10 +2526,15 @@ def response_quadrature(meta, sample_plan, receipt, support, *, group_size, prin
               for a in range(0, len(rule["members"]), group_size)]
     receipt["rule_provider"] = ("minimax shared-node group fit (forward t, reverse conj t from "
                                 "one Green pair); sampled scalar accuracy")
+    if any("shared_line_times" in g for g in groups):
+        receipt["rule_provider"] += "; imaginary samples share the off-axis times"
+    if any("causal_orders" in g for g in groups):
+        receipt["rule_provider"] += "; causal orders mark continuum-bounded Gaussian packets"
     receipt["rule"] = dict(interval_ry=[plan["lo"], plan["hi"]], group_size=group_size,
         groups=[dict(members=[int(m) for m in g["members"]], count=int(g["count"]),
                      sampled_error=g["sampled_error"].tolist(),
-                     coefficient_mass=g["coefficient_mass"].tolist()) for g in groups],
+                     coefficient_mass=g["coefficient_mass"].tolist(),
+                     **({"causal_orders": g["causal_orders"]} if "causal_orders" in g else {})) for g in groups],
         decay_rate_ry_inv=plan["decay_rate"], occupation_amplitude=plan["amplitude"], reused=reuse)
     receipt["nodes"] = int(sum(g["count"] for g in groups))
     if jax.process_index() == 0:

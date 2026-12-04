@@ -165,7 +165,21 @@ def _checked_eigh(a):
     scale = jnp.max(jnp.abs(a), axis=(-2, -1))
     valid = jnp.all(jnp.isfinite(scale) & (defect <= roundoff_tol(a.shape[-1], dtype=a.dtype) * scale))
     def solve(value):
-        return native_eigh(value)
+        w, v = native_eigh(value)
+        if jax.devices()[0].platform != 'gpu':
+            return w, v
+        # A finite GaAs moment matrix can fail the local divide-and-conquer
+        # solve. Retry only failed rows, on their owner, using the independent
+        # GPU Jacobi solver already used by the pole constructor.
+        from distrib_la._result_check import native_eigh_jacobi
+        good = jnp.all(jnp.isfinite(w), axis=-1)
+        def repair(_):
+            def row(args):
+                matrix, values, vectors, valid = args
+                return jax.lax.cond(valid, lambda _: (values, vectors),
+                                    lambda _: tuple(native_eigh_jacobi(matrix)), None)
+            return jax.lax.map(row, (value, w, v, good))
+        return jax.lax.cond(jnp.all(good), lambda _: (w, v), repair, None)
     def refuse(value):
         return (jnp.full(value.shape[:-1], jnp.nan, dtype=value.real.dtype),
                 jnp.zeros_like(value))

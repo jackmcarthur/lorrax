@@ -214,6 +214,64 @@ def _normal_svd(A, eigh):
     return _singular_values(evals), v
 
 
+@lru_cache(maxsize=8)
+def _retry_batch_normal(mesh):
+    """Re-solve failed q-local normal spectra on scaled matrices, preserving successful pairs.
+
+    The existing agreed finite flag triggers this separate executable. A single bad
+    CUDA batch member can return all NaNs for a finite W whose isolated Gram solves
+    accurately. Only failed real matrices enter a solver. No matrix changes owner.
+    """
+    from distrib_la._batch_reshard import _replicate_batch_vector
+    from distrib_la._result_check import native_eigh, native_eigh_jacobi
+    solver = native_eigh_jacobi if mesh.devices.flat[0].platform == "gpu" else native_eigh
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    batch = P(("x", "y"), None, None)
+
+    def local(w, spectrum, vectors):
+        count = w.shape[0]
+        first = (jax.lax.axis_index("x") * py + jax.lax.axis_index("y")) * count
+        local_s = jax.lax.dynamic_slice_in_dim(spectrum, first, count)
+
+        def row(operands):
+            a, s, v = operands
+
+            def recover():
+                scale = jnp.max(jnp.abs(a))
+
+                def solve():
+                    values, basis = _normal_svd(a / scale, solver)
+                    return jnp.where(jnp.all(jnp.isfinite(basis)), values * scale, jnp.nan), basis
+
+                # The zero matrix has exact pairs. Nonfinite input remains a refusal.
+                return jax.lax.cond(jnp.isfinite(scale) & (scale > 0), solve,
+                    lambda: (jnp.full_like(s, jnp.where(scale == 0, 0., jnp.nan)),
+                             jnp.eye(a.shape[-1], dtype=a.dtype)))
+
+            return jax.lax.cond(jnp.all(jnp.isfinite(s)), lambda: (s, v), recover)
+
+        new_s, new_v = jax.lax.map(row, (w, local_s, vectors))
+        return _replicate_batch_vector(new_s, px=px, py=py), new_v
+
+    kernel = jax.jit(jax.shard_map(local, mesh=mesh, in_specs=(batch, P(), batch),
+                                   out_specs=(P(), batch), check_vma=False), donate_argnums=(2,))
+
+    def run(w, s, v):
+        from lxkit import memory
+        from distrib_la.plan import _analysis_bytes, _executable
+        from distrib_la.workspace import local_eigh_workspace
+        executable = _executable(kernel, (w, s, v))
+        if "budget" in memory.run():
+            name = "distrib_la q-local singular directions retry"
+            price = memory.priced((_analysis_bytes(executable) or 0) +
+                                  local_eigh_workspace(mesh, 1, w.shape[-1], w.dtype),
+                                  f"{name} (compiled + scalar solver)", increment=True)
+            memory.admit(name, price, memory.room(bucketed=False), device=False)
+            memory.book(price)
+        return executable(w, s, v)
+    return run
+
+
 @dataclass(frozen=True)
 class _ShiftedCut:
     """Check what you use on I + G/||G||_F: the columns mu - 1 > c (max mu - 1), i.e.
@@ -712,14 +770,19 @@ def right_singular_vectors(W, tau, *, eigh_plan, column_extent,
     _check_tolerance(multiplet_tol)
     # The host decides the widths and the refusal from one int64 word; the
     # spectrum stays on the device (RetainedSpectrum reads it only on request).
-    device_counts, word = _device_cut_word(
+    cut_word = _device_cut_word(
         eigh_plan.mesh, "singular", tuple(agreed.shape), float(tau),
         None if max_rank is None else operator.index(max_rank), float(multiplet_tol),
-        None if real_rows is None else int(real_rows), None)(agreed)
+        None if real_rows is None else int(real_rows), None)
+    device_counts, word = cut_word(agreed)
     word = np.asarray(word)
-    read = _SpectrumRead(agreed)
+    if word[-1] and layout == 'batch':
+        agreed, v = _retry_batch_normal(eigh_plan.mesh)(W, agreed, v)
+        device_counts, word = cut_word(agreed)
+        word = np.asarray(word)
     if word[-1]:
         raise ValueError("nonfinite singular spectrum")
+    read = _SpectrumRead(agreed)
     count = _word_counts(word, agreed.ndim)
     return _retained_columns(v, read, count, mesh=eigh_plan.mesh,
                              column_extent=column_extent, layout=layout,

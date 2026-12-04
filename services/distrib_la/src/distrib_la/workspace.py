@@ -477,3 +477,18 @@ def eigh_stack_bytes(plan, shape, dtype, phase="all") -> int:
                              _gathered_admitted(plan.mesh, (n, n), dtype, plan.budget_bytes))
                 + local_eigh_workspace(plan.mesh, -(-nb // ranks), n, dtype, batched=True))
     return plan.mesh_bytes('eigh', nb, n, dtype, phase)
+
+
+def resharded_eigh_scratch(plan, batch, eigensystems):
+    """Extra vendor scratch when a checked first attempt places whole matrices on each rank.
+
+    The enclosing executable already prices the mesh exchanges and the returned eigenvectors.
+    Each eigensolve releases its vendor workspace before the next one runs.
+    """
+    from distrib_la.plan import ROUTE_BATCH_RESHARD
+    peak = 0
+    for n, dtype in eigensystems:
+        route = plan.stack_route((int(batch), n, n), dtype, traced=False)
+        if route.route == ROUTE_BATCH_RESHARD:
+            peak = max(peak, local_eigh_workspace(plan.mesh, route.per_rank, n, dtype, batched=True))
+    return peak

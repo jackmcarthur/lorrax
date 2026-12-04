@@ -106,6 +106,7 @@ def test_face_routes_match_the_local_round(monkeypatch):
     ls, li = place(NamedSharding(mesh, P(BATCH)))
     local = reduce_round(ls, li, tables, real=q, mesh_xy=mesh, native_eigh=_local_eigenplan(mesh, side).native_fn,
                          ordered=True, odd_moments=True, keep_budget=budget, retain_span=True, gram_keep=gram_keep)
+    assert local[1][0].shape[-1] == side  # The CT round consumes this signed layout.
     fs, fi = place(NamedSharding(mesh, P(None, "x", "y")))
     for sub in (q, 2, 1):
         plan = _local_eigenplan(mesh, side)
@@ -153,7 +154,11 @@ def test_face_routes_match_the_local_round(monkeypatch):
     fs, fi = place(NamedSharding(mesh, P(None, "x", "y")))
     face = ex.face_reduce_round(fs, fi, tables, mesh=mesh, budget=None, ordered=True, odd_moments=True,
                                 keep_budget=8, eigh_backend="auto", room=1 << 30, admit=False, gram_keep=gram_keep,
-                                carrier=ex.face_ritz_carrier(mesh, 8))
+                                carrier=ex.face_ritz_carrier(mesh, 8), consume_states=True)
+    assert not fs
+    for result, carrier in ((local, 8), (face, face_ritz_carrier(mesh, 8))):
+        signed_factors, inverse_poles, signed_mask = result[1]
+        assert signed_factors.shape[-1] == inverse_poles.shape[-1] == signed_mask.shape[-1] == 2 * carrier < side
     (lb, lp, la), (fb, fp, fa) = ([np.asarray(a) for a in r[0]] for r in (local, face))
     assert np.array_equal(la, fa)
     assert np.allclose(np.where(la, lp, 0), np.where(fa, fp, 0), rtol=1e-8, atol=1e-10)

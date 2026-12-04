@@ -582,9 +582,14 @@ def _in_phase(fn, phase):
     return run
 
 
-def checked_shapes(fn, *args):
-    """``jax.eval_shape`` of ``fn`` as :func:`checked_program`'s first program traces it."""
-    return jax.eval_shape(_in_phase(fn, "first"), *args)[0]
+def checked_shapes(fn, *args, with_eighs=False):
+    """First-attempt output shapes and, on request, its checked eigensystem orders and dtypes."""
+    first = _in_phase(fn, "first")
+    shapes = jax.eval_shape(first, *args)[0]
+    if with_eighs:
+        return shapes, tuple(dict.fromkeys((n, dtype) for op, n, dtype, _ in first.infos[_signature(args)]
+                                            if op == "eigh"))
+    return shapes
 
 
 def checked_program(fn, mesh, out_shardings, in_shardings=None, compiler_options=None, donate_argnums=()):
