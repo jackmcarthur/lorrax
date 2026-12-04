@@ -217,7 +217,6 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
     ``refine_point_count``, ``refine_not_converged``.
     """
     import time
-    from functools import partial
     from types import SimpleNamespace
 
     from common.gvec_fft_box import box_cells_to_miller, refuse_residue_overflow
@@ -304,12 +303,12 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
                    seconds_probes=t_probe, seconds_descent=t_desc,
                    k_node_dev=float(np.max(np.abs(np.asarray(wfn.kvecs(k="full_bz")) - kpts))))
     log.info(f"  [refine] J {res.value_start:.6e} -> {res.value:.6e} in {res.n_evals} evaluations "
-             f"({len(hist) - 1} iterates, last {STOP_RULE[0]}-iterate decrease {last:.3g} < {STOP_RULE[1]:g}); "
+             f"({len(hist) - 1} iterates, last {STOP_RULE[0]}-iterate decrease {last:.3g}, rule < {STOP_RULE[1]:g}); "
              f"probes {n_probe - N_DETERMINISTIC_PROBES}+{N_DETERMINISTIC_PROBES} on {len(probe_miller)} G, "
              f"q {len(qs)}/{len(q_all)} ({'stars of the certified operations' if use_ibz else 'full grid'}), "
              f"sys_dim {int(deck['sys_dim'])}; lattice {res.lattice}; closed under the {n_tran} wavefunction "
              f"operations: {verdict[1].closed}; {receipt['seconds']:.1f} s (probes {t_probe:.1f} s, "
-             f"descent {t_desc:.1f} s)")
+             f"descent {t_desc:.1f} s); stored k off the grid nodes by at most {receipt['k_node_dev']:.2e}")
     return SimpleNamespace(rows=res.rows, lattice=tuple(res.lattice), receipt=receipt)
 
 
