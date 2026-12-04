@@ -158,13 +158,14 @@ def format_centroid_header(*, feature_fit: str, source_wfn: str,
                            prune_label: str, orbit_aware: bool, n_sym: int,
                            density_mode: str, pool: int,
                            unpicked: float | None = None,
-                           budget=None) -> str:
+                           budget=None, lattice=None) -> str:
     """Centroid-table provenance, kept pure so the file contract is gated.
 
     ``rho_power=1`` stays in the ``selection:`` line although ``--rho-power``
     was removed (2026-10-21): the k-means mass is always the measured feature
     norm, and the line keeps its byte layout for existing tables and the
-    hsuite reference.
+    hsuite reference.  ``lattice`` (the rows' lattice) other than ``fft_grid``
+    (the Coulomb refinement) changes only the ``coordinates:`` line.
     """
     rank_note = ""
     if prune_rank is not None:
@@ -203,8 +204,11 @@ def format_centroid_header(*, feature_fit: str, source_wfn: str,
         f"({prune_label}){rank_note}\n"
         f"symmetry closure: {'orbit-aware' if orbit_aware else 'literal points'}; "
         f"spatial operations={int(n_sym)}\n"
-        f"coordinates: x y z snapped to FFT grid; {int(written)} unique points\n"
-        f"intended channels: {channel}"
+        + (f"coordinates: x y z snapped to FFT grid; {int(written)} unique points\n"
+           if lattice is None or tuple(lattice) == tuple(fft_grid) else
+           f"coordinates: x y z = n/M on the centroid lattice "
+           f"{tuple(int(m) for m in lattice)}; {int(written)} unique points\n")
+        + f"intended channels: {channel}"
     )
 
 

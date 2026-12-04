@@ -800,7 +800,7 @@ def _select_and_report(args, run, stages):
         prune_left=prune_left, prune_right=prune_right,
         prune_label=prune_label, orbit_aware=orbit_aware, n_sym=n_sym,
         density_mode=args.density_mode, pool=n_pool, unpicked=unpicked,
-        budget=budget)
+        budget=budget, lattice=sel.lattice)
     if sel.refine is not None:
         from .refine_stage import receipt_line
         header += "\n" + receipt_line(sel.refine)
