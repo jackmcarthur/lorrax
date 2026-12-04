@@ -109,18 +109,34 @@ def _gram3(x_k, nl, nocc):
     return _gram_segments(_flat(x_k), nl, nocc)
 
 
+def _gram3_stack(x_k, nl, nocc):
+    """Stacked ``(3, n_s M, n_s M)`` array ``[A^L, A^R, A^occ]`` of one k (zero-copy packing for all_gather)."""
+    return jnp.stack(_gram3(x_k, nl, nocc), axis=0)
+
+
+def _grams_as_stack(grams):
+    """Accept either packed ``(nk, 3, nsm, nsm)`` or tuple ``(gl, gr, go)`` and return ``(nk, 3, nsm, nsm)``."""
+    return jnp.stack(grams, axis=1) if isinstance(grams, tuple) else grams
+
+
 def _pair(a, b, ns, m):
     """pair(a, b)[mu, nu] = sum_ss' conj(a[s mu, s' nu]) b[s mu, s' nu] -> (M, M)."""
     return jnp.sum((jnp.conj(a) * b).reshape(ns, m, ns, m), axis=(0, 2))
 
 
+def _pair_both(g_l, g_ro, ns, m):
+    """Fused (pair(g_l, g_r), pair(g_l, g_o)) -> (2, M, M): reads g_l once against contiguous g_ro (2, nsm, nsm)."""
+    cgl = jnp.conj(g_l.reshape(ns, m, ns, m))
+    return jnp.sum(cgl[None] * g_ro.reshape(2, ns, m, ns, m), axis=(1, 3))
+
+
 def _q_forward(x, grams, kq_row, c_q, nl, nocc, c_k_first=False):
     """G_q, G^D_q (M, M), b_q, b^D_q (P, M) and the kept T^D, T^vir (n_k, P, L, n_s, M) of one q.
 
-    x : (n_k, B, n_s, M);  grams : (A^L, A^R, A^occ), each (n_k, n_s M, n_s M);  kq_row : (n_k,) index of [k+q];
+    x : (n_k, B, n_s, M);  grams : (n_k, 3, n_s M, n_s M) or 3-tuple;  kq_row : (n_k,) index of [k+q];
     c_q : (n_k, P, L, B) if ``c_k_first`` else (P, n_k, L, B).
     """
-    gl, gr, go = grams
+    g_all = _grams_as_stack(grams)
     nk, nb, ns, m = x.shape
     c_seq = c_q if c_k_first else jnp.moveaxis(c_q, 1, 0)
     npr = c_seq.shape[1]
@@ -138,13 +154,13 @@ def _q_forward(x, grams, kq_row, c_q, nl, nocc, c_k_first=False):
         else:
             t_vir = None
             b_k = bd_k
-        g, gd, b, bd = acc
-        acc = (g + _pair(gl[ik], gr[kp], ns, m), gd + _pair(gl[ik], go[kp], ns, m), b + b_k, bd + bd_k)
+        g2, b, bd = acc
+        acc = (g2 + _pair_both(g_all[ik, 0], g_all[kp, 1:], ns, m), b + b_k, bd + bd_k)
         return acc, (t_occ, t_vir)
 
-    z2, zb = jnp.zeros((m, m), x.dtype), jnp.zeros((npr, m), x.dtype)
-    (g, gd, b, bd), (t_occ, t_vir) = lax.scan(step, (z2, z2, zb, zb), (jnp.arange(nk), kq_row, c_seq))
-    return g, gd, b, bd, t_occ, t_vir
+    z2, zb = jnp.zeros((2, m, m), x.dtype), jnp.zeros((npr, m), x.dtype)
+    (g2, b, bd), (t_occ, t_vir) = lax.scan(step, (z2, zb, zb), (jnp.arange(nk), kq_row, c_seq))
+    return g2[0], g2[1], b, bd, t_occ, t_vir
 
 
 def _solve_adjoint(g, gd, b, bd, wv, wx, lam_rel):
@@ -237,6 +253,7 @@ def _eval_psi_all(psi_g, pts, inv_sqrt_n, g_bounds=None):
 
 
 _PSI_G_HBM_FRACTION = 0.15
+_K_SHARD_NVLINK_MIN_BYTES = 64 << 20   # intra-node NVLink: shard heavy k-GEMMs when psi_g >= 64 MiB and nk >= P
 
 
 def _rank_hbm_budget_bytes(mesh):
@@ -269,22 +286,25 @@ def _pack_psum_outputs(cv_s, cx_s, grad, axes):
     return reduced[0], reduced[1], reduced[2:].reshape(grad.shape)
 
 
-def _gram_adjoint_pull(pts, psi_g, x, grams, xb, q_all, qd_all, kq_t, kinv_t, nl, nocc, inv_sqrt_n,
+def _gram_adjoint_pull(pts, psi_g, x, grams, xb, qqd_all, kq_t, kinv_t, nl, nocc, inv_sqrt_n,
                        tables=None, ek=None, g_bounds=None):
     """Position gradient (M, 3) for the local k-points ``psi_g``, ``x``, ``xb`` (optional): per k, the adjoint of the
-    three Gram factors from ``q_all, qd_all``, their pull-back to Xbar_k, and the pull-back to positions.
+    three Gram factors from ``qqd_all (n_q, 2, M, M)`` (or ``(q_all, qd_all)`` tuple), their pull-back to Xbar_k,
+    and the pull-back to positions.
 
-    psi_g : (c (nk_loc, B, n_s, n_G), g (nk_loc, n_G, 3), k (nk_loc, 3));  q_all, qd_all : (n_q, M, M);
+    psi_g : (c (nk_loc, B, n_s, n_G), g (nk_loc, n_G, 3), k (nk_loc, 3));
+    grams : (nk, 3, n_s M, n_s M) packed stack (or 3-tuple);
     kq_t, kinv_t : (nk_loc, n_q) indices of [k+q] and [k-q] into ``grams`` (all real k).
     """
-    gl, gr, go = grams
+    g_all = _grams_as_stack(grams)
+    qqd = jnp.stack(qqd_all, axis=1) if isinstance(qqd_all, tuple) else qqd_all
     nk_loc, nb, ns, m = x.shape
     e1, e2 = min(nl, nocc), max(nl, nocc)
     r4 = lambda a: a.reshape(ns, m, ns, m)
     zero = jnp.zeros((ns, m, ns, m), x.dtype)
     ek_seq = jnp.zeros((nk_loc, 1), pts.dtype) if ek is None else ek
     has_xb = xb is not None
-    nq_local = q_all.shape[0]
+    nq_local = qqd.shape[0]
 
     def step(grad, a):
         if has_xb:
@@ -293,19 +313,21 @@ def _gram_adjoint_pull(pts, psi_g, x, grams, xb, q_all, qd_all, kq_t, kinv_t, nl
             cg, g, kvec, x_k, kq_col, kinv_col, ek_k = a
 
         if nq_local == 1:
-            qe, qde = q_all[0][None, :, None, :], qd_all[0][None, :, None, :]
-            glm = r4(gl[kinv_col[0]])
-            bl = jnp.conj(qe) * r4(gr[kq_col[0]]) + jnp.conj(qde) * r4(go[kq_col[0]])
+            qe, qde = qqd[0, 0][None, :, None, :], qqd[0, 1][None, :, None, :]
+            glm = r4(g_all[kinv_col[0], 0])
+            kp0 = kq_col[0]
+            bl = jnp.conj(qe) * r4(g_all[kp0, 1]) + jnp.conj(qde) * r4(g_all[kp0, 2])
             br = qe * glm
             bo = qde * glm
         else:
             def acc(bars, b):
-                q, qd, kp, km = b
-                qe, qde, glm = q[None, :, None, :], qd[None, :, None, :], r4(gl[km])
-                return (bars[0] + jnp.conj(qe) * r4(gr[kp]) + jnp.conj(qde) * r4(go[kp]),
+                qqd_i, kp, km = b
+                qe, qde = qqd_i[0][None, :, None, :], qqd_i[1][None, :, None, :]
+                glm = r4(g_all[km, 0])
+                return (bars[0] + jnp.conj(qe) * r4(g_all[kp, 1]) + jnp.conj(qde) * r4(g_all[kp, 2]),
                         bars[1] + qe * glm, bars[2] + qde * glm), None
 
-            (bl, br, bo), _ = lax.scan(acc, (zero, zero, zero), (q_all, qd_all, kq_col, kinv_col))
+            (bl, br, bo), _ = lax.scan(acc, (zero, zero, zero), (qqd, kq_col, kinv_col))
         f = _flat(x_k)
         mid4 = br + (bl if nl >= nocc else bo)
         low = (mid4 + (bo if nl >= nocc else bl)).reshape(ns * m, ns * m)
@@ -326,43 +348,28 @@ def _gram_adjoint_pull(pts, psi_g, x, grams, xb, q_all, qd_all, kq_t, kinv_t, nl
 
 
 def _k_forward_gather(pts, psi_g_loc, nk, nl, nocc, inv_sqrt_n, g_bounds, axes, need_x=True):
-    """Evaluate local k-points' psi and 3 band Grams; 1 packed all-gather across ``axes`` when multi-device."""
+    """Evaluate local k-points' psi and stacked 3 band Grams (nk_loc, 3, nsm, nsm); zero-copy all_gather."""
     x_loc, tables, ek_loc = _eval_psi_all(psi_g_loc, pts, inv_sqrt_n, g_bounds=g_bounds)
-    g_loc = lax.map(lambda x_k: _gram3(x_k, nl, nocc), x_loc)
+    g_loc = lax.map(lambda x_k: _gram3_stack(x_k, nl, nocc), x_loc)
     if not axes:
         return x_loc, tables, ek_loc, (x_loc if need_x else None), g_loc
-    nk_loc, nb, ns, m = x_loc.shape
-    nsm = ns * m
-    g_flat = jnp.stack(g_loc, axis=1).reshape(nk_loc, 3 * nsm * nsm)
-    if need_x:
-        n_x = nb * nsm
-        pack = jnp.concatenate([x_loc.reshape(nk_loc, n_x), g_flat], axis=1)
-        gathered = lax.all_gather(pack, axes, axis=0, tiled=True)[:nk]
-        x = gathered[:, :n_x].reshape(nk, nb, ns, m)
-        g_all = gathered[:, n_x:].reshape(nk, 3, nsm, nsm)
-    else:
-        x = None
-        g_all = lax.all_gather(g_flat, axes, axis=0, tiled=True)[:nk].reshape(nk, 3, nsm, nsm)
-    grams = (g_all[:, 0], g_all[:, 1], g_all[:, 2])
-    return x_loc, tables, ek_loc, x, grams
+    x = lax.all_gather(x_loc, axes, axis=0, tiled=True)[:nk] if need_x else None
+    g_all = lax.all_gather(g_loc, axes, axis=0, tiled=True)[:nk]
+    return x_loc, tables, ek_loc, x, g_all
 
 
-def _k_backward_pull(pts, psi_g_loc, x_loc, grams, xb, q_all, qd_all, kq_t_loc, kinv_t_loc,
+def _k_backward_pull(pts, psi_g_loc, x_loc, grams, xb, qqd_loc, kq_t_loc, kinv_t_loc,
                      nk, nk_pad, nl, nocc, inv_sqrt_n, tables, ek_loc, g_bounds, axes):
-    """Packed gather of (Q, Q_D) over q, reduce-scatter Xbar over k (if given), and pull gradients on local k-points."""
-    if axes:
-        qqd_loc = jnp.stack([q_all, qd_all], axis=1)
-        qqd_full = lax.all_gather(qqd_loc, axes, axis=0, tiled=True)
-        q_full, qd_full = qqd_full[:, 0], qqd_full[:, 1]
-        if xb is None:
-            xb_loc = None
-        else:
-            xb_pad = xb if nk_pad == nk else jnp.pad(xb, ((0, nk_pad - nk), (0, 0), (0, 0), (0, 0)))
-            xb_loc = lax.psum_scatter(xb_pad, axes, scatter_dimension=0, tiled=True)
+    """Zero-copy packed all_gather of (Q, Q_D) over q, reduce-scatter Xbar over k (if given), pull on local k."""
+    qqd_full = lax.all_gather(qqd_loc, axes, axis=0, tiled=True) if axes else qqd_loc
+    if xb is None:
+        xb_loc = None
+    elif axes:
+        xb_pad = xb if nk_pad == nk else jnp.pad(xb, ((0, nk_pad - nk), (0, 0), (0, 0), (0, 0)))
+        xb_loc = lax.psum_scatter(xb_pad, axes, scatter_dimension=0, tiled=True)
     else:
-        q_full, qd_full = q_all, qd_all
         xb_loc = xb
-    return _gram_adjoint_pull(pts, psi_g_loc, x_loc, grams, xb_loc, q_full, qd_full, kq_t_loc, kinv_t_loc,
+    return _gram_adjoint_pull(pts, psi_g_loc, x_loc, grams, xb_loc, qqd_full, kq_t_loc, kinv_t_loc,
                               nl, nocc, inv_sqrt_n, tables=tables, ek=ek_loc, g_bounds=g_bounds)
 
 
@@ -373,11 +380,11 @@ def _fast_q_loop(x, grams, kq, c, w, wv, wx, nl, nocc, lam_rel, c_k_first):
         g, gd, b, bd, t_occ, t_vir = _q_forward(x, grams, kq_row, c_q, nl, nocc, c_k_first=c_k_first)
         cap_v, cap_x, q, qd, bb, bdb = _solve_adjoint(g, gd, b, bd, w_q * wv, w_q * wx, lam_rel)
         xb = _b_adjoint(xb, x, kq_row, c_q, t_occ, t_vir, bb, bdb, nl, nocc, c_k_first=c_k_first)
-        return xb, (w_q * cap_v, w_q * cap_x, q, qd)
+        return xb, (w_q * cap_v, w_q * cap_x, jnp.stack([q, qd], axis=0))
 
     if kq.shape[0] == 1:
-        xb, (cv0, cx0, q0, qd0) = one_q(jnp.zeros_like(x), (kq[0], c[0], w[0]))
-        return xb, (cv0[None], cx0[None], q0[None], qd0[None])
+        xb, (cv0, cx0, qqd0) = one_q(jnp.zeros_like(x), (kq[0], c[0], w[0]))
+        return xb, (cv0[None], cx0[None], qqd0[None])
     return lax.scan(one_q, jnp.zeros_like(x), (kq, c, w))
 
 
@@ -385,9 +392,9 @@ def device_value_and_grad(pts, psi_g, kq, kinv, c, w, wv, wx, nl, nocc, lam_rel,
                           g_bounds=None, c_k_first=False):
     """Single-device value and gradient: (sum_q w_q cap_v_q, sum_q w_q cap_x_q, grad of sum_q w_q (wv cap_v + wx cap_x))."""
     x, tables, ek = _eval_psi_all(psi_g, pts, inv_sqrt_n, g_bounds=g_bounds)
-    grams = lax.map(lambda x_k: _gram3(x_k, nl, nocc), x)
-    xb, (cv, cx, q_all, qd_all) = _fast_q_loop(x, grams, kq, c, w, wv, wx, nl, nocc, lam_rel, c_k_first)
-    grad = _gram_adjoint_pull(pts, psi_g, x, grams, xb, q_all, qd_all, kq.T, kinv.T, nl, nocc, inv_sqrt_n,
+    grams = lax.map(lambda x_k: _gram3_stack(x_k, nl, nocc), x)
+    xb, (cv, cx, qqd_all) = _fast_q_loop(x, grams, kq, c, w, wv, wx, nl, nocc, lam_rel, c_k_first)
+    grad = _gram_adjoint_pull(pts, psi_g, x, grams, xb, qqd_all, kq.T, kinv.T, nl, nocc, inv_sqrt_n,
                               tables=tables, ek=ek, g_bounds=g_bounds)
     return jnp.sum(cv), jnp.sum(cx), grad
 
@@ -419,11 +426,11 @@ def compile_value_and_grad(mesh, nk, nk_pad, nl, nocc, lam_rel, inv_sqrt_n, g_bo
     if shard_mode == "q":
         def body_q(pts, psi_g, kq, kinv, c, w, wv, wx):
             x, tables, ek = _eval_psi_all(psi_g, pts, inv_sqrt_n, g_bounds=g_bounds)
-            grams = lax.map(lambda x_k: _gram3(x_k, nl, nocc), x)
-            xb, (cv, cx, q_all, qd_all) = _fast_q_loop(
+            grams = lax.map(lambda x_k: _gram3_stack(x_k, nl, nocc), x)
+            xb, (cv, cx, qqd_all) = _fast_q_loop(
                 x, grams, kq, c, w, wv, wx, nl, nocc, lam_rel, c_k_first)
             grad = _gram_adjoint_pull(
-                pts, psi_g, x, grams, xb, q_all, qd_all, kq.T, kinv.T,
+                pts, psi_g, x, grams, xb, qqd_all, kq.T, kinv.T,
                 nl, nocc, inv_sqrt_n, tables=tables, ek=ek, g_bounds=g_bounds)
             return _pack_psum_outputs(jnp.sum(cv), jnp.sum(cx), grad, c_axes)
 
@@ -438,8 +445,8 @@ def compile_value_and_grad(mesh, nk, nk_pad, nl, nocc, lam_rel, inv_sqrt_n, g_bo
     def body_k(pts, psi_g_loc, kq, kq_t_loc, kinv_t_loc, c, w, wv, wx):
         x_loc, tables, ek_loc, x, grams = _k_forward_gather(
             pts, psi_g_loc, nk, nl, nocc, inv_sqrt_n, g_bounds, c_axes, need_x=True)
-        xb, (cv, cx, q_all, qd_all) = _fast_q_loop(x, grams, kq, c, w, wv, wx, nl, nocc, lam_rel, c_k_first)
-        grad = _k_backward_pull(pts, psi_g_loc, x_loc, grams, xb, q_all, qd_all, kq_t_loc, kinv_t_loc,
+        xb, (cv, cx, qqd_all) = _fast_q_loop(x, grams, kq, c, w, wv, wx, nl, nocc, lam_rel, c_k_first)
+        grad = _k_backward_pull(pts, psi_g_loc, x_loc, grams, xb, qqd_all, kq_t_loc, kinv_t_loc,
                                 nk, nk_pad, nl, nocc, inv_sqrt_n, tables, ek_loc, g_bounds, c_axes)
         return _pack_psum_outputs(jnp.sum(cv), jnp.sum(cx), grad, c_axes)
 
@@ -502,7 +509,14 @@ class FastObjective(pl.CoulombObjective):
         if self.n_dev <= 1:
             return "q"
         fits_psi = self._psi_g_bytes <= int(_PSI_G_HBM_FRACTION * self._rank_budget_bytes)
-        return "q" if (int(n_q) >= self.n_dev and fits_psi) else "k"
+        if not (int(n_q) >= self.n_dev and fits_psi):
+            return "k"
+        # Intra-node single-process NVLink with heavy k-GEMMs (nk >= P and large psi_g): splitting k-GEMMs
+        # across GPUs with zero-copy packed all_gather beats replicating k-GEMMs; multi-process/multi-node
+        # fabric or small k-work prefers the 1-collective q-sharded floor.
+        if jax.process_count() == 1 and self._nk >= self.n_dev and self._psi_g_bytes >= _K_SHARD_NVLINK_MIN_BYTES:
+            return "k"
+        return "q"
 
     def _set_shard_mode(self, mode):
         if mode == self.shard_mode and self._psi_g is not None:

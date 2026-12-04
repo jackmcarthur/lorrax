@@ -258,7 +258,7 @@ def test_series_pair_sum_chunked_parity(ns):
     g_ref = sum(pf._pair(gl[ik], gr[int(ctx.kq[3, ik])], ns, m) for ik in range(nk))
     gd_ref = sum(pf._pair(gl[ik], go[int(ctx.kq[3, ik])], ns, m) for ik in range(nk))
     for k_blk in (1, 2, 3, 4, 5, 7, nk):
-        g_got, gd_got = pb._pair_sum_chunked(gl, gr, go, kq_row, ns, m, k_blk)
+        g_got, gd_got = pb._pair_sum_chunked(grams, kq_row, ns, m, k_blk)
         assert np.allclose(np.asarray(g_got), np.asarray(g_ref), rtol=1e-13, atol=1e-14)
         assert np.allclose(np.asarray(gd_got), np.asarray(gd_ref), rtol=1e-13, atol=1e-14)
 
@@ -315,7 +315,7 @@ def test_shard_mode_auto_selection_and_hlo_collective_floor():
             ("q", {"all-reduce": 1, "all-gather": 0, "reduce-scatter": 0, "total": 1}),
             (
                 "k",
-                {"all-reduce": 1, "all-gather": 2, "reduce-scatter": 1, "total": 4}
+                {"all-reduce": 1, "all-gather": 3, "reduce-scatter": 1, "total": 5}
                 if cls is pf.FastObjective
                 else {"all-reduce": 1, "all-gather": 2, "reduce-scatter": 0, "total": 3},
             ),
