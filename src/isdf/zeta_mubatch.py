@@ -222,6 +222,7 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
                         plane_from_col, n_pg: int, axis: int, n_src: int, vertices=(0,),
                         c_out: int | None = None, n_blk: int = 1, n_pc: int | None = None,
                         nb_chunk: int | None = None,
+                        k_chunk: int | None = None,
                         vertex_terms=None,
                         stop_at: str | None = None):
     """Compile-once executable for one μ batch on route G.
@@ -347,11 +348,24 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
     from runtime.tiles import TILE_BYTES
     xb_per_band = max(1, 16 * int(n_pc) * int(ns) * int(b))
     nb_cap = max(1, (TILE_BYTES // 8) // xb_per_band) if nb_chunk is None else max(1, int(nb_chunk))
+    # Byte-driven child-k chunk size for cylinder unfold + axial DFT (zero hardcoded tile sizes):
+    # replaces the serial per-k lax.scan with fat batched unfold + Tensor-Core GEMMs while
+    # keeping scratch strictly bounded by TILE_BYTES // 4.
+    cyl_budget = TILE_BYTES // 4
+    cy_per_k = max(1, 16 * int(ns) * (2 * int(c_out)) * int(ns) * int(n_col) * int(n_s))
+    fa_per_k = max(1, 16 * int(n_pb) * int(ns) * (2 * int(c_out)) * int(ns) * int(n_col))
+    if k_chunk is None:
+        fit_k = nk if nk * cy_per_k <= cyl_budget else max(1, min(nk, int(cyl_budget // (cy_per_k + fa_per_k))))
+    else:
+        fit_k = max(1, min(nk, int(k_chunk)))
+    n_kch = -(-nk // fit_k)
+    k_ch = -(-nk // n_kch)
+    k0s = np.minimum(np.arange(n_kch, dtype=np.int32) * k_ch, nk - k_ch).astype(np.int32)
     key = ('route_g', _mesh_id(mesh), tuple(kgrid), tuple(fft_grid), ns, b,
            hash(q_sel.tobytes()), q_axis,
            None if q_neg is None else hash(q_neg.tobytes()), hash(qv.tobytes()),
            int(n_col), int(n_s), hash(pfc.tobytes()), int(n_pg), int(axis), int(n_src),
-           vertices, vertex_terms, c_out, n_blk, n_pc, nb_cap, stop_at)
+           vertices, vertex_terms, c_out, n_blk, n_pc, nb_cap, k_ch, stop_at)
     hit = _kernel_cache.get(key)
     if hit is not None:
         return hit
@@ -430,29 +444,84 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
                          * jnp.arange(n_blk * n_pb)[None, :] / n_a)
         pa_all = pa_all * (jnp.arange(n_blk * n_pb) < n_a)[None, :]
         n_zc, n_za = int(zc.shape[0]), int(za.shape[0])
+        qin = jnp.exp(-2j * jnp.pi * (jnp.asarray(qv[:, b_ax])[:, None] * ib[None, :] / n_b
+                                      + jnp.asarray(qv[:, c_ax])[:, None] * ic[None, :] / n_c))
+
+        # Compose parent->child sphere map (pslot) and child sphere->cylinder map (ci)
+        # once per child k so batched unfolding gathers D directly onto the cylinder
+        # without materializing intermediate ngk_c or zero-padded copies.
+        ngk_c = int(pslot.shape[-1])
+        n_cs = int(n_col) * int(n_s)
+        pslot_pad = jnp.concatenate(
+            [jnp.clip(pslot, 0, ngk1 - 1),
+             jnp.full((nk, 1), ngk1 - 1, dtype=pslot.dtype)], axis=1)
+        phase_pad = jnp.concatenate(
+            [jnp.conj(phase), jnp.zeros((nk, 1), dtype=phase.dtype)], axis=1)
+        ci_flat = jnp.clip(ci, 0, ngk_c).reshape(nk, n_cs)
+        cyl_pslot = jnp.take_along_axis(pslot_pad, ci_flat, axis=1)
+        cyl_phase = jnp.take_along_axis(phase_pad, ci_flat, axis=1)
+
+        # Hoist the unfolded cylinder across plane blocks when n_blk > 1 and
+        # holding cy_all fits within the byte budget (or replaces D when n_ch == 1).
+        cy_all_bytes = nk * cy_per_k
+        d_bytes = 16 * int(n_src) * int(ns) * (2 * int(c)) * int(ns) * int(ngk1)
+        hoist_cyl = (n_blk > 1) and (
+            cy_all_bytes <= cyl_budget or (n_ch == 1 and cy_all_bytes <= d_bytes)
+        )
+
+        def unfold_chunk(lperm_c, lL_c, k0):
+            """Typed unfold of ``k_ch`` child k-points from ``k0`` directly onto the cylinder."""
+            p = jax.lax.dynamic_slice_in_dim(irr, k0, k_ch, axis=0)
+            s_ = jax.lax.dynamic_slice_in_dim(sym, k0, k_ch, axis=0)
+            anti_k = jax.lax.dynamic_slice_in_dim(anti, k0, k_ch, axis=0)
+            U_k = jax.lax.dynamic_slice_in_dim(U, k0, k_ch, axis=0)
+            ps_k = jax.lax.dynamic_slice_in_dim(cyl_pslot, k0, k_ch, axis=0)
+            ph_k = jax.lax.dynamic_slice_in_dim(cyl_phase, k0, k_ch, axis=0)
+            lp_k = lperm_c[s_]                                           # (k_ch, c_out)
+            ll_k = lL_c[s_]                                              # (k_ch, c_out, 3)
+
+            def _one_k(pi, lpi, lli, anti_i, Ui, psi, phi):
+                # Fused gather of (parent, orbit slot, cylinder G) -> (c_out, n_cs, s, 2, s).
+                d = D[pi, :, :, lpi[:, None], :, psi[None, :]]
+                d = jnp.transpose(d, (2, 3, 0, 4, 1))                    # (s, 2, c_out, s, n_cs)
+                wl = jnp.exp(2j * jnp.pi * (lli.astype(jnp.float64) @ kvecs[pi]))
+                d = d * (wl[None, None, :, None, None] * phi[None, None, None, None, :])
+                d = jnp.where(anti_i, jnp.conj(d), d)
+                d = _spin_sandwich(Ui, d)
+                return d.reshape(ns, 2 * c_out, ns, n_col, n_s)
+
+            return jax.vmap(_one_k)(p, lp_k, ll_k, anti_k, U_k, ps_k, ph_k)
 
         def owner_rows(lperm, lL):
             """Z rows of ``c_out`` owned slots from the whole-orbit D."""
+            if hoist_cyl:
+                if n_kch == 1:
+                    cy_all = unfold_chunk(lperm, lL, jnp.int32(0))
+                else:
+                    cy_zero = jnp.zeros((nk, ns, 2 * c_out, ns, n_col, n_s), jnp.complex128)
+
+                    def _fill_cy(cy_acc, k0):
+                        return jax.lax.dynamic_update_slice_in_dim(
+                            cy_acc, unfold_chunk(lperm, lL, k0), k0, axis=0), None
+
+                    cy_all, _ = jax.lax.scan(_fill_cy, cy_zero, jnp.asarray(k0s), unroll=1)
+
             def block(acc, bi):
                 pa = jax.lax.dynamic_slice_in_dim(pa_all, bi * n_pb, n_pb, axis=1)
+                if hoist_cyl:
+                    Fa = jnp.einsum('kasbcj,jp->kpasbc', cy_all, pa)
+                elif n_kch == 1:
+                    cy = unfold_chunk(lperm, lL, jnp.int32(0))
+                    Fa = jnp.einsum('kasbcj,jp->kpasbc', cy, pa)
+                else:
+                    fa_zero = jnp.zeros((nk, n_pb, ns, 2 * c_out, ns, n_col), jnp.complex128)
 
-                def cyl_k(_, k):
-                    # the typed unfold of the parent's pair projectors to child k
-                    p, s_ = irr[k], sym[k]
-                    # one gather of the chunk's rows: no whole-bin slab per child
-                    d = jnp.moveaxis(D[p, :, :, lperm[s_]], 0, 2)        # (s, 2, c_out, s, G)
-                    wl = jnp.exp(2j * jnp.pi * (lL[s_].astype(jnp.float64) @ kvecs[p]))
-                    d = d * wl[None, None, :, None, None]
-                    d = jnp.take(d, pslot[k], axis=-1) * jnp.conj(phase[k])
-                    d = jnp.where(anti[k], jnp.conj(d), d)
-                    d = _spin_sandwich(U[k], d)
-                    d = jnp.concatenate([d.reshape(ns, 2 * c_out, ns, -1),
-                                         jnp.zeros((ns, 2 * c_out, ns, 1), d.dtype)], -1)
-                    cy = jnp.take(d, jnp.clip(ci[k], 0, int(d.shape[-1]) - 1).reshape(-1), axis=-1)
-                    cy = cy.reshape(ns, 2 * c_out, ns, n_col, n_s)
-                    return None, jnp.einsum('asbcj,jp->pasbc', cy, pa)
+                    def _cyl_chunk(fa_acc, k0):
+                        cy = unfold_chunk(lperm, lL, k0)
+                        fa_c = jnp.einsum('kasbcj,jp->kpasbc', cy, pa)
+                        return jax.lax.dynamic_update_slice_in_dim(fa_acc, fa_c, k0, axis=0), None
 
-                _, Fa = jax.lax.scan(cyl_k, None, jnp.arange(nk, dtype=jnp.int32), unroll=1)
+                    Fa, _ = jax.lax.scan(_cyl_chunk, fa_zero, jnp.asarray(k0s), unroll=1)
                 if stop_at == 'planes':
                     return tuple(a + jnp.sum(jnp.abs(Fa)) for a in acc), None
 
@@ -466,8 +535,6 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
                         kch[:, axis][:, None, None] * a0[None, :, None] / n_a
                         + kch[:, b_ax][:, None, None] * ib[None, None, :] / n_b
                         + kch[:, c_ax][:, None, None] * ic[None, None, :] / n_c)) / np.sqrt(N)
-                    qin = jnp.exp(-2j * jnp.pi * (jnp.asarray(qv[:, b_ax])[:, None] * ib[None, :] / n_b
-                                                  + jnp.asarray(qv[:, c_ax])[:, None] * ic[None, :] / n_c))
                     # The axis transform onto the ζ cylinder: one matmul over the
                     # group's planes, e^{-2πi (q_a + G_a) a/n_a}.
                     E = jnp.exp(-2j * jnp.pi * (jnp.asarray(qv[:, axis])[:, None, None]
@@ -501,9 +568,12 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
                 acc, _ = jax.lax.scan(group, acc, jnp.arange(n_gb, dtype=jnp.int32), unroll=1)
                 return acc, None
 
-            acc, _ = jax.lax.scan(
-                block, (jnp.zeros((Q, c_out, n_zc, n_za), jnp.complex128),) * n_v,
-                jnp.arange(n_blk, dtype=jnp.int32), unroll=1)
+            init_acc = (jnp.zeros((Q, c_out, n_zc, n_za), jnp.complex128),) * n_v
+            if n_blk == 1:
+                acc, _ = block(init_acc, jnp.int32(0))
+            else:
+                acc, _ = jax.lax.scan(
+                    block, init_acc, jnp.arange(n_blk, dtype=jnp.int32), unroll=1)
             if stop_at in ('planes', 'kconv'):
                 return tuple(jnp.zeros((Q, c_out, n_g), jnp.complex128) + jnp.sum(jnp.abs(a))
                              for a in acc)

@@ -171,6 +171,12 @@ from distrib_la.local_lu import (LOCAL_LU_ROUTE, lu_solve_local, solve_local, ro
                                tri_solve_local)
 from distrib_la.tolerance import ROUNDOFF_MARGIN, roundoff_tol
 from distrib_la.nonnegative import solve_nonnegative_quadratic
+from distrib_la.chol_qr import (
+    batched_chol_qr2,
+    batched_gram_right_svd,
+    batched_hermitian_subspace_eigh,
+    distributed_chol_qr2,
+)
 
 __all__ = [
     "solve_nonnegative_quadratic",
@@ -211,4 +217,7 @@ __all__ = [
     "probe_target", "has_target", "dial_key",
     # round-off tolerance of every linear-algebra check
     "roundoff_tol", "ROUNDOFF_MARGIN",
+    # backend-neutral batched and distributed 2-pass Cholesky-QR
+    "batched_chol_qr2", "batched_gram_right_svd",
+    "batched_hermitian_subspace_eigh", "distributed_chol_qr2",
 ]
