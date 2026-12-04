@@ -1,6 +1,8 @@
 """P4 GPU / multi-device regression tests for Sprint 2 Worker 3 cold-compile & screening fixes."""
 from __future__ import annotations
 
+import runtime
+
 import jax
 import jax.numpy as jnp
 import numpy as np
