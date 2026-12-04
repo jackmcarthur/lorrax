@@ -88,7 +88,7 @@ def test_band_request_every_tool(tmp_path, monkeypatch, request_lines, expected)
     wfn_r = SimpleNamespace(nelec=18, nbands=304, fft_grid=(4, 4, 4),
                             symmetry=lambda: sym)
     centroids = SimpleNamespace(centroid_indices=np.zeros((1, 3), dtype=int),
-                                orbit_closed=True, n_rmu=1)
+                                lattice=(4, 4, 4), orbit_closed=True, n_rmu=1)
     monkeypatch.setattr(restart_bundle, "_require_current", lambda f: None)
     monkeypatch.setattr(wfn_loader, "WfnLoader", lambda path, **k: wfn_r)
     monkeypatch.setattr(file_io.qp_wfn, "authenticate_restart_qp_state_source_for_wfn",
