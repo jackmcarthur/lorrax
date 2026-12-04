@@ -151,3 +151,53 @@ def test_delivered_held_reciprocity_compares_w_and_derivative_in_both_layouts():
                 jax.device_put(np.ones_like(p,bool),vec),jax.device_put(z,NamedSharding(mesh,P())))
             np.testing.assert_allclose(got,expected,atol=1.e-13)
     assert expected[1].min() > 1.e-3
+
+
+def test_trim_gauge_requires_full_physical_q_and_every_source_field():
+    from gw.tangential_tail import trim_gauge
+    full = [0, 1, 21, 129]  # Gamma, (0,0,1/6), (0,1/2,1/2), (1/2,1/2,1/2)
+    samples = [0, 1, 2]
+    rows = [dict(q_parent=q, q_full=f, sample=j, Wc=2.e-13, dWc_ds=6.e-12)
+            for q, f in enumerate(full) for j in samples]
+    # An accidentally symmetric generic q; a TRIM with a non-real input gauge;
+    # and a complete self-negative boundary q with moderately conditioned slopes.
+    rows[0]['Wc'] = .1
+    roots = {str(q): 1.e-14 for q in range(4)}
+    gauges = trim_gauge(full, (6, 6, 6), samples, rows[:-1], roots, 1.e-8)
+    assert 1 not in gauges
+    assert [gauges[q]['applied'] for q in (0, 2, 3)] == [False, True, False]
+    roots['2'] = .01
+    assert not trim_gauge(full, (6, 6, 6), samples, rows, roots, 1.e-8)[2]['applied']
+
+
+def test_positive_trim_factors_equal_operator_average_and_leave_generic_q_complex():
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from gw.tangential_tail import _real_trim_program
+    ndev = 4 if len(jax.devices()) >= 4 else 1
+    mesh = Mesh(np.array(jax.devices()[:ndev]).reshape((2, 2) if ndev == 4 else (1, 1)), ('x','y'))
+    rng = np.random.default_rng(252)
+    original = rng.normal(size=(4, 6, 4)) + 1j*rng.normal(size=(4, 6, 4))
+    energy = np.tile([.04, .08, .08, .5], (4, 1))
+    active = np.ones((4, 4), bool)
+    active[1, -1] = False
+    flags = np.array([True, False, True, False])
+    def values(b, p, on, z, derivative):
+        c = np.where(on, 1/(z*z-p), 0)
+        if derivative:
+            c = -c**2
+        return (b*c[:, None, :]) @ b.conj().swapaxes(-2, -1)
+    with jax.enable_x64(True):
+        for local in (True, False):
+            vec = NamedSharding(mesh, P(('x','y')) if local else P())
+            mat = vec if local else NamedSharding(mesh, P(None, 'x', 'y'))
+            args = (jax.device_put(original, mat), *(jax.device_put(a, vec) for a in (energy, active, flags)))
+            b, p, on = map(np.asarray, _real_trim_program(mesh, local, 8)(*args))
+            np.testing.assert_array_equal(on.sum(axis=1), active.sum(axis=1)*np.where(flags, 2, 1))
+            np.testing.assert_array_equal(b[0].imag, 0.)
+            np.testing.assert_array_equal(b[3, :, :4], original[3])
+            assert np.all(p[on] > 0)
+            for z in (.18j, .27+.06j):
+                for derivative in (True, False):
+                    raw = values(original, energy, active, z, derivative)
+                    wanted = np.where(flags[:, None, None], (raw+raw.swapaxes(-2, -1))/2, raw)
+                    np.testing.assert_allclose(values(b, p, on, z, derivative), wanted, rtol=2.e-14, atol=3.e-13)

@@ -211,6 +211,69 @@ def required_tail_counts(model, poles, active, recipe, *, mesh, local, budget, r
     return width
 
 
+def trim_gauge(full_ids, grid, samples, measured, roots, threshold):
+    """Certify the ordinary transpose only at physical TRIM, in the actual input basis."""
+    samples = set(map(int, samples))
+    by_q = {}
+    for row in measured or ():
+        by_q.setdefault((int(row['q_parent']), int(row['q_full'])), {})[int(row['sample'])] = row
+    out = {}
+    for q, full in enumerate(full_ids):
+        cell = np.unravel_index(int(full), grid)
+        if any(2*i % n != 0 for i, n in zip(cell, grid)):
+            continue
+        fields = by_q.get((q, int(full)), {})
+        records = [fields[i] for i in sorted(samples.intersection(fields))]
+        root = (roots or {}).get(str(q))
+        peak = max((max(r['Wc'], r['dWc_ds']) for r in records), default=None)
+        finite = all(np.isfinite(r[k]) for r in records for k in ('Wc', 'dWc_ds'))
+        use = (root is not None and np.isfinite(root) and root <= threshold and
+               samples == set(fields) and peak is not None and finite and peak <= threshold)
+        out[q] = dict(applied=bool(use), q_full=int(full), samples=len(records),
+                      expected=len(samples), coulomb_root_relative=root,
+                      maximum_input_relative=peak, threshold=threshold)
+    return out
+
+
+@lru_cache(maxsize=None)
+def _real_trim_program(mesh, local, width):
+    from gw.tangential_local import BATCH
+    face = NamedSharding(mesh, P(None, 'x', 'y'))
+    rep = NamedSharding(mesh, P())
+
+    def core(factor, poles, active, which):
+        # b=x+iy gives (bb†+(bb†)^T)/2 = xx^T+yy^T.  Keep both real
+        # directions at the original pole. The other q's complex residues pass through.
+        cols = jnp.arange(width)[None, :]
+        index = jnp.where(which[:, None], cols // 2, cols)
+        gather = jnp.minimum(index, poles.shape[-1]-1)
+        live = (index < poles.shape[-1]) & jnp.take_along_axis(active, gather, 1)
+        b = _matrix_take_columns(factor, gather, None if local else face)
+        pair = jnp.where((cols % 2)[:, None, :] == 0, b.real, b.imag)
+        b = jnp.where(which[:, None, None], pair, b)
+        p = jnp.take_along_axis(poles, gather, 1)
+        return jnp.where(live[:, None, :], b, 0), jnp.where(live, p, 1), live
+    if local:
+        return jax.jit(jax.shard_map(core, mesh=mesh, in_specs=(P(BATCH),)*4,
+                                     out_specs=P(BATCH), check_vma=False))
+    return jax.jit(core, out_shardings=(face, rep, rep))
+
+
+def close_trim_round(model, poles, active, which, *, mesh, local, budget, row, column_extent):
+    from gw.tangential_execution import compiled_for, price_round
+    from gw.tangential_local import BATCH
+    if not np.any(which):
+        return model, (poles, active)
+    width = column_extent(int(np.max(active.sum(axis=1) * np.where(which, 2, 1))))
+    flags = jax.device_put(np.asarray(which), NamedSharding(mesh, P(BATCH) if local else P()))
+    args = (*model, flags)
+    exe = compiled_for(_real_trim_program(mesh, local, width), args)
+    price_round(exe, mesh, budget.ledger.price(row), whole=local)
+    result = exe(*args)
+    vectors = jax.device_get(jax.device_put(result[1:], NamedSharding(mesh, P())))
+    return result, vectors
+
+
 @lru_cache(maxsize=None)
 def _reciprocity_program(mesh, local):
     """Measure delivered W and dW/ds at one held node at a time, retaining only scalars."""

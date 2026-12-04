@@ -198,7 +198,14 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
         eig = budget.eigenplan(n) if execution != 'face' else None
         receipts, factors, store_poles, store_counts, placed = {}, [], [], [], []
         common_tail = recipe.get('tail_compression', {}).get('policy') == 'common_trace'
-        required_counts = {}
+        required_counts, original_low_counts = {}, {}
+        trim = {}
+        if common_tail and not ordered:
+            from gw.tangential_tail import trim_gauge
+            trim = trim_gauge(header["q_irr_full_idx"], (int(meta.nkx), int(meta.nky), int(meta.nkz)),
+                (*recipe["fit_ids"], *recipe["held_ids"]), bank.get("trim_input_gauge"),
+                bank.get("trim_coulomb_root_gauge"), gates["model_reciprocity"]["threshold"]["model_relative_max"])
+
         receipt_entry_start = 0
 
         def retained_models(skip=None):
@@ -428,14 +435,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 budget.batch_width = len(ids)
                 model_row = budget.plan(side, phase="model", sample_batch=len(held_ids))
                 budget.live((*round_model, *round_signed, qi))
-                if common_tail:
-                    from gw.tangential_tail import required_tail_counts
-                    with phase('common_tail_selection'):
-                        required = required_tail_counts(round_model, poles, active, recipe,
-                            mesh=mesh_xy, local=execution == 'local', budget=budget,
-                            row=model_row, column_extent=column_extent)
-                    required_counts.update((q, int(k)) for q, k in zip(ids[:real], required[:real]))
-                elif 'tail_compression' in recipe:
+                if not common_tail and 'tail_compression' in recipe:
                     from gw.tangential_tail import reduce_tail_round
                     before_tail = active.sum(axis=-1)
                     with timing.section('spole.separated_tail'):
@@ -540,6 +540,25 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                                    recipe_version=recipe['recipe_version'], recipe_hash=recipe['recipe_hash'])
                     receipts[q] = receipt
                 receipt_entry_start = len(ledger.entries)
+            if common_tail:
+                from gw.tangential_tail import close_trim_round, required_tail_counts
+                with phase('common_tail_selection'):
+                    cutoff2 = (recipe['tail_compression']['cutoff_ev'] / RYD_TO_EV)**2
+                    low = (active & (poles <= cutoff2)).sum(axis=1)
+                    original_low_counts.update((q, int(k)) for q, k in zip(ids[:real], low[:real]))
+                    bank_gauge = np.asarray([trim.get(q, {}).get('applied', False) for q in ids])
+                    # The raw checks are complete. Only the positive model enters the far Gram.
+                    round_signed = qi = vectors = None
+                    budget.live(round_model)
+                    round_model, (poles, active) = close_trim_round(round_model, poles, active,
+                        bank_gauge, mesh=mesh_xy, local=execution == 'local', budget=budget,
+                        row=model_row, column_extent=column_extent)
+                    budget.live(round_model)
+                    required = required_tail_counts(round_model, poles, active, recipe,
+                        mesh=mesh_xy, local=execution == 'local', budget=budget,
+                        row=model_row, column_extent=column_extent)
+                    counts = active.sum(axis=1, dtype=np.int64)
+                    required_counts.update((q, int(k)) for q, k in zip(ids[:real], required[:real]))
             with phase("export_prepare"):
                 # The sorted model is an active prefix: keep the round's widest K, then restore to the face.
                 width = column_extent(int(counts[:real].max()))
@@ -604,11 +623,14 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         passed=reciprocity_row_verdict(check), reason='delivered common-width W and dW/ds at held nodes')
                     receipts[q]['gate_operator'] = 'unreduced parent except delivered model_reciprocity'
                     row = receipts[q]['constructor']
-                    parent_distinct = row['J']
+                    parent_distinct, original_count = row['J'], int(row['K'][0])
                     row['diagnostic_operator'] = 'unreduced parent except delivered K, J, storage and reciprocity'
                     row.update(K=[count], J=int(np.unique(poles[slot, active[slot]]).size),
                                storage_bytes=count*(16*logical_n + 8))
-                    row['positive_tail'] = dict(parent_count=int(store_counts[i][slot]),
+                    row['positive_tail'] = dict(parent_count=original_count,
+                        gram_input_count=int(store_counts[i][slot]), parent_low_count=original_low_counts[q],
+                        copied_low_count=original_low_counts[q]*(2 if trim.get(q, {}).get('applied') else 1),
+                        trim_real_gauge=trim.get(q),
                         parent_distinct_poles=parent_distinct, minimum_count=required_counts[q],
                         common_target=target, delivered_count=count,
                         positive_branch_absolute_bound_ry=float(bound[slot]),

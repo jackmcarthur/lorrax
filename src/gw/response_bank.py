@@ -1581,6 +1581,16 @@ def _receipt(stage, census, bank_io):
 
 def _finish_receipt(receipt, meta, header, started):
     _resolve_reciprocity(receipt)
+    roots = receipt.pop("_trim_roots", {})
+    if roots:
+        values = np.asarray(jnp.stack(list(roots.values())))
+        receipt["trim_coulomb_root_gauge"] = {str(q): float(v) for q, v in zip(roots, values)}
+    pending = receipt.pop("_trim_fields", [])
+    if pending:
+        defects = np.asarray(jnp.stack([fields for _, _, _, fields in pending]))
+        receipt["trim_input_gauge"] = [
+            dict(q_parent=q, q_full=full, sample=sample, Wc=float(w), dWc_ds=float(dw))
+            for (q, full, sample, _), (w, dw) in zip(pending, defects)]
     receipt["seconds"]["total"] = time.monotonic()-started
     receipt["bank_complete"] = bool(header["complete"])
     receipt["capacity"] = meta.tangential_capacity.receipt()
@@ -1940,6 +1950,19 @@ def _reciprocity_scalars_kernel(mesh):
         scale = jnp.max(jnp.abs(value), axis=(-2, -1))
         return defect / jnp.where(scale > 0, scale, 1)
     return kernel
+
+
+@lru_cache(maxsize=None)
+def _trim_field_program(mesh):
+    from common.collectives import transpose_xy
+
+    @jax.jit
+    def measure(w, dw):
+        def defect(a):
+            return (jnp.linalg.norm(a-transpose_xy(a, mesh)) /
+                    jnp.maximum(jnp.linalg.norm(a), jnp.finfo(jnp.float64).tiny))
+        return jnp.stack((defect(w), defect(dw)))
+    return measure
 
 
 def _reciprocity_census(receipt, value, z_batch, q_full, parent, meta):
@@ -3202,6 +3225,9 @@ def produce_sample_bank(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_i
         # ordered=True stores the physical orientation W_q = FT_q[W].
         ordered = vertex is not None or not bool(sym.trs_allowed)
         tr_odd_census = bool(config.debug.sigma_freq_debug_output)
+        certify_trim = (not ordered and sample_plan.get("tail_compression", {}).get("trim_closure")
+                        == "verified-real-charge-v1")
+
         if ordered != bool(header.get("ordered")):
             raise ValueError("GATE response_representation: got: a bank whose ordered layout disagrees "
                              "with the measured time reversal; fix: rebuild the bank")
@@ -3552,6 +3578,20 @@ def produce_sample_bank(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_i
                            if partner else direct_head["dWc_ds"][sample])
             slope = gamma_add(slope, coefficient)
             value = gamma_add(value, head_update)
+        if certify_trim and not partner:
+            # Inspect the original dense operators while both fields still exist,
+            # including real-line samples normally retained only as action panels.
+            from common.collectives import xy_tile_mesh
+            for iq in range(q0, q1):
+                full = int(qids[iq])
+                if _self_negative(full, meta):
+                    roots_measured = receipt.setdefault("_trim_roots", {})
+                    if iq not in roots_measured:
+                        root = _parent_row(h, iq-q0, mesh_xy)
+                        roots_measured[iq] = _trim_field_program(xy_tile_mesh(root))(root, root)[0]
+                    fields = tuple(_parent_row(a, iq-q0, mesh_xy) for a in (value, slope))
+                    measured = _trim_field_program(xy_tile_mesh(fields[0]))(*fields)
+                    receipt.setdefault("_trim_fields", []).append((iq, full, sample, measured))
         if need_value and not partner:
             if vertex is not None:
                 _photon_sample_norms(receipt,value,q0,sample,bank_io["photon_layout"],mesh_xy)
