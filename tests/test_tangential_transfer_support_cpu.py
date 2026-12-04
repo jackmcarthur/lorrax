@@ -277,3 +277,10 @@ def test_ordered_optical_refuses_unsupported_input_before_spatial_setup(tmp_path
                                "sigma_w_accuracy = ordered_optical", *opts]))
     with pytest.raises(ValueError, match="one_shot_dft, w_rpa and head_correction = off"):
         read_lorrax_input(str(deck))
+
+
+def test_optical_window_preserves_existing_positional_sigma_config():
+    from gw.gw_config import DynamicSigmaConfig
+    sigma=DynamicSigmaConfig(None,None,.1,.25,3.,True,"cover","mpa","production","contour_deformation",192)
+    assert sigma.frequency_integration == "contour_deformation" and sigma.cd_imaginary_nodes == 192
+    assert sigma.w_qp_window_ev == (-2.5,2.5)
