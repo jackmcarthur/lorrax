@@ -99,7 +99,8 @@ def coulomb_table(deck, wfn, qpts, miller) -> np.ndarray:
     ``compute_all_V_q_g_flat`` builds it.  The one slot that table leaves at zero, ``q + G = 0``, is a separate
     rank-1 term in GW with the bare head ``vhead`` (deck) or the kernel's own q -> 0 cell average
     (``q0_average``: Sobol + optional analytic sphere in 3D, the exact Wigner-Seitz polygon on a slab); it is
-    given that value / Omega here, so the head pair densities weigh in J as they do in Sigma_x.
+    given that value / Omega here, so the head pair densities weigh in J as they do in Sigma_x; with
+    ``head_correction = off`` (no Gamma contribution in the run) it stays zero, as in the run.
 
     Refuses ``GATE refine_coulomb_settings`` for a deck setting this kernel does not reproduce: no deck,
     ``sys_dim`` other than 2 or 3, ``use_bgw_vcoul``, ``mc_average_placement`` other than ``off``,
@@ -139,7 +140,7 @@ def coulomb_table(deck, wfn, qpts, miller) -> np.ndarray:
                           vcoul_cutoff_ry=cutoff, v_head_fn=head_fn)
     v = np.array(np.real(v), dtype=np.float64)
     zero = np.all(np.abs(qpts[:, None, :] + miller[None, :, :]) < 1e-12, axis=-1)          # q + G = 0 slots
-    if np.any(zero):
+    if np.any(zero) and str(deck.get("head_correction", "full")).strip().lower() != "off":
         vhead = deck.get("vhead")
         if vhead is None:
             vhead = get_kernel(sys_dim).q0_average(
