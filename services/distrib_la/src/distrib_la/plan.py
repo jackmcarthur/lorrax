@@ -157,7 +157,7 @@ _SCAN_CACHE: dict = {}
 
 
 def scan_signature(op: str, backend: str, mesh: Mesh, ops, kwargs,
-                   extra=()) -> int | None:
+                   extra=()) -> tuple | None:
     """A hashable identity for a compiled batched scan, or ``None``.
 
     ``None`` means "this call cannot be keyed" — an unhashable keyword — and
@@ -165,10 +165,13 @@ def scan_signature(op: str, backend: str, mesh: Mesh, ops, kwargs,
     is always safe; guessing a key is not.
     """
     try:
-        return hash((
+        key = (
             op, backend, mesh_key(mesh), BATCHED_SCAN_UNROLL, extra,
             tuple((tuple(x.shape), str(x.dtype)) for x in ops),
-            tuple(sorted((k, repr(v)) for k, v in kwargs.items()))))
+            tuple(sorted((k, v if isinstance(v, (bool, int, float, str, type(None))) else repr(v))
+                         for k, v in kwargs.items())))
+        hash(key)
+        return key
     except TypeError:
         return None
 
@@ -427,7 +430,8 @@ def place(op, mesh, nb, n, dtype, room, provider, mesh_bytes, phase="all", *,
     refuses by name a fallback over ``room`` (no route fits).
     """
     x, y = int(mesh.shape["x"]), int(mesh.shape["y"])
-    ranks, gathered = x * y, _gathered_admitted(mesh, (n, n), dtype, room)
+    ranks = x * y
+    gathered = False if (phase == "first" or op == "normal_eigh") else _gathered_admitted(mesh, (n, n), dtype, room)
     platform = mesh_platform(mesh)
     if n % x == 0 and n % y == 0:
         per_rank = -(-nb // ranks)
@@ -457,12 +461,29 @@ def _gathered_admitted(mesh, shape, dtype, room=None) -> bool:
     it is priced compiled in the same room.  cuSOLVERMp 0.9.1 left n 30000 (run30k) with no
     correct attempt short of this one."""
     from distrib_la.workspace import local_eigh_workspace
+    n = int(shape[-1])
+    item = np.dtype(dtype).itemsize
+    extra = int(local_eigh_workspace(mesh, 1, n, dtype))
+    # Sound analytical brackets around compiled_bytes(_gathered_program(mesh), ...) + extra:
+    # avoids a ~0.84 s cold XLA compile when the decision is unambiguous, while falling
+    # through to exact compiled pricing inside the boundary band (preserving 1-byte exactness).
+    lower = (2 if int(mesh.size) > 1 else 1) * n * n * item + extra
+    upper = 8 * n * n * item + (32 << 20) + extra
+    if upper <= GATHERED_EIGH_BYTES:
+        return True
+    if room is None:
+        if lower > GATHERED_EIGH_BYTES:
+            return False
+    else:
+        if room_test(lambda r, ub=upper: r is not None and ub <= r, room):
+            return True
+        if lower > GATHERED_EIGH_BYTES and not room_test(lambda r, lb=lower: r is not None and lb <= r, room):
+            return False
     need = (compiled_bytes(_gathered_program(mesh), mesh, tuple(int(v) for v in shape), dtype)
-            + local_eigh_workspace(mesh, 1, int(shape[-1]), dtype))
-    return need <= GATHERED_EIGH_BYTES or room_test(lambda r: r is not None and need <= r, room)
+            + extra)
+    return need <= GATHERED_EIGH_BYTES or room_test(lambda r, nd=need: r is not None and nd <= r, room)
 
 
-@lru_cache(maxsize=None)
 def _reshard_stack_program(op: str, mesh: Mesh, shape: tuple, dtype: str, rounds: int, phase: str, cut=None,
                            gathered=False):
     """The jitted route-(c) program for one face stack and ``phase`` (:data:`PHASES`).
@@ -477,6 +498,14 @@ def _reshard_stack_program(op: str, mesh: Mesh, shape: tuple, dtype: str, rounds
     distrib_la_result_check). ``normal_eigh`` (polar's right singular
     vectors) returns ``(values, vectors)`` and is not probe-checked here.
     """
+    canon_gathered = False if (phase == "first" or op == "normal_eigh") else bool(gathered)
+    return _reshard_stack_program_cached(
+        op, mesh, tuple(shape), str(dtype), int(rounds), phase, cut, canon_gathered)
+
+
+@lru_cache(maxsize=None)
+def _reshard_stack_program_cached(op: str, mesh: Mesh, shape: tuple, dtype: str, rounds: int,
+                                  phase: str, cut, gathered: bool):
     from distrib_la._batch_reshard import reshard_rounds_call
     from distrib_la._result_check import checked, eigh_layout
     solve = partial(reshard_rounds_call, op, mesh, rounds=int(rounds))
@@ -630,8 +659,50 @@ _LIBRARY_PLANS: dict = {}
 def _program_bytes(fn, abstract) -> int | None:
     """Per-device bytes a compiled program allocates beside its arguments: XLA's
     ``memory_analysis`` temp + output, less the outputs aliased to arguments.  None where the
-    backend reports no analysis."""
-    return _analysis_bytes(jax.jit(fn).lower(*abstract).compile())
+    backend reports no analysis.
+
+    Runs inside :func:`distrib_la._cusolvermp.pricing_only` so abstract pricing compiles
+    never bootstrap a live NCCL/cuSOLVERMp context; reuses :func:`_executable` when ``fn``
+    is already a canonical ``jax.jit`` program.
+    """
+    from distrib_la._cusolvermp import pricing_only
+    with pricing_only():
+        if hasattr(fn, "lower"):
+            return _analysis_bytes(_executable(fn, abstract))
+        return _analysis_bytes(jax.jit(fn).lower(*abstract).compile())
+
+
+def workspace_bytes_per_rank(plan, op, shapes, dtype, *, checked=False) -> int:
+    """Dense-plan scratch allocated outside compiled buffers.
+
+    Delegates to :func:`distrib_la.workspace.workspace_bytes_per_rank`, except that
+    on a ``linalg=local`` CUDA run a pricing query for a ``cusolvermp`` eigh plan uses
+    the sound single-GPU ``cusolverDn`` hardware upper bound (``ctx=0``) rather than
+    bootstrapping a live ~1.65 GB/rank cuSOLVERMp NCCL context that never executes.
+    """
+    from distrib_la import _cusolvermp, workspace as _ws
+    if (op == "eigh" and isinstance(plan, Plan) and plan.backend == "cusolvermp"
+            and mesh_platform(plan.mesh) == "CUDA"
+            and not _cusolvermp.has_context(plan.mesh)):
+        from lxkit import memory
+        if memory.run().get("linalg") == "local":
+            norm_shapes = _ws._shapes(shapes)
+            dt = np.dtype(dtype)
+            if dt not in (np.dtype("float64"), np.dtype("complex128")):
+                raise TypeError("workspace query supports float64 and complex128")
+            if (len(norm_shapes) != 1 or len(norm_shapes[0]) not in (2, 3)
+                    or norm_shapes[0][-2] != norm_shapes[0][-1]):
+                raise ValueError("eigh shapes must be ((n,n),) or ((batch,n,n),)")
+            n = int(norm_shapes[0][-1])
+            if plan.n is not None and plan.n != n:
+                raise ValueError("eigh shape differs from the planned n")
+            px, py = int(plan.mesh.shape["x"]), int(plan.mesh.shape["y"])
+            if len(norm_shapes[0]) == 3 and plan.known_route(norm_shapes[0], dt) == ROUTE_BATCH_RESHARD:
+                return _ws.workspace_bytes_per_rank(plan, op, shapes, dtype, checked=checked)
+            if n % px or n % py:
+                raise ValueError("eigh shape must tile the plan mesh")
+            return int(_ws.local_eigh_workspace(plan.mesh, 1, n, dt))
+    return _ws.workspace_bytes_per_rank(plan, op, shapes, dtype, checked=checked)
 
 
 def _analysis_bytes(executable) -> int | None:
@@ -1577,11 +1648,18 @@ class Plan:
                 self.op, _resolve.mesh_platform(self.mesh), self.budget_bytes))
             if rounds is not None and key == "many":
                 call = functools.partial(call, rounds=int(rounds))      # Plan._decide's
+        if call is not None and self.op == "eigh" and self.backend == "cusolvermp" and key == "one":
+            # Row-major unified context: ask distributed_eigh for true column eigenvectors
+            # directly (local transpose only, skipping _eigh_columns' distributed transpose).
+            call = partial(call, _columns=True)
+            post = lambda _b, lam, Q: (lam, Q)
+        else:
+            post = spec["post"]
         if call is None or self.op not in ("eigh", "solve_lu"):
-            return call, spec["post"]
+            return call, post
         if self.op == "solve_lu":
             return self._checked_solve(call), None
-        return self._checked_eigh(call, spec["post"]), None
+        return self._checked_eigh(call, post), None
 
     def _is_checked(self):
         """An FFI eigh or LU solve: its result comes back checked, with a failure flag."""
@@ -1605,8 +1683,9 @@ class Plan:
         mesh = self.mesh
 
         def program(phase, donate):
+            gathered = False if phase == "first" else self._gathered(ops)
             key = scan_signature(self.op, self.backend, mesh, ops, kwargs,
-                                 extra=(tag, phase, self._gathered(ops)))
+                                 extra=(tag, phase, gathered))
             return cached_scan(key, lambda: jax.jit(
                 lambda *o: fn(*o, mesh=mesh, _phase=phase, **kwargs),
                 donate_argnums=donate))
@@ -1665,7 +1744,7 @@ class Plan:
             # A gathered local solve, where the whole matrix, its vectors and the
             # solver's copy fit GATHERED_EIGH_BYTES, or with its workspace the plan's
             # room, on every rank (_gathered_admitted; priced in the same room).
-            if _gathered_admitted(mesh, A.shape[-2:], A.dtype, self.budget_bytes):
+            if _phase != "first" and _gathered_admitted(mesh, A.shape[-2:], A.dtype, self.budget_bytes):
                 attempts.append(partial(_gathered_eigh, mesh=mesh))
             # An eager call's first program holds the first attempt; its retry
             # program the rest (Plan._program). A traced call holds them all.
@@ -1872,9 +1951,11 @@ class Plan:
         shape, dtype, site = tuple(int(v) for v in A.shape), str(A.dtype), call_site()
 
         def program(phase, r=rounds):
+            gathered = (False if (phase == "first" or op == "normal_eigh")
+                        else _gathered_admitted(self.mesh, shape[-2:], dtype, self.budget_bytes))
             return _reshard_stack_program(op, self.mesh, shape, dtype, int(r), phase,
                                           cut if cut is None or callable(cut) else float(cut),
-                                          _gathered_admitted(self.mesh, shape[-2:], dtype, self.budget_bytes))
+                                          gathered)
         if op == "normal_eigh":
             return program("all")(A)
         if isinstance(A, jax.core.Tracer):
@@ -1991,8 +2072,9 @@ class Plan:
 
             return jax.jit(_scanned)
 
+        gathered = False if phase == "first" else self._gathered(ops)
         key = scan_signature(self.op, self.backend, mesh, ops, kwargs,
-                             extra=(phase, self._gathered(ops)))
+                             extra=(phase, gathered))
         return cached_scan(key, _build)(*ops)
 
 

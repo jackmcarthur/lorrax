@@ -15,6 +15,7 @@ Section docstrings from the merged modules follow inline.
 from __future__ import annotations
 
 import atexit
+from contextlib import contextmanager
 import ctypes
 import logging
 import math
@@ -84,6 +85,23 @@ _CTX_LOCK = threading.Lock()
 _CTX_CACHE: Dict[MeshKey, int] = {}
 #: (p, q, layout) -> the context's FFI ``ctx_key`` (loader.context_key).
 _CTX_KEYS: Dict[MeshKey, int] = {}
+_PRICING_TLS = threading.local()
+
+
+@contextmanager
+def pricing_only():
+    """Suppress live NCCL/cuSOLVERMp context creation while compiling for pricing only."""
+    prev = getattr(_PRICING_TLS, "depth", 0)
+    _PRICING_TLS.depth = prev + 1
+    try:
+        yield
+    finally:
+        _PRICING_TLS.depth = prev
+
+
+def has_context(mesh: Mesh, *, col_major: bool = False) -> bool:
+    """True when this mesh's cuSOLVERMp context is already open in this process."""
+    return _ctx_key(mesh, col_major) in _CTX_CACHE
 
 
 def _ctx_config(key: MeshKey) -> str:
@@ -128,12 +146,13 @@ def _make_ctx(mesh: Mesh, col_major: bool) -> int:
         p=p, q=q, grid_layout_col_major=col_major))
 
 
-def get_or_init_context(mesh: Mesh, *, col_major: bool = True) -> int:
+def get_or_init_context(mesh: Mesh, *, col_major: bool = False) -> int:
     """The opaque int handle for the cuSOLVERMp context of this mesh.
 
     Thread-safe.  On first call for a given (p, q, layout), bootstraps a
     new NCCL communicator + cusolverMp handle + grid via a collective
-    across all JAX processes.
+    across all JAX processes.  Defaults to row-major (``col_major=False``)
+    so eigh, LU, Cholesky and subspace ops share ONE process-lifetime context.
     """
     key = _ctx_key(mesh, col_major)
     with _CTX_LOCK:
@@ -146,15 +165,20 @@ def get_or_init_context(mesh: Mesh, *, col_major: bool = True) -> int:
         return h
 
 
-def context_key(mesh: Mesh, *, col_major: bool = True) -> int:
+def context_key(mesh: Mesh, *, col_major: bool = False) -> int:
     """The FFI ``ctx_key`` attribute of this mesh's cuSOLVERMp context.
 
     A pure function of (p, q, layout), identical on every rank and in every
     run, so a module that carries it stays cacheable; the native handler
-    resolves it to the live context this call ensured and bound.
+    resolves it to the live context this call ensured and bound.  Inside
+    :func:`pricing_only` (abstract ``lower().compile()`` never executed),
+    returns the deterministic key without bootstrapping NCCL/cuSOLVERMp.
     """
+    key = _ctx_key(mesh, col_major)
+    if getattr(_PRICING_TLS, "depth", 0) > 0:
+        return loader.context_key(_ctx_config(key))
     get_or_init_context(mesh, col_major=col_major)
-    return _CTX_KEYS[_ctx_key(mesh, col_major)]
+    return _CTX_KEYS[key]
 
 
 def _atexit_teardown() -> None:
@@ -240,8 +264,8 @@ _mesh_key = mesh_key
 # r's local block c to global block c*p + r.  Rows and columns get the same
 # Pi (square grid), so the eigenvalues are A's and the eigenvector components
 # read back in A's order with no data movement.  The eigenvalue index is laid
-# out the same way, so _cyclic_rows_to_block puts Q's rows back in ascending
-# order (one all_to_all over 'x', n^2/P per rank).  The tridiagonalization
+# out the same way, so cyclic_to_block puts Q's eigenvalue index back in
+# ascending order (one all_to_all over 'y', n^2/P per rank).  The tridiagonalization
 # then keeps every rank busy as the trailing matrix shrinks.  Measured (c128,
 # median s, one tile per rank -> mb 250, the un-permute included):
 #   P16  n 16000: 17.50 -> 10.59   8000: 4.46 -> 3.56   4000: 1.43 -> 1.38
@@ -458,12 +482,6 @@ def retry_block(n: int, p: int) -> int | None:
     return next((d for d in range(block // 2, 7, -1) if local % d == 0), None)
 
 
-def _cyclic_rows_to_block(Q, *, n: int, p: int, mb: int):
-    """Inside a shard_map: put rows held block-cyclically over 'x' in order
-    (:func:`distrib_la._cyclic.cyclic_to_block` on ``'x'``)."""
-    return cyclic_to_block(Q, n=n, p=p, mb=mb, axis="x")
-
-
 def _validate_mesh(mesh: Mesh):
     if "x" not in mesh.axis_names or "y" not in mesh.axis_names:
         raise ValueError(
@@ -483,6 +501,7 @@ def distributed_eigh(
     compute_evecs: bool = True,
     block: int | None = None,
     side: int | None = None,
+    _columns: bool = False,
 ) -> Tuple[jax.Array, jax.Array]:
     """Distributed Hermitian eigendecomposition via cuSOLVERMp.
 
@@ -559,7 +578,9 @@ def distributed_eigh(
 
     # --- one-time setup per process (lazy, cached) ------------------------
     loader.get_lib("CUDA")                  # load the .so, register targets
-    ctx_key = context_key(mesh)  # NCCL + cal_comm + cusolverMp
+    # Unified row-major grid: shares the single process-lifetime cuSOLVERMp
+    # context with LU, Cholesky and subspace ops (saves ~1.65 GB/rank HBM).
+    ctx_key = context_key(mesh, col_major=False)
 
     if side is None:
         side, default = solve_layout(n, p)
@@ -569,29 +590,16 @@ def distributed_eigh(
     if side < n or side % p or (side // p) % mb:
         raise ValueError(f"distributed_eigh: block {mb} does not divide the solve tile {side // p}")
 
-    # jit(shard_map(...)) with a per-signature cache — the shape EVERY other
-    # FFI wrapper in this package has.  This one was the exception: it
-    # called shard_map at eager top level with no jax.jit around it, and the
-    # exception was recorded rather than fixed (the note lived in
-    # dispatch.py:230).  An eager shard_map RE-TRACES on every call, so a
-    # caller that loops q paid one trace per matrix and got no cached
-    # executable; measured on the same construction with a CPU stand-in,
-    # 8 calls traced the body 8 times eagerly and ONCE under jit.
-    #
-    # It also matters for correctness of the batched dispatcher's serial
-    # fallback: that path is the one taken on CUDA, and it calls this
-    # wrapper Nq times.
     key = ("eigh", _mesh_key(mesh), A.dtype, n, side, mb, nb,
-           bool(compute_evecs), int(ctx_key))
+           bool(compute_evecs), bool(_columns), int(ctx_key))
     jit_eigh = _JIT_CACHE.get(key)
     if jit_eigh is None:
-        # Local output shapes + partition specs for shard_map.
         W_local = jax.ShapeDtypeStruct((side,), jnp.float64)    # replicated
         Q_local = jax.ShapeDtypeStruct((side // p, side // q), A.dtype)
-        # Attributes forwarded to the C++ handler.
         attrs = dict(n=side, mb=mb, nb=nb,
                      ctx_key=int(ctx_key),
                      compute_evecs=bool(compute_evecs))
+        across = tuple((r * p + c, c * p + r) for r in range(p) for c in range(p))
 
         @partial(shard_map,
                  mesh=mesh,
@@ -599,21 +607,24 @@ def distributed_eigh(
                  out_specs=(P(), P("x", "y")),
                  check_vma=False)
         def _call(local_A):
-            # The third result is the operand the solver destroys, aliased to
-            # the input (ABI 10): the handler solves in that buffer instead of
-            # a private copy in its scratch. Where the input is an
-            # intermediate (the checked chain's deflated copy) XLA hands its
-            # buffer over; where it is a caller's live array (a parameter
-            # this wrapper does not donate) XLA copies it first, so the
-            # caller's A is never written (EIGHMEM).
+            # Local transpose converts row-major tile A_{ix,iy} to col-major
+            # for the unified row-major grid (rank (ix,iy) -> grid (ix,iy)).
+            local_A_T = jnp.transpose(local_A, (1, 0))
             W, Q, _destroyed = jax.ffi.ffi_call(
                 _EIGH_TARGET, (W_local, Q_local, Q_local),
-                input_output_aliases={0: 2})(local_A, **attrs)
-            # Q's rows (axis 0, over 'x') are the eigenvalue index, which
-            # cuSOLVERMp lays out block-cyclically like A's; put them back
-            # in W's ascending order.
+                input_output_aliases={0: 2})(local_A_T, **attrs)
+            # Row-major view of col-major V: Q[v, u] = V[ix*L + u, iy*L + v].
+            # Axis 0 is the eigenvalue index (cyclic along 'y'); restore order.
             if mb != side // p:
-                Q = _cyclic_rows_to_block(Q, n=side, p=p, mb=mb)
+                Q = cyclic_to_block(Q, n=side, p=p, mb=mb, axis="y")
+            if _columns:
+                # True column eigenvectors V at P('x','y'): local transpose only,
+                # zero cross-diagonal matrix transpose.
+                return W, jnp.transpose(Q, (1, 0))
+            # Direct-caller raw layout (Q.conj().T == V): Q is V^T at P('y','x').
+            Q = jnp.conj(Q)
+            if p > 1:
+                Q = jax.lax.ppermute(Q, ("x", "y"), perm=across)
             return W, Q
 
         face = NamedSharding(mesh, P("x", "y"))
@@ -621,14 +632,12 @@ def distributed_eigh(
         def _padded(a):
             whole = jax.lax.with_sharding_constraint(pad_with_sentinels(a, side), face)
             W, Q = _call(whole)
-            W, Q = drop_sentinels(W, Q, n)
+            if _columns:
+                W, Q = W[side - n:], Q[:n, side - n:]
+            else:
+                W, Q = drop_sentinels(W, Q, n)
             return W, jax.lax.with_sharding_constraint(Q, face)
 
-        # NO donate_argnums / input_output_aliases, deliberately: this
-        # wrapper never donated its operand and distrib_la.plan.DONATES
-        # declares eigh as donating nothing.  Adding donation here would
-        # silently invalidate A for the caller — and the serial batched
-        # path slices A[q] out of a stack the next iteration still needs.
         jit_eigh = jax.jit(_call if side == n else _padded)
         _JIT_CACHE[key] = jit_eigh
 
@@ -1014,24 +1023,23 @@ def cholesky_handle_to_natural_L(L_handle: CusolverMpBatchedLowerL) -> jax.Array
     mesh = L_handle.mesh
     mb = L_handle.mb   # N/Px
     nb = L_handle.nb   # N/Py
+    key = ("to_natural", _mesh_key(mesh), L_handle.raw.dtype, L_handle.nbatch, mb, nb)
+    jit_fn = _JIT_CACHE.get(key)
+    if jit_fn is None:
+        @partial(shard_map, mesh=mesh,
+                 in_specs=P(None, "y", "x"),
+                 out_specs=P(None, "x", "y"),
+                 check_vma=False)
+        def _to_natural(L_raw_T):
+            L = jnp.transpose(L_raw_T, (0, 2, 1))
+            rows = jnp.arange(mb) + jax.lax.axis_index("x") * mb
+            cols = jnp.arange(nb) + jax.lax.axis_index("y") * nb
+            tril = (rows[:, None] >= cols[None, :]).astype(L.dtype)
+            return L * tril[None, :, :]
 
-    @partial(shard_map, mesh=mesh,
-             in_specs=P(None, "y", "x"),
-             out_specs=P(None, "x", "y"),
-             check_vma=False)
-    def _to_natural(L_raw_T):
-        # L_raw_T local bytes = L^T (row-major view of col-major L bytes).
-        # Swap inner dims to recover L in row-major (materialized copy).
-        L = jnp.transpose(L_raw_T, (0, 2, 1))
-        # Per-rank triangular mask: each rank owns the tile with global
-        # row range [x_idx*mb, (x_idx+1)*mb) and col range
-        # [y_idx*nb, (y_idx+1)*nb).  Entry kept iff global_row >= global_col.
-        rows = jnp.arange(mb) + jax.lax.axis_index("x") * mb
-        cols = jnp.arange(nb) + jax.lax.axis_index("y") * nb
-        tril = (rows[:, None] >= cols[None, :]).astype(L.dtype)
-        return L * tril[None, :, :]
+        jit_fn = _JIT_CACHE[key] = jax.jit(_to_natural)
 
-    return _to_natural(L_handle.raw)
+    return jit_fn(L_handle.raw)
 
 
 def batched_distributed_solve_lu(

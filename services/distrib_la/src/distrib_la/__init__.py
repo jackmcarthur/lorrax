@@ -118,17 +118,16 @@ from distrib_la.blocks import (diagonal_like, face_sharding, hermitian_block,
                                hermitian_part, join_columns, on_face)
 from distrib_la.subspace import plan_orthogonalization, plan_subspace, subspace_route, SUBSPACE_ROUTE
 from distrib_la.active_subspace import LocalSubspacePlan, plan_local_subspace
-from distrib_la.workspace import eigh_stack_bytes, eigh_stack_proposal, local_eigh_workspace, local_lu_workspace, lu_workspace_bytes, lu_workspace_model, lu_workspace_query, workspace_bytes_per_rank, matmul_workspace_bytes_per_rank, provider_contexts
+from distrib_la.workspace import eigh_stack_bytes, eigh_stack_proposal, local_eigh_workspace, local_lu_workspace, lu_workspace_bytes, lu_workspace_model, lu_workspace_query, matmul_workspace_bytes_per_rank, provider_contexts
 from distrib_la.loader import dial_key, has_target, probe_target
 from distrib_la.matmul import (
     MATMUL_BACKEND_CHOICES,
-    contract_faces,
     matmul,
     resolve_matmul_backend, route_bytes, staged_fits)
 from distrib_la.matmul_plan import GemmPlan, gemm_plan, local_gemm_plan
 from distrib_la._panel_matmul import batch_gram, panel_matmul
 from distrib_la._column_panels import column_norms, project_out, replicated_gram
-from distrib_la.plan import RoomExhausted, room_class, room_or_exhausted, room_test  # noqa: E402
+from distrib_la.plan import RoomExhausted, room_class, room_or_exhausted, room_test, workspace_bytes_per_rank  # noqa: E402
 from distrib_la.plan import (
     BATCHED_ROUTE_CHOICES,
     BATCHED_ROUTE_DEFAULT,
@@ -193,7 +192,7 @@ __all__ = [
     "right_singular_vectors", "leading_eigenvectors", "leading_eigenvectors_above",
     "retain_leading_eigenvectors",
     # distributed matrix multiplication
-    "matmul", "resolve_matmul_backend", "MATMUL_BACKEND_CHOICES", "contract_faces",
+    "matmul", "resolve_matmul_backend", "MATMUL_BACKEND_CHOICES",
     # planned N,N GEMM (trace-safe, for hot loops)
     "GemmPlan", "gemm_plan", "local_gemm_plan", "panel_matmul", "batch_gram",
     # in-place column-panel projection and the replicated Gram (flattened mesh)

@@ -25,8 +25,7 @@ from jax import shard_map
 from distrib_la.plan import (BATCHED_ROUTE_CHOICES, BATCHED_ROUTE_DEFAULT,
                              ROUTE_BATCH_RESHARD, ensure_sharding)
 
-__all__ = ["MATMUL_BACKEND_CHOICES", "matmul", "resolve_matmul_backend",
-           "contract_faces"]
+__all__ = ["MATMUL_BACKEND_CHOICES", "matmul", "resolve_matmul_backend"]
 
 MATMUL_BACKEND_CHOICES = (
     "auto", "off", "distributed", "cusolvermp", "cublasmp",
@@ -37,87 +36,6 @@ MATMUL_BACKEND_CHOICES = (
 _OP_CODE = {"N": 0, "T": 1, "C": 2}
 #: The face GEMM every platform resolves to: :func:`distrib_la.panel_matmul`.
 PANEL = "panel_matmul"
-
-
-def contract_faces(b_X, b_Y, weights, start, stop, *, mesh: Mesh,
-                   return_transpose: bool = False):
-    """Contract two row faces with replicated column weights, locally.
-
-    Parameters
-    ----------
-    b_X, b_Y
-        Matching arrays [b,m,Kcap] at P(None,'x',None) and
-        P(None,'y',None), or [b,mu,spin,Kcap] at
-        P(None,'x',None,None) and P(None,'y',None,None). The latter merge
-        mu*spin inside this service. No column or batch sharding is allowed.
-    weights
-        Complex [b,Kcap], replicated. Units are supplied by the caller;
-        the service adds no normalization or conjugation to these weights.
-    start, stop
-        Replicated integer [b] column bounds selecting [start,stop).
-        The caller resolves physical intervals and masks inactive columns.
-    mesh
-        Supplied mesh with axes ('x','y'). Both global linalg policies use
-        this same local operation; no provider is resolved or called.
-    return_transpose
-        Also return (conj(b_X)*weights) @ b_Y.T, at the same weights.
-
-    Returns
-    -------
-    W : jax.Array or tuple of jax.Array
-        [b,m,m] at P(None,'x','y'), (b_X*weights) @ b_Y.H, optionally
-        paired with its endpoint-transpose orientation. Each shard_map
-        body contains local GEMMs only, with no collective or provider call.
-    """
-    _mesh_shape(mesh)
-    if b_X.ndim not in (3, 4) or b_Y.shape != b_X.shape:
-        raise ValueError("contract_faces requires matching rank-3/4 faces")
-    if b_X.dtype != b_Y.dtype or b_X.dtype != weights.dtype:
-        raise TypeError("contract_faces factors and weights must share dtype")
-    b, k = b_X.shape[0], b_X.shape[-1]
-    if weights.shape != (b, k) or start.shape != (b,) or stop.shape != (b,):
-        raise ValueError("contract_faces weights [b,K] and bounds [b] required")
-    if start.dtype.kind not in "iu" or stop.dtype.kind not in "iu":
-        raise TypeError("contract_faces interval bounds must be integers")
-    explicit_spin = b_X.ndim == 4
-    xs = P(None, 'x', None, None) if explicit_spin else P(None, 'x', None)
-    ys = P(None, 'y', None, None) if explicit_spin else P(None, 'y', None)
-    # Concrete wrong layouts must not hide an input reshard in the hot path.
-    for value, spec in ((b_X, xs), (b_Y, ys), (weights, P()),
-                        (start, P()), (stop, P())):
-        if not isinstance(value, jax.core.Tracer):
-            want = NamedSharding(mesh, spec)
-            if not value.sharding.is_equivalent_to(want, value.ndim):
-                raise ValueError(f"contract_faces requires input layout {spec}")
-    return _contract_faces_kernel(mesh, explicit_spin, return_transpose)(
-        b_X, b_Y, weights, start, stop)
-
-
-@lru_cache(maxsize=None)
-def _contract_faces_kernel(mesh, explicit_spin, return_transpose):
-    """Reuse the local weighted b_X b_Y† contraction for a static layout."""
-    xs = P(None, 'x', None, None) if explicit_spin else P(None, 'x', None)
-    ys = P(None, 'y', None, None) if explicit_spin else P(None, 'y', None)
-    out = P(None, 'x', 'y')
-
-    @partial(shard_map, mesh=mesh, in_specs=(xs, ys, P(), P(), P()),
-             out_specs=(out, out) if return_transpose else out,
-             check_vma=False)
-    def _local(x, y, d, lo, hi):
-        b, k = x.shape[0], x.shape[-1]
-        if explicit_spin:
-            x = x.reshape((b, x.shape[1] * x.shape[2], k))
-            y = y.reshape((b, y.shape[1] * y.shape[2], k))
-        columns = jnp.arange(k)[None, :]
-        d = jnp.where((columns >= lo[:, None]) & (columns < hi[:, None]),
-                      d, 0)
-        w = (x * d[:, None, :]) @ jnp.swapaxes(jnp.conj(y), -1, -2)
-        if return_transpose:
-            wt = (jnp.conj(x) * d[:, None, :]) @ jnp.swapaxes(y, -1, -2)
-            return w, wt
-        return w
-
-    return jax.jit(_local)
 
 
 def _mesh_shape(mesh: Mesh) -> tuple[int, int]:
@@ -228,7 +146,7 @@ def _batch_reshard(mesh, A, B, C, *, alpha, beta, transa, transb):
 def _batch_reshard_program(mesh, nb, dtype, alpha, beta, transa, transb, has_c):
     """Cache only static geometry and scalars, never a caller's matrix."""
     from distrib_la._batch_reshard import (_batch_to_face, _face_to_batch,
-                                           _real_rows)
+                                           _real_mask)
 
     px, py = _mesh_shape(mesh)
     ptotal = px * py
@@ -258,9 +176,12 @@ def _batch_reshard_program(mesh, nb, dtype, alpha, beta, transa, transb, has_c):
         b = _face_to_batch(b, px=px, py=py)
         if c is not None:
             c = _face_to_batch(c, px=px, py=py)
-        # Synthetic rows of a ragged batch are exchanged but never multiplied.
-        d = (_real_rows(_gemm, (a, b, c), nbatch=nb, py=py) if pad
-             else _gemm(a, b, c))
+        # Single vectorized batched GEMM; synthetic rows are exact zeros from
+        # padding and masked cleanly after the multiply (rank 0 sets wall time).
+        d = _gemm(a, b, c)
+        if pad:
+            real = _real_mask(int(d.shape[0]), nb, py)
+            d = jnp.where(real[:, None, None], d, jnp.zeros((), d.dtype))
         d = _batch_to_face(d, px=px, py=py)
         return d[:nb]
 
@@ -286,10 +207,8 @@ def staged_fits(mesh, a_shape, b_shape, dtype, transa, transb, budget_bytes) -> 
     fits ``budget_bytes``: its program compiled at the abstract face operands (:func:`route_bytes`,
     as ``plan.place`` prices route (c)). A batch below the rank count only within
     ``GATHERED_EIGH_BYTES``: its idle ranks would each hold whole matrices."""
-    from distrib_la.plan import GATHERED_EIGH_BYTES
+    from distrib_la.plan import GATHERED_EIGH_BYTES, room_test
     ranks = int(mesh.shape["x"]) * int(mesh.shape["y"])
-    cap = int(budget_bytes) if int(a_shape[0]) >= ranks else min(int(budget_bytes), GATHERED_EIGH_BYTES)
-    from distrib_la.plan import room_test
     price = route_bytes(mesh, tuple(a_shape), tuple(b_shape), str(dtype), str(transa).upper(), str(transb).upper())
     return room_test(lambda r: price <= (int(r) if int(a_shape[0]) >= ranks else min(int(r), GATHERED_EIGH_BYTES)),
                      budget_bytes)
@@ -302,10 +221,20 @@ def route_bytes(mesh, a_shape, b_shape, dtype, transa="N", transb="N",
     program compiled at abstract ``(batch, m, k)`` operands (temp + outputs - alias; never run)."""
     import math
     from distrib_la.plan import _program_bytes
+    dt = jnp.dtype(dtype)
     face = NamedSharding(mesh, P(None, "x", "y"))
-    args = [jax.ShapeDtypeStruct(tuple(s), jnp.dtype(dtype), sharding=face) for s in (a_shape, b_shape)]
-    got = _program_bytes(lambda a, b: matmul(a, b, mesh=mesh, transa=transa, transb=transb,
-                                             backend=backend, batched_route=route), args)
+    args = tuple(jax.ShapeDtypeStruct(tuple(s), dt, sharding=face) for s in (a_shape, b_shape))
+    ta, tb = str(transa).upper(), str(transb).upper()
+    if str(route).strip().lower() == ROUTE_BATCH_RESHARD and len(a_shape) == 3 and len(b_shape) == 3:
+        resolve_matmul_backend(backend, mesh, batched_route=ROUTE_BATCH_RESHARD)
+        _validate_operands(args[0], args[1], None, ta, tb)
+        alpha_arg = complex(1.0) if dt.kind == "c" else 1.0
+        beta_arg = complex(0.0) if dt.kind == "c" else 0.0
+        fn = _batch_reshard_program(mesh, int(a_shape[0]), dt, alpha_arg, beta_arg, ta, tb, False)
+    else:
+        fn = lambda a, b: matmul(a, b, mesh=mesh, transa=ta, transb=tb,
+                                 backend=backend, batched_route=route)
+    got = _program_bytes(fn, args)
     return math.inf if got is None else float(got)
 
 
