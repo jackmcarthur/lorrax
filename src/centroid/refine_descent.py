@@ -70,8 +70,10 @@ def refine_points(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_l
     max_evals : cap on objective evaluations.
     stop : ``(window, rel)``: stop at accepted iterate ``i >= window`` when ``J[i - window] - J[i] < rel J[i - window]``.
 
-    The rule certifies that descent from this start has slowed below ``rel`` per ``window`` iterates, nothing more:
-    the landscape is not convex and no global statement is made.
+    The rule certifies that descent from this start has slowed below ``rel`` per ``window`` iterates (or stopped:
+    the line search found no decrease), nothing more: the landscape is not convex and no global statement is made.
+    The cap counts evaluations, not iterations (the speed campaign's ``lbfgs_sym`` caps 60 iterations): the
+    evaluation count is what bounds the stage's wall time.
 
     Refuses ``GATE centroid_orbit_closure`` (service: the input is not closed), ``GATE refine_point_count`` (an orbit
     shrank or two merged under the move) and ``GATE refine_not_converged`` (cap reached before the rule).
@@ -134,7 +136,10 @@ def refine_points(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_l
         try:
             res = minimize(fun, x0, jac=True, method="L-BFGS-B", callback=accepted,
                            options=dict(maxcor=L_BFGS_MEMORY, maxiter=max_evals, maxfun=2 * max_evals, ftol=0.0, gtol=0.0))
-            reason = "rule" if res.status == 0 else str(res.message)       # status 0: no decrease left at all
+            # status 0 (zero projected gradient) and 2 (the line search finds no decrease along the L-BFGS
+            # direction): descent has stopped before the cap, which is what the rule certifies; lbfgs_sym of the
+            # speed campaign ends there too.  Status 1 (scipy's own limits) cannot come first: the cap raises.
+            reason = "rule" if res.status in (0, 2) else str(res.message)
         except _Stop as done:
             reason = str(done)
     else:
