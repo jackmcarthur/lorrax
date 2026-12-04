@@ -25,18 +25,23 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 from common.units import RYD_TO_EV
 from common.log import get_logger, message as log_message
 import common.timing as timing
-from common.collectives import device_put_process_local
+from common.collectives import device_put_process_local, to_transpose_partner
 from runtime.padding import (authenticate_axis, authenticate_padded_axis,
     mesh_divisor, pad_to_axis, padded_axis, padded_mu_axis, padded_mu_extent,
     pad_axis)
 from .tagged_arrays import (BAND_WINDOW_SCHEMA_DATASET, BAND_WINDOW_SCHEMA_VERSION,
-    BAND_WINDOW_CARRIER_DATASET, CHARGE_ZETA_IDENTITY_DATASET,
-    COULOMB_POLICY_DATASET, DOWNFOLD_PROVENANCE_GROUP,
-    RESTART_LOGICAL_SHAPE_ATTR, RESTART_CARRIER_SHAPE_ATTR, RESTART_PADDED_AXES_ATTR,
-    _decode_charge_zeta_identity, _loaded_band_axis, _validate_shape_receipt,
-    coulomb_policy_from_config, compare_coulomb_policy, parse_coulomb_policy,
-    format_coulomb_policy)
-from .commit_state import GUARD_SETTLE_S, open_h5_settled, rank0_read_payload
+    BAND_WINDOW_CARRIER_DATASET, BISPINOR_V_RECEIPT_DATASET,
+    CHARGE_ZETA_IDENTITY_DATASET, COULOMB_POLICY_DATASET,
+    DOWNFOLD_PROVENANCE_GROUP, RESTART_LOGICAL_SHAPE_ATTR,
+    RESTART_CARRIER_SHAPE_ATTR, RESTART_PADDED_AXES_ATTR,
+    ZETA_FIT_WINDOWS_DATASET, _band_window_receipts,
+    _decode_charge_zeta_identity, _encode_charge_zeta_identity,
+    _loaded_band_axis, _log_restart_write, _logical_storage_shape,
+    _mu_logical_shape, _restart_write_log_on, _shape_receipt_attrs,
+    _stamp_qirr, _validate_shape_receipt, coulomb_policy_from_config,
+    compare_coulomb_policy, parse_coulomb_policy, format_coulomb_policy)
+from .commit_state import (GUARD_SETTLE_S, open_h5_settled,
+                           rank0_read_payload, set_commit_state)
 
 log = get_logger(__name__)
 
@@ -45,21 +50,82 @@ if TYPE_CHECKING:
 
     from .isdf_header import IsdfHeader
 
+#: Current restart format version (v3 drops duplicate on-disk ``*_mun`` parent
+#: wavefunction datasets and derives them on-device on load; v2 bundles stay
+#: 100% readable).
+RESTART_FORMAT_VERSION = 3
+RESTART_FORMAT_VERSION_LEGACY = 2
+_UNSET = object()
+
 _REGENERATE = (
     "this bundle predates the raw-parent format; "
     "regenerate it with gwjax at main >= 891047f4")
 
 
+def _restart_format_version(f) -> int:
+    """Stored ``restart_format_version`` (defaults to legacy v2 when absent)."""
+    if "restart_format_version" in f:
+        return int(np.asarray(f["restart_format_version"])[()])
+    return RESTART_FORMAT_VERSION_LEGACY
+
+
 def _require_current(f):
-    """Refuse retired full-k bundles once, before any payload read."""
+    """Refuse retired full-k bundles once, before any payload read.
+
+    Accepts both schema v3 (single-orientation ``psi_parent_y``) and legacy
+    schema v2 (``psi_parent_y`` + ``psi_parent_y_mun``).
+    """
     from .commit_state import assert_committed
     assert_committed(f)
-    required = ("psi_parent_y", "psi_parent_y_mun", "psi_parent_k_rows",
+    fmt = _restart_format_version(f)
+    if fmt not in (RESTART_FORMAT_VERSION_LEGACY, RESTART_FORMAT_VERSION):
+        raise ValueError(
+            f"Restart file has unsupported restart_format_version={fmt}; "
+            f"supported versions are {RESTART_FORMAT_VERSION_LEGACY} and "
+            f"{RESTART_FORMAT_VERSION}.")
+    required = ("psi_parent_y", "psi_parent_k_rows",
                 "band_window", "band_window_schema", "enk_full", "kgrid")
+    if fmt == RESTART_FORMAT_VERSION_LEGACY:
+        required = required + ("psi_parent_y_mun",)
     if (any(name not in f for name in required)
             or any(name.startswith("psi_full_") for name in f)
             or int(f["band_window_schema"][()]) != BAND_WINDOW_SCHEMA_VERSION):
         raise ValueError(_REGENERATE)
+
+
+@functools.lru_cache(maxsize=16)
+def _psi_nmu_to_mun_program(mesh_xy, mun_spec):
+    """Cached on-device transpose+reshard ``(k, n, s, μ) -> (k, s, μ, n)``.
+
+    On a square mesh (``px == py``) with canonical face specs
+    ``P(None, 'x', None, 'y') -> P(None, None, 'x', 'y')``, each rank's
+    transposed tile is its transpose partner's exact tile — one point-to-point
+    ``to_transpose_partner`` swap of 1/P bytes with zero all-gather.
+    """
+    from jax import shard_map
+
+    px = int(mesh_xy.shape["x"])
+    py = int(mesh_xy.shape["y"])
+    if px == py and mun_spec == P(None, None, "x", "y"):
+        def _local_swap(psi_nmu):
+            transposed = jnp.transpose(psi_nmu, (0, 2, 3, 1))
+            return to_transpose_partner(transposed, px)
+
+        fn = shard_map(
+            _local_swap,
+            mesh=mesh_xy,
+            in_specs=P(None, "x", None, "y"),
+            out_specs=P(None, None, "x", "y"),
+            check_vma=False,
+        )
+        return jax.jit(fn)
+
+    out_sh = NamedSharding(mesh_xy, mun_spec)
+
+    def _transpose_reshard(psi_nmu):
+        return jnp.transpose(psi_nmu, (0, 2, 3, 1))
+
+    return jax.jit(_transpose_reshard, out_shardings=out_sh)
 
 
 def _munu_slab_request(ds_shape, n_rmu_pad):
@@ -68,6 +134,14 @@ def _munu_slab_request(ds_shape, n_rmu_pad):
         raise ValueError(_REGENERATE)
     shape = tuple(ds_shape[:-2]) + (int(n_rmu_pad),) * 2
     return (0,) * len(shape), shape, P(*([None] * (len(shape)-2)), "x", "y")
+
+
+def _read_coulomb_policy_from_open_h5(f) -> dict | None:
+    """Read Coulomb policy stamp from an already-open HDF5 handle; ``None`` if absent."""
+    if COULOMB_POLICY_DATASET not in f:
+        return None
+    return parse_coulomb_policy(f[COULOMB_POLICY_DATASET][()])
+
 
 def read_coulomb_policy_from_h5(filename) -> dict | None:
     """Read the stamp off a restart file with serial h5py; ``None`` if absent.
@@ -78,9 +152,7 @@ def read_coulomb_policy_from_h5(filename) -> dict | None:
     """
     try:
         with open_h5_settled(filename, "r", settle_s=GUARD_SETTLE_S) as f:
-            if COULOMB_POLICY_DATASET not in f:
-                return None
-            return parse_coulomb_policy(f[COULOMB_POLICY_DATASET][()])
+            return _read_coulomb_policy_from_open_h5(f)
     except (OSError, KeyError):
         return None
 
@@ -147,15 +219,19 @@ def describe_coulomb_policy_stamp(filename) -> str:
             + ";".join(f"{k}={v}" for k, v in stamped.items()))
 
 
-def describe_coulomb_policy_match(filename, cfg, meta=None) -> str:
+def describe_coulomb_policy_match(filename, cfg, meta=None, *,
+                                  stamped=_UNSET) -> str:
     """One line for a restart log: matched, mismatched, or legacy-unstamped.
 
     Returns the text; the caller prints it, so this stays importable from
     the BSE side (which reads the same file and owes the same disclosure)
-    without either side owning the other's print function.
+    without either side owning the other's print function.  Pass ``stamped``
+    when the restart metadata open already read the policy to avoid a second
+    serial HDF5 open.
     """
     running = coulomb_policy_from_config(cfg, meta)
-    stamped = read_coulomb_policy_from_h5(filename)
+    if stamped is _UNSET:
+        stamped = read_coulomb_policy_from_h5(filename)
     if stamped is None:
         return ("  [restart stamp] Coulomb-kernel policy: NOT STAMPED "
                 "(file predates the stamp). Read as legacy — the stored V/W "
@@ -196,24 +272,23 @@ def _validate_band_window_receipts(stored_w, stored_carrier, filename):
     return logical, carrier
 
 
-def assert_restart_window_matches(filename, band_slices=None,
-                                 n_rmu_logical=None) -> None:
-    """Authenticate a current bundle and its logical band and centroid receipts."""
-    with open_h5_settled(filename, "r") as f:
-        _require_current(f)
-        from .commit_state import assert_committed
-        assert_committed(f, path=filename)
-        stored_w = np.asarray(f["band_window"]).tolist() if "band_window" in f else None
-        stored_split = (np.asarray(f["band_window_split"]).tolist()
-                        if "band_window_split" in f else None)
-        stored_schema = (
-            int(np.asarray(f[BAND_WINDOW_SCHEMA_DATASET])[()])
-            if BAND_WINDOW_SCHEMA_DATASET in f else None)
-        stored_carrier = (
-            np.asarray(f[BAND_WINDOW_CARRIER_DATASET]).tolist()
-            if BAND_WINDOW_CARRIER_DATASET in f else None)
-        stored_mu = (int(np.asarray(f["n_rmu_logical"])[()])
-                     if "n_rmu_logical" in f else None)
+def _validate_window_from_open_h5(f, filename, band_slices=None,
+                                  n_rmu_logical=None) -> None:
+    """Authenticate a current bundle's window and centroid receipts on an open handle."""
+    from .commit_state import assert_committed
+    _require_current(f)
+    assert_committed(f, path=filename)
+    stored_w = np.asarray(f["band_window"]).tolist() if "band_window" in f else None
+    stored_split = (np.asarray(f["band_window_split"]).tolist()
+                    if "band_window_split" in f else None)
+    stored_schema = (
+        int(np.asarray(f[BAND_WINDOW_SCHEMA_DATASET])[()])
+        if BAND_WINDOW_SCHEMA_DATASET in f else None)
+    stored_carrier = (
+        np.asarray(f[BAND_WINDOW_CARRIER_DATASET]).tolist()
+        if BAND_WINDOW_CARRIER_DATASET in f else None)
+    stored_mu = (int(np.asarray(f["n_rmu_logical"])[()])
+                 if "n_rmu_logical" in f else None)
 
     if stored_schema is not None:
         if stored_schema != BAND_WINDOW_SCHEMA_VERSION:
@@ -291,6 +366,14 @@ def assert_restart_window_matches(filename, band_slices=None,
                 f"differs, so V_qmunu / psi_parent_y are not reusable.  Set "
                 f"restart=false (or point at the matching centroid file)."
             )
+
+
+def assert_restart_window_matches(filename, band_slices=None,
+                                 n_rmu_logical=None) -> None:
+    """Authenticate a current bundle and its logical band and centroid receipts."""
+    with open_h5_settled(filename, "r") as f:
+        _validate_window_from_open_h5(
+            f, filename, band_slices=band_slices, n_rmu_logical=n_rmu_logical)
 
 
 def _check_nspinor(nspinor: int, where: str) -> int:
@@ -379,20 +462,58 @@ def _unfold_wedge(A, tables, n_rmu_pad, mesh_xy, *, retain_wedge=False):
         n_sym_spatial=int(t.n_sym_spatial))
 
 
-def read_restart_state_from_h5(filename, mesh_xy, *,
-                               band_receipt=None, n_band_carrier=None, retain_v_wedge=False):
-    """Read raw parent faces (band-distributed) and canonical tensors through SlabIO. Spin is a shape."""
-    from .slab_io import SlabIO
-    from common.collectives import device_put_process_local
+def _read_centroid_and_charge_stamps_from_open_h5(f):
+    """Read centroid hashes and charge representation attrs from an open HDF5 handle."""
+    def _str_attr(name):
+        if name not in f.attrs:
+            return None
+        val = f.attrs[name]
+        if isinstance(val, bytes):
+            return val.decode("utf-8")
+        return str(np.asarray(val).astype(str))
 
-    # ---- pass 1: geometry + metadata, rank-0 read & broadcast -----------
+    return (
+        {
+            "charge": _str_attr("centroids_charge_md5"),
+            "current": _str_attr("centroids_transverse_md5"),
+        },
+        _str_attr("charge_representation"),
+    )
+
+
+def read_restart_state_from_h5(filename, mesh_xy, *,
+                               band_receipt=None, n_band_carrier=None,
+                               retain_v_wedge=False,
+                               validate_window: bool = False,
+                               band_slices=None, n_rmu_logical=None):
+    """Read raw parent faces (band-distributed) and canonical tensors through SlabIO.
+
+    All metadata, window validation, Coulomb policy, and centroid/charge stamps
+    are read in ONE rank-0 serial open and broadcast once across ranks.  Schema
+    v3 files store only ``psi_parent_y`` (and ``psi_parent_y_transverse``) and
+    derive the ``*_mun`` orientation on-device; legacy v2 files read their
+    stored ``*_mun`` datasets directly.
+    """
+    from .slab_io import SlabIO
+
+    # ---- pass 1: geometry + metadata + window check, ONE rank-0 open & broadcast ---
     transverse_name = "psi_parent_y_transverse"
 
     def _read_pass1():
         with open_h5_settled(filename, "r") as f:
-            _require_current(f)
+            if validate_window or band_slices is not None or n_rmu_logical is not None:
+                _validate_window_from_open_h5(
+                    f, filename, band_slices=band_slices,
+                    n_rmu_logical=n_rmu_logical)
+            else:
+                _require_current(f)
+            fmt = _restart_format_version(f)
             parent_T = transverse_name in f
-            if parent_T != ("psi_parent_y_transverse_mun" in f):
+            has_T_mun = (transverse_name + "_mun") in f
+            if fmt == RESTART_FORMAT_VERSION_LEGACY:
+                if parent_T != has_T_mun:
+                    raise ValueError("Restart has torn transverse parent faces")
+            elif has_T_mun and not parent_T:
                 raise ValueError("Restart has torn transverse parent faces")
             p_k_rows = np.asarray(f["psi_parent_k_rows"][()], dtype=np.int64)
             wt = {k: _pack_qirr_tables(v) for k, v in _qirr_wedge_tables(f).items()}
@@ -413,7 +534,11 @@ def read_restart_state_from_h5(filename, mesh_xy, *,
                     f[CHARGE_ZETA_IDENTITY_DATASET][()],
                     where=f"Restart file {filename}")
                 if CHARGE_ZETA_IDENTITY_DATASET in f else None)
+            coulomb_policy = _read_coulomb_policy_from_open_h5(f)
+            centroid_hashes, charge_rep = (
+                _read_centroid_and_charge_stamps_from_open_h5(f))
             return {
+                "format_version": fmt,
                 "parent_k_rows": p_k_rows,
                 "wedge_tables": wt,
                 "shapes": sh,
@@ -422,10 +547,14 @@ def read_restart_state_from_h5(filename, mesh_xy, *,
                 "has_G0": "G0_mu_nu" in f,
                 "stored_T": st_T,
                 "charge_zeta_identity": cz_id,
+                "coulomb_policy": coulomb_policy,
+                "centroid_hashes": centroid_hashes,
+                "charge_representation": charge_rep,
             }
 
     meta = rank0_read_payload(
         filename, stage="restart.read_state/pass1", read=_read_pass1, mesh=mesh_xy)
+    format_version = int(meta["format_version"])
     parent_k_rows = meta["parent_k_rows"]
     wedge_tables = {k: _unpack_qirr_tables(v) for k, v in meta["wedge_tables"].items()}
     shapes = meta["shapes"]
@@ -434,6 +563,9 @@ def read_restart_state_from_h5(filename, mesh_xy, *,
     has_G0 = meta["has_G0"]
     stored_T = meta["stored_T"]
     charge_zeta_identity = meta["charge_zeta_identity"]
+    coulomb_policy = meta["coulomb_policy"]
+    centroid_hashes = meta["centroid_hashes"]
+    charge_representation = meta["charge_representation"]
 
     divisor = mesh_divisor(mesh_xy)
     n_rmu_disk = int(shapes["V_qmunu"][-1])
@@ -549,15 +681,35 @@ def read_restart_state_from_h5(filename, mesh_xy, *,
         psi_nmu_parent_T = psi_mun_parent_T = None
         psi_nmu_parent = _read_psi(io, "psi_parent_y", n_rmu_disk,
                                     spec=psi_nmu_spec)
-        psi_mun_parent = _read_psi(io, "psi_parent_y_mun", n_rmu_disk,
-                                    spec=psi_mun_spec, mu_axis=-2,
-                                    spinor_axis=1, band_axis=-1)
+        if "psi_parent_y_mun" in shapes:
+            psi_mun_parent = _read_psi(io, "psi_parent_y_mun", n_rmu_disk,
+                                       spec=psi_mun_spec, mu_axis=-2,
+                                       spinor_axis=1, band_axis=-1)
+        elif psi_nmu_parent is not None:
+            # Schema v3: derive (k, s, μ_X, n_Y) on-device from (k, n_X, s, μ_Y)
+            # without storing a duplicate transposed copy on disk.
+            with timing.section(
+                    "gw_jax.restart.derive.psi_parent_y_mun", announce=True,
+                    label="restart on-device transpose psi_parent_y_mun"):
+                psi_mun_parent = _psi_nmu_to_mun_program(
+                    mesh_xy, psi_mun_spec)(psi_nmu_parent)
+                jax.block_until_ready(psi_mun_parent)
         if n_rmu_T_disk is not None:
             psi_nmu_parent_T = _read_psi(io, transverse_name, n_rmu_T_disk,
                                         spec=psi_nmu_spec)
-            psi_mun_parent_T = _read_psi(io, transverse_name + "_mun", n_rmu_T_disk,
-                                        spec=psi_mun_spec, mu_axis=-2,
-                                        spinor_axis=1, band_axis=-1)
+            if (transverse_name + "_mun") in shapes:
+                psi_mun_parent_T = _read_psi(
+                    io, transverse_name + "_mun", n_rmu_T_disk,
+                    spec=psi_mun_spec, mu_axis=-2,
+                    spinor_axis=1, band_axis=-1)
+            elif psi_nmu_parent_T is not None:
+                with timing.section(
+                        "gw_jax.restart.derive.psi_parent_y_transverse_mun",
+                        announce=True,
+                        label="restart on-device transpose psi_parent_y_transverse_mun"):
+                    psi_mun_parent_T = _psi_nmu_to_mun_program(
+                        mesh_xy, psi_mun_spec)(psi_nmu_parent_T)
+                    jax.block_until_ready(psi_mun_parent_T)
         G0_mu_nu = io.read_small("G0_mu_nu") if has_G0 else None
         enk_full = io.read_small("enk_full") if has_enk else None
 
@@ -609,6 +761,10 @@ def read_restart_state_from_h5(filename, mesh_xy, *,
         psi_nmu_parent_transverse=psi_nmu_parent_T,
         psi_mun_parent_transverse=psi_mun_parent_T,
         layout="face",
+        format_version=format_version,
+        coulomb_policy=coulomb_policy,
+        centroid_hashes=centroid_hashes,
+        charge_representation=charge_representation,
     )
 
 
@@ -668,22 +824,12 @@ def read_munu_tensor_from_h5(filename, name, mesh_xy, *, n_rmu_logical=None):
 
 def load_restart_state_from_h5(filename, mesh_xy, band_slices=None,
                               n_rmu_logical=None, *, retain_v_wedge=False):
-    """Return the canonical parent state namespace at the requested band layout. All μ axes are canonical and padded; GW packs them in its authenticated basis."""
-    from types import SimpleNamespace
-    # Loud-fail BEFORE any tensor is trusted (rank 0 reads once and broadcasts).
-    rank0_read_payload(
-        filename, stage="restart.load_state/window_check",
-        read=lambda: assert_restart_window_matches(
-            filename, band_slices=band_slices, n_rmu_logical=n_rmu_logical),
-        mesh=mesh_xy)
-    # Everything below arrives ALREADY sharded on mesh_xy and ALREADY at
-    # the padded μ extent.  What used to be here — an 8-D/6-D collapse, a
-    # ``jnp.pad`` on both μ axes of four tensors, and a
-    # ``with_sharding_constraint`` on each — all operated on arrays that
-    # were already resident whole on every rank, which is precisely why
-    # the reader had to be guarded off above one process.  The pad is now
-    # the read (SlabIO zero-fills past the dataset) and the sharding is
-    # the read (SlabIO returns the tile), so none of it survives here.
+    """Return the canonical parent state namespace at the requested band layout. All μ axes are canonical and padded; GW packs them in its authenticated basis.
+
+    Window authentication, geometry, Coulomb policy, and centroid/charge
+    stamps are read in ONE rank-0 serial open + ONE cross-rank broadcast
+    inside :func:`read_restart_state_from_h5` (no separate pre-open).
+    """
     band_axis = None
     if band_slices is not None:
         n_band_logical = (
@@ -696,7 +842,320 @@ def load_restart_state_from_h5(filename, mesh_xy, band_slices=None,
             band_axis.divisor, name=band_axis.name)
 
     return read_restart_state_from_h5(
-        filename, mesh_xy, band_receipt=band_axis, retain_v_wedge=retain_v_wedge)
+        filename, mesh_xy, band_receipt=band_axis,
+        retain_v_wedge=retain_v_wedge,
+        validate_window=True,
+        band_slices=band_slices,
+        n_rmu_logical=n_rmu_logical)
+
+
+class _AsyncRestartWriteSession:
+    """Single-open async SlabIO session for a schema-v3 restart bundle.
+
+    Holds one collective ``SlabIO(mode='w')`` handle whose dataset creates were
+    batched ahead of all ``write_slab`` enqueues, so the phdf5 writer thread
+    overlaps Lustre I/O with downstream device work until :meth:`close` joins,
+    commits metadata, and (for q-IBZ bundles) stamps the q-unfold tables.
+    """
+
+    def __init__(self, *, filename: str, io, qirr, n_rmu_logical: int,
+                 v_touched: bool, w0_touched: bool, w0_ready: bool) -> None:
+        self.filename = str(filename)
+        self._io = io
+        self._qirr = qirr
+        self._n_rmu_logical = int(n_rmu_logical)
+        self._v_touched = bool(v_touched)
+        self._w0_touched = bool(w0_touched)
+        self._w0_ready = bool(w0_ready)
+        self._closed = False
+
+    def __enter__(self) -> "_AsyncRestartWriteSession":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close(error=exc)
+
+    def close(self, *, error: BaseException | None = None) -> None:
+        """Drain pending async writes, close SlabIO, and finish q-IBZ stamps."""
+        if self._closed:
+            return
+        self._closed = True
+        io = self._io
+        self._io = None
+        if error is not None and io is not None:
+            io._backend._context_error = error
+        if io is not None:
+            io.close()
+        if error is not None:
+            return
+        if (self._qirr is not None and self._qirr.store_wedge
+                and (self._v_touched or self._w0_touched)):
+            from common.collectives import rank0_transaction
+
+            def _publish_qirr():
+                with open_h5_settled(self.filename, "a") as f:
+                    set_commit_state(f, False)
+                    _stamp_qirr(
+                        f, self._qirr, self._n_rmu_logical,
+                        v_touched=self._v_touched,
+                        w0_placeholder=(self._w0_touched and not self._w0_ready),
+                        w0_data=(self._w0_touched and self._w0_ready))
+                    set_commit_state(f, True)
+
+            rank0_transaction(
+                self.filename, stage="restart.qirr_stamp", write=_publish_qirr)
+
+
+def open_restart_bundle_v3_session(
+    filename,
+    *,
+    n_rmu_logical: int,
+    V_qmunu=None,
+    psi_parent_y=None,
+    psi_parent_y_transverse=None,
+    parent_k_rows=None,
+    psi_layout: str = "face",
+    n_rmu_transverse_logical: int | None = None,
+    enk_full=None,
+    S_qmunu=None,
+    V0_noG0_munu=None,
+    G0_mu_nu=None,
+    W0_qmunu=None,
+    init_W0: bool = False,
+    mesh=None,
+    kgrid: tuple[int, int, int] | None = None,
+    band_slices=None,
+    qirr=None,
+    coulomb_policy=None,
+    qp_state_source_record: dict | None = None,
+    charge_zeta_identity: dict | None = None,
+    zeta_fit_windows=None,
+    bispinor_v_receipt: str | None = None,
+    file_attrs: dict | None = None,
+) -> _AsyncRestartWriteSession:
+    """Open ONE async schema-v3 ``SlabIO(mode='w')`` session for a fresh restart bundle.
+
+    Schema v3 omits the duplicate transposed ``psi_parent_y_mun`` (and
+    ``psi_parent_y_transverse_mun``) datasets — cutting restart wavefunction
+    write traffic and disk footprint by 50% — and batches every dataset
+    creation before any ``write_slab`` call so all slabs stream asynchronously
+    in one session without inter-dataset drains.  All small datasets, readiness
+    attributes (``V_ready``/``W0_ready``), and root ``file_attrs`` ride in
+    ``SlabIO.close()``'s single deferred rank-0 publication.  The caller MUST
+    call :meth:`_AsyncRestartWriteSession.close` before any downstream reader
+    opens ``filename``.
+    """
+    import time as _time
+    from .slab_io import SlabIO
+
+    encoded_charge_zeta_identity = _encode_charge_zeta_identity(
+        charge_zeta_identity)
+
+    V_on_disk = V_qmunu
+    if qirr is not None and qirr.store_wedge and V_qmunu is not None:
+        if qirr.capture is None:
+            raise ValueError(
+                "open_restart_bundle_v3_session: restart_q_storage resolved to "
+                "'ibz' but no pre-unfold capture reached the writer.")
+        V_on_disk = qirr.capture.X_ibz
+
+    carrier_divisor = mesh_divisor(
+        mesh if mesh is not None else int(jax.device_count()))
+    band_receipts = None
+    n_band_logical = None
+    loaded_band_tag = None
+    if band_slices is not None:
+        band_receipts = _band_window_receipts(band_slices)
+        n_band_logical = int(band_receipts[0][4] - band_receipts[0][0])
+        loaded_band_tag = _loaded_band_axis(
+            n_band_logical,
+            mesh if mesh is not None else carrier_divisor)
+        authenticate_padded_axis(
+            n_band_logical,
+            int(band_receipts[1][4] - band_receipts[1][0]),
+            loaded_band_tag.divisor, name=loaded_band_tag.name)
+
+    if psi_parent_y_transverse is not None and n_rmu_transverse_logical is None:
+        raise ValueError(
+            "open_restart_bundle_v3_session: transverse psi requires "
+            "n_rmu_transverse_logical (the transverse centroid count).")
+    if (psi_parent_y is not None) != (parent_k_rows is not None):
+        raise ValueError(
+            "open_restart_bundle_v3_session: psi_parent_y and parent_k_rows "
+            "travel together (both or neither).")
+    if psi_parent_y_transverse is not None and (
+            psi_parent_y is None
+            or psi_parent_y_transverse.shape[0] != psi_parent_y.shape[0]):
+        raise ValueError(
+            "open_restart_bundle_v3_session: both families must share raw-parent rows.")
+    n_T = (int(n_rmu_transverse_logical)
+           if n_rmu_transverse_logical is not None else None)
+
+    if psi_parent_y is not None or psi_parent_y_transverse is not None:
+        from common.wfn_layout import psi_specs
+        psi_specs(psi_layout)
+
+    write_plan = {}
+
+    def _plan(name, arr, *, mu_axes=(), n_logical=None, band_axes=(), extra_attrs=None):
+        if arr is None:
+            return
+        n_log = n_rmu_logical if n_logical is None else n_logical
+        ndim = len(tuple(arr.shape))
+        axis_receipts = []
+        mu_tag = padded_mu_axis(int(n_log), carrier_divisor)
+        shape = _mu_logical_shape(
+            arr.shape, mu_axes, n_log,
+            where=f"open_restart_bundle_v3_session dataset {name!r}")
+        for raw_axis in mu_axes:
+            axis = int(raw_axis) % ndim
+            authenticate_axis(
+                arr, mu_tag, axis=axis,
+                where=f"open_restart_bundle_v3_session dataset {name!r}")
+            axis_receipts.append((axis, mu_tag))
+        if band_axes and n_band_logical is not None:
+            band_tag = loaded_band_tag
+            if band_tag is None:
+                raise RuntimeError(
+                    f"restart dataset {name!r}: missing loaded-band receipt")
+            shape = _logical_storage_shape(
+                shape, band_axes, n_band_logical,
+                where=f"open_restart_bundle_v3_session dataset {name!r} band axis")
+            for raw_axis in band_axes:
+                axis = int(raw_axis) % ndim
+                authenticate_axis(
+                    arr, band_tag, axis=axis,
+                    where=f"open_restart_bundle_v3_session dataset {name!r}")
+                axis_receipts.append((axis, band_tag))
+        attrs = _shape_receipt_attrs(arr.shape, shape, axis_receipts=axis_receipts)
+        if extra_attrs:
+            attrs = dict(attrs, **extra_attrs)
+        write_plan[name] = (shape, attrs, arr)
+
+    _plan("V_qmunu", V_on_disk, mu_axes=(-2, -1), extra_attrs={"V_ready": True})
+    _plan("S_qmunu", S_qmunu, mu_axes=(-2, -1))
+    _plan("V0_noG0_munu", V0_noG0_munu, mu_axes=(-2, -1))
+    _plan("G0_mu_nu", G0_mu_nu, mu_axes=(-1,))
+    _plan("psi_parent_y", psi_parent_y, mu_axes=(-1,), band_axes=(1,),
+          extra_attrs={"psi_layout": psi_layout})
+    _plan("psi_parent_y_transverse", psi_parent_y_transverse,
+          mu_axes=(-1,), n_logical=n_T, band_axes=(1,),
+          extra_attrs={"psi_layout": psi_layout})
+    _plan("enk_full", enk_full, band_axes=(-1,))
+    _plan("W0_qmunu", W0_qmunu, mu_axes=(-2, -1), extra_attrs={"W0_ready": True})
+
+    w0_placeholder_spec = None
+    if init_W0 and W0_qmunu is None:
+        if V_qmunu is None:
+            raise ValueError("init_W0=True requires V_qmunu to size the placeholder")
+        v_shape, v_attrs, _ = write_plan["V_qmunu"]
+        w0_attrs = {k: v for k, v in v_attrs.items() if k != "V_ready"}
+        w0_attrs["W0_ready"] = False
+        w0_placeholder_spec = (v_shape, V_on_disk.dtype, w0_attrs)
+
+    io = SlabIO(filename, mode="w", mesh=mesh)
+    try:
+        io.write_attr("restart_format_version", np.int64(RESTART_FORMAT_VERSION))
+        if parent_k_rows is not None:
+            io.write_attr("psi_parent_k_rows",
+                          np.asarray(parent_k_rows, dtype=np.int64))
+        if qp_state_source_record is not None:
+            from .qp_wfn import (
+                QP_STATE_SOURCE_DATASET,
+                encode_qp_state_source_provenance,
+            )
+            io.write_attr(
+                QP_STATE_SOURCE_DATASET,
+                encode_qp_state_source_provenance(qp_state_source_record))
+        if encoded_charge_zeta_identity is not None:
+            io.write_attr(
+                CHARGE_ZETA_IDENTITY_DATASET,
+                encoded_charge_zeta_identity)
+        if bispinor_v_receipt is not None:
+            io.write_attr(
+                BISPINOR_V_RECEIPT_DATASET,
+                np.asarray([bispinor_v_receipt], dtype="S"))
+        if kgrid is not None:
+            io.write_attr("kgrid", np.asarray(kgrid, dtype=np.int64))
+        if band_receipts is not None:
+            logical_window, carrier_window, logical_split = band_receipts
+            if enk_full is not None:
+                actual_top = logical_window[0] + int(enk_full.shape[-1])
+                carrier_window = carrier_window[:4] + (actual_top,)
+            io.write_attr(BAND_WINDOW_SCHEMA_DATASET,
+                          np.int64(BAND_WINDOW_SCHEMA_VERSION))
+            io.write_attr("band_window", np.asarray(logical_window, dtype=np.int64))
+            io.write_attr(BAND_WINDOW_CARRIER_DATASET,
+                          np.asarray(carrier_window, dtype=np.int64))
+            io.write_attr("band_window_split", np.asarray(logical_split, dtype=np.int64))
+        if zeta_fit_windows is not None:
+            io.write_attr(ZETA_FIT_WINDOWS_DATASET, np.asarray(
+                [int(v) for leg in zeta_fit_windows for v in leg],
+                dtype=np.int64))
+        io.write_attr("n_rmu_logical", np.int64(int(n_rmu_logical)))
+        io.write_attr(
+            COULOMB_POLICY_DATASET,
+            np.asarray(format_coulomb_policy(coulomb_policy or {})
+                       .encode("utf-8"), dtype="S"))
+        if psi_parent_y_transverse is not None:
+            io.write_attr("n_rmu_transverse_logical", np.int64(n_T))
+        if file_attrs:
+            clean_attrs = {k: v for k, v in file_attrs.items() if v is not None}
+            if clean_attrs:
+                io.stamp_dataset_attrs("/", clean_attrs)
+
+        # Phase 1: pre-create EVERY dataset before any write_slab so SlabIO
+        # never stalls draining a prior write during dataset creation.
+        ordered_names = (
+            "V_qmunu", "S_qmunu", "V0_noG0_munu", "G0_mu_nu",
+            "psi_parent_y", "enk_full", "psi_parent_y_transverse", "W0_qmunu",
+        )
+        for name in ordered_names:
+            if name not in write_plan:
+                continue
+            shape, attrs, arr = write_plan[name]
+            io.create_dataset(name, shape=shape, dtype=arr.dtype, attrs=attrs)
+        if w0_placeholder_spec is not None:
+            v_shape, v_dtype, w0_attrs = w0_placeholder_spec
+            _t0 = _time.time()
+            io.create_dataset("W0_qmunu", shape=v_shape, dtype=v_dtype,
+                              attrs=w0_attrs)
+            if _restart_write_log_on():
+                _nb = int(np.prod(v_shape)) * int(np.dtype(v_dtype).itemsize)
+                log.debug(
+                    f"  [restart_write] W0_qmunu placeholder ALLOCATED "
+                    f"{tuple(int(v) for v in v_shape)} {_nb / 1e9:.2f} GB "
+                    f"in {_time.time() - _t0:.1f} s (no data written)")
+
+        # Phase 2: enqueue EVERY slab write back-to-back onto SlabIO's async
+        # writer lane without closing yet.
+        for name in ordered_names:
+            if name not in write_plan:
+                continue
+            shape, _, arr = write_plan[name]
+            _t0 = _time.time()
+            io.write_slab(name, arr)
+            _log_restart_write(name, shape, arr.dtype, _time.time() - _t0)
+    except BaseException as exc:
+        io._backend._context_error = exc
+        io.close()
+        raise
+
+    return _AsyncRestartWriteSession(
+        filename=filename,
+        io=io,
+        qirr=qirr,
+        n_rmu_logical=int(n_rmu_logical),
+        v_touched=V_qmunu is not None,
+        w0_touched=(W0_qmunu is not None or init_W0),
+        w0_ready=W0_qmunu is not None,
+    )
+
+
+def write_restart_bundle_v3(filename, **kwargs) -> None:
+    """Synchronous single-open schema-v3 restart bundle writer."""
+    with open_restart_bundle_v3_session(filename, **kwargs):
+        pass
 
 
 def unfold_parent_faces(faces, restart_file, input_file, mesh_xy, *, family="charge"):
@@ -843,6 +1302,31 @@ def _metadata_band_count(f):
     return int(f["enk_full"].shape[1])
 
 
+def _read_metadata_from_open_h5(f, *, w_series="w_rpa"):
+    """Read replicated bundle facts from an already-open HDF5 handle."""
+    w0_name, whead_name, s_cart_name = W_SERIES_DATASETS[w_series]
+    _require_current(f)
+    def value(name):
+        return np.asarray(f[name][()]) if name in f else None
+    centroid_hashes, charge_rep = _read_centroid_and_charge_stamps_from_open_h5(f)
+    return dict(
+        logical_band_count=_metadata_band_count(f),
+        energies=value("enk_full"), grid=value("kgrid"),
+        parent_k_rows=value("psi_parent_k_rows"),
+        band_window=value("band_window"), band_split=value("band_window_split"),
+        zeta_fit_windows=value("zeta_fit_windows"),
+        centroid_count=int(f["n_rmu_logical"][()]),
+        head_vector=value("G0_mu_nu"), bare_head=value("vhead"),
+        screened_head=value(whead_name), head_cartesian=value(s_cart_name),
+        screened_ready=(w0_name in f and bool(f[w0_name].attrs.get("W0_ready", False))),
+        family_shapes={family: tuple(f[name].shape) for family, name in
+            (("charge", "psi_parent_y"), ("current", "psi_parent_y_transverse")) if name in f},
+        centroid_hashes=centroid_hashes,
+        charge_representation=charge_rep,
+        format_version=_restart_format_version(f),
+    )
+
+
 def read_metadata(filename, *, w_series="w_rpa"):
     """Return small, replicated bundle facts in canonical file order.
 
@@ -852,28 +1336,8 @@ def read_metadata(filename, *, w_series="w_rpa"):
     ``w_series`` selects whose screened body and head the ``screened_*`` and
     ``head_cartesian`` entries describe (:data:`W_SERIES_DATASETS`).
     """
-    w0_name, whead_name, s_cart_name = W_SERIES_DATASETS[w_series]
     with open_h5_settled(filename, "r") as f:
-        _require_current(f)
-        def value(name):
-            return np.asarray(f[name][()]) if name in f else None
-        return dict(
-            logical_band_count=_metadata_band_count(f),
-            energies=value("enk_full"), grid=value("kgrid"),
-            parent_k_rows=value("psi_parent_k_rows"),
-            band_window=value("band_window"), band_split=value("band_window_split"),
-            zeta_fit_windows=value("zeta_fit_windows"),
-            centroid_count=int(f["n_rmu_logical"][()]),
-            head_vector=value("G0_mu_nu"), bare_head=value("vhead"),
-            screened_head=value(whead_name), head_cartesian=value(s_cart_name),
-            screened_ready=(w0_name in f and bool(f[w0_name].attrs.get("W0_ready", False))),
-            family_shapes={family: tuple(f[name].shape) for family, name in
-                (("charge", "psi_parent_y"), ("current", "psi_parent_y_transverse")) if name in f},
-            centroid_hashes={family: f.attrs.get(name) for family, name in
-                (("charge", "centroids_charge_md5"), ("current", "centroids_transverse_md5"))},
-            charge_representation=(None if "charge_representation" not in f.attrs
-                                   else str(np.asarray(f.attrs["charge_representation"]).astype(str))),
-        )
+        return _read_metadata_from_open_h5(f, w_series=w_series)
 
 
 def _interaction_dataset(filename, kind, nohead):
@@ -957,13 +1421,12 @@ def resolve_bse_w_series(params) -> str:
     return value
 
 
-def require_ladder_w0(filename) -> None:
-    """``GATE bse_ladder_w0``: ``bse_screening_diagrams = w_bse`` needs a stored ladder W(0)."""
-    with open_h5_settled(filename, "r") as f:
-        ready = LADDER_W0 in f and bool(f[LADDER_W0].attrs.get("W0_ready", False))
-        series = _series_attr(f[LADDER_W0]) if LADDER_W0 in f else None
-        head = LADDER_WHEAD in f
-        gw = _series_attr(f, "gw_screening_diagrams")
+def _require_ladder_w0_from_open_h5(f, filename) -> None:
+    """``GATE bse_ladder_w0`` on an already-open HDF5 handle."""
+    ready = LADDER_W0 in f and bool(f[LADDER_W0].attrs.get("W0_ready", False))
+    series = _series_attr(f[LADDER_W0]) if LADDER_W0 in f else None
+    head = LADDER_WHEAD in f
+    gw = _series_attr(f, "gw_screening_diagrams")
     if not ready or not head or series != "w_bse":
         raise ValueError(
             f"GATE bse_ladder_w0: bse_screening_diagrams = w_bse needs the ladder W(0), and "
@@ -976,12 +1439,31 @@ def require_ladder_w0(filename) -> None:
             f"bse_screening_diagrams = w_rpa.")
 
 
+def require_ladder_w0(filename) -> None:
+    """``GATE bse_ladder_w0``: ``bse_screening_diagrams = w_bse`` needs a stored ladder W(0)."""
+    with open_h5_settled(filename, "r") as f:
+        _require_ladder_w0_from_open_h5(f, filename)
+
+
 def _series_attr(obj, key="screening_diagrams"):
     """A stamped series label, or ``None`` on a file written before the stamp."""
     value = obj.attrs.get(key)
     if value is None:
         return None
     return str(np.asarray(value).astype(str)).strip().lower() or None
+
+
+def _read_w0_provenance_from_open_h5(f) -> dict:
+    """Read screened-interaction series labels from an already-open HDF5 handle."""
+    out = {name: (_series_attr(f[name]) if name in f else None)
+           for name in W_SERIES_MEMBERS}
+    out["present"] = tuple(name for name in W_SERIES_MEMBERS if name in f)
+    out["gw"] = _series_attr(f, "gw_screening_diagrams")
+    out["gw_compute_mode"] = _series_attr(f, "gw_compute_mode")
+    out["ladder_stored"] = bool(
+        LADDER_W0 in f and f[LADDER_W0].attrs.get("W0_ready", False)
+        and LADDER_WHEAD in f)
+    return out
 
 
 def read_w0_provenance(filename) -> dict:
@@ -996,15 +1478,7 @@ def read_w0_provenance(filename) -> dict:
     ladder's RPA rung, or BerkeleyGW's projected epsilon).
     """
     with open_h5_settled(filename, "r") as f:
-        out = {name: (_series_attr(f[name]) if name in f else None)
-               for name in W_SERIES_MEMBERS}
-        out["present"] = tuple(name for name in W_SERIES_MEMBERS if name in f)
-        out["gw"] = _series_attr(f, "gw_screening_diagrams")
-        out["gw_compute_mode"] = _series_attr(f, "gw_compute_mode")
-        out["ladder_stored"] = bool(
-            LADDER_W0 in f and f[LADDER_W0].attrs.get("W0_ready", False)
-            and LADDER_WHEAD in f)
-    return out
+        return _read_w0_provenance_from_open_h5(f)
 
 
 def describe_w0_provenance(prov, *, consumer) -> str:
@@ -1445,13 +1919,26 @@ def read_bse_payload(filename, input_file, mesh_xy, val_indices, cond_indices,
     densified, whose ψ the fine htransform replaces) returns ``None`` for both
     ψ faces.
     """
-    if screened and w_series == "w_bse":
-        if screened_w is not None:
-            raise ValueError(
-                "GATE bse_ladder_w0: bse_screening_diagrams = w_bse reads the stored "
-                "ladder W(0); a rebuilt static W is the RPA one")
-        require_ladder_w0(filename)
-    m = read_metadata(filename, w_series=w_series if screened else "w_rpa")
+    if screened and w_series == "w_bse" and screened_w is not None:
+        raise ValueError(
+            "GATE bse_ladder_w0: bse_screening_diagrams = w_bse reads the stored "
+            "ladder W(0); a rebuilt static W is the RPA one")
+
+    # ONE rank-0 serial open + ONE broadcast for ladder gate, metadata, and W0 provenance.
+    def _read_bse_meta():
+        with open_h5_settled(filename, "r") as f:
+            if screened and w_series == "w_bse":
+                _require_ladder_w0_from_open_h5(f, filename)
+            meta = _read_metadata_from_open_h5(
+                f, w_series=w_series if screened else "w_rpa")
+            prov = (_read_w0_provenance_from_open_h5(f)
+                    if (screened and screened_w is None and w_series != "w_bse")
+                    else None)
+            return meta, prov
+
+    m, w0_prov = rank0_read_payload(
+        filename, stage="restart.read_bse_payload/meta",
+        read=_read_bse_meta, mesh=mesh_xy)
     if screened and not m["screened_ready"] and screened_w is None:
         raise ValueError(
             "GATE bse_requires_screened_w0: missing stored W0 and no "
@@ -1478,7 +1965,7 @@ def read_bse_payload(filename, input_file, mesh_xy, val_indices, cond_indices,
                                        nohead=False)
         else:
             log.info("  W0 provenance: " + describe_w0_provenance(
-                read_w0_provenance(filename),
+                w0_prov,
                 consumer="the BSE loader's W(0) (BSE direct term, ladder rung, TD-aGW)"))
             W = read_interaction_qgrid(filename, "screened", mesh_xy, grid, nohead=nohead)
     else:
@@ -1499,7 +1986,9 @@ def read_coarse_interactions(filename, input_file, mesh_xy, *, include_interacti
     from common.collectives import resolve_mesh
     if mesh_xy is None:
         mesh_xy = resolve_mesh()
-    m = read_metadata(filename)
+    m = rank0_read_payload(
+        filename, stage="restart.read_coarse_interactions/meta",
+        read=lambda: read_metadata(filename), mesh=mesh_xy)
     nb = int(m["logical_band_count"])
     full = read_wavefunctions(filename, input_file, mesh_xy, bands=np.arange(nb))
     width = int(m["centroid_count"])
@@ -1517,7 +2006,7 @@ def read_coarse_interactions(filename, input_file, mesh_xy, *, include_interacti
 
 
 def read_downfold_geometry(filename: str) -> dict:
-    """The small, replicated facts, read serially before any tensor moves."""
+    """The small, replicated facts, read in ONE serial open before any tensor moves."""
     with open_h5_settled(filename, "r") as f:
         _require_current(f)
         psi_key = "psi_parent_y"
@@ -1544,11 +2033,7 @@ def read_downfold_geometry(filename: str) -> dict:
         if not bool(f["V_qmunu"].attrs.get("V_ready", True)):
             raise ValueError(
                 f"downfold: {filename} says V_ready = False.")
-    # The downfolded U is the stored W0's series; after a w_bse GW run that
-    # is the RPA rung, not the ladder W of the run's Sigma.  Said, not refused.
-    log.info("  W0 provenance: " + describe_w0_provenance(
-        read_w0_provenance(filename), consumer="downfold (U from W0_qmunu)"))
-    with open_h5_settled(filename, "r") as f:
+        w0_prov = _read_w0_provenance_from_open_h5(f)
         geom = {
             "n_rmu_logical": (int(np.asarray(f["n_rmu_logical"])[()])
                               if "n_rmu_logical" in f
@@ -1580,6 +2065,10 @@ def read_downfold_geometry(filename: str) -> dict:
             "centroids_charge_md5": f.attrs.get("centroids_charge_md5"),
             "present": tuple(n for n in ("V_qmunu", "W0_qmunu", "V_qmunu_nohead", "W0_qmunu_nohead") if n in f),
         }
+    # The downfolded U is the stored W0's series; after a w_bse GW run that
+    # is the RPA rung, not the ladder W of the run's Sigma.  Said, not refused.
+    log.info("  W0 provenance: " + describe_w0_provenance(
+        w0_prov, consumer="downfold (U from W0_qmunu)"))
     if geom["kgrid"] is None:
         raise ValueError(
             f"downfold: {filename} carries no kgrid, so the q axis of "

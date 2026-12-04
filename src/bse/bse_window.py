@@ -360,8 +360,13 @@ def write_eigenvectors_stream(
                     f"that was solved.  Pass the LOADER's resolved counts "
                     f"(data['n_cond'] / data['n_val']) — under "
                     f"band_degeneracy = snap they exceed the CLI request.")
-        c = np.transpose(kept, (2, 0, 1))[:, :, ::-1][..., None]
-        return c.real, c.imag
+        c = np.ascontiguousarray(
+            np.transpose(kept, (2, 0, 1))[:, :, ::-1][..., None],
+            dtype=np.complex128)
+        # Contiguous (nk, nc, nv, 1, 2) float64 view (real, imag interleaved)
+        # so HDF5 writes ONE contiguous slab per state instead of two stride-2
+        # hyperslabs along the innermost axis.
+        return c.view(np.float64).reshape(*c.shape, 2)
 
     # ── PRE-FLIGHT, before any file exists ────────────────────────────────
     # The declared window is a property of the RUN, not of a state, so state 0
@@ -371,13 +376,15 @@ def write_eigenvectors_stream(
     # rank, above the rank-0 gate, for the lockstep reason set out below: the
     # gather is a global collective and the refusal is a function of shapes and
     # values every rank holds identically, so all ranks raise together.
+    _v0_packed_x = _v0_packed_y = None
     if n_write > 0:
         _v0 = gather_to_host(eigenvectors[0])
         if use_tda:
-            _to_bgw(_v0[0] if np.ndim(_v0) == 4 else _v0, "0 (resonant X)")
+            _v0_packed_x = _to_bgw(
+                _v0[0] if np.ndim(_v0) == 4 else _v0, "0 (resonant X)")
         else:
-            _to_bgw(_v0[0], "0 (resonant X)")
-            _to_bgw(_v0[1], "0 (coupling Y)")
+            _v0_packed_x = _to_bgw(_v0[0], "0 (resonant X)")
+            _v0_packed_y = _to_bgw(_v0[1], "0 (coupling Y)")
 
     # ── ONE writer ────────────────────────────────────────────────────────
     # Only rank 0 may open ``output_file``.  MEASURED at P=64 / N_mu=10015
@@ -405,9 +412,10 @@ def write_eigenvectors_stream(
     # ``is_fully_addressable``/``is_fully_replicated``, both GLOBAL properties —
     # so every rank takes the same arm and the ranks stay in lockstep.  A
     # rank-0-only body would hang the multi-process client rather than fix
-    # anything.
+    # anything.  State 0 was already gathered on every rank in pre-flight above,
+    # so both branches start at state 1.
     if jax.process_index() != 0:
-        for i in range(n_write):
+        for i in range(1, n_write):
             gather_to_host(eigenvectors[i])
         return
 
@@ -452,21 +460,25 @@ def write_eigenvectors_stream(
             _copy_mf_header(f, wfn_path, None if wfn_grid else (kpts, (nkx, nky, nkz), k_shift))
 
         for i in range(n_write):
-            vec = gather_to_host(eigenvectors[i])
-            if use_tda:
-                # (1, nc, nv, nk) sharded or (nc, nv, nk) unsharded -> resonant X.
-                Xc = vec[0] if vec.ndim == 4 else vec
-                Yc = None
+            if i == 0:
+                packed_x = _v0_packed_x
+                packed_y = _v0_packed_y
             else:
-                # (2, nc, nv, nk) = paired (X, Y) from the non-TDA solver.
-                Xc, Yc = vec[0], vec[1]
-            re, im = _to_bgw(Xc, f"{i} (resonant X)")
-            evec_dset[0, i, ..., 0], evec_dset[0, i, ..., 1] = re, im
-            if Yc is not None:
-                left_dset[0, i, ..., 0], left_dset[0, i, ..., 1] = re, im
-                re, im = _to_bgw(Yc, f"{i} (coupling Y)")
-                deex_dset[0, i, ..., 0], deex_dset[0, i, ..., 1] = re, im
-                deex_left_dset[0, i, ..., 0], deex_left_dset[0, i, ..., 1] = -re, -im
+                vec = gather_to_host(eigenvectors[i])
+                if use_tda:
+                    # (1, nc, nv, nk) sharded or (nc, nv, nk) unsharded -> resonant X.
+                    Xc = vec[0] if vec.ndim == 4 else vec
+                    packed_x = _to_bgw(Xc, f"{i} (resonant X)")
+                    packed_y = None
+                else:
+                    # (2, nc, nv, nk) = paired (X, Y) from the non-TDA solver.
+                    packed_x = _to_bgw(vec[0], f"{i} (resonant X)")
+                    packed_y = _to_bgw(vec[1], f"{i} (coupling Y)")
+            evec_dset[0, i] = packed_x
+            if packed_y is not None:
+                left_dset[0, i] = packed_x
+                deex_dset[0, i] = packed_y
+                deex_left_dset[0, i] = -packed_y
 
         if dipoles is not None:
             dset = exciton_data.create_dataset(
@@ -679,6 +691,8 @@ def apply_eqp_and_reslice_bands(
     grid_y: int,
     degeneracy_mode: str = DEFAULT_MODE,
     degeneracy_tol_ry: float = DEGENERACY_TOL_RY,
+    *,
+    enk_qp: Optional[np.ndarray] = None,
 ) -> tuple[jax.Array, jax.Array, int]:
     """Apply BGW ``eqp1.dat`` corrections and re-slice the BSE band window.
 
@@ -695,11 +709,14 @@ def apply_eqp_and_reslice_bands(
 
     Returns ``(eps_v_padded, eps_c_padded, n_occ_eff)``.
     """
-    from file_io.restart_bundle import read_metadata
-    enk_full_np = read_metadata(restart_file)["energies"]
-    enk_full_np = apply_eqp_corrections(
-        enk_full_np, eqp_file, input_file=input_file,
-        state_artifact_path=restart_file)
+    if enk_qp is None:
+        from file_io.restart_bundle import read_metadata
+        enk_full_np = read_metadata(restart_file)["energies"]
+        enk_full_np = apply_eqp_corrections(
+            enk_full_np, eqp_file, input_file=input_file,
+            state_artifact_path=restart_file)
+    else:
+        enk_full_np = np.asarray(enk_qp)
     n_occ_eff = resolve_n_occ(enk_full_np, n_occ=n_occ, input_file=input_file)
     # Degeneracy guard, REPORT-ONLY here by construction.  The loader already
     # snapped the window on the DFT spectrum and ψ has been read at those
@@ -752,11 +769,14 @@ def apply_eqp_to_bse_window(data, restart_file: str, eqp_file: str,
     refuse_eqp_on_a_qp_wfn(input_file, eqp_file)
     enk_dft = read_metadata(restart_file)["energies"]
     n_occ_in = resolve_n_occ(enk_dft, input_file=input_file)
+    enk_qp = apply_eqp_corrections(
+        enk_dft, eqp_file, input_file, state_artifact_path=restart_file)
     if not data.get("densified", False):
         data["eps_v"], data["eps_c"], n_occ_qp = apply_eqp_and_reslice_bands(
             restart_file, eqp_file, input_file, int(data["n_val"]),
             int(data["n_cond"]), n_occ_in, int(mesh_shape[0]), int(mesh_shape[1]),
-            degeneracy_mode=degeneracy_mode, degeneracy_tol_ry=degeneracy_tol_ry)
+            degeneracy_mode=degeneracy_mode, degeneracy_tol_ry=degeneracy_tol_ry,
+            enk_qp=enk_qp)
     if int(data["eps_c"].shape[0]) != int(data["psi_c_X"].shape[0]):
         raise ValueError(
             "eqp_corrections rebuilt energies on the native restart "
@@ -769,8 +789,6 @@ def apply_eqp_to_bse_window(data, restart_file: str, eqp_file: str,
             "mean-field WFN plus diagonal eqp corrections needs the eqp "
             "ladder applied inside the htransform densification, not "
             "patched onto its output here.")
-    enk_qp = apply_eqp_corrections(
-        enk_dft, eqp_file, input_file, state_artifact_path=restart_file)
     if data.get("densified", False):
         n_occ_qp = resolve_n_occ(enk_qp, input_file=input_file)
     shift_ev = (enk_qp - enk_dft) * RYD_TO_EV
