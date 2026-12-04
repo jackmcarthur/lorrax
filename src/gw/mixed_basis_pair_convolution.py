@@ -605,8 +605,8 @@ def plan_pair_convolution_chunks(*, n_ranks, n_k, spins, widths, width_out, n_q,
     na, nc_, nx = (int(v) for v in spins)
     ch = (na * na, nc_ * nc_)                   # the operands' spin blocks
     cx = nx * nx                                # the output's
-    cd = na * na                                # D's columns per operand per batch column (both products)
-    bcast = nx > 1                              # 'scalar': B broadcast over A's blocks on the compact box
+    c_sum = ch[0] + ch[1]                       # D's total columns per batch column (no scalar W broadcast)
+    spin_out = nx > 1                           # 'scalar' with n_s > 1 applies U X U† on wedge rebuild
     Mw, Mo, nq, nr = [int(w) for w in widths], int(width_out), int(n_q), int(n_r)
     wd = (dict(n_cols=nr, n_q_mid=nq, width_mid=Mo, kbox_mid=kbox_out, t_cols=0, n_rows=0)
           if wedge is None else dict(wedge))
@@ -632,7 +632,7 @@ def plan_pair_convolution_chunks(*, n_ranks, n_k, spins, widths, width_out, n_q,
 
     def rebuild(nc, j):             # one q row: the gathered operation rows (+ the spin sandwich) and the rebuilt columns
         cols = carrier(nc, j) // Pn
-        return 0 if wedge is None else _C16 * cx * ((3 + bcast) * nrow * Mm * cols + 2 * Mo * tcol)
+        return 0 if wedge is None else _C16 * cx * ((3 + spin_out) * nrow * Mm * cols + 2 * Mo * tcol)
 
     kbp = kboxes if kboxes_parent is None else kboxes_parent
     step_of = (lambda k: (k, k)) if expand_step is None else expand_step
@@ -644,8 +644,8 @@ def plan_pair_convolution_chunks(*, n_ranks, n_k, spins, widths, width_out, n_q,
                           for c, m, kb in zip(ch, Mw, kbp))
 
     def middle(j):                  # compact gathers, the p→r outputs, D and its workspace, F, U, Y, the r→G box
-        gath = sum(c * kb for c, kb in zip(ch, kboxes)) + (2 * cd * kboxes[0] if bcast else 0)
-        return _C16 * (nk * j * gath + nk * j * nr * 4 * cd + nk * nr
+        gath = sum(c * kb for c, kb in zip(ch, kboxes))
+        return _C16 * (nk * j * gath + nk * j * nr * 2 * c_sum + nk * nr
                        + nk * j * cx * nr + 2 * nqm * j * cx * (nr + kbm + Mm))
 
     def final(qc, nc, j):           # X's stacked q rows, then the larger of one q chunk and X's
@@ -864,14 +864,9 @@ class MixedBasisPairConvolution:
                 f"GATE pairconv-alias: got box {self.fft_grid} with margins {margin.tolist()}; want "
                 "every margin ≥ 1; why: product frequencies outside the output sphere would fold "
                 "onto it; fix: a larger FFT box (alias_free_margin names the deficit per axis)")
-        # The boxes the operands' tables and p→r transforms use: each operand's own union support,
-        # or for 'scalar' the union of both, so W's one channel is broadcast over G's n_s² blocks
-        # on the compact box and one p→r call writes D = [G | W] directly (no full-box concat).
-        if product == "scalar":
-            u = tuple(np.union1d(a, b) for a, b in zip(*self.sup))
-            self.sup_tab = (u, u)
-        else:
-            self.sup_tab = self.sup
+        # The boxes the operands' tables and p→r transforms use: each operand keeps its own
+        # union support (scalar W is never broadcast over A's n_s² spin channels before FFT).
+        self.sup_tab = self.sup
         self.kbox = tuple(tuple(len(s) for s in sup) for sup in self.sup_tab)
         self.kbox_out = tuple(len(s) for s in self.sup_out)
         self.kbox_mid = tuple(len(s) for s in self.sup_mid)
@@ -1120,7 +1115,9 @@ class MixedBasisPairConvolution:
         self._dev_qmid = self._put(self.out_mid.frac)
         self._dev_ocell = self._put(self._ocell)
         self._dev_ocell_mid = self._put(self._ocell_mid)
-        self._dev_qrows = self._put(self.q_neg_rows if self.backend == "router" else self.q_rows)
+        scalar = self.product == "scalar"
+        self._dev_qrows = self._put(self.q_neg_rows if (self.backend == "router" and not scalar)
+                                    else self.q_rows)
         self._dev_cols = self._put(self._coltab)
 
         # ---- 1: 2-D tile → slab ----------------------------------------------
@@ -1145,13 +1142,11 @@ class MixedBasisPairConvolution:
                         for t, pt, ps, ax in zip(self._tables, self._ptables, self._pstep, self.m_axis)]
 
         # ---- 5: the streamed middle ------------------------------------------
-        # The k-convolution pairs D's [A | C] columns and traces nsk spin blocks: 'trace' has
-        # nsk = n_s and the J batch columns; 'scalar' has nsk = 1 and cw = n_s²·J columns
-        # (α, j, β), C's one channel broadcast over A's blocks.
+        # 'trace' pairs [A | C] (both n_s² channels) into one Mode-6 k-convolution;
+        # 'scalar' transforms 1-channel C once (avoiding n_s² redundant 3D box FFTs + k-IFFTs)
+        # and convolves A (nk, n_s, J, n_s, nr) against conj(C_R) (nk, J, nr) via Mode 2.
         _, ns_c, nx = self.spins
-        scalar = self.product == "scalar"
-        nsk = 1 if scalar else ns
-        same_support = all(np.array_equal(a, b) for a, b in zip(*self.sup_tab))    # always for 'scalar'
+        same_support = all(np.array_equal(a, b) for a, b in zip(*self.sup_tab))
         plan_row = [self._plan(sign=+1, norm="forward", in_support=s) for s in self.sup_tab]
         plan_out = self._plan(sign=-1, norm="backward", out_support=self.sup_mid)
         J, nq, nb = c.J, self.nq_mid, self.n_batch
@@ -1161,10 +1156,15 @@ class MixedBasisPairConvolution:
         cols_chunk = self.cols_chunk
         backend = self.backend
         if backend == "router":
-            from common.fft_helpers import make_fused_conv_kplane
-            ident = list(range(nsk))
-            kconv = make_fused_conv_kplane(mesh, self.kgrid, nsk, perm_l=ident, phase_l=[1] * nsk,
-                                           perm_r=ident, phase_r=[1] * nsk)
+            if scalar:
+                from common.fft_helpers import make_local_kconv_klead, make_local_kfft_klead
+                kifft_c = make_local_kfft_klead(mesh, self.kgrid, kind="ifftn", norm="backward")
+                kconv2 = make_local_kconv_klead(mesh, self.kgrid, norm="backward", mult=1.0)
+            else:
+                from common.fft_helpers import make_fused_conv_kplane
+                ident = list(range(ns))
+                kconv = make_fused_conv_kplane(mesh, self.kgrid, ns, perm_l=ident, phase_l=[1] * ns,
+                                               perm_r=ident, phase_r=[1] * ns)
         else:
             kinv = lambda x: local_ifftn3(x, axes=(0, 1, 2), norm="backward")
             kfwd = lambda x: local_fftn3(x, axes=(0, 1, 2), norm="backward")
@@ -1172,35 +1172,61 @@ class MixedBasisPairConvolution:
 
         def middle(HA, HC, T, j, kf, qf, qrows, ocell, ra, ma, sa, rc, mc, sc_):
             F = _grid_phase(kf, +1, fg, box)                              # (N_k, N_r) e^{ik·r}
-            Q = _grid_phase(qf, -1, fg, box)                              # (n_q, N_r) e^{-iq·r}
+            Q = None if backend == "router" else _grid_phase(qf, -1, fg, box)
 
             def step(T, b):
                 off = b * J
                 xa = _row_half(jax.lax.dynamic_slice_in_dim(HA, off, J, axis=4), ra, ma, sa, n_s=ns)
                 xc = _row_half(jax.lax.dynamic_slice_in_dim(HC, off, J, axis=4), rc, mc, sc_, n_s=ns_c)
-                if scalar:                  # W broadcast on the compact box, one p→r call
-                    xc = jnp.broadcast_to(xc, xa.shape)
-                    x = jnp.concatenate([xa.reshape((nk, cw, -1)), xc.reshape((nk, cw, -1))], axis=1)
-                    D = plan_row[0](x.reshape((nk, 2 * cw) + kbox[0]))
-                elif same_support:
-                    x = jnp.concatenate([xa, xc], axis=2).reshape((nk, ns, 2 * J, ns) + kbox[0])
-                    D = plan_row[0](x)
+                if scalar:
+                    if same_support:
+                        x = jnp.concatenate([xa.reshape((nk, cw) + kbox[0]),
+                                             xc.reshape((nk, J) + kbox[0])], axis=1)
+                        D = plan_row[0](x).reshape(nk, cw + J, nr)
+                        Da = D[:, :cw, :].reshape(nk, nx, J, nx, nr)
+                        Dc = D[:, cw:, :]
+                    else:
+                        Da = plan_row[0](xa.reshape((nk, cw) + kbox[0])).reshape(nk, nx, J, nx, nr)
+                        Dc = plan_row[1](xc.reshape((nk, J) + kbox[1])).reshape(nk, J, nr)
+                    if backend == "router":
+                        cR = kifft_c(Dc * F[:, None, :])
+                        Ta = Da * F[:, None, None, None, :]
+                        if nk == 1:
+                            Xq = Ta * jnp.conj(cR)[:, None, :, None, :]
+                        else:
+                            Xq = kconv2(Ta, jnp.conj(cR))
+                        Y = jnp.take(Xq.reshape(nk, cw, nr), qrows, axis=0)
+                    else:
+                        aR = kinv((Da * F[:, None, None, None, :]).reshape(
+                            self.kgrid + (nx, J, nx, nr))).reshape(nk, nx, J, nx, nr)
+                        cR = kinv((Dc * F[:, None, :]).reshape(self.kgrid + (J, nr))).reshape(nk, J, nr)
+                        X = aR * jnp.conj(cR)[:, None, :, None, :]
+                        Xq = kfwd(X.reshape(self.kgrid + (cw, nr))).reshape(nk, cw, nr)
+                        Y = jnp.take(Xq, qrows, axis=0)
                 else:
-                    D = jnp.concatenate([plan_row[0](xa.reshape((nk, ns, J, ns) + kbox[0])),
-                                         plan_row[1](xc.reshape((nk, ns, J, ns) + kbox[1]))], axis=2)
-                D = D.reshape(nk, nsk, 2 * cw, nsk, nr)                   # (k, α, [A|C] cw, β, r)
+                    if same_support:
+                        x = jnp.concatenate([xa, xc], axis=2).reshape((nk, ns, 2 * J, ns) + kbox[0])
+                        D = plan_row[0](x)
+                    else:
+                        D = jnp.concatenate([plan_row[0](xa.reshape((nk, ns, J, ns) + kbox[0])),
+                                             plan_row[1](xc.reshape((nk, ns, J, ns) + kbox[1]))], axis=2)
+                    D = D.reshape(nk, ns, 2 * J, ns, nr)                  # (k, α, [A|C] J, β, r)
+                    if backend == "router":
+                        U = kconv(D.reshape(nk, 1, ns, 2 * J, ns, nr), F.reshape(nk, 1, nr))
+                        Y = jnp.take(U, qrows, axis=0) * (1.0 / nk)       # row −q holds q
+                    else:
+                        a = (D * F[:, None, None, None, :]).reshape(self.kgrid + (ns, 2 * J, ns, nr))
+                        aR = kinv(a).reshape(nk, ns, 2 * J, ns, nr)
+                        X = sum(aR[:, s1, :J, s2] * jnp.conj(aR[:, s1, J:, s2])
+                                for s1 in range(ns) for s2 in range(ns))
+                        Xq = kfwd(X.reshape(self.kgrid + (J, nr))).reshape(nk, J, nr)
+                        Y = jnp.take(Xq, qrows, axis=0)
                 if backend == "router":
-                    U = kconv(D.reshape(nk, 1, nsk, 2 * cw, nsk, nr), F.reshape(nk, 1, nr))
-                    Y = jnp.take(U, qrows, axis=0) * (1.0 / nk)           # row −q holds q
+                    Z = plan_out(Y.reshape((nq, cw) + fg),
+                                 pre_kvecs=qf, pre_phase_sign=-1).reshape(nq, cw, nbo)
                 else:
-                    a = (D * F[:, None, None, None, :]).reshape(self.kgrid + (nsk, 2 * cw, nsk, nr))
-                    aR = kinv(a).reshape(nk, nsk, 2 * cw, nsk, nr)
-                    X = sum(aR[:, s1, :cw, s2] * jnp.conj(aR[:, s1, cw:, s2])
-                            for s1 in range(nsk) for s2 in range(nsk))
-                    Xq = kfwd(X.reshape(self.kgrid + (cw, nr))).reshape(nk, cw, nr)
-                    Y = jnp.take(Xq, qrows, axis=0)
-                Y = (Y * Q[:, None, :]).reshape((nq, cw) + fg)
-                Z = plan_out(Y).reshape(nq, cw, nbo)
+                    Y = (Y * Q[:, None, :]).reshape((nq, cw) + fg)
+                    Z = plan_out(Y).reshape(nq, cw, nbo)
                 idx = jnp.broadcast_to(ocell[:, None, :], (nq, cw, ocell.shape[1]))
                 Tb = jnp.take_along_axis(Z, idx, axis=2, mode="fill", fill_value=0)
                 Tb = jnp.transpose(Tb.reshape(nq, nx, J, nx, -1), (0, 4, 1, 3, 2))   # (q, M, α, β, j)
@@ -1236,8 +1262,12 @@ class MixedBasisPairConvolution:
                 q_i = jax.lax.dynamic_slice_in_dim(qf, i * qc, qc, axis=0)
                 # the columns in box order: a slice, or the orbit-packed view's gather
                 Tq = jnp.take(Tq, c2p, axis=4) if wedge else Tq[..., :nr]
-                Tq = Tq * _grid_phase(q_i, +1, fg, box)[:, None, None, None, :]
-                Z = plan_col_out(Tq.reshape((qc, mo_loc, nx, nx) + fg)).reshape(qc, mo_loc, nx, nx, nbo_o)
+                if backend == "router":
+                    Z = plan_col_out(Tq.reshape((qc, mo_loc, nx, nx) + fg),
+                                     pre_kvecs=q_i, pre_phase_sign=+1).reshape(qc, mo_loc, nx, nx, nbo_o)
+                else:
+                    Tq = Tq * _grid_phase(q_i, +1, fg, box)[:, None, None, None, :]
+                    Z = plan_col_out(Tq.reshape((qc, mo_loc, nx, nx) + fg)).reshape(qc, mo_loc, nx, nx, nbo_o)
                 oc = jax.lax.dynamic_slice_in_dim(ocell, i * qc, qc, axis=0)
                 idx = jnp.broadcast_to(oc[:, None, None, None, :], (qc, mo_loc, nx, nx, oc.shape[1]))
                 return None, jnp.take_along_axis(Z, idx, axis=4, mode="fill", fill_value=0)

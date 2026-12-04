@@ -353,6 +353,208 @@ static ffi::Error launch_remap(rtc::Function fn, const void* in, void* out, cons
     return ffi::Error::Success();
 }
 
+struct RemapPhaseDesc {
+    const int32_t* pm[3];
+    double inv_n[3];
+    uint32_t k_fd_d;
+    uint32_t k_fd_mul;
+    uint32_t k_fd_sh1;
+    uint32_t k_fd_sh2;
+    int64_t k_stride;
+};
+
+static inline void fill_k_fast_div32(RemapPhaseDesc& pd, int64_t k_stride) {
+    pd.k_stride = k_stride;
+    if (k_stride < 1 || k_stride > 0x7fffffffLL) {
+        pd.k_fd_d = 0u; pd.k_fd_mul = 0u; pd.k_fd_sh1 = 0u; pd.k_fd_sh2 = 0u;
+        return;
+    }
+    const uint32_t d = static_cast<uint32_t>(k_stride);
+    if (d <= 1u) {
+        pd.k_fd_d = 1u; pd.k_fd_mul = 0u; pd.k_fd_sh1 = 0u; pd.k_fd_sh2 = 0u;
+        return;
+    }
+    uint32_t l = 0u, p = 1u;
+    while (p < d) { p <<= 1; ++l; }
+    const uint64_t diff = static_cast<uint64_t>(p) - static_cast<uint64_t>(d);
+    pd.k_fd_d = d;
+    pd.k_fd_mul = (diff == 0u)
+        ? 0u
+        : static_cast<uint32_t>(((diff << 32) / static_cast<uint64_t>(d)) + 1ULL);
+    pd.k_fd_sh1 = 1u;
+    pd.k_fd_sh2 = l - 1u;
+}
+
+static const char* kRemapPhaseSrc = R"__lrx__(
+struct Z { double x, y; };
+struct RemapShape {
+    int d;
+    long long batch;
+    long long out_ext[3];
+    long long in_ext[3];
+    const int* map[3];
+    unsigned int fd_d[3];
+    unsigned int fd_mul[3];
+    unsigned int fd_sh1[3];
+    unsigned int fd_sh2[3];
+};
+struct RemapPhaseDesc {
+    const int* pm[3];
+    double inv_n[3];
+    unsigned int k_fd_d;
+    unsigned int k_fd_mul;
+    unsigned int k_fd_sh1;
+    unsigned int k_fd_sh2;
+    long long k_stride;
+};
+__device__ __forceinline__ unsigned int lrx_fast_divmod32(
+    unsigned int x, unsigned int d, unsigned int mul, unsigned int sh1, unsigned int sh2,
+    unsigned int& rem_out) {
+    const unsigned int t = __umulhi(mul, x);
+    const unsigned int q = (t + ((x - t) >> sh1)) >> sh2;
+    rem_out = x - q * d;
+    return q;
+}
+extern "C" __global__ void __launch_bounds__(256)
+lrx_plan_remap_phase(const Z* __restrict__ in, Z* __restrict__ out, RemapShape sh,
+                     RemapPhaseDesc pd, const double* __restrict__ kvecs,
+                     long long total, double sr, double si) {
+    const bool use_u32 = (sh.fd_d[0] != 0u);
+    const bool unit = (sr == 1.0 && si == 0.0);
+    const bool real_scale = (si == 0.0);
+    const long long step = (long long)gridDim.x * blockDim.x;
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += step) {
+        long long src = 0, stride = 1;
+        long long coord[3] = {0, 0, 0};
+        long long b = 0;
+        bool zero = false;
+        if (use_u32) {
+            unsigned int rem = (unsigned int)i;
+#pragma unroll
+            for (int a = 2; a >= 0; --a) {
+                if (a < sh.d) {
+                    unsigned int o = 0u;
+                    rem = lrx_fast_divmod32(rem, sh.fd_d[a], sh.fd_mul[a], sh.fd_sh1[a],
+                                            sh.fd_sh2[a], o);
+                    const long long j = sh.map[a] ? (long long)sh.map[a][o] : (long long)o;
+                    zero |= (j < 0);
+                    src += j * stride;
+                    stride *= sh.in_ext[a];
+                    coord[a] = pd.pm[a] ? (long long)pd.pm[a][o] : (long long)o;
+                }
+            }
+            b = (long long)rem;
+            src += b * stride;
+        } else {
+            long long rem = i;
+            for (int a = sh.d - 1; a >= 0; --a) {
+                const long long o = rem % sh.out_ext[a];
+                rem /= sh.out_ext[a];
+                const long long j = sh.map[a] ? (long long)sh.map[a][o] : o;
+                zero |= (j < 0);
+                src += j * stride;
+                stride *= sh.in_ext[a];
+                coord[a] = pd.pm[a] ? (long long)pd.pm[a][o] : o;
+            }
+            b = rem;
+            src += b * stride;
+        }
+        if (zero) {
+            out[i] = Z{0.0, 0.0};
+            continue;
+        }
+        long long k_idx = b;
+        if (pd.k_stride > 1) {
+            if (use_u32 && pd.k_fd_d != 0u) {
+                unsigned int unused_rem = 0u;
+                k_idx = (long long)lrx_fast_divmod32((unsigned int)b, pd.k_fd_d, pd.k_fd_mul,
+                                                     pd.k_fd_sh1, pd.k_fd_sh2, unused_rem);
+            } else {
+                k_idx = b / pd.k_stride;
+            }
+        }
+        const double* kv = kvecs + k_idx * sh.d;
+        double phi = 0.0;
+#pragma unroll
+        for (int a = 0; a < 3; ++a) {
+            if (a < sh.d) phi += kv[a] * ((double)coord[a] * pd.inv_n[a]);
+        }
+        double sp = 0.0, cp = 1.0;
+        sincospi(2.0 * phi, &sp, &cp);
+        const Z v = in[src];
+        const double pr = v.x * cp - v.y * sp;
+        const double pi_v = v.x * sp + v.y * cp;
+        if (unit) {
+            out[i] = Z{pr, pi_v};
+        } else if (real_scale) {
+            out[i] = Z{sr * pr, sr * pi_v};
+        } else {
+            out[i] = Z{sr * pr - si * pi_v, sr * pi_v + si * pr};
+        }
+    }
+}
+)__lrx__";
+
+static ffi::Error remap_phase_kernel(int dev, const std::string& cache_dir, rtc::Function* out) {
+    static std::mutex mu;
+    static std::map<int, rtc::Function> built;
+    std::lock_guard<std::mutex> lk(mu);
+    if (auto it = built.find(dev); it != built.end()) { *out = it->second; return ffi::Error::Success(); }
+    const rtc::DriverApi& dapi = rtc::driver_api();
+    if (!dapi.ok) return err("remap_phase: module API: " + dapi.err);
+    std::string arch;
+    LORRAX_GPU_CHECK(lrx::gpu::device_arch(dev, &arch));
+    rtc::Program prog;
+    prog.src = kRemapPhaseSrc;
+    prog.name = "lrx_plan_remap_phase.hip";
+    prog.kernel = "lrx_plan_remap_phase";
+    prog.defs = {rtc::kOptOption, "-std=c++17", rtc::arch_option(arch)};
+    std::string missing;
+    const std::string key_hex = rtc::hex16(rtc::key(prog, &missing));
+    const std::string dir = missing.empty() ? cache_dir : std::string();
+    std::string path;
+    if (!dir.empty())
+        path = dir + "/plan_remap_phase_" + rtc::arch_tag(arch) + "_" + key_hex + rtc::kImageExt;
+    rtc::Image img;
+    std::string where, e;
+    if (!rtc::build(prog, dir, path, key_hex, &img, &where, &e)) return err("remap_phase: " + where + ": " + e);
+    if (mklpin::announce_here())
+        std::fprintf(stderr, "[fourier_plan] ROCM remap_phase kernel %s: %s in %.1f ms (%s)\n", arch.c_str(),
+                     img.from_disk ? "disk-cache hit" : "hipRTC built", img.ms,
+                     path.empty() ? "not cached" : (img.from_disk || img.stored ? path.c_str() : "store FAILED"));
+    *out = built[dev] = img.fn;
+    return ffi::Error::Success();
+}
+
+static ffi::Error launch_remap_phase(rtc::Function fn, const void* in, void* out, const RemapShape& sh,
+                                     double sr, double si, const double* kvecs, int64_t k_stride,
+                                     const double inv_n[3], const int32_t* const pm[3],
+                                     lrx::gpu::Stream stream) {
+    long long total = sh.batch;
+    for (int a = 0; a < sh.d; ++a) total *= sh.out_ext[a];
+    if (total == 0) return ffi::Error::Success();
+    const unsigned threads = 256;
+    long long blocks = (total + threads - 1) / threads;
+    if (blocks > 65535LL * 64) blocks = 65535LL * 64;
+    RemapShape s = sh;
+    fill_fast_div32(s, total);
+    RemapPhaseDesc pd{};
+    for (int a = 0; a < 3; ++a) {
+        pd.pm[a] = pm[a];
+        pd.inv_n[a] = inv_n[a];
+    }
+    fill_k_fast_div32(pd, k_stride);
+    const void* X = in;
+    void* Y = out;
+    const void* K = kvecs;
+    void* args[] = {&X, &Y, &s, &pd, &K, &total, &sr, &si};
+    const rtc::Result r = rtc::driver_api().LaunchKernel(fn, unsigned(blocks), 1, 1, threads, 1, 1, 0,
+                                                         reinterpret_cast<rtc::Stream>(stream), args, nullptr);
+    if (r != rtc::kOk)
+        return err(std::string(LRX_MODULE_API "ModuleLaunchKernel (remap_phase): ") + rtc::err_string(r));
+    return ffi::Error::Success();
+}
+
 // ---- plans --------------------------------------------------------------------------------
 struct Step {
     enum Kind { kGemm, kRemap, kFft } kind;
@@ -370,6 +572,11 @@ struct Plan {
     int d = 0;
     int64_t batch = 1;
     int sign = -1;
+    double inv_n[3] = {1.0, 1.0, 1.0};
+    int64_t kin[3] = {1, 1, 1};
+    int64_t kout[3] = {1, 1, 1};
+    int32_t* in_pos[3] = {nullptr, nullptr, nullptr};
+    int32_t* out_pos[3] = {nullptr, nullptr, nullptr};
     std::vector<Step> steps;
     int64_t max_elems = 0;                 // largest extent along the chain (x and y included)
     int64_t buf_elems[2] = {0, 0};         // ping-pong sizes: the largest intermediate each holds
@@ -437,7 +644,24 @@ static ffi::Error build_plan(Plan& p, int64_t batch, ffi::Span<const int64_t> n,
         ooff[a] = ooff[a - 1] + kout[a - 1];
     }
     int64_t cur[3] = {1, 1, 1};
-    for (int a = 0; a < d; ++a) cur[a] = kin[a];
+    for (int a = 0; a < d; ++a) {
+        cur[a] = kin[a];
+        p.inv_n[a] = 1.0 / double(n[a]);
+        p.kin[a] = kin[a];
+        p.kout[a] = kout[a];
+        if (sup_in[a]) {
+            std::vector<int32_t> pos(size_t(kin[a]));
+            for (int64_t j = 0; j < kin[a]; ++j)
+                pos[size_t(j)] = int32_t(in_idx[ioff[a] + j] % n[a]);
+            if (auto e = upload(p, pos, &p.in_pos[a]); e.failure()) return e;
+        }
+        if (sup_out[a]) {
+            std::vector<int32_t> pos(size_t(kout[a]));
+            for (int64_t j = 0; j < kout[a]; ++j)
+                pos[size_t(j)] = int32_t(out_idx[ooff[a] + j] % n[a]);
+            if (auto e = upload(p, pos, &p.out_pos[a]); e.failure()) return e;
+        }
+    }
     p.max_elems = batch * prod(cur, d);
 
     double fft_scale = 1.0;
@@ -735,7 +959,24 @@ static ffi::Error workspace_layout(const Plan& p, size_t* total, size_t offsets[
     return ffi::Error::Success();
 }
 
-static ffi::Error run(lrx::gpu::Stream stream, ffi::AnyBuffer x,
+static ffi::Error parse_phase_buf(const ffi::AnyBuffer& buf, int d, int64_t batch,
+                                  const double** ptr_out, int64_t* stride_out) {
+    if (buf.element_type() != ffi::DataType::F64) return bad("phase kvecs must be float64");
+    auto dims = buf.dimensions();
+    if (dims.size() != 2 || int(dims[1]) != d) return bad("phase kvecs must have shape (nk, d)");
+    const int64_t nk = dims[0];
+    if (nk == 0) {
+        *ptr_out = nullptr;
+        *stride_out = 1;
+        return ffi::Error::Success();
+    }
+    if (batch % nk != 0) return bad("batch size must be divisible by phase kvecs leading dimension");
+    *ptr_out = static_cast<const double*>(buf.untyped_data());
+    *stride_out = batch / nk;
+    return ffi::Error::Success();
+}
+
+static ffi::Error run(lrx::gpu::Stream stream, ffi::AnyBuffer x, ffi::RemainingArgs rest,
                       ffi::Result<ffi::AnyBuffer> y, ffi::Result<ffi::Buffer<ffi::U8>> workspace,
                       ffi::Span<const int64_t> n, ffi::Span<const int64_t> kin,
                       ffi::Span<const int64_t> kout, ffi::Span<const int64_t> in_idx,
@@ -754,6 +995,22 @@ static ffi::Error run(lrx::gpu::Stream stream, ffi::AnyBuffer x,
     for (size_t i = 0; i + d < xd.size(); ++i) batch *= xd[i];
     for (int a = 0; a < d; ++a)
         if (xd[xd.size() - d + a] != kin[a]) return bad("x extent does not match kin");
+    const double *pre_k = nullptr, *post_k = nullptr;
+    int64_t pre_stride = 1, post_stride = 1;
+    if (rest.size() == 1) {
+        auto b = rest.get<ffi::AnyBuffer>(0);
+        if (!b.has_value()) return b.error();
+        FFI_RETURN_IF_ERROR(parse_phase_buf(*b, d, batch, &post_k, &post_stride));
+    } else if (rest.size() == 2) {
+        auto b0 = rest.get<ffi::AnyBuffer>(0);
+        if (!b0.has_value()) return b0.error();
+        auto b1 = rest.get<ffi::AnyBuffer>(1);
+        if (!b1.has_value()) return b1.error();
+        FFI_RETURN_IF_ERROR(parse_phase_buf(*b0, d, batch, &pre_k, &pre_stride));
+        FFI_RETURN_IF_ERROR(parse_phase_buf(*b1, d, batch, &post_k, &post_stride));
+    } else if (rest.size() > 2) {
+        return bad("expected at most 2 optional phase buffers");
+    }
     if (batch == 0) return ffi::Error::Success();
 
     int dev = 0;
@@ -768,13 +1025,26 @@ static ffi::Error run(lrx::gpu::Stream stream, ffi::AnyBuffer x,
         return bad("explicit workspace result has " + std::to_string(workspace->element_count()) +
                    " bytes; exact plan requires " + std::to_string(total));
     auto* arena = workspace->typed_data();
+
+    const bool fuse_pre = (pre_k != nullptr && !p->steps.empty() && p->steps[0].kind == Step::kRemap);
+    const bool pre_before_fft = (pre_k != nullptr && !fuse_pre && !p->steps.empty() &&
+                                 p->steps[0].kind == Step::kFft);
+    const bool fuse_post = (post_k != nullptr && !p->steps.empty() &&
+                            p->steps.back().kind == Step::kRemap &&
+                            !(fuse_pre && p->steps.size() == 1));
+    if (pre_k != nullptr && !fuse_pre && !pre_before_fft && !p->steps.empty())
+        return bad("ROCm pre_kvecs requires leading remap or FFT step (apply pre-phase before leading GEMM)");
+
     rtc::Function remap_fn = nullptr;
+    rtc::Function remap_phase_fn = nullptr;
     bool any_gemm = false;
     for (const Step& st : p->steps) {
         if (st.kind == Step::kRemap && remap_fn == nullptr)
             FFI_RETURN_IF_ERROR(remap_kernel(dev, std::string(cubin_dir), &remap_fn));
         any_gemm |= (st.kind == Step::kGemm);
     }
+    if (pre_k != nullptr || post_k != nullptr)
+        FFI_RETURN_IF_ERROR(remap_phase_kernel(dev, std::string(cubin_dir), &remap_phase_fn));
 
     void* work = std::max(p->max_work, p->rb_ws) ? arena + offsets[0] : nullptr;
     void* buf[2] = {p->buf_elems[0] ? arena + offsets[1] : nullptr,
@@ -787,6 +1057,17 @@ static ffi::Error run(lrx::gpu::Stream stream, ffi::AnyBuffer x,
         LORRAX_LIB_CHECK(A.rb_set_stream(dh->h, stream), 0, "rocblas_set_stream");
         LORRAX_LIB_CHECK(A.rb_set_workspace(dh->h, p->rb_ws ? work : nullptr, p->rb_ws), 0, "rocblas_set_workspace");
     }
+    auto make_id_remap = [&](const int64_t* ext) {
+        RemapShape sh{};
+        sh.d = d;
+        sh.batch = batch;
+        for (int a = 0; a < d; ++a) {
+            sh.in_ext[a] = ext[a];
+            sh.out_ext[a] = ext[a];
+            sh.map[a] = nullptr;
+        }
+        return sh;
+    };
     auto execute = [&]() -> ffi::Error {
         const void* src = x.untyped_data();
         int which = 0;
@@ -804,8 +1085,30 @@ static ffi::Error run(lrx::gpu::Stream stream, ffi::AnyBuffer x,
                     return err(os.str());
                 }
             } else if (st.kind == Step::kRemap) {
-                FFI_RETURN_IF_ERROR(launch_remap(remap_fn, src, dst, st.remap, st.sr, st.si, stream));
+                if (i == 0 && fuse_pre) {
+                    const int32_t* pm[3] = {
+                        st.remap.map[0] ? nullptr : p->in_pos[0],
+                        st.remap.map[1] ? nullptr : p->in_pos[1],
+                        st.remap.map[2] ? nullptr : p->in_pos[2],
+                    };
+                    FFI_RETURN_IF_ERROR(launch_remap_phase(remap_phase_fn, src, dst, st.remap,
+                                                           st.sr, st.si, pre_k, pre_stride,
+                                                           p->inv_n, pm, stream));
+                } else if (last && fuse_post) {
+                    FFI_RETURN_IF_ERROR(launch_remap_phase(remap_phase_fn, src, dst, st.remap,
+                                                           st.sr, st.si, post_k, post_stride,
+                                                           p->inv_n, p->out_pos, stream));
+                } else {
+                    FFI_RETURN_IF_ERROR(launch_remap(remap_fn, src, dst, st.remap, st.sr, st.si, stream));
+                }
             } else {
+                if (i == 0 && pre_before_fft) {
+                    const RemapShape id_in = make_id_remap(p->kin);
+                    FFI_RETURN_IF_ERROR(launch_remap_phase(remap_phase_fn, src, dst, id_in,
+                                                           1.0, 0.0, pre_k, pre_stride,
+                                                           p->inv_n, p->in_pos, stream));
+                    src = dst;
+                }
                 const int dir = p->sign < 0 ? kFftForward : kFftBackward;
                 if (A.fft_set_stream(st.fft, stream) != 0) return err("hipfftSetStream");
                 if (st.work > 0 && A.fft_set_work(st.fft, work) != 0) return err("hipfftSetWorkArea");
@@ -819,10 +1122,25 @@ static ffi::Error run(lrx::gpu::Stream stream, ffi::AnyBuffer x,
             src = dst;
             which ^= 1;
         }
-        if (p->steps.empty())
-            LORRAX_GPU_CHECK(lrx::gpu::memcpy_async(y->untyped_data(), x.untyped_data(),
-                                                    size_t(batch) * prod(kin.begin(), d) * sizeof(Z),
-                                                    lrx::gpu::kDeviceToDevice, stream));
+        if (p->steps.empty()) {
+            if (pre_k != nullptr) {
+                const RemapShape id_in = make_id_remap(p->kin);
+                FFI_RETURN_IF_ERROR(launch_remap_phase(remap_phase_fn, x.untyped_data(), y->untyped_data(),
+                                                       id_in, 1.0, 0.0, pre_k, pre_stride,
+                                                       p->inv_n, p->in_pos, stream));
+            } else {
+                LORRAX_GPU_CHECK(lrx::gpu::memcpy_async(y->untyped_data(), x.untyped_data(),
+                                                        size_t(batch) * prod(kin.begin(), d) * sizeof(Z),
+                                                        lrx::gpu::kDeviceToDevice, stream));
+            }
+        }
+        if (post_k != nullptr && !fuse_post) {
+            const RemapShape id_out = make_id_remap(p->kout);
+            FFI_RETURN_IF_ERROR(launch_remap_phase(remap_phase_fn, y->untyped_data(), y->untyped_data(),
+                                                   id_out, 1.0, 0.0, post_k, post_stride,
+                                                   p->inv_n, p->out_pos, stream));
+            LORRAX_GPU_CHECK(lrx::gpu::peek_at_last_error());
+        }
         return ffi::Error::Success();
     };
     ffi::Error result = execute();
@@ -903,6 +1221,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
     xla::ffi::Ffi::Bind()
         .Ctx<xla::ffi::PlatformStream<lrx::gpu::Stream>>()
         .Arg<xla::ffi::AnyBuffer>()
+        .RemainingArgs()
         .Ret<xla::ffi::AnyBuffer>()
         .Ret<xla::ffi::Buffer<xla::ffi::U8>>()  // exact native arena, visible to AOT
         .Attr<xla::ffi::Span<const int64_t>>("n")

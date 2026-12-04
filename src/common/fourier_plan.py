@@ -324,8 +324,12 @@ class LocalFourierPlan:
         self._in_extent = {ax: (np.asarray(in_support[ax]).size if ax in in_support else n)
                            for n, ax in zip(extents, axes)}
 
-    def __call__(self, x, start=None, size=None):
+    def __call__(self, x, start=None, size=None, *,
+                 pre_kvecs=None, post_kvecs=None,
+                 pre_phase_sign: int = 1, post_phase_sign: int = 1):
         if self._gather is not None:
+            if pre_kvecs is not None or post_kvecs is not None:
+                raise ValueError("LocalFourierPlan: Bloch phase is not supported on in_gather plans")
             return self._gather(x) if start is None else self._gather(x, start, size)
         if start is not None:
             raise ValueError("LocalFourierPlan: the slab form (start, size) is in_gather only")
@@ -335,14 +339,75 @@ class LocalFourierPlan:
             if x.shape[ax] != k:
                 raise ValueError(f"LocalFourierPlan: axis {ax} of x has extent "
                                  f"{x.shape[ax]}, the plan expects {k}")
-        leg = _default_leg() or self.leg
+        if pre_phase_sign not in (-1, 1) or post_phase_sign not in (-1, 1):
+            raise ValueError("LocalFourierPlan: pre_phase_sign and post_phase_sign must be -1 or +1")
+        if pre_kvecs is not None:
+            pre_kvecs = jnp.asarray(pre_kvecs, dtype=jnp.float64)
+            if pre_kvecs.ndim != 2 or pre_kvecs.shape[1] != len(self.axes):
+                raise ValueError(f"LocalFourierPlan: pre_kvecs shape {pre_kvecs.shape} != (n_k, {len(self.axes)})")
+        if post_kvecs is not None:
+            post_kvecs = jnp.asarray(post_kvecs, dtype=jnp.float64)
+            if post_kvecs.ndim != 2 or post_kvecs.shape[1] != len(self.axes):
+                raise ValueError(f"LocalFourierPlan: post_kvecs shape {post_kvecs.shape} != (n_k, {len(self.axes)})")
+        has_phase = pre_kvecs is not None or post_kvecs is not None
+        leg = _default_leg() or (None if (has_phase and self._build) else self.leg)
         if leg is not None:
-            return self._call_ffi(x, _process_leg()) if leg == "ffi" else self._call_xla(x)
+            if leg == "ffi":
+                return self._call_ffi(x, _process_leg(), pre_kvecs=pre_kvecs, post_kvecs=post_kvecs,
+                                      pre_phase_sign=pre_phase_sign, post_phase_sign=post_phase_sign)
+            return self._call_xla(x, pre_kvecs=pre_kvecs, post_kvecs=post_kvecs,
+                                  pre_phase_sign=pre_phase_sign, post_phase_sign=post_phase_sign)
         from lxkit import LEGS
-        branches = {LEGS[k].jax_platforms[0]: (lambda x, k=k: self._call_ffi(x, k)) for k in self._build}
-        return jax.lax.platform_dependent(x, default=self._call_xla, **branches)
+        if not has_phase:
+            branches = {LEGS[k].jax_platforms[0]: (lambda x, k=k: self._call_ffi(x, k)) for k in self._build}
+            return jax.lax.platform_dependent(x, default=self._call_xla, **branches)
+        operands = (x, pre_kvecs, post_kvecs)
+        default_fn = lambda op: self._call_xla(op[0], pre_kvecs=op[1], post_kvecs=op[2],
+                                               pre_phase_sign=pre_phase_sign, post_phase_sign=post_phase_sign)
+        branches = {
+            LEGS[k].jax_platforms[0]: (
+                lambda op, k=k: self._call_ffi(op[0], k, pre_kvecs=op[1], post_kvecs=op[2],
+                                               pre_phase_sign=pre_phase_sign, post_phase_sign=post_phase_sign)
+            )
+            for k in self._build
+        }
+        return jax.lax.platform_dependent(operands, default=default_fn, **branches)
 
-    def _call_xla(self, x):
+    def _apply_separable_phase(self, x, kvecs, *, phase_sign: int, is_output: bool):
+        """Multiply ``x`` by ``exp(phase_sign·2πi Σ_a kvecs[:, a] · idx_a / N_a)`` along ``self.axes``."""
+        nd = x.ndim
+        d = len(self.axes)
+        phys = sorted(a % nd for a in self.axes)
+        trailing = list(range(nd - d, nd))
+        moved = phys != trailing
+        y = jnp.moveaxis(x, phys, trailing) if moved else x
+        lead_shape = y.shape[:-d]
+        trail_shape = y.shape[-d:]
+        batch = int(np.prod(lead_shape)) if lead_shape else 1
+        nk = int(kvecs.shape[0])
+        if nk == 0 or batch == 0:
+            return x
+        if batch % nk != 0:
+            raise ValueError(f"LocalFourierPlan: batch size {batch} is not divisible by kvecs rows {nk}")
+        by_pos = {a % nd: a for a in self.axes}
+        col_perm = [self.axes.index(by_pos[p]) for p in phys]
+        y_flat = y.reshape((nk, batch // nk) + trail_shape)
+        scale = jnp.complex128(int(phase_sign) * 2j * np.pi)
+        for i, p in enumerate(phys):
+            ax = by_pos[p]
+            n, in_idx, out_idx, _, _ = self._axis[ax]
+            coord = out_idx if is_output else in_idx
+            frac = jnp.asarray(coord, dtype=jnp.float64) / float(n)
+            kv = kvecs[:, col_perm[i]:col_perm[i] + 1]
+            ph = jnp.exp(scale * kv * frac[None, :])
+            bshape = [nk, 1] + [1] * d
+            bshape[2 + i] = int(trail_shape[i])
+            y_flat = y_flat * ph.reshape(bshape)
+        y = y_flat.reshape(lead_shape + trail_shape)
+        return jnp.moveaxis(y, trailing, phys) if moved else y
+
+    def _call_xla(self, x, *, pre_kvecs=None, post_kvecs=None,
+                  pre_phase_sign: int = 1, post_phase_sign: int = 1):
         """The XLA leg: each GEMM contracts its axis in place (``tensordot``, the new
         axis moved back to that position), the FFT group is one ``jnp.fft`` call.
 
@@ -353,6 +418,8 @@ class LocalFourierPlan:
         GEMM axis only when a caller forces it, which production never does, and
         cpu has no GEMM row.
         """
+        if pre_kvecs is not None:
+            x = self._apply_separable_phase(x, pre_kvecs, phase_sign=pre_phase_sign, is_output=False)
         nd = x.ndim
         fft = local_fftn3 if self.sign < 0 else local_ifftn3
         for kind, ax, A in self._ops:
@@ -366,11 +433,14 @@ class LocalFourierPlan:
                 x = jnp.take(x, jnp.asarray(A), axis=p)
             else:                       # A (N', K) against axis p (K)
                 x = jnp.moveaxis(jnp.tensordot(x, jnp.asarray(A), axes=((p,), (1,))), -1, p)
+        if post_kvecs is not None:
+            x = self._apply_separable_phase(x, post_kvecs, phase_sign=post_phase_sign, is_output=True)
         if self.out_perm is not None:
             x = jnp.transpose(x, [a % nd for a in self.out_perm])
         return x
 
-    def _call_ffi(self, x, leg):
+    def _call_ffi(self, x, leg, *, pre_kvecs=None, post_kvecs=None,
+                  pre_phase_sign: int = 1, post_phase_sign: int = 1):
         """A device leg (``leg``, a key of ``ffi.fft.FOURIER_PLAN_TARGETS``): the transform
         axes are moved trailing (free when they already are), then one custom call executes
         the same stages row-major (GEMMs by the vendor BLAS with the matrix broadcast, the FFT
@@ -380,8 +450,6 @@ class LocalFourierPlan:
         nd = x.ndim
         phys = sorted(a % nd for a in self.axes)
         trailing = list(range(nd - len(phys), nd))
-        if phys != trailing:
-            x = jnp.moveaxis(x, phys, trailing)
         by_pos = {a % nd: a for a in self.axes}
         pos = {by_pos[p]: i for i, p in enumerate(phys)}      # plan axis -> trailing slot
         cols = [self._axis[by_pos[p]] for p in phys]
@@ -392,6 +460,22 @@ class LocalFourierPlan:
                 order.append(pos[ax])
             elif kind == "fft":
                 order.append(-1)
+        # ROCm keeps its workspace query independent of runtime Bloch phases; when the plan
+        # starts with a GEMM stage, fold pre-phase on the input before invoking the custom call.
+        if leg == "ROCM" and pre_kvecs is not None and order and order[0] >= 0:
+            x = self._apply_separable_phase(x, pre_kvecs, phase_sign=pre_phase_sign, is_output=False)
+            pre_kvecs = None
+        if phys != trailing:
+            x = jnp.moveaxis(x, phys, trailing)
+        col_perm = [self.axes.index(by_pos[p]) for p in phys]
+        def _orient_kvecs(kv, sgn):
+            if kv is None:
+                return None
+            if col_perm != list(range(len(phys))):
+                kv = kv[:, jnp.asarray(col_perm, dtype=jnp.int32)]
+            return kv if sgn == 1 else (-kv)
+        pre_arg = _orient_kvecs(pre_kvecs, pre_phase_sign)
+        post_arg = _orient_kvecs(post_kvecs, post_phase_sign)
         y = fourier_plan_ffi(
             x, n=[c[0] for c in cols], kin=[c[1].size for c in cols],
             kout=[c[2].size for c in cols], in_idx=np.concatenate([c[1] for c in cols]),
@@ -399,8 +483,10 @@ class LocalFourierPlan:
             sup_out=[int(c[4]) for c in cols],
             gemm=[int(by_pos[p] in gemm_axes) for p in phys],
             scale=[_axis_scale(c[0], self.sign, self.norm) for c in cols], order=order,
-            sign=self.sign, leg=leg, **(self._build[leg] if leg in self._build else
-                                        fourier_plan_build_attrs(leg, n_gemm=self._n_gemm)))
+            sign=self.sign, leg=leg,
+            pre_kvecs=pre_arg, post_kvecs=post_arg,
+            **(self._build[leg] if leg in self._build else
+               fourier_plan_build_attrs(leg, n_gemm=self._n_gemm)))
         if phys != trailing:
             y = jnp.moveaxis(y, trailing, phys)
         if self.out_perm is not None:

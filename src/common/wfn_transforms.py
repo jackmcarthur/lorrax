@@ -358,6 +358,28 @@ def to_box(
     return fn(psi, g_index_j)
 
 
+def _local_box_plan(psi: jax.Array, fft_grid: tuple[int, int, int], mesh: Mesh,
+                    *, kind: str, norm: str):
+    """Sharded ``LocalFourierPlan`` over the three trailing box axes (fallback: ``_local_box_fft``)."""
+    if psi.dtype != jnp.complex128:
+        return None, _local_box_fft(psi, mesh, kind=kind, norm=norm)
+    from common.fourier_plan import LocalFourierPlan
+    sign = +1 if kind == "ifftn" else -1
+    plan = LocalFourierPlan(fft_grid, (-3, -2, -1), sign=sign, norm=norm, mesh=mesh)
+    spec = P(*_spec_of(psi)[:-1], None, None, None)
+
+    def _run(box, kvecs=None):
+        if kvecs is None:
+            return shard_map(plan, mesh=mesh, in_specs=spec, out_specs=spec,
+                             check_vma=False)(box)
+        return shard_map(
+            lambda b, k: plan(b, post_kvecs=k, post_phase_sign=1),
+            mesh=mesh, in_specs=(spec, P(None, None)), out_specs=spec,
+            check_vma=False)(box, kvecs)
+
+    return plan, _run
+
+
 def to_rbox(
     psi: jax.Array,
     g_index: np.ndarray | jax.Array,
@@ -373,11 +395,11 @@ def to_rbox(
     kvecs_shape = (None if kvecs_frac is None
                    else tuple(int(s) for s in np.shape(kvecs_frac)))
     out_sharding = _output_sharding(psi, mesh, n_extra_axes=3)
-    key = (psi.shape, tuple(g_index.shape), ngkmax, fft_grid_t, norm,
+    key = (psi.shape, str(psi.dtype), tuple(g_index.shape), ngkmax, fft_grid_t, norm,
            kvecs_shape, _sharding_key(psi), out_sharding)
 
     def build():
-        ifftn = _local_box_fft(psi, mesh, kind='ifftn', norm=norm)
+        plan, ifftn = _local_box_plan(psi, fft_grid_t, mesh, kind='ifftn', norm=norm)
         if kvecs_frac is None:
             @jax.jit
             def fn(psi_, g_index_):
@@ -387,7 +409,10 @@ def to_rbox(
         @jax.jit
         def fn(psi_, g_index_, kvecs_):
             box = _box_kernel(psi_, g_index_, fft_grid=fft_grid_t)
-            rb = apply_bloch_phase(ifftn(box), kvecs_, fft_grid_t)
+            if plan is not None:
+                rb = ifftn(box, kvecs_)
+            else:
+                rb = apply_bloch_phase(ifftn(box), kvecs_, fft_grid_t)
             return _maybe_constrain(rb, out_sharding)
         return fn
 
@@ -415,11 +440,12 @@ def to_rmu(
     kvecs_shape = (None if kvecs_frac is None
                    else tuple(int(s) for s in np.shape(kvecs_frac)))
     out_sharding = _output_sharding(psi, mesh, n_extra_axes=1)
-    key = (psi.shape, tuple(g_index.shape), ngkmax, fft_grid_t, n_rmu,
+    key = (psi.shape, str(psi.dtype), tuple(g_index.shape), ngkmax, fft_grid_t, n_rmu,
            norm, kvecs_shape, _sharding_key(psi), out_sharding)
 
     def build():
-        ifftn = _local_box_fft(psi, mesh, kind='ifftn', norm=norm)
+        _, ifftn = _local_box_plan(psi, fft_grid_t, mesh, kind='ifftn', norm=norm)
+        _, ny, nz = fft_grid_t
         if kvecs_frac is None:
             @jax.jit
             def fn(psi_, g_index_, r_mu_):
@@ -430,8 +456,9 @@ def to_rmu(
         @jax.jit
         def fn(psi_, g_index_, r_mu_, kvecs_):
             rb = ifftn(_box_kernel(psi_, g_index_, fft_grid=fft_grid_t))
-            rb = apply_bloch_phase(rb, kvecs_, fft_grid_t)
             out = rb[:, :, :, r_mu_[:, 0], r_mu_[:, 1], r_mu_[:, 2]]
+            flat_mu = (r_mu_[:, 0] * ny + r_mu_[:, 1]) * nz + r_mu_[:, 2]
+            out = apply_bloch_phase_at(out, kvecs_, fft_grid_t, flat_mu, sign=1)
             return _maybe_constrain(out, out_sharding)
         return fn
 
@@ -582,7 +609,11 @@ def to_rchunk_inner(
     r_len_i = int(r_len)
 
     box = _box_kernel(psi, g_index, fft_grid=fft_grid_t)
-    rb = local_ifftn3(box, axes=(-3, -2, -1), norm=norm)
+    if box.dtype == jnp.complex128:
+        from common.fourier_plan import LocalFourierPlan
+        rb = LocalFourierPlan(fft_grid_t, (-3, -2, -1), sign=+1, norm=norm)(box)
+    else:
+        rb = local_ifftn3(box, axes=(-3, -2, -1), norm=norm)
     # Reshape (..., nx, ny, nz) → (..., n_rtot).  Same contract as
     # to_rchunk._local_rchunk: assumes 3 leading axes before the spatial.
     rb_flat = rb.reshape(*rb.shape[:3], n_rtot)
@@ -860,12 +891,18 @@ def to_rmu_inner(
     """Per-rank-local body of :func:`to_rmu`: G-flat → FFT-box → IFFT → centroid sample → optional Bloch phase; see docs/architecture/zeta_fit_face_psi_cct.md."""
     ngkmax = int(psi.shape[-1])
     fft_grid_t = tuple(int(s) for s in fft_grid)
+    _, ny, nz = fft_grid_t
     box = _box_kernel(psi, g_index, fft_grid=fft_grid_t)
-    rb = local_ifftn3(box, axes=(-3, -2, -1), norm=norm)
-    if kvecs_frac is not None:
-        rb = apply_bloch_phase(rb, kvecs_frac, fft_grid_t)
-    # Gather centroid cells: trailing (nx, ny, nz) → (n_rmu,).
+    if box.dtype == jnp.complex128:
+        from common.fourier_plan import LocalFourierPlan
+        rb = LocalFourierPlan(fft_grid_t, (-3, -2, -1), sign=+1, norm=norm)(box)
+    else:
+        rb = local_ifftn3(box, axes=(-3, -2, -1), norm=norm)
+    # Gather centroid cells first, then apply Bloch phase only on the gathered r_mu points.
     out = rb[..., r_mu[:, 0], r_mu[:, 1], r_mu[:, 2]]
+    if kvecs_frac is not None:
+        flat_mu = (r_mu[:, 0] * ny + r_mu[:, 1]) * nz + r_mu[:, 2]
+        out = apply_bloch_phase_at(out, kvecs_frac, fft_grid_t, flat_mu, sign=1)
     return out
 
 

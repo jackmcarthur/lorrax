@@ -400,10 +400,11 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
         # The Σ τ node's own kernel (ppm_tau_kernel._sigma_subtile_kernel) at τ = 0
         # with the static interaction in place of W(τ): the parent Green on each
         # row pass's band-complete ψ rows (one local GEMM), the interaction read
-        # from its q wedge by mathdx mode 9 and the Green by mode 7, both k-convolution calls
-        # with device load tables (no table constants in the program), and the
-        # band projection summed over the passes.  Static weights are real, so
-        # the antiunitary partner is conj(G), read on the load: no partner tile.
+        # from its q wedge fused directly into mathdx mode 7 (LRX_M7W: zero W_R
+        # HBM materialization), both load tables passed as device operands (no
+        # table constants in the program), and the band projection summed over
+        # the passes.  Static weights are real, so the antiunitary partner is
+        # conj(G), read on the load: no partner tile.
         from ffi import _services
         _services.ensure_on_path()
         from symmetry_maps import unfold_file_wedge_band_operator

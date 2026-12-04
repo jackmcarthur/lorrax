@@ -131,6 +131,7 @@
 // rank 0.
 
 #include <algorithm>
+#include <array>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -201,10 +202,12 @@ struct ParentTables {
     int mu, nu, centroid_major;
 };
 
-// Mode 6 operand geometry (the embedded source declares the same struct).
+// Mode 6 operand geometry & Mode 1/6 options (the embedded source declares the same struct).
 struct PlaneTab {
     const double* phase;      // F (nk, g, p) complex128
     long long g, p, c;        // planes per group, points per plane, L/R slots
+    const int* qsel;          // (n_q,) s32 output q indices; null = all NK
+    int n_q, flags, n_vtx;    // output q count; bit0=close_conj, bit1=equal_windows; vertex count [1,4]
 };
 
 // Mode 7 typed-unfold tables (the embedded source declares the same struct).
@@ -222,6 +225,17 @@ struct UnfoldTab {
                                                  // left centroid (r / bx)*xs + x0 + r % bx (bx = 0: all)
     const int *lkf = nullptr, *rkf = nullptr;    // mode 7 m7f: lsrc / rsrc k-fastest, (ml/ns, nk, ns) and
                                                  // (nl/ns, nk, ns) (KleadUnfoldKfConv); null elsewhere
+};
+
+// Mode 7 optional fused scalar-W and multi-bracket descriptor (host & device layout identical).
+struct M7Extra {
+    const void *wp = nullptr, *wt = nullptr;     // LRX_M7W: scalar W parent tile (nq_w, mx, my) and partner
+    void* yw = nullptr;                          // LRX_M7W split arm: chunk W_R scratch
+    UnfoldTab tw{};                              // LRX_M7W: scalar W unfold tables (ns_w = 1)
+    long long g_stride = 0;                      // multi-bracket stride of Gp/Gt (np * ml * nl)
+    long long u_stride = 0;                      // multi-bracket stride of U (n_out * d * nx * d * my)
+    int n_br = 1;                                // number of brackets >= 1
+    int w_tr = 0;                                // LRX_M7W split arm: plane tile width for scalar W
 };
 
 // Mode 8 vertex tables and scales (the embedded source declares the same struct).
@@ -269,6 +283,8 @@ struct ParentTables {
 struct PlaneTab {
     const double* phase;
     long long g, p, c;
+    const int* qsel;
+    int n_q, flags, n_vtx;
 };
 struct UnfoldTab {
     const int *row, *trs, *lsrc, *rsrc;
@@ -280,6 +296,13 @@ struct UnfoldTab {
     int a0, b0;
     long long x0, bx, xs, xn;
     const int *lkf, *rkf;
+};
+struct M7Extra {
+    const lrx_c2 *wp, *wt;
+    lrx_c2* yw;
+    UnfoldTab tw;
+    long long g_stride, u_stride;
+    int n_br, w_tr;
 };
 // The output row of full k: kout[k] (-1 = not stored), or k itself.
 __device__ __forceinline__ long long lrx_out_row(const UnfoldTab& t, int k) {
@@ -416,7 +439,65 @@ __device__ __forceinline__ void transform3(lrx_c2* bank) {
 
 #if LRX_MODE < 2 || LRX_MODE == 6
 // Modes 0 (pair), 1 (parent) and 6 (plane): the post-pair spin-contracted
-// k-convolution; they differ only in the load.
+// k-convolution; they differ only in the load.  Supports:
+//   LRX_VTX (1..4): multi-vertex sharing of A-IFFTs and B-IFFT dedup
+//   LRX_CLOSE_CONJ (0|1): exact 2*Re(accum) in R-space before forward FFT
+//   LRX_EQ_WIN (0|1): L==R window (2x fewer inverse FFTs incl. involutive pairs)
+//   LRX_QSEL (0|1): 2-stage (y, x) IBZ output pruning and compact q_sel store
+#ifndef LRX_VTX
+#define LRX_VTX 1
+#endif
+#ifndef LRX_CLOSE_CONJ
+#define LRX_CLOSE_CONJ 0
+#endif
+#ifndef LRX_EQ_WIN
+#define LRX_EQ_WIN 0
+#endif
+#ifndef LRX_QSEL
+#define LRX_QSEL 0
+#endif
+
+__device__ __forceinline__ void pair_pruned_fwd_y(
+    lrx_c2* __restrict__ bank, const unsigned short* __restrict__ akz, int n_akz) {
+    if constexpr (NY > 1) {
+        using F = TFFT<NY, cufftdx::fft_direction::forward>;
+        using V = typename F::value_type;
+        const int lines = NX * n_akz;
+        for (int l = threadIdx.x; l < RB * lines; l += blockDim.x) {
+            const int j = RB >= 2 ? l % RB : l / lines, li = RB >= 2 ? l / RB : l % lines;
+            const int kx = li / n_akz, kz = int(akz[li - kx * n_akz]);
+            lrx_c2* p = bank + j * SP + kx * NY * NZ + kz;
+            V v[F::storage_size];
+#pragma unroll
+            for (int e = 0; e < NY; ++e) { v[e].x = p[e * NZ].x; v[e].y = p[e * NZ].y; }
+            F().execute(v);
+#pragma unroll
+            for (int e = 0; e < NY; ++e) { p[e * NZ].x = v[e].x; p[e * NZ].y = v[e].y; }
+        }
+        __syncthreads();
+    }
+}
+
+__device__ __forceinline__ void pair_pruned_fwd_x(
+    lrx_c2* __restrict__ bank, const unsigned short* __restrict__ apnt, int n_apnt) {
+    if constexpr (NX > 1) {
+        using F = TFFT<NX, cufftdx::fft_direction::forward>;
+        using V = typename F::value_type;
+        for (int l = threadIdx.x; l < RB * n_apnt; l += blockDim.x) {
+            const int j = RB >= 2 ? l % RB : l / n_apnt, li = RB >= 2 ? l / RB : l % n_apnt;
+            const int pnt = int(apnt[li]);
+            lrx_c2* p = bank + j * SP + pnt;
+            V v[F::storage_size];
+#pragma unroll
+            for (int e = 0; e < NX; ++e) { v[e].x = p[e * NY * NZ].x; v[e].y = p[e * NY * NZ].y; }
+            F().execute(v);
+#pragma unroll
+            for (int e = 0; e < NX; ++e) { p[e * NY * NZ].x = v[e].x; p[e * NY * NZ].y = v[e].y; }
+        }
+        __syncthreads();
+    }
+}
+
 extern "C" __global__ void __launch_bounds__(256) lrx_kconv(
     const lrx_c2* __restrict__ ain, const lrx_c2* __restrict__ bin, lrx_c2* __restrict__ uout,
     long long rows, double scale, unsigned long long perm_l, unsigned long long phase_l,
@@ -427,12 +508,35 @@ extern "C" __global__ void __launch_bounds__(256) lrx_kconv(
     lrx_c2* accum = sm + 2 * RB * SP;
     const long long r0 = (long long)blockIdx.x * RB;
     using namespace cufftdx;
+#if LRX_QSEL
+    __shared__ unsigned short q_apnt[NY * NZ];
+    __shared__ unsigned short q_akz[NZ];
+    __shared__ int q_napnt, q_nakz;
+    for (int p = threadIdx.x; p < NY * NZ; p += blockDim.x) q_apnt[p] = 0;
+    __syncthreads();
+    for (int r = threadIdx.x; r < plane.n_q; r += blockDim.x) {
+        const int qr = __ldg(plane.qsel + r);
+        q_apnt[qr % (NY * NZ)] = 1;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int kz = 0; kz < NZ; ++kz) q_akz[kz] = 0;
+        int np = 0;
+        for (int p = 0; p < NY * NZ; ++p) {
+            if (q_apnt[p]) {
+                q_apnt[np++] = static_cast<unsigned short>(p);
+                q_akz[p % NZ] = 1;
+            }
+        }
+        q_napnt = np;
+        int nz = 0;
+        for (int kz = 0; kz < NZ; ++kz)
+            if (q_akz[kz]) q_akz[nz++] = static_cast<unsigned short>(kz);
+        q_nakz = nz;
+    }
+    __syncthreads();
+#endif
 #if LRX_MODE == 1
-    // Precompute (m, n) per row once (eliminates 64-bit div/mod inside the (a,b) loop), and
-    // hoist the combined phase + D_l/D_r reads out of the (a,b) loop when SMEM permits:
-    //   LRX_M1_STAGE == 1: stage phased/conjugated V_l and V_r (2*ns^2 reads total, 1 sincospi)
-    //   LRX_M1_STAGE == 2: stage combined phase ph (1 sincospi per (k,j))
-    //   LRX_M1_STAGE == 0: ns==1 or tiny fallback (fused L/R pair load: 1 sincospi per (k,j))
     __shared__ int m_row[RB];
     __shared__ int n_row[RB];
     for (int j = threadIdx.x; j < RB; j += blockDim.x) {
@@ -442,8 +546,10 @@ extern "C" __global__ void __launch_bounds__(256) lrx_kconv(
     }
     __syncthreads();
 #if LRX_M1_STAGE == 1
-    lrx_c2* vl_sm = sm + 3 * RB * SP;
+    lrx_c2* vl_sm = sm + (2 + LRX_VTX) * RB * SP;
+#if !LRX_EQ_WIN
     lrx_c2* vr_sm = vl_sm + NS * NS * RB * NK;
+#endif
     for (int i = threadIdx.x; i < RB * NK; i += blockDim.x) {
         const int k = i / RB, j = i % RB;
         if (r0 + j < rows) {
@@ -455,17 +561,20 @@ extern "C" __global__ void __launch_bounds__(256) lrx_kconv(
                 for (int e = 0; e < NS; ++e) {
                     const long long idx = lrx_parent_index(tables, p, lm, rn, c, e, NS);
                     lrx_c2 vl = lrx_mul(ph, ain[idx]);
-                    lrx_c2 vr = lrx_mul(ph, bin[idx]);
-                    if (trs) { vl.y = -vl.y; vr.y = -vr.y; }
+                    if (trs) vl.y = -vl.y;
                     vl_sm[(c * NS + e) * (RB * NK) + i] = vl;
+#if !LRX_EQ_WIN
+                    lrx_c2 vr = lrx_mul(ph, bin[idx]);
+                    if (trs) vr.y = -vr.y;
                     vr_sm[(c * NS + e) * (RB * NK) + i] = vr;
+#endif
                 }
             }
         }
     }
     __syncthreads();
 #elif LRX_M1_STAGE == 2
-    lrx_c2* ph_sm = sm + 3 * RB * SP;
+    lrx_c2* ph_sm = sm + (2 + LRX_VTX) * RB * SP;
     for (int i = threadIdx.x; i < RB * NK; i += blockDim.x) {
         const int k = i / RB, j = i % RB;
         if (r0 + j < rows) {
@@ -476,11 +585,10 @@ extern "C" __global__ void __launch_bounds__(256) lrx_kconv(
     __syncthreads();
 #endif
 #elif LRX_MODE == 6
-    // Row j of the block is U row (m, g, p) = r0 + j: its offset in D (minus
-    // the k, a and b terms) and in F (minus k), computed once per block.
     __shared__ long long d_off[RB];
     __shared__ long long f_off[RB];
-    const long long sb_ = plane.p, sm_ = NS * sb_, sa_ = 2 * plane.c * sm_;
+    const long long sb_ = plane.p, sm_ = NS * sb_;
+    const long long sa_ = (LRX_EQ_WIN ? plane.c : 2 * plane.c) * sm_;
     const long long sg_ = NS * sa_, sk_ = plane.g * sg_, fk_ = plane.g * plane.p;
     const lrx_c2* __restrict__ fph = reinterpret_cast<const lrx_c2*>(plane.phase);
     for (int j = threadIdx.x; j < RB; j += blockDim.x) {
@@ -491,6 +599,80 @@ extern "C" __global__ void __launch_bounds__(256) lrx_kconv(
     }
     __syncthreads();
 #endif
+
+    // Zero accumulators once (supports involutive skip and multi-vertex cleanly).
+    for (int i = threadIdx.x; i < LRX_VTX * RB * NK; i += blockDim.x) {
+        const int vv = i / (RB * NK), rem = i - vv * (RB * NK);
+        accum[vv * RB * SP + (rem / NK) * SP + (rem % NK)] = {0.0, 0.0};
+    }
+    __syncthreads();
+
+    auto load_one = [&](lrx_c2* dst, int s0, int s1, bool is_right) {
+        for (int i = threadIdx.x; i < RB * NK; i += blockDim.x) {
+            const int k = i / RB, j = i % RB;
+            const long long row = r0 + j;
+            lrx_c2 val = {0.0, 0.0};
+            if (row < rows) {
+#if LRX_MODE == 1
+                const lrx_c2* cf = reinterpret_cast<const lrx_c2*>(
+                    (is_right && !LRX_EQ_WIN) ? tables.coef_r : tables.coef_l)
+                    + ((long long)k * NS * NS + s0 * NS + s1) * NS * NS;
+#if LRX_M1_STAGE == 1
+#if LRX_EQ_WIN
+                const lrx_c2* vsm = vl_sm;
+#else
+                const lrx_c2* vsm = is_right ? vr_sm : vl_sm;
+#endif
+#pragma unroll
+                for (int ce = 0; ce < NS * NS; ++ce) {
+                    const lrx_c2 w = cf[ce];
+                    if (w.x != 0.0 || w.y != 0.0) lrx_cmac(val, w, vsm[ce * (RB * NK) + i]);
+                }
+#else
+                int p, lm, rn, trs;
+#if LRX_M1_STAGE == 2
+                p = tables.irr[k];
+                const int op = tables.sym[k];
+                trs = tables.trs[k];
+                lm = tables.left[op * tables.mu + m_row[j]];
+                rn = tables.right[op * tables.nu + n_row[j]];
+                const lrx_c2 ph = ph_sm[i];
+#else
+                const lrx_c2 ph = lrx_parent_phase(tables, k, m_row[j], n_row[j], p, lm, rn, trs);
+#endif
+                const lrx_c2* src_ptr = (is_right && !LRX_EQ_WIN) ? bin : ain;
+#pragma unroll
+                for (int c = 0; c < NS; ++c) {
+#pragma unroll
+                    for (int e = 0; e < NS; ++e) {
+                        const lrx_c2 w = cf[c * NS + e];
+                        if (w.x == 0.0 && w.y == 0.0) continue;
+                        const long long idx = lrx_parent_index(tables, p, lm, rn, c, e, NS);
+                        lrx_c2 vv = lrx_mul(ph, src_ptr[idx]);
+                        if (trs) vv.y = -vv.y;
+                        lrx_cmac(val, w, vv);
+                    }
+                }
+#endif
+                val.y = -val.y;
+#elif LRX_MODE == 6
+                const lrx_c2 f = fph[(long long)k * fk_ + f_off[j]];
+                const long long o = (long long)k * sk_ + d_off[j]
+                    + ((is_right && !LRX_EQ_WIN) ? plane.c * sm_ : 0LL);
+                val = lrx_mul_xla(ain[o + s0 * sa_ + s1 * sb_], f);
+                val.y = -val.y;
+#else
+                const long long base = (long long)k * NS * rows * NS;
+                const lrx_c2* src_ptr = is_right ? bin : ain;
+                val = src_ptr[base + (long long)s0 * rows * NS + row * NS + s1];
+#endif
+            }
+            dst[j * SP + k] = val;
+        }
+        __syncthreads();
+    };
+
+#if LRX_VTX == 1 && !LRX_EQ_WIN
     for (int a = 0; a < NS; ++a) {
         const int ap = (perm_l >> (4*a)) & 15;
         const int pc_l = (phase_l >> (2*a)) & 3;
@@ -549,8 +731,6 @@ extern "C" __global__ void __launch_bounds__(256) lrx_kconv(
                     av.y = -av.y;
                     bv.y = -bv.y;
 #elif LRX_MODE == 6
-                    // P^X = conj(F * D^X): the typed parent load of the
-                    // identity plan (mode 1 with every table trivial).
                     const lrx_c2 f = fph[(long long)k * fk_ + f_off[j]];
                     const long long o = (long long)k * sk_ + d_off[j];
                     av = lrx_mul_xla(ain[o + a * sa_ + b * sb_], f);
@@ -573,20 +753,131 @@ extern "C" __global__ void __launch_bounds__(256) lrx_kconv(
                 const int q = (i / NK) * SP + (i % NK);
                 const lrx_c2 ac = {abank[q].x, -abank[q].y};
                 const lrx_c2 term = lrx_phase(lrx_mul(ac, bbank[q]), pc);
-                if (a == 0 && b == 0) accum[q] = term;
-                else { accum[q].x += term.x; accum[q].y += term.y; }
+                accum[q].x += term.x;
+                accum[q].y += term.y;
             }
             __syncthreads();
         }
     }
-    transform3<fft_direction::forward>(accum);
-    for (int i = threadIdx.x; i < RB * NK; i += blockDim.x) {
-        const int k = i / RB, j = i % RB;
-        const long long row = r0 + j;
-        if (row < rows) {
-            const lrx_c2 v = accum[j * SP + k];
-            uout[(long long)k * rows + row] = {v.x * scale, v.y * scale};
+#elif LRX_VTX == 1 && LRX_EQ_WIN
+    // Equal windows (L == R): skip second IFFT on diagonal entries and pair involutive
+    // (a, b) <-> (ap, bp) off-diagonal entries so every component is IFFT'd once instead of twice.
+    for (int a = 0; a < NS; ++a) {
+        const int ap = (perm_l >> (4 * a)) & 15;
+        const int pc_l = (phase_l >> (2 * a)) & 3;
+        for (int b = 0; b < NS; ++b) {
+            const int bp = (perm_r >> (4 * b)) & 15;
+            const int pc = (pc_l + ((phase_r >> (2 * b)) & 3)) & 3;
+            const int ab_id = a * NS + b, p_id = ap * NS + bp;
+            const bool self = (ab_id == p_id);
+            const bool invol = !self && (((perm_l >> (4 * ap)) & 15) == a) &&
+                                        (((perm_r >> (4 * bp)) & 15) == b);
+            if (invol && ab_id > p_id) continue;
+            load_one(abank, a, b, false);
+            transform3<fft_direction::inverse>(abank);
+            if (!self) {
+                load_one(bbank, ap, bp, true);
+                transform3<fft_direction::inverse>(bbank);
+            }
+            const int pc_rev = invol
+                ? ((((phase_l >> (2 * ap)) & 3) + ((phase_r >> (2 * bp)) & 3)) & 3) : 0;
+            for (int i = threadIdx.x; i < RB * NK; i += blockDim.x) {
+                const int q = (i / NK) * SP + (i % NK);
+                const lrx_c2 av_r = abank[q];
+                lrx_c2 term;
+                if (self) {
+                    const lrx_c2 mag2 = {av_r.x * av_r.x + av_r.y * av_r.y, 0.0};
+                    term = lrx_phase(mag2, pc);
+                } else {
+                    const lrx_c2 bv_r = bbank[q];
+                    const lrx_c2 ac = {av_r.x, -av_r.y};
+                    term = lrx_phase(lrx_mul(ac, bv_r), pc);
+                    if (invol) {
+                        const lrx_c2 bc = {bv_r.x, -bv_r.y};
+                        const lrx_c2 t2 = lrx_phase(lrx_mul(bc, av_r), pc_rev);
+                        term.x += t2.x;
+                        term.y += t2.y;
+                    }
+                }
+                accum[q].x += term.x;
+                accum[q].y += term.y;
+            }
+            __syncthreads();
         }
+    }
+#else
+    // Multi-vertex (LRX_VTX > 1): share A_{a,b} IFFT across all vertices and deduplicate B_{ap,bp} IFFTs.
+    for (int a = 0; a < NS; ++a) {
+        for (int b = 0; b < NS; ++b) {
+            load_one(abank, a, b, false);
+            transform3<fft_direction::inverse>(abank);
+            int cached_ap = -1, cached_bp = -1;
+            for (int vv = 0; vv < LRX_VTX; ++vv) {
+                const int ap = int((perm_l >> (16 * vv + 4 * a)) & 15ull);
+                const int bp = int((perm_r >> (16 * vv + 4 * b)) & 15ull);
+                const int pc = int((((phase_l >> (8 * vv + 2 * a)) & 3ull) +
+                                    ((phase_r >> (8 * vv + 2 * b)) & 3ull)) & 3ull);
+                const bool use_a = (LRX_EQ_WIN != 0) && (ap == a) && (bp == b);
+                if (!use_a && (ap != cached_ap || bp != cached_bp)) {
+                    load_one(bbank, ap, bp, true);
+                    transform3<fft_direction::inverse>(bbank);
+                    cached_ap = ap;
+                    cached_bp = bp;
+                }
+                lrx_c2* acc_v = accum + vv * RB * SP;
+                for (int i = threadIdx.x; i < RB * NK; i += blockDim.x) {
+                    const int q = (i / NK) * SP + (i % NK);
+                    const lrx_c2 av_r = abank[q];
+                    const lrx_c2 ac = {av_r.x, -av_r.y};
+                    const lrx_c2 bv_r = use_a ? av_r : bbank[q];
+                    const lrx_c2 term = lrx_phase(lrx_mul(ac, bv_r), pc);
+                    acc_v[q].x += term.x;
+                    acc_v[q].y += term.y;
+                }
+                __syncthreads();
+            }
+        }
+    }
+#endif
+
+    for (int vv = 0; vv < LRX_VTX; ++vv) {
+        lrx_c2* acc_v = accum + vv * RB * SP;
+#if LRX_CLOSE_CONJ
+        // Exact conjugation-closure identity: U(q) + conj(U(-q)) = F_k[2 * Re(u(R))](q).
+        for (int i = threadIdx.x; i < RB * NK; i += blockDim.x) {
+            const int q = (i / NK) * SP + (i % NK);
+            acc_v[q].x = acc_v[q].x + acc_v[q].x;
+            acc_v[q].y = 0.0;
+        }
+        __syncthreads();
+#endif
+#if LRX_QSEL
+        axis_pass<NZ, 1, fft_direction::forward>(acc_v);
+        pair_pruned_fwd_y(acc_v, q_akz, q_nakz);
+        pair_pruned_fwd_x(acc_v, q_apnt, q_napnt);
+        const long long vbase = (long long)vv * plane.n_q * rows;
+        for (int i = threadIdx.x; i < RB * plane.n_q; i += blockDim.x) {
+            const int r = i / RB, j = i % RB;
+            const long long row = r0 + j;
+            if (row < rows) {
+                const int qr = __ldg(plane.qsel + r);
+                const lrx_c2 v = acc_v[j * SP + qr];
+                uout[vbase + (long long)r * rows + row] = {v.x * scale, v.y * scale};
+            }
+        }
+#else
+        transform3<fft_direction::forward>(acc_v);
+        const long long vbase = (long long)vv * NK * rows;
+        for (int i = threadIdx.x; i < RB * NK; i += blockDim.x) {
+            const int k = i / RB, j = i % RB;
+            const long long row = r0 + j;
+            if (row < rows) {
+                const lrx_c2 v = acc_v[j * SP + k];
+                uout[vbase + (long long)k * rows + row] = {v.x * scale, v.y * scale};
+            }
+        }
+#endif
+        if (vv + 1 < LRX_VTX) __syncthreads();
     }
 }
 #elif LRX_MODE == 2 || LRX_MODE == 3
@@ -675,16 +966,16 @@ extern "C" __global__ void __launch_bounds__(LRX_THREADS) lrx_kconv(
         if (inv) lrx_kbox::plane_pass<NX, NY, NZ, LRX_SM, fft_direction::inverse, TRC>(sm, g.rows, RowLoad{x, g.rows}, yy);
         else lrx_kbox::plane_pass<NX, NY, NZ, LRX_SM, fft_direction::forward, TRC>(sm, g.rows, RowLoad{x, g.rows}, yy);
     } else if (phase == 1) {
+        // 3-pass palindrome for mode 2 (CONV=true): inv_x + KernMid + fwd_x fused in registers.
         if constexpr (CONV)
-            lrx_kbox::pencil_pass<NX, NY, NZ, LRX_SM, false, fft_direction::inverse>(y, g.rows, KernMid{kern, g});
+            lrx_kbox::pencil_pass<NX, NY, NZ, LRX_SM, true, fft_direction::inverse>(y, g.rows, KernMid{kern, g});
         else if (inv)
             lrx_kbox::pencil_pass<NX, NY, NZ, LRX_SM, false, fft_direction::inverse>(y, g.rows, ScaleMid{g.scale});
         else
             lrx_kbox::pencil_pass<NX, NY, NZ, LRX_SM, false, fft_direction::forward>(y, g.rows, ScaleMid{g.scale});
-    } else if (phase == 2) {
-        lrx_kbox::plane_pass<NX, NY, NZ, LRX_SM, fft_direction::forward, TRC>(sm, g.rows, RowLoad{y, g.rows}, yy);
     } else {
-        lrx_kbox::pencil_pass<NX, NY, NZ, LRX_SM, false, fft_direction::forward>(y, g.rows, ScaleMid{g.scale});
+        lrx_kbox::plane_pass<NX, NY, NZ, LRX_SM, fft_direction::forward, TRC>(
+            sm, g.rows, RowLoad{y, g.rows}, RowStore{y, g.rows, g.scale});
     }
 #endif
 }
@@ -1038,8 +1329,13 @@ __device__ __forceinline__ void lrx_unfold_direct(
 // spin_r) and the whole spin group is loaded (NA == NS).
 #include "kbox_stage.cuh"
 static_assert(NR == NS && NA == NS, "the tile tables load whole Green spin groups");
+#ifndef LRX_M7W
+#define LRX_M7W 0
+#endif
 #if LRX_MODE == 11
 constexpr int TT_OPS = 2, TT_NW = 0;           // Gv and Gc per pair, no staged kernel
+#elif LRX_M7W
+constexpr int TT_OPS = 1, TT_NW = 0;           // W_R computed directly into smw (no HBM staging)
 #else
 constexpr int TT_OPS = 1, TT_NW = 1;           // one Green per pair, W_R[k, x, y] staged
 #endif
@@ -1334,6 +1630,82 @@ __device__ __forceinline__ void lrx_pruned_store_tile(const lrx_c2* __restrict__
     }
     __syncthreads();
 }
+
+// Pruned forward (z, y) plane pass + store for 3-pass palindrome split arms (Mode 7 arm1, Mode 8 split).
+// Because forward x-FFT already ran in phase 1 (registers), kx is already in frequency space:
+//   - Planes kx with no kept kout[kx * NY * NZ + p] >= 0 are skipped completely.
+//   - On active kx planes, forward y-FFT runs only on active kz; only kept entries call st.put.
+template <int TP, class Load, class Store>
+__device__ void lrx_pruned_plane_fwd_store(
+    lrx_c2* __restrict__ sm, long long ncols, const Load& ld, const Store& st,
+    const int* __restrict__ kout, const lrx_kbox::Live& lv) {
+    using G = lrx_kbox::Geo<NX, NY, NZ>;
+    __shared__ unsigned short akz_sm[NZ];
+    __shared__ unsigned char kz_flag[NZ];
+    __shared__ int n_akz;
+    const long long b = lv.b(), e = lv.e(ncols), nct = (e - b + TP - 1) / TP;
+    for (long long w = blockIdx.x; w < (long long)NX * nct; w += gridDim.x) {
+        const int kx = int(w / nct);
+        const long long c0 = b + (w % nct) * TP;
+        for (int kz = threadIdx.x; kz < NZ; kz += blockDim.x) {
+            unsigned char any = (kout == nullptr) ? 1u : 0u;
+            if (!any) {
+                const int base = kx * NY * NZ + kz;
+                for (int ky = 0; ky < NY; ++ky) {
+                    if (__ldg(kout + base + ky * NZ) >= 0) { any = 1u; break; }
+                }
+            }
+            kz_flag[kz] = any;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            int nz = 0;
+            for (int kz = 0; kz < NZ; ++kz)
+                if (kz_flag[kz]) akz_sm[nz++] = static_cast<unsigned short>(kz);
+            n_akz = nz;
+        }
+        __syncthreads();
+        if (n_akz == 0) continue;
+        for (int i = threadIdx.x; i < NY * NZ * TP; i += blockDim.x) {
+            const int t = i % TP, p = i / TP, k = kx * NY * NZ + p;
+            lrx_c2* dst = sm + t * G::PR + G::plane_at(p);
+            if (c0 + t < e) lrx_async::copy<16>(dst, ld.stage(k, c0 + t));
+            else { dst->x = 0.0; dst->y = 0.0; }
+        }
+        lrx_async::commit();
+        lrx_async::wait_all();
+        __syncthreads();
+        if constexpr (NZ > 1) {
+            for (int l = threadIdx.x; l < TP * NY; l += blockDim.x) {
+                int j, li;
+                lrx_kbox::line_of<TP>(l, NY, j, li);
+                lrx_kbox::line_fft<NZ, LRX_SM, cufftdx::fft_direction::forward>(
+                    sm + j * G::PR + li * G::ZP, 1);
+            }
+            __syncthreads();
+        }
+        if constexpr (NY > 1) {
+            const int n_lines = n_akz;
+            for (int l = threadIdx.x; l < TP * n_lines; l += blockDim.x) {
+                int j, li;
+                lrx_kbox::line_of<TP>(l, n_lines, j, li);
+                const int kz = int(akz_sm[li]);
+                lrx_kbox::line_fft<NY, LRX_SM, cufftdx::fft_direction::forward>(
+                    sm + j * G::PR + kz, G::ZP);
+            }
+            __syncthreads();
+        }
+        const int n_pts = NY * n_akz;
+        for (int i = threadIdx.x; i < n_pts * TP; i += blockDim.x) {
+            const int t = i % TP, q = i / TP;
+            const int ky = q / n_akz, kz = int(akz_sm[q - ky * n_akz]);
+            const int p = ky * NZ + kz, k = kx * NY * NZ + p;
+            if (c0 + t < e) st.put(k, c0 + t, sm[t * G::PR + G::plane_at(p)]);
+        }
+        __syncthreads();
+    }
+    lrx_kbox::zero_dead<NX * NY * NZ, lrx_c2>(ncols, lv, st);
+}
 #endif
 
 #if LRX_MODE == 7
@@ -1399,6 +1771,77 @@ struct M7Mid {                                 // the kernel V[k, x, y] of a pai
 };
 #endif
 
+#ifndef LRX_M7W
+#define LRX_M7W 0
+#endif
+
+// Scalar W parent unfold (SL=SR=1, bit-identical to mode 9's WedgeLoad).
+__device__ __forceinline__ lrx_c2 lrx_unfold_scalar_w(
+    const lrx_c2* __restrict__ wp, const lrx_c2* __restrict__ wt,
+    const UnfoldTab& tw, int k, long long xx, long long yy) {
+    const int ls = __ldg(tw.lsrc + (long long)k * tw.ml + xx);
+    const int rs = __ldg(tw.rsrc + (long long)k * tw.nl + yy);
+    if (ls < 0 || rs < 0) return lrx_c2{0.0, 0.0};
+    const bool anti = __ldg(tw.trs + k) != 0;
+    const lrx_c2* src = ((anti && tw.conj_trs == 0) ? wt : wp) + (long long)__ldg(tw.row + k) * tw.ml * tw.nl;
+    lrx_c2 sv = src[(long long)ls * tw.nl + rs];
+    if (anti && tw.conj_trs == 2) sv.y = -sv.y;
+    const lrx_c2 mp = lrx_ldg_c2(reinterpret_cast<const lrx_c2*>(tw.mph) + (long long)k * tw.ml + xx);
+    const lrx_c2 np = lrx_ldg_c2(reinterpret_cast<const lrx_c2*>(tw.nph) + (long long)k * tw.nl + yy);
+    lrx_c2 g = lrx_mulf(lrx_mulf(mp, sv), np);
+    if (anti && tw.conj_trs == 1) g.y = -g.y;
+    const lrx_c2 uu = lrx_ldg_c2(reinterpret_cast<const lrx_c2*>(tw.spin) + k);
+    const lrx_c2 ur = lrx_ldg_c2(reinterpret_cast<const lrx_c2*>(tw.spin_r ? tw.spin_r : tw.spin) + k);
+    lrx_c2 left = {0.0, 0.0}, out = {0.0, 0.0};
+    lrx_cmac(left, uu, g);
+    lrx_cmac_conj(out, left, ur);
+    return out;
+}
+
+// Mode 7 scalar W load for split arms (arm1/arm2) and single-arm chain/tt.
+struct M7WLoad {
+    static constexpr bool kDirect = true, kFinish = false;
+    const lrx_c2 *wp, *wt;
+    const UnfoldTab* tw;
+    XBlock xb;
+    long long my, pairs, p0;
+    template <class View>
+    __device__ void direct(const View& view, int k0, int k1, long long col0, int width, long long ncols) const {
+        for (int i = threadIdx.x; i < (k1 - k0) * width; i += blockDim.x) {
+            const int k = k0 + i / width, j = i % width;
+            const long long pr = p0 + col0 + j;
+            lrx_c2 v = {0.0, 0.0};
+            if (col0 + j < ncols && pr < pairs) {
+                const long long rx = pr / my, yy = pr - rx * my, xx = lrx_x_of(xb, rx);
+                if (xx < xb.mx) v = lrx_unfold_scalar_w(wp, wt, *tw, k, xx, yy);
+            }
+            view(k, j) = v;
+        }
+    }
+};
+
+struct M7MidWChunk {                           // LRX_M7W split arm1/arm2: chunk W_R (k-leading or k-minor)
+    const lrx_c2* __restrict__ yw;
+    long long npairs;
+    bool kminor;
+    __device__ lrx_c2 operator()(int k, long long col, lrx_c2 v) const {
+        const long long lp = col / SSO;
+        const lrx_c2 wv = kminor ? yw[lp * KG::NK + k] : yw[(long long)k * npairs + lp];
+        return lrx_mul(v, wv);
+    }
+};
+
+struct M7MidWBank {                            // LRX_M7W single-arm chain: tile W_R in SMEM
+    const lrx_c2* smw;
+    long long g0;
+    template <class Get>
+    __device__ void group(int k, long long pr, const Get& get) const {
+        const lrx_c2 wv = smw[(pr - g0) * KG::RS + KG::at(k)];
+#pragma unroll
+        for (int q = 0; q < SSO; ++q) get(q) = lrx_mul(get(q), wv);
+    }
+};
+
 #ifndef LRX_M7F
 #define LRX_M7F 0
 #endif
@@ -1433,7 +1876,7 @@ struct M7Mid {                                 // the kernel V[k, x, y] of a pai
 namespace m7f {
 constexpr int NT = TRC;
 constexpr int TPP = TRC / SSO;                 // pairs per tile
-constexpr long long BANK_BYTES = (long long)TRC * KG::RS * 16;
+constexpr long long BANK_BYTES = (long long)(TRC + (LRX_M7W ? TPP : 0)) * KG::RS * 16;
 constexpr long long APNT_BYTES = ((2LL * NY * NZ + 15) / 16) * 16;
 constexpr long long KOUT_BYTES = LRX_M7F_SMEM_KOUT ? ((4LL * KG::NK + 15) / 16) * 16 : 0;
 
@@ -1514,20 +1957,20 @@ __device__ __forceinline__ void preload(const UnfoldTab& t, const Span& sp, long
     const lrx_c2* __restrict__ spin_g = reinterpret_cast<const lrx_c2*>(t.spin);
     for (int k = threadIdx.x; k < KG::NK; k += blockDim.x) {
         unsigned char tag = 3u;
-        if constexpr (NS == 1) {
-            const lrx_c2 u0 = lrx_ldg_c2(spin_g + k);
-            tag = (u0.y == 0.0 && (u0.x == 1.0 || u0.x == -1.0)) ? 0u : 1u;
-        } else if constexpr (NS == 2) {
-            const lrx_c2* uk = spin_g + (long long)k * 4;
-            const lrx_c2 u00 = lrx_ldg_c2(uk + 0), u01 = lrx_ldg_c2(uk + 1);
-            const lrx_c2 u10 = lrx_ldg_c2(uk + 2), u11 = lrx_ldg_c2(uk + 3);
-            if (u01.x == 0.0 && u01.y == 0.0 && u10.x == 0.0 && u10.y == 0.0) {
-                tag = (u00.y == 0.0 && u11.y == 0.0 &&
-                       ((u00.x == 1.0 && u11.x == 1.0) || (u00.x == -1.0 && u11.x == -1.0))) ? 0u : 1u;
-            } else if (u00.x == 0.0 && u00.y == 0.0 && u11.x == 0.0 && u11.y == 0.0) {
-                tag = 2u;
-            }
+#if LRX_NS == 1
+        const lrx_c2 u0 = lrx_ldg_c2(spin_g + k);
+        tag = (u0.y == 0.0 && (u0.x == 1.0 || u0.x == -1.0)) ? 0u : 1u;
+#elif LRX_NS == 2
+        const lrx_c2* uk = spin_g + (long long)k * 4;
+        const lrx_c2 u00 = lrx_ldg_c2(uk + 0), u01 = lrx_ldg_c2(uk + 1);
+        const lrx_c2 u10 = lrx_ldg_c2(uk + 2), u11 = lrx_ldg_c2(uk + 3);
+        if (u01.x == 0.0 && u01.y == 0.0 && u10.x == 0.0 && u10.y == 0.0) {
+            tag = (u00.y == 0.0 && u11.y == 0.0 &&
+                   ((u00.x == 1.0 && u11.x == 1.0) || (u00.x == -1.0 && u11.x == -1.0))) ? 0u : 1u;
+        } else if (u00.x == 0.0 && u00.y == 0.0 && u11.x == 0.0 && u11.y == 0.0) {
+            tag = 2u;
         }
+#endif
         stag_sm[k] = tag;
     }
 #endif
@@ -1748,16 +2191,35 @@ __device__ __forceinline__ void gather(lrx_c2* __restrict__ bank, const lrx_c2* 
         } else {
             lrx_async::wait_all();
         }
-        if constexpr (NS == 2) __syncwarp();       // publish cells issued by peer lanes in this warp
+#if LRX_NS == 2
+        __syncwarp();                              // publish cells issued by peer lanes in this warp
+#endif
         finish_chunk(cur);
         cur = nxt;
     }
     __syncthreads();
 }
 
-// Phase C: inverse x and the Mid, in registers.  For spinor/bispinor (SSO in {4, 16}), SSO
-// consecutive lanes share the exact same (pnt, q.xx, q.yy): only lane % SSO == 0 loads W_R and
-// broadcasts via __shfl_sync (4x / 16x fewer W_R reads).
+#if LRX_M7W
+// Unfold scalar W from parent wedge tiles directly into smw (TPP * KG::RS) and IFFT in SMEM.
+__device__ __forceinline__ void gather_w(lrx_c2* __restrict__ smw, const lrx_c2* __restrict__ wp,
+                                         const lrx_c2* __restrict__ wt, const UnfoldTab& tw,
+                                         const PInfo* __restrict__ pi) {
+    for (int i = threadIdx.x; i < GITEMS; i += blockDim.x) {
+        const int k = i / TPP, jp = i - k * TPP;
+        const PInfo p = pi[jp];
+        lrx_c2 v = {0.0, 0.0};
+        if (p.flags & 2) v = lrx_unfold_scalar_w(wp, wt, tw, k, p.xx, p.yy);
+        smw[jp * KG::RS + KG::at(k)] = v;
+    }
+    __syncthreads();
+    lrx_kbox::transform3<NX, NY, NZ, TPP, LRX_SM, cufftdx::fft_direction::inverse>(smw);
+}
+#endif
+
+// Phase C: inverse x and the Mid, in registers.  With LRX_M7W, W_R is read directly from SMEM
+// (zero HBM reads, shared across all brackets in the tile); otherwise lane % SSO == 0 loads W_R
+// from HBM and broadcasts across spin lanes by __shfl_sync.
 __device__ __forceinline__ void mid_x(lrx_c2* __restrict__ bank, const lrx_c2* __restrict__ kern, const Span& sp,
                                       const PInfo* __restrict__ pi) {
     const XBlock& xb = sp.xb;
@@ -1779,6 +2241,14 @@ __device__ __forceinline__ void mid_x(lrx_c2* __restrict__ bank, const lrx_c2* _
             for (int kx = 0; kx < NX; ++kx) v[kx] = p[kx * NY * KG::ZP];
             if constexpr (NX > 1) lrx_kbox::line_fft<NX, LRX_SM, cufftdx::fft_direction::inverse>(v, 1);
         }
+#if LRX_M7W
+        (void)kxs; (void)my; (void)xb; (void)kShflW;
+        if (live) {
+            const lrx_c2* __restrict__ wp = kern + (j / SSO) * KG::RS + KG::plane_at(pnt);
+#pragma unroll
+            for (int kx = 0; kx < NX; ++kx) v[kx] = lrx_mul(v[kx], wp[kx * NY * KG::ZP]);
+        }
+#else
         if constexpr (kShflW) {
             const int src_lane = (threadIdx.x & 31) & ~(SSO - 1);
             const bool is_leader = (threadIdx.x & (SSO - 1)) == 0;
@@ -1798,6 +2268,7 @@ __device__ __forceinline__ void mid_x(lrx_c2* __restrict__ bank, const lrx_c2* _
 #pragma unroll
             for (int kx = 0; kx < NX; ++kx) v[kx] = lrx_mul(v[kx], lrx_ldg_c2(kp + kx * kxs));
         }
+#endif
         if (active) {
 #pragma unroll
             for (int kx = 0; kx < NX; ++kx) p[kx * NY * KG::ZP] = v[kx];
@@ -1855,7 +2326,7 @@ __device__ __forceinline__ void store_x(const lrx_c2* __restrict__ bank, lrx_c2*
 // order as the single arm: bitwise.
 #define M7_ARGS const lrx_c2* __restrict__ gp, const lrx_c2* __restrict__ gt, \
     const lrx_c2* __restrict__ kern, lrx_c2* __restrict__ y, UnfoldTab t, double scale, \
-    lrx_c2* yb, long long pb0, long long npairs, int phase, const int* __restrict__ live
+    lrx_c2* yb, long long pb0, long long npairs, int phase, const int* __restrict__ live, M7Extra ex
 // live: the window rows [live[0], live[1]) of a padded pass (kbox_stage.cuh Live; null: all).
 #define M7_LIVE(zero) lrx_kbox::Live::rows(live, (t.nl / NR) * SSO, pb0 * SSO, zero)
 #ifndef LRX_M7S
@@ -1986,11 +2457,12 @@ __device__ __forceinline__ void gather(lrx_c2* __restrict__ sm, const lrx_c2* __
     __syncthreads();
 }
 // One (plane kx, tile) of the plane pass: the gather, the inverse z and y lines, the k-minor store of the
-// tile's columns and the tile's W_R on plane kx pair-major.  Starts and ends synchronised.
+// tile's columns and (when !LRX_M7W and copy_w) the tile's W_R on plane kx pair-major.
 __device__ __forceinline__ void plane_tile(lrx_c2* __restrict__ sm, const lrx_c2* __restrict__ gp,
                                            const lrx_c2* __restrict__ gt, const lrx_c2* __restrict__ kern,
                                            lrx_c2* __restrict__ yb, const UnfoldTab& t, const XBlock& xb, int my,
-                                           const PInfo* __restrict__ pi, long long tile, int kx, int wcols) {
+                                           const PInfo* __restrict__ pi, long long tile, int kx, int wcols,
+                                           bool copy_w) {
     gather(sm, gp, gt, t, pi, kx);
     lrx_kbox::plane_zy<NX, NY, NZ, TRC, LRX_SM, cufftdx::fft_direction::inverse>(sm);
     lrx_c2* yt = yb + (tile * TRC) * (long long)PG::NK + (long long)kx * PL;
@@ -1998,7 +2470,8 @@ __device__ __forceinline__ void plane_tile(lrx_c2* __restrict__ sm, const lrx_c2
         const int tc = i / PL, p = i % PL;
         if (pi[tc / SSO].flags & 1) yt[(long long)tc * PG::NK + p] = sm[tc * PG::PR + PG::plane_at(p)];
     }
-    {                                                  // W_R of the tile's pairs on plane kx, pair-major
+#if !LRX_M7W
+    if (copy_w) {                                      // W_R of the tile's pairs on plane kx, pair-major
         static_assert(TPP * PL <= TRC * PG::PR, "the plane holds the tile's W_R slice");
         __syncthreads();                               // the plane's reads are done
         const long long mx = xb.mx;
@@ -2017,25 +2490,75 @@ __device__ __forceinline__ void plane_tile(lrx_c2* __restrict__ sm, const lrx_c2
             if (pi[jp].flags & 1) wt[(long long)jp * PG::NK + p] = sm[jp * PL + p];
         }
     }
+#else
+    (void)kern; (void)xb; (void)my; (void)wcols; (void)copy_w;
+#endif
     __syncthreads();
 }
 }  // namespace m7s
 
-// phase: the chunk's pairs (wt sits at phase * SSO columns of yb).  A block owns a tile and runs its NX
-// planes in turn (a wave holds ~sms * TPP pairs, whole orbit blocks of the pair order).
+// phase: for G plane pass, >0 is chunk pairs (copy W_R when !LRX_M7W), <0 is -(chunk pairs) (reuse W_R).
+// With LRX_M7W: phase == -1 unfolds+IFFT(z,y) scalar W in orbit_pair order into ex.yw (k-minor),
+// phase == -2 runs inverse x-pencil in place on ex.yw.
 extern "C" __global__ void __launch_bounds__(LRX_THREADS) lrx_kconv(M7_ARGS) {
     extern __shared__ lrx_c2 sm[];
     using namespace m7s;
-    (void)y; (void)scale;
+    (void)y; (void)scale; (void)ex;
     __shared__ PInfo pi[TPP];
     const XBlock xb = lrx_x_block(t);
     const int my = int(t.nl / NR);
     const long long nct = (npairs + TPP - 1) / TPP, qend = pb0 + npairs;
-    const int wcols = phase * SSO;
+#if LRX_M7W
+    if (phase == -1) {
+        for (long long tile = blockIdx.x; tile < nct; tile += gridDim.x) {
+            for (int jp = threadIdx.x; jp < TPP; jp += blockDim.x)
+                pi[jp] = pinfo_of(xb, pb0 + tile * TPP + jp, qend, my, live);
+            __syncthreads();
+            for (int kx = 0; kx < NX; ++kx) {
+                for (int i = threadIdx.x; i < PL * TPP; i += blockDim.x) {
+                    const int kl = i / TPP, jp = i % TPP, k = kx * PL + kl;
+                    const PInfo p = pi[jp];
+                    lrx_c2 v = {0.0, 0.0};
+                    if (p.flags & 2) v = lrx_unfold_scalar_w(ex.wp, ex.wt, ex.tw, k, p.xx, p.yy);
+                    sm[jp * PG::PR + PG::plane_at(kl)] = v;
+                }
+                __syncthreads();
+                lrx_kbox::plane_zy<NX, NY, NZ, TPP, LRX_SM, cufftdx::fft_direction::inverse>(sm);
+                lrx_c2* wt = ex.yw + (tile * TPP) * (long long)PG::NK + (long long)kx * PL;
+                for (int i = threadIdx.x; i < PL * TPP; i += blockDim.x) {
+                    const int jp = i / PL, p = i % PL;
+                    if (pi[jp].flags & 1) wt[(long long)jp * PG::NK + p] = sm[jp * PG::PR + PG::plane_at(p)];
+                }
+                __syncthreads();
+            }
+        }
+        return;
+    }
+    if (phase == -2) {
+        const long long total = npairs * PL;
+        for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+             i += (long long)gridDim.x * blockDim.x) {
+            const long long q = i / PL;
+            const int p = int(i - q * PL);
+            const PInfo qi = pinfo_of(xb, pb0 + q, qend, my, live);
+            if (!(qi.flags & 1)) continue;
+            lrx_c2* base = ex.yw + q * PG::NK + p;
+            lrx_c2 v[NX];
+#pragma unroll
+            for (int kx = 0; kx < NX; ++kx) v[kx] = base[kx * PL];
+            if constexpr (NX > 1) lrx_kbox::line_fft<NX, LRX_SM, cufftdx::fft_direction::inverse>(v, 1);
+#pragma unroll
+            for (int kx = 0; kx < NX; ++kx) base[kx * PL] = v[kx];
+        }
+        return;
+    }
+#endif
+    const bool copy_w = (phase > 0);
+    const int wcols = (phase > 0 ? phase : -phase) * SSO;
     for (long long tile = blockIdx.x; tile < nct; tile += gridDim.x) {
         for (int jp = threadIdx.x; jp < TPP; jp += blockDim.x) pi[jp] = pinfo_of(xb, pb0 + tile * TPP + jp, qend, my, live);
         __syncthreads();
-        for (int kx = 0; kx < NX; ++kx) plane_tile(sm, gp, gt, kern, yb, t, xb, my, pi, tile, kx, wcols);
+        for (int kx = 0; kx < NX; ++kx) plane_tile(sm, gp, gt, kern, yb, t, xb, my, pi, tile, kx, wcols, copy_w);
     }
 }
 
@@ -2046,7 +2569,7 @@ extern "C" __global__ void __launch_bounds__(LRX_THREADS2, LRX_MINB2) lrx_kconv_
     extern __shared__ lrx_c2 sm[];
     using namespace m7s;
     using namespace cufftdx;
-    (void)gp; (void)gt;
+    (void)gp; (void)gt; (void)ex;
     __shared__ unsigned long long pmask[PL];         // per (ky, kz): the kx bits of the stored rows
     __shared__ unsigned short active_kz[NZ];         // Pi_z(S_out): active kz indices for forward y-pass
     __shared__ unsigned char zflag[NZ];
@@ -2101,7 +2624,8 @@ extern "C" __global__ void __launch_bounds__(LRX_THREADS2, LRX_MINB2) lrx_kconv_
         const PInfo q = pinfo_of(xb, pb0 + c / SSO, qend, my, live);
         {                                              // inverse x + the Mid, in registers
             // the chunk's pair-major W_R (wt): runs of k
-            const lrx_c2* __restrict__ kp = yb + (long long)phase * SSO * PG::NK + (c / SSO) * (long long)PG::NK;
+            const long long wbase = (phase > 0 ? (long long)phase : -(long long)phase) * SSO * PG::NK;
+            const lrx_c2* __restrict__ kp = (LRX_M7W ? ex.yw : (yb + wbase)) + (c / SSO) * (long long)PG::NK;
             constexpr long long kxs = PL, ls = 1;
             for (int l = threadIdx.x; l < PL; l += blockDim.x) {
                 lrx_c2* p = sm + PG::plane_at(l);
@@ -2176,9 +2700,47 @@ extern "C" __global__ void __launch_bounds__(LRX_THREADS2, LRX_MINB2) lrx_kconv_
 #elif LRX_ARM >= 1
 extern "C" __global__ void __launch_bounds__(LRX_THREADS) lrx_kconv(M7_ARGS) {
     extern __shared__ lrx_c2 sm[];
-    (void)kern; (void)y; (void)scale; (void)phase;
+    (void)kern; (void)y; (void)scale; (void)phase; (void)ex;
     const XBlock xb = lrx_x_block(t);
     const long long my = t.nl / NR, nc = npairs * SSO;
+#if LRX_M7W
+    if (phase == -1) {
+        const M7WLoad wld{ex.wp, ex.wt, &ex.tw, xb, my, xb.rows * my, pb0};
+        const lrx_kbox::Live lw = lrx_kbox::Live::rows(live, my, pb0, false);
+#if LRX_ARM == 2
+        lrx_kbox::plane_pass<NX, NY, NZ, LRX_SM, cufftdx::fft_direction::inverse, TRC, true, true>(
+            sm, npairs, wld, lrx_kbox::PlainK<lrx_c2>{ex.yw, (long long)KG::NK}, lw);
+#else
+        lrx_kbox::plane_pass<NX, NY, NZ, LRX_SM, cufftdx::fft_direction::inverse, TRC, false, true>(
+            sm, npairs, wld, lrx_kbox::Plain<lrx_c2>{ex.yw, npairs}, lw);
+#endif
+        return;
+    }
+    if (phase == -2) {
+        const lrx_kbox::Live lw = lrx_kbox::Live::rows(live, my, pb0, false);
+#if LRX_ARM == 2
+        constexpr long long PL = (long long)NY * NZ;
+        const long long b = lw.b(), n = lw.e(npairs) - b, total = n * PL;
+        for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+             i += (long long)gridDim.x * blockDim.x) {
+            const long long q = b + i / PL;
+            const int p = int(i % PL);
+            lrx_c2* base = ex.yw + q * KG::NK + p;
+            lrx_c2 v[NX];
+#pragma unroll
+            for (int kx = 0; kx < NX; ++kx) v[kx] = base[kx * PL];
+            if constexpr (NX > 1) lrx_kbox::line_fft<NX, LRX_SM, cufftdx::fft_direction::inverse>(v, 1);
+#pragma unroll
+            for (int kx = 0; kx < NX; ++kx) base[kx * PL] = v[kx];
+        }
+#else
+        struct WId { __device__ lrx_c2 operator()(int, long long, lrx_c2 v) const { return v; } };
+        lrx_kbox::pencil_pass<NX, NY, NZ, LRX_SM, false, cufftdx::fft_direction::inverse>(
+            ex.yw, npairs, WId{}, lw);
+#endif
+        return;
+    }
+#endif
     const M7Load ld{gp, gt, &t, my, xb.rows * my, pb0};
 #if LRX_ARM == 2
     lrx_kbox::plane_pass<NX, NY, NZ, LRX_SM, cufftdx::fft_direction::inverse, TRC, true, true>(
@@ -2191,34 +2753,39 @@ extern "C" __global__ void __launch_bounds__(LRX_THREADS) lrx_kconv(M7_ARGS) {
 #if LRX_ARM == 2
 extern "C" __global__ void __launch_bounds__(LRX_THREADS2) lrx_kconv_col(M7_ARGS) {
     extern __shared__ lrx_c2 sm[];
-    (void)gp; (void)gt; (void)phase;
+    (void)gp; (void)gt; (void)phase; (void)ex;
     const XBlock xb = lrx_x_block(t);
     const long long my = t.nl / NR;
+#if LRX_M7W
+    lrx_kbox::column_pass<NX, NY, NZ, LRX_SM>(sm, yb, npairs * SSO, M7MidWChunk{ex.yw, npairs, true},
+                                              M7Store{y, &t, xb.rows, my, scale, pb0 * SSO}, M7_LIVE(true));
+#else
     lrx_kbox::column_pass<NX, NY, NZ, LRX_SM>(sm, yb, npairs * SSO, M7Mid{kern, xb, my, pb0},
                                               M7Store{y, &t, xb.rows, my, scale, pb0 * SSO}, M7_LIVE(true));
+#endif
 }
 #else
-struct M7Id {
-    __device__ lrx_c2 operator()(int, long long, lrx_c2 v) const { return v; }
-};
 extern "C" __global__ void __launch_bounds__(LRX_THREADS2) lrx_kconv_mid(M7_ARGS) {
-    (void)gp; (void)gt; (void)y; (void)scale; (void)phase;
+    (void)gp; (void)gt; (void)y; (void)scale; (void)phase; (void)ex;
     const XBlock xb = lrx_x_block(t);
-    lrx_kbox::pencil_pass<NX, NY, NZ, LRX_SM, false, cufftdx::fft_direction::inverse>(
+    // 3-pass palindrome (CONV=true): inv_x + Mid + fwd_x fused in registers.
+#if LRX_M7W
+    lrx_kbox::pencil_pass<NX, NY, NZ, LRX_SM, true, cufftdx::fft_direction::inverse>(
+        yb, npairs * SSO, M7MidWChunk{ex.yw, npairs, false}, M7_LIVE(false));
+#else
+    lrx_kbox::pencil_pass<NX, NY, NZ, LRX_SM, true, cufftdx::fft_direction::inverse>(
         yb, npairs * SSO, M7Mid{kern, xb, t.nl / NR, pb0}, M7_LIVE(false));
+#endif
 }
 extern "C" __global__ void __launch_bounds__(LRX_THREADS3) lrx_kconv_pass(M7_ARGS) {
     extern __shared__ lrx_c2 sm[];
-    using namespace cufftdx;
-    (void)gp; (void)gt; (void)kern;
+    (void)gp; (void)gt; (void)kern; (void)phase; (void)ex;
     const XBlock xb = lrx_x_block(t);
     const long long my = t.nl / NR, nc = npairs * SSO;
     const lrx_kbox::Plain<lrx_c2> yy{yb, nc};
-    if (phase == 2)
-        lrx_kbox::plane_pass<NX, NY, NZ, LRX_SM, fft_direction::forward, TRC>(sm, nc, yy, yy, M7_LIVE(false));
-    else
-        lrx_kbox::pencil_pass<NX, NY, NZ, LRX_SM, false, fft_direction::forward>(
-            yb, nc, M7Id{}, M7Store{y, &t, xb.rows, my, scale, pb0 * SSO}, M7_LIVE(true));
+    // Palindrome phase 2: pruned forward (z, y) plane pass + M7Store (skips inactive kx planes & kz lines).
+    lrx_pruned_plane_fwd_store<TRC>(sm, nc, yy, M7Store{y, &t, xb.rows, my, scale, pb0 * SSO},
+                                    t.kout, M7_LIVE(true));
 }
 #endif
 #else
@@ -2228,11 +2795,16 @@ extern "C" __global__ void __launch_bounds__(LRX_THREADS, LRX_MINB) lrx_kconv(M7
     (void)yb; (void)pb0; (void)npairs; (void)phase;
     const XBlock xb = lrx_x_block(t);
     const long long my = t.nl / NR, pairs = xb.rows * my, ncols = pairs * SSO;
-    const M7Store st{y, &t, xb.rows, my, scale, 0};
     const lrx_kbox::Live lv = M7_LIVE(true);           // the live columns [cb, ce), whole pairs
     const long long cb = lv.b(), ce = lv.e(ncols);
+    const int n_br = ex.n_br > 0 ? ex.n_br : 1;
 #if LRX_TT
+#if LRX_M7W
+    lrx_c2* smw = sm + (long long)TRC * KG::RS;
+    const TileTabs s{reinterpret_cast<char*>(smw + (long long)TP * KG::RS)};
+#else
     const TileTabs s{reinterpret_cast<char*>(sm + TRC * KG::RS)};
+#endif
     const long long stride = (long long)gridDim.x * TP, pe = ce / SS;
     auto npr_of = [&](long long q) { return (int)min((long long)TP, pe - q); };
     long long p0 = cb / SS + (long long)blockIdx.x * TP;
@@ -2254,34 +2826,66 @@ extern "C" __global__ void __launch_bounds__(LRX_THREADS, LRX_MINB) lrx_kconv(M7
         lrx_async::wait_all();
         __syncthreads();                               // tables b in; the previous tile's bank reads done
         const int npr = npr_of(p0);
-        tt_gather(gp, gt, gp, gt, t, s, b, npr, sm);
-        lrx_async::commit();
-        if (p0 + stride < pe) tt_tile(t, s, b ^ 1, p0 + stride, npr_of(p0 + stride), my, kern, xb.mx);
-        lrx_async::commit();
-        lrx_async::wait_prior<1>();                     // this tile's cells (not the next tables)
-        __syncthreads();
-        tt_finish(s, b, npr, sm);
-        lrx_kbox::transform3<NX, NY, NZ, TRC, LRX_SM, fft_direction::inverse>(sm);
-        const lrx_c2* w = s.w(b);
-        for (int i = threadIdx.x; i < TRC * NK; i += blockDim.x) {
-            const int k = i / TRC, j = i % TRC;
-            if (j / SS < npr) sm[tt_cell(j, k)] = lrx_mul(sm[tt_cell(j, k)], w[(j / SS) * NK + k]);
+#if LRX_M7W
+        // Unfold + IFFT scalar W once into smw and reuse across all n_br brackets!
+        for (int i = threadIdx.x; i < TP * NK; i += blockDim.x) {
+            const int jp = i / NK, k = i - jp * NK;
+            lrx_c2 wv = {0.0, 0.0};
+            if (jp < npr) {
+                const long long pr = p0 + jp, rx = pr / my, yy = pr - rx * my, xx = lrx_x_of(xb, rx);
+                if (xx < xb.mx) wv = lrx_unfold_scalar_w(ex.wp, ex.wt, ex.tw, k, xx, yy);
+            }
+            smw[jp * KG::RS + KG::at(k)] = wv;
         }
         __syncthreads();
-#if LRX_M7_TT_PRUNE
-        if (prune_out) {
-            lrx_kbox::axis_pass<NX, NY, NZ, TRC, LRX_SM, fft_direction::forward, 2>(sm);
-            lrx_pruned_fwd_y<TRC>(sm, tt_akz, tt_nakz);
-            lrx_pruned_fwd_x<TRC>(sm, tt_apnt, tt_napnt);
-            lrx_pruned_store_tile<TRC>(sm, p0 * SS, ce, st, tt_apnt, tt_napnt);
-        } else {
-            lrx_kbox::transform3<NX, NY, NZ, TRC, LRX_SM, fft_direction::forward>(sm);
-            lrx_kbox::store_tile<NX, NY, NZ, TRC>(sm, p0 * SS, ce, st);
-        }
-#else
-        lrx_kbox::transform3<NX, NY, NZ, TRC, LRX_SM, fft_direction::forward>(sm);
-        lrx_kbox::store_tile<NX, NY, NZ, TRC>(sm, p0 * SS, ce, st);   // the loop top syncs
+        lrx_kbox::transform3<NX, NY, NZ, TP, LRX_SM, fft_direction::inverse>(smw);
 #endif
+        for (int br = 0; br < n_br; ++br) {
+            const lrx_c2* gpb = gp + br * ex.g_stride;
+            const lrx_c2* gtb = gt + br * ex.g_stride;
+            const M7Store stb{y + br * ex.u_stride, &t, xb.rows, my, scale, 0};
+            tt_gather(gpb, gtb, gpb, gtb, t, s, b, npr, sm);
+            lrx_async::commit();
+            const bool prefetch_next = (br + 1 == n_br) && (p0 + stride < pe);
+            if (prefetch_next) {
+                tt_tile(t, s, b ^ 1, p0 + stride, npr_of(p0 + stride), my, kern, xb.mx);
+                lrx_async::commit();
+                lrx_async::wait_prior<1>();
+            } else {
+                lrx_async::wait_all();
+            }
+            __syncthreads();
+            tt_finish(s, b, npr, sm);
+            lrx_kbox::transform3<NX, NY, NZ, TRC, LRX_SM, fft_direction::inverse>(sm);
+#if LRX_M7W
+            for (int i = threadIdx.x; i < TRC * NK; i += blockDim.x) {
+                const int k = i / TRC, j = i % TRC;
+                if (j / SS < npr)
+                    sm[tt_cell(j, k)] = lrx_mul(sm[tt_cell(j, k)], smw[(j / SS) * KG::RS + KG::at(k)]);
+            }
+#else
+            const lrx_c2* w = s.w(b);
+            for (int i = threadIdx.x; i < TRC * NK; i += blockDim.x) {
+                const int k = i / TRC, j = i % TRC;
+                if (j / SS < npr) sm[tt_cell(j, k)] = lrx_mul(sm[tt_cell(j, k)], w[(j / SS) * NK + k]);
+            }
+#endif
+            __syncthreads();
+#if LRX_M7_TT_PRUNE
+            if (prune_out) {
+                lrx_kbox::axis_pass<NX, NY, NZ, TRC, LRX_SM, fft_direction::forward, 2>(sm);
+                lrx_pruned_fwd_y<TRC>(sm, tt_akz, tt_nakz);
+                lrx_pruned_fwd_x<TRC>(sm, tt_apnt, tt_napnt);
+                lrx_pruned_store_tile<TRC>(sm, p0 * SS, ce, stb, tt_apnt, tt_napnt);
+            } else {
+                lrx_kbox::transform3<NX, NY, NZ, TRC, LRX_SM, fft_direction::forward>(sm);
+                lrx_kbox::store_tile<NX, NY, NZ, TRC>(sm, p0 * SS, ce, stb);
+            }
+#else
+            lrx_kbox::transform3<NX, NY, NZ, TRC, LRX_SM, fft_direction::forward>(sm);
+            lrx_kbox::store_tile<NX, NY, NZ, TRC>(sm, p0 * SS, ce, stb);
+#endif
+        }
     }
 #elif LRX_M7F
     const m7f::Span sp = m7f::span_of(cb, ce, my, pairs, xb);
@@ -2298,32 +2902,60 @@ extern "C" __global__ void __launch_bounds__(LRX_THREADS, LRX_MINB) lrx_kconv(M7
             ? reinterpret_cast<lrx_c2*>(extra + m7f::APNT_BYTES + m7f::KOUT_BYTES) : nullptr;
         unsigned char* stag_sm = (LRX_M7F_SMEM_SPIN == 2)
             ? reinterpret_cast<unsigned char*>(extra + m7f::APNT_BYTES + m7f::KOUT_BYTES) : nullptr;
+#if LRX_M7W
+        lrx_c2* smw = sm + (long long)TRC * KG::RS;
+#endif
         m7f::preload(t, sp, col0, pinfo[0], apnt_sm, kout_sm, spin_sm, stag_sm,
                      active_kz, n_active_pnt, n_active_z);
         for (int par = 0; col0 < ce; col0 += cstep, par ^= 1) {
-            m7f::gather(sm, gp, gt, t, pinfo[par], spin_sm, stag_sm);
-            lrx_kbox::axis_pass<NX, NY, NZ, TRC, LRX_SM, fft_direction::inverse, 2>(sm);
-            lrx_kbox::axis_pass<NX, NY, NZ, TRC, LRX_SM, fft_direction::inverse, 1>(sm);
-            m7f::mid_x(sm, kern, sp, pinfo[par]);
-            lrx_kbox::axis_pass<NX, NY, NZ, TRC, LRX_SM, fft_direction::forward, 2>(sm);
-            lrx_pruned_fwd_y<TRC>(sm, active_kz, n_active_z);
-            m7f::store_x(sm, y, t, sp, scale, pinfo[par], pinfo[par ^ 1], col0 + cstep,
-                         kout_sm, apnt_sm, n_active_pnt);
+#if LRX_M7W
+            m7f::gather_w(smw, ex.wp, ex.wt, ex.tw, pinfo[par]);
+            const lrx_c2* kptr = smw;
+#else
+            const lrx_c2* kptr = kern;
+#endif
+            for (int br = 0; br < n_br; ++br) {
+                m7f::gather(sm, gp + br * ex.g_stride, gt + br * ex.g_stride, t, pinfo[par], spin_sm, stag_sm);
+                lrx_kbox::axis_pass<NX, NY, NZ, TRC, LRX_SM, fft_direction::inverse, 2>(sm);
+                lrx_kbox::axis_pass<NX, NY, NZ, TRC, LRX_SM, fft_direction::inverse, 1>(sm);
+                m7f::mid_x(sm, kptr, sp, pinfo[par]);
+                lrx_kbox::axis_pass<NX, NY, NZ, TRC, LRX_SM, fft_direction::forward, 2>(sm);
+                lrx_pruned_fwd_y<TRC>(sm, active_kz, n_active_z);
+                m7f::store_x(sm, y + br * ex.u_stride, t, sp, scale, pinfo[par], pinfo[par ^ 1],
+                             (br + 1 == n_br) ? (col0 + cstep) : sp.ce,
+                             kout_sm, apnt_sm, n_active_pnt);
+            }
         }
     }
-    (void)st;
 #else
-    const M7Load ld{gp, gt, &t, my, pairs, 0};
+#if LRX_M7W
+    constexpr int TPP = TRC / SSO;
+    lrx_c2* smw = sm + (long long)TRC * KG::RS;
+    const M7WLoad wld{ex.wp, ex.wt, &ex.tw, xb, my, pairs, 0};
+#else
     const M7Mid mid{kern, xb, my, 0};
+#endif
     for (long long col0 = cb + (long long)blockIdx.x * TRC; col0 < ce; col0 += (long long)gridDim.x * TRC) {
-        lrx_kbox::stage_tile<NX, NY, NZ, TRC>(sm, col0, ce, ld);
-        lrx_kbox::transform3<NX, NY, NZ, TRC, LRX_SM, fft_direction::inverse>(sm);
-        lrx_kbox::mid_group_tile<NX, NY, NZ, TRC, SSO>(sm, col0, ce, mid);
-        lrx_kbox::transform3<NX, NY, NZ, TRC, LRX_SM, fft_direction::forward>(sm);
-        lrx_kbox::store_tile<NX, NY, NZ, TRC>(sm, col0, ce, st);
+#if LRX_M7W
+        lrx_kbox::stage_tile<NX, NY, NZ, TPP>(smw, col0 / SSO, ce / SSO, wld);
+        lrx_kbox::transform3<NX, NY, NZ, TPP, LRX_SM, fft_direction::inverse>(smw);
+        const M7MidWBank mid{smw, col0 / SSO};
+#endif
+        for (int br = 0; br < n_br; ++br) {
+            const M7Load ld{gp + br * ex.g_stride, gt + br * ex.g_stride, &t, my, pairs, 0};
+            const M7Store stb{y + br * ex.u_stride, &t, xb.rows, my, scale, 0};
+            lrx_kbox::stage_tile<NX, NY, NZ, TRC>(sm, col0, ce, ld);
+            lrx_kbox::transform3<NX, NY, NZ, TRC, LRX_SM, fft_direction::inverse>(sm);
+            lrx_kbox::mid_group_tile<NX, NY, NZ, TRC, SSO>(sm, col0, ce, mid);
+            lrx_kbox::transform3<NX, NY, NZ, TRC, LRX_SM, fft_direction::forward>(sm);
+            lrx_kbox::store_tile<NX, NY, NZ, TRC>(sm, col0, ce, stb);
+        }
     }
 #endif
-    lrx_kbox::zero_dead<KG::NK, lrx_c2>(ncols, lv, st);
+    for (int br = 0; br < n_br; ++br) {
+        const M7Store stb{y + br * ex.u_stride, &t, xb.rows, my, scale, 0};
+        lrx_kbox::zero_dead<KG::NK, lrx_c2>(ncols, lv, stb);
+    }
 }
 #endif
 #elif LRX_MODE == 8
@@ -2691,9 +3323,20 @@ struct LorWarpMid {                            // held by value: a store through
     }
     __device__ void finish(long long p, long long inst, int member, bool live, const lrx_c2 (&g)[NX]) const {
         if (!live) return;
+        // 3-pass palindrome: fuse forward x-FFT directly in registers before writing y!
+        lrx_c2 f[NX];
 #pragma unroll
-        for (int kx = 0; kx < NX; ++kx) y[((long long)kx * NY * NZ + p) * ncols + inst * SS + member] = g[kx];
+        for (int kx = 0; kx < NX; ++kx) f[kx] = g[kx];
+        if constexpr (NX > 1) lrx_kbox::line_fft<NX, LRX_SM, cufftdx::fft_direction::forward>(f, 1);
+#pragma unroll
+        for (int kx = 0; kx < NX; ++kx) y[((long long)kx * NY * NZ + p) * ncols + inst * SS + member] = f[kx];
     }
+};
+
+struct LorScaledStore {
+    LorStore st;
+    LorFinal fin;
+    __device__ void put(int k, long long col, lrx_c2 z) const { st.put(k, col, fin(k, col, z)); }
 };
 
 struct LorYLoad {                              // the intermediate, staged by cp.async
@@ -2726,7 +3369,7 @@ __device__ __forceinline__ void lor_split_pass(const LorArgs& a, const UnfoldTab
     (void)tw;
     const long long ncols = a.npairs * SS;
     const lrx_kbox::Plain<lrx_c2> yy{a.y, ncols};
-    const lrx_kbox::Live lv = lrx_kbox::Live::rows(a.live, a.my * SS, a.p0 * SS, phase == 3);
+    const lrx_kbox::Live lv = lrx_kbox::Live::rows(a.live, a.my * SS, a.p0 * SS, phase == 2);
 #if LRX_WA > 0
     // W_R into yw (NK, npairs*WS), as phase 0 does the Green's: a plane (z, y) inverse of the unfolded
     // W on plane tiles of LRX_TRW whole Lorentz groups (the grouped load reads a pair's tables once
@@ -2755,11 +3398,11 @@ __device__ __forceinline__ void lor_split_pass(const LorArgs& a, const UnfoldTab
                                  lor_member(v, (int)(threadIdx.x % SS))};
             lrx_kbox::pencil_group_warp_pass<NX, NY, NZ, LRX_SM, SS, NT>(
                 a.y, ncols, a.npairs, mid, lrx_kbox::Live::rows(a.live, a.my, a.p0, false));
-        } else if (phase == 2) {
-            lrx_kbox::plane_pass<NX, NY, NZ, LRX_SM, fft_direction::forward, TRC>(sm, ncols, LorYLoad{a.y, ncols}, yy, lv);
         } else {
-            lrx_kbox::pencil_pass<NX, NY, NZ, LRX_SM, false, fft_direction::forward>(
-                a.y, ncols, LorFinal{v.s_f, v.mult}, LorStore(a, t), lv);
+            // Palindrome phase 2: pruned forward (z, y) plane pass + LorScaledStore (eliminates phase 3!).
+            lrx_pruned_plane_fwd_store<TRC>(sm, ncols, LorYLoad{a.y, ncols},
+                                            LorScaledStore{LorStore(a, t), LorFinal{v.s_f, v.mult}},
+                                            t.kout, lv);
         }
     }
 }
@@ -2996,7 +3639,15 @@ struct ChiArgs {
     const int* qsel;
     int nsel;
     double sf;
+    lrx_c2* yq;                                // split-arm LRX_M11Q: (nk, npairs) forward-x scratch
 };
+
+#ifndef LRX_M11Q
+#define LRX_M11Q 0
+#endif
+#ifndef LRX_REAL_ACC
+#define LRX_REAL_ACC 0
+#endif
 
 struct ChiLoad {
     static constexpr bool kDirect = true, kFinish = false;
@@ -3060,13 +3711,23 @@ __device__ __forceinline__ lrx_c2 lrx_chi_value(const Get& g, double si) {
 
 // acc[o, k, pair] += alpha[o] * v for every output o.  acc is (n_out, nk, mx, my) and a pair is
 // x*my + y, so the element sits at (o*nk + k)*pairs + pair.
+// With LRX_REAL_ACC (complete == 1), acc and alpha are float64 (2x HBM R/W cut).
 __device__ __forceinline__ void lrx_chi_acc(const ChiArgs& a, int k, long long pr, lrx_c2 v) {
+#if LRX_REAL_ACC
+    double* __restrict__ acc_r = reinterpret_cast<double*>(a.acc);
+    const double* __restrict__ alpha_r = reinterpret_cast<const double*>(a.alpha);
+    for (int o = 0; o < a.n_out; ++o) {
+        double* e = acc_r + ((long long)o * NK + k) * a.pairs + pr;
+        *e = fma(alpha_r[o], v.x, *e);
+    }
+#else
     for (int o = 0; o < a.n_out; ++o) {
         lrx_c2* e = a.acc + ((long long)o * NK + k) * a.pairs + pr;
         lrx_c2 w = *e;
         lrx_cmac(w, a.alpha[o], v);
         *e = w;
     }
+#endif
 }
 
 #if LRX_VTX
@@ -3122,6 +3783,114 @@ struct ChiMid {
 #endif
     }
 };
+
+#if LRX_M11Q && LRX_ARM == 0
+// Shared 2-stage (y, x) IBZ output pruning helpers for universal single-arm Mode 11 q-row store
+// (serves m11f, single, and tt across ns in {1, 2, 4}).
+__device__ __forceinline__ void chi_q_setup(const int* __restrict__ qsel, int nsel,
+                                            unsigned short* __restrict__ apnt,
+                                            unsigned short* __restrict__ akz,
+                                            int& n_apnt, int& n_akz) {
+    for (int p = threadIdx.x; p < NY * NZ; p += blockDim.x) apnt[p] = 0;
+    __syncthreads();
+    for (int r = threadIdx.x; r < nsel; r += blockDim.x) {
+        const int qr = __ldg(qsel + r);
+        apnt[qr % (NY * NZ)] = 1;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int kz = 0; kz < NZ; ++kz) akz[kz] = 0;
+        int np = 0;
+        for (int p = 0; p < NY * NZ; ++p) {
+            if (apnt[p]) {
+                apnt[np++] = static_cast<unsigned short>(p);
+                akz[p % NZ] = 1;
+            }
+        }
+        n_apnt = np;
+        int nz = 0;
+        for (int kz = 0; kz < NZ; ++kz)
+            if (akz[kz]) akz[nz++] = static_cast<unsigned short>(kz);
+        n_akz = nz;
+    }
+    __syncthreads();
+}
+
+template <int TPP, int CSTRIDE>
+__device__ __forceinline__ void chi_q_pruned_fwd3(lrx_c2* __restrict__ bank,
+                                                  const unsigned short* __restrict__ apnt, int n_apnt,
+                                                  const unsigned short* __restrict__ akz, int n_akz) {
+    using G = lrx_kbox::Geo<NX, NY, NZ>;
+    // 1. Forward z-FFT on all NX * NY lines of columns jp * CSTRIDE.
+    lrx_kbox::axis_pass<NX, NY, NZ, TPP, LRX_SM, cufftdx::fft_direction::forward, 2, CSTRIDE>(bank);
+    // 2. Pruned forward y-FFT ONLY on active kz in akz[0..n_akz).
+    if constexpr (NY > 1) {
+        const int n_lines = NX * n_akz;
+        if (n_lines > 0) {
+            int j, li;
+            for (int l = threadIdx.x; l < TPP * n_lines; l += blockDim.x) {
+                lrx_kbox::line_of<TPP>(l, n_lines, j, li);
+                const int kx = li / n_akz, kz = int(akz[li - kx * n_akz]);
+                lrx_kbox::line_fft<NY, LRX_SM, cufftdx::fft_direction::forward>(
+                    bank + j * CSTRIDE + kx * NY * G::ZP + kz, G::ZP);
+            }
+        }
+        __syncthreads();
+    }
+    // 3. Pruned forward x-FFT ONLY on active (ky, kz) in apnt[0..n_apnt).
+    if constexpr (NX > 1) {
+        if (n_apnt > 0) {
+            int j, li;
+            for (int l = threadIdx.x; l < TPP * n_apnt; l += blockDim.x) {
+                lrx_kbox::line_of<TPP>(l, n_apnt, j, li);
+                const int pnt = int(apnt[li]);
+                lrx_kbox::line_fft<NX, LRX_SM, cufftdx::fft_direction::forward>(
+                    bank + j * CSTRIDE + G::plane_at(pnt), NY * G::ZP);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <int TPP>
+__device__ __forceinline__ void chi_tile_mid_q(lrx_c2* __restrict__ bank, const ChiArgs& a,
+                                               long long col0, long long ce,
+                                               const unsigned short* __restrict__ apnt, int n_apnt,
+                                               const unsigned short* __restrict__ akz, int n_akz) {
+    using G = lrx_kbox::Geo<NX, NY, NZ>;
+    for (int i = threadIdx.x; i < TPP * G::NK; i += blockDim.x) {
+        const int k = i / TPP, jp = i - k * TPP;
+        if (col0 + (long long)jp * GRP < ce) {
+            lrx_c2* c0 = bank + (jp * GRP) * G::RS + G::at(k);
+            const lrx_c2 v = lrx_chi_value([&](int q) -> lrx_c2& { return c0[q * G::RS]; }, a.si);
+            lrx_c2 w = {0.0, 0.0};
+            lrx_cmac(w, a.alpha[0], v);
+            *c0 = w;
+        }
+    }
+    __syncthreads();
+    chi_q_pruned_fwd3<TPP, GRP * G::RS>(bank, apnt, n_apnt, akz, n_akz);
+    for (int i = threadIdx.x; i < TPP * a.nsel; i += blockDim.x) {
+        const int r = i / TPP, jp = i - r * TPP;
+        const long long c = col0 + (long long)jp * GRP;
+        if (c < ce) {
+            const long long pr = a.p0 + c / GRP;
+            const lrx_c2 v = bank[jp * GRP * G::RS + G::at(__ldg(a.qsel + r))];
+            a.acc[(long long)r * a.pairs + pr] = {v.x * a.sf, v.y * a.sf};
+        }
+    }
+    __syncthreads();
+}
+#endif
+
+__device__ __forceinline__ void chi_zero_dead_q(const ChiArgs& a, long long pb, long long pe) {
+    const long long nd = a.pairs - (pe - pb);
+    for (long long d = (long long)blockIdx.x * blockDim.x + threadIdx.x; d < nd;
+         d += (long long)gridDim.x * blockDim.x) {
+        lrx_c2* e = a.acc + (d < pb ? d : d + (pe - pb));
+        for (int r = 0; r < a.nsel; ++r) e[(long long)r * a.pairs] = {0.0, 0.0};
+    }
+}
 
 #ifndef LRX_M11F
 #define LRX_M11F 0
@@ -3271,6 +4040,15 @@ __device__ __forceinline__ void mid(lrx_c2* __restrict__ bank, const ChiArgs& a,
             const int k = i / TPP;
             const lrx_c2 v = lrx_chi_value(
                 [&](int q) -> lrx_c2& { return bank[(jp * GRP + q) * KG::RS + KG::at(k)]; }, a.si);
+#if LRX_REAL_ACC
+            double* __restrict__ acc_r = reinterpret_cast<double*>(a.acc);
+            const double* __restrict__ alpha_r = reinterpret_cast<const double*>(a.alpha);
+            for (int o = 0; o < a.n_out; ++o) {
+                double* e = acc_r + ((long long)o * NK + k) * a.pairs + pr;
+                const double w = a.overwrite ? 0.0 : *e;
+                *e = fma(alpha_r[o], v.x, w);
+            }
+#else
             for (int o = 0; o < a.n_out; ++o) {
                 lrx_c2* e = a.acc + ((long long)o * NK + k) * a.pairs + pr;
                 lrx_c2 w = {0.0, 0.0};
@@ -3278,18 +4056,16 @@ __device__ __forceinline__ void mid(lrx_c2* __restrict__ bank, const ChiArgs& a,
                 lrx_cmac(w, a.alpha[o], v);
                 *e = w;
             }
+#endif
         }
     }
     __syncthreads();
 }
-#ifndef LRX_M11Q
-#define LRX_M11Q 0
-#endif
 #if LRX_M11Q
-// The Mid of the q-row store: per (k, pair) w = 0 + alpha[0] v into the pair's column 0 (the thread
-// read its k of every column first, and no other thread reads this k), then mode 3's forward
-// transform3 (z, y, x) of that column and the scaled store of the selected rows.
-__device__ __forceinline__ void mid_q(lrx_c2* __restrict__ bank, const ChiArgs& a, PInfo p) {
+// The Mid of the q-row store with 2-stage (y, x) IBZ output pruning from qsel.
+__device__ __forceinline__ void mid_q(lrx_c2* __restrict__ bank, const ChiArgs& a, PInfo p,
+                                      const unsigned short* __restrict__ apnt, int n_apnt,
+                                      const unsigned short* __restrict__ akz, int n_akz) {
     const int jp = threadIdx.x % TPP;
     if (p.xx >= 0) {
         for (int i = threadIdx.x; i < TPP * KG::NK; i += blockDim.x) {
@@ -3302,14 +4078,13 @@ __device__ __forceinline__ void mid_q(lrx_c2* __restrict__ bank, const ChiArgs& 
         }
     }
     __syncthreads();
-    // transform3's z, y, x passes on columns jp * GRP
-    lrx_kbox::transform3<NX, NY, NZ, TPP, LRX_SM, cufftdx::fft_direction::forward, GRP * KG::RS>(bank);
+    chi_q_pruned_fwd3<TPP, GRP * KG::RS>(bank, apnt, n_apnt, akz, n_akz);
     if (p.xx >= 0) {
         const long long pr = (long long)p.xx * a.my + p.yy;
         for (int i = threadIdx.x; i < TPP * a.nsel; i += blockDim.x) {
             const int r = i / TPP;
-            const lrx_c2 v = bank[jp * GRP * KG::RS + KG::at(a.qsel[r])];
-            a.y[(long long)r * a.pairs + pr] = {v.x * a.sf, v.y * a.sf};
+            const lrx_c2 v = bank[jp * GRP * KG::RS + KG::at(__ldg(a.qsel + r))];
+            a.acc[(long long)r * a.pairs + pr] = {v.x * a.sf, v.y * a.sf};
         }
     }
     __syncthreads();
@@ -3320,16 +4095,13 @@ __device__ __forceinline__ void mid_q(lrx_c2* __restrict__ bank, const ChiArgs& 
 __device__ __forceinline__ void zero_dead(const ChiArgs& a, long long pb, long long pe) {
     const long long nd = a.pairs - (pe - pb), planes = (long long)NK * a.n_out;
     for (long long d = (long long)blockIdx.x * blockDim.x + threadIdx.x; d < nd; d += (long long)gridDim.x * blockDim.x) {
+#if LRX_REAL_ACC
+        double* e = reinterpret_cast<double*>(a.acc) + (d < pb ? d : d + (pe - pb));
+        for (long long ok = 0; ok < planes; ++ok) e[ok * a.pairs] = 0.0;
+#else
         lrx_c2* e = a.acc + (d < pb ? d : d + (pe - pb));
         for (long long ok = 0; ok < planes; ++ok) e[ok * a.pairs] = {0.0, 0.0};
-    }
-}
-// The q-row store's dead pairs as zeros (rows [0, nsel)).
-__device__ __forceinline__ void zero_dead_q(const ChiArgs& a, long long pb, long long pe) {
-    const long long nd = a.pairs - (pe - pb);
-    for (long long d = (long long)blockIdx.x * blockDim.x + threadIdx.x; d < nd; d += (long long)gridDim.x * blockDim.x) {
-        lrx_c2* e = a.y + (d < pb ? d : d + (pe - pb));
-        for (int r = 0; r < a.nsel; ++r) e[(long long)r * a.pairs] = {0.0, 0.0};
+#endif
     }
 }
 }  // namespace m11f
@@ -3345,6 +4117,7 @@ __device__ __forceinline__ void zero_dead_q(const ChiArgs& a, long long pb, long
 struct ChiWarpMid {
     const ChiArgs* a;
     int ch, chv;                                  // vertex pass: this lane's channel; chv < channels
+    unsigned long long kx_mask;                   // LRX_M11Q: active kx bitmask from qsel
     template <class Get>
     __device__ lrx_c2 value(int, long long, int, const Get& get) const {
 #if LRX_VTX
@@ -3357,6 +4130,7 @@ struct ChiWarpMid {
         constexpr long long PL = (long long)NY * NZ;
         const long long pr = a->p0 + inst;
 #if LRX_VTX
+        (void)kx_mask;
         if (!live || ch >= a->vna * a->vnb) return;
         constexpr int CH = 4;                         // acc loads in flight per lane
         for (int o = 0; o < a->n_out; ++o) {
@@ -3372,7 +4146,46 @@ struct ChiWarpMid {
                     if (k0 + i < NX) { lrx_cmac(w4[i], a->alpha[o], v[k0 + i]); e[(long long)(k0 + i) * PL * a->pairs] = w4[i]; }
             }
         }
+#elif LRX_M11Q
+        (void)pr;
+        if (!live || member != 0) return;
+        lrx_c2 f[NX];
+        const lrx_c2 al = a->alpha[0];
+#pragma unroll
+        for (int kx = 0; kx < NX; ++kx) {
+            lrx_c2 w = {0.0, 0.0};
+            lrx_cmac(w, al, v[kx]);
+            f[kx] = w;
+        }
+        if constexpr (NX > 1) lrx_kbox::line_fft<NX, LRX_SM, cufftdx::fft_direction::forward>(f, 1);
+#pragma unroll
+        for (int kx = 0; kx < NX; ++kx) {
+            if ((kx_mask >> kx) & 1ull)
+                a->yq[((long long)kx * PL + p) * a->npairs + inst] = f[kx];
+        }
+#elif LRX_REAL_ACC
+        (void)kx_mask;
+        constexpr int J = (NX + GRP - 1) / GRP;
+        double mine[J];
+#pragma unroll
+        for (int kx = 0; kx < NX; ++kx)
+            if (kx % GRP == member) mine[kx / GRP] = v[kx].x;
+        if (!live) return;
+        double* __restrict__ acc_r = reinterpret_cast<double*>(a->acc);
+        const double* __restrict__ alpha_r = reinterpret_cast<const double*>(a->alpha);
+        for (int o = 0; o < a->n_out; ++o) {
+            double* e = acc_r + ((long long)o * NK + p) * a->pairs + pr;
+            double w3[J];
+#pragma unroll
+            for (int j = 0; j < J; ++j)
+                if (member + j * GRP < NX) w3[j] = e[(long long)(member + j * GRP) * PL * a->pairs];
+#pragma unroll
+            for (int j = 0; j < J; ++j)
+                if (member + j * GRP < NX)
+                    e[(long long)(member + j * GRP) * PL * a->pairs] = fma(alpha_r[o], mine[j], w3[j]);
+        }
 #else
+        (void)kx_mask;
         constexpr int J = (NX + GRP - 1) / GRP;       // kx rows per lane
         lrx_c2 mine[J];
 #pragma unroll
@@ -3414,7 +4227,7 @@ extern "C" __global__ void __launch_bounds__(LRX_THREADS, LRX_MINB) lrx_kconv(Ch
     (void)phase;
     (void)ld;
     // A persistent grid (the host launches the resident blocks): tile n + 1's tables load beside
-    // tile n's gather, then the finish, the inverse transform and the accumulating Mid.
+    // tile n's gather, then the finish, the inverse transform and the accumulating Mid (or q-store).
     const ChiMid mid{&a};
     static_assert(TRC == TT_ROWS, "the host passes the tile's pairs and columns together");
     const TileTabs s{reinterpret_cast<char*>(sm + TRC * lrx_kbox::Geo<NX, NY, NZ>::RS)};
@@ -3424,6 +4237,12 @@ extern "C" __global__ void __launch_bounds__(LRX_THREADS, LRX_MINB) lrx_kconv(Ch
     tt_fixed(t, s);
     if (col0 < ce) tt_tile(t, s, 0, a.p0 + col0 / GRP, npr_of(col0), a.my, nullptr, 0);
     lrx_async::commit();
+#if LRX_M11Q
+    __shared__ unsigned short q_apnt[NY * NZ];
+    __shared__ unsigned short q_akz[NZ];
+    __shared__ int q_napnt, q_nakz;
+    chi_q_setup(a.qsel, a.nsel, q_apnt, q_akz, q_napnt, q_nakz);
+#endif
     for (int b = 0; col0 < ce; col0 += stride, b ^= 1) {
         lrx_async::wait_all();
         __syncthreads();                               // tables b in; the previous tile's bank reads done
@@ -3437,41 +4256,69 @@ extern "C" __global__ void __launch_bounds__(LRX_THREADS, LRX_MINB) lrx_kconv(Ch
         __syncthreads();
         tt_finish(s, b, npr, sm);
         lrx_kbox::transform3<NX, NY, NZ, TRC, LRX_SM, fft_direction::inverse>(sm);
+#if LRX_M11Q
+        (void)mid;
+        chi_tile_mid_q<TP>(sm, a, col0, ce, q_apnt, q_napnt, q_akz, q_nakz);
+#else
         lrx_kbox::mid_group_tile<NX, NY, NZ, TRC, GRP, false>(sm, col0, ce, mid);   // the loop top syncs
+#endif
     }
+#if LRX_M11Q
+    chi_zero_dead_q(a, cb / GRP, ce / GRP);
+#endif
 #elif LRX_ARM == 0 && LRX_M11F && !LRX_VTX
     (void)phase;
     (void)ld;
     const m11f::Span sp{cb, ce, cb / (a.my * GRP), int((ce - cb) / (a.my * GRP)), int(a.my)};
     const long long cstep = (long long)gridDim.x * TRC;
+#if LRX_M11Q
+    __shared__ unsigned short q_apnt[NY * NZ];
+    __shared__ unsigned short q_akz[NZ];
+    __shared__ int q_napnt, q_nakz;
+    chi_q_setup(a.qsel, a.nsel, q_apnt, q_akz, q_napnt, q_nakz);
+#endif
     for (long long col0 = cb + (long long)blockIdx.x * TRC; col0 < ce; col0 += cstep) {
         const m11f::PInfo p = m11f::pair_of(sp, col0 + (long long)(threadIdx.x % m11f::TPP) * GRP);
         m11f::gather(sm, a, t, p);
         lrx_kbox::transform3<NX, NY, NZ, TRC, LRX_SM, fft_direction::inverse>(sm);
 #if LRX_M11Q
-        m11f::mid_q(sm, a, p);
+        m11f::mid_q(sm, a, p, q_apnt, q_napnt, q_akz, q_nakz);
 #else
         m11f::mid(sm, a, p);
 #endif
     }
 #if LRX_M11Q
-    m11f::zero_dead_q(a, cb / GRP, ce / GRP);
+    chi_zero_dead_q(a, cb / GRP, ce / GRP);
 #else
     if (a.overwrite) m11f::zero_dead(a, cb / GRP, ce / GRP);
 #endif
 #elif LRX_ARM == 0
     (void)phase;
     const ChiMid mid{&a};
+#if LRX_M11Q
+    constexpr int TPP = TRC / GRP;
+    __shared__ unsigned short q_apnt[NY * NZ];
+    __shared__ unsigned short q_akz[NZ];
+    __shared__ int q_napnt, q_nakz;
+    chi_q_setup(a.qsel, a.nsel, q_apnt, q_akz, q_napnt, q_nakz);
+    (void)mid;
+#endif
     for (long long col0 = cb + (long long)blockIdx.x * TRC; col0 < ce; col0 += (long long)gridDim.x * TRC) {
         lrx_kbox::stage_tile<NX, NY, NZ, TRC>(sm, col0, ce, ld);
         lrx_kbox::transform3<NX, NY, NZ, TRC, LRX_SM, fft_direction::inverse>(sm);
+#if LRX_M11Q
+        chi_tile_mid_q<TPP>(sm, a, col0, ce, q_apnt, q_napnt, q_akz, q_nakz);
+#else
         lrx_kbox::mid_group_tile<NX, NY, NZ, TRC, GRP>(sm, col0, ce, mid);
+#endif
     }
+#if LRX_M11Q
+    chi_zero_dead_q(a, cb / GRP, ce / GRP);
+#endif
 #else
     // Split arm, phase 0: the plane pass here, tile-major (a parent's star members, on other kx
-    // planes, find its sources in L2); phase 1, the group pencil, is
-    // lrx_kconv_pencil (its own entry at its own thread count: the vertex pencil needs 256 threads
-    // at nkx > 12, the plane pass runs 512).
+    // planes, find its sources in L2); phase 1, the group pencil, is lrx_kconv_pencil; with
+    // LRX_M11Q, phase 2 is lrx_kconv_qplane (pruned forward z,y plane pass + qsel store).
     (void)phase;
     lrx_kbox::plane_pass<NX, NY, NZ, LRX_SM, fft_direction::inverse, TRC, false, true>(
         sm, ncols, ld, lrx_kbox::Plain<lrx_c2>{a.y, ncols}, lv);
@@ -3482,10 +4329,101 @@ extern "C" __global__ void __launch_bounds__(LRX_THREADS2) lrx_kconv_pencil(ChiA
     (void)t; (void)phase;
     const long long ncols = a.npairs * GRP;
     const int ch = a.vch0 + (int)(threadIdx.x % GRP), nch = a.vna * a.vnb;
+    unsigned long long kx_mask = ~0ull;
+#if LRX_M11Q
+    kx_mask = 0ull;
+    constexpr int PL = NY * NZ;
+    for (int r = 0; r < a.nsel; ++r) {
+        const int kx = __ldg(a.qsel + r) / PL;
+        kx_mask |= (1ull << kx);
+    }
+#endif
     lrx_kbox::pencil_group_warp_pass<NX, NY, NZ, LRX_SM, GRP, LRX_THREADS2>(
-        a.y, ncols, a.npairs, ChiWarpMid{&a, ch, ch < nch ? ch : nch - 1},
+        a.y, ncols, a.npairs, ChiWarpMid{&a, ch, ch < nch ? ch : nch - 1, kx_mask},
         lrx_kbox::Live::rows(a.live, a.my, a.p0, false));
 }
+#if LRX_M11Q
+#ifndef LRX_TRQ
+#define LRX_TRQ 1
+#endif
+// Split-arm m11q phase 2: pruned forward (z, y) plane pass on compact a.yq (NK, npairs) + qsel store.
+// Skips every kx plane that has no qsel row, and on active kx planes runs forward y-FFT only on active kz.
+extern "C" __global__ void __launch_bounds__(LRX_THREADS3) lrx_kconv_qplane(ChiArgs a, UnfoldTab t, int phase) {
+    extern __shared__ lrx_c2 sm[];
+    (void)t;
+    using G = lrx_kbox::Geo<NX, NY, NZ>;
+    constexpr int PL = NY * NZ;
+    constexpr int TRQ = LRX_TRQ;
+    __shared__ unsigned short akz_sm[NZ];
+    __shared__ unsigned char kz_flag[NZ];
+    __shared__ int n_akz;
+    const lrx_kbox::Live lv = lrx_kbox::Live::rows(a.live, a.my, a.p0, false);
+    const long long b = lv.b(), e = lv.e(a.npairs), nct = (e - b + TRQ - 1) / TRQ;
+    for (long long w = blockIdx.x; w < (long long)NX * nct; w += gridDim.x) {
+        const int kx = int(w / nct);
+        const long long c0 = b + (w % nct) * TRQ;
+        for (int kz = threadIdx.x; kz < NZ; kz += blockDim.x) kz_flag[kz] = 0u;
+        __syncthreads();
+        for (int r = threadIdx.x; r < a.nsel; r += blockDim.x) {
+            const int qr = __ldg(a.qsel + r);
+            if (qr / PL == kx) kz_flag[(qr % PL) % NZ] = 1u;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            int nz = 0;
+            for (int kz = 0; kz < NZ; ++kz)
+                if (kz_flag[kz]) akz_sm[nz++] = static_cast<unsigned short>(kz);
+            n_akz = nz;
+        }
+        __syncthreads();
+        if (n_akz == 0) continue;
+        for (int i = threadIdx.x; i < PL * TRQ; i += blockDim.x) {
+            const int tt_c = i % TRQ, p = i / TRQ, k = kx * PL + p;
+            lrx_c2* dst = sm + tt_c * G::PR + G::plane_at(p);
+            if (c0 + tt_c < e) lrx_async::copy<16>(dst, a.yq + (long long)k * a.npairs + (c0 + tt_c));
+            else { dst->x = 0.0; dst->y = 0.0; }
+        }
+        lrx_async::commit();
+        lrx_async::wait_all();
+        __syncthreads();
+        if constexpr (NZ > 1) {
+            for (int l = threadIdx.x; l < TRQ * NY; l += blockDim.x) {
+                int j, li;
+                lrx_kbox::line_of<TRQ>(l, NY, j, li);
+                lrx_kbox::line_fft<NZ, LRX_SM, cufftdx::fft_direction::forward>(
+                    sm + j * G::PR + li * G::ZP, 1);
+            }
+            __syncthreads();
+        }
+        if constexpr (NY > 1) {
+            for (int l = threadIdx.x; l < TRQ * n_akz; l += blockDim.x) {
+                int j, li;
+                lrx_kbox::line_of<TRQ>(l, n_akz, j, li);
+                const int kz = int(akz_sm[li]);
+                lrx_kbox::line_fft<NY, LRX_SM, cufftdx::fft_direction::forward>(
+                    sm + j * G::PR + kz, G::ZP);
+            }
+            __syncthreads();
+        }
+        for (int r = 0; r < a.nsel; ++r) {
+            const int qr = __ldg(a.qsel + r);
+            if (qr / PL != kx) continue;
+            const int p = qr - kx * PL;
+            for (int tt_c = threadIdx.x; tt_c < TRQ; tt_c += blockDim.x) {
+                if (c0 + tt_c < e) {
+                    const lrx_c2 v = sm[tt_c * G::PR + G::plane_at(p)];
+                    a.acc[(long long)r * a.pairs + (a.p0 + c0 + tt_c)] = {v.x * a.sf, v.y * a.sf};
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (phase == 1) {
+        const lrx_kbox::Live lv_all = lrx_kbox::Live::rows(a.live, a.my, 0, false);
+        chi_zero_dead_q(a, lv_all.b(), lv_all.e(a.pairs));
+    }
+}
+#endif
 #endif
 #endif
 #endif
@@ -3731,6 +4669,7 @@ static std::string split_tile_refusal(int mode, int nkx, int nky, int nkz, int n
 using Key = std::tuple<CUcontext, int, int, int, int, int, int, int, int>;
 constexpr int kLiveBit = 1 << 16;                  // build(variant | kLiveBit): the kconv call's live program
 constexpr int kKfBit = 1 << 17;                    // build(7, variant | kKfBit): the call carries lkf / rkf
+constexpr int kM7WBit = 1 << 18;                   // build(7, variant | kM7WBit): fused Mode 9->7 scalar W unfold
 static std::mutex g_mu;
 static std::map<Key, Built> g_cache;
 static std::map<Key, std::string> g_fail;
@@ -3816,45 +4755,53 @@ static bool prepare_program(const DevProps& dp, int mode, int nkx, int nky, int 
     if (nsr == 0) nsr = ns;
     const int live_prog = (variant & kLiveBit) ? 1 : 0;
     const bool kf_tabs = (variant & kKfBit) != 0;      // mode 7: the k-fastest tables m7f reads
-    variant &= ~(kLiveBit | kKfBit);
+    const bool m7_w = (mode == 7) && ((variant & kM7WBit) != 0);
+    variant &= ~(kLiveBit | kKfBit | kM7WBit);
     out->variant_clean = variant;
     auto bad = [&](const char* where, const std::string& why, ffi::ErrorCode code = ffi::ErrorCode::kInternal) {
         out->err_where = where; out->err_why = why; out->err_code = code; return false;
     };
     const int cc_major = dp.cc_major, cc_minor = dp.cc_minor, smem_optin = dp.smem_optin;
     const int nk = nkx * nky * nkz, sp = nk | 1;
-    // Modes 0/1/6 keep three nk-long banks per row (complex128); small-nk grids raise RB past
+    // Modes 0/1/6 keep (2 + n_vtx) nk-long banks per row (complex128); small-nk grids raise RB past
     // kRowsMax=16 up to ceil(256/lines) so 1^3/2^3/3^3 fill all 8 warps.  Mode 1 hoists D reads
-    // (m1_stage=1: stage phased V_l/V_r once -> 2*ns^2 reads instead of 2*ns^4, 1 sincospi) or the
-    // combined phase (m1_stage=2: 1 sincospi) out of the (a,b) loop when SMEM permits.
+    // (m1_stage=1: stage phased V_l[/V_r] once -> (1 or 2)*ns^2 reads instead of 2*ns^4, 1 sincospi)
+    // or the combined phase (m1_stage=2: 1 sincospi) out of the (a,b) loop when SMEM permits.
     const bool pair = mode < 2 || mode == 6;
-    long long row_bytes = 3LL * 16 * sp;
+    const int pair_close_conj = pair ? (variant & 1) : 0;
+    const int pair_eq_win = pair ? ((variant >> 1) & 1) : 0;
+    const int pair_nvtx = pair ? (1 + ((variant >> 2) & 3)) : 1;
+    const int pair_qsel = pair ? ((variant >> 4) & 1) : 0;
+    long long row_bytes = (2LL + pair_nvtx) * 16 * sp;
     long long rb = 1;
     int m1_stage = 0;
     long long m1_extra = 0;
     if (pair) {
+        const long long qsel_stat = pair_qsel
+            ? (((2LL * nky * nkz + 15) / 16) * 16 + ((2LL * nkz + 15) / 16) * 16 + 16) : 0;
+        const long long eff_optin = std::max(0LL, static_cast<long long>(smem_optin) - qsel_stat);
         const int max_ax = std::max({nkx, nky, nkz});
         const int lines = std::max(1, nk / max_ax);
         const long long rb_cap = std::min<long long>(kThreads, std::max<long long>(kRowsMax, (kThreads + lines - 1) / lines));
         const long long pair_stat = mode == 6 ? 16 : (mode == 1 ? 8 : 0);
         const long long pair_row = row_bytes + pair_stat;
-        const long long budget = std::min<long long>(kSmemBudget, smem_optin);
+        const long long budget = std::min<long long>(kSmemBudget, eff_optin);
         rb = std::min<long long>(rb_cap, budget / pair_row);
-        if (rb < 1) rb = std::min<long long>(rb_cap, smem_optin / pair_row);
+        if (rb < 1) rb = std::min<long long>(rb_cap, eff_optin / pair_row);
         if (mode == 1 && ns > 1 && rb >= 1) {
-            const long long v_extra = 2LL * ns * ns * nk * 16;
+            const long long v_extra = (pair_eq_win ? 1LL : 2LL) * ns * ns * nk * 16;
             const long long v_row = pair_row + v_extra;
-            const long long two_blk_budget = std::min<long long>(smem_optin, dp.smem_sm / 2 - dp.smem_rsv);
-            long long rb_v = std::min<long long>(rb_cap, two_blk_budget / v_row);
-            if (rb_v < std::min<long long>(4, rb)) rb_v = std::min<long long>(rb_cap, smem_optin / v_row);
+            const long long two_blk_budget = std::min<long long>(eff_optin, dp.smem_sm / 2 - dp.smem_rsv - qsel_stat);
+            long long rb_v = std::min<long long>(rb_cap, std::max(0LL, two_blk_budget) / v_row);
+            if (rb_v < std::min<long long>(4, rb)) rb_v = std::min<long long>(rb_cap, eff_optin / v_row);
             if (rb_v >= std::min<long long>(4, rb)) {
                 m1_stage = 1; m1_extra = v_extra; rb = rb_v;
-                if (2 * (rb * (row_bytes + m1_extra) + pair_stat * rb + dp.smem_rsv) <= dp.smem_sm)
+                if (2 * (rb * (row_bytes + m1_extra) + pair_stat * rb + qsel_stat + dp.smem_rsv) <= dp.smem_sm)
                     out->m1_carve = 100;
             } else {
                 const long long p_extra = static_cast<long long>(nk) * 16;
                 const long long p_row = pair_row + p_extra;
-                const long long rb_p = std::min<long long>(rb_cap, smem_optin / p_row);
+                const long long rb_p = std::min<long long>(rb_cap, eff_optin / p_row);
                 if (rb_p >= std::min<long long>(rb, 2)) { m1_stage = 2; m1_extra = p_extra; rb = rb_p; }
             }
         }
@@ -3865,12 +4812,18 @@ static bool prepare_program(const DevProps& dp, int mode, int nkx, int nky, int 
         ? lrx_kbox::kbox_plan(nkx, nky, nkz, ns * ns + lor_ws, 1, 16, smem_optin, 2, 1) : lrx_kbox::Plan{};
     const bool lor_split = mode == 8 && lor_plan.arm == 1;
     const int chi_grp = 2 * ns * ns;
+    const bool chi_q = (mode == 11) && (((variant >> 2) & 1) != 0);
+    const bool chi_real = (mode == 11) && (((variant >> 3) & 1) != 0);
     lrx_kbox::Plan kplan{};
     int chi_trc = 0, chi_ty = 0, chi_threads = 0, chi_threads2 = 0, chi_tt = 0, chi_minb = 1, chi_carve = 100;
-    int chi_m11f = 0;
-    long long chi_smem = 0, chi_smem2 = 0;
+    int chi_m11f = 0, chi_trq = 0, chi_threads3 = 0;
+    long long chi_smem = 0, chi_smem2 = 0, chi_smem3 = 0;
     if (mode == 11) {
-        kplan = lrx_kbox::kbox_plan(nkx, nky, nkz, ns * ns, 2, 16, smem_optin, 1, 1);
+        const long long chi_q_stat = chi_q
+            ? (((2LL * nky * nkz + 15) / 16) * 16 + ((2LL * nkz + 15) / 16) * 16 + 16) : 0;
+        kplan = lrx_kbox::kbox_plan(nkx, nky, nkz, ns * ns, 2, 16,
+                                    static_cast<int>(std::max(0LL, static_cast<long long>(smem_optin) - chi_q_stat)),
+                                    1, 1);
         const lrx_kbox::Geometry g{nkx, nky, nkz};
         rb = 1;
         chi_ty = std::max(1, kThreads / chi_grp);
@@ -3878,10 +4831,10 @@ static bool prepare_program(const DevProps& dp, int mode, int nkx, int nky, int 
             chi_trc = kplan.tr * chi_grp;
             chi_threads = kplan.threads;
             chi_smem = kplan.smem;
-            if (cc_major >= 8 && kplan.threads == kThreads && tile_tables_pay(ns) && !(variant & 6)) {
+            if (cc_major >= 8 && kplan.threads == kThreads && tile_tables_pay(ns) && !(variant & 2)) {
                 const TilePlan tt = tile_table_plan(dp, kplan.tr, static_cast<long long>(chi_grp) * g.rs() * 16,
                                                     nk, ns, 0, true);
-                if (tt.tp > 0) {
+                if (tt.tp > 0 && tt.smem + chi_q_stat <= smem_optin) {
                     chi_tt = tt.tp; chi_minb = tt.blocks; chi_trc = tt.tp * chi_grp; chi_smem = tt.smem;
                 }
             }
@@ -3891,7 +4844,7 @@ static bool prepare_program(const DevProps& dp, int mode, int nkx, int nky, int 
                     const long long gitems = static_cast<long long>(chi_trc / chi_grp) * nk;
                     chi_threads = gitems > kThreads ? 2 * kThreads : kThreads;
                 }
-                chi_minb = static_cast<int>(std::max<long long>(1, std::min<long long>(2, dp.smem_sm / (chi_smem + dp.smem_rsv))));
+                chi_minb = static_cast<int>(std::max<long long>(1, std::min<long long>(2, dp.smem_sm / (chi_smem + chi_q_stat + dp.smem_rsv))));
             }
         } else {
             const bool wide = nkx <= ((variant & 2) ? 12 : 20);
@@ -3905,6 +4858,11 @@ static bool prepare_program(const DevProps& dp, int mode, int nkx, int nky, int 
             chi_minb = two ? 2 : 1;
             chi_carve = static_cast<int>(std::min<long long>(
                 100, (100LL * chi_minb * (chi_smem + dp.smem_rsv) + dp.smem_sm - 1) / dp.smem_sm));
+            if (chi_q) {
+                chi_trq = split_plane_tile(nky, nkz, g.pr(), 1, std::max(0LL, static_cast<long long>(smem_optin) - 256), true);
+                chi_smem3 = static_cast<long long>(chi_trq) * g.pr() * 16;
+                chi_threads3 = kThreads;
+            }
         }
     }
     const bool kbox_rows = (mode >= 2 && mode <= 5) || mode == 9;
@@ -3941,7 +4899,7 @@ static bool prepare_program(const DevProps& dp, int mode, int nkx, int nky, int 
         } else {
             const int ss = ns * ns;
             kb_arm = 1;
-            kb_tr = split_plane_tile(nky, nkz, g.pr(), ss, smem_optin, true);
+            kb_tr = split_plane_tile(nky, nkz, g.pr(), ss, std::max(0LL, static_cast<long long>(smem_optin) - 256), true);
             kb_threads = 2 * kThreads; kb_threads2 = kb_threads; kb_ty = kb_threads2 / ss;
             kb_smem = static_cast<long long>(kb_tr) * g.pr() * 16; kb_smem2 = 0;
             if (lor_ws > 0) {
@@ -3969,11 +4927,15 @@ static bool prepare_program(const DevProps& dp, int mode, int nkx, int nky, int 
     if (mode == 7) {
         const lrx_kbox::Geometry g{nkx, nky, nkz};
         const int sso = blk * blk;
-        const lrx_kbox::Plan kp = lrx_kbox::kbox_plan(nkx, nky, nkz, sso, 1, 16, smem_optin, 2, 1);
-        m7_arm = kp.arm != 0 || kp.tr * sso < 2 ? 1 : 0;
+        const int grp_cols = m7_w ? (sso + 1) : sso;
+        const lrx_kbox::Plan kp = lrx_kbox::kbox_plan(nkx, nky, nkz, grp_cols, 1, 16, smem_optin, 2, 1);
+        m7_arm = kp.arm != 0 || kp.tr < 1 || (!m7_w && kp.tr * sso < 2) ? 1 : 0;
         if (m7_arm != 0) {
-            m7_tr = split_plane_tile(nky, nkz, g.pr(), sso, smem_optin, true);
-            const std::string why = split_tile_refusal(7, nkx, nky, nkz, ns, g.pr(), m7_tr, smem_optin);
+            const long long plane_budget = (g.rs() * 16 <= smem_optin)
+                ? static_cast<long long>(smem_optin)
+                : std::max(0LL, static_cast<long long>(smem_optin) - 256);
+            m7_tr = split_plane_tile(nky, nkz, g.pr(), sso, plane_budget, true);
+            const std::string why = split_tile_refusal(7, nkx, nky, nkz, ns, g.pr(), m7_tr, plane_budget);
             if (!why.empty()) return bad("residency", why, ffi::ErrorCode::kInvalidArgument);
             m7_threads = ns <= 2 ? 2 * kThreads : kThreads;
             m7_mid = kThreads; m7_pass = 2 * kThreads;
@@ -3995,9 +4957,10 @@ static bool prepare_program(const DevProps& dp, int mode, int nkx, int nky, int 
         } else {
             m7_tr = kp.tr * sso;
             m7_threads = tile_tables_pay(ns) ? kThreads : kp.threads;
-            m7_smem = kp.smem;
+            m7_smem = static_cast<long long>(kp.tr) * grp_cols * g.rs() * 16;
             if (blk == ns && nsr == ns && cc_major >= 8 && tile_tables_pay(ns)) {
-                const TilePlan tt = tile_table_plan(dp, kp.tr, static_cast<long long>(sso) * g.rs() * 16, nk, ns, 1, false);
+                const TilePlan tt = tile_table_plan(dp, kp.tr, static_cast<long long>(grp_cols) * g.rs() * 16,
+                                                    nk, ns, m7_w ? 0 : 1, false);
                 if (tt.tp > 0) {
                     m7_tp = tt.tp; m7_blocks = tt.blocks; m7_smem = tt.smem; m7_tr = tt.tp * sso;
                     const long long tt_prune_stat = ((2LL * nky * nkz + 15) / 16) * 16 + ((2LL * nkz + 15) / 16) * 16 + 16;
@@ -4108,10 +5071,17 @@ static bool prepare_program(const DevProps& dp, int mode, int nkx, int nky, int 
         "-DLRX_F32=" + std::string(f32 ? "1" : "0"),
         "-DLRX_SM=" + std::to_string(cc_major * 100 + cc_minor * 10)};
     if (mode == 1) defs.push_back("-DLRX_M1_STAGE=" + std::to_string(m1_stage));
+    if (pair) {
+        if (pair_nvtx > 1) defs.push_back("-DLRX_VTX=" + std::to_string(pair_nvtx));
+        if (pair_close_conj) defs.push_back("-DLRX_CLOSE_CONJ=1");
+        if (pair_eq_win) defs.push_back("-DLRX_EQ_WIN=1");
+        if (pair_qsel) defs.push_back("-DLRX_QSEL=1");
+    }
     if (mode == 7 || mode == 8 || mode == 9 || mode == 11) defs.push_back("-DLRX_LIVE=" + std::to_string(live_prog));
     const int plane_threads = mode == 10 && plane_minb == 1 ? 512 : kThreads;
     if (mode == 7 && blk != ns) defs.push_back("-DLRX_NA=" + std::to_string(blk));
     if (mode == 7) {
+        if (m7_w) defs.push_back("-DLRX_M7W=1");
         defs.push_back("-DLRX_ARM=" + std::to_string(m7_arm));
         defs.push_back("-DLRX_TT=" + std::string(m7_tp ? "1" : "0"));
         defs.push_back("-DLRX_TP=" + std::to_string(m7_tp));
@@ -4163,7 +5133,12 @@ static bool prepare_program(const DevProps& dp, int mode, int nkx, int nky, int 
         defs.push_back("-DLRX_TP=" + std::to_string(chi_tt));
         defs.push_back("-DLRX_MINB=" + std::to_string(chi_minb));
         defs.push_back("-DLRX_M11F=" + std::to_string(chi_m11f));
-        if (chi_m11f) defs.push_back("-DLRX_M11Q=" + std::to_string((variant >> 2) & 1));
+        if (chi_m11f || chi_q) defs.push_back("-DLRX_M11Q=" + std::to_string(chi_q ? 1 : 0));
+        if (chi_real) defs.push_back("-DLRX_REAL_ACC=1");
+        if (kplan.arm == 1 && chi_q) {
+            defs.push_back("-DLRX_TRQ=" + std::to_string(chi_trq));
+            defs.push_back("-DLRX_THREADS3=" + std::to_string(chi_threads3));
+        }
     }
     if (mode == 10) {
         defs.push_back("-DLRX_PB=" + std::to_string(rb));
@@ -4185,7 +5160,10 @@ static bool prepare_program(const DevProps& dp, int mode, int nkx, int nky, int 
     if (mode == 7 && m7_arm == 1) prog.entries = {"lrx_kconv_mid", "lrx_kconv_pass"};
     if (mode == 7 && m7_arm == 2) prog.entries = {"lrx_kconv_col"};
     if (mode == 8 && kb_arm == 1) prog.entries = {"lrx_kconv_heavy"};
-    if (mode == 11 && kplan.arm == 1) prog.entries = {"lrx_kconv_pencil"};
+    if (mode == 11 && kplan.arm == 1) {
+        prog.entries = {"lrx_kconv_pencil"};
+        if (chi_q) prog.entries.push_back("lrx_kconv_qplane");
+    }
     out->key_hex = rtc::hex16(rtc::key(prog, &out->missing));
     out->dir = out->missing.empty() ? std::string(cubin_dir) : std::string();
     if (!out->dir.empty()) {
@@ -4212,8 +5190,12 @@ static bool prepare_program(const DevProps& dp, int mode, int nkx, int nky, int 
         b.arm = kplan.arm; b.tr = chi_trc; b.rb = chi_trc; b.ty = chi_ty; b.threads = chi_threads;
         b.smem = static_cast<int>(chi_smem); b.threads2 = chi_grp * chi_ty;
         b.smem2 = static_cast<int>(chi_smem2); b.sms = dp.sms; b.m11f = chi_m11f;
+        b.trw = chi_trq; b.threads3 = chi_threads3; b.smem3 = static_cast<int>(chi_smem3);
         if (chi_tt) b.grid_cap = static_cast<long long>(dp.sms) * chi_minb;
-        b.arm_name = kplan.arm ? "split" : chi_tt ? "tt" : !chi_m11f ? "single" : (variant & 4) ? "m11q" : "m11f";
+        b.arm_name = kplan.arm ? (chi_q ? "split_q" : "split")
+                   : chi_tt ? (chi_q ? "tt_q" : "tt")
+                   : !chi_m11f ? (chi_q ? "single_q" : "single")
+                   : chi_q ? "m11q" : "m11f";
         out->chi_minb = chi_minb; out->chi_carve = chi_carve;
     }
     if (mode == 7) {
@@ -4321,16 +5303,15 @@ static void enqueue_siblings(const DevProps& dp, int trigger_mode, bool include_
     struct Spec { int mode, ns, nsr, variant; };
     std::vector<Spec> specs;
     if (trigger_mode != 6) specs.push_back({6, ns, ns, 0});
-    // Mode 11: m11q (variant=4) when ns==2 single arm (chi_q_store_ok), else variant=0;
+    // Mode 11: universal m11q (variant=4) across all ns in {1,2,4} and both single/split arms;
     // GWJAX bank.dispatch.direct always passes a padded window `live` operand (kLiveBit).
-    const int v11 = ((ns == 2 && lrx_kbox::kbox_plan(nkx, nky, nkz, ns * ns, 2, 16, dp.smem_optin, 1, 1).arm == 0) ? 4 : 0) | kLiveBit;
+    const int v11 = 4 | kLiveBit;
     specs.push_back({11, ns, ns, v11});
-    specs.push_back({9, 1, 1, 0});
-    // Mode 7: m7f (kKfBit) when ns<=2 and single-arm fits (mirrors ffi.fft.klead_unfold_scratch_bytes == 0).
+    // Mode 7 fused with Mode 9 scalar W unfold (kM7WBit; m7f kKfBit when ns<=2 and single-arm fits).
     const long long rs7 = (static_cast<long long>(nkx) * nky * (nkz | 1) | 1) * 16;
-    const int grp7 = ns * ns;
-    const bool m7_single = grp7 * rs7 <= dp.smem_optin && (grp7 > 1 || 4 * grp7 * rs7 <= dp.smem_optin);
-    specs.push_back({7, ns, ns, (ns <= 2 && m7_single) ? kKfBit : 0});
+    const int grp7 = ns * ns + 1;
+    const bool m7_single = grp7 * rs7 <= dp.smem_optin;
+    specs.push_back({7, ns, ns, kM7WBit | ((ns <= 2 && m7_single) ? kKfBit : 0)});
     if (specs.empty()) return;
     const size_t rot = static_cast<size_t>(getpid()) % specs.size();
     for (size_t i = 0; i < specs.size(); ++i) {
@@ -4432,6 +5413,8 @@ static ffi::Error build(int mode, int nkx, int nky, int nkz, int ns, bool f32,
                 cr = api.FuncSetAttribute(f, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100);
         if (cr == CUDA_SUCCESS && mode == 8 && b.arm == 1 && b.fn2 && b.smem3 > 49152)
             cr = api.FuncSetAttribute(b.fn2, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100);
+        if (cr == CUDA_SUCCESS && mode == 11 && b.arm == 1 && b.fn3 && b.smem3 > 49152)
+            cr = api.FuncSetAttribute(b.fn3, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100);
         if (cr != CUDA_SUCCESS) return sticky("cuFuncSetAttribute(carveout)", err_string(cr));
     }
     if (mklpin::announce_here() || log_enabled()) {
@@ -4492,40 +5475,62 @@ static ffi::Error Launch(cudaStream_t stream, int mode, ffi::AnyBuffer A, ffi::A
                          double scale, ffi::Span<const int64_t> perm_l, ffi::Span<const int64_t> phase_l,
                          ffi::Span<const int64_t> perm_r, ffi::Span<const int64_t> phase_r,
                          std::string_view mathdx_root, std::string_view cubin_dir,
-                         const ParentTables* parent, PlaneTab* plane = nullptr) {
+                         const ParentTables* parent, PlaneTab* plane = nullptr,
+                         const ffi::AnyBuffer* q_sel = nullptr, bool close_conj = false,
+                         bool equal_windows = false) {
     if (A.element_type() != ffi::DataType::C128 || B.element_type() != ffi::DataType::C128 ||
         U->element_type() != ffi::DataType::C128)
         return fail("contract", "complex128 only", ffi::ErrorCode::kInvalidArgument);
+    if (q_sel && (q_sel->element_type() != ffi::DataType::S32 || q_sel->dimensions().size() != 1))
+        return fail("contract", "q_sel must be rank-1 int32", ffi::ErrorCode::kInvalidArgument);
+    const bool use_qsel = (q_sel != nullptr && q_sel->element_count() > 0);
     auto ad = A.dimensions(), bd = B.dimensions(), ud = U->dimensions();
-    int64_t ns = 0, rows = 0;
+    int64_t ns = 0, rows = 0, n_vtx = 1;
     const int64_t nk = nkx * nky * nkz;
+    const int64_t n_q_out = use_qsel ? static_cast<int64_t>(q_sel->element_count()) : nk;
     bool shape_ok = nkx >= 1 && nky >= 1 && nkz >= 1;
-    if (plane) {                                      // D (nk,g,ns,2c,ns,p), F (nk,g,p), U (nk,c,g*p)
-        shape_ok = shape_ok && ad.size() == 6 && bd.size() == 3 && ud.size() == 3 &&
-                   ad[0] == nk && ad[3] % 2 == 0 && ad[4] == ad[2] && bd[0] == nk &&
-                   bd[1] == ad[1] && bd[2] == ad[5] && ud[0] == nk && ud[1] == ad[3] / 2 &&
-                   ud[2] == ad[1] * ad[5];
+    if (plane) {                                      // D (nk,g,ns,c or 2c,ns,p), F (nk,g,p), U ([nv,]nq,c,g*p)
+        shape_ok = shape_ok && ad.size() == 6 && bd.size() == 3 &&
+                   (ud.size() == 3 || ud.size() == 4) &&
+                   ad[0] == nk && ad[4] == ad[2] && bd[0] == nk &&
+                   bd[1] == ad[1] && bd[2] == ad[5];
         if (shape_ok) {
             ns = ad[2];
-            plane->g = ad[1]; plane->c = ad[3] / 2; plane->p = ad[5];
-            plane->phase = static_cast<const double*>(B.untyped_data());
-            rows = plane->c * plane->g * plane->p;
+            const size_t uo = ud.size() == 4 ? 1 : 0;
+            n_vtx = ud.size() == 4 ? ud[0] : 1;
+            const int64_t uc = ud[uo + 1];
+            const bool eq_by_shape = (ad[3] == uc);
+            const bool pair_by_shape = (ad[3] == 2 * uc);
+            shape_ok = (eq_by_shape || pair_by_shape) && ud[uo] == n_q_out && ud[uo + 2] == ad[1] * ad[5];
+            if (shape_ok) {
+                equal_windows = eq_by_shape;
+                plane->g = ad[1]; plane->c = uc; plane->p = ad[5];
+                plane->phase = static_cast<const double*>(B.untyped_data());
+                rows = plane->c * plane->g * plane->p;
+            }
         }
     } else {
         const size_t rank = parent ? 5 : 7;
-        if (ad.size() != rank || bd.size() != rank || ud.size() != (parent ? 3 : 5))
+        const size_t base_urank = parent ? 3 : 5;
+        if (ad.size() != rank || bd.size() != rank ||
+            !(ud.size() == base_urank || (parent && ud.size() == base_urank + 1)))
             return fail("contract", "operand ranks", ffi::ErrorCode::kInvalidArgument);
         for (size_t i = 0; i < rank; ++i)
             if (ad[i] != bd[i]) return fail("contract", "A/B shapes differ", ffi::ErrorCode::kInvalidArgument);
         ns = ad[parent ? 1 : 3];
         const int64_t d0 = ad[parent ? 2 : 4], d1 = ad[parent ? 4 : 5];
         rows = d0 * d1;
-        shape_ok = shape_ok && (parent
-            ? (ad[3] == ns && ud[0] == nk && ud[1] == d0 && ud[2] == d1)
-            : (ad[0] == nkx && ad[1] == nky && ad[2] == nkz && ad[6] == ns &&
-               ud[0] == nkx && ud[1] == nky && ud[2] == nkz && ud[3] == d0 && ud[4] == d1));
+        if (parent) {
+            const size_t uo = ud.size() == 4 ? 1 : 0;
+            n_vtx = ud.size() == 4 ? ud[0] : 1;
+            shape_ok = shape_ok && ad[3] == ns && ud[uo] == n_q_out && ud[uo + 1] == d0 && ud[uo + 2] == d1;
+        } else {
+            shape_ok = shape_ok && !use_qsel && !close_conj && !equal_windows &&
+                       ad[0] == nkx && ad[1] == nky && ad[2] == nkz && ad[6] == ns &&
+                       ud[0] == nkx && ud[1] == nky && ud[2] == nkz && ud[3] == d0 && ud[4] == d1;
+        }
     }
-    if (!shape_ok || ns < 1 || ns > 4)
+    if (!shape_ok || ns < 1 || ns > 4 || n_vtx < 1 || n_vtx > 4)
         return fail("contract", "shape/attribute mismatch", ffi::ErrorCode::kInvalidArgument);
     if (nkx > kAxisMax || nky > kAxisMax || nkz > kAxisMax) {
         std::ostringstream os;
@@ -4534,13 +5539,15 @@ static ffi::Error Launch(cudaStream_t stream, int mode, ffi::AnyBuffer A, ffi::A
         return fail("axis cap", os.str(), ffi::ErrorCode::kInvalidArgument);
     }
     unsigned long long pl = 0, hl = 0, pr = 0, hr = 0; std::string why;
-    if (!pack_attrs(perm_l, phase_l, ns, "left", &pl, &hl, &why) ||
-        !pack_attrs(perm_r, phase_r, ns, "right", &pr, &hr, &why))
+    if (!pack_vertices(perm_l, phase_l, n_vtx, ns, "left", &pl, &hl, &why) ||
+        !pack_vertices(perm_r, phase_r, n_vtx, ns, "right", &pr, &hr, &why))
         return fail("vertex attributes", why, ffi::ErrorCode::kInvalidArgument);
     if (rows == 0) return ffi::Error::Success();
+    const int variant = (close_conj ? 1 : 0) | (equal_windows ? 2 : 0) |
+                        (static_cast<int>(n_vtx - 1) << 2) | (use_qsel ? 16 : 0);
     const Built* k = nullptr;
     ffi::Error e = build(mode, static_cast<int>(nkx), static_cast<int>(nky), static_cast<int>(nkz),
-                         static_cast<int>(ns), false, mathdx_root, cubin_dir, &k);
+                         static_cast<int>(ns), false, mathdx_root, cubin_dir, &k, 0, variant);
     if (!e.success()) return e;
     const auto* ap = static_cast<const double*>(A.untyped_data());
     const auto* bp = static_cast<const double*>(B.untyped_data());
@@ -4550,6 +5557,10 @@ static ffi::Error Launch(cudaStream_t stream, int mode, ffi::AnyBuffer A, ffi::A
     ParentTables tab = parent ? *parent : none;
     PlaneTab flat{};
     PlaneTab pt = plane ? *plane : flat;
+    pt.qsel = use_qsel ? static_cast<const int*>(q_sel->untyped_data()) : nullptr;
+    pt.n_q = static_cast<int>(n_q_out);
+    pt.flags = (close_conj ? 1 : 0) | (equal_windows ? 2 : 0);
+    pt.n_vtx = static_cast<int>(n_vtx);
     void* args[] = {(void*)&ap, (void*)&bp, (void*)&up, &rr, &sc, &pl, &hl, &pr, &hr, &tab, &pt};
     const long long blocks = (rows + k->rb - 1) / k->rb;
     if (blocks > 2147483647LL) return fail("launch", "grid.x overflow", ffi::ErrorCode::kInvalidArgument);
@@ -4572,9 +5583,9 @@ static ffi::Error PairDispatch(cudaStream_t stream, ffi::AnyBuffer A, ffi::AnyBu
 static ffi::Error ParentDispatch(
     cudaStream_t stream, ffi::AnyBuffer A, ffi::AnyBuffer B, ffi::AnyBuffer irr, ffi::AnyBuffer sym,
     ffi::AnyBuffer left, ffi::AnyBuffer right, ffi::AnyBuffer L, ffi::AnyBuffer R, ffi::AnyBuffer q,
-    ffi::AnyBuffer trs, ffi::AnyBuffer coef_l, ffi::AnyBuffer coef_r, ffi::Result<ffi::AnyBuffer> U,
-    int64_t nkx, int64_t nky, int64_t nkz, double scale, int64_t centroid_major,
-    ffi::Span<const int64_t> perm_l, ffi::Span<const int64_t> phase_l,
+    ffi::AnyBuffer trs, ffi::AnyBuffer coef_l, ffi::AnyBuffer coef_r, ffi::RemainingArgs rest,
+    ffi::Result<ffi::AnyBuffer> U, int64_t nkx, int64_t nky, int64_t nkz, double scale,
+    int64_t centroid_major, ffi::Span<const int64_t> perm_l, ffi::Span<const int64_t> phase_l,
     ffi::Span<const int64_t> perm_r, ffi::Span<const int64_t> phase_r, std::string_view mathdx_root,
     std::string_view cubin_dir) {
     const auto ad = A.dimensions();
@@ -4582,7 +5593,11 @@ static ffi::Error ParentDispatch(
     const int64_t nk = nkx * nky * nkz, ns = ad[1], mu = ad[2], nu = ad[4];
     auto ld = left.dimensions();
     const int64_t ops = ld.size() == 2 ? ld[0] : 0;
-    if ((centroid_major != 0 && centroid_major != 1) || mu < 1 || nu < 1 || ops < 1 ||
+    const int64_t cm = centroid_major & 1;
+    const bool close_conj = (centroid_major & 2) != 0;
+    const bool equal_windows = (centroid_major & 4) != 0;
+    if ((centroid_major < 0 || centroid_major > 7) || mu < 1 || nu < 1 || ops < 1 ||
+        rest.size() > 1 ||
         !has_shape(irr, ffi::DataType::S32, {nk}) || !has_shape(sym, ffi::DataType::S32, {nk}) ||
         !has_shape(trs, ffi::DataType::S32, {nk}) || !has_shape(left, ffi::DataType::S32, {ops, mu}) ||
         !has_shape(right, ffi::DataType::S32, {ops, nu}) || !has_shape(L, ffi::DataType::F64, {ops, mu, 3}) ||
@@ -4590,28 +5605,51 @@ static ffi::Error ParentDispatch(
         !has_shape(coef_l, ffi::DataType::C128, {nk, ns * ns, ns * ns}) ||
         !has_shape(coef_r, ffi::DataType::C128, {nk, ns * ns, ns * ns}))
         return fail("parent tables", "typed table shape/dtype mismatch", ffi::ErrorCode::kInvalidArgument);
+    std::optional<ffi::AnyBuffer> q_sel_buf;
+    if (rest.size() == 1) {
+        auto qb = rest.get<ffi::AnyBuffer>(0);
+        if (!qb.has_value()) return qb.error();
+        q_sel_buf = *qb;
+    }
     ParentTables t{static_cast<const int*>(irr.untyped_data()), static_cast<const int*>(sym.untyped_data()),
                    static_cast<const int*>(left.untyped_data()), static_cast<const int*>(right.untyped_data()),
                    static_cast<const int*>(trs.untyped_data()), static_cast<const double*>(L.untyped_data()),
                    static_cast<const double*>(R.untyped_data()), static_cast<const double*>(q.untyped_data()),
                    static_cast<const double*>(coef_l.untyped_data()),
                    static_cast<const double*>(coef_r.untyped_data()),
-                   static_cast<int>(mu), static_cast<int>(nu), static_cast<int>(centroid_major)};
+                   static_cast<int>(mu), static_cast<int>(nu), static_cast<int>(cm)};
     return Launch(stream, 1, A, B, U, nkx, nky, nkz, scale, perm_l, phase_l, perm_r, phase_r,
-                  mathdx_root, cubin_dir, &t);
+                  mathdx_root, cubin_dir, &t, nullptr, q_sel_buf ? &*q_sel_buf : nullptr,
+                  close_conj, equal_windows);
 }
 
-// Mode 6: D (nk, g, ns, 2c, ns, p) as the route-G D-plane transform left it,
-// F (nk, g, p) its Bloch phase; U (nk, c, g*p).
+// Mode 6: D (nk, g, ns, c or 2c, ns, p) as the route-G D-plane transform left it,
+// F (nk, g, p) its Bloch phase; optional [q_sel[, close_conj_sentinel]]; U ([nv,] n_q, c, g*p).
 static ffi::Error PlaneDispatch(cudaStream_t stream, ffi::AnyBuffer D, ffi::AnyBuffer F,
-                                ffi::Result<ffi::AnyBuffer> U, int64_t nkx, int64_t nky, int64_t nkz,
-                                double scale, ffi::Span<const int64_t> perm_l,
-                                ffi::Span<const int64_t> phase_l, ffi::Span<const int64_t> perm_r,
-                                ffi::Span<const int64_t> phase_r, std::string_view mathdx_root,
-                                std::string_view cubin_dir) {
+                                ffi::RemainingArgs rest, ffi::Result<ffi::AnyBuffer> U,
+                                int64_t nkx, int64_t nky, int64_t nkz, double scale,
+                                ffi::Span<const int64_t> perm_l, ffi::Span<const int64_t> phase_l,
+                                ffi::Span<const int64_t> perm_r, ffi::Span<const int64_t> phase_r,
+                                std::string_view mathdx_root, std::string_view cubin_dir) {
+    if (rest.size() > 2)
+        return fail("plane contract", "expected at most 2 optional buffers (q_sel, close_conj)",
+                    ffi::ErrorCode::kInvalidArgument);
+    std::optional<ffi::AnyBuffer> q_sel_buf;
+    bool close_conj = false;
+    if (rest.size() >= 1) {
+        auto qb = rest.get<ffi::AnyBuffer>(0);
+        if (!qb.has_value()) return qb.error();
+        q_sel_buf = *qb;
+    }
+    if (rest.size() == 2) {
+        auto cb = rest.get<ffi::AnyBuffer>(1);
+        if (!cb.has_value()) return cb.error();
+        close_conj = (cb->element_count() > 0);
+    }
     PlaneTab plane{};
     return Launch(stream, 6, D, F, U, nkx, nky, nkz, scale, perm_l, phase_l, perm_r, phase_r,
-                  mathdx_root, cubin_dir, nullptr, &plane);
+                  mathdx_root, cubin_dir, nullptr, &plane,
+                  q_sel_buf ? &*q_sel_buf : nullptr, close_conj, false);
 }
 
 // Modes 2-5 (the k-box stage).  `mode` fixes the layout; shapes are checked
@@ -4689,7 +5727,7 @@ static ffi::Error LaunchRows(cudaStream_t stream, int mode, ffi::AnyBuffer X, co
     const long long cap = static_cast<long long>(k->sms) * 8;
     const long long plane = nkx * ((g.rows + k->tr - 1) / k->tr);
     const long long pencil = (nky * nkz * g.rows + kThreads - 1) / kThreads;
-    const int phases = mode == 2 ? 4 : 2;          // conv: z,y | x.V | z,y | x.s ; fft: z,y | x.s
+    const int phases = mode == 2 ? 3 : 2;          // conv: z,y inv | x inv.V.fwd | z,y fwd.s ; fft: z,y | x.s
     for (int ph = 0; ph < phases; ++ph) {
         const bool is_plane = ph % 2 == 0;
         if (auto e = launch(ph, std::min(is_plane ? plane : pencil, cap), kThreads, is_plane ? k->smem : 0);
@@ -4699,15 +5737,24 @@ static ffi::Error LaunchRows(cudaStream_t stream, int mode, ffi::AnyBuffer X, co
     return ffi::Error::Success();
 }
 
+// Mode 7 optional fused scalar W parent tables (mode 9 -> mode 7 fusion).
+struct M7WParent {
+    ffi::AnyBuffer Wp, Wt, row, trs, lsrc, rsrc, mph, nph, spin_l, spin_r;
+    int64_t conj_trs;
+};
+
 // Mode 7: the Sigma k-leading convolution read from the raw-parent Green tiles
-// through the typed-unfold tables; U (n_out, ns, mx, ns, my) spin-major, full-k
+// through the typed-unfold tables; U ([B,] n_out, ns, mx, ns, my) spin-major, full-k
 // row k stored at kout[k] (-1 = not stored).  kout == nullptr is the previous
 // target's contract (every k at its own row, n_out = nk), kept so an older
 // source tree still runs on this library.  bx > 0 stores the x block of rows
 // r in [0, xn*bx), left centroid (r / bx)*xs + x0 + r % bx (x >= mx a zero
-// padding row), U (n_out, ns, xn*bx, ns, my): the pass reads only those pairs'
+// padding row), U ([B,] n_out, ns, xn*bx, ns, my): the pass reads only those pairs'
 // sources, so a caller that bounds the output tile by x blocks reads the Green
 // and W once in all (output spin blocks re-read them per block).
+// When W != nullptr (LRX_M7W), scalar W is unfolded & inverse-FFT'd directly inside
+// Mode 7 without materializing W_R to HBM; multi-bracket rank-4 Gp/Gt (B, np, ml, nl)
+// share W_R across all B brackets in registers/SMEM/chunk scratch.
 static ffi::Error KleadUnfoldImpl(
     cudaStream_t stream, ffi::ScratchAllocator& scratch, ffi::AnyBuffer Gp, ffi::AnyBuffer Gt, ffi::AnyBuffer row, ffi::AnyBuffer trs,
     ffi::AnyBuffer lsrc, ffi::AnyBuffer rsrc, ffi::AnyBuffer mph, ffi::AnyBuffer nph, ffi::AnyBuffer spin,
@@ -4715,7 +5762,8 @@ static ffi::Error KleadUnfoldImpl(
     int64_t nky, int64_t nkz, double scale, std::string_view mathdx_root, std::string_view cubin_dir,
     int64_t conj_src = 0, int64_t spin_block = 0, int64_t a0 = 0, int64_t b0 = 0, int64_t x0 = 0,
     int64_t bx = 0, int64_t xs = 0, int64_t xn = 0, const ffi::AnyBuffer* live = nullptr,
-    const ffi::AnyBuffer* lkf = nullptr, const ffi::AnyBuffer* rkf = nullptr) {
+    const ffi::AnyBuffer* lkf = nullptr, const ffi::AnyBuffer* rkf = nullptr,
+    const M7WParent* W = nullptr) {
     auto bad = [](const std::string& why) {
         return fail("klead unfold conv", why, ffi::ErrorCode::kInvalidArgument);
     };
@@ -4728,39 +5776,64 @@ static ffi::Error KleadUnfoldImpl(
         return bad(os.str());
     }
     const int64_t nk = nkx * nky * nkz;
-    const auto gd = Gp.dimensions(), sd = spin.dimensions();
-    if (gd.size() != 3 || sd.size() != 3) return bad("want Gp (n_parent, ml, nl) and spin (nk, ns, ns)");
-    const int64_t np = gd[0], ml = gd[1], nl = gd[2], ns = sd[1];
-    const int64_t nx = (ns > 0 && bx > 0) ? xn * bx : (ns > 0 ? ml / ns : 0);   // stored x rows
+    const auto gd = Gp.dimensions(), sd = spin.dimensions(), ud = U->dimensions();
+    if ((gd.size() != 3 && gd.size() != 4) || sd.size() != 3)
+        return bad("want Gp ([B,] n_parent, ml, nl) and spin (nk, ns, ns)");
+    const bool multi_br = (gd.size() == 4);
+    const int64_t n_br = multi_br ? gd[0] : 1;
+    const size_t go = multi_br ? 1 : 0;
+    const int64_t np = gd[go], ml = gd[go + 1], nl = gd[go + 2], ns = sd[1];
+    const int64_t mx = ns > 0 ? ml / ns : 0, my = ns > 0 ? nl / ns : 0;
+    const int64_t nx = (ns > 0 && bx > 0) ? xn * bx : mx;   // stored x rows
     const auto C = ffi::DataType::C128, I = ffi::DataType::S32;
-    if ((ns != 1 && ns != 2 && ns != 4) || ml % ns || nl % ns || np < 1 ||
-        !has_shape(Gp, C, {np, ml, nl}) || !has_shape(Gt, C, {np, ml, nl}) || !has_shape(row, I, {nk}) || !has_shape(trs, I, {nk}) ||
-        !has_shape(lsrc, I, {nk, ml}) || !has_shape(rsrc, I, {nk, nl}) || !has_shape(mph, C, {nk, ml}) || !has_shape(nph, C, {nk, nl}) ||
-        !has_shape(spin, C, {nk, ns, ns}) || !has_shape(V, C, {nk, ml / ns, nl / ns}) ||
-        (kout != nullptr && !has_shape(*kout, I, {nk})) ||
-        !(U->element_type() == C && U->dimensions().size() == 5 && U->dimensions()[0] >= 1 &&
-          (kout != nullptr || U->dimensions()[0] == nk) &&
-          U->dimensions()[1] == (spin_block ? spin_block : ns) && U->dimensions()[2] == nx &&
-          U->dimensions()[3] == (spin_block ? spin_block : ns) && U->dimensions()[4] == nl / ns))
-        return bad("want c128 Gp=Gt (np,ml,nl); s32 row,trs,kout (nk), lsrc (nk,ml), rsrc (nk,nl); c128 "
-                   "mph (nk,ml), nph (nk,nl), spin (nk,ns,ns), V (nk,ml/ns,nl/ns); U "
-                   "(n_out,ns,ml/ns or xn*bx,ns,nl/ns), n_out = nk without kout");
-    // The output spin block: rows [a0, a0 + d) x [b0, b0 + d) of the spin group (d = ns: all).
     const int64_t d = spin_block ? spin_block : ns;
+    const bool g_ok = multi_br
+        ? (has_shape(Gp, C, {n_br, np, ml, nl}) && has_shape(Gt, C, {n_br, np, ml, nl}))
+        : (has_shape(Gp, C, {np, ml, nl}) && has_shape(Gt, C, {np, ml, nl}));
+    const size_t uo = multi_br ? 1 : 0;
+    const bool u_ok = U->element_type() == C && ud.size() == (multi_br ? 6 : 5) &&
+                      (!multi_br || ud[0] == n_br) && ud[uo] >= 1 &&
+                      (kout != nullptr || ud[uo] == nk) &&
+                      ud[uo + 1] == d && ud[uo + 2] == nx && ud[uo + 3] == d && ud[uo + 4] == my;
+    const bool v_ok = W != nullptr ? true : has_shape(V, C, {nk, mx, my});
+    if ((ns != 1 && ns != 2 && ns != 4) || ml % ns || nl % ns || np < 1 || n_br < 1 || !g_ok ||
+        !has_shape(row, I, {nk}) || !has_shape(trs, I, {nk}) ||
+        !has_shape(lsrc, I, {nk, ml}) || !has_shape(rsrc, I, {nk, nl}) ||
+        !has_shape(mph, C, {nk, ml}) || !has_shape(nph, C, {nk, nl}) ||
+        !has_shape(spin, C, {nk, ns, ns}) || !v_ok ||
+        (kout != nullptr && !has_shape(*kout, I, {nk})) || !u_ok)
+        return bad("want c128 Gp=Gt ([B,]np,ml,nl); s32 row,trs,kout (nk), lsrc (nk,ml), rsrc (nk,nl); c128 "
+                   "mph (nk,ml), nph (nk,nl), spin (nk,ns,ns), V (nk,ml/ns,nl/ns) or W parent; U "
+                   "([B,]n_out,ns,ml/ns or xn*bx,ns,nl/ns), n_out = nk without kout");
+    if (W != nullptr) {
+        const auto wd = W->Wp.dimensions();
+        if (wd.size() != 3 || wd[0] < 1 || (W->conj_trs < 0 || W->conj_trs > 2) ||
+            !has_shape(W->Wp, C, {wd[0], mx, my}) || !has_shape(W->Wt, C, {wd[0], mx, my}) ||
+            !has_shape(W->row, I, {nk}) || !has_shape(W->trs, I, {nk}) ||
+            !has_shape(W->lsrc, I, {nk, mx}) || !has_shape(W->rsrc, I, {nk, my}) ||
+            !has_shape(W->mph, C, {nk, mx}) || !has_shape(W->nph, C, {nk, my}) ||
+            !has_shape(W->spin_l, C, {nk, 1, 1}) || !has_shape(W->spin_r, C, {nk, 1, 1}))
+            return bad("want c128 Wp=Wt (nq_w,mx,my); s32 wrow,wtrs (nk), wlsrc (nk,mx), wrsrc (nk,my); "
+                       "c128 wmph (nk,mx), wnph (nk,my), wspin_l=wspin_r (nk,1,1); w_conj_trs in [0,2]");
+    }
+    // The output spin block: rows [a0, a0 + d) x [b0, b0 + d) of the spin group (d = ns: all).
     if (d < 1 || ns % d || a0 < 0 || b0 < 0 || a0 % d || b0 % d || a0 >= ns || b0 >= ns)
         return bad("want spin_block d dividing ns and block origins a0, b0 in [0, ns), multiples of d");
     // The x block stores the whole spin group (a spin block and an x block do not combine); its
     // pieces [x0, x0 + bx) at stride xs do not overlap and start inside the tile.
-    if (bx < 0 || (bx > 0 && (d != ns || xn < 1 || x0 < 0 || xs < x0 + bx || x0 >= ml / ns)))
+    if (bx < 0 || (bx > 0 && (d != ns || xn < 1 || x0 < 0 || xs < x0 + bx || x0 >= mx)))
         return bad("want the x block 0 <= x0 < ml/ns, bx >= 1, x0 + bx <= xs, xn >= 1, whole spin group");
-    if (lkf && !(has_shape(*lkf, I, {ml / ns, nk, ns}) && rkf && has_shape(*rkf, I, {nl / ns, nk, ns})))
+    if (lkf && !(has_shape(*lkf, I, {mx, nk, ns}) && rkf && has_shape(*rkf, I, {my, nk, ns})))
         return bad("want s32 lkf (ml/ns, nk, ns) and rkf (nl/ns, nk, ns): lsrc / rsrc k-fastest");
-    const int64_t pairs = nx * (nl / ns);
+    const int64_t n_out = ud[uo];
+    const int64_t pairs = nx * my;
     if (pairs == 0) return ffi::Error::Success();
+    const bool m7_w = (W != nullptr);
     const Built* k = nullptr;
     ffi::Error e = build(7, static_cast<int>(nkx), static_cast<int>(nky), static_cast<int>(nkz),
                          static_cast<int>(ns), false, mathdx_root, cubin_dir, &k, 0,
-                         (d == ns ? 0 : static_cast<int>(d)) | (live ? kLiveBit : 0) | (lkf ? kKfBit : 0));
+                         (d == ns ? 0 : static_cast<int>(d)) | (live ? kLiveBit : 0) |
+                         (lkf ? kKfBit : 0) | (m7_w ? kM7WBit : 0));
     if (!e.success()) return e;
     if (k->arm == 0 && (ml >= (1LL << 31) || nl >= (1LL << 31) || nx >= (1LL << 31)))
         return bad("single-arm unfold indexes local centroids in 32 bits; want ml, nl and stored x rows below 2^31");
@@ -4771,14 +5844,28 @@ static ffi::Error KleadUnfoldImpl(
                 static_cast<const int*>(lsrc.untyped_data()), static_cast<const int*>(rsrc.untyped_data()),
                 static_cast<const double*>(mph.untyped_data()), static_cast<const double*>(nph.untyped_data()),
                 static_cast<const double*>(spin.untyped_data()), ml, nl,
-                kout ? static_cast<const int*>(kout->untyped_data()) : nullptr, conj_src ? 2 : 0, nullptr,
+                kout ? static_cast<const int*>(kout->untyped_data()) : nullptr, (conj_src & 1) ? 2 : 0, nullptr,
                 static_cast<int>(a0), static_cast<int>(b0), static_cast<long long>(x0),
                 static_cast<long long>(bx), static_cast<long long>(xs), static_cast<long long>(xn),
                 lkf ? static_cast<const int*>(lkf->untyped_data()) : nullptr,
                 rkf ? static_cast<const int*>(rkf->untyped_data()) : nullptr};
+    M7Extra ex{};
+    ex.g_stride = np * ml * nl;
+    ex.u_stride = n_out * d * nx * d * my;
+    ex.n_br = static_cast<int>(n_br);
+    if (m7_w) {
+        ex.wp = W->Wp.untyped_data();
+        ex.wt = W->Wt.untyped_data();
+        ex.tw = UnfoldTab{
+            static_cast<const int*>(W->row.untyped_data()), static_cast<const int*>(W->trs.untyped_data()),
+            static_cast<const int*>(W->lsrc.untyped_data()), static_cast<const int*>(W->rsrc.untyped_data()),
+            static_cast<const double*>(W->mph.untyped_data()), static_cast<const double*>(W->nph.untyped_data()),
+            static_cast<const double*>(W->spin_l.untyped_data()), mx, my, nullptr,
+            static_cast<int>(W->conj_trs), static_cast<const double*>(W->spin_r.untyped_data()), 0, 0};
+    }
     const void* gpp = Gp.untyped_data();
     const void* gtp = Gt.untyped_data();
-    const void* vp = V.untyped_data();
+    const void* vp = m7_w ? nullptr : V.untyped_data();
     void* up = U->untyped_data();
     double sc = scale;
     void* yb = nullptr;
@@ -4786,9 +5873,10 @@ static ffi::Error KleadUnfoldImpl(
     int phase = 0;
     const void* livep = live ? live->untyped_data() : nullptr;
     void* args[] = {(void*)&gpp, (void*)&gtp, (void*)&vp, (void*)&up, (void*)&t, (void*)&sc,
-                    (void*)&yb, (void*)&p0, (void*)&npairs, (void*)&phase, (void*)&livep};
+                    (void*)&yb, (void*)&p0, (void*)&npairs, (void*)&phase, (void*)&livep, (void*)&ex};
     const long long ncols = pairs * d * d;
     auto launch = [&](long long blocks, int threads, int smem, CUfunction fn) -> ffi::Error {
+        blocks = std::max(1LL, blocks);
         if (blocks > 2147483647LL) return bad("grid.x overflow");
         CUresult cr = driver_api().LaunchKernel(fn, static_cast<unsigned>(blocks), 1, 1, threads, 1, 1,
                                                 static_cast<unsigned>(smem), reinterpret_cast<CUstream>(stream),
@@ -4801,10 +5889,11 @@ static ffi::Error KleadUnfoldImpl(
         return launch(blocks, k->threads, k->smem, k->fn);
     }
     // Split arm: chunks of pairs through a (nk, chunk * d^2) intermediate of at most 1 GiB (the
-    // mode-11 and mode-8 bound); a chunk only groups pairs into launches.  m7s adds the chunk's
-    // pair-major W_R (wt, nk per pair) inside the same bound and rounds a chunk to whole waves of
+    // mode-11 and mode-8 bound); a chunk only groups pairs into launches.  m7s and LRX_M7W add the
+    // chunk's scalar W_R (nk per pair) inside the same bound and round a chunk to whole waves of
     // plane tiles.  ffi.fft.klead_unfold_scratch_bytes prices this request.
-    const long long per_pair = nk * d * d * 16 + (k->m7s ? nk * 16 : 0), cap = static_cast<long long>(k->sms) * 8;
+    const bool need_yw = m7_w || (k->m7s != 0);
+    const long long per_pair = nk * d * d * 16 + (need_yw ? nk * 16 : 0), cap = static_cast<long long>(k->sms) * 8;
     long long chunk = std::max(1LL, std::min<long long>(pairs, (1LL << 30) / per_pair));
     if (k->m7s && chunk < pairs) {
         const long long wave = static_cast<long long>(k->sms) * std::max(1, k->tr / static_cast<int>(d * d));
@@ -4818,31 +5907,88 @@ static ffi::Error KleadUnfoldImpl(
         return fail("scratch", os.str(), ffi::ErrorCode::kResourceExhausted);
     }
     yb = *ybuf;
+    if (m7_w) ex.yw = reinterpret_cast<char*>(*ybuf) + chunk * nk * d * d * 16;
+    const char* gp_base = static_cast<const char*>(Gp.untyped_data());
+    const char* gt_base = static_cast<const char*>(Gt.untyped_data());
+    char* u_base = static_cast<char*>(U->untyped_data());
     for (p0 = 0; p0 < pairs; p0 += chunk) {
         npairs = std::min(chunk, pairs - p0);
         const long long nc = npairs * d * d;
         const long long plane = std::min(nkx * ((nc + k->tr - 1) / k->tr), cap);
         auto pencil = [&](int threads) { return std::min((nky * nkz * nc + threads - 1) / threads, cap); };
-        if (k->arm == 2) {                             // the plane pass, then the resident columns
-            phase = k->m7s ? static_cast<int>(chunk) : 0;   // m7s: wt sits at chunk * d^2 columns
-            // m7s: a block per tile (its planes in turn), a persistent grid.
-            const long long pgrid = k->m7s ? std::min<long long>((nc + k->tr - 1) / k->tr, k->sms) : plane;
-            if (auto e0 = launch(pgrid, k->threads, k->smem, k->fn); !e0.success()) return e0;
-            if (!k->m7s) phase = 1;
-            // m7s: a persistent column grid, one block per SM (the bank holds one column).
-            const long long cols = std::min(nc, k->m7s ? static_cast<long long>(k->sms) * k->m7s : cap);
-            if (auto e1 = launch(cols, k->threads2, k->smem2, k->fn2); !e1.success()) return e1;
-            continue;
+        if (m7_w) {
+            const long long wpencil = std::min((nky * nkz * npairs + k->threads - 1) / k->threads, cap);
+            if (k->m7s) {
+                const long long tpp = std::max(1, k->tr / static_cast<int>(d * d));
+                const long long wgrid = std::min<long long>((npairs + tpp - 1) / tpp, k->sms);
+                phase = -1;
+                if (auto ew0 = launch(wgrid, k->threads, k->smem, k->fn); !ew0.success()) return ew0;
+                phase = -2;
+                if (auto ew1 = launch(wpencil, k->threads, 0, k->fn); !ew1.success()) return ew1;
+            } else {
+                const long long wplane = std::min(nkx * ((npairs + k->tr - 1) / k->tr), cap);
+                phase = -1;
+                if (auto ew0 = launch(wplane, k->threads, k->smem, k->fn); !ew0.success()) return ew0;
+                phase = -2;
+                if (auto ew1 = launch(wpencil, k->threads, 0, k->fn); !ew1.success()) return ew1;
+            }
         }
-        for (phase = 0; phase < 4; ++phase) {
-            const ffi::Error e1 = phase == 0 ? launch(plane, k->threads, k->smem, k->fn)
-                                : phase == 1 ? launch(pencil(k->threads2), k->threads2, 0, k->fn2)
-                                : phase == 2 ? launch(plane, k->threads3, k->smem3, k->fn3)
-                                             : launch(pencil(k->threads3), k->threads3, 0, k->fn3);
-            if (!e1.success()) return e1;
+        for (int64_t br = 0; br < n_br; ++br) {
+            gpp = gp_base + br * ex.g_stride * 16;
+            gtp = gt_base + br * ex.g_stride * 16;
+            up = u_base + br * ex.u_stride * 16;
+            if (k->arm == 2) {                         // the plane pass, then the resident columns
+                phase = k->m7s
+                    ? (m7_w ? static_cast<int>(chunk) : (br == 0 ? static_cast<int>(chunk) : -static_cast<int>(chunk)))
+                    : 0;
+                const long long pgrid = k->m7s ? std::min<long long>((nc + k->tr - 1) / k->tr, k->sms) : plane;
+                if (auto e0 = launch(pgrid, k->threads, k->smem, k->fn); !e0.success()) return e0;
+                if (!k->m7s) phase = 1;
+                const long long cols = std::min(nc, k->m7s ? static_cast<long long>(k->sms) * k->m7s : cap);
+                if (auto e1 = launch(cols, k->threads2, k->smem2, k->fn2); !e1.success()) return e1;
+                continue;
+            }
+            // arm 1: 3-pass palindrome (plane z,y inv | x inv * W_R + x fwd | pruned plane z,y fwd + store).
+            phase = 0;
+            if (auto e0 = launch(plane, k->threads, k->smem, k->fn); !e0.success()) return e0;
+            phase = 1;
+            if (auto e1 = launch(pencil(k->threads2), k->threads2, 0, k->fn2); !e1.success()) return e1;
+            phase = 2;
+            if (auto e2 = launch(plane, k->threads3, k->smem3, k->fn3); !e2.success()) return e2;
         }
     }
     return ffi::Error::Success();
+}
+
+static ffi::Error parse_m7_rest(const ffi::AnyBuffer& V, int64_t conj_src, ffi::RemainingArgs rest,
+                                std::optional<ffi::AnyBuffer>* live_out, std::optional<M7WParent>* w_out) {
+    const size_t n = rest.size();
+    if (n == 0) return ffi::Error::Success();
+    if (n == 1) {
+        auto lb = rest.get<ffi::AnyBuffer>(0);
+        if (!lb.has_value()) return lb.error();
+        *live_out = *lb;
+        return ffi::Error::Success();
+    }
+    if (n == 9 || n == 10) {
+        std::array<std::optional<ffi::AnyBuffer>, 9> wb;
+        for (size_t i = 0; i < 9; ++i) {
+            auto b = rest.get<ffi::AnyBuffer>(i);
+            if (!b.has_value()) return b.error();
+            wb[i] = *b;
+        }
+        *w_out = M7WParent{V, *wb[0], *wb[1], *wb[2], *wb[3], *wb[4], *wb[5], *wb[6], *wb[7], *wb[8],
+                           (conj_src >> 1) & 3};
+        if (n == 10) {
+            auto lb = rest.get<ffi::AnyBuffer>(9);
+            if (!lb.has_value()) return lb.error();
+            *live_out = *lb;
+        }
+        return ffi::Error::Success();
+    }
+    return fail("klead unfold conv",
+                "expected 0/1 optional buffers ([live]) or 9/10 fused W-parent buffers (Wt,wtab[8][,live])",
+                ffi::ErrorCode::kInvalidArgument);
 }
 
 // The parent-row targets.  `_rows` keeps its historical signature (every older source tree calls
@@ -4864,18 +6010,20 @@ static ffi::Error KleadUnfoldBlockConv(
     return KleadUnfoldImpl(stream, scratch, Gp, Gt, row, trs, lsrc, rsrc, mph, nph, spin, &kout, V, U, nkx, nky,
                            nkz, scale, mathdx_root, cubin_dir, conj_src, spin_block, a0, b0);
 }
-// `_xblock`: the conj-on-load partner and the stored x block (whole spin group); live, when
-// given (a pass padded to a scan's largest pass): its live window rows [lo, hi), the rest no
-// gather or transform and stored as zeros.
+// `_xblock`: the conj-on-load partner, stored x block, optional fused scalar W-parent (9 bufs),
+// and optional live window rows [lo, hi).
 static ffi::Error KleadUnfoldXBlockConv(
     cudaStream_t stream, ffi::ScratchAllocator scratch, ffi::AnyBuffer Gp, ffi::AnyBuffer Gt, ffi::AnyBuffer row, ffi::AnyBuffer trs,
     ffi::AnyBuffer lsrc, ffi::AnyBuffer rsrc, ffi::AnyBuffer mph, ffi::AnyBuffer nph, ffi::AnyBuffer spin,
-    ffi::AnyBuffer kout, ffi::AnyBuffer V, std::optional<ffi::AnyBuffer> live, ffi::Result<ffi::AnyBuffer> U,
+    ffi::AnyBuffer kout, ffi::AnyBuffer V, ffi::RemainingArgs rest, ffi::Result<ffi::AnyBuffer> U,
     int64_t nkx, int64_t nky, int64_t nkz, double scale, int64_t conj_src, int64_t x0, int64_t bx, int64_t xs,
     int64_t xn, std::string_view mathdx_root, std::string_view cubin_dir) {
+    std::optional<ffi::AnyBuffer> live;
+    std::optional<M7WParent> wp;
+    if (auto e = parse_m7_rest(V, conj_src, rest, &live, &wp); !e.success()) return e;
     return KleadUnfoldImpl(stream, scratch, Gp, Gt, row, trs, lsrc, rsrc, mph, nph, spin, &kout, V, U, nkx, nky,
                            nkz, scale, mathdx_root, cubin_dir, conj_src, 0, 0, 0, x0, bx, xs, xn,
-                           live ? &*live : nullptr);
+                           live ? &*live : nullptr, nullptr, nullptr, wp ? &*wp : nullptr);
 }
 // `_kf` (this tree's target): `_xblock` plus the k-fastest copies of the endpoint tables that the
 // fused single arm reads, lkf (ml/ns, nk, ns) and rkf (nl/ns, nk, ns), which the factory forms in
@@ -4884,12 +6032,15 @@ static ffi::Error KleadUnfoldXBlockConv(
 static ffi::Error KleadUnfoldKfConv(
     cudaStream_t stream, ffi::ScratchAllocator scratch, ffi::AnyBuffer Gp, ffi::AnyBuffer Gt, ffi::AnyBuffer row, ffi::AnyBuffer trs,
     ffi::AnyBuffer lsrc, ffi::AnyBuffer rsrc, ffi::AnyBuffer mph, ffi::AnyBuffer nph, ffi::AnyBuffer spin,
-    ffi::AnyBuffer kout, ffi::AnyBuffer V, ffi::AnyBuffer lkf, ffi::AnyBuffer rkf, std::optional<ffi::AnyBuffer> live,
+    ffi::AnyBuffer kout, ffi::AnyBuffer V, ffi::AnyBuffer lkf, ffi::AnyBuffer rkf, ffi::RemainingArgs rest,
     ffi::Result<ffi::AnyBuffer> U, int64_t nkx, int64_t nky, int64_t nkz, double scale, int64_t conj_src, int64_t x0,
     int64_t bx, int64_t xs, int64_t xn, std::string_view mathdx_root, std::string_view cubin_dir) {
+    std::optional<ffi::AnyBuffer> live;
+    std::optional<M7WParent> wp;
+    if (auto e = parse_m7_rest(V, conj_src, rest, &live, &wp); !e.success()) return e;
     return KleadUnfoldImpl(stream, scratch, Gp, Gt, row, trs, lsrc, rsrc, mph, nph, spin, &kout, V, U, nkx, nky,
                            nkz, scale, mathdx_root, cubin_dir, conj_src, 0, 0, 0, x0, bx, xs, xn,
-                           live ? &*live : nullptr, &lkf, &rkf);
+                           live ? &*live : nullptr, &lkf, &rkf, wp ? &*wp : nullptr);
 }
 static ffi::Error KleadUnfoldConv(
     cudaStream_t stream, ffi::ScratchAllocator scratch, ffi::AnyBuffer Gp, ffi::AnyBuffer Gt, ffi::AnyBuffer row, ffi::AnyBuffer trs,
@@ -5055,7 +6206,6 @@ static ffi::Error KleadLorentzImpl(
         const long long ncols = a.npairs * ss;
         const long long plane = nkx * ((ncols + k->tr - 1) / k->tr);
         const long long group = nky * nkz * ((a.npairs + k->ty - 1) / k->ty);
-        const long long pencil = (nky * nkz * ncols + k->threads - 1) / k->threads;
         if (auto e = launch(0, std::min(plane, cap), k->threads, k->smem); !e.success()) return e;
         if (W != nullptr) {
             const long long nw = a.npairs * ws;
@@ -5064,9 +6214,10 @@ static ffi::Error KleadLorentzImpl(
             if (auto e = launch(4, std::min(wplane, cap), k->threads3, k->smem3); !e.success()) return e;
             if (auto e = launch(5, std::min(wpencil, cap), k->threads, 0); !e.success()) return e;
         }
+        // 3-pass palindrome: phase 1 fuses inv_x + Lorentz vertex sum + fwd_x in registers;
+        // phase 2 runs pruned forward (z, y) plane FFT + M8Store (no phase 3).
         if (auto e = launch(1, std::min(group, cap), k->threads2, k->smem2); !e.success()) return e;
         if (auto e = launch(2, std::min(plane, cap), k->threads, k->smem); !e.success()) return e;
-        if (auto e = launch(3, std::min(pencil, cap), k->threads, 0); !e.success()) return e;
     }
     return ffi::Error::Success();
 }
@@ -5213,10 +6364,13 @@ struct ChiArgs {
     const void* qsel;
     int nsel;
     double sf;
+    void* yq;
 };
 
-// Mode 11: chi_R accumulation from the raw-parent Green pair.  acc (n_out, nk, mx, my) in place;
-// with vertices (na, nb > 0) acc (na*nb*n_out, nk, mx, my), channel-major.
+// Mode 11: chi_R accumulation from the raw-parent Green pair.  acc (n_out, nk, mx, my) in place
+// (or float64 when complete == 1, !vtx, !qsel for 2x HBM R/W cut); with vertices (na, nb > 0)
+// acc (na*nb*n_out, nk, mx, my), channel-major; with qsel universal m11q across ns in {1,2,4}
+// and both single/split arms.
 static ffi::Error KleadChiUnfoldImpl(
     cudaStream_t stream, ffi::ScratchAllocator& scratch, ffi::AnyBuffer Gv, ffi::AnyBuffer Gvt,
     ffi::AnyBuffer Gc, ffi::AnyBuffer Gct, ffi::AnyBuffer row, ffi::AnyBuffer trs, ffi::AnyBuffer lsrc,
@@ -5245,10 +6399,6 @@ static ffi::Error KleadChiUnfoldImpl(
         return bad(os.str());
     }
     const int64_t nk = nkx * nky * nkz;
-    // The write protocol (make_kconv_chi_unfold's acc=None, ffi.fft._CHI_WRITE_PLACEHOLDER): acc_in
-    // is a rank-1 one-element placeholder, not aliased, and the result is the full (n_out, nk, mx, my);
-    // the call writes acc = alpha * chi_tau and reads no prior value.  Any other acc_in must have the
-    // result's shape (refused by name below).
     const auto rd = acc->dimensions(), id = acc_in.dimensions();
     const bool placeholder = id.size() == 1 && acc_in.element_count() == 1 &&
                              !(rd.size() == 1 && rd[0] == 1);
@@ -5264,18 +6414,22 @@ static ffi::Error KleadChiUnfoldImpl(
     if (ad.size() == 4 && ad[0] % n_ch)
         return bad("want acc planes = na * nb * n_out");
     const int64_t np = gd[0], ml = gd[1], nl = gd[2], ns = sd[1], n_out = ad.size() == 4 ? ad[0] / n_ch : 0;
-    const auto C = ffi::DataType::C128, I = ffi::DataType::S32;
+    const auto C = ffi::DataType::C128, F = ffi::DataType::F64, I = ffi::DataType::S32;
+    const bool real_acc = (acc->element_type() == F);
+    if (real_acc && (complete != 1 || vtx || qsel != nullptr))
+        return bad("float64 acc requires complete == 1, no vertices, and no qsel");
+    const ffi::DataType A = real_acc ? F : C;
     if ((ns != 1 && ns != 2 && ns != 4) || ml % ns || nl % ns || np < 1 || n_out < 1 ||
         (conj_trs != 0 && conj_trs != 2) || (complete != 0 && complete != 1) ||
         !has_shape(Gv, C, {np, ml, nl}) || !has_shape(Gvt, C, {np, ml, nl}) || !has_shape(Gc, C, {np, ml, nl}) ||
         !has_shape(Gct, C, {np, ml, nl}) || !has_shape(row, I, {nk}) || !has_shape(trs, I, {nk}) || !has_shape(lsrc, I, {nk, ml}) ||
         !has_shape(rsrc, I, {nk, nl}) || !has_shape(mph, C, {nk, ml}) || !has_shape(nph, C, {nk, nl}) || !has_shape(spin, C, {nk, ns, ns}) ||
-        !has_shape(alpha, C, {n_out}) || (!overwrite && !has_shape(acc_in, C, {n_ch * n_out, nk, ml / ns, nl / ns})) ||
-        !has_shape(*acc, C, {n_ch * n_out, qsel ? nsel : nk, ml / ns, nl / ns}) || (qsel && (vtx || n_out != 1)))
+        !has_shape(alpha, A, {n_out}) || (!overwrite && !has_shape(acc_in, A, {n_ch * n_out, nk, ml / ns, nl / ns})) ||
+        !has_shape(*acc, A, {n_ch * n_out, qsel ? nsel : nk, ml / ns, nl / ns}) || (qsel && (vtx || n_out != 1)))
         return bad("want c128 Gv=Gvt=Gc=Gct (np,ml,nl); s32 row,trs (nk), lsrc (nk,ml), rsrc (nk,nl); c128 "
-                   "mph (nk,ml), nph (nk,nl), spin (nk,ns,ns), alpha (n_out,), acc (n_out,nk,ml/ns,nl/ns); "
+                   "mph (nk,ml), nph (nk,nl), spin (nk,ns,ns), alpha (n_out,), acc (n_out,nk,ml/ns,nl/ns) c128 or f64 (complete=1); "
                    "conj_trs 0 (partner tiles) | 2 (the partner is conj(G)); complete 0|1");
-    if (sgn_c && !has_shape(*sgn_c, ffi::DataType::F64, {nk}))
+    if (sgn_c && !has_shape(*sgn_c, F, {nk}))
         return bad("want the Gc sign (nk,) f64");
     unsigned long long vpl = 0, vhl = 0, vpr = 0, vhr = 0;
     if (vtx) {
@@ -5287,27 +6441,24 @@ static ffi::Error KleadChiUnfoldImpl(
     const int64_t my = nl / ns, pairs = (ml / ns) * my;
     if (pairs == 0) return ffi::Error::Success();
     const Built* k = nullptr;
-    // variant: bit 0 the static completion, bit 1 the four-current channels (LRX_VTX).
+    // variant: bit 0 complete, bit 1 four-current vertices (LRX_VTX), bit 2 qsel (LRX_M11Q),
+    // bit 3 float64 real accumulator (LRX_REAL_ACC).
+    const int variant = static_cast<int>(complete) | (vtx ? 2 : 0) | (qsel ? 4 : 0) |
+                        (real_acc ? 8 : 0) | (live ? kLiveBit : 0);
     ffi::Error e = build(11, static_cast<int>(nkx), static_cast<int>(nky), static_cast<int>(nkz),
-                         static_cast<int>(ns), false, mathdx_root, cubin_dir, &k, 0,
-                         (static_cast<int>(complete) + (vtx ? 2 : 0) + (qsel ? 4 : 0)) | (live ? kLiveBit : 0));
+                         static_cast<int>(ns), false, mathdx_root, cubin_dir, &k, 0, variant);
     if (!e.success()) return e;
     if (k->m11f && (ml >= (1LL << 31) || nl >= (1LL << 31) || n_out >= (1LL << 31) ||
                     nsel >= (1LL << 31) / std::max<int64_t>(1, k->tr / (2 * ns * ns))))
         return bad("m11f/m11q indexes local centroids and tile items in 32 bits; want ml, nl, n_out and "
                    "tile*nsel below 2^31");
-    if (qsel && !k->m11f)
-        return fail("klead chi unfold q", "GATE mathdx-kconv-chi-q: the q-row store runs on the fused single arm "
-                    "only (n_s <= 2, a pair's 2 n_s^2 columns in the opt-in shared memory); fix: "
-                    "ffi.fft.chi_q_store_ok routes other grids to the accumulate call and the flat-k transform",
-                    ffi::ErrorCode::kInvalidArgument);
     UnfoldTab t{static_cast<const int*>(row.untyped_data()), static_cast<const int*>(trs.untyped_data()),
                 static_cast<const int*>(lsrc.untyped_data()), static_cast<const int*>(rsrc.untyped_data()),
                 static_cast<const double*>(mph.untyped_data()), static_cast<const double*>(nph.untyped_data()),
                 static_cast<const double*>(spin.untyped_data()), ml, nl, nullptr, static_cast<int>(conj_trs),
                 nullptr, 0, 0};
     // acc is aliased to acc_in (input_output_aliases); a copy only if XLA did not alias.  Overwrite:
-    // the fused tile writes every element itself; every other arm accumulates onto zeros.
+    // m11f and universal m11q write every live element (and zero dead rows); every other arm accumulates onto zeros.
     if (overwrite && !k->m11f && !qsel)
         LRX_CUDA_CHECK(cudaMemsetAsync(acc->untyped_data(), 0, acc->size_bytes(), stream), "acc zero");
     else if (!overwrite && acc->untyped_data() != acc_in.untyped_data())
@@ -5315,16 +6466,16 @@ static ffi::Error KleadChiUnfoldImpl(
                                        cudaMemcpyDeviceToDevice, stream), "acc copy");
     const long long grp = 2 * ns * ns;
     ChiArgs a{Gv.untyped_data(), Gvt.untyped_data(), Gc.untyped_data(), Gct.untyped_data(),
-              qsel ? nullptr : acc->untyped_data(), alpha.untyped_data(), qsel ? acc->untyped_data() : nullptr,
+              acc->untyped_data(), alpha.untyped_data(), nullptr,
               0, pairs, pairs, my,
               static_cast<int>(n_out), si, vpl, vhl, vpr, vhr, static_cast<int>(vtx ? na : 0),
               static_cast<int>(vtx ? nb : 0), 0, sgn_c ? sgn_c->untyped_data() : nullptr,
               live ? live->untyped_data() : nullptr, overwrite && k->m11f ? 1 : 0,
-              qsel ? qsel->untyped_data() : nullptr, static_cast<int>(nsel), sf};
-    auto launch = [&](int phase, long long blocks, int threads, int smem) -> ffi::Error {
+              qsel ? qsel->untyped_data() : nullptr, static_cast<int>(nsel), sf, nullptr};
+    auto launch = [&](CUfunction fn, int phase, long long blocks, int threads, int smem) -> ffi::Error {
         blocks = std::max(1LL, std::min(blocks, 2147483647LL));
         void* args[] = {(void*)&a, (void*)&t, (void*)&phase};
-        CUresult cr = driver_api().LaunchKernel(phase == 1 ? k->fn2 : k->fn, static_cast<unsigned>(blocks), 1, 1,
+        CUresult cr = driver_api().LaunchKernel(fn, static_cast<unsigned>(blocks), 1, 1,
                                                 threads, 1, 1,
                                                 static_cast<unsigned>(smem),
                                                 reinterpret_cast<CUstream>(stream), args, nullptr);
@@ -5333,11 +6484,13 @@ static ffi::Error KleadChiUnfoldImpl(
     };
     if (k->arm == 0) {
         const long long tiles = (pairs * grp + k->tr - 1) / k->tr;
-        return launch(2, k->grid_cap > 0 ? std::min(tiles, k->grid_cap) : tiles, k->threads, k->smem);
+        return launch(k->fn, 2, k->grid_cap > 0 ? std::min(tiles, k->grid_cap) : tiles, k->threads, k->smem);
     }
-    // Split arm: chunks of pairs through a (nk, chunk * GRP) intermediate of at most scratch_bytes.
-    const long long per_pair = nk * grp * 16;
-    const long long chunk = std::max(1LL, std::min<long long>(pairs, std::max<int64_t>(scratch_bytes, 0) / per_pair));
+    // Split arm: chunks of pairs through a (nk, chunk * GRP) intermediate (+ (nk, chunk) yq for m11q)
+    // of at most eff_scratch bytes (1 GiB default for m11q).
+    const long long per_pair = nk * (grp + (qsel ? 1 : 0)) * 16;
+    const int64_t eff_scratch = (qsel && scratch_bytes <= 0) ? (1LL << 30) : std::max<int64_t>(scratch_bytes, 0);
+    const long long chunk = std::max(1LL, std::min<long long>(pairs, eff_scratch / per_pair));
     auto y = scratch.Allocate(static_cast<size_t>(chunk * per_pair));
     if (!y.has_value()) {
         std::ostringstream os;
@@ -5346,6 +6499,7 @@ static ffi::Error KleadChiUnfoldImpl(
         return fail("scratch", os.str(), ffi::ErrorCode::kResourceExhausted);
     }
     a.y = *y;
+    a.yq = qsel ? (reinterpret_cast<char*>(*y) + chunk * nk * grp * 16) : nullptr;
     const long long cap = static_cast<long long>(k->sms) * 8;
     for (long long p0 = 0; p0 < pairs; p0 += chunk) {
         a.p0 = p0;
@@ -5353,12 +6507,22 @@ static ffi::Error KleadChiUnfoldImpl(
         const long long ncols = a.npairs * grp;
         const long long plane_items = nkx * ((ncols + k->tr - 1) / k->tr);
         const long long pencil_items = nky * nkz * ((a.npairs + k->ty - 1) / k->ty);
-        if (auto e0 = launch(0, std::min(plane_items, cap), k->threads, k->smem); !e0.success()) return e0;
-        // One pencil pass per GRP channels (one pass without vertices): member m carries channel
-        // vch0 + m, re-reading the same intermediate.
-        for (int64_t c0 = 0; c0 < n_ch; c0 += grp) {
-            a.vch0 = static_cast<int>(c0);
-            if (auto e1 = launch(1, std::min(pencil_items, cap), k->threads2, k->smem2); !e1.success()) return e1;
+        if (auto e0 = launch(k->fn, 0, std::min(plane_items, cap), k->threads, k->smem); !e0.success()) return e0;
+        if (qsel) {
+            if (auto e1 = launch(k->fn2, 1, std::min(pencil_items, cap), k->threads2, k->smem2); !e1.success())
+                return e1;
+            const long long qplane_items = nkx * ((a.npairs + std::max(1, k->trw) - 1) / std::max(1, k->trw));
+            const int qphase = (p0 + chunk >= pairs) ? 1 : 0;
+            if (auto e2 = launch(k->fn3, qphase, std::min(qplane_items, cap), k->threads3, k->smem3); !e2.success())
+                return e2;
+        } else {
+            // One pencil pass per GRP channels (one pass without vertices): member m carries channel
+            // vch0 + m, re-reading the same intermediate.
+            for (int64_t c0 = 0; c0 < n_ch; c0 += grp) {
+                a.vch0 = static_cast<int>(c0);
+                if (auto e1 = launch(k->fn2, 1, std::min(pencil_items, cap), k->threads2, k->smem2); !e1.success())
+                    return e1;
+            }
         }
     }
     return ffi::Error::Success();
@@ -5558,6 +6722,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Ctx<xla::ffi::PlatformStream<cudaStream_t>>()
         .Arg<xla::ffi::AnyBuffer>()
         .Arg<xla::ffi::AnyBuffer>()
+        .RemainingArgs()
         .Ret<xla::ffi::AnyBuffer>()
         .Attr<int64_t>("nkx")
         .Attr<int64_t>("nky")
@@ -5586,6 +6751,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Arg<xla::ffi::AnyBuffer>()
         .Arg<xla::ffi::AnyBuffer>()
         .Arg<xla::ffi::AnyBuffer>()
+        .RemainingArgs()
         .Ret<xla::ffi::AnyBuffer>()
         .Attr<int64_t>("nkx")
         .Attr<int64_t>("nky")
@@ -5719,8 +6885,8 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
     xla::ffi::Ffi::Bind()
         .Ctx<xla::ffi::PlatformStream<cudaStream_t>>()
         .Ctx<xla::ffi::ScratchAllocator>()
-        .Arg<xla::ffi::AnyBuffer>()   // Gp
-        .Arg<xla::ffi::AnyBuffer>()   // Gt (unread when conj_src)
+        .Arg<xla::ffi::AnyBuffer>()   // Gp ([B,] np, ml, nl)
+        .Arg<xla::ffi::AnyBuffer>()   // Gt (unread when conj_src & 1)
         .Arg<xla::ffi::AnyBuffer>()   // row
         .Arg<xla::ffi::AnyBuffer>()   // trs
         .Arg<xla::ffi::AnyBuffer>()   // lsrc
@@ -5729,11 +6895,11 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Arg<xla::ffi::AnyBuffer>()   // nph
         .Arg<xla::ffi::AnyBuffer>()   // spin
         .Arg<xla::ffi::AnyBuffer>()   // kout
-        .Arg<xla::ffi::AnyBuffer>()   // V (R space)
-        .OptionalArg<xla::ffi::AnyBuffer>()   // live (s32 [2]): a padded pass's live window rows [lo, hi)
+        .Arg<xla::ffi::AnyBuffer>()   // V (R space) or Wp (fused Mode 9->7)
+        .RemainingArgs()              // [live] or [Wt, wrow, wtrs, wlsrc, wrsrc, wmph, wnph, wspin_l, wspin_r[, live]]
         .Ret<xla::ffi::AnyBuffer>()
         LRX_KCONV_GRID_ATTRS
-        .Attr<int64_t>("conj_src")    // 1: the antiunitary partner is conj(Gp); Gt unread
+        .Attr<int64_t>("conj_src")    // bit0: G partner conj(Gp); bits1..2: W conj_trs (0=Wt,1=conj_row,2=conj_src)
         .Attr<int64_t>("x0")          // the stored x block: rows r in [0, xn*bx) are the left
         .Attr<int64_t>("bx")          //   centroids (r / bx)*xs + x0 + r % bx; bx = 0: every x
         .Attr<int64_t>("xs")
@@ -5746,8 +6912,8 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
     xla::ffi::Ffi::Bind()
         .Ctx<xla::ffi::PlatformStream<cudaStream_t>>()
         .Ctx<xla::ffi::ScratchAllocator>()
-        .Arg<xla::ffi::AnyBuffer>()   // Gp
-        .Arg<xla::ffi::AnyBuffer>()   // Gt (unread when conj_src)
+        .Arg<xla::ffi::AnyBuffer>()   // Gp ([B,] np, ml, nl)
+        .Arg<xla::ffi::AnyBuffer>()   // Gt (unread when conj_src & 1)
         .Arg<xla::ffi::AnyBuffer>()   // row
         .Arg<xla::ffi::AnyBuffer>()   // trs
         .Arg<xla::ffi::AnyBuffer>()   // lsrc
@@ -5756,10 +6922,10 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Arg<xla::ffi::AnyBuffer>()   // nph
         .Arg<xla::ffi::AnyBuffer>()   // spin
         .Arg<xla::ffi::AnyBuffer>()   // kout
-        .Arg<xla::ffi::AnyBuffer>()   // V (R space)
+        .Arg<xla::ffi::AnyBuffer>()   // V (R space) or Wp (fused Mode 9->7)
         .Arg<xla::ffi::AnyBuffer>()   // lkf (ml/ns, nk, ns) s32: lsrc k-fastest
         .Arg<xla::ffi::AnyBuffer>()   // rkf (nl/ns, nk, ns) s32: rsrc k-fastest
-        .OptionalArg<xla::ffi::AnyBuffer>()   // live (s32 [2]): a padded pass's live window rows [lo, hi)
+        .RemainingArgs()              // [live] or [Wt, wrow, wtrs, wlsrc, wrsrc, wmph, wnph, wspin_l, wspin_r[, live]]
         .Ret<xla::ffi::AnyBuffer>()
         LRX_KCONV_GRID_ATTRS
         .Attr<int64_t>("conj_src")
