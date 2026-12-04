@@ -80,8 +80,12 @@ Optional
 Sampling and pole budget for `compute_mode = tangential`. `production` is the default. `compact` chooses a smaller set of frequencies and a pole budget from the centroid count. `compact_narrow` also moves samples closer to the real axis for reciprocal charge screening. `relaxed` sets an omitted `sigma_quadrature_eps` to `5e-4`. See the [tested energy windows and broadenings](../../theory/tangential-w.md#sup-line).
 {: .kw-details }
 
-`production` `compact` `compact_narrow` `relaxed`
+`production` `compact` `compact_narrow` `ordered_optical` `relaxed`
 {: .kw-values }
+
+### `sigma_w_qp_window_ev` {: .kw data-type="string" data-default="-2.5:2.5" }
+The requested quasiparticle window in eV relative to the Fermi level for `sigma_w_accuracy = ordered_optical`. This tier applies to one-shot scalar RPA with broken time reversal and `head_correction = off`. The complete external Hamiltonian is retained and the driver computes all physical q.
+{: .kw-details }
 
 ### `sigma_frequency_integration` {: .kw data-type="enum" data-default="pole_model" }
 Frequency integration of $\Sigma^c$.

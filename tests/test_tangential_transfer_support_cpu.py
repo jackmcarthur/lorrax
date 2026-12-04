@@ -263,3 +263,17 @@ def test_ordered_optical_preserves_compact_acquisition_and_binds_two_transfer_wi
     np.testing.assert_array_equal(ordered_partners([3, 1, 0, 2], (1, 1, 4)), [1, 0, 2, 3])
     with pytest.raises(ValueError, match='every full-grid q'):
         ordered_partners([0, 1, 2], (1, 1, 4))
+
+
+@pytest.mark.parametrize("changed", ["head_correction = full", "screening_diagrams = w_bse",
+                                    "qp_solver = self_consistent"])
+def test_ordered_optical_refuses_unsupported_input_before_spatial_setup(tmp_path, changed):
+    from gw.gw_config import read_lorrax_input
+    options = ["head_correction = off", "screening_diagrams = w_rpa", "qp_solver = one_shot_dft"]
+    key = changed.split(" = ")[0]
+    opts = [changed if v.startswith(key) else v for v in options]
+    deck = tmp_path / "ordered.in"
+    deck.write_text("\n".join(["[cohsex]", "sys_dim = 3", "compute_mode = tangential",
+                               "sigma_w_accuracy = ordered_optical", *opts]))
+    with pytest.raises(ValueError, match="one_shot_dft, w_rpa and head_correction = off"):
+        read_lorrax_input(str(deck))
