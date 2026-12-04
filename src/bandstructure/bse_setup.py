@@ -54,9 +54,8 @@ from runtime.padding import padded_axis
 # one step; ``common.staged_reshard`` is the two-all_to_all staging that makes
 # it legal.  See the block at ``fH_q(qbatch)``.
 from common.staged_reshard import (
-    face_to_batch_reshard as _face_to_batch_reshard,
-    face_to_batch_reshard_supported as _face_to_batch_supported,
     batch_to_face_reshard,
+    concatenate_sharded_axis,
 )
 
 from .fh_interp import (
@@ -64,44 +63,25 @@ from .fh_interp import (
     admit_node_route,
     build_fH_R,
     coarse_start_block,
+    compile_and_price,
     log_top_block,
     newton_inv,
+    node_fourier,
     node_pair_table,
     node_route_map,
     require_newton_converged,
     start_columns,
     top_block_eigh,
 )
-from common.ws_images import pair_ws_code_fourier
 
 # ``logger``, not ``log``: ``compute_wfns_fi`` names its ``log_fn`` seam ``log``.
 logger = get_logger(__name__)
 
 
-#: Per-process cache of this module's small epilogue jits (``newton_inv`` and
-#: the bundle reshard), keyed by EVERY closed-over value: the mesh (by
-#: ``distrib_la.mesh_key``, which carries device identity, not ``id``), the
-#: extents and ``newton_inv``'s (a, n, shift).  The chunk kernel is not
-#: here: ``fh_interp.admit_node_route`` compiles it per call at the call's
-#: operands, as the admission prices it (the persistent compile cache serves a
-#: repeat).
-_WFNS_FI_KERNELS: dict = {}
-
-
-def _cached_kernel(key, build):
-    """The jit for ``key``, built once per process.
-
-    Deliberately a plain dict and not ``functools.lru_cache``: the key is
-    assembled by the caller from things an argument-keyed decorator cannot
-    see (closed-over constants), and an eviction policy would silently
-    reintroduce the retrace this exists to remove.  The tree's own prior art
-    is ``htransform._accum_G_cache`` / ``vq_interp._REFIT_KERNELS`` /
-    ``distrib_la.plan._SCAN_CACHE``; this is the same shape.
-    """
-    fn = _WFNS_FI_KERNELS.get(key)
-    if fn is None:
-        fn = _WFNS_FI_KERNELS[key] = build()
-    return fn
+@jax.jit
+def _newton_inv_real(f_params, lam):
+    """Single compiled Newton inverse over traced ``f_params = [a_f, n_f, shift]``."""
+    return newton_inv(f_params[0], f_params[1], f_params[2], lam.real)
 
 
 def _parse_kgrid_fine(spec) -> tuple[int, int, int]:
@@ -143,11 +123,6 @@ def uniform_kgrid_frac(kgrid: tuple[int, int, int],
     iz = (np.arange(nz, dtype=np.float64) + dz) / nz
     grid = np.stack(np.meshgrid(ix, iy, iz, indexing='ij'), axis=-1).reshape(-1, 3)
     return (grid + 0.5) % 1.0 - 0.5
-
-
-def _uniform_kgrid_frac(kgrid: tuple[int, int, int], shift=(0.0, 0.0, 0.0)) -> jax.Array:
-    """:func:`uniform_kgrid_frac` on the device (Γ-centred when ``shift`` is 0)."""
-    return jnp.asarray(uniform_kgrid_frac(kgrid, shift))
 
 
 #: The f-shoulder tripwire's floor on ``min_k |f(ε_b)| / max|f|``, over the
@@ -323,7 +298,9 @@ def _project_fine_wfns(lam, U, L, b_min, b_max, nspinor, n_mu, n_mu_out):
     every added centroid is exactly zero, independently of target pad data.
     """
     c = U[..., b_min:b_max]
-    nodal = (L @ c) / (-lam[..., None, b_min:b_max])
+    # Scale the skinny (..., rank, nb_fi) eigenvectors before multiplying by
+    # L (..., t_carrier, rank) — avoids a full (..., t_carrier, nb_fi) division pass.
+    nodal = L @ (c / (-lam[..., None, b_min:b_max]))
     if n_mu_out == n_mu:
         # Keep the original projection when its physical width already tiles.
         targets = nodal[..., :nspinor*n_mu, :].reshape(
@@ -512,51 +489,14 @@ def compute_wfns_fi(
 
     # ── q-points (uniform fine grid or explicit list), padded to batch ───
     if q_list is None:
-        q_all = _uniform_kgrid_frac(kgrid_fine, kgrid_shift)
+        q_all_np = uniform_kgrid_frac(kgrid_fine, kgrid_shift)
     else:
-        q_all = jnp.asarray((q_list + 0.5) % 1.0 - 0.5)
+        q_all_np = (np.asarray(q_list, dtype=np.float64) + 0.5) % 1.0 - 0.5
     n_pad = padded_axis(nq, bs, name="BSE setup q batch").pad
-    q_pad = (jnp.concatenate([q_all, jnp.zeros((n_pad, 3), dtype=q_all.dtype)])
-             if n_pad else q_all)
-    q_pad = jax.device_put(q_pad, rep)
+    q_pad_np = (np.pad(q_all_np, ((0, int(n_pad)), (0, 0)))
+                if n_pad else q_all_np)
+    q_pad = device_put_process_local(q_pad_np, rep)
     px, py = int(mesh_xy.shape['x']), int(mesh_xy.shape['y'])
-
-    # ── The (i,j)-face → q-batch reshard of the q-batched route, STAGED ──
-    # Built HERE, outside every jit: the factory issues a collective
-    # (``warm_mesh_cliques``) and so runs synchronously on every rank.  A
-    # single ``with_sharding_constraint`` {1,px,py} -> {ndev,1,1} lowers as
-    # replicate-then-repartition, the WHOLE (bs, rank, rank) batch on every
-    # device ("Involuntary full rematerialization", job 7882974); the staged
-    # pair of single-axis all_to_alls keeps every intermediate one shard
-    # (job 7883154: P=64 231 -> 146 s).  ``bs`` is padded to ndev above.
-    _stage_q = {}
-    for extent in {rank, int(L_R.shape[1])}:
-        _stage_q[extent] = (_face_to_batch_reshard(mesh_xy, axes=('x', 'y'))
-                            if _face_to_batch_supported(
-                                mesh_xy, (bs, extent, rank), axes=('x', 'y'))
-                            else None)
-
-    face_pin = lambda x: jax.lax.with_sharding_constraint(
-        x, _fit(mesh_xy, P(None, 'x', 'y'), x.shape, "bse_setup.X_q(face)"))
-
-    def _fourier(q, X_R, code, route, hermitian=True):
-        """X_q = Σ_R Σ_T w_ij e^{-2πi q·(R+LT)} X_R (per-pair WS images) for
-        a q batch: face tiles, local over R; on the q-batched route then the
-        staged face→q exchange (each rank: whole matrices of its q rows),
-        after which the Hermitian transpose is local; on the face route the
-        batch (one q) stays tiled and the transpose is a face collective."""
-        X_q = face_pin(pair_ws_code_fourier(X_R, ws_table, q, code=code,
-                                            pin=face_pin))
-        if route == "q-batched":
-            stage = _stage_q[int(X_q.shape[1])]
-            X_q = (stage(X_q) if stage is not None else
-                   jax.lax.with_sharding_constraint(X_q, _fit(
-                       mesh_xy, P(('x', 'y'), None, None), X_q.shape,
-                       "bse_setup.X_q(qbatch)")))
-        if not hermitian:
-            return X_q
-        out = 0.5 * (X_q + jnp.swapaxes(X_q, -1, -2).conj())
-        return out if route == "q-batched" else face_pin(out)
 
     def _project(lam, U, L, b_min, b_max):
         """Band-window slice + ψ_n,q(r_μ) = [L_q c_n,q]_μ / (−lam_n).
@@ -590,18 +530,24 @@ def compute_wfns_fi(
                 if route == "q-batched":
                     x0 = jax.lax.with_sharding_constraint(x0, q_batch_x0)
                 lam, U, steps, res = top_block_eigh(
-                    _fourier(q, fH_R, code, route), x0, (b_min, b_max))
-                L = _fourier(q, L_R, target_code, route, hermitian=False)
+                    node_fourier(q, fH_R, code, ws_table, mesh_xy, route=route),
+                    x0, (b_min, b_max))
+                L = node_fourier(q, L_R, target_code, ws_table, mesh_xy,
+                                 route=route, hermitian=False)
                 lam, psi, c = _project(lam, U, L, b_min, b_max)
                 return lam, psi, c if return_coeffs else None, steps, res
             return node_route_map(route, one, q_batch)
         return _chunk
 
+    _mesh_id = _mesh_key(mesh_xy)
     route, _chunk = admit_node_route(
         f"htransform fine-q fH(q) top block ({rank}^2, q-chunk {bs})",
         _program, (q_pad[:bs], fH_R, L_R, ws_code, ws_target, ctilde,
                    columns), rank=rank, mesh_xy=mesh_xy,
-        routes=("face",) if use_low_mem_eigh else NODE_ROUTES)
+        routes=("face",) if use_low_mem_eigh else NODE_ROUTES,
+        cache_key=("bse_setup_chunk", _mesh_id, tuple(int(v) for v in kgrid_co),
+                   int(b_min), int(b_max), int(nspinor), int(n_mu),
+                   int(mu_out), bool(return_coeffs), ws_table["_cache_key"]))
     log(f"  fH_q route {route}: {nq} q in {q_pad.shape[0] // bs} chunk(s) of "
         f"{bs}" + (f" ({bs // _ndev} whole ({rank}, {rank}) matrices per rank)"
                    if route == "q-batched" else
@@ -628,34 +574,33 @@ def compute_wfns_fi(
             dt = time.time() - t_loop
             log(f"    fH_q top-block {done}/{nq} q  {dt:.0f}s  "
                 f"{1e3 * dt / max(done, 1):.0f} ms/q")
+    _stats_host = jax.device_get(block_stats)
     log_top_block(log, f"fine-grid fH_q, returned bands [{b_min}, {b_max})",
                   nb_co,
-                  [np.asarray(s) for s, _ in block_stats],
-                  [np.asarray(r) for _, r in block_stats])
+                  [s for s, _ in _stats_host],
+                  [r for _, r in _stats_host])
     del fH_R, L_R
-    # Retain the legal q carrier until the explicit-output epilogue. An
-    # eager ragged [:nq] can drop q sharding and replicate the full payload.
-    lam_fi = jnp.concatenate(lam_chunks, axis=0)
-    psi_fi = jnp.concatenate(psi_chunks, axis=0)
-    coeffs_fi = (jnp.concatenate(c_chunks, axis=0)
-                 if return_coeffs else None)
-    jax.block_until_ready((lam_fi, psi_fi, coeffs_fi))
+    # Retain the legal q carrier until the explicit-output epilogue.  When a
+    # single chunk covers all q, avoid an extra full-payload copy and sync;
+    # when joining multiple chunks along the sharded q axis, use
+    # concatenate_sharded_axis so psi/coeffs stay split across all ranks.
+    if len(lam_chunks) == 1:
+        lam_fi, psi_fi = lam_chunks[0], psi_chunks[0]
+        coeffs_fi = c_chunks[0] if return_coeffs else None
+    else:
+        lam_fi = jnp.concatenate(lam_chunks, axis=0)
+        psi_fi = concatenate_sharded_axis(
+            psi_chunks, 0, mesh_xy, P(('x', 'y'), None, None, None))
+        coeffs_fi = (concatenate_sharded_axis(
+            c_chunks, 0, mesh_xy, P(('x', 'y'), None, None))
+            if return_coeffs else None)
+        jax.block_until_ready((lam_fi, psi_fi, coeffs_fi))
     del lam_chunks, psi_chunks, c_chunks, lam_s, psi_s, c_s
-    _mesh_id = _mesh_key(mesh_xy)
 
     # ── Newton-invert lam_fi → DFT-equivalent energies ───────────────────
-    # (a_f, n_f, shift) are TRACE CONSTANTS here, not arguments, so they are
-    # in the key: two decks that differ only in their f-transform parameters
-    # must not share this executable.
-    def _build_inv():
-        @jax.jit
-        def _inv(lam):
-            return newton_inv(a_f, n_f, shift, lam.real)
-        return _inv
-
-    energies_fi, inverse_residual = _cached_kernel(
-        ("inv", _mesh_id, float(a_f), float(n_f), float(shift)),
-        _build_inv)(lam_fi)
+    f_params_dev = device_put_process_local(
+        np.array([a_f, n_f, shift], dtype=np.float64), rep)
+    energies_fi, inverse_residual = _newton_inv_real(f_params_dev, lam_fi)
     require_newton_converged(
         float(inverse_residual), where="compute_wfns_fi")
 
@@ -708,19 +653,17 @@ def compute_wfns_fi(
         return _make_bundle
 
     # Every closed-over carrier/output choice belongs to this geometry key.
-    program = _cached_kernel(
-        ("make_bundle", _mesh_id, int(nq), int(nb_fi), int(nspinor),
-         int(mu_out), int(rank), bool(return_coeffs)), _build_bundle)
+    bundle_key = ("make_bundle", _mesh_id, int(nq), int(nb_fi), int(nspinor),
+                  int(mu_out), int(rank), bool(return_coeffs))
     arguments = (psi_fi, energies_fi, lam_fi, coeffs_fi)
-    executable = program.lower(*arguments).compile()
-    from runtime.aot_memory import agreed_chunk, compiled_new_bytes
+    executable, needed = compile_and_price(bundle_key, _build_bundle, arguments)
     from lxkit import memory
-    needed = -agreed_chunk(-compiled_new_bytes(executable))
     memory.admit('fine wavefunction bundle', (('staged q/centroid redistribution',
         memory.priced(0, 'compiled fine-wavefunction epilogue',
             spread=needed*int(mesh_xy.size), ranks=int(mesh_xy.size))),),
         memory.room(bucketed=False))
     psi_rmu_Y, psi_rmuT_X, energies_fi, lam_fi, coeffs_fi = executable(*arguments)
+    del arguments, psi_fi
 
     log(f"  bundle: psi_rmu_Y={psi_rmu_Y.shape}, psi_rmuT_X={psi_rmuT_X.shape}")
     out = SimpleNamespace(
@@ -732,5 +675,5 @@ def compute_wfns_fi(
     )
     if return_coeffs:
         out.coeffs_fi = coeffs_fi
-    out.q_frac = np.asarray(q_all, dtype=np.float64)
+    out.q_frac = q_all_np
     return out

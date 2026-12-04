@@ -22,12 +22,15 @@ from functools import partial
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax import lax, shard_map
 from jax.sharding import NamedSharding, PartitionSpec as P
 
+from common.collectives import device_put_process_local
 from common.fft_helpers import make_flat_k_ifftn
 from gw.qsgw_head import rotate_velocity_to_qp
 from runtime.padding import pad_axis, padded_axis
-from distrib_la import eigh_local
+from distrib_la import eigh_local, mesh_key as _mesh_key
+from .fh_interp import _cached as _cached_kernel
 
 PAULI = np.array([[[0, 1], [1, 0]],
                   [[0, -1j], [1j, 0]],
@@ -77,7 +80,7 @@ def magnetization_axis(wfn):
 
 
 def _character_table(row_labels, channels):
-    """(n_op, R, R) projectors on the atomic rows of each ``[element:]l``."""
+    """(n_op, R) real 0/1 diagonal masks on the atomic rows of each ``[element:]l``."""
     ops = []
     for spec in channels:
         element, _, letter = spec.rpartition(":")
@@ -89,36 +92,44 @@ def _character_table(row_labels, channels):
         if not mask.any():
             raise ValueError(f"orbital channel {spec!r}: no PP_PSWFC row "
                              f"(have {sorted({(l[1], l[2]) for l in row_labels})})")
-        ops.append(np.diag(mask).astype(np.complex128))
+        ops.append(mask)
     return np.stack(ops)
+
+
+def _apply_spin(psi, gvec, gmask, kvec):
+    """Elementwise Pauli action ``sigma_a psi`` (avoids 2x2 GEMM + zeros)."""
+    p0, p1 = psi[:, 0, :], psi[:, 1, :]
+    sx = jnp.stack((p1, p0), axis=1)
+    sy = jnp.stack((-1j * p1, 1j * p0), axis=1)
+    sz = jnp.stack((p0, -p1), axis=1)
+    return jnp.stack((sx, sy, sz), axis=-1)
 
 
 def _spin_operator(geom):
     """``sigma_a psi``: spinor mixing, diagonal in G (a sweep ``apply_g``)."""
     from common.mtxel_sweep import Operator
-    return Operator(
-        apply_g=lambda psi, gvec, gmask, kvec, pauli: jnp.einsum(
-            "ast,ntg->nsga", pauli, psi),
-        ncomp=3, consts=(jnp.asarray(PAULI),), key=("spin", geom.ngkmax))
+    return Operator(apply_g=_apply_spin, ncomp=3, consts=(),
+                    key=("spin", geom.ngkmax))
 
 
-def _character_operator(geom, setup, table):
-    """``sum_rq |Zt_r> T_o,rq <Zt_q| psi`` on the Loewdin rows ``Zt``.
+def _character_operator(geom, setup, mask):
+    """``sum_r |Zt_r> M_o,r <Zt_r| psi`` on the Loewdin rows ``Zt``.
 
     Band layout (a sweep ``apply``): the Loewdin overlap needs all of G.
     """
     from common.mtxel_sweep import Operator
     from psp import vnl_ops
 
-    def apply(psi_n, gvec, gmask, bidx, kvec, tab):
+    def apply(psi_n, gvec, gmask, bidx, kvec, m):
         Z = vnl_ops.build_vnl_kdata_traced(kvec, gvec, setup).Z * gmask[None, :]
         lam, U = eigh_local(jnp.conj(Z) @ Z.T)
         Zt = ((U / jnp.sqrt(lam)[None, :]) @ jnp.conj(U.T)).T @ Z
         proj = jnp.einsum("rG,nsG->rsn", jnp.conj(Zt), psi_n[0])
-        return jnp.einsum("rG,orq,qsn->nsGo", Zt, tab, proj,
-                          optimize=True)[None]
+        # Diagonal real mask on r: elementwise scale instead of (n_op, R, R) matmul.
+        masked = m[:, :, None, None] * proj[None]
+        return jnp.einsum("rG,orsn->nsGo", Zt, masked, optimize=True)[None]
 
-    return Operator(apply=apply, ncomp=int(table.shape[0]), consts=(table,),
+    return Operator(apply=apply, ncomp=int(mask.shape[0]), consts=(mask,),
                     key=("atomic_character", geom.ngkmax, id(setup)))
 
 
@@ -199,6 +210,54 @@ def stored_velocity(path, *, wfn, wfn_path, sym, mesh, band_range=None):
     return parents, energies[rows], label
 
 
+@partial(jax.jit, static_argnames=("width_ry",))
+def _orbital_totals_jit(parents, energies, mu_ry, deps_tol_ry, *,
+                        width_ry: float):
+    """Per-parent modern-theory orbital magnetization (one cached compile)."""
+    from psp.orbital_response import orbital_magnetization
+
+    def _one(x):
+        return orbital_magnetization(
+            x[0], x[1], mu_ry=mu_ry, width_ry=width_ry,
+            deps_tol_ry=deps_tol_ry)
+
+    return lax.map(_one, (parents, energies))
+
+
+def operator_diagonals(ops, nb_fit: int, mesh):
+    """Real band diagonals ``(n_op, nk, nb_fit)`` without gathering ``(nb, nb)``."""
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    sh = getattr(ops, "sharding", None)
+    spec = (tuple(sh.spec) + (None,) * (ops.ndim - len(tuple(sh.spec)))
+            if isinstance(sh, NamedSharding) else (None,) * ops.ndim)
+    sharded_xy = (px == py and int(mesh.size) > 1 and spec[-2:] == ("x", "y")
+                  and ops.shape[-2] % px == 0 and ops.shape[-1] % py == 0)
+
+    def _build():
+        rep = NamedSharding(mesh, P())
+        if not sharded_xy:
+            @partial(jax.jit, out_shardings=rep)
+            def _diag(x):
+                return jnp.diagonal(x, axis1=2, axis2=3)[:, :, :nb_fit].real
+            return _diag
+
+        def _local_diag(tile):
+            d = jnp.diagonal(tile, axis1=2, axis2=3).real
+            owned = jnp.where(lax.axis_index("x") == lax.axis_index("y"), d, 0.0)
+            return lax.psum(owned, "y")  # exact-reduce: one diagonal owner rx==ry per block
+
+        sm = shard_map(_local_diag, mesh=mesh, in_specs=P(None, None, "x", "y"),
+                       out_specs=P(None, None, "x"), check_vma=False)
+
+        @partial(jax.jit, out_shardings=rep)
+        def _diag(x):
+            return sm(x)[:, :, :nb_fit]
+        return _diag
+
+    return _cached_kernel(("op_diag", _mesh_key(mesh), int(nb_fit), sharded_xy),
+                          _build)(ops)
+
+
 def orbital_totals(parents, energies, sym, *, nelec, width_ry, deps_tol_ry):
     """Per-cell modern-theory orbital moment from parent rows, in mu_B.
 
@@ -211,7 +270,6 @@ def orbital_totals(parents, energies, sym, *, nelec, width_ry, deps_tol_ry):
     mean energy of the highest stored band.
     """
     from gw.efermi import solve_smearing_occupations
-    from psp.orbital_response import orbital_magnetization
     weights = np.bincount(np.asarray(sym.irr_idx_k),
                           minlength=len(energies)) / float(sym.nk_tot)
     E = np.sort(energies, axis=1)
@@ -235,9 +293,10 @@ def orbital_totals(parents, energies, sym, *, nelec, width_ry, deps_tol_ry):
         raise ValueError(
             f"GATE orbital_totals_empty_band: no band of the {nb} lies wholly "
             f"above mu = {mu:.6f} Ry + 10 kT; fix: raise ncond")
-    m_k = jax.jit(lambda v, e: jax.lax.map(lambda x: orbital_magnetization(
-        *x, mu_ry=mu, width_ry=width_ry or 0.0, deps_tol_ry=deps_tol_ry),
-        (v, e)))(parents, energies)
+    m_k = _orbital_totals_jit(
+        parents, energies, jnp.asarray(mu, dtype=jnp.float64),
+        jnp.asarray(deps_tol_ry, dtype=jnp.float64),
+        width_ry=float(width_ry or 0.0))
     rows = np.asarray(sym.active_symmetry_rows, dtype=np.int32)
     projector = np.asarray(sym.cartesian_action(
         rows, axial=True, time_odd=True), dtype=np.float64).mean(axis=0)
@@ -266,23 +325,36 @@ def path_orbital_moments(parents, sym, window, source_coefficients,
                                       deps_tol_ry=deps_tol_ry)[0])
 
 
-def _operator_R(operator_cart, source_coefficients, kgrid, mesh):
+def _operator_R_ifft_kernel(mesh, kgrid):
+    kgrid_t = tuple(int(v) for v in kgrid)
+
+    def _build():
+        inverse = make_flat_k_ifftn(
+            mesh, kgrid_t, P(None, None, None, None, "x", "y"), norm="backward")
+
+        @partial(jax.jit, out_shardings=NamedSharding(mesh, P(None, "x", "y")))
+        def _ifft_one(value):
+            return inverse(jnp.moveaxis(value, 0, 1))[:, 0]
+        return _ifft_one
+
+    return _cached_kernel(("operator_R_ifft", _mesh_key(mesh), kgrid_t), _build)
+
+
+def _operator_R(operator_cart, source_coefficients, kgrid, mesh, *,
+                _conj_padded_coefficients=None):
     """Lattice image ``(nk, rank, rank)`` of ONE band operator ``(1,k,n,n)``.
 
     The shared two-sided contraction is ``U^H O U``; here ``U = conj(C)``,
     giving ``C^T O C^*`` since ``C[k,n,a] = <B_a|psi_kn>``.  Sharded
     ``P(None,'x','y')`` like ``fH_R``.
     """
-    coefficients = pad_axis(
-        source_coefficients, operator_cart.shape[-1], axis=1).array
+    if _conj_padded_coefficients is None:
+        coefficients = pad_axis(
+            source_coefficients, operator_cart.shape[-1], axis=1).array
+        _conj_padded_coefficients = jnp.conj(coefficients)
     operator_basis = rotate_velocity_to_qp(
-        operator_cart, jnp.conj(coefficients), mesh=mesh)
-    inverse = make_flat_k_ifftn(
-        mesh, tuple(kgrid), P(None, None, None, None, 'x', 'y'),
-        norm='backward')
-    return jax.jit(
-        lambda value: inverse(jnp.moveaxis(value, 0, 1))[:, 0],
-        out_shardings=NamedSharding(mesh, P(None, 'x', 'y')))(operator_basis)
+        operator_cart, _conj_padded_coefficients, mesh=mesh)
+    return _operator_R_ifft_kernel(mesh, kgrid)(operator_basis)
 
 
 def _check_shapes(operator_cart, source_coefficients, kgrid):
@@ -352,22 +424,49 @@ def interpolate_band_operator(operator_cart, source_coefficients,
                 (nq_carrier,) + out.shape[2:])
         return _scan
 
-    q_tab = jnp.asarray(q_tab)
+    q_tab = device_put_process_local(q_tab, NamedSharding(mesh, P()))
+    conj_padded = jnp.conj(pad_axis(
+        source_coefficients, operator_cart.shape[-1], axis=1).array)
+    scan_cache_key = (
+        "orbital_path_op", _mesh_key(mesh), int(rank), int(nq_carrier),
+        int(n_pass), table["_cache_key"])
     parts, scan = [], None
     for a in range(operator_cart.shape[0]):
-        operator_R = _operator_R(operator_cart[a:a + 1], source_coefficients,
-                                 kgrid, mesh)
+        operator_R = _operator_R(
+            operator_cart[a:a + 1], source_coefficients, kgrid, mesh,
+            _conj_padded_coefficients=conj_padded)
         if image_record_fn is not None:
             image_record_fn(a, operator_R)
         if scan is None:
             _, scan = admit_node_route(
                 f"band operator on the path ({rank}^2)", _program,
                 (q_tab, path_coefficients, operator_R, table["code"]),
-                rank=rank, mesh_xy=mesh)
+                rank=rank, mesh_xy=mesh, cache_key=scan_cache_key)
         parts.append(jax.block_until_ready(
             scan(q_tab, path_coefficients, operator_R, table["code"])))
-        del operator_R
+        operator_R.delete()
     return jnp.stack(parts, axis=1)
+
+
+def _grid_moments_expect_kernel(mesh, route: str, table: dict):
+    def _build():
+        @partial(jax.jit, out_shardings=NamedSharding(mesh, P(None, ("x", "y"), None)))
+        def _expect(O_R, V, code, Qz):
+            from bandstructure.fh_interp import node_fourier, node_route_map
+
+            def one(qz, v):
+                return jnp.einsum("qan,qab,qbn->qn", jnp.conj(v),
+                                  node_fourier(qz, O_R, code, table, mesh, route=route),
+                                  v, optimize=True).real
+
+            _, D = jax.lax.scan(
+                lambda _, xs: (None, node_route_map(route, one, *xs)),
+                None, (Qz, V), unroll=1)
+            return D
+        return _expect
+
+    return _cached_kernel(("grid_moments_expect", _mesh_key(mesh), route,
+                           table["_cache_key"]), _build)
 
 
 def grid_moments(fH_R, f_params, operator_R_builders, kgrid, grid,
@@ -396,6 +495,7 @@ def grid_moments(fH_R, f_params, operator_R_builders, kgrid, grid,
                           spec=P(('x', 'y'), None, None), axis=0).carrier
     plane_q = NamedSharding(mesh, P(None, ('x', 'y'), None))
     plane_v = NamedSharding(mesh, P(None, ('x', 'y'), None, None))
+    rep = NamedSharding(mesh, P())
     table = node_pair_table(B_at_mu, kgrid, mesh)
     code = table["code"]
     # q of every plane in C order (row i*Ny + j), zero-padded to the carrier.
@@ -404,21 +504,21 @@ def grid_moments(fH_R, f_params, operator_R_builders, kgrid, grid,
     Qz = np.zeros((Nz, carrier, 3))
     Qz[:, :n_plane, :2] = ij[None]
     Qz[:, :n_plane, 2] = (np.arange(Nz) / Nz)[:, None]
-    Qz = jnp.asarray(Qz)
-
-    rep = NamedSharding(mesh, P())
+    Qz = device_put_process_local(Qz, rep)
+    f_params_dev = device_put_process_local(
+        np.array([a_f, n_f, shift], dtype=np.float64), rep)
     rank = int(fH_R.shape[-1])
 
     def _solve_program(route):
         @partial(jax.jit, out_shardings=(plane_q, plane_v, rep, rep, rep))
-        def _solve(fH_R, code, ctilde, columns):
+        def _solve(fH_R, code, ctilde, columns, Qz, fp):
             def one(qz):
                 x0 = coarse_start_block(ctilde, kgrid, qz, columns)
                 values, vectors, steps, block_res = top_block_eigh(
                     node_fourier(qz, fH_R, code, table, mesh, route=route),
                     x0, (0, n_states))
                 energies, residual = newton_inv(
-                    a_f, n_f, shift, values[:, :n_states].real)
+                    fp[0], fp[1], fp[2], values[:, :n_states].real)
                 return (energies, vectors[:, :, :n_states], residual, steps,
                         block_res)
 
@@ -430,36 +530,29 @@ def grid_moments(fH_R, f_params, operator_R_builders, kgrid, grid,
             return E, V, jnp.max(res), jnp.max(steps), jnp.max(block_res)
         return _solve
 
-    columns = jax.device_put(jnp.asarray(start_columns(
-        rank, int(ctilde.shape[1]))), rep)
+    columns = device_put_process_local(start_columns(
+        rank, int(ctilde.shape[1])), rep)
     route, _solve = admit_node_route(
         f"moment grid fH(q) top block ({rank}^2)", _solve_program,
-        (fH_R, code, ctilde, columns), rank=rank, mesh_xy=mesh)
+        (fH_R, code, ctilde, columns, Qz, f_params_dev), rank=rank,
+        mesh_xy=mesh,
+        cache_key=("grid_moments_solve", _mesh_key(mesh),
+                   tuple(int(v) for v in kgrid), int(n_states),
+                   table["_cache_key"]))
+    _expect = _grid_moments_expect_kernel(mesh, route, table)
 
-    @partial(jax.jit, out_shardings=plane_q)
-    def _expect(O_R, V, code):
-        def one(qz, v):
-            return jnp.einsum('qan,qab,qbn->qn', jnp.conj(v),
-                              node_fourier(qz, O_R, code, table, mesh,
-                                           route=route), v,
-                              optimize=True).real
-
-        def one_pass(_, xs):
-            return None, node_route_map(route, one, *xs)
-
-        _, D = jax.lax.scan(one_pass, None, (Qz, V), unroll=1)
-        return D
-
-    E, V, residual, steps, block_res = _solve(fH_R, code, ctilde, columns)
+    E, V, residual, steps, block_res = _solve(
+        fH_R, code, ctilde, columns, Qz, f_params_dev)
     if log_fn is not None:
+        steps_h, block_res_h = jax.device_get((steps, block_res))
         log_top_block(log_fn, "moments grid", int(ctilde.shape[1]),
-                      np.asarray(steps), np.asarray(block_res))
+                      steps_h, block_res_h)
     jax.block_until_ready(E)
     fH_R.delete()
     D = []
     for build in operator_R_builders:
         O_R = build()
-        D.append(jax.block_until_ready(_expect(O_R, V, code)))
+        D.append(jax.block_until_ready(_expect(O_R, V, code, Qz)))
         O_R.delete()
     del V
     D = jnp.stack(D)

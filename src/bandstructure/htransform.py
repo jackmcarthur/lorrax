@@ -235,8 +235,8 @@ def band_character_and_moments(*, colors, moments_grid, velocity, wfn, sym,
     from .fh_interp import build_fH_R, require_newton_converged
     from .orbital import (band_operators, grid_moments, occupied_sums,
                           interpolate_band_operator, magnetization_axis,
-                          orbital_totals, path_orbital_moments,
-                          stored_velocity, _operator_R)
+                          operator_diagonals, orbital_totals,
+                          path_orbital_moments, stored_velocity, _operator_R)
 
     report.heading("Band character and moments")
     log = report.emit
@@ -287,8 +287,7 @@ def band_character_and_moments(*, colors, moments_grid, velocity, wfn, sym,
                 f"{m[2]:+.5f}); along n: {float(axis @ m):+.5f}"]
 
     # Coarse-grid sums: a direct (uninterpolated) check of the grid route.
-    diag = np.asarray(gather_to_host(
-        jnp.diagonal(ops, axis1=2, axis2=3)))[:, :, :nb_fit].real
+    diag = np.asarray(gather_to_host(operator_diagonals(ops, nb_fit, mesh)))
     E_k = np.asarray(gather_to_host(enk_sigma), dtype=np.float64).T
     mu_c, sigma_c, _ = occupied_sums(E_k, diag[:3], nelec, kT)
     for line in spin_lines(f"coarse {kgrid[0]}x{kgrid[1]}x{kgrid[2]}",
