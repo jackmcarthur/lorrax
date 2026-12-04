@@ -13,7 +13,7 @@ from lxkit import ordered_psum
 import jax.numpy as jnp
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
-from common.collectives import device_put_process_local
+from common.collectives import device_put_process_local, gather_to_host
 from common.log import get_logger
 
 log = get_logger(__name__)
@@ -247,23 +247,40 @@ def finite_q0_epsinv_head(
     mesh_xy: Mesh,
 ):
     """Return the full finite-q ``epsilon^{-1}_{00}``, including wings; see docs/theory/bispinor-gw.md#head."""
-    chi = jnp.asarray(chi_q0) * jnp.asarray(
-        chi_prefactor, dtype=jnp.asarray(chi_q0).dtype)
-    W = jnp.asarray(W_q0)
-    g = jnp.asarray(g_head_q0)
+    sh_xy = NamedSharding(mesh_xy, P(None, "x", "y"))
     sh_x = NamedSharding(mesh_xy, P(None, "x"))
     sh_y = NamedSharding(mesh_xy, P(None, "y"))
     sh_q = NamedSharding(mesh_xy, P(None))
+    # Keep chi_q0 unscaled: scale the O(N_mu) matvec output instead of copying
+    # the entire (q, N_mu, N_mu) susceptibility matrix.
+    chi = jax.lax.with_sharding_constraint(jnp.asarray(chi_q0), sh_xy)
+    W = jax.lax.with_sharding_constraint(jnp.asarray(W_q0), sh_xy)
+    pref = jnp.asarray(chi_prefactor, dtype=chi.dtype)
+    g = jnp.asarray(g_head_q0)
     u_x = jax.lax.with_sharding_constraint(jnp.conj(g), sh_x)
     u_y = jax.lax.with_sharding_constraint(jnp.conj(g), sh_y)
     r_x = jax.lax.with_sharding_constraint(g, sh_x)
-    chi_u_x = jnp.einsum("qmn,qn->qm", chi, u_y, optimize=True)
+
+    @functools.partial(
+        shard_map, mesh=mesh_xy,
+        in_specs=(P(None, "x", "y"), P(None, "y")),
+        out_specs=P(None, "x"), check_vma=False)
+    def _matvec(M_loc, v_loc):
+        return ordered_psum(jnp.einsum("qmn,qn->qm", M_loc, v_loc, optimize=True), "y")
+
+    @functools.partial(
+        shard_map, mesh=mesh_xy,
+        in_specs=(P(None, "x"), P(None, "x")),
+        out_specs=P(None), check_vma=False)
+    def _dot(a_loc, b_loc):
+        return ordered_psum(jnp.einsum("qm,qm->q", a_loc, b_loc, optimize=True), "x")
+
+    chi_u_x = pref * _matvec(chi, u_y)
     chi_u_y = jax.lax.with_sharding_constraint(chi_u_x, sh_y)
-    W_chi_u_x = jnp.einsum("qmn,qn->qm", W, chi_u_y, optimize=True)
-    l_x = u_x + W_chi_u_x
-    l_y = jax.lax.with_sharding_constraint(l_x, sh_y)
-    chi_l_x = jnp.einsum("qmn,qn->qm", chi, l_y, optimize=True)
-    response = jnp.einsum("qm,qm->q", r_x, chi_l_x, optimize=True)
+    W_chi_u_x = _matvec(W, chi_u_y)
+    l_y = jax.lax.with_sharding_constraint(u_x + W_chi_u_x, sh_y)
+    chi_l_x = pref * _matvec(chi, l_y)
+    response = _dot(r_x, chi_l_x)
     epsinv = 1.0 + jnp.asarray(v_bare, dtype=response.dtype) * response
     return jax.lax.with_sharding_constraint(epsinv, sh_q)
 
@@ -1146,14 +1163,47 @@ def _photon_q0_factor_orbit(left, right, *, layout, plans, mesh_xy):
 
 @functools.partial(jax.jit, static_argnames=("mesh_xy",))
 def _fold_photon_q0_response(S_direct, Y_x, W_gamma, Z_y, volume, *, mesh_xy):
-    """Fold four coordinate pairs in order through one resident distributed body."""
-    def pair(S_effective, index):
-        a, b = index // 2, index % 2
-        folded = fold_small_head_wings_sharded(
-            S_direct[a, b], Y_x[a], W_gamma, Z_y[b], volume, mesh_xy=mesh_xy)
-        return S_effective.at[a, b].set(folded), None
-    S_effective, _ = jax.lax.scan(pair, S_direct, jnp.arange(4), unroll=1)
+    """Fold all four (a, b) coordinate pairs in ONE pass over the resident body."""
+    def _local(s_direct, y_local, w_local, z_local, vol):
+        yw = jnp.einsum("aAm,mn->aAn", y_local, w_local, optimize=True)
+        local = jnp.einsum("aAn,bnB->abAB", yw, z_local, optimize=True)
+        return s_direct + ordered_psum(local, ("x", "y")) / vol
+
+    S_effective = shard_map(
+        _local,
+        mesh=mesh_xy,
+        in_specs=(P(None, None, None, None), P(None, None, "x"), P("x", "y"),
+                  P(None, "y", None), P()),
+        out_specs=P(None, None, None, None),
+        check_vma=False,
+    )(S_direct, Y_x, W_gamma, Z_y, jnp.asarray(volume))
     return canonicalize_static_gauge_q2_tensor(S_effective)
+
+
+@functools.partial(jax.jit, static_argnames=("mesh_xy",))
+def _fold_photon_q0_from_yw(S_direct, YW_y, Z_y, volume, *, mesh_xy):
+    """Fold ``S_direct + (Y W) Z / Omega`` in O(N_body) using already-computed ``YW_y``."""
+    def _local(s_direct, yw_local, z_local, vol):
+        local = jnp.einsum("aAj,bjB->abAB", yw_local, z_local, optimize=True)
+        return s_direct + ordered_psum(local, "y") / vol
+
+    S_effective = shard_map(
+        _local,
+        mesh=mesh_xy,
+        in_specs=(P(None, None, None, None), P(None, None, "y"),
+                  P(None, "y", None), P()),
+        out_specs=P(None, None, None, None),
+        check_vma=False,
+    )(S_direct, YW_y, Z_y, jnp.asarray(volume))
+    return canonicalize_static_gauge_q2_tensor(S_effective)
+
+
+@functools.partial(jax.jit, static_argnames=("mesh_xy",))
+def _scale_photon_right_rows(mat, basis_y, inv_volume, *, mesh_xy):
+    """Compute ``(mat @ basis_y) / volume`` on the resident ``P(None, 'y')`` shard."""
+    return jax.lax.with_sharding_constraint(
+        jnp.einsum("AB,Bj->Aj", mat, basis_y, optimize=True) * inv_volume,
+        NamedSharding(mesh_xy, P(None, "y")))
 
 
 def complete_static_slab_photon_q0(
@@ -1192,12 +1242,13 @@ def complete_static_slab_photon_q0(
     cell_volume = float(cubature_receipt.cell_volume)
 
     W_gamma = W_packed[0]
-    S_effective = _fold_photon_q0_response(
-        response.S_direct, response.Y_x, W_gamma, response.Z_y,
-        float(cell_volume), mesh_xy=mesh_xy)
+    # Compute the wing halves once, then fold S_effective from YW_y @ Z_y in
+    # O(N_body) instead of four separate O(N_body^2 / P) passes over W_gamma.
     YW_y, WZ_x = small_head_wing_halves_sharded(
         response.Y_x, W_gamma, response.Z_y, mesh_xy=mesh_xy)
-    jax.block_until_ready((S_effective, YW_y, WZ_x))
+    S_effective = _fold_photon_q0_from_yw(
+        response.S_direct, YW_y, response.Z_y, float(cell_volume),
+        mesh_xy=mesh_xy)
     effective_ward, effective_hermiticity = static_gauge_tensor_residuals(
         S_effective)
     if effective_ward > _STATIC_GAUGE_WARD_RESIDUAL_MAX:
@@ -1313,16 +1364,16 @@ def complete_static_slab_photon_q0(
         mixed_error_ratios=mixed_error_ratios)
 
     dtype = V_packed.dtype
+    np_dtype = np.dtype(dtype)
     sh_x = NamedSharding(mesh_xy, P(None, "x"))
-    sh_y = NamedSharding(mesh_xy, P(None, "y"))
-    volume = jnp.asarray(float(cell_volume), dtype=jnp.float64)
+    rep = NamedSharding(mesh_xy, P())
+    inv_volume = device_put_process_local(
+        np.asarray(1.0 / float(cell_volume), dtype=np_dtype), rep)
     left_bare = jax.lax.with_sharding_constraint(
         jnp.conj(g0_X).astype(dtype), sh_x)
-    right_bare = jax.lax.with_sharding_constraint(
-        jnp.einsum(
-            "AB,Bj->Aj", jnp.asarray(D_mean, dtype=dtype), g0_Y,
-            optimize=True) / volume,
-        sh_y)
+    right_bare = _scale_photon_right_rows(
+        device_put_process_local(np.asarray(D_mean, dtype=np_dtype), rep),
+        g0_Y, inv_volume, mesh_xy=mesh_xy)
     images = _photon_q0_factor_orbit(
         left_bare, right_bare, layout=layout, plans=family_plans, mesh_xy=mesh_xy)
     V_packed = add_photon_q0_low_rank(
@@ -1336,20 +1387,27 @@ def complete_static_slab_photon_q0(
     )
     right_basis = (g0_Y, YW_y[0], YW_y[1])
     screened_pairs = []
+    # Factor sum_{u,v} O(L_u, R_{u,v}) = sum_u O(L_u, sum_v R_{u,v}) using
+    # additivity of the orbit transform (including conjugation) and outer
+    # product: 3 W_packed low-rank updates & orbit transforms instead of 9,
+    # while still recording all 9 individual pairs in StaticPhotonQ0FactorCarrier.
     for u in range(3):
-        for v in range(3):
-            right_rows = jax.lax.with_sharding_constraint(
-                jnp.einsum(
-                    "AB,Bj->Aj",
-                    jnp.asarray(moments_mean[u, v], dtype=dtype),
-                    right_basis[v], optimize=True) / volume,
-                sh_y)
-            images = _photon_q0_factor_orbit(left_basis[u], right_rows,
-                layout=layout, plans=family_plans, mesh_xy=mesh_xy)
-            W_packed = add_photon_q0_low_rank(
-                W_packed, layout, mesh_xy,
-                left_rows_X=images[0], right_rows_Y=images[1])
+        row_u = [
+            _scale_photon_right_rows(
+                device_put_process_local(
+                    np.asarray(moments_mean[u, v], dtype=np_dtype), rep),
+                right_basis[v], inv_volume, mesh_xy=mesh_xy)
+            for v in range(3)
+        ]
+        for right_rows in row_u:
             screened_pairs.append((left_basis[u], right_rows))
+        right_sum = row_u[0] + row_u[1] + row_u[2]
+        images = _photon_q0_factor_orbit(
+            left_basis[u], right_sum,
+            layout=layout, plans=family_plans, mesh_xy=mesh_xy)
+        W_packed = add_photon_q0_low_rank(
+            W_packed, layout, mesh_xy,
+            left_rows_X=images[0], right_rows_Y=images[1])
 
     evidence = StaticSlabPhotonHeadCompletion(
         bare_D_mean=D_mean,
@@ -2162,10 +2220,13 @@ class HeadSigmaDiag:
             for i in range(0, omega.size, step):
                 cells = slice(i, i + step)
                 d, fc = delta[:, cells], f[cells][None, None, :]
-                value[cells] = _head_pole_sum(d, f[cells], pole, pref)[0]
+                denom_p = d[None, :, :] + pole
+                denom_m = d[None, :, :] - pole
+                occ_term = fc / denom_p
+                emp_term = (1.0 - fc) / denom_m
+                value[cells] = np.sum(pref[:, None, None] * (occ_term + emp_term), axis=0)[0]
                 deriv[cells] = -np.sum(pref[:, None, None] * (
-                    fc / (d[None] + pole) ** 2 + (1.0 - fc) / (d[None] - pole) ** 2),
-                    axis=0)[0]
+                    occ_term / denom_p + emp_term / denom_m), axis=0)[0]
         return value.reshape(omega.shape), deriv.reshape(omega.shape)
 
     def select_k(self, select_rows) -> "HeadSigmaDiag":
@@ -2221,15 +2282,46 @@ def format_head_diagnostics(head: HeadGNParams, cell_volume: float) -> str:
 
 
 def _head_rank1_scalars(vhead, whead, cell_volume, omega_index, dtype):
-    """Resolve (v_scalar, w_scalar) = (head / V_cell) for a rank-1 update."""
+    """Resolve (v_scalar, w_scalar) = (head / V_cell) as host scalars for a rank-1 update."""
     inv_V = 1.0 / float(cell_volume)
-    v_scalar = (jnp.asarray(complex(vhead) * inv_V, dtype=dtype)
-                if vhead is not None else None)
+    np_dtype = np.dtype(dtype)
+    if vhead is None:
+        v_scalar = None
+    else:
+        v_val = gather_to_host(vhead) if isinstance(vhead, jax.Array) else vhead
+        v_scalar = np.asarray(complex(np.asarray(v_val).reshape(-1)[0]) * inv_V, dtype=np_dtype)
     if whead is None:
         return v_scalar, None
-    whead_arr = jnp.asarray(whead, dtype=jnp.complex128)
+    w_raw = gather_to_host(whead) if isinstance(whead, jax.Array) else whead
+    whead_arr = np.asarray(w_raw, dtype=np.complex128)
     w_val = whead_arr if whead_arr.ndim == 0 else whead_arr[omega_index]
-    return v_scalar, jnp.asarray(w_val * inv_V, dtype=dtype)
+    return v_scalar, np.asarray(complex(w_val) * inv_V, dtype=np_dtype)
+
+
+@jax.jit
+def _add_rank1_kgrid_tail(tensor, g0, scalar):
+    g0g0 = jnp.conj(g0)[:, None] * g0[None, :]
+    return tensor.at[..., 0, 0, 0, :, :].add(scalar * g0g0)
+
+
+@jax.jit
+def _add_rank1_2d(V_q0, g0_X, g0_Y, scalar):
+    return V_q0 + scalar * (jnp.conj(g0_X)[:, None] * g0_Y[None, :])
+
+
+@functools.partial(jax.jit, donate_argnums=(0,))
+def _add_rank1_2d_donate(V_q0, g0_X, g0_Y, scalar):
+    return V_q0 + scalar * (jnp.conj(g0_X)[:, None] * g0_Y[None, :])
+
+
+@jax.jit
+def _add_rank1_q0_slice(W_q, g0_X, g0_Y, scalar):
+    return W_q.at[:, :, 0, 0, 0].add(scalar * (jnp.conj(g0_X)[:, None] * g0_Y[None, :]))
+
+
+@functools.partial(jax.jit, donate_argnums=(0,))
+def _add_rank1_q0_slice_donate(W_q, g0_X, g0_Y, scalar):
+    return W_q.at[:, :, 0, 0, 0].add(scalar * (jnp.conj(g0_X)[:, None] * g0_Y[None, :]))
 
 
 def apply_q0_head_rank1(
@@ -2243,16 +2335,15 @@ def apply_q0_head_rank1(
     omega_index: int = 0,
 ):
     """Inject the q=0 Coulomb head as a rank-1 update in the centroid basis; see docs/theory/bispinor-gw.md#head."""
-    g0g0 = jnp.einsum('m,n->mn', jnp.conj(G0_mu_nu), G0_mu_nu)
     v_scalar, w_scalar = _head_rank1_scalars(
         vhead, whead, cell_volume, omega_index,
         dtype=(W_qmunu.dtype if W_qmunu is not None else V_qmunu.dtype))
 
     if v_scalar is not None:
         # V layout: (..., nkx, nky, nkz, n_μ, n_ν); q=0 is index 0 on each k axis.
-        V_qmunu = V_qmunu.at[..., 0, 0, 0, :, :].add(v_scalar * g0g0)
+        V_qmunu = _add_rank1_kgrid_tail(V_qmunu, G0_mu_nu, v_scalar)
     if W_qmunu is not None and w_scalar is not None:
-        W_qmunu = W_qmunu.at[..., 0, 0, 0, :, :].add(w_scalar * g0g0)
+        W_qmunu = _add_rank1_kgrid_tail(W_qmunu, G0_mu_nu, w_scalar)
     return V_qmunu, W_qmunu
 
 
@@ -2266,16 +2357,18 @@ def apply_q0_head_rank1_sharded(
     cell_volume: float,
     *,
     omega_index: int = 0,
+    donate: bool = False,
 ):
     """Sharded q=0 head injection — local on every proc; see docs/theory/bispinor-gw.md#head."""
-    g0g0 = jnp.conj(g0_X)[:, None] * g0_Y[None, :]
     v_scalar, w_scalar = _head_rank1_scalars(
         vhead, whead, cell_volume, omega_index,
         dtype=(W_q.dtype if W_q is not None else V_q0.dtype))
 
     if v_scalar is not None:
-        V_q0 = V_q0 + v_scalar * g0g0
+        fn_v = _add_rank1_2d_donate if donate else _add_rank1_2d
+        V_q0 = fn_v(V_q0, g0_X, g0_Y, v_scalar)
     if W_q is not None and w_scalar is not None:
         # W_q layout: (n_μ, n_ν, nkx, nky, nkz). Add to the q=0 slice only.
-        W_q = W_q.at[:, :, 0, 0, 0].add(w_scalar * g0g0)
+        fn_w = _add_rank1_q0_slice_donate if donate else _add_rank1_q0_slice
+        W_q = fn_w(W_q, g0_X, g0_Y, w_scalar)
     return V_q0, W_q

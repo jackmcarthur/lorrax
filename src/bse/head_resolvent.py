@@ -14,7 +14,7 @@ representation; a physical zero-W payload tests the full RPA identity.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import partial
+from functools import lru_cache, partial
 from typing import Callable
 
 import numpy as np
@@ -26,7 +26,8 @@ bootstrap()
 
 import jax
 import jax.numpy as jnp
-from jax.sharding import Mesh
+from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+from lxkit import ordered_psum
 
 from .bse_gmres import ladder_matvec_operands, matvec_operands
 from .bse_w_exact import _get_block_gmres_solver, _get_block_moment_actions
@@ -301,6 +302,13 @@ def build_head_dipole(v_cvk, delta_cvk, *, n_cond_pad=None, n_val_pad=None):
                                    n_val_pad=n_val_pad)
 
 
+@lru_cache(maxsize=8)
+def _payload_delta_jit(mesh):
+    def _delta(ec, ev):
+        return (ec[:, :, None] - ev[:, None, :]).transpose(1, 2, 0)
+    return jax.jit(_delta, out_shardings=NamedSharding(mesh, P("x", "y", None)))
+
+
 def payload_delta(data: dict) -> np.ndarray:
     """The operator's OWN transition energies ``eps_c - eps_v`` in the pair
     layout ``(c, v, k)`` — the diagonal ``Delta`` that ``H_bar`` actually
@@ -309,10 +317,8 @@ def payload_delta(data: dict) -> np.ndarray:
     Used only to report :attr:`HeadTensorResult.delta_mismatch`; the ``Delta``
     that builds ``d`` stays the caller's (module docstring).
     """
-    from jax.sharding import NamedSharding, PartitionSpec as P
     mesh = data["eps_c"].sharding.mesh
-    return jax.jit(lambda ec, ev: (ec[:, :, None] - ev[:, None, :]).transpose(1, 2, 0),
-        out_shardings=NamedSharding(mesh, P("x", "y", None)))(data["eps_c"], data["eps_v"])
+    return _payload_delta_jit(mesh)(data["eps_c"], data["eps_v"])
 
 
 def build_head_rhs(d_pair, sh, *, physical_branches=False):
@@ -347,13 +353,49 @@ def build_head_rhs(d_pair, sh, *, physical_branches=False):
                   axis=0).astype(jnp.complex128), sh.X_full)
 
 
-def project_head_response(d_pair, branches, *, pref, physical_branches=True):
-    """Matched 3x3 velocity readout; physical branches or folded-RPA sum."""
-    d = jnp.asarray(d_pair)
+@partial(jax.jit, static_argnames=("physical_branches",))
+def _project_head_response_jit(d, branches, pref, *, physical_branches: bool):
     if not physical_branches:
         return pref * jnp.einsum("icvk,jcvk->ij", jnp.conj(d), branches, optimize=True)
     return pref * (jnp.einsum("icvk,jcvk->ij", jnp.conj(d), branches[0], optimize=True)
                    - jnp.einsum("icvk,jcvk->ij", d, branches[1], optimize=True))
+
+
+@lru_cache(maxsize=16)
+def _project_head_response_sharded_jit(mesh, physical_branches: bool):
+    """Fused 3x3 head readout with a single deterministic ordered_psum over (x, y)."""
+    d_spec = P(None, "x", "y", None)
+    b_spec = P(None, None, "x", "y", None) if physical_branches else P(None, "x", "y", None)
+    rep = NamedSharding(mesh, P())
+
+    @partial(jax.shard_map, mesh=mesh, in_specs=(d_spec, b_spec, P()),
+             out_specs=P(), check_vma=False)
+    def _local(d_loc, b_loc, pref):
+        if not physical_branches:
+            local = jnp.einsum("icvk,jcvk->ij", jnp.conj(d_loc), b_loc, optimize=True)
+        else:
+            local = (jnp.einsum("icvk,jcvk->ij", jnp.conj(d_loc), b_loc[0], optimize=True)
+                     - jnp.einsum("icvk,jcvk->ij", d_loc, b_loc[1], optimize=True))
+        return pref * ordered_psum(local, ("x", "y"))
+
+    return jax.jit(_local, out_shardings=rep)
+
+
+def project_head_response(d_pair, branches, *, pref, physical_branches=True):
+    """Matched 3x3 velocity readout; physical branches or folded-RPA sum."""
+    d = jnp.asarray(d_pair)
+    b = jnp.asarray(branches)
+    d_sh = getattr(d, "sharding", None)
+    b_sh = getattr(b, "sharding", None)
+    want_b = P(None, None, "x", "y", None) if physical_branches else P(None, "x", "y", None)
+    if (isinstance(d_sh, NamedSharding) and isinstance(b_sh, NamedSharding)
+            and d_sh.mesh == b_sh.mesh and d_sh.mesh.size > 1
+            and d_sh.spec == P(None, "x", "y", None) and b_sh.spec == want_b):
+        return _project_head_response_sharded_jit(d_sh.mesh, bool(physical_branches))(
+            d, b, np.float64(pref))
+    return _project_head_response_jit(
+        d, b, np.float64(pref),
+        physical_branches=bool(physical_branches))
 
 
 def head_prefactor(cell_volume: float, nk_tot: int, nspin: int,
@@ -472,35 +514,56 @@ def solve_head_tensor(op: HeadOperator, data: dict, d_pair, z_values, *,
     operands = op.operands_fn(data)
 
     z_arr = np.atleast_1d(np.asarray(z_values, dtype=np.complex128))
-    xi = np.zeros((z_arr.size, 3, 3), dtype=np.complex128)
-    resids = np.zeros((z_arr.size, 3), dtype=np.float64)
-    iters = np.zeros((z_arr.size, 3), dtype=np.int64)
-    slopes = np.zeros_like(xi) if with_slope else None
-    reflected = np.zeros_like(xi) if with_slope else None
+    xi_dev, res_dev, it_dev = [], [], []
+    slopes_dev = [] if with_slope else None
+    reflected_dev = [] if with_slope else None
 
-    for iz, z in enumerate(z_arr):
+    for z in z_arr:
         solved = solver(rhs, op.diag_h,
                         jnp.asarray(z, dtype=jnp.complex128), operands)
         s_all, res, it = solved[:3]
-        # Reuse the uploaded, pair-sharded d in the RHS; do not replicate a
-        # host dipole constant or upload it again at every frequency.
-        xi_z = project_head_response(rhs[0], s_all, pref=float(pref),
-                                     physical_branches=physical)
-        xi[iz] = np.asarray(gather_to_host(xi_z))
-        resids[iz] = np.asarray(gather_to_host(res))[:3]
-        iters[iz] = np.asarray(gather_to_host(it))[:3]
+        # Reuse the uploaded, pair-sharded d in the RHS; pipeline tiny (3,3)/(3,)
+        # device readouts across frequencies and drop the large s_all immediately.
+        xi_dev.append(project_head_response(rhs[0], s_all, pref=float(pref),
+                                            physical_branches=physical))
+        res_dev.append(res[:3])
+        it_dev.append(it[:3])
         if with_slope:
-            for target, name in ((slopes, "dWc_ds"), (reflected, "Wc_minus_z")):
-                target[iz] = np.asarray(gather_to_host(project_head_response(
-                    rhs[0], solved[3][name], pref=float(pref), physical_branches=physical)))
+            slopes_dev.append(project_head_response(
+                rhs[0], solved[3]["dWc_ds"], pref=float(pref),
+                physical_branches=physical))
+            reflected_dev.append(project_head_response(
+                rhs[0], solved[3]["Wc_minus_z"], pref=float(pref),
+                physical_branches=physical))
+        del s_all, solved
+
+    if xi_dev:
+        xi = np.asarray(gather_to_host(jnp.stack(xi_dev, axis=0)), dtype=np.complex128)
+        resids = np.asarray(gather_to_host(jnp.stack(res_dev, axis=0)), dtype=np.float64)
+        iters = np.asarray(gather_to_host(jnp.stack(it_dev, axis=0)), dtype=np.int64)
+        slopes = (np.asarray(gather_to_host(jnp.stack(slopes_dev, axis=0)), dtype=np.complex128)
+                  if with_slope else None)
+        reflected = (np.asarray(gather_to_host(jnp.stack(reflected_dev, axis=0)), dtype=np.complex128)
+                     if with_slope else None)
+    else:
+        xi = np.zeros((0, 3, 3), dtype=np.complex128)
+        resids = np.zeros((0, 3), dtype=np.float64)
+        iters = np.zeros((0, 3), dtype=np.int64)
+        slopes = np.zeros_like(xi) if with_slope else None
+        reflected = np.zeros_like(xi) if with_slope else None
 
     moments = None
     if with_moments:
         actions = _get_block_moment_actions(op.matvec, sh, rhs.dtype,
                                             retain_branches=physical)(rhs, operands)
-        moments = {name: np.asarray(gather_to_host(project_head_response(
-            rhs[0], value, pref=float(pref), physical_branches=physical)))
-                   for name, value in actions.items()}
+        names = tuple(actions.keys())
+        if names:
+            proj = [project_head_response(rhs[0], actions[n], pref=float(pref),
+                                          physical_branches=physical) for n in names]
+            stacked = np.asarray(gather_to_host(jnp.stack(proj, axis=0)), dtype=np.complex128)
+            moments = {name: stacked[i] for i, name in enumerate(names)}
+        else:
+            moments = {}
 
     asym = np.array([_rel_frob(x - x.T, x) for x in xi])
     anti_herm = np.array([_rel_frob(x - x.conj().T, x) for x in xi])
@@ -514,6 +577,14 @@ def solve_head_tensor(op: HeadOperator, data: dict, d_pair, z_values, *,
         operator_key=op.key, pref=float(pref),
         d_xi_ds=slopes, xi_minus_z=reflected, moments=moments,
     )
+
+
+@jax.jit
+def _delta_mismatch_kernel(dd, dH):
+    live = jnp.isfinite(dd)
+    scale = jnp.max(jnp.where(live, jnp.abs(dH), 0.0))
+    err = jnp.max(jnp.where(live, jnp.abs(dd - dH), 0.0))
+    return jnp.where(scale > 0.0, err / jnp.where(scale > 0.0, scale, 1.0), err)
 
 
 def head_delta_mismatch(delta_d, data: dict) -> float:
@@ -533,9 +604,7 @@ def head_delta_mismatch(delta_d, data: dict) -> float:
             f"head_delta_mismatch: delta_d transposes to {dd.shape}, the "
             f"payload's Delta is {dH.shape}; the dipole and the operator are "
             f"not on the same (c, v, k) window.")
-    live = jnp.isfinite(dd)
-    scale = float(gather_to_host(jnp.max(jnp.where(live, jnp.abs(dH), 0.)))) or 1.0
-    return float(gather_to_host(jnp.max(jnp.where(live, jnp.abs(dd - dH), 0.)))) / scale
+    return float(gather_to_host(_delta_mismatch_kernel(dd, dH)))
 
 
 # ---------------------------------------------------------------------------
@@ -554,14 +623,14 @@ def independent_particle_head(d_pair, delta_pair, z_values, pref: float):
 
     ``d_pair`` ``(3, c, v, k)``, ``delta_pair`` ``(c, v, k)``.
     """
-    d = np.asarray(d_pair, dtype=np.complex128)
-    D = np.asarray(delta_pair, dtype=np.float64)
+    d_flat = np.asarray(d_pair, dtype=np.complex128).reshape(3, -1)
+    dc_flat = np.conj(d_flat)
+    D_flat = np.asarray(delta_pair, dtype=np.float64).reshape(-1)
     z_arr = np.atleast_1d(np.asarray(z_values, dtype=np.complex128))
     out = np.zeros((z_arr.size, 3, 3), dtype=np.complex128)
     for iz, z in enumerate(z_arr):
-        w = 1.0 / (z - D) - 1.0 / (z + D)
-        out[iz] = pref * np.einsum("icvk,cvk,jcvk->ij", np.conj(d), w, d,
-                                   optimize=True)
+        w = 1.0 / (z - D_flat) - 1.0 / (z + D_flat)
+        out[iz] = pref * ((dc_flat * w[None, :]) @ d_flat.T)
     return out
 
 

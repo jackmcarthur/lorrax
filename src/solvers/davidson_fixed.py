@@ -188,9 +188,19 @@ def _make_step(apply_h, precondition, subspace, normalizer, block, capacity, dat
         reset_count = jnp.where(restart, block, 0).astype(jnp.int32)
         base = jnp.where(restart, block, m).astype(jnp.int32)
         v, hv = subspace.store(v, hv, x, hx, 0, reset_count)
-        h = subspace.project(v, hv, base, h, jnp.where(restart, 0, base), reset_count)
+        h = jax.lax.cond(
+            restart,
+            lambda h_: subspace.project(v, hv, base, h_, jnp.int32(0), reset_count),
+            lambda h_: h_,
+            h,
+        )
         v, hv = subspace.store(v, hv, p, hp, base, rank)
-        h = subspace.project(v, hv, base+rank, h, base, rank)
+        h = jax.lax.cond(
+            rank > 0,
+            lambda h_: subspace.project(v, hv, base+rank, h_, base, rank),
+            lambda h_: h_,
+            h,
+        )
         status = jnp.where((status == RUNNING) & (rank == 0), NO_DIRECTIONS, status)
         status = jnp.where(finite_correction, status, NONFINITE).astype(jnp.int32)
         return _State(v, hv, h, base+rank, st.iterations+1, status, x, e, norms,

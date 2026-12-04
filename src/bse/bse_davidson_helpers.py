@@ -279,11 +279,20 @@ def _exact_diagonal_kernel(eps_c, eps_v, psi_c_X, psi_v_Y, W_q0, M,
         # include_W=False: no screened-direct term.  Not "W_d = 0" — the
         # contraction is not emitted.
         W_d_c = None
+        W_d_re = None
     else:
         a = jnp.sum(jnp.abs(psi_c_X) ** 2, axis=2)          # (k, c, mu)
         b = jnp.sum(jnp.abs(psi_v_Y) ** 2, axis=2)          # (k, v, nu)
-        Y = jnp.einsum('kcM,MN->kcN', a.astype(W_q0.dtype), W_q0)
-        W_d_c = jnp.einsum('kcN,kvN->cvk', Y, b.astype(W_q0.dtype))
+        if complex_out:
+            Y = jnp.einsum('kcM,MN->kcN', a.astype(W_q0.dtype), W_q0)
+            W_d_c = jnp.einsum('kcN,kvN->cvk', Y, b.astype(W_q0.dtype))
+            W_d_re = None
+        else:
+            # a and b are strictly real, so Re(a W_q0 b) = a Re(W_q0) b:
+            # real DGEMM (4x fewer FLOPs, 2x smaller Y intermediate/reduce-scatter).
+            Y = jnp.einsum('kcM,MN->kcN', a, jnp.real(W_q0))
+            W_d_re = jnp.einsum('kcN,kvN->cvk', Y, b)
+            W_d_c = None
 
     S = jnp.einsum('kcvM,MN->kcvN', M, V_q0)
     # The matvec's scalar-singlet exchange weight (bse_preconditioner owns it).
@@ -294,13 +303,9 @@ def _exact_diagonal_kernel(eps_c, eps_v, psi_c_X, psi_v_Y, W_q0, M,
         num = V_x_c if W_d_c is None else (V_x_c - W_d_c)
         out = dE.astype(num.dtype) + num / nk
     else:
-        # Character-identical to the pre-consolidation real form — ``real()`` is
-        # applied to each contraction before the subtraction, exactly as before —
-        # so the Davidson route's HLO and its output are bit-identical (measured on
-        # the record deck when the jit moved; no test of it is in the tree).
         V_x = jnp.real(V_x_c)
-        out = (dE + V_x / nk if W_d_c is None
-               else dE + (V_x - jnp.real(W_d_c)) / nk)
+        out = (dE + V_x / nk if W_d_re is None
+               else dE + (V_x - W_d_re) / nk)
     if sharding is not None:
         out = jax.lax.with_sharding_constraint(out, sharding)
     return out
@@ -505,6 +510,44 @@ class BSEDiagonalPreconditioner:
         return self.apply(self.data, R, Lambda, X)
 
 
+@partial(jax.jit, static_argnames=("epsilon_shift", "sharding", "olsen"))
+def _bse_diagonal_precond_kernel(data, R, Lambda, X=None, *,
+                                 epsilon_shift: float = 1e-3,
+                                 sharding=None, olsen: bool = False):
+    eps_c_in, eps_v_in, diag_in = data
+    if diag_in is None:
+        # ΔE[c, v, k] = E_c[k] − E_v[k]; same convention as the stack matvec's
+        # D term.  The BARE route: correct, cheap, and an approximation.
+        D = eps_c_in.T[:, None, :] - eps_v_in.T[None, :, :]
+    else:
+        # The EXACT assembled diagonal, built once per solve.  Same shape,
+        # same sharding, same elementwise application — the route change
+        # costs nothing per iteration.
+        D = diag_in
+    if sharding is not None:
+        D = jax.lax.with_sharding_constraint(D, sharding)
+    # Broadcast: R is (m, c, v, k), Lambda is (m,), D is (c, v, k).
+    denom = (D[None, :, :, :]
+             - Lambda[:, None, None, None]
+             + jnp.asarray(epsilon_shift, dtype=D.dtype))
+    denom_safe = jnp.where(jnp.abs(denom) < 1e-12,
+                           jnp.asarray(1e-12, dtype=denom.dtype),
+                           denom)
+    P_out = R / denom_safe
+    if olsen and X is not None:
+        # OLSEN correction: P = (D−λ)^-1 R − α (D−λ)^-1 X,
+        # α = <X, (D−λ)^-1 R> / <X, (D−λ)^-1 X>, batched over m.
+        DX = X / denom_safe
+        num = jnp.einsum('m...,m...->m', jnp.conj(X), P_out)
+        den = jnp.einsum('m...,m...->m', jnp.conj(X), DX)
+        alpha = num / jnp.where(jnp.abs(den) < 1e-30,
+                                jnp.asarray(1e-30, dtype=den.dtype), den)
+        P_out = P_out - alpha[:, None, None, None] * DX
+    norms = jnp.sqrt(jnp.sum(jnp.abs(P_out) ** 2, axis=(1, 2, 3),
+                             keepdims=True))
+    return P_out / jnp.maximum(norms, 1e-30)
+
+
 def bse_diagonal_precond(
     eps_c,
     eps_v,
@@ -543,71 +586,38 @@ def bse_diagonal_precond(
         Callable as (R, Lambda, X=None) → P. R, P shape (m, nc, nv, nk);
         Lambda shape (m,). Its data/apply split supports whole-solver JIT.
     """
-    @jax.jit
-    def _impl(data, R, Lambda, X=None):
-        eps_c_in, eps_v_in, diag_in = data
-        if diag_in is None:
-            # ΔE[c, v, k] = E_c[k] − E_v[k]; same convention as the stack matvec's
-            # D term.  The BARE route: correct, cheap, and an approximation.
-            D = eps_c_in.T[:, None, :] - eps_v_in.T[None, :, :]
-        else:
-            # The EXACT assembled diagonal, built once per solve.  Same shape,
-            # same sharding, same elementwise application — the route change
-            # costs nothing per iteration.
-            D = diag_in
-        if sharding is not None:
-            D = jax.lax.with_sharding_constraint(D, sharding)
-        # Broadcast: R is (m, c, v, k), Lambda is (m,), D is (c, v, k).
-        denom = (D[None, :, :, :]
-                 - Lambda[:, None, None, None]
-                 + jnp.asarray(epsilon_shift, dtype=D.dtype))
-        denom_safe = jnp.where(jnp.abs(denom) < 1e-12,
-                               jnp.asarray(1e-12, dtype=denom.dtype),
-                               denom)
-        P_out = R / denom_safe
-        if olsen and X is not None:
-            # OLSEN correction.  Plain Jacobi returns a direction with a
-            # component along the current Ritz vector, which the subspace
-            # already contains; Olsen projects it out:
-            #     P = (D−λ)^-1 R  −  α (D−λ)^-1 X ,
-            #     α = <X, (D−λ)^-1 R> / <X, (D−λ)^-1 X>
-            # Two BATCHED inner products, contracted as 'm...,m...->m', i.e.
-            # two (m,) all-reduces rather than 2m scalar ones — the lesson
-            # REORTH_EXPERIMENT §1.4 paid for.  This is what makes a SMALL
-            # epsilon_shift safe: without it, shrinking the shift makes the
-            # denominator near the band edge small and the Jacobi direction
-            # collapses onto X.
-            DX = X / denom_safe
-            num = jnp.einsum('m...,m...->m', jnp.conj(X), P_out)
-            den = jnp.einsum('m...,m...->m', jnp.conj(X), DX)
-            alpha = num / jnp.where(jnp.abs(den) < 1e-30,
-                                    jnp.asarray(1e-30, dtype=den.dtype), den)
-            P_out = P_out - alpha[:, None, None, None] * DX
-        norms = jnp.sqrt(jnp.sum(jnp.abs(P_out) ** 2, axis=(1, 2, 3),
-                                 keepdims=True))
-        return P_out / jnp.maximum(norms, 1e-30)
-
-    return BSEDiagonalPreconditioner((eps_c, eps_v, diag_H), _impl)
+    impl = partial(_bse_diagonal_precond_kernel,
+                   epsilon_shift=float(epsilon_shift),
+                   sharding=sharding, olsen=bool(olsen))
+    return BSEDiagonalPreconditioner((eps_c, eps_v, diag_H), impl)
 
 
 # ═══════════════════════════════════════════════════════════════════════
 #  Occupation weights: the diagonal and the start block of a weighted window
 # ═══════════════════════════════════════════════════════════════════════
 
+@partial(jax.jit, static_argnames=("sharding",))
+def _occupation_diagonal_kernel(diag, ec, ev, w, *, sharding=None):
+    from .bse_preconditioner import MASKED_PAIR_RY, energy_diff_cv_k
+    dE = energy_diff_cv_k(ec, ev)
+    out = dE if diag is None else dE + w * w * (diag - dE)
+    out = jnp.where(w > 0, out, MASKED_PAIR_RY)
+    return out if sharding is None else jax.lax.with_sharding_constraint(out, sharding)
+
+
+@lru_cache(maxsize=16)
+def _mask_start_block_jit(sharding):
+    def _mask(x, w):
+        return jnp.where(w[None] > 0, x, 0)
+    return jax.jit(_mask, out_shardings=sharding)
+
+
 def occupation_diagonal(diag_H, eps_c, eps_v, weights, *, sharding=None):
     """The diagonal of ``A = dE + w K w`` from the unweighted one: ``dE + w^2
     (diag_H - dE)`` on the pairs with ``w > 0`` and
     ``bse_preconditioner.MASKED_PAIR_RY`` on the masked ones.  ``diag_H`` None
     is the bare ``dE``.  ``(n_c, n_v, nk)``, real, on ``sharding``."""
-    from .bse_preconditioner import MASKED_PAIR_RY, energy_diff_cv_k
-
-    @jax.jit
-    def _diag(diag, ec, ev, w):
-        dE = energy_diff_cv_k(ec, ev)
-        out = dE if diag is None else dE + w * w * (diag - dE)
-        out = jnp.where(w > 0, out, MASKED_PAIR_RY)
-        return out if sharding is None else jax.lax.with_sharding_constraint(out, sharding)
-    return _diag(diag_H, eps_c, eps_v, weights)
+    return _occupation_diagonal_kernel(diag_H, eps_c, eps_v, weights, sharding=sharding)
 
 
 def occupation_start_block(eps_c, eps_v, weights, *, n_rows, n_cond, n_val, mesh, sharding):
@@ -619,7 +629,7 @@ def occupation_start_block(eps_c, eps_v, weights, *, n_rows, n_cond, n_val, mesh
     residuals, which the operator keeps at zero there."""
     X0 = init_bse_subspace(eps_c, eps_v, n_eig=n_rows, n_cond=n_cond, n_val=n_val,
                            n_random=n_rows, mesh=mesh, sharding=sharding)
-    return jax.jit(lambda x, w: jnp.where(w[None] > 0, x, 0), out_shardings=sharding)(X0, weights)
+    return _mask_start_block_jit(sharding)(X0, weights)
 
 
 # ═══════════════════════════════════════════════════════════════════════
