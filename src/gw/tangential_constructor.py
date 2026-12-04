@@ -204,6 +204,13 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 raise ValueError('ordered_optical requires all four signed reference moments M0 through M3')
             from gw.tangential_ordered_delivery import ordered_partners, project_ordered_round, check_ordered_delivery
             partners = ordered_partners(header['q_irr_full_idx'], (meta.nkx, meta.nky, meta.nkz))
+            from gw.tangential_execution import compiled_for, price_round
+            from gw.tangential_ordered_support import POLICY, RELATIVE_MARGIN, mask_tail, supported_count
+            support = moments.get('physical_support') or {}
+            full_q = np.asarray(header['q_irr_full_idx'])
+            if (ordered_spec.get('physical_support') != POLICY or support.get('policy') != POLICY
+                    or set(support.get('rows') or {}) != {str(int(q)) for q in full_q}):
+                raise ValueError('ordered_optical requires the matching passive two-moment support at every q')
             delivered = {}
 
         def retained_models():
@@ -523,8 +530,24 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         spec=ordered_spec, mesh=mesh_xy, budget=budget, ledger=ledger,
                         column_extent=column_extent, tolerance=recipe['multiplet_relative_tolerance'],
                         backend=resolution.eigh_backend)
-                    for q, (child, info) in zip(ids[:real], children, strict=True):
-                        count = info['delivered_count']
+                    for slot, (q, (child, info)) in enumerate(zip(ids[:real], children, strict=True)):
+                        support_row = support['rows'][str(int(full_q[q]))]
+                        upper = support_row['upper_ry']
+                        parent_count = int(counts[slot])
+                        parent_keep = supported_count(poles[slot], parent_count, upper)
+                        before = info['delivered_count']
+                        count = supported_count(np.asarray(child[1])[0], before, upper)
+                        if count == 0:
+                            raise ValueError(f'ordered_optical q={q}: no positive poles remain within the physical support')
+                        if count < before:
+                            args = (*child, jax.device_put(np.int32(count), NamedSharding(mesh_xy, P())))
+                            program = compiled_for(mask_tail(mesh_xy), args)
+                            budget.live((*round_model, *(a for other, _ in children for a in other), *args))
+                            price_round(program, mesh_xy, ledger.price(ledger.entries[-1]))
+                            child = program(*args)
+                        info.update(delivered_count=count, support=dict(support_row, policy=POLICY,
+                            relative_margin=RELATIVE_MARGIN, parent_above=parent_count-parent_keep,
+                            projected_count=before, projected_above=before-count))
                         width = int(child[0].shape[-1])
                         delivered[q] = child
                         factors.append(child[0])

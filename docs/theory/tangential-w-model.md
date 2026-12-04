@@ -855,4 +855,21 @@ the same 1.5-times-centroid storage ceiling and the same 0.25 eV broadening.
 Both Ni measurements used all 64 physical q. These results qualify individual
 spatial fixtures and broadenings. The input gate requires a one-shot scalar RPA run with the macroscopic head disabled. At 0.05 eV the Fe 2Nμ parent has about 15–16 meV mean error in these optical windows. A denser parent is a research control and the common-width tier refuses an oversized copied sector or an unresolved first complete multiplet.
 
-The parent uses the bank's M0, M1, M2 and M3 constraints on its original infinity directions. Those projected identities hold for the full retained Galerkin span. Both rank reductions can move them. The returned model reports each order against its own independent reference on that subspace and on the full charge basis. In the native Fe run the q=0 full M2 reference had Frobenius norm 2,713.34 and absolute defect 45,727.91, or 6.98% of the sum of its two fitted branch norms. Full M3 had reference norm 3,312,816.95 and absolute defect 5,866,112.39 (76.39% of the branch sum). The 4–5 eV optical quasiparticle measurements qualify the one-shot RPA readout. High-frequency screening and BSE require separate qualification.
+The version-2 ordered model requires passive occupations: across distinct
+screening energies the occupation must be nonincreasing. Let $D$ be the largest
+nominal magnitude of a one-particle transfer at this q and $X_0,X_1$ the
+first two bare susceptibility moments after Coulomb whitening. The same
+matrices already appear in the native signed Dyson recurrence. For $x>D$,
+each bare denominator gives
+$\chi(\pm x)\preceq \pm X_0/x+X_1/[x(x-D)]$, since each transition
+has nonnegative occupation difference times energy transfer. Set
+$a=\min(\lVert X_0\rVert_F,\lVert X_0\rVert_\infty)$ and define
+$b$ likewise from $X_1$. The largest physical frequency is bounded by
+$U=(D+a+\sqrt{(D-a)^2+4b})/2$. The constructor records the parent and
+projected counts above $U(1+10^{-8})$, removes those projected poles and
+rechecks the delivered positive q and conjugated negative partner. The bound
+costs two matrix norm measurements per q, with no new frequency or Green
+function evaluations. The versioned recipe prevents reuse of unsupported
+version-1 files. The optical errors above were measured before this repair.
+
+The parent uses the bank's M0, M1, M2 and M3 constraints on its original infinity directions. Those projected identities hold for the full retained Galerkin span. Both rank reductions can move them. The returned model reports each order against its own independent reference on that subspace and on the full charge basis. In the version-1 Fe run the q=0 full M2 reference had Frobenius norm 2,713.34 and absolute defect 45,727.91, or 6.98% of the sum of its two fitted branch norms. Full M3 had reference norm 3,312,816.95 and absolute defect 5,866,112.39 (76.39% of the branch sum). The 4–5 eV optical quasiparticle measurements qualify the one-shot RPA readout. High-frequency screening and BSE require separate qualification.

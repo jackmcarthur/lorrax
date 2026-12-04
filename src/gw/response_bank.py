@@ -1671,13 +1671,17 @@ def _batch_totals(run, finish, split):
     return _run_priced(split, canonical, label="moment correlations")
 
 
-def ordered_moments(steps, execute, h, a0, a1, o0, o1):
+def ordered_moments(steps, execute, h, a0, a1, o0, o1, *, support=None):
     """M0..M3 of an ordered charge bank from its scaled totals, one step per dispatch
     (``_response_programs``' ordered ``moments``). Every total is consumed: X_k is formed in
     its total's face, C_k accumulates in a face of its own (X2 and X3 are read again; C4 in
     X4's), and M_k in C_k's. At most X1..X3, C2, C3, the running C4 and one product's work
     are live."""
     xs = [execute(steps.term, (h, v), "moment_dyson") for v in (o0, a0, o1, a1)]
+    if support is not None:
+        # X0 and X1 are still bare and Coulomb-normalized here. The later
+        # physical Mj include the dressed recurrence and two more Coulomb roots.
+        support(xs[0], xs[1])
     cs = [xs[0]]
     for k in range(1, 4):
         c = xs[k]
@@ -1789,6 +1793,24 @@ def compute_moment_bank(wfns, meta, config, *, mesh_xy, sym, bank_io,
     ordered = vertex is not None or not bool(sym.trs_allowed)
     _, _, moments, receipt["algebra"] = response_algebra(meta, config,
         mesh_xy=mesh_xy, n=n, ordered=ordered, photon=vertex is not None)
+    support_policy = (header["recipe"].get("tail_compression") or {}).get("physical_support")
+    if support_policy is not None:
+        from .tangential_ordered_support import POLICY, bounds, norm_program, transition_spans
+        if support_policy != POLICY or not ordered or vertex is not None:
+            raise ValueError("ordered_optical support policy requires ordered scalar charge moments")
+        energy, occ, _, _, state = response_weights(wfns, meta)
+        n_band = state["band_stop"] - state["band_start"]
+        gaps = transition_spans(energy[:, :n_band], occ[:, :n_band], sym.kqfull_map)
+        support_rows = {}
+        receipt["physical_support"] = dict(policy=POLICY, rows=support_rows)
+
+    def record_support(x0, x1):
+        norm = np.asarray(execute(norm_program(mesh_xy), (x0, x1), "support_norm"))
+        ids = qids[q0:q1]
+        for q, (a, b), upper in zip(ids, norm, bounds(gaps[ids], norm), strict=True):
+            support_rows[str(int(q))] = dict(transfer_ry=float(gaps[q]), bare_0_upper_ry=float(a),
+                                             bare_1_upper_ry2=float(b), upper_ry=float(upper))
+
     # Every parent's totals in one stream (correlations outer would repeat each
     # correlation's Greens and kconv calls per q batch); a bank partly written
     # by an earlier attempt and a backend without the row-pass engine take the
@@ -1855,7 +1877,8 @@ def compute_moment_bank(wfns, meta, config, *, mesh_xy, sym, bank_io,
                     _check_bare_hermitian(mesh_xy, q0, receipt, A0=a0, A1=a1)
                 operands = (h,a0,a1,o0,o1) if ordered else (h,a0,a1)
                 with _moment_phase(receipt, "dyson"):
-                    result = (ordered_moments(moments, execute, *operands) if ordered and vertex is None
+                    result = (ordered_moments(moments, execute, *operands,
+                                              support=record_support if support_policy is not None else None) if ordered and vertex is None
                               else execute(moments, operands + (() if vertex is None else (contact,)),
                                            "moment_dyson"))
                     timing.stage_wait(result)

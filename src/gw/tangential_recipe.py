@@ -1691,17 +1691,18 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
     if ordered_optical:
         from dataclasses import asdict
         from .tangential_ordered_tail import OrderedOpticalWindow
+        from .tangential_ordered_support import POLICY
         window = OrderedOpticalWindow.from_bands(
             config.sigma.w_qp_window_ev, levels[:, wfns.slices.sigma] - mu_ev,
             levels[:, summed] - mu_ev, f, eta_ev=eta, n_centroids=n)
-        spec = dict(policy='ordered_nested', window=asdict(window),
+        spec = dict(policy='ordered_nested', physical_support=POLICY, window=asdict(window),
                     exterior_metric='retarded_advanced', parent_accuracy=tier,
                     qp_window_ev=list(config.sigma.w_qp_window_ev),
                     incident_energy_ev=2., parent_pole_budget=2*n,
                     parent_recipe_hash=result['recipe_hash'])
         result.update(accuracy=requested_tier, pole_budget=2*n, tail_compression=spec,
                       density_gram='incident-2eV', recipe_hash=table_hash(spec),
-                      recipe_version=result['recipe_version'] + '+ordered-optical-v1')
+                      recipe_version=result['recipe_version'] + '+ordered-optical-v2')
     if charge4:
         result['charge_operator'] = 'four-component-spin-traced-v1'
     if support_receipt is not None:
