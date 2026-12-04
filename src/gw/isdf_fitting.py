@@ -120,7 +120,8 @@ def route_g_sample_operands(sphere_par, fft_grid, rows, lattice):
         g3 = np.stack([flat // (fgv[1] * fgv[2]), (flat // fgv[2]) % fgv[1],
                        flat % fgv[2]], axis=-1).astype(np.int32)
     else:
-        from common.gvec_fft_box import box_cells_to_miller
+        from common.gvec_fft_box import box_cells_to_miller, refuse_nyquist_slots
+        refuse_nyquist_slots(sphere_par, fgv, "route-G zeta fit")
         g3 = box_cells_to_miller(np.asarray(sphere_par), fgv)[0]
     return g3, rows_to_frac(rows, lattice)
 

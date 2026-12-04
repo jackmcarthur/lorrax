@@ -427,6 +427,29 @@ def box_cells_to_miller(cells, fft_grid, *, xp=np):
     return xp.where(2 * comp >= box, comp - box, comp).astype(xp.int32), live
 
 
+def refuse_nyquist_slots(cells, fft_grid, who: str) -> None:
+    """Refuse a live sphere slot on the Nyquist plane of an even box axis.
+
+    :func:`box_cells_to_miller` reads a slot at ``c_a = n_a / 2`` as
+    ``G_a = -n_a / 2``; the two Miller indices give the same phase at box
+    cells only.  A caller that evaluates the sphere at points off the box
+    calls this first.  ``cells`` as in :func:`box_cells_to_miller` (numpy).
+    """
+    box = np.asarray(fft_grid, dtype=np.int64).reshape(3)
+    flat = np.asarray(cells, dtype=np.int64)
+    flat = flat[flat < int(np.prod(box))]
+    comp = np.stack([flat // (box[1] * box[2]), (flat // box[2]) % box[1],
+                     flat % box[2]], axis=-1)
+    if np.any(2 * comp == box[None, :]):
+        raise ValueError(
+            f"GATE centroid_lattice_nyquist: got: a live plane-wave slot at "
+            f"G_a = n_a/2 of the FFT box {tuple(box.tolist())} ({who}); want: "
+            f"every |G_a| < n_a/2; why: such a slot has two Miller indices "
+            f"(+-n_a/2) that agree only at box cells, and the centroid rows lie "
+            f"off the box; fix: a larger FFT box, or a centroid file of FFT-box "
+            f"points.")
+
+
 def build_sphere_box_index(
     gvecs_per_k: Sequence[np.ndarray] | np.ndarray,
     fft_grid: tuple[int, int, int],

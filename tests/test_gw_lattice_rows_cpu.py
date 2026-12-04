@@ -114,3 +114,9 @@ def test_same_points_on_box_and_lattice_give_the_same_gw_tables_and_samples():
     g3, x = route_g_sample_operands(sphere_par, BOX, off, lattice)
     assert np.array_equal(x, off / np.asarray(lattice, np.float64))
     assert np.array_equal(g3[live], gpar[live])
+    # A slot on the Nyquist plane (G_x = +2 of n_x = 4) has two Miller indices
+    # that agree only at box cells: refused off the box, kept on it.
+    nyquist = build_sphere_box_index(np.array([[[2, 0, 0]]]), BOX, 1, ngk_valid=[1])
+    route_g_sample_operands(nyquist, BOX, cells, BOX)
+    with pytest.raises(ValueError, match="GATE centroid_lattice_nyquist"):
+        route_g_sample_operands(nyquist, BOX, rows, lattice)

@@ -1182,6 +1182,9 @@ def load_parent_psi_G(
                 "(meta.mu_basis.lattice, or centroid_lattice= for rows without "
                 f"a bundle); got {sorted(declared)}.")
         lattice, = declared
+        if tuple(lattice) != fft_grid:
+            from common.gvec_fft_box import refuse_nyquist_slots
+            refuse_nyquist_slots(sidx_np, fft_grid, "load_parent_psi_G")
         if int(mu_pad) % P_:
             raise ValueError(
                 f"load_parent_psi_G: the centroid carrier {int(mu_pad)} does not "
