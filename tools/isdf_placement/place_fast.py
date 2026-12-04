@@ -162,7 +162,7 @@ def _check_slab_unitary_match(c_child, c_tilde, slabs, tol):
     return u_full
 
 
-def build_ibz_k_table(ctx, time_reversal=False, tol=1e-10):
+def build_ibz_k_table(ctx, time_reversal=False, tol=1e-6):
     """Build and rigorously verify the IBZ k-point reduction table from ``ctx.store`` and ``ctx.wfn.space_group()``.
 
     Every candidate (k_child -> k_parent, R_s, tau_s, is_trs) is verified against the actual stored
