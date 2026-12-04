@@ -228,17 +228,21 @@ def _check_identity(actual, expected):
         _refuse("stale input/SC identity; " + "; ".join(mismatches))
 
 
+def _read_header_from_handle(f, path):
+    assert_committed(f, path=path)
+    if "header_json" not in f:
+        _refuse("missing header_json")
+    raw = f["header_json"][()]
+    return json.loads(raw.decode() if isinstance(raw, bytes) else str(raw))
+
+
 def _read_header(path):
     if isinstance(path, (ResidentBankPayload, ResidentSectorModel)):
         if path.header_json is None:
             _refuse(f"{path} has no committed header")
         return json.loads(path.header_json)
     with open_h5_settled(path, "r") as f:
-        assert_committed(f, path=path)
-        if "header_json" not in f:
-            _refuse("missing header_json")
-        raw = f["header_json"][()]
-        return json.loads(raw.decode() if isinstance(raw, bytes) else str(raw))
+        return _read_header_from_handle(f, path)
 
 
 
@@ -2340,64 +2344,70 @@ def _validate_bank(path, *, expected_identity, mesh_xy,
     additionally binds a preserved producer to the current resolved supports,
     eta, widths and conventions before constructor-only resume.
     """
-    header = _read_header(path)
-    if header.get("schema") in _RETIRED_BANK_SCHEMAS or "mirror_mode" in header:
-        _refuse(f"scratch bank schema {header.get('schema')} is retired: it stores dense W at every "
-                f"line sample and the minus-q partner fields; {BANK_SCHEMA} stores only the "
-                "line-sample direction panels")
-    if disk_name(header.get("schema")) != BANK_SCHEMA:
-        _refuse("scratch bank schema mismatch")
-    _check_identity(header["identity"], expected_identity)
-    if hashlib.sha256(_json(header["recipe"]).encode()).hexdigest() != header["recipe_hash"]:
-        _refuse("scratch bank recipe digest mismatch")
-    if (expected_recipe is not None
-            and _json(header["recipe"]) != _json(expected_recipe)):
-        _refuse("scratch bank does not match the current resolved recipe")
-    plan = _bank_plan(header["bank_sample_plan"])
-    digest = hashlib.sha256(_json(plan).encode()).hexdigest()
-    if digest != header.get("bank_plan_digest"):
-        _refuse("scratch bank sample plan digest mismatch")
-    if _json(plan) != _json(_bank_plan(header["recipe"])):
-        _refuse("scratch bank stale recipe/roles/held map")
-    panels = header.get("line_panels")
-    if (not isinstance(panels, dict) or list(panels.get("sample_span", ())) != list(line_panel_span(plan))
-            or set(panels.get("rows", {})) != set(panels.get("width", {}))
-            or len(panels.get("states", ())) != (4 if header.get("ordered") else 2)
-            or bool(panels.get("minus_q_partner")) != bool(header.get("ordered"))):
-        _refuse("scratch bank line-panel span/family/state map mismatch")
-    shape = header["bank_shape"]
-    nq, nsample = int(shape["nq"]), int(shape["nsample"])
-    p0, p1 = _panel_span(header)
-    masks = _bank_masks(header)
-    samples, moments = masks["sample_written"], masks["moment_written"]
-    moment_fields = _bank_moment_fields(header)
-    units = {"Wc": "Ry", "dWc_ds": "Ry^-1", "M1": "Ry^3", "M3": "Ry^5",
-             "M0": "Ry^2", "M2": "Ry^4", "constant": "Ry"}
-    fields = _bank_sample_fields(header) + moment_fields
-    if (header.get("derivative_variable") != "s=z_Ry^2"
-            or any(header.get("units", {}).get(name) != units[name]
-                   for name in fields)):
-        _refuse("scratch bank response/derivative convention mismatch")
-    if (samples.shape != (nq, nsample - (p1 - p0), len(_BANK_SAMPLE_FIELDS))
-            or moments.shape != (nq, len(moment_fields))
-            or ("line_written" in masks and masks["line_written"].shape != (nq, p1 - p0))):
-        _refuse("scratch bank malformed written masks")
-    counts = {family: np.asarray(value, np.int64) for family, value in panels["counts"].items()}
-    written = masks.get("line_written", np.zeros((nq, 0), bool))
-    for family, width in panels["width"].items():
-        if (len(width) != p1 - p0 or counts[family].shape != (nq, p1 - p0)
-                or any((w is None) != (not written[:, i].any()) for i, w in enumerate(width))
-                or np.any(counts[family] < 0)
-                or any(w is not None and np.any(counts[family][:, i] > w) for i, w in enumerate(width))):
-            _refuse(f"scratch bank line-panel {family} widths/counts disagree with its commit mask")
-    if (nq != header["n_q_irr"] or nsample != _bank_nsample(plan)
-            or shape["d"] != header["n_mu_logical"]
-            or header["nspinor"] not in ((4,) if "photon_layout" in header else (1, 2, 4))):
-        _refuse("scratch bank geometry/representation mismatch")
-    # Geometry only: never load a matrix through the metadata handle. A
-    # device-resident bank has no file; its masks live in the header above.
-    if not isinstance(path, ResidentBankPayload):
-        with open_h5_settled(path, "r") as file:
+    import contextlib
+
+    is_resident = isinstance(path, ResidentBankPayload)
+    handle_cm = (contextlib.nullcontext(None) if is_resident
+                 else open_h5_settled(path, "r"))
+    with handle_cm as file:
+        header = (_read_header(path) if is_resident
+                  else _read_header_from_handle(file, path))
+        if header.get("schema") in _RETIRED_BANK_SCHEMAS or "mirror_mode" in header:
+            _refuse(f"scratch bank schema {header.get('schema')} is retired: it stores dense W at every "
+                    f"line sample and the minus-q partner fields; {BANK_SCHEMA} stores only the "
+                    "line-sample direction panels")
+        if disk_name(header.get("schema")) != BANK_SCHEMA:
+            _refuse("scratch bank schema mismatch")
+        _check_identity(header["identity"], expected_identity)
+        if hashlib.sha256(_json(header["recipe"]).encode()).hexdigest() != header["recipe_hash"]:
+            _refuse("scratch bank recipe digest mismatch")
+        if (expected_recipe is not None
+                and _json(header["recipe"]) != _json(expected_recipe)):
+            _refuse("scratch bank does not match the current resolved recipe")
+        plan = _bank_plan(header["bank_sample_plan"])
+        digest = hashlib.sha256(_json(plan).encode()).hexdigest()
+        if digest != header.get("bank_plan_digest"):
+            _refuse("scratch bank sample plan digest mismatch")
+        if _json(plan) != _json(_bank_plan(header["recipe"])):
+            _refuse("scratch bank stale recipe/roles/held map")
+        panels = header.get("line_panels")
+        if (not isinstance(panels, dict) or list(panels.get("sample_span", ())) != list(line_panel_span(plan))
+                or set(panels.get("rows", {})) != set(panels.get("width", {}))
+                or len(panels.get("states", ())) != (4 if header.get("ordered") else 2)
+                or bool(panels.get("minus_q_partner")) != bool(header.get("ordered"))):
+            _refuse("scratch bank line-panel span/family/state map mismatch")
+        shape = header["bank_shape"]
+        nq, nsample = int(shape["nq"]), int(shape["nsample"])
+        p0, p1 = _panel_span(header)
+        masks = _bank_masks(header)
+        samples, moments = masks["sample_written"], masks["moment_written"]
+        moment_fields = _bank_moment_fields(header)
+        units = {"Wc": "Ry", "dWc_ds": "Ry^-1", "M1": "Ry^3", "M3": "Ry^5",
+                 "M0": "Ry^2", "M2": "Ry^4", "constant": "Ry"}
+        fields = _bank_sample_fields(header) + moment_fields
+        if (header.get("derivative_variable") != "s=z_Ry^2"
+                or any(header.get("units", {}).get(name) != units[name]
+                       for name in fields)):
+            _refuse("scratch bank response/derivative convention mismatch")
+        if (samples.shape != (nq, nsample - (p1 - p0), len(_BANK_SAMPLE_FIELDS))
+                or moments.shape != (nq, len(moment_fields))
+                or ("line_written" in masks and masks["line_written"].shape != (nq, p1 - p0))):
+            _refuse("scratch bank malformed written masks")
+        counts = {family: np.asarray(value, np.int64) for family, value in panels["counts"].items()}
+        written = masks.get("line_written", np.zeros((nq, 0), bool))
+        for family, width in panels["width"].items():
+            if (len(width) != p1 - p0 or counts[family].shape != (nq, p1 - p0)
+                    or any((w is None) != (not written[:, i].any()) for i, w in enumerate(width))
+                    or np.any(counts[family] < 0)
+                    or any(w is not None and np.any(counts[family][:, i] > w) for i, w in enumerate(width))):
+                _refuse(f"scratch bank line-panel {family} widths/counts disagree with its commit mask")
+        if (nq != header["n_q_irr"] or nsample != _bank_nsample(plan)
+                or shape["d"] != header["n_mu_logical"]
+                or header["nspinor"] not in ((4,) if "photon_layout" in header else (1, 2, 4))):
+            _refuse("scratch bank geometry/representation mismatch")
+        # Geometry only: never load a matrix through the metadata handle. A
+        # device-resident bank has no file; its masks live in the header above.
+        if file is not None:
             # Boolean HDF5 enums are metadata, outside phdf5's numeric ABI.
             for key, mask in masks.items():
                 if key not in file or not np.array_equal(file[key][()], mask):

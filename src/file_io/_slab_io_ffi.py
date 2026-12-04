@@ -52,7 +52,25 @@ from runtime import debug_print_enabled
 from runtime.padding import authenticate_padded_axis, padded_axis
 
 from . import h5_journal as _journal
-from .commit_state import open_h5_settled
+from .commit_state import (
+    _LL_IOC_LOV_SETSTRIPE,
+    _LOV_USER_MAGIC_V1,
+    _MIN_STRIPED_BYTES,
+    _O_LOV_DELAY_CREATE,
+    _STRIPE_COUNT_MAX,
+    _STRIPE_COUNT_MIN,
+    _STRIPE_UNIT_MAX,
+    _STRIPE_UNIT_MIN,
+    _create_striped_inode_ioctl,
+    _is_lustre_path,
+    _resolve_striping,
+    _stripe_count,
+    _stripe_policy,
+    _stripe_size_bytes,
+    open_h5_settled,
+    prestripe_new_file,
+    size_aware_stripe_policy,
+)
 
 log = get_logger(__name__)
 
@@ -85,66 +103,11 @@ def _rank0() -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Lustre striping policy — ONE function, used by every writer
+# Lustre striping policy — imported from ``commit_state`` (zero-JAX single owner)
 # ---------------------------------------------------------------------------
-#
-# THE MECHANISM.  Cray ROMIO picks its collective-buffering aggregator count
-# as ``cb_nodes = min(striping_factor, nranks)`` unless cb_nodes is set
-# explicitly (it is not — hand-set cb_nodes measured 30% slower, slab_io.md
-# §Tuning).  So the stripe count IS the aggregator count.  A FIXED stripe
-# count therefore pins the aggregator count forever, and every rank added
-# past it is a rank that does not aggregate.  The old default of 16 was
-# tuned on a payload that happened to run at 16 ranks, where 16 is also
-# exactly ``nranks`` — the coincidence that made a constant look like a
-# tuning.
-#
-# MEASURED (job 56389339 + 16/25-node steps, /pscratch, GiB/s aggregate
-# write, phase-separated harness, since deleted):
-#
-#   ranks  payload      stripe=16 x 1M   stripe=nranks         gain
-#      4     2.00 GiB      0.813            0.906  (4 x 1M)    +11%
-#     16     8.00 GiB      3.152            3.152  (16 x 1M)     0%   [1]
-#     64    32.00 GiB      5.189           10.630  (64 x 4M)   +105%
-#     64   381.47 GiB      7.403           13.222  (64 x 4M)    +79%   [2]
-#    100    50.00 GiB      7.872           15.216  (100 x 4M)   +93%
-#
-#   [1] at 16 ranks the two policies are the SAME configuration; the row is
-#       the null control, not a win.
-#   [2] the real envelope payload: V_qmunu, (nq=64, 20000, 20000) c128.
-#       The old default leaves 44% of the write bandwidth on the floor.
-#
-# ``stripe=nranks`` won or tied at EVERY rank count measured.
-#
-# STRIPE UNIT.  1 MiB at <=16 ranks and 4 MiB at >=64 ranks are the two
-# measured anchors (64 x 1M = 7.068 vs 64 x 4M = 10.630 at 64 ranks;
-# 16 x 4M = 2.07 vs 16 x 1M = 2.93 at 16 ranks).  Between them the unit is
-# the power of two NEAREST IN LOG2 to ``nranks/16`` MiB — a geometric ramp
-# with no free parameters, anchored at both measured ends, rather than a
-# step at 64 chosen for convenience.  It matters that it is not a step:
-# a 32-rank run sits halfway between the anchors in exactly the sense that
-# log2 measures, and the ladder cannot even test it (``resolve_mesh``
-# requires a perfect-square device count, so 32 is not a legal geometry —
-# the interpolation region 16 < n < 64 contains NO power-of-two rank count
-# that is also a legal mesh).  A rule that cannot be measured at its
-# midpoint should at least be the one the two endpoints imply.
-#
-# WHY THE UNIT MUST STAY <= 4 MiB.  The per-rank tile knee is 4 MiB
-# (job 56389339, 16 ranks: tile/rank 0.06/0.25/1/4/16 MiB gave
-# 0.126/0.609/1.779/3.165/3.551 GiB/s — flat above 4 MiB, a cliff below).
-# At the envelope, ``V_qmunu`` at N_mu=20000 on 1024 ranks is ~6.1 MiB per
-# rank per slab: only 1.5x above the knee.  A stripe unit larger than the
-# per-rank tile starves aggregators, so 4 MiB is a ceiling, not a trend to
-# extrapolate.
-#
-#: Clamp on the stripe count.  Lower bound: below 4 the file is on too few
-#: OSTs to reach even 1 GiB/s (1 x 1M measured 0.61-0.75 GiB/s at every
-#: rank count from 4 to 64 — a per-FILE single-OST ceiling that adding
-#: ranks does not move).  Upper bound: see _STRIPE_COUNT_MAX.
-_STRIPE_COUNT_MIN = 4
-_STRIPE_COUNT_MAX = 128
-
-_STRIPE_UNIT_MIN = 1 << 20
-_STRIPE_UNIT_MAX = 4 << 20
+# Cray ROMIO sets ``cb_nodes = min(striping_factor, nranks)``; ``_stripe_policy``
+# resolves ``clamp(nranks, 4, 128)`` and the 1→4 MiB geometric ramp matching
+# ``ffi/cpp/phdf5/context.cc`` (``stripe_policy_count`` / ``stripe_policy_unit``).
 
 # A multi-GiB read is operationally expensive enough that its physical inode
 # layout belongs in the ordinary run record, not behind debug mode.  Bulk Bi's
@@ -210,161 +173,6 @@ def _close_log_level() -> int:
     not belong in a production physics log.
     """
     return 2 if debug_print_enabled() else 0
-
-
-def _stripe_policy(nranks: int) -> tuple[int, int]:
-    """``(striping_factor, striping_unit_bytes)`` for a world of ``nranks``.
-
-    Pure function of the rank count — no env, no MPI, no filesystem — so
-    the policy can be tested at rank counts no allocation can reach.
-    See the block comment above for the measurements behind every number.
-    """
-    # ponytail: ONE rule of the rank count; no file-size or payload-shape
-    # branch.  Re-measured 2026-09-23 at the mu-batch Z-store pattern
-    # (runs/runtime/io_layer_20260923, P16 OFI, 24 GiB, W/R GB/s): this
-    # policy 16x1M 4.04/7.90; 16x4M 4.42/8.41; 32x4M 4.08/10.33; 64x4M
-    # 3.65/11.73; the one-stripe directory default 0.61/0.88.  Wider
-    # layouts buy read and cost write, and 4 MiB units lost ~30% on the
-    # 2-D-tile ladder above, so no single alternative wins everywhere.
-    n = max(1, int(nranks))
-    count = min(max(n, _STRIPE_COUNT_MIN), _STRIPE_COUNT_MAX)
-    # Unit: the power of two nearest in log2 to (nranks/16) MiB, clamped.
-    # Integer arithmetic, no floats: double the unit each time nranks
-    # passes the geometric midpoint between the current anchor and the
-    # next (16*sqrt(2) ~ 22.6, 32*sqrt(2) ~ 45.3).  Written as an
-    # exact integer comparison so it cannot drift with libm.
-    unit = _STRIPE_UNIT_MIN
-    while unit < _STRIPE_UNIT_MAX and 2 * n * n > (
-            (unit // _STRIPE_UNIT_MIN) * 32) ** 2:
-        unit *= 2
-    return count, unit
-
-
-def _stripe_count(nranks: int | None = None) -> int:
-    """Lustre ``striping_factor`` in force: the policy, or the env override.
-
-    ``LORRAX_PHDF5_STRIPE_COUNT`` overrides :func:`_stripe_policy`; unset
-    or empty means the policy.  Anything else must be a plain int.  A typo
-    here used to crash with a bare ``ValueError`` while the sibling
-    ``LORRAX_PHDF5_STRIPE_SIZE_FS`` was silently replaced by ITS default —
-    two neighbouring knobs, opposite failure modes (audit 2026-07-28).
-    Both refuse loudly, naming the variable and the accepted grammar.
-
-    ``-1`` ("stripe over every OST") is REFUSED rather than passed
-    through.  It is the one value that looks like a maximum and measures
-    like a failure: 0.105 GiB/s at 64 ranks / 32 GiB and 1.118 at 16
-    ranks / 8 GiB, against 10.63 and 3.15 for the policy — 100x and 3x
-    slower respectively (job 56389339, ``w_SC64``/``w_SC16``).  A
-    number-of-OSTs-wide layout puts every rank on every OST, which is the
-    maximum-contention arrangement, not the maximum-bandwidth one.
-    """
-    raw = os.environ.get("LORRAX_PHDF5_STRIPE_COUNT", "").strip()
-    if not raw:
-        return _stripe_policy(
-            jax.process_count() if nranks is None else nranks)[0]
-    try:
-        val = int(raw)
-    except ValueError:
-        raise ValueError(
-            f"LORRAX_PHDF5_STRIPE_COUNT={raw!r} is not a valid stripe "
-            f"count: expected a plain integer (e.g. 16; 0 disables the "
-            f"striping hints; -1 is refused, see below).") from None
-    if val < 0:
-        raise ValueError(
-            f"LORRAX_PHDF5_STRIPE_COUNT={raw!r} is refused.  A negative "
-            f"striping_factor means 'every OST on the filesystem', which "
-            f"is the maximum-CONTENTION layout and measures like one: "
-            f"0.105 GiB/s at 64 ranks writing 32 GiB, and 1.118 GiB/s at "
-            f"16 ranks writing 8 GiB, against 10.63 and 3.15 for "
-            f"stripe=nranks (job 56389339).  Pass a positive count, or "
-            f"unset the variable and let the policy pick "
-            f"min(max(nranks, {_STRIPE_COUNT_MIN}), {_STRIPE_COUNT_MAX}).")
-    return val
-
-
-def _stripe_size_bytes(nranks: int | None = None) -> int:
-    """Lustre ``striping_unit`` in force, in bytes.
-
-    ``LORRAX_PHDF5_STRIPE_SIZE_FS`` is the ``lfs setstripe -S`` spelling
-    ("4M") and overrides :func:`_stripe_policy`; MPI-IO's ``striping_unit``
-    hint wants bytes, so accept both spellings and normalise here.
-    Malformed input REFUSES with the grammar: it used to be silently
-    replaced by the 4 MiB default, so an explicit ``=4MiB`` A/B experiment
-    quietly measured the default configuration (doctrine 3; audit
-    2026-07-28 — the sibling ``LORRAX_PHDF5_STRIPE_COUNT`` refuses the
-    same way).
-
-    Lives here, beside the count, since 2026-08-06: the two are one
-    policy and were previously resolved in two modules with two
-    different notions of "the default".
-    """
-    raw = os.environ.get("LORRAX_PHDF5_STRIPE_SIZE_FS", "").strip()
-    if not raw:
-        return _stripe_policy(
-            jax.process_count() if nranks is None else nranks)[1]
-    mult = 1
-    base = raw
-    if raw and raw[-1] in "kKmMgG":
-        mult = {"k": 1 << 10, "m": 1 << 20, "g": 1 << 30}[raw[-1].lower()]
-        base = raw[:-1]
-    try:
-        return int(float(base) * mult)
-    except ValueError:
-        raise ValueError(
-            f"LORRAX_PHDF5_STRIPE_SIZE_FS={raw!r} is not a valid stripe "
-            f"size: expected '<number>[k|M|G]' in the `lfs setstripe -S` "
-            f"single-letter-suffix grammar (e.g. '4M', '512k'; "
-            f"'MiB'/'MB' spellings are not accepted).") from None
-
-
-def _resolve_striping(nranks: int | None = None) -> tuple[int, int]:
-    """Materialise the resolved striping into ``os.environ``; return it.
-
-    WHY THIS EXISTS, and why it is not spooky action.  The FFI writer's
-    hints are built in C++ (``ffi/cpp/phdf5/context.cc``) whose only
-    input from an operator is ``getenv``: ``ffi.io.open_file`` passes a
-    path, a mesh and a mode, so an explicit ``LORRAX_PHDF5_STRIPE_*``
-    override has no other channel.  Exporting the resolved values before
-    ``open_file`` is that channel.
-
-    Consequences, deliberately:
-
-    * an operator's explicit ``LORRAX_PHDF5_STRIPE_*`` still wins — it is
-      read by the resolvers above and simply re-exported unchanged;
-    * both writers see one value, so "the environment" remains a
-      complete description of the layout, which is what makes the
-      ``lfs getstripe`` readback in the bench harness meaningful;
-    * the value is visible to anything that dumps ``os.environ`` in a run
-      log, instead of being implicit in a library nobody can grep.
-
-    WHAT THIS IS NO LONGER DOING (2026-08-06).  It used to be the ONLY
-    thing keeping the two writers on one layout: with the variable unset,
-    ``context.cc`` fell back to the literals ``"16"`` and 1 MiB while
-    :func:`_stripe_policy` resolved ``clamp(nranks, 4, 128)`` and the
-    1→4 MiB ramp, and the disagreement was masked purely by the fact
-    that ``_FfiBackend.__init__`` calls this immediately before
-    ``_open_file()``.  A caller reaching ``ffi.io.open_file`` DIRECTLY
-    got the old constants, silently.  The C++ now derives the same
-    policy from ``ctx->world_size`` (``stripe_policy_count`` /
-    ``stripe_policy_unit`` there transcribe ``_stripe_policy`` here, and
-    ``tests/test_slab_io_routing.py`` compiles them and diffs the two
-    over 0..4100 ranks), so the agreement is by construction and this
-    function is back to being only what its name says: the operator
-    override's channel to C++, and a run log's record of the layout.
-
-    NO LONGER EXPORTS (2026-10-16, GATE env-frozen).  Writing these two keys
-    into the process environment at every SlabIO open raced native threads'
-    ``getenv`` (glibc: a new key reallocates ``environ``): the rc 139 start-up
-    SIGSEGV, the rocBLAS warm-up thread faulting in HSA's ``getenv`` while this
-    ran before the WFN.h5 open (``runtime.env_guard``).  Nothing needed the
-    export: an operator's override is already in the environment, where the
-    C++ reads it (number + optional K/M/G, as the docs spell it), and unset the
-    C++ derives this same policy from the world size (``stripe_policy_count``/
-    ``_unit``; transcriptions agree at every world size 0..4100, checked
-    2026-10-16 -- the test named above is not in this tree).  The resolved layout is returned for
-    the caller's run-log line, and the operator values are still validated here.
-    """
-    return _stripe_count(nranks), _stripe_size_bytes(nranks)
 
 
 def file_stripe_layout(path: str) -> tuple[int, int] | None:
@@ -1560,20 +1368,24 @@ def _file_order_pieces(A, off, vshape, plan, mesh):
 def _file_order_read_plan(shape, vshape, spec, itemsize, mesh, ds_shape):
     """Bounded file rows for fully distributed payloads; no replicated gather.
 
-    Reuse the writer's row budget and rank-order proof. The split axis and
-    leading indices must be replicated in the destination; every mesh axis
-    must instead own a later dimension. Unsupported layouts retain the
-    ordinary collective read.
+    Reuse the writer's row budget and rank-order proof. Leading indices before
+    the split axis ``k`` must be replicated; axis ``k`` may be either replicated
+    or sharded on a prefix of ``mesh.axis_names`` (e.g. ``P(None, 'x', 'y')``
+    with ``k=1``), and the remaining mesh axes must own later dimensions.
+    Unsupported layouts retain the ordinary collective read.
     """
+    axes = tuple(mesh.axis_names)
     source = _spec_axes(spec, len(shape))
     plan = _file_order_plan(shape, vshape, source, itemsize, int(mesh.size),
-                            tuple(mesh.axis_names), ds_shape)
+                            axes, ds_shape)
     if plan is None or plan == "as-is":
         return None
     k = plan[0]
+    present = source[k] or ()
+    remaining = axes[len(present):]
     used = tuple(a for e in source[k + 1:] if e for a in e)
-    if (any(source[:k + 1]) or len(used) != len(mesh.axis_names)
-            or set(used) != set(mesh.axis_names)
+    if (any(source[:k]) or not remaining or len(used) != len(remaining)
+            or set(used) != set(remaining)
             or not _file_order_move_supported(spec, shape, k, mesh)):
         return None
     return plan
@@ -1591,6 +1403,8 @@ def _file_order_read_insert(mesh, shape, dtype, spec, k, compact_shape,
     n = len(shape)
     axes = tuple(mesh.axis_names)
     source = _spec_axes(spec, n)
+    present = source[k] or ()
+    remaining = axes[len(present):]
     file_spec = P(*([None] * k), axes, *([None] * (n - k - 1)))
 
     def insert(dst, piece, j):
@@ -1599,16 +1413,17 @@ def _file_order_read_insert(mesh, shape, dtype, spec, k, compact_shape,
                for d in range(n)]
         piece = jnp.pad(piece, pad)
         combined = next((d for d in range(k + 1, n)
-                         if source[d] == axes and len(axes) > 1), None)
+                         if source[d] == remaining and len(remaining) > 1), None)
         if combined is not None:
-            piece = jax.lax.all_to_all(piece, axes, split_axis=combined,
+            piece = jax.lax.all_to_all(piece, remaining, split_axis=combined,
                                       concat_axis=k, tiled=True)
         else:
-            for ax in reversed(axes):
+            for ax in reversed(remaining):
                 d = next(d for d in range(k + 1, n) if source[d] == (ax,))
                 piece = jax.lax.all_to_all(piece, ax, split_axis=d,
                                           concat_axis=k, tiled=True)
-        piece = jax.lax.slice_in_dim(piece, 0, real_rows, axis=k)
+        if not present:
+            piece = jax.lax.slice_in_dim(piece, 0, real_rows, axis=k)
         return jax.lax.dynamic_update_slice(dst, piece,
                                             [starts[d] for d in range(n)]), j + 1
 
@@ -2115,7 +1930,13 @@ def _get_destinations(mesh, specs, shapes, dtypes):
     local_shapes = tuple(shd.shard_shape(sh) for shd, sh in zip(shardings, shapes))
     np_dtypes = tuple(np.dtype(dt) for dt in dtypes)
     local_bytes = sum(math.prod(ls) * dt.itemsize for ls, dt in zip(local_shapes, np_dtypes))
-    if local_bytes <= _DEST_HOST_ZERO_BYTES:
+    # On CPU PJRT, ``np.zeros`` is 16-byte aligned and XLA CPU copies it into a
+    # 64-byte aligned buffer on donated entry, changing ``unsafe_buffer_pointer``
+    # and breaking ABI-7 posted-control address matching.  Keep the zero-compile
+    # host-tile fast path on device legs (where ``device_put`` lands in aligned
+    # device memory) and use XLA's aligned allocator on CPU.
+    is_cpu = str(getattr(mesh.devices.flat[0], "platform", "")).lower() == "cpu"
+    if not is_cpu and local_bytes <= _DEST_HOST_ZERO_BYTES:
         def _alloc_local_zeros():
             return tuple(
                 device_put_process_tiles(
@@ -2584,35 +2405,31 @@ class _FfiBackend(_DatasetGeometry):
             from ffi.io import assert_writable_open_available
             assert_writable_open_available(path)
             _assert_shared_directory(path)
-        # Invalidate an append before MPI-IO can mutate old committed data.
-        # A reader checks before opening the collective handle as well.
-        from common.collectives import rank0_transaction
-        from .commit_state import assert_committed, set_commit_state
+        if mode in ("a", "r"):
+            # Invalidate an append before MPI-IO can mutate old committed data.
+            # A reader checks before opening the collective handle as well.
+            from common.collectives import rank0_transaction
+            from .commit_state import assert_committed, set_commit_state
 
-        def _preflight_file():
-            if mode in ("a", "r") and os.path.exists(path):
-                import h5py
-                from .hdf5_owner import STACK_H5PY, open_scope
-                with open_scope(path, STACK_H5PY, mode,
-                                where="SlabIO commit-state preflight"), \
-                        open_h5_settled(path, mode) as h5:
-                    assert_committed(h5, path=path)
-                    if mode == "a":
-                        set_commit_state(h5, False)
+            def _preflight_file():
+                if os.path.exists(path):
+                    import h5py
+                    from .hdf5_owner import STACK_H5PY, open_scope
+                    with open_scope(path, STACK_H5PY, mode,
+                                    where="SlabIO commit-state preflight"), \
+                            open_h5_settled(path, mode) as h5:
+                        assert_committed(h5, path=path)
+                        if mode == "a":
+                            set_commit_state(h5, False)
 
-        rank0_transaction(path, stage="SlabIO.open", write=_preflight_file)
-        # mode='w' must REPLACE the inode (rank-0 unlink + barrier,
-        # shared with _MpiHostBackend — see _replace_inode_for_write):
-        # Lustre layout is fixed at inode create, so H5Fcreate(TRUNC)
-        # over an old file silently keeps its stripe count and the
-        # MPI_Info striping hints no-op.  Unconditional of `lfs` (audit
-        # 2026-07-28, job 7876423 1-stripe evidence).  'a'/'r' keep the
-        # existing inode and its layout by design.  Barrier after the
-        # rank-0 unlink so all ranks see the inode state before
-        # H5Fcreate.
-        if mode == "w":
+            rank0_transaction(path, stage="SlabIO.open", write=_preflight_file)
+        else:
+            # mode='w' must REPLACE the inode (rank-0 unlink + single barrier):
+            # Lustre layout is fixed at inode create, so H5Fcreate(TRUNC)
+            # over an old file silently keeps its stripe count and the
+            # MPI_Info striping hints no-op.  _replace_inode_for_write already
+            # ends with _barrier("slab_io_replace_inode").
             _replace_inode_for_write(path)
-            _barrier("slab_io_ffi_prestripe")
         # Resolve (and validate) the striping policy for the log line.  The C++
         # writer derives the same layout from the world size, or reads the
         # operator's LORRAX_PHDF5_STRIPE_* itself; nothing is exported, since
@@ -3410,6 +3227,7 @@ class _FfiBackend(_DatasetGeometry):
         """
         k, rows, lead = plan
         p, n = int(mesh.size), len(shape)
+        whole = _spec_axes(spec, n)[k] is not None
         lead_axis = max((a for a in range(k) if vshape[a] > 1), default=None)
         steps = [lead if a == lead_axis else 1 for a in range(k)]
         file_spec = P(*([None] * k), tuple(mesh.axis_names),
@@ -3428,11 +3246,12 @@ class _FfiBackend(_DatasetGeometry):
                 global_bytes=math.prod(shape) * jnp.dtype(dtype).itemsize,
                 local_bytes=math.prod(shape) * jnp.dtype(dtype).itemsize // p) as watch:
             landed = None
+            prev_piece = None
             for idx in itertools.product(*(range(0, vshape[a], steps[a]) for a in range(k))):
                 idx = tuple(min(i, vshape[a] - steps[a]) for a, i in enumerate(idx))
                 for c0 in range(0, vshape[k], rows):
                     real = min(rows, vshape[k] - c0)
-                    height = -(-real // p) * p
+                    height = int(shape[k]) if whole else -(-real // p) * p
                     compact = tuple(steps) + (height,) + tuple(vshape[k + 1:])
                     carrier = tuple(steps) + (height,) + tuple(shape[k + 1:])
                     local = list(compact); local[k] //= p
@@ -3441,10 +3260,12 @@ class _FfiBackend(_DatasetGeometry):
                         out_struct=jax.ShapeDtypeStruct(tuple(local), jnp.dtype(dtype)))
                     p_off = tuple(off[a] + idx[a] for a in range(k)) + (off[k] + c0,) + tuple(off[k + 1:])
                     valid = tuple(steps) + (real,) + tuple(vshape[k + 1:])
-                    if landed is not None:
-                        # The next piece's ReadImpl rewrites the shared pinned buffer at
-                        # launch: the previous piece must have landed (a host decision).
-                        landed.block_until_ready()
+                    if prev_piece is not None:
+                        # The next piece's ReadImpl rewrites ctx->read_buf at
+                        # launch: wait only for the previous H2D (piece), not
+                        # the downstream all_to_all/insert, so exchange overlaps
+                        # with the next piece's H5Dread.
+                        prev_piece.block_until_ready()
                     dst, = _get_destinations(mesh, (file_spec,), (tuple(compact),),
                                              (jnp.dtype(dtype),))()
                     piece = _posted(platform, _local_address(dst), "read",
@@ -3452,6 +3273,7 @@ class _FfiBackend(_DatasetGeometry):
                     insert = _file_order_read_insert(mesh, shape, jnp.dtype(dtype),
                         spec, k, compact, carrier, real, schedule)
                     result, j = insert(result, piece, j)
+                    prev_piece = piece
                     landed = result
             if landed is not None:
                 watch(landed)

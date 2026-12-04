@@ -32,7 +32,7 @@ import time
 from pathlib import Path
 
 import numpy as np
-from .commit_state import open_h5_settled
+from .commit_state import open_h5_settled, prestripe_new_file
 
 SCHEMA = "sigma-sweep-checkpoint-v1"
 SC_SCHEMA = "sc-anderson-checkpoint-v1"
@@ -162,8 +162,6 @@ def _cubes_digest(path, names, *, stage):
     import h5py
     from common.collectives import agree_io_error, process_count, process_rank, xor_to_all
 
-    from .commit_state import open_h5_settled
-
     rank, size, local, error = process_rank(), process_count(), 0, None
     try:
         # Each rank reads its own slices of the just-closed file: a data read
@@ -199,7 +197,6 @@ def write_sigma_checkpoint(path, *, identity, cubes, mesh, host=None,
     removed. Returns (bytes, seconds).
     """
     from common.collectives import collective_atomic_file_transaction, process_rank
-    from .commit_state import open_h5_settled
     from .slab_io import SlabIO
 
     started = time.monotonic()
@@ -285,6 +282,7 @@ def write_state_checkpoint(path, *, identity, schema, state, host=None):
         text = _json(record)
         staging = path.parent / f".{path.name}.{os.getpid()}.tmp"
         try:
+            prestripe_new_file(staging, expected_bytes=len(blob))
             with h5py.File(staging, "w") as f:
                 f.create_dataset("state", data=np.frombuffer(blob, np.uint8))
                 f.create_dataset("record", data=np.bytes_(text))
@@ -323,7 +321,6 @@ def read_sigma_checkpoint(path, *, identity, mesh, print_fn=print,
     """
     import base64
     from common.collectives import agree_io_error, rank0_read, rank0_transaction
-    from .commit_state import open_h5_settled
 
     path = Path(path)
 
@@ -410,7 +407,6 @@ def read_checkpoint_cubes(path, *, commit, mesh):
     """
     from jax.sharding import PartitionSpec as P
     from common.collectives import agree_io_error, rank0_read
-    from .commit_state import open_h5_settled
     from .slab_io import SlabIO
 
     def read_text():

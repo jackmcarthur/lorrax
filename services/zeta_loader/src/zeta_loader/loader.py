@@ -68,6 +68,8 @@ package continues to provide its format probe without that closure.
 """
 from __future__ import annotations
 
+import dataclasses
+import functools
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Sequence
 
@@ -75,7 +77,8 @@ import h5py as h5
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.sharding import Mesh, PartitionSpec as P
+from jax import shard_map
+from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 if TYPE_CHECKING:                       # pragma: no cover — typing only
     from file_io.slab_io import SlabIO
@@ -190,20 +193,35 @@ class ZetaLoader:
         mesh: Mesh | None = None,
         mode: str = "r",
     ) -> None:
-        from file_io.commit_state import open_h5_settled
+        from file_io.commit_state import open_h5_settled, rank0_read_payload
+        from file_io.isdf_header import IsdfHeader
+        from file_io.mf_header import MfHeader
         self._path = str(path)
         self._mesh = mesh
 
         bind_mf_attrs, read_mf_header_from_file = _mf_header_binders()
         bind_isdf_attrs, read_isdf_header_from_file = _isdf_header_binders()
 
-        # Read both headers + the ζ dataset shape in one open.
-        with open_h5_settled(self._path, "r") as f:
-            mf = read_mf_header_from_file(f)
-            isdf = read_isdf_header_from_file(f)
-            _ds_name = ('zeta_q_G' if isdf.zeta_layout == 'G_flat'
+        # Read both headers + the ζ dataset shape in one open.  When a
+        # collective mesh is provided, rank 0 reads once and broadcasts to
+        # avoid a P-way Lustre MDS storm on just-committed zeta_q.h5 files.
+        def _read_headers():
+            with open_h5_settled(self._path, "r") as f:
+                mf_h = read_mf_header_from_file(f)
+                isdf_h = read_isdf_header_from_file(f)
+                ds_n = ('zeta_q_G' if isdf_h.zeta_layout == 'G_flat'
                         else 'zeta_q')
-            zeta_shape = tuple(int(x) for x in f[_ds_name].shape)
+                z_sh = tuple(int(x) for x in f[ds_n].shape)
+            return mf_h._asdict(), dataclasses.asdict(isdf_h), ds_n, z_sh
+
+        if mesh is not None:
+            mf_dict, isdf_dict, _ds_name, zeta_shape = rank0_read_payload(
+                self._path, stage="zeta_loader.init/header",
+                read=_read_headers, mesh=mesh)
+        else:
+            mf_dict, isdf_dict, _ds_name, zeta_shape = _read_headers()
+        mf = MfHeader(**mf_dict)
+        isdf = IsdfHeader(**isdf_dict)
         self._mf = mf
         self._isdf = isdf
         self._zeta_dataset_name = _ds_name
@@ -727,6 +745,34 @@ class ZetaLoader:
                 partition_spec=partition_spec,
             )
 
+        spec_tuple = tuple(partition_spec)
+        if q_indices.size > 1 and (not spec_tuple or spec_tuple[0] is None):
+            # One collective union read of all unique q-rows in ascending file
+            # order, followed by a purely local (zero-communication) squeeze /
+            # index reorder along the replicated q axis.
+            unique_q, inv = np.unique(q_indices, return_inverse=True)
+            valid_mu = max(0, min(int(mu_count), int(self.n_rmu_disk) - int(mu_lo)))
+            offsets = np.asarray(
+                [(int(qi), int(mu_lo), 0) for qi in unique_q], dtype=np.int64)
+            valid_shapes = np.asarray(
+                [(1, valid_mu, ngkmax)] * len(unique_q), dtype=np.int64)
+            batched = self.slab_io.read_slabs(
+                'zeta_q_G',
+                shape=(1, mu_count, ngkmax),
+                offsets=offsets,
+                valid_shapes=valid_shapes,
+                partition_spec=partition_spec,
+                window_axis=0,
+                dtype=np.complex128,
+            )
+            spec3 = spec_tuple + (None,) * max(0, 3 - len(spec_tuple))
+            if np.array_equal(inv, np.arange(len(unique_q))):
+                return _zeta_q_squeeze_fn(self._mesh, spec3)(batched)
+            from common.collectives import device_put_process_local
+            inv_dev = device_put_process_local(
+                inv.astype(np.int32), NamedSharding(self._mesh, P()))
+            return _zeta_q_gather_fn(self._mesh, spec3)(batched, inv_dev)
+
         rows = []
         for qi in q_indices:
             row = self.slab_io.read_slab(
@@ -739,6 +785,32 @@ class ZetaLoader:
             )
             rows.append(row)
         return jnp.concatenate(rows, axis=0)
+
+
+@functools.lru_cache(maxsize=16)
+def _zeta_q_squeeze_fn(mesh: Mesh, spec3: tuple):
+    in_spec = P(None, *spec3)
+    out_spec = P(*spec3)
+
+    def _squeeze(a):
+        return a[:, 0, :, :]
+
+    return jax.jit(shard_map(
+        _squeeze, mesh=mesh, in_specs=in_spec, out_specs=out_spec,
+        check_vma=False))
+
+
+@functools.lru_cache(maxsize=16)
+def _zeta_q_gather_fn(mesh: Mesh, spec3: tuple):
+    in_specs = (P(None, *spec3), P())
+    out_spec = P(*spec3)
+
+    def _gather(a, inv):
+        return jnp.take(a[:, 0, :, :], inv, axis=0)
+
+    return jax.jit(shard_map(
+        _gather, mesh=mesh, in_specs=in_specs, out_specs=out_spec,
+        check_vma=False))
 
 
 def _is_contiguous(arr: np.ndarray) -> bool:

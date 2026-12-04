@@ -78,7 +78,11 @@ def _mover(mesh, spec, memory_kind: str):
     # ponytail: no thread pool and no custom future; JAX's async dispatch is
     # the write-behind queue and the returned jax.Array is the prefetch handle.
     out = NamedSharding(mesh, spec, memory_kind=memory_kind)
-    return jax.jit(lambda a: a, out_shardings=out)
+
+    def _identity(a):
+        return a
+
+    return jax.jit(_identity, out_shardings=out)
 
 
 @lru_cache(maxsize=None)
@@ -87,9 +91,15 @@ def _lead_axes(mesh, spec, g: int):
 
     Returns ``(add, drop)``; both keep every rank's shard in place.
     """
-    add = jax.jit(lambda a: a.reshape((1,) * g + a.shape),
+    def _add_axes(a):
+        return a.reshape((1,) * g + a.shape)
+
+    def _drop_axes(a):
+        return a.reshape(a.shape[g:])
+
+    add = jax.jit(_add_axes,
                   out_shardings=NamedSharding(mesh, P(*((None,) * g), *spec)))
-    drop = jax.jit(lambda a: a.reshape(a.shape[g:]),
+    drop = jax.jit(_drop_axes,
                    out_shardings=NamedSharding(mesh, spec))
     return add, drop
 

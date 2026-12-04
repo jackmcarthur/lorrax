@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import numpy as np
 import h5py
+from .commit_state import prestripe_new_file
 
 
 # ---------------------------------------------------------------------------
@@ -220,6 +221,8 @@ class WFNWriter:
         # Eigenvalues are filled per k and landed at close().
         self._el = tables["mf_header/kpoints/el"]
 
+        prestripe_new_file(
+            path, expected_bytes=int(nbands) * int(crystal.nspinor) * self.ngktot * 16)
         self._f = h5py.File(path, "w")
         for name, value in tables.items():
             self._f.create_dataset(name, data=value)

@@ -245,13 +245,8 @@ class _Store:
             return
         if os.path.lexists(self.path):
             os.unlink(self.path)
-        if shutil.which("lfs"):
-            done = subprocess.run(["lfs", "setstripe", "-c", "4", "-S", "4M", str(self.path)],
-                                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=False)
-            if done.returncode:
-                log.warning(f"[slab_io] lfs setstripe failed for {self.path} (rc {done.returncode}): "
-                            f"{done.stderr.decode(errors='replace').strip()[:200]}; default layout",
-                            extra=log_message("slabio_lfs_setstripe_failed"))
+        from .commit_state import prestripe_new_file
+        prestripe_new_file(self.path, stripe_count=4, stripe_size=4 << 20)
         flags = os.O_RDWR | os.O_CREAT
         try:
             self.fd = os.open(self.path, flags | os.O_DIRECT, 0o600)

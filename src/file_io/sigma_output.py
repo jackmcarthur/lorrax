@@ -37,7 +37,7 @@ def write_sc_sigma_lorentz_h5(path, components_skij_ev, rotation_kij,
 	"""
 	from common.collectives import rank0_atomic_file_transaction
 	from common.provenance import run_provenance
-	from .commit_state import set_commit_state
+	from .commit_state import prestripe_new_file, set_commit_state
 
 	parts = np.asarray(components_skij_ev, dtype=np.complex128)
 	rotation = np.asarray(rotation_kij, dtype=np.complex128)
@@ -48,6 +48,8 @@ def write_sc_sigma_lorentz_h5(path, components_skij_ev, rotation_kij,
 		raise ValueError("SC Lorentz matrices, rotation and k points disagree")
 
 	def _write(staging):
+		prestripe_new_file(
+			staging, expected_bytes=parts.nbytes + rotation.nbytes + kpoints.nbytes)
 		with h5py.File(staging, "w") as h5:
 			h5.create_dataset("sigma_lorentz_skij_ev", data=parts)
 			h5.create_dataset("U_dft_to_qp_kij", data=rotation)
@@ -84,7 +86,7 @@ from .kin_ion import (
     SYM_IDX_DATASET,
     queue_star_kpoints,
 )
-from file_io.restart_bundle import (read_star_map)
+from file_io.restart_bundle import (_read_star_map_from_handle, read_star_map)
 from .commit_state import open_h5_settled
 
 #: Attr prefix under which the pre-extraction star-spread measurement is
@@ -2051,10 +2053,11 @@ def append_eqp_assembly_receipt_h5(
 	values = np.stack((h, x, c), axis=0)
 	with open_scope(
 			abs_path, STACK_H5PY, "r",
-			where="append_eqp_assembly_receipt_h5 star-map read"):
-		star = read_star_map(abs_path, "sigma_c_kij_ev", k_axis=1)
-		with open_h5_settled(abs_path, "r") as raw_h5:
-			nk_raw = int(raw_h5["sigma_c_kij_ev"].shape[1])
+			where="append_eqp_assembly_receipt_h5 star-map read"), \
+			open_h5_settled(abs_path, "r") as raw_h5:
+		star = _read_star_map_from_handle(
+			raw_h5, "sigma_c_kij_ev", k_axis=1, path=abs_path)
+		nk_raw = int(raw_h5["sigma_c_kij_ev"].shape[1])
 	file_rows = np.asarray(file_wedge_full_bz_rows, dtype=np.int64)
 	if file_rows.ndim != 1 or file_rows.shape != (h.shape[0],):
 		raise ValueError(
@@ -2284,18 +2287,18 @@ def append_qsgw_datasets_h5(
 	# The file's OWN k storage, learned from a dataset it was created with.
 	with open_h5_settled(abs_path, "r") as h5:
 		present = [n for n in SIGMA_CUBE_DATASETS if n in h5]
+		if not present:
+			raise ValueError(
+				f"append_qsgw_datasets_h5: {os.path.basename(abs_path)} holds "
+				f"none of {list(SIGMA_CUBE_DATASETS)}, so it is not a "
+				f"sigma_mnk.h5 and its k storage cannot be read off it.  "
+				f"Refusing to append rather than guessing the k axis.")
+		ref = present[0]
 		omega_ev = (np.asarray(h5["omega_ev"][()])
 		            if "omega_ev" in h5 else None)
-		nk_stored = (int(h5[present[0]].shape[SIGMA_K_AXIS[present[0]]])
-		             if present else 0)
-	if not present:
-		raise ValueError(
-			f"append_qsgw_datasets_h5: {os.path.basename(abs_path)} holds "
-			f"none of {list(SIGMA_CUBE_DATASETS)}, so it is not a "
-			f"sigma_mnk.h5 and its k storage cannot be read off it.  "
-			f"Refusing to append rather than guessing the k axis.")
-	ref = present[0]
-	star = read_star_map(abs_path, ref, k_axis=SIGMA_K_AXIS[ref])
+		nk_stored = int(h5[ref].shape[SIGMA_K_AXIS[ref]])
+		star = _read_star_map_from_handle(
+			h5, ref, k_axis=SIGMA_K_AXIS[ref], path=abs_path)
 	nk_full = int(np.asarray(star[0]).size) if star is not None else nk_stored
 
 	# Same ordering as the creating writer, same function: measure on the

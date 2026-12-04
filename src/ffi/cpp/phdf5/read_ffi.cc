@@ -380,6 +380,7 @@ static ffi::Error ReadImpl(
         }
     }
 
+#if LRX_LEG_DEVICE
     // ``read_buf``, NOT ``pinned_buf``: this handler is synchronous and runs
     // on the XLA thread, so it used to race the ctx writer thread on one
     // shared buffer (audit 2026-08-04 item 4).  ctx.h OWNERSHIP has the split.
@@ -389,6 +390,12 @@ static ffi::Error ReadImpl(
         return fail_read(ffi::ErrorCode::kResourceExhausted, os.str());
     }
     void* stage = ctx->read_buf;
+#else
+    // Host leg: ``d_dst`` IS already host memory.  H5Dread populates it IN
+    // PLACE (matching write_ffi.cc's zero-copy host path), cutting peak host
+    // read memory in half and avoiding a redundant memcpy pass.
+    void* stage = d_dst;
+#endif
 
     hid_t native_type = dt::h5_native_type<T>();
     hid_t filespace = H5I_INVALID_HID, memspace = H5I_INVALID_HID;
@@ -426,12 +433,13 @@ static ffi::Error ReadImpl(
                          "phdf5 read: H5Dread failed");
     }
 
-    // Device-staging tail (the ONLY hardware-specific step): CUDA async H2D
-    // to the XLA output buffer + pooled-event fence so xla_stream defers
-    // until the copy completes; host = plain memcpy into the host-resident
-    // output.  XLA's FFI contract guarantees the output buffer is available
-    // for writing at handler entry, so no cross-stream wait is needed.
+    // Device-staging tail: CUDA/ROCm async H2D + pooled-event fence; host leg
+    // already read directly into ``d_dst`` above so no copy is needed.
+#if LRX_LEG_DEVICE
     return finish_read(LRX_STREAM_ARG ctx, stage, d_dst, bytes);
+#else
+    return ffi::Error::Success();
+#endif
 }
 
 // Padding contract: A_out dimensions are the equal-block physical
@@ -731,12 +739,16 @@ static ffi::Error ReadMultiDispatch(
         req[i].stage_off = total;
         total += (req[i].bytes + 255) & ~size_t{255};
     }
+#if LRX_LEG_DEVICE
     if (!ensure_read_buf(ctx, total ? total : 1)) {
         std::ostringstream os;
         os << kWho << ": staging-buffer alloc of " << total << " bytes failed";
         return fail(ffi::ErrorCode::kResourceExhausted, os.str());
     }
     char* stage = static_cast<char*>(ctx->read_buf);
+#else
+    (void)total;
+#endif
 
     // Every rank lists every request in the same order (shapes are the
     // equal-block shards, identical on every rank); a rank's empty block is
@@ -762,13 +774,18 @@ static ffi::Error ReadMultiDispatch(
             os << err << " (request " << i << " of " << n_out << ")";
             return fail(code, os.str());
         }
+#if LRX_LEG_DEVICE
+        void* dst_buf = stage + req[i].stage_off;
+#else
+        void* dst_buf = req[i].dst;
+#endif
         if (!selection_fills(ms, req[i].mem_dims))
-            std::memset(stage + req[i].stage_off, 0, req[i].bytes);
+            std::memset(dst_buf, 0, req[i].bytes);
         dsets.push_back(req[i].ds);
         types.push_back(req[i].type);
         mems.push_back(ms);
         files.push_back(fs);
-        bufs.push_back(stage + req[i].stage_off);
+        bufs.push_back(dst_buf);
     }
     hid_t dxpl = ctx->use_collective_read ? ctx->dxpl_coll : ctx->dxpl_indep;
     const auto native_t0 = ctx->timing_enabled
@@ -796,8 +813,8 @@ static ffi::Error ReadMultiDispatch(
     if (st < 0) {
         return fail(ffi::ErrorCode::kInternal, std::string(kWho) + ": H5Dread_multi failed");
     }
-    // Device-staging tail: N async copies, ONE event, ONE stream wait.  The
-    // copies follow the destinations' fills on xla_stream (ctx.h order_event).
+    // Device-staging tail: N async copies, ONE event, ONE stream wait.  Host
+    // leg already read directly into ``req[i].dst`` above.
 #if LRX_LEG_DEVICE
     LORRAX_GPU_CHECK(lrx::gpu::event_record(ctx->order_event, xla_stream));
     LORRAX_GPU_CHECK(lrx::gpu::stream_wait_event(ctx->stream, ctx->order_event, 0));
@@ -809,12 +826,8 @@ static ffi::Error ReadMultiDispatch(
     }
     LORRAX_GPU_CHECK(lrx::gpu::event_record(ctx->h2d_event, ctx->stream));
     LORRAX_GPU_CHECK(lrx::gpu::stream_wait_event(xla_stream, ctx->h2d_event, 0));
-#else
-    for (size_t i = 0; i < n_out; ++i) {
-        if (req[i].bytes) std::memcpy(req[i].dst, stage + req[i].stage_off, req[i].bytes);
-    }
-#endif
     settle_read_buf(ctx);
+#endif
     return ffi::Error::Success();
 }
 #endif  // H5_VERSION_GE(1, 14, 0)

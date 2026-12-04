@@ -7,6 +7,7 @@ and stream-handle ownership stay in this module and its I/O services.
 """
 from __future__ import annotations
 
+import contextlib
 import functools
 import glob
 import json
@@ -35,7 +36,7 @@ from .tagged_arrays import (BAND_WINDOW_SCHEMA_DATASET, BAND_WINDOW_SCHEMA_VERSI
     _decode_charge_zeta_identity, _loaded_band_axis, _validate_shape_receipt,
     coulomb_policy_from_config, compare_coulomb_policy, parse_coulomb_policy,
     format_coulomb_policy)
-from .commit_state import GUARD_SETTLE_S, open_h5_settled
+from .commit_state import GUARD_SETTLE_S, open_h5_settled, rank0_read_payload
 
 log = get_logger(__name__)
 
@@ -317,6 +318,44 @@ def _check_nspinor(nspinor: int, where: str) -> int:
     return ns
 
 
+def _pack_qirr_tables(tables):
+    """Plain-dict encoding of ``QirrTables`` for :func:`rank0_read_payload`."""
+    if tables is None:
+        return None
+    return {
+        "irr_idx_q": tables.irr_idx_q,
+        "sym_idx_q": tables.sym_idx_q,
+        "q_irr_frac": tables.q_irr_frac,
+        "sym_perm": tables.sym_perm,
+        "L_table": tables.L_table,
+        "n_sym_spatial": int(tables.n_sym_spatial),
+    }
+
+
+def _unpack_qirr_tables(data):
+    """Restore ``QirrTables`` from :func:`_pack_qirr_tables`."""
+    if data is None:
+        return None
+    from symmetry_maps import QirrTables
+    return QirrTables(**data)
+
+
+def _pack_qirr_header(header):
+    """Plain-dict encoding of ``QirrHeader`` for :func:`rank0_read_payload`."""
+    if header is None:
+        return None
+    import dataclasses
+    return dataclasses.asdict(header)
+
+
+def _unpack_qirr_header(data):
+    """Restore ``QirrHeader`` from :func:`_pack_qirr_header`."""
+    if data is None:
+        return None
+    from symmetry_maps import QirrHeader
+    return QirrHeader(**data)
+
+
 def _qirr_wedge_tables(f):
     """Read the symmetry-service tables attached to q-IBZ tensors."""
     from symmetry_maps import read_tables, dataset_q_storage
@@ -346,36 +385,55 @@ def read_restart_state_from_h5(filename, mesh_xy, *,
     from .slab_io import SlabIO
     from common.collectives import device_put_process_local
 
-    # ---- pass 1: geometry + the small replicated arrays, serial h5py ----
-    with open_h5_settled(filename, "r") as f:
-        _require_current(f)
-        parent_T = "psi_parent_y_transverse" in f
-        if parent_T != ("psi_parent_y_transverse_mun" in f):
-            raise ValueError("Restart has torn transverse parent faces")
-        transverse_name = "psi_parent_y_transverse"
-        parent_k_rows = np.asarray(f["psi_parent_k_rows"][()], dtype=np.int64)
-        # THE UNFOLD TABLES, while this handle is open and before any tensor
-        # bytes move. Current unreduced tensors have no q-star table.
-        wedge_tables = _qirr_wedge_tables(f)
-        shapes = {k: tuple(int(s) for s in f[k].shape)
+    # ---- pass 1: geometry + metadata, rank-0 read & broadcast -----------
+    transverse_name = "psi_parent_y_transverse"
+
+    def _read_pass1():
+        with open_h5_settled(filename, "r") as f:
+            _require_current(f)
+            parent_T = transverse_name in f
+            if parent_T != ("psi_parent_y_transverse_mun" in f):
+                raise ValueError("Restart has torn transverse parent faces")
+            p_k_rows = np.asarray(f["psi_parent_k_rows"][()], dtype=np.int64)
+            wt = {k: _pack_qirr_tables(v) for k, v in _qirr_wedge_tables(f).items()}
+            sh = {k: tuple(int(s) for s in f[k].shape)
                   for k in ("V_qmunu", "S_qmunu", "V0_noG0_munu",
                             "psi_parent_y", "psi_parent_y_mun",
                             "psi_parent_y_transverse", "psi_parent_y_transverse_mun")
                   if k in f}
-        if parent_T and shapes[transverse_name][0] != shapes["psi_parent_y"][0]:
-            raise ValueError("Restart parent-row count differs between charge and current families.")
-        dtypes = {k: f[k].dtype for k in shapes}
-        for name in shapes:
-            _validate_shape_receipt(name, f[name])
-        enk_full = (np.asarray(f["enk_full"][:]) if "enk_full" in f else None)
-        G0_mu_nu = (np.asarray(f["G0_mu_nu"][:]) if "G0_mu_nu" in f else None)
-        stored_T = (int(np.asarray(f["n_rmu_transverse_logical"])[()])
+            if parent_T and sh[transverse_name][0] != sh["psi_parent_y"][0]:
+                raise ValueError("Restart parent-row count differs between charge and current families.")
+            dt = {k: f[k].dtype for k in sh}
+            for name in sh:
+                _validate_shape_receipt(name, f[name])
+            st_T = (int(np.asarray(f["n_rmu_transverse_logical"])[()])
                     if "n_rmu_transverse_logical" in f else None)
-        charge_zeta_identity = (
-            _decode_charge_zeta_identity(
-                f[CHARGE_ZETA_IDENTITY_DATASET][()],
-                where=f"Restart file {filename}")
-            if CHARGE_ZETA_IDENTITY_DATASET in f else None)
+            cz_id = (
+                _decode_charge_zeta_identity(
+                    f[CHARGE_ZETA_IDENTITY_DATASET][()],
+                    where=f"Restart file {filename}")
+                if CHARGE_ZETA_IDENTITY_DATASET in f else None)
+            return {
+                "parent_k_rows": p_k_rows,
+                "wedge_tables": wt,
+                "shapes": sh,
+                "dtypes": dt,
+                "has_enk": "enk_full" in f,
+                "has_G0": "G0_mu_nu" in f,
+                "stored_T": st_T,
+                "charge_zeta_identity": cz_id,
+            }
+
+    meta = rank0_read_payload(
+        filename, stage="restart.read_state/pass1", read=_read_pass1, mesh=mesh_xy)
+    parent_k_rows = meta["parent_k_rows"]
+    wedge_tables = {k: _unpack_qirr_tables(v) for k, v in meta["wedge_tables"].items()}
+    shapes = meta["shapes"]
+    dtypes = meta["dtypes"]
+    has_enk = meta["has_enk"]
+    has_G0 = meta["has_G0"]
+    stored_T = meta["stored_T"]
+    charge_zeta_identity = meta["charge_zeta_identity"]
 
     divisor = mesh_divisor(mesh_xy)
     n_rmu_disk = int(shapes["V_qmunu"][-1])
@@ -500,6 +558,8 @@ def read_restart_state_from_h5(filename, mesh_xy, *,
             psi_mun_parent_T = _read_psi(io, transverse_name + "_mun", n_rmu_T_disk,
                                         spec=psi_mun_spec, mu_axis=-2,
                                         spinor_axis=1, band_axis=-1)
+        G0_mu_nu = io.read_small("G0_mu_nu") if has_G0 else None
+        enk_full = io.read_small("enk_full") if has_enk else None
 
     # G0 is the canonical one-dimensional head vector. Pad and shard
     # it on the same centroid extent as the restored tensors.
@@ -573,14 +633,22 @@ def read_munu_tensor_from_h5(filename, name, mesh_xy, *, n_rmu_logical=None):
     """
     from .slab_io import SlabIO
 
-    with open_h5_settled(filename, "r") as f:
-        if name not in f:
-            return None
-        ds_shape = tuple(int(s) for s in f[name].shape)
-        ds_dtype = f[name].dtype
-        from symmetry_maps import dataset_q_storage, read_tables
-        tables = (read_tables(f, name)
-                  if dataset_q_storage(f[name]) == "ibz" else None)
+    def _read_meta():
+        with open_h5_settled(filename, "r") as f:
+            if name not in f:
+                return None
+            from symmetry_maps import dataset_q_storage, read_tables
+            tbl = (read_tables(f, name)
+                   if dataset_q_storage(f[name]) == "ibz" else None)
+            return (tuple(int(s) for s in f[name].shape),
+                    f[name].dtype, _pack_qirr_tables(tbl))
+
+    meta = rank0_read_payload(
+        filename, stage=f"restart.read_munu/{name}", read=_read_meta, mesh=mesh_xy)
+    if meta is None:
+        return None
+    ds_shape, ds_dtype, packed_tables = meta
+    tables = _unpack_qirr_tables(packed_tables)
 
     n_rmu_disk = int(ds_shape[-1] if n_rmu_logical is None else n_rmu_logical)
     mu_tag = padded_mu_axis(n_rmu_disk, mesh_xy)
@@ -602,9 +670,12 @@ def load_restart_state_from_h5(filename, mesh_xy, band_slices=None,
                               n_rmu_logical=None, *, retain_v_wedge=False):
     """Return the canonical parent state namespace at the requested band layout. All μ axes are canonical and padded; GW packs them in its authenticated basis."""
     from types import SimpleNamespace
-    # Loud-fail BEFORE any tensor is trusted (see the function's docstring).
-    assert_restart_window_matches(filename, band_slices=band_slices,
-                                  n_rmu_logical=n_rmu_logical)
+    # Loud-fail BEFORE any tensor is trusted (rank 0 reads once and broadcasts).
+    rank0_read_payload(
+        filename, stage="restart.load_state/window_check",
+        read=lambda: assert_restart_window_matches(
+            filename, band_slices=band_slices, n_rmu_logical=n_rmu_logical),
+        mesh=mesh_xy)
     # Everything below arrives ALREADY sharded on mesh_xy and ALREADY at
     # the padded μ extent.  What used to be here — an 8-D/6-D collapse, a
     # ``jnp.pad`` on both μ axes of four tensors, and a
@@ -638,11 +709,19 @@ def unfold_parent_faces(faces, restart_file, input_file, mesh_xy, *, family="cha
     from gw.centroid_k_unfold import build_centroid_k_unfold_plan
     from wfn_loader import WfnLoader
 
-    with open_h5_settled(restart_file, "r") as f:
-        _require_current(f)
-        rows = np.asarray(f["psi_parent_k_rows"])
-        digest = f.attrs.get({"charge": "centroids_charge_md5",
-                              "current": "centroids_transverse_md5"}[family])
+    def _read_parent_meta():
+        with open_h5_settled(restart_file, "r") as f:
+            _require_current(f)
+            r = np.asarray(f["psi_parent_k_rows"])
+            d = f.attrs.get({"charge": "centroids_charge_md5",
+                             "current": "centroids_transverse_md5"}[family])
+            if isinstance(d, bytes):
+                d = d.decode("utf-8")
+            return r, d
+
+    rows, digest = rank0_read_payload(
+        restart_file, stage="restart.unfold_parent/meta",
+        read=_read_parent_meta, mesh=mesh_xy)
     if any(face.shape[0] != len(rows) for face in faces):
         raise ValueError("BSE parent face extent does not match its saved parent rows")
     if input_file is None:
@@ -668,8 +747,11 @@ def unfold_parent_faces(faces, restart_file, input_file, mesh_xy, *, family="cha
     from gw.gw_init import prepare_band_metadata
     _, bands, _ = prepare_band_metadata(
         idx, cfg, mesh_xy, centroids.n_rmu, lambda *args: None, sym, wfn)
-    assert_restart_window_matches(
-        restart_file, band_slices=bands, n_rmu_logical=centroids.n_rmu)
+    rank0_read_payload(
+        restart_file, stage="restart.unfold_parent/window_check",
+        read=lambda: assert_restart_window_matches(
+            restart_file, band_slices=bands, n_rmu_logical=centroids.n_rmu),
+        mesh=mesh_xy)
     basis = PackedCentroidBasis.build(idx, sym, wfn.fft_grid, mesh_xy)
     plan = build_centroid_k_unfold_plan(
         sym, idx, wfn.fft_grid, mesh_xy, nspinor=faces[0].shape[2],
@@ -677,8 +759,12 @@ def unfold_parent_faces(faces, restart_file, input_file, mesh_xy, *, family="cha
     if not np.array_equal(rows, plan.parent_full_rows):
         raise ValueError("BSE parent restart rows do not match the authenticated file wedge")
     spec = P(None, None, None, "x")
+
+    def _unfold_face(a):
+        return plan.unfold_face(a, spin_axis=2, mu_axis=3, mesh_axis="x")
+
     unfold = jax.jit(shard_map(
-        lambda a: plan.unfold_face(a, spin_axis=2, mu_axis=3, mesh_axis="x"),
+        _unfold_face,
         mesh=mesh_xy, in_specs=spec, out_specs=spec, check_vma=False))
     return tuple(basis.unpack_axis(unfold(basis.pack_axis(a, 3, spec=spec)),
                                    3, spec=spec) for a in faces)
@@ -996,7 +1082,7 @@ def read_projected_screening(filename, roles, mesh_xy, *, wedge, with_bare=False
     the caller can certify its layout step on V.  Returns
     ``({role: rows}, {role: eps^-1_00(q0)}, provenance)``.
     """
-    from symmetry_maps import dataset_q_storage
+    from symmetry_maps import dataset_q_storage, read_tables
     from .slab_io import SlabIO
 
     def refuse(gate, got, want, why, fix):
@@ -1008,44 +1094,60 @@ def read_projected_screening(filename, roles, mesh_xy, *, wedge, with_bare=False
 
     fix = ("run gw.epsmat_cli mode = project on BerkeleyGW's eps0mat.h5/epsmat.h5 and "
            "restart from its output_dir")
-    with open_h5_settled(filename, "r") as f:
-        _require_current(f)
-        v_storage, v_hash = dataset_q_storage(f["V_qmunu"]), attr(f["V_qmunu"], "qirr_table_hash")
-        shapes, heads_file, omegas_file, provenance = {}, None, None, {}
-        for role, omega in roles.items():
-            name = PROJECTED_W_DATASETS[role]
-            if name not in f:
-                refuse("screening_source_dataset", f"no {name} in {filename}",
-                       f"{name} ({role} W)", f"the {role} role reads it", fix
-                       + (" from a frequency_dependence 3 epsilon" if role == "probe" else ""))
-            ds = f[name]
-            if attr(ds, "W0_source") != "bgw_epsmat":
-                refuse("screening_source_provenance",
-                       f"{name} W0_source = {attr(ds, 'W0_source')!r}", "'bgw_epsmat'",
-                       "screening_source = bgw_epsmat reads BerkeleyGW's projected epsilon "
-                       "and nothing else under its name", fix)
-            om = complex(float(ds.attrs.get("omega_ry_re", np.nan)),
-                         float(ds.attrs.get("omega_ry_im", np.nan)))
-            if not abs(om - complex(omega)) <= 1e-5 * max(1.0, abs(complex(omega))):
-                refuse("screening_source_frequency",
-                       f"{name} at omega = {om} Ry, the run's {role} omega = {complex(omega)} Ry",
-                       "the same frequency", "the pole fit places W at the run's frequency",
-                       "set ppm_omega_p to the epsilon file's imaginary frequency (Ry)")
-            if dataset_q_storage(ds) != v_storage or (
-                    v_storage == "ibz" and attr(ds, "qirr_table_hash") != v_hash):
-                refuse("screening_source_q_rows",
-                       f"{name} q storage {dataset_q_storage(ds)} / tables "
-                       f"{attr(ds, 'qirr_table_hash')}, V {v_storage} / {v_hash}",
-                       "V's stored q rows", "W and V are read row by row together", fix)
-            shapes[role] = (name, tuple(int(s) for s in ds.shape), ds.dtype)
-            provenance[role] = {"dataset": name, "omega_ry": om,
-                                "bgw_files": attr(ds, "bgw_files"),
-                                "bgw_reference": attr(ds, "bgw_reference")}
-        if "bgw_epsinv_head" in f:
-            d = f["bgw_epsinv_head"]
-            heads_file = np.asarray(d[()], dtype=np.complex128).reshape(-1)
-            omegas_file = (np.asarray(d.attrs["omega_ry_re"], dtype=np.float64)
+
+    def _read_proj_meta():
+        with open_h5_settled(filename, "r") as f:
+            _require_current(f)
+            v_st, v_h = dataset_q_storage(f["V_qmunu"]), attr(f["V_qmunu"], "qirr_table_hash")
+            sh, h_file, om_file, prov, tbls = {}, None, None, {}, {}
+            for role, omega in roles.items():
+                name = PROJECTED_W_DATASETS[role]
+                if name not in f:
+                    refuse("screening_source_dataset", f"no {name} in {filename}",
+                           f"{name} ({role} W)", f"the {role} role reads it", fix
+                           + (" from a frequency_dependence 3 epsilon" if role == "probe" else ""))
+                ds = f[name]
+                if attr(ds, "W0_source") != "bgw_epsmat":
+                    refuse("screening_source_provenance",
+                           f"{name} W0_source = {attr(ds, 'W0_source')!r}", "'bgw_epsmat'",
+                           "screening_source = bgw_epsmat reads BerkeleyGW's projected epsilon "
+                           "and nothing else under its name", fix)
+                om = complex(float(ds.attrs.get("omega_ry_re", np.nan)),
+                             float(ds.attrs.get("omega_ry_im", np.nan)))
+                if not abs(om - complex(omega)) <= 1e-5 * max(1.0, abs(complex(omega))):
+                    refuse("screening_source_frequency",
+                           f"{name} at omega = {om} Ry, the run's {role} omega = {complex(omega)} Ry",
+                           "the same frequency", "the pole fit places W at the run's frequency",
+                           "set ppm_omega_p to the epsilon file's imaginary frequency (Ry)")
+                ds_storage = dataset_q_storage(ds)
+                if ds_storage != v_st or (
+                        v_st == "ibz" and attr(ds, "qirr_table_hash") != v_h):
+                    refuse("screening_source_q_rows",
+                           f"{name} q storage {ds_storage} / tables "
+                           f"{attr(ds, 'qirr_table_hash')}, V {v_st} / {v_h}",
+                           "V's stored q rows", "W and V are read row by row together", fix)
+                sh[role] = (name, tuple(int(s) for s in ds.shape), ds.dtype)
+                prov[role] = {"dataset": name, "omega_ry": om,
+                              "bgw_files": attr(ds, "bgw_files"),
+                              "bgw_reference": attr(ds, "bgw_reference")}
+                if not (wedge and v_st == "ibz") and ds_storage == "ibz":
+                    tbls[role] = _pack_qirr_tables(read_tables(f, name))
+            if "bgw_epsinv_head" in f:
+                d = f["bgw_epsinv_head"]
+                h_file = np.asarray(d[()], dtype=np.complex128).reshape(-1)
+                om_file = (np.asarray(d.attrs["omega_ry_re"], dtype=np.float64)
                            + 1j * np.asarray(d.attrs["omega_ry_im"], dtype=np.float64))
+            if with_bare:
+                sh["bare"] = ("V_qmunu", tuple(int(n) for n in f["V_qmunu"].shape),
+                              f["V_qmunu"].dtype)
+                if not (wedge and v_st == "ibz") and v_st == "ibz":
+                    tbls["bare"] = _pack_qirr_tables(read_tables(f, "V_qmunu"))
+            return v_st, sh, h_file, om_file, prov, tbls
+
+    v_storage, shapes, heads_file, omegas_file, provenance, packed_tbls = (
+        rank0_read_payload(
+            filename, stage="restart.read_projected_screening/meta",
+            read=_read_proj_meta, mesh=mesh_xy))
     heads = {}
     for role, omega in roles.items():
         hit = (np.flatnonzero(np.abs(omegas_file - complex(omega))
@@ -1057,78 +1159,135 @@ def read_projected_screening(filename, roles, mesh_xy, *, wedge, with_bare=False
                    "the q->0 head of the projected W is BerkeleyGW's eps^-1_00(q0)", fix)
         heads[role] = complex(heads_file[int(hit[0])])
 
-    if with_bare:
-        with open_h5_settled(filename, "r") as f:
-            shapes["bare"] = ("V_qmunu", tuple(int(n) for n in f["V_qmunu"].shape),
-                              f["V_qmunu"].dtype)
     out = {}
-    for role, (name, shape, dtype) in shapes.items():
-        if wedge and v_storage == "ibz":
+    with SlabIO(filename, mode="r", mesh=mesh_xy) as io:
+        for role, (name, shape, dtype) in shapes.items():
             mu_tag = padded_mu_axis(int(shape[-1]), mesh_xy)
             off, req, spec = _munu_slab_request(shape, mu_tag.carrier)
-            with SlabIO(filename, mode="r", mesh=mesh_xy) as io:
-                out[role] = io.read_slab(name, shape=req, dtype=dtype, offset=off,
-                                         mesh=mesh_xy, partition_spec=spec)
+            arr = io.read_slab(name, shape=req, dtype=dtype, offset=off,
+                               mesh=mesh_xy, partition_spec=spec)
             for axis in (-2, -1):
-                authenticate_axis(out[role], mu_tag, axis=axis,
+                authenticate_axis(arr, mu_tag, axis=axis,
                                   where=f"read_projected_screening dataset {name!r}")
-        else:
-            out[role] = read_munu_tensor_from_h5(filename, name, mesh_xy)
+            if not (wedge and v_storage == "ibz"):
+                arr = _unfold_wedge(
+                    arr, _unpack_qirr_tables(packed_tbls.get(role)),
+                    mu_tag.carrier, mesh_xy)
+            out[role] = arr
     return out, heads, provenance
 
 
 def read_interaction(filename, kind, mesh_xy, *, nohead=False):
     """Return a padded, full-q interaction with P(None, x, y) sharding."""
-    return read_munu_tensor_from_h5(
-        filename, _interaction_dataset(filename, kind, nohead), mesh_xy)
+    ds_name = rank0_read_payload(
+        filename, stage=f"restart.interaction_dataset/{kind}",
+        read=lambda: _interaction_dataset(filename, kind, nohead),
+        mesh=mesh_xy)
+    return read_munu_tensor_from_h5(filename, ds_name, mesh_xy)
 
 
-def _interaction_rows(filename, name, mesh_xy, *, gamma_only=False):
-    """``(read_rows, n_q, n_rmu_pad, dtype)`` for a ``(q, μ, ν)`` interaction dataset.
+@functools.lru_cache(maxsize=None)
+def _squeeze_leading_axis(mesh_xy):
+    def _squeeze(a):
+        return a[0]
 
-    ``read_rows(q0, n)`` returns the full-zone rows ``[q0, q0 + n)`` as a
-    ``(n, μ_pad, ν_pad)`` array at ``P(None, 'x', 'y')``, read one block at a
-    time: a full-zone dataset's rows straight off the disk, a q-IBZ wedge's
-    through the symmetry action of those rows alone (the unfold is pointwise in
-    the full-zone q, so a subset of its tables restores that subset exactly).
-    The wedge is read once and held; a full-zone dataset is never whole in
-    memory here.  ``gamma_only``: only full-zone row 0 will be asked for, so a
-    wedge reads its one parent row, not the wedge.
+    return jax.jit(_squeeze, out_shardings=NamedSharding(mesh_xy, P("x", "y")))
+
+
+@functools.lru_cache(maxsize=None)
+def _qgrid_zeros_fn(mesh_xy, n_pad: int, grid: tuple[int, ...], dtype):
+    target_dtype = jnp.dtype(dtype)
+
+    def _zeros():
+        return jnp.zeros((n_pad, n_pad) + grid, target_dtype)
+
+    return jax.jit(
+        _zeros,
+        out_shardings=NamedSharding(mesh_xy, P("x", "y", None, None, None)))
+
+
+@functools.lru_cache(maxsize=None)
+def _reshape_qgrid_w(mesh_xy, grid: tuple[int, ...]):
+    def _relayout(x):
+        return x.reshape(grid + x.shape[-2:]).transpose(3, 4, 0, 1, 2)
+
+    return jax.jit(
+        _relayout,
+        out_shardings=NamedSharding(mesh_xy, P("x", "y", None, None, None)))
+
+
+@functools.lru_cache(maxsize=None)
+def _canonical_coarse_psi(mesh_xy, width: int, carrier: int):
+    out = NamedSharding(mesh_xy, P(None, None, None, ("x", "y")))
+
+    def _canonical(a):
+        masked = jnp.where(jnp.arange(a.shape[-1]) < width, a, 0)
+        return jnp.pad(
+            masked[..., :min(carrier, a.shape[-1])],
+            ((0, 0), (0, 0), (0, 0), (0, max(0, carrier - a.shape[-1]))))
+
+    return jax.jit(_canonical, out_shardings=out)
+
+
+@contextlib.contextmanager
+def _interaction_rows(filename, kind, mesh_xy, *, nohead=False, gamma_only=False):
+    """Context manager yielding ``(read_rows, n_q, n_rmu_pad, dtype)`` for ``(q, μ, ν)``.
+
+    Rank 0 resolves the dataset name, shape, dtype, and optional q-IBZ tables
+    in one serial open before opening ONE collective ``SlabIO`` handle (zero
+    cross-stack overlap; no per-block open/close churn).  For a wedge dataset,
+    the wedge is read once and ``SlabIO`` is closed immediately before yielding.
     """
     from .slab_io import SlabIO
     from symmetry_maps import dataset_q_storage, read_tables, unfold_isdf_operator
 
-    with open_h5_settled(filename, "r") as f:
-        ds_shape = tuple(int(s) for s in f[name].shape)
-        ds_dtype = f[name].dtype
-        tables = (read_tables(f, name)
-                  if dataset_q_storage(f[name]) == "ibz" else None)
+    def _read_meta():
+        names = {"bare": "V_qmunu", "screened": "W0_qmunu", "screened_ladder": LADDER_W0}
+        name = names[kind]
+        with open_h5_settled(filename, "r") as f:
+            _require_current(f)
+            if name not in f or not bool(f[name].attrs.get(
+                    "V_ready" if kind == "bare" else "W0_ready", kind == "bare")):
+                raise ValueError(f"{filename}: {kind} interaction was not persisted")
+            if nohead and name + "_nohead" in f:
+                name += "_nohead"
+            tbl = (read_tables(f, name)
+                   if dataset_q_storage(f[name]) == "ibz" else None)
+            return (name, tuple(int(s) for s in f[name].shape),
+                    f[name].dtype, _pack_qirr_tables(tbl))
+
+    name, ds_shape, ds_dtype, packed_tbl = rank0_read_payload(
+        filename, stage=f"restart.interaction_rows/{kind}",
+        read=_read_meta, mesh=mesh_xy)
+    tables = _unpack_qirr_tables(packed_tbl)
     if len(ds_shape) != 3:
         raise ValueError(_REGENERATE)
     mu_tag = padded_mu_axis(int(ds_shape[-1]), mesh_xy)
     n_pad = mu_tag.carrier
     spec = P(None, "x", "y")
 
-    def _slab(q0, n):
-        with SlabIO(filename, mode="r", mesh=mesh_xy) as io:
-            arr = io.read_slab(name, shape=(int(n), n_pad, n_pad), dtype=ds_dtype,
-                               offset=(int(q0), 0, 0), mesh=mesh_xy, partition_spec=spec)
+    def _read_slab(io, q0, n):
+        arr = io.read_slab(name, shape=(int(n), n_pad, n_pad), dtype=ds_dtype,
+                           offset=(int(q0), 0, 0), mesh=mesh_xy, partition_spec=spec)
         for axis in (-2, -1):
             authenticate_axis(arr, mu_tag, axis=axis,
                               where=f"_interaction_rows dataset {name!r}")
         return arr
 
     if tables is None:
-        return _slab, int(ds_shape[0]), n_pad, ds_dtype
+        with SlabIO(filename, mode="r", mesh=mesh_xy) as io:
+            yield (lambda q0, n: _read_slab(io, q0, n)), int(ds_shape[0]), n_pad, ds_dtype
+        return
+
     t = tables.padded(int(n_pad))
     irr, sym = np.asarray(t.irr_idx_q), np.asarray(t.sym_idx_q)
     q_irr = np.asarray(t.q_irr_frac)
-    if gamma_only:
-        # Γ's parent row alone, re-indexed as a one-row wedge.
-        p = int(irr[0])
-        wedge, irr, q_irr = _slab(p, 1), np.zeros_like(irr), q_irr[p:p + 1]
-    else:
-        wedge = _slab(0, ds_shape[0])
+    with SlabIO(filename, mode="r", mesh=mesh_xy) as io:
+        if gamma_only:
+            p = int(irr[0])
+            wedge, irr, q_irr = _read_slab(io, p, 1), np.zeros_like(irr), q_irr[p:p + 1]
+        else:
+            wedge = _read_slab(io, 0, ds_shape[0])
 
     def _unfold(q0, n):
         rows = slice(int(q0), int(q0) + int(n))
@@ -1138,7 +1297,7 @@ def _interaction_rows(filename, name, mesh_xy, *, gamma_only=False):
             wedge, irr_idx=irr[rows], sym_idx=sym[rows], sym_perm=t.sym_perm,
             L_table=t.L_table, q_irr_frac=q_irr, mesh_xy=mesh_xy,
             n_sym_spatial=int(t.n_sym_spatial))
-    return _unfold, int(irr.size), n_pad, ds_dtype
+    yield _unfold, int(irr.size), n_pad, ds_dtype
 
 
 def read_interaction_gamma(filename, kind, mesh_xy, *, nohead=False):
@@ -1148,11 +1307,11 @@ def read_interaction_gamma(filename, kind, mesh_xy, *, nohead=False):
     action): the BSE exchange needs this tile alone, and reading the full zone
     to keep it held N_k tiles at the load's peak.
     """
-    read_rows, _, _, _ = _interaction_rows(
-        filename, _interaction_dataset(filename, kind, nohead), mesh_xy,
-        gamma_only=True)
-    return jax.jit(lambda a: a[0], out_shardings=NamedSharding(mesh_xy, P("x", "y")))(
-        read_rows(0, 1))
+    with _interaction_rows(
+            filename, kind, mesh_xy, nohead=nohead, gamma_only=True) as (
+            read_rows, _, _, _):
+        row = read_rows(0, 1)
+    return _squeeze_leading_axis(mesh_xy)(row)
 
 
 @functools.lru_cache(maxsize=None)
@@ -1184,19 +1343,18 @@ def read_interaction_qgrid(filename, kind, mesh_xy, grid, *, nohead=False):
     """
     from runtime import tiles
     grid = tuple(int(n) for n in grid)
-    read_rows, nq, n_pad, dtype = _interaction_rows(
-        filename, _interaction_dataset(filename, kind, nohead), mesh_xy)
-    if nq != int(np.prod(grid)):
-        raise ValueError(f"{filename}: {kind} interaction holds {nq} q rows; "
-                         f"the k grid {grid} has {int(np.prod(grid))}")
-    tile_row = 16 * n_pad * n_pad // int(mesh_xy.devices.size)
-    b = min(nq, max(1, int(tiles.TILE_BYTES) // max(1, tile_row), -(-nq // 8)))
-    out = jax.jit(lambda: jnp.zeros((n_pad, n_pad) + grid, dtype),
-                  out_shardings=NamedSharding(mesh_xy, P("x", "y", None, None, None)))()
-    write = _qgrid_block_writer(mesh_xy, grid)
-    for q0 in range(0, nq, b):
-        q0 = min(q0, nq - b)
-        out = write(out, read_rows(q0, b), jnp.int32(q0))
+    with _interaction_rows(filename, kind, mesh_xy, nohead=nohead) as (
+            read_rows, nq, n_pad, dtype):
+        if nq != int(np.prod(grid)):
+            raise ValueError(f"{filename}: {kind} interaction holds {nq} q rows; "
+                             f"the k grid {grid} has {int(np.prod(grid))}")
+        tile_row = 16 * n_pad * n_pad // int(mesh_xy.devices.size)
+        b = min(nq, max(1, int(tiles.TILE_BYTES) // max(1, tile_row), -(-nq // 8)))
+        out = _qgrid_zeros_fn(mesh_xy, n_pad, grid, dtype)()
+        write = _qgrid_block_writer(mesh_xy, grid)
+        for q0 in range(0, nq, b):
+            q0 = min(q0, nq - b)
+            out = write(out, read_rows(q0, b), jnp.int32(q0))
     return out
 
 
@@ -1209,10 +1367,15 @@ def read_wavefunctions(filename, input_file, mesh_xy, *, bands=None, family="cha
     from .slab_io import SlabIO
     names = {"charge": "psi_parent_y", "current": "psi_parent_y_transverse"}
     name = names[family]
-    with open_h5_settled(filename, "r") as f:
-        _require_current(f)
-        shape = tuple(f[name].shape)
-        dtype = f[name].dtype
+
+    def _read_wfn_meta():
+        with open_h5_settled(filename, "r") as f:
+            _require_current(f)
+            return tuple(int(s) for s in f[name].shape), f[name].dtype
+
+    shape, dtype = rank0_read_payload(
+        filename, stage=f"restart.read_wavefunctions/{name}",
+        read=_read_wfn_meta, mesh=mesh_xy)
     if bands is None:
         bands = np.arange(shape[1])
     bands = np.asarray(bands, dtype=np.int64)
@@ -1238,18 +1401,29 @@ def read_lr_channels(filename, *, mesh):
     tables (``None`` when W0 is stored on the full zone).
     """
     from .tagged_arrays import LR_CHANNELS_GROUP
-    with open_h5_settled(filename, "r") as f:
-        if LR_CHANNELS_GROUP not in f:
-            return None
-        g = f[LR_CHANNELS_GROUP]
-        out = {k: g[k][()] for k in ("P", "gvec", "v", "q_frac")}
-        shape, dtype = tuple(g["Ft"].shape), g["Ft"].dtype
-        out["n_mu_logical"] = int(shape[-1])
-        out.update(n_z=int(g.attrs["n_z"]), sys_dim=int(g.attrs["sys_dim"]),
-                   head_kernel=str(g.attrs["head_kernel"]))
-        from symmetry_maps import dataset_q_storage, read_tables
-        out["tables"] = (read_tables(f, "W0_qmunu")
-                         if dataset_q_storage(f["W0_qmunu"]) == "ibz" else None)
+
+    def _read_lr_meta():
+        with open_h5_settled(filename, "r") as f:
+            if LR_CHANNELS_GROUP not in f:
+                return None
+            g = f[LR_CHANNELS_GROUP]
+            meta = {k: g[k][()] for k in ("P", "gvec", "v", "q_frac")}
+            sh, dt = tuple(int(s) for s in g["Ft"].shape), g["Ft"].dtype
+            meta["n_mu_logical"] = int(sh[-1])
+            meta.update(n_z=int(g.attrs["n_z"]), sys_dim=int(g.attrs["sys_dim"]),
+                        head_kernel=str(g.attrs["head_kernel"]))
+            from symmetry_maps import dataset_q_storage, read_tables
+            tbl = (read_tables(f, "W0_qmunu")
+                   if dataset_q_storage(f["W0_qmunu"]) == "ibz" else None)
+            return meta, sh, dt, _pack_qirr_tables(tbl)
+
+    loaded = rank0_read_payload(
+        filename, stage="restart.read_lr_channels/meta",
+        read=_read_lr_meta, mesh=mesh)
+    if loaded is None:
+        return None
+    out, shape, dtype, packed_tbl = loaded
+    out["tables"] = _unpack_qirr_tables(packed_tbl)
     from runtime.padding import padded_mu_extent
     from .slab_io import SlabIO
     with SlabIO(filename, mode="r", mesh=mesh) as io:
@@ -1309,9 +1483,7 @@ def read_bse_payload(filename, input_file, mesh_xy, val_indices, cond_indices,
             W = read_interaction_qgrid(filename, "screened", mesh_xy, grid, nohead=nohead)
     else:
         # A rebuilt (q, μ, ν) body: one relayout; the caller drops its copy.
-        W = jax.jit(lambda x: x.reshape(grid + x.shape[-2:]).transpose(3, 4, 0, 1, 2),
-                    out_shardings=NamedSharding(mesh_xy, P("x", "y", None, None, None)))(
-            screened_w)
+        W = _reshape_qgrid_w(mesh_xy, grid)(screened_w)
     return v, c, V0, W, V_full
 
 
@@ -1332,15 +1504,7 @@ def read_coarse_interactions(filename, input_file, mesh_xy, *, include_interacti
     full = read_wavefunctions(filename, input_file, mesh_xy, bands=np.arange(nb))
     width = int(m["centroid_count"])
     carrier = int(padded_mu_extent(width, mesh_xy))
-    out = NamedSharding(mesh_xy, P(None, None, None, ('x', 'y')))
-
-    @functools.partial(jax.jit, out_shardings=out)
-    def canonical(a):
-        # Keep every intermediate on a legal carrier, including odd logical
-        # widths: slicing to ``width`` before padding can force replication.
-        masked = jnp.where(jnp.arange(a.shape[-1]) < width, a, 0)
-        return jnp.pad(masked[..., :min(carrier, a.shape[-1])],
-            ((0, 0), (0, 0), (0, 0), (0, max(0, carrier-a.shape[-1]))))
+    canonical = _canonical_coarse_psi(mesh_xy, width, carrier)
 
     payload = {"psi": canonical(full), "kgrid": m["grid"],
                "enk": m["energies"][:, :nb], "band_window": m["band_window"],
@@ -1542,32 +1706,39 @@ def load_dipole_h5(path: str | Path, *, wfn_path, mesh_xy,
     Basis, format and band-coverage admission precede every field read.
     Energies are read as two selected vectors, never as a host band square.
     """
-    if not Path(path).is_file():
-        raise FileNotFoundError(
-            f"dipole file {path!s} not found; build it from the deck's WFN "
-            "with python -m psp.get_dipole_mtxels -i <deck>.in")
     from .dipole import (BAND_ENERGIES_DATASET, LEGACY_DELTA_E_DATASET,
                          require_dipole_bands, require_dipole_basis,
                          require_dipole_format)
     from .slab_io import SlabIO
-    with open_h5_settled(str(path), "r") as f:
-        attrs = dict(f.attrs)
-        require_dipole_format(attrs, dipole_path=path)
-        require_dipole_basis(attrs, dipole_path=path, wfn_path=wfn_path)
-        shape = tuple(f["dipole_cart"].shape)
-        if len(shape) != 4 or shape[0] != 3 or shape[2] != shape[3]:
-            raise ValueError(f"{path}: dipole_cart must be (3, nk, nb, nb), got {shape}")
-        _, nk, nb, _ = shape
-        rows = _dipole_band_pair((0, nb) if band_rows is None else band_rows)
-        cols = _dipole_band_pair((0, nb) if band_cols is None else band_cols)
-        for window in (rows, cols):
-            require_dipole_bands(attrs, nb, *window, dipole_path=path,
-                                 where="selected dipole window")
-        has_energies = BAND_ENERGIES_DATASET in f
-        energy_name = BAND_ENERGIES_DATASET if has_energies else LEGACY_DELTA_E_DATASET
-        expected = (nk, nb) if has_energies else (nk, nb, nb)
-        if energy_name not in f or tuple(f[energy_name].shape) != expected:
-            raise ValueError(f"{path}: {energy_name} must have shape {expected}")
+
+    def _read_dipole_meta():
+        if not Path(path).is_file():
+            raise FileNotFoundError(
+                f"dipole file {path!s} not found; build it from the deck's WFN "
+                "with python -m psp.get_dipole_mtxels -i <deck>.in")
+        with open_h5_settled(str(path), "r") as f:
+            at = dict(f.attrs)
+            require_dipole_format(at, dipole_path=path)
+            require_dipole_basis(at, dipole_path=path, wfn_path=wfn_path)
+            sh = tuple(int(s) for s in f["dipole_cart"].shape)
+            if len(sh) != 4 or sh[0] != 3 or sh[2] != sh[3]:
+                raise ValueError(f"{path}: dipole_cart must be (3, nk, nb, nb), got {sh}")
+            _, nk_l, nb_l, _ = sh
+            r_pair = _dipole_band_pair((0, nb_l) if band_rows is None else band_rows)
+            c_pair = _dipole_band_pair((0, nb_l) if band_cols is None else band_cols)
+            for window in (r_pair, c_pair):
+                require_dipole_bands(at, nb_l, *window, dipole_path=path,
+                                     where="selected dipole window")
+            has_e = BAND_ENERGIES_DATASET in f
+            e_name = BAND_ENERGIES_DATASET if has_e else LEGACY_DELTA_E_DATASET
+            expected = (nk_l, nb_l) if has_e else (nk_l, nb_l, nb_l)
+            if e_name not in f or tuple(f[e_name].shape) != expected:
+                raise ValueError(f"{path}: {e_name} must have shape {expected}")
+            return at, nk_l, nb_l, r_pair, c_pair, has_e, e_name
+
+    attrs, nk, nb, rows, cols, has_energies, energy_name = rank0_read_payload(
+        str(path), stage="restart.load_dipole/meta",
+        read=_read_dipole_meta, mesh=mesh_xy)
     nr, nc = rows[1] - rows[0], cols[1] - cols[0]
     spec = P(None, None, "x", "y")
     carriers = tuple(int(padded_axis(n, mesh_xy, name="dipole band window",
@@ -2200,89 +2371,96 @@ class BispinorVqReader:
             return
         self._filename = Path(filename)
 
-        # Small metadata scalars are written via SlabIO.write_attr (which
-        # creates a dataset in the file).  Read them via h5py — every rank
-        # opens its own 'r' handle for a few-byte read; broadcast overhead
-        # would dominate.  Validate all metadata before opening SlabIO: its
-        # constructor opens a collective PhdfCtx which only __exit__ can
-        # close, so a constructor-time refusal must happen first.
-        with open_h5_settled(self._filename, "r") as f:
-            def _read_scalar(name):
-                if name not in f:
+        # Small metadata scalars & q-IBZ symmetry tables: rank 0 validates and
+        # broadcasts once before opening collective SlabIO (no P-way MDS storm).
+        def _read_bispinor_meta():
+            with open_h5_settled(self._filename, "r") as f:
+                def _read_scalar(name):
+                    if name not in f:
+                        raise ValueError(
+                            f"{self._filename}: required bispinor-V metadata "
+                            f"dataset '{name}' is absent.")
+                    d = f[name]
+                    if d.shape != () and name != "kgrid":
+                        raise ValueError(
+                            f"{self._filename}: metadata dataset '{name}' "
+                            f"must be scalar, got shape {d.shape}.")
+                    return d[()] if d.shape == () else d[:]
+                fmt = _read_scalar("v_qmunu_format")
+                if isinstance(fmt, bytes):
+                    fmt = fmt.decode("utf-8")
+                if str(fmt) != V_QMUNU_FORMAT:
                     raise ValueError(
-                        f"{self._filename}: required bispinor-V metadata "
-                        f"dataset '{name}' is absent.")
-                d = f[name]
-                if d.shape != () and name != "kgrid":
+                        f"{self._filename}: v_qmunu_format='{fmt}', "
+                        f"expected '{V_QMUNU_FORMAT}'.  Wrong file or stale "
+                        f"format from a different LORRAX revision."
+                    )
+                kg = tuple(int(x) for x in _read_scalar("kgrid"))
+                nc = int(_read_scalar("n_rmu_C"))
+                nt = int(_read_scalar("n_rmu_T"))
+                nqt = int(_read_scalar("n_q_total"))
+                ready_dataset = f.get(V_QMUNU_DATA_READY_DATASET)
+                if (ready_dataset is None or ready_dataset.shape != ()
+                        or np.dtype(ready_dataset.dtype) != np.dtype(np.bool_)
+                        or not bool(ready_dataset[()])):
                     raise ValueError(
-                        f"{self._filename}: metadata dataset '{name}' "
-                        f"must be scalar, got shape {d.shape}.")
-                v = d[()] if d.shape == () else d[:]
-                return v
-            fmt = _read_scalar("v_qmunu_format")
-            if isinstance(fmt, bytes):
-                fmt = fmt.decode("utf-8")
-            if str(fmt) != V_QMUNU_FORMAT:
-                raise ValueError(
-                    f"{self._filename}: v_qmunu_format='{fmt}', "
-                    f"expected '{V_QMUNU_FORMAT}'.  Wrong file or stale "
-                    f"format from a different LORRAX revision."
-                )
-            self.kgrid = tuple(int(x) for x in _read_scalar("kgrid"))
-            self.n_rmu_C = int(_read_scalar("n_rmu_C"))
-            self.n_rmu_T = int(_read_scalar("n_rmu_T"))
-            self.n_q_total = int(_read_scalar("n_q_total"))
-            ready_dataset = f.get(V_QMUNU_DATA_READY_DATASET)
-            if (ready_dataset is None or ready_dataset.shape != ()
-                    or np.dtype(ready_dataset.dtype) != np.dtype(np.bool_)
-                    or not bool(ready_dataset[()])):
-                raise ValueError(
-                    f"{self._filename}: bispinor-V data_ready receipt is "
-                    "absent, malformed, or false; the tile file is not "
-                    "certified complete.")
-            raw_inventory = _read_scalar(V_QMUNU_INVENTORY_DATASET)
-            if isinstance(raw_inventory, bytes):
-                raw_inventory = raw_inventory.decode("utf-8")
-            try:
-                inventory = json.loads(str(raw_inventory))
-            except (TypeError, ValueError) as exc:
-                raise ValueError(
-                    f"{self._filename}: malformed bispinor-V unique-tile "
-                    "inventory.") from exc
-            expected_inventory = _expected_unique_tile_inventory(
-                n_q_total=self.n_q_total, n_rmu_C=self.n_rmu_C,
-                n_rmu_T=self.n_rmu_T)
-            if inventory != expected_inventory:
-                raise ValueError(
-                    f"{self._filename}: published bispinor-V unique-tile "
-                    "inventory does not match the canonical inventory "
-                    "derived from the file's logical geometry.")
-            _validate_unique_tile_datasets(
-                f, filename=self._filename,
-                n_q_total=self.n_q_total, n_rmu_C=self.n_rmu_C,
-                n_rmu_T=self.n_rmu_T)
-            from symmetry_maps import read_tensor, read_tables, QIRR_VERSION_ATTR
-            for pair in UNIQUE_TILES:
-                name = tile_dataset_name(*pair)
+                        f"{self._filename}: bispinor-V data_ready receipt is "
+                        "absent, malformed, or false; the tile file is not "
+                        "certified complete.")
+                raw_inventory = _read_scalar(V_QMUNU_INVENTORY_DATASET)
+                if isinstance(raw_inventory, bytes):
+                    raw_inventory = raw_inventory.decode("utf-8")
                 try:
-                    if QIRR_VERSION_ATTR not in f[name].attrs:
-                        raise ValueError("Missing q-IBZ format stamp.")
-                    _, header = read_tensor(f, name, metadata_only=True)
-                    tables = read_tables(f, name)
-                    family = int(pair[0] != 0)
-                    if (family in self.q_tables and
-                            (self.q_tables[family].digest() != tables.digest()
-                             or self.q_headers[family].centroid_hash != header.centroid_hash)):
-                        raise ValueError("V tiles disagree on their family symmetry tables.")
-                    self.q_tables[family] = tables
-                    self.q_headers[family] = header
-                except (KeyError, ValueError) as exc:
+                    inventory = json.loads(str(raw_inventory))
+                except (TypeError, ValueError) as exc:
                     raise ValueError(
-                        f"{self._filename}: unstamped or torn V tiles; "
-                        "legacy full-q files require rerun with restart=false.") from exc
-                if (tables.n_q_ibz != self.n_q_total or
-                        tables.n_q_full != int(np.prod(self.kgrid))):
-                    raise ValueError("Bispinor V q-IBZ tables disagree with its geometry.")
+                        f"{self._filename}: malformed bispinor-V unique-tile "
+                        "inventory.") from exc
+                expected_inventory = _expected_unique_tile_inventory(
+                    n_q_total=nqt, n_rmu_C=nc, n_rmu_T=nt)
+                if inventory != expected_inventory:
+                    raise ValueError(
+                        f"{self._filename}: published bispinor-V unique-tile "
+                        "inventory does not match the canonical inventory "
+                        "derived from the file's logical geometry.")
+                _validate_unique_tile_datasets(
+                    f, filename=self._filename,
+                    n_q_total=nqt, n_rmu_C=nc, n_rmu_T=nt)
+                from symmetry_maps import read_tensor, read_tables, QIRR_VERSION_ATTR
+                qt_local, qh_local = {}, {}
+                for pair in UNIQUE_TILES:
+                    name = tile_dataset_name(*pair)
+                    try:
+                        if QIRR_VERSION_ATTR not in f[name].attrs:
+                            raise ValueError("Missing q-IBZ format stamp.")
+                        _, header = read_tensor(f, name, metadata_only=True)
+                        tables = read_tables(f, name)
+                        family = int(pair[0] != 0)
+                        if (family in qt_local and
+                                (qt_local[family].digest() != tables.digest()
+                                 or qh_local[family].centroid_hash != header.centroid_hash)):
+                            raise ValueError("V tiles disagree on their family symmetry tables.")
+                        qt_local[family] = tables
+                        qh_local[family] = header
+                    except (KeyError, ValueError) as exc:
+                        raise ValueError(
+                            f"{self._filename}: unstamped or torn V tiles; "
+                            "legacy full-q files require rerun with restart=false.") from exc
+                    if (tables.n_q_ibz != nqt or
+                            tables.n_q_full != int(np.prod(kg))):
+                        raise ValueError("Bispinor V q-IBZ tables disagree with its geometry.")
+                return (
+                    kg, nc, nt, nqt,
+                    {k: _pack_qirr_tables(v) for k, v in qt_local.items()},
+                    {k: _pack_qirr_header(v) for k, v in qh_local.items()},
+                )
+
+        (self.kgrid, self.n_rmu_C, self.n_rmu_T, self.n_q_total,
+         packed_qt, packed_qh) = rank0_read_payload(
+            str(self._filename), stage="restart.bispinor_vq/meta",
+            read=_read_bispinor_meta, mesh=mesh_xy)
+        self.q_tables = {int(k): _unpack_qirr_tables(v) for k, v in packed_qt.items()}
+        self.q_headers = {int(k): _unpack_qirr_header(v) for k, v in packed_qh.items()}
 
         self._authenticate(family_plans)
         self._io = SlabIO(self._filename, mode="r", mesh=mesh_xy)
@@ -2422,11 +2600,17 @@ def read_photon_gamma(directory, mesh_xy, bases):
     """Return canonical Gamma one-leg factors, each sharded on μ_X."""
     from .slab_io import SlabIO
     path = os.path.join(directory, "v_q_bispinor.h5")
-    with open_h5_settled(path, "r") as f:
-        names = tuple(f"photon_g0_vectors_{channel}" for channel in range(len(bases)))
-        if any(name not in f or f[name].shape != (1, basis.n_logical)
-               for name, basis in zip(names, bases)):
-            raise ValueError(_REGENERATE)
+    names = tuple(f"photon_g0_vectors_{channel}" for channel in range(len(bases)))
+
+    def _validate_photon():
+        with open_h5_settled(path, "r") as f:
+            if any(name not in f or f[name].shape != (1, basis.n_logical)
+                   for name, basis in zip(names, bases)):
+                raise ValueError(_REGENERATE)
+
+    rank0_read_payload(
+        path, stage="restart.read_photon_gamma/meta",
+        read=_validate_photon, mesh=mesh_xy)
     with SlabIO(path, mode="r", mesh=mesh_xy) as io:
         return tuple(io.read_slab(name, shape=(1,basis.n_canonical),
             partition_spec=P(None,"x"), dtype=jnp.complex128)
@@ -2978,13 +3162,20 @@ def read_dipole_cv_block(path, *, nelec: int, mesh: Mesh, wfn_path):
     operator/window provenance stays with the head's admission owner.
     """
     from .dipole import require_dipole_basis, require_dipole_format
-    with open_h5_settled(path, "r") as f:
-        require_dipole_format(f.attrs, dipole_path=path)
-        _, nk, nb, _ = f["dipole_cart"].shape
-    nv = max(0, min(int(nelec), int(nb)))
-    if nv == 0 or nv == nb:
+
+    def _read_cv_meta():
         with open_h5_settled(path, "r") as f:
-            require_dipole_basis(f.attrs, dipole_path=path, wfn_path=wfn_path)
+            require_dipole_format(f.attrs, dipole_path=path)
+            _, nk_l, nb_l, _ = f["dipole_cart"].shape
+            nv_l = max(0, min(int(nelec), int(nb_l)))
+            if nv_l == 0 or nv_l == nb_l:
+                require_dipole_basis(f.attrs, dipole_path=path, wfn_path=wfn_path)
+            return int(nk_l), int(nb_l), nv_l
+
+    nk, nb, nv = rank0_read_payload(
+        str(path), stage="restart.read_dipole_cv/meta",
+        read=_read_cv_meta, mesh=mesh)
+    if nv == 0 or nv == nb:
         return (jnp.zeros((3, nk, nb - nv, nv), jnp.complex128),
                 jnp.zeros((nk, nb - nv, nv), jnp.float64))
     v, de, _ = load_dipole_h5(path, wfn_path=wfn_path, mesh_xy=mesh,
@@ -2995,16 +3186,22 @@ def read_dipole_cv_block(path, *, nelec: int, mesh: Mesh, wfn_path):
 @functools.lru_cache(maxsize=8)
 def _parent_window_gather(nb: int, mesh: Mesh):
     """Compiled crop + all-gather of :func:`read_dipole_parent_window`'s read, per ``(nb, mesh)``."""
-    return jax.jit(lambda a: a[:, :, 0, :nb, :],
-                   out_shardings=NamedSharding(mesh, P()))
+    def _crop(a):
+        return a[:, :, 0, :nb, :]
+
+    return jax.jit(_crop, out_shardings=NamedSharding(mesh, P()))
 
 
 @functools.lru_cache(maxsize=8)
 def _parent_window_tile_squeeze(mesh: Mesh):
     """Drop the size-1 slab axis of a 2D-sharded parent tile without moving bytes."""
     from jax import shard_map
+
+    def _squeeze(a):
+        return a[:, :, 0, :, :]
+
     return jax.jit(shard_map(
-        lambda a: a[:, :, 0, :, :],
+        _squeeze,
         mesh=mesh,
         in_specs=P(None, None, None, "x", "y"),
         out_specs=P(None, None, "x", "y"),
@@ -3015,8 +3212,12 @@ def _parent_window_tile_squeeze(mesh: Mesh):
 def _parent_window_tile_reorder(mesh: Mesh):
     """Drop the size-1 slab axis and permute parent rows locally on each 2D band tile."""
     from jax import shard_map
+
+    def _reorder(a, inv):
+        return jnp.take(a[:, :, 0, :, :], inv, axis=1)
+
     return jax.jit(shard_map(
-        lambda a, inv: jnp.take(a[:, :, 0, :, :], inv, axis=1),
+        _reorder,
         mesh=mesh,
         in_specs=(P(None, None, None, "x", "y"), P()),
         out_specs=P(None, None, "x", "y"),
@@ -3042,9 +3243,15 @@ def read_dipole_parent_window(path, parent_rows, band_start, band_stop, *,
     from runtime.padding import padded_axis
     from .dipole import DIPOLE_DATASET, require_dipole_format
     from .slab_io import SlabIO
-    with open_h5_settled(path, "r") as f:
-        require_dipole_format(f.attrs, dipole_path=path)
-        _, nk_file, nb_file, _ = f[DIPOLE_DATASET].shape
+    def _read_parent_window_meta():
+        with open_h5_settled(path, "r") as f:
+            require_dipole_format(f.attrs, dipole_path=path)
+            _, nkf, nbf, _ = f[DIPOLE_DATASET].shape
+            return int(nkf), int(nbf)
+
+    nk_file, nb_file = rank0_read_payload(
+        str(path), stage="restart.read_dipole_parent_window/meta",
+        read=_read_parent_window_meta, mesh=mesh)
     if nk_file != int(nk_full):
         raise ValueError(
             "dipole_cart must retain its full-BZ file indexing; "
@@ -3263,16 +3470,19 @@ def _load_matrix_submatrix(
 	from file_io.kin_ion import (SlabIO, _unfold_if_ibz)
 	if band_stop <= band_start:
 		raise ValueError(f"Invalid band slice [{band_start}, {band_stop})")
-	if not os.path.exists(h5_path):
-		raise FileNotFoundError(f"kin_ion file not found: {h5_path}")
+	# Authenticate the dataset's own k-storage stamp and star tables once on
+	# rank 0 before issuing any collective payload read.
+	def _read_submatrix_meta():
+		if not os.path.exists(h5_path):
+			raise FileNotFoundError(f"kin_ion file not found: {h5_path}")
+		with open_h5_settled(h5_path, "r") as h5:
+			st = _read_star_map_from_handle(h5, dataset, path=h5_path)
+			nk_s, nb_t, nb_t2 = (int(x) for x in h5[dataset].shape)
+		return st, nk_s, nb_t, nb_t2
 
-	# Authenticate the dataset's own k-storage stamp and star tables before
-	# issuing any collective payload read.
-	star = read_star_map(h5_path, dataset)
-	with open_h5_settled(h5_path, "r") as h5:
-		if dataset not in h5:
-			raise KeyError(f"Dataset {dataset!r} missing from {h5_path}")
-		nk_stored, nb_total, nb_total2 = h5[dataset].shape
+	star, nk_stored, nb_total, nb_total2 = rank0_read_payload(
+		h5_path, stage=f"restart.load_matrix_submatrix/{dataset}",
+		read=_read_submatrix_meta, mesh=mesh)
 	if nb_total != nb_total2:
 		raise ValueError(
 			f"{dataset} must be square in band axes; "
@@ -3311,10 +3521,10 @@ def read_kin_ion_provenance(h5_path: str) -> dict:
 	from file_io.kin_ion import (K_STORAGE_FULL, K_STORAGE_IBZ)
 	if not os.path.exists(h5_path):
 		raise FileNotFoundError(f"kin_ion file not found: {h5_path}")
-	star = read_star_map(h5_path, "kin_ion")
 	with open_h5_settled(h5_path, "r") as h5:
 		if "kin_ion" not in h5:
 			raise KeyError("Dataset 'kin_ion' missing from kin_ion file")
+		star = _read_star_map_from_handle(h5, "kin_ion", path=h5_path)
 		ds = h5["kin_ion"]
 		out = {k: v for k, v in ds.attrs.items()}
 		out["_shape"] = tuple(int(s) for s in ds.shape)
@@ -3342,41 +3552,15 @@ def read_full_bz_dataset(h5_path: str, dataset: str = "kin_ion"):
 	enough to be caught.
 	"""
 	from file_io.kin_ion import (_unfold_if_ibz)
-	star = read_star_map(h5_path, dataset)
 	with open_h5_settled(h5_path, "r") as h5:
-		if dataset not in h5:
-			raise KeyError(f"Dataset {dataset!r} missing from {h5_path}")
+		star = _read_star_map_from_handle(h5, dataset, path=h5_path)
 		arr = np.asarray(h5[dataset][()])
 	return np.asarray(_unfold_if_ibz(arr, star))
 
 
-def read_star_map(h5_path: str, dataset: str = "kin_ion", *, k_axis: int = 0):
-	"""The unfold tables a stored-on-IBZ ``dataset`` needs, or ``None``.
-
-	``None`` means the dataset is stored on the full BZ and must be read
-	verbatim — which is what a missing :data:`K_STORAGE_ATTR` means, so
-	every file written before this format keeps its meaning exactly.
-
-	Otherwise returns ``(irr_idx_k, sym_idx_k, n_sym_spatial)``.  Every
-	way the file can be internally inconsistent raises here rather than
-	downstream: a claim with no tables, tables of different lengths, a
-	version this reader was not written against, a storage value that is
-	neither of the two legal ones, and — the one that matters most — a
-	stored k axis that does not match the number of distinct stars the
-	tables describe, which is what a truncated or mislabelled slab looks
-	like from the outside.
-
-	``k_axis`` names WHICH axis of the stored dataset is the k axis, and
-	it exists because ``sigma_mnk.h5``'s dynamic cubes are
-	``(2, nk, nb, nb)`` — axis 0 there is the on-shell pair slot (on the
-	omega grid, frequency), and a check that read ``shape[0]`` would compare
-	the star count against the slot count and refuse every correctly-written
-	cube.  It defaults
-	to 0, which is every ``kin_ion.h5`` array, so no existing caller
-	changes.  ONE implementation of the stamp contract for both files was
-	the point: a second copy in ``sigma_output`` would be a second place
-	for the version, the table names and the refusals to drift.
-	"""
+def _read_star_map_from_handle(h5, dataset: str = "kin_ion", *,
+                               k_axis: int = 0, path: str = ""):
+	"""Validate and read a dataset's star unfold tables from an open handle."""
 	from file_io.kin_ion import (
 		IRR_IDX_DATASET,
 		K_STORAGE_ATTR,
@@ -3388,75 +3572,79 @@ def read_star_map(h5_path: str, dataset: str = "kin_ion", *, k_axis: int = 0):
 		N_SYM_SPATIAL_ATTR,
 		SYM_IDX_DATASET,
 	)
-	with open_h5_settled(h5_path, "r") as h5:
-		if dataset not in h5:
-			raise KeyError(f"Dataset {dataset!r} missing from {h5_path}")
-		ds = h5[dataset]
-		stored = str(ds.attrs.get(K_STORAGE_ATTR, K_STORAGE_FULL))
-		if stored not in K_STORAGE_VALUES:
-			raise ValueError(
-				f"{os.path.basename(h5_path)}: {dataset}.{K_STORAGE_ATTR} is "
-				f"{stored!r}, which is neither {K_STORAGE_IBZ!r} nor "
-				f"{K_STORAGE_FULL!r}.  A reader that guessed here would pick "
-				f"between reading nrk rows as nk and the reverse.")
-		if stored == K_STORAGE_FULL:
-			return None
-		version = int(ds.attrs.get(K_STORAGE_VERSION_ATTR, -1))
-		if version != K_STORAGE_VERSION:
-			raise ValueError(
-				f"{os.path.basename(h5_path)}: {dataset} is stored on the IBZ "
-				f"at format version {version}, but this reader implements "
-				f"version {K_STORAGE_VERSION}.  Regenerate kin_ion.h5.")
-		if N_SYM_SPATIAL_ATTR not in ds.attrs:
-			raise ValueError(
-				f"{os.path.basename(h5_path)}: {dataset} claims IBZ storage "
-				f"but carries no {N_SYM_SPATIAL_ATTR!r} attr, so the "
-				f"conjugation predicate has no threshold to test against.")
-		n_sym_spatial = int(ds.attrs[N_SYM_SPATIAL_ATTR])
-		missing = [n for n in (IRR_IDX_DATASET, SYM_IDX_DATASET)
-				   if n not in h5]
-		if missing:
-			raise ValueError(
-				f"{os.path.basename(h5_path)}: {dataset} claims IBZ storage "
-				f"but the file carries no {missing} — the tensor cannot be "
-				f"unfolded at all.  A tensor whose reconstruction tables "
-				f"live elsewhere is a tensor that silently decays.")
-		irr = np.asarray(h5[IRR_IDX_DATASET][()], dtype=np.int32)
-		sidx = np.asarray(h5[SYM_IDX_DATASET][()], dtype=np.int32)
-		if not (-ds.ndim <= k_axis < ds.ndim):
-			raise ValueError(
-				f"{os.path.basename(h5_path)}: {dataset} has {ds.ndim} axes, "
-				f"so k_axis={k_axis} names no axis of it.")
-		nk_stored = int(ds.shape[k_axis])
+	label = path or getattr(h5, "filename", "<hdf5>")
+	base = os.path.basename(label)
+	if dataset not in h5:
+		raise KeyError(f"Dataset {dataset!r} missing from {label}")
+	ds = h5[dataset]
+	stored = str(ds.attrs.get(K_STORAGE_ATTR, K_STORAGE_FULL))
+	if stored not in K_STORAGE_VALUES:
+		raise ValueError(
+			f"{base}: {dataset}.{K_STORAGE_ATTR} is "
+			f"{stored!r}, which is neither {K_STORAGE_IBZ!r} nor "
+			f"{K_STORAGE_FULL!r}.  A reader that guessed here would pick "
+			f"between reading nrk rows as nk and the reverse.")
+	if stored == K_STORAGE_FULL:
+		return None
+	version = int(ds.attrs.get(K_STORAGE_VERSION_ATTR, -1))
+	if version != K_STORAGE_VERSION:
+		raise ValueError(
+			f"{base}: {dataset} is stored on the IBZ "
+			f"at format version {version}, but this reader implements "
+			f"version {K_STORAGE_VERSION}.  Regenerate kin_ion.h5.")
+	if N_SYM_SPATIAL_ATTR not in ds.attrs:
+		raise ValueError(
+			f"{base}: {dataset} claims IBZ storage "
+			f"but carries no {N_SYM_SPATIAL_ATTR!r} attr, so the "
+			f"conjugation predicate has no threshold to test against.")
+	n_sym_spatial = int(ds.attrs[N_SYM_SPATIAL_ATTR])
+	missing = [n for n in (IRR_IDX_DATASET, SYM_IDX_DATASET)
+			   if n not in h5]
+	if missing:
+		raise ValueError(
+			f"{base}: {dataset} claims IBZ storage "
+			f"but the file carries no {missing} — the tensor cannot be "
+			f"unfolded at all.  A tensor whose reconstruction tables "
+			f"live elsewhere is a tensor that silently decays.")
+	irr = np.asarray(h5[IRR_IDX_DATASET][()], dtype=np.int32)
+	sidx = np.asarray(h5[SYM_IDX_DATASET][()], dtype=np.int32)
+	if not (-ds.ndim <= k_axis < ds.ndim):
+		raise ValueError(
+			f"{base}: {dataset} has {ds.ndim} axes, "
+			f"so k_axis={k_axis} names no axis of it.")
+	nk_stored = int(ds.shape[k_axis])
 	if irr.shape != sidx.shape or irr.ndim != 1:
 		raise ValueError(
-			f"{os.path.basename(h5_path)}: {IRR_IDX_DATASET} {irr.shape} and "
+			f"{base}: {IRR_IDX_DATASET} {irr.shape} and "
 			f"{SYM_IDX_DATASET} {sidx.shape} must both be (nk_full,)")
-	# THE NUMBER OF DISTINCT STARS, not ``max + 1``.  The two agree only
-	# while the labels are dense, which is exactly what the writers are
-	# supposed to guarantee (``symmetry_maps.KStarMap.take``, which both
-	# wedge writers renumber through) — so testing ``max+1``
-	# tested the writers' arithmetic instead of their output, and passed
-	# on the one shape this refusal exists to catch.  MEASURED 2026-08-17:
-	# ``gnppm_debug``'s ``irr_idx_k = [0,2,2,6,8,7,6,7,8]`` gives
-	# ``max+1 = 9`` against 9 stored rows and sails through, while the
-	# true star count is 5 and four of those rows were in a basis nothing
-	# reads.  ``np.unique`` costs a sort of ``nk_full`` int32 once per
-	# open and is the property the docstring already claimed.
 	n_star = int(np.unique(irr).size)
 	if n_star != nk_stored:
 		raise ValueError(
-			f"{os.path.basename(h5_path)}: {dataset} stores {nk_stored} k "
+			f"{base}: {dataset} stores {nk_stored} k "
 			f"rows but {IRR_IDX_DATASET} describes {n_star} stars over "
 			f"{irr.size} full-BZ k.  The slab and the tables filed with it "
 			f"do not describe the same calculation — refusing rather than "
 			f"unfolding {min(n_star, nk_stored)} of them.")
 	if int(sidx.max(initial=-1)) >= 2 * n_sym_spatial:
 		raise ValueError(
-			f"{os.path.basename(h5_path)}: {SYM_IDX_DATASET} reaches "
+			f"{base}: {SYM_IDX_DATASET} reaches "
 			f"{int(sidx.max())} but the table is 2·{N_SYM_SPATIAL_ATTR} = "
 			f"{2 * n_sym_spatial} rows long.")
 	return irr, sidx, n_sym_spatial
+
+
+def read_star_map(h5_path: str, dataset: str = "kin_ion", *, k_axis: int = 0):
+	"""The unfold tables a stored-on-IBZ ``dataset`` needs, or ``None``.
+
+	``None`` means the dataset is stored on the full BZ and must be read
+	verbatim — which is what a missing :data:`K_STORAGE_ATTR` means, so
+	every file written before this format keeps its meaning exactly.
+
+	Otherwise returns ``(irr_idx_k, sym_idx_k, n_sym_spatial)``.
+	"""
+	with open_h5_settled(h5_path, "r") as h5:
+		return _read_star_map_from_handle(
+			h5, dataset, k_axis=k_axis, path=h5_path)
 
 
 def check_kpoints_against_run(h5_path, kpoints_crys, *, rows=None, print_fn=print,
@@ -3948,37 +4136,44 @@ def read_head_fit_collective(src, *, mesh_xy, to_unit=None):
 
     from file_io.slab_io import SlabIO
 
-    ledger = validate_fit_store(src)
-    with _h5(src, "r") as grp:
-        _open_fit(grp)
-        if MPA_HEAD_SUFFIX not in grp:
-            raise ValueError("MPA fit store carries no scalar head")
-        head = grp[MPA_HEAD_SUFFIX]
-        if int(head.attrs.get("format_version", -1)) != 2:
-            raise ValueError("collective scalar-head reader requires format version 2")
-        if not bool(head.attrs.get("ready", False)):
-            raise ValueError("scalar MPA head is NOT READY")
-        source_unit = _qs().qirr_attr_str(head, "frequency_unit")
-        model = _qs().qirr_attr_str(head, "model")
-        grid_hash = _qs().qirr_attr_str(head, "mpa_grid_hash")
-        occupation_stamps = None
-        if ("mpa_" + _OCC_STAMP_ORDER[0]) in head.attrs:
-            occupation_stamps = {
-                "occ_hash": _qs().qirr_attr_str(head, "mpa_occ_hash"),
-                "mu_ry": float(head.attrs["mpa_mu_ry"]),
+    def _read_head_meta():
+        led = validate_fit_store(src)
+        with _h5(src, "r") as grp:
+            _open_fit(grp)
+            if MPA_HEAD_SUFFIX not in grp:
+                raise ValueError("MPA fit store carries no scalar head")
+            head = grp[MPA_HEAD_SUFFIX]
+            if int(head.attrs.get("format_version", -1)) != 2:
+                raise ValueError("collective scalar-head reader requires format version 2")
+            if not bool(head.attrs.get("ready", False)):
+                raise ValueError("scalar MPA head is NOT READY")
+            src_u = _qs().qirr_attr_str(head, "frequency_unit")
+            mod = _qs().qirr_attr_str(head, "model")
+            gh = _qs().qirr_attr_str(head, "mpa_grid_hash")
+            occ_st = None
+            if ("mpa_" + _OCC_STAMP_ORDER[0]) in head.attrs:
+                occ_st = {
+                    "occ_hash": _qs().qirr_attr_str(head, "mpa_occ_hash"),
+                    "mu_ry": float(head.attrs["mpa_mu_ry"]),
+                }
+            diags = {
+                key: float(head.attrs[key])
+                for key in (
+                    "fit_condition", "fit_backward_error",
+                    "fit_max_abs_residual")
             }
-        diagnostics = {
-            key: float(head.attrs[key])
-            for key in (
-                "fit_condition", "fit_backward_error",
-                "fit_max_abs_residual")
-        }
-        provenance = {
-            str(key)[len("fit_"):]: head.attrs[key]
-            for key in head.attrs if str(key).startswith("fit_")
-            and str(key) not in diagnostics
-        }
-    if str(grid_hash) != str(ledger["w_grid_hash"]):
+            prov = {
+                str(key)[len("fit_"):]: head.attrs[key]
+                for key in head.attrs if str(key).startswith("fit_")
+                and str(key) not in diags
+            }
+        return str(led["w_grid_hash"]), src_u, mod, gh, occ_st, diags, prov
+
+    (ledger_grid_hash, source_unit, model, grid_hash,
+     occupation_stamps, diagnostics, provenance) = rank0_read_payload(
+        str(src), stage="restart.read_head_fit/meta",
+        read=_read_head_meta, mesh=mesh_xy)
+    if str(grid_hash) != ledger_grid_hash:
         raise ValueError("scalar-head/body MPA grid hashes differ")
     if str(model) not in _HEAD_FIT_MODELS:
         raise ValueError(
@@ -3996,14 +4191,10 @@ def read_head_fit_collective(src, *, mesh_xy, to_unit=None):
 
     prefix = MPA_HEAD_SUFFIX + "/"
     with SlabIO(src, mode="r", mesh=mesh_xy) as io:
-        z = io.read_slab(
-            prefix + "sample_z", partition_spec=P(None), as_numpy=True)
-        wc = io.read_slab(
-            prefix + "sample_Wc", partition_spec=P(None), as_numpy=True)
-        poles = io.read_slab(
-            prefix + "Omega_p", partition_spec=P(None), as_numpy=True)
-        residues = io.read_slab(
-            prefix + "B_p", partition_spec=P(None), as_numpy=True)
+        z = io.read_small(prefix + "sample_z", dtype=np.complex128)
+        wc = io.read_small(prefix + "sample_Wc", dtype=np.complex128)
+        poles = io.read_small(prefix + "Omega_p", dtype=np.complex128)
+        residues = io.read_small(prefix + "B_p", dtype=np.complex128)
     z = np.asarray(z, dtype=np.complex128)
     wc = np.asarray(wc, dtype=np.complex128)
     poles = np.asarray(poles, dtype=np.complex128)

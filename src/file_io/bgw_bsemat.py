@@ -23,9 +23,11 @@ by −8π/(Ω N_k) and restores the head's screening from its own eps files.
 """
 from __future__ import annotations
 
+import math
+
 import h5py
 import numpy as np
-from .commit_state import open_h5_settled
+from .commit_state import open_h5_settled, prestripe_new_file
 
 __all__ = ["MATRICES", "VERSION", "FLAVOR", "ICUTV_OF_SYS_DIM", "matrix_shape",
            "create_bsemat_file", "register_matrices", "read_bsemat_header",
@@ -75,6 +77,7 @@ def create_bsemat_file(path, *, wfn_file, kpts, kgrid, nvb, ncb, extended, icutv
     nk = int(np.asarray(kpts).shape[0])
     shape = matrix_shape(nk, n1b, n2b, ns)
     i4 = np.int32
+    prestripe_new_file(path, expected_bytes=len(MATRICES) * math.prod(shape) * 8)
     with open_h5_settled(wfn_file, "r") as w, h5py.File(path, "w") as f:
         w.copy("mf_header", f)
         f["bse_header/versionnumber"] = i4(VERSION)
