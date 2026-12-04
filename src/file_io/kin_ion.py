@@ -45,15 +45,7 @@ and the run's readers check the second against their own k list
 (``restart_bundle.check_kpoints_against_run``).  A consumer that pairs
 stored rows with WFN-ordered data pairs them by the first.
 """
-import os
-
-import h5py
-import jax
-import jax.numpy as jnp
 import numpy as np
-from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
-
-from .slab_io import SlabIO
 
 #: Per-dataset attr naming the k-set the array is STORED on.  **Absent
 #: means** :data:`K_STORAGE_FULL` — see the module docstring for why that
@@ -211,6 +203,7 @@ def write_kin_ion(path, H_irr, *, mesh, nb, star, kpoints, attrs) -> None:
 	full-BZ k lists filed beside the tables.  ``attrs`` are the dataset's
 	provenance attributes; every rank passes them and rank 0's copy lands.
 	"""
+	from .slab_io import SlabIO
 	irr_idx_k, sym_idx_k, n_sym_spatial = star
 	n_rows = int(H_irr.shape[0])
 	with SlabIO(str(path), mode="w", mesh=mesh) as io:

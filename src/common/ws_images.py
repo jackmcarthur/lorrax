@@ -40,7 +40,9 @@ import jax.numpy as jnp
 import numpy as np
 
 __all__ = ["WS_TIE_TOL_BOHR2", "lattice_bohr", "pair_ws_code", "pair_ws_local_codes",
-           "pair_ws_code_fourier", "pair_ws_code_table", "pair_ws_embed",
+           "pair_ws_code_fourier", "pair_ws_code_fourier_grid",
+           "pair_ws_grid_plan", "pair_ws_fold_box", "pair_ws_box_fft_grid",
+           "pair_ws_code_table", "pair_ws_embed",
            "pair_ws_fourier", "pair_ws_images", "pair_ws_weights"]
 
 #: Absolute tie tolerance on squared distances (bohr²), the one tolerance of
@@ -498,15 +500,16 @@ def pair_ws_code(table: dict, rows=None, cols=None) -> np.ndarray:
 
 
 def pair_ws_code_fourier(X_R, table: dict, k, *, code=None, pin=None):
-    """:func:`pair_ws_fourier` from the code table, ``(nk, n, n)``.
+    """:func:`pair_ws_fourier` from the code table, ``(nk, [n_comp,] n, n)``.
 
-    ``X_R`` is CLASS-MAJOR ``(n_c, n, n)`` (``ifftn`` R order).  Per k the
-    phases of every class's candidate images are folded into one
-    ``(n_c, nk, n_pat)`` table, then each element gathers its pattern's
-    phase: work ``nk * n_c * n**2``, the box sum's, and no per-pair weight
-    stack.  ``code`` optionally supplies the ``(n_c, n, n)`` int code already
-    placed on device (e.g. on the tensor's own sharding); ``pin`` constrains
-    the ``(nk, n, n)`` carry inside a jit.
+    ``X_R`` is CLASS-MAJOR ``(n_c, m, n)`` or component-batched
+    ``(n_c, n_comp, m, n)`` (``ifftn`` R order).  Per k the phases of every
+    class's candidate images are folded into one ``(n_c, nk, n_pat)`` table,
+    then each element gathers its pattern's phase once and multiplies every
+    component: work ``nk * n_c * m * n`` (phase gather amortized across
+    components) and no per-pair weight stack.  ``code`` optionally supplies
+    the ``(n_c, m, n)`` int code already placed on device (e.g. on the
+    tensor's own sharding); ``pin`` constrains the carry inside a jit.
     """
     keep = pin if pin is not None else (lambda x: x)
     k = jnp.atleast_2d(jnp.asarray(k, dtype=jnp.float64))
@@ -517,15 +520,457 @@ def pair_ws_code_fourier(X_R, table: dict, k, *, code=None, pin=None):
     lut = jnp.einsum('qct,pt->cqp', ph,
                      jnp.asarray(table["weights"], dtype=jnp.float64))
     code = jnp.asarray(pair_ws_code(table)) if code is None else code
-    if tuple(X_R.shape) != tuple(code.shape):
+    batched_comp = (
+        X_R.ndim == 4 and code.ndim == 3
+        and int(X_R.shape[0]) == int(code.shape[0])
+        and tuple(X_R.shape[2:]) == tuple(code.shape[1:])
+    )
+    if not batched_comp and tuple(X_R.shape) != tuple(code.shape):
         raise ValueError(f"pair_ws_code_fourier: tensor {tuple(X_R.shape)} "
                          f"and code {tuple(code.shape)} disagree")
 
     def _class(acc, xs):
         x_c, code_c, lut_c = xs
-        return keep(acc + jnp.take(lut_c, code_c.astype(jnp.int32), axis=1)
-                    * x_c[None]), None
+        w_c = jnp.take(lut_c, code_c.astype(jnp.int32), axis=1)
+        if batched_comp:
+            return keep(acc + w_c[:, None] * x_c[None]), None
+        return keep(acc + w_c * x_c[None]), None
 
     acc0 = keep(jnp.zeros((k.shape[0],) + tuple(X_R.shape[1:]), X_R.dtype))
     acc, _ = jax.lax.scan(_class, acc0, (X_R, code, lut))
     return acc
+
+
+def pair_ws_grid_plan(table: dict, fine_grid, shift=(0.0, 0.0, 0.0)) -> dict:
+    """Host folding plan for exact WS-box-pruned 3D FFT on any uniform fine grid.
+
+    Works for ARBITRARY non-commensurate ``fine_grid = (Nf0, Nf1, Nf2)`` and
+    ARBITRARY fractional grid shift ``shift = (dk0, dk1, dk2)`` (in units of
+    one fine-grid spacing, matching ``q_a(j_a) = (j_a + dk_a) / Nf_a``),
+    including the alias-wrap regime where the WS image box extent ``B_a``
+    exceeds ``Nf_a``.  Every candidate WS image ``R = img[c, t]`` folds into
+    ``u = R mod Nf`` with exact shift phase ``exp(-2pi i sum_a (dk_a/Nf_a) R_a)``;
+    distinct images or classes mapping to the same folded slot are summed
+    exact-algebraically into compact per-slot pattern weight tables.
+    """
+    Nf = tuple(int(v) for v in fine_grid)
+    if len(Nf) != 3 or any(v < 1 for v in Nf):
+        raise ValueError(f"pair_ws_grid_plan: fine_grid must be 3 positive ints; got {fine_grid}")
+    dk = tuple(float(v) for v in shift)
+    if len(dk) != 3 or not all(np.isfinite(v) for v in dk):
+        raise ValueError(f"pair_ws_grid_plan: shift must be 3 finite floats; got {shift}")
+
+    img = np.asarray(table["img"], dtype=np.int64)              # (n_c, n_t, 3)
+    valid = np.asarray(table["valid"], dtype=bool)              # (n_c, n_t)
+    weights = np.asarray(table["weights"], dtype=np.float64)    # (n_pat, n_t)
+    n_c, n_t, _ = img.shape
+    n_pat = int(weights.shape[0])
+
+    # Fold every valid candidate image modulo Nf and pre-multiply shift phase.
+    Nf_arr = np.asarray(Nf, dtype=np.int64)
+    dk_over_nf = np.asarray(dk, dtype=np.float64) / Nf_arr.astype(np.float64)
+    u_all = np.mod(img, Nf_arr[None, None, :])                  # (n_c, n_t, 3)
+    phase_arg = np.einsum("cti,i->ct", img.astype(np.float64), dk_over_nf)
+    phi_all = np.exp(-2j * np.pi * phase_arg)                   # (n_c, n_t)
+
+    # Compact active coordinate set per axis (S_a <= min(B_a, Nf_a)).
+    valid_u = u_all[valid]
+    if valid_u.shape[0] == 0:
+        active = tuple(np.zeros((1,), dtype=np.int32) for _ in range(3))
+    else:
+        active = tuple(np.unique(valid_u[:, a]).astype(np.int32) for a in range(3))
+    box_shape = tuple(int(a.size) for a in active)
+    S0, S1, S2 = box_shape
+    n_box = S0 * S1 * S2
+
+    # Group valid (c, t) by (slot, c), summing aliased t weights into W[(slot, c)].
+    # Mapping u_a -> compact index s_a in [0, S_a).
+    s_all = np.empty_like(u_all)
+    for a in range(3):
+        s_all[:, :, a] = np.searchsorted(active[a], u_all[:, :, a])
+    slot_all = (s_all[:, :, 0] * (S1 * S2)
+                + s_all[:, :, 1] * S2
+                + s_all[:, :, 2])
+
+    by_slot: list[dict[int, np.ndarray]] = [{} for _ in range(n_box)]
+    t_used = np.any(weights != 0.0, axis=0)
+    for c in range(n_c):
+        for t in range(n_t):
+            if not (valid[c, t] and t_used[t]):
+                continue
+            slot = int(slot_all[c, t])
+            w_ct = phi_all[c, t] * weights[:, t]
+            bucket = by_slot[slot]
+            if c in bucket:
+                bucket[c] = bucket[c] + w_ct
+            else:
+                bucket[c] = w_ct.copy()
+
+    # Prune exact-zero combined entries and pack into dense (n_box, max_deg, ...).
+    slot_entries = []
+    max_deg = 1
+    for bucket in by_slot:
+        nz = [(c, w) for c, w in bucket.items() if np.any(w != 0.0)]
+        slot_entries.append(nz)
+        if len(nz) > max_deg:
+            max_deg = len(nz)
+
+    slot_c = np.zeros((n_box, max_deg), dtype=np.int32)
+    slot_w = np.zeros((n_box, max_deg, n_pat), dtype=np.complex128)
+    for s_idx, nz in enumerate(slot_entries):
+        for d, (c, w) in enumerate(nz):
+            slot_c[s_idx, d] = c
+            slot_w[s_idx, d, :] = w
+
+    # Pruned 3D FFT axis order: ascending expansion ratio Nf_a / S_a (so the
+    # largest zero-padding expansion runs LAST and intermediate tensors stay minimal).
+    fft_order = tuple(sorted((0, 1, 2), key=lambda a: (Nf[a] / max(box_shape[a], 1), Nf[a], a)))
+    is_identity = tuple(
+        bool(box_shape[a] == Nf[a] and np.array_equal(active[a], np.arange(Nf[a], dtype=np.int32)))
+        for a in range(3)
+    )
+    cache_key = (
+        table.get("_cache_key", (n_c, n_t, n_pat)),
+        Nf,
+        tuple(round(v, 14) for v in dk),
+        box_shape,
+        int(max_deg),
+    )
+    return {
+        "fine_grid": Nf,
+        "shift": dk,
+        "box_shape": box_shape,
+        "n_box": int(n_box),
+        "n_c": int(n_c),
+        "n_pat": int(n_pat),
+        "max_deg": int(max_deg),
+        "active": active,
+        "is_identity": is_identity,
+        "fft_order": fft_order,
+        "slot_c": slot_c,
+        "slot_w": slot_w,
+        "cache_key": cache_key,
+    }
+
+
+def _fold_box_flat_slab(X_slab, code_slab, slot_c, slot_w, max_deg: int, batched_comp: bool):
+    """Fold one flat-pair slab ``(n_c, [n_comp,] slab)`` into ``(n_box, [n_comp,] slab)``."""
+    n_box = int(slot_c.shape[0])
+    out_shape = (n_box,) + tuple(X_slab.shape[1:])
+    if max_deg == 1:
+        c0 = slot_c[:, 0]
+        w0 = slot_w[:, 0, :]                                # (n_box, n_pat)
+        w_g = jnp.take_along_axis(w0, code_slab[c0].astype(jnp.int32), axis=1)
+        x_g = X_slab[c0]
+        return w_g[:, None, :] * x_g if batched_comp else w_g * x_g
+
+    def _step(d, acc):
+        c_d = slot_c[:, d]
+        w_d = slot_w[:, d, :]
+        w_g = jnp.take_along_axis(w_d, code_slab[c_d].astype(jnp.int32), axis=1)
+        x_g = X_slab[c_d]
+        return acc + (w_g[:, None, :] * x_g if batched_comp else w_g * x_g)
+
+    acc0 = jnp.zeros(out_shape, dtype=X_slab.dtype)
+    if max_deg <= 4:
+        acc = acc0
+        for d in range(max_deg):
+            acc = _step(d, acc)
+        return acc
+    return jax.lax.fori_loop(0, max_deg, _step, acc0)
+
+
+def pair_ws_fold_box(X_R, plan: dict, *, code=None, table: dict | None = None):
+    """Fold ``X_R (n_c, [n_comp,] m, n)`` into compact WS box ``(S0, S1, S2, [n_comp,] m, n)``.
+
+    Uses byte-driven pair slabs from ``runtime.tiles.tile_units`` so peak
+    intermediate memory is strictly bounded with zero hardcoded tile sizes.
+    Traceable inside ``jax.jit`` and ``jax.shard_map``.
+    """
+    from runtime.tiles import tile_units
+
+    if code is None:
+        if table is None:
+            raise ValueError("pair_ws_fold_box: pass either code or table")
+        code = jnp.asarray(pair_ws_code(table))
+    batched_comp = (
+        X_R.ndim == 4 and code.ndim == 3
+        and int(X_R.shape[0]) == int(code.shape[0])
+        and tuple(X_R.shape[2:]) == tuple(code.shape[1:])
+    )
+    if not batched_comp and tuple(X_R.shape) != tuple(code.shape):
+        raise ValueError(f"pair_ws_fold_box: tensor {tuple(X_R.shape)} "
+                         f"and code {tuple(code.shape)} disagree")
+
+    n_c = int(X_R.shape[0])
+    n_comp = int(X_R.shape[1]) if batched_comp else 1
+    m_dim, n_dim = int(code.shape[1]), int(code.shape[2])
+    n_pair = m_dim * n_dim
+    S0, S1, S2 = plan["box_shape"]
+    n_box = int(plan["n_box"])
+    max_deg = int(plan["max_deg"])
+    slot_c = jnp.asarray(plan["slot_c"], dtype=jnp.int32)
+    slot_w = jnp.asarray(plan["slot_w"], dtype=X_R.dtype)
+
+    if n_pair == 0:
+        tail = (n_comp, m_dim, n_dim) if batched_comp else (m_dim, n_dim)
+        return jnp.zeros((S0, S1, S2) + tail, dtype=X_R.dtype)
+
+    X_flat = X_R.reshape((n_c, n_comp, n_pair) if batched_comp else (n_c, n_pair))
+    code_flat = code.reshape(n_c, n_pair)
+
+    item_bytes = int(np.dtype(X_R.dtype).itemsize)
+    # Working set per flat pair: box + gathered X_d + weight gather + code_d.
+    bytes_per_pair = max(1, (3 * n_box * n_comp + n_c * n_comp) * item_bytes + 4 * n_box)
+    slab = int(tile_units(bytes_per_pair, n_pair))
+    if slab >= n_pair:
+        box_flat = _fold_box_flat_slab(X_flat, code_flat, slot_c, slot_w, max_deg, batched_comp)
+    else:
+        n_slabs = (n_pair + slab - 1) // slab
+        out_flat = jnp.zeros((n_box, n_comp, n_pair) if batched_comp else (n_box, n_pair),
+                             dtype=X_R.dtype)
+
+        def _slab_body(i, acc):
+            start = jnp.minimum(i * slab, n_pair - slab)
+            x_s = jax.lax.dynamic_slice_in_dim(X_flat, start, slab, axis=-1)
+            c_s = jax.lax.dynamic_slice_in_dim(code_flat, start, slab, axis=-1)
+            b_s = _fold_box_flat_slab(x_s, c_s, slot_c, slot_w, max_deg, batched_comp)
+            idx = (0, 0, start) if batched_comp else (0, start)
+            return jax.lax.dynamic_update_slice(acc, b_s, idx)
+
+        box_flat = jax.lax.fori_loop(0, n_slabs, _slab_body, out_flat)
+
+    tail = (n_comp, m_dim, n_dim) if batched_comp else (m_dim, n_dim)
+    return box_flat.reshape((S0, S1, S2) + tail)
+
+
+def _pruned_1d_fft(arr, axis: int, n_out: int, active_idx, is_identity: bool):
+    """Exact 1D backward-norm FFT expanding sparse ``active_idx`` support to ``n_out``."""
+    if n_out == 1:
+        return arr
+    if is_identity:
+        return jnp.fft.fft(arr, axis=axis, norm="backward")
+    shape = list(arr.shape)
+    shape[axis] = int(n_out)
+    padded = jnp.zeros(tuple(shape), dtype=arr.dtype)
+    idx = [slice(None)] * arr.ndim
+    idx[axis] = jnp.asarray(active_idx, dtype=jnp.int32)
+    padded = padded.at[tuple(idx)].set(arr)
+    return jnp.fft.fft(padded, axis=axis, norm="backward")
+
+
+def _pruned_3d_fft_box(box, plan: dict):
+    """Run 3-stage WS-box-pruned 3D FFT on ``box (S0, S1, S2, *tail)`` -> ``(Nf0, Nf1, Nf2, *tail)``."""
+    Nf = plan["fine_grid"]
+    active = plan["active"]
+    is_id = plan["is_identity"]
+    arr = box
+    for a in plan["fft_order"]:
+        arr = _pruned_1d_fft(arr, axis=a, n_out=Nf[a],
+                             active_idx=active[a], is_identity=is_id[a])
+    return arr
+
+
+def _pruned_2d_fft_yz(slab, plan: dict):
+    """Run 2-stage WS-box-pruned 2D FFT on ``slab (mx, S1, S2, *tail)`` -> ``(mx, Nf1, Nf2, *tail)``."""
+    Nf = plan["fine_grid"]
+    active = plan["active"]
+    is_id = plan["is_identity"]
+    box_shape = plan["box_shape"]
+    order_yz = sorted((1, 2), key=lambda a: (Nf[a] / max(box_shape[a], 1), Nf[a], a))
+    arr = slab
+    for a in order_yz:
+        arr = _pruned_1d_fft(arr, axis=a, n_out=Nf[a],
+                             active_idx=active[a], is_identity=is_id[a])
+    return arr
+
+
+def _pruned_2d_fft_xy(slab, plan: dict):
+    """Run 2-stage WS-box-pruned 2D FFT on ``slab (S0, S1, *tail)`` -> ``(Nf0, Nf1, *tail)``."""
+    Nf = plan["fine_grid"]
+    active = plan["active"]
+    is_id = plan["is_identity"]
+    box_shape = plan["box_shape"]
+    order_xy = sorted((0, 1), key=lambda a: (Nf[a] / max(box_shape[a], 1), Nf[a], a))
+    arr = slab
+    for a in order_xy:
+        arr = _pruned_1d_fft(arr, axis=a, n_out=Nf[a],
+                             active_idx=active[a], is_identity=is_id[a])
+    return arr
+
+
+def pair_ws_box_fft_grid(box, plan: dict, *, q_start=None,
+                         q_count: int | None = None,
+                         aligned_start: bool = False,
+                         iz_slice=None,
+                         iz_pad_to: int | None = None):
+    """Evaluate a folded WS box ``(S0, S1, S2, *tail)`` on a uniform fine grid or slice.
+
+    * Full grid (``q_start is None and iz_slice is None``): 3-stage WS-box-pruned
+      3D FFT returning ``(Nf0 * Nf1 * Nf2, *tail)`` in C order.
+    * Single ``iz`` plane (``iz_slice is not None``): contracts axis 2 at ``iz_slice``
+      and runs a 2-stage WS-box-pruned 2D FFT returning ``(Nf0 * Nf1, *tail)``.
+    * Contiguous C-order q-chunk (``q_start`` traced int, ``q_count`` static int):
+      runs full pruned 3D FFT when ``q_count >= Nq``, ``ix``-slab + pruned 2D FFT
+      when ``Nf1 * Nf2`` fits the chunk, ``(ix, iy)``-pencil + pruned 1D FFT when
+      ``Nf2`` fits, or separable 3-axis phase contraction on ``box`` otherwise —
+      always static-shape (one XLA compile across all chunks) and memory-bounded.
+    """
+    Nf0, Nf1, Nf2 = plan["fine_grid"]
+    Nq = Nf0 * Nf1 * Nf2
+    tail = tuple(box.shape[3:])
+    active = plan["active"]
+    is_id = plan["is_identity"]
+
+    if iz_slice is not None:
+        a2 = jnp.asarray(active[2], dtype=jnp.float64)
+        w_z = jnp.exp(-2j * jnp.pi * (jnp.asarray(iz_slice, dtype=jnp.float64) * a2) / float(Nf2))
+        plane_box = jnp.tensordot(box, w_z.astype(box.dtype), axes=([2], [0]))  # (S0, S1, *tail)
+        # tensordot moves contracted axis out; remaining axes are (S0, S1, *tail).
+        out_xy = _pruned_2d_fft_xy(plane_box, plan).reshape((Nf0 * Nf1,) + tail)
+        if iz_pad_to is not None and int(iz_pad_to) > Nf0 * Nf1:
+            idx = jnp.arange(int(iz_pad_to), dtype=jnp.int32) % (Nf0 * Nf1)
+            return out_xy[idx]
+        return out_xy
+
+    if q_start is None and q_count is None:
+        return _pruned_3d_fft_box(box, plan).reshape((Nq,) + tail)
+
+    if q_count is None:
+        raise ValueError("pair_ws_box_fft_grid: q_count is required when q_start is given")
+    qc = int(q_count)
+    q0 = jnp.asarray(0 if q_start is None else q_start, dtype=jnp.int32)
+
+    if qc >= Nq:
+        full = _pruned_3d_fft_box(box, plan).reshape((Nq,) + tail)
+        if qc == Nq:
+            return full
+        # Wrap padded tail rows onto valid physical grid points (row 0, 1, ...)
+        # so eigensolvers never see singular zero matrices on padded rows.
+        idx = jnp.arange(qc, dtype=jnp.int32) % Nq
+        return full[idx]
+
+    plane = Nf1 * Nf2
+    # Regime B: contiguous ix-planes + 2D WS-box-pruned FFT along (iy, iz).
+    max_planes = (qc + plane - 1) // plane + (0 if (aligned_start and qc % plane == 0) else 1)
+    if max_planes * plane <= max(2 * qc, plane) and plane > 1:
+        ix0 = q0 // plane
+        offset = q0 - ix0 * plane
+        ix_vals = (ix0 + jnp.arange(max_planes, dtype=jnp.int32)) % Nf0
+        a0 = jnp.asarray(active[0], dtype=jnp.float64)
+        w_x = jnp.exp(-2j * jnp.pi * (ix_vals[:, None].astype(jnp.float64) * a0[None, :]) / float(Nf0))
+        slab = jnp.tensordot(w_x.astype(box.dtype), box, axes=([1], [0]))       # (max_planes, S1, S2, *tail)
+        out_p = _pruned_2d_fft_yz(slab, plan).reshape((max_planes * plane,) + tail)
+        return jax.lax.dynamic_slice_in_dim(out_p, offset, qc, axis=0)
+
+    # Regime C: contiguous (ix, iy) pencils + 1D WS-box-pruned FFT along iz.
+    if Nf2 > 1:
+        max_pencils = (qc + Nf2 - 1) // Nf2 + (0 if (aligned_start and qc % Nf2 == 0) else 1)
+        if max_pencils * Nf2 <= max(2 * qc, Nf2):
+            p0 = q0 // Nf2
+            offset = q0 - p0 * Nf2
+            p_vals = (p0 + jnp.arange(max_pencils, dtype=jnp.int32)) % (Nf0 * Nf1)
+            ix_p = p_vals // Nf1
+            iy_p = p_vals % Nf1
+            a0 = jnp.asarray(active[0], dtype=jnp.float64)
+            a1 = jnp.asarray(active[1], dtype=jnp.float64)
+            wx = jnp.exp(-2j * jnp.pi * (ix_p[:, None].astype(jnp.float64) * a0[None, :]) / float(Nf0))
+            wy = jnp.exp(-2j * jnp.pi * (iy_p[:, None].astype(jnp.float64) * a1[None, :]) / float(Nf1))
+            wxy = (wx[:, :, None] * wy[:, None, :]).reshape(max_pencils, -1).astype(box.dtype)
+            S0, S1, S2 = plan["box_shape"]
+            box_xy = box.reshape((S0 * S1, S2) + tail)
+            pencils = jnp.tensordot(wxy, box_xy, axes=([1], [0]))              # (max_pencils, S2, *tail)
+            out_z = _pruned_1d_fft(pencils, axis=1, n_out=Nf2,
+                                   active_idx=active[2], is_identity=is_id[2])
+            return jax.lax.dynamic_slice_in_dim(
+                out_z.reshape((max_pencils * Nf2,) + tail), offset, qc, axis=0)
+
+    # Regime D: direct separable contraction from compact box (still zero code gather).
+    q_idx = (q0 + jnp.arange(qc, dtype=jnp.int32)) % Nq
+    ix = q_idx // plane
+    iy = (q_idx // Nf2) % Nf1
+    iz = q_idx % Nf2
+    a0 = jnp.asarray(active[0], dtype=jnp.float64)
+    a1 = jnp.asarray(active[1], dtype=jnp.float64)
+    a2 = jnp.asarray(active[2], dtype=jnp.float64)
+    wx = jnp.exp(-2j * jnp.pi * (ix[:, None].astype(jnp.float64) * a0[None, :]) / float(Nf0))
+    wy = jnp.exp(-2j * jnp.pi * (iy[:, None].astype(jnp.float64) * a1[None, :]) / float(Nf1))
+    wz = jnp.exp(-2j * jnp.pi * (iz[:, None].astype(jnp.float64) * a2[None, :]) / float(Nf2))
+    w3 = (wx[:, :, None, None] * wy[:, None, :, None] * wz[:, None, None, :]).reshape(qc, -1).astype(box.dtype)
+    return jnp.tensordot(w3, box.reshape((-1,) + tail), axes=([1], [0]))
+
+
+def pair_ws_code_fourier_grid(X_R, table: dict, fine_grid,
+                              shift=(0.0, 0.0, 0.0), *,
+                              code=None, pin=None, plan: dict | None = None,
+                              q_start=None, q_count: int | None = None,
+                              aligned_start: bool = False):
+    """Exact WS-box-pruned 3D FFT on ANY uniform fine grid + arbitrary shift.
+
+    Computes the exact same interpolant as :func:`pair_ws_code_fourier` at
+    ``q(j_0, j_1, j_2)_a = (j_a + shift_a) / fine_grid_a`` (C order) in
+    ``O(N_c + N_f log N_f)`` per matrix element, with byte-driven flat-pair
+    slab chunking (zero hardcoded tile sizes) and exact alias folding even
+    when the WS box exceeds ``fine_grid``.
+    """
+    from runtime.tiles import tile_units
+
+    keep = pin if pin is not None else (lambda x: x)
+    grid_plan = pair_ws_grid_plan(table, fine_grid, shift) if plan is None else plan
+    code = jnp.asarray(pair_ws_code(table)) if code is None else code
+
+    batched_comp = (
+        X_R.ndim == 4 and code.ndim == 3
+        and int(X_R.shape[0]) == int(code.shape[0])
+        and tuple(X_R.shape[2:]) == tuple(code.shape[1:])
+    )
+    if not batched_comp and tuple(X_R.shape) != tuple(code.shape):
+        raise ValueError(f"pair_ws_code_fourier_grid: tensor {tuple(X_R.shape)} "
+                         f"and code {tuple(code.shape)} disagree")
+
+    Nf0, Nf1, Nf2 = grid_plan["fine_grid"]
+    Nq_out = int(Nf0 * Nf1 * Nf2 if q_count is None else q_count)
+    n_c = int(X_R.shape[0])
+    n_comp = int(X_R.shape[1]) if batched_comp else 1
+    m_dim, n_dim = int(code.shape[1]), int(code.shape[2])
+    n_pair = m_dim * n_dim
+    tail = (n_comp, m_dim, n_dim) if batched_comp else (m_dim, n_dim)
+    if n_pair == 0:
+        return keep(jnp.zeros((Nq_out,) + tail, dtype=X_R.dtype))
+
+    # Byte-bounded flat-pair slabbing across BOTH fold and pruned 3D FFT so
+    # peak intermediate memory stays inside TILE_BYTES for arbitrary grid sizes.
+    n_box = int(grid_plan["n_box"])
+    item_bytes = int(np.dtype(X_R.dtype).itemsize)
+    bytes_per_pair = max(1, (3 * max(n_box, Nq_out) * n_comp + n_c * n_comp) * item_bytes + 4 * n_box)
+    slab = int(tile_units(bytes_per_pair, n_pair))
+    if slab >= n_pair:
+        box = pair_ws_fold_box(X_R, grid_plan, code=code)
+        return keep(pair_ws_box_fft_grid(
+            box, grid_plan, q_start=q_start, q_count=q_count,
+            aligned_start=aligned_start))
+
+    X_flat = X_R.reshape((n_c, n_comp, n_pair) if batched_comp else (n_c, n_pair))
+    code_flat = code.reshape(n_c, n_pair)
+    slot_c = jnp.asarray(grid_plan["slot_c"], dtype=jnp.int32)
+    slot_w = jnp.asarray(grid_plan["slot_w"], dtype=X_R.dtype)
+    S0, S1, S2 = grid_plan["box_shape"]
+    max_deg = int(grid_plan["max_deg"])
+    n_slabs = (n_pair + slab - 1) // slab
+    out_flat = jnp.zeros((Nq_out, n_comp, n_pair) if batched_comp else (Nq_out, n_pair),
+                         dtype=X_R.dtype)
+
+    def _slab_fft_body(i, acc):
+        start = jnp.minimum(i * slab, n_pair - slab)
+        x_s = jax.lax.dynamic_slice_in_dim(X_flat, start, slab, axis=-1)
+        c_s = jax.lax.dynamic_slice_in_dim(code_flat, start, slab, axis=-1)
+        b_s = _fold_box_flat_slab(x_s, c_s, slot_c, slot_w, max_deg, batched_comp)
+        b_s = b_s.reshape((S0, S1, S2, n_comp, slab) if batched_comp else (S0, S1, S2, slab))
+        q_s = pair_ws_box_fft_grid(
+            b_s, grid_plan, q_start=q_start, q_count=q_count,
+            aligned_start=aligned_start)
+        idx = (0, 0, start) if batched_comp else (0, start)
+        return jax.lax.dynamic_update_slice(acc, q_s, idx)
+
+    res = jax.lax.fori_loop(0, n_slabs, _slab_fft_body, out_flat)
+    return keep(res.reshape((Nq_out,) + tail))

@@ -150,6 +150,7 @@ __all__ = [
     "collapsed_position_operator",
     "axis_window_operator",
     "vnl_operator",
+    "vnl_velocity_operator",
     "dipole_operator",
     "dirac_current_operator",
     "uniform_gauge_operator",
@@ -689,7 +690,8 @@ def vnl_operator(geom: SweepGeometry, vnl_setup) -> Operator:
     """
     from psp import vnl_ops
 
-    ns_e = int(vnl_setup.E_super.shape[0])
+    ns_e = int(getattr(vnl_setup, "nspinor", vnl_setup.E_super.shape[0]))
+    coupling = vnl_ops.preferred_coupling(vnl_setup)
 
     def coeffs(psi, gvec, gmask, kvec):
         del gmask                      # ψ arrives masked
@@ -699,7 +701,7 @@ def vnl_operator(geom: SweepGeometry, vnl_setup) -> Operator:
 
     def couple(bra, ket):
         return vnl_ops.vnl_block_from_coefficients(
-            bra[0], ket[0], vnl_setup.E_super)
+            bra[0], ket[0], coupling)
 
     return Operator(coeffs=coeffs, couple=couple, post=1.0,
                     key=('vnl', geom.ngkmax, geom.ns, id(vnl_setup)))
@@ -776,7 +778,8 @@ def dipole_operator(geom: SweepGeometry, *, bvec, blat,
 
     separable = {}
     if vnl_setup is not None:
-        ns_e = int(vnl_setup.E_super.shape[0])
+        ns_e = int(getattr(vnl_setup, "nspinor", vnl_setup.E_super.shape[0]))
+        coupling = vnl_ops.preferred_coupling(vnl_setup)
 
         def coeffs(psi, gvec, gmask, kvec, B):
             del gmask, B                    # ψ arrives masked
@@ -789,7 +792,7 @@ def dipole_operator(geom: SweepGeometry, *, bvec, blat,
             del B
             # The sweep ADDS this block to p's.
             return vnl_ops.vnl_velocity_block_from_coefficients(
-                bra[0], bra[1], ket[0], ket[1], vnl_setup.E_super)
+                bra[0], bra[1], ket[0], ket[1], coupling)
 
         separable = dict(coeffs=coeffs, couple=couple)
 
@@ -811,6 +814,58 @@ def dipole_operator(geom: SweepGeometry, *, bvec, blat,
 
     return Operator(apply_g=op_g, post=1.0, ncomp=3, consts=(B,),
                     key=('dipole', geom.ngkmax, geom.ns, float(blat),
+                         None if vnl_setup is None else id(vnl_setup))
+                    + (() if hubbard is None else (('hubbard', id(hubbard)),)),
+                    **separable, **hub)
+
+
+def vnl_velocity_operator(geom: SweepGeometry, *,
+                          vnl_setup=None, hubbard=None) -> Operator:
+    """Nonlocal-only velocity ``∂V_NL/∂K_cart [+ ∂V_U/∂K_cart]`` (NO kinetic ``p``).
+
+    Pairs with a kinetic-only ``dipole_operator(..., vnl_setup=None, hubbard=None)``
+    in ONE :func:`sweep_matrix_elements` call so callers needing BOTH ``v = p + v_NL``
+    and ``p`` (default ``dipole.h5`` + ``parallel_transport``) execute the kinetic
+    ``p`` GEMM and reduce-scatter ONCE instead of twice.
+    """
+    from psp import vnl_ops
+
+    if vnl_setup is None and hubbard is None:
+        raise ValueError("vnl_velocity_operator requires at least one of vnl_setup or hubbard")
+
+    separable = {}
+    if vnl_setup is not None:
+        ns_e = int(getattr(vnl_setup, "nspinor", vnl_setup.E_super.shape[0]))
+        coupling = vnl_ops.preferred_coupling(vnl_setup)
+
+        def coeffs(psi, gvec, gmask, kvec):
+            del gmask
+            kdata = vnl_ops.build_vnl_kdata_traced(kvec, gvec, vnl_setup,
+                                                   compute_dZ=True)
+            return vnl_ops.projector_coefficients(
+                psi[:, :ns_e], kdata.Z, kdata.dZ)
+
+        def couple(bra, ket):
+            return vnl_ops.vnl_velocity_block_from_coefficients(
+                bra[0], bra[1], ket[0], ket[1], coupling)
+
+        separable = dict(coeffs=coeffs, couple=couple)
+
+    hub = {}
+    if hubbard is not None:
+        from psp.hubbard_ops import apply_hubbard_velocity_to_ket
+
+        def op_u(psi_n, gvec, gmask, bidx, kvec):
+            del bidx
+            psi = _ket(psi_n, gmask)
+            v_u = apply_hubbard_velocity_to_ket(
+                psi[:, :2], kvec, gvec, gmask, hubbard)
+            return jnp.moveaxis(_pad_spinor(v_u, int(psi.shape[1])), 0, -1)[None]
+
+        hub = dict(apply=op_u)
+
+    return Operator(post=1.0, ncomp=3, consts=(),
+                    key=('vnl_velocity', geom.ngkmax, geom.ns,
                          None if vnl_setup is None else id(vnl_setup))
                     + (() if hubbard is None else (('hubbard', id(hubbard)),)),
                     **separable, **hub)

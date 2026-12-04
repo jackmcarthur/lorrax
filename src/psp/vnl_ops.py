@@ -68,8 +68,34 @@ def compact_vnl_coupling(setup):
                               int(setup.nspinor), int(setup.total_R))
 
 
+def preferred_coupling(obj):
+    """Return sparse :class:`CompactVNLCoupling` when attached, else dense ``E_super``."""
+    compact = getattr(obj, "E_compact", None)
+    return compact if compact is not None else obj.E_super
+
+
 def apply_projector_coupling(coefficients, coupling):
-    """Apply E to ``coefficients[row,spin,vector]`` in either representation."""
+    """Apply E to ``coefficients[..., row, spin, vector]`` in either representation.
+
+    Supports arbitrary leading batch axes (e.g. Cartesian ``(3, R, s, v)`` or
+    second-derivative ``(3, 3, R, s, v)``) by folding leading axes into the
+    vector GEMM axis so all components contract in one BLAS-3 call per channel
+    group with zero dense off-block zeros.
+    """
+    if coefficients.ndim < 3:
+        raise ValueError(
+            f"apply_projector_coupling: expected ndim >= 3, got shape {coefficients.shape}")
+    lead = coefficients.shape[:-3]
+    n_row, n_spin, n_vec = coefficients.shape[-3:]
+    if lead:
+        n_lead = int(np.prod(lead))
+        coeff_3d = jnp.moveaxis(
+            coefficients.reshape((n_lead, n_row, n_spin, n_vec)), 0, 2
+        ).reshape(n_row, n_spin, n_lead * n_vec)
+        out_3d = apply_projector_coupling(coeff_3d, coupling)
+        return jnp.moveaxis(
+            out_3d.reshape(n_row, n_spin, n_lead, n_vec), 2, 0
+        ).reshape(lead + (n_row, n_spin, n_vec))
     if not isinstance(coupling, CompactVNLCoupling):
         return jnp.einsum('stRQ,Qtv->Rsv', coupling, coefficients, optimize=True)
     results = []
@@ -137,6 +163,7 @@ class VNLSetup:
     total_R: int
     nspinor: int
     E_super: jax.Array | None = None  # (nspinor, nspinor, total_R, total_R)
+    E_compact: CompactVNLCoupling | None = None
     l_max: int = 0
     # WHICH PROJECTORS THESE ARE.  True = j-resolved (spin-orbit in V_NL);
     # False = j-averaged scalar-relativistic (QE average_pp).  Read from
@@ -188,6 +215,7 @@ class VNLKData:
     # field documents the layout rather than being a required argument to
     # anything: a kdata from that route is already inert on the pad.
     g_mask: np.ndarray | None = None   # (nG,) float64 or None
+    E_compact: CompactVNLCoupling | None = None
 
 
 @dataclass(frozen=True)
@@ -650,6 +678,7 @@ def build_vnl_setup(
         Gpp_table=Gpp_table,
         uniform_gauge_fingerprint=uniform_gauge_fingerprint,
     )
+    setup.E_compact = compact_vnl_coupling(setup)
 
     # ── say HOW the mode was decided (one line, report-block ready) ──
     if not any(pseudo_has_j_channels(pseudos[el]) for el in live):
@@ -817,6 +846,7 @@ def build_vnl_kdata(
         total_R=kdata.total_R,
         dZ=None if kdata.dZ is None else kdata.dZ * mask_j[None, None, :],
         g_mask=g_mask,
+        E_compact=kdata.E_compact,
     )
 
 
@@ -995,7 +1025,8 @@ def _build_vnl_kdata_core(
             l_max=int(setup.l_max),
         )
         return VNLKData(Z=Z, E_super=setup.E_super, nG=nG,
-                        total_R=setup.total_R, dZ=None)
+                        total_R=setup.total_R, dZ=None,
+                        E_compact=setup.E_compact)
 
     # ── compute_dZ=True path: jitted at module scope (_assemble_Z_dZ_jit),
     #    same math, static per-channel metadata.  Historically this branch
@@ -1039,7 +1070,8 @@ def _build_vnl_kdata_core(
         return VNLKData(Z=Z, E_super=setup.E_super, nG=nG,
                         total_R=setup.total_R,
                         dZ=jnp.zeros((3, int(setup.total_R), nG),
-                                     dtype=Z.dtype))
+                                     dtype=Z.dtype),
+                        E_compact=setup.E_compact)
 
     chan_meta = tuple(
         (int(ch.l), int(ch.nbeta), int(ch.natoms),
@@ -1062,6 +1094,7 @@ def _build_vnl_kdata_core(
     return VNLKData(
         Z=Z, E_super=setup.E_super, nG=nG,
         total_R=setup.total_R, dZ=dZ_j,
+        E_compact=setup.E_compact,
     )
 
 
@@ -1186,13 +1219,13 @@ def _contract_projector_coefficients(
 
 
 def _coupled_projector_coefficients(block):
-    """Apply the canonical PP/SOC E block once to c/dc/d2c."""
+    """Apply the canonical PP/SOC E block once to c/dc/d2c (dense or compact)."""
     E = block.E
-    Ec = jnp.einsum("stRQ,Qtn->Rsn", E, block.c, optimize=True)
-    Edc = (None if block.dc_cart is None else jnp.einsum(
-        "stRQ,aQtn->aRsn", E, block.dc_cart, optimize=True))
-    Ed2c = (None if block.d2c_cart is None else jnp.einsum(
-        "stRQ,abQtn->abRsn", E, block.d2c_cart, optimize=True))
+    Ec = apply_projector_coupling(block.c, E)
+    Edc = (None if block.dc_cart is None
+           else apply_projector_coupling(block.dc_cart, E))
+    Ed2c = (None if block.d2c_cart is None
+            else apply_projector_coupling(block.d2c_cart, E))
     return Ec, Edc, Ed2c
 
 
@@ -1615,11 +1648,12 @@ def vnl_velocity_block_from_coefficients(c_m, dc_m, c_n, dc_n, E_super):
 
     ``∂V_NL/∂K = (∂Z) E Z† + Z E (∂Z)†`` contracted on both sides, i.e. the
     bra contraction of :func:`apply_vnl_velocity_to_ket` without
-    materialising its ``(3, nb, ns, nG)`` ket.
+    materialising its ``(3, nb, ns, nG)`` ket.  Accepts either sparse
+    :class:`CompactVNLCoupling` or dense ``E_super`` and batches all 3
+    Cartesian components of ``dc_n`` in one coupling call.
     """
     D = apply_projector_coupling(c_n, E_super)
-    dD = jnp.stack([apply_projector_coupling(dc_n[j], E_super)
-                    for j in range(int(dc_n.shape[0]))])
+    dD = apply_projector_coupling(dc_n, E_super)
     return (jnp.einsum('jRsm,Rsn->jmn', jnp.conj(dc_m), D, optimize=True)
             + jnp.einsum('Rsm,jRsn->jmn', jnp.conj(c_m), dD, optimize=True))
 

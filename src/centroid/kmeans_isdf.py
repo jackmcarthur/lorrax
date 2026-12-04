@@ -200,6 +200,28 @@ def _row_min_argmin(values):
         pick, (1,))
 
 
+def _pbc_d2_static_offsets(
+    positions_frac: jnp.ndarray,
+    centroid_frac: jnp.ndarray,
+    metric_tensor: jnp.ndarray,
+    offsets: tuple[tuple[int, int, int], ...],
+) -> jnp.ndarray:
+    """(P,) min-image squared PBC distances with statically unrolled offsets."""
+    dx0 = positions_frac[:, 0] - centroid_frac[0]
+    dx0 = dx0 - jnp.round(dx0)
+    dy0 = positions_frac[:, 1] - centroid_frac[1]
+    dy0 = dy0 - jnp.round(dy0)
+    dz0 = positions_frac[:, 2] - centroid_frac[2]
+    dz0 = dz0 - jnp.round(dz0)
+    g00, g01, g02 = metric_tensor[0, 0], metric_tensor[0, 1], metric_tensor[0, 2]
+    g11, g12, g22 = metric_tensor[1, 1], metric_tensor[1, 2], metric_tensor[2, 2]
+    best = jnp.full_like(dx0, jnp.inf)
+    for nx, ny, nz in offsets:
+        best = jnp.minimum(best, _quadform_G(
+            dx0 + nx, dy0 + ny, dz0 + nz, g00, g01, g02, g11, g12, g22))
+    return best
+
+
 @jax.jit
 def pbc_distance_sq_single(
     positions_frac: jnp.ndarray,
@@ -393,42 +415,43 @@ def _min_image_delta(delta, metric_tensor, offsets):
     return best_delta
 
 
-def _local_update_accumulators(positions_frac, centroids_frac, rho_flat,
-                               labels, n_c, metric_tensor, offsets):
-    """Per-centroid weighted-sum accumulators; O(P+C) memory."""
+def _local_update_packed(positions_frac, centroids_frac, rho_flat,
+                         labels, n_c, metric_tensor, offsets):
+    """Fused per-centroid ``(n_c, 4) = [sum_wd, sum_w]`` in ONE ``segment_sum``."""
     delta = _min_image_delta(
         positions_frac - centroids_frac[labels], metric_tensor, offsets
     )
-    return (
-        jax.ops.segment_sum(rho_flat[:, None] * delta, labels, num_segments=n_c),
-        jax.ops.segment_sum(rho_flat, labels, num_segments=n_c),
+    packed = jnp.concatenate(
+        [rho_flat[:, None] * delta, rho_flat[:, None]], axis=1
     )
+    return jax.ops.segment_sum(packed, labels, num_segments=n_c)
 
 
-def _orbit_local_update_accumulators(positions, reps, rho, labels, tie_mask,
-                                     n_rep, metric, offsets, R, Rinv, tau):
-    """Orbit-aware accumulator. For each point assigned to rep μ:
+def _local_update_accumulators(positions_frac, centroids_frac, rho_flat,
+                               labels, n_c, metric_tensor, offsets):
+    """Per-centroid weighted-sum accumulators; O(P+C) memory, 1 segment_sum."""
+    packed = _local_update_packed(
+        positions_frac, centroids_frac, rho_flat, labels, n_c,
+        metric_tensor, offsets)
+    return packed[:, :3], packed[:, 3]
 
-        - n_tied(p) = #(sym ops achieving the orbit minimum)         (pass-2 of assign)
-        - tie_share(p, s) = 1/n_tied(p) on tied ops, 0 elsewhere
-        - For each tied op s, fold the displacement back into the rep frame:
-              δ_image(p, s) = min-image(x_p − image(r_μ, s))
-              δ_rep(p, s)   = δ_image(p, s) @ R[s].T
-        - Contribute (ρ_p · tie_share(p, s), ρ_p · tie_share(p, s) · δ_rep(p, s))
-          to (sum_w[μ], sum_wd[μ]).
 
-    Total per-point mass = ρ_p (independent of orbit / tie multiplicity);
-    contribution to centroid update is ρ_p × ⟨δ_rep⟩_{tied s}, which projects
-    onto the stabiliser-invariant subspace at special positions. Memory:
-    O(P + n_rep), no (P, n_rep, n_sym) buffer.
+def _orbit_local_update_packed(positions, reps, rho, labels, tie_mask,
+                               n_rep, metric, offsets, R, Rinv, tau):
+    """Orbit-aware accumulator fused from ``2*n_sym`` atomic ``segment_sum``s to **1**.
+
+    Accumulates each point's tie-averaged folded displacement ``point_wd (P, 3)``
+    locally across the ``n_sym`` symmetry operations (zero atomics inside the
+    loop), uses the exact identity ``sum_s w_s(p) = where(n_tied > 0, rho, 0)``,
+    and packs ``[point_wd, point_w[:, None]] (P, 4)`` into a SINGLE
+    ``jax.ops.segment_sum(..., num_segments=n_rep)`` returning ``(n_rep, 4)``.
     """
     n_sym = R.shape[0]
     n_tied = tie_mask.sum(axis=1).astype(rho.dtype)             # (P,)
     inv_n_tied = jnp.where(n_tied > 0, 1.0 / n_tied, 0.0)        # (P,)
     rep_per_point = reps[labels]                                # (P, 3)
 
-    def sym_body(s, carry):
-        sum_wd, sum_w = carry
+    def sym_body(s, point_wd):
         image_p = _sym.r_action_forward_one(                    # (P, 3)
             rep_per_point, Rinv[s], tau[s], wrap=False)     # min-image metric
         delta_image = _min_image_delta(
@@ -436,19 +459,24 @@ def _orbit_local_update_accumulators(positions, reps, rho, labels, tie_mask,
         )                                                        # (P, 3)
         delta_rep = delta_image @ R[s].T                         # (P, 3) fold-back
         w_s = rho * inv_n_tied * tie_mask[:, s].astype(rho.dtype)  # (P,)
-        sum_wd = sum_wd + jax.ops.segment_sum(
-            w_s[:, None] * delta_rep, labels, num_segments=n_rep
-        )
-        sum_w = sum_w + jax.ops.segment_sum(
-            w_s, labels, num_segments=n_rep
-        )
-        return sum_wd, sum_w
+        return point_wd + w_s[:, None] * delta_rep
 
-    return lax.fori_loop(
+    point_wd = lax.fori_loop(
         0, n_sym, sym_body,
-        (jnp.zeros((n_rep, 3), dtype=rho.dtype),
-         jnp.zeros((n_rep,), dtype=rho.dtype)),
+        jnp.zeros((positions.shape[0], 3), dtype=rho.dtype),
     )
+    point_w = jnp.where(n_tied > 0, rho, jnp.zeros((), dtype=rho.dtype))
+    packed = jnp.concatenate([point_wd, point_w[:, None]], axis=1)
+    return jax.ops.segment_sum(packed, labels, num_segments=n_rep)
+
+
+def _orbit_local_update_accumulators(positions, reps, rho, labels, tie_mask,
+                                     n_rep, metric, offsets, R, Rinv, tau):
+    """Orbit-aware ``(sum_wd, sum_w)`` accumulators via ONE fused ``segment_sum``."""
+    packed = _orbit_local_update_packed(
+        positions, reps, rho, labels, tie_mask,
+        n_rep, metric, offsets, R, Rinv, tau)
+    return packed[:, :3], packed[:, 3]
 
 
 def _finalize_update(centroids_frac, sum_weighted_delta, sum_weights,
@@ -497,42 +525,38 @@ def _orbit_finalize_update(reps, sum_wd, sum_w, metric, offsets, Rinv, tau):
 
 def _lloyd_step(positions, centroids, rho, metric, offsets,
                 n_c, c_block, grid_axis):
-    """Assign → accumulate → move, with the grid distributed.
-
-    Nearest-centroid assignment is embarrassingly parallel over grid
-    points; the weighted-mean update needs each centroid's total over ALL
-    points, which is the two sums over the grid below."""
+    """Assign → accumulate → move, with ONE packed ``(n_c, 4)`` grid psum."""
     labels = assign_labels_chunked(
         positions, centroids, metric, n_c, c_block=c_block, offsets=offsets,
     )
-    local_wd, local_w = _local_update_accumulators(
+    local_packed = _local_update_packed(
         positions, centroids, rho, labels, n_c, metric, offsets,
     )
+    global_packed = dist.sum_over_grid(local_packed, grid_axis)
     return _finalize_update(
         centroids,
-        dist.sum_over_grid(local_wd, grid_axis),
-        dist.sum_over_grid(local_w, grid_axis),
+        global_packed[:, :3],
+        global_packed[:, 3],
         metric, offsets,
     )
 
 
 def _orbit_lloyd_step(positions, reps, rho, metric, offsets,
                       R, Rinv, tau, n_rep, c_block, grid_axis):
-    """Sym-aware Lloyd step. Same two sums over the grid — the orbit
-    fold-back is local to each rank's points, before the per-rep
-    accumulators are reduced."""
+    """Sym-aware Lloyd step: 1 fused ``segment_sum`` + 1 packed ``(n_rep, 4)`` psum."""
     labels, _, tie_mask = assign_labels_orbit_chunked(
         positions, reps, metric, n_rep, c_block=c_block,
         offsets=offsets, Rinv=Rinv, tau=tau,
     )
-    local_wd, local_w = _orbit_local_update_accumulators(
+    local_packed = _orbit_local_update_packed(
         positions, reps, rho, labels, tie_mask,
         n_rep, metric, offsets, R, Rinv, tau,
     )
+    global_packed = dist.sum_over_grid(local_packed, grid_axis)
     return _orbit_finalize_update(
         reps,
-        dist.sum_over_grid(local_wd, grid_axis),
-        dist.sum_over_grid(local_w, grid_axis),
+        global_packed[:, :3],
+        global_packed[:, 3],
         metric, offsets, Rinv, tau,
     )
 
@@ -620,15 +644,18 @@ def _gumbel_scores(log_weights: jnp.ndarray, key) -> jnp.ndarray:
 def _orbit_distance_sq(positions, rep, metric, offsets, Rinv, tau):
     """(P,) min-image squared distance from positions to the ORBIT of rep.
 
-    For non-orbit-aware callers, pass Rinv = identity[None] and tau = 0 —
-    the n_sym=1 fori_loop is a no-op and this reduces to
-    ``pbc_distance_sq_single``.
+    Uses statically unrolled ``offsets`` (no nested ``fori_loop`` or inner
+    ``@jax.jit`` call boundary) when ``offsets`` is a static tuple.
     """
+    use_static = isinstance(offsets, tuple)
+
     def body(s, best):
         image = _sym.r_action_forward_one(rep, Rinv[s], tau[s], wrap=True)
-        return jnp.minimum(
-            best, pbc_distance_sq_single(positions, image, metric, offsets)
-        )
+        d2 = (_pbc_d2_static_offsets(positions, image, metric, offsets)
+              if use_static
+              else pbc_distance_sq_single(positions, image, metric, offsets))
+        return jnp.minimum(best, d2)
+
     return lax.fori_loop(
         0, Rinv.shape[0], body, jnp.full((positions.shape[0],), jnp.inf)
     )
@@ -643,35 +670,21 @@ def _canonicalize_rep(rep, Rinv, tau):
     return canonicalize_orbit(rep[None, :], Rinv, tau)[0]
 
 
-@partial(jax.jit, static_argnames=['n_c', 'n_logical', 'mesh', 'mesh_axis'])
-def kmeans_pp_init(
+@partial(jax.jit, static_argnames=['n_c', 'offsets', 'n_logical', 'mesh', 'mesh_axis'])
+def _kmeans_pp_init_static(
     positions_frac: jnp.ndarray,
     rho_flat: jnp.ndarray,
     metric_tensor: jnp.ndarray,
     n_c: int,
     key,
-    offsets: jnp.ndarray | None = None,
+    offsets: tuple[tuple[int, int, int], ...],
     Rinv: jnp.ndarray | None = None,
     tau: jnp.ndarray | None = None,
     n_logical: int | None = None,
     mesh=None,
     mesh_axis: str | tuple[str, ...] = ('x', 'y'),
 ) -> jnp.ndarray:
-    """Density-weighted k-means++ init.
-
-    First centroid drawn from Categorical(ρ); each subsequent from
-    Categorical(D²·ρ) where D² is the **orbit** distance when ``Rinv`` /
-    ``tau`` are given (default: identity-only ⇒ ordinary kmeans++).
-    Centroids are canonicalised to a deterministic orbit member when
-    sym data is provided.
-
-    ``mesh`` keeps grid-length weights, random scores and distances on
-    grid shards. Each draw gathers only the local score winner and its
-    point; global score ties select the lowest logical grid index.
-    ``n_logical`` excludes mesh-padding points from every draw.
-    """
-    if offsets is None:
-        offsets = jnp.zeros((1, 3), dtype=jnp.int32)
+    """Single compiled k-means++ device loop with statically unrolled offsets."""
     orbit_aware = Rinv is not None
     if not orbit_aware:
         Rinv = jnp.eye(3, dtype=jnp.int32)[None]
@@ -685,6 +698,7 @@ def kmeans_pp_init(
                             log_rho, -jnp.inf)
 
     key, sub = jax.random.split(key)
+
     def point(log_weights, draw_key):
         scores = _gumbel_scores(log_weights, draw_key)
         return (positions_frac[jnp.argmax(scores)] if mesh is None else
@@ -713,6 +727,35 @@ def kmeans_pp_init(
 
     centroids, _, _ = lax.fori_loop(1, n_c, body, (centroids, min_d2, key))
     return centroids
+
+
+def kmeans_pp_init(
+    positions_frac: jnp.ndarray,
+    rho_flat: jnp.ndarray,
+    metric_tensor: jnp.ndarray,
+    n_c: int,
+    key,
+    offsets=None,
+    Rinv: jnp.ndarray | None = None,
+    tau: jnp.ndarray | None = None,
+    n_logical: int | None = None,
+    mesh=None,
+    mesh_axis: str | tuple[str, ...] = ('x', 'y'),
+) -> jnp.ndarray:
+    """Density-weighted k-means++ init with statically unrolled PBC offsets.
+
+    Accepts ``offsets`` as a static tuple (preferred — zero host sync) or array
+    (converted once outside the compiled ``n_c`` loop).  Zero per-point Python
+    syncs inside the draw loop.
+    """
+    offsets_t = (((0, 0, 0),) if offsets is None
+                 else (offsets if isinstance(offsets, tuple)
+                       else static_offsets(offsets)))
+    return _kmeans_pp_init_static(
+        positions_frac, rho_flat, metric_tensor, int(n_c), key,
+        offsets_t, Rinv=Rinv, tau=tau, n_logical=n_logical,
+        mesh=mesh, mesh_axis=mesh_axis,
+    )
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -782,10 +825,11 @@ def weighted_kmeans_jax(
     if orbit_aware and (Rinv is None or tau is None):
         raise ValueError("orbit mode requires all of (R, Rinv, tau)")
 
-    avec = jnp.asarray(avec, dtype=jnp.float64)
-    metric_tensor = avec @ avec.T
-    offsets = jnp.asarray(build_min_image_offsets(metric_tensor))
-    log.debug(f"PBC min-image offsets: {offsets.shape[0]} (1 ⇒ orthorhombic); "
+    avec_np = np.asarray(avec, dtype=np.float64)
+    metric_np = avec_np @ avec_np.T
+    offsets = static_offsets(build_min_image_offsets(metric_np))
+    metric_tensor = jnp.asarray(metric_np, dtype=jnp.float64)
+    log.debug(f"PBC min-image offsets: {len(offsets)} (1 ⇒ orthorhombic); "
               f"orbit mode: {'on (n_sym=' + str(int(R.shape[0])) + ')' if orbit_aware else 'off'}")
 
     Nx, Ny, Nz = rho.shape
@@ -842,7 +886,6 @@ def weighted_kmeans_jax(
     if reduced is not None:
         lloyd_positions.delete()
         lloyd_rho.delete()
-    offsets = static_offsets(offsets)
     steps = int(steps)
     log.info(f"Lloyd: {steps} steps, max movement = "
              f"{float(jnp.sqrt(max_mv_sq)):.6f}")
