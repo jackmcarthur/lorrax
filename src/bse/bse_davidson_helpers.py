@@ -677,11 +677,13 @@ def payload_w_r(data, mesh_xy, sh, *, include_W=True):
         return data["W_q"] if data.get("W_q") is not None else data.get("W_R")
     if data.get("W_R") is None:
         from common.fft_helpers import get_donated_kfft_kminor
+        from bse.bse_stack_matvec import maybe_real_w_r
         ifft = get_donated_kfft_kminor(
             mesh_xy, tuple(int(n) for n in data["W_q"].shape[-3:]), sh.W.spec,
             kind="ifftn", norm="ortho")
-        data["W_R"] = ifft(data["W_q"])
+        w_r = ifft(data["W_q"])
         data["W_q"] = None      # release the caller-side reference
+        data["W_R"] = maybe_real_w_r(w_r, mesh_xy)
     return data["W_R"]
 
 

@@ -472,7 +472,7 @@ struct __align__(16) lrx_c2 { double x, y; };
 struct DecodeGeo {
     long long na, nxb, nb, nyb, mx, my, nc;
     long long pairs, items, per, combos;
-    long long bt, ngrp, n_chunks, chunk_pairs;
+    long long bt, t_groups, work, ngrp, n_chunks, chunk_pairs;
     long long l_stride, r_stride, a_stride;
     double scale;
 };
@@ -685,12 +685,15 @@ extern "C" __global__ void __launch_bounds__(LRX_THREADS, 1) lrx_kconv_outer_dec
     const double2* P2 = reinterpret_cast<const double2*>(Pcr) + lane;
     const int nb = (int)g.nb, na = (int)g.na, items = (int)g.items;
     const int ngrp = (int)g.ngrp, n_chunks = (int)g.n_chunks, c_pairs = (int)g.chunk_pairs, bt = (int)g.bt;
+    const int t_groups = (int)g.t_groups, n_combos = (int)g.combos, n_work = (int)g.work;
     double acc[KW][MB][4];
 #pragma unroll
     for (int kk = 0; kk < KW; ++kk)
 #pragma unroll
         for (int mb = 0; mb < MB; ++mb) acc[kk][mb][0] = acc[kk][mb][1] = acc[kk][mb][2] = acc[kk][mb][3] = 0.0;
-    for (int c = blockIdx.x; c < (int)g.combos; c += gridDim.x) {
+    for (int blk = blockIdx.x; blk < n_work; blk += gridDim.x) {
+        const int tg = blk / n_combos, c = blk - tg * n_combos;
+        const int t_beg = (tg * bt) / t_groups, t_end = ((tg + 1) * bt) / t_groups;
         const int ph = c / items, it = c % items;
         const int b = it % nb, yb = it / nb;
         const int p0_ph = ph * (int)g.per, p1_ph = min((int)g.pairs, p0_ph + (int)g.per);
@@ -702,7 +705,7 @@ extern "C" __global__ void __launch_bounds__(LRX_THREADS, 1) lrx_kconv_outer_dec
             const bool first_ch = (ch == 0);
             const bool last_ch = (p1 >= p1_ph);
             const int nstep = (p1 - p0 + 1) / 2;
-            for (int t = 0; t < bt; ++t) {
+            for (int t = t_beg; t < t_end; ++t) {
                 const double2* L2t = L2 + (long long)t * g.l_stride;
                 const double2* R2t = R2 + (long long)t * g.r_stride;
                 const double2* rb = R2t + (unsigned)(b * (int)g.nyb + yb) * (unsigned)(NK * H * 32);
@@ -861,7 +864,7 @@ extern "C" __global__ void __launch_bounds__(LRX_THREADS, 1) lrx_kconv_outer_dec
 struct DecodeGeo {                          // the embedded source declares the same struct
     long long na, nxb, nb, nyb, mx, my, nc;
     long long pairs, items, per, combos;
-    long long bt, ngrp, n_chunks, chunk_pairs;
+    long long bt, t_groups, work, ngrp, n_chunks, chunk_pairs;
     long long l_stride, r_stride, a_stride;
     double scale;
 };
@@ -1071,18 +1074,34 @@ static ffi::Error KleadOuterDecode(cudaStream_t stream, ffi::ScratchAllocator sc
             }
         }
     }
+    const long long combos = items * ngrp;
+    // Split bt trials across t_groups blocks when combos alone suffers SM wave-quantization tail
+    // (e.g. 138 items on 108 SMs leaves 78 SMs idle in wave 2). Minimizes waves * (tb + 0.35)
+    // to balance full SM occupancy against in-L2 W_R reuse across trials, with zero extra scratch.
+    long long t_groups = 1;
+    if (bt > 1 && k->sms > 1) {
+        double best_cost = 1e30;
+        for (long long tg = 1; tg <= bt; ++tg) {
+            const long long tb_max = (bt + tg - 1) / tg;
+            const long long w_cnt = combos * tg;
+            const long long waves = (w_cnt + k->sms - 1) / k->sms;
+            const double cost = static_cast<double>(waves) * (static_cast<double>(tb_max) + 0.35);
+            if (cost < best_cost) { best_cost = cost; t_groups = tg; }
+        }
+    }
     DecodeGeo g{};
     g.na = na; g.nxb = nxb; g.nb = nb; g.nyb = nyb; g.mx = mx; g.my = my; g.nc = nc;
     g.pairs = pairs; g.items = items;
     g.per = (pairs + ngrp - 1) / ngrp;
-    g.combos = items * ngrp;
-    g.bt = bt; g.ngrp = ngrp; g.n_chunks = n_chunks; g.chunk_pairs = chunk_pairs;
+    g.combos = combos;
+    g.bt = bt; g.t_groups = t_groups; g.work = combos * t_groups;
+    g.ngrp = ngrp; g.n_chunks = n_chunks; g.chunk_pairs = chunk_pairs;
     g.l_stride = bl > 1 ? na * nxb * nk * H * 32 : 0;
     g.r_stride = br > 1 ? nb * nyb * nk * H * 32 : 0;
     g.a_stride = nk * nc * nb * my;
     g.scale = scale;
-    if (g.combos >= (int64_t(1) << 31) || bt * items >= (int64_t(1) << 31))
-        return bad("too many (phase, item) combos for 32-bit indices");
+    if (g.work >= (int64_t(1) << 31) || bt * items >= (int64_t(1) << 31))
+        return bad("too many (trial_group, phase, item) blocks for 32-bit indices");
     void* sp = nullptr;
     void* np = nullptr;
     if (ngrp > 1) {
@@ -1101,7 +1120,7 @@ static ffi::Error KleadOuterDecode(cudaStream_t stream, ffi::ScratchAllocator sc
     const void* cp = Pcr.untyped_data();
     void* ap = A->untyped_data();
     void* args[] = {(void*)&lp, (void*)&rp, (void*)&vp, (void*)&cp, (void*)&ap, (void*)&sp, (void*)&np, (void*)&g};
-    const long long grid = std::min<long long>(k->sms, g.combos);
+    const long long grid = std::min<long long>(k->sms, g.work);
     CUresult cr = driver_api().LaunchKernel(k->fn, static_cast<unsigned>(grid), 1, 1, kThreads, 1, 1,
                                             static_cast<unsigned>(k->smem), reinterpret_cast<CUstream>(stream),
                                             args, nullptr);
