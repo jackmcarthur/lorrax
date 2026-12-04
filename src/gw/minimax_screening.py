@@ -472,24 +472,28 @@ def fit_gn_ppm_from_wc_pair(
     # process.  The chunking is movement-only (see the sizer), so the fitted
     # values are bit-identical at any q_block; one block when it all fits.
     # The (mu, nu) adjoints move tiles X<->Y by one permute (transpose_xy).
-    xy_mesh = xy_tile_mesh(Wc_probe_qmunu)
-    kernel = _gn_ppm_fit_kernel_ordered if ordered else _gn_ppm_fit_kernel
-    _kargs = (_z, _fb, n_log, _mask) + ((xy_mesh,) if ordered else ())
-    _fit_bytes = _gn_ppm_fit_bytes_per_q(kernel, Wc0_qmunu, Wc_probe_qmunu, *_kargs)
-    _free = _gn_ppm_fit_free_bytes(_nq, *_fit_bytes)
-    _qb = _gn_ppm_fit_q_block(_nq, *_fit_bytes, _free)
-    # Price and execute this exact output-carry program, beside the resident
-    # supports. The point-kernel estimate above only proposes its fixed block.
     from common.gpu_utils import device_budget_bytes
     from lxkit import memory
-    from runtime.aot_memory import agreed_chunk, compiled_new_bytes
+    from runtime.aot_memory import agreed_chunks, cached_compile, compiled_new_bytes
+    xy_mesh = xy_tile_mesh(Wc_probe_qmunu)
+    if _nq == 1:
+        _qb = 1
+    else:
+        kernel = _gn_ppm_fit_kernel_ordered if ordered else _gn_ppm_fit_kernel
+        _kargs = (_z, _fb, n_log, _mask) + ((xy_mesh,) if ordered else ())
+        _fit_bytes = _gn_ppm_fit_bytes_per_q(kernel, Wc0_qmunu, Wc_probe_qmunu, *_kargs)
+        _free = _gn_ppm_fit_free_bytes(_nq, *_fit_bytes)
+        _qb = _gn_ppm_fit_q_block(_nq, *_fit_bytes, _free)
+    # Price and execute this exact output-carry program, beside the resident
+    # supports. The point-kernel estimate above only proposes its fixed block.
     args = (Wc0_qmunu, Wc_probe_qmunu, _z, _fb, _mask,
             jnp.asarray(_star, dtype=jnp.int64))
-    program = _gn_ppm_fit_blocks.lower(
-        *args, q_block=_qb, n_log=n_log, ordered=ordered, xy_mesh=xy_mesh).compile()
+    program = cached_compile(
+        _gn_ppm_fit_blocks, *args, q_block=_qb, n_log=n_log,
+        ordered=ordered, xy_mesh=xy_mesh)
     device_budget_bytes()
-    need = -agreed_chunk(-compiled_new_bytes(program))
-    room = agreed_chunk(int(memory.room()))
+    neg_need, room = agreed_chunks(-compiled_new_bytes(program), int(memory.room()))
+    need = -neg_need
     ranks = int(jax.device_count())
     memory.admit("GN-PPM fit q windows", memory.priced(
         0, f"GN-PPM compiled output carry, q block {_qb}/{_nq}",
@@ -630,7 +634,8 @@ def _gn_ppm_fit_bytes_per_q(kernel, Wc0, Wprobe, *args) -> tuple[int, int]:
     key = (kernel.__name__, tuple(Wc0.shape[1:]), str(getattr(Wc0, "sharding", None)),
            str(getattr(Wprobe, "sharding", None)), args[2], args[3] is None, args[4:])
     if key not in _GN_PPM_FIT_BYTES_PER_Q:
-        ma = kernel.lower(one_q(Wc0), one_q(Wprobe), *args).compile().memory_analysis()
+        from runtime.aot_memory import cached_compile
+        ma = cached_compile(kernel, one_q(Wc0), one_q(Wprobe), *args).memory_analysis()
         sh = getattr(Wc0, "sharding", None)
         local = int(np.prod((sh.shard_shape(tuple(Wc0.shape)) if sh is not None
                              else tuple(Wc0.shape))[1:]))

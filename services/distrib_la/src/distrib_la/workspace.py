@@ -14,16 +14,13 @@ def provider_contexts(plan):
 
     Pure-JAX, one-device and panel routes reuse the ordinary leg context.
     This is current run metadata, never part of a cached executable price.
-    cuSOLVERMp keeps one context per grid layout for the life of the process
-    (``_cusolvermp.get_or_init_context``): the column-major grid of eigh and the
-    row-major one of LU and potrf.  A process that has run both holds both, so both
-    are priced (``lxkit.memory.contexts(layouts=2)``: the second 1.65 GB/rank outside
-    the pool, 2x2, distrib_la shape audit 2026-11-11).
+    cuSOLVERMp unifies eigh, LU, Cholesky and subspace ops onto a single
+    row-major grid context for the life of the process
+    (``_cusolvermp.get_or_init_context(mesh, col_major=False)``), so only one
+    context layout is priced (``lxkit.memory.contexts(layouts=1)``).
     """
     from lxkit import memory
-    if plan.backend == "cusolvermp":
-        return memory.contexts(layouts=2)
-    return memory.contexts() if plan.backend in ("scalapack", "elpa") else memory.Term()
+    return memory.contexts() if plan.backend in ("cusolvermp", "scalapack", "elpa") else memory.Term()
 
 
 def _shapes(shapes):
@@ -63,19 +60,32 @@ def _vendor_query(ctx, op, sizes, dtype):
     return int(device.value), int(host.value)
 
 
-@lru_cache(maxsize=128)
-def _local_gemm_temp(shapes, dtype, device):
-    """Compile the local batched matmul shape, without executing/allocating it."""
+@lru_cache(maxsize=16)
+def _local_gemm_jit(device):
+    """Single cached local-device matmul jit per device (reused across shapes)."""
     import jax
     import jax.numpy as jnp
     from jax.sharding import SingleDeviceSharding
     sh = SingleDeviceSharding(device)
-    fn = jax.jit(jnp.matmul, in_shardings=(sh, sh), out_shardings=sh)
+    return jax.jit(jnp.matmul, in_shardings=(sh, sh), out_shardings=sh), sh
+
+
+@lru_cache(maxsize=128)
+def _local_gemm_compiled(shapes, dtype, device):
+    """Compile and retain the local batched matmul executable plus its temp bytes."""
+    import jax
+    fn, sh = _local_gemm_jit(device)
     args = tuple(jax.ShapeDtypeStruct(s, np.dtype(dtype), sharding=sh) for s in shapes)
-    memory = fn.lower(*args).compile().memory_analysis()
+    executable = fn.lower(*args).compile()
+    memory = executable.memory_analysis()
     if memory is None:
         raise RuntimeError('local GEMM compiler did not return workspace accounting')
-    return int(memory.temp_size_in_bytes)
+    return executable, int(memory.temp_size_in_bytes)
+
+
+def _local_gemm_temp(shapes, dtype, device):
+    """Local batched matmul workspace bytes from the cached compiled executable."""
+    return _local_gemm_compiled(shapes, dtype, device)[1]
 
 
 def _off_cuda(plan, op, shapes, dtype):

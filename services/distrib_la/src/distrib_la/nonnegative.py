@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+import weakref
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -14,14 +15,46 @@ from distrib_la.resolve import resolve_backend, mesh_platform
 from distrib_la.workspace import local_lu_workspace, lu_workspace_query, provider_contexts
 
 
-def _lower(fn, operands, mesh, label, *, linear=None, agree=False):
-    """Compile and price the complete program plus its native workspace."""
+_LOWER_CACHE: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+
+
+def _operand_sig(operands):
+    sig = []
+    for o in operands:
+        sh = getattr(o, "sharding", None)
+        sh = getattr(sh, "sharding", sh)
+        sig.append((tuple(int(d) for d in o.shape), str(o.dtype), sh))
+    return tuple(sig)
+
+
+def _cached_executable(fn, operands, label):
+    """Compile ``fn`` once per ``(fn, operand signature)`` and retain ``(executable, new_bytes)``."""
+    sig = _operand_sig(operands)
+    try:
+        bucket = _LOWER_CACHE.get(fn)
+        if bucket is not None and sig in bucket:
+            return bucket[sig]
+    except TypeError:
+        bucket = None
     executable = fn.lower(*operands).compile()
     analysis = executable.memory_analysis()
     if analysis is None:
         raise RuntimeError(f"{label}: compiler returned no memory price")
     new = (int(analysis.output_size_in_bytes) + int(analysis.temp_size_in_bytes)
            - int(analysis.alias_size_in_bytes))
+    try:
+        bucket = _LOWER_CACHE.setdefault(fn, {})
+        if len(bucket) >= 16:
+            bucket.pop(next(iter(bucket)))
+        bucket[sig] = (executable, new)
+    except TypeError:
+        pass
+    return executable, new
+
+
+def _lower(fn, operands, mesh, label, *, linear=None, agree=False):
+    """Compile (cached) and price the complete program plus its native workspace."""
+    executable, new = _cached_executable(fn, operands, label)
     vendor, outside = 0, provider_contexts(linear) if linear is not None else memory.Term()
     if linear is not None and mesh_platform(mesh) == 'CUDA':
         n = int(operands[0].shape[0])
