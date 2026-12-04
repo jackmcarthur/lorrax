@@ -79,6 +79,7 @@ def make_projected_sampler(mesh_xy, *, band_block=32):
     import jax
     import jax.numpy as jnp
     from jax.sharding import PartitionSpec as P
+    from lxkit import ordered_psum
 
     block = int(band_block)
     if block < 1:
@@ -129,7 +130,7 @@ def make_projected_sampler(mesh_xy, *, band_block=32):
             return carry, None
 
         local = jax.lax.scan(k_step, zero, jnp.arange(T.shape[0]))[0]
-        return jax.lax.psum(local, axes) * (spin_weight / nk)
+        return ordered_psum(local, axes) * (spin_weight / nk)
 
     return jax.jit(jax.shard_map(body, mesh=mesh_xy,
         in_specs=(P(axes, None, None, None), P(), P(), P(), P(), P(), P()),

@@ -48,6 +48,7 @@ import jax.numpy as jnp
 from jax import lax
 from jax import shard_map as _shard_map_fn
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+from lxkit import ordered_psum
 
 from bse.bse_preconditioner import compute_pair_amplitude, exchange_spin_weight
 from bse.bse_ring_comm import make_bse_shardings
@@ -143,10 +144,10 @@ def _make_hartree_term(mesh_xy: Mesh):
     xspec = P(None, "x", "y", None)
 
     def _h(X, M, zeta_G, v_G, enc, dec):
-        S = lax.psum(exchange_encode(X, M) * enc, ("x", "y"))       # (b, μ)
+        S = ordered_psum(exchange_encode(X, M) * enc, ("x", "y"))   # (b, μ)
         dn = jnp.einsum("NG,bN->bG", zeta_G, S)                     # this rank's G slab
-        U = lax.psum(jnp.einsum("MG,bG->bM", jnp.conj(zeta_G),
-                                dn * v_G[None, :]), ("x", "y"))     # (b, μ)
+        U = ordered_psum(jnp.einsum("MG,bG->bM", jnp.conj(zeta_G),
+                                    dn * v_G[None, :]), ("x", "y"))  # (b, μ)
         return exchange_decode(M, U) * dec
 
     return _shard_map_fn(

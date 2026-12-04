@@ -1982,6 +1982,16 @@ def _get_unfold_isdf_one_leg_jit(
     return _do_unfold
 
 
+@lru_cache(maxsize=8)
+def _mix_lorentz_sector_fn(mesh_xy):
+    spec = NamedSharding(mesh_xy, P(None, None, None, 'x', 'y'))
+
+    def _mix(l, r, v):
+        return jnp.einsum('qia,qjb,abqmn->ijqmn', l, r, v)
+
+    return jax.jit(_mix, out_shardings=spec)
+
+
 def mix_lorentz_blocks(blocks, *, sym, sym_idx, mesh_xy, keys=None):
     """Mix each rectangular charge/current sector by Λ⊗Λ, with absent source blocks zero."""
     if isinstance(sym_idx, (jax.Array, jax.core.Tracer)):
@@ -2001,6 +2011,7 @@ def mix_lorentz_blocks(blocks, *, sym, sym_idx, mesh_xy, keys=None):
             for a, b in keys
             if any((a == 0) == (c == 0) and (b == 0) == (d == 0)
                    for c, d in blocks)}
+    mix_fn = _mix_lorentz_sector_fn(mesh_xy)
     out = {}
     for left in ((0,), (1, 2, 3)):
         for right in ((0,), (1, 2, 3)):
@@ -2015,9 +2026,7 @@ def mix_lorentz_blocks(blocks, *, sym, sym_idx, mesh_xy, keys=None):
                                 for b in right]) for a in left])
             L = jnp.asarray(action[:, left, :][:, :, left])
             R = jnp.asarray(action[:, right, :][:, :, right])
-            spec = NamedSharding(mesh_xy, P(None, None, None, 'x', 'y'))
-            mixed = jax.jit(lambda l, r, v: jnp.einsum(
-                'qia,qjb,abqmn->ijqmn', l, r, v), out_shardings=spec)(L, R, values)
+            mixed = mix_fn(L, R, values)
             out.update({(a, b): mixed[i, j] for i, a in enumerate(left)
                         for j, b in enumerate(right)})
     return out

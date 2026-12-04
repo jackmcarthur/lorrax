@@ -455,6 +455,7 @@ _LITTLE_GROUP_PROJECTORS = {}
 _LITTLE_GROUP_FAST_CACHE = {}
 _LITTLE_GROUP_FAST_CACHE_MAX = 64
 _LG_PAIR_CHUNK = 16
+_LG_GEN_LO_CAP = 4
 _LG_GEN_CHUNK = 8
 
 #: Streaming bytes one extra segment's dispatches cost (its sub-batch gather,
@@ -463,44 +464,75 @@ _LG_GEN_CHUNK = 8
 _SEGMENT_OVERHEAD_BYTES = 64 * 2**20
 
 
-def _pack_op_chunks(entries, chunk_cap: int):
-    """Pack variable-length per-parent op lists into uniform-width chunks."""
+def _build_pair_bucket(entries, cap: int):
+    """Pack a bucket of paired-TRIM parents into uniform round tables ``(n_r, n_p, w)``."""
     if not entries:
         return None
-    width = min(chunk_cap, max(int(e[1].size) for e in entries))
-    p_idx, ops, mask, extra_rows = [], [], [], []
-    for p, op_arr, scale, extra in entries:
-        for k0 in range(0, int(op_arr.size), width):
-            sub = op_arr[k0:k0 + width]
-            o = np.zeros(width, dtype=np.int32)
-            o[:sub.size] = sub
-            m = np.zeros(width, dtype=np.float64)
-            m[:sub.size] = scale
-            p_idx.append(p)
-            ops.append(o)
-            mask.append(m)
-            extra_rows.append(extra)
-    return (
-        np.asarray(p_idx, dtype=np.int32),
-        np.asarray(ops, dtype=np.int32),
-        np.asarray(mask, dtype=np.float64),
-        extra_rows,
-    )
+    n_p = len(entries)
+    max_k = max(int(e[1].size) for e in entries)
+    w = min(int(cap), max_k)
+    n_r = (max_k + w - 1) // w
+    p_ids = np.asarray([e[0] for e in entries], dtype=np.int32)
+    ops = np.zeros((n_r, n_p, w), dtype=np.int32)
+    msk = np.zeros((n_r, n_p, w), dtype=np.float64)
+    q2 = np.asarray([e[3] for e in entries], dtype=np.int32)
+    all_triv = all(e[4] for e in entries)
+    exact_full = all(int(e[1].size) == n_r * w for e in entries)
+    scales = np.asarray([e[2] for e in entries], dtype=np.float64)
+    for i, (_p, op_arr, scale, _q2, _triv) in enumerate(entries):
+        for r in range(n_r):
+            sub = op_arr[r * w:(r + 1) * w]
+            if sub.size:
+                ops[r, i, :sub.size] = sub
+                msk[r, i, :sub.size] = scale
+    return p_ids, ops, msk, q2, n_r, w, all_triv, exact_full, scales
 
 
-def _plan_local_little_group(stabilizers, qfrac, *, nsp, local_x, local_y, wraps):
-    """Chunked host tables for shard-local little-group projection.
+def _build_gen_bucket(entries, cap: int):
+    """Pack a bucket of general parents into uniform round tables ``(n_r, n_g, w)``."""
+    if not entries:
+        return None
+    n_g = len(entries)
+    max_k = max(max(int(e[1].size), int(e[2].size)) for e in entries)
+    w = min(int(cap), max(1, max_k))
+    n_r = max(1, (max_k + w - 1) // w)
+    p_ids = np.asarray([e[0] for e in entries], dtype=np.int32)
+    u_ops = np.zeros((n_r, n_g, w), dtype=np.int32)
+    u_msk = np.zeros((n_r, n_g, w), dtype=np.float64)
+    a_ops = np.zeros((n_r, n_g, w), dtype=np.int32)
+    a_msk = np.zeros((n_r, n_g, w), dtype=np.float64)
+    q = np.asarray([e[4] for e in entries], dtype=np.float64)
+    has_u = any(int(e[1].size) > 0 for e in entries)
+    has_a = any(int(e[2].size) > 0 for e in entries)
+    for i, (_p, uo, ao, scale, _q) in enumerate(entries):
+        for r in range(n_r):
+            su = uo[r * w:(r + 1) * w]
+            if su.size:
+                u_ops[r, i, :su.size] = su
+                u_msk[r, i, :su.size] = scale
+            sa = ao[r * w:(r + 1) * w]
+            if sa.size:
+                a_ops[r, i, :sa.size] = sa
+                a_msk[r, i, :sa.size] = scale
+    return p_ids, u_ops, u_msk, a_ops, a_msk, q, n_r, w, has_u, has_a
+
+
+def _plan_local_little_group(stabilizers, qfrac, *, nsp, local_x, local_y, wraps,
+                             fixed_mask=None):
+    """Bucketed round tables for shard-local little-group projection.
 
     Parents at self-negative q (``2*q in Z^3``) whose unitary and antiunitary
     stabilizers pair one-to-one with identical local maps and wrap parities
-    satisfy ``W_lg == Wt_lg`` with real ``+/-1`` phase signs, halving both the
-    stabilizer count and output work (4x fewer tile transforms).  Remaining
-    parents pack unitary and antiunitary chunks separately so both ``(W, Wt)``
-    share one gather index and one 1D phase pair per chunk, with L2-resident
-    per-parent source tiles and constant HLO size independent of panel width.
+    satisfy ``W_lg == Wt_lg`` with real ``+/-1`` phase signs (and constant
+    ``+1`` at Gamma / even ``2*q``), halving both the stabilizer count and
+    output work.  Both paired and general parents batch across parents in
+    compact op-count buckets and gather directly from flat ``plus``/``partner``
+    without per-chunk tile slice copies or ``dynamic_update_slice`` RMWs,
+    keeping ``W`` and ``Wt`` reductions separated to avoid register spills.
     """
-    paired_entries = []
-    gen_entries = []
+    b = len(stabilizers)
+    pair_info, gen_info = [], []
+    gen_fixed = np.zeros(b, dtype=bool)
     wraps_i64 = np.asarray(wraps, dtype=np.int64)
     for p, rows in enumerate(stabilizers):
         u_rows = rows[rows < nsp].astype(np.int32)
@@ -529,26 +561,32 @@ def _plan_local_little_group(stabilizers, qfrac, *, nsp, local_x, local_y, wraps
                     break
                 a_bag[k] = c - 1
         if paired:
-            paired_entries.append((p, u_rows, scale, np.rint(q2_f).astype(np.int32)))
+            q2_i = np.rint(q2_f).astype(np.int32)
+            triv = bool(np.all((q2_i & 1) == 0))
+            pair_info.append((p, u_rows, scale, q2_i, triv))
         else:
-            if u_rows.size > 0:
-                gen_entries.append((p, u_rows, scale, (qfrac[p], False)))
-            if a_rows.size > 0:
-                gen_entries.append((p, a_rows, scale, (qfrac[p], True)))
+            gen_info.append((p, u_rows, a_rows, scale, qfrac[p]))
+            if fixed_mask is not None:
+                gen_fixed[p] = bool(fixed_mask[p])
 
-    r_packed = _pack_op_chunks(paired_entries, _LG_PAIR_CHUNK)
-    c_packed = _pack_op_chunks(gen_entries, _LG_GEN_CHUNK)
-    return (
-        None if r_packed is None else (
-            r_packed[0], r_packed[1], r_packed[2],
-            np.asarray(r_packed[3], dtype=np.int32).reshape(-1, 3),
-        ),
-        None if c_packed is None else (
-            c_packed[0], c_packed[1], c_packed[2],
-            np.asarray([e[0] for e in c_packed[3]], dtype=np.float64).reshape(-1, 3),
-            np.asarray([e[1] for e in c_packed[3]], dtype=bool),
-        ),
-    )
+    p_hi = [e for e in pair_info if int(e[1].size) > _LG_PAIR_CHUNK]
+    p_lo = [e for e in pair_info if int(e[1].size) <= _LG_PAIR_CHUNK]
+    pair_bkts = tuple(
+        x for x in (_build_pair_bucket(p_hi, _LG_PAIR_CHUNK),
+                    _build_pair_bucket(p_lo, _LG_PAIR_CHUNK)) if x is not None)
+
+    g_hi = [e for e in gen_info if max(int(e[1].size), int(e[2].size)) > _LG_GEN_LO_CAP]
+    g_lo = [e for e in gen_info if max(int(e[1].size), int(e[2].size)) <= _LG_GEN_LO_CAP]
+    gen_bkts = tuple(
+        x for x in (_build_gen_bucket(g_hi, _LG_GEN_CHUNK),
+                    _build_gen_bucket(g_lo, _LG_GEN_LO_CAP)) if x is not None)
+
+    order = ([int(p) for bkt in pair_bkts for p in bkt[0]]
+             + [int(p) for bkt in gen_bkts for p in bkt[0]])
+    inv_order = np.empty(b, dtype=np.int32)
+    for pos, p in enumerate(order):
+        inv_order[p] = pos
+    return pair_bkts, gen_bkts, inv_order, gen_fixed
 
 
 def _little_group_segments(counts, *, tile_bytes):
@@ -611,7 +649,7 @@ def _frozen_ndarray(x):
 def project_little_group_operator(
     operator, *, transposed_partner, q_full_idx, q_irr_frac, sym_mats_k,
     sym_perm, L_table, active_symmetry_rows, kgrid, n_sym_spatial, mesh,
-    active_mask=None,
+    active_mask=None, fixed_q_trs=False,
 ):
     r"""Reynolds projection of scalar parent operators at one complex time.
 
@@ -619,7 +657,10 @@ def project_little_group_operator(
     once. At the same complex time the latter transforms residue endpoints,
     not the scalar time weight: supply ``transposed_partner = operator.T``.
     Returns ``(average, average.T)`` in ``P(None,'x','y')``. No TRS or spatial
-    operation is inferred from the values being projected.
+    operation is inferred from the values being projected; when ``fixed_q_trs``
+    is True (supplied by a caller carrying a measured-TRS policy), self-negative
+    q rows (``2*q in Z^3``) also receive the fused fixed-q average
+    ``0.5 * (W + Wt)`` in the same program.
 
     ``sym_perm`` and ``L_table`` are the canonical centroid source/wrap action
     in the operator's actual (possibly orbit-packed) endpoint order. Inputs
@@ -627,12 +668,13 @@ def project_little_group_operator(
     row identities and q indexing, but does not discover a physical group.
     Numerical arrays remain dynamic operands of a cached callable.
 
-    For shard-local endpoint maps, a compact chunked ``lax.fori_loop``
-    precomputes 1D phases behind an ``optimization_barrier`` (zero FP64
-    ``sincos`` spills in the tile loop), halves paired-TRIM parents (real
-    ``+/-1`` signs, ``W == Wt``), and separates unitary/antiunitary chunks
-    without ``where(anti)`` tile copies.  Nonlocal endpoint maps use
-    volume-preserving all-to-all with precomputed 1D phases and ``unroll=1``;
+    For shard-local endpoint maps, bucketed round tables gather directly from
+    flat ``plus``/``partner`` (no per-chunk tile slice copies or RMWs),
+    precompute 1D phases behind an ``optimization_barrier`` (zero FP64
+    ``sincos`` spills in the tile loop), halve paired-TRIM parents (real
+    ``+/-1`` signs, constant ``+1`` at Gamma, ``W == Wt``), and separate
+    ``W``/``Wt`` reductions to avoid register spilling.  Nonlocal endpoint maps
+    use volume-preserving all-to-all with precomputed 1D phases and ``unroll=1``;
     each matrix intermediate has at most ``b*M*M/P`` entries on a rank.
 
     Applied pole by pole this is an average of PSD residue congruences, hence
@@ -646,6 +688,7 @@ def project_little_group_operator(
             or np.dtype(operator.dtype).kind != "c"):
         raise ValueError("little-group projection requires matching complex square parent tiles")
 
+    fixed_q_trs = bool(fixed_q_trs)
     # Fast O(1) lookup when the caller supplies immutable owned host tables
     # (e.g. gw.qgrid_symmetry.tangential_operator_realizer), avoiding per-call
     # .tobytes() hashing and stabilizer re-derivation on hot tau loops.
@@ -656,7 +699,8 @@ def project_little_group_operator(
     fast_key = None
     if can_fast:
         fast_key = (shape, np.dtype(operator.dtype).str, mesh, int(n_sym_spatial),
-                    tuple(int(v) for v in kgrid), tuple(id(a) for a in meta_args))
+                    tuple(int(v) for v in kgrid), fixed_q_trs,
+                    tuple(id(a) for a in meta_args))
         hit = _LITTLE_GROUP_FAST_CACHE.get(fast_key)
         if hit is not None and all(a is b for a, b in zip(meta_args, hit[0])):
             return hit[1](operator, transposed_partner)
@@ -698,7 +742,7 @@ def project_little_group_operator(
     if mask.shape != (m,):
         raise ValueError("little-group active_mask must address the centroid carrier")
     # Content and placement key. No JAX value enters a process-global cache.
-    key = (shape, np.dtype(operator.dtype).str, mesh, nsp, tuple(kgrid),
+    key = (shape, np.dtype(operator.dtype).str, mesh, nsp, tuple(kgrid), fixed_q_trs,
            tuple((x.shape, x.dtype.str, x.tobytes()) for x in
                  (qids, qfrac, rotations, perm, wraps, active, mask)))
     compiled = _LITTLE_GROUP_PROJECTORS.get(key)
@@ -712,10 +756,26 @@ def project_little_group_operator(
             raise ValueError("little-group nonlocal operator carrier must already divide Px*Py")
         counts = np.asarray([rows.size for rows in stabilizers], dtype=np.int32)
         steps = int(counts.max())
+        fixed_mask = (np.asarray(self_negative_q_mask(qids, kgrid=tuple(kgrid)), dtype=bool)
+                      if fixed_q_trs else np.zeros(b, dtype=bool))
+        has_fixed = bool(np.any(fixed_mask))
         if steps == 1 and all(int(rows[0]) in identity for rows in stabilizers):
-            def identity_pair(plus, partner):
-                return plus, partner
-            compiled = _LITTLE_GROUP_PROJECTORS[key] = identity_pair
+            if not has_fixed:
+                def identity_pair(plus, partner):
+                    return plus, partner
+                compiled = _LITTLE_GROUP_PROJECTORS[key] = identity_pair
+            else:
+                mask_arr = fixed_mask.reshape((-1, 1, 1))
+
+                def _fixed_only(plus, partner):
+                    rdtype = jnp.finfo(plus.dtype).dtype
+                    m_a = jnp.asarray(mask_arr)
+                    avg = jnp.asarray(0.5, rdtype) * (plus + partner)
+                    return jnp.where(m_a, avg, plus), jnp.where(m_a, avg, partner)
+
+                compiled = _LITTLE_GROUP_PROJECTORS[key] = jax.jit(shard_map(
+                    _fixed_only, mesh=mesh, in_specs=(P(None, "x", "y"),)*2,
+                    out_specs=(P(None, "x", "y"),)*2, check_vma=False))
         else:
             if is_local:
                 local_x = np.asarray(certificates["x"]["local_perm"], dtype=np.int32)
@@ -723,67 +783,158 @@ def project_little_group_operator(
                 wraps_dev = (wraps.astype(np.int32)
                              if (wraps.size == 0 or int(np.max(np.abs(wraps))) < (1 << 30))
                              else wraps.astype(np.int64))
-                r_chunks, c_chunks = _plan_local_little_group(
+                pair_bkts, gen_bkts, inv_order, gen_fixed = _plan_local_little_group(
                     stabilizers, qfrac.astype(np.float64), nsp=nsp,
-                    local_x=local_x, local_y=local_y, wraps=wraps)
+                    local_x=local_x, local_y=local_y, wraps=wraps,
+                    fixed_mask=fixed_mask if has_fixed else None)
+                is_identity_order = bool(np.array_equal(inv_order, np.arange(b)))
+                has_gen_fixed = bool(np.any(gen_fixed))
 
                 def local(plus, partner):
                     x, y = jax.lax.axis_index("x"), jax.lax.axis_index("y")
                     ml, nl = int(plus.shape[1]), int(plus.shape[2])
                     cdtype, rdtype = plus.dtype, jnp.finfo(plus.dtype).dtype
-                    lx_all = jax.lax.dynamic_slice_in_dim(jnp.asarray(local_x), x*ml, ml, axis=1)
-                    ly_all = jax.lax.dynamic_slice_in_dim(jnp.asarray(local_y), y*nl, nl, axis=1)
+                    idx_dtype = jnp.int32 if (b * ml * nl < (1 << 31)) else jnp.int64
+                    stride = idx_dtype(ml * nl)
+                    lx_all = (jax.lax.dynamic_slice_in_dim(
+                        jnp.asarray(local_x, dtype=idx_dtype), x*ml, ml, axis=1)
+                        * idx_dtype(nl))
+                    ly_all = jax.lax.dynamic_slice_in_dim(
+                        jnp.asarray(local_y, dtype=idx_dtype), y*nl, nl, axis=1)
                     wx_all = jax.lax.dynamic_slice_in_dim(jnp.asarray(wraps_dev), x*ml, ml, axis=1)
                     wy_all = jax.lax.dynamic_slice_in_dim(jnp.asarray(wraps_dev), y*nl, nl, axis=1)
-                    w_out = jnp.zeros((b, ml, nl), cdtype)
+                    plus_flat = plus.reshape(-1)
+                    part_flat = partner.reshape(-1)
 
-                    if r_chunks is not None:
-                        r_p, r_ops, r_mask, r_q2 = r_chunks
-                        r_p_a, r_ops_a = jnp.asarray(r_p), jnp.asarray(r_ops)
-                        r_mask_a = jnp.asarray(r_mask, dtype=rdtype)
-                        r_q2_a = jnp.asarray(r_q2, dtype=wx_all.dtype)
+                    def _gather1d(flat_src, p_ids_a, ops_a):
+                        n_p, width = ops_a.shape
+                        base = (p_ids_a.astype(idx_dtype) * stride)[:, None, None, None]
+                        idx = (base + lx_all[ops_a][:, :, :, None]
+                               + ly_all[ops_a][:, :, None, :]).reshape(-1)
+                        return jnp.take_along_axis(
+                            flat_src, idx, axis=0, mode="promise_in_bounds"
+                        ).reshape(n_p, width, ml, nl)
+
+                    def _run_pair(bkt):
+                        p_ids, ops_np, msk_np, q2_np, n_r, _w, all_triv, exact_full, scales = bkt
+                        p_ids_a = jnp.asarray(p_ids)
+                        n_p = len(p_ids)
+                        ops_a = jnp.asarray(ops_np)
+                        s_flat = jax.lax.optimization_barrier(
+                            (plus[p_ids_a] + partner[p_ids_a]).reshape(-1))
+                        local_ids = jnp.arange(n_p, dtype=idx_dtype)
+                        if all_triv and exact_full:
+                            sc_a = jnp.asarray(scales, dtype=rdtype)[:, None, None]
+
+                            def _eval_triv(r):
+                                return jnp.sum(_gather1d(s_flat, local_ids, ops_a[r]), axis=1)
+
+                            if n_r == 1:
+                                return _eval_triv(0) * sc_a
+                            tot = jax.lax.fori_loop(
+                                0, n_r, lambda r, acc: acc + _eval_triv(r),
+                                jnp.zeros((n_p, ml, nl), cdtype))
+                            return tot * sc_a
+
+                        q2_a = jnp.asarray(q2_np, dtype=wx_all.dtype)
                         neg1, pos1 = jnp.asarray(-1.0, rdtype), jnp.asarray(1.0, rdtype)
-                        sx_all = jnp.where((jnp.einsum("csmi,ci->csm", wx_all[r_ops_a], r_q2_a) & 1) != 0,
-                                           neg1, pos1) * r_mask_a[:, :, None]
-                        sy_all = jnp.where((jnp.einsum("csni,ci->csn", wy_all[r_ops_a], r_q2_a) & 1) != 0,
-                                           neg1, pos1)
+                        sx_all = (jnp.where(
+                            (jnp.einsum("rpsmi,pi->rpsm", wx_all[ops_a], q2_a) & 1) != 0,
+                            neg1, pos1) * jnp.asarray(msk_np, dtype=rdtype)[:, :, :, None])
+                        sy_all = jnp.where(
+                            (jnp.einsum("rpsni,pi->rpsn", wy_all[ops_a], q2_a) & 1) != 0,
+                            neg1, pos1)
                         sx_all, sy_all = jax.lax.optimization_barrier((sx_all, sy_all))
 
-                        def _paired_step(c, acc):
-                            p, ops_c = r_p_a[c], r_ops_a[c]
-                            sf = jax.lax.optimization_barrier((plus[p] + partner[p]).reshape(-1))
-                            idx = (lx_all[ops_c][:, :, None]*nl + ly_all[ops_c][:, None, :]).reshape(-1)
-                            g = jnp.take_along_axis(sf, idx, axis=0, mode="promise_in_bounds").reshape(ops_c.shape[0], ml, nl)
-                            chunk = jnp.sum(g * (sx_all[c][:, :, None] * sy_all[c][:, None, :]), axis=0)
-                            return acc.at[p].set(acc[p] + chunk)
+                        def _eval_r(r):
+                            g = _gather1d(s_flat, local_ids, ops_a[r])
+                            return jnp.sum(
+                                g * (sx_all[r][:, :, :, None] * sy_all[r][:, :, None, :]),
+                                axis=1)
 
-                        w_out = jax.lax.fori_loop(0, int(r_p.size), _paired_step, w_out)
+                        if n_r == 1:
+                            return _eval_r(0)
+                        return jax.lax.fori_loop(
+                            0, n_r, lambda r, acc: acc + _eval_r(r),
+                            jnp.zeros((n_p, ml, nl), cdtype))
 
-                    wt_out = w_out
-                    if c_chunks is not None:
-                        c_p, c_ops, c_mask, c_q, c_anti = c_chunks
-                        c_p_a, c_ops_a, c_anti_a = jnp.asarray(c_p), jnp.asarray(c_ops), jnp.asarray(c_anti)
-                        c_q_a = jnp.asarray(c_q, dtype=jnp.float64)
-                        phx_all = (jnp.exp(2j*jnp.pi*jnp.einsum("csmi,ci->csm", wx_all[c_ops_a], c_q_a))
-                                   * jnp.asarray(c_mask, dtype=jnp.float64)[:, :, None]).astype(cdtype)
-                        phy_all = jnp.exp(2j*jnp.pi*jnp.einsum("csni,ci->csn", wy_all[c_ops_a], c_q_a)).astype(cdtype)
-                        phx_all, phy_all = jax.lax.optimization_barrier((phx_all, phy_all))
+                    def _run_gen(bkt):
+                        p_ids, u_ops_np, u_msk_np, a_ops_np, a_msk_np, q_np, n_r, _w, has_u, has_a = bkt
+                        p_ids_a = jnp.asarray(p_ids)
+                        n_g = len(p_ids)
+                        q_a = jnp.asarray(q_np, dtype=jnp.float64)
+                        u_ops_a = jnp.asarray(u_ops_np) if has_u else None
+                        a_ops_a = jnp.asarray(a_ops_np) if has_a else None
+                        ph_list = []
+                        if has_u:
+                            phx_u = (jnp.exp(2j*jnp.pi*jnp.einsum("rgsmi,gi->rgsm", wx_all[u_ops_a], q_a))
+                                     * jnp.asarray(u_msk_np, dtype=jnp.float64)[:, :, :, None]).astype(cdtype)
+                            phy_u = jnp.conj(jnp.exp(
+                                2j*jnp.pi*jnp.einsum("rgsni,gi->rgsn", wy_all[u_ops_a], q_a)
+                            )).astype(cdtype)
+                            ph_list.extend((phx_u, phy_u))
+                        if has_a:
+                            phx_a = (jnp.exp(2j*jnp.pi*jnp.einsum("rgsmi,gi->rgsm", wx_all[a_ops_a], q_a))
+                                     * jnp.asarray(a_msk_np, dtype=jnp.float64)[:, :, :, None]).astype(cdtype)
+                            phy_a = jnp.conj(jnp.exp(
+                                2j*jnp.pi*jnp.einsum("rgsni,gi->rgsn", wy_all[a_ops_a], q_a)
+                            )).astype(cdtype)
+                            ph_list.extend((phx_a, phy_a))
+                        ph_list = jax.lax.optimization_barrier(tuple(ph_list))
+                        it = iter(ph_list)
+                        phx_u, phy_u = (next(it), next(it)) if has_u else (None, None)
+                        phx_a, phy_a = (next(it), next(it)) if has_a else (None, None)
 
-                        def _gen_step(c, state):
-                            w_acc, wt_acc = state
-                            p, ops_c = c_p_a[c], c_ops_a[c]
-                            sf_p, sf_t = jax.lax.optimization_barrier((plus[p].reshape(-1), partner[p].reshape(-1)))
-                            idx = (lx_all[ops_c][:, :, None]*nl + ly_all[ops_c][:, None, :]).reshape(-1)
-                            gp = jnp.take_along_axis(sf_p, idx, axis=0, mode="promise_in_bounds").reshape(ops_c.shape[0], ml, nl)
-                            gt = jnp.take_along_axis(sf_t, idx, axis=0, mode="promise_in_bounds").reshape(ops_c.shape[0], ml, nl)
-                            phx, phy, is_anti = phx_all[c], phy_all[c], c_anti_a[c]
-                            d_plus = jnp.sum(phx[:, :, None] * gp * jnp.conj(phy)[:, None, :], axis=0)
-                            d_trans = jnp.sum(jnp.conj(phx)[:, :, None] * gt * phy[:, None, :], axis=0)
-                            dw = jnp.where(is_anti, d_trans, d_plus)
-                            dwt = jnp.where(is_anti, d_plus, d_trans)
-                            return w_acc.at[p].set(w_acc[p] + dw), wt_acc.at[p].set(wt_acc[p] + dwt)
+                        def _red(flat_src, ops_r, px_r, py_r):
+                            g = _gather1d(flat_src, p_ids_a, ops_r)
+                            return jnp.sum((px_r[:, :, :, None] * py_r[:, :, None, :]) * g, axis=1)
 
-                        w_out, wt_out = jax.lax.fori_loop(0, int(c_p.size), _gen_step, (w_out, wt_out))
+                        def _pair_step(r):
+                            dw = None
+                            if has_u:
+                                dw = _red(plus_flat, u_ops_a[r], phx_u[r], phy_u[r])
+                            if has_a:
+                                term = _red(part_flat, a_ops_a[r], jnp.conj(phx_a[r]), jnp.conj(phy_a[r]))
+                                dw = term if dw is None else dw + term
+                            dw = jax.lax.optimization_barrier(dw)
+                            dwt = None
+                            if has_u:
+                                dwt = _red(part_flat, u_ops_a[r], jnp.conj(phx_u[r]), jnp.conj(phy_u[r]))
+                            if has_a:
+                                term = _red(plus_flat, a_ops_a[r], phx_a[r], phy_a[r])
+                                dwt = term if dwt is None else dwt + term
+                            return dw, dwt
+
+                        if n_r == 1:
+                            return _pair_step(0)
+
+                        def _gen_loop_body(r, st):
+                            dw, dwt = _pair_step(r)
+                            return st[0] + dw, st[1] + dwt
+
+                        z = jnp.zeros((n_g, ml, nl), cdtype)
+                        return jax.lax.fori_loop(0, n_r, _gen_loop_body, (z, z))
+
+                    parts_w, parts_wt = [], []
+                    for bkt in pair_bkts:
+                        wp = _run_pair(bkt)
+                        parts_w.append(wp)
+                        parts_wt.append(wp)
+                    for bkt in gen_bkts:
+                        wg, wtg = _run_gen(bkt)
+                        parts_w.append(wg)
+                        parts_wt.append(wtg)
+                    w_out = parts_w[0] if len(parts_w) == 1 else jnp.concatenate(parts_w, axis=0)
+                    wt_out = parts_wt[0] if len(parts_wt) == 1 else jnp.concatenate(parts_wt, axis=0)
+                    if not is_identity_order:
+                        inv_a = jnp.asarray(inv_order)
+                        w_out = w_out[inv_a]
+                        wt_out = wt_out[inv_a]
+                    if has_gen_fixed:
+                        avg = jnp.asarray(0.5, rdtype) * (w_out + wt_out)
+                        fm = jnp.asarray(gen_fixed)[:, None, None]
+                        w_out = jnp.where(fm, avg, w_out)
+                        wt_out = jnp.where(fm, avg, wt_out)
                     return w_out, wt_out
             else:
                 ops = np.full((steps, b), identity[0], dtype=np.int32)
@@ -841,6 +992,11 @@ def project_little_group_operator(
                             parts = jax.lax.fori_loop(0, hi - lo, step, tuple(t[sel] for t in totals), unroll=1)
                             totals = tuple(t.at[sel].set(v, indices_are_sorted=True, unique_indices=True)
                                            for t, v in zip(totals, parts))
+                    if has_fixed:
+                        w_out, wt_out = totals
+                        avg = jnp.asarray(0.5, rdtype) * (w_out + wt_out)
+                        fm = jnp.asarray(fixed_mask)[:, None, None]
+                        totals = (jnp.where(fm, avg, w_out), jnp.where(fm, avg, wt_out))
                     return totals
 
             pair = shard_map(local, mesh=mesh, in_specs=(P(None, "x", "y"),)*2,

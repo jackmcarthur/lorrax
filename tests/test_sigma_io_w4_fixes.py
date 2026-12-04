@@ -317,7 +317,11 @@ def test_synthesize_tangential_parents_axis_and_face_no_sendrecv_parity():
                 layout=layout, active_range=True)
 
         hlo = synth.lower(bx, by, p_dev, iv_dev).as_text()
-        assert "collective_permute" not in hlo and "collective-permute" not in hlo
+        if layout == "face":
+            assert "collective_permute" not in hlo and "collective-permute" not in hlo
+        else:
+            # Axis layout runs 1 active GEMM + transpose_xy (overlapped by WINDOW_PAIRING).
+            assert "collective_permute" in hlo or "collective-permute" in hlo
         got_p, got_t = synth(bx, by, p_dev, iv_dev)
         np.testing.assert_allclose(_gather(got_p), expected, rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(_gather(got_t), expected.swapaxes(-1, -2), rtol=1e-12, atol=1e-12)
