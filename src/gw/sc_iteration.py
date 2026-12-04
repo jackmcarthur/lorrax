@@ -3350,7 +3350,7 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
             trs_allowed=inputs.sym.trs_allowed,
             state_capacity=inputs.wfn.occupation_state_capacity,
             kweights=full_k_quadrature_weights(inputs.wfn, inputs.wfn.symmetry()))
-        from .qp_support import requested_reads_ev
+        from .qp_support import requested_reads_ev, required_transfer_reads_ev
         # W's line sites cover this map's requested reads: the states that set the
         # sampled Sigma support (``_sc_sampled_support``), at E_in +/- the plan pad.
         inputs.meta.tangential_recipe = resolve_tangential_recipe(
@@ -3359,9 +3359,12 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
             support_reads_ev=frame_mu_ev + requested_reads_ev(
                 sc_support.energy, sc_support.requested, inputs.config.sigma.omega_step_ev,
                 pad_ev=SUPPORT_READ_PAD_EV),
+            required_reads_ev=(frame_mu_ev + required_transfer_reads_ev(
+                inputs.config.sigma, sc_support.energy, sc_support.requested)
+                if inputs.config.sigma.w_accuracy in ('compact', 'compact_narrow') else None),
             support_session=(None if inputs.fixed_quadrature_session is None else
                              inputs.fixed_quadrature_session.setdefault(
-                                 "tangential_supports", {})))
+                                 "tangential_supports", {})), occupation_state=entry_occ_state)
         _record_tangential_replans(inputs, int(state.iteration),
                                     inputs.meta.tangential_recipe)
         bind_tangential_sc_identity(

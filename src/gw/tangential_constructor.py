@@ -208,28 +208,30 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
         # all ranks. Both take fixed-width rounds from the one schedule
         # (``parent_rounds``); a short last round repeats its last parent.
         face_batch = 1
+        density_gram = recipe.get('density_gram', False)
         if execution == 'face':
             from gw.tangential_capacity import check_eigh_room, face_eigh_room
-            from gw.tangential_execution import face_batch_width, face_ritz_carrier, face_round_compiled_bytes
+            from gw.tangential_execution import face_batch_width, face_ritz_carrier, face_round_compiled_price
             keep_budget = recipe.get("pole_budget")
             # The conservative round's infinity carrier and its block in the pencil side
             # (constructor_side_upper_bound), for the width's compiled admission.
             infinity_cap = column_extent(max(1, int(recipe["infinity_width"])))
             infinity_block = (2 * infinity_cap if odd_moments else 0) if ordered else infinity_cap
             sizing = dict(rows=n, side=conservative_side,
-                          carrier=face_ritz_carrier(mesh_xy, keep_budget) if ordered else None)
+                          carrier=face_ritz_carrier(mesh_xy, keep_budget))
             face_batch, execution_receipt['face_batch'] = face_batch_width(
                 meta, resolution, mesh=mesh_xy, ledger=ledger, upstream=upstream,
                 side=conservative_side, nq=nq,
                 held=execution_receipt['retained_output_upper_bound_bytes_per_rank'],
                 selection=dict(sample_batch=len(dense_fit), selection_faces=selection_faces),
-                compiled=lambda width, room: face_round_compiled_bytes(
+                compiled=lambda width, room: face_round_compiled_price(
                     mesh_xy, width, rows=n, finite=conservative_side - infinity_block, infinity_width=infinity_cap,
                     infinities=1 + len(moment_fields), ordered=ordered, odd_moments=odd_moments,
-                    keep_budget=keep_budget, carrier=sizing['carrier'],
+                    keep_budget=keep_budget, carrier=sizing['carrier'], density_gram=density_gram,
                     eigh_backend=resolution.eigh_backend, room=room))
             # Every face round's reduction is priced at this size.
             budget.program_bytes = execution_receipt['face_batch']['program_bytes_per_rank']
+            budget.resharded_eigh_scratch = execution_receipt['face_batch']['resharded_eigh_scratch_per_rank']
             reduction_room = execution_receipt['face_batch'].pop('eigh_room')
             # distrib_la decides each eigh stack against the room beside the
             # admitted batch and the retained factors: whole matrices per rank
@@ -332,9 +334,6 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
             with phase("gram_reduction"):
                 if execution == 'face':
                     from gw.tangential_execution import face_reduce_round
-                    # The kept span on the budget's carrier, as the local round
-                    # solves it on its Ritz carrier: the Schur and final eigh run
-                    # at about 2 x budget instead of the pencil side.
                     # The room the batch width compiled this program in: a room beside the
                     # admitted row would hold the program's own stacks twice (room 0).
                     room = reduction_room
@@ -342,13 +341,13 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         round_states, infinity, tables, mesh=mesh_xy,
                         budget=budget, ordered=ordered, odd_moments=odd_moments,
                         keep_budget=keep_budget, eigh_backend=resolution.eigh_backend,
-                        admit=False, room=room, carrier=sizing['carrier'],
-                        beside=budget.ledger.price(reduction_row))
+                        admit=False, room=room, carrier=sizing['carrier'], density_gram=density_gram,
+                        beside=budget.ledger.price(reduction_row), consume_states=True)
                 else:
                     round_model, round_signed, vectors, round_diagnostics = reduce_round(
                         round_states, infinity, tables, real=real, mesh_xy=mesh_xy,
                         native_eigh=local_eigh.native_fn, ordered=ordered,
-                        odd_moments=odd_moments, keep_budget=recipe.get("pole_budget"),
+                        odd_moments=odd_moments, keep_budget=recipe.get("pole_budget"), density_gram=density_gram,
                         beside=budget.ledger.price(reduction_row))
                 qi = infinity[0]
                 # One device-to-host read of the round's replicated diagnostics and vectors.
@@ -370,7 +369,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                     round_model, round_signed, vectors, round_diagnostics = reduce_round(
                         round_states, infinity, tables, real=real, mesh_xy=mesh_xy,
                         native_eigh=native_eigh_jacobi, ordered=ordered,
-                        odd_moments=odd_moments, keep_budget=recipe.get("pole_budget"))
+                        odd_moments=odd_moments, keep_budget=recipe.get("pole_budget"), density_gram=density_gram)
                     (round_reduction, round_zero, round_retained, round_permutation), (poles, active) = host_tree(
                         (tuple(round_diagnostics), tuple(vectors)))
                 del round_states, infinity
@@ -428,8 +427,8 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                     coulomb_sqrt, part, receipt = response_coulomb_powers(
                         meta, coulomb_config, mesh_xy=mesh_xy, bank_io=bank,
                         q_span=(lo, hi))
-                    del coulomb_sqrt
                     parts.append(part)
+                    del coulomb_sqrt, part
                     # One parent's support rank and the resource hash; the resource
                     # itself (path, q order) is the bank's, stated once.
                     coulomb.update({q: dict(sha256=receipt["coulomb_identity"].get("sha256"),
@@ -500,7 +499,8 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         measurements, capacity=ledger,
                         capacity_entry_start=receipt_entry_start, ordered=ordered,
                         charge4=charge4)
-                    receipt.update(identity=identity, constructor=row)
+                    receipt.update(identity=identity, constructor=row,
+                                   recipe_version=recipe['recipe_version'], recipe_hash=recipe['recipe_hash'])
                     receipts[q] = receipt
                 receipt_entry_start = len(ledger.entries)
             with phase("export_prepare"):
