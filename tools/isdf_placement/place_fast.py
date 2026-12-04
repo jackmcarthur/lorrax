@@ -36,7 +36,8 @@ The probe coefficients c are sharded along q (never replicated); psi(G) of the w
 (NiO: 0.55 GB per device; the production route for it is the ``io_callback`` of common/psi_G_store.py).
 Host arrays are placed with ``lxkit.device_put_process_local`` and the replicated results are read from this
 rank's own copy, so nothing here needs a fully addressable mesh; a launch at one rank per GPU under
-``jax.distributed`` has not been run (tested: one process holding 1 or 4 devices).
+``jax.distributed`` (place_fast_cli.py --ranks) gives the same value and gradient as one device (NiO 2112: 2e-10 / 6e-8)
+but pays 46-77 s of communicator start-up; one process holding all devices is the recommended form.
 
 Stars of q: for a point set closed under the space group, tr[Pi_q V_q] and tr V_q are equal for all q of a star
 (``q_star_weights``; verified numerically by t20_place_fast.py), so ``star=True`` sums the representatives with

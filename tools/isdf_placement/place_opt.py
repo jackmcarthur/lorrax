@@ -18,10 +18,11 @@ with ``value_and_grad(pts) -> (value, d value / d pts (M, 3))`` works.  Mathemat
   gn_hessian        the variable-projection (Kaufman) Gauss-Newton matrix of J = (1 - a) J_v + a J_x in the reduced
                     variables, from psi and grad psi at the points only (O_method.md section 3).
   fd_hessian        central finite differences of the analytic gradient in the reduced variables (diagnosis).
-  lbfgs_sym         the present method (scipy L-BFGS-B) in the reduced variables, for like-for-like comparisons
-                    of the scaling alone.
-  optimise_two_phase  THE RECOMMENDED SCHEME (measured in notes/O.md): trust-region BFGS from the identity, the
-                    Gauss-Newton matrix replaces the model once, at evaluation 10 (``refresh_at``), 25 evaluations.
+  lbfgs_sym         THE DEFAULT: scipy L-BFGS-B in the reduced variables, with the stop rule ``stop=(5, 0.03)`` and
+                    maxiter 60 (campaign default, notes/O.md line 1; used by place_fast_cli.py).
+  optimise_two_phase  experimental, rejected as default: trust-region BFGS from the identity, the Gauss-Newton
+                    matrix replaces the model once, at evaluation 10 (``refresh_at``); converges fast into a worse
+                    minimum on several starts (notes/O.md, O_method.md section 6).
 """
 from __future__ import annotations
 
