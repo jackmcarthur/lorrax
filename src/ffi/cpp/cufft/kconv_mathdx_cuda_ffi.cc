@@ -133,6 +133,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <initializer_list>
 #include <map>
 #include <optional>
 #include <mutex>
@@ -1120,7 +1121,7 @@ __device__ __forceinline__ ColInfo col_info(const Span& s, long long col) {
     c.b = m % NA;
     if (c.live) {                              // live pair (col - cb) / SSO in the orbit order
         int r, yy;
-        lrx_kbox::orbit_pair(int((col - s.cb) / SSO), int(s.nrow), int(s.my), r, yy);
+        lrx_kbox::orbit_pair((col - s.cb) / SSO, int(s.nrow), int(s.my), r, yy);
         c.rx = s.lo + r;
         c.yy = yy;
     } else {
@@ -1197,14 +1198,14 @@ __device__ __forceinline__ void gather(lrx_c2* __restrict__ bank, const lrx_c2* 
             lrx_c2 g[NS][NS], uu[NS][NS];
 #pragma unroll
             for (int c = 0; c < NS; ++c) {
-                const lrx_c2 mp = mph[(long long)k * t.ml + p.xx * NS + c];
+                const lrx_c2 mp = mph[(long long)k * t.ml + (long long)p.xx * NS + c];
 #pragma unroll
                 for (int d = 0; d < NS; ++d) {
                     lrx_c2 v = {0.0, 0.0};
                     if (vmask[u] & (1u << (c * NS + d))) {
                         lrx_c2 sv = cell[(c * NS + d) * KG::RS];
                         if (conj_src) sv.y = -sv.y;
-                        v = lrx_mulf(lrx_mulf(mp, sv), nph[(long long)k * t.nl + p.yy * NS + d]);
+                        v = lrx_mulf(lrx_mulf(mp, sv), nph[(long long)k * t.nl + (long long)p.yy * NS + d]);
                         if (conj_row) v.y = -v.y;
                     }
                     g[c][d] = v;
@@ -1336,7 +1337,7 @@ __device__ __forceinline__ PInfo pinfo_of(const XBlock& xb, long long q, long lo
                                           const int* __restrict__ live) {
     PInfo p{0, 0, 0, 0};
     if (q >= qend) return p;
-    lrx_kbox::orbit_pair(int(q), int(xb.rows), my, p.rx, p.yy);
+    lrx_kbox::orbit_pair(q, int(xb.rows), my, p.rx, p.yy);
     const long long xx = lrx_x_of(xb, p.rx);
     p.xx = int(xx);
     const bool lv = !LRX_LIVE || live == nullptr || (p.rx >= live[0] && p.rx < live[1]);
@@ -2436,62 +2437,50 @@ constexpr int NT = TRC;
 constexpr int TPP = TRC / GRP;                 // pairs per tile
 static_assert(TRC % GRP == 0, "tiles hold whole pairs");
 struct Span { long long cb, ce, lo; int nrow, my; };
-struct PInfo { long long pr; int xx, yy, live; };
-__device__ __forceinline__ void fill_pinfo(PInfo* pi, const Span& s, long long col0) {
-    for (int jp = threadIdx.x; jp < TPP; jp += blockDim.x) {
-        const long long col = col0 + (long long)jp * GRP;
-        PInfo p{0, 0, 0, 0};
-        if (col < s.ce) {
-            int rx, yy;
-            lrx_kbox::orbit_pair(int((col - s.cb) / GRP), s.nrow, s.my, rx, yy);
-            rx += int(s.lo);
-            p = PInfo{(long long)rx * s.my + yy, rx, yy, 1};
-        }
-        pi[jp] = p;
-    }
+// Per-thread tile pair (xx < 0: dead, past ce).  Since TPP divides LRX_THREADS, every thread
+// handles a single tile pair jp = threadIdx.x % TPP across gather, mid and mid_q — no static SMEM.
+struct PInfo { int xx, yy; };
+__device__ __forceinline__ PInfo pair_of(const Span& s, long long col) {
+    if (col >= s.ce) return PInfo{-1, 0};
+    int rx, yy;
+    lrx_kbox::orbit_pair((col - s.cb) / GRP, s.nrow, s.my, rx, yy);
+    return PInfo{rx + int(s.lo), yy};
 }
 constexpr int GITEMS = KG::NK * TPP;           // (k, pair) items of a tile
 // A0 + A1 + A2 over chunks of blockDim items; item i = i0 + threadIdx.x is read (A0) and finished
 // (A2) by its own thread, and its 2 * NS * NS cells are issued (A1) by the 8 lanes of one round of
 // the same warp:
 //   A0 the item's thread reads row, trs and its endpoint indices once (one int2 each) and forms the
-//      parent row offset, the partner flag and its four cell offsets ls[c] * nl + rs[d] (-1: an exact
-//      zero), all loads independent;
+//      parent row offset and partner flag, all loads independent;
 //   A1 round r of warp w issues the cells of items i0 + 32 w + 4 r .. + 3, lane l the cell e = l % 8
-//      (operand e / 4, c = (e / 2) % 2, d = e % 2) of item 4 r + l / 8, its offsets taken from the
-//      item's thread by warp shuffles: a warp instruction touches 4 items' sectors (the d pair of a
-//      cell is one 32-byte sector);
+//      (operand e / 4, c = (e / 2) % 2, d = e % 2) of item 4 r + l / 8, shuffling ls/rs and forming
+//      (int64)ls[c] * nl + rs[d] (no 32-bit overflow): a warp instruction touches 4 items' sectors;
 //   A2 the item's thread: the phases (loaded before the cell wait), U_k (after it), the conjugations
 //      and U g U^dagger in place.
 // NS = 2 (8 cells per item, 4 items per round).
-static_assert(NS == 2 && LRX_THREADS % 32 == 0, "the lane-per-cell gather maps NS = 2");
+static_assert(NS == 2 && LRX_THREADS % 32 == 0 && LRX_THREADS % TPP == 0,
+              "the lane-per-cell gather maps NS = 2 with one pair per thread");
 __device__ __forceinline__ void gather(lrx_c2* __restrict__ bank, const ChiArgs& a, const UnfoldTab& t,
-                                       const PInfo* __restrict__ pi) {
+                                       PInfo p) {
     const lrx_c2* __restrict__ mph = reinterpret_cast<const lrx_c2*>(t.mph);
     const lrx_c2* __restrict__ nph = reinterpret_cast<const lrx_c2*>(t.nph);
     const lrx_c2* __restrict__ spin = reinterpret_cast<const lrx_c2*>(t.spin);
-    const int lane = threadIdx.x & 31;
+    const int lane = threadIdx.x & 31, jp = threadIdx.x % TPP;
     const int e = lane & 7, op = e >> 2, c = (e >> 1) & 1, d = e & 1;
     for (int i0 = 0; i0 < GITEMS; i0 += blockDim.x) {
         // A0
         const int i = i0 + threadIdx.x;
-        const int k = (i < GITEMS ? i : 0) / TPP, jp = (i < GITEMS ? i : 0) % TPP;
-        const PInfo p = pi[jp];
-        const bool fin = i < GITEMS && p.live;
-        int o00 = -1, o01 = -1, o10 = -1, o11 = -1;
+        const int k = (i < GITEMS ? i : 0) / TPP;
+        const bool fin = i < GITEMS && p.xx >= 0;
+        int2 ls = {-1, -1}, rs = {-1, -1};
         long long roff = 0;                        // the parent row offset; -1 - offset: the partner tile
         bool anti = false;
         if (fin) {
             anti = t.trs[k] != 0;
-            const int2 ls = *reinterpret_cast<const int2*>(t.lsrc + (long long)k * t.ml + p.xx * NS);
-            const int2 rs = *reinterpret_cast<const int2*>(t.rsrc + (long long)k * t.nl + p.yy * NS);
+            ls = *reinterpret_cast<const int2*>(t.lsrc + (long long)k * t.ml + (long long)p.xx * NS);
+            rs = *reinterpret_cast<const int2*>(t.rsrc + (long long)k * t.nl + (long long)p.yy * NS);
             roff = (long long)t.row[k] * t.ml * t.nl;
             if (anti && t.conj_trs == 0) roff = -1 - roff;
-            const long long nl = t.nl;
-            o00 = (ls.x >= 0 && rs.x >= 0) ? int(ls.x * nl + rs.x) : -1;
-            o01 = (ls.x >= 0 && rs.y >= 0) ? int(ls.x * nl + rs.y) : -1;
-            o10 = (ls.y >= 0 && rs.x >= 0) ? int(ls.y * nl + rs.x) : -1;
-            o11 = (ls.y >= 0 && rs.y >= 0) ? int(ls.y * nl + rs.y) : -1;
         }
         // A1
 #pragma unroll
@@ -2499,15 +2488,15 @@ __device__ __forceinline__ void gather(lrx_c2* __restrict__ bank, const ChiArgs&
             const int sl = 4 * r + (lane >> 3);    // the source item's lane
             const int ii = i0 + (threadIdx.x & ~31) + sl;
             const long long ro = __shfl_sync(0xffffffffu, roff, sl);
-            const int q00 = __shfl_sync(0xffffffffu, o00, sl), q01 = __shfl_sync(0xffffffffu, o01, sl);
-            const int q10 = __shfl_sync(0xffffffffu, o10, sl), q11 = __shfl_sync(0xffffffffu, o11, sl);
-            const int o = c ? (d ? q11 : q10) : (d ? q01 : q00);
+            const int ql0 = __shfl_sync(0xffffffffu, ls.x, sl), ql1 = __shfl_sync(0xffffffffu, ls.y, sl);
+            const int qr0 = __shfl_sync(0xffffffffu, rs.x, sl), qr1 = __shfl_sync(0xffffffffu, rs.y, sl);
+            const int l = c ? ql1 : ql0, r_idx = d ? qr1 : qr0;
             if (ii < GITEMS) {
                 const int kk = ii / TPP, jj = ii % TPP;
-                const bool ok = o >= 0;
+                const bool ok = l >= 0 && r_idx >= 0;
                 const bool part = ro < 0;
                 const lrx_c2* base = op ? (part ? a.gct : a.gc) : (part ? a.gvt : a.gv);
-                const lrx_c2* src = base + (part ? -1 - ro : ro) + o;
+                const lrx_c2* src = base + (part ? -1 - ro : ro) + (long long)l * t.nl + r_idx;
                 lrx_async::cell16(bank + (jj * GRP + e) * KG::RS + KG::at(kk), ok ? src : a.gv, ok);
             }
         }
@@ -2515,11 +2504,12 @@ __device__ __forceinline__ void gather(lrx_c2* __restrict__ bank, const ChiArgs&
         lrx_c2 mp[NS], nq[NS], uu[NS][NS];
         if (fin) {
 #pragma unroll
-            for (int cc = 0; cc < NS; ++cc) mp[cc] = mph[(long long)k * t.ml + p.xx * NS + cc];
+            for (int cc = 0; cc < NS; ++cc) mp[cc] = mph[(long long)k * t.ml + (long long)p.xx * NS + cc];
 #pragma unroll
-            for (int dd = 0; dd < NS; ++dd) nq[dd] = nph[(long long)k * t.nl + p.yy * NS + dd];
+            for (int dd = 0; dd < NS; ++dd) nq[dd] = nph[(long long)k * t.nl + (long long)p.yy * NS + dd];
         }
-        const unsigned vm = (o00 >= 0 ? 1u : 0u) | (o01 >= 0 ? 2u : 0u) | (o10 >= 0 ? 4u : 0u) | (o11 >= 0 ? 8u : 0u);
+        const unsigned vm = ((ls.x >= 0 && rs.x >= 0) ? 1u : 0u) | ((ls.x >= 0 && rs.y >= 0) ? 2u : 0u) |
+                            ((ls.y >= 0 && rs.x >= 0) ? 4u : 0u) | ((ls.y >= 0 && rs.y >= 0) ? 8u : 0u);
         lrx_async::commit();
         lrx_async::wait_all();
         __syncwarp();                              // the warp's cells, issued by its other lanes
@@ -2561,22 +2551,22 @@ __device__ __forceinline__ void gather(lrx_c2* __restrict__ bank, const ChiArgs&
     }
     __syncthreads();
 }
-// The Mid: one thread per (k, pair), pairs fastest; the next tile's pairs before the barrier.
-__device__ __forceinline__ void mid(lrx_c2* __restrict__ bank, const ChiArgs& a, const PInfo* __restrict__ pi,
-                                    PInfo* __restrict__ pnext, const Span& sp, long long col_next) {
-    if (col_next < sp.ce) fill_pinfo(pnext, sp, col_next);
-    for (int i = threadIdx.x; i < TPP * KG::NK; i += blockDim.x) {
-        const int jp = i % TPP, k = i / TPP;
-        const PInfo p = pi[jp];
-        if (!p.live) continue;
-        const lrx_c2 v = lrx_chi_value(
-            [&](int q) -> lrx_c2& { return bank[(jp * GRP + q) * KG::RS + KG::at(k)]; }, a.si);
-        for (int o = 0; o < a.n_out; ++o) {
-            lrx_c2* e = a.acc + ((long long)o * NK + k) * a.pairs + p.pr;
-            lrx_c2 w = {0.0, 0.0};
-            if (!a.overwrite) w = *e;
-            lrx_cmac(w, a.alpha[o], v);
-            *e = w;
+// The Mid: one thread per (k, pair), pairs fastest.
+__device__ __forceinline__ void mid(lrx_c2* __restrict__ bank, const ChiArgs& a, PInfo p) {
+    if (p.xx >= 0) {
+        const int jp = threadIdx.x % TPP;
+        const long long pr = (long long)p.xx * a.my + p.yy;
+        for (int i = threadIdx.x; i < TPP * KG::NK; i += blockDim.x) {
+            const int k = i / TPP;
+            const lrx_c2 v = lrx_chi_value(
+                [&](int q) -> lrx_c2& { return bank[(jp * GRP + q) * KG::RS + KG::at(k)]; }, a.si);
+            for (int o = 0; o < a.n_out; ++o) {
+                lrx_c2* e = a.acc + ((long long)o * NK + k) * a.pairs + pr;
+                lrx_c2 w = {0.0, 0.0};
+                if (!a.overwrite) w = *e;
+                lrx_cmac(w, a.alpha[o], v);
+                *e = w;
+            }
         }
     }
     __syncthreads();
@@ -2588,27 +2578,28 @@ __device__ __forceinline__ void mid(lrx_c2* __restrict__ bank, const ChiArgs& a,
 // The Mid of the q-row store: per (k, pair) w = 0 + alpha[0] v into the pair's column 0 (the thread
 // read its k of every column first, and no other thread reads this k), then mode 3's forward
 // transform3 (z, y, x) of that column and the scaled store of the selected rows.
-__device__ __forceinline__ void mid_q(lrx_c2* __restrict__ bank, const ChiArgs& a, const PInfo* __restrict__ pi,
-                                      PInfo* __restrict__ pnext, const Span& sp, long long col_next) {
-    if (col_next < sp.ce) fill_pinfo(pnext, sp, col_next);
-    for (int i = threadIdx.x; i < TPP * KG::NK; i += blockDim.x) {
-        const int jp = i % TPP, k = i / TPP;
-        if (!pi[jp].live) continue;
-        lrx_c2* c0 = bank + (jp * GRP) * KG::RS + KG::at(k);
-        const lrx_c2 v = lrx_chi_value([&](int q) -> lrx_c2& { return c0[q * KG::RS]; }, a.si);
-        lrx_c2 w = {0.0, 0.0};
-        lrx_cmac(w, a.alpha[0], v);
-        *c0 = w;
+__device__ __forceinline__ void mid_q(lrx_c2* __restrict__ bank, const ChiArgs& a, PInfo p) {
+    const int jp = threadIdx.x % TPP;
+    if (p.xx >= 0) {
+        for (int i = threadIdx.x; i < TPP * KG::NK; i += blockDim.x) {
+            const int k = i / TPP;
+            lrx_c2* c0 = bank + (jp * GRP) * KG::RS + KG::at(k);
+            const lrx_c2 v = lrx_chi_value([&](int q) -> lrx_c2& { return c0[q * KG::RS]; }, a.si);
+            lrx_c2 w = {0.0, 0.0};
+            lrx_cmac(w, a.alpha[0], v);
+            *c0 = w;
+        }
     }
     __syncthreads();
     // transform3's z, y, x passes on columns jp * GRP
     lrx_kbox::transform3<NX, NY, NZ, TPP, LRX_SM, cufftdx::fft_direction::forward, GRP * KG::RS>(bank);
-    for (int i = threadIdx.x; i < TPP * a.nsel; i += blockDim.x) {
-        const int jp = i % TPP, r = i / TPP;
-        const PInfo p = pi[jp];
-        if (!p.live) continue;
-        const lrx_c2 v = bank[jp * GRP * KG::RS + KG::at(a.qsel[r])];
-        a.y[(long long)r * a.pairs + p.pr] = {v.x * a.sf, v.y * a.sf};
+    if (p.xx >= 0) {
+        const long long pr = (long long)p.xx * a.my + p.yy;
+        for (int i = threadIdx.x; i < TPP * a.nsel; i += blockDim.x) {
+            const int r = i / TPP;
+            const lrx_c2 v = bank[jp * GRP * KG::RS + KG::at(a.qsel[r])];
+            a.y[(long long)r * a.pairs + pr] = {v.x * a.sf, v.y * a.sf};
+        }
     }
     __syncthreads();
 }
@@ -2741,18 +2732,15 @@ extern "C" __global__ void __launch_bounds__(LRX_THREADS, LRX_MINB) lrx_kconv(Ch
     (void)phase;
     (void)ld;
     const m11f::Span sp{cb, ce, cb / (a.my * GRP), int((ce - cb) / (a.my * GRP)), int(a.my)};
-    __shared__ m11f::PInfo pinfo[2][m11f::TPP];
     const long long cstep = (long long)gridDim.x * TRC;
-    long long col0 = cb + (long long)blockIdx.x * TRC;
-    if (col0 < ce) m11f::fill_pinfo(pinfo[0], sp, col0);
-    __syncthreads();
-    for (int par = 0; col0 < ce; col0 += cstep, par ^= 1) {
-        m11f::gather(sm, a, t, pinfo[par]);
+    for (long long col0 = cb + (long long)blockIdx.x * TRC; col0 < ce; col0 += cstep) {
+        const m11f::PInfo p = m11f::pair_of(sp, col0 + (long long)(threadIdx.x % m11f::TPP) * GRP);
+        m11f::gather(sm, a, t, p);
         lrx_kbox::transform3<NX, NY, NZ, TRC, LRX_SM, fft_direction::inverse>(sm);
 #if LRX_M11Q
-        m11f::mid_q(sm, a, pinfo[par], pinfo[par ^ 1], sp, col0 + cstep);
+        m11f::mid_q(sm, a, p);
 #else
-        m11f::mid(sm, a, pinfo[par], pinfo[par ^ 1], sp, col0 + cstep);
+        m11f::mid(sm, a, p);
 #endif
     }
 #if LRX_M11Q
@@ -3099,8 +3087,9 @@ static ffi::Error build(int mode, int nkx, int nky, int nkz, int ns, bool f32,
     long long row_bytes = 3LL * 16 * sp;
     long long rb = 1;
     if (pair) {
-        rb = std::min<long long>(kRowsMax, std::min<long long>(kSmemBudget, smem_optin) / row_bytes);
-        if (rb < 1) rb = std::min<long long>(kRowsMax, smem_optin / row_bytes);
+        const long long pair_row = row_bytes + (mode == 6 ? 16 : 0);   // mode 6 static d_off[RB] + f_off[RB]
+        rb = std::min<long long>(kRowsMax, std::min<long long>(kSmemBudget, smem_optin) / pair_row);
+        if (rb < 1) rb = std::min<long long>(kRowsMax, smem_optin / pair_row);
     }
     // Mode 8 runs on the k-box stage: the single arm when a tile of whole spin groups (ns^2 padded
     // columns each, plus the pair's wa*wb W columns when W is read from its parents) fits the
@@ -3140,18 +3129,21 @@ static ffi::Error build(int mode, int nkx, int nky, int nkz, int ns, bool f32,
                     chi_smem = tt.smem;
                 }
             }
-            // The fused single-arm tile (m11f): the register load of n_s = 2 without vertices, when
-            // its static pinfo[2][TPP] (24 B a pair) fits beside the tile.  512 threads (one line per
-            // thread in every axis pass of an 8^3 pair tile), as many blocks per SM as the tile's
-            // shared memory admits (at most 2; the register budget follows them).
-            if (!chi_tt && ns == 2 && !(variant & 2) && chi_smem + 48LL * (chi_trc / chi_grp) <= smem_optin) {
+            // Register-load single arm (n_s <= 2, no tile tables): m11f for n_s = 2 without vertices
+            // (0 B static SMEM, so 4^3's 82,944 B bank + 1,024 B reserved fits 2 blocks/SM on A100;
+            // 512 threads when GITEMS = TPP * nk > 256, else 256 for small grids 1^3..3^3), and
+            // 2-block residency + carveout for n_s = 1 / vertex single-arm tiles as well.
+            if (!chi_tt && !tile_tables_pay(ns)) {
                 int smem_sm = 0, smem_rsv = 0;
                 LRX_CUDA_CHECK(cudaDeviceGetAttribute(&smem_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev),
                                "shared memory per SM");
                 LRX_CUDA_CHECK(cudaDeviceGetAttribute(&smem_rsv, cudaDevAttrReservedSharedMemoryPerBlock, dev),
                                "reserved shared memory per block");
-                chi_m11f = 1;
-                chi_threads = 2 * kThreads;
+                if (ns == 2 && !(variant & 2)) {
+                    chi_m11f = 1;
+                    const long long gitems = static_cast<long long>(chi_trc / chi_grp) * nk;
+                    chi_threads = gitems > kThreads ? 2 * kThreads : kThreads;
+                }
                 chi_minb = static_cast<int>(std::max<long long>(1, std::min<long long>(2, smem_sm / (chi_smem + smem_rsv))));
             }
         } else {
@@ -3338,14 +3330,6 @@ static ffi::Error build(int mode, int nkx, int nky, int nkz, int ns, bool f32,
             m7_tr = kp.tr * sso;                       // the plan counts whole spin groups
             m7_threads = tile_tables_pay(ns) ? kThreads : kp.threads;
             m7_smem = kp.smem;
-            if (!tile_tables_pay(ns)) {
-                int smem_sm = 0, smem_rsv = 0;
-                LRX_CUDA_CHECK(cudaDeviceGetAttribute(&smem_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev),
-                               "shared memory per SM");
-                LRX_CUDA_CHECK(cudaDeviceGetAttribute(&smem_rsv, cudaDevAttrReservedSharedMemoryPerBlock, dev),
-                               "reserved shared memory per block");
-                m7_blocks = static_cast<int>(std::max(1LL, std::min(2LL, smem_sm / (m7_smem + smem_rsv))));
-            }
             if (blk == ns && nsr == ns && cc_major >= 8 && tile_tables_pay(ns)) {
                 const TilePlan tt = tile_table_plan(dev, kp.tr, static_cast<long long>(sso) * g.rs() * 16, nk, ns, 1,
                                                     false);
@@ -3362,6 +3346,15 @@ static ffi::Error build(int mode, int nkx, int nky, int nkz, int ns, bool f32,
             // runs the chain), when its static pinfo[2][TPP] (16 B a pair) fits beside the tile.
             m7_f = (kf_tabs && m7_tp == 0 && blk == ns && ns <= 2 &&
                     m7_smem + 32LL * (m7_tr / sso) <= smem_optin) ? 1 : 0;
+            if (!tile_tables_pay(ns)) {
+                int smem_sm = 0, smem_rsv = 0;
+                LRX_CUDA_CHECK(cudaDeviceGetAttribute(&smem_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev),
+                               "shared memory per SM");
+                LRX_CUDA_CHECK(cudaDeviceGetAttribute(&smem_rsv, cudaDevAttrReservedSharedMemoryPerBlock, dev),
+                               "reserved shared memory per block");
+                const long long m7_stat = m7_f ? 32LL * (m7_tr / sso) : 0;
+                m7_blocks = static_cast<int>(std::max(1LL, std::min(2LL, smem_sm / (m7_smem + m7_stat + smem_rsv))));
+            }
         }
         rb = m7_tr;
     }
@@ -3608,26 +3601,41 @@ static ffi::Error build(int mode, int nkx, int nky, int nkz, int ns, bool f32,
         b.grid_cap = static_cast<long long>(sms) * plane_minb;
     }
     b.compile_ms = ms;
-    // Mode 10 always sets the dynamic limit: its static tables count against the
-    // 48 KiB default too, so a plane just under 48 KiB would fail at launch.
-    if (b.smem > 49152 || b.smem2 > 49152 || b.smem3 > 49152 || mode == 10) {
-        cr = api.FuncSetAttribute(b.fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                                  std::max(b.smem, std::max(b.smem2, b.smem3)));
-        if (cr == CUDA_SUCCESS && b.fn3)
-            cr = api.FuncSetAttribute(b.fn3, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, b.smem3);
-        if (cr == CUDA_SUCCESS && mode == 7 && b.fn2 && b.smem2 > 0)
-            cr = api.FuncSetAttribute(b.fn2, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, b.smem2);
-        if (cr == CUDA_SUCCESS && mode == 8 && b.fn2 && b.smem3 > 0)       // W_R's plane on the heavy entry
-            cr = api.FuncSetAttribute(b.fn2, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, b.smem3);
-        if (cr != CUDA_SUCCESS && mode == 10) {
+    // Query each entry's actual static shared memory (CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES) so
+    // dynamic + static is checked against both the 48 KiB default and smem_optin per entry.
+    auto set_smem = [&](CUfunction fn, int dyn) -> ffi::Error {
+        if (!fn || (dyn <= 0 && mode != 10)) return ffi::Error::Success();
+        int stat_smem = 0;
+        CUresult gr = api.FuncGetAttribute(&stat_smem, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, fn);
+        if (gr != CUDA_SUCCESS) return sticky("cuFuncGetAttribute", err_string(gr));
+        const long long total = static_cast<long long>(dyn) + stat_smem;
+        if (total > smem_optin) {
             std::ostringstream os;
-            os << "GATE mathdx-plane-residency: got plane (" << nkx << "," << nky << "), " << b.smem
-               << " B of dynamic shared memory (+ ~" << plane_static << " B static) that this device refused ("
-               << err_string(cr) << "); want <= " << smem_optin << " B in all; fix: "
-                  "ffi.fft.make_plane_fft_gather routes such a plane to the XLA route at plan build";
-            return sticky("cuFuncSetAttribute", os.str(), ffi::ErrorCode::kInvalidArgument);
+            os << (mode == 10 ? "GATE mathdx-plane-residency" : "GATE mathdx-kconv-residency")
+               << ": got " << dyn << " B dynamic + " << stat_smem << " B static = " << total
+               << " B shared memory; want <= " << smem_optin << " B of opt-in shared memory on this device";
+            return sticky("residency", os.str(), ffi::ErrorCode::kInvalidArgument);
         }
-        if (cr != CUDA_SUCCESS) return sticky("cuFuncSetAttribute", err_string(cr));
+        if (total > 49152 || mode == 10) {
+            CUresult sr = api.FuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, dyn);
+            if (sr != CUDA_SUCCESS && mode == 10) {
+                std::ostringstream os;
+                os << "GATE mathdx-plane-residency: got plane (" << nkx << "," << nky << "), " << dyn
+                   << " B of dynamic shared memory (+ " << stat_smem << " B static) that this device refused ("
+                   << err_string(sr) << "); want <= " << smem_optin << " B in all; fix: "
+                      "ffi.fft.make_plane_fft_gather routes such a plane to the XLA route at plan build";
+                return sticky("cuFuncSetAttribute", os.str(), ffi::ErrorCode::kInvalidArgument);
+            }
+            if (sr != CUDA_SUCCESS) return sticky("cuFuncSetAttribute", err_string(sr));
+        }
+        return ffi::Error::Success();
+    };
+    if (auto se = set_smem(b.fn, b.smem); !se.success()) return se;
+    if (b.fn2) {
+        if (auto se = set_smem(b.fn2, mode == 8 ? b.smem3 : b.smem2); !se.success()) return se;
+    }
+    if (b.fn3) {
+        if (auto se = set_smem(b.fn3, b.smem3); !se.success()) return se;
     }
     // Modes 11 (two blocks per SM) and 7: a shared-memory carveout that holds every planned block,
     // so the driver does not pick a split that holds one block fewer (a hint; residency is
@@ -3652,6 +3660,11 @@ static ffi::Error build(int mode, int nkx, int nky, int nkz, int ns, bool f32,
     return ffi::Error::Success();
 }
 
+static bool has_shape(const ffi::AnyBuffer& x, ffi::DataType t, std::initializer_list<int64_t> dims) {
+    auto d = x.dimensions();
+    return x.element_type() == t && d.size() == dims.size() && std::equal(d.begin(), d.end(), dims.begin());
+}
+
 static bool pack_attrs(ffi::Span<const int64_t> perm, ffi::Span<const int64_t> phase, int64_t ns,
                        const char* side, unsigned long long* pp, unsigned long long* hp, std::string* why) {
     if (perm.size() != static_cast<size_t>(ns) || phase.size() != static_cast<size_t>(ns)) {
@@ -3666,6 +3679,23 @@ static bool pack_attrs(ffi::Span<const int64_t> perm, ffi::Span<const int64_t> p
         seen |= 1u << perm[i];
         *pp |= static_cast<unsigned long long>(perm[i]) << (4 * i);
         *hp |= static_cast<unsigned long long>(phase[i]) << (2 * i);
+    }
+    return true;
+}
+
+static bool pack_vertices(ffi::Span<const int64_t> perm, ffi::Span<const int64_t> phase, int64_t count,
+                          int64_t ns, const char* side, unsigned long long* pp, unsigned long long* hp,
+                          std::string* why) {
+    if (perm.size() != static_cast<size_t>(count * ns) || phase.size() != static_cast<size_t>(count * ns)) {
+        *why = std::string(side) + " perm/phase lengths != (vertices * ns)"; return false;
+    }
+    for (int64_t i = 0; i < count; ++i) {
+        unsigned long long p1 = 0, h1 = 0;
+        if (!pack_attrs(ffi::Span<const int64_t>(perm.begin() + i * ns, ns),
+                        ffi::Span<const int64_t>(phase.begin() + i * ns, ns), ns, side, &p1, &h1, why))
+            return false;
+        *pp |= p1 << (16 * i);
+        *hp |= h1 << (8 * i);
     }
     return true;
 }
@@ -3763,19 +3793,15 @@ static ffi::Error ParentDispatch(
     const auto ad = A.dimensions();
     if (ad.size() != 5) return fail("parent contract", "D must have rank 5", ffi::ErrorCode::kInvalidArgument);
     const int64_t nk = nkx * nky * nkz, ns = ad[1], mu = ad[2], nu = ad[4];
-    auto shape = [](ffi::AnyBuffer x, ffi::DataType t, std::vector<int64_t> dims) {
-        auto d = x.dimensions();
-        return x.element_type() == t && d.size() == dims.size() && std::equal(d.begin(), d.end(), dims.begin());
-    };
     auto ld = left.dimensions();
     const int64_t ops = ld.size() == 2 ? ld[0] : 0;
     if ((centroid_major != 0 && centroid_major != 1) || mu < 1 || nu < 1 || ops < 1 ||
-        !shape(irr, ffi::DataType::S32, {nk}) || !shape(sym, ffi::DataType::S32, {nk}) ||
-        !shape(trs, ffi::DataType::S32, {nk}) || !shape(left, ffi::DataType::S32, {ops, mu}) ||
-        !shape(right, ffi::DataType::S32, {ops, nu}) || !shape(L, ffi::DataType::F64, {ops, mu, 3}) ||
-        !shape(R, ffi::DataType::F64, {ops, nu, 3}) || !shape(q, ffi::DataType::F64, {ad[0], 3}) ||
-        !shape(coef_l, ffi::DataType::C128, {nk, ns * ns, ns * ns}) ||
-        !shape(coef_r, ffi::DataType::C128, {nk, ns * ns, ns * ns}))
+        !has_shape(irr, ffi::DataType::S32, {nk}) || !has_shape(sym, ffi::DataType::S32, {nk}) ||
+        !has_shape(trs, ffi::DataType::S32, {nk}) || !has_shape(left, ffi::DataType::S32, {ops, mu}) ||
+        !has_shape(right, ffi::DataType::S32, {ops, nu}) || !has_shape(L, ffi::DataType::F64, {ops, mu, 3}) ||
+        !has_shape(R, ffi::DataType::F64, {ops, nu, 3}) || !has_shape(q, ffi::DataType::F64, {ad[0], 3}) ||
+        !has_shape(coef_l, ffi::DataType::C128, {nk, ns * ns, ns * ns}) ||
+        !has_shape(coef_r, ffi::DataType::C128, {nk, ns * ns, ns * ns}))
         return fail("parent tables", "typed table shape/dtype mismatch", ffi::ErrorCode::kInvalidArgument);
     ParentTables t{static_cast<const int*>(irr.untyped_data()), static_cast<const int*>(sym.untyped_data()),
                    static_cast<const int*>(left.untyped_data()), static_cast<const int*>(right.untyped_data()),
@@ -3915,20 +3941,16 @@ static ffi::Error KleadUnfoldImpl(
         return bad(os.str());
     }
     const int64_t nk = nkx * nky * nkz;
-    auto is = [](ffi::AnyBuffer x, ffi::DataType t, std::vector<int64_t> dims) {
-        auto d = x.dimensions();
-        return x.element_type() == t && d.size() == dims.size() && std::equal(d.begin(), d.end(), dims.begin());
-    };
     const auto gd = Gp.dimensions(), sd = spin.dimensions();
     if (gd.size() != 3 || sd.size() != 3) return bad("want Gp (n_parent, ml, nl) and spin (nk, ns, ns)");
     const int64_t np = gd[0], ml = gd[1], nl = gd[2], ns = sd[1];
     const int64_t nx = (ns > 0 && bx > 0) ? xn * bx : (ns > 0 ? ml / ns : 0);   // stored x rows
     const auto C = ffi::DataType::C128, I = ffi::DataType::S32;
     if ((ns != 1 && ns != 2 && ns != 4) || ml % ns || nl % ns || np < 1 ||
-        !is(Gp, C, {np, ml, nl}) || !is(Gt, C, {np, ml, nl}) || !is(row, I, {nk}) || !is(trs, I, {nk}) ||
-        !is(lsrc, I, {nk, ml}) || !is(rsrc, I, {nk, nl}) || !is(mph, C, {nk, ml}) || !is(nph, C, {nk, nl}) ||
-        !is(spin, C, {nk, ns, ns}) || !is(V, C, {nk, ml / ns, nl / ns}) ||
-        (kout != nullptr && !is(*kout, I, {nk})) ||
+        !has_shape(Gp, C, {np, ml, nl}) || !has_shape(Gt, C, {np, ml, nl}) || !has_shape(row, I, {nk}) || !has_shape(trs, I, {nk}) ||
+        !has_shape(lsrc, I, {nk, ml}) || !has_shape(rsrc, I, {nk, nl}) || !has_shape(mph, C, {nk, ml}) || !has_shape(nph, C, {nk, nl}) ||
+        !has_shape(spin, C, {nk, ns, ns}) || !has_shape(V, C, {nk, ml / ns, nl / ns}) ||
+        (kout != nullptr && !has_shape(*kout, I, {nk})) ||
         !(U->element_type() == C && U->dimensions().size() == 5 && U->dimensions()[0] >= 1 &&
           (kout != nullptr || U->dimensions()[0] == nk) &&
           U->dimensions()[1] == (spin_block ? spin_block : ns) && U->dimensions()[2] == nx &&
@@ -3944,7 +3966,7 @@ static ffi::Error KleadUnfoldImpl(
     // pieces [x0, x0 + bx) at stride xs do not overlap and start inside the tile.
     if (bx < 0 || (bx > 0 && (d != ns || xn < 1 || x0 < 0 || xs < x0 + bx || x0 >= ml / ns)))
         return bad("want the x block 0 <= x0 < ml/ns, bx >= 1, x0 + bx <= xs, xn >= 1, whole spin group");
-    if (lkf && !(is(*lkf, I, {ml / ns, nk, ns}) && rkf && is(*rkf, I, {nl / ns, nk, ns})))
+    if (lkf && !(has_shape(*lkf, I, {ml / ns, nk, ns}) && rkf && has_shape(*rkf, I, {nl / ns, nk, ns})))
         return bad("want s32 lkf (ml/ns, nk, ns) and rkf (nl/ns, nk, ns): lsrc / rsrc k-fastest");
     const int64_t pairs = nx * (nl / ns);
     if (pairs == 0) return ffi::Error::Success();
@@ -3953,6 +3975,8 @@ static ffi::Error KleadUnfoldImpl(
                          static_cast<int>(ns), false, mathdx_root, cubin_dir, &k, 0,
                          (d == ns ? 0 : static_cast<int>(d)) | (live ? kLiveBit : 0) | (lkf ? kKfBit : 0));
     if (!e.success()) return e;
+    if (k->arm == 0 && (ml >= (1LL << 31) || nl >= (1LL << 31) || nx >= (1LL << 31)))
+        return bad("single-arm unfold indexes local centroids in 32 bits; want ml, nl and stored x rows below 2^31");
     if (k->m7s && (ml * nl >= (1LL << 31) || nk * std::max(ml, nl) >= (1LL << 31)))
         return bad("the split arm's gather indexes a parent tile and the (nk, m) tables in 32 bits; want "
                    "ml * nl and nk * max(ml, nl) below 2^31");
@@ -4131,10 +4155,6 @@ static ffi::Error KleadLorentzImpl(
         return bad(os.str());
     }
     const int64_t nk = nkx * nky * nkz;
-    auto is = [](ffi::AnyBuffer x, ffi::DataType t, std::vector<int64_t> dims) {
-        auto d = x.dimensions();
-        return x.element_type() == t && d.size() == dims.size() && std::equal(d.begin(), d.end(), dims.begin());
-    };
     const auto gd = Gp.dimensions(), sd = spin.dimensions();
     if (gd.size() != 3 || sd.size() != 3)
         return bad("want Gp (n_parent, ml, nl) and spin (nk, ns, ns)");
@@ -4158,20 +4178,20 @@ static ffi::Error KleadLorentzImpl(
     const auto C = ffi::DataType::C128, I = ffi::DataType::S32;
     if (W != nullptr) {
         const int64_t wl = (ml / std::max<int64_t>(ns, 1)) * na, wr = (nl / std::max<int64_t>(ns, 1)) * nb;
-        if (na < 1 || na > 4 || nb < 1 || nb > 4 || nwq < 1 || !is(W->Wp, C, {nwq, wl, wr}) ||
-            !is(W->Wt, C, {nwq, wl, wr}) || !is(W->row, I, {nk}) || !is(W->trs, I, {nk}) ||
-            !is(W->lsrc, I, {nk, wl}) || !is(W->rsrc, I, {nk, wr}) || !is(W->mph, C, {nk, wl}) ||
-            !is(W->nph, C, {nk, wr}) || !is(W->spin_l, C, {nk, na, na}) || !is(W->spin_r, C, {nk, nb, nb}))
+        if (na < 1 || na > 4 || nb < 1 || nb > 4 || nwq < 1 || !has_shape(W->Wp, C, {nwq, wl, wr}) ||
+            !has_shape(W->Wt, C, {nwq, wl, wr}) || !has_shape(W->row, I, {nk}) || !has_shape(W->trs, I, {nk}) ||
+            !has_shape(W->lsrc, I, {nk, wl}) || !has_shape(W->rsrc, I, {nk, wr}) || !has_shape(W->mph, C, {nk, wl}) ||
+            !has_shape(W->nph, C, {nk, wr}) || !has_shape(W->spin_l, C, {nk, na, na}) || !has_shape(W->spin_r, C, {nk, nb, nb}))
             return bad("want c128 Wp=Wt (nq_irr, mx*nA, my*nB) on the Green's pair grid; s32 wrow, wtrs (nk), "
                        "wlsrc (nk, mx*nA), wrsrc (nk, my*nB); c128 wmph, wnph, spin_l (nk,nA,nA), "
                        "spin_r (nk,nB,nB) with nA, nB in [1,4]");
     }
     if ((ns != 1 && ns != 2 && ns != 4) || ml % ns || nl % ns || np < 1 || na < 1 || na > 4 || nb < 1 ||
-        nb > 4 || !is(Gp, C, {np, ml, nl}) || !is(Gt, C, {np, ml, nl}) || !is(row, I, {nk}) ||
-        !is(trs, I, {nk}) || !is(lsrc, I, {nk, ml}) || !is(rsrc, I, {nk, nl}) || !is(mph, C, {nk, ml}) ||
-        !is(nph, C, {nk, nl}) || !is(spin, C, {nk, ns, ns}) ||
-        (W == nullptr && !is(V, C, {nk, ml / ns, na, nl / ns, nb})) ||
-        (kout != nullptr && !is(*kout, I, {nk})) ||
+        nb > 4 || !has_shape(Gp, C, {np, ml, nl}) || !has_shape(Gt, C, {np, ml, nl}) || !has_shape(row, I, {nk}) ||
+        !has_shape(trs, I, {nk}) || !has_shape(lsrc, I, {nk, ml}) || !has_shape(rsrc, I, {nk, nl}) || !has_shape(mph, C, {nk, ml}) ||
+        !has_shape(nph, C, {nk, nl}) || !has_shape(spin, C, {nk, ns, ns}) ||
+        (W == nullptr && !has_shape(V, C, {nk, ml / ns, na, nl / ns, nb})) ||
+        (kout != nullptr && !has_shape(*kout, I, {nk})) ||
         !(U->element_type() == C && U->dimensions().size() == 5 && U->dimensions()[0] >= 1 &&
           (kout != nullptr || U->dimensions()[0] == nk) &&
           U->dimensions()[1] == ns && U->dimensions()[2] == ml / ns && U->dimensions()[3] == ns &&
@@ -4181,23 +4201,8 @@ static ffi::Error KleadLorentzImpl(
                    "[1,4]; U (n_out,ns,ml/ns,ns,nl/ns), n_out = nk without kout");
     LorentzTab v{};
     std::string why;
-    auto pack = [&](ffi::Span<const int64_t> perm, ffi::Span<const int64_t> phase, int64_t count,
-                    const char* side, unsigned long long* pp, unsigned long long* hp) {
-        if (perm.size() != static_cast<size_t>(count * ns) || phase.size() != static_cast<size_t>(count * ns)) {
-            why = std::string(side) + " perm/phase lengths != (vertices * ns)"; return false;
-        }
-        for (int64_t i = 0; i < count; ++i) {
-            unsigned long long p1 = 0, h1 = 0;
-            if (!pack_attrs(ffi::Span<const int64_t>(perm.begin() + i * ns, ns),
-                            ffi::Span<const int64_t>(phase.begin() + i * ns, ns), ns, side, &p1, &h1, &why))
-                return false;
-            *pp |= p1 << (16 * i);
-            *hp |= h1 << (8 * i);
-        }
-        return true;
-    };
-    if (!pack(perm_l, phase_l, na, "left", &v.perm_l, &v.phase_l) ||
-        !pack(perm_r, phase_r, nb, "right", &v.perm_r, &v.phase_r))
+    if (!pack_vertices(perm_l, phase_l, na, ns, "left", &v.perm_l, &v.phase_l, &why) ||
+        !pack_vertices(perm_r, phase_r, nb, ns, "right", &v.perm_r, &v.phase_r, &why))
         return fail("vertex attributes", why, ffi::ErrorCode::kInvalidArgument);
     v.na = static_cast<int>(na); v.nb = static_cast<int>(nb);
     v.s_g = scale_g; v.s_f = scale_f; v.mult = mult;
@@ -4349,10 +4354,6 @@ static ffi::Error KleadUnfoldFftImpl(
         return bad(os.str());
     }
     const int64_t nk = nkx * nky * nkz;
-    auto is = [](ffi::AnyBuffer x, ffi::DataType t, std::vector<int64_t> dims) {
-        auto d = x.dimensions();
-        return x.element_type() == t && d.size() == dims.size() && std::equal(d.begin(), d.end(), dims.begin());
-    };
     const auto wd = Wp.dimensions(), ld = spin_l.dimensions(), rd = spin_r.dimensions();
     if (wd.size() != 3 || ld.size() != 3 || rd.size() != 3)
         return bad("want Wp (n_parent, ml, nl), spin_l (nk, nl_s, nl_s) and spin_r (nk, nr_s, nr_s)");
@@ -4360,9 +4361,9 @@ static ffi::Error KleadUnfoldFftImpl(
     const auto C = ffi::DataType::C128, I = ffi::DataType::S32;
     if (nsl < 1 || nsl > 4 || nsr < 1 || nsr > 4 || ml % nsl || nl % nsr || np < 1 ||
         (conj_trs != 0 && conj_trs != 1) ||
-        !is(Wp, C, {np, ml, nl}) || !is(Wt, C, {np, ml, nl}) || !is(row, I, {nk}) || !is(trs, I, {nk}) ||
-        !is(lsrc, I, {nk, ml}) || !is(rsrc, I, {nk, nl}) || !is(mph, C, {nk, ml}) || !is(nph, C, {nk, nl}) ||
-        !is(spin_l, C, {nk, nsl, nsl}) || !is(spin_r, C, {nk, nsr, nsr}) || !is(*Y, C, {nk, ml, nl}))
+        !has_shape(Wp, C, {np, ml, nl}) || !has_shape(Wt, C, {np, ml, nl}) || !has_shape(row, I, {nk}) || !has_shape(trs, I, {nk}) ||
+        !has_shape(lsrc, I, {nk, ml}) || !has_shape(rsrc, I, {nk, nl}) || !has_shape(mph, C, {nk, ml}) || !has_shape(nph, C, {nk, nl}) ||
+        !has_shape(spin_l, C, {nk, nsl, nsl}) || !has_shape(spin_r, C, {nk, nsr, nsr}) || !has_shape(*Y, C, {nk, ml, nl}))
         return bad("want c128 Wp=Wt (np,ml,nl); s32 row,trs (nk), lsrc (nk,ml), rsrc (nk,nl); c128 "
                    "mph (nk,ml), nph (nk,nl), spin_l (nk,nl_s,nl_s), spin_r (nk,nr_s,nr_s) with "
                    "nl_s, nr_s in [1,4]; Y (nk,ml,nl); conj_trs 0|1");
@@ -4457,10 +4458,6 @@ static ffi::Error KleadChiUnfoldImpl(
         return bad(os.str());
     }
     const int64_t nk = nkx * nky * nkz;
-    auto is = [](ffi::AnyBuffer x, ffi::DataType t, std::vector<int64_t> dims) {
-        auto d = x.dimensions();
-        return x.element_type() == t && d.size() == dims.size() && std::equal(d.begin(), d.end(), dims.begin());
-    };
     // The write protocol (make_kconv_chi_unfold's acc=None, ffi.fft._CHI_WRITE_PLACEHOLDER): acc_in
     // is a rank-1 one-element placeholder, not aliased, and the result is the full (n_out, nk, mx, my);
     // the call writes acc = alpha * chi_tau and reads no prior value.  Any other acc_in must have the
@@ -4483,35 +4480,21 @@ static ffi::Error KleadChiUnfoldImpl(
     const auto C = ffi::DataType::C128, I = ffi::DataType::S32;
     if ((ns != 1 && ns != 2 && ns != 4) || ml % ns || nl % ns || np < 1 || n_out < 1 ||
         (conj_trs != 0 && conj_trs != 2) || (complete != 0 && complete != 1) ||
-        !is(Gv, C, {np, ml, nl}) || !is(Gvt, C, {np, ml, nl}) || !is(Gc, C, {np, ml, nl}) ||
-        !is(Gct, C, {np, ml, nl}) || !is(row, I, {nk}) || !is(trs, I, {nk}) || !is(lsrc, I, {nk, ml}) ||
-        !is(rsrc, I, {nk, nl}) || !is(mph, C, {nk, ml}) || !is(nph, C, {nk, nl}) || !is(spin, C, {nk, ns, ns}) ||
-        !is(alpha, C, {n_out}) || (!overwrite && !is(acc_in, C, {n_ch * n_out, nk, ml / ns, nl / ns})) ||
-        !is(*acc, C, {n_ch * n_out, qsel ? nsel : nk, ml / ns, nl / ns}) || (qsel && (vtx || n_out != 1)))
+        !has_shape(Gv, C, {np, ml, nl}) || !has_shape(Gvt, C, {np, ml, nl}) || !has_shape(Gc, C, {np, ml, nl}) ||
+        !has_shape(Gct, C, {np, ml, nl}) || !has_shape(row, I, {nk}) || !has_shape(trs, I, {nk}) || !has_shape(lsrc, I, {nk, ml}) ||
+        !has_shape(rsrc, I, {nk, nl}) || !has_shape(mph, C, {nk, ml}) || !has_shape(nph, C, {nk, nl}) || !has_shape(spin, C, {nk, ns, ns}) ||
+        !has_shape(alpha, C, {n_out}) || (!overwrite && !has_shape(acc_in, C, {n_ch * n_out, nk, ml / ns, nl / ns})) ||
+        !has_shape(*acc, C, {n_ch * n_out, qsel ? nsel : nk, ml / ns, nl / ns}) || (qsel && (vtx || n_out != 1)))
         return bad("want c128 Gv=Gvt=Gc=Gct (np,ml,nl); s32 row,trs (nk), lsrc (nk,ml), rsrc (nk,nl); c128 "
                    "mph (nk,ml), nph (nk,nl), spin (nk,ns,ns), alpha (n_out,), acc (n_out,nk,ml/ns,nl/ns); "
                    "conj_trs 0 (partner tiles) | 2 (the partner is conj(G)); complete 0|1");
-    if (sgn_c && !is(*sgn_c, ffi::DataType::F64, {nk}))
+    if (sgn_c && !has_shape(*sgn_c, ffi::DataType::F64, {nk}))
         return bad("want the Gc sign (nk,) f64");
     unsigned long long vpl = 0, vhl = 0, vpr = 0, vhr = 0;
     if (vtx) {
         std::string why;
-        auto pack = [&](ffi::Span<const int64_t> perm, ffi::Span<const int64_t> phase, int64_t count,
-                        const char* side, unsigned long long* pp, unsigned long long* hp) {
-            if (perm.size() != static_cast<size_t>(count * ns) || phase.size() != static_cast<size_t>(count * ns)) {
-                why = std::string(side) + " perm/phase lengths != (vertices * ns)"; return false;
-            }
-            for (int64_t i = 0; i < count; ++i) {
-                unsigned long long p1 = 0, h1 = 0;
-                if (!pack_attrs(ffi::Span<const int64_t>(perm.begin() + i * ns, ns),
-                                ffi::Span<const int64_t>(phase.begin() + i * ns, ns), ns, side, &p1, &h1, &why))
-                    return false;
-                *pp |= p1 << (16 * i);
-                *hp |= h1 << (8 * i);
-            }
-            return true;
-        };
-        if (!pack(perm_l, phase_l, na, "left", &vpl, &vhl) || !pack(perm_r, phase_r, nb, "right", &vpr, &vhr))
+        if (!pack_vertices(perm_l, phase_l, na, ns, "left", &vpl, &vhl, &why) ||
+            !pack_vertices(perm_r, phase_r, nb, ns, "right", &vpr, &vhr, &why))
             return bad(why);
     }
     const int64_t my = nl / ns, pairs = (ml / ns) * my;
@@ -4522,6 +4505,10 @@ static ffi::Error KleadChiUnfoldImpl(
                          static_cast<int>(ns), false, mathdx_root, cubin_dir, &k, 0,
                          (static_cast<int>(complete) + (vtx ? 2 : 0) + (qsel ? 4 : 0)) | (live ? kLiveBit : 0));
     if (!e.success()) return e;
+    if (k->m11f && (ml >= (1LL << 31) || nl >= (1LL << 31) || n_out >= (1LL << 31) ||
+                    nsel >= (1LL << 31) / std::max<int64_t>(1, k->tr / (2 * ns * ns))))
+        return bad("m11f/m11q indexes local centroids and tile items in 32 bits; want ml, nl, n_out and "
+                   "tile*nsel below 2^31");
     if (qsel && !k->m11f)
         return fail("klead chi unfold q", "GATE mathdx-kconv-chi-q: the q-row store runs on the fused single arm "
                     "only (n_s <= 2, a pair's 2 n_s^2 columns in the opt-in shared memory); fix: "

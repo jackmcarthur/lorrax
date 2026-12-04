@@ -2009,6 +2009,13 @@ def make_local_kfft_klead(mesh: Mesh, kgrid, *, kind: str, norm: str | None) -> 
     kg = _check_kgrid(kgrid, kconv_backend(mesh, kgrid))
     nk = kg[0] * kg[1] * kg[2]
     scale = ffi_fft_scale(kind, norm, nk)
+    if nk == 1:
+        def _gamma(x):
+            _check_complex(x)
+            if x.ndim < 1 or int(x.shape[0]) != 1:
+                raise ValueError(f"k-leading transform expects leading axis nk=1; got {x.shape}")
+            return x
+        return _gamma
     if kconv_backend(mesh, kgrid) == "mathdx":
         _require_target(KFFT_KLEAD_TARGET, "CUDA")
 
@@ -2772,7 +2779,9 @@ def make_kconv_klead_unfold(mesh: Mesh, kgrid, tables, *, store_rows, norm: str 
     si, sf = ffi_fft_scale("ifftn", norm, nk), ffi_fft_scale("fftn", norm, nk)
     stores_rows_in_kernel = False
     if kconv_backend(mesh, kgrid) == "mathdx":
-        _require_target(KCONV_KLEAD_UNFOLD_TARGET, "CUDA")
+        use_kf = ns <= 2 and klead_unfold_scratch_bytes(kg, ns, 1) == 0
+        target = KCONV_KLEAD_UNFOLD_TARGET if use_kf else "lorrax_mathdx_kconv_klead_unfold_xblock"
+        _require_target(target, "CUDA")
         stores_rows_in_kernel = True
         attrs = dict(nkx=np.int64(kg[0]), nky=np.int64(kg[1]), nkz=np.int64(kg[2]),
                      scale=np.float64(si * sf * float(mult)), **_mathdx_common())
@@ -2782,10 +2791,11 @@ def make_kconv_klead_unfold(mesh: Mesh, kgrid, tables, *, store_rows, norm: str 
             x0, bx, xs, xn = (0, 0, 0, 0) if block is None else block
             flat = lambda a: a.reshape(n_par, mx * ns, my * ns)
             out = jax.ShapeDtypeStruct((n_out, ns, xn * bx if bx else mx, ns, my), g.dtype)
-            return jax.ffi.ffi_call(KCONV_KLEAD_UNFOLD_TARGET, out)(
+            kf_args = (klead_unfold_kf(t.lsrc, ns), klead_unfold_kf(t.rsrc, ns)) if use_kf else ()
+            return jax.ffi.ffi_call(target, out)(
                 flat(g), flat(gt), t.row, t.trs, t.lsrc, t.rsrc, t.mph, t.nph, t.spin,
-                jnp.asarray(kout), v_r, klead_unfold_kf(t.lsrc, ns), klead_unfold_kf(t.rsrc, ns),
-                *(() if live is None else (live,)), conj_src=np.int64(bool(conj_src)),
+                jnp.asarray(kout), v_r, *kf_args, *(() if live is None else (live,)),
+                conj_src=np.int64(bool(conj_src)),
                 x0=np.int64(x0), bx=np.int64(bx), xs=np.int64(xs), xn=np.int64(xn), **attrs)
     elif (kbox := rocm_kbox_target(mesh, kg, "kconv_klead_unfold", ns)) is not None:
         stores_rows_in_kernel = True

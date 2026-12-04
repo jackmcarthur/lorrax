@@ -93,6 +93,7 @@ struct DriverApi {
     CUresult (*CtxGetCurrent)(CUcontext*) = nullptr;
     CUresult (*GetErrorString)(CUresult, const char**) = nullptr;
     CUresult (*FuncSetAttribute)(CUfunction, int, int) = nullptr;
+    CUresult (*FuncGetAttribute)(int*, int, CUfunction) = nullptr;
 #endif
     bool ok = false;
     std::string err;
@@ -112,6 +113,7 @@ struct Program {
     std::vector<std::string> includes;                           // -I directories (not keyed)
     std::vector<std::string> version_files;                      // toolchain version headers
     std::string extra_key;                                       // hashed last
+    std::string header_stage_dir;                                // optional node-local header stage awaiting .complete
     const char* kernel = nullptr;                                // entry point
     std::vector<const char*> entries;                            // further entry points
 };
