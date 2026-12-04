@@ -248,9 +248,15 @@ std::string toolkit_include(std::string* why) {
 }
 
 // The nvidia-mathdx wheel's dist-info directory name(s) beside `root`
-// (<site>/nvidia/mathdx -> <site>/nvidia_mathdx-<version>.dist-info): one
-// listing of one directory; "" when the headers are not a wheel install.
+// (<site>/nvidia/mathdx -> <site>/nvidia_mathdx-<version>.dist-info): cached
+// once per `root` so repeated mathdx_toolchain calls do not rescan site-packages
+// on CFS/Lustre.  "" when the headers are not a wheel install.
 static std::string mathdx_dist_info(const std::string& root) {
+    static std::mutex mu;
+    static std::map<std::string, std::string> cache;
+    std::lock_guard<std::mutex> lock(mu);
+    auto it = cache.find(root);
+    if (it != cache.end()) return it->second;
     const std::string site = root + "/../..";
     DIR* d = opendir(site.c_str());
     if (!d) return "";
@@ -264,6 +270,7 @@ static std::string mathdx_dist_info(const std::string& root) {
     std::sort(names.begin(), names.end());
     std::string out;
     for (const auto& n : names) out += n + ";";
+    cache.emplace(root, out);
     return out;
 }
 
@@ -329,11 +336,22 @@ static bool await_header_stage(const std::string& stage, bool no_cutlass) {
     return header_stage_ready(stage, no_cutlass);
 }
 
+static std::string cccl_version_file(const std::string& cuda_inc) {
+    static std::mutex mu;
+    static std::map<std::string, std::string> cache;
+    std::lock_guard<std::mutex> lock(mu);
+    auto it = cache.find(cuda_inc);
+    if (it != cache.end()) return it->second;
+    const std::string nested = cuda_inc + "/cccl/cuda/std/__cccl/version.h";
+    const std::string resolved = exists(nested) ? nested : cuda_inc + "/cuda/std/__cccl/version.h";
+    cache.emplace(cuda_inc, resolved);
+    return resolved;
+}
+
 void mathdx_toolchain(const std::string& root, const std::string& cuda_inc, const char* dx,
                       Program* p) {
     const std::string inc = root + "/include", cutlass = root + "/external/cutlass/include";
-    const std::string cccl = exists(cuda_inc + "/cccl/cuda/std/__cccl/version.h")
-        ? cuda_inc + "/cccl/cuda/std/__cccl/version.h" : cuda_inc + "/cuda/std/__cccl/version.h";
+    const std::string cccl = cccl_version_file(cuda_inc);
     const bool no_cutlass = std::string_view(dx) == "cufftdx" &&
         std::find(p->defs.begin(), p->defs.end(), "-DCUFFTDX_DISABLE_CUTLASS_DEPENDENCY") != p->defs.end();
     // NVRTC opens ~2900 headers per build through these -I paths; a node-local copy of the same
@@ -382,6 +400,24 @@ static std::string rtc_identity(const std::string& path) {
     return id;
 }
 
+// Cache non-empty immutable toolchain version header contents per path so warm
+// cubin lookups do not re-open 4 header files on CFS/Lustre for every kernel.
+static std::string read_version_file_cached(const std::string& path) {
+    static std::mutex mu;
+    static std::map<std::string, std::string> cache;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        auto it = cache.find(path);
+        if (it != cache.end()) return it->second;
+    }
+    std::string text = read_file(path);
+    if (!text.empty()) {
+        std::lock_guard<std::mutex> lock(mu);
+        cache.emplace(path, text);
+    }
+    return text;
+}
+
 uint64_t key(const Program& p, std::string* missing) {
     const RtcApi& rtc = rtc_api();
     int rtc_major = 0, rtc_minor = 0;
@@ -390,7 +426,7 @@ uint64_t key(const Program& p, std::string* missing) {
     for (const auto& hd : p.headers) h = fnv1a(hd.second, fnv1a("\x1d", h));
     for (const auto& d : p.defs) h = fnv1a(d, fnv1a("\x1f", h));
     for (const std::string& f : p.version_files) {
-        const std::string text = read_file(f);
+        const std::string text = read_version_file_cached(f);
         if (text.empty() && missing) *missing += (missing->empty() ? "" : ", ") + f;
         h = fnv1a(text, fnv1a("\x1e" + f.substr(f.find_last_of('/') + 1), h));
     }

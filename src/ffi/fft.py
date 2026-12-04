@@ -1345,18 +1345,172 @@ def _probe_kconv_jit(root: str, cubin_dir: str):
       forward=np.int64(1), mathdx_root=root, cubin_dir=cubin_dir)
 
 
+_FFI_FILE_SHA256_CACHE: dict[tuple[str, int, int], str] = {}
+
+
+def _file_sha256_cached(path: str) -> str:
+    """SHA-256 hex digest of ``path``, memoized by ``(realpath, mtime_ns, size)``."""
+    import hashlib
+    import os
+    if not path:
+        return ""
+    try:
+        real = os.path.realpath(path)
+        st = os.stat(real)
+    except OSError:
+        return ""
+    key = (real, int(st.st_mtime_ns), int(st.st_size))
+    hit = _FFI_FILE_SHA256_CACHE.get(key)
+    if hit is not None:
+        return hit
+    h = hashlib.sha256()
+    try:
+        with open(real, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+    except OSError:
+        return ""
+    digest = h.hexdigest()
+    _FFI_FILE_SHA256_CACHE[key] = digest
+    return digest
+
+
+def _kconv_nvrtc_version() -> str:
+    """Content identity of the active NVRTC toolchain (wheel version + runtime major.minor)."""
+    parts = []
+    try:
+        from importlib import metadata
+        for pkg in ("nvidia-cuda-nvrtc", "nvidia-cuda-nvrtc-cu13", "nvidia-cuda-nvrtc-cu12"):
+            try:
+                parts.append(f"{pkg}={metadata.version(pkg)}")
+            except metadata.PackageNotFoundError:
+                pass
+    except Exception:                                               # noqa: BLE001
+        pass
+    try:
+        import ctypes
+        from ffi.common import ffi_loader
+        lib_path = ffi_loader.loaded_lib_path("CUDA")
+        if lib_path:
+            noload = getattr(ctypes, "RTLD_NOLOAD", 0)
+            lib = ctypes.CDLL(lib_path, mode=noload)
+            if hasattr(lib, "nvrtcVersion"):
+                maj, minor = ctypes.c_int(0), ctypes.c_int(0)
+                lib.nvrtcVersion.argtypes = [ctypes.POINTER(ctypes.c_int),
+                                             ctypes.POINTER(ctypes.c_int)]
+                lib.nvrtcVersion.restype = ctypes.c_int
+                if lib.nvrtcVersion(ctypes.byref(maj), ctypes.byref(minor)) == 0:
+                    parts.append(f"runtime={maj.value}.{minor.value}")
+    except Exception:                                               # noqa: BLE001
+        pass
+    return "|".join(parts)
+
+
+def _kconv_ready_stamp_payload(dev) -> dict | None:
+    """Content key ``(sm_arch, mathdx_version, nvrtc_version, liblorrax_ffi_sha256)`` or None.
+
+    Returns ``None`` if any mandatory identity component cannot be determined,
+    so the probe runs fail-safe whenever the toolchain identity is incomplete.
+    """
+    import os
+    from importlib import metadata
+    from ffi.common import ffi_loader
+
+    sm_arch = str(getattr(dev, "compute_capability", "") or "").strip()
+    if not sm_arch:
+        return None
+    lib_path = ffi_loader.loaded_lib_path("CUDA")
+    if not lib_path:
+        for cand in ffi_loader._candidate_paths("CUDA"):
+            if cand.is_file():
+                lib_path = str(cand)
+                break
+    lib_sha = _file_sha256_cached(lib_path or "")
+    if not lib_sha:
+        return None
+    try:
+        wheel = metadata.version("nvidia-mathdx")
+    except metadata.PackageNotFoundError:
+        wheel = ""
+    hdr_sha = ""
+    try:
+        hdr = os.path.join(mathdx_root(), "include", "cufftdx", "cufftdx_version.hpp")
+        hdr_sha = _file_sha256_cached(hdr)[:16]
+    except Exception:                                               # noqa: BLE001
+        pass
+    mathdx_ver = f"{wheel}|{hdr_sha}" if (wheel or hdr_sha) else ""
+    nvrtc_ver = _kconv_nvrtc_version()
+    if not mathdx_ver or not nvrtc_ver:
+        return None
+    return {
+        "schema": 1,
+        "sm_arch": sm_arch,
+        "mathdx_version": mathdx_ver,
+        "nvrtc_version": nvrtc_ver,
+        "liblorrax_ffi_sha256": lib_sha,
+    }
+
+
+def _kconv_ready_stamp_path(cubin_dir: str, payload: dict) -> str:
+    import hashlib
+    import json
+    import os
+    digest = hashlib.sha256(
+        json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:24]
+    return os.path.join(cubin_dir, f".kconv_probe_ready_{digest}.json")
+
+
+def _has_valid_kconv_ready_stamp(cubin_dir: str, payload: dict | None) -> bool:
+    import json
+    if not cubin_dir or payload is None:
+        return False
+    path = _kconv_ready_stamp_path(cubin_dir, payload)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            stored = json.load(fh)
+        return isinstance(stored, dict) and stored == payload
+    except (OSError, ValueError):
+        return False
+
+
+def _write_kconv_ready_stamp(cubin_dir: str, payload: dict | None) -> None:
+    import json
+    import os
+    import uuid
+    if not cubin_dir or payload is None:
+        return
+    path = _kconv_ready_stamp_path(cubin_dir, payload)
+    tmp = f"{path}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    try:
+        os.makedirs(cubin_dir, exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, sort_keys=True)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
 def _probe_kconv_compile(mesh: Mesh) -> None:
     """Compile and run one tiny mathdx kernel (mode 3, k-grid 2x1x1) on this
     process's first mesh device (else its first local device), so a device the installed cuFFTDx cannot
     compile for is found at startup, not at the first k-convolution.  A failure
     raises ``GATE mathdx-probe`` naming the compute capability; :func:`require_kconv`
     catches it and every process demotes to the XLA backend, announced and recorded.
-    The cubin is disk-cached like every other."""
+    A content-keyed readiness stamp ``(sm_arch, mathdx_version, nvrtc_version,
+    liblorrax_ffi_sha256)`` in ``cubin_cache_dir()`` skips the throwaway probe on
+    subsequent runs with the exact same GPU and native toolchain."""
     local = [d for d in mesh.devices.flat if d.process_index == jax.process_index()]
     dev = local[0] if local else jax.local_devices()[0]
+    cubin_dir = cubin_cache_dir()
+    stamp_payload = _kconv_ready_stamp_payload(dev)
+    if _has_valid_kconv_ready_stamp(cubin_dir, stamp_payload):
+        return
     try:
         with jax.default_device(dev):
-            jax.block_until_ready(_probe_kconv_jit(mathdx_root(), cubin_cache_dir()))
+            jax.block_until_ready(_probe_kconv_jit(mathdx_root(), cubin_dir))
     except Exception as e:                                          # noqa: BLE001
         from importlib import metadata
         try:
@@ -1370,6 +1524,7 @@ def _probe_kconv_compile(mesh: Mesh) -> None:
             "for this device; why: cuFFTDx defines a fixed list of SM targets and the kernels "
             "are built by NVRTC for the device's own; fix: a nvidia-mathdx wheel that supports "
             f"this architecture. Cause: {e}") from e
+    _write_kconv_ready_stamp(cubin_dir, stamp_payload)
 
 
 def _cubin_cache_summary() -> str:

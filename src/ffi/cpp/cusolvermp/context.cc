@@ -355,6 +355,12 @@ void destroy_context(int64_t ctx_handle) {
     if (ctx_handle == 0) return;
     auto* ctx = reinterpret_cast<LorraxCusolverMpCtx*>(ctx_handle);
 
+    // Drain any asynchronous solver work on ctx->stream before tearing down
+    // cuBLASMp/cuSOLVERMp handles or releasing the persistent workspaces.
+    if (ctx->stream) {
+        (void)cudaStreamSynchronize(ctx->stream);
+    }
+
     // cuBLASMp first (it shares the CAL comm with cuSOLVERMp — tear down
     // the client handles before we destroy the comm underneath them).
     if (ctx->local_blas_handle) { cublasDestroy(ctx->local_blas_handle); ctx->local_blas_handle = nullptr; }
@@ -380,11 +386,17 @@ void destroy_context(int64_t ctx_handle) {
         cudaEventDestroy(ctx->active_subspace_ev_ctx_out);
         ctx->active_subspace_ev_ctx_out = nullptr;
     }
-    if (ctx->stream)   { cudaStreamDestroy(ctx->stream);         ctx->stream = nullptr; }
+    if (ctx->stream) {
+        (void)cudaStreamSynchronize(ctx->stream);
+        cudaStreamDestroy(ctx->stream);
+        ctx->stream = nullptr;
+    }
     if (ctx->nccl_comm){ ncclCommDestroy(ctx->nccl_comm);        ctx->nccl_comm = nullptr; }
     if (ctx->d_info)  { cudaFree(ctx->d_info);                   ctx->d_info = nullptr; }
     if (ctx->d_workspace) { cudaFree(ctx->d_workspace);          ctx->d_workspace = nullptr; }
+    ctx->d_workspace_bytes = 0;
     if (ctx->h_workspace) { free(ctx->h_workspace);              ctx->h_workspace = nullptr; }
+    ctx->h_workspace_bytes = 0;
 
     delete ctx;
 }
@@ -472,18 +484,72 @@ void ensure_cublasmp(LorraxCusolverMpCtx* ctx) {
 // Grow workspace on demand; preserves the larger allocation on future calls.
 void ensure_workspace(LorraxCusolverMpCtx* ctx, size_t d_need, size_t h_need) {
     if (d_need > ctx->d_workspace_bytes) {
-        if (ctx->d_workspace) cudaFree(ctx->d_workspace);
+        if (ctx->d_workspace) {
+            if (ctx->stream) {
+                throw_if_cuda(cudaStreamSynchronize(ctx->stream),
+                              "cudaStreamSynchronize(d_workspace grow)");
+            }
+            cudaFree(ctx->d_workspace);
+            ctx->d_workspace = nullptr;
+            ctx->d_workspace_bytes = 0;
+        }
         throw_if_cuda(cudaMalloc(&ctx->d_workspace, d_need),
                       "cudaMalloc(d_workspace)");
         ctx->d_workspace_bytes = d_need;
     }
     if (h_need > ctx->h_workspace_bytes) {
-        if (ctx->h_workspace) free(ctx->h_workspace);
+        if (ctx->h_workspace) {
+            if (ctx->stream) {
+                throw_if_cuda(cudaStreamSynchronize(ctx->stream),
+                              "cudaStreamSynchronize(h_workspace grow)");
+            }
+            free(ctx->h_workspace);
+            ctx->h_workspace = nullptr;
+            ctx->h_workspace_bytes = 0;
+        }
         ctx->h_workspace = malloc(h_need);
         if (!ctx->h_workspace)
             throw std::runtime_error("malloc(h_workspace) failed");
         ctx->h_workspace_bytes = h_need;
     }
+}
+
+bool try_ensure_device_workspace(LorraxCusolverMpCtx* ctx, size_t d_need,
+                                 void** d_out) {
+    if (d_need == 0) {
+        *d_out = nullptr;
+        return true;
+    }
+    const size_t aligned = (d_need + 255) & ~size_t(255);
+    if (aligned < d_need || aligned > kMaxPersistentDeviceWorkspaceBytes) {
+        *d_out = nullptr;
+        return false;
+    }
+    if (aligned <= ctx->d_workspace_bytes && ctx->d_workspace != nullptr) {
+        *d_out = ctx->d_workspace;
+        return true;
+    }
+    if (ctx->d_workspace != nullptr) {
+        if (ctx->stream != nullptr &&
+            cudaStreamSynchronize(ctx->stream) != cudaSuccess) {
+            (void)cudaGetLastError();
+            *d_out = nullptr;
+            return false;
+        }
+        (void)cudaFree(ctx->d_workspace);
+        ctx->d_workspace = nullptr;
+        ctx->d_workspace_bytes = 0;
+    }
+    void* ptr = nullptr;
+    if (cudaMalloc(&ptr, aligned) != cudaSuccess || ptr == nullptr) {
+        (void)cudaGetLastError();
+        *d_out = nullptr;
+        return false;
+    }
+    ctx->d_workspace = ptr;
+    ctx->d_workspace_bytes = aligned;
+    *d_out = ptr;
+    return true;
 }
 
 

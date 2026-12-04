@@ -657,6 +657,111 @@ def _head_shell(n_q, *slot_lists):
     return out
 
 
+_MINIBZ_DQ_HALF_CACHE: dict[tuple, np.ndarray] = {}
+_V_HEAD_FN_CACHE: dict[tuple, object] = {}
+_MINIBZ_K_BLOCK = 8
+
+
+@jax.jit
+def _minibz_bare_3d_block(K_block, dq_half):
+    """Vectorized centrosymmetric mini-BZ bare 3D Coulomb average over a fixed K block.
+
+    Evaluates ``0.5 * (mean_i v(K + dq_i) + mean_i v(K - dq_i))`` with the exact
+    ``len2 < 1e-24`` guard of ``vcoul.minibz._minibz_kernel_bare(..., kind='bulk_3d')``:
+    guarantees ``f(K) == f(-K)`` to 0 ULP and matches ``build_v_head_miniBZ_fn_3d``
+    to ``<= 1e-14`` relative error at half the memory bandwidth.
+    """
+    def _one_k(k_vec):
+        kp = k_vec[None, :] + dq_half
+        km = k_vec[None, :] - dq_half
+        lp2 = jnp.sum(kp * kp, axis=1)
+        lm2 = jnp.sum(km * km, axis=1)
+        vp = jnp.where(
+            lp2 < 1e-24, 0.0,
+            8.0 * jnp.pi / jnp.where(lp2 < 1e-24, 1.0, lp2))
+        vm = jnp.where(
+            lm2 < 1e-24, 0.0,
+            8.0 * jnp.pi / jnp.where(lm2 < 1e-24, 1.0, lm2))
+        return 0.5 * (jnp.mean(vp) + jnp.mean(vm))
+
+    return jax.vmap(_one_k)(K_block)
+
+
+def _cached_v_head_miniBZ_fn_3d(kgrid, bvec, cell_volume, *, sys_dim: int = 3):
+    """Cached, JAX-vectorized ``build_v_head_miniBZ_fn_3d`` keyed by ``(kgrid, bvec, sys_dim)``."""
+    kgrid_t = tuple(int(s) for s in kgrid)
+    bvec_arr = np.ascontiguousarray(bvec, dtype=np.float64)
+    vol = float(cell_volume)
+    dim = int(sys_dim)
+    fn_key = (kgrid_t, bvec_arr.shape, bvec_arr.tobytes(), vol, dim)
+    hit = _V_HEAD_FN_CACHE.get(fn_key)
+    if hit is not None:
+        return hit
+
+    dq_key = (kgrid_t, bvec_arr.shape, bvec_arr.tobytes(), dim)
+    dq_half = _MINIBZ_DQ_HALF_CACHE.get(dq_key)
+    if dq_half is None:
+        # ORDER IS LOAD-BEARING: .compute_vcoul runs the service path bootstrap
+        # at its module scope, so it must be imported BEFORE the public API.
+        from .compute_vcoul import compute_v_q_per_G
+        from vcoul import build_miniBZ_dq_cart
+        del compute_v_q_per_G
+        dq_cart = np.asarray(build_miniBZ_dq_cart(kgrid_t, bvec_arr), dtype=np.float64)
+        dq_half = np.ascontiguousarray(dq_cart[: dq_cart.shape[0] // 2], dtype=np.float64)
+        _MINIBZ_DQ_HALF_CACHE[dq_key] = dq_half
+
+    fact = 1.0 / vol
+    row_memo: dict[bytes, float] = {}
+
+    def head_fn(K_cart) -> np.ndarray:
+        K = np.ascontiguousarray(np.asarray(K_cart, dtype=np.float64).reshape(-1, 3))
+        n = K.shape[0]
+        if n == 0:
+            return np.empty((0,), dtype=np.float64)
+        out = np.empty(n, dtype=np.float64)
+        miss_keys = []
+        miss_rows = []
+        miss_pos: dict[bytes, list[int]] = {}
+        for i in range(n):
+            rk = K[i].tobytes()
+            val = row_memo.get(rk)
+            if val is not None:
+                out[i] = val
+            else:
+                if rk not in miss_pos:
+                    miss_pos[rk] = []
+                    miss_keys.append(rk)
+                    miss_rows.append(K[i])
+                miss_pos[rk].append(i)
+        if miss_rows:
+            M = np.asarray(miss_rows, dtype=np.float64)
+            dq_dev = jnp.asarray(dq_half)
+            vals_dev = []
+            for lo in range(0, M.shape[0], _MINIBZ_K_BLOCK):
+                blk = M[lo:lo + _MINIBZ_K_BLOCK]
+                cnt = blk.shape[0]
+                if cnt < _MINIBZ_K_BLOCK:
+                    pad = np.zeros((_MINIBZ_K_BLOCK, 3), dtype=np.float64)
+                    pad[:cnt] = blk
+                    blk = pad
+                vals_dev.append((_minibz_bare_3d_block(jnp.asarray(blk), dq_dev), cnt))
+            vals_host = jax.device_get([v for v, _ in vals_dev])
+            cursor = 0
+            for arr_h, (_, cnt) in zip(vals_host, vals_dev):
+                arr_np = np.asarray(arr_h, dtype=np.float64)[:cnt] * fact
+                for offset in range(cnt):
+                    rk = miss_keys[cursor + offset]
+                    val = float(arr_np[offset])
+                    row_memo[rk] = val
+                    for idx_i in miss_pos[rk]:
+                        out[idx_i] = val
+                cursor += cnt
+        return out
+
+    _V_HEAD_FN_CACHE[fn_key] = head_fn
+    return head_fn
+
+
 def v_head_fn_in_V(*, mc_average_vcoul_body, sys_dim, kgrid, bvec,
                    cell_volume):
     """The head-slot value every production ``V`` tile carries at q != 0.
@@ -670,12 +775,8 @@ def v_head_fn_in_V(*, mc_average_vcoul_body, sys_dim, kgrid, bvec,
     """
     if not (mc_average_vcoul_body and int(sys_dim) == 3):
         return None
-    # ORDER IS LOAD-BEARING: .compute_vcoul runs the service path bootstrap
-    # at its module scope, so it must be imported BEFORE the public API.
-    from .compute_vcoul import compute_v_q_per_G
-    from vcoul import build_v_head_miniBZ_fn_3d
-    del compute_v_q_per_G
-    return build_v_head_miniBZ_fn_3d(kgrid, bvec, cell_volume)
+    return _cached_v_head_miniBZ_fn_3d(
+        kgrid, bvec, cell_volume, sys_dim=int(sys_dim))
 
 
 def _head_slot_table(q_irr_frac, gvec_components, *, sys_dim, bvec,
@@ -716,6 +817,73 @@ def _one_leg_take(mesh_xy: Mesh):
     return take, stack
 
 
+_HEAD_PREPARE_CACHE: dict = {}
+
+
+def _head_cols_prepare(mesh_xy: Mesh):
+    """Cached jit: multiply ``(n_q, mu, k)`` by ``mask (n_q, k)`` -> ``(n_q, k, mu)`` at ``P(None, None, 'x')``."""
+    hit = _HEAD_PREPARE_CACHE.get(id(mesh_xy))
+    if hit is not None:
+        return hit
+    in_z = NamedSharding(mesh_xy, P(None, ('x', 'y'), None))
+    in_m = NamedSharding(mesh_xy, P(None, None))
+    out_sh = NamedSharding(mesh_xy, P(None, None, 'x'))
+
+    @partial(jax.jit, in_shardings=(in_z, in_m), out_shardings=out_sh)
+    def prepare(gathered, mask):
+        return jnp.transpose(gathered * mask[:, None, :], (0, 2, 1))
+
+    _HEAD_PREPARE_CACHE[id(mesh_xy)] = prepare
+    return prepare
+
+
+_HEAD_UNFOLD_CACHE: dict = {}
+
+
+def _get_head_cols_unfold_jit(*, mesh_xy: Mesh, source_g_all: np.ndarray,
+                              sym, sym_idx, sym_perm, L_table,
+                              q_irr_frac, kgrid):
+    """Fused jit unfolding all ``k`` head columns ``(n_q_ibz, k, mu) -> (n_q_full, k, mu)``."""
+    from symmetry_maps import unfold_isdf_one_leg
+    sg = np.ascontiguousarray(source_g_all, dtype=np.int32)
+    sp = np.ascontiguousarray(sym_perm, dtype=np.int32)
+    si = np.ascontiguousarray(sym_idx, dtype=np.int32)
+    lt = np.ascontiguousarray(L_table, dtype=np.float64)
+    qf = np.ascontiguousarray(q_irr_frac, dtype=np.float64)
+    kgrid_t = tuple(int(v) for v in kgrid)
+    key = (id(mesh_xy), id(sym), sg.shape, sg.tobytes(),
+           si.shape, si.tobytes(), sp.shape, sp.tobytes(),
+           lt.shape, lt.tobytes(), qf.shape, qf.tobytes(), kgrid_t)
+    hit = _HEAD_UNFOLD_CACHE.get(key)
+    if hit is not None:
+        return hit
+
+    sh = NamedSharding(mesh_xy, P(None, None, 'x'))
+    n_cols = int(sg.shape[2])
+
+    @partial(jax.jit, in_shardings=(sh,), out_shardings=sh)
+    def _unfold_all(masked):
+        cols = [
+            unfold_isdf_one_leg(
+                masked[:, j, :],
+                source_gvec_components=sg[:, :, j],
+                sym=sym,
+                sym_idx=si,
+                sym_perm=sp,
+                L_table=lt,
+                q_irr_frac=qf,
+                kgrid=kgrid_t,
+                mesh_xy=mesh_xy,
+                component_action="scalar",
+            )
+            for j in range(n_cols)
+        ]
+        return jnp.stack(cols, axis=1)
+
+    _HEAD_UNFOLD_CACHE[key] = _unfold_all
+    return _unfold_all
+
+
 # ---------------------------------------------------------------------------
 # Per-tile core (one (μ_L, ν_L) tile)
 # ---------------------------------------------------------------------------
@@ -732,6 +900,7 @@ def _compute_V_q_g_flat_one_tile(
     write_g0: bool,
     one_leg_action: str,
     qgrid_policy=None,
+    ibz_resolution=None,
     source_component: int | None = None,
     head_slots=None,                   # callable(q_irr_frac, gvec_components) -> (n_q, k) slots
     timing_label: str,
@@ -753,12 +922,13 @@ def _compute_V_q_g_flat_one_tile(
               head_slots=head_slots, timing_label=timing_label)],
         kgrid=kgrid, fft_grid=fft_grid, mesh_xy=mesh_xy, g_chunk=g_chunk,
         sym=sym, centroid_indices=centroid_indices, qgrid_policy=qgrid_policy,
+        ibz_resolution=ibz_resolution,
         verbose=verbose, budget_bytes=budget_bytes)[0]
 
 
 def _compute_V_q_g_flat_tiles(
     specs, *, kgrid, fft_grid, mesh_xy, g_chunk: int | None, sym,
-    centroid_indices, qgrid_policy=None, verbose: bool,
+    centroid_indices, qgrid_policy=None, ibz_resolution=None, verbose: bool,
     budget_bytes: float | None = None,
 ) -> list:
     """Several V tiles over one set of ζ loaders, each loader read ONCE per q-tile.
@@ -791,13 +961,18 @@ def _compute_V_q_g_flat_tiles(
                 f"_compute_V_q_g_flat_tiles[{label}]: ζ layout must be "
                 f"'G_flat'; got {getattr(ld, 'zeta_layout', None)!r}")
 
-    # ---- IBZ list (shared by every tile) --------------------------------
-    (_q_int, q_irr_frac,
-     full_to_irr_idx, full_to_irr_sym,
-     sym_perm, L_table, use_ibz) = _resolve_ibz_q_list(
-        sym=sym, centroid_indices=centroid_indices,
-        kgrid=kgrid, fft_grid=fft_grid,
-        context=f"V_q g-flat tile [{label}]")
+    # ---- IBZ list (shared by every tile; reused when caller already resolved) ----
+    if ibz_resolution is not None:
+        (_q_int, q_irr_frac,
+         full_to_irr_idx, full_to_irr_sym,
+         sym_perm, L_table, use_ibz) = ibz_resolution
+    else:
+        (_q_int, q_irr_frac,
+         full_to_irr_idx, full_to_irr_sym,
+         sym_perm, L_table, use_ibz) = _resolve_ibz_q_list(
+            sym=sym, centroid_indices=centroid_indices,
+            kgrid=kgrid, fft_grid=fft_grid,
+            context=f"V_q g-flat tile [{label}]")
     n_q_ibz = int(q_irr_frac.shape[0])
 
     policy = qgrid_policy
@@ -1293,6 +1468,20 @@ def compute_all_V_q_g_flat(
             cell_volume=cell_volume, bdot=bdot, fft_grid=fft_grid,
             bare_coulomb_cutoff_ry=bare_coulomb_cutoff_ry).sel
 
+    # Resolve IBZ q-list and TRS policy ONCE and share between tile contraction
+    # and the scalar V consumer unfold below (avoids duplicate table resolution).
+    ibz_res = _resolve_ibz_q_list(
+        sym=sym, centroid_indices=centroid_indices,
+        kgrid=kgrid, fft_grid=fft_grid,
+        context="V_q g-flat tile [CC]")
+    _, q_frac, irr, rows, perm, wraps, reduced = ibz_res
+    policy = None
+    if reduced:
+        from .qgrid_symmetry import qgrid_trs_policy_for
+        policy = qgrid_trs_policy_for(
+            sym=sym, irr_idx_q=irr, sym_idx_q=rows, kgrid=tuple(kgrid),
+            n_sym_spatial=len(perm) // 2, context="scalar V consumer")
+
     V_q, g0 = _compute_V_q_g_flat_one_tile(
         zeta_loader, None,
         v_per_G_builder=_bare_v_per_G,
@@ -1303,6 +1492,8 @@ def compute_all_V_q_g_flat(
         is_charge_cc=True,
         write_g0=True,
         one_leg_action="scalar",
+        qgrid_policy=policy,
+        ibz_resolution=ibz_res,
         head_slots=_head_sel if sys_dim == 3 else None,
         timing_label='CC',
         verbose=verbose,
@@ -1316,14 +1507,7 @@ def compute_all_V_q_g_flat(
         zeta_loader.release_fit_factor()
 
     from symmetry_maps import unfold_isdf_operator
-    from .qgrid_symmetry import qgrid_trs_policy_for
-    _, q_frac, irr, rows, perm, wraps, reduced = _resolve_ibz_q_list(
-        sym=sym, centroid_indices=centroid_indices,
-        kgrid=kgrid, fft_grid=fft_grid)
     if reduced:
-        policy = qgrid_trs_policy_for(
-            sym=sym, irr_idx_q=irr, sym_idx_q=rows, kgrid=kgrid,
-            n_sym_spatial=len(perm) // 2, context="scalar V consumer")
         if retain_wedge:
             from symmetry_maps import QirrOperator, QirrTables
             V_q = QirrOperator.from_tables(V_q, QirrTables(
@@ -1378,7 +1562,6 @@ def compute_head_channel_zeta(
     columns is independent of their image ordering.
     """
     from .compute_vcoul import compute_v_q_per_G  # bootstrap, see the CC path
-    from vcoul import build_v_head_miniBZ_fn_3d
 
     del compute_v_q_per_G  # imported for the service-path bootstrap only
 
@@ -1410,8 +1593,9 @@ def compute_head_channel_zeta(
     # be immune to.  The flag is honoured where it belongs: in ``v_in_V``,
     # the value the production tile actually carries.
     v_head_fn = None
-    if sys_dim == 3:
-        v_head_fn = build_v_head_miniBZ_fn_3d(kgrid, bvec, cell_volume)
+    if int(sys_dim) == 3:
+        v_head_fn = _cached_v_head_miniBZ_fn_3d(
+            kgrid, bvec, cell_volume, sys_dim=int(sys_dim))
     del mc_average_vcoul_body
 
     table = _head_slot_table(
@@ -1450,7 +1634,6 @@ def compute_head_channel_zeta(
             sym_idx_q=full_to_irr_sym, kgrid=tuple(kgrid),
             n_sym_spatial=int(np.asarray(sym_perm).shape[0]) // 2,
             context="head-channel one-leg")
-        from symmetry_maps import unfold_isdf_one_leg
 
     from common.collectives import device_put_process_local
     rep_sh = NamedSharding(mesh_xy, P(None, None))
@@ -1459,39 +1642,23 @@ def compute_head_channel_zeta(
     take_cols, _ = _one_leg_take(mesh_xy)
     gathered = take_cols(zeta_all, sel_dev)       # (n_q_ibz, mu, k) at P(None, ('x','y'), None)
     del zeta_all
-    g0_sh = NamedSharding(mesh_xy, P(None, 'x'))
-
-    cols = []
-    for j in range(int(table.sel.shape[1])):
-        col = gathered[:, :, j] * mask_dev[:, j:j + 1]
-        if not col.sharding.is_equivalent_to(g0_sh, col.ndim):
-            col = jax.lax.with_sharding_constraint(col, g0_sh)
-        if use_ibz:
-            source_slot = np.broadcast_to(
-                np.asarray(table.sel[:, j], dtype=np.int32)[:, None, None],
-                (n_q_ibz, 3, 1))
-            source_g = np.take_along_axis(
-                gvec_components, source_slot, axis=2)[:, :, 0]
-            col = unfold_isdf_one_leg(
-                col,
-                source_gvec_components=source_g,
-                sym=sym,
-                sym_idx=policy.unfold_sym_idx,
-                sym_perm=sym_perm,
-                L_table=L_table,
-                q_irr_frac=q_irr_frac,
-                kgrid=kgrid,
-                mesh_xy=mesh_xy,
-                component_action="scalar",
-            )
-        if not col.sharding.is_equivalent_to(g0_sh, col.ndim):
-            col = jax.lax.with_sharding_constraint(col, g0_sh)
-        cols.append(col)
+    # Fuse mask scaling, axis transpose and P(None, None, 'x') reshard over all j at once.
+    masked = _head_cols_prepare(mesh_xy)(gathered, mask_dev)   # (n_q_ibz, k, mu)
     del gathered
 
-    g_head = jnp.stack(cols, axis=1)          # (n_q_full, k, mu)
-    g_head = jax.lax.with_sharding_constraint(
-        g_head, NamedSharding(mesh_xy, P(None, None, 'x')))
+    if use_ibz:
+        sel_arr = np.asarray(table.sel, dtype=np.int32)        # (n_q_ibz, k)
+        source_g_all = np.take_along_axis(
+            gvec_components, sel_arr[:, None, :], axis=2)      # (n_q_ibz, 3, k)
+        unfold_all = _get_head_cols_unfold_jit(
+            mesh_xy=mesh_xy, source_g_all=source_g_all,
+            sym=sym, sym_idx=policy.unfold_sym_idx,
+            sym_perm=sym_perm, L_table=L_table,
+            q_irr_frac=q_irr_frac, kgrid=kgrid)
+        g_head = unfold_all(masked)
+        del masked
+    else:
+        g_head = masked
     if verbose and jax.process_index() == 0:
         live = np.asarray(table.v_bare) > 0.0
         eta = np.zeros_like(np.asarray(table.v_bare))

@@ -2680,14 +2680,56 @@ def _canonical_coulomb_stats(operator, kgrid, *, reciprocity=True,
     return (*out, vq0_trace, herm) if return_gamma_checks else out
 
 
+def _fsync_path(path) -> None:
+	"""Flush one written file path without stalling every filesystem on the node."""
+	if not path or not isinstance(path, (str, os.PathLike)):
+		return
+	try:
+		fd = os.open(os.fspath(path), os.O_RDONLY)
+	except OSError:
+		return
+	try:
+		os.fsync(fd)
+	except OSError:
+		pass
+	finally:
+		os.close(fd)
+
+
+def _flush_zeta_files_if_disk(zeta_h5_path, cfg) -> None:
+	"""Flush disk-backed zeta files with targeted fsync; skip for in-memory fits."""
+	# Pure in-memory ZetaG (scalar route G) or in-memory BispinorFitV: no files written to disk.
+	is_in_memory_scalar = hasattr(zeta_h5_path, 'contract_v') and not cfg.bispinor
+	is_in_memory_bispinor = (
+		getattr(zeta_h5_path, 'tt', None) is not None
+		and getattr(zeta_h5_path, 'cc', None) is not None
+	)
+	if is_in_memory_scalar or is_in_memory_bispinor:
+		return
+	paths = []
+	base_path = getattr(zeta_h5_path, 'path', zeta_h5_path)
+	if isinstance(base_path, (str, os.PathLike)) and os.path.exists(base_path):
+		paths.append(base_path)
+	if cfg.bispinor and isinstance(base_path, (str, os.PathLike)):
+		zeta_dir = os.path.dirname(os.fspath(base_path))
+		for mu_L in (1, 2, 3):
+			p = os.path.join(zeta_dir, f"zeta_q_mu{mu_L}.h5")
+			if os.path.exists(p):
+				paths.append(p)
+	if not paths:
+		return
+	if jax.process_index() == 0:
+		for p in paths:
+			_fsync_path(p)
+	barrier("zeta_flush")
+
+
 def compute_V_q(zeta_h5_path, wfn, meta, mesh_xy, cfg, mem_est=None, print_fn=print, bgw_v_grid_fn=None, sym=None, centroid_indices=None, *, write_v_file=True):
 	"""Produce bare Coulomb and head views; see docs/theory/bispinor-gw.md#dyson."""
 	from .compute_vcoul import compute_all_V_q
 	photon_g0_vectors = None
 
-	if jax.process_index() == 0:
-		os.sync()
-	barrier("zeta_flush")
+	_flush_zeta_files_if_disk(zeta_h5_path, cfg)
 	(bvec, vcoul_cutoff_ry) = _vcoul_geometry_and_budget(
 	    cfg, mem_est, print_fn, wfn)
 	(zeta_dir, zeta_T_paths, bispinor_ready) = _vcoul_transverse_inputs(

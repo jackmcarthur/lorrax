@@ -46,6 +46,7 @@ namespace lorrax_ffi::cusolvermp_batched_potrf {
 namespace ffi = ::xla::ffi;
 using lorrax_ffi::cusolvermp::LorraxCusolverMpCtx;
 using lorrax_ffi::cusolvermp::ensure_workspace;
+using lorrax_ffi::cusolvermp::try_ensure_device_workspace;
 namespace mp = lorrax_ffi::cusolvermp::mp;
 using lorrax_ffi::cusolvermp::MpPlan;
 using lorrax_ffi::cusolvermp::MpPlanKey;
@@ -165,12 +166,10 @@ static ffi::Error BatchedPotrfImpl(
     size_t d_ws = plan->d_ws, h_ws = plan->h_ws;
     debug_potrf_layout(n, mb, mb_eff, nb_eff, d_ws);
     cusolverStatus_t mp_st = CUSOLVER_STATUS_SUCCESS;
-    // Device workspace from XLA's scratch allocator (inside the pool, released
-    // when the call's stream work is done -- the exit cross-stream wait orders
-    // it), as eigh_ffi.cc does.  The context's grow-only cudaMalloc workspace
-    // used here before stayed resident outside the pool after the call:
-    // 23.5 GB/rank after a one-tile 51200 c128 potrf on 2x2, which every later
-    // op in the process then ran out of memory against.  Host side unchanged.
+    // Reuse ctx's high-water-mark persistent device workspace (capped at 2 GiB
+    // so oversize one-off solves never pin multi-GB memory outside XLA's pool)
+    // to keep a stable device address and avoid per-call NCCL VMM window
+    // registration churn; fall back to XLA's ScratchAllocator above cap or on OOM.
     try {
         NvtxRange range("potrf.ensure_workspace");
         ensure_workspace(ctx, 0, h_ws);
@@ -182,14 +181,18 @@ static ffi::Error BatchedPotrfImpl(
     void* d_work = nullptr;
     int* d_infos = nullptr;
     if (work_aligned + info_bytes > 0) {
-        auto ws_opt = scratch.Allocate(work_aligned + info_bytes);
-        if (!ws_opt.has_value()) {
-            std::ostringstream os;
-            os << "cuSOLVERMp potrf: XLA scratch allocator failed to provide "
-               << (work_aligned + info_bytes) << " bytes of workspace (n=" << n << ")";
-            return ffi::Error(ffi::ErrorCode::kResourceExhausted, os.str());
+        void* dev_buf = nullptr;
+        if (!try_ensure_device_workspace(ctx, work_aligned + info_bytes, &dev_buf)) {
+            auto ws_opt = scratch.Allocate(work_aligned + info_bytes);
+            if (!ws_opt.has_value()) {
+                std::ostringstream os;
+                os << "cuSOLVERMp potrf: XLA scratch allocator failed to provide "
+                   << (work_aligned + info_bytes) << " bytes of workspace (n=" << n << ")";
+                return ffi::Error(ffi::ErrorCode::kResourceExhausted, os.str());
+            }
+            dev_buf = *ws_opt;
         }
-        char* base = static_cast<char*>(*ws_opt);
+        char* base = static_cast<char*>(dev_buf);
         if (d_ws > 0) d_work = base;
         if (info_bytes > 0) {
             d_infos = reinterpret_cast<int*>(base + work_aligned);

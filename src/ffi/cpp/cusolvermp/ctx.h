@@ -97,8 +97,22 @@ struct LorraxCusolverMpCtx {
     std::vector<int32_t> active_subspace_host_ranges;
 };
 
+// Upper bound for persistent cudaMalloc device workspace retained on Ctx
+// across calls (2 GiB; matches kGetrsDefaultCap / kPotrsDefaultCap so large
+// one-off solves never pin multi-GB memory permanently outside XLA's pool).
+inline constexpr size_t kMaxPersistentDeviceWorkspaceBytes = size_t(2) << 30;
+
 // Grow (d_workspace, h_workspace) if needed; keeps largest allocation.
 void ensure_workspace(LorraxCusolverMpCtx* ctx, size_t d_need, size_t h_need);
+
+// Ensure ctx->d_workspace holds at least `d_need` bytes (256-byte aligned) up
+// to kMaxPersistentDeviceWorkspaceBytes, reusing the same device address across
+// calls so cuSOLVERMp / NCCL avoids per-call VMM window re-registration
+// (cuMemExport / cuMemImport / cuMemSetAccess).  Returns true and sets *d_out
+// (nullptr when d_need == 0); returns false when d_need exceeds the cap or
+// cudaMalloc fails so callers cleanly fall back to XLA's ScratchAllocator.
+bool try_ensure_device_workspace(LorraxCusolverMpCtx* ctx, size_t d_need,
+                                 void** d_out);
 
 // Lazy-initialise the cuBLASMp handle + grid, sharing the existing CAL
 // comm and CUDA stream with cuSOLVERMp.  No-op on repeat calls.  Callers

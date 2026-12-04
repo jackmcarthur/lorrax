@@ -28,6 +28,7 @@ import jax
 import jax.numpy as jnp
 from jax import shard_map
 from jax.sharding import NamedSharding, PartitionSpec as P
+from lxkit import ordered_psum
 from common.log import get_logger
 
 log = get_logger(__name__)
@@ -145,13 +146,16 @@ def eigh_plan(mesh, n):
     ``distributed`` (cuSOLVERMp on CUDA, ScaLAPACK on CPU) whenever each
     device has its own process; with one process every device's data is in
     that process already, and the native solve costs the same memory.
-    distrib_la's ``auto`` resolves eigh to native everywhere, which would
-    solve a gathered matrix on every rank.  Eigenvalues come back ascending
-    and replicated, eigenvectors as columns on the input's face.
+    Passing ``budget_bytes=shared_device_room(...)`` lets the size route select
+    local ``one_device`` when one matrix fits the device room and fall back to
+    the whole-mesh distributed solver only above room.  Eigenvalues come back
+    ascending and replicated, eigenvectors as columns on the input's face.
     """
     import distrib_la as dla
+    from common.gpu_utils import shared_device_room
     backend = "distributed" if jax.process_count() > 1 else "native"
-    return dla.plan("eigh", mesh, backend=backend, n=int(n))
+    return dla.plan("eigh", mesh, backend=backend, n=int(n),
+                    budget_bytes=shared_device_room("epsmat eigh"))
 
 
 def _pm(a, b, mesh, transa="N", transb="N"):
@@ -278,28 +282,49 @@ def _block_finish(mesh, n_pad, is_q0):
 
     ``T[a, b] = ε⁻¹(G_b, G_a) = δ_ab + v_b T1[a, b]`` (BerkeleyGW orientation);
     rows and columns past ``n_valid`` are zero.  At q → 0 the wings are zero
-    and the head is the long-wavelength model.  Returns the
-    ``(1, 1, 1, n, n, 2)`` (Re, Im) block at ``P(None,None,None,'x','y',None)``
+    and the head is the long-wavelength model.  Runs inside ``shard_map`` so
+    diagonal extraction touches only diagonal tiles (``ix == iy``) with O(n)
+    communication and never replicates the ``(n_pad, n_pad)`` block.  Returns
+    the ``(1, 1, 1, n, n, 2)`` (Re, Im) block at ``P(None,None,None,'x','y',None)``
     and the diagonal ``(n,)`` replicated (every process reads it).
     """
     rep = NamedSharding(mesh, P())
     bsh = NamedSharding(mesh, P(None, None, None, "x", "y", None))
+    p = _square_side(mesh)
+    bs = int(n_pad) // p
 
-    def run(t1, v, n_valid, head, w0b, wa0):
-        a = jnp.arange(n_pad)[:, None]
-        b = jnp.arange(n_pad)[None, :]
-        t = t1[0] * v[None, :] + ((a == b) & (a < n_valid)).astype(t1.dtype)
+    def tile(t1_loc, v, n_valid, head, w0b, wa0):
+        ix = jax.lax.axis_index("x")
+        iy = jax.lax.axis_index("y")
+        a_idx = ix * bs + jnp.arange(bs, dtype=jnp.int32)
+        b_idx = iy * bs + jnp.arange(bs, dtype=jnp.int32)
+        a = a_idx[:, None]
+        b = b_idx[None, :]
+        v_b = jax.lax.dynamic_slice_in_dim(v, iy * bs, bs, axis=0)
+        t = t1_loc[0] * v_b[None, :] + ((a == b) & (a < n_valid)).astype(t1_loc.dtype)
         if is_q0:
             # T[0, b] = ε⁻¹(G_b, 0) (E11) and T[a, 0] = ε⁻¹(0, G_a) (E12);
             # zero vectors give the q0_wings = zero file.
+            w0b_b = jax.lax.dynamic_slice_in_dim(w0b, iy * bs, bs, axis=0)
+            wa0_a = jax.lax.dynamic_slice_in_dim(wa0, ix * bs, bs, axis=0)
             t = jnp.where((a == 0) | (b == 0), 0.0, t)
-            t = jnp.where((a == 0) & (b > 0) & (b < n_valid), w0b[None, :], t)
-            t = jnp.where((b == 0) & (a > 0) & (a < n_valid), wa0[:, None], t)
+            t = jnp.where((a == 0) & (b > 0) & (b < n_valid), w0b_b[None, :], t)
+            t = jnp.where((b == 0) & (a > 0) & (a < n_valid), wa0_a[:, None], t)
             t = jnp.where((a == 0) & (b == 0), head, t)
         blk = jnp.stack([t.real, t.imag], axis=-1)[None, None, None]
-        return blk, jnp.diagonal(t)
+        # Sharded diagonal: only diagonal ranks (ix == iy) hold diagonal entries.
+        loc_diag = jnp.where(
+            ix == iy, jnp.diagonal(t), jnp.zeros((bs,), dtype=t.dtype))
+        row_diag = ordered_psum(loc_diag, "y")
+        diag = jax.lax.all_gather(row_diag, "x", axis=0, tiled=True)
+        return blk, diag
 
-    return jax.jit(run, in_shardings=(_face(mesh), rep, rep, rep, rep, rep),
+    smap = shard_map(
+        tile, mesh=mesh,
+        in_specs=(P(None, "x", "y"), P(), P(), P(), P(), P()),
+        out_specs=(P(None, None, None, "x", "y", None), P()),
+        check_vma=False)
+    return jax.jit(smap, in_shardings=(_face(mesh), rep, rep, rep, rep, rep),
                    out_shardings=(bsh, rep))
 
 
@@ -403,7 +428,9 @@ def q0_dipole_terms(Zf, chi, V, W, wl, wr, v_eps, *, mesh, v0, chi00):
     cVr, lVc = mv(chi, Vr, lV)                # χ V ω, ω̃ᵀ V χ
     u, ut = wr + cVr, wl + lVc                # (1 + χV) ω, ω̃ᵀ(1 + Vχ)       (E11, E12)
     Ww, _ = mv(W, wr, wl)
-    fold = complex(jnp.dot(wl, Ww))           # ω̃ᵀ W ω = ũᵀ V ω                (E10)
+    fold_h, u_norm_h, ut_norm_h = jax.device_get(
+        (jnp.dot(wl, Ww), jnp.linalg.norm(u), jnp.linalg.norm(ut)))
+    fold = complex(fold_h)                    # ω̃ᵀ W ω = ũᵀ V ω                (E10)
     eps_m = 1.0 - float(v0) * (complex(chi00) + fold)
     c = float(v0) / eps_m
     chi_q0 = _add_outer(mesh)(chi, u, ut, jnp.complex128(c))
@@ -414,7 +441,7 @@ def q0_dipole_terms(Zf, chi, V, W, wl, wr, v_eps, *, mesh, v0, chi00):
     w0b = jnp.asarray(vv) * zu / eps_m
     wa0 = c * zut
     figures = {"eps_M": eps_m, "fold": fold, "chi00": complex(chi00), "v0": float(v0),
-               "u_norm": float(jnp.linalg.norm(u)), "ut_norm": float(jnp.linalg.norm(ut))}
+               "u_norm": float(u_norm_h), "ut_norm": float(ut_norm_h)}
     return chi_q0, 1.0 / eps_m, (w0b, wa0), figures
 
 
@@ -810,7 +837,7 @@ def q_algebra(src, iq, mesh, *, rcond, print_fn=None):
     from isdf import cplus
     Z, V, W, basis = q_basis(src, iq, mesh)
     err_v, theta_removed = basis["err_v"], basis["zeta_anti_theta_removed"]
-    herm_w = 2.0 * float(jnp.linalg.norm(W - hermitian(W))) / float(jnp.linalg.norm(W))
+    herm_w = float(2.0 * jnp.linalg.norm(W - hermitian(W)) / jnp.linalg.norm(W))
     if herm_w > STATIC_W_HERMITIAN_TOL:
         _refuse("epsmat_static_w_hermitian", f"|W − Wᴴ|/|W| = {herm_w:.3e}",
                 f"<= {STATIC_W_HERMITIAN_TOL:.0e}", "W(ω=0) is Hermitian, (E3) with a Hermitian static χ",
@@ -848,7 +875,7 @@ def q_basis(src, iq, mesh, *, with_w=True):
     Zs = zeta_face(Z, np.arange(ngk), mesh=mesh, n_pad=n_s)
     Vrec = coulomb_gram(Zs, vs, mesh=mesh)
     del Zs
-    err_v = float(jnp.linalg.norm(Vrec - V)) / float(jnp.linalg.norm(V))
+    err_v = float(jnp.linalg.norm(Vrec - V) / jnp.linalg.norm(V))
     if not np.isfinite(err_v) or err_v > V_RECONSTRUCTION_TOL:
         _refuse("epsmat_v_reconstruction", f"|Zᴴ v Z − V|/|V| = {err_v:.3e} at stored q {iq}",
                 f"<= {V_RECONSTRUCTION_TOL:.0e}",
@@ -858,18 +885,31 @@ def q_basis(src, iq, mesh, *, with_w=True):
         None if theta_removed is None else np.asarray(theta_removed).tolist())}
 
 
-def _check_projection(proj, V_e, chi, Wc, iq, where, mesh):
-    """GATE: the block projects back to ``V_ε χ V_ε`` (exact for any G list); faces."""
+def _projection_metrics_dev(proj, V_e, chi, Wc, mesh):
+    """Device-resident ``(err, rt)`` pair for :func:`_check_projection` (zero host sync)."""
     ref = _pm(_pm(V_e, chi, mesh), V_e, mesh)
-    nwc = float(jnp.linalg.norm(Wc))
-    err = float(jnp.linalg.norm(proj - ref)) / nwc
+    nwc = jnp.linalg.norm(Wc)
+    err = jnp.linalg.norm(proj - ref) / nwc
+    rt = jnp.linalg.norm(proj - Wc) / nwc
+    return jnp.stack([err, rt])
+
+
+def _enforce_projection_metrics(metrics_host, iq, where):
+    err, rt = float(metrics_host[0]), float(metrics_host[1])
     if not np.isfinite(err) or err > BLOCK_PROJECTION_TOL:
         _refuse("epsmat_block_projection", f"relative error {err:.3e} at stored q {iq} ({where})",
                 f"<= {BLOCK_PROJECTION_TOL:.0e}",
                 "the written block is not the ISDF response (layout or sharding defect)",
                 "report the deck; do not consume the file")
-    rt = float(jnp.linalg.norm(proj - Wc)) / nwc
     return err, rt
+
+
+def _check_projection(proj, V_e, chi, Wc, iq, where, mesh):
+    """GATE: the block projects back to ``V_ε χ V_ε`` (exact for any G list); faces."""
+    metrics_host = np.asarray(
+        jax.device_get(_projection_metrics_dev(proj, V_e, chi, Wc, mesh)),
+        dtype=np.float64)
+    return _enforce_projection_metrics(metrics_host, iq, where)
 
 
 class QPlan(NamedTuple):
@@ -1168,6 +1208,7 @@ def _run_epsmat_export(cfg, mesh, src):
                 for r in rows])
         barrier(f"epsmat.{name}.skeleton")
         diags, figs = [], []
+        pending_diag = []
         with SlabIO(path, mode="a", mesh=mesh) as io:
             be.register_matrix(io, len(rows), max(r.gspace.nmtx for r in rows))
             algebra, parent_iq = None, -1
@@ -1207,10 +1248,12 @@ def _run_epsmat_export(cfg, mesh, src):
                                                            mesh=mesh, v0=v0, chi00=chi00)
                     del W_face
                     qw.update(tf, head_E8=complex(head_e8), head_E10=complex(head))
+                    w_max_a, w_max_b = jax.device_get(
+                        (jnp.max(jnp.abs(wings[1])), jnp.max(jnp.abs(wings[0]))))
                     log.info(f"    eps0mat q0 wings (dipole): ε_M = {complex(tf['eps_M']).real:.6f} "
                              f"(E8 from S_cart_head: {(1 / complex(head_e8)).real:.6f}); fold gate "
-                             f"{qw['fold_gate']:.2e}; |T[a,0]|max = {float(jnp.max(jnp.abs(wings[1]))):.4e}, "
-                             f"|T[0,b]|max = {float(jnp.max(jnp.abs(wings[0]))):.4e}")
+                             f"{qw['fold_gate']:.2e}; |T[a,0]|max = {float(w_max_a):.4e}, "
+                             f"|T[0,b]|max = {float(w_max_b):.4e}")
                 blk6, diag = epsinv_block(Zf, chi, v_eps, mesh=mesh, n_valid=n,
                                           q0_head_value=head, q0_wings=wings)
                 offset, _ = be.matrix_block_window(r.iq_file, 0, n_pad)
@@ -1220,21 +1263,30 @@ def _run_epsmat_export(cfg, mesh, src):
                 # v_eps[0] = 0 at q0, so V_ε carries no head term (the head is (E8)).
                 vv = np.zeros(n_pad); vv[:n] = v_eps
                 V_e = coulomb_gram(Zf, vv, mesh=mesh)
-                err, rt = _check_projection(proj, V_e, chi, Wc, r.iq_store, name, mesh)
+                metrics_dev = _projection_metrics_dev(proj, V_e, chi, Wc, mesh)
                 del Zf, blk6, proj, V_e
-                d = np.asarray(jax.device_get(diag))[:n]
-                diags.append((r.iq_file, d))
-                figs.append({"q": np.round(r.q_file, 6).tolist(), "iq_file": int(r.iq_file),
-                             "iq_store": int(r.iq_store), "g0": np.asarray(r.g0).tolist(),
-                             "sym_row": int(r.sym_row), "antiunitary": anti,
-                             "nmtx": n, "projection_err": err, "roundtrip_vs_W": rt,
-                             "head": (None if head is None else complex(head)),
-                             **({"q0_wings": qw} if qw else {}), **qd})
-                log.info(f"    {name}[{r.iq_file}] nmtx {n}: block identity {err:.2e}, "
-                         f"Zᴴ(ε⁻¹−1)vZ vs W−V {rt:.2e}"
-                         + ("" if head is None else f", head ε⁻¹_00(q0)={complex(head):.6f}"))
+                pending_diag.append((r, n, head, qw, qd, anti, metrics_dev, diag))
                 del Z, chi, V, Wc
             del algebra
+            # Batched end-of-loop diagnostic device_get instead of per-q blocking syncs.
+            if pending_diag:
+                pulled = jax.device_get([(m, d) for *_, m, d in pending_diag])
+                for (r, n, head, qw, qd, anti, _, _), (m_host, d_host) in zip(
+                        pending_diag, pulled):
+                    err, rt = _enforce_projection_metrics(
+                        np.asarray(m_host, dtype=np.float64), r.iq_store, name)
+                    d = np.asarray(d_host)[:n]
+                    diags.append((r.iq_file, d))
+                    figs.append({"q": np.round(r.q_file, 6).tolist(), "iq_file": int(r.iq_file),
+                                 "iq_store": int(r.iq_store), "g0": np.asarray(r.g0).tolist(),
+                                 "sym_row": int(r.sym_row), "antiunitary": anti,
+                                 "nmtx": n, "projection_err": err, "roundtrip_vs_W": rt,
+                                 "head": (None if head is None else complex(head)),
+                                 **({"q0_wings": qw} if qw else {}), **qd})
+                    log.info(f"    {name}[{r.iq_file}] nmtx {n}: block identity {err:.2e}, "
+                             f"Zᴴ(ε⁻¹−1)vZ vs W−V {rt:.2e}"
+                             + ("" if head is None else f", head ε⁻¹_00(q0)={complex(head):.6f}"))
+            del pending_diag
         if rank0:
             be.write_q_diagonals(path, diags)
         barrier(f"epsmat.{name}.done")
@@ -1672,9 +1724,17 @@ def _run_epsmat_projection(cfg, mesh, src):
                 del blk
                 if anti:
                     Wc = jnp.conj(Wc)
-                herm = (2.0 * float(jnp.linalg.norm(Wc - hermitian(Wc)))
-                        / max(float(jnp.linalg.norm(Wc)), 1e-300))
-                ev = face_spectrum(whitened_correlation(Wc, B, mesh=mesh), src.eigh)
+                herm_dev = (2.0 * jnp.linalg.norm(Wc - hermitian(Wc))
+                            / jnp.maximum(jnp.linalg.norm(Wc), 1e-300))
+                ev_dev, _ = src.eigh(hermitian(whitened_correlation(Wc, B, mesh=mesh))[0])
+                rel_dev = None
+                if fr.role == "static" and W_lx is not None:
+                    Wc_lx = W_lx - V
+                    rel_dev = jnp.linalg.norm(Wc - Wc_lx) / jnp.linalg.norm(Wc_lx)
+                herm_h, ev_h, rel_h = jax.device_get((herm_dev, ev_dev, rel_dev))
+                herm = float(herm_h)
+                ev = np.asarray(ev_h, dtype=np.float64)
+                rel = None if rel_h is None else float(rel_h)
                 if not np.all(np.isfinite(ev)) or ev[-1] > PASSIVITY_TOL * max(abs(ev[0]), 1e-300):
                     _refuse("epsmat_project_passivity",
                             f"K = Bᴴ W_c B in [{ev[0]:.4e}, {ev[-1]:.4e}] at stored q {iq}, "
@@ -1683,10 +1743,6 @@ def _run_epsmat_projection(cfg, mesh, src):
                             "a passive ε⁻¹ projects to a non-positive correlation; a positive "
                             "eigenvalue is a sign, orientation or basis defect",
                             "report the files and the bundle; do not consume the output")
-                rel = None
-                if fr.role == "static" and W_lx is not None:
-                    Wc_lx = W_lx - V
-                    rel = float(jnp.linalg.norm(Wc - Wc_lx)) / float(jnp.linalg.norm(Wc_lx))
                 io.write_slab(fr.dataset, V + Wc, offset=(iq, 0, 0))
                 row_figs[fr.role] = {"omega_ry": fr.omega_ry, "herm": herm,
                                      "k_min": float(ev[0]), "k_max": float(ev[-1]),
