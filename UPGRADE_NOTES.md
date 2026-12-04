@@ -61,8 +61,8 @@ centroid file or tensor file of FFT-box points is written with the same bytes.
   (route G samples ψ at `rows / M` with the signed Miller index of each G; on the FFT box the
   box residue and the same bits as before), the orbit packing, k unfold, q wedge, tangential tables
   and typed ψ transport (translations snapped on the lattice), V_q, W and Σ, a reused ζ (faces
-  from the face kernel) and restart. The selector still writes FFT-box files
-  (`centroid.kmeans_cli` through `write_centroid_file`, same bytes).
+  from the face kernel) and restart. Without `--refine coulomb` the selector writes FFT-box
+  files (`centroid.kmeans_cli` through `write_centroid_file`, same bytes).
 - **Other drivers still refuse a lattice file.** The bispinor deck of `lorrax-gw` (current set
   and four-current charge carrier), the BSE parent reader, static screening, the
   Fourier-Hamiltonian interpolation, TD-GW sampling, every `load_centroids` caller (`lx doctor`,
