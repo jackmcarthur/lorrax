@@ -373,18 +373,20 @@ def _remember(table, array, bit):
     table[id(array)] = (array, bit)
 
 
-def _word_program(tols):
+def _word_program(n_tables: int):
     """``[failed, notice_0, ..]`` of a status and its tables on the device: one int32 word, one host read.
 
     ``notice_i`` is exactly :func:`_notices`' print condition for table ``i``: some
     matrix's first attempt neither all-NaN nor within ``tols[i]`` (its loop stops at
-    the first such row).
+    the first such row).  Keyed only by table count so every matrix side ``n`` shares
+    one compiled executable.
     """
     @jax.jit
-    def word(failed, tables):
+    def word(failed, tols, tables):
         bits = [jnp.any(failed)]
-        for tol, errors in zip(tols, tables):
+        for i, errors in enumerate(tables):
             first = errors.reshape(-1, *errors.shape[-2:])[:, 0]
+            tol = tols[i]
             shown = ~jnp.all(jnp.isnan(first), axis=-1) & ~jnp.all(first <= tol, axis=-1)
             bits.append(jnp.any(shown))
         return jnp.stack(bits).astype(jnp.int32)
@@ -402,9 +404,13 @@ def _read_status(failed, tables, infos):
     (INVARIANTS 21: no rank-conditional compile); only the printing is rank 0's.
     ``infos`` are the tables' ``(n, dtype)``.
     """
-    tols = tuple(float(accept(int(n), dtype)) for n, dtype in infos)
-    program = _WORDS.get(tols) or _WORDS.setdefault(tols, _word_program(tols))
-    word = np.asarray(program(failed.addressable_data(0),
+    tols = np.asarray([float(accept(int(n), dtype)) for n, dtype in infos], dtype=np.float64)
+    n_tables = len(tables)
+    program = _WORDS.get(n_tables) or _WORDS.setdefault(n_tables, _word_program(n_tables))
+    local_failed = failed.addressable_data(0)
+    local_dev = next(iter(local_failed.devices()))
+    tols_dev = jax.device_put(tols, local_dev)
+    word = np.asarray(program(local_failed, tols_dev,
                               tuple(t.addressable_data(0) for t in tables)))
     for table, bit in zip(tables, word[1:]):
         _remember(_NOTICE, table, bool(bit))
@@ -587,6 +593,20 @@ def checked_shapes(fn, *args):
     return jax.eval_shape(_in_phase(fn, "first"), *args)[0]
 
 
+def _cache_key(args):
+    """Operand signature including shardings so compiled programs reuse safely."""
+    leaves, treedef = jax.tree_util.tree_flatten(args)
+    sig = []
+    for a in leaves:
+        if hasattr(a, "shape") and hasattr(a, "dtype"):
+            sh = getattr(a, "sharding", None)
+            sh = getattr(sh, "sharding", sh)
+            sig.append((tuple(int(d) for d in a.shape), str(a.dtype), sh))
+        else:
+            sig.append(a)
+    return treedef, tuple(sig)
+
+
 def checked_program(fn, mesh, out_shardings, in_shardings=None, compiler_options=None, donate_argnums=()):
     """A caller's jitted program over checked solves, run as an eager eigh is.
 
@@ -596,11 +616,15 @@ def checked_program(fn, mesh, out_shardings, in_shardings=None, compiler_options
     every stack on the whole mesh, refused by name if a solve fails every
     attempt. The notices print on the host from the returned tables. A
     program with no checked solve returns no flag and is never synced on.
-    ``call.lower`` lowers the whole-chain program, so a caller that admits it
-    by its compiled size has sized the retry, and a first program run beside
-    that size fits. A caller that runs ``call.lower(*args).compile()`` itself
-    hands that executable's ``(out, status)`` to ``call.finish(args, result)``,
-    which prints the notices, refuses by name and returns ``out``.
+    ``call.lower`` lowers the whole-chain program (cached per operand signature
+    so repeated ``lower(*args).compile()`` calls reuse JAX's memoized
+    executable), so a caller that admits it by its compiled size has sized the
+    retry, and a first program run beside that size fits. A caller that runs
+    ``call.lower(*args).compile()`` itself hands that executable's
+    ``(out, status)`` to ``call.finish(args, result)``, which prints the
+    notices, refuses by name and returns ``out``.
+    ``call.compiled(*args)`` caches the first-phase executable per operand
+    signature and shares it with direct ``call(*args)`` invocations.
     ``donate_argnums`` donates to the whole-chain program only: it is the last program
     that reads the arguments (``call.lower`` and every retry), while the first attempt
     never donates, so its retry reads them intact.
@@ -614,6 +638,36 @@ def checked_program(fn, mesh, out_shardings, in_shardings=None, compiler_options
     first, again = (jax.jit(phases[phase], out_shardings=(out_shardings, rep),
                             donate_argnums=tuple(donate_argnums) if phase == "all" else (), **shardings)
                     for phase in ("first", "all"))
+    _first_compiled: dict = {}
+    _all_lowered: dict = {}
+
+    def _put(cache, key, value, limit=32):
+        if len(cache) >= limit:
+            cache.pop(next(iter(cache)))
+        cache[key] = value
+        return value
+
+    def lower(*args):
+        try:
+            ckey = _cache_key(args)
+        except TypeError:
+            return again.lower(*args)
+        hit = _all_lowered.get(ckey)
+        if hit is not None:
+            return hit
+        return _put(_all_lowered, ckey, again.lower(*args))
+
+    def _run_retry(args, retry=None):
+        if retry is not None:
+            return retry(*args)
+        try:
+            ckey = _cache_key(args)
+        except TypeError:
+            ckey = None
+        low = None if ckey is None else _all_lowered.get(ckey)
+        if low is not None:
+            return low.compile()(*args)
+        return again(*args)
 
     def report(phase, args, status, final):
         for (op, n, dtype, site), table in zip(phases[phase].infos[_signature(args)], status[1]):
@@ -631,12 +685,20 @@ def checked_program(fn, mesh, out_shardings, in_shardings=None, compiler_options
         return out
 
     def call(*args):
-        out, status = first(*args)
+        traced = any(isinstance(a, jax.core.Tracer) for a in jax.tree.leaves(args))
+        ex = None
+        if not traced:
+            try:
+                ex = _first_compiled.get(_cache_key(args))
+            except TypeError:
+                pass
+        out, status = first(*args) if ex is None else ex(*args)
         if not status or not _flag(status):
             return out
         report("first", args, status, final=False)
         del out
-        return finish(args, again(*args))
+        return finish(args, _run_retry(args))
+
     def runner(executable, retry=None):
         """Run the first program, reusing an admitted ``retry`` executable when supplied."""
         def run(*a):
@@ -645,15 +707,23 @@ def checked_program(fn, mesh, out_shardings, in_shardings=None, compiler_options
                 return out
             report("first", a, status, final=False)
             del out
-            return finish(a, again(*a) if retry is None else retry(*a))
+            return finish(a, _run_retry(a, retry=retry))
         return run
 
     def compiled(*args):
         """The first program compiled for ``args`` (its ``memory_analysis`` is what runs) and
-        its :func:`runner`."""
-        executable = first.lower(*args).compile()
+        its :func:`runner`, cached per operand signature."""
+        try:
+            ckey = _cache_key(args)
+        except TypeError:
+            ckey = None
+        executable = None if ckey is None else _first_compiled.get(ckey)
+        if executable is None:
+            executable = first.lower(*args).compile()
+            if ckey is not None:
+                _put(_first_compiled, ckey, executable)
         return executable, runner(executable)
-    call.lower, call.finish, call.compiled, call.runner = again.lower, finish, compiled, runner
+    call.lower, call.finish, call.compiled, call.runner = lower, finish, compiled, runner
     return call
 
 

@@ -183,6 +183,8 @@ def parse_fft_specs_from_hlo(hlo_text: str) -> list[FftSpec]:
     A parsed spec therefore does NOT imply cuFFT — see
     :func:`aot_kernel_peak_bytes`, which decides that from the platform.
     """
+    if "fft" not in hlo_text:
+        return []
     specs: list[FftSpec] = []
     for m in _FFT_OP_RE.finditer(hlo_text):
         op_shape = tuple(int(x) for x in m.group("shape").split(",") if x.strip())
@@ -220,6 +222,12 @@ class NativeFftQueryError(RuntimeError):
     """A native FFT call cannot be priced from its exact provider plan."""
 
 
+_KMINOR_TARGET_RE = re.compile(r'custom_call_target\s*=\s*"lorrax_kdft_kconv_kminor"')
+_KMINOR_OUTPUT_RE = re.compile(
+    r"=\s*(c64|c128)\[([\d,\s]+)\](?:\{[\d,\s]*\})?\s+custom-call\(")
+_KMINOR_ATTR_RE = re.compile(r"\b(nkx|nky|nkz|out_layout)\s*=\s*(-?\d+)\s*:\s*i64")
+
+
 def native_fft_workspace_bytes(hlo_text: str) -> int:
     """Largest hidden k-minor allocation in this serialized executable.
 
@@ -230,15 +238,15 @@ def native_fft_workspace_bytes(hlo_text: str) -> int:
     used by the handler. A parser miss or stale native library must refuse;
     no guessed zero or duplicated split-policy threshold is admissible.
     """
-    target = re.compile(r'custom_call_target\s*=\s*"lorrax_kdft_kconv_kminor"')
+    if "lorrax_kdft_kconv_kminor" not in hlo_text:
+        return 0
     largest = 0
     for line in hlo_text.splitlines():
-        if not target.search(line):
+        if not _KMINOR_TARGET_RE.search(line):
             continue
-        output = re.search(
-            r"=\s*(c64|c128)\[([\d,\s]+)\](?:\{[\d,\s]*\})?\s+custom-call\(", line)
+        output = _KMINOR_OUTPUT_RE.search(line)
         config = line.partition("backend_config=")[2]
-        attrs = dict(re.findall(r"\b(nkx|nky|nkz|out_layout)\s*=\s*(-?\d+)\s*:\s*i64", config))
+        attrs = dict(_KMINOR_ATTR_RE.findall(config))
         if output is None or set(attrs) != {"nkx", "nky", "nkz", "out_layout"}:
             raise NativeFftQueryError("GATE native-fft-workspace: cannot parse native k-minor "
                 "output/attributes from compiled HLO; update its parser before admission")
@@ -643,6 +651,72 @@ def compiled_new_bytes(compiled, *, extra: int = 0, platform: str | None = None)
     return int(aot_kernel_peak_bytes(compiled, platform=platform).resident_increment) + int(extra)
 
 
+# Weak-keyed executable and jit-wrapper caches for :func:`cached_compile` /
+# :func:`compiled_price`: compiling for memory pricing never wraps an already
+# lowerable callable in a second ``jax.jit`` and never discards an executable
+# that a subsequent pricing or execution call can reuse.
+_COMPILED_CACHE: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+_JIT_WRAPPERS: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+_COMPILED_CACHE_PER_FN = 64
+
+
+def _operand_signature(args, kwargs=None):
+    """Hashable ``(treedef, leaf_sigs)`` keying shapes, dtypes and shardings."""
+    import jax
+    payload = args if not kwargs else (args, tuple(sorted(kwargs.items())))
+    leaves, treedef = jax.tree_util.tree_flatten(payload)
+    sig = []
+    for x in leaves:
+        if hasattr(x, "shape") and hasattr(x, "dtype"):
+            sh = getattr(x, "sharding", None)
+            sh = getattr(sh, "sharding", sh)
+            sig.append((tuple(int(d) for d in x.shape), str(x.dtype), sh))
+        else:
+            sig.append(x)
+    return treedef, tuple(sig)
+
+
+def cached_compile(fn, *args, **kwargs):
+    """Lower and compile ``fn`` once per ``(fn, operand signature)``, reusing it.
+
+    If ``fn`` already exposes ``.lower`` (``jax.jit``, ``checked_program``,
+    ``local_batch``), it is lowered directly instead of wrapping it in a fresh
+    ``jax.jit(fn)``.  Plain callables are wrapped once and weakly cached on
+    ``fn`` so the cache never retains dead closures or executables.
+    """
+    import jax
+    if hasattr(fn, "lower"):
+        target = fn
+    else:
+        try:
+            target = _JIT_WRAPPERS.get(fn)
+        except TypeError:
+            target = None
+        if target is None:
+            target = jax.jit(fn)
+            try:
+                _JIT_WRAPPERS[fn] = target
+            except TypeError:
+                pass
+    try:
+        sig = _operand_signature(args, kwargs)
+        bucket = _COMPILED_CACHE.get(target)
+        if bucket is not None and sig in bucket:
+            return bucket[sig]
+    except TypeError:
+        sig = None
+    ex = target.lower(*args, **kwargs).compile()
+    if sig is not None:
+        try:
+            bucket = _COMPILED_CACHE.setdefault(target, {})
+            if len(bucket) >= _COMPILED_CACHE_PER_FN:
+                bucket.pop(next(iter(bucket)))
+            bucket[sig] = ex
+        except TypeError:
+            pass
+    return ex
+
+
 def compiled_price(fn=None, *abstract, ranks: int, face: bool, source: str,
                    arguments: bool = False, compiled=None, extra: int = 0,
                    contexts: bool = False):
@@ -651,18 +725,20 @@ def compiled_price(fn=None, *abstract, ranks: int, face: bool, source: str,
     (``arguments``: + the operands, which the route creates in its own layout), the largest any
     rank read (INVARIANTS 21); ``face``: divided over the mesh, else whole on every rank.
 
-    ``compiled`` supplies the exact executable instead of wrapping ``fn`` in
-    another jit. ``extra`` adds queried native workspace; ``contexts`` charges
-    shared provider contexts only where the run budget did not withhold them.
-    These options query memory only and do not initialize a provider.
+    ``compiled`` supplies the exact executable instead of lowering ``fn``.
+    Otherwise :func:`cached_compile` lowers ``fn`` directly when already
+    lowerable and caches the executable weakly on ``fn`` instead of wrapping
+    in a throwaway ``jax.jit``. ``extra`` adds queried native workspace;
+    ``contexts`` charges shared provider contexts only where the run budget
+    did not withhold them. These options query memory only and do not
+    initialize a provider.
     """
-    import jax
     from lxkit import memory
     if compiled is not None and (fn is not None or abstract):
         raise ValueError("compiled_price takes either a function/operands or an executable")
     if compiled is None and fn is None:
         raise ValueError("compiled_price needs a function or an executable")
-    ex = compiled if compiled is not None else jax.jit(fn).lower(*abstract).compile()
+    ex = compiled if compiled is not None else cached_compile(fn, *abstract)
     got = float(-agreed_chunk(-compiled_new_bytes(
         ex, extra=int(extra) + (int(ex.memory_analysis().argument_size_in_bytes) if arguments else 0))))
     price = memory.Price(xla=memory.Term(0.0 if face else got, got * int(ranks) if face else 0.0,
@@ -682,6 +758,22 @@ def agreed_chunk(chunk: int) -> int:
     import numpy as np
     from common.collectives import all_gather_processes
     return int(np.min(np.asarray(all_gather_processes(np.asarray(int(chunk), dtype=np.int64)))))
+
+
+_DEFAULT_AGREED_CHUNK = agreed_chunk
+
+
+def agreed_chunks(*chunks: int) -> tuple[int, ...]:
+    """Elementwise minimum across all processes in ONE collective."""
+    if not chunks:
+        return ()
+    if agreed_chunk is not _DEFAULT_AGREED_CHUNK:
+        return tuple(int(agreed_chunk(v)) for v in chunks)
+    import numpy as np
+    from common.collectives import all_gather_processes
+    arr = np.asarray([int(v) for v in chunks], dtype=np.int64)
+    gathered = np.asarray(all_gather_processes(arr), dtype=np.int64)
+    return tuple(int(v) for v in np.min(gathered, axis=0))
 
 
 def step_up(value: int, top: int, *, build, compiled, figure, room: float, stage: str = "",
