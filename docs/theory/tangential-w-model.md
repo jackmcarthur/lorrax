@@ -847,6 +847,28 @@ Before the normal writer and restart registration, the constructor combines
 each positive q branch with the conjugated positive branch at its physical
 −q. It evaluates passivity, held W and its derivative, and the full M1/M3
 defects on this delivered pair. Each receipt preserves the original parent
-measurements. This route currently requires an explicit full q grid in the
-physical centroid gauge. A reduced source star requires transport of its
-spatial factors before it can enter the same check.
+measurements. The ordinary RPA driver computes every physical q in the
+centroid gauge. For a reduced magnetic input it unfolds the source wavefunctions
+with their measured symmetry and selects the identity computational group
+for screening and the self-energy. Wavefunction-indexed output files retain
+the original input coordinates. Each physical q incurs a response solve.
+
+This tier was tested with `qp_solver = one_shot_dft`, RPA charge screening,
+`head_correction = off`, a complete physical q grid, and a self-energy
+broadening of 0.25 eV. Fe with 839 centroids and 35 external bands gave mean
+absolute errors of 4.28 and 4.39 meV on 420 and 484 eigenvalues with input
+DFT energies within 2.0 and 2.5 eV of the Fermi level. The reference uses
+the same spatial inputs and an independent all-q orbital contour integral.
+The 5 eV total window has a 95th percentile of 8.31 meV and a maximum of
+34.54 meV. All 2,240 external eigenvalues together give 106.71 meV mean.
+The ceiling on positive columns controls storage; the delivered diagnostics
+and the optical error measure different quantities.
+
+Nickel with 348 centroids, 40 external bands and the same acquisition and
+projection rule gave 12.94 and 12.45 meV in those two windows. Its 696-pole
+parent already gave 12.71 and 12.19 meV. A second Ni basis with 1,188
+centroids and an independent exchange check gave 3.12 and 3.13 meV at
+the same 1.5-times-centroid storage ceiling and the same 0.25 eV broadening.
+Both Ni measurements used all 64 physical q. These results qualify individual
+spatial fixtures and broadenings. Runs with a nonzero macroscopic head
+require matching contour checks that include the head and wings.
