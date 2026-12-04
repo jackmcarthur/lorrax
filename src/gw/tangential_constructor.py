@@ -198,7 +198,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
         eig = budget.eigenplan(n) if execution != 'face' else None
         receipts, factors, store_poles, store_counts, placed = {}, [], [], [], []
         common_tail = recipe.get('tail_compression', {}).get('policy') == 'common_trace'
-        required_counts, original_low_counts = {}, {}
+        required_counts, original_low_counts, parent_allowed = {}, {}, {}
         trim = {}
         if common_tail and not ordered:
             from gw.tangential_tail import trim_gauge
@@ -525,23 +525,31 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                     receipts[q] = receipt
                 receipt_entry_start = len(ledger.entries)
             if common_tail:
-                from gw.tangential_tail import close_trim_round, required_tail_counts
+                from gw.tangential_tail import close_trim_round, required_tail_counts, minimum_optical_widths
                 with phase('common_tail_selection'):
                     cutoff2 = (recipe['tail_compression']['cutoff_ev'] / RYD_TO_EV)**2
                     low = (active & (poles <= cutoff2)).sum(axis=1)
                     original_low_counts.update((q, int(k)) for q, k in zip(ids[:real], low[:real]))
                     bank_gauge = np.asarray([trim.get(q, {}).get('applied', False) for q in ids])
-                    # The raw checks are complete. Only the positive model enters the far Gram.
+                    # A checked parent is itself an exact zero-loss candidate. If its
+                    # copied pole pairs already fill that width, no tail solve can win.
+                    passed = np.asarray(reciprocity['passed'])[:real].reshape((real, -1)).all(axis=1)
+                    parent_allowed.update(zip(ids[:real], passed))
+                    allowed = np.asarray([parent_allowed[q] for q in ids])
+                    compare = ~allowed | (low * np.where(bank_gauge, 2, 1) < counts)
                     round_signed = qi = vectors = None
-                    budget.live(round_model)
-                    round_model, (poles, active) = close_trim_round(round_model, poles, active,
-                        bank_gauge, mesh=mesh_xy, local=execution == 'local', budget=budget,
-                        row=model_row, column_extent=column_extent)
-                    budget.live(round_model)
-                    required = required_tail_counts(round_model, poles, active, recipe,
-                        mesh=mesh_xy, local=execution == 'local', budget=budget,
-                        row=model_row, column_extent=column_extent)
-                    counts = active.sum(axis=1, dtype=np.int64)
+                    required = counts.copy()
+                    if np.any(compare[:real]):
+                        budget.live(round_model)
+                        trial, (trial_poles, trial_active) = close_trim_round(round_model, poles, active,
+                            bank_gauge & compare, mesh=mesh_xy, local=execution == 'local',
+                            budget=budget, row=model_row, column_extent=column_extent)
+                        budget.live((*round_model, *trial))
+                        trace_rank = required_tail_counts(trial, trial_poles, trial_active, recipe,
+                            mesh=mesh_xy, local=execution == 'local', budget=budget,
+                            row=model_row, column_extent=column_extent)
+                        required = minimum_optical_widths(counts, np.where(compare, trace_rank, counts), allowed)
+                        del trial, trial_poles, trial_active
                     required_counts.update((q, int(k)) for q, k in zip(ids[:real], required[:real]))
             with phase("export_prepare"):
                 # The sorted model is an active prefix: keep the round's widest K, then restore to the face.
@@ -569,6 +577,11 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
         if sorted(required_counts) != list(range(nq)):
             raise ValueError("GATE common optical width: missing q in far-tail trace counts")
         target = max(required_counts.values())
+        if target > logical_n:
+            q = max(required_counts, key=required_counts.get)
+            raise ValueError(f"Optical W at q={q} needs {target} symmetry-preserving columns. "
+                             f"Its parent failed the held symmetry check and the storage limit is "
+                             f"{logical_n} centroids. Use contour deformation for this energy window.")
         replicated = NamedSharding(mesh_xy, P())
         with phase('common_tail_projection'):
             for i, (ids, real, _) in enumerate(rounds):
@@ -578,14 +591,24 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 model_row = budget.plan(parent[0].shape[-1], phase='model')
                 budget.live(parent)
                 poles, active = jax.device_get(jax.device_put(parent[1:], replicated))
-                child, (poles, active), bound = reduce_tail_round(
-                    parent, poles, active, recipe, target=target, mesh=mesh_xy, local=execution == 'local',
-                    budget=budget, row=model_row, column_extent=column_extent)
+                originals = active.sum(axis=1, dtype=np.int64)
+                keep_parent = (originals <= target) & np.asarray([parent_allowed[q] for q in ids])
+                real_factors = ~keep_parent & np.asarray([trim.get(q, {}).get('applied', False) for q in ids])
+                model_defects = None
+                if np.all(keep_parent[:real]):
+                    child, bound = parent, np.zeros(len(ids))
+                else:
+                    trial, (poles, active) = close_trim_round(parent, poles, active, real_factors,
+                        mesh=mesh_xy, local=execution == 'local', budget=budget,
+                        row=model_row, column_extent=column_extent)
+                    budget.live((*parent, *trial))
+                    child, (poles, active), bound = reduce_tail_round(
+                        trial, poles, active, recipe, target=target, mesh=mesh_xy, local=execution == 'local',
+                        budget=budget, row=model_row, column_extent=column_extent)
+                    del trial
+                    model_defects = tail_reciprocity_round(child, [_sample_point(recipe, j) for j in held_ids],
+                        mesh=mesh_xy, local=execution == 'local', budget=budget, row=model_row)
                 counts = active[:real].sum(axis=1, dtype=np.int64)
-                # The first sweep already measured the held input's transpose defects.
-                # Recheck the delivered factors against those scalars on the original nodes.
-                model_defects = tail_reciprocity_round(child, [_sample_point(recipe, j) for j in held_ids],
-                    mesh=mesh_xy, local=execution == 'local', budget=budget, row=model_row)
                 for slot, q in enumerate(ids[:real]):
                     count = int(counts[slot])
                     if not required_counts[q] <= count <= target:
@@ -594,29 +617,33 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                     gates_q = receipts[q]['gates']
                     loc = next(j for j, g in enumerate(gates_q) if g['name'] == 'model_reciprocity')
                     old_gate = gates_q[loc]
-                    exact = np.asarray(old_gate['value']['reference_relative'])
-                    measured = model_defects[slot].reshape(exact.shape)
-                    check = {k: np.asarray(v).tolist() for k, v in
-                             reciprocity_from_defects(measured, exact, gates=gates, xp=np).items()}
-                    if not np.all(check['passed']):
-                        raise ValueError(f"GATE tangential_model_reciprocity: delivered common-width "
-                                         f"model fails held W/dW transpose symmetry at q={q}: {check}")
-                    gates_q[loc] = gate_receipt('model_reciprocity', check, table=gates,
-                        passed=reciprocity_row_verdict(check), reason='delivered common-width W and dW/ds at held nodes')
-                    receipts[q]['gate_operator'] = 'unreduced parent except delivered model_reciprocity'
+                    if not keep_parent[slot]:
+                        exact = np.asarray(old_gate['value']['reference_relative'])
+                        measured = model_defects[slot].reshape(exact.shape)
+                        check = {k: np.asarray(v).tolist() for k, v in
+                                 reciprocity_from_defects(measured, exact, gates=gates, xp=np).items()}
+                        if not np.all(check['passed']):
+                            raise ValueError(f"GATE tangential_model_reciprocity: delivered common-width "
+                                             f"model fails held W/dW transpose symmetry at q={q}: {check}")
+                        gates_q[loc] = gate_receipt('model_reciprocity', check, table=gates,
+                            passed=reciprocity_row_verdict(check), reason='delivered common-width W and dW/ds at held nodes')
+                    scope = 'delivered parent' if keep_parent[slot] else 'unreduced parent except delivered model_reciprocity'
+                    receipts[q]['gate_operator'] = scope
                     row = receipts[q]['constructor']
                     parent_distinct, original_count = row['J'], int(row['K'][0])
-                    row['diagnostic_operator'] = 'unreduced parent except delivered K, J, storage and reciprocity'
+                    row['diagnostic_operator'] = scope
                     row.update(K=[count], J=int(np.unique(poles[slot, active[slot]]).size),
                                storage_bytes=count*(16*logical_n + 8))
                     row['positive_tail'] = dict(parent_count=original_count,
-                        gram_input_count=int(store_counts[i][slot]), parent_low_count=original_low_counts[q],
-                        copied_low_count=original_low_counts[q]*(2 if trim.get(q, {}).get('applied') else 1),
+                        kept_parent=bool(keep_parent[slot]), used_real_factors=bool(real_factors[slot]),
+                        gram_input_count=original_count*(2 if real_factors[slot] else 1),
+                        parent_low_count=original_low_counts[q],
+                        copied_low_count=original_low_counts[q]*(2 if real_factors[slot] else 1),
                         trim_real_gauge=trim.get(q),
                         parent_distinct_poles=parent_distinct, minimum_count=required_counts[q],
                         common_target=target, delivered_count=count,
                         positive_branch_absolute_bound_ry=float(bound[slot]),
-                        held_errors_passivity_moments_scope='unreduced parent',
+                        held_errors_passivity_moments_scope='delivered parent' if keep_parent[slot] else 'unreduced parent',
                         parent_reciprocity=old_gate, reciprocity_scope='delivered model')
                 width = column_extent(int(counts.max()))
                 factor = child[0] if execution == 'face' else to_face(child[0])

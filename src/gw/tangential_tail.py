@@ -9,6 +9,11 @@ import numpy as np
 from gw.tangential_pencil import _matrix_take_columns
 
 
+def minimum_optical_widths(parent_counts, trace_counts, parent_passed):
+    """A verified original fit is available at zero compression error."""
+    return np.where(parent_passed, np.minimum(parent_counts, trace_counts), trace_counts)
+
+
 def projection_counts(totals, low, target):
     """Count copied and projected poles for one shared file width.
 

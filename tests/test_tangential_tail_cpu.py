@@ -201,3 +201,19 @@ def test_positive_trim_factors_equal_operator_average_and_leave_generic_q_comple
                     raw = values(original, energy, active, z, derivative)
                     wanted = np.where(flags[:, None, None], (raw+raw.swapaxes(-2, -1))/2, raw)
                     np.testing.assert_allclose(values(b, p, on, z, derivative), wanted, rtol=2.e-14, atol=3.e-13)
+
+
+def test_common_width_can_keep_only_a_verified_parent():
+    from gw.tangential_tail import minimum_optical_widths, projection_counts
+    parents = np.array([7, 9, 4, 3])
+    # The real-factor trial at the first q needs 12 columns including 10 copied.
+    # The third original fails its held symmetry test and needs the real model.
+    required = minimum_optical_widths(parents, [12, 3, 6, 3], [True, True, False, True])
+    np.testing.assert_array_equal(required, [7, 3, 6, 3])
+    cap = required.max()
+    keep_parent = (parents <= cap) & np.array([True, True, False, True])
+    np.testing.assert_array_equal(keep_parent, [True, False, False, True])
+    # In a shared batch both accepted parents pass through unchanged. The third
+    # enters with eight real factors and retains its held-symmetry requirement.
+    chosen = projection_counts(np.array([7, 9, 8, 3]), np.array([5, 1, 2, 1]), cap)
+    np.testing.assert_array_equal(chosen[:, 2], [0, 6, 5, 0])
