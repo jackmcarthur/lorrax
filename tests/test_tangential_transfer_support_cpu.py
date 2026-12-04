@@ -12,7 +12,7 @@ from gw.tangential_recipe import bind_tangential_census, resolve_tangential_reci
 
 def resolve(monkeypatch, levels, occupations, *, reads=(-100., 50.), sigma_bands=4,
             override="", tier="compact", state=True, eta=.25, session=None,
-            required_reads=None):
+            required_reads=None, sys_dim=3, window=(-2.5, 2.5), trs_allowed=True):
     from common import gpu_utils
     from lxkit import memory
 
@@ -23,15 +23,15 @@ def resolve(monkeypatch, levels, occupations, *, reads=(-100., 50.), sigma_bands
     f = np.atleast_2d(np.asarray(occupations, dtype=float))
     slices = SimpleNamespace(b4_logical=levels.shape[1], b0=0, val=slice(0, 2),
                              cond_all_logical=slice(2, None), cond=slice(2, None),
-                             sigma_sum=slice(0, sigma_bands))
+                             sigma_sum=slice(0, sigma_bands), sigma=slice(0, levels.shape[1]))
     occ = SimpleNamespace(f_kn=f, mu_ry=0.0, smearing_family="fixed") if state else None
     # A stale WFN occupation tests the metallic state's precedence.
     wfns = SimpleNamespace(slices=slices, enk=levels, occ=np.ones_like(f) if state else f)
     meta = SimpleNamespace(nk_tot=1, nspinor=1, nspin=1, n_rmu=8, cell_volume=100.)
-    bind_tangential_census(wfns, meta, occupation_state=occ, trs_allowed=True,
+    bind_tangential_census(wfns, meta, occupation_state=occ, trs_allowed=trs_allowed,
                            state_capacity=2., kweights=[1.])
-    config = SimpleNamespace(bispinor=False, sigma=SimpleNamespace(
-        w_model="tangential", w_accuracy=tier, regularization_ev=eta, w_support_sites_ev=override))
+    config = SimpleNamespace(bispinor=False, sys_dim=sys_dim, sigma=SimpleNamespace(
+        w_model="tangential", w_accuracy=tier, regularization_ev=eta, w_support_sites_ev=override, w_qp_window_ev=window))
     recipe = resolve_tangential_recipe(config, wfns, meta, mesh_xy=SimpleNamespace(shape={"x":1,"y":1}),
         print_fn=lambda *a: None, support_reads_ev=reads, occupation_state=occ,
         support_session=session, required_reads_ev=required_reads)
@@ -244,3 +244,156 @@ def test_large_explicit_window_keeps_the_core_count_budget_and_the_outer_endpoin
     previous = resolve(monkeypatch, [-78., -1., 1., 76.], [1., 1., 0., 0.], tier='compact', **options)
     np.testing.assert_array_equal(fitted['z_ry'], previous['z_ry'])
     assert fitted['recipe_hash'] != previous['recipe_hash']
+
+
+
+def test_optical_window_and_parent_have_distinct_restart_identities(monkeypatch):
+    from gw.gw_config import parse_w_qp_window_ev
+    from gw.qp_support import screening_transfer_reads_ev
+
+    assert parse_w_qp_window_ev("") == (-2.5, 2.5)
+    cfg = SimpleNamespace(w_accuracy="optical", w_qp_window_ev=parse_w_qp_window_ev("-8:3"))
+    np.testing.assert_allclose(screening_transfer_reads_ev(cfg, [-30, 40], [True, True], 12.), [4., 15.])
+    for invalid in ("0", "3:2", "nan:1", "0:inf"):
+        with pytest.raises(ValueError, match="sigma_w_qp_window_ev"):
+            parse_w_qp_window_ev(invalid)
+
+    # A partially occupied -6 eV state can participate on the empty branch.
+    # The declared high read is +3 eV, so near poles must be copied through 9+2eta.
+    args = (monkeypatch, [-10., -6., 1., 15.], [1., .95, 0., 0.])
+    options = dict(tier="optical", reads=(-20., 19.), required_reads=(-8., 3.), window=(-8., 3.))
+    bulk = resolve(*args, **options)
+    slab = resolve(*args, **options, sys_dim=2)
+    for result, parent in ((bulk, "compact"), (slab, "production")):
+        tail = result["tail_compression"]
+        assert tail["parent_accuracy"] == parent
+        assert tail["policy"] == "common_trace" and tail["trace_fraction"] == .001
+        assert tail["projection"] == "positive-joint-charge-v1"
+        assert tail["charge_criterion"] == "equal-optical-exterior-v1"
+        np.testing.assert_allclose(tail["exterior_trace_endpoints_ev"], [21., 4.])
+        assert "target" not in tail
+        assert tail["transfer_ev"] == pytest.approx(9.)
+        assert tail["cutoff_ev"] == pytest.approx(9.5)
+        assert result["recipe_hash"] != tail["parent_recipe_hash"]
+    assert bulk["recipe_hash"] != slab["recipe_hash"]
+
+
+def test_ordered_optical_preserves_compact_acquisition_and_binds_two_transfer_windows(monkeypatch):
+    from gw.tangential_ordered_delivery import ordered_partners
+    levels = [-12., -2., 1., 9.]
+    occ = [1., .99, .01, 0.]
+    kw = dict(required_reads=(-12., 9.), reads=(-15., 12.), sigma_bands=3, trs_allowed=False)
+    original = resolve(monkeypatch, levels, occ, **kw)
+    fitted = resolve(monkeypatch, levels, occ, tier='ordered_optical', **kw)
+    np.testing.assert_array_equal(original['z_ry'], fitted['z_ry'])
+    assert fitted['recipe_hash'] != original['recipe_hash']
+    assert fitted['pole_budget'] == 2*fitted['n']
+    assert fitted['tail_compression']['window'] == pytest.approx(dict(
+        transfer_ev=4.5, particle_end_ev=11., hole_end_ev=13., eta_ev=.25, n_centroids=8))
+    with pytest.raises(ValueError, match='ordered scalar charge'):
+        resolve(monkeypatch, levels, occ, tier='ordered_optical')
+    np.testing.assert_array_equal(ordered_partners([3, 1, 0, 2], (1, 1, 4)), [1, 0, 2, 3])
+    with pytest.raises(ValueError, match='every full-grid q'):
+        ordered_partners([0, 1, 2], (1, 1, 4))
+
+
+@pytest.mark.parametrize("changed", ["head_correction = full", "screening_diagrams = w_bse",
+                                    "qp_solver = self_consistent"])
+def test_ordered_optical_refuses_unsupported_input_before_spatial_setup(tmp_path, changed):
+    from gw.gw_config import read_lorrax_input
+    options = ["head_correction = off", "screening_diagrams = w_rpa", "qp_solver = one_shot_dft"]
+    key = changed.split(" = ")[0]
+    opts = [changed if v.startswith(key) else v for v in options]
+    deck = tmp_path / "ordered.in"
+    deck.write_text("\n".join(["[cohsex]", "sys_dim = 3", "compute_mode = tangential",
+                               "sigma_w_accuracy = ordered_optical", *opts]))
+    with pytest.raises(ValueError, match="one_shot_dft, w_rpa and head_correction = off"):
+        read_lorrax_input(str(deck))
+
+
+def test_optical_window_preserves_existing_positional_sigma_config():
+    from gw.gw_config import DynamicSigmaConfig
+    sigma=DynamicSigmaConfig(None,None,.1,.25,3.,True,"cover","mpa","production","contour_deformation",192)
+    assert sigma.frequency_integration == "contour_deformation" and sigma.cd_imaginary_nodes == 192
+    assert sigma.w_qp_window_ev == (-2.5,2.5)
+
+
+def test_automatic_ordered_recipe_matches_explicit_model_header(monkeypatch):
+    from file_io.tangential_store import _json, _metadata
+    from gw.tangential_screening import _tangential_tables
+    from symmetry_maps import SymMaps
+
+    arguments = (monkeypatch, [-12., -2., 1., 9.], [1., .99, .01, 0.])
+    options = dict(required_reads=(-12., 9.), reads=(-15., 12.), sigma_bands=3,
+                   trs_allowed=False)
+    wfn = SimpleNamespace(trs_holds=False, ntran=1, kgrid=np.array([4, 1, 1]),
+        nkpts=4, kpoints=np.column_stack((np.arange(4)/4, np.zeros((4, 2)))),
+        sym_matrices=np.eye(3, dtype=int)[None], shift=np.zeros(3))
+    sym = SymMaps(wfn)
+    grid = (8, 1, 1)
+    indices = np.column_stack((np.arange(8), np.zeros((8, 2), dtype=int)))
+    basis = SimpleNamespace(n_logical=8, canonical_indices=indices, lattice=grid)
+    meta = SimpleNamespace(nkx=4, nky=1, nkz=1, fft_grid=grid, nspinor=1, mu_basis=basis)
+    tables = _tangential_tables(meta, sym, indices, grid)
+    identity = dict.fromkeys(("iteration_id", "hamiltonian", "energies", "occupations",
+                              "wavefunctions", "centroids"), "test")
+    headers = []
+    for tier in ("optical", "ordered_optical"):
+        recipe = resolve(*arguments, tier=tier, **options)
+        header = _metadata(meta, tables, recipe, identity, ordered=True)
+        assert header["representation"] == "scalar-ordered-ph"
+        assert header["q_irr_full_idx"] == list(range(4))
+        assert header["recipe"]["tail_compression"]["policy"] == "ordered_nested"
+        headers.append(_json(header))
+    assert headers[0] == headers[1]
+
+
+@pytest.mark.parametrize(("tier", "trs", "closed", "expected_q"), [
+    ("optical", False, True, 4), ("ordered_optical", False, True, 4),
+    ("optical", True, True, 2), ("optical", True, False, 4),
+    ("compact", False, True, 2)])
+def test_wfn_selects_optical_q_and_requested_reads(monkeypatch, tmp_path, tier, trs, closed, expected_q):
+    from gw import gw_jax, screening
+    from gw.gw_config import LorraxConfig
+    from gw.qp_support import screening_transfer_reads_ev
+
+    deck = tmp_path / "input.in"
+    deck.write_text("\n".join(["[cohsex]", "sys_dim = 3", "compute_mode = tangential",
+        "head_correction = off", "screening_diagrams = w_rpa", "qp_solver = one_shot_dft",
+        f"sigma_w_accuracy = {tier}"]))
+    config = LorraxConfig.from_input_file(str(deck), resolve_hardware=False, print_fn=lambda *_: None)
+    full = SimpleNamespace(trs_allowed=trs, q_irr_full_idx=np.arange(4), nk_tot=4)
+    measured = SimpleNamespace(trs_allowed=trs, q_irr_full_idx=np.arange(2), nk_tot=4,
+                               trivial_view=lambda: full)
+    wfn = SimpleNamespace(occs=np.array([1., 0.]), fft_grid=(4, 1, 1), symmetry=lambda: measured)
+    monkeypatch.setattr(gw_jax, "WfnLoader", lambda *a, **k: wfn)
+    def centroid(path, fft_grid, *, sym):
+        assert sym is measured
+        return SimpleNamespace(orbit_closed=closed, path="basis")
+    monkeypatch.setattr(gw_jax, "load_centroid_basis", centroid)
+    class ReachedBasis(Exception):
+        pass
+    def check_view(resolved, view):
+        assert len(view.q_irr_full_idx) == expected_q
+        sigma = resolved.sigma
+        ordered = tier != "compact" and not trs
+        assert sigma.w_accuracy == ("ordered_optical" if ordered else tier)
+        energy, requested = [-30., -8., 1., 20.], [False, True, True, False]
+        actual = screening_transfer_reads_ev(sigma, energy, requested, 12.)
+        np.testing.assert_allclose(actual, [2., 15.] if ordered or tier == "compact" else [9.5, 14.5])
+        raise ReachedBasis
+    monkeypatch.setattr(screening, "refuse_w_bse_without_trs", check_view)
+    with pytest.raises(ReachedBasis):
+        gw_jax._load_system_inputs(config, str(tmp_path), None, None, lambda *_: None, None)
+
+
+def test_optical_gate_uses_physical_time_reversal(tmp_path):
+    from gw.gw_config import LorraxConfig, resolve_optical_config
+
+    deck = tmp_path / "input.in"
+    deck.write_text("\n".join(["[cohsex]", "sys_dim = 3", "compute_mode = tangential",
+        "sigma_w_accuracy = optical", "head_correction = full", "qp_solver = one_shot_dft"]))
+    config = LorraxConfig.from_input_file(str(deck), resolve_hardware=False, print_fn=lambda *_: None)
+    assert resolve_optical_config(config, trs_allowed=True) is config
+    with pytest.raises(ValueError, match="head_correction = off"):
+        resolve_optical_config(config, trs_allowed=False)

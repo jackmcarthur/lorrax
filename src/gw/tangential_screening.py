@@ -888,6 +888,12 @@ def screen_tangential_poles(wfns, V_q, meta, config, *, mesh_xy, sym,
                                  root=root, identity=identity)
         with timing.section("spole.constructor", announce=True,
                             label="tangential constructor"):
+            for field in ("trim_input_gauge", "trim_coulomb_root_gauge"):
+                bank[field] = receipts.get("bank", {}).get(field)
+            if (recipe.get("tail_compression") or {}).get("physical_support"):
+                # Also restored from the authenticated, matching producer on a
+                # constructor-only resume. A stale recipe cannot supply this bound.
+                bank["physical_support"] = receipts["moments"].get("physical_support")
             result = construct_tangential_poles(bank, bank, meta, config,
                 mesh_xy=mesh_xy, output=str(root / "model.h5"), residence=model_rule)
         walls = dict(result.get("seconds", {}))

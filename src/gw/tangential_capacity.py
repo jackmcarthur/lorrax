@@ -475,8 +475,11 @@ class ConstructorCapacity:
             workspace_bytes_per_rank=sum(native.values()),
             concurrent_with=self._upstream)
 
-    def live(self, arrays):
-        """Bind the ledger's ambient lifetimes to exactly these live arrays."""
+    def live(self, arrays, *, eigen_sides=()):
+        """Bind the ledger to these live arrays and any sequential native eigensolves."""
+        if eigen_sides:
+            self._native_maxima["eigh"] = max(self.eigh_bytes(n) for n in eigen_sides)
+            self._workspace = sum(self._native_maxima.values())
         # Callees price only their additional allocations. Supply their
         # exact current inputs instead of the future dense-phase envelope,
         # so a store read does not count its own returned arrays twice.

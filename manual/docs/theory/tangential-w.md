@@ -344,6 +344,19 @@ With `sigma_w_accuracy = compact`, the initial row also accounts for the occupat
 
 **Choosing an accuracy**
 
+For full-Hamiltonian one-shot optical levels, set `compute_mode = tangential`
+and `sigma_w_accuracy = optical`. The default interval is $E_F\pm 2.5$ eV
+and the measured broadening is 0.25 eV. The WFN time-reversal verdict selects
+the charge model. Reciprocal inputs keep at least 99.9% of each optical and
+exterior charge trace or the checked parent at each momentum. Broken-time-reversal
+inputs use the signed model with passive occupations, one-shot RPA, every
+physical q and `head_correction = off`. The model retains the full external
+Hamiltonian in either case. At 0.25 eV broadening the mean absolute error in
+this window was 4.00 meV in AgI, 3.19 meV in TlBr, 4.39 meV in Fe and
+3.15 meV in Ni. With 348 rather than 1,188 centroids, Ni gave 12.48 meV.
+For wider energy windows, smaller broadenings or linewidths, compare with
+contour deformation on the same spatial basis. See the [optical model and benchmark conditions](https://github.com/jackmcarthur/lorrax/blob/main/docs/theory/tangential-w-model.md#optical-quasiparticle-window).
+
 - With 0.25 eV broadening, `sigma_w_accuracy = compact` gave mean on-shell quasiparticle errors of 2.36, 3.29 and 1.45 meV in 16-band Si, MgO and diamond against contour deformation. The respective largest errors were 21.5, 72.7 and 40.7 meV. Screening used 100, 200 and 60 bands.
 - Check metals, smaller broadenings and 1 meV targets against contour deformation in the requested band interval. In ferromagnetic Fe at 0.25 eV, the mean over 484 levels within 2.5 eV of the Fermi energy was 40.46 meV with `compact` and 52.32 meV with `production` (839 centroids, 64 momenta, full 35-band Hamiltonian). In Si at 0.05 eV, `compact_narrow` gave 0.33 meV within 2 eV and 14.19 meV across all 16 bands.
 
@@ -515,6 +528,7 @@ The synthesis of (6.1) with the weight $-1/\Omega_j$ in place of the time factor
 |---|---|---|
 | [`compute_mode`](../drivers/gw/keywords.md#compute_mode) | `auto` | `tangential` selects this model; `auto` never selects it. |
 | [`sigma_w_accuracy`](../drivers/gw/keywords.md#sigma_w_accuracy) | `production` | Recipe tier, which sets every constant of §[8.4](#keys-recipe). `relaxed` also defaults an omitted `sigma_quadrature_eps` to `5e-4`. |
+| [`sigma_w_qp_window_ev`](../drivers/gw/keywords.md#sigma_w_qp_window_ev) | `-2.5:2.5` | Optical quasiparticle window relative to the self-energy Fermi energy (eV). |
 | [`sigma_regularization_ev`](../drivers/gw/keywords.md#sigma_regularization_ev) | `0.25` | $\eta$, which sets $h=\max(2.6\ \mathrm{eV},4\eta)$, $u_{\min}=\max(E_g,4\eta)$ and the width of $g$. |
 | [`sigma_w_support_sites_ev`](../drivers/gw/keywords.md#sigma_w_support_sites_ev) | empty | Explicit line and imaginary sites and an optional height (§[7.3](#sup-held)). Debug. |
 | [`sigma_omega_step_ev`](../drivers/gw/keywords.md#sigma_omega_step_ev) | `0.25` | Step of the reads within ±5 eV of each requested state. |

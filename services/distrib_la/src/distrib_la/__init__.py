@@ -165,7 +165,7 @@ from distrib_la.resolve import (
 
 from ._active_local import active_weights_on_load
 from ._batch_reshard import batch_layout, is_batch_layout, local_batch
-from ._result_check import checked_program, checked_shapes, native_eigh_jacobi
+from ._result_check import checked_local_eigh, checked_program, checked_shapes, native_eigh_jacobi
 from distrib_la.local_eigh import eigh_local, eigh_route, COMPLEX_EIGH_ROUTE
 from distrib_la.local_svd import svd_local, lstsq_local, lstsq_hessenberg_local
 from distrib_la.local_lu import (LOCAL_LU_ROUTE, lu_solve_local, solve_local, routes as local_lu_routes,
@@ -185,7 +185,7 @@ __all__ = [
     "face_sharding", "on_face", "hermitian_part", "hermitian_block",
     "join_columns", "diagonal_like",
     # plan
-    "Plan", "plan", "StackRoute", "eigh_rounds", "RoomExhausted", "room_class", "room_or_exhausted", "room_test", "new_stack_routes", "ensure_sharding", "DONATES", "checked_program", "checked_shapes", "native_eigh_jacobi",
+    "Plan", "plan", "StackRoute", "eigh_rounds", "RoomExhausted", "room_class", "room_or_exhausted", "room_test", "new_stack_routes", "ensure_sharding", "DONATES", "checked_local_eigh", "checked_program", "checked_shapes", "native_eigh_jacobi",
     # native dense workspace queries (no allocation)
     "workspace_bytes_per_rank", "matmul_workspace_bytes_per_rank", "local_eigh_workspace", "local_lu_workspace", "eigh_stack_bytes", "eigh_stack_proposal", "resharded_eigh_scratch", "lu_workspace_bytes", "lu_workspace_model", "lu_workspace_query", "route_bytes", "staged_fits", "provider_contexts",
     # polar / SVD

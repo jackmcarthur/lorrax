@@ -58,6 +58,16 @@ def main():
                 count = 4 if ordered else 2
                 direct = owner.exact_bare_moments(wfns, meta, mesh_xy=mesh,
                     q_ids=qids, execute=execute, ordered=ordered)[:-1]
+                if ordered:
+                    calls = []
+                    def recovery(kernel, args, stage, **kwargs):
+                        calls.append(stage)
+                        return execute(kernel, args, stage, **kwargs)
+                    a0, o0, _ = owner.exact_bare_moments(wfns, meta, mesh_xy=mesh,
+                        q_ids=qids, execute=recovery, ordered=True, first_pair_only=True)
+                    assert calls == ["moment_correlation"] * 3
+                    for result, gold in ((a0, coefficients[1]), (o0, coefficients[0])):
+                        np.testing.assert_allclose(gather_to_host(result), gold, rtol=2e-11, atol=2e-10)
                 receipt = dict(correlation_count=0)
                 streamed = owner.streamed_moment_totals(wfns, meta, mesh_xy=mesh,
                     qids=np.asarray(qids), width=1, execute=execute, ordered=ordered,
