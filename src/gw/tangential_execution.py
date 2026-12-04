@@ -787,7 +787,10 @@ def compact_program(mesh,width):
 @lru_cache(maxsize=None)
 def _stack_parents(mesh, ndim):
     out = NamedSharding(mesh, P(None, 'x', 'y')) if ndim >= 3 else NamedSharding(mesh, P())
-    return jax.jit(lambda *parts: jnp.concatenate(parts, axis=0), out_shardings=out)
+
+    def concat_parents(*parts):
+        return jnp.concatenate(parts, axis=0)
+    return jax.jit(concat_parents, out_shardings=out)
 
 
 def _stack(mesh, parts):
@@ -803,8 +806,11 @@ def _stack_slot(mesh, shape, dtype):
     """The program writing one sub-batch into its rows of a parent stack, in place
     (the stack donated), and the program allocating that stack."""
     sharding = NamedSharding(mesh, P(None, 'x', 'y')) if len(shape) >= 3 else NamedSharding(mesh, P())
-    write = jax.jit(lambda full, part, i0: jax.lax.dynamic_update_slice_in_dim(full, part, i0, axis=0),
-                    donate_argnums=0, out_shardings=sharding)
+
+    def write_slot(full, part, i0):
+        return jax.lax.dynamic_update_slice_in_dim(full, part, i0, axis=0)
+
+    write = jax.jit(write_slot, donate_argnums=0, out_shardings=sharding)
     return write, jax.jit(partial(jnp.zeros, shape, dtype), out_shardings=sharding)
 
 
@@ -829,7 +835,9 @@ def _rows_program(sharding):
     """One program taking a parent index set's rows of a stack, in the stack's own
     layout; the index is an operand, so every round and sub-batch of one width shares
     one compile."""
-    return jax.jit(lambda x, index: x[index], out_shardings=sharding)
+    def select_rows(x, index):
+        return x[index]
+    return jax.jit(select_rows, out_shardings=sharding)
 
 
 def parent_rows(mesh, tree, index):

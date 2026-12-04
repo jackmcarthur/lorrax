@@ -472,8 +472,12 @@ def prepare_photon_carriers(wfns, wfns_transverse, mu_bases, *,
 def _tt_only(mesh_xy, width):
     """Zero the charge rows/columns [:width] of each rank's face tile: one program per mesh and width."""
     from jax import shard_map
-    return jax.jit(shard_map(lambda x: x.at[:, :width, :].set(0).at[:, :, :width].set(0),
-        mesh=mesh_xy, in_specs=P(None, "x", "y"), out_specs=P(None, "x", "y"), check_vma=False))
+
+    def zero_charge(x):
+        return x.at[:, :width, :].set(0).at[:, :, :width].set(0)
+
+    return jax.jit(shard_map(zero_charge, mesh=mesh_xy, in_specs=P(None, "x", "y"),
+                             out_specs=P(None, "x", "y"), check_vma=False))
 
 
 def photon_static_contact(wfns, meta, *, mesh_xy, layout, vertex,
@@ -645,7 +649,8 @@ def _response_stream_kernel(mesh_xy, kgrid, n_outputs, shape, *, _ffi_key,
 
 def response_stream(wfns, meta, *, mesh_xy, q_ids, n_outputs,
                     pair_mode="retarded", bank_carry=False, ordered=False,
-                    vertex=None, band_ranges=None, stream_pass=None, _force_sum_layout=None):
+                    vertex=None, band_ranges=None, stream_pass=None, _force_sum_layout=None,
+                    node_poly=False):
     """Bind the existing one-particle Green/FFT primitive to a q batch.
 
     Returns a jitted kernel and its fixed ψ/energy arguments. Caller supplies
@@ -681,6 +686,7 @@ def response_stream(wfns, meta, *, mesh_xy, q_ids, n_outputs,
             _force_sum_layout=_force_sum_layout,
             bank_carry=bank_carry, ordered=True, vertex=vertex.families,
             band_ranges=band_ranges if pair_mode == "direct" else None,
+            **({} if not node_poly else dict(node_poly=True)),
             **({} if stream_pass is None else dict(stream_pass=int(stream_pass))))
         return kernel, vertex.fixed
     if not charge_representation(meta):
@@ -698,19 +704,20 @@ def response_stream(wfns, meta, *, mesh_xy, q_ids, n_outputs,
         _native_scratch=_stream_scratch(wfns, meta, mesh_xy, None),
         _force_sum_layout=_force_sum_layout,
         pair_mode=pair_mode, bank_carry=bank_carry, ordered=ordered, band_ranges=band_ranges,
+        **({} if not node_poly else dict(node_poly=True)),
         # One segment program for every pass; the segment index is a runtime argument.
         **({} if stream_pass is None else dict(stream_pass=0)))
     return kernel, (source.psi_mun, source.psi_nmu, source.enk)
 
 
-def stream_weights(wfns, weights, mesh_xy):
-    """Place small band weights and restrict to existing raw parents."""
+def stream_weights(wfns, weights, mesh_xy, *, dtype=None):
+    """Restrict small host band weights to raw parents on CPU before device placement."""
     from common.collectives import replicate_to_mesh
 
-    result = replicate_to_mesh(np.asarray(weights), mesh_xy)
+    arr = np.asarray(weights) if dtype is None else np.asarray(weights, dtype=dtype)
     if wfns.green_parent is not None:
-        result = wfns.green_parent.plan.parent_rows(result, axis=result.ndim-2)
-    return result
+        arr = wfns.green_parent.plan.parent_rows(arr, axis=arr.ndim - 2)
+    return replicate_to_mesh(np.ascontiguousarray(arr), mesh_xy)
 
 
 #: The exact moments' correlations ``(c, a, b)``: sum c * Corr(f E^a, u E^b) with
@@ -797,8 +804,9 @@ def _anti_hermitian_ratios(mesh_xy):
         defect = jnp.max(jnp.abs(a - jnp.conj(transpose_xy(a, mesh_xy))), axis=(-2, -1))
         scale = jnp.max(jnp.abs(a), axis=(-2, -1))
         return jnp.where(scale > 0, defect / jnp.where(scale > 0, scale, 1), 0)
-    return jax.jit(lambda *stacks: jnp.stack([ratio(a) for a in stacks]),
-                   out_shardings=NamedSharding(mesh_xy, P()))
+    def anti_hermitian_ratios(*stacks):
+        return jnp.stack([ratio(a) for a in stacks])
+    return jax.jit(anti_hermitian_ratios, out_shardings=NamedSharding(mesh_xy, P()))
 
 
 def _check_bare_hermitian(mesh_xy, q0, receipt, **moments):
@@ -1013,7 +1021,7 @@ def _operator_digest_program(mesh_xy, shape):
         first = jnp.sum(jnp.where(valid, mix(words), 0), dtype=jnp.uint64)
         second = jnp.sum(jnp.where(valid, mix(words+jnp.uint64(0xd1b54a32d192ed03)), 0),
                          dtype=jnp.uint64)
-        return jax.lax.psum(jnp.stack([first, second]), ("x", "y"))
+        return jax.lax.psum(jnp.stack([first, second]), ("x", "y"))  # exact-reduce: uint64 modular sum
     return jax.jit(shard_map(local, mesh=mesh_xy,
         in_specs=P() if flat is not None else P(None, "x", "y"),
         out_specs=P(), check_vma=False))
@@ -1174,8 +1182,8 @@ def _bank_execution(meta, mesh_xy, receipt, config, *, photon=False):
             else:
                 layout = getattr(kernel, "dense_layout", None) or dense_layout(
                     meta, config, mesh_xy, args[0].shape[-1])
-                native = response_dense_workspace(mesh_xy,args[0].shape[-1],args[0].shape[0],layout,
-                    with_eigh=stage=="coulomb_sqrt")
+                native = response_dense_workspace(mesh_xy, args[0].shape[-1], args[0].shape[0], layout,
+                    with_eigh=(stage == "coulomb_sqrt" and not isinstance(kernel, _LocalCoulombProgram)))
                 receipt.setdefault("native_queries",[]).append(dict(stage=stage,**native))
                 new += native["total"]
                 lu = getattr(kernel, "lu", None)
@@ -1302,16 +1310,17 @@ def _coulomb_algebra_cached(mesh_xy, n_packed, n_logical, layout, room=None):
         return sqrt_v
 
     if resolution.layout == "local":
-        # Check whether local whole-matrix eigh fits beside live bank allocations.
+        # Check analytically whether local whole-matrix eigh fits beside live
+        # bank allocations (avoids compiling a thrown-away distributed stack_route
+        # executable just to test ROUTE_BATCH_RESHARD).
         if room is None:
             from common.gpu_utils import shared_device_room
             room = _quantize_room(shared_device_room("tangential bank Coulomb root eigh"))
-        eig = plan("eigh", mesh_xy, n=n_packed, budget_bytes=room)
+        from distrib_la import eigh_stack_proposal
+        world = int(mesh_xy.size)
         use_local = (
-            eig.is_native
-            or eig.backend == "one_device"
-            or eig.stack_route((int(mesh_xy.size), n_packed, n_packed),
-                               np.complex128, traced=False).route == ROUTE_BATCH_RESHARD
+            world == 1
+            or eigh_stack_proposal(mesh_xy, (world, n_packed, n_packed), np.complex128) <= int(room)
         )
         if use_local:
             px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
@@ -1388,7 +1397,7 @@ def _coulomb_algebra_cached(mesh_xy, n_packed, n_logical, layout, room=None):
                 lambda: _coulomb_algebra_cached(mesh_xy, n_packed, n_logical, "distributed", None),
                 layout,
             )
-        return _build_checked(eig, "off")
+        return _build_checked(plan("eigh", mesh_xy, n=n_packed, budget_bytes=room), "off")
 
     eig = plan("eigh", mesh_xy, backend="distributed", n=n_packed,
                batched_route=resolution.batched_route)
@@ -1415,10 +1424,12 @@ def _select_coulomb_program(proposed, values, *, mesh_xy, n_logical, layout):
                   _coulomb_algebra(mesh_xy, n, n_logical, candidate))
         programs[candidate] = kernel
         executable = _compiled(kernel, (values,))
-        native = response_dense_workspace(mesh_xy, n, batch, candidate, with_eigh=True)
+        native = response_dense_workspace(mesh_xy, n, batch, candidate,
+            with_eigh=not isinstance(kernel, _LocalCoulombProgram))
         source = f"compiled {candidate} Coulomb roots plus native workspace"
         priced = replace(compiled_price(compiled=executable, extra=native["total"],
-                         ranks=ranks, face=True, source=source, contexts=ranks > 1),
+                         ranks=ranks, face=True, source=source,
+                         contexts=ranks > 1 and not isinstance(kernel, _LocalCoulombProgram)),
                          whole=n if candidate == "local" else 0)
         # Both checked programs include the whole-mesh eigensolver retry.
         # The shared policy charges its contexts only when the run budget
@@ -1433,8 +1444,10 @@ def _select_coulomb_program(proposed, values, *, mesh_xy, n_logical, layout):
 
 
 @lru_cache(maxsize=8)
-def _coulomb_pack(basis,mesh_xy):
-    return jax.jit(lambda v: basis.pack_operator(v,spec=P(None,"x","y")))
+def _coulomb_pack(basis, mesh_xy):
+    def pack_coulomb(v):
+        return basis.pack_operator(v, spec=P(None, "x", "y"))
+    return jax.jit(pack_coulomb)
 
 
 #: V^(1/2), V^(-1/2) and support ranks of the run's bare Coulomb operator, per
@@ -1492,7 +1505,7 @@ def _coulomb_batch(meta, config, bank_io, mesh_xy, q_span, execute):
             if (k_token == token and tuple(k_rest) == key[2:] and k_lo <= key[1][0]
                     and key[1][1] <= k_hi and usable(cover)):
                 a, b = key[1][0] - k_lo, key[1][1] - k_lo
-                rows, start = _span_rows(mesh_xy, b - a), _span_cursor(mesh_xy, (k_token, k_lo), a, b)
+                rows, start = _span_rows(mesh_xy, b - a), _span_start(mesh_xy, a)
                 return rows(cover[0], start), rows(cover[1], start), list(cover[2][a:b])
     h, hi, ranks = _coulomb_roots(meta, basis, resource, layout, mesh_xy, q_span, execute)
     if key is not None:
@@ -1504,49 +1517,10 @@ def _coulomb_batch(meta, config, bank_io, mesh_xy, q_span, execute):
 
 @lru_cache(maxsize=32)
 def _span_rows(mesh_xy, width):
-    """``width`` rows of a face-tiled parent stack from a placed start row, kept on the face.
-
-    One program per width: the start is an operand, so a constructor round's span
-    (a new start each round) runs the same program (a static slice compiled one per round).
-    """
-    return jax.jit(lambda x, start: jax.lax.dynamic_slice_in_dim(x, start, width, axis=0),
-                   out_shardings=NamedSharding(mesh_xy, P(None, "x", "y")))
-
-
-_SPAN_CURSOR = {}
-
-
-def _span_cursor(mesh_xy, cover, a, b):
-    """The start row ``a`` of a sub-span ``[a, b)`` of ``cover``, carried on device.
-
-    Constructor rounds take a cover's parents in order: span 0 starts at a
-    compiled zero and each next span at the previous start plus its width (one
-    device add), so no start crosses from the host.  An out-of-order span
-    takes :func:`_span_start` (placed once per value).
-    """
-    key = (mesh_xy, cover)
-    held = _SPAN_CURSOR.get(key)
-    if a == 0:
-        start = _span_zero(mesh_xy)()
-    elif held is not None and held[0] == a:
-        start = held[1]
-    else:
-        start = _span_start(mesh_xy, a)
-    while len(_SPAN_CURSOR) >= 4 and key not in _SPAN_CURSOR:
-        _SPAN_CURSOR.pop(next(iter(_SPAN_CURSOR)))
-    _SPAN_CURSOR[key] = (b, _span_advance(mesh_xy, b - a)(start))
-    return start
-
-
-@lru_cache(maxsize=8)
-def _span_zero(mesh_xy):
-    return jax.jit(lambda: jnp.zeros((), jnp.int32), out_shardings=NamedSharding(mesh_xy, P()))
-
-
-@lru_cache(maxsize=32)
-def _span_advance(mesh_xy, width):
-    return jax.jit(lambda start: start + jnp.asarray(width, start.dtype),
-                   out_shardings=NamedSharding(mesh_xy, P()))
+    """``width`` rows of a face-tiled parent stack from a placed start row, kept on the face."""
+    def slice_span_rows(x, start):
+        return jax.lax.dynamic_slice_in_dim(x, start, width, axis=0)
+    return jax.jit(slice_span_rows, out_shardings=NamedSharding(mesh_xy, P(None, "x", "y")))
 
 
 @lru_cache(maxsize=None)
@@ -1561,8 +1535,11 @@ def _coulomb_canonical_pack(basis, mesh_xy, q0, q1):
     """Parents [q0, q1) of the packed V through the canonical order and back (the
     carrier's padding zeroed exactly as a canonical copy would hold it)."""
     face = NamedSharding(mesh_xy, P(None, "x", "y"))
-    return jax.jit(lambda v: basis.pack_operator(basis.unpack_operator(v[q0:q1], spec=P(None, "x", "y")),
-                                                 spec=P(None, "x", "y")), out_shardings=face)
+
+    def canonical_pack(v):
+        return basis.pack_operator(basis.unpack_operator(v[q0:q1], spec=P(None, "x", "y")),
+                                   spec=P(None, "x", "y"))
+    return jax.jit(canonical_pack, out_shardings=face)
 
 
 def _packed_v(mesh_xy, n_q, n_packed):
@@ -1801,8 +1778,31 @@ def _run_priced(program, *args, label):
 def _moment_batch_split(mesh_xy, n_out, rows):
     """One q batch's bank run ``[n_out, width, m, n]`` → its ``n_out`` totals ``[rows, m, n]``."""
     face = NamedSharding(mesh_xy, P(None, "x", "y"))
-    return jax.jit(lambda run: tuple(run[o, :rows] for o in range(n_out)),
-                   out_shardings=(face,) * n_out)
+
+    def split_batch(run):
+        return tuple(run[o, :rows] for o in range(n_out))
+    return jax.jit(split_batch, out_shardings=(face,) * n_out)
+
+
+class _DirectMomentCarrier:
+    """In-device carry of exact moments from the shared direct-stream executable."""
+
+    def __init__(self, carry, n_total, nq):
+        self.carry = carry
+        self.n_total = int(n_total)
+        self.nq = int(nq)
+        self.seconds = {}
+
+    def take_batch(self, q0, q1):
+        rows = np.arange(int(q0), int(q1), dtype=np.int64)
+        view = _MemberRows(self.carry, 0)
+        totals = tuple(view[o, rows] for o in range(self.n_total))
+        if int(q1) >= self.nq:
+            self.carry = None
+        return totals
+
+    def release(self):
+        self.carry = None
 
 
 def _batch_totals(run, finish, split):
@@ -1861,6 +1861,62 @@ def streamed_moment_totals(wfns, meta, *, mesh_xy, qids, width, execute, ordered
     erel, pref = energy - reference, _w_solve_pref_scalar(meta)
     totals = ([(terms, -1j) for terms in EVEN_MOMENT_TERMS]
               + ([(terms, 1.) for terms in ODD_MOMENT_TERMS] if ordered else []))
+    n_out, nq = len(totals), len(qids)
+    n_batch = -(-nq // int(width))
+    # Reuse the direct-stream executable already compiled by produce_sample_bank
+    # when all parents fit in one device carry and the exact moment band support
+    # lies inside its compiled band_ranges (eliminates a second jit(integrate)
+    # compile and the StreamedBank pack/checksum/unpack/split compiles).
+    cached = getattr(meta, "_last_direct_stream", None)
+    if (cached is not None and not cached["streamed"] and n_batch == 1
+            and cached["vertex"] is vertex and cached["ordered"] == ordered
+            and cached["q_ids"] == tuple(qids) and cached["n_outputs"] >= n_out):
+        from .greens_function_kernel import _phase_band_interval
+        lo_b, hi_b = _phase_band_interval(np.stack((np.asarray(f), np.asarray(u))))
+        mom_ranges = tuple((int(lo.min()), int(hi.max())) for lo, hi in zip(lo_b, hi_b))
+        cbr = cached["band_ranges"]
+        n_dim = meta.mu_basis.n_packed if vertex is None else vertex.n
+        carry_bytes = cached["n_outputs"] * nq * (16 * n_dim * n_dim // mesh_xy.size)
+        ledger = meta.tangential_capacity
+        if ((cbr is None or all(a >= c and b <= d for (a, b), (c, d) in zip(mom_ranges, cbr)))
+                and carry_bytes <= ledger.room_bytes_per_rank(ledger.live_stages)):
+            import minimax
+            cap = minimax.RESPONSE_NODE_CAPACITY
+            weights = np.zeros((2, cached["n_outputs"], cap), np.complex128)
+            poly = np.zeros((2, 4, cap), np.complex128)
+            idx = 0
+            for o, (terms, scale) in enumerate(totals):
+                for c, a, b in terms:
+                    poly[0, a, idx] = 1.0
+                    poly[1, b, idx] = -1j if scale == -1j else 1.0
+                    weights[0, o, idx] = scale * pref * c
+                    weights[1, o, idx] = -scale * pref * c
+                    idx += 1
+            n_nodes = idx
+            times_d, weights_d, refs_d, poly_d = _direct_placed(
+                mesh_xy, np.zeros(cap, np.complex128), weights,
+                np.asarray([reference, reference], np.float64), poly)
+            tail = (stream_weights(wfns, f, mesh_xy, dtype=np.float64),
+                    stream_weights(wfns, u, mesh_xy, dtype=np.float64), refs_d, poly_d)
+            kernel, fixed = response_stream(
+                wfns, meta, mesh_xy=mesh_xy, q_ids=tuple(qids), n_outputs=cached["n_outputs"],
+                pair_mode="direct", bank_carry=True, ordered=ordered, vertex=vertex,
+                band_ranges=cbr, node_poly=True)
+            scratch = _stream_scratch(wfns, meta, mesh_xy, vertex)
+            live = ledger.live_stages
+            carries, _ = _reserve(meta, "moment_pass_carry", 0, carry_bytes, book=False)
+            ledger.live_stages = live + (carries,)
+            from lxkit import memory
+            memory.book(memory.priced(carry_bytes, "moment direct device carry", increment=True))
+            carry = _group_zeros(mesh_xy, (cached["n_outputs"], nq, n_dim, n_dim))
+            carry = execute(kernel, (times_d, weights_d) + tuple(fixed) + tail + (carry,),
+                            "moment_correlation", runtime_bytes=scratch)
+            ledger.live_stages = live
+            receipt["correlation_count"] += n_nodes
+            receipt["moment_stream"] = dict(residence="device_reuse", passes=1, nodes=n_nodes,
+                                            q_batches=1, width=int(width))
+            return _DirectMomentCarrier(carry, n_out, nq), None
+
     lower, upper, columns = [], [], []
     for o, (terms, scale) in enumerate(totals):
         for c, a, b in terms:
@@ -1869,18 +1925,20 @@ def streamed_moment_totals(wfns, meta, *, mesh_xy, qids, width, execute, ordered
             column = np.zeros((2, len(totals)), np.complex128)
             column[:, o] = scale * pref * c * np.asarray([1., -1.])
             columns.append(column)
-    n_out, nq, n_nodes = len(totals), len(qids), len(columns)
-    n_batch = -(-nq // int(width))
+    n_nodes = len(columns)
     nbytes = n_batch * n_out * 16 * int(width) * sum(r * c for r, c, _ in segments[0])
     bank = StreamedBank(mesh_xy, root=root, label="moments",
                         kind="host" if nbytes <= host_bytes_per_process() // 2 else "file",
                         n_out=n_batch * n_out, q=int(width), segments=segments[0], tile=segments[1])
     if not bank.fits:
         return None
-    common = (jnp.zeros(n_nodes, jnp.complex128), jnp.asarray(np.stack(columns, axis=-1)))
-    tail = (stream_weights(wfns, np.stack(lower), mesh_xy).astype(jnp.complex128),
-            stream_weights(wfns, np.stack(upper), mesh_xy).astype(jnp.complex128),
-            jnp.asarray([reference, reference]))
+    from common.collectives import device_put_process_local
+    rep1, rep0 = NamedSharding(mesh_xy, P(None)), NamedSharding(mesh_xy, P())
+    common = (device_put_process_local(np.zeros(n_nodes, np.complex128), rep1),
+              device_put_process_local(np.ascontiguousarray(np.stack(columns, axis=-1)), rep0))
+    tail = (stream_weights(wfns, np.stack(lower), mesh_xy, dtype=np.complex128),
+            stream_weights(wfns, np.stack(upper), mesh_xy, dtype=np.complex128),
+            device_put_process_local(np.asarray([reference, reference], np.float64), rep0))
     scratch = _stream_scratch(wfns, meta, mesh_xy, vertex)
     order = _moment_batch_major(mesh_xy, n_out, int(width), n_batch)
     outputs = [(r, r) for r in range(n_batch * n_out)]
@@ -1962,9 +2020,10 @@ def compute_moment_bank(wfns, meta, config, *, mesh_xy, sym, bank_io,
     receipt["q_width"] = int(qwidth)
     receipt["q_batches"] = [[q0, min(q0 + qwidth, len(qids))] for q0 in range(0, len(qids), qwidth)]
     # A batch's read-back and split run in turn beside the same residents: one part, the larger.
-    runs = None if streamed is None else streamed.reader(
+    direct_moments = isinstance(streamed, _DirectMomentCarrier)
+    runs = (None if streamed is None or direct_moments else streamed.reader(
         [(j * n_total, (j + 1) * n_total) for j in range(len(receipt["q_batches"]))],
-        run=partial(_run_priced, label="moment correlations"))
+        run=partial(_run_priced, label="moment correlations")))
     # The q batches in their own section. Each program a batch runs is priced by its own
     # executable in its dispatch section (bank.dispatch.coulomb_sqrt, .moment_dyson); the
     # batch's ledger row admits its outputs and is no price of this section.
@@ -1980,7 +2039,11 @@ def compute_moment_bank(wfns, meta, config, *, mesh_xy, sym, bank_io,
                     h, hi, ranks = _coulomb_batch(meta, config, bank_io, mesh_xy, (q0,q1), execute)
                     del hi
                 with _moment_phase(receipt, "correlations"):
-                    if runs is not None:
+                    if direct_moments:
+                        totals = streamed.take_batch(q0, q1)
+                        a0, a1, o0, o1 = totals if ordered else (*totals, None, None)
+                        del totals
+                    elif runs is not None:
                         run = next(runs)
                         totals = _batch_totals(run, finish, _moment_batch_split(mesh_xy, n_total, q1 - q0))
                         del run
@@ -2036,7 +2099,7 @@ def compute_moment_bank(wfns, meta, config, *, mesh_xy, sym, bank_io,
                 del h,a0,a1,operands,result,values
                 if ordered:
                     del o0,o1
-                if runs is None:
+                if runs is None and not direct_moments:
                     receipt["correlation_count"] += 10 if ordered else 6
     if streamed is not None:
         for key, value in streamed.seconds.items():
@@ -2126,20 +2189,22 @@ def _resolve_reciprocity(receipt):
     pending = receipt.pop("_reciprocity_pending", None)
     if not pending:
         return
-    import jax.numpy as jnp
-    flat = np.asarray(jnp.concatenate([jnp.ravel(values) for values, _ in pending]))
-    rows, offset = receipt.setdefault("reciprocity_real_supports", []), 0
-    for values, entries in pending:
+    arrays = jax.device_get([values for values, _ in pending])
+    rows = receipt.setdefault("reciprocity_real_supports", [])
+    for values, (_, entries) in zip(arrays, pending):
+        flat = np.asarray(values).ravel()
         for entry, i in entries:
-            rows.append(dict(entry, defect=float(flat[offset + i])))
-        offset += int(np.prod(values.shape))
+            rows.append(dict(entry, defect=float(flat[i])))
 
 
 @lru_cache(maxsize=8)
 def _symmetric_part(mesh, sharding):
     """(c + c^T)/2 of an all-mesh tile, once per mesh and output placement."""
     from common.collectives import transpose_xy
-    return jax.jit(lambda c: 0.5*(c + transpose_xy(c, mesh)), out_shardings=sharding)
+
+    def symmetrize(c):
+        return 0.5 * (c + transpose_xy(c, mesh))
+    return jax.jit(symmetrize, out_shardings=sharding)
 
 
 def _tr_odd_census(receipt, solve_value, h, chi, value, z, q_full):
@@ -2727,6 +2792,28 @@ def _block_pass_arguments(rules, group, p):
     return times, weights
 
 
+@lru_cache(maxsize=8)
+def _unit_node_poly(mesh_xy, capacity):
+    """Constant unit polynomial [2, 4, capacity] for frequency nodes (erel^0 = 1)."""
+    from common.collectives import device_put_process_local
+    poly = np.zeros((2, 4, int(capacity)), np.complex128)
+    poly[:, 0, :] = 1.0
+    return device_put_process_local(poly, NamedSharding(mesh_xy, P()))
+
+
+def _direct_placed(mesh_xy, times, weights, refs, poly=None):
+    """Place direct-stream small host arrays with exact integrate in_shardings."""
+    from common.collectives import device_put_process_local
+    rep1, rep0 = NamedSharding(mesh_xy, P(None)), NamedSharding(mesh_xy, P())
+    t_arr = np.ascontiguousarray(times, dtype=np.complex128)
+    t_d = device_put_process_local(t_arr, rep1)
+    w_d = device_put_process_local(np.ascontiguousarray(weights, dtype=np.complex128), rep0)
+    r_d = device_put_process_local(np.ascontiguousarray(refs, dtype=np.float64), rep0)
+    p_d = (_unit_node_poly(mesh_xy, int(t_arr.shape[0])) if poly is None
+           else device_put_process_local(np.ascontiguousarray(poly, dtype=np.complex128), rep0))
+    return t_d, w_d, r_d, p_d
+
+
 def _integrate_block_passes(wfns, meta, mesh_xy, rules, group, *, q_ids, execute, receipt,
                             ordered, vertex, bank, outputs):
     """:func:`integrate_response_group` for an evaluation group of chi0 blocks.
@@ -2735,33 +2822,41 @@ def _integrate_block_passes(wfns, meta, mesh_xy, rules, group, *, q_ids, execute
     masked weights and references as operands) and adds into the group's one
     donated carry, the previous pass's output.
     """
+    from common.collectives import device_put_process_local
+    rep0 = NamedSharding(mesh_xy, P())
     n = meta.mu_basis.n_packed if vertex is None else vertex.n
-    tails = [(stream_weights(wfns, blk["f"], mesh_xy), stream_weights(wfns, blk["u"], mesh_xy),
-              jnp.asarray(blk["refs"])) for blk in rules["blocks"]]
     args = [(p["block"], *_block_pass_arguments(rules, group, p)) for p in group["passes"]]
+    poly_d = _unit_node_poly(mesh_xy, int(np.asarray(args[0][1]).shape[0]))
+    tails = [(stream_weights(wfns, blk["f"], mesh_xy, dtype=np.float64),
+              stream_weights(wfns, blk["u"], mesh_xy, dtype=np.float64),
+              device_put_process_local(np.ascontiguousarray(blk["refs"], np.float64), rep0),
+              poly_d) for blk in rules["blocks"]]
     width = args[0][2].shape[1]
     scratch = _stream_scratch(wfns, meta, mesh_xy, vertex)
     receipt["correlation_count"] += int(group["count"])
     if bank is not None:
+        t0, w0, _, _ = _direct_placed(mesh_xy, args[0][1], args[0][2], rules["blocks"][args[0][0]]["refs"])
         passes = _passes_ahead(bank.shapes, (width, len(q_ids)), mesh_xy,
-            (jnp.asarray(args[0][1]), jnp.asarray(args[0][2])), tails[args[0][0]],
+            (t0, w0), tails[args[0][0]],
             lambda p: response_stream(wfns, meta, mesh_xy=mesh_xy, q_ids=q_ids,
                 n_outputs=width, pair_mode="direct", bank_carry=True, ordered=ordered,
-                vertex=vertex, band_ranges=rules["band_ranges"], stream_pass=p))
+                vertex=vertex, band_ranges=rules["band_ranges"], stream_pass=p, node_poly=True))
         for p, (kernel, fixed, shape) in enumerate(passes):
             raw = _group_zeros(mesh_xy, shape)
             for b, times, weights in args:
-                raw = execute(kernel, (jnp.asarray(times), jnp.asarray(weights)) + tuple(fixed)
+                t_d, w_d, _, _ = _direct_placed(mesh_xy, times, weights, rules["blocks"][b]["refs"])
+                raw = execute(kernel, (t_d, w_d) + tuple(fixed)
                               + tails[b] + (raw, jnp.int32(p)), "direct", runtime_bytes=scratch)
             bank.put(p, raw, outputs)
             del raw
         return None
     kernel, fixed = response_stream(wfns, meta, mesh_xy=mesh_xy,
         q_ids=q_ids, n_outputs=width, pair_mode="direct", bank_carry=True,
-        ordered=ordered, vertex=vertex, band_ranges=rules["band_ranges"])
+        ordered=ordered, vertex=vertex, band_ranges=rules["band_ranges"], node_poly=True)
     raw = _group_zeros(mesh_xy, (width, len(q_ids), n, n))
     for b, times, weights in args:
-        raw = execute(kernel, (jnp.asarray(times), jnp.asarray(weights)) + tuple(fixed) + tails[b]
+        t_d, w_d, _, _ = _direct_placed(mesh_xy, times, weights, rules["blocks"][b]["refs"])
+        raw = execute(kernel, (t_d, w_d) + tuple(fixed) + tails[b]
                       + (raw,), "direct", runtime_bytes=scratch)
     return raw
 
@@ -2773,7 +2868,9 @@ def _group_zeros(mesh_xy, shape):
 
 @lru_cache(maxsize=16)
 def _group_zeros_program(mesh_xy, shape):
-    return jax.jit(lambda: jnp.zeros(shape, jnp.complex128),
+    def make_group_zeros():
+        return jnp.zeros(shape, jnp.complex128)
+    return jax.jit(make_group_zeros,
                    out_shardings=NamedSharding(mesh_xy, P(None, None, "x", "y")))
 
 
@@ -2817,16 +2914,18 @@ def integrate_response_group(wfns, meta, mesh_xy, rules, group, *, q_ids,
             outputs=outputs)
     times, weights = _group_stream_arguments(rules, group)
     n = meta.mu_basis.n_packed if vertex is None else vertex.n
-    common = (jnp.asarray(times), jnp.asarray(weights))
-    tail = (stream_weights(wfns, rules["f"], mesh_xy), stream_weights(wfns, rules["u"], mesh_xy),
-            jnp.asarray(rules["refs"]))
+    t_d, w_d, refs_d, poly_d = _direct_placed(mesh_xy, times, weights, rules["refs"])
+    common = (t_d, w_d)
+    tail = (stream_weights(wfns, rules["f"], mesh_xy, dtype=np.float64),
+            stream_weights(wfns, rules["u"], mesh_xy, dtype=np.float64),
+            refs_d, poly_d)
     scratch = _stream_scratch(wfns, meta, mesh_xy, vertex)
     receipt["correlation_count"] += int(group["count"])
     if bank is not None:
         passes = _passes_ahead(bank.shapes, (weights.shape[1], len(q_ids)), mesh_xy, common, tail,
             lambda p: response_stream(wfns, meta, mesh_xy=mesh_xy, q_ids=q_ids,
                 n_outputs=weights.shape[1], pair_mode="direct", bank_carry=True, ordered=ordered,
-                vertex=vertex, band_ranges=rules["band_ranges"], stream_pass=p))
+                vertex=vertex, band_ranges=rules["band_ranges"], stream_pass=p, node_poly=True))
         for p, (kernel, fixed, shape) in enumerate(passes):
             raw = _group_zeros(mesh_xy, shape)
             raw = execute(kernel, common + tuple(fixed) + tail + (raw, jnp.int32(p)),
@@ -2836,28 +2935,32 @@ def integrate_response_group(wfns, meta, mesh_xy, rules, group, *, q_ids,
         return None
     kernel, fixed = response_stream(wfns, meta, mesh_xy=mesh_xy,
         q_ids=q_ids, n_outputs=weights.shape[1], pair_mode="direct", bank_carry=True,
-        ordered=ordered, vertex=vertex, band_ranges=rules["band_ranges"])
-    raw = _group_zeros(mesh_xy, (weights.shape[1],len(q_ids),n,n))
+        ordered=ordered, vertex=vertex, band_ranges=rules["band_ranges"], node_poly=True)
+    raw = _group_zeros(mesh_xy, (weights.shape[1], len(q_ids), n, n))
     return execute(kernel, common + tuple(fixed) + tail + (raw,), "direct", runtime_bytes=scratch)
 
 
 def _stream_executable(wfns, meta, mesh_xy, support, *, q_ids, n_outputs, ordered, vertex):
     """The group stream at ``n_outputs``, compiled once under the key its dispatch
-    looks up (:func:`_compiled`), so the executable the planner checks is the
-    one that runs.  The small operands are zero placeholders built as the
-    dispatch builds them; the carry is abstract, so nothing large is allocated.
-    """
+    looks up (:func:`_compiled`), using abstract ShapeDtypeStructs (zero stage compiles)."""
     import minimax
     n = meta.mu_basis.n_packed if vertex is None else vertex.n
     kernel, fixed = response_stream(wfns, meta, mesh_xy=mesh_xy, q_ids=q_ids,
         n_outputs=n_outputs, pair_mode="direct", bank_carry=True, ordered=ordered,
-        vertex=vertex, band_ranges=support["band_ranges"])
+        vertex=vertex, band_ranges=support["band_ranges"], node_poly=True)
     capacity = minimax.RESPONSE_NODE_CAPACITY
-    args = (jnp.asarray(np.zeros(capacity, np.complex128)),
-            jnp.asarray(np.zeros((2, n_outputs, capacity), np.complex128)),
-            *fixed, stream_weights(wfns, support["f"], mesh_xy),
-            stream_weights(wfns, support["u"], mesh_xy),
-            jnp.asarray(np.zeros_like(support["refs"])),
+    rep1 = NamedSharding(mesh_xy, P(None))
+    rep0 = NamedSharding(mesh_xy, P())
+    rep2 = NamedSharding(mesh_xy, P(None, None))
+    S = jax.ShapeDtypeStruct
+    occ_shape = tuple(int(v) for v in fixed[2].shape)
+    args = (S((capacity,), jnp.complex128, sharding=rep1),
+            S((2, int(n_outputs), capacity), jnp.complex128, sharding=rep0),
+            *fixed,
+            S(occ_shape, jnp.float64, sharding=rep2),
+            S(occ_shape, jnp.float64, sharding=rep2),
+            S(np.shape(support["refs"]), jnp.float64, sharding=rep0),
+            S((2, 4, capacity), jnp.complex128, sharding=rep0),
             _group_carry(mesh_xy, (n_outputs, len(q_ids), n, n)))
     with timing.section('bank.compile.direct', announce=True):
         compiled = _compiled(kernel, args)
@@ -2920,8 +3023,10 @@ def _photon_plans(wfns, meta, mesh_xy, families, q_count):
 def _photon_canonical(families, mesh_xy):
     """The packed → canonical photon order of a ``[n, q, N, N]`` carry (one program)."""
     from .photon_layout import photon_carry_order
-    return jax.jit(lambda value: photon_carry_order(value, families, mesh_xy, to_packed=False),
-                   out_shardings=NamedSharding(mesh_xy, P(None, None, "x", "y")))
+
+    def to_canonical(value):
+        return photon_carry_order(value, families, mesh_xy, to_packed=False)
+    return jax.jit(to_canonical, out_shardings=NamedSharding(mesh_xy, P(None, None, "x", "y")))
 
 
 def _stream_scratch(wfns, meta, mesh_xy, vertex):
@@ -2982,11 +3087,13 @@ def _photon_rows_order(families, mesh_xy, to_packed):
     from .photon_layout import photon_carry_order
     face = NamedSharding(mesh_xy, P(None, "x", "y"))
     if to_packed:
-        return jax.jit(lambda *fields: photon_carry_order(
-            jnp.concatenate(fields)[None], families, mesh_xy, to_packed=True)[0], out_shardings=face)
-    return jax.jit(lambda rows, n_fields: tuple(jnp.split(photon_carry_order(
-        rows[None], families, mesh_xy, to_packed=False)[0], n_fields)),
-        static_argnums=1, out_shardings=face)
+        def pack_rows(*fields):
+            return photon_carry_order(jnp.concatenate(fields)[None], families, mesh_xy, to_packed=True)[0]
+        return jax.jit(pack_rows, out_shardings=face)
+
+    def unpack_rows(rows, n_fields):
+        return tuple(jnp.split(photon_carry_order(rows[None], families, mesh_xy, to_packed=False)[0], n_fields))
+    return jax.jit(unpack_rows, static_argnums=1, out_shardings=face)
 
 
 @lru_cache(maxsize=64)
@@ -3109,8 +3216,10 @@ def _widest(mesh, held):
 @lru_cache(maxsize=None)
 def _pad_columns(mesh, ndim, width):
     spec = NamedSharding(mesh, P(*((None,) * (ndim - 2)), "x", "y"))
-    return jax.jit(lambda a: jnp.pad(a, [(0, 0)] * (ndim - 1) + [(0, width - a.shape[-1])]),
-                   out_shardings=spec)
+
+    def pad_cols(a):
+        return jnp.pad(a, [(0, 0)] * (ndim - 1) + [(0, width - a.shape[-1])])
+    return jax.jit(pad_cols, out_shardings=spec)
 
 
 class _RowWindow:
@@ -3163,9 +3272,25 @@ def _member_rows(carry, i, rows):
     return carry[i, rows]
 
 
+class _MemberPair:
+    """Extracted ``(value, slope)`` arrays for the last member so the group carry frees immediately."""
+
+    def __init__(self, carry, first, q_rows):
+        view = _MemberRows(carry, first)
+        self._q_rows = np.asarray(q_rows)
+        self._pair = (view[0, self._q_rows], view[1, self._q_rows])
+
+    def __getitem__(self, key):
+        i, rows = key
+        arr = self._pair[int(i)]
+        rows_arr = np.asarray(rows)
+        if np.array_equal(rows_arr, self._q_rows):
+            return arr
+        return arr[rows_arr]
+
+
 def _member_block(carry, first, mesh_xy):
-    """``carry[first:first+2]``, one member's value and slope rows out of the group carry, so
-    the carry can be freed while that member is solved (the start a placed constant)."""
+    """``carry[first:first+2]``, one member's value and slope rows out of the group carry."""
     from common.collectives import device_put_process_local_cached
     return _member_block_program(carry, device_put_process_local_cached(
         np.int32(first), NamedSharding(mesh_xy, P())))
@@ -3481,17 +3606,26 @@ def produce_sample_bank(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_i
         from lxkit import memory
         scratch = _stream_scratch(wfns, meta, mesh_xy, vertex)
 
+        # Build the shared-node quadrature rule FIRST (when not using block
+        # quadrature) because the rule does not depend on group_size: knowing
+        # the largest actual rule group (e.g. 12 instead of 23) lets
+        # device_groups() compile the exact width once instead of compiling
+        # 2*len(z) and then recompiling 2*max_group.
+        rules_pre = (None if "blocks" in support else
+                     response_quadrature(meta, sample_plan, receipt, support,
+                                         group_size=len(z), print_fn=print_fn))
+        plan_cap = (len(z) if rules_pre is None else
+                    max(len(g["members"]) for g in rules_pre["groups"]))
+
         def device_groups():
             """The largest sample group on the devices: the ledger's, then the compiled check
             (runtime.aot_memory.check_chunk: the carry a donated argument the caller
             allocates, the mode-11 scratch a run-time draw)."""
-            # Price the stream once at "every sample in one group"; the compiled
-            # temporaries do not grow with the group, only the donated carry does.
             workspace, whole = _stream_workspace(wfns, meta, mesh_xy, support, q_ids=response_rows,
-                n_outputs=2*len(z), ordered=ordered, vertex=vertex)
+                n_outputs=2*plan_cap, ordered=ordered, vertex=vertex)
             reserve_kconv_tables()
             with timing.section('bank.plan.direct'):
-                size, fixed, room, live = response_group_size(meta, mesh_xy, n_samples=len(z),
+                size, fixed, room, live = response_group_size(meta, mesh_xy, n_samples=plan_cap,
                     carry_per_sample=carry_per_sample, stream_workspace=workspace,
                     selection=chosen)
             with timing.section('bank.memcheck.direct'):
@@ -3499,42 +3633,25 @@ def produce_sample_bank(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_i
                     size, stage="response direct stream",
                     build=lambda g: _stream_executable(wfns, meta, mesh_xy, support,
                         q_ids=response_rows, n_outputs=2*g, ordered=ordered, vertex=vertex),
-                    compiled=whole if size == len(z) else None,
+                    compiled=whole if size == plan_cap else None,
                     fixed=fixed, per_unit=carry_per_sample, room=room,
                     extra=lambda g, _: g*carry_per_sample + scratch)
-            # The compiled figure is read on each rank; the group (and so the
-            # residence below) is the smallest of them, agreed by one all-gather.
             return check, agreed_chunk(check.chunk), live, room
 
-        # One rule, never a refusal (TASTE 96 and the owner's "never refuse"):
-        # every sample in one group on the devices when it fits; else one group
-        # streamed through SlabIO's tier; device sample groups remain only as
-        # the fallback when the disk or quota refuses the bank on any rank, and
-        # for a stream without the row-pass engine (the full-k route). Every
-        # input to the choice is the same on every rank: the ledger room, the
-        # agreed compiled check, the agreed host budget, the agreed store creation.
         check = None
-        if segments is not None and len(z)*carry_per_sample > ledger.room_bytes_per_rank(ambient):
-            # Every sample's carry alone exceeds the room: no group of all of
-            # them can fit, so the stream is not compiled whole to learn it.
+        if segments is not None and plan_cap*carry_per_sample > ledger.room_bytes_per_rank(ambient):
             group_size = 0
         else:
             check, group_size, live, room = device_groups()
         host_reserved = (bank_io["path"].payload_bytes_per_rank()
                          if getattr(bank_io["path"], "memory_kind", None) == "host" else 0)
         residence, residence_receipt = response_bank_residence(
-            meta, segments=segments, n_samples=len(z), carry_per_sample=carry_per_sample,
+            meta, segments=segments, n_samples=plan_cap, carry_per_sample=carry_per_sample,
             group_size=group_size, host_reserved=host_reserved)
         stream_bank = None
         if residence != "device":
             from file_io.slab_io import StreamedBank
-            # The store reserves every byte at creation, so a bank the disk or
-            # the quota cannot hold is refused on every rank before any compute.
-            # Then the samples stream in disk groups, each try half the last,
-            # one bank reused group after group; once a disk group would be no
-            # larger than the device group, the samples run in groups on the
-            # devices (a smaller group, never a refusal).
-            disk_group = len(z)
+            disk_group = plan_cap
             while True:
                 stream_bank = StreamedBank(mesh_xy, root=bank_io["root"], label="chi",
                     kind=residence, n_out=2*disk_group, q=len(response_rows),
@@ -3555,26 +3672,46 @@ def produce_sample_bank(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_i
                 compiled=check.compiled_bytes, price=check.price, live=live, room=room,
                 recompiled=check.recompiled, seconds=check.seconds)
         else:
-            # Streamed: one group of every sample the disk holds; the devices
-            # hold one segment carry being computed and one being drained, then
-            # one sample's value and slope being read, unpacked and prefetched.
             group_size = disk_group
-            if disk_group < len(z):
+            if disk_group < plan_cap:
                 residence_receipt = dict(residence_receipt, reason=residence_receipt["reason"]
                                          + f"; disk groups of {disk_group} samples")
         del check
         receipt["bank_residence"] = dict(residence_receipt, residence=residence)
-        rules = response_quadrature(meta, sample_plan, receipt, support,
-                                    group_size=group_size, print_fn=print_fn)
+        if rules_pre is None:
+            rules = response_quadrature(meta, sample_plan, receipt, support,
+                                        group_size=group_size, print_fn=print_fn)
+        else:
+            rules = rules_pre
+            if group_size < plan_cap:
+                rules["groups"] = [
+                    dict(rule, **{key: rule[key][a:a + group_size] for key in
+                                  ("members", "value", "derivative",
+                                   "sampled_error", "coefficient_mass")})
+                    for rule in rules["plan"]["rule_groups"]
+                    for a in range(0, len(rule["members"]), group_size)]
+                receipt["rule"]["group_size"] = group_size
+                receipt["rule"]["groups"] = [
+                    dict(members=[int(m) for m in g["members"]], count=int(g["count"]),
+                         sampled_error=g["sampled_error"].tolist(),
+                         coefficient_mass=g["coefficient_mass"].tolist())
+                    for g in rules["groups"]]
+                receipt["nodes"] = int(sum(g["count"] for g in rules["groups"]))
+            else:
+                receipt["rule"]["group_size"] = group_size
         # Every tier needs only the largest actual group, not the planned cap.
         # Empty carry rows add zeros and are never read by a sample's solve.
         rules["slots"] = max(len(g["members"]) for g in rules["groups"])
+        meta._last_direct_stream = dict(
+            n_outputs=2 * rules["slots"], q_ids=tuple(response_rows),
+            band_ranges=rules["band_ranges"], ordered=ordered, vertex=vertex,
+            streamed=(stream_bank is not None))
         if stream_bank is not None:
             pass_carry = 2*rules["slots"]*len(response_rows)*16*max(r*c for r, c, _ in segments[0])
             # The first segment's program places the kconv tables the rest share.
             response_stream(wfns, meta, mesh_xy=mesh_xy, q_ids=response_rows,
                 n_outputs=2*rules["slots"], pair_mode="direct", bank_carry=True, ordered=ordered,
-                vertex=vertex, band_ranges=rules["band_ranges"], stream_pass=0)
+                vertex=vertex, band_ranges=rules["band_ranges"], stream_pass=0, node_poly=True)
             reserve_kconv_tables()
             finish = segments[2]
             receipt["bank_residence"].update(stream_bank.receipt(),
@@ -3791,7 +3928,11 @@ def produce_sample_bank(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_i
                     progress.step()
                     continue
                 if stream_bank is None and row == last:
-                    raw = _MemberRows(_member_block(raw_group, 2 * row, mesh_xy), 0)
+                    if not partnered or mirror is not None:
+                        q_sel = np.asarray([row_index[int(q)] for q in qids], dtype=np.int64)
+                        raw = _MemberPair(raw_group, 2 * row, q_sel)
+                    else:
+                        raw = _MemberRows(_member_block(raw_group, 2 * row, mesh_xy), 0)
                     raw_group = take = None
                 else:
                     raw = take(row) if q_width is None or (p0 <= sample < p1 and line_width is None) else None
