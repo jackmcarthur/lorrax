@@ -35,8 +35,13 @@ file.
 """
 from __future__ import annotations
 
+from functools import lru_cache
+import os
+import numpy as np
+
 from common.band_degeneracy import (DEFAULT_MODE, DEGENERACY_TOL_RY,
                                     check_band_window, resolve_band_window)
+from common.log import get_logger
 
 from .bse_densify import (W_HEAD_DENSIFY_MODES, _interpolate_bse_data_to_grid,
                           _parse_grid_spec, _read_lorrax_input_quietly,
@@ -47,7 +52,316 @@ from .bse_densify import (W_HEAD_DENSIFY_MODES, _interpolate_bse_data_to_grid,
 from .bse_head import (_inject_q0_head, _parse_head_overrides,
                        _resolve_head_params)
 from .bse_loading import (_load_ring_subset, _pad_first_two_axes, _pad_last_axis, _pad_last_two_axes, load_bse_data_from_restart_sharded)
-from .bse_window import (PAD_EPS_GUARD_RY, _generate_kpts_grid, _log0, _parse_wfn_path, apply_eqp_and_reslice_bands, n_pad_transitions, pad_zone_mask, pad_zone_mask_np, resolve_n_occ, write_eigenvectors_stream)
+from .bse_window import (PAD_EPS_GUARD_RY, _copy_mf_header, _generate_kpts_grid,
+                         _log0, _parse_wfn_path, apply_eqp_and_reslice_bands,
+                         n_pad_transitions, pad_zone_mask, pad_zone_mask_np,
+                         resolve_n_occ,
+                         write_eigenvectors_stream as _write_eigenvectors_serial)
+
+log = get_logger(__name__)
+
+
+@lru_cache(maxsize=16)
+def _pad_max_fn(mesh_xy, n_cond: int, n_val: int):
+    """Cached sharded max over discarded pad entries on ``(b, nc_pad, nv_pad, nk)``."""
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    nc, nv = int(n_cond), int(n_val)
+    rep = NamedSharding(mesh_xy, P())
+
+    def _pad_max(arr):
+        ic = jnp.arange(arr.shape[1])[None, :, None, None] >= nc
+        iv = jnp.arange(arr.shape[2])[None, None, :, None] >= nv
+        mag = jnp.abs(arr)
+        return jnp.max(jnp.where(ic | iv, mag, jnp.zeros((), dtype=mag.dtype)))
+
+    return jax.jit(_pad_max, out_shardings=rep)
+
+
+@lru_cache(maxsize=16)
+def _bgw_slab_fn(mesh_xy, n_val: int, nv_pad: int, negate: bool = False):
+    """Convert sharded ``(b, nc_pad, nv_pad, nk)`` to BGW ``(1, b, nk, nc_pad, nv_pad, 1, 2)``.
+
+    Flips the logical valence slice ``0..n_val-1`` into BerkeleyGW VBM-down
+    order while keeping the trailing pad ``n_val..nv_pad-1`` at the end so
+    ``SlabIO.write_slab`` trims it cleanly to ``(1, b, nk, n_cond, n_val, 1, 2)``.
+    """
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    perm = np.array(
+        [int(n_val) - 1 - i if i < int(n_val) else i for i in range(int(nv_pad))],
+        dtype=np.int32,
+    )
+    out_sh = NamedSharding(mesh_xy, P(None, None, None, "x", "y", None, None))
+    sign = -1.0 if negate else 1.0
+
+    def _convert(arr):
+        # (b, nc_pad, nv_pad, nk) -> (b, nk, nc_pad, nv_pad)
+        t = jnp.transpose(arr, (0, 3, 1, 2))
+        t = jnp.take(t, jnp.asarray(perm), axis=3)
+        if sign < 0.0:
+            t = -t
+        re_im = jnp.stack([jnp.real(t), jnp.imag(t)], axis=-1).astype(jnp.float64)
+        return re_im[None, :, :, :, :, None, :]
+
+    return jax.jit(_convert, out_shardings=out_sh)
+
+
+def _write_eigenvectors_skeleton(
+    output_file,
+    eigenvalues_ev,
+    *,
+    n_val: int,
+    n_cond: int,
+    nkx: int,
+    nky: int,
+    nkz: int,
+    n_write: int,
+    use_tda: bool,
+    dipoles,
+    qp_rotations_file,
+    dipole_attrs,
+    k_shift,
+    spin_kernel: int,
+    wfn_path,
+    wfn_grid: bool,
+):
+    """Create the BGW ``eigenvectors.h5`` header + zero-initialized datasets on rank 0."""
+    import h5py
+    from file_io.commit_state import prestripe_new_file
+
+    nk = int(nkx) * int(nky) * int(nkz)
+    ns = 1
+    nQ = 1
+    bse_hamiltonian_size = nk * int(n_cond) * int(n_val) * ns
+    evec_sz = bse_hamiltonian_size if use_tda else 2 * bse_hamiltonian_size
+    shape = (nQ, int(n_write), nk, int(n_cond), int(n_val), ns, 2)
+    expected_bytes = 4 * int(np.prod(shape)) * 8
+    prestripe_new_file(output_file, expected_bytes=expected_bytes)
+
+    kpts = _generate_kpts_grid(nkx, nky, nkz, k_shift)
+    exciton_Q_shifts = np.zeros((1, 3), dtype=np.float64)
+
+    def _int(grp, name, val):
+        grp.create_dataset(name, data=np.int32(val))
+
+    with h5py.File(output_file, "w") as f:
+        exciton_header = f.create_group("exciton_header")
+        _int(exciton_header, "versionnumber", 1)
+        _int(exciton_header, "flavor", 2)
+        if qp_rotations_file is not None:
+            exciton_header.attrs["transition_basis"] = "qp_rotations"
+            exciton_header.attrs["qp_rotations_file"] = os.path.abspath(qp_rotations_file)
+
+        params = exciton_header.create_group("params")
+        _int(params, "bse_hamiltonian_size", bse_hamiltonian_size)
+        _int(params, "evec_sz", evec_sz)
+        _int(params, "nevecs", n_write)
+        _int(params, "ns", ns)
+        _int(params, "nc", n_cond)
+        _int(params, "nv", n_val)
+        _int(params, "spin_kernel", spin_kernel)
+        _int(params, "use_tda", 1 if use_tda else 0)
+
+        kpoints = exciton_header.create_group("kpoints")
+        _int(kpoints, "nk", nk)
+        _int(kpoints, "nQ", nQ)
+        kpoints.create_dataset("kpts", data=kpts)
+        kpoints.create_dataset("exciton_Q_shifts", data=exciton_Q_shifts)
+
+        exciton_data = f.create_group("exciton_data")
+        exciton_data.create_dataset("eigenvalues", data=np.asarray(eigenvalues_ev, np.float64))
+        for name in ("eigenvectors", "eigenvectors_left",
+                     "eigenvectors_deexcitation", "eigenvectors_deexcitation_left"):
+            exciton_data.create_dataset(name, shape=shape, dtype=np.float64)
+
+        if wfn_path is not None:
+            _copy_mf_header(f, wfn_path, None if wfn_grid else (kpts, (nkx, nky, nkz), k_shift))
+
+        if dipoles is not None:
+            dset = exciton_data.create_dataset(
+                "dipoles",
+                data=np.stack([dipoles.real, dipoles.imag], axis=-1)[None])
+            for key, value in (dipole_attrs or {}).items():
+                dset.attrs[key] = value
+
+
+def _can_use_slab_io(eigenvectors, mesh_xy) -> tuple[bool, object]:
+    """Return ``(use_parallel, resolved_mesh)`` when ``eigenvectors`` can stream via ``SlabIO``."""
+    import jax
+    from jax.sharding import NamedSharding
+
+    if not isinstance(eigenvectors, jax.Array):
+        return False, None
+    sh = getattr(eigenvectors, "sharding", None)
+    if not isinstance(sh, NamedSharding):
+        return False, None
+    mesh = sh.mesh if mesh_xy is None else mesh_xy
+    if mesh is None or tuple(mesh.axis_names) != ("x", "y"):
+        return False, None
+    spec = tuple(sh.spec)
+    # TDA: (n_states, nc_pad, nv_pad, nk) -> (None, 'x', 'y', None)
+    # Full: (n_states, 2, nc_pad, nv_pad, nk) -> (None, None, 'x', 'y', None)
+    if eigenvectors.ndim == 4:
+        ok_spec = len(spec) >= 3 and spec[0] is None and spec[1] == "x" and spec[2] == "y"
+    elif eigenvectors.ndim == 5:
+        ok_spec = (len(spec) >= 4 and spec[0] is None and spec[1] is None
+                   and spec[2] == "x" and spec[3] == "y")
+    else:
+        ok_spec = False
+    if not ok_spec:
+        return False, None
+    from common.collectives import mesh_is_emulated
+    from file_io.slab_io import probe_availability
+    if mesh_is_emulated(mesh) or probe_availability().ok:
+        return True, mesh
+    return False, None
+
+
+def write_eigenvectors_stream(
+    output_file,
+    eigenvalues,
+    eigenvectors,
+    n_val,
+    n_cond,
+    nkx,
+    nky,
+    nkz,
+    n_write,
+    use_tda=True,
+    dipoles=None,
+    qp_rotations_file=None,
+    dipole_attrs=None,
+    k_shift=(0.0, 0.0, 0.0),
+    spin_kernel=1,
+    wfn_path=None,
+    wfn_grid=True,
+    *,
+    mesh_xy=None,
+):
+    """Write ``eigenvectors.h5`` in BerkeleyGW format via parallel PHDF5 (``SlabIO``)
+    with ``prestripe_new_file`` and automatic serial fallback.
+
+    When ``eigenvectors`` is a sharded ``jax.Array`` on an ``('x', 'y')`` mesh
+    and ``SlabIO`` is available (parallel MPI PHDF5 on ``P > 1``, per-shard
+    serial backend on emulated single-process meshes), rank 0 prestripes the
+    file and writes the BGW header skeleton, and every rank then writes ONLY
+    its own ``(nc_loc, nv_loc)`` hyperslab collectively without ever gathering
+    full eigenvectors to rank 0.  Otherwise falls back cleanly to the serial
+    rank-0 writer (still calling ``prestripe_new_file`` on rank 0).
+    """
+    import jax
+    from common.collectives import all_gather_processes, gather_to_host, process_count, process_rank
+    from file_io.commit_state import prestripe_new_file
+
+    n_write = int(n_write)
+    n_val = int(n_val)
+    n_cond = int(n_cond)
+    nk = int(nkx) * int(nky) * int(nkz)
+    use_parallel, mesh = _can_use_slab_io(eigenvectors, mesh_xy)
+
+    if not use_parallel:
+        if process_rank() == 0:
+            shape = (1, n_write, nk, n_cond, n_val, 1, 2)
+            prestripe_new_file(output_file, expected_bytes=4 * int(np.prod(shape)) * 8)
+        return _write_eigenvectors_serial(
+            output_file, eigenvalues, eigenvectors, n_val, n_cond, nkx, nky, nkz, n_write,
+            use_tda=use_tda, dipoles=dipoles, qp_rotations_file=qp_rotations_file,
+            dipole_attrs=dipole_attrs, k_shift=k_shift, spin_kernel=spin_kernel,
+            wfn_path=wfn_path, wfn_grid=wfn_grid,
+        )
+
+    ryd2ev = 13.6056980659
+    if use_tda:
+        X_all = eigenvectors[:n_write, 0] if eigenvectors.ndim == 5 else eigenvectors[:n_write]
+        Y_all = None
+    else:
+        if eigenvectors.ndim != 5 or int(eigenvectors.shape[1]) != 2:
+            raise ValueError(
+                f"write_eigenvectors_stream(use_tda=False) expects (n_states, 2, nc, nv, nk), "
+                f"got {tuple(eigenvectors.shape)}")
+        X_all = eigenvectors[:n_write, 0]
+        Y_all = eigenvectors[:n_write, 1]
+
+    nc_pad, nv_pad = int(X_all.shape[1]), int(X_all.shape[2])
+    if nc_pad < n_cond or nv_pad < n_val:
+        raise ValueError(
+            f"write_eigenvectors_stream: eigenvector shape {tuple(X_all.shape)} smaller than "
+            f"declared window (n_cond={n_cond}, n_val={n_val})")
+
+    # Distributed pad-zero preflight (no host gather of eigenvectors).
+    if nc_pad > n_cond or nv_pad > n_val:
+        pad_max = _pad_max_fn(mesh, n_cond, n_val)
+        bad_x = float(gather_to_host(pad_max(X_all)))
+        if bad_x > 1e-12:
+            raise ValueError(
+                f"write_eigenvectors_stream: non-zero amplitude in discarded pad of "
+                f"resonant X (max |pad| = {bad_x:.3e} > 1e-12); refusing silent truncation.")
+        if Y_all is not None:
+            bad_y = float(gather_to_host(pad_max(Y_all)))
+            if bad_y > 1e-12:
+                raise ValueError(
+                    f"write_eigenvectors_stream: non-zero amplitude in discarded pad of "
+                    f"coupling Y (max |pad| = {bad_y:.3e} > 1e-12); refusing silent truncation.")
+
+    evals_ev = np.asarray(gather_to_host(eigenvalues), dtype=np.float64).real[:n_write] * ryd2ev
+    dip_host = None
+    if dipoles is not None:
+        dip_host = np.asarray(gather_to_host(dipoles), dtype=np.complex128)[:n_write]
+        if dip_host.shape != (n_write, 3):
+            raise ValueError(f"dipoles must have shape ({n_write}, 3), got {dip_host.shape}")
+
+    if process_rank() == 0:
+        _write_eigenvectors_skeleton(
+            output_file, evals_ev,
+            n_val=n_val, n_cond=n_cond, nkx=nkx, nky=nky, nkz=nkz, n_write=n_write,
+            use_tda=use_tda, dipoles=dip_host, qp_rotations_file=qp_rotations_file,
+            dipole_attrs=dipole_attrs, k_shift=k_shift, spin_kernel=spin_kernel,
+            wfn_path=wfn_path, wfn_grid=wfn_grid,
+        )
+    if process_count() > 1:
+        all_gather_processes(np.int32(1))
+
+    from file_io.slab_io import SlabIO
+    from runtime import tiles
+
+    shape = (1, n_write, nk, n_cond, n_val, 1, 2)
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    bytes_per_state = 16 * nk * (nc_pad // px) * (nv_pad // py)
+    state_chunk = int(tiles.tile_units(max(bytes_per_state, 1), n_write, floor=1))
+
+    to_bgw_pos = _bgw_slab_fn(mesh, n_val, nv_pad, negate=False)
+    to_bgw_neg = _bgw_slab_fn(mesh, n_val, nv_pad, negate=True) if Y_all is not None else None
+
+    with SlabIO(output_file, mode="a", mesh=mesh) as io:
+        io.create_dataset("exciton_data/eigenvectors", shape=shape, dtype=np.float64)
+        if Y_all is not None:
+            for dname in ("exciton_data/eigenvectors_left",
+                          "exciton_data/eigenvectors_deexcitation",
+                          "exciton_data/eigenvectors_deexcitation_left"):
+                io.create_dataset(dname, shape=shape, dtype=np.float64)
+
+        for s0 in range(0, n_write, state_chunk):
+            s1 = min(s0 + state_chunk, n_write)
+            x_slab = to_bgw_pos(X_all[s0:s1])
+            off = (0, s0, 0, 0, 0, 0, 0)
+            io.write_slab("exciton_data/eigenvectors", x_slab, offset=off)
+            if Y_all is not None:
+                io.write_slab("exciton_data/eigenvectors_left", x_slab, offset=off)
+                y_pos = to_bgw_pos(Y_all[s0:s1])
+                y_neg = to_bgw_neg(Y_all[s0:s1])
+                io.write_slab("exciton_data/eigenvectors_deexcitation", y_pos, offset=off)
+                io.write_slab("exciton_data/eigenvectors_deexcitation_left", y_neg, offset=off)
+        io.sync_writes()
+
+    if process_rank() == 0:
+        log.info(f"Wrote {n_write} eigenvectors to {output_file} (SlabIO/PHDF5)"
+                 + ("" if use_tda else " (+ coupling Y)")
+                 + ("" if dipoles is None else " (+ per-state dipoles)"))
 
 __all__ = [
     "DEFAULT_MODE",

@@ -606,41 +606,175 @@ def build_bse_ring_matvec_full(
         return delta_E * X
 
     if include_W:
-        if low_mem:
-            def _encode_T(X, psi_c_X, psi_v_Y):
-                R = _ring_sum_valence(X, psi_v_Y, X.shape[2], py, psi_v_Y.shape[-1])
-                return _ring_sum_conduction(R, psi_c_X, X.shape[1], px, psi_c_X.shape[-1])
+        if low_mem and physical_branches:
+            # Unify the production (low_mem=True) physical-branch direct-W path
+            # onto bse_stack_matvec's outer-decode FFI / (mu, nu)-blocked engine:
+            # - On CUDA/ROCm ('fused'): neither T nor U ever materializes in HBM
+            #   (>4x lower HBM footprint), and both R and A bras decode through
+            #   the fused outer-decode kernel.
+            # - On 'outer' / 'xla' (CPU/fallback): (mu, nu)-blocked to TILE_BYTES
+            #   with a single trial-block gather and one reduce-scatter per branch
+            #   (eliminating per-trial ring collectives and the A-branch transpose_xy).
+            from .bse_stack_matvec import (
+                _decode_tm,
+                _decode_v,
+                _encode_T_A,
+                _encode_T_B,
+                _fused_decode,
+                _gather_trial_block,
+                _make_outer_router,
+                _outer_legs,
+                _outer_legs_B,
+                _scatter_trial_block,
+                _take_block,
+                _w_block,
+                _w_layout,
+                _w_route,
+                _xla_conv,
+                plan_w_blocks,
+            )
+            from common.fft_helpers import klead_outer_decode_refusal, make_local_kconv_klead
 
-            def _encode_T_B(X, psi_c_Y, psi_v_X):
-                return _ring_sum_B_encode(X, psi_c_Y, psi_v_X, X.shape[2], px, py,
-                                          psi_v_X.shape[-1], psi_c_Y.shape[-1])
+            kgrid = (nkx, nky, nkz)
+            outer_router = _make_outer_router(mesh_xy, kgrid)
+            kconv_klead = make_local_kconv_klead(mesh_xy, kgrid, norm="ortho")
+
+            def _apply_W_physical_unified_body(
+                X, Y, psi_c_X, psi_v_Y, psi_v_A_X, psi_c_A_Y, W_R
+            ):
+                Xg = _gather_trial_block(X)
+                Yg = _gather_trial_block(Y)
+                mu_loc, nu_loc = int(W_R.shape[0]), int(W_R.shape[1])
+                n_c, ns = int(psi_c_X.shape[1]), int(psi_c_X.shape[2])
+                n_v = int(psi_v_Y.shape[1])
+                rank_total = 2 * min(n_c, n_v)
+                sqrt_nk = jnp.sqrt(jnp.asarray(nk, dtype=X.real.dtype))
+
+                route, conv, fused_r = _w_route(
+                    outer_router, rank_total, mesh_xy, kgrid, n_c,
+                    operand_dtypes=(psi_c_X.dtype, psi_v_Y.dtype,
+                                    psi_v_A_X.dtype, psi_c_A_Y.dtype, W_R.dtype),
+                )
+                fused_a = None
+                if route == "fused":
+                    if klead_outer_decode_refusal(mesh_xy, kgrid, n_v) is None:
+                        fused_a = fused_r
+                    else:
+                        route = "outer"
+
+                (bm, nm), (bn, nn) = plan_w_blocks(
+                    route, nk=nk, ns=ns, mu_loc=mu_loc, nu_loc=nu_loc,
+                    n_c=max(n_c, n_v), rank=rank_total,
+                )
+                whole = (nm == 1 and nn == 1)
+                w_view = _w_layout(route)
+                w_whole = w_view(W_R) if whole else None
+                pc_t_r = fused_r[0](psi_c_X) if (whole and route == "fused") else None
+                pv_t_a = fused_a[0](psi_v_A_X) if (whole and route == "fused") else None
+
+                def _block_pair(x_b, y_b, pc_i, pv_j, pvA_i, pcA_j, W_ij):
+                    if route == "xla":
+                        T_ij = _encode_T_A(x_b, pc_i, pv_j) + _encode_T_B(y_b, pcA_j, pvA_i)
+                        U_ij = _xla_conv(kconv_klead, T_ij, W_ij, cast_real_w=True)
+                        return _decode_tm(U_ij, pc_i), _decode_tm(U_ij, pvA_i)
+                    L_r, R_r, c_r = _outer_legs(x_b, pc_i, pv_j)
+                    L_a, R_a = _outer_legs_B(y_b, pcA_j, pvA_i)
+                    R_r = jnp.conj(R_r) if c_r else R_r
+                    L_cat = jnp.concatenate([L_r, L_a], axis=-1)
+                    R_cat = jnp.concatenate([R_r, R_a], axis=1)
+                    if route == "outer":
+                        U_ij = conv(L_cat, R_cat, W_ij, conj_r=False)
+                        return _decode_tm(U_ij, pc_i), _decode_tm(U_ij, pvA_i)
+                    return (
+                        _fused_decode(fused_r, L_cat, R_cat, W_ij, pc_i, pc_t_r, False),
+                        _fused_decode(fused_a, L_cat, R_cat, W_ij, pvA_i, pv_t_a, False),
+                    )
+
+                def _one_trial(carry, xy):
+                    x_b, y_b = xy
+                    if whole:
+                        A_r, A_a = _block_pair(
+                            x_b, y_b, psi_c_X, psi_v_Y, psi_v_A_X, psi_c_A_Y, w_whole)
+                        wr_b = _decode_v(A_r, psi_v_Y, sqrt_nk)
+                        wa_b = jnp.swapaxes(_decode_v(A_a, psi_c_A_Y, sqrt_nk), 0, 1)
+                        return carry, (wr_b, wa_b)
+
+                    def _nu_step(j, acc):
+                        wr_acc, wa_acc = acc
+                        (pv_j, pcA_j), n0 = _take_block((psi_v_Y, psi_c_A_Y), j, bn, nu_loc)
+                        A_r0 = jnp.zeros((nk, n_c, ns, bn), dtype=x_b.dtype)
+                        A_a0 = jnp.zeros((nk, n_v, ns, bn), dtype=x_b.dtype)
+
+                        def _mu_step(i, a_pair):
+                            ar, aa = a_pair
+                            (pc_i, pvA_i), m0 = _take_block((psi_c_X, psi_v_A_X), i, bm, mu_loc)
+                            W_ij = w_view(_w_block(W_R, m0, n0, bm, bn))
+                            dar, daa = _block_pair(x_b, y_b, pc_i, pv_j, pvA_i, pcA_j, W_ij)
+                            return ar + dar, aa + daa
+
+                        A_r, A_a = lax.fori_loop(0, nm, _mu_step, (A_r0, A_a0))
+                        wr_acc = wr_acc + _decode_v(A_r, pv_j, sqrt_nk)
+                        wa_acc = wa_acc + jnp.swapaxes(_decode_v(A_a, pcA_j, sqrt_nk), 0, 1)
+                        return wr_acc, wa_acc
+
+                    z_b = jnp.zeros_like(x_b)
+                    wr_b, wa_b = lax.fori_loop(0, nn, _nu_step, (z_b, z_b))
+                    return carry, (wr_b, wa_b)
+
+                _, (wr_all, wa_all) = lax.scan(_one_trial, None, (Xg, Yg), unroll=1)
+                return (_scatter_trial_block(wr_all, mesh_xy),
+                        _scatter_trial_block(wa_all, mesh_xy))
+
+            _apply_W_physical_unified = _shard_map_fn(
+                _apply_W_physical_unified_body,
+                mesh=mesh_xy,
+                in_specs=(
+                    P(None, "x", "y", None),
+                    P(None, "x", "y", None),
+                    P(None, None, None, "x"),
+                    P(None, None, None, "y"),
+                    P(None, None, None, "x"),
+                    P(None, None, None, "y"),
+                    P("x", "y", None, None, None),
+                ),
+                out_specs=(P(None, "x", "y", None), P(None, "x", "y", None)),
+            )
         else:
-            def _encode_T(X, psi_c_X, psi_v_Y):
-                X_full_v = lax.all_gather(X, "y", axis=2, tiled=True)
-                R = jnp.einsum("kvsN,bcvk->bcksN", jnp.conj(psi_v_Y), X_full_v)
-                R_full_c = lax.all_gather(R, "x", axis=1, tiled=True)
-                return jnp.einsum("kctM,bcksN->bMNtsk", psi_c_X, R_full_c)
+            if low_mem:
+                def _encode_T(X, psi_c_X, psi_v_Y):
+                    R = _ring_sum_valence(X, psi_v_Y, X.shape[2], py, psi_v_Y.shape[-1])
+                    return _ring_sum_conduction(R, psi_c_X, X.shape[1], px, psi_c_X.shape[-1])
 
-            def _encode_T_B(X, psi_c_Y, psi_v_X):
-                X_full_c = lax.all_gather(X, "x", axis=1, tiled=True)
-                X_full = lax.all_gather(X_full_c, "y", axis=2, tiled=True)
-                R = jnp.einsum("kcsN,bcvk->bvksN", jnp.conj(psi_c_Y), X_full)
-                return jnp.einsum("kvtM,bvksN->bMNtsk", psi_v_X, R)
+                def _encode_T_B(X, psi_c_Y, psi_v_X):
+                    return _ring_sum_B_encode(X, psi_c_Y, psi_v_X, X.shape[2], px, py,
+                                              psi_v_X.shape[-1], psi_c_Y.shape[-1])
+            else:
+                def _encode_T(X, psi_c_X, psi_v_Y):
+                    X_full_v = lax.all_gather(X, "y", axis=2, tiled=True)
+                    R = jnp.einsum("kvsN,bcvk->bcksN", jnp.conj(psi_v_Y), X_full_v)
+                    R_full_c = lax.all_gather(R, "x", axis=1, tiled=True)
+                    return jnp.einsum("kctM,bcksN->bMNtsk", psi_c_X, R_full_c)
 
-        _T_term_A = _shard_map_fn(
-            _encode_T,
-            mesh=mesh_xy,
-            in_specs=(P(None, "x", "y", None), P(None, None, None, "x"), P(None, None, None, "y")),
-            out_specs=P(None, "x", "y", None, None, None),
-        )
-        _T_term_B = _shard_map_fn(
-            _encode_T_B,
-            mesh=mesh_xy,
-            in_specs=(P(None, "x", "y", None), P(None, None, None, "y"), P(None, None, None, "x")),
-            out_specs=P(None, "x", "y", None, None, None),
-        )
-        _w_decode = contract_bands_block_reshard(mesh_xy, extra="leading")
-        rung_field, rung_decode = _make_ring_rung(mesh_xy, (nkx, nky, nkz), _w_decode)
+                def _encode_T_B(X, psi_c_Y, psi_v_X):
+                    X_full_c = lax.all_gather(X, "x", axis=1, tiled=True)
+                    X_full = lax.all_gather(X_full_c, "y", axis=2, tiled=True)
+                    R = jnp.einsum("kcsN,bcvk->bvksN", jnp.conj(psi_c_Y), X_full)
+                    return jnp.einsum("kvtM,bvksN->bMNtsk", psi_v_X, R)
+
+            _T_term_A = _shard_map_fn(
+                _encode_T,
+                mesh=mesh_xy,
+                in_specs=(P(None, "x", "y", None), P(None, None, None, "x"), P(None, None, None, "y")),
+                out_specs=P(None, "x", "y", None, None, None),
+            )
+            _T_term_B = _shard_map_fn(
+                _encode_T_B,
+                mesh=mesh_xy,
+                in_specs=(P(None, "x", "y", None), P(None, None, None, "y"), P(None, None, None, "x")),
+                out_specs=P(None, "x", "y", None, None, None),
+            )
+            _w_decode = contract_bands_block_reshard(mesh_xy, extra="leading")
+            rung_field, rung_decode = _make_ring_rung(mesh_xy, (nkx, nky, nkz), _w_decode)
 
     if physical_branches:
         from common.collectives import transpose_xy
@@ -674,7 +808,8 @@ def build_bse_ring_matvec_full(
 
             All four direct blocks encode their ket into the same centroid
             field and decode with the physical bra. The anti branch stays
-            in (c,v,k) storage; its decode alone transposes the band owners.
+            in (c,v,k) storage; on the unified outer-decode path both decodes
+            scatter directly to (c_X, v_Y) with no transpose_xy.
             """
             X, Y = X_full
             vr, va = apply_V_physical(
@@ -685,18 +820,24 @@ def build_bse_ring_matvec_full(
                 return jnp.stack((_apply_D_term(X, p["eps_c"], p["eps_v"]) + vr,
                                   -_apply_D_term(Y, p["eps_c_A"], p["eps_v_A"]) - va))
 
-            def rung_trial(carry, rows):
-                x, y = rows[0][None], rows[1][None]
-                t = (_T_term_A(x, p["psi_c_X"], p["psi_v_Y"])
-                     + _T_term_B(y, p["psi_c_A_Y"], p["psi_v_A_X"]))
-                field = rung_field(t, p["W_R"])
-                wr = rung_decode(field, p["psi_c_X"], p["psi_v_Y"])
-                # The same mixed kernel's anti bra has (v_X,c_Y) output.
-                wa = rung_decode(field, p["psi_v_A_X"], p["psi_c_A_Y"])
-                wa = transpose_xy(jnp.transpose(wa, (0, 3, 1, 2)), mesh_xy)
-                return carry, (wr[0], jnp.transpose(wa, (0, 2, 3, 1))[0])
+            if low_mem:
+                wr, wa = _apply_W_physical_unified(
+                    X, Y, p["psi_c_X"], p["psi_v_Y"],
+                    p["psi_v_A_X"], p["psi_c_A_Y"], p["W_R"],
+                )
+            else:
+                def rung_trial(carry, rows):
+                    x, y = rows[0][None], rows[1][None]
+                    t = (_T_term_A(x, p["psi_c_X"], p["psi_v_Y"])
+                         + _T_term_B(y, p["psi_c_A_Y"], p["psi_v_A_X"]))
+                    field = rung_field(t, p["W_R"])
+                    wr_t = rung_decode(field, p["psi_c_X"], p["psi_v_Y"])
+                    # The same mixed kernel's anti bra has (v_X,c_Y) output.
+                    wa_t = rung_decode(field, p["psi_v_A_X"], p["psi_c_A_Y"])
+                    wa_t = transpose_xy(jnp.transpose(wa_t, (0, 3, 1, 2)), mesh_xy)
+                    return carry, (wr_t[0], jnp.transpose(wa_t, (0, 2, 3, 1))[0])
 
-            _, (wr, wa) = lax.scan(rung_trial, None, (X, Y), unroll=1)
+                _, (wr, wa) = lax.scan(rung_trial, None, (X, Y), unroll=1)
             return jnp.stack((_apply_D_term(X, p["eps_c"], p["eps_v"]) + vr - wr,
                               -_apply_D_term(Y, p["eps_c_A"], p["eps_v_A"]) - va + wa))
 

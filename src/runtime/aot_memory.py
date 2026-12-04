@@ -652,12 +652,30 @@ def compiled_new_bytes(compiled, *, extra: int = 0, platform: str | None = None)
 
 
 # Weak-keyed executable and jit-wrapper caches for :func:`cached_compile` /
-# :func:`compiled_price`: compiling for memory pricing never wraps an already
+# :func:`cached_jit` / :func:`compile_program` / :func:`compiled_price`:
+# compiling for memory pricing or repeated execution never wraps an already
 # lowerable callable in a second ``jax.jit`` and never discards an executable
 # that a subsequent pricing or execution call can reuse.
 _COMPILED_CACHE: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 _JIT_WRAPPERS: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+_BOUND_METHOD_WRAPPERS: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+_PARTIAL_WRAPPERS: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 _COMPILED_CACHE_PER_FN = 64
+_COMPILED_CACHE_STATS = {"hits": 0, "misses": 0}
+
+
+def _normalize_jit_kwargs(jit_kwargs: dict | None) -> tuple:
+    """Hashable canonical key for ``jax.jit`` configuration options."""
+    if not jit_kwargs:
+        return ()
+    items = []
+    for k, v in sorted(jit_kwargs.items()):
+        if isinstance(v, list):
+            v = tuple(v)
+        elif isinstance(v, set):
+            v = tuple(sorted(v))
+        items.append((k, v))
+    return tuple(items)
 
 
 def _operand_signature(args, kwargs=None):
@@ -670,10 +688,78 @@ def _operand_signature(args, kwargs=None):
         if hasattr(x, "shape") and hasattr(x, "dtype"):
             sh = getattr(x, "sharding", None)
             sh = getattr(sh, "sharding", sh)
-            sig.append((tuple(int(d) for d in x.shape), str(x.dtype), sh))
+            sig.append(("arr", tuple(int(d) for d in x.shape), str(x.dtype), sh))
         else:
-            sig.append(x)
+            sig.append(("val", type(x), x))
     return treedef, tuple(sig)
+
+
+def _lookup_jit_wrapper(fn, jit_kwargs: dict | None = None):
+    """Resolve or create a weakly-cached ``jax.jit`` wrapper for ``fn``.
+
+    Supports plain functions, bound methods (keyed weakly on ``__self__`` +
+    ``__func__`` so ephemeral bound-method objects still hit the cache), and
+    ``functools.partial`` (keyed weakly on ``fn.func`` + bound args/kwargs).
+    """
+    import functools
+    import inspect
+    import jax
+
+    opts = dict(jit_kwargs) if jit_kwargs else {}
+    opt_key = _normalize_jit_kwargs(opts)
+
+    if hasattr(fn, "lower") and not opts:
+        return fn
+
+    # Bound method: key weakly on instance so repeated `obj.method` lookups hit.
+    if inspect.ismethod(fn):
+        owner, func = fn.__self__, fn.__func__
+        subkey = (func, opt_key)
+        try:
+            bucket = _BOUND_METHOD_WRAPPERS.get(owner)
+            if bucket is not None and subkey in bucket:
+                return bucket[subkey]
+            target = jax.jit(fn, **opts)
+            _BOUND_METHOD_WRAPPERS.setdefault(owner, {})[subkey] = target
+            return target
+        except TypeError:
+            return jax.jit(fn, **opts)
+
+    # functools.partial: key weakly on underlying func + bound arguments.
+    if isinstance(fn, functools.partial):
+        base = fn.func
+        try:
+            p_args = _operand_signature(fn.args, fn.keywords or None)
+            subkey = (p_args, opt_key)
+            bucket = _PARTIAL_WRAPPERS.get(base)
+            if bucket is not None and subkey in bucket:
+                return bucket[subkey]
+            target = jax.jit(fn, **opts)
+            _PARTIAL_WRAPPERS.setdefault(base, {})[subkey] = target
+            return target
+        except TypeError:
+            return jax.jit(fn, **opts)
+
+    try:
+        bucket = _JIT_WRAPPERS.get(fn)
+        if bucket is not None and opt_key in bucket:
+            return bucket[opt_key]
+        target = jax.jit(fn, **opts)
+        _JIT_WRAPPERS.setdefault(fn, {})[opt_key] = target
+        return target
+    except TypeError:
+        return jax.jit(fn, **opts)
+
+
+def cached_jit(fn, **jit_kwargs):
+    """Return a weakly-cached ``jax.jit(fn, **jit_kwargs)`` wrapper.
+
+    Reuses the same jitted wrapper across repeated call sites for functions,
+    bound methods, and ``functools.partial`` callables without leaking dead
+    closures or wrapping already-lowerable callables when no extra options are
+    requested.
+    """
+    return _lookup_jit_wrapper(fn, jit_kwargs or None)
 
 
 def cached_compile(fn, *args, **kwargs):
@@ -681,30 +767,20 @@ def cached_compile(fn, *args, **kwargs):
 
     If ``fn`` already exposes ``.lower`` (``jax.jit``, ``checked_program``,
     ``local_batch``), it is lowered directly instead of wrapping it in a fresh
-    ``jax.jit(fn)``.  Plain callables are wrapped once and weakly cached on
-    ``fn`` so the cache never retains dead closures or executables.
+    ``jax.jit(fn)``.  Plain functions, bound methods, and ``functools.partial``
+    callables are wrapped once via :func:`cached_jit` and weakly cached so the
+    cache never retains dead closures or executables.
     """
-    import jax
-    if hasattr(fn, "lower"):
-        target = fn
-    else:
-        try:
-            target = _JIT_WRAPPERS.get(fn)
-        except TypeError:
-            target = None
-        if target is None:
-            target = jax.jit(fn)
-            try:
-                _JIT_WRAPPERS[fn] = target
-            except TypeError:
-                pass
+    target = _lookup_jit_wrapper(fn, None)
     try:
         sig = _operand_signature(args, kwargs)
         bucket = _COMPILED_CACHE.get(target)
         if bucket is not None and sig in bucket:
+            _COMPILED_CACHE_STATS["hits"] += 1
             return bucket[sig]
     except TypeError:
         sig = None
+    _COMPILED_CACHE_STATS["misses"] += 1
     ex = target.lower(*args, **kwargs).compile()
     if sig is not None:
         try:
@@ -715,6 +791,41 @@ def cached_compile(fn, *args, **kwargs):
         except TypeError:
             pass
     return ex
+
+
+def compile_program(fn, *args, jit_kwargs: dict | None = None, **kwargs):
+    """General AOT helper combining :func:`cached_jit` and :func:`cached_compile`.
+
+    Accepts ``jax.jit`` options (``out_shardings``, ``in_shardings``,
+    ``donate_argnums``, ``static_argnums``, ``static_argnames``) via
+    ``jit_kwargs`` without colliding with ``fn``'s own keyword arguments.
+    """
+    target = _lookup_jit_wrapper(fn, jit_kwargs)
+    return cached_compile(target, *args, **kwargs)
+
+
+def compiled_cache_stats() -> dict:
+    """Return cache hit/miss counts and live entry counts for :func:`cached_compile`."""
+    return {
+        "hits": int(_COMPILED_CACHE_STATS["hits"]),
+        "misses": int(_COMPILED_CACHE_STATS["misses"]),
+        "executables": sum(len(b) for b in _COMPILED_CACHE.values()),
+        "jit_wrappers": (
+            sum(len(b) for b in _JIT_WRAPPERS.values())
+            + sum(len(b) for b in _BOUND_METHOD_WRAPPERS.values())
+            + sum(len(b) for b in _PARTIAL_WRAPPERS.values())
+        ),
+    }
+
+
+def clear_compiled_cache() -> None:
+    """Clear the weak executable and jit-wrapper caches and reset counters."""
+    _COMPILED_CACHE.clear()
+    _JIT_WRAPPERS.clear()
+    _BOUND_METHOD_WRAPPERS.clear()
+    _PARTIAL_WRAPPERS.clear()
+    _COMPILED_CACHE_STATS["hits"] = 0
+    _COMPILED_CACHE_STATS["misses"] = 0
 
 
 def compiled_price(fn=None, *abstract, ranks: int, face: bool, source: str,

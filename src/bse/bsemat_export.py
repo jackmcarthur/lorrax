@@ -88,6 +88,14 @@ def _q0_update_op(w, a, d):
     return w.at[:, :, 0].set(A.add_q0_body_update(w[:, :, 0], a, d, xp=jnp))
 def _q0_dipole_op(w, l, r, se, sd, q0_cart, omega):
     return A.q0_dipole_body_rows(w[:, :, 0], l, r, se, sd, q0_cart, omega, xp=jnp)
+def _frob_accum_direct_op(fro_acc, h, w_, b):
+    dh = jnp.sum(jnp.square(h.astype(jnp.float64)))
+    dw = jnp.sum(jnp.square(w_.astype(jnp.float64)))
+    db = jnp.sum(jnp.square(b.astype(jnp.float64)))
+    z0 = jnp.asarray(0.0, dtype=jnp.float64)
+    return fro_acc + jnp.stack([dh, dw, db, z0])
+def _frob_accum_exch_op(fro_acc, x):
+    return fro_acc.at[3].add(jnp.sum(jnp.square(x.astype(jnp.float64))))
 def _take_q_herm_op(v_flat, i, mesh_xy):
     from common.collectives import transpose_xy
     a = jnp.take(v_flat, i, axis=2)
@@ -518,7 +526,14 @@ def exchange_tile(Q, qflag, *, data, input_file, restart, grid, n_rmu, n_rmu_pad
         q_tile.reshape(1, 3), route=route, mesh_xy=mesh_xy,
         V_q0=data["V_q0"], V_ongrid=data.get("V_q_full"), kgrid_vq=np.asarray(grid),
         n_rmu=n_rmu, n_rmu_pad=n_rmu_pad, refit=refit, log_fn=_log)
-    V = _j(mesh_xy, ("x", "y"), _idx0_op)(V_stack)
+    if mesh_xy is None:
+        V = V_stack[0]
+    elif "_j" in globals():
+        V = _j(mesh_xy, ("x", "y"), _idx0_op)(V_stack)
+    else:
+        def _take0(a):
+            return a[0]
+        V = jax.jit(_take0, out_shardings=NamedSharding(mesh_xy, P("x", "y")))(V_stack)
     if rst is not None:
         from . import vq_interp
         vq_interp.close_refit_state(rst)
@@ -1700,27 +1715,29 @@ def _write_output(ctx, out, *, release):
             return executable
         direct_exe=admit_row(direct_row,row_args,"bsemat direct row")
         exchange_exe=admit_row(exchange_row,(T_cv,Ccv),"bsemat exchange row")
-        frob_sq = _j(mesh_xy, (), _frob_sq_op)
+        frob_accum_direct = _j(mesh_xy, (), _frob_accum_direct_op)
+        frob_accum_exch = _j(mesh_xy, (), _frob_accum_exch_op)
+        fro_dev = device_put_process_local(np.zeros(4, dtype=np.float64), r_sh)
         with SlabIO(out_path, mode="a", mesh=mesh_xy) as io:
             F.register_matrices(io, shape)
             for jp in range(nk):
                 index=device_put_process_local(np.asarray(jp,np.int32),r_sh)
-                # Each matrix of row k′ = jp: the replicated (Re, Im) block and its Frobenius
-                # sum (the host read that ends the stage's device work), then one hyperslab.
+                # Accumulate Frobenius sums on device across all nk rows (zero
+                # per-k host syncs) and sync once after all slabs are queued.
                 with timing.section("rows"):
                     h, w_, b = direct_exe(*row_args,index)
+                    fro_dev = frob_accum_direct(fro_dev, h, w_, b)
                 for m, arr in enumerate((h, w_, b)):
-                    with timing.section("rows"):
-                        fro[m] += float(frob_sq(arr))
                     with timing.section("write"):
                         io.write_slab(F.MATRICES[m], arr, offset=(jp, 0, 0, 0, 0, 0, 0))
                 with timing.section("exchange"):
                     arr = exchange_exe(T_cv,Ccv,index)
-                    fro[3] += float(frob_sq(arr))
+                    fro_dev = frob_accum_exch(fro_dev, arr)
                 with timing.section("write"):
                     io.write_slab(F.MATRICES[3], arr, offset=(jp, 0, 0, 0, 0, 0, 0))
             with timing.section("write"):
                 io.sync_writes()                      # the queued hyperslabs, before the close
+        fro = np.asarray(jax.device_get(fro_dev), dtype=np.float64)
         t_end = time.time()
         names = ("Head", "Wing", "Body", "X   ")
         for nm, v in zip(names, np.sqrt(fro)):

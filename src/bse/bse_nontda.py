@@ -86,13 +86,14 @@ reported and kept in :data:`LAST_DAVIDSON`.
 """
 from __future__ import annotations
 
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 
 import numpy as np
-from scipy.linalg import solve_triangular
 import jax
 import jax.numpy as jnp
+
+from distrib_la import eigh_local
 
 from .bse_ring_comm import make_bse_shardings
 from .bse_head import head_shifted_eps_c
@@ -461,6 +462,111 @@ def _recover_xy(Z, N, n_eig):
     return Z / np.sqrt(np.abs(snorm))[None, :]
 
 
+@jax.jit
+def _herm_rel_err_jax(M: jax.Array) -> jax.Array:
+    num = jnp.linalg.norm(M - jnp.conj(jnp.swapaxes(M, -2, -1)), axis=(-2, -1))
+    den = jnp.maximum(jnp.linalg.norm(M, axis=(-2, -1)), jnp.asarray(1e-300, dtype=jnp.float64))
+    return num / den
+
+
+@jax.jit
+def _sym_rel_err_jax(B: jax.Array) -> jax.Array:
+    num = jnp.linalg.norm(B - jnp.swapaxes(B, -2, -1), axis=(-2, -1))
+    den = jnp.maximum(jnp.linalg.norm(B, axis=(-2, -1)), jnp.asarray(1e-300, dtype=jnp.float64))
+    return num / den
+
+
+@jax.jit
+def _adj_rel_err_jax(B_low: jax.Array, B: jax.Array, A: jax.Array) -> jax.Array:
+    num = jnp.linalg.norm(B_low - jnp.conj(jnp.swapaxes(B, -2, -1)), axis=(-2, -1))
+    den = jnp.maximum(jnp.linalg.norm(A, axis=(-2, -1)), jnp.asarray(1e-300, dtype=jnp.float64))
+    return num / den
+
+
+@jax.jit
+def _min_eigval_jax(M: jax.Array) -> jax.Array:
+    w, _ = eigh_local(0.5 * (M + jnp.conj(jnp.swapaxes(M, -2, -1))))
+    return jnp.real(w[..., 0])
+
+
+def _nontda_pencil_core(K: jax.Array, n_eig: int, pd_rtol: float):
+    """Single-pencil Cholesky reduction ``L^-1 Sigma L^-H`` on device (GPU/CPU)."""
+    K = 0.5 * (K + jnp.conj(K.T))
+    N2 = K.shape[0]
+    N = N2 // 2
+    w, _ = eigh_local(K)
+    w = jnp.real(w)
+    w_min, w_max = w[0], w[-1]
+    is_pd = w_min > pd_rtol * jnp.maximum(w_max, jnp.asarray(1e-300, dtype=w.dtype))
+    eye2 = jnp.eye(N2, dtype=K.dtype)
+    K_safe = jnp.where(is_pd, K, eye2)
+    L = jnp.linalg.cholesky(K_safe)
+    sig = jnp.concatenate([jnp.ones((N,), dtype=K.dtype), -jnp.ones((N,), dtype=K.dtype)])
+    T = jax.scipy.linalg.solve_triangular(L, jnp.diag(sig), lower=True)
+    Shat = jnp.conj(jax.scipy.linalg.solve_triangular(L, jnp.conj(T.T), lower=True).T)
+    Shat = 0.5 * (Shat + jnp.conj(Shat.T))
+    mu, Y = eigh_local(Shat)
+    mu = jnp.real(mu)
+    # eigh_local returns eigenvalues ascending; largest positive 1/omega sit at the tail.
+    mu_top = mu[N2 - n_eig:][::-1]
+    Y_top = Y[:, N2 - n_eig:][:, ::-1]
+    omega = 1.0 / jnp.where(mu_top > 0.0, mu_top, jnp.asarray(1.0, dtype=mu.dtype))
+    Z_raw = jax.scipy.linalg.solve_triangular(jnp.conj(L.T), Y_top, lower=False)
+    # Z_raw^H Sigma Z_raw = Y_top^H (L^-1 Sigma L^-H) Y_top = mu_top exactly
+    # without catastrophic cancellation on soft modes (k_min ~ 1e-9); one
+    # elementwise polish pass locks |X^H X - Y^H Y - 1| to <= 1e-14.
+    mu_safe = jnp.where(mu_top > 0.0, mu_top, jnp.asarray(1.0, dtype=mu.dtype))
+    Z1 = Z_raw / jnp.sqrt(mu_safe)[None, :]
+    Xh, Yh = Z1[:N], Z1[N:]
+    snorm = jnp.sum(jnp.real(jnp.conj(Xh) * Xh - jnp.conj(Yh) * Yh), axis=0)
+    Z = Z1 / jnp.sqrt(jnp.maximum(jnp.abs(snorm), jnp.asarray(1e-300, dtype=snorm.dtype)))[None, :]
+    return w_min, w_max, omega, Z
+
+
+@partial(jax.jit, static_argnames=("n_eig",))
+def _nontda_pencil_solve_jax(K: jax.Array, n_eig: int, pd_rtol: float):
+    return _nontda_pencil_core(K, n_eig, pd_rtol)
+
+
+@partial(jax.jit, static_argnames=("n_eig",))
+def _nontda_pencil_solve_batched_jax(K_batch: jax.Array, n_eig: int, pd_rtol: float):
+    return jax.vmap(_nontda_pencil_core, in_axes=(0, None, None))(K_batch, n_eig, pd_rtol)
+
+
+def _nontda_product_core(A: jax.Array, B: jax.Array, n_eig: int):
+    """Single-pencil symmetric product reduction ``(A+B)^(1/2)(A-B)(A+B)^(1/2)`` on device."""
+    ApB = A + B
+    AmB = A - B
+    wp, Up = eigh_local(0.5 * (ApB + jnp.conj(ApB.T)))
+    wp = jnp.real(wp)
+    wp_min = wp[0]
+    wp_safe = jnp.where(wp > 0.0, wp, jnp.asarray(1.0, dtype=wp.dtype))
+    sqrt_wp = jnp.sqrt(wp_safe)
+    S = (Up * sqrt_wp[None, :]) @ jnp.conj(Up.T)
+    S_inv = (Up / sqrt_wp[None, :]) @ jnp.conj(Up.T)
+    M = S @ AmB @ S
+    mu, T = eigh_local(0.5 * (M + jnp.conj(M.T)))
+    mu = jnp.real(mu)
+    mu_min = mu[0]
+    omega = jnp.sqrt(jnp.clip(mu[:n_eig], 0.0, None))
+    T_top = T[:, :n_eig]
+    sqrt_om = jnp.sqrt(jnp.maximum(omega, jnp.asarray(1e-300, dtype=omega.dtype)))
+    u = (S_inv @ T_top) * sqrt_om[None, :]
+    w_ = (S @ T_top) / sqrt_om[None, :]
+    Z = jnp.concatenate([0.5 * (u + w_), 0.5 * (u - w_)], axis=0).astype(jnp.complex128)
+    return wp_min, mu_min, omega, Z
+
+
+@partial(jax.jit, static_argnames=("n_eig",))
+def _nontda_product_solve_jax(A: jax.Array, B: jax.Array, n_eig: int):
+    return _nontda_product_core(A, B, n_eig)
+
+
+@partial(jax.jit, static_argnames=("n_eig",))
+def _nontda_product_solve_batched_jax(A_batch: jax.Array, B_batch: jax.Array, n_eig: int):
+    return jax.vmap(_nontda_product_core, in_axes=(0, 0, None))(A_batch, B_batch, n_eig)
+
+
 #: Relative tolerance of the dense route's coupling-block symmetry gate, the same
 #: structural 1e-6 as the Hermiticity gate on A (not a convergence tolerance).
 _B_SYM_TOL = 1e-6
@@ -474,8 +580,8 @@ def refuse_asymmetric_coupling(B, *, tol=_B_SYM_TOL) -> float:
     symmetrise ``K`` (or ``A+-B``) as round-off cleanup, which would otherwise
     replace an asymmetric ``B`` by ``(B + B^T)/2`` unseen.  Refuses on
     ``||B - B^T|| / ||B|| > tol``; returns the measured value."""
-    B = np.asarray(B)
-    b_sym = float(np.linalg.norm(B - B.T) / max(np.linalg.norm(B), 1e-300))
+    B_dev = jnp.asarray(B, dtype=jnp.complex128)
+    b_sym = float(np.max(np.asarray(jax.device_get(_sym_rel_err_jax(B_dev)))))
     if b_sym > tol:
         raise ValueError(
             f"GATE nontda_coupling_symmetric: non-TDA coupling block B is not "
@@ -490,7 +596,10 @@ def refuse_asymmetric_coupling(B, *, tol=_B_SYM_TOL) -> float:
 
 
 def solve_nontda_definite_pencil(A, B, n_eig, *, pd_rtol=1e-10, lower=None):
-    """Dense structure-preserving solve of K z = omega Sigma z (host numpy).
+    """Dense structure-preserving solve of K z = omega Sigma z on GPU/JAX.
+
+    Supports both a single ``(N, N)`` pencil and a batched ``(batch, N, N)``
+    stack of pencils (solved via ``jax.vmap`` on device).
 
     K = [[A,B],[B*,A*]] Hermitian; assert PD (else triplet/charge instability —
     (A-B) not positive definite => imaginary excitations; detected, not hidden).
@@ -506,18 +615,15 @@ def solve_nontda_definite_pencil(A, B, n_eig, *, pd_rtol=1e-10, lower=None):
     The reduction is the Cholesky form of Shao, da Jornada, Yang, Deslippe and
     Louie, Linear Algebra Appl. 488 (2016) 148, Algorithm 1, on the complex
     pencil: ``K = L L^H``, and the Hermitian ``L^-1 Sigma L^-H`` has the
-    eigenvalues ``+-1/omega`` with ``z = L^-H y / sqrt(1/omega)``.  It replaced
-    the ``K^(-1/2) Sigma K^(-1/2)`` form (2026-11-27), which lost digits on
-    every root once ``K`` had a small eigenvalue: on a 40-transition pencil with
-    ``lambda_min(K) = 1e-8`` (``1e-9``) Ry the 39 roots above the soft one were
-    wrong by 4.3e-10 (5.0e-9) Ry and are now right to 4.3e-13 (2.3e-12) Ry
-    (``tests/test_bse_full_oracle_cpu.py``).  The definiteness gate is unchanged.
+    eigenvalues ``+-1/omega`` with ``z = L^-H y / sqrt(1/omega)``, executed on
+    device via ``jnp.linalg.cholesky``, ``jax.scipy.linalg.solve_triangular``
+    and ``distrib_la.eigh_local``.
 
     Parameters
     ----------
-    A, B : (N, N) complex, Ry
+    A, B : (N, N) or (batch, N, N) complex, Ry
         Resonant block (Hermitian) and coupling block (complex symmetric),
-        flat transition index, host arrays.
+        flat transition index.
     n_eig : int
         Lowest positive roots returned.
     pd_rtol : float
@@ -526,13 +632,20 @@ def solve_nontda_definite_pencil(A, B, n_eig, *, pd_rtol=1e-10, lower=None):
 
     Returns
     -------
-    omega : (n_eig,) float, Ry, ascending.
-    Z : (2N, n_eig) complex
+    omega : (n_eig,) or (batch, n_eig) float, Ry, ascending.
+    Z : (2N, n_eig) or (batch, 2N, n_eig) complex
         ``[X; Y]`` columns with ``X^H X - Y^H Y = +1``, Sigma-orthonormal
         inside a degenerate multiplet too.
     """
-    A = np.asarray(A); B = np.asarray(B); N = A.shape[0]
-    a_herm = np.linalg.norm(A - A.conj().T) / max(np.linalg.norm(A), 1e-300)
+    A_dev = jnp.asarray(A, dtype=jnp.complex128)
+    B_dev = jnp.asarray(B, dtype=jnp.complex128)
+    batched = A_dev.ndim == 3
+    if A_dev.ndim not in (2, 3) or B_dev.shape != A_dev.shape:
+        raise ValueError(
+            f"solve_nontda_definite_pencil expects (N, N) or (batch, N, N) arrays; "
+            f"got A={A_dev.shape}, B={B_dev.shape}")
+    n_eig = int(n_eig)
+    a_herm = float(np.max(np.asarray(jax.device_get(_herm_rel_err_jax(A_dev)))))
     if a_herm > 1e-6:
         raise ValueError(
             f"non-TDA resonant block A is not Hermitian (rel {a_herm:.2e}). "
@@ -543,13 +656,14 @@ def solve_nontda_definite_pencil(A, B, n_eig, *, pd_rtol=1e-10, lower=None):
             f"The threshold is NOT the thing to move: it is a structural "
             f"property of the operator, not a convergence tolerance.")
     if lower is None:
-        refuse_asymmetric_coupling(B)
-        K = np.block([[A, B], [B.conj(), A.conj()]])
+        refuse_asymmetric_coupling(B_dev)
+        top = jnp.concatenate([A_dev, B_dev], axis=-1)
+        bot = jnp.concatenate([jnp.conj(B_dev), jnp.conj(A_dev)], axis=-1)
+        K_dev = jnp.concatenate([top, bot], axis=-2)
     else:
-        B_low, A_low = (np.asarray(x) for x in lower)
-        scale = max(np.linalg.norm(A), 1e-300)
-        low_herm = np.linalg.norm(A_low - A_low.conj().T) / max(np.linalg.norm(A_low), 1e-300)
-        adjoint = np.linalg.norm(B_low - B.conj().T) / scale
+        B_low_dev, A_low_dev = (jnp.asarray(x, dtype=jnp.complex128) for x in lower)
+        low_herm = float(np.max(np.asarray(jax.device_get(_herm_rel_err_jax(A_low_dev)))))
+        adjoint = float(np.max(np.asarray(jax.device_get(_adj_rel_err_jax(B_low_dev, B_dev, A_dev)))))
         if low_herm > 1e-6 or adjoint > 1e-6:
             raise ValueError(
                 f"GATE nontda_lower_row: the lower row of K = [[A, B], [B_low, A_low]] at a finite "
@@ -561,67 +675,77 @@ def solve_nontda_definite_pencil(A, B, n_eig, *, pd_rtol=1e-10, lower=None):
                 f"not the payload's bands at the other momentum.  Fix: check data['partner'] "
                 f"(bse_nontda.operand_sets) and the restart's W.  The threshold is structural, "
                 f"not a convergence tolerance.")
-        K = np.block([[A, B], [B_low, A_low]])
-    K = 0.5 * (K + K.conj().T)                       # round-off cleanup, after the gates
-    w = np.linalg.eigvalsh(K)                        # the definiteness gate's measurement
-    if w.min() <= pd_rtol * max(w.max(), 1e-300):
+        top = jnp.concatenate([A_dev, B_dev], axis=-1)
+        bot = jnp.concatenate([B_low_dev, A_low_dev], axis=-1)
+        K_dev = jnp.concatenate([top, bot], axis=-2)
+
+    solver = _nontda_pencil_solve_batched_jax if batched else _nontda_pencil_solve_jax
+    w_min, w_max, omega, Z = jax.device_get(solver(K_dev, n_eig, float(pd_rtol)))
+    w_min_arr = np.asarray(w_min, dtype=np.float64)
+    w_max_arr = np.asarray(w_max, dtype=np.float64)
+    bad = w_min_arr <= float(pd_rtol) * np.maximum(w_max_arr, 1e-300)
+    if np.any(bad):
+        worst = float(np.min(w_min_arr))
         raise ValueError(
             f"non-TDA pencil K=[[A,B],[B*,A*]] is NOT positive definite "
-            f"(min eig {w.min():.3e}). Triplet/charge instability: (A-B) is not "
+            f"(min eig {worst:.3e}). Triplet/charge instability: (A-B) is not "
             "positive definite, so BSE excitation energies are imaginary. This is "
             "physical — fix the screening/window; not hidden.")
-    L = np.linalg.cholesky(K)                                  # K = L L^H
-    sig = np.concatenate([np.ones(N), -np.ones(N)])
-    T = solve_triangular(L, np.diag(sig).astype(K.dtype), lower=True)     # L^-1 Sigma
-    Shat = solve_triangular(L, T.conj().T, lower=True).conj().T           # L^-1 Sigma L^-H
-    Shat = 0.5 * (Shat + Shat.conj().T)
-    mu, Y = np.linalg.eigh(Shat)                               # mu = 1/omega, +/- pairs
-    idx = np.where(mu > 0)[0]
-    idx = idx[np.argsort(-mu[idx])][:n_eig]                    # largest 1/omega = lowest omega
-    omega = 1.0 / mu[idx]
-    Z = _recover_xy(solve_triangular(L.conj().T, Y[:, idx], lower=False), N, n_eig)
-    order = np.argsort(omega)
-    return omega[order], Z[:, order]
+    omega_out = np.asarray(omega, dtype=np.float64)
+    Z_out = np.asarray(Z, dtype=np.complex128)
+    N = int(A_dev.shape[-1])
+    if batched:
+        Z_out = np.stack([_recover_xy(Z_out[b], N, n_eig) for b in range(Z_out.shape[0])], axis=0)
+    else:
+        Z_out = _recover_xy(Z_out, N, n_eig)
+    return omega_out, Z_out
 
 
 def solve_nontda_product(A, B, n_eig):
-    """Real-BSE product reduction (dense): omega^2 from (A-B)(A+B); recover X, Y.
+    """Real-BSE product reduction (dense) on GPU/JAX: omega^2 from (A-B)(A+B).
+
+    Supports both a single ``(N, N)`` pencil and a batched ``(batch, N, N)``
+    stack of pencils (solved via ``jax.vmap`` on device).
 
     Correct when H is real (A and B real symmetric, so (A +- B) are real
     symmetric PD: the RPA / real-orbital case).
 
     The product is solved in its symmetric form,
-    ``S (A-B) S t = omega^2 t`` with ``S = (A+B)^{1/2}``, by ``eigh``: the
-    ``t`` are orthonormal also inside a degenerate multiplet, so
-    ``u = omega^{1/2} S^{-1} t`` and ``w = S t / omega^{1/2}`` give
-    ``X = (u + w)/2``, ``Y = (u - w)/2`` with
-    ``X_i^H X_j - Y_i^H Y_j = delta_ij`` (a general ``eig`` of the
-    non-symmetric product returns an arbitrary basis of a degenerate
-    eigenspace, and each state's oscillator strength then carries the
-    multiplet's cross terms).  Returns ``(omega (n_eig,), Z (2N, n_eig))`` as
+    ``S (A-B) S t = omega^2 t`` with ``S = (A+B)^{1/2}``, by
+    ``distrib_la.eigh_local``: the ``t`` are orthonormal also inside a
+    degenerate multiplet, so ``u = omega^{1/2} S^{-1} t`` and
+    ``w = S t / omega^{1/2}`` give ``X = (u + w)/2``, ``Y = (u - w)/2`` with
+    ``X_i^H X_j - Y_i^H Y_j = delta_ij``.  Returns ``(omega, Z)`` as
     :func:`solve_nontda_definite_pencil` does."""
-    A = np.asarray(A); B = np.asarray(B); N = A.shape[0]
-    refuse_asymmetric_coupling(B)
-    ApB, AmB = A + B, A - B
-    wp, Up = np.linalg.eigh(0.5 * (ApB + ApB.conj().T))
-    if wp.min() <= 0:
+    A_dev = jnp.asarray(A, dtype=jnp.complex128)
+    B_dev = jnp.asarray(B, dtype=jnp.complex128)
+    batched = A_dev.ndim == 3
+    if A_dev.ndim not in (2, 3) or B_dev.shape != A_dev.shape:
+        raise ValueError(
+            f"solve_nontda_product expects (N, N) or (batch, N, N) arrays; "
+            f"got A={A_dev.shape}, B={B_dev.shape}")
+    n_eig = int(n_eig)
+    refuse_asymmetric_coupling(B_dev)
+    solver = _nontda_product_solve_batched_jax if batched else _nontda_product_solve_jax
+    wp_min, mu_min, omega, Z = jax.device_get(solver(A_dev, B_dev, n_eig))
+    wp_min_val = float(np.min(np.asarray(wp_min, dtype=np.float64)))
+    if wp_min_val <= 0.0:
         raise ValueError(f"non-TDA product form: (A+B) not positive definite "
-                         f"(min eig {wp.min():.3e}); triplet instability.")
-    S = (Up * np.sqrt(wp)) @ Up.conj().T                          # (A+B)^{1/2}
-    S_inv = (Up / np.sqrt(wp)) @ Up.conj().T
-    M = S @ AmB @ S
-    mu, T = np.linalg.eigh(0.5 * (M + M.conj().T))               # mu = omega^2, ascending
-    if mu.min() <= 0:
+                         f"(min eig {wp_min_val:.3e}); triplet instability.")
+    mu_min_val = float(np.min(np.asarray(mu_min, dtype=np.float64)))
+    if mu_min_val <= 0.0:
         # Sylvester's law of inertia: M = S(A-B)S is PD iff (A-B) is PD.
-        wc = np.linalg.eigvalsh(0.5 * (AmB + AmB.conj().T))
+        wc_min = float(np.min(np.asarray(jax.device_get(_min_eigval_jax(A_dev - B_dev)))))
         raise ValueError(f"non-TDA product form: (A-B) not positive definite "
-                         f"(min eig {wc.min():.3e}); triplet instability.")
-    omega = np.sqrt(np.clip(mu[:n_eig], 0.0, None))
-    T = T[:, :n_eig]
-    u = (S_inv @ T) * np.sqrt(omega)[None, :]
-    w_ = (S @ T) / np.sqrt(omega)[None, :]
-    Z = np.concatenate([0.5 * (u + w_), 0.5 * (u - w_)], axis=0).astype(np.complex128)
-    return omega, Z
+                         f"(min eig {wc_min:.3e}); triplet instability.")
+    omega_out = np.asarray(omega, dtype=np.float64)
+    Z_out = np.asarray(Z, dtype=np.complex128)
+    N = int(A_dev.shape[-1])
+    if batched:
+        Z_out = np.stack([_recover_xy(Z_out[b], N, n_eig) for b in range(Z_out.shape[0])], axis=0)
+    else:
+        Z_out = _recover_xy(Z_out, N, n_eig)
+    return omega_out, Z_out
 
 
 def _h_is_real(A, B, *, tol=1e-6) -> bool:

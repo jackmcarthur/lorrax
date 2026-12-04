@@ -569,13 +569,38 @@ def _projected_step(Mr, S, n_block, capacity, *, solve_indefinite, paired=True,
 
 def _real_cgs2(basis, W, Pb, m, *, real=True):
     """Two classical Gram-Schmidt passes of the block ``Pb`` against the first
-    ``m`` rows of ``W`` with REAL coefficients ``Re(W^H p)``: the plan's
-    ``gram``, its real part, ``reconstruct``, a subtraction.  ``W`` is
-    orthonormal in the real inner product only, and its images follow real
-    combinations only (module docstring).  ``real=False`` (the unpaired form)
-    delegates to ``basis.orthogonalize`` (in-place fused CGS2 on device)."""
+    ``m`` rows of ``W`` with REAL coefficients ``Re(W^H p)``.
+
+    ``W`` is orthonormal in the real inner product only, and its images follow
+    real combinations only (module docstring).  On native CUDA/ROCm plans
+    (``LocalSubspacePlan``, single-device or distributed), uses in-place
+    ``subtract_projection(..., next_gram=True)`` inside one ``shard_map`` so
+    no vector-sized ``reconstruct`` buffer or explicit ``Pb - x`` kernel is
+    materialised.  ``real=False`` (the unpaired form) delegates to
+    ``basis.orthogonalize`` (in-place fused CGS2 on device)."""
     if not real:
         return basis.constrain(basis.orthogonalize(W, Pb, m))
+    local = getattr(basis, "local", basis)
+    if hasattr(local, "subtract_projection"):
+        if hasattr(basis, "_map"):
+            from lxkit import ordered_psum
+
+            def _native_real_cgs2(w_loc, p_loc, active):
+                c = jnp.real(
+                    ordered_psum(local.gram(w_loc, p_loc, active), basis.axes)
+                ).astype(jnp.complex128)
+                p_loc, c = local.subtract_projection(
+                    w_loc, p_loc, c, active, next_gram=True)
+                c = jnp.real(ordered_psum(c, basis.axes)).astype(jnp.complex128)
+                return local.subtract_projection(w_loc, p_loc, c, active)
+
+            spec = basis.vector_sharding.spec
+            return basis.constrain(
+                basis._map(_native_real_cgs2, (spec, spec, P()), spec)(W, Pb, m))
+        c = jnp.real(local.gram(W, Pb, m)).astype(jnp.complex128)
+        Pb, c = local.subtract_projection(W, Pb, c, m, next_gram=True)
+        c = jnp.real(c).astype(jnp.complex128)
+        return basis.constrain(local.subtract_projection(W, Pb, c, m))
     for _ in range(2):
         c = jnp.real(basis.gram(W, Pb, m)).astype(jnp.complex128)
         x, _ = basis.reconstruct(W, W, c, m, Pb, compute_image=False)
@@ -1105,14 +1130,16 @@ def sp_davidson(
         return jnp.asarray(a) if mesh is None else replicate_to_mesh(np.asarray(a), mesh)
 
     def apply_rows(Pb, MPb, rank):
-        """``M`` on rows ``[0, rank)`` of ``Pb`` in power-of-two pieces."""
-        start = 0
-        for bit in reversed(range(int(rank).bit_length())):
-            width = 1 << bit
-            if rank - start >= width:
-                MPb = ops.apply(width)(data, Pb, MPb, np.int32(start))
-                start += width
-        return MPb
+        """``M`` on rows ``[0, rank)`` of ``Pb`` in a single unsplit block call.
+
+        Avoiding power-of-two splitting eliminates redundant full-operator
+        (``W_R`` / ``psi``) reads when ``rank`` has multiple set bits (e.g.
+        ``14 = 8 + 4 + 2`` previously read ``W_R`` 3x per iteration).
+        """
+        width = int(rank)
+        if width <= 0:
+            return MPb
+        return ops.apply(width)(data, Pb, MPb, np.int32(0))
 
     kind = float if paired else complex
     Mr, S = np.zeros((cap, cap), kind), np.zeros((cap, cap), kind)
