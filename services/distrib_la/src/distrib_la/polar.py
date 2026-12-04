@@ -148,8 +148,16 @@ def _leading_axes_kernel(mesh, leading, layout='face'):
     rank = 1 if leading is None else len(leading)
     tile = NamedSharding(mesh, _layout_spec(layout, rank + 2))
     if leading is None:
-        return jax.jit(lambda w: w.reshape((-1,) + w.shape[-2:]), out_shardings=tile)
-    return jax.jit(lambda w: w.reshape(tuple(leading) + w.shape[-2:]), out_shardings=tile)
+        @jax.jit(out_shardings=tile)
+        def _flatten_leading(w):
+            return w.reshape((-1,) + w.shape[-2:])
+        return _flatten_leading
+    target_leading = tuple(leading)
+
+    @jax.jit(out_shardings=tile)
+    def _unflatten_leading(w):
+        return w.reshape(target_leading + w.shape[-2:])
+    return _unflatten_leading
 
 
 def _nest(values, leading):

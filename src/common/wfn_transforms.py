@@ -914,10 +914,16 @@ def gflat_to_rmu(
     # bands leave the mesh.  No-op when nb_total already divides p_prod.
     if nb_total % p_prod != 0:
         band_sharding = NamedSharding(mesh, band_sphere_spec())
+
+        def _build_band_pad():
+            @partial(jax.jit, out_shardings=band_sharding)
+            def _pad_bands(a):
+                return pad_axis(a, p_prod, axis=1).array
+            return _pad_bands
+
         psi_G = _cached_jit(
             'gflat_to_rmu_pad', (nb_total, p_prod, band_sharding),
-            lambda: jax.jit(lambda a: pad_axis(a, p_prod, axis=1).array,
-                            out_shardings=band_sharding))(psi_G)
+            _build_band_pad)(psi_G)
     nb_pad_total = int(psi_G.shape[1])
     nb_local = nb_pad_total // p_prod
     N        = nk * nb_local
@@ -2409,7 +2415,6 @@ def _centroid_stream_kernels(
                 psi_G_one, g_index_one, centroid_idx_np,
                 mesh=mesh_xy, fft_grid=meta.fft_grid,
                 kvecs_frac=kvecs_one, norm="ortho", chunk_size=cs)
-            jax.block_until_ready(psi_rmu_band)
         del kvecs_one
 
         with timing.section("load_centroids.reshard_insert"):
@@ -2418,7 +2423,6 @@ def _centroid_stream_kernels(
                 jnp.int32(output_row), jnp.int32(b_rel),
                 valid_k=1,
                 valid_b=min(int(psi_G_one.shape[1]), nb_accum - b_rel))
-            jax.block_until_ready((acc_y, acc_x))
         del psi_rmu_band
         return acc_y, acc_x
     return _zero_faces, _zero_parent_faces, _insert_tile, _sample_and_insert_one
@@ -2588,18 +2592,24 @@ def _sample_centroid_parent_groups(
                     kvecs_parent[int(parent)])
                 del retained_parent
 
+            pending = None
             for child, g_index_one in child_indices:
                 with timing.section("load_centroids.parent_unfold"):
                     psi_G_tile = loader.unfold_parent_to_full_k(
                         parent_psi, parent=int(parent), full_k=child,
                         bispinor=bispinor,
                         bispinor_lift=bispinor_lift)
-                    jax.block_until_ready(psi_G_tile)
-
+                if pending is not None:
+                    jax.block_until_ready(pending)
                 psi_rmu_all, psi_rmuT_all = _sample_and_insert_one(
                     psi_rmu_all, psi_rmuT_all, psi_G_tile, g_index_one,
                     child, b_rel, kvecs_frac_full[child])
+                pending = (psi_rmu_all, psi_rmuT_all)
                 del psi_G_tile
+            if pending is not None:
+                jax.block_until_ready(pending)
+            if return_parents:
+                jax.block_until_ready((psi_parent_y, psi_parent_x))
             del parent_psi
         del child_indices
     return psi_rmu_all, psi_rmuT_all, psi_parent_y, psi_parent_x
@@ -2612,6 +2622,7 @@ def _sample_centroid_domain_tiles(
     """Produce centroid faces by streaming the existing band and k tiles."""
     from common import timing
     from wfn_loader import IBZRows
+    pending = None
     for b_rel in range(0, nb_total, band_tile):
         b_hi_rel = min(b_rel + band_tile, nb_total)
         band_window = (b_start + b_rel, b_start + b_hi_rel)
@@ -2635,7 +2646,6 @@ def _sample_centroid_domain_tiles(
                     continue
                 psi_G_tile = pad_axis(
                     psi_G_tile, k_tile, axis=0).array
-                jax.block_until_ready(psi_G_tile)
 
             g_index_tile = pad_axis(
                 g_index_full[k0:k1], k_tile, axis=0).array
@@ -2648,16 +2658,19 @@ def _sample_centroid_domain_tiles(
                     mesh=mesh_xy, fft_grid=meta.fft_grid,
                     kvecs_frac=kvecs_tile, norm="ortho",
                     chunk_size=cs)
-                jax.block_until_ready(psi_rmu_band)
             del psi_G_tile, g_index_tile, kvecs_tile
 
+            if pending is not None:
+                jax.block_until_ready(pending)
             with timing.section("load_centroids.reshard_insert"):
                 psi_rmu_all, psi_rmuT_all = _insert_tile(
                     psi_rmu_all, psi_rmuT_all, psi_rmu_band,
                     jnp.int32(k0), jnp.int32(b_rel),
                     valid_k=k1-k0, valid_b=b_hi_rel-b_rel)
-                jax.block_until_ready((psi_rmu_all, psi_rmuT_all))
+                pending = (psi_rmu_all, psi_rmuT_all)
             del psi_rmu_band
+    if pending is not None:
+        jax.block_until_ready(pending)
     return psi_rmu_all, psi_rmuT_all
 
 
@@ -2772,6 +2785,28 @@ def _load_bulk_centroid_faces(
     del psi_rmu_band
     gc.collect()
     return _finish_centroid_faces(_finish_faces, (psi_rmu_all, psi_rmuT_all), nk_tot)
+
+
+def _apply_local_potential_box(box, V_r, *, scale: float, fft_scale: float):
+    """Apply scalar ``V_r`` in real space inside an active ``shard_map`` sweep."""
+    psi_r = local_ifftn3(box, axes=(-3, -2, -1), norm="ortho") * scale
+    return local_fftn3(psi_r * V_r, axes=(-3, -2, -1), norm="ortho") * fft_scale
+
+
+def _apply_four_current_potential_box(box, V0, V1, *, scale: float,
+                                      fft_scale: float, charge_mask,
+                                      alpha_vertices):
+    """Apply scalar + Dirac-vector ``(V0, V1)`` inside an active ``shard_map`` sweep."""
+    from common.gamma_matrices import gamma_apply
+
+    psi_r = local_ifftn3(box, axes=(-3, -2, -1), norm="ortho") * scale
+    phi_scalar = psi_r * charge_mask * V0
+    phi_vector = jnp.zeros_like(psi_r)
+    for i, (perm, phase) in enumerate(alpha_vertices):
+        phi_vector = phi_vector + V1[i] * gamma_apply(psi_r, perm, phase, axis=2)
+    return local_fftn3(
+        jnp.stack((phi_scalar, phi_vector), axis=0),
+        axes=(-3, -2, -1), norm="ortho") * fft_scale
 
 
 def load_centroids_band_chunked(

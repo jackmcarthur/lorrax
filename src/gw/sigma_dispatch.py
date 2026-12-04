@@ -532,7 +532,7 @@ def _rotate_v_h_to_qp(v_h_dft, U, *, mesh: Mesh):
 def _compute_live_hartree(config, meta, band_slices, mesh_xy, *, wfn, sym):
     """Build the sole Hartree representation: exact, live, and G-space."""
     from dataclasses import replace
-    from .kin_ion_io import compute_hartree_matrix
+    from .hartree import direct_field_matrices
     from file_io.qe_save_reader import dft_sys_dim
 
     # The carrier (two-component charge, raw-lift current) is the direct
@@ -544,7 +544,7 @@ def _compute_live_hartree(config, meta, band_slices, mesh_xy, *, wfn, sym):
         "  V_H: exact FFT-grid matrix built live in G-space "
         "(ρ: one psum; Poisson: replicated; matrix elements: two-axis "
         "band sharded; star broadcast stays on device).")
-    exact = compute_hartree_matrix(
+    exact = direct_field_matrices(
         wfn, sym, hartree_meta,
         truncation_2d=(dft_sys_dim(wfn, fallback=config.sys_dim) == 2),
         transverse_truncation_2d=(int(config.sys_dim) == 2),

@@ -18,7 +18,7 @@ from typing import Optional
 from common.log import block, get_logger, record
 from gw import comm_model
 from runtime.padding import padded_axis
-from runtime.tiles import tile_units
+from runtime.tiles import TILE_BYTES, tile_units
 
 log = get_logger(__name__)
 
@@ -144,6 +144,7 @@ class MuBatchPlan:
     min_c: int = 1                  # widest centroid orbit: the smallest owner bin
     c_out: int = 0                  # owner plane stage of the planned batch:
     n_blk: int = 1                  # c_out rows at a time, n_blk plane blocks
+    plane_tile_bytes: float = 0.0   # fixed-tile working-set ceiling for row chunking
 
     def format(self) -> str:
         gt = max(self.green_tile_bytes, 1.0)
@@ -312,8 +313,12 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
     def in_flight(n_pc, b):
         """A stage-0 chunk of ``n_pc`` raw parents in flight: at its GEMM, X_B,
         its psum and the two weighted copies, the phases, the ψ slice and its
-        conj beside the GEMM output; at its all-to-all, its D~ rows in and out."""
-        x_c = 3 * _c128(n_pc, nb, ns, b) + _c128(n_pc, Gp, b) + 2 * _c128(n_pc, nb, ns, Gp)
+        conj beside the GEMM output; at its all-to-all, its D~ rows in and out.
+        ``X_B`` is band-chunked when its per-parent footprint would exceed
+        ``TILE_BYTES // 8`` (``isdf.zeta_mubatch.make_route_g_kernel``)."""
+        xb_per_band = max(1.0, _c128(n_pc, 1, ns, b))
+        nb_c = min(nb, max(1, int((TILE_BYTES // 8) // xb_per_band)))
+        x_c = 3 * _c128(n_pc, nb_c, ns, b) + _c128(n_pc, Gp, b) + 2 * _c128(n_pc, nb_c, ns, Gp)
         d_c = 2 * _c128(n_pc, ns, b, ns, Gp)
         return max(x_c + d_c, 2 * d_c)
 
@@ -362,11 +367,16 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
         b = max(b_min, math.ceil(math.ceil(mu / math.ceil(mu / b)) / P_) * P_)   # balance
     # The plane-group width: the most planes whose share of the owner plane
     # stage for one row (plane group, k-convolution and Z rows) fits one tile,
-    # balanced over the plane axis; the rows per chunk then fill the budget.
+    # balanced over the plane axis; row chunking then caps the joint (c_out, n_pg)
+    # plane-stage working set at 2*TILE_BYTES above the resident floor (budget-
+    # independent whenever the budget exceeds that cap, so local and dist share
+    # one compiled executable and HBM stays bounded).
     plane = stages(b, 1, 1, 1)[2]
     n_pg = _balanced(n_a, tile_units(plane["plane group"] + plane["k-conv + Z"], n_a))
+    plane_tile_bytes = base_total + psi_bytes + 2.0 * float(TILE_BYTES)
     c_out, n_blk, fits = _plane_stage(working_set, target, c_plan=b // P_, c_src=b // P_,
-                                      n_pg=n_pg, n_planes=n_a, n_ranks=P_)
+                                      n_pg=n_pg, n_planes=n_a, n_ranks=P_,
+                                      plane_tile_bytes=plane_tile_bytes)
     base["conj ψ(G) slice (resident)"] = psi_bytes
     # The all-to-all floor: every pair projector crosses the network once.
     t_a2a_floor = mu * 2 * _c128(n_p, ns, 1, ns, Gp) / comm_model.BETA_BPS
@@ -407,6 +417,7 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
         min_efficient_bytes=comm_model.min_efficient_payload(P_ - 1),
         n_vertex=n_v, route='G', source='resident', band_chunk=int(nb), k_chunk=int(nk),
         working_set=working_set, p_chunk=p_chunk, min_c=int(c_orb), c_out=int(c_out), n_blk=int(n_blk),
+        plane_tile_bytes=float(plane_tile_bytes),
         b=int(b), n_batch=int(n_batch), r_sub=int(n_pg), row_chunk=0, n_planes=int(n_a),
         g_tile=int(g_tile), placement=placement,
         hwm_bytes=float(hwm), budget_bytes=float(budget),
@@ -420,16 +431,17 @@ def _balanced(n: int, fit: int) -> int:
 
 
 def _plane_stage(working_set, target, *, c_plan: int, c_src: int, n_pg: int,
-                 n_planes: int, n_ranks: int) -> tuple[int, int, bool]:
+                 n_planes: int, n_ranks: int,
+                 plane_tile_bytes: float = 0.0) -> tuple[int, int, bool]:
     """The owner's plane stage ``(c_out, n_blk, fits)`` for bins of ``c_src`` rows.
 
     ``c_out`` is the widest balanced chunk of the ``c_src`` rows, at most
-    ``c_plan``, whose working set fits the cap with the whole plane axis in
-    one block; when even one row does not fit, the plane axis is cut into the
-    fewest blocks that do (each block redoes the unfold).  The cap is
-    ``target``, or the smallest split's working set when that is larger: the
-    source stage (the owner's D̃ and one parent chunk) does not depend on
-    the split, so a split under the bytes it already holds costs nothing.
+    ``c_plan``, whose working set fits ``row_cap`` with the whole plane axis in
+    one block.  ``row_cap`` caps free row-streaming at ``plane_tile_bytes``
+    (or the source stage ``at(0, 1)`` when larger, never above ``cap``), so the
+    joint ``(c_out, n_pg)`` working set stays fixed-tile bounded and budget-
+    independent.  Plane-axis splitting (``n_blk > 1``, which redoes the unfold)
+    activates only when even one row exceeds the device budget ``cap``.
     ``fits`` says whether the returned split is within ``target``.
     """
     P_, c_src = int(n_ranks), int(c_src)
@@ -437,9 +449,14 @@ def _plane_stage(working_set, target, *, c_plan: int, c_src: int, n_pg: int,
     n_grp = -(-int(n_planes) // int(n_pg))
     at = lambda c_out, n_blk: working_set(P_ * c_src, n_pg, c_out, n_blk)
     cap = max(float(target), at(1, n_grp))
+    row_cap = (min(cap, max(at(0, 1), float(plane_tile_bytes)))
+               if plane_tile_bytes > 0.0 else cap)
     for n_ch in range(-(-c_src // c_plan), c_src + 1):
-        if at(-(-c_src // n_ch), 1) <= cap:
-            return -(-c_src // n_ch), 1, at(-(-c_src // n_ch), 1) <= target
+        co = -(-c_src // n_ch)
+        if at(co, 1) <= row_cap:
+            return co, 1, at(co, 1) <= target
+    if at(1, 1) <= cap:
+        return 1, 1, at(1, 1) <= target
     n_blk = next((n for n in range(2, n_grp) if at(1, n) <= cap), n_grp)
     return 1, n_blk, at(1, n_blk) <= target
 
@@ -452,8 +469,8 @@ def route_g_plane_chunk(plan: MuBatchPlan, c_src: int, n_ranks: int) -> tuple[in
     the planned ``c = b/P``, which the planner floors at the widest orbit.
     The owner streams its rows through the planes in balanced chunks of
     ``c_out ≤ c`` (:func:`_plane_stage`), so the D cylinder, plane group and
-    k-convolution stay within its cap (the target, or the bytes the source
-    stage already holds); the source rows (X_B, pair projectors, Z rows) are
+    k-convolution stay within its cap (the fixed plane-tile ceiling, or the
+    source stage / target); the source rows (X_B, pair projectors, Z rows) are
     priced at ``P·c_src``.  A split that does not fit
     was already announced by the planner at its own (wider) batch; a packed
     bin wider than the plan's, which the plan did not price, prints one
@@ -463,7 +480,8 @@ def route_g_plane_chunk(plan: MuBatchPlan, c_src: int, n_ranks: int) -> tuple[in
     c_plan = max(1, int(plan.b) // P_)
     c_out, n_blk, fits = _plane_stage(
         plan.working_set, plan.target_bytes, c_plan=c_plan, c_src=c_src,
-        n_pg=int(plan.r_sub), n_planes=int(plan.n_planes), n_ranks=P_)
+        n_pg=int(plan.r_sub), n_planes=int(plan.n_planes), n_ranks=P_,
+        plane_tile_bytes=float(getattr(plan, "plane_tile_bytes", 0.0)))
     if not fits and int(c_src) > c_plan:
         from lxkit import memory
         memory.admit(f"zeta mu-batch orbit bins ({int(c_src)} centroids per owner)",

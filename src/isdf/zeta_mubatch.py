@@ -221,6 +221,7 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
                         q_sel, q_axis, q_neg, qvec_frac, n_col: int, n_s: int,
                         plane_from_col, n_pg: int, axis: int, n_src: int, vertices=(0,),
                         c_out: int | None = None, n_blk: int = 1, n_pc: int | None = None,
+                        nb_chunk: int | None = None,
                         vertex_terms=None,
                         stop_at: str | None = None):
     """Compile-once executable for one μ batch on route G.
@@ -343,11 +344,14 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
     # (the gather-on-load kernel; its XLA route is the run concatenate).
     plane_fft = LocalFourierPlan((n_b, n_c), (-2, -1), sign=-1, norm='backward',
                                  in_gather=(pfc, n_col), mesh=mesh)
+    from runtime.tiles import TILE_BYTES
+    xb_per_band = max(1, 16 * int(n_pc) * int(ns) * int(b))
+    nb_cap = max(1, (TILE_BYTES // 8) // xb_per_band) if nb_chunk is None else max(1, int(nb_chunk))
     key = ('route_g', _mesh_id(mesh), tuple(kgrid), tuple(fft_grid), ns, b,
            hash(q_sel.tobytes()), q_axis,
            None if q_neg is None else hash(q_neg.tobytes()), hash(qv.tobytes()),
            int(n_col), int(n_s), hash(pfc.tobytes()), int(n_pg), int(axis), int(n_src),
-           vertices, vertex_terms, c_out, n_blk, n_pc, stop_at)
+           vertices, vertex_terms, c_out, n_blk, n_pc, nb_cap, stop_at)
     hit = _kernel_cache.get(key)
     if hit is not None:
         return hit
@@ -374,11 +378,38 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
             # 1. X_B = ψ_{nks}(r_μ) = Σ_G c e^{2πi(k+G)·x_μ}/√N, one psum
             kg = sl(kvecs)[:, None, :] + sl(g3).astype(jnp.float64)     # (k, Gp, 3)
             ph = jnp.exp(2j * jnp.pi * jnp.einsum('kgd,md->kgm', kg, xmu))
-            X = jnp.einsum('knsg,kgm->knsm', jnp.conj(psi), ph) / np.sqrt(N)
-            # Rank-order sum (lxkit.ordered_psum): RCCL's order follows the GCD placement.
-            X = ordered_psum(X, _XY) * live[None, None, None, :]
-            # 2. pair GEMM in G space on this rank's slice
-            D_l, D_r = pair_projectors_lr(X, psi, w_l, w_r)            # (k, s, b, s, Gp)
+            nb_tot = int(psi.shape[1])
+            if nb_tot <= nb_cap:
+                X = jnp.einsum('knsg,kgm->knsm', jnp.conj(psi), ph) / np.sqrt(N)
+                # Rank-order sum (lxkit.ordered_psum): RCCL's order follows the GCD placement.
+                X = ordered_psum(X, _XY) * live[None, None, None, :]
+                # 2. pair GEMM in G space on this rank's slice
+                D_l, D_r = pair_projectors_lr(X, psi, w_l, w_r)            # (k, s, b, s, Gp)
+            else:
+                # Band-chunk X_B so its replicated (n_pc, nb_c, ns, b) footprint stays
+                # O(1) in nb (bounded by TILE_BYTES // 8) at 10,000+ bands.
+                nb_c = nb_cap
+                n_bch = -(-nb_tot // nb_c)
+                b_starts = np.arange(n_bch, dtype=np.int32) * nb_c
+                b0s = np.minimum(b_starts, nb_tot - nb_c).astype(np.int32)
+                b_offs = (b_starts - b0s).astype(np.int32)
+                b_idx = jnp.arange(nb_c, dtype=jnp.int32)
+
+                def band_step(acc, step):
+                    b0, off = step
+                    psi_c = jax.lax.dynamic_slice_in_dim(psi, b0, nb_c, axis=1)
+                    mask = (b_idx >= off).astype(w_l.dtype)
+                    wl_c = jax.lax.dynamic_slice_in_dim(w_l, b0, nb_c, axis=0) * mask
+                    wr_c = jax.lax.dynamic_slice_in_dim(w_r, b0, nb_c, axis=0) * mask
+                    X_c = jnp.einsum('knsg,kgm->knsm', jnp.conj(psi_c), ph) / np.sqrt(N)
+                    X_c = ordered_psum(X_c, _XY) * live[None, None, None, :]
+                    dl_c, dr_c = pair_projectors_lr(X_c, psi_c, wl_c, wr_c)
+                    return (acc[0] + dl_c, acc[1] + dr_c), None
+
+                d_zero = jnp.zeros((n_pc, ns, b, ns, int(psi.shape[-1])), jnp.complex128)
+                (D_l, D_r), _ = jax.lax.scan(
+                    band_step, (d_zero, d_zero), (jnp.asarray(b0s), jnp.asarray(b_offs)),
+                    unroll=1)
             # 3. one all-to-all: G split -> μ owners, [L | R] owner-major
             d = jnp.stack([D_l, D_r], axis=2).reshape(n_pc, ns, 2, P_, c, ns, -1)
             d = jnp.moveaxis(d, 3, 2).reshape(n_pc, ns, P_ * 2 * c, ns, -1)

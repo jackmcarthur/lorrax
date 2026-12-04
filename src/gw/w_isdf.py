@@ -896,10 +896,13 @@ def _get_chi_minimax_kernel_fused(mesh_xy, kgrid, nk, n_out, complex_contour,
     in_shardings = (nodes_shard, NamedSharding(mesh_xy, psi_mun_spec),
                     NamedSharding(mesh_xy, right_spec), rep2, rep2, rep2, rep0, rep0,
                     tuple(a.sharding for a in arrays))
-    program = (jax.jit(integrate, in_shardings=in_shardings,
-                       out_shardings=tuple(chi_R_shard for _ in range(n_out))) if n_out >= 2
-               else jax.jit(lambda *args: integrate(*args)[0], in_shardings=in_shardings,
-                            out_shardings=chi_R_shard))
+    if n_out >= 2:
+        program = jax.jit(integrate, in_shardings=in_shardings,
+                          out_shardings=tuple(chi_R_shard for _ in range(n_out)))
+    else:
+        @partial(jax.jit, in_shardings=in_shardings, out_shardings=chi_R_shard)
+        def program(*args):
+            return integrate(*args)[0]
     kernel = _BoundTail(program, (arrays,))
     kernel.native_scratch = chi0_kconv_scratch(kgrid=kgrid, n_parent=nk_in,
         n_rmu=px * R, n_right=n_rmu, ns=ns, mesh=mesh_xy)
@@ -2025,8 +2028,9 @@ def _get_w_solve_fn_distributed(mesh_xy: Mesh, nq: int, n_rmu: int,
 
     # χ is donated here (module contract: the caller releases χ₀ after
     # solve_w — see screening.py's ``del chi0_q_solve``).
-    _scale = jax.jit(lambda c, pref: pref * c,
-                     donate_argnums=(0,), out_shardings=nat)
+    @partial(jax.jit, donate_argnums=(0,), out_shardings=nat)
+    def _scale(c, pref):
+        return pref * c
     _zeros_like = jax.jit(jnp.zeros_like, out_shardings=nat)
     # RHS must be a FRESH buffer, never an alias of the caller's V —
     # the FFI backsolve DONATES both operands (DONATES in

@@ -53,6 +53,7 @@ import os
 import re
 import struct
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, Sequence, Type
@@ -116,12 +117,45 @@ class BundleAttestation:
     closures: Mapping[str, "ClosureRecord"]
 
 
+_RACY_NS = 50_000_000  # 50 ms: wider than Linux coarse timer tick (~4-10 ms)
+_SHA256_CACHE: dict[tuple[str, int, int, int, int, int], str] = {}
+_BUNDLE_CACHE: dict[tuple[str, int], tuple[tuple[tuple[Path, tuple], ...], BundleAttestation]] = {}
+
+
+def _stat_sig(path: Path) -> tuple[str, int, int, int, int, int] | None:
+    """Non-racy stat identity for in-process file digest/manifest caches.
+
+    Returns ``None`` inside the racy window after a write/chmod so rapid
+    same-size in-place overwrites within a single kernel timer tick never
+    produce a false cache hit.
+    """
+    st = path.stat()
+    if time.time_ns() - max(st.st_mtime_ns, st.st_ctime_ns) < _RACY_NS:
+        return None
+    return (os.path.realpath(path), st.st_dev, st.st_ino,
+            st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
 def _sha256(path: Path) -> str:
-    h = hashlib.sha256()
+    try:
+        sig = _stat_sig(path)
+    except OSError:
+        sig = None
+    if sig is not None:
+        hit = _SHA256_CACHE.get(sig)
+        if hit is not None:
+            return hit
     with path.open("rb") as fh:
-        for block in iter(lambda: fh.read(1024 * 1024), b""):
-            h.update(block)
-    return h.hexdigest()
+        if hasattr(hashlib, "file_digest"):
+            digest = hashlib.file_digest(fh, "sha256").hexdigest()
+        else:
+            h = hashlib.sha256()
+            for block in iter(lambda: fh.read(4 * 1024 * 1024), b""):
+                h.update(block)
+            digest = h.hexdigest()
+    if sig is not None:
+        _SHA256_CACHE[sig] = digest
+    return digest
 
 
 def _canonical_manifest_id(doc: Mapping[str, object]) -> str:
@@ -265,6 +299,16 @@ def _discover_manifest(path: Path) -> Path | None:
 
 def _read_bundle(manifest: Path, *, expected_abi: int,
                  unusable_cls: Type[OSError]) -> BundleAttestation:
+    cache_key = (os.path.realpath(manifest), int(expected_abi))
+    cached = _BUNDLE_CACHE.get(cache_key)
+    if cached is not None:
+        watched_sigs, att = cached
+        try:
+            if all(not p.is_symlink() and _stat_sig(p) == sig for p, sig in watched_sigs):
+                return att
+        except OSError:
+            pass
+        _BUNDLE_CACHE.pop(cache_key, None)
     try:
         doc = json.loads(manifest.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -362,11 +406,19 @@ def _read_bundle(manifest: Path, *, expected_abi: int,
                 f"for leg bytes {rec.leg_sha256[:16]}, the sealed leg is "
                 f"{hashes[platform][:16]}; reseal")
         closures[platform] = rec
-    return BundleAttestation(
+    att = BundleAttestation(
         manifest_path=manifest, bundle_root=root, bundle_id=bundle_id,
         source_revision=revision, abi=abi, libraries=paths,
         library_hashes=hashes, private_libraries=tuple(private),
         closures=closures)
+    try:
+        watched = (manifest, *paths.values(), *private)
+        sigs = tuple((p, _stat_sig(p)) for p in watched)
+        if all(sig is not None for _, sig in sigs):
+            _BUNDLE_CACHE[cache_key] = (sigs, att)
+    except OSError:
+        pass
+    return att
 
 
 def checkout_build_dir(anchor: str | Path, build_subdir: str) -> Path | None:
@@ -1120,6 +1172,11 @@ class _Enforced:
     record: ClosureRecord
     identity: str
     verified: Mapping[str, tuple[Path, str]] = None    # type: ignore[assignment]
+    lib: ctypes.CDLL | None = None
+    origin: Path | None = None
+    expected_abi: int | None = None
+    strict_unstamped: bool = False
+    watched_sigs: tuple[tuple[Path, tuple], ...] | None = None
 
 
 _ENFORCED: dict[Path, _Enforced] = {}          # resolved leg -> enforcement
@@ -1468,8 +1525,20 @@ def open_and_attest(
     mismatch_cls: Type[OSError] = NativeAbiMismatch,
 ) -> tuple[ctypes.CDLL, Path]:
     """Dlopen one preflighted file and attest its live origin and ABI."""
-    _prefer_process_hdf5(unusable_cls=unusable_cls)
     selected = path.resolve()
+    prior = _ENFORCED.get(selected)
+    if (prior is not None and prior.lib is not None and prior.origin is not None
+            and prior.record.platform == platform
+            and prior.expected_abi == expected_abi
+            and (not strict_unstamped or prior.strict_unstamped)
+            and prior.watched_sigs is not None):
+        try:
+            if all(_stat_sig(p) == sig for p, sig in prior.watched_sigs):
+                _PLATFORM_LEG[platform] = selected
+                return prior.lib, prior.origin
+        except OSError:
+            pass
+    _prefer_process_hdf5(unusable_cls=unusable_cls)
     manifest = _discover_manifest(selected)
     att = (_read_bundle(manifest, expected_abi=expected_abi,
                         unusable_cls=unusable_cls)
@@ -1517,6 +1586,22 @@ def open_and_attest(
         opened = {platform} | {p for p, leg in _PLATFORM_LEG.items()
                                if p in att.libraries and _same_path(leg, att.libraries[p])}
         _attest_private_mapping(att, unusable_cls, sorted(opened))
+    watched_paths = [selected, record.origin]
+    if att is not None:
+        watched_paths.extend(att.libraries.values())
+        watched_paths.extend(att.private_libraries)
+    watched_paths.extend(e.path for e in record.entries)
+    seen_w: set[Path] = set()
+    dedup_w = [p for p in watched_paths if not (p in seen_w or seen_w.add(p))]
+    try:
+        sigs = tuple((p, _stat_sig(p)) for p in dedup_w)
+        enforced.watched_sigs = sigs if all(sig is not None for _, sig in sigs) else None
+    except OSError:
+        enforced.watched_sigs = None
+    enforced.lib = lib
+    enforced.origin = origin
+    enforced.expected_abi = expected_abi
+    enforced.strict_unstamped = strict_unstamped or att is not None
     _ENFORCED[selected] = enforced
     _PLATFORM_LEG[platform] = selected
     _announce_loaded(selected, origin, att)

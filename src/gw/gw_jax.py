@@ -1317,22 +1317,36 @@ def _diagonalize_qp_hamiltonian(
         stages.result("QP bands of the accepted map")
         return (sc_result.qp_energies_ry, None, time.perf_counter())
     from common import sanity
-    sanity.refuse_nonfinite("kin_ion (from kin_ion.h5)", kin_ion,
+    from gw.sc_iteration import (
+        _is_small_replicated_band_stack,
+        _replicated_to_host,
+        qp_eigh,
+        qp_hamiltonian_sum,
+    )
+    _requested_eigh = str(getattr(getattr(config, "sc", None), "eigh", "auto"))
+    _small_host_qp = (
+        _requested_eigh != "distributed"
+        and _is_small_replicated_band_stack(kin_ion)
+        and _is_small_replicated_band_stack(sigma_total)
+    )
+    _kin_check = _replicated_to_host(kin_ion) if _small_host_qp else kin_ion
+    _sig_check = _replicated_to_host(sigma_total) if _small_host_qp else sigma_total
+    sanity.refuse_nonfinite("kin_ion (from kin_ion.h5)", _kin_check,
                             print_fn=print0,
                             detail="kin_ion.h5 is the mean-field side of H0; "
                                    "regenerate it from THIS run's input file.")
     sanity.refuse_nonfinite(
-        "Σ_total (Σ_xc + V_H)", sigma_total, print_fn=print0,
+        "Σ_total (Σ_xc + V_H)", _sig_check, print_fn=print0,
         detail="A finite, well-conditioned pole set producing a non-finite "
                "Σ is a defect in the contraction or in what was handed to "
                "it, not a convergence problem.")
     with timing.section("gw_jax.qp_eigh") as _sec_eigh:
-        # The SC loop's eigensolver entry point: k staged over the mesh, each device
-        # solving nk/P matrices, U replicated for the host writers below.
-        from gw.sc_iteration import qp_eigh, qp_hamiltonian_sum
+        # Small replicated QP stacks solve on host with zero XLA compiles and
+        # zero collectives; larger/sharded stacks go through distrib_la.
+        H_qp = (_kin_check + _sig_check if _small_host_qp
+                else qp_hamiltonian_sum(kin_ion, sigma_total, mesh_xy))
         E_full, U_full = qp_eigh(
-            qp_hamiltonian_sum(kin_ion, sigma_total, mesh_xy),
-            mesh_xy=mesh_xy, config=config, print_fn=print0)
+            H_qp, mesh_xy=mesh_xy, config=config, print_fn=print0)
         _sec_eigh.watch(E_full, U_full)
     _nk_qp = int(np.shape(E_full)[0])
     _nk_full = int(np.prod(np.asarray(wfn.kgrid).reshape(-1)[:3]))

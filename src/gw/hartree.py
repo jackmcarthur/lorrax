@@ -16,14 +16,19 @@ chain and moves here in ARCH wave 3.
 """
 from __future__ import annotations
 
+from functools import partial
+import math
 from typing import NamedTuple
+import warnings
 
 import numpy as np
 import jax
 import jax.numpy as jnp
 
 import common.timing as timing
+from common.fft_helpers import make_sharded_fftn_3d
 from common.log import get_logger
+from jax.sharding import PartitionSpec as P
 
 log = get_logger(__name__)
 
@@ -33,9 +38,204 @@ from file_io.kin_ion import broadcast_star_wedge
 __all__ = [
     "ExactHartreeMatrices",
     "direct_field_matrices",
+    "hartree_potential_from_rho",
     "star_wedge_kspec",
     "wedge_density_occupations",
 ]
+
+
+@partial(jax.jit, static_argnames=("mesh", "blat", "truncation_2d"))
+def _hartree_potential_and_sums(rho_r, bdot, bvec, *, mesh, blat, truncation_2d):
+    """``(V_H(r), Σρ, Σρ·V_H)`` in one compiled executable via ``psp.dft_operators``."""
+    from psp.dft_operators import poisson_potential_from_rhoG
+
+    fftn = make_sharded_fftn_3d(mesh, P(), P(), norm="ortho", axes=(-3, -2, -1))
+    rho_G = fftn(rho_r)
+    V_H_r = poisson_potential_from_rhoG(
+        rho_G, bdot, bvec=bvec, blat=blat, truncation_2d=truncation_2d)
+    return V_H_r, jnp.sum(rho_r), jnp.sum(rho_r * V_H_r)
+
+
+_RHO_SYM_PERM_CACHE: dict = {}
+_RHO_SYM_WARN = 1.0e-4
+
+
+@jax.jit
+def _symmetrise_with_movement(rho, perm):
+    from gw.qsgw_density import symmetrise_density
+
+    rho_sym = symmetrise_density(rho, perm)
+    return rho_sym, jnp.max(jnp.abs(rho)), jnp.max(jnp.abs(rho_sym - rho))
+
+
+def _symmetrize_density_if_needed(rho_r, wfn, *, print_fn=None):
+    ntran = int(getattr(wfn, "ntran", 0) or 0)
+    mats = getattr(wfn, "sym_matrices", None)
+    taus = getattr(wfn, "translations", None)
+    if ntran <= 1 or mats is None or taus is None:
+        return rho_r
+    grid = tuple(int(s) for s in np.shape(rho_r))
+    mats_arr = np.asarray(mats)[:ntran].astype(np.int64)
+    taus_arr = np.asarray(taus, dtype=np.float64)[:ntran]
+    key = (grid, mats_arr.tobytes(), taus_arr.tobytes())
+    if key not in _RHO_SYM_PERM_CACHE:
+        from symmetry_maps import fft_grid_pullback_perm
+        try:
+            _RHO_SYM_PERM_CACHE[key] = fft_grid_pullback_perm(
+                mats_arr, taus_arr, grid, validate=True)
+        except Exception as exc:
+            warnings.warn(
+                f"rho symmetrisation is UNAVAILABLE on the {grid} grid: {exc!r}.",
+                RuntimeWarning)
+            _RHO_SYM_PERM_CACHE[key] = None
+    perm = _RHO_SYM_PERM_CACHE[key]
+    if perm is None:
+        return rho_r
+    rho_sym, scale, moved = _symmetrise_with_movement(
+        jnp.asarray(rho_r, dtype=jnp.float64), jnp.asarray(perm, jnp.int32))
+    scale_f, moved_f = (float(v) for v in jax.device_get((scale, moved)))
+    rel_moved = moved_f / (scale_f or 1.0)
+    if print_fn is not None:
+        print_fn(f"    rho symmetrisation: {int(perm.shape[0])} space-group "
+                 f"operations, max|Δρ|/max|ρ| = {rel_moved:.3e}")
+    if rel_moved > _RHO_SYM_WARN:
+        warnings.warn(
+            f"the density moved by {rel_moved:.3e} (relative) under the "
+            f"space-group average.", RuntimeWarning)
+    return rho_sym
+
+
+def hartree_potential_from_rho(
+    rho_r: jnp.ndarray,
+    wfn,
+    *,
+    truncation_2d: bool,
+    expected_electrons: float | None = None,
+    charge_tol: float = 1.0e-3,
+    already_symmetrized: bool = False,
+    mesh=None,
+    print_fn=None,
+) -> jnp.ndarray:
+    """``ρ(r) → V_H(r)`` (Ry) directly via ``psp.dft_operators`` without importing UPF/XML.
+
+    Skips redundant density symmetrization when the caller's ``rho_from_wfns``
+    scan already projected ``rho_r`` onto the space group, and fetches the
+    charge and Hartree-energy reductions in one host transfer.
+    """
+    say = print_fn if print_fn is not None else log.info
+    mesh = resolve_mesh(mesh)
+    if not already_symmetrized:
+        rho_r = _symmetrize_density_if_needed(rho_r, wfn, print_fn=say)
+    volume = float(wfn.cell_volume)
+    ngrid = int(np.prod(rho_r.shape))
+    V_H_r, rho_sum, rho_v_sum = _hartree_potential_and_sums(
+        rho_r, jnp.asarray(wfn.bdot, dtype=jnp.float64),
+        jnp.asarray(wfn.bvec, dtype=jnp.float64),
+        mesh=mesh, blat=float(wfn.blat), truncation_2d=bool(truncation_2d))
+    rho_sum_f, rho_v_sum_f = (float(v) for v in jax.device_get((rho_sum, rho_v_sum)))
+    charge = rho_sum_f * volume / ngrid
+    if expected_electrons is not None:
+        rel = abs(charge - expected_electrons) / max(1.0, abs(expected_electrons))
+        say(
+            f"    rho normalisation: ∫ρ d³r = {charge:.6f} e "
+            f"(expected {expected_electrons:.6f}, rel err {rel:.2e})"
+        )
+        if rel > charge_tol:
+            raise ValueError(
+                f"Valence density normalisation is off: ∫ρ d³r = {charge:.6f} "
+                f"but {expected_electrons:.6f} electrons were expected "
+                f"(rel err {rel:.2e} > {charge_tol:.1e}).  V_H is a ~500 eV "
+                "term in H0 — refusing to fold in a mis-normalised density."
+            )
+    else:
+        say(f"    rho normalisation: ∫ρ d³r = {charge:.6f} e")
+    say(
+        f"    Hartree Coulomb: {'2D slab-truncated (Ismail-Beigi)' if truncation_2d else '3D periodic'}"
+    )
+    hartree_energy = 0.5 * rho_v_sum_f * volume / ngrid
+    say(f"    Hartree energy (½∫ρV_H) = {hartree_energy:.6f} Ry")
+    return V_H_r
+
+
+def _hartree_sweep_operator(geom, V_H_r, V_T_r, *, with_transverse: bool,
+                            charge_ns: int):
+    """Build the scalar or four-current sweep ``Operator`` without importing ``psp.get_DFT_mtxels``.
+
+    Uses the exact same normalisation scalars and cache-key tuple as
+    ``common.mtxel_sweep.{local_potential_operator,four_current_potential_operator}``.
+    """
+    from common.mtxel_sweep import Operator, _box_kernel
+    from common.wfn_transforms import (
+        _apply_four_current_potential_box,
+        _apply_local_potential_box,
+    )
+
+    ngrid = float(geom.ngrid)
+    volume = float(geom.cell_volume)
+    scale = math.sqrt(ngrid / volume)
+    deltaV = volume / ngrid
+    fft_norm = math.sqrt(ngrid)
+    post = math.sqrt(1.0 / volume)
+    grid = tuple(int(s) for s in geom.fft_grid)
+
+    if not with_transverse:
+        V_r_j = jnp.asarray(V_H_r, dtype=jnp.complex128)
+        if tuple(int(s) for s in V_r_j.shape) != grid:
+            raise ValueError(
+                f"scalar local potential must have shape {grid}; got "
+                f"{tuple(int(s) for s in V_r_j.shape)}")
+        fft_scale = deltaV * fft_norm
+
+        def op(psi_n, gvec, gmask, bidx, kvec, V_r_j):
+            box = _box_kernel(psi_n, bidx, fft_grid=geom.fft_grid)
+            phi_G = _apply_local_potential_box(
+                box, V_r_j, scale=scale, fft_scale=fft_scale)
+            out = phi_G[..., gvec[:, 0], gvec[:, 1], gvec[:, 2]]
+            return out * gmask[None, None, None, :].astype(out.dtype)
+
+        return Operator(
+            apply=op, post=post, consts=(V_r_j,),
+            key=('local_potential', geom.fft_grid, geom.ngkmax, geom.ns,
+                 scale, deltaV, fft_norm, tuple(int(d) for d in V_r_j.shape)))
+
+    from common.gamma_matrices import gamma_perm_phase
+
+    if int(geom.ns) != 4:
+        raise ValueError(
+            "four-current local potential requires four-component bispinors; "
+            f"geom.ns={int(geom.ns)}")
+    c_ns = int(charge_ns)
+    if not 0 < c_ns <= 4:
+        raise ValueError(
+            f"four-current charge_nspinor must be in [1,4]; got {charge_ns}")
+    V0 = jnp.asarray(V_H_r, dtype=jnp.complex128)
+    V1 = jnp.asarray(V_T_r, dtype=jnp.complex128)
+    if tuple(int(s) for s in V0.shape) != grid:
+        raise ValueError(
+            f"scalar four-current potential must have shape {grid}; got "
+            f"{tuple(int(s) for s in V0.shape)}")
+    if tuple(int(s) for s in V1.shape) != (3, *grid):
+        raise ValueError(
+            f"spatial four-current potential must have shape {(3, *grid)}; got "
+            f"{tuple(int(s) for s in V1.shape)}")
+    fft_scale = deltaV * fft_norm
+    alpha_vertices = tuple(gamma_perm_phase(i) for i in (1, 2, 3))
+    charge_mask = jnp.asarray(
+        np.arange(4) < c_ns, dtype=jnp.complex128).reshape(1, 1, 4, 1, 1, 1)
+
+    def op4(psi_n, gvec, gmask, bidx, kvec, V0, V1):
+        del kvec
+        box = _box_kernel(psi_n, bidx, fft_grid=geom.fft_grid)
+        phi_G = _apply_four_current_potential_box(
+            box, V0, V1, scale=scale, fft_scale=fft_scale,
+            charge_mask=charge_mask, alpha_vertices=alpha_vertices)
+        out = jnp.moveaxis(phi_G[..., gvec[:, 0], gvec[:, 1], gvec[:, 2]], 0, -1)
+        return out * gmask[None, None, None, :, None].astype(out.dtype)
+
+    return Operator(
+        apply=op4, post=post, ncomp=2, consts=(V0, V1),
+        key=("four_current_local_potential", grid, geom.ngkmax, geom.ns,
+             c_ns, scale, fft_scale))
 
 
 def wedge_density_occupations(wfn, sym, k_spec, nb_carrier: int,
@@ -242,8 +442,6 @@ def direct_field_matrices(wfn, sym, meta, *, truncation_2d: bool,
     already owns the real-space potential and its DFT-basis contraction.
     """
     from psp.dft_operators import padded_gvectors
-    from psp.get_DFT_mtxels import (build_hartree_potential,
-                                    spin_degeneracy_factor)
 
     mesh = resolve_mesh(mesh)
     _, world = process_rank_world()
@@ -296,7 +494,7 @@ def direct_field_matrices(wfn, sym, meta, *, truncation_2d: bool,
                      "WFN bands with canonical fractional occupations")
     log.info(f"\nBuilding valence density from {density_band_stop} "
              f"{density_label} (P={world}, {nk_irr} star-wedge k of {nk})...")
-    f_spin = spin_degeneracy_factor(wfn)
+    f_spin = float(wfn.occupation_state_capacity)
     occ, kweights = wedge_density_occupations(
         wfn, sym, k_spec, nb_load, density_band_stop)
     # The Dirac current is projected onto the crystal symmetry ONCE, inside
@@ -304,6 +502,7 @@ def direct_field_matrices(wfn, sym, meta, *, truncation_2d: bool,
     # the projected one) is the one reported below.
     projections = []
     sym_perm = sym.fft_grid_pullback(sym.active_symmetry_rows, grid)
+    rho_symmetrized = sym_perm is not None
     with timing.section("vh_rho"):
         rho_r = rho_from_wfns(
             psi_G, occ, kweights, mesh=mesh, box_index=box_index,
@@ -380,10 +579,13 @@ def direct_field_matrices(wfn, sym, meta, *, truncation_2d: bool,
     # rank-invariant.  Revisit only above N_r ≈ 1e8.
     expected_electrons = (f_spin * float(nocc) if exact_unit_occupations
                           else float(wfn.num_electrons))
-    V_H_r = build_hartree_potential(
+    V_H_r = hartree_potential_from_rho(
         rho_r, wfn,
         truncation_2d=bool(truncation_2d),
         expected_electrons=expected_electrons,
+        already_symmetrized=rho_symmetrized,
+        mesh=mesh,
+        print_fn=print_fn,
     )
     if not (isinstance(V_H_r, jax.Array) and V_H_r.dtype == jnp.float64):
         V_H_r = jnp.asarray(V_H_r, dtype=jnp.float64)
@@ -428,8 +630,6 @@ def direct_field_matrices(wfn, sym, meta, *, truncation_2d: bool,
     # single definition of that layout, shared with the loader, so no
     # reshard is inserted between the read and the scan.
     from common.mtxel_sweep import (SweepGeometry, blocks_to_host,
-                                    four_current_potential_operator,
-                                    local_potential_operator,
                                     sweep_matrix_elements)
     from common.wfn_layout import band_sphere_spec
     # The four-current operator takes its charge block by charge_nspinor
@@ -451,10 +651,9 @@ def direct_field_matrices(wfn, sym, meta, *, truncation_2d: bool,
              f"{geom_matrix.nb} bands sharded over P={world}; "
              f"charge nspinor={charge_ns}...")
     matrix_psi = psi_G if with_transverse else psi_charge
-    matrix_operator = (
-        four_current_potential_operator(
-            geom_matrix, V_H_r, V_T_r, charge_nspinor=charge_ns)
-        if with_transverse else local_potential_operator(geom_matrix, V_H_r))
+    matrix_operator = _hartree_sweep_operator(
+        geom_matrix, V_H_r, V_T_r, with_transverse=with_transverse,
+        charge_ns=charge_ns)
     _book_sweep_price(
         geom_matrix, matrix_operator, nk_full=nk, nb=nb,
         n_blocks=2 if with_transverse else 1, density_bytes=density_bytes,
