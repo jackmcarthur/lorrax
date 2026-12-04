@@ -706,7 +706,7 @@ def _select_and_report(args, run, stages):
     args.sigma_deck, wfn_path = _resolve_deck(args)
     report.settings(kmeans_settings_rows(args, source=report.flag_source))
     sel = select_points(args, wfn_path, stages=stages)
-    (wfn, _indices, centroids_snapped, n_unique, n_pool, pruned,
+    (wfn, indices, centroids_snapped, n_unique, n_pool, pruned,
      prune_rank, unpicked, weight, weight_label, weight_band_ranges, M_cand,
      orbit_aware, n_sym, fft_grid, N_c) = (
         sel.wfn, sel.indices, sel.snapped, sel.n_unique, sel.pool, sel.pruned,
@@ -763,20 +763,20 @@ def _select_and_report(args, run, stages):
         prune_label=prune_label, orbit_aware=orbit_aware, n_sym=n_sym,
         density_mode=args.density_mode, pool=n_pool, unpicked=unpicked,
         budget=budget)
-    # ONE writer.  Every rank used to reach this savetxt on the same shared
+    # ONE writer.  Every rank used to reach this write on the same shared
     # path.  It survived P=16 only because all ranks write identical bytes —
     # which is precisely the latent form of the bug that DID bite at P=64 in
     # ``bse_io.write_eigenvectors_stream`` (64 concurrent h5py creators,
-    # rc=1 plus a structurally valid file; wk_REL S4.8).  ``centroids_snapped``
+    # rc=1 plus a structurally valid file; wk_REL S4.8).  ``indices``
     # is a pure function of the WFN + seed + candidate list and is identical on
     # every rank, so rank 0's file is the file any rank would have written.
-    # No collective below this point, so gating cannot deadlock.
+    # No collective below this point, so gating cannot deadlock.  The rows
+    # are cells of the FFT box, so the file is the box spelling (no lattice
+    # line, ``%.6f`` coordinates).
     if process_rank() == 0:
-        np.savetxt(
-            out_file, centroids_snapped,
-            header=header,
-            fmt="%.6f", delimiter=" ", comments="# ",
-        )
+        from file_io.centroids import write_centroid_file
+        write_centroid_file(out_file, indices, fft_grid, fft_grid,
+                            header=header)
         log.info(f"Saved centroids to {out_file}")
         # The table's own header is the selection's full record.
         log.debug("centroid table header", extra=record(
