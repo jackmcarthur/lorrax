@@ -1435,7 +1435,9 @@ def _isdf_fft_grid(src_restart):
     try:
         from file_io.restart_bundle import (read_isdf_header)
         return _fft_grid_of(read_isdf_header(zeta))
-    except (OSError, KeyError, ValueError):
+    except (OSError, KeyError, ValueError) as exc:
+        if str(exc).startswith("GATE "):
+            raise                        # e.g. isdf_centroid_lattice: off-box rows
         return None
 
 
@@ -1585,6 +1587,8 @@ def resolve_parent_centroids(cfg, src_restart, mu_large, geom, out_dir, *,
             from file_io.restart_bundle import (read_isdf_header)
             hdr = read_isdf_header(src_zeta)
         except (OSError, KeyError, ValueError) as exc:      # noqa: BLE001
+            if str(exc).startswith("GATE "):
+                raise                    # e.g. isdf_centroid_lattice: off-box rows
             hdr = None
             log.info(f"  [downfold] parent zeta_q.h5 has no readable "
                      f"isdf_header ({type(exc).__name__}: {exc}); falling "
@@ -1635,7 +1639,9 @@ def resolve_parent_centroids(cfg, src_restart, mu_large, geom, out_dir, *,
             os.path.join(d, f"centroids_frac_{mu_large}*.txt")))
     seen = set()
     cands = [c for c in cands if not (c in seen or seen.add(c))]
+    from file_io.centroids import refuse_lattice_file
     for c in cands:
+        refuse_lattice_file(c, "downfold parent-table search")
         try:
             rows = np.loadtxt(c, ndmin=2)
         except (OSError, ValueError):
@@ -1702,6 +1708,8 @@ def _write_centroid_subset(cfg, keep_idx, out_file, parent_table, fft_grid, *,
     # the others on the barrier below.  np.loadtxt of a centroid table is
     # host-local and cheap; only the write is rank-gated.
     src = parent_table
+    from file_io.centroids import refuse_lattice_file
+    refuse_lattice_file(src, "downfold centroid subset")
     rows = np.loadtxt(src)
     if rows.ndim == 1:
         rows = rows.reshape(1, -1)

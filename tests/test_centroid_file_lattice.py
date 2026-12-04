@@ -11,8 +11,8 @@ import pytest
 
 from file_io.centroids import (
     load_centroid_basis, load_centroids, read_centroid_header,
-    read_centroid_table, refuse_lattice_rows, rows_to_frac,
-    write_centroid_file)
+    read_centroid_table, refuse_lattice_file, refuse_lattice_rows,
+    rows_to_frac, write_centroid_file)
 
 BOX = (12, 10, 18)
 FINE = (483840, 483840, 483840)
@@ -60,8 +60,10 @@ def test_lattice_file_is_exact_and_refused_as_box_cells(tmp_path):
     # not round the points onto box cells.
     with pytest.raises(ValueError):
         np.loadtxt(path, ndmin=2)
-    with pytest.raises(ValueError, match="GATE centroid_lattice_unported"):
-        load_centroids(path, BOX)
+    for refuse in (lambda: load_centroids(path, BOX),
+                   lambda: refuse_lattice_file(path, "a reader of box points")):
+        with pytest.raises(ValueError, match="GATE centroid_lattice_unported"):
+            refuse()
     refuse_lattice_rows(BOX, BOX, "a box consumer")
 
     # The same points written on two lattices are the same positions; a

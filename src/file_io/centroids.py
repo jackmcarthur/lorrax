@@ -114,6 +114,18 @@ def refuse_lattice_rows(lattice, fft_grid, who: str) -> None:
             "'centroid lattice' header line.")
 
 
+def refuse_lattice_file(centroids_file: str, who: str) -> None:
+    """Refuse a centroid file with a lattice line in a reader of box points."""
+    lattice = read_centroid_header(centroids_file)[1]
+    if lattice is not None:
+        raise ValueError(
+            f"GATE centroid_lattice_unported: got: {who} reading "
+            f"{centroids_file}, whose rows lie on the lattice {lattice}; want: "
+            "a file of FFT-box points; why: this reader takes the rows for "
+            "fractional coordinates of box cells; fix: give it a centroid "
+            "file without a 'centroid lattice' header line.")
+
+
 def _read_centroid_coordinates(centroids_file: str) -> np.ndarray:
     """Read and validate one fractional-coordinate table."""
     with open(centroids_file, "r", encoding="utf-8") as stream:
