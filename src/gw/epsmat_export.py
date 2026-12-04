@@ -202,10 +202,17 @@ def zeta_face(zeta_q, slots, *, mesh, n_pad):
 def _scale_columns(mesh):
     """jit: face ``(1, m, n)`` times replicated ``(n,)``, conjugated or not."""
     rep = NamedSharding(mesh, P())
-    return (jax.jit(lambda a, v: a * v[None, None, :], in_shardings=(_face(mesh), rep),
-                    out_shardings=_face(mesh)),
-            jax.jit(lambda a, v: jnp.conj(a) * v[None, None, :], in_shardings=(_face(mesh), rep),
-                    out_shardings=_face(mesh)))
+    face = _face(mesh)
+
+    @functools.partial(jax.jit, in_shardings=(face, rep), out_shardings=face)
+    def _scale(a, v):
+        return a * v[None, None, :]
+
+    @functools.partial(jax.jit, in_shardings=(face, rep), out_shardings=face)
+    def _conj_scale(a, v):
+        return jnp.conj(a) * v[None, None, :]
+
+    return _scale, _conj_scale
 
 
 def coulomb_gram(Zf, v, *, mesh):
@@ -336,17 +343,24 @@ def epsinv_block(Zf, chi, v_eps, *, mesh, n_valid, q0_head_value=None, q0_wings=
 def _face_matvec(mesh):
     """jit: face ``(1, m, m)`` A, replicated x, y ``(m,)`` -> ``(A x, yᵀ A)`` replicated."""
     rep = NamedSharding(mesh, P())
-    return jax.jit(lambda A, x, y: (jnp.einsum("ij,j->i", A[0], x),
-                                    jnp.einsum("i,ij->j", y, A[0])),
-                   in_shardings=(_face(mesh), rep, rep), out_shardings=(rep, rep))
+
+    @functools.partial(jax.jit, in_shardings=(_face(mesh), rep, rep), out_shardings=(rep, rep))
+    def _matvec(A, x, y):
+        return jnp.einsum("ij,j->i", A[0], x), jnp.einsum("i,ij->j", y, A[0])
+
+    return _matvec
 
 
 @functools.lru_cache(maxsize=None)
 def _add_outer(mesh):
     """jit: face ``χ + c u ũᵀ`` (an elementwise program; u, ũ replicated vectors)."""
     rep = NamedSharding(mesh, P())
-    return jax.jit(lambda A, u, ut, c: A + c * u[None, :, None] * ut[None, None, :],
-                   in_shardings=(_face(mesh), rep, rep, rep), out_shardings=_face(mesh))
+
+    @functools.partial(jax.jit, in_shardings=(_face(mesh), rep, rep, rep), out_shardings=_face(mesh))
+    def _outer(A, u, ut, c):
+        return A + c * u[None, :, None] * ut[None, None, :]
+
+    return _outer
 
 
 @functools.lru_cache(maxsize=None)
@@ -354,9 +368,12 @@ def _zeta_contract(mesh):
     """jit: ζ̃ face ``Z_f (1, μ, n)`` -> ``(Z u)(G) = Σ_μ Z_f[μ,G] u_μ`` and
     ``(ũᵀZᴴ)(G) = Σ_μ ũ_μ conj(Z_f[μ,G])``, replicated ``(n,)``."""
     rep = NamedSharding(mesh, P())
-    return jax.jit(lambda Z, u, ut: (jnp.einsum("mg,m->g", Z[0], u),
-                                     jnp.einsum("mg,m->g", jnp.conj(Z[0]), ut)),
-                   in_shardings=(_face(mesh), rep, rep), out_shardings=(rep, rep))
+
+    @functools.partial(jax.jit, in_shardings=(_face(mesh), rep, rep), out_shardings=(rep, rep))
+    def _contract(Z, u, ut):
+        return jnp.einsum("mg,m->g", Z[0], u), jnp.einsum("mg,m->g", jnp.conj(Z[0]), ut)
+
+    return _contract
 
 
 def q0_dipole_terms(Zf, chi, V, W, wl, wr, v_eps, *, mesh, v0, chi00):

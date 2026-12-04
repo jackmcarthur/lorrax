@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+from functools import lru_cache, partial
 import json
 import time
 from types import SimpleNamespace
@@ -128,6 +129,73 @@ def _pad_width(g, width):
     return np.pad(g, ((0, 0), (0, width - g.shape[1]), (0, 0)))
 
 
+@lru_cache(maxsize=None)
+def _prepare_psi_faces_kernel(mesh, nb: int, pad_g: int):
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    nmu = NamedSharding(mesh, P(None, "x", None, "y"))
+    mun = NamedSharding(mesh, P(None, None, "x", "y"))
+
+    @partial(jax.jit, out_shardings=(nmu, mun))
+    def _prep(a):
+        live = (jnp.arange(a.shape[1]) < nb)[None, :, None, None]
+        p_nmu = jnp.pad(jnp.where(live, a, 0.0), ((0, 0), (0, 0), (0, 0), (0, pad_g)))
+        return p_nmu, jnp.transpose(p_nmu, (0, 2, 3, 1))
+
+    return _prep
+
+
+@lru_cache(maxsize=None)
+def _put_chi_sample_kernel(mesh):
+    import jax
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    @partial(jax.jit, donate_argnums=(0,),
+             out_shardings=NamedSharding(mesh, P(None, None, "x", "y")))
+    def _put(a, x, i):
+        return a.at[i].set(x)
+
+    return _put
+
+
+@lru_cache(maxsize=None)
+def _diag_v_kernel(mesh):
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    @partial(jax.jit, out_shardings=NamedSharding(mesh, P(None, "x", "y")))
+    def _diag_v(a):
+        return a[:, :, None] * jnp.eye(a.shape[1], dtype=a.dtype)[None]
+
+    return _diag_v
+
+
+@lru_cache(maxsize=None)
+def _exchange_diag_kernel():
+    import jax
+    import jax.numpy as jnp
+
+    @jax.jit
+    def _diag(s, p):
+        return jnp.einsum("knap,kpaqb,knbq->kn", jnp.conj(p), s, p)
+
+    return _diag
+
+
+@lru_cache(maxsize=None)
+def _replicate_kernel(mesh):
+    import jax
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    @partial(jax.jit, out_shardings=NamedSharding(mesh, P()))
+    def _rep(a):
+        return a
+
+    return _rep
+
+
 def open_plane_wave_system(wfn_path: str, mesh, *, nb: int) -> PlaneWaveSystem:
     """Read ψ(G), E and the symmetry tables once (the loader's own entry points)."""
     from jax.sharding import PartitionSpec as P
@@ -204,15 +272,9 @@ class PlaneWaveGW:
         # ---- ψ(G) in the r_μ face arrays: μ is the sphere slot, one carrier for every k
         self.M = int(padded_axis(width, self.P, name="psi sphere slots").carrier)
         self.nb_c, self.n_par = nb_c, n_par
-        nmu = NamedSharding(mesh, P(None, "x", None, "y"))
-        mun = NamedSharding(mesh, P(None, None, "x", "y"))
         # bands past ``nb`` (the rank-multiple read) are zero rows: inert in every Green and
         # projection, so the Σ executor's band carrier may include them
-        live = (np.arange(nb_c) < nb)[None, :, None, None]
-        psi_nmu = jax.jit(lambda a: jnp.pad(jnp.where(live, a, 0.0),
-                                            ((0, 0), (0, 0), (0, 0), (0, self.M - ngk))),
-                          out_shardings=nmu)(s.psi_nmu)
-        psi_mun = jax.jit(lambda a: jnp.transpose(a, (0, 2, 3, 1)), out_shardings=mun)(psi_nmu)
+        psi_nmu, psi_mun = _prepare_psi_faces_kernel(mesh, nb, self.M - ngk)(s.psi_nmu)
         # the parent carrier's roles (gw.wavefunction_bundle.parent_sigma_operands): ψ_mun is the
         # direct operand of the G builder, ψ_nmu the conjugated one and the projection face
         # pad bands carry the top band's energy (their ψ rows are zero): no window moves
@@ -373,8 +435,7 @@ class PlaneWaveGW:
         Mc = int(self.screen.M)
         out = jnp.zeros((z.size, self.w_par.n, Mc, Mc), jnp.complex128,
                         device=NamedSharding(self.mesh, P(None, None, "x", "y")))
-        put = jax.jit(lambda a, x, i: a.at[i].set(x), donate_argnums=(0,),
-                      out_shardings=NamedSharding(self.mesh, P(None, None, "x", "y")))
+        put = _put_chi_sample_kernel(self.mesh)
         box = [out]
 
         def write_full(point, value):
@@ -488,24 +549,20 @@ class PlaneWaveGW:
         import jax.numpy as jnp
         from jax.sharding import NamedSharding, PartitionSpec as P
         v = self.screen.v.astype(np.complex128)                           # (n_par, M_χ), Γ head 0
-        V = jax.jit(lambda a: a[:, :, None] * jnp.eye(a.shape[1], dtype=a.dtype)[None],
-                    out_shardings=NamedSharding(self.mesh, P(None, "x", "y")))(jnp.asarray(v))
+        V = _diag_v_kernel(self.mesh)(jnp.asarray(v))
         Gocc = self._timed("green", self.green,
                            np.broadcast_to((np.arange(self.nb) < self.nval).astype(float),
                                            self.s.enk.shape))
         X = self._timed("sigma_pair_conv", self.sig_conv, Gocc, V)
         S = X * (-1.0 / (self.omega_cell * self.n_r ** 2))
         # diagonal band projection ⟨n k|Σ_x|n k⟩ on the same r_μ faces (ψ in its sphere slots)
-        diag = jax.jit(lambda s, p: jnp.einsum("knap,kpaqb,knbq->kn", jnp.conj(p), s, p))(
-            S, self.carrier.psi_nmu)
+        diag = _exchange_diag_kernel()(S, self.carrier.psi_nmu)
         return np.real(_host(diag, self.mesh))[:, :self.nb]
 
 
 def _host(x, mesh):
     """A small device array on every process's host (replicated, then the local copy)."""
-    import jax
-    from jax.sharding import NamedSharding, PartitionSpec as P
-    y = jax.jit(lambda a: a, out_shardings=NamedSharding(mesh, P()))(x)
+    y = _replicate_kernel(mesh)(x)
     return np.asarray(y.addressable_shards[0].data)
 
 

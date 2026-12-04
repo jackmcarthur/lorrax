@@ -1852,6 +1852,78 @@ struct LorArgs {
 #define LRX_WA 0
 #define LRX_WB 0
 #endif
+// Mode 8 unfold: 2-pass in-SMEM U_k * G * U_{r,k}^H holding only 1 row/col in registers
+// (8 regs at 4x4 vs 192 regs for g+u+ur; 0 extra SMEM, 0 extra global reads, 0 extra barriers).
+template <int SL, int SR, class View>
+__device__ __forceinline__ void lor_unfold_direct(
+    const View& view, const lrx_c2* __restrict__ gp, const lrx_c2* __restrict__ gt, const UnfoldTab& t,
+    long long p0, long long my, long long pairs, int k0, int k1, long long col0, int width) {
+    constexpr int SSO_ = SL * SR;
+    const XBlock xb = lrx_x_block<SL>(t);
+    const int groups = width / SSO_;
+    const lrx_c2* __restrict__ mph = reinterpret_cast<const lrx_c2*>(t.mph);
+    const lrx_c2* __restrict__ nph = reinterpret_cast<const lrx_c2*>(t.nph);
+    const lrx_c2* __restrict__ spin = reinterpret_cast<const lrx_c2*>(t.spin);
+    const lrx_c2* __restrict__ spin_r = reinterpret_cast<const lrx_c2*>(t.spin_r ? t.spin_r : t.spin);
+    for (int i = threadIdx.x; i < (k1 - k0) * groups; i += blockDim.x) {
+        const int k = k0 + i / groups, j = i % groups;
+        const long long pr = p0 + col0 / SSO_ + j;
+        const long long rx = pr / my, yy = pr - rx * my, xx = lrx_x_of(xb, rx);
+        if (pr < pairs && xx < xb.mx) {
+            const bool anti = t.trs[k] != 0, conj_row = anti && t.conj_trs == 1;
+            const bool conj_src = anti && t.conj_trs == 2;
+            const lrx_c2* src = ((anti && t.conj_trs == 0) ? gt : gp) + (long long)t.row[k] * t.ml * t.nl;
+            const lrx_c2* __restrict__ uk = spin + (long long)k * SL * SL;
+            const lrx_c2* __restrict__ urk = spin_r + (long long)k * SR * SR;
+            // Pass 1: row c -> R[c, b] = sum_d g[c, d] * conj(Ur[b, d]) stored in thread-private SMEM view
+#pragma unroll 1
+            for (int c = 0; c < SL; ++c) {
+                const long long li = (long long)k * t.ml + xx * SL + c;
+                const int ls = t.lsrc[li];
+                const lrx_c2 mp = mph[li];
+                lrx_c2 row[SR];
+#pragma unroll
+                for (int d = 0; d < SR; ++d) {
+                    const long long rj = (long long)k * t.nl + yy * SR + d;
+                    const int rs = t.rsrc[rj];
+                    lrx_c2 v = {0.0, 0.0};
+                    if (ls >= 0 && rs >= 0) {
+                        lrx_c2 sv = src[(long long)ls * t.nl + rs];
+                        if (conj_src) sv.y = -sv.y;
+                        v = lrx_mulf(lrx_mulf(mp, sv), nph[rj]);
+                        if (conj_row) v.y = -v.y;
+                    }
+                    row[d] = v;
+                }
+#pragma unroll
+                for (int b = 0; b < SR; ++b) {
+                    lrx_c2 v = {0.0, 0.0};
+#pragma unroll
+                    for (int d = 0; d < SR; ++d) lrx_cmac_conj(v, row[d], urk[b * SR + d]);
+                    view(k, j * SSO_ + c * SR + b) = v;
+                }
+            }
+            // Pass 2: col b -> V[a, b] = sum_c U[a, c] * R[c, b] in place in SMEM view
+#pragma unroll 1
+            for (int b = 0; b < SR; ++b) {
+                lrx_c2 col[SL];
+#pragma unroll
+                for (int c = 0; c < SL; ++c) col[c] = view(k, j * SSO_ + c * SR + b);
+#pragma unroll
+                for (int a = 0; a < SL; ++a) {
+                    lrx_c2 v = {0.0, 0.0};
+#pragma unroll
+                    for (int c = 0; c < SL; ++c) lrx_cmac(v, uk[a * SL + c], col[c]);
+                    view(k, j * SSO_ + a * SR + b) = v;
+                }
+            }
+        } else {
+#pragma unroll
+            for (int ab = 0; ab < SSO_; ++ab) view(k, j * SSO_ + ab) = {0.0, 0.0};
+        }
+    }
+}
+
 #if LRX_WA > 0
 constexpr int WA = LRX_WA, WB = LRX_WB, WS = WA * WB;
 struct LorWLoad {                              // W column c: pair p0 + c / WS, block (c % WS) / WB, c % WB
@@ -1861,8 +1933,8 @@ struct LorWLoad {                              // W column c: pair p0 + c / WS, 
     template <class View>
     __device__ void direct(const View& view, int k0, int k1, long long col0, int width,
                            long long ncols) const {
-        lrx_unfold_direct<WA, WB, WA>(view, a->wp, a->wt, *t, a->p0, a->my, a->p0 + ncols / WS,
-                                                        k0, k1, col0, width, ncols);
+        lor_unfold_direct<WA, WB>(view, a->wp, a->wt, *t, a->p0, a->my, a->p0 + ncols / WS,
+                                  k0, k1, col0, width);
     }
 };
 #endif
@@ -1874,33 +1946,31 @@ struct LorLoad {                               // tile column c: pair p0 + c / S
     template <class View>
     __device__ void direct(const View& view, int k0, int k1, long long col0, int width,
                            long long ncols) const {
-        lrx_unfold_direct(view, a->gp, a->gt, *t, a->p0, a->my, a->p0 + ncols / SS, k0, k1, col0, width,
-                                ncols);
+        lor_unfold_direct<NS, NS>(view, a->gp, a->gt, *t, a->p0, a->my, a->p0 + ncols / SS,
+                                  k0, k1, col0, width);
     }
 };
 
-// A member's vertex tables: block e = (A, B) = (e / nb, e % nb) reads group element src[e] =
-// perm_A[a] * NS + perm_B[b] with the quarter turn code[e] = phase_A[a] - phase_B[b] (member = a*NS + b).
+// A member's vertex tables, bit-packed into 4 regs instead of 33 (eliminates split phase-1 spills):
+// block e = (A, B) reads group element (src >> 4*e) & 15 with quarter turn (code >> 2*e) & 3.
 struct LorMember {
-    int src[16], code[16], ne;
+    unsigned long long src;
+    unsigned int code;
+    int ne;
 };
 __device__ __forceinline__ LorMember lor_member(const LorentzTab& v, int member) {
-    LorMember m;
+    LorMember m{0ull, 0u, v.na * v.nb};
     const int ma = member / NS, mb = member % NS;
-    m.ne = v.na * v.nb;
 #pragma unroll
     for (int e = 0; e < 16; ++e) {
-        const int ia = e / v.nb, ib = e % v.nb;
         if (e < m.ne) {
+            const int ia = e / v.nb, ib = e % v.nb;
             const int pa = (int)((v.perm_l >> (16 * ia + 4 * ma)) & 15);
             const int ca = (int)((v.phase_l >> (8 * ia + 2 * ma)) & 3);
             const int pb = (int)((v.perm_r >> (16 * ib + 4 * mb)) & 15);
             const int cb = (int)((v.phase_r >> (8 * ib + 2 * mb)) & 3);
-            m.src[e] = pa * NS + pb;
-            m.code[e] = (ca + 4 - cb) & 3;
-        } else {
-            m.src[e] = 0;
-            m.code[e] = 0;
+            m.src |= (unsigned long long)(pa * NS + pb) << (4 * e);
+            m.code |= (unsigned int)((ca + 4 - cb) & 3) << (2 * e);
         }
     }
     return m;
@@ -1959,7 +2029,9 @@ struct LorGroupMid {
         const long long wy = my * v.nb, wx = (long long)v.na * wy;
         const lrx_c2* __restrict__ w = kern + ((long long)k * mx + xx) * wx + yy * v.nb;
 #endif
+#pragma unroll 1
         for (int ia = 0; ia < v.na; ++ia) {
+#pragma unroll 1
             for (int ib = 0; ib < v.nb; ++ib) {
 #if LRX_WA > 0
                 const lrx_c2 wz = w[(ia * WB + ib) * RSW];
@@ -1997,8 +2069,11 @@ struct LorScaledStore {
     __device__ void put(int k, long long col, lrx_c2 z) const { st.put(k, col, fin(k, col, z)); }
 };
 
-extern "C" __global__ void __launch_bounds__(LRX_THREADS) lrx_kconv(LorArgs a, UnfoldTab t, LorentzTab v, int phase,
-                                                                  UnfoldTab tw) {
+#ifndef LRX_MINB
+#define LRX_MINB 1
+#endif
+extern "C" __global__ void __launch_bounds__(LRX_THREADS, LRX_MINB) lrx_kconv(LorArgs a, UnfoldTab t, LorentzTab v,
+                                                                              int phase, UnfoldTab tw) {
     extern __shared__ lrx_c2 sm[];
     using namespace cufftdx;
     (void)phase;
@@ -2053,20 +2128,18 @@ struct LorWarpMid {                            // held by value: a store through
         const lrx_c2* __restrict__ aux = kern + (((long long)k * mx + xx) * v.na * my + yy) * v.nb;
 #endif
         lrx_c2 acc = {0.0, 0.0};
-#pragma unroll
-        for (int e = 0; e < 16; ++e) {
-            if (e < mem.ne) {                          // the same on every lane: get stays warp-wide
-                const lrx_c2 z = get(mem.src[e]);
-                const lrx_c2 g = {__dmul_rn(z.x, v.s_g), __dmul_rn(z.y, v.s_g)};
+#pragma unroll 1
+        for (int e = 0; e < mem.ne; ++e) {
+            const lrx_c2 z = get((int)((mem.src >> (4 * e)) & 15ull));
+            const lrx_c2 g = {__dmul_rn(z.x, v.s_g), __dmul_rn(z.y, v.s_g)};
 #if LRX_WA > 0
-                const lrx_c2 ve = aux[e];
+            const lrx_c2 ve = aux[e];
 #else
-                const lrx_c2 ve = aux[(e / v.nb) * sa + e % v.nb];
+            const lrx_c2 ve = aux[(e / v.nb) * sa + e % v.nb];
 #endif
-                const lrx_c2 q = lrx_mul_xla(lrx_phase(g, mem.code[e]), ve);
-                acc.x = __dadd_rn(acc.x, q.x);
-                acc.y = __dadd_rn(acc.y, q.y);
-            }
+            const lrx_c2 q = lrx_mul_xla(lrx_phase(g, (int)((mem.code >> (2 * e)) & 3u)), ve);
+            acc.x = __dadd_rn(acc.x, q.x);
+            acc.y = __dadd_rn(acc.y, q.y);
         }
         return acc;
     }
@@ -2144,8 +2217,11 @@ __device__ __forceinline__ void lor_split_pass(const LorArgs& a, const UnfoldTab
         }
     }
 }
-extern "C" __global__ void __launch_bounds__(LRX_THREADS) lrx_kconv(LorArgs a, UnfoldTab t, LorentzTab v, int phase,
-                                                                  UnfoldTab tw) {
+#ifndef LRX_MINB
+#define LRX_MINB 1
+#endif
+extern "C" __global__ void __launch_bounds__(LRX_THREADS, LRX_MINB) lrx_kconv(LorArgs a, UnfoldTab t, LorentzTab v,
+                                                                              int phase, UnfoldTab tw) {
     lor_split_pass<false, LRX_THREADS>(a, t, v, phase, tw);
 }
 extern "C" __global__ void __launch_bounds__(LRX_THREADS2) lrx_kconv_heavy(LorArgs a, UnfoldTab t, LorentzTab v,
@@ -3179,7 +3255,7 @@ struct Prepared {
     std::string dir, path, key_hex, missing;
     Built b;
     int variant_clean = 0;
-    int chi_minb = 1, chi_carve = 100, m1_carve = 0;
+    int chi_minb = 1, chi_carve = 100, m1_carve = 0, lor_minb = 1;
     bool fn2_is_smem3 = false;
     const char* err_where = nullptr;
     std::string err_why;
@@ -3289,7 +3365,7 @@ static bool prepare_program(const DevProps& dp, int mode, int nkx, int nky, int 
     const bool kbox_single_only = mode == 4 || mode == 5;
     int kb_arm = 0, kb_tr = 0, kb_ty = 0, kb_threads = 0, kb_threads2 = 0;
     long long kb_smem = 0, kb_smem2 = 0;
-    int lor_trw = 0, kb_threads3 = 0;
+    int lor_trw = 0, lor_minb = 1, kb_threads3 = 0;
     long long kb_smem3 = 0;
     if (kbox_rows || mode == 8) {
         const lrx_kbox::Geometry g{nkx, nky, nkz};
@@ -3308,6 +3384,11 @@ static bool prepare_program(const DevProps& dp, int mode, int nkx, int nky, int 
             kb_arm = kp.arm; kb_tr = kp.tr; kb_threads = kp.arm == 0 ? kp.threads : kThreads; kb_smem = kp.smem;
         } else if (!lor_split) {
             kb_arm = 0; kb_tr = lor_plan.tr * ns * ns; kb_threads = kThreads; kb_smem = lor_plan.smem;
+            const int smem_bps = static_cast<int>(std::max<long long>(
+                1, dp.smem_sm / (kb_smem + dp.smem_rsv)));
+            // With lor_unfold_direct (<= 112 regs at ns=4, <= 80 regs at ns<=2), pin >= 2 blocks/SM
+            // where SMEM allows so single-arm Mode 8 leaves the 6.25%-occupancy 1-block cliff.
+            lor_minb = std::min(smem_bps, (ns <= 2 && lor_ws <= 4) ? 3 : 2);
         } else {
             const int ss = ns * ns;
             kb_arm = 1;
@@ -3317,7 +3398,7 @@ static bool prepare_program(const DevProps& dp, int mode, int nkx, int nky, int 
             if (lor_ws > 0) {
                 lor_trw = split_plane_tile(nky, nkz, g.pr(), lor_ws, smem_optin, true);
                 kb_smem3 = static_cast<long long>(lor_trw) * g.pr() * 16;
-                kb_threads3 = kThreads;
+                kb_threads3 = 2 * kThreads;
             }
         }
         if (kb_smem > smem_optin || kb_smem2 > smem_optin || kb_smem3 > smem_optin ||
@@ -3471,7 +3552,9 @@ static bool prepare_program(const DevProps& dp, int mode, int nkx, int nky, int 
         defs.push_back("-DLRX_TR=" + std::to_string(kb_tr));
         defs.push_back("-DLRX_TY=" + std::to_string(kb_ty));
         defs.push_back("-DLRX_THREADS=" + std::to_string(kb_threads));
-        if (mode == 8 && kb_arm == 1) defs.push_back("-DLRX_THREADS2=" + std::to_string(kThreads));
+        if (mode == 8 && kb_arm == 0) defs.push_back("-DLRX_MINB=" + std::to_string(lor_minb));
+        if (mode == 8 && kb_arm == 1)
+            defs.push_back("-DLRX_THREADS2=" + std::to_string(kb_threads3 ? kb_threads3 : kThreads));
         if (mode == 8 && lor_ws > 0) {
             defs.push_back("-DLRX_WA=" + std::to_string(lor_wa));
             defs.push_back("-DLRX_WB=" + std::to_string(lor_wb));
@@ -3531,6 +3614,8 @@ static bool prepare_program(const DevProps& dp, int mode, int nkx, int nky, int 
         b.smem = static_cast<int>(kb_smem); b.threads2 = kb_threads2; b.smem2 = static_cast<int>(kb_smem2);
         b.sms = dp.sms; b.trw = lor_trw; b.threads3 = kb_threads3; b.smem3 = static_cast<int>(kb_smem3);
         out->fn2_is_smem3 = (mode == 8 && kb_arm == 1);
+        out->lor_minb = lor_minb;
+        if (mode == 8) b.arm_name = kb_arm ? "split" : "single";
         if (mode == 9) b.arm_name = kb_arm ? "split" : (w2 ? "w2" : "single");
     }
     if (mode == 11) {
@@ -3748,12 +3833,15 @@ static ffi::Error build(int mode, int nkx, int nky, int nkz, int ns, bool f32,
     if (b.fn3) {
         if (auto se = set_smem(b.fn3, b.smem3); !se.success()) return se;
     }
-    if ((mode == 11 && prep.chi_minb > 1) || mode == 7 || (mode == 1 && prep.m1_carve > 0)) {
+    if ((mode == 11 && prep.chi_minb > 1) || mode == 7 || (mode == 1 && prep.m1_carve > 0) ||
+        (mode == 8 && ((b.arm == 0 && prep.lor_minb > 1) || b.smem > 49152))) {
         const int carve = mode == 11 && b.arm == 1 ? prep.chi_carve : 100;
         cr = api.FuncSetAttribute(b.fn, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, carve);
         for (CUfunction f : {b.smem2 > 0 ? b.fn2 : nullptr, b.fn3})
             if (cr == CUDA_SUCCESS && f && mode == 7)
                 cr = api.FuncSetAttribute(f, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100);
+        if (cr == CUDA_SUCCESS && mode == 8 && b.arm == 1 && b.fn2 && b.smem3 > 49152)
+            cr = api.FuncSetAttribute(b.fn2, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100);
         if (cr != CUDA_SUCCESS) return sticky("cuFuncSetAttribute(carveout)", err_string(cr));
     }
     if (mklpin::announce_here() || log_enabled()) {
