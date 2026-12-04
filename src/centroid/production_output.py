@@ -295,9 +295,14 @@ def kmeans_results_lines(*, requested: int, candidates: int, pool: int,
                          written: int, out_file: str, orbit_aware: bool,
                          n_sym: int, windows, window_label: str,
                          density_mode: str, prune_rank, unpicked,
-                         budget=None) -> list[str]:
+                         budget=None, lattice=None, fft_grid=None) -> list[str]:
     """The kmeans RESULTS block: what was written, the selection funnel, the
-    symmetries, the sampling metric and the measured pair-space rank."""
+    symmetries, the sampling metric and the measured pair-space rank.
+    ``lattice`` other than ``fft_grid`` (a refined table) names the rows'
+    lattice in the ``symmetries`` row instead of the FFT grid."""
+    placed = ("snapped to the FFT grid"
+              if lattice is None or tuple(lattice) == tuple(fft_grid) else
+              f"rows on the centroid lattice {tuple(int(m) for m in lattice)}")
     left, right = windows
     metric = ("transverse current" if density_mode == "current" else "charge")
     rows = [
@@ -306,9 +311,9 @@ def kmeans_results_lines(*, requested: int, candidates: int, pool: int,
         ("selection", f"{int(requested)} requested -> {int(candidates)} k-means "
                       f"candidates -> {int(pool)}-point pool -> {int(written)} written"),
         ("symmetries", f"closed under {int(n_sym)} spatial operations "
-                       "(decorated atoms); snapped to the FFT grid"
+                       f"(decorated atoms); {placed}"
                        if orbit_aware else
-                       "none imposed, literal points; snapped to the FFT grid"),
+                       f"none imposed, literal points; {placed}"),
         ("sampling metric", f"sqrt(diag q=0 {metric} Gram) on "
                             f"{_windows_text(left, right)} ({window_label}), "
                             "unit band weights"),

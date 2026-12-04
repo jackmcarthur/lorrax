@@ -723,7 +723,9 @@ def main():
     from common.preprocessing_output import ScientificProductionReport, StageSequence
     report_path = os.path.abspath(f"kmeans{_out_suffix(args)}.out")
     with RunSession(RUNTIME, "kmeans", ScientificProductionReport, report_path,
-                    stages=KMEANS_STAGES, driver="centroids",
+                    stages=KMEANS_STAGES + ((("Coulomb refinement", "refine"),)
+                                            if args.refine == "coulomb" else ()),
+                    driver="centroids",
                     purpose="ISDF centroid selection") as run, \
             StageSequence((3 if float(args.oversample) > 1.0 else 2)
                           + (args.refine == "coulomb")) as stages:
@@ -837,7 +839,7 @@ def _select_and_report(args, run, stages):
         out_file=out_file, orbit_aware=orbit_aware, n_sym=n_sym,
         windows=(prune_left, prune_right), window_label=prune_label,
         density_mode=args.density_mode, prune_rank=prune_rank,
-        unpicked=unpicked, budget=budget))
+        unpicked=unpicked, budget=budget, lattice=sel.lattice, fft_grid=fft_grid))
 
     if args.plot:
         from .kmeans_plot import plot_density_and_centroids, interpolate_density
