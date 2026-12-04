@@ -36,6 +36,8 @@ def prepare_projected_source(source, mesh, *, rank=8):
     No all-q vertex cache or host centroid face is constructed.
     """
     from common.collectives import device_put_process_local, gather_to_host
+    from distrib_la import eigh_local
+    from lxkit import ordered_psum
     from tdagw.model import flat_k_rows
 
     wfns, meta = source["wfns"], source["meta"]
@@ -108,7 +110,7 @@ def prepare_projected_source(source, mesh, *, rank=8):
             jnp.linalg.norm(partner_y), 1e-300)
         gram = jnp.conj(sketch.T) @ y
         gram = 0.5 * (gram + jnp.conj(gram.T))
-        values, vectors = jnp.linalg.eigh(gram)
+        values, vectors = eigh_local(gram)
         scale = jnp.maximum(jnp.max(jnp.abs(values)), 1e-300)
         keep = values > 1e-12 * scale
         inverse = jnp.where(keep, 1.0 / jnp.sqrt(jnp.maximum(values, 1e-300)), 0.0)
@@ -133,7 +135,7 @@ def prepare_projected_source(source, mesh, *, rank=8):
             return local.at[k].set(block), None
 
         local = jax.lax.scan(one_k, zero, jnp.arange(p.shape[0]))[0]
-        return jax.lax.psum(local, axes)
+        return ordered_psum(local, axes)
 
     project_fn = jax.jit(jax.shard_map(project, mesh=mesh,
         in_specs=(P(None, None, None, axes), P(axes, None), P()),

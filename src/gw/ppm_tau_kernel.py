@@ -173,7 +173,7 @@ def sigma_pass_bytes(*, nk, n_parent, n_w, nb, nb_sig, n_rmu, ns, px, py, partne
 
 def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_extent,
                           energy_windows, k_unfold_plan, q_wedge, static=False,
-                          sum_layout="axis"):
+                          sum_layout="axis", defer_finish=False):
     """Σ_k(τ) for W(τ) on the q wedge, row pass by row pass (``gw.subtile_stream``).
 
         Σ_mn(k) = Σ_{μ ∈ passes} Σ_ν ψ*_m(μ) [G ⋆ W](k)_{μν} ψ_n(ν)
@@ -260,6 +260,7 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
         mesh_xy, channels="none", layout="axis", face_shape=(n_parent, nb, px * R, ns),
         right_face_shape=(n_parent, nb, n_rmu, ns), face_band_extent=face_band_extent,
         row_block=None if output_blocks == (None,) else stored_rows)
+    defer_finish = bool(defer_finish) and not bool(static)
     finish = project.finish
     from lxkit import memory
     # A static node is priced in its caller's section (Σ exchange, static COHSEX).
@@ -389,6 +390,13 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
                                 window_load(g_load, mesh_xy, s, lo, hi, R, ns),
                                 jnp.stack([lo, hi]).astype(jnp.int32))
             accs = scan_passes(windows, step, accs)
+        if defer_finish:
+            if brackets is None:
+                return jax.lax.with_sharding_constraint(
+                    accs[0][0], NamedSharding(mesh_xy, P(("x", "y"), None, None)))
+            return jax.lax.with_sharding_constraint(
+                jnp.concatenate(accs, axis=0),
+                NamedSharding(mesh_xy, P(None, ("x", "y"), None, None)))
         if brackets is None:
             return finish(accs[0])
         # Stack all brackets along the channel axis: one reduce-scatter per node.
@@ -417,6 +425,7 @@ def _get_sigma_kij_kernel(
     q_wedge=None,
     static: bool = False,
     sum_layout: str = "axis",
+    defer_finish: bool = False,
 ) -> Callable[..., jax.Array]:
     """Cache the bounded scalar spatial node with runtime Green/W load tables.
 
@@ -433,16 +442,18 @@ def _get_sigma_kij_kernel(
                          "use the identity table in the public Sigma executor.")
     from ffi import ffi_dial_key
     from common.fft_helpers import kconv_backend
+    defer_finish = bool(defer_finish) and not bool(static)
     key = (id(mesh_xy), tuple(map(int, kgrid)),
            ffi_dial_key(), kconv_backend(mesh_xy, kgrid), brackets, layout, face_shape,
            face_band_extent, bool(energy_windows),
-           k_unfold_plan, q_wedge.wedge_key(), bool(static), sum_layout)
+           k_unfold_plan, q_wedge.wedge_key(), bool(static), sum_layout, defer_finish)
     if key in _sigma_kij_kernel_cache:
         return _sigma_kij_kernel_cache[key]
     kernel, price = _sigma_subtile_kernel(
         mesh_xy=mesh_xy, kgrid=kgrid, brackets=brackets, face_shape=face_shape,
         face_band_extent=face_band_extent, energy_windows=energy_windows,
-        k_unfold_plan=k_unfold_plan, q_wedge=q_wedge, static=static, sum_layout=sum_layout)
+        k_unfold_plan=k_unfold_plan, q_wedge=q_wedge, static=static, sum_layout=sum_layout,
+        defer_finish=defer_finish)
     kernel.price = price
     _sigma_kij_kernel_cache[key] = kernel
     return kernel
@@ -509,6 +520,7 @@ def get_shared_sigma_tau_kernel(
     k_unfold_plan=None, _sigma_kij=None,
     q_wedge=None,
     sum_layout: str = "axis",
+    defer_finish: bool = False,
 ) -> Callable[..., jax.Array]:
     """Build selected multipole W(tau) tiles for the shared complex Sigma contraction.
 
@@ -528,7 +540,8 @@ def get_shared_sigma_tau_kernel(
         mesh_xy=mesh_xy, kgrid=kgrid,
         brackets=brackets, layout=layout, face_shape=face_shape,
         face_band_extent=face_band_extent,
-        k_unfold_plan=k_unfold_plan, q_wedge=q_wedge, sum_layout=sum_layout)
+        k_unfold_plan=k_unfold_plan, q_wedge=q_wedge, sum_layout=sum_layout,
+        defer_finish=defer_finish)
     if _sigma_kij is None and sigma_kij in _sigma_shared_tau_kernel_cache:
         return _sigma_shared_tau_kernel_cache[sigma_kij]
     q_mu_sharding = NamedSharding(mesh_xy, P(None, "x", "y"))

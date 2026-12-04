@@ -996,7 +996,6 @@ def fit_ppm(
     Wc0_q = subtract(W0_q, V_q)
     Wci_q = subtract(Wprobe_q, V_q)
     if consume_supports:
-        jax.block_until_ready((Wc0_q, Wci_q))
         for field in (W0_q, Wprobe_q):
             if not field.is_deleted():
                 field.delete()
@@ -1621,7 +1620,6 @@ def compute_sigma_c_ppm_omega_grid(
     if consume_ppm:
         # All invalid-static/bracket readers have completed before Wc0 dies.
         ppm.Wc0_q.delete()
-        jax.block_until_ready(state)
         for field in (ppm.Omega_q, ppm.valid_mask_q):
             if field is not None and not field.is_deleted():
                 field.delete()
@@ -1629,7 +1627,6 @@ def compute_sigma_c_ppm_omega_grid(
         state.Omega_abs, state.B_corr, state.B_mask, ppm.B_odd_q,
         mesh=mesh_xy, label="Sigma pole fields")
     if consume_ppm:
-        jax.block_until_ready((Omega_p, B_p, B_odd_p))
         for field in (ppm.B_q, ppm.B_odd_q, state.B_corr, state.Omega_abs,
                       state.B_mask, state.invalid_mask):
             if field is not None and not field.is_deleted():

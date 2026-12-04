@@ -1,6 +1,7 @@
 """Bare transverse exchange through the shared parent Lorentz contraction."""
 from __future__ import annotations
 
+from functools import lru_cache
 import hashlib
 import os
 
@@ -83,17 +84,11 @@ def compute_sigma_x_bispinor(
     from .qgrid_symmetry import qgrid_trs_policy_for
     nb_sigma = int(wfns_transverse.slices.nb_sigma)
     if not bool(getattr(meta, "transverse_exchange", True)):
-        import jax
-        import jax.numpy as jnp
-        from jax.sharding import NamedSharding, PartitionSpec as P
         if verbose:
             print_fn("  Sigma^B: bispinor_transverse_exchange = false; the bare "
                      "transverse exchange is not computed (exact zero); the "
                      "transverse zeta fit and the TT V tiles are still built")
-        return jax.jit(
-            lambda: jnp.zeros((int(meta.nk_tot), nb_sigma, nb_sigma),
-                              dtype=jnp.complex128),
-            out_shardings=NamedSharding(mesh_xy, P(None, None, None)))()
+        return _zero_sigma_b_program(mesh_xy, int(meta.nk_tot), nb_sigma)()
     plan = wfns_transverse.green_parent.plan
     sym = plan.sym
     policy = qgrid_trs_policy_for(sym=sym, irr_idx_q=sym.irr_idx_q,
@@ -117,6 +112,28 @@ def compute_sigma_x_bispinor(
         sigma = value if sigma is None else sigma + value
     sigma = unfold_file_wedge_band_operator(sym, sigma, trs_rule="transpose")
     return _replicate_band_sigma(sigma, mesh_xy)[:, :nb_sigma, :nb_sigma]
+
+
+@lru_cache(maxsize=8)
+def _zero_sigma_b_program(mesh_xy, nk_tot: int, nb_sigma: int):
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    def _zeros():
+        return jnp.zeros((nk_tot, nb_sigma, nb_sigma), dtype=jnp.complex128)
+
+    return jax.jit(_zeros, out_shardings=NamedSharding(mesh_xy, P(None, None, None)))
+
+
+@lru_cache(maxsize=16)
+def _mask_occ_rows_program(sharding):
+    import jax
+
+    def _mask(g, keep):
+        return g * keep
+
+    return jax.jit(_mask) if sharding is None else jax.jit(_mask, out_shardings=sharding)
 
 
 def transverse_exchange_occupations(Gij, meta, slices, *, print_fn=None):
@@ -169,6 +186,10 @@ def transverse_exchange_occupations(Gij, meta, slices, *, print_fn=None):
                  f"{int(slices.b0) + n_skip}) "
                  "(bispinor_transverse_exchange_skip_bands)")
     sharding = getattr(Gij, "sharding", None)
-    mask = jax.jit(lambda g: g * keep) if sharding is None else jax.jit(
-        lambda g: g * keep, out_shardings=sharding)
-    return mask(Gij)
+    keep_arg = keep
+    if sharding is not None and hasattr(sharding, "mesh"):
+        from jax.sharding import NamedSharding, PartitionSpec as P
+        from common.collectives import device_put_process_local
+        keep_arg = device_put_process_local(
+            np.ascontiguousarray(keep), NamedSharding(sharding.mesh, P()))
+    return _mask_occ_rows_program(sharding)(Gij, keep_arg)

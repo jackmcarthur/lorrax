@@ -81,6 +81,7 @@ from tdagw import collision as coll
 from tdagw import eom
 from tdagw.self_energy import SelfEnergyModel
 from distrib_la import eigh_local
+from lxkit import ordered_psum
 
 __all__ = ["METHODS", "PROGRESS", "COUNTERS", "dsigma_per_step", "PropagatorConfig", "SampleSpec",
            "place_operators", "place_kernel", "place_state", "make_conj_dev",
@@ -370,7 +371,7 @@ def collision_program(mesh, *, raw: bool):
         out, inn = (coll.trace_rates(gamma, injection, rho) if raw else
                     coll.trace_rates(gamma, injection, rho, gamma_eq, injection_eq, req))
         wk = w.astype(jnp.float64)[None, :]
-        tsum = lambda a: jax.lax.psum(jnp.sum(wk * a, axis=1), K_AXES)
+        tsum = lambda a: ordered_psum(jnp.sum(wk * a, axis=1), K_AXES)
         live = (w > 0.0)[None, :, None]
         big = jnp.asarray(jnp.inf, jnp.float64)
         nb = rho.shape[-1]
@@ -499,7 +500,7 @@ def _stiff_maps(mesh):
     spec4 = _spec(4, 1)
 
     def project(u, x):
-        return jax.lax.psum(jnp.real(jnp.einsum("jkab,tkab->tj", jnp.conj(u), x)), K_AXES)
+        return ordered_psum(jnp.real(jnp.einsum("jkab,tkab->tj", jnp.conj(u), x)), K_AXES)
 
     def combine(b, a):
         return jnp.einsum("tj,jkab->tkab", a.astype(b.dtype), b)

@@ -34,6 +34,7 @@ from functools import lru_cache
 import jax
 import jax.numpy as jnp
 from jax.sharding import NamedSharding, PartitionSpec as P
+from lxkit import ordered_psum_scatter
 import numpy as np
 
 from common.collectives import (
@@ -242,9 +243,47 @@ def _on_shell_antihermitian(total, Z):
 
 
 
+def _deferred_window_finish_local(z_mats_loc, z_diags_loc, *, px: int, py: int):
+    """Rank-local window partials -> band-sharded ``P(None, None, 'x', 'y')`` via ONE collective.
+
+    Packs every kept on-shell matrix ``(2, k, nb, nb)`` and every band-count
+    diagonal ``(n_slot, k, nb)`` into a single ``ordered_psum_scatter`` over
+    ``('x', 'y')``, matching ``reduce_scatter_to_band_block`` and
+    ``band_diagonal_slots`` (exact zeros on off-diagonal ``x != y`` ranks).
+    """
+    n_mat = len(z_mats_loc)
+    n_cnt = len(z_diags_loc)
+    n_parent = int(z_mats_loc[0].shape[1])
+    nb = int(z_mats_loc[0].shape[2])
+    n_slot = int(z_diags_loc[0].shape[0])
+    nb_x, nb_y = nb // px, nb // py
+    n_ranks = px * py
+
+    m_stack = jnp.concatenate(z_mats_loc, axis=0)                  # (2*n_mat, k, nb, nb)
+    m_grid = m_stack.reshape(2 * n_mat, n_parent, px, nb_x, py, nb_y)
+    m_packed = jnp.moveaxis(m_grid, (2, 4), (0, 1)).reshape(n_ranks, -1)
+    m_blk = int(m_packed.shape[1])
+
+    d_stack = jnp.concatenate(z_diags_loc, axis=0)                 # (n_cnt*n_slot, k, nb)
+    d_by_x = jnp.moveaxis(
+        d_stack.reshape(n_cnt * n_slot, n_parent, px, nb_x), 2, 0
+    )                                                              # (px, n_cnt*n_slot, k, nb_x)
+    d_grid = jnp.zeros((px, py, n_cnt * n_slot, n_parent, nb_x), d_stack.dtype)
+    idx = jnp.arange(px)
+    d_grid = d_grid.at[idx, idx].set(d_by_x)
+    d_packed = d_grid.reshape(n_ranks, -1)
+
+    packed = jnp.concatenate([m_packed, d_packed], axis=1)
+    reduced = ordered_psum_scatter(packed, ("x", "y"), scatter_dimension=0, tiled=False)
+
+    m_out = reduced[:m_blk].reshape(n_mat, 2, n_parent, nb_x, nb_y)
+    d_out = reduced[m_blk:].reshape(n_cnt, n_slot, n_parent, nb_x, 1)
+    return tuple(m_out[i] for i in range(n_mat)), tuple(d_out[j] for j in range(n_cnt))
+
+
 @lru_cache(maxsize=16)
 def _device_window_runner(tau_kernel, sharding, antihermitian, reduce, overlap=False,
-                          omega_axis=None):
+                          omega_axis=None, deferred_reduce=None):
     """ONE executable for a whole quadrature window: loop the time nodes on device.
 
     ``pack`` is the window's on-shell coefficient pack (``alpha`` padded to
@@ -257,7 +296,11 @@ def _device_window_runner(tau_kernel, sharding, antihermitian, reduce, overlap=F
 
     ``reduce`` maps each ``sigma(t)`` to ``(matrices, diagonals)``, two tuples
     of arrays, before the fold; ``total`` has that structure
-    (:func:`_on_shell_fold`).
+    (:func:`_on_shell_fold`).  When ``deferred_reduce`` is supplied on an
+    on-shell sweep, each τ node returns its rank-local partial before
+    ``reduce_scatter_to_band_block``; the window accumulates locally across
+    all τ nodes with zero collectives and finishes once at the end of the
+    window via a single ``ordered_psum_scatter``.
 
     ``overlap`` (:data:`WINDOW_OVERLAP`): the loop runs two nodes per trip,
     folded in node order, and an odd last node after it; the program is
@@ -271,6 +314,7 @@ def _device_window_runner(tau_kernel, sharding, antihermitian, reduce, overlap=F
     cube itself.
     """
     grid = omega_axis is not None
+    deferred = (deferred_reduce is not None) and (not grid)
 
     def pinned(tree):
         return jax.tree.map(
@@ -287,14 +331,50 @@ def _device_window_runner(tau_kernel, sharding, antihermitian, reduce, overlap=F
             pack = dict(coeff, scal=coeff["scal"].at[0].multiply(a))
             return t, _on_shell_node_coefficients(pack, t)
 
-        def fold(acc, sigma, c):
-            if not grid:
-                return pinned(_on_shell_fold(acc, reduce(sigma), c))
-            if reduce is None:
-                return _omega_fold(acc, sigma, c, omega_axis)
-            return jax.tree.map(
-                lambda a, part: _omega_fold(a, part, c, omega_axis),
-                acc, reduce(sigma))
+        if deferred:
+            mesh = sharding.mesh
+            px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+            n_ranks = px * py
+            t_mats, t_diags = total
+            n_mat, n_cnt = len(t_mats), len(t_diags)
+            n_parent = int(t_mats[0].shape[1])
+            nb = int(t_mats[0].shape[2])
+            n_slot = int(t_diags[0].shape[0])
+            mat_loc_spec = P(None, ("x", "y"), None, None)
+            diag_loc_spec = P(None, ("x", "y"), None)
+            loc_specs = ((mat_loc_spec,) * n_mat, (diag_loc_spec,) * n_cnt)
+            out_specs = ((P(None, None, "x", "y"),) * n_mat, (P(None, None, "x", "y"),) * n_cnt)
+
+            def fold(acc, sigma, c):
+                sigma_spec = (P(("x", "y"), None, None) if sigma.ndim == 3
+                              else P(None, ("x", "y"), None, None))
+
+                def _fold_local(a, s_loc, c_loc):
+                    m_parts, d_parts = deferred_reduce(s_loc)
+                    rows, cols = c_loc[0][:, :, None], c_loc[0][:, None, :]
+                    mats = tuple(x + jnp.stack([rows * s, cols * s])
+                                 for x, s in zip(a[0], m_parts))
+                    diags = tuple(x + c_loc * d[None]
+                                  for x, d in zip(a[1], d_parts))
+                    return mats, diags
+
+                return jax.shard_map(
+                    _fold_local, mesh=mesh,
+                    in_specs=(loc_specs, sigma_spec, P()),
+                    out_specs=loc_specs, check_vma=False)(acc, sigma, c)
+
+            finish_window = jax.shard_map(
+                lambda zm, zd: _deferred_window_finish_local(zm, zd, px=px, py=py),
+                mesh=mesh, in_specs=loc_specs, out_specs=out_specs, check_vma=False)
+        else:
+            def fold(acc, sigma, c):
+                if not grid:
+                    return pinned(_on_shell_fold(acc, reduce(sigma), c))
+                if reduce is None:
+                    return _omega_fold(acc, sigma, c, omega_axis)
+                return jax.tree.map(
+                    lambda a, part: _omega_fold(a, part, c, omega_axis),
+                    acc, reduce(sigma))
 
         def one(i, acc):
             t, c = node(i)
@@ -324,6 +404,20 @@ def _device_window_runner(tau_kernel, sharding, antihermitian, reduce, overlap=F
 
         if grid:
             return _grid_window_tail(total, nodes, antihermitian, reduce, sharding, pinned)
+        if deferred:
+            z_zero = (
+                tuple(jax.lax.with_sharding_constraint(
+                    jnp.zeros((2, n_ranks * n_parent, nb, nb), m.dtype),
+                    NamedSharding(mesh, mat_loc_spec)) for m in t_mats),
+                tuple(jax.lax.with_sharding_constraint(
+                    jnp.zeros((n_slot, n_ranks * n_parent, nb), d.dtype),
+                    NamedSharding(mesh, diag_loc_spec)) for d in t_diags),
+            )
+            z_mats_loc, z_diags_loc = nodes(z_zero)
+            Z = finish_window(z_mats_loc, z_diags_loc)
+            if antihermitian:
+                return pinned(_on_shell_antihermitian(total, Z))
+            return pinned(jax.tree.map(lambda a, z: a + z, total, Z))
         if not antihermitian:
             return pinned(nodes(total))
         Z = nodes(pinned(jax.tree.map(jnp.zeros_like, total)))
@@ -367,7 +461,7 @@ class DeviceOmegaAccumulator:
     two large factors whose product is well conditioned.
     """
 
-    def __init__(self, request, *, carrier, shape, sharding, reduce):
+    def __init__(self, request, *, carrier, shape, sharding, reduce, deferred_reduce=None):
         """``request`` (``gw.ppm_sigma.OnShellRequest``): its parent-row tables
         and frequency list (the windows' ``omega_indices`` index it), padded
         here to the band ``carrier``.  ``reduce`` returns the kept matrices
@@ -377,6 +471,7 @@ class DeviceOmegaAccumulator:
         :meth:`finalize` returns that pair."""
         self._sharding = sharding
         self._reduce = reduce
+        self._deferred_reduce = deferred_reduce
         self._omega_axis = None
         self._replicated = NamedSharding(sharding.mesh, P())
         from lxkit import device_vendor
@@ -415,6 +510,7 @@ class DeviceOmegaAccumulator:
         self = cls.__new__(cls)
         self._sharding = sharding
         self._reduce = reduce
+        self._deferred_reduce = None
         self._replicated = NamedSharding(sharding.mesh, P())
         from lxkit import device_vendor
         self._gpu = device_vendor(sharding.mesh.devices.flat[0]) in ("cuda", "rocm")
@@ -599,7 +695,7 @@ class DeviceOmegaAccumulator:
         """Run (or, ``compile_only``, compile) one window from its device operands."""
         run = _device_window_runner(
             tau_kernel, self._sharding, bool(antihermitian), self._reduce,
-            bool(overlap) and self._gpu, self._omega_axis)
+            bool(overlap) and self._gpu, self._omega_axis, self._deferred_reduce)
         coeff = pack if self.is_grid else dict(pack, omega=self._omega)
         arguments = (self._total, tuple(tau_arguments), t_pad, coeff, n_active, active_count)
         key = (run, jax.tree.structure(arguments),

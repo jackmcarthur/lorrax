@@ -123,7 +123,9 @@ class Dissipator(NamedTuple):
 
 def dissipator(gamma, src, *, eigh=None) -> Dissipator:
     """The :class:`Dissipator` of total rate ``gamma`` and source ``src`` (eigh per leading index)."""
-    eigh = jnp.linalg.eigh if eigh is None else eigh
+    if eigh is None:
+        from distrib_la import eigh_local
+        eigh = eigh_local
     vals, vecs = eigh(hermitian_part(gamma))
     return Dissipator(vecs=vecs, vals=vals, source=dagger(vecs) @ src @ vecs)
 
