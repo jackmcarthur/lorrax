@@ -23,8 +23,11 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(allow_abbrev=False,
         description="Weighted k-means for ISDF sampling points.",
     )
-    p.add_argument("n_centroids", type=int,
-                   help="Number of centroids N_c (required).")
+    p.add_argument("n_centroids", type=count_argument,
+                   help="Number of centroids N_c, or 'auto': the count rule's "
+                        "number for --tolerance (refined points with "
+                        "--refine coulomb, unrefined otherwise), from the "
+                        "band windows, the atoms and the semicore count.")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--plot", action="store_true",
                    help="Emit a 3D matplotlib plot of centroids over ρ "
@@ -103,6 +106,17 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Coulomb probes per q of --refine coulomb: P - 1 "
                         "random, 1 on the largest v_q(G) (default 16). "
                         "--seed seeds them.")
+    p.add_argument("--tolerance", type=int, choices=(1, 5, 10), default=5,
+                   metavar="MEV",
+                   help="RMS error of the bare exchange, in meV, that the "
+                        "count rule aims at: 5 (default), 1 or 10. Sets the "
+                        "predicted N in kmeans.out and the N of 'auto'; an "
+                        "explicit count is used as given.")
+    p.add_argument("--semicore-bands", type=int, default=None, metavar="N",
+                   help="Count rule: spinor bands of shells below the atoms' "
+                        "outermost s shells (N_sc). Default: the file's "
+                        "electrons minus the atoms' outer-shell electrons; "
+                        "give it for a charged cell.")
     return p
 
 
@@ -151,8 +165,11 @@ from .kmeans_isdf import (
     _restore_orbit_pool,
 )
 from .production_output import (
+    AUTO_COUNT,
     KMEANS_STAGES,
     centroid_budget,
+    count_argument,
+    count_rule_lines,
     format_centroid_header,
     kmeans_results_lines,
     kmeans_settings_rows,
@@ -338,6 +355,24 @@ def _resolve_symmetry(args, wfn):
     return None, None, None, 1, False
 
 
+def _count_rule(args, wfn):
+    """``(rule, species)`` of :mod:`centroid.count_rule` for this run's
+    windows and ``--tolerance``, or ``None`` in current mode (the rule is the
+    charge channel's)."""
+    if args.density_mode == "current":
+        return None
+    from .count_rule import count_rule_for_windows
+    resolve_sigma_ncond(args, wfn, log.debug)
+    left, right, _ = prune_band_ranges(args, *_resolve_sigma_window(args, wfn))
+    return count_rule_for_windows(
+        left=left, right=right, nspinor=int(wfn.nspinor),
+        n_occ_bands=int(wfn.nelec),
+        n_electrons=float(getattr(wfn, "num_electrons", np.nan)),
+        atomic_numbers=[int(z) for z in np.asarray(wfn.atom_types)],
+        tolerance_mev=int(args.tolerance),
+        n_semicore=getattr(args, "semicore_bands", None))
+
+
 def _resolve_weight(args, wfn, sym, R, tau, dist_mesh=None):
     """Build the feature-row norm used by both k-means and pruning.
 
@@ -515,19 +550,29 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
     row = stage_row if stages is not None else _NoStages.row
     stages = stages if stages is not None else _NoStages()
 
-    N_c = int(args.n_centroids)
     oversample = float(args.oversample)
-    M_cand = int(np.ceil(N_c * oversample)) if oversample > 1.0 else N_c
-    if M_cand != N_c:
-        log.debug(f"Over-sampling: k-means M = {M_cand}, prune to "
-                  f"n_centroids = {N_c} (ratio {oversample:g})")
-    else:
-        log.debug(f"Using n_centroids = {N_c} clusters (no pruning)")
-
     stages.begin(1, "Feature weight", name="centroid.feature_weight")
     with timing.section("setup.wfn_io"):
         wfn = WfnLoader(wfn_path)
         sym = wfn.symmetry()
+
+        auto = args.n_centroids == AUTO_COUNT
+        if auto:
+            # The count rule's number for the windows this run resolves; from
+            # here on the run is the same as one given that count.
+            rule, _ = _count_rule(args, wfn)
+            refined = getattr(args, "refine", "none") == "coulomb"
+            args.n_centroids = rule.predicted(refined)
+            row("count", f"auto: {args.n_centroids} = the count rule at "
+                         f"{rule.tolerance_mev} meV for "
+                         f"{'refined' if refined else 'unrefined'} points")
+        N_c = int(args.n_centroids)
+        M_cand = int(np.ceil(N_c * oversample)) if oversample > 1.0 else N_c
+        if M_cand != N_c:
+            log.debug(f"Over-sampling: k-means M = {M_cand}, prune to "
+                      f"n_centroids = {N_c} (ratio {oversample:g})")
+        else:
+            log.debug(f"Using n_centroids = {N_c} clusters (no pruning)")
 
         n_rtot = int(np.prod(wfn.fft_grid))
         if N_c > n_rtot:
@@ -692,7 +737,7 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
         weight=weight, weight_label=weight_label,
         weight_band_ranges=weight_band_ranges, M_cand=M_cand,
         orbit_aware=orbit_aware, n_sym=n_sym, fft_grid=fft_grid, N_c=N_c,
-        lattice=lattice, refine=receipt)
+        lattice=lattice, refine=receipt, auto=auto)
 
 
 def orbit_kmeans_points(wfn_path, n_points: int, *, fit_window, seed: int = 0):
@@ -838,12 +883,17 @@ def _select_and_report(args, run, stages):
         timing.report(title="--- kmeans_cli timing (s) ---",
                       wall=selection_wall)
 
+    counted = _count_rule(args, wfn)
+    if counted is not None:
+        report.emit_lines(count_rule_lines(
+            counted[0], species=counted[1], written=n_unique,
+            refined=sel.refine is not None, budget=budget, auto=sel.auto))
     report.emit_lines(kmeans_results_lines(
         requested=N_c, candidates=M_cand, pool=n_pool, written=n_unique,
         out_file=out_file, orbit_aware=orbit_aware, n_sym=n_sym,
         windows=(prune_left, prune_right), window_label=prune_label,
         density_mode=args.density_mode, prune_rank=prune_rank,
-        unpicked=unpicked, budget=budget, lattice=sel.lattice, fft_grid=fft_grid))
+        unpicked=unpicked, lattice=sel.lattice, fft_grid=fft_grid))
 
     if args.plot:
         from .kmeans_plot import plot_density_and_centroids, interpolate_density
