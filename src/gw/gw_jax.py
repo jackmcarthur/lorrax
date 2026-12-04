@@ -1101,7 +1101,7 @@ def _run_oneshot_sigma(
 
 
 def _fast_host_array(arr):
-    """Zero-copy for NumPy, local-shard read for replicated JAX arrays, else np.asarray."""
+    """Zero-copy for NumPy, local-shard read for replicated JAX arrays, else gather_to_host."""
     if isinstance(arr, np.ndarray):
         return arr
     sh = getattr(arr, "sharding", None)
@@ -1109,7 +1109,10 @@ def _fast_host_array(arr):
         shards = getattr(arr, "addressable_shards", None)
         if shards:
             return np.asarray(shards[0].data)
-    return np.asarray(arr)
+    if getattr(arr, "is_fully_addressable", True):
+        return np.asarray(arr)
+    from common.collectives import gather_to_host
+    return np.asarray(gather_to_host(arr))
 
 
 def _batched_static_diags_to_host(arrays, mesh_xy):
