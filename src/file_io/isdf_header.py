@@ -296,6 +296,31 @@ def refuse_isdf_lattice(recorded, expected, where) -> None:
             "fitted with this run's centroid file, or refit.")
 
 
+def require_centroid_rows(group, rows, lattice, fft_grid) -> None:
+    """Refuse a header group that was not made with these centroid rows.
+
+    ``group``: an open header group holding ``centroids``
+    (:func:`write_centroid_coordinates`); ``rows`` (n_mu, 3) integers on
+    ``lattice`` ``(M1, M2, M3)``.  The file's lattice and its rows must both
+    be the run's: the same integers on another lattice are other points.
+    """
+    centroids = group['centroids']
+    where = f"{group.file.filename}:{group.name}"
+    refuse_isdf_lattice(centroids.attrs.get('centroid_lattice'),
+                        off_box_lattice(lattice, fft_grid), where)
+    got = np.asarray(centroids['r_mu_fft_idx'][:], dtype=np.int64)
+    want = np.asarray(rows, dtype=np.int64)
+    if got.shape != want.shape or not np.array_equal(got, want):
+        raise ValueError(
+            f"GATE isdf_centroid_lattice: got: {where} with {got.shape[0]} "
+            f"centroid rows that are not this run's {want.shape[0]} rows on "
+            f"the lattice {tuple(int(v) for v in lattice)}; want: the same "
+            "rows in the same order; why: the tensors are indexed by "
+            "centroid, so another set makes every element a different "
+            "quantity; fix: use the tensor file fitted with this run's "
+            "centroid file, or refit.")
+
+
 # ---------------------------------------------------------------------------
 # Attribute binder (drop-in isdf_header surface for reader objects)
 # ---------------------------------------------------------------------------

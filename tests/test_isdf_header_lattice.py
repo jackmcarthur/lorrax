@@ -8,7 +8,8 @@ import h5py
 import numpy as np
 import pytest
 
-from file_io.isdf_header import IsdfHeader, off_box_lattice, write_isdf_header
+from file_io.isdf_header import (
+    IsdfHeader, off_box_lattice, require_centroid_rows, write_isdf_header)
 from file_io.restart_bundle import read_isdf_header
 from zeta_loader import probe_zeta_file
 
@@ -55,3 +56,16 @@ def test_header_records_an_off_box_lattice_and_readers_check_it(tmp_path):
         read_isdf_header(box, centroid_lattice=FINE)
     with pytest.raises(ValueError, match=refusal):
         read_isdf_header(fine, centroid_lattice=(24, 20, 36))
+
+    # The check of a header group against a run's rows: the set it was made
+    # with passes; one row one step away, or the same integers read as box
+    # cells, is refused.
+    moved = rows.copy()
+    moved[0, 2] += 1
+    with h5py.File(fine, "r") as f:
+        require_centroid_rows(f["isdf_header"], rows, FINE, BOX)
+        for other, lattice in ((moved, FINE), (rows, BOX)):
+            with pytest.raises(ValueError, match=refusal):
+                require_centroid_rows(f["isdf_header"], other, lattice, BOX)
+    with h5py.File(box, "r") as f:
+        require_centroid_rows(f["isdf_header"], cells, BOX, BOX)
