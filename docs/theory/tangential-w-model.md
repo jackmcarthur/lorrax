@@ -813,3 +813,17 @@ The positive line uses unit right singular vectors. The reflected line uses \(WQ
 Both traces are invariant under rotations within exactly degenerate measured subspaces. Independent identical copies repeat the covariance in direct sum. Repeating the sample and pole budgets therefore preserves each copy's fitted response when the cut retains complete multiplets. This objective measures a projection error on the sampled states. Quasiparticle errors depend additionally on the transfer energies and broadening.
 
 For an ordered charge response the sampled state has two components, $v$ and $w=Tv$, where $T$ is the signed excitation operator. Let $g_v=\sum_I\|v\|^2$, $g_w=\sum_I\|w\|^2$, and $\nu_I^2=g_w/g_v$. The common output strength is $p_I=(\|B^\dagger w_I\|_F^2+\nu_I^2\|B^\dagger v_I\|_F^2)/g_v$. The factor $\nu_I^2$ gives both terms the same dimensions. The ordered Ritz pencil then uses its native paired positive- and negative-frequency construction.
+
+### Optical quasiparticle window
+
+For reciprocal charge screening, `sigma_w_accuracy = optical` takes the band energies, occupations, self-energy broadening and the requested accuracy window. Its default window is $E_F\pm 2.5$ eV. The frequency sampling accounts for the full set of external bands in the quasiparticle Hamiltonian. Slabs use the full frequency row. Bulk systems use compact sampling. In a monolayer MoS₂ benchmark with 640 centroids and 0.25 eV broadening, the full 40-site fit gave 4.07 meV mean absolute optical energy error. The 36-site parent already gave 5.35 meV.
+
+Let $L$ cover both window edges and the largest allowed on-shell energy transfer from the window for occupied or empty intermediate states. A partially occupied level can contribute to either branch. The near poles through $L+2\eta$ are copied for each momentum. For each remaining parent pole $\Omega_j$ with positive residue factor $b_j$, set $a_j=b_j/\sqrt{2\Omega_j}$ and form
+
+$$
+X_{ij}=\frac{a_i^\dagger a_j}{\Omega_i+\Omega_j-2L}.
+$$
+
+Find the smallest whole-eigenspace prefix of $X$ containing 99.9% of its trace at each momentum. The largest resulting total pole count sets the common array width. Fill that width at each momentum with complete eigenspaces, project the far-pole Hamiltonian into their span and diagonalize it. Each momentum gets a positive real-pole expansion in the ordinary file format. The absolute change to the positive branch of the fitted interaction at transfer energies with real part at most $L$ is bounded in operator norm by twice the sum of the omitted eigenvalues of $X$. The fraction of trace alone has no units of quasiparticle energy.
+
+In one-shot AgI with 1,398 centroids, 26 sampled frequencies and 337–338 delivered poles gave 3.58 meV mean absolute error against contour deformation over the 822 levels in this window. At 0.25 eV broadening the 95th percentile was 4.70 meV and the maximum was 5.28 meV. Larger energy windows, metallic screening, and imaginary self-energies require independent qualification. Time-reversal-broken charge screening needs the signed construction in section 6.

@@ -77,11 +77,19 @@ Optional
 {: .kw-values }
 
 ### `sigma_w_accuracy` {: .kw data-type="enum" data-default="production" }
-Sampling and pole budget for `compute_mode = tangential`. `production` is the default. `compact` chooses a smaller set of frequencies and a pole budget from the centroid count. `compact_narrow` also moves samples closer to the real axis for reciprocal charge screening. `relaxed` sets an omitted `sigma_quadrature_eps` to `5e-4`. See the [tested energy windows and broadenings](../../theory/tangential-w.md#sup-line).
+Frequency and spatial resolution of the shared-pole model. The default is `production`.
+
+Under `compute_mode = tangential`, `compact` selects a subset of the computed frequency line and budgets poles from the centroid count. `compact_narrow` adjusts the line height for reciprocal charge screening at small broadening. `optical` further compresses the high-energy poles for an interval around the Fermi level. Its accuracy has been tested for one-shot optical quasiparticle energies in insulators. `relaxed` sets an omitted `sigma_quadrature_eps` to `5e-4`. See the [tested energy windows and broadenings](../../theory/tangential-w.md#sup-line).
 {: .kw-details }
 
-`production` `compact` `compact_narrow` `relaxed`
+`production` `compact` `compact_narrow` `optical` `relaxed`
 {: .kw-values }
+
+### `sigma_w_qp_window_ev` {: .kw data-type="string" data-default="-2.5:2.5" }
+Energy interval for optical quasiparticle accuracy, in eV relative to the self-energy Fermi reference.
+
+Use with `sigma_w_accuracy = optical`. The default interval extends 2.5 eV on either side. The sampled self-energy output grid and the Hamiltonian still cover the requested external bands. The code chooses the screening frequencies and a common pole-array width across momenta. See the [optical pole prescription](https://github.com/jackmcarthur/lorrax/blob/main/docs/theory/tangential-w-model.md#optical-quasiparticle-window).
+{: .kw-details }
 
 ### `sigma_frequency_integration` {: .kw data-type="enum" data-default="pole_model" }
 Frequency integration of $\Sigma^c$.
