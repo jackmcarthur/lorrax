@@ -327,9 +327,8 @@ def trs_project_self_negative_q_rows(operator, q_full_idx, *, kgrid):
             "GATE trs_fixed_q_projector: operator_q_extent got: "
             f"{int(operator.shape[0])}; want: q_full_idx extent={n_rows}; "
             "why: the projector mask must address every operator q row.")
-    mask = jnp.asarray(fixed).reshape((n_rows,) + (1,) * (operator.ndim - 1))
-    projected = 0.5 * (operator + jnp.conj(operator))
-    return jnp.where(mask, projected, operator)
+    mask = np.asarray(fixed).reshape((n_rows,) + (1,) * (operator.ndim - 1))
+    return _trs_project_fn()(operator, mask)
 
 
 # Compiled kernels are cached on nothing but their own identity, because
@@ -342,36 +341,40 @@ def trs_project_self_negative_q_rows(operator, q_full_idx, *, kgrid):
 _JIT_CACHE: dict = {}
 
 
-def _anti_trs_stats_fn():
-    fn = _JIT_CACHE.get("anti_trs")
+def _trs_project_fn():
+    fn = _JIT_CACHE.get("trs_project")
     if fn is None:
         import jax
         import jax.numpy as jnp
 
         @jax.jit
         def fn(a, mask):
-            anti = jnp.where(mask, jnp.abs(a - jnp.conj(a)), 0.0)
-            return jnp.stack([
-                jnp.max(anti).astype(jnp.float64),
-                jnp.max(jnp.abs(a)).astype(jnp.float64),
-            ])
+            return jnp.where(mask, 0.5 * (a + jnp.conj(a)), a)
 
-        _JIT_CACHE["anti_trs"] = fn
+        _JIT_CACHE["trs_project"] = fn
     return fn
 
 
-def _fixed_q_anti_trs_residual(operator, fixed_mask):
-    """``[max|A − conj(A)| on Θ-fixed rows, max|A|]`` — one reduction.
+def _project_and_stats_fn():
+    """Fused fixed-q Θ projection + ``[max|A − conj(A)| on Θ-fixed rows, max|A|]``."""
+    fn = _JIT_CACHE.get("project_and_stats")
+    if fn is None:
+        import jax
+        import jax.numpy as jnp
 
-    The number the projector is about to delete.  TASTE's calibration rule
-    is that one never repairs a downstream object to make an identity
-    true; the projector is kept because at a one-element orbit it is the
-    exact group average and not a repair, but the size of what it removes
-    is evidence and is reported rather than discarded.
-    """
-    mask = np.asarray(fixed_mask).reshape(
-        (int(fixed_mask.size),) + (1,) * (operator.ndim - 1))
-    return _anti_trs_stats_fn()(operator, mask)
+        @jax.jit
+        def fn(a, mask):
+            conj_a = jnp.conj(a)
+            out = jnp.where(mask, 0.5 * (a + conj_a), a)
+            anti = jnp.where(mask, jnp.abs(a - conj_a), 0.0)
+            stats = jnp.stack([
+                jnp.max(anti).astype(jnp.float64),
+                jnp.max(jnp.abs(a)).astype(jnp.float64),
+            ])
+            return out, stats
+
+        _JIT_CACHE["project_and_stats"] = fn
+    return fn
 
 
 def _covariance_residual_fn():
@@ -449,6 +452,10 @@ def _little_group_operations(q_full_idx, *, kgrid, sym_mats_k,
 
 
 _LITTLE_GROUP_PROJECTORS = {}
+_LITTLE_GROUP_FAST_CACHE = {}
+_LITTLE_GROUP_FAST_CACHE_MAX = 64
+_LG_PAIR_CHUNK = 16
+_LG_GEN_CHUNK = 8
 
 #: Streaming bytes one extra segment's dispatches cost (its sub-batch gather,
 #: scatter and loop launch); the segment planner weighs it against the tile
@@ -456,8 +463,96 @@ _LITTLE_GROUP_PROJECTORS = {}
 _SEGMENT_OVERHEAD_BYTES = 64 * 2**20
 
 
+def _pack_op_chunks(entries, chunk_cap: int):
+    """Pack variable-length per-parent op lists into uniform-width chunks."""
+    if not entries:
+        return None
+    width = min(chunk_cap, max(int(e[1].size) for e in entries))
+    p_idx, ops, mask, extra_rows = [], [], [], []
+    for p, op_arr, scale, extra in entries:
+        for k0 in range(0, int(op_arr.size), width):
+            sub = op_arr[k0:k0 + width]
+            o = np.zeros(width, dtype=np.int32)
+            o[:sub.size] = sub
+            m = np.zeros(width, dtype=np.float64)
+            m[:sub.size] = scale
+            p_idx.append(p)
+            ops.append(o)
+            mask.append(m)
+            extra_rows.append(extra)
+    return (
+        np.asarray(p_idx, dtype=np.int32),
+        np.asarray(ops, dtype=np.int32),
+        np.asarray(mask, dtype=np.float64),
+        extra_rows,
+    )
+
+
+def _plan_local_little_group(stabilizers, qfrac, *, nsp, local_x, local_y, wraps):
+    """Chunked host tables for shard-local little-group projection.
+
+    Parents at self-negative q (``2*q in Z^3``) whose unitary and antiunitary
+    stabilizers pair one-to-one with identical local maps and wrap parities
+    satisfy ``W_lg == Wt_lg`` with real ``+/-1`` phase signs, halving both the
+    stabilizer count and output work (4x fewer tile transforms).  Remaining
+    parents pack unitary and antiunitary chunks separately so both ``(W, Wt)``
+    share one gather index and one 1D phase pair per chunk, with L2-resident
+    per-parent source tiles and constant HLO size independent of panel width.
+    """
+    paired_entries = []
+    gen_entries = []
+    wraps_i64 = np.asarray(wraps, dtype=np.int64)
+    for p, rows in enumerate(stabilizers):
+        u_rows = rows[rows < nsp].astype(np.int32)
+        a_rows = rows[rows >= nsp].astype(np.int32)
+        scale = 1.0 / float(rows.size)
+        q2_f = 2.0 * qfrac[p]
+        is_trim = bool(np.allclose(q2_f, np.rint(q2_f), rtol=0.0, atol=1e-12))
+        paired = False
+        if is_trim and u_rows.size > 0 and u_rows.size == a_rows.size:
+            q2 = np.rint(q2_f).astype(np.int64)
+
+            def _sig(s):
+                par = ((wraps_i64[s] @ q2) & 1).astype(np.uint8)
+                return (local_x[s].tobytes(), local_y[s].tobytes(), par.tobytes())
+
+            a_bag = {}
+            for s in a_rows:
+                k = _sig(int(s))
+                a_bag[k] = a_bag.get(k, 0) + 1
+            paired = True
+            for s in u_rows:
+                k = _sig(int(s))
+                c = a_bag.get(k, 0)
+                if c == 0:
+                    paired = False
+                    break
+                a_bag[k] = c - 1
+        if paired:
+            paired_entries.append((p, u_rows, scale, np.rint(q2_f).astype(np.int32)))
+        else:
+            if u_rows.size > 0:
+                gen_entries.append((p, u_rows, scale, (qfrac[p], False)))
+            if a_rows.size > 0:
+                gen_entries.append((p, a_rows, scale, (qfrac[p], True)))
+
+    r_packed = _pack_op_chunks(paired_entries, _LG_PAIR_CHUNK)
+    c_packed = _pack_op_chunks(gen_entries, _LG_GEN_CHUNK)
+    return (
+        None if r_packed is None else (
+            r_packed[0], r_packed[1], r_packed[2],
+            np.asarray(r_packed[3], dtype=np.int32).reshape(-1, 3),
+        ),
+        None if c_packed is None else (
+            c_packed[0], c_packed[1], c_packed[2],
+            np.asarray([e[0] for e in c_packed[3]], dtype=np.float64).reshape(-1, 3),
+            np.asarray([e[1] for e in c_packed[3]], dtype=bool),
+        ),
+    )
+
+
 def _little_group_segments(counts, *, tile_bytes):
-    """Cheapest split of the projection steps into [lo, hi) segments.
+    """Cheapest split of the projection steps into [lo, hi) segments (nonlocal path).
 
     ``counts[p]`` is parent p's little-group order.  A segment transforms the
     parents with ``counts > lo`` for ``hi - lo`` steps (4 tile passes each); a
@@ -509,6 +604,10 @@ def little_group_projection_is_identity(q_full_idx, *, kgrid, sym_mats_k, sym_pe
     return all(rows.size == 1 and int(rows[0]) in identity for rows in stabilizers)
 
 
+def _frozen_ndarray(x):
+    return isinstance(x, np.ndarray) and x.flags.owndata and not x.flags.writeable
+
+
 def project_little_group_operator(
     operator, *, transposed_partner, q_full_idx, q_irr_frac, sym_mats_k,
     sym_perm, L_table, active_symmetry_rows, kgrid, n_sym_spatial, mesh,
@@ -528,16 +627,40 @@ def project_little_group_operator(
     row identities and q indexing, but does not discover a physical group.
     Numerical arrays remain dynamic operands of a cached callable.
 
-    One fixed-shape ``fori_loop`` streams into one parent-sized accumulator.
-    The canonical permutation backend uses volume-preserving all-to-all for
-    nonlocal endpoint maps; each matrix intermediate has at most b*M*M/P
-    entries on a rank. There is no operation axis on a matrix or factor.
-    Aggregate live memory still includes the inputs and permutation scratch.
+    For shard-local endpoint maps, a compact chunked ``lax.fori_loop``
+    precomputes 1D phases behind an ``optimization_barrier`` (zero FP64
+    ``sincos`` spills in the tile loop), halves paired-TRIM parents (real
+    ``+/-1`` signs, ``W == Wt``), and separates unitary/antiunitary chunks
+    without ``where(anti)`` tile copies.  Nonlocal endpoint maps use
+    volume-preserving all-to-all with precomputed 1D phases and ``unroll=1``;
+    each matrix intermediate has at most ``b*M*M/P`` entries on a rank.
 
     Applied pole by pole this is an average of PSD residue congruences, hence
     preserves positivity and the real poles. It changes the symmetry-breaking
     part of an approximate model; callers must measure that scientific change.
     """
+    shape = tuple(operator.shape)
+    if (len(shape) != 3 or shape[1] != shape[2]
+            or transposed_partner.shape != operator.shape
+            or transposed_partner.dtype != operator.dtype
+            or np.dtype(operator.dtype).kind != "c"):
+        raise ValueError("little-group projection requires matching complex square parent tiles")
+
+    # Fast O(1) lookup when the caller supplies immutable owned host tables
+    # (e.g. gw.qgrid_symmetry.tangential_operator_realizer), avoiding per-call
+    # .tobytes() hashing and stabilizer re-derivation on hot tau loops.
+    meta_args = (q_full_idx, q_irr_frac, sym_mats_k, sym_perm, L_table,
+                 active_symmetry_rows, active_mask)
+    can_fast = (all(_frozen_ndarray(a) for a in meta_args[:6])
+                and (active_mask is None or _frozen_ndarray(active_mask)))
+    fast_key = None
+    if can_fast:
+        fast_key = (shape, np.dtype(operator.dtype).str, mesh, int(n_sym_spatial),
+                    tuple(int(v) for v in kgrid), tuple(id(a) for a in meta_args))
+        hit = _LITTLE_GROUP_FAST_CACHE.get(fast_key)
+        if hit is not None and all(a is b for a, b in zip(meta_args, hit[0])):
+            return hit[1](operator, transposed_partner)
+
     import jax
     import jax.numpy as jnp
     from jax.sharding import PartitionSpec as P
@@ -546,12 +669,6 @@ def project_little_group_operator(
                        _permute_isdf_operator_axes_local,
                        certify_endpoint_locality)
 
-    shape = tuple(operator.shape)
-    if (len(shape) != 3 or shape[1] != shape[2]
-            or transposed_partner.shape != operator.shape
-            or transposed_partner.dtype != operator.dtype
-            or np.dtype(operator.dtype).kind != "c"):
-        raise ValueError("little-group projection requires matching complex square parent tiles")
     b, m, _ = shape
     qids, qfrac = np.asarray(q_full_idx), np.asarray(q_irr_frac)
     perm, wraps = np.asarray(sym_perm), np.asarray(L_table)
@@ -590,116 +707,154 @@ def project_little_group_operator(
             perm, mesh=mesh, mesh_axis=axis, active_mask=mask)
             for axis in ("x", "y")}
         px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
-        if (not all(c["is_local"] for c in certificates.values())
-                and m % (px*py)):
+        is_local = all(c["is_local"] for c in certificates.values())
+        if not is_local and m % (px*py):
             raise ValueError("little-group nonlocal operator carrier must already divide Px*Py")
         counts = np.asarray([rows.size for rows in stabilizers], dtype=np.int32)
         steps = int(counts.max())
-        ops = np.full((steps, b), identity[0], dtype=np.int32)
-        valid = np.zeros((steps, b), dtype=np.float64)
-        for parent, rows in enumerate(stabilizers):
-            ops[:rows.size, parent] = rows
-            valid[:rows.size, parent] = 1./rows.size
-        if steps == 1 and np.isin(ops[0], identity).all():
-            # Every stabilizer is the authenticated identity alone (identity rotation, identity
-            # source map, zero wraps, weight 1): the Reynolds average IS the pair.  Return it
-            # instead of a gather-and-phase pass over both tiles (Fe 4x4x4 noncollinear: 272 ms
-            # of 5.83 s Sigma GPU time, 2 x 24.9 MB per tau per rank; syn lane 2026-10-16).
-            # Same values; only the sign of an exact zero can differ from 1*(+0j) arithmetic.
+        if steps == 1 and all(int(rows[0]) in identity for rows in stabilizers):
             def identity_pair(plus, partner):
                 return plus, partner
             compiled = _LITTLE_GROUP_PROJECTORS[key] = identity_pair
-            return compiled(operator, transposed_partner)
-        # Steps run in segments; a segment [lo, hi) transforms only the parents
-        # whose group has operations past lo.  Padding every parent to the
-        # largest group made the loop cost n_parents x max|G_q| tile transforms
-        # instead of sum|G_q| (bcc 8^3: 2784 vs 430, ~37 ms of a Na tangential
-        # Sigma tau node).  Each parent still adds its operations in the same
-        # order, and a parent's padded steps add exact zeros, as before; the
-        # phase is formed over all parents.
-        segments = _little_group_segments(
-            counts, tile_bytes=16*m*m//(int(mesh.shape["x"])*int(mesh.shape["y"])))
+        else:
+            if is_local:
+                local_x = np.asarray(certificates["x"]["local_perm"], dtype=np.int32)
+                local_y = np.asarray(certificates["y"]["local_perm"], dtype=np.int32)
+                wraps_dev = (wraps.astype(np.int32)
+                             if (wraps.size == 0 or int(np.max(np.abs(wraps))) < (1 << 30))
+                             else wraps.astype(np.int64))
+                r_chunks, c_chunks = _plan_local_little_group(
+                    stabilizers, qfrac.astype(np.float64), nsp=nsp,
+                    local_x=local_x, local_y=local_y, wraps=wraps)
 
-        def local(plus, partner):
-            # This rank's tiles of the average and of its TRANSPOSE, the latter
-            # from the swapped pair in the same step (see
-            # _apply_unfold_phase_and_trs_local).
-            x, y = jax.lax.axis_index("x"), jax.lax.axis_index("y")
-            ml, nl = plus.shape[1:]
-            totals = (jnp.zeros_like(plus),)*2
-            # Up to 8 steps per loop trip.  One trip per step made every step
-            # its own pass over the accumulators and its own dispatch (Na 8^3
-            # at P4: 96 trips, ~10 ms of a ~30 ms Sigma tau node); unrolled,
-            # XLA fuses consecutive steps.  Each parent still adds its
-            # operations in the same order; the fused multiply-adds round
-            # differently (Na SC maps 1-2 move <= 0.13 meV, Fe 4^3 bitwise).
-            def unroll(lo, hi):
-                return max(1, min(8, hi - lo))
+                def local(plus, partner):
+                    x, y = jax.lax.axis_index("x"), jax.lax.axis_index("y")
+                    ml, nl = int(plus.shape[1]), int(plus.shape[2])
+                    cdtype, rdtype = plus.dtype, jnp.finfo(plus.dtype).dtype
+                    lx_all = jax.lax.dynamic_slice_in_dim(jnp.asarray(local_x), x*ml, ml, axis=1)
+                    ly_all = jax.lax.dynamic_slice_in_dim(jnp.asarray(local_y), y*nl, nl, axis=1)
+                    wx_all = jax.lax.dynamic_slice_in_dim(jnp.asarray(wraps_dev), x*ml, ml, axis=1)
+                    wy_all = jax.lax.dynamic_slice_in_dim(jnp.asarray(wraps_dev), y*nl, nl, axis=1)
+                    w_out = jnp.zeros((b, ml, nl), cdtype)
 
-            for lo, hi, members in segments:
-                whole = len(members) == b
-                sel = None if whole else jnp.asarray(members, dtype=jnp.int32)
-                sub_plus = plus if whole else plus[sel]
-                sub_partner = partner if whole else partner[sel]
-                # The segment's own operation and weight rows, host constants.
-                sub_ops = ops if whole else ops[:, list(members)]
-                sub_valid = valid if whole else valid[:, list(members)]
+                    if r_chunks is not None:
+                        r_p, r_ops, r_mask, r_q2 = r_chunks
+                        r_p_a, r_ops_a = jnp.asarray(r_p), jnp.asarray(r_ops)
+                        r_mask_a = jnp.asarray(r_mask, dtype=rdtype)
+                        r_q2_a = jnp.asarray(r_q2, dtype=wx_all.dtype)
+                        neg1, pos1 = jnp.asarray(-1.0, rdtype), jnp.asarray(1.0, rdtype)
+                        sx_all = jnp.where((jnp.einsum("csmi,ci->csm", wx_all[r_ops_a], r_q2_a) & 1) != 0,
+                                           neg1, pos1) * r_mask_a[:, :, None]
+                        sy_all = jnp.where((jnp.einsum("csni,ci->csn", wy_all[r_ops_a], r_q2_a) & 1) != 0,
+                                           neg1, pos1)
+                        sx_all, sy_all = jax.lax.optimization_barrier((sx_all, sy_all))
 
-                def step(index, accs, sel=sel, sub_plus=sub_plus, sub_partner=sub_partner,
-                         sub_ops=sub_ops, sub_valid=sub_valid):
-                    rows_all = jnp.asarray(ops)[index]
-                    phase = jnp.exp(2j*jnp.pi*jnp.einsum(
-                        "qi,qmi->qm", jnp.asarray(qfrac), jnp.asarray(wraps)[rows_all]))
-                    rows = jnp.asarray(sub_ops)[index]
-                    weight = jnp.asarray(sub_valid)[index]
-                    if sel is not None:
-                        phase = phase[sel]
-                    anti = rows >= nsp
-                    selected_perm = jnp.asarray(perm)[rows]
-                    left = certificates["x"]["local_perm"]
-                    right = certificates["y"]["local_perm"]
-                    phase_x = jax.lax.dynamic_slice_in_dim(phase, x*ml, ml, axis=1)
-                    phase_y = jax.lax.dynamic_slice_in_dim(phase, y*nl, nl, axis=1)
-                    out = []
-                    for transposed, acc in zip((False, True), accs):
-                        source = (jnp.where(anti[:, None, None], sub_plus, sub_partner)
-                                  if transposed else
-                                  jnp.where(anti[:, None, None], sub_partner, sub_plus))
-                        transformed = _permute_isdf_operator_axes_local(
-                            source, selected_perm, selected_perm, mesh_x=px, mesh_y=py,
-                            left_local_source_map=(None if left is None else jnp.asarray(left)[rows]),
-                            right_local_source_map=(None if right is None else jnp.asarray(right)[rows]))
-                        transformed = _apply_unfold_phase_and_trs_local(
-                            transformed, phase_x, phase_y, anti, pair_transpose=True,
-                            transposed=transposed)
-                        out.append(acc + weight[:, None, None]*transformed)
-                    return tuple(out)
-                if whole:
-                    totals = jax.lax.fori_loop(lo, hi, step, totals, unroll=unroll(lo, hi))
-                else:
-                    parts = jax.lax.fori_loop(lo, hi, step, tuple(t[sel] for t in totals),
-                                              unroll=unroll(lo, hi))
-                    # Members are sorted and unique (flatnonzero).  Unmarked,
-                    # XLA GPU expanded this overwrite into a loop of one tile
-                    # copy per member.
-                    totals = tuple(t.at[sel].set(v, indices_are_sorted=True, unique_indices=True)
-                                   for t, v in zip(totals, parts))
-            return totals
+                        def _paired_step(c, acc):
+                            p, ops_c = r_p_a[c], r_ops_a[c]
+                            sf = jax.lax.optimization_barrier((plus[p] + partner[p]).reshape(-1))
+                            idx = (lx_all[ops_c][:, :, None]*nl + ly_all[ops_c][:, None, :]).reshape(-1)
+                            g = jnp.take_along_axis(sf, idx, axis=0, mode="promise_in_bounds").reshape(ops_c.shape[0], ml, nl)
+                            chunk = jnp.sum(g * (sx_all[c][:, :, None] * sy_all[c][:, None, :]), axis=0)
+                            return acc.at[p].set(acc[p] + chunk)
 
-        # The average's transpose is the average of the swapped pair,
-        # (T_s W)^T = T'_s(W^T, W), formed on every rank's own tile in the
-        # same step: no transpose exchange, so diagonal and off-diagonal ranks
-        # do equal work (an exchange moves the off-diagonal tiles while the
-        # diagonal ranks copy theirs and wait, claim 2954).  Bitwise the
-        # exchanged transpose when the partner is the operator's exact
-        # transpose.  Nonlocal maps route both through the same all-to-all.
-        pair = shard_map(local, mesh=mesh, in_specs=(P(None, "x", "y"),)*2,
-                         out_specs=(P(None, "x", "y"),)*2, check_vma=False)
+                        w_out = jax.lax.fori_loop(0, int(r_p.size), _paired_step, w_out)
 
-        @jax.jit
-        def project(plus, partner):
-            return pair(plus, partner)
-        compiled = _LITTLE_GROUP_PROJECTORS[key] = project
+                    wt_out = w_out
+                    if c_chunks is not None:
+                        c_p, c_ops, c_mask, c_q, c_anti = c_chunks
+                        c_p_a, c_ops_a, c_anti_a = jnp.asarray(c_p), jnp.asarray(c_ops), jnp.asarray(c_anti)
+                        c_q_a = jnp.asarray(c_q, dtype=jnp.float64)
+                        phx_all = (jnp.exp(2j*jnp.pi*jnp.einsum("csmi,ci->csm", wx_all[c_ops_a], c_q_a))
+                                   * jnp.asarray(c_mask, dtype=jnp.float64)[:, :, None]).astype(cdtype)
+                        phy_all = jnp.exp(2j*jnp.pi*jnp.einsum("csni,ci->csn", wy_all[c_ops_a], c_q_a)).astype(cdtype)
+                        phx_all, phy_all = jax.lax.optimization_barrier((phx_all, phy_all))
+
+                        def _gen_step(c, state):
+                            w_acc, wt_acc = state
+                            p, ops_c = c_p_a[c], c_ops_a[c]
+                            sf_p, sf_t = jax.lax.optimization_barrier((plus[p].reshape(-1), partner[p].reshape(-1)))
+                            idx = (lx_all[ops_c][:, :, None]*nl + ly_all[ops_c][:, None, :]).reshape(-1)
+                            gp = jnp.take_along_axis(sf_p, idx, axis=0, mode="promise_in_bounds").reshape(ops_c.shape[0], ml, nl)
+                            gt = jnp.take_along_axis(sf_t, idx, axis=0, mode="promise_in_bounds").reshape(ops_c.shape[0], ml, nl)
+                            phx, phy, is_anti = phx_all[c], phy_all[c], c_anti_a[c]
+                            d_plus = jnp.sum(phx[:, :, None] * gp * jnp.conj(phy)[:, None, :], axis=0)
+                            d_trans = jnp.sum(jnp.conj(phx)[:, :, None] * gt * phy[:, None, :], axis=0)
+                            dw = jnp.where(is_anti, d_trans, d_plus)
+                            dwt = jnp.where(is_anti, d_plus, d_trans)
+                            return w_acc.at[p].set(w_acc[p] + dw), wt_acc.at[p].set(wt_acc[p] + dwt)
+
+                        w_out, wt_out = jax.lax.fori_loop(0, int(c_p.size), _gen_step, (w_out, wt_out))
+                    return w_out, wt_out
+            else:
+                ops = np.full((steps, b), identity[0], dtype=np.int32)
+                valid = np.zeros((steps, b), dtype=np.float64)
+                for parent, rows in enumerate(stabilizers):
+                    ops[:rows.size, parent] = rows
+                    valid[:rows.size, parent] = 1./rows.size
+                segments = _little_group_segments(counts, tile_bytes=16*m*m//(px*py))
+                left_a = None if certificates["x"]["local_perm"] is None else np.asarray(certificates["x"]["local_perm"], dtype=np.int32)
+                right_a = None if certificates["y"]["local_perm"] is None else np.asarray(certificates["y"]["local_perm"], dtype=np.int32)
+                perm_a = np.asarray(perm, dtype=np.int32)
+                wraps_f64, qfrac_f64 = np.asarray(wraps, dtype=np.float64), np.asarray(qfrac, dtype=np.float64)
+
+                def local(plus, partner):
+                    x, y = jax.lax.axis_index("x"), jax.lax.axis_index("y")
+                    ml, nl = int(plus.shape[1]), int(plus.shape[2])
+                    cdtype, rdtype = plus.dtype, jnp.finfo(plus.dtype).dtype
+                    wx_all = jax.lax.dynamic_slice_in_dim(jnp.asarray(wraps_f64), x*ml, ml, axis=1)
+                    wy_all = jax.lax.dynamic_slice_in_dim(jnp.asarray(wraps_f64), y*nl, nl, axis=1)
+                    totals = (jnp.zeros_like(plus),)*2
+                    for lo, hi, members in segments:
+                        whole = len(members) == b
+                        sel = None if whole else jnp.asarray(members, dtype=jnp.int32)
+                        sub_plus = plus if whole else plus[sel]
+                        sub_partner = partner if whole else partner[sel]
+                        seg_ops_a = jnp.asarray(ops[lo:hi] if whole else ops[lo:hi, list(members)])
+                        seg_valid_a = jnp.asarray(valid[lo:hi] if whole else valid[lo:hi, list(members)], dtype=rdtype)
+                        seg_q_a = jnp.asarray(qfrac_f64 if whole else qfrac_f64[list(members)])
+                        # Precompute 1D phases per segment behind a barrier (no FP64 sincos in tile loop).
+                        seg_phx = jnp.exp(2j*jnp.pi*jnp.einsum("qi,sqmi->sqm", seg_q_a, wx_all[seg_ops_a])).astype(cdtype)
+                        seg_phy = jnp.exp(2j*jnp.pi*jnp.einsum("qi,sqni->sqn", seg_q_a, wy_all[seg_ops_a])).astype(cdtype)
+                        seg_phx, seg_phy = jax.lax.optimization_barrier((seg_phx, seg_phy))
+
+                        def step(step_idx, accs, sub_plus=sub_plus, sub_partner=sub_partner,
+                                 seg_ops_a=seg_ops_a, seg_valid_a=seg_valid_a,
+                                 seg_phx=seg_phx, seg_phy=seg_phy):
+                            rows, weight = seg_ops_a[step_idx], seg_valid_a[step_idx]
+                            anti, selected_perm = rows >= nsp, jnp.asarray(perm_a)[rows]
+                            phase_x, phase_y = seg_phx[step_idx], seg_phy[step_idx]
+                            out = []
+                            for transposed, acc in zip((False, True), accs):
+                                source = (jnp.where(anti[:, None, None], sub_plus, sub_partner) if transposed
+                                          else jnp.where(anti[:, None, None], sub_partner, sub_plus))
+                                transformed = _permute_isdf_operator_axes_local(
+                                    source, selected_perm, selected_perm, mesh_x=px, mesh_y=py,
+                                    left_local_source_map=(None if left_a is None else jnp.asarray(left_a)[rows]),
+                                    right_local_source_map=(None if right_a is None else jnp.asarray(right_a)[rows]))
+                                transformed = _apply_unfold_phase_and_trs_local(
+                                    transformed, phase_x, phase_y, anti, pair_transpose=True, transposed=transposed)
+                                out.append(acc + weight[:, None, None]*transformed)
+                            return tuple(out)
+                        if whole:
+                            totals = jax.lax.fori_loop(0, hi - lo, step, totals, unroll=1)
+                        else:
+                            parts = jax.lax.fori_loop(0, hi - lo, step, tuple(t[sel] for t in totals), unroll=1)
+                            totals = tuple(t.at[sel].set(v, indices_are_sorted=True, unique_indices=True)
+                                           for t, v in zip(totals, parts))
+                    return totals
+
+            pair = shard_map(local, mesh=mesh, in_specs=(P(None, "x", "y"),)*2,
+                             out_specs=(P(None, "x", "y"),)*2, check_vma=False)
+
+            @jax.jit
+            def project(plus, partner):
+                return pair(plus, partner)
+            compiled = _LITTLE_GROUP_PROJECTORS[key] = project
+
+    if fast_key is not None:
+        if len(_LITTLE_GROUP_FAST_CACHE) >= _LITTLE_GROUP_FAST_CACHE_MAX:
+            _LITTLE_GROUP_FAST_CACHE.pop(next(iter(_LITTLE_GROUP_FAST_CACHE)))
+        _LITTLE_GROUP_FAST_CACHE[fast_key] = (meta_args, compiled)
     return compiled(operator, transposed_partner)
 
 
@@ -995,9 +1150,9 @@ class QgridTrsPolicy:
             return operator, None
         import jax
 
-        stats = _fixed_q_anti_trs_residual(operator, fixed)
-        out = trs_project_self_negative_q_rows(
-            operator, q_full_idx, kgrid=self.kgrid)
+        mask = np.asarray(fixed).reshape(
+            (int(fixed.size),) + (1,) * (operator.ndim - 1))
+        out, stats = _project_and_stats_fn()(operator, mask)
         dev, scale = (float(v) for v in np.asarray(jax.device_get(stats)))
         removed = (dev / scale) if scale > 0.0 else dev
         return out, removed

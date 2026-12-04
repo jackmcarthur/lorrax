@@ -131,13 +131,14 @@ def tangential_operator_realizer(meta, header, *, q_full_idx, mesh_xy):
                  for name, value in kwargs.items()))
     realize = _TANGENTIAL_REALIZERS.get(key)
     if realize is None:
+        from symmetry_maps import little_group_projection_is_identity
+
         def realize(operator, transposed_partner):
             return project_little_group_operator(
                 operator, transposed_partner=transposed_partner,
                 kgrid=grid, n_sym_spatial=nsp, mesh=mesh_xy, **kwargs)
         # Static: the realization is the identity pair (every stabilizer is the identity
         # alone), so a consumer that reads one orientation need not form the other.
-        from symmetry_maps import little_group_projection_is_identity
         realize.is_identity = bool(little_group_projection_is_identity(
             kwargs["q_full_idx"], kgrid=grid, sym_mats_k=kwargs["sym_mats_k"],
             sym_perm=kwargs["sym_perm"], L_table=kwargs["L_table"],
@@ -154,6 +155,8 @@ def tangential_packed_action(meta, header, *, mesh_xy):
     moved to the packed basis order, and ``symmetry_maps.certify_endpoint_locality``
     for the x and y face axes, for the Sigma unfold.
     """
+    from ffi import _services
+    _services.ensure_on_path()
     from symmetry_maps import certify_endpoint_locality
 
     basis, qt = meta.mu_basis, header["qirr"]

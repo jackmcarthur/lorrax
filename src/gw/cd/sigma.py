@@ -56,6 +56,7 @@ of a metal, or the loaded step table of an insulator.
 from __future__ import annotations
 
 import dataclasses
+from functools import lru_cache
 import json
 import os
 import time
@@ -343,6 +344,109 @@ def residue_band_tables(enk_L, f_L, KMQ_pad, qneg_pad, rows, omega, eps_own, h_r
     return tables, summary
 
 
+# ------------------------------------------------------------------------------- cached device primitives
+_CONTRACTION_KERNELS: dict = {}
+_DYSON_KERNELS: dict = {}
+_QZ_FLAT_PROGRAMS: dict = {}
+_TO_QPAR_PROGRAMS: dict = {}
+
+
+def _cache_put(cache: dict, key, value, maxsize: int = 16):
+    if len(cache) >= maxsize:
+        cache.pop(next(iter(cache)))
+    cache[key] = value
+    return value
+
+
+@lru_cache(maxsize=None)
+def _cd_jit(fn, mesh_xy, spec, static_argnums=(), donate_argnums=()):
+    return jax.jit(fn, static_argnums=static_argnums, donate_argnums=donate_argnums,
+                   out_shardings=NamedSharding(mesh_xy, spec))
+
+
+def _fn_place(a): return a
+def _fn_zeros(shape, dtype): return jnp.zeros(shape, dtype)
+def _fn_slice_axis(a, lo, w, axis): return jax.lax.dynamic_slice_in_dim(a, lo, w, axis=axis)
+def _fn_slice_bounds(a, axis, start, stop): return a[(slice(None),) * axis + (slice(start, stop),)]
+def _fn_concat0(a, b): return jnp.concatenate([a, b], axis=0)
+def _fn_stack0(*arrays): return jnp.stack(arrays)
+def _fn_take0(a, rows): return a[rows]
+def _fn_diag(c, axis1, axis2): return jnp.diagonal(c, axis1=axis1, axis2=axis2)
+def _fn_take_cert(v, kk, nb_s): return jnp.take(v, kk, axis=1)[:, :, :nb_s, :nb_s]
+def _fn_pad_last2(s, padw): return jnp.pad(s, ((0, 0), (0, 0), (0, padw), (0, padw))) if padw else s
+def _fn_pad_dsig(a, nk_red, padw): return _fn_pad_last2(a[None, :nk_red], padw)
+
+
+def _fn_chi_place(out, carry, src, dst, accumulate):
+    return out.at[dst].add(carry[2 * src], mode="drop") if accumulate else out.at[dst].set(carry[2 * src], mode="drop")
+
+
+def _fn_unfold_psi(a, irr_idx, sym_idx, k_irr_frac, local_perm, L_table, spin_action_full, n_sym_spatial):
+    from symmetry_maps import unfold_wavefunction_local
+    return unfold_wavefunction_local(
+        a, irr_idx=irr_idx, sym_idx=sym_idx, k_irr_frac=k_irr_frac, local_perm=local_perm,
+        L_table=L_table, spin_action_full=spin_action_full, n_sym_spatial=n_sym_spatial, spin_axis=2, mu_axis=3)
+
+
+def _fn_full_zone_direct(flat, nz_, nq_irr, n, pad_rows):
+    live = flat if int(flat.shape[0]) == nq_irr * nz_ else flat[:nq_irr * nz_]
+    w = jnp.swapaxes(live.reshape((nq_irr, nz_, n, n)), 0, 1)
+    return jnp.pad(w, ((0, 0), (0, pad_rows), (0, 0), (0, 0))) if pad_rows else w
+
+
+def _fn_take_z(flat, nz_, iz, nq_irr, n):
+    live = flat if int(flat.shape[0]) == nq_irr * nz_ else flat[:nq_irr * nz_]
+    return jax.lax.dynamic_index_in_dim(live.reshape((nq_irr, nz_, n, n)), iz, axis=1, keepdims=False)
+
+
+def _fn_fd9_slope(chi_e, z_core, h_ry):
+    nz_ = chi_e.shape[0] - 2 * GH
+    dz = sum(FD9[m + 4] * chi_e[GH + m: GH + m + nz_] for m in (-4, -3, -2, -1, 1, 2, 3, 4)) / h_ry
+    return dz / (2 * z_core)[:, None, None, None]
+
+
+def _fn_slots(r, p_y):
+    from gw.ppm_sigma import slots_from_diagonal
+    return slots_from_diagonal(r, p_y)
+
+
+def _fn_on_shell_pair(c, i):
+    shape = (1,) + tuple(c.shape[1:])
+    at_m = jnp.take_along_axis(c, jnp.broadcast_to(i[None, :, :, None], shape), axis=0)[0]
+    at_n = jnp.take_along_axis(c, jnp.broadcast_to(i[None, :, None, :], shape), axis=0)[0]
+    return jnp.stack([at_m, at_n])
+
+
+@lru_cache(maxsize=None)
+def _cd_slab_put(mesh_xy):
+    axes = ("x", "y")
+    def _write_local(slab, blk, rows, b0):
+        return jax.lax.dynamic_update_slice_in_dim(slab, blk[rows], b0, axis=2)
+    return jax.jit(shard_map(_write_local, mesh=mesh_xy, in_specs=(P(axes), P(), P(axes), P()),
+                             out_specs=P(axes), check_vma=False), donate_argnums=0)
+
+
+@lru_cache(maxsize=None)
+def _cd_unfold_k_fn(mesh_xy, nk_red: int, n_sym_spatial: int, irr_bytes: bytes, sidx_bytes: bytes):
+    from symmetry_maps import unfold_file_wedge_band_operator
+    sym_view = SimpleNamespace(
+        irr_idx_k=np.frombuffer(irr_bytes, dtype=np.int32).copy(),
+        sym_idx_k=np.frombuffer(sidx_bytes, dtype=np.int32).copy(),
+        sym_mats_k=np.empty((2 * n_sym_spatial, 3, 3), dtype=np.int8), nk_red=nk_red)
+    def _unfold_k(v):
+        return jnp.moveaxis(unfold_file_wedge_band_operator(
+            sym_view, jnp.moveaxis(v, 1, 0), trs_rule="transpose"), 0, 1)
+    return jax.jit(_unfold_k, out_shardings=NamedSharding(mesh_xy, P(None, None, "x", "y")))
+
+
+def _write_ledger_csv(path, ledger):
+    with open(path, "w") as fh:
+        cols = list(ledger[0])
+        fh.write(",".join(cols) + "\n")
+        for row in ledger:
+            fh.write(",".join(str(row[c]) for c in cols) + "\n")
+
+
 # ------------------------------------------------------------------------------- pair-basis kernels
 #: Keys of the per-rank pair slabs in the table dict T (:func:`pair_psi_slabs`): q-sharded like W.
 #: Every other table is replicated.
@@ -445,6 +549,11 @@ def build_contraction_kernels(mesh_xy, *, nk, nq_loc, eta, h_ry, beta, band_tile
     """
     axes = ("x", "y")
     tile = int(band_tile) if band_tile else None
+    key = (mesh_xy, int(nk), int(nq_loc), float(eta), float(h_ry),
+           tuple(float(b) for b in beta), tile, int(own0))
+    hit = _CONTRACTION_KERNELS.get(key)
+    if hit is not None:
+        return hit
     # The own-energy terms read the diagonal of operators built on the whole window; the kept block
     # [own0:, own0:] is the diagonal's tail, so slicing the operator is exact (laws.own_apply unchanged).
     own_apply = laws.own_apply if not own0 else (lambda a, w: laws.own_apply(a[:, own0:, own0:], w))
@@ -605,19 +714,19 @@ def build_contraction_kernels(mesh_xy, *, nk, nq_loc, eta, h_ry, beta, band_tile
 
     q3, q4 = P(axes), P(None, axes)
 
-    def wrap(fn, in_specs, out_specs, name=None):
+    def wrap(fn, in_specs, out_specs, name=None, donate_argnums=()):
         """jit(shard_map(fn)); the entry "T" of ``in_specs`` takes the table dict's :func:`table_specs`."""
         def named(*args):
             specs = tuple(table_specs(a, axes) if isinstance(s, str) else s for s, a in zip(in_specs, args))
             return shard_map(fn, mesh=mesh_xy, in_specs=specs, out_specs=out_specs, check_vma=False)(*args)
         named.__name__ = named.__qualname__ = name or fn.__name__
-        return jax.jit(named)
+        return jax.jit(named, donate_argnums=donate_argnums)
 
     def accumulators(acc, own, dacc):
         return (acc, own) if dacc is None else (acc, own, dacc)
 
-    imag_program = wrap(cd_imag_contract, (q4, P(), P(), P(), "T"), P())
-    anchor_program = wrap(cd_anchor, (q3, q3, P(), "T"), P())
+    imag_program = wrap(cd_imag_contract, (q4, P(), P(), P(), "T"), P(), donate_argnums=(3,))
+    anchor_program = wrap(cd_anchor, (q3, q3, P(), "T"), P(), donate_argnums=(2,))
     real_programs = {}
 
     def imag(W, u_c, w_c, acc, own, T, dacc=None):
@@ -637,15 +746,16 @@ def build_contraction_kernels(mesh_xy, *, nk, nq_loc, eta, h_ry, beta, band_tile
         if negative not in real_programs:
             def body(W, dW, z_c, node0, accs, T, bands):
                 return cd_real_contract(W, dW, z_c, node0, accs, T, bands, negative)
-            real_programs[negative] = wrap(body, (q4, q4, P(), P(), P(), "T", P()), P(), name="cd_real_contract")
+            real_programs[negative] = wrap(body, (q4, q4, P(), P(), P(), "T", P()), P(),
+                                           name="cd_real_contract", donate_argnums=(4,))
         return real_programs[negative](W, dW, z_c, node0, accumulators(acc, own, dacc), T, tuple(bands))
 
-    return SimpleNamespace(
-        sigma_x=wrap(cd_sigma_x, (q3, P(), "T"), P()),
+    return _cache_put(_CONTRACTION_KERNELS, key, SimpleNamespace(
+        sigma_x=wrap(cd_sigma_x, (q3, P(), "T"), P(), donate_argnums=(1,)),
         imag=imag,
         real=real,
         anchor=anchor,
-        band_tile=tile)
+        band_tile=tile))
 
 
 def build_dyson_kernels(mesh_xy, *, n, pref):
@@ -654,7 +764,12 @@ def build_dyson_kernels(mesh_xy, *, n, pref):
     pair(H [b, n, n], chi [b, n, n], dchi/ds [b, n, n]) -> (W_c, dW_c/ds); value(H, chi) -> W_c, with
     X = pref H chi H, W_c = H X (1 - X)^-1 H, W = W_c + H H, dW_c/ds = W (pref dchi/ds) W
     (the response bank's pair equations, ``gw.response_bank._response_programs``).
+    Donates ``chi_flat`` (and ``dchi_flat``) in-place into the flat outputs.
     """
+    key = (mesh_xy, int(n), float(pref))
+    hit = _DYSON_KERNELS.get(key)
+    if hit is not None:
+        return hit
     eye = jnp.eye(n, dtype=jnp.complex128)
     flat = NamedSharding(mesh_xy, P(("x", "y"), None, None))
 
@@ -672,7 +787,10 @@ def build_dyson_kernels(mesh_xy, *, n, pref):
 
     def cd_dyson_value(hs, chi_flat):
         return jax.vmap(one_value)(hs, chi_flat)
-    return (jax.jit(cd_dyson_pair, out_shardings=(flat, flat)), jax.jit(cd_dyson_value, out_shardings=flat))
+    return _cache_put(_DYSON_KERNELS, key, (
+        jax.jit(cd_dyson_pair, out_shardings=(flat, flat), donate_argnums=(1, 2)),
+        jax.jit(cd_dyson_value, out_shardings=flat, donate_argnums=(1,)),
+    ))
 
 
 def qz_flat_programs(mesh_xy, *, nq_irr, n):
@@ -685,6 +803,10 @@ def qz_flat_programs(mesh_xy, *, nq_irr, n):
     rows(flat, nz)                       -> the nq_irr nz live rows (static slice; identity when F = nq_irr nz)
     A zero row has chi = 0 and H = 0, so its W_c and dW_c/ds are exactly zero; no consumer reads it.
     """
+    key = (mesh_xy, int(nq_irr), int(n))
+    hit = _QZ_FLAT_PROGRAMS.get(key)
+    if hit is not None:
+        return hit
     from runtime.padding import padded_axis
     mid3 = NamedSharding(mesh_xy, P("x", None, "y"))
     zq_par = NamedSharding(mesh_xy, P(("x", "y"), None, None))
@@ -707,8 +829,9 @@ def qz_flat_programs(mesh_xy, *, nq_irr, n):
 
     def rows(flat, nz_):
         return flat if int(flat.shape[0]) == nq_irr * nz_ else flat[:nq_irr * nz_]
-    return SimpleNamespace(to_qz=jax.jit(cd_to_qz), roots_qz=jax.jit(cd_roots_qz, static_argnums=1, out_shardings=zq_par),
-                           rows=rows, flat_rows=flat_rows)
+    return _cache_put(_QZ_FLAT_PROGRAMS, key, SimpleNamespace(
+        to_qz=jax.jit(cd_to_qz), roots_qz=jax.jit(cd_roots_qz, static_argnums=1, out_shardings=zq_par),
+        rows=rows, flat_rows=flat_rows))
 
 
 def cd_to_qpar_program(mesh_xy, pad_rows):
@@ -718,15 +841,19 @@ def cd_to_qpar_program(mesh_xy, pad_rows):
     all-to-all each.  The fused pad + reshard of an nq that P does not divide (ZnO: 48 q, P = 64) makes XLA
     replicate the whole operator ("involuntary full rematerialization", 82 GB per device at n = 9600).
     """
+    key = (mesh_xy, int(pad_rows))
+    hit = _TO_QPAR_PROGRAMS.get(key)
+    if hit is not None:
+        return hit
     face = NamedSharding(mesh_xy, P(None, "x", "y"))
     mid3 = NamedSharding(mesh_xy, P("x", None, "y"))
     qpar3 = NamedSharding(mesh_xy, P(("x", "y"), None, None))
 
     def cd_to_qpar(a):
-        a = jnp.pad(a, ((0, pad_rows), (0, 0), (0, 0))) if pad_rows else a * 1.0
+        a = jnp.pad(a, ((0, pad_rows), (0, 0), (0, 0))) if pad_rows else a
         a = jax.lax.with_sharding_constraint(a, face)
         return jax.lax.with_sharding_constraint(a, mid3)
-    return jax.jit(cd_to_qpar, out_shardings=qpar3)
+    return _cache_put(_TO_QPAR_PROGRAMS, key, jax.jit(cd_to_qpar, out_shardings=qpar3), maxsize=32)
 
 
 def carrier_band_blocks(src, mesh_xy, *, unfold=None):
@@ -740,18 +867,17 @@ def carrier_band_blocks(src, mesh_xy, *, unfold=None):
     ``width`` is static (one compile per width), ``lo`` is not; ``lo + width`` must not exceed nb.
     """
     from common.wfn_layout import psi_specs
-    target = NamedSharding(mesh_xy, psi_specs("axis")[0])
-    held = src if getattr(src, "sharding", None) == target else jax.jit(lambda a: a * 1.0, out_shardings=target)(src)
+    axis_spec = psi_specs("axis")[0]
+    target = NamedSharding(mesh_xy, axis_spec)
+    held = src if getattr(src, "sharding", None) == target else _cd_jit(_fn_place, mesh_xy, axis_spec)(src)
     nb = int(held.shape[1])
-    rep = NamedSharding(mesh_xy, P())
-    take = jax.jit(lambda a, lo, w: jax.lax.dynamic_slice_in_dim(a, lo, w, axis=1) * 1.0, static_argnums=2,
-                   out_shardings=rep)
+    take = _cd_jit(_fn_slice_axis, mesh_xy, P(), static_argnums=(2, 3))
 
     def block(lo, width):
         lo, width = int(lo), int(width)
         if lo < 0 or lo + width > nb:
             raise ValueError(f"GATE cd_band_block: bands [{lo}, {lo + width}) outside the carrier's {nb}")
-        out = take(held, jnp.int32(lo), width)
+        out = take(held, jnp.int32(lo), width, 1)
         return out if unfold is None else unfold(out)
     return block
 
@@ -765,22 +891,18 @@ def pair_psi_slabs(block, mesh_xy, *, rows_q, rows_nq, l0, L, L_neg, block_bands
     and l0 + [0, L_neg).  Bands stream ``block_bands`` at a time: each block is gathered once and every
     rank writes its own q rows into its (donated) slab.  The values are copies of the carrier's.
     """
-    axes = ("x", "y")
-    qsh = NamedSharding(mesh_xy, P(axes))
-    rows_q, rows_nq = np.asarray(rows_q, np.int32), np.asarray(rows_nq, np.int32)
+    from common.collectives import device_put_process_local
+    qspec = P(("x", "y"))
+    qsh = NamedSharding(mesh_xy, qspec)
+    rows_q, rows_nq = np.ascontiguousarray(rows_q, np.int32), np.ascontiguousarray(rows_nq, np.int32)
     nq_pad, kw = rows_q.shape
-    rq, rn = (jax.make_array_from_callback(r.shape, qsh, lambda idx, r=r: r[idx]) for r in (rows_q, rows_nq))
+    rq, rn = (device_put_process_local(r, qsh) for r in (rows_q, rows_nq))
     first = block(l0, min(int(block_bands), int(L)))
     ns, n, dtype = int(first.shape[2]), int(first.shape[3]), first.dtype
-
-    def zeros(width):
-        return jax.jit(lambda: jnp.zeros((nq_pad, kw, width, ns, n), dtype), out_shardings=qsh)()
-
-    def write_local(slab, blk, rows, b0):
-        return jax.lax.dynamic_update_slice_in_dim(slab, blk[rows], b0, axis=2)
-    put = jax.jit(shard_map(write_local, mesh=mesh_xy, in_specs=(P(axes), P(), P(axes), P()), out_specs=P(axes),
-                            check_vma=False), donate_argnums=0)
-    psi_q, psi_nq = zeros(int(L)), zeros(int(L_neg))
+    put = _cd_slab_put(mesh_xy)
+    z_q = _cd_jit(_fn_zeros, mesh_xy, qspec, static_argnums=(0, 1))
+    psi_q = z_q((nq_pad, kw, int(L), ns, n), dtype)
+    psi_nq = z_q((nq_pad, kw, int(L_neg), ns, n), dtype)
     for b0 in range(0, int(L), int(block_bands)):
         w = min(int(block_bands), int(L) - b0)
         blk = first if b0 == 0 else block(l0 + b0, w)
@@ -899,7 +1021,7 @@ def bank_chi0(wfns, meta, mesh_xy, z_ry, *, q_ids, mu_ry, rule_tolerance, slots,
     receipt = {"correlation_count": 0}
     q_ids = tuple(int(q) for q in np.asarray(q_ids).ravel())
     n = int(meta.mu_basis.n_packed)
-    face4 = NamedSharding(mesh_xy, P(None, None, "x", "y"))
+    face4_spec = P(None, None, "x", "y")
     rep = NamedSharding(mesh_xy, P())
 
     def execute(kernel, args, stage, runtime_bytes=0):
@@ -907,13 +1029,9 @@ def bank_chi0(wfns, meta, mesh_xy, z_ry, *, q_ids, mu_ry, rule_tolerance, slots,
         result = rb._compiled(kernel, args)(*args)
         return kernel.finish(args, result) if hasattr(kernel, "finish") else result
 
-    def _place(out, carry, src, dst):
-        return out.at[dst].set(carry[2 * src], mode="drop")              # carry rows 2r: member r's value
-
-    def _accumulate(out, carry, src, dst):
-        return out.at[dst].add(carry[2 * src], mode="drop")              # band windows: sum over windows
-    place = jax.jit(_place if band is None else _accumulate, out_shardings=face4, donate_argnums=(0,))
-    blank = {}
+    place = _cd_jit(_fn_chi_place, mesh_xy, face4_spec, static_argnums=4, donate_argnums=(0,))
+    z_face4 = _cd_jit(_fn_zeros, mesh_xy, face4_spec, static_argnums=(0, 1))
+    accum = band is not None
 
     def chi(points_):
         try:
@@ -923,9 +1041,7 @@ def bank_chi0(wfns, meta, mesh_xy, z_ry, *, q_ids, mu_ry, rule_tolerance, slots,
                              "want: a point of the rule set; why: one rule set serves every chunk") from None
         want = set(ids)
         nz = len(ids)
-        if nz not in blank:
-            blank[nz] = jax.jit(lambda: jnp.zeros((nz, len(q_ids), n, n), jnp.complex128), out_shardings=face4)
-        out = blank[nz]()
+        out = z_face4((nz, len(q_ids), n, n), jnp.complex128)
         held = set()
         for rule in groups:
             hit = [p for p, m in enumerate(rule["members"]) if m in want]
@@ -943,7 +1059,7 @@ def bank_chi0(wfns, meta, mesh_xy, z_ry, *, q_ids, mu_ry, rule_tolerance, slots,
                 dst = np.full(nz, nz, np.int32)                                  # out of range: dropped
                 src[:len(pairs)], dst[:len(pairs)] = zip(*pairs)
                 out = place(out, carry, device_put_process_local_cached(src, rep),
-                            device_put_process_local_cached(dst, rep))
+                            device_put_process_local_cached(dst, rep), accum)
                 del carry
                 note["passes"] += 1
         if want - held:
@@ -1272,8 +1388,7 @@ def compute_sigma_c_cd_omega_grid(
     from gw.ppm_sigma import SigmaOmegaResult, sigma_band_axis
     from gw.w_isdf import _w_solve_pref_scalar
     from runtime.tiles import TILE_BYTES, tile_units
-    from symmetry_maps import (kgrid_shift_map, q_negation_index, star_tables_of,
-                               unfold_file_wedge_band_operator, unfold_wavefunction_local)
+    from symmetry_maps import kgrid_shift_map, q_negation_index, star_tables_of
 
     started = time.monotonic()
     EV = float(RYD_TO_EV)
@@ -1289,13 +1404,13 @@ def compute_sigma_c_cd_omega_grid(
     h_ry = float(cd_handle["knot_step_ev"]) / EV
     n_imag = int(cd_handle["imaginary_nodes"])
     rank0 = jax.process_index() == 0
-    rep = NamedSharding(mesh_xy, P())
-    face = NamedSharding(mesh_xy, P(None, "x", "y"))
-    face4 = NamedSharding(mesh_xy, P(None, None, "x", "y"))
-    qpar3 = NamedSharding(mesh_xy, P(("x", "y"), None, None))
-    qpar4 = NamedSharding(mesh_xy, P(None, ("x", "y"), None, None))
+    face4_spec = P(None, None, "x", "y")
+    qpar4_spec = P(None, ("x", "y"), None, None)
     ndev = jax.device_count()
     ledger = []
+
+    def _rep(a):
+        return replicate_to_mesh(np.asarray(a), mesh_xy)
 
     def host(a):
         return np.asarray(gather_to_host(a)) if isinstance(a, jax.Array) else np.asarray(a)
@@ -1422,11 +1537,19 @@ def compute_sigma_c_cd_omega_grid(
         plan = carrier.plan
         src = carrier.psi_nmu                                                        # [n_parent, nb, s, n]
         if int(plan.n_parent) != nk:                 # parents unfolded per block by the typed centroid action
-            unfold = jax.jit(lambda a: unfold_wavefunction_local(
-                a, irr_idx=np.asarray(plan.irr_idx), sym_idx=np.asarray(plan.sym_idx),
-                k_irr_frac=np.asarray(plan.k_parent_frac), local_perm=np.asarray(plan.sym_perm),
-                L_table=np.asarray(plan.L_table), spin_action_full=np.asarray(plan.spin_action_full),
-                n_sym_spatial=int(plan.n_sym_spatial), spin_axis=2, mu_axis=3), out_shardings=rep)
+            unfold_fn = _cd_jit(_fn_unfold_psi, mesh_xy, P(), static_argnums=7)
+            u_args = (
+                _rep(np.asarray(plan.irr_idx, dtype=np.int32)),
+                _rep(np.asarray(plan.sym_idx, dtype=np.int32)),
+                _rep(np.asarray(plan.k_parent_frac, dtype=np.float64)),
+                _rep(np.asarray(plan.sym_perm, dtype=np.int32)),
+                _rep(np.asarray(plan.L_table, dtype=np.float64)),
+                _rep(np.asarray(plan.spin_action_full)),
+                int(plan.n_sym_spatial),
+            )
+
+            def unfold(a):
+                return unfold_fn(a, *u_args)
     if int(src.shape[1]) != nb_full or int(src.shape[-1]) != n:
         raise ValueError(f"GATE cd_psi_shape: {tuple(src.shape)} vs (k, nb_full={nb_full}, s, n={n})")
     ns = int(src.shape[2])
@@ -1448,14 +1571,12 @@ def compute_sigma_c_cd_omega_grid(
     psi_m_full = block(m0, nb_s)                                                     # [nk, nb_s, s, n] replicated
     if int(psi_m_full.shape[0]) != nk:
         raise ValueError(f"GATE cd_psi_shape: unfolded carrier has {int(psi_m_full.shape[0])} k rows vs nk={nk}")
-    psi_M = jax.jit(lambda a, r: a[r] * 1.0, out_shardings=rep)(psi_m_full, jnp.asarray(rows_all))
+    psi_M = _cd_jit(_fn_take0, mesh_xy, P())(psi_m_full, _rep(rows_all.astype(np.int32)))
     del psi_m_full
     psi_q, psi_nq = pair_psi_slabs(block, mesh_xy, rows_q=KMQ_pad[:, rows_all], rows_nq=KMQ_pad[qneg_pad][:, rows_all],
                                    l0=l0, L=L, L_neg=L_neg, block_bands=slab_block)
     del block
 
-    def _rep(a):
-        return replicate_to_mesh(np.asarray(a), mesh_xy)
     tabs = dict(psi_q=psi_q, psi_nq=psi_nq, psi_M=psi_M, KMQ=_rep(KMQ_pad.astype(np.int32)),
                 kw=_rep(rows_all.astype(np.int32)), enk=_rep(enk_L), f=_rep(f_L), omega=_rep(omega),
                 eps_own=_rep(eps_own), qneg=_rep(qneg_pad.astype(np.int32)), qvalid=_rep(qvalid), u_all=_rep(u_ry_all),
@@ -1483,11 +1604,10 @@ def compute_sigma_c_cd_omega_grid(
             raise ValueError("GATE cd_vq_wedge: V_q carries no unfold but the q wedge is reduced")
     if unfold_w is None and not np.array_equal(q_irr, np.arange(nk)):
         raise ValueError("GATE cd_vq_wedge: whole-zone V_q but sym.q_irr_full_idx is not 0..nk-1")
-    pack = jax.jit(lambda v: meta.mu_basis.pack_operator(v, spec=P(None, "x", "y")), out_shardings=face)
     if int(v_full.shape[-1]) != n:
-        v_full = pack(v_full)
+        v_full = meta.mu_basis.pack_operator(v_full, spec=P(None, "x", "y"))
     if int(v_irr.shape[-1]) != n:
-        v_irr = pack(v_irr)
+        v_irr = meta.mu_basis.pack_operator(v_irr, spec=P(None, "x", "y"))
     sqrt_v = rb._coulomb_algebra(mesh_xy, n, int(meta.mu_basis.n_logical), "local")
     h_irr, _, negative, support = sqrt_v(v_irr)
     if bool(np.any(host(negative))):
@@ -1498,36 +1618,27 @@ def compute_sigma_c_cd_omega_grid(
     to_qz, roots_qz = QZ.to_qz, QZ.roots_qz
 
     pad_rows = nq_pad - nk
-
-    def cd_full_zone_direct(flat, nz_):
-        w = jnp.swapaxes(QZ.rows(flat, nz_).reshape((nq_irr, nz_, n, n)), 0, 1)
-        return jnp.pad(w, ((0, 0), (0, pad_rows), (0, 0), (0, 0))) if pad_rows else w
-    full_zone_direct = jax.jit(cd_full_zone_direct, static_argnums=1, out_shardings=qpar4)
-    take_z = jax.jit(lambda flat, nz_, iz: jax.lax.dynamic_index_in_dim(
-        QZ.rows(flat, nz_).reshape((nq_irr, nz_, n, n)), iz, axis=1, keepdims=False), static_argnums=1,
-        out_shardings=face)
+    full_zone_direct = _cd_jit(_fn_full_zone_direct, mesh_xy, qpar4_spec, static_argnums=(1, 2, 3, 4))
+    take_z = _cd_jit(_fn_take_z, mesh_xy, P(None, "x", "y"), static_argnums=(1, 3, 4))
     to_qpar = cd_to_qpar_program(mesh_xy, pad_rows)
-    stack_q = jax.jit(lambda *a: jnp.stack(a), out_shardings=qpar4)
+    stack_q = _cd_jit(_fn_stack0, mesh_xy, qpar4_spec)
 
     def full_zone(flat, nz_):
         """[(q, z) flat] -> [nz, nq_pad, n, n] q-parallel (zero rows dropped; unfold per z on wedge decks)."""
         if unfold_w is None:
-            return full_zone_direct(flat, nz_)
-        return stack_q(*[to_qpar(unfold_w(take_z(flat, nz_, iz))) for iz in range(nz_)])
+            return full_zone_direct(flat, nz_, nq_irr, n, pad_rows)
+        return stack_q(*[to_qpar(unfold_w(take_z(flat, nz_, jnp.int32(iz), nq_irr, n))) for iz in range(nz_)])
 
-
-    def cd_fd9_slope(chi_e, z_core):
-        """FD-9 d/dx on the knot grid -> dchi/ds at the core knots: [nz, nq_irr, n, n]."""
-        nz_ = chi_e.shape[0] - 2 * GH
-        dz = sum(FD9[m + 4] * chi_e[GH + m: GH + m + nz_] for m in (-4, -3, -2, -1, 1, 2, 3, 4)) / h_ry
-        return dz / (2 * z_core)[:, None, None, None]
-    slope_fn = jax.jit(cd_fd9_slope, out_shardings=face4)
-    core_fn = jax.jit(lambda a: a[GH:a.shape[0] - GH] * 1.0, out_shardings=face4)
-    tail_fn = jax.jit(lambda a: a[a.shape[0] - 2 * GH:] * 1.0, out_shardings=face4)
-    join_fn = jax.jit(lambda a, b: jnp.concatenate([a, b], axis=0), out_shardings=face4)
+    slope_fn = _cd_jit(_fn_fd9_slope, mesh_xy, face4_spec)
+    slice_f4 = _cd_jit(_fn_slice_bounds, mesh_xy, face4_spec, static_argnums=(1, 2, 3))
+    core_fn = lambda a: slice_f4(a, 0, GH, -GH)
+    tail_fn = lambda a: slice_f4(a, 0, -2 * GH, None)
+    join_fn = _cd_jit(_fn_concat0, mesh_xy, face4_spec)
+    h_ry_dev = _rep(np.float64(h_ry))
+    z_rep = _cd_jit(_fn_zeros, mesh_xy, P(), static_argnums=(0, 1))
 
     def zeros(*shape):
-        return jax.jit(lambda: jnp.zeros(shape, jnp.complex128), out_shardings=rep)()
+        return z_rep(shape, jnp.complex128)
     acc_shape, own_shape = (nE, n_rows, nb_s, nb_s), (n_rows, nb_o)
     acc_imag, own_imag = zeros(*acc_shape), zeros(*own_shape)
     acc_real, own_real = zeros(*acc_shape), zeros(*own_shape)
@@ -1589,10 +1700,9 @@ def compute_sigma_c_cd_omega_grid(
     t0 = time.monotonic()
     sx_cd = K.sigma_x(to_qpar(v_full), zeros(n_rows, nb_s, nb_s), tabs)
     sx_cd = sx_cd[:nk_red] if cert else sx_cd
-    jax.block_until_ready(sx_cd)
     del v_full                                                     # the full-zone V_q is read by Sigma_x only
-    clock("sigma_x", t0)
     sx_cd_h = host(sx_cd)
+    clock("sigma_x", t0)
     sx_note = "sig_x not comparable (shape)"
     if sig_x is not None:
         try:
@@ -1655,19 +1765,16 @@ def compute_sigma_c_cd_omega_grid(
     def imag_step(ic, c0, c1, accs):
         t_chunk = t0 = time.monotonic()
         chi = bank_chi(imag_pts[ic])
-        jax.block_until_ready(chi)
         clock("chi0", t0)
         chi0_calls.append(dict(axis="imag", chunk=int(ic), points=int(len(imag_pts[ic])),
                                seconds=round(time.monotonic() - t0, 3)))
         t0 = time.monotonic()
         w_flat = dyson_value(roots_qz(h_irr, chunk_i), to_qz(chi))
         del chi
-        jax.block_until_ready(w_flat)
         clock("dyson", t0)
         t0 = time.monotonic()
         W = full_zone(w_flat, chunk_i)
         del w_flat
-        jax.block_until_ready(W)
         clock("unfold", t0)
         t0 = time.monotonic()
         out = K.imag(W, u_dev[c0:c1], w_dev[c0:c1], accs["acc_imag"], accs["own_imag"], tabs,
@@ -1684,7 +1791,6 @@ def compute_sigma_c_cd_omega_grid(
         sides, later chunks their new knots); the ghost roll is stream_cd_chunks'."""
         chi_started[0] = t0 = time.monotonic()
         chi_e = bank_chi(real_pts[ic])
-        jax.block_until_ready(chi_e)
         clock("chi0", t0)
         chi0_calls.append(dict(axis="real", chunk=int(ic), points=int(len(real_pts[ic])),
                                seconds=round(time.monotonic() - t0, 3)))
@@ -1693,29 +1799,34 @@ def compute_sigma_c_cd_omega_grid(
     def real_step(ic, j0, j1, box, accs):
         t_chunk, t0 = chi_started[0] or time.monotonic(), time.monotonic()
         chi_e = box.pop()
-        z_core = jnp.asarray(real_ry[j0:j1] + 1j * eta)
-        dchi = slope_fn(chi_e, z_core)
+        bands, negative = band_tables(ic)
+        anc = (accs["acc_anc"], accs["own_anc"]) + tuple(accs[k] for k in d_keys[2:])
+        res = (accs["acc_real"], accs["own_real"]) + tuple(accs[k] for k in d_keys[1:2])
+        if j0 != 0 and not bands:
+            # No live residue reads this chunk and the ghost tail is already sliced:
+            # skip FD-9 slope, batched Dyson LU, and full-zone unfold completely.
+            del chi_e
+            ledger.append(ledger_sample("real", ic, time.monotonic() - t_chunk))
+            if ic % 10 == 0 or j1 >= J_pad:
+                _say(print_fn, started, f"real knots {min(j1, J)}/{J} " + json.dumps({k: round(v, 1) for k, v in timings.items()}))
+            return accs
+        z_core = _rep(real_ry[j0:j1] + 1j * eta)
+        dchi = slope_fn(chi_e, z_core, h_ry_dev)
         chi_c = core_fn(chi_e)
         del chi_e
         wc_flat, dw_flat = dyson_pair(roots_qz(h_irr, chunk_r), to_qz(chi_c), to_qz(dchi))
         del chi_c, dchi
-        jax.block_until_ready(dw_flat)
         clock("dyson", t0)
         t0 = time.monotonic()
         W, dW = full_zone(wc_flat, chunk_r), full_zone(dw_flat, chunk_r)
         del wc_flat, dw_flat
-        jax.block_until_ready(dW)
         clock("unfold", t0)
-        anc = (accs["acc_anc"], accs["own_anc"]) + tuple(accs[k] for k in d_keys[2:])
         if j0 == 0:
             t0 = time.monotonic()
             anc = K.anchor(W[0], dW[0], anc[0], anc[1], tabs, dacc=accs.get("dacc_anc"))
-            jax.block_until_ready(anc[0])
-            clock("anchor", t0)
             partial_dump("anchor", sigma_c_anchor_own_ry=anc[1], sigma_c_imag_own_ry=accs["own_imag"])
+            clock("anchor", t0)
         t0 = time.monotonic()
-        res = (accs["acc_real"], accs["own_real"]) + tuple(accs[k] for k in d_keys[1:2])
-        bands, negative = band_tables(ic)
         if bands:                                       # a chunk no live residue reads adds an exact zero
             res = K.real(W, dW, z_core, jnp.int32(j0), res[0], res[1], tabs, tuple(_rep(b) for b in bands), negative,
                          dacc=accs.get("dacc_real"))
@@ -1769,11 +1880,7 @@ def compute_sigma_c_cd_omega_grid(
         if rank0 and run_dir is not None:
             with open(os.path.join(run_dir, "cd_stop_receipt.json"), "w") as fh:
                 json.dump(stop, fh, indent=1, default=str)
-            with open(os.path.join(run_dir, "cd_leak_ledger.csv"), "w") as fh:
-                cols = list(ledger[0])
-                fh.write(",".join(cols) + "\n")
-                for row in ledger:
-                    fh.write(",".join(str(row[c]) for c in cols) + "\n")
+            _write_ledger_csv(os.path.join(run_dir, "cd_leak_ledger.csv"), ledger)
         barrier("cd_stop_after")
         _say(print_fn, started, "stop-after reached " + json.dumps({k: round(v, 1) for k, v in timings.items()}))
         raise CdStopAfter(f"LORRAX_CD_STOP_AFTER {json.dumps(stop_after)} reached after {json.dumps(loop_info)}; "
@@ -1782,19 +1889,20 @@ def compute_sigma_c_cd_omega_grid(
     # ---- assemble: cube on the file wedge -> padded band carrier -> full BZ ---------------------------
     t0 = time.monotonic()
     sigma_w = acc_anc + acc_imag + acc_real                                  # [E, rows, nb_s, nb_s] replicated
-    sigma_cert = jax.jit(lambda a: a[:, nk_red:] * 1.0, out_shardings=rep)(sigma_w) if cert else None
+    slice_rep = _cd_jit(_fn_slice_bounds, mesh_xy, P(), static_argnums=(1, 2, 3))
+    sigma_cert = slice_rep(sigma_w, 1, nk_red, None) if cert else None
     if cert:
-        sigma_w = jax.jit(lambda a: a[:, :nk_red] * 1.0, out_shardings=rep)(sigma_w)
+        sigma_w = slice_rep(sigma_w, 1, None, nk_red)
     parts = {k: host(v)[:nk_red] for k, v in (("anchor", own_anc), ("imag", own_imag), ("real", own_real))}
     own = parts["anchor"] + parts["imag"] + parts["real"]
     axis = sigma_band_axis(nb_s, mesh_xy, ansatz="cd")
     nbc = int(axis.carrier)
     padw = nbc - nb_s
-    out_sh = NamedSharding(mesh_xy, P(None, None, "x", "y"))
-    pad_carrier = jax.jit(lambda s: jnp.pad(s, ((0, 0), (0, 0), (0, padw), (0, padw))), out_shardings=out_sh)
-    unfold_k = jax.jit(lambda v: jnp.moveaxis(unfold_file_wedge_band_operator(
-        sym, jnp.moveaxis(v, 1, 0), trs_rule="transpose"), 0, 1), out_shardings=out_sh)
-    cube = pad_carrier(sigma_w)
+    unfold_k = (None if full_bz else _cd_unfold_k_fn(
+        mesh_xy, nk_red, int(_nsp),
+        np.ascontiguousarray(irr_k, dtype=np.int32).tobytes(),
+        np.ascontiguousarray(sidx_k, dtype=np.int32).tobytes()))
+    cube = _cd_jit(_fn_pad_last2, mesh_xy, face4_spec, static_argnums=1)(sigma_w, padw)
     del sigma_w, acc_anc, acc_imag, acc_real
     if not full_bz:
         cube = unfold_k(cube)
@@ -1805,16 +1913,16 @@ def compute_sigma_c_cd_omega_grid(
     if d_keys:
         dsig = d_accs["dacc_anc"] + d_accs["dacc_imag"] + d_accs["dacc_real"]           # [rows, nb_s, nb_s]
         del d_accs
-        dsig = pad_carrier(jax.jit(lambda a: a[None, :nk_red] * 1.0, out_shardings=rep)(dsig))
+        dsig = _cd_jit(_fn_pad_dsig, mesh_xy, face4_spec, static_argnums=(1, 2))(dsig, nk_red, padw)
         if not full_bz:
             dsig = unfold_k(dsig)
-        d_diag = host(jax.jit(lambda v: jnp.diagonal(v[0], axis1=1, axis2=2), out_shardings=rep)(dsig))  # [nk, nbc]
+        d_diag = host(_cd_jit(_fn_diag, mesh_xy, P(), static_argnums=(1, 2))(dsig, 2, 3))[0]  # [nk, nbc]
         del dsig
     clock("assemble", t0)
     cert_note = None
     if cert:
-        k_cert = jnp.asarray([k for _, k in cert], dtype=jnp.int32)
-        unf = host(jax.jit(lambda v, kk: jnp.take(v, kk, axis=1)[:, :, :nb_s, :nb_s], out_shardings=rep)(cube, k_cert))
+        k_cert = _rep(np.asarray([k for _, k in cert], dtype=np.int32))
+        unf = host(_cd_jit(_fn_take_cert, mesh_xy, P(), static_argnums=2)(cube, k_cert, nb_s))
         direct = host(sigma_cert)
         dev = float(np.abs(unf - direct).max() * EV * 1e3)
         scale = float(np.abs(direct).max() * EV * 1e3)
@@ -1849,11 +1957,7 @@ def compute_sigma_c_cd_omega_grid(
                      omega_pair_ry=omega[d_idx[:nk_red]], dsigma_c_domega_pair=d_diag[kw_rows, :nb_s])))
         with open(os.path.join(run_dir, "cd_sigma_receipt.json"), "w") as fh:
             json.dump(receipt, fh, indent=1, default=str)
-        with open(os.path.join(run_dir, "cd_leak_ledger.csv"), "w") as fh:
-            cols = list(ledger[0])
-            fh.write(",".join(cols) + "\n")
-            for row in ledger:
-                fh.write(",".join(str(row[c]) for c in cols) + "\n")
+        _write_ledger_csv(os.path.join(run_dir, "cd_leak_ledger.csv"), ledger)
     if not finite:
         raise ValueError("GATE cd_finite: non-finite Sigma_c")
     _say(print_fn, started, "done " + json.dumps({k: round(v, 1) for k, v in timings.items()}))
@@ -1904,7 +2008,7 @@ def cd_on_shell_body(body, request, mesh_xy, *, derivative, print_fn=print):
     ``body`` with ``sigma_c_kij`` the :class:`OnShellSigma`.
     """
     from common.collectives import gather_to_host, replicate_to_mesh
-    from gw.ppm_sigma import OnShellSigma, slots_from_diagonal
+    from gw.ppm_sigma import OnShellSigma
 
     F = np.asarray(body.omega_ry, dtype=np.float64)
     if not np.array_equal(F, np.asarray(request.frequencies_ry, dtype=np.float64)):
@@ -1922,23 +2026,14 @@ def cd_on_shell_body(body, request, mesh_xy, *, derivative, print_fn=print):
     idx = cd_frequency_lookup(F, tables)
     dev = float(np.abs(F[idx] - tables).max(initial=0.0))
     idx = np.pad(idx, ((0, 0), (0, 0), (0, nbc - nb)))         # padded bands read entry 0, an exact zero there
-    rep = NamedSharding(mesh_xy, P())
-    spec = NamedSharding(mesh_xy, P(None, None, "x", "y"))
-    diag = np.asarray(gather_to_host(jax.jit(lambda c: jnp.diagonal(c, axis1=2, axis2=3),
-                                             out_shardings=rep)(cube)))          # [E, nk, nbc]
+    diag = np.asarray(gather_to_host(_cd_jit(_fn_diag, mesh_xy, P(), static_argnums=(1, 2))(cube, 2, 3)))  # [E, nk, nbc]
     kk, nn = np.meshgrid(np.arange(nk), np.arange(nbc), indexing="ij")
     values = diag[idx, kk[None], nn[None]]                      # [n_table, nk, nbc]
     deriv = np.where(np.arange(nbc) < nb, derivative, 0.0)    # logical bands; the padded carrier reads zero
     rows = np.concatenate([values, deriv[None]]).astype(np.complex128)
-    p_y = int(mesh_xy.shape["y"])
-    slots = jax.jit(lambda r: slots_from_diagonal(r, p_y), out_shardings=spec)(replicate_to_mesh(rows, mesh_xy))
-
-    def cd_on_shell_pair(c, i):
-        shape = (1,) + tuple(c.shape[1:])
-        at_m = jnp.take_along_axis(c, jnp.broadcast_to(i[None, :, :, None], shape), axis=0)[0]
-        at_n = jnp.take_along_axis(c, jnp.broadcast_to(i[None, :, None, :], shape), axis=0)[0]
-        return jnp.stack([at_m, at_n])
-    pair = jax.jit(cd_on_shell_pair, out_shardings=spec)(
+    face4_spec = P(None, None, "x", "y")
+    slots = _cd_jit(_fn_slots, mesh_xy, face4_spec, static_argnums=1)(replicate_to_mesh(rows, mesh_xy), int(mesh_xy.shape["y"]))
+    pair = _cd_jit(_fn_on_shell_pair, mesh_xy, face4_spec)(
         cube, replicate_to_mesh(idx[request.slot("pair")].astype(np.int32), mesh_xy))
     log.info(f"  CD on shell: {n_table} table(s) {tuple(request.names)} read at {n_e} CD frequencies (max lookup "
              f"{dev:.1e} Ry); dSigma/domega from the CD derivative accumulators (closed form, no finite "

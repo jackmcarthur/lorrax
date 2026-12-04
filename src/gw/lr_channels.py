@@ -160,55 +160,76 @@ def read_channel_rows(zeta_path, q_frac, *, sys_dim, kgrid, mc_average_vcoul_bod
     return (F, ch, n_z, "point" if vfn is None else "minibz_average", n_rmu)
 
 
+_LR_COMPILED: dict = {}
+_LR_COMPILED_MAX = 32
+
+
 @lru_cache(maxsize=None)
 def _lr_programs(mesh_xy):
-    """The existing three skinny contractions and one Woodbury equation."""
+    """The skinny contractions and one Woodbury equation (ordered_psum, donated FchiW)."""
     import jax
     import jax.numpy as jnp
+    from jax import shard_map
     from jax.sharding import NamedSharding, PartitionSpec as P
+    from distrib_la import matmul
+    from lxkit import ordered_psum
+
     row = NamedSharding(mesh_xy, P(None, None, ('x', 'y')))
     column = NamedSharding(mesh_xy, P(None, ('x', 'y'), None))
-    rep = NamedSharding(mesh_xy, P())
-    from distrib_la import matmul
     face = NamedSharding(mesh_xy, P(None, 'x', 'y'))
     row_yx = NamedSharding(mesh_xy, P(None, None, ('y', 'x')))
     px, py = int(mesh_xy.shape['x']), int(mesh_xy.shape['y'])
+    lcm_xy = int(np.lcm(px, py))
+
     def channel_face(f):
         n = int(f.shape[1])
-        pad = -(-n//int(np.lcm(px, py)))*int(np.lcm(px, py))
+        pad = -(-n // lcm_xy) * lcm_xy
         return jax.lax.with_sharding_constraint(
-            jnp.pad(f, ((0, 0), (0, pad-n), (0, 0))), face)
+            jnp.pad(f, ((0, 0), (0, pad - n), (0, 0))), face)
+
     def left(f, c, p):
         out = matmul(channel_face(f), c, mesh=mesh_xy, batched_route='auto')
         out = jax.lax.with_sharding_constraint(out, row_yx)
-        return p*out[:, :f.shape[1]]
+        return p * out[:, :f.shape[1]]
+
     def right(c, f, p):
         out = matmul(c, channel_face(f), transb='C', mesh=mesh_xy, batched_route='auto')
         out = jax.lax.with_sharding_constraint(out, column)
-        return p*out[:, :, :f.shape[1]]
+        return p * out[:, :, :f.shape[1]]
+
+    # One compiled left-product serves both F*chi (p=pref) and (F*chi)*W (p=1.0).
     fchi = jax.jit(left, out_shardings=row)
     chif = jax.jit(right, out_shardings=column)
-    fw = jax.jit(lambda f, w: left(f, w, 1.), out_shardings=row)
-    from jax import shard_map
-    def local_dressing(F, Fchi, chiFh, FchiW, v):
-        G = F+FchiW
+
+    def local_dressing(F, chiFh, FchiW, v):
+        G = F + FchiW
         # Only the channel-pair matrix is reduced. The small solve sees
         # local mu RHS columns inside this manual region, never global G.
-        Q = jax.lax.psum(G@chiFh, ('x', 'y'))
+        Q = ordered_psum(G @ chiFh, ('x', 'y'))
         return _solve_dressed_rows(G, Q, v)
+
     dressed = jax.jit(shard_map(local_dressing, mesh=mesh_xy,
-        in_specs=(row.spec, row.spec, column.spec, row.spec, P()),
-        out_specs=(row.spec, P()), check_vma=False))
-    return fchi, chif, fw, dressed
+        in_specs=(row.spec, column.spec, row.spec, P()),
+        out_specs=(row.spec, P()), check_vma=False), donate_argnums=(2,))
+    return fchi, chif, dressed
 
 
 def _run_lr_program(name, program, *operands):
-    """Admit the exact skinny-row executable; all large fields stay devices."""
+    """Admit and run the cached skinny-row executable; all large fields stay on device."""
     from common.gpu_utils import device_budget_bytes
     from runtime.aot_memory import agreed_chunk, compiled_new_bytes
     from lxkit import memory
     device_budget_bytes()
-    executable = program.lower(*operands).compile()
+    key = (program, tuple(
+        (tuple(x.shape), str(x.dtype), getattr(x, 'sharding', None))
+        if hasattr(x, 'shape') else type(x)
+        for x in operands))
+    executable = _LR_COMPILED.get(key)
+    if executable is None:
+        executable = program.lower(*operands).compile()
+        if len(_LR_COMPILED) >= _LR_COMPILED_MAX:
+            _LR_COMPILED.pop(next(iter(_LR_COMPILED)))
+        _LR_COMPILED[key] = executable
     needed = -agreed_chunk(-compiled_new_bytes(executable))
     ranks = int(operands[0].sharding.mesh.size)
     memory.admit(name, (('distributed long-range rows', memory.priced(
@@ -254,11 +275,11 @@ def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy):
         raise ValueError(
             f"lr_channels: channel rows carry {F_run.shape[-1]} centroids, chi0 "
             f"{chi0_q.shape[-1]}")
-    fchi, chif, _, _ = _lr_programs(mesh_xy)
+    fchi, chif, _ = _lr_programs(mesh_xy)
     # The physical χ is the solve's prefactor times the stored χ₀:
     # W = (1 − pref·Vχ₀)⁻¹V (gw.w_isdf.solve_w).
     from .w_isdf import _w_solve_pref_scalar
-    pref = _w_solve_pref_scalar(meta)
+    pref = np.float64(_w_solve_pref_scalar(meta))
     Fchi = _run_lr_program("LR F chi", fchi, F_run, chi0_q, pref)
     chiFh = _run_lr_program("LR chi Fh", chif, chi0_q, F_run, pref)
     jax.block_until_ready((Fchi, chiFh))  # complete both reads before chi0 donation
@@ -270,17 +291,15 @@ def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy):
 
 def finish(state, W_q):
     """(F χ) W, the Woodbury dressing, and the deposit for the restart writer."""
-    import jax
-    import jax.numpy as jnp
     from jax.sharding import NamedSharding, PartitionSpec as P
 
     mesh_xy = state["mesh_xy"]
-    _, _, fw, dressed = _lr_programs(mesh_xy)
-    FchiW = _run_lr_program("LR F chi W", fw, state['Fchi'], W_q)
+    fchi, _, dressed = _lr_programs(mesh_xy)
+    FchiW = _run_lr_program("LR F chi W", fchi, state['Fchi'], W_q, np.float64(1.0))
     from common.collectives import device_put_process_local
     v = device_put_process_local(state['ch'].v, NamedSharding(mesh_xy, P()))
     Ft, P_device = _run_lr_program("LR Woodbury dressing", dressed,
-        state['F_run'], state['Fchi'], state['chiFh'], FchiW, v)
+        state['F_run'], state['chiFh'], FchiW, v)
     # P is small channel-pair metadata and deliberately replicated. Only its
     # local replica leaves the device; no centroid row field is transferred.
     Pm = np.asarray(P_device.addressable_data(0))
@@ -492,8 +511,9 @@ def fit_model(qc, Ft, P, *, r_mu, S_cart, c0, sys_dim, r_fit):
     Pm = model_P(model, qc[sel])
     res_P = np.linalg.norm(Pm - P[sel]) / np.linalg.norm(P[sel])
     S_fit = model_head_tensor(model)
-    lam = float(np.max(np.linalg.eigvalsh(S_fit)))
-    if lam > 1e-3 * float(np.max(np.abs(np.linalg.eigvalsh(S_fit)))):
+    eigs = np.linalg.eigvalsh(S_fit)
+    lam = float(np.max(eigs))
+    if lam > 1e-3 * float(np.max(np.abs(eigs))):
         # P <= 0 makes S <= 0.  A positive direction means P_00/q² near Γ is
         # not q·S·q + a polynomial on these coarse q (a metal, where P_00 → const,
         # or too few q), so the model's W^LR near Γ is an extrapolation.
