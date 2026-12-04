@@ -1773,17 +1773,18 @@ def write_results(
     # through the symmetry service, as ``htransform.read_eqp_energies``
     # and ``bse_io.apply_eqp_corrections`` now do.
     from symmetry_maps import reduce_full_bz_to_file_wedge
+    file_sym = wfn.symmetry()
 
     def _wedge(a):
         """The result's tagged k-set -> file wedge, through the service."""
         return sigma_table_to_file_wedge(
-            sym, a, source_kset=results.sigma_kset, file_sym=wfn.symmetry())
+            sym, a, source_kset=results.sigma_kset, file_sym=file_sym)
 
     def _wedge_sigma_c(a):
         """A diagonal of the dynamic, time-ordered Sigma_c -> file wedge."""
         return sigma_table_to_file_wedge(
             sym, np.asarray(a, dtype=np.complex128),
-            source_kset=results.sigma_kset, file_sym=wfn.symmetry(),
+            source_kset=results.sigma_kset, file_sym=file_sym,
             time_ordered_diagonal=True)
 
     def _wedge_sectors(a):
@@ -1794,7 +1795,7 @@ def write_results(
     # reduction, so the coordinates and the rows cannot disagree about
     # which k they are: one selection applied twice.
     kpts_irr = np.asarray(reduce_full_bz_to_file_wedge(
-        wfn.symmetry(), np.asarray(sym.unfolded_kpts, dtype=np.float64)))
+        file_sym, np.asarray(sym.unfolded_kpts, dtype=np.float64)))
 
     # ── THE STAR SPREAD IS MEASURED HERE, BECAUSE HERE IS WHERE IT EXISTS ─
     # ``_star_spread`` (tests/harness.py) is the worst per-band
@@ -2077,7 +2078,7 @@ def write_results(
             assembly=assembly,
             file_wedge_full_bz_rows=np.asarray(
                 reduce_full_bz_to_file_wedge(
-                    sym, np.arange(
+                    file_sym, np.arange(
                         int(np.shape(sym.unfolded_kpts)[0]),
                         dtype=np.int64))),
             degeneracy_policy=degeneracy_policy,
