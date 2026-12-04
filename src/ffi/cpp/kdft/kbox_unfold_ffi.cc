@@ -1,29 +1,31 @@
 // kbox_unfold_ffi.cc -- the ROCM leg's k-box symmetry unfold: mode 7 of docs/architecture/kconv.md
 // (the Sigma k-leading convolution read from the raw-parent Green) as a run-time-compiled kernel on
-// the k-box stage (kdft/kbox_unfold_kernel.h on cufft/kbox_stage.cuh, its line transform the kdft
-// direct DFT under hipRTC).
+// the k-box stage (kdft/kbox_unfold_kernel.h on cufft/kbox_stage.cuh, its line transform the
+// O(N log N) mixed-radix Cooley-Tukey / Winograd / Rader FFT under hipRTC).
 //
-//   lorrax_kdft_kconv_klead_unfold   U = scale * fftn(ifftn(U G~ U^dagger) * V)[kout]   (mode 7)
+//   lorrax_kdft_kconv_klead_unfold          U = scale * fftn(ifftn(U G~ U^dagger) * V)[kout]
+//   lorrax_kdft_kconv_klead_unfold_wparent  fused W_wedge (scalar WA=WB=1 or Lorentz WA x WB)
 //
-// The operands, attributes and layouts of lorrax_mathdx_kconv_klead_unfold_xblock (whole spin
-// group, x block, conj(G) partner, optional live rows), so ffi.fft passes the same tables to
-// either leg.  Single arm only: a tile of whole spin groups (two or more columns) in a block's
-// 64 KiB of LDS, sized by the stage's own launch rule (lrx_kbox::kbox_plan); a grid that needs
-// the split arm is refused (GATE kdft-kbox-residency) and ffi.fft.kdft_kbox_refusal keeps it on
-// XLA by the same rule.  Every call is gated against the XLA route on the same device
-// (ffi.fft.xla_reference; tests/test_kdft_kbox_gate.py).
+// Arms (chosen byte-driven from k-grid, ns, and LRX_LEG_BLOCK_LDS):
+//   arm 0  single pass (fused m7f: orbit_pair, wavefront SSO broadcast of W_R, SMEM kout/spin
+//          caching, spin identity/diag/antidiag fast-paths, 2-stage (y,x) IBZ output pruning).
+//   arm 2  column-resident split pass (plane inverse -> k-minor scratch -> pruned column pass).
+//   arm 1  4-phase split pass (plane inverse -> x pencil + W_R -> plane forward -> x pencil store).
 //
-// Leg-neutral host code (lrx::gpu, rtc); CMake lists it in the ROCM leg.  Images: one per (k-grid,
-// ns, live, device architecture), disk-cached as kbox_m7_<nkx>x<nky>x<nkz>_ns<ns>[_live]_<arch>_<key>.
+// Leg-neutral host code (lrx::gpu, rtc); CMake lists it in the ROCM leg.  100% ABI-backward-
+// compatible with KDftKconvKleadUnfoldFfi.
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <vector>
 
 #include "../common/ffi_helpers.h"
 #include "../common/gpu_runtime.h"
@@ -35,82 +37,210 @@
 
 namespace lorrax_ffi::kbox_unfold {
 
-// A block's LDS on gfx90a (64 KiB per CU, all of it addressable by one workgroup): the stage's
-// opt-in budget.  The longest axis: the direct DFT holds a line in registers (KDFT_AXIS_MAX).
-static constexpr long long kLds = LRX_LEG_BLOCK_LDS;   // the leg's block LDS (common/leg.h; 64 KiB on ROCM)
+static constexpr long long kLds = LRX_LEG_BLOCK_LDS;   // 64 KiB on ROCM (common/leg.h)
 static constexpr int kAxisMax = 40;
 static constexpr int kGridCap = 110 * 16;   // grid-stride: enough tiles in flight for 110 CUs
+static constexpr int64_t kSplitScratchCap = 1LL << 30;  // 1 GiB split-arm scratch cap
 
 static ffi::Error fail(const char* gate, const std::string& why,
                        ffi::ErrorCode code = ffi::ErrorCode::kInternal) {
     return ffi::Error(code, std::string("GATE ") + gate + ": " + why);
 }
 
-// The device struct of kbox_unfold_kernel.h, field for field.
+// The device structs of kbox_unfold_kernel.h, field for field.
 struct UnfoldTab {
     const int *row, *trs, *lsrc, *rsrc;
-    const double *mph, *nph, *spin;
+    const double *mph, *nph, *spin, *spin_r;
     long long ml, nl;
     const int* kout;
     int conj_trs;
     long long x0, bx, xs, xn;
 };
+struct WedgeArgs {
+    const void *wp, *wt;
+    double sw;
+    unsigned long long perm_l, phase_l, perm_r, phase_r;
+};
 
 struct Built {
-    rtc::Function fn = nullptr;
-    int tr = 0, threads = 0;
-    long long smem = 0;
+    rtc::Function fn = nullptr, fn2 = nullptr, fn3 = nullptr;
+    int arm = 0, tr = 0, threads = 0, threads2 = 0, m7f = 0;
+    long long smem = 0, smem2 = 0;
 };
-using Key = std::tuple<int, int, int, int, int, int>;      // dev, nkx, nky, nkz, ns, live
+// dev, nkx, nky, nkz, ns, wa, wb, live, force
+using Key = std::tuple<int, int, int, int, int, int, int, int, int>;
 static std::mutex g_mu;
 static std::map<Key, Built> g_cache;
 static std::map<Key, std::string> g_fail;
 
-// The single arm's plan (kbox_plan with the mathdx mode-7 arguments: a group of ns^2 columns, one
-// operand, c128, a convolution, min_tr 1) or "" when a block cannot hold a group of >= 2 columns.
-static std::string plan(int nkx, int nky, int nkz, int ns, lrx_kbox::Plan* kp) {
+static int arm_override() {
+    const char* v = std::getenv("LORRAX_KDFT_KBOX_ARM");
+    if (!v) return 0;
+    const std::string s(v);
+    return s == "single" ? 1 : s == "split" ? 2 : s == "col" ? 3 : 0;
+}
+
+struct M7Plan {
+    int arm = 0, tr = 0, threads = 0, threads2 = 0;
+    int m7f = 0, smem_kout = 0, smem_spin = 0;
+    long long smem = 0, smem2 = 0;
+};
+
+static long long align16(long long n) { return ((n + 15) / 16) * 16; }
+
+static std::string plan_m7(int nkx, int nky, int nkz, int ns, int force, M7Plan* out) {
     const int ss = ns * ns;
-    *kp = lrx_kbox::kbox_plan(nkx, nky, nkz, ss, 1, 16, kLds, 2, 1);
-    if (kp->arm == 0 && kp->tr * ss >= 2) return "";
+    const long long nk = static_cast<long long>(nkx) * nky * nkz;
+    const lrx_kbox::Geometry g{nkx, nky, nkz};
+    const lrx_kbox::Plan kp = lrx_kbox::kbox_plan(nkx, nky, nkz, ss, 1, 16, kLds, 2, 1);
+    const long long prune_static = align16(2LL * nky * nkz) + align16(2LL * nkz) + 32;
+    const bool single_fits = kp.arm == 0 && kp.tr * ss >= 2 && kp.smem + prune_static <= kLds;
+
+    const long long pr_bytes = g.pr() * 16;
+    const int split_tile = static_cast<int>(std::max<long long>(1, kLds / pr_bytes / ss)) * ss;
+    const bool split_fits = static_cast<long long>(split_tile) * pr_bytes <= kLds;
+    const long long col_bytes = g.rs() * 16;
+    const bool col_fits = split_fits && (col_bytes + prune_static <= kLds);
+
+    const bool want_single = (force == 1) ? single_fits : (force >= 2 ? false : single_fits);
+    if (want_single) {
+        const int tr = kp.tr * ss;
+        const long long bank_bytes = static_cast<long long>(tr) * g.rs() * 16;
+        const long long apnt_bytes = align16(2LL * nky * nkz);
+        const long long m7f_static = align16(2LL * kp.tr * 16) + align16(2LL * nkz) + 32;
+        M7Plan p{};
+        p.arm = 0;
+        p.tr = tr;
+        p.threads = kp.threads;
+        p.smem = bank_bytes;
+        if (bank_bytes + apnt_bytes + m7f_static <= kLds && (tr % ss) == 0 && (kp.threads % 64) == 0) {
+            p.m7f = 1;
+            const long long occ_cap = (2 * (bank_bytes + apnt_bytes + m7f_static) <= kLds) ? (kLds / 2) : kLds;
+            long long used = bank_bytes + apnt_bytes + m7f_static;
+            const long long kout_b = align16(4LL * nk);
+            if (used + kout_b <= occ_cap) {
+                p.smem_kout = 1;
+                used += kout_b;
+            }
+            const long long spin_b = 16LL * nk * ss;
+            const long long tag_b = align16(nk);
+            if (used + spin_b <= occ_cap) {
+                p.smem_spin = 1;
+                used += spin_b;
+            } else if (used + tag_b <= occ_cap) {
+                p.smem_spin = 2;
+                used += tag_b;
+            }
+            p.smem = used - m7f_static;
+        }
+        *out = p;
+        return "";
+    }
+    if (col_fits && force != 2) {
+        M7Plan p{};
+        p.arm = 2;
+        p.tr = split_tile;
+        p.threads = 256;
+        p.threads2 = 256;
+        p.smem = static_cast<long long>(split_tile) * pr_bytes;
+        p.smem2 = col_bytes;
+        *out = p;
+        return "";
+    }
+    if (split_fits) {
+        M7Plan p{};
+        p.arm = 1;
+        p.tr = split_tile;
+        p.threads = 256;
+        p.threads2 = 256;
+        p.smem = static_cast<long long>(split_tile) * pr_bytes;
+        *out = p;
+        return "";
+    }
     std::ostringstream os;
-    os << "got k-grid (" << nkx << "," << nky << "," << nkz << ") ns=" << ns << ", whose spin group of " << ss
-       << " padded columns needs " << 16LL * ss * lrx_kbox::Geometry{nkx, nky, nkz}.rs() << " B (two columns at"
-       << " ns=1); want it in a block's " << kLds / 1024 << " KiB of LDS (the single arm; the split arm is not"
-       << " ported to ROCm); the router keeps such grids on XLA (ffi.fft.kdft_kbox_refusal)";
+    os << "got k-grid (" << nkx << "," << nky << "," << nkz << ") ns=" << ns << ", whose split plane tile of one "
+       << "spin group (" << ss << " columns) needs " << static_cast<long long>(split_tile) * pr_bytes
+       << " B; want it in a block's " << kLds / 1024 << " KiB of LDS; the router keeps such grids on XLA";
     return os.str();
 }
 
-static ffi::Error build(int nkx, int nky, int nkz, int ns, bool live, std::string_view cache_dir,
-                        const Built** out) {
+static std::string plan_wparent(int nkx, int nky, int nkz, int ns, int wa, int wb, M7Plan* out) {
+    const int tgrp = ns * ns + wa * wb;
+    const lrx_kbox::Geometry g{nkx, nky, nkz};
+    const long long prune_static = align16(2LL * nky * nkz) + align16(2LL * nkz) + 32;
+    const long long avail = kLds - prune_static;
+    const lrx_kbox::Plan kp = lrx_kbox::kbox_plan(nkx, nky, nkz, tgrp, 1, 16, avail, 2, 1);
+    if (kp.arm == 0 && kp.tr >= 1 && kp.smem <= avail) {
+        M7Plan p{};
+        p.arm = 0;
+        p.tr = kp.tr * tgrp;
+        p.threads = kp.threads;
+        p.smem = kp.smem;
+        *out = p;
+        return "";
+    }
+    std::ostringstream os;
+    os << "got k-grid (" << nkx << "," << nky << "," << nkz << ") ns=" << ns << " W=(" << wa << "," << wb
+       << "), whose (G+W) group of " << tgrp << " padded columns needs " << 16LL * tgrp * g.rs()
+       << " B; want it in a block's " << avail / 1024 << " KiB of available LDS";
+    return os.str();
+}
+
+static ffi::Error build(int nkx, int nky, int nkz, int ns, int wa, int wb, bool live,
+                        std::string_view cache_dir, const Built** out) {
     int dev = 0;
     LORRAX_GPU_CHECK(lrx::gpu::get_device(&dev));
-    const Key key{dev, nkx, nky, nkz, ns, live ? 1 : 0};
+    const int force = wa > 0 ? 0 : arm_override();
+    const Key key{dev, nkx, nky, nkz, ns, wa, wb, live ? 1 : 0, force};
     std::lock_guard<std::mutex> lock(g_mu);
     if (auto it = g_cache.find(key); it != g_cache.end()) { *out = &it->second; return ffi::Error::Success(); }
     if (auto it = g_fail.find(key); it != g_fail.end()) return fail("kdft-kbox-build", "(cached failure) " + it->second);
-    lrx_kbox::Plan kp{};
-    if (std::string why = plan(nkx, nky, nkz, ns, &kp); !why.empty())
-        return fail("kdft-kbox-residency", why, ffi::ErrorCode::kInvalidArgument);
+
+    M7Plan mp{};
+    std::string why = (wa > 0) ? plan_wparent(nkx, nky, nkz, ns, wa, wb, &mp)
+                               : plan_m7(nkx, nky, nkz, ns, force, &mp);
+    if (!why.empty()) return fail("kdft-kbox-residency", why, ffi::ErrorCode::kInvalidArgument);
+
     std::string arch;
     LORRAX_GPU_CHECK(lrx::gpu::device_arch(dev, &arch));
-    const int tr = kp.tr * ns * ns;
 
     rtc::Program prog;
     prog.src = kKernelSrc;
     prog.name = "lrx_kbox_unfold";
-    prog.kernel = "lrx_kbox_m7";
+    if (wa > 0) {
+        prog.kernel = "lrx_kbox_m7_wparent";
+    } else if (mp.arm == 0) {
+        prog.kernel = "lrx_kbox_m7";
+    } else if (mp.arm == 2) {
+        prog.kernel = "lrx_kbox_m7_plane";
+        prog.entries = {"lrx_kbox_m7_col"};
+    } else {
+        prog.kernel = "lrx_kbox_m7_plane";
+        prog.entries = {"lrx_kbox_m7_mid", "lrx_kbox_m7_pass"};
+    }
     prog.headers = {{lorrax_ffi::kbox::kHeaderName, lorrax_ffi::kbox::kHeaderSrc}};
     prog.defs = {rtc::kOptOption, "-std=c++17", rtc::arch_option(arch),
                  "-DLRX_NX=" + std::to_string(nkx), "-DLRX_NY=" + std::to_string(nky),
                  "-DLRX_NZ=" + std::to_string(nkz), "-DLRX_NS=" + std::to_string(ns),
-                 "-DLRX_TR=" + std::to_string(tr), "-DLRX_NT=" + std::to_string(kp.threads),
+                 "-DLRX_TR=" + std::to_string(mp.tr), "-DLRX_NT=" + std::to_string(mp.threads),
+                 "-DLRX_ARM=" + std::to_string(mp.arm), "-DLRX_M7F=" + std::to_string(mp.m7f),
+                 "-DLRX_M7F_SMEM_KOUT=" + std::to_string(mp.smem_kout),
+                 "-DLRX_M7F_SMEM_SPIN=" + std::to_string(mp.smem_spin),
+                 "-DLRX_WA=" + std::to_string(wa), "-DLRX_WB=" + std::to_string(wb),
                  std::string("-DLRX_LIVE=") + (live ? "1" : "0")};
+    if (mp.arm >= 1) prog.defs.push_back("-DLRX_NT2=" + std::to_string(mp.threads2));
+
     const std::string key_hex = rtc::hex16(rtc::key(prog, nullptr));
     const std::string dir(cache_dir);
     std::string path;
     if (!dir.empty()) {
         std::ostringstream name;
-        name << dir << "/kbox_m7_" << nkx << "x" << nky << "x" << nkz << "_ns" << ns << (live ? "_live" : "")
+        name << dir << "/kbox_m7";
+        if (wa > 0) name << "w" << wa << "x" << wb;
+        else if (mp.arm == 2) name << "c";
+        else if (mp.arm == 1) name << "s";
+        else if (mp.m7f) name << "f";
+        name << "_" << nkx << "x" << nky << "x" << nkz << "_ns" << ns << (live ? "_live" : "")
              << "_" << rtc::arch_tag(arch) << "_" << key_hex << rtc::kImageExt;
         path = name.str();
     }
@@ -121,20 +251,68 @@ static ffi::Error build(int nkx, int nky, int nkz, int ns, bool live, std::strin
         return fail("kdft-kbox-build", where + " -- " + err);
     }
     if (!img.from_disk)
-        std::fprintf(stderr, "[kconv_kbox] " LRX_RTC_API " %s mode=7 kgrid=(%d,%d,%d) ns=%d%s %s tr=%d threads=%d"
-                     " lds=%lld B in %.1f ms%s\n", img.rebuilt_bad ? "rebuilt (cached image refused)" : "built",
-                     nkx, nky, nkz, ns, live ? " live" : "", arch.c_str(), tr, kp.threads, kp.smem, img.ms,
-                     img.stored ? " (stored)" : "");
+        std::fprintf(stderr, "[kconv_kbox] " LRX_RTC_API " %s mode=7%s kgrid=(%d,%d,%d) ns=%d%s %s tr=%d"
+                     " threads=%d lds=%lld B in %.1f ms%s\n",
+                     img.rebuilt_bad ? "rebuilt (cached image refused)" : "built",
+                     wa > 0 ? "w" : (mp.arm == 2 ? "c" : mp.arm == 1 ? "s" : mp.m7f ? "f" : ""),
+                     nkx, nky, nkz, ns, live ? " live" : "", arch.c_str(), mp.tr, mp.threads, mp.smem,
+                     img.ms, img.stored ? " (stored)" : "");
     Built b;
     b.fn = img.fn;
-    b.tr = tr;
-    b.threads = kp.threads;
-    b.smem = kp.smem;
+    if (mp.arm == 2) {
+        if (img.fns.size() != 1 || !img.fns[0]) return fail("kdft-kbox-build", "m7_col entry missing");
+        b.fn2 = img.fns[0];
+    } else if (mp.arm == 1) {
+        if (img.fns.size() != 2 || !img.fns[0] || !img.fns[1])
+            return fail("kdft-kbox-build", "m7_mid / m7_pass entries missing");
+        b.fn2 = img.fns[0];
+        b.fn3 = img.fns[1];
+    }
+    b.arm = mp.arm;
+    b.tr = mp.tr;
+    b.threads = mp.threads;
+    b.threads2 = mp.threads2;
+    b.m7f = mp.m7f;
+    b.smem = mp.smem;
+    b.smem2 = mp.smem2;
     *out = &g_cache.emplace(key, b).first->second;
     return ffi::Error::Success();
 }
 
-static ffi::Error KleadUnfold(lrx::gpu::Stream stream, ffi::AnyBuffer Gp, ffi::AnyBuffer Gt, ffi::AnyBuffer row,
+static ffi::Error launch_fn(rtc::Function fn, long long blocks, int threads, long long smem,
+                            lrx::gpu::Stream stream, void** args) {
+    blocks = std::max(1LL, std::min<long long>(blocks, kGridCap));
+    const rtc::Result r = rtc::driver_api().LaunchKernel(
+        fn, static_cast<unsigned>(blocks), 1, 1, static_cast<unsigned>(threads), 1, 1,
+        static_cast<unsigned>(smem), reinterpret_cast<rtc::Stream>(stream), args, nullptr);
+    if (r != rtc::kOk) return fail("kdft-kbox-launch", LRX_MODULE_API "ModuleLaunchKernel: " + rtc::err_string(r));
+    return ffi::Error::Success();
+}
+
+static bool is_buf(ffi::AnyBuffer x, ffi::DataType t, std::initializer_list<int64_t> dims) {
+    auto d = x.dimensions();
+    return x.element_type() == t && d.size() == dims.size() && std::equal(d.begin(), d.end(), dims.begin());
+}
+
+static bool pack_vertex(const int64_t* perm, const int64_t* phase, int64_t ns, const char* side,
+                        unsigned long long* pp, unsigned long long* hp, std::string* why) {
+    unsigned seen = 0;
+    *pp = 0;
+    *hp = 0;
+    for (int64_t i = 0; i < ns; ++i) {
+        if (perm[i] < 0 || perm[i] >= ns || phase[i] < 0 || phase[i] > 3 || (seen & (1u << perm[i]))) {
+            *why = std::string(side) + " perm must be a permutation of [0,ns) and phase codes in [0,3]";
+            return false;
+        }
+        seen |= 1u << perm[i];
+        *pp |= static_cast<unsigned long long>(perm[i]) << (4 * i);
+        *hp |= static_cast<unsigned long long>(phase[i]) << (2 * i);
+    }
+    return true;
+}
+
+static ffi::Error KleadUnfold(lrx::gpu::Stream stream, ffi::ScratchAllocator scratch,
+                              ffi::AnyBuffer Gp, ffi::AnyBuffer Gt, ffi::AnyBuffer row,
                               ffi::AnyBuffer trs, ffi::AnyBuffer lsrc, ffi::AnyBuffer rsrc, ffi::AnyBuffer mph,
                               ffi::AnyBuffer nph, ffi::AnyBuffer spin, ffi::AnyBuffer kout, ffi::AnyBuffer V,
                               ffi::RemainingArgs rest, ffi::Result<ffi::AnyBuffer> U, int64_t nkx, int64_t nky,
@@ -153,21 +331,18 @@ static ffi::Error KleadUnfold(lrx::gpu::Stream stream, ffi::AnyBuffer Gp, ffi::A
             return bad("want live s32 [2]: the window rows [lo, hi) of a padded pass");
     }
     if (nkx < 1 || nky < 1 || nkz < 1 || nkx > kAxisMax || nky > kAxisMax || nkz > kAxisMax)
-        return fail("kdft-axis", "want every k axis in [1, " + std::to_string(kAxisMax) + "] (direct DFT); the "
+        return fail("kdft-axis", "want every k axis in [1, " + std::to_string(kAxisMax) + "] (mixed-radix FFT); the "
                     "router keeps longer axes on XLA", ffi::ErrorCode::kInvalidArgument);
     const int64_t nk = nkx * nky * nkz;
-    auto is = [](ffi::AnyBuffer x, ffi::DataType t, std::initializer_list<int64_t> dims) {
-        auto d = x.dimensions();
-        return x.element_type() == t && d.size() == dims.size() && std::equal(d.begin(), d.end(), dims.begin());
-    };
     const auto gd = Gp.dimensions(), sd = spin.dimensions();
     if (gd.size() != 3 || sd.size() != 3) return bad("want Gp (n_parent, ml, nl) and spin (nk, ns, ns)");
     const int64_t np = gd[0], ml = gd[1], nl = gd[2], ns = sd[1];
     const auto C = ffi::DataType::C128, I = ffi::DataType::S32;
-    if ((ns != 1 && ns != 2 && ns != 4) || ml % ns || nl % ns || np < 1 || !is(Gp, C, {np, ml, nl}) ||
-        !is(Gt, C, {np, ml, nl}) || !is(row, I, {nk}) || !is(trs, I, {nk}) || !is(lsrc, I, {nk, ml}) ||
-        !is(rsrc, I, {nk, nl}) || !is(mph, C, {nk, ml}) || !is(nph, C, {nk, nl}) || !is(spin, C, {nk, ns, ns}) ||
-        !is(V, C, {nk, ml / ns, nl / ns}) || !is(kout, I, {nk}))
+    if ((ns != 1 && ns != 2 && ns != 4) || ml % ns || nl % ns || np < 1 || !is_buf(Gp, C, {np, ml, nl}) ||
+        !is_buf(Gt, C, {np, ml, nl}) || !is_buf(row, I, {nk}) || !is_buf(trs, I, {nk}) ||
+        !is_buf(lsrc, I, {nk, ml}) || !is_buf(rsrc, I, {nk, nl}) || !is_buf(mph, C, {nk, ml}) ||
+        !is_buf(nph, C, {nk, nl}) || !is_buf(spin, C, {nk, ns, ns}) ||
+        !is_buf(V, C, {nk, ml / ns, nl / ns}) || !is_buf(kout, I, {nk}))
         return bad("want c128 Gp=Gt (np,ml,nl); s32 row,trs,kout (nk), lsrc (nk,ml), rsrc (nk,nl); c128 mph "
                    "(nk,ml), nph (nk,nl), spin (nk,ns,ns), V (nk,ml/ns,nl/ns)");
     if (bx < 0 || (bx > 0 && (xn < 1 || x0 < 0 || xs < x0 + bx || x0 >= ml / ns)))
@@ -181,11 +356,11 @@ static ffi::Error KleadUnfold(lrx::gpu::Stream stream, ffi::AnyBuffer Gp, ffi::A
     if (pairs == 0) return ffi::Error::Success();
     const Built* b = nullptr;
     FFI_RETURN_IF_ERROR(build(static_cast<int>(nkx), static_cast<int>(nky), static_cast<int>(nkz),
-                              static_cast<int>(ns), live != nullptr, cubin_dir, &b));
+                              static_cast<int>(ns), 0, 0, live != nullptr, cubin_dir, &b));
     UnfoldTab t{static_cast<const int*>(row.untyped_data()), static_cast<const int*>(trs.untyped_data()),
                 static_cast<const int*>(lsrc.untyped_data()), static_cast<const int*>(rsrc.untyped_data()),
                 static_cast<const double*>(mph.untyped_data()), static_cast<const double*>(nph.untyped_data()),
-                static_cast<const double*>(spin.untyped_data()), ml, nl,
+                static_cast<const double*>(spin.untyped_data()), nullptr, ml, nl,
                 static_cast<const int*>(kout.untyped_data()), conj_src ? 2 : 0, x0, bx, xs, xn};
     const void* gpp = Gp.untyped_data();
     const void* gtp = Gt.untyped_data();
@@ -193,14 +368,138 @@ static ffi::Error KleadUnfold(lrx::gpu::Stream stream, ffi::AnyBuffer Gp, ffi::A
     void* up = U->untyped_data();
     double sc = scale;
     const void* livep = live ? live->untyped_data() : nullptr;
-    void* args[] = {(void*)&gpp, (void*)&gtp, (void*)&vp, (void*)&up, (void*)&t, (void*)&sc, (void*)&livep};
-    const long long ncols = pairs * ns * ns;
-    const long long blocks = std::min<long long>((ncols + b->tr - 1) / b->tr, kGridCap);
-    const rtc::Result r = rtc::driver_api().LaunchKernel(
-        b->fn, static_cast<unsigned>(blocks), 1, 1, b->threads, 1, 1, static_cast<unsigned>(b->smem),
-        reinterpret_cast<rtc::Stream>(stream), args, nullptr);
-    if (r != rtc::kOk) return fail("kdft-kbox-launch", LRX_MODULE_API "ModuleLaunchKernel: " + rtc::err_string(r));
+    const long long ss = ns * ns;
+    if (b->arm == 0) {
+        void* args[] = {&gpp, &gtp, &vp, &up, &t, &sc, &livep};
+        return launch_fn(b->fn, (pairs * ss + b->tr - 1) / b->tr, b->threads, b->smem, stream, args);
+    }
+    // Split arms (arm 2: column-resident; arm 1: 4-phase): pair-chunked scratch intermediate yb.
+    const long long per_pair = nk * ss * 16;
+    const long long chunk = std::max(1LL, std::min<long long>(pairs, kSplitScratchCap / per_pair));
+    std::optional<void*> yb_opt = scratch.Allocate(static_cast<size_t>(chunk * per_pair));
+    if (!yb_opt.has_value())
+        return fail("kdft-kbox-m7-scratch", "refused " + std::to_string(chunk * per_pair) +
+                    " B intermediate for mode 7 split arm", ffi::ErrorCode::kResourceExhausted);
+    void* yb = *yb_opt;
+    for (long long pb0 = 0; pb0 < pairs; pb0 += chunk) {
+        long long npairs = std::min(chunk, pairs - pb0);
+        int phase = 0;
+        void* args[] = {&gpp, &gtp, &vp, &up, &t, &sc, &yb, &pb0, &npairs, &phase, &livep};
+        const long long nc = npairs * ss;
+        const long long plane_blocks = nkx * ((nc + b->tr - 1) / b->tr);
+        FFI_RETURN_IF_ERROR(launch_fn(b->fn, plane_blocks, b->threads, b->smem, stream, args));
+        if (b->arm == 2) {
+            FFI_RETURN_IF_ERROR(launch_fn(b->fn2, nc, b->threads2, b->smem2, stream, args));
+        } else {
+            const long long pen_blocks = (nky * nkz * nc + b->threads2 - 1) / b->threads2;
+            FFI_RETURN_IF_ERROR(launch_fn(b->fn2, pen_blocks, b->threads2, 0, stream, args));
+            phase = 2;
+            FFI_RETURN_IF_ERROR(launch_fn(b->fn3, plane_blocks, b->threads, b->smem, stream, args));
+            phase = 3;
+            FFI_RETURN_IF_ERROR(launch_fn(b->fn3, pen_blocks, b->threads2, 0, stream, args));
+        }
+    }
     return ffi::Error::Success();
+}
+
+// Mode 7 fused W_wedge (scalar WA=WB=1 or Lorentz WA x WB), single arm.
+static ffi::Error KleadUnfoldWParent(
+    lrx::gpu::Stream stream, ffi::AnyBuffer Gp, ffi::AnyBuffer Gt, ffi::AnyBuffer row,
+    ffi::AnyBuffer trs, ffi::AnyBuffer lsrc, ffi::AnyBuffer rsrc, ffi::AnyBuffer mph,
+    ffi::AnyBuffer nph, ffi::AnyBuffer spin, ffi::AnyBuffer kout,
+    ffi::AnyBuffer Wp, ffi::AnyBuffer Wt, ffi::AnyBuffer wrow, ffi::AnyBuffer wtrs,
+    ffi::AnyBuffer wlsrc, ffi::AnyBuffer wrsrc, ffi::AnyBuffer wmph, ffi::AnyBuffer wnph,
+    ffi::AnyBuffer wspin_l, ffi::AnyBuffer wspin_r, ffi::RemainingArgs rest,
+    ffi::Result<ffi::AnyBuffer> U, int64_t nkx, int64_t nky, int64_t nkz,
+    double scale, double scale_w, int64_t conj_src, int64_t w_conj_trs,
+    ffi::Span<const int64_t> perm_l, ffi::Span<const int64_t> phase_l,
+    ffi::Span<const int64_t> perm_r, ffi::Span<const int64_t> phase_r,
+    std::string_view cubin_dir) {
+    auto bad = [](const std::string& why) { return fail("kdft-kbox-operands", why, ffi::ErrorCode::kInvalidArgument); };
+    const ffi::AnyBuffer* live = nullptr;
+    ffi::AnyBuffer live_buf = Gp;
+    if (rest.size() > 1) return bad("want at most one trailing operand: live s32 [2]");
+    if (rest.size() == 1) {
+        auto l = rest.get<ffi::AnyBuffer>(0);
+        if (l.has_error()) return bad("live: not a buffer");
+        live_buf = *l;
+        live = &live_buf;
+        if (live->element_type() != ffi::DataType::S32 || live->element_count() != 2)
+            return bad("want live s32 [2]");
+    }
+    if (nkx < 1 || nky < 1 || nkz < 1 || nkx > kAxisMax || nky > kAxisMax || nkz > kAxisMax)
+        return fail("kdft-axis", "want every k axis in [1, " + std::to_string(kAxisMax) + "]",
+                    ffi::ErrorCode::kInvalidArgument);
+    const int64_t nk = nkx * nky * nkz;
+    const auto gd = Gp.dimensions(), sd = spin.dimensions(), wd = Wp.dimensions();
+    const auto wld = wspin_l.dimensions(), wrd = wspin_r.dimensions();
+    if (gd.size() != 3 || sd.size() != 3 || wd.size() != 3 || wld.size() != 3 || wrd.size() != 3)
+        return bad("want Gp, Wp rank-3 and spin, wspin_l, wspin_r rank-3");
+    const int64_t np = gd[0], ml = gd[1], nl = gd[2], ns = sd[1];
+    const int64_t nwp = wd[0], wml = wd[1], wnl = wd[2], wa = wld[1], wb = wrd[1];
+    const auto C = ffi::DataType::C128, I = ffi::DataType::S32;
+    if ((ns != 1 && ns != 2 && ns != 4) || wa < 1 || wa > 4 || wb < 1 || wb > 4 ||
+        ml % ns || nl % ns || wml != (ml / ns) * wa || wnl != (nl / ns) * wb ||
+        (w_conj_trs != 0 && w_conj_trs != 1) || !is_buf(Gp, C, {np, ml, nl}) ||
+        !is_buf(Gt, C, {np, ml, nl}) || !is_buf(row, I, {nk}) || !is_buf(trs, I, {nk}) ||
+        !is_buf(lsrc, I, {nk, ml}) || !is_buf(rsrc, I, {nk, nl}) || !is_buf(mph, C, {nk, ml}) ||
+        !is_buf(nph, C, {nk, nl}) || !is_buf(spin, C, {nk, ns, ns}) || !is_buf(kout, I, {nk}) ||
+        !is_buf(Wp, C, {nwp, wml, wnl}) || !is_buf(Wt, C, {nwp, wml, wnl}) || !is_buf(wrow, I, {nk}) ||
+        !is_buf(wtrs, I, {nk}) || !is_buf(wlsrc, I, {nk, wml}) || !is_buf(wrsrc, I, {nk, wnl}) ||
+        !is_buf(wmph, C, {nk, wml}) || !is_buf(wnph, C, {nk, wnl}) ||
+        !is_buf(wspin_l, C, {nk, wa, wa}) || !is_buf(wspin_r, C, {nk, wb, wb}))
+        return bad("invalid Mode 7 W_wedge operand shapes or dtypes");
+    const int64_t mx = ml / ns, my = nl / ns;
+    const auto ud = U->dimensions();
+    if (!(U->element_type() == C && ud.size() == 5 && ud[0] >= 1 && ud[1] == ns && ud[2] == mx &&
+          ud[3] == ns && ud[4] == my))
+        return bad("want U (n_out, ns, mx, ns, my) c128");
+    unsigned long long pl = 0, hl = 0, pr = 0, hr = 0;
+    if (wa > 1 || wb > 1) {
+        std::string why;
+        auto pack = [&](ffi::Span<const int64_t> perm, ffi::Span<const int64_t> phase, int64_t count,
+                        const char* side, unsigned long long* pp, unsigned long long* hp) {
+            if (perm.size() != static_cast<size_t>(count * ns) || phase.size() != static_cast<size_t>(count * ns)) {
+                why = std::string(side) + " perm/phase lengths != (vertices * ns)";
+                return false;
+            }
+            const std::vector<int64_t> pv(perm.begin(), perm.end()), hv(phase.begin(), phase.end());
+            for (int64_t i = 0; i < count; ++i) {
+                unsigned long long p1 = 0, h1 = 0;
+                if (!pack_vertex(pv.data() + i * ns, hv.data() + i * ns, ns, side, &p1, &h1, &why)) return false;
+                *pp |= p1 << (16 * i);
+                *hp |= h1 << (8 * i);
+            }
+            return true;
+        };
+        if (!pack(perm_l, phase_l, wa, "left", &pl, &hl) || !pack(perm_r, phase_r, wb, "right", &pr, &hr))
+            return bad(why);
+    }
+    const int64_t pairs = mx * my;
+    if (pairs == 0) return ffi::Error::Success();
+    const Built* b = nullptr;
+    FFI_RETURN_IF_ERROR(build(static_cast<int>(nkx), static_cast<int>(nky), static_cast<int>(nkz),
+                              static_cast<int>(ns), static_cast<int>(wa), static_cast<int>(wb),
+                              live != nullptr, cubin_dir, &b));
+    UnfoldTab t{static_cast<const int*>(row.untyped_data()), static_cast<const int*>(trs.untyped_data()),
+                static_cast<const int*>(lsrc.untyped_data()), static_cast<const int*>(rsrc.untyped_data()),
+                static_cast<const double*>(mph.untyped_data()), static_cast<const double*>(nph.untyped_data()),
+                static_cast<const double*>(spin.untyped_data()), nullptr, ml, nl,
+                static_cast<const int*>(kout.untyped_data()), conj_src ? 2 : 0, 0, 0, 0, 0};
+    UnfoldTab tw{static_cast<const int*>(wrow.untyped_data()), static_cast<const int*>(wtrs.untyped_data()),
+                 static_cast<const int*>(wlsrc.untyped_data()), static_cast<const int*>(wrsrc.untyped_data()),
+                 static_cast<const double*>(wmph.untyped_data()), static_cast<const double*>(wnph.untyped_data()),
+                 static_cast<const double*>(wspin_l.untyped_data()), static_cast<const double*>(wspin_r.untyped_data()),
+                 wml, wnl, nullptr, static_cast<int>(w_conj_trs), 0, 0, 0, 0};
+    WedgeArgs warg{Wp.untyped_data(), Wt.untyped_data(), scale_w, pl, hl, pr, hr};
+    const void* gpp = Gp.untyped_data();
+    const void* gtp = Gt.untyped_data();
+    void* up = U->untyped_data();
+    double sc = scale;
+    const void* livep = live ? live->untyped_data() : nullptr;
+    void* args[] = {&gpp, &gtp, &up, &t, &tw, &warg, &sc, &livep};
+    const long long tgrp = ns * ns + wa * wb;
+    return launch_fn(b->fn, (pairs * tgrp + b->tr - 1) / b->tr, b->threads, b->smem, stream, args);
 }
 
 }  // namespace lorrax_ffi::kbox_unfold
@@ -209,6 +508,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
     KDftKconvKleadUnfoldFfi, lorrax_ffi::kbox_unfold::KleadUnfold,
     xla::ffi::Ffi::Bind()
         .Ctx<xla::ffi::PlatformStream<lrx::gpu::Stream>>()
+        .Ctx<xla::ffi::ScratchAllocator>()
         .Arg<xla::ffi::AnyBuffer>()     // Gp
         .Arg<xla::ffi::AnyBuffer>()     // Gt
         .Arg<xla::ffi::AnyBuffer>()     // row
@@ -231,4 +531,43 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<int64_t>("bx")
         .Attr<int64_t>("xs")
         .Attr<int64_t>("xn")
+        .Attr<std::string_view>("cubin_dir"));
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    KDftKconvKleadUnfoldWParentFfi, lorrax_ffi::kbox_unfold::KleadUnfoldWParent,
+    xla::ffi::Ffi::Bind()
+        .Ctx<xla::ffi::PlatformStream<lrx::gpu::Stream>>()
+        .Arg<xla::ffi::AnyBuffer>()     // Gp
+        .Arg<xla::ffi::AnyBuffer>()     // Gt
+        .Arg<xla::ffi::AnyBuffer>()     // row
+        .Arg<xla::ffi::AnyBuffer>()     // trs
+        .Arg<xla::ffi::AnyBuffer>()     // lsrc
+        .Arg<xla::ffi::AnyBuffer>()     // rsrc
+        .Arg<xla::ffi::AnyBuffer>()     // mph
+        .Arg<xla::ffi::AnyBuffer>()     // nph
+        .Arg<xla::ffi::AnyBuffer>()     // spin
+        .Arg<xla::ffi::AnyBuffer>()     // kout
+        .Arg<xla::ffi::AnyBuffer>()     // Wp
+        .Arg<xla::ffi::AnyBuffer>()     // Wt
+        .Arg<xla::ffi::AnyBuffer>()     // wrow
+        .Arg<xla::ffi::AnyBuffer>()     // wtrs
+        .Arg<xla::ffi::AnyBuffer>()     // wlsrc
+        .Arg<xla::ffi::AnyBuffer>()     // wrsrc
+        .Arg<xla::ffi::AnyBuffer>()     // wmph
+        .Arg<xla::ffi::AnyBuffer>()     // wnph
+        .Arg<xla::ffi::AnyBuffer>()     // wspin_l
+        .Arg<xla::ffi::AnyBuffer>()     // wspin_r
+        .RemainingArgs()                // live (optional)
+        .Ret<xla::ffi::AnyBuffer>()     // U
+        .Attr<int64_t>("nkx")
+        .Attr<int64_t>("nky")
+        .Attr<int64_t>("nkz")
+        .Attr<double>("scale")
+        .Attr<double>("scale_w")
+        .Attr<int64_t>("conj_src")
+        .Attr<int64_t>("w_conj_trs")
+        .Attr<xla::ffi::Span<const int64_t>>("perm_l")
+        .Attr<xla::ffi::Span<const int64_t>>("phase_l")
+        .Attr<xla::ffi::Span<const int64_t>>("perm_r")
+        .Attr<xla::ffi::Span<const int64_t>>("phase_r")
         .Attr<std::string_view>("cubin_dir"));

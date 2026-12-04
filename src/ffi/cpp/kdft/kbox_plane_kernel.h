@@ -19,6 +19,10 @@
 // (= ceil(NO * NK / NT), the product's registers per thread).
 #include "kbox_stage.cuh"
 
+#ifndef LRX_CONJ_CLOSE
+#define LRX_CONJ_CLOSE 0
+#endif
+
 struct alignas(16) lrx_c2 { double x, y; };
 constexpr int NX = LRX_NX, NY = LRX_NY, NZ = LRX_NZ, NK = NX * NY * NZ, NS = LRX_NS, SS = NS * NS;
 constexpr int NO = LRX_NO, TR = NO * 2 * SS, ZR = LRX_ZR;
@@ -84,6 +88,9 @@ lrx_kbox_m6(const lrx_c2* __restrict__ D, const lrx_c2* __restrict__ F, lrx_c2* 
                         z[e].x += t.x;
                         z[e].y += t.y;
                     }
+#if LRX_CONJ_CLOSE
+                z[e] = lrx_c2{z[e].x + z[e].x, 0.0};   // 2*Re(accum): FFT(z + conj(z))[q] = U[q] + conj(U[-q])
+#endif
             }
         }
         __syncthreads();

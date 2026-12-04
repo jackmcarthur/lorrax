@@ -227,20 +227,40 @@ __device__ __forceinline__ void lrx_mfma_step(lrx_d4 (&cr)[KP][NT][NT], lrx_d4 (
 __device__ __forceinline__ double lrx_acc(double re, double, double) { return re; }
 __device__ __forceinline__ lrx_z lrx_acc(double re, double im, lrx_z) { lrx_z z; z.re = re; z.im = im; return z; }
 
+// Bank-conflict-free XOR swizzle on unpadded LDS rows (32 LDS banks x 4 B = 128 B on CDNA2/CDNA3):
+//   complex128 (16 B = 4 banks, 8 elements = 32 banks):
+//     A-side: r ^ (((r >> 3) & 1) << 1) ^ (kc & 7)
+//       The bit-3 -> bit-1 involution eliminates the 2-way conflict between arow = 0,8 and 4,12 in
+//       v_mfma_f64_16x16x4f64's rho(li) across both 8-lane groups (li = 0..7 and 8..15); XORing
+//       (kc & 7) eliminates the 8-way conflict on As writes (lanes 0..7 share r, kc = 0..7).
+//     B-side: c ^ (kc & 7) (bijection on 8-element blocks -> 0 conflicts on writes and reads).
+//   float64 (8 B = 2 banks, 16 elements = 32 banks):
+//     A-side / B-side: idx ^ ((kc & 7) << 1) (0 conflicts on 8-lane As writes and 16-lane reads).
+template <typename T>
+__device__ __forceinline__ int lrx_mfma_swiz_a(int kc, int r) {
+    if constexpr (sizeof(T) == 16) return r ^ (((r >> 3) & 1) << 1) ^ (kc & 7);
+    else return r ^ ((kc & 7) << 1);
+}
+template <typename T>
+__device__ __forceinline__ int lrx_mfma_swiz_b(int kc, int c) {
+    if constexpr (sizeof(T) == 16) return c ^ (kc & 7);
+    else return c ^ ((kc & 7) << 1);
+}
+
 // WT: the wave tile (32: 2 x 2 MFMA tiles, block 64 x 64; 16: one MFMA tile, block 32 x 32).
-// The host picks per call from (m, n): Fe's W synthesis has m = n = 156, which 64-row tiles
-// cover as 192 (34 % of the MFMA work is padding) and 32-row tiles as 160 (2.5 %).  WT 16 keeps
-// two accumulator sets that alternate over k4 steps, so a wave still issues four independent
-// MFMA chains; they are summed in the epilogue (a different, still exact-product, summation
-// order: within the 1e-13 gate).
+// Double-buffered unpadded XOR-swizzled LDS (32 KiB c128 / 16 KiB f64 for 64x64 -> 2 blocks/CU;
+// 16 KiB c128 / 8 KiB f64 for 32x32 -> 4 blocks/CU on gfx90a/gfx94x 64 KiB LDS) with hoisted Wq
+// weighting and a single __syncthreads() per K-slab.
 template <typename T, int WT, bool CJ>
 __device__ __forceinline__ void lrx_active_gemm_mfma(
     const T* __restrict__ A, const T* __restrict__ B, const T* __restrict__ W,
     const int* __restrict__ bounds, int bstride, int nb, T* C, int m, int k, int n,
     double alpha_re, double alpha_im, double beta_re, double beta_im, int read_c) {
     constexpr int NT = WT / 16, KP = NT == 1 ? 2 : 1, BM = 2 * WT, BN = 2 * WT;
-    __shared__ T As[LRX_TK][BM + 1];
-    __shared__ T Bs[LRX_TK][BN + 1];
+    static_assert((BM % 16) == 0 && (BN % 16) == 0, "MFMA XOR swizzle tile alignment");
+    static_assert((LRX_NT % LRX_TK) == 0, "LRX_NT must be a multiple of LRX_TK for hoisted Wq");
+    __shared__ T As[2][LRX_TK][BM];
+    __shared__ T Bs[2][LRX_TK][BN];
     const T zero = lrx_zero(T());
     const int t = threadIdx.x, lane = t & 63, wave = t >> 6;
     const int wr = wave >> 1, wc = wave & 1, li = lane & 15, lk = lane >> 4;
@@ -263,20 +283,22 @@ __device__ __forceinline__ void lrx_active_gemm_mfma(
     const T* Aq = A + q * (long long)m * k;
     const T* Bq = B + q * (long long)k * n;
     const T* Wq = W ? W + q * (long long)k : nullptr;
-    // Register prefetch: the next K slab's guarded global loads are issued before this slab's
-    // MFMAs, so their latency overlaps the matrix work (no second LDS buffer, no workspace).
     constexpr int EA = BM * LRX_TK / LRX_NT, EB = LRX_TK * BN / LRX_NT;
     static_assert(EA * LRX_NT == BM * LRX_TK && EB * LRX_NT == LRX_TK * BN, "slab / thread split");
+    const int a_kc = t % LRX_TK;
     T ra[EA], rb[EB];
     auto fetch = [&](int k0) {
+        // Hoist Wq[k0 + a_kc] once per thread across all EA rows of this thread's k-column.
+        const int kk_a = k0 + a_kc;
+        const T wv = (Wq != nullptr && kk_a < hi) ? Wq[kk_a] : zero;
 #pragma unroll
         for (int x = 0; x < EA; ++x) {
             const int e = t + x * LRX_NT;
-            const int r = e / LRX_TK, kc = e - r * LRX_TK, i = row0 + r, kk = k0 + kc;
+            const int r = e / LRX_TK, i = row0 + r;
             T v = zero;
-            if (i < m && kk < hi) {
-                v = Aq[(long long)i * k + kk];
-                if (Wq) v = lrx_mul(v, Wq[kk]);
+            if (i < m && kk_a < hi) {
+                v = Aq[(long long)i * k + kk_a];
+                if (Wq != nullptr) v = lrx_mul(v, wv);
             }
             ra[x] = v;
         }
@@ -292,30 +314,43 @@ __device__ __forceinline__ void lrx_active_gemm_mfma(
             rb[x] = v;
         }
     };
-    if (lo < hi) fetch(lo);
-    for (int k0 = lo; k0 < hi; k0 += LRX_TK) {             // uniform per block
+    auto store_lds = [&](int buf) {
 #pragma unroll
         for (int x = 0; x < EA; ++x) {
             const int e = t + x * LRX_NT, r = e / LRX_TK;
-            As[e - r * LRX_TK][r] = ra[x];
+            As[buf][a_kc][lrx_mfma_swiz_a<T>(a_kc, r)] = ra[x];
         }
 #pragma unroll
         for (int x = 0; x < EB; ++x) {
-            const int e = t + x * LRX_NT, kr = e / BN;
-            Bs[kr][e - kr * BN] = rb[x];
+            const int e = t + x * LRX_NT, kr = e / BN, jc = e - kr * BN;
+            Bs[buf][kr][lrx_mfma_swiz_b<T>(kr, jc)] = rb[x];
         }
+    };
+    if (lo < hi) {
+        fetch(lo);
+        store_lds(0);
         __syncthreads();
-        if (k0 + LRX_TK < hi) fetch(k0 + LRX_TK);
+        int cur = 0;
+        for (int k0 = lo; k0 < hi; k0 += LRX_TK, cur ^= 1) {   // uniform per block
+            const int k_next = k0 + LRX_TK;
+            if (k_next < hi) fetch(k_next);                    // overlap global fetch with MFMA
 #pragma unroll
-        for (int ks = 0; ks < LRX_TK; ks += 4) {
-            T a[NT], b[NT];
+            for (int ks = 0; ks < LRX_TK; ks += 4) {
+                const int kc = ks + lk;
+                T a[NT], b[NT];
 #pragma unroll
-            for (int rt = 0; rt < NT; ++rt) a[rt] = As[ks + lk][wr * WT + rt * 16 + arow];
+                for (int rt = 0; rt < NT; ++rt)
+                    a[rt] = As[cur][kc][lrx_mfma_swiz_a<T>(kc, wr * WT + rt * 16 + arow)];
 #pragma unroll
-            for (int ct = 0; ct < NT; ++ct) b[ct] = Bs[ks + lk][wc * WT + ct * 16 + li];
-            lrx_mfma_step<NT, KP>(cr, ci, (ks / 4) % KP, a, b);
+                for (int ct = 0; ct < NT; ++ct)
+                    b[ct] = Bs[cur][kc][lrx_mfma_swiz_b<T>(kc, wc * WT + ct * 16 + li)];
+                lrx_mfma_step<NT, KP>(cr, ci, (ks / 4) % KP, a, b);
+            }
+            if (k_next < hi) {
+                store_lds(cur ^ 1);                            // disjoint buffer: zero WAR hazard
+                __syncthreads();                               // single barrier per K-slab
+            }
         }
-        __syncthreads();
     }
     const T alpha = lrx_scalar(alpha_re, alpha_im, T());
     const T beta = lrx_scalar(beta_re, beta_im, T());
