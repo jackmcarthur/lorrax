@@ -66,9 +66,12 @@ from .fh_interp import (
     compile_and_price,
     log_top_block,
     newton_inv,
+    node_fold_box,
     node_fourier,
+    node_fourier_grid,
     node_pair_table,
     node_route_map,
+    pair_ws_grid_plan,
     require_newton_converged,
     start_columns,
     top_block_eigh,
@@ -488,13 +491,24 @@ def compute_wfns_fi(
     columns = device_put_process_local(start_columns(rank, nb_co), rep)
 
     # ── q-points (uniform fine grid or explicit list), padded to batch ───
-    if q_list is None:
+    use_grid_fft = (q_list is None)
+    if use_grid_fft:
         q_all_np = uniform_kgrid_frac(kgrid_fine, kgrid_shift)
+        n_pad = padded_axis(nq, bs, name="BSE setup q batch").pad
+        # Wrap padded q rows onto valid physical grid points matching
+        # pair_ws_box_fft_grid's periodic wrap (discarded by [:nq] below).
+        q_pad_np = (q_all_np[np.arange(nq + int(n_pad)) % nq]
+                    if n_pad else q_all_np)
+        grid_plan = pair_ws_grid_plan(ws_table, kgrid_fine, kgrid_shift)
+        box_fH = node_fold_box(fH_R, ws_code, grid_plan, mesh_xy)
+        box_L = node_fold_box(L_R, ws_target, grid_plan, mesh_xy)
+        del fH_R, L_R
     else:
         q_all_np = (np.asarray(q_list, dtype=np.float64) + 0.5) % 1.0 - 0.5
-    n_pad = padded_axis(nq, bs, name="BSE setup q batch").pad
-    q_pad_np = (np.pad(q_all_np, ((0, int(n_pad)), (0, 0)))
-                if n_pad else q_all_np)
+        n_pad = padded_axis(nq, bs, name="BSE setup q batch").pad
+        q_pad_np = (np.pad(q_all_np, ((0, int(n_pad)), (0, 0)))
+                    if n_pad else q_all_np)
+        grid_plan = None
     q_pad = device_put_process_local(q_pad_np, rep)
     px, py = int(mesh_xy.shape['x']), int(mesh_xy.shape['y'])
 
@@ -518,37 +532,83 @@ def compute_wfns_fi(
                       (bs, rank, int(columns.shape[1]) + nb_co),
                       "bse_setup.start_block")
 
-    def _program(route):
-        """One chunk on ``route``: Fourier sum → top-block solve over every
-        fitted band → back-map projection, ONE fused jit (the full
-        (bs, rank, rank) eigenvector batch is never an output; it killed a
-        16 x A100-80GB run when it was, 10.1 GiB/device at rank 4452)."""
-        @partial(jax.jit, out_shardings=out_shardings)
-        def _chunk(q_batch, fH_R, L_R, code, target_code, ctilde, columns):
-            def one(q):
-                x0 = coarse_start_block(ctilde, kgrid_co, q, columns)
+    if use_grid_fft:
+        def _program(route):
+            """One uniform-grid chunk via WS-box-pruned 3D/2D FFT + top-block solve."""
+            @partial(jax.jit, out_shardings=out_shardings)
+            def _chunk(q_batch, q_start, box_fH_in, box_L_in, ctilde_in, columns_in):
                 if route == "q-batched":
+                    x0 = coarse_start_block(ctilde_in, kgrid_co, q_batch, columns_in)
                     x0 = jax.lax.with_sharding_constraint(x0, q_batch_x0)
-                lam, U, steps, res = top_block_eigh(
-                    node_fourier(q, fH_R, code, ws_table, mesh_xy, route=route),
-                    x0, (b_min, b_max))
-                L = node_fourier(q, L_R, target_code, ws_table, mesh_xy,
-                                 route=route, hermitian=False)
-                lam, psi, c = _project(lam, U, L, b_min, b_max)
-                return lam, psi, c if return_coeffs else None, steps, res
-            return node_route_map(route, one, q_batch)
-        return _chunk
+                    fH_q = node_fourier_grid(
+                        box_fH_in, grid_plan, ws_table, mesh_xy, route="q-batched",
+                        hermitian=True, q_start=q_start, q_count=bs, aligned_start=True)
+                    lam, U, steps, res = top_block_eigh(fH_q, x0, (b_min, b_max))
+                    L_q = node_fourier_grid(
+                        box_L_in, grid_plan, ws_table, mesh_xy, route="q-batched",
+                        hermitian=False, q_start=q_start, q_count=bs, aligned_start=True)
+                    lam, psi, c = _project(lam, U, L_q, b_min, b_max)
+                    return lam, psi, c if return_coeffs else None, steps, res
 
-    _mesh_id = _mesh_key(mesh_xy)
-    route, _chunk = admit_node_route(
-        f"htransform fine-q fH(q) top block ({rank}^2, q-chunk {bs})",
-        _program, (q_pad[:bs], fH_R, L_R, ws_code, ws_target, ctilde,
-                   columns), rank=rank, mesh_xy=mesh_xy,
-        routes=("face",) if use_low_mem_eigh else NODE_ROUTES,
-        cache_key=("bse_setup_chunk", _mesh_id, tuple(int(v) for v in kgrid_co),
-                   int(b_min), int(b_max), int(nspinor), int(n_mu),
-                   int(mu_out), bool(return_coeffs), ws_table["_cache_key"]))
-    log(f"  fH_q route {route}: {nq} q in {q_pad.shape[0] // bs} chunk(s) of "
+                def one(q, q_idx):
+                    x0 = coarse_start_block(ctilde_in, kgrid_co, q, columns_in)
+                    fH_q = node_fourier_grid(
+                        box_fH_in, grid_plan, ws_table, mesh_xy, route="face",
+                        hermitian=True, q_start=q_idx[0], q_count=1)
+                    lam, U, steps, res = top_block_eigh(fH_q, x0, (b_min, b_max))
+                    L_q = node_fourier_grid(
+                        box_L_in, grid_plan, ws_table, mesh_xy, route="face",
+                        hermitian=False, q_start=q_idx[0], q_count=1)
+                    lam, psi, c = _project(lam, U, L_q, b_min, b_max)
+                    return lam, psi, c if return_coeffs else None, steps, res
+
+                q_indices = q_start + jnp.arange(bs, dtype=jnp.int32)
+                return node_route_map(route, one, q_batch, q_indices)
+            return _chunk
+
+        _q0_probe = device_put_process_local(np.int32(0), rep)
+        _mesh_id = _mesh_key(mesh_xy)
+        route, _chunk = admit_node_route(
+            f"htransform fine-q fH(q) WS-FFT top block ({rank}^2, q-chunk {bs})",
+            _program, (q_pad[:bs], _q0_probe, box_fH, box_L, ctilde, columns),
+            rank=rank, mesh_xy=mesh_xy,
+            routes=("face",) if use_low_mem_eigh else NODE_ROUTES,
+            cache_key=("bse_setup_grid_chunk", _mesh_id, tuple(int(v) for v in kgrid_co),
+                       grid_plan["cache_key"], int(b_min), int(b_max), int(nspinor),
+                       int(n_mu), int(mu_out), bool(return_coeffs)))
+    else:
+        def _program(route):
+            """One chunk on ``route``: Fourier sum → top-block solve over every
+            fitted band → back-map projection, ONE fused jit (the full
+            (bs, rank, rank) eigenvector batch is never an output; it killed a
+            16 x A100-80GB run when it was, 10.1 GiB/device at rank 4452)."""
+            @partial(jax.jit, out_shardings=out_shardings)
+            def _chunk(q_batch, fH_R, L_R, code, target_code, ctilde, columns):
+                def one(q):
+                    x0 = coarse_start_block(ctilde, kgrid_co, q, columns)
+                    if route == "q-batched":
+                        x0 = jax.lax.with_sharding_constraint(x0, q_batch_x0)
+                    lam, U, steps, res = top_block_eigh(
+                        node_fourier(q, fH_R, code, ws_table, mesh_xy, route=route),
+                        x0, (b_min, b_max))
+                    L = node_fourier(q, L_R, target_code, ws_table, mesh_xy,
+                                     route=route, hermitian=False)
+                    lam, psi, c = _project(lam, U, L, b_min, b_max)
+                    return lam, psi, c if return_coeffs else None, steps, res
+                return node_route_map(route, one, q_batch)
+            return _chunk
+
+        _mesh_id = _mesh_key(mesh_xy)
+        route, _chunk = admit_node_route(
+            f"htransform fine-q fH(q) top block ({rank}^2, q-chunk {bs})",
+            _program, (q_pad[:bs], fH_R, L_R, ws_code, ws_target, ctilde,
+                       columns), rank=rank, mesh_xy=mesh_xy,
+            routes=("face",) if use_low_mem_eigh else NODE_ROUTES,
+            cache_key=("bse_setup_chunk", _mesh_id, tuple(int(v) for v in kgrid_co),
+                       int(b_min), int(b_max), int(nspinor), int(n_mu),
+                       int(mu_out), bool(return_coeffs), ws_table["_cache_key"]))
+    log(f"  fH_q route {route}" + (" [WS-box-pruned FFT]" if use_grid_fft else "")
+        + f": {nq} q in {q_pad.shape[0] // bs} chunk(s) of "
         f"{bs}" + (f" ({bs // _ndev} whole ({rank}, {rank}) matrices per rank)"
                    if route == "q-batched" else
                    f", one q at a time, ({rank}, {rank}) tiled over {px}x{py}")
@@ -557,8 +617,13 @@ def compute_wfns_fi(
     lam_chunks, psi_chunks, c_chunks, block_stats = [], [], [], []
     t_loop, logged = time.time(), 0
     for i in range(0, q_pad.shape[0], bs):
-        lam_s, psi_s, c_s, steps, res = _chunk(
-            q_pad[i:i + bs], fH_R, L_R, ws_code, ws_target, ctilde, columns)
+        if use_grid_fft:
+            q0_dev = device_put_process_local(np.int32(i), rep)
+            lam_s, psi_s, c_s, steps, res = _chunk(
+                q_pad[i:i + bs], q0_dev, box_fH, box_L, ctilde, columns)
+        else:
+            lam_s, psi_s, c_s, steps, res = _chunk(
+                q_pad[i:i + bs], fH_R, L_R, ws_code, ws_target, ctilde, columns)
         block_stats.append((steps, res))
         lam_chunks.append(lam_s)
         psi_chunks.append(psi_s)
@@ -579,7 +644,10 @@ def compute_wfns_fi(
                   nb_co,
                   [s for s, _ in _stats_host],
                   [r for _, r in _stats_host])
-    del fH_R, L_R
+    if use_grid_fft:
+        del box_fH, box_L
+    else:
+        del fH_R, L_R
     # Retain the legal q carrier until the explicit-output epilogue.  When a
     # single chunk covers all q, avoid an extra full-payload copy and sync;
     # when joining multiple chunks along the sharded q axis, use

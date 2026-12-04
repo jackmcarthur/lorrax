@@ -229,7 +229,7 @@ def band_character_and_moments(*, colors, moments_grid, velocity, wfn, sym,
     from .orbital import (band_operators, grid_moments, occupied_sums,
                           interpolate_band_operator, magnetization_axis,
                           operator_diagonals, orbital_totals,
-                          path_orbital_moments, stored_velocity, _operator_R)
+                          path_orbital_moments, stored_velocity, _operator_R_batch)
 
     report.heading("Band character and moments")
     log = report.emit
@@ -368,8 +368,7 @@ def band_character_and_moments(*, colors, moments_grid, velocity, wfn, sym,
         grid = tuple(int(v) for v in moments_grid)
         fH_R, f_params, _, _ = build_fH_R(
             ctilde, enk_sigma, kgrid, mesh, a_band_index=a_band)
-        builders = [partial(_operator_R, ops[i:i + 1], wfn_ctilde,
-                            kgrid, mesh) for i in range(3)]
+        builders = partial(_operator_R_batch, ops[:3], wfn_ctilde, kgrid, mesh)
         E, D, residual = grid_moments(
             fH_R, f_params, builders, kgrid, grid, n_return_bands, mesh,
             B_at_mu=B_at_mu, ctilde=ctilde, log_fn=log)

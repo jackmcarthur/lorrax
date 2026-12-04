@@ -116,20 +116,37 @@ log = get_logger(__name__)
 #: face and the sketch share it, so the sketch is built with no exchange.
 CAND = ("y", "x")
 
-#: Default sketch block width in candidate columns (b orbits of the largest
-#: size fill about this many; fewer when one fixed tile holds fewer columns
-#: of ``R`` rows).
-BLOCK_COLUMNS = 1024
-
 #: Default acceptance cut: an orbit enters a block while its in-block mean
 #: residual is at least ``gamma`` times the block's leading score.
 GAMMA_DEFAULT = 0.7
 
-#: Deflation chunk: the block basis is applied ``_CHUNK`` columns at a time,
-#: one compiled program for every block width.
-_CHUNK = 128
-
 _C128 = 16
+
+
+def _gram_block_cap() -> int:
+    """Byte-driven upper bound on block columns so the ``(m_b, m_b)`` Gram fits a tile."""
+    from runtime.tiles import TILE_BYTES
+    return max(1, int(math.isqrt(max(1, int(TILE_BYTES) // (4 * _C128)))))
+
+
+#: Default sketch block width in candidate columns (byte-driven from ``TILE_BYTES``).
+BLOCK_COLUMNS = _gram_block_cap()
+
+
+def _deflate_chunk(n_rows_pad: int, m_b: int) -> int:
+    """Byte-driven deflation chunk width in ``[1, max(1, m_b)]`` (zero hardcoded tiles)."""
+    from runtime.tiles import tile_units
+    cap = max(1, int(m_b))
+    per_col = max(1, 8 * _C128 * max(1, int(n_rows_pad)))
+    return max(1, min(cap, int(tile_units(per_col, cap))))
+
+
+def _cholesky_panel_width(m_b: int, s_max: int) -> int:
+    """Byte-driven panel width ``b_chol`` for tiled BLAS-3 pivoted Cholesky on ``H``."""
+    from runtime.tiles import tile_units
+    cap = max(1, min(int(m_b), max(int(s_max), int(math.isqrt(max(1, int(m_b)))))))
+    per_col = max(1, 2 * _C128 * max(1, int(m_b)))
+    return max(1, min(cap, int(tile_units(per_col, cap))))
 
 
 def sketch_rows_default(n_points: int) -> int:
@@ -145,20 +162,23 @@ def sketch_row_carrier(n_rows: int, mesh: Mesh) -> int:
 
 
 def sketch_block_columns(n_rows_pad: int) -> int:
-    """Block columns ``m_b``: at most :data:`BLOCK_COLUMNS` and one fixed tile of ``R`` rows."""
+    """Block columns ``m_b``: byte-driven cap from ``runtime.tiles``."""
     from runtime.tiles import tile_units
-    return int(tile_units(_C128 * int(n_rows_pad), BLOCK_COLUMNS))
+    return int(tile_units(_C128 * int(n_rows_pad), _gram_block_cap()))
 
 
 def sketch_block_default(largest_orbit: int, n_rows_pad: int | None = None) -> int:
     """Orbits per block: ``max(1, m_b // |O|max)`` with ``m_b`` from :func:`sketch_block_columns`."""
-    cols = BLOCK_COLUMNS if n_rows_pad is None else sketch_block_columns(n_rows_pad)
+    cols = _gram_block_cap() if n_rows_pad is None else sketch_block_columns(n_rows_pad)
     return max(1, int(cols) // max(1, int(largest_orbit)))
 
 
-def _basis_width(m_b: int) -> int:
-    """The block basis carrier: ``m_b`` columns rounded up to the deflation chunk."""
-    return -(-int(m_b) // _CHUNK) * _CHUNK
+def _basis_width(m_b: int, chunk: int | None = None,
+                 n_rows_pad: int | None = None) -> int:
+    """The block basis carrier: ``m_b`` columns rounded up to the byte-driven chunk."""
+    ch = (int(chunk) if chunk is not None
+          else _deflate_chunk(1 if n_rows_pad is None else int(n_rows_pad), int(m_b)))
+    return -(-int(m_b) // ch) * ch
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -580,41 +600,16 @@ def _right_solve_upper_h(B, L):
 
 @lru_cache(maxsize=None)
 def _select_block_kernel(mesh: Mesh, m_pad: int, n_rows_pad: int, n_rows: int,
-                         n_groups: int, s_max: int, n_slots: int, gamma: float):
-    """One block of the orbit-blocked selection (module docstring, steps 1-4).
-
-    Operands: ``Y (1, R, M_pad)`` and ``d, active, gid (M_pad,)`` on the
-    candidate axis; replicated ``members (G+1, s_max)`` (global candidate
-    ids, ``-1`` pad; row ``G`` is the pad sentinel), ``sizes (G+1,)``,
-    ``chosen (G+1,)``, ``remaining`` (points), ``floor0 = tol max d0`` and
-    ``t_done`` (directions removed so far).
-
-    1. Orbit scores: the mean of the members' residuals above the floor
-       ``floor0 (r'-t)/r'`` (a local ``segment_sum`` and one ordered
-       all-reduce), over orbits not chosen that fit the remaining budget.
-    2. The top ``n_slots`` orbits; ``S0`` the leading unbiased score.
-    3. Their member columns as row slabs ``C (R/P, m_b)`` (an exact
-       reduce-scatter: one owner per column, zeros elsewhere) and the block
-       Gram ``H = C^H C`` (one ordered all-reduce of ``m_b^2``).
-    4. In order of unbiased in-block score, an orbit is admitted while that
-       score is at least ``gamma * S0`` (the first always) and it fits; its
-       members are pivoted by pivoted Cholesky on ``H``, largest residual
-       first.  A member whose residual is at or below the floor at the
-       current ``t`` is delivered with a zero direction, as the Cholesky
-       select delivers it.  The admitted columns ``C_sel = Q L_sel^H`` are
-       orthonormalized by two CholQR passes on the slabs and the basis
-       ``Q (R, t)`` is gathered.
-
-    Returns ``(Q, piv (m_b,), d_taken (m_b,), n_acc, n_pts, n_dir, S0,
-    active', chosen', remaining')``, everything but ``active'`` replicated;
-    ``d_taken`` holds the unbiased residual of each delivered point (zero for
-    a zero direction).
-    """
+                         n_groups: int, s_max: int, n_slots: int, gamma: float,
+                         chunk: int | None = None):
+    """One block of the orbit-blocked selection (tiled BLAS-3 Gram Cholesky + CholQR)."""
     G = int(n_groups)
     s_max = int(s_max)
     n_slots = int(n_slots)
     m_b = n_slots * s_max
-    t_pad = _basis_width(m_b)
+    deflate_ch = _deflate_chunk(int(n_rows_pad), m_b) if chunk is None else int(chunk)
+    t_pad = _basis_width(m_b, chunk=deflate_ch)
+    b_chol = _cholesky_panel_width(m_b, s_max)
     m_loc = int(m_pad) // int(mesh.size)
     r_true = float(n_rows)
     cand1 = P(CAND)
@@ -678,11 +673,22 @@ def _select_block_kernel(mesh: Mesh, m_pad: int, n_rows_pad: int, n_rows: int,
         dd0 = jnp.where(col_ok, jnp.real(jnp.diagonal(H)), 0.0)
 
         def accept_slot(j, st):
-            (dd, used, L, sel, n_dir, opiv, odtk, n_pts, done, rem, n_acc, acc) = st
+            (dd, used, L, sel, n_dir, opiv, odtk, n_pts,
+             done, rem, n_acc, acc, H_rem, P_blk, p_cnt) = st
             base = j * s_max
 
+            def _flush_panel(state_h):
+                h_cur, p_cur, _ = state_h
+                h_next = h_cur - jnp.einsum(
+                    "ib,jb->ij", p_cur, jnp.conj(p_cur), optimize=True)
+                return h_next, jnp.zeros_like(p_cur), jnp.int32(0)
+
+            def _keep_panel(state_h):
+                return state_h
+
             def member(_, carry):
-                dd, used, L, sel, n_dir, opiv, odtk, n_pts = carry
+                (dd, used, L, sel, n_dir, opiv, odtk, n_pts,
+                 H_rem, P_blk, p_cnt) = carry
                 cols = base + jnp.arange(s_max)
                 live = col_ok[cols] & ~used[cols]
                 q = jnp.argmax(jnp.where(live, dd[cols], minus_inf)).astype(jnp.int32)
@@ -691,14 +697,20 @@ def _select_block_kernel(mesh: Mesh, m_pad: int, n_rows_pad: int, n_rows: int,
                 sh = shrink(n_dir)
                 take = there & (dd[p] > floor0 * sh)
                 piv_val = jnp.sqrt(jnp.maximum(dd[p], tiny))
-                # Pivoted Cholesky column of p on the block Gram: exact zero on
-                # delivered columns, the pivot itself on p.
-                l = (H[:, p] - L @ jnp.conj(L[p, :])) / piv_val
+                # Byte-bounded tiled pivoted Cholesky column on Schur complement
+                # H_rem = H - L_flushed L_flushed^H minus active panel P_blk.
+                l = (H_rem[:, p] - P_blk @ jnp.conj(P_blk[p, :])) / piv_val
                 l = jnp.where(used | ~col_ok, jnp.zeros((), l.dtype), l)
                 l = l.at[p].set(piv_val.astype(l.dtype))
                 slot = jnp.minimum(n_dir, t_pad - 1)
                 L = L.at[:, slot].set(jnp.where(take, l, L[:, slot]))
                 sel = sel.at[slot].set(jnp.where(take, p, sel[slot]))
+                p_slot = jnp.minimum(p_cnt, b_chol - 1)
+                P_blk = P_blk.at[:, p_slot].set(jnp.where(take, l, P_blk[:, p_slot]))
+                p_cnt_next = p_cnt + take.astype(jnp.int32)
+                H_rem, P_blk, p_cnt_next = lax.cond(
+                    p_cnt_next >= b_chol, _flush_panel, _keep_panel,
+                    (H_rem, P_blk, p_cnt_next))
                 dd_new = jnp.where(take, dd - jnp.abs(l) ** 2, dd)
                 dd_new = dd_new.at[p].set(jnp.where(there, 0.0, dd_new[p]))
                 at = jnp.minimum(n_pts, m_b - 1)
@@ -707,14 +719,17 @@ def _select_block_kernel(mesh: Mesh, m_pad: int, n_rows_pad: int, n_rows: int,
                                                  odtk[at]))
                 used = used.at[p].set(used[p] | there)
                 return (dd_new, used, L, sel, n_dir + take.astype(jnp.int32), opiv,
-                        odtk, n_pts + there.astype(jnp.int32))
+                        odtk, n_pts + there.astype(jnp.int32),
+                        H_rem, P_blk, p_cnt_next)
 
-            carry = lax.fori_loop(0, s_max, member,
-                                  (dd, used, L, sel, n_dir, opiv, odtk, n_pts))
-            dd, used, L, sel, n_dir, opiv, odtk, n_pts = carry
+            carry = lax.fori_loop(
+                0, s_max, member,
+                (dd, used, L, sel, n_dir, opiv, odtk, n_pts, H_rem, P_blk, p_cnt))
+            (dd, used, L, sel, n_dir, opiv, odtk, n_pts,
+             H_rem, P_blk, p_cnt) = carry
             acc = acc.at[n_acc].set(top_o[j])
             return (dd, used, L, sel, n_dir, opiv, odtk, n_pts, done.at[j].set(True),
-                    rem - slot_size[j], n_acc + 1, acc)
+                    rem - slot_size[j], n_acc + 1, acc, H_rem, P_blk, p_cnt)
 
         def slot_step(_, carry):
             st, stopped = carry
@@ -736,9 +751,10 @@ def _select_block_kernel(mesh: Mesh, m_pad: int, n_rows_pad: int, n_rows: int,
                jnp.full((t_pad,), -1, jnp.int32), jnp.int32(0),
                jnp.full((m_b,), -1, jnp.int32), jnp.zeros((m_b,), jnp.float64),
                jnp.int32(0), jnp.zeros((n_slots,), bool), remaining, jnp.int32(0),
-               jnp.full((n_slots,), -1, jnp.int32))
+               jnp.full((n_slots,), -1, jnp.int32),
+               H, jnp.zeros((m_b, b_chol), C.dtype), jnp.int32(0))
         st, _ = lax.fori_loop(0, n_slots, slot_step, (st0, jnp.bool_(False)))
-        (_, _, L, sel, n_dir, opiv, odtk, n_pts, _, rem, n_acc, acc) = st
+        (_, _, L, sel, n_dir, opiv, odtk, n_pts, _, rem, n_acc, acc, _, _, _) = st
         pad = sel < 0
         L_sel = jnp.take(L, jnp.clip(sel, 0, m_b - 1), axis=0)
         L_sel = jnp.where(pad[:, None], jnp.zeros((), L.dtype), L_sel)
@@ -754,25 +770,14 @@ def _select_block_kernel(mesh: Mesh, m_pad: int, n_rows_pad: int, n_rows: int,
 
 
 @lru_cache(maxsize=None)
-def _deflate_kernel(mesh: Mesh):
-    """``Y <- Y - Q (Q^H Y)`` once, :data:`_CHUNK` columns of ``Q`` at a time; Y donated.
-
-    ``Q (R, t_pad)`` is the block's replicated orthonormal basis, zero beyond
-    its first ``n_dir`` columns; ``ceil(n_dir / _CHUNK)`` chunks are applied
-    (a sequence of chunk projections equals the block projection because the
-    chunks are mutually orthogonal).  ``distrib_la.project_out`` streams
-    each rank's columns in one-tile panels inside one ``shard_map``: two
-    local GEMMs per chunk and panel, no collective, and the program holds one
-    panel beside ``Y``, never a second sketch.  Returns ``(Y, d, trace)``:
-    the deflated sketch, ``d = ||Y[:, a]||^2`` at ``P(CAND)`` and the
-    replicated residual trace over ``active`` columns (a diagnostic).
-    """
+def _deflate_kernel(mesh: Mesh, chunk: int):
+    """``Y <- Y - Q (Q^H Y)`` once, byte-bounded ``chunk`` columns of ``Q`` at a time; Y donated."""
     cand = NamedSharding(mesh, P(None, None, CAND))
 
     def deflate(Y, Q, n_dir, active):
         Y, d = distrib_la.project_out(Y, Q[None], n_dir, mesh=mesh,
                                       panel_bytes=_panel_bytes(),
-                                      spec=P(None, None, CAND), chunk=_CHUNK)
+                                      spec=P(None, None, CAND), chunk=int(chunk))
         d = d[0]
         return Y, d, jnp.sum(jnp.where(active, d, 0.0))
 
@@ -830,7 +835,8 @@ def sketch_block_select(Y, mesh: Mesh, *, group_id, n_groups: int,
     sizes = np.bincount(gid, minlength=G).astype(np.int32)
     s_max = int(sizes.max())
     n_slots = max(1, min(int(n_slots), G))
-    t_pad = _basis_width(n_slots * s_max)
+    deflate_chunk = _deflate_chunk(n_rows_pad, n_slots * s_max)
+    t_pad = _basis_width(n_slots * s_max, chunk=deflate_chunk)
     order = np.argsort(gid, kind="stable")
     starts = np.concatenate([[0], np.cumsum(sizes)])
     members = np.full((G + 1, s_max), -1, dtype=np.int32)
@@ -860,8 +866,8 @@ def sketch_block_select(Y, mesh: Mesh, *, group_id, n_groups: int,
     floor0 = put(tol * d0max, np.float64)
 
     select = _select_block_kernel(mesh, m_pad, n_rows_pad, r_true, G, s_max,
-                                  n_slots, float(gamma))
-    deflate = _deflate_kernel(mesh)
+                                  n_slots, float(gamma), chunk=deflate_chunk)
+    deflate = _deflate_kernel(mesh, deflate_chunk)
     piv_parts, dtk_parts, traces = [], [], []
     n_blocks = 0
     t_done = 0
@@ -935,7 +941,7 @@ def _memory_proposal(mesh: Mesh, *, n_rows_pad: int, m_pad: int, ns: int,
     from lxkit import memory
     from runtime.tiles import TILE_BYTES
     ranks = int(mesh.size)
-    t_pad = _basis_width(m_b)
+    t_pad = _basis_width(m_b, n_rows_pad=n_rows_pad)
     build = (_C128 * ns * nb_r * m_pad, float(TILE_BYTES))         # spread, fixed
     select = (3 * _C128 * n_rows_pad * t_pad,
               _C128 * n_rows_pad * (m_b + t_pad))

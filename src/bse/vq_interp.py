@@ -587,82 +587,157 @@ def _coarse_device_psi(zx, mesh_xy):
     return psi
 
 
-def build_cq(zx, mesh_xy: Mesh, q_chunk=None):
-    """C_q Gram rebuild from ψ at centroids (reference ``build_cq``,
-    order-robust R-space route, arithmetic verbatim — evaluated on device,
-    q-CHUNK-accumulated: P_R = Σ_q e^{2πi q·R} Pk(q) is summed chunkwise
-    with a donated accumulator, so peak device residency is the P_R
-    intermediate plus ONE ψ/Pk chunk — never full-ψ (9.4 GB at the nb=80
-    fit window) + full-Pk):
-        C_q[μν] = Σ_{k,mn} conj(ρ_kmn(r_μ)) ρ_kmn(r_ν),
-        ρ_kmn(r) = Σ_s conj(u_{m, wrap(k−q), s}(r)) u_{n, k, s}(r)
-    with stored cell-periodic spinors at WRAPPED k labels (torus
-    convention, no umklapp phases; gate: X^H X == C_q).
+def _uniform_qfr_grid_map(qfr: np.ndarray, kg: np.ndarray):
+    """If ``qfr`` covers uniform ``kg = (nkx, nky, nkz)`` (modulo constant shift),
+    return ``(perm_to_grid, flat_coord, q0, has_shift)``, else ``None``.
 
-    P_R (nR, ns, n_μ, n_μ, ns) is sharded on the (μ, ν) FACE — the same
-    ``P('x','y')`` layout every other tile in this module lives on — because
-    replicated it is nR·ns²·n_μ²·16 B, i.e. 3.8 GB at the 6×6 / n_μ = 1496
-    fixture but **53.6 GB at the converged 12×12 / n_μ = 2412 reference**,
-    which no single device holds.  R and q stay unsharded, so BOTH
-    contractions (the q-Fourier accumulation and the R-Fourier transform
-    back) retain the face layout; the result remains on device.
-    The einsums replace the original reshape-matmuls verbatim — a reshape
-    that flattens ns·n_μ·n_μ·ns would destroy the face sharding."""
-    nq, nb, ns, n_mu = zx["nq"], zx["nb"], zx["ns"], zx["n_mu"]
+    ``perm_to_grid`` maps C-order grid slot ``u -> row`` in ``qfr``;
+    ``flat_coord`` maps ``row -> u``.  Exact for any row ordering and any
+    uniform shift ``q0``.
+    """
+    qfr_arr = np.asarray(qfr, dtype=np.float64)
+    kg_i = np.asarray(kg, dtype=np.int64).reshape(3)
+    nq = int(qfr_arr.shape[0])
+    if nq != int(np.prod(kg_i)) or nq == 0:
+        return None
+    q0 = qfr_arr[0].copy()
+    # Snap q0 to 0 when qfr is already unshifted (the standard q = k - k' case).
+    if np.all(np.abs(q0 * kg_i - np.rint(q0 * kg_i)) < 1e-10):
+        q0 = np.zeros(3, dtype=np.float64)
+    scaled = (qfr_arr - q0[None, :]) * kg_i[None, :]
+    rounded = np.rint(scaled)
+    if float(np.max(np.abs(scaled - rounded))) > 1e-9:
+        return None
+    coords = np.mod(rounded.astype(np.int64), kg_i[None, :])
+    flat_coord = (coords[:, 0] * (kg_i[1] * kg_i[2])
+                  + coords[:, 1] * kg_i[2]
+                  + coords[:, 2]).astype(np.int32)
+    if np.unique(flat_coord).size != nq:
+        return None
+    perm_to_grid = np.empty(nq, dtype=np.int32)
+    perm_to_grid[flat_coord] = np.arange(nq, dtype=np.int32)
+    has_shift = bool(np.linalg.norm(q0) > 1e-12)
+    return perm_to_grid, flat_coord, q0, has_shift
+
+
+def build_cq(zx, mesh_xy: Mesh, q_chunk=None):
+    """C_q Gram rebuild from ψ at centroids in ``O(N_k log N_k · N_μ² / P)``.
+
+    Exact algebraic identity via batched 3D FFT convolution (no ``O(N_k²)``
+    dense ``EqR`` DFT GEMMs, and spinor-pair ``(a, b)`` streaming reduces
+    peak ``P_R`` residency by ``n_s²`` = 4x relative to the 5-D tensor):
+        Pk_{a,b}(k, μ, ν) = Σ_n conj(ψ_{k,n,a,μ}) ψ_{k,n,b,ν}
+        P_R(R; a,b,μ,ν)   = N_k · IFFT_k(Pk_{a,b})[R]
+        C_R(R, μ, ν)      = Σ_{a,b} |P_R(R; a,b,μ,ν)|²
+        C_q(q, μ, ν)      = (1/N_k) · FFT_R(C_R)[q]
+
+    Supports arbitrary row ordering of ``zx['qfr']`` and arbitrary uniform
+    grid shifts (falling back to the direct DFT only for non-uniform ``qfr``).
+    Returns ``C_q`` sharded on the ``(μ, ν)`` face ``P(None, 'x', 'y')``.
+    """
+    from common.fft_helpers import make_flat_k_fftn, make_flat_k_ifftn
+
+    nq, nb, ns, n_mu = int(zx["nq"]), int(zx["nb"]), int(zx["ns"]), int(zx["n_mu"])
     psi = _coarse_device_psi(zx, mesh_xy)
-    kg = zx["kgrid"]
-    Rall = np.array([[rx, ry, rz] for rx in range(kg[0])
-                     for ry in range(kg[1]) for rz in range(kg[2])])
+    kg = np.asarray(zx["kgrid"], dtype=np.int64)
+    kg_t = (int(kg[0]), int(kg[1]), int(kg[2]))
+    rep = NamedSharding(mesh_xy, P())
+    face3 = _ns(mesh_xy, P(None, "x", "y"), (nq, n_mu, n_mu), "build_cq.C_q")
+
+    grid_map = _uniform_qfr_grid_map(zx["qfr"], kg)
+    if grid_map is not None:
+        perm_to_grid, flat_coord, q0, has_shift = grid_map
+        is_c_order = bool(np.array_equal(perm_to_grid, np.arange(nq, dtype=np.int32)))
+        spec_5d = P(None, None, None, face3.spec[1], face3.spec[2])
+        flat_ifftn = make_flat_k_ifftn(mesh_xy, kg_t, spec_5d, norm="backward")
+        flat_fftn = make_flat_k_fftn(mesh_xy, kg_t, spec_5d, norm="backward")
+        psi_x_sh = _ns(mesh_xy, P(None, None, face3.spec[1]), (nq, nb, n_mu), "build_cq.psi_x")
+        psi_y_sh = _ns(mesh_xy, P(None, None, face3.spec[2]), (nq, nb, n_mu), "build_cq.psi_y")
+        face3_real = _ns(mesh_xy, face3.spec, (nq, n_mu, n_mu), "build_cq.C_R")
+
+        phase_q0 = None
+        if has_shift:
+            Rall = np.array([[rx, ry, rz] for rx in range(kg_t[0])
+                             for ry in range(kg_t[1]) for rz in range(kg_t[2])],
+                            dtype=np.int64)
+            Rw = ((Rall + kg // 2) % kg) - (kg // 2)
+            phase_q0 = device_put_process_local(
+                np.exp(-2j * np.pi * (Rw @ q0)), rep)
+
+        perm_dev = (None if is_c_order else
+                    device_put_process_local(perm_to_grid, rep))
+        coord_dev = (None if is_c_order else
+                     device_put_process_local(flat_coord, rep))
+
+        @partial(jax.jit, out_shardings=face3)
+        def _cq_fft(psi_in, perm_in, coord_in, phase_in):
+            psi_g = psi_in if perm_in is None else jnp.take(psi_in, perm_in, axis=0)
+            c_r0 = jax.lax.with_sharding_constraint(
+                jnp.zeros((nq, n_mu, n_mu), dtype=jnp.float64), face3_real)
+
+            def _spin_pair(idx, c_r_acc):
+                a = idx // ns
+                b = idx % ns
+                pa = jax.lax.with_sharding_constraint(
+                    psi_g[:, :, a, :], psi_x_sh)
+                pb = jax.lax.with_sharding_constraint(
+                    psi_g[:, :, b, :], psi_y_sh)
+                pk = jax.lax.with_sharding_constraint(
+                    jnp.einsum("knm,knr->kmr", jnp.conj(pa), pb, optimize=True),
+                    face3)
+                p_r = flat_ifftn(pk) * float(nq)
+                return jax.lax.with_sharding_constraint(
+                    c_r_acc + (p_r.real * p_r.real + p_r.imag * p_r.imag),
+                    face3_real)
+
+            c_r = jax.lax.fori_loop(0, ns * ns, _spin_pair, c_r0)
+            c_r_c = c_r.astype(jnp.complex128)
+            if phase_in is not None:
+                c_r_c = c_r_c * phase_in[:, None, None]
+            c_q_grid = flat_fftn(
+                jax.lax.with_sharding_constraint(c_r_c, face3)) * (1.0 / float(nq))
+            return c_q_grid if coord_in is None else jnp.take(c_q_grid, coord_in, axis=0)
+
+        return _cq_fft(psi, perm_dev, coord_dev, phase_q0)
+
+    # Fallback for non-uniform qfr: spinor-pair streamed direct DFT (4x smaller P_R).
+    Rall = np.array([[rx, ry, rz] for rx in range(kg_t[0])
+                     for ry in range(kg_t[1]) for rz in range(kg_t[2])])
     Rw = ((Rall + kg // 2) % kg) - (kg // 2)
     nR = len(Rw)
     if q_chunk is None:
         q_chunk = build_cq_q_chunk(nq=nq, nb=nb, ns=ns, n_mu=n_mu, n_r=nR,
                                    mesh_xy=mesh_xy)
     EqR_np = np.exp(2j * np.pi * (zx["qfr"] @ Rw.T))
-    rep = NamedSharding(mesh_xy, P())
-    # (μ, ν) face. The loader supplies the padded centroid carrier, so the face is
-    # legal only when it divides the mesh axis; _ns degrades (loudly) when it
-    # does not.  Pk carries the k-chunk on the leading axis, P_R the R index —
-    # different leading extents, same face, so both are fitted separately.
-    face5 = _ns(mesh_xy, P(None, None, "x", "y", None),
-                (nR, ns, n_mu, n_mu, ns), "build_cq.P_R")
-    face5_k = _ns(mesh_xy, P(None, None, "x", "y", None),
-                  (q_chunk, ns, n_mu, n_mu, ns), "build_cq.Pk")
     face3_R = _ns(mesh_xy, P(None, "x", "y"), (nR, n_mu, n_mu), "build_cq.C_R")
-    face3 = _ns(mesh_xy, P(None, "x", "y"), (nq, n_mu, n_mu), "build_cq.C_q")
+    psi_x_sh = _ns(mesh_xy, P(None, None, face3.spec[1]), (q_chunk, nb, n_mu), "build_cq.psi_x")
+    psi_y_sh = _ns(mesh_xy, P(None, None, face3.spec[2]), (q_chunk, nb, n_mu), "build_cq.psi_y")
 
-    @partial(jax.jit, donate_argnums=(0,), out_shardings=face5)
-    def _pr_acc(P_R, psi_c, EqR_c):
-        psiX = jnp.conj(psi_c).transpose(0, 3, 1, 2)
-        Pk = jax.lax.with_sharding_constraint(
-            jnp.einsum("kmna,knbr->karmb", psiX, psi_c), face5_k)
-        return P_R + jnp.einsum("kR,kavmb->Ravmb", EqR_c, Pk)
+    @partial(jax.jit, donate_argnums=(0,), out_shardings=face3_R)
+    def _pr_ab_acc(p_r, psi_c, eqr_c, a_idx, b_idx):
+        pa = jax.lax.with_sharding_constraint(psi_c[:, :, a_idx, :], psi_x_sh)
+        pb = jax.lax.with_sharding_constraint(psi_c[:, :, b_idx, :], psi_y_sh)
+        pk = jnp.einsum("knm,knr->kmr", jnp.conj(pa), pb, optimize=True)
+        return p_r + jnp.einsum("kR,kmr->Rmr", eqr_c, pk)
 
     @partial(jax.jit, out_shardings=face3)
-    def _cq_final(P_R, EqR):
-        C_R = jax.lax.with_sharding_constraint(
-            jnp.einsum("ravmb,ravmb->rvm", jnp.conj(P_R), P_R), face3_R)
-        return jnp.einsum("qr,rvm->qmv", jnp.conj(EqR) / nq, C_R)
+    def _cq_dft_final(c_r, eqr):
+        return jnp.einsum("qr,rmv->qmv", jnp.conj(eqr) / nq, c_r)
 
-    # Allocate the accumulator ALREADY SHARDED.  ``device_put(jnp.zeros(...))``
-    # would materialise the whole 53.6 GB on one device first and only then
-    # reshard — the allocation that OOMs an 80 GB card at n_μ = 2412.
-    P_R = jnp.zeros((nR, ns, n_mu, n_mu, ns), jnp.complex128, device=face5)
-    # The loader owns the canonical all-rank centroid sharding. Keep those
-    # device chunks distributed; only the small phase table starts on hosts.
-    for q0 in range(0, nq, q_chunk):
-        sl = slice(q0, min(q0 + q_chunk, nq))
-        P_R = _pr_acc(P_R, psi[sl],
-                      device_put_process_local(EqR_np[sl], rep))
-    # Return C_q as a MESH-SHARDED device array on the (μ, ν) FACE
-    # (``face3`` = ``P(None, 'x', 'y')`` — q replicated, μ over 'x', ν over 'y'),
-    # the SAME (μ, ν) tiling every other matrix in this module lives on.  The
-    # former ``_to_host`` process_allgather materialised the full
-    # (nq, n_μ, n_μ) c128 stack on EVERY process (13.4 GB/proc at nq=144,
-    # n_μ=2412); the sharded form holds only nq·(n_μ/px)·(n_μ/py)·16 B per
-    # device.  Consumers (``prepare_coarse``, ``run_gates``) reshard/gather on
-    # DEVICE per chunk — no per-proc host gather.
-    return _cq_final(P_R, device_put_process_local(EqR_np, rep))
+    c_r_total = jnp.zeros((nR, n_mu, n_mu), jnp.float64, device=face3_R)
+    for a in range(ns):
+        for b in range(ns):
+            p_r = jnp.zeros((nR, n_mu, n_mu), jnp.complex128, device=face3_R)
+            a_dev = device_put_process_local(np.int32(a), rep)
+            b_dev = device_put_process_local(np.int32(b), rep)
+            for q0 in range(0, nq, q_chunk):
+                sl = slice(q0, min(q0 + q_chunk, nq))
+                p_r = _pr_ab_acc(p_r, psi[sl],
+                                 device_put_process_local(EqR_np[sl], rep),
+                                 a_dev, b_dev)
+            c_r_total = c_r_total + (p_r.real * p_r.real + p_r.imag * p_r.imag)
+    return _cq_dft_final(c_r_total.astype(jnp.complex128),
+                         device_put_process_local(EqR_np, rep))
 
 
 def kq_index(zx, ki, qi):
@@ -2765,6 +2840,213 @@ def close_refit_state(rst: dict) -> None:
         wfn.close()
 
 
+def _dedup_frac_mod1(q_arr: np.ndarray, tol: float = 1e-11):
+    """Deduplicate fractional vectors modulo Z^3; returns ``(q_uniq, inv_idx)``."""
+    arr = np.asarray(q_arr, dtype=np.float64).reshape(-1, 3)
+    if arr.shape[0] == 0:
+        return arr, np.empty((0,), dtype=np.int32)
+    q_mod = np.mod(arr, 1.0)
+    q_mod = np.where(np.abs(q_mod - 1.0) <= tol, 0.0, q_mod)
+    q_mod = np.where(np.abs(q_mod) <= tol, 0.0, q_mod)
+    keys = np.rint(q_mod / tol).astype(np.int64)
+    _, first_idx, inv = np.unique(keys, axis=0, return_index=True, return_inverse=True)
+    order = np.argsort(first_idx)
+    rank_of = np.empty_like(order)
+    rank_of[order] = np.arange(order.size)
+    return arr[first_idx[order]], rank_of[inv].astype(np.int32)
+
+
+def _refit_q_batch_size(n_u: int, nk: int, nb: int, n_mu: int, rank: int,
+                        max_ng: int, mesh_xy: Mesh) -> int:
+    """Byte-driven Q-batch size for loop-inverted ``refit_vq_batch``."""
+    if n_u <= 1:
+        return max(1, int(n_u))
+    from common.gpu_utils import shared_device_room
+    from runtime.tiles import tile_units
+    ndev = max(int(mesh_xy.size), 1)
+    bytes_per_q_dev = max(
+        1,
+        (int(nk) * int(nb) * int(nb) * int(n_mu) * 16
+         + int(n_mu) * int(n_mu) * 16
+         + int(n_mu) * int(max_ng) * 16) // ndev
+        + int(nk) * int(nb) * int(rank) * 16)
+    room = shared_device_room("vq_interp.refit_vq_batch")
+    if isinstance(room, (int, np.integer)) and int(room) > 0:
+        return max(1, min(int(n_u), int(room) // (4 * bytes_per_q_dev)))
+    return max(1, min(int(n_u), int(tile_units(bytes_per_q_dev, int(n_u)))))
+
+
+def refit_vq_batch(zx, rst, q_tile_list, mesh_xy: Mesh, log_fn=log.debug,
+                   m_leg: str = "htransform", *, n_mu_out=None):
+    """Loop-inverted batched ζ refit for a sequence of tile momenta ``q_tile_list``.
+
+    Eliminates redundant ``build_fH_R`` and ``iter_galerkin_rchunks`` WFN FFTs
+    across a Q-path:
+      1. Deduplicates identical wrapped tile momenta ``q_tile`` and all
+         ``(k - q) mod 1`` htransform points across each byte-bounded Q-batch.
+      2. Runs ONE ``compute_wfns_fi`` call per Q-batch.
+      3. Inverts the loop order so ``iter_galerkin_rchunks`` streams and FFTs
+         the coarse WFN ONCE per Q-batch instead of once per Q (10-40x fewer
+         WFN FFTs on a typical path).
+
+    Returns a list of ``len(q_tile_list)`` complex128 device faces ``(n_μ, n_μ)``
+    on ``P('x', 'y')`` matching single-Q :func:`refit_vq` verbatim.
+    """
+    import time as _time
+
+    q_raw = [np.asarray(q, dtype=np.float64).reshape(3) for q in q_tile_list]
+    if not q_raw:
+        return []
+    t0 = _time.time()
+    nk, nb, ns, n_mu = int(zx["nk"]), int(zx["nb"]), int(zx["ns"]), int(zx["n_mu"])
+    psi_dev = _coarse_device_psi(zx, mesh_xy)
+    rank = int(rst["rank"])
+    if "zeta_solve" not in rst:
+        raise SystemExit(
+            "refit_vq: this refit state carries no ``zeta_solve`` — the "
+            "(charge_zeta_solve, zeta_rcond) the bundle's ζ was "
+            "actually fitted with.  ζ' must be solved the way ζ was or it "
+            "differs from ζ in the near-null subspace the producer truncated, "
+            "and V_Q is quadratic in that difference.  Build the state with "
+            "vq_interp.refit_prepare, which reads the pair from the ζ "
+            "file's isdf_header/fit_provenance.")
+    kind, rcond = rst["zeta_solve"]
+    if kind != "rank_truncate":
+        raise ValueError(f"refit_vq: charge_zeta_solve={kind!r}; expected 'rank_truncate'")
+    if m_leg not in ("htransform", "stored"):
+        raise ValueError(
+            f"refit_vq: m_leg={m_leg!r}; expected 'htransform' or 'stored'")
+
+    qw_all = np.stack([q - np.round(q) for q in q_raw], axis=0)
+    qw_uniq, q_inv = _dedup_frac_mod1(qw_all)
+    n_u = int(qw_uniq.shape[0])
+
+    x_face, gram, apply_zeta = _refit_kernels(nk, nb, ns, n_mu, mesh_xy)
+    from common.wfn_transforms import accumulate_rchunk_to_gflat
+    from gw.v_q_g_flat import coulomb_gram_gflat
+    from isdf.core import _factor_c_q_face
+    from isdf.galerkin import iter_galerkin_rchunks
+    from runtime.padding import padded_mu_extent
+
+    n_mu_padded = padded_mu_extent(n_mu, mesh_xy)
+    n_mu_logical = int(zx.get("n_mu_logical", n_mu))
+    zeta_b0 = int(rst["window_abs"][0])
+    rep = NamedSharding(mesh_xy, P())
+    gflat_sh = NamedSharding(mesh_xy, P(None, ('x', 'y'), None))
+    v_kernel = rst.get("v_on_set", None)
+
+    GS_all = [_sphere_millers(zx, qw_uniq[i]) for i in range(n_u)]
+    max_ng = max(int(g.shape[1]) for g in GS_all)
+    q_bs = _refit_q_batch_size(n_u, nk, nb, n_mu, rank, max_ng, mesh_xy)
+
+    V_uniq = [None] * n_u
+    for b0 in range(0, n_u, q_bs):
+        b1 = min(b0 + q_bs, n_u)
+        b_q = b1 - b0
+        qw_batch = qw_uniq[b0:b1]
+
+        if m_leg == "stored":
+            kqs_batch = [
+                np.array([int(rst["sym"].find_qpoint_index(k_frac - qw_batch[j]))
+                          for k_frac in rst["k_frac"]], dtype=np.int64)
+                for j in range(b_q)
+            ]
+            psi_m_batch = [psi_dev[kqs_batch[j]] for j in range(b_q)]
+            c_m_batch = [None] * b_q
+        else:
+            from bandstructure.bse_setup import compute_wfns_fi
+            qm_all = (rst["k_frac"][None, :, :] - qw_batch[:, None, :]).reshape(-1, 3)
+            qm_uniq, qm_inv = _dedup_frac_mod1(qm_all)
+            bundle = compute_wfns_fi(
+                ctilde=rst["ctilde"], B_at_mu=rst["B_at_mu"],
+                enk_sigma=rst["enk_sigma"], kgrid_co=rst["kgrid_co"],
+                band_window_fi=(0, nb), mesh_xy=mesh_xy, q_list=qm_uniq,
+                return_coeffs=True, n_mu_out=n_mu)
+            psi_u = jnp.asarray(bundle.psi_rmu_Y)
+            c_u = jnp.asarray(bundle.coeffs_fi)
+            qm_inv_mat = qm_inv.reshape(b_q, nk)
+            psi_m_batch, c_m_batch = [], []
+            for j in range(b_q):
+                idx_dev = device_put_process_local(qm_inv_mat[j], rep)
+                psi_m_batch.append(jnp.take(psi_u, idx_dev, axis=0))
+                c_m_batch.append(jnp.take(c_u, idx_dev, axis=0))
+            del bundle, psi_u, c_u
+            kqs_batch = [None] * b_q
+
+        X4_batch, B_batch, sphere_idx_batch, gflat_batch = [], [], [], []
+        for j in range(b_q):
+            Xf = x_face(psi_m_batch[j], psi_dev)
+            X4_batch.append(Xf[0, :nk * nb * nb, :n_mu].reshape(nk, nb, nb, n_mu))
+            B_batch.append(_factor_c_q_face(
+                gram(Xf), mesh_xy, n_mu_logical, zeta_rcond=float(rcond)))
+            del Xf
+            GS_j = GS_all[b0 + j]
+            sphere_idx_batch.append(flat_idx(zx, GS_j)[None, :])
+            gflat_batch.append(jnp.zeros(
+                (1, n_mu_padded, int(GS_j.shape[1])), jnp.complex128,
+                device=gflat_sh))
+        del psi_m_batch
+
+        # Inverted outer loop: ONE coarse-WFN r-chunk FFT sweep serves all b_q tiles.
+        receipt = {} if not np.isfinite(rst["galerkin_rel"]) else None
+        for r0, r1, basis_chunk, psi_parts in iter_galerkin_rchunks(
+                rst["psi_source"], rst["basis"], rst["meta"], mesh_xy,
+                r_chunk_ranges=rst["r_chunk_ranges"],
+                retained_band_range=rst["window_abs"], receipt=receipt):
+            r_carrier = int(basis_chunk.shape[-1])
+            logical_r = int(r1) - int(r0)
+            psi_zeta_stored = (
+                jnp.concatenate(tuple(p for _, p in psi_parts), axis=1)
+                if m_leg == "stored" else None)
+            psi_m_fn = (
+                None if m_leg == "stored"
+                else _refit_chunk_kernels(nk, nb, ns, n_mu, rank, 1, r_carrier)[0])
+            for j in range(b_q):
+                if m_leg == "stored":
+                    pm = psi_zeta_stored[jnp.asarray(kqs_batch[j])]
+                else:
+                    pm = psi_m_fn(c_m_batch[j], basis_chunk)
+                Z_acc = None
+                for (b_lo, b_hi), psi_n in psi_parts:
+                    n0, n1 = int(b_lo) - zeta_b0, int(b_hi) - zeta_b0
+                    _, z_part = _refit_chunk_kernels(
+                        nk, nb, ns, n_mu, rank, n1 - n0, r_carrier)
+                    contrib = z_part(pm, psi_n, X4_batch[j][:, :, n0:n1])
+                    Z_acc = contrib if Z_acc is None else Z_acc + contrib
+                if Z_acc is None:
+                    raise RuntimeError("refit_vq_batch: empty ζ-window WFN slab")
+                zeta_chunk = apply_zeta(B_batch[j], Z_acc)[0, :, :logical_r]
+                zeta_chunk = _pad_refit_zeta_for_gflat(
+                    zeta_chunk, n_mu_padded=n_mu_padded, mesh_xy=mesh_xy)
+                gflat_batch[j] = accumulate_rchunk_to_gflat(
+                    rchunk=zeta_chunk, gflat_acc=gflat_batch[j], mesh=mesh_xy,
+                    fft_grid=(zx["nx"], zx["ny"], zx["nz"]), r0=r0,
+                    sphere_idx=sphere_idx_batch[j], qvec_frac=qw_batch[j:j + 1],
+                    norm="backward")
+                del pm, Z_acc, zeta_chunk
+            del basis_chunk, psi_parts, psi_zeta_stored
+
+        if receipt:
+            rst["galerkin_rel"], rst["galerkin_rel_zeta"] = (
+                receipt["fh"], receipt["zeta"])
+            log_fn(f"  [refit] Galerkin full-r residual {receipt['fh']:.3e} (fH) "
+                   f"/ {receipt['zeta']:.3e} (zeta window)")
+
+        for j in range(b_q):
+            qw_j = qw_batch[j]
+            GS_j = GS_all[b0 + j]
+            v_j = (v_kernel(qw_j, GS_j) if v_kernel is not None
+                   else v_slab_on_set(zx, qw_j, GS_j))
+            V_uniq[b0 + j] = coulomb_gram_gflat(
+                gflat_batch[j], v_j, mesh_xy=mesh_xy,
+                n_mu_logical=n_mu_logical, n_mu_out=n_mu_out)
+        del X4_batch, B_batch, c_m_batch, gflat_batch
+
+    log_fn(f"  [refit-batch] {len(q_raw)} Q ({n_u} unique, q_batch={q_bs}): "
+           f"{_time.time() - t0:.1f}s")
+    return [V_uniq[int(idx)] for idx in q_inv]
+
+
 def refit_vq(zx, rst, q_tile_frac, mesh_xy: Mesh, log_fn=log.debug,
              m_leg: str = "htransform", *, n_mu_out=None):
     """Ground-truth V at TILE momentum ``q_tile_frac`` via a per-Q ζ refit.
@@ -2786,134 +3068,6 @@ def refit_vq(zx, rst, q_tile_frac, mesh_xy: Mesh, log_fn=log.debug,
     ``refit_prepare``); the driver's refit gate asserts this before any
     off-grid refit number is quoted.
     """
-    import time as _time
-
-    t0 = _time.time()
-    nk, nb, ns, n_mu = zx["nk"], zx["nb"], zx["ns"], zx["n_mu"]
-    psi = _coarse_device_psi(zx, mesh_xy)
-    rank = rst["rank"]
-    qw = np.asarray(q_tile_frac, dtype=np.float64)
-    qw = qw - np.round(qw)
-    # THE PRODUCER'S SOLVE OR NOTHING.  ``rst["zeta_solve"]`` is set by
-    # ``refit_prepare`` from the ζ file's own fit_provenance; there is no
-    # default, because the default this call used to carry (ridged Cholesky)
-    # is the defect — a refit that cannot name the fit it is reproducing has
-    # no business producing a tile.
-    if "zeta_solve" not in rst:
-        raise SystemExit(
-            "refit_vq: this refit state carries no ``zeta_solve`` — the "
-            "(charge_zeta_solve, zeta_rcond) the bundle's ζ was "
-            "actually fitted with.  ζ' must be solved the way ζ was or it "
-            "differs from ζ in the near-null subspace the producer truncated, "
-            "and V_Q is quadratic in that difference.  Build the state with "
-            "vq_interp.refit_prepare, which reads the pair from the ζ "
-            "file's isdf_header/fit_provenance.")
-    kind, rcond = rst["zeta_solve"]
-    if kind != "rank_truncate":            # _zeta_solve_of admits only the producer's charge solve
-        raise ValueError(f"refit_vq: charge_zeta_solve={kind!r}; expected 'rank_truncate'")
-    x_face, gram, apply_zeta = _refit_kernels(nk, nb, ns, n_mu, mesh_xy)
-    if m_leg not in ("htransform", "stored"):
-        raise ValueError(
-            f"refit_vq: m_leg={m_leg!r}; expected 'htransform' or 'stored'")
-    if m_leg == "stored":
-        kqs = np.array([
-            int(rst["sym"].find_qpoint_index(k_frac - qw))
-            for k_frac in rst["k_frac"]], dtype=np.int64)
-        psi_m_mu = psi[kqs]
-        c_m = None
-    else:
-        # IMPORTED IN THE BRANCH THAT USES IT.  ``bandstructure.bse_setup``
-        # pulls in ``htransform``, whose module body runs
-        # ``initialize_communicator_stack()`` and with it the REQUIRED-FFI
-        # gate.  The ``"stored"`` leg never calls ``compute_wfns_fi``, so at
-        # function scope that import made a leg that needs no htransform
-        # refuse on a machine with no built ``liblorrax_ffi_host.so`` — which
-        # is every off-cluster bench, and it is what kept the P>1 twin below
-        # from being runnable anywhere but a compute node.  Production is
-        # unchanged: this branch IS the htransform leg, and ``refit_prepare``
-        # has already imported the same stack before any caller gets here.
-        from bandstructure.bse_setup import compute_wfns_fi
-
-        # m-leg q list: wrap(k − q) for every coarse k, via htransform
-        qm_list = rst["k_frac"] - qw[None, :]
-        bundle = compute_wfns_fi(
-            ctilde=rst["ctilde"], B_at_mu=rst["B_at_mu"],
-            enk_sigma=rst["enk_sigma"], kgrid_co=rst["kgrid_co"],
-            band_window_fi=(0, nb), mesh_xy=mesh_xy, q_list=qm_list,
-            return_coeffs=True, n_mu_out=n_mu)
-        psi_m_mu = jnp.asarray(bundle.psi_rmu_Y)      # (nk, nb, ns, n_μ)
-        c_m = jnp.asarray(bundle.coeffs_fi)           # (nk, rank, nb)
-
-    Xf = x_face(psi_m_mu, psi)
-    X4 = Xf[0, :nk * nb * nb, :n_mu].reshape(nk, nb, nb, n_mu)
-    # THE PRODUCER'S FACTOR, once per Q: the rank-truncated pseudo-inverse of the charge fit
-    # (isdf.core._factor_c_q_face, which reports its cut), its eigh placed by distrib_la's
-    # place(): whole matrices per rank where they fit and are faster, else the whole mesh.
-    # The pad centroids of the carrier (zx["n_mu_logical"]) are masked out of the cut.
-    from isdf.core import _factor_c_q_face
-    B = _factor_c_q_face(gram(Xf), mesh_xy, int(zx.get("n_mu_logical", n_mu)),
-                         zeta_rcond=float(rcond))
-    del Xf
-
-    # ζ(r_chunk) is solved and consumed immediately by the SAME G-flat FFT
-    # accumulator as the producer.  The accumulator is the sole all-r object,
-    # already compressed to the physical q+G sphere and μ-sharded over all P.
-    from common.wfn_transforms import accumulate_rchunk_to_gflat
-    from isdf.galerkin import iter_galerkin_rchunks
-    from runtime.padding import padded_mu_extent
-
-    GS = _sphere_millers(zx, qw)
-    sphere_idx = flat_idx(zx, GS)[None, :]
-    n_mu_padded = padded_mu_extent(n_mu, mesh_xy)
-    gflat_acc = jnp.zeros((1, n_mu_padded, GS.shape[1]), jnp.complex128,
-                          device=NamedSharding(mesh_xy, P(None, ('x', 'y'), None)))
-    zeta_b0 = int(rst["window_abs"][0])
-    receipt = {} if not np.isfinite(rst["galerkin_rel"]) else None
-    for r0, r1, basis_chunk, psi_parts in iter_galerkin_rchunks(
-            rst["psi_source"], rst["basis"], rst["meta"], mesh_xy,
-            r_chunk_ranges=rst["r_chunk_ranges"],
-            retained_band_range=rst["window_abs"], receipt=receipt):
-        r_carrier = int(basis_chunk.shape[-1])
-        if m_leg == "stored":
-            psi_zeta = jnp.concatenate(
-                tuple(psi for _, psi in psi_parts), axis=1)
-            pm = psi_zeta[jnp.asarray(kqs)]
-        else:
-            psi_m, _ = _refit_chunk_kernels(
-                nk, nb, ns, n_mu, rank, 1, r_carrier)
-            pm = psi_m(c_m, basis_chunk)
-        Z = None
-        for (b_lo, b_hi), psi_n in psi_parts:
-            n0, n1 = int(b_lo) - zeta_b0, int(b_hi) - zeta_b0
-            _, z_part = _refit_chunk_kernels(
-                nk, nb, ns, n_mu, rank, n1 - n0, r_carrier)
-            contribution = z_part(pm, psi_n, X4[:, :, n0:n1])
-            Z = contribution if Z is None else Z + contribution
-        if Z is None:
-            raise RuntimeError("refit_vq: empty ζ-window WFN slab")
-        logical_r = int(r1) - int(r0)
-        zeta_chunk = apply_zeta(B, Z)[0, :, :logical_r]
-        zeta_chunk = _pad_refit_zeta_for_gflat(
-            zeta_chunk, n_mu_padded=n_mu_padded, mesh_xy=mesh_xy)
-        gflat_acc = accumulate_rchunk_to_gflat(
-            rchunk=zeta_chunk, gflat_acc=gflat_acc, mesh=mesh_xy,
-            fft_grid=(zx["nx"], zx["ny"], zx["nz"]), r0=r0,
-            sphere_idx=sphere_idx, qvec_frac=qw[None, :],
-            norm="backward")
-        del basis_chunk, psi_parts, Z, zeta_chunk
-    if receipt:
-        rst["galerkin_rel"], rst["galerkin_rel_zeta"] = (
-            receipt["fh"], receipt["zeta"])
-        log_fn(f"  [refit] Galerkin full-r residual {receipt['fh']:.3e} (fH) "
-               f"/ {receipt['zeta']:.3e} (zeta window)")
-    # The producer's kernel on a bulk deck, this module's slab one otherwise;
-    # ``rst["v_on_set"]`` is built once in refit_prepare.  See make_v_on_set.
-    v = rst.get("v_on_set", None)
-    v = v(qw, GS) if v is not None else v_slab_on_set(zx, qw, GS)
-    from gw.v_q_g_flat import coulomb_gram_gflat
-    V = coulomb_gram_gflat(gflat_acc, v, mesh_xy=mesh_xy,
-                           n_mu_logical=int(zx.get("n_mu_logical", n_mu)),
-                           n_mu_out=n_mu_out)
-    log_fn(f"  [refit] q_tile={np.array2string(qw, precision=4)}: "
-           f"|G_sphere|={GS.shape[1]}, {_time.time()-t0:.1f}s")
-    return V
+    return refit_vq_batch(
+        zx, rst, [q_tile_frac], mesh_xy, log_fn=log_fn,
+        m_leg=m_leg, n_mu_out=n_mu_out)[0]

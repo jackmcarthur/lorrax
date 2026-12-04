@@ -320,11 +320,322 @@ def _q_row_payload_kernel(mesh_xy: Mesh, has_head: bool, has_partner: bool):
     return _slice_and_pair
 
 
+def _dedup_path_q_list(Qpath: np.ndarray, k_frac: np.ndarray,
+                       *, tol: float = 1e-11):
+    """Build ``(Qpath[:, None] + k_frac[None, :]).reshape(-1, 3)`` deduplicated mod Z^3.
+
+    Returns ``(q_uniq, inv_idx)`` where ``inv_idx`` has shape ``(nQ * nk,)``
+    int32 such that ``(q_full[i] - q_uniq[inv_idx[i]])`` is integer within ``tol``.
+    Preserves first-appearance order deterministically.
+    """
+    q_full = (np.asarray(Qpath, dtype=np.float64)[:, None, :]
+              + np.asarray(k_frac, dtype=np.float64)[None, :, :]).reshape(-1, 3)
+    if q_full.shape[0] == 0:
+        return q_full, np.empty((0,), dtype=np.int32)
+    q_mod = np.mod(q_full, 1.0)
+    q_mod = np.where(np.abs(q_mod - 1.0) <= tol, 0.0, q_mod)
+    q_mod = np.where(np.abs(q_mod) <= tol, 0.0, q_mod)
+    keys = np.rint(q_mod / tol).astype(np.int64)
+    _, first_idx, inv = np.unique(keys, axis=0, return_index=True, return_inverse=True)
+    order = np.argsort(first_idx)
+    rank_of = np.empty_like(order)
+    rank_of[order] = np.arange(order.size)
+    return q_full[first_idx[order]], rank_of[inv].astype(np.int32)
+
+
+def _grid_invariant_sym_mats(sym, kgrids=()):
+    """Return active reciprocal-space symmetry matrices preserving every grid in ``kgrids``."""
+    if sym is None:
+        return np.eye(3, dtype=np.int64)[None, :, :]
+    sym_mats_k = getattr(sym, "sym_mats_k", None)
+    active_rows = getattr(sym, "active_symmetry_rows", None)
+    if sym_mats_k is None:
+        return np.eye(3, dtype=np.int64)[None, :, :]
+    mats = np.asarray(sym_mats_k, dtype=np.int64)
+    if active_rows is not None:
+        mats = mats[np.asarray(active_rows, dtype=np.int64)]
+    grids = [np.asarray(g, dtype=np.int64).reshape(3) for g in kgrids if g is not None]
+    if not grids:
+        return mats
+    keep = []
+    for S in mats:
+        ok = True
+        for kg in grids:
+            if np.any((kg[:, None] * S) % kg[None, :] != 0):
+                ok = False
+                break
+        if ok:
+            keep.append(S)
+    if not keep:
+        return np.eye(3, dtype=np.int64)[None, :, :]
+    return np.stack(keep, axis=0)
+
+
+def dedup_star_qpath(Qpath, *, sym=None, kgrids=(), keep_indices=(),
+                     tol: float = 1e-9):
+    """Deduplicate periodic-identical and star-equivalent Q rows along ``Qpath``.
+
+    Two path rows ``Q_a, Q_b`` are equivalent when ``S @ Q_a == Q_b (mod 1)``
+    for an active symmetry ``S`` of ``sym`` that preserves every grid in
+    ``kgrids`` (when ``sym is None``, only exact periodic duplicates
+    ``Q_a == Q_b (mod 1)`` are collapsed).  Rows in ``keep_indices`` are
+    always retained as distinct representatives if needed.
+
+    Returns ``(unique_idx, inv_idx)`` as int32 1-D arrays with
+    ``len(inv_idx) == len(Qpath)`` and ``unique_idx[inv_idx[i]]`` naming the
+    solved representative of path row ``i``.
+    """
+    q_arr = np.asarray(Qpath, dtype=np.float64).reshape(-1, 3)
+    nQ = int(q_arr.shape[0])
+    if nQ == 0:
+        return np.empty((0,), dtype=np.int32), np.empty((0,), dtype=np.int32)
+    mats = _grid_invariant_sym_mats(sym, kgrids)
+    keep_set = {int(i) for i in keep_indices}
+    unique_idx: list[int] = []
+    unique_stars: list[np.ndarray] = []
+    inv_idx = np.empty(nQ, dtype=np.int32)
+    for i in range(nQ):
+        qi = q_arr[i]
+        matched = -1
+        if i not in keep_set:
+            for u_pos, star in enumerate(unique_stars):
+                diff = star - qi[None, :]
+                diff = diff - np.rint(diff)
+                if float(np.min(np.max(np.abs(diff), axis=1))) <= tol:
+                    matched = u_pos
+                    break
+        if matched >= 0:
+            inv_idx[i] = matched
+        else:
+            u_pos = len(unique_idx)
+            unique_idx.append(i)
+            star_i = np.einsum("sab,b->sa", mats.astype(np.float64), qi)
+            unique_stars.append(star_i)
+            inv_idx[i] = u_pos
+    return np.asarray(unique_idx, dtype=np.int32), inv_idx
+
+
+def _transport_warm_subspace_kernel(mesh_xy: Mesh, n_cond: int, nc_pad: int,
+                                    out_sharding=None):
+    """Cached JIT: gauge-covariant Bloch overlap transport of Davidson eigenvectors.
+
+    Given converged eigenvectors ``A_prev (n_solve, nc_pad, nv_pad, nk)`` at
+    ``Q_{i-1}`` and conduction wavefunctions ``c_curr, c_prev (nk, nc_pad, ns, n_mu)``
+    at ``Q_i`` and ``Q_{i-1}``, computes the per-k conduction overlap matrix
+        ``S_k[c', c] = <psi_{c', k+Q_i} | psi_{c, k+Q_{i-1}}>``,
+    polar-unitarizes ``S_k = W_k Sigma_k V_k^H -> U_k = W_k V_k^H``, and
+    transports ``A_warm[m, c', v, k] = sum_c U_k[c', c] A_prev[m, c, v, k]``.
+    Because ``U_k`` is strictly unitary on the physical conduction block,
+    ``A_warm`` stays strictly orthonormal (zero rank deficiency) and gauge-covariant
+    across band crossings.  Falls back smoothly to ``X0_cold`` if ``mean(Sigma) < 0.6``
+    (e.g. a discontinuous jump along a multi-branch path).
+    """
+    bse_sh = (out_sharding if isinstance(out_sharding, NamedSharding)
+              else NamedSharding(mesh_xy, P(None, "x", "y", None)))
+    key = ("warm_transport", _mesh_key(mesh_xy), int(n_cond), int(nc_pad), tuple(bse_sh.spec))
+    fn = _EXB_KERNELS.get(key)
+    if fn is not None:
+        return fn
+
+    @partial(jax.jit, out_shardings=bse_sh)
+    def _transport(A_prev, c_curr, c_prev, X0_cold):
+        s_mat = jnp.einsum(
+            "kasx,kbsx->kab",
+            jnp.conj(c_curr[:, :n_cond]),
+            c_prev[:, :n_cond],
+            optimize=True,
+        )
+        # Normalize columns/rows of S only through SVD polar projection W @ V^H.
+        W, sv, Vh = jnp.linalg.svd(s_mat, full_matrices=False)
+        U = jnp.einsum("kac,kcb->kab", W, Vh, optimize=True)
+        # Normalised overlap quality: singular values of <psi_curr | psi_prev>
+        # scaled by geometric mean of wave-function norms so synthetic/unnormalized
+        # test states behave identically to unit-norm physical Bloch states.
+        n_cur = jnp.sqrt(jnp.maximum(jnp.sum(jnp.abs(c_curr[:, :n_cond]) ** 2, axis=(2, 3)), 1e-30))
+        n_prv = jnp.sqrt(jnp.maximum(jnp.sum(jnp.abs(c_prev[:, :n_cond]) ** 2, axis=(2, 3)), 1e-30))
+        scale = jnp.mean(n_cur * n_prv)
+        overlap_quality = jnp.mean(sv) / jnp.maximum(scale, 1e-30)
+        if nc_pad > n_cond:
+            pad_c = nc_pad - n_cond
+            U_pad = jnp.pad(U, ((0, 0), (0, pad_c), (0, pad_c)))
+        else:
+            U_pad = U
+        A_warm = jnp.einsum("kac,mcvk->mavk", U_pad, A_prev, optimize=True)
+        A_warm = jax.lax.with_sharding_constraint(A_warm, bse_sh)
+        return jax.lax.with_sharding_constraint(
+            jnp.where(overlap_quality >= 0.6, A_warm, X0_cold), bse_sh)
+
+    _EXB_KERNELS[key] = _transport
+    return _transport
+
+
+def _solve_tda_bse_warm(payload: dict, mesh_xy: Mesh, *, n_eig: int,
+                        max_iter: int, davidson_tol_Ry: float,
+                        davidson_plan_key: str,
+                        warm_prev=None,
+                        davidson_precond: str = "exact",
+                        davidson_olsen: bool = False,
+                        davidson_eps_shift_Ry: float = 1e-3,
+                        davidson_margin: int = 8,
+                        davidson_margin_tol_Ry=None,
+                        davidson_m_max=None,
+                        davidson_n_random_init: int = 0):
+    """TDA BSE Davidson solve matching ``bse_solve.solve_bse_sharded`` with
+    optional gauge-covariant adiabatic Q-continuation warm start.
+
+    Reuses the exact ``plan_key`` scheme of ``solve_bse_sharded`` (one compiled
+    Davidson plan across the entire Q-path) and updates ``solvers.davidson.LAST_RUN``.
+    Returns ``(eigenvalues_dev, raw_eigenvectors_dev, n_iter)``.
+    """
+    from common.collectives import replicate_to_mesh
+    from solvers.davidson import DEFAULT_M_MAX_FACTOR, LAST_RUN, davidson
+    from .bse_davidson_helpers import (
+        bse_diagonal_precond, build_bse_exact_diagonal, init_bse_subspace,
+        resolve_precond_route, w_q0_for_precond,
+    )
+    from .bse_solve import make_bse_shardings
+    from .bse_stack_matvec import build_bse_stack_matvec
+
+    nkx, nky, nkz = int(payload["nkx"]), int(payload["nky"]), int(payload["nkz"])
+    nk = nkx * nky * nkz
+    nc_pad, nv_pad = int(payload["n_cond_pad"]), int(payload["n_val_pad"])
+    n_cond, n_val = int(payload["n_cond"]), int(payload["n_val"])
+    n_flat = nc_pad * nv_pad * nk
+    sh = make_bse_shardings(mesh_xy)
+    head_tensor = payload.get("head_tensor")
+    exchange_channel = payload.get("exchange_channel", "singlet")
+    include_W = payload.get("W_R") is not None
+
+    matvec_ring = build_bse_stack_matvec(
+        mesh_xy, nkx, nky, nkz, kernel="bse" if include_W else "rpa",
+        exchange_channel=exchange_channel,
+        **({"head_tensor": True} if head_tensor is not None else {}),
+    )
+    if davidson_precond == "auto":
+        davidson_precond = resolve_precond_route("auto", n_flat)
+
+    _W_q0 = w_q0_for_precond(payload) if (include_W and davidson_precond == "exact") else None
+    psi_c_X, psi_c_Y = payload["psi_c_X"], payload["psi_c_Y"]
+    psi_v_X, psi_v_Y = payload["psi_v_X"], payload["psi_v_Y"]
+    eps_c = head_shifted_eps_c(payload["eps_c"], payload)
+    eps_v = payload["eps_v"]
+    W_R = payload["W_R"]
+    V_q0 = payload["V_q0"]
+    M = payload["M"]
+
+    operator_data = (psi_c_X, psi_c_Y, psi_v_X, psi_v_Y,
+                     eps_c, eps_v, W_R, V_q0, M, *(head_tensor or ()))
+
+    def apply_H(solver_data, V):
+        V = jax.lax.with_sharding_constraint(V, sh.X)
+        return matvec_ring(V, *solver_data[0])
+
+    bse_sharding = NamedSharding(mesh_xy, P(None, "x", "y", None))
+    diag_sh = NamedSharding(mesh_xy, P("x", "y", None))
+    _diag_H = None
+    if davidson_precond == "exact":
+        _diag_H = build_bse_exact_diagonal(
+            eps_c, eps_v, psi_c_X, psi_v_Y, _W_q0, M, V_q0,
+            nk, sharding=diag_sh, exchange_channel=exchange_channel)
+    precond_fn = bse_diagonal_precond(
+        eps_c, eps_v, sharding=diag_sh,
+        epsilon_shift=davidson_eps_shift_Ry,
+        diag_H=_diag_H, olsen=davidson_olsen)
+    solver_data = (operator_data, precond_fn.data)
+    precond_apply = precond_fn.apply
+
+    def apply_precond(pld, R, values, X):
+        return precond_apply(pld[1], R, values, X)
+
+    n_phys = n_cond * n_val * nk
+    n_solve = n_eig + max(0, min(int(davidson_margin), n_phys // 2 - n_eig))
+    X0 = init_bse_subspace(
+        eps_c, eps_v, n_eig=n_solve,
+        n_cond=n_cond, n_val=n_val,
+        n_random=davidson_n_random_init,
+        mesh=mesh_xy, sharding=bse_sharding)
+    if warm_prev is not None:
+        A_prev, c_prev = warm_prev
+        if tuple(A_prev.shape) == tuple(X0.shape):
+            X0 = _transport_warm_subspace_kernel(
+                mesh_xy, n_cond, nc_pad, out_sharding=X0.sharding)(
+                A_prev, psi_c_X, c_prev, X0)
+
+    m_max_warm = max(int(davidson_m_max) if davidson_m_max
+                     else DEFAULT_M_MAX_FACTOR * n_eig, 2 * n_solve)
+    m_max_warm = min(m_max_warm, int(np.prod(X0.shape[1:])))
+    plan_key = (None if davidson_plan_key is None else (
+        davidson_plan_key, mesh_xy, bool(include_W), head_tensor is not None,
+        False, exchange_channel, davidson_precond, bool(davidson_olsen),
+        float(davidson_eps_shift_Ry),
+        tuple((tuple(a.shape), str(a.dtype)) for a in operator_data)))
+    eigenvalues, eigenvectors = davidson(
+        apply_H, n_eig=n_solve, n_converge=n_eig, precond_fn=apply_precond, X0=X0,
+        plan_key=plan_key, data=solver_data, m_max=m_max_warm,
+        max_iter=max_iter, tol=float(davidson_tol_Ry), verbose=True,
+        lock_converged=True,
+        margin_lock=(1.0 if davidson_margin_tol_Ry is None else
+                     max(1.0, float(davidson_margin_tol_Ry) / float(davidson_tol_Ry))),
+    )
+    return (replicate_to_mesh(np.asarray(eigenvalues)[:n_eig], mesh_xy),
+            eigenvectors, int(LAST_RUN["iter"][0]))
+
+
+def _build_exchange_tiles(Qpath, *, route, mesh_xy, V_q0, V_ongrid, kgrid_vq,
+                          n_rmu, n_rmu_pad, refit=None, interp=None,
+                          head_mbz=False, alpha=None, cert_idx=(),
+                          log_fn=log.info):
+    """Build exchange tiles along ``Qpath`` using loop-inverted ``refit_vq_batch`` on ``refit``."""
+    if route != "refit":
+        return exchange_tiles(
+            Qpath, route=route, mesh_xy=mesh_xy, V_q0=V_q0, V_ongrid=V_ongrid,
+            kgrid_vq=kgrid_vq, n_rmu=n_rmu, n_rmu_pad=n_rmu_pad,
+            refit=refit, interp=interp, head_mbz=head_mbz, alpha=alpha,
+            cert_idx=cert_idx, log_fn=log_fn)
+    from .exchange_path import _hermitize, _place_xy, _slice_ongrid_herm, _stack_xy_fn, _tile_index
+    grid_xy = NamedSharding(mesh_xy, P("x", "y"))
+    nQ = int(np.shape(Qpath)[0])
+    kgrid_vq = np.asarray(kgrid_vq, dtype=np.int64)
+    v_gamma = (device_put_process_local(V_q0, grid_xy)
+               if mesh_xy is None else _place_xy(V_q0, mesh_xy))
+    v_gamma_h = _hermitize(v_gamma, mesh_xy)
+    finite_pos = []
+    finite_q_tiles = []
+    for iQ in range(nQ):
+        if not is_gamma_q(Qpath[iQ]):
+            finite_pos.append(iQ)
+            finite_q_tiles.append(exchange_tile_momentum(Qpath[iQ]))
+    zx_fit, rst = refit
+    refit_list = (vq_interp.refit_vq_batch(
+        zx_fit, rst, finite_q_tiles, mesh_xy,
+        log_fn=log_fn, n_mu_out=n_rmu_pad) if finite_q_tiles else [])
+    V_rows = [None] * nQ
+    for iQ in range(nQ):
+        if is_gamma_q(Qpath[iQ]):
+            V_rows[iQ] = v_gamma_h
+    for iQ, V_refit in zip(finite_pos, refit_list):
+        V_rows[iQ] = _hermitize(V_refit, mesh_xy)
+    for iQ in cert_idx:
+        ix, iy, iz = _tile_index(exchange_tile_momentum(Qpath[iQ]), kgrid_vq)
+        if mesh_xy is None:
+            V_rows.append(_hermitize(
+                device_put_process_local(V_ongrid[:, :, ix, iy, iz], grid_xy), None))
+        else:
+            V_rows.append(_slice_ongrid_herm(V_ongrid, ix, iy, iz, mesh_xy))
+    if mesh_xy is None:
+        V_stack = device_put_process_local(
+            jnp.stack(V_rows, axis=0), NamedSharding(mesh_xy, P(None, "x", "y")))
+    else:
+        V_stack = _stack_xy_fn(mesh_xy)(tuple(V_rows))
+    return V_stack, None, [], len(finite_pos)
+
+
 def build_path_solver_davidson(mesh_xy: Mesh, nkx: int, nky: int, nkz: int,
                                nc_pad: int, nv_pad: int, n_cond: int, n_val: int,
                                *, n_eig: int, max_iter: int, tol_mev: float, W_q0,
                                cert_rows=(), cert_tol_mev=None, exchange_channel="singlet",
-                               full=None, davidson=None):
+                               full=None, davidson=None, warm_start: bool = True,
+                               q_star_map=None):
     """The per-Q solver of the band scan, ``solve_path(psi_cQ_X, psi_cQ_Y, eps_cQ, V_Q,
     psi_v_X, psi_v_Y, eps_v, W_R[, D_head, M_Q])`` -> ``(evs (nQ, n_eig), ())``: the
     per-Q lowest ``n_eig`` from
@@ -338,29 +649,18 @@ def build_path_solver_davidson(mesh_xy: Mesh, nkx: int, nky: int, nkz: int,
     plotting tolerance cannot dominate the exchange comparison. Both members
     of each comparison must be included in ``cert_rows``.
 
-    ``davidson`` holds the tuning options both Davidsons read, by
-    ``solve_bse_sharded``'s argument names (``davidson_precond``,
-    ``davidson_olsen``, ``davidson_eps_shift_Ry``, ``davidson_margin``,
-    ``davidson_margin_tol_Ry``, ``davidson_m_max``); None is that function's
-    defaults (the exact diagonal, shift 1e-3 Ry, 8 margin roots).
-
-    ``full = dict(solver=, on_indefinite=)`` (``full_bse = true``) solves the
-    full BSE at every Q instead: ``solve_path`` then takes ``partner``, the
-    antiresonant pair's operands ``dict(psi_vQ_X, psi_vQ_Y, eps_vQ, psi_c_X,
-    psi_c_Y, eps_c)`` (valence stacks at k+Q like the conduction ones, and the
-    grid's conduction states with the head-shifted ``eps_c``), and each Q's
-    payload carries them as ``data['partner']`` to
-    ``bse_nontda.solve_bse_nontda_sharded`` (``operand_sets``).  ``solver`` is
-    ``'davidson'`` (the structure-preserving Davidson's unpaired form, no size
-    limit) or ``'dense'`` (the assembled reference, at most 4096
-    transitions).  ``solve_path.stability`` then holds one row per Q,
-    ``(lam_min_ry, n_special)``: the stability margin the Davidson measured
-    (NaN on the dense route, which refuses an indefinite ``K``) and the count
-    of unstable or non-positive roots found under ``on_indefinite='continue'``."""
+    When ``warm_start=True`` (default) on the TDA Davidson path, converged
+    eigenvectors from ``Q_{i-1}`` are transported onto ``Q_i`` via the unitary
+    polar projection of the conduction Bloch overlap ``<psi_{c',k+Q_i}|psi_{c,k+Q_{i-1}}>``,
+    cutting Davidson iterations along smooth Q-segments while converging to the
+    exact same tolerance.  When ``q_star_map=(unique_idx, inv_idx)`` is given,
+    star-equivalent path rows reuse their solved representative's eigenvalues.
+    """
     from common.collectives import replicate_to_mesh
     from .bse_solve import RY_TO_MEV, davidson_stop_line, solve_bse_sharded
     from solvers.davidson import LAST_RUN
     stability = []
+    iterations = []
     tuning = {"davidson_precond": "exact", **(davidson or {})}
     static = dict(nkx=nkx, nky=nky, nkz=nkz, n_cond=n_cond, n_val=n_val,
                   n_cond_pad=nc_pad, n_val_pad=nv_pad, exchange_channel=exchange_channel)
@@ -392,8 +692,7 @@ def build_path_solver_davidson(mesh_xy: Mesh, nkx: int, nky: int, nkz: int,
 
     def solve_path(psi_cQ_X, psi_cQ_Y, eps_cQ, V_Q,
                    psi_v_X, psi_v_Y, eps_v, W_R, D_head=None, M_Q=None, partner=None):
-        rows = []
-        del stability[:]
+        del stability[:], iterations[:]
         if (full is None) != (partner is None):
             raise ValueError("build_path_solver_davidson: the antiresonant operands "
                              "(partner) go with full = dict(...), and only with it")
@@ -403,7 +702,20 @@ def build_path_solver_davidson(mesh_xy: Mesh, nkx: int, nky: int, nkz: int,
         extra_args = ((M_Q,) if has_head else ()) + (
             (partner["psi_vQ_X"], partner["psi_vQ_Y"], partner["eps_vQ"])
             if has_partner else ())
-        for iQ in range(int(psi_cQ_X.shape[0])):
+        n_total = int(psi_cQ_X.shape[0])
+        if q_star_map is not None:
+            uniq_path, inv_path = q_star_map
+            n_path = int(len(inv_path))
+            solve_indices = list(int(u) for u in uniq_path) + list(range(n_path, n_total))
+        else:
+            n_path = n_total
+            uniq_path, inv_path = None, None
+            solve_indices = list(range(n_total))
+
+        solved_rows: dict[int, np.ndarray] = {}
+        solved_stab: dict[int, tuple] = {}
+        warm_prev = None
+        for iQ in solve_indices:
             row_tol = (min(tol_mev, cert_tol_mev)
                        if cert_tol_mev is not None and iQ in cert_rows else tol_mev)
             i = device_put_process_local(np.int32(iQ), rep)
@@ -434,18 +746,24 @@ def build_path_solver_davidson(mesh_xy: Mesh, nkx: int, nky: int, nkz: int,
                     row_tol = min(row_tol, cert_tol_mev / (2 * scale))
                     del stability[-1]
                     continue
-                ev, _, _ = solve_bse_sharded(
+                ev, evecs, n_it = _solve_tda_bse_warm(
                     payload, mesh_xy, n_eig=n_eig, max_iter=max_iter,
                     davidson_tol_Ry=row_tol / RY_TO_MEV,
-                    davidson_plan_key="exciton_bands", **tuning)
+                    davidson_plan_key="exciton_bands",
+                    warm_prev=warm_prev if warm_start else None,
+                    **tuning)
                 davidson_stop_line(n_eig=n_eig, tol_mev=row_tol, budget=max_iter,
                                    cap="the cap is solver_max_iter", where=f" at Q row {iQ}",
                                    refused="No exciton band file was written.",
                                    fix="raise solver_max_iter, or loosen davidson_tol_mev")
+                if warm_start:
+                    warm_prev = (evecs, c_X)
                 if cert_tol_mev is None or iQ not in cert_rows:
+                    iterations.append(int(n_it))
                     break
                 residual = np.asarray(LAST_RUN["res"][0])[:n_eig] * RY_TO_MEV
                 if np.all(np.isfinite(residual)) and np.max(residual) <= cert_tol_mev:
+                    iterations.append(int(n_it))
                     break
                 # The shared solver stops relative to max(1, |E_Ry|). Core
                 # excitations can therefore need a stricter scalar tolerance
@@ -457,10 +775,23 @@ def build_path_solver_davidson(mesh_xy: Mesh, nkx: int, nky: int, nkz: int,
                     f"GATE refit_cert_solver_accuracy: Q row {iQ} has absolute "
                     f"residual {np.max(residual):g} meV; want <= {cert_tol_mev:g} "
                     "meV before comparing exchange eigenvalues.")
-            rows.append(np.asarray(_gather_host(ev)).real)
+            solved_rows[iQ] = np.asarray(_gather_host(ev)).real
+            if full is not None and stability:
+                solved_stab[iQ] = stability[-1]
+
+        if uniq_path is not None:
+            rows = [solved_rows[int(uniq_path[int(inv_path[j])])] for j in range(n_path)]
+            rows.extend(solved_rows[j] for j in range(n_path, n_total))
+            if full is not None and solved_stab:
+                full_stab = [solved_stab[int(uniq_path[int(inv_path[j])])] for j in range(n_path)]
+                full_stab.extend(solved_stab[j] for j in range(n_path, n_total))
+                stability[:] = full_stab
+        else:
+            rows = [solved_rows[j] for j in range(n_total)]
         return replicate_to_mesh(np.stack(rows), mesh_xy), ()
 
     solve_path.stability = stability
+    solve_path.iterations = iterations
     return solve_path
 
 
@@ -509,12 +840,24 @@ def _htransform_window(args, nval_in, n_val, b_min, b_max):
     return nval_in - n_val, b_max
 
 
-def _path_stacks(args, bundle, data, nQ, nk, n_rmu, mesh_xy):
+def _path_stacks(args, bundle, data, nQ, nk, n_rmu, mesh_xy, *, q_inv=None):
     """``(psi_cQ_X, psi_cQ_Y, eps_cQ, partner)`` from the path htransform's
     bundle.  ``partner`` is None for the Tamm-Dancoff scan; under ``full_bse``
     it is the antiresonant pair's operands for ``build_path_solver_davidson``:
     the valence stacks at k + Q (:func:`build_pair_stacks`) and the grid's
-    conduction states with the head-shifted diagonal."""
+    conduction states with the head-shifted diagonal.  When ``q_inv`` is given
+    from :func:`_dedup_path_q_list`, expands deduplicated ``(Q+k) mod 1`` rows
+    back onto ``(nQ * nk)`` preserving sharding."""
+    from types import SimpleNamespace
+    if q_inv is not None and int(bundle.enk_full.shape[0]) != int(nQ) * int(nk):
+        inv_np = np.asarray(q_inv, dtype=np.int32)
+        bundle = SimpleNamespace(
+            psi_rmu_Y=_take_axis0_sharded(bundle.psi_rmu_Y, inv_np),
+            psi_rmuT_X=(None if getattr(bundle, "psi_rmuT_X", None) is None
+                        else _take_axis0_sharded(bundle.psi_rmuT_X, inv_np)),
+            enk_full=_take_axis0_sharded(bundle.enk_full, inv_np),
+            n_mu_logical=bundle.n_mu_logical,
+        )
     n_val, n_cond = int(data["n_val"]), int(data["n_cond"])
     nv_pad, nc_pad, n_rmu_pad = (int(data[k]) for k in ("n_val_pad", "n_cond_pad", "n_rmu_pad"))
     if not getattr(args, "full_bse", False):
@@ -603,7 +946,7 @@ def _log_stability(solver, nQ, log):
 
 
 def _band_solver(args, mesh_xy, nkx, nky, nkz, nc_pad, nv_pad, n_cond, n_val, W_q0,
-                 *, cert_rows=()):
+                 *, cert_rows=(), Qpath=None, sym=None, kgrids=(), head_mbz=False):
     """The per-Q lowest-``n_eig`` solver of the band scan: the Davidson (cap
     ``max(30, min(200, n_phys // 2))`` iterations)."""
     n_phys = int(n_cond) * int(n_val) * nkx * nky * nkz
@@ -611,6 +954,17 @@ def _band_solver(args, mesh_xy, nkx, nky, nkz, nc_pad, nv_pad, n_cond, n_val, W_
         log.info(f"  [refit-cert] Davidson residual for both comparison rows: "
             f"{min(args.davidson_tol_mev, 0.1 * CERT_TOL_BY_GRADE[args.cert_grade]):g} "
             "meV; the exchange certification gate is unchanged.")
+    q_star_map = None
+    if Qpath is not None:
+        nQ_path = int(np.shape(Qpath)[0])
+        path_certs = [int(i) for i in cert_rows if int(i) < nQ_path]
+        u_idx, inv_idx = dedup_star_qpath(
+            Qpath, sym=(None if head_mbz else sym), kgrids=kgrids,
+            keep_indices=path_certs)
+        if u_idx.size < nQ_path:
+            q_star_map = (u_idx, inv_idx)
+            log.info(f"  [star-dedup] Q-path reduced {nQ_path} -> {u_idx.size} "
+                     "inequivalent Q solves")
     return build_path_solver_davidson(
         mesh_xy, nkx, nky, nkz, nc_pad, nv_pad, n_cond, n_val, n_eig=args.n_eig,
         max_iter=(max(30, min(200, n_phys // 2)) if args.max_iter is None
@@ -620,7 +974,8 @@ def _band_solver(args, mesh_xy, nkx, nky, nkz, nc_pad, nv_pad, n_cond, n_val, W_
         cert_tol_mev=0.1 * CERT_TOL_BY_GRADE[args.cert_grade] if cert_rows else None,
         full=(dict(solver=args.full_solver, on_indefinite=args.full_instability)
               if getattr(args, "full_bse", False) else None),
-        davidson=_davidson_tuning(args))
+        davidson=_davidson_tuning(args),
+        q_star_map=q_star_map)
 
 
 def _davidson_tuning(args) -> dict:
@@ -2082,7 +2437,7 @@ def main(argv=None):
         k_frac = np.stack(np.meshgrid(np.arange(nkx) / nkx, np.arange(nky) / nky,
                                       np.arange(nkz) / nkz, indexing="ij"),
                           axis=-1).reshape(-1, 3)
-        q_list = (Qpath[:, None, :] + k_frac[None, :, :]).reshape(-1, 3)
+        q_list, _q_inv = _dedup_path_q_list(Qpath, k_frac)
         # kgrid_co is the COARSE grid that ``ctilde`` lives on (= the WFN/restart
         # grid, from ``meta``), NOT ``(nkx,nky,nkz)`` — those come from ``data`` and
         # are the FINE grid after a ``kgrid_fine`` coarse→fine densification, which
@@ -2109,7 +2464,7 @@ def main(argv=None):
         _record_htransform_receipts("exciton_bands.path_htransform",
                                     quality_records=_path_quality_records)
         psi_cQ_X, psi_cQ_Y, eps_cQ, partner = _path_stacks(
-            args, bundle, data, nQ, nk, n_rmu, mesh_xy)
+            args, bundle, data, nQ, nk, n_rmu, mesh_xy, q_inv=_q_inv)
         continuum_ry = _continuum_threshold_ry(
             eps_cQ, data["eps_v"], n_val=n_val, n_cond=n_cond)
         # The htransform's buffers have now moved into the conduction
@@ -2426,7 +2781,7 @@ def main(argv=None):
         #   [nQ, nQ + n_cert)                         certification twins, stored
         #                                             tile at cert_idx[j]
         route = "ongrid" if ongrid else "refit" if pure_refit else "interp"
-        V_stack, M_stack, head_scalars, n_eval_calls = exchange_tiles(
+        V_stack, M_stack, head_scalars, n_eval_calls = _build_exchange_tiles(
             Qpath, route=route,
             mesh_xy=mesh_xy, V_q0=data["V_q0"], V_ongrid=V_ongrid,
             kgrid_vq=kgrid_vq, n_rmu=n_rmu, n_rmu_pad=n_rmu_pad,
@@ -2551,7 +2906,9 @@ def main(argv=None):
                                          NamedSharding(mesh_xy, P())))
         solver = _band_solver(args, mesh_xy, nkx, nky, nkz, nc_pad, nv_pad,
                               n_cond, n_val, W_q0,
-                              cert_rows=tuple(cert_idx) + tuple(range(nQ, nQ + n_cert)))
+                              cert_rows=tuple(cert_idx) + tuple(range(nQ, nQ + n_cert)),
+                              Qpath=Qpath, sym=(sym if (ongrid or pure_refit) else None),
+                              kgrids=(kgrid_bse, kgrid_vq), head_mbz=head_mbz)
         tick("w_r_and_build", t0)
         stages.result(f"W_R on {nkx} x {nky} x {nkz}; "
                       + (f"full BSE, {args.full_solver} solver, " if partner is not None else

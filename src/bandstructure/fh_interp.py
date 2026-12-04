@@ -58,8 +58,9 @@ from common.sharding_fit import fit_sharding as _fit
 # Q's free r axis is zero-padded through ``runtime.padding`` and split over
 # the full mesh product.  ``common.staged_reshard`` owns the exact
 # product-band → product-r exchange used to put streamed wavefunctions there.
-from common.ws_images import (pair_ws_code_fourier, pair_ws_images,
-                              pair_ws_local_codes)
+from common.ws_images import (pair_ws_box_fft_grid, pair_ws_code_fourier,
+                              pair_ws_fold_box, pair_ws_grid_plan,
+                              pair_ws_images, pair_ws_local_codes)
 from common.collectives import (
     device_put_process_local,
     gather_to_host,
@@ -593,30 +594,113 @@ def node_fourier(batch_k, operator_R, code, table, mesh_xy: Mesh, *,
                  route: str = "q-batched", hermitian: bool = True):
     """The one node-pair R→k' sum (traceable), optionally Hermitized.
 
-    ``operator_R`` ``(nk, m, rank)`` on ``P(None,'x','y')`` (class-major
+    ``operator_R`` ``(nk, m, rank)`` on ``P(None,'x','y')`` or component-batched
+    ``(nk, n_comp, m, rank)`` on ``P(None, None, 'x', 'y')`` (class-major
     ``ifftn`` R order) and ``code`` (``table['code']`` or ``table['target_code']``,
     passed as a traced argument so it is never a compile-time constant); the
     per-pair weights act elementwise through ``pair_ws_code_fourier``, which is
     local on the matrix face.  ``route`` (:data:`NODE_ROUTES`): ``q-batched``,
     one staged face→q exchange follows (whole matrices of the rank's q rows),
     after which Hermitization is local; ``face``, the batch stays on
-    ``P(None,'x','y')`` and Hermitization uses point-to-point
+    ``P(..., 'x', 'y')`` and Hermitization uses point-to-point
     :func:`common.collectives.transpose_xy` (zero all-gather).
     """
+    batched_comp = (operator_R.ndim == 4)
+    face_spec = P(None, None, 'x', 'y') if batched_comp else P(None, 'x', 'y')
+    q_spec = P(('x', 'y'), None, None, None) if batched_comp else P(('x', 'y'), None, None)
     pin = lambda x: jax.lax.with_sharding_constraint(
-        x, _fit(mesh_xy, P(None, 'x', 'y'), x.shape, "node_fourier.X_q(face)"))
+        x, _fit(mesh_xy, face_spec, x.shape, "node_fourier.X_q(face)"))
     mat = pin(pair_ws_code_fourier(operator_R, table, batch_k, code=code,
                                    pin=pin))
     if route == "face":
         return pin(hermitize_face(mat, mesh_xy)) if hermitian else mat
     if route != "q-batched":
         raise ValueError(f"node_fourier: route {route!r} not in {NODE_ROUTES}")
-    if face_to_batch_reshard_supported(mesh_xy, mat.shape, axes=("x", "y")):
+    if (not batched_comp
+            and face_to_batch_reshard_supported(mesh_xy, mat.shape, axes=("x", "y"))):
         mat = table["exchange"](mat)
     else:
         mat = jax.lax.with_sharding_constraint(
-            mat, _fit(mesh_xy, P(('x', 'y'), None, None), mat.shape,
-                      "node_fourier.X_q(qbatch)"))
+            mat, _fit(mesh_xy, q_spec, mat.shape, "node_fourier.X_q(qbatch)"))
+    if not hermitian:
+        return mat
+    return 0.5 * (mat + jnp.swapaxes(mat, -1, -2).conj())
+
+
+def node_fold_box(operator_R, code, grid_plan: dict, mesh_xy: Mesh):
+    """Fold face-sharded ``operator_R`` into a compact WS box with zero collectives.
+
+    Accepts ``(n_c, m, n)`` on ``P(None, 'x', 'y')`` or component-batched
+    ``(n_c, n_comp, m, n)`` on ``P(None, None, 'x', 'y')``.  Runs
+    :func:`common.ws_images.pair_ws_fold_box` strictly locally inside
+    ``shard_map`` so flat-pair slabbing never touches sharded axes.
+    """
+    batched_comp = (operator_R.ndim == 4)
+    in_spec = P(None, None, 'x', 'y') if batched_comp else P(None, 'x', 'y')
+    out_spec = (P(None, None, None, None, 'x', 'y') if batched_comp
+                else P(None, None, None, 'x', 'y'))
+
+    def _local_fold(x_loc, c_loc):
+        return pair_ws_fold_box(x_loc, grid_plan, code=c_loc)
+
+    return shard_map(
+        _local_fold, mesh=mesh_xy, in_specs=(in_spec, P(None, 'x', 'y')),
+        out_specs=out_spec, check_vma=False)(operator_R, code)
+
+
+def node_fourier_grid(box, grid_plan: dict, table: dict, mesh_xy: Mesh, *,
+                      route: str = "q-batched", hermitian: bool = True,
+                      q_start=None, q_count: int | None = None,
+                      aligned_start: bool = False, iz_slice=None,
+                      iz_pad_to: int | None = None):
+    """Exact WS-box-pruned 3D/2D FFT on a uniform fine grid, zero FFT collectives.
+
+    Evaluates ``box`` (from :func:`node_fold_box`, sharded on ``'x', 'y'``)
+    locally inside ``shard_map`` via :func:`common.ws_images.pair_ws_box_fft_grid`,
+    then performs the same face→q exchange and Hermitization as :func:`node_fourier`.
+    """
+    batched_comp = (box.ndim == 6)
+    box_spec = (P(None, None, None, None, 'x', 'y') if batched_comp
+                else P(None, None, None, 'x', 'y'))
+    face_spec = P(None, None, 'x', 'y') if batched_comp else P(None, 'x', 'y')
+    q_spec = P(('x', 'y'), None, None, None) if batched_comp else P(('x', 'y'), None, None)
+
+    if iz_slice is not None:
+        def _local_iz(b_loc, iz_loc):
+            return pair_ws_box_fft_grid(
+                b_loc, grid_plan, iz_slice=iz_loc, iz_pad_to=iz_pad_to)
+        mat = shard_map(
+            _local_iz, mesh=mesh_xy, in_specs=(box_spec, P()),
+            out_specs=face_spec, check_vma=False)(box, iz_slice)
+    elif q_start is not None:
+        def _local_slice(b_loc, q0_loc):
+            return pair_ws_box_fft_grid(
+                b_loc, grid_plan, q_start=q0_loc, q_count=q_count,
+                aligned_start=aligned_start)
+        mat = shard_map(
+            _local_slice, mesh=mesh_xy, in_specs=(box_spec, P()),
+            out_specs=face_spec, check_vma=False)(box, q_start)
+    else:
+        def _local_full(b_loc):
+            return pair_ws_box_fft_grid(
+                b_loc, grid_plan, q_count=q_count, aligned_start=aligned_start)
+        mat = shard_map(
+            _local_full, mesh=mesh_xy, in_specs=box_spec,
+            out_specs=face_spec, check_vma=False)(box)
+
+    pin = lambda x: jax.lax.with_sharding_constraint(
+        x, _fit(mesh_xy, face_spec, x.shape, "node_fourier_grid.X_q(face)"))
+    mat = pin(mat)
+    if route == "face":
+        return pin(hermitize_face(mat, mesh_xy)) if hermitian else mat
+    if route != "q-batched":
+        raise ValueError(f"node_fourier_grid: route {route!r} not in {NODE_ROUTES}")
+    if (not batched_comp
+            and face_to_batch_reshard_supported(mesh_xy, mat.shape, axes=("x", "y"))):
+        mat = table["exchange"](mat)
+    else:
+        mat = jax.lax.with_sharding_constraint(
+            mat, _fit(mesh_xy, q_spec, mat.shape, "node_fourier_grid.X_q(qbatch)"))
     if not hermitian:
         return mat
     return 0.5 * (mat + jnp.swapaxes(mat, -1, -2).conj())
@@ -997,14 +1081,25 @@ def _build_R_image_kernel(mesh_xy: Mesh, kgrid_co: tuple[int, int, int],
                     bool(has_backmap), active_slice), _build)
 
 
-def _state_and_ortho_receipt_kernel(mesh_xy: Mesh, k_chunk: int):
-    """Fused k-chunked ``max|C C^H - I|`` + coarse-spectrum receipt."""
+def _state_and_ortho_receipt_kernel(mesh_xy: Mesh, k_chunk: int, *,
+                                    return_parseval: bool = False,
+                                    active_slice: tuple[int, int] | None = None):
+    """Fused k-chunked ``max|C C^H - I|`` + coarse-spectrum (+ optional Parseval) receipt.
+
+    When ``return_parseval=True``, also accumulates exact algebraic k-space
+    Parseval invariants from the already-computed ``(chunk, nb, nb)`` Gram
+    ``G_k = C_k C_k^H`` and ``small_fH_k = -W_k W_k^H``:
+        ``(1/N_k) sum_k ||fH_k||_F^2 = (1/N_k) sum_k ||small_fH_k||_F^2``,
+        ``(1/N_k) sum_k Tr(fH_k)     = (1/N_k) sum_k Tr(small_fH_k)``,
+    and the matching ``active_k`` energy and trace when ``active_slice`` is set.
+    """
     def _build():
         coeff_x = NamedSharding(mesh_xy, P(None, None, "x"))
         rep_ = NamedSharding(mesh_xy, P())
+        n_out = 8 if return_parseval else 4
 
         @partial(jax.jit, in_shardings=(coeff_x, rep_, rep_, rep_),
-                 out_shardings=(rep_, rep_, rep_, rep_))
+                 out_shardings=(rep_,) * n_out)
         def _receipt(ctilde_i, f_eps_in, enk_in, f_params):
             nk, nb_ = int(ctilde_i.shape[0]), int(ctilde_i.shape[1])
             chunk = min(int(k_chunk), nk)
@@ -1024,8 +1119,8 @@ def _state_and_ortho_receipt_kernel(mesh_xy: Mesh, k_chunk: int):
                 G = jnp.einsum("kim,kjm->kij", c_blk, jnp.conj(c_blk),
                                optimize=True)
                 proj_err = jnp.max(jnp.abs(G - eye_nb)).astype(out_dtype)
-                small_fH = -bw_blk[:, :, None] * G * bw_blk[:, None, :]
-                small_fH = 0.5 * (small_fH + jnp.swapaxes(small_fH, -1, -2).conj())
+                small_fH_raw = -bw_blk[:, :, None] * G * bw_blk[:, None, :]
+                small_fH = 0.5 * (small_fH_raw + jnp.swapaxes(small_fH_raw, -1, -2).conj())
                 recovered_f = jax.vmap(jnp.linalg.eigvalsh)(small_fH)
                 f_err = jnp.max(jnp.abs(
                     recovered_f - jnp.sort(f_blk, axis=1))).astype(out_dtype)
@@ -1033,14 +1128,86 @@ def _state_and_ortho_receipt_kernel(mesh_xy: Mesh, k_chunk: int):
                 e_err = jnp.max(jnp.abs(
                     jnp.sort(recovered_e, axis=1)
                     - jnp.sort(e_blk, axis=1))).astype(out_dtype)
-                return tuple(jnp.maximum(a, b) for a, b in zip(
-                    acc, (proj_err, f_err, e_err, jnp.max(inv_res).astype(out_dtype))))
+                max_part = tuple(jnp.maximum(a, b) for a, b in zip(
+                    acc[:4], (proj_err, f_err, e_err, jnp.max(inv_res).astype(out_dtype))))
+                if not return_parseval:
+                    return max_part
+                # Count every coarse k exactly once even when the tail chunk overlaps.
+                keep_k = ((start + jnp.arange(chunk, dtype=jnp.int32)) >= (i * chunk)).astype(out_dtype)
+                # Exact algebraic identity: ||-W^T W^*||_F^2 == ||-W W^H||_F^2,
+                # Tr(-W^T W^*) == Tr(-W W^H) for ANY C_k (orthonormal or not).
+                fh_e2_blk = jnp.sum(
+                    small_fH_raw.real * small_fH_raw.real
+                    + small_fH_raw.imag * small_fH_raw.imag, axis=(1, 2)).astype(out_dtype)
+                fh_tr_blk = jnp.einsum("kii->k", small_fH_raw.real).astype(out_dtype)
+                fh_e2 = acc[4] + jnp.sum(keep_k * fh_e2_blk)
+                fh_tr = acc[5] + jnp.sum(keep_k * fh_tr_blk)
+                if active_slice is not None:
+                    s0, s1 = active_slice
+                    G_act = G[:, s0:s1, s0:s1]
+                    act_e2_blk = jnp.sum(
+                        G_act.real * G_act.real + G_act.imag * G_act.imag,
+                        axis=(1, 2)).astype(out_dtype)
+                    act_tr_blk = jnp.einsum("kii->k", G_act.real).astype(out_dtype)
+                    act_e2 = acc[6] + jnp.sum(keep_k * act_e2_blk)
+                    act_tr = acc[7] + jnp.sum(keep_k * act_tr_blk)
+                else:
+                    act_e2, act_tr = acc[6], acc[7]
+                return max_part + (fh_e2, fh_tr, act_e2, act_tr)
 
             zero = jnp.asarray(0.0, dtype=out_dtype)
-            return lax.fori_loop(0, n_chunks, _one_chunk, (zero,) * 4)
+            res = lax.fori_loop(0, n_chunks, _one_chunk, (zero,) * n_out)
+            if not return_parseval:
+                return res
+            inv_nk = jnp.asarray(1.0 / float(nk), dtype=out_dtype)
+            return res[:4] + (res[4] * inv_nk, res[5] * inv_nk,
+                              res[6] * inv_nk, res[7] * inv_nk)
         return _receipt
 
-    return _cached(("state_ortho_receipt", _mesh_key(mesh_xy), int(k_chunk)), _build)
+    return _cached(("state_ortho_receipt", _mesh_key(mesh_xy), int(k_chunk),
+                    bool(return_parseval), active_slice), _build)
+
+
+def _parseval_receipt_kernel(mesh_xy: Mesh):
+    """O(nk * rank^2 / P) Parseval energy + R=0 DC trace receipt on ``P(None, 'x', 'y')``.
+
+    Verifies exact IFFT energy conservation ``sum_R ||X_R||_F^2 == (1/N_k) sum_k ||X_k||_F^2``
+    and exact DC trace ``Tr(X_{R=0}) == (1/N_k) sum_k Tr(X_k)`` without running
+    a redundant forward FFT or rebuilding ``C C^H``.
+    """
+    def _build():
+        axes = tuple(mesh_xy.axis_names)
+
+        def _local(operator_R_local):
+            out_dtype = operator_R_local.real.dtype
+            local_e2 = jnp.sum(
+                operator_R_local.real * operator_R_local.real
+                + operator_R_local.imag * operator_R_local.imag).astype(out_dtype)
+            r0 = operator_R_local[0]
+            m_loc, n_loc = int(r0.shape[0]), int(r0.shape[1])
+            ix = lax.axis_index("x")
+            iy = lax.axis_index("y")
+            if m_loc == n_loc:
+                local_tr = jnp.where(
+                    ix == iy,
+                    jnp.sum(jnp.diag(r0.real)).astype(out_dtype),
+                    jnp.asarray(0.0, dtype=out_dtype))
+            else:
+                rows = ix * m_loc + jnp.arange(m_loc, dtype=jnp.int32)
+                lo = iy * n_loc
+                hi = lo + n_loc
+                in_col = (rows >= lo) & (rows < hi)
+                cols = jnp.clip(rows - lo, 0, max(n_loc - 1, 0))
+                diag_vals = r0[jnp.arange(m_loc, dtype=jnp.int32), cols].real
+                local_tr = jnp.sum(jnp.where(in_col, diag_vals, 0.0)).astype(out_dtype)
+            return (lax.psum(local_e2, axis_name=axes),
+                    lax.psum(local_tr, axis_name=axes))
+
+        return jax.jit(shard_map(
+            _local, mesh=mesh_xy, in_specs=P(None, "x", "y"),
+            out_specs=(P(), P()), check_vma=False))
+
+    return _cached(("parseval_receipt", _mesh_key(mesh_xy)), _build)
 
 
 def _fft_receipt_kernel(mesh_xy: Mesh, kgrid_co: tuple[int, int, int],
@@ -1186,29 +1353,38 @@ def build_fH_R(ctilde: jax.Array, enk_sigma: jax.Array,
         "  [route] Galerkin coefficient carrier: paired rank shards "
         "P(None,None,'x') / P(None,None,'y'); no replicated ctilde in fH")
 
-    def _relative_from_abs_scale(abs_scale):
-        fft_roundtrip_abs, fft_scale = jax.device_get(abs_scale)
-        fft_roundtrip_abs = float(fft_roundtrip_abs)
-        fft_scale = float(fft_scale)
-        return (fft_roundtrip_abs / fft_scale
-                if fft_scale > 0.0 else fft_roundtrip_abs)
+    def _parseval_rel(op_R, e2_expected, tr_expected):
+        e2_r, tr_r = jax.device_get(_parseval_receipt_kernel(mesh_xy)(op_R))
+        e2_r, tr_r = float(e2_r), float(tr_r)
+        e_rel = (abs(e2_r - e2_expected) / e2_expected
+                 if e2_expected > 0.0 else abs(e2_r))
+        tr_rel = (abs(tr_r - tr_expected) / abs(tr_expected)
+                  if abs(tr_expected) > 0.0 else abs(tr_r))
+        return max(e_rel, tr_rel)
 
-    # Certify coefficient orthonormality and the complete coarse spectrum in
-    # ONE k-chunked pass before any dense-grid operator is live.  Chunk size
-    # bounds the replicated (k_chunk, nb, nb) scratch to <= 128 MiB so
-    # 10,000-band windows stay bounded while small windows stay at <= 256.
+    # Certify coefficient orthonormality, the complete coarse spectrum, and
+    # exact k-space Parseval energy + DC trace invariants in ONE k-chunked pass
+    # before any dense-grid operator is live.  Chunk size bounds the replicated
+    # (k_chunk, nb, nb) scratch via runtime.tiles.tile_units.
+    from runtime.tiles import tile_units
     nk_co, nb_co = int(ctilde.shape[0]), int(ctilde.shape[1])
-    state_k_chunk = min(
-        nk_co, 256, max(1, (128 * 1024 * 1024) // max(1, nb_co * nb_co * 16)))
+    state_k_chunk = min(nk_co, int(tile_units(max(1, nb_co * nb_co * 16), nk_co)))
     f_params_dev = device_put_process_local(
         np.array([a_f, n_f, shift], dtype=np.float64), rep_)
-    _proj_err, _f_err, _e_err, _inv_res = jax.device_get(
-        _state_and_ortho_receipt_kernel(mesh_xy, state_k_chunk)(
+    active_slice_arg = ((active_start, active_stop)
+                        if active_band_range is not None else None)
+    (_proj_err, _f_err, _e_err, _inv_res,
+     _fh_e2_k, _fh_tr_k, _act_e2_k, _act_tr_k) = jax.device_get(
+        _state_and_ortho_receipt_kernel(
+            mesh_xy, state_k_chunk, return_parseval=True,
+            active_slice=active_slice_arg)(
             ctilde_x, f_eps, enk_sigma, f_params_dev))
     _projection_defect = float(_proj_err)
     f_recovery_error = float(_f_err)
     energy_recovery_error = float(_e_err)
     inverse_residual = float(_inv_res)
+    _fh_e2_k, _fh_tr_k = float(_fh_e2_k), float(_fh_tr_k)
+    _act_e2_k, _act_tr_k = float(_act_e2_k), float(_act_tr_k)
     log_fn(
         f"  [receipt] coefficient orthonormality over all "
         f"{nk_co} coarse k: max|C Cᴴ − I|={_projection_defect:.3e}")
@@ -1217,10 +1393,7 @@ def build_fH_R(ctilde: jax.Array, enk_sigma: jax.Array,
         active_R = _build_R_image_kernel(
             mesh_xy, kgrid_t, active_slice=(active_start, active_stop))(
             ctilde_x, ctilde_y)
-        active_fft_rel = _relative_from_abs_scale(
-            _fft_receipt_kernel(
-                mesh_xy, kgrid_t, (active_start, active_stop))(
-                active_R, ctilde_x, ctilde_y))
+        active_fft_rel = _parseval_rel(active_R, _act_e2_k, _act_tr_k)
         log_fn(
             "  [route] dual dense operators: process-local active_R host "
             "spill; fH eigenspaces and active character evaluated in "
@@ -1253,18 +1426,15 @@ def build_fH_R(ctilde: jax.Array, enk_sigma: jax.Array,
     L_R = None
     if backmap is not None:
         fH_R, L_R = fH_R
-    fft_rel = _relative_from_abs_scale(
-        _fft_receipt_kernel(mesh_xy, kgrid_t, None)(
-            fH_R, ctilde_x, ctilde_y, f_eps))
+    fft_rel = _parseval_rel(fH_R, _fh_e2_k, _fh_tr_k)
     del ctilde_x, ctilde_y
     log_fn(
-        f"  [receipt] all-{nk_co}-coarse-k canonical FFT "
-        f"round-trip scale-relative max|FFT(IFFT(fH))-fH|="
-        f"{fft_rel:.3e} "
+        f"  [receipt] all-{nk_co}-coarse-k Parseval energy+DC FFT receipt "
+        f"relative residual={fft_rel:.3e} "
         f"(limit {FLAT_K_FFT_VALUE_RTOL:.1e})")
     if not np.isfinite(fft_rel) or fft_rel > FLAT_K_FFT_VALUE_RTOL:
         raise ValueError(
-            "build_fH_R: canonical flat-k FFT round-trip violated the "
+            "build_fH_R: canonical flat-k FFT Parseval receipt violated the "
             f"registered value-level contract: relative residual "
             f"{fft_rel:.6e} exceeds {FLAT_K_FFT_VALUE_RTOL:.1e}.  "
             "The forward/inverse pair must preserve every coarse-k fH tile; "
@@ -1274,7 +1444,7 @@ def build_fH_R(ctilde: jax.Array, enk_sigma: jax.Array,
             "  [receipt] active-character P_A from compact rows "
             f"[{active_start},{active_stop}) "
             f"({active_stop - active_start} state(s)): "
-            f"canonical FFT round-trip relative residual="
+            f"Parseval energy+DC FFT receipt relative residual="
             f"{active_fft_rel:.3e} (limit {FLAT_K_FFT_VALUE_RTOL:.1e}); "
             "P_A(k) is positive by construction, off-grid P_A(q) is "
             "unclipped")
@@ -1282,7 +1452,7 @@ def build_fH_R(ctilde: jax.Array, enk_sigma: jax.Array,
                 or active_fft_rel > FLAT_K_FFT_VALUE_RTOL):
             raise ValueError(
                 "build_fH_R: active-character canonical flat-k FFT "
-                f"round-trip residual {active_fft_rel:.6e} exceeds "
+                f"Parseval residual {active_fft_rel:.6e} exceeds "
                 f"{FLAT_K_FFT_VALUE_RTOL:.1e}; do not select or publish "
                 "an active returned subspace.")
     log_fn(
@@ -2276,11 +2446,30 @@ def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
         # compiles and zero D2H round-trip at the coincidence receipt below),
         # then commit once with device_put_process_local.
         _t0 = _perf()                                      # instrument:
-        batch_size = padded_axis(
-            1, mesh_xy, name="htransform q batch",
-            spec=P(("x", "y"), None), axis=0).carrier
         ndev = spec_divisor(mesh_xy, P(('x', 'y'), None), axis=0)
         nq = int(kpath_frac.shape[0])
+        # Byte-driven k-path batch sized from device room (falling back to
+        # runtime.tiles.tile_units when room is unavailable, e.g. CPU): avoids
+        # scanning fH_R and syncing once per ndev points while staying within
+        # memory.room headroom.
+        from common.gpu_utils import shared_device_room
+        from runtime.tiles import tile_units
+        _bytes_per_q_global = max(
+            1, 4 * 16 * int(rank) * int(rank) + 4 * 16 * int(rank) * int(nb_keep))
+        _bytes_per_q_dev = max(1, (_bytes_per_q_global + max(ndev, 1) - 1) // max(ndev, 1))
+        _room = shared_device_room("htransform path q-batch")
+        if isinstance(_room, (int, np.integer)) and int(_room) > 0:
+            _raw_bs = max(1, min(nq, int(_room) // (5 * _bytes_per_q_dev)))
+        else:
+            _raw_bs = int(tile_units(_bytes_per_q_dev, nq))
+        _max_carrier = padded_axis(
+            nq, mesh_xy, name="htransform q batch cap",
+            spec=P(("x", "y"), None), axis=0).carrier
+        batch_size = min(
+            _max_carrier,
+            padded_axis(
+                _raw_bs, mesh_xy, name="htransform q batch",
+                spec=P(("x", "y"), None), axis=0).carrier)
         n_pad = padded_axis(
             nq, batch_size, name="htransform path-q carrier").pad
         _k_np = (np.asarray(kpath_frac, dtype=np.float64) + 0.5) % 1.0 - 0.5
