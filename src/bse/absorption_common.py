@@ -33,6 +33,52 @@ log = get_logger(__name__)
 RYD2EV = RYD_TO_EV
 
 
+@lru_cache(maxsize=32)
+def _dipole_block_program(sharding, d_sharding, out_sharding, pair_axis: bool, paired: bool, size: int):
+    """Cached block dipole contraction with traced start offset ``i0``."""
+    import jax
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    idx_sh = NamedSharding(sharding.mesh, P()) if isinstance(sharding, NamedSharding) else None
+
+    def contract(A, d, i0):
+        A = jax.lax.dynamic_slice_in_dim(A, i0, size, axis=0)
+        if not pair_axis:
+            return exciton_dipole_projections(A, d)
+        return exciton_dipole_projections(A[:, 0], d, Y=A[:, 1] if paired else None)
+
+    return jax.jit(contract, in_shardings=(sharding, d_sharding, idx_sh),
+                   out_shardings=out_sharding)
+
+
+@lru_cache(maxsize=16)
+def _window_transitions_program(mesh, nc: int, nv: int):
+    """Cached transition-energy difference matrix with live mask."""
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    def transitions(ec, ev):
+        d = ec[:, :, None] - ev[:, None, :]
+        live = ((jnp.arange(d.shape[1])[None, :, None] < nc)
+                & (jnp.arange(d.shape[2])[None, None, :] < nv))
+        return jnp.where(live, d.real, jnp.inf)
+
+    return jax.jit(transitions, out_shardings=NamedSharding(mesh, P(None, "x", "y")))
+
+
+@lru_cache(maxsize=16)
+def _pad_dipole_bse_program(out_sharding, pad_c: int, pad_v: int):
+    """Cached (3, nk, nc, nv) -> (3, nc_pad, nv_pad, nk) transpose + zero pad."""
+    import jax
+    import jax.numpy as jnp
+
+    def pad_bse(d):
+        return jnp.pad(d.transpose(0, 2, 3, 1),
+                       ((0, 0), (0, pad_c), (0, pad_v), (0, 0)))
+
+    return jax.jit(pad_bse, out_shardings=out_sharding)
+
+
 def exciton_dipole_projections(A, d_alpha, Y=None):
     """⟨0|r̂_α|S⟩ — THE contraction of a BSE eigenvector against the dipole.
 
@@ -227,24 +273,17 @@ def exciton_dipoles_distributed(eigenvectors, d_block, n_states: int):
     else:
         d_sharding = out_sharding = sharding
 
-    def _block(i0, size):
-        # The block is sliced INSIDE the program, so no copy of the whole
-        # stack is ever made; one compile per distinct (i0, size).
-        def contract(A, d):
-            A = jax.lax.slice_in_dim(A, i0, i0 + size, axis=0)
-            if not pair_axis:
-                return exciton_dipole_projections(A, d)
-            return exciton_dipole_projections(A[:, 0], d,
-                                              Y=A[:, 1] if paired else None)
-        return jax.jit(contract, in_shardings=(sharding, d_sharding),
-                       out_shardings=out_sharding)
-
     d_block = jnp.asarray(d_block)
     out = np.zeros((n_states, int(d_block.shape[0])), np.complex128)
+    is_named = isinstance(sharding, NamedSharding)
+    if is_named:
+        from common.collectives import device_put_process_local
     for i0 in range(0, n_states, block):
         size = min(block, n_states - i0)
-        out[i0:i0 + size] = gather_to_host(
-            _block(i0, size)(eigenvectors, d_block))
+        prog = _dipole_block_program(sharding, d_sharding, out_sharding, pair_axis, paired, size)
+        idx = (device_put_process_local(np.asarray(i0, np.int32), out_sharding)
+               if is_named else np.int32(i0))
+        out[i0:i0 + size] = gather_to_host(prog(eigenvectors, d_block, idx))
     return out
 
 
@@ -576,18 +615,9 @@ def window_transition_energies(data):
     ``de_cv`` is the velocity's own ΔE, the dipoles' denominator, and stays that
     (DFT energies on the ``eqp`` routes, 0.7 eV low on Si).
     """
-    import jax
-    import jax.numpy as jnp
-    from jax.sharding import NamedSharding, PartitionSpec as P
     mesh = data["psi_c_X"].sharding.mesh
     nc, nv = int(data["n_cond"]), int(data["n_val"])
-    def transitions(ec, ev):
-        d = ec[:, :, None] - ev[:, None, :]
-        live = ((jnp.arange(d.shape[1])[None, :, None] < nc)
-                & (jnp.arange(d.shape[2])[None, None, :] < nv))
-        return jnp.where(live, d.real, jnp.inf)
-    return jax.jit(transitions,
-        out_shardings=NamedSharding(mesh, P(None, "x", "y")))(data["eps_c"], data["eps_v"])
+    return _window_transitions_program(mesh, nc, nv)(data["eps_c"], data["eps_v"])
 
 
 def window_band_energies(data):
@@ -613,15 +643,11 @@ def build_dipole_vector_bse(d_alpha, n_cond_pad=None, n_val_pad=None):
     if nc_pad < nc or nv_pad < nv:
         raise ValueError("dipole pair carrier cannot be smaller than its input")
     if _is_jax_array(d_alpha):
-        import jax
-        import jax.numpy as jnp
         from jax.sharding import NamedSharding, PartitionSpec as P
         sh = d_alpha.sharding
         out = (NamedSharding(sh.mesh, P(None, "x", "y", None))
                if isinstance(sh, NamedSharding) else sh)
-        return jax.jit(lambda d: jnp.pad(d.transpose(0, 2, 3, 1),
-            ((0, 0), (0, nc_pad - nc), (0, nv_pad - nv), (0, 0))),
-            out_shardings=out)(d_alpha)
+        return _pad_dipole_bse_program(out, nc_pad - nc, nv_pad - nv)(d_alpha)
     out = np.zeros((npol, nc_pad, nv_pad, nk), dtype=d_alpha.dtype)
     out[:, :nc, :nv, :] = np.transpose(d_alpha, (0, 2, 3, 1))
     return out
@@ -706,6 +732,7 @@ def _transition_spectrum_program(mesh, kind):
     import jax
     import jax.numpy as jnp
     from jax.sharding import NamedSharding, PartitionSpec as P
+    from lxkit import ordered_psum
     def local(d, de, omega, width):
         live = jnp.isfinite(de)
         centers = jnp.where(live, de, 0.)
@@ -720,7 +747,7 @@ def _transition_spectrum_program(mesh, kind):
             values = jnp.concatenate([jnp.sum(weights * kernel[None], axis=(1, 2, 3)),
                                       jnp.sum(kernel)[None]])
             return None, values
-        return jax.lax.psum(jax.lax.scan(one, None, omega)[1], ("x", "y"))
+        return ordered_psum(jax.lax.scan(one, None, omega)[1], ("x", "y"))
     program = jax.shard_map(local, mesh=mesh,
         in_specs=(P(None, None, "x", "y"), P(None, "x", "y"), P(), P()),
         out_specs=P(), check_vma=False)
@@ -1084,7 +1111,9 @@ def _noeh_block_program(mesh, nc, nv):
         owned = (ic >= c0) & (ic < c0 + d.shape[2]) & (iv >= v0) & (iv < v0 + d.shape[3])
         values = d[:, ik, jnp.clip(ic - c0, 0, d.shape[2] - 1),
                    jnp.clip(iv - v0, 0, d.shape[3] - 1)]
-        return jax.lax.psum(jnp.where(owned[None], values, 0.), ("x", "y"))
+        return jax.lax.psum(
+            jnp.where(owned[None], values, 0.), ("x", "y")
+        )  # exact-reduce: one owner per (ic, iv) transition, zeros elsewhere
     program = jax.shard_map(local, mesh=mesh,
         in_specs=(P(None, None, "x", "y"), P()), out_specs=P(), check_vma=False)
     return jax.jit(program, out_shardings=NamedSharding(mesh, P()))

@@ -232,7 +232,7 @@ def test_text_and_spectrum_programs_keep_only_owned_input_tiles():
     # The local frequency scan contains no communication. Its small completed
     # spectrum is reduced once, independently of the number of frequencies.
     before_entry,entry=programs[-1].as_text().split("\nENTRY ",1)
-    collective=r"(?m)^.* = .*all-reduce\("
+    collective=r"(?m)^.* = .*(?:all-reduce|all-gather)(?:-start)?\("
     assert not re.findall(collective,before_entry)
     assert len(re.findall(collective,entry))==1
 

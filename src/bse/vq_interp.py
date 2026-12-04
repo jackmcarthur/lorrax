@@ -93,7 +93,7 @@ GTO ladders (conditioning, §13.2).
 from __future__ import annotations
 
 import os
-from functools import partial
+from functools import lru_cache, partial
 
 import h5py
 import numpy as np
@@ -102,7 +102,9 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
-from common.collectives import agree_io_error, device_put_process_local, device_put_process_tiles
+from common.collectives import (agree_io_error, device_put_process_local,
+                                device_put_process_tiles, transpose_xy,
+                                xy_tile_mesh)
 from ffi import _services      # noqa: F401  (path bootstrap; dies with the
                                  # owner's workspace fix -- see _services.py)
 
@@ -503,26 +505,54 @@ def v_sphere_padded(zx, kind="slab", alpha=None):
     return v_all
 
 
+@jax.jit
+def _vq_relF_chunk(ZG_b, v_b, Vd_b):
+    A = ZG_b * jnp.sqrt(v_b)[:, None, :]
+    V = jnp.einsum("bmg,bng->bmn", jnp.conj(A), A)
+    d = V - Vd_b
+    num = jnp.linalg.norm(d.reshape(d.shape[0], -1), axis=1)
+    den = jnp.linalg.norm(Vd_b.reshape(Vd_b.shape[0], -1), axis=1)
+    return num / den
+
+
+@partial(jax.jit, donate_argnums=(0,))
+def _xhx_acc(G, psi_kq_c, psi_c):
+    X = jnp.einsum("knsm,kMsm->knMm", jnp.conj(psi_kq_c), psi_c)
+    Xf = X.reshape(-1, X.shape[-1])
+    return G + jnp.conj(Xf).T @ Xf
+
+
+@lru_cache(maxsize=None)
+def _hermitize_face3_fn(mesh_xy):
+    """Hermitize a 3-D ``P(None,'x','y')`` stack via point-to-point ``transpose_xy``."""
+    face3 = NamedSharding(mesh_xy, P(None, "x", "y"))
+
+    @partial(jax.jit, out_shardings=face3)
+    def _herm(c):
+        return 0.5 * (c + jnp.conj(transpose_xy(c, mesh_xy)))
+
+    return _herm
+
+
+@lru_cache(maxsize=None)
+def _concat_axis0_fn(out_sharding):
+    @partial(jax.jit, out_shardings=out_sharding)
+    def _concat(*chunks):
+        return jnp.concatenate(chunks, axis=0)
+
+    return _concat
+
+
 def _batched_vq_relF(ZG, v_all, V_ref, q_chunk=48):
     """relF(make_vq(q), V_ref[q]) for every q — the per-q tile rebuild
     V = conj(A)A^T, A = ZG·√v, batched on device in q chunks (same
     arithmetic as the host ``make_vq`` loop it replaces; measured 18.9 s →
     ~2 s at MoS2 12×12)."""
-
-    @jax.jit
-    def _chunk(ZG_b, v_b, Vd_b):
-        A = ZG_b * jnp.sqrt(v_b)[:, None, :]
-        V = jnp.einsum("bmg,bng->bmn", jnp.conj(A), A)
-        d = V - Vd_b
-        num = jnp.linalg.norm(d.reshape(d.shape[0], -1), axis=1)
-        den = jnp.linalg.norm(Vd_b.reshape(Vd_b.shape[0], -1), axis=1)
-        return num / den
-
     nq = ZG.shape[0]
     out = []
     for q0 in range(0, nq, q_chunk):
         sl = slice(q0, min(q0 + q_chunk, nq))
-        out.append(np.asarray(jax.device_get(_chunk(
+        out.append(np.asarray(jax.device_get(_vq_relF_chunk(
             jnp.asarray(ZG[sl]), jnp.asarray(v_all[sl]),
             jnp.asarray(V_ref[sl])))))
     return np.concatenate(out)
@@ -677,12 +707,6 @@ def run_gates(zx, C_q):
     # nb=80 fit window — never materialized)
     q = 0
     kqs = np.array([kq_index(zx, k, q) for k in range(zx["nk"])])
-
-    @partial(jax.jit, donate_argnums=(0,))
-    def _xhx_acc(G, psi_kq_c, psi_c):
-        X = jnp.einsum("knsm,kMsm->knMm", jnp.conj(psi_kq_c), psi_c)
-        Xf = X.reshape(-1, X.shape[-1])
-        return G + jnp.conj(Xf).T @ Xf
 
     G = jnp.zeros((zx["n_mu"], zx["n_mu"]), dtype=jnp.complex128)
     for k0 in range(0, zx["nk"], 16):
@@ -1068,7 +1092,7 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
                 def owners(c, zg, *t):
                     eigh, split = _kernels(nb)
                     native = eigh_plan.is_native and distrib_la_batched_route == "auto"
-                    herm = 0.5 * (c + jnp.conj(jnp.swapaxes(c, -2, -1)))
+                    herm = 0.5 * (c + jnp.conj(transpose_xy(c, mesh_xy)))
                     lam, R = eigh(herm) if native else eigh_plan.batched(herm)
                     if not native:
                         R = face_to_q(R)
@@ -1097,10 +1121,7 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
         if key not in _face_programs:
             fplan = linalg_plan("eigh", mesh_xy, backend=eigh_backend, n=n_mu, budget_bytes=rooms[0])
             mm = partial(_face_mm, mesh=mesh_xy, batched_route="auto", budget_bytes=rooms[1])
-
-            @partial(jax.jit, out_shardings=face3)
-            def herm(c):
-                return 0.5 * (c + jnp.conj(jnp.swapaxes(c, -2, -1)))
+            herm = _hermitize_face3_fn(mesh_xy)
 
             out = _ns(mesh_xy, P(None, "x", "y"), (nb, n_mu, n_mu), "prepare_coarse.face_S")
             from runtime.padding import padded_axis
@@ -1146,13 +1167,22 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
         return jnp.where(jnp.arange(n_mu)[None, None, :] < n_mu_logical,
                          f.transpose(0, 2, 1), 0)
 
+    _fit_col_cache: dict = {}
+    _clean_split_cache: dict = {}
+
     def save_fit_columns(sl, f):
         # A reshard, followed only by reads of this process's local μ blocks.
         # No process ever obtains another process's polynomial RHS columns.
         from runtime.aot_memory import compiled_price
-        executable = fit_columns.lower(f).compile()
-        price = compiled_price(compiled=executable, ranks=ndev, face=True,
-                               source='VQ fit-column reshard and logical mask')
+        sig = (f.shape, f.dtype, f.sharding)
+        hit = _fit_col_cache.get(sig)
+        if hit is None:
+            executable = fit_columns.lower(f).compile()
+            price = compiled_price(compiled=executable, ranks=ndev, face=True,
+                                   source='VQ fit-column reshard and logical mask')
+            _fit_col_cache[sig] = (executable, price)
+        else:
+            executable, price = hit
         memory.admit('BSE V(q) fit columns', (('centroid shards', price),),
                      memory.room(bucketed=False))
         local = executable(f)
@@ -1170,12 +1200,14 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
     def C_herm(sl):
         """Hermitised C_q, PER CHUNK.  ``C_q`` is a device array sharded on the
         (μ, ν) face (``build_cq`` no longer host-gathers); slicing the q axis
-        (replicated) and hermitising stay ON DEVICE — no per-proc host copy of
-        the 13.4 GB stack.  ``_eigh_batch``'s ``with_sharding_constraint`` then
-        reshards each chunk from the (μ, ν) face to the q-batched ``qb3`` layout.
-        (numpy ``C_q`` still works — ``jnp`` ops promote it — preserving the old
-        host path for callers/tests that pass a replicated array.)"""
+        (replicated) and hermitising stay ON DEVICE via point-to-point
+        ``transpose_xy`` — no per-proc host copy and no GSPMD all-gather.
+        (numpy ``C_q`` still works — ``xy_tile_mesh`` returns None — preserving
+        the old host path for callers/tests that pass a replicated array.)"""
         c = C_q[sl]
+        cmesh = xy_tile_mesh(c)
+        if cmesh is not None:
+            return _hermitize_face3_fn(cmesh)(c)
         return 0.5 * (c + jnp.conj(jnp.swapaxes(c, -2, -1)))
 
     for q0 in range(0, nq, q_chunk):
@@ -1219,9 +1251,15 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
             device_put_process_local(idx_all[sl], qb2),
             device_put_process_local(zx["qfr"][sl], qb2))
         from runtime.aot_memory import compiled_price
-        executable = _clean_split.lower(*operands).compile()
-        price = compiled_price(compiled=executable, ranks=ndev, face=True,
-                               source='VQ q-owner cleaning and face output')
+        sig = (nb_lead, tuple((a.shape, a.dtype, a.sharding) for a in operands))
+        hit = _clean_split_cache.get(sig)
+        if hit is None:
+            executable = _clean_split.lower(*operands).compile()
+            price = compiled_price(compiled=executable, ranks=ndev, face=True,
+                                   source='VQ q-owner cleaning and face output')
+            _clean_split_cache[sig] = (executable, price)
+        else:
+            executable, price = hit
         memory.admit('BSE V(q) cleaned chunk', (('staged matrix faces', price),),
                      memory.room(bucketed=False))
         S_b, V_b, F_b = executable(*operands)
@@ -1244,8 +1282,7 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
     # assembled identically on every rank from gathered chunks).
     V_SRc_dev = (device_put_process_local(V_SRc_np, stencil_sh)
                  if keep_host_mirrors
-                 else jax.jit(lambda *c: jnp.concatenate(c, axis=0),
-                              out_shardings=stencil_sh)(*V_dev_chunks))
+                 else _concat_axis0_fn(stencil_sh)(*V_dev_chunks))
     del V_dev_chunks
     return {"alpha": alpha, "eps_tik": eps_tik, "GS": GS, "S": S_np,
             "V_SRc": V_SRc_dev, "V_SRc_np": V_SRc_np, "Fch": Fch, "W": W,
@@ -2661,7 +2698,7 @@ def _refit_kernels(nk, nb, ns, n_mu, mesh_xy: Mesh):
     @partial(jax.jit, out_shardings=face)
     def _gram(Xf):
         C = mm(Xf, Xf, transa="C")
-        return 0.5 * (C + jnp.conj(jnp.swapaxes(C, -2, -1)))
+        return 0.5 * (C + jnp.conj(transpose_xy(C, mesh_xy)))
 
     @partial(jax.jit, out_shardings=face)
     def _apply(B, Z):                       # ζ (1, n, r) on the face, r padded to tile; pad rows zero

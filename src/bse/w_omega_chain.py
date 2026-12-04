@@ -85,11 +85,13 @@ the reduced ``mp x mp`` matrix small.
 """
 from __future__ import annotations
 
+from functools import lru_cache, partial
+
 import numpy as np
 
 import jax
 import jax.numpy as jnp
-from jax.sharding import PartitionSpec as P
+from jax.sharding import NamedSharding, PartitionSpec as P
 
 from common.collectives import device_put_process_local
 
@@ -303,7 +305,7 @@ def _get_chain_step(matvec, sh, *, m, p, reorth_passes, x_shape, x_dtype):
         Q_prev = jax.lax.with_sharding_constraint(jnp.zeros_like(B0), sh.X)
         return V, W_prev, Q_prev
 
-    @jax.jit
+    @partial(jax.jit, donate_argnums=(0,))
     def _step(V, W_prev, Tr_prev, Q_prev, beta_prev, j, D_half, args):
         # (1) finish the previous block-QR on device: Q_j = W_prev Tr_prev.
         Qj = jax.lax.with_sharding_constraint(
@@ -411,9 +413,10 @@ def build_w_omega_chain(data, matvec, gen, sh, cols, chain_len,
     # the prologue is one Gram and one host sync.
     R0, Tr = _host_qr_factors(np.asarray(jax.device_get(_block_gram(B0, B0))))
 
+    rep = NamedSharding(sh.X.mesh, P())
     V, W_prev, Q_prev = init(B0)
-    Tr_prev = jnp.asarray(Tr)
-    beta_prev = jnp.zeros((p, p), dtype=jnp.complex128)
+    Tr_prev = device_put_process_local(np.ascontiguousarray(Tr, dtype=np.complex128), rep)
+    beta_prev = device_put_process_local(np.zeros((p, p), dtype=np.complex128), rep)
     alphas: list[np.ndarray] = []
     betas: list[np.ndarray] = []
 
@@ -427,8 +430,8 @@ def build_w_omega_chain(data, matvec, gen, sh, cols, chain_len,
         beta, Tr = _host_qr_factors(np.asarray(G_h))
         alphas.append(np.asarray(alpha_h))
         betas.append(beta)
-        Tr_prev = jnp.asarray(Tr)
-        beta_prev = jnp.asarray(beta)
+        Tr_prev = device_put_process_local(np.ascontiguousarray(Tr, dtype=np.complex128), rep)
+        beta_prev = device_put_process_local(np.ascontiguousarray(beta, dtype=np.complex128), rep)
 
     # V already holds Q_0 .. Q_{m-1} with the sh.X_full spec; the terminal
     # jnp.stack of the old form is gone with the list it stacked.  Q_m is never
@@ -463,13 +466,24 @@ def _reduced_T(alpha: np.ndarray, beta: np.ndarray, m_use: int) -> np.ndarray:
     return T
 
 
-@jax.jit
-def _combine_chain(V_stack: jax.Array, C: jax.Array) -> jax.Array:
-    """``x[b] = sum_{j,l} V_stack[j,l] C[j,l,b]`` — the per-omega linear combination.
+@lru_cache(maxsize=None)
+def _eval_chain_s_fn(x_sharding):
+    """Fused per-omega chain combination, ``2 * D_half`` scaling, and probe-axis pad.
 
-    ``V_stack`` is ``(m,p,c,v,k)``, ``C`` is the replicated ``(m,p,p)`` coefficient
-    tensor; the output is the pair block ``(p,c,v,k)`` (``sh.X``)."""
-    return jnp.einsum("jlcvk,jlb->bcvk", V_stack, C)
+    Taking the full ``(m, p, p)`` zero-padded coefficient tensor keeps ``V_stack``
+    unsliced so every ``m_use <= m`` truncation in a convergence sweep shares ONE
+    compiled executable without intermediate ``(p, c, v, k)`` allocations.
+    """
+    @partial(jax.jit, static_argnames=("n_pad",), out_shardings=x_sharding)
+    def _eval_s(V_stack: jax.Array, C_pad: jax.Array, D_half: jax.Array, n_pad: int) -> jax.Array:
+        xz = jnp.einsum("jlcvk,jlb->bcvk", V_stack, C_pad)
+        s = 2.0 * D_half * xz
+        p = s.shape[0]
+        if n_pad != p:
+            s = jnp.pad(s, ((0, n_pad - p), (0, 0), (0, 0), (0, 0)))
+        return s
+
+    return _eval_s
 
 
 def eval_w_omega_chain(chain, data, snapshot, sh, z, *, m_use=None):
@@ -495,27 +509,18 @@ def eval_w_omega_chain(chain, data, snapshot, sh, z, *, m_use=None):
     E[:p] = chain["R0"]
     z2 = complex(z) ** 2
     C = np.linalg.solve(z2 * np.eye(m_use * p) - T, E)           # (m_use*p, p)
-    C = C.reshape(m_use, p, p)
+    C_pad = np.zeros((m, p, p), dtype=np.complex128)
+    C_pad[:m_use] = C.reshape(m_use, p, p)
 
-    C_dev = jax.device_put(jnp.asarray(C))
-    V_use = jax.lax.with_sharding_constraint(
-        chain["V_stack"][:m_use], sh.X_full)
-    xz = jax.lax.with_sharding_constraint(_combine_chain(V_use, C_dev), sh.X)
-    # Fold the factor 2 into s BEFORE the (jitted, out_sharding=sh.V) snapshot so
-    # the returned tile carries the committed (mu_X, nu_Y) = P('x','y') spec — a
-    # post-snapshot scalar rescale would drop it to replicated on a 1-device mesh.
-    s = jax.lax.with_sharding_constraint(2.0 * chain["D_half"] * xz, sh.X)  # (p,c,v,k)
-
+    rep = NamedSharding(sh.X.mesh, P())
+    C_dev = device_put_process_local(C_pad, rep)
     # Pad the probe (batch) axis to a multiple of py for the reduce-scatter
     # snapshot (nu is tiled over y); the pad columns are zero.
     from runtime.padding import padded_axis
-    n_pad = padded_axis(
+    n_pad = int(padded_axis(
         p, sh.X.mesh, name="BSE omega-chain probe carrier",
-        spec=P("y", None, None, None), axis=0).carrier
-    if n_pad != p:
-        pad = jnp.zeros((n_pad - p,) + s.shape[1:], dtype=s.dtype)
-        s = jax.lax.with_sharding_constraint(
-            jnp.concatenate([s, pad], axis=0), sh.X)
+        spec=P("y", None, None, None), axis=0).carrier)
+    s = _eval_chain_s_fn(sh.X)(chain["V_stack"], C_dev, chain["D_half"], n_pad)
     W_tile = snapshot(s, data["psi_c_Y"], data["psi_v_Y"], data["V_q0"])
     return (W_tile,)
 
