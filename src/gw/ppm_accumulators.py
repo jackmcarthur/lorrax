@@ -36,7 +36,10 @@ import jax.numpy as jnp
 from jax.sharding import NamedSharding, PartitionSpec as P
 import numpy as np
 
-from common.collectives import device_put_process_local
+from common.collectives import (
+    device_put_process_local,
+    device_put_process_local_cached,
+)
 
 def _omega_coefficient(xp, omega, t, alpha, sign, prefactor, e_ref=0.0):
     """Return the scalar multiplying ``sigma(t)`` at each output frequency."""
@@ -120,8 +123,9 @@ def _window_pick_program(replicated, grid=False):
 @lru_cache(maxsize=None)
 def _zeros_program(sharding, shapes):
     """The accumulator's zero totals, made on device (no fill-value transfer)."""
-    return jax.jit(lambda: tuple(jnp.zeros(one, jnp.complex128) for one in shapes),
-                   out_shardings=(sharding,) * len(shapes))
+    def _zeros():
+        return tuple(jnp.zeros(one, jnp.complex128) for one in shapes)
+    return jax.jit(_zeros, out_shardings=(sharding,) * len(shapes))
 
 
 def _run_priced(program, *args, mesh, label):
@@ -148,11 +152,6 @@ def _allocate_totals(sharding, shapes):
     return _run_priced(_zeros_program(sharding, shapes), mesh=sharding.mesh,
                        label="Sigma accumulator outputs")
 
-
-@lru_cache(maxsize=None)
-def _window_counter_program(replicated):
-    """The first window's counter, made on device (a compiled constant, no transfer)."""
-    return jax.jit(lambda: jnp.zeros((), jnp.int32), out_shardings=replicated)
 
 _WINDOW_COMPILED = {}
 
@@ -304,19 +303,24 @@ def _device_window_runner(tau_kernel, sharding, antihermitian, reduce, overlap=F
         def two(j, acc):
             # Nodes 2j and 2j+1, read behind one barrier; neither node's Σ(τ)
             # waits on the other's, so the scheduler runs one's W exchange
-            # beside the other's compute.  Folded in node order.
+            # beside the other's compute.  On an odd final trip (i0 + 1 == n_active),
+            # i1 reuses i0 and only s0 is folded — keeping two (not three)
+            # tau_kernel instances in HLO while staying bit-identical.
+            i0 = 2 * j
+            has1 = (i0 + 1) < n_active
+            i1 = jnp.where(has1, i0 + 1, i0)
             (t0, c0), (t1, c1) = jax.lax.optimization_barrier(
-                (node(2 * j), node(2 * j + 1)))
+                (node(i0), node(i1)))
             s0 = tau_kernel(*tau_arguments, t0, active_count)
             s1 = tau_kernel(*tau_arguments, t1, active_count)
-            return fold(fold(acc, s0, c0), s1, c1)
+            acc = fold(acc, s0, c0)
+            acc1 = fold(acc, s1, c1)
+            return jax.tree.map(lambda a, b: jnp.where(has1, b, a), acc, acc1)
 
         def nodes(acc):
             if not overlap:
                 return jax.lax.fori_loop(0, n_active, one, acc)
-            acc = jax.lax.fori_loop(0, n_active // 2, two, acc)
-            return jax.lax.cond(n_active % 2 == 1, lambda a: one(n_active - 1, a),
-                                lambda a: a, acc)
+            return jax.lax.fori_loop(0, (n_active + 1) // 2, two, acc)
 
         if grid:
             return _grid_window_tail(total, nodes, antihermitian, reduce, sharding, pinned)
@@ -581,7 +585,8 @@ class DeviceOmegaAccumulator:
 
     def window_counter(self):
         """A device window counter at 0 for :meth:`window_pick`."""
-        return _window_counter_program(self._replicated)()
+        return device_put_process_local_cached(
+            np.zeros((), dtype=np.int32), self._replicated)
 
     def window_pick(self, table, counter):
         """Row ``counter`` of ``table`` on device: ``(t_pad, pack, n_active, extras, counter + 1)``.

@@ -85,7 +85,8 @@ class _OmegaSlabs:
         sharding = self._cube.sharding
         replicated = NamedSharding(sharding.mesh, PartitionSpec())
         if lo == 0:
-            start = _slab_zero(replicated)()
+            from common.collectives import device_put_process_local_cached
+            start = device_put_process_local_cached(np.int32(0), replicated)
         elif lo == self._next:
             start = self._start
         else:
@@ -97,15 +98,11 @@ class _OmegaSlabs:
 
 
 @lru_cache(maxsize=None)
-def _slab_zero(replicated):
-    return jax.jit(lambda: jnp.zeros((), jnp.int32), out_shardings=replicated)
-
-
-@lru_cache(maxsize=None)
 def _slab_program(sharding, replicated, size):
-    return jax.jit(lambda cube, start: (jax.lax.dynamic_slice_in_dim(cube, start, size, axis=0),
-                                        start + jnp.asarray(size, start.dtype)),
-                   out_shardings=(sharding, replicated))
+    def _slice_slab(cube, start):
+        return (jax.lax.dynamic_slice_in_dim(cube, start, size, axis=0),
+                start + jnp.asarray(size, start.dtype))
+    return jax.jit(_slice_slab, out_shardings=(sharding, replicated))
 
 
 def extract_sigma_diag_logical(
@@ -419,8 +416,40 @@ def _ev_tensor_fns(sharding):
     def total(c_ry, x_ry, h_ev):
         return derive_sigma_total(RYD_TO_EV * c_ry, RYD_TO_EV * x_ry, h_ev)
 
+    def scale_c(c_ry):
+        return RYD_TO_EV * c_ry
+
     return (jax.jit(total, out_shardings=sharding),
-            jax.jit(lambda c_ry: RYD_TO_EV * c_ry, out_shardings=sharding))
+            jax.jit(scale_c, out_shardings=sharding))
+
+
+@lru_cache(maxsize=8)
+def _on_shell_ev_bundle_fn(pair_sharding, x_sharding, h_sharding, has_transverse: bool):
+    """Fused Ry->eV conversion for all on-shell sigma_mnk.h5 tensors in ONE executable."""
+    from file_io.sigma_output import derive_sigma_total
+
+    if has_transverse:
+        def _bundle_t(c_ry, x_ry, vh_ry, ht_ry):
+            c_ev = RYD_TO_EV * c_ry
+            x_ev = RYD_TO_EV * x_ry
+            vh_ev = RYD_TO_EV * vh_ry
+            ht_ev = RYD_TO_EV * ht_ry
+            h_ev = vh_ev + ht_ev
+            return derive_sigma_total(c_ev, x_ev, h_ev), c_ev, x_ev, h_ev, vh_ev, ht_ev
+        out_s = (
+            (pair_sharding, pair_sharding, x_sharding, h_sharding, h_sharding, h_sharding)
+            if pair_sharding is not None else None)
+        return jax.jit(_bundle_t, out_shardings=out_s)
+
+    def _bundle(c_ry, x_ry, h_ry):
+        c_ev = RYD_TO_EV * c_ry
+        x_ev = RYD_TO_EV * x_ry
+        h_ev = RYD_TO_EV * h_ry
+        return derive_sigma_total(c_ev, x_ev, h_ev), c_ev, x_ev, h_ev
+    out_s = (
+        (pair_sharding, pair_sharding, x_sharding, h_sharding)
+        if pair_sharding is not None else None)
+    return jax.jit(_bundle, out_shardings=out_s)
 
 
 def write_sigma_omega(
@@ -491,15 +520,6 @@ def write_sigma_omega(
         v_h_scalar = pad_square(v_h_scalar, band_axis)
         if h_transverse is not None:
             h_transverse = pad_square(h_transverse, band_axis)
-    hartree_ev = RYD_TO_EV * sig_h
-    if h_transverse is not None:
-        # Component-aware files derive their aggregate in output units from
-        # the two persisted operands.  This makes the receipt identity exact,
-        # rather than relying on floating-point distributivity across a Ry→eV
-        # conversion.  Charge-only retains the historical single multiply.
-        hartree_ev = (
-            RYD_TO_EV * v_h_scalar + RYD_TO_EV * h_transverse)
-
     out_path = sigma_omega_output_path(config, input_dir)
     # RE-DERIVED, not threaded.  ``resolve_sigma_regularization`` is a pure
     # function of the config the driver already ran against, so calling it
@@ -518,6 +538,9 @@ def write_sigma_omega(
 
     from .ppm_sigma import is_on_shell
     if not is_on_shell(sigma_c):
+        hartree_ev = (
+            RYD_TO_EV * v_h_scalar + RYD_TO_EV * h_transverse
+            if h_transverse is not None else RYD_TO_EV * sig_h)
         # The omega cube (sigma_omega_grid_debug).
         from .qsgw_utils import is_band_sharded_sigma_omega
         if is_band_sharded_sigma_omega(sigma_c):
@@ -603,8 +626,33 @@ def write_sigma_omega(
     # The pair in place of an omega cube, and the eqp diagonals the file's
     # reader reassembles from (every rank enters the diagonal read, which is
     # collective).
+    from jax.sharding import NamedSharding
     request = sigma_c.request
-    total_fn, c_fn = _ev_tensor_fns(sigma_c.pair.sharding)
+    pair_shd = getattr(sigma_c.pair, "sharding", None)
+    h_shd = getattr(sig_h, "sharding", None) if isinstance(sig_h, jax.Array) else None
+    x_shd = getattr(sig_x, "sharding", None) if isinstance(sig_x, jax.Array) else None
+    # Match sigma_sx_kij_ev to hartree_kij_ev's face sharding when both are 3D
+    # NamedSharding tensors so SlabIO shares one k-selection and write program.
+    out_x_shd = (
+        h_shd if (isinstance(h_shd, NamedSharding)
+                  and getattr(sig_h, "ndim", 0) == 3
+                  and getattr(sig_x, "ndim", 0) == 3)
+        else x_shd)
+    use_shd = (isinstance(pair_shd, NamedSharding)
+               and isinstance(h_shd, NamedSharding)
+               and isinstance(out_x_shd, NamedSharding))
+    bundle_fn = _on_shell_ev_bundle_fn(
+        pair_shd if use_shd else None,
+        out_x_shd if use_shd else None,
+        h_shd if use_shd else None,
+        h_transverse is not None)
+    if h_transverse is not None:
+        total_ev, sigma_c_ev, sig_x_ev, hartree_ev, vh_scalar_ev, h_trans_ev = bundle_fn(
+            sigma_c.pair, sig_x, v_h_scalar, h_transverse)
+    else:
+        total_ev, sigma_c_ev, sig_x_ev, hartree_ev = bundle_fn(
+            sigma_c.pair, sig_x, sig_h)
+        vh_scalar_ev = h_trans_ev = None
     on_shell = dict(
         names=request.names,
         energies_rel_ev=np.stack([request.table_ev(n) for n in request.names]),
@@ -612,16 +660,12 @@ def write_sigma_omega(
                           for n in request.names]),
         dsigma=sigma_c.diagonal("derivative", band_axis))
     write_sigma_omega_h5(
-        out_path, total_fn(sigma_c.pair, sig_x, hartree_ev),
-        sigma_c_kij_ev=c_fn(sigma_c.pair),
-        sigma_sx_kij_ev=RYD_TO_EV * sig_x,
+        out_path, total_ev,
+        sigma_c_kij_ev=sigma_c_ev,
+        sigma_sx_kij_ev=sig_x_ev,
         hartree_kij_ev=hartree_ev,
-        hartree_scalar_kij_ev=(
-            None if h_transverse is None
-            else RYD_TO_EV * v_h_scalar),
-        hartree_transverse_kij_ev=(
-            None if h_transverse is None
-            else RYD_TO_EV * h_transverse),
+        hartree_scalar_kij_ev=vh_scalar_ev,
+        hartree_transverse_kij_ev=h_trans_ev,
         mesh=mesh_xy, star=star, kpoints=kpoints,
         star_already_selected=star_already_selected,
         omega_reference_ev=omega_reference_ev,

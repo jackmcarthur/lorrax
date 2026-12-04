@@ -1456,7 +1456,9 @@ def warm_mesh_cliques(mesh, *, print_fn=print) -> float:
     axes = list(mesh.axis_names)
     groups = list(axes) + ([tuple(axes)] if len(axes) > 1 else [])
     for ax in groups:
-        f = jax.jit(shard_map(lambda a, ax=ax: lax.psum(a, ax), mesh=mesh,  # exact-reduce: warm-up of zeros
+        def _warm_axis(a, ax=ax):
+            return lax.psum(a, ax)  # exact-reduce: warm-up of zeros
+        f = jax.jit(shard_map(_warm_axis, mesh=mesh,
                               in_specs=(P(None),), out_specs=P(None),
                               check_vma=False))
         jax.block_until_ready(f(tiny))

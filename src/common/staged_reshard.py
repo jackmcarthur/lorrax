@@ -294,6 +294,10 @@ def band_to_product_r_reshard(
     return _reshard
 
 
+_SHARD_LOCAL_SLICE_PAD: dict = {}
+_SHARD_LOCAL_UPDATE: dict = {}
+
+
 def shard_local_slice_pad(
     mesh: Mesh,
     *,
@@ -333,6 +337,11 @@ def shard_local_slice_pad(
             "shard_local_slice_pad requires the sliced axis to be sharded "
             f"only by {mesh_axis!r}; got spec={spec}, axis={ax}")
 
+    key = (mesh, spec_t, ax, mesh_axis, size)
+    hit = _SHARD_LOCAL_SLICE_PAD.get(key)
+    if hit is not None and hit[0] is mesh:
+        return hit[1]
+
     sh = NamedSharding(mesh, spec)
     rep = NamedSharding(mesh, P())
 
@@ -366,6 +375,7 @@ def shard_local_slice_pad(
         return compiled(a, start)
 
     _slice.lower = compiled.lower
+    _SHARD_LOCAL_SLICE_PAD[key] = (mesh, _slice)
     return _slice
 
 
@@ -379,6 +389,11 @@ def shard_local_update(mesh: Mesh, *, spec: P) -> Callable:
     it cannot communicate or allocate a second global face.
     """
     from jax import shard_map
+
+    key = (mesh, tuple(spec))
+    hit = _SHARD_LOCAL_UPDATE.get(key)
+    if hit is not None and hit[0] is mesh:
+        return hit[1]
 
     sh = NamedSharding(mesh, spec)
     rep = NamedSharding(mesh, P())
@@ -418,6 +433,7 @@ def shard_local_update(mesh: Mesh, *, spec: P) -> Callable:
         return compiled(dst, tile, starts)
 
     _update.lower = compiled.lower
+    _SHARD_LOCAL_UPDATE[key] = (mesh, _update)
     return _update
 
 

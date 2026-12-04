@@ -36,7 +36,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import asdict, dataclass, replace
-from functools import partial
+from functools import lru_cache, partial
 from typing import Callable
 
 import numpy as np
@@ -368,6 +368,13 @@ SIGMA_RESULT_K_AXES = {
 }
 
 
+@lru_cache(maxsize=8)
+def _concat_axis0_fn(sharding):
+    def _concat(*parts):
+        return jnp.concatenate(parts, axis=0)
+    return jax.jit(_concat, out_shardings=sharding)
+
+
 def sigma_result_on_kset(
     result: SigmaResult, *, kset: str, nk: int,
     select_rows: Callable | None = None,
@@ -453,9 +460,8 @@ def sigma_result_on_kset(
                 for i0 in range(0, n_lead, step):
                     part = jnp.moveaxis(value[i0:i0 + step], k_axis, 0)
                     parts.append(jnp.moveaxis(select_rows(part), 0, k_axis))
-                selected = (parts[0] if len(parts) == 1 else jax.jit(
-                    lambda *p: jnp.concatenate(p, axis=0),
-                    out_shardings=parts[0].sharding)(*parts))
+                selected = (parts[0] if len(parts) == 1 else
+                            _concat_axis0_fn(parts[0].sharding)(*parts))
                 del parts
             elif k_axis:
                 selected = np.moveaxis(value, k_axis, 0)
@@ -1254,7 +1260,7 @@ def _packed_dynamic_sigma_channels(
     current_correlation = (cur_sx - cur_x) + cur_coh
     sig_x = sig_x + cur_sx + cur_coh
     sig_x.block_until_ready()
-    sig_sx = sig_coh = jnp.zeros_like(sig_x)
+    sig_sx = sig_coh = None
     if print_fn is not None:
         _bare_scale = float(jnp.max(jnp.abs(jnp.diagonal(
             cur_x, axis1=-2, axis2=-1)))) * RYD_TO_EV
@@ -1360,7 +1366,7 @@ def _static_sigma_channels(
             ))
         else:
             sig_x = sigma_x_result
-        sig_sx = sig_coh = jnp.zeros_like(sig_x)
+        sig_sx = sig_coh = None
     return W_static, sig_x, sig_sx, sig_coh, sigma_lorentz, photon_head_sigma_diag, photon_head_sigma_basis
 
 
@@ -1377,7 +1383,8 @@ def _sigma_hartree_fields(
                 config, meta, band_slices, mesh_xy,
                 wfn=wfn, sym=sym)
             sec.watch(sig_h, h_transverse)
-        sig_h = jnp.asarray(sig_h, dtype=sig_x.dtype)
+        if sig_h.dtype != sig_x.dtype:
+            sig_h = jnp.asarray(sig_h, dtype=sig_x.dtype)
         if hartree_basis_rotation is not None:
             rotation = _place_band_rotation(
                 hartree_basis_rotation, mesh_xy, sig_h.dtype)
