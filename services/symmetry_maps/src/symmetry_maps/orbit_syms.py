@@ -656,55 +656,6 @@ def canonicalize_orbit(reps: jnp.ndarray,
     )[0]
 
 
-def unfold_orbit_unique_with_id(reps_np: np.ndarray,
-                                Rinv: np.ndarray,
-                                tau: np.ndarray,
-                                tol: float = 1e-6,
-                                ) -> tuple[np.ndarray, np.ndarray]:
-    """Unfold reps into all distinct orbit images; also return ``orbit_id``
-    — a per-candidate integer that's the same for two candidates iff they
-    lie in the same **physical** orbit under the WFN's sym group.
-
-    Pass ``Rinv = inv(wfn.sym_matrices) = sym.Rinv_grid``.  BGW's
-    r-action is ``r' = Rinv · r + τ``; this matches the direction used
-    by ``orbit_images``, ``centroid_source_map_and_wrap``, and
-    ``validate_atomic_symmetries``.
-
-    orbit_id is the integer encoding of each candidate's canonical
-    (lex-smallest) orbit member, then run through ``np.unique`` to make
-    them dense [0, n_orbits). This is the right key for the orbit-blocked
-    centroid select: two kmeans reps that drifted into the same physical
-    orbit during Lloyd get identical orbit_ids, so the select sees them as one
-    orbit (not two).
-    """
-    Rinv = np.asarray(Rinv); tau = np.asarray(tau)
-    inv = np.int64(round(1.0 / tol))         # int! avoid fp64-precision loss at 1e18
-
-    # 1. Unfold + dedupe at fp tolerance.
-    # ``r @ Rinv[s].T + τ[s]`` = Rinv·r + τ in column form (BGW r-action).
-    images = r_action_forward(reps_np, Rinv, tau, wrap=True)
-    flat = images.reshape(-1, 3)
-    keys = np.round(flat * inv).astype(np.int64) % inv
-    _, first_idx = np.unique(keys, axis=0, return_index=True)
-    flat = flat[np.sort(first_idx)]
-
-    # 2. For each unique candidate, compute its canonical (lex-min) orbit
-    #    member, then dense-encode the canonical triples as orbit_id.
-    cand_imgs = r_action_forward(flat, Rinv, tau, wrap=True)
-    cand_keys = np.round(cand_imgs * inv).astype(np.int64) % inv     # (n_sym, n, 3)
-    # Lex via np.lexsort on (z, y, x) — primary key first in argument order
-    # is leftmost; lexsort treats the LAST key as primary. So pass (z, y, x)
-    # so x is primary, y secondary, z tertiary. Returns sorted indices along axis 0.
-    n = flat.shape[0]
-    s_idx = np.array([
-        np.lexsort((cand_keys[:, i, 2], cand_keys[:, i, 1], cand_keys[:, i, 0]))[0]
-        for i in range(n)
-    ])
-    canonical_keys = cand_keys[s_idx, np.arange(n)]                  # (n, 3)
-    _, orbit_id = np.unique(canonical_keys, axis=0, return_inverse=True)
-    return flat, orbit_id.astype(np.int32)
-
-
 # ─────────────────────────────────────────────────────────────────────────
 # Centroid orbit permutation π_s : r_{π_s(μ)} = S_s r_μ + τ_s  (mod 1)
 # ─────────────────────────────────────────────────────────────────────────

@@ -98,7 +98,7 @@ The surface
     integer labels, the exact intersection of two native uniform grids, and
     the IBZ reduction (derive-IBZ and anchored-IBZ branches).
 ``real_space_action_tables`` / ``orbit_images`` / ``canonicalize_orbit`` /
-``unfold_orbit_unique_with_id`` / ``centroid_source_map_and_wrap`` /
+``centroid_source_map_and_wrap`` /
 ``fft_grid_pullback_perm`` / ``recover_atomic_space_group`` /
 ``recover_symmorphic_density_point_group``
     Real space: the FFT-grid permutation tables the ISDF centroids and
@@ -312,7 +312,6 @@ from symmetry_maps.orbit_syms import (
     recover_atomic_space_group,
     recover_symmorphic_density_point_group,
     resolve_qgrid_symmetry,
-    unfold_orbit_unique_with_id,
     verify_centroid_orbit_closure,
 )
 from symmetry_maps.orbit_syms import (        # noqa: F401  (compat surface)
@@ -384,7 +383,7 @@ __all__ = [
     "tau_phase_row", "tau_phase_row_jax", "unfold_reciprocal_carriers",
     # real-space orbits
     "real_space_action_tables", "lattice_grid_point_group", "orbit_images", "canonicalize_orbit",
-    "unfold_orbit_unique_with_id", "centroid_source_map_and_wrap",
+    "centroid_source_map_and_wrap",
     "permutation_orbit_labels",
     "fft_grid_pullback_perm", "grid_point_image_perm",
     "PolarFFTFieldProjection", "project_polar_fft_field",
