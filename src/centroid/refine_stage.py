@@ -17,14 +17,17 @@ def grid_kpoints(kpts_stored, kgrid, shift) -> np.ndarray:
 
     ``kpts_stored (n_k, 3)`` crystal coordinates as the file has them (often rounded to nine digits); ``kgrid (3,)``
     ints; ``shift (3,)`` in grid steps.  Returns ``(n_k, 3) float64``.  A stored k is IDENTIFIED with its nearest
-    node; the list is accepted iff that map is a bijection onto the whole grid (an integer test).  With exact nodes
+    node, in the same reciprocal-lattice image as stored (the wavefunction loader pairs every k with its own G list,
+    so wrapping k into [0, 1) here would shift its Miller indices); the list is accepted iff that map, taken modulo
+    the grid, is a bijection onto the whole grid (an integer test).  With exact nodes
     ``k + q - k[kq]`` is an exact integer vector, which the probe projection and the Fourier series of the probe
     couplings need.  Refuses ``GATE refine_wfn_kgrid`` otherwise.
     """
     k = np.asarray(kpts_stored, dtype=np.float64).reshape(-1, 3)
     n = np.asarray(kgrid, dtype=np.int64)
     s = np.asarray(shift, dtype=np.float64)
-    idx = np.rint(k * n - s).astype(np.int64) % n
+    node = np.rint(k * n - s).astype(np.int64)          # NOT wrapped: the loader pairs each k with its own G list
+    idx = node % n
     keys, counts = np.unique(np.ravel_multi_index(tuple(idx.T), tuple(n)), return_counts=True)
     if len(k) != int(n.prod()) or keys.size != len(k):
         twice = np.unravel_index(keys[counts > 1][:1], tuple(n)) if np.any(counts > 1) else None
@@ -33,7 +36,7 @@ def grid_kpoints(kpts_stored, kgrid, shift) -> np.ndarray:
         _refuse("refine_wfn_kgrid", got, f"each of the {int(n.prod())} nodes of the {n.tolist()} grid with shift "
                 f"{s.tolist()} exactly once", "pair densities couple k to k + q, and both must be nodes of one "
                 "uniform grid", "write the wavefunctions on the full uniform grid, or use --refine none")
-    return (idx + s) / n
+    return (node + s) / n
 
 
 def occupied_count(occupations) -> int:
