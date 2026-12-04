@@ -1178,9 +1178,12 @@ def load_parent_psi_G(
             getattr(mu_basis, "lattice", None), centroid_lattice) if m is not None}
         if len(declared) != 1:
             raise ValueError(
-                "load_parent_psi_G: centroid rows need exactly one lattice "
-                "(meta.mu_basis.lattice, or centroid_lattice= for rows without "
-                f"a bundle); got {sorted(declared)}.")
+                f"GATE centroid_lattice_ambiguous: got: lattices "
+                f"{sorted(declared)} for the centroid rows of load_parent_psi_G; "
+                "want: exactly one lattice (meta.mu_basis.lattice, or "
+                "centroid_lattice= for rows without a bundle); why: rows are "
+                "positions only on their lattice; fix: pass the bundle's "
+                "lattice once.")
         lattice, = declared
         if tuple(lattice) != fft_grid:
             from common.gvec_fft_box import refuse_nyquist_slots
