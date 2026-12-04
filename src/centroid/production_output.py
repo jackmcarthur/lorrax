@@ -216,13 +216,22 @@ def centroid_budget(*, left, right, nspinor: int):
     return 4.0 * S, L, B, S
 
 
+def below_count_rule(*, written: int, rule, refined: bool) -> bool:
+    """The written count is below the count rule without its buffer."""
+    from .count_rule import BUFFER
+    return int(written) * BUFFER < rule.predicted(refined)
+
+
 def pool_rank_warning(*, pool: int, written: int, unpicked: float | None,
-                      budget=None) -> str | None:
+                      budget=None, rule=None, refined: bool = False
+                      ) -> str | None:
     """The warning for a select the point budget stopped, else ``None``.
 
     ``unpicked`` is the largest never-picked residual over the floor
     (``prune_candidates_by_sketch``); above 1 the pool still held
     directions when the budget ran out, so the pair-space rank is unmeasured.
+    With ``rule`` (:class:`centroid.count_rule.CountRule`) the message gives
+    the rule's count for this run (``refined`` or not) beside the 4 S bound.
     """
     if unpicked is None or float(unpicked) <= 1.0:
         return None
@@ -230,6 +239,14 @@ def pool_rank_warning(*, pool: int, written: int, unpicked: float | None,
            f"  The safe budget for 5 meV RMS Sigma_x is N_mu ~ 4 S = "
            f"{budget[0]:.0f} (written/budget = "
            f"{int(written) / budget[0]:.2f}).")
+    if rule is not None:
+        predicted = rule.predicted(refined)
+        law = (f"  The count rule gives {predicted} "
+               f"{'refined' if refined else 'unrefined'} points for "
+               f"{rule.tolerance_mev} meV RMS Sigma_x (written/predicted = "
+               f"{int(written) / predicted:.2f})"
+               + ("." if budget is None else
+                  f"; the bound for unrefined points is 4 S = {budget[0]:.0f}."))
     return (f"pair-space rank not established: the point budget stopped the "
             f"sketched QRCP at {int(written)} points while unpicked "
             f"candidates of the {int(pool)}-point pool still carry "
@@ -427,6 +444,7 @@ def kmeans_results_lines(*, requested: int, candidates: int, pool: int,
 
 
 __all__ = [
+    "below_count_rule",
     "centroid_budget",
     "count_rule_lines",
     "CentroidRankNotEstablished",
