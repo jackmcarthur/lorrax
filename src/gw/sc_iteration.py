@@ -664,6 +664,15 @@ class SCState:
     # spectrum its eqp snapshot wrote.  Set on the returned final state only;
     # the run's eqp0.dat/eqp1.dat are this array (``_write_sc_result_eqp``).
     map_output_ev: np.ndarray | None = None
+    # Eigenvalues (nk_loop, nb_active) in Ry of this map's INPUT Hamiltonian
+    # H_qp_dft, recorded by ``gw_iteration_map`` from its single eigensolve so
+    # ``_run_anderson`` / ``run_self_consistency`` reuse them instead of
+    # re-diagonalizing the exact same Hermitian H a second time.
+    input_eigvals_ry: np.ndarray | None = None
+    # Optional precomputed ``(E_qp_ry, U_qp)`` for ``H_qp_dft`` handed INTO
+    # ``gw_iteration_map`` when the caller already diagonalized ``H_qp_dft``;
+    # never retained on ``state_out``.
+    input_eigensystem: tuple | None = None
 
 
 def _sc_output_tables_on_loop_kset(
@@ -756,6 +765,45 @@ def _sc_output_tables_on_loop_kset(
 # Initial state from DFT
 # ---------------------------------------------------------------------------
 
+def _carry_sharding(nb: int, mesh: Mesh) -> NamedSharding:
+    """2-D band-sharded ``P(None, 'x', 'y')`` carry layout when divisible, else replicated."""
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    if int(nb) % px == 0 and int(nb) % py == 0:
+        return NamedSharding(mesh, _band_rotation_spec())
+    return NamedSharding(mesh, P(None, None, None))
+
+
+_DIAG_HAMILTONIAN_CACHE: dict = {}
+
+
+def _diag_hamiltonian_on_device(enk_ry: np.ndarray, mesh: Mesh) -> jax.Array:
+    """Build ``diag(enk_ry)`` directly on device at :func:`_carry_sharding`.
+
+    Avoids materializing a dense ``(nk, nb, nb)`` complex128 host matrix
+    (230 GB at ``nk=144, nb=10000``) while placing the initial SC carry directly
+    at ``P(None, 'x', 'y')`` when divisible.
+    """
+    enk_np = np.ascontiguousarray(enk_ry, dtype=np.float64)
+    nk, nb = int(enk_np.shape[0]), int(enk_np.shape[1])
+    out_sh = _carry_sharding(nb, mesh)
+    rep2 = NamedSharding(mesh, P(None, None))
+    key = (id(mesh), nb, out_sh.spec)
+    fn = _DIAG_HAMILTONIAN_CACHE.get(key)
+    if fn is None:
+        if len(_DIAG_HAMILTONIAN_CACHE) >= 32:
+            _DIAG_HAMILTONIAN_CACHE.clear()
+
+        @jax.jit(out_shardings=out_sh)
+        def fn(e_kn):
+            idx = jnp.arange(nb)
+            mask = (idx[:, None] == idx[None, :])[None, :, :]
+            return jnp.where(mask, e_kn.astype(jnp.complex128)[:, :, None],
+                             jnp.zeros((), dtype=jnp.complex128))
+
+        _DIAG_HAMILTONIAN_CACHE[key] = fn
+    return fn(device_put_process_local(enk_np, rep2))
+
+
 def make_initial_state_from_dft(inputs: SCInputs) -> SCState:
     """``H_qp_dft^(0) = diag(E_DFT)`` on the active subspace.
 
@@ -769,25 +817,15 @@ def make_initial_state_from_dft(inputs: SCInputs) -> SCState:
         inputs.band_slices.sigma_range, inputs.band_slices.sigma_range,
         nspinor=inputs.meta.nspinor)
     enk_dft_ry = np.asarray(enk_dft, dtype=np.float64)
-    nk, nb_active = enk_dft_ry.shape
-    # Per-k diagonal of E_DFT_kn — broadcast cast to complex128 for the
-    # iteration carry.
-    H0 = (enk_dft_ry[:, :, None] * np.eye(nb_active)[None, :, :]).astype(
-        np.complex128)
     # The carried state lives on whatever k-set the loop runs on.  With a
-    # k-star map that is the IBZ, so H0 is selected here ONCE rather than
+    # k-star map that is the IBZ, so energies are selected here ONCE rather than
     # every iteration; diag(E_DFT) is star-consistent by construction, so
     # the selection is exact and the iteration-0 shortcut below (which
     # requires H0 to be exactly diagonal) still fires.
     ks = getattr(inputs, "kstar", None)
     if ks is not None and not ks.is_identity:
-        H0 = ks.select(H0)
-    rep = NamedSharding(inputs.mesh_xy, P(None, None, None))
-    # Process-local replication (plain ``jax.device_put`` of host numpy
-    # onto a multi-process sharding fires JAX's hidden ``assert_equal``
-    # all-gather, P × nk × nb² × 16 B — scorecard AA.1).  ``H0`` is a
-    # pure function of the DFT energies, identical on every rank;
-    # ``LORRAX_CHECK_REPLICA=1`` re-arms the assertion.
+        enk_dft_ry = np.asarray(ks.select(enk_dft_ry), dtype=np.float64)
+    H0_dev = _diag_hamiltonian_on_device(enk_dft_ry, inputs.mesh_xy)
     occ_state, head_surface_weight_kn = _solve_head_occupations(
         inputs, inputs.wfns_dft.enk)
     if occ_state is not None:
@@ -829,7 +867,7 @@ def make_initial_state_from_dft(inputs: SCInputs) -> SCState:
                 f"{inputs.wfn.efermi * RYD_TO_EV:.6f} eV is the midgap "
                 "convention, reported not asserted)")
     return SCState(
-        H_qp_dft=device_put_process_local(H0, rep),
+        H_qp_dft=H0_dev,
         iteration=0,
         partition=inputs.partition,
         occupation_state=occ_state,
@@ -969,7 +1007,7 @@ def make_initial_state_from_qp_rotations(
     H_loop, moved = _project_on_little_groups(inputs, np.asarray(H_loop, dtype=np.complex128), ks)
     if moved > 0:
         E_loop, U_loop = np.linalg.eigh(H_loop)
-    rep3 = NamedSharding(inputs.mesh_xy, P(None, None, None))
+    carry_sh = _carry_sharding(int(H_loop.shape[1]), inputs.mesh_xy)
 
     # Seed the SAME occupation owner the first map calls, on the new run's
     # active spectrum plus its original DFT tail.  The table is diagnostic
@@ -1007,7 +1045,7 @@ def make_initial_state_from_qp_rotations(
     sc_report.emit_row("SC seed", f"external QP seed {artifact_path} "
                                   f"(max |dH| {moved * RYD_TO_EV:.3e} eV from its symmetrization)")
     return SCState(
-        H_qp_dft=device_put_process_local(H_loop, rep3),
+        H_qp_dft=device_put_process_local(H_loop, carry_sh),
         iteration=0,
         partition=partition,
         occupation_state=occ_state,
@@ -1806,9 +1844,9 @@ def _rotate_fixed_matrix(A: jax.Array, U_dft_to_qp: jax.Array, *,
         out, NamedSharding(mesh, _band_rotation_spec()))
 
 
-@_functools.partial(jax.jit, static_argnames=("mesh",))
+@_functools.partial(jax.jit, static_argnames=("mesh", "replicated"))
 def _rotate_to_dft_basis(O_qp: jax.Array, U: jax.Array, *,
-                         mesh: Mesh) -> jax.Array:
+                         mesh: Mesh, replicated: bool = False) -> jax.Array:
     """``O_DFT[m, n] = Σ_pq U[m, p] · O_QP[p, q] · U[n, q]^*`` per k.
 
     Two calls into ``qsgw_density.rotate_band_matrix``, i.e. the SAME
@@ -1816,45 +1854,122 @@ def _rotate_to_dft_basis(O_qp: jax.Array, U: jax.Array, *,
     ``band_rotation_spec`` — no rank holds a full (nb, nb) of it, and
     the (nk, nb, nb) intermediate is sharded too.
 
-    ONLY THE RESULT IS PINNED REPLICATED, and it has to be: the SC carry
-    is ``kin_ion + this``, and ``_run_anderson`` reads the carry back on
-    the host,
-    which raises the non-addressable-devices error on a sharded array at
-    P>1.  ``O_qp`` arrives replicated from ``compute_sigma_xc`` for the
-    same reason.  So this seam still holds two replicated (nk, nb, nb)
-    objects; what it no longer holds is the two U-shaped ones (U itself
-    and the rotation's intermediate), which is 2/4 of its former peak.
-    Making the carry itself distributed is a separate change and would
-    have to move those three host readbacks first.
-
-    THIS REPLACES A GATHERED U, AND THAT WAS A DELIBERATE CHOICE ONCE.
-    The previous form pinned U replicated and did the whole contraction
-    locally, measured at nk=16/nb=128 on a 2×2 mesh (job 7889423):
-
-        U sharded, layout inferred    3 collectives   7.63 ms  out P(None,'x')
-        U sharded, result pinned      4 collectives  12.35 ms  out replicated
-        U pinned replicated (old)     2 collectives  10.11 ms  out replicated
-
-    It is the right trade only while U fits: replicated U is 9.2 GB/rank
-    at nk=144/nb=2000, which is the scaling target's refusal case, and
-    the same owner ruling that put ``distributed_eigh_bands`` on this
-    layout (2026-08-04, robustness at 1e4+ bands over speed at 1e3)
-    applies here.  Measured at nk=8/nb=32 (job 7889851), per-rank U:
-    0.1250 MiB replicated → 0.0312 MiB at 2×2 and 0.0078 MiB at 4×4,
-    exactly px·py; module argument bytes 0.2500 → 0.1562 (2×2) →
-    0.1328 MiB (4×4).
-
-    Gathering U also made the result bit-identical to the fully-replicated
-    path; the distributed form reassociates the band sums and does not —
-    5.4e-16 relative at worst over both directions and P ∈ {1, 4, 16}
-    (``tests/multi_device/band_rotate_gate.py``, job 7889851), against an
-    explicit host rotation at 5.6e-16.
+    By default (``replicated=False``) the output stays 2-D sharded at
+    ``band_rotation_spec`` (``P(None, 'x', 'y')``) whenever both band axes
+    divide the mesh, keeping ``delta_h`` and ``H_qp_dft`` distributed end-to-end
+    across the SC loop and Anderson mixer (unblocking ``nb = 10,000`` band SC).
+    Pass ``replicated=True`` only at the terminal post-SC host-writer seam.
     """
     from gw.qsgw_density import rotate_band_matrix
 
     out = rotate_band_matrix(O_qp, U, mesh=mesh, to_qp=False)
-    return jax.lax.with_sharding_constraint(
-        out, NamedSharding(mesh, P(None, None, None)))
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    can_shard = (not replicated
+                 and int(O_qp.shape[-2]) % px == 0
+                 and int(O_qp.shape[-1]) % py == 0)
+    spec = _band_rotation_spec() if can_shard else P(None, None, None)
+    return jax.lax.with_sharding_constraint(out, NamedSharding(mesh, spec))
+
+
+_BAND_BINARY_CACHE: dict = {}
+
+
+def _band_sharded_add(a: jax.Array, b: jax.Array, mesh: Mesh) -> jax.Array:
+    """``a + b`` pinned to :func:`_carry_sharding` (zero all-gather on 2-D carry)."""
+    nb = int(a.shape[-1])
+    out_sh = _carry_sharding(nb, mesh)
+    key = ("add", id(mesh), nb, out_sh.spec)
+    fn = _BAND_BINARY_CACHE.get(key)
+    if fn is None:
+        if len(_BAND_BINARY_CACHE) >= 32:
+            _BAND_BINARY_CACHE.clear()
+        fn = jax.jit(lambda x, y: x + y, out_shardings=out_sh)
+        _BAND_BINARY_CACHE[key] = fn
+    return fn(a, b)
+
+
+def _band_sharded_sub_to_entry(
+    H_out: jax.Array, H_in: jax.Array, nb: int, nb_pad: int, entry_sh: NamedSharding,
+) -> jax.Array:
+    """``pad(H_out - H_in)`` directly at ``entry_sh`` (zero gather, zero raw device_put)."""
+    key = ("sub_entry", id(entry_sh.mesh), int(nb), int(nb_pad), entry_sh.spec)
+    fn = _BAND_BINARY_CACHE.get(key)
+    if fn is None:
+        if len(_BAND_BINARY_CACHE) >= 32:
+            _BAND_BINARY_CACHE.clear()
+        pad = int(nb_pad) - int(nb)
+        if pad == 0:
+            fn = jax.jit(lambda a, b: a - b, out_shardings=entry_sh)
+        else:
+            fn = jax.jit(
+                lambda a, b: jnp.pad(a - b, ((0, 0), (0, pad), (0, pad))),
+                out_shardings=entry_sh,
+            )
+        _BAND_BINARY_CACHE[key] = fn
+    return fn(H_out, H_in)
+
+
+def _to_entry_sharded(A: jax.Array, nb: int, nb_pad: int, entry_sh: NamedSharding) -> jax.Array:
+    """Place/pad carry ``A`` onto ``entry_sh`` without raw ``jax.device_put``."""
+    pad = int(nb_pad) - int(nb)
+    if pad == 0 and isinstance(A, jax.Array) and getattr(A, "sharding", None) == entry_sh:
+        return A
+    key = ("to_entry", id(entry_sh.mesh), int(nb), int(nb_pad), entry_sh.spec)
+    fn = _BAND_BINARY_CACHE.get(key)
+    if fn is None:
+        if len(_BAND_BINARY_CACHE) >= 32:
+            _BAND_BINARY_CACHE.clear()
+        if pad == 0:
+            fn = jax.jit(lambda x: x, out_shardings=entry_sh)
+        else:
+            fn = jax.jit(
+                lambda x: jnp.pad(x, ((0, 0), (0, pad), (0, pad))),
+                out_shardings=entry_sh,
+            )
+        _BAND_BINARY_CACHE[key] = fn
+    return fn(A)
+
+
+_EXACT_DIAG_CHECK_CACHE: dict = {}
+
+
+def _exact_real_diag_check(H: jax.Array) -> tuple[bool, np.ndarray]:
+    """On-device bitwise check that ``H`` is real-diagonal, returning ``(ok, diag_real)``.
+
+    Replaces ``np.asarray(state.H_qp_dft)`` on iteration 0 so a 2-D sharded
+    ``P(None, 'x', 'y')`` carry never pulls ``(nk, nb, nb)`` to host or trips
+    multi-process non-addressable device errors.
+    """
+    if not isinstance(H, jax.Array):
+        H_np = np.asarray(H)
+        nb = int(H_np.shape[1])
+        diag = np.diagonal(H_np, axis1=1, axis2=2)
+        ok = (not np.any(H_np - diag[:, :, None] * np.eye(nb)[None])
+              and not np.any(diag.imag != 0)
+              and bool(np.all(np.isfinite(diag.real))))
+        return bool(ok), np.ascontiguousarray(diag.real, dtype=np.float64)
+    sh = getattr(H, "sharding", None)
+    sh_key = (id(sh.mesh), sh.spec) if isinstance(sh, NamedSharding) else sh
+    key = (tuple(int(s) for s in H.shape), str(H.dtype), sh_key)
+    fn = _EXACT_DIAG_CHECK_CACHE.get(key)
+    if fn is None:
+        if len(_EXACT_DIAG_CHECK_CACHE) >= 32:
+            _EXACT_DIAG_CHECK_CACHE.clear()
+        nb = int(H.shape[1])
+
+        @jax.jit
+        def fn(h):
+            diag = jnp.diagonal(h, axis1=1, axis2=2)
+            idx = jnp.arange(nb)
+            off_nz = jnp.any((idx[None, :, None] != idx[None, None, :]) & (h != 0))
+            diag_im_nz = jnp.any(jnp.imag(diag) != 0)
+            diag_bad = jnp.any(~jnp.isfinite(jnp.real(diag)))
+            return ~(off_nz | diag_im_nz | diag_bad), jnp.real(diag)
+
+        _EXACT_DIAG_CHECK_CACHE[key] = fn
+    ok_dev, diag_dev = fn(H)
+    ok_host, diag_host = jax.device_get((ok_dev, diag_dev))
+    return bool(ok_host), np.ascontiguousarray(diag_host, dtype=np.float64)
 
 
 # ---------------------------------------------------------------------------
@@ -2150,14 +2265,16 @@ def rebuild_hartree_dft_basis(inputs, U_qp, occupations_full,
     charge_ns = (int(inputs.wfn.nspinor) if include_current
                  else int(psi_G.shape[2]))
     # One density-scan shape per SC run: the rotated band count only grows
-    # (a metal's occupied count drifts map to map; Fe 4^3 map 2 recompiled).
-    from .qsgw_density import density_active_band_count
+    # with SC hold margin (max(4, ceil(10% * live))), so minor map-to-map QP
+    # occupation-tail shifts never change the compiled density scan shape.
+    from .qsgw_density import sc_density_active_band_floor
     session = getattr(inputs, "fixed_quadrature_session", None)
     rotated_floor = 0
     if session is not None:
-        rotated_floor = session["density_active_bands"] = max(
-            int(session.get("density_active_bands", 0)),
-            density_active_band_count(np.asarray(occ), np.asarray(kweights), f_spin))
+        rotated_floor = session["density_active_bands"] = sc_density_active_band_floor(
+            np.asarray(occ), np.asarray(kweights), f_spin,
+            nb_max=nb_logical,
+            previous_floor=int(session.get("density_active_bands", 0)))
     fields = rho_from_wfns(
         psi_G, occ, kweights, U=U_density, mesh=inputs.mesh_xy,
         min_active_bands=rotated_floor,
@@ -2290,54 +2407,190 @@ def _residency_census(named) -> None:
             f"1/{a.nbytes / max(local, 1):<4.0f} {spec}")
 
 
+_SIGMA_STAGE_STATS_CACHE: dict = {}
+
+
+def _sigma_stage_stats_program(sx, vh, sxc):
+    """Single fused ``@jax.jit`` reduction for :func:`_check_sigma_stage`.
+
+    Computes all finite/NaN/max-abs statistics for ``Σ_x``, ``V_H``, and
+    ``Σ_xc`` plus sign and physical-range statistics for the ``Σ_x`` diagonal
+    in ONE device program and ONE 14-scalar host read (replacing 4 sequential
+    host syncs and closing the ``Σ_c`` / ``Σ_xc`` NaN/Inf hole).
+    """
+    def _arr_key(a):
+        sh = getattr(a, "sharding", None)
+        sh_k = (id(sh.mesh), sh.spec) if isinstance(sh, NamedSharding) else sh
+        return (tuple(int(s) for s in a.shape), str(a.dtype), sh_k)
+
+    key = (_arr_key(sx), _arr_key(vh), _arr_key(sxc))
+    fn = _SIGMA_STAGE_STATS_CACHE.get(key)
+    if fn is not None:
+        return fn
+    if len(_SIGMA_STAGE_STATS_CACHE) >= 32:
+        _SIGMA_STAGE_STATS_CACHE.clear()
+
+    def _finite_triple(arr):
+        if int(arr.size) == 0:
+            z = jnp.float64(0.0)
+            return z, z, z
+        if jnp.iscomplexobj(arr):
+            re, im = jnp.real(arr), jnp.imag(arr)
+            finite = jnp.isfinite(re) & jnp.isfinite(im)
+            isnan = jnp.isnan(re) | jnp.isnan(im)
+        else:
+            finite = jnp.isfinite(arr)
+            isnan = jnp.isnan(arr)
+        mag = jnp.where(finite, jnp.abs(arr), 0.0)
+        return (
+            jnp.sum(~finite).astype(jnp.float64),
+            jnp.sum(isnan).astype(jnp.float64),
+            jnp.max(mag).astype(jnp.float64),
+        )
+
+    @jax.jit
+    def fn(sigma_x, v_h, sigma_xc):
+        sx_bad, sx_nan, sx_max = _finite_triple(sigma_x)
+        vh_bad, vh_nan, vh_max = _finite_triple(v_h)
+        sxc_bad, sxc_nan, sxc_max = _finite_triple(sigma_xc)
+        sig_x_diag_ev = jnp.real(jnp.diagonal(sigma_x, axis1=1, axis2=2)) * RYD_TO_EV
+        if int(sig_x_diag_ev.size) == 0:
+            z = jnp.float64(0.0)
+            diag_n_pos = diag_min = diag_max = diag_n_oor = diag_n_nf = z
+        else:
+            diag_n_pos = jnp.sum(sig_x_diag_ev > 0.0).astype(jnp.float64)
+            diag_min = jnp.min(sig_x_diag_ev).astype(jnp.float64)
+            diag_max = jnp.max(sig_x_diag_ev).astype(jnp.float64)
+            diag_n_oor = jnp.sum((sig_x_diag_ev < -200.0) | (sig_x_diag_ev > 0.0)).astype(jnp.float64)
+            diag_n_nf = jnp.sum(~jnp.isfinite(sig_x_diag_ev)).astype(jnp.float64)
+        return jnp.stack([
+            sx_bad, sx_nan, sx_max,
+            vh_bad, vh_nan, vh_max,
+            sxc_bad, sxc_nan, sxc_max,
+            diag_n_pos, diag_min, diag_max, diag_n_oor, diag_n_nf,
+        ])
+
+    _SIGMA_STAGE_STATS_CACHE[key] = fn
+    return fn
+
+
 def _check_sigma_stage(sigma_result: SigmaResult, *, print_fn) -> None:
-    """The Σ stage gates, once per SC iteration.
+    """The Σ stage gates, once per SC iteration, in ONE fused host sync.
 
-    ``gw_jax`` applies these four to the Σ it builds, inside
-    ``if qp_solver is not QPSolver.SELF_CONSISTENT:`` — so the ONE path
-    that rebuilds Σ_x in a rotated band basis, 2·max_iter + 1 times, was
-    the one path with no gate on it.  They belong here rather than there
-    anyway: they are per-iteration invariants, and the SC loop is the
-    place a band-index or conjugation slip can enter, because it is the
-    only place the Σ basis is not the DFT one.  Spelling is deliberately
-    identical to ``gw_jax``'s so there is one set of messages to grep.
+    Collapses the four sequential device reductions (``Σ_x`` finite, ``V_H``
+    finite, ``Σ_x`` diagonal negative sign, ``Σ_x`` diagonal in ``[-200, 0]``
+    eV) plus an explicit NaN/Inf check on ``sigma_xc_kij_ry`` (catching NaN/Inf
+    confined to ``Σ_c``) into ONE cached fused ``@jax.jit`` reduction and ONE
+    14-scalar ``jax.device_get`` host read.
 
-    Σ_x[i,i] = −Σ_{m∈occ} ⟨im|V|mi⟩ is a negative-definite quadratic form
-    in a positive-semidefinite kernel, so the sign and the −200…0 eV
-    bracket hold in ANY orthonormal band basis; nothing here assumes the
-    DFT one.  The bracket is loose on purpose (bare exchange runs
-    −40…−5 eV on the production decks): it catches a unit or
-    basis-normalisation slip, not physics.
-
-    COST.  Four device reductions to ≤ 4 scalars, hence four host syncs
-    per iteration.  The iteration already synchronises three times
-    (``eigvalsh_kshard``, the k-star spread, the scissor's ``np.asarray``
-    of the H diagonal), so this adds reductions, not a new class of
-    stall.  The diagonal is taken ON DEVICE: ``gw_jax`` writes
-    ``np.diagonal(np.asarray(sigma_x))``, which pulls the whole
-    (nk, nb, nb) to the host — 9.2 GB at nk=144/nb=2000 — and that would
-    be the most expensive thing in the iteration.
-
-    NOT applied here: ``average_within_degenerate_sets``.  It needs the
-    band energies on the host and only narrows the diagonal's spread, so
-    omitting it makes both gates harder to pass, never easier.
-
-    NOT covered: a NaN confined to Σ_c.  It reaches ``sigma_xc_kij_ry``
-    but not ``sigma_x_kij_ry``, and the accelerator's ``res <= tol`` is
-    False for NaN, so such a run still costs the full ``maxit``.  Stated
-    because it is the remaining hole on this surface, not because it is
-    fixed here.
+    A non-finite ``sigma_xc_kij_ry`` is always refused with
+    :class:`common.sanity.NonFiniteResultError` (unless
+    ``LORRAX_ALLOW_NONFINITE_RESULT=1`` is set), preventing a NaN ``Σ_c`` from
+    burning the remaining ``max_iter`` budget.  Message spellings remain
+    identical to ``common.sanity`` / ``gw_jax``.
     """
     from common import sanity
 
-    sanity.check_finite("Σ_x", sigma_result.sigma_x_kij_ry, print_fn=print_fn)
-    sanity.check_finite("V_H", sigma_result.v_h_kij_ry, print_fn=print_fn)
-    sig_x_diag_ev = jnp.real(jnp.diagonal(
-        sigma_result.sigma_x_kij_ry, axis1=1, axis2=2)) * RYD_TO_EV
-    sanity.check_sign("Σ_x diagonal (eV)", sig_x_diag_ev,
-                      expect="negative", print_fn=print_fn)
-    sanity.check_in_range("Σ_x diagonal (eV)", sig_x_diag_ev,
-                          -200.0, 0.0, unit="eV", print_fn=print_fn)
+    sx = sigma_result.sigma_x_kij_ry
+    vh = sigma_result.v_h_kij_ry
+    sxc = sigma_result.sigma_xc_kij_ry
+
+    any_jax = any(
+        isinstance(a, jax.Array) or hasattr(a, "addressable_shards")
+        for a in (sx, vh, sxc)
+    )
+    if any_jax:
+        sx_j = sx if isinstance(sx, jax.Array) else jnp.asarray(sx)
+        vh_j = vh if isinstance(vh, jax.Array) else jnp.asarray(vh)
+        sxc_j = sxc if isinstance(sxc, jax.Array) else jnp.asarray(sxc)
+        stats = _sigma_stage_stats_program(sx_j, vh_j, sxc_j)(sx_j, vh_j, sxc_j)
+        vals = np.asarray(jax.device_get(stats), dtype=np.float64)
+        (
+            sx_bad, sx_nan, sx_max,
+            vh_bad, vh_nan, vh_max,
+            sxc_bad, sxc_nan, sxc_max,
+            diag_n_pos, diag_min, diag_max, diag_n_oor, diag_n_nf,
+        ) = (float(v) for v in vals)
+        sx_size, vh_size, sxc_size = int(sx_j.size), int(vh_j.size), int(sxc_j.size)
+        diag_size = int(sx_j.shape[0]) * int(min(sx_j.shape[1], sx_j.shape[2]))
+    else:
+        def _host_triple(a):
+            arr = np.asarray(a)
+            if arr.size == 0:
+                return 0.0, 0.0, 0.0, 0
+            fin = np.isfinite(arr.real) & (
+                np.isfinite(arr.imag) if np.iscomplexobj(arr) else True)
+            nan = np.isnan(arr.real) | (
+                np.isnan(arr.imag) if np.iscomplexobj(arr) else False)
+            nbad = int(np.count_nonzero(~fin))
+            mabs = float(np.abs(arr[fin]).max()) if nbad < arr.size else 0.0
+            return float(nbad), float(np.count_nonzero(nan)), mabs, int(arr.size)
+
+        sx_bad, sx_nan, sx_max, sx_size = _host_triple(sx)
+        vh_bad, vh_nan, vh_max, vh_size = _host_triple(vh)
+        sxc_bad, sxc_nan, sxc_max, sxc_size = _host_triple(sxc)
+        diag = np.real(np.diagonal(np.asarray(sx), axis1=1, axis2=2)) * RYD_TO_EV
+        diag_size = int(diag.size)
+        if diag_size == 0:
+            diag_n_pos = diag_min = diag_max = diag_n_oor = diag_n_nf = 0.0
+        else:
+            diag_n_pos = float(np.count_nonzero(diag > 0.0))
+            diag_min = float(np.min(diag))
+            diag_max = float(np.max(diag))
+            diag_n_oor = float(np.count_nonzero((diag < -200.0) | (diag > 0.0)))
+            diag_n_nf = float(np.count_nonzero(~np.isfinite(diag)))
+
+    # Explicit NaN/Inf gate on sigma_xc_kij_ry (always enforced; refuses unless
+    # LORRAX_ALLOW_NONFINITE_RESULT=1 is explicitly set, matching refuse_nonfinite).
+    if int(sxc_bad) > 0 and sxc_size > 0:
+        msg = (
+            f"Σ_xc contains {int(sxc_bad)} non-finite entries of {sxc_size} "
+            f"({int(sxc_nan)} NaN, {int(sxc_bad) - int(sxc_nan)} Inf); largest "
+            f"finite magnitude {sxc_max:.6e}.  This object is a RESULT, so the "
+            f"run is refused rather than continuing the SC loop with NaN/Inf."
+        )
+        allow_env = os.environ.get("LORRAX_ALLOW_NONFINITE_RESULT", "").strip().lower()
+        if allow_env in ("1", "true", "yes", "on"):
+            sanity.warn(
+                msg + "  Continuing anyway: LORRAX_ALLOW_NONFINITE_RESULT is set.",
+                print_fn=print_fn,
+            )
+        else:
+            text = f"  *** LORRAX SANITY FAILURE: {msg} ***"
+            try:
+                print_fn(text)
+            except Exception:
+                print(text, flush=True)
+            raise sanity.NonFiniteResultError(
+                msg + "  Set LORRAX_ALLOW_NONFINITE_RESULT=1 to continue for forensics."
+            )
+
+    if not sanity.sanity_enabled():
+        return
+
+    sanity.report_finite_stats(
+        "Σ_x", (int(sx_bad), int(sx_nan), float(sx_max), sx_size), print_fn=print_fn)
+    sanity.report_finite_stats(
+        "V_H", (int(vh_bad), int(vh_nan), float(vh_max), vh_size), print_fn=print_fn)
+    if diag_size > 0:
+        if int(diag_n_pos):
+            sanity.warn(
+                f"Σ_x diagonal (eV): {int(diag_n_pos)} of {diag_size} entries are not "
+                f"negative (worst {diag_max:.6f}).  This quantity is negative by "
+                f"construction — suspect a sign, conjugation or band-index slip.",
+                print_fn=print_fn,
+            )
+        if int(diag_n_nf):
+            sanity.warn(
+                f"Σ_x diagonal (eV) contains {int(diag_n_nf)} non-finite entries.",
+                print_fn=print_fn,
+            )
+        elif int(diag_n_oor):
+            sanity.warn(
+                f"Σ_x diagonal (eV): {int(diag_n_oor)} of {diag_size} entries outside the physical "
+                f"window [-200, 0] eV (observed range [{diag_min:.4f}, {diag_max:.4f}] eV).",
+                print_fn=print_fn,
+            )
 
 
 def _report_extrapolation_eqp_shift(
@@ -2972,11 +3225,9 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
         # non-zero and falls through to eigh.  ``.real`` on the diagonal is
         # exact for the only producer of iteration 0
         # (``make_initial_state_from_dft`` writes a real diagonal).
-        H_np = np.asarray(state.H_qp_dft)
-        nb = H_np.shape[1]
-        diag = np.diagonal(H_np, axis1=1, axis2=2)
-        if not np.any(H_np - diag[:, :, None] * np.eye(nb)[None]):
-            E_np = np.ascontiguousarray(diag.real)
+        is_exact_diag, E_np = _exact_real_diag_check(state.H_qp_dft)
+        nb = int(state.H_qp_dft.shape[1])
+        if is_exact_diag:
             # Map 0 started from DFT, not from an external QP seed, IS the
             # one-shot: its full-BZ energies are the DFT table itself (used
             # below), not the star broadcast of it.  Exact test: the carried
@@ -3013,67 +3264,36 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
                 specs=((rotation_spec, 1), (rotation_spec, 2)))
             U_qp = device_put_process_local(
                 pad_square(np.broadcast_to(
-                    np.eye(nb, dtype=np.complex128), H_np.shape),
+                    np.eye(nb, dtype=np.complex128), tuple(state.H_qp_dft.shape)),
                     rotation_axis, pad_diagonal=1.0),
                 NamedSharding(inputs.mesh_xy, rotation_spec))
             # Match distributed_eigh_bands' logical return seam while
             # preserving an exact identity in degenerate DFT subspaces.
             U_qp = U_qp[:, :nb, :nb]
     if E_qp_ry is None:
-        # TWO INDEPENDENT DECISIONS, and they used to be one condition.
-        #
-        # (a) WHICH EIGH -- a LAYOUT question, answered by
-        # ``_resolve_sc_eigh`` from ``config.sc.eigh``.  distrib_la's
-        # native ``batch_reshard`` route gives each device nk/P of the
-        # per-k diagonalisations but still lands one WHOLE (nb, nb) tile on
-        # one device -- 1.6 GB at nb=1e4; its distributed backend spreads
-        # each tile over the mesh instead (owner ruling 2026-08-04:
-        # robustness at 1e4+ bands over speed at 1e3, where the native
-        # batch wins by ~ndev).  Until
-        # 2026-08-05 the distributed one was reachable ONLY by turning on
-        # ``density_self_consistent``, a physics knob then defaulting to False
-        # for scalar QSGW,
-        # so the default -- and only shipped -- configuration had no way
-        # to ask for it.
-        #
-        # (b) WHICH E_F RULE -- a PHYSICS question, and it stays with
-        # ``density_self_consistent``: the k-weighted step routine there,
-        # the fixed-band-cut midgap otherwise.  Moving it would change
-        # numbers; moving (a) does not.
-        #
-        # Both distrib_la routes return U at ``band_rotation_spec``, so
-        # everything below is layout-blind.  The k-batched one used to
-        # allgather U back to replicated by default; every consumer here
-        # is a device-side rotation that either wants
-        # ``band_rotation_spec`` outright (``qsgw_density.rotate_bands``)
-        # or reshards from whatever it is given (``rotate_wavefunctions``
-        # for its two-face GEMMs), and the two matrix rotations
-        # (``_rotate_to_dft_basis`` and ``sigma_dispatch``'s V_H basis
-        # change) contract in this layout through
-        # ``qsgw_density.rotate_band_matrix``.  Per-rank U drops by px·py
-        # — 4.00 MiB → 1.00 MiB at nk=16/nb=128 on a 2×2 mesh (job
-        # 7889423), and it is the (nk, nb, nb) object that reaches 9.2 GB
-        # at nb=2000/nk=144.
-        nb_carry = int(state.H_qp_dft.shape[1])
-        eigh_kind = _resolve_sc_eigh(
-            nb_carry, inputs.mesh_xy, inputs.config,
-            print_fn=inputs.print_fn, nk=int(state.H_qp_dft.shape[0]))
-        # ``<= 1``, NOT ``== 0``.  Iteration 0 reaches this block only when
-        # the carry is not exactly diagonal, which the canonical
-        # ``make_initial_state_from_dft`` never produces — so an
-        # ``== 0`` guard printed nothing on any real run (job 7890020,
-        # every arm).  Iteration 1 is the first that actually runs an
-        # eigh; both are allowed so a non-canonical initial carry still
-        # reports.
-        if state.iteration <= 1:
-            log.debug(
-                f"    SC eigh: {eigh_kind} (nb={nb_carry}, one (nb, nb) tile "
-                f"= {nb_carry * nb_carry * 16 / 2**20:.2f} MiB, "
-                f"route from linalg: "
-                f"{getattr(getattr(inputs.config, 'sc', None), 'eigh', 'auto')})")
-        E_qp_ry, U_qp = _sc_eigh_bands(
-            state.H_qp_dft, kind=eigh_kind, mesh_xy=inputs.mesh_xy,
-            config=inputs.config)
+        if state.input_eigensystem is not None:
+            E_qp_ry, U_qp = state.input_eigensystem
+        else:
+            nb_carry = int(state.H_qp_dft.shape[1])
+            eigh_kind = _resolve_sc_eigh(
+                nb_carry, inputs.mesh_xy, inputs.config,
+                print_fn=inputs.print_fn, nk=int(state.H_qp_dft.shape[0]))
+            # ``<= 1``, NOT ``== 0``.  Iteration 0 reaches this block only when
+            # the carry is not exactly diagonal, which the canonical
+            # ``make_initial_state_from_dft`` never produces — so an
+            # ``== 0`` guard printed nothing on any real run (job 7890020,
+            # every arm).  Iteration 1 is the first that actually runs an
+            # eigh; both are allowed so a non-canonical initial carry still
+            # reports.
+            if state.iteration <= 1:
+                log.debug(
+                    f"    SC eigh: {eigh_kind} (nb={nb_carry}, one (nb, nb) tile "
+                    f"= {nb_carry * nb_carry * 16 / 2**20:.2f} MiB, "
+                    f"route from linalg: "
+                    f"{getattr(getattr(inputs.config, 'sc', None), 'eigh', 'auto')})")
+            E_qp_ry, U_qp = _sc_eigh_bands(
+                state.H_qp_dft, kind=eigh_kind, mesh_xy=inputs.mesh_xy,
+                config=inputs.config)
 
         if inputs.material_class == "metal":
             # The full current ladder below owns the fixed-N FD solve.  A
@@ -3429,6 +3649,12 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
             f"Hartree from iteration {state.iteration} orbitals "
             f"(E_F = {exact_hartree_dft.efermi_ry:.6f} Ry)")
 
+    # Bind SC Matsubara bandwidth hold session (+4 eV pad, gw.w_isdf.matsubara_rule)
+    # whenever max_iter > 1 (fixed_quadrature_session is not None); one-shot keeps None.
+    inputs.meta.matsubara_rule_session = (
+        None if inputs.fixed_quadrature_session is None
+        else inputs.fixed_quadrature_session.setdefault("matsubara", {}))
+
     if inputs.config.sigma.w_model == "tangential":
         from .tangential_recipe import (
             SUPPORT_READ_PAD_EV, bind_tangential_census, resolve_tangential_recipe,
@@ -3460,11 +3686,12 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
         inputs.meta.tangential_response_rules = (
             None if inputs.fixed_quadrature_session is None else
             inputs.fixed_quadrature_session.setdefault("chi", {}))
-        # Map 1 records the model's Kmax and later maps keep at least it, so
-        # the store and its readers keep one column extent
-        # (tangential_store._k_extent); map 0 is the one-shot's exact Kmax.
+        # Pre-seed tangential_k_capacity from map 0 onward when max_iter > 1
+        # (fixed_quadrature_session is not None) so map 1 reuses the exact same
+        # store, SlabIO, digest, and Sigma-window shapes with zero new XLA
+        # compiles.  One-shot runs (max_iter == 1) leave this None (exact Kmax).
         inputs.meta.tangential_k_capacity = (
-            None if inputs.fixed_quadrature_session is None or int(state.iteration) == 0
+            None if inputs.fixed_quadrature_session is None
             else inputs.fixed_quadrature_session.setdefault("tangential_k_capacity", {}))
         # The CT round's retained CC/TT span widths (tangential_sectors.cross_span_widths),
         # held from map 0 on, so no later round or map recompiles CT below them.
@@ -4007,7 +4234,8 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
     # degenerate-block mean depends on the arbitrary DFT basis within that
     # block and can create symmetry breaking in the next SC state. BGW
     # diagonal averaging belongs to the one-shot/output convention.
-    H_qp_dft_full = inputs.kin_ion_dft + delta_h_dft
+    H_qp_dft_full = _band_sharded_add(
+        inputs.kin_ion_dft, delta_h_dft, inputs.mesh_xy)
     n_frozen_core = int(inputs.config.sc.frozen_core_bands)
     if n_frozen_core > 0:
         # Owner 2026-09-23 (CrI3): semicore off the Sigma grid is not updated
@@ -4046,7 +4274,8 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
                 if transverse is None else
                 _add_exact_four_current_hartree(
                     delta_h_dft_n3, scalar, transverse))
-        H_n3 = inputs.kin_ion_dft + delta_h_dft_n3
+        H_n3 = _band_sharded_add(
+            inputs.kin_ion_dft, delta_h_dft_n3, inputs.mesh_xy)
         if semicore_pin is not None:
             H_n3 = _pin_semicore_block_to_dft(H_n3, e_dft_loop_ry, semicore_pin)
         _report_extrapolation_eqp_shift(
@@ -4149,6 +4378,7 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
             ),
             exact_hartree_dft=exact_hartree_dft,
         ),
+        input_eigvals_ry=np.asarray(E_qp_ry, dtype=np.float64),
     )
     if inputs.config.compute_mode.is_dynamic:
         # This map's Z at each identity's own input energy: the next map's
@@ -4619,7 +4849,12 @@ def _protected_residual_norms(H_out, H_in, mask_kn, eigvalsh_kshard):
     Computed on device; only the two scalars reach the host.
     ``eigvalsh_kshard`` Hermitises ``P f P`` before it solves.
     """
-    fp = _masked_residual_mev(H_out, H_in, np.asarray(mask_kn, dtype=bool))
+    mask_arr = np.asarray(mask_kn, dtype=bool)
+    sh = getattr(H_out, "sharding", None)
+    if isinstance(sh, NamedSharding):
+        mask_arr = device_put_process_local(
+            mask_arr, NamedSharding(sh.mesh, P(None, None)))
+    fp = _masked_residual_mev(H_out, H_in, mask_arr)
     spec = float(np.abs(np.asarray(eigvalsh_kshard(fp))).max())
     # k-sharded fp: the cross-rank part of the sum in rank order (placement-independent bits)
     frob = float(jnp.sqrt(ordered_sum(jnp.abs(fp) ** 2)))
@@ -5160,7 +5395,9 @@ def _held_session(session):
         for key, value in d.items():
             if key == "rules" and isinstance(value, dict):
                 out[key] = {name: held(entry) for name, entry in value.items()}
-            elif not (parent == "chi" and key == "frequency"):
+            elif key == "matsubara" or (parent == "chi" and key == "frequency"):
+                continue
+            else:
                 out[key] = strip(value, key) if isinstance(value, dict) else value
         return out
     return strip(session)
@@ -5377,11 +5614,12 @@ def run_self_consistency(
     if max_iter == 1:
         state_new = gw_iteration_map(state_init, inputs)
         e_initial_ev = (
-            np.asarray(eigvalsh_kshard(state_init.H_qp_dft)) * RYD_TO_EV)
-        e_new_ev = (
-            np.asarray(eigvalsh_kshard(state_new.H_qp_dft)) * RYD_TO_EV)
-        rms = float(np.sqrt(np.mean((e_new_ev - e_initial_ev) ** 2)))
+            np.asarray(state_new.input_eigvals_ry, dtype=np.float64) * RYD_TO_EV
+            if state_new.input_eigvals_ry is not None
+            else np.asarray(eigvalsh_kshard(state_init.H_qp_dft)) * RYD_TO_EV)
         out_eig = _map_output_eigensystem(inputs, state_new)
+        e_new_ev = np.asarray(out_eig[0], dtype=np.float64) * RYD_TO_EV
+        rms = float(np.sqrt(np.mean((e_new_ev - e_initial_ev) ** 2)))
         verdict, state_new = _sc_identity_for_call(
             inputs, state_new, e_initial_ev, e_new_ev, {}, cutoff_ev=tol_ev,
             u_out=out_eig[1])
@@ -5534,7 +5772,7 @@ def _run_anderson(
     #
     # An nb that already divides pads by zero rows: ``pad_axis`` returns
     # the SAME array, so the production path is byte-identical to before.
-    from runtime.padding import pad_square, padded_axis
+    from runtime.padding import padded_axis
 
     spec = _band_rotation_spec()
     px, py = (int(mesh.shape[a]) for a in mesh.axis_names)
@@ -5550,13 +5788,10 @@ def _run_anderson(
     band_div = band_axis.divisor
     nb_pad = band_axis.carrier
 
-    def _pad_bands(A):
-        return pad_square(A, band_axis, axes=(1, 2))
-
     entry_sh = NamedSharding(mesh, spec)
-    x0 = jax.device_put(_pad_bands(H0), entry_sh)
+    x0 = _to_entry_sharded(H0, nb, nb_pad, entry_sh)
     # MEASURED, not derived from the shape and the mesh.  A
-    # ``device_put`` that fell back to replicated would print the full
+    # placement that fell back to replicated would print the full
     # size here, and that is the failure mode that would make this a
     # silent no-op.
     local_b = sum(sh.data.nbytes for sh in x0.addressable_shards)
@@ -5570,24 +5805,53 @@ def _run_anderson(
         f"{2.0 * history_depth * x0.nbytes / 2**30:.4f} GiB global / "
         f"{2.0 * history_depth * local_b / 2**30:.4f} GiB here")
 
-    # THE SEAM, and the only reshard in the loop.  History entries live at
-    # ``entry_sh`` at the PADDED band extent; ``gw_iteration_map`` needs the
-    # carry REPLICATED at the LOGICAL one.  The band extent is the only
-    # thing that crosses this seam — nk never changes, and at nb_pad == nb
-    # both directions collapse to exactly the pre-pad spelling.
-    def _to_carry(A):
-        # REPLICATED BY DESIGN (TASTE 1: bounded by the Sigma window): one
-        # 16 * nk * nb^2 B carry per device on the loop's k-set -- 16 MB at
-        # CrI3 16x16 (star wedge 30, nb 183), 33 MB at VI3 12x12 (144, 120),
-        # 9.2 GB at the nk 144 / nb 2000 envelope point.
-        return _place(A if nb_pad == nb else A[:, :nb, :nb], mesh)
+    # 2-D BAND-SHARDED CARRY SEAM.  When nb_pad == nb (divisible band window,
+    # e.g. nb = 10,000), H, delta_h, and Anderson history stay 2-D sharded at
+    # P(None, 'x', 'y') end-to-end with zero gather->reshard ping-pong.
+    from .qsgw_density import _hermitise_on_band_grid
 
-    def _to_entry(A):
-        return jax.device_put(_pad_bands(A), entry_sh)
+    def _to_carry_herm(A):
+        # Hermitise on the 2-D band grid via transpose_xy (zero all-gather)
+        # before any logical slice; when nb_pad == nb this stays P(None,'x','y').
+        H_h = _hermitise_on_band_grid(A, mesh)
+        return H_h if nb_pad == nb else H_h[:, :nb, :nb]
+
+    # Build the 2-D sharded Anderson metric on device from (nk,) weights and
+    # (nk, nb_pad) mask (never allocating a 3-D host array, and updating only
+    # when the active mask changes -> 0 H2D copies in steady state).
+    rep1 = NamedSharding(mesh, P(None))
+    rep2 = NamedSharding(mesh, P(None, None))
+    metric_k_1d_dev = device_put_process_local(
+        np.ascontiguousarray(metric_k.reshape(int(x0.shape[0])), dtype=np.float64),
+        rep1,
+    )
+
+    @jax.jit(out_shardings=entry_sh)
+    def _build_metric_sharded(w_k, mask_pad_kn):
+        m_f = mask_pad_kn.astype(jnp.float64)
+        return w_k[:, None, None] * (m_f[:, :, None] * m_f[:, None, :])
+
+    _metric_dev: list = [None]
+    _metric_mask_prev: list = [None]
+
+    def _refresh_metric(mask_kn: np.ndarray) -> None:
+        mask_b = np.ascontiguousarray(mask_kn, dtype=bool)
+        if (_metric_mask_prev[0] is not None
+                and np.array_equal(mask_b, _metric_mask_prev[0])):
+            return
+        _metric_mask_prev[0] = mask_b.copy()
+        if nb_pad == nb:
+            mask_pad = mask_b
+        else:
+            mask_pad = np.zeros((int(x0.shape[0]), nb_pad), dtype=bool)
+            mask_pad[:, :nb] = mask_b
+        _metric_dev[0] = _build_metric_sharded(
+            metric_k_1d_dev, device_put_process_local(mask_pad, rep2))
 
     # Bookkeeping for per-iteration printing + final SCOutputs capture.
-    _e_history: list[np.ndarray] = [
-        np.asarray(eigvalsh_kshard(H0)) * RYD_TO_EV]
+    # _e_history[0] is populated lazily from call 0's reused E_in (avoiding a
+    # redundant pre-loop eigvalsh(H0) on both fresh and resumed runs).
+    _e_history: list[np.ndarray] = []
     _last_outputs: list = [None]
     _last_input_H: list = [None]
     _last_verdict: list[ConvergenceVerdict | None] = [None]
@@ -5620,17 +5884,10 @@ def _run_anderson(
         return (tuple(sess.get("omega_grid_ev", ())), tuple(counts))
 
     def residual_fn(H_in: jnp.ndarray) -> jnp.ndarray:
-        # SHARDED IN, REPLICATED CARRY, SHARDED OUT.  The gather is one
-        # (nk, nb, nb) per call and is the price of the map's replicated
-        # carry; the residual goes straight back to the entry layout, so the
-        # history never holds a replicated copy.
-        H = _to_carry(H_in)
-        # The mixing combinations don't preserve Hermitisation
-        # exactly (numeric drift); re-Hermitise before feeding the
-        # iteration map so eigh stays well-defined.
-        H = 0.5 * (H + jnp.conj(jnp.swapaxes(H, -1, -2)))
+        # 2-D BAND-SHARDED IN, 2-D BAND-SHARDED CARRY, 2-D BAND-SHARDED OUT
+        # when nb_pad == nb (zero gather->reshard ping-pong).
+        H = _to_carry_herm(H_in)
         _last_input_H[0] = H
-        E_in = np.asarray(eigvalsh_kshard(H)) * RYD_TO_EV
         # DROP ITERATION i-1's SigmaResult BEFORE BUILDING ITERATION i's.
         # ``gw_iteration_map`` reads ``state.iteration`` and
         # ``state.H_qp_dft`` and nothing else, so the previous result was
@@ -5654,20 +5911,29 @@ def _run_anderson(
         if _map_event[0]:
             _record_sc(inputs, f"    SC map event at call {_iter_idx[0]}: "
                                "sampled grid or Sigma rule set changed")
+        # Reuse the input spectrum computed by gw_iteration_map's one eigh
+        # (cutting input eigensolves from 2 -> 1 per map).
+        if state_out.input_eigvals_ry is not None:
+            E_in = np.asarray(state_out.input_eigvals_ry, dtype=np.float64) * RYD_TO_EV
+        else:
+            E_in = np.asarray(eigvalsh_kshard(H)) * RYD_TO_EV
+        if not _e_history:
+            _e_history.append(E_in.copy())
         _last_outputs[0] = state_out.outputs
         _partition[0] = _state_partition(state_out, inputs)
         metric_partition = _partition_on_loop(_partition[0], inputs)
         metric_mask = np.broadcast_to(np.asarray(
             metric_partition.protected_mask | metric_partition.in_range_mask,
             dtype=bool), (int(x0.shape[0]), nb))
-        _metric_np[:, :nb, :nb] = metric_k * (metric_mask[:, :, None] * metric_mask[:, None, :])
+        _refresh_metric(metric_mask)
         _occ_state[0] = state_out.occupation_state
         _head_surface_weight[0] = state_out.head_surface_weight_kn
         _tail_z[0] = state_out.tail_z_kn
-        # Track per-call eigenvalue RMS so the user sees progress in the
-        # same shape the linear path prints.
-        E_new = np.asarray(eigvalsh_kshard(state_out.H_qp_dft)) * RYD_TO_EV
+        # Reuse _out_eig[0] for E_new instead of re-diagonalizing
+        # state_out.H_qp_dft twice (cutting output eigensolves from 2 -> 1;
+        # total per-map Hamiltonian eigensolves cut from 4 -> 2).
         _out_eig = _map_output_eigensystem(inputs, state_out)
+        E_new = np.asarray(_out_eig[0], dtype=np.float64) * RYD_TO_EV
         # THE CRITERION: the fixed-point residual of THIS call, output
         # against that same call's input.  Not the difference between
         # successive accepted iterates -- under Anderson the accepted
@@ -5768,7 +6034,8 @@ def _run_anderson(
                         convergence_verdict=_verdict,
                         map_output_ev=E_new),
                 _verdict)
-        return _to_entry(state_out.H_qp_dft - H)
+        return _band_sharded_sub_to_entry(
+            state_out.H_qp_dft, H, nb, nb_pad, entry_sh)
 
     # THE SOLVER HAS NO STOPPING AUTHORITY.  ``tol=0.0`` below is not a
     # disarmed threshold; it is the statement that this solver's job is
@@ -5813,16 +6080,13 @@ def _run_anderson(
     _fit_mask = np.broadcast_to(
         np.asarray(_init_partition.protected_mask, bool)
         | np.asarray(_init_partition.in_range_mask, bool), (int(x0.shape[0]), nb))
-    _nbp = int(x0.shape[-1])
-    # anderson_nojit consumes this caller-owned array at each weighting call.
-    # Refresh it after classification; the same current identity block then
-    # weights every history entry in that solve. Padded entries stay zero.
-    _metric_np = np.zeros((int(x0.shape[0]), _nbp, _nbp), dtype=np.float64)
-    _metric_np[:, :nb, :nb] = metric_k * (_fit_mask[:, :, None] * _fit_mask[:, None, :])
+    # Build the 2-D sharded metric on device once; _refresh_metric skips all
+    # rebuilds/transfers whenever the active identity mask is unchanged.
+    _refresh_metric(_fit_mask)
     log.debug(
         "  SC Anderson metric: full-grid star-weighted Gram over the per-k "
-        "non-scissored DFT identity block; masks refreshed after each map, "
-        "scissored rows follow the map")
+        "non-scissored DFT identity block; 2-D sharded on device, masks "
+        "refreshed only on change, scissored rows follow the map")
 
     # THE CHECKPOINT (docs/self_consistency.md §8): after every unconverged
     # map, the solver state and this loop's carry, so a fresh process handed
@@ -5901,7 +6165,7 @@ def _run_anderson(
             tol=0.0,   # the driver's criterion decides convergence, not ||f||
             print_fn=lambda line: _record_sc(inputs, line),
             entry_sharding=entry_sh,
-            metric=_metric_np,
+            metric=lambda: _metric_dev[0],
             resume=acc_resume,
             on_eval=_checkpoint,
         )
@@ -6628,6 +6892,18 @@ def run_sc_driver(
             # sharded, and it is the same (nk, nb, nb) object as U.
             kin_ion = kstar.select(kin_ion)
 
+    # Keep kin_ion_dft 2-D band-sharded P(None, 'x', 'y') when divisible so
+    # kin_ion_dft + delta_h_dft stays 2-D sharded throughout the SC loop.
+    kin_sh = _carry_sharding(nb_active, mesh_xy)
+    if isinstance(kin_ion, jax.Array):
+        if getattr(kin_ion, "sharding", None) != kin_sh:
+            from ffi import _services
+            _services.ensure_on_path()
+            from distrib_la import ensure_sharding
+            kin_ion = ensure_sharding(kin_ion, kin_sh)
+    else:
+        kin_ion = device_put_process_local(np.asarray(kin_ion), kin_sh)
+
     parallel_transport = load_head_velocity_source(
         config, input_dir, mesh=mesh_xy, sym=sym, wfn=wfn, meta=meta,
         material_class=material_class, print_fn=print_fn)
@@ -6940,7 +7216,7 @@ def run_sc_driver(
     def _rotate_final(O):
         if static_axis is not None and static_axis.pad:
             O = pad_square(O, static_axis)
-        out = _rotate_to_dft_basis(O, U, mesh=mesh_xy)
+        out = _rotate_to_dft_basis(O, U, mesh=mesh_xy, replicated=True)
         if static_axis is not None and static_axis.pad:
             out = strip_axis(strip_axis(out, static_axis, axis=-1),
                              static_axis, axis=-2)

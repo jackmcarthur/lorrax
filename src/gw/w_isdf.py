@@ -2676,8 +2676,14 @@ MATSUBARA_OCCUPATION_TOLERANCE = 1e-10
 #: (CT/TT) enter the same producer through this argument.
 MATSUBARA_VERTICES = ("charge",)
 
+#: SC hold bandwidth margin (eV) added to :func:`matsubara_rule` on SC runs so
+#: minor map-to-map QP bandwidth drift reuses the same tau node count with zero
+#: kernel recompiles.  One-shot GW runs with zero padding.
+MATSUBARA_HOLD_PAD_EV = 4.0
 
-def matsubara_rule(wfns, occupation_state, nu_indices, *, rel_tol):
+
+def matsubara_rule(wfns, occupation_state, nu_indices, *, rel_tol,
+                   bandwidth_pad_ev: float = 0.0, hold_session: dict | None = None):
     """Resolve beta, mu, the live band count and the service tau rule for one occupation state.
 
     Returns ``(beta, mu, live_stop, rule)``.  ``beta = 1 / smearing_width_ry`` of a
@@ -2685,8 +2691,16 @@ def matsubara_rule(wfns, occupation_state, nu_indices, *, rel_tol):
     (``slices.cond.stop``); the rule is ``minimax.matsubara_response_rule`` over
     the live bandwidth.  Refuses any family but Fermi-Dirac and an occupation
     table that is not Fermi-Dirac at that (mu, beta).
+
+    When ``hold_session`` (an SC quadrature session dict) is provided, the first
+    map pads the bandwidth by ``MATSUBARA_HOLD_PAD_EV`` (4 eV) and caches the
+    certified rule; subsequent maps whose live bandwidth stays within the held
+    bandwidth reuse the exact rule (preserving ``len(rule["t"])`` and avoiding
+    XLA recompiles).  One-shot calls (``hold_session=None, bandwidth_pad_ev=0``)
+    are unchanged.
     """
     import minimax
+    from common.units import RYD_TO_EV
 
     family = getattr(occupation_state, "smearing_family", None)
     if family != "fd":
@@ -2721,8 +2735,19 @@ def matsubara_rule(wfns, occupation_state, nu_indices, *, rel_tol):
             f"  want: <= {MATSUBARA_OCCUPATION_TOLERANCE!r}\n"
             "  why:  the tau factors are rebuilt from energies; a different table would "
             "describe another state")
-    rule = minimax.matsubara_response_rule(
-        beta, float(energies.max() - energies.min()), nu_indices, rel_tol=rel_tol)
+    raw_bw = float(energies.max() - energies.min())
+    if hold_session is not None:
+        key = (tuple(int(n) for n in nu_indices), float(beta), float(rel_tol))
+        held = hold_session.get(key)
+        if held is not None and raw_bw <= float(held["bandwidth_ry"]):
+            return beta, mu, live_stop, held["rule"]
+        pad_ev = float(bandwidth_pad_ev) if float(bandwidth_pad_ev) > 0.0 else MATSUBARA_HOLD_PAD_EV
+        bw = raw_bw + pad_ev / RYD_TO_EV
+        rule = minimax.matsubara_response_rule(beta, bw, nu_indices, rel_tol=rel_tol)
+        hold_session[key] = {"bandwidth_ry": bw, "rule": rule}
+        return beta, mu, live_stop, rule
+    bw = raw_bw + (float(bandwidth_pad_ev) / RYD_TO_EV if float(bandwidth_pad_ev) > 0.0 else 0.0)
+    rule = minimax.matsubara_response_rule(beta, bw, nu_indices, rel_tol=rel_tol)
     return beta, mu, live_stop, rule
 
 
@@ -2746,8 +2771,12 @@ def compute_chi0_matsubara(wfns, meta, mesh_xy, *, occupation_state, nu_indices,
             "GATE chi0_matsubara_vertex: got vertex "
             f"{vertex!r}; want one of {MATSUBARA_VERTICES}; why: current carriers "
             "enter this producer once their endpoint fields are gated")
+    hold_session = getattr(meta, "matsubara_rule_session", None)
+    if hold_session is None and getattr(meta, "tangential_response_rules", None) is not None:
+        hold_session = meta.tangential_response_rules.setdefault("matsubara", {})
     beta, mu, live_stop, rule = matsubara_rule(
-        wfns, occupation_state, nu_indices, rel_tol=rel_tol)
+        wfns, occupation_state, nu_indices, rel_tol=rel_tol,
+        hold_session=hold_session)
     carrier = wfns.green_parent if wfns.green_parent is not None else wfns
     weights = -np.asarray(rule["weights"], dtype=np.complex128)
     n_out = int(weights.shape[0])

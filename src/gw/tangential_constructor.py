@@ -114,7 +114,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
         from gw.tangential_local import (batch_to_face, canonical_factors, check_round, face_rows,
                                           own_extent_receipts, reduce_round, round_tables,
                                           recipe_panel_widths, recipe_infinity_width, pad_states,
-                                          carrier_history)
+                                          carrier_history, held_round_width, SC_ROUND_HEADROOM)
         from gw.tangential_capacity import round_padding_output_bytes
         from gw.tangential_recipe import (
             build_construction_row, charge4_gates, construction_receipt,
@@ -311,10 +311,13 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                                              column_extent=column_extent, logical_n=logical_n)
                 infinity_width = recipe_infinity_width(infinity, recipe, column_extent=column_extent,
                                                        logical_n=logical_n)
+                sc_k_cap = getattr(meta, "tangential_k_capacity", None)
+                sc_headroom = SC_ROUND_HEADROOM if sc_k_cap is not None else 0.0
                 tables = round_tables(
                     round_counts, widths, [st[0] for st in round_states], infinity_counts, infinity_width,
                     column_extent=column_extent, ordered=ordered, odd_moments=odd_moments,
-                    key=("scalar", logical_n, ordered, odd_moments), history=carrier_history(meta))
+                    key=("scalar", logical_n, ordered, odd_moments), history=carrier_history(meta),
+                    headroom=sc_headroom)
                 side = int(tables["active"].shape[-1])
                 # Resolve before either reduction program is traced; the ledger
                 # warns when the route price is over the budget.
@@ -515,7 +518,25 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 receipt_entry_start = len(ledger.entries)
             with phase("export_prepare"):
                 # The sorted model is an active prefix: keep the round's widest K, then restore to the face.
-                width = column_extent(int(counts[:real].max()))
+                # On SC runs (tangential_k_capacity bound from map 0), hold a fixed padded round width in
+                # carrier_history so round 0..R-1 and map 1..N reuse the exact same compiled export kernels.
+                live_kmax = int(counts[:real].max())
+                live_width = column_extent(live_kmax)
+                sc_k_cap = getattr(meta, "tangential_k_capacity", None)
+                if sc_k_cap is not None:
+                    export_key = ("scalar_export_width", logical_n, ordered, odd_moments)
+                    width = held_round_width(
+                        live_width,
+                        live_kmax,
+                        column_extent=column_extent,
+                        history=carrier_history(meta),
+                        key=export_key,
+                        headroom=SC_ROUND_HEADROOM,
+                        max_width=column_extent(int(round_model[0].shape[-1])),
+                        events=sc_k_cap.setdefault("_events", []),
+                    )
+                else:
+                    width = live_width
                 factors.append(face_rows(mesh_xy, tuple(range(real)), width)(round_model[0]) if execution == 'face' else
                                batch_to_face(mesh_xy, real=real, width=width)(round_model[0]))
                 # The round's sorted poles stay on the device; the writer joins them there.
