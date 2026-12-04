@@ -230,16 +230,105 @@ def test_fast_and_series_objectives_parity(ns, nb, nocc):
         fd = (obj.residual(pts + eps * direction) - obj.residual(pts - eps * direction)) / (2.0 * eps)
         assert abs(gd - fd) < 1e-5 * abs(fd) + 1e-12
 
-    # Multi-device parity when >1 GPU is visible in-process
+    # Multi-device parity when >1 GPU/device is visible in-process (both q-sharded and k-sharded paths)
     if len(jax.devices()) > 1:
         for cls in (pf.FastObjective, pb.SeriesObjective):
             for star in (False, True):
                 o1 = cls(ctx, probes, star=star, mesh=mesh)
-                om = cls(ctx, probes, star=star)
                 v1, g1 = o1.value_and_grad(pts)
-                vm, gm = om.value_and_grad(pts)
-                assert abs(v1 - vm) < 1e-11 * abs(v1) + 1e-14
-                assert np.linalg.norm(np.asarray(g1) - np.asarray(gm)) / np.linalg.norm(np.asarray(g1)) < 1e-10
+                for smode in ("q", "k"):
+                    om = cls(ctx, probes, star=star, shard_mode=smode)
+                    assert om.shard_mode == smode
+                    vm, gm = om.value_and_grad(pts)
+                    assert abs(v1 - vm) < 1e-12 * abs(v1) + 1e-14
+                    assert np.linalg.norm(np.asarray(g1) - np.asarray(gm)) / np.linalg.norm(np.asarray(g1)) < 1e-11
+
+
+@pytest.mark.parametrize("ns", [1, 2])
+def test_series_pair_sum_chunked_parity(ns):
+    """Chunked/vectorized _pair_sum_chunked matches exact per-k _pair accumulation across all k_blk."""
+    ctx = _make_synth_ctx(seed=41 + ns, ns=ns, nl=4, nb=6, nocc=2)
+    pts = np.random.default_rng(77).random((18, 3))
+    x = og.psi_at_points(ctx.store, pts)
+    grams = jax.lax.map(lambda x_k: pf._gram3(x_k, ctx.nl, ctx.nocc), x)
+    gl, gr, go = grams
+    nk = gl.shape[0]
+    m = len(pts)
+    kq_row = jnp.asarray(ctx.kq[3], jnp.int32)
+    g_ref = sum(pf._pair(gl[ik], gr[int(ctx.kq[3, ik])], ns, m) for ik in range(nk))
+    gd_ref = sum(pf._pair(gl[ik], go[int(ctx.kq[3, ik])], ns, m) for ik in range(nk))
+    for k_blk in (1, 2, 3, 4, 5, 7, nk):
+        g_got, gd_got = pb._pair_sum_chunked(gl, gr, go, kq_row, ns, m, k_blk)
+        assert np.allclose(np.asarray(g_got), np.asarray(g_ref), rtol=1e-13, atol=1e-14)
+        assert np.allclose(np.asarray(gd_got), np.asarray(gd_ref), rtol=1e-13, atol=1e-14)
+
+
+def _count_hlo_collectives(hlo_text):
+    """Count distinct collective launches (sync or async -start, excluding -done) in XLA HLO text."""
+    import re
+    counts = {}
+    for op in ("all-reduce", "all-gather", "reduce-scatter"):
+        # Match `= ... <op>(` or `= ... <op>-start(` on instruction lines (ignore comments/metadata)
+        pat = re.compile(rf"=\s+[^\n]*\b{op}(?:-start)?\(")
+        counts[op] = len(pat.findall(hlo_text))
+    counts["total"] = sum(counts.values())
+    return counts
+
+
+def test_shard_mode_auto_selection_and_hlo_collective_floor():
+    """Auto q-vs-k shard mode selection, dynamic probe swap, and exact HLO collective floor (1 vs 4/3)."""
+    devs = jax.devices()
+    if len(devs) < 2:
+        pytest.skip("multi-device collective floor check requires >= 2 devices")
+    mesh = pf.default_mesh()
+    n_dev = int(np.prod([mesh.shape[a] for a in mesh.axis_names]))
+    ctx = _make_synth_ctx(seed=53, ns=1, nl=4, nb=6, nocc=2)
+    pts = np.random.default_rng(123).random((20, 3))
+    pts_d = pf.device_put_process_local(np.asarray(pts, np.float64), pf.NamedSharding(mesh, pf.PartitionSpec()))
+
+    # Full q set (n_q=8 >= n_dev) with small psi_g -> auto picks "q"
+    probes_full = ppf.fast_probes(ctx, n_rand=4, seed=0, mesh=_one_dev_mesh())
+    # Small q subset (n_q=1 < n_dev) -> auto picks "k"
+    probes_small = ppf.fast_probes(ctx, n_rand=4, seed=1, q_subset=[0], mesh=_one_dev_mesh())
+
+    for cls in (pf.FastObjective, pb.SeriesObjective):
+        obj_auto = cls(ctx, probes_full, mesh=mesh)
+        assert obj_auto.shard_mode == "q", f"{cls.__name__} expected auto='q' for n_q=8 >= {n_dev}"
+        v_q, g_q = obj_auto.value_and_grad(pts)
+
+        # Dynamic probe swap to n_q=1 < n_dev switches cleanly to "k" and matches reference
+        obj_auto.probes = probes_small
+        v_sw, g_sw = obj_auto.value_and_grad(pts)
+        assert obj_auto.shard_mode == "k", f"{cls.__name__} expected auto='k' after swap to n_q=1 < {n_dev}"
+        ref_sm = pn.QObjective(ctx, probes_small)
+        vr, gr = ref_sm.value_and_grad(pts)
+        assert abs(v_sw - vr) < 1e-10 * abs(vr) + 1e-14
+        assert np.linalg.norm(np.asarray(g_sw) - np.asarray(gr)) / np.linalg.norm(np.asarray(gr)) < 1e-9
+
+        # Oversized psi_g relative to rank budget forces "k" even when n_q >= n_dev
+        obj_tight = cls(ctx, probes_full, mesh=mesh)
+        obj_tight._rank_budget_bytes = obj_tight._psi_g_bytes  # 100% > _PSI_G_HBM_FRACTION
+        assert obj_tight._choose_shard_mode(len(probes_full.qs)) == "k"
+
+        # HLO collective counts for both "q" and "k" paths
+        for smode, expected in (
+            ("q", {"all-reduce": 1, "all-gather": 0, "reduce-scatter": 0, "total": 1}),
+            (
+                "k",
+                {"all-reduce": 1, "all-gather": 2, "reduce-scatter": 1, "total": 4}
+                if cls is pf.FastObjective
+                else {"all-reduce": 1, "all-gather": 2, "reduce-scatter": 0, "total": 3},
+            ),
+        ):
+            obj = cls(ctx, probes_full, mesh=mesh, shard_mode=smode)
+            q_args, (nv, nx) = obj._q_args()
+            lowered = obj._prog.lower(pts_d, obj._psi_g, *q_args, -0.5 / nv, -0.5 / nx)
+            hlo = lowered.compile().as_text()
+            got = _count_hlo_collectives(hlo)
+            assert got == expected, f"{cls.__name__} shard_mode={smode}: HLO collectives {got} != {expected}"
+            v_m, g_m = obj.value_and_grad(pts)
+            assert abs(v_m - v_q) < 1e-12 * abs(v_q) + 1e-14
+            assert np.linalg.norm(np.asarray(g_m) - np.asarray(g_q)) / np.linalg.norm(np.asarray(g_q)) < 1e-11
 
 
 def test_orbit_param_lbfgs_no_dup_z0_and_gn_hessian():

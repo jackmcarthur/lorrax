@@ -206,7 +206,7 @@ rec = dict(stages=stages, seconds_total=time.time() - t_proc, nfev=nfev, nit=inf
            device_peak_gb=peak, n_dev=obj.n_dev, ranks=jax.process_count(), hardware=str(jax.devices()[0]),
            allocator={k: os.environ.get(k) for k in ("XLA_PYTHON_CLIENT_PREALLOCATE", "XLA_PYTHON_CLIENT_MEM_FRACTION",
                                                      "XLA_PYTHON_CLIENT_ALLOCATOR")},
-           objective=kind, optimiser=a.optimiser, n_probe=probes.n_probe, n_q=len(probes.qs), star=a.star,
+           objective=kind, shard_mode=getattr(obj, "shard_mode", None), optimiser=a.optimiser, n_probe=probes.n_probe, n_q=len(probes.qs), star=a.star,
            maxiter=a.maxiter, stop=a.stop, seed=a.seed, occ_weight=a.occ_weight, lattice=a.lattice,
            windows=f"L 0:{nl} R 0:{nb} occ {ctx.nocc}", nk=int(w.nk), grid=[int(x) for x in ctx.grid],
            n_sym=len(R), n_free=info.get("n_free"), message=info.get("message"), unfold=uinfo, source=a.cin,

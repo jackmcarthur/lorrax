@@ -46,6 +46,7 @@ their multiplicities, on the probes of the representatives only: the same exact 
 """
 from __future__ import annotations
 
+import os
 import time
 
 import numpy as np
@@ -235,10 +236,43 @@ def _eval_psi_all(psi_g, pts, inv_sqrt_n, g_bounds=None):
     return lax.map(one_k, (psi_g[0], psi_g[1], ek * inv_sqrt_n)), tables, ek
 
 
+_PSI_G_HBM_FRACTION = 0.15
+
+
+def _rank_hbm_budget_bytes(mesh):
+    """Per-device HBM/RAM budget in bytes (generalizes across CUDA, ROCm, and CPU)."""
+    devs = [d for d in mesh.devices.flat if d.process_index == jax.process_index()] or list(jax.local_devices())
+    limits = []
+    for d in devs:
+        stats = (d.memory_stats() or {}) if hasattr(d, "memory_stats") else {}
+        lim = int(stats.get("bytes_limit") or 0)
+        if lim > 0:
+            limits.append(lim)
+    if limits:
+        return min(limits)
+    try:
+        pages = os.sysconf("SC_PHYS_PAGES")
+        pgsz = os.sysconf("SC_PAGE_SIZE")
+        if pages > 0 and pgsz > 0:
+            return int(pages * pgsz) // max(1, len(devs))
+    except (AttributeError, OSError, ValueError):
+        pass
+    return 1 << 34
+
+
+def _pack_psum_outputs(cv_s, cx_s, grad, axes):
+    """Pack (cv_s, cx_s, grad) into a single float all-reduce (1 NCCL collective)."""
+    if not axes:
+        return cv_s, cx_s, grad
+    packed = jnp.concatenate([jnp.stack([cv_s, cx_s]).astype(grad.dtype), grad.reshape(-1)])
+    reduced = lax.psum(packed, axes)
+    return reduced[0], reduced[1], reduced[2:].reshape(grad.shape)
+
+
 def _gram_adjoint_pull(pts, psi_g, x, grams, xb, q_all, qd_all, kq_t, kinv_t, nl, nocc, inv_sqrt_n,
                        tables=None, ek=None, g_bounds=None):
-    """Position gradient (M, 3) for the local k-points ``psi_g``, ``x``, ``xb``: per k, the adjoint of the three
-    Gram factors from ``q_all, qd_all``, their pull-back to Xbar_k, and the pull-back to positions.
+    """Position gradient (M, 3) for the local k-points ``psi_g``, ``x``, ``xb`` (optional): per k, the adjoint of the
+    three Gram factors from ``q_all, qd_all``, their pull-back to Xbar_k, and the pull-back to positions.
 
     psi_g : (c (nk_loc, B, n_s, n_G), g (nk_loc, n_G, 3), k (nk_loc, 3));  q_all, qd_all : (n_q, M, M);
     kq_t, kinv_t : (nk_loc, n_q) indices of [k+q] and [k-q] into ``grams`` (all real k).
@@ -249,17 +283,29 @@ def _gram_adjoint_pull(pts, psi_g, x, grams, xb, q_all, qd_all, kq_t, kinv_t, nl
     r4 = lambda a: a.reshape(ns, m, ns, m)
     zero = jnp.zeros((ns, m, ns, m), x.dtype)
     ek_seq = jnp.zeros((nk_loc, 1), pts.dtype) if ek is None else ek
+    has_xb = xb is not None
+    nq_local = q_all.shape[0]
 
     def step(grad, a):
-        cg, g, kvec, x_k, xb_k, kq_col, kinv_col, ek_k = a
+        if has_xb:
+            cg, g, kvec, x_k, xb_k, kq_col, kinv_col, ek_k = a
+        else:
+            cg, g, kvec, x_k, kq_col, kinv_col, ek_k = a
 
-        def acc(bars, b):
-            q, qd, kp, km = b
-            qe, qde, glm = q[None, :, None, :], qd[None, :, None, :], r4(gl[km])
-            return (bars[0] + jnp.conj(qe) * r4(gr[kp]) + jnp.conj(qde) * r4(go[kp]),
-                    bars[1] + qe * glm, bars[2] + qde * glm), None
+        if nq_local == 1:
+            qe, qde = q_all[0][None, :, None, :], qd_all[0][None, :, None, :]
+            glm = r4(gl[kinv_col[0]])
+            bl = jnp.conj(qe) * r4(gr[kq_col[0]]) + jnp.conj(qde) * r4(go[kq_col[0]])
+            br = qe * glm
+            bo = qde * glm
+        else:
+            def acc(bars, b):
+                q, qd, kp, km = b
+                qe, qde, glm = q[None, :, None, :], qd[None, :, None, :], r4(gl[km])
+                return (bars[0] + jnp.conj(qe) * r4(gr[kp]) + jnp.conj(qde) * r4(go[kp]),
+                        bars[1] + qe * glm, bars[2] + qde * glm), None
 
-        (bl, br, bo), _ = lax.scan(acc, (zero, zero, zero), (q_all, qd_all, kq_col, kinv_col))
+            (bl, br, bo), _ = lax.scan(acc, (zero, zero, zero), (q_all, qd_all, kq_col, kinv_col))
         f = _flat(x_k)
         mid4 = br + (bl if nl >= nocc else bo)
         low = (mid4 + (bo if nl >= nocc else bl)).reshape(ns * m, ns * m)
@@ -269,40 +315,53 @@ def _gram_adjoint_pull(pts, psi_g, x, grams, xb, q_all, qd_all, kq_t, kinv_t, nl
         if nb > e2:
             parts.append(br.reshape(ns * m, ns * m) @ f[:, e2:])
         bar_f = 2.0 * (parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=1))
-        bar_x = xb_k + jnp.transpose(bar_f.reshape(ns, m, nb), (2, 0, 1))
+        bar_g = jnp.transpose(bar_f.reshape(ns, m, nb), (2, 0, 1))
+        bar_x = xb_k + bar_g if has_xb else bar_g
         ph = None if tables is None else og._phases_from_tables(g, ek_k, tables, g_bounds)
         return grad + _pull_psi_one(cg, g, kvec, pts, bar_x, inv_sqrt_n, ph=ph), None
 
-    grad, _ = lax.scan(step, jnp.zeros_like(pts), psi_g + (x, xb, kq_t, kinv_t, ek_seq))
+    xs = psi_g + ((x, xb, kq_t, kinv_t, ek_seq) if has_xb else (x, kq_t, kinv_t, ek_seq))
+    grad, _ = lax.scan(step, jnp.zeros_like(pts), xs)
     return grad
 
 
-def _k_forward_gather(pts, psi_g_loc, nk, nl, nocc, inv_sqrt_n, g_bounds, axes):
-    """Evaluate local k-points' psi and 3 band Grams; all-gather across ``axes`` when multi-device."""
+def _k_forward_gather(pts, psi_g_loc, nk, nl, nocc, inv_sqrt_n, g_bounds, axes, need_x=True):
+    """Evaluate local k-points' psi and 3 band Grams; 1 packed all-gather across ``axes`` when multi-device."""
     x_loc, tables, ek_loc = _eval_psi_all(psi_g_loc, pts, inv_sqrt_n, g_bounds=g_bounds)
     g_loc = lax.map(lambda x_k: _gram3(x_k, nl, nocc), x_loc)
-    if axes:
-        x = lax.all_gather(x_loc, axes, axis=0, tiled=True)[:nk]
-        grams = tuple(lax.all_gather(gi, axes, axis=0, tiled=True)[:nk] for gi in g_loc)
+    if not axes:
+        return x_loc, tables, ek_loc, (x_loc if need_x else None), g_loc
+    nk_loc, nb, ns, m = x_loc.shape
+    nsm = ns * m
+    g_flat = jnp.stack(g_loc, axis=1).reshape(nk_loc, 3 * nsm * nsm)
+    if need_x:
+        n_x = nb * nsm
+        pack = jnp.concatenate([x_loc.reshape(nk_loc, n_x), g_flat], axis=1)
+        gathered = lax.all_gather(pack, axes, axis=0, tiled=True)[:nk]
+        x = gathered[:, :n_x].reshape(nk, nb, ns, m)
+        g_all = gathered[:, n_x:].reshape(nk, 3, nsm, nsm)
     else:
-        x, grams = x_loc, g_loc
+        x = None
+        g_all = lax.all_gather(g_flat, axes, axis=0, tiled=True)[:nk].reshape(nk, 3, nsm, nsm)
+    grams = (g_all[:, 0], g_all[:, 1], g_all[:, 2])
     return x_loc, tables, ek_loc, x, grams
 
 
 def _k_backward_pull(pts, psi_g_loc, x_loc, grams, xb, q_all, qd_all, kq_t_loc, kinv_t_loc,
                      nk, nk_pad, nl, nocc, inv_sqrt_n, tables, ek_loc, g_bounds, axes):
-    """Gather (Q, Q_D) over q, reduce-scatter Xbar over k (if given), and pull gradients on local k-points."""
+    """Packed gather of (Q, Q_D) over q, reduce-scatter Xbar over k (if given), and pull gradients on local k-points."""
     if axes:
-        q_full = lax.all_gather(q_all, axes, axis=0, tiled=True)
-        qd_full = lax.all_gather(qd_all, axes, axis=0, tiled=True)
+        qqd_loc = jnp.stack([q_all, qd_all], axis=1)
+        qqd_full = lax.all_gather(qqd_loc, axes, axis=0, tiled=True)
+        q_full, qd_full = qqd_full[:, 0], qqd_full[:, 1]
         if xb is None:
-            xb_loc = jnp.zeros_like(x_loc)
+            xb_loc = None
         else:
             xb_pad = xb if nk_pad == nk else jnp.pad(xb, ((0, nk_pad - nk), (0, 0), (0, 0), (0, 0)))
             xb_loc = lax.psum_scatter(xb_pad, axes, scatter_dimension=0, tiled=True)
     else:
         q_full, qd_full = q_all, qd_all
-        xb_loc = jnp.zeros_like(x_loc) if xb is None else xb
+        xb_loc = xb
     return _gram_adjoint_pull(pts, psi_g_loc, x_loc, grams, xb_loc, q_full, qd_full, kq_t_loc, kinv_t_loc,
                               nl, nocc, inv_sqrt_n, tables=tables, ek=ek_loc, g_bounds=g_bounds)
 
@@ -316,6 +375,9 @@ def _fast_q_loop(x, grams, kq, c, w, wv, wx, nl, nocc, lam_rel, c_k_first):
         xb = _b_adjoint(xb, x, kq_row, c_q, t_occ, t_vir, bb, bdb, nl, nocc, c_k_first=c_k_first)
         return xb, (w_q * cap_v, w_q * cap_x, q, qd)
 
+    if kq.shape[0] == 1:
+        xb, (cv0, cx0, q0, qd0) = one_q(jnp.zeros_like(x), (kq[0], c[0], w[0]))
+        return xb, (cv0[None], cx0[None], q0[None], qd0[None])
     return lax.scan(one_q, jnp.zeros_like(x), (kq, c, w))
 
 
@@ -339,26 +401,50 @@ def default_mesh(n_dev=None):
     return Mesh(np.array(dev[:n]).reshape(shape), ("x", "y"))
 
 
-def compile_value_and_grad(mesh, nk, nk_pad, nl, nocc, lam_rel, inv_sqrt_n, g_bounds=None, c_k_first=False):
-    """The jitted mesh program: (pts, psi_g_k, kq, kq_t, kinv_t, c, w, wv, wx) -> (cap_v, cap_x, grad (M, 3))."""
+def compile_value_and_grad(mesh, nk, nk_pad, nl, nocc, lam_rel, inv_sqrt_n, g_bounds=None, c_k_first=False,
+                           shard_mode="k"):
+    """The jitted mesh program -> (cap_v, cap_x, grad (M, 3)).
+
+    shard_mode == "q": q-sharded fast-path (replicated psi_g, local x/grams, 1 packed psum collective).
+        Signature: (pts, psi_g_rep, kq, kinv, c, w, wv, wx).
+    shard_mode == "k": k+q-sharded path (k-sharded psi_g, 4 packed collectives: fwd all_gather,
+        q/qd all_gather, xb psum_scatter, output psum).
+        Signature: (pts, psi_g_k, kq, kq_t, kinv_t, c, w, wv, wx).
+    """
     axes = tuple(mesh.axis_names)
     n_dev = int(np.prod([mesh.shape[a] for a in axes]))
     c_axes = axes if n_dev > 1 else ()
     rep, by_all = PartitionSpec(), PartitionSpec(axes)
 
-    def body(pts, psi_g_loc, kq, kq_t_loc, kinv_t_loc, c, w, wv, wx):
+    if shard_mode == "q":
+        def body_q(pts, psi_g, kq, kinv, c, w, wv, wx):
+            x, tables, ek = _eval_psi_all(psi_g, pts, inv_sqrt_n, g_bounds=g_bounds)
+            grams = lax.map(lambda x_k: _gram3(x_k, nl, nocc), x)
+            xb, (cv, cx, q_all, qd_all) = _fast_q_loop(
+                x, grams, kq, c, w, wv, wx, nl, nocc, lam_rel, c_k_first)
+            grad = _gram_adjoint_pull(
+                pts, psi_g, x, grams, xb, q_all, qd_all, kq.T, kinv.T,
+                nl, nocc, inv_sqrt_n, tables=tables, ek=ek, g_bounds=g_bounds)
+            return _pack_psum_outputs(jnp.sum(cv), jnp.sum(cx), grad, c_axes)
+
+        return jax.jit(shard_map(
+            body_q, mesh=mesh,
+            in_specs=(rep, (rep, rep, rep), by_all, by_all, by_all, by_all, rep, rep),
+            out_specs=(rep, rep, rep), check_vma=False))
+
+    if shard_mode != "k":
+        raise ValueError(f"unknown shard_mode={shard_mode!r}; expected 'q' or 'k'")
+
+    def body_k(pts, psi_g_loc, kq, kq_t_loc, kinv_t_loc, c, w, wv, wx):
         x_loc, tables, ek_loc, x, grams = _k_forward_gather(
-            pts, psi_g_loc, nk, nl, nocc, inv_sqrt_n, g_bounds, c_axes)
+            pts, psi_g_loc, nk, nl, nocc, inv_sqrt_n, g_bounds, c_axes, need_x=True)
         xb, (cv, cx, q_all, qd_all) = _fast_q_loop(x, grams, kq, c, w, wv, wx, nl, nocc, lam_rel, c_k_first)
         grad = _k_backward_pull(pts, psi_g_loc, x_loc, grams, xb, q_all, qd_all, kq_t_loc, kinv_t_loc,
                                 nk, nk_pad, nl, nocc, inv_sqrt_n, tables, ek_loc, g_bounds, c_axes)
-        cv_s, cx_s = jnp.sum(cv), jnp.sum(cx)
-        if c_axes:
-            return lax.psum(cv_s, c_axes), lax.psum(cx_s, c_axes), lax.psum(grad, c_axes)
-        return cv_s, cx_s, grad
+        return _pack_psum_outputs(jnp.sum(cv), jnp.sum(cx), grad, c_axes)
 
     return jax.jit(shard_map(
-        body, mesh=mesh,
+        body_k, mesh=mesh,
         in_specs=(rep, (by_all, by_all, by_all), by_all, by_all, by_all, by_all, by_all, rep, rep),
         out_specs=(rep, rep, rep), check_vma=False))
 
@@ -370,18 +456,23 @@ def _pad0(a, pad):
 class FastObjective(pl.CoulombObjective):
     """Drop-in for place_nio.QObjective / place_mem.StagedObjective: value = (1 - occ_weight) J_v + occ_weight J_x.
 
-    FastObjective(ctx, probes, lam_rel=1e-9, occ_weight=0.5, star=False, time_reversal=False, mesh=None)
-      star    one q per star of ``probes.qs`` with the star multiplicity as weight (module docstring); the
-              default False sums every q of ``probes.qs`` and reproduces the reference numbers
-      mesh    a ``jax.sharding.Mesh`` (any axis names; both k and q are sharded over all of them); default: every
-              device of the process
+    FastObjective(ctx, probes, lam_rel=1e-9, occ_weight=0.5, star=False, time_reversal=False, mesh=None,
+                  shard_mode="auto")
+      star        one q per star of ``probes.qs`` with the star multiplicity as weight (module docstring); the
+                  default False sums every q of ``probes.qs`` and reproduces the reference numbers
+      mesh        a ``jax.sharding.Mesh`` (any axis names); default: every device of the process
+      shard_mode  "auto" (default): uses "q" (replicated psi_g, 1 packed psum/eval) when n_q >= P and psi_g fits
+                  in rank HBM budget, else "k" (k-sharded psi_g, 4 packed collectives/eval); or force "q" / "k".
     ``value_and_grad(pts)`` -> (value, grad (M, 3));  ``parts(pts)`` -> (J_v, J_x);  ``residual(pts)`` -> value.
     ``probes`` and ``occ_weight`` may be swapped between calls.  ``t_calls``: seconds of every evaluation (the
     first of a point count includes the compilation), ``t_vg`` their sum, ``n_call`` the count of value_and_grad.
     One program per point count serves all three methods (the value-only calls discard the gradient).
     """
 
-    def __init__(self, ctx, probes, lam_rel=1e-9, occ_weight=0.5, star=False, time_reversal=False, mesh=None):
+    def __init__(self, ctx, probes, lam_rel=1e-9, occ_weight=0.5, star=False, time_reversal=False, mesh=None,
+                 shard_mode="auto"):
+        if shard_mode not in ("auto", "q", "k"):
+            raise ValueError(f"shard_mode must be 'auto', 'q', or 'k'; got {shard_mode!r}")
         self.ctx, self.probes, self.fresh, self.occ_weight = ctx, probes, 0, float(occ_weight)
         self.n_call, self.n_draw, self.t_vg, self.t_calls = 0, 0, 0.0, []
         self.mesh = default_mesh() if mesh is None else mesh
@@ -389,23 +480,50 @@ class FastObjective(pl.CoulombObjective):
         self.n_dev = int(np.prod([self.mesh.shape[a] for a in self.mesh.axis_names]))
         self._rep = NamedSharding(self.mesh, PartitionSpec())
         self._by_q = NamedSharding(self.mesh, PartitionSpec(tuple(self.mesh.axis_names)))
+        self._shard_mode_req = shard_mode
+        self._rank_budget_bytes = _rank_hbm_budget_bytes(self.mesh)
         store = ctx.store
         self._nk = int(store.c.shape[0])
         self._nk_pad = -(-self._nk // self.n_dev) * self.n_dev
-        kpad = self._nk_pad - self._nk
+        self._psi_g_bytes = int(store.c.nbytes + store.g.nbytes + store.k.nbytes)
         self._g_bounds = getattr(store, "_g_bounds", None) or og._g_bounds(store.g)
-        self._psi_g = tuple(
-            device_put_process_local(_pad0(np.asarray(a), kpad), self._by_q)
-            for a in (store.c, store.g, store.k))
         self._inv_sqrt_n = 1.0 / np.sqrt(ctx.wfn.n_r)
         self._lam_rel = lam_rel
-        self._prog = self._build_prog()
+        self._psi_g = None
+        self._prog = None
+        self.shard_mode = None
         self._q_key = None
+        sel = self._select_q()[0]
+        self._set_shard_mode(self._choose_shard_mode(len(sel)))
+
+    def _choose_shard_mode(self, n_q):
+        if self._shard_mode_req in ("q", "k"):
+            return self._shard_mode_req
+        if self.n_dev <= 1:
+            return "q"
+        fits_psi = self._psi_g_bytes <= int(_PSI_G_HBM_FRACTION * self._rank_budget_bytes)
+        return "q" if (int(n_q) >= self.n_dev and fits_psi) else "k"
+
+    def _set_shard_mode(self, mode):
+        if mode == self.shard_mode and self._psi_g is not None:
+            return
+        store = self.ctx.store
+        if mode == "q":
+            self._psi_g = tuple(
+                device_put_process_local(np.asarray(a), self._rep)
+                for a in (store.c, store.g, store.k))
+        else:
+            kpad = self._nk_pad - self._nk
+            self._psi_g = tuple(
+                device_put_process_local(_pad0(np.asarray(a), kpad), self._by_q)
+                for a in (store.c, store.g, store.k))
+        self.shard_mode = mode
+        self._prog = self._build_prog()
 
     def _build_prog(self):
         return compile_value_and_grad(
             self.mesh, self._nk, self._nk_pad, self.ctx.nl, self.ctx.nocc, self._lam_rel, self._inv_sqrt_n,
-            g_bounds=self._g_bounds, c_k_first=True)
+            g_bounds=self._g_bounds, c_k_first=True, shard_mode=self.shard_mode)
 
     def _select_q(self):
         """Host-side active q selection and mesh padding (shared with SeriesObjective)."""
@@ -425,16 +543,21 @@ class FastObjective(pl.CoulombObjective):
         kq_t = _pad0(np.ascontiguousarray(kq.T), kpad)
         kinv_t = _pad0(np.ascontiguousarray(kinv.T), kpad)
         norm = float(np.asarray(p.norm) @ w), float(np.asarray(p.norm_occ) @ w)
-        return sel, sel_p, pad, w, w_p, kq, kq_t, kinv_t, norm
+        return sel, sel_p, pad, w, w_p, kq, kinv, kq_t, kinv_t, norm
 
     def _q_args(self):
-        """(kq, kq_t, kinv_t, c, w) on the mesh and the two normalisations for the present ``probes`` (cached)."""
+        """Device q-arguments on the mesh and the two normalisations for the present ``probes`` (cached)."""
         p = self.probes
         if self._q_key != id(p.c):
-            sel, sel_p, _, w, w_p, kq, kq_t, kinv_t, self._norm = self._select_q()
+            sel, sel_p, _, w, w_p, kq, kinv, kq_t, kinv_t, self._norm = self._select_q()
+            mode = self._choose_shard_mode(len(sel))
+            self._set_shard_mode(mode)
             c_sel = p.c if np.array_equal(sel_p, np.arange(len(p.qs))) else p.c[jnp.asarray(sel_p)]
             c_kf = jnp.moveaxis(c_sel, 2, 1)                            # (n_q_pad, n_k, P, L, B): no moveaxis per call
-            self._q = tuple(device_put_process_local(a, self._by_q) for a in (kq, kq_t, kinv_t, c_kf, w_p))
+            if mode == "q":
+                self._q = tuple(device_put_process_local(a, self._by_q) for a in (kq, kinv, c_kf, w_p))
+            else:
+                self._q = tuple(device_put_process_local(a, self._by_q) for a in (kq, kq_t, kinv_t, c_kf, w_p))
             self.q_used, self.q_weight, self._q_key = np.asarray(p.qs)[sel], w[sel], id(p.c)
         return self._q, self._norm
 

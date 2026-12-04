@@ -187,11 +187,62 @@ def probe_series(ctx, c, kq, tol=1e-14, chunk=2048, mesh=None):
     return f_keep, q0[:, None, :] + gint_keep.astype(float)[None], box
 
 
-def _series_q_loop(pts, x, grams, kq, f, q0, gint, w, wv, wx, lam_rel, gs_bounds):
-    """Per-q loop of SeriesObjective: pair Grams + factored probe series b & grad_b."""
+def _pair_chunk_size(nk, ns, m, itemsize, budget_bytes):
+    """Byte-driven k-chunk size for vectorized pair-Gram contraction (generalizes to CUDA/ROCm/CPU)."""
+    bytes_per_k = max(1, int(itemsize) * (int(ns) * int(m)) ** 2)
+    chunk_budget = max(1, int(budget_bytes) // 12)
+    k_max = max(1, min(int(nk), chunk_budget // (2 * bytes_per_k)))
+    if k_max >= nk:
+        return int(nk)
+    n_chunks = -(-int(nk) // k_max)
+    return max(1, min(k_max, -(-int(nk) // n_chunks)))
+
+
+def _pair_sum_chunked(gl, gr, go, kq_row, ns, m, k_blk):
+    """Compute G_q = sum_k pair(gl[k], gr[kq[k]]) and G^D_q = sum_k pair(gl[k], go[kq[k]]).
+
+    Batches k in chunks of ``k_blk`` (derived from device byte budget) so kernel launches drop by ``k_blk``x
+    (full ``nk``x when ``k_blk == nk``) while keeping temporary gather memory strictly bounded.
+    """
+    nk = gl.shape[0]
+    gl4 = gl.reshape(nk, ns, m, ns, m)
+    gr4 = gr.reshape(nk, ns, m, ns, m)
+    go4 = go.reshape(nk, ns, m, ns, m)
+
+    def reduce_chunk(gl_c, kp_c):
+        cgl = jnp.conj(gl_c)
+        return jnp.sum(cgl * gr4[kp_c], axis=(0, 1, 3)), jnp.sum(cgl * go4[kp_c], axis=(0, 1, 3))
+
+    if k_blk >= nk:
+        return reduce_chunk(gl4, kq_row)
+    n_full = nk // k_blk
+    rem = nk - n_full * k_blk
+    z2 = jnp.zeros((m, m), gl.dtype)
+    if n_full > 0:
+        gl_blocks = gl4[:n_full * k_blk].reshape(n_full, k_blk, ns, m, ns, m)
+        kp_blocks = kq_row[:n_full * k_blk].reshape(n_full, k_blk)
+
+        def step(acc, blk):
+            dg, dgd = reduce_chunk(blk[0], blk[1])
+            return (acc[0] + dg, acc[1] + dgd), None
+
+        (g, gd), _ = lax.scan(step, (z2, z2), (gl_blocks, kp_blocks))
+    else:
+        g, gd = z2, z2
+    if rem > 0:
+        dg, dgd = reduce_chunk(gl4[n_full * k_blk:], kq_row[n_full * k_blk:])
+        g, gd = g + dg, gd + dgd
+    return g, gd
+
+
+def _series_q_loop(pts, grams, kq, f, q0, gint, w, wv, wx, lam_rel, gs_bounds, rank_budget_bytes=None):
+    """Per-q loop of SeriesObjective: chunked/vectorized pair Grams + factored probe series b & grad_b."""
     gl, gr, go = grams
-    nk, _, ns, m = x.shape
-    z2 = jnp.zeros((m, m), x.dtype)
+    nk = gl.shape[0]
+    m = pts.shape[0]
+    ns = gl.shape[1] // m
+    budget = (1 << 34) if rank_budget_bytes is None else int(rank_budget_bytes)
+    k_blk = _pair_chunk_size(nk, ns, m, jnp.dtype(gl.dtype).itemsize, budget)
     gint_f = gint.astype(pts.dtype)
     if gs_bounds is not None:
         tables_s = og._phase_tables_1d(pts, gs_bounds)
@@ -203,9 +254,7 @@ def _series_q_loop(pts, x, grams, kq, f, q0, gint, w, wv, wx, lam_rel, gs_bounds
 
     def one_q(grad, a):
         kq_row, f_q, q0_q, eq_q, w_q = a
-        pair = lambda acc, b: ((acc[0] + pf._pair(gl[b[0]], gr[b[1]], ns, m),
-                                acc[1] + pf._pair(gl[b[0]], go[b[1]], ns, m)), None)
-        (g, gd), _ = lax.scan(pair, (z2, z2), (jnp.arange(nk), kq_row))
+        g, gd = _pair_sum_chunked(gl, gr, go, kq_row, ns, m, k_blk)
         npr = f_q.shape[0] // 2
         b2 = (f_q @ ph_base) * eq_q[None, :]                                        # (2P, M)
         cap_v, cap_x, q, qd, bb, bdb = pf._solve_adjoint(g, gd, b2[:npr], b2[npr:], w_q * wv, w_q * wx, lam_rel)
@@ -215,42 +264,71 @@ def _series_q_loop(pts, x, grams, kq, f, q0, gint, w, wv, wx, lam_rel, gs_bounds
         grad_q0 = (-2.0 * jnp.pi) * jnp.imag(jnp.sum(jnp.conj(bar) * b2, axis=0))[:, None] * q0_q[None, :]
         return grad + grad_g + grad_q0, (w_q * cap_v, w_q * cap_x, q, qd)
 
+    if kq.shape[0] == 1:
+        grad_b, (cv0, cx0, q0_m, qd0_m) = one_q(jnp.zeros_like(pts), (kq[0], f[0], q0[0], eq0[0], w[0]))
+        return grad_b, (cv0[None], cx0[None], q0_m[None], qd0_m[None])
     return lax.scan(one_q, jnp.zeros_like(pts), (kq, f, q0, eq0, w))
 
 
 def device_value_and_grad(pts, psi_g, kq, kinv, f, q0, gint, w, wv, wx, nl, nocc, lam_rel, inv_sqrt_n,
-                          g_bounds=None, gs_bounds=None):
+                          g_bounds=None, gs_bounds=None, rank_budget_bytes=None):
     """Single-device value and gradient with factored probe series ``f (n_q, 2P, n_G)``, ``q0 (n_q, 3)``,
     shared integer ``gint (n_G, 3)``."""
     x, tables, ek = pf._eval_psi_all(psi_g, pts, inv_sqrt_n, g_bounds=g_bounds)
     grams = lax.map(lambda x_k: pf._gram3(x_k, nl, nocc), x)
-    grad_b, (cv, cx, q_all, qd_all) = _series_q_loop(pts, x, grams, kq, f, q0, gint, w, wv, wx, lam_rel, gs_bounds)
-    grad = pf._gram_adjoint_pull(pts, psi_g, x, grams, jnp.zeros_like(x), q_all, qd_all, kq.T, kinv.T,
+    grad_b, (cv, cx, q_all, qd_all) = _series_q_loop(
+        pts, grams, kq, f, q0, gint, w, wv, wx, lam_rel, gs_bounds, rank_budget_bytes=rank_budget_bytes)
+    grad = pf._gram_adjoint_pull(pts, psi_g, x, grams, None, q_all, qd_all, kq.T, kinv.T,
                                  nl, nocc, inv_sqrt_n, tables=tables, ek=ek, g_bounds=g_bounds)
     return jnp.sum(cv), jnp.sum(cx), grad + grad_b
 
 
-def compile_value_and_grad(mesh, nk, nk_pad, nl, nocc, lam_rel, inv_sqrt_n, g_bounds=None, gs_bounds=None):
-    """The jitted mesh program (pts, psi_g_k, kq, kq_t, kinv_t, f, q0, gint, w, wv, wx) -> (cap_v, cap_x, grad)."""
+def compile_value_and_grad(mesh, nk, nk_pad, nl, nocc, lam_rel, inv_sqrt_n, g_bounds=None, gs_bounds=None,
+                           shard_mode="k", rank_budget_bytes=None):
+    """The jitted mesh program -> (cap_v, cap_x, grad).
+
+    shard_mode == "q": q-sharded fast-path (replicated psi_g, local x/grams, 1 packed psum collective).
+        Signature: (pts, psi_g_rep, kq, kinv, f, q0, gint, w, wv, wx).
+    shard_mode == "k": k+q-sharded path (k-sharded psi_g, 3 packed collectives: grams all_gather,
+        q/qd all_gather, output psum; no x all_gather needed).
+        Signature: (pts, psi_g_k, kq, kq_t, kinv_t, f, q0, gint, w, wv, wx).
+    """
     axes = tuple(mesh.axis_names)
     n_dev = int(np.prod([mesh.shape[a] for a in axes]))
     c_axes = axes if n_dev > 1 else ()
     rep, by_all = pf.PartitionSpec(), pf.PartitionSpec(axes)
+    budget = pf._rank_hbm_budget_bytes(mesh) if rank_budget_bytes is None else int(rank_budget_bytes)
 
-    def body(pts, psi_g_loc, kq, kq_t_loc, kinv_t_loc, f, q0, gint, w, wv, wx):
-        x_loc, tables, ek_loc, x, grams = pf._k_forward_gather(
-            pts, psi_g_loc, nk, nl, nocc, inv_sqrt_n, g_bounds, c_axes)
+    if shard_mode == "q":
+        def body_q(pts, psi_g, kq, kinv, f, q0, gint, w, wv, wx):
+            x, tables, ek = pf._eval_psi_all(psi_g, pts, inv_sqrt_n, g_bounds=g_bounds)
+            grams = lax.map(lambda x_k: pf._gram3(x_k, nl, nocc), x)
+            grad_b, (cv, cx, q_all, qd_all) = _series_q_loop(
+                pts, grams, kq, f, q0, gint, w, wv, wx, lam_rel, gs_bounds, rank_budget_bytes=budget)
+            grad_k = pf._gram_adjoint_pull(
+                pts, psi_g, x, grams, None, q_all, qd_all, kq.T, kinv.T,
+                nl, nocc, inv_sqrt_n, tables=tables, ek=ek, g_bounds=g_bounds)
+            return pf._pack_psum_outputs(jnp.sum(cv), jnp.sum(cx), grad_k + grad_b, c_axes)
+
+        return jax.jit(pf.shard_map(
+            body_q, mesh=mesh,
+            in_specs=(rep, (rep, rep, rep), by_all, by_all, by_all, by_all, rep, by_all, rep, rep),
+            out_specs=(rep, rep, rep), check_vma=False))
+
+    if shard_mode != "k":
+        raise ValueError(f"unknown shard_mode={shard_mode!r}; expected 'q' or 'k'")
+
+    def body_k(pts, psi_g_loc, kq, kq_t_loc, kinv_t_loc, f, q0, gint, w, wv, wx):
+        x_loc, tables, ek_loc, _, grams = pf._k_forward_gather(
+            pts, psi_g_loc, nk, nl, nocc, inv_sqrt_n, g_bounds, c_axes, need_x=False)
         grad_b, (cv, cx, q_all, qd_all) = _series_q_loop(
-            pts, x, grams, kq, f, q0, gint, w, wv, wx, lam_rel, gs_bounds)
+            pts, grams, kq, f, q0, gint, w, wv, wx, lam_rel, gs_bounds, rank_budget_bytes=budget)
         grad_k = pf._k_backward_pull(pts, psi_g_loc, x_loc, grams, None, q_all, qd_all, kq_t_loc, kinv_t_loc,
                                      nk, nk_pad, nl, nocc, inv_sqrt_n, tables, ek_loc, g_bounds, c_axes)
-        cv_s, cx_s, grad = jnp.sum(cv), jnp.sum(cx), grad_k + grad_b
-        if c_axes:
-            return lax.psum(cv_s, c_axes), lax.psum(cx_s, c_axes), lax.psum(grad, c_axes)
-        return cv_s, cx_s, grad
+        return pf._pack_psum_outputs(jnp.sum(cv), jnp.sum(cx), grad_k + grad_b, c_axes)
 
     return jax.jit(pf.shard_map(
-        body, mesh=mesh,
+        body_k, mesh=mesh,
         in_specs=(rep, (by_all, by_all, by_all), by_all, by_all, by_all, by_all, by_all, rep, by_all, rep, rep),
         out_specs=(rep, rep, rep), check_vma=False))
 
@@ -261,10 +339,11 @@ class SeriesObjective(pf.FastObjective):
     ``t_setup``: seconds of the last series setup (once per probe set);  ``n_g``: series length;  ``box``: N_j.
     """
 
-    def __init__(self, ctx, probes, lam_rel=1e-9, occ_weight=0.5, star=False, time_reversal=False, mesh=None, tol=1e-14):
+    def __init__(self, ctx, probes, lam_rel=1e-9, occ_weight=0.5, star=False, time_reversal=False, mesh=None,
+                 tol=1e-14, shard_mode="auto"):
         self._tol, self.t_setup = tol, 0.0
         self._gs_bounds = None
-        super().__init__(ctx, probes, lam_rel, occ_weight, star, time_reversal, mesh)
+        super().__init__(ctx, probes, lam_rel, occ_weight, star, time_reversal, mesh, shard_mode=shard_mode)
 
     def _build_prog(self):
         return None                                                                 # compiled once gs_bounds is known
@@ -273,29 +352,43 @@ class SeriesObjective(pf.FastObjective):
         p = self.probes
         if self._q_key != id(p.c):
             t0 = time.time()
-            sel, _, pad, w, w_p, kq_p, kq_t, kinv_t, self._norm = self._select_q()
+            sel, _, pad, w, w_p, kq_p, kinv_p, kq_t, kinv_t, self._norm = self._select_q()
+            mode = self._choose_shard_mode(len(sel))
+            self._set_shard_mode(mode)
             kq_sel = np.asarray(self.ctx.kq)[np.asarray(p.qs)[sel]].astype(np.int32)
             c_sel = p.c if np.array_equal(sel, np.arange(len(p.qs))) else p.c[jnp.asarray(sel)]
+            c_psi_rep = self._psi_g[0] if mode == "q" else None
             f, gint, q0, self.box = _probe_series_factored(
-                self.ctx, c_sel, kq_sel, tol=self._tol, mesh=self.mesh)
+                self.ctx, c_sel, kq_sel, tol=self._tol, mesh=self.mesh, c_psi_rep=c_psi_rep)
             gs_bounds = og._g_bounds(gint)
             if self._prog is None or gs_bounds != self._gs_bounds:
                 self._gs_bounds = gs_bounds
                 self._prog = compile_value_and_grad(
                     self.mesh, self._nk, self._nk_pad, self.ctx.nl, self.ctx.nocc,
-                    self._lam_rel, self._inv_sqrt_n, g_bounds=self._g_bounds, gs_bounds=gs_bounds)
+                    self._lam_rel, self._inv_sqrt_n, g_bounds=self._g_bounds, gs_bounds=gs_bounds,
+                    shard_mode=mode, rank_budget_bytes=self._rank_budget_bytes)
             if pad:
                 f = np.concatenate([f, np.repeat(f[:1], pad, axis=0)], axis=0)
                 q0 = np.concatenate([q0, np.repeat(q0[:1], pad, axis=0)], axis=0)
-            self._q = (
-                pf.device_put_process_local(kq_p, self._by_q),
-                pf.device_put_process_local(kq_t, self._by_q),
-                pf.device_put_process_local(kinv_t, self._by_q),
-                pf.device_put_process_local(f, self._by_q),
-                pf.device_put_process_local(q0, self._by_q),
-                pf.device_put_process_local(gint, self._rep),
-                pf.device_put_process_local(w_p, self._by_q),
-            )
+            if mode == "q":
+                self._q = (
+                    pf.device_put_process_local(kq_p, self._by_q),
+                    pf.device_put_process_local(kinv_p, self._by_q),
+                    pf.device_put_process_local(f, self._by_q),
+                    pf.device_put_process_local(q0, self._by_q),
+                    pf.device_put_process_local(gint, self._rep),
+                    pf.device_put_process_local(w_p, self._by_q),
+                )
+            else:
+                self._q = (
+                    pf.device_put_process_local(kq_p, self._by_q),
+                    pf.device_put_process_local(kq_t, self._by_q),
+                    pf.device_put_process_local(kinv_t, self._by_q),
+                    pf.device_put_process_local(f, self._by_q),
+                    pf.device_put_process_local(q0, self._by_q),
+                    pf.device_put_process_local(gint, self._rep),
+                    pf.device_put_process_local(w_p, self._by_q),
+                )
             self.q_used, self.q_weight, self._q_key = np.asarray(p.qs)[sel], w[sel], id(p.c)
             self.t_setup, self.n_g = time.time() - t0, f.shape[2]
         return self._q, self._norm
