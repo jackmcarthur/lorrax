@@ -2729,28 +2729,19 @@ def read_eqp_assembly_receipt(filepath):
 				f"malformed {EQP_ASSEMBLY_DEGENERACY_TOL_ATTR}={tol_ry!r}.")
 		eval_rel_ev, eval_provenance, eval_coverage = (
 			_eval_metadata_from_open_h5(h5))
-		if eval_rel_ev is not None and eval_rel_ev.shape != values.shape[1:]:
-			# The stamp is on the star wedge (the cube writer put it there);
-			# the receipt is on the file wedge.  Pairing them would hand a
-			# star parent's evaluation energies to another member of that
-			# star, which k_irr_rows_for refuses, so this refuses and names
-			# which mismatch it is.
-			diagnosis = ""
-			nk_receipt, nk_eval = int(values.shape[1]), int(eval_rel_ev.shape[0])
-			if nk_eval != nk_receipt:
-				diagnosis = (
-					f"  The stamp has {nk_eval} k rows against the receipt's "
-					f"{nk_receipt}: the stamp is on the cube's STAR wedge and "
-					f"the receipt on the FILE wedge, and pairing them needs the "
-					f"star substitution this module refuses (k_irr_rows_for).  "
-					f"OPEN RULING for a deck whose two wedges differ — stamp "
-					f"the evaluation energies on the file wedge, or declare "
-					f"them star-invariant and unfold: "
-					f"tests/known_failures/2026-09-25-eqp-receipt-wedge-ruling.md.")
-			raise ValueError(
-				f"{SIGMA_EVAL_DATASET} has shape {eval_rel_ev.shape}; expected "
-				f"the receipt's file-wedge/window shape {values.shape[1:]}."
-				f"{diagnosis}")
+		if eval_rel_ev is not None:
+			# The stamp follows the raw cube's k storage. Read only the exact
+			# physical points used by the assembly, in WFN file order.
+			from file_io.sigma_output import k_irr_rows_for
+			star = read_star_map(abs_path, SIGMA_EVAL_DATASET)
+			compact = (np.arange(eval_rel_ev.shape[0], dtype=np.int64)
+			           if star is None else star[0])
+			rows = k_irr_rows_for(file_rows, compact, what=SIGMA_EVAL_DATASET)
+			eval_rel_ev = eval_rel_ev[rows]
+			if eval_rel_ev.shape != values.shape[1:]:
+				raise ValueError(
+					f"{SIGMA_EVAL_DATASET} has shape {eval_rel_ev.shape} on the "
+					f"receipt rows; expected {values.shape[1:]}.")
 		return {
 			"hartree_diag_ev": np.real(values[0]),
 			"hartree_scalar_diag_ev": (
