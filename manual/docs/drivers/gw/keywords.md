@@ -79,7 +79,7 @@ Optional
 ### `sigma_w_accuracy` {: .kw data-type="enum" data-default="production" }
 Frequency and spatial resolution of the shared-pole model. The default is `production`.
 
-Under `compute_mode = tangential`, `compact` selects a subset of the computed frequency line and budgets poles from the centroid count. `compact_narrow` adjusts the line height for reciprocal charge screening at small broadening. `optical` further compresses the high-energy poles for an interval around the Fermi level. Its accuracy has been tested for one-shot optical quasiparticle energies in insulators. `relaxed` sets an omitted `sigma_quadrature_eps` to `5e-4`. See the [tested energy windows and broadenings](../../theory/tangential-w.md#sup-line).
+Under `compute_mode = tangential`, `compact` selects a subset of the computed frequency line and budgets poles from the centroid count. `compact_narrow` adjusts the line height for reciprocal charge screening at small broadening. `optical` compresses the high-energy poles for quasiparticle levels near the Fermi energy and chooses the pole count automatically. It supports reciprocal charge screening, including nonmagnetic metals. Tests at 0.25 eV broadening include bulk semiconductors, monolayer MoS₂ and a finite bcc Na mesh. `relaxed` sets an omitted `sigma_quadrature_eps` to `5e-4`. See the [tested energy windows and broadenings](../../theory/tangential-w.md#sup-line).
 {: .kw-details }
 
 `production` `compact` `compact_narrow` `optical` `relaxed`
