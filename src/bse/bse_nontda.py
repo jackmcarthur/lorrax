@@ -86,6 +86,7 @@ reported and kept in :data:`LAST_DAVIDSON`.
 """
 from __future__ import annotations
 
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -170,6 +171,15 @@ _DENSE_COL_CHUNK = 256
 _NONTDA_RECIP_TOL = 1e-6
 
 
+@jax.jit
+def _w_q_reciprocity_jit(W_q):
+    ax = (2, 3, 4)
+    W_mq = jnp.roll(jnp.flip(W_q, axis=ax), shift=(1, 1, 1), axis=ax)
+    scale = jnp.max(jnp.abs(W_q))
+    resid = jnp.max(jnp.abs(W_q - jnp.conj(W_mq)))
+    return resid / jnp.maximum(scale, 1e-300)
+
+
 def w_q_reciprocity(W_q) -> float:
     """``max|W(q) - conj(W(-q))| / max|W|`` for the loaded screening tile.
 
@@ -180,11 +190,34 @@ def w_q_reciprocity(W_q) -> float:
     and gathers nothing.  Measured post-load, on the array the solve will
     actually use, so it is independent of whether the restart stored q on the
     full grid or on a symmetry wedge that the reader unfolded."""
-    ax = (2, 3, 4)
-    W_mq = jnp.roll(jnp.flip(W_q, axis=ax), shift=(1, 1, 1), axis=ax)
-    scale = jnp.max(jnp.abs(W_q))
-    resid = jnp.max(jnp.abs(W_q - jnp.conj(W_mq)))
-    return float(resid / jnp.maximum(scale, 1e-300))
+    from common.collectives import gather_to_host
+    return float(gather_to_host(_w_q_reciprocity_jit(W_q)))
+
+
+@lru_cache(maxsize=16)
+def _pair_amplitude_jit(sharding):
+    from .bse_preconditioner import compute_pair_amplitude
+    return jax.jit(compute_pair_amplitude, out_shardings=sharding)
+
+
+@lru_cache(maxsize=16)
+def _conj_jit(sharding):
+    return jax.jit(jnp.conj, out_shardings=sharding)
+
+
+@lru_cache(maxsize=16)
+def _replicate_jit(mesh):
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    def _identity(a):
+        return a
+    return jax.jit(_identity, out_shardings=NamedSharding(mesh, P()))
+
+
+@lru_cache(maxsize=16)
+def _stack_pair_slice_jit(lo: int, hi: int, root_sh):
+    def _stack_slice(x, y):
+        return jnp.stack([x[lo:hi], y[lo:hi]], axis=1)
+    return jax.jit(_stack_slice, out_shardings=root_sh)
 
 
 def check_restart_reciprocity(W_q, *, tol=_NONTDA_RECIP_TOL, log=None,
@@ -293,12 +326,10 @@ def operand_sets(data, mesh_xy, sh, W_R):
             "antiresonant pairs' on the other.  Fix: set data['partner']['occupation_weights'] "
             "from the occupations at (v at k+Q, c at k).")
     occ_up, occ_low = (() if w is None else (w, wb)), (() if w is None else (wb, w))
-    from .bse_preconditioner import compute_pair_amplitude
     if partner.get("M") is None:
-        partner["M"] = jax.jit(compute_pair_amplitude, out_shardings=sh.M)(
-            partner["psi_c_X"], partner["psi_v_X"])
+        partner["M"] = _pair_amplitude_jit(sh.M)(partner["psi_c_X"], partner["psi_v_X"])
     if partner.get("V_conj") is None:
-        partner["V_conj"] = jax.jit(jnp.conj, out_shardings=sh.V)(data["V_q0"])
+        partner["V_conj"] = _conj_jit(sh.V)(data["V_q0"])
     eps_c_low = head_shifted_eps_c(partner["eps_c"], data)
     up = (data["psi_c_X"], partner["psi_c_Y"], partner["psi_v_X"], data["psi_v_Y"],
           eps_c, data["eps_v"], W_R, data["V_q0"], data["M"], partner["M"]) + head + occ_up
@@ -355,6 +386,13 @@ def _full_matvec_and_args(data, mesh_xy, sh, *, include_W):
     return pair, args
 
 
+def _eye_chunk(c0: int, b: int, N: int, nc: int, nv: int, nk: int) -> np.ndarray:
+    """Host ``(b, nc, nv, nk)`` slice of the ``N x N`` identity without allocating ``N x N``."""
+    blk = np.zeros((b, N), dtype=np.complex128)
+    blk[np.arange(b), np.arange(c0, c0 + b)] = 1.0
+    return blk.reshape(b, nc, nv, nk)
+
+
 def _materialize_A_B(pair, args, sh, nc, nv, nk, *, col_chunk=_DENSE_COL_CHUNK):
     """Dense A, B (N x N, N = nc*nv*nk) from the pair applier, one chunk of
     identity columns per call.
@@ -363,7 +401,6 @@ def _materialize_A_B(pair, args, sh, nc, nv, nk, *, col_chunk=_DENSE_COL_CHUNK):
     ``pair(E, -1) = (A - B) E`` (module docstring); one call takes the chunk
     twice, ``[E; E]`` with signs ``[+1; -1]``, and ``A = (F + G)/2``,
     ``B = (F - G)/2``.  Every operator application is used."""
-    from jax.sharding import NamedSharding, PartitionSpec as P
     from lxkit import device_put_process_local
     N = nc * nv * nk
     if N > _DENSE_N_MAX:
@@ -371,13 +408,12 @@ def _materialize_A_B(pair, args, sh, nc, nv, nk, *, col_chunk=_DENSE_COL_CHUNK):
     # The columns come back to every process's host through one replicated
     # copy, read from that process's own buffer: an np.asarray of the
     # X-sharded result spans other processes' devices and refuses at P > 1.
-    to_host = jax.jit(lambda a: a, out_shardings=NamedSharding(sh.X.mesh, P()))
-    eye = np.eye(N, dtype=np.complex128).reshape(N, nc, nv, nk)
+    to_host = _replicate_jit(sh.X.mesh)
     A_out = np.empty((N, N), dtype=np.complex128)       # [flat, col]
     B_out = np.empty((N, N), dtype=np.complex128)
     for c0 in range(0, N, int(col_chunk)):
-        blk = eye[c0:c0 + int(col_chunk)]                # (b, nc, nv, nk)
-        b = blk.shape[0]
+        b = min(int(col_chunk), N - c0)
+        blk = _eye_chunk(c0, b, N, nc, nv, nk)           # (b, nc, nv, nk)
         U = device_put_process_local(np.concatenate([blk, blk], axis=0), sh.X)
         s = jnp.concatenate([jnp.ones((b,)), -jnp.ones((b,))])
         FG = np.asarray(to_host(pair(U, s, *args)).addressable_data(0)).reshape(2 * b, N)
@@ -397,19 +433,18 @@ def _materialize_K(couple, up, low, sh, nc, nv, nk, *, col_chunk=_DENSE_COL_CHUN
     A_low E]``.  ``B_low`` is MEASURED, not set to ``B^H``: the two rows come
     from different operand sets, and :func:`solve_nontda_definite_pencil`
     refuses when they disagree."""
-    from jax.sharding import NamedSharding, PartitionSpec as P
     from lxkit import device_put_process_local
     N = nc * nv * nk
     if N > _DENSE_N_MAX:
         raise ValueError(_dense_refusal(N))
-    to_host = jax.jit(lambda a: a, out_shardings=NamedSharding(sh.X.mesh, P()))
-    eye = np.eye(N, dtype=np.complex128).reshape(N, nc, nv, nk)
+    to_host = _replicate_jit(sh.X.mesh)
     blocks = [np.empty((N, N), dtype=np.complex128) for _ in range(4)]
     for c0 in range(0, N, int(col_chunk)):
-        blk = eye[c0:c0 + int(col_chunk)]
-        b = blk.shape[0]
-        E0 = device_put_process_local(np.concatenate([blk, np.zeros_like(blk)], axis=0), sh.X)
-        Z0 = device_put_process_local(np.concatenate([np.zeros_like(blk), blk], axis=0), sh.X)
+        b = min(int(col_chunk), N - c0)
+        blk = _eye_chunk(c0, b, N, nc, nv, nk)
+        zeros = np.zeros_like(blk)
+        E0 = device_put_process_local(np.concatenate([blk, zeros], axis=0), sh.X)
+        Z0 = device_put_process_local(np.concatenate([zeros, blk], axis=0), sh.X)
         one = jnp.ones((2 * b,))
         top = np.asarray(to_host(couple(E0, Z0, one, *up)).addressable_data(0)).reshape(2 * b, N)
         bot = np.conj(np.asarray(to_host(couple(Z0, E0, one, *low)).addressable_data(0))
@@ -568,16 +603,19 @@ def solve_nontda_product(A, B, n_eig):
     A = np.asarray(A); B = np.asarray(B); N = A.shape[0]
     refuse_asymmetric_coupling(B)
     ApB, AmB = A + B, A - B
-    for nm, C in (("A+B", ApB), ("A-B", AmB)):
-        wc = np.linalg.eigvalsh(0.5 * (C + C.conj().T))
-        if wc.min() <= 0:
-            raise ValueError(f"non-TDA product form: ({nm}) not positive definite "
-                             f"(min eig {wc.min():.3e}); triplet instability.")
     wp, Up = np.linalg.eigh(0.5 * (ApB + ApB.conj().T))
+    if wp.min() <= 0:
+        raise ValueError(f"non-TDA product form: (A+B) not positive definite "
+                         f"(min eig {wp.min():.3e}); triplet instability.")
     S = (Up * np.sqrt(wp)) @ Up.conj().T                          # (A+B)^{1/2}
     S_inv = (Up / np.sqrt(wp)) @ Up.conj().T
     M = S @ AmB @ S
     mu, T = np.linalg.eigh(0.5 * (M + M.conj().T))               # mu = omega^2, ascending
+    if mu.min() <= 0:
+        # Sylvester's law of inertia: M = S(A-B)S is PD iff (A-B) is PD.
+        wc = np.linalg.eigvalsh(0.5 * (AmB + AmB.conj().T))
+        raise ValueError(f"non-TDA product form: (A-B) not positive definite "
+                         f"(min eig {wc.min():.3e}); triplet instability.")
     omega = np.sqrt(np.clip(mu[:n_eig], 0.0, None))
     T = T[:, :n_eig]
     u = (S_inv @ T) * np.sqrt(omega)[None, :]
@@ -793,12 +831,10 @@ def _solve_nontda_davidson(pair, args, data, mesh_xy, sh, n_eig, *, include_W, w
     omega = np.asarray(omega)
     root_sh = NamedSharding(mesh_xy, P(None, None, "x", "y", None))
     lo, hi = n_special, n_special + n_eig
-    pairs = jax.jit(lambda x, y: jnp.stack([x[lo:hi], y[lo:hi]], axis=1),
-                    out_shardings=root_sh)(X, Y)
+    pairs = _stack_pair_slice_jit(lo, hi, root_sh)(X, Y)
     special = None
     if n_special:
-        special = jax.jit(lambda x, y: jnp.stack([x[:n_special], y[:n_special]], axis=1),
-                          out_shardings=root_sh)(X, Y)
+        special = _stack_pair_slice_jit(0, n_special, root_sh)(X, Y)
         for j in range(n_special):
             w = complex(omega[j])
             kind = "unstable" if j < int(info["n_unstable"]) else "non-positive"

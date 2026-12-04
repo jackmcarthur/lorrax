@@ -492,7 +492,8 @@ def _restart_rotation(keep, C_stable, width):
         k -= 1
 
 
-def _projected_step(Mr, S, n_block, capacity, *, solve_indefinite, paired=True):
+def _projected_step(Mr, S, n_block, capacity, *, solve_indefinite, paired=True,
+                    compute_rotation=True):
     """One iteration's host work on the active projected matrices, returned as
     arrays whose shapes depend on the plan only, so that every rank can take
     rank 0's through one fixed-shape all-reduce (``_from_rank0``).
@@ -508,6 +509,9 @@ def _projected_step(Mr, S, n_block, capacity, *, solve_indefinite, paired=True):
     paired : bool
         The real paired form (:func:`_solve_projected`) or the unpaired pencil
         (:func:`_solve_pencil`).
+    compute_rotation : bool
+        Compute the restart rotation ``Q`` (Eq. 7).  False skips its SVD on
+        iterations where no restart can occur.
 
     Returns
     -------
@@ -516,7 +520,7 @@ def _projected_step(Mr, S, n_block, capacity, *, solve_indefinite, paired=True):
         rows, zero columns where absent.
     present : (n_block,) bool.
     Q : (capacity, 2 n_block) real — the restart rotation of Eq. (7) in its
-        first ``m`` rows and ``r`` columns.
+        first ``m`` rows and ``r`` columns (zero when ``compute_rotation=False``).
     counts : (5,) int — definite, n_special (unstable and non-positive real
         roots), n_unstable, r, general (1 when the stable roots came from the
         general solve).
@@ -544,9 +548,11 @@ def _projected_step(Mr, S, n_block, capacity, *, solve_indefinite, paired=True):
         k = sol["omega"].shape[0]
         om[:k], C[:m, :k] = sol["omega"], sol["C"]
         n_un, n_special = sol["n_unstable"], sol["n_unstable"] + sol["n_negative"]
-        rot = rotation(sol["keep"], sol["C"][:, n_special:], 2 * nb)
-        r, general = rot.shape[1], int(sol["general"])
-        Q[:m, :r] = rot
+        general = int(sol["general"])
+        if compute_rotation:
+            rot = rotation(sol["keep"], sol["C"][:, n_special:], 2 * nb)
+            r = rot.shape[1]
+            Q[:m, :r] = rot
     return [om, C, np.arange(nb) < k, Q,
             np.array([int(definite), n_special, n_un, r, general], np.int64),
             np.array([lam_min, floor])]
@@ -567,11 +573,11 @@ def _real_cgs2(basis, W, Pb, m, *, real=True):
     ``gram``, its real part, ``reconstruct``, a subtraction.  ``W`` is
     orthonormal in the real inner product only, and its images follow real
     combinations only (module docstring).  ``real=False`` (the unpaired form)
-    keeps the complex coefficients ``W^H p``."""
+    delegates to ``basis.orthogonalize`` (in-place fused CGS2 on device)."""
+    if not real:
+        return basis.constrain(basis.orthogonalize(W, Pb, m))
     for _ in range(2):
-        c = basis.gram(W, Pb, m)
-        if real:
-            c = jnp.real(c).astype(jnp.complex128)
+        c = jnp.real(basis.gram(W, Pb, m)).astype(jnp.complex128)
         x, _ = basis.reconstruct(W, W, c, m, Pb, compute_image=False)
         Pb = basis.constrain(Pb - x)
     return Pb
@@ -690,7 +696,7 @@ def _algebra(n_block, capacity, vector_shape, sharding, paired=True):
         basis=basis, blockp=blockp, rep=rep,
         buffers=jit(buffers, (sharding, sharding)),
         first=jit(first, (sharding, rep)),
-        ortho=jit(ortho, (sharding, rep)),
+        ortho=jit(ortho, (sharding, rep), donate=(1,)),
         extend=jit(extend, (sharding, sharding, rep, rep, rep), donate=(0, 1)),
         restart=jit(restart, (sharding, sharding), donate=(0, 1)),
         sigma_gram=jit(sigma_gram, rep),
@@ -776,7 +782,7 @@ def _operator_kernels(alg, apply_pair, precondition, n_block, vector_shape, shar
                        else apply_pair(data, piece))
                 return blockp.constrain(jax.lax.dynamic_update_slice_in_dim(
                     MPb, out.astype(MPb.dtype), start, axis=0))
-            applies[width] = alg.jit(run, sharding)
+            applies[width] = alg.jit(run, sharding, donate=(2,))
         return applies[width]
 
     def zero_block():
@@ -832,8 +838,8 @@ def sp_diagonal_precond(*, epsilon_shift=1e-3, olsen=False):
         if olsen and X is not None:
             uX, uY = X / dx, -Y / dy
             axes = tuple(range(1, RX.ndim))
-            num = jnp.sum(jnp.conj(X) * tX, axis=axes) - jnp.sum(jnp.conj(Y) * tY, axis=axes)
-            den = jnp.sum(jnp.conj(X) * uX, axis=axes) - jnp.sum(jnp.conj(Y) * uY, axis=axes)
+            num = jnp.sum(jnp.conj(X) * tX - jnp.conj(Y) * tY, axis=axes)
+            den = jnp.sum(jnp.conj(X) * uX - jnp.conj(Y) * uY, axis=axes)
             coeff = (num / jnp.where(jnp.abs(den) < 1e-30, 1e-30, den)).reshape(om.shape)
             tX, tY = tX - coeff * uX, tY - coeff * uY
         return tX, tY
@@ -1116,7 +1122,11 @@ def sp_davidson(
         """The new rows and columns of ``M_r = Re(W^H M W)`` and ``S = Im(W^H W)``
         (unpaired: of ``G = V^H K V`` and ``St = V^H Sigma V``); returns False
         on a non-finite panel."""
-        pm, ps, po = (host(a)[:m + rank, :rank] for a in (pm, ps, po))
+        if paired:
+            pm, po = (host(a)[:m + rank, :rank] for a in (pm, po))
+            ps = po
+        else:
+            pm, ps, po = (host(a)[:m + rank, :rank] for a in (pm, ps, po))
         if not (np.all(np.isfinite(pm)) and np.all(np.isfinite(ps))):
             return False
         if paired:
@@ -1166,6 +1176,12 @@ def sp_davidson(
     n_tested = n_test
     indefinite_at, lam_min_seen, pd_floor = None, np.inf, 0.0
     best, stalled = np.inf, 0
+    is_rank0 = mesh is None or process_count() <= 1 or process_rank() == 0
+    _empty_step_base = (
+        np.zeros(nb, complex), np.zeros((cap, nb), complex),
+        np.zeros(nb, bool), np.zeros(5, np.int64), np.zeros(2, float),
+    )
+    _empty_Q = np.zeros((cap, 2 * nb), kind)
     while status == RUNNING:
         if metric_tol is not None and track["metric_asym"] > metric_tol:
             status = NOT_SYMMETRIC
@@ -1175,8 +1191,25 @@ def sp_davidson(
         A_ = 0.5 * (Mr[:m, :m] + Mr[:m, :m].conj().T)
         S_ = (0.5 * (S[:m, :m] - S[:m, :m].T) if paired else
               0.5 * (S[:m, :m] + S[:m, :m].conj().T))
-        om, C, present, Qp, counts, reals = _from_rank0(_projected_step(
-            A_, S_, nb, cap, solve_indefinite=(on_indefinite == "continue"), paired=paired), mesh)
+        need_rot = m + per_root * nb > cap
+        if is_rank0:
+            step_out = _projected_step(
+                A_, S_, nb, cap, solve_indefinite=(on_indefinite == "continue"),
+                paired=paired, compute_rotation=need_rot)
+            if need_rot:
+                om, C, present, Qp, counts, reals = _from_rank0(step_out, mesh)
+            else:
+                om, C, present, counts, reals = _from_rank0(
+                    [step_out[0], step_out[1], step_out[2], step_out[4], step_out[5]], mesh)
+                Qp = None
+        else:
+            if need_rot:
+                om, C, present, Qp, counts, reals = _from_rank0(
+                    [_empty_step_base[0], _empty_step_base[1], _empty_step_base[2],
+                     _empty_Q, _empty_step_base[3], _empty_step_base[4]], mesh)
+            else:
+                om, C, present, counts, reals = _from_rank0(list(_empty_step_base), mesh)
+                Qp = None
         definite, n_special, n_un, r, general = (int(n) for n in counts)
         lam_min, pd_floor = (float(x) for x in reals)
         lam_min_seen = min(lam_min_seen, lam_min)
@@ -1242,6 +1275,7 @@ def sp_davidson(
                           extra=block("sp_davidson"))
         Pb, rank = alg.ortho(W, Pc, device(np.concatenate(
             [open_, open_ if paired else np.zeros_like(open_)])), np.int32(m), np.int32(cap - m))
+        Pc = None
         rank = int(host(rank))
         if rank == 0:
             status = NO_DIRECTIONS
@@ -1254,6 +1288,8 @@ def sp_davidson(
             break
         m += rank
 
+    # Release the 2 * capacity subspace buffers before sigma_gram allocates block scratch.
+    W = MW = Pb = MPb = Pc = None
     sigma_err = np.nan
     if X is not None and status not in (NONFINITE, BAD_INITIAL):
         G = host(alg.sigma_gram(X, Y))

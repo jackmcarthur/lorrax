@@ -10,6 +10,7 @@ it once held were retired.
 """
 from __future__ import annotations
 
+from functools import lru_cache
 import os
 from typing import Tuple
 
@@ -87,6 +88,13 @@ def _refuse_cpu_davidson_threads(mesh_xy) -> None:
             f"({CPU_DAVIDSON_THREADS_PER_DEVICE} per device), or its host callbacks starve "
             "the devices' collective rendezvous and XLA aborts on a timeout.  Fix: give "
             f"the process {need} cores, or run one device per process")
+
+
+@lru_cache(maxsize=16)
+def _slice_reshape_roots_jit(n_eig: int, nc_pad: int, nv_pad: int, nk: int, root_sharding):
+    def _slice_reshape(a):
+        return a[:n_eig].reshape(n_eig, 1, nc_pad, nv_pad, nk)
+    return jax.jit(_slice_reshape, out_shardings=root_sharding)
 
 
 def _price_davidson_basis(capacity, X0, mesh_xy) -> None:
@@ -330,12 +338,12 @@ def solve_bse_sharded(
         from .bse_davidson_helpers import build_bse_exact_diagonal
         from .bse_davidson_helpers import exact_diagonal_memo_stats
         _memo_before = exact_diagonal_memo_stats()["hits"]
-        with timing.section("bse.solve.exact_diag"):
+        with timing.section("bse.solve.exact_diag") as _sec_diag:
             _diag_H = build_bse_exact_diagonal(
                 eps_c, eps_v, psi_c_X, psi_v_Y, _W_q0, M, V_q0,
                 nk, sharding=NamedSharding(mesh_xy, P("x", "y", None)),
                 exchange_channel=data.get("exchange_channel", "singlet"))
-            _diag_H.block_until_ready()
+            _sec_diag.watch(_diag_H)
         _memoised = exact_diagonal_memo_stats()["hits"] > _memo_before
         log.info(f"Davidson preconditioner: EXACT diag(H) "
                  f"(dE + (V_x{' - W_d' if include_W else ''})/nk), "
@@ -417,10 +425,8 @@ def solve_bse_sharded(
     # Keep the physical (c, v) axes distributed across all processors.
     # The writer gathers explicitly when serializing eigenvectors.
     root_sharding = NamedSharding(mesh_xy, P(None, None, "x", "y", None))
-    eigenvectors = jax.jit(
-        lambda a: a[:n_eig].reshape(n_eig, 1, nc_pad, nv_pad, nk),
-        out_shardings=root_sharding,
-    )(eigenvectors)
+    eigenvectors = _slice_reshape_roots_jit(
+        int(n_eig), nc_pad, nv_pad, nk, root_sharding)(eigenvectors)
     # ``davidson`` returns eigenvalues as a HOST numpy array (it needs them
     # on the host for its own convergence test).  ``replicate_to_mesh`` declares the identical
     # per-rank copy as the replica with NO collective; its precondition —

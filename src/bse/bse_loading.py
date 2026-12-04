@@ -135,8 +135,9 @@ def no_w_operand(mesh_xy: Mesh) -> jax.Array:
     zero tile at ``P('x','y',None,None,None)``.  No matvec reads it (``kernel='rpa'``
     traces no W term); it only fills the signature, so no W tile is resident."""
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
-    return jax.jit(lambda: jnp.zeros((px, py, 1, 1, 1), jnp.complex128),
-                   out_shardings=NamedSharding(mesh_xy, P("x", "y", None, None, None)))()
+    return device_put_process_local(
+        np.zeros((px, py, 1, 1, 1), dtype=np.complex128),
+        NamedSharding(mesh_xy, P("x", "y", None, None, None)))
 
 
 def _pad_last_axis(x: jax.Array, target: int) -> jax.Array:
@@ -514,11 +515,12 @@ def load_bse_data_from_restart_sharded(
             cell_volume=cell_volume, vhead=vhead if inject_head else False,
             whead=whead if need_whead else False, w_series=w_series)
         # whead goes on a SCREENED W or nowhere — same gate, same helper,
-        # as the single-device loader.
+        # as the single-device loader.  Freshly loaded V_q0/W_q are donated so
+        # the rank-1 update runs in place without copying the 5D W_q tile.
         V_q0, W_q, q0_head_ry, head_str = _inject_q0_head(
             V_q0, W_q, g0_X, g0_Y, vhead, whead, cell_volume,
             w0_ready=w0_ready, nk=nkx * nky * nkz, q0_head=q0_head,
-            defer_whead=defer_whead)
+            defer_whead=defer_whead, donate=True)
         q0_head_text = q0_head_absent_text(
             vhead, whead if need_whead else None, head_src)
         if q0_head_text is None:

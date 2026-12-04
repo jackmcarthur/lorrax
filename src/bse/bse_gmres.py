@@ -18,6 +18,7 @@ true`` with ``full_bse_solver = davidson`` solves the full BSE.
 """
 from __future__ import annotations
 
+from functools import lru_cache
 import numpy as np
 
 # Canonical JAX GPU/CPU bootstrap — single-sourced in runtime.bootstrap()
@@ -44,6 +45,16 @@ jax.config.update("jax_enable_x64", True)
 #: Ry -> eV, from ``common.units``.  Name kept: ``bse_w_exact`` imports
 #: ``RY_TO_EV_DEFAULT`` from here.
 RY_TO_EV_DEFAULT = RYD_TO_EV
+
+
+@lru_cache(maxsize=16)
+def _compiled_donated_w_ifft(mesh_xy, kgrid, spec, shape, dtype, sharding):
+    """AOT-compiled donated W_q -> W_R transform, cached per abstract geometry."""
+    from common.fft_helpers import get_donated_kfft_kminor
+    transform = get_donated_kfft_kminor(
+        mesh_xy, kgrid, spec, kind="ifftn", norm="ortho")
+    abstract = jax.ShapeDtypeStruct(shape, dtype, sharding=sharding)
+    return transform.lower(abstract).compile()
 
 
 def ensure_W_R(data: dict, include_W: bool, mesh_xy: Mesh, *, consume_W_q=False) -> dict:
@@ -75,17 +86,17 @@ def ensure_W_R(data: dict, include_W: bool, mesh_xy: Mesh, *, consume_W_q=False)
     if include_W:
         W_q = data["W_q"]
         if consume_W_q:
-            from common.fft_helpers import get_donated_kfft_kminor
             from common.gpu_utils import shared_device_room
             from runtime.aot_memory import compiled_new_bytes
             from lxkit import memory
             if data.get("_W_q0_for_precond") is None:
                 data["_W_q0_for_precond"] = W_q[:, :, 0, 0, 0]
             jax.block_until_ready((W_q, data["_W_q0_for_precond"]))
-            transform = get_donated_kfft_kminor(
+            executable = _compiled_donated_w_ifft(
                 mesh_xy, tuple(int(s) for s in W_q.shape[-3:]),
-                make_bse_shardings(mesh_xy).W.spec, kind="ifftn", norm="ortho")
-            executable = transform.lower(W_q).compile()
+                make_bse_shardings(mesh_xy).W.spec,
+                tuple(int(s) for s in W_q.shape), W_q.dtype,
+                W_q.sharding if getattr(W_q, "committed", False) else None)
             stage = "BSE owned W_q to W_R"
             price = memory.priced(compiled_new_bytes(executable),
                                   "donated W transform: new buffers and provider scratch")
@@ -291,6 +302,7 @@ def _get_deflation_arnoldi(matvec, seed, *, n_arnoldi: int):
     hit = _ARNOLDI_CACHE.get(key)
     if hit is None:
         axes = tuple(range(1, 1 + seed.ndim))
+        seed_axes = tuple(range(seed.ndim))
 
         @jax.jit
         def _arnoldi(seed_, diag_, z_, ops_):
@@ -307,7 +319,7 @@ def _get_deflation_arnoldi(matvec, seed, *, n_arnoldi: int):
                 w = w.astype(seed_.dtype)
                 h = jnp.zeros((m + 1,), seed_.dtype)
                 for _ in range(2):
-                    hp = jnp.sum(jnp.conj(V) * w[None], axis=axes)
+                    hp = jnp.tensordot(jnp.conj(V), w, axes=(axes, seed_axes))
                     w = w - jnp.tensordot(hp, V, axes=(0, 0))
                     h = h + hp
                 hn = jnp.linalg.norm(w)
@@ -320,6 +332,11 @@ def _get_deflation_arnoldi(matvec, seed, *, n_arnoldi: int):
         hit = (matvec, _arnoldi)
         _ARNOLDI_CACHE[key] = hit
     return hit[1]
+
+
+@jax.jit
+def _contract_arnoldi_basis(q_t, V):
+    return jnp.tensordot(q_t, V[:q_t.shape[1]], axes=(1, 0))
 
 
 def harvest_spectral_deflation(matvec, diag_h, z, operands, seed, *,
@@ -350,8 +367,7 @@ def harvest_spectral_deflation(matvec, diag_h, z, operands, seed, *,
     C = np.linalg.inv(T) - np.eye(Qk.shape[1])
     # Host factors enter as numpy (replicated constants on every process),
     # never as a process-local jax.Array mixed into a global computation.
-    U = jnp.tensordot(np.ascontiguousarray(Qk.T, dtype=np.complex128), V[:m],
-                      axes=(1, 0))
+    U = _contract_arnoldi_basis(np.ascontiguousarray(Qk.T, dtype=np.complex128), V)
     return (U, np.ascontiguousarray(C, dtype=np.complex128)), ritz
 
 
@@ -435,6 +451,7 @@ def _gmres_solve_core(matvec, b, diag_h, z, operands, max_iter, tol, *,
     # data-dependent inner loop (see the body).
     Q = jnp.eye(max_iter + 1, dtype=b.dtype)
     krylov_axes = tuple(range(1, 1 + b.ndim))
+    b_axes = tuple(range(b.ndim))
 
     def cond(state):
         k, rel, *_ = state
@@ -483,7 +500,7 @@ def _gmres_solve_core(matvec, b, diag_h, z, operands, max_iter, tol, *,
         # the loop emitted k+1 all-reduces of a scalar each — fewer AND
         # smaller collectives.  The back-projection is local (h is replicated).
         def _project(w_local):
-            h_local = jnp.sum(jnp.conj(V) * w_local, axis=krylov_axes)
+            h_local = jnp.tensordot(jnp.conj(V), w_local, axes=(krylov_axes, b_axes))
             return w_local - jnp.tensordot(h_local, V, axes=(0, 0)), h_local
 
         w, h_first = _project(w)

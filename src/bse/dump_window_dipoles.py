@@ -95,13 +95,16 @@ def main(argv=None):
     from .bse_io import load_bse_data_from_restart_sharded
     from .bse_ring_comm import create_mesh_2d
     mesh_xy = create_mesh_2d()
+    # Only fine-grid htransform dipoles are written; skip reading/densifying W_q
+    # and allocating coupling legs (dipoles are built before _densified_w).
     data = load_bse_data_from_restart_sharded(
         _find_restart_file(args.input), n_val=args.n_val, n_cond=args.n_cond, mesh_xy=mesh_xy,
         input_file=args.input, n_occ=args.n_occ, degeneracy_mode=args.band_degeneracy,
         degeneracy_tol_ry=args.degeneracy_tol_ry, eqp_file=args.eqp, velocity_file=args.dipole,
         velocity_full_window=bool(args.full_window), velocity_pair_rule=args.pair_rule,
         velocity_pair_gap_ev=args.pair_gap_ev,
-        velocity_position_fix=bool(args.dipole_position_fix))
+        velocity_position_fix=bool(args.dipole_position_fix),
+        need_W=False, coupling_legs=False)
     dip = data.get("dipoles")
     if not data.get("densified") or dip is None:
         raise SystemExit(

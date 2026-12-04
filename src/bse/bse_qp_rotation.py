@@ -239,10 +239,15 @@ def certify_star_gauge(S, Sz, parent, antiunitary, *, where, log=log.info):
 def _source_band_matrices(psi_v, psi_c, *, replicated):
     """S and S^z of the rotation block, replicated: (nk, nb, nb) each."""
     psi = jnp.concatenate([psi_v, psi_c], axis=1)
-    sigma = (jnp.asarray([1.0, -1.0]) if psi.shape[2] == 2
-             else jnp.ones((psi.shape[2],)))
-    s = jnp.einsum("kmsu,knsu->kmn", jnp.conj(psi), psi)
-    s_z = jnp.einsum("kmsu,s,knsu->kmn", jnp.conj(psi), sigma, psi)
+    if psi.shape[2] == 2:
+        # S = S_up + S_dn, S_z = S_up - S_dn: half the contraction FLOPs of two full sums.
+        s_up = jnp.einsum("kmu,knu->kmn", jnp.conj(psi[:, :, 0, :]), psi[:, :, 0, :], optimize=True)
+        s_dn = jnp.einsum("kmu,knu->kmn", jnp.conj(psi[:, :, 1, :]), psi[:, :, 1, :], optimize=True)
+        s = s_up + s_dn
+        s_z = s_up - s_dn
+    else:
+        s = jnp.einsum("kmsu,knsu->kmn", jnp.conj(psi), psi, optimize=True)
+        s_z = s
     return (jax.lax.with_sharding_constraint(s, replicated),
             jax.lax.with_sharding_constraint(s_z, replicated))
 
@@ -390,9 +395,12 @@ def qp_window_dipoles(dipole_cart, delta_e, qp, *, mesh_xy, output_shape):
     args = (dipole_cart, delta_e, u_cond, u_val,
             device_put_process_local(qp["eps_c"], rep),
             device_put_process_local(qp["eps_v"], rep))
-    program = _qp_dipole_program(mesh_xy, split, logical,
-                                 int(qp["n_cond"]), int(qp["n_val"]))
-    executable = program.lower(*args).compile()
+    signature = tuple(
+        jax.ShapeDtypeStruct(a.shape, a.dtype,
+                             sharding=a.sharding if getattr(a, "committed", False) else None)
+        for a in args)
+    executable = _compiled_qp_dipole_program(
+        mesh_xy, split, logical, int(qp["n_cond"]), int(qp["n_val"]), signature)
     batch = 3 * int(dipole_cart.shape[1])
     shapes = (((batch, width, width), (batch, width, nv)),
               ((batch, nc, width), (batch, width, nv)))
@@ -404,6 +412,12 @@ def qp_window_dipoles(dipole_cart, delta_e, qp, *, mesh_xy, output_shape):
                            source="QP optical window", extra=scratch)
     memory.admit("QP optical window", (("Eq. (3) GEMMs", quote),), memory.room(bucketed=False))
     return executable(*args)
+
+
+@functools.lru_cache(maxsize=16)
+def _compiled_qp_dipole_program(mesh_xy, split, logical, nc, nv, signature):
+    """AOT-compiled Eq. (3) executable, cached once per abstract geometry."""
+    return _qp_dipole_program(mesh_xy, split, logical, nc, nv).lower(*signature).compile()
 
 
 @functools.lru_cache(maxsize=16)
@@ -511,7 +525,7 @@ def load_qp_rotation(restart_file, input_file, qp_rotations_file, *, header,
             f"same (irr_idx_k, sym_idx_k, n_sym_spatial, kirr_to_kfull).  "
             f"why: its off-wedge rows are star images by its own tables.")
     parent, anti = star_parents(irr, sidx, nss, kirr)
-    H = np.einsum("kmn,kn,kln->kml", U, E, np.conj(U))
+    H = (U * E[:, None, :]) @ np.swapaxes(U.conj(), -1, -2)
     h_res, h_other = star_relation_residuals(H, parent, anti)
     if not float(h_res.max()) <= STAR_RELATION_RTOL:
         k_bad = int(np.argmax(h_res))

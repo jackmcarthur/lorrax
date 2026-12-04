@@ -54,6 +54,7 @@ from __future__ import annotations
 import os
 from typing import Optional
 
+import numpy as np
 import jax.numpy as jnp
 
 from common.units import RYD_TO_EV
@@ -132,7 +133,7 @@ def _resolve_head_params(
     vhead_in, whead0_in = _parse_head_overrides(input_file)
     vhead = vhead_in if vhead_in is not None else vhead_restart
     if whead0_in is not None:
-        whead = jnp.asarray([whead0_in], dtype=jnp.complex128)
+        whead = np.asarray([whead0_in], dtype=np.complex128)
     else:
         whead = whead_restart
     source = "v:{}, w:{}".format(
@@ -221,7 +222,8 @@ def head_shifted_eps_c(eps_c, data):
     """
     mode = _check_q0_head_mode(data.get("q0_head", "rank1"))
     if mode == "diagonal":
-        return eps_c - float(data["q0_head_ry"])
+        shift = float(data["q0_head_ry"])
+        return eps_c if shift == 0.0 else eps_c - shift
     if data.get("q0_head_ry", 0.0):
         raise ValueError(
             f"GATE q0_head_mode: bundle has q0_head='rank1' (head on the W "
@@ -243,6 +245,7 @@ def _inject_q0_head(
     nk: int,
     q0_head: str = "rank1",
     defer_whead: bool = False,
+    donate: bool = False,
 ):
     """Inject the rank-1 q=0 ``vhead`` and the screened head in mode ``q0_head``.
 
@@ -308,10 +311,10 @@ def _inject_q0_head(
     apply_w = w0_ready and not defer_whead and whead is not None
     V_q0, W_head = apply_q0_head_rank1_sharded(
         V_q0, W_q if apply_w and not diagonal else None, g0_mu, g0_nu,
-        vhead, whead, cell_volume, omega_index=0)
+        vhead, whead, cell_volume, omega_index=0, donate=donate)
     if apply_w and not diagonal:
         W_q = W_head
-    q0_head_ry = (q0_head_diagonal(jnp.asarray(whead).reshape(-1)[0],
+    q0_head_ry = (q0_head_diagonal(np.asarray(whead).reshape(-1)[0],
                                    cell_volume, nk)
                   if apply_w and diagonal else 0.0)
     v_str = (f"vhead={complex(vhead).real:.6f}"

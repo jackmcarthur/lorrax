@@ -43,6 +43,17 @@ def _count_converged(conv, n_eig):
     return int(sum(bool(conv[i]) for i in range(n_eig)))
 
 
+def _gather_replicated_tree(tree):
+    """Fetch a pytree of small replicated outputs in one device-to-host sync."""
+    leaves, treedef = jax.tree.flatten(tree)
+    if all(getattr(x, "is_fully_addressable", True) for x in leaves):
+        return treedef.unflatten([np.asarray(y) for y in jax.device_get(leaves)])
+    if all(getattr(x, "is_fully_replicated", False) for x in leaves):
+        shards = [x.addressable_data(0) for x in leaves]
+        return treedef.unflatten([np.asarray(y) for y in jax.device_get(shards)])
+    return jax.tree.map(gather_to_host, tree)
+
+
 def _default_precond(r, eigenvalues):
     norms = jnp.sqrt(jnp.sum(jnp.abs(r)**2, axis=tuple(range(1, r.ndim))))
     return r/jnp.maximum(norms, 1e-30).reshape((r.shape[0],)+(1,)*(r.ndim-1))
@@ -118,8 +129,8 @@ def davidson(apply_H, *, n_eig, precond_fn=None, init_fn=None, X0=None,
             _PLANS[full_key] = plan
     started = time.perf_counter()
     values, vectors, info = plan.solve(data if explicit_data else (), initial, tol, max_iter, stall_patience)
-    values = gather_to_host(values)
-    status, iterations, matvecs, restarts, active, residuals = jax.tree.map(gather_to_host, info)
+    values, (status, iterations, matvecs, restarts, active, residuals) = _gather_replicated_tree(
+        (values, info))
     status, iterations, matvecs = int(status), int(iterations), int(matvecs)
     MATVEC_APPLICATIONS[0] = matvecs
     LAST_RUN.clear()
