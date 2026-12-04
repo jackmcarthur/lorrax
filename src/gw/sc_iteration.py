@@ -837,6 +837,15 @@ def make_initial_state_from_dft(inputs: SCInputs) -> SCState:
     )
 
 
+@jax.jit
+def _project_lg_chunk_jit(H_active, D_chunk, k_idx, anti_chunk):
+    """Batched GPU little-group projection chunk: ``sum_l A_l(H_active[k_idx[l]])``."""
+    HD = jnp.einsum("lab,lbc->lac", H_active[k_idx], D_chunk)
+    terms = jnp.einsum("lai,lac->lic", jnp.conj(D_chunk), HD)
+    terms = jnp.where(anti_chunk[:, None, None], jnp.conj(terms), terms)
+    return jnp.zeros_like(H_active).at[k_idx].add(terms)
+
+
 def _project_on_little_groups(inputs, H_loop, ks):
     """``H`` at each kept k averaged over that k's little group; ``(H, max |ΔH|)`` in Ry.
 
@@ -848,6 +857,7 @@ def _project_on_little_groups(inputs, H_loop, ks):
     little group is the identity is unchanged.
     """
     from file_io.qp_wfn import little_group_band_representations
+    from runtime import tiles
     sym = inputs.sym
     n_spatial = int(np.asarray(sym.sym_matrices).shape[0])
     if ks is not None and not ks.is_identity:
@@ -857,24 +867,57 @@ def _project_on_little_groups(inputs, H_loop, ks):
         parents = np.asarray(sym.irr_idx_k, dtype=np.int32)[rows]
     frame = np.asarray(sym.sym_idx_k, dtype=np.int32)[rows] >= n_spatial
     b0, b1 = (int(v) for v in inputs.band_slices.sigma_range)
-    out, moved = H_loop.copy(), 0.0
+    out = H_loop.copy()
     # Every distinct parent at once: identity-only groups need no read, the
     # rest are read in tiles (one collective read per tile, not per parent).
     reps = little_group_band_representations(
         inputs.wfn, mesh=inputs.mesh_xy, parents=parents.tolist(),
         band_start=b0, band_stop=b1)
+    active = []
     for i, (p, conj_frame) in enumerate(zip(parents.tolist(), frame.tolist())):
         group = reps[p]
-        if len(group) == 1:
-            continue
-        H = H_loop[i]
-        total = np.zeros_like(H)
+        if len(group) > 1:
+            active.append((i, group, conj_frame))
+    if not active:
+        return out, 0.0
+
+    active_idx = np.asarray([i for i, _, _ in active], dtype=np.int32)
+    group_sizes = np.asarray([len(g) for _, g, _ in active], dtype=np.float64)
+    total_ops = int(np.sum(group_sizes))
+    nb = int(H_loop.shape[-1])
+    chunk_ops = tiles.tile_units(3 * 16 * max(nb * nb, 1), total_ops, floor=1)
+    dev = jax.local_devices()[0]
+    H_act = jnp.asarray(np.asarray(H_loop[active_idx], dtype=np.complex128), device=dev)
+    totals = jnp.zeros_like(H_act)
+
+    # Stream flattened (D, k_idx, anti) ops in byte-bounded batches through batched GPU einsum.
+    D_buf, k_buf, a_buf = [], [], []
+
+    def _flush():
+        nonlocal totals
+        if not D_buf:
+            return
+        D_dev = jnp.asarray(np.stack(D_buf, axis=0), dtype=jnp.complex128, device=dev)
+        k_dev = jnp.asarray(np.asarray(k_buf, dtype=np.int32), device=dev)
+        a_dev = jnp.asarray(np.asarray(a_buf, dtype=bool), device=dev)
+        totals = totals + _project_lg_chunk_jit(H_act, D_dev, k_dev, a_dev)
+        D_buf.clear()
+        k_buf.clear()
+        a_buf.clear()
+
+    for idx_a, (_, group, conj_frame) in enumerate(active):
         for _, D, antiunitary in group:
-            D = np.conj(D) if conj_frame else D
-            term = D.conj().T @ H @ D
-            total += np.conj(term) if antiunitary else term
-        out[i] = total / len(group)
-        moved = max(moved, float(np.max(np.abs(out[i] - H))))
+            D_buf.append(np.conj(D) if conj_frame else D)
+            k_buf.append(idx_a)
+            a_buf.append(bool(antiunitary))
+            if len(D_buf) >= chunk_ops:
+                _flush()
+    _flush()
+
+    inv_sizes = jnp.asarray(1.0 / group_sizes, dtype=jnp.float64, device=dev)[:, None, None]
+    proj = totals * inv_sizes
+    moved = float(jnp.max(jnp.abs(proj - H_act)))
+    out[active_idx] = np.asarray(proj, dtype=out.dtype)
     return out, moved
 
 

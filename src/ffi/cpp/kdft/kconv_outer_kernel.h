@@ -46,6 +46,7 @@ struct OuterGeo {
     long long ngrp, per;                   // phases per item, pairs per phase
     long long items, combos;               // nyb * nb items; items * ngrp combos
     long long nc;                          // the decode's band count (A (nk, nc, nb, my))
+    long long bt, l_stride, r_stride, a_stride;
     double scale;
 };
 
@@ -53,6 +54,17 @@ struct OuterGeo {
 __device__ __forceinline__ lrx_c2 lrx_mul(lrx_c2 a, lrx_c2 b) {
     return lrx_c2{a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x};
 }
+#if LRX_VREAL
+using lrx_v_t = double;
+__device__ __forceinline__ lrx_c2 lrx_vmul(lrx_c2 a, double b) {
+    return lrx_c2{a.x * b, a.y * b};
+}
+#else
+using lrx_v_t = lrx_c2;
+__device__ __forceinline__ lrx_c2 lrx_vmul(lrx_c2 a, lrx_c2 b) {
+    return lrx_mul(a, b);
+}
+#endif
 
 // Load: bank[j, k] = T[k, a, x0 + xi, b, y0 + yi] (j = xi YB + yi), zero past mx, my.  Consecutive
 // threads take consecutive y (R reads contiguous, the YB threads of one x share the L read).
@@ -83,14 +95,14 @@ __device__ __forceinline__ void load_t(lrx_c2* bank, const lrx_c2* __restrict__ 
 }
 
 // Mid: mode 2's KernMid product with V[x, y, k] (R space, k-MINOR), k fastest across threads.
-__device__ __forceinline__ void mid_v(lrx_c2* bank, const lrx_c2* __restrict__ V, const OuterGeo& g,
+__device__ __forceinline__ void mid_v(lrx_c2* bank, const lrx_v_t* __restrict__ V, const OuterGeo& g,
                                       int x0, int y0, int xlim, int ylim) {
-    const lrx_c2* vb = V + ((long long)x0 * g.my + y0) * NK;
+    const lrx_v_t* vb = V + ((long long)x0 * g.my + y0) * NK;
     for (int i = threadIdx.x; i < TR * NK; i += blockDim.x) {
         const int k = i % NK, j = i / NK, xi = j / YB, yi = j % YB;
         if (xi < xlim && yi < ylim) {
             lrx_c2* e = bank + j * GK::RS + GK::at(k);
-            *e = lrx_mul(*e, vb[((long long)xi * g.my + yi) * NK + k]);
+            *e = lrx_vmul(*e, vb[((long long)xi * g.my + yi) * NK + k]);
         }
     }
     __syncthreads();
@@ -98,7 +110,7 @@ __device__ __forceinline__ void mid_v(lrx_c2* bank, const lrx_c2* __restrict__ V
 
 // One pair's convolution in the bank: load, inverse transform3, Mid, forward transform3.
 __device__ __forceinline__ void conv_pair(lrx_c2* bank, const lrx_c2* __restrict__ L, const lrx_c2* __restrict__ R,
-                                          const lrx_c2* __restrict__ V, const OuterGeo& g, int a, int b, int x0,
+                                          const lrx_v_t* __restrict__ V, const OuterGeo& g, int a, int b, int x0,
                                           int y0, int xlim, int ylim) {
     load_t(bank, L, R, g, a, b, x0, y0, xlim, ylim);
     lrx_kbox::transform3<NX, NY, NZ, TR, 0, fft_direction::inverse>(bank);
@@ -110,7 +122,7 @@ __device__ __forceinline__ void conv_pair(lrx_c2* bank, const lrx_c2* __restrict
 
 #if !LRX_DECODE
 extern "C" __global__ void __launch_bounds__(LRX_NT) lrx_kconv_outer(
-    const lrx_c2* __restrict__ L, const lrx_c2* __restrict__ R, const lrx_c2* __restrict__ V,
+    const lrx_c2* __restrict__ L, const lrx_c2* __restrict__ R, const lrx_v_t* __restrict__ V,
     lrx_c2* __restrict__ U, OuterGeo g) {
     extern __shared__ lrx_c2 bank[];
     const long long pairs = g.na * g.nxb, ucols = g.na * g.mx * g.nb * g.my;
@@ -140,84 +152,93 @@ extern "C" __global__ void __launch_bounds__(LRX_NT) lrx_kconv_outer(
 constexpr int NC = LRX_NC, E = LRX_E;
 constexpr long long SLOT = (long long)NK * NC * YB;               // one combo's partial, complex elements
 
-// Pc (nk, nc, na, mx) as the BSE holds psi^X_c; slots (combos, NK, NC, YB); count (items) zeroed.
+// Pc (nk, nc, na, mx) as the BSE holds psi^X_c; slots (bt, combos, NK, NC, YB); count (bt, items) zeroed.
 extern "C" __global__ void __launch_bounds__(LRX_NT) lrx_kconv_outer_decode(
-    const lrx_c2* __restrict__ L, const lrx_c2* __restrict__ R, const lrx_c2* __restrict__ V,
+    const lrx_c2* __restrict__ L, const lrx_c2* __restrict__ R, const lrx_v_t* __restrict__ V,
     const lrx_c2* __restrict__ Pc, lrx_c2* __restrict__ A, lrx_c2* __restrict__ slots, int* __restrict__ count,
     OuterGeo g) {
     extern __shared__ lrx_c2 bank[];
     __shared__ int last;
     const int items = (int)g.items, nb = (int)g.nb, na = (int)g.na;
+    const int ngrp = (int)g.ngrp, bt = (int)g.bt;
     const long long pairs = g.na * g.nxb;
     for (long long cb = blockIdx.x; cb < g.combos; cb += gridDim.x) {
         const int ph = (int)(cb / items), it = (int)(cb % items);
         const int b = it % nb, y0 = (it / nb) * YB;
         const int ylim = min(YB, (int)g.my - y0);
         const long long p0 = ph * g.per, p1 = min(pairs, p0 + g.per);
-        lrx_c2 acc[E];
+        for (int t = 0; t < bt; ++t) {
+            const lrx_c2* Lt = L + (long long)t * g.l_stride;
+            const lrx_c2* Rt = R + (long long)t * g.r_stride;
+            lrx_c2* At = A + (long long)t * g.a_stride;
+            lrx_c2 acc[E];
 #pragma unroll
-        for (int e = 0; e < E; ++e) acc[e] = lrx_c2{0.0, 0.0};
-        for (long long p = p0; p < p1; ++p) {
-            const int a = (int)(p % na), x0 = (int)(p / na) * XB;
-            const int xlim = min(XB, (int)g.mx - x0);
-            conv_pair(bank, L, R, V, g, a, b, x0, y0, xlim, ylim);
-            // Decode: acc(k, c, yi) += sum_xi conj(Pc[k, c, a, x0 + xi]) U[k, xi, yi], xi in order;
-            // re: Pr Ur then Pi Ui, im: Pr Ui then -Pi Ur (the CUDA decode's per-accumulator order).
+            for (int e = 0; e < E; ++e) acc[e] = lrx_c2{0.0, 0.0};
+            for (long long p = p0; p < p1; ++p) {
+                const int a = (int)(p % na), x0 = (int)(p / na) * XB;
+                const int xlim = min(XB, (int)g.mx - x0);
+                conv_pair(bank, Lt, Rt, V, g, a, b, x0, y0, xlim, ylim);
+                // Decode: acc(k, c, yi) += sum_xi conj(Pc[k, c, a, x0 + xi]) U[k, xi, yi], xi in order;
+                // re: Pr Ur then Pi Ui, im: Pr Ui then -Pi Ur (the CUDA decode's per-accumulator order).
+#pragma unroll
+                for (int e = 0; e < E; ++e) {
+                    const int i = threadIdx.x + e * LRX_NT;
+                    if (i < NK * NC * YB) {
+                        const int yi = i % YB, c = (i / YB) % NC, k = i / (YB * NC);
+                        const lrx_c2* pp = Pc + (((long long)k * NC + c) * na + a) * g.mx + x0;
+                        double re = acc[e].x, im = acc[e].y;
+                        for (int xi = 0; xi < xlim; ++xi) {
+                            const lrx_c2 pv = pp[xi], uv = bank[(xi * YB + yi) * GK::RS + GK::at(k)];
+                            re = fma(pv.x, uv.x, re); re = fma(pv.y, uv.y, re);
+                            im = fma(pv.x, uv.y, im); im = fma(-pv.y, uv.x, im);
+                        }
+                        acc[e] = lrx_c2{re, im};
+                    }
+                }
+                __syncthreads();                                       // the bank is reloaded next pair
+            }
+            // The combo's scaled partial: straight into A[t] when one phase covers the item, else to its slot,
+            // and the combo completing (t, item) sums the item's slots in phase order into A[t].
+            const unsigned long long t_off = (unsigned long long)t * (unsigned long long)g.combos;
+            lrx_c2* sb = (ngrp > 1) ? (slots + (t_off + (unsigned long long)cb) * SLOT) : nullptr;
 #pragma unroll
             for (int e = 0; e < E; ++e) {
                 const int i = threadIdx.x + e * LRX_NT;
                 if (i < NK * NC * YB) {
                     const int yi = i % YB, c = (i / YB) % NC, k = i / (YB * NC);
-                    const lrx_c2* pp = Pc + (((long long)k * NC + c) * na + a) * g.mx + x0;
-                    double re = acc[e].x, im = acc[e].y;
-                    for (int xi = 0; xi < xlim; ++xi) {
-                        const lrx_c2 pv = pp[xi], uv = bank[(xi * YB + yi) * GK::RS + GK::at(k)];
-                        re = fma(pv.x, uv.x, re); re = fma(pv.y, uv.y, re);
-                        im = fma(pv.x, uv.y, im); im = fma(-pv.y, uv.x, im);
+                    const lrx_c2 w{acc[e].x * g.scale, acc[e].y * g.scale};
+                    if (ngrp == 1) {
+                        if (yi < ylim) At[(((long long)k * NC + c) * nb + b) * g.my + y0 + yi] = w;
+                    } else {
+                        sb[i] = w;
                     }
-                    acc[e] = lrx_c2{re, im};
                 }
             }
-            __syncthreads();                                       // the bank is reloaded next pair
-        }
-        // The combo's scaled partial: straight into A when one phase covers the item, else to its slot,
-        // and the combo completing the item sums the item's slots in phase order into A.
-        const int ngrp = (int)g.ngrp;
-        lrx_c2* sb = slots + (unsigned long long)cb * SLOT;
-#pragma unroll
-        for (int e = 0; e < E; ++e) {
-            const int i = threadIdx.x + e * LRX_NT;
-            if (i < NK * NC * YB) {
-                const int yi = i % YB, c = (i / YB) % NC, k = i / (YB * NC);
-                const lrx_c2 w{acc[e].x * g.scale, acc[e].y * g.scale};
-                if (ngrp == 1) {
-                    if (yi < ylim) A[(((long long)k * NC + c) * nb + b) * g.my + y0 + yi] = w;
-                } else {
-                    sb[i] = w;
-                }
+            if (ngrp == 1) {
+                __syncthreads();
+                continue;
             }
-        }
-        if (ngrp == 1) continue;
-        __threadfence();
-        __syncthreads();
-        if (threadIdx.x == 0) last = atomicAdd(count + it, 1) == ngrp - 1;
-        __syncthreads();
-        if (last) {
             __threadfence();
-            for (int i = threadIdx.x; i < NK * NC * YB; i += blockDim.x) {
-                const int yi = i % YB, c = (i / YB) % NC, k = i / (YB * NC);
-                if (yi < ylim) {
-                    const volatile lrx_c2* s0 = slots + (unsigned long long)it * SLOT + i;
-                    double sx = s0->x, sy = s0->y;
-                    for (int q = 1; q < ngrp; ++q) {
-                        const volatile lrx_c2* sq = slots + (unsigned long long)(q * items + it) * SLOT + i;
-                        sx += sq->x; sy += sq->y;
+            __syncthreads();
+            if (threadIdx.x == 0) last = atomicAdd(count + t * items + it, 1) == ngrp - 1;
+            __syncthreads();
+            if (last) {
+                __threadfence();
+                for (int i = threadIdx.x; i < NK * NC * YB; i += blockDim.x) {
+                    const int yi = i % YB, c = (i / YB) % NC, k = i / (YB * NC);
+                    if (yi < ylim) {
+                        const volatile lrx_c2* s0 = slots + (t_off + (unsigned long long)it) * SLOT + i;
+                        double sx = s0->x, sy = s0->y;
+                        for (int q = 1; q < ngrp; ++q) {
+                            const volatile lrx_c2* sq = slots + (t_off + (unsigned long long)q * items + it) * SLOT + i;
+                            sx += sq->x; sy += sq->y;
+                        }
+                        At[(((long long)k * NC + c) * nb + b) * g.my + y0 + yi] = lrx_c2{sx, sy};
                     }
-                    A[(((long long)k * NC + c) * nb + b) * g.my + y0 + yi] = lrx_c2{sx, sy};
                 }
             }
+            __syncthreads();
         }
-        __syncthreads();
     }
 }
 #endif

@@ -67,6 +67,7 @@ struct OuterGeo {
     long long ngrp, per;
     long long items, combos;
     long long nc;
+    long long bt, l_stride, r_stride, a_stride;
     double scale;
 };
 
@@ -104,16 +105,16 @@ struct Built {
     Tile tile;
     int threads = 0;
 };
-using Key = std::tuple<int, int, int, int, int, int, int>;   // dev, nkx, nky, nkz, K, conj, decode nc (0: U)
+using Key = std::tuple<int, int, int, int, int, int, int, int>;   // dev, nkx, nky, nkz, K, conj, decode nc (0: U), vreal
 static std::mutex g_mu;
 static std::map<Key, Built> g_cache;
 static std::map<Key, std::string> g_fail;
 
-static ffi::Error build(int nkx, int nky, int nkz, int K, int conj, int nc, std::string_view cache_dir,
+static ffi::Error build(int nkx, int nky, int nkz, int K, int conj, int nc, int vreal, std::string_view cache_dir,
                         const Built** out) {
     int dev = 0;
     LORRAX_GPU_CHECK(lrx::gpu::get_device(&dev));
-    const Key key{dev, nkx, nky, nkz, K, conj, nc};
+    const Key key{dev, nkx, nky, nkz, K, conj, nc, vreal};
     std::lock_guard<std::mutex> lock(g_mu);
     if (auto it = g_cache.find(key); it != g_cache.end()) { *out = &it->second; return ffi::Error::Success(); }
     if (auto it = g_fail.find(key); it != g_fail.end())
@@ -155,15 +156,15 @@ static ffi::Error build(int nkx, int nky, int nkz, int K, int conj, int nc, std:
                  "-DLRX_XB=" + std::to_string(t.xb), "-DLRX_YB=" + std::to_string(t.yb),
                  "-DLRX_NT=" + std::to_string(threads), "-DLRX_CONJ=" + std::to_string(conj),
                  "-DLRX_DECODE=" + std::to_string(nc > 0 ? 1 : 0), "-DLRX_NC=" + std::to_string(std::max(nc, 1)),
-                 "-DLRX_E=" + std::to_string(std::max(acc, 1))};
+                 "-DLRX_E=" + std::to_string(std::max(acc, 1)), "-DLRX_VREAL=" + std::to_string(vreal)};
     const std::string key_hex = rtc::hex16(rtc::key(prog, nullptr));
     const std::string dir(cache_dir);
     std::string path;
     if (!dir.empty()) {
         std::ostringstream name;
         name << dir << "/kconv_outer_" << (nc > 0 ? "decode_" : "") << nkx << "x" << nky << "x" << nkz << "_K" << K
-             << (nc > 0 ? "_nc" + std::to_string(nc) : std::string()) << (conj ? "_conj" : "") << "_"
-             << rtc::arch_tag(arch) << "_" << key_hex << rtc::kImageExt;
+             << (nc > 0 ? "_nc" + std::to_string(nc) : std::string()) << (conj ? "_conj" : "")
+             << (vreal ? "_vr" : "") << "_" << rtc::arch_tag(arch) << "_" << key_hex << rtc::kImageExt;
         path = name.str();
     }
     rtc::Image img;
@@ -186,25 +187,34 @@ static ffi::Error build(int nkx, int nky, int nkz, int K, int conj, int nc, std:
     return ffi::Error::Success();
 }
 
-// Shape checks shared by both targets; fills the geometry's (na, mx, nb, my, K).
+// Shape checks shared by both targets; fills the geometry's (na, mx, nb, my, K, vreal, bl, br).
 static ffi::Error check(ffi::AnyBuffer L, ffi::AnyBuffer R, ffi::AnyBuffer V, int64_t nkx, int64_t nky,
-                        int64_t nkz, OuterGeo* g, int64_t* K) {
+                        int64_t nkz, bool allow_batch, OuterGeo* g, int64_t* K, int* vreal, int64_t* bl_out,
+                        int64_t* br_out) {
     auto bad = [](const std::string& why) { return fail("kdft-kconv-outer-operands", why, ffi::ErrorCode::kInvalidArgument); };
     if (nkx < 1 || nky < 1 || nkz < 1 || nkx > kAxisMax || nky > kAxisMax || nkz > kAxisMax)
         return fail("kdft-axis", "want every k axis in [1, " + std::to_string(kAxisMax) + "] (the stage's direct-DFT "
                     "line); the router keeps longer axes on the unfused chain", ffi::ErrorCode::kInvalidArgument);
     const auto C = ffi::DataType::C128;
-    if (L.element_type() != C || R.element_type() != C || V.element_type() != C)
-        return bad("operands must all be complex128");
+    const auto F = ffi::DataType::F64;
+    if (L.element_type() != C || R.element_type() != C || (V.element_type() != C && V.element_type() != F))
+        return bad("operands L, R must be complex128 and V must be complex128 or float64");
+    *vreal = V.element_type() == F ? 1 : 0;
     const int64_t nk = nkx * nky * nkz;
     auto ld = L.dimensions(), rd = R.dimensions(), vd = V.dimensions();
-    if (ld.size() != 4 || rd.size() != 4 || vd.size() != 3)
-        return bad("want L (nk,na,mx,K), R (nk,K,nb,my), V (mx,my,nk)");
-    const int64_t na = ld[1], mx = ld[2], k = ld[3], nb = rd[2], my = rd[3];
-    if (ld[0] != nk || rd[0] != nk || rd[1] != k || vd[0] != mx || vd[1] != my || vd[2] != nk || k < 1)
-        return bad("want L (nk,na,mx,K), R (nk,K,nb,my), V (mx,my,nk) with nk = nkx*nky*nkz, K >= 1");
+    const bool lb = allow_batch && ld.size() == 5;
+    const bool rb = allow_batch && rd.size() == 5;
+    if ((!lb && ld.size() != 4) || (!rb && rd.size() != 4) || vd.size() != 3)
+        return bad("want L ([bl,]nk,na,mx,K), R ([br,]nk,K,nb,my), V (mx,my,nk)");
+    const int lo = lb ? 1 : 0, ro = rb ? 1 : 0;
+    const int64_t bl = lb ? ld[0] : 1, br = rb ? rd[0] : 1;
+    const int64_t na = ld[lo + 1], mx = ld[lo + 2], k = ld[lo + 3], nb = rd[ro + 2], my = rd[ro + 3];
+    if (ld[lo + 0] != nk || rd[ro + 0] != nk || rd[ro + 1] != k || vd[0] != mx || vd[1] != my || vd[2] != nk || k < 1)
+        return bad("want L ([bl,]nk,na,mx,K), R ([br,]nk,K,nb,my), V (mx,my,nk) with nk = nkx*nky*nkz, K >= 1");
     g->na = na; g->mx = mx; g->nb = nb; g->my = my;
     *K = k;
+    *bl_out = bl;
+    *br_out = br;
     return ffi::Error::Success();
 }
 
@@ -216,13 +226,16 @@ static ffi::Error launch(const Built* b, long long blocks, lrx::gpu::Stream stre
     return ffi::Error::Success();
 }
 
-// L (nk, na, mx, K), R (nk, K, nb, my), V (mx, my, nk) -> U (nk, na, mx, nb, my), complex128.
+// L (nk, na, mx, K), R (nk, K, nb, my), V (mx, my, nk) [c128 or f64] -> U (nk, na, mx, nb, my), complex128.
 static ffi::Error KleadOuter(lrx::gpu::Stream stream, ffi::AnyBuffer L, ffi::AnyBuffer R, ffi::AnyBuffer V,
                              ffi::Result<ffi::AnyBuffer> U, int64_t nkx, int64_t nky, int64_t nkz, double scale,
                              int64_t conj_r, std::string_view cubin_dir) {
     OuterGeo g{};
-    int64_t K = 0;
-    FFI_RETURN_IF_ERROR(check(L, R, V, nkx, nky, nkz, &g, &K));
+    int64_t K = 0, bl = 1, br = 1;
+    int vreal = 0;
+    FFI_RETURN_IF_ERROR(check(L, R, V, nkx, nky, nkz, false, &g, &K, &vreal, &bl, &br));
+    (void)bl;
+    (void)br;
     const int64_t nk = nkx * nky * nkz;
     auto ud = U->dimensions();
     if (U->element_type() != ffi::DataType::C128 || ud.size() != 5 || ud[0] != nk || ud[1] != g.na ||
@@ -231,7 +244,7 @@ static ffi::Error KleadOuter(lrx::gpu::Stream stream, ffi::AnyBuffer L, ffi::Any
     if (g.na * g.mx * g.nb * g.my == 0) return ffi::Error::Success();
     const Built* b = nullptr;
     FFI_RETURN_IF_ERROR(build(static_cast<int>(nkx), static_cast<int>(nky), static_cast<int>(nkz), static_cast<int>(K),
-                              conj_r ? 1 : 0, 0, cubin_dir, &b));
+                              conj_r ? 1 : 0, 0, vreal, cubin_dir, &b));
     g.nxb = (g.mx + b->tile.xb - 1) / b->tile.xb;
     g.nyb = (g.my + b->tile.yb - 1) / b->tile.yb;
     // Groups of (x block, a) pairs per (y block, b): about eight resident waves of items (the CUDA rule).
@@ -242,6 +255,7 @@ static ffi::Error KleadOuter(lrx::gpu::Stream stream, ffi::AnyBuffer L, ffi::Any
     g.items = base * g.ngrp;
     g.combos = g.items;
     g.nc = 0;
+    g.bt = 1; g.l_stride = 0; g.r_stride = 0; g.a_stride = 0;
     g.scale = scale;
     const void* lp = L.untyped_data();
     const void* rp = R.untyped_data();
@@ -251,48 +265,64 @@ static ffi::Error KleadOuter(lrx::gpu::Stream stream, ffi::AnyBuffer L, ffi::Any
     return launch(b, std::min<long long>(g.items, 2147483647LL), stream, args);
 }
 
-// L, R, V as above, Pc (nk, nc, na, mx) -> A (nk, nc, nb, my), complex128.  Scratch: the combo slots
-// and one counter per item (only when an item is split into phases).
+// L ([bl,] nk, na, mx, K), R ([br,] nk, K, nb, my), V (mx, my, nk) [c128 or f64], Pc (nk, nc, na, mx)
+// -> A ([bt,] nk, nc, nb, my), complex128.  Scratch: the combo slots and one counter per (t, item)
+// (only when an item is split into phases).
 static ffi::Error KleadOuterDecode(lrx::gpu::Stream stream, ffi::ScratchAllocator scratch, ffi::AnyBuffer L,
                                    ffi::AnyBuffer R, ffi::AnyBuffer V, ffi::AnyBuffer Pc,
                                    ffi::Result<ffi::AnyBuffer> A, int64_t nkx, int64_t nky, int64_t nkz,
                                    double scale, int64_t conj_r, std::string_view cubin_dir) {
     OuterGeo g{};
-    int64_t K = 0;
-    FFI_RETURN_IF_ERROR(check(L, R, V, nkx, nky, nkz, &g, &K));
+    int64_t K = 0, bl = 1, br = 1;
+    int vreal = 0;
+    FFI_RETURN_IF_ERROR(check(L, R, V, nkx, nky, nkz, true, &g, &K, &vreal, &bl, &br));
     const int64_t nk = nkx * nky * nkz;
     auto pd = Pc.dimensions(), ad = A->dimensions();
+    const bool any_bat = L.dimensions().size() == 5 || R.dimensions().size() == 5;
+    const bool a_bat = ad.size() == 5;
     const auto C = ffi::DataType::C128;
-    if (Pc.element_type() != C || A->element_type() != C || pd.size() != 4 || ad.size() != 4 || pd[0] != nk ||
-        pd[2] != g.na || pd[3] != g.mx || ad[0] != nk || ad[1] != pd[1] || ad[2] != g.nb || ad[3] != g.my || pd[1] < 1)
-        return fail("kdft-kconv-outer-operands", "want Pc (nk,nc,na,mx) and A (nk,nc,nb,my) c128",
+    if (Pc.element_type() != C || A->element_type() != C || pd.size() != 4 || (a_bat != any_bat) ||
+        (!a_bat && ad.size() != 4))
+        return fail("kdft-kconv-outer-operands", "want Pc (nk,nc,na,mx) and A ([bt,]nk,nc,nb,my) c128",
+                    ffi::ErrorCode::kInvalidArgument);
+    const int ao = a_bat ? 1 : 0;
+    const int64_t bt = a_bat ? ad[0] : 1;
+    if ((bl != 1 && bl != bt) || (br != 1 && br != bt) || bt < 0 || pd[0] != nk || pd[2] != g.na ||
+        pd[3] != g.mx || ad[ao + 0] != nk || ad[ao + 1] != pd[1] || ad[ao + 2] != g.nb || ad[ao + 3] != g.my ||
+        pd[1] < 1)
+        return fail("kdft-kconv-outer-operands", "want Pc (nk,nc,na,mx) and A ([bt,]nk,nc,nb,my) c128",
                     ffi::ErrorCode::kInvalidArgument);
     g.nc = pd[1];
-    if (g.na * g.mx * g.nb * g.my == 0) return ffi::Error::Success();
+    if (bt * g.na * g.mx * g.nb * g.my == 0) return ffi::Error::Success();
     const Built* b = nullptr;
     FFI_RETURN_IF_ERROR(build(static_cast<int>(nkx), static_cast<int>(nky), static_cast<int>(nkz), static_cast<int>(K),
-                              conj_r ? 1 : 0, static_cast<int>(g.nc), cubin_dir, &b));
+                              conj_r ? 1 : 0, static_cast<int>(g.nc), vreal, cubin_dir, &b));
     g.nxb = (g.mx + b->tile.xb - 1) / b->tile.xb;
     g.nyb = (g.my + b->tile.yb - 1) / b->tile.yb;
     const long long items = g.nb * g.nyb, pairs = g.na * g.nxb;
     const long long slot_bytes = nk * g.nc * b->tile.yb * 16;
     const long long resident = static_cast<long long>(kCUs) * b->tile.bpc;
-    g.ngrp = plan_phases(items, pairs, resident, slot_bytes, nk * g.na * g.mx * g.nb * g.my * 16);
+    g.ngrp = plan_phases(items, pairs, resident, bt * slot_bytes, nk * g.na * g.mx * g.nb * g.my * 16);
     g.per = (pairs + g.ngrp - 1) / g.ngrp;
     g.items = items;
     g.combos = items * g.ngrp;
+    g.bt = bt;
+    g.l_stride = bl > 1 ? nk * g.na * g.mx * K : 0;
+    g.r_stride = br > 1 ? nk * K * g.nb * g.my : 0;
+    g.a_stride = nk * g.nc * g.nb * g.my;
     g.scale = scale;
-    if (g.combos >= (int64_t(1) << 31)) return fail("kdft-kconv-outer-operands", "too many (phase, item) combos");
+    if (g.combos >= (int64_t(1) << 31) || bt * items >= (int64_t(1) << 31))
+        return fail("kdft-kconv-outer-operands", "too many (phase, item) combos");
     void* sp = nullptr;
     void* np = nullptr;
     if (g.ngrp > 1) {
-        std::optional<void*> sl = scratch.Allocate(static_cast<size_t>(g.combos * slot_bytes));
-        std::optional<void*> cn = scratch.Allocate(static_cast<size_t>(items * sizeof(int)));
+        std::optional<void*> sl = scratch.Allocate(static_cast<size_t>(bt * g.combos * slot_bytes));
+        std::optional<void*> cn = scratch.Allocate(static_cast<size_t>(bt * items * sizeof(int)));
         if (!sl.has_value() || !cn.has_value())
             return fail("kdft-kconv-outer-scratch", "scratch allocation (slots, counters)");
         sp = *sl;
         np = *cn;
-        LORRAX_GPU_CHECK(lrx::gpu::memset_async(np, 0, static_cast<size_t>(items * sizeof(int)), stream));
+        LORRAX_GPU_CHECK(lrx::gpu::memset_async(np, 0, static_cast<size_t>(bt * items * sizeof(int)), stream));
     }
     const void* lp = L.untyped_data();
     const void* rp = R.untyped_data();

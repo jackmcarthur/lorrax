@@ -578,8 +578,16 @@ def _bispinor_tile_spec(mu_L, nu_L, *, zeta_C, zeta_T, use_ibz_C, use_ibz_T,
 
 @lru_cache(maxsize=8)
 def _cartesian_tt_rotate_kernel(shardings):
-    """Cached JIT for ``U^H V_fit U`` over the six unique TT tiles."""
+    """Cached JIT for ``U^H V_fit U`` over the six unique TT tiles (ppermute transpose, 0 all-gather)."""
+    from common.collectives import transpose_xy
     names = UNIQUE_TILES[1:]
+    mesh_xy = None
+    if shardings and isinstance(shardings[0], NamedSharding):
+        spec = tuple(shardings[0].spec)
+        m = shardings[0].mesh
+        if (len(spec) >= 2 and spec[-2:] == ("x", "y")
+                and m.shape.get("x") == m.shape.get("y") and m.size > 1):
+            mesh_xy = m
 
     def rotate(u_mat, *V):
         tiles = dict(zip(names, V))
@@ -587,7 +595,7 @@ def _cartesian_tt_rotate_kernel(shardings):
         def fit_tile(a, b):
             if a <= b:
                 return tiles[(a, b)]
-            return jnp.conj(jnp.swapaxes(tiles[(b, a)], -1, -2))
+            return jnp.conj(transpose_xy(tiles[(b, a)], mesh_xy))
 
         full = {(a, b): fit_tile(a, b) for a in (1, 2, 3) for b in (1, 2, 3)}
         out = []
