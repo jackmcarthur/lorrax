@@ -267,15 +267,180 @@ def line_width_bounds(meta, *, mesh_xy, photon_bases=None):
     return widths
 
 
+def _close_hermitian_cut(row, count, multiplet_tol):
+    """Expand ``count`` over any degenerate boundary multiplet (matches distrib_la.polar)."""
+    n = len(row)
+    while 0 < count < n:
+        a, b = float(row[count - 1]), float(row[count])
+        if abs(a - b) > multiplet_tol * max(abs(a), abs(b)):
+            break
+        count += 1
+    return count
+
+
+@lru_cache(maxsize=32)
+def _flatten_batch_leading(mesh):
+    """Flatten leading batch axes ``[B, S, n, n] -> [B*S, n, n]`` on device (zero-copy)."""
+    batch3 = NamedSharding(mesh, P(("x", "y"), None, None))
+
+    def _flat(a):
+        return a.reshape((-1,) + a.shape[-2:])
+
+    return jax.jit(_flat, out_shardings=batch3)
+
+
+@lru_cache(maxsize=32)
+def _unflatten_batch_leading(mesh, leading: tuple[int, ...]):
+    """Restore leading batch axes ``[B*S, n, r] -> [B, S, n, r]`` on device (zero-copy)."""
+    batch_nd = NamedSharding(mesh, P(("x", "y"), *((None,) * (len(leading) + 1))))
+
+    def _unflat(a):
+        return a.reshape(leading + a.shape[-2:])
+
+    return jax.jit(_unflat, out_shardings=batch_nd)
+
+
+@lru_cache(maxsize=32)
+def _leading_subspace_batch_kernel(
+    mesh, n: int, max_width: int, ell: int, rcond: float, multiplet_tol: float,
+):
+    """Deterministic rank-local block subspace iteration for batch-layout Hermitian ``[B, n, n]``."""
+    from jax import shard_map
+    py = int(mesh.shape["y"])
+    batch = P(("x", "y"), None, None)
+    rep = NamedSharding(mesh, P())
+    out_v = NamedSharding(mesh, batch)
+
+    def _local(a_loc, real_rows):
+        local_b = int(a_loc.shape[0])
+        r = jax.lax.axis_index("x") * py + jax.lax.axis_index("y")
+        live = (r * local_b + jnp.arange(local_b)) < real_rows
+        a = jnp.where(live[:, None, None], a_loc, 0.0)
+        lam_loc, v_loc, ok_loc = distrib_la.batched_hermitian_subspace_eigh(
+            a,
+            max_width,
+            oversample=ell - max_width,
+            rcond=rcond,
+            multiplet_tol=multiplet_tol,
+            active_mask=live,
+            fallback_to_eigh=False,
+            return_subspace=True,
+            return_converged=True,
+        )
+        lam_loc = jnp.where(live[:, None], lam_loc, 0.0)
+        v_loc = jnp.where(live[:, None, None], v_loc, 0.0)
+        lam_all = jax.lax.all_gather(lam_loc, ("x", "y"), axis=0, tiled=True)
+        ok_all = jax.lax.all_gather(ok_loc, ("x", "y"), axis=0, tiled=True)
+        return lam_all, v_loc, ok_all
+
+    mapped = shard_map(
+        _local, mesh=mesh, in_specs=(batch, P()), out_specs=(P(), batch, P()),
+        check_vma=False,
+    )
+    return jax.jit(mapped, out_shardings=(rep, out_v, rep))
+
+
 def leading_response_directions(matrix, width, **kwargs):
     """Select within the PSD response's resolved support before Gram equilibration.
 
     A requested width can exceed the response rank. Exclude eigenvalues below
     the dense eigensystem's n*eps relative resolution, not weak Gram modes or
     negative poles; all downstream physical gates remain unchanged.
+
+    For batch-layout stacks whose requested width is well below ``n``, routes
+    through deterministic :func:`distrib_la.batched_hermitian_subspace_eigh`
+    (pure batched GEMMs + CholQR2, avoiding full ``n x n`` ``syevd``) while
+    preserving exact ``rcond`` support gating and boundary multiplet closure,
+    falling back transparently to :func:`distrib_la.leading_eigenvectors`
+    otherwise.
     """
-    return distrib_la.leading_eigenvectors(
-        matrix, width, rcond=matrix.shape[-1] * np.finfo(np.float64).eps, **kwargs)
+    rcond = matrix.shape[-1] * np.finfo(np.float64).eps
+    fallback = lambda: distrib_la.leading_eigenvectors(
+        matrix, width, rcond=rcond, **kwargs)
+    eigh_plan = kwargs.get("eigh_plan")
+    column_extent = kwargs.get("column_extent")
+    if (isinstance(matrix, jax.core.Tracer)
+            or eigh_plan is None or column_extent is None
+            or matrix.ndim not in (3, 4)
+            or matrix.shape[-2] != matrix.shape[-1]
+            or is_face_stack(matrix)):
+        return fallback()
+    mesh = eigh_plan.mesh
+    sharding = getattr(matrix, "sharding", None)
+    batch_sharding = NamedSharding(mesh, P(("x", "y"), *((None,) * (matrix.ndim - 1))))
+    if not (isinstance(sharding, NamedSharding)
+            and sharding.is_equivalent_to(batch_sharding, matrix.ndim)):
+        return fallback()
+    n = int(matrix.shape[-1])
+    if n < _RSVD_MIN_N:
+        return fallback()
+    leading = tuple(int(d) for d in matrix.shape[:-2])
+    n_flat = int(np.prod(leading))
+    if isinstance(width, (tuple, list, np.ndarray)):
+        widths_flat = tuple(int(v) for v in np.asarray(width).reshape(-1))
+        if len(widths_flat) != n_flat or any(v < 0 or v > n for v in widths_flat) or max(widths_flat) < 1:
+            return fallback()
+        max_w = max(widths_flat)
+    else:
+        w_int = int(width)
+        if not 1 <= w_int <= n:
+            return fallback()
+        widths_flat = (w_int,) * n_flat
+        max_w = w_int
+    multiplet_tol = float(kwargs.get("multiplet_tol", 1e-6))
+    if not math.isfinite(multiplet_tol) or multiplet_tol < 0.0:
+        return fallback()
+    oversample = max(32, max_w // 2)
+    ell = max_w + oversample
+    if ell >= n // 2:
+        return fallback()
+    real_rows = kwargs.get("real_rows")
+    flat_real = (
+        n_flat if real_rows is None
+        else int(real_rows) * (int(leading[1]) if matrix.ndim == 4 else 1)
+    )
+    mat_3d = _flatten_batch_leading(mesh)(matrix) if matrix.ndim == 4 else matrix
+    lam_dev, v_dev, ok_dev = _leading_subspace_batch_kernel(
+        mesh, n, max_w, ell, float(rcond), multiplet_tol)(mat_3d, jnp.int32(flat_real))
+    lam_host = np.asarray(jax.device_get(lam_dev), dtype=np.float64)
+    ok_host = np.asarray(jax.device_get(ok_dev), dtype=bool)
+    if not np.all(ok_host) or not np.all(np.isfinite(lam_host)):
+        return fallback()
+    counts = []
+    for i in range(n_flat):
+        if i >= flat_real or widths_flat[i] == 0:
+            counts.append(0)
+            continue
+        row = lam_host[i]
+        scale = float(np.max(np.abs(row)))
+        above = int(np.count_nonzero(row > rcond * scale)) if scale > 0.0 else 0
+        c = min(widths_flat[i], above)
+        c = _close_hermitian_cut(row, c, multiplet_tol)
+        if c >= ell:
+            return fallback()
+        counts.append(int(c))
+    largest = max(counts) if counts else 0
+    extent = int(column_extent(largest))
+    if extent < largest or extent < 1 or extent % int(mesh.shape["y"]):
+        return fallback()
+    from common.collectives import device_put_process_local
+    counts_dev = device_put_process_local(
+        np.asarray(counts, dtype=np.int64), NamedSharding(mesh, P()))
+    q_out = _rsvd_select_batch_columns(mesh, extent)(v_dev, counts_dev)
+    if matrix.ndim == 4:
+        q_out = _unflatten_batch_leading(mesh, leading)(q_out)
+        s0, s1 = leading
+        spectra = tuple(
+            tuple(np.array(lam_host[i * s1 + j, :counts[i * s1 + j]], dtype=np.float64, copy=True)
+                  for j in range(s1))
+            for i in range(s0)
+        )
+    else:
+        spectra = tuple(
+            np.array(lam_host[i, :counts[i]], dtype=np.float64, copy=True)
+            for i in range(n_flat)
+        )
+    return q_out, spectra
 
 
 def infinity_directions(kernels, m1, width, **kwargs):
@@ -330,10 +495,11 @@ def _close_rsvd_cut(row, count, multiplet_tol):
 def _rsvd_batch_kernel(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_STEPS):
     """Deterministic rank-local block subspace iteration for batch-layout W ``[B, n, n]``.
 
-    Runs ``n_power`` iterations of ``V <- orth(W^H (W V))`` (one QR per
-    ``W^H W`` pair -> exponent ``2*n_power`` on the subspace angle with half
-    the QR calls), then exact Rayleigh-Ritz ``Q_y, R_y = qr(W V)``,
-    ``svd(R_y)`` without squaring ``W`` in the final projection.
+    Runs ``n_power`` iterations of ``U <- chol_qr2(W V)``, ``V <- chol_qr2(W^H U)``
+    via :func:`distrib_la.batched_chol_qr2` (avoiding serial ``vmap(qr)`` and
+    never squaring the condition number in the power loop), followed by Gram
+    Rayleigh-Ritz :func:`distrib_la.batched_gram_right_svd` on ``W V``
+    (avoiding serial ``vmap(svd)``).
     """
     from jax import shard_map
     from jax.sharding import NamedSharding, PartitionSpec as P
@@ -351,14 +517,15 @@ def _rsvd_batch_kernel(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_STEPS)
         k1, k2 = jax.random.split(jax.random.PRNGKey(_RSVD_SEED))
         omega = (jax.random.normal(k1, (n, ell), dtype=jnp.float64)
                  + 1j * jax.random.normal(k2, (n, ell), dtype=jnp.float64)) / jnp.sqrt(2.0)
-        qr_batch = jax.vmap(lambda a: jnp.linalg.qr(a, mode="reduced"))
-        v, _ = qr_batch(jnp.matmul(wh, jnp.matmul(w, omega[None])))
-        v = jax.lax.fori_loop(
-            0, n_power - 1,
-            lambda _, v_cur: qr_batch(jnp.matmul(wh, jnp.matmul(w, v_cur)))[0], v)
-        _, r_mat = qr_batch(jnp.matmul(w, v))
-        _, s_loc, vh_r = jax.vmap(lambda a: jnp.linalg.svd(a, full_matrices=False))(r_mat)
-        v_loc = jnp.matmul(v, jnp.conj(jnp.swapaxes(vh_r, -1, -2)))
+
+        def _power_step(_, v_cur):
+            u_cur = distrib_la.batched_chol_qr2(jnp.matmul(w, v_cur), return_r=False)
+            return distrib_la.batched_chol_qr2(jnp.matmul(wh, u_cur), return_r=False)
+
+        v = _power_step(0, jnp.broadcast_to(omega[None], (local_b, n, ell)))
+        v = jax.lax.fori_loop(0, n_power - 1, _power_step, v)
+        s_loc, v_r = distrib_la.batched_gram_right_svd(jnp.matmul(w, v))
+        v_loc = jnp.matmul(v, v_r)
         s_loc = jnp.where(live[:, None], s_loc, 0.0)
         v_loc = jnp.where(live[:, None, None], v_loc, 0.0)
         s_all = jax.lax.all_gather(s_loc, ("x", "y"), axis=0, tiled=True)

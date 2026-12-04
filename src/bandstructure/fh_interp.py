@@ -69,7 +69,7 @@ from common.collectives import (
     transpose_xy,
 )
 from runtime.padding import padded_axis
-from distrib_la import eigh_local, mesh_key as _mesh_key
+from distrib_la import batched_chol_qr2, eigh_local, mesh_key as _mesh_key
 
 logger = get_logger(__name__)
 
@@ -744,9 +744,9 @@ def top_block_eigh(K, X0, window, *, tol: float = TOP_BLOCK_TOL,
     herm = lambda m: jnp.swapaxes(m, -1, -2).conj()
     # Negate only the skinny (..., n, b) product -(K @ X), never K itself,
     # avoiding an extra (..., n, n) HBM copy.
-    X = jnp.linalg.qr(X0)[0]
+    X = batched_chol_qr2(X0, return_r=False)
     for _ in range(int(power)):
-        X = jnp.linalg.qr(-(K @ X))[0]
+        X = batched_chol_qr2(-(K @ X), return_r=False)
 
     def ritz(X, step):
         Y = -(K @ X)
@@ -768,7 +768,7 @@ def top_block_eigh(K, X0, window, *, tol: float = TOP_BLOCK_TOL,
         return (carry[5] > tol) & (carry[4] < max_iter)
 
     def step(carry):
-        return ritz(jnp.linalg.qr(carry[1])[0], carry[4] + 1)
+        return ritz(batched_chol_qr2(carry[1], return_r=False), carry[4] + 1)
 
     X_fin, _, mu, U, steps, res = lax.while_loop(
         more, step, ritz(X, int(power)))

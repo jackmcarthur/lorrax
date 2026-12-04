@@ -20,6 +20,7 @@ from lxkit import ordered_psum
 from distrib_la._active_local import interval_rows
 from distrib_la.active_subspace import (LocalSubspacePlan, _orthogonalization_range, native_fields,
                                        native_leg, plan_local_subspace)
+from distrib_la.chol_qr import batched_chol_qr2, distributed_chol_qr2
 from distrib_la.loader import probe_target
 from distrib_la.local_eigh import eigh_local
 
@@ -299,7 +300,14 @@ class XlaSubspacePlan:
         return jnp.where(valid, out, jnp.nan)
 
     store = CpuSubspacePlan.store
-    qr = CpuSubspacePlan.qr
+
+    def qr(self, rows):
+        flat = rows.reshape(rows.shape[0], -1)
+        if flat.shape[1] < rows.shape[0]:
+            raise ValueError('QR needs at least as many vector entries as rows')
+        q, r = batched_chol_qr2(flat.T)
+        return q.T.reshape(rows.shape), r
+
     constrain = LocalSubspacePlan.constrain
     normalize = LocalSubspacePlan.normalize
 
@@ -334,24 +342,18 @@ class DistributedSubspacePlan:
                      for a in (item if isinstance(item, tuple) else (item,)))
 
     def qr(self, rows):
-        """Stable TSQR: gather only small R factors, never vector rows.
+        """Distributed 2-pass Cholesky-QR with automatic exact TSQR fallback.
 
-        Local tiles may have fewer entries than the block width. Their
-        reduced QR contributes min(local_entries, width) rows to the stack.
+        Reduces only the small ``(width, width)`` Gram matrix via
+        :func:`lxkit.ordered_psum` and applies local triangular solves on
+        well-conditioned blocks; falls back synchronously on every rank to
+        exact TSQR whenever ill-conditioned or rank-deficient.
         """
         width = rows.shape[0]
         if width > (self.local.max_block_size or self.n_eig):
             raise ValueError('QR block exceeds planned scratch width')
         def body(rows):
-            flat = rows.reshape(width, -1)
-            q_local, r_local = jnp.linalg.qr(flat.T, mode='reduced')
-            r_stack = jax.lax.all_gather(r_local, self.axes, axis=0, tiled=True)
-            q_small, r = jnp.linalg.qr(r_stack, mode='reduced')
-            height = r_local.shape[0]
-            start = jax.lax.axis_index(self.axes)*height
-            factor = jax.lax.dynamic_slice_in_dim(q_small, start, height, axis=0)
-            q = (q_local @ factor).T.reshape(rows.shape)
-            return q, r
+            return distributed_chol_qr2(rows, self.axes)
         return self._map(body, (self.vector_sharding.spec,),
                          (self.vector_sharding.spec, P()))(rows)
 
