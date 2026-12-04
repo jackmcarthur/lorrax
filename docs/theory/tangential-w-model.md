@@ -102,7 +102,7 @@ is why the time-reversal-broken model costs the same storage as the TRS one
 | $z$, $\Omega_j$, $E_n$ | frequencies | Ry |
 | $s=z^2$, $\Lambda_j=\Omega_j^2$ | squared frequency | Ry² |
 | $b_j$ (stored factor) | vector per pole | Ry$^{3/2}$ |
-| $R_{+,j}=b_jb_j^\dagger/(2\Omega_j)$ | positive residue | Ry |
+| $R_{+,j}=b_jb_j^\dagger/(2\Omega_j)$ | positive residue | Ry² |
 | $M_k$ | high-frequency moments of $W_c$ | Ry$^{k+2}$ |
 
 The poles are real. The retarded $\pm i\eta$ is applied once, by the consumer,
@@ -815,6 +815,8 @@ Both traces are invariant under rotations within exactly degenerate measured sub
 For an ordered charge response the sampled state has two components, $v$ and $w=Tv$, where $T$ is the signed excitation operator. Let $g_v=\sum_I\|v\|^2$, $g_w=\sum_I\|w\|^2$, and $\nu_I^2=g_w/g_v$. The common output strength is $p_I=(\|B^\dagger w_I\|_F^2+\nu_I^2\|B^\dagger v_I\|_F^2)/g_v$. The factor $\nu_I^2$ gives both terms the same dimensions. The ordered Ritz pencil then uses its native paired positive- and negative-frequency construction.
 
 ### Optical quasiparticle window
+
+The keyword `optical` refers to the band-energy window of interest for optical pumping. Every quasiparticle level in that window enters the accuracy comparison, including levels connected by dipole-forbidden transitions. The calculation uses all physical momentum transfers. For the complete preset, its error bounds and the dimensions that determine its cost, see [Shared-pole screening for a quasiparticle energy window](quasiparticle-window-screening.md).
 
 For reciprocal scalar charge screening, `sigma_w_accuracy = optical` uses the band energies, occupations, broadening and requested quasiparticle window. Its default interval extends 2.5 eV on either side of the Fermi level. The acquisition uses the compact bulk sampling or the full slab sampling. It covers the resonant transfers of the requested window. The following reduction also accounts for couplings between that window and the other bands in the quasiparticle Hamiltonian.
 
