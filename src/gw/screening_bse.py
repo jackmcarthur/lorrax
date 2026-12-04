@@ -105,7 +105,7 @@ import os
 
 import numpy as np
 import jax
-from jax.sharding import NamedSharding, PartitionSpec as P
+from jax.sharding import PartitionSpec as P
 
 import common.timing as timing
 from common.log import get_logger
@@ -725,9 +725,10 @@ def _ladder_wedge(tensors_filename, z_list_ry, mesh_xy, *, input_file,
 
             def stream(iz, zz, wc_z, resid_z, iters_z):
                 wall = time.perf_counter() - clock["t"]
-                live = np.asarray(iters_z)[np.asarray(iters_z) > 0]
+                it_arr = np.asarray(iters_z)
+                live = it_arr[it_arr > 0]
                 worst_z = float(np.max(resid_z)) if resid_z.size else 0.0
-                hot_z = int(np.max(iters_z)) if iters_z.size else 0
+                hot_z = int(np.max(it_arr)) if it_arr.size else 0
                 peak = memory.boundary()
                 log.debug(
                     f"  Ladder W(z) {_resolvent_diagram_name(include_w)} "
@@ -895,9 +896,6 @@ def _assert_mu_width(tile, mu_target, *, where):
             f"body under the wrong unfold tables, which is the finite-q "
             f"class of bug that is invisible at q=0.")
     return tile
-
-
-from .qgrid_symmetry import qgrid_trs_policy_for
 
 
 def _assemble_wedge_w(wc_wedge, V_q, *, sym, centroid_indices, meta,
@@ -1105,32 +1103,35 @@ def make_ladder_wc_source(
                 head_resolver=head_resolver, head_channel=head_channel,
                 print_fn=print_fn)
             state["prepared"] = True
-        wedge = _ladder_wedge(
-            tensors_filename, z_all, mesh_,
-            input_file=getattr(config, "input_file", ""),
-            include_w=True, print_fn=print_fn,
-            config=config, meta=meta_, wfn=head_resolver.wfn)
-        _assert_wedge_matches_run(wedge, sym)
-        iteration_head = _finalize_ladder_head(
-            wedge, config=config, meta=meta_, head_resolver=head_resolver,
-            print_fn=print_fn)
         shape = (z_all.size, q_idx.size, meta_.n_rmu, meta_.n_rmu)
         mu_target = int(V.shape[-1])
-        for index in range(z_all.size):
+        mu_basis = getattr(meta_, "mu_basis", None)
+
+        def _write_slab(index, _z, wc_z):
             if wc_ready[index]:
-                continue
+                return
             Wc = _assert_mu_width(
-                wedge.wc[index], mu_target,
-                where=f"MPA Wc slab z[{index}]")
-            if getattr(meta_, 'mu_basis', None) is not None:
+                wc_z, mu_target, where=f"MPA Wc slab z[{index}]")
+            if mu_basis is not None:
                 # The store keeps the canonical centroid order.
-                Wc = meta_.mu_basis.unpack_operator(Wc)
+                Wc = mu_basis.unpack_operator(Wc)
             Wc.block_until_ready()
             mpa_store.write_w_slab_collective(
                 sample_path, _WC, index, Wc, mesh_xy=mesh_,
                 global_shape=shape)
             del Wc
-        return iteration_head
+
+        # Stream one z slab at a time instead of stacking all n_z slabs in HBM.
+        wedge = _ladder_wedge(
+            tensors_filename, z_all, mesh_,
+            input_file=getattr(config, "input_file", ""),
+            include_w=True, print_fn=print_fn,
+            config=config, meta=meta_, wfn=head_resolver.wfn,
+            on_z=_write_slab)
+        _assert_wedge_matches_run(wedge, sym)
+        return _finalize_ladder_head(
+            wedge, config=config, meta=meta_, head_resolver=head_resolver,
+            print_fn=print_fn)
 
     return _wc_from_ladder
 

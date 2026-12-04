@@ -76,18 +76,21 @@ def fit_ladder_head_actions(evaluate,recipe,legacy_z,*,gap,mesh=None):
                 raise ValueError('GATE ladder_head_operator: changed quadrature receipt across batches')
             fixed['quadrature']=row['quadrature']
         for index,z in enumerate(missing):
-            cache[z]={name:np.asarray(row[name])[index] for name in ('Wc','dWc_ds')}
+            entry={name:np.asarray(row[name])[index] for name in ('Wc','dWc_ds')}
             if 'Xi' in row:
-                cache[z]['Xi']=np.asarray(row['Xi'])[index]
-        if not all(np.isfinite(a).all() for entry in cache.values() for a in entry.values()):
-            raise ValueError('GATE ladder_head_observation: finite exact actions required')
+                entry['Xi']=np.asarray(row['Xi'])[index]
+            if not all(np.isfinite(a).all() for a in entry.values()):
+                raise ValueError('GATE ladder_head_observation: finite exact actions required')
+            cache[z]=entry
     def fields(points):
         points=tuple(dict.fromkeys(map(complex,points)))
         return dict(fixed,z=np.asarray(points),**{name:np.asarray([cache[z][name] for z in points])
                                                 for name in ('Wc','dWc_ds')})
-    def moment(order):
+    def moment(order,*,observe_now=True):
         xi,weights=head_quadrature_rule(order)
-        points=tuple(map(complex,1j*xi));observe(points)
+        points=tuple(map(complex,1j*xi))
+        if observe_now:
+            observe(points)
         return complex(np.sum(weights*(fields(points)['Wc']-cache[0j]['Wc'])/xi**2)/np.pi),points
 
     body_fit=[_sample_point(recipe,i) for i in recipe['fit_ids']]
@@ -111,8 +114,11 @@ def fit_ladder_head_actions(evaluate,recipe,legacy_z,*,gap,mesh=None):
     # coincident head-held coordinate stays independent in THIS pencil.
     fit.difference_update(held)
     observe(sorted(fit|held,key=lambda z:(z.real,z.imag)))
-    inverse24,quad24=moment(24)
-    inverse48,quad48=moment(48)
+    # Batch both baseline Gauss-Legendre orders into one callback evaluation.
+    observe(tuple(map(complex,1j*head_quadrature_rule(24)[0]))
+            +tuple(map(complex,1j*head_quadrature_rule(48)[0])))
+    inverse24,quad24=moment(24,observe_now=False)
+    inverse48,quad48=moment(48,observe_now=False)
     if not np.isfinite([inverse24,inverse48]).all():
         raise ValueError('GATE ladder_head_inverse_moment: finite imaginary quadrature required')
     inverse,reference_order=inverse48,48
@@ -133,23 +139,35 @@ def fit_ladder_head_actions(evaluate,recipe,legacy_z,*,gap,mesh=None):
     attempts=[];promotions=[];promotion_records=[];extra=0
     for refinement in range(cap+1):
         chosen=None;chosen_key=None
+        ordered=tuple(sorted(fit,key=lambda z:(z.real,z.imag)))
+        f=fields(ordered)
+        observations=fields((*ordered,*sorted(held,key=lambda z:(z.real,z.imag))))
         for cut in (1e-8,1e-10,1e-12):
-            ordered=tuple(sorted(fit,key=lambda z:(z.real,z.imag)))
-            f=fields(ordered)
             model=scalar_head_ritz(f['z'],f['Wc'],f['dWc_ds'],
                 moment_m1=fixed['M1'],moment_m3=fixed['M3'],gram_keep=cut,mesh=mesh)
-            observations=fields((*ordered,*sorted(held,key=lambda z:(z.real,z.imag))))
             certificate=scalar_head_certificate(model,observations,eta_ry=eta,
                 static_value=cache[0j]['Wc'],inverse_m1=inverse,mesh=mesh)
-            errors=agreed_max([certificate['sample_value_relative'],certificate['sample_slope_relative']])
-            hf=[max(np.asarray(v).max() for v in row.values())
-                for row in certificate['high_frequency'].values()]
-            static_error,inverse_error,*hf=agreed_max([certificate['static_relative'],
-                certificate['inverse_m1_relative'],*hf])
+            err_local=np.asarray([certificate['sample_value_relative'],
+                                  certificate['sample_slope_relative']],dtype=np.float64)
+            hf_local=[float(max(np.asarray(v).max() for v in row.values()))
+                      for row in certificate['high_frequency'].values()]
+            packed_max=agreed_max(np.concatenate([
+                err_local.ravel(),
+                np.asarray([certificate['static_relative'],
+                            certificate['inverse_m1_relative'],
+                            *hf_local,
+                            float(np.max(model['diagnostics']['reduction']['gram_condition']))],
+                           dtype=np.float64),
+            ]))
+            n_err=err_local.size
+            errors=packed_max[:n_err].reshape(err_local.shape)
+            static_error=float(packed_max[n_err])
+            inverse_error=float(packed_max[n_err+1])
+            hf=[float(v) for v in packed_max[n_err+2:-1]]
+            condition=float(packed_max[-1])
             high=max(hf)
             moment_score=max(static_error/static_tol,inverse_error/scalar_tol,high/scalar_tol)
             moments_ok=moment_score<=1
-            condition=float(agreed_max(np.max(model['diagnostics']['reduction']['gram_condition'])))
             attempt=dict(refinement=refinement,gram_keep=cut,rank=len(model['Omega_p']),
                 max_sample_error=float(np.max(errors)),static=float(static_error),
                 inverse_m1=float(inverse_error),high_frequency=float(high),
@@ -265,7 +283,7 @@ def build_ladder_head_fit(restart,config,meta,mesh,head_resolver,*,identity):
     grid=tuple(int(data[k]) for k in ('nkx','nky','nkz'))
     eps_c=np.asarray(gather_to_host(data['eps_c']))[:,:int(data['n_cond'])]
     eps_v=np.asarray(gather_to_host(data['eps_v']))[:,:int(data['n_val'])]
-    gap=float(np.min(eps_c[:,:,None]-eps_v[:,None,:]))
+    gap=float(np.min(eps_c.min(axis=1)-eps_v.max(axis=1)))
     geometry=CoulombGeometry.from_wfn(wfn)
     kernel=get_kernel(config.sys_dim)
     tensors,solves={},[]

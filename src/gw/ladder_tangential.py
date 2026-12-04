@@ -13,20 +13,30 @@ import numpy as np
 from jax.sharding import NamedSharding, PartitionSpec as P
 
 
+def _norm_ratio(a, b):
+    tiny = jnp.finfo(jnp.float64).tiny
+    numerator, scale = jnp.max(jnp.abs(a)), jnp.max(jnp.abs(b))
+    return jnp.where(scale > 0, numerator / jnp.maximum(scale, tiny),
+                     jnp.where(numerator == 0, 0., jnp.inf))
+
+
+def _diff_ratio(a, b):
+    tiny = jnp.finfo(jnp.float64).tiny
+    return jnp.max(jnp.abs(a - b)) / jnp.maximum(jnp.max(jnp.abs(a)), tiny)
+
+
 @lru_cache(maxsize=None)
 def _relative_difference(mesh):
-    return jax.jit(lambda a, b: jnp.max(jnp.abs(a-b)) /
-                   jnp.maximum(jnp.max(jnp.abs(a)), jnp.finfo(jnp.float64).tiny),
-                   out_shardings=NamedSharding(mesh, P()))
+    return jax.jit(_diff_ratio, out_shardings=NamedSharding(mesh, P()))
 
 
 @lru_cache(maxsize=None)
-def _relative_norm(mesh):
-    def ratio(a, b):
-        numerator, scale = jnp.max(jnp.abs(a)), jnp.max(jnp.abs(b))
-        return jnp.where(scale > 0, numerator/jnp.maximum(scale, jnp.finfo(jnp.float64).tiny),
-                         jnp.where(numerator == 0, 0., jnp.inf))
-    return jax.jit(ratio, out_shardings=NamedSharding(mesh, P()))
+def _first_sample_checks(mesh):
+    def _checks(wc, wc_neg, m0, m1, m2, m3):
+        return jnp.stack([_diff_ratio(wc, wc_neg),
+                          _norm_ratio(m0, m1),
+                          _norm_ratio(m2, m3)])
+    return jax.jit(_checks, out_shardings=NamedSharding(mesh, P()))
 
 
 def _solver_accuracy(recipe):
@@ -162,24 +172,32 @@ def make_ladder_tangential_source(wfns, V_q, *, quad, e_ref, sym,
                 packed[name] = basis.pack_operator(array)
                 # One conversion's temporary, rather than seven independent
                 # asynchronous pack programs live beside the canonical bank.
-                packed[name].block_until_ready()
+                if not basis.is_identity:
+                    packed[name].block_until_ready()
             del operands
-            even = float(_relative_difference(mesh_xy)(packed["Wc"], packed["Wc_minus_z"]))
+            ratios = None
+            if not moments_written:
+                checks = np.asarray(jax.device_get(_first_sample_checks(mesh_xy)(
+                    packed["Wc"], packed["Wc_minus_z"],
+                    packed["M0"], packed["M1"], packed["M2"], packed["M3"])))
+                even, ratios = float(checks[0]), [float(checks[1]), float(checks[2])]
+            else:
+                even = float(_relative_difference(mesh_xy)(packed["Wc"], packed["Wc_minus_z"]))
             if not np.isfinite(even) or even > 2e-6:
                 raise ValueError(f"GATE ladder_tangential_evenness: Wc(z) versus Wc(-z) {even:.3e}; "
                                  "the even-s pole model cannot represent this response")
             sample_receipt.setdefault("evenness", []).append(dict(sample=int(iz), relative=even))
             del packed["Wc_minus_z"]
+            if ratios is not None:
+                # M0/M2 are forbidden odd powers on this measured-TRS
+                # even-s route. The backend returns them for this gate.
+                if not np.isfinite(ratios).all() or max(ratios) > 2e-6:
+                    raise ValueError(f"GATE ladder_tangential_odd_moments: ratios {ratios}; "
+                                     "do not replace the ladder moments with RPA moments")
+                del packed["M0"], packed["M2"]
             with tangential_bank_writer(bank_io["path"], meta=meta,
                     expected_identity=bank_io["identity"], mesh_xy=mesh_xy) as (_, current, write):
-                if not moments_written:
-                    # M0/M2 are forbidden odd powers on this measured-TRS
-                    # even-s route. The backend returns them for this gate.
-                    ratios = [float(_relative_norm(mesh_xy)(packed[a], packed[b]))
-                              for a, b in (("M0", "M1"), ("M2", "M3"))]
-                    if not np.isfinite(ratios).all() or max(ratios) > 2e-6:
-                        raise ValueError(f"GATE ladder_tangential_odd_moments: ratios {ratios}; "
-                                         "do not replace the ladder moments with RPA moments")
+                if ratios is not None:
                     write(q_span=(0,nq), M1=packed["M1"], M3=packed["M3"])
                     moment_receipt["odd_moment_ratios"] = ratios
                     moments_written = True

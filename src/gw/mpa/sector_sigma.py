@@ -68,13 +68,16 @@ def _admit_compiled(kernel,args,meta,stage,*,native=0,resident=0):
 @lru_cache(maxsize=None)
 def _placer(mesh_xy, spec):
     """Reshard to ``spec`` (identity values); the scalar route's synthesis places with it."""
-    return jax.jit(lambda x: x, out_shardings=NamedSharding(mesh_xy, spec))
+    def _place(x):
+        return x
+    return jax.jit(_place, out_shardings=NamedSharding(mesh_xy, spec))
 
 
 @lru_cache(maxsize=None)
 def _zeros(mesh_xy, shape, spec=P(None, 'x', 'y')):
-    return jax.jit(lambda: jnp.zeros(shape, jnp.complex128),
-                   out_shardings=NamedSharding(mesh_xy, spec))
+    def _alloc_zeros():
+        return jnp.zeros(shape, jnp.complex128)
+    return jax.jit(_alloc_zeros, out_shardings=NamedSharding(mesh_xy, spec))
 
 
 #: Test hook: the largest parent-q panel the instantaneous constant is read
@@ -601,7 +604,8 @@ def sector_synthesis(readers, headers, bases, syms, layout, frequencies, meta, m
             if not same:
                 rhs=read_tangential_faces(readers[1],(0,nq),meta=meta,header=right,
                                            basis=bases[1],orientations=(rhs_axis,))
-                if not bool(jnp.all(lhs[2]==rhs[2])):
+                if not np.array_equal(np.asarray(jax.device_get(lhs[2])),
+                                      np.asarray(jax.device_get(rhs[2]))):
                     raise ValueError('GATE tangential_sector_census: unequal pole values')
                 b_y=rhs[0] if local else rhs[1]
                 del rhs
@@ -660,15 +664,21 @@ def sector_synthesis(readers, headers, bases, syms, layout, frequencies, meta, m
 def _merge_components(mesh_xy, shape):
     """``(nq, m, nc, K)`` at ``P(None,'x',None,'y')`` -> ``(nq, m*nc, K)`` at ``P(None,'x','y')``."""
     nq, m, nc, k = shape
-    return jax.jit(lambda a: a.reshape(nq, m * nc, k),
+
+    def _merge(a):
+        return a.reshape(nq, m * nc, k)
+
+    return jax.jit(_merge, donate_argnums=0,
                    out_shardings=NamedSharding(mesh_xy, P(None, 'x', 'y')))
 
 
 @lru_cache(maxsize=None)
 def _set_q_rows(mesh_xy, spec=P(None, 'x', 'y')):
     """Write a q panel into a full-q operand in place (q is unsharded)."""
-    return jax.jit(lambda full, part, lo: jax.lax.dynamic_update_slice_in_dim(full, part, lo, axis=0),
-                   donate_argnums=0, out_shardings=NamedSharding(mesh_xy, spec))
+    def _update(full, part, lo):
+        return jax.lax.dynamic_update_slice_in_dim(full, part, lo, axis=0)
+
+    return jax.jit(_update, donate_argnums=0, out_shardings=NamedSharding(mesh_xy, spec))
 
 
 def instantaneous_sector_sigma(handle, families, bases, meta, mesh_xy, *,
@@ -989,8 +999,9 @@ def sector_static_wc(handle, meta, *, mesh_xy, rows):
                 # tables and W_-(q) = partner(-q) through the hole tables.
                 x,y,poles=synthesis.resident_operands()
                 pair=synthesis.w_kernel(x,y,poles,intervals,0.0,0.0)
-                wc=sum(_unfold_w_rows(pair.W,pair.partner,tables,rows,mesh_xy)
-                       for tables in synthesis.w_tables)
+                parts=[_unfold_w_rows(pair.W,pair.partner,tables,rows,mesh_xy)
+                       for tables in synthesis.w_tables]
+                wc=parts[0]+parts[1] if len(parts)==2 else sum(parts[1:],parts[0])
             finally:
                 synthesis.close(wc)
     finally:
