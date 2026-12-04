@@ -137,8 +137,10 @@ def chi_pair_sum_scale(*, cell_volume: float, n_r: int, n_spin: int = 1, n_spino
 @lru_cache(maxsize=None)
 def _accumulate(mesh):
     spec = NamedSharding(mesh, P(None, None, "x", "y"))
-    return jax.jit(lambda acc, X, w: acc + w[:, None, None, None] * X[None],
-                   donate_argnums=(0,), out_shardings=spec)
+
+    def add_scaled(acc, X, w):
+        return acc + w[:, None, None, None] * X[None]
+    return jax.jit(add_scaled, donate_argnums=(0,), out_shardings=spec)
 
 
 def accumulate_chi(acc, X, weights, *, scale: float, mesh: Mesh):
@@ -183,9 +185,27 @@ def sphere_coulomb(sphere: SphereSet, *, geometry, sys_dim: int, carrier: int,
 
 @lru_cache(maxsize=None)
 def _diag_embed(mesh):
+    """Embed per-q diagonal ``v (n_q, M)`` into ``(n_q, M, M)`` at ``P(None,'x','y')`` locally."""
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
     out = NamedSharding(mesh, P(None, "x", "y"))
-    return jax.jit(lambda v: v[..., :, None] * jnp.eye(v.shape[-1], dtype=v.dtype),
-                   out_shardings=out)
+
+    def _local(v):
+        m = int(v.shape[-1])
+        mx, my = m // px, m // py
+        r0 = jax.lax.axis_index("x") * mx
+        c0 = jax.lax.axis_index("y") * my
+        rows = r0 + jnp.arange(mx, dtype=jnp.int32)
+        cols = c0 + jnp.arange(my, dtype=jnp.int32)
+        v_rows = jax.lax.dynamic_slice_in_dim(v, r0, mx, axis=-1)
+        return jnp.where(rows[None, :, None] == cols[None, None, :],
+                         v_rows[:, :, None], jnp.zeros((), dtype=v.dtype))
+
+    mapped = shard_map(_local, mesh=mesh, in_specs=P(),
+                       out_specs=P(None, "x", "y"), check_vma=False)
+
+    def diag_embed(v):
+        return mapped(v)
+    return jax.jit(diag_embed, out_shardings=out)
 
 
 @lru_cache(maxsize=None)
@@ -195,20 +215,44 @@ def _zeros_like_stack(mesh):
 
 @lru_cache(maxsize=None)
 def _set_row(mesh):
-    return jax.jit(lambda acc, x, j: jax.lax.dynamic_update_index_in_dim(acc, x, j, 0),
-                   donate_argnums=(0,), out_shardings=NamedSharding(mesh, P(None, None, "x", "y")))
+    def set_row(acc, x, j):
+        return jax.lax.dynamic_update_index_in_dim(acc, x, j, 0)
+    return jax.jit(set_row, donate_argnums=(0,),
+                   out_shardings=NamedSharding(mesh, P(None, None, "x", "y")))
 
 
 @lru_cache(maxsize=None)
 def _minus_diag(mesh):
-    """W − diag(v), and the Γ head slot set to ``head`` (per leading z)."""
+    """W − diag(v), and the Γ head slot set to ``head`` (per leading z), without a dense eye."""
     spec = NamedSharding(mesh, P(None, None, "x", "y"))
+    w_spec = P(None, None, "x", "y")
 
     def f(W, v, ig, head):
-        Wc = W - v[None, :, :, None] * jnp.eye(W.shape[-1], dtype=W.dtype)
+        def _sub(w_tile, v_rep):
+            mx, my = w_tile.shape[-2], w_tile.shape[-1]
+            r0 = jax.lax.axis_index("x") * mx
+            c0 = jax.lax.axis_index("y") * my
+            rows = r0 + jnp.arange(mx, dtype=jnp.int32)
+            cols = c0 + jnp.arange(my, dtype=jnp.int32)
+            v_rows = jax.lax.dynamic_slice_in_dim(v_rep, r0, mx, axis=-1)
+            diag = jnp.where(rows[None, None, :, None] == cols[None, None, None, :],
+                             v_rows[None, :, :, None], jnp.zeros((), dtype=w_tile.dtype))
+            return w_tile - diag
+
+        def _sub_head(w_tile, v_rep, h_rep):
+            wc = _sub(w_tile, v_rep)
+            mx, my = w_tile.shape[-2], w_tile.shape[-1]
+            rows = jax.lax.axis_index("x") * mx + jnp.arange(mx, dtype=jnp.int32)
+            cols = jax.lax.axis_index("y") * my + jnp.arange(my, dtype=jnp.int32)
+            is_head = (rows == 0)[:, None] & (cols == 0)[None, :]
+            wc_g = jnp.where(is_head[None, :, :], h_rep[:, None, None], wc[:, ig])
+            return wc.at[:, ig].set(wc_g)
+
         if ig is None:
-            return Wc
-        return Wc.at[:, ig, 0, 0].set(head)
+            return shard_map(_sub, mesh=mesh, in_specs=(w_spec, P()),
+                             out_specs=w_spec, check_vma=False)(W, v)
+        return shard_map(_sub_head, mesh=mesh, in_specs=(w_spec, P(), P()),
+                         out_specs=w_spec, check_vma=False)(W, v, head)
     return jax.jit(f, static_argnums=(2,), out_shardings=spec)
 
 

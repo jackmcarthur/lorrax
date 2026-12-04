@@ -333,7 +333,6 @@ def _bank_residence(meta, config, *, mesh_xy, sym, root, label, photon, mu_bases
     """
     from common.gpu_utils import host_bytes_per_process
     from file_io.tangential_store import ResidentBankPayload, tangential_bank_payload_bytes
-    from .gw_config import linalg_resolution
     from .tangential_constructor import constructor_route
 
     from .tangential_directions import line_width_bounds
@@ -348,9 +347,8 @@ def _bank_residence(meta, config, *, mesh_xy, sym, root, label, photon, mu_bases
                                        photon_bases=None if photon is None else mu_bases)
     receipt = dict(residence="file", payload_bytes_per_rank=R,
                    payload_bytes_total=R * int(mesh_xy.size))
-    if config.debug.write_w or linalg_resolution(
-            {"linalg": config.backend.linalg}).layout != "local":
-        receipt["reason"] = "write_w export or distributed layout"
+    if config.debug.write_w:
+        receipt["reason"] = "write_w export"
         return None, receipt
     carrier = meta.mu_basis.n_canonical if photon is None else photon.packed_extent
     bank_label = str(root / "bank.h5")
@@ -377,19 +375,18 @@ def _bank_residence(meta, config, *, mesh_xy, sym, root, label, photon, mu_bases
         from .tangential_sectors import sector_execution
         route = lambda upstream: sector_execution(meta, config, mu_bases, nq,
                                                   mesh_xy=mesh_xy, upstream=upstream)[0]
-        without = route(())
+    else:
+        route = lambda upstream: constructor_route(
+            meta, config, meta.tangential_recipe, mesh_xy=mesh_xy, ledger=ledger,
+            upstream=upstream, ordered=ordered, odd_moments=ordered, nq=nq)[0]
+    without = route(())
     stage = f"bank_resident.{label}"
     ledger.reserve(stage, resident_bytes_per_rank=R, workspace_bytes_per_rank=0,
                    concurrent_with=())
-    if photon is not None:
-        # The sector constructor must keep the layout it would have chosen
-        # without the payload live, so residency never changes the route.
-        execution, wanted = route((stage,)), without
-    else:
-        execution, wanted = constructor_route(
-            meta, config, meta.tangential_recipe, mesh_xy=mesh_xy, ledger=ledger,
-            upstream=(stage,), ordered=ordered, odd_moments=ordered, nq=nq)[0], "local"
-    if execution != wanted:
+    # The constructor must keep the layout it would have chosen without the
+    # payload live, so residency never changes the route.
+    execution = route((stage,))
+    if execution != without:
         return host("constructor would change route with the payload live")
     receipt.update(residence="device", stage=stage,
                    reason="payload, one read copy and the unchanged constructor route fit")
@@ -453,6 +450,7 @@ def _scalar_model_residence(meta, nq, width, *, mesh_xy, root, identity):
     if receipt["residence"] != "device":
         return None, receipt
     model = ResidentSectorModel(mesh_xy, label=str(root / "model.h5"))
+    release_resident_model()
     _RESIDENT_MODEL.append(model)
     return model, receipt
 
@@ -873,14 +871,18 @@ def screen_tangential_poles(wfns, V_q, meta, config, *, mesh_xy, sym,
                                     route_summary(row["mode"], row), warning=row.get("warning"))
             _print_eigh_stack_routes(print_fn)
     else:
-        # An SC map keeps its model on the devices when it fits; an export
-        # (write_w, write_poles) reads model.h5 and a one-shot registers it
-        # as a restart member, so those write it.  On the bank's file tier
-        # the model is persisted too: a rerun reuses it instead of the bank,
-        # which is released below.
+        # Keep the scalar model on the devices when it fits unless an export
+        # (write_w, write_poles) or a one-shot restart-tensor registration
+        # requires model.h5 on disk. On the bank's file tier the model is
+        # persisted too so a rerun reuses it instead of the released bank.
+        from .gw_output import restart_tensor_writes_enabled
+        need_restart_member = (
+            tensors_filename is not None and not sc_scratch
+            and restart_tensor_writes_enabled(config, tensors_filename))
         model_rule = None
-        if (sc_scratch and resident is not None
-                and not (config.debug.write_w or config.write_poles)):
+        if (resident is not None
+                and not (config.debug.write_w or config.write_poles)
+                and (sc_scratch or not need_restart_member)):
             model_rule = partial(_scalar_model_residence, meta, mesh_xy=mesh_xy,
                                  root=root, identity=identity)
         with timing.section("spole.constructor", announce=True,

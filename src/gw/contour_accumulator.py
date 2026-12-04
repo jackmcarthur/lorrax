@@ -41,10 +41,13 @@ def contour_accumulator(mesh):
     return accumulate
 
 
-# Output rows per accumulator pass: a node's update reads and writes OUT_BLOCK
-# output rows of the block at a time, over the live output prefix only.  Two
-# rows are one bank member (its value and ds rows); see the docstring.
-OUT_BLOCK = 2
+# Default output rows per accumulator pass: each block runs a single cuBLAS
+# ZGEMM ``projection[live, o0:o0+B].T @ contribution[live, :]`` over the live
+# output prefix, bounded by ``_TILE_TARGET_BYTES`` so transient HBM stays small
+# even on large tiles (dropping cleanly down to 2 rows when a single tile slice
+# exceeds half the target).
+OUT_BLOCK = 8
+_TILE_TARGET_BYTES = 320 << 20
 
 
 def contour_block_accumulate_local(accumulator, contribution, projection, valid, *, m0, n0,
@@ -57,55 +60,42 @@ def contour_block_accumulate_local(accumulator, contribution, projection, valid,
     not padding (the rest are not touched).  ``m0``/``n0`` are Python ints or
     traced ints (a scanned pass's row offset).
 
-    The terms come in groups of ``sets`` consecutive terms (one rule node's
-    planes: the direct stream's forward and reverse rows).  A group is added in
-    ONE read-modify-write of the outputs it touches, its terms in order, so
-    every element gets ``((A + p_0 c_0) + p_1 c_1) + ...`` with the full
-    accumulator's rounding: the bytes of one :func:`contour_accumulator` call
-    per term.  Only one group's planes are read per step; nothing larger than
-    ``out_block`` output rows of the block is formed.
+    Each pass updates ``B`` output rows at a time via a single matrix product
+    ``projection_live[:, o0:o0+B].T @ contribution.reshape(n_terms, -1)``,
+    avoiding repeated HBM read-modify-writes of ``accumulator`` across terms
+    while keeping transient storage bounded to ``[B, q, bm, bn]``.
 
     ``terms`` (traced int, default all): only the first ``terms`` terms are
     added; ``outputs`` (traced int, default all): only outputs ``[0, outputs)``
     are read or written.  The caller guarantees the skipped terms and outputs
     carry zero weights, so skipping them is the exact zeros they would add
     (the bank's padded member slots and a chunk's nodes past the live count).
-    The step count is ``ceil(outputs/out_block)`` output blocks, each a loop of
-    static trip count over every group (groups from ``terms`` on selected away):
-    traffic scales with the live outputs, not the planned slots.
     """
     if any(a.dtype != jnp.complex128 for a in (accumulator, contribution, projection)):
         raise TypeError("contour block accumulator requires complex128 operands")
-    n_terms, n_out = int(contribution.shape[0]), int(accumulator.shape[0])
+    n_terms, q, bm, bn = (int(v) for v in contribution.shape)
+    n_out = int(accumulator.shape[0])
     sets = int(sets)
     if sets < 1 or n_terms % sets or projection.shape != (n_terms, n_out):
         raise ValueError("contour block accumulator: terms must be whole groups of sets "
                          "and projection [terms, output]")
-    B = min(int(OUT_BLOCK if out_block is None else out_block), n_out)
+    if out_block is None:
+        slice_bytes = max(1, q * bm * bn * 16)
+        B = min(OUT_BLOCK, max(2, _TILE_TARGET_BYTES // slice_bytes), n_out)
+    else:
+        B = min(int(out_block), n_out)
     i32 = lambda v: jnp.asarray(v, jnp.int32)
     groups = i32(n_terms // sets if terms is None else (i32(terms) + sets - 1) // sets)
+    live_terms = groups * i32(sets)
     live_out = i32(n_out if outputs is None else jnp.clip(i32(outputs), 0, n_out))
     n_blocks = (live_out + B - 1) // B
     # One index dtype: a traced int32 offset beside x64 Python ints is a TypeError.
     m0, n0 = i32(m0), i32(n0)
-    bm, bn = contribution.shape[2:]
     live = (jnp.arange(bm)[:, None] < valid[0]) & (jnp.arange(bn)[None, :] < valid[1])
-
-    # One (group, output block) per step, updated in place on the accumulator itself:
-    # an unrolled chain lets XLA materialize every term's [output, q, bm, bn] product at
-    # once (Fe 4^3 forced face, P4: 9.87 -> 45.23 GB), and a separate block carry costs a
-    # block more.  The last block is clamped to the accumulator's end; its rows below the
-    # block's own first output (already done) and from ``outputs`` on are rewritten as read.
-    #
-    # The output blocks are the outer loop and the groups an inner loop of STATIC trip count
-    # (every group of ``contribution``), a group past ``terms`` selected away: only the
-    # ceil(outputs/out_block) outer trips have a device bound.  On ROCm each trip of a
-    # device-bounded loop is a predicate D2H + stream sync (a known trip count skips it),
-    # so a chunk costs one sync per live output block, not one per (group, block).  Each
-    # element still gets its groups' terms in group order; a skipped group rewrites the
-    # block as read.  The selected-away groups (only in a stream's partial last chunk) still
-    # read and write the block.
-    n_groups = n_terms // sets
+    # Mask weights of inactive terms (past ``live_terms``) once before the output-block loop.
+    proj_live = jnp.where(jnp.arange(n_terms, dtype=jnp.int32)[:, None] < live_terms,
+                          projection, jnp.zeros((), dtype=jnp.complex128))
+    c_flat = contribution.reshape(n_terms, q * bm * bn)
 
     def block_step(b, acc):
         first = b * B
@@ -113,15 +103,8 @@ def contour_block_accumulate_local(accumulator, contribution, projection, valid,
         start = (o0, i32(0), m0, n0)
         rows = o0 + jnp.arange(B, dtype=jnp.int32)
         keep = ((rows >= first) & (rows < live_out))[:, None, None, None] & live[None, None]
-
-        def add(g, block):
-            g = i32(g)
-            c = jax.lax.dynamic_slice_in_dim(contribution, g * sets, sets, axis=0)
-            p = jax.lax.dynamic_slice(projection, (g * sets, o0), (sets, B))
-            new = block
-            for s in range(sets):
-                new = new + p[s][:, None, None, None] * c[s][None]
-            return jnp.where(keep & (g < groups), new, block)
-        block = jax.lax.dynamic_slice(acc, start, (B, acc.shape[1], bm, bn))
-        return jax.lax.dynamic_update_slice(acc, jax.lax.fori_loop(0, n_groups, add, block), start)
+        p = jax.lax.dynamic_slice(proj_live, (i32(0), o0), (n_terms, B))
+        delta = jnp.matmul(p.T, c_flat, precision=jax.lax.Precision.HIGHEST).reshape(B, q, bm, bn)
+        block = jax.lax.dynamic_slice(acc, start, (B, q, bm, bn))
+        return jax.lax.dynamic_update_slice(acc, jnp.where(keep, block + delta, block), start)
     return jax.lax.fori_loop(i32(0), n_blocks, block_step, accumulator)

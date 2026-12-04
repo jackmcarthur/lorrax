@@ -165,3 +165,11 @@ CHARACTERS: tuple[str, ...] = ("static", "real", "imag", "strip")
 def families_for_character(character: str) -> tuple[FamilySpec, ...]:
     """Every declared family serving ``character``, wired or not."""
     return tuple(f for f in FAMILIES.values() if f.character == character)
+
+
+#: Maximum exponential nodes of one shared response-bank shift pencil.
+RESPONSE_RULE_CAPACITY: int = 192
+#: Node slots of one response-bank rule (shared set uses one pencil; split uses two).
+RESPONSE_NODE_CAPACITY: int = 2 * RESPONSE_RULE_CAPACITY
+#: Public coefficient-mass gate of the response bank (read by gw.cd.chi0_rules).
+RESPONSE_MAX_KAPPA: float = 5000.0
