@@ -314,7 +314,7 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
         zero = jax.lax.with_sharding_constraint(
             jnp.zeros((1, px * py * n_parent, nb_sig, nb_sig), jnp.complex128), partial_spec)
 
-        W, Wt, rows, left = W_q, W_pt, rows_all, left_all
+        W, Wt, rows, left = W_q, W_pt, rows_all, jnp.conj(left_all)
         faces_right = right_all
         output_bounds = (None if output_blocks == (None,) else _window_table(tuple(
             (b[0], b[0] + (b[3] - 1) * b[2] + b[1]) for b in output_blocks)))
@@ -323,7 +323,7 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
             # ``rows_live``: a padded window's live rows [lo, hi); the
             # k-convolutions skip the rest and return them zero.
             w_prep = kconv9(W, Wt, w_load, live=rows_live)
-            faces = (jnp.conj(left), faces_right)
+            faces = (left, faces_right)
             out = []
             for b, (sel, band_range) in enumerate(zip(bracket_masks, bracket_ranges)):
                 if b:
@@ -391,8 +391,9 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
             accs = scan_passes(windows, step, accs)
         if brackets is None:
             return finish(accs[0])
+        # Stack all brackets along the channel axis: one reduce-scatter per node.
         return jax.lax.with_sharding_constraint(
-            jnp.stack([finish(acc) for acc in accs]),
+            finish(jnp.concatenate(accs, axis=0), stacked=True),
             NamedSharding(mesh_xy, P(None, None, "x", "y")))
 
     if energy_windows:

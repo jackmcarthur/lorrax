@@ -63,6 +63,8 @@ namespace lorrax_ffi::phdf5 {
 
 namespace ffi = ::xla::ffi;
 
+void settle_pinned_buf(PhdfCtx* ctx);
+
 // Stage ``bytes`` from the staging buffer ``src`` (where H5Dread landed) into
 // the XLA output buffer ``d_dst``.  CUDA: async H2D on ctx->stream, recorded
 // on the pooled h2d_event, with xla_stream made to wait so downstream ops
@@ -1514,6 +1516,16 @@ static void async_read_kchunk_union_worker(
     double sel_ms = 0.0, read_ms = 0.0, h2d_ms = 0.0;
     size_t n_runs = 0;
     bool copies_in_flight = false;
+    struct PinnedBufSettler {
+        PhdfCtx* ctx;
+        bool* in_flight;
+        ~PinnedBufSettler() {
+#if LRX_LEG_DEVICE
+            if (*in_flight) (void)lrx::gpu::event_synchronize(ctx->h2d_event);
+#endif
+            settle_pinned_buf(ctx);
+        }
+    } pinned_settler{ctx, &copies_in_flight};
     for (hsize_t r0 = 0; r0 < n_rows; r0 += rows_per_chunk, ++n_chunks) {
         const hsize_t r1 = std::min<hsize_t>(n_rows, r0 + rows_per_chunk);
         auto t_c0 = now();
@@ -1697,7 +1709,9 @@ static void async_read_kchunk_union_worker(
 #if LRX_LEG_DEVICE
     (void)lrx::gpu::event_record(ctx->h2d_event, ctx->stream);
     (void)lrx::gpu::event_synchronize(ctx->h2d_event);
+    copies_in_flight = false;
 #endif
+    settle_pinned_buf(ctx);
     auto t_h2d = now();
 
     if (do_time && ctx->rank == 0) {

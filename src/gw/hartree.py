@@ -19,6 +19,7 @@ from __future__ import annotations
 from typing import NamedTuple
 
 import numpy as np
+import jax
 import jax.numpy as jnp
 
 import common.timing as timing
@@ -289,7 +290,8 @@ def direct_field_matrices(wfn, sym, meta, *, truncation_2d: bool,
         bands=(0, nb_load), k=k_spec, sharding=band_sphere_spec(),
         bispinor=bispinor,
         bispinor_lift=representation.current_lift)
-    box_index = wfn.box_index(k=k_spec)
+    box_index = (wfn.box_index_dev(k=k_spec, mesh=mesh)
+                 if hasattr(wfn, "box_index_dev") else wfn.box_index(k=k_spec))
     density_label = ("occupied bands" if exact_unit_occupations else
                      "WFN bands with canonical fractional occupations")
     log.info(f"\nBuilding valence density from {density_band_stop} "
@@ -303,7 +305,7 @@ def direct_field_matrices(wfn, sym, meta, *, truncation_2d: bool,
     projections = []
     sym_perm = sym.fft_grid_pullback(sym.active_symmetry_rows, grid)
     with timing.section("vh_rho"):
-        rho_np = np.asarray(rho_from_wfns(
+        rho_r = jnp.asarray(rho_from_wfns(
             psi_G, occ, kweights, mesh=mesh, box_index=box_index,
             fft_grid=grid, cell_volume=float(wfn.cell_volume),
             spin_degeneracy=f_spin,
@@ -311,17 +313,17 @@ def direct_field_matrices(wfn, sym, meta, *, truncation_2d: bool,
             charge_nspinor=(charge_ns if bispinor else None),
             sym=sym,
             sym_perm=sym_perm,
-            projection_receipt_fn=projections.append), dtype=np.float64)
+            projection_receipt_fn=projections.append), dtype=jnp.float64)
     del sym_perm
 
     if with_transverse:
-        fields = np.asarray(rho_np, dtype=np.float64)
-        rho_np = fields[0]
-        current_np = fields[1:]
-        ngrid = int(np.prod(current_np.shape[-3:]))
-        current_g0 = np.sum(current_np, axis=(-3, -2, -1)) / np.sqrt(ngrid)
-        current_g0_l2 = float(np.linalg.norm(current_g0))
-        current_l2 = float(np.linalg.norm(current_np))
+        fields = rho_r
+        rho_r = fields[0]
+        current_r = fields[1:]
+        ngrid = int(np.prod(current_r.shape[-3:]))
+        current_g0 = jnp.sum(current_r, axis=(-3, -2, -1)) / np.sqrt(ngrid)
+        current_g0_l2, current_l2 = (float(v) for v in jax.device_get((
+            jnp.linalg.norm(current_g0), jnp.linalg.norm(current_r))))
         current_g0_relative = current_g0_l2 / max(
             current_l2, np.finfo(np.float64).tiny)
         log.debug(
@@ -351,17 +353,15 @@ def direct_field_matrices(wfn, sym, meta, *, truncation_2d: bool,
         from psp.dft_operators import transverse_potential_from_current
         tt_metric_sign = float(COULOMB_GAUGE_TT_SIGN)
         with timing.section("vh_transverse_field"):
-            V_T_r = transverse_potential_from_current(
-                jnp.asarray(current_np, dtype=jnp.float64),
+            V_T_r = jnp.asarray(transverse_potential_from_current(
+                current_r,
                 jnp.asarray(wfn.bdot, dtype=jnp.float64),
                 jnp.asarray(wfn.bvec, dtype=jnp.float64),
                 float(wfn.blat), bool(truncation_2d if transverse_truncation_2d is None
                                       else transverse_truncation_2d),
                 tt_metric_sign=tt_metric_sign,
-                transverse_hartree=bool(transverse_hartree))
-            V_T_r = jnp.asarray(np.asarray(V_T_r, dtype=np.float64),
-                                dtype=jnp.float64)
-        del fields, current_np, current_g0
+                transverse_hartree=bool(transverse_hartree)), dtype=jnp.float64)
+        del fields, current_r, current_g0
     else:
         V_T_r = None
         current_g0_l2 = current_l2 = current_g0_relative = 0.0
@@ -378,16 +378,12 @@ def direct_field_matrices(wfn, sym, meta, *, truncation_2d: bool,
     # rank-invariant.  Revisit only above N_r ≈ 1e8.
     expected_electrons = (f_spin * float(nocc) if exact_unit_occupations
                           else float(wfn.num_electrons))
-    V_H_r = build_hartree_potential(
-        jnp.asarray(rho_np), wfn,
+    V_H_r = jnp.asarray(build_hartree_potential(
+        rho_r, wfn,
         truncation_2d=bool(truncation_2d),
         expected_electrons=expected_electrons,
-    )
-    # V_H(r) is replicated (step 2), so it is closed over by the operator
-    # as a constant; nothing about it is per-k.
-    V_H_r = jnp.asarray(np.asarray(V_H_r, dtype=np.float64),
-                        dtype=jnp.float64)
-    del rho_np
+    ), dtype=jnp.float64)
+    del rho_r
 
     # ---- 3. ⟨mk|V_H|nk⟩: ONE k-scan over the STAR WEDGE ----
     #

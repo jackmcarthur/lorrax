@@ -357,6 +357,21 @@ def _with_borrowed_green_faces(layout, operands, placed):
     return (*operands[:2], *placed) if layout == "face" else placed
 
 
+_GREEN_PLACEMENT_COMPILED: dict = {}
+
+
+def _compiled_green_placement(mesh, layout, operands):
+    """Compile and cache ``green_operand_program(mesh, layout)`` for ``operands``."""
+    program = green_operand_program(mesh, layout)
+    key = (program, jax.tree.structure(operands),
+           tuple((tuple(a.shape), str(a.dtype), getattr(a, "format", a.sharding))
+                 for a in jax.tree.leaves(operands)))
+    compiled = _GREEN_PLACEMENT_COMPILED.get(key)
+    if compiled is None:
+        compiled = _GREEN_PLACEMENT_COMPILED[key] = program.lower(*operands).compile()
+    return compiled
+
+
 def prepare_green_operands(operands, mesh, build, *, label, compile_only=False,
                            receipt_stage=None, _force_layout=None):
     """Choose and admit a shared Green layout from placement and consumer AOT.
@@ -378,18 +393,27 @@ def prepare_green_operands(operands, mesh, build, *, label, compile_only=False,
     layouts = ("axis", "face") if _force_layout is None else (_force_layout,)
     candidates = []
     for layout in layouts:
-        placement = green_operand_program(mesh, layout).lower(*operands).compile()
+        placement = _compiled_green_placement(mesh, layout, operands)
         place_new = -agreed_chunk(-compiled_new_bytes(placement))
         # The programs do not key on room; no rounding is needed for this choice.
         # room() already agrees the minimum across ranks.
         room = memory.room(bucketed=False)
         if layout == "axis" and place_new > room and _force_layout is None:
             continue
-        placed_abstract = jax.tree.map(
-            lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=a.sharding),
-            placement.out_info)
+        out_formats = getattr(placement, "output_formats", None)
+        placed_abstract = (
+            jax.tree.map(
+                lambda a, f: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=f),
+                placement.out_info, out_formats)
+            if out_formats is not None else
+            jax.tree.map(
+                lambda a: jax.ShapeDtypeStruct(
+                    a.shape, a.dtype, sharding=getattr(a, "format", a.sharding)),
+                placement.out_info))
         source_abstract = jax.tree.map(
-            lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=a.sharding), operands)
+            lambda a: jax.ShapeDtypeStruct(
+                a.shape, a.dtype, sharding=getattr(a, "format", a.sharding)),
+            operands)
         abstract = _with_borrowed_green_faces(layout, source_abstract, placed_abstract)
         context, programs, native = build(layout, abstract)
         consumer_new = max(compiled_new_bytes(p, extra=native) for p in programs)

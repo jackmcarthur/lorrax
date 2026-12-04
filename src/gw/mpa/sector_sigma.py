@@ -17,7 +17,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.sharding import NamedSharding, PartitionSpec as P
 
-from common.collectives import device_put_process_local
+from common.collectives import device_put_process_local, transpose_xy, xy_tile_mesh
 from common.log import get_logger
 
 log = get_logger(__name__)
@@ -25,6 +25,17 @@ log = get_logger(__name__)
 from runtime.padding import pad_square, pad_to_axis
 from gw.wavefunction_bundle import parent_sigma_operands
 from .sigma import SynthesisTau, WSynthesis, _admit, _static_key
+
+
+@lru_cache(maxsize=None)
+def _hermitian_part_program(mesh_xy, ndim):
+    """``0.5 * (a + a^H)`` on ``P(..., 'x', 'y')`` via ``transpose_xy`` (no GSPMD replicate)."""
+    def _body(a):
+        return 0.5 * (a + transpose_xy(a, mesh_xy).conj())
+    if mesh_xy is None:
+        return jax.jit(_body)
+    sh = NamedSharding(mesh_xy, P(*((None,) * (ndim - 2)), "x", "y"))
+    return jax.jit(_body, in_shardings=sh, out_shardings=sh)
 
 
 _ADMIT_COMPILED = {}
@@ -861,7 +872,7 @@ def compute_sector_sigma(handle, families, bases, meta, mesh_xy, *,
         constant, ct_constant, tt_constant=constant
         for channel, part in enumerate((ct_constant, tt_constant)):
             # QSGW Hermitises the total constant after interpolation.
-            hermitian=0.5*(part+jnp.swapaxes(part.conj(),-1,-2))
+            hermitian=_hermitian_part_program(xy_tile_mesh(part), part.ndim)(part)
             currents[channel]=currents[channel]+hermitian
     # Static band axes use the same carrier as dynamic Sigma; pad only through
     # the existing semantic band-axis owner before broadcasting in omega.
