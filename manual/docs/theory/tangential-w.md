@@ -345,7 +345,7 @@ With `sigma_w_accuracy = compact`, the initial row also accounts for the occupat
 **Choosing an accuracy**
 
 - With 0.25 eV broadening, `sigma_w_accuracy = compact` gave mean on-shell quasiparticle errors of 2.36, 3.29 and 1.45 meV in 16-band Si, MgO and diamond against contour deformation. The respective largest errors were 21.5, 72.7 and 40.7 meV. Screening used 100, 200 and 60 bands.
-- For a 1 meV target, a wide metal window, or a small broadening, converge the requested QP bands against contour deformation. At 0.05 eV in Si, `compact_narrow` reduced the 16-band mean from 16.09 to 14.19 meV. The 174 states within 2 eV of the Fermi energy averaged 0.33 meV.
+- Check metals, smaller broadenings and 1 meV targets against contour deformation in the requested band interval. In ferromagnetic Fe at 0.25 eV, the mean over 484 levels within 2.5 eV of the Fermi energy was 40.46 meV with `compact` and 52.32 meV with `production` (839 centroids, 64 momenta, full 35-band Hamiltonian). In Si at 0.05 eV, `compact_narrow` gave 0.33 meV within 2 eV and 14.19 meV across all 16 bands.
 
 ### <span class="n">7.2</span> Imaginary supports {: #sup-imag }
 
