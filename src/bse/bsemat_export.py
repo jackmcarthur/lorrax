@@ -53,6 +53,72 @@ def _log(msg):
     log.info(msg)
 
 
+# ---------------------------------------------------------------------------
+# Cached sharded micro-programs (reused across calls and loop iterations;
+# no per-call ``jax.jit(lambda ...)`` recompiles).
+# ---------------------------------------------------------------------------
+
+def _id_op(a): return a
+def _pair_op(a, b): return a, b
+def _dup_op(a): return a, a
+def _idx0_op(a): return a[0]
+def _idx_op(a, i): return a[i]
+def _exp0_op(a): return a[None]
+def _stack_op(*items): return jnp.stack(items)
+def _take_op(a, i, axis): return jnp.take(a, i, axis=axis)
+def _moveaxis_op(w, src, dst): return jnp.moveaxis(w, src, dst)
+def _flatten_q_op(w): return w.reshape(w.shape[0], w.shape[1], -1)
+def _concat1_op(v, c): return jnp.concatenate((v, c), axis=1)
+def _conj_psi_to_x_op(a): return jnp.conj(a).transpose(0, 3, 1, 2)
+def _div_eigvals_op(x, lam): return x / lam[..., None]
+def _frob_sq_op(a): return jnp.sum(a * a)
+def _unrotate_psi_op(a, nk, mu, ns, width, nb):
+    return a.reshape(nk, mu, ns, width).transpose(0, 3, 2, 1)[:, :nb]
+def _identity_gauge_op(logical, nk, width):
+    i = jnp.arange(width)
+    eye = ((i[:, None] == i[None, :]) & (i[:, None] < logical)).astype(jnp.complex128)
+    return jnp.broadcast_to(eye, (nk, width, width))
+def _pad_gram_diag_op(g, ga, nbg):
+    return g + jnp.diag((jnp.arange(ga) >= nbg).astype(g.dtype))[None]
+def _scale_mask_col_op(a, sqrt_omega, n_rmu):
+    return jnp.where(jnp.arange(a.shape[1]) < n_rmu, a[0, :, 0] / sqrt_omega, 0)
+def _head_g0_rel_diff_op(z, g, sqrt_omega, n_rmu):
+    return jnp.linalg.norm((z * sqrt_omega - g)[:n_rmu]) / jnp.linalg.norm(g[:n_rmu])
+def _q0_update_op(w, a, d):
+    return w.at[:, :, 0].set(A.add_q0_body_update(w[:, :, 0], a, d, xp=jnp))
+def _q0_dipole_op(w, l, r, se, sd, q0_cart, omega):
+    return A.q0_dipole_body_rows(w[:, :, 0], l, r, se, sd, q0_cart, omega, xp=jnp)
+def _take_q_herm_op(v_flat, i, mesh_xy):
+    from common.collectives import transpose_xy
+    a = jnp.take(v_flat, i, axis=2)
+    return 0.5 * (a + jnp.conj(transpose_xy(a, mesh_xy)))
+def _take_herm_stack_op(v_flat, iqs, mesh_xy):
+    from common.collectives import transpose_xy
+    t = jnp.moveaxis(jnp.take(v_flat, iqs, axis=2), 2, 0)
+    return 0.5 * (t + jnp.conj(transpose_xy(t, mesh_xy)))
+def _transform_head_vec_op(z, t, q, mesh_xy):
+    from gw.downfold import transform_head_vector
+    return transform_head_vector(z, t, q, mesh_xy)
+
+
+@lru_cache(maxsize=None)
+def _sjit(fn, out_shardings, static_argnames=()):
+    return jax.jit(fn, static_argnames=static_argnames, out_shardings=out_shardings)
+
+
+def _j(mesh_xy, spec, fn, static=()):
+    return _sjit(fn, NamedSharding(mesh_xy, P(*spec)), static)
+
+
+def _jpair(mesh_xy, spec_a, spec_b, fn):
+    return _sjit(fn, (NamedSharding(mesh_xy, P(*spec_a)), NamedSharding(mesh_xy, P(*spec_b))))
+
+
+def _psi_views(psi, mesh_xy):
+    """The existing row-contraction's two centroid faces, without host staging."""
+    return _jpair(mesh_xy, (None, None, None, "x"), (None, None, None, "y"), _dup_op)(psi)
+
+
 def _canonical_psi(psi, mesh_xy, *, n_mu_logical, n_mu_out, rows=None):
     """Keep a wavefunction bank on its all-rank centroid carrier.
 
@@ -80,13 +146,6 @@ def _canonical_psi(psi, mesh_xy, *, n_mu_logical, n_mu_out, rows=None):
     return place(psi)
 
 
-def _psi_views(psi, mesh_xy):
-    """The existing row-contraction's two centroid faces, without host staging."""
-    sx = NamedSharding(mesh_xy, P(None, None, None, "x"))
-    sy = NamedSharding(mesh_xy, P(None, None, None, "y"))
-    return jax.jit(lambda a: (a, a), out_shardings=(sx, sy))(psi)
-
-
 def _band_face(psi, mesh_xy, *, band_carrier, logical_bands):
     """(k,b,s,mu) -> (k,mu*s,b) on the existing distributed GEMM face."""
     face = NamedSharding(mesh_xy, P(None, "x", "y"))
@@ -106,25 +165,18 @@ def _rotate_psi(psi, U, mesh_xy):
     nk, nb, ns, mu = map(int, psi.shape)
     width = int(U.shape[-1])
     a = _band_face(psi, mesh_xy, band_carrier=width, logical_bands=nb)
-    face = NamedSharding(mesh_xy, P(None, "x", "y"))
-    u = jax.jit(jnp.conj, out_shardings=face)(U)
+    u = _j(mesh_xy, (None, "x", "y"), jnp.conj)(U)
     out = dla.matmul(a, u, mesh=mesh_xy, transb="T", batched_route="auto")
-    sh = NamedSharding(mesh_xy, P(None, None, None, ("x", "y")))
-    return jax.jit(lambda a: a.reshape(nk, mu, ns, width).transpose(0, 3, 2, 1)[:, :nb],
-                   out_shardings=sh)(out)
+    return _j(mesh_xy, (None, None, None, ("x", "y")), _unrotate_psi_op,
+              ("nk", "mu", "ns", "width", "nb"))(out, nk, mu, ns, width, nb)
 
 
 def _identity_gauge(nk, nb, mesh_xy):
     """Identity band gauge on a legal matrix face, including exact-zero pads."""
     from common.collectives import device_put_process_local
     width = -(-int(nb)//int(mesh_xy.size))*int(mesh_xy.size)
-    face = NamedSharding(mesh_xy, P(None, "x", "y"))
-    @partial(jax.jit, out_shardings=face)
-    def identity(logical):
-        i = jnp.arange(width)
-        eye = ((i[:, None] == i[None, :]) & (i[:, None] < logical)).astype(jnp.complex128)
-        return jnp.broadcast_to(eye, (nk, width, width))
-    return identity(device_put_process_local(np.asarray(nb, np.int32), NamedSharding(mesh_xy, P())))
+    logical = device_put_process_local(np.asarray(nb, np.int32), NamedSharding(mesh_xy, P()))
+    return _j(mesh_xy, (None, "x", "y"), _identity_gauge_op, ("nk", "width"))(logical, int(nk), width)
 
 
 def _gauge_unitaries(A_r, B, *, nbg, w0, nv, mesh_xy):
@@ -147,15 +199,14 @@ def _gauge_unitaries(A_r, B, *, nbg, w0, nv, mesh_xy):
     gram, rhs = mm(a, a, transa="C"), mm(a, b, transa="C")
     # The guard-band carrier is an identity extension of the SAME normal
     # equations. Its zero RHS leaves the logical least-squares fit intact.
-    gram = jax.jit(lambda g: g+jnp.diag((jnp.arange(ga) >= nbg).astype(g.dtype))[None],
-                    out_shardings=face)(gram)
+    gram = _j(mesh_xy, (None, "x", "y"), _pad_gram_diag_op, ("ga", "nbg"))(gram, ga, int(nbg))
     eig = dla.plan("eigh", mesh_xy, backend="auto", n=ga,
                    budget_bytes=memory.room(bucketed=False))
     lam, vectors = eig.batched(gram)
     if not bool(jnp.all(jnp.isfinite(lam) & (lam > 0))):
         raise ValueError("GATE bsemat_gauge_span: the file-band normal matrix is not positive definite")
     rx = mm(vectors, rhs, transa="C")
-    rx = jax.jit(lambda x, l: x/l[..., None], out_shardings=face)(rx, lam)
+    rx = _j(mesh_xy, (None, "x", "y"), _div_eigvals_op)(rx, lam)
     x = mm(vectors, rx)
     predicted = mm(a, x)
 
@@ -198,11 +249,16 @@ def _head_programs(mesh_xy, *, rcond=A.RCOND):
     vec = NamedSharding(mesh_xy, P("x"))
     row = NamedSharding(mesh_xy, P("y"))
     rep = NamedSharding(mesh_xy, P())
-    solve = jax.jit(lambda l, u, z: A.head_solve(l, u, z, xp=jnp, rcond=rcond),
-                     out_shardings=(vec, rep))
-    rows = jax.jit(lambda v, w, z, a, h: A.head_row_values(v, w, z, a, h, xp=jnp),
-                    out_shardings=(rep, row, rep, rep, rep))
-    return solve, rows
+
+    @partial(jax.jit, out_shardings=(vec, rep))
+    def _solve(l, u, z):
+        return A.head_solve(l, u, z, xp=jnp, rcond=rcond)
+
+    @partial(jax.jit, out_shardings=(rep, row, rep, rep, rep))
+    def _rows(v, w, z, a, h):
+        return A.head_row_values(v, w, z, a, h, xp=jnp)
+
+    return _solve, _rows
 
 
 def _head_receipt(values, z, rank, v1):
@@ -419,7 +475,7 @@ def htransform_window(input_file, kpts, *, n_val, n_cond, n_rmu, mesh_xy, n_rmu_
         batch_size=int(params.get("wfn_fi_q_chunk", 0)),
         use_low_mem_eigh=linalg_resolution(params).layout == "distributed", log_fn=_log,
         htransform_quality_record_fn=receipts.append)
-    rep = jax.jit(lambda a: a, out_shardings=NamedSharding(mesh_xy, P()))
+    rep = _j(mesh_xy, (), _id_op)
     psi, enk = bundle.psi_rmu_Y, np.asarray(rep(bundle.enk_full))
     if int(bundle.n_mu_logical) != int(n_rmu):
         raise ValueError(f"GATE bsemat_finite_q_basis: the htransform fitted ψ at {psi.shape[-1]} "
@@ -462,7 +518,7 @@ def exchange_tile(Q, qflag, *, data, input_file, restart, grid, n_rmu, n_rmu_pad
         q_tile.reshape(1, 3), route=route, mesh_xy=mesh_xy,
         V_q0=data["V_q0"], V_ongrid=data.get("V_q_full"), kgrid_vq=np.asarray(grid),
         n_rmu=n_rmu, n_rmu_pad=n_rmu_pad, refit=refit, log_fn=_log)
-    V = jax.jit(lambda s: s[0], out_shardings=NamedSharding(mesh_xy, P("x", "y")))(V_stack)
+    V = _j(mesh_xy, ("x", "y"), _idx0_op)(V_stack)
     if rst is not None:
         from . import vq_interp
         vq_interp.close_refit_state(rst)
@@ -511,8 +567,10 @@ def _parent_columns(need, *, zeta_path, n_qi, n_rmu, n_rmu_pad, mesh_xy):
     """``ζ_{q_p}(μ, G_p)/√Ω`` at every distinct parent slot of ``need`` (device, mu_pad each), and Omega."""
     from zeta_loader import ZetaLoader
     cols = {}
+    scale_col = _j(mesh_xy, (("x", "y"),), _scale_mask_col_op, ("n_rmu",))
     with ZetaLoader(zeta_path, mesh=mesh_xy) as zl:
         omega = float(zl.cell_volume)
+        sqrt_omega = float(np.sqrt(omega))
         gcomp = np.asarray(zl.gvec_components, dtype=np.int64)
         ngk = np.asarray(zl.ngk_per_q, dtype=np.int64)
         if gcomp.shape[0] != n_qi:
@@ -529,9 +587,7 @@ def _parent_columns(need, *, zeta_path, n_qi, n_rmu, n_rmu_pad, mesh_xy):
             c = zl.slab_io.read_slab('zeta_q_G', shape=(1, int(n_rmu_pad), 1),
                 dtype=np.complex128, offset=(p, 0, lut[g]), mesh=mesh_xy,
                 partition_spec=P(None, ('x','y'), None))
-            cols[(p, g)] = jax.jit(lambda a: jnp.where(jnp.arange(n_rmu_pad)<n_rmu,
-                a[0,:,0]/np.sqrt(omega), 0),
-                out_shardings=NamedSharding(mesh_xy,P(('x','y'))))(c)
+            cols[(p, g)] = scale_col(c, sqrt_omega, int(n_rmu))
     return cols, omega
 
 
@@ -548,7 +604,9 @@ def _unfold_to_keys(cols, need, keys, *, tp, sym, grid, n_qi, n_rmu_pad, mesh_xy
     n_layer = max(len(v) for v in per_p.values() if v) if need else 0
     out = [None]*len(keys)
     vec = NamedSharding(mesh_xy, P(('x','y')))
-    zero = jax.jit(lambda: jnp.zeros((int(n_rmu_pad),),jnp.complex128),out_shardings=vec)()
+    zero = jnp.zeros((int(n_rmu_pad),), jnp.complex128, device=vec)
+    stack_col = _j(mesh_xy, (None, "x"), _stack_op)
+    pick = _j(mesh_xy, (("x", "y"),), _idx_op)
     for j in range(n_layer):
         src = np.zeros((n_qi,3),np.int64)
         columns = []
@@ -559,20 +617,17 @@ def _unfold_to_keys(cols, need, keys, *, tp, sym, grid, n_qi, n_rmu_pad, mesh_xy
                 columns.append(cols[(p,tuple(int(v) for v in src[p]))])
             else:
                 columns.append(zero)
-        col = jax.jit(lambda *a:jnp.stack(a),
-            out_shardings=NamedSharding(mesh_xy,P(None,'x')))(*columns)
+        col = stack_col(*columns)
         u = unfold_isdf_one_leg(col,
             source_gvec_components=src.astype(np.int32),sym=sym,sym_idx=tp.sym_idx_q,
             sym_perm=tp.sym_perm,L_table=tp.L_table,q_irr_frac=tp.q_irr_frac,
             kgrid=tuple(int(g) for g in grid),mesh_xy=mesh_xy,component_action='scalar')
-        pick = jax.jit(lambda a,i:a[i],out_shardings=vec)
         for kk,(p,g) in enumerate(need):
             if src[p].tolist()==list(g):
                 out[kk]=pick(u,keys[kk][0])
     if any(a is None for a in out):
         raise ValueError('bsemat head unfold did not fill every requested key')
-    out = jax.jit(lambda *a:jnp.stack(a),
-        out_shardings=NamedSharding(mesh_xy,P(None,('x','y'))))(*out)
+    out = _j(mesh_xy, (None, ("x", "y")), _stack_op)(*out)
     return out
 
 
@@ -666,12 +721,13 @@ def head_split_keys(keys, z_keys, V_flat, W_flat, *, zeta_path, tables, sym, gri
     cols, _ = _parent_columns(slots, zeta_path=zeta_path, n_qi=n_qi, n_rmu=n_rmu,
                               n_rmu_pad=n_rmu_pad, mesh_xy=mesh_xy)
 
-    face = NamedSharding(mesh_xy, P("x", "y"))
+    from common.collectives import device_put_process_local
     rs = NamedSharding(mesh_xy, P())
-    tile = jax.jit(lambda a, i: jnp.take(a, i, axis=2), out_shardings=face)
-    herm = jax.jit(lambda a: 0.5 * (a + jnp.conj(a).T), out_shardings=face)
+    vec_sh = NamedSharding(mesh_xy, P(("x", "y")))
+    tile = partial(_j(mesh_xy, ("x", "y"), _take_op, ("axis",)), axis=2)
+    tile_herm = partial(_j(mesh_xy, ("x", "y"), _take_q_herm_op, ("mesh_xy",)), mesh_xy=mesh_xy)
     solve, rows = _head_programs(mesh_xy, rcond=rcond)
-    conjugate = jax.jit(jnp.conj,out_shardings=NamedSharding(mesh_xy,P(("x","y"))))
+    conjugate = _j(mesh_xy, (("x", "y"),), jnp.conj)
 
     # 1. one eigendecomposition per wedge q, as one batched call
     plan = dla.plan("eigh", mesh_xy, backend="distributed" if jax.process_count() > 1 else "native",
@@ -679,20 +735,19 @@ def head_split_keys(keys, z_keys, V_flat, W_flat, *, zeta_path, tables, sym, gri
     iqs = np.asarray([self_iq[p] for p in parents], dtype=np.int32)
     t_e, lam_all, U_all = time.time(), None, None
     if parents:                                       # a Γ-only grid has no split to make
-        stack = jax.jit(lambda v, i: (lambda t: 0.5 * (t + jnp.conj(jnp.swapaxes(t, 1, 2))))(
-            jnp.moveaxis(jnp.take(v, i, axis=2), 2, 0)),
-            out_shardings=NamedSharding(mesh_xy, P(None, "x", "y")))(V_flat, jnp.asarray(iqs))
+        stack = _j(mesh_xy, (None, "x", "y"), _take_herm_stack_op, ("mesh_xy",))(
+            V_flat, device_put_process_local(iqs, rs), mesh_xy=mesh_xy)
         lam_all, U_all = plan.batched(stack)
         del stack
     t_eigh = time.time() - t_e
-    pick = jax.jit(lambda u, i: u[i], out_shardings=face)
+    pick = _j(mesh_xy, ("x", "y"), _idx_op)
 
     # 2. one solve per parent slot, with the parent's own gates
     abar, s_par, rank_par, par_fig = {}, {}, {}, {}
     for p in parents:
         i = parents.index(p)
         U_p = pick(U_all, i)
-        V_p = herm(tile(V_flat, self_iq[p]))
+        V_p = tile_herm(V_flat, self_iq[p])
         W_p = tile(W_flat, self_iq[p])
         for (pp, g) in slots:
             if pp != p:
@@ -707,13 +762,16 @@ def head_split_keys(keys, z_keys, V_flat, W_flat, *, zeta_path, tables, sym, gri
             s_par[(p, g)], rank_par[(p, g)] = sp.figures["s"], sp.figures["rank"]
             par_fig[(p, g)] = sp.figures
     del U_all
+    zero_vec = None
     for (p, g) in set(need) - set(slots):
-        abar[(p,g)] = jax.jit(lambda:jnp.zeros(int(n_rmu_pad),jnp.complex128),
-            out_shardings=NamedSharding(mesh_xy,P(("x","y"))))()  # q=0: no split
+        if zero_vec is None:
+            zero_vec = jnp.zeros((int(n_rmu_pad),), jnp.complex128, device=vec_sh)
+        abar[(p, g)] = zero_vec  # q=0: no split
 
     # 3. a at every key, carried exactly as z
-    a_keys = jax.jit(jnp.conj,out_shardings=NamedSharding(mesh_xy,P(None,("x","y"))))(_unfold_to_keys(abar, need, keys, tp=tp, sym=sym, grid=grid, n_qi=n_qi,
-                                     n_rmu_pad=n_rmu_pad, mesh_xy=mesh_xy))
+    a_keys = _j(mesh_xy, (None, ("x", "y")), jnp.conj)(_unfold_to_keys(
+        abar, need, keys, tp=tp, sym=sym, grid=grid, n_qi=n_qi,
+        n_rmu_pad=n_rmu_pad, mesh_xy=mesh_xy))
 
     # 4. E3 residual, E4, E5 on each key's own tiles
     W11 = np.zeros(len(keys))
@@ -729,8 +787,8 @@ def head_split_keys(keys, z_keys, V_flat, W_flat, *, zeta_path, tables, sym, gri
             raise ValueError(f"GATE bsemat_head_length: key {(iq, G)} is not a shortest q+G")
         par = need[kk]
         v1 = float(v_head_q[iq])
-        sp = _head_receipt(rows(herm(tile(V_flat,iq)),tile(W_flat,iq),z_keys[kk],a_keys[kk],v1),
-                           z_keys[kk],rank_par[par],v1)
+        sp = _head_receipt(rows(tile_herm(V_flat, iq), tile(W_flat, iq), z_keys[kk], a_keys[kk], v1),
+                           z_keys[kk], rank_par[par], v1)
         A.check_split(sp, where=f"q {iq} G {G}")
         rel = A.check_rotation(sp, s_par[par], where=f"q {iq} G {G} (wedge q {par[0]} slot {par[1]})")
         W11[kk] = sp.W11
@@ -746,8 +804,7 @@ def head_split_keys(keys, z_keys, V_flat, W_flat, *, zeta_path, tables, sym, gri
          f"for {stats['parent_slots']} parent slots -> {stats['keys_split']} keys; "
          f"max |s/s_parent - 1| {max((f.get('s_parent_rel', 0.0) for f in figs), default=0.0):.1e}; "
          f"{stats['wall_s']:.2f} s")
-    y_keys = jax.jit(lambda *a:jnp.stack(a),
-        out_shardings=NamedSharding(mesh_xy,P(None,("x","y"))))(*y_keys)
+    y_keys = _j(mesh_xy, (None, ("x", "y")), _stack_op)(*y_keys)
     return W11, y_keys, figs, stats
 
 
@@ -903,15 +960,15 @@ def _downfold_stage(*, mu_small, rcond, restart, psi_win, psi_1, psi_2, n_rmu, W
     from common.collectives import device_put_process_local
 
     t0 = time.time()
-    sh = lambda *spec: NamedSharding(mesh_xy, P(*spec))
     nw = int(psi_win.shape[1])
     window = BandWindow(left=(0, nw), right=(0, nw))
     kg = tuple(int(g) for g in grid)
+    conj_psi_to_x = _j(mesh_xy, (None, "x", None, None), _conj_psi_to_x_op)
+    index0_face = _j(mesh_xy, ("x", "y"), _idx0_op)
     psi0X, psiY = _psi_views(psi_win, mesh_xy)
-    psiX = jax.jit(lambda a: jnp.conj(a).transpose(0, 3, 1, 2),
-                   out_shardings=sh(None, "x", None, None))(psi0X)
+    psiX = conj_psi_to_x(psi0X)
     S_LL = pair_density_gram(psiX, psiY, window, kgrid=kg, mesh_xy=mesh_xy)
-    S_q0 = jax.jit(lambda a: a[0], out_shardings=sh("x", "y"))(S_LL)
+    S_q0 = index0_face(S_LL)
     tables = read_interaction_orbits(restart, n_rmu, _log)
     keep_idx, sel = select_cur_centroids(
         S_q0, mu_small, rcond=rcond, select_tol=None, mesh_xy=mesh_xy, mu_large_logical=n_rmu,
@@ -927,34 +984,32 @@ def _downfold_stage(*, mu_small, rcond, restart, psi_win, psi_1, psi_2, n_rmu, W
     record_kept_rank(sel, reports[0])                          # the kept-block rank, from the q = 0 solve
     operands, project = congruence(mesh_xy)                    # A_S = project(A_L, *operands(T_x, T_y))
     ops = operands(T_x, T_y)
-    qmaj = jax.jit(lambda w: jnp.moveaxis(w, 2, 0), out_shardings=sh(None, "x", "y"))
-    flat = jax.jit(lambda w: jnp.moveaxis(w, 0, 2), out_shardings=sh("x", "y", None))
+    qmaj = partial(_j(mesh_xy, (None, "x", "y"), _moveaxis_op, ("src", "dst")), src=2, dst=0)
+    flat = partial(_j(mesh_xy, ("x", "y", None), _moveaxis_op, ("src", "dst")), src=0, dst=2)
     Wq = qmaj(W_flat)
     W_Sq = project(Wq, *ops)
     eps_W, _, _ = epsilon_w(Wq, S_LL, W_Sq, S_SS, mesh_xy)
     del Wq, S_LL
     V_Sq = project(qmaj(V_flat), *ops)
-    V0 = jax.jit(lambda v: v[None], out_shardings=sh(None, "x", "y"))(Vbar)
-    Vbar_S = jax.jit(lambda v: v[0], out_shardings=sh("x", "y"))(
-        project(V0, *operands(T_x[:1], T_y[:1])))
+    V0 = _j(mesh_xy, (None, "x", "y"), _exp0_op)(Vbar)
+    Vbar_S = index0_face(project(V0, *operands(T_x[:1], T_y[:1])))
     # Vector transforms and the child split stay on the same device faces.
     # Only scalar diagnostics are read; no T, V or W host mirror is built.
-    transform = jax.jit(lambda z, t, q: transform_head_vector(z, t, q, mesh_xy),
-                         out_shardings=sh("y"))
-    zdev, ydev = jax.jit(lambda z,y:(z,y),
-        out_shardings=(sh(None,"x"),sh(None,"x")))(z_keys,y_keys)
+    transform = partial(_j(mesh_xy, ("y",), _transform_head_vec_op, ("mesh_xy",)), mesh_xy=mesh_xy)
+    zdev, ydev = _jpair(mesh_xy, (None, "x"), (None, "x"), _pair_op)(z_keys, y_keys)
     zrows, yrows = [], []
     for k, (iq, _) in enumerate(keys):
         zrows.append(transform(zdev[k], T_x, iq))
         yrows.append(transform(ydev[k], T_x, iq))
-    zS = jax.jit(lambda *a: jnp.stack(a), out_shardings=sh(None, "y"))(*zrows)
-    yS = jax.jit(lambda *a: jnp.stack(a), out_shardings=sh(None, "y"))(*yrows)
+    stack_y = _j(mesh_xy, (None, "y"), _stack_op)
+    zS = stack_y(*zrows)
+    yS = stack_y(*yrows)
     t_df = time.time()-t0
 
     import distrib_la as dla
     eig = dla.plan("eigh", mesh_xy, backend="auto", n=mu_S_pad)
     lam, vec = eig.batched(V_Sq)
-    pick = jax.jit(lambda a, i: a[i], out_shardings=sh("x", "y"))
+    pick = _j(mesh_xy, ("x", "y"), _idx_op)
     solve, rows = _head_programs(mesh_xy)
     res, hrow, w11 = [], [], []
     for k, (iq, _) in enumerate(keys):
@@ -972,8 +1027,7 @@ def _downfold_stage(*, mu_small, rcond, restart, psi_win, psi_1, psi_2, n_rmu, W
                          "> 1e-6; z_S* must lie in range(V_S) = range(Z_S†) by construction.")
     def cut(a):
         ax, ay = _psi_views(a, mesh_xy)
-        ax = jax.jit(lambda a: jnp.conj(a).transpose(0, 3, 1, 2),
-                      out_shardings=sh(None, "x", None, None))(ax)
+        ax = conj_psi_to_x(ax)
         _, out = slice_psi_to_centroids(ax, ay, keep, mu_S_pad, mesh_xy)
         return _canonical_psi(out, mesh_xy, n_mu_logical=mu_S, n_mu_out=mu_S_pad)
     eps = np.asarray(eps_W, dtype=np.float64).ravel()
@@ -1238,7 +1292,7 @@ def _export_context(*, input_file, wfn_co, n_val, n_cond, rcond, bgw_eps, use_ga
     grid = np.array([data["nkx"], data["nky"], data["nkz"]], dtype=np.int64)
     nk = int(np.prod(grid))
     n_rmu, n_rmu_pad = int(data["n_rmu"]), int(data["n_rmu_pad"])
-    rep = jax.jit(lambda a: a, out_shardings=NamedSharding(mesh_xy, P()))
+    rep = _j(mesh_xy, (), _id_op)
     psi_v = data["psi_v_X"]                         # (nk, nv, ns, μ_pad), bands ascending
     psi_c = data["psi_c_X"]
     k_int = np.asarray(sym.kvecs_asints, dtype=np.int64)
@@ -1331,10 +1385,9 @@ def _export_context(*, input_file, wfn_co, n_val, n_cond, rcond, bgw_eps, use_ga
 
     _stage("head_split")
     # ── 3. the split per key, on V's face ─────────────────────────────────
-    W_flat = jax.jit(lambda w: w.reshape(w.shape[0], w.shape[1], -1),
-                     out_shardings=NamedSharding(mesh_xy, P("x", "y", None)))(data["W_q"])
-    V_flat = jax.jit(lambda w: w.reshape(w.shape[0], w.shape[1], -1),
-                     out_shardings=NamedSharding(mesh_xy, P("x", "y", None)))(data["V_q_full"])
+    flatten_q = _j(mesh_xy, ("x", "y", None), _flatten_q_op)
+    W_flat = flatten_q(data["W_q"])
+    V_flat = flatten_q(data["V_q_full"])
     W11, y_keys, figs, split_stats = head_split_keys(
         keys, z_keys, V_flat, W_flat, zeta_path=zeta_path, tables=tables, sym=sym, grid=grid,
         n_rmu=n_rmu, n_rmu_pad=n_rmu_pad, v_head_q=v_head_q, q_frac=q_full_L, head_K=K_ch,
@@ -1349,8 +1402,7 @@ def _export_context(*, input_file, wfn_co, n_val, n_cond, rcond, bgw_eps, use_ga
     # ── 4. gauge map ──────────────────────────────────────────────────────
     bw = header.get("band_window")
     b0 = int(np.asarray(bw).reshape(-1)[0]) if bw is not None else 0
-    psi_win = jax.jit(lambda v, c: jnp.concatenate((v, c), axis=1),
-                       out_shardings=NamedSharding(mesh_xy, P(None, None, None, ("x", "y"))))(psi_v, psi_c)
+    psi_win = _j(mesh_xy, (None, None, None, ("x", "y")), _concat1_op)(psi_v, psi_c)
     enk = np.asarray(header["energies"])
     n_occ_w = int(resolve_n_occ(enk, input_file=input_file))
     bands_abs = b0 + np.arange(n_occ_w - n_val, n_occ_w + n_cond)
@@ -1370,10 +1422,13 @@ def _export_context(*, input_file, wfn_co, n_val, n_cond, rcond, bgw_eps, use_ga
         U_file, gfig = eye(), {"gauge_map": "identity (control variant)"}
     _log(f"[bsemat] gauge map ({os.path.basename(wfn_v)}): {gfig}")
     # The two legs of every file row, in its own k order: source ψ and window unitary.
+    from common.collectives import device_put_process_local
+    take_u = partial(_j(mesh_xy, (None, "x", "y"), _take_op, ("axis",)), axis=0)
+    rep_sh = NamedSharding(mesh_xy, P())
     select = lambda a, rows: _canonical_psi(a, mesh_xy, n_mu_logical=n_rmu,
         n_mu_out=n_rmu_pad, rows=rows)
-    select_u = lambda a, rows: jax.jit(lambda u: jnp.take(u, jnp.asarray(rows, jnp.int32), axis=0),
-        out_shardings=NamedSharding(mesh_xy, P(None, "x", "y")))(a)
+    select_u = lambda a, rows: take_u(
+        a, device_put_process_local(np.asarray(rows, np.int32), rep_sh))
     src_v, Uv = select(psi_win, v_rows), select_u(U_file, row_of[v_rows])
     if qflag == 0:
         psi_h, enk_h, ht_rec = htransform_window(input_file, kpts, n_val=n_val, n_cond=n_cond,
@@ -1393,8 +1448,8 @@ def _export_context(*, input_file, wfn_co, n_val, n_cond, rcond, bgw_eps, use_ga
     # q = 0 head column check against the bundle's G = 0 vector.
     q0 = [kk for kk, (iq, G) in enumerate(keys) if iq == 0 and G == (0, 0, 0)][0]
     if data.get("g0_X") is not None:
-        dz = float(jax.jit(lambda z,g:jnp.linalg.norm((z*np.sqrt(omega)-g)[:n_rmu])/
-            jnp.linalg.norm(g[:n_rmu]),out_shardings=NamedSharding(mesh_xy,P()))(z_keys[q0],data["g0_X"]))
+        dz = float(_j(mesh_xy, (), _head_g0_rel_diff_op, ("n_rmu",))(
+            z_keys[q0], data["g0_X"], float(np.sqrt(omega)), n_rmu))
         _log(f"[bsemat] q=0 column vs bundle G0 vector: rel. diff {dz:.2e}")
 
     nocc_abs = int(bands_abs[n_val])
@@ -1418,8 +1473,7 @@ def _export_context(*, input_file, wfn_co, n_val, n_cond, rcond, bgw_eps, use_ga
                 v_head_q=v_head_q,
                 W_flat=W_flat, V_flat=V_flat, Vbar=V_ex, psi_win=psi_win,
                 use_gauge_map=use_gauge_map, gfig=gfig, q0_dipole={},
-                q0_update=jax.jit(lambda w, a, d: w.at[:, :, 0].set(
-                    A.add_q0_body_update(w[:, :, 0], a, d, xp=jnp)), out_shardings=W_flat.sharding))
+                q0_update=_sjit(_q0_update_op, W_flat.sharding))
 
 
 def _q0_dipole_rows(ctx, q0_vector, W_flat):
@@ -1466,11 +1520,10 @@ def _q0_dipole_rows(ctx, q0_vector, W_flat):
         Rp = io.read_slab(names[1],shape=(n_rmu_pad,3),dtype=np.complex128,
                          offset=(0,0),mesh=mesh_xy,partition_spec=P('y',None))
     rs = NamedSharding(mesh_xy,P())
-    ash = NamedSharding(mesh_xy,P(None,('x','y')))
-    dip = jax.jit(lambda w,l,r,se,sd:A.q0_dipole_body_rows(
-        w[:,:,0],l,r,se,sd,q0_cart,omega,xp=jnp),out_shardings=(ash,rs,rs))
+    dip = _sjit(_q0_dipole_op, (NamedSharding(mesh_xy, P(None, ("x", "y"))), rs, rs))
     A_d,D_d,fig = dip(W_flat,Lp,Rp,*(device_put_process_local(np.asarray(x,np.complex128),rs)
-                                   for x in (S_eff,S_d)))
+                                   for x in (S_eff,S_d)),
+                      device_put_process_local(np.asarray(q0_cart,np.float64),rs), float(omega))
     q0_fig = {k: (complex(np.asarray(v)) if np.iscomplexobj(np.asarray(v)) else float(np.asarray(v)))
               for k, v in fig.items()}
     q0_fig["q0_vector"] = [float(x) for x in q0_vector]
@@ -1618,28 +1671,36 @@ def _write_output(ctx, out, *, release):
         fro = np.zeros(4)
         with timing.section("rows"):
             r_sh = NamedSharding(mesh_xy, P())
-            mu_sh = NamedSharding(mesh_xy, P(None, ("x", "y")))
-            zk, yk = jax.jit(lambda z,y:(z,y),out_shardings=(mu_sh,mu_sh))(z_keys,y_keys)
+            zk, yk = _jpair(mesh_xy, (None, ("x", "y")), (None, ("x", "y")), _pair_op)(z_keys, y_keys)
             w11k = device_put_process_local(ctx["W11"], r_sh)
             iqp, kyp, lmp = (device_put_process_local(np.ascontiguousarray(a), r_sh)
                              for a in (ctx["iq_pair"].astype(np.int32), ctx["key_pair"].astype(np.int32),
                                        ctx["lam_pair"]))
         t_rows = time.time()
         # Admit the exact row programs beside their already-resident inputs.
-        # There is one compiled signature per output shape, not one per k'.
+        # There is one compiled signature per output shape, not one per k',
+        # cached on ctx across multi-file outputs of the same shape.
         from lxkit import memory
         from runtime.aot_memory import compiled_price
         from common.gpu_utils import device_budget_bytes
         device_budget_bytes()
         row_args=(p1x,p1y,p2x,p2y,W_flat,iqp,kyp,zk,yk,w11k,lmp)
         index0=device_put_process_local(np.asarray(0,np.int32),r_sh)
+        row_cache = ctx.setdefault("_row_exe_cache", {})
         def admit_row(program, operands, label):
-            executable=program.lower(*operands,index0,omega=omega).compile()
-            quote=compiled_price(compiled=executable,ranks=int(mesh_xy.size),face=True,source=label)
+            sig = (label, tuple((a.shape, a.dtype, a.sharding) for a in operands), float(omega))
+            hit = row_cache.get(sig)
+            if hit is None:
+                executable = program.lower(*operands, index0, omega=omega).compile()
+                quote = compiled_price(compiled=executable, ranks=int(mesh_xy.size), face=True, source=label)
+                row_cache[sig] = (executable, quote)
+            else:
+                executable, quote = hit
             memory.admit(label,(("band-face row",quote),),memory.room(bucketed=False))
             return executable
         direct_exe=admit_row(direct_row,row_args,"bsemat direct row")
         exchange_exe=admit_row(exchange_row,(T_cv,Ccv),"bsemat exchange row")
+        frob_sq = _j(mesh_xy, (), _frob_sq_op)
         with SlabIO(out_path, mode="a", mesh=mesh_xy) as io:
             F.register_matrices(io, shape)
             for jp in range(nk):
@@ -1650,12 +1711,12 @@ def _write_output(ctx, out, *, release):
                     h, w_, b = direct_exe(*row_args,index)
                 for m, arr in enumerate((h, w_, b)):
                     with timing.section("rows"):
-                        fro[m] += float(jnp.sum(arr ** 2))
+                        fro[m] += float(frob_sq(arr))
                     with timing.section("write"):
                         io.write_slab(F.MATRICES[m], arr, offset=(jp, 0, 0, 0, 0, 0, 0))
                 with timing.section("exchange"):
                     arr = exchange_exe(T_cv,Ccv,index)
-                    fro[3] += float(jnp.sum(arr ** 2))
+                    fro[3] += float(frob_sq(arr))
                 with timing.section("write"):
                     io.write_slab(F.MATRICES[3], arr, offset=(jp, 0, 0, 0, 0, 0, 0))
             with timing.section("write"):

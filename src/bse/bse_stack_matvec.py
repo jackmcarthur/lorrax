@@ -121,7 +121,7 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from jax import shard_map as _shard_map_fn
 from lxkit import mark_varying, varying_axes
-from lxkit import ordered_psum
+from lxkit import ordered_psum, ordered_psum_scatter
 
 from common.contract_bands import reduce_scatter_to_band_block
 from common.fft_helpers import (kconv_backend, klead_outer_decode_refusal, klead_outer_refusal,
@@ -728,21 +728,21 @@ def exchange_decode(M, U):
 
 
 def _exchange_U(S_part, V_q0):
-    """Inside the (x, y) shard_map: the exchange term's two small reductions.
+    """Inside the (x, y) shard_map: the exchange term's factored reductions.
 
     ``S_part`` (b, μ) is this rank's partial of the k-summed encode, contracted
-    over its own (c, v) transition tile; ``V_q0`` its (μ_x, ν_y) tile.  One psum
-    completes S, the tile product gives U's μ_x rows summed over this ν_y block,
-    and a second psum completes and replicates U = V_q0 · S, (b, μ).  Both
-    psums move a (b, μ) vector -- the V term's only collectives.
+    over its own (c, v) transition tile; ``V_q0`` its (μ_x, ν_y) tile.
+    ``psum_scatter('y')`` followed by ``psum('x')`` delivers each rank's
+    completed ``ν_y`` slice without materializing a full replicated ``(b, μ)``
+    buffer; ``psum('y')`` followed by ``all_gather('x')`` completes and
+    replicates ``U = V_q0 · S`` without zero-padding or reducing empty rows.
     """
-    S = ordered_psum(S_part, ("x", "y"))
-    mx, ny = V_q0.shape
-    S_y = lax.dynamic_slice_in_dim(S, lax.axis_index("y") * ny, ny, axis=1)
+    S_y = ordered_psum(
+        ordered_psum_scatter(S_part, "y", scatter_dimension=1, tiled=True),
+        "x",
+    )
     U_x = jnp.einsum("MN,bN->bM", V_q0, S_y)                    # (b, μ_x) partial in ν
-    U = lax.dynamic_update_slice_in_dim(
-        jnp.zeros_like(S), U_x, lax.axis_index("x") * mx, axis=1)
-    return ordered_psum(U, ("x", "y"))
+    return lax.all_gather(ordered_psum(U_x, "y"), "x", axis=1, tiled=True)
 
 
 def _make_v_term(mesh_xy, pair: bool):
@@ -925,7 +925,7 @@ def _build_applier(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, kernel: str,
     rep = NamedSharding(mesh_xy, P())
     nk = nkx * nky * nkz
     # The screened direct term: one shard_map, a scan over trials.
-    w_term = _make_w(mesh_xy, nkx, nky, nkz, coupling=coupling, partner=partner)
+    w_term = _make_w(mesh_xy, nkx, nky, nkz, coupling=coupling, partner=partner) if include_W else None
     v_term = _make_v_term(mesh_xy, pair=coupling)
 
     def _apply(X, Yc, s, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c, eps_v, W_R, V_q0, M, Mb,
@@ -937,7 +937,8 @@ def _build_applier(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, kernel: str,
         X_in = X                                  # the diagonal acts on the unweighted trial
         if occupations:
             # sqrt(df) on the kernel's input side; the output side is below.
-            X = lax.with_sharding_constraint(w[None].astype(X.real.dtype) * X, sh.X)
+            w_scale = w[None].astype(X.real.dtype)
+            X = lax.with_sharding_constraint(w_scale * X, sh.X)
             if Yc is not None:
                 Yc = lax.with_sharding_constraint(wb[None].astype(Yc.real.dtype) * Yc, sh.X)
         if coupling:
@@ -992,7 +993,7 @@ def _build_applier(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, kernel: str,
 
         if not include_W:
             if occupations:
-                return D_term + w[None].astype(VX.real.dtype) * VX
+                return D_term + w_scale * VX
             return D_term + VX
 
         if not coupling:
@@ -1003,7 +1004,7 @@ def _build_applier(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, kernel: str,
             WX = w_term(X, Yc, sc, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, W_R)
         if occupations:
             # sqrt(df) on the kernel's output side.
-            return D_term + w[None].astype(VX.real.dtype) * (VX - WX)
+            return D_term + w_scale * (VX - WX)
         return D_term + VX - WX
 
     # D_head / M_head are small and replicated: three Cartesian channels over

@@ -37,7 +37,7 @@ from __future__ import annotations
 
 import math
 import os
-from functools import partial
+from functools import lru_cache, partial
 from typing import Optional
 
 import jax
@@ -53,6 +53,60 @@ from .bse_window import PAD_EPS_GUARD_RY
 from common.log import get_logger, message
 
 log = get_logger(__name__)
+
+_LR_CONVERT_CACHE: dict = {}
+
+
+def _stack1_op(rows): return jnp.stack(rows, axis=1)
+def _reorder_lr_op(rows, order): return jnp.take_along_axis(rows, order[:, :, None], axis=1)
+def _pad_q_op(c, carrier): return jnp.pad(c, ((0, carrier - c.shape[0]), (0, 0), (0, 0)))
+def _id_op(c): return c
+def _hermitize_xy_op(a, mesh_xy):
+    from common.collectives import transpose_xy
+    return 0.5 * (a + jnp.conj(transpose_xy(a, mesh_xy)))
+
+
+@lru_cache(maxsize=None)
+def _sjit(fn, out_shardings, static_argnames=()):
+    return jax.jit(fn, static_argnames=static_argnames, out_shardings=out_shardings)
+
+
+@partial(jax.jit, static_argnames=("nq",))
+def _slice_lead(o, nq):
+    return o[:nq]
+
+
+@lru_cache(maxsize=None)
+def _add_rank_lr_fn(mesh_xy, tile_bytes: int):
+    from jax import lax, shard_map
+    from runtime.tiles import tile_units
+    w_spec = P("x", "y", None, None, None)
+
+    def _local(W, ax, ay, dd, sign):  # W (μ_loc, ν_loc, nx, ny, nz); ax/ay (n_q, n_L, μ_loc/ν_loc)
+        shape = W.shape
+        W = W.reshape(shape[0], shape[1], -1)
+        n_q = W.shape[2]
+        bq = tile_units(2 * 16 * shape[0] * shape[1], n_q)
+
+        def term(q0):                 # (μ_loc, ν_loc, bq)
+            take = lambda a: lax.dynamic_slice_in_dim(a, q0, bq, axis=0)
+            return jnp.einsum("qam,qab,qbn->mnq", jnp.conj(take(ax)), take(dd), take(ay))
+        if bq == n_q:
+            return (W + sign * term(0)).reshape(shape)
+
+        def step(W, i):
+            q0 = jnp.minimum(i * bq, n_q - bq)
+            t = jnp.where(jnp.arange(bq) >= i * bq - q0, term(q0), 0)
+            blk = lax.dynamic_slice_in_dim(W, q0, bq, axis=2)
+            return lax.dynamic_update_slice_in_dim(W, blk + sign * t, q0, axis=2), None
+        W, _ = lax.scan(step, W, jnp.arange(-(-n_q // bq)), unroll=1)
+        return W.reshape(shape)
+
+    return jax.jit(
+        shard_map(_local, mesh=mesh_xy, out_specs=w_spec,
+                  in_specs=(w_spec, P(None, None, "x"), P(None, None, "y"), P(), P())),
+        donate_argnums=(0,),
+    )
 
 
 def pad_W_R_to_grid(W_R_coarse: jax.Array, fine_grid: tuple[int, int, int],
@@ -894,7 +948,7 @@ def _unfold_lr_channels(lr, sym, *, coarse_grid, n_rmu, n_rmu_pad, mesh_xy):
                 L_table=tp.L_table, q_irr_frac=tp.q_irr_frac, kgrid=tuple(coarse_grid),
                 mesh_xy=mesh_xy, component_action="scalar")
             rows_full.append(out)
-        Ft = jax.jit(lambda rows: jnp.stack(rows, axis=1), out_shardings=mu3)(tuple(rows_full))                       # (nq, n_L, μ_pad)
+        Ft = _sjit(_stack1_op, mu3)(tuple(rows_full))                       # (nq, n_L, μ_pad)
         nq = Ft.shape[0]
         q_src = tp.q_irr_frac
 
@@ -949,10 +1003,7 @@ def _unfold_lr_channels(lr, sym, *, coarse_grid, n_rmu, n_rmu_pad, mesh_xy):
                 f"{Kt[order, 2].tolist()}; want the set -n_z..n_z.")
         orders[iq], Pf[iq], K_full[iq] = order, Pq[np.ix_(order, order)], Kt[order]
         vf[iq] = np.asarray(lr["v"][p])[order]
-    @partial(jax.jit, out_shardings=mu3)
-    def reorder(rows, order):
-        return jnp.take_along_axis(rows, order[:, :, None], axis=1)
-    Ft = reorder(Ft, device_put_process_local(orders, NamedSharding(mesh_xy, P())))
+    Ft = _sjit(_reorder_lr_op, mu3)(Ft, device_put_process_local(orders, NamedSharding(mesh_xy, P())))
     return Ft, Pf, vf, K_full, q_full
 
 
@@ -973,9 +1024,8 @@ def _add_rank_lr(W_q, A, D, mesh_xy, sign):
     A arrives from owned centroid fits on the all-rank carrier and is
     converted directly to the two W faces, without a host row replica.
     """
-    from jax import lax, shard_map
     from common.collectives import device_put_process_local
-    from runtime.tiles import tile_units
+    from runtime import tiles
     from common.gpu_utils import device_budget_bytes
     device_budget_bytes()
     if not isinstance(A, jax.Array):
@@ -984,46 +1034,29 @@ def _add_rank_lr(W_q, A, D, mesh_xy, sign):
     if int(A.shape[-1]) < n_mu:
         raise ValueError('long-range row carrier is shorter than the W face')
     def face(axis):
-        @partial(jax.jit, out_shardings=NamedSharding(mesh_xy, P(None, None, axis)))
-        def convert(a):
-            return a[..., :n_mu]
         from runtime.aot_memory import agreed_chunk, compiled_new_bytes
         from lxkit import memory
-        executable = convert.lower(A).compile()
-        needed = -agreed_chunk(-compiled_new_bytes(executable))
+        key = (mesh_xy, axis, n_mu, A.shape, A.dtype, A.sharding)
+        hit = _LR_CONVERT_CACHE.get(key)
+        if hit is None:
+            @partial(jax.jit, out_shardings=NamedSharding(mesh_xy, P(None, None, axis)))
+            def convert(a):
+                return a[..., :n_mu]
+            executable = convert.lower(A).compile()
+            needed = -agreed_chunk(-compiled_new_bytes(executable))
+            _LR_CONVERT_CACHE[key] = (executable, needed)
+        else:
+            executable, needed = hit
         memory.admit(f'srlr rows on {axis} face', (('centroid face', memory.priced(
             0, 'compiled long-range row conversion', spread=needed*int(mesh_xy.size),
             ranks=int(mesh_xy.size))),), memory.room(bucketed=False))
         return executable(A)
     a_x, a_y = face('x'), face('y')
 
-    d = device_put_process_local(D, NamedSharding(mesh_xy, P()))
-    w_spec = P("x", "y", None, None, None)
-
-    def _local(W, ax, ay, dd):                     # W (μ_loc, ν_loc, nx, ny, nz); ax/ay (n_q, n_L, μ_loc/ν_loc)
-        shape = W.shape
-        W = W.reshape(shape[0], shape[1], -1)
-        n_q = W.shape[2]
-        bq = tile_units(2 * 16 * shape[0] * shape[1], n_q)
-
-        def term(q0):                              # (μ_loc, ν_loc, bq)
-            take = lambda a: lax.dynamic_slice_in_dim(a, q0, bq, axis=0)
-            return jnp.einsum("qam,qab,qbn->mnq", jnp.conj(take(ax)), take(dd), take(ay))
-        if bq == n_q:
-            return (W + sign * term(0)).reshape(shape)
-
-        def step(W, i):
-            q0 = jnp.minimum(i * bq, n_q - bq)
-            t = jnp.where(jnp.arange(bq) >= i * bq - q0, term(q0), 0)
-            blk = lax.dynamic_slice_in_dim(W, q0, bq, axis=2)
-            return lax.dynamic_update_slice_in_dim(W, blk + sign * t, q0, axis=2), None
-        W, _ = lax.scan(step, W, jnp.arange(-(-n_q // bq)), unroll=1)
-        return W.reshape(shape)
-
-    add = jax.jit(shard_map(_local, mesh=mesh_xy, out_specs=w_spec,
-                            in_specs=(w_spec, P(None, None, "x"), P(None, None, "y"), P())),
-                  donate_argnums=(0,))
-    return add(W_q, a_x, a_y, d)
+    rep = NamedSharding(mesh_xy, P())
+    d = device_put_process_local(D, rep)
+    sign_dev = device_put_process_local(np.asarray(sign, dtype=np.float64), rep)
+    return _add_rank_lr_fn(mesh_xy, int(tiles.TILE_BYTES))(W_q, a_x, a_y, d, sign_dev)
 
 
 #: Bound of the operator identity in :func:`densified_dipoles`.  At a fine q
@@ -1440,7 +1473,7 @@ def densified_dipoles(velocity, *, sym, basis, fine, fh_energies,
                 mesh_xy),
             q_probe, tuple(coarse_grid), mesh_xy, B_at_mu=basis.basis_at_nodes)
     del ops
-    win = np.asarray(gather_to_host(jax.jit(lambda o: o[:nq])(out)))  # (nq, 4, nb, nb)
+    win = np.asarray(gather_to_host(_slice_lead(out, int(nq))))  # (nq, 4, nb, nb)
     f_win = win[:, 3]
     v_win, weight_floor = np.moveaxis(win[:, :3], 1, 0), 1.0
     if weight is not None:
@@ -1617,13 +1650,11 @@ def _coefficients_by_q(coeffs, carrier, mesh_xy):
     """
     from common.staged_reshard import (face_to_batch_reshard,
                                        face_to_batch_reshard_supported)
-    padded = jax.jit(
-        lambda c: jnp.pad(c, ((0, carrier - c.shape[0]), (0, 0), (0, 0))),
-        out_shardings=NamedSharding(mesh_xy, P(None, "x", "y")))(coeffs)
+    padded = _sjit(_pad_q_op, NamedSharding(mesh_xy, P(None, "x", "y")), ("carrier",))(
+        coeffs, int(carrier))
     if face_to_batch_reshard_supported(mesh_xy, padded.shape):
         return face_to_batch_reshard(mesh_xy)(padded)
-    return jax.jit(lambda c: c, out_shardings=NamedSharding(
-        mesh_xy, P(("x", "y"), None, None)))(padded)
+    return _sjit(_id_op, NamedSharding(mesh_xy, P(("x", "y"), None, None)))(padded)
 
 
 def _dipole_on_grid_identity(out, ctilde, coeffs, *, ops_host, k_coarse,
@@ -2059,8 +2090,8 @@ def _interpolate_bse_data_to_grid(
                            vqm.coeffs_packed,
                            jnp.asarray(head_val, dtype=jnp.float64),
                            jnp.asarray(gstar, dtype=jnp.int32))
-        V_q0 = 0.5 * (V_q0 + jnp.conj(V_q0).T)   # Hermitize (stencil residue)
-        V_q0 = jax.device_put(V_q0, NamedSharding(mesh_xy, P("x", "y")))
+        V_q0 = _sjit(_hermitize_xy_op, NamedSharding(mesh_xy, P("x", "y")), ("mesh_xy",))(
+            V_q0, mesh_xy=mesh_xy)   # Hermitize (stencil residue) via ppermute
         log_fn(f"[kgrid_fine] V_q0 exchange tile REBUILT via vq_interp "
                f"eval_vq(Q=0), fine mini-BZ head <v_LR>={head_val:.4f} "
                f"(gstar={gstar}) — head_minibz_average=true (deck opt-in).  "

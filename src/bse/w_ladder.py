@@ -611,10 +611,8 @@ def sweep_q_wedge(
     lift = (route == "lift")
     if lift:
         n_pad = int(data["V_q0"].shape[0])
-        zero_v = jax.lax.with_sharding_constraint(
-            jnp.zeros((n_pad, n_pad), dtype=data["V_q0"].dtype), sh.V)
-        eye_v = jax.lax.with_sharding_constraint(
-            jnp.eye(n_pad, dtype=data["V_q0"].dtype), sh.V)
+        zero_v = jnp.zeros((n_pad, n_pad), dtype=data["V_q0"].dtype, device=sh.V)
+        eye_v = _eye_sharded(n_pad, data["V_q0"].dtype, sh.V)
     if "W_R" not in data:                              # pragma: no cover
         raise RuntimeError(
             "sweep_q_wedge: build_ladder_resolvent did not populate "
@@ -778,6 +776,11 @@ def _psi_ring_view(d: dict) -> dict:
 
 
 _RESHARD_CACHE: dict = {}
+_EYE_CACHE: dict = {}
+
+
+def _identity(t):
+    return t
 
 
 def _reshard(a: jax.Array, sharding: NamedSharding) -> jax.Array:
@@ -786,9 +789,24 @@ def _reshard(a: jax.Array, sharding: NamedSharding) -> jax.Array:
         return a
     fn = _RESHARD_CACHE.get(sharding)
     if fn is None:
-        fn = jax.jit(lambda t: t, out_shardings=sharding)
+        fn = jax.jit(_identity, out_shardings=sharding)
         _RESHARD_CACHE[sharding] = fn
     return fn(a)
+
+
+def _eye_sharded(n: int, dtype, sharding: NamedSharding) -> jax.Array:
+    """Sharded identity matrix allocated directly in ``sharding``."""
+    key = (int(n), jnp.dtype(dtype), sharding)
+    fn = _EYE_CACHE.get(key)
+    if fn is None:
+        n_i, dt = int(n), jnp.dtype(dtype)
+
+        def _make_eye():
+            return jnp.eye(n_i, dtype=dt)
+
+        fn = jax.jit(_make_eye, out_shardings=sharding)
+        _EYE_CACHE[key] = fn
+    return fn()
 
 
 #: Recycled eigenvectors per (q, z) on the LADDER operator, and the Arnoldi
@@ -1209,8 +1227,8 @@ def _dyson_close_program(mesh, linear, n):
     from distrib_la import checked_program, matmul
     face = NamedSharding(mesh, P("x", "y"))
     def close(t, v):
-        a = transpose_xy(jnp.eye(n, dtype=t.dtype) - t, mesh)
         b = transpose_xy(t, mesh)
+        a = jnp.eye(n, dtype=t.dtype) - b
         yt = linear.batched(a[None], b[None])[0]
         y = transpose_xy(yt, mesh)
         return matmul(v.astype(t.dtype), y, mesh=mesh, batched_route="auto")
@@ -1384,8 +1402,7 @@ def _accumulate_columns(acc, W_tile, c0: int, n_real: int, n_pad: int,
     """
     tile_sh = NamedSharding(mesh_xy, P("x", "y"))
     if acc is None:
-        acc = jax.lax.with_sharding_constraint(
-            jnp.zeros((n_pad, n_pad), dtype=jnp.complex128), tile_sh)
+        acc = jnp.zeros((n_pad, n_pad), dtype=jnp.complex128, device=tile_sh)
     key = (tile_sh, int(n_pad), int(n_real), int(c0),
            tuple(W_tile.shape), str(W_tile.dtype))
     fn = _ACCUMULATE_CACHE.get(key)

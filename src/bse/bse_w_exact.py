@@ -40,6 +40,7 @@ compares body-to-body.
 from __future__ import annotations
 
 import time
+from functools import lru_cache, partial
 import numpy as np
 import h5py
 
@@ -155,6 +156,64 @@ def _roll_k_index(q, nkx, nky, nkz):
     return idx
 
 
+@lru_cache(maxsize=None)
+def _finite_q_physical_fn(mesh_xy: Mesh, has_v_full: bool):
+    """Fused finite-q physical R/A roll + pair-amplitude program (1 compile per q wedge)."""
+    sh = make_bse_shardings(mesh_xy)
+    out_sh = (sh.psi_x, sh.psi_y, sh.psi_x, sh.psi_y, sh.eps, sh.eps, sh.M, sh.M)
+    if has_v_full:
+        out_sh = (sh.V,) + out_sh
+
+    @partial(jax.jit, out_shardings=out_sh)
+    def _build(psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c, eps_v, idx, V_full=None, q_idx=None):
+        psi_c_X_r = jnp.take(psi_c_X, idx, axis=0)
+        psi_c_Y_r = jnp.take(psi_c_Y, idx, axis=0)
+        psi_v_X_r = jnp.take(psi_v_X, idx, axis=0)
+        psi_v_Y_r = jnp.take(psi_v_Y, idx, axis=0)
+        eps_c_r = jnp.take(eps_c, idx, axis=0)
+        eps_v_r = jnp.take(eps_v, idx, axis=0)
+        M = compute_pair_amplitude(psi_c_X_r, psi_v_X)
+        M_A = compute_pair_amplitude(jnp.conj(psi_c_X), jnp.conj(psi_v_X_r))
+        res = (psi_c_X_r, psi_c_Y_r, psi_v_X_r, psi_v_Y_r, eps_c_r, eps_v_r, M, M_A)
+        if has_v_full:
+            z = jnp.int32(0)
+            V_q0 = jax.lax.dynamic_slice(
+                V_full, (z, z, q_idx[0], q_idx[1], q_idx[2]),
+                (V_full.shape[0], V_full.shape[1], 1, 1, 1),
+            )[:, :, 0, 0, 0]
+            return (V_q0,) + res
+        return res
+
+    return _build
+
+
+@lru_cache(maxsize=None)
+def _finite_q_folded_fn(mesh_xy: Mesh):
+    """Fused finite-q folded-RPA roll + vertex-flip program (1 compile per q wedge)."""
+    sh = make_bse_shardings(mesh_xy)
+    out_sh = (sh.V, sh.psi_x, sh.psi_y, sh.psi_x, sh.psi_y, sh.psi_x, sh.psi_y, sh.eps, sh.M)
+
+    @partial(jax.jit, out_shardings=out_sh)
+    def _build(psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c, V_full, idx, q_idx):
+        z = jnp.int32(0)
+        V_q0 = jax.lax.dynamic_slice(
+            V_full, (z, z, q_idx[0], q_idx[1], q_idx[2]),
+            (V_full.shape[0], V_full.shape[1], 1, 1, 1),
+        )[:, :, 0, 0, 0]
+        psi_c_X_q = jnp.take(psi_c_X, idx, axis=0)
+        psi_c_Y_q = jnp.take(psi_c_Y, idx, axis=0)
+        psi_c_X_c = jnp.conj(psi_c_X_q)
+        psi_c_Y_c = jnp.conj(psi_c_Y_q)
+        psi_v_X_c = jnp.conj(psi_v_X)
+        psi_v_Y_c = jnp.conj(psi_v_Y)
+        eps_c_r = jnp.take(eps_c, idx, axis=0)
+        M = compute_pair_amplitude(psi_c_X_c, psi_v_X_c)
+        return (V_q0, psi_c_X_c, psi_c_Y_c, psi_v_X_c, psi_v_Y_c,
+                psi_c_X_q, psi_c_Y_q, eps_c_r, M)
+
+    return _build
+
+
 def build_finite_q_data(data, q, mesh_xy, *, physical_branches=False):
     """Finite-momentum screening data for the W_q resolvent — the q generalization.
 
@@ -207,133 +266,45 @@ def build_finite_q_data(data, q, mesh_xy, *, physical_branches=False):
             "load_bse_data_from_restart_sharded(..., load_v_full=True).")
     nkx, nky, nkz = int(data["nkx"]), int(data["nky"]), int(data["nkz"])
     qx, qy, qz = int(q[0]), int(q[1]), int(q[2])
-    sh = make_bse_shardings(mesh_xy)
+    rep = NamedSharding(mesh_xy, P())
     dq = dict(data)
-    dq["V_q0"] = (data["V_q0"] if data.get("V_q_full") is None
-                    else data["V_q_full"][:, :, qx, qy, qz])
+    has_v_full = data.get("V_q_full") is not None
+    q_idx = (device_put_process_local(
+        np.asarray([qx % nkx, qy % nky, qz % nkz], dtype=np.int32), rep)
+        if has_v_full else None)
     if physical_branches:
         # Physical transition vertices at the producer's +q: unlike the
         # historical folded RPA representation, neither leg is conjugated.
         # _roll_k_index(q) addresses k-q, hence the minus here.
         idx = device_put_process_local(
-            _roll_k_index((-qx, -qy, -qz), nkx, nky, nkz),
-            NamedSharding(mesh_xy, P()))
-        for band in ("c", "v"):
-            for axis, layout in (("X", sh.psi_x), ("Y", sh.psi_y)):
-                key = f"psi_{band}_{axis}"
-                rolled = jax.lax.with_sharding_constraint(
-                    jnp.take(data[key], idx, axis=0), layout)
-                dq[key] = rolled if band == "c" else data[key]
-                dq[f"psi_{band}_A_{axis}"] = data[key] if band == "c" else rolled
-        dq["eps_c"] = jnp.take(data["eps_c"], idx, axis=0)
+            _roll_k_index((-qx, -qy, -qz), nkx, nky, nkz), rep)
+        fn = _finite_q_physical_fn(mesh_xy, has_v_full)
+        if has_v_full:
+            (dq["V_q0"], dq["psi_c_X"], dq["psi_c_Y"], dq["psi_v_A_X"], dq["psi_v_A_Y"],
+             dq["eps_c"], dq["eps_v_A"], dq["M"], dq["M_A"]) = fn(
+                data["psi_c_X"], data["psi_c_Y"], data["psi_v_X"], data["psi_v_Y"],
+                data["eps_c"], data["eps_v"], idx, data["V_q_full"], q_idx)
+        else:
+            dq["V_q0"] = data["V_q0"]
+            (dq["psi_c_X"], dq["psi_c_Y"], dq["psi_v_A_X"], dq["psi_v_A_Y"],
+             dq["eps_c"], dq["eps_v_A"], dq["M"], dq["M_A"]) = fn(
+                data["psi_c_X"], data["psi_c_Y"], data["psi_v_X"], data["psi_v_Y"],
+                data["eps_c"], data["eps_v"], idx)
+        dq["psi_c_A_X"] = data["psi_c_X"]
+        dq["psi_c_A_Y"] = data["psi_c_Y"]
         dq["eps_c_A"] = data["eps_c"]
-        dq["eps_v_A"] = jnp.take(data["eps_v"], idx, axis=0)
-        dq["M"] = jax.lax.with_sharding_constraint(
-            compute_pair_amplitude(dq["psi_c_X"], dq["psi_v_X"]), sh.M)
-        dq["M_A"] = jax.lax.with_sharding_constraint(compute_pair_amplitude(
-            jnp.conj(dq["psi_c_A_X"]), jnp.conj(dq["psi_v_A_X"])), sh.M)
         dq["physical_branches"] = True
         return dq
     # THE ROLL IS A DEVICE GATHER THROUGH A RUNTIME INDEX (see _roll_k_index),
-    # so a different q needs no new compile AND no host round trip.  The index
-    # is nk int32s, staged process-locally: plain ``device_put`` of host data
-    # onto a multi-process sharding fires JAX's hidden ``assert_equal``
-    # all-gather (scorecard AA.1), and LORRAX_CHECK_REPLICA=1 re-arms it.
-    #
-    # This replaced a gather_to_host(psi_c) -> numpy roll -> three
-    # device_put_process_local round trips.  Measured 2026-08-16
-    # (evidence/sync_audit): 24.6 -> 5.9 ms per q at 1 process, 20.0 -> 9.1 ms
-    # at 4, and 11.0 MiB per q of host traffic -> 0.  Do not put the host roll
-    # back: at P>1 the ψ_c gather is a ``process_allgather``, i.e. the whole
-    # conduction stack crossed the NETWORK once per irreducible q.
-    idx = device_put_process_local(
-        _roll_k_index((qx, qy, qz), nkx, nky, nkz),
-        NamedSharding(mesh_xy, P()))
-
-    def _roll(arr, target):
-        # axis 0 is k; every array rolled here is sharded on some OTHER axis
-        # (ψ on μ, ε replicated), so this gather never leaves a shard.
-        return jax.lax.with_sharding_constraint(
-            jnp.take(arr, idx, axis=0), target)
-
-    #
-    # ── THE CONJUGATE VERTEX ─────────────────────────────────────────────────
-    # ψ comes back CONJUGATED, on BOTH legs, and this is the finite-q fix.
-    #
-    # The resolvent's four pair-density vertices — the seed's decode
-    # (``build_realspace_random_transition_generator``), the ring kernel's encode
-    # and decode (``apply_V_ring`` / the hoisted ``M``), and the snapshot's
-    # encode (``build_density_snapshot_operator``) — all carry ONE fixed
-    # conjugation convention, ``K^x = M V M†`` with the conjugate on the ENCODE
-    # leg.  That convention is NOT ours to move: it is pinned by the optical BSE
-    # exchange term (the since-deleted ``bse_serial`` single-device matvec, the
-    # "Conjugation:" block) and gated there.  Composed through the resolvent it
-    # assembles
-    #
-    #     X(μ,ν) = -(2/N_k) Σ_i conj(M_i(μ)) M_i(ν) / ΔE_i  =  conj(χ₀) = χ₀ᵀ ,
-    #
-    # whereas the GW producer's χ₀(q) — the object whose Dyson solve WROTE the
-    # ``W0_qmunu[q]`` tile this path is scored against — is the other one,
-    # ``χ₀(μ,ν) = -(2/N_k) Σ_i M_i(μ) conj(M_i(ν)) / ΔE_i``
-    # (``w_isdf._get_chi_minimax_kernel``: ``chi_R = Gc_R · conj(Gv_R)``).
-    #
-    # At q=0 the two are the SAME MATRIX and nothing is visible: the k-sum runs
-    # over ±k pairs whose pair densities are complex conjugates under TRS, so
-    # χ₀(0) is REAL (measured ‖χ₀−χ₀ᵀ‖/‖χ₀‖ = 4.7e-11 on the MoS2 gnppm fixture).
-    # At q≠0 the ±k pairing sends k→−k into the −q tile instead, χ₀(q) stays
-    # Hermitian but stops being symmetric (2.9e-01 on the same fixture at
-    # q=(0,1,0)), and the un-flipped chain resums χ₀(−q) against the +q Coulomb
-    # tile V(q) — a hybrid that is not any stored tile in any conjugation, which
-    # is exactly what the finite-q closure measured (rel_err 6.87e-01, and the
-    # dense two-line model reproduces that number to five digits).
-    #
-    # Conjugating ψ on both legs flips all four vertices at once (each is
-    # bilinear in (ψ_c, ψ_v) with exactly one conj), turning X into χ₀ itself.
-    # It is EXACT — no TRS assumption, unlike "roll by −q", which reaches the
-    # same place only through χ₀(−q) = conj(χ₀(q)) and would silently be wrong on
-    # a TRS-broken system.  It leaves the optical BSE convention untouched, and
-    # it is inert on the preconditioner diagonal (``diag(K)`` is real and
-    # conjugation-invariant because V_q is Hermitian).
-    # ─────────────────────────────────────────────────────────────────────────
-    #
-    # ψ_c_Y carries the SAME values as ψ_c_X on a different sharding (the
-    # loader's ``with_sharding_constraint`` copy, bse_loading; likewise
-    # enforce_trs_pair_gauge), so each is rolled on its own layout — two local
-    # gathers rather than one gather plus a reshard.  The ``.get`` fallback
-    # keeps a payload that never built the Y copy working; it costs one
-    # reshard and never fires in tree.
-    psi_c_X_q = _roll(data["psi_c_X"], sh.psi_x)
-    psi_c_Y_q = _roll(data.get("psi_c_Y", data["psi_c_X"]), sh.psi_y)
-    dq["psi_c_X"] = jax.lax.with_sharding_constraint(
-        jnp.conj(psi_c_X_q), sh.psi_x)
-    dq["psi_c_Y"] = jax.lax.with_sharding_constraint(
-        jnp.conj(psi_c_Y_q), sh.psi_y)
-    dq["eps_c"] = _roll(data["eps_c"], sh.eps)
-    # ψ_v does not roll (the valence leg stays at k) but it DOES conjugate: a
-    # vertex flip applied to one leg only is not a flip, it is a different (and
-    # wrong) operator.  On device — no roll means no host round trip to reuse.
-    dq["psi_v_X"] = jax.lax.with_sharding_constraint(
-        jnp.conj(data["psi_v_X"]), sh.psi_x)
-    dq["psi_v_Y"] = jax.lax.with_sharding_constraint(
-        jnp.conj(data["psi_v_Y"]), sh.psi_y)
-    # M is the hoisted V-term pair amplitude (audit P3) and is a pure function
-    # of ψ — the finite-q roll shifted psi_c and the vertex flip conjugated both,
-    # so recompute them from the ROLLED, CONJUGATED states.  The q=0 M's
-    # shallow-copied from `data` would be stale twice over.
-    dq["M"] = jax.lax.with_sharding_constraint(
-        compute_pair_amplitude(dq["psi_c_X"], dq["psi_v_X"]), sh.M)
-    # The flip is EXACT for the four density vertices (above) and WRONG for
-    # the direct rung: the rung is bilinear in (c,c')/(v,v') band pairs and
-    # must consume the PHYSICAL (rolled, UN-flipped) arrays — running it on
-    # the conjugated ones was value-invisible at q=0 and a 3.6e-4 break of
-    # W(-q) = conj(W(q)) at finite q (claim 0215).  The rung therefore gets
-    # its own four operand slots (bse_ring_comm ladder_rung_slots /
-    # bse_gmres.ladder_matvec_operands): psi_c rolled un-conjugated, psi_v
-    # the original arrays VERBATIM (aliases — zero copies).  A conj-wrap
-    # compensation inside the rung appliers was tried first and refuted by
-    # block-level measurement (probe_block_compare, 2026-08-16).
-    dq["psi_c_W_X"] = psi_c_X_q       # rolled, NOT conjugated
-    dq["psi_c_W_Y"] = psi_c_Y_q
+    # fused with the vertex conjugation, dynamic V_q_full slice, and M rebuild
+    # into ONE jitted program compiled once per q wedge (no per-q slice
+    # recompile and no host round trip).
+    idx = device_put_process_local(_roll_k_index((qx, qy, qz), nkx, nky, nkz), rep)
+    psi_c_Y_src = data.get("psi_c_Y", data["psi_c_X"])
+    (dq["V_q0"], dq["psi_c_X"], dq["psi_c_Y"], dq["psi_v_X"], dq["psi_v_Y"],
+     dq["psi_c_W_X"], dq["psi_c_W_Y"], dq["eps_c"], dq["M"]) = _finite_q_folded_fn(mesh_xy)(
+        data["psi_c_X"], psi_c_Y_src, data["psi_v_X"], data["psi_v_Y"],
+        data["eps_c"], data["V_q_full"], idx, q_idx)
     dq["psi_v_W_X"] = data["psi_v_X"]
     dq["psi_v_W_Y"] = data["psi_v_Y"]
     dq["vertex_flipped"] = True
@@ -1339,7 +1310,6 @@ def run_w_omega_chain_compare(
 
     def _chain_eval(z, m_use=None):
         (W_tile,) = woc.eval_w_omega_chain(chain, data, snapshot, sh, z, m_use=m_use)
-        jax.block_until_ready(W_tile)
         return W_tile
 
     # ---- build the chain ONCE (timed, warm) ----
@@ -1372,8 +1342,8 @@ def run_w_omega_chain_compare(
 
     # timing probes (warm) at a representative interior z
     z_probe = (1.0 + 0.2j) / ry_to_ev
-    _chain_eval(z_probe)                                    # warm
-    t_c0 = time.perf_counter(); _chain_eval(z_probe); t_chain_eval = time.perf_counter() - t_c0
+    jax.block_until_ready(_chain_eval(z_probe))             # warm
+    t_c0 = time.perf_counter(); jax.block_until_ready(_chain_eval(z_probe)); t_chain_eval = time.perf_counter() - t_c0
     _oracle(z_probe)                                        # warm
     t_o0 = time.perf_counter(); _oracle(z_probe); t_oracle = time.perf_counter() - t_o0
     results["t_chain_eval"] = t_chain_eval
