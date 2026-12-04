@@ -432,7 +432,7 @@ def assert_capture_matches(capture, resolution, *, context: str) -> None:
 
 
 def resolve_restart_q_storage_for_run(config, *, sym, centroid_indices,
-                                      fft_grid, print_fn=print,
+                                      lattice, print_fn=print,
                                       context="V_q / W0 restart tensors"):
     """The driver's one call: resolve the deck key against THIS run, announce.
 
@@ -457,7 +457,7 @@ def resolve_restart_q_storage_for_run(config, *, sym, centroid_indices,
     if sym is not None and centroid_indices is not None:
         from .qgrid_symmetry import resolve_qgrid_symmetry_tables
         res = resolve_qgrid_symmetry_tables(
-            sym=sym, centroid_indices=centroid_indices, fft_grid=fft_grid,
+            sym=sym, centroid_indices=centroid_indices, lattice=lattice,
             context=context)
     q_counts = None
     if sym is not None and getattr(sym, "q_irr_full_idx", None) is not None \

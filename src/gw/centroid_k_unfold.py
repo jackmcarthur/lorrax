@@ -153,13 +153,13 @@ class CentroidKUnfoldPlan:
     spin_action_full: np.ndarray
     n_sym_spatial: int
     nspinor: int
-    #: The spatial Seitz rows and FFT grid the centroid tables were built
-    #: from, kept so route G's typed ψ(G) children (``isdf.zeta_mubatch``)
-    #: transport under the SAME action.  ``None`` only on hand-assembled test
-    #: plans.
+    #: The spatial Seitz rows and the centroid lattice the centroid tables
+    #: were built from (the FFT grid for box cells), kept so route G's typed
+    #: ψ(G) children (``isdf.zeta_mubatch``) transport under the SAME action.
+    #: ``None`` only on hand-assembled test plans.
     spatial_ops: np.ndarray | None = None
     translations: np.ndarray | None = None
-    fft_grid: np.ndarray | None = None
+    lattice: np.ndarray | None = None
     #: The full-k row that IS raw parent ``i`` (``SymMaps.kirr_fullids``): a
     #: full-k operator selected on these rows is the raw-gauge operator a
     #: band projection with the raw parent wavefunctions expects.  ``sym``
@@ -428,7 +428,7 @@ class CentroidKUnfoldPlan:
 def build_centroid_k_unfold_plan(
     sym,
     centroid_fft_idx,
-    fft_grid,
+    lattice,
     mesh_xy: Mesh,
     *,
     nspinor: int,
@@ -436,6 +436,9 @@ def build_centroid_k_unfold_plan(
     layout=None,
 ) -> CentroidKUnfoldPlan:
     """Bind canonical symmetry tables to one orbit-packed centroid basis.
+
+    ``centroid_fft_idx`` ``(n, 3)`` are integer rows on ``lattice``
+    ``(M1, M2, M3)`` (``meta.mu_basis.lattice``; the FFT grid for box cells).
 
     ``layout`` is the run's :class:`SquareGroupedShardLayout`
     (``meta.mu_basis.layout``): the plan's tables are conjugated into THAT
@@ -462,7 +465,7 @@ def build_centroid_k_unfold_plan(
         np.asarray(centroid_fft_idx, dtype=np.int32),
         np.asarray(sym.sym_matrices)[:n_spatial],
         np.asarray(sym.translations)[:n_spatial],
-        np.asarray(fft_grid, dtype=np.int32),
+        np.asarray(lattice, dtype=np.int32),
         extend_trs=True, required_rows=np.asarray(sym.sym_idx_k),
     )
     available = np.all(sym_perm >= 0, axis=1)
@@ -512,7 +515,7 @@ def build_centroid_k_unfold_plan(
             np.asarray(sym.sym_matrices)[:n_spatial], np.int64),
         translations=_readonly(
             np.asarray(sym.translations)[:n_spatial], np.float64),
-        fft_grid=_readonly(np.asarray(fft_grid).reshape(3), np.int64),
+        lattice=_readonly(np.asarray(lattice).reshape(3), np.int64),
         parent_full_rows=(
             _readonly(np.asarray(sym.kirr_fullids), np.int32)
             if getattr(sym, 'kirr_fullids', None) is not None

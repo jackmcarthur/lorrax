@@ -155,6 +155,7 @@ def compute_all_V_q(
     verbose: bool = True,
     sym=None,
     centroid_indices: np.ndarray | None = None,
+    centroid_lattice=None,
     g_chunk_size: int = 0,              # 0 = auto v_q_g_flat._plan_vq_tiles
     consume_fit_factor: bool = False,
     retain_wedge: bool = False,
@@ -192,6 +193,7 @@ def compute_all_V_q(
             g_chunk=(int(g_chunk_size) if g_chunk_size > 0 else None),
             verbose=verbose, sym=sym,
             centroid_indices=centroid_indices,
+            centroid_lattice=centroid_lattice,
             consume_fit_factor=consume_fit_factor,
             retain_wedge=retain_wedge,
         )

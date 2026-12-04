@@ -289,7 +289,7 @@ class SphereTransport:
         """
         from isdf.zeta_mubatch import typed_child_G_tables
         pslot, phase, anti = typed_child_G_tables(
-            plan, fft_grid=fft_grid, sphere_par=parent_sphere_index,
+            plan, fft_grid=fft_grid, lattice=fft_grid, sphere_par=parent_sphere_index,
             gvec_child=children.gvecs, ngk_child=children.ngk, k_child=children.frac)
         spin = np.asarray(plan.spin_action_full)
         if ns is not None and int(ns) != spin.shape[-1]:
@@ -1001,7 +1001,7 @@ class MixedBasisPairConvolution:
                                n_sym_spatial=wedge.n_sym, k_parent_frac=mid.frac)
         sidx = build_sphere_box_index(mid.gvecs, self.fft_grid, mid.width, ngk_valid=mid.ngk)
         pslot, gph, _ = typed_child_G_tables(
-            plan, fft_grid=self.fft_grid, sphere_par=sidx,
+            plan, fft_grid=self.fft_grid, lattice=self.fft_grid, sphere_par=sidx,
             gvec_child=np.repeat(out.gvecs, nrow, axis=0), ngk_child=np.repeat(out.ngk, nrow),
             k_child=np.repeat(out.frac, nrow, axis=0))
         mo, mm = self.mo_axis.carrier, self.mm_axis.carrier

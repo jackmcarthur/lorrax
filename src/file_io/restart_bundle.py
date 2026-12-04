@@ -671,9 +671,9 @@ def unfold_parent_faces(faces, restart_file, input_file, mesh_xy, *, family="cha
         idx, cfg, mesh_xy, centroids.n_rmu, lambda *args: None, sym, wfn)
     assert_restart_window_matches(
         restart_file, band_slices=bands, n_rmu_logical=centroids.n_rmu)
-    basis = PackedCentroidBasis.build(idx, sym, wfn.fft_grid, mesh_xy)
+    basis = PackedCentroidBasis.build(idx, sym, centroids.lattice, mesh_xy)
     plan = build_centroid_k_unfold_plan(
-        sym, idx, wfn.fft_grid, mesh_xy, nspinor=faces[0].shape[2],
+        sym, idx, centroids.lattice, mesh_xy, nspinor=faces[0].shape[2],
         parent_k_frac=wfn.kvecs(k=sym.parent_k_domain), layout=basis.layout)
     if not np.array_equal(rows, plan.parent_full_rows):
         raise ValueError("BSE parent restart rows do not match the authenticated file wedge")
@@ -2316,8 +2316,9 @@ class BispinorVqReader:
                 policy = qgrid_trs_policy_for(sym=sym, irr_idx_q=sym.irr_idx_q,
                     sym_idx_q=sym.sym_idx_q, kgrid=self.kgrid,
                     n_sym_spatial=plan.n_sym_spatial, context="photon V reader")
+                from file_io.centroids import rows_to_frac
                 closure = verify_centroid_orbit_closure(
-                    basis.canonical_indices / np.asarray(plan.fft_grid),
+                    rows_to_frac(basis.canonical_indices, basis.lattice),
                     plan.spatial_ops, tnp=plan.translations)
                 if self.q_headers[family].centroid_hash != closure.centroid_hash:
                     raise ValueError("Photon V centroid set differs from the run; rerun restart=false.")

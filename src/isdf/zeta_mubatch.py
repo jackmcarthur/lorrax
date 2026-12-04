@@ -130,13 +130,15 @@ def best_owner_orbit_batches(plan, mu_pad: int, n_ranks: int, *, c_max: int):
     return owner_orbit_batches(plan, mu_pad, n_ranks, c_target=best[1])
 
 
-def typed_child_G_tables(plan, *, fft_grid, sphere_par, gvec_child,
+def typed_child_G_tables(plan, *, fft_grid, lattice, sphere_par, gvec_child,
                          ngk_child, k_child):
     """The r-space typed ψ action (:func:`symmetry_maps.unfold_wavefunction_local`)
     as G-space tables, its exact Fourier image.
 
     The typed child is ``ψ_k(x) = U_k T[ψ_p(S x − t)]`` with the snapped
-    offset ``t = round(N·S·τ)/N`` (the grid permutation's), so on the child's
+    offset ``t = round(M·S·τ)/M`` on the centroid ``lattice`` ``M`` the plan's
+    centroid permutation was built on (the FFT grid ``N`` for box cells;
+    ``plan.lattice``), so on the child's
     sphere ``c_k(G') = U_k T[c_p(G) e^{-2πi (k̄+G)·t}]`` with
     ``S^T(k̄+G) = ±(k + G')`` (+ unitary, − antiunitary rows, where T
     conjugates).  ``sphere_par (n_parent, ngk_par)`` is the parents' sphere
@@ -146,6 +148,7 @@ def typed_child_G_tables(plan, *, fft_grid, sphere_par, gvec_child,
     slots), ``phase (nk, ngk_c)`` ``e^{-2πi (k̄+G)·t}``, ``anti (nk,) bool)``.
     """
     fg = np.asarray(fft_grid, dtype=np.int64)
+    tg = np.asarray(lattice, dtype=np.int64)
     S_all = np.asarray(plan.spatial_ops, dtype=np.int64)
     tau = np.asarray(plan.translations, dtype=np.float64) / (2.0 * np.pi)
     n_sym = int(plan.n_sym_spatial)
@@ -167,7 +170,7 @@ def typed_child_G_tables(plan, *, fft_grid, sphere_par, gvec_child,
         p, s = int(plan.irr_idx[k]), int(plan.sym_idx[k])
         S = S_all[s % n_sym]
         anti[k] = s >= n_sym
-        t = np.rint(fg * (S @ tau[s % n_sym])) / fg
+        t = np.rint(tg * (S @ tau[s % n_sym])) / tg
         live = np.arange(ngk_c) < int(ngk_child[k])
         K = (kc[k][None, :] + gvc[k]) * (-1.0 if anti[k] else 1.0)   # = S^T (k̄+G)
         kg = np.linalg.solve(S.T.astype(np.float64), K.T).T            # k̄ + G

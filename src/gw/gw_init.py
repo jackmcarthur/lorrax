@@ -2144,6 +2144,7 @@ def _build_head_channel(zeta_io, *, cfg, meta, wfn, bvec, mesh_xy, sym,
 	g_head, table, full_to_irr_idx = compute_head_channel_zeta(
 		zeta_io,
 		kgrid=meta.kgrid, fft_grid=meta.fft_grid,
+		centroid_lattice=meta.mu_basis.lattice,
 		bvec=bvec, cell_volume=meta.cell_volume,
 		mesh_xy=mesh_xy, sys_dim=meta.sys_dim,
 		bdot=(np.asarray(wfn.bdot, dtype=np.float64)
@@ -2423,6 +2424,7 @@ def _compute_scalar_vq(
                 bgw_v_grid_fn=bgw_v_grid_fn,
                 sym=sym,
                 centroid_indices=_cent_idx_np,
+                centroid_lattice=meta.mu_basis.lattice,
                 g_chunk_size=int(cfg.memory.vq_g_chunk_size),
                 consume_fit_factor=True,
                 retain_wedge=True,
@@ -2688,7 +2690,7 @@ def _prepare_parent_wavefunction_plan(
 
 	require_parent_screening_consumer(cfg)
 	plan = build_centroid_k_unfold_plan(
-		sym, centroid_indices, meta.fft_grid, mesh_xy,
+		sym, centroid_indices, meta.mu_basis.lattice, mesh_xy,
 		nspinor=int(meta.nspinor), parent_k_frac=wfn.kvecs(k=sym.parent_k_domain),
 		layout=meta.mu_basis.layout)
 	return plan, True, True
@@ -2920,7 +2922,7 @@ def _write_fresh_restart(
         cfg, tensors_filename)
     _qirr = resolve_restart_q_storage_for_run(
         cfg, sym=sym, centroid_indices=centroid_indices,
-        fft_grid=meta.fft_grid, print_fn=print0)
+        lattice=meta.mu_basis.lattice, print_fn=print0)
     if _write_restart:
         from file_io import coulomb_policy_from_config
         from file_io.qp_wfn import (

@@ -240,7 +240,7 @@ def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy):
     else:
         _, q_frac, *_rest, reduced = _resolve_ibz_q_list(
             sym=sym, centroid_indices=centroid_indices, kgrid=tuple(meta.kgrid),
-            fft_grid=tuple(meta.fft_grid), context="W long-range channels")
+            lattice=meta.mu_basis.lattice, context="W long-range channels")
         if reduced:
             return None
         q_frac = np.asarray(q_frac, dtype=np.float64)

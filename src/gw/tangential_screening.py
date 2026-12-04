@@ -519,13 +519,15 @@ def retain_iteration_scratch(run_dir, label, *, print_fn=print):
     return tuple(sorted(removed))
 
 
-def _tangential_tables(meta, sym, centroid_indices):
-    """Build raw-parent tables through the canonical symmetry service."""
+def _tangential_tables(meta, sym, centroid_indices, lattice):
+    """Build raw-parent tables through the canonical symmetry service.
+
+    ``centroid_indices`` ``(n, 3)`` are rows on ``lattice`` (the basis's)."""
     from symmetry_maps import (QirrTables, centroid_source_map_and_wrap,
                                bgw_integer_q_to_fractional)
     perm, wraps = centroid_source_map_and_wrap(
         np.asarray(centroid_indices), sym.sym_matrices, sym.translations,
-        np.asarray(meta.fft_grid), extend_trs=True)
+        np.asarray(lattice), extend_trs=True)
     qt = QirrTables(irr_idx_q=sym.irr_idx_q, sym_idx_q=sym.sym_idx_q,
         q_irr_frac=bgw_integer_q_to_fractional(
             sym.q_irr_kgrid_int, (meta.nkx, meta.nky, meta.nkz)),
@@ -656,7 +658,8 @@ def screen_tangential_poles(wfns, V_q, meta, config, *, mesh_xy, sym,
                         export_tangential_outputs(handle, meta=meta, config=config,
                             mesh_xy=mesh_xy, source_wfn=source_wfn,
                             run_dir=run_dir, label=label, print_fn=print_fn,
-                            tables=_tangential_tables(meta, sym, centroid_indices))
+                            tables=_tangential_tables(meta, sym, centroid_indices,
+                                                      meta.mu_basis.lattice))
                 return result
         root = run_dir_entry(Path(run_dir).resolve(), str(label) + "_tangential")
         # The bare V parents (a collective device digest, before the rank-0 resume
@@ -755,7 +758,7 @@ def screen_tangential_poles(wfns, V_q, meta, config, *, mesh_xy, sym,
             agree_io_error(error, path=root / 'sectors.json', stage='tangential.published_handle')
             _mark_photon_head(handle, config)
             return dict(tangential=handle)
-        tables = _tangential_tables(meta, sym, centroid_indices)
+        tables = _tangential_tables(meta, sym, centroid_indices, meta.mu_basis.lattice)
     if resume_constructor == "committed":
         coulomb = None
     with timing.section("spole.bank_setup"):
@@ -779,7 +782,7 @@ def screen_tangential_poles(wfns, V_q, meta, config, *, mesh_xy, sym,
             bank.update(photon_layout=photon_layout, mu_bases=mu_bases,
                         bispinor_v_q_path=bispinor_v_q_path,
                         sector_tables=(tables, _tangential_tables(
-                            meta, sym, mu_bases[1].canonical_indices)))
+                            meta, sym, mu_bases[1].canonical_indices, mu_bases[1].lattice)))
         if not resume_constructor:
             initialize_tangential_bank(bank["path"], meta=meta, tables=tables,
                 recipe=recipe, identity=identity, mesh_xy=mesh_xy,

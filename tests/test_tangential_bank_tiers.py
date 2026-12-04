@@ -51,7 +51,7 @@ def main():
         mu_basis=basis, fft_grid=(16, 1, 1), cell_volume=64.)
     ledger = CapacityLedger(meta, mesh_xy=mesh, device_budget_bytes=int(device_budget_bytes()))
     ledger.live_stages = (); meta.tangential_capacity = ledger
-    tables = _tangential_tables(meta, sym, indices)
+    tables = _tangential_tables(meta, sym, indices, meta.fft_grid)
     assert len(tables['q_irr_full_idx']) == nq
     z = np.asarray([.1 + .02 * s + .2j for s in range(32)]
                    + [.5j, 1j, 2j, 3j, .35 + .2j, .55 + .2j, .7j, 1.4j], complex)

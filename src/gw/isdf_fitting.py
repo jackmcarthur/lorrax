@@ -187,7 +187,8 @@ def _fit_mubatch(
             g3.shape, NamedSharding(mesh_xy, P(None, ('x', 'y'), None)),
             lambda idx: g3[idx])
         pslot, phase, anti = zmb.typed_child_G_tables(
-            k_unfold_plan, fft_grid=fft_grid, sphere_par=sphere_par,
+            k_unfold_plan, fft_grid=fft_grid, lattice=k_unfold_plan.lattice,
+            sphere_par=sphere_par,
             gvec_child=np.asarray(wfn.gvecs(k="full_bz")),
             ngk_child=np.asarray(wfn.ngk_valid(k="full_bz")), k_child=kv)
         unf = tuple(_device_put_process_local(np.asarray(a), rep) for a in (
@@ -583,7 +584,7 @@ def fit_zeta_to_h5(
         from .qgrid_symmetry import resolve_qgrid_symmetry_tables
         _res = resolve_qgrid_symmetry_tables(
             sym=sym, centroid_indices=centroid_indices,
-            fft_grid=meta.fft_grid, translations=wfn.translations,
+            lattice=meta.mu_basis.lattice, translations=wfn.translations,
             context=("bispinor transverse ζ̃_T IBZ write"
                      if transverse else "ζ̃ IBZ write"),
             announce_fallback=not transverse,

@@ -469,8 +469,8 @@ def persist_ladder_w0(W_q, *, tensors_filename: str, head_resolver, config, meta
     W_op = interaction_operator(W_q)
     resolution = resolve_restart_q_storage_for_run(
         config, sym=sym, centroid_indices=centroid_indices,
-        fft_grid=getattr(meta, "fft_grid", None), print_fn=print_fn,
-        context="ladder W0 restart tensor")
+        lattice=None if centroid_indices is None else meta.mu_basis.lattice,
+        print_fn=print_fn, context="ladder W0 restart tensor")
     capture = None
     if not W_op.is_whole_zone():
         # The wedge the ladder was assembled on, offered exactly as the RPA
@@ -736,14 +736,11 @@ def persist_w0_and_head(
     with _tmg.section("persist_w0.resolve"):
         _qirr = resolve_restart_q_storage_for_run(
         config, sym=sym, centroid_indices=centroid_indices,
-        # ``getattr``, not ``meta.fft_grid``: the grid is read ONLY when
-        # ``sym``/``centroid_indices`` are both present (the resolver
+        # The lattice is read ONLY with ``centroid_indices`` (the resolver
         # short-circuits to ``full`` otherwise), and this function is
-        # reachable with a minimal meta that carries neither.  Evaluating
-        # it unconditionally would make a caller that asked for nothing
-        # new fail on an attribute it never needed.
-            fft_grid=getattr(meta, "fft_grid", None), print_fn=print_fn,
-            context="W0 restart tensor")
+        # reachable with a minimal meta that carries no centroid basis.
+            lattice=None if centroid_indices is None else meta.mu_basis.lattice,
+            print_fn=print_fn, context="W0 restart tensor")
     with _tmg.section("persist_w0.write_w0"):
         # W is held on its q parents (screening's wedge, the tangential
         # evaluation at V's parents, the packed photon's parents).  On the

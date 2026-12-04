@@ -337,7 +337,7 @@ def coulomb_gram_gflat(zeta_G, v, *, mesh_xy, n_mu_logical,
     return executable(zeta_G, weights)
 
 
-def _resolve_ibz_q_list(*, sym, centroid_indices, kgrid, fft_grid,
+def _resolve_ibz_q_list(*, sym, centroid_indices, kgrid, lattice,
                         context="V_q / W q-grid reduction",
                         return_resolution=False, mu_basis=None):
     """Pick IBZ q's via centroid orbit closure, fall back to full BZ.
@@ -377,7 +377,7 @@ def _resolve_ibz_q_list(*, sym, centroid_indices, kgrid, fft_grid,
     if sym is not None and centroid_indices is not None:
         from .qgrid_symmetry import resolve_qgrid_symmetry_tables
         res = resolve_qgrid_symmetry_tables(
-            sym=sym, centroid_indices=centroid_indices, fft_grid=fft_grid,
+            sym=sym, centroid_indices=centroid_indices, lattice=lattice,
             context=context)
         if res.use_ibz:
             sym_perm, L_table = res.tables()
@@ -727,6 +727,7 @@ def _compute_V_q_g_flat_one_tile(
     kgrid, fft_grid, mesh_xy,
     g_chunk: int | None,
     sym, centroid_indices,             # IBZ closure check is on the L centroids
+    centroid_lattice=None,             # the lattice of centroid_indices
     is_charge_cc: bool,
     write_g0: bool,
     one_leg_action: str,
@@ -751,13 +752,14 @@ def _compute_V_q_g_flat_one_tile(
               one_leg_action=one_leg_action, source_component=source_component,
               head_slots=head_slots, timing_label=timing_label)],
         kgrid=kgrid, fft_grid=fft_grid, mesh_xy=mesh_xy, g_chunk=g_chunk,
-        sym=sym, centroid_indices=centroid_indices, qgrid_policy=qgrid_policy,
+        sym=sym, centroid_indices=centroid_indices,
+        centroid_lattice=centroid_lattice, qgrid_policy=qgrid_policy,
         verbose=verbose, budget_bytes=budget_bytes)[0]
 
 
 def _compute_V_q_g_flat_tiles(
     specs, *, kgrid, fft_grid, mesh_xy, g_chunk: int | None, sym,
-    centroid_indices, qgrid_policy=None, verbose: bool,
+    centroid_indices, centroid_lattice=None, qgrid_policy=None, verbose: bool,
     budget_bytes: float | None = None,
 ) -> list:
     """Several V tiles over one set of ζ loaders, each loader read ONCE per q-tile.
@@ -795,7 +797,7 @@ def _compute_V_q_g_flat_tiles(
      full_to_irr_idx, full_to_irr_sym,
      sym_perm, L_table, use_ibz) = _resolve_ibz_q_list(
         sym=sym, centroid_indices=centroid_indices,
-        kgrid=kgrid, fft_grid=fft_grid,
+        kgrid=kgrid, lattice=centroid_lattice,
         context=f"V_q g-flat tile [{label}]")
     n_q_ibz = int(q_irr_frac.shape[0])
 
@@ -1160,7 +1162,7 @@ def q_wedge(*, sym, centroid_indices, meta, context: str, canonical=False):
         return None
     (_, q_irr_frac, irr, rows, sym_perm, L_table, reduced) = _resolve_ibz_q_list(
         sym=sym, centroid_indices=centroid_indices, kgrid=tuple(meta.kgrid),
-        fft_grid=tuple(meta.fft_grid), context=context,
+        lattice=meta.mu_basis.lattice, context=context,
         mu_basis=None if canonical else getattr(meta, 'mu_basis', None))
     if not reduced:
         return None
@@ -1193,6 +1195,7 @@ def compute_all_V_q_g_flat(
     verbose: bool = True,
     sym=None,
     centroid_indices: np.ndarray | None = None,
+    centroid_lattice=None,
     budget_bytes: float | None = None,
     consume_fit_factor: bool = False,
     retain_wedge: bool = False,
@@ -1274,6 +1277,7 @@ def compute_all_V_q_g_flat(
         mesh_xy=mesh_xy,
         g_chunk=g_chunk,
         sym=sym, centroid_indices=centroid_indices,
+        centroid_lattice=centroid_lattice,
         is_charge_cc=True,
         write_g0=True,
         one_leg_action="scalar",
@@ -1293,7 +1297,7 @@ def compute_all_V_q_g_flat(
     from .qgrid_symmetry import qgrid_trs_policy_for
     _, q_frac, irr, rows, perm, wraps, reduced = _resolve_ibz_q_list(
         sym=sym, centroid_indices=centroid_indices,
-        kgrid=kgrid, fft_grid=fft_grid)
+        kgrid=kgrid, lattice=centroid_lattice)
     if reduced:
         policy = qgrid_trs_policy_for(
             sym=sym, irr_idx_q=irr, sym_idx_q=rows, kgrid=kgrid,
@@ -1324,6 +1328,7 @@ def compute_head_channel_zeta(
     mc_average_vcoul_body: bool = True,
     sym=None,
     centroid_indices: np.ndarray | None = None,
+    centroid_lattice=None,
     verbose: bool = True,
 ):
     """The q != 0 Coulomb head channel, in the centroid basis, on the full BZ.
@@ -1365,7 +1370,7 @@ def compute_head_channel_zeta(
      full_to_irr_idx, full_to_irr_sym,
      sym_perm, L_table, use_ibz) = _resolve_ibz_q_list(
         sym=sym, centroid_indices=centroid_indices,
-        kgrid=kgrid, fft_grid=fft_grid,
+        kgrid=kgrid, lattice=centroid_lattice,
         context="head-channel zeta")
     n_q_ibz = int(q_irr_frac.shape[0])
     gvec_components = np.asarray(zeta_loader.gvec_components, dtype=np.int32)

@@ -283,7 +283,7 @@ def _q_wedge(sym, centroid_indices, meta):
     (_, q_frac, irr, sym_idx, perm, wraps, use_ibz,
      resolution) = _resolve_ibz_q_list(
         sym=sym, centroid_indices=centroid_indices,
-        kgrid=tuple(meta.kgrid), fft_grid=tuple(meta.fft_grid),
+        kgrid=tuple(meta.kgrid), lattice=meta.mu_basis.lattice,
         context="MPA chi/Wc q-wedge storage", return_resolution=True)
     if not use_ibz:
         raise ValueError("MPA disk sampling requires an orbit-closed q wedge")
