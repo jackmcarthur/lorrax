@@ -17,6 +17,7 @@ from jax.sharding import NamedSharding, PartitionSpec
 
 from common.collectives import device_put_process_local
 from common.fft_helpers import local_fftn3, local_ifftn3
+from .refine_objective import k_minus_q
 
 _STREAM = 777       # offset of the generator seed: the stream of the measured runs of the speed campaign
 _BATCH_BYTES = 5e9  # product boxes of one probe batch per device (the speed campaign's value on an 80 GB A100)
@@ -67,19 +68,14 @@ def _smooth(n):
 def _umklapp(kpts, qpts, kq):
     """``kinv[j, kp]`` = the k with ``kq[j, k] = kp`` and ``g0[j, kp] = k + q_j - k_kp`` (integers): ``(n_q, n_k)``,
     ``(n_q, n_k, 3)``.  ``kpts`` are exact grid nodes, so ``g0`` is an integer to rounding."""
-    kq = np.asarray(kq, np.int64)
-    kinv = np.argsort(kq, axis=1)
-    if not np.array_equal(np.take_along_axis(kq, kinv, axis=1), np.broadcast_to(np.arange(kq.shape[1]), kq.shape)):
-        raise ValueError("GATE refine_kq_table: got a kq row that is not a permutation of the k points; want "
-                         "k -> k + q a bijection of the full grid for every q; why: every right k needs its left "
-                         "partner; fix: build kq from the exact grid nodes (refine_stage.grid_kpoints).")
+    kinv = k_minus_q(kq)
     kpts = np.asarray(kpts, np.float64)
     d = kpts[kinv] + np.asarray(qpts, np.float64)[:, None, :] - kpts[None, :, :]
     g0 = np.rint(d)
     if np.abs(d - g0).max() > 1e-9:                     # exact nodes: rounding of rationals, ~1e-16
         raise ValueError(f"GATE refine_kq_table: got k + q - k[kq] off the integers by {np.abs(d - g0).max():.1e}; "
-                         "want a reciprocal lattice vector; why: the umklapp of the projection is an integer shift; "
-                         "fix: pass the exact grid nodes as kpts and qpts.")
+                         "want a reciprocal lattice vector for every (q, k); why: the umklapp of the projection is an "
+                         "integer shift of the sphere; fix: pass the exact grid nodes as kpts and qpts.")
     return kinv.astype(np.int32), g0.astype(np.int64)
 
 
@@ -104,18 +100,20 @@ def _alias_free_box(miller, live, probe_miller, kinv, g0, fft_grid):
 
 
 # ── the mesh program ─────────────────────────────────────────────────────────────────────────────────────────────────
-def _kernel(read_psi_G, mesh, grid, shapes, left, right, nq, nbt, pb):
-    """Jitted ``f(kps, kinv, i_r, xi, i_s, i_l) -> (nk_pad, nq nbt, pb, L, B)`` sharded on the right k.
+def _kernel(read_psi_G, mesh, grid, shapes, left, right, nq, nbt, pb, n_p):
+    """Jitted ``f(kps, kinv, i_r, xi, i_s, i_l, kq) -> c (n_q, n_p, n_k, L, B)``, cached for the present reader.
 
-    ``kps (nk_pad,)``, ``kinv (nk_pad, n_q)``, ``i_r (nk_pad, n_q, n_G)`` sharded over all mesh axes (flat k);
-    ``xi (n_q, nbt, pb, n_g)``, ``i_s (n_g,)``, ``i_l (n_k, n_G)`` replicated.  Per right k: psi(G) of the right
-    window at k + q and of the left window at the n_q partners pulled through ``io_callback(read_psi_G)``, then
-    ``F = FFT[IFFT[box psi_mk] IFFT[box xi_p]]`` and ``c = M_r sum_s sum_G' conj(psi_n,k+q,s(G')) F(G' - G0)``.
+    ``shapes = (n_k, n_band, n_s, n_G)``.  ``kps (nk_pad,)``, ``kinv (nk_pad, n_q)``, ``i_r (nk_pad, n_q, n_G)``
+    sharded over all mesh axes (flat k); ``xi (n_q, nbt, pb, n_g)``, ``i_s (n_g,)``, ``i_l (n_k, n_G)``,
+    ``kq (n_q, n_k)`` replicated.  Per right k: psi(G) of the right window at k + q and of the left window at the n_q
+    partners pulled through ``io_callback(read_psi_G)``, then ``F = FFT[IFFT[box psi_mk] IFFT[box xi_p]]`` and
+    ``c = M_r sum_s sum_G' conj(psi_n,k+q,s(G')) F(G' - G0)``; the right-k blocks are re-indexed to ``c[q, p, k]``
+    inside the same program, sharded on q when the device count divides n_q, else replicated.
     """
-    n_band, ns, ng = shapes
+    n_k, _, ns, ng = shapes
     (l0, l1), (r0, r1) = left, right
     nl, nb = l1 - l0, r1 - r0
-    key = (id(read_psi_G), mesh, tuple(grid), tuple(shapes), tuple(left), tuple(right), nq, nbt, pb)
+    key = (id(read_psi_G), mesh, tuple(grid), tuple(shapes), tuple(left), tuple(right), nq, nbt, pb, n_p)
     hit = _KERNEL.get(key)
     if hit is not None and hit[0] is read_psi_G:
         return hit[1]
@@ -151,7 +149,15 @@ def _kernel(read_psi_G, mesh, grid, shapes, left, right, nq, nbt, pb):
         return lax.map(one_kp, (kps, kinv, i_r))
 
     sh, rep = PartitionSpec(tuple(mesh.axis_names)), PartitionSpec()
-    f = jax.jit(shard_map(body, mesh=mesh, in_specs=(sh, sh, sh, rep, rep, rep), out_specs=sh, check_vma=False))
+    project = shard_map(body, mesh=mesh, in_specs=(sh, sh, sh, rep, rep, rep), out_specs=sh, check_vma=False)
+
+    def program(kps, kinv, i_r, xi, i_s, i_l, kq):
+        o = project(kps, kinv, i_r, xi, i_s, i_l)                                     # (nk_pad, nq nbt, pb, L, B)
+        o = jnp.transpose(o[:n_k].reshape(n_k, nq, nbt * pb, nl, nb)[:, :, :n_p], (1, 2, 0, 3, 4))
+        return jnp.take_along_axis(o, kq[:, None, :, None, None], axis=2)              # c[j, p, k] = o[j, p, k+q]
+
+    out_sh = NamedSharding(mesh, sh if nq % mesh.devices.size == 0 else rep)
+    f = jax.jit(program, out_shardings=out_sh)
     _KERNEL[key] = (read_psi_G, f)
     return f
 
@@ -177,29 +183,21 @@ def project_probes(problem, qpts, probe_miller, xi, *, fft_grid, mesh):
     kinv, g0 = _umklapp(problem.kpts, qpts, problem.kq)
     grid = _alias_free_box(miller, live, np.asarray(probe_miller, np.int64), kinv, g0, fft_grid)
     m_r = int(np.prod(grid))
-    n_s = np.asarray(problem.read_psi_G(0)).shape[1]
+    n_band, n_s = np.shape(problem.read_psi_G(0))[:2]
     nl = left[1] - left[0]
     batch = max(1, int(_BATCH_BYTES // (nl * n_s * m_r * 16)))
     nbt = -(-n_p // min(batch, n_p))
     pb = -(-n_p // nbt)
-    n_dev = mesh.devices.size
-    nk_pad = -(-n_k // n_dev) * n_dev
-    kps = np.arange(nk_pad, dtype=np.int32) % n_k                 # pad rows repeat real k; dropped below
-    i_l = _flat(miller, grid)                                                                  # (n_k, n_G)
+    nk_pad = -(-n_k // mesh.devices.size) * mesh.devices.size
+    kps = np.arange(nk_pad, dtype=np.int32) % n_k                 # pad rows repeat real k; dropped in the program
     i_r = np.transpose(_flat(miller[None] - g0[:, :, None, :], grid), (1, 0, 2))               # (n_k, n_q, n_G)
     xi_b = np.zeros((nq, nbt * pb, ng), np.complex128)
     xi_b[:, :n_p] = xi
     by_k, rep = NamedSharding(mesh, PartitionSpec(tuple(mesh.axis_names))), NamedSharding(mesh, PartitionSpec())
-    shapes = (np.asarray(problem.read_psi_G(0)).shape[0], n_s, n_g_sph)
-    f = _kernel(problem.read_psi_G, mesh, grid, shapes, left, right, nq, nbt, pb)
-    out = f(device_put_process_local(kps, by_k), device_put_process_local(np.ascontiguousarray(kinv.T[kps]), by_k),
-            device_put_process_local(np.ascontiguousarray(i_r[kps]), by_k),
-            device_put_process_local(xi_b.reshape(nq, nbt, pb, ng), rep),
-            device_put_process_local(_flat(probe_miller, grid), rep), device_put_process_local(i_l, rep))
-    out_sh = NamedSharding(mesh, PartitionSpec(tuple(mesh.axis_names))) if nq % n_dev == 0 else rep
-
-    def assemble(o, kq):
-        o = jnp.transpose(o[:n_k].reshape(n_k, nq, nbt * pb, nl, -1)[:, :, :n_p], (1, 2, 0, 3, 4))
-        return jnp.take_along_axis(o, kq[:, None, :, None, None], axis=2)              # c[j, p, k] = o[j, p, k+q]
-
-    return jax.jit(assemble, out_shardings=out_sh)(out, device_put_process_local(np.asarray(problem.kq, np.int32), rep))
+    f = _kernel(problem.read_psi_G, mesh, grid, (n_k, n_band, n_s, n_g_sph), left, right, nq, nbt, pb, n_p)
+    return f(device_put_process_local(kps, by_k), device_put_process_local(np.ascontiguousarray(kinv.T[kps]), by_k),
+             device_put_process_local(np.ascontiguousarray(i_r[kps]), by_k),
+             device_put_process_local(xi_b.reshape(nq, nbt, pb, ng), rep),
+             device_put_process_local(_flat(probe_miller, grid), rep),
+             device_put_process_local(_flat(miller, grid), rep),
+             device_put_process_local(np.asarray(problem.kq, np.int32), rep))

@@ -316,6 +316,21 @@ def _device_value_and_grad(rows, lattice, psi, kq, kinv, c, w, *, left, right, n
     return 0.5 * (j_v + j_x), j_v, j_x, grad
 
 
+def k_minus_q(kq) -> np.ndarray:
+    """``kinv (n_q, n_k) int32``, ``kinv[q, k]`` = the index of ``k - q`` (``kq[q, kinv[q, k]] == k``).
+
+    Refuses (``GATE refine_kq_table``) a ``kq (n_q, n_k)`` row that is not a permutation of the k points.
+    """
+    kq = np.asarray(kq, np.int64)
+    kinv = np.argsort(kq, axis=1)
+    if not np.array_equal(np.take_along_axis(kq, kinv, axis=1), np.broadcast_to(np.arange(kq.shape[1]), kq.shape)):
+        bad = int(np.flatnonzero([len(set(r)) != len(r) or set(r) != set(range(len(r))) for r in kq.tolist()])[0])
+        raise ValueError(f"GATE refine_kq_table: got kq[{bad}] = {kq[bad].tolist()}; want a permutation of the "
+                         f"{kq.shape[1]} k points for every q; why: every k needs its partner k + q and k - q on the "
+                         "full grid; fix: build kq from the exact grid nodes (refine_stage.grid_kpoints).")
+    return kinv.astype(np.int32)
+
+
 # ── the cached programs and device-resident inputs ───────────────────────────────────────────────────────────────────
 _PROGRAMS: dict = {}     # (mesh, left, right, n_occ, ridge_rel) -> jitted program; jax caches per (N, shapes)
 _RESIDENT: dict = {}     # one entry: (id(read_psi_G), mesh) -> (read_psi_G, device-resident psi tuple)
@@ -361,14 +376,8 @@ def _resident(problem, mesh):
     hit = _RESIDENT.get(key)
     if hit is None or hit[0] is not problem.read_psi_G:
         _RESIDENT.clear()
-        n_k, n_g = problem.live.shape
-        probe = np.asarray(problem.read_psi_G(0))
-        if probe.ndim != 3 or probe.shape[-1] != n_g:
-            raise ValueError(f"GATE refine_psi_shape: got read_psi_G(0) of shape {probe.shape}; want (n_band, n_s, "
-                             f"{n_g}); why: the coefficients must sit on the miller/live slots; fix: pass the window "
-                             "hull on the sphere of the tables.")
         rep = NamedSharding(mesh, PartitionSpec())
-        psi = load_psi_resident(problem.read_psi_G, n_k, probe.shape, mesh)
+        psi = load_psi_resident(problem.read_psi_G, len(problem.live), np.shape(problem.read_psi_G(0)), mesh)
         tables = tuple(device_put_process_local(np.asarray(a, dt), rep) for a, dt in
                        ((problem.miller, np.int32), (problem.live, bool), (problem.kpts, np.float64)))
         hit = _RESIDENT[key] = (problem.read_psi_G, (psi,) + tables)
@@ -388,11 +397,7 @@ def _q_side(problem, mesh):
     n_q = len(kq)
     sel = np.concatenate([np.arange(n_q), np.zeros((-n_q) % n_dev, np.int64)])
     w = np.concatenate([np.asarray(problem.q_weight, np.float64), np.zeros(len(sel) - n_q)])
-    kinv = np.argsort(kq, axis=1).astype(np.int32)                                   # kinv[q, k] = index of k - q
-    if not np.array_equal(np.take_along_axis(kq, kinv, axis=1), np.broadcast_to(np.arange(kq.shape[1]), kq.shape)):
-        raise ValueError("GATE refine_kq_table: got a kq row that is not a permutation of the k points; want "
-                         "k -> k + q a bijection of the full grid for every q; why: the pair Grams need k - q; fix: "
-                         "build kq from the exact grid nodes (refine_stage.grid_kpoints).")
+    kinv = k_minus_q(kq)
     by_q = NamedSharding(mesh, PartitionSpec(tuple(mesh.axis_names)))
     put = lambda a: device_put_process_local(np.ascontiguousarray(a), by_q)
     c = problem.couplings
