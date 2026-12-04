@@ -12,7 +12,7 @@ from gw.tangential_recipe import bind_tangential_census, resolve_tangential_reci
 
 def resolve(monkeypatch, levels, occupations, *, reads=(-100., 50.), sigma_bands=4,
             override="", tier="compact", state=True, eta=.25, session=None,
-            required_reads=None):
+            required_reads=None, sys_dim=3, window=(-2.5, 2.5), trs_allowed=True):
     from common import gpu_utils
     from lxkit import memory
 
@@ -28,10 +28,10 @@ def resolve(monkeypatch, levels, occupations, *, reads=(-100., 50.), sigma_bands
     # A stale WFN occupation tests the metallic state's precedence.
     wfns = SimpleNamespace(slices=slices, enk=levels, occ=np.ones_like(f) if state else f)
     meta = SimpleNamespace(nk_tot=1, nspinor=1, nspin=1, n_rmu=8, cell_volume=100.)
-    bind_tangential_census(wfns, meta, occupation_state=occ, trs_allowed=True,
+    bind_tangential_census(wfns, meta, occupation_state=occ, trs_allowed=trs_allowed,
                            state_capacity=2., kweights=[1.])
-    config = SimpleNamespace(bispinor=False, sigma=SimpleNamespace(
-        w_model="tangential", w_accuracy=tier, regularization_ev=eta, w_support_sites_ev=override))
+    config = SimpleNamespace(bispinor=False, sys_dim=sys_dim, sigma=SimpleNamespace(
+        w_model="tangential", w_accuracy=tier, regularization_ev=eta, w_support_sites_ev=override, w_qp_window_ev=window))
     recipe = resolve_tangential_recipe(config, wfns, meta, mesh_xy=SimpleNamespace(shape={"x":1,"y":1}),
         print_fn=lambda *a: None, support_reads_ev=reads, occupation_state=occ,
         support_session=session, required_reads_ev=required_reads)
@@ -244,3 +244,32 @@ def test_large_explicit_window_keeps_the_core_count_budget_and_the_outer_endpoin
     previous = resolve(monkeypatch, [-78., -1., 1., 76.], [1., 1., 0., 0.], tier='compact', **options)
     np.testing.assert_array_equal(fitted['z_ry'], previous['z_ry'])
     assert fitted['recipe_hash'] != previous['recipe_hash']
+
+
+
+def test_optical_window_and_parent_have_distinct_restart_identities(monkeypatch):
+    from gw.gw_config import parse_w_qp_window_ev
+    from gw.qp_support import screening_transfer_reads_ev
+
+    assert parse_w_qp_window_ev("") == (-2.5, 2.5)
+    cfg = SimpleNamespace(w_accuracy="optical", w_qp_window_ev=parse_w_qp_window_ev("-8:3"))
+    np.testing.assert_allclose(screening_transfer_reads_ev(cfg, [-30, 40], [True, True], 12.), [4., 15.])
+    for invalid in ("0", "3:2", "nan:1", "0:inf"):
+        with pytest.raises(ValueError, match="sigma_w_qp_window_ev"):
+            parse_w_qp_window_ev(invalid)
+
+    # A partially occupied -6 eV state can participate on the empty branch.
+    # The declared high read is +3 eV, so near poles must be copied through 9+2eta.
+    args = (monkeypatch, [-10., -6., 1., 15.], [1., .95, 0., 0.])
+    options = dict(tier="optical", reads=(-20., 19.), required_reads=(-8., 3.), window=(-8., 3.))
+    bulk = resolve(*args, **options)
+    slab = resolve(*args, **options, sys_dim=2)
+    for result, parent in ((bulk, "compact"), (slab, "production")):
+        tail = result["tail_compression"]
+        assert tail["parent_accuracy"] == parent
+        assert tail["transfer_ev"] == pytest.approx(9.)
+        assert tail["cutoff_ev"] == pytest.approx(9.5)
+        assert result["recipe_hash"] != tail["parent_recipe_hash"]
+    assert bulk["recipe_hash"] != slab["recipe_hash"]
+    with pytest.raises(ValueError, match="reciprocal scalar"):
+        resolve(*args, **options, trs_allowed=False)
