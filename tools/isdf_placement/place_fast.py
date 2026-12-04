@@ -54,6 +54,11 @@ import jax
 import jax.numpy as jnp
 from jax import lax, shard_map
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
+try:
+    from jax.experimental.layout import Layout as _Layout, with_layout_constraint as _with_layout_constraint
+except ImportError:
+    _Layout = None
+    _with_layout_constraint = None
 
 from lxkit import device_put_process_local      # jax.device_put without the hidden all-gather on a multi-rank mesh
 
@@ -247,7 +252,13 @@ def _eval_psi_all(psi_g, pts, inv_sqrt_n, g_bounds=None):
     def one_k(a):
         cg, g, ek_s = a
         ph = og._phases_from_tables(g, ek_s, tables, g_bounds)
-        return (cg.reshape(-1, cg.shape[-1]) @ ph).reshape(cg.shape[:2] + (m,))
+        # Pin row-major output layout {1,0} so cuBLAS uses the same GEMM kernel whether x is
+        # consumed locally (q-sharded / 1-dev) or via all_gather (k-sharded), preventing 1-ULP
+        # layout-induced drift from amplifying through ill-conditioned (G + lam)^-1 solves.
+        y = cg.reshape(-1, cg.shape[-1]) @ ph
+        if _with_layout_constraint is not None:
+            y = _with_layout_constraint(y, _Layout((0, 1)))
+        return y.reshape(cg.shape[:2] + (m,))
 
     return lax.map(one_k, (psi_g[0], psi_g[1], ek * inv_sqrt_n)), tables, ek
 
