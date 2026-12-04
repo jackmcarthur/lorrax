@@ -351,9 +351,11 @@ the charge model. Reciprocal inputs keep at least 99.9% of each optical and
 exterior charge trace or the checked parent at each momentum. Broken-time-reversal
 inputs use the signed model with passive occupations, one-shot RPA, every
 physical q and `head_correction = off`. The model retains the full external
-Hamiltonian in either case. Optical mean errors depend on the spatial basis,
-frequency sampling and broadening. Other windows, lifetimes and ladder screening
-require separate convergence. See the [optical model and benchmark conditions](https://github.com/jackmcarthur/lorrax/blob/main/docs/theory/tangential-w-model.md#optical-quasiparticle-window).
+Hamiltonian in either case. At 0.25 eV broadening the mean absolute error in
+this window was 4.00 meV in AgI, 3.19 meV in TlBr, 4.39 meV in Fe and
+3.15 meV in Ni. With 348 rather than 1,188 centroids, Ni gave 12.48 meV.
+For wider energy windows, smaller broadenings or linewidths, compare with
+contour deformation on the same spatial basis. See the [optical model and benchmark conditions](https://github.com/jackmcarthur/lorrax/blob/main/docs/theory/tangential-w-model.md#optical-quasiparticle-window).
 
 - With 0.25 eV broadening, `sigma_w_accuracy = compact` gave mean on-shell quasiparticle errors of 2.36, 3.29 and 1.45 meV in 16-band Si, MgO and diamond against contour deformation. The respective largest errors were 21.5, 72.7 and 40.7 meV. Screening used 100, 200 and 60 bands.
 - Check metals, smaller broadenings and 1 meV targets against contour deformation in the requested band interval. In ferromagnetic Fe at 0.25 eV, the mean over 484 levels within 2.5 eV of the Fermi energy was 40.46 meV with `compact` and 52.32 meV with `production` (839 centroids, 64 momenta, full 35-band Hamiltonian). In Si at 0.05 eV, `compact_narrow` gave 0.33 meV within 2 eV and 14.19 meV across all 16 bands.

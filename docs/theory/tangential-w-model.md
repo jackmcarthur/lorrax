@@ -837,6 +837,21 @@ At a self-inverse momentum a measured real charge basis permits the real and ima
 
 A conservative uniform bound on the change of the separated positive branch for \(\mathrm{Re}(z)\le L\) is \(2\sum_j\|a_j\|^2/(\Omega_j-L)\). Each of the parent and reduced resolvents is bounded by the trace of the parent static response at \(L\). This estimate covers compression of the supplied parent. Accuracy relative to orbital RPA requires a separate comparison.
 
+The table reports the mean absolute error of eigenvalues of the complete one-shot quasiparticle Hamiltonian over the physical k grid. Each input band within 2.5 eV of the Fermi energy contributes at 0.25 eV broadening. A contour-deformation calculation with the same electronic and spatial inputs provides the reference. Sodium uses its complete finite RPA spectrum. The screened head is off in these comparisons.
+
+| Material | Physical momenta | Centroids | Screened frequencies | Largest active pole count | Optical states | Mean error (meV) |
+|---|---:|---:|---:|---:|---:|---:|
+| Si | 64 | 1,092 | 20 | 396 | 228 | 0.70 |
+| GaAs | 512 | 800 | 36 | 589 | 1,752 | 2.27 |
+| Monolayer MoS₂ | 9 | 640 | 40 | 559 | 70 | 3.98 |
+| AgI | 216 | 1,398 | 26 | 969 | 822 | 4.00 |
+| TlBr | 216 | 1,386 | 24 | 820 | 1,050 | 3.19 |
+| Na | 27 | 671 | 36 | 199 | 42 | 0.06 |
+
+AgI, TlBr and Na ran through ordinary frequency sampling, pole construction and self-energy evaluation. Si, GaAs and MoS₂ used previously measured frequency samples and pole parents and ran the new charge projection and native self-energy. These fixed orbital and momentum bases isolate the error introduced by modeling screening. The table does not establish convergence in the electronic bands, k grid or centroid count.
+
+TlBr shows why the external Hamiltonian enters the reduction. At the same 24 frequencies, a fit retaining 99.9% of the optical trace alone used 277 poles and gave 9.22 meV. Including the exterior trace gave 3.19 meV, a 95th percentile of 10.83 meV and a maximum of 20.13 meV. Refining the independent contour changed the optical energies by less than 0.00005 meV on average. On AgI the original 31-frequency calculation used 1,398 poles and averaged 1.20 meV. The optical recipe uses 26 frequencies, 86 Green-function time evaluations and a largest Hermite Gram side of 4,752, compared with 92 evaluations and a side of 5,632 in the original calculation.
+
 ### Ordered optical screening on an explicit physical q grid
 
 For broken time reversal, `sigma_w_accuracy = optical` retains the compact
