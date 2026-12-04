@@ -27,6 +27,7 @@ class RefineResult(NamedTuple):
     value: float                        # J of ``rows``
     n_evals: int                        # objective evaluations spent
     history: np.ndarray                 # (n_iterates + 1,) J at the start and at every accepted iterate
+    stop: str                           # why the descent ended: the rule, or where L-BFGS stopped before it
 
 
 class _Stop(Exception):
@@ -132,6 +133,7 @@ def refine_points(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_l
 
     x0 = np.zeros(int(active.sum()))
     reason = "rule"
+    ended = ("rule", "zero projected gradient", "line search: no decrease", "no free coordinate")
     if x0.size:
         try:
             res = minimize(fun, x0, jac=True, method="L-BFGS-B", callback=accepted,
@@ -141,13 +143,14 @@ def refine_points(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_l
             # direction): descent has stopped before the cap, which is what the rule certifies; lbfgs_sym of the
             # speed campaign ends there too.  Status 1 (scipy's own limits, above the line search's 20 per iterate)
             # cannot come first: the cap raises.
-            reason = "rule" if res.status in (0, 2) else str(res.message)
+            reason = {0: ended[1], 2: ended[2]}.get(int(res.status), str(res.message))
         except _Stop as done:
             reason = str(done)
     else:
         fun(x0)                                                              # every point is fixed by symmetry
+        reason = ended[3]
     history = np.array([j for _, j in iterates])
-    if reason != "rule":
+    if reason not in ended:
         last = (history[-1 - window] - history[-1]) / history[-1 - window] if len(history) > window else float("nan")
         _refuse("refine_not_converged",
                 f"{len(history) - 1} iterates, {len(evals)} evaluations ({reason}), J {history[0]:.6e} -> "
@@ -159,4 +162,4 @@ def refine_points(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_l
     if sorted(np.bincount(lattice_orbit_structure(out, fine, Rinv, tau)[0])) != sorted(sizes):
         _refuse("refine_point_count", "orbit sizes that differ from the selection's", f"{sorted(set(sizes))}",
                 "an orbit changed its site symmetry under the move", "rerun with another --seed, or use --refine none")
-    return RefineResult(out, fine, float(history[0]), float(history[-1]), len(evals), history)
+    return RefineResult(out, fine, float(history[0]), float(history[-1]), len(evals), history, reason)

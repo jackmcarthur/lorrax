@@ -565,6 +565,10 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
     wfn.adopt_mesh(mesh)
 
     R, Rinv, tau, n_sym, orbit_aware = _resolve_symmetry(args, wfn)
+    if args.refine == "coulomb":          # the refinement's static refusals, before the selection is spent
+        from .refine_stage import preflight
+        n_val, n_cond = _resolve_sigma_window(args, wfn)
+        preflight(args, wfn, getattr(args, "sigma_deck", None), prune_band_ranges(args, n_val, n_cond)[:2])
 
     with timing.section("setup.weight"):
         weight, weight_label, weight_band_ranges = _resolve_weight(
