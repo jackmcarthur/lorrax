@@ -41,7 +41,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
-from distrib_la._result_check import native_eigh
+from distrib_la._result_check import checked_local_eigh, native_eigh
 from jax import shard_map
 from distrib_la.local_lu import solve_local
 from distrib_la.resolve import mesh_key
@@ -153,39 +153,6 @@ def _pad_leading(a, amount: int):
     return jnp.pad(a, ((0, amount), (0, 0), (0, 0)))
 
 
-def _checked_eigh(a):
-    """Check Hermiticity where eigh already owns local complete matrices.
-
-    The reduction fuses the local transpose/difference, with no face
-    exchange. Invalid local batches skip the solver and return a NaN spectrum;
-    the existing replicated-spectrum readback refuses them on every rank.
-    """
-    from distrib_la.tolerance import roundoff_tol
-    defect = jnp.max(jnp.abs(a - jnp.conj(jnp.swapaxes(a, -1, -2))), axis=(-2, -1))
-    scale = jnp.max(jnp.abs(a), axis=(-2, -1))
-    valid = jnp.all(jnp.isfinite(scale) & (defect <= roundoff_tol(a.shape[-1], dtype=a.dtype) * scale))
-    def solve(value):
-        w, v = native_eigh(value)
-        if jax.devices()[0].platform != 'gpu':
-            return w, v
-        # A finite GaAs moment matrix can fail the local divide-and-conquer
-        # solve. Retry only failed rows, on their owner, using the independent
-        # GPU Jacobi solver already used by the pole constructor.
-        from distrib_la._result_check import native_eigh_jacobi
-        good = jnp.all(jnp.isfinite(w), axis=-1)
-        def repair(_):
-            def row(args):
-                matrix, values, vectors, valid = args
-                return jax.lax.cond(valid, lambda _: (values, vectors),
-                                    lambda _: tuple(native_eigh_jacobi(matrix)), None)
-            return jax.lax.map(row, (value, w, v, good))
-        return jax.lax.cond(jnp.all(good), lambda _: (w, v), repair, None)
-    def refuse(value):
-        return (jnp.full(value.shape[:-1], jnp.nan, dtype=value.real.dtype),
-                jnp.zeros_like(value))
-    return jax.lax.cond(valid, solve, refuse, a)
-
-
 def _local_stack_eigh(op: str, A, *, nbatch: int, py: int):
     """Eigh of a rank's whole local stack in ONE batched call.
 
@@ -206,7 +173,7 @@ def _local_stack_eigh(op: str, A, *, nbatch: int, py: int):
     if op == "normal_eigh":
         w, z = _normal_svd(A, native_eigh)
     elif op == "checked_eigh":
-        w, z = _checked_eigh(A)
+        w, z = checked_local_eigh(A)
     else:
         w, z = native_eigh(A)
     return (jnp.where(real[:, None], w, jnp.zeros((), w.dtype)),

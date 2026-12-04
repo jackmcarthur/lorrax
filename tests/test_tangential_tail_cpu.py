@@ -9,6 +9,20 @@ from gw.tangential_local import _mm
 from gw.tangential_tail import balanced_tail
 
 
+def test_negative_projected_frequency_cannot_be_hidden_by_squaring():
+    def negative_frequency(matrix):
+        values, vectors = eigh_local(matrix)
+        return -values, vectors
+
+    with jax.enable_x64(True):
+        factor = jnp.diag(jnp.array([1., 2., 3., 4.], dtype=jnp.complex128))[None]
+        poles = jnp.array([[4., 9., 16., 25.]])
+        _, squared, active, _ = balanced_tail(
+            factor, poles, jnp.ones_like(poles, dtype=bool), jnp.array([[0, 4, 2]]),
+            1., far=4, kept=2, matmul=_mm, eigens=(eigh_local, negative_frequency))
+        assert np.isnan(np.asarray(squared)[np.asarray(active)]).all()
+
+
 def test_positive_tail_matches_independent_resolvent_and_bounds():
     rng = np.random.default_rng(51)
     w = np.array([[.3, .7, 2., 2.5, 3., 5., 7., 10., 1., 1.],

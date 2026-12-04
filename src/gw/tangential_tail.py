@@ -101,7 +101,8 @@ def balanced_tail(factor, poles2, active, counts, transfer, *, far, kept, matmul
     # pass through. The constructor crops after reading the small output census.
     high_index = jnp.clip(axes - low[:, None], 0, kept - 1)
     lifted = _matrix_take_columns(high_factor, high_index, matrix_sharding)
-    high_poles = jnp.take_along_axis(xbox, high_index, axis=1) ** 2
+    # The projected positive frequency must remain positive before it is squared.
+    high_poles = jnp.take_along_axis(jnp.where(xbox > 0, xbox**2, jnp.nan), high_index, axis=1)
     replace = (keep[:, None] > 0) & (axes >= low[:, None])
     live = jnp.where(replace, axes < (low + keep)[:, None], active)
     b = jnp.where(live[:, None, :], jnp.where(replace[:, None, :], lifted, factor), 0)
@@ -113,13 +114,14 @@ def balanced_tail(factor, poles2, active, counts, transfer, *, far, kept, matmul
 
 @lru_cache(maxsize=None)
 def _program(mesh, far, kept, local, plans, room_key, tolerance):
+    from distrib_la import checked_local_eigh
     from gw.tangential_execution import face_matmul, face_program
     from gw.tangential_local import BATCH, _mm
 
     sharding = None if local else NamedSharding(mesh, P(None, 'x', 'y'))
+    eigens = (plans[0].native_fn, checked_local_eigh) if local else tuple(p.batched for p in plans)
     core = partial(balanced_tail, far=far, kept=kept, matmul=_mm if local else face_matmul(mesh),
-                   eigens=tuple(p.native_fn if local else p.batched for p in plans),
-                   matrix_sharding=sharding, multiplet_tol=tolerance)
+                   eigens=eigens, matrix_sharding=sharding, multiplet_tol=tolerance)
     if local:
         return jax.jit(jax.shard_map(core, mesh=mesh, in_specs=(P(BATCH),)*4 + (P(),),
                                       out_specs=P(BATCH), check_vma=False))
