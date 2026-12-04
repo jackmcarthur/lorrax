@@ -491,6 +491,9 @@ def _report_sampling_and_bands(
     report.bands(
         config=config, wfn=wfn, band_slices=band_slices,
         zeta_ranges=_zeta_ranges)
+    report.memory_and_routing_plan(
+        config=config, meta=meta, band_slices=band_slices,
+        mesh_xy=mesh_xy, sym=sym, wfn=wfn)
     return (enk_dft)
 
 
@@ -1072,9 +1075,13 @@ def _run_oneshot_sigma(
         W_by_role = {}
         photon_response = None
         gc.collect()
-        sig_x_diag = np.real(np.diagonal(
-            np.asarray(sigma_result.sigma_x_kij_ry),
-            axis1=1, axis2=2)) * RYD_TO_EV
+        # Batch replicated small (Sigma_x, V_H) host fetch into a single device
+        # transfer so sanity checks and diagonal extraction share one sync.
+        _sx_raw = sigma_result.sigma_x_kij_ry
+        _vh_raw = sigma_result.v_h_kij_ry
+        _sx_host = _fast_host_array(_sx_raw)
+        _vh_host = _fast_host_array(_vh_raw)
+        sig_x_diag = np.real(np.diagonal(_sx_host, axis1=1, axis2=2)) * RYD_TO_EV
         if not config.no_degen_averaging:
             sig_x_diag = average_within_degenerate_sets(
                 sig_x_diag,
@@ -1084,13 +1091,58 @@ def _run_oneshot_sigma(
         log.info(f"  Bare Σ_X diagonal (eV), k=0: "
                + "  ".join(f"{sig_x_diag[0, i]:.4f}" for i in range(min(8, sig_x_diag.shape[1]))))
         from common import sanity
-        sanity.check_finite("Σ_x", sigma_result.sigma_x_kij_ry, print_fn=print0)
-        sanity.check_finite("V_H", sigma_result.v_h_kij_ry, print_fn=print0)
+        sanity.check_finite("Σ_x", _sx_host, print_fn=print0)
+        sanity.check_finite("V_H", _vh_host, print_fn=print0)
         sanity.check_sign("Σ_x diagonal (eV)", sig_x_diag,
                           expect="negative", print_fn=print0)
         sanity.check_in_range("Σ_x diagonal (eV)", sig_x_diag,
                               -200.0, 0.0, unit="eV", print_fn=print0)
     return (sigma_result, W_by_role, photon_response)
+
+
+def _fast_host_array(arr):
+    """Zero-copy for NumPy, local-shard read for replicated JAX arrays, else np.asarray."""
+    if isinstance(arr, np.ndarray):
+        return arr
+    sh = getattr(arr, "sharding", None)
+    if getattr(sh, "is_fully_replicated", False):
+        shards = getattr(arr, "addressable_shards", None)
+        if shards:
+            return np.asarray(shards[0].data)
+    return np.asarray(arr)
+
+
+def _batched_static_diags_to_host(arrays, mesh_xy):
+    """Extract diagonals of static (nk, nb, nb) operators with minimal host syncs.
+
+    Replicated small stacks are fetched in one batched ``jax.device_get`` call
+    instead of N sequential ``cuStreamSynchronize`` stalls; sharded or large
+    stacks delegate to ``static_sigma_diag_to_host``.
+    """
+    from gw.qsgw_utils import static_sigma_diag_to_host
+
+    out = [None] * len(arrays)
+    replicated_idx = []
+    replicated_diags = []
+    for i, arr in enumerate(arrays):
+        if arr is None:
+            continue
+        if isinstance(arr, np.ndarray):
+            out[i] = np.diagonal(arr, axis1=-2, axis2=-1).copy()
+            continue
+        sh = getattr(arr, "sharding", None)
+        if getattr(sh, "is_fully_replicated", False) and getattr(arr, "ndim", 0) >= 2:
+            shards = getattr(arr, "addressable_shards", None)
+            if shards:
+                replicated_idx.append(i)
+                replicated_diags.append(jnp.diagonal(shards[0].data, axis1=-2, axis2=-1))
+                continue
+        out[i] = static_sigma_diag_to_host(arr, mesh_xy)
+    if replicated_diags:
+        fetched = jax.device_get(tuple(replicated_diags))
+        for i, diag in zip(replicated_idx, fetched):
+            out[i] = np.asarray(diag)
+    return out
 
 
 def _sigma_result_text(mode, band_slices, sym):
@@ -1281,8 +1333,7 @@ def _sigma_output_fields(
             np.asarray(photon_head_sigma_diag_tskn_ry),
             energies_kn_ry=np.asarray(enk_dft, dtype=np.float64),
             tol_ry=float(config.degen_avg_tol_ry))
-    from gw.qsgw_utils import static_sigma_diag_to_host
-    sig_x_diag_ry = static_sigma_diag_to_host(sig_x, mesh_xy)
+    sig_x_diag_ry = _batched_static_diags_to_host((sig_x,), mesh_xy)[0]
     if not config.no_degen_averaging:
         sig_x_diag_ry = average_within_degenerate_sets(
             sig_x_diag_ry, energies_kn_ry=np.asarray(enk_dft, dtype=np.float64),
@@ -1317,15 +1368,21 @@ def _diagonalize_qp_hamiltonian(
         stages.result("QP bands of the accepted map")
         return (sc_result.qp_energies_ry, None, time.perf_counter())
     from common import sanity
+    from distrib_la import Plan, mesh_platform
     from gw.sc_iteration import (
         _is_small_replicated_band_stack,
         _replicated_to_host,
         qp_eigh,
         qp_hamiltonian_sum,
     )
-    _requested_eigh = str(getattr(getattr(config, "sc", None), "eigh", "auto"))
+    _sc_cfg = getattr(config, "sc", None)
+    _requested_eigh = str(getattr(_sc_cfg, "eigh", "auto")).strip().lower()
+    _force_dist_qp = bool(
+        getattr(_sc_cfg, "force_distributed_eigh", False)
+        or _requested_eigh in ("cusolvermp", "scalapack", "elpa")
+    )
     _small_host_qp = (
-        _requested_eigh != "distributed"
+        not _force_dist_qp
         and _is_small_replicated_band_stack(kin_ion)
         and _is_small_replicated_band_stack(sigma_total)
     )
@@ -1341,12 +1398,38 @@ def _diagonalize_qp_hamiltonian(
                "Σ is a defect in the contraction or in what was handed to "
                "it, not a convergence problem.")
     with timing.section("gw_jax.qp_eigh") as _sec_eigh:
-        # Small replicated QP stacks solve on host with zero XLA compiles and
-        # zero collectives; larger/sharded stacks go through distrib_la.
-        H_qp = (_kin_check + _sig_check if _small_host_qp
-                else qp_hamiltonian_sum(kin_ion, sigma_total, mesh_xy))
-        E_full, U_full = qp_eigh(
-            H_qp, mesh_xy=mesh_xy, config=config, print_fn=print0)
+        # Small replicated QP stacks (nb <= 128, <= 32 MiB) solve directly on host
+        # LAPACK even under linalg=distributed (ZERO XLA compiles, ZERO AllReduce
+        # collectives), unless an explicit vendor backend or audit flag forces
+        # distributed sc.eigh.
+        if _small_host_qp:
+            H_raw = np.asarray(_kin_check) + np.asarray(_sig_check)
+            H_qp = 0.5 * (H_raw + np.conj(np.swapaxes(H_raw, -1, -2)))
+            E_full, U_full = np.linalg.eigh(H_qp)
+            Plan.record_routing_decision(
+                stage="gw_jax.qp_bands",
+                op="qp_eigh",
+                shape=f"{tuple(H_qp.shape)} {H_qp.dtype}",
+                workspace_bytes=int(H_qp.nbytes) * 3,
+                room_bytes=None,
+                route="replicated",
+                reason=f"nb={int(H_qp.shape[-1])} <= 128 host LAPACK (0 AllReduce)",
+                platform=mesh_platform(mesh_xy),
+            )
+        else:
+            H_qp = qp_hamiltonian_sum(kin_ion, sigma_total, mesh_xy)
+            E_full, U_full = qp_eigh(
+                H_qp, mesh_xy=mesh_xy, config=config, print_fn=print0)
+            Plan.record_routing_decision(
+                stage="gw_jax.qp_bands",
+                op="qp_eigh",
+                shape=f"{tuple(H_qp.shape)} {H_qp.dtype}",
+                workspace_bytes=int(np.prod(H_qp.shape)) * int(H_qp.dtype.itemsize) * 3 // max(1, int(mesh_xy.size)),
+                room_bytes=None,
+                route="distributed-face",
+                reason=f"sc.eigh={_requested_eigh}" + (" (forced)" if _force_dist_qp else " (nb > 128 / sharded)"),
+                platform=mesh_platform(mesh_xy),
+            )
         _sec_eigh.watch(E_full, U_full)
     _nk_qp = int(np.shape(E_full)[0])
     _nk_full = int(np.prod(np.asarray(wfn.kgrid).reshape(-1)[:3]))
@@ -1376,7 +1459,6 @@ def _sigma_diagnostic_fields(
         sigma_c_odd_at_dft_ev=None):
     """Produce the existing host diagnostic diagonals and head-sector split
     (and, under sigma_omega_grid_debug, the grid's: :func:`_grid_debug_diagonals`)."""
-    from gw.qsgw_utils import static_sigma_diag_to_host
     sigma_c_omega_diag_ev, omega_rel_ev, sigma_c_odd_at_dft_ev = _grid_debug_diagonals(
         grid_debug, config, enk_dft, mesh_xy, sigma_result, sigma_c_odd_at_dft_ev)
     sigma_c_diag_at_dft_ry = (
@@ -1408,19 +1490,15 @@ def _sigma_diagnostic_fields(
     _zero_diag = (
         np.zeros(tuple(np.shape(enk_dft)), dtype=np.complex128)
         if (sig_sx is None or sig_coh is None) else None)
-    sig_sx_diag_ry = (
-        _zero_diag.copy() if sig_sx is None
-        else static_sigma_diag_to_host(sig_sx, mesh_xy))
-    sig_coh_diag_ry = (
-        _zero_diag.copy() if sig_coh is None
-        else static_sigma_diag_to_host(sig_coh, mesh_xy))
-    sig_h_diag_ry = static_sigma_diag_to_host(sig_h, mesh_xy)
-    sig_h_scalar_diag_ry = (
-        sig_h_diag_ry if sig_h_scalar is sig_h
-        else static_sigma_diag_to_host(sig_h_scalar, mesh_xy))
-    h_transverse_diag_ry = (
-        None if h_transverse is None
-        else static_sigma_diag_to_host(h_transverse, mesh_xy))
+    _diag_batch = _batched_static_diags_to_host(
+        (sig_sx, sig_coh, sig_h, None if sig_h_scalar is sig_h else sig_h_scalar, h_transverse),
+        mesh_xy,
+    )
+    sig_sx_diag_ry = _zero_diag.copy() if sig_sx is None else _diag_batch[0]
+    sig_coh_diag_ry = _zero_diag.copy() if sig_coh is None else _diag_batch[1]
+    sig_h_diag_ry = _diag_batch[2]
+    sig_h_scalar_diag_ry = sig_h_diag_ry if sig_h_scalar is sig_h else _diag_batch[3]
+    h_transverse_diag_ry = None if h_transverse is None else _diag_batch[4]
     if not config.no_degen_averaging:
         (sig_sx_diag_ry, sig_coh_diag_ry, sig_h_scalar_diag_ry,
          h_transverse_diag_ry) = (
@@ -1433,11 +1511,8 @@ def _sigma_diagnostic_fields(
                          else sig_h_scalar_diag_ry + h_transverse_diag_ry)
     sigma_lorentz_diag_skn_ry = None
     if sigma_lorentz_skij_ry is not None:
-        sigma_lorentz_diag_skn_ry = np.stack([
-            static_sigma_diag_to_host(
-                sigma_lorentz_skij_ry[sector], mesh_xy)
-            for sector in range(3)
-        ])
+        sigma_lorentz_diag_skn_ry = np.stack(_batched_static_diags_to_host(
+            tuple(sigma_lorentz_skij_ry[sector] for sector in range(3)), mesh_xy))
         if not config.no_degen_averaging:
             sigma_lorentz_diag_skn_ry = average_within_degenerate_sets(
                 sigma_lorentz_diag_skn_ry,
@@ -1557,10 +1632,10 @@ def _assemble_gw_results(
         sig_h_scalar_diag_ry=sig_h_scalar_diag_ry,
         h_transverse_diag_ry=h_transverse_diag_ry,
         sig_x_diag_ry=sig_x_diag_ry,
-        E_qp_ry=np.array(E_full),
-        U_qp=None if U_full is None else np.array(U_full),
-        E_dft_ry=np.array(enk_dft),
-        kin_ion_ry=np.array(kin_ion),
+        E_qp_ry=np.asarray(_fast_host_array(E_full)),
+        U_qp=None if U_full is None else np.asarray(_fast_host_array(U_full)),
+        E_dft_ry=np.asarray(_fast_host_array(enk_dft)),
+        kin_ion_ry=np.asarray(_fast_host_array(kin_ion)),
         band_start=band_slices.b0,
         band_stop=band_slices.b3,
         use_ppm=mode.is_dynamic,

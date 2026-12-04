@@ -352,11 +352,15 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
     need_min = working_set(b_min, 1, 1, n_a)
     b_top = math.ceil(mu / P_) * P_
     # The batch, at one plane per group (the smallest plane stage): the widest
-    # b whose working set, the whole plane axis in one block, fits the target,
-    # by bisection (the working set is monotone in b and superlinear: a slope
-    # taken at b = P..2P overshoots the target, MoS2/hBN N_mu 8160); with no
-    # such b, b = P·c_orb and the owner plane stage streams rows and plane blocks.
-    fits_at = lambda c: psi_bytes + batch_bytes(P_ * c, 1) <= M_f
+    # b whose working set, the whole plane axis in one block, fits the fixed
+    # tile ceiling min(M_f - psi_bytes, 2*TILE_BYTES), by bisection (the working
+    # set is monotone in b and superlinear: a slope taken at b = P..2P overshoots
+    # the target, MoS2/hBN N_mu 8160). Capping at 2*TILE_BYTES makes b, n_batch,
+    # r_sub, c_out, and n_blk budget-independent across 28/31.58/40/80 GB devices
+    # while stepping down cleanly on tight devices (and NEVER splitting orbits:
+    # b >= b_min = P*c_orb always).
+    batch_cap = min(M_f - psi_bytes, 2.0 * float(TILE_BYTES))
+    fits_at = lambda c: batch_bytes(P_ * c, 1) <= batch_cap
     b = b_min
     if fits_at(c_orb):
         lo, hi = c_orb, b_top // P_            # fits_at(lo); the widest fitting c in [lo, hi]
@@ -384,7 +388,8 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
     n_pc = p_chunk(b)
     n_ch0 = -(-n_p // n_pc)
     per_g = 6.0 * _c128(Q_pad, mu, 1, shard=P_)
-    g_tile = int(max(P_, (0.25 * target // max(per_g, 1.0)) // P_ * P_))
+    g_cap = min(0.25 * target, float(TILE_BYTES))
+    g_tile = int(max(P_, (g_cap // max(per_g, 1.0)) // P_ * P_))
     g_tile = min(g_tile, math.ceil(N_G / P_) * P_)
     n_Gt = math.ceil(N_G / g_tile)
     from common.gpu_utils import host_bytes_per_process

@@ -1162,25 +1162,6 @@ def _photon_q0_factor_orbit(left, right, *, layout, plans, mesh_xy):
 
 
 @functools.partial(jax.jit, static_argnames=("mesh_xy",))
-def _fold_photon_q0_response(S_direct, Y_x, W_gamma, Z_y, volume, *, mesh_xy):
-    """Fold all four (a, b) coordinate pairs in ONE pass over the resident body."""
-    def _local(s_direct, y_local, w_local, z_local, vol):
-        yw = jnp.einsum("aAm,mn->aAn", y_local, w_local, optimize=True)
-        local = jnp.einsum("aAn,bnB->abAB", yw, z_local, optimize=True)
-        return s_direct + ordered_psum(local, ("x", "y")) / vol
-
-    S_effective = shard_map(
-        _local,
-        mesh=mesh_xy,
-        in_specs=(P(None, None, None, None), P(None, None, "x"), P("x", "y"),
-                  P(None, "y", None), P()),
-        out_specs=P(None, None, None, None),
-        check_vma=False,
-    )(S_direct, Y_x, W_gamma, Z_y, jnp.asarray(volume))
-    return canonicalize_static_gauge_q2_tensor(S_effective)
-
-
-@functools.partial(jax.jit, static_argnames=("mesh_xy",))
 def _fold_photon_q0_from_yw(S_direct, YW_y, Z_y, volume, *, mesh_xy):
     """Fold ``S_direct + (Y W) Z / Omega`` in O(N_body) using already-computed ``YW_y``."""
     def _local(s_direct, yw_local, z_local, vol):

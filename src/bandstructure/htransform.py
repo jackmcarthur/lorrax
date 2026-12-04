@@ -47,13 +47,6 @@ from .fh_interp import (
     h_transform, initialize_kpath, initialize_wfns,
     resolve_qp_hamiltonian_state, setup_wfn_and_sym,
 )
-# The library half is bandstructure.fh_interp.  These names stay importable
-# from the CLI module for open lanes until the wave after ARCH wave 0.
-from .fh_interp import (                                             # noqa: F401
-    f_transform_eigs, outer_r_shell_mask,
-    resolve_local_vbm_index, select_active_eigenpairs,
-    validate_centroid_subset_idx,
-)
 
 # ``logger``, not ``log``: the functions below name their report sink ``log``.
 logger = get_logger(__name__)

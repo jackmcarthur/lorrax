@@ -10,16 +10,14 @@ complex denominator rectangles use ``analytic_box_rule``. The tangential W
 bank uses ``response_group_rules`` because it needs current-frequency value
 and derivative projections; the GN-PPM imaginary probe uses
 ``response_laplace_rule``; the CD band-windowed crossing window uses
-``response_imaginary_rule``. ``response_bank_rule`` has no production caller. Finite-temperature
+``response_imaginary_rule``. Finite-temperature
 KMS response has ``matsubara_response_rule``. The GN-PPM odd kernel shares
 its even rule's times through ``augment_odd_laplace``. MPA's damped line and
 rectangle time rules are built through the four ``damped_*_rule`` names.
 
-Three analytic reciprocal constructors cover only their stated
-one-dimensional domains: positive real intervals, the gapped odd real axis,
-and a normalized fixed-height line. Sigma PPM requests the line for crossing
-windows with real poles. Their validity does not transfer to a different
-regularized kernel or to a complex box by matching bandwidth alone.
+Sigma PPM requests the analytic damped-line constructor for crossing windows
+with real poles. Validity does not transfer to a different regularized kernel
+or to a complex box by matching bandwidth alone.
 See ``docs/services/minimax.md`` for units, error currencies and certificates.
 """
 
@@ -67,13 +65,6 @@ _SOLVER_NAMES = (
     "solve_noncrossing_imag", "solve_crossing",
 )
 
-# Positive minimax fitting for complex-frequency resolvents, over the
-# analytic sinc rule in ``sector``.  No production caller: the Sigma windows
-# take ``analytic_box_rule``.  Kept public for experiments.  SciPy, so lazy.
-_FREQUENCY_FIT_NAMES = (
-    "DampedReciprocalFit", "fit_damped_reciprocal",
-)
-
 # The denominator-box rule record, its boundary certificate and noise
 # measure.  Lazy, like every numerical module below.
 _UNIFORM_RULE_NAMES = (
@@ -90,9 +81,8 @@ _ANALYTIC_BOX_NAMES = ("analytic_box_rule", "crossing_nodes", "sector_degree")
 # every builder so a bare import pays nothing.
 _LEVELLED_NAMES = ("noncrossing_levelled", "certify_noncrossing")
 
-# Experimental constructors remain lazy: a bare import stays NumPy-only.
-_ANALYTIC_NAMES = ("positive_reciprocal", "odd_reciprocal",
-                   "damped_line_reciprocal", "analytic_line_box_rule")
+# Fixed-height crossing-line constructors remain lazy: a bare import stays NumPy-only.
+_ANALYTIC_NAMES = ("damped_line_reciprocal", "analytic_line_box_rule")
 _ODD_LAPLACE_NAMES = ("augment_odd_laplace",)
 _DAMPED_RULE_NAMES = (
     "DEFAULT_DAMPED_REL_TOL", "DEFAULT_WAVELENGTHS_PER_PANEL",
@@ -101,7 +91,7 @@ _DAMPED_RULE_NAMES = (
 )
 
 
-_RESPONSE_RULE_NAMES = ("response_bank_rule", "response_laplace_rule", "response_group_rules",
+_RESPONSE_RULE_NAMES = ("response_laplace_rule", "response_group_rules",
                         "ResponseGroupTree", "response_imaginary_rule")
 
 # Finite-temperature bosonic Matsubara rules (KMS-bounded tau correlations).
@@ -124,9 +114,6 @@ def __getattr__(name: str):
     if name in _SOLVER_NAMES:
         from minimax import solver as _solver          # noqa: PLC0415
         return getattr(_solver, name)
-    if name in _FREQUENCY_FIT_NAMES:
-        from minimax import frequency_fit as _fit      # noqa: PLC0415
-        return getattr(_fit, name)
     if name in _UNIFORM_RULE_NAMES:
         from minimax import uniform_rule as _uniform   # noqa: PLC0415
         return getattr(_uniform, name)
@@ -152,7 +139,6 @@ def __getattr__(name: str):
 
 def __dir__():
     return sorted(set(globals()) | set(_SOLVER_NAMES)
-                  | set(_FREQUENCY_FIT_NAMES)
                   | set(_UNIFORM_RULE_NAMES) | set(_ANALYTIC_BOX_NAMES)
                   | set(_LEVELLED_NAMES) | set(_RESPONSE_RULE_NAMES)
                   | set(_MATSUBARA_RULE_NAMES) | set(_ANALYTIC_NAMES)
@@ -172,14 +158,12 @@ __all__ = [
     # --- the refusals ------------------------------------------------------
     "MinimaxRefusal", "UnknownTarget", "UncertifiedSolveRefused",
     "SamplingUnsupported",
-    # --- complex-frequency resolvent fitting (lazy; scipy) -----------------
-    *_FREQUENCY_FIT_NAMES,
     # --- denominator-box rules (lazy; scipy) -------------------------------
     *_UNIFORM_RULE_NAMES,
     *_ANALYTIC_BOX_NAMES,
     # --- levelled noncrossing rules (lazy; numpy) --------------------------
     *_LEVELLED_NAMES,
-    # --- exploratory reciprocal constructors (lazy; scipy/mpmath) ---------
+    # --- fixed-height crossing-line constructors (lazy) --------------------
     *_ANALYTIC_NAMES,
     *_ODD_LAPLACE_NAMES,
     *_DAMPED_RULE_NAMES,
