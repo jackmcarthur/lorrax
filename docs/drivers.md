@@ -102,7 +102,7 @@ refused before loading if they do not fit.
 
 `--refine coulomb` adds one stage after the prune. It moves one representative
 per orbit inside its site-symmetry subspace downhill in
-$J = 	frac12(J_v + J_x)$, the Coulomb-weighted residual of the ISDF fit of
+$J = \tfrac12(J_v + J_x)$, the Coulomb-weighted residual of the ISDF fit of
 the pair densities of the same windows ($J_x$ on the pairs whose right band
 is occupied), estimated with probes of covariance $v_q(G)$ on one $q$ per
 star. $v_q(G)$ is the GW run's own bare kernel, taken from the deck (`-i`
