@@ -45,6 +45,7 @@ struct alignas(2 * sizeof(real)) cplx { real x, y; };
 namespace kdft {
 
 template <int N> struct PlanOf { static constexpr Plan v = make_plan(N); };
+template <int N> struct RegPlanOf { static constexpr Plan v = make_reg_plan(N); };
 
 __device__ __forceinline__ cplx cfma(cplx a, cplx b, cplx c) {          // c + a*b
     return cplx{fma(a.x, b.x, fma(-a.y, b.y, c.x)), fma(a.x, b.y, fma(a.y, b.x, c.y))};
@@ -75,9 +76,44 @@ template <int N, int M> struct TwC {
 };
 template <int N, int M>
 __device__ __forceinline__ cplx twc(real sgn) { return cplx{TwC<N, M>::c, sgn * TwC<N, M>::s}; }
+template <int P, int M> struct RaderH {
+    static constexpr real re = real(rader_h(P, M, 0));
+    static constexpr real im = real(rader_h(P, M, 1));
+};
+// Multiply x by w_N^M = exp(sgn * 2 pi i M / N), folding quarter-turn twiddles to zero muls.
+template <int N, int M>
+__device__ __forceinline__ cplx apply_tw(cplx x, real sgn) {
+    constexpr int m = M % N;
+    if constexpr (m == 0) {
+        return x;
+    } else if constexpr (2 * m == N) {
+        return cplx{-x.x, -x.y};
+    } else if constexpr (4 * m == N) {
+        return cplx{-sgn * x.y, sgn * x.x};
+    } else if constexpr (4 * m == 3 * N) {
+        return cplx{sgn * x.y, -sgn * x.x};
+    } else if constexpr (8 * m == N) {
+        constexpr real c = TwC<8, 1>::c;
+        return cplx{c * (x.x - sgn * x.y), c * (x.y + sgn * x.x)};
+    } else if constexpr (8 * m == 3 * N) {
+        constexpr real c = TwC<8, 1>::c;
+        return cplx{c * (-x.x - sgn * x.y), c * (-x.y + sgn * x.x)};
+    } else if constexpr (8 * m == 5 * N) {
+        constexpr real c = TwC<8, 1>::c;
+        return cplx{c * (-x.x + sgn * x.y), c * (-x.y - sgn * x.x)};
+    } else if constexpr (8 * m == 7 * N) {
+        constexpr real c = TwC<8, 1>::c;
+        return cplx{c * (x.x + sgn * x.y), c * (x.y - sgn * x.x)};
+    } else {
+        return cmul(x, twc<N, m>(sgn));
+    }
+}
 
-// u <- DFT_R(u) in natural order, R a power of two <= 16: radix-2 decimation in time, the
-// trivial twiddles (m = 0, R/4) as swaps.
+// Forward declaration for Rader's prime-length butterfly calling line_reg<P - 1>.
+template <int N> __device__ __forceinline__ void line_reg(cplx* v, real sgn);
+
+// u <- DFT_R(u) in natural order, R a power of two <= 32: radix-2 decimation in time, trivial
+// quarter- and eighth-turn twiddles folded at compile time.
 template <int R>
 __device__ __forceinline__ void fft_pow2(cplx* u, real sgn) {
     if constexpr (R == 2) {
@@ -93,22 +129,82 @@ __device__ __forceinline__ void fft_pow2(cplx* u, real sgn) {
         fft_pow2<H>(o, sgn);
         sfor<0, H>([&](auto qi) {
             constexpr int q = decltype(qi)::value;
-            cplx t = o[q];
-            if constexpr (4 * q == R) t = cplx{-sgn * o[q].y, sgn * o[q].x};
-            else if constexpr (q != 0) t = cmul(o[q], twc<R, q>(sgn));
+            const cplx t = apply_tw<R, q>(o[q], sgn);
             u[q] = cplx{e[q].x + t.x, e[q].y + t.y};
             u[q + H] = cplx{e[q].x - t.x, e[q].y - t.y};
         });
     }
 }
-// u <- DFT_R(u): y_q = sum_r u_r w_R^{rq}, constant twiddles.  A power of two <= 16: fft_pow2.
-// An odd radix: the conjugate-pair form (X_q and X_{R-q} from the sums u_r + u_{R-r} and
-// differences u_r - u_{R-r} against one cos / sin each: half the direct sum's FMAs).  Any other
-// radix: the direct sum.
+// u <- DFT_R(u): y_q = sum_r u_r w_R^{rq}, constant twiddles.
+//   R in {2, 4, 8, 16, 32}: radix-2 DIT tree (fft_pow2).
+//   R == 3: Winograd 3-point butterfly (4 real muls/FMAs).
+//   R == 5: Winograd 5-point butterfly (12 real muls/FMAs).
+//   prime R >= 11: Rader's O(R log R) prime-length FFT via line_reg<R - 1>.
+//   other odd R (e.g. R == 7): conjugate-pair form (half the direct sum's FMAs).
+//   any other composite R (LDS stage path): direct sum.
 template <int R>
 __device__ __forceinline__ void bfly(cplx* u, real sgn) {
-    if constexpr (R == 2 || R == 4 || R == 8 || R == 16) {
+    if constexpr (R == 2 || R == 4 || R == 8 || R == 16 || R == 32) {
         fft_pow2<R>(u, sgn);
+    } else if constexpr (R == 3) {
+        constexpr real c1 = real(-0.5);
+        constexpr real s1 = TwC<3, 1>::s;
+        const cplx x0 = u[0];
+        const cplx t1{u[1].x + u[2].x, u[1].y + u[2].y};
+        const cplx t2{u[1].x - u[2].x, u[1].y - u[2].y};
+        const cplx m1{fma(c1, t1.x, x0.x), fma(c1, t1.y, x0.y)};
+        const cplx m2{s1 * t2.x, s1 * t2.y};
+        u[0] = cplx{x0.x + t1.x, x0.y + t1.y};
+        u[1] = cplx{m1.x - sgn * m2.y, m1.y + sgn * m2.x};
+        u[2] = cplx{m1.x + sgn * m2.y, m1.y - sgn * m2.x};
+    } else if constexpr (R == 5) {
+        constexpr real c_avg = real(-0.25);
+        constexpr real c_dif = real(0.5 * (trig2pi(1, 5, 0) - trig2pi(2, 5, 0)));  // sqrt(5)/4
+        constexpr real s1 = TwC<5, 1>::s;
+        constexpr real s2 = TwC<5, 2>::s;
+        const cplx x0 = u[0];
+        const cplx t1{u[1].x + u[4].x, u[1].y + u[4].y};
+        const cplx t2{u[2].x + u[3].x, u[2].y + u[3].y};
+        const cplx t3{u[1].x - u[4].x, u[1].y - u[4].y};
+        const cplx t4{u[2].x - u[3].x, u[2].y - u[3].y};
+        const cplx t5{t1.x + t2.x, t1.y + t2.y};
+        const cplx t6{t1.x - t2.x, t1.y - t2.y};
+        const cplx m1{fma(c_avg, t5.x, x0.x), fma(c_avg, t5.y, x0.y)};
+        const cplx m2{c_dif * t6.x, c_dif * t6.y};
+        const cplx a1{m1.x + m2.x, m1.y + m2.y};
+        const cplx a2{m1.x - m2.x, m1.y - m2.y};
+        const cplx d1{fma(s1, t3.x, s2 * t4.x), fma(s1, t3.y, s2 * t4.y)};
+        const cplx d2{fma(s2, t3.x, -s1 * t4.x), fma(s2, t3.y, -s1 * t4.y)};
+        u[0] = cplx{x0.x + t5.x, x0.y + t5.y};
+        u[1] = cplx{a1.x - sgn * d1.y, a1.y + sgn * d1.x};
+        u[4] = cplx{a1.x + sgn * d1.y, a1.y - sgn * d1.x};
+        u[2] = cplx{a2.x - sgn * d2.y, a2.y + sgn * d2.x};
+        u[3] = cplx{a2.x + sgn * d2.y, a2.y - sgn * d2.x};
+    } else if constexpr (R >= 11 && is_prime(R)) {
+        constexpr int M = R - 1;
+        constexpr int G = primitive_root(R);
+        cplx a[M];
+        sfor<0, M>([&](auto ri) {
+            constexpr int r = decltype(ri)::value;
+            a[r] = u[pow_mod(G, r, R)];
+        });
+        line_reg<M>(a, real(-1));
+        const cplx x0 = u[0];
+        const cplx y0{x0.x + a[0].x, x0.y + a[0].y};
+        sfor<0, M>([&](auto mi) {
+            constexpr int m = decltype(mi)::value;
+            constexpr int minv = (M - m) % M;
+            const cplx h = (sgn < real(0))
+                ? cplx{RaderH<R, m>::re, RaderH<R, m>::im}
+                : cplx{RaderH<R, minv>::re, -RaderH<R, minv>::im};
+            a[m] = cmul(a[m], h);
+        });
+        line_reg<M>(a, real(1));
+        u[0] = y0;
+        sfor<0, M>([&](auto qi) {
+            constexpr int q = decltype(qi)::value;
+            u[pow_mod(G, (M - q) % M, R)] = cplx{x0.x + a[q].x, x0.y + a[q].y};
+        });
     } else if constexpr (R % 2 == 1) {
         constexpr int H = (R - 1) / 2;
         cplx sp[H + 1], dm[H + 1];
@@ -148,7 +244,7 @@ __device__ __forceinline__ void bfly(cplx* u, real sgn) {
         for (int q = 0; q < R; ++q) u[q] = y[q];
     }
 }
-template <int R> struct IsPow2Bfly { static constexpr bool v = R == 2 || R == 4 || R == 8 || R == 16; };
+template <int R> struct IsPow2Bfly { static constexpr bool v = R == 2 || R == 4 || R == 8 || R == 16 || R == 32; };
 
 // The table w_N^m = exp(2 pi i m / N) of each group axis, laid out [GX | GY | GZ].
 template <int GX, int GY, int GZ, int NT>
@@ -288,36 +384,44 @@ __device__ __forceinline__ void line_dft(cplx* s, const cplx* tw, real sgn) {
     }
 }
 
-// The plan's stages on one line v[0..N) held in registers (natural order in and out): stage ST
-// with radix R, P = the earlier radices' product, M = N/R, the Stockham map of the LDS stage.
+// The register plan's stages on one line v[0..N) held in registers (natural order in and out):
+// stage ST with radix R, P = earlier radices' product, M = N/R (Stockham mixed-radix Cooley-Tukey).
 // Every index is a compile-time constant (sfor), so v stays in VGPRs and every twiddle is a
-// constant (TwC).  Radices above kRmax are not taken here (the register pass requires reg_ok).
+// compile-time constant (apply_tw / TwC / RaderH).  Single-stage transforms run in place on v.
 template <int N, int ST>
 __device__ __forceinline__ void reg_stages(cplx* v, real sgn) {
-    if constexpr (ST < PlanOf<N>::v.n) {
-        constexpr int R = PlanOf<N>::v.r[ST], P = PlanOf<N>::v.p[ST], M = N / R;
-        cplx y[N];
-        sfor<0, M>([&](auto ii) {
-            constexpr int i = decltype(ii)::value;
-            constexpr int k = i % P;
-            cplx u[R];
-            sfor<0, R>([&](auto ri) {
-                constexpr int r = decltype(ri)::value;
-                if constexpr (r > 0 && k > 0) u[r] = cmul(v[i + r * M], twc<N, (N / (P * R)) * r * k>(sgn));
-                else u[r] = v[i + r * M];
+    if constexpr (ST < RegPlanOf<N>::v.n) {
+        constexpr int R = RegPlanOf<N>::v.r[ST], P = RegPlanOf<N>::v.p[ST], M = N / R;
+        if constexpr (M == 1 && P == 1) {
+            bfly<R>(v, sgn);
+        } else {
+            cplx y[N];
+            sfor<0, M>([&](auto ii) {
+                constexpr int i = decltype(ii)::value;
+                constexpr int k = i % P;
+                cplx u[R];
+                sfor<0, R>([&](auto ri) {
+                    constexpr int r = decltype(ri)::value;
+                    if constexpr (r > 0 && k > 0) u[r] = apply_tw<N, (N / (P * R)) * r * k>(v[i + r * M], sgn);
+                    else u[r] = v[i + r * M];
+                });
+                bfly<R>(u, sgn);
+#pragma unroll
+                for (int q = 0; q < R; ++q) y[(i - k) * R + k + q * P] = u[q];
             });
-            bfly<R>(u, sgn);
 #pragma unroll
-            for (int q = 0; q < R; ++q) y[(i - k) * R + k + q * P] = u[q];
-        });
-#pragma unroll
-        for (int j = 0; j < N; ++j) v[j] = y[j];
+            for (int j = 0; j < N; ++j) v[j] = y[j];
+        }
         reg_stages<N, ST + 1>(v, sgn);
+    } else {
+        (void)v;
+        (void)sgn;
     }
 }
 template <int N>
 __device__ __forceinline__ void line_reg(cplx* v, real sgn) {
-    reg_stages<N, 0>(v, sgn);
+    if constexpr (N > 1) reg_stages<N, 0>(v, sgn);
+    else { (void)v; (void)sgn; }
 }
 
 // The group's unnormalised DFT, in place: sgn = +1 inverse (exp(+2 pi i)), -1 forward.

@@ -68,15 +68,16 @@ static int plan_no(int nkx, int nky, int nkz, int ns) {
 }
 
 struct Built { rtc::Function fn = nullptr; int no = 0; long long smem = 0; };
-using Key = std::tuple<int, int, int, int, int, int>;   // dev, nkx, nky, nkz, ns, centroid_major
+using Key = std::tuple<int, int, int, int, int, int, int>;   // dev, nkx, nky, nkz, ns, centroid_major, conj_close
 static std::mutex g_mu;
 static std::map<Key, Built> g_cache;
 static std::map<Key, std::string> g_fail;
 
-static ffi::Error build(int nkx, int nky, int nkz, int ns, int cm, std::string_view cache_dir, const Built** out) {
+static ffi::Error build(int nkx, int nky, int nkz, int ns, int cm, int conj_close,
+                        std::string_view cache_dir, const Built** out) {
     int dev = 0;
     LORRAX_GPU_CHECK(lrx::gpu::get_device(&dev));
-    const Key key{dev, nkx, nky, nkz, ns, cm};
+    const Key key{dev, nkx, nky, nkz, ns, cm, conj_close};
     std::lock_guard<std::mutex> lock(g_mu);
     if (auto it = g_cache.find(key); it != g_cache.end()) { *out = &it->second; return ffi::Error::Success(); }
     if (auto it = g_fail.find(key); it != g_fail.end()) return fail("kdft-kconv-parent-build", "(cached failure) " + it->second);
@@ -101,14 +102,15 @@ static ffi::Error build(int nkx, int nky, int nkz, int ns, int cm, std::string_v
                  "-DLRX_NX=" + std::to_string(nkx), "-DLRX_NY=" + std::to_string(nky), "-DLRX_NZ=" + std::to_string(nkz),
                  "-DLRX_NS=" + std::to_string(ns), "-DLRX_NO=" + std::to_string(no),
                  "-DLRX_NT=" + std::to_string(kThreads), "-DLRX_ZR=" + std::to_string(zr),
-                 "-DLRX_CM=" + std::to_string(cm)};
+                 "-DLRX_CM=" + std::to_string(cm),
+                 "-DLRX_CONJ_CLOSE=" + std::to_string(conj_close ? 1 : 0)};
     const std::string key_hex = rtc::hex16(rtc::key(prog, nullptr));
     const std::string dir(cache_dir);
     std::string path;
     if (!dir.empty()) {
         std::ostringstream name;
-        name << dir << "/kbox_m1_" << nkx << "x" << nky << "x" << nkz << "_ns" << ns << "_cm" << cm << "_"
-             << rtc::arch_tag(arch) << "_" << key_hex << rtc::kImageExt;
+        name << dir << "/kbox_m1_" << nkx << "x" << nky << "x" << nkz << "_ns" << ns << "_cm" << cm
+             << (conj_close ? "_cc" : "") << "_" << rtc::arch_tag(arch) << "_" << key_hex << rtc::kImageExt;
         path = name.str();
     }
     rtc::Image img;
@@ -122,23 +124,26 @@ static ffi::Error build(int nkx, int nky, int nkz, int ns, int cm, std::string_v
     b.no = no;
     b.smem = 2LL * ns * ns * no * 16 * lrx_kbox::Geometry{nkx, nky, nkz}.rs();
     if (!img.from_disk)
-        std::fprintf(stderr, "[kconv_kbox] " LRX_RTC_API " %s mode=1 kgrid=(%d,%d,%d) ns=%d cm=%d %s no=%d threads=%d "
+        std::fprintf(stderr, "[kconv_kbox] " LRX_RTC_API " %s mode=1 kgrid=(%d,%d,%d) ns=%d cm=%d%s %s no=%d threads=%d "
                      "lds=%lld B in %.1f ms%s\n", img.rebuilt_bad ? "rebuilt (cached image refused)" : "built", nkx, nky,
-                     nkz, ns, cm, arch.c_str(), no, kThreads, b.smem, img.ms, img.stored ? " (stored)" : "");
+                     nkz, ns, cm, conj_close ? " cc" : "", arch.c_str(), no, kThreads, b.smem, img.ms,
+                     img.stored ? " (stored)" : "");
     *out = &g_cache.emplace(key, b).first->second;
     return ffi::Error::Success();
 }
 
-static ffi::Error Parent(lrx::gpu::Stream stream, ffi::AnyBuffer Dl, ffi::AnyBuffer Dr, ffi::AnyBuffer irr,
-                         ffi::AnyBuffer sym, ffi::AnyBuffer left, ffi::AnyBuffer right, ffi::AnyBuffer L,
-                         ffi::AnyBuffer R, ffi::AnyBuffer q, ffi::AnyBuffer trs, ffi::AnyBuffer coef_l,
-                         ffi::AnyBuffer coef_r, ffi::Result<ffi::AnyBuffer> U, int64_t nkx, int64_t nky, int64_t nkz,
-                         double scale, int64_t centroid_major, ffi::Span<const int64_t> perm_l,
-                         ffi::Span<const int64_t> phase_l, ffi::Span<const int64_t> perm_r,
-                         ffi::Span<const int64_t> phase_r, std::string_view cubin_dir) {
+static ffi::Error ParentImpl(lrx::gpu::Stream stream, ffi::AnyBuffer Dl, ffi::AnyBuffer Dr, ffi::AnyBuffer irr,
+                             ffi::AnyBuffer sym, ffi::AnyBuffer left, ffi::AnyBuffer right, ffi::AnyBuffer L,
+                             ffi::AnyBuffer R, ffi::AnyBuffer q, ffi::AnyBuffer trs, ffi::AnyBuffer coef_l,
+                             ffi::AnyBuffer coef_r, ffi::Result<ffi::AnyBuffer> U, int64_t nkx, int64_t nky,
+                             int64_t nkz, double scale, int64_t centroid_major, int64_t conj_close,
+                             ffi::Span<const int64_t> perm_l, ffi::Span<const int64_t> phase_l,
+                             ffi::Span<const int64_t> perm_r, ffi::Span<const int64_t> phase_r,
+                             std::string_view cubin_dir) {
     auto bad = [](const std::string& why) { return fail("kdft-kconv-parent-operands", why, ffi::ErrorCode::kInvalidArgument); };
+    if (conj_close != 0 && conj_close != 1) return bad("want conj_close in {0, 1}");
     if (nkx < 1 || nky < 1 || nkz < 1 || nkx > kAxisMax || nky > kAxisMax || nkz > kAxisMax)
-        return fail("kdft-axis", "want every k axis in [1, " + std::to_string(kAxisMax) + "] (direct DFT); the router "
+        return fail("kdft-axis", "want every k axis in [1, " + std::to_string(kAxisMax) + "] (mixed-radix FFT); the router "
                     "keeps longer axes on XLA", ffi::ErrorCode::kInvalidArgument);
     const int64_t nk = nkx * nky * nkz;
     const auto C128 = ffi::DataType::C128;
@@ -188,7 +193,7 @@ static ffi::Error Parent(lrx::gpu::Stream stream, ffi::AnyBuffer Dl, ffi::AnyBuf
     if (g.ncols == 0) return ffi::Error::Success();
     const Built* b = nullptr;
     FFI_RETURN_IF_ERROR(build(static_cast<int>(nkx), static_cast<int>(nky), static_cast<int>(nkz), static_cast<int>(ns),
-                              static_cast<int>(centroid_major), cubin_dir, &b));
+                              static_cast<int>(centroid_major), static_cast<int>(conj_close), cubin_dir, &b));
     const void* ap = Dl.untyped_data();
     const void* bp = Dr.untyped_data();
     void* up = U->untyped_data();
@@ -199,6 +204,17 @@ static ffi::Error Parent(lrx::gpu::Stream stream, ffi::AnyBuffer Dl, ffi::AnyBuf
                                                          args, nullptr);
     if (r != rtc::kOk) return fail("kdft-kconv-parent-launch", LRX_MODULE_API "ModuleLaunchKernel: " + rtc::err_string(r));
     return ffi::Error::Success();
+}
+
+static ffi::Error Parent(lrx::gpu::Stream stream, ffi::AnyBuffer Dl, ffi::AnyBuffer Dr, ffi::AnyBuffer irr,
+                         ffi::AnyBuffer sym, ffi::AnyBuffer left, ffi::AnyBuffer right, ffi::AnyBuffer L,
+                         ffi::AnyBuffer R, ffi::AnyBuffer q, ffi::AnyBuffer trs, ffi::AnyBuffer coef_l,
+                         ffi::AnyBuffer coef_r, ffi::Result<ffi::AnyBuffer> U, int64_t nkx, int64_t nky, int64_t nkz,
+                         double scale, int64_t centroid_major, ffi::Span<const int64_t> perm_l,
+                         ffi::Span<const int64_t> phase_l, ffi::Span<const int64_t> perm_r,
+                         ffi::Span<const int64_t> phase_r, std::string_view cubin_dir) {
+    return ParentImpl(stream, Dl, Dr, irr, sym, left, right, L, R, q, trs, coef_l, coef_r, U,
+                      nkx, nky, nkz, scale, centroid_major, 0, perm_l, phase_l, perm_r, phase_r, cubin_dir);
 }
 
 }  // namespace lorrax_ffi::kbox_parent
@@ -225,6 +241,35 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<int64_t>("nkz")
         .Attr<double>("scale")
         .Attr<int64_t>("centroid_major")
+        .Attr<xla::ffi::Span<const int64_t>>("perm_l")
+        .Attr<xla::ffi::Span<const int64_t>>("phase_l")
+        .Attr<xla::ffi::Span<const int64_t>>("perm_r")
+        .Attr<xla::ffi::Span<const int64_t>>("phase_r")
+        .Attr<std::string_view>("cubin_dir"));
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    KDftKconvParentConjFfi, lorrax_ffi::kbox_parent::ParentImpl,
+    xla::ffi::Ffi::Bind()
+        .Ctx<xla::ffi::PlatformStream<lrx::gpu::Stream>>()
+        .Arg<xla::ffi::AnyBuffer>()
+        .Arg<xla::ffi::AnyBuffer>()
+        .Arg<xla::ffi::AnyBuffer>()
+        .Arg<xla::ffi::AnyBuffer>()
+        .Arg<xla::ffi::AnyBuffer>()
+        .Arg<xla::ffi::AnyBuffer>()
+        .Arg<xla::ffi::AnyBuffer>()
+        .Arg<xla::ffi::AnyBuffer>()
+        .Arg<xla::ffi::AnyBuffer>()
+        .Arg<xla::ffi::AnyBuffer>()
+        .Arg<xla::ffi::AnyBuffer>()
+        .Arg<xla::ffi::AnyBuffer>()
+        .Ret<xla::ffi::AnyBuffer>()
+        .Attr<int64_t>("nkx")
+        .Attr<int64_t>("nky")
+        .Attr<int64_t>("nkz")
+        .Attr<double>("scale")
+        .Attr<int64_t>("centroid_major")
+        .Attr<int64_t>("conj_close")
         .Attr<xla::ffi::Span<const int64_t>>("perm_l")
         .Attr<xla::ffi::Span<const int64_t>>("phase_l")
         .Attr<xla::ffi::Span<const int64_t>>("perm_r")

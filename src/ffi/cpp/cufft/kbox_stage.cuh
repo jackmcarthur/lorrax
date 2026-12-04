@@ -206,11 +206,10 @@ __device__ __forceinline__ void cp_async_wait_all() { asm volatile("cp.async.wai
 #endif
 
 #if LRX_KBOX_DIRECT_DFT
-// The kdft line transform: out[m] = sum_j in[j] w^(m j), w = exp(-+2 pi i / N), N*N FMAs per line.
-// The twiddles are compile-time constants (Tw<N, M>), so after the template unroll each product
-// is an FMA against an immediate: no table, no LDS, no barrier.  cos and sin of 2 pi M / N are
-// reduced to an octant (exact 0 and +-1 on the axes) and summed as Taylor series on |x| <= pi/4
-// (14 terms; error about one ulp), so a twiddle is as accurate as the kdft table's sincospi.
+// The ROCm/kdft register line FFT: O(N log N) compile-time mixed-radix Stockham Cooley-Tukey
+// ({2, 3, 4, 5, 8, 16, 32} + conjugate-pair {7} + Rader prime {11, 13, 17, 19, 23, 29, 31, 37})
+// with compile-time constant twiddles (Tw<N, M>, RaderH<P, M>) and folded quarter/eighth turns:
+// no table, no LDS, no barrier, and zero O(N^2) direct DFT fallback across all N <= 40.
 namespace dft {
 constexpr double sin_series(double x) {
     double t = x, s = x;
@@ -226,6 +225,7 @@ constexpr double cos_series(double x) {
 // the quadrant angle (pi / 2) r / n, folded to [0, pi/4] by the complement when 2r > n.
 constexpr double tw(int m, int n, bool want_sin) {
     m %= n;
+    if (m < 0) m += n;
     const int q = (4 * m) / n, r = 4 * m - q * n;
     const bool fold = 2 * r > n;
     const double x = 3.14159265358979323846 * double(fold ? n - r : r) / double(2 * n);
@@ -248,27 +248,276 @@ struct For {                                                  // f(Int<I>{}), ..
         if constexpr (I < E) { f(Int<I>{}); For<I + 1, E>::run(f); }
     }
 };
+constexpr int smallest_factor(int n) {
+    for (int f = 2; f * f <= n; ++f)
+        if (n % f == 0) return f;
+    return n;
+}
+constexpr bool is_prime(int n) { return n >= 2 && smallest_factor(n) == n; }
+constexpr int pow_mod(int base, int exp, int mod) {
+    int res = 1;
+    base %= mod;
+    while (exp > 0) {
+        if (exp & 1) res = (res * base) % mod;
+        base = (base * base) % mod;
+        exp >>= 1;
+    }
+    return res;
+}
+constexpr int primitive_root(int p) {
+    const int phi = p - 1;
+    for (int g = 2; g < p; ++g) {
+        bool ok = true;
+        for (int d = 2; d * d <= phi; ++d) {
+            if (phi % d == 0) {
+                if (pow_mod(g, phi / d, p) == 1 || pow_mod(g, d, p) == 1) { ok = false; break; }
+            }
+        }
+        if (ok) return g;
+    }
+    return 1;
+}
+constexpr double rader_h(int P, int m, bool want_im) {
+    const int M = P - 1;
+    if (m == 0) return want_im ? 0.0 : -1.0 / double(M);
+    const int g = primitive_root(P);
+    double re = 0.0, im = 0.0;
+    for (int k = 0; k < M; ++k) {
+        const int gp = pow_mod(g, (M - k) % M, P);
+        const double ca = tw(gp, P, false), sa = tw(gp, P, true);
+        const double cb = tw((m * k) % M, M, false), sb = tw((m * k) % M, M, true);
+        re += ca * cb - sa * sb;
+        im += -(ca * sb + sa * cb);
+    }
+    return (want_im ? im : re) / double(M);
+}
+template <int P, int M>
+struct RaderH {
+    static constexpr double re = rader_h(P, M, false), im = rader_h(P, M, true);
+};
+constexpr int kMaxStages = 8;
+struct Plan { int n; int r[kMaxStages]; int p[kMaxStages]; };
+constexpr Plan make_plan(int N) {
+    Plan pl{0, {}, {}};
+    if (N <= 1) return pl;
+    if ((N & (N - 1)) == 0 && N <= 32) {
+        pl.n = 1; pl.r[0] = N; pl.p[0] = 1;
+        return pl;
+    }
+    int rad[kMaxStages] = {};
+    int nr = 0, m = N;
+    while ((m & 15) == 0) { rad[nr++] = 16; m /= 16; }
+    while ((m & 7) == 0)  { rad[nr++] = 8;  m /= 8;  }
+    while ((m & 3) == 0)  { rad[nr++] = 4;  m /= 4;  }
+    while ((m & 1) == 0)  { rad[nr++] = 2;  m /= 2;  }
+    while (m % 5 == 0)    { rad[nr++] = 5;  m /= 5;  }
+    while (m % 3 == 0)    { rad[nr++] = 3;  m /= 3;  }
+    while (m % 7 == 0)    { rad[nr++] = 7;  m /= 7;  }
+    while (m > 1) { const int f = smallest_factor(m); rad[nr++] = f; m /= f; }
+    for (int a = 0; a < nr; ++a)
+        for (int b = a + 1; b < nr; ++b)
+            if (rad[b] > rad[a]) { const int t = rad[a]; rad[a] = rad[b]; rad[b] = t; }
+    int prod = 1;
+    for (int a = 0; a < nr; ++a) { pl.r[a] = rad[a]; pl.p[a] = prod; prod *= rad[a]; }
+    pl.n = nr;
+    return pl;
+}
+template <int N> struct PlanOf { static constexpr Plan v = make_plan(N); };
+template <class R> struct Cplx { R x, y; };
+template <class R>
+__device__ __forceinline__ Cplx<R> cmul(Cplx<R> a, Cplx<R> b) {
+    return Cplx<R>{fma(a.x, b.x, -a.y * b.y), fma(a.x, b.y, a.y * b.x)};
+}
+template <int N, int M, class R>
+__device__ __forceinline__ Cplx<R> apply_tw(Cplx<R> x, R sgn) {
+    constexpr int m = M % N;
+    if constexpr (m == 0) {
+        return x;
+    } else if constexpr (2 * m == N) {
+        return Cplx<R>{-x.x, -x.y};
+    } else if constexpr (4 * m == N) {
+        return Cplx<R>{-sgn * x.y, sgn * x.x};
+    } else if constexpr (4 * m == 3 * N) {
+        return Cplx<R>{sgn * x.y, -sgn * x.x};
+    } else if constexpr (8 * m == N) {
+        constexpr R c = R(Tw<8, 1>::c);
+        return Cplx<R>{c * (x.x - sgn * x.y), c * (x.y + sgn * x.x)};
+    } else if constexpr (8 * m == 3 * N) {
+        constexpr R c = R(Tw<8, 1>::c);
+        return Cplx<R>{c * (-x.x - sgn * x.y), c * (-x.y + sgn * x.x)};
+    } else if constexpr (8 * m == 5 * N) {
+        constexpr R c = R(Tw<8, 1>::c);
+        return Cplx<R>{c * (-x.x + sgn * x.y), c * (-x.y - sgn * x.x)};
+    } else if constexpr (8 * m == 7 * N) {
+        constexpr R c = R(Tw<8, 1>::c);
+        return Cplx<R>{c * (x.x + sgn * x.y), c * (x.y - sgn * x.x)};
+    } else {
+        return cmul(x, Cplx<R>{R(Tw<N, m>::c), sgn * R(Tw<N, m>::s)});
+    }
+}
+template <int N, class R> __device__ __forceinline__ void line_reg(Cplx<R>* v, R sgn);
+template <int RAD, class R>
+__device__ __forceinline__ void fft_pow2(Cplx<R>* u, R sgn) {
+    if constexpr (RAD == 2) {
+        const Cplx<R> a = u[0], b = u[1];
+        u[0] = Cplx<R>{a.x + b.x, a.y + b.y};
+        u[1] = Cplx<R>{a.x - b.x, a.y - b.y};
+    } else if constexpr (RAD > 2) {
+        constexpr int H = RAD / 2;
+        Cplx<R> e[H], o[H];
+#pragma unroll
+        for (int j = 0; j < H; ++j) { e[j] = u[2 * j]; o[j] = u[2 * j + 1]; }
+        fft_pow2<H>(e, sgn);
+        fft_pow2<H>(o, sgn);
+        For<0, H>::run([&](auto qi) {
+            constexpr int q = decltype(qi)::value;
+            const Cplx<R> t = apply_tw<RAD, q>(o[q], sgn);
+            u[q] = Cplx<R>{e[q].x + t.x, e[q].y + t.y};
+            u[q + H] = Cplx<R>{e[q].x - t.x, e[q].y - t.y};
+        });
+    }
+}
+template <int RAD, class R>
+__device__ __forceinline__ void bfly(Cplx<R>* u, R sgn) {
+    if constexpr (RAD == 2 || RAD == 4 || RAD == 8 || RAD == 16 || RAD == 32) {
+        fft_pow2<RAD>(u, sgn);
+    } else if constexpr (RAD == 3) {
+        constexpr R c1 = R(-0.5), s1 = R(Tw<3, 1>::s);
+        const Cplx<R> x0 = u[0];
+        const Cplx<R> t1{u[1].x + u[2].x, u[1].y + u[2].y};
+        const Cplx<R> t2{u[1].x - u[2].x, u[1].y - u[2].y};
+        const Cplx<R> m1{fma(c1, t1.x, x0.x), fma(c1, t1.y, x0.y)};
+        const Cplx<R> m2{s1 * t2.x, s1 * t2.y};
+        u[0] = Cplx<R>{x0.x + t1.x, x0.y + t1.y};
+        u[1] = Cplx<R>{m1.x - sgn * m2.y, m1.y + sgn * m2.x};
+        u[2] = Cplx<R>{m1.x + sgn * m2.y, m1.y - sgn * m2.x};
+    } else if constexpr (RAD == 5) {
+        constexpr R c_avg = R(-0.25);
+        constexpr R c_dif = R(0.5 * (tw(1, 5, false) - tw(2, 5, false)));
+        constexpr R s1 = R(Tw<5, 1>::s), s2 = R(Tw<5, 2>::s);
+        const Cplx<R> x0 = u[0];
+        const Cplx<R> t1{u[1].x + u[4].x, u[1].y + u[4].y};
+        const Cplx<R> t2{u[2].x + u[3].x, u[2].y + u[3].y};
+        const Cplx<R> t3{u[1].x - u[4].x, u[1].y - u[4].y};
+        const Cplx<R> t4{u[2].x - u[3].x, u[2].y - u[3].y};
+        const Cplx<R> t5{t1.x + t2.x, t1.y + t2.y};
+        const Cplx<R> t6{t1.x - t2.x, t1.y - t2.y};
+        const Cplx<R> m1{fma(c_avg, t5.x, x0.x), fma(c_avg, t5.y, x0.y)};
+        const Cplx<R> m2{c_dif * t6.x, c_dif * t6.y};
+        const Cplx<R> a1{m1.x + m2.x, m1.y + m2.y};
+        const Cplx<R> a2{m1.x - m2.x, m1.y - m2.y};
+        const Cplx<R> d1{fma(s1, t3.x, s2 * t4.x), fma(s1, t3.y, s2 * t4.y)};
+        const Cplx<R> d2{fma(s2, t3.x, -s1 * t4.x), fma(s2, t3.y, -s1 * t4.y)};
+        u[0] = Cplx<R>{x0.x + t5.x, x0.y + t5.y};
+        u[1] = Cplx<R>{a1.x - sgn * d1.y, a1.y + sgn * d1.x};
+        u[4] = Cplx<R>{a1.x + sgn * d1.y, a1.y - sgn * d1.x};
+        u[2] = Cplx<R>{a2.x - sgn * d2.y, a2.y + sgn * d2.x};
+        u[3] = Cplx<R>{a2.x + sgn * d2.y, a2.y - sgn * d2.x};
+    } else if constexpr (RAD >= 11 && is_prime(RAD)) {
+        constexpr int M = RAD - 1;
+        constexpr int G = primitive_root(RAD);
+        Cplx<R> a[M];
+        For<0, M>::run([&](auto ri) {
+            constexpr int r = decltype(ri)::value;
+            a[r] = u[pow_mod(G, r, RAD)];
+        });
+        line_reg<M>(a, R(-1));
+        const Cplx<R> x0 = u[0];
+        const Cplx<R> y0{x0.x + a[0].x, x0.y + a[0].y};
+        For<0, M>::run([&](auto mi) {
+            constexpr int m = decltype(mi)::value;
+            constexpr int minv = (M - m) % M;
+            const Cplx<R> h = (sgn < R(0))
+                ? Cplx<R>{R(RaderH<RAD, m>::re), R(RaderH<RAD, m>::im)}
+                : Cplx<R>{R(RaderH<RAD, minv>::re), -R(RaderH<RAD, minv>::im)};
+            a[m] = cmul(a[m], h);
+        });
+        line_reg<M>(a, R(1));
+        u[0] = y0;
+        For<0, M>::run([&](auto qi) {
+            constexpr int q = decltype(qi)::value;
+            u[pow_mod(G, (M - q) % M, RAD)] = Cplx<R>{x0.x + a[q].x, x0.y + a[q].y};
+        });
+    } else {
+        // Conjugate-pair butterfly for small odd prime radix (RAD == 7).
+        constexpr int H = (RAD - 1) / 2;
+        Cplx<R> sp[H + 1], dm[H + 1];
+        Cplx<R> y0 = u[0];
+#pragma unroll
+        for (int r = 1; r <= H; ++r) {
+            sp[r] = Cplx<R>{u[r].x + u[RAD - r].x, u[r].y + u[RAD - r].y};
+            dm[r] = Cplx<R>{u[r].x - u[RAD - r].x, u[r].y - u[RAD - r].y};
+            y0 = Cplx<R>{y0.x + sp[r].x, y0.y + sp[r].y};
+        }
+        const Cplx<R> x0 = u[0];
+        For<1, H + 1>::run([&](auto qi) {
+            constexpr int q = decltype(qi)::value;
+            Cplx<R> A = x0, D{R(0), R(0)};
+            For<1, H + 1>::run([&](auto ri) {
+                constexpr int r = decltype(ri)::value;
+                constexpr int m = (r * q) % RAD;
+                A = Cplx<R>{fma(sp[r].x, R(Tw<RAD, m>::c), A.x), fma(sp[r].y, R(Tw<RAD, m>::c), A.y)};
+                D = Cplx<R>{fma(dm[r].x, R(Tw<RAD, m>::s), D.x), fma(dm[r].y, R(Tw<RAD, m>::s), D.y)};
+            });
+            u[q] = Cplx<R>{A.x - sgn * D.y, A.y + sgn * D.x};
+            u[RAD - q] = Cplx<R>{A.x + sgn * D.y, A.y - sgn * D.x};
+        });
+        u[0] = y0;
+    }
+}
+template <int N, int ST, class R>
+__device__ __forceinline__ void reg_stages(Cplx<R>* v, R sgn) {
+    if constexpr (ST < PlanOf<N>::v.n) {
+        constexpr int RAD = PlanOf<N>::v.r[ST], P = PlanOf<N>::v.p[ST], M = N / RAD;
+        if constexpr (M == 1 && P == 1) {
+            bfly<RAD>(v, sgn);
+        } else {
+            Cplx<R> y[N];
+            For<0, M>::run([&](auto ii) {
+                constexpr int i = decltype(ii)::value;
+                constexpr int k = i % P;
+                Cplx<R> u[RAD];
+                For<0, RAD>::run([&](auto ri) {
+                    constexpr int r = decltype(ri)::value;
+                    if constexpr (r > 0 && k > 0) u[r] = apply_tw<N, (N / (P * RAD)) * r * k>(v[i + r * M], sgn);
+                    else u[r] = v[i + r * M];
+                });
+                bfly<RAD>(u, sgn);
+#pragma unroll
+                for (int q = 0; q < RAD; ++q) y[(i - k) * RAD + k + q * P] = u[q];
+            });
+#pragma unroll
+            for (int j = 0; j < N; ++j) v[j] = y[j];
+        }
+        reg_stages<N, ST + 1>(v, sgn);
+    } else {
+        (void)v;
+        (void)sgn;
+    }
+}
+template <int N, class R>
+__device__ __forceinline__ void line_reg(Cplx<R>* v, R sgn) {
+    if constexpr (N > 1) reg_stages<N, 0>(v, sgn);
+    else { (void)v; (void)sgn; }
+}
 }  // namespace dft
 
 template <int N, int Arch, fft_direction Dir, class C>
 __device__ __forceinline__ void line_fft(C* p, int stride) {
-    using R = decltype(C::x);
-    constexpr double sg = Dir == fft_direction::forward ? -1.0 : 1.0;
-    R ix[N], iy[N];
+    if constexpr (N <= 1) {
+        (void)p;
+        (void)stride;
+        return;
+    } else {
+        using R = decltype(C::x);
+        constexpr R sg = R(Dir == fft_direction::forward ? -1.0 : 1.0);
+        dft::Cplx<R> v[N];
 #pragma unroll
-    for (int e = 0; e < N; ++e) { ix[e] = p[e * stride].x; iy[e] = p[e * stride].y; }
-    dft::For<0, N>::run([&](auto m) {
-        constexpr int Mo = decltype(m)::value;
-        R ax = 0, ay = 0;
-        dft::For<0, N>::run([&](auto j) {
-            constexpr int J = decltype(j)::value;
-            constexpr R wx = R(dft::Tw<N, (Mo * J) % N>::c), wy = R(sg * dft::Tw<N, (Mo * J) % N>::s);
-            ax = fma(ix[J], wx, fma(-iy[J], wy, ax));
-            ay = fma(ix[J], wy, fma(iy[J], wx, ay));
-        });
-        p[Mo * stride].x = ax;
-        p[Mo * stride].y = ay;
-    });
+        for (int e = 0; e < N; ++e) { v[e].x = p[e * stride].x; v[e].y = p[e * stride].y; }
+        dft::line_reg<N>(v, sg);
+#pragma unroll
+        for (int e = 0; e < N; ++e) { p[e * stride].x = v[e].x; p[e * stride].y = v[e].y; }
+    }
 }
 #else
 template <int N, int Arch, cufftdx::fft_direction Dir, class C>
@@ -364,8 +613,7 @@ __device__ __forceinline__ void plane_zy(C* sm) {
     __syncthreads();
 }
 
-// ---- the fused tiles' pair order and tables (CUDA modes 7 and 11) -------------------------------
-#if !LRX_KBOX_DIRECT_DFT
+// ---- the fused tiles' pair order and tables (CUDA & ROCm modes 7 and 11) ----------------------
 // Pair q of nrow block rows x my right centroids in blocks of kOBX rows x kOBY right centroids, the
 // right centroid fastest -> (row r from the first live row, right centroid y).  A symmetry star's
 // sources are the pair's orbit images, so the blocks of a wave of tiles share their parent sources
@@ -411,7 +659,6 @@ __device__ __forceinline__ void load_ns(const int* __restrict__ p, int (&v)[NS])
     }
 #endif
 }
-#endif
 
 // The staged tile as a direct Load writes it: v(k, j) is element k of tile column j.
 template <int NX, int NY, int NZ, class C>

@@ -26,12 +26,39 @@ constexpr int kRmax = 16;        // whole-butterfly radix bound (R outputs in re
 constexpr int kStageCost = 4;    // a stage's fixed cost (LDS round trip + 2 barriers), in FMAs/point
 constexpr int kChunk = 8;        // outputs per work item of a radix above kRmax
 constexpr int kMaxStages = 8;
-constexpr int kRegMax = 32;      // longest axis the register line DFT holds (line_reg, kdft_core.h)
+constexpr int kRegMax = 40;      // longest axis the register line DFT holds (line_reg, kdft_core.h)
 
 LRX_HD constexpr int smallest_factor(int n) {
     for (int f = 2; f * f <= n; ++f)
         if (n % f == 0) return f;
     return n;
+}
+LRX_HD constexpr bool is_prime(int n) {
+    return n >= 2 && smallest_factor(n) == n;
+}
+LRX_HD constexpr int pow_mod(int base, int exp, int mod) {
+    int res = 1;
+    base %= mod;
+    while (exp > 0) {
+        if (exp & 1) res = (res * base) % mod;
+        base = (base * base) % mod;
+        exp >>= 1;
+    }
+    return res;
+}
+// Smallest primitive root modulo an odd prime p (used by Rader's prime-length FFT in line_reg).
+LRX_HD constexpr int primitive_root(int p) {
+    const int phi = p - 1;
+    for (int g = 2; g < p; ++g) {
+        bool ok = true;
+        for (int d = 2; d * d <= phi; ++d) {
+            if (phi % d == 0) {
+                if (pow_mod(g, phi / d, p) == 1 || pow_mod(g, d, p) == 1) { ok = false; break; }
+            }
+        }
+        if (ok) return g;
+    }
+    return 1;
 }
 // Work per point of one radix-R butterfly, in complex FMAs: the FFT-structured radices 2, 4, 8, 16
 // (kdft_core.h bfly) take log-depth add/sub trees with constant twiddles; any other radix the
@@ -85,6 +112,45 @@ LRX_HD constexpr Plan make_plan(int N) {
     pl.n = nb + ns;
     return pl;
 }
+// Register-only Stockham mixed-radix plan (zero LDS/barrier stage penalty): factors N into
+// FFT-structured radices {32, 16, 8, 4, 2, 5, 3, 7} plus Rader primes (> 7), largest first so
+// stage 0 (P = 1) has zero inter-stage twiddles.  Covers every N in [1, kRegMax] in O(N log N).
+LRX_HD constexpr Plan make_reg_plan(int N) {
+    Plan pl{0, {}, {}};
+    if (N <= 1) return pl;
+    if ((N & (N - 1)) == 0 && N <= 32) {
+        pl.n = 1;
+        pl.r[0] = N;
+        pl.p[0] = 1;
+        return pl;
+    }
+    int rad[kMaxStages] = {};
+    int nr = 0;
+    int m = N;
+    while ((m & 15) == 0) { rad[nr++] = 16; m /= 16; }
+    while ((m & 7) == 0)  { rad[nr++] = 8;  m /= 8;  }
+    while ((m & 3) == 0)  { rad[nr++] = 4;  m /= 4;  }
+    while ((m & 1) == 0)  { rad[nr++] = 2;  m /= 2;  }
+    while (m % 5 == 0)    { rad[nr++] = 5;  m /= 5;  }
+    while (m % 3 == 0)    { rad[nr++] = 3;  m /= 3;  }
+    while (m % 7 == 0)    { rad[nr++] = 7;  m /= 7;  }
+    while (m > 1) {
+        const int f = smallest_factor(m);
+        rad[nr++] = f;
+        m /= f;
+    }
+    for (int a = 0; a < nr; ++a)
+        for (int b = a + 1; b < nr; ++b)
+            if (rad[b] > rad[a]) { const int t = rad[a]; rad[a] = rad[b]; rad[b] = t; }
+    int prod = 1;
+    for (int a = 0; a < nr; ++a) {
+        pl.r[a] = rad[a];
+        pl.p[a] = prod;
+        prod *= rad[a];
+    }
+    pl.n = nr;
+    return pl;
+}
 // cos and sin of 2 pi m / n at compile time (the constant twiddles of kdft_core.h's butterflies
 // and register DFT): m reduced mod n and to the nearest quadrant exactly in integers, so the
 // series argument is |x| <= pi/4 and its error is a few ulp, independent of m and n.
@@ -106,6 +172,22 @@ LRX_HD constexpr double trig2pi(long long m, long long n, int want_sin) {
     const double c = qq == 0 ? cs : qq == 1 ? -sn : qq == 2 ? -cs : sn;
     const double s = qq == 0 ? sn : qq == 1 ? cs : qq == 2 ? -sn : -cs;
     return want_sin ? s : c;
+}
+// Forward DFT (scaled by 1/M) of Rader's chirp h[k] = exp(-2 pi i g^(-k) / P), M = P - 1.
+LRX_HD constexpr double rader_h(int P, int m, int want_im) {
+    const int M = P - 1;
+    if (m == 0) return want_im ? 0.0 : -1.0 / double(M);
+    const int g = primitive_root(P);
+    double re = 0.0, im = 0.0;
+    for (int k = 0; k < M; ++k) {
+        const int gp = pow_mod(g, (M - k) % M, P);
+        const double ca = trig2pi(gp, P, 0), sa = trig2pi(gp, P, 1);
+        const double cb = trig2pi(static_cast<long long>(m) * k, M, 0);
+        const double sb = trig2pi(static_cast<long long>(m) * k, M, 1);
+        re += ca * cb - sa * sb;
+        im += -(ca * sb + sa * cb);
+    }
+    return (want_im ? im : re) / double(M);
 }
 // Whether an axis of length n takes the register line DFT: n <= kRegMax and every radix <= kRmax.
 LRX_HD constexpr bool reg_ok(int n) {

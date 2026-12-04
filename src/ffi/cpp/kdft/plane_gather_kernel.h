@@ -40,75 +40,21 @@ constexpr int PS = NB * LD, GS = ROWS * NC;
 template <int N, int N1, int N2>
 __device__ __forceinline__ int slot(int k) { return (N2 * (k % N1) + N1 * (k % N2)) % N; }
 
-// The factor-line transform, forward, in registers: for M = R Q with R the largest divisor <= sqrt(M)
-// (R = 1: M prime, the direct DFT) one Cooley-Tukey step, R direct Q-point DFTs of x[R q + r], the
-// twiddles w_M^(r k2), then Q direct R-point DFTs: X[k2 + Q k1] = sum_r w_R^(r k1) w_M^(r k2) Y_r[k2].
-// M (R + Q) complex products instead of M^2 (25: 250 for 625, 27: 324 for 729, 32: 384 for 1024); every
-// twiddle a compile-time constant of the k-box stage (lrx_kbox::dft::Tw), as cuFFTDx's thread FFT
-// specialises its line at JIT time on CUDA.
-template <int M>
-struct LineSplit {
-    static constexpr int pick() { int r = 1; for (int d = 2; d * d <= M; ++d) if (M % d == 0) r = d; return r; }
-    static constexpr int R = pick(), Q = M / R;
-};
+// The factor-line transform, forward, in registers: delegates to kbox_stage.cuh's O(M log M)
+// mixed-radix Cooley-Tukey / Winograd / Rader line_fft (no O(M^2) direct DFTs).
 template <int M>
 __device__ __forceinline__ void line_fft(double* ix, double* iy) {
-    namespace dft = lrx_kbox::dft;
-    constexpr int R = LineSplit<M>::R, Q = LineSplit<M>::Q;
-    if constexpr (R == 1) {
-        double ox[M], oy[M];
-        dft::For<0, M>::run([&](auto m) {
-            constexpr int Mo = decltype(m)::value;
-            double ax = 0, ay = 0;
-            dft::For<0, M>::run([&](auto j) {
-                constexpr int J = decltype(j)::value;
-                constexpr double wx = dft::Tw<M, (Mo * J) % M>::c, wy = -dft::Tw<M, (Mo * J) % M>::s;
-                ax = fma(ix[J], wx, fma(-iy[J], wy, ax));
-                ay = fma(ix[J], wy, fma(iy[J], wx, ay));
-            });
-            ox[Mo] = ax;
-            oy[Mo] = ay;
-        });
-#pragma unroll
-        for (int e = 0; e < M; ++e) { ix[e] = ox[e]; iy[e] = oy[e]; }
+    if constexpr (M <= 1) {
+        (void)ix;
+        (void)iy;
+        return;
     } else {
-        double yx[M], yy[M];                     // Y_r[k2] at r Q + k2, twiddled
-        dft::For<0, R>::run([&](auto r_) {
-            constexpr int Rr = decltype(r_)::value;
-            dft::For<0, Q>::run([&](auto k_) {
-                constexpr int K2 = decltype(k_)::value;
-                double ax = 0, ay = 0;
-                dft::For<0, Q>::run([&](auto q_) {
-                    constexpr int Qq = decltype(q_)::value;
-                    constexpr double wx = dft::Tw<Q, (Qq * K2) % Q>::c, wy = -dft::Tw<Q, (Qq * K2) % Q>::s;
-                    ax = fma(ix[R * Qq + Rr], wx, fma(-iy[R * Qq + Rr], wy, ax));
-                    ay = fma(ix[R * Qq + Rr], wy, fma(iy[R * Qq + Rr], wx, ay));
-                });
-                if constexpr ((Rr * K2) % M != 0) {
-                    constexpr double tx = dft::Tw<M, (Rr * K2) % M>::c, ty = -dft::Tw<M, (Rr * K2) % M>::s;
-                    const double bx = ax * tx - ay * ty, by = ax * ty + ay * tx;
-                    ax = bx;
-                    ay = by;
-                }
-                yx[Rr * Q + K2] = ax;
-                yy[Rr * Q + K2] = ay;
-            });
-        });
-        dft::For<0, Q>::run([&](auto k_) {
-            constexpr int K2 = decltype(k_)::value;
-            dft::For<0, R>::run([&](auto m_) {
-                constexpr int K1 = decltype(m_)::value;
-                double ax = 0, ay = 0;
-                dft::For<0, R>::run([&](auto r_) {
-                    constexpr int Rr = decltype(r_)::value;
-                    constexpr double wx = dft::Tw<R, (Rr * K1) % R>::c, wy = -dft::Tw<R, (Rr * K1) % R>::s;
-                    ax = fma(yx[Rr * Q + K2], wx, fma(-yy[Rr * Q + K2], wy, ax));
-                    ay = fma(yx[Rr * Q + K2], wy, fma(yy[Rr * Q + K2], wx, ay));
-                });
-                ix[K2 + Q * K1] = ax;
-                iy[K2 + Q * K1] = ay;
-            });
-        });
+        lrx_c2 v[M];
+#pragma unroll
+        for (int e = 0; e < M; ++e) v[e] = lrx_c2{ix[e], iy[e]};
+        lrx_kbox::line_fft<M, 0, lrx_kbox::fft_direction::forward>(v, 1);
+#pragma unroll
+        for (int e = 0; e < M; ++e) { ix[e] = v[e].x; iy[e] = v[e].y; }
     }
 }
 
@@ -154,7 +100,7 @@ lrx_plane_fft_gather(const lrx_c2* __restrict__ fin, lrx_c2* __restrict__ yout, 
     for (long long gi = blockIdx.x; gi < groups; gi += gridDim.x) {
         const long long p0 = gi * PB;
         const int np = g.planes - p0 < PB ? static_cast<int>(g.planes - p0) : PB;
-        if (threadIdx.x < np) {
+        if (static_cast<int>(threadIdx.x) < np) {
             const long long plane = p0 + threadIdx.x;
             const long long a = plane / (g.n_pg * g.inner), rem = plane - a * g.n_pg * g.inner;
             foff[threadIdx.x] = ((a * g.s_len + st) * g.inner + rem) * g.n_col;
