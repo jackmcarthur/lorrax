@@ -414,17 +414,20 @@ def snap_representatives_to_lattice(rep_frac, lattice, Rinv, tau, *,
     lattice, Rinv, tau
         As :func:`lattice_integer_action`; the lattice must be invariant.
     stabilizer : (n_rep, n_sym) bool, optional
-        Site-symmetry operations each row must be fixed by, as
-        :func:`lattice_orbit_structure` returns them.  ``None``: every
+        The site-symmetry group each row must have, as
+        :func:`lattice_orbit_structure` returns it.  ``None``: every
         position is rounded to its nearest row.
 
     Returns
     -------
     rep_rows : (n_rep, 3) int64
         For each representative the row nearest to ``rep_frac`` (distance in
-        lattice steps, within two steps per axis) that every flagged
-        operation maps to itself: ``(A[s] @ n + t[s]) mod M == n``.  Its orbit
-        then has ``n_sym / stabilizer.sum()`` points or fewer.
+        lattice steps, within two steps per axis) that EXACTLY the flagged
+        operations map to itself: ``(A[s] @ n + t[s]) mod M == n`` iff
+        ``stabilizer[i, s]``.  Its orbit therefore has exactly
+        ``n_sym / stabilizer[i].sum()`` points: a position that rounds onto
+        a symmetry element it does not belong to (a general position onto a
+        mirror plane) steps off it, one that left its element is refused.
 
     Raises
     ------
@@ -448,23 +451,25 @@ def snap_representatives_to_lattice(rep_frac, lattice, Rinv, tau, *,
             "snap_representatives_to_lattice: stabilizer must be (n_rep, n_sym) "
             f"= {(base.shape[0], A.shape[0])}; got {stab.shape}")
     out = base % lat
-    for i in np.flatnonzero(stab.sum(axis=1) > 1):
-        cand = base[i][None, :] + _NEIGHBOURS                  # (125, 3)
-        images = _images(cand % lat, lat, A[stab[i]], t[stab[i]])
-        fixed = np.flatnonzero(np.all(images == (cand % lat)[None], axis=(0, 2)))
-        if not fixed.size:
+    fixed = np.all(_images(out, lat, A, t) == out[None], axis=2).T     # (n_rep, n_sym)
+    for i in np.flatnonzero(np.any(fixed != stab, axis=1)):
+        cand = base[i][None, :] + _NEIGHBOURS                           # (125, 3)
+        fixed_by = np.all(_images(cand % lat, lat, A, t) == (cand % lat)[None],
+                          axis=2)                                       # (n_sym, 125)
+        exact = np.flatnonzero(np.all(fixed_by == stab[i][:, None], axis=0))
+        if not exact.size:
             raise ValueError(
                 f"GATE centroid_special_position: got: representative {int(i)} at "
                 f"{np.asarray(rep_frac, dtype=np.float64)[i].tolist()}, with no row of "
-                f"the lattice {lat.tolist()} within two steps that its "
-                f"{int(stab[i].sum())} site-symmetry operations fix; want: a position "
-                "on the symmetry element of its site-symmetry group; why: off the "
+                f"the lattice {lat.tolist()} within two steps whose site-symmetry "
+                f"group is exactly its {int(stab[i].sum())} flagged operations; want: a "
+                "position on the symmetry element of that group; why: off the "
                 "element the orbit has more points than the orbit it replaces; fix: "
                 "move the representative by free_projector @ delta "
                 "(symmetry_maps.lattice_orbit_structure), or pass the stabilizer of "
                 "the position it now has.")
-        distance = np.sum((cand[fixed] - target[i][None, :])**2, axis=1)
-        out[i] = cand[fixed[np.argmin(distance)]] % lat
+        distance = np.sum((cand[exact] - target[i][None, :])**2, axis=1)
+        out[i] = cand[exact[np.argmin(distance)]] % lat
     return out
 
 

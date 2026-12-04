@@ -202,6 +202,8 @@ def test_closure_negative_controls_and_refusals():
         require_invariant_lattice((1 << 21,) * 3, Rinv, tau)
     with pytest.raises(ValueError, match="GATE centroid_lattice_rows"):
         unfold_orbits_on_lattice([[0, 0, 24]], box, Rinv, tau)
+    with pytest.raises(ValueError, match="GATE centroid_lattice_rows"):
+        centroid_source_map_and_wrap(rows + [0, 0, 24], R, 2*np.pi*tau, box)
     with pytest.raises(ValueError, match="GATE centroid_lattice_rescale"):
         rows_on_lattice(rows, box, (36, 36, 36))
     with pytest.raises(ValueError, match="GATE centroid_orbit_merge"):
@@ -255,3 +257,11 @@ def test_moved_representatives_give_a_closed_set_with_the_same_orbits():
         off[o] += np.array([1.1e-3, 2.3e-3, 3.1e-3])
         with pytest.raises(ValueError, match="GATE centroid_special_position"):
             snap_representatives_to_lattice(off, fine, Rinv, tau, stabilizer=stabilizer)
+        # A general position aimed at a special one keeps its own site symmetry: the row
+        # steps off the element (at most two steps) instead of collapsing the orbit.
+        g = int(np.argmax(sizes))
+        aimed = snap_representatives_to_lattice(start[[o]], fine, Rinv, tau,
+                                                stabilizer=stabilizer[[g]])
+        step = (aimed - still[[o]] + fine[0] // 2) % fine[0] - fine[0] // 2
+        assert 0 < np.abs(step).max() <= 2
+        assert len(unfold_orbits_on_lattice(aimed, fine, Rinv, tau)[0]) == len(Rinv)

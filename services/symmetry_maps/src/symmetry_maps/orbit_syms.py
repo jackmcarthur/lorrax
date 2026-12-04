@@ -31,7 +31,8 @@ import jax
 import jax.numpy as jnp
 
 from ._compat import deprecated_alias
-from .lattice_rows import (_action_parts, _checked_lattice, flat_cell_key,
+from .lattice_rows import (_action_parts, _checked_lattice, _checked_rows,
+                           flat_cell_key,
                            rows_of_cells)
 
 #: A service is independently installable and imports no ``common.log``: it logs on the
@@ -914,6 +915,7 @@ def centroid_source_map_and_wrap(
     if idx.ndim != 2 or idx.shape[1] != 3:
         raise ValueError(
             f"r_mu_rows must be (n_rmu, 3); got {idx.shape}")
+    idx = _checked_rows(idx, fft_grid_np, "centroid_source_map_and_wrap")
     n_rmu = int(idx.shape[0])
 
     S = np.asarray(sym_matrices, dtype=np.int64)
