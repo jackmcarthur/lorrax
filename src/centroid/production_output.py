@@ -8,6 +8,8 @@ import os
 
 from common.preprocessing_output import kv_block_lines, results_lines
 from common.report_blocks import Setting, heading
+
+from .count_rule import AUTO_COUNT
 from common.scientific_output import band_range
 
 #: The kmeans TIMING table: ``(label, timing sections...)``.
@@ -114,27 +116,6 @@ def resolve_sigma_ncond(args, wfn, print_fn=print) -> None:
     if deck is not None:
         from gw.gw_config import resolve_band_request
         args.sigma_ncond = int(resolve_band_request(deck, wfn, print_fn)["ncond"])
-
-
-#: The positional count that asks for the count rule's number.
-AUTO_COUNT = "auto"
-
-
-def count_argument(text: str):
-    """The positional ``n_centroids``: a positive integer, or ``auto``."""
-    import argparse
-    if str(text).strip().lower() == AUTO_COUNT:
-        return AUTO_COUNT
-    try:
-        value = int(text)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(
-            f"n_centroids must be a positive integer or 'auto', got {text!r}"
-        ) from exc
-    if value <= 0:
-        raise argparse.ArgumentTypeError(
-            f"n_centroids must be positive, got {value}")
-    return value
 
 
 def _sci(value: float, digits: int = 2) -> str:
@@ -446,9 +427,7 @@ def kmeans_results_lines(*, requested: int, candidates: int, pool: int,
 
 
 __all__ = [
-    "AUTO_COUNT",
     "centroid_budget",
-    "count_argument",
     "count_rule_lines",
     "CentroidRankNotEstablished",
     "format_centroid_header",

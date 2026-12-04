@@ -47,8 +47,33 @@ needed up to 1.8 times more (manual: theory/isdf.md#isdf-budget).
 
 from __future__ import annotations
 
+import argparse
 import math
 from dataclasses import dataclass
+
+#: The positional count of ``kmeans_cli`` that asks for the rule's number.
+AUTO_COUNT = "auto"
+
+
+def count_argument(text: str):
+    """The positional ``n_centroids``: a positive integer, or ``auto``.
+
+    Lives here, in a module without the runtime's imports, because the
+    command line builds its parser before the runtime starts.
+    """
+    if str(text).strip().lower() == AUTO_COUNT:
+        return AUTO_COUNT
+    try:
+        value = int(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"n_centroids must be a positive integer or 'auto', got {text!r}"
+        ) from exc
+    if value <= 0:
+        raise argparse.ArgumentTypeError(
+            f"n_centroids must be positive, got {value}")
+    return value
+
 
 A_ATOM = 0.1425
 A_BAND = 0.0157
@@ -193,7 +218,8 @@ def count_rule_for_windows(*, left, right, nspinor: int, n_occ_bands: int,
 
 
 __all__ = [
-    "A_ATOM", "A_BAND", "BUFFER", "CountRule", "DEFAULT_TOLERANCE", "GAMMA",
+    "A_ATOM", "A_BAND", "AUTO_COUNT", "BUFFER", "CountRule",
+    "DEFAULT_TOLERANCE", "GAMMA", "count_argument",
     "J_STAR", "SEMICORE", "TESTED", "TOLERANCES", "UNREFINED", "count_rule",
     "count_rule_for_windows", "outer_shell_electrons", "semicore_bands",
 ]

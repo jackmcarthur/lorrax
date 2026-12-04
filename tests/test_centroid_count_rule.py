@@ -6,16 +6,21 @@ pinned here are the ones the placement letter prints (Si 16/52: 269 points at
 5 meV) and the ones of monolayer CrI3 with 1040 bands.
 """
 import argparse
+import os
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+import centroid
 from centroid.count_rule import (
-    BUFFER, GAMMA, TOLERANCES, UNREFINED, count_rule, count_rule_for_windows,
-    outer_shell_electrons, semicore_bands)
+    AUTO_COUNT, BUFFER, GAMMA, TOLERANCES, UNREFINED, count_argument,
+    count_rule, count_rule_for_windows, outer_shell_electrons, semicore_bands)
 from centroid.production_output import (
-    AUTO_COUNT, centroid_budget, count_argument, count_rule_lines,
-    kmeans_settings_rows, validate_mode_policy)
+    centroid_budget, count_rule_lines, kmeans_settings_rows,
+    validate_mode_policy)
 
 SI = dict(L=16, B=52, n_occ=8, n_atoms=2, n_semicore=0)
 CRI3_Z = [24, 24] + [53] * 6
@@ -123,6 +128,29 @@ def test_count_argument():
     for bad in ("0", "-3", "many"):
         with pytest.raises(argparse.ArgumentTypeError):
             count_argument(bad)
+
+
+def _command_line(*argv):
+    """``python -m centroid.kmeans_cli`` as a user starts it: the parser is
+    built, and bad arguments are answered, before the runtime exists."""
+    src = str(Path(centroid.__file__).resolve().parents[1])
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(
+        [src] + [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]))
+    return subprocess.run(
+        [sys.executable, "-m", "centroid.kmeans_cli", *argv], env=env,
+        capture_output=True, text=True, timeout=300)
+
+
+def test_command_line_starts():
+    # The parser must not need a name the module imports after the runtime.
+    shown = _command_line("--help")
+    assert shown.returncode == 0, shown.stderr[-2000:]
+    assert "'auto'" in shown.stdout and "--tolerance" in shown.stdout
+    assert "--semicore-bands" in shown.stdout and "--refine" in shown.stdout
+    bad = _command_line("0")
+    assert bad.returncode == 2 and "n_centroids must be positive" in bad.stderr
+    worse = _command_line("auto", "--tolerance", "2")
+    assert worse.returncode == 2 and "--tolerance" in worse.stderr
 
 
 def _args(**over):

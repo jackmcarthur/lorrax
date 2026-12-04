@@ -14,6 +14,10 @@ from __future__ import annotations
 
 import argparse
 
+# The parser is built before the runtime starts (see ``__main__`` below), so
+# what it needs is imported here, from a module without the runtime's imports.
+from .count_rule import AUTO_COUNT, count_argument
+
 
 # ─────────────────────────────────────────────────────────────────────────
 # Arg parser
@@ -165,10 +169,8 @@ from .kmeans_isdf import (
     _restore_orbit_pool,
 )
 from .production_output import (
-    AUTO_COUNT,
     KMEANS_STAGES,
     centroid_budget,
-    count_argument,
     count_rule_lines,
     format_centroid_header,
     kmeans_results_lines,
