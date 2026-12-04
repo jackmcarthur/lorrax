@@ -824,6 +824,8 @@ $$
 X_{ij}=\frac{a_i^\dagger a_j}{\Omega_i+\Omega_j-2L}.
 $$
 
+At a momentum equal to its negative modulo a reciprocal vector, the code first checks that the Coulomb square root and every sampled interaction and slope have a real charge basis under ordinary transpose. In that basis the physical residue is the transpose average of $b b^\dagger$. Its exact positive factors are the real and imaginary parts of $b$ at the same pole. This step can temporarily double the number of factors at these momenta. Other momenta retain their complex factors.
+
 Find the smallest whole-eigenspace prefix of $X$ containing 99.9% of its trace at each momentum. The largest resulting total pole count sets the common array width. Fill that width at each momentum with complete eigenspaces, project the far-pole Hamiltonian into their span and diagonalize it. Each momentum gets a positive real-pole expansion in the ordinary file format. The absolute change to the positive branch of the fitted interaction at transfer energies with real part at most $L$ is bounded in operator norm by twice the sum of the omitted eigenvalues of $X$. The fraction of trace alone has no units of quasiparticle energy.
 
 In one-shot AgI with 1,398 centroids, 26 sampled frequencies and 337–338 delivered poles gave 3.58 meV mean absolute error against contour deformation over the 822 levels in this window. At 0.25 eV broadening the 95th percentile was 4.70 meV and the maximum was 5.28 meV. Larger energy windows, metallic screening, and imaginary self-energies require independent qualification. Time-reversal-broken charge screening needs the signed construction in section 6.
