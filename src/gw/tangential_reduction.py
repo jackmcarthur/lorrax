@@ -12,10 +12,233 @@ import jax
 import jax.numpy as jnp
 from functools import partial
 
-from distrib_la import diagonal_like, face_sharding, hermitian_part, on_face
+from distrib_la import Plan, diagonal_like, eigh_local, face_sharding, hermitian_part, mesh_platform, on_face
 from lxkit import ordered_psum
 from gw.tangential_pencil import (_matrix_layout, join_vectors, on_tiles, split_vectors, tile_adjoint,
                                    tile_block, tile_count, tile_hermitian, tile_join, tile_split)
+
+
+def _local_matmul(a, b, *, transa="N", transb="N"):
+    """Rank-local batched complex/real matmul matching distrib_la.matmul semantics."""
+    if transa == "C":
+        a = jnp.conj(jnp.swapaxes(a, -1, -2))
+    elif transa == "T":
+        a = jnp.swapaxes(a, -1, -2)
+    if transb == "C":
+        b = jnp.conj(jnp.swapaxes(b, -1, -2))
+    elif transb == "T":
+        b = jnp.swapaxes(b, -1, -2)
+    return jnp.matmul(a, b)
+
+
+def _local_eigh(a, cut=None):
+    """Rank-local Hermitian eigensolve (zero-row/ROCm/CUDA/CPU safe)."""
+    del cut
+    return eigh_local(a)
+
+
+def _f2b_tile(a, px: int, py: int):
+    """Single all_to_all over ('x','y'): face tile (B, M/px, N/py) -> whole (B/P, M, N)."""
+    p = px * py
+    b, m, n = a.shape
+    a = jax.lax.all_to_all(a, ("x", "y"), split_axis=0, concat_axis=0, tiled=True)
+    a = a.reshape(px, py, b // p, m, n)
+    return jnp.transpose(a, (2, 0, 3, 1, 4)).reshape(b // p, px * m, py * n)
+
+
+def _b2f_tile(a, px: int, py: int):
+    """Literal inverse of _f2b_tile: whole (B/P, M, N) -> face tile (B, M/px, N/py)."""
+    p = px * py
+    b, m, n = a.shape
+    a = a.reshape(b, px, m // px, py, n // py)
+    a = jnp.transpose(a, (1, 3, 0, 2, 4)).reshape(p * b, m // px, n // py)
+    return jax.lax.all_to_all(a, ("x", "y"), split_axis=0, concat_axis=0, tiled=True)
+
+
+def _uninterleave_axis(a, sizes, p: int, axis: int):
+    """Invert tile-interleaved block ordering along ``axis`` on a whole local tensor."""
+    if p == 1:
+        return a
+    ax = axis % a.ndim
+    side = int(a.shape[ax])
+    pre = a.shape[:ax]
+    post = a.shape[ax + 1:]
+    pieces = a.reshape(*pre, p, side // p, *post)
+    edges = [0]
+    for s in sizes:
+        edges.append(edges[-1] + int(s) // p)
+    blocks = [
+        jax.lax.slice_in_dim(pieces, lo, hi, axis=ax + 1).reshape(*pre, int(s), *post)
+        for s, lo, hi in zip(sizes, edges[:-1], edges[1:])
+    ]
+    return jnp.concatenate(blocks, axis=ax)
+
+
+def _reinterleave_axis(a, sizes, p: int, axis: int):
+    """Apply tile-interleaved block ordering along ``axis`` on a whole local tensor."""
+    if p == 1:
+        return a
+    ax = axis % a.ndim
+    pre = a.shape[:ax]
+    post = a.shape[ax + 1:]
+    edges = [0]
+    for s in sizes:
+        edges.append(edges[-1] + int(s))
+    parts = [
+        jax.lax.slice_in_dim(a, lo, hi, axis=ax).reshape(*pre, p, int(s) // p, *post)
+        for s, lo, hi in zip(sizes, edges[:-1], edges[1:])
+    ]
+    return jnp.concatenate(parts, axis=ax + 1).reshape(*pre, sum(int(s) for s in sizes), *post)
+
+
+def _pad_batch_clone(a, nb: int, pad: int):
+    """Pad axis 0 by repeating the last real row so padded slots hold valid pencils."""
+    if pad == 0:
+        return a
+    idx = jnp.minimum(jnp.arange(nb + pad), nb - 1)
+    return jnp.take(a, idx, axis=0)
+
+
+def _local_batch_plan(eigh, mesh):
+    """Return the distrib_la.Plan bound to ``eigh`` (e.g. ``plan.batched``) on ``mesh``, or None."""
+    plan = getattr(eigh, "__self__", None)
+    if isinstance(plan, Plan) and plan.mesh == mesh:
+        return plan
+    return None
+
+
+def _reduce_even_local_batch(pencil, active_columns, *, mesh, gates, keep_budget, rounding,
+                             local_carrier):
+    """Run even tangential reduction rank-locally via 1 all_to_all in and 1 all_to_all out."""
+    from jax import shard_map
+    from jax.sharding import PartitionSpec as P
+
+    g, h, output = pencil
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    ranks = px * py
+    nb = int(g.shape[0])
+    pad = (-nb) % ranks
+
+    g_p = _pad_batch_clone(g, nb, pad)
+    h_p = _pad_batch_clone(h, nb, pad)
+    o_p = _pad_batch_clone(output, nb, pad)
+    act_p = _pad_batch_clone(active_columns, nb, pad)
+    has_rounding = rounding is not None
+    if has_rounding:
+        r_pts_p = _pad_batch_clone(jnp.asarray(rounding["points"], jnp.complex128), nb, pad)
+        r_dnorm_p = _pad_batch_clone(jnp.asarray(rounding["derivative_norm"], jnp.float64), nb, pad)
+        r_rows = int(rounding["rows"])
+    else:
+        r_pts_p = jnp.zeros((nb + pad, 1), jnp.complex128)
+        r_dnorm_p = jnp.zeros((nb + pad, 1), jnp.float64)
+        r_rows = 0
+
+    face = P(None, "x", "y")
+    batch_1d = P(("x", "y"), None)
+    rep = P()
+
+    def _work(g_t, h_t, o_t, act_loc, pts_loc, dnorm_loc):
+        g_loc = _f2b_tile(g_t, px, py)
+        h_loc = _f2b_tile(h_t, px, py)
+        o_loc = _f2b_tile(o_t, px, py)
+        r_loc = (dict(points=pts_loc, derivative_norm=dnorm_loc, rows=r_rows)
+                 if has_rounding else None)
+        (b_loc, poles_loc, active_loc), diag_loc, coeff_loc = reduce_tangential_pencil(
+            (g_loc, h_loc, o_loc), act_loc,
+            eigh=_local_eigh, matmul=_local_matmul, gates=gates,
+            keep_budget=keep_budget, rounding=r_loc,
+            matrix_sharding=None, carrier=local_carrier,
+        )
+        b_face = _b2f_tile(b_loc, px, py)
+        coeff_face = _b2f_tile(coeff_loc, px, py)
+        gather = lambda x: jax.lax.all_gather(x, ("x", "y"), axis=0, tiled=True)
+        poles_rep = gather(poles_loc)
+        active_rep = gather(active_loc)
+        diag_rep = jax.tree.map(gather, diag_loc)
+        return (b_face, poles_rep, active_rep), diag_rep, coeff_face
+
+    out_specs = ((face, rep, rep), rep, face)
+    (b_f, poles_r, active_r), diag_r, coeff_f = shard_map(
+        _work, mesh=mesh,
+        in_specs=(face, face, face, batch_1d, batch_1d, batch_1d),
+        out_specs=out_specs, check_vma=False,
+    )(g_p, h_p, o_p, act_p, r_pts_p, r_dnorm_p)
+    if pad:
+        b_f = b_f[:nb]
+        poles_r = poles_r[:nb]
+        active_r = active_r[:nb]
+        diag_r = jax.tree.map(lambda x: x[:nb], diag_r)
+        coeff_f = coeff_f[:nb]
+    return (b_f, poles_r, active_r), diag_r, coeff_f
+
+
+def _reduce_ordered_local_batch(pencil, active_columns, *, mesh, gates, keep_budget,
+                                retain_span, gram_keep, local_carrier):
+    """Run ordered tangential reduction rank-locally via 1 all_to_all in and 1 all_to_all out."""
+    from jax import shard_map
+    from jax.sharding import PartitionSpec as P
+
+    g, h, output, points = pencil
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    ranks = px * py
+    p = py
+    nb = int(g.shape[0])
+    side = int(g.shape[-1])
+    finite = int(points.shape[-1])
+    half = finite // 2
+    n_inf = (side - finite) // 2
+    full_sizes = (half, half, n_inf, n_inf)
+    pad = (-nb) % ranks
+
+    g_p = _pad_batch_clone(g, nb, pad)
+    h_p = _pad_batch_clone(h, nb, pad)
+    o_p = _pad_batch_clone(output, nb, pad)
+    pts_p = _pad_batch_clone(points, nb, pad)
+    act_p = _pad_batch_clone(active_columns, nb, pad)
+
+    face = P(None, "x", "y")
+    batch_1d = P(("x", "y"), None)
+    rep = P()
+
+    def _work(g_t, h_t, o_t, pts_loc, act_loc):
+        g_loc = _f2b_tile(g_t, px, py)
+        h_loc = _f2b_tile(h_t, px, py)
+        o_loc = _f2b_tile(o_t, px, py)
+        g_loc = _uninterleave_axis(_uninterleave_axis(g_loc, full_sizes, p, -2), full_sizes, p, -1)
+        h_loc = _uninterleave_axis(_uninterleave_axis(h_loc, full_sizes, p, -2), full_sizes, p, -1)
+        o_loc = _uninterleave_axis(o_loc, full_sizes, p, -1)
+        pts_plain = _uninterleave_axis(pts_loc, (half, half), p, -1)
+        act_plain = _uninterleave_axis(act_loc, full_sizes, p, -1)
+
+        reduced = reduce_ordered_tangential_pencil(
+            (g_loc, h_loc, o_loc, pts_plain), act_plain,
+            eigh=_local_eigh, matmul=_local_matmul, gates=gates,
+            keep_budget=keep_budget, retain_span=retain_span,
+            matrix_sharding=None, gram_keep=gram_keep, carrier=local_carrier,
+        )
+        (b_loc, poles_loc, pos_loc), (c_loc, mu_loc, ret_loc), diag_loc = reduced[:3]
+        gather = lambda x: jax.lax.all_gather(x, ("x", "y"), axis=0, tiled=True)
+        b_face = _b2f_tile(b_loc, px, py)
+        c_face = _b2f_tile(c_loc, px, py)
+        model_out = (b_face, gather(poles_loc), gather(pos_loc))
+        signed_out = (c_face, gather(mu_loc), gather(ret_loc))
+        diag_out = jax.tree.map(gather, diag_loc)
+        if retain_span:
+            coeff_loc = _reinterleave_axis(reduced[3], full_sizes, p, -2)
+            coeff_face = _b2f_tile(coeff_loc, px, py)
+            return model_out, signed_out, diag_out, coeff_face
+        return model_out, signed_out, diag_out
+
+    out_specs = (((face, rep, rep), (face, rep, rep), rep, face)
+                 if retain_span else ((face, rep, rep), (face, rep, rep), rep))
+    res = shard_map(
+        _work, mesh=mesh,
+        in_specs=(face, face, face, batch_1d, batch_1d),
+        out_specs=out_specs, check_vma=False,
+    )(g_p, h_p, o_p, pts_p, act_p)
+    if pad:
+        res = jax.tree.map(lambda x: x[:nb], res)
+    return res
 
 
 def _face_mesh_for(a, matrix_sharding=None):
@@ -284,6 +507,37 @@ def reduce_tangential_pencil(pencil, active_columns, *, eigh, matmul, gates, kee
         Returned for retained-space diagnostics, never a frozen SC basis.
     """
     g, h, output = pencil
+    mesh = _face_mesh_for(g, matrix_sharding)
+    if mesh is not None and int(g.shape[0]) >= 1:
+        plan = _local_batch_plan(eigh, mesh)
+        if plan is not None:
+            px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+            nb, side, n_out = int(g.shape[0]), int(g.shape[-1]), int(output.shape[-2])
+            local_carrier = side if (keep_budget is not None and carrier is None) else carrier
+            w_out = (min(side, max(1, int(keep_budget if local_carrier is None else local_carrier)))
+                     if keep_budget is not None else side)
+            if side % px == 0 and side % py == 0 and n_out % px == 0 and w_out % py == 0:
+                ranks = px * py
+                share = -(-nb // ranks)
+                item = int(g.dtype.itemsize)
+                ws = share * (10 * side * side + 4 * n_out * side) * item + (32 << 20)
+                admitted, reason = plan.admits_local_batch(ws, nb=nb, n=side, dtype=g.dtype)
+                Plan.record_routing_decision(
+                    stage="spole.gram_reduction",
+                    op="even_ritz",
+                    shape=f"({nb}, {side}, {side}) {g.dtype}",
+                    workspace_bytes=ws,
+                    room_bytes=plan.budget_bytes,
+                    route="local-batch" if admitted else "distributed-face",
+                    reason=reason,
+                    platform=mesh_platform(mesh),
+                )
+                if admitted:
+                    return _reduce_even_local_batch(
+                        pencil, active_columns, mesh=mesh, gates=gates,
+                        keep_budget=keep_budget, rounding=rounding,
+                        local_carrier=local_carrier,
+                    )
     # Raw column norms, before equilibration: the rounding floor's |O_a|.
     output_norm = None if rounding is None else jnp.linalg.norm(output, axis=-2)
     diagonal = _face_diagonal_real(g, matrix_sharding)
@@ -491,6 +745,43 @@ def reduce_ordered_tangential_pencil(pencil, active_columns, *, eigh, matmul, ga
     signed model's columns past K are zero padding, so Y carries none.
     This map stays inside the parent-local round.
     """
+    g, h, output, points = pencil
+    mesh = _face_mesh_for(g, matrix_sharding)
+    if mesh is not None and int(g.shape[0]) >= 1:
+        plan = _local_batch_plan(eigh, mesh)
+        if plan is not None:
+            px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+            nb, side, n_out = int(g.shape[0]), int(g.shape[-1]), int(output.shape[-2])
+            finite = int(points.shape[-1])
+            half, n_inf = finite // 2, (side - finite) // 2
+            local_carrier = (side // 2) if (keep_budget is not None and carrier is None) else carrier
+            w_half = (min(side // 2, max(1, int(keep_budget if local_carrier is None else local_carrier)))
+                      if keep_budget is not None else side // 2)
+            if (px == py and finite % 2 == 0 and (side - finite) % 2 == 0
+                    and half % py == 0 and n_inf % py == 0
+                    and side % px == 0 and side % py == 0 and n_out % px == 0
+                    and (not retain_span or (2 * w_half) % py == 0)):
+                ranks = px * py
+                share = -(-nb // ranks)
+                item = int(g.dtype.itemsize)
+                ws = share * (16 * side * side + 6 * n_out * side) * item + (32 << 20)
+                admitted, reason = plan.admits_local_batch(ws, nb=nb, n=side, dtype=g.dtype)
+                Plan.record_routing_decision(
+                    stage="spole.gram_reduction",
+                    op="ordered_ritz",
+                    shape=f"({nb}, {side}, {side}) {g.dtype}",
+                    workspace_bytes=ws,
+                    room_bytes=plan.budget_bytes,
+                    route="local-batch" if admitted else "distributed-face",
+                    reason=reason,
+                    platform=mesh_platform(mesh),
+                )
+                if admitted:
+                    return _reduce_ordered_local_batch(
+                        pencil, active_columns, mesh=mesh, gates=gates,
+                        keep_budget=keep_budget, retain_span=retain_span,
+                        gram_keep=gram_keep, local_carrier=local_carrier,
+                    )
     stage = paired_members(pencil, active_columns, gates=gates, matrix_sharding=matrix_sharding)
     cut = gates["normalized_gram_keep"]["threshold"] if gram_keep is None else gram_keep
     gamma, u = eigh(tile_hermitian(stage["h_vv"], matrix_sharding), cut=cut)     # checked where kept

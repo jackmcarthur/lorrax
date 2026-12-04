@@ -76,8 +76,9 @@ def response_algebra(meta, config, *, mesh_xy, n, ordered=False, photon=False):
     pref = _w_solve_pref_scalar(meta)
     built = _response_programs(mesh_xy, n, backend, route, pref, ordered,
                                float(meta.cell_volume) if photon else None)
-    dyson, moments, lu = built.bind(getattr(meta, "tangential_capacity", None))
-    slope = built.slope
+    ledger = getattr(meta, "tangential_capacity", None)
+    dyson, moments, lu = built.bind(ledger)
+    slope = built.bind_slope(ledger)
     algebra = {
         "linalg": resolution.layout,
         "solve": (lu.describe() if lu is not None else "solve_lu: 'distributed'")
@@ -137,19 +138,97 @@ def _dyson_room(ledger, mesh_xy, args):
 _VARIANTS: dict = {}
 
 
+class _LocalDysonVariant:
+    """Fused rank-local Dyson / slope / moment variant (1 all_to_all in, 1 out; ZERO SUMMA)."""
+
+    def __init__(self, prog, *, lu=None):
+        self._prog = prog
+        self.lu = lu
+        self.dense_layout = "local"
+        self.lower = prog.lower
+
+    def __call__(self, *args):
+        return self._prog(*args)
+
+    def finish(self, _args, result):
+        return result
+
+
+def _local_batch_dyson_ws(mesh_xy, n: int, nb: int, dtype) -> int:
+    """Analytic per-rank bytes for one rank-local whole-parent Dyson / slope / moment batch."""
+    ranks = max(1, int(mesh_xy.size))
+    share = -(-int(nb) // ranks)
+    return int(share * _WHOLE_PARENT_MATRICES * int(np.dtype(dtype).itemsize) * int(n) * int(n))
+
+
+@dataclass(frozen=True)
+class _LocalOrFaceProgram:
+    """Non-LU bank algebra (slope, charge moments): local-batch when room fits, face otherwise.
+
+    Deliberately NOT a ``_Decided`` subclass (contains no LU solve and never trips LU guards
+    at room 0). Eliminates SUMMA ``AllGather_RING`` on ``linalg=distributed`` whenever a
+    rank's whole-parent slice fits the analytic byte budget, falling back cleanly to
+    face-sharded SUMMA on 10k-band overflow or tight room.
+    """
+    builder: tuple
+    name: str
+    stage: str
+    ledger: object = field(compare=False, repr=False)
+    resolved: dict = field(default_factory=dict, compare=False, repr=False)
+
+    def resolve(self, *args):
+        from distrib_la import Plan, mesh_platform
+        mesh, n = self.builder[0], int(self.builder[1])
+        px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+        x = args[0]
+        nb = max(int(a.shape[0]) for a in args if getattr(a, "ndim", 0) == 3)
+        ws_local = _local_batch_dyson_ws(mesh, n, nb, x.dtype)
+        room = _dyson_room(self.ledger, mesh, args)
+        tiles_mesh = (n % px == 0 and n % py == 0)
+        use_local = bool(tiles_mesh and room is not None and ws_local <= int(room))
+        reason = (f"ws {ws_local / (1 << 20):.1f} MiB <= room {int(room) / (1 << 20):.1f} MiB"
+                  if use_local else
+                  f"ws {ws_local / (1 << 20):.1f} MiB > room {(0 if room is None else int(room)) / (1 << 20):.1f} MiB")
+        Plan.record_routing_decision(
+            stage=self.stage,
+            op=self.name,
+            shape=f"({nb}, {n}, {n}) {x.dtype}",
+            workspace_bytes=ws_local,
+            room_bytes=room,
+            route="local-batch" if use_local else "distributed-face",
+            reason=reason,
+            platform=mesh_platform(mesh),
+        )
+        signature = tuple((tuple(a.shape), str(a.dtype)) for a in args)
+        key = (self.builder, "nosolve:" + self.name, signature, use_local)
+        if key not in _VARIANTS:
+            built = _response_programs(*self.builder)
+            _VARIANTS[key] = built.nosolve_for(self.name, use_local)
+        program = _VARIANTS[key]
+        self.resolved[signature] = program
+        return program
+
+    def __call__(self, *args):
+        return self.resolve(*args)(*args)
+
+    def lower(self, *args):
+        return self.resolve(*args).lower(*args)
+
+    def finish(self, args, result):
+        signature = tuple((tuple(a.shape), str(a.dtype)) for a in args)
+        return self.resolved[signature].finish(args, result)
+
+
 @dataclass(frozen=True)
 class _Decided:
     """A solve-bearing response program keyed on the Dyson LU plan's decision.
 
-    The room enters the HLO only through ``Plan.decision`` (backend, route, rounds).  Every
-    solve in these bodies takes ``(b, n, n)`` operands at the face, ``b`` the leading
-    extent of operand 1, so each call signature takes the variant cached on ``(builder,
-    name, signature, decision)``, built with this room's plan on a miss and only ever traced
-    on that signature: a room that moves without moving the decision lowers and compiles
-    nothing again (COMPILEAUDIT 2026-10-05 rule 4).  A value (``builder`` is
-    :func:`_response_programs`' key), so equal
-    programs compare equal.  The check-then-set needs no lock: ``compile_ahead`` lowers on
-    the calling thread (INVARIANTS 21/25).
+    The room enters the HLO only through ``Plan.decision`` (backend, route, rounds) and
+    the unified byte-driven local-batch check. Every solve in these bodies takes ``(b, n, n)``
+    operands at the face, ``b`` the leading extent of operand 1, so each call signature takes
+    the variant cached on ``(builder, name, signature, route_key)``, built with this room's
+    plan on a miss and only ever traced on that signature: a room that moves without moving
+    the decision lowers and compiles nothing again (COMPILEAUDIT 2026-10-05 rule 4).
     """
     builder: tuple
     name: str
@@ -158,6 +237,7 @@ class _Decided:
 
     def resolve(self, *args):
         """The variant program for this call signature."""
+        from distrib_la import Plan, mesh_platform
         if any(isinstance(a, jax.core.Tracer) for a in args):
             raise TypeError("response Dyson admission is eager: resolve concrete or abstract operands "
                             "before tracing the resolved checked program")
@@ -169,13 +249,36 @@ class _Decided:
         mesh, _, backend, route = self.builder[:4]
         room = _dyson_room(self.ledger, mesh, args)
         lu = _dyson_plan(mesh, n, backend, route, room)
-        face = jax.ShapeDtypeStruct((int(x.shape[0]), n, n), x.dtype)
+        nb = int(x.shape[0])
+        face = jax.ShapeDtypeStruct((nb, n, n), x.dtype)
+        dec = lu.decision(face, face)
+        px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+        ws_local = _local_batch_dyson_ws(mesh, n, nb, x.dtype)
+        use_local_batch = False
+        reason = f"lu={dec[0]} rounds={dec[2]}"
+        if backend == "distributed" and (int(n) % px == 0 and int(n) % py == 0) and lu.backend == "one_device" and dec[2] == 1:
+            use_local_batch, reason = lu.admits_local_batch(
+                ws_local, nb=nb, n=n, dtype=x.dtype, room=room)
+        Plan.record_routing_decision(
+            stage="bank.dispatch.sample_dyson",
+            op=self.name,
+            shape=f"({nb}, {n}, {n}) {x.dtype}",
+            workspace_bytes=ws_local,
+            room_bytes=room,
+            route="local-batch" if use_local_batch else "distributed-face",
+            reason=reason,
+            platform=mesh_platform(mesh),
+        )
         signature = tuple((tuple(a.shape), str(a.dtype)) for a in args)
-        key = (self.builder, self.name, signature, lu.decision(face, face))
+        route_key = ("local_batch", dec) if use_local_batch else dec
+        key = (self.builder, self.name, signature, route_key)
         if key not in _VARIANTS:
             builder = _response_programs(*self.builder)
-            program = builder.program_for(self.name, lu.batched)
-            program.lu = lu
+            if use_local_batch:
+                program = _LocalDysonVariant(builder.program_for_local(self.name), lu=lu)
+            else:
+                program = builder.program_for(self.name, lu.batched)
+                program.lu = lu
             _VARIANTS[key] = program
         program = _VARIANTS[key]
         self.resolved[signature] = program
@@ -236,33 +339,42 @@ def _response_programs(mesh_xy, n, backend, route, pref, ordered, volume):
                                    in_shardings=(face,) * inputs, donate_argnums=donate)
         return wrap
 
+    def mm_local(a, b):
+        return a @ b
+
     def mm(a, b):
         if backend == "off":
             return a @ b
         return matmul(a, b, mesh=mesh_xy, backend=backend,
                       batched_route=route)
 
-    def congruence(h, a):
-        return mm(mm(h, a), h)
+    def congruence(h, a, _mm=mm):
+        return _mm(_mm(h, a), h)
 
-    def derivative(w, dchi_raw):
+    def derivative(w, dchi_raw, _mm=mm):
         # Full W on BOTH sides; no adjoint at complex frequency.
-        return mm(mm(w, pref * dchi_raw), w)
+        return _mm(_mm(w, pref * dchi_raw), w)
 
-    def bodies(solve):
-        """The solve-bearing bodies over ``solve``: name -> (body, inputs, outputs,
-        resident, layout)."""
+    def bodies(solve, _mm=mm):
+        """The solve-bearing bodies over ``solve`` and ``_mm``: name -> (body, inputs, outputs,
+        resident, layout, donate)."""
+        def _cong(h, a):
+            return congruence(h, a, _mm=_mm)
+
+        def _deriv(w, dchi_raw):
+            return derivative(w, dchi_raw, _mm=_mm)
+
         def wc(h, chi_raw):
             # Wc = H X (I-X)^-1 H = H (I-X)^-1 X H: X is the right-hand side the LU
             # overwrites, so no identity right-hand side is held and no product follows it
             # (not H ((I-X)^-1 - I) H: that cancels to eps/||X|| as X -> 0).
-            x = pref * congruence(h, chi_raw)
+            x = pref * _cong(h, chi_raw)
             identity = jnp.broadcast_to(jnp.eye(n, dtype=h.dtype), x.shape)
-            return congruence(h, solve(identity - x, x))
+            return _cong(h, solve(identity - x, x))
 
         def pair(h, chi_raw, dchi_raw):
             value = wc(h, chi_raw)
-            return value, derivative(value + mm(h, h), dchi_raw)
+            return value, _deriv(value + _mm(h, h), dchi_raw)
 
         if volume is None:
             # Local: one sample's value and slope in one program, the roots H laid out
@@ -279,18 +391,18 @@ def _response_programs(mesh_xy, n, backend, route, pref, ordered, volume):
         def infinity(v, contact):
             # chi(z)=chi_param(z)-contact, so W_inf=(I+V contact)^-1 V.
             identity = jnp.broadcast_to(jnp.eye(n, dtype=v.dtype), v.shape)
-            return solve(identity + mm(v, jnp.broadcast_to(volume * contact, v.shape)), v.copy())
+            return solve(identity + _mm(v, jnp.broadcast_to(volume * contact, v.shape)), v.copy())
 
         def w_minus_v(v, chi_raw, contact):
             chi = pref * chi_raw - volume * contact
             identity = jnp.broadcast_to(jnp.eye(n, dtype=v.dtype), chi.shape)
-            return solve(identity - mm(v, chi), v.copy()) - v
+            return solve(identity - _mm(v, chi), v.copy()) - v
 
         def photon_pair(v, chi_raw, dchi_raw, contact, constant):
             # The split routines' order: Wc = (W - V) - (W_inf - V), and the
             # slope reads W = (Wc + (W_inf - V)) + V.
             value = w_minus_v(v, chi_raw, contact) - constant
-            return value, derivative((value + constant) + v, dchi_raw)
+            return value, _deriv((value + constant) + v, dchi_raw)
 
         def photon_moments(v, a0, a1, o0, o1, contact):
             # W=W_inf + sum C_k/z^k. Dyson recurrence
@@ -300,10 +412,10 @@ def _response_programs(mesh_xy, n, backend, route, pref, ordered, volume):
             coefficients = (o0, a0, o1, a1)
             result = []
             for k, coefficient in enumerate(coefficients):
-                rhs = mm(coefficient, winf)
+                rhs = _mm(coefficient, winf)
                 for i in range(k):
-                    rhs = rhs + mm(coefficients[i], result[k-i-1])
-                result.append(mm(winf, rhs))
+                    rhs = rhs + _mm(coefficients[i], result[k-i-1])
+                result.append(_mm(winf, rhs))
             return (winf - v, *(0.5 * c for c in result))
 
         return {"value": (w_minus_v, 3, 1, (), "face", ()),
@@ -314,35 +426,28 @@ def _response_programs(mesh_xy, n, backend, route, pref, ordered, volume):
         body, inputs, outputs, resident, layout, donate = bodies(solve)[name]
         return program(inputs, outputs, resident, layout, donate)(body)
 
+    def program_for_local(name):
+        body, _inputs, _outputs, _resident, layout, _donate = bodies(jnp.linalg.solve, _mm=mm_local)[name]
+        return local_batch(body, mesh_xy, resident=(), out_layout=layout)
+
     local = ({name: program_for(name, jnp.linalg.solve) for name in bodies(jnp.linalg.solve)}
              if backend == "off" else None)
     names = tuple(bodies(None))
 
-    def bind(ledger):
-        # Configuration only: the actual operand batch and live room own the
-        # solve route. A charge moment has no LU and must not trip its guard.
-        lu = (plan("solve_lu", mesh_xy, backend=backend, n=n, batched_route=route)
-              if backend == "off" else None)
-        progs = local or {name: _Decided(key, name, ledger) for name in names}
-        pairs = {k.split(":", 1)[1]: v for k, v in progs.items() if k.startswith("pair:")}
-        resident = backend == "off" and volume is None
-        dyson = SimpleNamespace(value=progs["value"], pair=pairs.get,
-                                place=(lambda h: batch_layout(h, mesh_xy)) if resident else (lambda h: h))
-        return dyson, progs.get("moments", moments), lu
-
     if volume is None:
-        @program(3, donate=(2,))
-        def slope(h, wc, dchi_raw):
-            return derivative(wc + mm(h, h), dchi_raw)
+        def _slope_body(_mm):
+            return lambda h, wc, dchi_raw: derivative(wc + _mm(h, h), dchi_raw, _mm=_mm)
 
-        @program(3, 2, donate=(1, 2))
-        def moments(h, a0, a1):
-            # chi_scaled=A0/s+A1/s²; whitened Dyson coefficients are
-            # B0=H A0 H, B1=H A1 H, S0=B0, S1=B1+B0².
-            b0 = congruence(h, a0)
-            b1 = congruence(h, a1)
-            return (0.5 * congruence(h, b0),
-                    0.5 * congruence(h, b1 + mm(b0, b0)))
+        def _moments_body(_mm):
+            def _fn(h, a0, a1):
+                b0 = congruence(h, a0, _mm=_mm)
+                b1 = congruence(h, a1, _mm=_mm)
+                return (0.5 * congruence(h, b0, _mm=_mm),
+                        0.5 * congruence(h, b1 + _mm(b0, b0), _mm=_mm))
+            return _fn
+
+        slope = program(3, donate=(2,))(_slope_body(mm))
+        moments = program(3, 2, donate=(1, 2))(_moments_body(mm))
         if ordered:
             # chi_scaled = o0/z + a0/z^2 + o1/z^3 + a1/z^4 with no time-reversal or reality
             # assumption; X_k = H chi_k H and Wc = H X (I-X)^-1 H. Coefficients C1..C4 of
@@ -358,14 +463,94 @@ def _response_programs(mesh_xy, n, backend, route, pref, ordered, volume):
                 add_product=program(3)(lambda c, x, y: c + mm(x, y)),
                 accumulate=program(3, donate=(0,))(lambda c, x, y: c + mm(x, y)),
                 half_term=program(2, donate=(1,))(lambda h, c: 0.5 * congruence(h, c)))
-
+        _nosolve_face = {
+            "slope": slope,
+            "moments": moments if not ordered else None,
+            "term": moments.term if ordered else None,
+            "add_product": moments.add_product if ordered else None,
+            "accumulate": moments.accumulate if ordered else None,
+            "half_term": moments.half_term if ordered else None,
+        }
+        _nosolve_local_builders = {
+            "slope": lambda: _LocalDysonVariant(local_batch(_slope_body(mm_local), mesh_xy, out_layout="face")),
+            "moments": lambda: _LocalDysonVariant(local_batch(_moments_body(mm_local), mesh_xy, out_layout="face")),
+            "term": lambda: _LocalDysonVariant(local_batch(lambda h, chi: congruence(h, chi, _mm=mm_local), mesh_xy, out_layout="face")),
+            "add_product": lambda: _LocalDysonVariant(local_batch(lambda c, x, y: c + mm_local(x, y), mesh_xy, out_layout="face")),
+            "accumulate": lambda: _LocalDysonVariant(local_batch(lambda c, x, y: c + mm_local(x, y), mesh_xy, out_layout="face")),
+            "half_term": lambda: _LocalDysonVariant(local_batch(lambda h, c: 0.5 * congruence(h, c, _mm=mm_local), mesh_xy, out_layout="face")),
+        }
     else:
-        @program(3)
-        def slope(v, wc, dchi_raw):
-            return derivative(wc + v, dchi_raw)
-        moments = None
+        def _photon_slope_body(_mm):
+            return lambda v, wc, dchi_raw: derivative(wc + v, dchi_raw, _mm=_mm)
 
-    return SimpleNamespace(program_for=program_for, bind=bind, slope=slope, moments=moments)
+        slope = program(3)(_photon_slope_body(mm))
+        moments = None
+        _nosolve_face = {"slope": slope}
+        _nosolve_local_builders = {
+            "slope": lambda: _LocalDysonVariant(local_batch(_photon_slope_body(mm_local), mesh_xy, out_layout="face")),
+        }
+
+    def nosolve_for(name, use_local: bool):
+        if use_local:
+            return _nosolve_local_builders[name]()
+        return _nosolve_face[name]
+
+    def bind(ledger):
+        # Configuration only: the actual operand batch and live room own the
+        # solve route. A charge moment has no LU and must not trip its guard.
+        lu = (plan("solve_lu", mesh_xy, backend=backend, n=n, batched_route=route)
+              if backend == "off" else None)
+        progs = local or {name: _Decided(key, name, ledger) for name in names}
+        pairs = {k.split(":", 1)[1]: v for k, v in progs.items() if k.startswith("pair:")}
+        resident = backend == "off" and volume is None
+        dyson = SimpleNamespace(value=progs["value"], pair=pairs.get,
+                                place=(lambda h: batch_layout(h, mesh_xy)) if resident else (lambda h: h))
+        if "moments" in progs:
+            bound_moments = progs["moments"]
+        elif backend == "distributed" and volume is None:
+            if ordered:
+                bound_moments = SimpleNamespace(
+                    term=_LocalOrFaceProgram(key, "term", "bank.dispatch.moment_dyson", ledger),
+                    add_product=_LocalOrFaceProgram(key, "add_product", "bank.dispatch.moment_dyson", ledger),
+                    accumulate=_LocalOrFaceProgram(key, "accumulate", "bank.dispatch.moment_dyson", ledger),
+                    half_term=_LocalOrFaceProgram(key, "half_term", "bank.dispatch.moment_dyson", ledger),
+                )
+            else:
+                bound_moments = _LocalOrFaceProgram(key, "moments", "bank.dispatch.moment_dyson", ledger)
+        else:
+            bound_moments = moments
+        return dyson, bound_moments, lu
+
+    def bind_slope(ledger):
+        if backend == "distributed":
+            return _LocalOrFaceProgram(key, "slope", "bank.dispatch.sample_slope", ledger)
+        return slope
+
+    return SimpleNamespace(
+        program_for=program_for,
+        program_for_local=program_for_local,
+        nosolve_for=nosolve_for,
+        bind=bind,
+        bind_slope=bind_slope,
+        slope=slope,
+        moments=moments,
+    )
+
+
+_RESPONSE_WEIGHTS_CACHE: list = []
+
+
+def _replicated_to_host(arr) -> np.ndarray:
+    """Fast host read for replicated small JAX arrays (avoids general gather_to_host overhead)."""
+    if isinstance(arr, np.ndarray):
+        return np.asarray(arr, dtype=np.float64)
+    sh = getattr(arr, "sharding", None)
+    if getattr(sh, "is_fully_replicated", False):
+        shards = getattr(arr, "addressable_shards", None)
+        if shards:
+            return np.asarray(shards[0].data, dtype=np.float64)
+    from common.collectives import gather_to_host
+    return np.asarray(gather_to_host(arr), dtype=np.float64)
 
 
 def response_weights(wfns, meta):
@@ -374,16 +559,21 @@ def response_weights(wfns, meta):
     All returned tables are replicated ``[full_k, band]`` arrays. Energy
     powers use Ry and are evaluated about the mean physical-band energy;
     the binomial expansion is independent of that reference. No occupation
-    activity floor enters the exact moments.
+    activity floor enters the exact moments. Memoized by live ``(enk, occ)``
+    array identity to avoid repeating device->host transfers and SHA-256 hashes
+    across the 4 calls per SC map.
     """
-    from common.collectives import gather_to_host
-
-    energy = np.asarray(gather_to_host(wfns.enk), dtype=np.float64)
-    occupied = np.asarray(gather_to_host(wfns.occ), dtype=np.float64)
     stop = min(int(meta.b_id_4_chi_user), int(wfns.slices.b4_logical))
     first = int(wfns.slices.b0)
     count = stop - first
     logical_count = int(wfns.slices.b4_logical) - first
+    enk_obj, occ_obj = wfns.enk, wfns.occ
+    for e_ref, o_ref, f_c, s_c, l_c, cached in _RESPONSE_WEIGHTS_CACHE:
+        if e_ref is enk_obj and o_ref is occ_obj and (f_c, s_c, l_c) == (first, stop, logical_count):
+            return cached
+
+    energy = _replicated_to_host(enk_obj)
+    occupied = _replicated_to_host(occ_obj)
     if (energy.shape != occupied.shape or count <= 0
             or count > energy.shape[1] or not np.isfinite(energy).all()
             or not np.isfinite(occupied).all()):
@@ -394,7 +584,7 @@ def response_weights(wfns, meta):
     f = np.where(physical, occupied, 0.0)
     u = np.where(physical, 1.0 - occupied, 0.0)
     reference = float(np.mean(energy[:, :count]))
-    return energy, f, u, reference, {
+    result = (energy, f, u, reference, {
         "band_start": first, "band_stop": stop,
         "band_carrier": energy.shape[1],
         "energy_sha256": hashlib.sha256(energy[:, :logical_count].tobytes()).hexdigest(),
@@ -403,7 +593,11 @@ def response_weights(wfns, meta):
         "energy_max_ry": float(energy[:, :count].max()),
         "occupation_activity_floor": 0.0,
         "discarded_occupation_mass": 0.0,
-    }
+    })
+    if len(_RESPONSE_WEIGHTS_CACHE) >= 4:
+        _RESPONSE_WEIGHTS_CACHE.pop(0)
+    _RESPONSE_WEIGHTS_CACHE.append((enk_obj, occ_obj, first, stop, logical_count, result))
+    return result
 
 
 @dataclass(frozen=True, eq=False)
@@ -811,6 +1005,18 @@ def _anti_hermitian_ratios(mesh_xy):
     return jax.jit(anti_hermitian_ratios, out_shardings=NamedSharding(mesh_xy, P()))
 
 
+def _bank_strict_diagnostics(config) -> bool:
+    """True when extra per-batch GPU->host sync bank diagnostics are explicitly enabled."""
+    from runtime import debug_print_enabled
+    debug = getattr(config, "debug", None)
+    return bool(
+        debug_print_enabled()
+        or getattr(debug, "sigma_freq_debug_output", False)
+        or getattr(debug, "tangential_tr_odd_census", False)
+        or getattr(debug, "bank_strict_diagnostics", False)
+    )
+
+
 def _check_bare_hermitian(mesh_xy, q0, receipt, **moments):
     """GATE response_moment_hermiticity on one q batch's even bare moments.
 
@@ -1134,8 +1340,8 @@ def _compiled(kernel, args, *, ahead=False):
         if ahead:
             return _resolve_stream_program(state, args, ahead=True)
         kernel = _resolve_stream_program(state, args)
-    if isinstance(kernel, _Decided):
-        kernel = kernel.resolve(*args)          # the variant its LU decision names
+    if isinstance(kernel, (_Decided, _LocalOrFaceProgram)):
+        kernel = kernel.resolve(*args)          # the variant its decision names
     return _program_compiled(kernel, args, ahead=ahead)
 
 
@@ -1161,7 +1367,7 @@ def _bank_execution(meta, mesh_xy, receipt, config, *, photon=False):
         meta.tangential_capacity.at_phase()
         # Freeze the actual batch's program and LU together. Finish must use
         # this same checked program after donation, not a post-execution room.
-        if isinstance(kernel, _Decided):
+        if isinstance(kernel, (_Decided, _LocalOrFaceProgram)):
             kernel = kernel.resolve(*args)
         with timing.section('bank.compile.' + stage, announce=True):
             started = time.monotonic()
@@ -1318,91 +1524,98 @@ def _coulomb_algebra_cached(mesh_xy, n_packed, n_logical, layout, room=None):
         sqrt_v.dense_layout = layout
         return sqrt_v
 
+    def _build_local_coulomb(fallback_builder, dense_layout_name):
+        px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+        world = px * py
+        m_loc, n_loc = n_packed // px, n_packed // py
+        tol = float(n_logical * np.finfo(np.float64).eps)
+        check_tol = max(1.0e-7, 1.0e3 * float(n_packed) * float(np.finfo(np.float64).eps))
+
+        def _local_one(v_mat):
+            lam, vec = eigh_local(v_mat)
+            scale = jnp.max(jnp.abs(lam))
+            supported = lam > tol * scale
+            root = jnp.sqrt(jnp.where(supported, lam, 0.0))
+            inv = jnp.where(supported, 1.0 / jnp.where(supported, root, 1.0), 0.0)
+            vh = jnp.conj(vec.T)
+            h = (vec * root[None, :]) @ vh
+            hi = (vec * inv[None, :]) @ vh
+            recon = (vec * lam[None, :]) @ vh
+            v_norm = jnp.linalg.norm(v_mat)
+            err = jnp.linalg.norm(v_mat - recon) / jnp.maximum(v_norm, jnp.finfo(np.float64).tiny)
+            finite = jnp.all(jnp.isfinite(lam)) & jnp.all(jnp.isfinite(h)) & jnp.all(jnp.isfinite(hi))
+            bad_solve = (~finite) | ((v_norm > 0.0) & (err > check_tol))
+            neg = jnp.any(lam < -tol * scale)
+            return h, hi, neg, jnp.sum(supported, dtype=jnp.int64), bad_solve
+
+        @partial(jax.jit, in_shardings=(face,),
+                 out_shardings=((face, face, rep, rep), rep))
+        def _local_sqrt_v(value):
+            nb = int(value.shape[0])
+            pad = (-nb) % world
+            v_pad = jnp.pad(value, ((0, pad), (0, 0), (0, 0))) if pad else value
+            local_b = (nb + pad) // world
+
+            def _body(t):
+                if world > 1:
+                    u = jax.lax.all_to_all(
+                        t.reshape(world, local_b, m_loc, n_loc),
+                        ("x", "y"), split_axis=0, concat_axis=0, tiled=False)
+                    v_loc = u.reshape(px, py, local_b, m_loc, n_loc).transpose(
+                        2, 0, 3, 1, 4).reshape(local_b, n_packed, n_packed)
+                else:
+                    v_loc = t
+                r = jax.lax.axis_index("x") * py + jax.lax.axis_index("y")
+                real = (r * local_b + jnp.arange(local_b)) < nb
+                v_loc = jnp.where(real[:, None, None], v_loc, 0.0)
+                h_loc, hi_loc, neg_loc, rank_loc, fail_loc = jax.vmap(_local_one)(v_loc)
+                neg_any = jnp.any(jnp.where(real, neg_loc, False))
+                fail_any = jnp.any(jnp.where(real, fail_loc, False))
+                if world > 1:
+                    def _to_face(a):
+                        s = a.reshape(local_b, px, m_loc, py, n_loc).transpose(
+                            1, 3, 0, 2, 4).reshape(world, local_b, m_loc, n_loc)
+                        w = jax.lax.all_to_all(
+                            s, ("x", "y"), split_axis=0, concat_axis=0, tiled=False)
+                        return w.reshape(nb + pad, m_loc, n_loc)[:nb]
+                    h_f, hi_f = _to_face(h_loc), _to_face(hi_loc)
+                    neg_g = jax.lax.psum(neg_any.astype(jnp.int32), ("x", "y")) > 0  # exact-reduce: int32 boolean count
+                    fail_g = jax.lax.psum(fail_any.astype(jnp.int32), ("x", "y")) > 0  # exact-reduce: int32 boolean count
+                    ranks_g = jax.lax.all_gather(rank_loc, ("x", "y"), axis=0, tiled=True)[:nb]
+                else:
+                    h_f, hi_f = h_loc[:nb], hi_loc[:nb]
+                    neg_g, fail_g = neg_any, fail_any
+                    ranks_g = rank_loc[:nb]
+                return (h_f, hi_f, neg_g, ranks_g), fail_g
+
+            return shard_map(
+                _body, mesh=mesh_xy,
+                in_specs=P(None, "x", "y"),
+                out_specs=((P(None, "x", "y"), P(None, "x", "y"), P(), P()), P()),
+                check_vma=False)(v_pad)
+
+        return _LocalCoulombProgram(_local_sqrt_v, fallback_builder, dense_layout_name)
+
+    from distrib_la import Plan, eigh_stack_proposal, mesh_platform
     if resolution.layout == "local":
-        # Check analytically whether local whole-matrix eigh fits beside live
-        # bank allocations (avoids compiling a thrown-away distributed stack_route
-        # executable just to test ROUTE_BATCH_RESHARD).
         if room is None:
             from common.gpu_utils import shared_device_room
             room = _quantize_room(shared_device_room("tangential bank Coulomb root eigh"))
-        from distrib_la import eigh_stack_proposal
         world = int(mesh_xy.size)
-        use_local = (
-            world == 1
-            or eigh_stack_proposal(mesh_xy, (world, n_packed, n_packed), np.complex128) <= int(room)
+        ws_coul = int(eigh_stack_proposal(mesh_xy, (world, n_packed, n_packed), np.complex128))
+        use_local = world == 1 or ws_coul <= int(room)
+        Plan.record_routing_decision(
+            stage="bank.dispatch.coulomb_sqrt",
+            op="coulomb_sqrt",
+            shape=f"(batch, {n_packed}, {n_packed}) complex128",
+            workspace_bytes=ws_coul,
+            room_bytes=int(room),
+            route="local-batch" if use_local else "distributed-face",
+            reason=f"ws {ws_coul / (1 << 20):.1f} MiB <= room {int(room) / (1 << 20):.1f} MiB" if use_local else "exceeds room",
+            platform=mesh_platform(mesh_xy),
         )
         if use_local:
-            px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
-            world = px * py
-            m_loc, n_loc = n_packed // px, n_packed // py
-            tol = float(n_logical * np.finfo(np.float64).eps)
-            check_tol = max(1.0e-7, 1.0e3 * float(n_packed) * float(np.finfo(np.float64).eps))
-
-            def _local_one(v_mat):
-                lam, vec = eigh_local(v_mat)
-                scale = jnp.max(jnp.abs(lam))
-                supported = lam > tol * scale
-                root = jnp.sqrt(jnp.where(supported, lam, 0.0))
-                inv = jnp.where(supported, 1.0 / jnp.where(supported, root, 1.0), 0.0)
-                vh = jnp.conj(vec.T)
-                h = (vec * root[None, :]) @ vh
-                hi = (vec * inv[None, :]) @ vh
-                recon = (vec * lam[None, :]) @ vh
-                v_norm = jnp.linalg.norm(v_mat)
-                err = jnp.linalg.norm(v_mat - recon) / jnp.maximum(v_norm, jnp.finfo(np.float64).tiny)
-                finite = jnp.all(jnp.isfinite(lam)) & jnp.all(jnp.isfinite(h)) & jnp.all(jnp.isfinite(hi))
-                bad_solve = (~finite) | ((v_norm > 0.0) & (err > check_tol))
-                neg = jnp.any(lam < -tol * scale)
-                return h, hi, neg, jnp.sum(supported, dtype=jnp.int64), bad_solve
-
-            @partial(jax.jit, in_shardings=(face,),
-                     out_shardings=((face, face, rep, rep), rep))
-            def _local_sqrt_v(value):
-                nb = int(value.shape[0])
-                pad = (-nb) % world
-                v_pad = jnp.pad(value, ((0, pad), (0, 0), (0, 0))) if pad else value
-                local_b = (nb + pad) // world
-
-                def _body(t):
-                    if world > 1:
-                        u = jax.lax.all_to_all(
-                            t.reshape(world, local_b, m_loc, n_loc),
-                            ("x", "y"), split_axis=0, concat_axis=0, tiled=False)
-                        v_loc = u.reshape(px, py, local_b, m_loc, n_loc).transpose(
-                            2, 0, 3, 1, 4).reshape(local_b, n_packed, n_packed)
-                    else:
-                        v_loc = t
-                    r = jax.lax.axis_index("x") * py + jax.lax.axis_index("y")
-                    real = (r * local_b + jnp.arange(local_b)) < nb
-                    v_loc = jnp.where(real[:, None, None], v_loc, 0.0)
-                    h_loc, hi_loc, neg_loc, rank_loc, fail_loc = jax.vmap(_local_one)(v_loc)
-                    neg_any = jnp.any(jnp.where(real, neg_loc, False))
-                    fail_any = jnp.any(jnp.where(real, fail_loc, False))
-                    if world > 1:
-                        def _to_face(a):
-                            s = a.reshape(local_b, px, m_loc, py, n_loc).transpose(
-                                1, 3, 0, 2, 4).reshape(world, local_b, m_loc, n_loc)
-                            w = jax.lax.all_to_all(
-                                s, ("x", "y"), split_axis=0, concat_axis=0, tiled=False)
-                            return w.reshape(nb + pad, m_loc, n_loc)[:nb]
-                        h_f, hi_f = _to_face(h_loc), _to_face(hi_loc)
-                        neg_g = jax.lax.psum(neg_any.astype(jnp.int32), ("x", "y")) > 0  # exact-reduce: int32 boolean count
-                        fail_g = jax.lax.psum(fail_any.astype(jnp.int32), ("x", "y")) > 0  # exact-reduce: int32 boolean count
-                        ranks_g = jax.lax.all_gather(rank_loc, ("x", "y"), axis=0, tiled=True)[:nb]
-                    else:
-                        h_f, hi_f = h_loc[:nb], hi_loc[:nb]
-                        neg_g, fail_g = neg_any, fail_any
-                        ranks_g = rank_loc[:nb]
-                    return (h_f, hi_f, neg_g, ranks_g), fail_g
-
-                return shard_map(
-                    _body, mesh=mesh_xy,
-                    in_specs=P(None, "x", "y"),
-                    out_specs=((P(None, "x", "y"), P(None, "x", "y"), P(), P()), P()),
-                    check_vma=False)(v_pad)
-
-            return _LocalCoulombProgram(
-                _local_sqrt_v,
+            return _build_local_coulomb(
                 lambda: _coulomb_algebra_cached(mesh_xy, n_packed, n_logical, "distributed", None),
                 layout,
             )
@@ -1410,6 +1623,29 @@ def _coulomb_algebra_cached(mesh_xy, n_packed, n_logical, layout, room=None):
 
     eig = plan("eigh", mesh_xy, backend="distributed", n=n_packed,
                batched_route=resolution.batched_route, budget_bytes=room)
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    world = px * py
+    if room is not None and eig.backend == "one_device" and n_packed % px == 0 and n_packed % py == 0:
+        ws_coul = int(eigh_stack_proposal(mesh_xy, (world, n_packed, n_packed), np.complex128))
+        admitted, reason = eig.admits_local_batch(
+            ws_coul, nb=world, n=n_packed, dtype=np.complex128, room=room)
+        Plan.record_routing_decision(
+            stage="bank.dispatch.coulomb_sqrt",
+            op="coulomb_sqrt",
+            shape=f"(batch, {n_packed}, {n_packed}) complex128",
+            workspace_bytes=ws_coul,
+            room_bytes=int(room),
+            route="local-batch" if admitted else "distributed-face",
+            reason=reason,
+            platform=mesh_platform(mesh_xy),
+        )
+        if admitted:
+            prog = _build_local_coulomb(
+                lambda: _coulomb_algebra_cached(mesh_xy, n_packed, n_logical, "distributed", None),
+                "local",
+            )
+            prog.eigh_plan = eig
+            return prog
     kernel = _build_checked(eig, "distributed")
     kernel.eigh_plan = eig
     return kernel
@@ -2116,8 +2352,9 @@ def compute_moment_bank(wfns, meta, config, *, mesh_xy, sym, bank_io,
                                                   q_ids=tuple(qids[q0:q1]), execute=execute)
                     # The batch's totals finish here, so their device time is theirs.
                     timing.stage_wait((a0, a1) + ((o0, o1) if ordered else ()))
-                with _moment_phase(receipt, "diagnostics"):
-                    _check_bare_hermitian(mesh_xy, q0, receipt, A0=a0, A1=a1)
+                if _bank_strict_diagnostics(config):
+                    with _moment_phase(receipt, "diagnostics"):
+                        _check_bare_hermitian(mesh_xy, q0, receipt, A0=a0, A1=a1)
                 operands = (h,a0,a1,o0,o1) if ordered else (h,a0,a1)
                 with _moment_phase(receipt, "dyson"):
                     result = (ordered_moments(moments, execute, *operands) if ordered and vertex is None
@@ -2136,7 +2373,7 @@ def compute_moment_bank(wfns, meta, config, *, mesh_xy, sym, bank_io,
                         values[name] = add_direct_gamma_field(values[name], coefficient,
                             gamma_vectors=direct_head["gamma_vectors"],
                             layout=bank_io["photon_layout"], mesh=mesh_xy)
-                if ordered:
+                if ordered and _bank_strict_diagnostics(config):
                     with _moment_phase(receipt, "diagnostics"):
                         _record_odd_moments(q0, *(values[name] for name in ("M0", "M1", "M2", "M3")),
                                             receipt)
@@ -2468,11 +2705,31 @@ def _gather_group_rules(requests, tree):
         else:
             payload = np.frombuffer(pickle.dumps(local, protocol=pickle.HIGHEST_PROTOCOL), np.uint8)
             lengths = np.asarray(all_gather_processes(np.asarray(payload.size, np.int32)), np.int64).reshape(-1)
-            padded = np.zeros(int(lengths.max()), np.uint8)
-            padded[:payload.size] = payload
-            gathered = np.asarray(all_gather_processes(padded), np.uint8)
-            shards = [pickle.loads(np.ascontiguousarray(gathered[r, :int(n)]).tobytes())
-                      for r, n in enumerate(lengths)]
+            max_len = int(lengths.max())
+            # Keep every gather strictly inside common.collectives' 64 KiB host KV
+            # window so bank.rule_construction never triggers GPU device_put + XLA compile.
+            chunk_bytes = max(1, 65536 // world)
+            if max_len == 0:
+                shards = [[] for _ in range(world)]
+            elif max_len <= chunk_bytes:
+                padded = np.zeros(max_len, np.uint8)
+                padded[:payload.size] = payload
+                gathered = np.asarray(all_gather_processes(padded), np.uint8)
+                shards = [pickle.loads(np.ascontiguousarray(gathered[r, :int(n)]).tobytes())
+                          for r, n in enumerate(lengths)]
+            else:
+                chunks_per_rank = [[] for _ in range(world)]
+                for off in range(0, max_len, chunk_bytes):
+                    width = min(chunk_bytes, max_len - off)
+                    buf = np.zeros(width, np.uint8)
+                    if off < payload.size:
+                        take = min(width, payload.size - off)
+                        buf[:take] = payload[off:off + take]
+                    part = np.asarray(all_gather_processes(buf), np.uint8)
+                    for r in range(world):
+                        chunks_per_rank[r].append(part[r])
+                shards = [pickle.loads(np.concatenate(chunks_per_rank[r])[:int(n)].tobytes())
+                          for r, n in enumerate(lengths)]
         for shard in shards:
             for i, node, rules, error in shard:
                 known[i][node] = _REFUSED if error is not None else rules
@@ -3055,7 +3312,6 @@ def _stream_executable(wfns, meta, mesh_xy, support, *, q_ids, n_outputs, ordere
 def _direct_passes(wfns, meta, mesh_xy, q_count):
     """The charge direct stream's row passes (``w_isdf._direct_pass_plan``), or ``None``
     without a raw-parent plan."""
-    _wait_response_imports()
     from .w_isdf import _direct_pass_plan
     import minimax
     parent = wfns.green_parent
@@ -3095,7 +3351,6 @@ def stream_segments(wfns, meta, mesh_xy, q_count, vertex):
 
 def _photon_plans(wfns, meta, mesh_xy, families, q_count):
     """The four-current direct stream's window plans per family pair (``w_isdf._photon_pass_plans``)."""
-    _wait_response_imports()
     import minimax
     from .w_isdf import _photon_pass_plans
     half_plans = tuple(plan.dirac_halves()[0] for plan in families.plans)
@@ -3910,18 +4165,14 @@ def produce_sample_bank(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_i
         if need_value and not partner:
             if vertex is not None:
                 _photon_sample_norms(receipt,value,q0,sample,bank_io["photon_layout"],mesh_xy)
-            elif z[sample].real == 0:
+            elif z[sample].real == 0 and _bank_strict_diagnostics(config):
                 # Both censuses read only self-negative (TRIM) parents at real
-                # supports (Re z = 0); test that on the host first, so no other
-                # parent or sample dispatches a device slice, and batch all TRIM
-                # parents of this sample into one fused reciprocity kernel.
+                # supports (Re z = 0); gated behind strict diagnostics so
+                # production runs pay zero GPU->host sync overhead.
                 trim_parents = [iq for iq in range(q0, q1) if _self_negative(int(qids[iq]), meta)]
                 if trim_parents:
                     _reciprocity_census_batch(receipt, value, trim_parents, qids, q0,
                                               z[sample].imag, mesh_xy)
-                    # Diagnostic only (nothing reads it): an extra Dyson solve per
-                    # imaginary sample at every TRIM parent, so it runs under the
-                    # debug-output dial, never in the production prefactor.
                     if ordered and tr_odd_census:
                         for iq in trim_parents:
                             part = slice(iq-q0,iq-q0+1)

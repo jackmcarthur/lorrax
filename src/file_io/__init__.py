@@ -106,6 +106,6 @@ from .centroids import (
     validate_centroid_selection,
 )
 from .paths import resolve_input_paths
-from .read_bgw_vcoul import read_bgw_vcoul, fill_v_grid_for_q, BGWVcoulTable
+from vcoul import read_bgw_vcoul, fill_v_grid_for_q, BGWVcoulTable  # noqa: E402
 
 from .restart_bundle import read_eqp_assembly_receipt, read_eval_energies

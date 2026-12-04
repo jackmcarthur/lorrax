@@ -430,7 +430,6 @@ def test_head_wing_photon_and_resolvent_systemic_optimizations(mesh):
     from gw.head_correction import (
         HeadSigmaDiag,
         _fold_photon_q0_from_yw,
-        _fold_photon_q0_response,
         _photon_q0_factor_orbit,
         apply_q0_head_rank1,
         apply_q0_head_rank1_sharded,
@@ -465,7 +464,7 @@ def test_head_wing_photon_and_resolvent_systemic_optimizations(mesh):
     want_eps = 1.0 + v_bare * resp_ref
     np.testing.assert_allclose(got_eps, want_eps, rtol=1e-13, atol=1e-13)
 
-    # 2. Single-pass _fold_photon_q0_response and O(N_body) _fold_photon_q0_from_yw.
+    # 2. O(N_body) _fold_photon_q0_from_yw.
     nb = 4 * max(px, py)
     S_dir = cplx(2, 2, 4, 4)
     Y_np = cplx(2, 4, nb)
@@ -477,14 +476,11 @@ def test_head_wing_photon_and_resolvent_systemic_optimizations(mesh):
     Wg_dev = device_put_process_local(Wg_np, NamedSharding(mesh, P("x", "y")))
     Z_dev = device_put_process_local(Z_np, NamedSharding(mesh, P(None, "y", None)))
 
-    S_fold_1 = np.asarray(gather_to_host(
-        _fold_photon_q0_response(S_dir_dev, Y_dev, Wg_dev, Z_dev, vol, mesh_xy=mesh)))
     YW_y, WZ_x = small_head_wing_halves_sharded(Y_dev, Wg_dev, Z_dev, mesh_xy=mesh)
     S_fold_2 = np.asarray(gather_to_host(
         _fold_photon_q0_from_yw(S_dir_dev, YW_y, Z_dev, vol, mesh_xy=mesh)))
     S_ref = S_dir + np.einsum("aAm,mn,bnB->abAB", Y_np, Wg_np, Z_np) / vol
     S_ref = 0.5 * (S_ref + np.swapaxes(S_ref, 0, 1))
-    np.testing.assert_allclose(S_fold_1, S_ref, rtol=1e-13, atol=1e-13)
     np.testing.assert_allclose(S_fold_2, S_ref, rtol=1e-13, atol=1e-13)
 
     # 3. Factored 3-pass vs 9-pass photon low-rank update linearity (with no-plan orbit).

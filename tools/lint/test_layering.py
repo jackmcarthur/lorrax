@@ -2239,6 +2239,21 @@ def test_the_host_field_ratchet_allows_owned_staging_and_small_metadata():
         assert scan_refit_host_replication('import numpy as np\n'+body, mod) == [], (mod, body)
 
 
+def test_no_runtime_to_cli_imports():
+    """Runtime library modules must not import standalone CLI entrypoints."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "test_runtime_cli_imports",
+        pathlib.Path(__file__).with_name("test_runtime_cli_imports.py"),
+    )
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+    mod.test_no_runtime_to_cli_imports()
+    mod.test_scanner_catches_banned_and_top_level_cli_imports()
+
+
 def _main():
     import inspect
 

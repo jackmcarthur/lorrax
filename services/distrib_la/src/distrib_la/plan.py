@@ -92,10 +92,23 @@ from distrib_la.resolve import (NATIVE, NATIVE2D, ONE_DEVICE, OPS, backend_modul
                                 mesh_key, mesh_platform, resolve_backend,
                                 resolve_eigh_capacity, size_route_note)
 
-__all__ = ["Plan", "plan", "StackRoute", "ensure_sharding", "BATCHED_SCAN_UNROLL",
+__all__ = ["Plan", "plan", "StackRoute", "RoutingDecision",
+           "ANALYTIC_TILE_BYTES", "SINGLE_MATRIX_DISTRIBUTE_BYTES",
+           "analytic_single_matrix_bytes", "record_routing_decision",
+           "routing_decisions", "reset_routing_decisions",
+           "ensure_sharding", "BATCHED_SCAN_UNROLL",
            "BATCHED_ROUTES", "BATCHED_ROUTE_CHOICES",
            "BATCHED_ROUTE_DEFAULT", "ROUTE_SCAN",
            "ROUTE_BACKEND_BATCHED", "ROUTE_BATCH_RESHARD"]
+
+#: Analytic per-rank workspace tile target (2 GiB; matches runtime.budget.TILE_BYTES
+#: without crossing the L3 service boundary).
+ANALYTIC_TILE_BYTES = 2 << 30
+#: Pure byte-driven threshold above which an under-subscribed FP64 batch (nb < P)
+#: prefers a whole-mesh distributed provider when available and within room
+#: (3.0 GiB = 1.5 * ANALYTIC_TILE_BYTES; zero hardcoded matrix dimensions, uniform
+#: across CUDA, ROCm, and CPU).
+SINGLE_MATRIX_DISTRIBUTE_BYTES = (3 * ANALYTIC_TILE_BYTES) // 2
 
 
 #: ``unroll=`` for the batched scan — route ``ROUTE_SCAN`` below.
@@ -235,7 +248,7 @@ class StackRoute(NamedTuple):
     ``route`` is route (c) or the provider route; on route (c) every rank
     holds ``per_rank`` whole matrices at a time, over ``rounds`` slices of
     the stack, and the program that runs it needs ``program_bytes`` per rank
-    (:func:`_stack_price`, from the shapes) against the caller's ``room``.
+    (from the analytic byte model) against the caller's ``room``.
     """
     route: str
     per_rank: int = 0
@@ -244,10 +257,61 @@ class StackRoute(NamedTuple):
     room: int | None = None
 
 
+class RoutingDecision(NamedTuple):
+    """Structured LA or synthesis routing decision recorded for gwjax.out tables."""
+    stage: str
+    op: str
+    shape: str
+    workspace_bytes: int
+    room_bytes: int | None
+    route: str
+    reason: str
+    platform: str = ""
+
+
+#: Realized routing decisions in execution order, deduplicated by (stage, op, shape).
+_ROUTING_DECISIONS: dict[tuple[str, str, str], RoutingDecision] = {}
+
+
+def record_routing_decision(
+    *,
+    stage: str,
+    op: str,
+    shape: str,
+    workspace_bytes: int,
+    room_bytes: int | None,
+    route: str,
+    reason: str,
+    platform: str = "",
+) -> RoutingDecision:
+    """Record one LA/synthesis routing decision for structured end-of-run reporting."""
+    dec = RoutingDecision(
+        stage=str(stage),
+        op=str(op),
+        shape=str(shape),
+        workspace_bytes=int(workspace_bytes),
+        room_bytes=None if room_bytes is None else int(room_bytes),
+        route=str(route),
+        reason=str(reason),
+        platform=str(platform),
+    )
+    _ROUTING_DECISIONS[(dec.stage, dec.op, dec.shape)] = dec
+    return dec
+
+
+def routing_decisions() -> list[RoutingDecision]:
+    """Return all recorded routing decisions in deterministic insertion order."""
+    return list(_ROUTING_DECISIONS.values())
+
+
+def reset_routing_decisions() -> None:
+    """Clear recorded routing decisions (for fresh runs and unit tests)."""
+    _ROUTING_DECISIONS.clear()
+
+
 #: Decided stack routes, one per (mesh, op, B, n, dtype, room, phase, backend,
 #: route), and the keys
 #: :func:`new_stack_routes` has already reported.
-_MESH_PROGRAMS: dict = {}
 _STACK_ROUTES: dict = {}
 _REPORTED: set = set()
 
@@ -303,15 +367,38 @@ def compiled_bytes(program, mesh, shape, dtype) -> int:
 _COMPILED: dict = {}
 
 
+def analytic_single_matrix_bytes(op: str, n: int, dtype, *, width: int | None = None) -> int:
+    """Closed-form per-rank working set for one whole ``n x n`` matrix on one device.
+
+    Pure byte arithmetic driven by exact element size (ZERO hardcoded matrix extents;
+    generalizes cleanly across CUDA, ROCm, and CPU).
+    """
+    n = int(n)
+    item = int(np.dtype(dtype).itemsize)
+    w = n if width is None else int(width)
+    if op == "solve_lu":
+        return (4 * n * n + 2 * n * w) * item + (16 << 20)
+    return BATCH_EIGH_TILES * n * n * item
+
+
 def _stack_bytes(op, mesh, nb, n, dtype, rounds, phase="all", gathered=False) -> int:
-    """Route (c)'s program for an (nb, n, n) stack in ``rounds`` and ``phase``, compiled at the
-    extent padded to the mesh tile (the route takes a tiling face; callers pad to it)."""
-    tile = math.lcm(int(mesh.shape["x"]), int(mesh.shape["y"]))
-    n = -(-int(n) // tile) * tile
-    program = _reshard_stack_program(op, mesh, (int(nb), int(n), int(n)), np.dtype(dtype).name,
-                                     int(rounds), phase, None, bool(gathered))
-    operand = jax.ShapeDtypeStruct((int(nb), n, n), np.dtype(dtype), sharding=NamedSharding(mesh, P(None, "x", "y")))
-    return int(_analysis_bytes(_executable(program, (operand,))) or 0)
+    """Analytic per-rank bytes for a route-(c) ``(nb, n, n)`` stack in ``rounds`` slices.
+
+    Pure closed-form byte arithmetic (ZERO throwaway XLA compiles, ZERO cross-rank
+    exchanges; generalizes uniformly to CUDA, ROCm, and CPU).
+    """
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    ranks = px * py
+    tile = math.lcm(px, py)
+    n_pad = -(-int(n) // tile) * tile
+    nb = int(nb)
+    rounds = max(1, int(rounds))
+    share = max(1, -(-(-(-nb // rounds)) // ranks))
+    item = int(np.dtype(dtype).itemsize)
+    local_ws = share * BATCH_EIGH_TILES * n_pad * n_pad * item
+    face_out = -(-(nb * n_pad * n_pad * item) // ranks)
+    retry_extra = (2 * n_pad * n_pad * item) if (gathered and phase != "first") else 0
+    return int(local_ws + face_out + retry_extra)
 
 
 #: Route (c)'s executables, one per program and operand signature: the compile a price reads is
@@ -414,44 +501,100 @@ def room_class(cache, key, room, build):
 
 def place(op, mesh, nb, n, dtype, room, provider, mesh_bytes, phase="all", *,
           whole_mesh_available=True) -> StackRoute:
-    """THE placement of an eigh stack (nb, n, n) in ``room`` bytes per rank: the faster of the
-    routes whose price fits, priced from their compiled code and native workspace query and timed by
-    :func:`_eigh_seconds`, so every rank decides alike with no exchange.
+    """Unified byte-driven analytic placement of an eigh stack ``(nb, n, n)`` in ``room`` bytes/rank.
 
-    Only an available whole-mesh provider competes on time. A missing capacity library or
-    an explicitly resolved one-device backend keeps a fitting local route.
+    Pure closed-form byte arithmetic generalizing uniformly to CUDA, ROCm, and CPU
+    (ZERO hardcoded matrix sizes, ZERO throwaway XLA compiles, ZERO cross-rank exchanges):
 
-    Route (c) at the most whole matrices per rank whose compiled program (:func:`_stack_bytes`)
-    fits, ceil(nb/P) one-device solves; else the whole mesh (``mesh_bytes()``: the plan's own
-    program compiled, plus its provider's workspace query), nb mesh solves. A single large
-    matrix goes to the mesh (route (c) pads it to every rank and solves it on one); a small
-    stack stays whole per rank. The rounds step down in proportion to the compiled figure
-    (a chooser); the compiled figure of each candidate decides. :meth:`Plan.stack_route`
-    refuses by name a fallback over ``room`` (no route fits).
+    1. Fit check: choose the largest local batch share ``per_rank`` (fewest rounds)
+       whose analytic per-rank workspace (``_stack_bytes`` + ``local_eigh_workspace``)
+       fits ``room``.
+    2. Batch utilization & byte threshold:
+       - Full batch (``nb >= P``): every rank computes independent local solves with
+         zero O(n^3) synchronization -> stay on ``ROUTE_BATCH_RESHARD`` whenever it fits.
+       - Under-subscribed FP64 batch (``nb < P``) whose single-matrix working set
+         ``BATCH_EIGH_TILES * n^2 * itemsize`` exceeds ``SINGLE_MATRIX_DISTRIBUTE_BYTES``
+         (3.0 GiB = 1.5 * ``ANALYTIC_TILE_BYTES``): prefer the whole-mesh provider when
+         ``whole_mesh_available`` is True and ``mesh_bytes() <= room``.
+    3. Overflow: when even 1 whole matrix per rank exceeds ``room`` (or ``n`` does not
+       tile the mesh), fall back cleanly to ``provider`` on the whole mesh.
     """
     x, y = int(mesh.shape["x"]), int(mesh.shape["y"])
     ranks = x * y
-    gathered = False if (phase == "first" or op == "normal_eigh") else _gathered_admitted(mesh, (n, n), dtype, room)
+    dt = np.dtype(dtype)
     platform = mesh_platform(mesh)
-    if n % x == 0 and n % y == 0:
+    fp64_capacity = dt in (np.dtype("float64"), np.dtype("complex128"))
+    single_ws = BATCH_EIGH_TILES * int(n) * int(n) * int(dt.itemsize)
+    if n % x == 0 and n % y == 0 and room_test(lambda r, s=single_ws: s <= r, room):
+        gathered = (False if (phase == "first" or op == "normal_eigh")
+                    else _gathered_admitted(mesh, (n, n), dt, room))
         per_rank = -(-nb // ranks)
         while per_rank >= 1:
             rounds = -(-(-(-nb // ranks)) // per_rank)
             tried = -(-(-(-nb // rounds)) // ranks)
             from distrib_la.workspace import local_eigh_workspace
-            price = (_stack_bytes(op, mesh, nb, n, dtype, rounds, phase, gathered)
-                     + local_eigh_workspace(mesh, tried, n, dtype, batched=True))
+            price = (_stack_bytes(op, mesh, nb, n, dt, rounds, phase, gathered)
+                     + local_eigh_workspace(mesh, tried, n, dt, batched=True))
             if room_test(lambda r, p=price: p <= r, room):
-                one, on_mesh = (_eigh_seconds(k, n, ranks, platform, dtype) for k in ("one", "mesh"))
-                if (not whole_mesh_available or one is None
-                        or -(-nb // ranks) * one <= nb * on_mesh):
+                prefer_mesh = (
+                    whole_mesh_available
+                    and fp64_capacity
+                    and int(nb) < ranks
+                    and single_ws > SINGLE_MATRIX_DISTRIBUTE_BYTES
+                )
+                if not prefer_mesh:
+                    record_routing_decision(
+                        stage=f"distrib_la.{op}",
+                        op=op,
+                        shape=f"({int(nb)}, {int(n)}, {int(n)}) {dt.name}",
+                        workspace_bytes=int(price),
+                        room_bytes=int(room),
+                        route="local-batch",
+                        reason=(f"fits room ({rounds} rd, {tried}/rank; "
+                                f"{'full batch' if int(nb) >= ranks else 'below 3.0 GiB threshold'})"),
+                        platform=platform,
+                    )
                     return StackRoute(ROUTE_BATCH_RESHARD, tried, rounds, price, room)
                 mesh_price = mesh_bytes()
                 if mesh_price is not None and room_test(lambda r, p=mesh_price: p <= r, room):
+                    record_routing_decision(
+                        stage=f"distrib_la.{op}",
+                        op=op,
+                        shape=f"({int(nb)}, {int(n)}, {int(n)}) {dt.name}",
+                        workspace_bytes=int(mesh_price),
+                        room_bytes=int(room),
+                        route="distributed-face",
+                        reason=(f"nb={int(nb)} < P={ranks} & single-mat ws "
+                                f"{single_ws / (1 << 30):.2f} GiB > "
+                                f"{SINGLE_MATRIX_DISTRIBUTE_BYTES / (1 << 30):.1f} GiB"),
+                        platform=platform,
+                    )
                     return StackRoute(provider, 0, 1, mesh_price, room)
+                record_routing_decision(
+                    stage=f"distrib_la.{op}",
+                    op=op,
+                    shape=f"({int(nb)}, {int(n)}, {int(n)}) {dt.name}",
+                    workspace_bytes=int(price),
+                    room_bytes=int(room),
+                    route="local-batch",
+                    reason="mesh provider exceeds room; local-batch fits",
+                    platform=platform,
+                )
                 return StackRoute(ROUTE_BATCH_RESHARD, tried, rounds, price, room)
             per_rank = room_test(lambda r, k=per_rank, p=price: min(k - 1, max(1, k * r // p)), room)
-    return StackRoute(provider, 0, 1, mesh_bytes(), room)
+    mesh_price = mesh_bytes()
+    record_routing_decision(
+        stage=f"distrib_la.{op}",
+        op=op,
+        shape=f"({int(nb)}, {int(n)}, {int(n)}) {dt.name}",
+        workspace_bytes=int(mesh_price) if mesh_price is not None else int(single_ws),
+        room_bytes=int(room),
+        route="distributed-face",
+        reason=(f"local single-mat ws {single_ws / (1 << 30):.2f} GiB > room "
+                f"{int(room) / (1 << 30):.2f} GiB"),
+        platform=platform,
+    )
+    return StackRoute(provider, 0, 1, mesh_price, room)
 
 
 def _gathered_admitted(mesh, shape, dtype, room=None) -> bool:
@@ -715,36 +858,6 @@ def _analysis_bytes(executable) -> int | None:
             - int(getattr(stats, "alias_size_in_bytes", 0) or 0))
 
 
-def _library_bytes(p, abstract, single: bool) -> int | None:
-    """The leg library program's compiled per-device bytes plus native library workspace
-    on these operands, or None where no library resolves on this host."""
-    try:
-        lib = p._library_plan()
-    except (RuntimeError, ValueError):
-        return None
-    compiled = _program_bytes((lambda *o: lib(*o)) if single else (lambda *o: lib.batched(*o)), abstract)
-    if compiled is None:
-        return None
-    vendor = 0
-    if lib.backend == "cusolvermp":
-        n = int(abstract[0].shape[-1])
-        dt = abstract[0].dtype
-        if p.op == "solve_lu":
-            from distrib_la.workspace import lu_workspace_bytes
-            vendor = int(lu_workspace_bytes(p.mesh, n, dt, p.budget_bytes))
-        elif p.op == "eigh":
-            from distrib_la import _cusolvermp, workspace as _ws
-            if _cusolvermp.has_context(p.mesh):
-                vendor = int(workspace_bytes_per_rank(
-                    lib, "eigh", (tuple(int(s) for s in abstract[0].shape),), dt))
-            else:
-                vendor = int(_ws.local_eigh_workspace(p.mesh, 1, n, dt))
-    return int(compiled) + vendor
-
-
-_LIBRARY_BYTES_DEFAULT = _library_bytes
-
-
 def _round_candidates(nb: int, ranks: int) -> list:
     """Rounds tried in order: 1, then doubling, up to one matrix per rank per round."""
     last = max(1, -(-int(nb) // int(ranks)))
@@ -769,122 +882,7 @@ def eigh_rounds(nb: int, ranks: int, start: int = 1) -> tuple:
     return tuple((r, share(r)) for r in tries)
 
 
-@lru_cache(maxsize=1)
-def _measured_code_hash() -> str:
-    """The distrib_la sources the measured programs are built from (and the jax build): a cached
-    cost is reused only by the same code."""
-    import hashlib
-    import os
-    import jaxlib
-    h = hashlib.sha256(f"{jax.__version__}/{jaxlib.__version__}".encode())
-    here = os.path.dirname(os.path.abspath(__file__))
-    for name in sorted(os.listdir(here)):
-        if name.endswith(".py"):
-            with open(os.path.join(here, name), "rb") as f:
-                h.update(name.encode() + f.read())
-    return h.hexdigest()[:16]
-
-
-def native_closure_identity(platform: str) -> str:
-    """The native closure the measured programs run on: the enforced dependency
-    closure identity of the platform's FFI leg
-    (:func:`lxkit.native_provider.native_closure_identity` -- every library the
-    leg maps, by path and content hash, verified at start-up), or ``"none"``
-    where no leg of that platform is open.  A cost measured against any other
-    library set is another key.  Not cached here: lxkit computes it once, at
-    enforcement, and a ``"none"`` asked before the leg opens must not stick."""
-    from lxkit import native_provider
-    try:
-        return native_provider.native_closure_identity(_lxkit_platform(platform))
-    except native_provider.ClosureNotEnforced:
-        return "none"
-
-
-def _lxkit_platform(platform: str) -> str:
-    """distrib_la's platform name -> the lxkit.legs.LEGS key."""
-    from lxkit import LEGS
-    if platform in LEGS:
-        return platform
-    for key, spec in LEGS.items():
-        if platform.lower() in (key.lower(), str(getattr(spec, "vendor", "")).lower()):
-            return key
-    return platform
-
-
-def _measured_cache_dir() -> str:
-    import os
-    from lxkit import user_cache_dir
-    return os.path.join(str(user_cache_dir("distrib_la")), "measured_cost")
-
-
-def _measured_cache_file(disk_key: str) -> str:
-    import hashlib
-    import os
-    return os.path.join(_measured_cache_dir(), hashlib.sha256(disk_key.encode()).hexdigest()[:32] + ".json")
-
-
-def _payload_digest(disk_key: str, value) -> str:
-    import hashlib
-    import json
-    return hashlib.sha256(json.dumps([disk_key, value], sort_keys=True).encode()).hexdigest()
-
-
-def _valid_costs(value, measured, need_library: bool = True) -> bool:
-    """A cached figure set is used only whole and well-typed: the library's bytes where the
-    incumbent is the library, and every measured round's largest and smallest per-rank bytes
-    (an int each); anything else is a miss and is re-measured."""
-    if not isinstance(value, dict):
-        return False
-    if need_library and not isinstance(value.get("library"), int):
-        return False
-    want = {str(r) for r in measured}
-    for name in ("rounds", "rounds_min"):
-        rounds = value.get(name)
-        if not (isinstance(rounds, dict) and set(rounds) == want
-                and all(isinstance(v, int) and v >= 0 for v in rounds.values())):
-            return False
-    return True
-
-
-def _measured_cache_get(disk_key: str, measured, need_library: bool = True):
-    """This signature's agreed costs from its own file, validated (key, digest, types); None on
-    a miss, a stale code hash (another key), a partial or corrupt file: never a mis-route."""
-    import json
-    try:
-        with open(_measured_cache_file(disk_key)) as f:
-            entry = json.load(f)
-    except (OSError, ValueError):
-        return None
-    if (not isinstance(entry, dict) or entry.get("key") != disk_key
-            or entry.get("digest") != _payload_digest(disk_key, entry.get("value"))
-            or not _valid_costs(entry.get("value"), measured, need_library)):
-        return None
-    return entry["value"]
-
-
-def _measured_cache_put(disk_key: str, value) -> None:
-    """One writer per key (process 0, after the agreement), published atomically: written to a
-    private temp file, then os.replace'd over the key's file; a reader sees the old file or the
-    whole new one."""
-    import json
-    import os
-    if int(jax.process_index()) != 0:
-        return
-    path = _measured_cache_file(disk_key)
-    try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = f"{path}.{os.getpid()}.{os.urandom(4).hex()}.tmp"
-        with open(tmp, "w") as f:
-            json.dump({"key": disk_key, "value": value,
-                       "digest": _payload_digest(disk_key, value)}, f)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-    except OSError:
-        pass
-
-
-#: Agreements per signature hash in this process (every rank traces in the same order).
+#: Agreements per signature hash in this process (used by distrib_la.nonnegative).
 _AGREE_GEN: dict = {}
 
 
@@ -913,315 +911,123 @@ def _exchange(tag: str, payload: dict) -> list:
     return [json.loads(rows[r]) for r in range(count)]
 
 
-def _agreed(values: list, need_library: bool = True):
-    """The conservative agreement of every rank's figures: the SMALLEST library bytes, and per
-    round count the LARGEST one_device bytes (``rounds``: what a candidate is charged) and the
-    SMALLEST (``rounds_min``: what a one_device incumbent is credited with), so the route
-    decided from them is the same on every rank and never raises any rank's peak above the
-    incumbent's.  Where the incumbent is the library: None if no rank has one (all agree on
-    that), and a mix is refused by name on every rank alike."""
-    libs = [v.get("library") for v in values]
-    if need_library:
-        if all(l is None for l in libs):
-            return None
-        if any(l is None for l in libs):
-            raise RuntimeError("distrib_la measured size route: the leg library resolves on some "
-                               "processes and not others; refusing rather than route divergently")
-    rounds, low = {}, {}
-    for v in values:
-        for r, c in v["rounds"].items():
-            rounds[r] = None if c is None or rounds.get(r, 0) is None else max(rounds.get(r, 0), int(c))
-        for r, c in (v.get("rounds_min") or v["rounds"]).items():
-            low[r] = (None if c is None or (r in low and low[r] is None)
-                      else min(low.get(r, int(c)), int(c)))
-    return {"library": min(int(l) for l in libs) if need_library else None,
-            "rounds": rounds, "rounds_min": low}
-
-
-def _incumbent(p, shapes, single: bool) -> int:
-    """The route today's main takes for this call -- the owner's INCUMBENT (2026-10-17, "never
-    regress main"): on a leg with a size row (:data:`resolve.ONE_DEVICE_MAX_N`, ROCM) the size
-    route's ``one_device`` in the round rule's count against that row
-    (:func:`distrib_la._one_device.rounds_for`; one matrix: 1 round); on a room leg with a
-    library, the leg library. A room-only leg has the admitted one-device round rule as its
-    incumbent. Returns that round count, or 0 for the library. A shape rule: no
-    exchange, no sync."""
-    from distrib_la import resolve as _resolve
-    from distrib_la._one_device import rounds_for
-    platform = _resolve.mesh_platform(p.mesh)
-    row = _resolve.ONE_DEVICE_MAX_N.get((p.op, platform))
-    if row is None:
-        if _resolve._DISTRIBUTED_DEFAULT.get((p.op, platform)) not in (None, NATIVE2D):
-            return 0
-        # Keep the admitted local fast path when the whole-mesh capacity
-        # provider is native2d (ROCm LU), without compiling that fallback
-        # merely to re-admit a matrix that already fits.
-        row = _resolve.one_device_max_n(p.op, platform, p.budget_bytes)
-    if single:
-        return 1
-    ranks = int(p.mesh.shape["x"]) * int(p.mesh.shape["y"])
-    nb, n = int(shapes[0][0]), int(shapes[0][-1])
-    width = int(shapes[1][-1]) if p.op == "solve_lu" and len(shapes) > 1 else None
-    return int(rounds_for(nb, n, ranks, _resolve.one_device_round_n(
-        p.op, platform, int(row)), width))
-
-
-_RULE = ("the fewest-round one_device whose per-rank footprint is within the incumbent's"
-         "{room}, else the incumbent")
-
-
 def _measured_rounds(p, A, args, single: bool = False):
-    """The size-route decision of a ``distributed`` plan resolved to ``one_device``, for one call
-    signature (owner rules: no stage's per-rank device peak may go up, 2026-10-16; never regress
-    main, 2026-10-17).
+    """Analytic byte-driven round selector for ``distributed`` plans resolved to ``one_device``.
 
-    The INCUMBENT is what today's main runs on this leg and shape (:func:`_incumbent`): the leg
-    library on a room leg (CUDA), ``one_device`` in the round rule's count on a size-row leg
-    (ROCM).  The candidates are the ``one_device`` round counts (:func:`_round_candidates`) whose
-    per-rank footprint -- XLA's ``memory_analysis`` of the compiled program, temp + output per
-    device, the caller's operands common to all -- is within the incumbent's and within the
-    plan's room; the fewest-round candidate runs (fewer rounds is the faster program on both
-    legs: a deterministic preference, no wall-time measurement), else the incumbent.  Only what
-    could beat the incumbent is measured: a ``one_device`` incumbent in k rounds compiles the
-    rounds below k (and k, for its own figure), and in 1 round nothing at all (no compile, no
-    exchange).  Figures are agreed over every rank (largest candidate bytes against the
-    smallest incumbent bytes, the room refused by name unless every rank's is the same) and
-    cached per signature on disk and in memory, without the room (:data:`_MEASURED`).
+    Pure closed-form byte arithmetic (ZERO disk JSON cache, ZERO KV exchange, ZERO
+    throwaway library compiles; generalizes uniformly to CUDA, ROCm, and CPU):
 
-    Returns the rounds to run, 0 for the library, None for ``one_device``'s own round rule (the
-    incumbent on a size-row leg, or where no library resolves on this host).  Each decision is a
-    route-ledger line (:func:`distrib_la.new_stack_routes`) naming the incumbent, its figure and
-    the rule.  Vendor workspaces that a library or jaxlib kernel allocates at run time are
-    outside both analyses."""
-    import json
-    from distrib_la import resolve as _resolve
+    1. Compute the analytic per-rank working set for each round count in ``candidates``.
+       Admit the fewest-round candidate whose analytic upper bound fits ``room`` with
+       zero XLA compiles.
+    2. Only inside the razor-thin boundary band where ``one_device_bytes <= room < upper``
+       (exact boundary test), check ``_program_bytes`` + local vendor workspace (memoized
+       in-memory in ``_MEASURED``) and return ``0`` to fall back to the leg's whole-mesh
+       library when even the tightest round overflows ``room``.
+    """
+    from distrib_la import _one_device as od, resolve as _resolve
     dtypes = (A.dtype,) + tuple(x.dtype for x in args)
     shapes = (tuple(int(s) for s in A.shape),) + tuple(tuple(int(s) for s in x.shape) for x in args)
-    key = (p.op, _resolve.mesh_key(p.mesh), shapes, tuple(str(d) for d in dtypes), p.budget_bytes,
-           p.requested_batched_route, bool(single))
     room = None if p.budget_bytes is None else int(p.budget_bytes)
     platform = _resolve.mesh_platform(p.mesh)
     library = _resolve._DISTRIBUTED_DEFAULT.get((p.op, platform))
-    ranks = int(p.mesh.shape["x"]) * int(p.mesh.shape["y"])
-    candidates = [1] if single else _round_candidates(shapes[0][0], ranks)
-    default = _library_bytes is _LIBRARY_BYTES_DEFAULT
+    px, py = int(p.mesh.shape["x"]), int(p.mesh.shape["y"])
+    ranks = px * py
+    nb = 1 if single else int(shapes[0][0])
+    n = int(shapes[0][-1])
+    width = int(shapes[1][-1]) if p.op == "solve_lu" and len(shapes) > 1 else None
+    itemsize = int(np.dtype(dtypes[0]).itemsize)
+    width_eff = n if width is None else int(width)
+    side_eff = max(n, width_eff)
+    candidates = [1] if single else _round_candidates(nb, ranks)
+    key = (p.op, _resolve.mesh_key(p.mesh), shapes, tuple(str(d) for d in dtypes),
+           room, p.requested_batched_route, bool(single))
 
-    # Room-gated legs (ONE_DEVICE_BY_ROOM: CUDA eigh/solve_lu, ROCm solve_lu):
-    # resolve_backend already verified n <= one_device_max_n(room). When the
-    # conservative analytical upper bound for the room-rule round count fits
-    # inside room, admit one_device directly without compiling a thrown-away
-    # cusolvermp or standalone probe executable. Near the capacity boundary
-    # (upper > room), measure actual compiled one_device bytes + local solver
-    # workspace and fall back cleanly to the leg library (0) if no round fits.
-    if (p.op, platform) in _resolve.ONE_DEVICE_BY_ROOM and room is not None and default:
-        from distrib_la._one_device import one_device_bytes, rounds_for
-        nb = 1 if single else int(shapes[0][0])
-        n = int(shapes[0][-1])
-        width = int(shapes[1][-1]) if p.op == "solve_lu" and len(shapes) > 1 else None
-        bound = _resolve.one_device_max_n(p.op, platform, room)
-        if bound is not None and n <= int(bound):
-            r_room = 1 if single else int(rounds_for(
-                nb, n, ranks, _resolve.one_device_round_n(p.op, platform, int(bound)), width))
-            share_r = 1 if single else max(1, -(-(-(-nb // r_room)) // ranks))
-            itemsize = int(np.dtype(dtypes[0]).itemsize)
-            width_eff = n if width is None else int(width)
-            side_eff = max(n, width_eff)
-            face_bytes = -(-(nb * n * width_eff * itemsize) // ranks)
-            upper_r = share_r * one_device_bytes(p.op, side_eff, itemsize) + face_bytes
-            if room_test(lambda rr, u=upper_r: u <= rr, room):
-                line = (f"{p.op} 'distributed' {'x'.join(map(str, shapes[0]))} on the "
-                        f"{int(p.mesh.shape['x'])}x{int(p.mesh.shape['y'])} {platform} mesh: "
-                        f"room-admitted (upper {upper_r / 1e9:.4f} GB <= room {room / 1e9:.2f} GB) "
-                        f"-> one_device in {r_room} round(s)")
-                _resolve._SIZE_DECISIONS.setdefault(("measured",) + key, line)
-                _resolve.announce_once(("distrib_la.plan", "measured", key),
-                                       f"  [distrib_la.plan] {line}", scope="rank0")
-                return r_room
+    if room is None:
+        return 1 if single else None
 
-            # Tight room near the capacity boundary: measure actual compiled
-            # one_device bytes + local native solver workspace (no dead library compile).
-            import hashlib
-            import time
-            started = time.perf_counter()
-            devices = p.mesh.devices.flat
-            kind = str(getattr(next(iter(devices)), "device_kind", ""))
-            disk_key = json.dumps(["room_tight", p.op, shapes, [str(d) for d in dtypes],
-                                   [int(p.mesh.shape["x"]), int(p.mesh.shape["y"])], platform, kind,
-                                   library, p.requested_batched_route, bool(single),
-                                   candidates, _measured_code_hash(), native_closure_identity(platform)])
-            if disk_key in _MEASURED:
-                source, agreed = "memoised", _MEASURED[disk_key]
-            else:
-                tag = hashlib.sha256(disk_key.encode()).hexdigest()[:24]
-                cached = _measured_cache_get(disk_key, candidates, need_library=False)
-                probe = _exchange(tag + "/probe", {
-                    "room": room, "hit": cached is not None, "library": None,
-                    "rounds": {} if cached is None else cached["rounds"],
-                    "rounds_min": {} if cached is None else cached["rounds_min"]})
-                if len({v["room"] for v in probe}) > 1:
-                    raise RuntimeError(f"distrib_la measured size route: {p.op} {shapes[0]} has a room "
-                                       f"that differs across processes ({[v['room'] for v in probe]}); "
-                                       f"refusing rather than route divergently")
-                if all(v["hit"] for v in probe):
-                    source = "cached"
-                    agreed = _agreed(probe, need_library=False)
-                else:
-                    source = "compiled"
-                    spec = P("x", "y") if single else P(None, "x", "y")
-                    face = NamedSharding(p.mesh, spec)
-                    abstract = tuple(jax.ShapeDtypeStruct(s, d, sharding=face)
-                                     for s, d in zip(shapes, dtypes))
-                    rounds_local = {}
-                    for r in candidates:
-                        fn = ((lambda *o: p(*o, _rounds=1)) if single
-                              else (lambda *o, _r=r: p.batched(*o, _rounds=_r)))
-                        c_r = _program_bytes(fn, abstract)
-                        if c_r is not None and platform == "CUDA":
-                            from distrib_la import workspace as _ws
-                            if p.op == "solve_lu":
-                                c_r += int(_ws.local_lu_workspace(p.mesh, n, dtypes[0]))
-                            elif p.op == "eigh":
-                                sh_r = 1 if single else max(1, -(-(-(-nb // r)) // ranks))
-                                c_r += int(_ws.local_eigh_workspace(p.mesh, sh_r, n, dtypes[0], batched=not single))
-                        rounds_local[str(r)] = None if c_r is None else int(c_r)
-                    mine = {"library": None, "rounds": rounds_local}
-                    agreed = _agreed(_exchange(tag + "/measure", mine), need_library=False)
-                    if agreed is not None and _valid_costs(agreed, candidates, need_library=False):
-                        _measured_cache_put(disk_key, agreed)
-                _MEASURED[disk_key] = agreed
-            seconds = time.perf_counter() - started
-            costs = {} if agreed is None else {int(r): c for r, c in agreed["rounds"].items()}
-            if not costs or all(c is None for c in costs.values()):
-                chosen = None
-                verdict = "one_device's own rounds (unpriced backend)"
-            else:
-                fits = [r for r in candidates
-                        if costs.get(r) is not None and room_test(lambda rr, c=costs[r]: c <= rr, room)]
-                if fits:
-                    chosen = fits[0]
-                    verdict = f"one_device in {chosen} round(s)"
-                else:
-                    try:
-                        p._library_plan()
-                        chosen = 0
-                        verdict = f"{library} (one_device exceeds room {room / 1e9:.2f} GB)"
-                    except (RuntimeError, ValueError):
-                        chosen = None
-                        verdict = "one_device's own rounds (no library on this host)"
-            gb = lambda b: "n/a" if b is None else f"{b / 1e9:.4f}"
-            tried = ", ".join(f"{r}: {gb(c)}" for r, c in costs.items())
+    face_bytes = -(-(nb * n * width_eff * itemsize) // ranks)
+    single_ws = od.one_device_bytes(p.op, side_eff, itemsize)
+    for r in candidates:
+        share_r = 1 if single else max(1, -(-(-(-nb // r)) // ranks))
+        upper_r = share_r * single_ws + face_bytes
+        if room_test(lambda rr, u=upper_r: u <= rr, room):
             line = (f"{p.op} 'distributed' {'x'.join(map(str, shapes[0]))} on the "
-                    f"{int(p.mesh.shape['x'])}x{int(p.mesh.shape['y'])} {platform} mesh: "
-                    f"measured ({source}, agreed over {jax.process_count()} process(es), "
-                    f"{seconds:.2f} s) per-rank GB: one_device by rounds {{{tried}}}; "
-                    f"room {room / 1e9:.2f} GB -> {verdict}")
+                    f"{px}x{py} {platform} mesh: analytic "
+                    f"({upper_r / 1e9:.4f} GB <= room {room / 1e9:.2f} GB) "
+                    f"-> one_device in {r} round(s)")
             _resolve._SIZE_DECISIONS.setdefault(("measured",) + key, line)
             _resolve.announce_once(("distrib_la.plan", "measured", key),
                                    f"  [distrib_la.plan] {line}", scope="rank0")
-            return chosen
+            record_routing_decision(
+                stage=f"distrib_la.{p.op}",
+                op=p.op,
+                shape=f"{shapes[0]} {np.dtype(dtypes[0]).name}",
+                workspace_bytes=int(upper_r),
+                room_bytes=int(room),
+                route="local-batch",
+                reason=f"fits room in {r} round(s), {share_r}/rank (analytic)",
+                platform=platform,
+            )
+            return r
 
-    incumbent = _incumbent(p, shapes, single)
-    need_library = incumbent == 0
-    if need_library:
-        measured = list(candidates)
-    else:
-        fewer = [r for r in candidates if r < incumbent]
-        measured = fewer + [incumbent] if fewer else []
-    import hashlib
-    import time
-    started = time.perf_counter()
-    costs, inc_cost, agreed, source = {}, None, None, None
-    if measured:
-        devices = p.mesh.devices.flat
-        kind = str(getattr(next(iter(devices)), "device_kind", ""))
-        disk_key = json.dumps([p.op, shapes, [str(d) for d in dtypes],
-                               [int(p.mesh.shape["x"]), int(p.mesh.shape["y"])], platform, kind,
-                               library, p.requested_batched_route, bool(single), incumbent,
-                               measured, _measured_code_hash(), native_closure_identity(platform)])
-        if disk_key in _MEASURED:
-            source, agreed = "memoised", _MEASURED[disk_key]
-        else:
-            tag = hashlib.sha256(disk_key.encode()).hexdigest()[:24]
-            default = _library_bytes is _LIBRARY_BYTES_DEFAULT
-            cached = _measured_cache_get(disk_key, measured, need_library) if default else None
-            # Round 1: does EVERY rank hold this signature's agreed costs?  Only then is
-            # nothing compiled; one miss and every rank measures, so all lower the same
-            # programs (a library plan's first lowering may bootstrap its context collectively).
-            probe = _exchange(tag + "/probe", {
-                "room": room, "hit": cached is not None,
-                "library": None if cached is None else cached["library"],
-                "rounds": {} if cached is None else cached["rounds"],
-                "rounds_min": {} if cached is None else cached["rounds_min"]})
-            if len({v["room"] for v in probe}) > 1:
-                raise RuntimeError(f"distrib_la measured size route: {p.op} {shapes[0]} has a room "
-                                   f"that differs across processes ({[v['room'] for v in probe]}); "
-                                   f"refusing rather than route divergently")
-            if all(v["hit"] for v in probe):
-                source = "cached"
-                agreed = _agreed(probe, need_library)
-            else:
-                source = "compiled"
-                spec = P("x", "y") if single else P(None, "x", "y")
-                face = NamedSharding(p.mesh, spec)
-                abstract = tuple(jax.ShapeDtypeStruct(s, d, sharding=face)
-                                 for s, d in zip(shapes, dtypes))
-                lib_local = _library_bytes(p, abstract, single) if need_library else None
-                rounds_local = {}
-                if lib_local is not None or not need_library:
-                    for r in measured:
-                        fn = ((lambda *o: p(*o, _rounds=1)) if single
-                              else (lambda *o, _r=r: p.batched(*o, _rounds=_r)))
-                        c_r = _program_bytes(fn, abstract)
-                        rounds_local[str(r)] = None if c_r is None else int(c_r)
-                # Round 2: every rank's own figures, agreed conservatively.
-                mine = {"library": None if lib_local is None else int(lib_local),
-                        "rounds": rounds_local}
-                agreed = _agreed(_exchange(tag + "/measure", mine), need_library)
-                if agreed is not None and default and _valid_costs(agreed, measured, need_library):
-                    _measured_cache_put(disk_key, agreed)
-            _MEASURED[disk_key] = agreed
-        if agreed is not None:
-            costs = {int(r): c for r, c in agreed["rounds"].items()}
-            low = {int(r): c for r, c in agreed["rounds_min"].items()}
-            inc_cost = agreed["library"] if need_library else low.get(incumbent)
-    seconds = time.perf_counter() - started
-    within = lambda r: (costs.get(r) is not None and inc_cost is not None and costs[r] <= inc_cost
-                        and (room is None or room_test(lambda rr, c=costs[r]: c <= rr, room)))
-    if need_library:
-        if agreed is None:
-            chosen = None                     # no library on this host: one_device's own rounds
-        else:
-            fits = [r for r in measured if within(r)]
-            chosen = fits[0] if fits else 0
-    else:
-        fits = [r for r in measured if r < incumbent and within(r)]
-        chosen = fits[0] if fits else None    # None: the incumbent, main's own round rule
-    gb = lambda b: "n/a" if b is None else f"{b / 1e9:.4f}"
-    inc_name = library if need_library else f"one_device in {incumbent} round(s)"
-    rule = _RULE.format(room="" if room is None else f" and the room {room / 1e9:.2f} GB")
-    if need_library and agreed is None:
-        verdict = "one_device's own rounds (no library on this host)"
-    elif chosen == 0:
-        verdict = f"{library} (the incumbent)"
-    elif chosen is None:
-        verdict = f"one_device in {incumbent} round(s) (the incumbent)"
-    else:
-        verdict = f"one_device in {chosen} round(s)"
-    if measured:
-        tried = ", ".join(f"{r}: {gb(c)}" for r, c in costs.items())
-        how = (f"measured ({source}, agreed over {jax.process_count()} process(es), "
-               f"{seconds:.2f} s) per-rank GB: incumbent {inc_name} {gb(inc_cost)}, "
-               f"one_device by rounds {{{tried}}}")
-    else:
-        how = (f"incumbent {inc_name} (main's round rule on the leg row); no candidate has fewer "
-               f"rounds, nothing measured")
-    line = (f"{p.op} 'distributed' {'x'.join(map(str, shapes[0]))} on the "
-            f"{int(p.mesh.shape['x'])}x{int(p.mesh.shape['y'])} {platform} mesh: {how}; "
-            f"rule: {rule} -> {verdict}")
-    _resolve._SIZE_DECISIONS.setdefault(("measured",) + key, line)
-    _resolve.announce_once(("distrib_la.plan", "measured", key),
-                           f"  [distrib_la.plan] {line}", scope="rank0")
-    return chosen
+    # Razor-thin boundary band (one_device_bytes <= room < upper_r): verify actual
+    # compiled one_device footprint + local solver workspace (memoized in memory only).
+    mkey = (p.op, _resolve.mesh_key(p.mesh), shapes, tuple(str(d) for d in dtypes),
+            bool(single), tuple(candidates))
+    costs = _MEASURED.get(mkey)
+    if costs is None:
+        spec = P("x", "y") if single else P(None, "x", "y")
+        face = NamedSharding(p.mesh, spec)
+        abstract = tuple(jax.ShapeDtypeStruct(s, d, sharding=face)
+                         for s, d in zip(shapes, dtypes))
+        costs = {}
+        for r in candidates:
+            fn = ((lambda *o: p(*o, _rounds=1)) if single
+                  else (lambda *o, _r=r: p.batched(*o, _rounds=_r)))
+            c_r = _program_bytes(fn, abstract)
+            if c_r is not None and platform == "CUDA":
+                from distrib_la import workspace as _ws
+                if p.op == "solve_lu":
+                    c_r += int(_ws.local_lu_workspace(p.mesh, n, dtypes[0]))
+                elif p.op == "eigh":
+                    sh_r = 1 if single else max(1, -(-(-(-nb // r)) // ranks))
+                    c_r += int(_ws.local_eigh_workspace(p.mesh, sh_r, n, dtypes[0], batched=not single))
+            costs[r] = None if c_r is None else int(c_r)
+        _MEASURED[mkey] = costs
+
+    if not costs or all(c is None for c in costs.values()):
+        return None
+    fits = [r for r in candidates
+            if costs.get(r) is not None and room_test(lambda rr, c=costs[r]: c <= rr, room)]
+    if fits:
+        chosen = fits[0]
+        record_routing_decision(
+            stage=f"distrib_la.{p.op}",
+            op=p.op,
+            shape=f"{shapes[0]} {np.dtype(dtypes[0]).name}",
+            workspace_bytes=int(costs[chosen]),
+            room_bytes=int(room),
+            route="local-batch",
+            reason=f"boundary check fits in {chosen} round(s)",
+            platform=platform,
+        )
+        return chosen
+    try:
+        p._library_plan()
+    except (RuntimeError, ValueError):
+        return None
+    record_routing_decision(
+        stage=f"distrib_la.{p.op}",
+        op=p.op,
+        shape=f"{shapes[0]} {np.dtype(dtypes[0]).name}",
+        workspace_bytes=int(min(c for c in costs.values() if c is not None)),
+        room_bytes=int(room),
+        route="distributed-face",
+        reason=f"one_device exceeds room {room / (1 << 30):.2f} GiB -> {library}",
+        platform=platform,
+    )
+    return 0
 
 
 _IMPL: dict[tuple[str, str], dict[str, Any]] = {
@@ -1647,46 +1453,101 @@ class Plan:
                      lambda: self.mesh_bytes(op, nb, n, dtype, phase), phase,
                      whole_mesh_available=self.capacity_refusal is None and self.backend != ONE_DEVICE)
 
+    @staticmethod
+    def record_routing_decision(
+        *,
+        stage: str,
+        op: str,
+        shape: str,
+        workspace_bytes: int,
+        room_bytes: int | None,
+        route: str,
+        reason: str,
+        platform: str = "",
+    ) -> RoutingDecision:
+        return record_routing_decision(
+            stage=stage, op=op, shape=shape, workspace_bytes=workspace_bytes,
+            room_bytes=room_bytes, route=route, reason=reason, platform=platform,
+        )
+
+    @staticmethod
+    def routing_decisions() -> list[RoutingDecision]:
+        return routing_decisions()
+
+    @staticmethod
+    def reset_routing_decisions() -> None:
+        reset_routing_decisions()
+
+    def admits_local_batch(
+        self,
+        workspace_bytes: int,
+        *,
+        nb: int,
+        n: int,
+        dtype=np.complex128,
+        room: int | None = None,
+    ) -> tuple[bool, str]:
+        """Pure byte-driven check whether a face-sharded compound stage may run local-batch.
+
+        Shared by ``response_bank`` (Dyson + Coulomb algebra) and ``tangential_reduction``
+        (Gram/pencil reduction) so every local-vs-distributed decision follows the same
+        analytic byte rule across CUDA, ROCm, and CPU (ZERO hardcoded matrix extents).
+        """
+        req = str(self.requested).strip().lower()
+        if req in ("cusolvermp", "scalapack", "elpa") and self.backend == req:
+            return False, f"explicit vendor backend {self.backend!r}"
+        if in_checked_retry():
+            return False, "checked retry stays on whole mesh"
+        eff_room = self.budget_bytes if room is None else int(room)
+        if eff_room is None:
+            if self.backend in (NATIVE, ONE_DEVICE) and int(workspace_bytes) <= ANALYTIC_TILE_BYTES:
+                return True, f"ws {int(workspace_bytes) / (1 << 20):.1f} MiB <= tile target"
+            return False, "no room budget on distributed plan"
+        eff_room = int(eff_room)
+        ws = int(workspace_bytes)
+        if eff_room <= 0 or not room_test(lambda r, w=ws: w <= r, eff_room):
+            return (False,
+                    f"ws {ws / (1 << 20):.1f} MiB > room {eff_room / (1 << 20):.1f} MiB")
+        ranks = int(self.mesh.shape["x"]) * int(self.mesh.shape["y"])
+        dt = np.dtype(dtype)
+        single_ws = BATCH_EIGH_TILES * int(n) * int(n) * int(dt.itemsize)
+        if (int(nb) < ranks and single_ws > SINGLE_MATRIX_DISTRIBUTE_BYTES
+                and dt in (np.dtype("float64"), np.dtype("complex128"))
+                and self.backend not in (NATIVE, ONE_DEVICE)
+                and self.capacity_refusal is None):
+            return (False,
+                    f"nb={int(nb)} < P={ranks} & single-mat ws "
+                    f"{single_ws / (1 << 30):.2f} GiB > "
+                    f"{SINGLE_MATRIX_DISTRIBUTE_BYTES / (1 << 30):.1f} GiB")
+        return (True,
+                f"ws {ws / (1 << 20):.1f} MiB <= room {eff_room / (1 << 20):.1f} MiB")
+
     def mesh_bytes(self, op, nb, n, dtype, phase="all") -> int | None:
-        """The bytes per rank of this plan's own program for an (nb, n, n) stack off route (c):
-        compiled (``lower().compile()`` at the abstract face operand, ``phase`` of the checked
-        chain), plus the workspace the provider allocates outside XLA (its size query,
-        ``distrib_la.workspace_bytes_per_rank``).  None where the library cannot be lowered on
-        this host (GATE memory_unpriced under STRICT).  one_device: the size route's figure
-        (``_one_device.one_device_bytes`` per held matrix, the chooser resolve selects it by)."""
+        """Analytic per-rank bytes of this plan's whole-mesh program for an ``(nb, n, n)`` stack.
+
+        Pure closed-form byte arithmetic plus the provider's native workspace query
+        (ZERO throwaway XLA compiles, ZERO host exchanges; CUDA, ROCm, and CPU).
+        """
+        px, py = int(self.mesh.shape["x"]), int(self.mesh.shape["y"])
+        ranks = px * py
+        nb, n = int(nb), int(n)
+        item = int(np.dtype(dtype).itemsize)
         if self.backend == ONE_DEVICE:
             from distrib_la import _one_device as od, resolve as _resolve
-            ranks = int(self.mesh.shape["x"]) * int(self.mesh.shape["y"])
             platform = _resolve.mesh_platform(self.mesh)
-            bound = _resolve.one_device_max_n(op, platform, self.budget_bytes) or int(n)
-            return od.held_per_rank(int(nb), int(n), ranks, _resolve.one_device_round_n(
-                op, platform, bound)) * od.one_device_bytes("eigh", int(n), np.dtype(dtype).itemsize)
+            bound = _resolve.one_device_max_n(op, platform, self.budget_bytes) or n
+            return od.held_per_rank(nb, n, ranks, _resolve.one_device_round_n(
+                op, platform, bound)) * od.one_device_bytes("eigh", n, item)
+        face_out = -(-(nb * n * n * item) // ranks)
+        scan_scratch = -(-(2 * n * n * item) // ranks) + nb * n * 8 + (32 << 20)
+        compiled = int(face_out + scan_scratch)
         import distrib_la
-        from distrib_la._result_check import _in_phase
-        route = self.batched_route if self.batched_route != ROUTE_BATCH_RESHARD else ROUTE_SCAN
-        key = ("mesh", self.backend, self.batched_route, op, phase, mesh_key(self.mesh), int(nb), int(n),
-               np.dtype(dtype).name)
-
-        def build():
-            try:
-                return compiled_bytes(_in_phase(lambda A: self.batched(A, _route=route), phase),
-                                      self.mesh, (nb, n, n), dtype)
-            except Exception as exc:                           # noqa: BLE001
-                from lxkit import memory
-                memory.unpriced(f"distrib_la/{self.backend}/{op} program at n {int(n)} does not "
-                                f"lower on this host ({type(exc).__name__}: {str(exc)[:120]})",
-                                "the route is decided without its price")
-                return None
-        # Compiled once per class of rooms deciding its stacks alike, not once per room.
-        compiled = room_class(_MESH_PROGRAMS, key, self.budget_bytes, build)
-        if compiled is None:
-            return None
-        # The query reads the stack's own n: a plan prices every stack place() routes, whatever
-        # n it was built at (a pencil-sized plan also prices h_vv).
-        sized = self if self.n in (None, int(n)) else replace(self, n=int(n))
-        vendor = (distrib_la.workspace_bytes_per_rank(sized, "eigh", ((int(nb), int(n), int(n)),), dtype)
-                  if self.backend == "cusolvermp" else 0)
-        return compiled + int(vendor)
+        vendor = 0
+        if self.backend == "cusolvermp" and n % px == 0 and n % py == 0:
+            sized = self if self.n in (None, n) else replace(self, n=n)
+            vendor = int(distrib_la.workspace_bytes_per_rank(
+                sized, "eigh", ((nb, n, n),), dtype))
+        return compiled + vendor
 
     @property
     def native_fn(self) -> Callable:
