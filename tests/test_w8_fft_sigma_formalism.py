@@ -52,7 +52,12 @@ Covers:
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
+
+_TESTS_DIR = str(Path(__file__).resolve().parent)
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
 
 import runtime  # noqa: F401 -- must precede numpy/jax
 from runtime.source_closure import ensure_source_closure
@@ -682,7 +687,8 @@ def test_w8_mode11_real_acc_and_qstore_contract(ns):
 
     # Verify universal chi_q_store_ok contract: ns in (1, 2, 4), single & split arm, n_out == 1
     assert not F.chi_q_store_ok(mesh, (4, 4, 4), ns, n_out=2)
-    assert not F.chi_q_store_ok(mesh, (1, 1, 1), ns, n_out=1)
+    is_cuda_mathdx = F.kconv_backend(mesh, (1, 1, 1)) == "mathdx"
+    assert F.chi_q_store_ok(mesh, (1, 1, 1), ns, n_out=1) == is_cuda_mathdx
 
 
 # ---------------------------------------------------------------------------
