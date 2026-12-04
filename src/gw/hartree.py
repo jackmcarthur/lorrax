@@ -37,11 +37,135 @@ from file_io.kin_ion import broadcast_star_wedge
 
 __all__ = [
     "ExactHartreeMatrices",
+    "can_retain_occupied_psi_G",
+    "clear_retained_psi_G",
     "direct_field_matrices",
     "hartree_potential_from_rho",
+    "retain_occupied_psi_G",
     "star_wedge_kspec",
     "wedge_density_occupations",
 ]
+
+
+# Single-slot bounded host-spill cache so a fresh GW WFN.h5 pass can hand the
+# occupied+QP [0, b3) band-sharded sphere directly to Hartree without a 3rd
+# WFN.h5 read.  At most one entry is ever held; consuming or replacing evicts
+# the prior entry immediately.
+_RETAINED_OCCUPIED_PSI_G: dict = {}
+
+
+def _wfn_cache_key(wfn) -> tuple:
+    path = str(getattr(wfn, "path", getattr(wfn, "filename", "")))
+    return (
+        id(wfn), path,
+        int(wfn.nbands), int(wfn.ngkmax), int(wfn.nspinor),
+    )
+
+
+def can_retain_occupied_psi_G(*, nk: int, nb: int, ns: int, ngkmax: int,
+                              mesh) -> bool:
+    """True when retaining the ``[0, nb)`` sphere on host fits byte-driven room.
+
+    Agreed across every process in one collective so all ranks take the same
+    retain/skip decision.  Zero hardcoded tile sizes: bounded against both
+    process host RAM share and device room.
+    """
+    from common.gpu_utils import host_bytes_per_process
+    from common.wfn_layout import band_sphere_spec
+    from lxkit import memory
+    from runtime.aot_memory import agreed_chunks
+    from runtime.padding import padded_axis, spec_divisor
+
+    if int(nk) <= 0 or int(nb) <= 0 or int(ns) <= 0 or int(ngkmax) <= 0:
+        return False
+    p_band = int(spec_divisor(mesh, band_sphere_spec(), axis=1))
+    nb_pad = int(padded_axis(int(nb), p_band, name="Hartree retained bands").carrier)
+    per_rank_bytes = int(nk) * nb_pad * int(ns) * int(ngkmax) * 16 // max(1, p_band)
+    host_share = int(host_bytes_per_process())
+    try:
+        dev_room = int(memory.room(bucketed=False))
+    except Exception:
+        dev_room = host_share
+    min_host, min_dev = agreed_chunks(host_share, dev_room)
+    limit = min(max(0, min_host // 16), max(0, min_dev // 8))
+    return per_rank_bytes <= limit
+
+
+def clear_retained_psi_G() -> None:
+    """Release any retained occupied-band ``psi_G`` host spill."""
+    _RETAINED_OCCUPIED_PSI_G.clear()
+
+
+def retain_occupied_psi_G(*, wfn, k_domain: str, nb_logical: int,
+                          bispinor: bool, bispinor_lift: str | None,
+                          mesh, psi_G) -> None:
+    """Spill a band-sharded ``[0, nb_logical)`` sphere to host for Hartree reuse."""
+    from common.collectives import spill_to_host
+    _RETAINED_OCCUPIED_PSI_G.clear()
+    _RETAINED_OCCUPIED_PSI_G["entry"] = {
+        "wfn_key": _wfn_cache_key(wfn),
+        "k_domain": str(k_domain),
+        "nb_logical": int(nb_logical),
+        "bispinor": bool(bispinor),
+        "bispinor_lift": bispinor_lift,
+        "mesh_shape": tuple((ax, int(mesh.shape[ax])) for ax in mesh.axis_names),
+        "mesh_size": int(mesh.devices.size),
+        "spill": spill_to_host(psi_G),
+    }
+
+
+@partial(jax.jit, static_argnames=("nb_load", "nb_pad", "mesh"))
+def _trim_retained_psi_G(psi_G, k_rows, *, nb_load: int, nb_pad: int, mesh):
+    from jax.sharding import NamedSharding
+    from common.wfn_layout import band_sphere_spec
+
+    out = psi_G if k_rows is None else jnp.take(psi_G, k_rows, axis=0)
+    out = out[:, :nb_pad, :, :]
+    mask = (jnp.arange(nb_pad) < nb_load)[None, :, None, None]
+    out = jnp.where(mask, out, jnp.zeros((), dtype=out.dtype))
+    return jax.lax.with_sharding_constraint(
+        out, NamedSharding(mesh, band_sphere_spec()))
+
+
+def _consume_retained_psi_G(*, wfn, k_spec, nb_load: int, bispinor: bool,
+                            bispinor_lift: str | None, mesh):
+    """Consume a matching host-spilled ``[0, nb)`` sphere if retained, else ``None``."""
+    entry = _RETAINED_OCCUPIED_PSI_G.get("entry")
+    if entry is None:
+        return None
+    mesh_shape = tuple((ax, int(mesh.shape[ax])) for ax in mesh.axis_names)
+    if (entry["wfn_key"] != _wfn_cache_key(wfn)
+            or entry["bispinor"] != bool(bispinor)
+            or entry["bispinor_lift"] != bispinor_lift
+            or entry["mesh_shape"] != mesh_shape
+            or entry["mesh_size"] != int(mesh.devices.size)
+            or entry["nb_logical"] < int(nb_load)):
+        return None
+    k_domain = entry["k_domain"]
+    k_rows = None
+    if k_spec == k_domain:
+        pass
+    elif k_domain == "ibz" and getattr(k_spec, "rows", None) is not None:
+        k_rows = np.asarray(k_spec.rows, dtype=np.int32)
+    else:
+        return None
+
+    from common.collectives import device_put_process_local, restore_from_host
+    from common.wfn_layout import band_sphere_spec
+    from jax.sharding import NamedSharding
+    from runtime.padding import padded_axis, spec_divisor
+
+    _RETAINED_OCCUPIED_PSI_G.clear()
+    psi_G = restore_from_host(entry["spill"])
+    p_band = int(spec_divisor(mesh, band_sphere_spec(), axis=1))
+    nb_pad = int(padded_axis(int(nb_load), p_band, name="WfnLoader.band").carrier)
+    if k_rows is None and int(psi_G.shape[1]) == nb_pad and entry["nb_logical"] == int(nb_load):
+        return psi_G
+    k_rows_dev = (
+        None if k_rows is None
+        else device_put_process_local(k_rows, NamedSharding(mesh, P())))
+    return _trim_retained_psi_G(
+        psi_G, k_rows_dev, nb_load=int(nb_load), nb_pad=nb_pad, mesh=mesh)
 
 
 @partial(jax.jit, static_argnames=("mesh", "blat", "truncation_2d"))
@@ -397,7 +521,8 @@ def direct_field_matrices(wfn, sym, meta, *, truncation_2d: bool,
                           transverse_truncation_2d: bool | None = None,
                           transverse_hartree: bool = True,
                           print_fn=None,
-                          return_sharded: bool = False):
+                          return_sharded: bool = False,
+                          psi_G=None):
     """The exact FFT-grid ⟨mk|V_H|nk⟩ for all k — **(nk, nb, nb) Ry**.
 
     Single distributed source for the live GW Hamiltonian and density-SC
@@ -484,10 +609,19 @@ def direct_field_matrices(wfn, sym, meta, *, truncation_2d: bool,
         ngkmax=int(gtab.gvecs.shape[1]), charge_ns=charge_ns,
         with_transverse=with_transverse, grid=grid,
         n_sym=len(sym.active_symmetry_rows), ranks=int(mesh.devices.size))
-    psi_G = wfn.load(
-        bands=(0, nb_load), k=k_spec, sharding=band_sphere_spec(),
-        bispinor=bispinor,
-        bispinor_lift=representation.current_lift)
+    if psi_G is None:
+        psi_G = _consume_retained_psi_G(
+            wfn=wfn, k_spec=k_spec, nb_load=nb_load, bispinor=bispinor,
+            bispinor_lift=representation.current_lift, mesh=mesh)
+    if psi_G is not None:
+        log.debug(
+            f"  V_H: reusing retained [0, {nb_load}) band-sharded ψ(G) sphere "
+            "(0 extra WFN.h5 reads)")
+    else:
+        psi_G = wfn.load(
+            bands=(0, nb_load), k=k_spec, sharding=band_sphere_spec(),
+            bispinor=bispinor,
+            bispinor_lift=representation.current_lift)
     box_index = (wfn.box_index_dev(k=k_spec, mesh=mesh)
                  if hasattr(wfn, "box_index_dev") else wfn.box_index(k=k_spec))
     density_label = ("occupied bands" if exact_unit_occupations else

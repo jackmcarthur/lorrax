@@ -1752,7 +1752,8 @@ def _report_zeta_chunk_plan(
 
 
 def _reuse_zeta_faces(
-        band_slices, cfg, mem_est, mesh_xy, print_fn, sym, wfn, zeta_contract, zeta_h5_path):
+        band_slices, cfg, mem_est, mesh_xy, print_fn, sym, wfn, zeta_contract, zeta_h5_path,
+        preloaded_current=None):
     """Produce the reusable zeta paths and the required transverse wavefunction view."""
     log.info("")
     log.info("  " + "=" * 68)
@@ -1768,16 +1769,25 @@ def _reuse_zeta_faces(
     log.info("")
     if not cfg.bispinor:
         return zeta_h5_path, mem_est, None
-    log.debug(
-        f"  [bispinor] re-sampling ψ at the "
-        f"{int(zeta_contract.meta_transverse.n_rmu)} transverse "
-        "centroids for σ^B (the ζ_T fit is skipped, but Σ^B still "
-        "needs ψ(r_{μ_T})).")
+    pre_faces = (None if preloaded_current is None
+                 else preloaded_current.get("faces"))
+    if pre_faces is None:
+        log.debug(
+            f"  [bispinor] re-sampling ψ at the "
+            f"{int(zeta_contract.meta_transverse.n_rmu)} transverse "
+            "centroids for σ^B (the ζ_T fit is skipped, but Σ^B still "
+            "needs ψ(r_{μ_T})).")
+    else:
+        log.debug(
+            f"  [bispinor] reusing single-pass ψ at the "
+            f"{int(zeta_contract.meta_transverse.n_rmu)} transverse "
+            "centroids for σ^B (0 extra WFN.h5 reads).")
     return zeta_h5_path, mem_est, _transverse_wfn_data(
         wfn, sym, zeta_contract.meta_transverse,
         zeta_contract.centroids_transverse, cfg, mesh_xy, band_slices,
         zeta_contract.loader_band_chunk,
-        k_chunk_size=zeta_contract.loader_k_chunk)
+        k_chunk_size=zeta_contract.loader_k_chunk,
+        faces=pre_faces)
 
 
 def _plan_transverse_zeta(
@@ -1922,13 +1932,14 @@ def _fit_transverse_zeta_channels(
         _band_norms, _cent_T_idx, _chunks_T, _meta_T, _provenance_T,
         _reuse_T, _write_ibz_only_transverse,
         _zeta_T_paths, _zeta_cutoff, band_range_left, band_range_right, band_slices, cfg,
-        mesh_xy, print_fn, representation, sym, wfn, zeta_contract):
+        mesh_xy, print_fn, representation, sym, wfn, zeta_contract,
+        preloaded_current=None):
     """Fit the missing current channels on route G; return their wavefunction view.
 
     The missing channels share one μ-batch loop (docs/architecture/
-    zeta_fit_mubatch.md): one ψ(G) read samples the current faces and stays
-    resident for the loop, then each channel gets its own C_q^μ, factor and
-    ``zeta_q_mu{μ}.h5``.
+    zeta_fit_mubatch.md).  When ``preloaded_current`` was captured during the
+    single-pass dual-centroid WFN.h5 read, both the current faces and the
+    current G-slot store are restored directly with zero second WFN.h5 read.
     """
     from gw.isdf_fitting import fit_zeta_to_h5
     log.debug(f"\n  [bispinor] resolving ζ^{{μ_L=1,2,3}} on current-density "
@@ -1939,9 +1950,15 @@ def _fit_transverse_zeta_channels(
             log.info(f"  [zeta reuse] μ_L={mu} accepted at "
                      f"{_zeta_T_paths[mu]}; fit skipped independently.")
     faces = parent_psi = None
-    if missing:
-        # ONE ψ(G) pass for the current family, as for the charge family: the
-        # faces at the current centroids and the G-slot store the loop reads.
+    if preloaded_current is not None:
+        faces = preloaded_current.pop("faces", None)
+        pre_psi = preloaded_current.pop("parent_psi", None)
+        if missing and pre_psi is not None:
+            parent_psi = (pre_psi.restore()
+                          if hasattr(pre_psi, "restore") else pre_psi)
+        del pre_psi
+    if missing and (faces is None or parent_psi is None):
+        # Fallback when invoked standalone without a preloaded dual-centroid pass.
         from common.psi_G_store import load_parent_psi_G
         with timing.section("gw_jax.load_centroid_wfns_current"):
             _psi = load_parent_psi_G(
@@ -2025,7 +2042,8 @@ def _fit_transverse_zeta_channels(
 def fit_zeta(wfn, sym, meta, centroid_indices, mesh_xy, cfg, band_slices, tmp_dir,
              chunks, print_fn=print,
              zeta_contract=None,
-             k_unfold_plan=None, psi_nmu_parent=None, psi_mun_parent=None):
+             k_unfold_plan=None, psi_nmu_parent=None, psi_mun_parent=None,
+             preloaded_current=None):
 	"""Fit missing charge/current ζ channels from their typed parents, preserving independent reuse; see docs/architecture/zeta_fit_face_psi_cct.md."""
 	from common.gamma_matrices import set_gamma_contract_mode
 	representation = resolve_four_current_representation(
@@ -2048,7 +2066,8 @@ def fit_zeta(wfn, sym, meta, centroid_indices, mesh_xy, cfg, band_slices, tmp_di
 	    chunks, print_fn, zeta_h5_path)
 	if zeta_contract.reuse:
 	    return _reuse_zeta_faces(
-	        band_slices, cfg, mem_est, mesh_xy, print_fn, sym, wfn, zeta_contract, zeta_h5_path)
+	        band_slices, cfg, mem_est, mesh_xy, print_fn, sym, wfn, zeta_contract,
+	        zeta_h5_path, preloaded_current=preloaded_current)
 	_fit_T = cfg.bispinor and not all(_reuse_T)
 	(_meta_T, _cent_T_idx, _chunks_T, _write_ibz_only_transverse) = _plan_transverse_zeta(
 	    _reuse_T, band_slices, cfg, mesh_xy, print_fn, sym, wfn, zeta_contract,
@@ -2092,7 +2111,8 @@ def fit_zeta(wfn, sym, meta, centroid_indices, mesh_xy, cfg, band_slices, tmp_di
 	        _band_norms, _cent_T_idx, _chunks_T, _meta_T, _provenance_T,
 	        _reuse_T, _write_ibz_only_transverse, _zeta_T_paths,
 	        _zeta_cutoff, band_range_left, band_range_right, band_slices, cfg, mesh_xy, print_fn,
-	        representation, sym, wfn, zeta_contract)
+	        representation, sym, wfn, zeta_contract,
+	        preloaded_current=preloaded_current)
 	    if tt_tiles is not None:
 	        from .v_q_bispinor import BispinorFitV
 	        fit_v = fit_v or BispinorFitV(zeta_h5_path)
@@ -2292,6 +2312,33 @@ def _vcoul_transverse_inputs(
     return zeta_dir, zeta_T_paths, bispinor_ready
 
 
+def _cc_tile_from_in_memory_capture(cap, *, n_rmu_C: int, mesh_xy):
+    """Build ``QirrOperator`` for the bispinor CC tile from the live pre-unfold capture.
+
+    Avoids the redundant write-then-read of ``v_q_bispinor.h5`` when the CC
+    tile is already resident on ``mesh_xy`` in canonical centroid order (and
+    reuses the exact device buffer already live in the capture sink, adding
+    zero extra device memory).  Returns ``None`` if the capture is absent or
+    does not match the expected carrier geometry.
+    """
+    if cap is None or cap.X_ibz is None or int(cap.n_rmu_logical) != int(n_rmu_C):
+        return None
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from runtime.padding import padded_mu_axis
+    from symmetry_maps import QirrOperator
+
+    cap_can = cap.canonical() if cap.mu_basis is not None else cap
+    X = cap_can.X_ibz
+    if not isinstance(X, jax.Array) or X.ndim != 3:
+        return None
+    carrier = int(padded_mu_axis(int(n_rmu_C), mesh_xy).carrier)
+    want_sh = NamedSharding(mesh_xy, P(None, "x", "y"))
+    if tuple(int(s) for s in X.shape[1:]) != (carrier, carrier) or X.sharding != want_sh:
+        return None
+    tables = cap_can.tables().logical(int(n_rmu_C)).padded(carrier)
+    return QirrOperator.from_tables(X, tables)
+
+
 def _compute_photon_vq(
         bvec, centroid_indices, cfg, mesh_xy, meta, print_fn, sym, vcoul_cutoff_ry, wfn,
         zeta_T_paths, zeta_dir, zeta_h5_path, *, write_v_file=True):
@@ -2365,8 +2412,14 @@ def _compute_photon_vq(
                 mc_average_vcoul_body=cfg.head.mc_average_vcoul_body,
                 resident=not write_v_file,
             )
-    from file_io.restart_bundle import read_photon_charge
-    V_q_raw = read_photon_charge(bispinor_v, mesh_xy, retain_wedge=True)
+    from .restart_q_storage import peek_pre_unfold
+    V_q_raw = _cc_tile_from_in_memory_capture(
+        peek_pre_unfold("V_qmunu"), n_rmu_C=n_rmu_C, mesh_xy=mesh_xy)
+    if V_q_raw is not None:
+        log.debug("  [bispinor] reusing in-memory CC tile (0 v_q_bispinor.h5 readback)")
+    else:
+        from file_io.restart_bundle import read_photon_charge
+        V_q_raw = read_photon_charge(bispinor_v, mesh_xy, retain_wedge=True)
     # Both views stay on the canonical file carrier, as on the scalar route:
     # Validation and restart I/O keep this order; the final wedge seam packs.
     G0_all = photon_g0_vectors[0]
@@ -2778,6 +2831,516 @@ def _route_g_cylinder(wfn, meta):
 	return int(ci.shape[1]), int(ci.shape[2])
 
 
+class _SpilledParentPsiG:
+    """Host-spilled ``ParentPsiG`` carried between charge and current ζ fits.
+
+    Holds one rank's 1/P G-slot tile in host RAM across the charge ζ fit so
+    the current ζ fit restores it with zero second WFN.h5 read and zero extra
+    device HWM during the charge fit.
+    """
+
+    def __init__(self, *, spill, sphere_index, kvecs_frac, band_range):
+        self._spill = spill
+        self.sphere_index = sphere_index
+        self.kvecs_frac = kvecs_frac
+        self.band_range = band_range
+
+    def restore(self):
+        from common.collectives import restore_from_host
+        from common.psi_G_store import ParentPsiG
+
+        if self._spill is None:
+            raise RuntimeError("_SpilledParentPsiG.restore: already consumed")
+        psi_G = restore_from_host(self._spill)
+        self._spill = None
+        return ParentPsiG(
+            psi_G, None, self.sphere_index, self.kvecs_frac,
+            self.band_range, None)
+
+
+@lru_cache(maxsize=16)
+def _zero_small_spinors_donate(mesh):
+    """In-place donated zeroing of lower two bispinor components ``[ψ_L; ψ_S] -> [ψ_L; 0]``."""
+    from functools import partial
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    spec = NamedSharding(mesh, P(None, None, None, ("x", "y")))
+
+    @partial(jax.jit, donate_argnums=(0,), out_shardings=spec)
+    def _zero(psi_g):
+        return psi_g.at[:, :, 2:, :].set(jnp.zeros((), dtype=psi_g.dtype))
+
+    return _zero
+
+
+@lru_cache(maxsize=16)
+def _slice_charge_spinors(mesh):
+    """Extract leading 2 Pauli spinor components ``[ψ_L; ψ_S] -> ψ_L`` on G slots."""
+    from functools import partial
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    spec = NamedSharding(mesh, P(None, None, None, ("x", "y")))
+
+    @partial(jax.jit, out_shardings=spec)
+    def _slice(psi_g):
+        return psi_g[:, :, :2, :]
+
+    return _slice
+
+
+@lru_cache(maxsize=16)
+def _hartree_band_insert_kernel(mesh, n_copy: int):
+    """Insert ``n_copy`` leading bands from a band-sharded chunk into the Hartree buffer."""
+    from functools import partial
+    from jax.sharding import NamedSharding
+    from common.wfn_layout import band_sphere_spec
+
+    spec = NamedSharding(mesh, band_sphere_spec())
+
+    @partial(jax.jit, donate_argnums=(0,), out_shardings=spec)
+    def _insert(dst, chunk, dst_b0):
+        z = jnp.int32(0)
+        part = (chunk if int(chunk.shape[1]) == n_copy
+                else jax.lax.dynamic_slice_in_dim(chunk, z, n_copy, axis=1))
+        return jax.lax.dynamic_update_slice(dst, part, (z, dst_b0, z, z))
+
+    return _insert
+
+
+@lru_cache(maxsize=16)
+def _gslot_to_band_hartree_kernel(mesh, nb_hartree: int, nb_pad: int, ngk_in: int):
+    """Reshard retained ``[0, nb_hartree)`` G-slot slice back to ``band_sphere_spec()``."""
+    from functools import partial
+    from jax.sharding import NamedSharding
+    from common.wfn_layout import band_sphere_spec
+
+    spec = NamedSharding(mesh, band_sphere_spec())
+
+    @partial(jax.jit, out_shardings=spec)
+    def _convert(psi_g):
+        sl = psi_g[:, :nb_pad, :, :ngk_in]
+        mask = (jnp.arange(nb_pad) < nb_hartree)[None, :, None, None]
+        return jnp.where(mask, sl, jnp.zeros((), dtype=sl.dtype))
+
+    return _convert
+
+
+@lru_cache(maxsize=None)
+def _dual_gslot_face_kernel(
+    mesh, fft_grid: tuple, nk: int, bc_w: int,
+    ns_charge: int, ns_curr: int, ngk_c: int,
+    mu_pad_C: int, mu_t_C: int,
+    mu_pad_T: int, mu_t_T: int,
+    ngk_in: int | None = None,
+):
+    """Single-pass band-sharded 4-spinor ψ → G-slots + BOTH charge & current centroid faces.
+
+    Performs ONE band→G ``all_to_all`` and computes separable 1-D FFT twiddle
+    tables ONCE, then evaluates:
+    - the 4-component current centroid DFT onto ``(acc_y_T, acc_x_T)``, and
+    - the 2-component large-block charge centroid DFT onto ``(acc_y_C, acc_x_C)``
+      (exact zero-fill on spinors 2..3 when ``ns_charge == 4``),
+    eliminating 50% of bispinor WFN.h5 reads, all-to-alls, and charge DFT FLOPs.
+    """
+    from jax import shard_map
+    from jax.sharding import PartitionSpec as P
+    from common.collectives import to_transpose_partner
+    from common.wfn_layout import PSI_NMU_ACC_SPEC, PSI_MUNT_ACC_SPEC
+    from lxkit import ordered_psum_scatter
+
+    nx, ny, nz = fft_grid
+    n_rtot = nx * ny * nz
+    XY = ("x", "y")
+    P_ = int(mesh.size)
+    px = int(mesh.shape["x"])
+    py = int(mesh.shape["y"])
+    if px != py:
+        raise ValueError(f"_dual_gslot_face_kernel: mesh {px}x{py} is not square")
+    ngk_src = ngk_c if ngk_in is None else int(ngk_in)
+    ngk_l = ngk_c // P_
+    n_t_C = mu_pad_C // mu_t_C
+    n_t_T = mu_pad_T // mu_t_T
+    inv_sqrt_n = 1.0 / np.sqrt(float(n_rtot))
+
+    def local(psi, sidx, kvecs, r_mu_C, w_mu_C, r_mu_T, w_mu_T,
+              acc_y_C, acc_x_C, acc_y_T, acc_x_T, b0):
+        if ngk_src < ngk_c:
+            psi = jnp.pad(psi, ((0, 0), (0, 0), (0, 0), (0, ngk_c - ngk_src)))
+        # ONE all-to-all moves (nk, bc_w/P, 4, ngk_c) -> (nk, bc_w, 4, ngk_l).
+        g = jax.lax.all_to_all(psi, XY, split_axis=3, concat_axis=1, tiled=True)
+        p = jax.lax.axis_index("x") * py + jax.lax.axis_index("y")
+        idx = jax.lax.dynamic_slice_in_dim(sidx, p * ngk_l, ngk_l, axis=1)
+        valid = idx < n_rtot
+        c = jnp.where(valid, idx, 0)
+        G = jnp.stack([c // (ny * nz), (c // nz) % ny, c % nz], axis=-1)
+        grid = jnp.asarray((nx, ny, nz), dtype=jnp.float64)
+        tw_x = jnp.exp(2j * jnp.pi * jnp.arange(nx, dtype=jnp.float64) / float(nx))
+        tw_y = jnp.exp(2j * jnp.pi * jnp.arange(ny, dtype=jnp.float64) / float(ny))
+        tw_z = jnp.exp(2j * jnp.pi * jnp.arange(nz, dtype=jnp.float64) / float(nz))
+        r_t_C = r_mu_C.reshape(n_t_C, mu_t_C, 3)
+        r_frac_t_C = (r_mu_C.astype(jnp.float64) / grid[None, :]).reshape(n_t_C, mu_t_C, 3)
+        w_t_C = w_mu_C.reshape(n_t_C, mu_t_C)
+        r_t_T = r_mu_T.reshape(n_t_T, mu_t_T, 3)
+        r_frac_t_T = (r_mu_T.astype(jnp.float64) / grid[None, :]).reshape(n_t_T, mu_t_T, 3)
+        w_t_T = w_mu_T.reshape(n_t_T, mu_t_T)
+
+        def _sample_tiles(a_flat, Gx, Gy, Gz, vk, kv, r_t, r_frac_t, w_t,
+                          n_spin_eff, mu_pad):
+            def one_tile(args):
+                r, r_frac, w = args
+                ex = tw_x[(Gx * r[None, :, 0]) % nx]
+                ey = tw_y[(Gy * r[None, :, 1]) % ny]
+                ez = tw_z[(Gz * r[None, :, 2]) % nz]
+                E = jnp.where(vk[:, None], (ex * ey) * ez, 0.0)
+                bloch = jnp.exp(2j * jnp.pi * jnp.sum(
+                    kv[None, :] * r_frac, axis=-1)) * w * inv_sqrt_n
+                return (a_flat @ E) * bloch[None, :]
+
+            X = jax.lax.map(one_tile, (r_t, r_frac_t, w_t))
+            X = jnp.moveaxis(X, 0, 1).reshape(bc_w, n_spin_eff, mu_pad)
+            Xs = ordered_psum_scatter(X, XY, scatter_dimension=2, tiled=True)
+            return to_transpose_partner(Xs, px), jnp.conj(Xs)
+
+        def one_k(carry, kk):
+            ay_C, ax_C, ay_T, ax_T = carry
+            gk, Gk, vk, kv = g[kk], G[kk], valid[kk], kvecs[kk]
+            Gx, Gy, Gz = Gk[:, 0:1], Gk[:, 1:2], Gk[:, 2:3]
+            z = jnp.int32(0)
+
+            # Current centroid face (all 4 spinor components [ψ_L; ψ_S]).
+            Xy_T, Xx_T = _sample_tiles(
+                gk.reshape(bc_w * ns_curr, ngk_l), Gx, Gy, Gz, vk, kv,
+                r_t_T, r_frac_t_T, w_t_T, ns_curr, mu_pad_T)
+            ay_T = jax.lax.dynamic_update_slice(ay_T, Xy_T[None], (kk, b0, z, z))
+            ax_T = jax.lax.dynamic_update_slice(ax_T, Xx_T[None], (kk, b0, z, z))
+
+            # Charge centroid face (2 large-block spinors ψ_L; exact zeros in 2..3 if ns_charge == 4).
+            Xy_C, Xx_C = _sample_tiles(
+                gk[:, :2, :].reshape(bc_w * 2, ngk_l), Gx, Gy, Gz, vk, kv,
+                r_t_C, r_frac_t_C, w_t_C, 2, mu_pad_C)
+            if ns_charge == 4:
+                Xy_C = jnp.pad(Xy_C, ((0, 0), (0, 2), (0, 0)))
+                Xx_C = jnp.pad(Xx_C, ((0, 0), (0, 2), (0, 0)))
+            ay_C = jax.lax.dynamic_update_slice(ay_C, Xy_C[None], (kk, b0, z, z))
+            ax_C = jax.lax.dynamic_update_slice(ax_C, Xx_C[None], (kk, b0, z, z))
+            return (ay_C, ax_C, ay_T, ax_T), None
+
+        (acc_y_C, acc_x_C, acc_y_T, acc_x_T), _ = jax.lax.scan(
+            one_k, (acc_y_C, acc_x_C, acc_y_T, acc_x_T),
+            jnp.arange(nk, dtype=jnp.int32), unroll=1)
+        return g, acc_y_C, acc_x_C, acc_y_T, acc_x_T
+
+    rep = P()
+    fn = shard_map(
+        local, mesh=mesh,
+        in_specs=(
+            P(None, XY, None, None), rep, rep,
+            rep, rep, rep, rep,
+            PSI_NMU_ACC_SPEC, PSI_MUNT_ACC_SPEC,
+            PSI_NMU_ACC_SPEC, PSI_MUNT_ACC_SPEC,
+            rep,
+        ),
+        out_specs=(
+            P(None, None, None, XY),
+            PSI_NMU_ACC_SPEC, PSI_MUNT_ACC_SPEC,
+            PSI_NMU_ACC_SPEC, PSI_MUNT_ACC_SPEC,
+        ),
+        check_vma=False,
+    )
+    return jax.jit(fn, donate_argnums=(7, 8, 9, 10))
+
+
+def load_dual_centroid_parent_psi_G(
+    *,
+    wfn,
+    mesh_xy,
+    meta_charge,
+    centroid_indices_charge,
+    meta_current,
+    centroid_indices_current,
+    band_range: tuple[int, int],
+    band_chunk: int,
+    store_band_range: tuple[int, int] | None = None,
+    need_charge_store: bool = True,
+    need_current_store: bool = True,
+    current_lift: str,
+    k_domain: str = "ibz",
+    mu_tile_bytes: int | None = None,
+    hartree_nb: int | None = None,
+    print_fn=print,
+):
+    """Single-pass bispinor WFN.h5 loader producing BOTH charge and current centroid faces + stores.
+
+    Reads each band chunk of ``WFN.h5`` ONCE with ``current_lift``
+    (``[ψ_L; (α/2)σ·(k+G)ψ_L]``), performs ONE band→G all-to-all, samples
+    BOTH the charge centroids (from ``ψ_L``, zeroing lower spinors for the
+    large-block charge carrier) and the current centroids (all 4 spinors),
+    and optionally retains the bounded ``[0, hartree_nb)`` occupied slice on
+    host for :mod:`gw.hartree` so Hartree pays 0 extra WFN.h5 reads.
+
+    When both charge and current ζ fits need a G-slot store, the 4-component
+    current store is spilled to host (1/P per rank) and the lower two spinors
+    are zeroed in-place on device for the charge fit — keeping device HWM
+    equal to a single store while eliminating the second WFN.h5 read and FFT.
+    """
+    import time as _time
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from common.collectives import device_put_process_local, spill_to_host
+    from common.psi_G_store import (
+        ParentPsiG, _gslot_faces_kernel, _gslot_insert_kernel,
+        _gslot_zeros_kernel, _pad_sphere_index)
+    from common.wfn_layout import (
+        band_sphere_spec, PSI_NMU_SPEC, PSI_MUNT_SPEC,
+        PSI_NMU_ACC_SPEC, PSI_MUNT_ACC_SPEC)
+    from common.wfn_transforms import (
+        load_psi_gflat_padded, _centroid_sampling_geometry,
+        _centroid_sampling_shardings, _centroid_face_kernels,
+        _finish_centroid_faces, _priced_executable)
+    from runtime.padding import mesh_divisor, padded_axis
+    from runtime.tiles import TILE_BYTES
+    from .hartree import can_retain_occupied_psi_G, retain_occupied_psi_G
+
+    P_ = int(mesh_divisor(mesh_xy))
+    fft_grid = tuple(int(v) for v in meta_current.fft_grid)
+    if tuple(int(v) for v in meta_charge.fft_grid) != fft_grid:
+        raise ValueError(
+            "load_dual_centroid_parent_psi_G: charge and current FFT grids differ: "
+            f"{tuple(int(v) for v in meta_charge.fft_grid)} vs {fft_grid}")
+    ns_charge = int(meta_charge.nspinor)
+    ns_curr = int(meta_current.nspinor)
+    if ns_curr != 4 or ns_charge not in (2, 4):
+        raise ValueError(
+            f"load_dual_centroid_parent_psi_G: expected ns_curr=4 and "
+            f"ns_charge in (2, 4); got ({ns_charge}, {ns_curr})")
+    n_rtot = int(np.prod(fft_grid))
+    b0, b1 = (int(v) for v in band_range)
+    keep0, keep1 = ((b0, b1) if store_band_range is None
+                    else tuple(int(v) for v in store_band_range))
+    if not b0 <= keep0 < keep1 <= b1:
+        raise ValueError(
+            f"load_dual_centroid_parent_psi_G: retained bands {(keep0, keep1)} "
+            f"must lie inside read bands {(b0, b1)}")
+
+    w = padded_axis(int(band_chunk), P_, name="ψ(G) band chunk").carrier
+    nb_c = padded_axis(b1 - b0, P_, name="ψ(G) band carrier").carrier
+    nb_keep = padded_axis(keep1 - keep0, P_, name="ψ(G) retained bands").carrier
+    ngk_in = int(wfn.ngkmax)
+    ngk_c = padded_axis(ngk_in, P_, name="ψ(G) G-slot carrier").carrier
+    ngk_l = ngk_c // P_
+    k_spec = "ibz" if k_domain == "ibz" else "full_bz"
+    nk = int(wfn.nkpts) if k_spec == "ibz" else int(meta_current.nk_tot)
+
+    sidx_np = _pad_sphere_index(wfn.box_index(k=k_spec), ngk_c, n_rtot)
+    kvecs = wfn.kvecs(k=k_spec)
+    rep = NamedSharding(mesh_xy, P())
+    sidx = device_put_process_local(sidx_np, NamedSharding(mesh_xy, P(None, None)))
+    kvecs_dev = device_put_process_local(kvecs, NamedSharding(mesh_xy, P(None, None)))
+
+    tile_budget = int(TILE_BYTES // 4 if mu_tile_bytes is None else mu_tile_bytes)
+
+    def _prep_family(meta_f, cent_f, ns_f, label):
+        (_, _, _, _, _, _, _, mu_basis, mu_active_mask, n_rmu, cidx_np, _) = (
+            _centroid_sampling_geometry(
+                (b0, b0 + nb_c), cent_f, k_spec, meta_f, None, False,
+                None, wfn))
+        (_, _, _, _, _, _, stage_Y, stage_X, mu_pad, _) = (
+            _centroid_sampling_shardings(mesh_xy, meta_f, mu_basis, n_rmu, wfn))
+        mu_pad = int(mu_pad)
+        if mu_pad % P_:
+            raise ValueError(
+                f"load_dual_centroid_parent_psi_G ({label}): centroid carrier "
+                f"{mu_pad} does not divide over {P_} ranks")
+        mu_t = max(1, min(mu_pad, tile_budget // (16 * max(ngk_l, 1))))
+        while mu_pad % mu_t:
+            mu_t -= 1
+        r_mu = np.zeros((mu_pad, 3), dtype=np.int32)
+        r_mu[:n_rmu] = cidx_np
+        w_mu = np.zeros((mu_pad,), dtype=np.float64)
+        w_mu[:n_rmu] = 1.0 if mu_active_mask is None else mu_active_mask
+        r_mu_dev = device_put_process_local(r_mu, rep)
+        w_mu_dev = device_put_process_local(w_mu, rep)
+        face_shape = (nk, nb_c, ns_f, mu_pad)
+        zero_faces = _gslot_zeros_kernel(
+            mesh_xy, (face_shape, face_shape),
+            (PSI_NMU_ACC_SPEC, PSI_MUNT_ACC_SPEC))
+        acc_y, acc_x = _priced_executable(
+            zero_faces, (), f"psi_G_store.dual.zero_faces_{label}")()
+        out_Y = NamedSharding(mesh_xy, PSI_NMU_SPEC)
+        out_X = NamedSharding(mesh_xy, PSI_MUNT_SPEC)
+        _, finish = _centroid_face_kernels(
+            b0, meta_f, mu_active_mask, n_rmu, mu_pad, b1 - b0, out_X, out_Y,
+            stage_X, stage_Y)
+        return mu_pad, mu_t, r_mu_dev, w_mu_dev, acc_y, acc_x, finish
+
+    mu_pad_C, mu_t_C, r_mu_C, w_mu_C, acc_y_C, acc_x_C, finish_C = _prep_family(
+        meta_charge, centroid_indices_charge, ns_charge, "charge")
+    mu_pad_T, mu_t_T, r_mu_T, w_mu_T, acc_y_T, acc_x_T, finish_T = _prep_family(
+        meta_current, centroid_indices_current, ns_curr, "current")
+
+    need_store = bool(need_charge_store or need_current_store)
+    gspec_p = P(None, None, None, ("x", "y"))
+    gspec = NamedSharding(mesh_xy, gspec_p)
+    store = None
+    if need_store:
+        zero_store = _gslot_zeros_kernel(
+            mesh_xy, ((nk, nb_keep, ns_curr, ngk_c),), (gspec_p,))
+        store = _priced_executable(zero_store, (), "psi_G_store.dual.zero_store")()
+
+    retain_hartree = (
+        hartree_nb is not None
+        and b0 == 0
+        and 0 < int(hartree_nb) <= min(b1, int(wfn.nbands))
+        and can_retain_occupied_psi_G(
+            nk=nk, nb=int(hartree_nb), ns=ns_curr, ngkmax=ngk_in, mesh=mesh_xy)
+    )
+    nb_h = int(hartree_nb) if retain_hartree else 0
+    hartree_dev = None
+    hartree_spilled = False
+    if retain_hartree:
+        nb_h_pad = int(padded_axis(nb_h, P_, name="Hartree retained bands").carrier)
+        zero_h = _gslot_zeros_kernel(
+            mesh_xy, ((nk, nb_h_pad, ns_curr, ngk_in),), (band_sphere_spec(),))
+        hartree_dev = zero_h()
+
+    t_read = t_xform = t_keep = 0.0
+    consumers, inserts = {}, {}
+    pending = None
+    for lo in range(b0, b0 + nb_c, w):
+        if lo >= int(wfn.nbands):
+            continue
+        wc = min(w, b0 + nb_c - lo)
+        first, last = max(lo, keep0), min(lo + wc, keep1)
+        n_copy = last - first
+        chunk_bytes = nk * wc * ns_curr * ngk_c * 16 // P_
+        if wc not in consumers:
+            kern = _dual_gslot_face_kernel(
+                mesh_xy, fft_grid, nk, wc, ns_charge, ns_curr, ngk_c,
+                mu_pad_C, mu_t_C, mu_pad_T, mu_t_T, ngk_in=ngk_in)
+            abstract = jax.ShapeDtypeStruct(
+                (nk, wc, ns_curr, ngk_in), jnp.complex128,
+                sharding=NamedSharding(mesh_xy, band_sphere_spec()))
+            args = (
+                abstract, sidx, kvecs_dev, r_mu_C, w_mu_C, r_mu_T, w_mu_T,
+                acc_y_C, acc_x_C, acc_y_T, acc_x_T, jnp.int32(0),
+            )
+            consumers[wc] = _priced_executable(
+                kern, args, "psi_G_store.dual.a2a_faces", extra=chunk_bytes)
+        if need_store and n_copy > 0 and (wc, n_copy) not in inserts:
+            g_abs = jax.ShapeDtypeStruct(
+                (nk, wc, ns_curr, ngk_c), jnp.complex128, sharding=gspec)
+            inserts[(wc, n_copy)] = _priced_executable(
+                _gslot_insert_kernel(mesh_xy, n_copy),
+                (store, g_abs, jnp.int32(0), jnp.int32(0)),
+                "psi_G_store.dual.keep", extra=chunk_bytes)
+
+        t0 = _time.perf_counter()
+        with timing.section("psi_G_store.gslot.read"):
+            chunk = load_psi_gflat_padded(
+                wfn, (lo, min(lo + wc, b1)), mesh_xy=mesh_xy,
+                bispinor=True, pad_to=wc, k=k_spec,
+                sharding=band_sphere_spec(), bispinor_lift=current_lift)
+            if chunk is None:
+                continue
+        t1 = _time.perf_counter()
+
+        if retain_hartree and not hartree_spilled and lo < nb_h:
+            n_h_copy = min(wc, nb_h - lo)
+            hartree_dev = _hartree_band_insert_kernel(mesh_xy, n_h_copy)(
+                hartree_dev, chunk, jnp.int32(lo))
+            if lo + wc >= nb_h:
+                retain_occupied_psi_G(
+                    wfn=wfn, k_domain=k_spec, nb_logical=nb_h,
+                    bispinor=True, bispinor_lift=current_lift,
+                    mesh=mesh_xy, psi_G=hartree_dev)
+                del hartree_dev
+                hartree_dev = None
+                hartree_spilled = True
+
+        if pending is not None:
+            jax.block_until_ready(pending)
+            pending = None
+
+        args = (
+            chunk, sidx, kvecs_dev, r_mu_C, w_mu_C, r_mu_T, w_mu_T,
+            acc_y_C, acc_x_C, acc_y_T, acc_x_T, jnp.int32(lo - b0),
+        )
+        with timing.section("psi_G_store.gslot.a2a_faces"):
+            g_chunk, acc_y_C, acc_x_C, acc_y_T, acc_x_T = consumers[wc](*args)
+            del args, chunk
+        t2 = _time.perf_counter()
+
+        with timing.section("psi_G_store.gslot.keep"):
+            if need_store and n_copy > 0:
+                store = inserts[(wc, n_copy)](
+                    store, g_chunk, jnp.int32(first - lo), jnp.int32(first - keep0))
+                pending = (store, acc_y_C, acc_x_C, acc_y_T, acc_x_T)
+            else:
+                pending = (acc_y_C, acc_x_C, acc_y_T, acc_x_T)
+            del g_chunk
+        t3 = _time.perf_counter()
+        t_read += t1 - t0
+        t_xform += t2 - t1
+        t_keep += t3 - t2
+
+    if retain_hartree and not hartree_spilled and hartree_dev is not None:
+        retain_occupied_psi_G(
+            wfn=wfn, k_domain=k_spec, nb_logical=nb_h,
+            bispinor=True, bispinor_lift=current_lift,
+            mesh=mesh_xy, psi_G=hartree_dev)
+        del hartree_dev
+
+    convert = _gslot_faces_kernel(mesh_xy)
+    faces_C = _finish_centroid_faces(finish_C, (acc_y_C, acc_x_C), nk, convert=convert)
+    faces_T = _finish_centroid_faces(finish_T, (acc_y_T, acc_x_T), nk, convert=convert)
+
+    parent_psi_C = parent_psi_T = None
+    if need_charge_store and need_current_store:
+        from common.collectives import HostSpill
+        # Copy each local 1/P shard to host for the subsequent current fit,
+        # then transform the live device buffer into the charge store without
+        # a redundant H2D round-trip (donated in-place when ns_charge == 4).
+        jax.block_until_ready(store)
+        spill_T = HostSpill(
+            shape=tuple(int(s) for s in store.shape),
+            sharding=store.sharding,
+            shards=[(shard.device, np.array(jax.device_get(shard.data), copy=True))
+                    for shard in store.addressable_shards],
+        )
+        parent_psi_T = _SpilledParentPsiG(
+            spill=spill_T, sphere_index=sidx, kvecs_frac=kvecs,
+            band_range=(keep0, keep1))
+        if ns_charge == 4:
+            store_C = _zero_small_spinors_donate(mesh_xy)(store)
+        else:
+            store_C = _slice_charge_spinors(mesh_xy)(store)
+            store.delete()
+        parent_psi_C = ParentPsiG(
+            store_C, None, sidx, kvecs, (keep0, keep1), None)
+    elif need_charge_store:
+        if ns_charge == 4:
+            store_C = _zero_small_spinors_donate(mesh_xy)(store)
+        else:
+            store_C = _slice_charge_spinors(mesh_xy)(store)
+            store.delete()
+        parent_psi_C = ParentPsiG(
+            store_C, None, sidx, kvecs, (keep0, keep1), None)
+    elif need_current_store:
+        parent_psi_T = ParentPsiG(
+            store, None, sidx, kvecs, (keep0, keep1), None)
+
+    print_fn(
+        f"  ψ(G) dual-centroid one-read: {nk} k × {nb_c} bands × {ngk_c} G slots "
+        f"({b1 - b0} logical) in chunks of {w}; read {t_read:.2f}s, "
+        f"all-to-all + dual centroid DFT {t_xform:.2f}s, keep {t_keep:.2f}s"
+        + (f" (+ Hartree [0,{nb_h}) cached)" if retain_hartree else ""))
+    return SimpleNamespace(
+        faces_charge=faces_C,
+        faces_current=faces_T,
+        parent_psi_charge=parent_psi_C,
+        parent_psi_current=parent_psi_T,
+    )
+
+
 def _prepare_fresh_parent_faces(
         band_slices, basis_wfn_fingerprint_binding, centroid_indices, cfg,
         load_centroids_band_chunked, mesh_xy, meta, print0, representation, sym, tmp_dir,
@@ -2811,8 +3374,52 @@ def _prepare_fresh_parent_faces(
     load_band_chunk = (chunks['band_chunk'] if chunks is not None
                        else zeta_contract.loader_band_chunk)
     _mb_plan = None if chunks is None else chunks.get('mubatch')
+    from common.bispinor_init import LARGE_BLOCK_LIFT
+    _use_dual_bispinor_pass = (
+        bool(cfg.bispinor)
+        and bool(getattr(cfg.paths, "centroids_file_current", None))
+        and zeta_contract.meta_transverse is not None
+        and zeta_contract.centroids_transverse is not None
+        and (int(meta.nspinor) == 2
+             or representation.charge_lift == LARGE_BLOCK_LIFT)
+    )
+    _hartree_nb = max(
+        int(band_slices.b3),
+        int(getattr(wfn, "physical_density_band_stop", 0) or 0),
+    )
+    _hartree_nb = min(_hartree_nb, int(wfn.nbands))
+    preloaded_current = None
     with timing.section("gw_jax.load_centroid_wfns"):
-    	if _mb_plan is not None:
+    	if _use_dual_bispinor_pass:
+    		_need_charge_store = _mb_plan is not None
+    		_need_current_store = not all(
+    			bool(v) for v in zeta_contract.reuse_transverse)
+    		_dual_bc = (int(_mb_plan.band_chunk) if _mb_plan is not None
+    		            else int(load_band_chunk))
+    		_dual = load_dual_centroid_parent_psi_G(
+    			wfn=wfn, mesh_xy=mesh_xy,
+    			meta_charge=meta, centroid_indices_charge=centroid_indices,
+    			meta_current=zeta_contract.meta_transverse,
+    			centroid_indices_current=zeta_contract.centroids_transverse,
+    			band_range=band_slices.full_range,
+    			band_chunk=_dual_bc,
+    			store_band_range=zeta_contract.fit_band_range,
+    			need_charge_store=_need_charge_store,
+    			need_current_store=_need_current_store,
+    			current_lift=representation.current_lift,
+    			k_domain=sym.parent_k_domain,
+    			hartree_nb=_hartree_nb,
+    			print_fn=print0)
+    		parent_y, parent_x = _dual.faces_charge
+    		if chunks is not None and _dual.parent_psi_charge is not None:
+    			chunks['parent_psi'] = _dual.parent_psi_charge
+    		preloaded_current = {
+    			"faces": _dual.faces_current,
+    			"parent_psi": _dual.parent_psi_current,
+    		}
+    		wfn.release_read_staging()
+    		del _dual
+    	elif _mb_plan is not None:
     		# ONE ψ(G) pass (loader tables 2026-09-23): each band chunk is read
     		# once, moved to G slots by one all-to-all and sampled at the
     		# centroids by a DFT.  The G-slot store stays on device for the
@@ -2824,12 +3431,36 @@ def _prepare_fresh_parent_faces(
     			band_range=band_slices.full_range,
     			band_chunk=int(_mb_plan.band_chunk),
     			centroid_indices=centroid_indices, placement="device",
-                        store_band_range=zeta_contract.fit_band_range,
+    			store_band_range=zeta_contract.fit_band_range,
     			bispinor=bool(int(meta.nspinor) == 4),
     			bispinor_lift=representation.charge_lift,
     			k_domain=sym.parent_k_domain, print_fn=print0)
     		parent_y, parent_x = _parent_psi.faces
     		chunks['parent_psi'] = _parent_psi._replace(faces=None)
+    		# Optionally spill the bounded [0, b3) occupied slice for Hartree
+    		# before the charge fit donates parent_psi.psi_G.
+    		if (not cfg.bispinor
+    				and int(_parent_psi.band_range[0]) == 0
+    				and 0 < _hartree_nb <= int(_parent_psi.band_range[1])):
+    			from .hartree import can_retain_occupied_psi_G, retain_occupied_psi_G
+    			from runtime.padding import mesh_divisor, padded_axis
+    			_nk_h = int(_parent_psi.psi_G.shape[0])
+    			_ns_h = int(_parent_psi.psi_G.shape[2])
+    			_ngk_in = int(wfn.ngkmax)
+    			_p_h = int(mesh_divisor(mesh_xy))
+    			if can_retain_occupied_psi_G(
+    					nk=_nk_h, nb=_hartree_nb, ns=_ns_h,
+    					ngkmax=_ngk_in, mesh=mesh_xy):
+    				_nb_h_pad = int(padded_axis(
+    					_hartree_nb, _p_h, name="Hartree retained bands").carrier)
+    				_h_dev = _gslot_to_band_hartree_kernel(
+    					mesh_xy, _hartree_nb, _nb_h_pad, _ngk_in)(
+    					_parent_psi.psi_G)
+    				retain_occupied_psi_G(
+    					wfn=wfn, k_domain=sym.parent_k_domain,
+    					nb_logical=_hartree_nb, bispinor=False,
+    					bispinor_lift=None, mesh=mesh_xy, psi_G=_h_dev)
+    				del _h_dev
     		# The read phase is over: free the union reader's host staging
     		# (ctx->pinned_buf, ~ψ(G)/P per rank; the context's own retirement
     		# covers only the synchronous read_buf) before the fit's host Z
@@ -2853,12 +3484,13 @@ def _prepare_fresh_parent_faces(
     log.debug("  ψ storage: parents only -- "
            f"{_candidate_plan.n_parent} raw WFN parents, "
            f"{_candidate_plan.n_full} full k rows through typed transport.")
-    return (zeta_contract, charge_zeta_identity_receipt, _candidate_plan, _parent_green_plan, chunks, _parent_zeta_plan, _parent_green_faces)
+    return (zeta_contract, charge_zeta_identity_receipt, _candidate_plan, _parent_green_plan, chunks, _parent_zeta_plan, _parent_green_faces, preloaded_current)
 
 def _prepare_fitted_zeta(
         WavefunctionBasisReceipt, _basis_band_interval, _parent_green_faces,
         _parent_zeta_plan, band_slices, basis_wfn_fingerprint_binding, centroid_indices,
-        cfg, chunks, mesh_xy, meta, print0, representation, sym, tmp_dir, wfn, zeta_contract):
+        cfg, chunks, mesh_xy, meta, print0, representation, sym, tmp_dir, wfn, zeta_contract,
+        preloaded_current=None):
     """Produce fitted zeta artifacts and the current basis receipt."""
     zeta_path, mem_est, transverse_wfn_data = fit_zeta(
     	wfn, sym, meta, centroid_indices, mesh_xy,
@@ -2871,7 +3503,8 @@ def _prepare_fitted_zeta(
     		else None),
     	psi_mun_parent=(
     		_parent_green_faces[1] if _parent_zeta_plan is not None
-    		else None))
+    		else None),
+    	preloaded_current=preloaded_current)
     transverse_basis_receipt = None
     if transverse_wfn_data is not None:
     	_meta_receipt_T = transverse_wfn_data['meta']
@@ -2983,9 +3616,17 @@ def _write_fresh_restart(
         get_enk_bandrange, mesh_xy, meta, print0, resolve_restart_q_storage_for_run,
         restart_tensor_writes_enabled, sigma_parent_carrier, sym, take_pre_unfold,
         tensors_filename, transverse_wfn_data, wfn, wfns_transverse,
-        write_restart_state_to_h5):
-    """Write the existing authenticated Coulomb and parent-face restart bundle."""
-    from file_io.commit_state import open_h5_settled
+        write_restart_state_to_h5=None, *, async_close: bool = False):
+    """Write the authenticated schema-v3 Coulomb + parent-face restart bundle in ONE SlabIO open.
+
+    Schema v3 writes ONLY ``psi_parent_y`` (and ``psi_parent_y_transverse``),
+    dropping duplicate on-disk ``*_mun`` transposes (-50% ψ I/O & size), and
+    merges all 3+ historical opens (V_qmunu, psi_parent_y, centroid/charge
+    stamps) into ONE async ``SlabIO(mode='w')`` session.  When
+    ``async_close=True``, returns the open session so the caller can overlap
+    background Lustre writes with post-V_q setup before calling ``.close()``.
+    """
+    del write_restart_state_to_h5  # superseded by single-open schema v3 writer
     enk_full, _ = get_enk_bandrange(
         wfn, sym, band_slices.full_range,
         (band_slices.b1, band_slices.b3), nspinor=meta.nspinor)
@@ -2994,85 +3635,77 @@ def _write_fresh_restart(
     _qirr = resolve_restart_q_storage_for_run(
         cfg, sym=sym, centroid_indices=centroid_indices,
         fft_grid=meta.fft_grid, print_fn=print0)
-    if _write_restart:
-        from file_io import coulomb_policy_from_config
-        from file_io.qp_wfn import (
-                qp_state_source_provenance_from_binding)
-        from file_io.restart_bundle import read_bispinor_v_receipt
-        _qirr = _qirr.with_capture(take_pre_unfold("V_qmunu"))
-        # The wedge writer persists this authenticated canonical block.  Do not
-        # unpack the unused full-zone operator before it substitutes the capture.
-        V_for_write = (_qirr.capture.X_ibz
-                if _qirr.store_wedge and _qirr.capture is not None
-                else (_full_coulomb_for_restart(V_qmunu, mesh_xy)
-                      if hasattr(V_qmunu, 'values') else V_qmunu))
-        write_restart_state_to_h5(
-                tensors_filename,
-                n_rmu_logical=int(meta.n_rmu),
-                coulomb_policy=coulomb_policy_from_config(cfg, meta),
-                V_qmunu=V_for_write,
-                G0_mu_nu=G0, enk_full=enk_full,
-                init_W0=True, mesh=mesh_xy,
-                mode="w", kgrid=tuple(int(v) for v in meta.kgrid),
-                qp_state_source_record=(
-                        qp_state_source_provenance_from_binding(
-                        wfn,
-                        wfn_fingerprint_binding=(
-                                basis_wfn_fingerprint_binding))),
-                charge_zeta_identity=charge_zeta_identity_receipt,
-                bispinor_v_receipt=(None if wfns_transverse is None else
-                        read_bispinor_v_receipt(os.path.join(
-                                os.path.dirname(tensors_filename), "v_q_bispinor.h5"))),
-                band_slices=band_slices,
-                zeta_fit_windows=zeta_fit_band_ranges(
-                        band_slices,
-                        resolve_zeta_fit_edge(band_slices, getattr(cfg, "zeta_nband", None)),
-                        log=lambda _message: None),
-                qirr=_qirr,
-        )
-    if _write_restart:
-        parent_T = None if wfns_transverse is None else wfns_transverse.green_parent
-        basis_T = None if transverse_wfn_data is None else transverse_wfn_data['meta'].mu_basis
-        write_restart_state_to_h5(
-                tensors_filename,
-                n_rmu_logical=int(meta.n_rmu),
-                psi_parent_y=_to_file_order(sigma_parent_carrier.psi_nmu, (3,)),
-                psi_parent_y_mun=_to_file_order(sigma_parent_carrier.psi_mun, (2,)),
-                parent_k_rows=_candidate_plan.parent_full_rows,
-                psi_layout=sigma_parent_carrier.layout,
-                mesh=mesh_xy, mode="a",
-                psi_parent_y_transverse=(
-                        _to_file_order(parent_T.psi_nmu, (3,), basis_T) if parent_T is not None else None),
-                psi_parent_y_transverse_mun=(
-                        _to_file_order(parent_T.psi_mun, (2,), basis_T) if parent_T is not None else None),
-                n_rmu_transverse_logical=(
-                        int(transverse_wfn_data['meta'].n_rmu)
-                        if transverse_wfn_data is not None else None),
-        )
-        if jax.process_index() == 0:
-                try:
-                        with open_h5_settled(tensors_filename, 'a') as _f:
-                                _f.attrs['centroids_charge_md5'] = (
-                                        _centroid_table_md5(centroid_indices))
-                                _f.attrs['charge_representation'] = (
-                                        resolve_four_current_representation(
-                                                cfg.bispinor, cfg.bispinor_gw).charge_representation)
-                                if transverse_wfn_data is not None:
-                                        _f.attrs['centroids_transverse_md5'] = (
-                                                _centroid_table_md5(
-                                                        transverse_wfn_data['centroid_indices']))
-                except Exception as exc:
-                        log.info(f"    [restart stamp] centroid content hashes "
-                               f"not stamped ({exc}); a restart will warn "
-                               f"instead of verifying the centroid tables.")
-        barrier("restart_centroid_stamp")
+    if not _write_restart:
+        return None
+
+    from file_io import coulomb_policy_from_config
+    from file_io.qp_wfn import qp_state_source_provenance_from_binding
+    from file_io.restart_bundle import (
+        open_restart_bundle_v3_session, read_bispinor_v_receipt)
+
+    _qirr = _qirr.with_capture(take_pre_unfold("V_qmunu"))
+    # The wedge writer persists this authenticated canonical block.  Do not
+    # unpack the unused full-zone operator before it substitutes the capture.
+    V_for_write = (_qirr.capture.X_ibz
+            if _qirr.store_wedge and _qirr.capture is not None
+            else (_full_coulomb_for_restart(V_qmunu, mesh_xy)
+                  if hasattr(V_qmunu, 'values') else V_qmunu))
+    parent_T = None if wfns_transverse is None else wfns_transverse.green_parent
+    basis_T = (None if transverse_wfn_data is None
+               else transverse_wfn_data['meta'].mu_basis)
+    file_attrs = {
+        "centroids_charge_md5": _centroid_table_md5(centroid_indices),
+        "charge_representation": resolve_four_current_representation(
+            cfg.bispinor, cfg.bispinor_gw).charge_representation,
+    }
+    if transverse_wfn_data is not None:
+        file_attrs["centroids_transverse_md5"] = _centroid_table_md5(
+            transverse_wfn_data["centroid_indices"])
+    session = open_restart_bundle_v3_session(
+        tensors_filename,
+        n_rmu_logical=int(meta.n_rmu),
+        coulomb_policy=coulomb_policy_from_config(cfg, meta),
+        V_qmunu=V_for_write,
+        G0_mu_nu=G0,
+        enk_full=enk_full,
+        psi_parent_y=_to_file_order(sigma_parent_carrier.psi_nmu, (3,)),
+        parent_k_rows=_candidate_plan.parent_full_rows,
+        psi_layout=sigma_parent_carrier.layout,
+        psi_parent_y_transverse=(
+            _to_file_order(parent_T.psi_nmu, (3,), basis_T)
+            if parent_T is not None else None),
+        n_rmu_transverse_logical=(
+            int(transverse_wfn_data['meta'].n_rmu)
+            if transverse_wfn_data is not None else None),
+        init_W0=True,
+        mesh=mesh_xy,
+        kgrid=tuple(int(v) for v in meta.kgrid),
+        qp_state_source_record=qp_state_source_provenance_from_binding(
+            wfn, wfn_fingerprint_binding=basis_wfn_fingerprint_binding),
+        charge_zeta_identity=charge_zeta_identity_receipt,
+        bispinor_v_receipt=(
+            None if wfns_transverse is None else
+            read_bispinor_v_receipt(os.path.join(
+                os.path.dirname(tensors_filename), "v_q_bispinor.h5"))),
+        band_slices=band_slices,
+        zeta_fit_windows=zeta_fit_band_ranges(
+            band_slices,
+            resolve_zeta_fit_edge(band_slices, getattr(cfg, "zeta_nband", None)),
+            log=lambda _message: None),
+        qirr=_qirr,
+        file_attrs=file_attrs,
+    )
+    if async_close:
+        return session
+    session.close()
+    return None
 
 def _prepare_fresh_isdf(
         WavefunctionBasisReceipt, _basis_band_interval, _to_file_order, band_slices,
         bgw_v_grid_fn, centroid_indices, cfg, load_centroids_band_chunked, mesh_xy, meta,
         print0, representation, resolve_restart_q_storage_for_run,
         restart_tensor_writes_enabled, sym, take_pre_unfold, tensors_filename, tmp_dir, wfn,
-        write_restart_state_to_h5):
+        write_restart_state_to_h5, *, restart_session_out=None):
     """Produce the fitted Coulomb and wavefunction state with restart provenance."""
     from common.parallel_transport import bind_wfn_fingerprint
     basis_wfn_fingerprint_binding = bind_wfn_fingerprint(wfn)
@@ -3086,13 +3719,14 @@ def _prepare_fresh_isdf(
     	n_rmu_logical=int(meta.n_rmu),
     	n_rmu_padded=int(meta.n_rmu_padded))
     from common.wfn_transforms import get_enk_bandrange
-    (zeta_contract, charge_zeta_identity_receipt, _candidate_plan, _parent_green_plan, chunks, _parent_zeta_plan, _parent_green_faces) = _prepare_fresh_parent_faces(
+    (zeta_contract, charge_zeta_identity_receipt, _candidate_plan, _parent_green_plan, chunks, _parent_zeta_plan, _parent_green_faces, preloaded_current) = _prepare_fresh_parent_faces(
         band_slices, basis_wfn_fingerprint_binding, centroid_indices, cfg,
         load_centroids_band_chunked, mesh_xy, meta, print0, representation, sym, tmp_dir, wfn)
     (zeta_path, mem_est, transverse_wfn_data, transverse_basis_receipt) = _prepare_fitted_zeta(
         WavefunctionBasisReceipt, _basis_band_interval, _parent_green_faces, _parent_zeta_plan,
         band_slices, basis_wfn_fingerprint_binding, centroid_indices, cfg, chunks, mesh_xy,
-        meta, print0, representation, sym, tmp_dir, wfn, zeta_contract)
+        meta, print0, representation, sym, tmp_dir, wfn, zeta_contract,
+        preloaded_current=preloaded_current)
     (wfns, wfns_transverse, sigma_parent_carrier, green_parent_carrier, basis_T) = _prepare_fresh_carriers(
         _parent_green_faces,
         _candidate_plan, _parent_green_plan, band_slices, cfg, charge_basis_receipt, mesh_xy, meta,
@@ -3101,12 +3735,15 @@ def _prepare_fresh_isdf(
     (V_qmunu, G0, head_channel, photon_g0_vectors) = _prepare_fresh_coulomb(
         basis_T, bgw_v_grid_fn, centroid_indices, cfg, mem_est, mesh_xy, meta, print0, sym, wfn,
         zeta_path, write_v_file=restart_tensor_writes_enabled(cfg, tensors_filename))
-    _write_fresh_restart(
+    restart_session = _write_fresh_restart(
         G0, V_qmunu, _candidate_plan, _to_file_order, band_slices,
         basis_wfn_fingerprint_binding, centroid_indices, cfg, charge_zeta_identity_receipt,
         get_enk_bandrange, mesh_xy, meta, print0, resolve_restart_q_storage_for_run,
         restart_tensor_writes_enabled, sigma_parent_carrier, sym, take_pre_unfold,
-        tensors_filename, transverse_wfn_data, wfn, wfns_transverse, write_restart_state_to_h5)
+        tensors_filename, transverse_wfn_data, wfn, wfns_transverse, write_restart_state_to_h5,
+        async_close=(restart_session_out is not None))
+    if restart_session_out is not None and restart_session is not None:
+        restart_session_out.append(restart_session)
     if ((hasattr(zeta_path, 'contract_v') or cfg.bispinor)
             and jax.process_index() == 0):
         # Route G's stage split through V_q (read, faces, C, fit, V_q),
@@ -3131,7 +3768,11 @@ def _read_authenticated_restart(
     V_qmunu = rs.V_qmunu
     log.info("  Loaded restart tensors from H5.")
     from file_io import describe_coulomb_policy_match
-    log.debug(describe_coulomb_policy_match(tensors_filename, cfg, meta))
+    if hasattr(rs, "coulomb_policy"):
+        log.debug(describe_coulomb_policy_match(
+            tensors_filename, cfg, meta, stamped=rs.coulomb_policy))
+    else:
+        log.debug(describe_coulomb_policy_match(tensors_filename, cfg, meta))
     from common import sanity
     from symmetry_maps import QirrOperator
     if isinstance(V_qmunu, QirrOperator):
@@ -3154,20 +3795,28 @@ def _read_authenticated_restart(
 def _restart_charge_basis(
         WavefunctionBasisReceipt, _basis_band_interval, _restart_wfn_provenance_complete,
         basis_wfn_fingerprint_binding, centroid_indices, charge_basis_receipt, meta, print0,
-        tensors_filename, wfn):
+        tensors_filename, wfn, *, rs=None):
     """Produce the restart centroid stamps and authenticated charge basis receipt."""
     _stamped = {}
-    try:
-        from file_io.restart_bundle import read_metadata
-        _bundle = read_metadata(tensors_filename)
-        _hashes = _bundle["centroid_hashes"]
-        _stamped = {"centroids_charge_md5": _hashes["charge"],
-                    "centroids_transverse_md5": _hashes["current"],
-                    "charge_representation": _bundle["charge_representation"]}
-    except Exception as exc:
-    	log.info(f"  [restart guard] could not read centroid hash "
-    	       f"attrs from {tensors_filename} "
-    	       f"({type(exc).__name__}: {exc}).")
+    if rs is not None and hasattr(rs, "centroid_hashes"):
+        _hashes = rs.centroid_hashes
+        _stamped = {
+            "centroids_charge_md5": _hashes["charge"],
+            "centroids_transverse_md5": _hashes["current"],
+            "charge_representation": rs.charge_representation,
+        }
+    else:
+        try:
+            from file_io.restart_bundle import read_metadata
+            _bundle = read_metadata(tensors_filename)
+            _hashes = _bundle["centroid_hashes"]
+            _stamped = {"centroids_charge_md5": _hashes["charge"],
+                        "centroids_transverse_md5": _hashes["current"],
+                        "charge_representation": _bundle["charge_representation"]}
+        except Exception as exc:
+            log.info(f"  [restart guard] could not read centroid hash "
+                   f"attrs from {tensors_filename} "
+                   f"({type(exc).__name__}: {exc}).")
     _charge = resolve_four_current_representation(int(meta.nspinor) == 4, None)
     if (int(meta.nspinor) == 4 and _stamped.get('charge_representation')
             != _charge.charge_representation):
@@ -3441,7 +4090,7 @@ def _prepare_restart_isdf(
         (_stamped, charge_basis_receipt) = _restart_charge_basis(
             WavefunctionBasisReceipt, _basis_band_interval, _restart_wfn_provenance_complete,
             basis_wfn_fingerprint_binding, centroid_indices, charge_basis_receipt, meta, print0,
-            tensors_filename, wfn)
+            tensors_filename, wfn, rs=rs)
         (wfns, sigma_parent_carrier, green_parent_carrier, head_channel) = _restart_charge_carrier(
             _to_run_order, band_slices, centroid_indices, cfg, charge_basis_receipt, head_channel,
             mesh_xy, meta, print0, rs, sym, tensors_filename, tmp_dir, wfn)
@@ -3501,44 +4150,55 @@ def prepare_isdf_and_wavefunctions(
 		for axis in mu_axes:
 			array = basis.unpack_axis(array, axis)
 		return array
-	if not cfg.restart:
-	    (V_qmunu, wfns, wfns_transverse, sigma_parent_carrier, green_parent_carrier, basis_T, head_channel, photon_g0_vectors, basis_wfn_fingerprint_binding, charge_basis_receipt, transverse_basis_receipt, charge_zeta_identity_receipt) = _prepare_fresh_isdf(
-	        WavefunctionBasisReceipt, _basis_band_interval, _to_file_order, band_slices,
-	        bgw_v_grid_fn, centroid_indices, cfg, load_centroids_band_chunked, mesh_xy, meta,
-	        print0, representation, resolve_restart_q_storage_for_run,
-	        restart_tensor_writes_enabled, sym, take_pre_unfold, tensors_filename, tmp_dir, wfn,
-	        write_restart_state_to_h5)
-	else:
-	    (V_qmunu, wfns, wfns_transverse, sigma_parent_carrier, green_parent_carrier, basis_T, head_channel, photon_g0_vectors, basis_wfn_fingerprint_binding, charge_basis_receipt, transverse_basis_receipt, charge_zeta_identity_receipt) = _prepare_restart_isdf(
-	        WavefunctionBasisReceipt, _basis_band_interval, _to_run_order, band_slices, basis_T,
-	        centroid_indices, cfg, charge_basis_receipt, mesh_xy, meta, photon_g0_vectors, print0,
-	        sym, tensors_filename, tmp_dir, transverse_basis_receipt, wfn)
-	# Both fresh and restart inputs remain canonical through validation/I/O.
-	# From here on the bare Coulomb is packed on the run's q wedge, the one
-	# screening solves W on: its representative rows, where the unfold is
-	# the identity, so the full zone is not kept past this line.
-	V_qmunu, _coulomb_q_tables = _select_coulomb_q_rows(
-	    V_qmunu, sym=sym, centroid_indices=centroid_indices, meta=meta)
-	V_qmunu = _coulomb_on_wedge(V_qmunu, q_tables=_coulomb_q_tables, meta=meta)
-	if green_parent_carrier is not None:
-		wfns = replace(wfns, green_parent=green_parent_carrier)
-	for family, bundle in (("charge", wfns), ("current", wfns_transverse)):
-		if bundle is None or bundle.green_parent is None:
-			continue
-		carrier = bundle.green_parent
-		resident = sum(int(np.prod(array.sharding.shard_shape(array.shape)))
-		               * array.dtype.itemsize for array in (carrier.psi_nmu, carrier.psi_mun))
-		np_, nb_, ns_, mu_ = carrier.psi_nmu.shape
-		log.debug(f"  Resident ψ ({family}): layout={carrier.layout}, parents={np_}, "
-		       f"bands={nb_}, ns={ns_}, M={mu_}; {resident} bytes/rank (two copies).")
-	from .wavefunction_bundle import AuthenticatedWavefunctions
-	charge_basis_binding = (
-		None if charge_basis_receipt is None else
-		AuthenticatedWavefunctions(wfns, charge_basis_receipt))
-	transverse_basis_binding = (
-		None if transverse_basis_receipt is None else
-		AuthenticatedWavefunctions(
-			wfns_transverse, transverse_basis_receipt))
+	_restart_sessions = []
+	_session_error = None
+	try:
+		if not cfg.restart:
+		    (V_qmunu, wfns, wfns_transverse, sigma_parent_carrier, green_parent_carrier, basis_T, head_channel, photon_g0_vectors, basis_wfn_fingerprint_binding, charge_basis_receipt, transverse_basis_receipt, charge_zeta_identity_receipt) = _prepare_fresh_isdf(
+		        WavefunctionBasisReceipt, _basis_band_interval, _to_file_order, band_slices,
+		        bgw_v_grid_fn, centroid_indices, cfg, load_centroids_band_chunked, mesh_xy, meta,
+		        print0, representation, resolve_restart_q_storage_for_run,
+		        restart_tensor_writes_enabled, sym, take_pre_unfold, tensors_filename, tmp_dir, wfn,
+		        write_restart_state_to_h5, restart_session_out=_restart_sessions)
+		else:
+		    (V_qmunu, wfns, wfns_transverse, sigma_parent_carrier, green_parent_carrier, basis_T, head_channel, photon_g0_vectors, basis_wfn_fingerprint_binding, charge_basis_receipt, transverse_basis_receipt, charge_zeta_identity_receipt) = _prepare_restart_isdf(
+		        WavefunctionBasisReceipt, _basis_band_interval, _to_run_order, band_slices, basis_T,
+		        centroid_indices, cfg, charge_basis_receipt, mesh_xy, meta, photon_g0_vectors, print0,
+		        sym, tensors_filename, tmp_dir, transverse_basis_receipt, wfn)
+		# Both fresh and restart inputs remain canonical through validation/I/O.
+		# From here on the bare Coulomb is packed on the run's q wedge, the one
+		# screening solves W on: its representative rows, where the unfold is
+		# the identity, so the full zone is not kept past this line.
+		# Async SlabIO writes from _write_fresh_restart overlap this packing work
+		# and are joined cleanly in the finally block below before exit.
+		V_qmunu, _coulomb_q_tables = _select_coulomb_q_rows(
+		    V_qmunu, sym=sym, centroid_indices=centroid_indices, meta=meta)
+		V_qmunu = _coulomb_on_wedge(V_qmunu, q_tables=_coulomb_q_tables, meta=meta)
+		if green_parent_carrier is not None:
+			wfns = replace(wfns, green_parent=green_parent_carrier)
+		for family, bundle in (("charge", wfns), ("current", wfns_transverse)):
+			if bundle is None or bundle.green_parent is None:
+				continue
+			carrier = bundle.green_parent
+			resident = sum(int(np.prod(array.sharding.shard_shape(array.shape)))
+			               * array.dtype.itemsize for array in (carrier.psi_nmu, carrier.psi_mun))
+			np_, nb_, ns_, mu_ = carrier.psi_nmu.shape
+			log.debug(f"  Resident ψ ({family}): layout={carrier.layout}, parents={np_}, "
+			       f"bands={nb_}, ns={ns_}, M={mu_}; {resident} bytes/rank (two copies).")
+		from .wavefunction_bundle import AuthenticatedWavefunctions
+		charge_basis_binding = (
+			None if charge_basis_receipt is None else
+			AuthenticatedWavefunctions(wfns, charge_basis_receipt))
+		transverse_basis_binding = (
+			None if transverse_basis_receipt is None else
+			AuthenticatedWavefunctions(
+				wfns_transverse, transverse_basis_receipt))
+	except BaseException as _exc:
+		_session_error = _exc
+		raise
+	finally:
+		for _sess in _restart_sessions:
+			_sess.close(error=_session_error)
 	return SimpleNamespace(
 		V_qmunu=V_qmunu,
 		wf_bundle=wfns,

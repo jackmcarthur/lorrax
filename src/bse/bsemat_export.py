@@ -82,6 +82,9 @@ def _pad_gram_diag_op(g, ga, nbg):
     return g + jnp.diag((jnp.arange(ga) >= nbg).astype(g.dtype))[None]
 def _scale_mask_col_op(a, sqrt_omega, n_rmu):
     return jnp.where(jnp.arange(a.shape[1]) < n_rmu, a[0, :, 0] / sqrt_omega, 0)
+def _scale_mask_cols_wave_op(a, sqrt_omega, n_rmu):
+    mask = jnp.arange(a.shape[2])[None, :] < n_rmu
+    return jnp.where(mask, a[:, 0, :, 0] / sqrt_omega, 0)
 def _head_g0_rel_diff_op(z, g, sqrt_omega, n_rmu):
     return jnp.linalg.norm((z * sqrt_omega - g)[:n_rmu]) / jnp.linalg.norm(g[:n_rmu])
 def _q0_update_op(w, a, d):
@@ -579,30 +582,95 @@ def _head_parents(keys, *, tables, sym, grid, n_rmu_pad):
 
 
 def _parent_columns(need, *, zeta_path, n_qi, n_rmu, n_rmu_pad, mesh_xy):
-    """``ζ_{q_p}(μ, G_p)/√Ω`` at every distinct parent slot of ``need`` (device, mu_pad each), and Omega."""
+    """``ζ_{q_p}(μ, G_p)/√Ω`` at every distinct parent slot of ``need`` (device, mu_pad each), and Omega.
+
+    Resolves all requested G-slots per wedge q once (no per-slot Python dict
+    rebuilds) and batches disjoint ascending-p reads into one collective
+    ``SlabIO.read_slabs`` wave per tie layer.
+    """
     from zeta_loader import ZetaLoader
     cols = {}
     scale_col = _j(mesh_xy, (("x", "y"),), _scale_mask_col_op, ("n_rmu",))
+    scale_wave = _j(mesh_xy, (None, ("x", "y")), _scale_mask_cols_wave_op, ("n_rmu",))
+    pick_row = _j(mesh_xy, (("x", "y"),), _idx_op)
+    by_p: dict[int, list[tuple[int, int, int]]] = {}
+    for p, g in sorted(set(need)):
+        by_p.setdefault(int(p), []).append(g)
     with ZetaLoader(zeta_path, mesh=mesh_xy) as zl:
         omega = float(zl.cell_volume)
         sqrt_omega = float(np.sqrt(omega))
+        if zl.zeta_layout != "G_flat":
+            raise ValueError("bsemat head columns require the canonical G-flat zeta layout")
         gcomp = np.asarray(zl.gvec_components, dtype=np.int64)
         ngk = np.asarray(zl.ngk_per_q, dtype=np.int64)
         if gcomp.shape[0] != n_qi:
             raise ValueError(f"GATE bsemat_zeta_wedge: {zeta_path} holds {gcomp.shape[0]} q, "
                              f"the W0 wedge {n_qi}")
-        for p, g in sorted(set(need)):
-            lut = {tuple(v): i for i, v in enumerate(gcomp[p, :, :ngk[p]].T)}
-            if g not in lut:
-                raise ValueError(f"GATE bsemat_head_in_sphere: wedge q {p} slot {g} "
-                                 "is outside the stored ζ sphere; fix: raise the ζ cutoff.")
-            # One requested G column, with its centroid axis split over P.
-            if zl.zeta_layout != 'G_flat':
-                raise ValueError('bsemat head columns require the canonical G-flat zeta layout')
-            c = zl.slab_io.read_slab('zeta_q_G', shape=(1, int(n_rmu_pad), 1),
-                dtype=np.complex128, offset=(p, 0, lut[g]), mesh=mesh_xy,
-                partition_spec=P(None, ('x','y'), None))
-            cols[(p, g)] = scale_col(c, sqrt_omega, int(n_rmu))
+        # Resolve G-slot indices once per wedge q without rebuilding a full
+        # Python tuple dict on every (p, g) request.
+        resolved_by_p: dict[int, list[tuple[tuple[int, int, int], int]]] = {}
+        for p, g_list in by_p.items():
+            n_g = int(ngk[p])
+            gp = gcomp[p, :, :n_g]
+            if len(g_list) <= 8:
+                slots_p = []
+                for g in g_list:
+                    hits = np.flatnonzero(
+                        (gp[0] == g[0]) & (gp[1] == g[1]) & (gp[2] == g[2]))
+                    if hits.size == 0:
+                        raise ValueError(
+                            f"GATE bsemat_head_in_sphere: wedge q {p} slot {g} "
+                            "is outside the stored ζ sphere; fix: raise the ζ cutoff.")
+                    slots_p.append((g, int(hits[-1])))
+            else:
+                lut = {tuple(v): i for i, v in enumerate(gp.T)}
+                slots_p = []
+                for g in g_list:
+                    if g not in lut:
+                        raise ValueError(
+                            f"GATE bsemat_head_in_sphere: wedge q {p} slot {g} "
+                            "is outside the stored ζ sphere; fix: raise the ζ cutoff.")
+                    slots_p.append((g, int(lut[g])))
+            resolved_by_p[p] = slots_p
+
+        # Pack into strictly ascending-p waves (pairwise disjoint & file-ordered)
+        # so each wave reads all distinct wedge-q columns in one collective call.
+        n_waves = max((len(v) for v in resolved_by_p.values()), default=0)
+        sorted_ps = sorted(resolved_by_p)
+        n_mu_disk = int(getattr(zl, "n_rmu_disk", n_rmu))
+        valid_mu = min(int(n_mu_disk), int(n_rmu_pad))
+        can_union = hasattr(zl.slab_io, "read_slabs")
+        for w in range(n_waves):
+            wave = [
+                (p, resolved_by_p[p][w][0], resolved_by_p[p][w][1])
+                for p in sorted_ps if w < len(resolved_by_p[p])
+            ]
+            if len(wave) > 1 and can_union:
+                offsets = np.asarray(
+                    [(p, 0, ig) for p, _, ig in wave], dtype=np.int64)
+                valid_shapes = np.broadcast_to(
+                    np.asarray([1, valid_mu, 1], dtype=np.int64),
+                    (len(wave), 3)).copy()
+                raw = zl.slab_io.read_slabs(
+                    "zeta_q_G",
+                    shape=(1, int(n_rmu_pad), 1),
+                    offsets=offsets,
+                    valid_shapes=valid_shapes,
+                    partition_spec=P(None, ("x", "y"), None),
+                    window_axis=0,
+                    dtype=np.complex128,
+                    mesh=mesh_xy,
+                )
+                scaled = scale_wave(raw, sqrt_omega, int(n_rmu))
+                for idx, (p, g, _) in enumerate(wave):
+                    cols[(p, g)] = pick_row(scaled, idx)
+            else:
+                for p, g, ig in wave:
+                    c = zl.slab_io.read_slab(
+                        "zeta_q_G", shape=(1, int(n_rmu_pad), 1),
+                        dtype=np.complex128, offset=(p, 0, ig), mesh=mesh_xy,
+                        partition_spec=P(None, ("x", "y"), None))
+                    cols[(p, g)] = scale_col(c, sqrt_omega, int(n_rmu))
     return cols, omega
 
 
@@ -646,7 +714,8 @@ def _unfold_to_keys(cols, need, keys, *, tp, sym, grid, n_qi, n_rmu_pad, mesh_xy
     return out
 
 
-def head_columns(keys, *, zeta_path, tables, sym, grid, n_rmu, n_rmu_pad, mesh_xy):
+def head_columns(keys, *, zeta_path, tables, sym, grid, n_rmu, n_rmu_pad, mesh_xy,
+                 return_parent_cols: bool = False):
     """ζ_q(μ, G)/√Ω at each requested ``(iq, G)`` of the full grid (device, (n_keys, mu_pad)).
 
     Each key's parent column is ``G_p = S⁻¹(q + G) − q_p`` at its wedge q_p, read
@@ -662,6 +731,8 @@ def head_columns(keys, *, zeta_path, tables, sym, grid, n_rmu, n_rmu_pad, mesh_x
                                   n_rmu=n_rmu, n_rmu_pad=n_rmu_pad, mesh_xy=mesh_xy)
     out = _unfold_to_keys(cols, need, keys, tp=tp, sym=sym, grid=grid, n_qi=q_parent.shape[0],
                           n_rmu_pad=n_rmu_pad, mesh_xy=mesh_xy)
+    if return_parent_cols:
+        return out, q_full, omega, cols
     return out, q_full, omega
 
 
@@ -697,7 +768,8 @@ def _self_images(parents, *, q_parent, idx, tp, sym, grid):
 
 
 def head_split_keys(keys, z_keys, V_flat, W_flat, *, zeta_path, tables, sym, grid, n_rmu,
-                    n_rmu_pad, v_head_q, q_frac, head_K, bvec, rcond, mesh_xy):
+                    n_rmu_pad, v_head_q, q_frac, head_K, bvec, rcond, mesh_xy,
+                    parent_cols=None):
     """E3–E5 at every head key from ONE eigendecomposition per wedge q (docs/theory/bgw-bsemat-export.md#split-ibz).
 
     A star member S q of wedge q_p carries the parent tiles by the centroid action
@@ -733,8 +805,11 @@ def head_split_keys(keys, z_keys, V_flat, W_flat, *, zeta_path, tables, sym, gri
     slots = sorted({need[kk] for kk, (iq, _) in enumerate(keys) if iq != 0})
     parents = sorted({p for p, _ in slots})
     self_iq = _self_images(parents, q_parent=q_parent, idx=idx, tp=tp, sym=sym, grid=grid)
-    cols, _ = _parent_columns(slots, zeta_path=zeta_path, n_qi=n_qi, n_rmu=n_rmu,
-                              n_rmu_pad=n_rmu_pad, mesh_xy=mesh_xy)
+    if parent_cols is not None and all(slot in parent_cols for slot in slots):
+        cols = parent_cols
+    else:
+        cols, _ = _parent_columns(slots, zeta_path=zeta_path, n_qi=n_qi, n_rmu=n_rmu,
+                                  n_rmu_pad=n_rmu_pad, mesh_xy=mesh_xy)
 
     from common.collectives import device_put_process_local
     rs = NamedSharding(mesh_xy, P())
@@ -1383,8 +1458,10 @@ def _export_context(*, input_file, wfn_co, n_val, n_cond, rcond, bgw_eps, use_ga
     key_pair = np.array([[key_of[(int(iq_pair[i, j]), tuple(int(v) for v in np.rint(
         K[i, j] - q_full_L[iq_pair[i, j]]).astype(np.int64)))] for j in range(nk)] for i in range(nk)])
     zeta_path = os.path.join(os.path.dirname(restart), "zeta_q.h5")
-    z_keys, _, omega = head_columns(keys, zeta_path=zeta_path, tables=tables, sym=sym, grid=grid,
-                                    n_rmu=n_rmu, n_rmu_pad=n_rmu_pad, mesh_xy=mesh_xy)
+    z_keys, _, omega, parent_cols = head_columns(
+        keys, zeta_path=zeta_path, tables=tables, sym=sym, grid=grid,
+        n_rmu=n_rmu, n_rmu_pad=n_rmu_pad, mesh_xy=mesh_xy,
+        return_parent_cols=True)
     n_ties = len(keys) - len({k[0] for k in keys})
     _log(f"[bsemat] {nk} k, {len(keys)} head columns ({n_ties} extra from zone-boundary ties, "
          f"kernel q list of {len(q_list)} from the {q_src}); Ω = {omega:.4f} bohr³")
@@ -1406,7 +1483,8 @@ def _export_context(*, input_file, wfn_co, n_val, n_cond, rcond, bgw_eps, use_ga
     W11, y_keys, figs, split_stats = head_split_keys(
         keys, z_keys, V_flat, W_flat, zeta_path=zeta_path, tables=tables, sym=sym, grid=grid,
         n_rmu=n_rmu, n_rmu_pad=n_rmu_pad, v_head_q=v_head_q, q_frac=q_full_L, head_K=K_ch,
-        bvec=bvec, rcond=rcond, mesh_xy=mesh_xy)
+        bvec=bvec, rcond=rcond, mesh_xy=mesh_xy, parent_cols=parent_cols)
+    del parent_cols
     _log("[bsemat] split: max solve residual %.2e, head_row min/max %.6f/%.6f, "
          "W11/v1 min/max %.4f/%.4f" % (
              max(f.get("solve_residual", 0) for f in figs),

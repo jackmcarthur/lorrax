@@ -150,33 +150,164 @@ def _plain_loads(data):
     return _PlainLoader(io.BytesIO(data)).load()
 
 
-def _cubes_digest(path, names, *, stage):
-    """One digest of the stored cube bytes, taken by every rank (collective).
+#: Cube digest mode written by the in-flight tile-ordered SHA-256 path.
+#: Older checkpoints without this field use the legacy leading-axis slice digest.
+DIGEST_MODE_TILE = "tile_sha256_v2"
 
-    Leading-axis slice t of the sorted cubes is read from the closed file and
-    SHA-256-hashed with its name, dtype, shape and index by rank t mod P; the
-    slice digests combine by XOR through the host control store, so each rank
-    hashes 1/P of the file and the value is the same at any P (a continuation
-    on another mesh authenticates). A failed read raises on every rank.
+
+def _shard_bounds(index, shape):
+    """Integer ``((lo, hi), ...)`` bounds for one JAX shard index."""
+    return tuple(
+        (0 if sl.start is None else int(sl.start),
+         int(shape[ax]) if sl.stop is None else int(sl.stop))
+        for ax, sl in enumerate(index)
+    )
+
+
+def _clip_bounds(bounds, logical_shape):
+    """Clip global shard ``bounds`` to ``logical_shape``; return ``(clipped, local_slice)`` or ``None``."""
+    clipped = []
+    local_slices = []
+    for (lo, hi), lim in zip(bounds, logical_shape):
+        hi_c = min(int(hi), int(lim))
+        if hi_c <= int(lo):
+            return None
+        clipped.append((int(lo), hi_c))
+        local_slices.append(slice(0, hi_c - int(lo)))
+    return tuple(clipped), tuple(local_slices)
+
+
+def _hash_tile_bytes(name, shape, dtype, bounds, data) -> int:
+    """Deterministic 256-bit SHA-256 integer digest of one canonical cube tile.
+
+    Streams directly from C-contiguous host memory via ``memoryview`` (zero
+    copy when already contiguous, bounded slice-by-slice copy otherwise) so
+    in-flight device-shard hashing and serial-h5py hyperslab readback produce
+    bit-for-bit identical digests.
     """
-    import h5py
+    shape_t = tuple(int(s) for s in shape)
+    dt = np.dtype(dtype)
+    bounds_t = tuple((int(a), int(b)) for a, b in bounds)
+    digest = hashlib.sha256(f"{name}|{dt.str}|{shape_t}|{bounds_t}".encode())
+    arr = np.asarray(data, dtype=dt)
+    if arr.ndim == 0:
+        digest.update(np.ascontiguousarray(arr).tobytes())
+    elif arr.flags.c_contiguous:
+        digest.update(memoryview(arr).cast("B"))
+    else:
+        for i in range(arr.shape[0]):
+            digest.update(np.ascontiguousarray(arr[i]))
+    return int.from_bytes(digest.digest(), "big")
+
+
+def _canonical_cube_tiles(cube, mesh, logical_shape=None):
+    """Return ``(sorted_clipped_tiles, owner_by_raw_bounds)`` for one sharded cube.
+
+    Every unique shard box is assigned to its first owner in ``mesh.devices``
+    order (identical on every rank), so replicated axes are deduplicated once
+    and every element of ``logical_shape`` is hashed exactly once across ranks.
+    """
+    target_shape = tuple(
+        int(s) for s in (cube.shape if logical_shape is None else logical_shape))
+    dev_map = cube.sharding.devices_indices_map(cube.shape)
+    owner_by_raw = {}
+    clipped_tiles = []
+    for dev in mesh.devices.ravel():
+        raw_bounds = _shard_bounds(dev_map[dev], cube.shape)
+        if raw_bounds in owner_by_raw:
+            continue
+        owner_by_raw[raw_bounds] = dev
+        if target_shape == tuple(int(s) for s in cube.shape):
+            clipped_tiles.append(raw_bounds)
+        else:
+            clipped = _clip_bounds(raw_bounds, target_shape)
+            if clipped is not None:
+                clipped_tiles.append(clipped[0])
+    clipped_tiles.sort()
+    return clipped_tiles, owner_by_raw
+
+
+def _cubes_digest_in_flight(present, *, mesh, path, stage, logical_shapes=None):
+    """Compute the cube SHA-256 digest in-flight from local shards (collective, 0 disk reads).
+
+    Each rank hashes only the canonical shard bytes it already owns locally
+    (deduplicating replicated axes identically across all ranks) and combines
+    its 32-byte XOR accumulator via ``xor_to_all``.  Returns
+    ``(hex_digest, tile_map)`` where ``tile_map`` records the canonical tile
+    bounds so a disk verifier (:func:`_cubes_digest`) or a reader on another
+    mesh computes the exact same bit-for-bit digest.
+    """
+    from common.collectives import agree_io_error, xor_to_all
+
+    local, error = 0, None
+    tile_map = {}
+    try:
+        for name in sorted(present):
+            cube = present[name]
+            target_shape = tuple(
+                int(s) for s in (
+                    cube.shape if logical_shapes is None else logical_shapes[name]))
+            tiles, owner_by_raw = _canonical_cube_tiles(
+                cube, mesh, logical_shape=target_shape)
+            tile_map[name] = [[list(pair) for pair in b] for b in tiles]
+            full_match = (target_shape == tuple(int(s) for s in cube.shape))
+            for shard in cube.addressable_shards:
+                raw_bounds = _shard_bounds(shard.index, cube.shape)
+                if owner_by_raw.get(raw_bounds) != shard.device:
+                    continue
+                if full_match:
+                    bounds = raw_bounds
+                    data = np.asarray(shard.data)
+                else:
+                    clipped = _clip_bounds(raw_bounds, target_shape)
+                    if clipped is None:
+                        continue
+                    bounds, local_sl = clipped
+                    data = np.asarray(shard.data)[local_sl]
+                local ^= _hash_tile_bytes(
+                    name, target_shape, cube.dtype, bounds, data)
+    except (OSError, KeyError, ValueError, RuntimeError) as exc:
+        error = exc
+    agree_io_error(error, path=path, stage=stage)
+    return xor_to_all(local.to_bytes(32, "big"), path=path, stage=stage).hex(), tile_map
+
+
+def _cubes_digest(path, names, *, stage, digest_tiles=None):
+    """One digest of the stored cube bytes, taken by every rank from disk (collective).
+
+    When ``digest_tiles`` is supplied (``DIGEST_MODE_TILE`` checkpoints), each
+    recorded tile box is read by rank ``t % P`` and hashed identically to
+    :func:`_cubes_digest_in_flight`, giving a bit-for-bit match at any ``P``.
+    Without ``digest_tiles`` (legacy v1 checkpoints), leading-axis slice ``t``
+    of the sorted cubes is hashed by rank ``t % P`` and combined by XOR.
+    """
     from common.collectives import agree_io_error, process_count, process_rank, xor_to_all
 
     rank, size, local, error = process_rank(), process_count(), 0, None
     try:
-        # Each rank reads its own slices of the just-closed file: a data read
-        # every rank needs, so this reopen stays per rank (settled).
         with open_h5_settled(path, "r") as f:
             t = 0
-            for name in sorted(names):
-                ds = f[name]
-                head = f"{name}{ds.dtype}{ds.shape}".encode()
-                for i in range(ds.shape[0]):
-                    if t % size == rank:
-                        digest = hashlib.sha256(head + f"[{i}]".encode())
-                        digest.update(np.ascontiguousarray(ds[i]))
-                        local ^= int.from_bytes(digest.digest(), "big")
-                    t += 1
+            if digest_tiles is not None:
+                for name in sorted(names):
+                    ds = f[name]
+                    for raw_bounds in digest_tiles[name]:
+                        if t % size == rank:
+                            bounds = tuple((int(a), int(b)) for a, b in raw_bounds)
+                            slab = (ds[()] if not bounds
+                                    else ds[tuple(slice(a, b) for a, b in bounds)])
+                            local ^= _hash_tile_bytes(
+                                name, ds.shape, ds.dtype, bounds, slab)
+                        t += 1
+            else:
+                for name in sorted(names):
+                    ds = f[name]
+                    head = f"{name}{ds.dtype}{ds.shape}".encode()
+                    for i in range(ds.shape[0]):
+                        if t % size == rank:
+                            digest = hashlib.sha256(head + f"[{i}]".encode())
+                            digest.update(np.ascontiguousarray(ds[i]))
+                            local ^= int.from_bytes(digest.digest(), "big")
+                        t += 1
     except (OSError, KeyError, ValueError) as exc:
         error = exc
     agree_io_error(error, path=path, stage=stage)
@@ -187,14 +318,14 @@ def write_sigma_checkpoint(path, *, identity, cubes, mesh, host=None,
                            schema=SCHEMA, state=None):
     """Write the cubes, host record and optional ``state`` collectively.
 
-    Every rank writes its cube shards; rank 0 then adds the record (cube and
-    state digests) and the commit, and the file is published atomically
-    (``collective_atomic_file_transaction``). ``state`` is pickled on rank 0
-    (plain containers only, round-tripped through :func:`_plain_loads`).
-    The cube digest is taken by every rank from the closed staging file
-    (:func:`_cubes_digest`), not from memory: no rank holds a whole cube,
-    and it binds the bytes that landed on disk. Staging files a dead process left beside ``path`` are
-    removed. Returns (bytes, seconds).
+    Every rank writes its cube shards via ``SlabIO`` and computes the cube
+    SHA-256 digest in-flight from its canonical local shards
+    (:func:`_cubes_digest_in_flight`) with zero post-write disk readback;
+    rank 0 then adds the record (cube and state digests) and the commit, and
+    the file is published atomically (``collective_atomic_file_transaction``).
+    ``state`` is pickled on rank 0 (plain containers only, round-tripped
+    through :func:`_plain_loads`). Staging files a dead process left beside
+    ``path`` are removed. Returns (bytes, seconds).
     """
     from common.collectives import collective_atomic_file_transaction, process_rank
     from .slab_io import SlabIO
@@ -205,10 +336,16 @@ def write_sigma_checkpoint(path, *, identity, cubes, mesh, host=None,
 
     def write(staging):
         with SlabIO(str(staging), mode="w", mesh=mesh) as io:
+            # Batch dataset creation ahead of slab writes so SlabIO queues all
+            # writes asynchronously without draining between datasets.
             for name, cube in present.items():
                 io.create_dataset(name, shape=tuple(cube.shape), dtype=cube.dtype)
+            for name, cube in present.items():
                 io.write_slab(name, cube)
-        digest = _cubes_digest(staging, present, stage="checkpoint.digest")
+            # Compute deterministic tile-ordered SHA-256 in-flight while the
+            # async SlabIO writer thread flushes bytes to disk (0 disk readback).
+            digest, tile_map = _cubes_digest_in_flight(
+                present, mesh=mesh, path=staging, stage="checkpoint.digest")
         if process_rank() != 0:
             return
         for orphan in Path(staging).parent.glob(f".{Path(path).name}.*.tmp"):
@@ -225,6 +362,8 @@ def write_sigma_checkpoint(path, *, identity, cubes, mesh, host=None,
                 cubes={name: dict(shape=list(cube.shape), dtype=str(cube.dtype),
                                   spec=_spec(cube)) for name, cube in present.items()},
                 host=host, cubes_digest=digest,
+                cubes_digest_mode=DIGEST_MODE_TILE,
+                cubes_digest_tiles=tile_map,
                 state_sha256=None if blob is None else hashlib.sha256(blob).hexdigest())
             text = _json(record)
             if blob is not None:
@@ -306,25 +445,48 @@ def discard_sigma_checkpoint(path):
                       write=lambda: path.unlink(missing_ok=True))
 
 
+def _read_checkpoint_cubes_from_record(path, *, record, mesh):
+    """Read every recorded cube through SlabIO using an already-authenticated record."""
+    from jax.sharding import PartitionSpec as P
+    from .slab_io import SlabIO
+
+    cubes_out = dict.fromkeys(CUBES) if record["schema"] == SCHEMA else {}
+    if not record["cubes"]:
+        return cubes_out
+    with SlabIO(str(path), mode="r", mesh=mesh) as io:
+        for name, meta in record["cubes"].items():
+            spec = P(*[tuple(a) if isinstance(a, list) else a for a in meta["spec"]])
+            cubes_out[name] = io.read_slab(
+                name, dtype=np.dtype(meta["dtype"]), mesh=mesh,
+                partition_spec=spec)
+    return cubes_out
+
+
 def read_sigma_checkpoint(path, *, identity, mesh, print_fn=print,
                           schema=SCHEMA, discard=True, cubes=True):
     """Return ``(cubes, host, state, commit)`` for an authenticated
     checkpoint, else ``(None, reason)``.
 
-    Rank 0 checks the commit and the identity, and returns the commit; every
-    rank then checks that the record it reads carries that commit, and the
-    ranks take the cube digest together (:func:`_cubes_digest`). A partial
-    or foreign file is removed (``discard``) so the caller recomputes; with
-    ``discard=False`` it is left in place and the reason names the identity
-    fields that differ. ``cubes=False`` defers the cubes
-    to :func:`read_checkpoint_cubes`.
+    Rank 0 authenticates the commit, identity, record and optional state blob
+    in ONE serial open and broadcasts them to all ranks.  When ``cubes=True``
+    on a tile-digested checkpoint matching the current mesh, the cubes are read
+    ONCE through ``SlabIO`` and authenticated in-memory against
+    ``record["cubes_digest"]`` with zero duplicate serial-h5py readback;
+    cross-mesh resumes, ``cubes=False`` checks, and legacy v1 checkpoints
+    authenticate through :func:`_cubes_digest`. A partial or foreign file is
+    removed (``discard``) so the caller recomputes; with ``discard=False`` it
+    is left in place and the reason names the identity fields that differ.
     """
     import base64
     from common.collectives import agree_io_error, rank0_read, rank0_transaction
 
     path = Path(path)
+    # Rank 0 caches the already-read record + state blob from the single open
+    # below so ``rank0_read`` broadcasts it without a second HDF5 open AND
+    # without hitting ``rank0_transaction``'s 4096-byte control-value cap.
+    rank0_payload = [None]
 
-    def check():
+    def check_and_read():
         if not path.exists():
             return ["absent", None]
         try:
@@ -344,6 +506,13 @@ def read_sigma_checkpoint(path, *, identity, mesh, print_fn=print,
                 elif "cubes_digest" not in record:
                     reason = "cube digest of an older format"
                 else:
+                    blob_b64 = None
+                    if record.get("state_sha256") is not None:
+                        blob = f["state"][()].tobytes()
+                        blob_b64 = base64.b64encode(blob).decode("ascii")
+                    rank0_payload[0] = dict(
+                        text=text.decode("utf-8"),
+                        state=blob_b64)
                     return ["match", commit]
         except (OSError, KeyError, ValueError):
             reason = "unreadable or partial"
@@ -351,27 +520,23 @@ def read_sigma_checkpoint(path, *, identity, mesh, print_fn=print,
             path.unlink()
             return [f"removed ({reason})", None]
         return [reason, None]
-    verdict, commit = rank0_transaction(path, stage="checkpoint.check", write=check,
-                                        return_value=True)
+
+    verdict, commit = rank0_transaction(
+        path, stage="checkpoint.check", write=check_and_read,
+        return_value=True)
     if verdict.startswith("removed"):
         print_fn(f"WARNING checkpoint: {verdict} {path}; recomputing")
     if verdict != "match":
         return None, verdict
-    record, state, error = None, None, None
 
-    def read_record():
-        blob = None
-        with open_h5_settled(path, "r") as f:
-            text = bytes(f["record"][()])
-            if hashlib.sha256(text).hexdigest() != commit:
-                raise ValueError("checkpoint changed between rank 0's check and this read")
-            if json.loads(text).get("state_sha256") is not None:
-                blob = f["state"][()].tobytes()
-        return dict(text=text.decode("utf-8"),
-                    state=None if blob is None else base64.b64encode(blob).decode("ascii"))
+    record, state, error = None, None, None
     try:
-        # One reader (rank 0); every rank checks the bytes it was given.
-        got = rank0_read(path, stage="checkpoint.record/read", read=read_record)
+        got = rank0_read(
+            path, stage="checkpoint.record/read",
+            read=lambda: rank0_payload[0])
+        text_bytes = got["text"].encode("utf-8")
+        if hashlib.sha256(text_bytes).hexdigest() != commit:
+            raise ValueError("checkpoint record does not match its commit")
         record = json.loads(got["text"])
         if record.get("state_sha256") is not None:
             blob = base64.b64decode(got["state"])
@@ -381,11 +546,66 @@ def read_sigma_checkpoint(path, *, identity, mesh, print_fn=print,
     except (OSError, KeyError, ValueError) as exc:
         error = exc
     agree_io_error(error, path=path, stage="checkpoint.record")
-    try:
-        digest = _cubes_digest(path, record["cubes"], stage="checkpoint.digest")
-    except RuntimeError:                       # raised alike on every rank
-        digest = None
+
+    digest_tiles = (record.get("cubes_digest_tiles")
+                    if record.get("cubes_digest_mode") == DIGEST_MODE_TILE
+                    else None)
+    loaded_cubes = None
+    digest = None
+
+    if not record["cubes"]:
+        digest = NO_CUBES_DIGEST
+    elif cubes and digest_tiles is not None:
+        # Read cubes ONCE via SlabIO and verify SHA-256 directly on the loaded
+        # shards when tile geometry matches the current mesh (0 h5py readback).
+        read_err = None
+        try:
+            loaded_cubes = _read_checkpoint_cubes_from_record(
+                path, record=record, mesh=mesh)
+        except (OSError, KeyError, ValueError, RuntimeError) as exc:
+            read_err = exc
+        try:
+            agree_io_error(read_err, path=path, stage="checkpoint.cubes_read")
+        except RuntimeError:
+            loaded_cubes = None
+            digest = None
+        else:
+            loaded_present = {
+                name: loaded_cubes[name]
+                for name in record["cubes"]
+                if loaded_cubes.get(name) is not None
+            }
+            logical_shapes = {
+                name: tuple(int(s) for s in meta["shape"])
+                for name, meta in record["cubes"].items()
+            }
+            try:
+                in_flight_digest, loaded_tiles = _cubes_digest_in_flight(
+                    loaded_present, mesh=mesh, path=path,
+                    stage="checkpoint.digest", logical_shapes=logical_shapes)
+            except RuntimeError:
+                in_flight_digest, loaded_tiles = None, None
+            if loaded_tiles == digest_tiles:
+                digest = in_flight_digest
+            else:
+                # Cross-mesh resume: tile partitioning differs from writer mesh, so
+                # verify the recorded writer tile boxes against the closed file.
+                try:
+                    digest = _cubes_digest(
+                        path, record["cubes"], stage="checkpoint.digest",
+                        digest_tiles=digest_tiles)
+                except RuntimeError:
+                    digest = None
+    else:
+        try:
+            digest = _cubes_digest(
+                path, record["cubes"], stage="checkpoint.digest",
+                digest_tiles=digest_tiles)
+        except RuntimeError:                       # raised alike on every rank
+            digest = None
+
     if digest != record["cubes_digest"]:
+        loaded_cubes = None
         reason = "cube bytes differ from their digest"
         if discard:
             discard_sigma_checkpoint(path)
@@ -396,7 +616,10 @@ def read_sigma_checkpoint(path, *, identity, mesh, print_fn=print,
     if not cubes:
         return {}, host, state, commit
     print_fn(f"checkpoint: authenticated {schema} state read from {path}")
-    return read_checkpoint_cubes(path, commit=commit, mesh=mesh), host, state, commit
+    if loaded_cubes is None:
+        loaded_cubes = _read_checkpoint_cubes_from_record(
+            path, record=record, mesh=mesh)
+    return loaded_cubes, host, state, commit
 
 
 def read_checkpoint_cubes(path, *, commit, mesh):
@@ -405,9 +628,7 @@ def read_checkpoint_cubes(path, *, commit, mesh):
     ``shape=None`` lets SlabIO round the stored extent up to this mesh, so a
     reader on another mesh gets its own padded carrier (zero past the data).
     """
-    from jax.sharding import PartitionSpec as P
     from common.collectives import agree_io_error, rank0_read
-    from .slab_io import SlabIO
 
     def read_text():
         with open_h5_settled(path, "r") as f:
@@ -422,10 +643,4 @@ def read_checkpoint_cubes(path, *, commit, mesh):
     except (OSError, KeyError, ValueError) as exc:
         error = exc
     agree_io_error(error, path=path, stage="checkpoint.cubes")
-    cubes = dict.fromkeys(CUBES) if record["schema"] == SCHEMA else {}
-    with SlabIO(str(path), mode="r", mesh=mesh) as io:
-        for name, meta in record["cubes"].items():
-            spec = P(*[tuple(a) if isinstance(a, list) else a for a in meta["spec"]])
-            cubes[name] = io.read_slab(name, dtype=np.dtype(meta["dtype"]), mesh=mesh,
-                                       partition_spec=spec)
-    return cubes
+    return _read_checkpoint_cubes_from_record(path, record=record, mesh=mesh)
