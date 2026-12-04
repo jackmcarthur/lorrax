@@ -36,6 +36,13 @@ from unittest.mock import Mock, patch
 import numpy as np
 import pytest
 
+import runtime
+from runtime.source_closure import ensure_source_closure
+ensure_source_closure()
+
+_STACK = (runtime.initialize_communicator_stack()
+          if int(os.environ.get("SLURM_NTASKS", "1")) > 1 else None)
+
 import jax
 import jax.numpy as jnp
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
@@ -86,6 +93,8 @@ class _FakeKvClient:
 
 
 def _square_mesh_2x2() -> Mesh:
+    if _STACK is not None:
+        return _STACK.mesh
     devs = jax.devices()
     if len(devs) < 4:
         pytest.skip("requires 4 CPU devices (XLA_FLAGS=--xla_force_host_platform_device_count=4)")
@@ -97,6 +106,18 @@ def _rect_mesh_1x4() -> Mesh:
     if len(devs) < 4:
         pytest.skip("requires 4 CPU devices (XLA_FLAGS=--xla_force_host_platform_device_count=4)")
     return Mesh(np.array(devs[:4]).reshape(1, 4), ("x", "y"))
+
+
+def _put(mesh: Mesh, arr, spec: P):
+    from common.collectives import device_put_process_local
+    a = np.asarray(arr)
+    return device_put_process_local(np.ascontiguousarray(a) if a.ndim else a,
+                                    NamedSharding(mesh, spec))
+
+
+def _gather(arr) -> np.ndarray:
+    from common.collectives import gather_to_host
+    return np.asarray(gather_to_host(arr))
 
 
 # ---------------------------------------------------------------------------
@@ -557,14 +578,12 @@ def test_epsmat_block_finish_sharded_diag_parity_4dev():
     w0b = (rng.normal(size=(n_pad,)) + 1j * rng.normal(size=(n_pad,))).astype(np.complex128)
     wa0 = (rng.normal(size=(n_pad,)) + 1j * rng.normal(size=(n_pad,))).astype(np.complex128)
 
-    face_sh = NamedSharding(mesh, P(None, "x", "y"))
-    rep_sh = NamedSharding(mesh, P())
-    t1_d = jax.device_put(jnp.asarray(t1), face_sh)
-    v_d = jax.device_put(jnp.asarray(v), rep_sh)
-    nv_d = jax.device_put(jnp.int32(n_valid), rep_sh)
-    h_d = jax.device_put(jnp.asarray(head), rep_sh)
-    w0b_d = jax.device_put(jnp.asarray(w0b), rep_sh)
-    wa0_d = jax.device_put(jnp.asarray(wa0), rep_sh)
+    t1_d = _put(mesh, t1, P(None, "x", "y"))
+    v_d = _put(mesh, v, P())
+    nv_d = _put(mesh, np.int32(n_valid), P())
+    h_d = _put(mesh, head, P())
+    w0b_d = _put(mesh, w0b, P())
+    wa0_d = _put(mesh, wa0, P())
 
     a_idx = np.arange(n_pad)[:, None]
     b_idx = np.arange(n_pad)[None, :]
@@ -579,8 +598,8 @@ def test_epsmat_block_finish_sharded_diag_parity_4dev():
         ref_diag = np.diagonal(ref_t)
 
         blk, diag = epsmat_export._block_finish(mesh, n_pad, is_q0)(t1_d, v_d, nv_d, h_d, w0b_d, wa0_d)
-        got_blk = np.asarray(jax.device_get(blk))
-        got_diag = np.asarray(jax.device_get(diag))
+        got_blk = _gather(blk)
+        got_diag = _gather(diag)
         assert np.max(np.abs(got_blk - ref_blk)) <= 1e-14
         assert np.max(np.abs(got_diag - ref_diag)) <= 1e-14
 
@@ -592,8 +611,8 @@ def test_downfold_diag_max_of_sharded_parity_4dev():
     for mesh, n in ((_square_mesh_2x2(), 8), (_rect_mesh_1x4(), 8)):
         mat = (rng.normal(size=(n, n)) - 5.0 + 1j * rng.normal(size=(n, n))).astype(np.complex128)
         ref = float(np.max(np.real(np.diagonal(mat))))
-        mat_d = jax.device_put(jnp.asarray(mat), NamedSharding(mesh, P("x", "y")))
-        got = float(np.asarray(jax.device_get(downfold._diag_max_of(mesh)(mat_d))))
+        mat_d = _put(mesh, mat, P("x", "y"))
+        got = float(_gather(downfold._diag_max_of(mesh)(mat_d)))
         assert abs(got - ref) <= 1e-14
 
 
@@ -653,9 +672,9 @@ def test_v_q_g_flat_minibz_cache_parity_and_head_cols_vectorized():
     nq, mu_pad, k = 3, 8, 4
     gathered = (rng.normal(size=(nq, mu_pad, k)) + 1j * rng.normal(size=(nq, mu_pad, k))).astype(np.complex128)
     mask = (rng.normal(size=(nq, k)) + 1j * rng.normal(size=(nq, k))).astype(np.complex128)
-    g_d = jax.device_put(jnp.asarray(gathered), NamedSharding(mesh, P(None, ("x", "y"), None)))
-    m_d = jax.device_put(jnp.asarray(mask), NamedSharding(mesh, P(None, None)))
-    got_prep = np.asarray(jax.device_get(v_q_g_flat._head_cols_prepare(mesh)(g_d, m_d)))
+    g_d = _put(mesh, gathered, P(None, ("x", "y"), None))
+    m_d = _put(mesh, mask, P(None, None))
+    got_prep = _gather(v_q_g_flat._head_cols_prepare(mesh)(g_d, m_d))
     ref_prep = np.transpose(gathered, (0, 2, 1)) * mask[:, :, None]
     assert np.max(np.abs(got_prep - ref_prep)) <= 1e-14
 

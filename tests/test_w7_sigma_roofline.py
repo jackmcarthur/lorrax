@@ -301,21 +301,22 @@ def test_w7_mode7_m7f_tt_gpu_parity(kgrid, ns, kout_kind):
     gt = _put(mesh, gt_h, P(None, "x", None, "y", None))
     w_r = _put(mesh, w_h, P(None, "x", "y"))
 
-    for conj_trs in (0, 2):
-        tables = UnfoldLoadTables(
-            row=row, trs=trs, lsrc=lsrc, rsrc=rsrc,
-            mph=mph, nph=nph, spin=spin, n_parent=n_parent,
-            mesh_shape=(px, py), conj_trs=conj_trs)
-        load_dev = device_load_tables(tables, mesh)
-        conv_ffi = F.make_kconv_klead_unfold(
+    tables = UnfoldLoadTables(
+        row=row, trs=trs, lsrc=lsrc, rsrc=rsrc,
+        mph=mph, nph=nph, spin=spin, n_parent=n_parent,
+        mesh_shape=(px, py), conj_trs=0)
+    load_dev = device_load_tables(tables, mesh)
+    conv_ffi = F.make_kconv_klead_unfold(
+        mesh, kgrid, tables, store_rows=store_rows, norm="ortho", mult=-0.25)
+    with F.xla_reference():
+        conv_xla = F.make_kconv_klead_unfold(
             mesh, kgrid, tables, store_rows=store_rows, norm="ortho", mult=-0.25)
-        with F.xla_reference():
-            conv_xla = F.make_kconv_klead_unfold(
-                mesh, kgrid, tables, store_rows=store_rows, norm="ortho", mult=-0.25)
-        out_ffi = conv_ffi(gp, gt, w_r, load=load_dev)
-        out_xla = conv_xla(gp, gt, w_r, load=load_dev)
+    for conj_partner in (False, True):
+        gt_arg = None if conj_partner else gt
+        out_ffi = conv_ffi(gp, gt_arg, w_r, load=load_dev, conj_partner=conj_partner)
+        out_xla = conv_xla(gp, gt_arg, w_r, load=load_dev, conj_partner=conj_partner)
         rel = _rel_err(_gather(out_ffi), _gather(out_xla))
-        assert rel <= 1e-12, f"Mode 7 {kgrid} NS={ns} {kout_kind} conj_trs={conj_trs} rel={rel:.3e}"
+        assert rel <= 1e-12, f"Mode 7 {kgrid} NS={ns} {kout_kind} conj_partner={conj_partner} rel={rel:.3e}"
 
 
 def test_w7_mode8_pruned_gpu_parity():
@@ -353,10 +354,19 @@ def test_w7_mode8_pruned_gpu_parity():
     load_dev = device_load_tables(tables, mesh)
 
     # 2x2 Lorentz signed-permutation vertices (identity + Dirac alpha_z-like)
-    perm_l = ((0, 1, 2, 3), (2, 3, 0, 1))
-    phase_l = ((0, 0, 0, 0), (0, 2, 0, 2))
-    perm_r = ((0, 1, 2, 3), (2, 3, 0, 1))
-    phase_r = ((0, 0, 0, 0), (1, 3, 1, 3))
+    vl = (((0, 1, 2, 3), (1, 1, 1, 1)), ((2, 3, 0, 1), (1, -1, 1, -1)))
+    vr = (((0, 1, 2, 3), (1, 1, 1, 1)), ((2, 3, 0, 1), (1j, -1j, 1j, -1j)))
+    nv = len(vl)
+    w_lsrc = rng.integers(0, ml * nv, size=(nk, mx * nv)).astype(np.int32)
+    w_rsrc = rng.integers(0, nl * nv, size=(nk, my * nv)).astype(np.int32)
+    w_mph = np.exp(1j * rng.uniform(-np.pi, np.pi, size=(nk, mx * nv))).astype(np.complex128)
+    w_nph = np.exp(1j * rng.uniform(-np.pi, np.pi, size=(nk, my * nv))).astype(np.complex128)
+    w_spin = _make_mixed_spin(rng, nk, nv)
+    w_tables = UnfoldLoadTables(
+        row=row, trs=trs, lsrc=w_lsrc, rsrc=w_rsrc,
+        mph=w_mph, nph=w_nph, spin=w_spin, n_parent=n_parent,
+        mesh_shape=(px, py), conj_trs=0)
+    w_load_dev = device_load_tables(w_tables, mesh)
 
     gp = _put(mesh, rng.standard_normal((n_parent, mx, ns, my, ns))
               + 1j * rng.standard_normal((n_parent, mx, ns, my, ns)),
@@ -364,20 +374,23 @@ def test_w7_mode8_pruned_gpu_parity():
     gt = _put(mesh, rng.standard_normal((n_parent, mx, ns, my, ns))
               + 1j * rng.standard_normal((n_parent, mx, ns, my, ns)),
               P(None, "x", None, "y", None))
-    v_r = _put(mesh, rng.standard_normal((nk, mx, 2, my, 2))
-               + 1j * rng.standard_normal((nk, mx, 2, my, 2)),
-               P(None, "x", None, "y", None))
+    wp = _put(mesh, rng.standard_normal((n_parent, mx, nv, my, nv))
+              + 1j * rng.standard_normal((n_parent, mx, nv, my, nv)),
+              P(None, "x", None, "y", None))
+    wt = _put(mesh, rng.standard_normal((n_parent, mx, nv, my, nv))
+              + 1j * rng.standard_normal((n_parent, mx, nv, my, nv)),
+              P(None, "x", None, "y", None))
 
-    conv_ffi = F.make_kconv_klead_lorentz(
-        mesh, kgrid, tables, perm_l=perm_l, phase_l=phase_l, perm_r=perm_r, phase_r=phase_r,
+    conv_ffi = F.make_kconv_lorentz_unfold(
+        mesh, kgrid, tables, w_tables=w_tables, left_vertices=vl, right_vertices=vr,
         store_rows=store_rows, norm="ortho", mult=-0.5)
     with F.xla_reference():
-        conv_xla = F.make_kconv_klead_lorentz(
-            mesh, kgrid, tables, perm_l=perm_l, phase_l=phase_l, perm_r=perm_r, phase_r=phase_r,
+        conv_xla = F.make_kconv_lorentz_unfold(
+            mesh, kgrid, tables, w_tables=w_tables, left_vertices=vl, right_vertices=vr,
             store_rows=store_rows, norm="ortho", mult=-0.5)
 
-    rel = _rel_err(_gather(conv_ffi(gp, gt, v_r, load=load_dev)),
-                   _gather(conv_xla(gp, gt, v_r, load=load_dev)))
+    rel = _rel_err(_gather(conv_ffi(gp, gt, wp, wt, load=load_dev, w_load=w_load_dev)),
+                   _gather(conv_xla(gp, gt, wp, wt, load=load_dev, w_load=w_load_dev)))
     assert rel <= 1e-12, f"Mode 8 pruned rel error {rel:.3e} > 1e-12"
 
 
@@ -395,7 +408,7 @@ def test_w7_active_gemm_dmma_gpu_parity(shape_tag, nq, m, k, n, dtype):
     mesh = _gpu_mesh()
     dvc.require_active_local_device("CUDA")
     nat.require_active_local_cuda("CUDA")
-    dev = mesh.devices.flat[0]
+    dev = jax.local_devices()[0]
     put = lambda x: jax.device_put(jnp.asarray(x), dev)
 
     rng = np.random.default_rng(7300 + nq + m + (0 if dtype == np.complex128 else 50))
@@ -470,7 +483,10 @@ def test_w7_active_gemm_dmma_gpu_parity(shape_tag, nq, m, k, n, dtype):
 
 def test_w7_fourier_plan_gpu_parity():
     """LocalFourierPlan fused cuBLASDx pair (aliased sP/sQ) + fast-divmod remap parity <= 1e-13."""
+    import sys
     import common.fourier_plan as fp
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
     from tests.test_fourier_plan_xla_gate import _ROWS, _sphere_idx, np_reference
 
     mesh = _gpu_mesh()

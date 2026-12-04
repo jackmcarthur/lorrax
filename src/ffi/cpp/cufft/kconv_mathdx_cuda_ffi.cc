@@ -1565,44 +1565,44 @@ __device__ __forceinline__ void apply_spin_cached(const lrx_c2* __restrict__ spi
             for (int bb = 0; bb < NS; ++bb) out[aa][bb] = g[aa][bb];
         return;
     }
-    if constexpr (NS == 1) {
-        const lrx_c2 u0 = lrx_ldg_c2(spin_g + k);
-        const double s = fma(u0.x, u0.x, __dmul_rn(u0.y, u0.y));
-        out[0][0] = {__dmul_rn(g[0][0].x, s), __dmul_rn(g[0][0].y, s)};
-    } else if constexpr (NS == 2) {
-        const lrx_c2* uk = spin_g + (long long)k * 4;
-        if (tag == 1u) {
-            const lrx_c2 u00 = lrx_ldg_c2(uk + 0), u11 = lrx_ldg_c2(uk + 3);
-            const double s00 = fma(u00.x, u00.x, __dmul_rn(u00.y, u00.y));
-            const double s11 = fma(u11.x, u11.x, __dmul_rn(u11.y, u11.y));
-            const lrx_c2 p01 = {fma(u00.x, u11.x, __dmul_rn(u00.y, u11.y)),
-                                fma(u00.y, u11.x, -__dmul_rn(u00.x, u11.y))};
-            const lrx_c2 p10 = {p01.x, -p01.y};
-            out[0][0] = {__dmul_rn(g[0][0].x, s00), __dmul_rn(g[0][0].y, s00)};
-            out[1][1] = {__dmul_rn(g[1][1].x, s11), __dmul_rn(g[1][1].y, s11)};
-            out[0][1] = lrx_mulf(p01, g[0][1]);
-            out[1][0] = lrx_mulf(p10, g[1][0]);
-            return;
-        }
-        if (tag == 2u) {
-            const lrx_c2 u01 = lrx_ldg_c2(uk + 1), u10 = lrx_ldg_c2(uk + 2);
-            const double s01 = fma(u01.x, u01.x, __dmul_rn(u01.y, u01.y));
-            const double s10 = fma(u10.x, u10.x, __dmul_rn(u10.y, u10.y));
-            const lrx_c2 p01 = {fma(u01.x, u10.x, __dmul_rn(u01.y, u10.y)),
-                                fma(u01.y, u10.x, -__dmul_rn(u01.x, u10.y))};
-            const lrx_c2 p10 = {p01.x, -p01.y};
-            out[0][0] = {__dmul_rn(g[1][1].x, s01), __dmul_rn(g[1][1].y, s01)};
-            out[1][1] = {__dmul_rn(g[0][0].x, s10), __dmul_rn(g[0][0].y, s10)};
-            out[0][1] = lrx_mulf(p01, g[1][0]);
-            out[1][0] = lrx_mulf(p10, g[0][1]);
-            return;
-        }
-        lrx_c2 uu[2][2];
-        uu[0][0] = lrx_ldg_c2(uk + 0); uu[0][1] = lrx_ldg_c2(uk + 1);
-        uu[1][0] = lrx_ldg_c2(uk + 2); uu[1][1] = lrx_ldg_c2(uk + 3);
-        lrx_spin_row(uu, uu, g, 0, out[0]);
-        lrx_spin_row(uu, uu, g, 1, out[1]);
+#if LRX_NS == 1
+    const lrx_c2 u0 = lrx_ldg_c2(spin_g + k);
+    const double s = fma(u0.x, u0.x, __dmul_rn(u0.y, u0.y));
+    out[0][0] = {__dmul_rn(g[0][0].x, s), __dmul_rn(g[0][0].y, s)};
+#elif LRX_NS == 2
+    const lrx_c2* uk = spin_g + (long long)k * 4;
+    if (tag == 1u) {
+        const lrx_c2 u00 = lrx_ldg_c2(uk + 0), u11 = lrx_ldg_c2(uk + 3);
+        const double s00 = fma(u00.x, u00.x, __dmul_rn(u00.y, u00.y));
+        const double s11 = fma(u11.x, u11.x, __dmul_rn(u11.y, u11.y));
+        const lrx_c2 p01 = {fma(u00.x, u11.x, __dmul_rn(u00.y, u11.y)),
+                            fma(u00.y, u11.x, -__dmul_rn(u00.x, u11.y))};
+        const lrx_c2 p10 = {p01.x, -p01.y};
+        out[0][0] = {__dmul_rn(g[0][0].x, s00), __dmul_rn(g[0][0].y, s00)};
+        out[1][1] = {__dmul_rn(g[1][1].x, s11), __dmul_rn(g[1][1].y, s11)};
+        out[0][1] = lrx_mulf(p01, g[0][1]);
+        out[1][0] = lrx_mulf(p10, g[1][0]);
+        return;
     }
+    if (tag == 2u) {
+        const lrx_c2 u01 = lrx_ldg_c2(uk + 1), u10 = lrx_ldg_c2(uk + 2);
+        const double s01 = fma(u01.x, u01.x, __dmul_rn(u01.y, u01.y));
+        const double s10 = fma(u10.x, u10.x, __dmul_rn(u10.y, u10.y));
+        const lrx_c2 p01 = {fma(u01.x, u10.x, __dmul_rn(u01.y, u10.y)),
+                            fma(u01.y, u10.x, -__dmul_rn(u01.x, u10.y))};
+        const lrx_c2 p10 = {p01.x, -p01.y};
+        out[0][0] = {__dmul_rn(g[1][1].x, s01), __dmul_rn(g[1][1].y, s01)};
+        out[1][1] = {__dmul_rn(g[0][0].x, s10), __dmul_rn(g[0][0].y, s10)};
+        out[0][1] = lrx_mulf(p01, g[1][0]);
+        out[1][0] = lrx_mulf(p10, g[0][1]);
+        return;
+    }
+    lrx_c2 uu[2][2];
+    uu[0][0] = lrx_ldg_c2(uk + 0); uu[0][1] = lrx_ldg_c2(uk + 1);
+    uu[1][0] = lrx_ldg_c2(uk + 2); uu[1][1] = lrx_ldg_c2(uk + 3);
+    lrx_spin_row(uu, uu, g, 0, out[0]);
+    lrx_spin_row(uu, uu, g, 1, out[1]);
+#endif
 #else
     lrx_c2 uu[NS][NS];
 #pragma unroll
@@ -1660,47 +1660,47 @@ __device__ __forceinline__ void gather(lrx_c2* __restrict__ bank, const lrx_c2* 
                 for (int d = 0; d < NS; ++d)
                     if (ls[c] >= 0 && rs[d] >= 0) vm |= 1u << (c * NS + d);
         }
-        if constexpr (NS == 2) {
-            // Warp-cooperative lane-per-cell A1: 4 lanes per item (8 items/round x 4 rounds = 32),
-            // coalescing adjacent d = 0, 1 spin columns into 32-byte sectors.
-            const int lane = threadIdx.x & 31;
-            const int e = lane & 3, c = e >> 1, d = e & 1;
-            const int wbase = i0 + (threadIdx.x & ~31);
+#if LRX_NS == 2
+        // Warp-cooperative lane-per-cell A1: 4 lanes per item (8 items/round x 4 rounds = 32),
+        // coalescing adjacent d = 0, 1 spin columns into 32-byte sectors.
+        const int lane = threadIdx.x & 31;
+        const int e = lane & 3, c = e >> 1, d = e & 1;
+        const int wbase = i0 + (threadIdx.x & ~31);
 #pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                const int sl = 8 * r + (lane >> 2);
-                const int ii = wbase + sl;
-                const long long ro = __shfl_sync(0xffffffffu, roff, sl);
-                const int ql0 = __shfl_sync(0xffffffffu, ls[0], sl);
-                const int ql1 = __shfl_sync(0xffffffffu, ls[1], sl);
-                const int qr0 = __shfl_sync(0xffffffffu, rs[0], sl);
-                const int qr1 = __shfl_sync(0xffffffffu, rs[1], sl);
-                if (ii < GITEMS) {
-                    const int kk = ii / TPP, jj = ii - kk * TPP;
-                    const int l = c ? ql1 : ql0;
-                    const int r_idx = d ? qr1 : qr0;
-                    const bool ok = l >= 0 && r_idx >= 0;
-                    const bool part = ro < 0;
-                    const lrx_c2* src = (part ? gt : gp) + (part ? -1 - ro : ro) + (long long)l * t.nl + r_idx;
-                    lrx_async::cell16(bank + (jj * SSO + e) * KG::RS + KG::at(kk), ok ? src : gp, ok);
-                }
+        for (int r = 0; r < 4; ++r) {
+            const int sl = 8 * r + (lane >> 2);
+            const int ii = wbase + sl;
+            const long long ro = __shfl_sync(0xffffffffu, roff, sl);
+            const int ql0 = __shfl_sync(0xffffffffu, ls[0], sl);
+            const int ql1 = __shfl_sync(0xffffffffu, ls[1], sl);
+            const int qr0 = __shfl_sync(0xffffffffu, rs[0], sl);
+            const int qr1 = __shfl_sync(0xffffffffu, rs[1], sl);
+            if (ii < GITEMS) {
+                const int kk = ii / TPP, jj = ii - kk * TPP;
+                const int l = c ? ql1 : ql0;
+                const int r_idx = d ? qr1 : qr0;
+                const bool ok = l >= 0 && r_idx >= 0;
+                const bool part = ro < 0;
+                const lrx_c2* src = (part ? gt : gp) + (part ? -1 - ro : ro) + (long long)l * t.nl + r_idx;
+                lrx_async::cell16(bank + (jj * SSO + e) * KG::RS + KG::at(kk), ok ? src : gp, ok);
             }
-        } else {
-            if (inb) {
-                const bool part = roff < 0;
-                const lrx_c2* src = (part ? gt : gp) + (part ? -1 - roff : roff);
-                lrx_c2* cell = bank + (jp * SSO) * KG::RS + KG::at(k);
+        }
+#else
+        if (inb) {
+            const bool part = roff < 0;
+            const lrx_c2* src = (part ? gt : gp) + (part ? -1 - roff : roff);
+            lrx_c2* cell = bank + (jp * SSO) * KG::RS + KG::at(k);
 #pragma unroll
-                for (int c = 0; c < NS; ++c) {
+            for (int c = 0; c < NS; ++c) {
 #pragma unroll
-                    for (int d = 0; d < NS; ++d) {
-                        const bool ok = ls[c] >= 0 && rs[d] >= 0;
-                        lrx_async::cell16(cell + (c * NS + d) * KG::RS,
-                                          ok ? src + (long long)ls[c] * t.nl + rs[d] : gp, ok);
-                    }
+                for (int d = 0; d < NS; ++d) {
+                    const bool ok = ls[c] >= 0 && rs[d] >= 0;
+                    lrx_async::cell16(cell + (c * NS + d) * KG::RS,
+                                      ok ? src + (long long)ls[c] * t.nl + rs[d] : gp, ok);
                 }
             }
         }
+#endif
         lrx_async::commit();
         return ChunkMeta{k, jp, vm};
     };
