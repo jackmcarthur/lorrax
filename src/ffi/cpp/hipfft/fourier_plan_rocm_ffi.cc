@@ -197,29 +197,108 @@ struct RemapShape {
     int64_t out_ext[3];
     int64_t in_ext[3];
     const int32_t* map[3];
+    uint32_t fd_d[3];      // Granlund-Montgomery 32-bit fast-divmod (fd_d[0] == 0: 64-bit fallback)
+    uint32_t fd_mul[3];
+    uint32_t fd_sh1[3];
+    uint32_t fd_sh2[3];
 };
+
+static inline void fill_fast_div32(RemapShape& s, int64_t total) {
+    bool u32 = (total <= 0xffffffffLL);
+    for (int a = 0; a < 3; ++a) {
+        if (a < s.d) {
+            if (s.out_ext[a] < 1 || s.out_ext[a] > 0x7fffffffLL) {
+                u32 = false;
+                s.fd_d[a] = 1u; s.fd_mul[a] = 0u; s.fd_sh1[a] = 0u; s.fd_sh2[a] = 0u;
+            } else {
+                const uint32_t d = static_cast<uint32_t>(s.out_ext[a]);
+                if (d <= 1u) {
+                    s.fd_d[a] = 1u; s.fd_mul[a] = 0u; s.fd_sh1[a] = 0u; s.fd_sh2[a] = 0u;
+                } else {
+                    uint32_t l = 0u, p = 1u;
+                    while (p < d) { p <<= 1; ++l; }
+                    const uint64_t diff = static_cast<uint64_t>(p) - static_cast<uint64_t>(d);
+                    s.fd_d[a] = d;
+                    s.fd_mul[a] = (diff == 0u)
+                        ? 0u
+                        : static_cast<uint32_t>(((diff << 32) / static_cast<uint64_t>(d)) + 1ULL);
+                    s.fd_sh1[a] = 1u;
+                    s.fd_sh2[a] = l - 1u;
+                }
+            }
+        } else {
+            s.fd_d[a] = 1u; s.fd_mul[a] = 0u; s.fd_sh1[a] = 0u; s.fd_sh2[a] = 0u;
+        }
+    }
+    if (!u32) s.fd_d[0] = 0u;
+}
 
 static const char* kRemapSrc = R"__lrx__(
 struct Z { double x, y; };
-struct RemapShape { int d; long long batch; long long out_ext[3]; long long in_ext[3]; const int* map[3]; };
+struct RemapShape {
+    int d;
+    long long batch;
+    long long out_ext[3];
+    long long in_ext[3];
+    const int* map[3];
+    unsigned int fd_d[3];
+    unsigned int fd_mul[3];
+    unsigned int fd_sh1[3];
+    unsigned int fd_sh2[3];
+};
+__device__ __forceinline__ unsigned int lrx_fast_divmod32(
+    unsigned int x, unsigned int d, unsigned int mul, unsigned int sh1, unsigned int sh2,
+    unsigned int& rem_out) {
+    const unsigned int t = __umulhi(mul, x);
+    const unsigned int q = (t + ((x - t) >> sh1)) >> sh2;
+    rem_out = x - q * d;
+    return q;
+}
 extern "C" __global__ void __launch_bounds__(256)
 lrx_plan_remap(const Z* __restrict__ in, Z* __restrict__ out, RemapShape sh, long long total,
                double sr, double si) {
-    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < total;
-         i += (long long)gridDim.x * blockDim.x) {
-        long long rem = i, src = 0, stride = 1;
+    const bool use_u32 = (sh.fd_d[0] != 0u);
+    const bool unit = (sr == 1.0 && si == 0.0);
+    const bool real_scale = (si == 0.0);
+    const long long step = (long long)gridDim.x * blockDim.x;
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += step) {
+        long long src = 0, stride = 1;
         bool zero = false;
-        for (int a = sh.d - 1; a >= 0; --a) {
-            const long long o = rem % sh.out_ext[a];
-            rem /= sh.out_ext[a];
-            const long long j = sh.map[a] ? (long long)sh.map[a][o] : o;
-            zero |= (j < 0);
-            src += j * stride;
-            stride *= sh.in_ext[a];
+        if (use_u32) {
+            unsigned int rem = (unsigned int)i;
+#pragma unroll
+            for (int a = 2; a >= 0; --a) {
+                if (a < sh.d) {
+                    unsigned int o = 0u;
+                    rem = lrx_fast_divmod32(rem, sh.fd_d[a], sh.fd_mul[a], sh.fd_sh1[a],
+                                            sh.fd_sh2[a], o);
+                    const long long j = sh.map[a] ? (long long)sh.map[a][o] : (long long)o;
+                    zero |= (j < 0);
+                    src += j * stride;
+                    stride *= sh.in_ext[a];
+                }
+            }
+            src += (long long)rem * stride;    // rem is the batch index
+        } else {
+            long long rem = i;
+            for (int a = sh.d - 1; a >= 0; --a) {
+                const long long o = rem % sh.out_ext[a];
+                rem /= sh.out_ext[a];
+                const long long j = sh.map[a] ? (long long)sh.map[a][o] : o;
+                zero |= (j < 0);
+                src += j * stride;
+                stride *= sh.in_ext[a];
+            }
+            src += rem * stride;               // rem is the batch index
         }
-        src += rem * stride;           // rem is the batch index
-        Z v = zero ? Z{0.0, 0.0} : in[src];
-        out[i] = Z{sr * v.x - si * v.y, sr * v.y + si * v.x};
+        const Z v = zero ? Z{0.0, 0.0} : in[src];
+        if (unit) {
+            out[i] = v;
+        } else if (real_scale) {
+            out[i] = Z{sr * v.x, sr * v.y};
+        } else {
+            out[i] = Z{sr * v.x - si * v.y, sr * v.y + si * v.x};
+        }
     }
 }
 )__lrx__";
@@ -264,6 +343,7 @@ static ffi::Error launch_remap(rtc::Function fn, const void* in, void* out, cons
     long long blocks = (total + threads - 1) / threads;
     if (blocks > 65535LL * 64) blocks = 65535LL * 64;
     RemapShape s = sh;
+    fill_fast_div32(s, total);
     const void* X = in;
     void* Y = out;
     void* args[] = {&X, &Y, &s, &total, &sr, &si};

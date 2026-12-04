@@ -198,9 +198,11 @@ lrx_plan_pair(const T* __restrict__ X, T* __restrict__ Y, const T* __restrict__ 
     extern __shared__ __align__(16) unsigned char smem[];
     T* s1 = reinterpret_cast<T*>(smem);
     T* s2 = s1 + N1 * K1;
-    T* sP = s2 + N2 * K2;
-    T* sT = sP + K1 * K2;
-    T* sQ = sT + N1 * K2;
+    T* sT = s2 + N2 * K2;
+    // sP is dead after G1().execute + __syncthreads() and sQ is dead before the next plane's
+    // __syncthreads() + sP load, so sP and sQ alias safely onto the trailing max(K1*K2, N1*N2) bank.
+    T* sP = sT + N1 * K2;
+    T* sQ = sP;
     for (int i = threadIdx.x; i < N1 * K1; i += LRX_THREADS) s1[i] = A1[i];
     for (int i = threadIdx.x; i < N2 * K2; i += LRX_THREADS) s2[i] = A2[i];
     const T alpha{ar, ai}, one{1.0, 0.0}, zero{0.0, 0.0};
@@ -230,9 +232,9 @@ struct PairKernel {
     int threads = 0, smem = 0, grid = 0;
 };
 
-// Shared memory of one pair block: A1, A2, P, T, Q (complex128).
+// Shared memory of one pair block: A1, A2, T, and aliased P/Q (complex128).
 static int64_t pair_smem(int64_t n1, int64_t k1, int64_t n2, int64_t k2) {
-    return 16 * (n1 * k1 + n2 * k2 + k1 * k2 + n1 * k2 + n1 * n2);
+    return 16 * (n1 * k1 + n2 * k2 + n1 * k2 + std::max(k1 * k2, n1 * n2));
 }
 
 // Build (or reuse) the pair kernel for (N1', K1, N2', K2) on the current device.
