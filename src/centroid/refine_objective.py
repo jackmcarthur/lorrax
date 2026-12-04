@@ -332,7 +332,8 @@ def k_minus_q(kq) -> np.ndarray:
 
 
 # ── the cached programs and device-resident inputs ───────────────────────────────────────────────────────────────────
-_PROGRAMS: dict = {}     # (mesh, left, right, n_occ, ridge_rel) -> jitted program; jax caches per (N, shapes)
+_PROGRAMS: dict = {}     # (mesh, left, right, n_occ, ridge_rel) -> program; ('pad_q', mesh) -> q padding;
+                         # jax caches each per (N, shapes)
 _RESIDENT: dict = {}     # one entry: (id(read_psi_G), mesh) -> (read_psi_G, device-resident psi tuple)
 _Q_SIDE: dict = {}       # one entry: (ids of couplings, kq, q_weight; mesh) -> (refs, q-sharded arrays)
 
@@ -401,8 +402,11 @@ def _q_side(problem, mesh):
     by_q = NamedSharding(mesh, PartitionSpec(tuple(mesh.axis_names)))
     put = lambda a: device_put_process_local(np.ascontiguousarray(a), by_q)
     c = problem.couplings
-    if isinstance(c, jax.Array):
-        c = jax.jit(lambda a: a[jnp.asarray(sel)], out_shardings=by_q)(c)            # re-shard on the mesh, no gather
+    if isinstance(c, jax.Array):                                                     # re-shard on the mesh, no gather
+        if ("pad_q", mesh) not in _PROGRAMS:
+            _PROGRAMS["pad_q", mesh] = jax.jit(lambda a, i: a[i], out_shardings=by_q)
+        rep = NamedSharding(mesh, PartitionSpec())
+        c = _PROGRAMS["pad_q", mesh](c, device_put_process_local(sel.astype(np.int32), rep))
     else:
         c = put(np.asarray(c, np.complex128)[sel])
     hit = _Q_SIDE[key] = (refs, (put(kq[sel]), put(kinv[sel]), c, put(w)))
