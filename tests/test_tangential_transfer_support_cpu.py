@@ -12,7 +12,7 @@ from gw.tangential_recipe import bind_tangential_census, resolve_tangential_reci
 
 def resolve(monkeypatch, levels, occupations, *, reads=(-100., 50.), sigma_bands=4,
             override="", tier="compact", state=True, eta=.25, session=None,
-            required_reads=None):
+            required_reads=None, trs_allowed=True, window=(-2.5, 2.5)):
     from common import gpu_utils
     from lxkit import memory
 
@@ -23,15 +23,15 @@ def resolve(monkeypatch, levels, occupations, *, reads=(-100., 50.), sigma_bands
     f = np.atleast_2d(np.asarray(occupations, dtype=float))
     slices = SimpleNamespace(b4_logical=levels.shape[1], b0=0, val=slice(0, 2),
                              cond_all_logical=slice(2, None), cond=slice(2, None),
-                             sigma_sum=slice(0, sigma_bands))
+                             sigma_sum=slice(0, sigma_bands), sigma=slice(0, levels.shape[1]))
     occ = SimpleNamespace(f_kn=f, mu_ry=0.0, smearing_family="fixed") if state else None
     # A stale WFN occupation tests the metallic state's precedence.
     wfns = SimpleNamespace(slices=slices, enk=levels, occ=np.ones_like(f) if state else f)
     meta = SimpleNamespace(nk_tot=1, nspinor=1, nspin=1, n_rmu=8, cell_volume=100.)
-    bind_tangential_census(wfns, meta, occupation_state=occ, trs_allowed=True,
+    bind_tangential_census(wfns, meta, occupation_state=occ, trs_allowed=trs_allowed,
                            state_capacity=2., kweights=[1.])
     config = SimpleNamespace(bispinor=False, sigma=SimpleNamespace(
-        w_model="tangential", w_accuracy=tier, regularization_ev=eta, w_support_sites_ev=override))
+        w_model="tangential", w_accuracy=tier, regularization_ev=eta, w_support_sites_ev=override, w_qp_window_ev=window))
     recipe = resolve_tangential_recipe(config, wfns, meta, mesh_xy=SimpleNamespace(shape={"x":1,"y":1}),
         print_fn=lambda *a: None, support_reads_ev=reads, occupation_state=occ,
         support_session=session, required_reads_ev=required_reads)
@@ -244,3 +244,22 @@ def test_large_explicit_window_keeps_the_core_count_budget_and_the_outer_endpoin
     previous = resolve(monkeypatch, [-78., -1., 1., 76.], [1., 1., 0., 0.], tier='compact', **options)
     np.testing.assert_array_equal(fitted['z_ry'], previous['z_ry'])
     assert fitted['recipe_hash'] != previous['recipe_hash']
+
+
+def test_ordered_optical_preserves_compact_acquisition_and_binds_two_transfer_windows(monkeypatch):
+    from gw.tangential_ordered_delivery import ordered_partners
+    levels = [-12., -2., 1., 9.]
+    occ = [1., .99, .01, 0.]
+    kw = dict(required_reads=(-12., 9.), reads=(-15., 12.), sigma_bands=3, trs_allowed=False)
+    original = resolve(monkeypatch, levels, occ, **kw)
+    fitted = resolve(monkeypatch, levels, occ, tier='ordered_optical', **kw)
+    np.testing.assert_array_equal(original['z_ry'], fitted['z_ry'])
+    assert fitted['recipe_hash'] != original['recipe_hash']
+    assert fitted['pole_budget'] == 2*fitted['n']
+    assert fitted['tail_compression']['window'] == pytest.approx(dict(
+        transfer_ev=4.5, particle_end_ev=11., hole_end_ev=13., eta_ev=.25, n_centroids=8))
+    with pytest.raises(ValueError, match='ordered scalar charge'):
+        resolve(monkeypatch, levels, occ, tier='ordered_optical')
+    np.testing.assert_array_equal(ordered_partners([3, 1, 0, 2], (1, 1, 4)), [1, 0, 2, 3])
+    with pytest.raises(ValueError, match='every full-grid q'):
+        ordered_partners([0, 1, 2], (1, 1, 4))

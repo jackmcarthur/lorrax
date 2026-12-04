@@ -197,6 +197,19 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
         # A face plan waits for its room (face_eigh_room, below).
         eig = budget.eigenplan(n) if execution != 'face' else None
         receipts, factors, store_poles, store_counts, placed = {}, [], [], [], []
+        ordered_spec = recipe.get('tail_compression', {}) if ordered else {}
+        ordered_tail = ordered_spec.get('policy') == 'ordered_nested'
+        if ordered_tail:
+            if not odd_moments:
+                raise ValueError('ordered_optical requires all four signed reference moments M0 through M3')
+            from gw.tangential_ordered_delivery import ordered_partners, project_ordered_round, check_ordered_delivery
+            partners = ordered_partners(header['q_irr_full_idx'], (meta.nkx, meta.nky, meta.nkz))
+            delivered = {}
+
+        def retained_models():
+            if ordered_tail:
+                return tuple(a for model in delivered.values() for a in model)
+            return tuple(factors)
         receipt_entry_start = 0
         held_ids = [int(i) for i in recipe["held_ids"]]
         if not held_ids:
@@ -221,7 +234,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                           carrier=face_ritz_carrier(mesh_xy, keep_budget))
             face_batch, execution_receipt['face_batch'] = face_batch_width(
                 meta, resolution, mesh=mesh_xy, ledger=ledger, upstream=upstream,
-                side=conservative_side, nq=nq,
+                side=conservative_side, nq=1 if ordered_tail else nq,
                 held=execution_receipt['retained_output_upper_bound_bytes_per_rank'],
                 selection=dict(sample_batch=len(dense_fit), selection_faces=selection_faces),
                 compiled=lambda width, room: face_round_compiled_price(
@@ -257,7 +270,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
         for ids, real, slots in rounds:
             with phase("batch_admission"):
                 budget.batch_width = len(ids)
-                budget.retained_panels = tuple(factors)
+                budget.retained_panels = retained_models()
                 budget.plan(
                     conservative_side, phase="selection",
                     sample_batch=len(dense_fit), selection_faces=selection_faces,
@@ -301,7 +314,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 del samples, line, line_states, qi
             with phase("reduction_admission"):
                 infinity_counts = [int(v.shape[-1]) for v in round_infinity_values]
-                budget.retained_panels = tuple(factors)
+                budget.retained_panels = retained_models()
                 budget.batch_width = len(ids)
                 # Every state panel is padded to its recipe carrier, so the round
                 # program's inputs have one shape; the pencil extent is grow-only
@@ -373,7 +386,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                     (round_reduction, round_zero, round_retained, round_permutation), (poles, active) = host_tree(
                         (tuple(round_diagnostics), tuple(vectors)))
                 del round_states, infinity
-                budget.retained_panels = tuple(factors)
+                budget.retained_panels = retained_models()
             with phase("gates"):
                 import numpy as np
                 # Host-side context for the zero-Ritz refusal: the round's own diagnostics.
@@ -503,6 +516,32 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                                    recipe_version=recipe['recipe_version'], recipe_hash=recipe['recipe_hash'])
                     receipts[q] = receipt
                 receipt_entry_start = len(ledger.entries)
+            if ordered_tail:
+                with phase('ordered_optical_projection'):
+                    del round_signed, qi, vectors
+                    children = project_ordered_round(round_model, counts[:real], ids=ids[:real],
+                        spec=ordered_spec, mesh=mesh_xy, budget=budget, ledger=ledger,
+                        column_extent=column_extent, tolerance=recipe['multiplet_relative_tolerance'],
+                        backend=resolution.eigh_backend)
+                    for q, (child, info) in zip(ids[:real], children, strict=True):
+                        count = info['delivered_count']
+                        width = int(child[0].shape[-1])
+                        delivered[q] = child
+                        factors.append(child[0])
+                        store_poles.append((child[1:], (1, width)))
+                        store_counts.append(np.array([count], dtype=np.int64))
+                        placed.append(q)
+                        receipt = receipts[q]
+                        row = receipt['constructor']
+                        receipt['gate_operator'] = 'unreduced parent; delivered signed checks in delivered_ordered_pair'
+                        row['ordered_optical'] = info
+                        row['diagnostic_operator'] = 'unreduced parent except delivered K, J and storage'
+                        row.update(K=[count], J=int(np.unique(np.asarray(child[1])[0,:count]).size),
+                                   storage_bytes=count*(16*logical_n+8))
+                    del children, round_model, reductions
+                    ledger.live_stages = upstream
+                    budget.retained_panels = retained_models()
+                continue
             with phase("export_prepare"):
                 # The sorted model is an active prefix: keep the round's widest K, then restore to the face.
                 width = column_extent(int(counts[:real].max()))
@@ -514,7 +553,15 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 placed += list(ids[:real])
                 del round_model, round_signed, qi, reductions, vectors
                 ledger.live_stages = upstream
-                budget.retained_panels = tuple(factors)
+                budget.retained_panels = retained_models()
+    if ordered_tail:
+        with phase('delivered_ordered_checks'):
+            check_ordered_delivery(delivered, partners, receipts, bank=bank, moments=moments,
+                header=header, moment_header=moment_header, meta=meta, config=coulomb_config,
+                mesh=mesh_xy, budget=budget, ledger=ledger, recipe=recipe, gates=gates,
+                column_extent=column_extent, backend=resolution.eigh_backend)
+            ledger.live_stages = upstream
+            del delivered
     with phase("writer_stack"):
         if sorted(placed) != list(range(nq)):
             raise ValueError(f"GATE tangential_rounds: got: parents {sorted(placed)}; want: each of {nq} parents once; why: one canonical store")

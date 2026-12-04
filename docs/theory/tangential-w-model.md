@@ -813,3 +813,44 @@ The positive line uses unit right singular vectors. The reflected line uses \(WQ
 Both traces are invariant under rotations within exactly degenerate measured subspaces. Independent identical copies repeat the covariance in direct sum. Repeating the sample and pole budgets therefore preserves each copy's fitted response when the cut retains complete multiplets. This objective measures a projection error on the sampled states. Quasiparticle errors depend additionally on the transfer energies and broadening.
 
 For an ordered charge response the sampled state has two components, $v$ and $w=Tv$, where $T$ is the signed excitation operator. Let $g_v=\sum_I\|v\|^2$, $g_w=\sum_I\|w\|^2$, and $\nu_I^2=g_w/g_v$. The common output strength is $p_I=(\|B^\dagger w_I\|_F^2+\nu_I^2\|B^\dagger v_I\|_F^2)/g_v$. The factor $\nu_I^2$ gives both terms the same dimensions. The ordered Ritz pencil then uses its native paired positive- and negative-frequency construction.
+
+### Ordered optical screening on an explicit physical q grid
+
+The research deck setting `sigma_w_accuracy = ordered_optical` retains the compact
+acquisition over all electronic states that read Σ. The optional
+`sigma_w_qp_window_ev = -2.5:2.5` gives the desired optical interval relative
+to the Fermi reference. A two-eV incidence weight on the measured positive
+imaginary support conditions the ordered Hermitian Gram before its capped
+$2N_\mu$ parent solve. Each parent is then projected as it leaves the Ritz
+stage. The optical space retains up to $N_\mu$ columns including unmodified
+near poles. The projected equal retarded/advanced exterior Gram supplies the
+orthogonal complement up to $\lfloor 3N_\mu/2\rfloor$ positive poles.
+Whole-multiplet cuts must deliver the common width on every physical q.
+
+Before the normal writer and restart registration, the constructor combines
+each positive q branch with the conjugated positive branch at its physical
+−q. It evaluates passivity and held W and its derivative. The delivered signed moments M0 through M3 are compared with the original bank both in the complete charge basis and on the original infinity directions. A zero reference norm has an absolute defect and an undefined relative error. The signed moment comparison after compression is diagnostic. Each receipt preserves the original parent
+measurements. The ordinary RPA driver computes every physical q in the
+centroid gauge. For a reduced magnetic input it unfolds the source wavefunctions
+with their measured symmetry and selects the identity computational group
+for screening and the self-energy. Wavefunction-indexed output files retain
+the original input coordinates. Each physical q incurs a response solve.
+
+This tier was tested with `qp_solver = one_shot_dft`, RPA charge screening,
+`head_correction = off`, a complete physical q grid, and a self-energy
+broadening of 0.25 eV. Fe with 839 centroids and 35 external bands gave mean
+absolute errors of 4.28 and 4.39 meV on 420 and 484 eigenvalues with input
+DFT energies within 2.0 and 2.5 eV of the Fermi level. The reference uses
+the same spatial inputs and an independent all-q orbital contour integral.
+The 5 eV total window has a 95th percentile of 8.31 meV and a maximum of
+34.54 meV. All 2,240 external eigenvalues together give 106.71 meV mean.
+The ceiling on positive columns controls storage; the delivered diagnostics
+and the optical error measure different quantities.
+
+Nickel with 348 centroids, 40 external bands and the same acquisition and
+projection rule gave 12.94 and 12.45 meV in those two windows. Its 696-pole
+parent already gave 12.71 and 12.19 meV. A second Ni basis with 1,188
+centroids and an independent exchange check gave 3.12 and 3.13 meV at
+the same 1.5-times-centroid storage ceiling and the same 0.25 eV broadening.
+Both Ni measurements used all 64 physical q. These results qualify individual
+spatial fixtures and broadenings. The input gate requires a one-shot scalar RPA run with the macroscopic head disabled. At 0.05 eV the Fe 2Nμ parent has about 15–16 meV mean error in these optical windows. A denser parent is a research control and the common-width tier refuses a q that cannot meet its specified width with whole multiplets.

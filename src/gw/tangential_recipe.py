@@ -1409,7 +1409,13 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
              f"live outside the ledger at bind (the driver's arrays); admissions see "
              f"{(budget - baseline) / 1e9:.2f} GB/rank")
     recipe = shared_real_pole_v1_r3b
-    tier = config.sigma.w_accuracy
+    requested_tier = config.sigma.w_accuracy
+    tier = requested_tier
+    ordered_optical = requested_tier == 'ordered_optical'
+    if ordered_optical:
+        if census['trs_allowed'] or photon or charge4:
+            raise ValueError("ordered_optical requires ordered scalar charge screening")
+        tier = 'compact'
     policy = recipe[tier]
     narrow = tier == 'compact_narrow'
     compact = tier in ('compact', 'compact_narrow')
@@ -1445,7 +1451,7 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
         raise ValueError(f"GATE tangential_interval: got: u_min={umin} >= u_max={umax} eV; want: u_min < u_max; why: imaginary support interval is unresolved")
     support_receipt = None
     if support_session is not None:
-        key = (policy_hash, tier, eta, int(meta.nspinor), int(meta.n_rmu),
+        key = (policy_hash, requested_tier, eta, int(meta.nspinor), int(meta.n_rmu),
                census['logical_band_count'],
                '' if override is None else override['text'])
         support_receipt = _support_envelope(
@@ -1682,6 +1688,20 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
             result['pole_budget'] = min(n, 2 * math.ceil(n * policy['conservative_pole_fraction'] / 2))
         if wide:
             result['line_height_slope'] = slope
+    if ordered_optical:
+        from dataclasses import asdict
+        from .tangential_ordered_tail import OrderedOpticalWindow
+        window = OrderedOpticalWindow.from_bands(
+            config.sigma.w_qp_window_ev, levels[:, wfns.slices.sigma] - mu_ev,
+            levels[:, summed] - mu_ev, f, eta_ev=eta, n_centroids=n)
+        spec = dict(policy='ordered_nested', window=asdict(window),
+                    exterior_metric='retarded_advanced', parent_accuracy=tier,
+                    qp_window_ev=list(config.sigma.w_qp_window_ev),
+                    incident_energy_ev=2., parent_pole_budget=2*n,
+                    parent_recipe_hash=result['recipe_hash'])
+        result.update(accuracy=requested_tier, pole_budget=2*n, tail_compression=spec,
+                      density_gram='incident-2eV', recipe_hash=table_hash(spec),
+                      recipe_version=result['recipe_version'] + '+ordered-optical-v1')
     if charge4:
         result['charge_operator'] = 'four-component-spin-traced-v1'
     if support_receipt is not None:

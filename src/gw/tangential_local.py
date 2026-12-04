@@ -897,7 +897,7 @@ def book_check_eighs(eigh_plan, n, executable=None):
 
 
 def check_round(model, signed, inverse_coulomb_sqrt, held, moments, infinity_directions, *, real, nodes, eta_ry,
-                mesh_xy, eigh_plan, ordered, room=None):
+                mesh_xy, eigh_plan, ordered, room=None, admit_local=None):
     """Run ``round_checks`` through the plan matching the arrays' layout.
 
     A face round given ``room`` decides its eighs against ``room(price)``, the room beside
@@ -944,9 +944,13 @@ def check_round(model, signed, inverse_coulomb_sqrt, held, moments, infinity_dir
     live = _live_mask(mesh_xy, int(model[0].shape[0]), int(real))
     z = device_points(mesh_xy, nodes)
     eta = device_put_process_local_cached(np.float64(eta_ry), replicated)
-    out = program(live, model, signed, inverse_coulomb_sqrt, *held, z, eta,
-                  *moments, infinity_directions)
-    return host_tree(out)
+    args = (live, model, signed, inverse_coulomb_sqrt, *held, z, eta,
+            *moments, infinity_directions)
+    if admit_local is not None:
+        from gw.tangential_execution import compiled_for
+        program = compiled_for(program, args)
+        admit_local(program)
+    return host_tree(program(*args))
 
 
 @lru_cache(maxsize=None)

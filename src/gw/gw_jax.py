@@ -435,6 +435,15 @@ def _load_system_inputs(config, input_dir, mesh_xy, report, print0, _config_prov
                 f"orbit-closed centroid set; fix: regenerate the centroids with "
                 f"kmeans (orbit-closed), or use screening_diagrams = w_rpa; doc: "
                 f"docs/architecture/symmetry_register.md §7.")
+    elif (config.sigma.w_accuracy == "ordered_optical"
+          and not sym.trs_allowed and len(sym.q_irr_full_idx) < sym.nk_tot
+          and coerce_screening_diagrams(config.screening.diagrams) is ScreeningDiagrams.W_RPA):
+        # The signed delivery gate needs measured +q and −q factors in their
+        # physical frames. Unfold the WFN with its original measured group,
+        # then compute every q using the identity computational group.
+        log.info(f"  Ordered optical screening expands {len(sym.q_irr_full_idx)} "
+                 f"irreducible q to {sym.nk_tot} physical q for the signed pole pairs.")
+        sym = sym.trivial_view()
     # Before any basis, bank or constructor: the w_bse ladder and HL-PPM
     # refuse an ordered store, and full_tangential a store with time
     # reversal, here, on the final symmetry verdict.
@@ -567,13 +576,12 @@ def _prepare_isdf_carriers(
                              kweights=full_k_quadrature_weights(wfn, wfn.symmetry()))
         bind_tangential_census(
             wfns, meta, occupation_state=oneshot_occupation_state, **census_inputs)
-        from .qp_support import requested_reads_ev, required_transfer_reads_ev
+        from .qp_support import requested_reads_ev, screening_transfer_reads_ev
         energy, states, frame_mu_ev = _oneshot_requested(
             config, enk_dft, wfn, oneshot_occupation_state, material_class)
         support_reads_ev = frame_mu_ev + requested_reads_ev(
             energy, states, config.sigma.omega_step_ev, pad_ev=SUPPORT_READ_PAD_EV)
-        required_reads_ev = (frame_mu_ev + required_transfer_reads_ev(config.sigma, energy, states)
-                             if config.sigma.w_accuracy in ('compact', 'compact_narrow') else None)
+        required_reads_ev = screening_transfer_reads_ev(config.sigma, energy, states, frame_mu_ev)
         meta.tangential_recipe = resolve_tangential_recipe(
             config, wfns, meta, mesh_xy=mesh_xy, print_fn=print0,
             support_reads_ev=support_reads_ev, required_reads_ev=required_reads_ev,

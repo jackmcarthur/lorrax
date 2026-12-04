@@ -1790,6 +1790,7 @@ _DEFAULTS = {
     # identity), clamp (the nearest grid edge), static (omega = 0).
     "sigma_out_of_grid": "cover",
     "sigma_w_accuracy": "production",
+    "sigma_w_qp_window_ev": "",
     # ``sigma_frequency_integration``: how Sigma_c(omega) integrates over W's
     # frequency.  pole_model = the time-domain/pole executor of
     # sigma_w_model = mpa | tangential (every existing deck, bit-identical);
@@ -2466,7 +2467,7 @@ def _resolve_cd_inputs(params):
             f"with compute_mode={mode!r}; want: compute_mode=mpa; why: CD is a frequency "
             "integration of the dynamic full-frequency Sigma")
     for key in sorted(named):
-        if key in ("sigma_w_accuracy", "sigma_w_support_sites_ev",
+        if key in ("sigma_w_accuracy", "sigma_w_support_sites_ev", "sigma_w_qp_window_ev",
                    "write_w", "write_poles", "mpa_fit_reuse_file") or key.startswith("mpa_"):
             raise ValueError(
                 f"GATE cd_applicability: {key} got: {params[key]!r} with "
@@ -2580,7 +2581,7 @@ def _resolve_tangential_inputs(params):
     from .tangential_recipe import shared_real_pole_v1_r3b as recipe
 
     named = params[_DECK_NAMED_KEYS]
-    for key, choices in (("sigma_w_accuracy", ("production", "compact", "compact_narrow", "relaxed")),):
+    for key, choices in (("sigma_w_accuracy", ("production", "compact", "compact_narrow", "ordered_optical", "relaxed")),):
         value = str(params[key]).strip().lower()
         if value not in choices:
             raise ValueError(
@@ -2621,6 +2622,15 @@ def _resolve_tangential_inputs(params):
             "GATE tangential_applicability: sigma_w_accuracy got: "
             f"{params['sigma_w_accuracy']!r} with compute_mode={mode!r}; "
             "want: compute_mode=tangential; why: tier has no other consumer")
+    if "sigma_w_qp_window_ev" in named and params["sigma_w_accuracy"] != "ordered_optical":
+        raise ValueError("sigma_w_qp_window_ev requires sigma_w_accuracy = ordered_optical")
+    if params["sigma_w_accuracy"] == "ordered_optical":
+        parse_w_qp_window_ev(params["sigma_w_qp_window_ev"])
+        solver = str(params.get("qp_solver") or "auto").strip().lower()
+        if (coerce_head_correction(params["head_correction"]) is not HeadCorrection.OFF
+                or coerce_screening_diagrams(params["screening_diagrams"]) is not ScreeningDiagrams.W_RPA
+                or solver not in ("auto", "one_shot_dft") or bool(params.get("self_consistent", False))):
+            raise ValueError("ordered_optical requires one_shot_dft, w_rpa and head_correction = off")
     if "sigma_w_support_sites_ev" in named and model != "tangential":
         raise ValueError(
             "GATE tangential_applicability: sigma_w_support_sites_ev got: "
@@ -2926,6 +2936,7 @@ def _input_response(
         out_of_grid=str(params["sigma_out_of_grid"]).strip().lower(),
         w_model=sigma_w_model_of(params["compute_mode"]),
         w_accuracy=str(params["sigma_w_accuracy"]),
+        w_qp_window_ev=parse_w_qp_window_ev(params["sigma_w_qp_window_ev"]),
         frequency_integration=str(params["sigma_frequency_integration"]),
         cd_imaginary_nodes=int(params["cd_imaginary_nodes"]),
         cd_knot_step_ev=float(params["cd_knot_step_ev"]),
@@ -4569,6 +4580,20 @@ class ScreeningConfig:
                 f"docs/input_reference.md '## Screening'.")
 
 
+def parse_w_qp_window_ev(value):
+    """Return the on-shell accuracy window in eV relative to the Sigma Fermi energy."""
+    text = str(value).strip()
+    if not text:
+        return (-2.5, 2.5)
+    try:
+        lo, hi = (float(item) for item in text.split(":"))
+    except ValueError:
+        raise ValueError("sigma_w_qp_window_ev expects two eV boundaries, e.g. -2.5:2.5") from None
+    if not (np.isfinite(lo) and np.isfinite(hi) and lo < hi):
+        raise ValueError("sigma_w_qp_window_ev requires finite, increasing energy boundaries")
+    return lo, hi
+
+
 def sigma_requested_edges_ev(sigma):
     """Requested Sigma grid edges (eV); an unset edge is the sample next to E_F."""
     step = float(sigma.omega_step_ev)
@@ -4601,6 +4626,7 @@ class DynamicSigmaConfig:
     out_of_grid: str = "cover"
     w_model: str = "mpa"
     w_accuracy: str = "production"
+    w_qp_window_ev: tuple[float, float] = (-2.5, 2.5)
     #: ``sigma_frequency_integration``: pole_model | contour_deformation
     #: (``gw.cd``; gates in :func:`_resolve_cd_inputs`), and the CD sub-keys.
     frequency_integration: str = "pole_model"
