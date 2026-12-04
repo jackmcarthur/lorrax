@@ -40,59 +40,6 @@ FLAT_K_FFT_VALUE_RTOL = 1.0e-12
 
 
 # ============================================================================
-# Sphere -> lattice points: the phase matrix of the direct transform
-# ============================================================================
-
-def lattice_phase_tile(miller, live, rows, lattice):
-    """``E[g, μ] = exp(2πi G_g · r_μ / M)``, zero on pad slots; exact residues.
-
-    The kernel of ``ψ(u_μ) = Σ_G c(G) e^{2πi G·u_μ}`` at points
-    ``u_μ = r_μ / M`` of a lattice ``M = (M_1, M_2, M_3)``.  The residue
-    ``(G_a r_{μa} mod M_a) / M_a`` is formed in integers, the twiddles an FFT
-    on that lattice uses, so the phase carries no rounding from ``G·u``.
-
-    Parameters
-    ----------
-    miller : (n_g, 3) int32
-        Signed Miller indices (:func:`common.gvec_fft_box.box_cells_to_miller`).
-    live : (n_g,) bool
-        False on pad slots (their row of E is zero).
-    rows : (n_μ, 3) int32
-        Lattice rows in ``[0, M_a)``.
-    lattice : (3,) int32
-        Lattice extents; ``|G_a| r_a`` must stay below 2³¹
-        (:func:`refuse_residue_overflow`).
-
-    Returns
-    -------
-    (n_g, n_μ) complex128, unsharded: call inside a ``shard_map`` on one
-    rank's slots and one centroid tile (``16·n_g·n_μ`` bytes).
-    """
-    frac = jnp.sum(
-        (jnp.mod(miller[:, None, :] * rows[None, :, :], lattice)
-         ).astype(jnp.float64) / lattice.astype(jnp.float64), axis=-1)
-    return jnp.where(live[:, None], jnp.exp(2j * jnp.pi * frac), 0)
-
-
-def refuse_residue_overflow(fft_grid, lattice, who: str) -> None:
-    """Refuse a lattice whose residues ``G_a r_a`` leave int32.
-
-    ``|G_a| <= n_a // 2`` on the FFT box ``n`` and ``r_a < M_a``, so the
-    products of :func:`lattice_phase_tile` are exact when
-    ``(n_a // 2) M_a < 2³¹`` on every axis.
-    """
-    worst = max((int(n) // 2) * int(m) for n, m in zip(fft_grid, lattice))
-    if worst >= 2**31:
-        raise ValueError(
-            f"GATE centroid_lattice_int32: got: {who} with the centroid "
-            f"lattice {tuple(int(m) for m in lattice)} on the FFT box "
-            f"{tuple(int(n) for n in fft_grid)} (largest residue product "
-            f"{worst}); want: (n_a // 2) * M_a < 2**31 on every axis; why: "
-            "the phase residues G_a r_a are formed in int32 and would wrap; "
-            "fix: place the centroids on a coarser invariant lattice.")
-
-
-# ============================================================================
 # shard_map based FFT - runs FFT independently on each device's local data
 # See: https://docs.jax.dev/en/latest/notebooks/shard_map.html
 #

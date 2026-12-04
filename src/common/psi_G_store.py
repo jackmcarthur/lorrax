@@ -43,7 +43,7 @@ from jax import shard_map
 from common.wfn_layout import (band_sphere_spec, PSI_NMU_SPEC, PSI_MUNT_SPEC,
                                PSI_NMU_ACC_SPEC, PSI_MUNT_ACC_SPEC)
 from common.wfn_transforms import _priced_executable
-from common.fft_helpers import lattice_phase_tile, refuse_residue_overflow
+from common.gvec_fft_box import lattice_phase_tile, refuse_residue_overflow
 from common.gvec_fft_box import box_cells_to_miller
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 from runtime.padding import spec_divisor
@@ -979,7 +979,7 @@ def _gslot_face_kernel(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
     collective permute of 1/P (:func:`_gslot_faces_kernel` lands both on
     the faces).  ``r_μ = rows / lattice``: the rows of ``r_mu`` index
     ``lattice`` ``(M1, M2, M3)``, the FFT box for box cells.  The phase tile
-    is :func:`common.fft_helpers.lattice_phase_tile` on the signed Miller
+    is :func:`common.gvec_fft_box.lattice_phase_tile` on the signed Miller
     indices, integer residues ``(G_a r_a mod M_a)/M_a``: the twiddles an FFT
     on the lattice uses, and on the FFT box the same integers as the box
     residue of ``G``.

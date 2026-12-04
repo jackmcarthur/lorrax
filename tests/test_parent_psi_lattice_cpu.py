@@ -16,7 +16,7 @@ def test_faces_at_lattice_rows_match_the_explicit_sum(monkeypatch):
     import jax.numpy as jnp
     from jax.sharding import Mesh, NamedSharding
     from common import psi_G_store as G
-    from common.fft_helpers import lattice_phase_tile
+    from common.gvec_fft_box import lattice_phase_tile
     from common.gvec_fft_box import box_cells_to_miller
     from lxkit import memory
 
