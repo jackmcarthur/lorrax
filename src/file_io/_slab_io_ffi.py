@@ -649,14 +649,65 @@ _SLAB_IO_FIX = {
         "PMI server, and is not a supported multi-rank launch."),
 }
 
-#: PMI/PMIx variable spellings a launcher (srun --mpi=pmi2/pmix,
+#: PMI/PMIx/PALS variable spellings a launcher (srun --mpi=cray_shasta/pmi2/pmix,
 #: mpiexec.hydra, mpirun) leaves in the environment.  Prefix-matched so the
-#: versioned PMIx names (PMIX_SERVER_URI21, ...) are covered.  Plain SLURM
-#: batch variables (SLURM_JOB_ID etc.) are deliberately NOT in this list: a
-#: bare ``python`` inside an sbatch allocation has all of those and still no
-#: PMI server to register with — that is exactly the failing launch shape.
-_MPI_LAUNCHER_ENV_PREFIXES = ("PMI_", "PMIX_")
+#: versioned PMIx names (PMIX_SERVER_URI21, ...) and Cray PALS variables
+#: (PALS_APID, PALS_RANKID, ...) are covered.  Plain SLURM batch variables
+#: (SLURM_JOB_ID etc.) are deliberately NOT in this list: a bare ``python``
+#: inside an sbatch allocation has all of those and still no PMI server to
+#: register with — that is exactly the failing launch shape.
+_MPI_LAUNCHER_ENV_PREFIXES = ("PMI_", "PMIX_", "PALS_")
 _MPI_LAUNCHER_ENV_VARS = ("HYDI_CONTROL_FD",)
+
+#: Thread-local set of canonical read-only paths already settled and
+#: commit-checked by the caller (e.g. ``WfnLoader`` on external ``WFN.h5``),
+#: used by :func:`prechecked_ro_open` to avoid a redundant serial ``h5py``
+#: reopen + all-rank barrier immediately before collective ``H5Fopen``.
+_PRECHECKED_RO = threading.local()
+
+
+@contextmanager
+def prechecked_ro_open(path: str):
+    """Mark ``path`` as already settled & commit-checked for a ``mode='r'`` open."""
+    key = os.path.realpath(os.path.abspath(os.fspath(path)))
+    active = getattr(_PRECHECKED_RO, "paths", None)
+    if active is None:
+        active = set()
+        _PRECHECKED_RO.paths = active
+    added = key not in active
+    if added:
+        active.add(key)
+    try:
+        yield
+    finally:
+        if added:
+            active.discard(key)
+
+
+def _is_prechecked_ro(path: str) -> bool:
+    active = getattr(_PRECHECKED_RO, "paths", None)
+    if not active:
+        return False
+    return os.path.realpath(os.path.abspath(os.fspath(path))) in active
+
+
+def _mpi_already_initialized() -> bool:
+    """True when MPI is already initialized in this process (zero subprocess).
+
+    Inspects only the process's already-mapped global symbol table
+    (``ctypes.CDLL(None)``) so it never loads a foreign ``libmpi`` and never
+    calls ``MPI_Init`` (which can ``abort()`` on PMI-less Intel MPI launches).
+    """
+    import ctypes
+    try:
+        lib = ctypes.CDLL(None)
+        fn = getattr(lib, "MPI_Initialized", None)
+        if fn is None:
+            return False
+        flag = ctypes.c_int(0)
+        return fn(ctypes.byref(flag)) == 0 and bool(flag.value)
+    except OSError:
+        return False
 
 #: ``(ok, stage, reason)`` from the first probe in this process.  The answer
 #: cannot change afterwards and the probe can cost a subprocess, so it runs
@@ -716,10 +767,12 @@ def _mpi_singleton_probe(child_code: str, what: str,
 def _probe_mpi_bootstrap(platform: str) -> tuple[bool, str]:
     """``(bootstrappable, how)`` for this tier's own MPI init.
 
-    A launcher PMI environment settles it — that is the environment every
-    green multi-rank run had (CLAIMS rows 3, 17).  Without one, probe the
-    exact call the tier would make (``lrx_phdf5_init_mpi`` in the loaded
-    .so) in a throwaway subprocess; see :func:`_mpi_singleton_probe`.
+    If MPI is already initialized in this process (e.g. eager driver bring-up
+    via ``phdf5_init_mpi()``) or a launcher PMI/PMIx/PALS environment is
+    present, bootstrap is settled immediately with zero subprocess fork.
+    Otherwise probe the exact call the tier would make (``lrx_phdf5_init_mpi``
+    in the loaded .so) in a throwaway subprocess; see
+    :func:`_mpi_singleton_probe`.
 
     NOTE what this does and does not prove.  A PMI environment proves a
     launcher registered this process; it does NOT prove the PMI flavour
@@ -729,6 +782,8 @@ def _probe_mpi_bootstrap(platform: str) -> tuple[bool, str]:
     caught later and unconditionally by :func:`_assert_mpi_world`, at the
     first collective open, against the LIVE communicator.
     """
+    if _mpi_already_initialized():
+        return True, "MPI already initialized in process"
     var = _mpi_launcher_env()
     if var is not None:
         return True, f"launcher PMI environment present ({var})"
@@ -2405,15 +2460,16 @@ class _FfiBackend(_DatasetGeometry):
             from ffi.io import assert_writable_open_available
             assert_writable_open_available(path)
             _assert_shared_directory(path)
-        if mode in ("a", "r"):
+        if mode == "a" or (mode == "r" and not _is_prechecked_ro(path)):
             # Invalidate an append before MPI-IO can mutate old committed data.
-            # A reader checks before opening the collective handle as well.
+            # A reader checks before opening the collective handle as well,
+            # unless the caller (e.g. WfnLoader) already opened and commit-checked
+            # this exact read-only path via open_h5_settled.
             from common.collectives import rank0_transaction
             from .commit_state import assert_committed, set_commit_state
 
             def _preflight_file():
                 if os.path.exists(path):
-                    import h5py
                     from .hdf5_owner import STACK_H5PY, open_scope
                     with open_scope(path, STACK_H5PY, mode,
                                     where="SlabIO commit-state preflight"), \
@@ -2423,7 +2479,7 @@ class _FfiBackend(_DatasetGeometry):
                             set_commit_state(h5, False)
 
             rank0_transaction(path, stage="SlabIO.open", write=_preflight_file)
-        else:
+        elif mode != "r":
             # mode='w' must REPLACE the inode (rank-0 unlink + single barrier):
             # Lustre layout is fixed at inode create, so H5Fcreate(TRUNC)
             # over an old file silently keeps its stripe count and the

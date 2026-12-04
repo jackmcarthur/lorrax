@@ -316,8 +316,10 @@ void retire_read_buf(PhdfCtx* ctx) {
     void* retired = ctx->read_buf;
     if (!retired) return;
     release_read_reservation(ctx);
+#if LRX_LEG_DEVICE
     const size_t capacity =
         ctx->read_capacity.load(std::memory_order_acquire);
+#endif
     ctx->read_buf = nullptr;
     ctx->read_capacity.store(0, std::memory_order_release);
 #if !LRX_LEG_DEVICE
@@ -529,11 +531,15 @@ static PhdfCtx* open_ctx_impl(const std::string& path, int p, int q,
     // Transfer modes (ctx.h): reads collective, writes COLLECTIVE
     // (measured on the production tile geometry: strided 2-D tiles of a
     // contiguous dataset are ~3 orders faster under two-phase collective
-    // aggregation — scorecard AI), metadata collective (avoids Lustre MDS
-    // storms at P=64–256; all metadata ops and H5Dclose order are collective).
+    // aggregation — scorecard AI).  Metadata is collective for writable opens
+    // (w/a) to avoid Lustre MDS storms at P=64–256 (all metadata ops and
+    // H5Dclose order are collective), and independent for read-only opens
+    // (mode_flag == 2, e.g. WFN.h5 where read_kchunk_union uses dxpl_indep)
+    // so Cray MPICH ROMIO does not stall on collective metadata broadcasts
+    // during read-only H5Fopen/H5Dopen.
     ctx->use_collective_read  = true;
     ctx->use_collective_write = true;
-    ctx->coll_metadata        = true;
+    ctx->coll_metadata        = (mode_flag != 2);
     // Alignment is deliberately NOT tied to the striping_unit default.
     // It used to be justified as "matches the striping unit so H5 objects
     // start on stripe boundaries", but it is measured non-load-bearing on
