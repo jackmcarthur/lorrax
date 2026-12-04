@@ -172,6 +172,11 @@ def _checked_eigh(a):
     return jax.lax.cond(valid, solve, refuse, a)
 
 
+def _real_mask(local_nb: int, nbatch: int, py: int):
+    first = (jax.lax.axis_index("x") * py + jax.lax.axis_index("y")) * local_nb
+    return first + jnp.arange(local_nb) < nbatch
+
+
 def _local_stack_eigh(op: str, A, *, nbatch: int, py: int):
     """Eigh of a rank's whole local stack in ONE batched call.
 
@@ -185,9 +190,7 @@ def _local_stack_eigh(op: str, A, *, nbatch: int, py: int):
     costs no wall time, because rank 0 always holds a full stack of real rows.
     """
     from distrib_la.polar import _normal_svd
-    local_nb = int(A.shape[0])
-    first = (jax.lax.axis_index("x") * py + jax.lax.axis_index("y")) * local_nb
-    real = first + jnp.arange(local_nb) < nbatch
+    real = _real_mask(int(A.shape[0]), nbatch, py)
     A = jnp.where(real[:, None, None], A, jnp.zeros((), A.dtype))
     if op == "normal_eigh":
         w, z = _normal_svd(A, native_eigh)
@@ -199,79 +202,42 @@ def _local_stack_eigh(op: str, A, *, nbatch: int, py: int):
             jnp.where(real[:, None, None], z, jnp.zeros((), z.dtype)))
 
 
-def _dense_real_rows(
-    op: str, A, B=None, *, nbatch: int, py: int,
-):
-    """Apply one Cholesky or LU solve only to real local batch rows.
-
-    After face-to-batch movement each device owns ``ceil(Q/P)`` whole
-    matrices.  The last local slots may be synthetic padding.  A vmapped
-    conditional is not sufficient here because a batched predicate may run
-    both branches; the scalar ``fori_loop`` + ``lax.cond`` is the same
-    schedule the q-parallel factors used (``isdf.core``'s transverse LU) and makes
-    the expensive branch unreachable for a synthetic global q index.
-    """
-    local_nb = int(A.shape[0])
-    device = (jax.lax.axis_index("x") * py + jax.lax.axis_index("y"))
-    first_q = device * local_nb
-
-    out0 = (jnp.zeros_like(A) if op == "cholesky"
-            else jnp.zeros_like(B))
-
-    def _one(i, out):
-        A1 = jax.lax.dynamic_slice_in_dim(A, i, 1, axis=0)
-        if op == "cholesky":
-            operand = A1
-
-            def _work(a):
-                return jnp.linalg.cholesky(a)
-
-            def _skip(a):
-                return jnp.zeros_like(a)
-        else:
-            B1 = jax.lax.dynamic_slice_in_dim(B, i, 1, axis=0)
-            operand = (A1, B1)
-
-            def _work(ab):
-                return solve_local(ab[0], ab[1])
-
-            def _skip(ab):
-                return jnp.zeros_like(ab[1])
-
-        out1 = jax.lax.cond(
-            first_q + i < nbatch, _work, _skip, operand)
-        return jax.lax.dynamic_update_slice(out, out1, (i, 0, 0))
-
-    return jax.lax.fori_loop(0, local_nb, _one, out0)
-
-
 def _real_rows(kernel, operands, *, nbatch: int, py: int):
-    """Apply ``kernel`` row by row to the real local batch rows only.
+    """Apply ``kernel`` to real local batch rows in one batched call on every full rank.
 
     ``operands`` are whole local matrices ``(local_nb, ., .)`` (``None``
-    entries pass through); ``kernel`` maps one-row slices to one output row.
-    The output of a synthetic row is exact zeros. This is the schedule of
-    :func:`_dense_real_rows` for an arbitrary local kernel, used where the
-    output shape differs from every operand (GEMM).
+    entries pass through); ``kernel`` maps batched slices ``(k, ...)`` to
+    ``(k, ...)`` outputs.  Full ranks (``first_q + local_nb <= nbatch``,
+    always including rank 0) execute ``kernel(*operands)`` in a single
+    vectorized batched call; empty ranks skip ``kernel`` and emit exact zeros;
+    at most one partial boundary rank (only when ``nbatch`` does not divide
+    ``P`` and ``local_nb > 1``) evaluates only its real prefix so synthetic
+    rows never enter ``kernel``.
     """
     live = [x for x in operands if x is not None]
     local_nb = int(live[0].shape[0])
-    device = (jax.lax.axis_index("x") * py + jax.lax.axis_index("y"))
-    first_q = device * local_nb
-    row = lambda i: tuple(None if x is None else jax.lax.dynamic_slice_in_dim(x, i, 1, axis=0)
-                          for x in operands)
-    template = jax.eval_shape(kernel, *row(0))
-    out0 = jax.tree.map(lambda x: jnp.zeros((local_nb,) + tuple(x.shape[1:]), x.dtype), template)
+    first_q = (jax.lax.axis_index("x") * py + jax.lax.axis_index("y")) * local_nb
+    template = jax.eval_shape(kernel, *operands)
+    zeros_all = lambda _ops: jax.tree.map(lambda x: jnp.zeros(x.shape, x.dtype), template)
+    if local_nb == 1:
+        return jax.lax.cond(first_q < nbatch, lambda ops: kernel(*ops), zeros_all, operands)
 
-    def _one(i, out):
-        value = jax.lax.cond(first_q + i < nbatch,
-                             lambda ops: kernel(*ops),
-                             lambda ops: jax.tree.map(lambda x: jnp.zeros(x.shape, x.dtype), template),
-                             row(i))
-        return jax.tree.map(lambda a, v: jax.lax.dynamic_update_slice(
-            a, v, (i,) + (0,) * (a.ndim - 1)), out, value)
+    def _partial(ops):
+        n_real = jnp.maximum(0, nbatch - first_q)
+        row = lambda i: tuple(None if x is None else jax.lax.dynamic_slice_in_dim(x, i, 1, axis=0)
+                              for x in ops)
+        out0 = zeros_all(ops)
 
-    return jax.lax.fori_loop(0, local_nb, _one, out0)
+        def _one(i, out):
+            value = kernel(*row(i))
+            return jax.tree.map(
+                lambda a, v: jax.lax.dynamic_update_slice_in_dim(a, v, i, axis=0),
+                out, value)
+
+        return jax.lax.fori_loop(0, n_real, _one, out0)
+
+    branch = jnp.where(first_q + local_nb <= nbatch, 0, jnp.where(first_q >= nbatch, 1, 2))
+    return jax.lax.switch(branch, (lambda ops: kernel(*ops), zeros_all, _partial), operands)
 
 
 def _batch_spec(ndim: int):
@@ -397,7 +363,9 @@ def local_batch(kernel, mesh, *, resident=(), out_layout="face", nbatch=None):
         def work(*tiles):
             local = tuple(t if i in resident else _face_to_batch(t, px=px, py=py)
                           for i, t in enumerate(tiles))
-            result = _real_rows(kernel, local, nbatch=nb, py=py)
+            # Exact-divisible batch: every local slot on every rank is real —
+            # call kernel directly in one vectorized batched invocation (no cond/loop).
+            result = kernel(*local) if pad == 0 else _real_rows(kernel, local, nbatch=nb, py=py)
             if not on_face:
                 return result
             return jax.tree.map(lambda a: _batch_to_face(a, px=px, py=py), result)
@@ -523,31 +491,40 @@ def reshard_program(op: str, mesh: Mesh, signature, rcond=None):
 
             if op == "polar":
                 from distrib_la.polar import _polar_from_matrix
-                def kernel(a):
-                    link, s = _polar_from_matrix(a, native_eigh, rcond)
-                    return s, link
-                W, Z = (_real_rows(kernel, (A,), nbatch=nbatch, py=py)
-                        if batch_pad else kernel(A))
+                if batch_pad:
+                    real = _real_mask(int(A.shape[0]), nbatch, py)
+                    A = jnp.where(real[:, None, None], A, jnp.zeros((), A.dtype))
+                    Z, W = _polar_from_matrix(A, native_eigh, rcond)
+                    W = jnp.where(real[:, None], W, jnp.zeros((), W.dtype))
+                    Z = jnp.where(real[:, None, None], Z, jnp.zeros((), Z.dtype))
+                else:
+                    Z, W = _polar_from_matrix(A, native_eigh, rcond)
                 return (_replicate_batch_vector(W, px=px, py=py)[:nbatch],
                         _batch_to_face(Z, px=px, py=py)[:nbatch])
 
-            if op == "normal_eigh":
+            if op in ("eigh", "checked_eigh", "normal_eigh"):
                 W, Z = _local_stack_eigh(op, A, nbatch=nbatch, py=py)
-                W = _replicate_batch_vector(W, px=px, py=py)[:nbatch]
-                return W, _batch_to_face(Z, px=px, py=py)[:nbatch]
-            if op in ("eigh", "checked_eigh"):
-                W, Z = _local_stack_eigh(op, A, nbatch=nbatch, py=py)
-                W = _replicate_batch_vector(W, px=px, py=py)[:nbatch]
-                Z = _batch_to_face(Z, px=px, py=py)[:nbatch]
-                return W, Z
+                return (_replicate_batch_vector(W, px=px, py=py)[:nbatch],
+                        _batch_to_face(Z, px=px, py=py)[:nbatch])
             if op == "cholesky":
-                L = (_dense_real_rows(op, A, nbatch=nbatch, py=py)
-                     if batch_pad else jnp.linalg.cholesky(A))
+                if batch_pad:
+                    real = _real_mask(int(A.shape[0]), nbatch, py)
+                    eye = jnp.eye(A.shape[-1], dtype=A.dtype)
+                    L = jnp.linalg.cholesky(jnp.where(real[:, None, None], A, eye))
+                    L = jnp.where(real[:, None, None], L, jnp.zeros((), L.dtype))
+                else:
+                    L = jnp.linalg.cholesky(A)
                 return _batch_to_face(L, px=px, py=py)[:nbatch]
 
-            X = (_dense_real_rows(
-                    op, A, local[1], nbatch=nbatch, py=py)
-                 if batch_pad else solve_local(A, local[1]))
+            if batch_pad:
+                real = _real_mask(int(A.shape[0]), nbatch, py)
+                eye = jnp.eye(A.shape[-1], dtype=A.dtype)
+                A_safe = jnp.where(real[:, None, None], A, eye)
+                B_safe = jnp.where(real[:, None, None], local[1], jnp.zeros((), local[1].dtype))
+                X = jnp.where(real[:, None, None], solve_local(A_safe, B_safe),
+                              jnp.zeros((), local[1].dtype))
+            else:
+                X = solve_local(A, local[1])
             return _batch_to_face(X, px=px, py=py)[:nbatch]
 
         mapped = shard_map(
