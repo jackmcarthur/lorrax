@@ -282,11 +282,20 @@ def _stamp_header(path, header, stage):
     rank0_transaction(path, stage=stage, write=publish)
 
 
+def _basis_digest(basis, fft_grid):
+    """SHA-256 of the basis's canonical rows (int32 LE); rows off the FFT box
+    append their int64 lattice (the centroid digest rule of
+    ``file_io.wfn_basis.centroid_table_md5``)."""
+    data = np.asarray(basis.canonical_indices, dtype="<i4").tobytes()
+    if tuple(basis.lattice) != tuple(int(v) for v in fft_grid):
+        data += np.asarray(basis.lattice, dtype="<i8").tobytes()
+    return hashlib.sha256(data).hexdigest()
+
+
 def _check_basis(meta, header, basis=None):
     """Authenticate scientific centroid order independently of mesh padding."""
     basis = meta.mu_basis if basis is None else basis
-    digest = hashlib.sha256(np.asarray(
-        basis.canonical_indices, dtype="<i4").tobytes()).hexdigest()
+    digest = _basis_digest(basis, meta.fft_grid)
     logical = (header["photon_layout"]["logical_extents"][0]
                if "photon_layout" in header else header["n_mu_logical"])
     if "photon_layout" in header:
@@ -344,8 +353,7 @@ def _metadata(meta, tables, recipe, identity, ordered=None, *, basis=None, secto
         _refuse("QirrTables uses unauthorized operation rows")
     if not isinstance(recipe, dict) or not recipe:
         _refuse("missing resolved recipe and gate versions")
-    centroid_hash = hashlib.sha256(np.asarray(
-        basis.canonical_indices, dtype="<i4").tobytes()).hexdigest()
+    centroid_hash = _basis_digest(basis, meta.fft_grid)
     if sector is not None:
         recipe = dict(recipe, operator_realization="raw-sector-endpoint-v1")
     header = {
