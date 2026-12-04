@@ -94,6 +94,7 @@ import jax.numpy as jnp
 from jax.sharding import NamedSharding, PartitionSpec as P
 
 from common.collectives import device_put_process_local
+from distrib_la import plan_orthogonalization
 
 jax.config.update("jax_enable_x64", True)
 
@@ -296,6 +297,13 @@ def _get_chain_step(matvec, sh, *, m, p, reorth_passes, x_shape, x_dtype):
     if hit is not None:
         return hit[-2], hit[-1]
 
+    m = int(m)
+    p = int(p)
+    reorth = int(reorth_passes)
+    use_active_ortho = (reorth >= 2 and jnp.dtype(x_dtype) == jnp.complex128)
+    ortho = (plan_orthogonalization(capacity=m * p, max_block_size=p, vector_sharding=sh.X)
+             if use_active_ortho else None)
+
     @jax.jit
     def _init(B0):
         """Initial ``(V, W_prev, Q_prev)`` carry, in the step's own shardings."""
@@ -310,8 +318,8 @@ def _get_chain_step(matvec, sh, *, m, p, reorth_passes, x_shape, x_dtype):
         # (1) finish the previous block-QR on device: Q_j = W_prev Tr_prev.
         Qj = jax.lax.with_sharding_constraint(
             _block_combine(W_prev, Tr_prev), sh.X)
-        # (2) park Q_j in the chain buffer.  DGKS below reads V[0..j], which is
-        #     exactly the stored basis Q_0 .. Q_j the growing Python list held.
+        # (2) park Q_j in the chain buffer.  Active-prefix CGS2 below reads
+        #     only the first (j+1)*p rows Q_0 .. Q_j.
         V = jax.lax.with_sharding_constraint(
             jax.lax.dynamic_update_index_in_dim(V, Qj, j, 0), sh.X_full)
         # (3) Wb = S Q_j, through the production matvec VERBATIM:
@@ -326,18 +334,26 @@ def _get_chain_step(matvec, sh, *, m, p, reorth_passes, x_shape, x_dtype):
         Wb = Wb - _block_combine(Qj, alpha) - _block_combine(
             Q_prev, beta_prev.conj().T)
 
-        # (5) full (DGKS) reorthogonalization against all stored blocks.  The
-        #     unfilled slots of V are exactly zero, so the loop could run to m
-        #     with the same VALUES; it runs to j+1 instead to keep the work
-        #     triangular, which is what the growing Python list did.
-        def _dgks(i, W_cur):
-            Qi = jax.lax.with_sharding_constraint(
-                jax.lax.dynamic_index_in_dim(V, i, axis=0, keepdims=False), sh.X)
-            return W_cur - _block_combine(Qi, _block_gram(Qi, W_cur))
-
-        for _ in range(int(reorth_passes)):
-            Wb = jax.lax.fori_loop(0, j + 1, _dgks, Wb)
-        Wb = jax.lax.with_sharding_constraint(Wb, sh.X)
+        # (5) full active-prefix CGS2 reorthogonalization via distrib_la:
+        #     replaces the O(j) MGS fori_loop (~1,056 collectives for m=32) with
+        #     2 collectives per step (64 total for m=32) and active-prefix reads
+        #     over only the first (j + 1) * p basis vectors.
+        if reorth > 0:
+            V_flat = jax.lax.with_sharding_constraint(
+                V.reshape((m * p,) + Wb.shape[1:]), sh.X)
+            active = (j + jnp.int32(1)) * jnp.int32(p)
+            if ortho is not None:
+                n_pairs, rem = divmod(reorth, 2)
+                for _ in range(n_pairs):
+                    Wb = ortho(V_flat, Wb, active)
+                if rem:
+                    c = jnp.einsum("acvk,bcvk->ab", jnp.conj(V_flat), Wb)
+                    Wb = Wb - jnp.einsum("acvk,ab->bcvk", V_flat, c)
+            else:
+                for _ in range(reorth):
+                    c = jnp.einsum("acvk,bcvk->ab", jnp.conj(V_flat), Wb)
+                    Wb = Wb - jnp.einsum("acvk,ab->bcvk", V_flat, c)
+            Wb = jax.lax.with_sharding_constraint(Wb, sh.X)
         # (6) device half of the NEXT block-QR — returned with alpha so the
         #     caller takes ONE host sync per step instead of two.
         G = _block_gram(Wb, Wb)

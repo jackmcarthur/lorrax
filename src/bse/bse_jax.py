@@ -351,6 +351,7 @@ def _preview_lanczos(
                                                channel=data.get("exchange_channel", "singlet")),
                     wfn_path=_parse_wfn_path(input_file),
                     wfn_grid=not data["densified"],
+                    mesh_xy=mesh_xy,
                 )
             _out.result(f"eigenvectors.h5: {int(n_write)} states"
                         + (" with <0|r|S>" if dipoles is not None else ""))

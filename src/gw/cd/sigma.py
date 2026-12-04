@@ -67,7 +67,8 @@ import jax
 import jax.numpy as jnp
 from jax import shard_map
 from jax.sharding import NamedSharding, PartitionSpec as P
-from lxkit import ordered_psum
+from distrib_la import solve_local
+from lxkit import ordered_psum, ordered_psum_scatter
 
 from common.units import RYD_TO_EV
 from common.log import get_logger, message
@@ -375,6 +376,37 @@ def _fn_diag(c, axis1, axis2): return jnp.diagonal(c, axis1=axis1, axis2=axis2)
 def _fn_take_cert(v, kk, nb_s): return jnp.take(v, kk, axis=1)[:, :, :nb_s, :nb_s]
 def _fn_pad_last2(s, padw): return jnp.pad(s, ((0, 0), (0, 0), (0, padw), (0, padw))) if padw else s
 def _fn_pad_dsig(a, nk_red, padw): return _fn_pad_last2(a[None, :nk_red], padw)
+def _fn_dsig_to_cube(a, nk_red): return a[None, :nk_red]
+def _fn_sum3(a, b, c): return a + b + c
+
+
+@lru_cache(maxsize=None)
+def _cd_sharded_diag_fn(mesh_xy):
+    """Extract band diagonal ``c[..., i, i]`` from ``P(None, None, 'x', 'y')`` without gathering ``c``."""
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+
+    def _local_diag(c_loc):
+        bx, by = c_loc.shape[-2], c_loc.shape[-1]
+        nbc = bx * px
+        rx = jax.lax.axis_index("x")
+        ry = jax.lax.axis_index("y")
+        rows = rx * bx + jnp.arange(bx, dtype=jnp.int32)
+        rel_c = rows - ry * by
+        valid = (rel_c >= 0) & (rel_c < by)
+        safe_c = jnp.where(valid, rel_c, jnp.int32(0))
+        local_vals = jnp.where(
+            valid,
+            jnp.take_along_axis(c_loc, safe_c[None, None, :, None], axis=-1)[..., 0],
+            jnp.zeros((), dtype=c_loc.dtype),
+        )
+        full = jnp.zeros(c_loc.shape[:-2] + (nbc,), dtype=c_loc.dtype)
+        full = jax.lax.dynamic_update_slice_in_dim(full, local_vals, rx * bx, axis=-1)
+        return ordered_psum(full, ("x", "y"))
+
+    return jax.jit(
+        shard_map(_local_diag, mesh=mesh_xy,
+                  in_specs=(P(None, None, "x", "y"),),
+                  out_specs=P(), check_vma=False))
 
 
 def _fn_chi_place(out, carry, src, dst, accumulate):
@@ -523,34 +555,28 @@ def derivative_x(T, x):
     return jnp.take_along_axis(x, jnp.broadcast_to(idx[:, :, None], idx.shape + x.shape[2:]), axis=1)
 
 
-def build_contraction_kernels(mesh_xy, *, nk, nq_loc, eta, h_ry, beta, band_tile=None, own0=0):
-    """The four q-parallel CD kernels (jitted shard_maps; accumulators and tables replicated, pair slabs q-sharded).
+def build_contraction_kernels(mesh_xy, *, nk, nq_loc, eta, h_ry, beta, band_tile=None, own0=0,
+                              shard_acc=False, acc_pad=0):
+    """The four q-parallel CD kernels (jitted shard_maps; pair slabs q-sharded).
 
     sigma_x(V [nq_pad, n, n] q-par, acc [kw, m, m], T)                     -> acc + Sigma_x
     imag(W [nz, nq_pad, n, n] q-par, u [nz], w [nz], acc [E,kw,m,m], own [kw,m], T) -> (acc', own')
     real(W, dW, z [nz], node0, acc, own, T, bands, negative)                -> (acc', own')
     anchor(W0, dW0 [nq_pad, n, n] at z = i eta, acc, own, T)                -> (acc', own')
-    Every kernel returns its input accumulator plus the psum over ranks of its own increment.
-    T["psi_q"] and T["psi_nq"] are the pair slabs of :func:`pair_psi_slabs` (q on ('x', 'y')): pair q's
-    rows over every band of the l sum, and pair -q's rows over the bands the x < 0 tables read.
-    The l sum runs ``band_tile`` bands at a time (:func:`tile_sum`; on the real axis, ``band_tile``
-    columns of each branch's table): pair densities exist one tile at a time.  None, or a tile no
-    narrower than the band count (the widest table), is the untiled program bit for bit.
-    ``real`` contracts only the banded rows of the chunk: ``bands`` are the replicated int32 tables
-    [nq_pad, kw, Lb] of :func:`residue_band_tables` for the branches that read the chunk, ``negative``
-    their branch flags (static).  Full tables (every l, both branches) give the dense contraction.
-    ``own0`` (static, ``cd_own_energy_band_min``): the own-energy diagonal covers window rows m >= own0
-    (``own`` [kw, m - own0]; T["eps_own"] holds those rows only); the omega-grid cube keeps every row.
-    0 is the whole window, the same program as before the key existed.
-    ``dacc`` (imag, real, anchor; optional): the dSigma_c/dE accumulator [kw, m, m] with E bound to the bra
-    row m at the omega-grid entry ``T["d_idx"][k, m]`` (:func:`derivative_x`, ``laws.row_apply``): the same
-    contractions with the ``*_dx`` weights of ``gw.cd.laws``, no further W.  Given, the kernel returns
-    ``(acc', own', dacc')``; absent, the program is the one without it.
+    When ``shard_acc=True``, the 4-D ``acc`` accumulator lives at
+    ``P(None, None, 'x', 'y')`` (padded on the last two band axes by ``acc_pad``
+    so each axis divides ``px``/``py``) and optional 3-D ``dacc`` lives at
+    ``P(None, 'x', 'y')``; each kernel reduces and scatters its increment via
+    :func:`lxkit.ordered_psum_scatter` without replicating the full band square.
+    When ``shard_acc=False`` (default, preserving legacy callers and unit tests),
+    accumulators are replicated ``P()`` and updated with :func:`lxkit.ordered_psum`.
     """
     axes = ("x", "y")
     tile = int(band_tile) if band_tile else None
+    shard_acc = bool(shard_acc)
+    acc_pad = int(acc_pad) if shard_acc else 0
     key = (mesh_xy, int(nk), int(nq_loc), float(eta), float(h_ry),
-           tuple(float(b) for b in beta), tile, int(own0))
+           tuple(float(b) for b in beta), tile, int(own0), shard_acc, acc_pad)
     hit = _CONTRACTION_KERNELS.get(key)
     if hit is not None:
         return hit
@@ -566,8 +592,32 @@ def build_contraction_kernels(mesh_xy, *, nk, nq_loc, eta, h_ry, beta, band_tile
         # independent of the GPU placement
         return acc + ordered_psum(inc, axes)
 
-    def zeros(accs):
-        return tuple(jnp.zeros_like(a) for a in accs)
+    def psum_scatter_band2(acc, inc):
+        if acc_pad:
+            inc = jnp.pad(inc, ((0, 0),) * (inc.ndim - 2) + ((0, acc_pad), (0, acc_pad)))
+        red_x = ordered_psum_scatter(inc, "x", scatter_dimension=inc.ndim - 2, tiled=True)
+        red_xy = ordered_psum_scatter(red_x, "y", scatter_dimension=inc.ndim - 1, tiled=True)
+        return acc + red_xy
+
+    def reduce_accs(accs, incs):
+        if not shard_acc:
+            return tuple(psum_add(a, i) for a, i in zip(accs, incs))
+        out = (psum_scatter_band2(accs[0], incs[0]), psum_add(accs[1], incs[1]))
+        if len(accs) == 3:
+            out = out + (psum_scatter_band2(accs[2], incs[2]),)
+        return out
+
+    def zeros(accs, T):
+        if not shard_acc:
+            return tuple(jnp.zeros_like(a) for a in accs)
+        nE_loc = T["omega"].shape[0]
+        kw_loc = T["kw"].shape[0]
+        m_loc = T["psi_M"].shape[1]
+        out = (jnp.zeros((nE_loc, kw_loc, m_loc, m_loc), dtype=accs[0].dtype),
+               jnp.zeros_like(accs[1]))
+        if len(accs) == 3:
+            out = out + (jnp.zeros((kw_loc, m_loc, m_loc), dtype=accs[2].dtype),)
+        return out
 
     def add(accs, incs):
         return tuple(a + i for a, i in zip(accs, incs))
@@ -607,12 +657,12 @@ def build_contraction_kernels(mesh_xy, *, nk, nq_loc, eta, h_ry, beta, band_tile
                                                         kernel=laws.imag_node_kernels_dx)
                         inc = inc + (laws.row_apply(ops, wts_d),)
                     return add(c2, inc), None
-                out, _ = jax.lax.scan(over_z, zeros(accs), jnp.arange(W.shape[0]), unroll=1)
+                out, _ = jax.lax.scan(over_z, zeros(accs, T), jnp.arange(W.shape[0]), unroll=1)
                 return out
-            part = tile_sum(band_tile_, T["psi_q"].shape[2], tile, zeros(accs))
+            part = tile_sum(band_tile_, T["psi_q"].shape[2], tile, zeros(accs, T))
             return add(carry, masked(part, T["qvalid"][g])), None
-        inc, _ = jax.lax.scan(over_q, zeros(accs), jnp.arange(nq_loc), unroll=1)
-        return tuple(psum_add(a, i) for a, i in zip(accs, inc))
+        inc, _ = jax.lax.scan(over_q, zeros(accs, T), jnp.arange(nq_loc), unroll=1)
+        return reduce_accs(accs, inc)
 
     def cd_real_contract(W, dW, z_c, node0, accs, T, bands, negative):
         """One knot chunk's Hermite residues on the banded rows of ``bands`` (one table per live branch).
@@ -660,9 +710,9 @@ def build_contraction_kernels(mesh_xy, *, nk, nq_loc, eta, h_ry, beta, band_tile
                         inc_rest = add(inc_rest, knot_increment(op, node, coeffs))
                     inc = laws.apply(jnp.concatenate(ops, -1), jnp.concatenate(wts, -1))
                     return add(c2, (inc,) + inc_rest), None
-                part, _ = jax.lax.scan(over_z, zeros(accs), jnp.arange(W.shape[0]), unroll=1)
+                part, _ = jax.lax.scan(over_z, zeros(accs, T), jnp.arange(W.shape[0]), unroll=1)
             else:
-                part = zeros(accs)
+                part = zeros(accs, T)
                 for table, neg in zip(bands, negative):
                     tab, psi_rows, pair = table[g], T["psi_nq" if neg else "psi_q"][iq], T["qneg"][g] if neg else g
 
@@ -678,12 +728,12 @@ def build_contraction_kernels(mesh_xy, *, nk, nq_loc, eta, h_ry, beta, band_tile
                                                           contract(rho, dWz.T if neg else dWz, nk))
                             inc = (laws.apply(op, laws.real_knot_select(node, coeffs[0])),)
                             return add(c2, inc + knot_increment(op, node, coeffs)), None
-                        out, _ = jax.lax.scan(over_z, zeros(accs), jnp.arange(W.shape[0]), unroll=1)
+                        out, _ = jax.lax.scan(over_z, zeros(accs, T), jnp.arange(W.shape[0]), unroll=1)
                         return out
-                    part = add(part, tile_sum(column_tile, tab.shape[-1], tile, zeros(accs)))
+                    part = add(part, tile_sum(column_tile, tab.shape[-1], tile, zeros(accs, T)))
             return add(carry, masked(part, T["qvalid"][g])), None
-        inc, _ = jax.lax.scan(over_q, zeros(accs), jnp.arange(nq_loc), unroll=1)
-        return tuple(psum_add(a, i) for a, i in zip(accs, inc))
+        inc, _ = jax.lax.scan(over_q, zeros(accs, T), jnp.arange(nq_loc), unroll=1)
+        return reduce_accs(accs, inc)
 
     def cd_anchor(W0, dW0, accs, T):
         deriv = len(accs) == 3
@@ -707,26 +757,37 @@ def build_contraction_kernels(mesh_xy, *, nk, nq_loc, eta, h_ry, beta, band_tile
                     out = out + (laws.anchor_part_dx(cp, cm, x_d, f, eta, beta, apply_fn=laws.row_apply)
                                  - laws.anchor_subtraction(cp, cm, sums_d, apply_fn=laws.row_apply),)
                 return out
-            part = tile_sum(band_tile_, T["psi_q"].shape[2], tile, zeros(accs))
+            part = tile_sum(band_tile_, T["psi_q"].shape[2], tile, zeros(accs, T))
             return add(carry, masked(part, T["qvalid"][g])), None
-        inc, _ = jax.lax.scan(over_q, zeros(accs), jnp.arange(nq_loc), unroll=1)
-        return tuple(psum_add(a, i) for a, i in zip(accs, inc))
+        inc, _ = jax.lax.scan(over_q, zeros(accs, T), jnp.arange(nq_loc), unroll=1)
+        return reduce_accs(accs, inc)
 
     q3, q4 = P(axes), P(None, axes)
 
+    def accs_spec(accs_val):
+        if not shard_acc:
+            return P()
+        if len(accs_val) == 3:
+            return (P(None, None, "x", "y"), P(), P(None, "x", "y"))
+        return (P(None, None, "x", "y"), P())
+
     def wrap(fn, in_specs, out_specs, name=None, donate_argnums=()):
-        """jit(shard_map(fn)); the entry "T" of ``in_specs`` takes the table dict's :func:`table_specs`."""
+        """jit(shard_map(fn)); 'T' takes :func:`table_specs`, 'A' takes :func:`accs_spec`."""
         def named(*args):
-            specs = tuple(table_specs(a, axes) if isinstance(s, str) else s for s, a in zip(in_specs, args))
-            return shard_map(fn, mesh=mesh_xy, in_specs=specs, out_specs=out_specs, check_vma=False)(*args)
+            specs = tuple(
+                table_specs(a, axes) if s == "T" else (accs_spec(a) if s == "A" else s)
+                for s, a in zip(in_specs, args)
+            )
+            ospec = accs_spec(args[in_specs.index("A")]) if out_specs == "A" else out_specs
+            return shard_map(fn, mesh=mesh_xy, in_specs=specs, out_specs=ospec, check_vma=False)(*args)
         named.__name__ = named.__qualname__ = name or fn.__name__
         return jax.jit(named, donate_argnums=donate_argnums)
 
     def accumulators(acc, own, dacc):
         return (acc, own) if dacc is None else (acc, own, dacc)
 
-    imag_program = wrap(cd_imag_contract, (q4, P(), P(), P(), "T"), P(), donate_argnums=(3,))
-    anchor_program = wrap(cd_anchor, (q3, q3, P(), "T"), P(), donate_argnums=(2,))
+    imag_program = wrap(cd_imag_contract, (q4, P(), P(), "A", "T"), "A", donate_argnums=(3,))
+    anchor_program = wrap(cd_anchor, (q3, q3, "A", "T"), "A", donate_argnums=(2,))
     real_programs = {}
 
     def imag(W, u_c, w_c, acc, own, T, dacc=None):
@@ -746,7 +807,7 @@ def build_contraction_kernels(mesh_xy, *, nk, nq_loc, eta, h_ry, beta, band_tile
         if negative not in real_programs:
             def body(W, dW, z_c, node0, accs, T, bands):
                 return cd_real_contract(W, dW, z_c, node0, accs, T, bands, negative)
-            real_programs[negative] = wrap(body, (q4, q4, P(), P(), P(), "T", P()), P(),
+            real_programs[negative] = wrap(body, (q4, q4, P(), P(), "A", "T", P()), "A",
                                            name="cd_real_contract", donate_argnums=(4,))
         return real_programs[negative](W, dW, z_c, node0, accumulators(acc, own, dacc), T, tuple(bands))
 
@@ -759,11 +820,11 @@ def build_contraction_kernels(mesh_xy, *, nk, nq_loc, eta, h_ry, beta, band_tile
 
 
 def build_dyson_kernels(mesh_xy, *, n, pref):
-    """Dyson pair on the (q, z)-parallel flat layout P(('x','y'), None, None): local batched LU (class B).
+    """Dyson pair on the (q, z)-parallel flat layout P(('x','y'), None, None): local batched LU.
 
     pair(H [b, n, n], chi [b, n, n], dchi/ds [b, n, n]) -> (W_c, dW_c/ds); value(H, chi) -> W_c, with
-    X = pref H chi H, W_c = H X (1 - X)^-1 H, W = W_c + H H, dW_c/ds = W (pref dchi/ds) W
-    (the response bank's pair equations, ``gw.response_bank._response_programs``).
+    X = pref H chi H, (I - X) Y = X solved via :func:`distrib_la.solve_local` (avoiding explicit dense
+    matrix inversion, 2x fewer FLOPs), W_c = H Y H, W = W_c + H H, dW_c/ds = W (pref dchi/ds) W.
     Donates ``chi_flat`` (and ``dchi_flat``) in-place into the flat outputs.
     """
     key = (mesh_xy, int(n), float(pref))
@@ -775,7 +836,9 @@ def build_dyson_kernels(mesh_xy, *, n, pref):
 
     def one_value(h, chi_raw):
         x = pref * (h @ chi_raw @ h)
-        return h @ (x @ jnp.linalg.solve(eye - x, eye)) @ h
+        # Solve (I - X) Y = X directly instead of forming explicit (I - X)^-1 then X @ inv.
+        y = solve_local(eye - x, x)
+        return h @ y @ h
 
     def one_pair(h, chi_raw, dchi_raw):
         wc = one_value(h, chi_raw)
@@ -791,6 +854,45 @@ def build_dyson_kernels(mesh_xy, *, n, pref):
         jax.jit(cd_dyson_pair, out_shardings=(flat, flat), donate_argnums=(1, 2)),
         jax.jit(cd_dyson_value, out_shardings=flat, donate_argnums=(1,)),
     ))
+
+
+def build_dyson_kernels_face(mesh_xy, *, n, pref):
+    """Face-sharded Dyson fallback on ``P(None, 'x', 'y')`` via ``distrib_la`` for large ``N_mu``.
+
+    Solves ``(I - X) Y = X`` across the 2-D mesh using ``distrib_la.plan('solve_lu', ...)``
+    and ``distrib_la.matmul`` so no single device ever holds a full ``(n, n)`` matrix.
+    """
+    from distrib_la import matmul as dla_matmul, plan as dla_plan
+
+    key = ("face", mesh_xy, int(n), float(pref))
+    hit = _DYSON_KERNELS.get(key)
+    if hit is not None:
+        return hit
+    n_i = int(n)
+    pref_f = float(pref)
+    lu_plan = dla_plan("solve_lu", mesh_xy, n=n_i)
+    face3 = NamedSharding(mesh_xy, P(None, "x", "y"))
+
+    def _eye_face():
+        return jnp.eye(n_i, dtype=jnp.complex128)[None, :, :]
+
+    eye_face = jax.jit(_eye_face, out_shardings=face3)()
+
+    def face_value(hs, chis):
+        x = pref_f * dla_matmul(
+            dla_matmul(hs, chis, mesh=mesh_xy), hs, mesh=mesh_xy)
+        a = eye_face - x
+        y = lu_plan.batched(a, x)
+        return dla_matmul(dla_matmul(hs, y, mesh=mesh_xy), hs, mesh=mesh_xy)
+
+    def face_pair(hs, chis, dchis):
+        wc = face_value(hs, chis)
+        w = wc + dla_matmul(hs, hs, mesh=mesh_xy)
+        dw = dla_matmul(
+            dla_matmul(w, pref_f * dchis, mesh=mesh_xy), w, mesh=mesh_xy)
+        return wc, dw
+
+    return _cache_put(_DYSON_KERNELS, key, (face_pair, face_value))
 
 
 def qz_flat_programs(mesh_xy, *, nq_irr, n):
@@ -1318,8 +1420,8 @@ class CdCheckpoint:
         self.path, self.identity, self.mesh, self.print_fn = str(path), identity, mesh, print_fn
         self.writes, self.seconds, self.nbytes = 0, 0.0, 0
 
-    def read(self):
-        from common.collectives import replicate_to_mesh
+    def read(self, *, shard_specs=None):
+        from common.collectives import device_put_process_local, replicate_to_mesh
         from file_io.sigma_checkpoint import CD_SCHEMA, read_sigma_checkpoint
         found = read_sigma_checkpoint(self.path, identity=self.identity, mesh=self.mesh, print_fn=self.print_fn,
                                       schema=CD_SCHEMA, discard=False, cubes=False)
@@ -1331,28 +1433,37 @@ class CdCheckpoint:
                                           found=("checkpoint", str(found[1]))))
             return None
         _, host, state, commit = found
-        accs = {k: replicate_to_mesh(np.asarray(v), self.mesh) for k, v in state["accs"].items()}
+        specs = shard_specs or {}
+        accs = {}
+        for k, v in state["accs"].items():
+            arr = np.asarray(v)
+            spec = specs.get(k)
+            if spec is not None and spec != P():
+                accs[k] = device_put_process_local(arr, NamedSharding(self.mesh, spec))
+            else:
+                accs[k] = replicate_to_mesh(arr, self.mesh)
         return dict(axis=str(state["axis"]), chunk=int(state["chunk"]), accs=accs,
                     timings=dict(state.get("timings") or {}), commit=str(commit), host=host)
 
     def write(self, axis, chunk, accs, *, timings=None, host=None):
-        """Every rank calls it after the chunk; rank 0 alone writes (``write_state_checkpoint``, serial h5py).
+        """Every rank calls it after the chunk; rank 0 writes (``write_state_checkpoint``, serial h5py).
 
-        The accumulators are replicated, so rank 0 reads its own replica: no gather, and no collective
-        (parallel-HDF5) open of the staging file, which hung ~15 min on Lustre in the ZnO CD J3 leg.
-        Returns the write's seconds."""
+        Supports both replicated accumulators (read locally on rank 0) and
+        band-sharded ``P(None, None, 'x', 'y')`` accumulators (gathered collectively
+        on checkpoint write).  Returns the write's seconds."""
+        from common.collectives import gather_to_host
         from file_io.sigma_checkpoint import CD_SCHEMA, write_state_checkpoint
         t0 = time.monotonic()
-        not_replicated = sorted(k for k, v in accs.items()
-                                if isinstance(v, jax.Array) and not v.sharding.is_fully_replicated)
-        if not_replicated:              # metadata only: every rank raises alike, before rank 0 writes
-            raise ValueError(f"GATE cd_checkpoint_replicated: accumulators {not_replicated} are not replicated; "
-                             "why: rank 0 writes its own replica")
+        # Gather any sharded accumulators collectively before entering rank-0 write.
+        gathered = {
+            k: (np.asarray(v.addressable_shards[0].data)
+                if (isinstance(v, jax.Array) and v.sharding.is_fully_replicated)
+                else (np.asarray(gather_to_host(v)) if isinstance(v, jax.Array) else np.asarray(v)))
+            for k, v in accs.items()
+        }
 
         def state():
-            arrays = {k: np.asarray(v.addressable_shards[0].data) if isinstance(v, jax.Array) else np.asarray(v)
-                      for k, v in accs.items()}
-            return dict(axis=str(axis), chunk=int(chunk), accs=arrays,
+            return dict(axis=str(axis), chunk=int(chunk), accs=gathered,
                         timings={k: float(v) for k, v in (timings or {}).items()})
         nbytes, _ = write_state_checkpoint(self.path, identity=self.identity, schema=CD_SCHEMA, state=state,
                                            host=dict(host or {}, axis=str(axis), chunk=int(chunk)))
@@ -1585,8 +1696,11 @@ def compute_sigma_c_cd_omega_grid(
         tabs["d_idx"] = _rep(d_idx)
     u_dev, w_dev = _rep(u_ry), _rep(w_ry)
     beta = tuple(float(b) for b in laws.BETA_RY)
+    axis = sigma_band_axis(nb_s, mesh_xy, ansatz="cd")
+    nbc = int(axis.carrier)
+    padw = nbc - nb_s
     K = build_contraction_kernels(mesh_xy, nk=nk, nq_loc=nq_loc, eta=eta, h_ry=h_ry, beta=beta, band_tile=band_tile,
-                                  own0=o0)
+                                  own0=o0, shard_acc=True, acc_pad=padw)
 
     # ---- Coulomb: wedge operator, full zone, roots ------------------------------------------------------
     V_q = cd_handle["V_q"]
@@ -1636,16 +1750,21 @@ def compute_sigma_c_cd_omega_grid(
     join_fn = _cd_jit(_fn_concat0, mesh_xy, face4_spec)
     h_ry_dev = _rep(np.float64(h_ry))
     z_rep = _cd_jit(_fn_zeros, mesh_xy, P(), static_argnums=(0, 1))
+    z_face4 = _cd_jit(_fn_zeros, mesh_xy, face4_spec, static_argnums=(0, 1))
+    face3_spec = P(None, "x", "y")
+    z_face3 = _cd_jit(_fn_zeros, mesh_xy, face3_spec, static_argnums=(0, 1))
 
     def zeros(*shape):
         return z_rep(shape, jnp.complex128)
-    acc_shape, own_shape = (nE, n_rows, nb_s, nb_s), (n_rows, nb_o)
-    acc_imag, own_imag = zeros(*acc_shape), zeros(*own_shape)
-    acc_real, own_real = zeros(*acc_shape), zeros(*own_shape)
-    acc_anc, own_anc = zeros(*acc_shape), zeros(*own_shape)
-    # dSigma/domega at the pair-table frequency of each row, per contour part (only with an on-shell request)
+    acc_shape, own_shape = (nE, n_rows, nbc, nbc), (n_rows, nb_o)
+    acc_imag, own_imag = z_face4(acc_shape, jnp.complex128), zeros(*own_shape)
+    acc_real, own_real = z_face4(acc_shape, jnp.complex128), zeros(*own_shape)
+    acc_anc, own_anc = z_face4(acc_shape, jnp.complex128), zeros(*own_shape)
+    # dSigma/domega at the pair-table frequency of each row, sharded on P(None, 'x', 'y').
     d_keys = () if d_idx is None else ("dacc_imag", "dacc_real", "dacc_anc")
-    d_accs = {key: zeros(n_rows, nb_s, nb_s) for key in d_keys}
+    d_accs = {key: z_face3((n_rows, nbc, nbc), jnp.complex128) for key in d_keys}
+    acc_shard_specs = dict(acc_imag=face4_spec, acc_real=face4_spec, acc_anc=face4_spec,
+                           **{k: face3_spec for k in d_keys})
     timings = {}
 
     def clock(name, t0):
@@ -1754,7 +1873,7 @@ def compute_sigma_c_cd_omega_grid(
             derivative_index_sha256=None if d_idx is None else hashlib.sha256(d_idx.tobytes()).hexdigest())
         ckpt = CdCheckpoint(os.path.join(run_dir, CD_CHECKPOINT_FILE), identity, mesh_xy, print_fn=print_fn)
         if ckpt_mode == "resume":
-            resume = ckpt.read()
+            resume = ckpt.read(shard_specs=acc_shard_specs)
         _say(print_fn, started, f"checkpoint {ckpt_mode}: {ckpt.path} " + (
             f"resumes after {resume['axis']} chunk {resume['chunk']} (commit {resume['commit'][:16]})"
             if resume is not None else "(fresh)"))
@@ -1888,42 +2007,38 @@ def compute_sigma_c_cd_omega_grid(
 
     # ---- assemble: cube on the file wedge -> padded band carrier -> full BZ ---------------------------
     t0 = time.monotonic()
-    sigma_w = acc_anc + acc_imag + acc_real                                  # [E, rows, nb_s, nb_s] replicated
-    slice_rep = _cd_jit(_fn_slice_bounds, mesh_xy, P(), static_argnums=(1, 2, 3))
-    sigma_cert = slice_rep(sigma_w, 1, nk_red, None) if cert else None
-    if cert:
-        sigma_w = slice_rep(sigma_w, 1, None, nk_red)
+    # Accumulators are already padded to nbc and sharded P(None, None, 'x', 'y'): no full replication.
+    sigma_w = _cd_jit(_fn_sum3, mesh_xy, face4_spec)(acc_anc, acc_imag, acc_real)
+    del acc_anc, acc_imag, acc_real
+    sigma_cert = slice_f4(sigma_w, 1, nk_red, None) if cert else None
+    cube = slice_f4(sigma_w, 1, None, nk_red) if cert else sigma_w
+    del sigma_w
     parts = {k: host(v)[:nk_red] for k, v in (("anchor", own_anc), ("imag", own_imag), ("real", own_real))}
     own = parts["anchor"] + parts["imag"] + parts["real"]
-    axis = sigma_band_axis(nb_s, mesh_xy, ansatz="cd")
-    nbc = int(axis.carrier)
-    padw = nbc - nb_s
     unfold_k = (None if full_bz else _cd_unfold_k_fn(
         mesh_xy, nk_red, int(_nsp),
         np.ascontiguousarray(irr_k, dtype=np.int32).tobytes(),
         np.ascontiguousarray(sidx_k, dtype=np.int32).tobytes()))
-    cube = _cd_jit(_fn_pad_last2, mesh_xy, face4_spec, static_argnums=1)(sigma_w, padw)
-    del sigma_w, acc_anc, acc_imag, acc_real
     if not full_bz:
         cube = unfold_k(cube)
     jax.block_until_ready(cube)
-    # dSigma/domega: the derivative matrix (each row at its pair frequency) takes the cube's path as a
-    # one-frequency cube -- padded carrier, the same k unfold -- and the finalize reads its band diagonal.
+    # dSigma/domega: already padded to nbc and sharded P(None, 'x', 'y') -> sharded diagonal extraction.
     d_diag = None
     if d_keys:
-        dsig = d_accs["dacc_anc"] + d_accs["dacc_imag"] + d_accs["dacc_real"]           # [rows, nb_s, nb_s]
+        dsig = _cd_jit(_fn_sum3, mesh_xy, face3_spec)(
+            d_accs["dacc_anc"], d_accs["dacc_imag"], d_accs["dacc_real"])
         del d_accs
-        dsig = _cd_jit(_fn_pad_dsig, mesh_xy, face4_spec, static_argnums=(1, 2))(dsig, nk_red, padw)
+        dsig = _cd_jit(_fn_dsig_to_cube, mesh_xy, face4_spec, static_argnums=1)(dsig, nk_red)
         if not full_bz:
             dsig = unfold_k(dsig)
-        d_diag = host(_cd_jit(_fn_diag, mesh_xy, P(), static_argnums=(1, 2))(dsig, 2, 3))[0]  # [nk, nbc]
+        d_diag = host(_cd_sharded_diag_fn(mesh_xy)(dsig))[0]  # [nk, nbc]
         del dsig
     clock("assemble", t0)
     cert_note = None
     if cert:
         k_cert = _rep(np.asarray([k for _, k in cert], dtype=np.int32))
         unf = host(_cd_jit(_fn_take_cert, mesh_xy, P(), static_argnums=2)(cube, k_cert, nb_s))
-        direct = host(sigma_cert)
+        direct = host(sigma_cert)[:, :, :nb_s, :nb_s]
         dev = float(np.abs(unf - direct).max() * EV * 1e3)
         scale = float(np.abs(direct).max() * EV * 1e3)
         cert_note = dict(stars=[[int(i), int(k)] for i, k in cert], max_abs_meV=dev, max_ref_meV=scale)
@@ -2026,7 +2141,7 @@ def cd_on_shell_body(body, request, mesh_xy, *, derivative, print_fn=print):
     idx = cd_frequency_lookup(F, tables)
     dev = float(np.abs(F[idx] - tables).max(initial=0.0))
     idx = np.pad(idx, ((0, 0), (0, 0), (0, nbc - nb)))         # padded bands read entry 0, an exact zero there
-    diag = np.asarray(gather_to_host(_cd_jit(_fn_diag, mesh_xy, P(), static_argnums=(1, 2))(cube, 2, 3)))  # [E, nk, nbc]
+    diag = np.asarray(gather_to_host(_cd_sharded_diag_fn(mesh_xy)(cube)))  # [E, nk, nbc]
     kk, nn = np.meshgrid(np.arange(nk), np.arange(nbc), indexing="ij")
     values = diag[idx, kk[None], nn[None]]                      # [n_table, nk, nbc]
     deriv = np.where(np.arange(nbc) < nb, derivative, 0.0)    # logical bands; the padded carrier reads zero

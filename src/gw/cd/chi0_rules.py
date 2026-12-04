@@ -361,6 +361,55 @@ def _laplace_cover(points, members, plan, rel_tol, node_capacity, ordered=True):
 
 
 # ------------------------------------------------------------------------------- build / stream
+def _parallel_rule_map(jobs, solve_one, *, serial: bool = False):
+    """Evaluate independent rule-build ``jobs`` round-robin across MPI ranks.
+
+    Returns ``[solve_one(job) for job in jobs]`` in exact deterministic order.
+    Runs locally without collectives when ``serial=True``, ``process_count() <= 1``,
+    or ``len(jobs) <= 1``.  Otherwise each rank solves ``idx % world == rank``
+    and exchanges pickled results via ``common.collectives.all_gather_processes``,
+    re-raising the lowest-index exception identically on every rank.
+    """
+    from common.collectives import all_gather_processes, process_count, process_rank
+
+    n = len(jobs)
+    world = int(process_count())
+    if serial or world <= 1 or n <= 1:
+        return [solve_one(job) for job in jobs]
+
+    rank = int(process_rank())
+    local_results = []
+    for idx in range(rank, n, world):
+        try:
+            local_results.append((idx, True, solve_one(jobs[idx])))
+        except Exception as exc:  # noqa: BLE001 -- re-raised deterministically on every rank
+            local_results.append((idx, False, (type(exc), str(exc))))
+
+    blob = pickle.dumps(local_results, protocol=pickle.HIGHEST_PROTOCOL)
+    lengths = np.asarray(
+        all_gather_processes(np.asarray([len(blob)], dtype=np.int64)), dtype=np.int64
+    ).reshape(-1)
+    max_len = max(int(lengths.max()), 1)
+    padded = np.zeros(max_len, dtype=np.uint8)
+    if blob:
+        padded[:len(blob)] = np.frombuffer(blob, dtype=np.uint8)
+    gathered = np.asarray(all_gather_processes(padded), dtype=np.uint8)
+
+    ordered = [None] * n
+    first_err = None
+    for r in range(world):
+        raw = bytes(gathered[r, :int(lengths[r])].tobytes())
+        for idx, ok, payload in pickle.loads(raw):
+            if ok:
+                ordered[idx] = payload
+            elif first_err is None or idx < first_err[0]:
+                first_err = (idx, payload)
+    if first_err is not None:
+        exc_type, msg = first_err[1]
+        raise exc_type(msg)
+    return ordered
+
+
 def build_rules(wfns, meta, points, windows, *, mu_ry, tolerance, slots, capacity=None,
                 time_reversal=False, route="cd", serial=False, build=None, band_windows=False,
                 margin_ry=None, print_fn=print):
@@ -410,41 +459,52 @@ def build_rules(wfns, meta, points, windows, *, mu_ry, tolerance, slots, capacit
         per = dict((i, ids) for i, ids in band["per_window"])
         extent = _band_extent(wfns, meta, support)
         started = time.monotonic()
-        for i in built:
-            for g in per.get(i, []):
-                d, members = band["defs"][g], list(windows[i]["members"])
-                if d["kind"] == "crossing":
-                    got, rest = _imaginary_cover(points, members, d, rel_tol, node_capacity, options["max_kappa"])
-                    rest_even = []
-                else:
-                    plan_w = dict(lo=d["lo"], hi=d["hi"], reference=d["lo"])
-                    got, rest_even = _laplace_cover(points, members, plan_w, rel_tol, node_capacity, True)
-                    rest = []
-                    if rest_even and time_reversal:
-                        more, rest = _laplace_cover(points, rest_even, plan_w, rel_tol, node_capacity, False)
-                        got += more
-                    elif rest_even:
-                        rest = rest_even
-                if rest:
-                    zs = ", ".join(f"{complex(points[m]) * EV:.4g}" for m in rest[:8])
-                    raise ValueError(
-                        f"GATE cd_chi0_rule_unfit: got: {len(rest)} CD point(s) (z/eV: {zs}) of window "
-                        f"{windows[i]['kind']}:{windows[i]['chunk']} that the {d['kind']} band window's rule refuses "
-                        f"(bands occ {d['occ']} x emp {d['emp']}, interval [{d['lo'] * EV:.4g}, {d['hi'] * EV:.4g}] eV, "
-                        f"tolerance {tolerance:g}, node capacity {node_capacity}); want: a certified rule per band "
-                        "window; why: chi0 has one provider, the bank quadrature (decide: a larger capacity or margin)")
-                _masked_exponent_check(got, d, band["ranges"][d["kind"]], extent)
-                groups += [dict(r, band_window=int(g)) for r in got]
+        band_jobs = [(i, g) for i in built for g in per.get(i, [])]
+
+        def _solve_band_job(job):
+            i, g = job
+            d, members = band["defs"][g], list(windows[i]["members"])
+            if d["kind"] == "crossing":
+                got, rest = _imaginary_cover(points, members, d, rel_tol, node_capacity, options["max_kappa"])
+            else:
+                plan_w = dict(lo=d["lo"], hi=d["hi"], reference=d["lo"])
+                got, rest_even = _laplace_cover(points, members, plan_w, rel_tol, node_capacity, True)
+                rest = []
+                if rest_even and time_reversal:
+                    more, rest = _laplace_cover(points, rest_even, plan_w, rel_tol, node_capacity, False)
+                    got += more
+                elif rest_even:
+                    rest = rest_even
+            if rest:
+                zs = ", ".join(f"{complex(points[m]) * EV:.4g}" for m in rest[:8])
+                raise ValueError(
+                    f"GATE cd_chi0_rule_unfit: got: {len(rest)} CD point(s) (z/eV: {zs}) of window "
+                    f"{windows[i]['kind']}:{windows[i]['chunk']} that the {d['kind']} band window's rule refuses "
+                    f"(bands occ {d['occ']} x emp {d['emp']}, interval [{d['lo'] * EV:.4g}, {d['hi'] * EV:.4g}] eV, "
+                    f"tolerance {tolerance:g}, node capacity {node_capacity}); want: a certified rule per band "
+                    "window; why: chi0 has one provider, the bank quadrature (decide: a larger capacity or margin)")
+            _masked_exponent_check(got, d, band["ranges"][d["kind"]], extent)
+            return [dict(r, band_window=int(g)) for r in got]
+
+        for chunk_groups in _parallel_rule_map(band_jobs, _solve_band_job, serial=serial):
+            groups += chunk_groups
         seconds["band_windows"] = time.monotonic() - started
         pen = []
     started = time.monotonic()
-    for w in lap:
+
+    def _solve_lap_window(w):
         got, rest = _laplace_cover(points, list(w["members"]), pid, rel_tol, node_capacity, True)
-        groups += got
+        w_fallback, w_even = [], []
         for m in rest:
             size = minimax.ResponseGroupTree(pid["lo"], pid["hi"], points[[m]], rel_tol=rel_tol,
                                              decay_rate=pid["decay_rate"]).size((0,))
-            (fallback if size <= CD_FALLBACK_PENCIL_SIZE else even).append(m)
+            (w_fallback if size <= CD_FALLBACK_PENCIL_SIZE else w_even).append(m)
+        return got, w_fallback, w_even
+
+    for got, w_fb, w_ev in _parallel_rule_map(lap, _solve_lap_window, serial=serial):
+        groups += got
+        fallback += w_fb
+        even += w_ev
     if even:
         if not time_reversal:
             refused = even
