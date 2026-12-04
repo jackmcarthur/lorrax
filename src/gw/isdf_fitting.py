@@ -247,6 +247,7 @@ def _fit_mubatch(
         return (cbar, *ops, g3, _device_put_process_local(xmu, rep),
                 _device_put_process_local(live, rep), *tabs, unf, lt)
 
+    equal_windows = bool(np.array_equal(w_l, w_r))
     builds = {}
 
     def build(c_max, n_blk=None):
@@ -260,7 +261,8 @@ def _fit_mubatch(
             n_col=int(cyl[0].shape[1]), n_s=int(cyl[0].shape[2]),
             plane_from_col=plane_from_col, n_pg=int(plan.r_sub),
             axis=axis, n_src=n_par, vertices=vertices, c_out=c_out, n_blk=n_blk,
-            n_pc=int(plan.p_chunk(int(mb.b))), vertex_terms=vertex_terms)
+            n_pc=int(plan.p_chunk(int(mb.b))), vertex_terms=vertex_terms,
+            equal_windows=equal_windows, zc_static=zt[0])
         kernel = zmb.make_route_g_kernel(**kern_args)
         with timing.section("zeta_fit.mubatch.compile"):
             compiled = kernel.lower(*launch_args(0, mb)).compile()
@@ -719,37 +721,25 @@ def fit_zeta_to_h5(
             # weighting it, as route G completes the corresponding Z pair.
             # This is linear-equivalent for real weights and essential for
             # complex circular weights. Only the stored q rows are assembled.
+            # Multi-term channels hoist D_l/D_r SUMMA GEMMs across all terms
+            # in one pass and fuse pad-diagonal regularization directly.
             need_pad_diag = (n_rmu_solve == n_rmu_padded and n_rmu_padded > n_rmu)
-            fuse_pad_diag = (need_pad_diag and len(terms) == 1 and terms[0][0] == 1.0)
-            for w, i, j in terms:
-                part = c_q_from_psi_sm(
-                    kgrid=kgrid, mesh_xy=mesh_xy,
-                    psi_mun_parent=psi_mun_parent, psi_nmu_parent=psi_nmu_parent,
-                    weight_l=weight_l_face, weight_r=weight_r_face,
-                    gemm=_face_gemm, k_unfold_plan=k_unfold_plan,
-                    gamma_L=i, gamma_R=j, q_rows=q_irr_full_idx,
-                    q_neg_idx=_q_neg_idx,
-                    pad_active_mask=(mu_basis.active_mask if fuse_pad_diag else None),
-                    n_logical=(float(n_rmu) if fuse_pad_diag else None))
-                if len(terms) > 1 or w != 1.0:
-                    part = w * part
-                C_q = part if C_q is None else C_q + part
-                del part
+            C_q = c_q_from_psi_sm(
+                kgrid=kgrid, mesh_xy=mesh_xy,
+                psi_mun_parent=psi_mun_parent, psi_nmu_parent=psi_nmu_parent,
+                weight_l=weight_l_face, weight_r=weight_r_face,
+                gemm=_face_gemm, k_unfold_plan=k_unfold_plan,
+                q_rows=q_irr_full_idx,
+                q_neg_idx=_q_neg_idx,
+                pad_active_mask=(mu_basis.active_mask if need_pad_diag else None),
+                n_logical=(float(n_rmu) if need_pad_diag else None),
+                equal_windows=(not _complete_pairs),
+                terms=terms)
             # The producer already returns this face. An eager constraint
             # would copy the complete stored-q stack despite matching layout.
             C_q_flat = ensure_sharding(
                 C_q.reshape(n_q_disk, n_rmu_padded, n_rmu_padded), flat_shard)
             del C_q
-            if need_pad_diag and not fuse_pad_diag:
-                # Interleaved pad slots (orbit-packed order): C_q's pad rows and
-                # columns are exact zeros.  Put C's own MEAN DIAGONAL (tr C/n per
-                # q) on the pad diagonal: the factor is nonsingular, Z's zero pad
-                # rows give zeta_pad = 0, and the pad eigenvalues sit inside the
-                # active spectrum (a unit pad would BE lambda_max when C's scale
-                # is small, and the cut would drop real modes: Si leg 20, 39 meV).
-                # Rank-local by construction (Fe3GeTe2 P36/P16 OOM, 2026-09-21).
-                C_q_flat = add_pad_diagonal_sharded(
-                    C_q_flat, mu_basis.active_mask, float(n_rmu), mesh_xy=mesh_xy)
             # Completion and q selection already occurred on each bounded
             # column tile. The mean pad diagonal commutes with that linear
             # completion; factor/conditioning checks see the same stored rows.

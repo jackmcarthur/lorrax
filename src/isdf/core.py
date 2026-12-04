@@ -418,9 +418,30 @@ def _zero_face_program(out_sharding, nq: int, mu: int, dtype):
     return _zero
 
 
+def _is_fft_negation(q_neg, kgrid) -> bool:
+    """Whether ``q_neg`` equals the exact 3-D FFT index negation ``(-q) mod kgrid``."""
+    nkx, nky, nkz = (int(v) for v in kgrid)
+    kx, ky, kz = np.indices((nkx, nky, nkz))
+    fft_neg = (((-kx) % nkx) * (nky * nkz) + ((-ky) % nky) * nkz + ((-kz) % nkz)).reshape(-1)
+    return np.array_equal(np.asarray(q_neg, dtype=np.int32).reshape(-1), fft_neg)
+
+
 def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
-                        *, init_zero: bool = False, fuse_pad_diag: bool = False):
-    """One SUMMA/typed-parent column stream; all cached closures are metadata."""
+                        *, init_zero: bool = False, fuse_pad_diag: bool = False,
+                        fft_close: bool = False, equal_windows: bool = False,
+                        n_terms: int = 1, flip_groups: tuple[tuple[int, ...], ...] | None = None):
+    """One SUMMA/typed-parent column stream; all cached closures are metadata.
+
+    When ``fft_close=True`` (``q_neg`` is exact Fourier negation ``-q mod kgrid``),
+    conjugation closure ``U(q) + conj(U(-q)) = FFT_k[2 Re u(R)](q)`` runs inside
+    Mode 1 in R space and Mode 1 prunes forward (y, x) FFTs and stores only ``qrows``.
+    When ``equal_windows=True`` (identical L/R band weights and single-spinor/charge
+    vertex), ``projector`` runs ONCE per tile (2x fewer SUMMA GEMMs) and Mode 1 runs
+    with ``equal_windows=True`` (2x fewer inverse FFTs).
+    For ``ns == 4`` with multiple ``(w, gamma_L, gamma_R)`` terms sharing a Dirac
+    ``(flip_L, flip_R)`` block (e.g. circular current channels), ``dl``/``dr`` are
+    hoisted across all terms in the group (zero extra memory, 2x-4x fewer SUMMA GEMMs).
+    """
     from distrib_la import gemm_plan
     from common.fft_helpers import make_fused_conv_kparent
     mesh = plan.mesh_xy
@@ -441,9 +462,21 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
     out = NamedSharding(mesh, P(None, 'x', 'y'))
     rep = NamedSharding(mesh, P())
     pair_spec = P(None, None, 'x', None, 'y')
-    pair = make_fused_conv_kparent(mesh, kgrid, hs, (ml, width),
-                perm_l=np.arange(hs), phase_l=np.ones(hs),
-                perm_r=np.arange(hs), phase_r=np.ones(hs), centroid_major=True)
+    # Mode 1 closes conjugate pairs in R space & prunes output to qrows when either
+    # uncompleted or completed via exact Fourier negation; non-Fourier synthetic q_neg
+    # falls back to full-nk Mode 1 + take(qrows) + conj(take(partners)).
+    in_kernel_qsel = (not complete) or bool(fft_close)
+    in_kernel_close = bool(complete) and bool(fft_close)
+    # equal_windows in Mode 1 requires coef_l == coef_r (true for ns <= 2, or ns == 4 charge-only).
+    m1_eq_win = bool(equal_windows) and (ns != 4)
+    pair = make_fused_conv_kparent(
+        mesh, kgrid, hs, (ml, width),
+        perm_l=np.arange(hs), phase_l=np.ones(hs),
+        perm_r=np.arange(hs), phase_r=np.ones(hs),
+        centroid_major=True, close_conj=in_kernel_close, equal_windows=m1_eq_win)
+    multi_term = (int(n_terms) > 1)
+    if flip_groups is None:
+        flip_groups = (((0, 0), tuple(range(int(n_terms)))),)
 
     @partial(shard_map, mesh=mesh, in_specs=(nmu.spec, P()), out_specs=nmu.spec, check_vma=False)
     def take_columns(pn, beta):
@@ -469,6 +502,8 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
             vl = (perm[0], jax.lax.dynamic_slice_in_dim(phase[0], 2*h, 2))
             vr = (perm[1], jax.lax.dynamic_slice_in_dim(phase[1], 2*g, 2))
             tables = _parent_conv_vertices(tables, vl, vr)
+        if in_kernel_qsel:
+            return pair(dl, dr, tables, q_rows=qrows)
         result = pair(dl, dr, tables)
         selected = jnp.take(result, jnp.asarray(qrows), axis=0)
         if complete:
@@ -508,17 +543,42 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
                 b = merge_spin_centroid(jnp.conj(right), 2, 3)
                 d = tiled_gemm(a, b).reshape(np_, mu, hs, width*py, hs)
                 return jnp.transpose(d, (0, 2, 1, 4, 3))
-            def quarter(total, hg):
-                h, g = hg
-                uh, ug = ((h ^ gamma[2][0], g ^ gamma[2][1]) if ns == 4 else (h, g))
-                dl = projector(wl, h, g)
-                dr = projector(wr, uh, ug)
-                return total + tail(dl, dr, beta, h, g, gamma, qrows, partners), None
+
             if ns == 4:
                 zero = jax.lax.with_sharding_constraint(jnp.zeros((nq, mu, width*py), pm.dtype), out)
-                u = jax.lax.scan(quarter, zero, jnp.asarray(((0,0),(0,1),(1,0),(1,1)), jnp.int32), unroll=1)[0]
+                if multi_term:
+                    # gamma = (weights (T,), perms (T,2,2), phases (T,2,4), flips (T,2))
+                    tw_all, tp_all, tph_all, tfl_all = gamma
+                    u = zero
+                    for fl_pair, grp in flip_groups:
+                        fl0 = tfl_all[grp[0]]
+                        same_lr = bool(equal_windows) and (fl_pair == (0, 0))
+                        def quarter_grp(total, hg, grp=grp, fl0=fl0, same_lr=same_lr):
+                            h, g = hg
+                            uh, ug = h ^ fl0[0], g ^ fl0[1]
+                            dl = projector(wl, h, g)
+                            dr = dl if same_lr else projector(wr, uh, ug)
+                            acc = total
+                            for ti in grp:
+                                g_ti = (tp_all[ti], tph_all[ti], tfl_all[ti])
+                                acc = acc + tw_all[ti] * tail(dl, dr, beta, h, g, g_ti, qrows, partners)
+                            return acc, None
+                        u = jax.lax.scan(quarter_grp, u, jnp.asarray(((0,0),(0,1),(1,0),(1,1)), jnp.int32),
+                                         unroll=1)[0]
+                else:
+                    def quarter(total, hg):
+                        h, g = hg
+                        uh, ug = h ^ gamma[2][0], g ^ gamma[2][1]
+                        dl = projector(wl, h, g)
+                        dr = dl if equal_windows else projector(wr, uh, ug)
+                        return total + tail(dl, dr, beta, h, g, gamma, qrows, partners), None
+                    u = jax.lax.scan(quarter, zero, jnp.asarray(((0,0),(0,1),(1,0),(1,1)), jnp.int32), unroll=1)[0]
             else:
-                u = tail(projector(wl, 0, 0), projector(wr, 0, 0), beta, 0, 0, gamma, qrows, partners)
+                dl = projector(wl, 0, 0)
+                dr = dl if equal_windows else projector(wr, 0, 0)
+                u = tail(dl, dr, beta, 0, 0, gamma, qrows, partners)
+                if multi_term:
+                    u = jnp.sum(gamma[0]) * u
             return put_columns(c, u, beta), None
         return jax.lax.scan(tile, c0, jnp.arange(nt, dtype=jnp.int32), unroll=1)[0]
 
@@ -547,15 +607,19 @@ def c_q_from_psi_sm(
     psi_mun_parent, psi_nmu_parent, weight_l, weight_r, *, k_unfold_plan,
     kgrid, mesh_xy, gemm, gamma_L=0, gamma_R=0, q_rows=None, q_neg_idx=None,
     pad_active_mask=None, n_logical: float | None = None,
+    equal_windows: bool = False, terms=None,
 ):
     """Parent Gram on ``C_q(mu_X,nu_Y)``, with bounded symmetry-closed columns.
 
     Both parent wavefunction faces retain their band/centroid mesh axes.
     ``q_rows`` selects full-grid q labels before assembling the output; when
     ``q_neg_idx`` is given, each bounded tile completes LR+conj(RL at -q)
-    before selection or the caller's channel weights. Defaults return every
-    uncompleted q row, preserving the standalone contract.
-    The exact executable is admitted before allocating its donated output.
+    before selection or the caller's channel weights (fused directly into R space
+    via ``U(q) + conj(U(-q)) = FFT_k[2 Re u(R)](q)`` when ``q_neg_idx`` is exact
+    Fourier negation). ``equal_windows=True`` halves SUMMA GEMMs and inverse FFTs
+    when L and R band weights are identical. ``terms`` accepts a sequence of
+    ``(weight, gamma_L, gamma_R)`` tuples, hoisting ``D_l``/``D_r`` SUMMA GEMMs
+    across all terms in one pass.
     """
     from lxkit import memory
     from distrib_la import room_class, room_test
@@ -575,20 +639,60 @@ def c_q_from_psi_sm(
     if rows.ndim != 1 or len(rows) < 1 or np.any(rows < 0) or np.any(rows >= nk) or len(np.unique(rows)) != len(rows):
         raise ValueError("CCT output q rows must be unique valid full-grid indices")
     partners = None
+    fft_close = False
     if q_neg_idx is not None:
         neg = np.asarray(q_neg_idx, np.int32)
         if (neg.shape != (nk,) or np.any(neg < 0) or np.any(neg >= nk)
                 or not np.array_equal(neg[neg], np.arange(nk))):
             raise ValueError("CCT q-negation must be a full-grid involution")
         partners = neg[rows]
-    if ns == 4:
-        (pl, fl), (pr, fr) = map(gamma_perm_phase_host, (gamma_L, gamma_R))
-        gamma = (np.stack([pl[:2] % 2, pr[:2] % 2]), np.stack([fl, fr]),
-                 np.asarray([gamma_L != 0, gamma_R != 0], np.int32))
+        fft_close = _is_fft_negation(neg, kgrid)
+
+    if terms is not None:
+        term_list = [(complex(w), int(gL), int(gR)) for w, gL, gR in terms]
+        if not term_list:
+            raise ValueError("CCT terms must be non-empty")
     else:
-        if gamma_L or gamma_R:
-            raise ValueError("CCT current vertices require four-spinor faces")
-        gamma = (np.zeros((2, ns), np.int32), np.ones((2, ns), np.complex128), np.zeros(2, np.int32))
+        term_list = [(1.0 + 0.0j, int(gamma_L), int(gamma_R))]
+    n_terms = len(term_list)
+    multi_term = (n_terms > 1) or (term_list[0][0] != 1.0)
+    if not multi_term:
+        _, gL0, gR0 = term_list[0]
+        if ns == 4:
+            (pl, fl), (pr, fr) = map(gamma_perm_phase_host, (gL0, gR0))
+            gamma = (np.stack([pl[:2] % 2, pr[:2] % 2]), np.stack([fl, fr]),
+                     np.asarray([gL0 != 0, gR0 != 0], np.int32))
+            eq_win = bool(equal_windows) and (gL0 == 0) and (gR0 == 0)
+        else:
+            if gL0 or gR0:
+                raise ValueError("CCT current vertices require four-spinor faces")
+            gamma = (np.zeros((2, ns), np.int32), np.ones((2, ns), np.complex128), np.zeros(2, np.int32))
+            eq_win = bool(equal_windows)
+        flip_groups = (((0, 0), (0,)),)
+        n_terms_prog = 1
+    else:
+        tw_list, tp_list, tph_list, tfl_list = [], [], [], []
+        by_flip: dict[tuple[int, int], list[int]] = {}
+        for idx_t, (wt, gL, gR) in enumerate(term_list):
+            if ns == 4:
+                (pl, fl), (pr, fr) = map(gamma_perm_phase_host, (gL, gR))
+                tp_list.append(np.stack([pl[:2] % 2, pr[:2] % 2]))
+                tph_list.append(np.stack([fl, fr]))
+                fl_pair = (int(gL != 0), int(gR != 0))
+            else:
+                if gL or gR:
+                    raise ValueError("CCT current vertices require four-spinor faces")
+                tp_list.append(np.zeros((2, ns), np.int32))
+                tph_list.append(np.ones((2, ns), np.complex128))
+                fl_pair = (0, 0)
+            tw_list.append(wt)
+            tfl_list.append(np.asarray(fl_pair, np.int32))
+            by_flip.setdefault(fl_pair, []).append(idx_t)
+        gamma = (np.asarray(tw_list, np.complex128), np.stack(tp_list),
+                 np.stack(tph_list), np.stack(tfl_list))
+        flip_groups = tuple((k, tuple(v)) for k, v in by_flip.items())
+        eq_win = bool(equal_windows)
+        n_terms_prog = max(2, n_terms)  # >= 2 enables weighted multi_term path even for 1 weighted term
     wl, wr = jnp.asarray(weight_l, jnp.float64), jnp.asarray(weight_r, jnp.float64)
     fuse_pad = pad_active_mask is not None
     if fuse_pad:
@@ -609,15 +713,16 @@ def c_q_from_psi_sm(
         args = (psi_mun_parent, psi_nmu_parent, wl, wr, gamma, rows,
                 np.empty((0,), np.int32) if partners is None else partners)
     key = ('cct_parent_columns', plan, gemm, tuple(kgrid), tuple(psi_mun_parent.shape),
-           str(psi_mun_parent.dtype), fuse_pad, len(rows), partners is not None)
+           str(psi_mun_parent.dtype), fuse_pad, len(rows), partners is not None,
+           fft_close, eq_win, n_terms_prog, flip_groups)
     room = agreed_chunk(int(memory.room()))
     world = int(mesh_xy.size)
     output_bytes = len(rows) * mu * mu * int(psi_mun_parent.dtype.itemsize) // world
     columns = mu // int(mesh_xy.shape['y'])
-    # The native call simultaneously reads both parent projectors and writes
-    # its full-k scalar tile. These distinct FFI buffers give a strict lower
-    # bound, not an admission price; SUMMA/staging bytes come from compilation.
-    per_column_min = 16 * (mu // int(mesh_xy.shape['x'])) * (2 * np_ * min(ns, 2)**2 + nk)
+    # When Mode 1 selects q rows inside the kernel, output tile holds len(rows), not nk!
+    out_q_tile = len(rows) if (partners is None or fft_close) else nk
+    per_column_min = 16 * (mu // int(mesh_xy.shape['x'])) * (
+        (1 if (eq_win and ns != 4) else 2) * np_ * min(ns, 2)**2 + out_q_tile)
     column_plan = plan.dirac_halves()[0] if ns == 4 else plan
 
     def decide():
@@ -638,7 +743,8 @@ def c_q_from_psi_sm(
                 run, zero, meta = _c_q_parent_program(
                     plan, tuple(kgrid), gemm, tuple(psi_mun_parent.shape),
                     psi_mun_parent.dtype, len(rows), partners is not None, width,
-                    init_zero=True, fuse_pad_diag=fuse_pad)
+                    init_zero=True, fuse_pad_diag=fuse_pad, fft_close=fft_close,
+                    equal_windows=eq_win, n_terms=n_terms_prog, flip_groups=flip_groups)
                 try:
                     executable = run.lower(*args).compile()
                     need = -agreed_chunk(-compiled_new_bytes(executable))

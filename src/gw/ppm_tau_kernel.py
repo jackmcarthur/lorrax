@@ -138,15 +138,18 @@ def _support_band_interval(enk, sel, *, energy_windows=False,
     return jnp.minimum(lo, hi), hi
 
 
-def _sigma_row_bytes(*, nk, n_parent, n_w, nb, nb_sig, ns, nu, partner, static):
+def _sigma_row_bytes(*, nk, n_parent, n_w, nb, nb_sig, ns, nu, partner, static, fused_w=False):
     """One local row's live set: the parent Green and its partner, mode 7's
-    output, W_prep, the pass's slices of W and its partner, the pass's ψ
-    rows (Green and projection) and the projector's ν-contracted rows."""
-    return 16 * ((2 + partner) * n_parent * ns * ns * nu + nk * nu
+    output, W_prep (zero when fused Mode 9->7 runs), the pass's slices of W and
+    its partner, the pass's ψ rows (Green and projection) and the projector's
+    ν-contracted rows."""
+    return 16 * ((2 + partner) * n_parent * ns * ns * nu
+                 + (0 if fused_w else nk * nu)
                  + (1 + int(not static)) * n_w * nu + n_parent * ns * (nb + 2 * nb_sig))
 
 
-def sigma_row_plan(*, nk, n_parent, n_w, nb, nb_sig, n_rmu, ns, px, py, partner, static, cuts):
+def sigma_row_plan(*, nk, n_parent, n_w, nb, nb_sig, n_rmu, ns, px, py, partner, static, cuts,
+                   fused_w=False):
     """``(R, windows)``: the Σ node's row passes (:func:`subtile_stream.plan_windows`).
 
     Pure in the sizes, so the run (:func:`_sigma_subtile_kernel`) and the memory
@@ -155,12 +158,12 @@ def sigma_row_plan(*, nk, n_parent, n_w, nb, nb_sig, n_rmu, ns, px, py, partner,
     """
     from .subtile_stream import plan_windows
     row = _sigma_row_bytes(nk=nk, n_parent=n_parent, n_w=n_w, nb=nb, nb_sig=nb_sig, ns=ns,
-                           nu=n_rmu // py, partner=partner, static=static)
+                           nu=n_rmu // py, partner=partner, static=static, fused_w=fused_w)
     return plan_windows(n_rmu // px, row, cuts)
 
 
 def sigma_pass_bytes(*, nk, n_parent, n_w, nb, nb_sig, n_rmu, ns, px, py, partner, static,
-                     R, passes, sum_layout, stores_rows_in_kernel, scratch):
+                     R, passes, sum_layout, stores_rows_in_kernel, scratch, fused_w=False):
     """The Σ node's new bytes per rank beside its residents, and its stored output blocks.
 
     ``R`` local rows a pass (:func:`sigma_row_plan`); ``stores_rows_in_kernel`` is the mode-7
@@ -172,7 +175,7 @@ def sigma_pass_bytes(*, nk, n_parent, n_w, nb, nb_sig, n_rmu, ns, px, py, partne
     from runtime.tiles import TILE_BYTES
     local_rows, nu = n_rmu // px, n_rmu // py
     row_bytes = _sigma_row_bytes(nk=nk, n_parent=n_parent, n_w=n_w, nb=nb, nb_sig=nb_sig,
-                                 ns=ns, nu=nu, partner=partner, static=static)
+                                 ns=ns, nu=nu, partner=partner, static=static, fused_w=fused_w)
     # An indivisible orbit can exceed the input-row target. Keep its Green
     # once, but cap the stored output using the whole-spin row pieces the
     # shared projector owns. CPU/reference FFTs crop only after forming the
@@ -237,8 +240,10 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
     mode-7 load (no partner GEMM).
     """
     from common.contract_bands import contract_bands_block_reshard
-    from common.fft_helpers import make_kconv_klead_unfold, make_kfft_klead_unfold, x_block_rows
+    from common.fft_helpers import (kconv_backend, klead_unfold_scratch_bytes,
+                                    make_kconv_klead_unfold, make_kfft_klead_unfold, x_block_rows)
     from distrib_la import gemm_plan
+    from runtime.tiles import TILE_BYTES
     from .greens_function_kernel import (build_G_parents, build_G_tau,
                                          has_antiunitary_rows, sigma_kconv_scratch,
                                          windowed_exp_iEt)
@@ -263,29 +268,54 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
             f"the Green's {g_tables.lsrc.shape[1]}; the faces carry {n_rmu} centroids x {ns}")
     partner = int(has_antiunitary_rows(k_unfold_plan) and not static)
     n_w = int(w_tables.n_parent)
+    selectors = (None,) if brackets is None else tuple(
+        (int(lo), None if hi is None else int(hi)) for lo, hi in brackets)
+    n_br = len(selectors)
+    backend = kconv_backend(mesh_xy, kgrid)
+    # Fuse Mode 9 scalar W unfold+IFFT directly into Mode 7 on CUDA (zero W_R HBM pass!)
+    # and on non-CUDA single-bracket or stacked multi-bracket passes (never repeats W IFFT).
     sizes = dict(nk=nk, n_parent=n_parent, n_w=n_w, nb=nb, nb_sig=nb_sig, n_rmu=n_rmu, ns=ns,
                  px=px, py=py, partner=partner, static=static)
-    R, windows = sigma_row_plan(**sizes, cuts=lambda: sorted(
+    use_fused_w_plan = (backend == "mathdx")
+    R, windows = sigma_row_plan(**sizes, fused_w=use_fused_w_plan, cuts=lambda: sorted(
         set(orbit_cuts(g_tables.lsrc, px, ns)) & set(orbit_cuts(w_tables.lsrc, px, 1))))
     whole = len(windows) == 1
-    kconv9 = make_kfft_klead_unfold(mesh_xy, kgrid, w_tables, norm="ortho")
     mult = -1.0 / np.sqrt(float(nk))
     # One window shape for every pass: the host tables give the k-convolution
-    # its shapes, and each pass reads g_load's cut (subtile_stream.window_load).
+    # its shapes, and each pass reads g_load/w_load's cut (subtile_stream.window_load).
     tables = g_tables if whole else window_tables(g_tables, R, px, ns)
+    w_win_tables = w_tables if whole else window_tables(w_tables, R, px, 1)
+    # Decide byte-driven multi-bracket stacking (sharing in-SMEM/chunk W_R across all brackets)
+    # before deciding whether non-CUDA needs standalone kconv9.
+    multi_br_bytes = n_br * (2 + partner) * 16 * n_parent * ns * ns * R * nu
+    can_stack_brackets = (n_br > 1 and multi_br_bytes <= TILE_BYTES)
+    use_fused_w = (backend == "mathdx") or (n_br == 1) or can_stack_brackets
+    kconv9 = None if use_fused_w else make_kfft_klead_unfold(mesh_xy, kgrid, w_tables, norm="ortho")
     # Not warmed: the plan runs inside the window executable.
     gemm = gemm_plan(mesh_xy, m=px * R * ns, k=nb, n=n_rmu * ns, nq=n_parent,
                      dtype=jnp.complex128, layout=sum_layout, enable_active_range=True,
                      warmup=False)
     conv = make_kconv_klead_unfold(mesh_xy, kgrid, tables,
                                    store_rows=k_unfold_plan.parent_full_rows,
-                                   norm="ortho", mult=mult)
+                                   norm="ortho", mult=mult,
+                                   w_tables=(w_win_tables if use_fused_w else None))
     price = sigma_pass_bytes(
         **sizes, R=R, passes=len(windows), sum_layout=sum_layout,
         stores_rows_in_kernel=conv.stores_rows_in_kernel,
-        scratch=lambda rows: sigma_kconv_scratch(kgrid=kgrid, ns=ns, rows=rows, n_right=nu,
-                                                 mesh=mesh_xy))
+        fused_w=use_fused_w,
+        scratch=lambda rows: (
+            klead_unfold_scratch_bytes(kgrid, ns, int(rows) * int(nu), fused_w=True)
+            if (use_fused_w and backend == "mathdx")
+            else sigma_kconv_scratch(kgrid=kgrid, ns=ns, rows=rows, n_right=nu, mesh=mesh_xy)))
     output_blocks, stored_rows = price.pop("blocks"), price["stored_rows"]
+    fuse_brackets = can_stack_brackets and (output_blocks == (None,))
+    if not fuse_brackets and not use_fused_w_plan and n_br > 1 and use_fused_w:
+        # Rare fallback: multi-bracket non-CUDA with output_blocks subdivision -> keep single kconv9.
+        use_fused_w = False
+        kconv9 = make_kfft_klead_unfold(mesh_xy, kgrid, w_tables, norm="ortho")
+        conv = make_kconv_klead_unfold(mesh_xy, kgrid, tables,
+                                       store_rows=k_unfold_plan.parent_full_rows,
+                                       norm="ortho", mult=mult)
     project = contract_bands_block_reshard(
         mesh_xy, channels="none", layout="axis", face_shape=(n_parent, nb, px * R, ns),
         right_face_shape=(n_parent, nb, n_rmu, ns), face_band_extent=face_band_extent,
@@ -300,9 +330,7 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
         memory.book(memory.priced(price["new"],
                                   f"{label}, {len(windows)} row pass(es)", increment=True))
     log.debug(f"{label} stream: {len(windows)} row pass(es) of {R} local rows "
-          f"({local_rows} per rank)")
-    selectors = (None,) if brackets is None else tuple(
-        (int(lo), None if hi is None else int(hi)) for lo, hi in brackets)
+          f"({local_rows} per rank, fused_w={use_fused_w}, fuse_brackets={fuse_brackets})")
     partial_spec = NamedSharding(mesh_xy, P(None, ("x", "y")))
     w_spec = P(None, "x", "y")
 
@@ -390,23 +418,80 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
         def one_pass(accs, W, Wt, rows, left, w_load, g_pass, rows_live=None):
             # ``rows_live``: a padded window's live rows [lo, hi); the
             # k-convolutions skip the rest and return them zero.
-            w_prep = kconv9(W, Wt, w_load, live=rows_live)
+            # With use_fused_w=True, Mode 9 scalar W unfold+IFFT is fused directly
+            # into Mode 7 (zero W_R HBM materialization!).
+            w_prep = None if use_fused_w else kconv9(W, Wt, w_load, live=rows_live)
             faces = (left, faces_right)
+
+            def _call_conv(G_in, Gt_in, *, conj_partner, block_rows=None, live_in=None):
+                if use_fused_w:
+                    return conv(G_in, Gt_in, W, Wt=Wt, conj_partner=conj_partner,
+                                rows=block_rows, load=g_pass, w_load=w_load, live=live_in)
+                return conv(G_in, Gt_in, w_prep, conj_partner=conj_partner,
+                            rows=block_rows, load=g_pass, live=live_in)
+
+            if fuse_brackets:
+                # Multi-bracket fused Mode 7 pass: evaluate all B brackets against the
+                # SAME in-SMEM / chunk W_R (1x W unfold+IFFT for all 3 brackets!).
+                g_sharding = NamedSharding(mesh_xy, P(None, "x", None, "y", None))
+                g_zero = jax.lax.with_sharding_constraint(
+                    jnp.zeros((n_parent, px * R, ns, n_rmu, ns), jnp.complex128), g_sharding)
+                gs, gts, conj_flags = [], [], []
+                for sel, bounds_b, phases_b, live_b in zip(
+                        bracket_masks, bracket_bounds, bracket_phases, live):
+                    def _build_b(sel=sel, bounds_b=bounds_b, phases_b=phases_b):
+                        G = green(rows, g_right, E_A, sel, E_min, E_max, E_ref_A, t_node, gemm,
+                                  bounds_b, phases=phases_b)
+                        return G.G, (G.G if G.transpose is None else G.transpose), G.conj_partner
+                    if live_b is None:
+                        gb, gtb, cp = _build_b()
+                    else:
+                        # Determine static conj_partner without computing when dead.
+                        cp = bool(static) and not (sel.dtype != jnp.bool_
+                                                   and jnp.issubdtype(sel.dtype, jnp.complexfloating))
+                        def _do(_):
+                            G = green(rows, g_right, E_A, sel, E_min, E_max, E_ref_A, t_node, gemm,
+                                      bounds_b, phases=phases_b)
+                            return G.G, (G.G if G.transpose is None else G.transpose)
+                        gb, gtb = jax.lax.cond(live_b, _do, lambda _: (g_zero, g_zero), None)
+                    gs.append(gb)
+                    gts.append(gtb)
+                    conj_flags.append(bool(cp))
+                all_conj = all(conj_flags)
+                G_stack = jnp.stack(gs, axis=0)
+                Gt_stack = None if all_conj else jnp.stack(gts, axis=0)
+                sigma_all = _call_conv(G_stack, Gt_stack, conj_partner=all_conj, live_in=rows_live)
+                out = []
+                for b, live_b in enumerate(live):
+                    sig_b = sigma_all[b]
+                    if live_b is None:
+                        out.append(project.accumulate(faces, sig_b, acc=accs[b]))
+                    else:
+                        out.append(jax.lax.cond(
+                            live_b,
+                            lambda a, s=sig_b: project.accumulate(faces, s, acc=a),
+                            lambda a: a,
+                            accs[b]))
+                return tuple(out)
+
             out = []
             for b, (sel, bounds_b, phases_b) in enumerate(
                     zip(bracket_masks, bracket_bounds, bracket_phases)):
                 if b:
                     # One bracket's Green at a time.
-                    prev, w_prep, rows = jax.lax.optimization_barrier((tuple(out), w_prep, rows))
+                    if use_fused_w:
+                        prev, W, rows = jax.lax.optimization_barrier((tuple(out), W, rows))
+                    else:
+                        prev, w_prep, rows = jax.lax.optimization_barrier((tuple(out), w_prep, rows))
                     out = list(prev)
 
                 def add(acc, sel=sel, bounds_b=bounds_b, phases_b=phases_b,
-                        w_prep=w_prep, rows=rows):
+                        w_prep=w_prep, W=W, rows=rows):
                     G = green(rows, g_right, E_A, sel, E_min, E_max, E_ref_A, t_node, gemm,
                               bounds_b, phases=phases_b)
                     if output_blocks == (None,):
-                        sigma = conv(G.G, G.transpose, w_prep, conj_partner=G.conj_partner,
-                                     load=g_pass, live=rows_live)
+                        sigma = _call_conv(G.G, G.transpose, conj_partner=G.conj_partner,
+                                           live_in=rows_live)
                         return project.accumulate(faces, sigma, acc=acc)
 
                     def body(total, j):
@@ -427,9 +512,8 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
                             source_rows = jnp.asarray(x_block_rows(block_rows))
                             stored_live = jnp.stack((jnp.sum(source_rows < live_rows[0]),
                                                      jnp.sum(source_rows < live_rows[1]))).astype(jnp.int32)
-                            sigma = conv(G.G, G.transpose, w_prep,
-                                conj_partner=G.conj_partner, rows=block_rows,
-                                load=g_pass, live=stored_live)
+                            sigma = _call_conv(G.G, G.transpose, conj_partner=G.conj_partner,
+                                               block_rows=block_rows, live_in=stored_live)
                             return project.accumulate(faces, sigma, rows=block_rows, acc=total)
                         branches = tuple(partial(block, block_rows=b) for b in output_blocks)
                         return jax.lax.switch(j, branches, total), None

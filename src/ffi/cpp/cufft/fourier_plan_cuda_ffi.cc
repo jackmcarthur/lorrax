@@ -68,6 +68,12 @@
 
 namespace lorrax_ffi::fourier_plan {
 
+void launch_remap_phase(const void* in, void* out, const RemapShape& sh, double sr, double si,
+                        const double* kvecs, int64_t k_stride,
+                        double inv0, double inv1, double inv2,
+                        const int32_t* pm0, const int32_t* pm1, const int32_t* pm2,
+                        cudaStream_t stream);
+
 namespace ffi = ::xla::ffi;
 
 static ffi::Error err(const std::string& what) {
@@ -97,6 +103,11 @@ struct Plan {
     int d = 0;
     int64_t batch = 1;
     int sign = -1;
+    double inv_n[3] = {1.0, 1.0, 1.0};
+    int64_t kin[3] = {1, 1, 1};
+    int64_t kout[3] = {1, 1, 1};
+    int32_t* in_pos[3] = {nullptr, nullptr, nullptr};
+    int32_t* out_pos[3] = {nullptr, nullptr, nullptr};
     std::vector<Step> steps;
     int64_t max_elems = 0;                 // largest intermediate
     size_t max_work = 0;                   // largest cuFFT work area over the steps
@@ -335,7 +346,24 @@ static ffi::Error build_plan(Plan& p, int dev, int64_t batch, ffi::Span<const in
         ooff[a] = ooff[a - 1] + kout[a - 1];
     }
     int64_t cur[3] = {1, 1, 1};
-    for (int a = 0; a < d; ++a) cur[a] = kin[a];
+    for (int a = 0; a < d; ++a) {
+        cur[a] = kin[a];
+        p.inv_n[a] = 1.0 / double(n[a]);
+        p.kin[a] = kin[a];
+        p.kout[a] = kout[a];
+        if (sup_in[a]) {
+            std::vector<int32_t> pos(size_t(kin[a]));
+            for (int64_t j = 0; j < kin[a]; ++j)
+                pos[size_t(j)] = int32_t(in_idx[ioff[a] + j] % n[a]);
+            if (auto e = upload(p, pos, &p.in_pos[a]); e.failure()) return e;
+        }
+        if (sup_out[a]) {
+            std::vector<int32_t> pos(size_t(kout[a]));
+            for (int64_t j = 0; j < kout[a]; ++j)
+                pos[size_t(j)] = int32_t(out_idx[ooff[a] + j] % n[a]);
+            if (auto e = upload(p, pos, &p.out_pos[a]); e.failure()) return e;
+        }
+    }
     p.max_elems = batch * prod(cur, d);
 
     double fft_scale = 1.0;
@@ -565,14 +593,33 @@ static uint64_t plan_hash(int dev, int64_t batch, ffi::Span<const int64_t> n,
     return h;
 }
 
-static ffi::Error run(cudaStream_t stream, ffi::ScratchAllocator scratch, ffi::AnyBuffer x,
-                      ffi::Result<ffi::AnyBuffer> y, ffi::Span<const int64_t> n,
-                      ffi::Span<const int64_t> kin, ffi::Span<const int64_t> kout,
-                      ffi::Span<const int64_t> in_idx, ffi::Span<const int64_t> out_idx,
-                      ffi::Span<const int64_t> sup_in, ffi::Span<const int64_t> sup_out,
-                      ffi::Span<const int64_t> gemm, ffi::Span<const double> scale,
-                      ffi::Span<const int64_t> order, int64_t sign, std::string_view mathdx_root,
-                      std::string_view cubin_dir) {
+static ffi::Error parse_phase_buf(const ffi::AnyBuffer& buf, int d, int64_t batch,
+                                  const double** ptr_out, int64_t* stride_out) {
+    if (buf.element_type() != ffi::DataType::F64) return bad("phase kvecs must be float64");
+    auto dims = buf.dimensions();
+    if (dims.size() != 2 || int(dims[1]) != d) return bad("phase kvecs must have shape (nk, d)");
+    const int64_t nk = dims[0];
+    if (nk == 0) {
+        *ptr_out = nullptr;
+        *stride_out = 1;
+        return ffi::Error::Success();
+    }
+    if (batch % nk != 0) return bad("batch size must be divisible by phase kvecs leading dimension");
+    *ptr_out = static_cast<const double*>(buf.untyped_data());
+    *stride_out = batch / nk;
+    return ffi::Error::Success();
+}
+
+static ffi::Error run_impl(cudaStream_t stream, ffi::ScratchAllocator scratch, ffi::AnyBuffer x,
+                           const double* pre_k, int64_t pre_stride,
+                           const double* post_k, int64_t post_stride,
+                           ffi::Result<ffi::AnyBuffer> y, ffi::Span<const int64_t> n,
+                           ffi::Span<const int64_t> kin, ffi::Span<const int64_t> kout,
+                           ffi::Span<const int64_t> in_idx, ffi::Span<const int64_t> out_idx,
+                           ffi::Span<const int64_t> sup_in, ffi::Span<const int64_t> sup_out,
+                           ffi::Span<const int64_t> gemm, ffi::Span<const double> scale,
+                           ffi::Span<const int64_t> order, int64_t sign, std::string_view mathdx_root,
+                           std::string_view cubin_dir) {
     if (x.element_type() != ffi::DataType::C128 || y->element_type() != ffi::DataType::C128)
         return bad("complex128 only");
     const int d = int(n.size());
@@ -648,7 +695,39 @@ static ffi::Error run(cudaStream_t stream, ffi::ScratchAllocator scratch, ffi::A
             buf[1] = *s1;
         }
     }
+
+    const bool fuse_pre = (pre_k != nullptr && !p->steps.empty() && p->steps[0].kind == Step::kRemap);
+    const bool pre_before_fft = (pre_k != nullptr && !fuse_pre && !p->steps.empty() &&
+                                 p->steps[0].kind == Step::kFft);
+    const bool fuse_post = (post_k != nullptr && !p->steps.empty() &&
+                            p->steps.back().kind == Step::kRemap &&
+                            !(fuse_pre && p->steps.size() == 1));
+
+    auto make_id_remap = [&](const int64_t* ext) {
+        RemapShape sh{};
+        sh.d = d;
+        sh.batch = batch;
+        for (int a = 0; a < d; ++a) {
+            sh.in_ext[a] = ext[a];
+            sh.out_ext[a] = ext[a];
+            sh.map[a] = nullptr;
+        }
+        return sh;
+    };
+
     const void* src = x.untyped_data();
+    if (pre_k != nullptr && !fuse_pre && !pre_before_fft && !p->steps.empty()) {
+        const size_t in_bytes = size_t(batch) * size_t(prod(p->kin, d)) * sizeof(cuDoubleComplex);
+        auto sp = scratch.Allocate(in_bytes);
+        if (!sp.has_value()) return err("scratch allocation (pre-phase)");
+        const RemapShape id_in = make_id_remap(p->kin);
+        launch_remap_phase(src, *sp, id_in, 1.0, 0.0, pre_k, pre_stride,
+                           p->inv_n[0], p->inv_n[1], p->inv_n[2],
+                           p->in_pos[0], p->in_pos[1], p->in_pos[2], stream);
+        if (cudaPeekAtLastError() != cudaSuccess) return err("kernel launch (pre-phase)");
+        src = *sp;
+    }
+
     int which = 0;
     for (size_t i = 0; i < p->steps.size(); ++i) {
         Step& st = p->steps[i];
@@ -698,35 +777,108 @@ static ffi::Error run(cudaStream_t stream, ffi::ScratchAllocator scratch, ffi::A
                 reinterpret_cast<CUstream>(stream), args, nullptr);
             if (cr != CUDA_SUCCESS) return err("pair launch: " + rtc::err_string(cr));
         } else if (st.kind == Step::kRemap) {
-            launch_remap(src, dst, st.remap, st.sr, st.si, stream);
-        } else if (st.fft == 0) {
-            if (src != dst &&
-                cudaMemcpyAsync(dst, src, size_t(batch) * prod(st.in_ext, d) * sizeof(cuDoubleComplex),
-                                cudaMemcpyDeviceToDevice, stream) != cudaSuccess)
-                return err("cudaMemcpyAsync");
+            if (i == 0 && fuse_pre) {
+                const int32_t* pm[3] = {
+                    st.remap.map[0] ? nullptr : p->in_pos[0],
+                    st.remap.map[1] ? nullptr : p->in_pos[1],
+                    st.remap.map[2] ? nullptr : p->in_pos[2],
+                };
+                launch_remap_phase(src, dst, st.remap, st.sr, st.si, pre_k, pre_stride,
+                                   p->inv_n[0], p->inv_n[1], p->inv_n[2],
+                                   pm[0], pm[1], pm[2], stream);
+            } else if (last && fuse_post) {
+                launch_remap_phase(src, dst, st.remap, st.sr, st.si, post_k, post_stride,
+                                   p->inv_n[0], p->inv_n[1], p->inv_n[2],
+                                   p->out_pos[0], p->out_pos[1], p->out_pos[2], stream);
+            } else {
+                launch_remap(src, dst, st.remap, st.sr, st.si, stream);
+            }
         } else {
-            const auto dir = p->sign < 0 ? CUFFT_FORWARD : CUFFT_INVERSE;
-            cufftHandle h = st.fft;
-            if (cufftSetStream(h, stream) != CUFFT_SUCCESS) return err("cufftSetStream");
-            if (st.work > 0 && cufftSetWorkArea(h, work) != CUFFT_SUCCESS) return err("cufftSetWorkArea");
-            auto* in = const_cast<cufftDoubleComplex*>(static_cast<const cufftDoubleComplex*>(src));
-            auto* out = static_cast<cufftDoubleComplex*>(dst);
-            for (int64_t l = 0; l < st.loops; ++l) {
-                if (cufftExecZ2Z(h, in + l * st.loop_stride, out + l * st.loop_stride, dir) !=
-                    CUFFT_SUCCESS)
-                    return err("cufftExecZ2Z");
+            if (i == 0 && pre_before_fft) {
+                const RemapShape id_in = make_id_remap(p->kin);
+                launch_remap_phase(src, dst, id_in, 1.0, 0.0, pre_k, pre_stride,
+                                   p->inv_n[0], p->inv_n[1], p->inv_n[2],
+                                   p->in_pos[0], p->in_pos[1], p->in_pos[2], stream);
+                if (cudaPeekAtLastError() != cudaSuccess) return err("kernel launch (pre-phase)");
+                src = dst;
+            }
+            if (st.fft == 0) {
+                if (src != dst &&
+                    cudaMemcpyAsync(dst, src, size_t(batch) * prod(st.in_ext, d) * sizeof(cuDoubleComplex),
+                                    cudaMemcpyDeviceToDevice, stream) != cudaSuccess)
+                    return err("cudaMemcpyAsync");
+            } else {
+                const auto dir = p->sign < 0 ? CUFFT_FORWARD : CUFFT_INVERSE;
+                cufftHandle h = st.fft;
+                if (cufftSetStream(h, stream) != CUFFT_SUCCESS) return err("cufftSetStream");
+                if (st.work > 0 && cufftSetWorkArea(h, work) != CUFFT_SUCCESS) return err("cufftSetWorkArea");
+                auto* in = const_cast<cufftDoubleComplex*>(static_cast<const cufftDoubleComplex*>(src));
+                auto* out = static_cast<cufftDoubleComplex*>(dst);
+                for (int64_t l = 0; l < st.loops; ++l) {
+                    if (cufftExecZ2Z(h, in + l * st.loop_stride, out + l * st.loop_stride, dir) !=
+                        CUFFT_SUCCESS)
+                        return err("cufftExecZ2Z");
+                }
             }
         }
         if (cudaPeekAtLastError() != cudaSuccess) return err("kernel launch");
         src = dst;
         which ^= 1;
     }
-    if (p->steps.empty() &&
-        cudaMemcpyAsync(y->untyped_data(), x.untyped_data(), size_t(batch) * prod(kin.begin(), d) *
-                                                                 sizeof(cuDoubleComplex),
-                        cudaMemcpyDeviceToDevice, stream) != cudaSuccess)
-        return err("cudaMemcpyAsync");
+    if (p->steps.empty()) {
+        if (pre_k != nullptr) {
+            const RemapShape id_in = make_id_remap(p->kin);
+            launch_remap_phase(x.untyped_data(), y->untyped_data(), id_in, 1.0, 0.0, pre_k, pre_stride,
+                               p->inv_n[0], p->inv_n[1], p->inv_n[2],
+                               p->in_pos[0], p->in_pos[1], p->in_pos[2], stream);
+            if (cudaPeekAtLastError() != cudaSuccess) return err("kernel launch (pre-phase)");
+        } else if (cudaMemcpyAsync(y->untyped_data(), x.untyped_data(),
+                                   size_t(batch) * prod(kin.begin(), d) * sizeof(cuDoubleComplex),
+                                   cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+            return err("cudaMemcpyAsync");
+        }
+    }
+    if (post_k != nullptr && !fuse_post) {
+        const RemapShape id_out = make_id_remap(p->kout);
+        launch_remap_phase(y->untyped_data(), y->untyped_data(), id_out, 1.0, 0.0, post_k, post_stride,
+                           p->inv_n[0], p->inv_n[1], p->inv_n[2],
+                           p->out_pos[0], p->out_pos[1], p->out_pos[2], stream);
+        if (cudaPeekAtLastError() != cudaSuccess) return err("kernel launch (post-phase)");
+    }
     return ffi::Error::Success();
+}
+
+static ffi::Error run(cudaStream_t stream, ffi::ScratchAllocator scratch, ffi::AnyBuffer x,
+                      ffi::RemainingArgs rest, ffi::Result<ffi::AnyBuffer> y, ffi::Span<const int64_t> n,
+                      ffi::Span<const int64_t> kin, ffi::Span<const int64_t> kout,
+                      ffi::Span<const int64_t> in_idx, ffi::Span<const int64_t> out_idx,
+                      ffi::Span<const int64_t> sup_in, ffi::Span<const int64_t> sup_out,
+                      ffi::Span<const int64_t> gemm, ffi::Span<const double> scale,
+                      ffi::Span<const int64_t> order, int64_t sign, std::string_view mathdx_root,
+                      std::string_view cubin_dir) {
+    const int d = int(n.size());
+    auto xd = x.dimensions();
+    if (d < 1 || d > 3 || int(xd.size()) < d) return bad("1 to 3 trailing transform axes");
+    int64_t batch = 1;
+    for (size_t i = 0; i + d < xd.size(); ++i) batch *= xd[i];
+    const double *pre_k = nullptr, *post_k = nullptr;
+    int64_t pre_stride = 1, post_stride = 1;
+    if (rest.size() == 1) {
+        auto b = rest.get<ffi::AnyBuffer>(0);
+        if (!b.has_value()) return b.error();
+        if (auto e = parse_phase_buf(*b, d, batch, &post_k, &post_stride); e.failure()) return e;
+    } else if (rest.size() == 2) {
+        auto b0 = rest.get<ffi::AnyBuffer>(0);
+        if (!b0.has_value()) return b0.error();
+        auto b1 = rest.get<ffi::AnyBuffer>(1);
+        if (!b1.has_value()) return b1.error();
+        if (auto e = parse_phase_buf(*b0, d, batch, &pre_k, &pre_stride); e.failure()) return e;
+        if (auto e = parse_phase_buf(*b1, d, batch, &post_k, &post_stride); e.failure()) return e;
+    } else if (rest.size() > 2) {
+        return bad("expected at most 2 optional phase buffers");
+    }
+    return run_impl(stream, std::move(scratch), x, pre_k, pre_stride, post_k, post_stride, y, n, kin, kout,
+                    in_idx, out_idx, sup_in, sup_out, gemm, scale, order, sign, mathdx_root, cubin_dir);
 }
 
 }  // namespace lorrax_ffi::fourier_plan
@@ -739,8 +891,8 @@ static ffi::Error run_no_pair(cudaStream_t stream, ffi::ScratchAllocator scratch
                               ffi::Span<const int64_t> sup_in, ffi::Span<const int64_t> sup_out,
                               ffi::Span<const int64_t> gemm, ffi::Span<const double> scale,
                               ffi::Span<const int64_t> order, int64_t sign) {
-    return run(stream, std::move(scratch), x, y, n, kin, kout, in_idx, out_idx, sup_in, sup_out, gemm, scale,
-               order, sign, "", "");
+    return run_impl(stream, std::move(scratch), x, nullptr, 1, nullptr, 1, y, n, kin, kout, in_idx, out_idx,
+                    sup_in, sup_out, gemm, scale, order, sign, "", "");
 }
 }  // namespace lorrax_ffi::fourier_plan
 
@@ -769,6 +921,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Ctx<xla::ffi::PlatformStream<cudaStream_t>>()
         .Ctx<xla::ffi::ScratchAllocator>()
         .Arg<xla::ffi::AnyBuffer>()
+        .RemainingArgs()
         .Ret<xla::ffi::AnyBuffer>()
         .Attr<xla::ffi::Span<const int64_t>>("n")
         .Attr<xla::ffi::Span<const int64_t>>("kin")
