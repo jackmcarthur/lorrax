@@ -217,7 +217,7 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
     from functools import partial
     from types import SimpleNamespace
 
-    from common.gvec_fft_box import box_cells_to_miller
+    from common.gvec_fft_box import box_cells_to_miller, refuse_residue_overflow
     from symmetry_maps import CLOSURE_TOL_DEFAULT, invariant_lattice, verify_centroid_orbit_closure
 
     from .refine_descent import refine_points
@@ -268,6 +268,7 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
 
     # descent on the fine invariant lattice; every evaluation at lattice rows
     fine = invariant_lattice(tau)
+    refuse_residue_overflow(fft_grid, fine, "kmeans_cli --refine coulomb")              # int32 phase residues
     avec = np.asarray(wfn.avec, dtype=np.float64) * float(wfn.alat)                  # bohr, rows = a_i
 
     def objective(trial, lattice):
