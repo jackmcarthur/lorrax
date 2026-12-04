@@ -151,7 +151,7 @@ def test_response_bank_distributed_local_batch_zero_allgather_and_fallback(mesh,
     chi = (rng.standard_normal((q, n, n)) + 1j * rng.standard_normal((q, n, n))) * 0.04
     dchi = (rng.standard_normal((q, n, n)) + 1j * rng.standard_normal((q, n, n))) * 0.03
     face = NamedSharding(mesh, P(None, "x", "y"))
-    H, C, D = (jax.device_put(a, face) for a in (h, chi, dchi))
+    H, C, D = (_place(mesh, a, P(None, "x", "y")) for a in (h, chi, dchi))
 
     built = rb._response_programs(mesh, n, "distributed", "auto", pref, False, None)
     dyson, moments, lu = built.bind(ledger)
@@ -168,7 +168,7 @@ def test_response_bank_distributed_local_batch_zero_allgather_and_fallback(mesh,
     wc_got = prog.finish((H, C), exe(H, C))
     x = pref * (h @ chi @ h)
     wc_ref = h @ np.linalg.solve(np.eye(n)[None] - x, x) @ h
-    np.testing.assert_allclose(np.asarray(wc_got), wc_ref, rtol=1e-12, atol=1e-13)
+    np.testing.assert_allclose(_gather(wc_got), wc_ref, rtol=1e-12, atol=1e-13)
 
     # Slope: local-batch variant, ZERO all-gather in HLO, <= 1e-12 parity.
     s_prog = slope.resolve(H, wc_got, D)
@@ -178,7 +178,7 @@ def test_response_bank_distributed_local_batch_zero_allgather_and_fallback(mesh,
     sl_got = s_prog.finish((H, wc_got, D), s_exe(H, wc_got, D))
     w_full = wc_ref + h @ h
     sl_ref = w_full @ (pref * dchi) @ w_full
-    np.testing.assert_allclose(np.asarray(sl_got), sl_ref, rtol=1e-12, atol=1e-13)
+    np.testing.assert_allclose(_gather(sl_got), sl_ref, rtol=1e-12, atol=1e-13)
 
     # Charge moments: local-batch when room fits, face fallback when room=0.
     m_prog = moments.resolve(H, C, D)
@@ -187,8 +187,8 @@ def test_response_bank_distributed_local_batch_zero_allgather_and_fallback(mesh,
     assert "all-gather" not in m_exe.as_text()
     m1_g, m3_g = m_prog.finish((H, C, D), m_exe(H, C, D))
     b0, b1 = h @ chi @ h, h @ dchi @ h
-    np.testing.assert_allclose(np.asarray(m1_g), 0.5 * (h @ b0 @ h), rtol=1e-12, atol=1e-13)
-    np.testing.assert_allclose(np.asarray(m3_g), 0.5 * (h @ (b1 + b0 @ b0) @ h), rtol=1e-12, atol=1e-13)
+    np.testing.assert_allclose(_gather(m1_g), 0.5 * (h @ b0 @ h), rtol=1e-12, atol=1e-13)
+    np.testing.assert_allclose(_gather(m3_g), 0.5 * (h @ (b1 + b0 @ b0) @ h), rtol=1e-12, atol=1e-13)
 
     ledger.cap = 0
     assert not isinstance(moments.resolve(H, C, D), rb._LocalDysonVariant)

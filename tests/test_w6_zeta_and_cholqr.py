@@ -64,10 +64,16 @@ def _gather(arr) -> np.ndarray:
     return np.asarray(gather_to_host(arr))
 
 
-def _assert_has_chol_qr2(hlo: str) -> None:
+def _assert_has_chol_qr2(hlo: str, lowered_hlo: str | None = None) -> None:
     low = hlo.lower()
     assert ("potrf" in low or "cholesky(" in low), "Missing Cholesky (potrf) op in HLO"
-    assert ("trsm" in low or "triangular-solve(" in low), "Missing triangular solve (trsm) op in HLO"
+    # On XLA:GPU, TriangularSolveExpander lowers small-width (r <= 128) triangular_solve
+    # into block inversion + cuBLAS GEMMs during compile(), so check either compiled HLO
+    # or pre-compile lowered StableHLO for the triangular-solve primitive.
+    src = (lowered_hlo.lower() if lowered_hlo is not None else "") + "\n" + low
+    assert (
+        "trsm" in src or "triangular-solve" in src or "triangular_solve" in src
+    ), "Missing triangular solve (trsm/triangular_solve) op in HLO"
 
 
 def _make_mat_with_svals(rng, m: int, n: int, svals: np.ndarray, *, complex_dtype: bool) -> np.ndarray:
@@ -143,8 +149,9 @@ def test_batched_chol_qr2_accuracy_and_fallbacks(complex_dtype):
     np.testing.assert_allclose(np.asarray(qw) @ np.asarray(rw), wide, rtol=1e-13, atol=1e-13)
 
     # HLO check: Cholesky + triangular-solve on the fast path, guarded conditional for fallback.
-    hlo = qr_q.lower(jnp.asarray(mats[:2])).compile().as_text()
-    _assert_has_chol_qr2(hlo)
+    lowered_qr = qr_q.lower(jnp.asarray(mats[:2]))
+    hlo = lowered_qr.compile().as_text()
+    _assert_has_chol_qr2(hlo, lowered_qr.as_text())
 
 
 # ---------------------------------------------------------------------------
@@ -184,7 +191,8 @@ def test_batched_gram_right_svd_and_rsvd_batch_kernel_parity():
     w_s_dev = _put(w_small, mesh, P(("x", "y"), None, None))
     real_s = _put(np.int32(world - 1), mesh, P())
     rsvd_kern = _rsvd_batch_kernel(mesh, n_small, ell_small)
-    rsvd_exe = rsvd_kern.lower(w_s_dev, real_s).compile()
+    rsvd_lowered = rsvd_kern.lower(w_s_dev, real_s)
+    rsvd_exe = rsvd_lowered.compile()
     s_out, v_out = rsvd_exe(w_s_dev, real_s)
     s_h = np.asarray(jax.device_get(s_out))
     v_h = _gather(v_out)
@@ -194,7 +202,7 @@ def test_batched_gram_right_svd_and_rsvd_batch_kernel_parity():
     assert np.all(s_h[world - 1] == 0.0) and np.all(v_h[world - 1] == 0.0)
     # HLO check: ZERO svd/gesvdbj in _rsvd_batch_kernel, CholQR2 present!
     hlo_rsvd = rsvd_exe.as_text()
-    _assert_has_chol_qr2(hlo_rsvd)
+    _assert_has_chol_qr2(hlo_rsvd, rsvd_lowered.as_text())
     assert "gesvd" not in hlo_rsvd.lower()
 
     # Full _randomized_right_singular_vectors parity with 3-fold degenerate boundary multiplet
@@ -358,11 +366,12 @@ def test_batched_hermitian_subspace_eigh_and_leading_response_directions():
 
     # HLO check: _leading_subspace_batch_kernel uses CholQR2 and ONLY tiny (ell, ell) eigh, NOT (n, n)!
     ell = width + max(32, width // 2)
-    exe_lead = _leading_subspace_batch_kernel(
+    lowered_lead = _leading_subspace_batch_kernel(
         mesh, n, width, ell, float(rcond), 1e-6
-    ).lower(a3_dev, _put(np.int32(world - 1), mesh, P())).compile()
+    ).lower(a3_dev, _put(np.int32(world - 1), mesh, P()))
+    exe_lead = lowered_lead.compile()
     hlo_lead = exe_lead.as_text()
-    _assert_has_chol_qr2(hlo_lead)
+    _assert_has_chol_qr2(hlo_lead, lowered_lead.as_text())
     assert f"c128[{n},{n}]" not in re.findall(r"custom-call.*(?:eigh|heev|syev).*c128\[\d+,\d+\]", hlo_lead)
 
 
@@ -391,7 +400,8 @@ def test_fh_interp_top_block_eigh_cholqr2_parity():
     X0_np = rng.standard_normal((bs, n, b)) + 1j * rng.standard_normal((bs, n, b))
 
     solve = jax.jit(lambda K, X0: top_block_eigh(K, X0, (lo, hi)))
-    exe = solve.lower(jnp.asarray(K_np), jnp.asarray(X0_np)).compile()
+    lowered_solve = solve.lower(jnp.asarray(K_np), jnp.asarray(X0_np))
+    exe = lowered_solve.compile()
     lam, V, _steps, res = exe(jnp.asarray(K_np), jnp.asarray(X0_np))
     assert float(res) <= TOP_BLOCK_TOL
 
@@ -404,7 +414,7 @@ def test_fh_interp_top_block_eigh_cholqr2_parity():
     assert float(np.max(np.abs(resid))) < 1e-10
 
     hlo = exe.as_text()
-    _assert_has_chol_qr2(hlo)
+    _assert_has_chol_qr2(hlo, lowered_solve.as_text())
     assert not re.search(rf"c128\[{bs},{n},{n}\].*negate\(", hlo), hlo
 
 
