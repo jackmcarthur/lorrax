@@ -78,7 +78,9 @@ def _digest(flat):
 def _record_digests(mesh, shape):
     """Carry ``[n_out, q, rows, cols]`` at ``P(None, None, 'x', 'y')`` → one digest per
     (output, q row) ``(px, py, n_out, q)``, so a read of a q span is checked too."""
-    return jax.jit(jax.shard_map(lambda c: _digest(c.reshape(c.shape[0], c.shape[1], -1))[None, None],
+    def _local_digest(c):
+        return _digest(c.reshape(c.shape[0], c.shape[1], -1))[None, None]
+    return jax.jit(jax.shard_map(_local_digest,
                                  mesh=mesh, in_specs=P(None, None, "x", "y"),
                                  out_specs=P("x", "y", None, None), check_vma=False))
 

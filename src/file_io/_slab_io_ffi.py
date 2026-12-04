@@ -45,7 +45,8 @@ from jax import shard_map
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from common.collectives import (barrier as _barrier, device_put_process_local,
-                                device_put_process_local_cached, gather_to_host)
+                                device_put_process_local_cached,
+                                device_put_process_tiles, gather_to_host)
 from common.log import get_logger, message as log_message
 from runtime import debug_print_enabled
 from runtime.padding import authenticate_padded_axis, padded_axis
@@ -1253,10 +1254,9 @@ def _onto_handle_mesh(A: jax.Array, mesh: Mesh, name: str) -> jax.Array:
         f"common.collectives.gather_to_host.  doc: docs/architecture/slab_io.md#contract.")
 
 
-@functools.lru_cache(maxsize=None)
-def _commit_zeros_program(sharding, count):
+def _commit_zeros(sharding, count):
     """``zeros(count, int32)`` at ``sharding``, the commit-state initializer of a write open."""
-    return jax.jit(lambda: jnp.zeros((count,), jnp.int32), out_shardings=sharding)
+    return device_put_process_local_cached(np.zeros((int(count),), dtype=np.int32), sharding)
 
 
 # ---------------------------------------------------------------------------
@@ -1394,11 +1394,10 @@ def _schedule_starts(j, schedule, n):
     return starts
 
 
-@functools.lru_cache(maxsize=None)
 def _piece_counter(mesh):
-    """Piece counter zero, computed on the device (no host-to-device copy)."""
-    return jax.jit(lambda: jnp.zeros((), jnp.int32),
-                   out_shardings=NamedSharding(mesh, P()))
+    """Piece counter zero, cached on device without compiling a zero-input jit."""
+    return device_put_process_local_cached(
+        np.zeros((), dtype=np.int32), NamedSharding(mesh, P()))
 
 
 @functools.lru_cache(maxsize=None)
@@ -1537,7 +1536,7 @@ def _file_order_pieces(A, off, vshape, plan, mesh):
     lead_axis = max((a for a in range(k) if int(vshape[a]) > 1), default=None)
     steps = [lead if a == lead_axis else 1 for a in range(k)]
     schedule = _piece_schedule(k, vshape, steps, rows)
-    j = _piece_counter(mesh)()
+    j = _piece_counter(mesh)
     for idx in itertools.product(*(range(0, int(vshape[a]), steps[a]) for a in range(k))):
         # A short last lead block starts earlier, so every piece has one
         # compiled shape and stays inside the valid extent; the rows it
@@ -2077,14 +2076,13 @@ def _get_read_sm(mesh, partition_spec, *,
     cache hits on repeat invocation.  ``out_struct`` is the rank's block."""
     return _read_sm_cached(mesh, partition_spec, mesh_shape=mesh_shape,
                            axis_count_per_dim=axis_count_per_dim,
-                           axis_flat=axis_flat, out_struct=out_struct)
+                           axis_flat=axis_flat)
 
 
 @functools.lru_cache(maxsize=None)
 def _read_sm_cached(mesh, partition_spec, *, mesh_shape, axis_count_per_dim,
-                    axis_flat, out_struct):
+                    axis_flat):
     from ffi.io import ffi_read_call
-    del out_struct          # the destination's own shape is the block
 
     def _per_rank(dst_local):
         return ffi_read_call(
@@ -2096,19 +2094,39 @@ def _read_sm_cached(mesh, partition_spec, *, mesh_shape, axis_count_per_dim,
     return jax.jit(sm_bare, donate_argnums=(0,))
 
 
+#: Per-rank local byte ceiling below which read destinations are allocated via
+#: fresh per-shard ``device_put_process_tiles`` (zero XLA compiles, fresh
+#: donatable device buffers) instead of compiling a dedicated zero-fill kernel.
+_DEST_HOST_ZERO_BYTES = 4 << 20
+
+
 @functools.lru_cache(maxsize=None)
 def _get_destinations(mesh, specs, shapes, dtypes):
     """ONE dispatch allocating the read destinations (zeros) of a call.
 
     The read handlers write each destination whole (staging is zeroed, then
-    copied in full), so the fill only gives XLA a buffer to donate; it moves
-    no host data (no placement).  Input-free, so each buffer's address is
-    known as soon as it is allocated: ``unsafe_buffer_pointer`` does not wait
-    on device work (measured, MI250X: 0.02 ms beside 156 ms of queued compute;
-    lane slabmr pointer study)."""
+    copied in full), so the fill only gives XLA a buffer to donate.  Small
+    per-rank destinations (<= ``_DEST_HOST_ZERO_BYTES``) allocate fresh
+    local-shard buffers directly without compiling an XLA zero kernel; larger
+    slabs fill on device with zero host RAM copy.  Either way each buffer's
+    address is ready immediately for ``unsafe_buffer_pointer``.
+    """
     shardings = tuple(NamedSharding(mesh, s) for s in specs)
-    return jax.jit(lambda: tuple(jnp.zeros(sh, dt) for sh, dt in zip(shapes, dtypes)),
-                   out_shardings=shardings)
+    local_shapes = tuple(shd.shard_shape(sh) for shd, sh in zip(shardings, shapes))
+    np_dtypes = tuple(np.dtype(dt) for dt in dtypes)
+    local_bytes = sum(math.prod(ls) * dt.itemsize for ls, dt in zip(local_shapes, np_dtypes))
+    if local_bytes <= _DEST_HOST_ZERO_BYTES:
+        def _alloc_local_zeros():
+            return tuple(
+                device_put_process_tiles(
+                    sh, shd, lambda _idx, s=ls, d=dt: np.zeros(s, d))
+                for sh, shd, ls, dt in zip(shapes, shardings, local_shapes, np_dtypes))
+        return _alloc_local_zeros
+
+    def _alloc_device_zeros():
+        return tuple(jnp.zeros(sh, dt) for sh, dt in zip(shapes, dtypes))
+
+    return jax.jit(_alloc_device_zeros, out_shardings=shardings)
 
 
 def _local_address(a) -> int:
@@ -2192,21 +2210,29 @@ def _disjoint_waves(batch):
     return aliases, waves
 
 
-@functools.lru_cache(maxsize=None)
 def _get_read_multi_sm(mesh, partition_spec, *, mesh_shape, axis_count_per_dim,
                        axis_flat, out_structs):
     """N reads in ONE ``PhdfReadMulti`` handler into N donated destinations;
     returns ``(*outs, done)``.
 
-    Keyed on geometry only (the ctx, dataset ids, origins and destination
-    addresses are the posted control), so a constructor's rounds share one
-    executable.  ``done`` is one element per rank sliced from the largest
+    Keyed on geometry and ``(n, big)`` only (the ctx, dataset ids, origins and
+    destination addresses are the posted control), so a constructor's rounds share
+    one executable.  ``done`` is one element per rank sliced from the largest
     output in the same program: ready exactly when the rank's read has landed,
     holding none of its bytes (the k-chunk union reader's token, ``ffi.io``).
     """
-    from ffi.io import ffi_read_multi_call
     n = len(out_structs)
     big = max(range(n), key=lambda i: math.prod(out_structs[i].shape))
+    return _read_multi_sm_cached(
+        mesh, partition_spec, mesh_shape=mesh_shape,
+        axis_count_per_dim=axis_count_per_dim, axis_flat=axis_flat,
+        n=n, big=big)
+
+
+@functools.lru_cache(maxsize=None)
+def _read_multi_sm_cached(mesh, partition_spec, *, mesh_shape, axis_count_per_dim,
+                          axis_flat, n, big):
+    from ffi.io import ffi_read_multi_call
 
     def _per_rank(*dsts):
         outs = ffi_read_multi_call(
@@ -2725,8 +2751,8 @@ class _FfiBackend(_DatasetGeometry):
             # element; every other rank participates with an empty slab.
             count = int(mesh.size)
             sharding = NamedSharding(mesh, P(tuple(mesh.axis_names)))
-            # Made on device (a compiled constant): no host table per open.
-            pending = _commit_zeros_program(sharding, count)()
+            # Cached tiny device constant: no per-open compile or host table.
+            pending = _commit_zeros(sharding, count)
             try:
                 self.write_slab(COMMIT_STATE, pending)
                 self._drain_pending()
@@ -3397,7 +3423,7 @@ class _FfiBackend(_DatasetGeometry):
         result, = _get_destinations(mesh, (spec,), (tuple(int(s) for s in shape),),
                                     (jnp.dtype(dtype),))()
         schedule = _piece_schedule(k, vshape, steps, rows)
-        j = _piece_counter(mesh)()
+        j = _piece_counter(mesh)
         with _large_read_progress(self.path, name,
                 global_bytes=math.prod(shape) * jnp.dtype(dtype).itemsize,
                 local_bytes=math.prod(shape) * jnp.dtype(dtype).itemsize // p) as watch:

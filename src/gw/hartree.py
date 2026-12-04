@@ -305,7 +305,7 @@ def direct_field_matrices(wfn, sym, meta, *, truncation_2d: bool,
     projections = []
     sym_perm = sym.fft_grid_pullback(sym.active_symmetry_rows, grid)
     with timing.section("vh_rho"):
-        rho_r = jnp.asarray(rho_from_wfns(
+        rho_r = rho_from_wfns(
             psi_G, occ, kweights, mesh=mesh, box_index=box_index,
             fft_grid=grid, cell_volume=float(wfn.cell_volume),
             spin_degeneracy=f_spin,
@@ -313,7 +313,9 @@ def direct_field_matrices(wfn, sym, meta, *, truncation_2d: bool,
             charge_nspinor=(charge_ns if bispinor else None),
             sym=sym,
             sym_perm=sym_perm,
-            projection_receipt_fn=projections.append), dtype=jnp.float64)
+            projection_receipt_fn=projections.append)
+        if not (isinstance(rho_r, jax.Array) and rho_r.dtype == jnp.float64):
+            rho_r = jnp.asarray(rho_r, dtype=jnp.float64)
     del sym_perm
 
     if with_transverse:
@@ -378,11 +380,13 @@ def direct_field_matrices(wfn, sym, meta, *, truncation_2d: bool,
     # rank-invariant.  Revisit only above N_r ≈ 1e8.
     expected_electrons = (f_spin * float(nocc) if exact_unit_occupations
                           else float(wfn.num_electrons))
-    V_H_r = jnp.asarray(build_hartree_potential(
+    V_H_r = build_hartree_potential(
         rho_r, wfn,
         truncation_2d=bool(truncation_2d),
         expected_electrons=expected_electrons,
-    ), dtype=jnp.float64)
+    )
+    if not (isinstance(V_H_r, jax.Array) and V_H_r.dtype == jnp.float64):
+        V_H_r = jnp.asarray(V_H_r, dtype=jnp.float64)
     del rho_r
 
     # ---- 3. ⟨mk|V_H|nk⟩: ONE k-scan over the STAR WEDGE ----

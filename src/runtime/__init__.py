@@ -1667,25 +1667,31 @@ def nccl_warmup(mesh_xy) -> None:
     """
     import jax
     import jax.numpy as jnp
+    import numpy as np
     if jax.process_count() <= 1:
         return
     from jax.sharding import NamedSharding, PartitionSpec as P
+    from common.collectives import device_put_process_local
     # Each (axis_spec) shape below has its reduction emit a distinct NCCL
     # communicator at XLA lower time.  ``jnp.sum`` on an array sharded
     # over the given axes lowers to the right psum; ``jax.lax.psum`` isn't
     # callable from top-level jit (needs shard_map/pmap context), so we
-    # route the warmup through the implicit-reduction path instead.
-    shape2d = tuple(mesh_xy.shape[ax] for ax in mesh_xy.axis_names)
+    # route all three cliques through ONE fused jit over pre-placed arrays
+    # (1 compile + 1 sync instead of 6 compiles + 3 syncs).
+    shape2d = tuple(int(mesh_xy.shape[ax]) for ax in mesh_xy.axis_names)
     warm_specs = [(shape2d, P(*mesh_xy.axis_names))]       # full-mesh psum
     for ax in mesh_xy.axis_names:
         n_ax = int(mesh_xy.shape[ax])
         warm_specs.append(((n_ax,), P(ax)))                # per-axis psum
-    for shape, spec in warm_specs:
-        sharding = NamedSharding(mesh_xy, spec)
-        # Born sharded: a single-device ``ones`` resharded onto the mesh would
-        # lower JAX's shard slicer once per shape (common.jax_compile_cache).
-        x = jnp.ones(shape, dtype=jnp.float64, device=sharding)
-        _ = jax.jit(jnp.sum)(x).block_until_ready()
+    arrs = tuple(
+        device_put_process_local(np.ones(shape, dtype=np.float64),
+                                 NamedSharding(mesh_xy, spec))
+        for shape, spec in warm_specs)
+
+    def _warm_nccl_cliques(*xs):
+        return tuple(jnp.sum(x) for x in xs)
+
+    jax.block_until_ready(jax.jit(_warm_nccl_cliques)(*arrs))
 
 
 def _gpu_is_present() -> bool:
@@ -1962,7 +1968,10 @@ class RuntimeStack:
         # (facts["mesh_shape"]), not the report.
         self.facts["mesh_shape"] = self.mesh_shape
         self.facts["mesh_axes"] = tuple(self.mesh.axis_names)
-        self.facts["linalg"] = _linalg_facts(self.mesh)
+        if isinstance(self.facts, _StartupFacts):
+            self.facts.set_lazy("linalg", lambda m=self.mesh: _linalg_facts(m))
+        else:
+            self.facts["linalg"] = _linalg_facts(self.mesh)
         self.report = tuple(
             format_startup_report(self.facts) if debug_print_enabled()
             else format_production_startup_report(self.facts))
@@ -3033,6 +3042,48 @@ def _ffi_library_facts(platform_key: str) -> dict:
                 "env_value": None}
 
 
+class _StartupFacts(dict):
+    """Startup facts dict with on-demand resolvers for verbose-only probes.
+
+    Production startup (:func:`format_production_startup_report`) never reads
+    ``facts["linalg"]`` (importing ``distrib_la`` and probing backends costs
+    ~5 s on shared filesystems).  Verbose mode (:func:`format_startup_report`)
+    and any direct ``facts["linalg"]`` / ``facts.get("linalg")`` caller
+    materializes it transparently on first read, while ``dict(facts)`` copies
+    eager fields without paying the deferred import.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._lazy: dict = {}
+
+    def set_lazy(self, key: str, resolver) -> None:
+        super().pop(key, None)
+        self._lazy[key] = resolver
+
+    def _materialize(self, key: str):
+        val = self._lazy.pop(key)()
+        super().__setitem__(key, val)
+        return val
+
+    def __getitem__(self, key):
+        if key in self._lazy:
+            return self._materialize(key)
+        return super().__getitem__(key)
+
+    def get(self, key, default=None):
+        if key in self._lazy:
+            return self._materialize(key)
+        return super().get(key, default)
+
+    def __contains__(self, key):
+        return key in self._lazy or super().__contains__(key)
+
+    def __setitem__(self, key, value):
+        self._lazy.pop(key, None)
+        super().__setitem__(key, value)
+
+
 def collect_startup_facts(mesh, *, cache_error: str | None = None) -> dict:
     """Everything the startup report states, read from the live process.
 
@@ -3049,7 +3100,7 @@ def collect_startup_facts(mesh, *, cache_error: str | None = None) -> dict:
     import jax
     import jaxlib
 
-    f: dict = {}
+    f: dict = _StartupFacts()
     f["demotions"] = list(_DEMOTIONS)
     f["distributed_form"] = (_DISTRIBUTED_FORM[-1] if _DISTRIBUTED_FORM else
                              "jax.distributed was already initialised earlier "
@@ -3174,7 +3225,7 @@ def collect_startup_facts(mesh, *, cache_error: str | None = None) -> dict:
                               "no_library": True,
                               "reason": "LORRAX has no leg for this platform"})
     f["ffi_dials"] = _ffi_dial_facts()
-    f["linalg"] = _linalg_facts(mesh)
+    f.set_lazy("linalg", lambda m=mesh: _linalg_facts(m))
 
     # -- threads, cache, guards -------------------------------------------
     blas_auto = default_blas_threads()

@@ -1202,12 +1202,8 @@ def _sigma_output_fields(
     sig_h_scalar = sigma_result.v_h_scalar_kij_ry
     h_transverse = sigma_result.h_transverse_kij_ry
     sig_x   = sigma_result.sigma_x_kij_ry
-    sig_sx  = (sigma_result.sigma_sx_kij_ry
-               if sigma_result.sigma_sx_kij_ry is not None
-               else jnp.zeros_like(sig_x))
-    sig_coh = (sigma_result.sigma_coh_kij_ry
-               if sigma_result.sigma_coh_kij_ry is not None
-               else jnp.zeros_like(sig_x))
+    sig_sx  = sigma_result.sigma_sx_kij_ry
+    sig_coh = sigma_result.sigma_coh_kij_ry
     photon_head_sigma_diag_tskn_ry = (
         sigma_result.photon_head_sigma_diag_tskn_ry)
     photon_head_sigma_basis = sigma_result.photon_head_sigma_basis
@@ -1395,10 +1391,19 @@ def _sigma_diagnostic_fields(
                            else charge_head + head_at_dft_ry)
         if charge_head is not None:
             head_sigma_split_skn_ry[0] += charge_head
-    sig_sx_diag_ry = static_sigma_diag_to_host(sig_sx, mesh_xy)
-    sig_coh_diag_ry = static_sigma_diag_to_host(sig_coh, mesh_xy)
+    _zero_diag = (
+        np.zeros(tuple(np.shape(enk_dft)), dtype=np.complex128)
+        if (sig_sx is None or sig_coh is None) else None)
+    sig_sx_diag_ry = (
+        _zero_diag.copy() if sig_sx is None
+        else static_sigma_diag_to_host(sig_sx, mesh_xy))
+    sig_coh_diag_ry = (
+        _zero_diag.copy() if sig_coh is None
+        else static_sigma_diag_to_host(sig_coh, mesh_xy))
     sig_h_diag_ry = static_sigma_diag_to_host(sig_h, mesh_xy)
-    sig_h_scalar_diag_ry = static_sigma_diag_to_host(sig_h_scalar, mesh_xy)
+    sig_h_scalar_diag_ry = (
+        sig_h_diag_ry if sig_h_scalar is sig_h
+        else static_sigma_diag_to_host(sig_h_scalar, mesh_xy))
     h_transverse_diag_ry = (
         None if h_transverse is None
         else static_sigma_diag_to_host(h_transverse, mesh_xy))

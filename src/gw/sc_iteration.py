@@ -5092,6 +5092,16 @@ def _seed_sha256(path):
     return rank0_transaction(path, stage="sc.seed_digest", write=digest, return_value=True)
 
 
+@_functools.lru_cache(maxsize=16)
+def _fit_band_carrier_fn(ndim: int, nb: int, nb_pad: int, sharding):
+    pad = [(0, 0)] * (ndim - 2) + [(0, nb_pad - nb)] * 2
+
+    def _fit(v):
+        return jnp.pad(v[..., :nb, :nb], pad)
+
+    return jax.jit(_fit, out_shardings=sharding)
+
+
 def _fit_band_carrier(a, nb, nb_pad, sharding):
     """``a`` on the (nb_pad, nb_pad) band carrier of its last two axes.
 
@@ -5101,8 +5111,7 @@ def _fit_band_carrier(a, nb, nb_pad, sharding):
     """
     if tuple(a.shape[-2:]) == (nb_pad, nb_pad):
         return a
-    pad = [(0, 0)] * (a.ndim - 2) + [(0, nb_pad - nb)] * 2
-    return jax.jit(lambda v: jnp.pad(v[..., :nb, :nb], pad), out_shardings=sharding)(a)
+    return _fit_band_carrier_fn(int(a.ndim), int(nb), int(nb_pad), sharding)(a)
 
 
 def retire_sc_checkpoint(input_dir):

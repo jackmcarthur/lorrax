@@ -68,7 +68,9 @@ class PPMBuildResult:
 
 @lru_cache(maxsize=2)
 def _residue_program(space):
-    return jax.jit(lambda b, d: b + d if space == "cond" else b - d)
+    def _branch_residue(b, d):
+        return b + d if space == "cond" else b - d
+    return jax.jit(_branch_residue)
 
 
 def _residue_for_space(space: str, B_q, B_odd_q=None, *, mesh_xy):
@@ -123,14 +125,16 @@ def _diagonal_of_cube_fn(mesh_xy):
 
 @lru_cache(maxsize=8)
 def _diagonal_sum_fn(mesh_xy):
-    return jax.jit(lambda values: jnp.sum(values, axis=-1),
-                   out_shardings=NamedSharding(mesh_xy, P()))
+    def _sum_diag_slots(values):
+        return jnp.sum(values, axis=-1)
+    return jax.jit(_sum_diag_slots, out_shardings=NamedSharding(mesh_xy, P()))
 
 
 @lru_cache(maxsize=8)
 def _diagonal_slots_read_fn(mesh_xy):
-    return jax.jit(lambda values, s, k, n: jnp.sum(values, axis=-1)[s, k, n],
-                   out_shardings=NamedSharding(mesh_xy, P()))
+    def _read_diag_slots(values, s, k, n):
+        return jnp.sum(values, axis=-1)[s, k, n]
+    return jax.jit(_read_diag_slots, out_shardings=NamedSharding(mesh_xy, P()))
 
 
 @dataclass(frozen=True)
@@ -419,7 +423,9 @@ class OnShellSigma:
 
 @lru_cache(maxsize=8)
 def _on_shell_difference_fn(mesh_xy):
-    return jax.jit(lambda a, b: a - b,
+    def _on_shell_diff(a, b):
+        return a - b
+    return jax.jit(_on_shell_diff,
                    out_shardings=NamedSharding(mesh_xy, P(None, None, "x", "y")))
 
 
@@ -604,7 +610,11 @@ def _on_shell_static_term_fn(mesh_xy, n_table):
 @lru_cache(maxsize=8)
 def _on_shell_sum_fn(mesh_xy):
     spec = NamedSharding(mesh_xy, P(None, None, "x", "y"))
-    return jax.jit(lambda a, b: None if a is None else a + b, out_shardings=spec)
+
+    def _on_shell_add(a, b):
+        return None if a is None else a + b
+
+    return jax.jit(_on_shell_add, out_shardings=spec)
 
 
 def add_on_shell_term(point: OnShellSigma, term) -> OnShellSigma:
@@ -629,7 +639,11 @@ def _add_term_slots_fn(mesh_xy, ndim=3):
     term's, 3 (one ω-independent term) or 4 (one per ω)."""
     term_slots = band_diagonal_slots(mesh_xy, ndim)
     lead = (None,) * (4 - ndim)
-    return jax.jit(lambda slots, term: slots + term_slots(term)[lead],
+
+    def _add_slots(slots, term):
+        return slots + term_slots(term)[lead]
+
+    return jax.jit(_add_slots,
                    out_shardings=NamedSharding(mesh_xy, P(None, None, "x", "y")))
 
 
@@ -872,7 +886,9 @@ def _sigma_state_program(consume):
 @lru_cache(maxsize=2)
 def _support_correlation_program(consume):
     """Wc = W - V, transferring an owned screened support when requested."""
-    return jax.jit(lambda w, v: w - v, donate_argnums=(0,) if consume else ())
+    def _subtract_bare(w, v):
+        return w - v
+    return jax.jit(_subtract_bare, donate_argnums=(0,) if consume else ())
 
 
 def _require_owned_ppm_supports(W0, Wprobe, V):
@@ -1394,7 +1410,9 @@ def _ppm_single_pole_program():
     Eager newaxis/reshape creates another whole field. This donated bitcast
     reuses the input buffer; the caller rebinds each field before the next.
     """
-    return jax.jit(lambda a: a[None], donate_argnums=(0,))
+    def _expand_pole_axis(a):
+        return a[None]
+    return jax.jit(_expand_pole_axis, donate_argnums=(0,))
 
 
 def _add_static_ppm_term(
@@ -1415,8 +1433,9 @@ def _add_static_ppm_term(
 def _add_static_term_fn(sharding, donate):
     """``sigma + term``, an ω-independent term broadcast over omega; ``donate``: in the
     point's buffer."""
-    return jax.jit(lambda sigma, term: sigma + (term if term.ndim == sigma.ndim
-                                                else term[None, ...]),
+    def _add_static_term(sigma, term):
+        return sigma + (term if term.ndim == sigma.ndim else term[None, ...])
+    return jax.jit(_add_static_term,
                    out_shardings=sharding,
                    donate_argnums=(0,) if donate else ())
 
@@ -2082,8 +2101,13 @@ def _window_block_fn(mesh_xy, b_lo, n_a, ndim):
     win = slice(int(b_lo), int(b_lo) + int(n_a))
     rep = NamedSharding(mesh_xy, P())
     if int(ndim) == 4:
-        return jax.jit(lambda a: a[:, :, win, win], out_shardings=rep)
-    return jax.jit(lambda a: a[:, win, win], out_shardings=rep)
+        def _slice_win4(a):
+            return a[:, :, win, win]
+        return jax.jit(_slice_win4, out_shardings=rep)
+
+    def _slice_win3(a):
+        return a[:, win, win]
+    return jax.jit(_slice_win3, out_shardings=rep)
 
 
 def _head_branch_rows(head, table_ry, win):
