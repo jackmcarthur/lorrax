@@ -725,14 +725,15 @@ def test_gw_init_flush_skips_os_sync_and_in_memory_zeta(tmp_path):
         assert fsync_mock.call_count == 0
         assert barrier_mock.call_count == 0
 
-        # Disk-backed scalar zeta -> targeted fsync on zeta_q.h5 + barrier, never os.sync().
+        # Disk-backed scalar zeta -> targeted fsync on rank 0 + barrier, never os.sync().
+        is_r0 = jax.process_index() == 0
         gw_init._flush_zeta_files_if_disk(str(disk_zeta), cfg_scalar)
-        assert fsync_mock.call_count == 1
+        assert fsync_mock.call_count == (1 if is_r0 else 0)
         assert barrier_mock.call_count == 1
 
-        # Disk-backed bispinor zeta -> targeted fsync on zeta_q.h5 + existing zeta_q_mu1.h5.
+        # Disk-backed bispinor zeta -> targeted fsync on rank 0 (zeta_q.h5 + zeta_q_mu1.h5).
         gw_init._flush_zeta_files_if_disk(str(disk_zeta), cfg_bispinor)
-        assert fsync_mock.call_count == 3
+        assert fsync_mock.call_count == (3 if is_r0 else 0)
         assert barrier_mock.call_count == 2
 
     sync_guard.assert_not_called()
