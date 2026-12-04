@@ -40,7 +40,7 @@ consumers only.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import partial
+from functools import lru_cache, partial
 import hashlib
 import time
 
@@ -539,18 +539,255 @@ def _node_interp(node_indices, nodal, *, meta, wfn, nspinor: int,
 QUADRATURE_BLOCK_BYTES = 1 << 26
 
 
+_PRICED_EXECUTABLES: dict = {}
+
+
 def _run_priced(label, fn, operands, mesh):
-    """Compile, admit and execute the same sharded stage beside its inputs."""
+    """Compile once per (fn, operand layout), admit and execute beside inputs."""
     from common.gpu_utils import device_budget_bytes
     from lxkit import memory
     from runtime.aot_memory import agreed_chunk, compiled_new_bytes
     device_budget_bytes()
-    executable = fn.lower(*operands).compile()
-    new = -agreed_chunk(-compiled_new_bytes(executable))
+    key = (fn, tuple((tuple(a.shape), str(a.dtype), getattr(a, "sharding", None))
+                     for a in jax.tree.leaves(operands)))
+    cached = _PRICED_EXECUTABLES.get(key)
+    if cached is None:
+        executable = fn.lower(*operands).compile()
+        new = -agreed_chunk(-compiled_new_bytes(executable))
+        cached = _PRICED_EXECUTABLES[key] = (executable, new)
+    executable, new = cached
     memory.admit(label, (("mesh stage", memory.Price(
         xla=memory.Term(0.0, new * int(mesh.size), label),
         ranks=int(mesh.size), label=label)),), memory.room())
     return executable(*operands)
+
+
+@lru_cache(maxsize=None)
+def _mul_last_axis(mesh: Mesh, spec: P):
+    return jax.jit(jnp.multiply, out_shardings=NamedSharding(mesh, spec))
+
+
+@lru_cache(maxsize=None)
+def _transpose_partner_kernel(mesh: Mesh, in_spec: P, out_spec: P):
+    from common.collectives import to_transpose_partner
+    p = int(mesh.shape['x'])
+    fn = shard_map(partial(to_transpose_partner, p=p), mesh=mesh,
+                   in_specs=in_spec, out_specs=out_spec, check_vma=False)
+    return jax.jit(fn, out_shardings=NamedSharding(mesh, out_spec))
+
+
+@lru_cache(maxsize=None)
+def _panel_matmul_kernel(mesh: Mesh, transa: str = 'N', transb: str = 'N'):
+    from distrib_la import panel_matmul
+    from runtime.tiles import TILE_BYTES
+    return jax.jit(
+        partial(panel_matmul, mesh=mesh, panel_bytes=TILE_BYTES,
+                transa=transa, transb=transb),
+        out_shardings=NamedSharding(mesh, P(None, 'x', 'y')))
+
+
+def _scale_inv_sqrt(z, v):
+    return z * v[:, None, :] ** -0.5
+
+
+@lru_cache(maxsize=None)
+def _scale_inv_sqrt_kernel(mesh: Mesh):
+    return jax.jit(_scale_inv_sqrt,
+                   out_shardings=NamedSharding(mesh, P(None, 'x', 'y')))
+
+
+@lru_cache(maxsize=None)
+def _regularize_normal_kernel(mesh: Mesh, n_orb: int):
+    from common.collectives import transpose_xy
+
+    @partial(jax.jit, out_shardings=NamedSharding(mesh, P('x', 'y')),
+             donate_argnums=(0,))
+    def _regularize(a):
+        a = 0.5 * (a + transpose_xy(a, mesh))
+        ridge = 1e-14 * jnp.trace(a) / n_orb
+        return a + jnp.diag(jnp.where(jnp.arange(a.shape[0]) < n_orb, ridge, 1.0))
+    return _regularize
+
+
+@lru_cache(maxsize=None)
+def _nodal_face_kernel(mesh: Mesh, nb_pad: int, physical: int, carrier: int):
+    from common.staged_reshard import permute_sharded_axis
+    yspec, fspec = P(None, 'x', None, 'y'), P(None, 'x', 'y')
+
+    @partial(shard_map, mesh=mesh, in_specs=yspec, out_specs=fspec, check_vma=False)
+    def _flatten(x):
+        return x.reshape(x.shape[:2] + (-1,))
+
+    @partial(jax.jit, out_shardings=NamedSharding(mesh, fspec))
+    def _nodal(a, source):
+        a = jnp.pad(a, ((0, 0), (0, nb_pad - int(a.shape[1])), (0, 0), (0, 0)))
+        flat = permute_sharded_axis(_flatten(a), 2, source, mesh, fspec)
+        return flat * (jnp.arange(carrier) < physical)
+    return _nodal
+
+
+@lru_cache(maxsize=None)
+def _compact_rows_kernel(mesh: Mesh, nb: int):
+    from common.collectives import to_transpose_partner
+    p = int(mesh.shape['x'])
+    rows = NamedSharding(mesh, P(None, None, ('x', 'y')))
+
+    @partial(shard_map, mesh=mesh, in_specs=P(None, 'x', 'y'),
+             out_specs=rows.spec, check_vma=False)
+    def _body(a):
+        if p > 1:
+            a = jax.lax.all_to_all(a, 'x', split_axis=2, concat_axis=1, tiled=True)
+        return to_transpose_partner(a[:, :nb], p)
+    return jax.jit(_body, out_shardings=rows)
+
+
+@lru_cache(maxsize=None)
+def _physical_gram_kernel(mesh: Mesh, nb: int):
+    @partial(jax.jit, out_shardings=NamedSharding(mesh, P(None, 'x', 'y')))
+    def _physical_gram(g):
+        return jnp.conj(g) + jnp.diag((jnp.arange(g.shape[1]) >= nb).astype(g.dtype))[None]
+    return _physical_gram
+
+
+@lru_cache(maxsize=None)
+def _slice_pad_bands_kernel(mesh: Mesh, lo: int, hi: int, pad_hi: int):
+    @partial(jax.jit, out_shardings=NamedSharding(mesh, P(None, None, ('x', 'y'))))
+    def _slice_pad(a):
+        return jnp.pad(a[:, lo:hi], ((0, 0), (0, pad_hi), (0, 0)))
+    return _slice_pad
+
+
+@lru_cache(maxsize=None)
+def _uncompact_kernel(mesh: Mesh):
+    from common.collectives import to_transpose_partner
+    p = int(mesh.shape['x'])
+    face = NamedSharding(mesh, P(None, 'x', 'y'))
+
+    @partial(shard_map, mesh=mesh, in_specs=P(None, None, ('x', 'y')),
+             out_specs=face.spec, check_vma=False)
+    def _uncompact(a):
+        a = to_transpose_partner(a, p)
+        return jax.lax.all_to_all(a, 'x', split_axis=1, concat_axis=2, tiled=True) if p > 1 else a
+    return jax.jit(_uncompact, out_shardings=face)
+
+
+@lru_cache(maxsize=None)
+def _contract_axis_kernel(mesh: Mesh, nspinor: int, nodes: int):
+    from common.collectives import to_transpose_partner
+    p = int(mesh.shape['x'])
+    face = NamedSharding(mesh, P(None, 'x', 'y'))
+
+    @partial(shard_map, mesh=mesh, in_specs=face.spec, out_specs=face.spec, check_vma=False)
+    def _contract(a):
+        a = to_transpose_partner(a, p).reshape(a.shape[:2] + (nspinor, nodes // p))
+        return jnp.transpose(jnp.conj(a), (3, 0, 1, 2)).reshape(1, nodes // p, -1)
+    return jax.jit(_contract, out_shardings=face)
+
+
+@lru_cache(maxsize=None)
+def _add_gram_kernel(mesh: Mesh):
+    from distrib_la import panel_matmul
+    from runtime.tiles import TILE_BYTES
+
+    @partial(jax.jit, out_shardings=NamedSharding(mesh, P(None, 'x', 'y')),
+             donate_argnums=(1,))
+    def _add_gram(a, g):
+        return g + panel_matmul(a, a, mesh=mesh, panel_bytes=TILE_BYTES, transb='C')
+    return _add_gram
+
+
+@lru_cache(maxsize=None)
+def _normalize_gram_kernel(mesh: Mesh, n_nodes: int):
+    @partial(jax.jit, out_shardings=(NamedSharding(mesh, P(None, 'x', 'y')),
+                                     NamedSharding(mesh, P())), donate_argnums=(0,))
+    def _normalize(g):
+        scale = jnp.sqrt(jnp.maximum(jnp.real(jnp.diagonal(g[0])), 1e-300))
+        live = jnp.arange(int(g.shape[1])) < n_nodes
+        unit = g / scale[None, :, None] / scale[None, None, :]
+        return jnp.where(live[:, None] & live[None, :], unit, 0), scale
+    return _normalize
+
+
+@lru_cache(maxsize=None)
+def _gram_factor_kernel(mesh: Mesh, n_nodes: int):
+    @partial(jax.jit, out_shardings=NamedSharding(mesh, P(None, 'x', 'y')))
+    def _factor(lam, vec, scale, cut):
+        keep = lam[0] > cut * jnp.max(lam[0])
+        col = jnp.where(keep, 1.0 / jnp.sqrt(jnp.where(keep, lam[0], 1.0)), 0.0)
+        row = jnp.where(jnp.arange(int(vec.shape[1])) < n_nodes, 1.0 / scale, 0.0)
+        return vec * row[None, :, None] * col[None, None, :]
+    return _factor
+
+
+@lru_cache(maxsize=None)
+def _rows_kernel(mesh: Mesh, n_nodes: int, rank: int, nspinor: int):
+    from distrib_la import panel_matmul
+    from runtime.tiles import TILE_BYTES
+    p = int(mesh.shape['x'])
+    face = NamedSharding(mesh, P(None, 'x', 'y'))
+
+    @partial(shard_map, mesh=mesh, in_specs=face.spec,
+             out_specs=P(None, ('y', 'x')), check_vma=False)
+    def _compact(z):
+        if p > 1:
+            z = jax.lax.all_to_all(z, 'x', split_axis=2, concat_axis=1, tiled=True)
+        return z[0, :n_nodes]
+
+    @partial(jax.jit, out_shardings=(NamedSharding(mesh, P(None, None, ('y', 'x'))),
+                                     NamedSharding(mesh, P()), face))
+    def _rows(factor, acc):
+        zeta = panel_matmul(factor, panel_matmul(factor, acc, mesh=mesh,
+            panel_bytes=TILE_BYTES, transa='C'), mesh=mesh, panel_bytes=TILE_BYTES)
+        fitted = jnp.sum(jnp.real(jnp.conj(acc) * zeta))
+        values = _compact(zeta)
+        out = jnp.zeros((rank, nspinor, values.shape[-1]), dtype=values.dtype)
+        def spin(s, out):
+            return jax.lax.dynamic_update_slice(out, values[:, None, :],
+                (jnp.int32(s * n_nodes), jnp.int32(s), jnp.int32(0)))
+        return jax.lax.fori_loop(0, nspinor, spin, out), fitted, zeta
+    return _rows
+
+
+@lru_cache(maxsize=None)
+def _part_residual_kernel(mesh: Mesh, nspinor: int):
+    from distrib_la import panel_matmul
+    from runtime.tiles import TILE_BYTES
+    rep = NamedSharding(mesh, P())
+
+    @partial(jax.jit, out_shardings=(rep, rep))
+    def _part_residual(phi, psi, zeta):
+        bands = int(phi.shape[2]) // (int(psi.shape[0]) * nspinor)
+        sampled = _psi_matrix(psi, mesh, bands)
+        predicted = panel_matmul(phi, zeta, mesh=mesh, panel_bytes=TILE_BYTES, transa='C')
+        return jnp.sum(jnp.abs(sampled - predicted) ** 2), jnp.sum(jnp.abs(sampled) ** 2)
+    return _part_residual
+
+
+@lru_cache(maxsize=None)
+def _quadrature_normal_kernel(mesh: Mesh, width: int, rows: int, padded: int,
+                              q: int, nk: int):
+    @partial(shard_map, mesh=mesh,
+             in_specs=(P(None, None, None, 'x'), P(None, None, None, 'y'), P('x'), P('y')),
+             out_specs=(P('x', 'y'), P('x')), check_vma=False)
+    def normal(left, right, oi, oj):
+        def add_k(a, k):
+            l = jnp.pad(left[k], ((0, 0), (0, 0), (0, padded - width)))
+            li = jnp.pad(oi, (0, padded - width), constant_values=q)
+            def add_rows(a, i):
+                start = i * rows
+                part = jax.lax.dynamic_slice_in_dim(l, start, rows, axis=2)
+                dot = jnp.einsum('bsi,btj->sitj', part, jnp.conj(right[k]))
+                block = jnp.sum(jnp.real(dot * jnp.conj(dot)), axis=(0, 2))
+                folded = jax.ops.segment_sum(block.T, oj, q).T
+                labels_i = jax.lax.dynamic_slice_in_dim(li, start, rows)
+                return a + jax.ops.segment_sum(folded, labels_i, q), None
+            a, _ = jax.lax.scan(add_rows, a, jnp.arange(padded // rows))
+            return a, None
+        a, _ = jax.lax.scan(add_k, jnp.zeros((q, q), jnp.float64), jnp.arange(nk))
+        norm = jnp.sum(jnp.real(left * jnp.conj(left)), axis=(0, 1, 2))
+        return a, jax.ops.segment_sum(norm, oi, q)
+    return jax.jit(normal, out_shardings=(NamedSharding(mesh, P('x', 'y')),
+                                          NamedSharding(mesh, P('x'))))
 
 
 def _orbit_pack(labels, p):
@@ -589,62 +826,26 @@ def _quadrature_normal(phi, labels, mesh, block_bytes):
     bounded left-point block of ``sum_b phi_bsi conj(phi_btj)`` is live;
     neither the point-pair matrix nor the orbit normal matrix is gathered.
     """
-    from common.collectives import to_transpose_partner, transpose_xy
     from common.staged_reshard import permute_sharded_axis
     p = int(mesh.shape['x'])
     nk, nb, ns, _ = phi.shape
     source, point_orbit, order, q = _orbit_pack(labels, p)
     width = len(source) // p
     yspec, xspec = P(None, None, None, 'y'), P(None, None, None, 'x')
-    yface, xface = NamedSharding(mesh, yspec), NamedSharding(mesh, xspec)
     packed = permute_sharded_axis(phi, 3, source, mesh, yspec)
-    valid = point_orbit < q
-    packed = jax.jit(lambda a: a * jnp.asarray(valid)[None, None, None, :],
-                      out_shardings=yface)(packed)
-    partner = jax.jit(shard_map(lambda a: to_transpose_partner(a, p),
-        mesh=mesh, in_specs=yspec, out_specs=xspec, check_vma=False),
-        out_shardings=xface)(packed)
+    packed = _mul_last_axis(mesh, yspec)(packed, jnp.asarray(point_orbit < q))
+    partner = _transpose_partner_kernel(mesh, yspec, xspec)(packed)
     rows = max(1, min(width, int(block_bytes) //
                        max(1, 32 * ns * ns * width)))
     padded = -(-width // rows) * rows
 
-    @partial(shard_map, mesh=mesh,
-             in_specs=(xspec, yspec, P('x'), P('y')),
-             out_specs=(P('x', 'y'), P('x')), check_vma=False)
-    def normal(left, right, oi, oj):
-        def add_k(a, k):
-            l = jnp.pad(left[k], ((0, 0), (0, 0), (0, padded - width)))
-            li = jnp.pad(oi, (0, padded - width), constant_values=q)
-            def add_rows(a, i):
-                start = i * rows
-                part = jax.lax.dynamic_slice_in_dim(l, start, rows, axis=2)
-                dot = jnp.einsum('bsi,btj->sitj', part, jnp.conj(right[k]))
-                block = jnp.sum(jnp.real(dot * jnp.conj(dot)), axis=(0, 2))
-                folded = jax.ops.segment_sum(block.T, oj, q).T
-                labels_i = jax.lax.dynamic_slice_in_dim(li, start, rows)
-                return a + jax.ops.segment_sum(folded, labels_i, q), None
-            a, _ = jax.lax.scan(add_rows, a, jnp.arange(padded // rows))
-            return a, None
-        a, _ = jax.lax.scan(add_k, jnp.zeros((q, q), jnp.float64),
-                             jnp.arange(nk))
-        norm = jnp.sum(jnp.real(left * jnp.conj(left)), axis=(0, 1, 2))
-        return a, jax.ops.segment_sum(norm, oi, q)
-
-    fn = jax.jit(normal, out_shardings=(NamedSharding(mesh, P('x', 'y')),
-                                      NamedSharding(mesh, P('x'))))
+    fn = _quadrature_normal_kernel(mesh, width, rows, padded, q, nk)
     oi = device_put_process_local(point_orbit, NamedSharding(mesh, P('x')))
     oj = device_put_process_local(point_orbit, NamedSharding(mesh, P('y')))
     a, b = _run_priced('nodal orbit normal equations', fn,
                         (partner, packed, oi, oj), mesh)
     n_orb = int(np.max(labels)) + 1
-    face = NamedSharding(mesh, P('x', 'y'))
-    @partial(jax.jit, out_shardings=face, donate_argnums=(0,))
-    def regularize(a):
-        a = 0.5 * (a + transpose_xy(a, mesh))
-        live = jnp.arange(p * q) < n_orb
-        ridge = 1e-14 * jnp.trace(a) / n_orb
-        return a + jnp.diag(jnp.where(live, ridge, 1.0))
-    return regularize(a), b, order
+    return _regularize_normal_kernel(mesh, n_orb)(a), b, order
 
 
 def _nodal_face(phi, indices, mesh, extra_rank_pad=0):
@@ -654,12 +855,9 @@ def _nodal_face(phi, indices, mesh, extra_rank_pad=0):
     The shared two-exchange permutation selects the requested nodes and
     restores (spin,node), including exact-null carrier padding.
     """
-    from common.staged_reshard import permute_sharded_axis
     nk, nb, ns, nmu = (int(n) for n in phi.shape)
     p = int(mesh.shape['x'])
     nb_pad = -(-nb // p) * p
-    yspec = P(None, 'x', None, 'y')
-    face = NamedSharding(mesh, P(None, 'x', 'y'))
     indices = np.asarray(indices, dtype=np.int32)
     local = nmu // p
     source = np.concatenate([(indices // local) * (ns * local)
@@ -667,54 +865,27 @@ def _nodal_face(phi, indices, mesh, extra_rank_pad=0):
     physical = ns * len(indices)
     carrier = _rank_carrier(physical, mesh, extra_rank_pad)
     source = np.pad(source, (0, carrier - physical))
-    @partial(jax.jit, out_shardings=face)
-    def nodal(a):
-        a = jnp.pad(a, ((0, 0), (0, nb_pad - nb), (0, 0), (0, 0)))
-        flat = shard_map(lambda x: x.reshape(x.shape[:2] + (-1,)),
-            mesh=mesh, in_specs=yspec, out_specs=P(None, 'x', 'y'),
-            check_vma=False)(a)
-        flat = permute_sharded_axis(flat, 2, source, mesh, P(None, 'x', 'y'))
-        return flat * (jnp.arange(carrier) < physical)
-    return nodal(phi)
+    return _nodal_face_kernel(mesh, nb_pad, physical, carrier)(
+        phi, jnp.asarray(source, dtype=jnp.int32))
 
 
 def _compact_rows(face, nb, mesh):
     """Band/rank face to product-rank rows: one all-to-all and one permute."""
-    from common.collectives import to_transpose_partner
-    p = int(mesh.shape['x'])
-    rows = NamedSharding(mesh, P(None, None, ('x', 'y')))
-    def body(a):
-        if p > 1:
-            a = jax.lax.all_to_all(a, 'x', split_axis=2, concat_axis=1,
-                                   tiled=True)
-        return to_transpose_partner(a[:, :nb], p)
-    return jax.jit(shard_map(body, mesh=mesh,
-        in_specs=P(None, 'x', 'y'), out_specs=rows.spec,
-        check_vma=False), out_shardings=rows)(face)
+    return _compact_rows_kernel(mesh, int(nb))(face)
 
 
 def _weighted_gram(phi, w, mesh):
     """``sum_s,nu conj(phi_m) w phi_n`` on the band x/y face."""
-    from distrib_la import panel_matmul
-    from runtime.tiles import TILE_BYTES
-    face = NamedSharding(mesh, P(None, 'x', 'y'))
     nnode = len(w)
     raw = _nodal_face(phi, np.arange(nnode), mesh)
     ns = int(phi.shape[2])
     weights = np.pad(np.tile(np.sqrt(w), ns),
                      (0, int(raw.shape[2]) - ns * nnode))
-    weighted = jax.jit(lambda a: a * jnp.asarray(weights),
-                       out_shardings=face)(raw)
-    gram_fn = jax.jit(lambda a: panel_matmul(
-        a, a, mesh=mesh, panel_bytes=TILE_BYTES, transb='C'),
-        out_shardings=face)
-    gram = _run_priced('nodal weighted band Gram', gram_fn, (weighted,), mesh)
-    nb = int(phi.shape[1])
-    @partial(jax.jit, out_shardings=face)
-    def physical_gram(g):
-        pad = jnp.arange(g.shape[1]) >= nb
-        return jnp.conj(g) + jnp.diag(pad.astype(g.dtype))[None]
-    return physical_gram(gram)
+    weighted = _mul_last_axis(mesh, P(None, 'x', 'y'))(raw, jnp.asarray(weights))
+    gram = _run_priced('nodal weighted band Gram',
+                       _panel_matmul_kernel(mesh, transb='C'),
+                       (weighted, weighted), mesh)
+    return _physical_gram_kernel(mesh, int(phi.shape[1]))(gram)
 
 
 def _quadrature_metric(phi, labels, *, block_bytes: int = QUADRATURE_BLOCK_BYTES,
@@ -753,8 +924,7 @@ def _loewdin(gram, *, mesh_xy=None, n_bands=None):
     """
     from common.collectives import single_device_mesh
     from common.gpu_utils import shared_device_room
-    from distrib_la import panel_matmul, plan as linalg_plan
-    from runtime.tiles import TILE_BYTES
+    from distrib_la import plan as linalg_plan
     mesh_xy = mesh_xy or getattr(getattr(gram, 'sharding', None), 'mesh', None)
     mesh_xy = mesh_xy if mesh_xy is not None else single_device_mesh()
     nb = int(gram.shape[-1]) if n_bands is None else int(n_bands)
@@ -772,13 +942,10 @@ def _loewdin(gram, *, mesh_xy=None, n_bands=None):
             f"not positive definite (min eigenvalue {float(vals_host.min()):.3e}, "
             f"roundoff floor {float(floor.max()):.3e}); "
             "the centroid set does not resolve the fitted window")
-    scaled = jax.jit(lambda z, v: z * v[:, None, :] ** -0.5,
-                     out_shardings=face)(vecs, vals)
-    inverse_fn = jax.jit(lambda a, b: panel_matmul(
-        a, b, mesh=mesh_xy, panel_bytes=TILE_BYTES, transb='C'),
-        out_shardings=face)
-    inv_half = _run_priced('nodal Loewdin inverse root', inverse_fn,
-                            (scaled, vecs), mesh_xy)
+    scaled = _scale_inv_sqrt_kernel(mesh_xy)(vecs, vals)
+    inv_half = _run_priced('nodal Loewdin inverse root',
+                           _panel_matmul_kernel(mesh_xy, transb='C'),
+                           (scaled, vecs), mesh_xy)
     return inv_half, float(np.max(np.abs(vals_host - 1.0)))
 
 
@@ -886,17 +1053,11 @@ def fit_galerkin_basis(
     raw = _nodal_face(phi, kept_indices, mesh_xy, extra_rank_pad)
     rank_phys = nspinor * n_mu
     carrier = int(raw.shape[2])
-    face = NamedSharding(mesh_xy, P(None, 'x', 'y'))
     weights = np.pad(np.tile(np.sqrt(w), nspinor), (0, carrier - rank_phys))
-    weighted = jax.jit(lambda a: a * jnp.asarray(weights),
-                       out_shardings=face)(raw)
-    from distrib_la import panel_matmul
-    from runtime.tiles import TILE_BYTES
-    coefficient_fn = jax.jit(lambda a, b: panel_matmul(
-        a, b, mesh=mesh_xy, panel_bytes=TILE_BYTES, transa='T'),
-        out_shardings=face)
-    coeff = _run_priced('nodal orthonormal coefficients', coefficient_fn,
-                         (inv_half, weighted), mesh_xy)
+    weighted = _mul_last_axis(mesh_xy, P(None, 'x', 'y'))(raw, jnp.asarray(weights))
+    coeff = _run_priced('nodal orthonormal coefficients',
+                        _panel_matmul_kernel(mesh_xy, transa='T'),
+                        (inv_half, weighted), mesh_xy)
     ctilde = _compact_rows(coeff, nb, mesh_xy)
     nodal = _compact_rows(raw, nb, mesh_xy)
     del coeff, raw, weighted
@@ -961,9 +1122,6 @@ def fit_galerkin_basis(
     return basis
 
 
-_ZETA_KERNELS: dict = {}
-
-
 def _coefficient_matrix(ctilde, *, n_nodes, nspinor, mesh, band_range=None,
                          band_carrier=None):
     """``conj(C)`` as a node/contracted-state face, with no complete C copy.
@@ -972,37 +1130,23 @@ def _coefficient_matrix(ctilde, *, n_nodes, nspinor, mesh, band_range=None,
     the same ordering used by :func:`_psi_matrix`. Only local reshapes and
     the shared two-exchange rank permutation change its representation.
     """
-    from common.collectives import to_transpose_partner
     from common.staged_reshard import permute_sharded_axis
     p = int(mesh.shape['x'])
     lo, hi = (0, int(ctilde.shape[1])) if band_range is None else band_range
     width = hi - lo
     bands = -(-width // p) * p if band_carrier is None else int(band_carrier)
     nodes = -(-n_nodes // p) * p
-    rows = NamedSharding(mesh, P(None, None, ('x', 'y')))
-    part = jax.jit(lambda a: jnp.pad(a[:, lo:hi],
-        ((0, 0), (0, bands - width), (0, 0))), out_shardings=rows)(ctilde)
-    face = NamedSharding(mesh, P(None, 'x', 'y'))
-    def uncompact(a):
-        a = to_transpose_partner(a, p)
-        return (jax.lax.all_to_all(a, 'x', split_axis=1, concat_axis=2,
-                                    tiled=True) if p > 1 else a)
-    flat = jax.jit(shard_map(uncompact, mesh=mesh, in_specs=rows.spec,
-        out_specs=face.spec, check_vma=False), out_shardings=face)(part)
+    fspec = P(None, 'x', 'y')
+    part = _slice_pad_bands_kernel(mesh, int(lo), int(hi), bands - width)(ctilde)
+    flat = _uncompact_kernel(mesh)(part)
     # Desired local order is (spin, this owner's nodes), including null pads.
     point = np.arange(nodes).reshape(p, -1)
     source = np.stack([s * n_nodes + point for s in range(nspinor)], axis=1)
     valid = np.broadcast_to((point < n_nodes)[:, None], source.shape).ravel()
     source = np.where(valid, source.ravel(), 0).astype(np.int32)
-    flat = permute_sharded_axis(flat, 2, source, mesh, face.spec)
-    flat = jax.jit(lambda a: a * jnp.asarray(valid), out_shardings=face)(flat)
-    def contract_axis(a):
-        a = to_transpose_partner(a, p)  # band y, nodes x
-        a = a.reshape(a.shape[:2] + (nspinor, nodes // p))
-        a = jnp.transpose(jnp.conj(a), (3, 0, 1, 2))
-        return a.reshape(1, nodes // p, -1)
-    return jax.jit(shard_map(contract_axis, mesh=mesh, in_specs=face.spec,
-        out_specs=face.spec, check_vma=False), out_shardings=face)(flat)
+    flat = permute_sharded_axis(flat, 2, source, mesh, fspec)
+    flat = _mul_last_axis(mesh, fspec)(flat, jnp.asarray(valid))
+    return _contract_axis_kernel(mesh, int(nspinor), nodes)(flat)
 
 
 def _psi_matrix(psi, mesh, bands):
@@ -1030,64 +1174,41 @@ def _node_gram_factor(basis: GalerkinBasis, *, nspinor: int, mesh_xy: Mesh,
     replicated. The relative eigenvalue cutoff remains ``refit_rcond**2``.
     """
     from common.gpu_utils import shared_device_room
-    from distrib_la import panel_matmul, plan as linalg_plan
-    from runtime.tiles import TILE_BYTES
+    from distrib_la import plan as linalg_plan
     n_nodes = int(basis.basis_at_nodes.n_nodes)
     n = -(-n_nodes // int(mesh_xy.shape['x'])) * int(mesh_xy.shape['x'])
     face = NamedSharding(mesh_xy, P(None, 'x', 'y'))
-    rep = NamedSharding(mesh_xy, P())
     blocks = ([_coefficient_matrix(basis.ctilde, n_nodes=n_nodes,
                 nspinor=nspinor, mesh=mesh_xy)] if coefficient_blocks is None
               else coefficient_blocks)
     gram = jnp.zeros((1, n, n), blocks[0].dtype, device=face)
-    @partial(jax.jit, out_shardings=face, donate_argnums=(1,))
-    def add_gram(a, g):
-        return g + panel_matmul(a, a, mesh=mesh_xy,
-                                 panel_bytes=TILE_BYTES, transb='C')
+    add_gram = _add_gram_kernel(mesh_xy)
     for block in blocks:
         gram = _run_priced('Galerkin refit node Gram', add_gram,
-                             (block, gram), mesh_xy)
-    @partial(jax.jit, out_shardings=(face, rep), donate_argnums=(0,))
-    def normalize(g):
-        scale = jnp.sqrt(jnp.maximum(jnp.real(jnp.diagonal(g[0])), 1e-300))
-        live = jnp.arange(n) < n_nodes
-        unit = g / scale[None, :, None] / scale[None, None, :]
-        unit = jnp.where(live[:, None] & live[None, :], unit, 0)
-        return unit, scale
-    unit, scale = normalize(gram)
+                           (block, gram), mesh_xy)
+    unit, scale = _normalize_gram_kernel(mesh_xy, n_nodes)(gram)
     lam, vec = linalg_plan('eigh', mesh_xy, backend='distributed', n=n,
-                            batched_route='auto', budget_bytes=shared_device_room(
-                                'Galerkin node Gram eigh')).batched(unit)
-    cut = float(basis.refit_rcond) ** 2
-    @partial(jax.jit, out_shardings=face)
-    def factor(lam, vec, scale):
-        keep = lam[0] > cut * jnp.max(lam[0])
-        col = jnp.where(keep, 1.0 / jnp.sqrt(jnp.where(keep, lam[0], 1.0)), 0.0)
-        row = jnp.where(jnp.arange(n) < n_nodes, 1.0 / scale, 0.0)
-        return vec * row[None, :, None] * col[None, None, :]
-    return factor(lam, vec, scale)
+                           batched_route='auto', budget_bytes=shared_device_room(
+                               'Galerkin node Gram eigh')).batched(unit)
+    cut = jnp.asarray(float(basis.refit_rcond) ** 2, dtype=jnp.float64)
+    return _gram_factor_kernel(mesh_xy, n_nodes)(lam, vec, scale, cut)
 
 
-def _make_zeta_kernel(*, mesh: Mesh, phi_shape, n_nodes: int, rank: int,
-                      nspinor: int, r_carrier: int):
+@lru_cache(maxsize=None)
+def _zeta_kernel(mesh: Mesh, nspinor: int):
     """One coefficient-block/r product with all operands on mesh faces."""
     from distrib_la import panel_matmul
     from runtime.tiles import TILE_BYTES
-    key = (id(mesh), tuple(phi_shape), int(n_nodes), int(rank), int(nspinor),
-           int(r_carrier))
-    fn = _ZETA_KERNELS.get(key)
-    if fn is not None:
-        return fn
     face = NamedSharding(mesh, P(None, 'x', 'y'))
     psi_spec = NamedSharding(mesh, P(None, None, None, ('y', 'x')))
+
     @partial(jax.jit, donate_argnums=(2,),
              in_shardings=(psi_spec, face, face), out_shardings=face)
     def accumulate(psi, phi, acc):
         bands = int(phi.shape[2]) // (int(psi.shape[0]) * nspinor)
         sampled = _psi_matrix(psi, mesh, bands)
         return acc + panel_matmul(phi, sampled, mesh=mesh,
-                                   panel_bytes=TILE_BYTES)
-    _ZETA_KERNELS[key] = accumulate
+                                  panel_bytes=TILE_BYTES)
     return accumulate
 
 
@@ -1132,7 +1253,6 @@ def iter_galerkin_rchunks(
     nspinor = int(meta.nspinor)
     n_nodes = int(basis.basis_at_nodes.n_nodes)
     bc = int(source.band_chunk_carrier)
-    rep = NamedSharding(mesh_xy, P())
     row_layout = NamedSharding(mesh_xy, P(None, None, ('y', 'x')))
     psi_layout = NamedSharding(mesh_xy, P(None, None, None, ('y', 'x')))
     r_divisor = spec_divisor(mesh_xy, row_layout.spec, axis=2)
@@ -1143,8 +1263,6 @@ def iter_galerkin_rchunks(
         for lo, hi in source.band_chunk_ranges]
     factor = _node_gram_factor(basis, nspinor=nspinor, mesh_xy=mesh_xy,
                                coefficient_blocks=phis)
-    from distrib_la import panel_matmul
-    from runtime.tiles import TILE_BYTES
     n_face = int(factor.shape[1])
     face = NamedSharding(mesh_xy, P(None, 'x', 'y'))
     p = int(mesh_xy.shape['x'])
@@ -1156,34 +1274,9 @@ def iter_galerkin_rchunks(
         for (lo, hi), phi in zip(source.band_chunk_ranges, phis)
         if -(-(int(hi) - int(lo)) // p) * p == bc
     }
-
-    @partial(jax.jit, out_shardings=(row_layout, rep, face))
-    def _rows(factor, acc):
-        zeta = panel_matmul(factor, panel_matmul(factor, acc, mesh=mesh_xy,
-            panel_bytes=TILE_BYTES, transa='C'), mesh=mesh_xy,
-            panel_bytes=TILE_BYTES)
-        fitted = jnp.sum(jnp.real(jnp.conj(acc) * zeta))
-        def compact(z):
-            if p > 1:
-                z = jax.lax.all_to_all(z, 'x', split_axis=2, concat_axis=1,
-                                       tiled=True)
-            return z[0, :n_nodes]
-        values = shard_map(compact, mesh=mesh_xy, in_specs=face.spec,
-            out_specs=P(None, ('y', 'x')), check_vma=False)(zeta)
-        out = jnp.zeros((rank, nspinor, values.shape[-1]), dtype=values.dtype)
-        def spin(s, out):
-            return jax.lax.dynamic_update_slice(out,
-                values[:, None, :], (jnp.int32(s * n_nodes), jnp.int32(s), jnp.int32(0)))
-        return jax.lax.fori_loop(0, nspinor, spin, out), fitted, zeta
-
-    @partial(jax.jit, out_shardings=(rep, rep))
-    def _part_residual(phi, psi, zeta):
-        bands = int(phi.shape[2]) // (int(psi.shape[0]) * nspinor)
-        sampled = _psi_matrix(psi, mesh_xy, bands)
-        predicted = panel_matmul(phi, zeta, mesh=mesh_xy,
-                                  panel_bytes=TILE_BYTES, transa='C')
-        return (jnp.sum(jnp.abs(sampled - predicted) ** 2),
-                jnp.sum(jnp.abs(sampled) ** 2))
+    _rows = _rows_kernel(mesh_xy, n_nodes, rank, nspinor)
+    _part_residual = _part_residual_kernel(mesh_xy, nspinor)
+    _zeta = _zeta_kernel(mesh_xy, nspinor)
 
     scalar = lambda x: float(np.asarray(x.addressable_data(0)))
     # |psi|^2 and fitted part over the basis window; residual and |psi|^2
@@ -1205,11 +1298,8 @@ def iter_galerkin_rchunks(
         for bc_idx, (bc_range, psi_bc) in enumerate(
                 source.iter_rchunk_bandwise(
                     r0, r1, product_r_spec=psi_layout.spec)):
-            kernel = _make_zeta_kernel(
-                mesh=mesh_xy, phi_shape=phis[bc_idx].shape, n_nodes=n_nodes,
-                rank=rank, nspinor=nspinor, r_carrier=r_carrier)
-            acc = _run_priced('Galerkin refit sampled overlap', kernel,
-                               (psi_bc, phis[bc_idx], acc), mesh_xy)
+            acc = _run_priced('Galerkin refit sampled overlap', _zeta,
+                              (psi_bc, phis[bc_idx], acc), mesh_xy)
             if receipt is not None:
                 n_valid = int(bc_range[1]) - int(bc_range[0])
                 totals[0] += scalar(jnp.sum(jnp.abs(psi_bc[:, :n_valid]) ** 2))

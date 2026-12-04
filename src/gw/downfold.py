@@ -603,15 +603,21 @@ def pool_gram_spectrum(S_q0, mesh_xy, mu_logical: int) -> np.ndarray:
 @lru_cache(maxsize=None)
 def _face_stack_of(mesh_xy):
     """``A (n, n) at P('x','y') -> A[None] at P(None,'x','y')``, one program per mesh."""
-    return jax.jit(lambda a: a[None],
-                   out_shardings=NamedSharding(mesh_xy, P(None, "x", "y")))
+    @partial(jax.jit, out_shardings=NamedSharding(mesh_xy, P(None, "x", "y")))
+    def _stack(a):
+        return a[None]
+
+    return _stack
 
 
 @lru_cache(maxsize=None)
 def _diag_max_of(mesh_xy):
     """``max Re diag(A)`` of a face, replicated — one program per mesh."""
-    return jax.jit(lambda a: jnp.max(jnp.real(jnp.diagonal(a))),
-                   out_shardings=NamedSharding(mesh_xy, P()))
+    @partial(jax.jit, out_shardings=NamedSharding(mesh_xy, P()))
+    def _diag_max(a):
+        return jnp.max(jnp.real(jnp.diagonal(a)))
+
+    return _diag_max
 
 
 # ---------------------------------------------------------------------------
@@ -1402,6 +1408,19 @@ def child_unfold_tables(keep_idx, sym_perm, L_table):
     return child_perm, L[:, keep]
 
 
+@lru_cache(maxsize=None)
+def _slice_centroids_program(mesh_xy, axis: int, spec: P, pad_to: int):
+    """Cached sharded-axis gather for :func:`slice_psi_to_centroids`."""
+    from common.staged_reshard import permute_sharded_axis
+    out_sh = NamedSharding(mesh_xy, spec)
+
+    @partial(jax.jit, out_shardings=out_sh)
+    def _select(a, indices):
+        return permute_sharded_axis(a, axis, indices, mesh_xy, spec, pad_to=pad_to)
+
+    return _select
+
+
 def slice_psi_to_centroids(psi_X, psi_Y, keep_idx, mu_small_pad, mesh_xy):
     """``(ψ^S_X, ψ^S_Y)`` — the small basis's coefficients, by column slice.
 
@@ -1423,23 +1442,17 @@ def slice_psi_to_centroids(psi_X, psi_Y, keep_idx, mu_small_pad, mesh_xy):
             f"would make the retained subspace depend on the mesh, which is "
             f"the defect rank_criterion.RankReport.violations() reports.")
 
-    x_spec = NamedSharding(mesh_xy, P(None, "x", None, None))
-    y_spec = NamedSharding(mesh_xy, P(None, None, None, "y"))
-
-    from common.staged_reshard import permute_sharded_axis
-    def select(a, axis, name, spec):
+    def _select(a, axis, name, spec):
         # Append one zero to each owned mu block. It supplies inert output
         # padding even when the parent's physical mu count already tiles.
-        local = int(a.shape[axis])//int(mesh_xy.shape[name])
-        indices = (keep//local)*(local+1)+keep%local
-        indices = np.pad(indices, (0, pad), constant_values=local)
-        return permute_sharded_axis(a, axis, indices, mesh_xy, spec,
-                                    pad_to=local+1)
+        local = int(a.shape[axis]) // int(mesh_xy.shape[name])
+        indices = np.pad((keep // local) * (local + 1) + keep % local,
+                         (0, pad), constant_values=local)
+        return _slice_centroids_program(mesh_xy, axis, spec, local + 1)(
+            a, jnp.asarray(indices, dtype=jnp.int32))
 
-    return (jax.jit(lambda a: select(a, 1, 'x', P(None, 'x', None, None)),
-                    out_shardings=x_spec)(psi_X),
-            jax.jit(lambda a: select(a, 3, 'y', P(None, None, None, 'y')),
-                    out_shardings=y_spec)(psi_Y))
+    return (_select(psi_X, 1, "x", P(None, "x", None, None)),
+            _select(psi_Y, 3, "y", P(None, None, None, "y")))
 
 
 # ---------------------------------------------------------------------------
@@ -1515,7 +1528,11 @@ def record_kept_rank(sel, report) -> None:
 @lru_cache(maxsize=None)
 def _reshard_of(mesh_xy, spec):
     """The identity at ``spec`` — one program per (mesh, layout)."""
-    return jax.jit(lambda a: a, out_shardings=NamedSharding(mesh_xy, spec))
+    @partial(jax.jit, out_shardings=NamedSharding(mesh_xy, spec))
+    def _reshard(a):
+        return a
+
+    return _reshard
 
 
 def announce_ranks(reports, rcond, mu_s_pad, print_fn, *, ev=None) -> None:
@@ -1603,9 +1620,11 @@ def congruence(mesh_xy, *, axes=("x", "y")):
     MPA model in the small basis; anyone who congruences ``Omega_q`` gets
     numbers that look plausible and are meaningless.
     """
-    operands = jax.jit(
-        lambda a, b: transfer_operands_from_dense(a, b, mesh_xy, axes))
-    return operands, project_w_between_zeta_bases(mesh_xy, axes=axes)
+    @jax.jit
+    def _operands(a, b):
+        return transfer_operands_from_dense(a, b, mesh_xy, axes)
+
+    return _operands, project_w_between_zeta_bases(mesh_xy, axes=axes)
 
 
 def transform_head_vector(g0_L, T_x, q_index: int, mesh_xy, *,
@@ -1764,19 +1783,25 @@ def q_slab_programs(mesh_xy, width):
     ``put`` donates the stack it writes into.
     """
     face = NamedSharding(mesh_xy, P(None, "x", "y"))
-    take = jax.jit(
-        lambda a, q0: jax.lax.dynamic_slice_in_dim(a, q0, width, axis=0),
-        out_shardings=face)
-    put = jax.jit(
-        lambda a, t, q0: jax.lax.dynamic_update_slice_in_dim(a, t, q0, axis=0),
-        out_shardings=face, donate_argnums=0)
-    return take, put
+
+    @partial(jax.jit, out_shardings=face)
+    def _take(a, q0):
+        return jax.lax.dynamic_slice_in_dim(a, q0, width, axis=0)
+
+    @partial(jax.jit, out_shardings=face, donate_argnums=0)
+    def _put(a, t, q0):
+        return jax.lax.dynamic_update_slice_in_dim(a, t, q0, axis=0)
+
+    return _take, _put
 
 
 @lru_cache(maxsize=None)
 def _zeros_of(mesh_xy, shape):
-    return jax.jit(lambda: jnp.zeros(shape, jnp.complex128),
-                   out_shardings=NamedSharding(mesh_xy, P(None, "x", "y")))
+    @partial(jax.jit, out_shardings=NamedSharding(mesh_xy, P(None, "x", "y")))
+    def _zeros():
+        return jnp.zeros(shape, jnp.complex128)
+
+    return _zeros
 
 
 def stream_transfer(S_LL, S_SS, S_cross, tensors, mesh_xy, *, rcond: float,

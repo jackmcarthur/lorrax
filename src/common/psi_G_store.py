@@ -325,8 +325,6 @@ class PsiGStore:
                     bispinor=self.bispinor, k=self.k_domain,
                     pad_to=self._band_pad_to, sharding=sharding_spec,
                     bispinor_lift=self.bispinor_lift)
-                if psi_G_bc is not None:
-                    jax.block_until_ready(psi_G_bc)
             if psi_G_bc is None:
                 if b_hi - b_lo > 0:
                     for (x, y) in self._coords.values():
@@ -961,21 +959,42 @@ def _pad_sphere_index(sphere_index: np.ndarray, width: int, n_rtot: int) -> np.n
 
 
 @lru_cache(maxsize=None)
+def _gslot_zeros_kernel(mesh: Mesh, shapes: tuple, specs: tuple):
+    """Cached sharded zero initializer for G-slot accumulators and store."""
+    out_sh = tuple(NamedSharding(mesh, s) for s in specs)
+    if len(shapes) == 1:
+        shape = shapes[0]
+
+        @partial(jax.jit, out_shardings=out_sh[0])
+        def _zeros_one():
+            return jnp.zeros(shape, jnp.complex128)
+
+        return _zeros_one
+
+    @partial(jax.jit, out_shardings=out_sh)
+    def _zeros_many():
+        return tuple(jnp.zeros(sh, jnp.complex128) for sh in shapes)
+
+    return _zeros_many
+
+
+@lru_cache(maxsize=None)
 def _gslot_face_kernel(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
-                       ngk_c: int, mu_pad: int, mu_t: int, with_faces: bool):
+                       ngk_c: int, mu_pad: int, mu_t: int, with_faces: bool,
+                       ngk_in: int | None = None):
     """Band-sharded ψ chunk → G-slot chunk (+ centroid DFT into the faces).
 
-    Per rank: ONE all-to-all moves the chunk from ``bands_XY`` to
-    ``G_XY``.  Then, per k,
+    Per rank: local G-slot zero-pad (when ``ngk_in < ngk_c``) fused ahead of
+    ONE all-to-all moving ``bands_XY`` to ``G_XY``.  Then, per k,
 
         X[b,s,μ] = Σ_{G ∈ my slots} ψ[k,b,s,G] · e^{2πi (k+G)·r_μ} / √N_r
 
-    is a GEMM over the local G slots, reduce-scattered over the mesh straight
-    onto ψ_x's x-major 1/P accumulator slice (``PSI_MUNT_ACC_SPEC``); ψ_y's
-    y-major slice (``PSI_NMU_ACC_SPEC``) is the transpose partner's, one
+    is a GEMM over the local G slots using separable 1-D FFT twiddle tables
+    (avoiding per-(G,μ) transcendental sincos), reduce-scattered over the mesh
+    straight onto ψ_x's x-major 1/P accumulator slice (``PSI_MUNT_ACC_SPEC``);
+    ψ_y's y-major slice (``PSI_NMU_ACC_SPEC``) is the transpose partner's, one
     collective permute of 1/P (:func:`_gslot_faces_kernel` lands both on
-    the faces).  The phase is formed from integer residues
-    ``(G_a r_a mod n_a)/n_a``, the twiddles the FFT itself uses.
+    the faces).
     """
     nx, ny, nz = fft_grid
     n_rtot = nx * ny * nz
@@ -985,11 +1004,14 @@ def _gslot_face_kernel(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
     px = int(mesh.shape['x'])
     if px != py:
         raise ValueError(f"_gslot_face_kernel: mesh {px}x{py} is not square")
+    ngk_src = ngk_c if ngk_in is None else int(ngk_in)
     ngk_l = ngk_c // P_
     n_t = mu_pad // mu_t
     inv_sqrt_n = 1.0 / np.sqrt(float(n_rtot))
 
     def local(psi, sidx, kvecs, r_mu, w_mu, acc_y, acc_x, b0):
+        if ngk_src < ngk_c:
+            psi = jnp.pad(psi, ((0, 0), (0, 0), (0, 0), (0, ngk_c - ngk_src)))
         # (nk, bc_w/P, ns, ngk_c) → (nk, bc_w, ns, ngk_l): the one all-to-all.
         g = jax.lax.all_to_all(psi, XY, split_axis=3, concat_axis=1, tiled=True)
         if not with_faces:
@@ -999,30 +1021,31 @@ def _gslot_face_kernel(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
         valid = idx < n_rtot
         c = jnp.where(valid, idx, 0)
         G = jnp.stack([c // (ny * nz), (c // nz) % ny, c % nz], axis=-1)  # (nk, ngk_l, 3)
-        grid = jnp.asarray((nx, ny, nz), dtype=jnp.int32)
+        grid = jnp.asarray((nx, ny, nz), dtype=jnp.float64)
+        tw_x = jnp.exp(2j * jnp.pi * jnp.arange(nx, dtype=jnp.float64) / float(nx))
+        tw_y = jnp.exp(2j * jnp.pi * jnp.arange(ny, dtype=jnp.float64) / float(ny))
+        tw_z = jnp.exp(2j * jnp.pi * jnp.arange(nz, dtype=jnp.float64) / float(nz))
         r_t = r_mu.reshape(n_t, mu_t, 3)
+        r_frac_t = (r_mu.astype(jnp.float64) / grid[None, :]).reshape(n_t, mu_t, 3)
         w_t = w_mu.reshape(n_t, mu_t)
 
         def one_k(carry, kk):
             ay, ax_ = carry
             gk, Gk, vk, kv = g[kk], G[kk], valid[kk], kvecs[kk]
             a = gk.reshape(bc_w * ns, ngk_l)
+            Gx, Gy, Gz = Gk[:, 0:1], Gk[:, 1:2], Gk[:, 2:3]
 
-            # ponytail: the phase tile e^{2πi(k+G)·r_μ} is recomputed for
-            # every band chunk (one sincos per G·μ) instead of cached across
-            # chunks or built separably from 1-D tables: one direct formula.
             def one_tile(args):
-                r, w = args                                   # (mu_t, 3), (mu_t,)
-                frac = jnp.sum(
-                    (jnp.mod(Gk[:, None, :] * r[None, :, :], grid)
-                     ).astype(jnp.float64) / grid.astype(jnp.float64), axis=-1)
-                E = jnp.where(vk[:, None], jnp.exp(2j * jnp.pi * frac), 0)
+                r, r_frac, w = args                           # (mu_t, 3), (mu_t, 3), (mu_t,)
+                ex = tw_x[(Gx * r[None, :, 0]) % nx]
+                ey = tw_y[(Gy * r[None, :, 1]) % ny]
+                ez = tw_z[(Gz * r[None, :, 2]) % nz]
+                E = jnp.where(vk[:, None], (ex * ey) * ez, 0.0)
                 bloch = jnp.exp(2j * jnp.pi * jnp.sum(
-                    kv[None, :] * r.astype(jnp.float64)
-                    / grid.astype(jnp.float64), axis=-1)) * w * inv_sqrt_n
+                    kv[None, :] * r_frac, axis=-1)) * w * inv_sqrt_n
                 return (a @ E) * bloch[None, :]                # (bc_w·ns, mu_t)
 
-            X = jax.lax.map(one_tile, (r_t, w_t))              # (n_t, bc_w·ns, mu_t)
+            X = jax.lax.map(one_tile, (r_t, r_frac_t, w_t))    # (n_t, bc_w·ns, mu_t)
             X = jnp.moveaxis(X, 0, 1).reshape(bc_w, ns, mu_pad)
             # One reduce-scatter onto the x-major 1/P μ slice (ψ_x); on the
             # square mesh the y-major slice (ψ_y) is the transpose partner's.
@@ -1071,13 +1094,16 @@ def _gslot_faces_kernel(mesh: Mesh):
 
 
 @lru_cache(maxsize=None)
-def _gslot_insert_kernel(mesh: Mesh):
+def _gslot_insert_kernel(mesh: Mesh, n_copy: int):
+    """Slice ``n_copy`` bands from a G-slot chunk and insert into ``store``."""
     spec = NamedSharding(mesh, P(None, None, None, ('x', 'y')))
 
     @partial(jax.jit, donate_argnums=(0,), out_shardings=spec)
-    def insert(store, chunk, b0):
+    def insert(store, chunk, src_b0, dst_b0):
         z = jnp.int32(0)
-        return jax.lax.dynamic_update_slice(store, chunk, (z, b0, z, z))
+        part = (chunk if int(chunk.shape[1]) == n_copy
+                else jax.lax.dynamic_slice_in_dim(chunk, src_b0, n_copy, axis=1))
+        return jax.lax.dynamic_update_slice(store, part, (z, dst_b0, z, z))
     return insert
 
 
@@ -1125,9 +1151,9 @@ def load_parent_psi_G(
     from common.collectives import device_put_process_local
     from common.wfn_transforms import (
         load_psi_gflat_padded, _centroid_sampling_geometry,
-        _centroid_sampling_shardings, _centroid_face_kernels, _cached_jit,
+        _centroid_sampling_shardings, _centroid_face_kernels,
         _finish_centroid_faces)
-    from runtime.padding import padded_axis, pad_to_axis, mesh_divisor
+    from runtime.padding import padded_axis, mesh_divisor
 
     if placement not in ("device", "host", "none"):
         raise ValueError(
@@ -1171,8 +1197,6 @@ def load_parent_psi_G(
             raise ValueError(
                 f"load_parent_psi_G: the centroid carrier {int(mu_pad)} does not "
                 f"divide over the {P_} ranks the face accumulators reduce onto")
-        acc_Y = NamedSharding(mesh_xy, PSI_NMU_ACC_SPEC)
-        acc_X = NamedSharding(mesh_xy, PSI_MUNT_ACC_SPEC)
         out_Y = NamedSharding(mesh_xy, PSI_NMU_SPEC)
         out_X = NamedSharding(mesh_xy, PSI_MUNT_SPEC)
         ngk_l = ngk_c // P_
@@ -1187,10 +1211,8 @@ def load_parent_psi_G(
         w_mu_dev = device_put_process_local(w_mu, rep)
 
         face_shape = (nk, nb_c, int(meta.nspinor), int(mu_pad))
-        @partial(jax.jit, out_shardings=(acc_Y, acc_X))
-        def _zero_faces():
-            return jnp.zeros(face_shape, jnp.complex128), jnp.zeros(face_shape, jnp.complex128)
-        zero_faces = _cached_jit('gslot_zero_faces', (face_shape, acc_Y, acc_X), lambda: _zero_faces)
+        zero_faces = _gslot_zeros_kernel(
+            mesh_xy, (face_shape, face_shape), (PSI_NMU_ACC_SPEC, PSI_MUNT_ACC_SPEC))
         acc_y, acc_x = _priced_executable(zero_faces, (), "psi_G_store.gslot.zero_faces")()
         _, finish = _centroid_face_kernels(
             b0, meta, mu_active_mask, n_rmu, int(mu_pad), b1 - b0, out_X, out_Y,
@@ -1203,47 +1225,46 @@ def load_parent_psi_G(
                           device=NamedSharding(mesh_xy, PSI_NMU_ACC_SPEC))
         acc_x = jnp.zeros((1, 1, 1, P_), jnp.complex128,
                           device=NamedSharding(mesh_xy, PSI_MUNT_ACC_SPEC))
-    jax.block_until_ready((acc_y, acc_x))
 
     ns = int(meta.nspinor) if bispinor else int(loader.nspinor)
     store = host_tile = None
-    gspec = NamedSharding(mesh_xy, P(None, None, None, ('x', 'y')))
+    gspec_p = P(None, None, None, ('x', 'y'))
+    gspec = NamedSharding(mesh_xy, gspec_p)
     if placement == "device":
         shape = (nk, nb_keep, ns, ngk_c)
-        zero_store = _cached_jit('gslot_zero_store', (shape, gspec),
-            lambda: jax.jit(lambda: jnp.zeros(shape, jnp.complex128), out_shardings=gspec))
+        zero_store = _gslot_zeros_kernel(mesh_xy, (shape,), (gspec_p,))
         store = _priced_executable(zero_store, (), "psi_G_store.gslot.zero_store")()
-        store.block_until_ready()
     elif placement == "host":
         if len(mesh_xy.local_devices) != 1:
             raise ValueError("load_parent_psi_G(placement='host') wants one "
                              "device per process (the LORRAX launch).")
         host_tile = np.zeros((nk, nb_keep, ns, ngk_c // P_), np.complex128)
-    insert = _gslot_insert_kernel(mesh_xy)
+    ngk_in = int(loader.ngkmax)
     t_read = t_xform = t_keep = 0.0
     import time as _time
     consumers, inserts = {}, {}
+    pending = None
     for lo in range(b0, b0 + nb_c, w):
         if lo >= int(loader.nbands):
             continue                 # preserve the no-read path for wholly padded bands
         wc = min(w, b0 + nb_c - lo)     # the tail chunk: a P multiple, ≤ w
         first, last = max(lo, keep0), min(lo + wc, keep1)
-        chunk_shape = (nk, wc, ns, ngk_c)
+        n_copy = last - first
         chunk_bytes = nk * wc * ns * ngk_c * 16 // P_
         if wc not in consumers:
             kern = _gslot_face_kernel(mesh_xy, fft_grid, nk, wc, ns, ngk_c,
-                                      int(mu_pad), int(mu_t), with_faces)
-            abstract = jax.ShapeDtypeStruct(chunk_shape, jnp.complex128,
+                                      int(mu_pad), int(mu_t), with_faces, ngk_in=ngk_in)
+            abstract = jax.ShapeDtypeStruct((nk, wc, ns, ngk_in), jnp.complex128,
                 sharding=NamedSharding(mesh_xy, band_sphere_spec()))
             args = (abstract, sidx, kvecs_dev, r_mu_dev, w_mu_dev, acc_y, acc_x, jnp.int32(0))
             consumers[wc] = _priced_executable(kern, args,
                 "psi_G_store.gslot.a2a_faces", extra=chunk_bytes)
-        if placement == "device" and first < last and last-first not in inserts:
-            retained = jax.ShapeDtypeStruct((nk, last-first, ns, ngk_c),
-                                          jnp.complex128, sharding=gspec)
-            inserts[last-first] = _priced_executable(insert, (store, retained, jnp.int32(0)),
-                "psi_G_store.gslot.keep", extra=chunk_bytes + (
-                    nk * (last-first) * ns * ngk_c * 16 // P_ if last-first < wc else 0))
+        if placement == "device" and n_copy > 0 and (wc, n_copy) not in inserts:
+            g_abs = jax.ShapeDtypeStruct((nk, wc, ns, ngk_c), jnp.complex128, sharding=gspec)
+            inserts[(wc, n_copy)] = _priced_executable(
+                _gslot_insert_kernel(mesh_xy, n_copy),
+                (store, g_abs, jnp.int32(0), jnp.int32(0)),
+                "psi_G_store.gslot.keep", extra=chunk_bytes)
         t0 = _time.perf_counter()
         with timing.section("psi_G_store.gslot.read"):
             chunk = load_psi_gflat_padded(
@@ -1252,28 +1273,31 @@ def load_parent_psi_G(
                 sharding=band_sphere_spec(), bispinor_lift=bispinor_lift)
             if chunk is None:          # wholly past the file's bands: zeros
                 continue
-            if int(chunk.shape[-1]) < ngk_c:
-                chunk = pad_to_axis(chunk, g_axis, axis=-1)
-            jax.block_until_ready(chunk)
         t1 = _time.perf_counter()
+        if pending is not None:
+            # Depth-1 throttle: previous chunk's GPU work overlapped this read;
+            # drain it now so at most one extra chunk is ever live on device.
+            jax.block_until_ready(pending)
+            pending = None
         args = (chunk, sidx, kvecs_dev, r_mu_dev, w_mu_dev, acc_y, acc_x, jnp.int32(lo - b0))
         executable = consumers[wc]
         with timing.section("psi_G_store.gslot.a2a_faces"):
             g_chunk, acc_y, acc_x = executable(*args)
-            del args
-            del chunk
-            jax.block_until_ready((g_chunk, acc_y, acc_x))
+            del args, chunk
         t2 = _time.perf_counter()
         with timing.section("psi_G_store.gslot.keep"):
-            if placement != "none" and first < last:
-                retained = g_chunk[:, first - lo:last - lo]
+            if placement != "none" and n_copy > 0:
                 if placement == "device":
-                    store = inserts[last-first](store, retained, jnp.int32(first - keep0))
-                    jax.block_until_ready(store)
+                    store = inserts[(wc, n_copy)](
+                        store, g_chunk, jnp.int32(first - lo), jnp.int32(first - keep0))
+                    pending = (store, acc_y, acc_x) if with_faces else store
                 elif placement == "host":
+                    retained = g_chunk[:, first - lo:last - lo]
                     host_tile[:, first - keep0:last - keep0] = np.asarray(
                         retained.addressable_data(0))
-                del retained
+                    del retained
+            elif with_faces:
+                pending = (acc_y, acc_x)
             del g_chunk
         t3 = _time.perf_counter()
         t_read += t1 - t0
@@ -1281,9 +1305,9 @@ def load_parent_psi_G(
         t_keep += t3 - t2
     faces = None
     if with_faces:
+        # _finish_centroid_faces already calls block_until_ready on the faces.
         faces = _finish_centroid_faces(finish, (acc_y, acc_x), nk,
-                                      convert=_gslot_faces_kernel(mesh_xy))
-        jax.block_until_ready(faces)
+                                       convert=_gslot_faces_kernel(mesh_xy))
     print_fn(f"  ψ(G) one-read: {nk} k × {nb_c} bands × {ngk_c} G slots "
              f"({(b1 - b0)} logical) in chunks of {w}; read {t_read:.2f}s, "
              f"all-to-all{' + centroid DFT' if with_faces else ''} "
