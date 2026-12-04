@@ -112,7 +112,8 @@ def build_static_w_from_restart(filename, input_file, mesh_xy, *, print_fn=print
     config = dataclasses.replace(config, restart=True, do_screened=True).with_band_request(
         wfn, print_fn)
     meta, bands, _ = prepare_band_metadata(
-        basis.centroid_indices, config, mesh_xy, basis.n_rmu, print_fn, sym, wfn)
+        basis.centroid_indices, config, mesh_xy, basis.n_rmu, print_fn, sym, wfn,
+        lattice=basis.lattice)
     isdf = prepare_isdf_and_wavefunctions(
         cfg=config, wfn=wfn, sym=sym, meta=meta,
         centroid_indices=basis.centroid_indices, band_slices=bands,

@@ -668,7 +668,8 @@ def unfold_parent_faces(faces, restart_file, input_file, mesh_xy, *, family="cha
         sym = sym.trivial_view()
     from gw.gw_init import prepare_band_metadata
     _, bands, _ = prepare_band_metadata(
-        idx, cfg, mesh_xy, centroids.n_rmu, lambda *args: None, sym, wfn)
+        idx, cfg, mesh_xy, centroids.n_rmu, lambda *args: None, sym, wfn,
+        lattice=centroids.lattice)
     assert_restart_window_matches(
         restart_file, band_slices=bands, n_rmu_logical=centroids.n_rmu)
     basis = PackedCentroidBasis.build(idx, sym, centroids.lattice, mesh_xy)

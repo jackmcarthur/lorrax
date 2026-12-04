@@ -189,7 +189,12 @@ class ZetaLoader:
         *,
         mesh: Mesh | None = None,
         mode: str = "r",
+        centroid_lattice=None,
     ) -> None:
+        """``centroid_lattice``: the lattice the caller reads the centroid
+        rows on, in the ``file_io.isdf_header.off_box_lattice`` spelling
+        (``None``: FFT-box cells); a file recording another lattice is
+        refused (``GATE isdf_centroid_lattice``)."""
         from file_io.commit_state import open_h5_settled
         self._path = str(path)
         self._mesh = mesh
@@ -200,7 +205,7 @@ class ZetaLoader:
         # Read both headers + the ζ dataset shape in one open.
         with open_h5_settled(self._path, "r") as f:
             mf = read_mf_header_from_file(f)
-            isdf = read_isdf_header_from_file(f)
+            isdf = read_isdf_header_from_file(f, centroid_lattice=centroid_lattice)
             _ds_name = ('zeta_q_G' if isdf.zeta_layout == 'G_flat'
                         else 'zeta_q')
             zeta_shape = tuple(int(x) for x in f[_ds_name].shape)

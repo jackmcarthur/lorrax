@@ -108,7 +108,8 @@ def test_band_request_every_tool(tmp_path, monkeypatch, request_lines, expected)
     if raw.number_bands_protected is not None:
         # An unresolved request is a named refusal, not a TypeError.
         with pytest.raises(ValueError, match="GATE band_request_unresolved"):
-            gw_init.prepare_band_metadata(None, raw, None, 1, quiet, sym, wfn_r)
+            gw_init.prepare_band_metadata(None, raw, None, 1, quiet, sym, wfn_r,
+                                          lattice=(4, 4, 4))
     with pytest.raises(_Reached):
         restart_bundle.unfold_parent_faces(
             (np.zeros(1),), str(restart), str(deck), mesh_xy=None)

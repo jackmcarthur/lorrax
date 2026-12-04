@@ -129,7 +129,7 @@ def test_bare_channel_reader_requests_only_owned_mu_columns(monkeypatch,side):
     monkeypatch.setattr(zeta_loader,'ZetaLoader',OwnedReader)
     q=np.array([[0.,0.,0.],[.2,0.,0.],[-.2,0.,0.]])
     result,ch,nz,kernel,nmu=LC.read_channel_rows('owned fixture',q,sys_dim=3,
-        kgrid=(3,1,1),mc_average_vcoul_body=False,mesh_xy=mesh)
+        kgrid=(3,1,1),mc_average_vcoul_body=False,mesh_xy=mesh,centroid_lattice=None)
     wanted=np.pad(values[:,:,1][:,None],((0,0),(0,0),(0,carrier-logical)))
     for shard in result.addressable_shards:
         np.testing.assert_array_equal(np.asarray(shard.data),wanted[shard.index])

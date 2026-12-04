@@ -102,6 +102,29 @@ class ZetaChannel(NamedTuple):
     output_file: str
 
 
+def route_g_sample_operands(sphere_par, fft_grid, rows, lattice):
+    """``(g3, x)``: the operands of the route-G centroid samples
+    ``ψ_{nks}(r_μ) = Σ_G c e^{2πi(k+G)·x_μ}/√N`` (``isdf.zeta_mubatch``).
+
+    ``sphere_par (n_par, ngk)`` is the flat FFT-box cell of each parent
+    sphere slot (``≥ N_r`` on a pad slot), ``rows (n_μ, 3)`` integer rows on
+    ``lattice``.  Returns ``g3 (n_par, ngk, 3) int32`` (pad slots 0) and
+    ``x = rows / lattice`` ``(n_μ, 3)`` float64.  On the FFT box ``g3`` is the
+    box residue of each G, exact at box cells (``x`` a multiple of ``1/N``);
+    on any other lattice it is the signed Miller index.
+    """
+    from file_io.centroids import rows_to_frac
+    fgv = np.asarray(fft_grid, dtype=np.int64).reshape(3)
+    if tuple(int(v) for v in np.asarray(lattice).reshape(3)) == tuple(fgv.tolist()):
+        flat = np.where(sphere_par < int(np.prod(fgv)), sphere_par, 0)
+        g3 = np.stack([flat // (fgv[1] * fgv[2]), (flat // fgv[2]) % fgv[1],
+                       flat % fgv[2]], axis=-1).astype(np.int32)
+    else:
+        from common.gvec_fft_box import box_cells_to_miller
+        g3 = box_cells_to_miller(np.asarray(sphere_par), fgv)[0]
+    return g3, rows_to_frac(rows, lattice)
+
+
 def _fit_mubatch(
     *, wfn, meta, centroid_indices, mesh_xy, plan, parent_psi,
     band_range_full, bispinor, bispinor_lift, k_unfold_plan,
@@ -179,10 +202,8 @@ def _fit_mubatch(
             raise ValueError("_fit_mubatch: the loader's full-BZ rows are not the "
                              "C-order k grid the k-convolution assumes")
         kpar = np.asarray(k_unfold_plan.k_parent_frac, dtype=np.float64)
-        fgv = np.asarray(fft_grid, dtype=np.int64)
-        flat = np.where(sphere_par < int(np.prod(fgv)), sphere_par, 0)
-        g3 = np.stack([flat // (fgv[1] * fgv[2]), (flat // fgv[2]) % fgv[1],
-                       flat % fgv[2]], axis=-1).astype(np.int32)
+        g3, x_cent = route_g_sample_operands(
+            sphere_par, fft_grid, centroid_indices, k_unfold_plan.lattice)
         g3 = jax.make_array_from_callback(
             g3.shape, NamedSharding(mesh_xy, P(None, ('x', 'y'), None)),
             lambda idx: g3[idx])
@@ -219,7 +240,6 @@ def _fit_mubatch(
                                        zstore_layout, _ZSTORE_HOST_FRAC)
     plane_from_col = np.asarray(jax.device_get(cyl[2]))
     canon = np.asarray(k_unfold_plan.layout.axis.packed_to_canonical)
-    x_cent = np.asarray(centroid_indices, dtype=np.float64) / np.asarray(fft_grid)
     ops = (_device_put_process_local(w_l, rep), _device_put_process_local(w_r, rep),
            _device_put_process_local(kpar, rep))
     rank_sh = NamedSharding(mesh_xy, P(('x', 'y')))
@@ -778,6 +798,7 @@ def fit_zeta_to_h5(
             path = output_files[v]
             _isdf_hdr = IsdfHeader.build(
                 r_mu_fft_idx=_cent_idx_np, fft_grid=meta.fft_grid,
+                lattice=meta.mu_basis.lattice,
                 density='scalar' if v == 0 else 'current', vertex_mu_L=v,
                 zeta_layout='G_flat', gvec_components=_gflat_gvec_components,
                 ngk_per_q=_gflat_ngk_per_q, zeta_cutoff_ry=float(zeta_cutoff_ry))

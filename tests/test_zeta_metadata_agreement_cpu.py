@@ -84,7 +84,7 @@ def test_fit_metadata_uses_the_shared_transaction_owner(monkeypatch, tmp_path, f
     monkeypatch.setattr(fit, '_fit_mubatch', batches)
     meta = SimpleNamespace(n_rmu=4, n_rmu_padded=4, n_rtot=8, nk_tot=1,
         kgrid=(1, 1, 1), fft_grid=(2, 2, 2), sys_dim=3,
-        b_id_0=0, b_id_3=1, b_id_4=2)
+        b_id_0=0, b_id_3=1, b_id_4=2, mu_basis=SimpleNamespace(lattice=(2, 2, 2)))
     kwargs = dict(wfn=SimpleNamespace(_filename='fixture WFN'),
         sym=SimpleNamespace(kvecs_asints=np.zeros((1, 3), np.int32)), meta=meta,
         centroid_indices=np.zeros((4, 3), np.int32), mesh_xy=mesh,

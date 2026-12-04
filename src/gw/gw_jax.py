@@ -412,8 +412,13 @@ def _load_system_inputs(config, input_dir, mesh_xy, report, print0, _config_prov
     if config.bispinor and config.paths.centroids_file_current:
         centroid_sets.append(load_centroid_basis(
             config.paths.centroids_file_current, wfn.fft_grid, sym=sym))
-    for basis in centroid_sets:
-        refuse_lattice_rows(basis.lattice, wfn.fft_grid, f"lorrax-gw ({basis.path})")
+    # Rows on a lattice other than the FFT box run on the charge set of a
+    # scalar or spinor deck; the bispinor path (the current set and the
+    # four-current charge carrier) reads FFT-box cells only.
+    if config.bispinor:
+        for basis in centroid_sets:
+            refuse_lattice_rows(basis.lattice, wfn.fft_grid,
+                                f"lorrax-gw bispinor ({basis.path})")
     nonclosed = [basis.path for basis in centroid_sets if not basis.orbit_closed]
     if nonclosed:
         log.warning("WARNING: non-orbit-closed centroid set(s): " + ", ".join(nonclosed)
@@ -1880,7 +1885,8 @@ def _run_gw_stages(args, _t_main, _pre_main, opened):
 	    config, input_dir, mesh_xy, report, print0, _config_provenance)
 	(
 	    meta, band_slices, zeta_fit_edge) = prepare_band_metadata(
-	    centroid_indices, config, mesh_xy, n_rmu, print0, sym, wfn)
+	    centroid_indices, config, mesh_xy, n_rmu, print0, sym, wfn,
+	    lattice=centroid_basis.lattice)
 	(
 	    enk_dft) = _report_sampling_and_bands(
 	    band_slices, centroid_basis, config, material_class, mesh_xy, meta, mode,

@@ -83,7 +83,8 @@ def _solve_dressed_rows(G, Q, v):
     return Ft, 0.5 * (P + jnp.conj(jnp.swapaxes(P, -1, -2)))
 
 
-def read_channel_rows(zeta_path, q_frac, *, sys_dim, kgrid, mc_average_vcoul_body, mesh_xy):
+def read_channel_rows(zeta_path, q_frac, *, sys_dim, kgrid, mc_average_vcoul_body, mesh_xy,
+                      centroid_lattice):
     """Bare channel rows F (n_q, n_L, n_rmu) in canonical order, and the channel table.
 
     Owned centroid hyperslabs of n_L columns per q from ``zeta_q_G`` (the q rows of
@@ -102,7 +103,7 @@ def read_channel_rows(zeta_path, q_frac, *, sys_dim, kgrid, mc_average_vcoul_bod
     from vcoul import lr_channels
     from zeta_loader import ZetaLoader
 
-    with ZetaLoader(zeta_path) as zl:
+    with ZetaLoader(zeta_path, centroid_lattice=centroid_lattice) as zl:
         bvec = np.asarray(zl.bvec, dtype=np.float64) * float(zl.blat)
         cell_volume = float(zl.cell_volume)
         n_z = slab_shells(bvec) if int(sys_dim) == 2 else 0
@@ -229,6 +230,7 @@ def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy):
     import jax.numpy as jnp
     from jax.sharding import NamedSharding, PartitionSpec as P
 
+    from file_io.isdf_header import off_box_lattice
     from .v_q_g_flat import _resolve_ibz_q_list
 
     sys_dim = int(getattr(meta, "sys_dim", 0) or 0)
@@ -247,7 +249,9 @@ def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy):
     F, ch, n_z, head_kernel, n_rmu = read_channel_rows(
         zeta_path, q_frac, sys_dim=sys_dim, kgrid=meta.kgrid,
         mc_average_vcoul_body=bool(getattr(config.head, "mc_average_vcoul_body", False)),
-        mesh_xy=mesh_xy)
+        mesh_xy=mesh_xy,
+        centroid_lattice=(None if centroid_indices is None else
+                          off_box_lattice(meta.mu_basis.lattice, meta.fft_grid)))
     basis = getattr(meta, "mu_basis", None)
     F_run = basis.pack_axis(F, 2) if basis is not None else F
     if int(F_run.shape[-1]) != int(chi0_q.shape[-1]):
