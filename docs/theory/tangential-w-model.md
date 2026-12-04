@@ -844,13 +844,18 @@ The table reports the mean absolute error of eigenvalues of the complete one-sho
 | Si | 64 | 1,092 | 20 | 396 | 228 | 0.70 |
 | GaAs | 512 | 800 | 36 | 589 | 1,752 | 2.27 |
 | Monolayer MoS₂ | 9 | 640 | 40 | 559 | 70 | 3.98 |
+| MgO | 64 | 1,168 | 36 | 776 | 8 | 2.15 |
 | AgI | 216 | 1,398 | 26 | 969 | 822 | 4.00 |
 | TlBr | 216 | 1,386 | 24 | 820 | 1,050 | 3.19 |
 | Na | 27 | 671 | 36 | 199 | 42 | 0.06 |
 
-AgI, TlBr and Na ran through ordinary frequency sampling, pole construction and self-energy evaluation. Si, GaAs and MoS₂ used previously measured frequency samples and pole parents and ran the new charge projection and native self-energy. These fixed orbital and momentum bases isolate the error introduced by modeling screening. The table does not establish convergence in the electronic bands, k grid or centroid count.
+AgI, TlBr and Na ran through ordinary frequency sampling, pole construction and self-energy evaluation. Si, GaAs, MoS₂ and MgO used previously measured frequency samples and pole parents and ran the new charge projection and native self-energy. These fixed orbital and momentum bases isolate the error introduced by modeling screening. The table does not establish convergence in the electronic bands, k grid or centroid count.
 
 TlBr shows why the external Hamiltonian enters the reduction. At the same 24 frequencies, a fit retaining 99.9% of the optical trace alone used 277 poles and gave 9.22 meV. Including the exterior trace gave 3.19 meV, a 95th percentile of 10.83 meV and a maximum of 20.12 meV. Refining the independent contour changed the optical energies by less than 0.00005 meV on average. On AgI the original 31-frequency calculation used 1,398 poles and averaged 1.20 meV. The optical recipe uses 26 frequencies, 86 Green-function time evaluations and a largest Hermite Gram side of 4,752, compared with 92 evaluations and a side of 5,632 in the original calculation.
+
+At fixed electronic inputs, looser charge tolerances can save poles at the expense of optical accuracy. Allowing 1% exterior trace loss with the same optical tolerance and eigenvector ordering reduced AgI from 969 to 892 poles and raised its mean from 4.00 to 8.21 meV. In the independent MgO test the 776-pole fit also gave 3.15 meV over the 224 states within 2 eV of the band edges.
+
+For AgI at the same broadening, requesting ±5 eV used 974 poles and averaged 3.02 meV across 3,828 levels. Requesting −100 to +50 eV used 1,312 and averaged 24.56 meV across all 13,824 available levels (−91.31 to +19.93 eV). A full-head AgI calculation in the default window gave 4.003 meV with 969 poles against the independently evaluated orbital body and full static head. These comparisons use the finite screening and Green bands of each deck.
 
 ### Ordered optical screening on an explicit physical q grid
 
@@ -894,6 +899,10 @@ basis changes the accuracy even with the same W construction rule. The
 distinct, freshly sampled 37-site Fe parent at $\eta=0.05$ eV gave 15.44 /
 15.94 meV in these windows. The broadening is an input; these measurements
 qualify only the indicated states, broadening and spatial inputs.
+
+In the 5 eV window, native signed parents with up to 1,678 Fe and 2,376 Ni poles gave 4.38 and 3.08 meV, respectively. The optical preset gives 4.39 and 3.15 meV with at most 1,258 and 1,780 positive factors. A separate Ni test changed the band energies by up to 10 meV and the occupations by up to 0.005 while conserving charge and keeping the centroids and orbitals fixed. Both the pole model and orbital contour were rebuilt on all 64 q. Across the same 427 levels the contour mean absolute level change was 0.784 meV. The model reproduced those signed changes with a mean absolute discrepancy of 0.163 meV. Its absolute mean error was 3.184 meV. This checks one small passive perturbation.
+
+With only the Fe broadening changed from 0.25 to 0.05 eV, the ordinary optical preset stopped before writing W. At the 0.200i eV sample it could not reach the time-integration tolerance of 10⁻⁸ within the 192-node limit. The 37-frequency result above used a separate acquisition. A user requiring 0.05 eV in magnetic Fe should converge contour deformation with the selected head treatment.
 
 The version-2 ordered model requires passive occupations: across distinct
 screening energies the occupation must be nonincreasing. Let $D$ be the largest
