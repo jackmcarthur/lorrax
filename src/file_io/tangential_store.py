@@ -3159,15 +3159,17 @@ def _export_spatial_header(path, source_wfn, meta, *, kind, source):
     striping policy. Serial metadata appends never create or replace it.
     """
     from file_io.mf_header import copy_mf_header
-    from file_io.isdf_header import write_centroid_coordinates
+    from file_io.isdf_header import off_box_lattice, write_centroid_coordinates
 
     def append():
         copy_mf_header(source_wfn, path, dst_mode="a")
         with open_h5_settled(path, "a") as f:
             group = f.create_group(kind + "_header")
             indices = np.asarray(meta.mu_basis.canonical_indices, np.int32)
+            lattice = meta.mu_basis.lattice
             write_centroid_coordinates(
-                group, indices, indices / np.asarray(meta.fft_grid, np.float64))
+                group, indices, indices / np.asarray(lattice, np.float64),
+                off_box_lattice(lattice, meta.fft_grid))
             group.create_dataset("source_store", data=np.bytes_(str(source)))
             group.create_dataset("q_order", data=np.bytes_("canonical raw irreducible parents"))
             if kind == "poles":

@@ -133,6 +133,8 @@ def _check_zeta_h5_matches_basis(zeta_h5_path, n_rmu, print_fn=print,
 	existing = probe.mu_extent          # μ off the ζ BLOCK (dispatch: public API)
 	zeta_done = probe.zeta_done         # isdf_header/zeta_is_done
 	header_grid = probe.r_mu_fft_idx    # isdf_header/centroids/r_mu_fft_idx
+	from file_io.isdf_header import refuse_isdf_lattice
+	refuse_isdf_lattice(probe.centroid_lattice, None, zeta_h5_path)   # this run reads FFT-box cells
 	if existing is not None and existing != int(n_rmu):
 		raise ValueError(
 			f"{zeta_h5_path} holds a ζ for n_mu={existing}, but this run has "

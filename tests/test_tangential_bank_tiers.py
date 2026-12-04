@@ -44,7 +44,7 @@ def main():
     indices = np.zeros((logical, 3), np.int32); indices[:, 0] = np.arange(logical)
     layout = build_square_grouped_shard_layout([0] * 9 + [1] * 2 + [2] * 2, (2, 2))
     basis = PackedCentroidBasis(mesh, layout, indices, int(padded_mu_extent(logical, mesh)),
-                                (logical, 1, 1))
+                                grid)
     assert not basis.is_identity and np.any(~basis.active_mask)
     meta = SimpleNamespace(nkx=59, nky=1, nkz=1, nk_tot=nq, nspinor=2,
         nspinor_wfnfile=2, nspin=1, n_rmu=logical, n_rmu_padded=basis.n_packed,

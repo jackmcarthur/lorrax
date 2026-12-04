@@ -5267,9 +5267,16 @@ def read_kin_ion_full_bz(filename):
     return read_full_bz_dataset(filename, "kin_ion")
 
 
-def _read_isdf_group(f: h5py.File) -> IsdfHeader:
-    from file_io.isdf_header import IsdfHeader, _GROUP
+def _read_isdf_group(f: h5py.File, centroid_lattice) -> IsdfHeader:
+    from file_io.isdf_header import IsdfHeader, _GROUP, refuse_isdf_lattice
     g = f[_GROUP]
+    # The lattice the centroid rows index, when it is not the FFT box
+    # (file_io.isdf_header.write_centroid_coordinates).  Checked on every
+    # read against the lattice the caller reads rows on.
+    recorded = g['centroids'].attrs.get('centroid_lattice')
+    if recorded is not None:
+        recorded = tuple(int(v) for v in np.asarray(recorded).reshape(3))
+    refuse_isdf_lattice(recorded, centroid_lattice, f.filename)
     # Legacy files predate the ``zeta_is_done`` field; treat as ``True``
     # (they were always written atomically at end-of-fit).  Legacy files
     # also predate ``zeta_layout``; treat as ``'r_space'``.  New files
@@ -5298,6 +5305,7 @@ def _read_isdf_group(f: h5py.File) -> IsdfHeader:
         ngk_per_q=nk,
         zeta_cutoff_ry=cutoff,
         fit_provenance=prov,
+        centroid_lattice=recorded,
     )
 
 
@@ -5307,15 +5315,21 @@ def _decode_isdf_str(v) -> str:
     return str(v)
 
 
-def read_isdf_header(path: str | Path) -> IsdfHeader:
-    """Open ``path`` and return its ``isdf_header`` group."""
+def read_isdf_header(path: str | Path, *, centroid_lattice=None) -> IsdfHeader:
+    """Open ``path`` and return its ``isdf_header`` group.
+
+    ``centroid_lattice``: the lattice the caller reads the centroid rows on,
+    in the :func:`file_io.isdf_header.off_box_lattice` spelling (``None``:
+    FFT-box cells).  A file whose rows index another lattice is refused
+    (``GATE isdf_centroid_lattice``).
+    """
     with open_h5_settled(str(path), 'r') as f:
-        return _read_isdf_group(f)
+        return _read_isdf_group(f, centroid_lattice)
 
 
-def read_isdf_header_from_file(f: h5py.File) -> IsdfHeader:
+def read_isdf_header_from_file(f: h5py.File, *, centroid_lattice=None) -> IsdfHeader:
     """Same as :func:`read_isdf_header` but operates on an open handle."""
-    return _read_isdf_group(f)
+    return _read_isdf_group(f, centroid_lattice)
 
 
 def require_parent_screening_consumer(config):
