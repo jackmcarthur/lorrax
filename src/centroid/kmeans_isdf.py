@@ -1055,12 +1055,9 @@ def _restore_orbit_pool(indices, fft_grid, weight, Rinv, tau, target):
     for point in free:
         if count + sizes[point] > target:
             continue
-        seed = np.asarray(np.unravel_index(point, tuple(grid))) / grid
-        images = _sym.r_action_forward(
-            seed[None, :], np.asarray(Rinv), np.asarray(tau), wrap=False)
-        image_idx, _ = _sym.snap_to_grid_and_split_wrap(images, grid)
-        orbit = np.unique(np.ravel_multi_index(
-            image_idx.reshape(-1, 3).T, tuple(grid)))
+        seed = np.column_stack(np.unravel_index([point], tuple(grid)))
+        orbit = np.sort(np.ravel_multi_index(_sym.unfold_orbits_on_lattice(
+            seed, grid, Rinv, tau)[0].T, tuple(grid)))
         parts.append(np.column_stack(np.unravel_index(orbit, tuple(grid))))
         count += len(orbit)
         if count == target:

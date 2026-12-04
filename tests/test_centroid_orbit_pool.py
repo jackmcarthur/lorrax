@@ -151,3 +151,47 @@ def test_legacy_group_pc_dependent_labels_and_independent_factor():
         assert np.all((piv >= 0) & (piv < 22))
         np.testing.assert_allclose(L, factor, rtol=1e-11, atol=1e-11)
         assert np.max(np.abs(L[:, d_taken == 0]), initial=0) == 0
+
+
+def test_selector_rows_are_whole_orbits_on_the_lattice():
+    """The selector's snap and unfold, on the host alone: positions off the
+    lattice become whole orbits of rows (checked by enumeration in exact
+    fractions), a repeated and a special representative are made up to the
+    candidate budget, the same code serves a coarse and a fine lattice, and a
+    box the group does not map onto itself refuses by name."""
+    from fractions import Fraction
+    import pytest
+    from centroid.kmeans_cli import _snap_and_unfold
+    from symmetry_maps import (centroid_source_map_and_wrap, lattice_orbit_structure,
+                               recover_atomic_space_group)
+    R, Rinv, tau = recover_atomic_space_group(              # Si, Fd-3m: 48 operations
+        np.array([[0., 1, 1], [1, 0, 1], [1, 1, 0]]),
+        np.array([[0., 0, 0], [.25, .25, .25]]), np.array([0, 0]))
+    assert len(R) == 48
+    shift = [[Fraction(float(v)).limit_denominator(8) for v in row] for row in tau]
+
+    def orbit(row, box):
+        return {tuple(int((sum(int(Rinv[s][a][b]) * Fraction(int(row[b]), box[b])
+                               for b in range(3)) + shift[s][a]) % 1 * box[a])
+                      for a in range(3)) for s in range(48)}
+
+    rng = np.random.default_rng(0)
+    for box in ((12, 12, 12), (24, 24, 24)):
+        frac = rng.random((9, 3))
+        frac[7] = frac[6]                                  # two representatives, one row
+        frac[8] = 0.01 / box[0]                            # rounds to an atom: an orbit of 2
+        reps = np.rint(frac * box).astype(int) % box
+        first = set().union(*(orbit(row, box) for row in reps))
+        target = 9 * 48
+        indices, snapped, n_unique, orbit_id = _snap_and_unfold(
+            frac, box, rng.random(box), True, Rinv, tau, 48, target)
+        rows = set(map(tuple, indices.tolist()))
+        assert indices.dtype == np.int64 and len(rows) == len(indices) == n_unique
+        assert np.array_equal(snapped, indices / np.array(box))
+        assert np.array_equal(indices[:8], reps[[0, 1, 2, 3, 4, 5, 6, 8]])
+        assert first <= rows and len(first) < n_unique <= target      # pool made up
+        assert all(orbit(row, box) <= rows for row in indices)        # whole orbits
+        assert np.array_equal(orbit_id, lattice_orbit_structure(indices, box, Rinv, tau)[0])
+        centroid_source_map_and_wrap(indices, R, 2*np.pi*tau, box)
+    with pytest.raises(ValueError, match="GATE centroid_lattice_invariance"):
+        _snap_and_unfold(frac, (36, 36, 40), None, True, Rinv, tau, 48, target)

@@ -371,58 +371,50 @@ def _resolve_weight(args, wfn, sym, R, tau, dist_mesh=None):
     return weight, label, (left_range, right_range)
 
 
-def _snap_and_unfold(centroids_frac, fft_grid, weight, orbit_aware,
+def _snap_and_unfold(centroids_frac, lattice, weight, orbit_aware,
                      Rinv, tau, n_sym, M_cand):
-    """Fractional centroids → unique FFT-grid points.
+    """Fractional centroids → distinct rows of the lattice ``lattice``.
 
-    Returns ``(indices, fractional, n_unique, orbit_id)``.
+    ``lattice`` ``(M1, M2, M3)`` is the lattice the weight is sampled on (the
+    FFT box in :func:`select_points`); a row ``n`` is the point ``n / M``.
+    With symmetry, the representatives are rounded to rows and unfolded by
+    the service's exact integer action ``n' = (A_s n + t_s) mod M``
+    (``r' = Rinv·r + τ``), so the set is closed with no tolerance; a lattice
+    the group does not map onto itself refuses by name.
+
+    Returns ``(indices (n, 3) int64, fractional (n, 3), n_unique, orbit_id)``.
     """
     if orbit_aware:
-        # Snap reps to the FFT grid FIRST. Lloyd produces off-grid fp64 reps,
-        # and their fp64 sym images would round inconsistently — two
-        # mathematically sym-related reps could land on different grid
-        # cells. Snap-then-unfold guarantees on-grid orbit closure (because
-        # R is integer and τ × fft_grid is integer for grid-commensurate τ).
-        _, reps_snapped, _ = snap_centroids_to_grid(
-            centroids_frac, fft_grid, deduplicate=False)
-        # Unfold with Rinv = inv(mtrx): the BGW r-action is r' = Rinv·r + τ,
-        # matching centroid_source_map_and_wrap and validate_atomic_symmetries.
-        # A no-op vs forward S on symmorphic systems (CrI3, MoS2); critical
-        # for Si Fd-3m.
-        from symmetry_maps import unfold_orbit_unique_with_id
-        unfolded, orbit_id = unfold_orbit_unique_with_id(
-            reps_snapped, np.asarray(Rinv), np.asarray(tau))
+        indices, orbit_id = symmetry_maps.unfold_orbits_on_lattice(
+            symmetry_maps.snap_representatives_to_lattice(
+                centroids_frac, lattice, Rinv, tau), lattice, Rinv, tau)
         log.debug(f"\nUnfolded {centroids_frac.shape[0]} reps → "
-                  f"{unfolded.shape[0]} distinct centroids (n_sym={n_sym})")
-        indices, snapped, _ = snap_centroids_to_grid(
-            unfolded, fft_grid, deduplicate=False)
+                  f"{indices.shape[0]} distinct centroids (n_sym={n_sym})")
         before = len(indices)
         indices = _restore_orbit_pool(
-            indices, fft_grid, weight, Rinv, tau, M_cand)
+            indices, lattice, weight, Rinv, tau, M_cand)
         if len(indices) > before:
-            # Reuse the symmetry service's orbit IDs for every point,
-            # including the redistributed ones, before grouped pruning.
-            snapped = indices.astype(float) / np.asarray(fft_grid)
-            unfolded, orbit_id = unfold_orbit_unique_with_id(
-                snapped, np.asarray(Rinv), np.asarray(tau))
-            indices, snapped, _ = snap_centroids_to_grid(
-                unfolded, fft_grid, deduplicate=False)
+            # Orbit ids for every point, the restored ones included, before
+            # grouped pruning.
+            indices, orbit_id = symmetry_maps.unfold_orbits_on_lattice(
+                indices, lattice, Rinv, tau)
             log.info(f"Restored snapped candidate pool: {before} → "
                      f"{len(indices)} unique points in complete spatial orbits")
-        return indices, snapped, indices.shape[0], orbit_id
+        return (indices, indices.astype(float) / np.asarray(lattice),
+                indices.shape[0], orbit_id)
 
-    log.debug(f"\nSnapping {M_cand} centroids to FFT grid {fft_grid}...")
+    log.debug(f"\nSnapping {M_cand} centroids to the lattice {lattice}...")
     indices, snapped, n_dups = snap_centroids_to_grid(
-        centroids_frac, fft_grid, deduplicate=True)
+        centroids_frac, lattice, deduplicate=True)
     if n_dups == 0:
         log.debug(f"✓ All {indices.shape[0]} centroids on unique grid points.")
         return indices, snapped, indices.shape[0], None
 
     log.debug(f"⚠ {n_dups} duplicates; redistributing to nearby grid points...")
     snapped = ensure_unique_centroids(
-        centroids_frac, fft_grid, rho=weight)
-    indices = (np.round(snapped * np.asarray(fft_grid))
-               .astype(np.int64) % np.asarray(fft_grid))
+        centroids_frac, lattice, rho=weight)
+    indices = (np.round(snapped * np.asarray(lattice))
+               .astype(np.int64) % np.asarray(lattice))
     return indices, snapped, snapped.shape[0], None
 
 
