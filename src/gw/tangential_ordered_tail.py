@@ -157,17 +157,24 @@ def _columns(matrix, indices, logical_count, face):
     return jnp.where((jnp.arange(indices.size) < logical_count)[None, None, :], selected, 0.0)
 
 
-def _exterior_metric(raw, t, v, indices, n_complement, limits, *, matmul, eigh, face):
+def _exterior_metric(raw, t, v, indices, n_complement, limits, *, matmul, eigh, face, both_signs=False):
     transfer, plus, minus, eta = limits
     kernel = (exterior_kernel(t, transfer, plus, eta) + exterior_kernel(t, transfer, minus, eta)) / (
         4 * jnp.pi
     )
+    if both_signs:
+        # The advanced covariance is the conjugate of the retarded kernel.
+        # Its average is real PSD. The spatial residue Gram stays complex.
+        kernel = kernel.real
     complement = _columns(v, indices, n_complement, face)
     small = matmul(complement, matmul(raw * kernel[None], complement), transa="C")
     values, directions = eigh(
         tile_hermitian(_pad_nulls(small, jnp.arange(indices.size) < n_complement), face)
     )
     return complement, values, directions
+
+
+_paired_exterior_metric = partial(_exterior_metric, both_signs=True)
 
 
 def _ritz(
@@ -206,7 +213,17 @@ def _stage(function, mesh, plan, room_key):
 
 
 def project_ordered_branch(
-    b, poles2, count, window, *, mesh, eigenplan, column_extent, admit_stage, multiplet_tol
+    b,
+    poles2,
+    count,
+    window,
+    *,
+    mesh,
+    eigenplan,
+    column_extent,
+    admit_stage,
+    multiplet_tol,
+    exterior_metric="retarded",
 ):
     """Reduce a single native positive parent with the resolved face algebra and explicit memory admission.
 
@@ -218,6 +235,8 @@ def project_ordered_branch(
     device workspace beside the listed live arrays. Every GEMM and eigensolve
     uses the resolved distrib_la face kernels. Only spectra reach the host.
     The returned b and poles2 retain the input carrier and the counted prefix.
+    The exterior objective fits retarded amplitudes by default. "retarded_advanced"
+    averages the two sign covariances and respects antiunitary changes of frame.
     """
     if (
         b.ndim != 3
@@ -240,13 +259,19 @@ def project_ordered_branch(
     face = NamedSharding(mesh, P(None, "x", "y"))
     if b.sharding != face:
         raise ValueError("Ordered tail input factor must already be on the constructor x/y face")
+    if exterior_metric not in ("retarded", "retarded_advanced"):
+        raise ValueError("Expected retarded or retarded_advanced exterior metric")
     all_poles = np.asarray(jax.device_get(jax.device_put(poles2, rep)))[0]
     t2 = all_poles[:count]
     if np.any(~np.isfinite(t2)) or np.any(t2 <= 0) or np.any(t2[1:] < t2[:-1]):
         raise ValueError("Ordered tail requires positive sorted finite physical poles")
     low = int(np.searchsorted(t2, (window.cutoff_ev / RYD_TO_EV) ** 2, side="right"))
     info = dict(
-        parent_count=int(count), copied_low=low, optical_cap=window.n_centroids, target=window.target
+        parent_count=int(count),
+        copied_low=low,
+        optical_cap=window.n_centroids,
+        target=window.target,
+        exterior_metric=exterior_metric,
     )
     if count <= window.target:
         return b, poles2, int(count), dict(info, delivered_count=int(count), projected=False)
@@ -291,7 +316,7 @@ def project_ordered_branch(
     comp = extent(physical_comp)
     ci = device(np.clip(far - 1 - optical - np.arange(comp), 0, far - 1))
     complement, ext_values, ev = execute(
-        _exterior_metric,
+        _paired_exterior_metric if exterior_metric == "retarded_advanced" else _exterior_metric,
         eigenplan(comp),
         (raw, t, v, ci, device(physical_comp), limits),
         (b, poles2, a, raw, t, v),

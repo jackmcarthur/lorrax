@@ -41,7 +41,7 @@ def test_analytic_exterior_includes_conjugation_and_repeated_poles():
     assert np.linalg.eigvalsh(got)[0] > -1e-12
 
 
-def reference(b, t, low, window):
+def reference(b, t, low, window, *, paired=False):
     high = t[low:]
     a = b[:, low:] / np.sqrt(2 * high)
     transfer, p, m, h = (
@@ -55,10 +55,13 @@ def reference(b, t, low, window):
     # Independent weighted-quadrature expression for the physical exterior Gram.
     x, w = np.polynomial.legendre.leggauss(240)
     exterior = np.zeros_like(raw)
+    signs = (-1, 1) if paired else (1,)
     for end in [p, m]:
         xx = (end + transfer) / 2 + (end - transfer) * x / 2
-        rows = 1 / (xx[:, None] - high[None, :] + 1j * h)
-        exterior += raw * (rows.conj().T @ ((w * (end - transfer) / (8 * np.pi))[:, None] * rows))
+        for sign in signs:
+            rows = 1 / (xx[:, None] - high[None, :] + 1j * h * sign)
+            quadrature = w * (end - transfer) / (8 * np.pi * len(signs))
+            exterior += raw * (rows.conj().T @ (quadrature[:, None] * rows))
     e, v = np.linalg.eigh(rem.conj().T @ exterior @ rem)
     n = window.target - window.n_centroids
     sub = np.column_stack([hold, rem @ v[:, -n:]])
@@ -70,7 +73,8 @@ def branch(b, w, z):
     return (b / (2 * w * (z - w))) @ b.conj().T
 
 
-def test_distributed_signed_branch_and_partner_preserve_the_physical_poles():
+@pytest.mark.parametrize("metric", ["retarded", "retarded_advanced"])
+def test_distributed_signed_branch_and_partner_preserve_the_physical_poles(metric):
     side = 2 if len(jax.devices()) >= 4 else 1
     mesh = Mesh(np.array(jax.devices()[: side * side]).reshape(side, side), ("x", "y"))
     mat = NamedSharding(mesh, P(None, "x", "y"))
@@ -104,10 +108,12 @@ def test_distributed_signed_branch_and_partner_preserve_the_physical_poles():
                 column_extent=extent,
                 admit_stage=lambda exe, res: operations.append((exe.memory_analysis(), len(res))),
                 multiplet_tol=1.0e-6,
+                exterior_metric=metric,
             )
         cb, ct = np.asarray(child)[0, :, :k], np.sqrt(np.asarray(p2)[0, :k])
-        gb, gt = reference(b, t, 1, w)
+        gb, gt = reference(b, t, 1, w, paired=metric == "retarded_advanced")
         assert len(operations) == 4 and (k, receipt["copied_low"]) == (6, 1)
+        assert receipt["exterior_metric"] == metric
         np.testing.assert_array_equal(cb[:, :1], b[:, :1])
         np.testing.assert_array_equal(ct[:1], t[:1])
         assert np.all(np.asarray(child)[0, :, k:] == 0)
