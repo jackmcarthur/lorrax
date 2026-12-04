@@ -43,6 +43,8 @@ from jax import shard_map
 from common.wfn_layout import (band_sphere_spec, PSI_NMU_SPEC, PSI_MUNT_SPEC,
                                PSI_NMU_ACC_SPEC, PSI_MUNT_ACC_SPEC)
 from common.wfn_transforms import _priced_executable
+from common.fft_helpers import lattice_phase_tile, refuse_residue_overflow
+from common.gvec_fft_box import box_cells_to_miller
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 from runtime.padding import spec_divisor
 
@@ -962,7 +964,8 @@ def _pad_sphere_index(sphere_index: np.ndarray, width: int, n_rtot: int) -> np.n
 
 @lru_cache(maxsize=None)
 def _gslot_face_kernel(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
-                       ngk_c: int, mu_pad: int, mu_t: int, with_faces: bool):
+                       ngk_c: int, mu_pad: int, mu_t: int, with_faces: bool,
+                       lattice: tuple):
     """Band-sharded ψ chunk → G-slot chunk (+ centroid DFT into the faces).
 
     Per rank: ONE all-to-all moves the chunk from ``bands_XY`` to
@@ -974,10 +977,15 @@ def _gslot_face_kernel(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
     onto ψ_x's x-major 1/P accumulator slice (``PSI_MUNT_ACC_SPEC``); ψ_y's
     y-major slice (``PSI_NMU_ACC_SPEC``) is the transpose partner's, one
     collective permute of 1/P (:func:`_gslot_faces_kernel` lands both on
-    the faces).  The phase is formed from integer residues
-    ``(G_a r_a mod n_a)/n_a``, the twiddles the FFT itself uses.
+    the faces).  ``r_μ = rows / lattice``: the rows of ``r_mu`` index
+    ``lattice`` ``(M1, M2, M3)``, the FFT box for box cells.  The phase tile
+    is :func:`common.fft_helpers.lattice_phase_tile` on the signed Miller
+    indices, integer residues ``(G_a r_a mod M_a)/M_a``: the twiddles an FFT
+    on the lattice uses, and on the FFT box the same integers as the box
+    residue of ``G``.
     """
     nx, ny, nz = fft_grid
+    refuse_residue_overflow(fft_grid, lattice, "_gslot_face_kernel")
     n_rtot = nx * ny * nz
     XY = ('x', 'y')
     P_ = int(mesh.size)
@@ -996,10 +1004,8 @@ def _gslot_face_kernel(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
             return g, acc_y, acc_x
         p = jax.lax.axis_index('x') * py + jax.lax.axis_index('y')
         idx = jax.lax.dynamic_slice_in_dim(sidx, p * ngk_l, ngk_l, axis=1)
-        valid = idx < n_rtot
-        c = jnp.where(valid, idx, 0)
-        G = jnp.stack([c // (ny * nz), (c // nz) % ny, c % nz], axis=-1)  # (nk, ngk_l, 3)
-        grid = jnp.asarray((nx, ny, nz), dtype=jnp.int32)
+        G, valid = box_cells_to_miller(idx, (nx, ny, nz), xp=jnp)         # (nk, ngk_l, 3)
+        grid = jnp.asarray(tuple(int(v) for v in lattice), dtype=jnp.int32)
         r_t = r_mu.reshape(n_t, mu_t, 3)
         w_t = w_mu.reshape(n_t, mu_t)
 
@@ -1013,10 +1019,7 @@ def _gslot_face_kernel(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
             # chunks or built separably from 1-D tables: one direct formula.
             def one_tile(args):
                 r, w = args                                   # (mu_t, 3), (mu_t,)
-                frac = jnp.sum(
-                    (jnp.mod(Gk[:, None, :] * r[None, :, :], grid)
-                     ).astype(jnp.float64) / grid.astype(jnp.float64), axis=-1)
-                E = jnp.where(vk[:, None], jnp.exp(2j * jnp.pi * frac), 0)
+                E = lattice_phase_tile(Gk, vk, r, grid)
                 bloch = jnp.exp(2j * jnp.pi * jnp.sum(
                     kv[None, :] * r.astype(jnp.float64)
                     / grid.astype(jnp.float64), axis=-1)) * w * inv_sqrt_n
@@ -1089,6 +1092,7 @@ def load_parent_psi_G(
     band_range: tuple[int, int],
     band_chunk: int,
     centroid_indices=None,
+    centroid_lattice=None,
     placement: str = "device",
     bispinor: bool = False,
     bispinor_lift: str | None = None,
@@ -1109,7 +1113,10 @@ def load_parent_psi_G(
     ``band_chunk`` is the planner's band width (padded to the mesh here).
     ``centroid_indices`` ``(n_rmu, 3)``; with ``meta.mu_basis`` the packed
     table and its active mask are used, as in ``load_centroids_band_chunked``,
-    and the faces leave in the same layouts and extents.
+    and the faces leave in the same layouts and extents.  The rows index
+    ``meta.mu_basis.lattice``; rows given without a ``meta.mu_basis`` name
+    theirs with ``centroid_lattice`` ``(M1, M2, M3)`` (the FFT grid for box
+    cells).  ψ is evaluated at ``rows / lattice``, on the box or off it.
 
     ``store_band_range`` optionally retains only a contained logical band
     interval in ``psi_G``/``host_tile``. The read and both centroid faces
@@ -1167,6 +1174,14 @@ def load_parent_psi_G(
                 None, loader))
         (_, _, _, _, _, _, stage_Y, stage_X, mu_pad, _) = (
             _centroid_sampling_shardings(mesh_xy, meta, mu_basis, n_rmu, loader))
+        declared = {tuple(int(v) for v in m) for m in (
+            getattr(mu_basis, "lattice", None), centroid_lattice) if m is not None}
+        if len(declared) != 1:
+            raise ValueError(
+                "load_parent_psi_G: centroid rows need exactly one lattice "
+                "(meta.mu_basis.lattice, or centroid_lattice= for rows without "
+                f"a bundle); got {sorted(declared)}.")
+        lattice, = declared
         if int(mu_pad) % P_:
             raise ValueError(
                 f"load_parent_psi_G: the centroid carrier {int(mu_pad)} does not "
@@ -1196,7 +1211,7 @@ def load_parent_psi_G(
             b0, meta, mu_active_mask, n_rmu, int(mu_pad), b1 - b0, out_X, out_Y,
             stage_X, stage_Y)
     else:
-        mu_pad, mu_t = P_, 1
+        mu_pad, mu_t, lattice = P_, 1, fft_grid      # no faces: no phase is formed
         r_mu_dev = device_put_process_local(np.zeros((P_, 3), np.int32), rep)
         w_mu_dev = device_put_process_local(np.zeros((P_,), np.float64), rep)
         acc_y = jnp.zeros((1, 1, 1, P_), jnp.complex128,
@@ -1232,7 +1247,7 @@ def load_parent_psi_G(
         chunk_bytes = nk * wc * ns * ngk_c * 16 // P_
         if wc not in consumers:
             kern = _gslot_face_kernel(mesh_xy, fft_grid, nk, wc, ns, ngk_c,
-                                      int(mu_pad), int(mu_t), with_faces)
+                                      int(mu_pad), int(mu_t), with_faces, lattice)
             abstract = jax.ShapeDtypeStruct(chunk_shape, jnp.complex128,
                 sharding=NamedSharding(mesh_xy, band_sphere_spec()))
             args = (abstract, sidx, kvecs_dev, r_mu_dev, w_mu_dev, acc_y, acc_x, jnp.int32(0))
