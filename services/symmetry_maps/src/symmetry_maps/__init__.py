@@ -104,6 +104,13 @@ The surface
     Real space: the FFT-grid permutation tables the ISDF centroids and
     the ρ symmetrisation ride on, and the holohedry recovery for decks
     whose header symmetry list is a subset of the true point group.
+``lattice_integer_action`` / ``require_invariant_lattice`` /
+``invariant_lattice`` / ``unfold_orbits_on_lattice`` /
+``lattice_orbit_structure`` / ``snap_representatives_to_lattice`` /
+``rows_on_lattice``
+    The exact integer action on rows of a lattice ``(M1, M2, M3)`` (the
+    FFT box or a centroid lattice): one test of invariance, one unfold,
+    the orbit structure with its site symmetry.  Host NumPy only.
 ``write_qirr_tensor`` / ``read_tensor`` / ``read_tables`` /
 ``allocate_qirr_placeholder`` / ``QirrTables`` / ``QirrHeader``
     q_irr restart tensors: the PRE-UNFOLD wedge on disk with the tables
@@ -273,6 +280,17 @@ from symmetry_maps.qirr_store import (
     validate_qirr_tables,
     write_qirr_tensor,
 )
+from symmetry_maps.lattice_rows import (
+    FINE_LATTICE_EXTENT,
+    LATTICE_TAU_STEP_TOL,
+    invariant_lattice,
+    lattice_integer_action,
+    lattice_orbit_structure,
+    require_invariant_lattice,
+    rows_on_lattice,
+    snap_representatives_to_lattice,
+    unfold_orbits_on_lattice,
+)
 from symmetry_maps.orbit_syms import (
     lattice_grid_point_group,
     CLOSURE_TOL_DEFAULT,
@@ -374,6 +392,11 @@ __all__ = [
     "snap_to_grid_and_split_wrap",
     "recover_atomic_space_group",
     "recover_symmorphic_density_point_group",
+    # exact integer action on rows of a lattice (the FFT box or a centroid lattice)
+    "lattice_integer_action", "require_invariant_lattice", "invariant_lattice",
+    "unfold_orbits_on_lattice", "lattice_orbit_structure",
+    "snap_representatives_to_lattice", "rows_on_lattice",
+    "LATTICE_TAU_STEP_TOL", "FINE_LATTICE_EXTENT",
     # orbit closure: the measurement, its verdict, its tolerance
     "verify_centroid_orbit_closure", "CentroidClosureVerdict",
     "CLOSURE_TOL_DEFAULT",

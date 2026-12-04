@@ -31,6 +31,8 @@ import jax
 import jax.numpy as jnp
 
 from ._compat import deprecated_alias
+from .lattice_rows import (_action_parts, _checked_lattice, flat_cell_key,
+                           rows_of_cells)
 
 #: A service is independently installable and imports no ``common.log``: it logs on the
 #: ``lorrax.`` namespace directly (the handlers in ``common.log`` sit on that root).
@@ -797,10 +799,10 @@ def snap_to_grid_and_split_wrap(images_frac, fft_grid):
 
 
 def centroid_source_map_and_wrap(
-    r_mu_fft_idx: np.ndarray,
+    r_mu_rows: np.ndarray,
     sym_matrices: np.ndarray,
     translations: np.ndarray,
-    fft_grid: np.ndarray | tuple[int, int, int],
+    lattice: np.ndarray | tuple[int, int, int],
     *,
     validate: bool = True,
     extend_trs: bool = False,
@@ -836,9 +838,9 @@ def centroid_source_map_and_wrap(
 
     Parameters
     ----------
-    r_mu_fft_idx
-        (n_rmu, 3) int32 — centroid positions as integer FFT-grid
-        indices ``[0, FFTgrid[a])``.
+    r_mu_rows
+        (n_rmu, 3) int — centroid positions as integer rows of ``lattice``,
+        ``x_μ = r_mu_rows[μ] / lattice`` with ``0 <= row_a < lattice[a]``.
     sym_matrices
         (n_sym, 3, 3) int — BGW ``mtrx``.  These act on G-vectors
         (column convention); for r-space we use the inverse.  We
@@ -847,11 +849,13 @@ def centroid_source_map_and_wrap(
     translations
         (n_sym, 3) float — BGW ``tnp``.  Fractional translation is
         ``τ_frac = translations / (2π)``.
-    fft_grid
-        (3,) int — FFT grid extents.  Centroid positions must be
-        commensurate with this grid AND with the τ × fft_grid product
-        (otherwise the rounded image won't land on a grid point —
-        that's the orbit-closure failure mode).
+    lattice
+        (3,) int — extents ``(M1, M2, M3)`` of the lattice the rows live
+        on: the FFT grid for rows that are box cells, the centroid lattice
+        of the bundle otherwise (:mod:`symmetry_maps.lattice_rows`).  The
+        operations must map it onto itself (``τ × lattice`` integer,
+        :func:`lattice_integer_action`); otherwise the rounded image does
+        not land on a row — that's the orbit-closure failure mode.
     validate
         If True, asserts every row of the result is a permutation
         ``[0, n_rmu)``.  Set False only for offline diagnostics where
@@ -904,11 +908,12 @@ def centroid_source_map_and_wrap(
         table.  Caller should regenerate the centroid set with
         ``kmeans_cli`` in orbit-aware mode, or pass identity-only sym.
     """
-    fft_grid_np = np.asarray(fft_grid, dtype=np.int64).reshape(3)
-    idx = np.asarray(r_mu_fft_idx, dtype=np.int64)
+    fft_grid_np = _checked_lattice(
+        np.asarray(lattice, dtype=np.int64).reshape(3))
+    idx = np.asarray(r_mu_rows, dtype=np.int64)
     if idx.ndim != 2 or idx.shape[1] != 3:
         raise ValueError(
-            f"r_mu_fft_idx must be (n_rmu, 3); got {idx.shape}")
+            f"r_mu_rows must be (n_rmu, 3); got {idx.shape}")
     n_rmu = int(idx.shape[0])
 
     S = np.asarray(sym_matrices, dtype=np.int64)
@@ -943,19 +948,11 @@ def centroid_source_map_and_wrap(
         images_raw, fft_grid_np)
     L_wrap = L_wrap_i.astype(np.int8)
 
-    # Build a fast lookup from FFT-grid triple → centroid index.
-    radix1 = fft_grid_np[1] * fft_grid_np[2]
-    radix2 = fft_grid_np[2]
-    def _flat(idx_arr):
-        return idx_arr[..., 0] * radix1 + idx_arr[..., 1] * radix2 \
-               + idx_arr[..., 2]
-    cent_flat = _flat(idx)                                       # (n_rmu,)
-    img_flat = _flat(img_idx)                                    # (n_sym, n_rmu)
-
-    flat_to_mu = -np.ones(int(fft_grid_np.prod()), dtype=np.int64)
-    flat_to_mu[cent_flat] = np.arange(n_rmu, dtype=np.int64)
-
-    sym_perm = flat_to_mu[img_flat]                              # (n_sym, n_rmu)
+    # Lattice cell → centroid row, through the one lookup of the service
+    # (a cell table for a box, a sorted search for a lattice too fine for one).
+    sym_perm = rows_of_cells(
+        flat_cell_key(img_idx, fft_grid_np), flat_cell_key(idx, fft_grid_np),
+        int(np.prod(fft_grid_np.astype(object))))                # (n_sym, n_rmu)
 
     required = np.arange(n_sym, dtype=np.int32)
     if required_rows is not None:
@@ -976,7 +973,8 @@ def centroid_source_map_and_wrap(
             raise RuntimeError(
                 f"centroid_source_map_and_wrap: centroid orbit closure "
                 f"failed.  sym {ex_s} maps centroid μ={ex_mu} "
-                f"(at fft_idx {idx[ex_mu].tolist()}) to fft_idx "
+                f"(at row {idx[ex_mu].tolist()} of the lattice "
+                f"{fft_grid_np.tolist()}) to row "
                 f"{ex_idx}, which is NOT in the centroid table.  "
                 f"Total failures: {int(bad.sum())} / {n_sym * n_rmu}.  "
                 f"Regenerate centroids with orbit-aware kmeans or fall "
@@ -2044,6 +2042,15 @@ def project_polar_fft_field(field, sym) -> PolarFFTFieldProjection:
     )
 
 
+#: Largest ``|N_a τ_a − integer|`` in grid steps for a translation to count as
+#: on the FFT grid in :func:`fft_grid_pullback_perm` (fields on the box: the
+#: density, the Hartree potential, the k-means weight).  Tighter than
+#: :data:`symmetry_maps.lattice_rows.LATTICE_TAU_STEP_TOL` because a box has
+#: at most a few hundred points per axis, where translations read from a WFN
+#: sit 1e-12 of a step from the grid.
+FFT_GRID_TAU_STEP_TOL = 1.0e-8
+
+
 def fft_grid_pullback_perm(
     sym_matrices: np.ndarray,
     translations: np.ndarray,
@@ -2106,9 +2113,13 @@ def fft_grid_pullback_perm(
     n_sym = int(S.shape[0])
     tau_frac = (np.asarray(translations, dtype=np.float64)[:n_sym]
                 / (2.0 * np.pi))                                # (n_sym, 3)
+    # Real-space transform uses Rinv = inv(S).  Whether each operation maps
+    # the grid onto itself is the service's one lattice test.
+    Rinv = np.rint(np.linalg.inv(S)).astype(np.int64)            # (n_sym, 3, 3)
+    coeff, shift, rotation_ok, tau_grid_residual = _action_parts(
+        fg, Rinv, tau_frac)
     tau_grid = tau_frac * fg[None, :]
-    tau_grid_residual = np.abs(tau_grid - np.rint(tau_grid))
-    bad_tau = np.argwhere(tau_grid_residual > 1.0e-8)
+    bad_tau = np.argwhere(tau_grid_residual > FFT_GRID_TAU_STEP_TOL)
     if bad_tau.size:
         bad_sym, bad_axis = (int(v) for v in bad_tau[0])
         raise RuntimeError(
@@ -2119,9 +2130,6 @@ def fft_grid_pullback_perm(
             f"{tau_grid_residual[bad_sym, bad_axis]:.6e}. Off-grid "
             "translations cannot be represented by an FFT-grid permutation.")
 
-    # Real-space transform uses Rinv = inv(S).
-    Rinv = np.rint(np.linalg.inv(S)).astype(np.int64)            # (n_sym, 3, 3)
-
     # EXACT INTEGER ROUTE.  When every coefficient Rinv[a,b]*N_a/N_b is an
     # integer (the grid maps onto itself: always true for an FFT grid chosen
     # by QE for this group) and tau is on-grid (checked above), the snapped
@@ -2130,10 +2138,7 @@ def fft_grid_pullback_perm(
     # operation at a time from broadcast 1-D axes, it gives the same table
     # without the (n_sym, n_rtot, 3) float temporaries (0.46 GB and 2.4 s of
     # a host einsum per call on the CrI3 80x80x250 grid, P2-E 2026-09-24).
-    numerator = fg[None, :, None] * Rinv
-    if not np.any(numerator % fg[None, None, :]):
-        coeff = numerator // fg[None, None, :]                    # (n_sym, 3, 3)
-        shift = np.rint(tau_grid).astype(np.int64)                # (n_sym, 3)
+    if rotation_ok.all():
         axes = (np.arange(nx, dtype=np.int64)[:, None, None],
                 np.arange(ny, dtype=np.int64)[None, :, None],
                 np.arange(nz, dtype=np.int64)[None, None, :])
