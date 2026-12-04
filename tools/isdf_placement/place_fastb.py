@@ -745,10 +745,17 @@ class SeriesObjective(pf.FastObjective):
     """
 
     def __init__(self, ctx, probes, lam_rel=1e-9, occ_weight=0.5, star=False, time_reversal=False, mesh=None,
-                 tol=1e-14, shard_mode="auto", use_nufft=True, nufft_w=8, nufft_sigma=2.0,
+                 tol=1e-14, shard_mode="auto", use_nufft="auto", nufft_w=8, nufft_sigma=2.0,
                  ibz=True, use_nufft_psi="auto", stream_k="auto"):
         self._tol, self.t_setup = tol, 0.0
-        self.use_nufft = bool(use_nufft)
+        if use_nufft == "auto":
+            # Auto: batched dense f_all @ ph_base runs on FP64 Tensor Cores (and stays exact
+            # to 1e-14 even under 1e-5 residual cancellation); engage ES Type-2 NUFFT
+            # automatically once the pair-sphere exceeds the DMMA-vs-HBM crossover (~120k G-modes).
+            n_sph = int(len(getattr(ctx, "sph", ())))
+            self.use_nufft = n_sph >= 120_000
+        else:
+            self.use_nufft = bool(use_nufft)
         self._gs_bounds = None
         self._q_ibz_series = None
         super().__init__(

@@ -798,10 +798,13 @@ def _should_use_nufft_psi(nk_eff, nb, ns, ng_max, g_bounds, n_dev, shard_mode, r
     fits = bytes_per_dev <= int(_STEP1_NUFFT_HBM_FRACTION * int(rank_budget_bytes))
     if use_nufft_psi is True:
         return fits
-    # Auto: require BOTH HBM budget fit AND strictly fewer FLOPs than direct DFT (4 * n_G > K^3 + K^2 + K)
+    # Auto: direct DFT c_k @ exp(i G.r) runs on FP64 Tensor Cores (~15-19 TFLOP/s),
+    # whereas pure-JAX 3D separable NUFFT gather is HBM-bandwidth-bound (~1.5 TB/s,
+    # ~50x lower effective FLOP/s).  Require BOTH HBM fit AND ng_max past the real
+    # DMMA-vs-HBM crossover (explicit use_nufft_psi=True still forces ES NUFFT).
     k_len = 2 * int(nufft_w)
     nufft_fmas = k_len ** 3 + k_len ** 2 + k_len
-    return fits and (4 * int(ng_max) > nufft_fmas)
+    return fits and (int(ng_max) >= max(60_000, 12 * nufft_fmas))
 
 
 def _pack_psum_outputs(cv_s, cx_s, grad, axes):
