@@ -105,7 +105,7 @@ from .gw_config import (
 	folds_scalar_head, uses_direct_bispinor_tangential_head,
 	uses_full_bispinor_tangential, uses_bare_transverse_tangential,
 	uses_four_spinor_finite_q_charge, uses_static_photon_response,
-	infer_material_class, resolve_mpa_sampling_alpha,
+	infer_material_class, resolve_mpa_sampling_alpha, resolve_optical_config,
 	require_deck_keys, validate_material_inputs)
 from .gw_init import (prepare_isdf_and_wavefunctions,
                       prepare_band_metadata,
@@ -406,6 +406,7 @@ def _load_system_inputs(config, input_dir, mesh_xy, report, print0, _config_prov
     validate_material_inputs(config, material_class)
     log.info(f"  Material class: {material_class} (inferred from WFN occupations)")
     sym = wfn.symmetry()
+    config = resolve_optical_config(config, trs_allowed=sym.trs_allowed)
     centroid_basis = load_centroid_basis(
         config.paths.centroids_file, wfn.fft_grid, sym=sym)
     centroid_sets = [centroid_basis]
@@ -435,6 +436,14 @@ def _load_system_inputs(config, input_dir, mesh_xy, report, print0, _config_prov
                 f"orbit-closed centroid set; fix: regenerate the centroids with "
                 f"kmeans (orbit-closed), or use screening_diagrams = w_rpa; doc: "
                 f"docs/architecture/symmetry_register.md §7.")
+    elif (config.sigma.w_accuracy == "ordered_optical"
+          and len(sym.q_irr_full_idx) < sym.nk_tot):
+        # The signed delivery gate needs measured +q and −q factors in their
+        # physical frames. Unfold the WFN with its original measured group,
+        # then compute every q using the identity computational group.
+        log.info(f"  Ordered optical screening expands {len(sym.q_irr_full_idx)} "
+                 f"irreducible q to {sym.nk_tot} physical q for the signed pole pairs.")
+        sym = sym.trivial_view()
     # Before any basis, bank or constructor: the w_bse ladder and HL-PPM
     # refuse an ordered store, and full_tangential a store with time
     # reversal, here, on the final symmetry verdict.

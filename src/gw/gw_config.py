@@ -2576,12 +2576,39 @@ def _resolve_cd_inputs(params):
             "(IMPLEMENTATION LIMIT)")
 
 
+def optical_accuracy_for(tier, *, trs_allowed):
+    """Select the optical construction from the WFN's physical time reversal."""
+    if tier == "ordered_optical" and trs_allowed:
+        raise ValueError("ordered_optical requires ordered scalar charge screening")
+    if tier == "optical" and not trs_allowed:
+        return "ordered_optical"
+    return tier
+
+
+def _require_ordered_optical_inputs(head, diagrams, *, one_shot):
+    if (coerce_head_correction(head) is not HeadCorrection.OFF
+            or coerce_screening_diagrams(diagrams) is not ScreeningDiagrams.W_RPA
+            or not one_shot):
+        raise ValueError("ordered_optical requires one_shot_dft, w_rpa and head_correction = off")
+
+
+def resolve_optical_config(config, *, trs_allowed):
+    """Bind the deck to its physical W branch before selecting q or Sigma reads."""
+    accuracy = optical_accuracy_for(config.sigma.w_accuracy, trs_allowed=trs_allowed)
+    if accuracy == "ordered_optical":
+        _require_ordered_optical_inputs(config.head.correction, config.screening.diagrams,
+                                       one_shot=config.qp_solver is QPSolver.ONE_SHOT_DFT)
+    if accuracy == config.sigma.w_accuracy:
+        return config
+    return _dc_replace(config, sigma=_dc_replace(config.sigma, w_accuracy=accuracy))
+
+
 def _resolve_tangential_inputs(params):
     """Validate the tangential deck surface once, preserving explicitness."""
     from .tangential_recipe import shared_real_pole_v1_r3b as recipe
 
     named = params[_DECK_NAMED_KEYS]
-    for key, choices in (("sigma_w_accuracy", ("production", "compact", "compact_narrow", "optical", "relaxed")),):
+    for key, choices in (("sigma_w_accuracy", ("production", "compact", "compact_narrow", "optical", "ordered_optical", "relaxed")),):
         value = str(params[key]).strip().lower()
         if value not in choices:
             raise ValueError(
@@ -2622,10 +2649,14 @@ def _resolve_tangential_inputs(params):
             "GATE tangential_applicability: sigma_w_accuracy got: "
             f"{params['sigma_w_accuracy']!r} with compute_mode={mode!r}; "
             "want: compute_mode=tangential; why: tier has no other consumer")
-    if "sigma_w_qp_window_ev" in named and params["sigma_w_accuracy"] != "optical":
+    if "sigma_w_qp_window_ev" in named and params["sigma_w_accuracy"] not in ("optical", "ordered_optical"):
         raise ValueError("sigma_w_qp_window_ev requires sigma_w_accuracy = optical")
-    if params["sigma_w_accuracy"] == "optical":
+    if params["sigma_w_accuracy"] in ("optical", "ordered_optical"):
         parse_w_qp_window_ev(params["sigma_w_qp_window_ev"])
+    if params["sigma_w_accuracy"] == "ordered_optical":
+        solver = str(params.get("qp_solver") or "auto").strip().lower()
+        _require_ordered_optical_inputs(params["head_correction"], params["screening_diagrams"],
+            one_shot=solver in ("auto", "one_shot_dft") and not params.get("self_consistent", False))
     if "sigma_w_support_sites_ev" in named and model != "tangential":
         raise ValueError(
             "GATE tangential_applicability: sigma_w_support_sites_ev got: "

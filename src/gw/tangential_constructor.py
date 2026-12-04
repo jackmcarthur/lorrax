@@ -206,9 +206,27 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 (*recipe["fit_ids"], *recipe["held_ids"]), bank.get("trim_input_gauge"),
                 bank.get("trim_coulomb_root_gauge"), gates["model_reciprocity"]["threshold"]["model_relative_max"])
 
+        ordered_spec = recipe.get('tail_compression', {}) if ordered else {}
+        ordered_tail = ordered_spec.get('policy') == 'ordered_nested'
+        if ordered_tail:
+            if not odd_moments:
+                raise ValueError('ordered_optical requires all four signed reference moments M0 through M3')
+            from gw.tangential_ordered_delivery import ordered_partners, project_ordered_round, check_ordered_delivery
+            partners = ordered_partners(header['q_irr_full_idx'], (meta.nkx, meta.nky, meta.nkz))
+            from gw.tangential_execution import compiled_for, price_round
+            from gw.tangential_ordered_support import POLICY, RELATIVE_MARGIN, mask_tail, supported_count
+            support = moments.get('physical_support') or {}
+            full_q = np.asarray(header['q_irr_full_idx'])
+            if (ordered_spec.get('physical_support') != POLICY or support.get('policy') != POLICY
+                    or set(support.get('rows') or {}) != {str(int(q)) for q in full_q}):
+                raise ValueError('ordered_optical requires the matching passive two-moment support at every q')
+            delivered = {}
+
         receipt_entry_start = 0
 
         def retained_models(skip=None):
+            if ordered_tail:
+                return tuple(a for model in delivered.values() for a in model)
             # During common-cap selection both the factor and its two pole rows survive.
             panels = []
             for i, factor in enumerate(factors):
@@ -240,7 +258,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                           carrier=face_ritz_carrier(mesh_xy, keep_budget))
             face_batch, execution_receipt['face_batch'] = face_batch_width(
                 meta, resolution, mesh=mesh_xy, ledger=ledger, upstream=upstream,
-                side=conservative_side, nq=nq,
+                side=conservative_side, nq=1 if ordered_tail else nq,
                 held=execution_receipt['retained_output_upper_bound_bytes_per_rank'],
                 selection=dict(sample_batch=len(dense_fit), selection_faces=selection_faces),
                 compiled=lambda width, room: face_round_compiled_price(
@@ -551,6 +569,48 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         required = minimum_optical_widths(counts, np.where(compare, trace_rank, counts), allowed)
                         del trial, trial_poles, trial_active
                     required_counts.update((q, int(k)) for q, k in zip(ids[:real], required[:real]))
+            if ordered_tail:
+                with phase('ordered_optical_projection'):
+                    del round_signed, qi, vectors
+                    children = project_ordered_round(round_model, counts[:real], ids=ids[:real],
+                        spec=ordered_spec, mesh=mesh_xy, budget=budget, ledger=ledger,
+                        column_extent=column_extent, tolerance=recipe['multiplet_relative_tolerance'],
+                        backend=resolution.eigh_backend)
+                    for slot, (q, (child, info)) in enumerate(zip(ids[:real], children, strict=True)):
+                        support_row = support['rows'][str(int(full_q[q]))]
+                        upper = support_row['upper_ry']
+                        parent_count = int(counts[slot])
+                        parent_keep = supported_count(poles[slot], parent_count, upper)
+                        before = info['delivered_count']
+                        count = supported_count(np.asarray(child[1])[0], before, upper)
+                        if count == 0:
+                            raise ValueError(f'ordered_optical q={q}: no positive poles remain within the physical support')
+                        if count < before:
+                            args = (*child, jax.device_put(np.int32(count), NamedSharding(mesh_xy, P())))
+                            program = compiled_for(mask_tail(mesh_xy), args)
+                            budget.live((*round_model, *(a for other, _ in children for a in other), *args))
+                            price_round(program, mesh_xy, ledger.price(ledger.entries[-1]))
+                            child = program(*args)
+                        info.update(delivered_count=count, support=dict(support_row, policy=POLICY,
+                            relative_margin=RELATIVE_MARGIN, parent_above=parent_count-parent_keep,
+                            projected_count=before, projected_above=before-count))
+                        width = int(child[0].shape[-1])
+                        delivered[q] = child
+                        factors.append(child[0])
+                        store_poles.append((child[1:], (1, width)))
+                        store_counts.append(np.array([count], dtype=np.int64))
+                        placed.append(q)
+                        receipt = receipts[q]
+                        row = receipt['constructor']
+                        receipt['gate_operator'] = 'unreduced parent; delivered signed checks in delivered_ordered_pair'
+                        row['ordered_optical'] = info
+                        row['diagnostic_operator'] = 'unreduced parent except delivered K, J and storage'
+                        row.update(K=[count], J=int(np.unique(np.asarray(child[1])[0,:count]).size),
+                                   storage_bytes=count*(16*logical_n+8))
+                    del children, round_model, reductions
+                    ledger.live_stages = upstream
+                    budget.retained_panels = retained_models()
+                continue
             with phase("export_prepare"):
                 # The sorted model is an active prefix: keep the round's widest K, then restore to the face.
                 width = column_extent(int(counts[:real].max()))
@@ -643,6 +703,8 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         parent_distinct_poles=parent_distinct, minimum_count=required_counts[q],
                         common_target=target, delivered_count=count,
                         positive_branch_absolute_bound_ry=float(bound[slot]),
+                        positive_branch_bound_method=('twice-parent-far-static-trace' if
+                            recipe['tail_compression'].get('charge_criterion') else 'discarded-Hankel-sum'),
                         held_errors_passivity_moments_scope='delivered parent' if keep_parent[slot] else 'unreduced parent',
                         parent_reciprocity=old_gate, reciprocity_scope='delivered model')
                 width = column_extent(int(counts.max()))
@@ -653,6 +715,14 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 del parent, child, factor
                 ledger.live_stages = upstream
             budget.retained_panels = retained_models()
+    if ordered_tail:
+        with phase('delivered_ordered_checks'):
+            check_ordered_delivery(delivered, partners, receipts, bank=bank, moments=moments,
+                header=header, moment_header=moment_header, meta=meta, config=coulomb_config,
+                mesh=mesh_xy, budget=budget, ledger=ledger, recipe=recipe, gates=gates,
+                column_extent=column_extent, backend=resolution.eigh_backend)
+            ledger.live_stages = upstream
+            del delivered
     with phase("writer_stack"):
         if sorted(placed) != list(range(nq)):
             raise ValueError(f"GATE tangential_rounds: got: parents {sorted(placed)}; want: each of {nq} parents once; why: one canonical store")

@@ -27,9 +27,29 @@ def herm(h):
     return (h + jnp.swapaxes(h, -1, -2).conj()) * 0.5
 
 
-def _balanced_spectrum(factor, poles2, counts, transfer, *, far, matmul, eigen, matrix_sharding,
-                       multiplet_tol):
-    """Diagonalize the positive far-branch Gram in the constructor's distributed layout."""
+def _exterior_kernel(omega, delta, transfer, exterior):
+    """Poisson-weighted retarded/advanced state amplitudes for the two resonant intervals."""
+    end_plus, end_minus, eta = exterior
+    t = jnp.concatenate((omega, jnp.broadcast_to(transfer, (omega.shape[0], 1))), axis=1)
+    width = t[:, :, None] - t[:, None, :] + 2j * eta
+    def integral(end):
+        z = jnp.log1p(jnp.maximum(0., end - transfer) / (transfer - t - 1j * eta))
+        return ((z[:, :, None] - z.conj()[:, None, :]) / width).real
+    k = integral(end_plus) + integral(end_minus)
+    weights = eta / delta
+    return ((k[:, :-1, :-1] - k[:, :-1, -1:] - k[:, -1:, :-1] + k[:, -1:, -1:])
+            * weights[:, :, None] * weights[:, None, :])
+
+
+def _exterior_parameters(spec, eta, unit):
+    if 'exterior_trace_endpoints_ev' in spec:
+        return tuple(x / unit for x in (*spec['exterior_trace_endpoints_ev'], eta))
+    return None
+
+
+def _tail_eigenspace(factor, poles2, counts, transfer, *, far, matmul, eigen, matrix_sharding,
+                       multiplet_tol, exterior=None):
+    """Compute the charge covariances and eigenspace in the distributed matrix layout."""
     low, high, requested = counts.T
     rank = jnp.arange(far)[None, :]
     tail_index = jnp.minimum(low[:, None] + rank, factor.shape[-1] - 1)
@@ -38,7 +58,16 @@ def _balanced_spectrum(factor, poles2, counts, transfer, *, far, matmul, eigen, 
     spatial = _matrix_take_columns(factor, tail_index, matrix_sharding)
     a = spatial * jnp.where(valid, 1 / jnp.sqrt(2 * omega), 0)[:, None, :]
     delta = jnp.where(valid, omega - transfer, 1)
-    gram = matmul(a, a, transa='C') / (delta[:, :, None] + delta[:, None, :])
+    raw = matmul(a, a, transa='C')
+    optical = raw / (delta[:, :, None] + delta[:, None, :])
+    gram = optical
+    if exterior is not None:
+        other = raw * _exterior_kernel(omega, delta, transfer, exterior)
+        otrace = jnp.trace(optical, axis1=-2, axis2=-1).real[:, None, None]
+        etrace = jnp.trace(other, axis1=-2, axis2=-1).real[:, None, None]
+        optical = optical / jnp.where(otrace > 0, otrace, 1.)
+        normalized = other / jnp.where(etrace > 0, etrace, 1.)
+        gram = jnp.where(etrace > 0, (optical + normalized) * 0.5, optical)
     # Padded parents and null physical residues differ: dummy directions must
     # sort below every genuine zero before truncating the positive Gram.
     scale = jnp.maximum(1, jnp.max(jnp.abs(gram), axis=(-2, -1)))
@@ -48,26 +77,35 @@ def _balanced_spectrum(factor, poles2, counts, transfer, *, far, matmul, eigen, 
     following = jnp.concatenate((descending[:, 1:], -scale[:, None]), axis=-1)
     tol = jnp.maximum(multiplet_tol * jnp.maximum(abs(descending), abs(following)),
                       far * jnp.finfo(values.dtype).eps * abs(descending[:, :1]))
-    return a, omega, directions, descending, valid, descending - following > tol
+    return a, omega, directions, descending, valid, descending - following > tol, optical
 
 
 def _trace_rank(factor, poles2, counts, transfer, *, trace_fraction, **kwargs):
     """Minimum total count preserving complete eigenvalue multiplets and the requested trace."""
-    _, _, _, values, valid, gap = _balanced_spectrum(factor, poles2, counts, transfer, **kwargs)
+    _, _, directions, values, valid, gap, optical = _tail_eigenspace(factor, poles2, counts, transfer, **kwargs)
     low, high, _ = counts.T
     pos = jnp.arange(values.shape[1])[None, :] + 1
-    weight = jnp.where(valid, jnp.maximum(values, 0), 0)
-    remaining = jnp.cumsum(weight[:, ::-1], axis=1)[:, ::-1]
-    after = jnp.concatenate((remaining[:, 1:], jnp.zeros_like(remaining[:, :1])), axis=1)
+    def enough(weight):
+        weight = jnp.where(valid, jnp.maximum(weight, 0), 0)
+        remaining = jnp.cumsum(weight[:, ::-1], axis=1)[:, ::-1]
+        after = jnp.concatenate((remaining[:, 1:], jnp.zeros_like(remaining[:, :1])), axis=1)
+        return (remaining[:, :1] > 0) & (after <= trace_fraction * remaining[:, :1])
+    if kwargs.get('exterior') is None:
+        reached = enough(values)
+    else:
+        applied = kwargs['matmul'](optical, directions)
+        captured = jnp.sum(directions.conj() * applied, axis=-2).real[:, ::-1]
+        # The other quadratic form follows from the diagonalized average.
+        reached = enough(captured) & enough(2 * values - captured)
     allowed = valid & (gap | (pos == high[:, None]))
     # A zero positive trace gives no preferred directions. Preserve the full parent.
-    resolved = allowed & (remaining[:, :1] > 0) & (after <= trace_fraction * remaining[:, :1])
+    resolved = allowed & reached
     chosen = low + jnp.min(jnp.where(resolved, pos, high[:, None]), axis=1)
     return jnp.where(jnp.all(~valid | jnp.isfinite(values), axis=1), chosen, -1)
 
 
 def balanced_tail(factor, poles2, active, counts, transfer, *, far, kept, matmul, eigens,
-                  matrix_sharding=None, multiplet_tol=1.e-6):
+                  matrix_sharding=None, multiplet_tol=1.e-6, exterior=None):
     """Keep low poles and Galerkin-project the separated tail onto its balanced states.
 
     Each row of counts has the number of low, high and requested high poles. A
@@ -75,14 +113,16 @@ def balanced_tail(factor, poles2, active, counts, transfer, *, far, kept, matmul
     and D_j=Ω_j−L, X_ij=(A†A)_ij/(D_i+D_j) is both Gramians of the collocated
     positive resolvent. Its leading states minimize the lost integrated response
     to all spatial inputs. The 2·sum(discarded eigenvalues) bound covers the
-    change to this fitted positive branch throughout Re(z) ≤ L. Frequencies use Ry.
+    change to this fitted positive branch throughout Re(z) ≤ L. With an exterior
+    interval the joint charge covariance chooses the basis and the reported upper
+    bound uses the parent static trace. Frequencies use Ry.
     """
     low, high, requested = counts.T
     rank = jnp.arange(far)[None, :]
     axes = jnp.arange(factor.shape[-1])[None, :]
-    a, omega, directions, descending, valid, gap = _balanced_spectrum(
+    a, omega, directions, descending, valid, gap, _ = _tail_eigenspace(
         factor, poles2, counts, transfer, far=far, matmul=matmul, eigen=eigens[0],
-        matrix_sharding=matrix_sharding, multiplet_tol=multiplet_tol)
+        matrix_sharding=matrix_sharding, multiplet_tol=multiplet_tol, exterior=exterior)
     # An exactly tied spatial multiplet has no preferred partial basis. Close
     # the requested prefix downwards. If there is no split, keep this parent.
     boundary = gap & (rank < requested[:, None])
@@ -109,11 +149,18 @@ def balanced_tail(factor, poles2, active, counts, transfer, *, far, kept, matmul
     w = jnp.where(live, jnp.where(replace, high_poles, poles2), 1)
     omitted = valid & (rank >= keep[:, None])
     bound = jnp.where(keep > 0, 2 * jnp.sum(jnp.where(omitted, jnp.maximum(descending, 0), 0), axis=1), 0.)
+    if exterior is not None:
+        # Either passive resolvent is bounded by tr(A D^-1 A†) for Re(s)>=0;
+        # the compressed static charge matrix is dominated by the original.
+        # The balanced discarded-Hankel bound requires its own eigenbasis.
+        d = jnp.where(valid, omega - transfer, 1)
+        static_trace = jnp.sum(jnp.sum(abs(a)**2, axis=1) / d, axis=1)
+        bound = jnp.where(keep > 0, 2 * static_trace, 0.)
     return b, w, live, bound
 
 
 @lru_cache(maxsize=None)
-def _program(mesh, far, kept, local, plans, room_key, tolerance):
+def _program(mesh, far, kept, local, plans, room_key, tolerance, exterior=None):
     from distrib_la import checked_local_eigh
     from gw.tangential_execution import face_matmul, face_program
     from gw.tangential_local import BATCH, _mm
@@ -121,7 +168,7 @@ def _program(mesh, far, kept, local, plans, room_key, tolerance):
     sharding = None if local else NamedSharding(mesh, P(None, 'x', 'y'))
     eigens = (plans[0].native_fn, checked_local_eigh) if local else tuple(p.batched for p in plans)
     core = partial(balanced_tail, far=far, kept=kept, matmul=_mm if local else face_matmul(mesh),
-                   eigens=eigens, matrix_sharding=sharding, multiplet_tol=tolerance)
+                   eigens=eigens, matrix_sharding=sharding, multiplet_tol=tolerance, exterior=exterior)
     if local:
         return jax.jit(jax.shard_map(core, mesh=mesh, in_specs=(P(BATCH),)*4 + (P(),),
                                       out_specs=P(BATCH), check_vma=False))
@@ -148,12 +195,13 @@ def reduce_tail_round(model, poles, active, recipe, *, target, mesh, local, budg
     limit = jax.device_put(spec['transfer_ev'] / RYD_TO_EV, NamedSharding(mesh, P()))
     args = (*model, counts, limit)
     plans = tuple(budget.eigenplan(n) for n in (far, kept))
-    program = _program(mesh, far, kept, local, plans, plan_room(plans[0]), recipe['multiplet_relative_tolerance'])
+    exterior = _exterior_parameters(spec, recipe.get('eta_ev'), RYD_TO_EV)
+    program = _program(mesh, far, kept, local, plans, plan_room(plans[0]), recipe['multiplet_relative_tolerance'], exterior)
     if local:
         executable = compiled_for(program, args)
         run = executable
     else:
-        key = ('positive_tail', far, kept, plan_room(plans[0]))
+        key = ('positive_tail', far, kept, plan_room(plans[0]), exterior)
         executable, run = face_compiled(key, plans[0].budget_bytes, lambda _: program, args)
     price_round(executable, mesh, budget.ledger.price(row), whole=local)
     b, w, live, bound = run(*args)
@@ -164,14 +212,14 @@ def reduce_tail_round(model, poles, active, recipe, *, target, mesh, local, budg
     return (b, w, live), (energy, mask), bound
 
 @lru_cache(maxsize=None)
-def _trace_program(mesh, far, local, plan, room_key, tolerance, fraction):
+def _trace_program(mesh, far, local, plan, room_key, tolerance, fraction, exterior=None):
     from gw.tangential_execution import face_matmul, face_program
     from gw.tangential_local import BATCH, _mm
 
     sharding = None if local else NamedSharding(mesh, P(None, 'x', 'y'))
     core = partial(_trace_rank, far=far, matmul=_mm if local else face_matmul(mesh),
                    eigen=plan.native_fn if local else plan.batched, matrix_sharding=sharding,
-                   multiplet_tol=tolerance, trace_fraction=fraction)
+                   multiplet_tol=tolerance, trace_fraction=fraction, exterior=exterior)
     if local:
         return jax.jit(jax.shard_map(core, mesh=mesh, in_specs=(P(BATCH),)*3 + (P(),),
                                      out_specs=P(BATCH), check_vma=False))
@@ -197,12 +245,13 @@ def required_tail_counts(model, poles, active, recipe, *, mesh, local, budget, r
     counts = jax.device_put(np.stack((low, high, high), axis=1), owned)
     args = (model[0], model[1], counts, jax.device_put(spec['transfer_ev'] / RYD_TO_EV, rep))
     tol, fraction = recipe['multiplet_relative_tolerance'], spec['trace_fraction']
-    program = _trace_program(mesh, far, local, plan, plan_room(plan), tol, fraction)
+    exterior = _exterior_parameters(spec, recipe.get('eta_ev'), RYD_TO_EV)
+    program = _trace_program(mesh, far, local, plan, plan_room(plan), tol, fraction, exterior)
     if local:
         executable = compiled_for(program, args)
         run = executable
     else:
-        key = ('far_trace_rank', far, plan_room(plan), tol, fraction)
+        key = ('far_trace_rank', far, plan_room(plan), tol, fraction, exterior)
         executable, run = face_compiled(key, plan.budget_bytes, lambda _: program, args)
     price_round(executable, mesh, budget.ledger.price(row), whole=local)
     width = np.asarray(jax.device_get(jax.device_put(run(*args), rep)), dtype=int)

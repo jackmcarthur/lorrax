@@ -1378,7 +1378,7 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
     All ranks execute the metadata work; only ``print_fn`` may filter by rank.
     """
     from common.units import RYD_TO_EV
-    from .gw_config import (uses_bare_transverse_tangential,
+    from .gw_config import (optical_accuracy_for, uses_bare_transverse_tangential,
                             uses_full_bispinor_tangential)
 
     if config.sigma.w_model != "tangential":
@@ -1409,16 +1409,21 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
              f"live outside the ledger at bind (the driver's arrays); admissions see "
              f"{(budget - baseline) / 1e9:.2f} GB/rank")
     recipe = shared_real_pole_v1_r3b
-    requested_tier = config.sigma.w_accuracy
+    requested_tier = optical_accuracy_for(config.sigma.w_accuracy, trs_allowed=census['trs_allowed'])
     optical = requested_tier == 'optical'
     tier = requested_tier
     if optical:
-        if not census['trs_allowed'] or photon or charge4:
+        if photon or charge4:
             raise ValueError("The optical far-pole projection requires reciprocal scalar charge screening.")
         # The slab benchmark resolves its near resonances with the full sample row.
         tier = 'production' if config.sys_dim == 2 else 'compact'
         if required_reads_ev is None:
             raise ValueError("The optical recipe needs its requested window in the Sigma energy frame.")
+    ordered_optical = requested_tier == 'ordered_optical'
+    if ordered_optical:
+        if photon or charge4:
+            raise ValueError("ordered_optical requires ordered scalar charge screening")
+        tier = 'compact'
     policy = recipe[tier]
     narrow = tier == 'compact_narrow'
     compact = tier in ('compact', 'compact_narrow')
@@ -1488,6 +1493,9 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
         def live_arms(read_set):
             return _transfer_arms(levels[:, summed], mu_ev, read_set, branch_masks)
 
+        if optical:
+            outer = levels[:, wfns.slices.sigma]
+            exterior_ev = _transfer_reach(live_arms(np.array([outer.min(), outer.max()]) - mu_ev))
         required = np.array([required_abs.min(), required_abs.max()]) - mu_ev
         electron_reach, hole_reach = _transfer_reach(live_arms(required))
         physical_reach = max(electron_reach, hole_reach)
@@ -1698,11 +1706,27 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
         window = config.sigma.w_qp_window_ev
         transfer = max(physical_reach, abs(window[0]), abs(window[1]))
         spec = dict(policy="common_trace", trace_fraction=1.e-3, transfer_ev=transfer,
-                    cutoff_ev=transfer + 2 * eta, projection="positive-balanced-v1", trim_closure="verified-real-charge-v1",
+                    cutoff_ev=transfer + 2 * eta, projection="positive-joint-charge-v1", trim_closure="verified-real-charge-v1",
                     qp_window_ev=list(window), width_ceiling="centroids-with-checked-parent-v1", parent_accuracy=tier,
+                    exterior_trace_endpoints_ev=list(exterior_ev), charge_criterion="equal-optical-exterior-v1",
                     parent_recipe_hash=result['recipe_hash'])
         result.update(accuracy=requested_tier, tail_compression=spec,
-                      recipe_hash=table_hash(spec), recipe_version=result['recipe_version'] + '+optical-v2')
+                      recipe_hash=table_hash(spec), recipe_version=result['recipe_version'] + '+optical-joint-charge-v1')
+    if ordered_optical:
+        from dataclasses import asdict
+        from .tangential_ordered_tail import OrderedOpticalWindow
+        from .tangential_ordered_support import POLICY
+        window = OrderedOpticalWindow.from_bands(
+            config.sigma.w_qp_window_ev, levels[:, wfns.slices.sigma] - mu_ev,
+            levels[:, summed] - mu_ev, f, eta_ev=eta, n_centroids=n)
+        spec = dict(policy='ordered_nested', physical_support=POLICY, window=asdict(window),
+                    exterior_metric='retarded_advanced', parent_accuracy=tier,
+                    qp_window_ev=list(config.sigma.w_qp_window_ev),
+                    incident_energy_ev=2., parent_pole_budget=2*n,
+                    parent_recipe_hash=result['recipe_hash'])
+        result.update(accuracy=requested_tier, pole_budget=2*n, tail_compression=spec,
+                      density_gram='incident-2eV', recipe_hash=table_hash(spec),
+                      recipe_version=result['recipe_version'] + '+ordered-optical-v2')
     if charge4:
         result['charge_operator'] = 'four-component-spin-traced-v1'
     if support_receipt is not None:

@@ -816,30 +816,85 @@ For an ordered charge response the sampled state has two components, $v$ and $w=
 
 ### Optical quasiparticle window
 
-For reciprocal charge screening, `sigma_w_accuracy = optical` takes the band energies, occupations, self-energy broadening and the requested accuracy window. Its default window is $E_F\pm 2.5$ eV. The frequency sites use LorRAX’s ordinary active-band reads and extend to the largest resonant transfer required by the requested interval. When the full quasiparticle Hamiltonian includes additional deep bands, some of its matrix elements can use the extrapolated model. Slabs use the full frequency row. Bulk systems use compact sampling. In monolayer MoS₂ with 640 centroids and 0.25 eV broadening, the 40-site parent compressed to 240 poles gave 4.22 meV mean absolute optical energy error. The 36-site parent already gave 5.35 meV before this compression.
+For reciprocal scalar charge screening, `sigma_w_accuracy = optical` uses the band energies, occupations, broadening and requested quasiparticle window. Its default interval extends 2.5 eV on either side of the Fermi level. The acquisition uses the compact bulk sampling or the full slab sampling. It covers the resonant transfers of the requested window. The following reduction also accounts for couplings between that window and the other bands in the quasiparticle Hamiltonian.
 
-Let $L$ cover both window edges and the largest allowed on-shell energy transfer from the window for occupied or empty intermediate states. A partially occupied level can contribute to either branch. The near poles through $L+2\eta$ are copied for each momentum. For each remaining parent pole $\Omega_j$ with positive residue factor $b_j$, set $a_j=b_j/\sqrt{2\Omega_j}$ and form
+Let \(L\) cover the resonant transfers of the requested bands for both the occupied and empty branches. Copy the positive poles through \(L+2\eta\). For each remaining pole write \(a_j=b_j/\sqrt{2\Omega_j}\). The positive covariance
 
-$$
-X_{ij}=\frac{a_i^\dagger a_j}{\Omega_i+\Omega_j-2L}.
-$$
+\[
+ O_{ij}=\frac{a_i^\dagger a_j}{\Omega_i+\Omega_j-2L}
+\]
 
-The weighting has a direct meaning. A unit incident charge excites the far-pole amplitudes $e^{-Dt}A^\dagger u$ in imaginary time, with $D_{jj}=\Omega_j-L$ and $A=[a_1,\ldots,a_p]$. Summing over orthonormal charges $u$ and integrating from zero to infinity gives $X$. For a fixed number of directions its leading eigenspace retains the largest possible integrated squared amplitude. The transfer-energy separation enters through $D$ and the Coulomb coupling through $A$.
+measures the integrated squared response to all spatial charges on the low-frequency side of the remaining poles. For each of the two occupation branches let \(T\) be its largest resonant transfer over the entire external Hamiltonian. Put \(g_j(x)=(x-\Omega_j+i\eta)^{-1}\). A second covariance measures the response at exterior transfers, giving more weight to frequencies close to the requested window,
 
-At a momentum equal to its negative modulo a reciprocal vector, the code first checks that the Coulomb square root and every sampled interaction and slope have a real charge basis under ordinary transpose. In that basis the physical residue is the transpose average of $b b^\dagger$. Its exact positive factors are the real and imaginary parts of $b$ at the same pole. This step can temporarily double the number of factors at these momenta. Other momenta retain their complex factors.
+\[
+ E_{ij}=(a_i^\dagger a_j)\sum_{T>L}\int_L^T
+ \frac{\eta^2\,\mathrm{Re}[g_i(x)g_j(x)^*]}{(x-L)^2+\eta^2}\,dx .
+\]
 
-Find the smallest whole-eigenspace prefix of $X$ containing 99.9% of its trace at each momentum. Each momentum can also keep its original fit when that fit passed the held transpose-symmetry check. This gives zero compression error at its original pole count. The largest per-momentum requirement after considering these two representations sets the common array width. Fill that width at each momentum with complete eigenspaces, project the far-pole Hamiltonian into their span and diagonalize it. Each momentum gets a positive real-pole expansion in the ordinary file format. At transfer energies with real part at most $L$, twice the sum of omitted eigenvalues bounds the operator-norm change in the fitted positive branch. At a self-inverse momentum where the real factorization is applied, the reference for this bound is the transpose-averaged parent. The original fit uses the high-frequency moments. The far-pole projection can change those moments. The trace bound has units of screened interaction; converting it to a quasiparticle energy error requires the Green function and charge vertices.
+Both drive matrices include every spatial charge. The scalar integrals use analytic endpoint logarithms of the known pole frequencies. They require no additional measurements of the screened interaction. Diagonalize the equal-weight sum of the two trace-normalized covariances. If the exterior interval is empty, the optical covariance alone supplies the directions. Find the first complete leading eigenspace that captures 99.9% of each available trace. This criterion minimizes the required width within that ordered basis. It measures charge amplitudes over the two regions. The quasiparticle energies also depend on the accuracy of the source fit and on the mixing of the electronic bands.
 
-If $n_q$ factors are copied and $r_q$ far directions meet the trace criterion, the projected width is $n_q+r_q$. A parent passing its held symmetry check supplies a second admissible width $P_q$, equal to the number of its original poles. Use the smaller admissible width at each momentum and take their maximum as the shared width $K$. Keep the entire checked parent wherever it fits in $K$. Verified real-basis momenta can require two real factors per parent pole during a trial projection. The delivered width is capped at $N_\mu$. If both the raw symmetry check and the projection at that width fail, the optical calculation reports the affected momentum. The residue array scales as $O(N_q N_\mu^2)$.
+At a self-inverse momentum a measured real charge basis permits the real and imaginary parts of each factor to represent the transpose-averaged positive residue. The original fit may pass through intact when it already satisfies the held transpose check. Take the largest required width across momenta, cap it at the number of centroids, and use complete multiplets up to that common width. The code reports a failure if neither representation fits. Galerkin projection of the positive frequencies yields real poles and positive residues in the usual LorRAX file. The constructor uses two passes to determine the common array size without retaining all dense eigenspaces in memory.
 
-The following AgI calculations used 1,398 centroids, 0.25 eV broadening, a $6^3$ momentum grid and the same full 64-band one-shot Hamiltonian. The error is the mean absolute difference from orbital contour deformation over all levels whose DFT energies lie in the requested interval.
+A conservative uniform bound on the change of the separated positive branch for \(\mathrm{Re}(z)\le L\) is \(2\sum_j\|a_j\|^2/(\Omega_j-L)\). Each of the parent and reduced resolvents is bounded by the trace of the parent static response at \(L\). This estimate covers compression of the supplied parent. Accuracy relative to orbital RPA requires a separate comparison.
 
-| Requested interval relative to $E_F$ (eV) | Levels in the interval | W frequencies | Green-function times | Largest pole count | Mean error (meV) |
-|---|---:|---:|---:|---:|---:|
-| −2.5 to +2.5 | 822 | 26 | 86 | 341 | 3.37 |
-| −5 to +5 | 3,828 | 26 | 86 | 429 | 2.94 |
-| −100 to +50 | 13,824 | 29 | 180 | 1,312 | 24.56 |
+### Ordered optical screening on an explicit physical q grid
 
-The available DFT levels spanned −91.31 to +19.93 eV. For the default optical interval the 95th percentile was 4.74 meV and the maximum was 5.21 meV. On the same four A100s with fresh compiler caches and a common ISDF restart, the complete jobs took 225.31 s for the original and 191.67 s for the optical model. Screening took 87.98 and 90.30 s. Self-energy evaluation took 79.30 and 69.70 s. Setup accounted for 26.04 s of the total difference.
+For broken time reversal, `sigma_w_accuracy = optical` retains the compact
+acquisition over all electronic states that read Σ. The optional
+`sigma_w_qp_window_ev = -2.5:2.5` gives the desired optical interval relative
+to the Fermi reference. A two-eV incidence weight on the measured positive
+imaginary support conditions the ordered Hermitian Gram before its capped
+$2N_\mu$ parent solve. Each parent is then projected as it leaves the Ritz
+stage. The optical space retains up to $N_\mu$ columns including unmodified
+near poles. The projected equal retarded/advanced exterior Gram supplies the
+orthogonal complement up to $\lfloor 3N_\mu/2\rfloor$ positive poles.
+Every q has the same carrier width. A checked smaller parent or a downward whole-multiplet cut has fewer active poles, zero-padded factors and inactive unit squared frequencies.
 
-In nonmagnetic bcc Na with 671 centroids, 36 frequencies gave 63 poles and a 0.89 meV optical mean error relative to all finite RPA modes on the same $3^3$ mesh. Accuracy at another broadening, on a dense metallic mesh or for quasiparticle linewidths requires its own comparison. Time-reversal-broken charge screening uses the signed construction in section 6.
+Before the normal writer and restart registration, the constructor combines
+each positive q branch with the conjugated positive branch at its physical
+−q. It evaluates passivity and held W and its derivative. The delivered signed moments M0 through M3 are compared with the original bank both in the complete charge basis and on the original infinity directions. A zero reference norm has an absolute defect and an undefined relative error. The signed moment comparison after compression is diagnostic. Each receipt preserves the original parent
+measurements. The ordinary RPA driver computes every physical q in the
+centroid gauge. For a reduced magnetic input it unfolds the source wavefunctions
+with their measured symmetry and selects the identity computational group
+for screening and the self-energy. Wavefunction-indexed output files retain
+the original input coordinates. Each physical q incurs a response solve.
+
+At $\eta=0.25$ eV, the ordinary one-shot scalar RPA driver with
+`head_correction = off` gave the following mean absolute errors against
+independent orbital contour deformation at identical spatial inputs. All runs
+used 64 q and diagonalized the complete quasiparticle Hamiltonian. Each
+optical mask selects the sorted eigenvalue indices from DFT energies about
+the Fermi level before the fit.
+
+| Case | External bands | Active positive poles per q | MAE within ±2 eV (meV) | MAE within ±2.5 eV (meV) |
+|---|---:|---:|---:|---:|
+| Fe, 839 centroids | 35 | 1,251–1,258 | 4.284 (420 states) | 4.391 (484 states) |
+| Ni, 1,188 centroids | 40 | 1,772–1,780 | 3.146 (335 states) | 3.152 (427 states) |
+| Ni, 348 centroids | 40 | 520–522 | 12.976 (335 states) | 12.484 (427 states) |
+
+The 5 eV total window has a 95th percentile / maximum error of 8.31 / 34.56
+meV in Fe and 7.40 / 11.23 meV in the higher-spatial-resolution Ni fixture.
+The mean over all 2,240 Fe levels is 106.72 meV. Reducing the Ni spatial
+basis changes the accuracy even with the same W construction rule. The
+distinct, freshly sampled 37-site Fe parent at $\eta=0.05$ eV gave 15.44 /
+15.94 meV in these windows. The broadening is an input; these measurements
+qualify only the indicated states, broadening and spatial inputs.
+
+The version-2 ordered model requires passive occupations: across distinct
+screening energies the occupation must be nonincreasing. Let $D$ be the largest
+difference between screening-band energies on the full k mesh and $X_0,X_1$ the
+first two bare susceptibility moments after Coulomb whitening. The same
+matrices already appear in the native signed Dyson recurrence. For $x>D$,
+each bare denominator gives
+$\chi(\pm x)\preceq \pm X_0/x+X_1/[x(x-D)]$, since each transition
+has nonnegative occupation difference times energy transfer. Set
+$a=\min(\lVert X_0\rVert_F,\lVert X_0\rVert_\infty)$ and define
+$b$ likewise from $X_1$. The largest physical frequency is bounded by
+$U=(D+a+\sqrt{(D-a)^2+4b})/2$. The constructor records the parent and
+projected counts above $U(1+10^{-8})$, removes those projected poles and
+rechecks the delivered positive q and conjugated negative partner. The bound
+costs two matrix norm measurements per q, with no new frequency or Green
+function evaluations. The versioned recipe prevents reuse of unsupported
+version-1 files. It removed 17 projected poles in Fe839, 441 in Ni1188 and 13 in Ni348.
+
+The parent uses the bank's M0, M1, M2 and M3 constraints on its original infinity directions. Those projected identities hold for the full retained Galerkin span. Both rank reductions can move them. The returned model reports each order against its own independent reference on that subspace and on the full charge basis. The earlier unbounded Ni fit returned a 310,429 eV pole at q=(2,2,0) on its 4³ grid. Version 2 bounds the spectrum there at approximately 180 eV. Over all q, the largest returned full relative Frobenius defects for M0/M1/M2/M3 are 0.0829/0.00139/0.565/0.00776 in Fe839 and 0.0633/0.000248/0.529/0.00142 in Ni1188. Fe at q=0 has an M2 absolute defect of 1,534.07 against reference norm 2,713.34. Independent time-ordered Fe on-shell correlation diagonals at ±2 eV have mean real and imaginary errors of 4.24 and 7.51 meV across 420 states. The 4–5 eV optical quasiparticle measurements qualify the one-shot RPA readout. High-frequency screening and BSE require separate qualification.

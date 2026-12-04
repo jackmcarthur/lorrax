@@ -139,7 +139,7 @@ def screening_transfer_reads_ev(sigma, energy_relative_ev, requested_kn, frame_m
     """Absolute physical reads setting the support of a window-aware W model."""
     if sigma.w_accuracy == "optical":
         return frame_mu_ev + np.asarray(sigma.w_qp_window_ev)
-    if sigma.w_accuracy in ("compact", "compact_narrow"):
+    if sigma.w_accuracy in ("compact", "compact_narrow", "ordered_optical"):
         return frame_mu_ev + required_transfer_reads_ev(sigma, energy_relative_ev, requested_kn)
     return None
 

@@ -243,3 +243,44 @@ def test_common_width_can_keep_only_a_verified_parent():
     # enters with eight real factors and retains its held-symmetry requirement.
     chosen = projection_counts(np.array([7, 9, 8, 3]), np.array([5, 1, 2, 1]), cap)
     np.testing.assert_array_equal(chosen[:, 2], [0, 6, 5, 0])
+
+
+def test_equal_optical_and_exterior_charge_basis_matches_continuous_quadrature():
+    from scipy.integrate import quad_vec
+    from gw.tangential_tail import _trace_rank
+    rng = np.random.default_rng(12)
+    omega = np.linspace(1.45, 7.1, 9)
+    limit, eta = 1., .23
+    ends = (4.8, 10.2)
+    a = rng.normal(size=(8, 9)) + 1j * rng.normal(size=(8, 9))
+    residues = a * np.sqrt(2 * omega)
+    raw = a.conj().T @ a
+    optical = raw / (omega[:, None] + omega[None, :] - 2 * limit)
+    def driven(x):
+        h = 1 / (x - omega + 1j * eta)
+        return np.outer(h, h.conj()).real * (eta**2 / ((x-limit)**2 + eta**2))
+    exterior = raw * sum(quad_vec(driven, limit, end, epsabs=1e-11)[0] for end in ends)
+    optical /= np.trace(optical).real
+    exterior /= np.trace(exterior).real
+    values, v = np.linalg.eigh((optical+exterior)*.5)
+    v = v[:, ::-1]
+    leaves = lambda g: 1.-(np.diag(v.conj().T @ g @ v).real.cumsum())
+    required = int(1+np.flatnonzero(np.maximum(leaves(optical), leaves(exterior)) <= .15)[0])
+    with jax.enable_x64(True):
+        factors = jnp.asarray(residues[None])
+        squared = jnp.asarray(omega[None]**2)
+        counts = jnp.array([[0, len(omega), required]])
+        args = dict(far=len(omega), matmul=_mm, matrix_sharding=None, multiplet_tol=1e-6, exterior=(*ends,eta))
+        rank = _trace_rank(factors,squared,counts,limit,trace_fraction=.15,eigen=eigh_local,**args)
+        assert int(rank[0])==required
+        b, p, active, bound = map(np.asarray, balanced_tail(factors,squared,jnp.ones_like(squared,bool),counts,
+                                  limit,kept=required,eigens=(eigh_local,eigh_local),**args))
+    V=v[:,:required]
+    reduced=V.conj().T @ (omega[:,None]*V)
+    f=b[0,:,active[0]].T/np.sqrt(2*np.sqrt(p[0,active[0]]))
+    for z in (.5+.23j, 4+.23j, 9+.23j):
+        old=(a@V)@np.linalg.solve(z*np.eye(required)-reduced,(a@V).conj().T)
+        new=(f/(z-np.sqrt(p[0,active[0]])))@f.conj().T
+        np.testing.assert_allclose(new,old,rtol=2e-11,atol=4e-11)
+        if z.real<=limit:
+            assert np.linalg.norm(new-(a/(z-omega))@a.conj().T,2)<=bound[0]
