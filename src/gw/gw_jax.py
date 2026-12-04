@@ -1373,8 +1373,7 @@ def _diagonalize_qp_hamiltonian(
     from common import sanity
     from distrib_la import Plan, mesh_platform
     from gw.sc_iteration import (
-        _is_small_replicated_band_stack,
-        _replicated_to_host,
+        _is_small_band_stack,
         qp_eigh,
         qp_hamiltonian_sum,
     )
@@ -1386,11 +1385,11 @@ def _diagonalize_qp_hamiltonian(
     )
     _small_host_qp = (
         not _force_dist_qp
-        and _is_small_replicated_band_stack(kin_ion)
-        and _is_small_replicated_band_stack(sigma_total)
+        and _is_small_band_stack(kin_ion)
+        and _is_small_band_stack(sigma_total)
     )
-    _kin_check = _replicated_to_host(kin_ion) if _small_host_qp else kin_ion
-    _sig_check = _replicated_to_host(sigma_total) if _small_host_qp else sigma_total
+    _kin_check = _fast_host_array(kin_ion) if _small_host_qp else kin_ion
+    _sig_check = _fast_host_array(sigma_total) if _small_host_qp else sigma_total
     sanity.refuse_nonfinite("kin_ion (from kin_ion.h5)", _kin_check,
                             print_fn=print0,
                             detail="kin_ion.h5 is the mean-field side of H0; "

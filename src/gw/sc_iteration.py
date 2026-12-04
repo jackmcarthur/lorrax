@@ -1489,15 +1489,20 @@ _SMALL_REPLICATED_QP_MAX_BYTES = 32 * 1024 * 1024
 _SMALL_REPLICATED_QP_MAX_NB = 128
 
 
-def _is_small_replicated_band_stack(arr) -> bool:
-    """True for a replicated/host ``(nk, nb, nb)`` stack cheap enough to solve on host."""
+def _is_small_band_stack(arr) -> bool:
+    """True for any ``(nk, nb, nb)`` stack cheap enough to solve on host LAPACK."""
     shape = getattr(arr, "shape", None)
     if shape is None or len(shape) != 3 or int(shape[1]) != int(shape[2]):
         return False
     nk, nb = int(shape[0]), int(shape[1])
     if nb > _SMALL_REPLICATED_QP_MAX_NB:
         return False
-    if nk * nb * nb * int(np.dtype(arr.dtype).itemsize) > _SMALL_REPLICATED_QP_MAX_BYTES:
+    return nk * nb * nb * int(np.dtype(arr.dtype).itemsize) <= _SMALL_REPLICATED_QP_MAX_BYTES
+
+
+def _is_small_replicated_band_stack(arr) -> bool:
+    """True for a replicated/host ``(nk, nb, nb)`` stack cheap enough to solve on host."""
+    if not _is_small_band_stack(arr):
         return False
     if not isinstance(arr, jax.Array):
         return True

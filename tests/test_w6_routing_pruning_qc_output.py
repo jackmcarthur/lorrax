@@ -361,20 +361,24 @@ def test_gw_jax_qp_host_fast_path_under_distributed_and_audit_override(mesh):
     )
 
     # Under linalg=distributed (sc.eigh='distributed'), nb=16 MUST use host LAPACK
-    # and NEVER invoke sc_iteration.qp_eigh (wiping out 1,867 AllReduce collectives!).
-    with patch("gw.sc_iteration.qp_eigh", side_effect=AssertionError("must not call distributed qp_eigh for nb<=128")):
-        E_got, U_got, _ = _diagonalize_qp_hamiltonian(
-            band_slices=None, config=cfg_dist, input_dir="", kin_ion=kin_rep,
-            mesh_xy=mesh, print0=lambda *a, **k: None, qp_solver=None,
-            sigma_total=sig_rep, wfn=wfn, sc_result=None, stages=stages,
-        )
-    assert isinstance(E_got, np.ndarray) and isinstance(U_got, np.ndarray)
-    H_ref = 0.5 * ((kin + sig) + (kin + sig).conj().transpose(0, 2, 1))
-    E_ref, _ = np.linalg.eigh(H_ref)
-    np.testing.assert_allclose(E_got, E_ref, rtol=1e-13, atol=1e-13)
-    resid = np.max(np.abs(np.einsum("kij,kjm->kim", H_ref, U_got) - U_got * E_got[:, None, :]))
-    assert resid < 1e-12
-    assert any(d.stage == "gw_jax.qp_bands" and d.route == "replicated" for d in Plan.routing_decisions())
+    # for BOTH replicated and 2D-sharded P(None,'x','y') sigma_total (wiping out
+    # 1,867 AllReduce collectives!).
+    sig_sharded = _place(mesh, sig, P(None, "x", "y"))
+    for sig_in in (sig_rep, sig_sharded):
+        Plan.reset_routing_decisions()
+        with patch("gw.sc_iteration.qp_eigh", side_effect=AssertionError("must not call distributed qp_eigh for nb<=128")):
+            E_got, U_got, _ = _diagonalize_qp_hamiltonian(
+                band_slices=None, config=cfg_dist, input_dir="", kin_ion=kin_rep,
+                mesh_xy=mesh, print0=lambda *a, **k: None, qp_solver=None,
+                sigma_total=sig_in, wfn=wfn, sc_result=None, stages=stages,
+            )
+        assert isinstance(E_got, np.ndarray) and isinstance(U_got, np.ndarray)
+        H_ref = 0.5 * ((kin + sig) + (kin + sig).conj().transpose(0, 2, 1))
+        E_ref, _ = np.linalg.eigh(H_ref)
+        np.testing.assert_allclose(E_got, E_ref, rtol=1e-13, atol=1e-13)
+        resid = np.max(np.abs(np.einsum("kij,kjm->kim", H_ref, U_got) - U_got * E_got[:, None, :]))
+        assert resid < 1e-12
+        assert any(d.stage == "gw_jax.qp_bands" and d.route == "replicated" for d in Plan.routing_decisions())
 
     # Explicit audit override (force_distributed_eigh=True) MUST delegate to qp_eigh.
     cfg_force = SimpleNamespace(

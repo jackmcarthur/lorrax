@@ -247,13 +247,18 @@ def test_batched_gram_right_svd_and_rsvd_batch_kernel_parity():
 # 3. batched_hermitian_subspace_eigh + leading_response_directions (3D & 4D)
 # ---------------------------------------------------------------------------
 
-def test_batched_hermitian_subspace_eigh_and_leading_response_directions():
+def test_batched_hermitian_subspace_eigh_and_leading_response_directions(monkeypatch):
     import distrib_la
+    import gw.tangential_directions as td
     from gw.tangential_directions import (
         _leading_subspace_batch_kernel,
         leading_response_directions,
         port_extent,
     )
+
+    assert td._SUBSPACE_EIGH_MIN_N >= 4096
+    # Exercise the subspace-iteration routing directly at test size n=128.
+    monkeypatch.setattr(td, "_SUBSPACE_EIGH_MIN_N", 64)
 
     mesh = _mesh_2x2()
     world = int(mesh.size)

@@ -340,6 +340,9 @@ def _leading_subspace_batch_kernel(
     return jax.jit(mapped, out_shardings=(rep, out_v, rep))
 
 
+_SUBSPACE_EIGH_MIN_N = 4096
+
+
 def leading_response_directions(matrix, width, **kwargs):
     """Select within the PSD response's resolved support before Gram equilibration.
 
@@ -347,9 +350,10 @@ def leading_response_directions(matrix, width, **kwargs):
     the dense eigensystem's n*eps relative resolution, not weak Gram modes or
     negative poles; all downstream physical gates remain unchanged.
 
-    For batch-layout stacks whose requested width is well below ``n``, routes
-    through deterministic :func:`distrib_la.batched_hermitian_subspace_eigh`
-    (pure batched GEMMs + CholQR2, avoiding full ``n x n`` ``syevd``) while
+    For large batch-layout stacks (``n >= _SUBSPACE_EIGH_MIN_N``) whose
+    requested width is well below ``n`` (``ell < n // 2``), routes through
+    deterministic :func:`distrib_la.batched_hermitian_subspace_eigh` (pure
+    batched GEMMs + CholQR2, avoiding full ``n x n`` ``syevd``) while
     preserving exact ``rcond`` support gating and boundary multiplet closure,
     falling back transparently to :func:`distrib_la.leading_eigenvectors`
     otherwise.
@@ -372,7 +376,7 @@ def leading_response_directions(matrix, width, **kwargs):
             and sharding.is_equivalent_to(batch_sharding, matrix.ndim)):
         return fallback()
     n = int(matrix.shape[-1])
-    if n < _RSVD_MIN_N:
+    if n < _SUBSPACE_EIGH_MIN_N:
         return fallback()
     leading = tuple(int(d) for d in matrix.shape[:-2])
     n_flat = int(np.prod(leading))
