@@ -70,6 +70,7 @@ from .wfn_basis import (
     WavefunctionBasisReceipt,
     centroid_table_md5,
 )
+from .centroids import rows_to_frac
 from .commit_state import open_h5_settled
 
 
@@ -221,8 +222,8 @@ class IsdfHeader:
                 f"r_mu_fft_idx must be (n_rmu, 3); got {idx.shape}")
         centroid_lattice = (None if lattice is None
                             else off_box_lattice(lattice, fft_grid))
-        fg = np.asarray(centroid_lattice or fft_grid, dtype=np.float64).reshape(3)
-        crystal = idx.astype(np.float64) / fg[None, :]
+        crystal = rows_to_frac(
+            idx, np.asarray(centroid_lattice or fft_grid).reshape(3))
 
         # G-flat metadata coercion / validation.
         gv = None
