@@ -9,6 +9,18 @@ from gw.tangential_local import _mm
 from gw.tangential_tail import balanced_tail
 
 
+def test_checked_projection_eigh_accepts_hermitian_and_refuses_invalid_input():
+    from distrib_la import checked_local_eigh
+
+    with jax.enable_x64(True):
+        h = jnp.array([[[3., 1j], [-1j, 2.]]])
+        w, v = checked_local_eigh(h)
+        np.testing.assert_allclose(h @ v, v * w[:, None, :], atol=1e-13)
+        invalid = h.at[0, 0, 1].set(-1j)
+        values, _ = checked_local_eigh(invalid)
+        assert np.isnan(np.asarray(values)).all()
+
+
 def test_negative_projected_frequency_cannot_be_hidden_by_squaring():
     def negative_frequency(matrix):
         values, vectors = eigh_local(matrix)

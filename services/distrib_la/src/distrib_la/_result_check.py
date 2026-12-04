@@ -228,7 +228,7 @@ def checked_local_eigh(a):
     """
     defect = jnp.max(jnp.abs(a - jnp.conj(jnp.swapaxes(a, -1, -2))), axis=(-2, -1))
     scale = jnp.max(jnp.abs(a), axis=(-2, -1))
-    valid = jnp.all(jnp.isfinite(scale) & (defect <= roundoff_tol(a.shape[-1], dtype=a.dtype) * scale))
+    valid = jnp.all(jnp.isfinite(scale) & (defect <= accept(a.shape[-1], a.dtype) * scale))
     def solve(value):
         w, v = native_eigh(value)
         if jax.devices()[0].platform != 'gpu':
