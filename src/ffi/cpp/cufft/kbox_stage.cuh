@@ -383,17 +383,33 @@ __device__ __forceinline__ void orbit_pair(long long q, int nrow, int my, int& r
 // A tile pair, formed once per tile: left centroid, right centroid, block row, flags (bit 0 live,
 // bit 1 a real source pair).
 struct PairInfo { int xx, yy, rx, flags; };
-// NS consecutive int32 table entries (one aligned 8-byte load for NS = 2: the merged endpoint
-// tables are (nk, m*NS) with the NS slots of a centroid adjacent).
+// NS consecutive int32 table entries (aligned 8/16-byte read-only loads for NS = 2/4:
+// the merged endpoint tables are (nk, m*NS) with the NS slots of a centroid adjacent).
 template <int NS>
 __device__ __forceinline__ void load_ns(const int* __restrict__ p, int (&v)[NS]) {
+#if !LRX_KBOX_DIRECT_DFT
+    if constexpr (NS == 2) {
+        const int2 q = __ldg(reinterpret_cast<const int2*>(p));
+        v[0] = q.x; v[1] = q.y;
+    } else if constexpr (NS == 4) {
+        const int4 q = __ldg(reinterpret_cast<const int4*>(p));
+        v[0] = q.x; v[1] = q.y; v[2] = q.z; v[3] = q.w;
+    } else {
+#pragma unroll
+        for (int c = 0; c < NS; ++c) v[c] = __ldg(p + c);
+    }
+#else
     if constexpr (NS == 2) {
         const int2 q = *reinterpret_cast<const int2*>(p);
         v[0] = q.x; v[1] = q.y;
+    } else if constexpr (NS == 4) {
+        const int4 q = *reinterpret_cast<const int4*>(p);
+        v[0] = q.x; v[1] = q.y; v[2] = q.z; v[3] = q.w;
     } else {
 #pragma unroll
         for (int c = 0; c < NS; ++c) v[c] = p[c];
     }
+#endif
 }
 #endif
 

@@ -283,7 +283,7 @@ struct UnfoldTab {
 };
 // The output row of full k: kout[k] (-1 = not stored), or k itself.
 __device__ __forceinline__ long long lrx_out_row(const UnfoldTab& t, int k) {
-    return t.kout ? (long long)t.kout[k] : (long long)k;
+    return t.kout ? (long long)__ldg(t.kout + k) : (long long)k;
 }
 struct LorentzTab {
     unsigned long long perm_l, phase_l, perm_r, phase_r;
@@ -323,6 +323,10 @@ __device__ __forceinline__ lrx_c2 lrx_mul_xla(lrx_c2 a, lrx_c2 b) {
 __device__ __forceinline__ lrx_c2 lrx_mulf(lrx_c2 a, lrx_c2 b) {
     lrx_c2 z = {fma(a.x, b.x, -__dmul_rn(a.y, b.y)), fma(a.x, b.y, __dmul_rn(a.y, b.x))};
     return z;
+}
+__device__ __forceinline__ lrx_c2 lrx_ldg_c2(const lrx_c2* __restrict__ p) {
+    const double2 d = __ldg(reinterpret_cast<const double2*>(p));
+    return lrx_c2{d.x, d.y};
 }
 // v += a b and v += a conj(b), four fused multiply-adds each.
 __device__ __forceinline__ void lrx_cmac(lrx_c2& v, lrx_c2 a, lrx_c2 b) {
@@ -802,23 +806,31 @@ __device__ __forceinline__ void lrx_unfold_pair(
     const lrx_c2* __restrict__ spin = reinterpret_cast<const lrx_c2*>(t.spin);
     const lrx_c2* __restrict__ spin_r =
         reinterpret_cast<const lrx_c2*>(t.spin_r ? t.spin_r : t.spin);
-    const bool anti = t.trs[k] != 0, conj_row = anti && t.conj_trs == 1;
+    const bool anti = __ldg(t.trs + k) != 0, conj_row = anti && t.conj_trs == 1;
     const bool conj_src = anti && t.conj_trs == 2;
-    const lrx_c2* src = ((anti && t.conj_trs == 0) ? gt : gp) + (long long)t.row[k] * t.ml * t.nl;
+    const lrx_c2* src = ((anti && t.conj_trs == 0) ? gt : gp) + (long long)__ldg(t.row + k) * t.ml * t.nl;
+    // Hoist right-endpoint indices and phases out of the c loop (SLx fewer table loads).
+    int rs_v[SR];
+    lrx_c2 nph_v[SR];
+    const long long rbase = (long long)k * t.nl + yy * SR;
+#pragma unroll
+    for (int d = 0; d < SR; ++d) {
+        rs_v[d] = __ldg(t.rsrc + rbase + d);
+        nph_v[d] = lrx_ldg_c2(nph + rbase + d);
+    }
+    const long long lbase = (long long)k * t.ml + xx * SL;
 #pragma unroll
     for (int c = 0; c < SL; ++c) {
-        const long long li = (long long)k * t.ml + xx * SL + c;
-        const int ls = t.lsrc[li];
-        const lrx_c2 mp = mph[li];
+        const int ls = __ldg(t.lsrc + lbase + c);
+        const lrx_c2 mp = lrx_ldg_c2(mph + lbase + c);
 #pragma unroll
         for (int d = 0; d < SR; ++d) {
-            const long long rj = (long long)k * t.nl + yy * SR + d;
-            const int rs = t.rsrc[rj];
+            const int rs = rs_v[d];
             lrx_c2 v = {0.0, 0.0};
             if (ls >= 0 && rs >= 0) {
                 lrx_c2 sv = src[(long long)ls * t.nl + rs];
                 if (conj_src) sv.y = -sv.y;
-                v = lrx_mulf(lrx_mulf(mp, sv), nph[rj]);
+                v = lrx_mulf(lrx_mulf(mp, sv), nph_v[d]);
                 if (conj_row) v.y = -v.y;
             }
             g[c][d] = v;
@@ -827,11 +839,11 @@ __device__ __forceinline__ void lrx_unfold_pair(
 #pragma unroll
     for (int a = 0; a < SL; ++a)
 #pragma unroll
-        for (int b = 0; b < SL; ++b) u[a][b] = spin[((long long)k * SL + a) * SL + b];
+        for (int b = 0; b < SL; ++b) u[a][b] = lrx_ldg_c2(spin + ((long long)k * SL + a) * SL + b);
 #pragma unroll
     for (int a = 0; a < SR; ++a)
 #pragma unroll
-        for (int b = 0; b < SR; ++b) ur[a][b] = spin_r[((long long)k * SR + a) * SR + b];
+        for (int b = 0; b < SR; ++b) ur[a][b] = lrx_ldg_c2(spin_r + ((long long)k * SR + a) * SR + b);
 }
 
 // Row a of U G Ur^dagger, accumulated exactly as the spin-rotate FFI does
@@ -853,6 +865,94 @@ __device__ __forceinline__ void lrx_spin_row(const lrx_c2 (&u)[SL][SL], const lr
 #pragma unroll
         for (int d = 0; d < SR; ++d) lrx_cmac_conj(v, left[d], ur[b][d]);
         out[b] = v;
+    }
+}
+
+// Exact fast-path U G U^dagger when left and right spin operators coincide (Ur == U):
+// skips the dense 2x2 / 4x4 matrix sandwich whenever U[k] is +/-I, diagonal (collinear,
+// C_nz, M_z), or anti-diagonal (C_2x, C_2y, M_x, M_y, TR spin flip i*sigma_y).
+template <int SL>
+__device__ __forceinline__ void lrx_spin_apply_same(
+    const lrx_c2 (&u)[SL][SL], const lrx_c2 (&g)[SL][SL], lrx_c2 (&out)[SL][SL]) {
+    if constexpr (SL == 1) {
+        const lrx_c2 u0 = u[0][0];
+        if (u0.y == 0.0 && (u0.x == 1.0 || u0.x == -1.0)) {
+            out[0][0] = g[0][0];
+        } else {
+            const double s = fma(u0.x, u0.x, __dmul_rn(u0.y, u0.y));
+            out[0][0] = {__dmul_rn(g[0][0].x, s), __dmul_rn(g[0][0].y, s)};
+        }
+    } else if constexpr (SL == 2) {
+        const lrx_c2 u00 = u[0][0], u01 = u[0][1], u10 = u[1][0], u11 = u[1][1];
+        if (u01.x == 0.0 && u01.y == 0.0 && u10.x == 0.0 && u10.y == 0.0) {
+            if (u00.y == 0.0 && u11.y == 0.0 &&
+                ((u00.x == 1.0 && u11.x == 1.0) || (u00.x == -1.0 && u11.x == -1.0))) {
+                out[0][0] = g[0][0]; out[0][1] = g[0][1];
+                out[1][0] = g[1][0]; out[1][1] = g[1][1];
+                return;
+            }
+            const double s00 = fma(u00.x, u00.x, __dmul_rn(u00.y, u00.y));
+            const double s11 = fma(u11.x, u11.x, __dmul_rn(u11.y, u11.y));
+            const lrx_c2 p01 = {fma(u00.x, u11.x, __dmul_rn(u00.y, u11.y)),
+                                fma(u00.y, u11.x, -__dmul_rn(u00.x, u11.y))};
+            const lrx_c2 p10 = {p01.x, -p01.y};
+            out[0][0] = {__dmul_rn(g[0][0].x, s00), __dmul_rn(g[0][0].y, s00)};
+            out[1][1] = {__dmul_rn(g[1][1].x, s11), __dmul_rn(g[1][1].y, s11)};
+            out[0][1] = lrx_mulf(p01, g[0][1]);
+            out[1][0] = lrx_mulf(p10, g[1][0]);
+            return;
+        }
+        if (u00.x == 0.0 && u00.y == 0.0 && u11.x == 0.0 && u11.y == 0.0) {
+            const double s01 = fma(u01.x, u01.x, __dmul_rn(u01.y, u01.y));
+            const double s10 = fma(u10.x, u10.x, __dmul_rn(u10.y, u10.y));
+            const lrx_c2 p01 = {fma(u01.x, u10.x, __dmul_rn(u01.y, u10.y)),
+                                fma(u01.y, u10.x, -__dmul_rn(u01.x, u10.y))};
+            const lrx_c2 p10 = {p01.x, -p01.y};
+            out[0][0] = {__dmul_rn(g[1][1].x, s01), __dmul_rn(g[1][1].y, s01)};
+            out[1][1] = {__dmul_rn(g[0][0].x, s10), __dmul_rn(g[0][0].y, s10)};
+            out[0][1] = lrx_mulf(p01, g[1][0]);
+            out[1][0] = lrx_mulf(p10, g[0][1]);
+            return;
+        }
+#pragma unroll
+        for (int a = 0; a < SL; ++a) lrx_spin_row(u, u, g, a, out[a]);
+    } else {
+        bool diag = true;
+#pragma unroll
+        for (int a = 0; a < SL; ++a)
+#pragma unroll
+            for (int b = 0; b < SL; ++b)
+                if (a != b && (u[a][b].x != 0.0 || u[a][b].y != 0.0)) diag = false;
+        if (diag) {
+            bool pm_id = (u[0][0].y == 0.0 && (u[0][0].x == 1.0 || u[0][0].x == -1.0));
+            if (pm_id) {
+                const double s0 = u[0][0].x;
+#pragma unroll
+                for (int a = 1; a < SL; ++a)
+                    if (u[a][a].x != s0 || u[a][a].y != 0.0) pm_id = false;
+            }
+            if (pm_id) {
+#pragma unroll
+                for (int a = 0; a < SL; ++a)
+#pragma unroll
+                    for (int b = 0; b < SL; ++b) out[a][b] = g[a][b];
+                return;
+            }
+#pragma unroll
+            for (int a = 0; a < SL; ++a) {
+                const lrx_c2 ua = u[a][a];
+#pragma unroll
+                for (int b = 0; b < SL; ++b) {
+                    const lrx_c2 ub = u[b][b];
+                    const lrx_c2 pab = {fma(ua.x, ub.x, __dmul_rn(ua.y, ub.y)),
+                                        fma(ua.y, ub.x, -__dmul_rn(ua.x, ub.y))};
+                    out[a][b] = lrx_mulf(pab, g[a][b]);
+                }
+            }
+            return;
+        }
+#pragma unroll
+        for (int a = 0; a < SL; ++a) lrx_spin_row(u, u, g, a, out[a]);
     }
 }
 
@@ -892,6 +992,17 @@ __device__ __forceinline__ void lrx_unfold_direct(
         if (pr < pairs && xx < xb.mx) {
             lrx_c2 g[SL][SR], u[SL][SL], ur[SR][SR];
             lrx_unfold_pair(gp, gt, t, k, xx, yy, g, u, ur);
+            if constexpr (SL == SR && SA == SL) {
+                if (t.spin_r == nullptr) {
+                    lrx_c2 out[SL][SL];
+                    lrx_spin_apply_same<SL>(u, g, out);
+#pragma unroll
+                    for (int a = 0; a < SL; ++a)
+#pragma unroll
+                        for (int b = 0; b < SL; ++b) view(k, j * SSO_ + a * SL + b) = out[a][b];
+                    continue;
+                }
+            }
 #pragma unroll
             for (int a = 0; a < SL; ++a) {
                 if constexpr (SA != SL) { if (a < t.a0 || a >= t.a0 + SA) continue; }
@@ -1051,6 +1162,7 @@ __device__ __forceinline__ void tt_finish(const TileTabs& s, int b, int npr, lrx
         const int i = i0 + threadIdx.x, g = i / NS, e = i % NS;
         const int k = g % NK, gi = g / NK, jp = gi / TT_OPS;
         const bool live = i < ITEMS && jp < npr;
+        bool skip_pass2 = false;
         if (live) {                                    // pass 1: column d = e
             const int d = e;
             lrx_c2* col = bank + tt_cell(gi * SS + d, k);
@@ -1070,16 +1182,52 @@ __device__ __forceinline__ void tt_finish(const TileTabs& s, int b, int npr, lrx
                 }
                 gcol[c] = v;
             }
+            if constexpr (NS == 1 && NR == 1) {
+                const lrx_c2 u0 = u[k];
+                if (u0.y == 0.0 && (u0.x == 1.0 || u0.x == -1.0)) {
+                    col[0] = gcol[0];
+                } else {
+                    const double sc = fma(u0.x, u0.x, __dmul_rn(u0.y, u0.y));
+                    col[0] = {__dmul_rn(gcol[0].x, sc), __dmul_rn(gcol[0].y, sc)};
+                }
+                skip_pass2 = true;
+            } else {
+                bool pm_id = false;
+                if constexpr (NS == NR) {
+                    const lrx_c2 u00 = u[k];
+                    pm_id = (u00.y == 0.0 && (u00.x == 1.0 || u00.x == -1.0));
+                    if (pm_id) {
+                        const double s0 = u00.x;
 #pragma unroll
-            for (int aa = 0; aa < NS; ++aa) {
-                lrx_c2 v = {0.0, 0.0};
+                        for (int aa = 0; aa < NS; ++aa)
 #pragma unroll
-                for (int c = 0; c < NS; ++c) lrx_cmac(v, u[(aa * NS + c) * NK + k], gcol[c]);
-                col[aa * CS] = v;
+                            for (int cc = 0; cc < NS; ++cc) {
+                                const lrx_c2 uv = u[(aa * NS + cc) * NK + k];
+                                if (aa == cc) {
+                                    if (uv.x != s0 || uv.y != 0.0) pm_id = false;
+                                } else if (uv.x != 0.0 || uv.y != 0.0) {
+                                    pm_id = false;
+                                }
+                            }
+                    }
+                }
+                if (pm_id) {
+#pragma unroll
+                    for (int aa = 0; aa < NS; ++aa) col[aa * CS] = gcol[aa];
+                    skip_pass2 = true;
+                } else {
+#pragma unroll
+                    for (int aa = 0; aa < NS; ++aa) {
+                        lrx_c2 v = {0.0, 0.0};
+#pragma unroll
+                        for (int c = 0; c < NS; ++c) lrx_cmac(v, u[(aa * NS + c) * NK + k], gcol[c]);
+                        col[aa * CS] = v;
+                    }
+                }
             }
         }
         __syncwarp();
-        if (live) {                                    // pass 2: row a = e
+        if (live && !skip_pass2) {                     // pass 2: row a = e
             lrx_c2* row = bank + tt_cell(gi * SS + e * NR, k);
             lrx_c2 left[NR];
 #pragma unroll
@@ -1255,9 +1403,9 @@ __device__ __forceinline__ void gather(lrx_c2* __restrict__ bank, const lrx_c2* 
 #pragma unroll
             for (int c = 0; c < NS; ++c) { ls[c] = -1; rs[c] = -1; }
             if (real) {
-                const bool anti = t.trs[k] != 0;
+                const bool anti = __ldg(t.trs + k) != 0;
                 vmask[u] = anti ? 1u << 16 : 0u;
-                src = ((anti && t.conj_trs == 0) ? gt : gp) + (long long)t.row[k] * t.ml * t.nl;
+                src = ((anti && t.conj_trs == 0) ? gt : gp) + (long long)__ldg(t.row + k) * t.ml * t.nl;
                 // the k-fastest copies: a warp's items read one run along k per centroid
                 lrx_kbox::load_ns<NS>(t.lkf + ((long long)p.xx * KG::NK + k) * NS, ls);
                 lrx_kbox::load_ns<NS>(t.rkf + ((long long)p.yy * KG::NK + k) * NS, rs);
@@ -1280,21 +1428,26 @@ __device__ __forceinline__ void gather(lrx_c2* __restrict__ bank, const lrx_c2* 
             if (i >= GITEMS) continue;
             const int k = i / TPP, jp = i % TPP;
             const PInfo p = pi[jp];
-            if (!(p.flags & 2)) continue;          // the cells were zero-filled
+            constexpr unsigned kAllValid = (1u << (NS * NS)) - 1u;
+            if (!(p.flags & 2) || (vmask[u] & kAllValid) == 0u) continue;  // cells already zero-filled
             lrx_c2* cell = bank + (jp * SSO) * KG::RS + KG::at(k);
             const bool anti = vmask[u] & (1u << 16), conj_row = anti && t.conj_trs == 1;
             const bool conj_src = anti && t.conj_trs == 2;
-            lrx_c2 g[NS][NS], uu[NS][NS];
+            lrx_c2 g[NS][NS], uu[NS][NS], out[NS][NS], nph_v[NS];
+            const long long rbase = (long long)k * t.nl + (long long)p.yy * NS;
+#pragma unroll
+            for (int d = 0; d < NS; ++d) nph_v[d] = lrx_ldg_c2(nph + rbase + d);
+            const long long lbase = (long long)k * t.ml + (long long)p.xx * NS;
 #pragma unroll
             for (int c = 0; c < NS; ++c) {
-                const lrx_c2 mp = mph[(long long)k * t.ml + (long long)p.xx * NS + c];
+                const lrx_c2 mp = lrx_ldg_c2(mph + lbase + c);
 #pragma unroll
                 for (int d = 0; d < NS; ++d) {
                     lrx_c2 v = {0.0, 0.0};
                     if (vmask[u] & (1u << (c * NS + d))) {
                         lrx_c2 sv = cell[(c * NS + d) * KG::RS];
                         if (conj_src) sv.y = -sv.y;
-                        v = lrx_mulf(lrx_mulf(mp, sv), nph[(long long)k * t.nl + (long long)p.yy * NS + d]);
+                        v = lrx_mulf(lrx_mulf(mp, sv), nph_v[d]);
                         if (conj_row) v.y = -v.y;
                     }
                     g[c][d] = v;
@@ -1303,14 +1456,12 @@ __device__ __forceinline__ void gather(lrx_c2* __restrict__ bank, const lrx_c2* 
 #pragma unroll
             for (int aa = 0; aa < NS; ++aa)
 #pragma unroll
-                for (int bb = 0; bb < NS; ++bb) uu[aa][bb] = spin[((long long)k * NS + aa) * NS + bb];
+                for (int bb = 0; bb < NS; ++bb) uu[aa][bb] = lrx_ldg_c2(spin + ((long long)k * NS + aa) * NS + bb);
+            lrx_spin_apply_same<NS>(uu, g, out);
 #pragma unroll
-            for (int aa = 0; aa < NS; ++aa) {
-                lrx_c2 out[NS];
-                lrx_spin_row(uu, uu, g, aa, out);
+            for (int aa = 0; aa < NS; ++aa)
 #pragma unroll
-                for (int bb = 0; bb < NS; ++bb) cell[(aa * NS + bb) * KG::RS] = out[bb];
-            }
+                for (int bb = 0; bb < NS; ++bb) cell[(aa * NS + bb) * KG::RS] = out[aa][bb];
         }
     }
     __syncthreads();
@@ -1335,7 +1486,7 @@ __device__ __forceinline__ void mid_x(lrx_c2* __restrict__ bank, const lrx_c2* _
             const lrx_c2* __restrict__ kp = kern + ((long long)pnt * xb.mx + xr) * my + q.yy;
             const long long kxs = (long long)NY * NZ * xb.mx * my;    // W_R stride of one kx step
 #pragma unroll
-            for (int kx = 0; kx < NX; ++kx) v[kx] = lrx_mul(v[kx], kp[kx * kxs]);
+            for (int kx = 0; kx < NX; ++kx) v[kx] = lrx_mul(v[kx], lrx_ldg_c2(kp + kx * kxs));
         }
 #pragma unroll
         for (int kx = 0; kx < NX; ++kx) p[kx * NY * KG::ZP] = v[kx];
@@ -1460,9 +1611,9 @@ __device__ __forceinline__ void gather(lrx_c2* __restrict__ sm, const lrx_c2* __
 #pragma unroll
             for (int c = 0; c < NS; ++c) { ls[c] = -1; rs[c] = -1; }
             if (real) {
-                const bool anti = t.trs[k] != 0;
+                const bool anti = __ldg(t.trs + k) != 0;
                 vmask[u] = anti ? 1u << 16 : 0u;
-                src = ((anti && t.conj_trs == 0) ? gt : gp) + (long long)t.row[k] * t.ml * t.nl;
+                src = ((anti && t.conj_trs == 0) ? gt : gp) + (long long)__ldg(t.row + k) * t.ml * t.nl;
                 lrx_kbox::load_ns<NS>(t.lsrc + (k * ml + p.xx * NS), ls);
                 lrx_kbox::load_ns<NS>(t.rsrc + (k * nl + p.yy * NS), rs);
             }
@@ -1485,21 +1636,26 @@ __device__ __forceinline__ void gather(lrx_c2* __restrict__ sm, const lrx_c2* __
             if (i >= GITEMS) continue;
             const int kl = i / TPP, jp = i % TPP, k = kx * PL + kl;
             const PInfo p = pi[jp];
-            if (!(p.flags & 2)) continue;
+            constexpr unsigned kAllValid = (1u << (NS * NS)) - 1u;
+            if (!(p.flags & 2) || (vmask[u] & kAllValid) == 0u) continue;
             lrx_c2* cell = sm + (jp * SSO) * PG::PR + PG::plane_at(kl);
             const bool anti = vmask[u] & (1u << 16), conj_row = anti && t.conj_trs == 1;
             const bool conj_src = anti && t.conj_trs == 2;
-            lrx_c2 g[NS][NS], uu[NS][NS];
+            lrx_c2 g[NS][NS], uu[NS][NS], out[NS][NS], nph_v[NS];
+            const int rbase = k * nl + p.yy * NS;
+#pragma unroll
+            for (int d = 0; d < NS; ++d) nph_v[d] = lrx_ldg_c2(nph + rbase + d);
+            const int lbase = k * ml + p.xx * NS;
 #pragma unroll
             for (int c = 0; c < NS; ++c) {
-                const lrx_c2 mp = mph[k * ml + p.xx * NS + c];
+                const lrx_c2 mp = lrx_ldg_c2(mph + lbase + c);
 #pragma unroll
                 for (int d = 0; d < NS; ++d) {
                     lrx_c2 v = {0.0, 0.0};
                     if (vmask[u] & (1u << (c * NS + d))) {
                         lrx_c2 sv = cell[(c * NS + d) * PG::PR];
                         if (conj_src) sv.y = -sv.y;
-                        v = lrx_mulf(lrx_mulf(mp, sv), nph[k * nl + p.yy * NS + d]);
+                        v = lrx_mulf(lrx_mulf(mp, sv), nph_v[d]);
                         if (conj_row) v.y = -v.y;
                     }
                     g[c][d] = v;
@@ -1508,14 +1664,12 @@ __device__ __forceinline__ void gather(lrx_c2* __restrict__ sm, const lrx_c2* __
 #pragma unroll
             for (int aa = 0; aa < NS; ++aa)
 #pragma unroll
-                for (int bb = 0; bb < NS; ++bb) uu[aa][bb] = spin[((long long)k * NS + aa) * NS + bb];
+                for (int bb = 0; bb < NS; ++bb) uu[aa][bb] = lrx_ldg_c2(spin + ((long long)k * NS + aa) * NS + bb);
+            lrx_spin_apply_same<NS>(uu, g, out);
 #pragma unroll
-            for (int aa = 0; aa < NS; ++aa) {
-                lrx_c2 out[NS];
-                lrx_spin_row(uu, uu, g, aa, out);
+            for (int aa = 0; aa < NS; ++aa)
 #pragma unroll
-                for (int bb = 0; bb < NS; ++bb) cell[(aa * NS + bb) * PG::PR] = out[bb];
-            }
+                for (int bb = 0; bb < NS; ++bb) cell[(aa * NS + bb) * PG::PR] = out[aa][bb];
         }
     }
     __syncthreads();

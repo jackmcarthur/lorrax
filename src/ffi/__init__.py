@@ -12,6 +12,8 @@ picks its backend:
   elsewhere.  No environment variable selects it.
 * ``ffi.gemm``: the host CBLAS batched GEMM behind the right contraction of
   ``common.contract_bands`` (dial ``LORRAX_BANDS_GEMM_FFI``, cpu meshes only).
+* ``ffi.lg_project``: the fused shard-local little-group Reynolds projector
+  (``lorrax_lg_project``, CUDA/ROCm RTC kernel + OpenMP CPU host handler).
 * ``ffi.io``: the parallel-HDF5 slab handlers behind ``file_io.slab_io``.
 * ``ffi.gate``: the env-dial resolver (``lxkit.gate`` bound to this
   package's loader) and the vendor platform key.
@@ -51,10 +53,11 @@ def ffi_dial_key() -> tuple:
     lexical: no JAX backend init.
     """
     from ffi.gemm import gemm_ffi_enabled as bands_gemm_ffi_enabled
-    from ffi import fft
+    from ffi import fft, lg_project
     return (("bands_gemm_ffi", bands_gemm_ffi_enabled()),
             ("kconv_context", (bool(fft._XLA_REFERENCE),
-                               bool(fft._MATHDX_DOWN), bool(fft._KDFT_DOWN))))
+                               bool(fft._MATHDX_DOWN), bool(fft._KDFT_DOWN))),
+            ("lg_project_ref", bool(lg_project._XLA_REFERENCE)))
 
 
 __all__ = ["FFI_DIAL_ENV", "ffi_dial_key"]

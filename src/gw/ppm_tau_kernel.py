@@ -110,6 +110,34 @@ def bracket_selectors(selector, selectors):
 
 
 
+def _support_band_interval(enk, sel, *, energy_windows=False,
+                           E_min=None, E_max=None, band_range=None):
+    """Tau-invariant smallest half-open band interval ``[lo, hi)`` per parent.
+
+    Depends only on window-invariant ``(enk, sel, E_min, E_max, band_range)``
+    (never on ``t_node``), so XLA LICM hoists the min/max band reduction out of
+    the tau loop and multi-pass row scan instead of firing ``loop_reduce_fusion``
+    at every tau node and row pass.
+    """
+    nb = int(enk.shape[-1])
+    index = jnp.arange(nb, dtype=jnp.int32)
+    sel_r = jnp.reshape(sel, enk.shape)
+    live = sel_r if sel_r.dtype == jnp.bool_ else (sel_r != 0)
+    if energy_windows:
+        if E_min is not None and E_max is not None:
+            live = live & (enk > E_min) & (enk <= E_max)
+        elif E_min is not None:
+            live = live & (enk > E_min)
+        elif E_max is not None:
+            live = live & (enk <= E_max)
+    lo = jnp.min(jnp.where(live, index, nb), axis=-1)
+    hi = jnp.max(jnp.where(live, index + 1, 0), axis=-1)
+    if band_range is not None:
+        lo = jnp.maximum(lo, band_range[0])
+        hi = jnp.minimum(hi, band_range[1])
+    return jnp.minimum(lo, hi), hi
+
+
 def _sigma_row_bytes(*, nk, n_parent, n_w, nb, nb_sig, ns, nu, partner, static):
     """One local row's live set: the parent Green and its partner, mode 7's
     output, W_prep, the pass's slices of W and its partner, the pass's ψ
@@ -211,7 +239,9 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
     from common.contract_bands import contract_bands_block_reshard
     from common.fft_helpers import make_kconv_klead_unfold, make_kfft_klead_unfold, x_block_rows
     from distrib_la import gemm_plan
-    from .greens_function_kernel import build_G_tau, has_antiunitary_rows, sigma_kconv_scratch
+    from .greens_function_kernel import (build_G_parents, build_G_tau,
+                                         has_antiunitary_rows, sigma_kconv_scratch,
+                                         windowed_exp_iEt)
     from .subtile_stream import (GREEN_ROWS_SPEC, orbit_cuts, projection_complete,
                                  scan_passes, window_green_rows, window_load, window_rows,
                                  window_tables, _window_table)
@@ -276,7 +306,20 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
     partial_spec = NamedSharding(mesh_xy, P(None, ("x", "y")))
     w_spec = P(None, "x", "y")
 
-    def green(psi_p, g_right, E, sel, E_min, E_max, ref, t, gemm, band_range):
+    def _bracket_phases(E, sel, E_min, E_max, ref, t):
+        phases = windowed_exp_iEt(
+            E, 1j * t,
+            E_min if energy_windows else None,
+            E_max if energy_windows else None,
+            e_ref=ref)
+        sel_r = jnp.reshape(sel, E.shape)
+        if sel_r.dtype == jnp.bool_:
+            return jnp.where(sel_r, phases, jnp.asarray(0.0 + 0.0j, dtype=jnp.complex128))
+        weight = sel_r.astype(jnp.result_type(phases, sel_r))
+        return jnp.where(weight != 0.0, phases * weight,
+                         jnp.asarray(0.0 + 0.0j, dtype=jnp.complex128))
+
+    def green(psi_p, g_right, E, sel, E_min, E_max, ref, t, gemm, bounds, phases=None):
         """The parent Green on the pass's rows: identity masks or signed weights, no clipping.
 
         An antiunitary row reads the conjugate-face partner, built by its own
@@ -290,8 +333,17 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
         every τ node, row pass and bracket reads the same preformed operand,
         and the partner is ``conj(A·diag(w*)·B)`` from the same two operands.
         """
+        if phases is not None:
+            rw = bool(static)
+            if sel.dtype != jnp.bool_ and jnp.issubdtype(sel.dtype, jnp.complexfloating):
+                rw = False
+            return build_G_parents(
+                psi_p, g_right if sum_layout == "face" else None,
+                phases=phases, layout=sum_layout, gemm=gemm,
+                k_unfold_plan=k_unfold_plan, real_weights=rw,
+                band_range=bounds, right=g_right if sum_layout == "axis" else None)
         options = dict(e_ref=ref, layout=sum_layout, gemm=gemm, k_unfold_plan=k_unfold_plan,
-                       band_range=band_range, trim_zero_bands=True, unfold=False,
+                       band_range=bounds, trim_zero_bands=False, unfold=False,
                        real_weights=bool(static), right=g_right if sum_layout == "axis" else None)
         options["mask" if sel.dtype == jnp.bool_ else "band_weight"] = sel
         if energy_windows:
@@ -312,6 +364,21 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
         g_right = jax.lax.with_sharding_constraint(psi_coh_yr, NamedSharding(mesh_xy, right_spec))
         left_all, right_all = projection_complete(psi_proj_xr, psi_proj_yn, mesh_xy)
         bracket_masks, bracket_ranges, live = bracket_selectors(mask_A, selectors)
+        # Compute tau-invariant active band intervals once before one_pass/scan_passes
+        # so XLA LICM hoists loop_reduce_fusion out of the tau loop and row passes.
+        bracket_bounds = tuple(
+            _support_band_interval(
+                E_A, sel, energy_windows=energy_windows,
+                E_min=E_min, E_max=E_max, band_range=br)
+            for sel, br in zip(bracket_masks, bracket_ranges))
+        if brackets is not None:
+            live = [jnp.any(hi > lo) for lo, hi in bracket_bounds]
+        # On multi-pass scans, build per-bracket tau phases once per tau node
+        # instead of repeating exp(-i*t*(E-E_ref)) on every row pass.
+        bracket_phases = (
+            (None,) * len(bracket_masks) if whole else
+            tuple(_bracket_phases(E_A, sel, E_min, E_max, E_ref_A, t_node)
+                  for sel in bracket_masks))
         zero = jax.lax.with_sharding_constraint(
             jnp.zeros((1, px * py * n_parent, nb_sig, nb_sig), jnp.complex128), partial_spec)
 
@@ -326,15 +393,17 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
             w_prep = kconv9(W, Wt, w_load, live=rows_live)
             faces = (left, faces_right)
             out = []
-            for b, (sel, band_range) in enumerate(zip(bracket_masks, bracket_ranges)):
+            for b, (sel, bounds_b, phases_b) in enumerate(
+                    zip(bracket_masks, bracket_bounds, bracket_phases)):
                 if b:
                     # One bracket's Green at a time.
                     prev, w_prep, rows = jax.lax.optimization_barrier((tuple(out), w_prep, rows))
                     out = list(prev)
 
-                def add(acc, sel=sel, band_range=band_range, w_prep=w_prep, rows=rows):
+                def add(acc, sel=sel, bounds_b=bounds_b, phases_b=phases_b,
+                        w_prep=w_prep, rows=rows):
                     G = green(rows, g_right, E_A, sel, E_min, E_max, E_ref_A, t_node, gemm,
-                              band_range)
+                              bounds_b, phases=phases_b)
                     if output_blocks == (None,):
                         sigma = conv(G.G, G.transpose, w_prep, conj_partner=G.conj_partner,
                                      load=g_pass, live=rows_live)

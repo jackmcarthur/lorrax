@@ -112,6 +112,8 @@ _CUDA_TARGET_SYMBOLS = {
     # compiled; DMMA f64 on compute capability >= 8.0): ACTIVE_LOCAL_ROUTE's "device" row.
     "lorrax_active_gemm_device": "ActiveGemmDeviceFfi",
     "lorrax_active_gemm_device_out": "ActiveGemmDeviceOutFfi",
+    # Fused shard-local little-group projector (cpp/lg_project/, leg-neutral RTC on CUDA & ROCM).
+    "lorrax_lg_project": "LgProjectFfi",
     # The NVIDIA k-convolution family on nvidia-mathdx (cpp/cufft/
     # kconv_mathdx_cuda_ffi.cc): cuFFTDx transforms, NVRTC-built per
     # (mode, grid, ns, context) and disk-cached.  CUDA-only; the ffi.fft router
@@ -191,6 +193,8 @@ _HOST_TARGET_SYMBOLS = {
     # CBLAS batched-GEMM handler (cpp/cblas) — the LORRAX_BANDS_GEMM_FFI
     # body of common.contract_bands (contract_bands_block_reshard).
     "lorrax_mklblas_gemm_batch":      "MklBlasGemmBatchHostFfi",
+    # Fused shard-local little-group projector (cpp/lg_project/, OpenMP CPU host leg).
+    "lorrax_lg_project":              "LgProjectHostFfi",
     "lorrax_phdf5_read":              "PhdfReadHostFfi",
     "lorrax_phdf5_read_kchunk":       "PhdfReadKchunkHostFfi",
     "lorrax_phdf5_read_kchunk_union": "PhdfReadKchunkUnionHostFfi",

@@ -492,6 +492,8 @@ if(LORRAX_CUFFT_ON)
         # The active-range GEMM with DEVICE-side bounds (active_gemm/: the ROCM leg's
         # leg-neutral source, NVRTC-built here; DMMA f64 on compute capability >= 8.0).
         active_gemm/active_gemm_device_ffi.cc
+        # Fused shard-local little-group projector (lg_project/: leg-neutral, NVRTC-built).
+        lg_project/lg_project_device_ffi.cc
         common/rtc_build.cc)
     set_target_properties(build_kconv_mathdx_cuda PROPERTIES
         POSITION_INDEPENDENT_CODE ON)
@@ -511,6 +513,12 @@ if(LORRAX_CUFFT_ON)
                    "${CMAKE_CURRENT_BINARY_DIR}/generated/active_gemm_src.h" @ONLY)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
                  "${CMAKE_CURRENT_SOURCE_DIR}/active_gemm/active_gemm_kernel.h")
+    # The fused little-group projector kernel as text for NVRTC (shared with ROCM leg).
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/lg_project/lg_project_kernel.h" LRX_LG_PROJECT_SRC)
+    configure_file("${CMAKE_CURRENT_SOURCE_DIR}/lg_project/lg_project_src.h.in"
+                   "${CMAKE_CURRENT_BINARY_DIR}/generated/lg_project_src.h" @ONLY)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+                 "${CMAKE_CURRENT_SOURCE_DIR}/lg_project/lg_project_kernel.h")
     # The k-box stage's text for NVRTC (cufft/kbox_stage_src.h.in): regenerated whenever
     # kbox_stage.cuh changes, so the embedded header and the host launch rule are one file.
     file(READ "${CMAKE_CURRENT_SOURCE_DIR}/cufft/kbox_stage.cuh" LRX_KBOX_SRC)
@@ -1199,6 +1207,15 @@ if(_mklblas_on)
 endif()
 list(APPEND _host_link_libs ${_host_math_link})
 
+# Fused shard-local little-group projector host handler (OpenMP CPU leg, CUDA-free).
+list(APPEND LORRAX_FFI_HOST_SOURCES lg_project/lg_project_host_ffi.cc)
+set_source_files_properties(
+    lg_project/lg_project_host_ffi.cc
+    PROPERTIES COMPILE_OPTIONS "-fopenmp")
+if(NOT _mklblas_on AND NOT _mklfft_on)
+    list(APPEND _host_link_libs "-lgomp")
+endif()
+
 list(APPEND LORRAX_FFI_HOST_SOURCES common/build_config.cc common/ctx_registry.cc)
 
 if(NOT LORRAX_FFI_HOST_SOURCES)
@@ -1421,6 +1438,8 @@ set(LORRAX_FFI_ROCM_SOURCES
     # no host read, no sync; ACTIVE_LOCAL_ROUTE's ROCM row).  Leg-neutral: the CUDA leg adopts
     # it by listing the same file and generated header.
     active_gemm/active_gemm_device_ffi.cc
+    # Fused shard-local little-group projector (lg_project/: leg-neutral, hipRTC-built).
+    lg_project/lg_project_device_ffi.cc
 )
 # The sync-free active-subspace kernels' text for hipRTC (active_subspace/active_dev_src.h.in).
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/active_subspace/active_dev_kernel.h" LRX_ACTIVE_DEV_SRC)
@@ -1466,6 +1485,12 @@ configure_file("${CMAKE_CURRENT_SOURCE_DIR}/active_gemm/active_gemm_src.h.in"
                "${CMAKE_CURRENT_BINARY_DIR}/generated/active_gemm_src.h" @ONLY)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
              "${CMAKE_CURRENT_SOURCE_DIR}/active_gemm/active_gemm_kernel.h")
+# The fused little-group projector kernel (lg_project/lg_project_src.h.in), embedded as text.
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/lg_project/lg_project_kernel.h" LRX_LG_PROJECT_SRC)
+configure_file("${CMAKE_CURRENT_SOURCE_DIR}/lg_project/lg_project_src.h.in"
+               "${CMAKE_CURRENT_BINARY_DIR}/generated/lg_project_src.h" @ONLY)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+             "${CMAKE_CURRENT_SOURCE_DIR}/lg_project/lg_project_kernel.h")
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/kdft/kbox_rspace_kernel.h" LRX_KBOX_RSPACE_SRC)
 configure_file("${CMAKE_CURRENT_SOURCE_DIR}/kdft/kbox_rspace_src.h.in"
                "${CMAKE_CURRENT_BINARY_DIR}/generated/kbox_rspace_src.h" @ONLY)

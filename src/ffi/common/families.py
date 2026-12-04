@@ -126,6 +126,15 @@ FAMILIES: Mapping[str, Family] = MappingProxyType({
              "on gfx90a / gfx94x, DMMA m8n8k4 f64 on CUDA compute capability >= 8.0; the FMA "
              "path elsewhere. "
              "ROCM's ACTIVE_LOCAL_ROUTE row."),
+    "lg_project": Family(
+        ("lorrax_lg_project",), "lg_project",
+        _legs(("built", ""), ("built", ""), ("built", "")),
+        gate="tests/test_w6_lg_project_and_sigma.py (ffi.lg_project.xla_reference on the same "
+             "device, CUDA and cpu, general/TRIM/antiunitary/fixed_q_trs/non-square/partner_transposed)",
+        tol=1e-13,
+        note="Fused shard-local little-group Reynolds projector + fixed-q TRS average + optional "
+             "raw-partner transpose fusion (1 kernel launch per tau node): one leg-neutral RTC "
+             "kernel (NVRTC on CUDA, hipRTC on ROCM) and an OpenMP CPU host handler."),
     "active_subspace": Family(
         ("lorrax_active_subspace_",), "active_subspace",
         _legs(("built", ""), ("built", ""),

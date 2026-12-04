@@ -642,6 +642,110 @@ def little_group_projection_is_identity(q_full_idx, *, kgrid, sym_mats_k, sym_pe
     return all(rows.size == 1 and int(rows[0]) in identity for rows in stabilizers)
 
 
+def _lg_project_ffi_mod():
+    """Lazily load ``ffi.lg_project`` without breaking standalone service isolation."""
+    try:
+        from ffi import lg_project
+    except ImportError:
+        return None
+    return lg_project
+
+
+def _plan_lg_project_csr(stabilizers, qfrac, *, nsp, identity_set,
+                         local_x, local_y, wraps, fixed_mask=None):
+    """Pack per-parent little-group stabilizers into CSR tables for ``lorrax_lg_project``.
+
+    Per-parent mode codes match ``src/ffi/cpp/lg_project/lg_project_kernel.h``:
+      0: general (unitary + antiunitary, Bloch phase exp(2*pi*i*q.(Lx - Ly)))
+      1: paired-TRIM signed +/-1 (CSR lists unitary ops only; W_out == Wt_out)
+      2: paired-TRIM trivial +1 (Gamma / even 2*q; CSR lists unitary ops only)
+      3: identity copy (single identity op, no fixed_q_trs)
+      4: general + fixed_q_trs (0.5 * (W + Wt) fused into both outputs)
+      5: identity + fixed_q_trs (0.5 * (plus + partner) fused into both outputs)
+    """
+    b = len(stabilizers)
+    wraps_i64 = np.asarray(wraps, dtype=np.int64)
+    qfrac_f64 = np.ascontiguousarray(qfrac, dtype=np.float64)
+    op_offsets = np.zeros(b + 1, dtype=np.int32)
+    op_ids_list = []
+    op_anti_list = []
+    parent_mode = np.zeros(b, dtype=np.int32)
+    parent_scale = np.ones(b, dtype=np.float64)
+    q2_int = np.zeros((b, 3), dtype=np.int32)
+
+    for p, rows in enumerate(stabilizers):
+        is_fixed = bool(fixed_mask is not None and fixed_mask[p])
+        if rows.size == 1 and int(rows[0]) in identity_set:
+            parent_mode[p] = 5 if is_fixed else 3
+            parent_scale[p] = 1.0
+            op_offsets[p + 1] = len(op_ids_list)
+            continue
+
+        u_rows = rows[rows < nsp].astype(np.int32)
+        a_rows = rows[rows >= nsp].astype(np.int32)
+        scale = 1.0 / float(rows.size)
+        parent_scale[p] = scale
+        q2_f = 2.0 * qfrac_f64[p]
+        is_trim = bool(np.allclose(q2_f, np.rint(q2_f), rtol=0.0, atol=1e-12))
+        paired = False
+        if is_trim and u_rows.size > 0 and u_rows.size == a_rows.size:
+            q2 = np.rint(q2_f).astype(np.int64)
+
+            def _sig(s):
+                par = ((wraps_i64[s] @ q2) & 1).astype(np.uint8)
+                return (local_x[s].tobytes(), local_y[s].tobytes(), par.tobytes())
+
+            a_bag = {}
+            for s in a_rows:
+                k = _sig(int(s))
+                a_bag[k] = a_bag.get(k, 0) + 1
+            paired = True
+            for s in u_rows:
+                k = _sig(int(s))
+                c = a_bag.get(k, 0)
+                if c == 0:
+                    paired = False
+                    break
+                a_bag[k] = c - 1
+
+        if paired:
+            q2_i = np.rint(q2_f).astype(np.int32)
+            triv = bool(np.all((q2_i & 1) == 0))
+            parent_mode[p] = 2 if triv else 1
+            q2_int[p] = q2_i
+            for s in u_rows:
+                op_ids_list.append(int(s))
+                op_anti_list.append(0)
+        else:
+            parent_mode[p] = 4 if is_fixed else 0
+            for s in u_rows:
+                op_ids_list.append(int(s))
+                op_anti_list.append(0)
+            for s in a_rows:
+                op_ids_list.append(int(s))
+                op_anti_list.append(1)
+        op_offsets[p + 1] = len(op_ids_list)
+
+    if op_ids_list:
+        used_rows = sorted(set(op_ids_list))
+        remap = {orig: idx for idx, orig in enumerate(used_rows)}
+        op_ids = np.asarray([remap[s] for s in op_ids_list], dtype=np.int32)
+        op_anti = np.asarray(op_anti_list, dtype=np.int32)
+        used_idx = np.asarray(used_rows, dtype=np.intp)
+        local_x_c = np.ascontiguousarray(local_x[used_idx], dtype=np.int32)
+        local_y_c = np.ascontiguousarray(local_y[used_idx], dtype=np.int32)
+        wraps_c = np.ascontiguousarray(wraps[used_idx], dtype=np.int32)
+    else:
+        op_ids = np.zeros((1,), dtype=np.int32)
+        op_anti = np.zeros((1,), dtype=np.int32)
+        local_x_c = np.ascontiguousarray(local_x[:1], dtype=np.int32)
+        local_y_c = np.ascontiguousarray(local_y[:1], dtype=np.int32)
+        wraps_c = np.ascontiguousarray(wraps[:1], dtype=np.int32)
+
+    return (local_x_c, local_y_c, wraps_c, op_offsets, op_ids, op_anti,
+            parent_mode, parent_scale, qfrac_f64, q2_int)
+
+
 def _frozen_ndarray(x):
     return isinstance(x, np.ndarray) and x.flags.owndata and not x.flags.writeable
 
@@ -649,7 +753,7 @@ def _frozen_ndarray(x):
 def project_little_group_operator(
     operator, *, transposed_partner, q_full_idx, q_irr_frac, sym_mats_k,
     sym_perm, L_table, active_symmetry_rows, kgrid, n_sym_spatial, mesh,
-    active_mask=None, fixed_q_trs=False,
+    active_mask=None, fixed_q_trs=False, partner_is_untransposed=False,
 ):
     r"""Reynolds projection of scalar parent operators at one complex time.
 
@@ -689,6 +793,9 @@ def project_little_group_operator(
         raise ValueError("little-group projection requires matching complex square parent tiles")
 
     fixed_q_trs = bool(fixed_q_trs)
+    partner_is_untransposed = bool(partner_is_untransposed)
+    lg_mod = _lg_project_ffi_mod()
+    use_ffi = bool(lg_mod is not None and lg_mod.is_lg_project_available(mesh))
     # Fast O(1) lookup when the caller supplies immutable owned host tables
     # (e.g. gw.qgrid_symmetry.tangential_operator_realizer), avoiding per-call
     # .tobytes() hashing and stabilizer re-derivation on hot tau loops.
@@ -700,6 +807,7 @@ def project_little_group_operator(
     if can_fast:
         fast_key = (shape, np.dtype(operator.dtype).str, mesh, int(n_sym_spatial),
                     tuple(int(v) for v in kgrid), fixed_q_trs,
+                    partner_is_untransposed, use_ffi,
                     tuple(id(a) for a in meta_args))
         hit = _LITTLE_GROUP_FAST_CACHE.get(fast_key)
         if hit is not None and all(a is b for a, b in zip(meta_args, hit[0])):
@@ -743,6 +851,7 @@ def project_little_group_operator(
         raise ValueError("little-group active_mask must address the centroid carrier")
     # Content and placement key. No JAX value enters a process-global cache.
     key = (shape, np.dtype(operator.dtype).str, mesh, nsp, tuple(kgrid), fixed_q_trs,
+           partner_is_untransposed, use_ffi,
            tuple((x.shape, x.dtype.str, x.tobytes()) for x in
                  (qids, qfrac, rotations, perm, wraps, active, mask)))
     compiled = _LITTLE_GROUP_PROJECTORS.get(key)
@@ -751,6 +860,8 @@ def project_little_group_operator(
             perm, mesh=mesh, mesh_axis=axis, active_mask=mask)
             for axis in ("x", "y")}
         px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+        if partner_is_untransposed and px != py:
+            raise ValueError("partner_is_untransposed requires a square mesh (Px == Py)")
         is_local = all(c["is_local"] for c in certificates.values())
         if not is_local and m % (px*py):
             raise ValueError("little-group nonlocal operator carrier must already divide Px*Py")
@@ -759,15 +870,45 @@ def project_little_group_operator(
         fixed_mask = (np.asarray(self_negative_q_mask(qids, kgrid=tuple(kgrid)), dtype=bool)
                       if fixed_q_trs else np.zeros(b, dtype=bool))
         has_fixed = bool(np.any(fixed_mask))
-        if steps == 1 and all(int(rows[0]) in identity for rows in stabilizers):
-            if not has_fixed:
+        identity_set = set(identity)
+        wraps_fit_i32 = (wraps.size == 0 or int(np.max(np.abs(wraps))) < (1 << 30))
+        can_ffi = (
+            use_ffi and is_local and wraps_fit_i32
+            and m % px == 0 and m % py == 0
+            and b <= 65535 and ((m // px) + 31) // 32 <= 65535
+            and (not partner_is_untransposed or px == py)
+        )
+        if steps == 1 and all(int(rows[0]) in identity_set for rows in stabilizers):
+            if not has_fixed and not partner_is_untransposed:
                 def identity_pair(plus, partner):
                     return plus, partner
                 compiled = _LITTLE_GROUP_PROJECTORS[key] = identity_pair
+            elif can_ffi and partner_is_untransposed:
+                local_x = np.asarray(certificates["x"]["local_perm"], dtype=np.int32)
+                local_y = np.asarray(certificates["y"]["local_perm"], dtype=np.int32)
+                csr = _plan_lg_project_csr(
+                    stabilizers, qfrac, nsp=nsp, identity_set=identity_set,
+                    local_x=local_x, local_y=local_y, wraps=wraps,
+                    fixed_mask=fixed_mask if has_fixed else None)
+
+                def _identity_ffi(plus, partner):
+                    return lg_mod.lg_project_local(
+                        plus, partner,
+                        jax.lax.axis_index("x"), jax.lax.axis_index("y"),
+                        *csr, partner_transposed=True)
+
+                compiled = _LITTLE_GROUP_PROJECTORS[key] = jax.jit(shard_map(
+                    _identity_ffi, mesh=mesh, in_specs=(P(None, "x", "y"),)*2,
+                    out_specs=(P(None, "x", "y"),)*2, check_vma=False))
             else:
-                mask_arr = fixed_mask.reshape((-1, 1, 1))
+                mask_arr = fixed_mask.reshape((-1, 1, 1)) if has_fixed else None
 
                 def _fixed_only(plus, partner):
+                    if partner_is_untransposed:
+                        on_diag = jax.lax.axis_index("x") == jax.lax.axis_index("y")
+                        partner = jnp.where(on_diag, plus, partner).swapaxes(-1, -2)
+                    if mask_arr is None:
+                        return plus, partner
                     rdtype = jnp.finfo(plus.dtype).dtype
                     m_a = jnp.asarray(mask_arr)
                     avg = jnp.asarray(0.5, rdtype) * (plus + partner)
@@ -777,11 +918,24 @@ def project_little_group_operator(
                     _fixed_only, mesh=mesh, in_specs=(P(None, "x", "y"),)*2,
                     out_specs=(P(None, "x", "y"),)*2, check_vma=False))
         else:
-            if is_local:
+            if is_local and can_ffi:
+                local_x = np.asarray(certificates["x"]["local_perm"], dtype=np.int32)
+                local_y = np.asarray(certificates["y"]["local_perm"], dtype=np.int32)
+                csr = _plan_lg_project_csr(
+                    stabilizers, qfrac, nsp=nsp, identity_set=identity_set,
+                    local_x=local_x, local_y=local_y, wraps=wraps,
+                    fixed_mask=fixed_mask if has_fixed else None)
+
+                def local(plus, partner):
+                    return lg_mod.lg_project_local(
+                        plus, partner,
+                        jax.lax.axis_index("x"), jax.lax.axis_index("y"),
+                        *csr, partner_transposed=partner_is_untransposed)
+            elif is_local:
                 local_x = np.asarray(certificates["x"]["local_perm"], dtype=np.int32)
                 local_y = np.asarray(certificates["y"]["local_perm"], dtype=np.int32)
                 wraps_dev = (wraps.astype(np.int32)
-                             if (wraps.size == 0 or int(np.max(np.abs(wraps))) < (1 << 30))
+                             if wraps_fit_i32
                              else wraps.astype(np.int64))
                 pair_bkts, gen_bkts, inv_order, gen_fixed = _plan_local_little_group(
                     stabilizers, qfrac.astype(np.float64), nsp=nsp,
@@ -792,6 +946,8 @@ def project_little_group_operator(
 
                 def local(plus, partner):
                     x, y = jax.lax.axis_index("x"), jax.lax.axis_index("y")
+                    if partner_is_untransposed:
+                        partner = jnp.where(x == y, plus, partner).swapaxes(-1, -2)
                     ml, nl = int(plus.shape[1]), int(plus.shape[2])
                     cdtype, rdtype = plus.dtype, jnp.finfo(plus.dtype).dtype
                     idx_dtype = jnp.int32 if (b * ml * nl < (1 << 31)) else jnp.int64
@@ -950,6 +1106,8 @@ def project_little_group_operator(
 
                 def local(plus, partner):
                     x, y = jax.lax.axis_index("x"), jax.lax.axis_index("y")
+                    if partner_is_untransposed:
+                        partner = jnp.where(x == y, plus, partner).swapaxes(-1, -2)
                     ml, nl = int(plus.shape[1]), int(plus.shape[2])
                     cdtype, rdtype = plus.dtype, jnp.finfo(plus.dtype).dtype
                     wx_all = jax.lax.dynamic_slice_in_dim(jnp.asarray(wraps_f64), x*ml, ml, axis=1)

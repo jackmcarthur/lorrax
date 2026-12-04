@@ -122,7 +122,7 @@ def _tangential_omega0_weights(poles2, intervals, E_ref_B, t_node):
 def synthesize_tangential_parents(
     b_X, b_Y, poles2, intervals, E_ref_B, t_node, *, mesh_xy, gemm, layout="face",
     weights_fn=_tangential_weights, active_range=False, same_factor=True,
-    orientation="pair",
+    orientation="pair", raw_partner=False,
 ):
     """Synthesize both raw-parent orientations through the configured G service.
 
@@ -178,6 +178,8 @@ def synthesize_tangential_parents(
         raise ValueError(f"tangential synthesis orientation {orientation!r}")
     if orientation != "pair" and not same_factor:
         raise ValueError("a single tangential orientation needs the same factor on both faces")
+    if raw_partner and layout == "face" and int(mesh_xy.size) > 1:
+        raise ValueError("raw_partner requires axis/local layout (face layout forms the transposed pair directly)")
     one = (lambda w: jnp.conj(w)) if orientation == "transpose" else (lambda w: w)
     if layout == "local":
         # The replicated intervals take the factor's padded batch rows (an
@@ -216,6 +218,26 @@ def synthesize_tangential_parents(
     # Both faces store the same physical b. Thus (b d b†)^T = b* d b^T
     # even for complex d: transpose the all-mesh operator, never conjugate
     # its causal phase or contract the same pole columns a second time.
+    # When the downstream consumer is the fused lorrax_lg_project kernel
+    # (raw_partner=True, square mesh), skip swapaxes and the diagonal select
+    # so ppermute launches immediately after active_gemm with zero extra copies.
+    if raw_partner:
+        from jax import shard_map
+        p = int(mesh_xy.shape["x"])
+        if int(mesh_xy.shape["y"]) != p:
+            raise ValueError(f"raw_partner requires a square mesh, got {dict(mesh_xy.shape)}")
+        if p == 1:
+            return plus, plus
+        perm = [(i * p + j, j * p + i) for i in range(p) for j in range(p) if i != j]
+        spec = P(None, "x", "y")
+
+        def _move_raw_partner(t):
+            return jax.lax.ppermute(t, ("x", "y"), perm)
+
+        moved = shard_map(_move_raw_partner, mesh=mesh_xy, in_specs=spec, out_specs=spec,
+                          check_vma=False)(plus)
+        return plus, jax.lax.with_sharding_constraint(moved, NamedSharding(mesh_xy, spec))
+
     from common.collectives import transpose_xy
     transposed = jax.lax.with_sharding_constraint(
         transpose_xy(plus, mesh_xy), NamedSharding(mesh_xy, P(None, "x", "y")))
@@ -349,7 +371,8 @@ def _tangential_panel_tables(meta, header, q_span, *, mesh_xy):
                 n_sym_spatial=int(qt["n_sym_spatial"]))
 
 
-def _tangential_panel_realizer(meta, header, q_span, *, mesh_xy, tables=None):
+def _tangential_panel_realizer(meta, header, q_span, *, mesh_xy, tables=None,
+                               partner_is_untransposed=False):
     """The physical parent pair of one panel: ``(plus, transposed) -> (W, Wt)`` on its parent rows.
 
     Authenticates the store recipe and endpoint locality, then delegates the
@@ -379,8 +402,10 @@ def _tangential_panel_realizer(meta, header, q_span, *, mesh_xy, tables=None):
         def realize_pair(plus, transposed):
             return plus, transposed
         realize_pair.is_identity = True
+        realize_pair.accepts_raw_partner = False
         return realize_pair
 
+    partner_is_untransposed = bool(partner_is_untransposed)
     grid = tuple(int(v) for v in header["grid"])
     qt, operations = header["qirr"], header["operations"]
     nsp = int(qt["n_sym_spatial"])
@@ -402,10 +427,12 @@ def _tangential_panel_realizer(meta, header, q_span, *, mesh_xy, tables=None):
     def _realize(plus, transposed):
         return project_little_group_operator(
             plus, transposed_partner=transposed, kgrid=grid,
-            n_sym_spatial=nsp, mesh=mesh_xy, fixed_q_trs=trs_measured, **meta_kw)
+            n_sym_spatial=nsp, mesh=mesh_xy, fixed_q_trs=trs_measured,
+            partner_is_untransposed=partner_is_untransposed, **meta_kw)
 
     realize_pair = jax.jit(_realize)
     realize_pair.is_identity = False
+    realize_pair.accepts_raw_partner = partner_is_untransposed
     return realize_pair
 
 
@@ -625,6 +652,12 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
         # every distributed GEMM), asked of the GEMM service directly: no eigh
         # is planned here, so no eigh backend is requested.
         from distrib_la import matmul_workspace_bytes_per_rank
+        from ffi import lg_project as _lg_ffi
+        px_m, py_m = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+        can_fuse_raw_partner = (
+            layout != "face" and px_m == py_m
+            and _lg_ffi.is_lg_project_available(mesh_xy)
+        )
         native_workspace = 0
         panels = []
         for lo in range(0, nq, bcap):
@@ -638,10 +671,13 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
                     backend="distributed", batched_route="auto"))
 
             realize_pair = _tangential_panel_realizer(
-                meta, header, (lo, hi), mesh_xy=mesh_xy, tables=tables)
+                meta, header, (lo, hi), mesh_xy=mesh_xy, tables=tables,
+                partner_is_untransposed=can_fuse_raw_partner)
             identity = bool(realize_pair.is_identity)
+            raw_p = bool(getattr(realize_pair, "accepts_raw_partner", False))
 
-            def program(span=(lo, hi), count=count, realize_pair=realize_pair, orientation="pair"):
+            def program(span=(lo, hi), count=count, realize_pair=realize_pair,
+                        raw_p=raw_p, orientation="pair"):
                 from distrib_la import gemm_plan
                 # As G's plan: pole columns outside a window's interval are
                 # never contracted, and no warm-up (the plan runs inside the
@@ -661,18 +697,19 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
                         return tile, tile
                     plus, transposed = synthesize_tangential_parents(
                         *factors, poles2, ranges, e, t, mesh_xy=mesh_xy, gemm=gemm,
-                        layout=layout, weights_fn=weights_fn, active_range=True)
+                        layout=layout, weights_fn=weights_fn, active_range=True,
+                        raw_partner=raw_p)
                     return realize_pair(plus, transposed)
                 return jax.jit(body)
             kind = ("synthesis" if weights_fn is _tangential_weights
                     else "synthesis." + weights_fn.__name__)
             panel_cache = {}
 
-            def get_kernel(o, static=static, kind=kind, count=count, program=program,
-                           panel_cache=panel_cache):
+            def get_kernel(o, static=static, kind=kind, count=count, raw_p=raw_p,
+                           program=program, panel_cache=panel_cache):
                 if o not in panel_cache:
                     panel_cache[o] = _synthesis_program(
-                        (static, kind, count, m, width) + (() if o == "pair" else (o,)),
+                        (static, kind, count, m, width, raw_p) + (() if o == "pair" else (o,)),
                         partial(program, orientation=o))
                 return panel_cache[o]
 

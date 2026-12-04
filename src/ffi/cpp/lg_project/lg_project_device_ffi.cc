@@ -1,0 +1,226 @@
+// lg_project_device_ffi.cc -- fused shard-local little-group projector + fixed-q TRS average.
+//
+//   lorrax_lg_project  (plus, partner, x_idx, y_idx, tables...) -> (w_out, wt_out)
+//
+// Leg-neutral: written against lrx::gpu (gpu_runtime.h) and rtc (rtc_build.h) only, built into
+// both CUDA (NVRTC) and ROCM (hipRTC) legs.  All rank indices (x_idx, y_idx) and parent tables
+// stay on the device: zero D2H copy, zero stream sync, zero intermediate tiles, one kernel launch
+// per tau node.
+#include <cstdint>
+#include <cstdio>
+#include <map>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <string_view>
+
+#include "../common/ffi_helpers.h"
+#include "../common/gpu_runtime.h"
+#include "../common/rtc_build.h"
+#include "generated/lg_project_src.h"
+
+namespace lorrax_ffi::lg_project {
+
+constexpr int kBm = 32;
+constexpr int kBn = 32;
+constexpr int kThreads = 256;
+
+static ffi::Error fail(const char* gate, const std::string& why,
+                       ffi::ErrorCode code = ffi::ErrorCode::kInvalidArgument) {
+    return ffi::Error(code, std::string("GATE ") + gate + ": " + why);
+}
+
+struct Kernels {
+    rtc::Function z = nullptr;
+    rtc::Function c = nullptr;
+};
+
+static std::mutex g_mu;
+static std::map<int, Kernels> g_cache;
+static std::map<int, std::string> g_fail;
+
+static ffi::Error kernels(std::string_view cache_dir, Kernels* out) {
+    int dev = 0;
+    LORRAX_GPU_CHECK(lrx::gpu::get_device(&dev));
+    std::lock_guard<std::mutex> lock(g_mu);
+    if (auto it = g_cache.find(dev); it != g_cache.end()) {
+        *out = it->second;
+        return ffi::Error::Success();
+    }
+    if (auto it = g_fail.find(dev); it != g_fail.end()) {
+        return fail("lg-project-build", "(cached failure) " + it->second, ffi::ErrorCode::kInternal);
+    }
+    std::string arch;
+    LORRAX_GPU_CHECK(lrx::gpu::device_arch(dev, &arch));
+
+    rtc::Program prog;
+    prog.src = kKernelSrc;
+    prog.name = "lrx_lg_project";
+    prog.kernel = "lrx_lg_project_z";
+    prog.entries = {"lrx_lg_project_c"};
+    prog.defs = {rtc::kOptOption, "-std=c++17", rtc::arch_option(arch)};
+
+    const std::string key_hex = rtc::hex16(rtc::key(prog, nullptr));
+    const std::string dir(cache_dir);
+    std::string path;
+    if (!dir.empty()) {
+        std::ostringstream name;
+        name << dir << "/lg_project_" << rtc::arch_tag(arch) << "_" << key_hex << rtc::kImageExt;
+        path = name.str();
+    }
+    rtc::Image img;
+    std::string where, err;
+    if (!rtc::build(prog, dir, path, key_hex, &img, &where, &err)) {
+        g_fail.emplace(dev, where + " -- " + err);
+        return fail("lg-project-build", where + " -- " + err, ffi::ErrorCode::kInternal);
+    }
+    if (!img.from_disk) {
+        std::fprintf(stderr, "[lg_project] " LRX_RTC_API " %s %s in %.1f ms%s\n",
+                     img.rebuilt_bad ? "rebuilt (cached image refused)" : "built",
+                     arch.c_str(), img.ms, img.stored ? " (stored)" : "");
+    }
+    Kernels ks;
+    ks.z = img.fn;
+    ks.c = img.fns.empty() ? nullptr : img.fns[0];
+    if (ks.z == nullptr || ks.c == nullptr) {
+        return fail("lg-project-build", "missing entry lrx_lg_project_{z,c}", ffi::ErrorCode::kInternal);
+    }
+    g_cache.emplace(dev, ks);
+    *out = ks;
+    return ffi::Error::Success();
+}
+
+static ffi::Error Dispatch(
+    lrx::gpu::Stream stream,
+    ffi::AnyBuffer plus,
+    ffi::AnyBuffer partner,
+    ffi::BufferR0<ffi::S32> x_idx,
+    ffi::BufferR0<ffi::S32> y_idx,
+    ffi::BufferR2<ffi::S32> local_x,
+    ffi::BufferR2<ffi::S32> local_y,
+    ffi::BufferR3<ffi::S32> wraps,
+    ffi::BufferR1<ffi::S32> op_offsets,
+    ffi::BufferR1<ffi::S32> op_ids,
+    ffi::BufferR1<ffi::S32> op_anti,
+    ffi::BufferR1<ffi::S32> parent_mode,
+    ffi::BufferR1<ffi::F64> parent_scale,
+    ffi::BufferR2<ffi::F64> q_frac,
+    ffi::BufferR2<ffi::S32> q2_int,
+    ffi::Result<ffi::AnyBuffer> w_out,
+    ffi::Result<ffi::AnyBuffer> wt_out,
+    int64_t partner_transposed,
+    std::string_view cubin_dir) {
+
+    const auto bad = [](const std::string& why) { return fail("lg-project-operands", why); };
+    const ffi::DataType dt = plus.element_type();
+    if (dt != ffi::DataType::C128 && dt != ffi::DataType::C64) {
+        return bad("want complex128 or complex64 operands");
+    }
+    if (partner.element_type() != dt || w_out->element_type() != dt || wt_out->element_type() != dt) {
+        return bad("want matching complex dtype on plus, partner, w_out, wt_out");
+    }
+    const auto pd = plus.dimensions();
+    const auto td = partner.dimensions();
+    const auto od = w_out->dimensions();
+    const auto otd = wt_out->dimensions();
+    if (pd.size() != 3 || td.size() != 3 || od.size() != 3 || otd.size() != 3 ||
+        pd[0] != td[0] || pd[1] != td[1] || pd[2] != td[2] ||
+        pd[0] != od[0] || pd[1] != od[1] || pd[2] != od[2] ||
+        pd[0] != otd[0] || pd[1] != otd[1] || pd[2] != otd[2]) {
+        return bad("want matching 3D shapes (B, ml, nl) on plus, partner, w_out, wt_out");
+    }
+    const int64_t b = pd[0], ml = pd[1], nl = pd[2];
+    if (b < 1 || ml < 1 || nl < 1) {
+        return bad("want positive (B, ml, nl)");
+    }
+    if (partner_transposed && ml != nl) {
+        return bad("partner_transposed=1 requires square local shards (ml == nl)");
+    }
+    const auto lxd = local_x.dimensions(), lyd = local_y.dimensions(), wd = wraps.dimensions();
+    const int64_t n_used = lxd[0], m_global = lxd[1];
+    if (n_used < 1 || m_global < ml || m_global < nl ||
+        lyd[0] != n_used || lyd[1] != m_global ||
+        wd[0] != n_used || wd[1] != m_global || wd[2] != 3) {
+        return bad("want local_x/local_y (n_used, M) and wraps (n_used, M, 3) with M >= max(ml, nl)");
+    }
+    if (op_offsets.dimensions()[0] != b + 1 ||
+        op_ids.dimensions()[0] < 1 || op_anti.dimensions()[0] != op_ids.dimensions()[0] ||
+        parent_mode.dimensions()[0] != b || parent_scale.dimensions()[0] != b ||
+        q_frac.dimensions()[0] != b || q_frac.dimensions()[1] != 3 ||
+        q2_int.dimensions()[0] != b || q2_int.dimensions()[1] != 3) {
+        return bad("CSR / per-parent table shape mismatch");
+    }
+    if (b > 65535 || (ml + kBm - 1) / kBm > 65535 || nl > 2147483647LL || m_global > 2147483647LL) {
+        return fail("lg-project-grid",
+                    "got B=" + std::to_string(b) + ", ml=" + std::to_string(ml) +
+                    ", nl=" + std::to_string(nl) + "; exceeds 3D grid launch bounds");
+    }
+
+    Kernels ks;
+    FFI_RETURN_IF_ERROR(kernels(cubin_dir, &ks));
+    rtc::Function fn = (dt == ffi::DataType::C128) ? ks.z : ks.c;
+
+    const void* p_plus = plus.untyped_data();
+    const void* p_partner = partner.untyped_data();
+    const int* p_x = x_idx.typed_data();
+    const int* p_y = y_idx.typed_data();
+    const int* p_lx = local_x.typed_data();
+    const int* p_ly = local_y.typed_data();
+    const int* p_w = wraps.typed_data();
+    const int* p_off = op_offsets.typed_data();
+    const int* p_ids = op_ids.typed_data();
+    const int* p_anti = op_anti.typed_data();
+    const int* p_mode = parent_mode.typed_data();
+    const double* p_scale = parent_scale.typed_data();
+    const double* p_qf = q_frac.typed_data();
+    const int* p_q2 = q2_int.typed_data();
+    void* p_out_w = w_out->untyped_data();
+    void* p_out_wt = wt_out->untyped_data();
+    int ml_i = static_cast<int>(ml);
+    int nl_i = static_cast<int>(nl);
+    int mg_i = static_cast<int>(m_global);
+    int pt_i = partner_transposed ? 1 : 0;
+
+    void* args[] = {
+        &p_plus, &p_partner, &p_x, &p_y, &p_lx, &p_ly, &p_w,
+        &p_off, &p_ids, &p_anti, &p_mode, &p_scale, &p_qf, &p_q2,
+        &p_out_w, &p_out_wt, &ml_i, &nl_i, &mg_i, &pt_i
+    };
+    const unsigned gx = static_cast<unsigned>((nl + kBn - 1) / kBn);
+    const unsigned gy = static_cast<unsigned>((ml + kBm - 1) / kBm);
+    const unsigned gz = static_cast<unsigned>(b);
+    const rtc::Result r = rtc::driver_api().LaunchKernel(
+        fn, gx, gy, gz, kThreads, 1, 1, 0,
+        reinterpret_cast<rtc::Stream>(stream), args, nullptr);
+    if (r != rtc::kOk) {
+        return fail("lg-project-launch",
+                    LRX_MODULE_API "ModuleLaunchKernel: " + rtc::err_string(r),
+                    ffi::ErrorCode::kInternal);
+    }
+    return ffi::Error::Success();
+}
+
+}  // namespace lorrax_ffi::lg_project
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    LgProjectFfi, lorrax_ffi::lg_project::Dispatch,
+    xla::ffi::Ffi::Bind()
+        .Ctx<xla::ffi::PlatformStream<lrx::gpu::Stream>>()
+        .Arg<xla::ffi::AnyBuffer>()                  // plus (B, ml, nl)
+        .Arg<xla::ffi::AnyBuffer>()                  // partner (B, ml, nl)
+        .Arg<xla::ffi::BufferR0<xla::ffi::S32>>()    // x_idx
+        .Arg<xla::ffi::BufferR0<xla::ffi::S32>>()    // y_idx
+        .Arg<xla::ffi::BufferR2<xla::ffi::S32>>()    // local_x (n_used, M)
+        .Arg<xla::ffi::BufferR2<xla::ffi::S32>>()    // local_y (n_used, M)
+        .Arg<xla::ffi::BufferR3<xla::ffi::S32>>()    // wraps (n_used, M, 3)
+        .Arg<xla::ffi::BufferR1<xla::ffi::S32>>()    // op_offsets (B + 1)
+        .Arg<xla::ffi::BufferR1<xla::ffi::S32>>()    // op_ids (S_tot)
+        .Arg<xla::ffi::BufferR1<xla::ffi::S32>>()    // op_anti (S_tot)
+        .Arg<xla::ffi::BufferR1<xla::ffi::S32>>()    // parent_mode (B)
+        .Arg<xla::ffi::BufferR1<xla::ffi::F64>>()    // parent_scale (B)
+        .Arg<xla::ffi::BufferR2<xla::ffi::F64>>()    // q_frac (B, 3)
+        .Arg<xla::ffi::BufferR2<xla::ffi::S32>>()    // q2_int (B, 3)
+        .Ret<xla::ffi::AnyBuffer>()                  // w_out (B, ml, nl)
+        .Ret<xla::ffi::AnyBuffer>()                  // wt_out (B, ml, nl)
+        .Attr<int64_t>("partner_transposed")
+        .Attr<std::string_view>("cubin_dir"));
