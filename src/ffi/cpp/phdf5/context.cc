@@ -15,6 +15,7 @@
 //                                       see stripe_policy_count/_unit below
 //   LORRAX_DEBUG_PRINT            (0)   print native diagnostic detail
 
+#include <algorithm>
 #include <cctype>
 #include <cerrno>
 #include <sys/stat.h>
@@ -220,6 +221,10 @@ static bool ensure_staging(void** slot, std::atomic<size_t>* capacity,
     return true;
 }
 
+// Writer-thread staging above this is freed when the worker finishes a large
+// transient transfer (settle_pinned_buf) or shrunk on a much smaller request.
+static constexpr size_t kMaxRetainedPinnedStaging = size_t{64} << 20;
+
 // WRITER-THREAD staging (ctx.h OWNERSHIP).
 bool ensure_pinned(PhdfCtx* ctx, size_t need_bytes) {
 #if !LRX_LEG_DEVICE
@@ -247,8 +252,26 @@ bool ensure_pinned(PhdfCtx* ctx, size_t need_bytes) {
         return false;
     }
 #endif
+    const size_t cap = ctx->pinned_capacity.load(std::memory_order_acquire);
+    const size_t floor_bytes = std::max(need_bytes, kMaxRetainedPinnedStaging);
+    if (cap > (size_t{256} << 20) && cap >= 4 * floor_bytes) {
+        staging_free(ctx->pinned_buf);
+        ctx->pinned_buf = nullptr;
+        ctx->pinned_capacity.store(0, std::memory_order_release);
+    }
     return ensure_staging(&ctx->pinned_buf, &ctx->pinned_capacity,
                           need_bytes, "ensure_pinned");
+}
+
+// Release oversize writer-thread pinned staging once no DMA/I/O is in flight
+// on ctx->pinned_buf (e.g. after read_kchunk_union finishes its H2D sync).
+void settle_pinned_buf(PhdfCtx* ctx) {
+    if (!ctx || !ctx->pinned_buf) return;
+    const size_t cap = ctx->pinned_capacity.load(std::memory_order_acquire);
+    if (cap <= kMaxRetainedPinnedStaging) return;
+    staging_free(ctx->pinned_buf);
+    ctx->pinned_buf = nullptr;
+    ctx->pinned_capacity.store(0, std::memory_order_release);
 }
 
 // Synchronous-read staging above this is retained only under the process
@@ -506,10 +529,11 @@ static PhdfCtx* open_ctx_impl(const std::string& path, int p, int q,
     // Transfer modes (ctx.h): reads collective, writes COLLECTIVE
     // (measured on the production tile geometry: strided 2-D tiles of a
     // contiguous dataset are ~3 orders faster under two-phase collective
-    // aggregation — scorecard AI), metadata non-collective.
+    // aggregation — scorecard AI), metadata collective (avoids Lustre MDS
+    // storms at P=64–256; all metadata ops and H5Dclose order are collective).
     ctx->use_collective_read  = true;
     ctx->use_collective_write = true;
-    ctx->coll_metadata        = false;
+    ctx->coll_metadata        = true;
     // Alignment is deliberately NOT tied to the striping_unit default.
     // It used to be justified as "matches the striping unit so H5 objects
     // start on stripe boundaries", but it is measured non-load-bearing on
@@ -713,8 +737,10 @@ static PhdfCtx* open_ctx_impl(const std::string& path, int p, int q,
     H5Pset_libver_bounds(ctx->fapl_id, H5F_LIBVER_LATEST, H5F_LIBVER_LATEST);
 #if H5_VERSION_GE(1, 10, 0)
     if (ctx->coll_metadata) {
-        H5Pset_coll_metadata_write(ctx->fapl_id, /*is_collective=*/true);
-        H5Pset_all_coll_metadata_ops(ctx->fapl_id, /*is_collective=*/true);
+        throw_if(H5Pset_coll_metadata_write(ctx->fapl_id, /*is_collective=*/true),
+                 "H5Pset_coll_metadata_write");
+        throw_if(H5Pset_all_coll_metadata_ops(ctx->fapl_id, /*is_collective=*/true),
+                 "H5Pset_all_coll_metadata_ops");
     }
 #endif
     if (ctx->align_threshold > 0) {
@@ -1205,18 +1231,59 @@ void read_whole(PhdfCtx* ctx, const std::string& ds_name, int dtype_tag,
               "SlabIO.read_slab.");
     }
     // H5S_ALL on both sides: no hyperslab, so a rank-0 (scalar) dataspace
-    // is served by exactly the same call as a 1-D one.  That is the whole
-    // reason this entry point exists — the sharded read handler needs a
-    // hyperslab and a scalar dataspace has none.
+    // is served by exactly the same call as a 1-D one.  For non-chunked
+    // datasets at P > 1, rank 0 performs the single HDF5 read and MPI_Bcast
+    // distributes the bytes to avoid P-way redundant Lustre reads; chunked
+    // datasets under collective metadata enter H5Dread on all ranks so chunk
+    // B-tree metadata reads stay collective.
+    const size_t total_bytes =
+        static_cast<size_t>(npoints) * static_cast<size_t>(H5Tget_size(native));
+    bool use_rank0_bcast = (ctx->world_size > 1);
+    if (use_rank0_bcast && ctx->coll_metadata) {
+        hid_t dcpl = H5Dget_create_plist(dset);
+        if (dcpl >= 0) {
+            if (H5Pget_layout(dcpl) == H5D_CHUNKED) use_rank0_bcast = false;
+            H5Pclose(dcpl);
+        } else {
+            use_rank0_bcast = false;
+        }
+    }
     const auto native_t0 = ctx->timing_enabled
         ? std::chrono::steady_clock::now()
         : std::chrono::steady_clock::time_point{};
-    const auto st = H5Dread(dset, native, H5S_ALL, H5S_ALL,
-                            ctx->dxpl_indep, out);
+    herr_t st = 0;
+    if (use_rank0_bcast) {
+        int read_ok = 1;
+        if (ctx->rank == 0) {
+            st = H5Dread(dset, native, H5S_ALL, H5S_ALL,
+                         ctx->dxpl_indep, out);
+            read_ok = (st >= 0) ? 1 : 0;
+        }
+        MPI_Bcast(&read_ok, 1, MPI_INT, 0, ctx->comm);
+        if (!read_ok) {
+            st = -1;
+        } else if (total_bytes > 0) {
+            constexpr size_t kMaxBcastChunk = size_t{1} << 30;  // 1 GiB (< INT_MAX)
+            auto* dst = static_cast<char*>(out);
+            size_t sent = 0;
+            while (sent < total_bytes) {
+                const int chunk = static_cast<int>(
+                    std::min(kMaxBcastChunk, total_bytes - sent));
+                const int rc = MPI_Bcast(dst + sent, chunk, MPI_BYTE, 0, ctx->comm);
+                if (rc != MPI_SUCCESS) {
+                    throw std::runtime_error(
+                        "phdf5 read_whole: MPI_Bcast failed for '" + ds_name + "'");
+                }
+                sent += static_cast<size_t>(chunk);
+            }
+        }
+    } else {
+        st = H5Dread(dset, native, H5S_ALL, H5S_ALL,
+                     ctx->dxpl_indep, out);
+    }
     if (ctx->timing_enabled && st >= 0) {
         ctx->read_calls.fetch_add(1, std::memory_order_relaxed);
-        ctx->read_bytes.fetch_add(static_cast<uint64_t>(npoints) *
-                                  H5Tget_size(native),
+        ctx->read_bytes.fetch_add(static_cast<uint64_t>(total_bytes),
                                   std::memory_order_relaxed);
         ctx->read_ns.fetch_add(static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -1295,8 +1362,14 @@ void close_ctx(PhdfCtx* ctx, int64_t* timing_out) {
     };
     {
         std::lock_guard<std::mutex> g(ctx->datasets_mu);
-        for (auto& kv : ctx->open_datasets) {
-            if (kv.second >= 0) closed_ok(H5Dclose(kv.second), "H5Dclose");
+        // Sort names so every rank executes collective H5Dclose in identical order.
+        std::vector<std::string> names;
+        names.reserve(ctx->open_datasets.size());
+        for (const auto& kv : ctx->open_datasets) names.push_back(kv.first);
+        std::sort(names.begin(), names.end());
+        for (const auto& name : names) {
+            hid_t dset = ctx->open_datasets[name];
+            if (dset >= 0) closed_ok(H5Dclose(dset), "H5Dclose");
         }
         ctx->open_datasets.clear();
     }

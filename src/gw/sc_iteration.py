@@ -50,6 +50,7 @@ Robustness assumptions for the active-space partition:
 from __future__ import annotations
 
 import functools as _functools
+import logging
 import math as _math
 import os
 import time
@@ -2097,16 +2098,17 @@ def rebuild_hartree_dft_basis(inputs, U_qp, occupations_full,
         from vcoul import COULOMB_GAUGE_TT_SIGN
 
         current_projected = jnp.asarray(fields[1:], dtype=jnp.float64)
-        ngrid = int(np.prod(grid))
-        current_g0 = jnp.sum(current_projected, axis=(-3, -2, -1)) / np.sqrt(ngrid)
-        current_scale = max(
-            float(jnp.linalg.norm(current_projected)), np.finfo(np.float64).tiny)
-        log.debug(
-            "    SC projected Dirac-current G=0 diagnostic (J=j/c): "
-            f"||J0||={float(jnp.linalg.norm(current_g0)):.6e}, "
-            f"||J||={current_scale:.6e}, "
-            f"ratio={float(jnp.linalg.norm(current_g0)) / current_scale:.6e}; "
-            "periodic TT sets G=0 to zero")
+        if log.isEnabledFor(logging.DEBUG):
+            ngrid = int(np.prod(grid))
+            current_g0 = jnp.sum(current_projected, axis=(-3, -2, -1)) / np.sqrt(ngrid)
+            j0_norm, j_norm = (float(v) for v in jax.device_get((
+                jnp.linalg.norm(current_g0), jnp.linalg.norm(current_projected))))
+            current_scale = max(j_norm, np.finfo(np.float64).tiny)
+            log.debug(
+                "    SC projected Dirac-current G=0 diagnostic (J=j/c): "
+                f"||J0||={j0_norm:.6e}, ||J||={current_scale:.6e}, "
+                f"ratio={j0_norm / current_scale:.6e}; "
+                "periodic TT sets G=0 to zero")
         with timing.section("vh.transverse_field"):
             V_T_r = transverse_potential_from_current(
                 current_projected,

@@ -440,6 +440,7 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
         _face_shape = tuple(int(v) for v in face_shape)
 
         static_nodes = {}
+        static_compiled = {}
 
         def _parent_sigma(wfns, weights, interaction, prefactor, g_load):
             """One admitted static node, sharing the dynamic sum-band layout chooser."""
@@ -468,7 +469,13 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                             _sym, parent_rows, trs_rule="transpose")
                     static_nodes[key] = (node, int(sigma_pass_price(kernel)["scratch"]))
                 node, native = static_nodes[key]
-                compiled = node.lower(prepared, weights, interaction, g_load).compile()
+                args = (prepared, weights, interaction, g_load)
+                ckey = (node, jax.tree.structure(args),
+                        tuple((tuple(x.shape), str(x.dtype), getattr(x, "format", x.sharding))
+                              for x in jax.tree.leaves(args)))
+                compiled = static_compiled.get(ckey)
+                if compiled is None:
+                    compiled = static_compiled[ckey] = node.lower(*args).compile()
                 return compiled, [compiled], native
 
             _, prepared, compiled = prepare_green_operands(faces, mesh_xy, build, label="Sigma")

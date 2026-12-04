@@ -907,17 +907,17 @@ def gflat_to_rmu(
     n_rmu     = r_mu_shape[0]
     p_prod    = spec_divisor(mesh, band_sphere_spec(), axis=1)
     # Band-flat sharding needs the band axis divisible by the mesh.  Pad it
-    # up with ZERO bands so ANY device count works: the htransform SP /
-    # galerkin entry (bandstructure.htransform.streaming_galerkin_solve)
-    # passes an un-rounded band window (e.g. nb=40 on a 16-device mesh),
-    # unlike the GW path which pre-rounds via Meta._round_up(world_size).
-    # Pad bands are ψ=0 ⇒ zero centroid samples, dropped from the output
-    # below.  No-op when nb_total already divides p_prod (nb_pad_total ==
-    # nb_total): single-node / divisible meshes stay byte-identical.
-    # ``runtime.padding.pad_axis`` is THE band pad, shared with
-    # ``common.mtxel_sweep`` — same arithmetic, same zero-band argument, one
-    # implementation.  This call site used to inline the round_up + jnp.pad.
-    psi_G = pad_axis(psi_G, p_prod, axis=1).array
+    # up with ZERO bands onto ``band_sphere_spec()`` BEFORE entering
+    # ``shard_map`` so ANY device count works and the output NEVER degrades
+    # to ``P()`` replication (10–100+ GB/rank OOM).  Pad bands carry ψ = 0
+    # ⇒ exact zero centroid samples; callers slice logical bands only after
+    # bands leave the mesh.  No-op when nb_total already divides p_prod.
+    if nb_total % p_prod != 0:
+        band_sharding = NamedSharding(mesh, band_sphere_spec())
+        psi_G = _cached_jit(
+            'gflat_to_rmu_pad', (nb_total, p_prod, band_sharding),
+            lambda: jax.jit(lambda a: pad_axis(a, p_prod, axis=1).array,
+                            out_shardings=band_sharding))(psi_G)
     nb_pad_total = int(psi_G.shape[1])
     nb_local = nb_pad_total // p_prod
     N        = nk * nb_local
@@ -1179,14 +1179,6 @@ def gflat_to_rmu(
         out = fn(
             psi_G, g_index_dev_canonical, r_mu_dev, kvecs_dev,
             k_row_map_dev)
-    if nb_pad_total != nb_total:
-        # Drop the zero pad-bands.  Replicate the band axis first (bands off
-        # the mesh) so the slice to the logical nb_total — which need not
-        # divide the mesh — is well defined; the sole caller
-        # (load_centroids_band_chunked) reshards immediately afterwards, so
-        # this transient gather is not a lasting replicated buffer.
-        out = jax.lax.with_sharding_constraint(out, NamedSharding(mesh, P()))
-        out = out[:, :nb_total]
     return out
 
 

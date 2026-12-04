@@ -597,16 +597,15 @@ class DeviceOmegaAccumulator:
             bool(overlap) and self._gpu, self._omega_axis)
         coeff = pack if self.is_grid else dict(pack, omega=self._omega)
         arguments = (self._total, tuple(tau_arguments), t_pad, coeff, n_active, active_count)
+        key = (run, jax.tree.structure(arguments),
+               tuple((tuple(x.shape), str(x.dtype), getattr(x, 'format', x.sharding))
+                     for x in jax.tree.leaves(arguments)))
+        compiled = _WINDOW_COMPILED.get(key)
+        if compiled is None:
+            compiled = _WINDOW_COMPILED[key] = run.lower(*arguments).compile()
         if compile_only:
-            # A later SC map asks again for the same runner and signature;
-            # the admitted executable is the same, so compile it once.
-            key = (run, jax.tree.structure(arguments),
-                   tuple((tuple(x.shape), str(x.dtype), getattr(x, 'format', x.sharding))
-                         for x in jax.tree.leaves(arguments)))
-            if key not in _WINDOW_COMPILED:
-                _WINDOW_COMPILED[key] = run.lower(*arguments).compile()
-            return _WINDOW_COMPILED[key]
-        self._total = run(*arguments)
+            return compiled
+        self._total = compiled(*arguments)
         return self._total
 
     def finalize(self):
