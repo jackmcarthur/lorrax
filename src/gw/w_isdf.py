@@ -948,7 +948,7 @@ def _get_chi_fractional_contour_kernel_face(
     mesh_xy: Mesh, kgrid: tuple[int, int, int], n_out: int, face_shape,
     *, k_unfold_plan=None, layout="face", selected_q=None, pair_mode="retarded",
     bank_carry=False, ordered=False, vertex=False, band_ranges=None, stream_pass=None,
-    sum_layout="axis",
+    sum_layout="axis", node_poly=False,
 ):
     """Integrate the retarded response using final occupied and unoccupied band weights.
 
@@ -1080,7 +1080,10 @@ def _get_chi_fractional_contour_kernel_face(
             "_get_chi_fractional_contour_kernel_face: plan n_full "
             f"{k_unfold_plan.n_full} != prod(kgrid)={nk}.")
 
-    G_fftn = make_flat_k_fftn(
+    kconv_serves = (selected_q is not None and photon is None and k_unfold_plan is not None
+                    and pair_mode in ("direct", "retarded", "kms_static"))
+    direct_subtile = kconv_serves and pair_mode == "direct"
+    G_fftn = None if (photon is not None or direct_subtile) else make_flat_k_fftn(
         mesh_xy, grid, G_FFT7D_SPEC, norm="ortho")
     chi_fftn = make_flat_k_fftn(
         mesh_xy, grid, CHI_Q_SPEC, norm="ortho")
@@ -1104,6 +1107,8 @@ def _get_chi_fractional_contour_kernel_face(
     # route never calls that kernel (``face_green_product``).
     if band_ranges is not None and pair_mode != "direct":
         raise ValueError("prepared response band ranges require the direct stream")
+    if node_poly and pair_mode != "direct":
+        raise ValueError("node polynomial band weights require the direct stream")
     if photon is not None:
         g_plan = None
         if pair_mode == "windowed":
@@ -1122,6 +1127,8 @@ def _get_chi_fractional_contour_kernel_face(
         if not np.array_equal(halves[0][1], halves[1][1]):
             raise ValueError("four-current stream: the family plans disagree on spatial parity")
         half_plans, half_parity = tuple(h[0] for h in halves), halves[0][1]
+    elif direct_subtile:
+        g_plan = None
     else:
         g_plan = gemm_plan(mesh_xy, m=n_rmu * ns, k=nb_full, n=n_rmu * ns,
                            nq=nk_shape, dtype=jnp.complex128, layout=layout,
@@ -1175,7 +1182,8 @@ def _get_chi_fractional_contour_kernel_face(
         photon_kconvs, (kconv_index, kconv_arrays, kconv_specs) = _photon_stream_kconvs(
             mesh_xy, grid, half_plans, half_parity, tuple(plan.rows for plan in photon_plans))
     active_gemms = (tuple(g_plan.prepare_active_range(*bounds) for bounds in band_ranges)
-                   if band_ranges is not None and layout == "axis" else (None, None))
+                    if band_ranges is not None and g_plan is not None and layout == "axis"
+                    else (None, None))
     # Selected charge streams on a raw-parent plan form each node's correlation
     # with mathdx mode 11 from the two parent Greens (``correlation_rows``): no
     # full-k Green, no transform of either Green, no XLA spin trace.  The direct
@@ -1183,9 +1191,7 @@ def _get_chi_fractional_contour_kernel_face(
     # passes of orbit-closed rows, each node's parent Greens from the
     # band-complete ψ rows by one local GEMM, its kconv call on the pass only.
     chi_kconv = chi_tables = subtile = None
-    kconv_serves = (selected_q is not None and photon is None and k_unfold_plan is not None
-                   and pair_mode in ("direct", "retarded", "kms_static"))
-    if kconv_serves and pair_mode == "direct":
+    if direct_subtile:
         import minimax
         px = int(mesh_xy.shape["x"])
         subtile = _direct_pass_plan(mesh_xy, grid, k_unfold_plan, n_rmu=n_rmu, ns=ns,
@@ -1231,10 +1237,12 @@ def _get_chi_fractional_contour_kernel_face(
             rep1, rep0,
             mun_input, nmu_input,
             rep2, rep2, rep2, rep0,
-        ) + ((selected_shard,) if bank_carry else ()) + ((rep0,) if segment_index else ()) + (
-            () if tail is None else
-            (tuple(NamedSharding(mesh_xy, spec) for spec in tail_specs),)),
-        donate_argnums=(8,) if bank_carry else (),
+        ) + ((rep0,) if node_poly else ())
+          + ((selected_shard,) if bank_carry else ())
+          + ((rep0,) if segment_index else ())
+          + (() if tail is None else
+             (tuple(NamedSharding(mesh_xy, spec) for spec in tail_specs),)),
+        donate_argnums=(9 if node_poly else 8,) if bank_carry else (),
         out_shardings=(tuple(chi_R_shard for _ in range(n_out))
                        if selected_q is None else selected_shard),
     )
@@ -1264,6 +1272,9 @@ def _get_chi_fractional_contour_kernel_face(
                    else jax.lax.with_sharding_constraint(
                        jnp.broadcast_to(zero, (n_out,) + zero.shape),
                        selected_shard))
+        poly = None
+        if node_poly:
+            poly, carry = carry[0], carry[1:]
         # The placed kconv tables are the last operand (``_BoundTail``).
         chi_load = None
         if tail is not None:
@@ -1282,7 +1293,7 @@ def _get_chi_fractional_contour_kernel_face(
         # Green build waits on a host-read predicate inside the node loop.
         direct = pair_mode == "direct"
         # Direct band weights as one [n, nk, nb] row per node (the exact moments).
-        per_node = direct and occ_f.ndim == 3
+        per_node = direct and (occ_f.ndim == 3 or poly is not None)
 
         def oriented(weight, t):
             """The (weight, time) the Green is built at: conjugated for the physical orientation."""
@@ -1621,8 +1632,18 @@ def _get_chi_fractional_contour_kernel_face(
             return accumulate_selected(accumulators, behind, reverse)
 
         def node_band_weights(index):
-            """A direct node's (lower, upper) band weights: shared ``[nk, nb]``, or the
-            node's row of a per-node ``[n, nk, nb]`` stack (the exact moments)."""
+            """A direct node's (lower, upper) band weights: shared ``[nk, nb]``,
+            polynomial-weighted per node (shared frequency + exact moment program),
+            or the node's row of a per-node ``[n, nk, nb]`` stack."""
+            if poly is not None:
+                pf = jax.lax.dynamic_index_in_dim(poly[0], index, axis=1, keepdims=False)
+                pu = jax.lax.dynamic_index_in_dim(poly[1], index, axis=1, keepdims=False)
+                el = enk_full - energy_reference[0]
+                eu = enk_full - energy_reference[1]
+                return (
+                    occ_f * (pf[0] + el * (pf[1] + el * (pf[2] + el * pf[3]))),
+                    occ_u * (pu[0] + eu * (pu[1] + eu * (pu[2] + eu * pu[3]))),
+                )
             return tuple(w if w.ndim == 2 else
                          jax.lax.dynamic_index_in_dim(w, index, axis=0, keepdims=False)
                          for w in (occ_f, occ_u))

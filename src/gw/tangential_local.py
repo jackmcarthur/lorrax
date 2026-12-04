@@ -38,20 +38,27 @@ def parent_rounds(parents, width):
 
 
 @lru_cache(maxsize=None)
-def batch_to_face(mesh_xy):
+def batch_to_face(mesh_xy, real=None, width=None):
     """[B, m, r] at P(('x','y'), None, None) -> the face P(None, 'x', 'y'): y then x all_to_all.
 
-    The reduced factor width need not be divisible by Py. Zero-pad its
-    carrier before splitting; callers keep only their admitted active width.
+    Optional ``width`` trims columns BEFORE the all_to_all (avoiding wasted
+    NCCL traffic on inactive tail columns), and optional ``real`` slices the
+    leading parent rows after the exchange.
     """
     import jax
     import jax.numpy as jnp
-    from jax.sharding import PartitionSpec as P
+    from jax.sharding import NamedSharding, PartitionSpec as P
     from jax import shard_map
     from runtime.padding import padded_axis
     px, py = int(mesh_xy.shape['x']), int(mesh_xy.shape['y'])
+    cut_w = None if width is None else int(width)
+    cut_r = None if real is None else int(real)
 
     def restore(a):
+        if cut_w is not None:
+            a = a[:, :, :cut_w]
+            if a.shape[2] < cut_w:
+                a = jnp.pad(a, ((0, 0), (0, 0), (0, cut_w - a.shape[2])))
         if py > 1:
             pad = padded_axis(a.shape[2], py, name='tangential_factor_width').pad
             if pad:
@@ -60,8 +67,15 @@ def batch_to_face(mesh_xy):
         if px > 1:
             a = jax.lax.all_to_all(a, 'x', split_axis=1, concat_axis=0, tiled=True)
         return a
-    return jax.jit(shard_map(restore, mesh=mesh_xy, in_specs=P(BATCH), out_specs=P(None, 'x', 'y'),
-                             check_vma=False))
+
+    mapped = shard_map(restore, mesh=mesh_xy, in_specs=P(BATCH), out_specs=P(None, 'x', 'y'),
+                       check_vma=False)
+    if cut_r is None:
+        return jax.jit(mapped)
+
+    def restore_rows(a):
+        return mapped(a)[:cut_r]
+    return jax.jit(restore_rows, out_shardings=NamedSharding(mesh_xy, P(None, 'x', 'y')))
 
 
 @lru_cache(maxsize=None)
@@ -92,7 +106,10 @@ def batch_stack_to_face(mesh_xy, nq):
         width = padded_axis(a.shape[2], py, name='tangential_factor_width').pad if py > 1 else 0
         return jnp.pad(a, ((0, 0), (0, 0), (0, width))) if width else a
 
-    return jax.jit(lambda *fields: move(jnp.stack([pad(f) for f in fields], axis=1))[:nq],
+    def stack_to_face(*fields):
+        return move(jnp.stack([pad(f) for f in fields], axis=1))[:nq]
+
+    return jax.jit(stack_to_face,
                    out_shardings=NamedSharding(mesh_xy, P(None, None, 'x', 'y')))
 
 
@@ -151,7 +168,10 @@ def _pad_columns(sharding, shape, width):
     import jax
     import jax.numpy as jnp
     pad = ((0, 0),) * (len(shape) - 1) + ((0, width - shape[-1]),)
-    return jax.jit(lambda a: jnp.pad(a, pad), out_shardings=sharding)
+
+    def pad_cols(a):
+        return jnp.pad(a, pad)
+    return jax.jit(pad_cols, out_shardings=sharding)
 
 
 def recipe_panel_widths(roles, states, recipe, *, column_extent, logical_n):
@@ -365,9 +385,8 @@ def pack_round(fields, widths, nodes, infinity, infinity_width, *, extent, halve
     F = int(extent) * int(halves)
     shapes = tuple((int(panels[0].shape[1]), np.dtype(panels[0].dtype).name) for panels in fields)
     key = (mesh_xy, 'batch', slots, F, shapes)
-    accs = _pack_start(*key)()
+    accs, state = _pack_round_start(*key, int(halves))()
     live = _live_mask(mesh_xy, slots, int(real))
-    state = _round_table_start(mesh_xy, slots, F, int(halves))()
     table = _node_table(mesh_xy, tuple(complex(z) for z in nodes))
     per_half = states // int(halves)
     # The carrier ladder once per round (column_extent is a host call per count): each panel's
@@ -387,34 +406,34 @@ def pack_round(fields, widths, nodes, infinity, infinity_width, *, extent, halve
 
 @lru_cache(maxsize=None)
 def _live_mask(mesh_xy, slots, real):
-    """``arange(slots) < real`` at ``P(BATCH)``, a compiled constant (one program per real count)."""
-    import jax
-    import jax.numpy as jnp
-    from jax.sharding import NamedSharding, PartitionSpec as P
-    return jax.jit(lambda: jnp.arange(slots) < real, out_shardings=NamedSharding(mesh_xy, P(BATCH)))()
+    """``arange(slots) < real`` at ``P(BATCH)``, placed once (no compile)."""
+    import numpy as np
+    return _batch_put(mesh_xy, np.arange(int(slots)) < int(real))
 
 
 @lru_cache(maxsize=None)
 def _node_table(mesh_xy, nodes):
-    """The round's state nodes [S] complex128, replicated: a compiled constant per map."""
-    import jax
-    import jax.numpy as jnp
+    """The round's state nodes [S] complex128, replicated and placed once (no compile)."""
     import numpy as np
     from jax.sharding import NamedSharding, PartitionSpec as P
-    table = np.asarray(nodes, np.complex128)
-    return jax.jit(lambda: jnp.asarray(table), out_shardings=NamedSharding(mesh_xy, P()))()
+    from common.collectives import device_put_process_local
+    return device_put_process_local(np.asarray(nodes, np.complex128), NamedSharding(mesh_xy, P()))
 
 
 @lru_cache(maxsize=None)
-def _round_table_start(mesh_xy, slots, columns, halves):
-    """The device tables a round's panels fill: (position [B, halves] int32, points [B, F]
-    complex128, active [B, F] bool), zeros, made on the device."""
+def _pack_round_start(mesh_xy, layout, slots, columns, shapes, halves):
+    """Combined zero accumulators + round table init in one compiled kernel."""
     import jax
     import jax.numpy as jnp
     from jax.sharding import NamedSharding, PartitionSpec as P
     shard = NamedSharding(mesh_xy, P(BATCH))
-    return jax.jit(lambda: (jnp.zeros((slots, halves), jnp.int32), jnp.zeros((slots, columns), jnp.complex128),
-                            jnp.zeros((slots, columns), bool)), out_shardings=(shard,) * 3)
+    start_accs = _pack_start(mesh_xy, layout, slots, columns, shapes)
+
+    def init_round():
+        return (start_accs(), (jnp.zeros((slots, halves), jnp.int32),
+                               jnp.zeros((slots, columns), jnp.complex128),
+                               jnp.zeros((slots, columns), bool)))
+    return jax.jit(init_round, out_shardings=((shard,) * len(shapes), (shard,) * 3))
 
 
 def _retained_count(panel):
@@ -558,8 +577,10 @@ def _pack_start(mesh_xy, layout, slots, extent, shapes):
     # A complex accumulator is held as float64 (re, im) pairs: XLA:GPU expands a complex128
     # scatter into a while loop of one iteration (several kernel launches) per scattered row.
     held = [(r, *_held(dt)) for r, (_, dt) in zip(rows, shapes)]
-    return jax.jit(lambda: tuple(jnp.zeros((slots * extent, r * pairs), dt) for r, dt, pairs in held),
-                   out_shardings=(sharding,) * len(shapes))
+
+    def make_zeros():
+        return tuple(jnp.zeros((slots * extent, r * pairs), dt) for r, dt, pairs in held)
+    return jax.jit(make_zeros, out_shardings=(sharding,) * len(shapes))
 
 
 @lru_cache(maxsize=None)
@@ -605,11 +626,12 @@ def _pack_place(mesh_xy, layout, slots, extent, shapes, width):
 
 @lru_cache(maxsize=None)
 def _pack_offset_zero(mesh_xy):
-    """A batch pack's first panel offset, made on device (a compiled constant, no transfer)."""
-    import jax
-    import jax.numpy as jnp
+    """A batch pack's first panel offset, placed once (no compile)."""
+    import numpy as np
     from jax.sharding import NamedSharding, PartitionSpec as P
-    return jax.jit(lambda: jnp.zeros((), jnp.int32), out_shardings=NamedSharding(mesh_xy, P()))
+    from common.collectives import device_put_process_local
+    val = device_put_process_local(np.int32(0), NamedSharding(mesh_xy, P()))
+    return lambda: val
 
 
 @lru_cache(maxsize=None)
@@ -621,8 +643,9 @@ def _pack_finish(mesh_xy, layout, slots, extent, shapes):
     from jax.sharding import PartitionSpec as P
     from jax import shard_map
     if layout == 'batch':
-        return jax.jit(shard_map(lambda accs: tuple(_held_columns(a, dt, extent) for a, (_, dt) in zip(accs, shapes)),
-                                 mesh=mesh_xy, in_specs=((P(BATCH),) * len(shapes),),
+        def finish_batch(accs):
+            return tuple(_held_columns(a, dt, extent) for a, (_, dt) in zip(accs, shapes))
+        return jax.jit(shard_map(finish_batch, mesh=mesh_xy, in_specs=((P(BATCH),) * len(shapes),),
                                  out_specs=(P(BATCH),) * len(shapes), check_vma=False), donate_argnums=0)
     px, py = int(mesh_xy.shape['x']), int(mesh_xy.shape['y'])
     if extent % py:
@@ -774,7 +797,7 @@ def solve_parent_pencil(points, q, o, d, infinity, active, *, eigh, matmul,
         pencil = assemble_tangential_pencil(finite, infinity, matmul=matmul)
         model, reduction, coefficients = reduce_tangential_pencil(
             pencil, active, eigh=eigh, matmul=matmul, gates=gates, keep_budget=keep_budget,
-            rounding=rounding)
+            rounding=rounding, matrix_sharding=matrix_sharding)
         model, zero = apply_tangential_zero_policy(model, gates=gates)
         # The infinity block occupies the last r_inf columns of X; slice directly.
         retained = retained_moment_identity(pencil, coefficients, model,
@@ -972,14 +995,13 @@ def store_pole_rows(mesh_xy, blocks, width, order):
 
 @lru_cache(maxsize=None)
 def _check_constants(mesh_xy, nodes, eta):
-    """The held nodes [S] complex128 and eta float64, replicated compiled constants."""
-    import jax
-    import jax.numpy as jnp
+    """The held nodes [S] complex128 and eta float64, replicated and placed once (no compile)."""
     import numpy as np
     from jax.sharding import NamedSharding, PartitionSpec as P
+    from common.collectives import device_put_process_local
     rep = NamedSharding(mesh_xy, P())
-    z = np.asarray(nodes, np.complex128)
-    return jax.jit(lambda: (jnp.asarray(z), jnp.asarray(eta, jnp.float64)), out_shardings=(rep, rep))()
+    return (device_put_process_local(np.asarray(nodes, np.complex128), rep),
+            device_put_process_local(np.float64(eta), rep))
 
 
 def _leading_row(array, *, slot):
@@ -990,8 +1012,10 @@ def _leading_row(array, *, slot):
 @lru_cache(maxsize=None)
 def _leading_row_program(sharding):
     import jax
-    return jax.jit(lambda a, s: jax.lax.dynamic_slice_in_dim(a, s, 1, axis=0),
-                   out_shardings=sharding)
+
+    def slice_leading(a, s):
+        return jax.lax.dynamic_slice_in_dim(a, s, 1, axis=0)
+    return jax.jit(slice_leading, out_shardings=sharding)
 
 
 def _round_check_equations(model, signed, inverse, wc, dw, z, eta, m1, m3, qi,
@@ -1106,4 +1130,7 @@ def round_checks(mesh_xy, native_eigh, ordered):
     mapped = shard_map(body, mesh=mesh_xy, in_specs=(batch,) * 6 + (rep, rep) + (batch,) * 3, out_specs=batch,
                        check_vma=False)
     replicated = NamedSharding(mesh_xy, rep)
-    return jax.jit(lambda *args: _gather(replicated, mapped(*args)))
+
+    def run_checks(*args):
+        return _gather(replicated, mapped(*args))
+    return jax.jit(run_checks)

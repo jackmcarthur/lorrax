@@ -247,7 +247,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
         batch_spec = P(("x", "y"))
         read_spec = batch_spec if execution == 'local' else None
         kernels = _round_kernels(mesh_xy, 'batch' if execution == 'local' else 'face')
-        to_face, to_batch = batch_to_face(mesh_xy), face_to_batch_reshard(mesh_xy)
+        to_batch = face_to_batch_reshard(mesh_xy)
     # One read handle per bank for every round (RoundReader): the bank and
     # moments files are opened, and their datasets opened, once.
     with RoundReader(bank["path"], mesh_xy=mesh_xy) as bank_rounds, \
@@ -435,7 +435,9 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                     coulomb.update({q: dict(sha256=receipt["coulomb_identity"].get("sha256"),
                                             support_ranks=receipt["support_ranks"][q - lo:q - lo + 1])
                                     for q in range(lo, hi)})
-                inverse_sqrt = face_rows(mesh_xy, tuple(sorted(ids[:real]).index(q) for q in ids))(*parts)
+                sel = tuple(sorted(ids[:real]).index(q) for q in ids)
+                inverse_sqrt = (parts[0] if len(parts) == 1 and sel == tuple(range(parts[0].shape[0]))
+                                else face_rows(mesh_xy, sel)(*parts))
                 if execution == 'local':
                     inverse_sqrt = to_batch(inverse_sqrt)
                 del parts
@@ -449,8 +451,12 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                     held, _ = read_round_samples(bank_io, meta=meta, header=header, q_ids=ids,
                                                  partition_spec=read_spec,
                                                  sample_span=(held_lo, held_hi), fields=("Wc", "dWc_ds"))
-                pick = kernels.take(tuple(i - held_lo for i in held_ids))
-                held = tuple(pick(held[name]) for name in ("Wc", "dWc_ds"))
+                pick_idx = tuple(i - held_lo for i in held_ids)
+                if pick_idx == tuple(range(held["Wc"].shape[1])):
+                    held = (held["Wc"], held["dWc_ds"])
+                else:
+                    pick = kernels.take(pick_idx)
+                    held = tuple(pick(held[name]) for name in ("Wc", "dWc_ds"))
                 budget.live((*round_model, *round_signed, qi, inverse_sqrt, *held))
             with phase("moment_read"):
                 with moment_rounds.phase() as moment_io:
@@ -507,7 +513,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 # The sorted model is an active prefix: keep the round's widest K, then restore to the face.
                 width = column_extent(int(counts[:real].max()))
                 factors.append(face_rows(mesh_xy, tuple(range(real)), width)(round_model[0]) if execution == 'face' else
-                               face_rows(mesh_xy, tuple(range(real)), width)(to_face(round_model[0])))
+                               batch_to_face(mesh_xy, real=real, width=width)(round_model[0]))
                 # The round's sorted poles stay on the device; the writer joins them there.
                 store_poles.append(((vectors[0], vectors[1]), (int(real), int(width))))
                 store_counts.append(counts[:real])

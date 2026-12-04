@@ -322,7 +322,8 @@ def coulomb_gram_gflat(zeta_G, v, *, mesh_xy, n_mu_logical,
     if np.shape(v) != (n_g,):
         raise ValueError('Coulomb weights must match the stored G sphere')
     device_budget_bytes()
-    weights = device_put_process_local(v, NamedSharding(mesh_xy, P())).astype(jnp.complex128)
+    weights = device_put_process_local(
+        np.asarray(v, dtype=np.complex128), NamedSharding(mesh_xy, P()))
     _, panel, _ = _plan_vq_tiles(n_q=1, n_rmu_L=n_mu, n_rmu_R=n_mu,
         ngkmax=n_g, same_zeta=True, n_sub=0, mesh_xy=mesh_xy,
         g_chunk=g_chunk, budget_bytes=None)
@@ -900,11 +901,9 @@ def _compute_V_q_g_flat_tiles(
 
     # ---- Accumulators ---------------------------------------------------
     V_sh = NamedSharding(mesh_xy, P(None, 'x', 'y'))
-    # ``g0`` is also the donate-target when ``write_g0=False`` — the
-    # kernel still needs the buffer; the contents are simply unread.
     g0_sh = NamedSharding(mesh_xy, P(None, 'x'))
     for s in specs:
-        s['g0'] = jnp.zeros((n_q_ibz, s['nL']), jnp.complex128, device=g0_sh)
+        s['g0'] = None
         s['parts'] = []
     # Process-local placement, NOT plain ``jax.device_put``: the latter
     # fires JAX's hidden ``assert_equal`` all-gather on a multi-process
@@ -944,17 +943,24 @@ def _compute_V_q_g_flat_tiles(
                 raise ValueError(
                     f"_compute_V_q_g_flat_tiles[{label}]: in-memory V "
                     f"{tuple(s['V'].shape)} != {(n_q_ibz, s['nL'], s['nR'])}")
-            s['V'] = jax.lax.with_sharding_constraint(s['V'], V_sh)
+            if not s['V'].sharding.is_equivalent_to(V_sh, s['V'].ndim):
+                s['V'] = jax.lax.with_sharding_constraint(s['V'], V_sh)
             shell = s['L'].shell                      # (n_q_ibz, μ_pad, n_shell)
             if s['one_leg']:
-                s['parts'] = [take_cols(shell, device_put_process_local(
-                    s['L'].head_columns(one_leg_cols),
-                    NamedSharding(mesh_xy, P(None, None))))]
+                cols_idx = np.asarray(s['L'].head_columns(one_leg_cols), dtype=np.int32)
+                if (cols_idx.shape == (n_q_ibz, shell.shape[2])
+                        and np.array_equal(cols_idx, np.broadcast_to(
+                            np.arange(shell.shape[2], dtype=np.int32), cols_idx.shape))):
+                    s['parts'] = [shell]
+                else:
+                    s['parts'] = [take_cols(shell, device_put_process_local(
+                        cols_idx, NamedSharding(mesh_xy, P(None, None))))]
             elif s['write_g0'] and not use_ibz:
                 s['g0'] = jax.lax.with_sharding_constraint(shell[:, :, 0], g0_sh)
     else:
         for s in specs:
             s['V'] = jnp.zeros((n_q_ibz, s['nL'], s['nR']), jnp.complex128, device=V_sh)
+            s['g0'] = jnp.zeros((n_q_ibz, s['nL']), jnp.complex128, device=g0_sh)
         reads = [_make_read_q_tile(ld, n, mesh_xy) for ld, n in zip(loaders, mu_pad)]
 
         # ---- q-tile loop: read (sync) → contract → next --------------------
@@ -1154,12 +1160,11 @@ def _finish_vq_tile(s, *, V_sh, mesh_xy, stack_cols, unfold_isdf_one_leg,
                 L_table=L_table, n_sym_spatial=n_sym_spatial)
 
     from distrib_la import ensure_sharding
-    V_qmunu = ensure_sharding(V_acc, V_sh)
+    V_qmunu = V_acc if V_acc.sharding.is_equivalent_to(V_sh, V_acc.ndim) else ensure_sharding(V_acc, V_sh)
     if s['write_g0']:
-        g0_spec = (P(None, 'x') if int(g0_acc.ndim) == 2
-                   else P(None, None, 'x'))
-        return V_qmunu, ensure_sharding(
-            g0_acc, NamedSharding(mesh_xy, g0_spec))
+        g0_sh = NamedSharding(mesh_xy, P(None, 'x') if int(g0_acc.ndim) == 2 else P(None, None, 'x'))
+        g0_out = g0_acc if g0_acc.sharding.is_equivalent_to(g0_sh, g0_acc.ndim) else ensure_sharding(g0_acc, g0_sh)
+        return V_qmunu, g0_out
     return V_qmunu, None
 
 
@@ -1447,20 +1452,20 @@ def compute_head_channel_zeta(
             context="head-channel one-leg")
         from symmetry_maps import unfold_isdf_one_leg
 
-    sel_dev = jnp.asarray(np.asarray(take_sel, dtype=np.int32))
-    mask_dev = jnp.asarray(np.asarray(table.mask, dtype=np.float64),
-                           dtype=jnp.complex128)
+    from common.collectives import device_put_process_local
+    rep_sh = NamedSharding(mesh_xy, P(None, None))
+    sel_dev = device_put_process_local(np.asarray(take_sel, dtype=np.int32), rep_sh)
+    mask_dev = device_put_process_local(np.asarray(table.mask, dtype=np.complex128), rep_sh)
+    take_cols, _ = _one_leg_take(mesh_xy)
+    gathered = take_cols(zeta_all, sel_dev)       # (n_q_ibz, mu, k) at P(None, ('x','y'), None)
+    del zeta_all
     g0_sh = NamedSharding(mesh_xy, P(None, 'x'))
 
-    # (n_q, mu, k) gather on the UNSHARDED G axis, then transpose.  Done
-    # per j so each intermediate is (n_q, mu) — the same class as g0_acc —
-    # and so the sharding constraint lands on the shape the unfold wants.
     cols = []
     for j in range(int(table.sel.shape[1])):
-        col = jnp.take_along_axis(
-            zeta_all, sel_dev[:, None, j:j + 1], axis=2)[:, :, 0]
-        col = col * mask_dev[:, j:j + 1]
-        col = jax.lax.with_sharding_constraint(col, g0_sh)
+        col = gathered[:, :, j] * mask_dev[:, j:j + 1]
+        if not col.sharding.is_equivalent_to(g0_sh, col.ndim):
+            col = jax.lax.with_sharding_constraint(col, g0_sh)
         if use_ibz:
             source_slot = np.broadcast_to(
                 np.asarray(table.sel[:, j], dtype=np.int32)[:, None, None],
@@ -1479,8 +1484,10 @@ def compute_head_channel_zeta(
                 mesh_xy=mesh_xy,
                 component_action="scalar",
             )
-        cols.append(jax.lax.with_sharding_constraint(col, g0_sh))
-    del zeta_all
+        if not col.sharding.is_equivalent_to(g0_sh, col.ndim):
+            col = jax.lax.with_sharding_constraint(col, g0_sh)
+        cols.append(col)
+    del gathered
 
     g_head = jnp.stack(cols, axis=1)          # (n_q_full, k, mu)
     g_head = jax.lax.with_sharding_constraint(

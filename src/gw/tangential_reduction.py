@@ -13,8 +13,44 @@ import jax.numpy as jnp
 from functools import partial
 
 from distrib_la import diagonal_like, face_sharding, hermitian_part, on_face
+from lxkit import ordered_psum
 from gw.tangential_pencil import (_matrix_layout, join_vectors, on_tiles, split_vectors, tile_adjoint,
                                    tile_block, tile_count, tile_hermitian, tile_join, tile_split)
+
+
+def _face_mesh_for(a, matrix_sharding=None):
+    """Return the 2D face mesh when ``a`` (or ``matrix_sharding``) is face-sharded on ('x','y')."""
+    from jax.sharding import NamedSharding
+    sh = matrix_sharding if isinstance(matrix_sharding, NamedSharding) else face_sharding(a)
+    if (isinstance(sh, NamedSharding) and len(sh.spec) >= 2
+            and tuple(sh.spec)[-2:] == ("x", "y") and int(sh.mesh.size) > 1):
+        return sh.mesh
+    return None
+
+
+def _face_diagonal_real(a, matrix_sharding=None):
+    """Real diagonal ``[b, R]`` of ``[b, R, R]`` without gathering a face-sharded matrix."""
+    mesh = _face_mesh_for(a, matrix_sharding)
+    side = int(a.shape[-1])
+    if mesh is None:
+        return jnp.real(jnp.diagonal(a, axis1=-2, axis2=-1))
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    if side % px or side % py:
+        return jnp.real(jnp.diagonal(a, axis1=-2, axis2=-1))
+    rx, ry = side // px, side // py
+    from jax import shard_map
+    from jax.sharding import PartitionSpec as P
+
+    def _local(tile):
+        rows = jax.lax.axis_index("x") * rx + jnp.arange(rx)
+        cols = jax.lax.axis_index("y") * ry + jnp.arange(ry)
+        loc = jnp.sum(jnp.where(rows[:, None] == cols[None, :], tile.real, 0.0), axis=-1)
+        # At most one y-rank holds the column matching each local row.
+        diag_x = jax.lax.psum(loc, "y")  # exact-reduce: at most one y-rank owns each diagonal entry
+        return jax.lax.all_gather(diag_x, "x", axis=-1, tiled=True)
+
+    return shard_map(_local, mesh=mesh, in_specs=P(None, "x", "y"),
+                     out_specs=P(), check_vma=False)(a)
 
 
 def _metric_inverse_root(metric, *, matmul, tolerance, matrix_sharding=None):
@@ -91,7 +127,7 @@ def _divided_difference_scale(x, xr, o, orow, d, drow):
                      (orow[:, :, None] + o[:, None, :]) / jnp.where(conf, 1.0, den))
 
 
-def gram_rounding_floor(scale, rounding, output_norm, *, finite):
+def gram_rounding_floor(scale, rounding, output_norm, *, finite, matrix_sharding=None):
     """Rounding floor of the equilibrated even Gram's spectrum (Weyl bound).
 
     The exact Gram X^H X is PSD, so a computed eigenvalue below zero is
@@ -112,7 +148,7 @@ def gram_rounding_floor(scale, rounding, output_norm, *, finite):
     ``output_norm`` [b,R] the column norms of O (infinity columns 2 M1 Q_inf).
     Returns the absolute floor [b] on the equilibrated spectrum, before R u gamma_max.
     """
-    side = scale.shape[-1]
+    side = int(scale.shape[-1])
     n = float(rounding["rows"])
     gamma_n = n * _UNIT_ROUNDOFF / (1 - n * _UNIT_ROUNDOFF)
     pad = ((0, 0), (0, side - finite))
@@ -121,15 +157,43 @@ def gram_rounding_floor(scale, rounding, output_norm, *, finite):
     o = output_norm
     inf = jnp.arange(side) >= finite
 
-    def entry(idx):
+    def _entry_rows(sc, x_arr, d_arr, o_arr, idx):
         ri, ci = inf[idx][None, :, None], inf[None, None, :]
-        orow = o[:, idx]
-        finite_block = _divided_difference_scale(x, x[:, idx], o, orow, d, d[:, idx])
-        mixed = jnp.where(ri, o[:, None, :], orow[:, :, None])
-        moments = 0.5 * (orow[:, :, None] + o[:, None, :])
+        orow = o_arr[:, idx]
+        finite_block = _divided_difference_scale(x_arr, x_arr[:, idx], o_arr, orow, d_arr, d_arr[:, idx])
+        mixed = jnp.where(ri, o_arr[:, None, :], orow[:, :, None])
+        moments = 0.5 * (orow[:, :, None] + o_arr[:, None, :])
         value = jnp.where(ri & ci, moments, jnp.where(ri | ci, mixed, finite_block))
-        return scale[:, idx][:, :, None] * value * scale[:, None, :]
-    return gamma_n * _frobenius_by_rows(entry, side)
+        return sc[:, idx][:, :, None] * value * sc[:, None, :]
+
+    mesh = _face_mesh_for(scale, matrix_sharding)
+    if mesh is not None:
+        from jax import shard_map
+        from jax.sharding import PartitionSpec as P
+        world = int(mesh.size)
+        py = int(mesh.shape["y"])
+        per_rank = -(-side // world)
+        blk = min(512, max(1, per_rank))
+        starts = jnp.arange(-(-per_rank // blk)) * blk
+
+        def _sharded(sc, x_arr, d_arr, o_arr):
+            rank = jax.lax.axis_index("x") * py + jax.lax.axis_index("y")
+            row0 = rank * per_rank
+
+            def one(start):
+                idx = row0 + start + jnp.arange(blk)
+                valid = (idx < side) & ((start + jnp.arange(blk)) < per_rank)
+                val = _entry_rows(sc, x_arr, d_arr, o_arr, jnp.minimum(idx, side - 1))
+                return jnp.sum(jnp.where(valid[None, :, None], val, 0.0) ** 2, axis=(-2, -1))
+
+            loc = jnp.sum(jax.lax.map(one, starts), axis=0)
+            return jnp.sqrt(ordered_psum(loc, ("x", "y")))
+
+        return gamma_n * shard_map(
+            _sharded, mesh=mesh, in_specs=(P(), P(), P(), P()),
+            out_specs=P(), check_vma=False)(scale, x, d, o)
+
+    return gamma_n * _frobenius_by_rows(lambda idx: _entry_rows(scale, x, d, o, idx), side)
 
 
 def _within_budget(gamma, budget):
@@ -154,7 +218,7 @@ def _within_budget(gamma, budget):
     return jnp.arange(side)[None, :] >= edge + dropped[:, None]
 
 
-def _validity_floor(scale, rounding, output_norm, largest, *, gates):
+def _validity_floor(scale, rounding, output_norm, largest, *, gates, matrix_sharding=None):
     """Absolute floor [b] on the equilibrated Gram's smallest eigenvalue.
 
     Every route has the fixed relative row ``normalized_gram_validity``. With
@@ -168,14 +232,15 @@ def _validity_floor(scale, rounding, output_norm, largest, *, gates):
     fixed = -gates["normalized_gram_validity"]["threshold"] * jnp.maximum(largest, 0)
     if rounding is None:
         return fixed
-    bound = gram_rounding_floor(scale, rounding, output_norm, finite=int(rounding["points"].shape[-1]))
+    bound = gram_rounding_floor(scale, rounding, output_norm, finite=int(rounding["points"].shape[-1]),
+                                matrix_sharding=matrix_sharding)
     factor = float(gates["gram_rounding_validity"]["threshold"]["bound_factor"])
     # The larger of the fixed floor and the computed float64 bound; sample error is not bounded (future work).
     return jnp.maximum(fixed, factor * bound + scale.shape[-1] * _UNIT_ROUNDOFF * jnp.maximum(largest, 0))
 
 
 def reduce_tangential_pencil(pencil, active_columns, *, eigh, matmul, gates, keep_budget=None,
-                              rounding=None):
+                              rounding=None, matrix_sharding=None):
     """Equilibrate the Gram matrix and compute its corrected Ritz model.
 
     Parameters
@@ -217,7 +282,7 @@ def reduce_tangential_pencil(pencil, active_columns, *, eigh, matmul, gates, kee
     g, h, output = pencil
     # Raw column norms, before equilibration: the rounding floor's |O_a|.
     output_norm = None if rounding is None else jnp.linalg.norm(output, axis=-2)
-    diagonal = jnp.real(jnp.diagonal(g, axis1=-2, axis2=-1))
+    diagonal = _face_diagonal_real(g, matrix_sharding)
     diagonal_ok = jnp.all(jnp.where(active_columns,
                                   jnp.isfinite(diagonal) & (diagonal > 0),
                                   diagonal == 0), axis=-1)
@@ -233,7 +298,8 @@ def reduce_tangential_pencil(pencil, active_columns, *, eigh, matmul, gates, kee
     gram_eigh_finite = jnp.all(jnp.isfinite(gamma), axis=-1) & jnp.all(jnp.isfinite(u), axis=(-2, -1))
     largest = gamma[:, -1]
     ratio = gamma[:, 0] / jnp.where(largest > 0, largest, 1)
-    floor = _validity_floor(scale, rounding, output_norm, largest, gates=gates)
+    floor = _validity_floor(scale, rounding, output_norm, largest, gates=gates,
+                            matrix_sharding=matrix_sharding)
     gram_ok = ((largest > 0) & jnp.all(jnp.isfinite(gamma), axis=-1)
                & (gamma[:, 0] >= -floor))
     keep = gamma > gates["normalized_gram_keep"]["threshold"] * largest[:, None]
@@ -452,7 +518,7 @@ def paired_members(pencil, active_columns, *, gates, matrix_sharding=None):
         _matrix_layout(a, matrix_sharding) for a in
         (g_ww, g_wv, g_vv, h_ww, h_wv, h_vv, o_w, o_v))
     active = join_vectors((live_f, live_inf), p)
-    diagonal = jnp.real(jnp.diagonal(h_vv, axis1=-2, axis2=-1))
+    diagonal = _face_diagonal_real(h_vv, matrix_sharding)
     diagonal_ok = jnp.all(jnp.where(active, jnp.isfinite(diagonal) & (diagonal > 0), diagonal == 0), axis=-1)
     scale = jnp.where(active, 1 / jnp.sqrt(jnp.where(diagonal > 0, diagonal, 1)), 0)
     sandwich = lambda a: scale[:, :, None] * a * scale[:, None, :]

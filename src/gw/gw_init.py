@@ -16,7 +16,7 @@ from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
 import jax
-from lxkit import ordered_sum
+from lxkit import ordered_psum, ordered_sum
 import jax.numpy as jnp
 import numpy as np
 import h5py
@@ -2435,6 +2435,18 @@ def _compute_scalar_vq(
     return V_q_raw, G0_all, head_channel
 
 
+@lru_cache(maxsize=8)
+def _select_q_rows_program(rows_tuple):
+    """Cached canonical representative row selector; metadata only."""
+    from symmetry_maps import QirrOperator
+    rows = np.asarray(rows_tuple, dtype=np.int32)
+
+    @jax.jit
+    def select(values):
+        return QirrOperator.of(values).at_rows(rows)
+    return select
+
+
 def _select_coulomb_q_rows(V_full, *, sym, centroid_indices, meta):
     """Select canonical representative rows before the full parent is released.
 
@@ -2459,12 +2471,7 @@ def _select_coulomb_q_rows(V_full, *, sym, centroid_indices, meta):
                 QirrOperator(values=None, **canonical[0])):
             raise ValueError("GATE bare_coulomb_q_identity: canonical producer tables differ")
         return V_full.values, tables
-    rows = np.asarray(tables['full_rows'])
-
-    @jax.jit
-    def select(values):
-        return QirrOperator.of(values).at_rows(rows)
-
+    select = _select_q_rows_program(tuple(int(v) for v in np.asarray(tables['full_rows'])))
     compiled = select.lower(V_full).compile()
     need = -agreed_chunk(-compiled_new_bytes(compiled))
     ranks = int(V_full.sharding.mesh.size)
@@ -2518,10 +2525,12 @@ def _finalize_vq_views(
     from symmetry_maps import QirrOperator
     log.debug(f"    Shape: {getattr(V_q_raw, 'shape', None)}")
     if isinstance(V_q_raw, QirrOperator):
-        stats, pair, gamma = _canonical_coulomb_stats(V_q_raw, tuple(meta.kgrid))
+        stats, pair, gamma, _vq0_trace, herm = _canonical_coulomb_stats(
+            V_q_raw, tuple(meta.kgrid), return_gamma_checks=True)
     else:
         stats, pair, gamma = None, None, V_q_raw[0]
-    _vq0_trace = float(ordered_sum(jnp.diagonal(gamma)).real)
+        _vq0_trace = float(ordered_sum(jnp.diagonal(gamma)).real)
+        herm = None
     log.debug(f"    V_q=0 trace: {_vq0_trace:.4f}")
     from common import sanity
     if stats is None:
@@ -2529,7 +2538,10 @@ def _finalize_vq_views(
     else:
         sanity.report_finite_stats("V_q", stats, print_fn=print_fn)
     sanity.check_positive("V_q[q=0] trace", _vq0_trace, print_fn=print_fn)
-    sanity.check_hermitian("V_q[q=0]", gamma, print_fn=print_fn)
+    if herm is None:
+        sanity.check_hermitian("V_q[q=0]", gamma, print_fn=print_fn)
+    elif sanity.sanity_enabled():
+        sanity.report_hermitian_residual("V_q[q=0]", *herm, print_fn=print_fn)
     if pair is None:
         sanity.check_q_conjugate_reciprocity(
             "V_q[all q]", V_q_raw, tuple(meta.kgrid), rtol=1e-5,
@@ -2542,20 +2554,37 @@ def _finalize_vq_views(
 
 
 @lru_cache(maxsize=8)
-def _canonical_coulomb_stats_program(key, mesh, width, dtype, finite_check, pair_check,
-                                    gamma_only=False):
-    """One fixed-width exact all-q statistics program; cached metadata only."""
+def _canonical_coulomb_stats_program(key, mesh, width, dtype, finite_check, pair_check):
+    """One fixed-width exact all-q + Gamma statistics program; cached metadata only."""
+    from jax import shard_map
     from jax.sharding import NamedSharding, PartitionSpec as P
     from common import sanity
     template = key.rebuild(None)
+    n_mu = int(template.sym_perm.shape[-1])
+    px, py = int(mesh.shape['x']), int(mesh.shape['y'])
     spec = NamedSharding(mesh, P(None, 'x', 'y'))
-    shape = (width, template.sym_perm.shape[-1], template.sym_perm.shape[-1])
+    shape = (width, n_mu, n_mu)
     finite = sanity.finite_stats_program(shape, dtype, spec) if finite_check else None
+    sharded_diag = (n_mu % px == 0 and n_mu % py == 0)
+    if sharded_diag:
+        rx, ry = n_mu // px, n_mu // py
+
+        def _trace_local(a):
+            rows = jax.lax.axis_index('x') * rx + jnp.arange(rx)
+            cols = jax.lax.axis_index('y') * ry + jnp.arange(ry)
+            loc = jnp.sum(jnp.where(rows[:, None] == cols[None, :], a, 0))
+            return ordered_psum(loc, ('x', 'y')).real
+
+        gamma_trace = shard_map(_trace_local, mesh=mesh, in_specs=P('x', 'y'),
+                                out_specs=P(), check_vma=False)
+    else:
+        gamma_trace = lambda a: ordered_sum(jnp.diagonal(a)).real
 
     @jax.jit
     def stats(values, rows, negative, valid):
         op = template.with_values(values)
         forward = op.unfold(mesh, rows=rows)
+        g0 = forward[0]
         mask = valid[:, None, None]
         finite_stats = (finite(jnp.where(mask, forward, 0)) if finite is not None
                         else jnp.zeros(3, jnp.float64))
@@ -2566,16 +2595,24 @@ def _canonical_coulomb_stats_program(key, mesh, width, dtype, finite_check, pair
                 jnp.max(jnp.where(mask, jnp.abs(forward), 0))))
         else:
             pair = jnp.zeros(2, jnp.float64)
-        return jnp.concatenate((finite_stats, pair)), forward[0] if gamma_only else None
+        trace = jnp.asarray([gamma_trace(g0)], jnp.float64)
+        if finite_check:
+            herm = jnp.stack((jnp.max(jnp.abs(g0 - jnp.conj(g0.T))),
+                              jnp.max(jnp.abs(g0))))
+        else:
+            herm = jnp.zeros(2, jnp.float64)
+        return jnp.concatenate((finite_stats, pair, trace, herm)), g0
     return stats
 
 
-def _canonical_coulomb_stats(operator, kgrid, *, reciprocity=True):
-    """Exact full-zone finite/reciprocity totals without a full-zone resident.
+def _canonical_coulomb_stats(operator, kgrid, *, reciprocity=True,
+                             return_gamma_checks=False):
+    """Exact full-zone finite/reciprocity/Gamma totals in one compiled program.
 
     The canonical parents remain ``V_qirr(mu_X,nu_Y)``. At most one bounded
-    q/−q panel pair is transported by the shared symmetry owner. Gamma is
-    admitted once first, so the later stats-only price sees it already live.
+    q/−q panel pair is transported by the shared symmetry owner, and the
+    ``start == 0`` panel returns ``gamma = forward[0]`` together with its
+    trace and Hermiticity residual without a second compilation.
     """
     from symmetry_maps import QirrTables, QirrOperator, q_negation_index
     from common.collectives import device_put_process_local
@@ -2609,20 +2646,6 @@ def _canonical_coulomb_stats(operator, kgrid, *, reciprocity=True):
         return tuple(device_put_process_local(a, replicated) for a in
                      (query, negative[query], start + np.arange(count) < operator.n_full))
 
-    gamma_program = _canonical_coulomb_stats_program(
-        operator.wedge_key(), mesh, 1, str(values.dtype), False, False, True)
-    gamma_args = operands(0, 1)
-    gamma_compiled = gamma_program.lower(values, *gamma_args).compile()
-    gamma_need = -agreed_chunk(-compiled_new_bytes(gamma_compiled))
-    memory.admit("canonical Coulomb Gamma view", [("Gamma", memory.priced(
-        0, "compiled canonical Gamma view", spread=gamma_need*int(mesh.size),
-        ranks=int(mesh.size)))], agreed_chunk(int(memory.room())))
-    _, gamma = gamma_compiled(values, *gamma_args)
-    jax.block_until_ready(gamma)
-    size = operator.n_full * int(values.shape[-2]) * int(values.shape[-1])
-    if not checks:
-        return (0, 0, 0., size), (0., 0.), gamma
-
     def price(count):
         program = _canonical_coulomb_stats_program(
             operator.wedge_key(), mesh, count, str(values.dtype), checks,
@@ -2637,12 +2660,24 @@ def _canonical_coulomb_stats(operator, kgrid, *, reciprocity=True):
         [(count, lambda count=count: price(count)) for count in widths],
         agreed_chunk(int(memory.room())))
     totals = np.zeros(5, np.float64)
+    gamma = None
+    vq0_trace = 0.0
+    herm = (0.0, 0.0)
     for start in range(0, n_queries, chosen):
-        result, _ = programs[chosen](values, *operands(start, chosen))
+        result, first = programs[chosen](values, *operands(start, chosen))
         numbers = np.asarray(jax.device_get(result))
+        if start == 0:
+            gamma = first
+            vq0_trace = float(numbers[5])
+            herm = (float(numbers[6]), float(numbers[7]))
+        else:
+            del first
         totals[:2] += numbers[:2]
-        totals[2:] = np.maximum(totals[2:], numbers[2:])
-    return (int(totals[0]), int(totals[1]), float(totals[2]), size), tuple(totals[3:]), gamma
+        totals[2:5] = np.maximum(totals[2:5], numbers[2:5])
+    size = operator.n_full * int(values.shape[-2]) * int(values.shape[-1])
+    out = ((int(totals[0]), int(totals[1]), float(totals[2]), size),
+           (float(totals[3]), float(totals[4])), gamma)
+    return (*out, vq0_trace, herm) if return_gamma_checks else out
 
 
 def compute_V_q(zeta_h5_path, wfn, meta, mesh_xy, cfg, mem_est=None, print_fn=print, bgw_v_grid_fn=None, sym=None, centroid_indices=None, *, write_v_file=True):

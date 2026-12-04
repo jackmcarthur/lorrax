@@ -9,7 +9,7 @@ are collective over the supplied mesh, including validation and publication.
 from __future__ import annotations
 
 import hashlib
-from functools import lru_cache
+from functools import lru_cache, partial
 from common.device_index import device_index
 from contextlib import contextmanager
 import json
@@ -478,11 +478,11 @@ def _check_factor(b, poles2, K, pending=None, device_counts=None):
 
 def _refuse_invalid(oks):
     """Refuse when any verdict in ``oks`` (host bools or replicated device scalars) is false;
-    the device ones are read back in one transfer."""
+    the device ones are read back in one batched transfer (zero extra compiles)."""
     device = [ok for ok in oks if not isinstance(ok, (bool, np.bool_))]
     good = all(bool(ok) for ok in oks if isinstance(ok, (bool, np.bool_)))
     if good and device:
-        good = bool(jnp.all(jnp.stack([jnp.asarray(ok, bool) for ok in device])))
+        good = all(bool(v) for v in jax.device_get(device))
     if not good:
         _refuse("nonfinite, unsorted/nonpositive active poles or invalid inactive sentinel")
 
@@ -632,15 +632,6 @@ def write_tangential_model(path, b, poles2, K, *, q_span, meta, tables,
         whole = device_counts if (lo, hi) == (0, header["n_q_irr"]) else None
         return _finalize_model(path, meta=meta, header=header, basis=basis, device_counts=whole)
     return header
-
-
-@lru_cache(maxsize=None)
-def _window_counts(batch, width):
-    """A digest window's counts from the model's device counts: rows ``[q0, q0 + batch)``
-    less the column start ``c0``, clipped to ``[0, width]`` (``np.clip`` of the host's)."""
-    def cut(K, q0, c0):
-        return jnp.clip(jax.lax.dynamic_slice_in_dim(K, q0, batch) - c0.astype(K.dtype), 0, width)
-    return jax.jit(cut)
 
 
 def _held_key(header):
@@ -959,23 +950,29 @@ def _model_digest(path, header, mesh, *, capacity, device_counts=None):
                 if np.any(np.diff(row[:count]) < 0):
                     _refuse("active poles are unsorted across column panels")
             hashers = [{} for _ in range(batch)]
+            local_bad = False
             for c0, c_new in _covering_windows(kmax, width):
                 c1 = c0+width
                 with timing.section('factor_read_and_validation'):
                     b = io.read_slab("factor", shape=(batch,ncan,components,width), offset=(q0,0,0,c0),
                                      partition_spec=P(None,"x",None,None))
                     counts = np.clip(active_counts-c0, 0, width)
-                    # The writer's own counts on the devices (a whole model): the window's
-                    # counts are cut there, so none crosses from the host.
-                    window = (None if device_counts is None else _window_counts(batch, width)(
-                        device_counts, device_index(mesh, q0), device_index(mesh, c0)))
-                    _check_factor(b, host_poles[:,c0:c1], counts, pending=verdicts, device_counts=window)
+                    if b.dtype != np.complex128 or host_poles[:, c0:c1].dtype != np.float64:
+                        _refuse(f"dtypes {(b.dtype, host_poles.dtype, counts.dtype)}")
+                    if np.any(counts < 0) or np.any(counts > width):
+                        _refuse("K outside factor column capacity")
+                    if not _poles_valid_host(host_poles[:, c0:c1], counts):
+                        _refuse_invalid([False])
                 with timing.section('host_digest_hashing'):
+                    active_c = np.arange(width)[None, :] < counts[:, None]
                     for shard in b.addressable_shards:
                         if shard.replica_id != 0:
                             continue
                         start = shard.index[1].start or 0
                         local = np.asarray(shard.data)
+                        if not (np.all(np.isfinite(local))
+                                and np.all(np.where(active_c[:, None, None, :], True, local == 0))):
+                            local_bad = True
                         for q in range(q_new, batch):
                             for i in range(min(local.shape[1], nmu-start)):
                                 for component in range(components):
@@ -984,19 +981,23 @@ def _model_digest(path, header, mesh, *, capacity, device_counts=None):
                                     hasher.update(np.asarray(local[q,i,component,c_new:], dtype="<c16").tobytes())
                     shard = local = None
                     del b
-            row_hash = np.zeros((batch,nmu*components,32), np.uint32)
+            row_hash = np.zeros((batch, nmu*components + 1, 32), np.uint32)
             for q in range(batch):
                 for row, hasher in hashers[q].items():
                     row_hash[q,row] = np.frombuffer(hasher.digest(), np.uint8)
+            if local_bad:
+                row_hash[0, -1, 0] = np.uint32(1)
             # Reduced once for every batch after the loop (one exchange, not one per batch).
             reduced.append((row_hash, host_poles, q_new, batch))
     if reduced:
         with timing.section('digest_reduction'):
             row_hashes = psum_replicate(np.stack([r[0] for r in reduced]), mesh)
+            if int(row_hashes[:, 0, -1, 0].sum()) > 0:
+                _refuse_invalid([False])
             # Preserve the original q-major row-hashes then poles byte stream.
             for row_hash, (_, host_poles, q_new, batch) in zip(row_hashes, reduced):
                 for q in range(q_new, batch):
-                    digest.update(row_hash[q].astype(np.uint8).tobytes())
+                    digest.update(row_hash[q, :-1].astype(np.uint8).tobytes())
                     digest.update(np.asarray(host_poles[q:q+1], dtype="<f8").tobytes())
     if verdicts:
         _refuse_invalid(verdicts)
@@ -1335,19 +1336,22 @@ def read_tangential_faces(io, q_span, *, meta, header, column_span=None, basis=N
            device_panel=max(*(totals[axis][0] for axis in orientations),
                             8*(hi-lo)*width),native_host=True,io=io)
     counts = np.clip(np.asarray(header["K"][lo:hi])-c0,0,c1-c0).astype(np.int64)
+    rep = NamedSharding(io.mesh, P())
+    counts_d = device_put_process_local_cached(counts, rep)
+    mask_d = device_put_process_local_cached(np.asarray(basis.active_mask, dtype=bool), rep)
     faces = {}
     for axis in orientations:
         spec = P(None,axis,None,"y" if axis == "x" else "x")
         b = io.read_slab("factor", shape=(hi-lo,basis.n_canonical,components,width),
                          offset=(lo,0,0,c0), valid_shape=(hi-lo,basis.n_logical,components,c1-c0),
                          partition_spec=spec)
-        faces[axis] = _live_face(basis.pack_axis(b, 1, spec=spec), counts, basis.active_mask)
+        faces[axis] = _live_face(basis.pack_axis(b, 1, spec=spec), counts_d, mask_d)
         del b
     poles = io.read_slab("poles2_ry2", shape=(hi-lo,width), offset=(lo,c0), valid_shape=(hi-lo,c1-c0), partition_spec=P())
-    return (faces.get("x"), faces.get("y"), _live_poles(poles, counts), jnp.asarray(counts))
+    return (faces.get("x"), faces.get("y"), _live_poles(poles, counts_d), counts_d)
 
 
-@jax.jit
+@partial(jax.jit, donate_argnums=(0,))
 def _live_face(b, counts, mask):
     """Zero a face's pad centroid slots and its columns past each parent's count."""
     live = (jnp.arange(b.shape[-1]) < counts[:, None])[:, None, None, :] & mask[None, :, None, None]
@@ -1627,10 +1631,15 @@ class ResidentBankPayload:
         if not self._finite:
             return
         names = sorted(self._finite)
-        flags = _flag_stack(self.mesh, len(names))(*(self._finite[n] for n in names))
+        per_field = [self._finite[n] for n in names]
+        flat = [flag for flags in per_field for flag in flags]
         self._finite.clear()
-        ok = np.asarray(flags.addressable_shards[0].data)
-        bad = [n for n, good in zip(names, ok) if not good]
+        vals = [bool(v) for v in jax.device_get(flat)]
+        bad, pos = [], 0
+        for name, flags in zip(names, per_field):
+            if not all(vals[pos:pos + len(flags)]):
+                bad.append(name)
+            pos += len(flags)
         if bad:
             _refuse(f"scratch {bad[0]} contains nonfinite values "
                     f"(resident bank {self.label}; fields {bad})")
@@ -1650,17 +1659,18 @@ class ResidentBankPayload:
                 or any(o + s > n for o, s, n in zip(offset, A.shape, stored))
                 or not A.sharding.is_equivalent_to(NamedSharding(self.mesh, self._spec(A.ndim)), A.ndim)):
             _refuse(f"resident bank {name} write must be a face-tiled full-carrier span")
-        if require_finite:
-            flag = _all_finite(self.mesh)(A)
-            prev = self._finite.get(name)
-            self._finite[name] = flag if prev is None else _both_finite(self.mesh)(prev, flag)
         # A square operator is zeroed past its logical extent, as the file
         # stores it; a direction panel is stored whole.
         logical = None if name.startswith("line_") else self._logical[name][-1]
         if self.memory_kind == "device":
-            self._fields[name] = _resident_update(self.mesh, len(stored), logical)(
+            updated, ok = _resident_update(self.mesh, len(stored), logical, bool(require_finite))(
                 store, A, self._lead(offset))
+            self._fields[name] = updated
+            if require_finite:
+                self._finite.setdefault(name, []).append(ok)
             return
+        if require_finite:
+            self._finite.setdefault(name, []).append(_all_finite(self.mesh)(A))
         if logical is not None:
             A = _resident_mask(self.mesh, A.ndim, logical)(A)
         nq, q0, span = stored[0], offset[0], A.shape[0]
@@ -1717,26 +1727,19 @@ class ResidentBankPayload:
 @lru_cache(maxsize=None)
 def _all_finite(mesh):
     """``all(isfinite(a))`` as a replicated device bool (no host read)."""
-    return jax.jit(lambda a: jnp.all(jnp.isfinite(a)), out_shardings=NamedSharding(mesh, P()))
-
-
-@lru_cache(maxsize=None)
-def _both_finite(mesh):
-    return jax.jit(jnp.logical_and, out_shardings=NamedSharding(mesh, P()))
-
-
-@lru_cache(maxsize=None)
-def _flag_stack(mesh, n):
-    """``n`` replicated device bools -> one replicated vector (one host read)."""
-    return jax.jit(lambda *flags: jnp.stack(flags), out_shardings=NamedSharding(mesh, P()))
+    def check_finite(a):
+        return jnp.all(jnp.isfinite(a))
+    return jax.jit(check_finite, out_shardings=NamedSharding(mesh, P()))
 
 
 @lru_cache(maxsize=None)
 def _tier_tiles(mesh, shape, k):
     """A face-tiled field span → its tiles ``[q, 1, R, C]`` for lead index ``k`` (``None``: 3-D)."""
     spec = NamedSharding(mesh, P(None, None, "x", "y"))
-    take = (lambda a: a[:, None]) if k is None else (lambda a: a[:, k][:, None])
-    return jax.jit(take, out_shardings=spec)
+
+    def take_tile(a):
+        return a[:, None] if k is None else a[:, k][:, None]
+    return jax.jit(take_tile, out_shardings=spec)
 
 
 @lru_cache(maxsize=None)
@@ -1744,9 +1747,13 @@ def _tier_lead(mesh, ndim, n):
     """A tier read ``[n·q, 1, R, C]`` (lead-major runs) → the face span ``[q, (n,), R, C]``."""
     spec = NamedSharding(mesh, P(*((None,) * (ndim - 2)), "x", "y"))
     if ndim == 3:
-        return jax.jit(lambda run: run[:, 0], out_shardings=spec)
-    return jax.jit(lambda run: jnp.swapaxes(run.reshape((n, -1) + run.shape[2:]), 0, 1),
-                   out_shardings=spec)
+        def squeeze_lead(run):
+            return run[:, 0]
+        return jax.jit(squeeze_lead, out_shardings=spec)
+
+    def unflatten_lead(run):
+        return jnp.swapaxes(run.reshape((n, -1) + run.shape[2:]), 0, 1)
+    return jax.jit(unflatten_lead, out_shardings=spec)
 
 
 def _resident_zeros(mesh, shape):
@@ -1763,21 +1770,26 @@ def _logical_mask(value, logical):
 def _resident_mask(mesh, ndim, logical):
     """Zero past the logical extent as the file stores it (host-tier writes)."""
     spec = NamedSharding(mesh, P(*((None,) * (ndim - 2)), "x", "y"))
-    return jax.jit(lambda value: _logical_mask(value, logical), out_shardings=spec)
+
+    def mask_logical(value):
+        return _logical_mask(value, logical)
+    return jax.jit(mask_logical, out_shardings=spec)
 
 
 @lru_cache(maxsize=None)
-def _resident_update(mesh, ndim, logical):
-    """In-place span update; zero past the logical extent as the file stores it."""
+def _resident_update(mesh, ndim, logical, check_finite=False):
+    """In-place span update fused with optional finiteness check; zero past logical extent."""
     spec = NamedSharding(mesh, P(*((None,) * (ndim - 2)), "x", "y"))
+    rep = NamedSharding(mesh, P())
 
     def update(store, value, lead):
+        ok = jnp.all(jnp.isfinite(value)) if check_finite else jnp.asarray(True)
         if logical is not None:
             value = _logical_mask(value, logical)
         zero = jnp.zeros((), lead.dtype)
         start = tuple(lead[i] for i in range(ndim - 2)) + (zero, zero)
-        return jax.lax.dynamic_update_slice(store, value, start)
-    return jax.jit(update, donate_argnums=(0,), out_shardings=spec)
+        return jax.lax.dynamic_update_slice(store, value, start), ok
+    return jax.jit(update, donate_argnums=(0,), out_shardings=(spec, rep))
 
 
 @lru_cache(maxsize=None)
@@ -1929,8 +1941,10 @@ def _model_pole_block(mesh, shape, kmax):
 @lru_cache(maxsize=None)
 def _model_concat(mesh, ndim):
     spec = P(None, "x", None, "y") if ndim == 4 else P()
-    return jax.jit(lambda *blocks: jnp.concatenate(blocks, axis=0),
-                   out_shardings=NamedSharding(mesh, spec))
+
+    def concat_blocks(*blocks):
+        return jnp.concatenate(blocks, axis=0)
+    return jax.jit(concat_blocks, out_shardings=NamedSharding(mesh, spec))
 
 
 @lru_cache(maxsize=None)
@@ -2708,15 +2722,17 @@ def _bank_face_to_batch(mesh, ndim):
 @lru_cache(maxsize=None)
 def _bank_stack_rows(mesh, spec):
     """Concatenate per-parent reads on the replicated leading axis, pinned to their layout."""
-    return jax.jit(lambda rows: jnp.concatenate(rows, axis=0),
-                   out_shardings=NamedSharding(mesh, spec))
+    def stack_rows(rows):
+        return jnp.concatenate(rows, axis=0)
+    return jax.jit(stack_rows, out_shardings=NamedSharding(mesh, spec))
 
 
 @lru_cache(maxsize=None)
 def _bank_concat_columns(mesh, spec):
     """Retain the bank column join for each mesh and output layout."""
-    return jax.jit(lambda *values: jnp.concatenate(values, axis=-1),
-                   out_shardings=NamedSharding(mesh, spec))
+    def concat_cols(*values):
+        return jnp.concatenate(values, axis=-1)
+    return jax.jit(concat_cols, out_shardings=NamedSharding(mesh, spec))
 
 
 @lru_cache(maxsize=None)

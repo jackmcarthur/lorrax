@@ -64,10 +64,8 @@ from common.device_index import device_index  # noqa: E402,F401  (re-exported)
 
 @lru_cache(maxsize=None)
 def _point_table(mesh_xy, points):
-    """The recipe's sample points ``z[sample_id]`` (complex128, replicated): a compiled constant,
-    made once per (mesh, recipe points)."""
-    table = np.asarray(points, np.complex128)
-    return jax.jit(lambda: jnp.asarray(table), out_shardings=NamedSharding(mesh_xy, P()))()
+    """The recipe's sample points ``z[sample_id]`` (complex128, replicated), placed once."""
+    return replicated(mesh_xy)(np.asarray(points, np.complex128))
 
 
 def sample_points(mesh_xy, recipe):
@@ -140,8 +138,23 @@ def _round_kernels(mesh, layout="batch"):
             a, d = sample(w, j), sample(dw, j)
             if conjugate:
                 a, d = adjoint(a), adjoint(d)
-            return mm(a,x), mm(d,x) * _node_scale(zs, jz, scale)
+            return mm(a, x), mm(d, x) * _node_scale(zs, jz, scale)
         return program(body, (batch, batch, rep, batch, rep, rep), (batch, batch))
+
+    @lru_cache(maxsize=None)
+    def act_pair(ordered):
+        """Fused forward + conjugate-output state actions reading W and dW once."""
+        s0 = (2, False) if ordered else None
+        s1 = (2, True) if ordered else None
+
+        def body(w, dw, j, x, zs, jz):
+            a, d = sample(w, j), sample(dw, j)
+            o0 = mm(a, x)
+            a0 = mm(d, x) * _node_scale(zs, jz, s0)
+            o1 = mm(adjoint(a), o0)
+            a1 = mm(adjoint(d), o0) * _node_scale(zs, jz, s1)
+            return o0, a0, o1, a1
+        return program(body, (batch, batch, rep, batch, rep, rep), (batch,) * 4)
 
     @lru_cache(maxsize=None)
     def minus_q_partner(flags):
@@ -169,18 +182,25 @@ def _round_kernels(mesh, layout="batch"):
         herm = lambda a: (a + adjoint(a)) / 2
         return herm(mm(o,o,transb="C")), herm(mm(rest,rest,transb="C"))
 
-    column = program(lambda q, e: jax.lax.dynamic_index_in_dim(q, e, axis=1, keepdims=False), (batch, rep), batch)
+    def _select_column(q, e):
+        return jax.lax.dynamic_index_in_dim(q, e, axis=1, keepdims=False)
+
+    column = program(_select_column, (batch, rep), batch)
 
     @lru_cache(maxsize=None)
     def columns(count):
         # Every field of a stored panel stack [.., F, n, r] in one program, not one call per field.
-        return program(lambda q: tuple(q[:, i] for i in range(count)), (batch,), (batch,) * count)
+        def split_cols(q):
+            return tuple(q[:, i] for i in range(count))
+        return program(split_cols, (batch,), (batch,) * count)
+
     @lru_cache(maxsize=None)
     def interleave(count):
         # ``count`` stacks [P, ..] -> [P * count, ..], slot-major (row s * count + e): each rank
         # stacks its own slots' rows, so a batch-layout eigh sees all of them at once.
-        return program(lambda *a: jnp.stack(a, axis=1).reshape((-1,) + a[0].shape[1:]),
-                       (batch,) * count, batch)
+        def _interleave(*a):
+            return jnp.stack(a, axis=1).reshape((-1,) + a[0].shape[1:])
+        return program(_interleave, (batch,) * count, batch)
 
     @lru_cache(maxsize=None)
     def deinterleave(count):
@@ -189,14 +209,27 @@ def _round_kernels(mesh, layout="batch"):
             a = a.reshape((-1, count) + a.shape[1:])
             return tuple(a[:, e] for e in range(count))
         return program(split, (batch,), (batch,) * count)
-    apply = program(lambda m, q: mm(m,q), (batch, batch), batch)
-    negative_hermitian = program(lambda a: -(a + adjoint(a)) / 2, (batch,), batch)
-    hermitian = program(lambda a: (a + adjoint(a)) / 2, (batch,), batch)
+
+    def _apply(m, q):
+        return mm(m, q)
+
+    def _neg_herm(a):
+        return -(a + adjoint(a)) / 2
+
+    def _herm(a):
+        return (a + adjoint(a)) / 2
+
+    def _stack_axis1(*a):
+        return jnp.stack(a, axis=1)
+
     return SimpleNamespace(
-        take=take, column=column, columns=columns, negative_hermitian=negative_hermitian,
-        hermitian=hermitian, interleave=interleave, deinterleave=deinterleave,
-        minus_q_partner=minus_q_partner, act=act, apply=apply,
-        stack=program(lambda *a:jnp.stack(a,axis=1),batch,batch),
+        take=take, column=column, columns=columns,
+        negative_hermitian=program(_neg_herm, (batch,), batch),
+        hermitian=program(_herm, (batch,), batch),
+        interleave=interleave, deinterleave=deinterleave,
+        minus_q_partner=minus_q_partner, act=act, act_pair=act_pair,
+        apply=program(_apply, (batch, batch), batch),
+        stack=program(_stack_axis1, batch, batch),
         dedupe=program(dedupe, (batch, batch), (batch, batch)))
 
 
@@ -320,8 +353,9 @@ def _rsvd_batch_kernel(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_STEPS)
                  + 1j * jax.random.normal(k2, (n, ell), dtype=jnp.float64)) / jnp.sqrt(2.0)
         qr_batch = jax.vmap(lambda a: jnp.linalg.qr(a, mode="reduced"))
         v, _ = qr_batch(jnp.matmul(wh, jnp.matmul(w, omega[None])))
-        for _ in range(n_power - 1):
-            v, _ = qr_batch(jnp.matmul(wh, jnp.matmul(w, v)))
+        v = jax.lax.fori_loop(
+            0, n_power - 1,
+            lambda _, v_cur: qr_batch(jnp.matmul(wh, jnp.matmul(w, v_cur)))[0], v)
         _, r_mat = qr_batch(jnp.matmul(w, v))
         _, s_loc, vh_r = jax.vmap(lambda a: jnp.linalg.svd(a, full_matrices=False))(r_mat)
         v_loc = jnp.matmul(v, jnp.conj(jnp.swapaxes(vh_r, -1, -2)))
@@ -416,8 +450,9 @@ def _rsvd_face_kernel(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_STEPS):
             _probe_local, mesh=mesh, in_specs=(P(None, "x", "y"),),
             out_specs=P(None, "x", "y"), check_vma=False)(w)
         v = _ortho(mm(w, mm(w, omega), transa="C"))
-        for _ in range(n_power - 1):
-            v = _ortho(mm(w, mm(w, v), transa="C"))
+        v = jax.lax.fori_loop(
+            0, n_power - 1,
+            lambda _, v_cur: _ortho(mm(w, mm(w, v_cur), transa="C")), v)
         y = mm(w, v)
         gy = shard_map(
             _gather_small, mesh=mesh, in_specs=(P(None, "x", "y"),),
@@ -549,8 +584,11 @@ def _select(k, W, entries, kind, index, recipe, *, real, eigh_plan, column_exten
     """
     spectral_rows = None if is_face_stack(W) else real
     tol = recipe["multiplet_relative_tolerance"]
-    # A one-sample stack [.., n, n] is its own selection stack (no copy); Q is then [.., n, r].
-    stack = W if W.ndim == 3 and len(entries) == 1 else k.take(tuple(index[sid] for sid, _ in entries))(W)
+    rows = tuple(index[sid] for sid, _ in entries)
+    # A one-sample stack or identity sample order needs no take copy/compile.
+    stack = (W if (W.ndim == 3 and len(entries) == 1)
+             or (W.ndim == 4 and rows == tuple(range(W.shape[1])))
+             else k.take(rows)(W))
     if kind == "line":
         return _randomized_right_singular_vectors(
             stack, recipe["direction_cutoff"], eigh_plan=eigh_plan, column_extent=column_extent,
@@ -589,6 +627,11 @@ def _sample_states(k, W, dW, j, z, kind, direction, widths, recipe, *, ordered, 
     """
     states, flags, counts = [], [], []
     s = z if ordered else z ** 2
+    if (prepared is None and (ordered or kind == "line") and s.imag != 0
+            and not (ordered and (kind == "imaginary" or s.real == 0))):
+        o0, a0, o1, a1 = k.act_pair(bool(ordered))(W, dW, j, direction, points, jz)
+        return ([(s, direction, o0, a0), (s.conjugate(), o0, o1, a1)],
+                [False, True], [widths, widths])
     for conjugate in ((False, True) if (ordered or kind == "line") and s.imag != 0 else (False,)):
         state_widths = widths
         if prepared is not None and not conjugate:
@@ -707,8 +750,15 @@ def selection_layout(mesh, execution, nq):
     """
     from gw.tangential_local import batch_stack_to_face
     face4 = NamedSharding(mesh, P(None, None, "x", "y"))
-    stack = jax.jit(lambda *fields: jnp.stack(fields, axis=1)[:nq], out_shardings=face4)
-    axis = jax.jit(lambda a: a[:, None], out_shardings=(
+
+    def stack_fields(*fields):
+        return jnp.stack(fields, axis=1)[:nq]
+
+    def expand_sample_axis(a):
+        return a[:, None]
+
+    stack = jax.jit(stack_fields, out_shardings=face4)
+    axis = jax.jit(expand_sample_axis, out_shardings=(
         face4 if execution == "face" else NamedSharding(mesh, P(("x", "y"), None, None, None))))
     if execution == "face":
         return (lambda a: a), axis, stack
@@ -880,7 +930,10 @@ def _padding_mask(mesh, active):
     # Elementwise, so the output keeps the input's layout: a face stack, or
     # a stack the Dyson pair left in the batch layout.
     keep = np.asarray(active)
-    return jax.jit(lambda a: jnp.where(jnp.asarray(keep)[:, None] & jnp.asarray(keep)[None, :], a, 0))
+
+    def apply_mask(a):
+        return jnp.where(jnp.asarray(keep)[:, None] & jnp.asarray(keep)[None, :], a, 0)
+    return jax.jit(apply_mask)
 
 
 def line_panel_states(panels, counts, recipe, *, sid, ordered, mesh_xy):
@@ -1085,7 +1138,9 @@ def _times_zero(a):
 @lru_cache(maxsize=None)
 def _cut_columns(sharding, shape, width):
     """The leading ``width`` columns of a stack (its zero tail dropped), on its own sharding."""
-    return jax.jit(lambda a: a[..., :width], out_shardings=sharding)
+    def cut_cols(a):
+        return a[..., :width]
+    return jax.jit(cut_cols, out_shardings=sharding)
 
 
 def _round_partner_directions(q, output, cutoff, *, real, kernels, eigh_plan, column_extent, tol):

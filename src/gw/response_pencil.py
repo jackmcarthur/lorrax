@@ -75,20 +75,83 @@ def _pencil(zps, columns, padding, step, *, size, rank):
     return w[::-1][:rank], jnp.conj(top[:size].T)@(shifted.reshape(size, -1)@q)@top[size:]
 
 
+def _bucket_extent(n: int) -> int:
+    """Power-of-2 bucket >= n (floor 256) so ragged pencils share one XLA executable."""
+    return max(256, 1 << (max(1, int(n)) - 1).bit_length())
+
+
+def _use_bucketed_pencil() -> bool:
+    """Power-of-2 bucketing on non-ROCm legs (rocSOLVER zheevd fails on padded dilations)."""
+    import lxkit
+    return lxkit.device_vendor(jax.devices()[0]) != "amd"
+
+
+def _pencil_bucketed(zp_flat, col_flat, pole_id, live_col, size_val, padding, step,
+                     *, size_buck, m_buck, max_rank):
+    """Bucketed ``(s[:max_rank], shift[max_rank, max_rank])`` with distinct negative sentinels."""
+    from distrib_la import eigh_local
+    rows = jnp.arange(size_buck, dtype=jnp.float64)[:, None]
+    row_live = jnp.arange(size_buck, dtype=jnp.int32)[:, None] < size_val
+    valid = row_live & live_col[None, :]
+    base = -padding + (rows + col_flat[None, :]) * step
+    block = jnp.where(valid, 1.0 / (base - zp_flat[None, :]), 0.0)
+    col_norm2 = jnp.sum(jnp.real(block * jnp.conj(block)), axis=0)
+    pole_norm2 = jnp.zeros((m_buck,), jnp.float64).at[pole_id].add(col_norm2)
+    scale = jnp.where(live_col, 1.0 / jnp.sqrt(jnp.where(live_col, pole_norm2[pole_id], 1.0)), 0.0)
+    shifted = jnp.where(valid, scale[None, :] / (base + step - zp_flat[None, :]), 0.0)
+    hh = jnp.conj(scale[None, :] * block).T                                   # (m_buck, size_buck)
+    q, r = jnp.linalg.qr(hh, mode="reduced")
+    k = r.shape[0]
+    col_live_k = jnp.arange(k, dtype=jnp.int32)[None, :] < size_val
+    a = jnp.where(row_live & col_live_k, jnp.conj(r.T), 0.0)                  # R^H: size_buck x k
+    dim = size_buck + k
+    dilation = jnp.zeros((dim, dim), a.dtype)
+    dilation = dilation.at[:size_buck, size_buck:].set(a).at[size_buck:, :size_buck].set(jnp.conj(a.T))
+    # Decouple padded rows/cols of the dilation with strictly negative distinct
+    # diagonal sentinels so unused rows never pollute the top singular subspace.
+    frob = jnp.sqrt(jnp.sum(jnp.real(a * jnp.conj(a)))) + 1.0
+    idx = jnp.arange(dim, dtype=jnp.float64)
+    sentinel = -frob * (1.0 + (idx + 1.0) / float(dim))
+    live_dim = jnp.concatenate([row_live[:, 0], col_live_k[0]])
+    dilation = dilation.at[jnp.arange(dim), jnp.arange(dim)].set(
+        jnp.where(live_dim, 0.0, sentinel).astype(a.dtype))
+    w, v = eigh_local(dilation)
+    top = math.sqrt(2.) * v[:, ::-1][:, :max_rank]
+    return w[::-1][:max_rank], jnp.conj(top[:size_buck].T) @ (shifted @ q) @ top[size_buck:]
+
+
 _PROGRAMS: dict = {}
 
 
-def _program(shape):
-    """The jitted program of ``(size, poles, columns)`` and its abstract arguments."""
-    if shape not in _PROGRAMS:
+def _compile_key(shape):
+    """Deduplication key for ``(size, poles, columns)``: power-of-2 bucket on CUDA, exact on ROCm."""
+    size, poles, columns = (int(v) for v in shape)
+    if not _use_bucketed_pencil():
+        return ("exact", size, poles, columns)
+    return ("bucket", _bucket_extent(size), _bucket_extent(poles * columns))
+
+
+def _program(key):
+    """The jitted program of ``key`` and its abstract arguments."""
+    if key not in _PROGRAMS:
         from minimax import RESPONSE_RULE_CAPACITY
-        size, poles, columns = shape
-        rank = min(RESPONSE_RULE_CAPACITY, poles*columns, size)
         S = jax.ShapeDtypeStruct
-        _PROGRAMS[shape] = (jax.jit(partial(_pencil, size=size, rank=rank)),
-                            (S((poles,), jnp.complex128), S((columns,), jnp.int64),
-                             S((), jnp.float64), S((), jnp.float64)))
-    return _PROGRAMS[shape]
+        if key[0] == "exact":
+            _, size, poles, columns = key
+            rank = min(RESPONSE_RULE_CAPACITY, poles*columns, size)
+            _PROGRAMS[key] = (jax.jit(partial(_pencil, size=size, rank=rank)),
+                              (S((poles,), jnp.complex128), S((columns,), jnp.int64),
+                               S((), jnp.float64), S((), jnp.float64)))
+        else:
+            _, size_buck, m_buck = key
+            max_rank = min(RESPONSE_RULE_CAPACITY, m_buck, size_buck)
+            _PROGRAMS[key] = (
+                jax.jit(partial(_pencil_bucketed, size_buck=size_buck,
+                                m_buck=m_buck, max_rank=max_rank)),
+                (S((m_buck,), jnp.complex128), S((m_buck,), jnp.float64),
+                 S((m_buck,), jnp.int32), S((m_buck,), jnp.bool_),
+                 S((), jnp.int32), S((), jnp.float64), S((), jnp.float64)))
+    return _PROGRAMS[key]
 
 
 #: Shift pencils at or below this row extent run directly on host SciPy
@@ -113,15 +176,18 @@ class DevicePencils:
         """Compile the large ``(size, poles, columns)`` shapes not yet compiled, in order.
 
         Shapes with ``size <= _HOST_PENCIL_MAX_SIZE`` run on host SciPy with
-        zero XLA compiles. Every rank must call this with the same shapes at
-        the same point of its program: each compiled shape takes one compile
-        request number (INVARIANTS 21). Returns the number of compiles requested."""
+        zero XLA compiles. On non-ROCm legs, shapes are deduplicated into
+        power-of-2 ``(size, poles * columns)`` buckets so ragged geometries
+        share one compiled executable. Every rank must call this with the same
+        shapes at the same point of its program (INVARIANTS 21). Returns the
+        number of compiles requested."""
         from common.jax_compile_cache import compile_ahead
-        todo = [s for s in dict.fromkeys(tuple(map(int, s)) for s in shapes)
-                if s[0] > _HOST_PENCIL_MAX_SIZE and s not in self._ready]
-        for shape in todo:
-            fn, avals = _program(shape)
-            self._ready[shape] = compile_ahead(fn, *avals)
+        keys = [_compile_key(s) for s in (tuple(map(int, x)) for x in shapes)
+                if s[0] > _HOST_PENCIL_MAX_SIZE]
+        todo = [k for k in dict.fromkeys(keys) if k not in self._ready]
+        for key in todo:
+            fn, avals = _program(key)
+            self._ready[key] = compile_ahead(fn, *avals)
         return len(todo)
 
     def executable_bytes(self):
@@ -165,7 +231,8 @@ class DevicePencils:
                 yield s_out, shift
             return
         shape = (size, len(zps), len(columns))
-        if shape not in self._ready:
+        key = _compile_key(shape)
+        if key not in self._ready:
             if jax.process_count() > 1:
                 raise ValueError(
                     f"GATE response_pencil_prepared: pencil shape {shape} (size, poles, columns) "
@@ -173,21 +240,49 @@ class DevicePencils:
                     f"cross-rank compile agreement (INVARIANTS 21). Prepare every node's "
                     f"pencil_shapes first.")
             self.prepare([shape])
-        run = self._ready[shape].result()
+        run = self._ready[key].result()
         # Attempts belong to individual processes after collective prepare.
         # Eager jnp.asarray would compile a conversion only on that owner,
         # while idle peers already wait in the rule-result gather.
         device = jax.local_devices()[0]
-        zd = jax.device_put(np.asarray(zps, np.complex128), device)
-        cd = jax.device_put(np.asarray(columns, np.int64), device)
+        from minimax import RESPONSE_RULE_CAPACITY
+        rank = min(RESPONSE_RULE_CAPACITY, len(zps) * len(columns), size)
+        if key[0] == "exact":
+            zd = jax.device_put(np.asarray(zps, np.complex128), device)
+            cd = jax.device_put(np.asarray(columns, np.int64), device)
 
-        def launch(padding, step):
-            return run(zd, cd, jax.device_put(np.float64(padding), device),
-                       jax.device_put(np.float64(step), device))
+            def launch(padding, step):
+                return run(zd, cd, jax.device_put(np.float64(padding), device),
+                           jax.device_put(np.float64(step), device))
+        else:
+            _, _, m_buck = key
+            zps_arr = np.asarray(zps, np.complex128)
+            cols_arr = np.asarray(columns, np.float64)
+            n_p, n_c = len(zps_arr), len(cols_arr)
+            m = n_p * n_c
+            zp_flat = np.full(m_buck, 1.0j, dtype=np.complex128)
+            zp_flat[:m] = np.repeat(zps_arr, n_c)
+            col_flat = np.zeros(m_buck, dtype=np.float64)
+            col_flat[:m] = np.tile(cols_arr, n_p)
+            pole_id = np.zeros(m_buck, dtype=np.int32)
+            pole_id[:m] = np.repeat(np.arange(n_p, dtype=np.int32), n_c)
+            live_col = np.zeros(m_buck, dtype=bool)
+            live_col[:m] = True
+            zp_d = jax.device_put(zp_flat, device)
+            col_d = jax.device_put(col_flat, device)
+            pid_d = jax.device_put(pole_id, device)
+            live_d = jax.device_put(live_col, device)
+            size_d = jax.device_put(np.int32(size), device)
+
+            def launch(padding, step):
+                return run(zp_d, col_d, pid_d, live_d, size_d,
+                           jax.device_put(np.float64(padding), device),
+                           jax.device_put(np.float64(step), device))
         ahead = launch(*steps[0])
         for j in range(len(steps)):
             now, ahead = ahead, (launch(*steps[j + 1]) if j + 1 < len(steps) else None)
             s, shift = jax.device_get(now)                  # the one read of this geometry
+            s, shift = s[:rank], shift[:rank, :rank]
             if not (np.isfinite(s).all() and np.isfinite(shift).all()):
                 raise ValueError(
                     f"GATE response_pencil_finite: the device shift pencil of geometry {j} "
