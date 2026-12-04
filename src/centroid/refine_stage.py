@@ -1,0 +1,366 @@
+"""The Coulomb refinement stage of the centroid selection (``kmeans_cli --refine coulomb``).
+
+The physics, in order (B_DESIGN sections 1-8; the paper's Eqs. 3-8):
+
+1. the wavefunction file must be usable: the full uniform k grid (:func:`grid_kpoints`), one occupied band count
+   at every k (:func:`occupied_count`), the charge channel (:func:`require_charge_channel`);
+2. ``v_q(G)``: the bare Coulomb kernel of the GW run, slab truncation included, from the production V_q builder
+   with the deck's Coulomb keys (:func:`coulomb_table`); a key the refinement cannot honour refuses by name;
+3. one q per star with its multiplicity, from the operations the symmetry service certifies for the GW q-grid
+   reduction of the selection (:func:`q_stars`);
+4. Coulomb-coloured probes ``sum_p |xi_p(G)|^2 = v_q(G)`` (``refine_probes.draw_probes``), projected on the pair
+   densities of the band windows (``refine_probes.project_probes``);
+5. L-BFGS descent of ``J = 1/2 (J_v + J_x)`` over the reduced orbit variables, every trial on the fine invariant
+   lattice (``refine_descent.refine_points`` with ``refine_objective.value_and_grad``);
+6. the closure verdict of the RESULT under the wavefunction's operations, by the service, before anything is written.
+
+Host side (L1): no ``jax.sharding`` here; the mesh programs are ``refine_objective`` and ``refine_probes``.
+"""
+from __future__ import annotations
+
+import numpy as np
+
+N_DETERMINISTIC_PROBES = 1      # the largest v_q(G) (the head at q = 0) carried exactly; B_DESIGN section 9
+STOP_RULE = (5, 0.03)           # (iterates, relative decrease of J): speed campaign's default, notes/O.md line 1
+RIDGE_REL = 1e-9                # lambda_q = RIDGE_REL tr(G_q) / N; inherited, tuned by nothing (B_DESIGN 9, 12)
+
+
+def _refuse(name: str, got: str, want: str, why: str, fix: str):
+    raise ValueError(f"GATE {name}: got: {got}; want: {want}; why: {why}; fix: {fix}")
+
+
+def grid_kpoints(kpts_stored, kgrid, shift) -> np.ndarray:
+    """The exact nodes ``(i + shift) / kgrid`` of the uniform grid that the stored k list is, in the stored order.
+
+    ``kpts_stored (n_k, 3)`` crystal coordinates as the file has them (often rounded to nine digits); ``kgrid (3,)``
+    ints; ``shift (3,)`` in grid steps.  Returns ``(n_k, 3) float64``.  A stored k is IDENTIFIED with its nearest
+    node, in the same reciprocal-lattice image as stored (the wavefunction loader pairs every k with its own G list,
+    so wrapping k into [0, 1) here would shift its Miller indices); the list is accepted iff that map, taken modulo
+    the grid, is a bijection onto the whole grid (an integer test).  With exact nodes
+    ``k + q - k[kq]`` is an exact integer vector, which the probe projection and the Fourier series of the probe
+    couplings need.  Refuses ``GATE refine_wfn_kgrid`` otherwise.
+    """
+    k = np.asarray(kpts_stored, dtype=np.float64).reshape(-1, 3)
+    n = np.asarray(kgrid, dtype=np.int64)
+    s = np.asarray(shift, dtype=np.float64)
+    node = np.rint(k * n - s).astype(np.int64)          # NOT wrapped: the loader pairs each k with its own G list
+    idx = node % n
+    keys, counts = np.unique(np.ravel_multi_index(tuple(idx.T), tuple(n)), return_counts=True)
+    if len(k) != int(n.prod()) or keys.size != len(k):
+        twice = np.unravel_index(keys[counts > 1][:1], tuple(n)) if np.any(counts > 1) else None
+        got = (f"{len(k)} k-points on {keys.size} distinct nodes"
+               + (f" (node {[int(v[0]) for v in twice]} is stored more than once)" if twice else ""))
+        _refuse("refine_wfn_kgrid", got, f"each of the {int(n.prod())} nodes of the {n.tolist()} grid with shift "
+                f"{s.tolist()} exactly once", "pair densities couple k to k + q, and both must be nodes of one "
+                "uniform grid", "write the wavefunctions on the full uniform grid, or use --refine none")
+    return (node + s) / n
+
+
+def occupied_count(occupations) -> int:
+    """Number of occupied bands, the same at every k: the projector ``D`` of the exchange term ``J_x``.
+
+    ``occupations (..., n_k, n_band)`` as the file stores them.  Refuses ``GATE refine_occupations`` unless every
+    entry is 0 or 1 and every k (and spin) fills the same lowest bands: with smeared or k-dependent filling
+    ``D`` is not a projector on a band window and ``J_x`` as defined is not the exchange residual.
+    """
+    occ = np.asarray(occupations, dtype=np.float64)
+    occ = occ.reshape(-1, occ.shape[-1])
+    count = int(round(float(occ[0].sum())))
+    want = np.arange(occ.shape[-1]) < count
+    bad = np.flatnonzero(np.any(occ != want[None, :], axis=1))
+    if bad.size:
+        _refuse("refine_occupations", f"k-point {int(bad[0])} with occupations {occ[bad[0]].tolist()}",
+                f"the lowest {count} bands filled (occupation exactly 1) at every k, as at the first",
+                "J_x is the exchange residual of an occupied band window", "use --refine none for a metal or a "
+                "smeared calculation")
+    return count
+
+
+def require_charge_channel(density_mode: str) -> None:
+    """Refuse ``GATE refine_density_mode`` for the transverse (current) set: the objective is the Coulomb energy of
+    the fit residual of CHARGE pair densities."""
+    if density_mode != "scalar":
+        _refuse("refine_density_mode", f"--density-mode {density_mode}", "--density-mode scalar",
+                "the Coulomb objective is defined for charge pair densities; the transverse set has another kernel",
+                "use --refine none for the transverse set")
+
+
+def coulomb_table(deck, wfn, qpts, miller) -> np.ndarray:
+    """``v_q(G)`` of the GW run at the crystal ``q + G``: ``(n_q, n_g) float64``, Ry / Omega (bohr^-3 Ry).
+
+    ``deck``: the GW deck (``gw.gw_config.read_lorrax_input``); ``wfn``: the loader (``blat``, ``bvec``,
+    ``cell_volume``, ``ecutwfc``, ``kgrid``); ``qpts (n_q, 3)`` crystal; ``miller (n_g, 3)`` int signed.
+
+    The table is the production one: ``gw.compute_vcoul.compute_v_q_per_G`` (the ``vcoul`` service's
+    ``v_qG_table`` for the deck's ``sys_dim``: 3 bulk ``8 pi / |q+G|^2``, 2 the Ismail-Beigi slab
+    ``8 pi / |q+G|^2 [1 - exp(-z_c |q+G|_xy) cos(z_c (q+G)_z)]``, ``z_c = pi / b3_z``), masked at
+    ``bare_coulomb_cutoff`` (``ecutwfc`` when unset), with the mini-BZ head-slot value of
+    ``gw.v_q_g_flat.v_head_fn_in_V`` at every q != 0 (``mc_average_vcoul_body``, 3D only), exactly as
+    ``compute_all_V_q_g_flat`` builds it.  The one slot that table leaves at zero, ``q + G = 0``, is a separate
+    rank-1 term in GW with the bare head ``vhead`` (deck) or the kernel's own q -> 0 cell average
+    (``q0_average``: Sobol + optional analytic sphere in 3D, the exact Wigner-Seitz polygon on a slab); it is
+    given that value / Omega here, so the head pair densities weigh in J as they do in Sigma_x; with
+    ``head_correction = off`` (no Gamma contribution in the run) it stays zero, as in the run.
+
+    Refuses ``GATE refine_coulomb_settings`` for a deck setting this kernel does not reproduce: no deck,
+    ``sys_dim`` other than 2 or 3, ``use_bgw_vcoul``, ``mc_average_placement`` other than ``off``,
+    ``bgw_metal_q0_treatment`` other than ``exact``.  A global factor of the kernel cancels in J; its shape
+    does not.
+    """
+    if deck is None:
+        _refuse("refine_coulomb_settings", "no GW deck (-i)", "the deck the GW run will read",
+                "J weighs the fit residual by the Coulomb kernel of that run (sys_dim, bare_coulomb_cutoff, "
+                "mc_average_vcoul_body, vhead), which only the deck names", "pass -i <deck>, or use --refine none")
+    sys_dim = deck.get("sys_dim")
+    unsupported = [f"{key} = {deck.get(key)}" for key, want in (
+        ("use_bgw_vcoul", False), ("mc_average_placement", "off"), ("bgw_metal_q0_treatment", "exact"))
+        if str(deck.get(key, want)).strip().lower() != str(want).lower()]
+    if sys_dim is None or int(sys_dim) not in (2, 3) or unsupported:
+        got = (f"sys_dim = {sys_dim}" if sys_dim is None or int(sys_dim) not in (2, 3)
+               else ", ".join(unsupported))
+        _refuse("refine_coulomb_settings", got, "sys_dim 2 or 3, use_bgw_vcoul = false, mc_average_placement = off, "
+                "bgw_metal_q0_treatment = exact", "the refinement weighs by the kernel GW builds itself; a kernel "
+                "read from a BerkeleyGW file or moved onto the W head channel is not that kernel",
+                "use --refine none for this deck")
+    sys_dim = int(sys_dim)
+    from gw.compute_vcoul import compute_v_q_per_G
+    from gw.v_q_g_flat import v_head_fn_in_V
+    from vcoul import CoulombGeometry, get_kernel
+
+    try:
+        return _coulomb_values(deck, wfn, qpts, miller, int(sys_dim), compute_v_q_per_G, v_head_fn_in_V,
+                               CoulombGeometry, get_kernel)
+    except ValueError as err:
+        if str(err).startswith("GATE "):
+            raise
+        _refuse("refine_coulomb_settings", f"the Coulomb service refused this deck and cell: {err}",
+                "a kernel the service builds for this cell", "J weighs by the kernel GW builds",
+                "fix the deck or cell as the message says, or use --refine none")
+
+
+def _coulomb_values(deck, wfn, qpts, miller, sys_dim, compute_v_q_per_G, v_head_fn_in_V, CoulombGeometry,
+                    get_kernel):
+    """The body of :func:`coulomb_table` once the deck is accepted (same arguments; v in Ry / Omega)."""
+    from gw.head_correction import resolve_head_override
+    geometry = CoulombGeometry.from_wfn(wfn)
+    kgrid = tuple(int(v) for v in np.asarray(wfn.kgrid).reshape(-1)[:3])
+    cutoff = deck.get("bare_coulomb_cutoff")
+    cutoff = float(wfn.ecutwfc) if cutoff is None else float(cutoff)
+    qpts = np.asarray(qpts, dtype=np.float64).reshape(-1, 3)
+    miller = np.asarray(miller, dtype=np.int32).reshape(-1, 3)
+    head_fn = v_head_fn_in_V(mc_average_vcoul_body=bool(deck.get("mc_average_vcoul_body", True)),
+                             sys_dim=sys_dim, kgrid=kgrid, bvec=geometry.bvec, cell_volume=geometry.cell_volume)
+    v = compute_v_q_per_G(qpts, np.broadcast_to(miller.T[None], (len(qpts), 3, len(miller))),
+                          bvec=geometry.bvec, cell_volume=geometry.cell_volume, sys_dim=sys_dim,
+                          vcoul_cutoff_ry=cutoff, v_head_fn=head_fn)
+    v = np.array(np.real(v), dtype=np.float64)
+    zero = np.all(np.abs(qpts[:, None, :] + miller[None, :, :]) < 1e-12, axis=-1)          # q + G = 0 slots
+    # GW's head policy (gw_config._input_head): head_correction = off, or the legacy do_G0 = false (GW maps it to
+    # off, or refuses a deck that also names head_correction = full), leaves the q + G = 0 slot out of the run
+    head_on = (str(deck.get("head_correction", "full")).strip().lower() != "off"
+               and bool(deck.get("do_G0", True)))
+    if np.any(zero) and head_on:
+        override = resolve_head_override(deck, 0.0)        # GW's rule: vhead counts only beside whead_0freq
+        vhead = None if override is None else override.vc0
+        if vhead is None:
+            vhead = get_kernel(sys_dim).q0_average(
+                geometry, kgrid, epshead=1.0,
+                **({"analytic_sphere": True} if bool(deck.get("head_minibz_average", False)) else {}))[0]
+        v[zero] = float(np.real(complex(vhead))) / geometry.cell_volume
+    return v
+
+
+def q_stars(sym, rows, fft_grid):
+    """One q per star and its multiplicity, from the operations the service certifies for the GW q-grid reduction.
+
+    ``sym``: the loader's ``SymMaps`` (``sym_matrices``, ``translations`` = BGW ``tnp``, ``irr_idx_q``,
+    ``sym_idx_q``, ``q_irr_full_idx``); ``rows (N, 3)`` the selection on ``fft_grid``.  Returns
+    ``(qs (n_star,) int, weights (n_star,) float64, use_ibz bool)``: rows of the full q grid (the full-k row
+    order of ``sym``) and star sizes.  ``symmetry_maps.resolve_qgrid_symmetry`` is the call GW makes for its
+    own q wedge on this set (``gw.qgrid_symmetry.resolve_qgrid_symmetry_tables``): when it accepts the IBZ,
+    J summed over one q per star with multiplicities equals J over the full grid on a closed set; otherwise
+    every q is evaluated (correct, n_q / n_star times the cost).  No tolerance is set here.
+    """
+    from gw.qgrid_symmetry import resolve_qgrid_symmetry_tables
+    res = resolve_qgrid_symmetry_tables(sym=sym, centroid_indices=np.asarray(rows, dtype=np.int32),
+                                        lattice=fft_grid, context="Coulomb refinement q stars")
+    n_q = len(np.asarray(sym.irr_idx_q))
+    if not res.use_ibz:
+        return np.arange(n_q), np.ones(n_q), False
+    reps = np.asarray(sym.q_irr_full_idx, dtype=np.int64)
+    parent = np.asarray(sym.irr_idx_q, dtype=np.int64)                  # (n_q,) star of every full-grid q
+    weights = np.array([np.count_nonzero(parent == parent[r]) for r in reps], dtype=np.float64)
+    if weights.sum() != n_q:
+        raise AssertionError(f"q stars do not partition the grid: sizes {weights.tolist()} for {n_q} q")
+    return reps, weights, True
+
+
+def _pair_q_table(kpts, kgrid, shift):
+    """``kq (n_k, n_k) int32``: row ``j`` of the full q grid (``q_j = node_j - shift``), column k: index of
+    ``k + q_j``; and ``qpts (n_k, 3)`` crystal.  Integer arithmetic on the grid nodes."""
+    n = np.asarray(kgrid, dtype=np.int64)
+    node = np.rint(np.asarray(kpts) * n - np.asarray(shift, dtype=np.float64)).astype(np.int64) % n
+    flat = np.ravel_multi_index(tuple(node.T), tuple(n))
+    where = np.empty(int(n.prod()), dtype=np.int64)
+    where[flat] = np.arange(len(flat))
+    kq = np.stack([where[np.ravel_multi_index(tuple(((node + node[j]) % n).T), tuple(n))]
+                   for j in range(len(node))]).astype(np.int32)
+    return kq, node / n
+
+
+def _probe_sphere(fft_grid):
+    """Signed Miller indices of every FFT-box cell, ``(n_rtot, 3) int32`` (fftfreq convention)."""
+    axes = [np.fft.fftfreq(int(m), 1.0 / int(m)).astype(np.int32) for m in fft_grid]
+    return np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1).reshape(-1, 3)
+
+
+def preflight(args, wfn, deck, windows) -> None:
+    """The refusals of ``--refine coulomb`` that need no selection; ``kmeans_cli`` runs them before k-means.
+
+    ``windows`` as :func:`refine_selection`.  Refuses ``refine_options``, ``refine_density_mode``,
+    ``refine_occupations``, ``refine_coulomb_settings`` (the deck, and the Coulomb service on this cell: the
+    kernel is built once at q = 0, G = 0, the slot that also exercises the head).
+    """
+    if int(args.refine_probes) < 2 or int(args.refine_iterations) < 1:
+        _refuse("refine_options", f"--refine-probes {args.refine_probes}, --refine-iterations {args.refine_iterations}",
+                "probes >= 2 (one deterministic plus at least one random) and iterations >= 1",
+                "the probe estimate needs a random probe and the descent an iterate", "raise the value")
+    require_charge_channel(args.density_mode)
+    n_occ = occupied_count(wfn.occs)
+    (l0, l1), (r0, r1) = windows
+    h0, h1 = min(l0, r0), max(l1, r1)
+    if not h0 <= n_occ <= h1:
+        _refuse("refine_occupations", f"{n_occ} occupied bands", f"an occupied count inside the band hull "
+                f"[{h0}, {h1}) of the windows", "J_x projects the right window on the occupied bands",
+                "widen --fit-window to the occupied bands, or use --refine none")
+    coulomb_table(deck, wfn, np.zeros((1, 3)), np.zeros((1, 3), dtype=np.int32))
+
+
+def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, mesh, log):
+    """``kmeans_cli --refine coulomb``: the orbit-closed selection moved downhill in J (module docstring).
+
+    Parameters
+    ----------
+    args : the selector's namespace (``density_mode``, ``seed``, ``refine_iterations``, ``refine_probes``).
+    wfn, sym : the loader and its ``SymMaps``.
+    rows : ``(N, 3) int64`` the selection, closed under ``group``, on ``fft_grid``.
+    group : ``(Rinv (n_sym, 3, 3) int, tau (n_sym, 3))`` the decorated atomic group of the selection
+        (``u' = Rinv u + tau``), or ``(None, None)`` for a literal set (identity only).
+    windows : ``((l0, l1), (r0, r1))`` 0-based half-open band windows (the selection's prune windows).
+    deck : the GW deck (:func:`coulomb_table`).  mesh : the run's ``('x', 'y')`` mesh.  log : rank-0 logger.
+
+    Returns ``SimpleNamespace(rows (N, 3) int64, lattice (M1, M2, M3), receipt dict)``; ``rows`` keep the input
+    order and N.  Refuses (B_DESIGN section 8): ``refine_density_mode``, ``refine_wfn_kgrid``,
+    ``refine_occupations``, ``refine_coulomb_settings``, ``centroid_orbit_closure`` (input not closed under
+    ``group``; or the result not closed under the wavefunction's operations when the input was),
+    ``refine_point_count``, ``refine_not_converged``.
+    """
+    import time
+    from types import SimpleNamespace
+
+    from common.gvec_fft_box import box_cells_to_miller, refuse_nyquist_slots, refuse_residue_overflow
+    from symmetry_maps import CLOSURE_TOL_DEFAULT, invariant_lattice, verify_centroid_orbit_closure
+
+    from .refine_descent import refine_points
+    from .refine_objective import RefineProblem, value_and_grad
+    from .refine_probes import draw_probes, project_probes
+
+    t0 = time.perf_counter()
+    preflight(args, wfn, deck, windows)
+    Rinv, tau = group
+    if Rinv is None:
+        Rinv, tau = np.eye(3, dtype=np.int64)[None], np.zeros((1, 3))
+    kgrid = tuple(int(v) for v in np.asarray(wfn.kgrid).reshape(-1)[:3])
+    shift = np.asarray(wfn.shift, dtype=np.float64).reshape(-1)[:3]
+    kpts = grid_kpoints(wfn.kvecs(k="full_bz"), kgrid, shift)
+    n_occ = occupied_count(wfn.occs)
+    (l0, l1), (r0, r1) = windows
+    h0, h1 = min(l0, r0), max(l1, r1)
+
+    # psi(G) of the window hull for every full-zone k, host-resident once (read behind io_callback)
+    psi = np.asarray(wfn.load_process_local(bands=(h0, h1), k="full_bz"))         # (n_k, n_band, n_s, n_G)
+    cells = np.asarray(wfn.box_index(k="full_bz"))
+    refuse_nyquist_slots(cells, fft_grid, "kmeans_cli --refine coulomb")
+    miller, live = box_cells_to_miller(cells, fft_grid)
+
+    # q: one per star (service-certified operations) or all; v_q(G) of the GW run on the box sphere
+    kq_all, q_all = _pair_q_table(kpts, kgrid, shift)
+    qs, weights, use_ibz = q_stars(sym, rows, fft_grid)
+    probe_miller = _probe_sphere(fft_grid)
+    v = coulomb_table(deck, wfn, q_all[qs], probe_miller)
+    keep = np.any(v > 0.0, axis=0)
+    probe_miller, v = probe_miller[keep], v[:, keep]
+    n_probe = int(args.refine_probes)
+    xi = draw_probes(np.sqrt(v), n_random=n_probe - N_DETERMINISTIC_PROBES, n_det=N_DETERMINISTIC_PROBES,
+                     seed=int(args.seed))
+    problem = RefineProblem(
+        read_psi_G=lambda k: psi[int(k)], miller=miller, live=live, kpts=kpts, kq=kq_all[qs],
+        couplings=None, q_weight=weights, left=(l0 - h0, l1 - h0), right=(r0 - h0, r1 - h0), n_occ=n_occ - h0,
+        ridge_rel=RIDGE_REL)
+    t_probe = time.perf_counter()
+    couplings = project_probes(problem, q_all[qs], probe_miller, xi, fft_grid=fft_grid, mesh=mesh)
+    problem = problem._replace(couplings=couplings)
+    t_probe = time.perf_counter() - t_probe
+
+    # descent on the fine invariant lattice; every evaluation at lattice rows
+    fine = invariant_lattice(tau)
+    refuse_residue_overflow(fft_grid, fine, "kmeans_cli --refine coulomb")              # int32 phase residues
+    avec = np.asarray(wfn.avec, dtype=np.float64) * float(wfn.alat)                  # bohr, rows = a_i
+
+    def objective(trial, lattice):
+        out = value_and_grad(problem, trial, lattice, mesh=mesh)
+        return out.value, out.grad
+
+    t_desc = time.perf_counter()
+    res = refine_points(objective, rows, fft_grid, Rinv, tau, avec, fine_lattice=fine,
+                        max_iters=int(args.refine_iterations), stop=STOP_RULE)
+    t_desc = time.perf_counter() - t_desc
+    # every rank ran the host descent on the replicated J and gradient: one set, or a refusal (32-byte digests)
+    import hashlib
+    from common.collectives import all_gather_processes
+    every = all_gather_processes(np.frombuffer(hashlib.sha256(np.ascontiguousarray(
+        res.rows, dtype=np.int64).tobytes()).digest(), dtype=np.uint8))
+    if np.any(every != every[0]):
+        _refuse("refine_rank_agreement", f"{len(np.unique(every, axis=0))} different refined sets on "
+                f"{len(every)} processes", "the same rows on every process", "each process runs the host L-BFGS "
+                "on the same replicated J and gradient; host arithmetic that differs between processes changes "
+                "the path, and the file would depend on the rank that writes it",
+                "rerun with the same threads per process; report it; --refine none writes the selection")
+
+    # the verdict of the RESULT under the wavefunction's operations, by the service (A2's reader tolerance)
+    n_tran = int(np.asarray(sym.sym_matrices).shape[0])
+    verdict = [verify_centroid_orbit_closure(
+        r / np.asarray(m, dtype=np.float64), np.asarray(sym.sym_matrices)[:n_tran],
+        tnp=np.asarray(sym.translations)[:n_tran], tol=min(CLOSURE_TOL_DEFAULT, 0.25 / float(max(m))))
+        for r, m in ((rows, fft_grid), (res.rows, res.lattice))]
+    if verdict[0].closed and not verdict[1].closed:
+        _refuse("centroid_orbit_closure", f"refined set: worst image residual {verdict[1].worst_residual:.3g} "
+                f"(operation {verdict[1].worst_op})", f"closed under the {n_tran} operations of the wavefunction "
+                "file, as the selection was", "degeneracies are exact only on closed sets",
+                "this is a bug of the refinement: report it; --refine none writes the selection")
+    hist = res.history
+    last = (hist[-1 - STOP_RULE[0]] - hist[-1]) / hist[-1 - STOP_RULE[0]] if len(hist) > STOP_RULE[0] else 0.0
+    receipt = dict(j_start=res.value_start, j_end=res.value, evals=res.n_evals, iterates=len(hist) - 1,
+                   last_decrease=float(last), stop=res.stop, probes=(n_probe - N_DETERMINISTIC_PROBES, N_DETERMINISTIC_PROBES),
+                   q_eval=len(qs), n_q=len(q_all), use_ibz=use_ibz, seed=int(args.seed), sys_dim=int(deck["sys_dim"]),
+                   n_g=int(len(probe_miller)), lattice=tuple(res.lattice), closed_wfn_ops=bool(verdict[1].closed),
+                   n_wfn_ops=n_tran, n_set_ops=int(len(Rinv)), seconds=time.perf_counter() - t0,
+                   seconds_probes=t_probe, seconds_descent=t_desc,
+                   k_node_dev=float(np.max(np.abs(np.asarray(wfn.kvecs(k="full_bz")) - kpts))))
+    log.info(f"  [refine] J {res.value_start:.6e} -> {res.value:.6e} in {res.n_evals} evaluations "
+             f"({len(hist) - 1} iterates, stopped by: {res.stop}; last {STOP_RULE[0]}-iterate decrease {last:.3g}, "
+             f"rule < {STOP_RULE[1]:g}); "
+             f"probes {n_probe - N_DETERMINISTIC_PROBES}+{N_DETERMINISTIC_PROBES} on {len(probe_miller)} G, "
+             f"q {len(qs)}/{len(q_all)} ({'stars of the certified operations' if use_ibz else 'full grid'}), "
+             f"sys_dim {int(deck['sys_dim'])}; lattice {res.lattice}; closed under the {n_tran} wavefunction "
+             f"operations: {verdict[1].closed}; {receipt['seconds']:.1f} s (probes {t_probe:.1f} s, "
+             f"descent {t_desc:.1f} s); stored k off the grid nodes by at most {receipt['k_node_dev']:.2e}")
+    return SimpleNamespace(rows=res.rows, lattice=tuple(res.lattice), receipt=receipt)
+
+
+def receipt_line(receipt) -> str:
+    """The provenance line the refined centroid file carries (one line, after the selection's header)."""
+    return (f"refine: coulomb J {receipt['j_start']:.6e} -> {receipt['j_end']:.6e}, {receipt['evals']} evaluations, "
+            f"{receipt['iterates']} iterates, stopped by: {receipt['stop']}, last {STOP_RULE[0]}-iterate decrease "
+            f"{receipt['last_decrease']:.3g} (rule < {STOP_RULE[1]:g}), probes {receipt['probes'][0]}+{receipt['probes'][1]}, "
+            f"q stars {receipt['q_eval']}/{receipt['n_q']}, sys_dim {receipt['sys_dim']}, seed {receipt['seed']}")

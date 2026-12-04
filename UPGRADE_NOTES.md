@@ -5,6 +5,31 @@ results move, and what a user must change in decks, environment or files.
 The binding rulings behind breaking changes are in
 `docs/architecture/decisions.md`; older history is in git.
 
+## 2026-12-03 — `kmeans_cli --refine coulomb`: Coulomb-weighted refinement of the ISDF points
+
+New, off by default. With `--refine none` (the default) the selector writes the same centroid file
+as before, byte for byte, and imports nothing new; no deck or file has to change.
+
+- **What it does.** After the prune, `--refine coulomb` moves one representative per orbit inside
+  its site-symmetry subspace downhill in `J = (J_v + J_x)/2`, the Coulomb-weighted residual of the
+  ISDF fit of the pair densities of the selection's windows (`J_x` on the occupied right bands),
+  estimated with 16 probes per q (15 random + 1 deterministic; `--refine-probes`) on one q per
+  star of the operations the symmetry service certifies for GW's q wedge. It stops when J fell by
+  less than 3 % over 5 iterates, at most 60 iterates (`--refine-iterations`). The table is written
+  on the fine invariant lattice (`# centroid lattice: M M M`, rows `n/M`), closed under the
+  crystal's symmetries by integer arithmetic, with one more header line
+  `refine: coulomb J <start> -> <end>, ...`. `lorrax-gw` reads it as any lattice table.
+- **The kernel is the GW run's.** `-i <deck>` is required: `v_q(G)` comes from the production V_q
+  builder with the deck's `sys_dim` (slab truncation for 2), `bare_coulomb_cutoff`,
+  `mc_average_vcoul_body` and `vhead`.
+- **Refusals.** `GATE refine_coulomb_settings` (no deck; `sys_dim` 0; `use_bgw_vcoul`;
+  `mc_average_placement` other than `off`; `bgw_metal_q0_treatment` other than `exact`),
+  `GATE refine_wfn_kgrid`, `GATE refine_occupations` (metals, smeared occupations),
+  `GATE refine_density_mode` (`--density-mode current`), `GATE centroid_orbit_closure`,
+  `GATE refine_point_count`, `GATE refine_not_converged` (no file is written).
+- **Results that move.** None by default. A refined table is a different point set: a ζ file
+  fitted on the selection refuses with it (`GATE isdf_centroid_lattice`); refit.
+
 ## 2026-12-03 — ISDF centroids: the centroid file and the tensor file header can name a lattice other than the FFT box
 
 Centroid positions are integer rows on a lattice `(M1, M2, M3)`, position `n_a / M_a`, and the
@@ -36,8 +61,8 @@ centroid file or tensor file of FFT-box points is written with the same bytes.
   (route G samples ψ at `rows / M` with the signed Miller index of each G; on the FFT box the
   box residue and the same bits as before), the orbit packing, k unfold, q wedge, tangential tables
   and typed ψ transport (translations snapped on the lattice), V_q, W and Σ, a reused ζ (faces
-  from the face kernel) and restart. The selector still writes FFT-box files
-  (`centroid.kmeans_cli` through `write_centroid_file`, same bytes).
+  from the face kernel) and restart. Without `--refine coulomb` the selector writes FFT-box
+  files (`centroid.kmeans_cli` through `write_centroid_file`, same bytes).
 - **Other drivers still refuse a lattice file.** The bispinor deck of `lorrax-gw` (current set
   and four-current charge carrier), the BSE parent reader, static screening, the
   Fourier-Hamiltonian interpolation, TD-GW sampling, every `load_centroids` caller (`lx doctor`,
