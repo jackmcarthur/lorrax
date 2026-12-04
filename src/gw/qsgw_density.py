@@ -120,7 +120,9 @@ __all__ = ["rho_from_wfns", "rho_r_to_G", "band_rotation_spec",
            "hartree_from_orbitals", "rotate_bands",
            "rotate_band_axis", "rotate_band_matrix",
            "DENSITY_TAIL_ELECTRON_TOL", "density_tail_electrons",
-           "density_active_band_count", "BAND_TILE_BUDGET_FRACTION",
+           "density_active_band_count", "sc_density_active_band_floor",
+           "SC_DENSITY_ACTIVE_BAND_MARGIN", "SC_DENSITY_ACTIVE_BAND_FRACTION",
+           "BAND_TILE_BUDGET_FRACTION",
            "DensityScanPlan", "plan_density_scan"]
 
 
@@ -429,6 +431,33 @@ def density_active_band_count(occ, kweights, spin_degeneracy: float) -> int:
     if not np.all(np.isfinite(tail)):
         raise ValueError("density occupations must be finite")
     return int(np.argmax(tail <= DENSITY_TAIL_ELECTRON_TOL))
+
+
+#: Grow-only SC hold margin for :func:`sc_density_active_band_floor`.  Adds
+#: ``max(SC_DENSITY_ACTIVE_BAND_MARGIN, ceil(SC_DENSITY_ACTIVE_BAND_FRACTION * live))``
+#: extra bands on map 0 (or on a rare growth past the held floor) so minor
+#: map-to-map QP occupation shifts near ``mu`` never change the compiled
+#: density-scan static shape.  Extra bands carry exact occupations
+#: (``<= DENSITY_TAIL_ELECTRON_TOL``), leaving ``rho(r)`` physically exact.
+SC_DENSITY_ACTIVE_BAND_MARGIN = 4
+SC_DENSITY_ACTIVE_BAND_FRACTION = 0.10
+
+
+def sc_density_active_band_floor(
+    occ, kweights, spin_degeneracy: float, *,
+    nb_max: int, previous_floor: int = 0,
+) -> int:
+    """Grow-only SC floor for :func:`rho_from_wfns`'s ``min_active_bands``."""
+    live = density_active_band_count(occ, kweights, spin_degeneracy)
+    prev = int(previous_floor)
+    cap = int(nb_max)
+    if live <= prev:
+        return min(cap, prev)
+    margin = max(
+        SC_DENSITY_ACTIVE_BAND_MARGIN,
+        int(np.ceil(live * SC_DENSITY_ACTIVE_BAND_FRACTION)),
+    )
+    return min(cap, live + margin)
 
 
 # The largest share of the per-device memory budget one (nb, nb) band tile

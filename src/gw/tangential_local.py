@@ -163,6 +163,55 @@ def carrier_history(meta):
     return history
 
 
+#: SC hold headroom for tangential round extents and export widths (+10%).
+#: Pre-seeded on map 0 when ``max_iter > 1`` so minor map-to-map Kmax/rank
+#: shifts never recompile round reduction or export programs on map 1.
+SC_ROUND_HEADROOM = 0.10
+
+
+def held_round_width(
+    live_width: int,
+    kmax: int,
+    *,
+    column_extent,
+    history: dict | None,
+    key,
+    headroom: float = 0.0,
+    max_width: int | None = None,
+    events: list | None = None,
+) -> int:
+    """Grow-only round export width held across rounds and SC maps.
+
+    On one-shot runs (``history is None``), returns ``int(live_width)``.  On SC
+    runs, seeds the held width on map 0 with ``headroom`` (aligned through
+    ``column_extent`` and optionally capped at ``max_width``), then reuses that
+    exact width on subsequent rounds and maps while ``live_width <= held``,
+    eliminating map-0 -> map-1 recompiles of ``batch_to_face``, ``face_rows``,
+    ``canonical_factors``, and ``store_pole_rows``.
+    """
+    import numpy as np
+
+    live = int(live_width)
+    if history is None:
+        return live
+    before = int(history.get(key, 0))
+    if live <= before:
+        return before
+    target_k = (
+        int(np.ceil(int(kmax) * (1.0 + float(headroom))))
+        if float(headroom) > 0.0 else int(kmax)
+    )
+    grown = max(live, int(column_extent(max(1, target_k))))
+    if max_width is not None:
+        grown = min(grown, max(live, int(max_width)))
+    if before > 0 and events is not None:
+        events.append(
+            f"tangential round export width ({key}): live width {live} "
+            f"(Kmax {int(kmax)}) exceeds held {before}; grown to {grown}")
+    history[key] = grown
+    return grown
+
+
 @lru_cache(maxsize=None)
 def _pad_columns(sharding, shape, width):
     import jax
@@ -221,7 +270,7 @@ def pad_states(states, widths, infinity, infinity_width):
 
 
 def round_tables(counts, widths, nodes, infinity_counts, infinity_width, *, column_extent, ordered,
-                 odd_moments, key=None, history=None):
+                 odd_moments, key=None, history=None, headroom: float = 0.0):
     """Host column tables of one round: each slot's states packed into its pencil columns.
 
     ``counts`` int [P, A] retained widths per slot and state, ``widths`` the A
@@ -281,8 +330,15 @@ def round_tables(counts, widths, nodes, infinity_counts, infinity_width, *, colu
         if history is None:
             raise ValueError("round_tables: a grow-only extent needs the model's carrier history")
         name = (key, "extent", len(halves))
-        extent = max(extent, int(history.get(name, (0,))[0]))
-        history[name] = (extent,)
+        before = int(history.get(name, (0,))[0])
+        if extent > before:
+            if float(headroom) > 0.0:
+                padded = int(np.ceil(extent * (1.0 + float(headroom))))
+                padded = -(-padded // grain) * grain
+                extent = min(capacity, max(extent, padded))
+            history[name] = (extent,)
+        else:
+            extent = before
     order = np.full((ranks, extent * len(halves)), offsets[-1], np.int32)
     points = np.zeros(order.shape, np.complex128)
     live = np.zeros(order.shape, bool)

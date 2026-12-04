@@ -3019,10 +3019,21 @@ def response_quadrature(meta, sample_plan, receipt, support, *, group_size, prin
             log.warning("Response rule rebuilt at a held map; failed reuse test: "
                      + "; ".join(failed))
         pad = RESPONSE_HOLD_PAD_EV/RYD_TO_EV if session is not None else 0.
+        # Hold padding on decay_rate (-10%) and amplitude (+10%) in SC sessions so
+        # minor map-to-map QP/occupation shifts reuse the certified rule without
+        # triggering a rebuild or XLA recompile.  One-shot (session is None) stays exact.
+        plan_decay_rate = (
+            snap_outward(support["decay_rate"] * 0.90, 1., -1)
+            if (session is not None and support["decay_rate"] > 0.0)
+            else decay_rate)
+        plan_amplitude = (
+            snap_outward(support["amplitude"] * 1.10, 1., +1)
+            if (session is not None and support["amplitude"] > 0.0)
+            else amplitude)
         plan = dict(lo=snap_outward(support["lo"]-pad, 1., -1),
                     hi=snap_outward(support["hi"]+pad, 1., +1), z=z, metallic=metallic,
-                    decay_rate=decay_rate, amplitude=amplitude)
-        plan["reference"] = 0. if decay_rate else plan["lo"]
+                    decay_rate=plan_decay_rate, amplitude=plan_amplitude)
+        plan["reference"] = 0. if plan["decay_rate"] else plan["lo"]
         # One rule on every sample, whatever the evaluation group: the node set
         # (and so eqp) never depends on the memory budget; the group only
         # batches the evaluation below.
@@ -3043,8 +3054,8 @@ def response_quadrature(meta, sample_plan, receipt, support, *, group_size, prin
                     for rule in previous if set(rule["members"]) <= set(members)]
             return minimax.ResponseGroupTree(
                 plan["lo"], plan["hi"], z[members],
-                rel_tol=sample_plan["bank_rule_tolerance"]/amplitude,
-                decay_rate=decay_rate, previous=warm, pencil=pencil, **options)
+                rel_tol=sample_plan["bank_rule_tolerance"]/plan["amplitude"],
+                decay_rate=plan["decay_rate"], previous=warm, pencil=pencil, **options)
 
         with timing.section("bank.rule_construction", announce=True):
             plan["rule_groups"] = [

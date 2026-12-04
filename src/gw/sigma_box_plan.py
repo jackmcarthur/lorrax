@@ -1135,10 +1135,20 @@ def _fit_fixed_sc_rules(
             f"eta {session['eta_ry']!r}->{eta!r}, "
             f"eps {session['eps']!r}->{eps!r}")
 
+    #: Headroom on ``session["tau_capacity"]`` (+10%) so a single escaping window
+    #: refitting with a few extra tau nodes keeps the compiled Sigma window
+    #: executable shape without recompiling.
+    tau_headroom = 0.10
+
     def receipt(mode, fits, *, event, rebuilt=(), reasons=(), escaped=0,
                 initialized=False):
-        session["tau_capacity"] = max(int(session.get("tau_capacity", 0)), max(
-            (int(fit["node_count"]) for fit in fits), default=0))
+        live_tau = max((int(fit["node_count"]) for fit in fits), default=0)
+        prev_cap = int(session.get("tau_capacity", 0))
+        if live_tau > prev_cap:
+            padded_tau = int(np.ceil(live_tau * (1.0 + tau_headroom)))
+            session["tau_capacity"] = max(live_tau, padded_tau)
+        else:
+            session["tau_capacity"] = prev_cap
         return {
             "iteration": iteration, "mode": mode, "initialized": initialized,
             "plan_event": event,

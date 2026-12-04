@@ -715,26 +715,24 @@ def _stage_direct(path, header):
 
 
 #: Headroom of the SC run's held pole-column extent over the live Kmax it is
-#: set from. After map 1 the sector models' Kmax grows by about 1% per map (Fe
-#: 4^3 bispinor CC/TT 1328 -> 1335 -> 1338, CT 723 -> 729), and an exact extent
-#: recompiled every store, read and Sigma-window program each map; 3% holds
-#: that drift for several maps and pads less than the eighth-octave ladder it
-#: replaces (up to 12.5%).
-_K_HEADROOM = 0.03
+#: set from.  Pre-seeded on map 0 when ``max_iter > 1`` so the map-0 -> map-1
+#: DFT-to-QSGW Kmax shift (typically 1-8%) stays inside the held extent and
+#: never recompiles store, read, digest, or Sigma-window programs on map 1.
+#: One-shot runs leave ``meta.tangential_k_capacity = None`` and use exact Kmax.
+_K_HEADROOM = 0.10
 
 
 def _k_extent(meta, header, live, *, record):
     """The model's pole-column extent: the live Kmax, or the SC run's held one.
 
-    An SC map past map 0 binds ``meta.tangential_k_capacity`` (a dict the
-    quadrature session keeps). Map 1 sets the extent to its live Kmax plus
-    :data:`_K_HEADROOM`; later maps keep it while the live Kmax fits and grow
-    it (again with headroom) only when it does not, noting the growth in
-    ``held["_events"]`` for the SC log. So a drifting Kmax keeps one dataset
-    shape and every store, read and Sigma program is reused (Fe 4^3 charge:
-    746 -> 736 -> 734 recompiled finalize, SlabIO and census programs at map
-    2). Columns past each parent's K are zero factors and unit poles, as
-    before. No binding (a one-shot, map 0): the live Kmax.
+    An SC run (``max_iter > 1``) binds ``meta.tangential_k_capacity`` from map 0
+    onward (a dict the quadrature session keeps).  Map 0 sets the extent to its
+    live Kmax plus :data:`_K_HEADROOM`; later maps keep it while the live Kmax
+    fits and grow it (again with headroom) only when it does not, noting the
+    growth in ``held["_events"]`` for the SC log.  So a drifting Kmax keeps one
+    dataset shape from map 0 onward and every store, read and Sigma program is
+    reused on map 1 with zero new compiles.  Columns past each parent's K are
+    zero factors and unit poles, as before.  No binding (one-shot): exact live Kmax.
     """
     held = getattr(meta, "tangential_k_capacity", None)
     if held is None:
