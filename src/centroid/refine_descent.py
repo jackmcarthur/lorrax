@@ -56,7 +56,7 @@ def reduced_basis(free_projector, avec) -> np.ndarray:
     return out
 
 
-def refine_points(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_lattice, max_evals: int,
+def refine_points(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_lattice, max_iters: int,
                   stop: tuple[int, float]) -> RefineResult:
     """L-BFGS descent of ``objective`` over the reduced variables of an orbit-closed set.
 
@@ -67,13 +67,13 @@ def refine_points(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_l
     Rinv, tau : ``(n_sym, 3, 3)`` int, ``(n_sym, 3)`` float: the group the set is closed under, ``u' = Rinv u + tau``.
     avec : ``(3, 3)`` bohr, rows = lattice vectors (the metric of the reduced variables).
     fine_lattice : the invariant lattice the result lives on (``symmetry_maps.invariant_lattice``).
-    max_evals : cap on objective evaluations.
+    max_iters : cap on accepted L-BFGS iterates (each costs one evaluation or a few: at most the line search's 20).
     stop : ``(window, rel)``: stop at accepted iterate ``i >= window`` when ``J[i - window] - J[i] < rel J[i - window]``.
 
     The rule certifies that descent from this start has slowed below ``rel`` per ``window`` iterates (or stopped:
     the line search found no decrease), nothing more: the landscape is not convex and no global statement is made.
-    The cap counts evaluations, not iterations (the speed campaign's ``lbfgs_sym`` caps 60 iterations): the
-    evaluation count is what bounds the stage's wall time.
+    The cap counts iterates, as the speed campaign's ``lbfgs_sym(maxiter=60)`` whose default was measured (on Si at
+    192 points the rule fires at iterate 43 = evaluation 84, so an evaluation cap of 60 would refuse a converging run).
 
     Refuses ``GATE centroid_orbit_closure`` (service: the input is not closed), ``GATE refine_point_count`` (an orbit
     shrank or two merged under the move) and ``GATE refine_not_converged`` (cap reached before the rule).
@@ -117,8 +117,6 @@ def refine_points(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_l
     iterates: list[tuple[np.ndarray, float]] = []
 
     def fun(x):
-        if len(evals) >= max_evals:
-            raise _Stop("cap")
         value, grad = objective(rows_at(x), fine)
         evals.append((x.copy(), float(value)))
         if not iterates:
@@ -129,16 +127,20 @@ def refine_points(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_l
         iterates.append(next(e for e in reversed(evals) if np.array_equal(e[0], xk)))
         if len(iterates) > window and iterates[-1 - window][1] - iterates[-1][1] < rel * iterates[-1 - window][1]:
             raise _Stop("rule")
+        if len(iterates) - 1 >= max_iters:
+            raise _Stop("cap")
 
     x0 = np.zeros(int(active.sum()))
     reason = "rule"
     if x0.size:
         try:
             res = minimize(fun, x0, jac=True, method="L-BFGS-B", callback=accepted,
-                           options=dict(maxcor=L_BFGS_MEMORY, maxiter=max_evals, maxfun=2 * max_evals, ftol=0.0, gtol=0.0))
+                           options=dict(maxcor=L_BFGS_MEMORY, maxiter=max_iters + 1, maxfun=21 * (max_iters + 1), ftol=0.0,
+                                        gtol=0.0))
             # status 0 (zero projected gradient) and 2 (the line search finds no decrease along the L-BFGS
             # direction): descent has stopped before the cap, which is what the rule certifies; lbfgs_sym of the
-            # speed campaign ends there too.  Status 1 (scipy's own limits) cannot come first: the cap raises.
+            # speed campaign ends there too.  Status 1 (scipy's own limits, above the line search's 20 per iterate)
+            # cannot come first: the cap raises.
             reason = "rule" if res.status in (0, 2) else str(res.message)
         except _Stop as done:
             reason = str(done)
@@ -148,10 +150,11 @@ def refine_points(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_l
     if reason != "rule":
         last = (history[-1 - window] - history[-1]) / history[-1 - window] if len(history) > window else float("nan")
         _refuse("refine_not_converged",
-                f"{len(evals)} evaluations ({reason}), J {history[0]:.6e} -> {history[-1]:.6e}, relative decrease "
-                f"over the last {window} iterates {last:.3g}", f"a decrease below {rel:g} over {window} iterates "
-                f"within {max_evals} evaluations", "the set was still moving downhill when the cap was reached",
-                "raise --refine-evals, or use --refine none (the selection is valid without the refinement)")
+                f"{len(history) - 1} iterates, {len(evals)} evaluations ({reason}), J {history[0]:.6e} -> "
+                f"{history[-1]:.6e}, relative decrease over the last {window} iterates {last:.3g}",
+                f"a decrease below {rel:g} over {window} iterates within {max_iters} iterates",
+                "the set was still moving downhill when the cap was reached",
+                "raise --refine-iterations, or use --refine none (the selection is valid without the refinement)")
     out = rows_at(iterates[-1][0])
     if sorted(np.bincount(lattice_orbit_structure(out, fine, Rinv, tau)[0])) != sorted(sizes):
         _refuse("refine_point_count", "orbit sizes that differ from the selection's", f"{sorted(set(sizes))}",

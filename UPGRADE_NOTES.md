@@ -15,7 +15,7 @@ as before, byte for byte, and imports nothing new; no deck or file has to change
   ISDF fit of the pair densities of the selection's windows (`J_x` on the occupied right bands),
   estimated with 16 probes per q (15 random + 1 deterministic; `--refine-probes`) on one q per
   star of the operations the symmetry service certifies for GW's q wedge. It stops when J fell by
-  less than 3 % over 5 iterates, at most 60 evaluations (`--refine-evals`). The table is written
+  less than 3 % over 5 iterates, at most 60 iterates (`--refine-iterations`). The table is written
   on the fine invariant lattice (`# centroid lattice: M M M`, rows `n/M`), closed under the
   crystal's symmetries by integer arithmetic, with one more header line
   `refine: coulomb J <start> -> <end>, ...`. `lorrax-gw` reads it as any lattice table.

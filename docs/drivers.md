@@ -97,7 +97,7 @@ refused before loading if they do not fit.
 | `--seed` | 0 | k-means start and the sketch (and the probes of `--refine`) |
 | `--out-suffix` | `''` / `_current` | table and report suffix |
 | `--refine` | `none` | `coulomb`: refine the selected set by the Coulomb-weighted fit residual (below) and write it on the fine lattice |
-| `--refine-evals N` | 60 | cap on objective evaluations of `--refine coulomb` |
+| `--refine-iterations N` | 60 | cap on L-BFGS iterates of `--refine coulomb` |
 | `--refine-probes P` | 16 | Coulomb probes per $q$: $P-1$ random, 1 on the largest $v_q(G)$ |
 
 `--refine coulomb` adds one stage after the prune. It moves one representative

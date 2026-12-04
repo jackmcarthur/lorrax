@@ -199,7 +199,7 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
 
     Parameters
     ----------
-    args : the selector's namespace (``density_mode``, ``seed``, ``refine_evals``, ``refine_probes``).
+    args : the selector's namespace (``density_mode``, ``seed``, ``refine_iterations``, ``refine_probes``).
     wfn, sym : the loader and its ``SymMaps``.
     rows : ``(N, 3) int64`` the selection, closed under ``group``, on ``fft_grid``.
     group : ``(Rinv (n_sym, 3, 3) int, tau (n_sym, 3))`` the decorated atomic group of the selection
@@ -225,9 +225,9 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
     from .refine_probes import draw_probes, project_probes
 
     t0 = time.perf_counter()
-    if int(args.refine_probes) < 2 or int(args.refine_evals) < 1:
+    if int(args.refine_probes) < 2 or int(args.refine_iterations) < 1:
         raise ValueError(f"--refine-probes must be >= 2 (one deterministic plus at least one random) and "
-                         f"--refine-evals >= 1; got {args.refine_probes} and {args.refine_evals}")
+                         f"--refine-iterations >= 1; got {args.refine_probes} and {args.refine_iterations}")
     require_charge_channel(args.density_mode)
     Rinv, tau = group
     if Rinv is None:
@@ -277,7 +277,7 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
 
     t_desc = time.perf_counter()
     res = refine_points(objective, rows, fft_grid, Rinv, tau, avec, fine_lattice=fine,
-                        max_evals=int(args.refine_evals), stop=STOP_RULE)
+                        max_iters=int(args.refine_iterations), stop=STOP_RULE)
     t_desc = time.perf_counter() - t_desc
 
     # the verdict of the RESULT under the wavefunction's operations, by the service (A2's reader tolerance)
