@@ -46,6 +46,9 @@ from minimax.refusals import (
 from minimax.targets import (
     CHARACTERS,
     FAMILIES,
+    RESPONSE_MAX_KAPPA,
+    RESPONSE_NODE_CAPACITY,
+    RESPONSE_RULE_CAPACITY,
     TARGETS,
     FamilySpec,
     TargetSpec,
@@ -98,8 +101,8 @@ _DAMPED_RULE_NAMES = (
 )
 
 
-_RESPONSE_RULE_NAMES = ("RESPONSE_RULE_CAPACITY", "RESPONSE_NODE_CAPACITY", "RESPONSE_MAX_KAPPA", "response_bank_rule", "response_laplace_rule", "response_group_rules", "ResponseGroupTree",
-                        "response_imaginary_rule")
+_RESPONSE_RULE_NAMES = ("response_bank_rule", "response_laplace_rule", "response_group_rules",
+                        "ResponseGroupTree", "response_imaginary_rule")
 
 # Finite-temperature bosonic Matsubara rules (KMS-bounded tau correlations).
 # SciPy (pivoted QR), so lazy.
@@ -160,6 +163,7 @@ __all__ = [
     # --- the vocabulary, as data -------------------------------------------
     "TARGETS", "FAMILIES", "CHARACTERS", "TargetSpec", "FamilySpec",
     "families_for_character", "family_for_character",
+    "RESPONSE_RULE_CAPACITY", "RESPONSE_NODE_CAPACITY", "RESPONSE_MAX_KAPPA",
     # --- what you get back -------------------------------------------------
     "Quadrature", "Provenance", "runtime_provenance",
     # --- serving -----------------------------------------------------------

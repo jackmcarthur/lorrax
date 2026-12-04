@@ -736,7 +736,7 @@ def host_tree(tree):
 
 
 def reduce_round(states, infinity, tables, *, real, mesh_xy, native_eigh, ordered, odd_moments, keep_budget,
-                 retain_span=False, gram_keep=None, beside=None):
+                 retain_span=False, gram_keep=None, beside=None, all_live=False):
     """Run ``round_program`` on one round: host tables in, round-order results out.
 
     An ordered round solves its kept span on the carrier of its pole budget
@@ -755,7 +755,7 @@ def reduce_round(states, infinity, tables, *, real, mesh_xy, native_eigh, ordere
     args = (live, points, active, q, o, d, tuple(infinity))
     budget = None if keep_budget is None else int(keep_budget)
     program = round_program(mesh_xy, native_eigh, bool(ordered), bool(odd_moments), budget,
-                            bool(retain_span), gram_keep, budget)
+                            bool(retain_span), gram_keep, budget, bool(all_live))
     if beside is None:
         return program(*args)
     from gw.tangential_execution import compiled_for, price_round
@@ -797,7 +797,7 @@ def solve_parent_pencil(points, q, o, d, infinity, active, *, eigh, matmul,
         pencil = assemble_tangential_pencil(finite, infinity, matmul=matmul)
         model, reduction, coefficients = reduce_tangential_pencil(
             pencil, active, eigh=eigh, matmul=matmul, gates=gates, keep_budget=keep_budget,
-            rounding=rounding, matrix_sharding=matrix_sharding)
+            rounding=rounding, matrix_sharding=matrix_sharding, carrier=carrier)
         model, zero = apply_tangential_zero_policy(model, gates=gates)
         # The infinity block occupies the last r_inf columns of X; slice directly.
         retained = retained_moment_identity(pencil, coefficients, model,
@@ -811,7 +811,7 @@ def solve_parent_pencil(points, q, o, d, infinity, active, *, eigh, matmul,
 
 @lru_cache(maxsize=None)
 def round_program(mesh_xy, native_eigh, ordered, odd_moments, keep_budget, retain_span=False,
-                  gram_keep=None, carrier=None):
+                  gram_keep=None, carrier=None, all_live=False):
     """Assemble, reduce, gate and sort a round of parents, each on its own rank.
 
     One program over batch layout: rank r takes slot r's packed Q, WQ, dWQ
@@ -853,15 +853,18 @@ def round_program(mesh_xy, native_eigh, ordered, odd_moments, keep_budget, retai
     def body(live, points, active, q, o, d, infinity):
         args = (points, q, o, d, infinity, active)
 
-        def work(args):
-            return solve(*args)
-        def skip(args):
-            return jax.tree.map(lambda a: jnp.zeros(a.shape, a.dtype), jax.eval_shape(work, args))
-        reduced = jax.lax.cond(live[0], work, skip, args)
+        if all_live:
+            reduced = solve(*args)
+        else:
+            def work(args):
+                return solve(*args)
+            def skip(args):
+                return jax.tree.map(lambda a: jnp.zeros(a.shape, a.dtype), jax.eval_shape(work, args))
+            reduced = jax.lax.cond(live[0], work, skip, args)
         model, signed, diagnostics = reduced[:3]
         model, permutation = sort_tangential_columns(model)
         result = model, signed, (*diagnostics, permutation)
-        return (*result,reduced[3]) if retain_span else result
+        return (*result, reduced[3]) if retain_span else result
 
     mapped = shard_map(body, mesh=mesh_xy, in_specs=(batch,) * 7, out_specs=batch, check_vma=False)
 
@@ -920,7 +923,7 @@ def book_check_eighs(eigh_plan, n, executable=None):
 
 
 def check_round(model, signed, inverse_coulomb_sqrt, held, moments, infinity_directions, *, real, nodes, eta_ry,
-                mesh_xy, eigh_plan, ordered, room=None):
+                mesh_xy, eigh_plan, ordered, room=None, all_live=False):
     """Run ``round_checks`` through the plan matching the arrays' layout.
 
     A face round given ``room`` decides its eighs against ``room(price)``, the room beside
@@ -961,7 +964,7 @@ def check_round(model, signed, inverse_coulomb_sqrt, held, moments, infinity_dir
     # Batch-layout equations run inside shard_map and therefore require the
     # plan's public trace-safe native callable. Face arrays were dispatched
     # above and use the plan's eager ``batched`` surface in their own program.
-    program = round_checks(mesh_xy, eigh_plan.native_fn, bool(ordered))
+    program = round_checks(mesh_xy, eigh_plan.native_fn, bool(ordered), bool(all_live))
     # The live slots, held nodes and eta repeat from round to round: compiled constants.
     live = _live_mask(mesh_xy, int(model[0].shape[0]), int(real))
     z, eta = _check_constants(mesh_xy, tuple(complex(v) for v in nodes), float(eta_ry))
@@ -985,7 +988,7 @@ def store_pole_rows(mesh_xy, blocks, width, order):
     permutation = np.asarray(order, np.int64)
 
     def join(poles, active):
-        rows = [jnp.pad(p[:r, :k], ((0, 0), (0, width - k)), constant_values=1.0)
+        rows = [jnp.pad(p[:r, :k], ((0, 0), (0, width - min(int(p.shape[1]), k))), constant_values=1.0)
                 for p, (r, k) in zip(poles, blocks)]
         counts = [a[:r].sum(axis=-1, dtype=jnp.int64) for a, (r, _) in zip(active, blocks)]
         return jnp.concatenate(rows)[permutation], jnp.concatenate(counts)[permutation]
@@ -1079,7 +1082,7 @@ def _round_check_equations(model, signed, inverse, wc, dw, z, eta, m1, m3, qi,
 
 
 @lru_cache(maxsize=None)
-def round_checks(mesh_xy, native_eigh, ordered):
+def round_checks(mesh_xy, native_eigh, ordered, all_live=False):
     """Passivity, held W and dW/ds, and moment defects of a round's models, each parent on its own rank.
 
     Arguments ``(live [P], model, signed, V^-1/2 [P, n, n], Wc and dWc/ds [P, S, n, n]
@@ -1122,6 +1125,8 @@ def round_checks(mesh_xy, native_eigh, ordered):
 
     def body(live, model, signed, inverse, wc, dw, z, eta, m1, m3, qi):
         args = (model, signed, inverse, wc, dw, z, eta, m1, m3, qi)
+        if all_live:
+            return parents(*args)
 
         def skip(args):
             return jax.tree.map(lambda a: jnp.zeros(a.shape, a.dtype), jax.eval_shape(parents, *args))

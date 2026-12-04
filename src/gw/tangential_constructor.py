@@ -217,7 +217,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
             infinity_cap = column_extent(max(1, int(recipe["infinity_width"])))
             infinity_block = (2 * infinity_cap if odd_moments else 0) if ordered else infinity_cap
             sizing = dict(rows=n, side=conservative_side,
-                          carrier=face_ritz_carrier(mesh_xy, keep_budget) if ordered else None)
+                          carrier=face_ritz_carrier(mesh_xy, keep_budget))
             face_batch, execution_receipt['face_batch'] = face_batch_width(
                 meta, resolution, mesh=mesh_xy, ledger=ledger, upstream=upstream,
                 side=conservative_side, nq=nq,
@@ -244,6 +244,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
         from gw.tangential_local import parent_rounds
         # One fixed width per route; a short last round repeats its last real parent.
         rounds = parent_rounds(header['n_q_irr'], mesh_xy.size if execution == 'local' else face_batch)
+        all_rounds_full = all(r == len(r_ids) for r_ids, r, _ in rounds)
         batch_spec = P(("x", "y"))
         read_spec = batch_spec if execution == 'local' else None
         kernels = _round_kernels(mesh_xy, 'batch' if execution == 'local' else 'face')
@@ -349,7 +350,8 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         round_states, infinity, tables, real=real, mesh_xy=mesh_xy,
                         native_eigh=local_eigh.native_fn, ordered=ordered,
                         odd_moments=odd_moments, keep_budget=recipe.get("pole_budget"),
-                        beside=budget.ledger.price(reduction_row))
+                        beside=budget.ledger.price(reduction_row),
+                        all_live=all_rounds_full)
                 qi = infinity[0]
                 # One device-to-host read of the round's replicated diagnostics and vectors.
                 from gw.tangential_local import host_tree
@@ -370,7 +372,8 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                     round_model, round_signed, vectors, round_diagnostics = reduce_round(
                         round_states, infinity, tables, real=real, mesh_xy=mesh_xy,
                         native_eigh=native_eigh_jacobi, ordered=ordered,
-                        odd_moments=odd_moments, keep_budget=recipe.get("pole_budget"))
+                        odd_moments=odd_moments, keep_budget=recipe.get("pole_budget"),
+                        all_live=all_rounds_full)
                     (round_reduction, round_zero, round_retained, round_permutation), (poles, active) = host_tree(
                         (tuple(round_diagnostics), tuple(vectors)))
                 del round_states, infinity
@@ -470,7 +473,8 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                     real=real, nodes=[_sample_point(recipe, i) for i in held_ids], eta_ry=recipe["eta_ev"] / RYD_TO_EV,
                     mesh_xy=mesh_xy, eigh_plan=eig if execution == 'face' else local_eigh, ordered=ordered,
                     # A face check decides its eighs beside the model phase and its own program.
-                    room=lambda price: check_eigh_room(model_row, price))
+                    room=lambda price: check_eigh_room(model_row, price),
+                    all_live=all_rounds_full)
                 del inverse_sqrt, held, exact
             with phase("gates"):
                 for slot, q in enumerate(ids[:real]):

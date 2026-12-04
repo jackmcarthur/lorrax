@@ -240,7 +240,7 @@ def _validity_floor(scale, rounding, output_norm, largest, *, gates, matrix_shar
 
 
 def reduce_tangential_pencil(pencil, active_columns, *, eigh, matmul, gates, keep_budget=None,
-                              rounding=None, matrix_sharding=None):
+                              rounding=None, matrix_sharding=None, carrier=None):
     """Equilibrate the Gram matrix and compute its corrected Ritz model.
 
     Parameters
@@ -265,17 +265,21 @@ def reduce_tangential_pencil(pencil, active_columns, *, eigh, matmul, gates, kee
         ``points`` [b,F] (s), ``derivative_norm`` [b,F] and ``rows`` (n) of the
         finite columns, for the Gram validity floor (``gram_rounding_floor``).
         Without it (direct unit calls) the floor is the legacy fixed row.
+    carrier : int, optional
+        Kept-span width for face-sharded pencils (``face_ritz_carrier``); on a
+        local pencil defaults to ``keep_budget`` when given.
 
     Returns
     -------
     model : tuple
-        b [parent,n,R], poles2 [parent,R], active [parent,R]. Inactive poles use 1 Ry**2.
+        b [parent,n,W], poles2 [parent,W], active [parent,W], where W <= R is
+        the kept-span width. Inactive poles use 1 Ry**2.
         Columns have not yet been compacted into the active prefix.
     diagnostics : mapping
         Device-resident predicates and scalars. Caller evaluates all ranks'
         reductions before formatting and refuses failed predicates.
     coefficients : array
-        [b,R,R] physical Ritz coefficient map Y, including equilibration and
+        [b,R,W] physical Ritz coefficient map Y, including equilibration and
         rotation: b=O_original Y and Y.H G_original Y=diag(active).
         Returned for retained-space diagnostics, never a frozen SC basis.
     """
@@ -305,14 +309,26 @@ def reduce_tangential_pencil(pencil, active_columns, *, eigh, matmul, gates, kee
     keep = gamma > gates["normalized_gram_keep"]["threshold"] * largest[:, None]
     keep = keep & (largest[:, None] > 0) & _within_budget(gamma, keep_budget)
     count = jnp.sum(keep, axis=-1, dtype=jnp.int64)
-    z = u * (keep / jnp.sqrt(jnp.where(keep, gamma, 1)))[:, None, :]
+    # Budget-excluded leading columns are identically zero; slice u down to the
+    # kept-span width (matching keep_stage on the ordered route) before all
+    # post-Gram GEMMs and the second eigh.
+    width = int(gamma.shape[-1])
+    if keep_budget is not None and (matrix_sharding is None or carrier is not None):
+        width = min(width, max(1, int(keep_budget if carrier is None else carrier)))
+    kept, values = keep[:, -width:], gamma[:, -width:]
+    z = _matrix_layout(
+        u[..., -width:] * (kept / jnp.sqrt(jnp.where(kept, values, 1)))[:, None, :],
+        matrix_sharding)
+    del u
 
     metric = matmul(z, matmul(g, z), transa="C")
-    null_identity = diagonal_like(~keep, g)
+    null_identity = diagonal_like(~kept, metric)
     correction, metric_ok, metric_diagnostics = _metric_inverse_root(
         hermitian_part(metric) + null_identity, matmul=matmul,
-        tolerance=gates["retained_subspace_moments"]["threshold"])
-    z = matmul(z, correction) * keep[:, None, :]
+        tolerance=gates["retained_subspace_moments"]["threshold"],
+        matrix_sharding=matrix_sharding)
+    z = matmul(z, correction) * kept[:, None, :]
+    del correction
     metric = matmul(z, matmul(g, z), transa="C")
     t = hermitian_part(matmul(z, matmul(h, z), transa="C"))
     # The norm puts the inert spectrum strictly below every physical Ritz
@@ -325,17 +341,19 @@ def reduce_tangential_pencil(pencil, active_columns, *, eigh, matmul, gates, kee
     # inert rows, 1-ulp perturbations: 16/400 common, 0/400 distinct; crash
     # lane pool log crash_rb_ep1).  The inert vectors are discarded either way.
     sentinel = -(jnp.linalg.norm(t, axis=(-2, -1)) + 1)
-    side = t.shape[-1]
-    spread = 1 + jnp.arange(side, dtype=sentinel.dtype) / side
+    spread = 1 + jnp.arange(width, dtype=sentinel.dtype) / width
     t = t + null_identity * (sentinel[:, None] * spread[None, :])[:, None, :]
+    del null_identity
     poles, rotation = eigh(t)
     # A silent solver failure is refused by name (gate below), not as a zero-Ritz weight.
     ritz_eigh_finite = (gram_eigh_finite & jnp.all(jnp.isfinite(poles), axis=-1)
                         & jnp.all(jnp.isfinite(rotation), axis=(-2, -1)))
-    active = jnp.arange(g.shape[-1])[None, :] >= g.shape[-1] - count[:, None]
-    b = matmul(matmul(output, z), rotation) * active[:, None, :]
+    active = jnp.arange(width)[None, :] >= width - count[:, None]
+    coefficients = matmul(z, rotation) * active[:, None, :]
+    del z, rotation
+    b = matmul(output, coefficients) * active[:, None, :]
     poles = jnp.where(active, poles, 1.0)
-    wanted_metric = diagonal_like(keep, g)
+    wanted_metric = diagonal_like(kept, metric)
     diagnostics = {
         **metric_diagnostics,
         "gram_diagonal_positive": diagonal_ok,
@@ -351,7 +369,6 @@ def reduce_tangential_pencil(pencil, active_columns, *, eigh, matmul, gates, kee
         "ritz_eigh_finite": ritz_eigh_finite,
     }
     # Undo equilibration in the coefficient map used by retained-space checks.
-    coefficients = matmul(z, rotation) * active[:, None, :]
     return (b, poles, active), diagnostics, scale[:, :, None] * coefficients
 
 

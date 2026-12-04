@@ -1089,13 +1089,15 @@ def _reserve(meta, stage, resident, workspace=0, runs_in=None, book=True):
 
 
 @lru_cache(maxsize=32)
-def response_dense_workspace(mesh_xy, n, batch, layout, *, with_eigh):
+def response_dense_workspace(mesh_xy, n, batch, layout, *, with_eigh, eigh_plan=None):
     """Query the providers of the actual bank programs, before allocation.
 
     Coulomb-root admission compiles checked_program.lower: its whole-chain
     EIGH runs on the complete mesh, including when the reconstruction GEMMs
     use local batches. Price that solver, not a local EIGH stack that the
-    admitted executable does not run.
+    admitted executable does not run. When ``eigh_plan`` is supplied (e.g.,
+    a distributed plan resolved to ``one_device`` by room), price that plan's
+    workspace directly without bootstrapping an unused distributed context.
     """
     from distrib_la import plan, workspace_bytes_per_rank
     from .gw_config import linalg_resolution
@@ -1104,9 +1106,13 @@ def response_dense_workspace(mesh_xy, n, batch, layout, *, with_eigh):
         backend="off" if layout == "local" else "distributed",
         batched_route=resolution.batched_route)
     gemm = workspace_bytes_per_rank(policy,"gemm",((batch,n,n),(batch,n,n)),np.complex128)
-    eig_policy = (plan("eigh", mesh_xy, n=n, backend="distributed", batched_route="auto")
-                  if with_eigh and layout == "local" else policy)
-    eig = workspace_bytes_per_rank(eig_policy,"eigh",((batch,n,n),),np.complex128,checked=True) if with_eigh else 0
+    if with_eigh:
+        eig_policy = (eigh_plan if eigh_plan is not None else
+                      plan("eigh", mesh_xy, n=n, backend="distributed", batched_route="auto")
+                      if layout == "local" else policy)
+        eig = workspace_bytes_per_rank(eig_policy,"eigh",((batch,n,n),),np.complex128,checked=True)
+    else:
+        eig = 0
     return dict(gemm=gemm,eigh=eig,total=gemm+eig,scope="actual-shape ISERV query; GEMM persistent plus concurrent eigh scratch")
 
 
@@ -1185,7 +1191,8 @@ def _bank_execution(meta, mesh_xy, receipt, config, *, photon=False):
                 layout = getattr(kernel, "dense_layout", None) or dense_layout(
                     meta, config, mesh_xy, args[0].shape[-1])
                 native = response_dense_workspace(mesh_xy, args[0].shape[-1], args[0].shape[0], layout,
-                    with_eigh=(stage == "coulomb_sqrt" and not isinstance(kernel, _LocalCoulombProgram)))
+                    with_eigh=(stage == "coulomb_sqrt" and not isinstance(kernel, _LocalCoulombProgram)),
+                    eigh_plan=getattr(kernel, "eigh_plan", None))
                 receipt.setdefault("native_queries",[]).append(dict(stage=stage,**native))
                 new += native["total"]
                 lu = getattr(kernel, "lu", None)
@@ -1241,11 +1248,11 @@ def _bank_execution(meta, mesh_xy, receipt, config, *, photon=False):
 
 
 def _quantize_room(room):
-    """Quantize multi-GiB room budgets down to 256 MiB buckets; keep small test rooms exact."""
+    """Quantize multi-GiB room budgets down to 1 GiB buckets; keep small test rooms exact."""
     if room is None:
         return None
     r = int(room)
-    return r if r < (1 << 28) else (r >> 28) << 28
+    return r if r < (1 << 30) else (r >> 30) << 30
 
 
 class _LocalCoulombProgram:
@@ -1402,8 +1409,10 @@ def _coulomb_algebra_cached(mesh_xy, n_packed, n_logical, layout, room=None):
         return _build_checked(plan("eigh", mesh_xy, n=n_packed, budget_bytes=room), "off")
 
     eig = plan("eigh", mesh_xy, backend="distributed", n=n_packed,
-               batched_route=resolution.batched_route)
-    return _build_checked(eig, "distributed")
+               batched_route=resolution.batched_route, budget_bytes=room)
+    kernel = _build_checked(eig, "distributed")
+    kernel.eigh_plan = eig
+    return kernel
 
 
 def _select_coulomb_program(proposed, values, *, mesh_xy, n_logical, layout):
@@ -1426,12 +1435,18 @@ def _select_coulomb_program(proposed, values, *, mesh_xy, n_logical, layout):
                   _coulomb_algebra(mesh_xy, n, n_logical, candidate))
         programs[candidate] = kernel
         executable = _compiled(kernel, (values,))
+        eig_plan = getattr(kernel, "eigh_plan", None)
+        uses_distributed_ctx = (
+            not isinstance(kernel, _LocalCoulombProgram)
+            and (eig_plan is None or eig_plan.backend not in ("native", "one_device"))
+        )
         native = response_dense_workspace(mesh_xy, n, batch, candidate,
-            with_eigh=not isinstance(kernel, _LocalCoulombProgram))
+            with_eigh=not isinstance(kernel, _LocalCoulombProgram),
+            eigh_plan=eig_plan)
         source = f"compiled {candidate} Coulomb roots plus native workspace"
         priced = replace(compiled_price(compiled=executable, extra=native["total"],
                          ranks=ranks, face=True, source=source,
-                         contexts=ranks > 1 and not isinstance(kernel, _LocalCoulombProgram)),
+                         contexts=ranks > 1 and uses_distributed_ctx),
                          whole=n if candidate == "local" else 0)
         # Both checked programs include the whole-mesh eigensolver retry.
         # The shared policy charges its contexts only when the run budget
@@ -1573,7 +1588,7 @@ def _prewarm_response_imports() -> None:
         def _load():
             try:
                 import minimax
-                _ = minimax.RESPONSE_NODE_CAPACITY
+                _ = minimax.response_group_rules
                 from . import response_pencil as _rp  # noqa: F401
             except Exception:
                 pass
@@ -1605,7 +1620,9 @@ def compile_coulomb_roots_ahead(meta, config, mesh_xy, n_q):
     if linalg_resolution({"linalg": config.backend.linalg}).layout == "local":
         return
     layout = dense_layout(meta, config, mesh_xy, basis.n_packed)
-    _compiled(_coulomb_algebra(mesh_xy, basis.n_packed, basis.n_logical, layout),
+    from common.gpu_utils import shared_device_room
+    room = shared_device_room("tangential bank Coulomb root eigh")
+    _compiled(_coulomb_algebra(mesh_xy, basis.n_packed, basis.n_logical, layout, room),
               (_packed_v(mesh_xy, n_q, basis.n_packed),), ahead=True)
 
 
@@ -1622,10 +1639,8 @@ def _coulomb_roots(meta, basis, resource, layout, mesh_xy, q_span, execute):
     # compiles beside the read and the pack below instead of after them.
     # Under linalg = local the root's eigh is placed in the room beside what the bank holds now
     # (bucketed: the program is cached on it); every rank enters the agreement.
-    from .gw_config import linalg_resolution
     from common.gpu_utils import shared_device_room
-    room = (shared_device_room("tangential bank Coulomb root eigh")
-            if linalg_resolution({"linalg": layout}).layout == "local" else None)
+    room = shared_device_room("tangential bank Coulomb root eigh")
     kernel = _coulomb_algebra(mesh_xy, basis.n_packed, basis.n_logical, layout, room)
     _compiled(kernel, (_packed_v(mesh_xy, shape[0], basis.n_packed),), ahead=True)
     if resource.get("path") is None:
@@ -2190,6 +2205,30 @@ def _reciprocity_scalars_kernel(mesh):
         scale = jnp.max(jnp.abs(value), axis=(-2, -1))
         return defect / jnp.where(scale > 0, scale, 1)
     return kernel
+
+
+@lru_cache(maxsize=None)
+def _reciprocity_rows_kernel(mesh):
+    from common.collectives import transpose_xy
+
+    @jax.jit
+    def kernel(value, rows):
+        sub = jnp.take(value, rows, axis=0)
+        defect = jnp.max(jnp.abs(sub - transpose_xy(sub, mesh)), axis=(-2, -1))
+        scale = jnp.max(jnp.abs(sub), axis=(-2, -1))
+        return defect / jnp.where(scale > 0, scale, 1)
+    return kernel
+
+
+def _reciprocity_census_batch(receipt, value, trim_parents, qids, q0, u_ry, mesh_xy):
+    """Record reciprocity defects for all TRIM parents of one real support in one call."""
+    from common.collectives import device_put_process_local_cached
+    rel = np.asarray([iq - q0 for iq in trim_parents], dtype=np.int32)
+    idx = device_put_process_local_cached(rel, NamedSharding(mesh_xy, P()))
+    scalars = _reciprocity_rows_kernel(mesh_xy)(value, idx)
+    entries = [(dict(q_parent=int(iq), q_full=int(qids[iq]), u_ry=float(u_ry)), i)
+               for i, iq in enumerate(trim_parents)]
+    receipt.setdefault("_reciprocity_pending", []).append((scalars, entries))
 
 
 def _reciprocity_census(receipt, value, z_batch, q_full, parent, meta):
@@ -3871,20 +3910,22 @@ def produce_sample_bank(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_i
         if need_value and not partner:
             if vertex is not None:
                 _photon_sample_norms(receipt,value,q0,sample,bank_io["photon_layout"],mesh_xy)
-            for iq in range(q0,q1):
+            elif z[sample].real == 0:
                 # Both censuses read only self-negative (TRIM) parents at real
                 # supports (Re z = 0); test that on the host first, so no other
-                # parent or sample dispatches a device slice (0.2 s per map on
-                # Fe 4^3 charge), and a batch-layout line pair is never sliced.
-                if vertex is None and z[sample].real == 0 and _self_negative(int(qids[iq]),meta):
-                    part = slice(iq-q0,iq-q0+1)
-                    _reciprocity_census(receipt,_parent_row(value,iq-q0,mesh_xy),z[sample:sample+1],
-                                        int(qids[iq]),iq,meta)
+                # parent or sample dispatches a device slice, and batch all TRIM
+                # parents of this sample into one fused reciprocity kernel.
+                trim_parents = [iq for iq in range(q0, q1) if _self_negative(int(qids[iq]), meta)]
+                if trim_parents:
+                    _reciprocity_census_batch(receipt, value, trim_parents, qids, q0,
+                                              z[sample].imag, mesh_xy)
                     # Diagnostic only (nothing reads it): an extra Dyson solve per
                     # imaginary sample at every TRIM parent, so it runs under the
                     # debug-output dial, never in the production prefactor.
                     if ordered and tr_odd_census:
-                        _tr_odd_census(receipt,dyson.value,h[part],census_chi[part],value[part],z[sample:sample+1],int(qids[iq]))
+                        for iq in trim_parents:
+                            part = slice(iq-q0,iq-q0+1)
+                            _tr_odd_census(receipt,dyson.value,h[part],census_chi[part],value[part],z[sample:sample+1],int(qids[iq]))
         return value, slope
 
     def dense_spans(sample):

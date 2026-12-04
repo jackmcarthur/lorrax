@@ -517,10 +517,11 @@ def _reshard_stack_program_cached(op: str, mesh: Mesh, shape: tuple, dtype: str,
     if gathered:
         attempts.append(partial(_gathered_eigh, mesh=mesh))
     attempts = {"first": attempts[:1], "retry": attempts[1:], "all": attempts}[phase]
-    return jax.jit(lambda a: checked("eigh", tuple(attempts), lambda r: _local_eigh_errors(a, *r, mesh=mesh, cut=cut),
-                                     (a,), constrain=eigh_layout(mesh, 3),
-                                     final=phase != "first"),
-                   out_shardings=(out, replicated))
+    def _run_checked(a):
+        return checked("eigh", tuple(attempts), lambda r: _local_eigh_errors(a, *r, mesh=mesh, cut=cut),
+                       (a,), constrain=eigh_layout(mesh, 3),
+                       final=phase != "first")
+    return jax.jit(_run_checked, out_shardings=(out, replicated))
 
 
 def _local_eigh_errors(a, values, vectors, *, mesh=None, cut=None):
@@ -715,13 +716,30 @@ def _analysis_bytes(executable) -> int | None:
 
 
 def _library_bytes(p, abstract, single: bool) -> int | None:
-    """The leg library program's compiled per-device bytes on these operands, or None where no
-    library resolves on this host."""
+    """The leg library program's compiled per-device bytes plus native library workspace
+    on these operands, or None where no library resolves on this host."""
     try:
         lib = p._library_plan()
     except (RuntimeError, ValueError):
         return None
-    return _program_bytes((lambda *o: lib(*o)) if single else (lambda *o: lib.batched(*o)), abstract)
+    compiled = _program_bytes((lambda *o: lib(*o)) if single else (lambda *o: lib.batched(*o)), abstract)
+    if compiled is None:
+        return None
+    vendor = 0
+    if lib.backend == "cusolvermp":
+        n = int(abstract[0].shape[-1])
+        dt = abstract[0].dtype
+        if p.op == "solve_lu":
+            from distrib_la.workspace import lu_workspace_bytes
+            vendor = int(lu_workspace_bytes(p.mesh, n, dt, p.budget_bytes))
+        elif p.op == "eigh":
+            from distrib_la import _cusolvermp, workspace as _ws
+            if _cusolvermp.has_context(p.mesh):
+                vendor = int(workspace_bytes_per_rank(
+                    lib, "eigh", (tuple(int(s) for s in abstract[0].shape),), dt))
+            else:
+                vendor = int(_ws.local_eigh_workspace(p.mesh, 1, n, dt))
+    return int(compiled) + vendor
 
 
 _LIBRARY_BYTES_DEFAULT = _library_bytes
@@ -986,6 +1004,122 @@ def _measured_rounds(p, A, args, single: bool = False):
     library = _resolve._DISTRIBUTED_DEFAULT.get((p.op, platform))
     ranks = int(p.mesh.shape["x"]) * int(p.mesh.shape["y"])
     candidates = [1] if single else _round_candidates(shapes[0][0], ranks)
+    default = _library_bytes is _LIBRARY_BYTES_DEFAULT
+
+    # Room-gated legs (ONE_DEVICE_BY_ROOM: CUDA eigh/solve_lu, ROCm solve_lu):
+    # resolve_backend already verified n <= one_device_max_n(room). When the
+    # conservative analytical upper bound for the room-rule round count fits
+    # inside room, admit one_device directly without compiling a thrown-away
+    # cusolvermp or standalone probe executable. Near the capacity boundary
+    # (upper > room), measure actual compiled one_device bytes + local solver
+    # workspace and fall back cleanly to the leg library (0) if no round fits.
+    if (p.op, platform) in _resolve.ONE_DEVICE_BY_ROOM and room is not None and default:
+        from distrib_la._one_device import one_device_bytes, rounds_for
+        nb = 1 if single else int(shapes[0][0])
+        n = int(shapes[0][-1])
+        width = int(shapes[1][-1]) if p.op == "solve_lu" and len(shapes) > 1 else None
+        bound = _resolve.one_device_max_n(p.op, platform, room)
+        if bound is not None and n <= int(bound):
+            r_room = 1 if single else int(rounds_for(
+                nb, n, ranks, _resolve.one_device_round_n(p.op, platform, int(bound)), width))
+            share_r = 1 if single else max(1, -(-(-(-nb // r_room)) // ranks))
+            itemsize = int(np.dtype(dtypes[0]).itemsize)
+            width_eff = n if width is None else int(width)
+            side_eff = max(n, width_eff)
+            face_bytes = -(-(nb * n * width_eff * itemsize) // ranks)
+            upper_r = share_r * one_device_bytes(p.op, side_eff, itemsize) + face_bytes
+            if room_test(lambda rr, u=upper_r: u <= rr, room):
+                line = (f"{p.op} 'distributed' {'x'.join(map(str, shapes[0]))} on the "
+                        f"{int(p.mesh.shape['x'])}x{int(p.mesh.shape['y'])} {platform} mesh: "
+                        f"room-admitted (upper {upper_r / 1e9:.4f} GB <= room {room / 1e9:.2f} GB) "
+                        f"-> one_device in {r_room} round(s)")
+                _resolve._SIZE_DECISIONS.setdefault(("measured",) + key, line)
+                _resolve.announce_once(("distrib_la.plan", "measured", key),
+                                       f"  [distrib_la.plan] {line}", scope="rank0")
+                return r_room
+
+            # Tight room near the capacity boundary: measure actual compiled
+            # one_device bytes + local native solver workspace (no dead library compile).
+            import hashlib
+            import time
+            started = time.perf_counter()
+            devices = p.mesh.devices.flat
+            kind = str(getattr(next(iter(devices)), "device_kind", ""))
+            disk_key = json.dumps(["room_tight", p.op, shapes, [str(d) for d in dtypes],
+                                   [int(p.mesh.shape["x"]), int(p.mesh.shape["y"])], platform, kind,
+                                   library, p.requested_batched_route, bool(single),
+                                   candidates, _measured_code_hash(), native_closure_identity(platform)])
+            if disk_key in _MEASURED:
+                source, agreed = "memoised", _MEASURED[disk_key]
+            else:
+                tag = hashlib.sha256(disk_key.encode()).hexdigest()[:24]
+                cached = _measured_cache_get(disk_key, candidates, need_library=False)
+                probe = _exchange(tag + "/probe", {
+                    "room": room, "hit": cached is not None, "library": None,
+                    "rounds": {} if cached is None else cached["rounds"],
+                    "rounds_min": {} if cached is None else cached["rounds_min"]})
+                if len({v["room"] for v in probe}) > 1:
+                    raise RuntimeError(f"distrib_la measured size route: {p.op} {shapes[0]} has a room "
+                                       f"that differs across processes ({[v['room'] for v in probe]}); "
+                                       f"refusing rather than route divergently")
+                if all(v["hit"] for v in probe):
+                    source = "cached"
+                    agreed = _agreed(probe, need_library=False)
+                else:
+                    source = "compiled"
+                    spec = P("x", "y") if single else P(None, "x", "y")
+                    face = NamedSharding(p.mesh, spec)
+                    abstract = tuple(jax.ShapeDtypeStruct(s, d, sharding=face)
+                                     for s, d in zip(shapes, dtypes))
+                    rounds_local = {}
+                    for r in candidates:
+                        fn = ((lambda *o: p(*o, _rounds=1)) if single
+                              else (lambda *o, _r=r: p.batched(*o, _rounds=_r)))
+                        c_r = _program_bytes(fn, abstract)
+                        if c_r is not None and platform == "CUDA":
+                            from distrib_la import workspace as _ws
+                            if p.op == "solve_lu":
+                                c_r += int(_ws.local_lu_workspace(p.mesh, n, dtypes[0]))
+                            elif p.op == "eigh":
+                                sh_r = 1 if single else max(1, -(-(-(-nb // r)) // ranks))
+                                c_r += int(_ws.local_eigh_workspace(p.mesh, sh_r, n, dtypes[0], batched=not single))
+                        rounds_local[str(r)] = None if c_r is None else int(c_r)
+                    mine = {"library": None, "rounds": rounds_local}
+                    agreed = _agreed(_exchange(tag + "/measure", mine), need_library=False)
+                    if agreed is not None and _valid_costs(agreed, candidates, need_library=False):
+                        _measured_cache_put(disk_key, agreed)
+                _MEASURED[disk_key] = agreed
+            seconds = time.perf_counter() - started
+            costs = {} if agreed is None else {int(r): c for r, c in agreed["rounds"].items()}
+            if not costs or all(c is None for c in costs.values()):
+                chosen = None
+                verdict = "one_device's own rounds (unpriced backend)"
+            else:
+                fits = [r for r in candidates
+                        if costs.get(r) is not None and room_test(lambda rr, c=costs[r]: c <= rr, room)]
+                if fits:
+                    chosen = fits[0]
+                    verdict = f"one_device in {chosen} round(s)"
+                else:
+                    try:
+                        p._library_plan()
+                        chosen = 0
+                        verdict = f"{library} (one_device exceeds room {room / 1e9:.2f} GB)"
+                    except (RuntimeError, ValueError):
+                        chosen = None
+                        verdict = "one_device's own rounds (no library on this host)"
+            gb = lambda b: "n/a" if b is None else f"{b / 1e9:.4f}"
+            tried = ", ".join(f"{r}: {gb(c)}" for r, c in costs.items())
+            line = (f"{p.op} 'distributed' {'x'.join(map(str, shapes[0]))} on the "
+                    f"{int(p.mesh.shape['x'])}x{int(p.mesh.shape['y'])} {platform} mesh: "
+                    f"measured ({source}, agreed over {jax.process_count()} process(es), "
+                    f"{seconds:.2f} s) per-rank GB: one_device by rounds {{{tried}}}; "
+                    f"room {room / 1e9:.2f} GB -> {verdict}")
+            _resolve._SIZE_DECISIONS.setdefault(("measured",) + key, line)
+            _resolve.announce_once(("distrib_la.plan", "measured", key),
+                                   f"  [distrib_la.plan] {line}", scope="rank0")
+            return chosen
+
     incumbent = _incumbent(p, shapes, single)
     need_library = incumbent == 0
     if need_library:

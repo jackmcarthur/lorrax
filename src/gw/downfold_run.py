@@ -398,19 +398,25 @@ def _take_q_rows(arr, rows):
 
 @lru_cache(maxsize=None)
 def _take_rows_of(mesh_xy):
-    return jax.jit(lambda a, r: jnp.take(a, r, axis=0),
+    def take_rows(a, r):
+        return jnp.take(a, r, axis=0)
+    return jax.jit(take_rows,
                    out_shardings=NamedSharding(mesh_xy, P(None, "x", "y")))
 
 
 @lru_cache(maxsize=None)
 def _max_abs_diff_of(mesh_xy):
-    return jax.jit(lambda a, b: jnp.max(jnp.abs(a - b)),
+    def max_abs_diff(a, b):
+        return jnp.max(jnp.abs(a - b))
+    return jax.jit(max_abs_diff,
                    out_shardings=NamedSharding(mesh_xy, P()))
 
 
 @lru_cache(maxsize=None)
 def _max_abs_of(mesh_xy):
-    return jax.jit(lambda a: jnp.max(jnp.abs(a)),
+    def max_abs(a):
+        return jnp.max(jnp.abs(a))
+    return jax.jit(max_abs,
                    out_shardings=NamedSharding(mesh_xy, P()))
 
 
