@@ -47,6 +47,7 @@ static ffi::Error fail(const char* gate, const std::string& why,
 struct Kernels {
     rtc::Function z = nullptr, d = nullptr, z32 = nullptr, d32 = nullptr;
     rtc::Function zc = nullptr, z32c = nullptr;    // conj_b: B conjugated on load
+    unsigned smem_z = 0, smem_d = 0, smem_z32 = 0, smem_d32 = 0;  // dynamic SMEM bytes (DMMA)
 };
 
 // Targets with FP64 MFMA (v_mfma_f64_16x16x4f64): CDNA2 gfx90a and CDNA3 gfx94x.
@@ -96,12 +97,26 @@ static ffi::Error kernels(std::string_view cache_dir, Kernels* out) {
     // CUDA compute capability >= 8.0: DMMA m8n8k4 f64); every other target takes the FMA path.
     const int mfma = mfma_target(arch) ? 1 : 0;
     const int dmma = dmma_target(arch) ? 1 : 0;
+    int dmma_stages = 2;
+#if defined(LRX_LEG_CUDA)
+    if (dmma) {
+        int optin = 0, sm_sm = 0, rsv = 0;
+        if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&sm_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&rsv, cudaDevAttrReservedSharedMemoryPerBlock, dev) == cudaSuccess) {
+            // 3-stage TK=8 for 64x64 c128: 3 * 2 * kTk * 64 * 16 = 49152 B (keeps 2 blocks/SM on A100/H100).
+            const int need3 = 3 * 2 * kTk * kTm * 16;
+            if (need3 <= optin && 2 * (need3 + rsv) <= sm_sm) dmma_stages = 3;
+        }
+    }
+#endif
     if (mfma || dmma) prog.entries = {"lrx_active_gemm_d", "lrx_active_gemm_zc", "lrx_active_gemm_z32",
                                       "lrx_active_gemm_d32", "lrx_active_gemm_z32c"};
     prog.defs = {rtc::kOptOption, "-std=c++17", rtc::arch_option(arch),
                  "-DLRX_TM=" + std::to_string(kTm), "-DLRX_TN=" + std::to_string(kTn),
                  "-DLRX_TK=" + std::to_string(kTk), "-DLRX_MFMA=" + std::to_string(mfma),
                  "-DLRX_DMMA=" + std::to_string(dmma)};
+    if (dmma) prog.defs.push_back("-DLRX_DMMA_STAGES=" + std::to_string(dmma_stages));
     const std::string key_hex = rtc::hex16(rtc::key(prog, nullptr));
     const std::string dir(cache_dir);
     std::string path;
@@ -130,6 +145,39 @@ static ffi::Error kernels(std::string_view cache_dir, Kernels* out) {
     if (img.fns.size() == 5) { k.z32 = img.fns[2]; k.d32 = img.fns[3]; k.z32c = img.fns[4]; }
     if (k.d == nullptr || k.zc == nullptr)
         return fail("active-gemm-build", "entry lrx_active_gemm_d or lrx_active_gemm_zc missing", ffi::ErrorCode::kInternal);
+    if (dmma) {
+        k.smem_z = static_cast<unsigned>(dmma_stages * 2 * kTk * kTm * 16);
+        k.smem_d = static_cast<unsigned>(dmma_stages * 2 * kTk * kTm * 8);
+        k.smem_z32 = static_cast<unsigned>(2 * 2 * kTk * 32 * 16);
+        k.smem_d32 = static_cast<unsigned>(2 * 2 * kTk * 32 * 8);
+#if defined(LRX_LEG_CUDA)
+        const rtc::DriverApi& api = rtc::driver_api();
+        auto set_optin = [&](rtc::Function f, unsigned bytes) -> ffi::Error {
+            if (f == nullptr) return ffi::Error::Success();
+            if (bytes >= 49152u) {
+                const CUresult cr = api.FuncSetAttribute(
+                    f, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, static_cast<int>(bytes));
+                if (cr != CUDA_SUCCESS)
+                    return fail("active-gemm-smem", "cuFuncSetAttribute(max_dyn): " + rtc::err_string(cr),
+                                ffi::ErrorCode::kInternal);
+            }
+            if (bytes > 32768u) {
+                const CUresult cr = api.FuncSetAttribute(
+                    f, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100);
+                if (cr != CUDA_SUCCESS)
+                    return fail("active-gemm-smem", "cuFuncSetAttribute(carveout): " + rtc::err_string(cr),
+                                ffi::ErrorCode::kInternal);
+            }
+            return ffi::Error::Success();
+        };
+        FFI_RETURN_IF_ERROR(set_optin(k.z, k.smem_z));
+        FFI_RETURN_IF_ERROR(set_optin(k.zc, k.smem_z));
+        FFI_RETURN_IF_ERROR(set_optin(k.d, k.smem_d));
+        FFI_RETURN_IF_ERROR(set_optin(k.z32, k.smem_z32));
+        FFI_RETURN_IF_ERROR(set_optin(k.z32c, k.smem_z32));
+        FFI_RETURN_IF_ERROR(set_optin(k.d32, k.smem_d32));
+#endif
+    }
     g_cache.emplace(dev, k);
     *out = k;
     return ffi::Error::Success();
@@ -199,8 +247,11 @@ static ffi::Error Launch(lrx::gpu::Stream stream, ffi::AnyBuffer a, ffi::AnyBuff
                     &alpha_re, &alpha_im, &beta_re, &beta_im, &read_c};
     const unsigned gx = static_cast<unsigned>((n + bt - 1) / bt);
     const unsigned gy = static_cast<unsigned>((m + bt - 1) / bt);
+    const unsigned smem = dt == ffi::DataType::C128
+        ? (small ? ks.smem_z32 : ks.smem_z)
+        : (small ? ks.smem_d32 : ks.smem_d);
     const rtc::Result r = rtc::driver_api().LaunchKernel(
-        fn, gx, gy, static_cast<unsigned>(nq), kThreads, 1, 1, 0,
+        fn, gx, gy, static_cast<unsigned>(nq), kThreads, 1, 1, smem,
         reinterpret_cast<rtc::Stream>(stream), args, nullptr);
     if (r != rtc::kOk)
         return fail("active-gemm-launch", LRX_MODULE_API "ModuleLaunchKernel: " + rtc::err_string(r),
