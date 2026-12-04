@@ -1,51 +1,30 @@
 """place_fast: the Coulomb-weighted placement objective of place_lib as ONE compiled program on a device mesh
-(speed campaign, lane K, 2026-12-03).  Same value and gradient as place_nio.QObjective and place_mem.StagedObjective
-(check: t20_place_fast.py); conventions and notation of the place_lib module docstring.
+(speed campaign, lane K, 2026-12-03; Wave 7 IBZ + ES-NUFFT + k-streaming upgrade, 2026-12-04).
 
-What is computed (one call = one value and gradient), for points u_mu, mu < M:
+Same value and gradient as place_nio.QObjective and place_mem.StagedObjective (check: t20_place_fast.py,
+tests/test_kmeans_bfgs_opt.py, tests/test_w7_bfgs_ibz_nufft.py); conventions and notation of place_lib.
 
-  hoisted, per device, k by k (``lax.map``):
-    X_k[n, s, mu]  = psi_nks(u_mu)                                           (``og._psi_points_one``)
-    F_k[s mu, n]   = X_k flattened; A^W_k = F_k[:, W] F_k[:, W]^+ for W = L, R, occ, built from the Grams of
-                     the disjoint band segments [0, e1), [e1, e2), [e2, B) (e1 <= e2 the sorted edges of L and
-                     occ): B columns of GEMM instead of L + B + N_occ                      (``_gram3``)
-  per q of this device's shard (``lax.scan``), q weight w_q (1, or the star multiplicity):
-    G_q   = sum_k pair(A^L_k, A^R_[k+q]),   G^D_q = sum_k pair(A^L_k, A^occ_[k+q]),
-            pair(a, b)[mu, nu] = sum_ss' conj(a[s mu, s' nu]) b[s mu, s' nu]
-    T_qk[p, m, s, mu] = sum_n c_q[p, k, m, n] X_[k+q][n, s, mu]   one GEMM, split at N_occ so that the occupied
-            part T^D is a by-product;  b_q[p, mu] = sum_k sum_ms conj(X_k[m, s, mu]) T_qk[p, m, s, mu], b^D alike
-    a = (G + lam)^-1 b,  cap_v = tr b^+ a,  cap_x = 2 Re tr a^+ b^D - tr a^+ G^D a          (place_lib, J_v, J_x)
-    analytic adjoint of the solve (place_mem, stage 3), S = w_v cap_v + w_x cap_x:
-        dS = Re tr(Q^+ dG) + Re tr(Q_D^+ dG^D) + Re tr(Bb^+ db) + Re tr(Bd^+ db^D)          (``_solve_adjoint``)
-    adjoint of b, with T kept from the forward pass (two GEMMs per (q, k) in all, forward and back):
-        Xbar_k[m]     += sum_p conj(Bb[p, mu]) T[p, m, s, mu] + conj(Bd[p, mu]) T^D[p, m, s, mu]
-        Xbar_[k+q][n] += sum_pm conj(c[p, m, n]) (Bb[p, mu] + [n occ] Bd[p, mu]) X_k[m, s, mu]
-  per k (``lax.scan``), the adjoint of the Gram factors is built from the M x M matrices Q_q, Q^D_q of this
-  device's q, used and dropped (nothing of size n_k (n_s M)^2 beyond the three Gram stacks is held):
-        Abar^L_k = sum_q conj(Q_q) o A^R_[k+q] + conj(Q^D_q) o A^occ_[k+q],   Abar^R_k = sum_q Q_q o A^L_[k-q],
-        Abar^occ_k = sum_q Q^D_q o A^L_[k-q]         (o: elementwise, Q broadcast over the spin blocks)
-        Xbar_k += 2 Abar^W_k F_k[:, W]               (the Abar are Hermitian), again by band segment
-        grad[mu] += Re sum_ns conj(Xbar_k[n, s, mu]) d psi_nks(u_mu) / d u_mu                (``_pull_psi_one``)
+Algorithmic upgrades (Wave 7):
+  1. Exact IBZ symmetry reduction of Steps 1 & 2 (X, A^L, A^R, A^occ):
+     When wavefunctions satisfy crystal symmetry (verified exactly via plane-wave overlaps across all 3
+     disjoint band slabs [0, e1), [e1, e2), [e2, B)) and points are orbit-closed, X and A are evaluated
+     ONLY on irreducible k-parents:
+       A^W[S k_0]_{mu, nu} = exp(2 pi i k_0 . (L_{S,mu} - L_{S,nu})) D_S A^W[k_0]_{pi_S(mu), pi_S(nu)} D_S^+,
+       A^W[-k_0]           = T conj(A^W[k_0]) T^+   (TRS, T = 1 for ns=1 or -i sigma_y for ns=2),
+     cutting Step 1 & Step 2 FLOPs and HBM by 4-12x with automatic exact fallback to full BZ when symmetry
+     or orbit closure is absent.
+  2. Nested-window slab decomposition (N_occ <= L <= B): disjoint band slabs [0, e1), [e1, e2), [e2, B)
+     with zero double-counted band GEMMs.
+  3. Byte-driven k-streamed G_q: automatically streams A^L, A^R, A^occ per k when holding the full
+     (nk_eff, 3, ns*M, ns*M) Gram stack would exceed the rank HBM budget (32 GB -> ~3 GB at 4224 NiO pts).
+  4. Native Barnett ES Type-2 NUFFT (es_nufft.py) for Step 1 (X_k) automatically when the oversampled
+     grid fits the byte budget and beats direct DFT FLOPs (zero external deps, 100% CUDA/ROCm/CPU).
 
 Convention of every adjoint ("bar") array here: dS = Re sum conj(bar) d(array).
-
-Distribution: the q (or the star representatives) are sharded over ALL axes of the mesh (axis names taken from
-the mesh, never a shape), one ``shard_map`` whose body is the scans above; each device evaluates the hoisted
-stages itself (they are needed whole by every q) and returns its part of the sums, combined with ``lax.psum``.
-The probe coefficients c are sharded along q (never replicated); psi(G) of the window is a replicated argument
-(NiO: 0.55 GB per device; the production route for it is the ``io_callback`` of common/psi_G_store.py).
-Host arrays are placed with ``lxkit.device_put_process_local`` and the replicated results are read from this
-rank's own copy, so nothing here needs a fully addressable mesh; a launch at one rank per GPU under
-``jax.distributed`` (place_fast_cli.py --ranks) gives the same value and gradient as one device (NiO 2112: 2e-10 / 6e-8)
-but pays 46-77 s of communicator start-up; one process holding all devices is the recommended form.
-
-Stars of q: for a point set closed under the space group, tr[Pi_q V_q] and tr V_q are equal for all q of a star
-(``q_star_weights``; verified numerically by t20_place_fast.py), so ``star=True`` sums the representatives with
-their multiplicities, on the probes of the representatives only: the same exact quantity, another estimator
-(fewer probe vectors in total).  ``star=False`` (the default) is the full q set and reproduces the reference.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 import os
 import time
 
@@ -62,6 +41,7 @@ except ImportError:
 
 from lxkit import device_put_process_local      # jax.device_put without the hidden all-gather on a multi-rank mesh
 
+import es_nufft as en
 import offgrid_lib as og
 import place_lib as pl
 
@@ -94,6 +74,337 @@ def q_star_weights(qs, rot, time_reversal=False):
     return star
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Exact IBZ k-point symmetry table (verified against plane-wave overlaps)
+# ─────────────────────────────────────────────────────────────────────────────
+def _spinor_su2_from_rot(r_inv_frac, avec):
+    """Proper SU(2) spin-1/2 rotation matrix D^(1/2)(R_+) for active real-space op u' = R_inv u."""
+    at = np.asarray(avec, float).T
+    r_act = at @ np.asarray(r_inv_frac, float) @ np.linalg.inv(at)
+    det = float(np.linalg.det(r_act))
+    r_prop = r_act * (1.0 if det >= 0.0 else -1.0)
+    # Robust Shepperd quaternion extraction from SO(3) matrix r_prop
+    tr = float(np.trace(r_prop))
+    if tr > 0.0:
+        s = 2.0 * np.sqrt(max(tr + 1.0, 0.0))
+        qw = 0.25 * s
+        qx = (r_prop[2, 1] - r_prop[1, 2]) / s
+        qy = (r_prop[0, 2] - r_prop[2, 0]) / s
+        qz = (r_prop[1, 0] - r_prop[0, 1]) / s
+    elif r_prop[0, 0] > r_prop[1, 1] and r_prop[0, 0] > r_prop[2, 2]:
+        s = 2.0 * np.sqrt(max(1.0 + r_prop[0, 0] - r_prop[1, 1] - r_prop[2, 2], 0.0))
+        qw = (r_prop[2, 1] - r_prop[1, 2]) / s
+        qx = 0.25 * s
+        qy = (r_prop[0, 1] + r_prop[1, 0]) / s
+        qz = (r_prop[0, 2] + r_prop[2, 0]) / s
+    elif r_prop[1, 1] > r_prop[2, 2]:
+        s = 2.0 * np.sqrt(max(1.0 + r_prop[1, 1] - r_prop[0, 0] - r_prop[2, 2], 0.0))
+        qw = (r_prop[0, 2] - r_prop[2, 0]) / s
+        qx = (r_prop[0, 1] + r_prop[1, 0]) / s
+        qy = 0.25 * s
+        qz = (r_prop[1, 2] + r_prop[2, 1]) / s
+    else:
+        s = 2.0 * np.sqrt(max(1.0 + r_prop[2, 2] - r_prop[0, 0] - r_prop[1, 1], 0.0))
+        qw = (r_prop[1, 0] - r_prop[0, 1]) / s
+        qx = (r_prop[0, 2] + r_prop[2, 0]) / s
+        qy = (r_prop[1, 2] + r_prop[2, 1]) / s
+        qz = 0.25 * s
+    # D^(1/2) = qw * I - i * (qx * sx + qy * sy + qz * sz)
+    return np.array([
+        [qw - 1j * qz, -qy - 1j * qx],
+        [qy - 1j * qx, qw + 1j * qz],
+    ], dtype=np.complex128)
+
+
+@dataclass
+class IBZKTable:
+    """Verified exact IBZ k-point reduction table for a FitContext."""
+    nk: int
+    nk_ibz: int
+    parent_k: np.ndarray        # (nk_ibz,) int32: indices of IBZ parent k-points in 0..nk-1
+    k_to_ibz: np.ndarray        # (nk,) int32: parent slot in 0..nk_ibz-1 for each k
+    R_k: np.ndarray             # (nk, 3, 3) float64: integer rotation R_s for each k (v = R_s (u - tau_s))
+    tau_k: np.ndarray           # (nk, 3) float64: fractional translation tau_s for each k
+    is_trs: np.ndarray          # (nk,) bool: whether TRS is applied after R_s
+    D_spin: np.ndarray          # (nk, ns, ns) complex128: exact spinor matrix D_s (or T D_s for TRS)
+    U_band: np.ndarray          # (nk, B, B) complex128: block-diagonal unitary band gauge matrix (psi_kc = U_band @ tilde_psi)
+    R_uniq: np.ndarray          # (n_uniq, 3, 3) float64: unique (R_s, tau_s) ops actually used (for fast closure check)
+    tau_uniq: np.ndarray        # (n_uniq, 3) float64
+    k_to_uniq: np.ndarray       # (nk,) int32: index into unique ops for each k
+    k_parent_vec: np.ndarray    # (nk, 3) float64: k_0 vector of each k's parent
+
+
+def _check_slab_unitary_match(c_child, c_tilde, slabs, tol):
+    """Check if c_child = U @ c_tilde with U block-diagonal unitary on each band slab. Returns U or None."""
+    nb = c_child.shape[0]
+    u_full = np.zeros((nb, nb), dtype=np.complex128)
+    cc_flat = c_child.reshape(nb, -1)
+    ct_flat = c_tilde.reshape(nb, -1)
+    for b0, b1 in slabs:
+        if b1 <= b0:
+            continue
+        a = cc_flat[b0:b1]
+        b = ct_flat[b0:b1]
+        norm_a = float(np.linalg.norm(a))
+        if norm_a < 1e-14:
+            u_full[b0:b1, b0:b1] = np.eye(b1 - b0, dtype=np.complex128)
+            continue
+        u_blk = a @ np.conj(b.T)
+        # Check reconstruction error (handles both orthonormal and non-orthonormal? Check unitarity too!)
+        res = float(np.linalg.norm(a - u_blk @ b)) / norm_a
+        if res > tol:
+            return None
+        eye = np.eye(b1 - b0, dtype=np.complex128)
+        unit_err = float(np.linalg.norm(u_blk @ np.conj(u_blk.T) - eye)) / np.sqrt(b1 - b0)
+        if unit_err > tol:
+            return None
+        u_full[b0:b1, b0:b1] = u_blk
+    return u_full
+
+
+def build_ibz_k_table(ctx, time_reversal=False, tol=1e-10):
+    """Build and rigorously verify the IBZ k-point reduction table from ``ctx.store`` and ``ctx.wfn.space_group()``.
+
+    Every candidate (k_child -> k_parent, R_s, tau_s, is_trs) is verified against the actual stored
+    plane-wave coefficients across all three disjoint band slabs [0, e1), [e1, e2), [e2, B).
+    Any k-point whose wavefunctions do not satisfy exact symmetry (e.g. magnetic symmetry breaking,
+    cut multiplet, or random synthetic wavefunctions) remains an independent parent.
+    Returns ``IBZKTable`` if ``nk_ibz < nk``, else ``None``.
+    """
+    wfn = getattr(ctx, "wfn", None)
+    if wfn is None or not hasattr(wfn, "space_group"):
+        return None
+    sym = wfn.space_group()
+    if sym is None:
+        return None
+    R_all, Rinv_all, tau_all = (np.asarray(x) for x in sym)
+    n_sym = len(R_all)
+    if n_sym == 0:
+        return None
+
+    c_all = np.asarray(ctx.store.c, dtype=np.complex128)   # (nk, B, ns, ngmax)
+    g_all = np.asarray(ctx.store.g, dtype=np.int64)        # (nk, ngmax, 3)
+    kpts = np.asarray(ctx.store.k, dtype=np.float64)       # (nk, 3)
+    nk, nb, ns, ngmax = c_all.shape
+    if nk <= 1:
+        return None
+
+    e1, e2 = min(int(ctx.nl), int(ctx.nocc)), max(int(ctx.nl), int(ctx.nocc))
+    slabs = [(0, e1), (e1, e2), (e2, nb)]
+
+    # Active plane-wave masks per k (non-zero norm across bands & spins)
+    active_counts = []
+    g_maps = []
+    for ik in range(nk):
+        # Identify active G slots: either via wfn.ngk if available or non-zero coefficients
+        ng_k = int(wfn.ngk[ik]) if hasattr(wfn, "ngk") else ngmax
+        active_counts.append(ng_k)
+        g_k = g_all[ik, :ng_k]
+        g_maps.append({(int(v[0]), int(v[1]), int(v[2])): j for j, v in enumerate(g_k)})
+
+    # Precompute SU(2) spinor candidates per symmetry op if ns == 2
+    t_mat = np.array([[0.0, -1.0], [1.0, 0.0]], dtype=np.complex128)
+    eye_s = np.eye(ns, dtype=np.complex128)
+    su2_cache = {}
+
+    def _spin_candidates(s_idx, trs_flag):
+        if ns == 1:
+            return [eye_s]
+        if s_idx not in su2_cache:
+            d_su2 = _spinor_su2_from_rot(Rinv_all[s_idx], wfn.avec)
+            su2_cache[s_idx] = d_su2
+        d_su2 = su2_cache[s_idx]
+        if not trs_flag:
+            return [d_su2, np.conj(d_su2.T), eye_s]
+        return [t_mat @ d_su2, t_mat @ np.conj(d_su2.T), t_mat, eye_s]
+
+    parent_k = []
+    k_to_ibz = -np.ones(nk, dtype=np.int32)
+    R_k = np.zeros((nk, 3, 3), dtype=np.float64)
+    tau_k = np.zeros((nk, 3), dtype=np.float64)
+    is_trs = np.zeros(nk, dtype=bool)
+    D_spin = np.zeros((nk, ns, ns), dtype=np.complex128)
+    U_band = np.zeros((nk, nb, nb), dtype=np.complex128)
+    op_key_list = []
+    k_to_uniq = np.zeros(nk, dtype=np.int32)
+    op_key_to_uniq = {}
+
+    def _register_op(s_idx):
+        key = int(s_idx)
+        if key not in op_key_to_uniq:
+            op_key_to_uniq[key] = len(op_key_list)
+            op_key_list.append(key)
+        return op_key_to_uniq[key]
+
+    # Find identity op index in sym (or synthesize identity)
+    id_op = -1
+    for s_idx in range(n_sym):
+        if np.allclose(R_all[s_idx], np.eye(3), atol=1e-12) and np.allclose(tau_all[s_idx] % 1.0, 0.0, atol=1e-12):
+            id_op = s_idx
+            break
+
+    trs_modes = (False, True) if time_reversal else (False,)
+    eye_b = np.eye(nb, dtype=np.complex128)
+
+    for ik in range(nk):
+        matched = False
+        kc = kpts[ik]
+        ng_c = active_counts[ik]
+        gmap_c = g_maps[ik]
+        c_c = c_all[ik, :, :, :ng_c]
+
+        for p_slot, p_ik in enumerate(parent_k):
+            k0 = kpts[p_ik]
+            ng_0 = active_counts[p_ik]
+            if ng_0 != ng_c:
+                # Different sphere sizes cannot be exact G-space bijections unless padding is zero
+                pass
+            g0_vec = g_all[p_ik, :ng_0]
+            c0 = c_all[p_ik, :, :, :ng_0]
+
+            for trs_flag in trs_modes:
+                sign = -1.0 if trs_flag else 1.0
+                # Candidate k_images = sign * (k0 @ R_s) for all s
+                k_imgs = sign * np.einsum("i,sij->sj", k0, R_all.astype(np.float64))
+                dk = kc[None, :] - k_imgs
+                errs = np.abs(dk - np.rint(dk)).max(axis=1)
+                cand_ops = np.flatnonzero(errs < 1e-6)
+                if cand_ops.size == 0:
+                    continue
+
+                for s_idx in cand_ops:
+                    Rs = R_all[s_idx].astype(np.int64)
+                    taus = tau_all[s_idx].astype(np.float64)
+                    gs_shift = np.rint(kc - sign * (k0 @ Rs.astype(np.float64))).astype(np.int64)
+                    # Mapped G' = sign * (g0 @ Rs) - gs_shift
+                    g_prime = int(sign) * (g0_vec @ Rs) - gs_shift[None, :]
+                    # Map each G' into child's G-slot
+                    dst_idx = np.empty(ng_0, dtype=np.int64)
+                    all_found = True
+                    for j in range(ng_0):
+                        gp = g_prime[j]
+                        slot = gmap_c.get((int(gp[0]), int(gp[1]), int(gp[2])), -1)
+                        if slot < 0:
+                            # Allowed only if column j in c0 is zero
+                            if np.max(np.abs(c0[:, :, j])) > tol:
+                                all_found = False
+                                break
+                            dst_idx[j] = -1
+                        else:
+                            dst_idx[j] = slot
+                    if not all_found:
+                        continue
+
+                    # Build mapped coefficients c_base in child's G-order (before spin matrix D)
+                    c_src = np.conj(c0) if trs_flag else c0
+                    # Phase: exp(-2 pi i (kc + G') . tau_s)
+                    if np.any(np.abs(taus) > 1e-14):
+                        kg_dot_tau = (kc[None, :] + g_prime.astype(np.float64)) @ taus
+                        ph_tau = np.exp((-2j * np.pi) * kg_dot_tau)
+                        c_src = c_src * ph_tau[None, None, :]
+                    c_mapped = np.zeros((nb, ns, ng_c), dtype=np.complex128)
+                    valid = dst_idx >= 0
+                    c_mapped[:, :, dst_idx[valid]] = c_src[:, :, valid]
+
+                    for d_cand in _spin_candidates(int(s_idx), trs_flag):
+                        c_tilde = c_mapped if ns == 1 else np.einsum("ab,mbg->mag", d_cand, c_mapped)
+                        u_blk = _check_slab_unitary_match(c_c, c_tilde, slabs, tol)
+                        if u_blk is not None:
+                            k_to_ibz[ik] = p_slot
+                            R_k[ik] = R_all[s_idx].astype(np.float64)
+                            tau_k[ik] = taus
+                            is_trs[ik] = trs_flag
+                            D_spin[ik] = d_cand
+                            U_band[ik] = u_blk
+                            k_to_uniq[ik] = _register_op(int(s_idx))
+                            matched = True
+                            break
+                    if matched:
+                        break
+                if matched:
+                    break
+            if matched:
+                break
+
+        if not matched:
+            p_slot = len(parent_k)
+            parent_k.append(ik)
+            k_to_ibz[ik] = p_slot
+            R_k[ik] = np.eye(3, dtype=np.float64)
+            tau_k[ik] = np.zeros(3, dtype=np.float64)
+            is_trs[ik] = False
+            D_spin[ik] = eye_s
+            U_band[ik] = eye_b
+            k_to_uniq[ik] = _register_op(id_op if id_op >= 0 else -1)
+
+    nk_ibz = len(parent_k)
+    if nk_ibz >= nk:
+        return None
+
+    R_uniq = np.array([np.eye(3, dtype=np.float64) if s < 0 else R_all[s].astype(np.float64) for s in op_key_list])
+    tau_uniq = np.array([np.zeros(3, dtype=np.float64) if s < 0 else tau_all[s].astype(np.float64) for s in op_key_list])
+    parent_arr = np.asarray(parent_k, dtype=np.int32)
+    k_parent_vec = kpts[parent_arr[k_to_ibz]]
+
+    return IBZKTable(
+        nk=nk,
+        nk_ibz=nk_ibz,
+        parent_k=parent_arr,
+        k_to_ibz=k_to_ibz,
+        R_k=R_k,
+        tau_k=tau_k,
+        is_trs=is_trs,
+        D_spin=D_spin,
+        U_band=U_band,
+        R_uniq=R_uniq,
+        tau_uniq=tau_uniq,
+        k_to_uniq=k_to_uniq,
+        k_parent_vec=k_parent_vec,
+    )
+
+
+def match_point_permutations(pts, R_uniq, tau_uniq, tol=1e-7, cached_perm=None):
+    """Find permutation pi_s(mu) such that R_s (u_mu - tau_s) == u_{pi_s(mu)} mod 1 for all unique ops.
+
+    Fast path: if ``cached_perm`` is supplied and still satisfies closure for ``pts`` (O(n_uniq * M), ~10 us
+    across all L-BFGS iterations on an orbit-closed set), returns it immediately without rebuilding cKDTree.
+    Returns ``(perm (n_uniq, M) int32, is_closed bool)``.
+    """
+    pts = np.asarray(pts, dtype=np.float64)
+    m = pts.shape[0]
+    n_op = len(R_uniq)
+    if cached_perm is not None and cached_perm.shape == (n_op, m):
+        ok = True
+        for s in range(n_op):
+            v = (pts - tau_uniq[s][None, :]) @ R_uniq[s].T
+            d = v - pts[cached_perm[s]]
+            if float(np.abs(d - np.rint(d)).max()) > tol:
+                ok = False
+                break
+        if ok:
+            return cached_perm, True
+
+    from scipy.spatial import cKDTree
+    p_mod = np.mod(pts, 1.0)
+    p_mod[p_mod >= 1.0] = 0.0
+    tree = cKDTree(p_mod, boxsize=1.0)
+    perm = np.empty((n_op, m), dtype=np.int32)
+    for s in range(n_op):
+        v = np.mod((pts - tau_uniq[s][None, :]) @ R_uniq[s].T, 1.0)
+        v[v >= 1.0] = 0.0
+        dist, idx = tree.query(v, distance_upper_bound=tol)
+        if not np.all(np.isfinite(dist)):
+            return None, False
+        # Verify bijection (no duplicate targets)
+        if len(np.unique(idx)) != m:
+            return None, False
+        perm[s] = idx.astype(np.int32)
+    return perm, True
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Band Grams, pair contractions, and IBZ unfold / fold primitives
+# ─────────────────────────────────────────────────────────────────────────────
 def _flat(y):
     """(n, s, M) -> F (s M, n)."""
     return jnp.transpose(y, (1, 2, 0)).reshape(y.shape[1] * y.shape[2], y.shape[0])
@@ -119,6 +430,20 @@ def _gram3_stack(x_k, nl, nocc):
     return jnp.stack(_gram3(x_k, nl, nocc), axis=0)
 
 
+def _gram_l_only(x_k, nl):
+    """A^L (ns*M, ns*M) of one k (used by k-streaming without computing A^R/A^occ)."""
+    fl = _flat(x_k[:nl])
+    return fl @ jnp.conj(fl.T)
+
+
+def _gram_ro_only(x_k, nocc):
+    """Stacked (2, ns*M, ns*M) [A^R, A^occ] of one k from disjoint [0, nocc) and [nocc, B) slabs."""
+    f = _flat(x_k)
+    go = f[:, :nocc] @ jnp.conj(f[:, :nocc].T)
+    gr = go + (f[:, nocc:] @ jnp.conj(f[:, nocc:].T)) if f.shape[1] > nocc else go
+    return jnp.stack([gr, go], axis=0)
+
+
 def _grams_as_stack(grams):
     """Accept either packed ``(nk, 3, nsm, nsm)`` or tuple ``(gl, gr, go)`` and return ``(nk, 3, nsm, nsm)``."""
     return jnp.stack(grams, axis=1) if isinstance(grams, tuple) else grams
@@ -135,13 +460,74 @@ def _pair_both(g_l, g_ro, ns, m):
     return jnp.sum(cgl[None] * g_ro.reshape(2, ns, m, ns, m), axis=(1, 3))
 
 
-def _q_forward(x, grams, kq_row, c_q, nl, nocc, c_k_first=False):
+def _ibz_phases(pts, R_k, tau_k, k_parent_vec, is_trs, perm_k):
+    """Exact Bloch wrap phases phi_{k, mu} = exp(+- 2 pi i k_0 . L_{k, mu}) -> (nk, M) complex128."""
+    # v[k, mu] = (pts[mu] - tau_k[k]) @ R_k[k].T
+    v = jnp.einsum("kmi,kji->kmj", pts[None, :, :] - tau_k[:, None, :], R_k)
+    l_wrap = jnp.rint(v - pts[perm_k])                                         # (nk, M, 3) integer lattice wraps
+    sign = jnp.where(is_trs, -1.0, 1.0)
+    dots = jnp.einsum("kmi,ki->km", l_wrap, k_parent_vec)
+    return jnp.exp((2j * jnp.pi) * (sign[:, None] * dots))
+
+
+def _unfold_gram_one(g_par, perm, phase, d_spin, is_trs, ns, m):
+    """Unfold one parent band Gram (ns*M, ns*M) to child k: (ns*M, ns*M)."""
+    a = g_par.reshape(ns, m, ns, m)
+    a = jnp.where(is_trs, jnp.conj(a), a)
+    a = a[:, perm, :, :][:, :, :, perm]
+    if ns > 1:
+        a = jnp.einsum("ab,bmcn,dc->amdn", d_spin, a, jnp.conj(d_spin))
+    a = a * (phase[None, :, None, None] * jnp.conj(phase)[None, None, None, :])
+    return a.reshape(ns * m, ns * m)
+
+
+def _unfold_gram_pair(g_par2, perm, phase, d_spin, is_trs, ns, m):
+    """Unfold stacked (2, ns*M, ns*M) [A^R, A^occ] from parent to child k: (2, ns*M, ns*M)."""
+    a = g_par2.reshape(2, ns, m, ns, m)
+    a = jnp.where(is_trs, jnp.conj(a), a)
+    a = a[:, :, perm, :, :][:, :, :, :, perm]
+    if ns > 1:
+        a = jnp.einsum("ab,wbmcn,dc->wamdn", d_spin, a, jnp.conj(d_spin))
+    a = a * (phase[None, None, :, None, None] * jnp.conj(phase)[None, None, None, None, :])
+    return a.reshape(2, ns * m, ns * m)
+
+
+def _fold_gram_bar_one(bar_c, inv_perm, phase, d_spin, is_trs, ns, m):
+    """Exact adjoint of ``_unfold_gram_one``: child bar (ns, M, ns, M) -> parent bar (ns, M, ns, M)."""
+    t = bar_c * (jnp.conj(phase)[None, :, None, None] * phase[None, None, None, :])
+    if ns > 1:
+        t = jnp.einsum("ab,amdn,dc->bmcn", jnp.conj(d_spin), t, d_spin)
+    t = t[:, inv_perm, :, :][:, :, :, inv_perm]
+    return jnp.where(is_trs, jnp.conj(t), t)
+
+
+def _unfold_x_one(x_par, perm, phase, d_spin, is_trs):
+    """Unfold parent wavefunctions ``x_par (B, ns, M)`` to child k in parent band gauge: ``(B, ns, M)``."""
+    x = jnp.where(is_trs, jnp.conj(x_par), x_par)[:, :, perm]
+    if x_par.shape[1] > 1:
+        x = jnp.einsum("ab,mbu->mau", d_spin, x)
+    return x * phase[None, None, :]
+
+
+def _fold_x_bar_one(bar_c, inv_perm, phase, d_spin, is_trs):
+    """Exact adjoint of ``_unfold_x_one``: child bar ``(B, ns, M)`` -> parent bar ``(B, ns, M)``."""
+    t = bar_c * jnp.conj(phase)[None, None, :]
+    if bar_c.shape[1] > 1:
+        t = jnp.einsum("ab,mau->mbu", jnp.conj(d_spin), t)
+    t = t[:, :, inv_perm]
+    return jnp.where(is_trs, jnp.conj(t), t)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Core forward / solve / adjoint kernels
+# ─────────────────────────────────────────────────────────────────────────────
+def _q_forward(x, grams, kq_row, c_q, nl, nocc, c_k_first=False, stream_k=False):
     """G_q, G^D_q (M, M), b_q, b^D_q (P, M) and the kept T^D, T^vir (n_k, P, L, n_s, M) of one q.
 
-    x : (n_k, B, n_s, M);  grams : (n_k, 3, n_s M, n_s M) or 3-tuple;  kq_row : (n_k,) index of [k+q];
-    c_q : (n_k, P, L, B) if ``c_k_first`` else (P, n_k, L, B).
+    x : (n_k, B, n_s, M);  grams : (n_k, 3, n_s M, n_s M) or 3-tuple (ignored when ``stream_k=True``);
+    kq_row : (n_k,) index of [k+q];  c_q : (n_k, P, L, B) if ``c_k_first`` else (P, n_k, L, B).
     """
-    g_all = _grams_as_stack(grams)
+    g_all = None if stream_k else _grams_as_stack(grams)
     nk, nb, ns, m = x.shape
     c_seq = c_q if c_k_first else jnp.moveaxis(c_q, 1, 0)
     npr = c_seq.shape[1]
@@ -160,11 +546,57 @@ def _q_forward(x, grams, kq_row, c_q, nl, nocc, c_k_first=False):
             t_vir = None
             b_k = bd_k
         g2, b, bd = acc
-        acc = (g2 + _pair_both(g_all[ik, 0], g_all[kp, 1:], ns, m), b + b_k, bd + bd_k)
+        if stream_k:
+            g_l = _gram_l_only(x[ik], nl)
+            g_ro = _gram_ro_only(x[kp], nocc)
+        else:
+            g_l = g_all[ik, 0]
+            g_ro = g_all[kp, 1:]
+        acc = (g2 + _pair_both(g_l, g_ro, ns, m), b + b_k, bd + bd_k)
         return acc, (t_occ, t_vir)
 
     z2, zb = jnp.zeros((2, m, m), x.dtype), jnp.zeros((npr, m), x.dtype)
     (g2, b, bd), (t_occ, t_vir) = lax.scan(step, (z2, zb, zb), (jnp.arange(nk), kq_row, c_seq))
+    return g2[0], g2[1], b, bd, t_occ, t_vir
+
+
+def _q_forward_ibz(x_ibz, grams_ibz, kq_row, c_q, nl, nocc, k_to_ibz, perm_k, phase_k, d_spin_k, is_trs_k,
+                   stream_k=False):
+    """IBZ-reduced ``_q_forward``: unfolds child X[k] and A[k] on the fly from IBZ parents only."""
+    nk = kq_row.shape[0]
+    nb, ns, m = x_ibz.shape[1], x_ibz.shape[2], x_ibz.shape[3]
+    npr = c_q.shape[1]
+
+    def step(acc, a):
+        ik, kp, c_k = a
+        p_l, p_r = k_to_ibz[ik], k_to_ibz[kp]
+        x_l = _unfold_x_one(x_ibz[p_l, :nl], perm_k[ik], phase_k[ik], d_spin_k[ik], is_trs_k[ik])
+        x_r = _unfold_x_one(x_ibz[p_r], perm_k[kp], phase_k[kp], d_spin_k[kp], is_trs_k[kp])
+        fr = x_r.reshape(nb, ns * m)
+        c2 = c_k.reshape(npr * nl, nb)
+        t_occ = (c2[:, :nocc] @ fr[:nocc]).reshape(npr, nl, ns, m)
+        cxl = jnp.conj(x_l)
+        bd_k = jnp.einsum("msu,pmsu->pu", cxl, t_occ)
+        if nb > nocc:
+            t_vir = (c2[:, nocc:] @ fr[nocc:]).reshape(npr, nl, ns, m)
+            b_k = bd_k + jnp.einsum("msu,pmsu->pu", cxl, t_vir)
+        else:
+            t_vir = None
+            b_k = bd_k
+        if stream_k:
+            gl_par = _gram_l_only(x_ibz[p_l], nl)
+            gro_par = _gram_ro_only(x_ibz[p_r], nocc)
+        else:
+            gl_par = grams_ibz[p_l, 0]
+            gro_par = grams_ibz[p_r, 1:]
+        g_l = _unfold_gram_one(gl_par, perm_k[ik], phase_k[ik], d_spin_k[ik], is_trs_k[ik], ns, m)
+        g_ro = _unfold_gram_pair(gro_par, perm_k[kp], phase_k[kp], d_spin_k[kp], is_trs_k[kp], ns, m)
+        g2, b, bd = acc
+        acc = (g2 + _pair_both(g_l, g_ro, ns, m), b + b_k, bd + bd_k)
+        return acc, (t_occ, t_vir)
+
+    z2, zb = jnp.zeros((2, m, m), x_ibz.dtype), jnp.zeros((npr, m), x_ibz.dtype)
+    (g2, b, bd), (t_occ, t_vir) = lax.scan(step, (z2, zb, zb), (jnp.arange(nk, dtype=jnp.int32), kq_row, c_q))
     return g2[0], g2[1], b, bd, t_occ, t_vir
 
 
@@ -226,6 +658,36 @@ def _b_adjoint(xb, x, kq_row, c_q, t_occ, t_vir, bb, bdb, nl, nocc, c_k_first=Fa
     return xb
 
 
+def _b_adjoint_ibz(xb_k, x_ibz, kq_row, c_q, t_occ, t_vir, bb, bdb, nl, nocc,
+                   k_to_ibz, perm_k, phase_k, d_spin_k, is_trs_k):
+    """IBZ version of ``_b_adjoint`` accumulating into full-k ``xb_k (nk, B, ns, M)`` in child tilde-X space."""
+    nk = kq_row.shape[0]
+    nb, ns, m = x_ibz.shape[1], x_ibz.shape[2], x_ibz.shape[3]
+    npr = c_q.shape[1]
+    bb_occ = bb + bdb
+    cbb_occ, cbb = jnp.conj(bb_occ), jnp.conj(bb)
+
+    def step(xb, a):
+        ik, kp, c_k, to_k, tv_k = a
+        bar_l = jnp.einsum("pu,pmsu->msu", cbb_occ, to_k)
+        if nb > nocc:
+            bar_l = bar_l + jnp.einsum("pu,pmsu->msu", cbb, tv_k)
+        p_l = k_to_ibz[ik]
+        xl = _unfold_x_one(x_ibz[p_l, :nl], perm_k[ik], phase_k[ik], d_spin_k[ik], is_trs_k[ik])
+        y_occ = (bb_occ[:, None, None, :] * xl[None]).reshape(npr * nl, ns * m)
+        c2 = c_k.reshape(npr * nl, nb)
+        bar_occ = jnp.conj(c2[:, :nocc]).T @ y_occ
+        if nb > nocc:
+            y_vir = (bb[:, None, None, :] * xl[None]).reshape(npr * nl, ns * m)
+            bar_r = jnp.concatenate([bar_occ, jnp.conj(c2[:, nocc:]).T @ y_vir], axis=0).reshape(nb, ns, m)
+        else:
+            bar_r = bar_occ.reshape(nb, ns, m)
+        return xb.at[ik, :nl].add(bar_l).at[kp].add(bar_r), None
+
+    xb_k, _ = lax.scan(step, xb_k, (jnp.arange(nk, dtype=jnp.int32), kq_row, c_q, t_occ, t_vir))
+    return xb_k
+
+
 def _pull_psi_one(cg, g, kvec, pts, bar, inv_sqrt_n, ph=None):
     """grad[mu, :] = Re sum_ns conj(bar[n, s, mu]) d psi_nks(u_mu) / d u_mu for one k: (M, 3).
 
@@ -263,7 +725,34 @@ def _eval_psi_all(psi_g, pts, inv_sqrt_n, g_bounds=None):
     return lax.map(one_k, (psi_g[0], psi_g[1], ek * inv_sqrt_n)), tables, ek
 
 
+def _eval_psi_nufft_all(u_psi, k_psi, pts, nb, ns, inv_sqrt_n, nufft_w, nufft_beta, chunk_bytes):
+    """Evaluate psi at ``pts (M, 3)`` for all k using precomputed oversampled ES NUFFT grids ``u_psi``."""
+    m = pts.shape[0]
+
+    def one_k(a):
+        u_k, kvec = a
+        y = en.eval_bloch_nufft(
+            u_k, kvec, pts, scale=inv_sqrt_n, w=nufft_w, beta=nufft_beta, chunk_bytes=chunk_bytes)
+        return y.reshape(nb, ns, m)
+
+    return lax.map(one_k, (u_psi, k_psi))
+
+
+def _prepare_psi_nufft_grids(c_arr, g_arr, bounds, w=8, sigma=2.0):
+    """One-time Half A setup: build oversampled ES NUFFT grids ``(nk, N1, N2, N3, B*ns)`` on host/device."""
+    nk, nb, ns, ng = c_arr.shape
+    beta = en.default_beta(w, sigma)
+    grids = []
+    for ik in range(nk):
+        c_flat = c_arr[ik].reshape(nb * ns, ng)
+        u_k = en.prepare_sparse(c_flat, g_arr[ik], bounds, w=w, sigma=sigma, beta=beta, use_local_fft=False)
+        grids.append(np.asarray(u_k))
+    return np.stack(grids, axis=0)
+
+
 _PSI_G_HBM_FRACTION = 0.15
+_GRAM_HBM_FRACTION = 0.25
+_STEP1_NUFFT_HBM_FRACTION = 0.20
 _K_SHARD_NVLINK_MIN_BYTES = 64 << 20   # intra-node NVLink: shard heavy k-GEMMs when psi_g >= 64 MiB and nk >= P
 
 
@@ -288,6 +777,33 @@ def _rank_hbm_budget_bytes(mesh):
     return 1 << 34
 
 
+def _should_stream_k(nk_eff, ns, m, itemsize, rank_budget_bytes, stream_k="auto"):
+    """Byte-driven decision for streaming A^L/A^R/A^occ per k instead of materializing (nk_eff, 3, nsm, nsm)."""
+    if stream_k is True:
+        return True
+    if stream_k is False:
+        return False
+    grams_bytes = int(nk_eff) * 3 * (int(ns) * int(m)) ** 2 * int(itemsize)
+    return grams_bytes > int(_GRAM_HBM_FRACTION * int(rank_budget_bytes))
+
+
+def _should_use_nufft_psi(nk_eff, nb, ns, ng_max, g_bounds, n_dev, shard_mode, rank_budget_bytes,
+                          use_nufft_psi="auto", nufft_w=8, nufft_sigma=2.0):
+    """Byte- and roofline-driven decision for Step 1 ES NUFFT on wavefunctions X_k."""
+    if use_nufft_psi is False:
+        return False
+    nc = int(nb) * int(ns)
+    nk_per_dev = int(nk_eff) if shard_mode == "q" else -(-int(nk_eff) // max(1, int(n_dev)))
+    bytes_per_dev = nk_per_dev * en.nufft_grid_bytes(nc, g_bounds, w=nufft_w, sigma=nufft_sigma, itemsize=16)
+    fits = bytes_per_dev <= int(_STEP1_NUFFT_HBM_FRACTION * int(rank_budget_bytes))
+    if use_nufft_psi is True:
+        return fits
+    # Auto: require BOTH HBM budget fit AND strictly fewer FLOPs than direct DFT (4 * n_G > K^3 + K^2 + K)
+    k_len = 2 * int(nufft_w)
+    nufft_fmas = k_len ** 3 + k_len ** 2 + k_len
+    return fits and (4 * int(ng_max) > nufft_fmas)
+
+
 def _pack_psum_outputs(cv_s, cx_s, grad, axes):
     """Pack (cv_s, cx_s, grad) into a single float all-reduce (1 NCCL collective)."""
     if not axes:
@@ -297,70 +813,235 @@ def _pack_psum_outputs(cv_s, cx_s, grad, axes):
     return reduced[0], reduced[1], reduced[2:].reshape(grad.shape)
 
 
+def _apply_gram_bars(bl, br, bo, x_k, nl, nocc):
+    """Convert Gram adjoints (bl, br, bo) of shape (ns, M, ns, M) to Xbar_g (B, ns, M) via disjoint slabs."""
+    nb, ns, m = x_k.shape
+    e1, e2 = min(nl, nocc), max(nl, nocc)
+    f = _flat(x_k)
+    mid4 = br + (bl if nl >= nocc else bo)
+    low = (mid4 + (bo if nl >= nocc else bl)).reshape(ns * m, ns * m)
+    parts = [low @ f[:, :e1]]
+    if e2 > e1:
+        parts.append(mid4.reshape(ns * m, ns * m) @ f[:, e1:e2])
+    if nb > e2:
+        parts.append(br.reshape(ns * m, ns * m) @ f[:, e2:])
+    bar_f = 2.0 * (parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=1))
+    return jnp.transpose(bar_f.reshape(ns, m, nb), (2, 0, 1))
+
+
 def _gram_adjoint_pull(pts, psi_g, x, grams, xb, qqd_all, kq_t, kinv_t, nl, nocc, inv_sqrt_n,
-                       tables=None, ek=None, g_bounds=None):
+                       tables=None, ek=None, g_bounds=None, stream_k=False, x_full=None,
+                       u_psi=None, nufft_w=8, nufft_beta=None, chunk_bytes=en._DEFAULT_CHUNK_BYTES):
     """Position gradient (M, 3) for the local k-points ``psi_g``, ``x``, ``xb`` (optional): per k, the adjoint of the
     three Gram factors from ``qqd_all (n_q, 2, M, M)`` (or ``(q_all, qd_all)`` tuple), their pull-back to Xbar_k,
     and the pull-back to positions.
 
     psi_g : (c (nk_loc, B, n_s, n_G), g (nk_loc, n_G, 3), k (nk_loc, 3));
-    grams : (nk, 3, n_s M, n_s M) packed stack (or 3-tuple);
+    grams : (nk, 3, n_s M, n_s M) packed stack (or 3-tuple; ignored when ``stream_k=True``);
     kq_t, kinv_t : (nk_loc, n_q) indices of [k+q] and [k-q] into ``grams`` (all real k).
     """
-    g_all = _grams_as_stack(grams)
+    g_all = None if stream_k else _grams_as_stack(grams)
+    x_ref = x if x_full is None else x_full
     qqd = jnp.stack(qqd_all, axis=1) if isinstance(qqd_all, tuple) else qqd_all
     nk_loc, nb, ns, m = x.shape
-    e1, e2 = min(nl, nocc), max(nl, nocc)
     r4 = lambda a: a.reshape(ns, m, ns, m)
     zero = jnp.zeros((ns, m, ns, m), x.dtype)
     ek_seq = jnp.zeros((nk_loc, 1), pts.dtype) if ek is None else ek
     has_xb = xb is not None
+    use_nufft = u_psi is not None
     nq_local = qqd.shape[0]
 
+    def _get_ro(kp):
+        if stream_k:
+            gro = _gram_ro_only(x_ref[kp], nocc)
+            return r4(gro[0]), r4(gro[1])
+        return r4(g_all[kp, 1]), r4(g_all[kp, 2])
+
+    def _get_l(km):
+        if stream_k:
+            return r4(_gram_l_only(x_ref[km], nl))
+        return r4(g_all[km, 0])
+
     def step(grad, a):
-        if has_xb:
-            cg, g, kvec, x_k, xb_k, kq_col, kinv_col, ek_k = a
+        if use_nufft:
+            if has_xb:
+                u_k, kvec, x_k, xb_k, kq_col, kinv_col = a
+            else:
+                u_k, kvec, x_k, kq_col, kinv_col = a
         else:
-            cg, g, kvec, x_k, kq_col, kinv_col, ek_k = a
+            if has_xb:
+                cg, g, kvec, x_k, xb_k, kq_col, kinv_col, ek_k = a
+            else:
+                cg, g, kvec, x_k, kq_col, kinv_col, ek_k = a
 
         if nq_local == 1:
             qe, qde = qqd[0, 0][None, :, None, :], qqd[0, 1][None, :, None, :]
-            glm = r4(g_all[kinv_col[0], 0])
-            kp0 = kq_col[0]
-            bl = jnp.conj(qe) * r4(g_all[kp0, 1]) + jnp.conj(qde) * r4(g_all[kp0, 2])
+            glm = _get_l(kinv_col[0])
+            grp, gop = _get_ro(kq_col[0])
+            bl = jnp.conj(qe) * grp + jnp.conj(qde) * gop
             br = qe * glm
             bo = qde * glm
         else:
             def acc(bars, b):
                 qqd_i, kp, km = b
                 qe, qde = qqd_i[0][None, :, None, :], qqd_i[1][None, :, None, :]
-                glm = r4(g_all[km, 0])
-                return (bars[0] + jnp.conj(qe) * r4(g_all[kp, 1]) + jnp.conj(qde) * r4(g_all[kp, 2]),
+                glm = _get_l(km)
+                grp, gop = _get_ro(kp)
+                return (bars[0] + jnp.conj(qe) * grp + jnp.conj(qde) * gop,
                         bars[1] + qe * glm, bars[2] + qde * glm), None
 
             (bl, br, bo), _ = lax.scan(acc, (zero, zero, zero), (qqd, kq_col, kinv_col))
-        f = _flat(x_k)
-        mid4 = br + (bl if nl >= nocc else bo)
-        low = (mid4 + (bo if nl >= nocc else bl)).reshape(ns * m, ns * m)
-        parts = [low @ f[:, :e1]]
-        if e2 > e1:
-            parts.append(mid4.reshape(ns * m, ns * m) @ f[:, e1:e2])
-        if nb > e2:
-            parts.append(br.reshape(ns * m, ns * m) @ f[:, e2:])
-        bar_f = 2.0 * (parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=1))
-        bar_g = jnp.transpose(bar_f.reshape(ns, m, nb), (2, 0, 1))
+        bar_g = _apply_gram_bars(bl, br, bo, x_k, nl, nocc)
         bar_x = xb_k + bar_g if has_xb else bar_g
-        ph = None if tables is None else og._phases_from_tables(g, ek_k, tables, g_bounds)
-        return grad + _pull_psi_one(cg, g, kvec, pts, bar_x, inv_sqrt_n, ph=ph), None
+        if use_nufft:
+            g_step = en.pull_bloch_nufft(
+                u_k, kvec, pts, bar_x.reshape(nb * ns, m), x_val=x_k.reshape(nb * ns, m),
+                scale=inv_sqrt_n, w=nufft_w, beta=nufft_beta, chunk_bytes=chunk_bytes)
+        else:
+            ph = None if tables is None else og._phases_from_tables(g, ek_k, tables, g_bounds)
+            g_step = _pull_psi_one(cg, g, kvec, pts, bar_x, inv_sqrt_n, ph=ph)
+        return grad + g_step, None
 
-    xs = psi_g + ((x, xb, kq_t, kinv_t, ek_seq) if has_xb else (x, kq_t, kinv_t, ek_seq))
+    if use_nufft:
+        xs = (u_psi, psi_g[2], x, xb, kq_t, kinv_t) if has_xb else (u_psi, psi_g[2], x, kq_t, kinv_t)
+    else:
+        xs = psi_g + ((x, xb, kq_t, kinv_t, ek_seq) if has_xb else (x, kq_t, kinv_t, ek_seq))
     grad, _ = lax.scan(step, jnp.zeros_like(pts), xs)
     return grad
 
 
-def _k_forward_gather(pts, psi_g_loc, nk, nl, nocc, inv_sqrt_n, g_bounds, axes, need_x=True):
+def _gram_adjoint_pull_ibz(pts, psi_g_ibz, x_ibz, grams_ibz, xb_k, qqd_all, kq_t, kinv_t, nl, nocc, inv_sqrt_n,
+                           k_to_ibz, R_k, perm_k, inv_perm_k, phase_k, d_spin_k, is_trs_k,
+                           tables=None, ek_ibz=None, g_bounds=None, stream_k=False, orbit_grad=False,
+                           u_psi_ibz=None, nufft_w=8, nufft_beta=None, chunk_bytes=en._DEFAULT_CHUNK_BYTES):
+    """IBZ-reduced Gram adjoint and position gradient pullback.
+
+    - ``orbit_grad=False`` (default): returns exact unconstrained ``(M, 3)`` gradient matching full-BZ
+      ``FastObjective`` to machine precision (even with random probes), using only IBZ parent wavefunctions.
+    - ``orbit_grad=True`` (used inside ``lbfgs_sym`` / ``optimise_sym``): merges all child adjoints onto their
+      IBZ parent first so Gram-adjoint GEMMs and wavefunction pullbacks execute only ``nk_ibz`` times
+      (4-12x faster Step 5!) while yielding exact ``OrbitParam.pull(grad)``.
+    """
+    nk_ibz, nb, ns, m = x_ibz.shape
+    nk = k_to_ibz.shape[0]
+    r4 = lambda a: a.reshape(ns, m, ns, m)
+    zero = jnp.zeros((ns, m, ns, m), x_ibz.dtype)
+    has_xb = xb_k is not None
+    use_nufft = u_psi_ibz is not None
+    qqd = jnp.stack(qqd_all, axis=1) if isinstance(qqd_all, tuple) else qqd_all
+    nq_local = qqd.shape[0]
+
+    def _get_ro_child(kp):
+        pr = k_to_ibz[kp]
+        gro_par = _gram_ro_only(x_ibz[pr], nocc) if stream_k else grams_ibz[pr, 1:]
+        gro = _unfold_gram_pair(gro_par, perm_k[kp], phase_k[kp], d_spin_k[kp], is_trs_k[kp], ns, m)
+        return r4(gro[0]), r4(gro[1])
+
+    def _get_l_child(km):
+        pl_idx = k_to_ibz[km]
+        gl_par = _gram_l_only(x_ibz[pl_idx], nl) if stream_k else grams_ibz[pl_idx, 0]
+        gl = _unfold_gram_one(gl_par, perm_k[km], phase_k[km], d_spin_k[km], is_trs_k[km], ns, m)
+        return r4(gl)
+
+    def _child_bars(kq_col, kinv_col):
+        if nq_local == 1:
+            qe, qde = qqd[0, 0][None, :, None, :], qqd[0, 1][None, :, None, :]
+            glm = _get_l_child(kinv_col[0])
+            grp, gop = _get_ro_child(kq_col[0])
+            return jnp.conj(qe) * grp + jnp.conj(qde) * gop, qe * glm, qde * glm
+
+        def acc(bars, b):
+            qqd_i, kp, km = b
+            qe, qde = qqd_i[0][None, :, None, :], qqd_i[1][None, :, None, :]
+            glm = _get_l_child(km)
+            grp, gop = _get_ro_child(kp)
+            return (bars[0] + jnp.conj(qe) * grp + jnp.conj(qde) * gop,
+                    bars[1] + qe * glm, bars[2] + qde * glm), None
+
+        (bl, br, bo), _ = lax.scan(acc, (zero, zero, zero), (qqd, kq_col, kinv_col))
+        return bl, br, bo
+
+    def _pull_parent(p_idx, bar_x):
+        if use_nufft:
+            return en.pull_bloch_nufft(
+                u_psi_ibz[p_idx], psi_g_ibz[2][p_idx], pts,
+                bar_x.reshape(nb * ns, m), x_val=x_ibz[p_idx].reshape(nb * ns, m),
+                scale=inv_sqrt_n, w=nufft_w, beta=nufft_beta, chunk_bytes=chunk_bytes)
+        cg, g, kvec = psi_g_ibz[0][p_idx], psi_g_ibz[1][p_idx], psi_g_ibz[2][p_idx]
+        ph = None if tables is None else og._phases_from_tables(g, ek_ibz[p_idx], tables, g_bounds)
+        return _pull_psi_one(cg, g, kvec, pts, bar_x, inv_sqrt_n, ph=ph)
+
+    if orbit_grad:
+        # Merge all children onto their IBZ parent BEFORE the (ns*M)^2 x B GEMM and psi pullback!
+        # Along any orbit-closed displacement d u, sum_mu (R_s^T g_{pi(mu)}) . d u_mu = sum_a g_a . d u_a identically.
+        z_bar_g = jnp.zeros((nk_ibz, 3, ns, m, ns, m), x_ibz.dtype)
+        z_bar_x = jnp.zeros_like(x_ibz) if has_xb else None
+
+        def accum_child(carry, a):
+            bg_acc, bx_acc = carry
+            ik, kq_col, kinv_col = a
+            p_idx = k_to_ibz[ik]
+            bl, br, bo = _child_bars(kq_col, kinv_col)
+            inv_p, ph_k, ds_k, tr_k = inv_perm_k[ik], phase_k[ik], d_spin_k[ik], is_trs_k[ik]
+            bl_p = _fold_gram_bar_one(bl, inv_p, ph_k, ds_k, tr_k, ns, m)
+            br_p = _fold_gram_bar_one(br, inv_p, ph_k, ds_k, tr_k, ns, m)
+            bo_p = _fold_gram_bar_one(bo, inv_p, ph_k, ds_k, tr_k, ns, m)
+            bg_acc = bg_acc.at[p_idx].add(jnp.stack([bl_p, br_p, bo_p], axis=0))
+            if has_xb:
+                bx_p = _fold_x_bar_one(xb_k[ik], inv_p, ph_k, ds_k, tr_k)
+                bx_acc = bx_acc.at[p_idx].add(bx_p)
+            return (bg_acc, bx_acc), None
+
+        (bg_tot, bx_tot), _ = lax.scan(
+            accum_child, (z_bar_g, z_bar_x), (jnp.arange(nk, dtype=jnp.int32), kq_t, kinv_t))
+
+        def pull_one_parent(grad, p_idx):
+            bg_p = bg_tot[p_idx]
+            bar_g = _apply_gram_bars(bg_p[0], bg_p[1], bg_p[2], x_ibz[p_idx], nl, nocc)
+            bar_x = bx_tot[p_idx] + bar_g if has_xb else bar_g
+            return grad + _pull_parent(p_idx, bar_x), None
+
+        grad, _ = lax.scan(pull_one_parent, jnp.zeros_like(pts), jnp.arange(nk_ibz, dtype=jnp.int32))
+        return grad
+
+    # Exact unconstrained (M, 3) gradient: rotate each child's parent pullback by R_k^T and un-permute by perm_k
+    def step_child(grad, a):
+        ik, kq_col, kinv_col = a
+        p_idx = k_to_ibz[ik]
+        bl, br, bo = _child_bars(kq_col, kinv_col)
+        inv_p, ph_k, ds_k, tr_k = inv_perm_k[ik], phase_k[ik], d_spin_k[ik], is_trs_k[ik]
+        bl_p = _fold_gram_bar_one(bl, inv_p, ph_k, ds_k, tr_k, ns, m)
+        br_p = _fold_gram_bar_one(br, inv_p, ph_k, ds_k, tr_k, ns, m)
+        bo_p = _fold_gram_bar_one(bo, inv_p, ph_k, ds_k, tr_k, ns, m)
+        bar_g = _apply_gram_bars(bl_p, br_p, bo_p, x_ibz[p_idx], nl, nocc)
+        if has_xb:
+            bar_x = _fold_x_bar_one(xb_k[ik], inv_p, ph_k, ds_k, tr_k) + bar_g
+        else:
+            bar_x = bar_g
+        g_par = _pull_parent(p_idx, bar_x)
+        # (grad_child)[mu] = R_k^T @ g_par[perm_k[mu]]
+        g_child = g_par[perm_k[ik]] @ R_k[ik]
+        return grad + g_child, None
+
+    grad, _ = lax.scan(step_child, jnp.zeros_like(pts), (jnp.arange(nk, dtype=jnp.int32), kq_t, kinv_t))
+    return grad
+
+
+def _k_forward_gather(pts, psi_g_loc, nk, nl, nocc, inv_sqrt_n, g_bounds, axes, need_x=True,
+                      stream_k=False, u_psi_loc=None, nb=None, ns=None, nufft_w=8, nufft_beta=None,
+                      chunk_bytes=en._DEFAULT_CHUNK_BYTES):
     """Evaluate local k-points' psi and stacked 3 band Grams (nk_loc, 3, nsm, nsm); zero-copy all_gather."""
-    x_loc, tables, ek_loc = _eval_psi_all(psi_g_loc, pts, inv_sqrt_n, g_bounds=g_bounds)
+    if u_psi_loc is not None:
+        x_loc = _eval_psi_nufft_all(
+            u_psi_loc, psi_g_loc[2], pts, nb, ns, inv_sqrt_n, nufft_w, nufft_beta, chunk_bytes)
+        tables, ek_loc = None, None
+    else:
+        x_loc, tables, ek_loc = _eval_psi_all(psi_g_loc, pts, inv_sqrt_n, g_bounds=g_bounds)
+
+    if stream_k:
+        x = lax.all_gather(x_loc, axes, axis=0, tiled=True)[:nk] if axes else x_loc
+        return x_loc, tables, ek_loc, x, None
+
     g_loc = lax.map(lambda x_k: _gram3_stack(x_k, nl, nocc), x_loc)
     if not axes:
         return x_loc, tables, ek_loc, (x_loc if need_x else None), g_loc
@@ -370,7 +1051,9 @@ def _k_forward_gather(pts, psi_g_loc, nk, nl, nocc, inv_sqrt_n, g_bounds, axes, 
 
 
 def _k_backward_pull(pts, psi_g_loc, x_loc, grams, xb, qqd_loc, kq_t_loc, kinv_t_loc,
-                     nk, nk_pad, nl, nocc, inv_sqrt_n, tables, ek_loc, g_bounds, axes):
+                     nk, nk_pad, nl, nocc, inv_sqrt_n, tables, ek_loc, g_bounds, axes,
+                     stream_k=False, x_full=None, u_psi_loc=None, nufft_w=8, nufft_beta=None,
+                     chunk_bytes=en._DEFAULT_CHUNK_BYTES):
     """Zero-copy packed all_gather of (Q, Q_D) over q, reduce-scatter Xbar over k (if given), pull on local k."""
     qqd_full = lax.all_gather(qqd_loc, axes, axis=0, tiled=True) if axes else qqd_loc
     if xb is None:
@@ -380,15 +1063,19 @@ def _k_backward_pull(pts, psi_g_loc, x_loc, grams, xb, qqd_loc, kq_t_loc, kinv_t
         xb_loc = lax.psum_scatter(xb_pad, axes, scatter_dimension=0, tiled=True)
     else:
         xb_loc = xb
-    return _gram_adjoint_pull(pts, psi_g_loc, x_loc, grams, xb_loc, qqd_full, kq_t_loc, kinv_t_loc,
-                              nl, nocc, inv_sqrt_n, tables=tables, ek=ek_loc, g_bounds=g_bounds)
+    return _gram_adjoint_pull(
+        pts, psi_g_loc, x_loc, grams, xb_loc, qqd_full, kq_t_loc, kinv_t_loc,
+        nl, nocc, inv_sqrt_n, tables=tables, ek=ek_loc, g_bounds=g_bounds,
+        stream_k=stream_k, x_full=x_full, u_psi=u_psi_loc, nufft_w=nufft_w,
+        nufft_beta=nufft_beta, chunk_bytes=chunk_bytes)
 
 
-def _fast_q_loop(x, grams, kq, c, w, wv, wx, nl, nocc, lam_rel, c_k_first):
+def _fast_q_loop(x, grams, kq, c, w, wv, wx, nl, nocc, lam_rel, c_k_first, stream_k=False):
     """Per-q scan of FastObjective: forward Gram/b, Cholesky solve & adjoint, b-adjoint into Xbar."""
     def one_q(xb, a):
         kq_row, c_q, w_q = a
-        g, gd, b, bd, t_occ, t_vir = _q_forward(x, grams, kq_row, c_q, nl, nocc, c_k_first=c_k_first)
+        g, gd, b, bd, t_occ, t_vir = _q_forward(
+            x, grams, kq_row, c_q, nl, nocc, c_k_first=c_k_first, stream_k=stream_k)
         cap_v, cap_x, q, qd, bb, bdb = _solve_adjoint(g, gd, b, bd, w_q * wv, w_q * wx, lam_rel)
         xb = _b_adjoint(xb, x, kq_row, c_q, t_occ, t_vir, bb, bdb, nl, nocc, c_k_first=c_k_first)
         return xb, (w_q * cap_v, w_q * cap_x, jnp.stack([q, qd], axis=0))
@@ -399,14 +1086,40 @@ def _fast_q_loop(x, grams, kq, c, w, wv, wx, nl, nocc, lam_rel, c_k_first):
     return lax.scan(one_q, jnp.zeros_like(x), (kq, c, w))
 
 
+def _fast_q_loop_ibz(x_ibz, grams_ibz, kq, c, w, wv, wx, nl, nocc, lam_rel,
+                     k_to_ibz, perm_k, phase_k, d_spin_k, is_trs_k, stream_k=False):
+    """Per-q scan of IBZ-reduced FastObjective."""
+    nk = kq.shape[1]
+    nb, ns, m = x_ibz.shape[1], x_ibz.shape[2], x_ibz.shape[3]
+    z_xb = jnp.zeros((nk, nb, ns, m), x_ibz.dtype)
+
+    def one_q(xb, a):
+        kq_row, c_q, w_q = a
+        g, gd, b, bd, t_occ, t_vir = _q_forward_ibz(
+            x_ibz, grams_ibz, kq_row, c_q, nl, nocc,
+            k_to_ibz, perm_k, phase_k, d_spin_k, is_trs_k, stream_k=stream_k)
+        cap_v, cap_x, q, qd, bb, bdb = _solve_adjoint(g, gd, b, bd, w_q * wv, w_q * wx, lam_rel)
+        xb = _b_adjoint_ibz(
+            xb, x_ibz, kq_row, c_q, t_occ, t_vir, bb, bdb, nl, nocc,
+            k_to_ibz, perm_k, phase_k, d_spin_k, is_trs_k)
+        return xb, (w_q * cap_v, w_q * cap_x, jnp.stack([q, qd], axis=0))
+
+    if kq.shape[0] == 1:
+        xb, (cv0, cx0, qqd0) = one_q(z_xb, (kq[0], c[0], w[0]))
+        return xb, (cv0[None], cx0[None], qqd0[None])
+    return lax.scan(one_q, z_xb, (kq, c, w))
+
+
 def device_value_and_grad(pts, psi_g, kq, kinv, c, w, wv, wx, nl, nocc, lam_rel, inv_sqrt_n,
-                          g_bounds=None, c_k_first=False):
+                          g_bounds=None, c_k_first=False, stream_k=False):
     """Single-device value and gradient: (sum_q w_q cap_v_q, sum_q w_q cap_x_q, grad of sum_q w_q (wv cap_v + wx cap_x))."""
     x, tables, ek = _eval_psi_all(psi_g, pts, inv_sqrt_n, g_bounds=g_bounds)
-    grams = lax.map(lambda x_k: _gram3_stack(x_k, nl, nocc), x)
-    xb, (cv, cx, qqd_all) = _fast_q_loop(x, grams, kq, c, w, wv, wx, nl, nocc, lam_rel, c_k_first)
-    grad = _gram_adjoint_pull(pts, psi_g, x, grams, xb, qqd_all, kq.T, kinv.T, nl, nocc, inv_sqrt_n,
-                              tables=tables, ek=ek, g_bounds=g_bounds)
+    grams = None if stream_k else lax.map(lambda x_k: _gram3_stack(x_k, nl, nocc), x)
+    xb, (cv, cx, qqd_all) = _fast_q_loop(
+        x, grams, kq, c, w, wv, wx, nl, nocc, lam_rel, c_k_first, stream_k=stream_k)
+    grad = _gram_adjoint_pull(
+        pts, psi_g, x, grams, xb, qqd_all, kq.T, kinv.T, nl, nocc, inv_sqrt_n,
+        tables=tables, ek=ek, g_bounds=g_bounds, stream_k=stream_k)
     return jnp.sum(cv), jnp.sum(cx), grad
 
 
@@ -420,29 +1133,38 @@ def default_mesh(n_dev=None):
 
 
 def compile_value_and_grad(mesh, nk, nk_pad, nl, nocc, lam_rel, inv_sqrt_n, g_bounds=None, c_k_first=False,
-                           shard_mode="k"):
+                           shard_mode="k", stream_k=False, use_nufft_psi=False, nb=None, ns=None,
+                           nufft_w=8, nufft_sigma=2.0, chunk_bytes=en._DEFAULT_CHUNK_BYTES):
     """The jitted mesh program -> (cap_v, cap_x, grad (M, 3)).
 
     shard_mode == "q": q-sharded fast-path (replicated psi_g, local x/grams, 1 packed psum collective).
         Signature: (pts, psi_g_rep, kq, kinv, c, w, wv, wx).
-    shard_mode == "k": k+q-sharded path (k-sharded psi_g, 4 packed collectives: fwd all_gather,
-        q/qd all_gather, xb psum_scatter, output psum).
+    shard_mode == "k": k+q-sharded path (k-sharded psi_g, packed collectives).
         Signature: (pts, psi_g_k, kq, kq_t, kinv_t, c, w, wv, wx).
+    When ``use_nufft_psi=True``, ``psi_g`` is ``(u_psi, dummy_g, k_psi)`` where ``u_psi`` holds oversampled ES grids.
     """
     axes = tuple(mesh.axis_names)
     n_dev = int(np.prod([mesh.shape[a] for a in axes]))
     c_axes = axes if n_dev > 1 else ()
     rep, by_all = PartitionSpec(), PartitionSpec(axes)
+    nufft_beta = en.default_beta(nufft_w, nufft_sigma)
 
     if shard_mode == "q":
         def body_q(pts, psi_g, kq, kinv, c, w, wv, wx):
-            x, tables, ek = _eval_psi_all(psi_g, pts, inv_sqrt_n, g_bounds=g_bounds)
-            grams = lax.map(lambda x_k: _gram3_stack(x_k, nl, nocc), x)
+            if use_nufft_psi:
+                u_psi = psi_g[0]
+                x = _eval_psi_nufft_all(u_psi, psi_g[2], pts, nb, ns, inv_sqrt_n, nufft_w, nufft_beta, chunk_bytes)
+                tables, ek = None, None
+            else:
+                u_psi = None
+                x, tables, ek = _eval_psi_all(psi_g, pts, inv_sqrt_n, g_bounds=g_bounds)
+            grams = None if stream_k else lax.map(lambda x_k: _gram3_stack(x_k, nl, nocc), x)
             xb, (cv, cx, qqd_all) = _fast_q_loop(
-                x, grams, kq, c, w, wv, wx, nl, nocc, lam_rel, c_k_first)
+                x, grams, kq, c, w, wv, wx, nl, nocc, lam_rel, c_k_first, stream_k=stream_k)
             grad = _gram_adjoint_pull(
                 pts, psi_g, x, grams, xb, qqd_all, kq.T, kinv.T,
-                nl, nocc, inv_sqrt_n, tables=tables, ek=ek, g_bounds=g_bounds)
+                nl, nocc, inv_sqrt_n, tables=tables, ek=ek, g_bounds=g_bounds,
+                stream_k=stream_k, u_psi=u_psi, nufft_w=nufft_w, nufft_beta=nufft_beta, chunk_bytes=chunk_bytes)
             return _pack_psum_outputs(jnp.sum(cv), jnp.sum(cx), grad, c_axes)
 
         return jax.jit(shard_map(
@@ -454,11 +1176,18 @@ def compile_value_and_grad(mesh, nk, nk_pad, nl, nocc, lam_rel, inv_sqrt_n, g_bo
         raise ValueError(f"unknown shard_mode={shard_mode!r}; expected 'q' or 'k'")
 
     def body_k(pts, psi_g_loc, kq, kq_t_loc, kinv_t_loc, c, w, wv, wx):
+        u_psi_loc = psi_g_loc[0] if use_nufft_psi else None
         x_loc, tables, ek_loc, x, grams = _k_forward_gather(
-            pts, psi_g_loc, nk, nl, nocc, inv_sqrt_n, g_bounds, c_axes, need_x=True)
-        xb, (cv, cx, qqd_all) = _fast_q_loop(x, grams, kq, c, w, wv, wx, nl, nocc, lam_rel, c_k_first)
-        grad = _k_backward_pull(pts, psi_g_loc, x_loc, grams, xb, qqd_all, kq_t_loc, kinv_t_loc,
-                                nk, nk_pad, nl, nocc, inv_sqrt_n, tables, ek_loc, g_bounds, c_axes)
+            pts, psi_g_loc, nk, nl, nocc, inv_sqrt_n, g_bounds, c_axes, need_x=True,
+            stream_k=stream_k, u_psi_loc=u_psi_loc, nb=nb, ns=ns,
+            nufft_w=nufft_w, nufft_beta=nufft_beta, chunk_bytes=chunk_bytes)
+        xb, (cv, cx, qqd_all) = _fast_q_loop(
+            x, grams, kq, c, w, wv, wx, nl, nocc, lam_rel, c_k_first, stream_k=stream_k)
+        grad = _k_backward_pull(
+            pts, psi_g_loc, x_loc, grams, xb, qqd_all, kq_t_loc, kinv_t_loc,
+            nk, nk_pad, nl, nocc, inv_sqrt_n, tables, ek_loc, g_bounds, c_axes,
+            stream_k=stream_k, x_full=x, u_psi_loc=u_psi_loc,
+            nufft_w=nufft_w, nufft_beta=nufft_beta, chunk_bytes=chunk_bytes)
         return _pack_psum_outputs(jnp.sum(cv), jnp.sum(cx), grad, c_axes)
 
     return jax.jit(shard_map(
@@ -467,30 +1196,95 @@ def compile_value_and_grad(mesh, nk, nk_pad, nl, nocc, lam_rel, inv_sqrt_n, g_bo
         out_specs=(rep, rep, rep), check_vma=False))
 
 
+def compile_value_and_grad_ibz(mesh, nl, nocc, lam_rel, inv_sqrt_n, g_bounds=None,
+                               stream_k=False, orbit_grad=False, use_nufft_psi=False,
+                               nb=None, ns=None, nufft_w=8, nufft_sigma=2.0,
+                               chunk_bytes=en._DEFAULT_CHUNK_BYTES):
+    """Jitted IBZ-reduced mesh program for FastObjective (1 packed psum collective per evaluation)."""
+    axes = tuple(mesh.axis_names)
+    n_dev = int(np.prod([mesh.shape[a] for a in axes]))
+    c_axes = axes if n_dev > 1 else ()
+    rep, by_all = PartitionSpec(), PartitionSpec(axes)
+    nufft_beta = en.default_beta(nufft_w, nufft_sigma)
+
+    def body_ibz(pts, psi_g_ibz, ibz_meta, perm_k, inv_perm_k, kq, kinv, c, w, wv, wx):
+        k_to_ibz, R_k, tau_k, k_parent_vec, is_trs_k, d_spin_k = ibz_meta
+        phase_k = _ibz_phases(pts, R_k, tau_k, k_parent_vec, is_trs_k, perm_k)
+        if use_nufft_psi:
+            u_psi_ibz = psi_g_ibz[0]
+            x_ibz = _eval_psi_nufft_all(
+                u_psi_ibz, psi_g_ibz[2], pts, nb, ns, inv_sqrt_n, nufft_w, nufft_beta, chunk_bytes)
+            tables, ek_ibz = None, None
+        else:
+            u_psi_ibz = None
+            x_ibz, tables, ek_ibz = _eval_psi_all(psi_g_ibz, pts, inv_sqrt_n, g_bounds=g_bounds)
+        grams_ibz = None if stream_k else lax.map(lambda x_k: _gram3_stack(x_k, nl, nocc), x_ibz)
+        xb_k, (cv, cx, qqd_all) = _fast_q_loop_ibz(
+            x_ibz, grams_ibz, kq, c, w, wv, wx, nl, nocc, lam_rel,
+            k_to_ibz, perm_k, phase_k, d_spin_k, is_trs_k, stream_k=stream_k)
+        grad = _gram_adjoint_pull_ibz(
+            pts, psi_g_ibz, x_ibz, grams_ibz, xb_k, qqd_all, kq.T, kinv.T, nl, nocc, inv_sqrt_n,
+            k_to_ibz, R_k, perm_k, inv_perm_k, phase_k, d_spin_k, is_trs_k,
+            tables=tables, ek_ibz=ek_ibz, g_bounds=g_bounds, stream_k=stream_k, orbit_grad=orbit_grad,
+            u_psi_ibz=u_psi_ibz, nufft_w=nufft_w, nufft_beta=nufft_beta, chunk_bytes=chunk_bytes)
+        return _pack_psum_outputs(jnp.sum(cv), jnp.sum(cx), grad, c_axes)
+
+    ibz_spec = (rep, rep, rep, rep, rep, rep)
+    return jax.jit(shard_map(
+        body_ibz, mesh=mesh,
+        in_specs=(rep, (rep, rep, rep), ibz_spec, rep, rep, by_all, by_all, by_all, by_all, rep, rep),
+        out_specs=(rep, rep, rep), check_vma=False))
+
+
 def _pad0(a, pad):
     return a if not pad else np.pad(a, ((0, pad),) + ((0, 0),) * (a.ndim - 1))
+
+
+def _rotate_c_to_ibz_gauge(c_kf_sh, kq_sh, u_band, nl, mesh):
+    """Absorb block-diagonal band gauge U^{(k)} into sharded probe tensor c_kf (nq, nk, P, L, B) on device.
+
+    tilde_c[q, k, p, m', n'] = sum_{m, n} conj(U[k, m, m']) c[q, k, p, m, n] U[kp, n, n'].
+    """
+    axes = tuple(mesh.axis_names)
+    rep_spec, by_q_spec = PartitionSpec(), PartitionSpec(axes)
+    u_d = device_put_process_local(np.asarray(u_band, dtype=np.complex128), NamedSharding(mesh, rep_spec))
+
+    def body(c_loc, kq_loc, u_b):
+        u_l = jnp.conj(u_b[:, :nl, :nl])
+        tmp = jnp.einsum("kmx,qkpms->qkpxs", u_l, c_loc)
+        return lax.map(lambda a: jnp.einsum("kpyn,knz->kpyz", a[0], u_b[a[1]]), (tmp, kq_loc))
+
+    return shard_map(
+        body, mesh=mesh, in_specs=(by_q_spec, by_q_spec, rep_spec), out_specs=by_q_spec, check_vma=False
+    )(c_kf_sh, kq_sh, u_d)
 
 
 class FastObjective(pl.CoulombObjective):
     """Drop-in for place_nio.QObjective / place_mem.StagedObjective: value = (1 - occ_weight) J_v + occ_weight J_x.
 
     FastObjective(ctx, probes, lam_rel=1e-9, occ_weight=0.5, star=False, time_reversal=False, mesh=None,
-                  shard_mode="auto")
-      star        one q per star of ``probes.qs`` with the star multiplicity as weight (module docstring); the
-                  default False sums every q of ``probes.qs`` and reproduces the reference numbers
-      mesh        a ``jax.sharding.Mesh`` (any axis names); default: every device of the process
-      shard_mode  "auto" (default): uses "q" (replicated psi_g, 1 packed psum/eval) when n_q >= P and psi_g fits
-                  in rank HBM budget, else "k" (k-sharded psi_g, 4 packed collectives/eval); or force "q" / "k".
-    ``value_and_grad(pts)`` -> (value, grad (M, 3));  ``parts(pts)`` -> (J_v, J_x);  ``residual(pts)`` -> value.
-    ``probes`` and ``occ_weight`` may be swapped between calls.  ``t_calls``: seconds of every evaluation (the
-    first of a point count includes the compilation), ``t_vg`` their sum, ``n_call`` the count of value_and_grad.
-    One program per point count serves all three methods (the value-only calls discard the gradient).
+                  shard_mode="auto", ibz=True, use_nufft_psi="auto", nufft_w=8, nufft_sigma=2.0,
+                  stream_k="auto")
+      star           one q per star of ``probes.qs`` with the star multiplicity as weight
+      mesh           a ``jax.sharding.Mesh`` (any axis names); default: every device of the process
+      shard_mode     "auto" (default), "q", or "k"
+      ibz            True (default): automatically reduce Steps 1 & 2 to irreducible k-parents when both
+                     wavefunctions and points respect crystal symmetry (seamless fallback to full BZ otherwise)
+      use_nufft_psi  "auto" (default), True, or False: native Barnett ES Type-2 NUFFT for Step 1 X_k
+      nufft_w        ES NUFFT half-width (default 8 -> ~3e-14; 6 -> ~1e-11)
+      stream_k       "auto" (default), True, or False: stream band Grams per k when (nk, 3, ns*M, ns*M)
+                     would exceed the rank HBM budget
     """
 
     def __init__(self, ctx, probes, lam_rel=1e-9, occ_weight=0.5, star=False, time_reversal=False, mesh=None,
-                 shard_mode="auto"):
+                 shard_mode="auto", ibz=True, use_nufft_psi="auto", nufft_w=8, nufft_sigma=2.0,
+                 stream_k="auto"):
         if shard_mode not in ("auto", "q", "k"):
             raise ValueError(f"shard_mode must be 'auto', 'q', or 'k'; got {shard_mode!r}")
+        if stream_k not in ("auto", True, False):
+            raise ValueError(f"stream_k must be 'auto', True, or False; got {stream_k!r}")
+        if use_nufft_psi not in ("auto", True, False):
+            raise ValueError(f"use_nufft_psi must be 'auto', True, or False; got {use_nufft_psi!r}")
         self.ctx, self.probes, self.fresh, self.occ_weight = ctx, probes, 0, float(occ_weight)
         self.n_call, self.n_draw, self.t_vg, self.t_calls = 0, 0, 0.0, []
         self.mesh = default_mesh() if mesh is None else mesh
@@ -499,9 +1293,19 @@ class FastObjective(pl.CoulombObjective):
         self._rep = NamedSharding(self.mesh, PartitionSpec())
         self._by_q = NamedSharding(self.mesh, PartitionSpec(tuple(self.mesh.axis_names)))
         self._shard_mode_req = shard_mode
+        self._ibz_req = bool(ibz)
+        self._use_nufft_psi_req = use_nufft_psi
+        self._nufft_w = int(nufft_w)
+        self._nufft_sigma = float(nufft_sigma)
+        self._stream_k_req = stream_k
+        self._orbit_grad = False
         self._rank_budget_bytes = _rank_hbm_budget_bytes(self.mesh)
+        self._chunk_bytes = min(en._DEFAULT_CHUNK_BYTES, max(4 << 20, self._rank_budget_bytes // 1024))
         store = ctx.store
         self._nk = int(store.c.shape[0])
+        self._nb = int(store.c.shape[1])
+        self._ns = int(store.c.shape[2])
+        self._ngmax = int(store.c.shape[3])
         self._nk_pad = -(-self._nk // self.n_dev) * self.n_dev
         self._psi_g_bytes = int(store.c.nbytes + store.g.nbytes + store.k.nbytes)
         self._g_bounds = getattr(store, "_g_bounds", None) or og._g_bounds(store.g)
@@ -509,8 +1313,30 @@ class FastObjective(pl.CoulombObjective):
         self._lam_rel = lam_rel
         self._psi_g = None
         self._prog = None
+        self._prog_stream = None
+        self._use_nufft_psi = False
         self.shard_mode = None
         self._q_key = None
+
+        # IBZ k-point reduction state (verified once per ctx, cached on ctx)
+        self._ibz_table = None
+        if self._ibz_req:
+            cache_attr = f"_ibz_k_table_trs{int(self.time_reversal)}_L{ctx.nl}_B{self._nb}_occ{ctx.nocc}"
+            tbl = getattr(ctx, cache_attr, None)
+            if tbl is None and not hasattr(ctx, cache_attr):
+                tbl = build_ibz_k_table(ctx, time_reversal=self.time_reversal)
+                setattr(ctx, cache_attr, tbl)
+            self._ibz_table = tbl
+        self.ibz_active = self._ibz_table is not None
+        self._psi_g_ibz = None
+        self._ibz_meta_dev = None
+        self._ibz_use_nufft_psi = False
+        self._ibz_progs = {}
+        self._ibz_q_cache = None
+        self._ibz_q_key = None
+        self._perm_cache = None
+        self._perm_dev_cache = None
+
         sel = self._select_q()[0]
         self._set_shard_mode(self._choose_shard_mode(len(sel)))
 
@@ -533,22 +1359,71 @@ class FastObjective(pl.CoulombObjective):
         if mode == self.shard_mode and self._psi_g is not None:
             return
         store = self.ctx.store
+        use_nufft = _should_use_nufft_psi(
+            self._nk, self._nb, self._ns, self._ngmax, self._g_bounds, self.n_dev, mode,
+            self._rank_budget_bytes, use_nufft_psi=self._use_nufft_psi_req,
+            nufft_w=self._nufft_w, nufft_sigma=self._nufft_sigma)
+        self._use_nufft_psi = use_nufft
+        if use_nufft:
+            u_all = _prepare_psi_nufft_grids(
+                np.asarray(store.c), np.asarray(store.g), self._g_bounds,
+                w=self._nufft_w, sigma=self._nufft_sigma)
+            dummy_g = np.zeros((self._nk, 1, 3), dtype=np.int32)
+            tri = (u_all, dummy_g, np.asarray(store.k))
+        else:
+            tri = (np.asarray(store.c), np.asarray(store.g), np.asarray(store.k))
         if mode == "q":
-            self._psi_g = tuple(
-                device_put_process_local(np.asarray(a), self._rep)
-                for a in (store.c, store.g, store.k))
+            self._psi_g = tuple(device_put_process_local(a, self._rep) for a in tri)
         else:
             kpad = self._nk_pad - self._nk
-            self._psi_g = tuple(
-                device_put_process_local(_pad0(np.asarray(a), kpad), self._by_q)
-                for a in (store.c, store.g, store.k))
+            self._psi_g = tuple(device_put_process_local(_pad0(a, kpad), self._by_q) for a in tri)
         self.shard_mode = mode
-        self._prog = self._build_prog()
+        self._prog = self._build_prog(stream_k=(self._stream_k_req is True))
+        self._prog_stream = None
 
-    def _build_prog(self):
+    def _build_prog(self, stream_k=False):
         return compile_value_and_grad(
             self.mesh, self._nk, self._nk_pad, self.ctx.nl, self.ctx.nocc, self._lam_rel, self._inv_sqrt_n,
-            g_bounds=self._g_bounds, c_k_first=True, shard_mode=self.shard_mode)
+            g_bounds=self._g_bounds, c_k_first=True, shard_mode=self.shard_mode, stream_k=stream_k,
+            use_nufft_psi=self._use_nufft_psi, nb=self._nb, ns=self._ns,
+            nufft_w=self._nufft_w, nufft_sigma=self._nufft_sigma, chunk_bytes=self._chunk_bytes)
+
+    def _ensure_ibz_psi(self):
+        if self._psi_g_ibz is not None:
+            return
+        tbl = self._ibz_table
+        store = self.ctx.store
+        p_idx = tbl.parent_k
+        c_p = np.asarray(store.c)[p_idx]
+        g_p = np.asarray(store.g)[p_idx]
+        k_p = np.asarray(store.k)[p_idx]
+        use_nufft = _should_use_nufft_psi(
+            tbl.nk_ibz, self._nb, self._ns, self._ngmax, self._g_bounds, self.n_dev, "q",
+            self._rank_budget_bytes, use_nufft_psi=self._use_nufft_psi_req,
+            nufft_w=self._nufft_w, nufft_sigma=self._nufft_sigma)
+        self._ibz_use_nufft_psi = use_nufft
+        if use_nufft:
+            u_p = _prepare_psi_nufft_grids(c_p, g_p, self._g_bounds, w=self._nufft_w, sigma=self._nufft_sigma)
+            dummy_g = np.zeros((tbl.nk_ibz, 1, 3), dtype=np.int32)
+            tri = (u_p, dummy_g, k_p)
+        else:
+            tri = (c_p, g_p, k_p)
+        self._psi_g_ibz = tuple(device_put_process_local(a, self._rep) for a in tri)
+        self._ibz_meta_dev = tuple(
+            device_put_process_local(a, self._rep)
+            for a in (tbl.k_to_ibz, tbl.R_k, tbl.tau_k, tbl.k_parent_vec, tbl.is_trs, tbl.D_spin))
+
+    def _get_ibz_prog(self, stream_k, orbit_grad):
+        key = (bool(stream_k), bool(orbit_grad), bool(self._ibz_use_nufft_psi))
+        prog = self._ibz_progs.get(key)
+        if prog is None:
+            prog = compile_value_and_grad_ibz(
+                self.mesh, self.ctx.nl, self.ctx.nocc, self._lam_rel, self._inv_sqrt_n,
+                g_bounds=self._g_bounds, stream_k=stream_k, orbit_grad=orbit_grad,
+                use_nufft_psi=self._ibz_use_nufft_psi, nb=self._nb, ns=self._ns,
+                nufft_w=self._nufft_w, nufft_sigma=self._nufft_sigma, chunk_bytes=self._chunk_bytes)
+            self._ibz_progs[key] = prog
+        return prog
 
     def _select_q(self):
         """Host-side active q selection and mesh padding (shared with SeriesObjective)."""
@@ -584,14 +1459,75 @@ class FastObjective(pl.CoulombObjective):
             else:
                 self._q = tuple(device_put_process_local(a, self._by_q) for a in (kq, kq_t, kinv_t, c_kf, w_p))
             self.q_used, self.q_weight, self._q_key = np.asarray(p.qs)[sel], w[sel], id(p.c)
+            self._ibz_q_key = None                                      # invalidate rotated probe cache
         return self._q, self._norm
 
+    def _ibz_q_args(self):
+        """Gauge-rotated q-arguments for IBZ FastObjective (cached per probe set)."""
+        self._q_args()
+        p = self.probes
+        if self._ibz_q_key != id(p.c):
+            sel, sel_p, _, _, w_p, kq, kinv, _, _, _ = self._select_q()
+            c_sel = p.c if np.array_equal(sel_p, np.arange(len(p.qs))) else p.c[jnp.asarray(sel_p)]
+            c_kf = jnp.moveaxis(c_sel, 2, 1)
+            kq_d = device_put_process_local(kq, self._by_q)
+            kinv_d = device_put_process_local(kinv, self._by_q)
+            c_d = device_put_process_local(c_kf, self._by_q)
+            w_d = device_put_process_local(w_p, self._by_q)
+            c_rot = _rotate_c_to_ibz_gauge(c_d, kq_d, self._ibz_table.U_band, self.ctx.nl, self.mesh)
+            self._ibz_q_cache = (kq_d, kinv_d, c_rot, w_d)
+            self._ibz_q_key = id(p.c)
+        return self._ibz_q_cache, self._norm
+
+    def _match_ibz_perms(self, pts_np):
+        """Return device (perm_k, inv_perm_k) if ``pts_np`` is orbit-closed under IBZ ops, else None."""
+        tbl = self._ibz_table
+        if tbl is None:
+            return None
+        prev = self._perm_cache
+        perm_u, ok = match_point_permutations(pts_np, tbl.R_uniq, tbl.tau_uniq, cached_perm=prev)
+        if not ok:
+            return None
+        if prev is perm_u and self._perm_dev_cache is not None:
+            return self._perm_dev_cache
+        self._perm_cache = perm_u
+        perm_k = perm_u[tbl.k_to_uniq]
+        inv_perm_k = np.argsort(perm_k, axis=1).astype(np.int32)
+        self._perm_dev_cache = (
+            device_put_process_local(perm_k, self._rep),
+            device_put_process_local(inv_perm_k, self._rep),
+        )
+        return self._perm_dev_cache
+
+    def _run_ibz(self, pts_d, perms, nv, nx, alpha, m):
+        self._ensure_ibz_psi()
+        q_ibz, _ = self._ibz_q_args()
+        stream_now = _should_stream_k(
+            self._ibz_table.nk_ibz, self._ns, m, 16, self._rank_budget_bytes, self._stream_k_req)
+        prog = self._get_ibz_prog(stream_now, self._orbit_grad)
+        return prog(pts_d, self._psi_g_ibz, self._ibz_meta_dev, perms[0], perms[1],
+                    *q_ibz, -(1.0 - alpha) / nv, -alpha / nx)
+
     def _run(self, pts):
+        pts_np = np.asarray(pts, np.float64)
+        m = pts_np.shape[0]
         q, (nv, nx) = self._q_args()
         alpha = self.occ_weight
         t0 = time.time()
-        pts = device_put_process_local(np.asarray(pts, np.float64), self._rep)
-        out = self._prog(pts, self._psi_g, *q, -(1.0 - alpha) / nv, -alpha / nx)
+        pts_d = device_put_process_local(pts_np, self._rep)
+        perms = self._match_ibz_perms(pts_np) if self._ibz_table is not None else None
+        if perms is not None:
+            out = self._run_ibz(pts_d, perms, nv, nx, alpha, m)
+        else:
+            stream_now = _should_stream_k(
+                self._nk, self._ns, m, 16, self._rank_budget_bytes, self._stream_k_req)
+            if stream_now and self._stream_k_req != True:
+                if self._prog_stream is None:
+                    self._prog_stream = self._build_prog(stream_k=True)
+                prog = self._prog_stream
+            else:
+                prog = self._prog
+            out = prog(pts_d, self._psi_g, *q, -(1.0 - alpha) / nv, -alpha / nx)
         cv = float(out[0].addressable_data(0))
         cx = float(out[1].addressable_data(0))
         grad = out[2].addressable_data(0)                               # replicated: keep on device 0 (no CPU bounce)

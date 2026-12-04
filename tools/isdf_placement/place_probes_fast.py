@@ -1,39 +1,20 @@
 """place_probes_fast: the probe projection of ``place_lib.Probes`` on the plane-wave sphere (speed campaign, lane P,
-2026-12-03).  Same probes, same draw order, same numbers (check: ``t21_probes_fast.py``), without psi of the right
-window on the FFT grid and with a GEMM n_r / N_G times smaller.
+2026-12-03; Wave 7 hoisted-IFFT + mesh all_to_all upgrade, 2026-12-04).
 
-Conventions of ``place_lib`` (module docstring there).  With ``psi_nk(u) = n_r^-1/2 sum_G c_nk(G) e^{2 pi i (k+G).u}``,
-``w_p(u) = e^{2 pi i q.u} sum_G'' xi_p(G'') e^{2 pi i G''.u}`` (xi on the pair sphere of q, sqrt(v_q) folded in) and
-``kp = [k+q] = k + q - G0`` (G0 the integer umklapp vector), the reference ``place_lib._project`` computes
+Same probes, same draw order, same numbers (check: ``t21_probes_fast.py``, ``tests/test_kmeans_bfgs_opt.py``,
+``tests/test_w7_bfgs_ibz_nufft.py``), without psi of the right window on the FFT grid and with a GEMM
+n_r / N_G times smaller.
 
-    c_p[k, m, n] = sum_{s, r} psi_mks(r) w_p(r) conj(psi_n,kp,s(r))                 (r over the FFT grid, n_r points)
+Wave 7 upgrades:
+  1. Hoist ``w(q, p, r) = local_ifftn3(scatter(xi))`` OUT of ``one_kp`` (eliminates ``nk / P`` x redundant
+     probe IFFTs!).
+  2. Hoist ``u_l(k, r)`` across ``nq`` (sharded across devices + ``all_gather`` when multi-device) and pass
+     ``c_l``/``c_r`` directly on device whenever within byte budget (eliminating ``nq`` x redundant left IFFTs
+     and blocking host ``io_callback`` stalls, with clean byte-guarded fallback to ``io_callback``).
+  3. Replace the single-GPU ``jax.device_put(out, jax.devices()[0])`` gather with a mesh ``lax.all_to_all``
+     directly into ``by_q`` sharding (works cleanly across multi-GPU and multi-rank without GPU-0 OOM).
 
-Insert the plane-wave sum of the RIGHT band only.  The Bloch phases cancel up to e^{2 pi i G0.u} and
-
-    c_p[k, m, n] = M_r sum_s sum_{G' in sphere(kp)} conj(c_n,kp,s(G')) F_pms(G' - G0),                      (P1)
-    F_pms = FFT_M[ IFFT_M[box c_mks] * IFFT_M[box xi_p] ]                                                    (P2)
-
-(``FFT_M`` / ``IFFT_M`` NumPy-normalised transforms on a grid of M_r points, ``box`` the scatter of sphere
-coefficients to G mod M).  On M = the FFT grid of the file this is the reference number to rounding (Parseval on the
-discrete grid, no band-limit assumption).  It is also the same number on ANY grid on which the pair sphere of q and
-the difference set sphere(kp) - G0 - sphere(k) do not alias onto each other (``exact_grid``): the reference is then
-the continuous integral and so is (P1).  Cost per (q, k): P L n_s FFTs of M_r points and one GEMM
-(P L) x (n_s N_G) x B, against the reference's (P L) x (n_s n_r) x B GEMM and B n_s FFTs.
-The reference multiplies Bloch phases of the k-points as stored in the file; (P1) uses the integer G0.  If the file
-holds k to 9 digits (hBN 3x3x2: 0.333333333) the two differ at that level (measured 8.7e-10), not at 1e-15.
-
-Distribution (LORRAX form; ``project``): the flat axis of the RIGHT k-point kp is sharded over the mesh axes
-('x', 'y'); inside ``shard_map`` a ``lax.map`` over the local kp pulls psi(G) of the right window at kp ONCE and the
-left windows of the n_q partner k through ``io_callback`` (host store, never a jit argument), and a second ``lax.map``
-runs over (q, probe batch).  The transforms are the device-local box FFTs of ``common.fft_helpers`` (the repository's
-import point for FFTs, called inside the ``shard_map``).
-ponytail: full boxes through XLA/cuFFT; ``common.fourier_plan.LocalFourierPlan`` with the per-axis supports of the
-spheres (GEMM legs on compact boxes) is the upgrade, once a process on the A100 loads ``liblorrax_ffi.so`` (its
-constructor requires the native target on CUDA; this campaign's environment unsets ``LORRAX_FFI_SO``).
-
-Public functions: ``exact_grid``, ``draw_xi``, ``project``, ``fast_probes`` (the drop-in for ``place_lib.Probes`` /
-``place_nio.make_probes``), ``q_stars`` (irreducible q with multiplicities, for objectives on orbit-closed sets),
-``rank_profile`` (singular values of c_q[p, k] as a (P L) x B matrix).
+Public functions: ``exact_grid``, ``draw_xi``, ``project``, ``fast_probes``, ``q_stars``, ``rank_profile``.
 """
 from __future__ import annotations
 
@@ -42,7 +23,7 @@ import time
 import numpy as np
 import jax
 import jax.numpy as jnp
-from jax import shard_map
+from jax import lax, shard_map
 from jax.experimental import io_callback
 from jax.sharding import NamedSharding, PartitionSpec as PS
 
@@ -52,7 +33,10 @@ from place_fast import default_mesh
 from place_lib import draw_xi
 from common.fft_helpers import local_fftn3, local_ifftn3
 
-_AX = ("x", "y")
+_W_HOIST_HBM_FRACTION = 0.15
+_UL_HOIST_HBM_FRACTION = 0.20
+_CL_DEV_HBM_FRACTION = 0.10
+_CR_DEV_HBM_FRACTION = 0.15
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -101,11 +85,6 @@ def _smooth(n):
 def exact_grid(ctx, q_subset=None):
     """Smallest FFT-friendly grid on which Eq. (P1) equals the reference on the file's FFT grid.
 
-    Per axis i: ``need_i`` = (extent of the union over (q, kp) of the pair sphere of q and of the difference set
-    sphere(kp) - G0 - sphere(k)) + 1; then no two of these vectors differ by a multiple of the grid, the sum over r
-    is the continuous integral, on the new grid AND on the file's.  Returned: ``min(n_i, smooth(need_i))`` per axis
-    (if ``need_i > n_i`` the file's own size is kept on that axis: same folding as the reference, still exact).
-
     Returns ``(grid (3,) tuple, need (3,) tuple)``.
     """
     qs = list(range(len(ctx.qs))) if q_subset is None else [int(q) for q in q_subset]
@@ -129,9 +108,7 @@ def exact_grid(ctx, q_subset=None):
 def q_stars(qs, R):
     """Stars of the q list under the point group, ``q' = q @ R[s]`` mod 1 (fractional reciprocal coordinates).
 
-    On an orbit-closed point set the per-q terms of J_v and J_x are equal inside a star when the probes of star
-    mates are images of each other, so an objective over the representatives with ``c`` scaled by sqrt(multiplicity)
-    is the full sum.  Returns ``(representative indices (n_star,), multiplicities (n_star,), star id (nq,))``.
+    Returns ``(representative indices (n_star,), multiplicities (n_star,), star id (nq,))``.
     """
     star = pf.q_star_weights(qs, R)
     reps_arr, sid = np.unique(star, return_inverse=True)
@@ -140,25 +117,23 @@ def q_stars(qs, R):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# the sharded kernel
+# the sharded kernel (hoisted w & u_l + mesh all_to_all into by_q sharding)
 # ─────────────────────────────────────────────────────────────────────────────
-def _kernel(ctx, mesh, grid, nq, nbt, pb):
-    """Jitted ``f(kps, kinv, i_r, xi, i_s, i_l) -> out (nk_pad, nq, nbt, pb, nl, nb)`` sharded on axis 0 (kp), Eqs. (P1), (P2).
-
-    kps (nk_pad,) int32 [x,y]: right k-points; kinv (nk_pad, nq) [x,y]: partner k per q; xi (nq, nbt, pb, ng)
-    replicated; i_s (nq, ng) replicated: flat grid index of the pair sphere.
-    i_r (nk_pad, nq, ngmax) [x,y]: flat grid index of G' - G0 for the sphere of kp; i_l (nk, ngmax) replicated: flat
-    index of the sphere of k.
-    """
+def _kernel(ctx, mesh, grid, nk, nq_pad, n_p, nbt, pb, hoist_w, hoist_ul, dev_cr, dev_cl):
+    """Jitted mesh program computing ``c_pad (nq_pad, n_p, nk, nl, nb)`` sharded ``by_q`` via ``all_to_all``."""
     cache = getattr(ctx, "_probe_kernels", None)
     if cache is None:
         cache = {}
         ctx._probe_kernels = cache
-    key = (tuple(mesh.devices.flat), tuple(grid), nq, nbt, pb)
+    axes = tuple(mesh.axis_names)
+    n_dev = int(np.prod([mesh.shape[a] for a in axes]))
+    key = (tuple(mesh.devices.flat), axes, tuple(grid), int(nk), int(nq_pad), int(n_p),
+           int(nbt), int(pb), bool(hoist_w), bool(hoist_ul), bool(dev_cr), bool(dev_cl))
     if key in cache:
         return cache[key]
+
     nl, nb, ns = ctx.nl, ctx.nb, ctx.wfn.ns
-    if not hasattr(ctx, "_c_host"):                                 # the host psi(G) store read by the callbacks
+    if not hasattr(ctx, "_c_host"):                                 # host psi(G) store for io_callback fallback
         ctx._c_host = np.asarray(ctx.store.c)                       # (nk, nb, ns, ngmax)
     c_host = ctx._c_host
     ngmax = c_host.shape[-1]
@@ -169,35 +144,101 @@ def _kernel(ctx, mesh, grid, nq, nbt, pb):
     fetch_r = lambda kp: c_host[int(kp)]
     fetch_l1 = lambda k: c_host[int(k), :nl]
 
-    def body(kps, kinv, i_r, xi, i_s, i_l):
+    def body(kps, kinv, i_r, kq_loc, xi, i_s, i_l, cr_arg, cl_arg):
+        # 1. Hoist probe IFFTs w(q, bt, pb, r) ONCE outside one_kp (eliminates nk_loc x redundant IFFTs!)
+        if hoist_w:
+            def _make_w_q(qa):
+                xi_q, is_q = qa
+
+                def _make_w_b(xi_b):
+                    wb = jnp.zeros((pb, m_r), xi_b.dtype).at[:, is_q].add(xi_b)
+                    return local_ifftn3(wb.reshape(pb, n1, n2, n3))
+
+                return lax.map(_make_w_b, xi_q)
+
+            w_all = lax.map(_make_w_q, (xi, i_s))                   # (nq_pad, nbt, pb, n1, n2, n3)
+        else:
+            w_all = None
+
+        # 2. Hoist left-window IFFTs u_l(k, r) ONCE across all q (eliminates nq x redundant IFFTs & io_callback!)
+        if hoist_ul:
+            def _make_ul_k(ka):
+                cl_k, il_k = ka
+                box = jnp.zeros((nl, ns, m_r), cl_k.dtype).at[:, :, il_k].add(cl_k)
+                return local_ifftn3(box.reshape(nl, ns, n1, n2, n3))
+
+            if n_dev > 1:
+                # cl_arg is sharded by kp (nk_pad -> nk_loc); IFFT locally and all_gather to all nk!
+                ul_loc = lax.map(_make_ul_k, (cl_arg, i_l))
+                u_l_all = lax.all_gather(ul_loc, axes, axis=0, tiled=True)[:nk]
+            else:
+                u_l_all = lax.map(_make_ul_k, (cl_arg[:nk], i_l[:nk]))
+        else:
+            u_l_all = None
+
         def one_kp(a):
-            kp, ks, ir = a
-            cr = io_callback(fetch_r, sds_r, kp)                    # right window at kp, (nb, ns, ngmax)
+            if dev_cr:
+                kp, ks, ir, cr = a
+            else:
+                kp, ks, ir = a
+                cr = io_callback(fetch_r, sds_r, kp)
             crc = jnp.conj(cr.reshape(nb, ns * ngmax)).T
 
             def one_q(q_args):
-                k_l, ir_j, xi_j, is_j = q_args
-                cl = io_callback(fetch_l1, sds_l1, k_l)             # one left window (nl, ns, ngmax): nq x less peak HBM
-                box = jnp.zeros((nl, ns, m_r), cl.dtype).at[:, :, i_l[k_l]].add(cl)
-                u_j = local_ifftn3(box.reshape(nl, ns, n1, n2, n3))
+                if hoist_w:
+                    k_l, ir_j, w_j = q_args
+                else:
+                    k_l, ir_j, xi_j, is_j = q_args
+                if hoist_ul:
+                    u_j = u_l_all[k_l]
+                else:
+                    cl = cl_arg[k_l] if dev_cl else io_callback(fetch_l1, sds_l1, k_l)
+                    box = jnp.zeros((nl, ns, m_r), cl.dtype).at[:, :, i_l[k_l]].add(cl)
+                    u_j = local_ifftn3(box.reshape(nl, ns, n1, n2, n3))
+
+                if hoist_w:
+                    def one_batch_w(w_b):
+                        f = local_fftn3(w_b[:, None, None] * u_j[None]).reshape(pb * nl, ns, m_r)
+                        t_g = jnp.take(f, ir_j, axis=-1).reshape(pb * nl, ns * ngmax)
+                        return (m_r * (t_g @ crc)).reshape(pb, nl, nb)
+
+                    return lax.map(one_batch_w, w_j)
 
                 def one_batch(xi_jb):
-                    wb = jnp.zeros((pb, m_r), cl.dtype).at[:, is_j].add(xi_jb)
+                    wb = jnp.zeros((pb, m_r), u_j.dtype).at[:, is_j].add(xi_jb)
                     w = local_ifftn3(wb.reshape(pb, n1, n2, n3))
-                    f = local_fftn3(w[:, None, None] * u_j[None]).reshape(pb * nl, ns, m_r)         # Eq. (P2)
+                    f = local_fftn3(w[:, None, None] * u_j[None]).reshape(pb * nl, ns, m_r)
                     t_g = jnp.take(f, ir_j, axis=-1).reshape(pb * nl, ns * ngmax)
-                    return (m_r * (t_g @ crc)).reshape(pb, nl, nb)                                   # Eq. (P1)
+                    return (m_r * (t_g @ crc)).reshape(pb, nl, nb)
 
-                return jax.lax.map(one_batch, xi_j)
+                return lax.map(one_batch, xi_j)
 
-            return jax.lax.map(one_q, (ks, ir, xi, i_s))
+            q_in = (ks, ir, w_all) if hoist_w else (ks, ir, xi, i_s)
+            return lax.map(one_q, q_in)
 
-        return jax.lax.map(one_kp, (kps, kinv, i_r))
+        kp_in = (kps, kinv, i_r, cr_arg) if dev_cr else (kps, kinv, i_r)
+        out_loc = lax.map(one_kp, kp_in)                            # (nk_loc, nq_pad, nbt, pb, nl, nb)
+        nk_loc = out_loc.shape[0]
+        out_loc = out_loc.reshape(nk_loc, nq_pad, nbt * pb, nl, nb)[:, :, :n_p]
 
-    sh = PS(_AX)
-    f = jax.jit(shard_map(body, mesh=mesh, in_specs=(sh, sh, sh, PS(), PS(), PS()), out_specs=sh))
-    cache[key] = f
-    return f
+        # 3. Mesh all_to_all directly into by_q sharding (zero GPU-0 gather!)
+        if n_dev > 1:
+            by_q_loc = lax.all_to_all(out_loc, axes, split_axis=1, concat_axis=0, tiled=True)
+        else:
+            by_q_loc = out_loc
+        # by_q_loc: (nk_pad, nq_loc, n_p, nl, nb) -> slice [:nk], transpose to (nq_loc, n_p, nk, nl, nb)
+        o = jnp.transpose(by_q_loc[:nk], (1, 2, 0, 3, 4))
+        return jnp.take_along_axis(o, kq_loc[:, None, :, None, None], axis=2)
+
+    sh = PS(axes)
+    rep = PS()
+    il_spec = sh if (hoist_ul and n_dev > 1) else rep
+    cr_spec = sh if dev_cr else rep
+    cl_spec = sh if (hoist_ul and n_dev > 1) else rep
+    in_specs = (sh, sh, sh, sh, rep, rep, il_spec, cr_spec, cl_spec)
+    fn = jax.jit(shard_map(body, mesh=mesh, in_specs=in_specs, out_specs=sh, check_vma=False))
+    cache[key] = fn
+    return fn
 
 
 @jax.jit
@@ -211,58 +252,103 @@ def project(ctx, xi, qs, grid=None, batch=None, mesh=None, stats=None):
     """c[j, p, k, m, n] of ``place_lib`` for probe amplitudes ``xi (nq, P, ng)`` on the q indices ``qs``.
 
     grid   None: ``exact_grid(ctx, qs)``;  "full": the FFT grid of the file;  or a 3-tuple
-    batch  probes per batch (None: about 5 GB of products per device)
-    mesh   ``jax.sharding.Mesh`` with axes ('x', 'y') (None: all devices)
-    stats  optional dict, filled with ``grid``, ``batch``, ``n_dev``, ``t_tables``, ``t_kernel`` (seconds; the
-           first call of a kernel includes its compilation)
-    Returns c (nq, P, nk, nl, nb) complex128 on the default device.
+    batch  probes per batch (None: byte-bounded products per device)
+    mesh   ``jax.sharding.Mesh`` (None: all devices)
+    stats  optional dict, filled with ``grid``, ``batch``, ``n_dev``, ``t_tables``, ``t_kernel`` (seconds)
+    Returns c (nq, P, nk, nl, nb) complex128 (sharded ``by_q`` when ``nq % n_dev == 0``).
     """
     t0 = time.time()
     qs = [int(q) for q in qs]
     grid = exact_grid(ctx, qs)[0] if grid is None else tuple(ctx.grid) if isinstance(grid, str) else tuple(grid)
     mesh = default_mesh() if mesh is None else mesh
-    n_dev = mesh.devices.size
+    axes = tuple(mesh.axis_names)
+    n_dev = int(np.prod([mesh.shape[a] for a in axes]))
+    budget = pf._rank_hbm_budget_bytes(mesh)
     nq, n_p, ng = xi.shape
-    nk, nl, ns = ctx.wfn.nk, ctx.nl, ctx.wfn.ns
+    nk, nl, nb, ns = ctx.wfn.nk, ctx.nl, ctx.nb, ctx.wfn.ns
+    ngmax = int(ctx.store.c.shape[-1])
     m_r = int(np.prod(grid))
     if batch is None:
-        batch = max(1, int(5e9 // (nl * ns * m_r * 16)))
+        prod_budget = min(5_000_000_000, max(64 << 20, budget // 4))
+        batch = max(1, int(prod_budget // max(1, nl * ns * m_r * 16)))
     nbt = -(-n_p // min(batch, n_p))
     pb = -(-n_p // nbt)
+
     kinv, g0 = _umklapp(ctx, qs)                                    # (nq, nk), (nq, nk, 3)
     g = np.asarray(ctx.store.g, np.int64)                           # (nk, ngmax, 3)
     i_s = _flat(_signed(np.asarray(ctx.sph)[qs], ctx.grid), grid)   # (nq, ng)
-    a_l = _flat(g, grid)                                                                     # (nk, ngmax)
-    a_r = np.transpose(_flat(g[None, :, :, :] - g0[:, :, None, :], grid), (1, 0, 2))         # (nk, nq, ngmax)
-    xi_b = np.zeros((nq, nbt * pb, ng), complex)
-    xi_b[:, :n_p] = xi
+    a_l = _flat(g, grid)                                            # (nk, ngmax)
+    a_r = np.transpose(_flat(g[None, :, :, :] - g0[:, :, None, :], grid), (1, 0, 2))   # (nk, nq, ngmax)
+
+    # Pad both nk and nq to multiples of n_dev for clean shard_map + all_to_all
     nk_pad = -(-nk // n_dev) * n_dev
-    kps = np.arange(nk_pad, dtype=np.int32) % nk                    # pad rows repeat real k-points; dropped below
-    shard = NamedSharding(mesh, PS(_AX))
-    put = lambda a: jax.device_put(np.asarray(a), shard)
-    f = _kernel(ctx, mesh, grid, nq, nbt, pb)
+    nq_pad = -(-nq // n_dev) * n_dev
+    kps = np.arange(nk_pad, dtype=np.int32) % nk
+    q_idx_pad = np.concatenate([np.arange(nq, dtype=np.int32), np.zeros(nq_pad - nq, dtype=np.int32)])
+
+    xi_b = np.zeros((nq_pad, nbt * pb, ng), np.complex128)
+    xi_b[:nq, :n_p] = xi
+    if nq_pad > nq:
+        xi_b[nq:] = xi_b[0:1]
+    i_s_pad = i_s[q_idx_pad]
+    kinv_pad = kinv[q_idx_pad]                                      # (nq_pad, nk)
+    a_r_pad = a_r[:, q_idx_pad, :]                                  # (nk, nq_pad, ngmax)
+    kq_pad = np.asarray(ctx.kq, np.int32)[np.asarray(qs)[q_idx_pad]]   # (nq_pad, nk)
+
+    # Byte-driven hoisting decisions (generalize across CUDA, ROCm, and CPU)
+    w_bytes = nq_pad * nbt * pb * m_r * 16
+    hoist_w = w_bytes <= int(_W_HOIST_HBM_FRACTION * budget)
+    cr_shard_bytes = (nk_pad // n_dev) * nb * ns * ngmax * 16
+    dev_cr = cr_shard_bytes <= int(_CR_DEV_HBM_FRACTION * budget)
+    cl_bytes = nk * nl * ns * ngmax * 16
+    dev_cl = cl_bytes <= int(_CL_DEV_HBM_FRACTION * budget)
+    ul_bytes = nk * nl * ns * m_r * 16
+    hoist_ul = dev_cl and (ul_bytes <= int(_UL_HOIST_HBM_FRACTION * budget))
+
+    sh = NamedSharding(mesh, PS(axes))
+    rep = NamedSharding(mesh, PS())
+    put_sh = lambda a: pf.device_put_process_local(np.asarray(a), sh)
+    put_rep = lambda a: pf.device_put_process_local(np.asarray(a), rep)
+
+    c_np = np.asarray(ctx.store.c)
+    cr_arg = put_sh(c_np[kps]) if dev_cr else put_rep(np.zeros((1,), dtype=c_np.dtype))
+    if hoist_ul and n_dev > 1:
+        cl_arg = put_sh(c_np[kps, :nl])
+        il_arg = put_sh(a_l[kps])
+    elif dev_cl:
+        cl_arg = put_rep(c_np[:, :nl])
+        il_arg = put_rep(a_l)
+    else:
+        cl_arg = put_rep(np.zeros((1,), dtype=c_np.dtype))
+        il_arg = put_rep(a_l)
+
+    fn = _kernel(ctx, mesh, grid, nk, nq_pad, n_p, nbt, pb, hoist_w, hoist_ul, dev_cr, dev_cl)
     t1 = time.time()
-    out = f(put(kps), put(kinv.T[kps]), put(a_r[kps]), jnp.asarray(xi_b.reshape(nq, nbt, pb, ng)), jnp.asarray(i_s),
-            jnp.asarray(a_l))
-    out = out[:nk].reshape(nk, nq, nbt * pb, nl, ctx.nb)[:, :, :n_p]
-    c = _assemble(jax.device_put(out, jax.devices()[0]), jnp.asarray(np.asarray(ctx.kq)[qs]))
+    c_pad = fn(
+        put_sh(kps),
+        put_sh(kinv_pad.T[kps]),
+        put_sh(a_r_pad[kps]),
+        put_sh(kq_pad),
+        put_rep(xi_b.reshape(nq_pad, nbt, pb, ng)),
+        put_rep(i_s_pad),
+        il_arg,
+        cr_arg,
+        cl_arg,
+    )
+    c = c_pad if nq_pad == nq else c_pad[:nq]
     c.block_until_ready()
     if stats is not None:
-        stats.update(grid=list(grid), batch=int(pb), n_batch=int(nbt), n_dev=int(n_dev), t_tables=t1 - t0,
-                     t_kernel=time.time() - t1)
+        stats.update(
+            grid=list(grid), batch=int(pb), n_batch=int(nbt), n_dev=int(n_dev),
+            hoist_w=bool(hoist_w), hoist_ul=bool(hoist_ul),
+            t_tables=t1 - t0, t_kernel=time.time() - t1,
+        )
     return c
 
 
 def fast_probes(ctx, n_rand=32, seed=0, weight="coulomb", n_det=1, q_subset=None, grid=None, batch=None, mesh=None,
                 star_mult=None):
-    """Drop-in for ``place_lib.Probes(ctx, n_rand, seed, weight, n_det, q_subset)`` / ``place_nio.make_probes``.
-
-    Returns a ``place_lib.Probes`` object (built without its slow projection) with ``c (nq, P, nk, nl, nb)``, ``qs``,
-    ``norm``, ``norm_occ``, ``n_probe``, ``xi``, ``b(pts)``, ``w_grid(j)``, and ``draw(seed)`` redrawing through the
-    fast path.  Timings: ``t_draw`` (host random numbers), ``t_project``, ``stats``.
-    ``star_mult (nq,)``: multiply c by sqrt(multiplicity) and the norms by the multiplicity (``q_subset`` = the star
-    representatives of ``q_stars``): the objective over representatives then equals the sum over all q.
-    """
+    """Drop-in for ``place_lib.Probes(ctx, n_rand, seed, weight, n_det, q_subset)`` / ``place_nio.make_probes``."""
     p = pl.Probes.__new__(pl.Probes)
     p.ctx, p.n_rand, p.n_det, p.weight, p.batch = ctx, int(n_rand), int(n_det), weight, batch
     p.qs = list(range(len(ctx.qs))) if q_subset is None else [int(q) for q in q_subset]
@@ -290,11 +376,7 @@ def fast_probes(ctx, n_rand=32, seed=0, weight="coulomb", n_det=1, q_subset=None
 
 
 def rank_profile(c, rel=(1e-2, 1e-3, 1e-4, 1e-6)):
-    """Singular values of c[j, :, k] as a (P nl) x nb matrix, per (q, k).
-
-    Returns ``dict(sv (nq, nk, min(P nl, nb)) descending, normalised to sv[..., 0] = 1;  rank (len(rel), nq, nk):
-    number of singular values above rel[i];  energy_rank: number needed for 1 - rel[i]^2 of the squared norm)``.
-    """
+    """Singular values of c[j, :, k] as a (P nl) x nb matrix, per (q, k)."""
     c = np.asarray(c)
     nq, n_p, nk, nl, nb = c.shape
     sv = np.zeros((nq, nk, min(n_p * nl, nb)))

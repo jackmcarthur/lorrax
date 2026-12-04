@@ -165,9 +165,13 @@ class CoulombObjective:
             """(sum_qp b^dagger (G+lam)^-1 b,  sum_qp [2 Re a^dagger b_D - a^dagger G_D a])."""
             m = pts.shape[0]
             x = jax.vmap(lambda cc, g, k: og._psi_points_one(cc, g, k, pts, inv))(store.c, store.g, store.k)
-            flat = lambda y: jnp.transpose(y, (0, 2, 3, 1)).reshape(nk, ns * m, y.shape[1])    # (k, s mu, n)
-            gram_k = lambda y: flat(y) @ jnp.conj(jnp.transpose(flat(y), (0, 2, 1)))           # (k, s mu, s' nu)
-            gl, gr, go = gram_k(x[:, :nl]), gram_k(x), gram_k(x[:, :nocc])
+            flat_x = jnp.transpose(x, (0, 2, 3, 1)).reshape(nk, ns * m, x.shape[1])            # (k, s mu, B)
+            gram_slab = lambda a: a @ jnp.conj(jnp.transpose(a, (0, 2, 1)))                    # (k, s mu, s' nu)
+            e1, e2 = min(nl, nocc), max(nl, nocc)
+            s1 = gram_slab(flat_x[:, :, :e1])
+            s2 = s1 + gram_slab(flat_x[:, :, e1:e2]) if e2 > e1 else s1
+            s3 = s2 + gram_slab(flat_x[:, :, e2:]) if flat_x.shape[2] > e2 else s2
+            gl, gr, go = (s1 if nl == e1 else s2), s3, (s1 if nocc == e1 else s2)
             eye = jnp.eye(m, dtype=gl.dtype)
             pair = lambda a, b: jnp.sum((jnp.conj(a) * b).reshape(nk, ns, m, ns, m), axis=(0, 1, 3))
 
