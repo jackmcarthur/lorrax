@@ -2594,16 +2594,21 @@ def make_local_kconv_klead_outer(mesh: Mesh, kgrid, *, norm: str | None = "ortho
                      scale=np.float64(scale), cubin_dir=cubin_cache_dir())
 
         def _kdft(l, r, v_r, conj_r=False):
-            _check_complex(l, r, v_r)
+            _check_complex(l, r)
+            if jnp.dtype(v_r.dtype) not in (jnp.dtype(jnp.complex128), jnp.dtype(jnp.float64)):
+                raise TypeError(f"kconv_klead_outer expects V_R complex128 or float64, got {v_r.dtype}")
             shape = (l.shape[0], l.shape[1], l.shape[2], r.shape[2], r.shape[3])
             return jax.ffi.ffi_call(target, jax.ShapeDtypeStruct(shape, l.dtype))(
                 l, r, v_r, conj_r=np.int64(bool(conj_r)), **attrs)
         return _kdft
     apply = make_local_kconv_klead(mesh, kg, norm=norm, mult=mult)
+    xla_kconv = kconv_backend(mesh, kg) == "xla"
 
     def _xla(l, r, v_r, conj_r=False):
-        return apply(jnp.einsum("kaxK,kKby->kaxby", l, jnp.conj(r) if conj_r else r),
-                     jnp.moveaxis(v_r, -1, 0))
+        vr = jnp.moveaxis(v_r, -1, 0)
+        if not xla_kconv and not jnp.iscomplexobj(vr):
+            vr = vr.astype(l.dtype)
+        return apply(jnp.einsum("kaxK,kKby->kaxby", l, jnp.conj(r) if conj_r else r), vr)
     return _xla
 
 
@@ -2682,14 +2687,45 @@ def make_local_kconv_klead_outer_decode(mesh: Mesh, kgrid, *, norm: str | None =
         def _prep_kdft(pc):                     # Pc (nk, c, a, mx) as the BSE holds it: no tiling
             return pc
 
-        def _apply_kdft(l, r, v_r, pc, conj_r=False):
-            _check_complex(l, r, v_r, pc)
+        def _prep_l_kdft(l):
+            return l, l.shape[-2]
+
+        def _prep_r_kdft(r):
+            return r, r.shape[-1]
+
+        def _apply_kdft(l, r, v_r, pc, conj_r=False, *, l_tiled=False, r_tiled=False):
+            if l_tiled:
+                l = l[0]
+            if r_tiled:
+                r = r[0]
+            _check_complex(l, r, pc)
+            if jnp.dtype(v_r.dtype) not in (jnp.dtype(jnp.complex128), jnp.dtype(jnp.float64)):
+                raise TypeError(f"kconv_klead_outer_decode expects V_R complex128 or float64, got {v_r.dtype}")
+            batched = l.ndim == 5 or r.ndim == 5
             target = rocm_outer_target(mesh, kg, "kconv_klead_outer_decode", int(pc.shape[1]))
             if target is None:                  # announced; the caller checked the refusal first
-                return jnp.einsum("kctM,ktMsN->kcsN", jnp.conj(pc),
-                                  make_local_kconv_klead_outer(mesh, kg, norm=norm)(l, r, v_r, conj_r=conj_r))
-            out = jax.ShapeDtypeStruct((l.shape[0], pc.shape[1], r.shape[2], r.shape[3]), l.dtype)
+                outer = make_local_kconv_klead_outer(mesh, kg, norm=norm)
+                if batched:
+                    bl = l.shape[0] if l.ndim == 5 else 1
+                    br = r.shape[0] if r.ndim == 5 else 1
+                    bt = max(bl, br)
+                    def _step(_, i):
+                        li = l[i] if l.ndim == 5 else l
+                        ri = r[i] if r.ndim == 5 else r
+                        return None, jnp.einsum("kctM,ktMsN->kcsN", jnp.conj(pc), outer(li, ri, v_r, conj_r=conj_r))
+                    _, res = jax.lax.scan(_step, None, jnp.arange(bt), unroll=1)
+                    return res
+                return jnp.einsum("kctM,ktMsN->kcsN", jnp.conj(pc), outer(l, r, v_r, conj_r=conj_r))
+            if batched:
+                bt = max(l.shape[0] if l.ndim == 5 else 1, r.shape[0] if r.ndim == 5 else 1)
+                n_k = l.shape[1 if l.ndim == 5 else 0]
+                nb, my = r.shape[-2], r.shape[-1]
+                out = jax.ShapeDtypeStruct((bt, n_k, pc.shape[1], nb, my), l.dtype)
+            else:
+                out = jax.ShapeDtypeStruct((l.shape[0], pc.shape[1], r.shape[2], r.shape[3]), l.dtype)
             return jax.ffi.ffi_call(target, out)(l, r, v_r, pc, conj_r=np.int64(bool(conj_r)), **attrs)
+        _apply_kdft.prep_l = _prep_l_kdft
+        _apply_kdft.prep_r = _prep_r_kdft
         _note_rocm_target(KDFT_KCONV_KLEAD_OUTER_DECODE_TARGET)
         return _prep_kdft, _apply_kdft
     if kconv_backend(mesh, kgrid) != "mathdx":
@@ -2698,8 +2734,30 @@ def make_local_kconv_klead_outer_decode(mesh: Mesh, kgrid, *, norm: str | None =
         def _prep_xla(pc):
             return pc
 
-        def _apply_xla(l, r, v_r, pc, conj_r=False):
+        def _prep_l_xla(l):
+            return l, l.shape[-2]
+
+        def _prep_r_xla(r):
+            return r, r.shape[-1]
+
+        def _apply_xla(l, r, v_r, pc, conj_r=False, *, l_tiled=False, r_tiled=False):
+            if l_tiled:
+                l = l[0]
+            if r_tiled:
+                r = r[0]
+            if l.ndim == 5 or r.ndim == 5:
+                bl = l.shape[0] if l.ndim == 5 else 1
+                br = r.shape[0] if r.ndim == 5 else 1
+                bt = max(bl, br)
+                def _step(_, i):
+                    li = l[i] if l.ndim == 5 else l
+                    ri = r[i] if r.ndim == 5 else r
+                    return None, jnp.einsum("kctM,ktMsN->kcsN", jnp.conj(pc), outer(li, ri, v_r, conj_r=conj_r))
+                _, res = jax.lax.scan(_step, None, jnp.arange(bt), unroll=1)
+                return res
             return jnp.einsum("kctM,ktMsN->kcsN", jnp.conj(pc), outer(l, r, v_r, conj_r=conj_r))
+        _apply_xla.prep_l = _prep_l_xla
+        _apply_xla.prep_r = _prep_r_xla
         return _prep_xla, _apply_xla
     _require_target(KCONV_KLEAD_OUTER_TARGET, "CUDA")
     _require_target(KCONV_KLEAD_OUTER_DECODE_TARGET, "CUDA")
@@ -2713,18 +2771,47 @@ def make_local_kconv_klead_outer_decode(mesh: Mesh, kgrid, *, norm: str | None =
         pc = jnp.pad(pc, ((0, 0), (0, 8 * mb - n_c), (0, 0), (0, 8 * nxb - mx)))
         return pc.reshape(n_k, mb, 8, na, nxb, 2, 4).transpose(3, 4, 0, 1, 5, 2, 6), n_c
 
-    def _apply(l, r, v_r, pc_t, conj_r=False):
-        pcr, n_c = pc_t
+    def _prep_l(l):
+        # Lr ([bt,] a, nxb, nk, H, 8, 4) = L[[t,] k, a, 8 xb + g, 4h + t]
+        if l.ndim == 5:
+            bt, n_k, na, mx, kr = l.shape
+            h, nxb = -(-kr // 4), -(-mx // 8)
+            lr = jnp.pad(l, ((0, 0), (0, 0), (0, 0), (0, 8 * nxb - mx), (0, 4 * h - kr)))
+            return lr.reshape(bt, n_k, na, nxb, 8, h, 4).transpose(0, 2, 3, 1, 5, 4, 6), mx
         n_k, na, mx, kr = l.shape
-        nb, my = r.shape[2], r.shape[3]
-        h, nxb, nyb = -(-kr // 4), -(-mx // 8), -(-my // 8)
-        # Lr (a, nxb, nk, H, 8, 4) = L[k, a, 8 xb + g, 4h + t]; Rr (b, nyb, nk, H, 8, 4) = R[k, 4h + t, b, 8 yb + g]
+        h, nxb = -(-kr // 4), -(-mx // 8)
         lr = jnp.pad(l, ((0, 0), (0, 0), (0, 8 * nxb - mx), (0, 4 * h - kr)))
-        lr = lr.reshape(n_k, na, nxb, 8, h, 4).transpose(1, 2, 0, 4, 3, 5)
+        return lr.reshape(n_k, na, nxb, 8, h, 4).transpose(1, 2, 0, 4, 3, 5), mx
+
+    def _prep_r(r):
+        # Rr ([bt,] b, nyb, nk, H, 8, 4) = R[[t,] k, 4h + t, b, 8 yb + g]
+        if r.ndim == 5:
+            bt, n_k, kr, nb, my = r.shape
+            h, nyb = -(-kr // 4), -(-my // 8)
+            rr = jnp.pad(r, ((0, 0), (0, 0), (0, 4 * h - kr), (0, 0), (0, 8 * nyb - my)))
+            return rr.reshape(bt, n_k, h, 4, nb, nyb, 8).transpose(0, 4, 5, 1, 2, 6, 3), my
+        n_k, kr, nb, my = r.shape
+        h, nyb = -(-kr // 4), -(-my // 8)
         rr = jnp.pad(r, ((0, 0), (0, 4 * h - kr), (0, 0), (0, 8 * nyb - my)))
-        rr = rr.reshape(n_k, h, 4, nb, nyb, 8).transpose(3, 4, 0, 1, 5, 2)
-        return jax.ffi.ffi_call(KCONV_KLEAD_OUTER_DECODE_TARGET, jax.ShapeDtypeStruct((n_k, n_c, nb, my), l.dtype))(
+        return rr.reshape(n_k, h, 4, nb, nyb, 8).transpose(3, 4, 0, 1, 5, 2), my
+
+    def _apply(l, r, v_r, pc_t, conj_r=False, *, l_tiled=False, r_tiled=False):
+        pcr, n_c = pc_t
+        lr, _ = l if l_tiled else _prep_l(l)
+        rr, my = r if r_tiled else _prep_r(r)
+        l_bat, r_bat = (lr.ndim == 7), (rr.ndim == 7)
+        batched = l_bat or r_bat
+        n_k = lr.shape[3 if l_bat else 2]
+        nb = rr.shape[1 if r_bat else 0]
+        if batched:
+            bt = max(lr.shape[0] if l_bat else 1, rr.shape[0] if r_bat else 1)
+            out_shape = (bt, n_k, n_c, nb, my)
+        else:
+            out_shape = (n_k, n_c, nb, my)
+        return jax.ffi.ffi_call(KCONV_KLEAD_OUTER_DECODE_TARGET, jax.ShapeDtypeStruct(out_shape, lr.dtype))(
             lr, rr, v_r, pcr, conj_r=np.int64(bool(conj_r)), **attrs, **_mathdx_common())
+    _apply.prep_l = _prep_l
+    _apply.prep_r = _prep_r
     return _prep, _apply
 
 

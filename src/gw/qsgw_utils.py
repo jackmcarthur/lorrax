@@ -752,9 +752,13 @@ def _qsgw_build_kernel(mesh_xy: Mesh, *, replicated_output: bool):
             # loop instead keeps the matrix on both band axes: its next
             # operation is a distributed eigh, so gathering it here would
             # create exactly the O(nb^2)-per-rank object that loop avoids.
+            from common.collectives import transpose_xy
+            t_mesh = (mesh_xy if (not replicated_output
+                                  and int(mesh_xy.shape["x"]) == int(mesh_xy.shape["y"]))
+                      else None)
             M = sigma_c + sig_x
             M = jax.lax.with_sharding_constraint(M, out_3d)
-            Mh = 0.5 * (M + jnp.conj(jnp.swapaxes(M, -1, -2)))
+            Mh = 0.5 * (M + jnp.conj(transpose_xy(M, t_mesh)))
             return jax.lax.with_sharding_constraint(Mh, out_3d)
 
         fn = _kernel
@@ -886,15 +890,19 @@ def check_on_shell_reads(table_ev, want_ev, *, what):
 
 @lru_cache(maxsize=8)
 def _qsgw_on_shell_kernel(mesh_xy: Mesh, replicated_output: bool):
+    from common.collectives import transpose_xy
     out_3d = NamedSharding(
         mesh_xy, P(None, None, None) if replicated_output else P(None, "x", "y"))
+    t_mesh = (mesh_xy if (not replicated_output
+                          and int(mesh_xy.shape["x"]) == int(mesh_xy.shape["y"]))
+              else None)
 
     @jax.jit
     def _kernel(pair, sig_x):
         # The QSGW ansatz with the reads made by the sweep itself:
         # pair[0] = Sigma_mn(E_m), pair[1] = Sigma_mn(E_n).
         M = jax.lax.with_sharding_constraint(0.5 * (pair[0] + pair[1]) + sig_x, out_3d)
-        Mh = 0.5 * (M + jnp.conj(jnp.swapaxes(M, -1, -2)))
+        Mh = 0.5 * (M + jnp.conj(transpose_xy(M, t_mesh)))
         return jax.lax.with_sharding_constraint(Mh, out_3d)
     return _kernel
 

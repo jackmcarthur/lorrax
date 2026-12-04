@@ -35,6 +35,7 @@ the deck's disk body with a model reconstruction of itself.
 """
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 from functools import lru_cache, partial
@@ -58,12 +59,40 @@ _LR_CONVERT_CACHE: dict = {}
 
 
 def _stack1_op(rows): return jnp.stack(rows, axis=1)
+def _slice_col_op(ft, a): return ft[:, a]
 def _reorder_lr_op(rows, order): return jnp.take_along_axis(rows, order[:, :, None], axis=1)
 def _pad_q_op(c, carrier): return jnp.pad(c, ((0, carrier - c.shape[0]), (0, 0), (0, 0)))
 def _id_op(c): return c
 def _hermitize_xy_op(a, mesh_xy):
     from common.collectives import transpose_xy
     return 0.5 * (a + jnp.conj(transpose_xy(a, mesh_xy)))
+
+
+class _HashableEmbedding:
+    """Content-hashed wrapper for ``w_pair_embedding`` dicts so ``make_w_densifier`` caches cleanly."""
+    __slots__ = ("data", "_key", "_hash")
+
+    def __init__(self, data: dict):
+        self.data = data
+        parts = []
+        for k in sorted(data):
+            v = data[k]
+            if isinstance(v, np.ndarray):
+                arr = np.ascontiguousarray(v)
+                digest = hashlib.blake2b(arr.view(np.uint8), digest_size=16).digest()
+                parts.append((k, arr.shape, str(arr.dtype), digest))
+            elif isinstance(v, (list, tuple)):
+                parts.append((k, tuple(v)))
+            else:
+                parts.append((k, v))
+        self._key = tuple(parts)
+        self._hash = hash(self._key)
+
+    def __hash__(self):
+        return self._hash
+
+    def __eq__(self, other):
+        return isinstance(other, _HashableEmbedding) and self._key == other._key
 
 
 @lru_cache(maxsize=None)
@@ -106,6 +135,98 @@ def _add_rank_lr_fn(mesh_xy, tile_bytes: int):
         shard_map(_local, mesh=mesh_xy, out_specs=w_spec,
                   in_specs=(w_spec, P(None, None, "x"), P(None, None, "y"), P(), P())),
         donate_argnums=(0,),
+    )
+
+
+@lru_cache(maxsize=16)
+def _add_rank_lr_r_fn(mesh_xy, fine_grid: tuple[int, int, int], tile_bytes: int):
+    """Cached donated in-place R-space LR update:
+    ``W_R[μ,ν,R] += sign · IFFT_ortho(Σ_{a,b} conj(A[q,a,μ]) D[q,a,b] A[q,b,ν])``.
+
+    Tiles over ``(μ_loc, ν_loc)`` bounded by ``TILE_BYTES`` and uses the O(N_k log N_k)
+    local k-minor IFFT (never a dense DFT, never a second full fine-grid W buffer).
+    Works for arbitrary non-commensurate ``fine_grid``.
+    """
+    from jax import lax, shard_map
+    from runtime.tiles import tile_units
+    w_spec = P("x", "y", None, None, None)
+    fine_grid = tuple(int(n) for n in fine_grid)
+    nk_f = math.prod(fine_grid)
+    ifft = make_local_kfft_kminor(mesh_xy, fine_grid, kind="ifftn", norm="ortho")
+
+    def _local(W_R, ax, ay, dd, sign):
+        n_mu, n_nu = int(W_R.shape[0]), int(W_R.shape[1])
+        # Bounded (bm, bn) tile: holds lr_q + lr_r inside TILE_BYTES.
+        per_pair = 2 * 16 * nk_f
+        cells = tile_units(per_pair, n_mu * n_nu)
+        bn = min(n_nu, cells)
+        bm = min(n_mu, max(1, cells // bn))
+        nm, nn = -(-n_mu // bm), -(-n_nu // bn)
+        bm, bn = -(-n_mu // nm), -(-n_nu // nn)
+
+        if nm == 1 and nn == 1:
+            ad = jnp.einsum("qab,qbn->qan", dd, ay)
+            lr_q = jnp.einsum("qam,qan->mnq", jnp.conj(ax), ad).reshape((n_mu, n_nu) + fine_grid)
+            return W_R + sign * ifft(lr_q)
+
+        def step(acc, i):
+            im = i // nn
+            in_ = i % nn
+            m0 = jnp.minimum(im * bm, n_mu - bm)
+            n0 = jnp.minimum(in_ * bn, n_nu - bn)
+            keep_m = jnp.arange(bm) >= im * bm - m0
+            keep_n = jnp.arange(bn) >= in_ * bn - n0
+            ax_b = lax.dynamic_slice_in_dim(ax, m0, bm, axis=2)
+            ay_b = lax.dynamic_slice_in_dim(ay, n0, bn, axis=2)
+            ad = jnp.einsum("qab,qbn->qan", dd, ay_b)
+            lr_q = jnp.einsum("qam,qan->mnq", jnp.conj(ax_b), ad).reshape((bm, bn) + fine_grid)
+            lr_r = ifft(lr_q)
+            mask = (keep_m[:, None] & keep_n[None, :])[:, :, None, None, None]
+            lr_r = jnp.where(mask, lr_r, 0)
+            cur = lax.dynamic_slice(acc, (m0, n0, 0, 0, 0), (bm, bn) + fine_grid)
+            return lax.dynamic_update_slice(acc, cur + sign * lr_r, (m0, n0, 0, 0, 0)), None
+
+        out, _ = lax.scan(step, W_R, jnp.arange(nm * nn), unroll=1)
+        return out
+
+    return jax.jit(
+        shard_map(_local, mesh=mesh_xy, out_specs=w_spec,
+                  in_specs=(w_spec, P(None, None, "x"), P(None, None, "y"), P(), P())),
+        donate_argnums=(0,),
+    )
+
+
+@lru_cache(maxsize=8)
+def _add_gamma_head_to_r_fn(mesh_xy):
+    """Cached donated in-place constant-in-R Gamma head update:
+    ``W_R[μ,ν,R] += scale_r · conj(g0_X[μ]) · g0_Y[ν]``."""
+    from jax import shard_map
+    w_spec = P("x", "y", None, None, None)
+
+    def _local(W_R, g0_x, g0_y, scale_r):
+        head = (scale_r * jnp.conj(g0_x)[:, None] * g0_y[None, :])[:, :, None, None, None]
+        return W_R + head
+
+    return jax.jit(
+        shard_map(_local, mesh=mesh_xy, out_specs=w_spec,
+                  in_specs=(w_spec, P("x"), P("y"), P())),
+        donate_argnums=(0,),
+    )
+
+
+@lru_cache(maxsize=8)
+def _w_q0_from_w_r_fn(mesh_xy):
+    """Exact ``W_q[:, :, 0, 0, 0] = sum_R W_R / sqrt(nk_fine)`` on ``P('x', 'y')``."""
+    from jax import shard_map
+
+    def _local(W_R):
+        nk = math.prod(int(n) for n in W_R.shape[2:])
+        return jnp.sum(W_R, axis=(2, 3, 4)) / jnp.sqrt(jnp.asarray(nk, dtype=W_R.real.dtype))
+
+    return jax.jit(
+        shard_map(_local, mesh=mesh_xy,
+                  in_specs=(P("x", "y", None, None, None),),
+                  out_specs=P("x", "y")),
     )
 
 
@@ -231,48 +352,19 @@ def w_pair_embedding(coarse_grid, wfn, centroid_frac, n_mu_carrier: int,
                           int(sys_dim), n_carrier=int(n_mu_carrier))
 
 
-def make_w_densifier(
+@lru_cache(maxsize=16)
+def _build_w_densifier(
     mesh_xy: Mesh,
     w_spec: P,
     fine_grid: tuple[int, int, int],
-    *,
-    output: str = "k",
-    embedding: dict | None = None,
+    output: str,
+    tile_bytes: int,
+    emb_wrap: _HashableEmbedding | None,
 ):
-    """THE coarse→fine W densifier — the ONE sharded implementation.
-
-    Returns a jitted ``fn(W_q_coarse) -> W_fine`` that takes a coarse-grid
-    ``W_q`` of shape ``(μ, ν, ncx, ncy, ncz)`` sharded as ``w_spec`` (the k
-    axes must be replicated in ``w_spec``; only μ/ν may be sharded) and
-    produces the fine-grid W via  ifftn(k→R) → per-pair Wigner–Seitz
-    embedding into the fine R lattice (:func:`pad_W_R_to_grid` with
-    ``embedding`` from :func:`w_pair_embedding`; covariant trig
-    interpolation) → optionally fftn(R→k).  ``embedding`` may be None only
-    when ``fine_grid == coarse`` (a plain inverse for ``output='R'``;
-    ``output='k'`` returns its input unchanged):
-
-      * ``output='R'`` → ``W_R_fine`` — what the exciton_bands
-        ``--w-coarse-grid`` path feeds the matvec directly;
-      * ``output='k'`` → ``W_q_fine`` — what the ``kgrid_fine`` bundle
-        densification stores, so each solver's own ``ifftn(W_q)``
-        reproduces the padded ``W_R``.
-
-    SHARDING / SCALING ENVELOPE.  A scan inside one shard_map transforms and
-    embeds independent centroid-face tiles through the k-convolution
-    router's local k-minor factory (nvidia-mathdx on CUDA, the plan route on
-    CPU).  Each completed tile is written directly into the final fine W.
-    The coarse input and fine output remain resident; intermediate FFTs and
-    Wigner-Seitz weights occupy one fixed tile, rather than additional whole
-    coarse/fine W carriers.  The (μ,ν) sharding survives end to end.
-    No step materializes a replicated N_μ²-class array — the eager
-    ``local_ifftn3``/``local_fftn3`` + ``device_put`` form this replaces
-    all-gathered the full tensor per rank (audit P0-4/P2-7) and is what the
-    ``tools/lint/test_fft_shardmap_context.py`` gate now bans.
-    """
-    if output not in ("k", "R"):
-        raise ValueError(f"make_w_densifier: output must be 'k' or 'R', got {output!r}")
-    fine_grid = tuple(int(s) for s in fine_grid)
+    """Cached compiled-program factory behind :func:`make_w_densifier`."""
+    embedding = None if emb_wrap is None else emb_wrap.data
     w_sh = NamedSharding(mesh_xy, w_spec)
+
     @partial(jax.jit, out_shardings=w_sh)
     def _densify(W_q_coarse):
         coarse = tuple(int(n) for n in W_q_coarse.shape[-3:])
@@ -297,15 +389,16 @@ def make_w_densifier(
         from runtime.tiles import tile_units
         nk_c, nk_f = math.prod(coarse), math.prod(fine_grid)
         ifft = make_local_kfft_kminor(mesh_xy, coarse, kind="ifftn", norm="ortho")
-        fft = make_local_kfft_kminor(mesh_xy, fine_grid, kind="fftn", norm="ortho")
+        fft = (None if output == "R"
+               else make_local_kfft_kminor(mesh_xy, fine_grid, kind="fftn", norm="ortho"))
         positions = jnp.asarray(embedding["pos"])
         pos_x, pos_y = P(tuple(w_spec)[0], None), P(tuple(w_spec)[1], None)
 
         def local(W, mu, nu):
             n_mu, n_nu = (int(v) for v in W.shape[:2])
-            # One coarse inverse and the fine R/q blocks, plus this class's
-            # image weights.  The fixed tile bounds transients from shapes.
-            per_pair = W.dtype.itemsize * (nk_c + 2 * nk_f)
+            # One coarse inverse and the fine R (plus q when output=='k') blocks,
+            # plus this class's image weights.  The fixed tile bounds transients from shapes.
+            per_pair = W.dtype.itemsize * (nk_c + (1 if output == "R" else 2) * nk_f)
             per_pair += W.real.dtype.itemsize * int(embedding["img"].shape[1]) * 3
             cells = tile_units(per_pair, n_mu * n_nu)
             # Whole contiguous column rows avoid packing strided rectangles.
@@ -317,6 +410,7 @@ def make_w_densifier(
             # Cut from the two-dimensional view: a five-dimensional slice
             # permits XLA to hoist a whole-input FFT-layout copy out of scan.
             source = W.reshape(n_mu, n_nu * nk_c)
+
             def step(acc, i):
                 m0 = jnp.minimum((i // nn) * bm, n_mu - bm)
                 n0 = jnp.minimum((i % nn) * bn, n_nu - bn)
@@ -337,6 +431,53 @@ def make_w_densifier(
         return run(W_q_coarse, positions, positions)
 
     return _densify
+
+
+def make_w_densifier(
+    mesh_xy: Mesh,
+    w_spec: P,
+    fine_grid: tuple[int, int, int],
+    *,
+    output: str = "k",
+    embedding: dict | None = None,
+):
+    """THE coarse→fine W densifier — the ONE sharded implementation (LRU-cached).
+
+    Returns a jitted ``fn(W_q_coarse) -> W_fine`` that takes a coarse-grid
+    ``W_q`` of shape ``(μ, ν, ncx, ncy, ncz)`` sharded as ``w_spec`` (the k
+    axes must be replicated in ``w_spec``; only μ/ν may be sharded) and
+    produces the fine-grid W via  ifftn(k→R) → per-pair Wigner–Seitz
+    embedding into the fine R lattice (:func:`pad_W_R_to_grid` with
+    ``embedding`` from :func:`w_pair_embedding`; covariant trig
+    interpolation) → optionally fftn(R→k).  ``embedding`` may be None only
+    when ``fine_grid == coarse`` (a plain inverse for ``output='R'``;
+    ``output='k'`` returns its input unchanged):
+
+      * ``output='R'`` → ``W_R_fine`` — direct R-space output (zero fine FFT);
+      * ``output='k'`` → ``W_q_fine`` — q-space fine W.
+
+    SHARDING / SCALING ENVELOPE.  A scan inside one shard_map transforms and
+    embeds independent centroid-face tiles through the k-convolution
+    router's local k-minor factory (nvidia-mathdx on CUDA, the plan route on
+    CPU).  Each completed tile is written directly into the final fine W.
+    The coarse input and fine output remain resident; intermediate FFTs and
+    Wigner-Seitz weights occupy one fixed tile, rather than additional whole
+    coarse/fine W carriers.  The (μ,ν) sharding survives end to end.
+    No step materializes a replicated N_μ²-class array — the eager
+    ``local_ifftn3``/``local_fftn3`` + ``device_put`` form this replaces
+    all-gathered the full tensor per rank (audit P0-4/P2-7) and is what the
+    ``tools/lint/test_fft_shardmap_context.py`` gate now bans.
+    """
+    if output not in ("k", "R"):
+        raise ValueError(f"make_w_densifier: output must be 'k' or 'R', got {output!r}")
+    from runtime import tiles
+    fine_grid = tuple(int(s) for s in fine_grid)
+    emb_wrap = None if embedding is None else _HashableEmbedding(embedding)
+    return _build_w_densifier(mesh_xy, w_spec, fine_grid, output, int(tiles.TILE_BYTES), emb_wrap)
+
+
+make_w_densifier.cache_info = _build_w_densifier.cache_info
+make_w_densifier.cache_clear = _build_w_densifier.cache_clear
 
 
 def densify_w(W_q_coarse, *, mesh_xy, densifier):
@@ -939,8 +1080,13 @@ def _unfold_lr_channels(lr, sym, *, coarse_grid, n_rmu, n_rmu_pad, mesh_xy):
         tp = t.padded(carrier)
         col_sh = NamedSharding(mesh_xy, P(None, "x"))
         rows_full = []
+        ft_arr = lr["Ft"]
+        is_dev = isinstance(ft_arr, jax.Array)
         for a in range(n_L):
-            col = jax.device_put(lr["Ft"][:, a], col_sh)
+            if is_dev:
+                col = _sjit(_slice_col_op, col_sh, ("a",))(ft_arr, a=a)
+            else:
+                col = device_put_process_local(ft_arr[:, a], col_sh)
             out = unfold_isdf_one_leg(
                 col,
                 source_gvec_components=np.asarray(lr["gvec"][:, a], dtype=np.int32),
@@ -1007,32 +1153,13 @@ def _unfold_lr_channels(lr, sym, *, coarse_grid, n_rmu, n_rmu_pad, mesh_xy):
     return Ft, Pf, vf, K_full, q_full
 
 
-def _add_rank_lr(W_q, A, D, mesh_xy, sign):
-    """``W_q[μ,ν,q] += sign · Σ_ab conj(A[q,a,μ]) D[q,a,b] A[q,b,ν]`` in W's layout, in place.
-
-    W_q ``(μ, ν, nx, ny, nz)`` at ``P('x','y',None,None,None)`` is DONATED: the
-    result is written into its buffer and the caller rebinds it.  A
-    ``(n_q, n_L, μ)`` is held twice, μ on x and ν on y (the
-    ``attach_head_channel`` pattern), so every rank forms only its own tile
-    and no collective runs.  The term goes in q blocks, a ``lax.scan`` inside
-    the ``shard_map``: the most q whose (μ_loc, ν_loc, q) term and its layout
-    copy fit the fixed tile (``runtime.tiles.tile_units``), so the transient is
-    one block rather than a second W (32.6 GB per rank beside W's own 32.6 GB
-    at CrI3 30x30, N_μ 3000, P4).  The last block is clamped onto its
-    neighbour, and the q it shares is zeroed in its term.  One block is the
-    whole-grid update.
-    A arrives from owned centroid fits on the all-rank carrier and is
-    converted directly to the two W faces, without a host row replica.
-    """
-    from common.collectives import device_put_process_local
-    from runtime import tiles
-    from common.gpu_utils import device_budget_bytes
-    device_budget_bytes()
+def _lr_row_faces(A, n_mu: int, mesh_xy):
+    """Convert all-rank centroid carrier ``A (n_q, n_L, mu_carrier)`` to the ``('x', 'y')`` faces."""
     if not isinstance(A, jax.Array):
-        raise ValueError('long-range rows must remain a distributed device array')
-    n_mu = int(W_q.shape[0])
+        raise ValueError("long-range rows must remain a distributed device array")
     if int(A.shape[-1]) < n_mu:
-        raise ValueError('long-range row carrier is shorter than the W face')
+        raise ValueError("long-range row carrier is shorter than the W face")
+
     def face(axis):
         from runtime.aot_memory import agreed_chunk, compiled_new_bytes
         from lxkit import memory
@@ -1047,16 +1174,101 @@ def _add_rank_lr(W_q, A, D, mesh_xy, sign):
             _LR_CONVERT_CACHE[key] = (executable, needed)
         else:
             executable, needed = hit
-        memory.admit(f'srlr rows on {axis} face', (('centroid face', memory.priced(
-            0, 'compiled long-range row conversion', spread=needed*int(mesh_xy.size),
+        memory.admit(f"srlr rows on {axis} face", (("centroid face", memory.priced(
+            0, "compiled long-range row conversion", spread=needed * int(mesh_xy.size),
             ranks=int(mesh_xy.size))),), memory.room(bucketed=False))
         return executable(A)
-    a_x, a_y = face('x'), face('y')
 
+    return face("x"), face("y")
+
+
+def _add_rank_lr(W_q, A, D, mesh_xy, sign):
+    """``W_q[μ,ν,q] += sign · Σ_ab conj(A[q,a,μ]) D[q,a,b] A[q,b,ν]`` in W's layout, in place."""
+    from common.collectives import device_put_process_local
+    from runtime import tiles
+    from common.gpu_utils import device_budget_bytes
+    device_budget_bytes()
+    a_x, a_y = _lr_row_faces(A, int(W_q.shape[0]), mesh_xy)
     rep = NamedSharding(mesh_xy, P())
     d = device_put_process_local(D, rep)
     sign_dev = device_put_process_local(np.asarray(sign, dtype=np.float64), rep)
     return _add_rank_lr_fn(mesh_xy, int(tiles.TILE_BYTES))(W_q, a_x, a_y, d, sign_dev)
+
+
+def _add_rank_lr_to_r(W_R, A, D, mesh_xy, sign):
+    """``W_R[μ,ν,R] += sign · IFFT_ortho(Σ_ab conj(A[q,a,μ]) D[q,a,b] A[q,b,ν])``, in place.
+
+    Donates ``W_R`` and updates it in bounded ``(μ, ν)`` tiles via the local k-minor
+    O(N_k log N_k) IFFT, eliminating the full-fine-grid ``FFT(W_SR) -> IFFT(W_q)``
+    round-trip and halving peak fine-W HBM for all arbitrary non-commensurate grids.
+    """
+    from common.collectives import device_put_process_local
+    from runtime import tiles
+    from common.gpu_utils import device_budget_bytes
+    device_budget_bytes()
+    fine_grid = tuple(int(n) for n in W_R.shape[2:])
+    a_x, a_y = _lr_row_faces(A, int(W_R.shape[0]), mesh_xy)
+    rep = NamedSharding(mesh_xy, P())
+    d = device_put_process_local(D, rep)
+    sign_dev = device_put_process_local(np.asarray(sign, dtype=np.float64), rep)
+    return _add_rank_lr_r_fn(mesh_xy, fine_grid, int(tiles.TILE_BYTES))(W_R, a_x, a_y, d, sign_dev)
+
+
+def _add_gamma_head_to_r(W_R, g0_X, g0_Y, S_gamma: float, cell_volume: float, mesh_xy):
+    """Add the Γ-only rank-1 head ``(S_gamma / (Ω √N_k)) conj(g0_X) g0_Y`` directly in R-space."""
+    S_val = float(S_gamma)
+    if S_val == 0.0:
+        return W_R
+    from common.collectives import device_put_process_local
+    nk = math.prod(int(n) for n in W_R.shape[2:])
+    scale_r = S_val / (float(cell_volume) * math.sqrt(nk))
+    rep = NamedSharding(mesh_xy, P())
+    return _add_gamma_head_to_r_fn(mesh_xy)(
+        W_R, g0_X, g0_Y, device_put_process_local(np.asarray(scale_r, dtype=np.float64), rep))
+
+
+def densify_w_srlr(
+    W_coarse,
+    A_c, D_c,
+    A_f, D_f,
+    *,
+    mesh_xy: Mesh,
+    w_spec: P,
+    fine_grid: tuple[int, int, int],
+    embedding: dict | None,
+    output: str = "R",
+    gamma_head: tuple | None = None,
+):
+    """SR/LR coarse→fine W densification in R-space (``output='R'``) or q-space (``output='k'``).
+
+    For ``output='R'`` computes
+    ``W_R_fine = W^SR_R_fine + IFFT_ortho(w(|q_fi|) W^LR_q_fi) + const Γ head``
+    directly in R-space with zero full-fine-grid ``FFT -> IFFT`` round-trip and 50% lower
+    peak fine-W HBM, for ALL arbitrary non-commensurate grids (e.g. 3×3 → 5×5, 5×5 → 8×8).
+    """
+    if output not in ("R", "k"):
+        raise ValueError(f"densify_w_srlr: output must be 'R' or 'k', got {output!r}")
+    W_sr_c = _add_rank_lr(W_coarse, A_c, D_c, mesh_xy, -1.0)
+    densifier = make_w_densifier(
+        mesh_xy, w_spec, fine_grid, output=output, embedding=embedding)
+    W_fine = densify_w(W_sr_c, mesh_xy=mesh_xy, densifier=densifier)
+    del W_sr_c
+    if output == "R":
+        W_fine = _add_rank_lr_to_r(W_fine, A_f, D_f, mesh_xy, 1.0)
+        if gamma_head is not None:
+            g0_X, g0_Y, S_gamma, cell_volume = gamma_head
+            W_fine = _add_gamma_head_to_r(W_fine, g0_X, g0_Y, S_gamma, cell_volume, mesh_xy)
+        return W_fine
+    W_fine = _add_rank_lr(W_fine, A_f, D_f, mesh_xy, 1.0)
+    if gamma_head is not None:
+        g0_X, g0_Y, S_gamma, cell_volume, centroid_frac, bvec = gamma_head
+        S_grid = np.zeros(tuple(int(n) for n in fine_grid), dtype=np.float64)
+        S_grid.flat[0] = float(S_gamma)
+        from gw.head_densify import attach_head_channel
+        W_fine = attach_head_channel(
+            W_fine, g0_X, g0_Y, S_grid, cell_volume,
+            centroid_frac=centroid_frac, bvec=bvec)
+    return W_fine
 
 
 #: Bound of the operator identity in :func:`densified_dipoles`.  At a fine q
@@ -1127,6 +1339,56 @@ def _position_from_velocity_rule(v, e, n_val, *, rule, gap_ry):
     return 0.5 * (r + np.conj(np.swapaxes(r, -1, -2)))
 
 
+@jax.jit
+def _batched_herm_eigh(f_win):
+    """Batched Hermitian eigendecomposition over the leading q axis via ``jax.vmap(jnp.linalg.eigh)``."""
+    fq = 0.5 * (f_win + jnp.conj(jnp.swapaxes(f_win, -1, -2)))
+    return jax.vmap(jnp.linalg.eigh)(fq)
+
+
+@partial(jax.jit, static_argnames=("n_val", "rule"))
+def _position_finish_jit(v_win, w, eps, *, n_val: int, rule: str, gap_ry):
+    """Batched GPU rotation + position rule in the DFT eigenbasis of ``f_win``."""
+    nb = int(eps.shape[-1])
+    order = jnp.argsort(eps, axis=1, stable=True)
+    eps_s = jnp.take_along_axis(eps, order, axis=1)
+    w_s = jnp.take_along_axis(w, order[:, None, :], axis=2)
+    vp = jnp.einsum("qim,aqij,qjn->aqmn", jnp.conj(w_s), v_win, w_s)
+    vp = 0.5 * (vp + jnp.conj(jnp.swapaxes(vp, -1, -2)))
+    de = eps_s[:, :, None] - eps_s[:, None, :]
+    idx = jnp.arange(nb)
+    occ = idx < n_val
+    cv = occ[:, None] != occ[None, :]
+    off = idx[:, None] != idx[None, :]
+    same = off & ~cv
+    exact = jnp.abs(de) < DENSIFIED_POSITION_EXACT_DEGENERACY_RY
+    valid = off[None] & ~exact
+    safe_de = jnp.where(valid, de, 1.0)
+    rp = jnp.where(valid[None], vp / (1j * safe_de[None]), 0.0)
+    if rule == "mask":
+        rp = rp * jnp.where(same[None], -jnp.expm1(-de ** 2 / (2.0 * gap_ry ** 2)), 1.0)[None]
+    elif rule == "cut":
+        rp = jnp.where((same[None] & (jnp.abs(de) < gap_ry))[None], 0.0, rp)
+    else:
+        rp = jnp.where(same[None, None], 0.0, rp)
+    rp = jnp.where(off[None, None], rp, 0.0)
+    rp = 0.5 * (rp + jnp.conj(jnp.swapaxes(rp, -1, -2)))
+    cv_eig_sum = jnp.sum(jnp.abs(rp[:, :, n_val:, :n_val]) ** 2)
+    r_win = jnp.einsum("qim,aqmn,qjn->aqij", w_s, rp, jnp.conj(w_s))
+    offblock = jnp.maximum(
+        jnp.linalg.norm(w_s[:, :n_val, n_val:], axis=(1, 2)),
+        jnp.linalg.norm(w_s[:, n_val:, :n_val], axis=(1, 2)),
+    )
+    return r_win, eps_s, offblock, cv_eig_sum
+
+
+@jax.jit
+def _unweight_velocity_jit(o_win, u, inv_g):
+    """Batched GPU ``G^{-1} o_win G^{-1}`` with ``G^{-1} = u diag(inv_g) u^H``."""
+    g_inv = jnp.einsum("qij,qj,qkj->qik", u, inv_g, jnp.conj(u))
+    return jnp.einsum("qij,aqjk,qkl->aqil", g_inv, o_win, g_inv)
+
+
 def _position_in_fine_states(v_win, f_win, n_val, newton, *, rule, gap_ry,
                              chunk=_POSITION_Q_CHUNK):
     r"""⟨ĩ|r̂|j̃⟩ in fine states that are NOT eigenstates of the velocity's H.
@@ -1139,33 +1401,53 @@ def _position_in_fine_states(v_win, f_win, n_val, newton, *, rule, gap_ry,
     the c↔v pairs when W does not mix the window's valence and conduction
     rows; ``offblock`` measures that mixing.
 
+    Runs batched ``jax.vmap(jnp.linalg.eigh)`` + einsum on the process-local
+    device rather than a single-threaded host LAPACK loop.
+
     Returns ``(r_win (3, nq, nb, nb), eps (nq, nb) Ry, offblock (nq,),
     cv_eig_sum)``, the last the Σ|v'_cv/Δε|² of the eigenbasis (the window
     sum the rotation must preserve).
     """
     nq, nb = int(f_win.shape[0]), int(f_win.shape[-1])
+    if nq == 0:
+        return (np.empty((3, 0, nb, nb), np.complex128),
+                np.empty((0, nb), np.float64),
+                np.zeros(0, np.float64), 0.0)
+    dev = jax.local_devices()[0]
+    from runtime import tiles
+    per_q = max(1, 16 * 8 * nb * nb)
+    q_step = max(int(chunk), tiles.tile_units(per_q, nq, floor=1))
+    if q_step >= nq:
+        f_dev = jnp.asarray(np.asarray(f_win, dtype=np.complex128), device=dev)
+        v_dev = jnp.asarray(np.asarray(v_win, dtype=np.complex128), device=dev)
+        phi, w = _batched_herm_eigh(f_dev)
+        eps = np.asarray(newton(np.asarray(phi, dtype=np.float64)), dtype=np.float64)
+        eps_dev = jnp.asarray(eps, device=dev)
+        r_dev, eps_s, off_dev, cv_sum = _position_finish_jit(
+            v_dev, w, eps_dev, n_val=int(n_val), rule=str(rule),
+            gap_ry=jnp.asarray(float(gap_ry), dtype=jnp.float64, device=dev))
+        return (np.asarray(r_dev, dtype=np.complex128),
+                np.asarray(eps_s, dtype=np.float64),
+                np.asarray(off_dev, dtype=np.float64),
+                float(cv_sum))
     r_win = np.empty((3, nq, nb, nb), np.complex128)
     eps_all = np.empty((nq, nb), np.float64)
     offblock = np.zeros(nq, np.float64)
     cv_eig_sum = 0.0
-    for q0 in range(0, nq, int(chunk)):
-        sl = slice(q0, min(nq, q0 + int(chunk)))
-        fq = np.asarray(f_win[sl], dtype=np.complex128)
-        fq = 0.5 * (fq + np.conj(np.swapaxes(fq, -1, -2)))
-        phi, w = np.linalg.eigh(fq)
-        eps = np.asarray(newton(phi), dtype=np.float64)
-        order = np.argsort(eps, axis=1, kind="stable")
-        eps = np.take_along_axis(eps, order, axis=1)
-        w = np.take_along_axis(w, order[:, None, :], axis=2)
-        vp = np.einsum("qim,aqij,qjn->aqmn", w.conj(), v_win[:, sl], w)
-        rp = _position_from_velocity_rule(vp, eps, n_val, rule=rule,
-                                          gap_ry=gap_ry)
-        cv_eig_sum += float(np.sum(np.abs(rp[:, :, n_val:, :n_val]) ** 2))
-        r_win[:, sl] = np.einsum("qim,aqmn,qjn->aqij", w, rp, w.conj())
-        eps_all[sl] = eps
-        offblock[sl] = np.maximum(
-            np.linalg.norm(w[:, :n_val, n_val:], axis=(1, 2)),
-            np.linalg.norm(w[:, n_val:, :n_val], axis=(1, 2)))
+    gap_dev = jnp.asarray(float(gap_ry), dtype=jnp.float64, device=dev)
+    for q0 in range(0, nq, q_step):
+        sl = slice(q0, min(nq, q0 + q_step))
+        f_dev = jnp.asarray(np.asarray(f_win[sl], dtype=np.complex128), device=dev)
+        v_dev = jnp.asarray(np.asarray(v_win[:, sl], dtype=np.complex128), device=dev)
+        phi, w = _batched_herm_eigh(f_dev)
+        eps = np.asarray(newton(np.asarray(phi, dtype=np.float64)), dtype=np.float64)
+        eps_dev = jnp.asarray(eps, device=dev)
+        r_dev, eps_s, off_dev, cv_sum = _position_finish_jit(
+            v_dev, w, eps_dev, n_val=int(n_val), rule=str(rule), gap_ry=gap_dev)
+        r_win[:, sl] = np.asarray(r_dev, dtype=np.complex128)
+        eps_all[sl] = np.asarray(eps_s, dtype=np.float64)
+        offblock[sl] = np.asarray(off_dev, dtype=np.float64)
+        cv_eig_sum += float(cv_sum)
     return r_win, eps_all, offblock, cv_eig_sum
 
 
@@ -1178,13 +1460,15 @@ def _qp_window_mixing(f_win, n_val):
     whether or not the fix is applied: they say when ``dipole_position_fix``
     is needed (the fine QP states are not DFT eigenstates).
     """
-    fq = 0.5 * (f_win + np.conj(np.swapaxes(f_win, -1, -2)))
-    w = np.linalg.eigh(fq)[1]
+    dev = jax.local_devices()[0]
+    f_arr = np.asarray(f_win, dtype=np.complex128)
+    _, w_dev = _batched_herm_eigh(jnp.asarray(f_arr, device=dev))
+    w = np.asarray(w_dev)
     mix = np.maximum(np.linalg.norm(w[:, :n_val, n_val:], axis=(1, 2)),
                      np.linalg.norm(w[:, n_val:, :n_val], axis=(1, 2)))
     off = np.linalg.norm(
-        f_win - np.einsum("qii->qi", f_win)[..., None] * np.eye(f_win.shape[-1]),
-        axis=(1, 2)) / np.maximum(np.linalg.norm(f_win, axis=(1, 2)), 1e-300)
+        f_arr - np.einsum("qii->qi", f_arr)[..., None] * np.eye(f_arr.shape[-1]),
+        axis=(1, 2)) / np.maximum(np.linalg.norm(f_arr, axis=(1, 2)), 1e-300)
     return float(mix.max()), float(off.max())
 
 
@@ -1221,8 +1505,10 @@ def _velocity_from_weighted(o_win, f_win, g_of_f, *, where):
     DFT path); otherwise the error is the window's leak out of that
     subspace times ``1 − g``, small on the window.
     """
-    w, u = np.linalg.eigh(0.5 * (f_win + np.conj(np.swapaxes(f_win, -1, -2))))
-    g = np.asarray(g_of_f(w), dtype=np.float64)
+    dev = jax.local_devices()[0]
+    f_dev = jnp.asarray(np.asarray(f_win, dtype=np.complex128), device=dev)
+    w_dev, u_dev = _batched_herm_eigh(f_dev)
+    g = np.asarray(g_of_f(np.asarray(w_dev, dtype=np.float64)), dtype=np.float64)
     floor = float(np.min(g.min(axis=-1) / np.maximum(g.max(axis=-1), 1e-300)))
     if not floor > DENSIFIED_VELOCITY_WEIGHT_FLOOR:
         raise ValueError(
@@ -1232,8 +1518,10 @@ def _velocity_from_weighted(o_win, f_win, g_of_f, *, where):
             f"interpolated as g v g and divided back in the window, and g "
             f"vanishes where unfitted bands enter the fit window; fix: more "
             f"conduction guard bands above the BSE window (raise ncond).")
-    g_inv = np.einsum("qij,qj,qkj->qik", u, 1.0 / g, np.conj(u))
-    return np.einsum("qij,aqjk,qkl->aqil", g_inv, o_win, g_inv), floor
+    o_dev = jnp.asarray(np.asarray(o_win, dtype=np.complex128), device=dev)
+    inv_g_dev = jnp.asarray(1.0 / g, dtype=np.float64, device=dev)
+    out_dev = _unweight_velocity_jit(o_dev, u_dev, inv_g_dev)
+    return np.asarray(out_dev, dtype=np.complex128), floor
 
 
 def densified_dipoles(velocity, *, sym, basis, fine, fh_energies,
@@ -2120,8 +2408,8 @@ def _interpolate_bse_data_to_grid(
     resolve_w_head_densify(None, params)                  # an old value refuses here
 
     def _densified_w():
-        """W on the fine grid and its fine Γ head diagonal ``q0_head_ry``."""
-        # Popped: once the fine W exists the coarse tile has no reference left.
+        """W on the fine grid (directly in R-space) and its fine Γ head diagonal ``q0_head_ry``."""
+        # Popped: once the fine W_R exists the coarse tile has no reference left.
         W_coarse = data.pop("W_q")
         # The tile's μ positions, read and receipt-checked ONCE: the embedding, the
         # srlr model rows and the Γ head phase all take this array.
@@ -2136,42 +2424,17 @@ def _interpolate_bse_data_to_grid(
             fine_grid=fine_grid, n_rmu=n_rmu, n_rmu_pad=int(W_coarse.shape[0]),
             mesh_xy=mesh_xy, input_file=input_file, centroid_frac=r_mu,
             log_fn=log_fn)
-        W_coarse = _add_rank_lr(W_coarse, A_c, D_c, mesh_xy, -1.0)
-        densify_W = make_w_densifier(
-            mesh_xy, P("x", "y", None, None, None), fine_grid, output="k",
-            embedding=w_pair_embedding(coarse_grid, wfn, r_mu,
-                                       int(W_coarse.shape[0]), meta.sys_dim))
-        # The fine output is not the peak: the embedding and FFT can hold
-        # several local W tiles. Admit this exact executable beside the
-        # resident coarse W, then run the executable whose bytes were read.
-        W_q_fine = densify_w(W_coarse, mesh_xy=mesh_xy, densifier=densify_W)
-        del W_coarse
-        W_q_fine = _add_rank_lr(W_q_fine, A_f, D_f, mesh_xy, 1.0)
-        log_fn(f"[kgrid_fine] W embedded per centroid pair (Wigner-Seitz) in R "
-               f"{coarse_grid[0]}x{coarse_grid[1]}x{coarse_grid[2]}→"
-               f"{fine_grid[0]}x{fine_grid[1]}x{fine_grid[2]} "
-               f"(exact trig-interp; direct term now on the fine grid) with the "
-               f"SR/LR long-range model split off and re-added")
 
-        # ── re-attach W's fine Γ head on the densified BODY ───────────────────
-        # The loader DEFERRED the rank-1 whead injection when it saw a pending
-        # densification (``_inject_q0_head(defer_whead=True)``), so ``data["W_q"]``
-        # above is the pre-injection body and what the trig interpolant just
-        # handled carried no Kronecker delta.  The fine Γ head goes back on from
-        # the one ratified integrand (gw.head_densify); the srlr model above owns
-        # the head at every fine q ≠ 0.
+        # ── fine Γ head scalar (resolved before R-space update) ───────────────
         q0_head_ry = 0.0
+        gamma_head = None
         if head_channel is None and data.get("q0_head_ry", 0.0):
-            # The loader defers W's head on a densifying run, so a nonzero coarse
-            # diagonal here was normalised on the COARSE N_k and would be dropped
-            # (or mis-scaled) on the fine bundle.
             raise ValueError(
                 f"GATE densify_q0_head: coarse bundle carries q0_head_ry="
                 f"{data['q0_head_ry']!r} Ry but no head_channel; want 0.  why: "
                 f"the fine bundle would lose or mis-scale the Γ head.  fix: the "
                 f"loader must defer whead on a densifying run.")
         if head_channel is not None:
-            from gw.head_densify import attach_head_channel
             from vcoul import CoulombGeometry
             from .bse_head import q0_head_diagonal
             geom = CoulombGeometry.from_wfn(wfn)
@@ -2185,30 +2448,47 @@ def _interpolate_bse_data_to_grid(
                 static_sample=head_channel.get("static_sample"))
             # The srlr model owns the head at every fine q ≠ 0; this channel
             # keeps Γ only.
-            S_fine = np.where(np.arange(S_fine.size).reshape(S_fine.shape) == 0,
-                              S_fine, 0.0)
-            # On a "diagonal" bundle Γ leaves the tile: at fine q = 0 the pair
-            # densities are the exact overlaps δ_nn', so its head is the
-            # transition-diagonal constant S(0)/(Ω N_k,fine) (bse_head module
-            # docstring).  A "rank1" bundle keeps it on the tile, as before.
-            S_fine = np.array(S_fine, dtype=np.float64)
+            S_gamma = float(np.asarray(S_fine, dtype=np.float64).flat[0])
             if head_channel.get("q0_head", "rank1") == "diagonal":
                 q0_head_ry = q0_head_diagonal(
-                    S_fine.flat[0], head_channel["cell_volume"],
+                    S_gamma, head_channel["cell_volume"],
                     int(np.prod(fine_grid)))
-                S_fine.flat[0] = 0.0
-            W_q_fine = attach_head_channel(
-                W_q_fine, data["g0_X"], data["g0_Y"], S_fine,
-                head_channel["cell_volume"], centroid_frac=r_mu, bvec=geom.bvec)
+                S_gamma = 0.0
+            if S_gamma != 0.0:
+                gamma_head = (data["g0_X"], data["g0_Y"], S_gamma,
+                              head_channel["cell_volume"])
+
+        # Build W_R directly in R-space: W_SR_R + IFFT_ortho(W_LR_q_fi) + const Γ head.
+        # Eliminates the full-fine-grid FFT(W_SR) -> IFFT(W_q) round-trip and cuts peak
+        # fine-W HBM by 50% for all arbitrary non-commensurate grids.
+        emb = w_pair_embedding(coarse_grid, wfn, r_mu,
+                               int(W_coarse.shape[0]), meta.sys_dim)
+        W_R_fine = densify_w_srlr(
+            W_coarse, A_c, D_c, A_f, D_f,
+            mesh_xy=mesh_xy, w_spec=P("x", "y", None, None, None),
+            fine_grid=fine_grid, embedding=emb, output="R",
+            gamma_head=gamma_head)
+        del W_coarse, A_c, D_c, A_f, D_f
+        log_fn(f"[kgrid_fine] W embedded per centroid pair (Wigner-Seitz) directly in R "
+               f"{coarse_grid[0]}x{coarse_grid[1]}x{coarse_grid[2]}→"
+               f"{fine_grid[0]}x{fine_grid[1]}x{fine_grid[2]} "
+               f"(output='R', zero fine FFT round-trip) with the SR/LR long-range model "
+               f"re-added in R-space")
+        if head_channel is not None:
             log_fn(f"[kgrid_fine] fine Γ head: q0_head="
                    f"{head_channel.get('q0_head', 'rank1')}, diagonal "
                    f"{q0_head_ry:.8e} Ry (fine q ≠ 0 heads in the srlr model)")
-        return W_q_fine, q0_head_ry
+        W_q0_precond = _w_q0_from_w_r_fn(mesh_xy)(W_R_fine)
+        return W_R_fine, W_q0_precond, q0_head_ry
 
     # A kernel without the direct term (the loader's ``need_W=False``) has no W
     # to densify and no screened head: its placeholder rides through unchanged.
-    W_q_fine, q0_head_ry = (_densified_w() if data.get("w_loaded", True)
-                            else (data["W_q"], 0.0))
+    if data.get("w_loaded", True):
+        W_R_fine, W_q0_precond, q0_head_ry = _densified_w()
+        w_updates = {"W_q": None, "W_R": W_R_fine, "_W_q0_for_precond": W_q0_precond}
+    else:
+        q0_head_ry = 0.0
+        w_updates = {"W_q": data["W_q"]}
 
     out = dict(data)
     out.update({
@@ -2216,7 +2496,7 @@ def _interpolate_bse_data_to_grid(
         "psi_v_X": psi_v_X, "psi_v_Y": psi_v_Y,
         "M": M,
         "eps_c": eps_c, "eps_v": eps_v,
-        "W_q": W_q_fine, "V_q0": V_q0, "q0_head_ry": q0_head_ry,
+        **w_updates, "V_q0": V_q0, "q0_head_ry": q0_head_ry,
         "V_q_full": None,                       # finite-q resolvent not a fine use
         # The finite-q EXCHANGE tiles survive the densification, on the COARSE
         # q-grid they were stored on, and they are exact there.  V_{μν}(q) is

@@ -1969,32 +1969,34 @@ def _head_wing_kernel_face(
         def _align(t, perm):
             return t if p_side == 1 else jax.lax.ppermute(t, (ax_x, ax_y), perm)
 
-        def _contract(weight, bra_x, ket_y, bra_y=None, ket_x=None, *, left: bool):
-            def _one_frequency(_carry, weight_w):
+        def _contract_weighted(t_w, t_anti_w, bra_x, ket_y, bra_y=None, ket_x=None, *, left: bool):
+            # t_w / t_anti_w: (freq_block, n_vertex, nk, nbx, nby), hoisted once per
+            # frequency block outside both the centroid-block and 2-D ring loops.
+            bra_a = jnp.conj(bra_x) if left else bra_x
+            ket_ya = ket_y if left else jnp.conj(ket_y)
+            bra_ya = (jnp.conj(bra_y) if left else bra_y) if use_anti else None
+            ket_xa = ((ket_x if left else jnp.conj(ket_x))
+                      if (use_anti and ket_x is not None) else None)
+
+            def _one_frequency(_carry, node):
+                t_f, ta_f = node
                 items = []
                 for a in range(n_vertex):
-                    va = v_local[a]
-                    t = (jnp.conj(va) if left else va) * weight_w
-                    bra_a = jnp.conj(bra_x) if left else bra_x
-                    u = jnp.einsum("ksmi,kij->ksmj", bra_a, t)
-                    u_anti = None
-                    if use_anti:
-                        t_anti = (va if left else jnp.conj(va)) * weight_w
-                        bra_ya = jnp.conj(bra_y) if left else bra_y
-                        u_anti = jnp.einsum("ksmi,kji->ksmj", bra_ya, t_anti)
-                    ket_ya = ket_y if left else jnp.conj(ket_y)
-                    ket_xa = (ket_x if left else
-                              (None if ket_x is None else jnp.conj(ket_x)))
+                    u = jnp.einsum("ksmi,kij->ksmj", bra_a, t_f[a])
+                    u_anti = (jnp.einsum("ksmi,kji->ksmj", bra_ya, ta_f[a])
+                              if use_anti else None)
                     items.append(_k_sum(u, ket_ya, u_anti, ket_xa))
                 return _carry, jnp.stack(items, axis=0 if left else -1)
-            _, out = jax.lax.scan(_one_frequency, None, weight, unroll=1)
+
+            _, out = jax.lax.scan(
+                _one_frequency, None,
+                (t_w, t_anti_w if use_anti else t_w), unroll=1)
             return out
 
-        def _pass(bra, ket, axis, transpose_nmu, perm_x, perm_y, left,
+        def _pass(t_w, t_anti_w, bra, ket, axis, transpose_nmu, perm_x, perm_y, left,
                   scatter_axis, sum_axis, unalign_perm, out_shape, dim):
-            """One wing: per centroid block, circulate endpoints in a 2-D ring
-            (O(mu_block) per rank), accumulate into a circulating packet,
-            deliver each owner's block and sum over the orthogonal band axis."""
+            """One wing for one frequency block: per centroid block, circulate endpoints in
+            a 2-D ring (O(mu_block) per rank) reusing the hoisted ``v_local * weight``."""
             blk_shape = list(out_shape)
             blk_shape[dim] = mu_block_
             blk_shape = tuple(blk_shape)
@@ -2010,14 +2012,12 @@ def _head_wing_kernel_face(
 
                 if p_side == 1:
                     ends = (bx0, ky0, by0, kx0) if use_anti else (bx0, ky0)
-                    part = _weighted_stack(lambda w: _contract(w, *ends, left=left))
-                    blk_out = part.reshape(n_omega_padded, *part.shape[2:])
+                    blk_out = _contract_weighted(t_w, t_anti_w, *ends, left=left)
                 else:
                     def _ring_step(carry, _):
                         ring_acc, bx, ky, by, kx = carry
                         ends = (bx, ky, by, kx) if use_anti else (bx, ky)
-                        part = _weighted_stack(lambda w: _contract(w, *ends, left=left))
-                        part = part.reshape(n_omega_padded, *part.shape[2:])
+                        part = _contract_weighted(t_w, t_anti_w, *ends, left=left)
                         ring_acc = jax.lax.ppermute(ring_acc + part, scatter_axis, shift_p1)
                         bx = jax.lax.ppermute(bx, ax_y, shift_p1)
                         ky = jax.lax.ppermute(ky, ax_x, shift_p1)
@@ -2037,12 +2037,28 @@ def _head_wing_kernel_face(
             acc, _ = jax.lax.scan(
                 _block_step, jnp.zeros(out_shape, jnp.complex128),
                 jnp.arange(n_blocks, dtype=jnp.int32), unroll=1)
-            return acc[:n_omega]
+            return acc
 
-        Y_x = _pass(bra_mun_local, ket_mun_local, 2, False, align_mun_x, align_x, True,
-                    ax_x, ax_y, unalign_x, (n_omega_padded, n_vertex, n_class, mu_local), 3)
-        Z_y = _pass(bra_nmu_local, ket_nmu_local, 3, True, align_y, align_nmu_y, False,
-                    ax_y, ax_x, unalign_y, (n_omega_padded, n_class, mu_local, n_vertex), 2)
+        v_conj = jnp.conj(v_local)
+
+        def _freq_block_passes(weight):
+            # Hoist v_local * weight ONCE per frequency block across BOTH wings,
+            # ALL centroid blocks, and ALL p_side ring steps.
+            t_conj = v_conj[None] * weight[:, None]
+            t_bare = v_local[None] * weight[:, None]
+            y_blk = _pass(
+                t_conj, t_bare if use_anti else None,
+                bra_mun_local, ket_mun_local, 2, False, align_mun_x, align_x, True,
+                ax_x, ax_y, unalign_x, (freq_block, n_vertex, n_class, mu_local), 3)
+            z_blk = _pass(
+                t_bare, t_conj if use_anti else None,
+                bra_nmu_local, ket_nmu_local, 3, True, align_y, align_nmu_y, False,
+                ax_y, ax_x, unalign_y, (freq_block, n_class, mu_local, n_vertex), 2)
+            return y_blk, z_blk
+
+        y_blocks, z_blocks = _weighted_stack(_freq_block_passes)
+        Y_x = y_blocks.reshape(n_omega_padded, n_vertex, n_class, mu_local)[:n_omega]
+        Z_y = z_blocks.reshape(n_omega_padded, n_class, mu_local, n_vertex)[:n_omega]
         if not classes:
             return Y_x[:, :, 0], Z_y[:, 0]
         return Y_x, Z_y

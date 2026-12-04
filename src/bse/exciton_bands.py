@@ -152,6 +152,7 @@ from common.report_blocks import Setting
 from common.scientific_output import abs_path, band_range, policy
 from runtime.run_session import RunSession
 from .bse_davidson_helpers import payload_w_r
+from .bse_stack_matvec import maybe_real_w_r
 from .bse_head import head_shifted_eps_c
 from .bse_deck import (DeckError, Key, check_fine_grid_keys, deck_params, deck_source,
                        eqp_file, read_settings, refuse_retired_keys,
@@ -2506,7 +2507,7 @@ def main(argv=None):
                 # fed the restart's native-grid W0_lr decimated to the sub-grid).
                 # Γ is on both grids and stays exact; its screened head is the
                 # loader's exact diagonal ``data["q0_head_ry"]``, not on W_q.
-                from .bse_densify import _add_rank_lr, _srlr_terms, densify_w
+                from .bse_densify import _srlr_terms, densify_w_srlr
                 w_head_mode = resolve_w_head_densify(None, params)
                 W_q, data["W_q"] = data["W_q"], None
                 r_mu, _geom = _w_tile_gauge(
@@ -2521,30 +2522,33 @@ def main(argv=None):
                     n_rmu_pad=int(W_q.shape[0]), mesh_xy=mesh_xy,
                     input_file=args.input, centroid_frac=r_mu,
                     lr_grid=(nkx, nky, nkz), log_fn=log)
-                W_q = _add_rank_lr(decimate_W_q_to_subgrid(W_q, cg),
-                                   A_c, D_c, mesh_xy, -1.0)
-                W_q = densify_w(
-                    W_q, mesh_xy=mesh_xy, densifier=make_w_densifier(
-                        mesh_xy, sh.W.spec, (nkx, nky, nkz), output="k",
-                        embedding=w_pair_embedding(
-                            cg, wfn, r_mu, int(W_q.shape[0]), meta.sys_dim)))
-                W_R = make_kfft_kminor(mesh_xy, (nkx, nky, nkz), sh.W.spec, kind="ifftn",
-                                       norm="ortho")(_add_rank_lr(W_q, A_f, D_f, mesh_xy, 1.0))
+                W_q, n_mu_w = decimate_W_q_to_subgrid(W_q, cg), int(W_q.shape[0])
+                W_R = densify_w_srlr(
+                    W_q, A_c, D_c, A_f, D_f,
+                    mesh_xy=mesh_xy, w_spec=sh.W.spec,
+                    fine_grid=(nkx, nky, nkz),
+                    embedding=w_pair_embedding(cg, wfn, r_mu, n_mu_w, meta.sys_dim),
+                    output="R")
                 # Queued reads own their inputs; the Q sweep needs only W_R.
                 del W_q, A_c, D_c, A_f, D_f
                 log(f"[coarse-W] W sampled on {cg[0]}x{cg[1]}x{cg[2]} sub-grid of "
-                    f"{nkx}x{nky}x{nkz}, embedded per centroid pair in R (trig-interp to fine "
-                    f"grid) [w_head_densify={w_head_mode}]")
+                    f"{nkx}x{nky}x{nkz}, embedded per centroid pair directly in R "
+                    f"(output='R', zero fine FFT round-trip) [w_head_densify={w_head_mode}]")
+        W_R = maybe_real_w_r(W_R, mesh_xy)
         # ── the tensor head's transition-side operand: conj(d) on the BSE window ──
         # Q-INDEPENDENT.  d is the q→0 coefficient of the pair amplitude
         # (LT_HEAD_PROBLEM.md §6.1), so it belongs to the k-point transition, and
-        # only the cell moment M_ab carries Q.
+        # only the cell moment M_ab carries Q.  Transition-sharded on sh.M
+        # (P(None, 'x', 'y', None)) to match X and M with zero replication.
         head_args = ()
         if head_mbz:
             D_head = build_head_dipole_operand(
                 args, nk, nc_pad, nv_pad, n_val, n_cond, mesh_xy=mesh_xy, log=log)
-            head_args = (jnp.asarray(D_head),
-                         jnp.asarray(M_stack, dtype=jnp.float64))
+            head_args = (
+                D_head if isinstance(D_head, jax.Array)
+                else device_put_process_local(np.asarray(D_head), sh.M),
+                device_put_process_local(np.asarray(M_stack, dtype=np.float64),
+                                         NamedSharding(mesh_xy, P())))
         solver = _band_solver(args, mesh_xy, nkx, nky, nkz, nc_pad, nv_pad,
                               n_cond, n_val, W_q0,
                               cert_rows=tuple(cert_idx) + tuple(range(nQ, nQ + n_cert)))

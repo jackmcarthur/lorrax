@@ -1137,6 +1137,41 @@ def _md5(path: str) -> str:
 # D6 — ζ, the one object the finite-Q consumer reads that is not in the bundle
 # ---------------------------------------------------------------------------
 
+from functools import lru_cache as _lru_cache
+
+
+@_lru_cache(maxsize=8)
+def _downfold_zeta_kernels(mesh_xy, mu_L_file: int):
+    """Cached on-device sharded ``z_S[q] = conj(T[perm[q]]) @ z_L[q]`` and g0 slice kernels."""
+    from jax import lax, shard_map
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from lxkit import ordered_psum
+
+    n_mu_l = int(mu_L_file)
+
+    def _contract_local(T_all, q_idx, z_L_q):
+        # T_all: (n_q, mu_S_x, mu_L_y), z_L_q: (1, mu_L_y, ngkmax)
+        T_q = lax.dynamic_slice_in_dim(T_all, q_idx, 1, axis=0)[0]
+        col_idx = lax.axis_index("y") * int(T_q.shape[1]) + jnp.arange(int(T_q.shape[1]))
+        T_q = jnp.where(col_idx[None, :] < n_mu_l, T_q, 0)
+        part = jnp.conj(T_q) @ z_L_q[0]
+        return ordered_psum(part, "y")[None]
+
+    contract = jax.jit(
+        shard_map(
+            _contract_local, mesh=mesh_xy,
+            in_specs=(P(None, "x", "y"), P(), P(None, "y", None)),
+            out_specs=P(None, "x", None), check_vma=False,
+        )
+    )
+
+    def _g0_col(z_S_q):
+        return z_S_q[0, :, 0]
+
+    g0_slice = jax.jit(_g0_col, out_shardings=NamedSharding(mesh_xy, P("x")))
+    return contract, g0_slice
+
+
 def write_downfolded_zeta(src_restart, out_file, T, keep_idx, mu_S, n_q,
                           kgrid, g0_S, *, print_fn=print) -> str:
     """``zeta_q.h5`` in the small basis, beside the small bundle.
@@ -1240,8 +1275,19 @@ def write_downfolded_zeta(src_restart, out_file, T, keep_idx, mu_S, n_q,
             f"downfold read; transporting it would attach the wrong "
             f"interpolation vectors to the right numbers.")
 
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from common.collectives import device_put_process_local, gather_to_host, single_device_mesh
     from file_io.restart_bundle import (open_zeta as ZetaLoader)
-    zl = ZetaLoader(src_zeta, mesh=None)
+    from file_io.slab_io import SlabIO
+
+    sh_T = getattr(T, "sharding", None)
+    if isinstance(sh_T, NamedSharding):
+        mesh_xy = sh_T.mesh
+    else:
+        mesh_xy = single_device_mesh()
+        T = device_put_process_local(np.asarray(T), NamedSharding(mesh_xy, P(None, "x", "y")))
+
+    zl = ZetaLoader(src_zeta, mesh=mesh_xy)
     try:
         nq_disk = int(np.asarray(zl.ngk_per_q).shape[0])
         if nq_disk > int(n_q):
@@ -1272,45 +1318,16 @@ def write_downfolded_zeta(src_restart, out_file, T, keep_idx, mu_S, n_q,
                 f"--vq-mode interp remains unavailable on this lineage, as "
                 f"it was on the parent.")
 
-        # T[q] at the LOGICAL extents, for the stored ζ q only.  The transfer
-        # carries the device-legal μ pads on both axes; ζ on disk is logical
-        # on both, and the pad rows are exactly zero, so the slice is a
-        # restriction and not a choice.
-        #
-        # ``gather_to_host``, NOT ``jax.device_get``: ``T`` is sharded over
-        # both mesh axes, so at P>1 its shards live on other processes and
-        # ``device_get`` RAISES on it — the trap ``exciton_bands._gather_host``
-        # documents at length.  The service branches on
-        # ``is_fully_addressable`` and issues the collective only when it is
-        # needed, so every rank calls this and they stay in lockstep.  The
-        # rows are taken on the device first, so the per-rank host cost is
-        # (nq_disk, μ_S, μ_L) — the ζ wedge, not the whole star.
-        from common.collectives import gather_to_host
         perm = _zeta_q_to_restart_q(zl, kgrid, nq_disk, n_q=int(n_q),
                                     print_fn=print_fn)
-        T_np = np.asarray(gather_to_host(_take_q_rows(
-            T, np.asarray(perm, dtype=np.int32))))[:, :int(mu_S), :mu_L_file]
-
-        # THE SAME SWAP FOR ``g0_S``, AND HOISTED OUT OF THE RANK-0 BRANCH —
-        # the two halves are one fix and neither works alone.  ``g0_S`` comes
-        # off ``transform_head_vector`` constrained to ``P('y')``, so at P>1
-        # it is exactly as non-addressable as ``T`` and the gate's bare
-        # ``jax.device_get`` refused it with "Fetching value for `jax.Array`
-        # that spans non-addressable (non process local) devices" — which is
-        # why ``lorrax-downfold`` could not run at P>1 AT ALL, on every rank,
-        # after the tensors had already reached disk
-        # (``tests/known_failures/2026-08-10-downfold-qirr-star-stability.md``
-        # defect 1).  Swapping in ``gather_to_host`` at the old site would
-        # have replaced a refusal with a HANG: its third arm is a
-        # ``process_allgather``, a collective, and the call sat inside
-        # ``if process_rank() == 0``, so ranks 1..P-1 would never enter it.
-        # The gather therefore happens HERE, beside ``T_np``, where every
-        # rank is; only the comparison and the print stay on the writer.
-        # Cost is one μ_S host vector.
+        # Only the tiny 1-D g0_S vector is gathered to host for the post-write
+        # consistency gate; T stays sharded on-device at P(None, 'x', 'y')
+        # throughout (zero full-T host gather, zero rank-0 O(mu_S * mu_L) OOM).
         g0_host = (None if g0_S is None
                    else np.asarray(gather_to_host(g0_S)).ravel())
 
         ngkmax = int(zl.ngkmax_zeta)
+        mu_L_pad = int(T.shape[2])
         out_zeta = os.path.join(os.path.dirname(out_file), "zeta_q.h5")
         small_hdr = IsdfHeader.build(
             r_mu_fft_idx=np.asarray(hdr.r_mu_fft_idx)[keep],
@@ -1326,25 +1343,45 @@ def write_downfolded_zeta(src_restart, out_file, T, keep_idx, mu_S, n_q,
                 os.remove(out_zeta)
             copy_mf_header(src_zeta, out_zeta, dst_mode="w")
             write_isdf_header(out_zeta, small_hdr, mode="a")
-            with open_h5_settled(out_zeta, "a") as f:
-                ds = f.create_dataset(
-                    "zeta_q_G", shape=(nq_disk, int(mu_S), ngkmax),
-                    dtype=np.complex128, chunks=(1, int(mu_S), ngkmax))
-                g0_chk = None
-                for q in range(nq_disk):
-                    z_L = np.asarray(zl.read_zeta_G_local(q))   # (mu_L, ngk)
-                    z_S = np.conj(T_np[q]) @ z_L[:mu_L_file]
-                    ds[q] = z_S
-                    if perm[q] == 0:
-                        g0_chk = z_S[:, 0].copy()
+        barrier("downfold.zeta_header")
+
+        contract_q, slice_g0 = _downfold_zeta_kernels(mesh_xy, mu_L_file)
+        rep = NamedSharding(mesh_xy, P())
+        g0_chk = None
+        with SlabIO(out_zeta, mode="a", mesh=mesh_xy) as writer:
+            writer.create_dataset(
+                "zeta_q_G", shape=(nq_disk, int(mu_S), ngkmax),
+                dtype=np.complex128)
+            for q in range(nq_disk):
+                z_L_q = zl.slab_io.read_slab(
+                    zl._zeta_dataset_name,
+                    shape=(1, mu_L_pad, ngkmax),
+                    dtype=np.complex128,
+                    offset=(q, 0, 0),
+                    mesh=mesh_xy,
+                    partition_spec=P(None, "y", None),
+                )
+                q_dev = device_put_process_local(np.int32(perm[q]), rep)
+                z_S_q = contract_q(T, q_dev, z_L_q)
+                writer.write_slab(
+                    "zeta_q_G", z_S_q,
+                    offset=(q, 0, 0),
+                    global_shape=(nq_disk, int(mu_S), ngkmax),
+                    dtype=np.complex128,
+                )
+                if perm[q] == 0:
+                    g0_chk = np.asarray(gather_to_host(slice_g0(z_S_q)))[:int(mu_S)].copy()
+        barrier("downfold.zeta_slabs")
+
+        if process_rank() == 0:
             mark_zeta_done(out_zeta)
             _gate_g0_against_zeta(g0_chk, g0_host, print_fn)
             log.info(
-                f"  [downfold/zeta] wrote {out_zeta}  (zeta_S = conj(T[q]) "
-                f"zeta_L over {nq_disk} q, mu {mu_L_file} -> {mu_S}, "
-                f"ngkmax {ngkmax}).  V rebuilt from it is T V_L T-dagger by "
-                f"construction — vq_interp's per-q makeVq-vs-disk gate is "
-                f"the end-to-end check.")
+                f"  [downfold/zeta] wrote {out_zeta}  (on-device sharded "
+                f"zeta_S = conj(T[q]) zeta_L via SlabIO over {nq_disk} q, "
+                f"mu {mu_L_file} -> {mu_S}, ngkmax {ngkmax}).  V rebuilt from "
+                f"it is T V_L T-dagger by construction — vq_interp's per-q "
+                f"makeVq-vs-disk gate is the end-to-end check.")
     finally:
         zl.close()
     barrier("downfold.zeta_written")

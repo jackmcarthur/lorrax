@@ -111,7 +111,7 @@ applied ONCE, not twice: ``B`` has no ``D`` term.
 from __future__ import annotations
 
 import math
-from functools import partial
+from functools import lru_cache, partial
 
 import jax
 import jax.numpy as jnp
@@ -123,6 +123,7 @@ from jax import shard_map as _shard_map_fn
 from lxkit import mark_varying, varying_axes
 from lxkit import ordered_psum, ordered_psum_scatter
 
+from common.collectives import gather_to_host
 from common.contract_bands import reduce_scatter_to_band_block
 from common.fft_helpers import (kconv_backend, klead_outer_decode_refusal, klead_outer_refusal,
                                 make_local_kconv_klead, make_local_kconv_klead_outer,
@@ -131,6 +132,103 @@ from common.gpu_utils import device_budget_bytes
 from runtime import tiles
 from .bse_preconditioner import MASKED_PAIR_RY, exchange_spin_weight
 from .bse_ring_comm import make_bse_shardings
+
+
+#: Relative imaginary threshold below which static retarded ``W_R`` is compressed
+#: to real ``float64`` (physically exact for static retarded chi^R(r,r',w=0) even
+#: with magnetic SOC and no TRS).
+_REAL_W_R_TOL = 1.0e-12
+
+
+@lru_cache(maxsize=8)
+def _w_r_imag_ratio_fn(mesh_xy: Mesh):
+    """Cached sharded reduction returning ``(max|Im(W_R)|, max|W_R|)`` across the mesh."""
+    def _local(w):
+        mi = jnp.max(jnp.abs(jnp.imag(w)))
+        ma = jnp.max(jnp.abs(w))
+        return lax.pmax(mi, ("x", "y")), lax.pmax(ma, ("x", "y"))
+    return jax.jit(
+        _shard_map_fn(_local, mesh=mesh_xy,
+                      in_specs=(P("x", "y", None, None, None),),
+                      out_specs=(P(), P()), check_vma=False))
+
+
+@lru_cache(maxsize=8)
+def _w_r_to_real_fn(mesh_xy: Mesh):
+    """Cached sharded ``W_R.real`` extraction (complex128 -> float64) on ``P('x','y',None,None,None)``."""
+    wsh = NamedSharding(mesh_xy, P("x", "y", None, None, None))
+    def _real(w):
+        return jnp.real(w)
+    return jax.jit(_real, in_shardings=(wsh,), out_shardings=wsh)
+
+
+def maybe_real_w_r(W_R, mesh_xy: Mesh, *, tol: float = _REAL_W_R_TOL):
+    """Compress a ``complex128`` ``W_R`` to ``float64`` when ``max|Im(W_R)| < tol * max|W_R|``.
+
+    Static retarded ``W_R(r, r', w=0)`` is physically real even with magnetic SOC
+    and broken time-reversal symmetry; halving its storage cuts HBM bandwidth in
+    half, halves ``mid_l2`` multiply FLOPs, and shrinks the 8x8 staged V tile
+    from 64 to 32 KiB (unlocking ``LRX_VSTAGE=1`` on A100).  Complex ``W_R``
+    (finite-frequency or synthetic) is returned untouched.
+    """
+    if jnp.dtype(W_R.dtype) != jnp.dtype(jnp.complex128):
+        return W_R
+    max_im, max_abs = _w_r_imag_ratio_fn(mesh_xy)(W_R)
+    mi = float(gather_to_host(max_im))
+    ma = float(gather_to_host(max_abs))
+    if ma == 0.0 or mi < float(tol) * ma:
+        return _w_r_to_real_fn(mesh_xy)(W_R)
+    return W_R
+
+
+class _BseApplier:
+    """Thin callable wrapper around the jitted BSE applier that auto-detects real ``W_R``.
+
+    Forwards ``.lower`` / ``.trace`` and all other attributes directly to the
+    underlying jitted function so abstract AOT pricing and lowering work unchanged.
+    On concrete calls with a ``complex128`` ``W_R``, checks once per unique ``W_R``
+    object whether ``max|Im(W_R)| / max|W_R| < 1e-12`` and dispatches on the real
+    ``float64`` fast-path when it fits comfortably in device budget.
+    """
+
+    def __init__(self, fn, mesh_xy: Mesh, w_arg_idx: int):
+        self._fn = fn
+        self._mesh_xy = mesh_xy
+        self._w_arg_idx = int(w_arg_idx)
+        self._cached_w_src = None
+        self._cached_w_eff = None
+
+    def _resolve_w(self, w):
+        if (not isinstance(w, jax.Array)
+                or isinstance(w, jax.core.Tracer)
+                or jnp.dtype(w.dtype) != jnp.dtype(jnp.complex128)):
+            return w
+        if w is self._cached_w_src:
+            return self._cached_w_eff
+        local_bytes = int(w.nbytes) // max(int(self._mesh_xy.size), 1)
+        budget = device_budget_bytes()
+        cap = max((int(budget) // 3) if budget else 0, 256 << 20)
+        eff = maybe_real_w_r(w, self._mesh_xy) if (local_bytes // 2) <= cap else w
+        self._cached_w_src = w
+        self._cached_w_eff = eff
+        return eff
+
+    def __call__(self, *args, **kwargs):
+        if self._w_arg_idx < len(args):
+            w = args[self._w_arg_idx]
+            w_eff = self._resolve_w(w)
+            if w_eff is not w:
+                args = args[:self._w_arg_idx] + (w_eff,) + args[self._w_arg_idx + 1:]
+        return self._fn(*args, **kwargs)
+
+    def lower(self, *args, **kwargs):
+        return self._fn.lower(*args, **kwargs)
+
+    def trace(self, *args, **kwargs):
+        return self._fn.trace(*args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._fn, name)
 
 
 def _gather_trial_block(X):
@@ -259,7 +357,7 @@ def _w_r_klead(W_R):
     return jnp.moveaxis(W_R.reshape(mu_loc, nu_loc, -1), -1, 0)
 
 
-def _xla_conv(kconv, T_b, W_Rk):
+def _xla_conv(kconv, T_b, W_Rk, *, cast_real_w: bool = False):
     """``U_b = fftn_ortho(ifftn_ortho(T_b) · W_R)``: the k-convolution of an XLA-built T.
 
     ``(1/Nk) fft_k(W_R · ifft_k-unnormalised(T_b))`` as ONE in-place call of the
@@ -277,6 +375,8 @@ def _xla_conv(kconv, T_b, W_Rk):
     under any name, on any measurement.  If the k-transform is a bottleneck the
     answer is a better FFT library, never a denser algorithm.
     """
+    if cast_real_w and not jnp.iscomplexobj(W_Rk):
+        W_Rk = W_Rk.astype(T_b.dtype)
     return kconv(T_b, W_Rk)                                       # in place on T_b
 
 
@@ -305,6 +405,11 @@ def _decode_v(A, psi_v_Y, sqrt_nk):
     """
     WXcv = jnp.einsum("kvsN,kcsN->cvk", psi_v_Y, A)             # (c_full, v_full, nk)
     return WXcv / sqrt_nk
+
+
+def _decode_v_batch(A, psi_v_Y, sqrt_nk):
+    """Batched decode's (s, ν) contraction: ``A`` (bt, nk, c_full, ns, ν_b) -> (bt, c_full, v_full, nk)."""
+    return jnp.einsum("kvsN,bkcsN->bcvk", psi_v_Y, A) / sqrt_nk
 
 
 # ===========================================================================
@@ -390,10 +495,11 @@ def _w_route(route, rank, mesh_xy, kgrid, n_c, *, operand_dtypes):
     announced once (``[bse] W term:``, ``[bse] W term decode:``).
     """
     from ffi.gate import announce_once
-    # Both native outer providers accept complex128 only. Keep the existing
-    # materialized convolution for C64 and mixed operands; no hidden casts.
-    if not operand_dtypes or any(jnp.dtype(d) != jnp.dtype(jnp.complex128)
-                                  for d in operand_dtypes):
+    # Both native outer providers accept complex128 legs and complex128 or float64 W_R.
+    # Keep the existing materialized convolution for C64 and mixed leg operands; no hidden casts.
+    if (not operand_dtypes
+            or any(jnp.dtype(d) != jnp.dtype(jnp.complex128) for d in operand_dtypes[:-1])
+            or jnp.dtype(operand_dtypes[-1]) not in (jnp.dtype(jnp.complex128), jnp.dtype(jnp.float64))):
         announce_once(("bse", "w_term_dtype", tuple(map(str, operand_dtypes))),
                       "[bse] W term: XLA encode + k-conv (native outer operands require complex128)")
         return "xla", None, None
@@ -422,7 +528,7 @@ def _fused_decode(fused, L, R, W, pc, pc_t, conj_r):
     return _rank_partial(apply(L, R, W, prep(pc) if pc_t is None else pc_t, conj_r=conj_r))
 
 
-def _pair_blocks(name, conv, fused, kconv, pc_t):
+def _pair_blocks(name, conv, fused, kconv, pc_t, *, cast_real_w: bool = False):
     """``(block_AB, block_A)``: the W term on one (μ, ν) block, decoded through (t, μ).
 
     ``xs = (X_b, Xb_b, s_b)``: the whole trial, the antiresonant block and its sign; ``mu = (ψ^X_c, ψ^X_v)`` and
@@ -438,7 +544,7 @@ def _pair_blocks(name, conv, fused, kconv, pc_t):
     """
     if name == "xla":
         def chain(T, mu, W):
-            return _decode_tm(_xla_conv(kconv, T, W), mu[0])
+            return _decode_tm(_xla_conv(kconv, T, W, cast_real_w=cast_real_w), mu[0])
 
         def T_A(xs, mu, nu):
             return _encode_T_A(xs[0], mu[0], nu[0])
@@ -465,6 +571,48 @@ def _pair_blocks(name, conv, fused, kconv, pc_t):
         return decode(L_A, R_A, cA, mu, W)
 
     return block_AB, block_A
+
+
+def _fused_block_batch_A(fused, xs_batch, mu_i, nu_j, W_ij, pc_t, inv_leg=None):
+    """Batched fused TDA decode over ``bt`` trials, reusing hoisted ``pc_t`` and trial-invariant leg."""
+    prep, apply = fused
+    pc_t = prep(mu_i[0]) if pc_t is None else pc_t
+    X_batch = xs_batch[0]                                        # (bt, c_full, v_full, nk)
+    if nu_j[0].shape[1] <= mu_i[0].shape[1]:
+        L_b = jnp.einsum("kctM,bcvk->bktMv", mu_i[0], X_batch)   # (bt, nk, ns, bm, n_v)
+        if inv_leg is not None:
+            return _rank_partial(apply(L_b, inv_leg, W_ij, pc_t, conj_r=True, r_tiled=True))
+        return _rank_partial(apply(L_b, nu_j[0], W_ij, pc_t, conj_r=True))
+    R_b = jnp.einsum("kvsN,bcvk->bkcsN", jnp.conj(nu_j[0]), X_batch)  # (bt, nk, n_c, ns, bn)
+    if inv_leg is not None:
+        return _rank_partial(apply(inv_leg, R_b, W_ij, pc_t, conj_r=False, l_tiled=True))
+    return _rank_partial(apply(jnp.moveaxis(mu_i[0], 1, -1), R_b, W_ij, pc_t, conj_r=False))
+
+
+def _fused_block_batch_AB(fused, xs_batch, mu_i, nu_j, W_ij, pc_t):
+    """Batched fused coupling-pair decode over ``bt`` trials, reusing hoisted ``pc_t`` and ``W_ij``."""
+    prep, apply = fused
+    pc_t = prep(mu_i[0]) if pc_t is None else pc_t
+    X_batch, Xb_batch, s_batch = xs_batch
+    bt = int(X_batch.shape[0])
+    psi_c_X, psi_v_X = mu_i[0], mu_i[1]
+    psi_v_Y, psi_c_Y = nu_j[0], nu_j[1]
+    if psi_v_Y.shape[1] <= psi_c_X.shape[1]:
+        L_A = jnp.einsum("kctM,bcvk->bktMv", psi_c_X, X_batch)
+        R_A = jnp.broadcast_to(jnp.conj(psi_v_Y)[None], (bt,) + psi_v_Y.shape)
+    else:
+        L_A = jnp.broadcast_to(jnp.moveaxis(psi_c_X, 1, -1)[None],
+                               (bt, psi_c_X.shape[0], psi_c_X.shape[2], psi_c_X.shape[3], psi_c_X.shape[1]))
+        R_A = jnp.einsum("kvsN,bcvk->bkcsN", jnp.conj(psi_v_Y), X_batch)
+    if psi_v_X.shape[1] <= psi_c_Y.shape[1]:
+        L_B = jnp.moveaxis(psi_v_X, 1, -1)[None] * s_batch[:, None, None, None, None]
+        R_B = jnp.einsum("kcsN,bcvk->bkvsN", jnp.conj(psi_c_Y), Xb_batch)
+    else:
+        L_B = jnp.einsum("kvtM,bcvk->bktMc", psi_v_X, Xb_batch) * s_batch[:, None, None, None, None]
+        R_B = jnp.broadcast_to(jnp.conj(psi_c_Y)[None], (bt,) + psi_c_Y.shape)
+    L_cat = jnp.concatenate([L_A, L_B], axis=-1)
+    R_cat = jnp.concatenate([R_A, R_B], axis=2)
+    return _rank_partial(apply(L_cat, R_cat, W_ij, pc_t, conj_r=False))
 
 
 # ===========================================================================
@@ -592,10 +740,12 @@ def _w_plan(name, rank, W_R, mu, nu):
     plan = plan_w_blocks(name, nk=nk, ns=ns, mu_loc=mu_loc, nu_loc=nu_loc, n_c=n_c, rank=rank)
     (bm, nm), (bn, nn) = plan
     whole = nm * nn == 1
+    w_elem = int(W_R.dtype.itemsize)
     cells = 16 * nk * bm * bn                                      # one complex128 (μ, ν, k) block
-    resident = 16 * nk * mu_loc * nu_loc + 16 * sum(int(np.prod(a.shape)) for a in mu + nu)
+    w_cells = w_elem * nk * bm * bn
+    resident = w_elem * nk * mu_loc * nu_loc + 16 * sum(int(np.prod(a.shape)) for a in mu + nu)
     stored = 0 if name == "fused" else ns * ns * cells             # U (T in place on 'xla')
-    layout = 0 if (whole and name != "xla") else cells             # the laid-out W_R block
+    layout = 0 if (whole and name != "xla") else w_cells           # the laid-out W_R block
     decoded = 16 * nk * n_c * ns * bn * (1 if whole else 2)        # A and its accumulator
     legs = 0 if name == "xla" else 16 * nk * ns * 4 * -(-rank // 4) * (bm + bn)
     scratch = ns * ns * cells // 16 if name == "fused" else 0
@@ -645,55 +795,134 @@ def _w_block(W_R, m0, n0, bm, bn):
     return lax.dynamic_slice(flat, (m0, n0 * nk), (bm, bn * nk)).reshape((bm, bn) + kshape)
 
 
-def _blocked_w_term(plan, W_R, w_layout):
-    """``wterm(mu, nu, block, sqrt_nk) -> (WX)_b``: this rank's (c_full, v_full, nk) W-term
-    partial of one trial, summed over the (μ, ν) blocks of ``plan``.
+def _blocked_w_term(plan, W_R, w_layout, *, route_name: str, rank: int,
+                    conv=None, fused=None, kconv=None, coupling: bool = False,
+                    cast_real_w: bool = False):
+    """``wterm(xs_full, mu, nu, sqrt_nk) -> WX``: this rank's ``(n_trials, c_full, v_full, nk)``
+    W-term partial summed over the ``(μ, ν)`` blocks of ``plan``.
 
-    THE W TERM SPLITS EXACTLY OVER (μ, ν) BLOCKS.  For blocks I_i of μ and J_j of ν,
+    INVERTED LOOP ORDER: ``(ν_block, μ_block)`` OUTER, ``trial`` BATCH INNER.
+    Hoisting the ``(ν, μ)`` block loop outside the trial loop lets every block:
 
-        (WX)[c,v,k] = Σ_j (1/√Nk) Σ_{s, ν∈J_j} ψ^Y_v[k,v,s,ν] A_j[k,c,s,ν],
-        A_j[k,c,s,ν] = Σ_i Σ_{t, μ∈I_i} conj(ψ^X_c[k,c,t,μ]) U_ij[k,t,μ,s,ν],
+    * slice and lay out ``W_ij`` ONCE for the whole trial batch (not ``n_trials`` times),
+    * prepare ``Pcr = prep(ψ^X_c)`` ONCE per ``(ν_block, μ_block)`` (eliminating
+      ``(n_trials - 1) · nm · nn`` redundant pads/transposes),
+    * prepare the trial-invariant leg (``Rr`` per ``ν_block`` when ``n_v <= n_c``, or
+      ``Lr`` per ``μ_block`` when ``n_c < n_v``) ONCE outside the trial loop, and
+    * on the ``fused`` route, dispatch ONE batched ``lrx_kconv_outer_decode`` call that
+      streams ``W_ij`` once across all ``bt`` trials in L2.
 
-    U_ij being the k-convolution of T's (I_i, J_j) block with W_R's: only the order of the μ
-    and ν sums changes (round-off).  ``block(mu_i, nu_j, W_ij)`` returns A's (i, j) term;
-    ``mu`` and ``nu`` are tuples of arrays whose LAST axis is μ and ν (the ψ legs, the first of
-    each the decode's own); ``W_R`` is the rank's (μ_loc, ν_loc, kx, ky, kz) tile and
-    ``w_layout`` the route's view of a block of it (:func:`_w_layout`).
-
-    ``plan = ((bm, nm), (bn, nn))`` from :func:`plan_w_blocks`.  The whole tile (one block) is
-    the unblocked program itself: ``W_R`` laid out once per call, outside the trial scan, and
-    ``block`` on the whole legs.  Otherwise a ``lax.scan`` over ν blocks carries the
-    (c, v, nk) partial and a nested ``lax.scan`` over μ blocks carries A_j, both
-    ``unroll=1``: one compiled body whatever the block count (13 x 13 per trial at CrI3
-    30x30, N_μ 3000, P4, growing as N_μ²/P), each block's ``W_R`` slice
-    (:func:`_w_block`) laid out inside its step.  The last block of an axis is clamped and its
-    shared rows zeroed in every leg (:func:`_take_block`), so no operand is padded.
+    On ``outer`` and ``xla`` (which materialize ``T``/``U``), the innermost ``lax.scan``
+    over trials uses ``unroll=1`` so ONLY ONE ``T``/``U`` block is alive at a time.
+    For very large ``n_trials``, trials are tiled into byte-driven batches ``bt`` via
+    ``runtime.tiles.tile_units`` so ``A_j`` and legs never exceed half of ``TILE_BYTES``.
     """
     (bm, nm), (bn, nn) = plan
-    if nm * nn == 1:
-        W = w_layout(W_R)                          # once per call, outside the trial scan
-        return lambda mu, nu, block, sqrt_nk: _decode_v(block(mu, nu, W), nu[0], sqrt_nk)
     mu_loc, nu_loc = int(W_R.shape[0]), int(W_R.shape[1])
+    nk = int(np.prod(W_R.shape[2:]))
 
-    def wterm(mu, nu, block, sqrt_nk):
-        nk, n_c, ns = (int(n) for n in mu[0].shape[:3])
+    def wterm(xs_full, mu, nu, sqrt_nk):
+        n_trials = int(xs_full[0].shape[0])
+        _, n_c, ns = (int(n) for n in mu[0].shape[:3])
         n_v = int(nu[0].shape[1])
+        r_inv_tda = (not coupling) and (n_v <= n_c)
 
-        def nu_step(WX, j):
-            nu_j, n0 = _take_block(nu, j, bn, nu_loc)
+        # Byte-driven trial batch cap (fits half of TILE_BYTES for A_j + fused legs).
+        leg_bytes = 4 * -(-rank // 4) * (bm + bn) if route_name == "fused" else 0
+        per_trial = 16 * nk * ns * (n_c * bn + leg_bytes)
+        bt_fit = tiles.tile_units(2 * per_trial, n_trials, floor=1)
+        n_tbatches = -(-n_trials // bt_fit)
+        bt = -(-n_trials // n_tbatches)
 
-            def mu_step(A, i):
-                mu_i, m0 = _take_block(mu, i, bm, mu_loc)
-                W_ij = w_layout(_w_block(W_R, m0, n0, bm, bn))
-                return A + _rank_partial(block(mu_i, nu_j, W_ij)), None
+        # Single-trial block callables for the outer / xla routes (keeps 1 T/U alive).
+        if route_name != "fused":
+            block_AB, block_A = _pair_blocks(
+                route_name, conv, None, kconv, None, cast_real_w=cast_real_w)
+            single_block = block_AB if coupling else block_A
 
-            A0 = mark_varying(jnp.zeros((nk, n_c, ns, bn), mu[0].dtype), ("x", "y"))
-            A, _ = lax.scan(mu_step, A0, jnp.arange(nm), unroll=1)
-            return WX + _decode_v(A, nu_j[0], sqrt_nk), None
+        def _eval_block_outer_or_xla(xs_batch, mu_i, nu_j, W_ij):
+            if route_name == "outer" and not coupling:
+                # Hoist the trial-invariant leg out of the trial scan.
+                if n_v <= n_c:
+                    R_inv = nu_j[0]
+                    def _t_step(_, X_b):
+                        L_b = jnp.einsum("kctM,cvk->ktMv", mu_i[0], X_b)
+                        return None, _rank_partial(_decode_tm(conv(L_b, R_inv, W_ij, conj_r=True), mu_i[0]))
+                    _, A_ij = lax.scan(_t_step, None, xs_batch[0], unroll=1)
+                    return A_ij
+                L_inv = jnp.moveaxis(mu_i[0], 1, -1)
+                def _t_step(_, X_b):
+                    R_b = jnp.einsum("kvsN,cvk->kcsN", jnp.conj(nu_j[0]), X_b)
+                    return None, _rank_partial(_decode_tm(conv(L_inv, R_b, W_ij, conj_r=False), mu_i[0]))
+                _, A_ij = lax.scan(_t_step, None, xs_batch[0], unroll=1)
+                return A_ij
 
-        WX0 = mark_varying(jnp.zeros((n_c, n_v, nk), mu[0].dtype), ("x", "y"))
-        WX, _ = lax.scan(nu_step, WX0, jnp.arange(nn), unroll=1)
-        return WX
+            def _t_step(_, xs_b):
+                return None, _rank_partial(single_block(xs_b, mu_i, nu_j, W_ij))
+            _, A_ij = lax.scan(_t_step, None, xs_batch, unroll=1)
+            return A_ij
+
+        def _run_batch(xs_batch):
+            if nm * nn == 1:
+                W = w_layout(W_R)
+                if route_name == "fused":
+                    prep, apply = fused
+                    pc_t = prep(mu[0])
+                    if coupling:
+                        A_b = _fused_block_batch_AB(fused, xs_batch, mu, nu, W, pc_t)
+                    else:
+                        inv = (apply.prep_r(nu[0]) if r_inv_tda
+                               else apply.prep_l(jnp.moveaxis(mu[0], 1, -1)))
+                        A_b = _fused_block_batch_A(fused, xs_batch, mu, nu, W, pc_t, inv_leg=inv)
+                else:
+                    A_b = _eval_block_outer_or_xla(xs_batch, mu, nu, W)
+                return _decode_v_batch(A_b, nu[0], sqrt_nk)
+
+            def nu_step(WX, j):
+                nu_j, n0 = _take_block(nu, j, bn, nu_loc)
+                rr_inv = (fused[1].prep_r(nu_j[0])
+                          if (route_name == "fused" and r_inv_tda) else None)
+
+                def mu_step(A_j, i):
+                    mu_i, m0 = _take_block(mu, i, bm, mu_loc)
+                    W_ij = w_layout(_w_block(W_R, m0, n0, bm, bn))
+                    if route_name == "fused":
+                        pc_t = fused[0](mu_i[0])
+                        if coupling:
+                            A_ij = _fused_block_batch_AB(fused, xs_batch, mu_i, nu_j, W_ij, pc_t)
+                        elif r_inv_tda:
+                            A_ij = _fused_block_batch_A(
+                                fused, xs_batch, mu_i, nu_j, W_ij, pc_t, inv_leg=rr_inv)
+                        else:
+                            lr_inv = fused[1].prep_l(jnp.moveaxis(mu_i[0], 1, -1))
+                            A_ij = _fused_block_batch_A(
+                                fused, xs_batch, mu_i, nu_j, W_ij, pc_t, inv_leg=lr_inv)
+                    else:
+                        A_ij = _eval_block_outer_or_xla(xs_batch, mu_i, nu_j, W_ij)
+                    return A_j + A_ij, None
+
+                A0 = mark_varying(jnp.zeros((int(xs_batch[0].shape[0]), nk, n_c, ns, bn), mu[0].dtype),
+                                  ("x", "y"))
+                A_j, _ = lax.scan(mu_step, A0, jnp.arange(nm), unroll=1)
+                return WX + _decode_v_batch(A_j, nu_j[0], sqrt_nk), None
+
+            WX0 = mark_varying(jnp.zeros((int(xs_batch[0].shape[0]), n_c, n_v, nk), mu[0].dtype),
+                               ("x", "y"))
+            WX, _ = lax.scan(nu_step, WX0, jnp.arange(nn), unroll=1)
+            return WX
+
+        if n_tbatches == 1:
+            return _run_batch(xs_full)
+
+        def tb_step(WX_all, tb):
+            b0 = jnp.minimum(tb * bt, n_trials - bt)
+            xs_tb = tuple(lax.dynamic_slice_in_dim(a, b0, bt, axis=0) for a in xs_full)
+            out_tb = _run_batch(xs_tb)
+            return lax.dynamic_update_slice_in_dim(WX_all, out_tb, b0, axis=0), None
+
+        WX_init = mark_varying(jnp.zeros((n_trials, n_c, n_v, nk), mu[0].dtype), ("x", "y"))
+        WX_all, _ = lax.scan(tb_step, WX_init, jnp.arange(n_tbatches), unroll=1)
+        return WX_all
     return wterm
 
 
@@ -777,6 +1006,36 @@ def _make_v_term(mesh_xy, pair: bool):
                          out_specs=xspec, check_vma=False)
 
 
+def _make_head_term(mesh_xy, pair: bool):
+    """The cell-averaged exchange head on the transition layout ``P(None, 'x', 'y', None)``.
+
+    ``D_head`` ``(nk, c, v, 3)`` is sharded across ``('x', 'y')`` exactly like ``M`` and ``X``,
+    so both encode and decode are rank-local contractions and the only collective is one
+    ``ordered_psum`` over ``('x', 'y')`` of the tiny ``(b, 3)`` Cartesian channel vector.
+    """
+    xspec = P(None, "x", "y", None)
+
+    def _tda(X, D_head, M_head, enc, dec):
+        Sh = ordered_psum(jnp.einsum("kcva,bcvk->ba", jnp.conj(D_head), X), ("x", "y")) * enc
+        Uh = Sh @ M_head.astype(Sh.dtype).T
+        return jnp.einsum("kcva,ba->bcvk", D_head, Uh) * dec
+
+    def _pair(X, Xb, sc, D_head, M_head, enc, dec):
+        Sh = (jnp.einsum("kcva,bcvk->ba", jnp.conj(D_head), X)
+              + sc[:, None] * jnp.einsum("kcva,bcvk->ba", D_head, Xb))
+        Sh = ordered_psum(Sh, ("x", "y")) * enc
+        Uh = Sh @ M_head.astype(Sh.dtype).T
+        return jnp.einsum("kcva,ba->bcvk", D_head, Uh) * dec
+
+    if pair:
+        return _shard_map_fn(_pair, mesh=mesh_xy,
+                             in_specs=(xspec, xspec, P(), xspec, P(), P(), P()),
+                             out_specs=xspec, check_vma=False)
+    return _shard_map_fn(_tda, mesh=mesh_xy,
+                         in_specs=(xspec, xspec, P(), P(), P()),
+                         out_specs=xspec, check_vma=False)
+
+
 def _make_w(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, coupling: bool = False,
             partner: bool = False):
     """The screened direct term as ONE ``shard_map`` over ('x', 'y'): the body of
@@ -797,80 +1056,43 @@ def _make_w(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, coupling: bool = Fal
     # the band rank K (decided at trace time, announced once), else the local
     # k-leading factory on an XLA-built T; one call per trial.
     kconv = make_local_kconv_klead(mesh_xy, (nkx, nky, nkz), norm="ortho")
+    cast_real_w = kconv_backend(mesh_xy, (nkx, nky, nkz)) != "xla"
     outer_route = _make_outer_router(mesh_xy, (nkx, nky, nkz))
 
-    def _blocks(X, k_rank, mu, nu, W_R, operand_dtypes):
-        """Route, block plan and the two block callables of one trace."""
+    def _blocks(k_rank, mu, nu, W_R, operand_dtypes, *, is_coupling: bool):
+        """Route, block plan and the inverted block-outer / trial-inner callable."""
         psi_c_X = mu[0]
         name, conv, fused = _w_route(outer_route, k_rank, mesh_xy, (nkx, nky, nkz), psi_c_X.shape[1],
             operand_dtypes=operand_dtypes)
         plan = _w_plan(name, k_rank, W_R, mu, nu)
-        wterm = _blocked_w_term(plan, W_R, _w_layout(name))
-        whole = plan[0][1] * plan[1][1] == 1
-        return wterm, _pair_blocks(name, conv, fused, kconv,
-                                   fused[0](psi_c_X) if name == "fused" and whole else None)
+        return _blocked_w_term(
+            plan, W_R, _w_layout(name), route_name=name, rank=k_rank,
+            conv=conv, fused=fused, kconv=kconv, coupling=is_coupling,
+            cast_real_w=cast_real_w)
 
-    # ── W term: one shard_map over ('x','y'); body = scan over the trial axis ──
+    # ── W term: one shard_map over ('x','y'); (ν_block, μ_block) outer, trial batch inner ──
     def _w_stack(X, psi_c_X, psi_v_Y, W_R):
-        # Local shards: X (n_trials, c_loc, v_loc, nk); psi_c_X (nk, c_full, ns,
-        # μ_loc); psi_v_Y (nk, v_full, ns, ν_loc); W_R (μ_loc, ν_loc, kx,ky,kz).
-        # sqrt_nk follows the input dtype (fp32/fp64) — drop-in for fp32 GMRES.
-        # DTYPE SEAM: this whole W-term inherits X's dtype, so a complex64 matvec
-        # would halve the 655 MB T-tensor and every one of its ~4 HBM round-trips
-        # (the audit's measured ~2× bandwidth lever, JOINT_FINDINGS §4). It is
-        # DELIBERATELY left at complex128 (no c64 here) per owner decision
-        # (2026-07-16).
         sqrt_nk = jnp.sqrt(jnp.asarray(nk, dtype=X.real.dtype))
-
-        # The route (outer load fused / stored U, or XLA T), then its (μ, ν) block plan:
-        # both decided at trace time from the shapes and announced once.
         rank = min(psi_c_X.shape[1], psi_v_Y.shape[1])
         mu, nu = (psi_c_X,), (psi_v_Y,)
-        wterm, (_, block) = _blocks(
-            X, rank, mu, nu, W_R, (X.dtype, psi_c_X.dtype, psi_v_Y.dtype, W_R.dtype))
-
-        def _body(carry, X_b):                       # X_b: (c_full, v_full, nk)
-            # NO COLLECTIVE IN THIS BODY (survey_C §C1): X_b arrives whole, and
-            # every block's decode returns this rank's (μ_loc, ν_loc) partial.
-            return carry, wterm(mu, nu, partial(block, (X_b,)), sqrt_nk)
-
-        # Once per block of trials: gather, scan, reduce once.  The partial the
-        # scan stacks is (n_trials, c, v, nk), X-sized, never a T-class buffer.
-        _, WX = lax.scan(_body, None, _gather_trial_block(X), unroll=1)
+        wterm = _blocks(
+            rank, mu, nu, W_R, (X.dtype, psi_c_X.dtype, psi_v_Y.dtype, W_R.dtype),
+            is_coupling=False)
+        X_full = _gather_trial_block(X)
+        WX = wterm((X_full,), mu, nu, sqrt_nk)
         return _scatter_trial_block(WX, mesh_xy)
 
     def _w_pair(X, Yc, sc, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, W_R):
-        # Local shards: X (n_trials, c_loc, v_loc, nk); psi_*_X (…, μ_loc);
-        # psi_*_Y (…, ν_loc); W_R (μ_loc, ν_loc, kx, ky, kz).  ``Yc`` is None
-        # without ``partner``.
         sqrt_nk = jnp.sqrt(jnp.asarray(nk, dtype=X.real.dtype))
-
-        # ONE block-level gather, hoisted OUT of the scan: both encodes take
-        # the whole trial block, and Xb = conj(X) is formed locally from it
-        # (conj commutes with the gather exactly, so this is the same array
-        # a second gather of Xb would deliver).  No collective runs per trial.
-        # With ``partner`` the antiresonant block is its own input: a second
-        # gather of an X-class block.
         X_full = _gather_trial_block(X)                     # (b, c, v, nk)
         Xb_full = jnp.conj(X_full) if Yc is None else _gather_trial_block(Yc)
-
-        # THE FUSION.  T^A and T^B have identical shape AND identical sharding
-        # (the B encode swaps legs, not layouts), so their sum needs no collective
-        # and no reshard; conv and decode are linear, so one chain serves both
-        # blocks.  On the outer-product load (BSEMAX) the fused chain concatenates
-        # the two blocks' legs along K, so ONE convolution call forms T_A + s T_B in
-        # shared memory.
         rank = min(psi_c_X.shape[1], psi_v_Y.shape[1])
         mu, nu = (psi_c_X, psi_v_X), (psi_v_Y, psi_c_Y)
-        wterm, (block_AB, _) = _blocks(
-            X, 2 * rank, mu, nu, W_R,
-            (X.dtype, psi_c_X.dtype, psi_c_Y.dtype, psi_v_X.dtype, psi_v_Y.dtype, W_R.dtype))
-
-        def _body_fused(carry, xs):
-            return carry, wterm(mu, nu, partial(block_AB, xs), sqrt_nk)
-
-        # The sign rides the scan with its trial: one call may mix s = +1 and -1.
-        _, WX = lax.scan(_body_fused, None, (X_full, Xb_full, sc), unroll=1)
+        wterm = _blocks(
+            2 * rank, mu, nu, W_R,
+            (X.dtype, psi_c_X.dtype, psi_c_Y.dtype, psi_v_X.dtype, psi_v_Y.dtype, W_R.dtype),
+            is_coupling=True)
+        WX = wterm((X_full, Xb_full, sc), mu, nu, sqrt_nk)
         return _scatter_trial_block(WX, mesh_xy)
 
     xspec = P(None, "x", "y", None)
@@ -924,9 +1146,10 @@ def _build_applier(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, kernel: str,
     sh = make_bse_shardings(mesh_xy)
     rep = NamedSharding(mesh_xy, P())
     nk = nkx * nky * nkz
-    # The screened direct term: one shard_map, a scan over trials.
+    # The screened direct term: one shard_map, (ν_block, μ_block) outer, trial batch inner.
     w_term = _make_w(mesh_xy, nkx, nky, nkz, coupling=coupling, partner=partner) if include_W else None
     v_term = _make_v_term(mesh_xy, pair=coupling)
+    head_term = _make_head_term(mesh_xy, pair=coupling) if head_tensor else None
 
     def _apply(X, Yc, s, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c, eps_v, W_R, V_q0, M, Mb,
                D_head, M_head, w=None, wb=None):
@@ -974,22 +1197,16 @@ def _build_applier(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, kernel: str,
             VX = v_term(X, M, V_q0, w_x / sqrt_nk, 1.0 / sqrt_nk)
 
         if head_tensor:
-            # ── Head term: the SAME contraction with (D_head, M_head) in
-            #    place of (M, V_q0, M).  Three Cartesian components stand
-            #    where μ stood, so this is three inner products per trial
-            #    vector and a 3x3 — free next to everything above.  The
-            #    conjugation follows the V term's exactly, and must: the
-            #    encode leg carries the conjugated vertex.
-            # D_head = conj(d), so conj(D_head) is the bare dipole and the
-            # two legs read exactly as the encode / decode M do above; the
-            # antiresonant encode reads conj(d) = D_head (pair docstring).
-            Sh = jnp.einsum("kcva,bcvk->ba", jnp.conj(D_head), X)
+            # ── Head term: transition-sharded D_head on P(None, 'x', 'y', None)
+            #    with local contraction + ordered_psum(('x', 'y')) on (b, 3).
+            #    D_head = conj(d), so conj(D_head) is the bare dipole on the
+            #    resonant encode and D_head on the antiresonant encode.
+            D_head = lax.with_sharding_constraint(D_head, sh.M)
+            M_head = lax.with_sharding_constraint(M_head, rep)
             if coupling:
-                Sh = Sh + sc[:, None] * jnp.einsum("kcva,bcvk->ba", D_head, Xb)
-            Sh = Sh / sqrt_nk * w_x
-            Uh = Sh @ M_head.astype(Sh.dtype).T                   # U_a = M_ab S_b
-            HX = jnp.einsum("kcva,ba->bcvk", D_head, Uh)
-            VX = VX + lax.with_sharding_constraint(HX, sh.X) / sqrt_nk
+                VX = VX + head_term(X, Xb, sc, D_head, M_head, w_x / sqrt_nk, 1.0 / sqrt_nk)
+            else:
+                VX = VX + head_term(X, D_head, M_head, w_x / sqrt_nk, 1.0 / sqrt_nk)
 
         if not include_W:
             if occupations:
@@ -1007,8 +1224,9 @@ def _build_applier(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, kernel: str,
             return D_term + w_scale * (VX - WX)
         return D_term + VX - WX
 
-    # D_head / M_head are small and replicated: three Cartesian channels over
-    # (k, c, v) and a 3x3.  No mesh axis to tile them on.
+    # D_head is transition-sharded P(None, 'x', 'y', None) inside head_term (constrained
+    # via sh.M); keeping in_shardings None accepts both pre-sharded sh.M operands (zero
+    # communication, zero replication) and legacy replicated callers (local slice).
     head = (None, None) if head_tensor else ()
     n_head = len(head)
     # The occupation weights: transition-tiled like the diagonal.
@@ -1023,6 +1241,9 @@ def _build_applier(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, kernel: str,
         weights = tuple(extra[n_head:]) + (None,) * (2 - len(occ))
         return (tuple(extra[:n_head]) if head_tensor else (None, None)) + weights
 
+    def _wrap(jitted, w_idx):
+        return _BseApplier(jitted, mesh_xy, w_idx) if include_W else jitted
+
     if not coupling:
         def _matvec(X, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c, eps_v, W_R, V_q0, M, *extra):
             return _apply(X, None, None, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c, eps_v, W_R,
@@ -1030,9 +1251,9 @@ def _build_applier(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, kernel: str,
 
         # psi_c_Y / psi_v_X are not read (the coupling block's legs): unconstrained,
         # so a TDA payload may pass None for them (the loader's coupling_legs=False).
-        return jax.jit(_matvec, in_shardings=(sh.X, sh.psi_x, None, None, sh.psi_y,
-                                              sh.eps, sh.eps, sh.W, sh.V, sh.M) + head + occ,
-                       out_shardings=sh.X)
+        return _wrap(jax.jit(_matvec, in_shardings=(sh.X, sh.psi_x, None, None, sh.psi_y,
+                                                    sh.eps, sh.eps, sh.W, sh.V, sh.M) + head + occ,
+                             out_shardings=sh.X), 7)
 
     operands = (sh.psi_x, sh.psi_y, sh.psi_x, sh.psi_y, sh.eps, sh.eps, sh.W, sh.V, sh.M)
     if partner:
@@ -1041,14 +1262,15 @@ def _build_applier(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, kernel: str,
             return _apply(X, Yc, s, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c, eps_v, W_R,
                           V_q0, M, Mb, *_tail(extra))
 
-        return jax.jit(_couple, in_shardings=(sh.X, sh.X, rep) + operands + (sh.M,) + head + occ,
-                       out_shardings=sh.X)
+        return _wrap(jax.jit(_couple, in_shardings=(sh.X, sh.X, rep) + operands + (sh.M,) + head + occ,
+                             out_shardings=sh.X), 9)
 
     def _pair(X, s, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c, eps_v, W_R, V_q0, M, *extra):
         return _apply(X, None, s, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c, eps_v, W_R,
                       V_q0, M, M, *_tail(extra))
 
-    return jax.jit(_pair, in_shardings=(sh.X, rep) + operands + head + occ, out_shardings=sh.X)
+    return _wrap(jax.jit(_pair, in_shardings=(sh.X, rep) + operands + head + occ,
+                         out_shardings=sh.X), 8)
 
 
 def make_w_term(mesh_xy: Mesh, nkx: int, nky: int, nkz: int):
