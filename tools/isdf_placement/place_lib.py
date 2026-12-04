@@ -55,6 +55,26 @@ def _project(pl, pr, w):
     return (a @ jnp.conj(pr.reshape(pr.shape[0], -1)).T).reshape(w.shape[0], pl.shape[0], pr.shape[0])
 
 
+def draw_xi(ctx, qs, n_rand=32, n_det=1, seed=0, weight="coulomb"):
+    """Probe amplitudes on the pair sphere, sqrt(weight) folded in: ``xi (nq, n_rand + n_det, ng)`` complex
+    (deterministic probes first), with ``(v, live, top)`` as ``Probes._v``, ``_live``, ``_top``."""
+    live = np.asarray(ctx.live)[qs]
+    v = np.asarray(ctx.vq)[qs] if weight == "coulomb" else live.copy()
+    top = np.argsort(-v, axis=1)[:, :n_det]
+    nq, ng = v.shape
+    rng = np.random.default_rng(int(seed) + 777)
+    xi = np.zeros((nq, n_rand + n_det, ng), complex)
+    if n_rand:
+        ph = np.exp(2j * np.pi * rng.random((nq, n_rand, ng))) / np.sqrt(n_rand)
+        ph = ph * live[:, None, :]
+        for j in range(nq):
+            ph[j][:, top[j]] = 0.0
+        xi[:, n_det:] = ph
+    for j in range(nq):
+        xi[j, np.arange(n_det), top[j]] = 1.0
+    return xi * np.sqrt(v)[:, None, :], v, live, top
+
+
 class Probes:
     """Probes of the Coulomb tensor projected onto the pairs.  See the module docstring for conventions.
 
@@ -73,26 +93,12 @@ class Probes:
         self.ctx, self.n_rand, self.n_det, self.weight, self.batch = ctx, int(n_rand), int(n_det), weight, batch
         self.qs = list(range(len(ctx.qs))) if q_subset is None else [int(q) for q in q_subset]
         self.n_probe = self.n_rand + self.n_det
-        live = np.asarray(ctx.live)[self.qs]
-        self._v = np.asarray(ctx.vq)[self.qs] if weight == "coulomb" else live.copy()   # (nq, ng), 0 on pads
-        self._live = live
-        self._top = np.argsort(-self._v, axis=1)[:, :self.n_det]                        # deterministic slots
         self.t_project = 0.0
         self.draw(seed)
 
     def draw(self, seed):
-        nq, ng = self._v.shape
-        rng = np.random.default_rng(int(seed) + 777)
-        xi = np.zeros((nq, self.n_probe, ng), complex)
-        if self.n_rand:
-            ph = np.exp(2j * np.pi * rng.random((nq, self.n_rand, ng))) / np.sqrt(self.n_rand)
-            ph = ph * self._live[:, None, :]
-            for j in range(nq):
-                ph[j][:, self._top[j]] = 0.0
-            xi[:, self.n_det:] = ph
-        for j in range(nq):
-            xi[j, np.arange(self.n_det), self._top[j]] = 1.0
-        self.xi = xi * np.sqrt(self._v)[:, None, :]
+        self.xi, self._v, self._live, self._top = draw_xi(
+            self.ctx, self.qs, self.n_rand, self.n_det, seed, self.weight)
         t0 = time.time()
         ctx = self.ctx
         nk, nl = ctx.wfn.nk, ctx.nl
@@ -263,7 +269,11 @@ def trace_v(ctx: og.FitContext, chunk=4, k_tf=None):
     """Exact diagonal sums of the Coulomb tensor, one pass over the pairs (cached on the context and in $D/cache/trv_<wfn dir>_<windows>.npz):
     ``all[q, k, m] = sum_{n in R} V_q[(k m n), (k m n)]`` and ``occ[q, k, m]`` (n occupied), pair sphere, bohr."""
     import os
-    cache = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "cache",
+    cache_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "cache")
+    if not os.path.isdir(cache_dir):
+        cache_dir = os.path.join(os.environ.get("TMPDIR", "/tmp"), "isdf_placement_cache")
+        os.makedirs(cache_dir, exist_ok=True)
+    cache = os.path.join(cache_dir,
                          f"trv_{os.path.basename(os.path.dirname(ctx.wfn.path))}_L{ctx.nl}_R{ctx.nb}_occ{ctx.nocc}"
                          + ("" if k_tf is None else f"_ktf{k_tf:g}") + ".npz")
     attr = "_trv" if k_tf is None else "_trv_s"

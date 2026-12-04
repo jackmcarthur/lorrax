@@ -69,9 +69,10 @@ def proc_start():
         return _T[0][1]
 
 
+import runtime
+
 mesh = None
 if a.ranks:                                             # above the first ``import jax``
-    import runtime
     mesh = runtime.initialize_communicator_stack(platform="gpu").mesh
 import threading
 

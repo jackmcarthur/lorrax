@@ -33,6 +33,7 @@ import jax
 import jax.numpy as jnp
 
 import offgrid_lib as og
+import place_fast as pf
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -85,25 +86,46 @@ class OrbitParam:
         self.orbit = np.repeat(np.arange(self.n_rep), self.n_per)
         op_of = np.concatenate(img_ops)
         rinv_pt = np.asarray(Rinv)[op_of].astype(float)
+        self._rinv_pt = rinv_pt
         self.base = np.einsum("pij,pj->pi", rinv_pt, self.reps0[self.orbit]) + (np.asarray(tau)[op_of] + np.concatenate(img_shift))
         dims = [b.shape[1] for b in bases]
         self.n_free = int(sum(dims))
         self.var_orbit = np.repeat(np.arange(self.n_rep), dims)
         self.var_dim = np.repeat(dims, dims)
-        m = len(self.orbit)
-        J = np.zeros((m, 3, self.n_free))
-        col0 = np.concatenate([[0], np.cumsum(dims)])
-        for p in range(m):
-            r = self.orbit[p]
-            J[p, :, col0[r]:col0[r + 1]] = rinv_pt[p] @ bases[r]
-        self.J = J.reshape(3 * m, self.n_free)
+        self._b_pad = np.zeros((self.n_rep, 3, 3))
+        var_pos = []
+        for r, b in enumerate(bases):
+            d = b.shape[1]
+            self._b_pad[r, :, :d] = b
+            var_pos.extend(3 * r + k for k in range(d))
+        self._var_pos = np.asarray(var_pos, dtype=np.intp)
+        self._J_cache = None
         self.n_special = int(np.sum(self.n_per < self.n_sym))
 
+    @property
+    def J(self):
+        if self._J_cache is None:
+            m = len(self.orbit)
+            dims = np.bincount(self.var_orbit, minlength=self.n_rep)
+            J = np.zeros((m, 3, self.n_free))
+            col0 = np.concatenate([[0], np.cumsum(dims)])
+            for p in range(m):
+                r = self.orbit[p]
+                J[p, :, col0[r]:col0[r + 1]] = self._rinv_pt[p] @ self._b_pad[r, :, :dims[r]]
+            self._J_cache = J.reshape(3 * m, self.n_free)
+        return self._J_cache
+
     def points(self, t):
-        return self.base + (self.J @ np.asarray(t, float)).reshape(-1, 3)
+        dt = np.zeros(self.n_rep * 3, float)
+        dt[self._var_pos] = np.asarray(t, float)
+        drep = np.einsum("rij,rj->ri", self._b_pad, dt.reshape(self.n_rep, 3))
+        return self.base + np.einsum("pij,pj->pi", self._rinv_pt, drep[self.orbit])
 
     def pull(self, g_pts):
-        return self.J.T @ np.asarray(g_pts, float).ravel()
+        g_loc = np.einsum("pji,pj->pi", self._rinv_pt, np.asarray(g_pts, float))
+        g_rep = np.zeros((self.n_rep, 3), float)
+        np.add.at(g_rep, self.orbit, g_loc)
+        return np.einsum("rij,ri->rj", self._b_pad, g_rep).ravel()[self._var_pos]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -187,7 +209,7 @@ def optimise_sym(obj, pts0, orbit_id, sym, avec, maxiter=20, snaps=(), verbose=T
     nfev, t_hess, n_hess = 0, 0.0, 0
 
     def fg(t):
-        v, gp = obj.value_and_grad(jnp.asarray(sp.points(t)))
+        v, gp = obj.value_and_grad(sp.points(t))
         return float(v), sp.pull(np.asarray(gp, float))
 
     def model(t, g):
@@ -263,37 +285,51 @@ def lbfgs_sym(obj, pts0, orbit_id, sym, avec, maxiter=80, snaps=(), verbose=True
     state = dict(nfev=0, it=0)
     snap = {}
     if hess is None:
-        Li = np.eye(sp.n_free)
+        Li = None
     else:
         H = 0.5 * (np.asarray(hess) + np.asarray(hess).T)
         w, v = np.linalg.eigh(H)
         Li = v / np.sqrt(np.maximum(w, 1e-3 * w[-1]))                # t = Li z ; H_z = Li^T H Li = 1
 
+    z0 = np.zeros(sp.n_free)
+    cached0 = None
+
+    def to_t(z):
+        return z if Li is None else Li @ z
+
     def fun(z):
-        v_, gp = obj.value_and_grad(jnp.asarray(sp.points(Li @ z)))
+        nonlocal cached0
+        if cached0 is not None and np.array_equal(z, z0):
+            out0 = cached0
+            cached0 = None
+            return out0
+        v_, gp = obj.value_and_grad(sp.points(to_t(z)))
         state["nfev"] += 1
         state["last"] = float(v_)
-        return float(v_), Li.T @ sp.pull(np.asarray(gp, float))
+        g_t = sp.pull(np.asarray(gp, float))
+        return float(v_), (g_t if Li is None else Li.T @ g_t)
 
     def cb(zk):
         state["it"] += 1
         hist.append((state["it"], state["nfev"], state["last"]))
         if state["it"] in snaps:
-            snap[state["it"]] = dict(pts=sp.points(Li @ zk) % 1.0, seconds=time.time() - t0, nfev=state["nfev"], j=state["last"])
+            snap[state["it"]] = dict(pts=sp.points(to_t(zk)) % 1.0, seconds=time.time() - t0, nfev=state["nfev"], j=state["last"])
         if stop and state["it"] >= stop[0] and hist[-1 - stop[0]][2] - state["last"] < stop[1] * state["last"]:
             state["z"] = np.array(zk)
             raise _Stop
 
-    j0 = fun(np.zeros(sp.n_free))[0]
+    v0, g0 = fun(z0)
+    j0 = v0
+    cached0 = (v0, g0)
     hist = [(0, 1, j0)]
     try:
-        res = minimize(fun, np.zeros(sp.n_free), jac=True, method="L-BFGS-B", callback=cb,
+        res = minimize(fun, z0, jac=True, method="L-BFGS-B", callback=cb,
                        options=dict(maxiter=maxiter, maxcor=maxcor, ftol=1e-12, gtol=1e-12))
     except _Stop:
         from scipy.optimize import OptimizeResult
         res = OptimizeResult(x=state["z"], fun=state["last"], nit=state["it"],
                              message=f"STOP: relative decrease of J over {stop[0]} iterations below {stop[1]}")
-    pts = sp.points(Li @ res.x) % 1.0
+    pts = sp.points(to_t(res.x)) % 1.0
     info = dict(j0=j0, j1=float(res.fun), nit=int(res.nit), nfev=state["nfev"], seconds=time.time() - t0, hist=hist,
                 n_rep=sp.n_rep, n_free=sp.n_free, n_special=sp.n_special, snaps=snap, message=str(res.message),
                 method=f"L-BFGS-B maxcor {maxcor}, metric {metric}, initial Hessian {'identity' if hess is None else 'given'}")
@@ -314,8 +350,8 @@ def fd_hessian(obj, sp, t, h=1e-3, verbose=False):
     for i in range(sp.n_free):
         e = np.zeros(sp.n_free)
         e[i] = h
-        gp = sp.pull(np.asarray(obj.value_and_grad(jnp.asarray(sp.points(t + e)))[1], float))
-        gm = sp.pull(np.asarray(obj.value_and_grad(jnp.asarray(sp.points(t - e)))[1], float))
+        gp = sp.pull(np.asarray(obj.value_and_grad(sp.points(t + e))[1], float))
+        gm = sp.pull(np.asarray(obj.value_and_grad(sp.points(t - e))[1], float))
         H[:, i] = (gp - gm) / (2 * h)
         if verbose and i % 10 == 0:
             print(f"      fd_hessian column {i} / {sp.n_free}", flush=True)
@@ -327,9 +363,92 @@ def _flat4(y):
     return jnp.transpose(y, (0, 2, 3, 1)).reshape(-1, y.shape[1])
 
 
-def _pair(a, b, ns, m):
-    """sum_{s s'} conj(a[s mu, s' nu]) b[s mu, s' nu] -> (M, M)."""
-    return jnp.sum((jnp.conj(a) * b).reshape(ns, m, ns, m), axis=(0, 2))
+_GN_KERNELS = {}
+
+
+def _gn_kernel(nl, nocc, lam_rel, inv_sqrt_n, g_bounds):
+    """Cached compiled Gauss-Newton Hessian kernel: hoisted psi4 + gram4 per k, lax.scan over q and k."""
+    key = (int(nl), int(nocc), float(lam_rel), float(inv_sqrt_n), tuple(g_bounds))
+    if key in _GN_KERNELS:
+        return _GN_KERNELS[key]
+
+    @jax.jit
+    def kernel(pts, c_psi, g_psi, k_psi, kq_sel, c_probe, Jr):
+        nk, nb, ns, _ = c_psi.shape
+        m = pts.shape[0]
+        nf = Jr.shape[2]
+        tables = og._phase_tables_1d(pts, g_bounds)
+        ek = jnp.exp((2j * jnp.pi) * (k_psi @ pts.T)) * inv_sqrt_n
+
+        def eval_psi4(a):
+            cg, g, ekk, kv = a
+            ph = og._phases_from_tables(g, ekk, tables, g_bounds)
+            gk = g.astype(pts.dtype) + kv[None, :]
+            dph = (2j * jnp.pi) * (gk[:, :, None] * ph[:, None, :])
+            ph4 = jnp.concatenate([ph[:, None, :], dph], axis=1).reshape(cg.shape[-1], 4 * m)
+            out = (cg.reshape(-1, cg.shape[-1]) @ ph4).reshape(nb, ns, 4, m)
+            return jnp.transpose(out, (2, 0, 1, 3))                  # (4, nb, ns, M)
+
+        x4 = jax.lax.map(eval_psi4, (c_psi, g_psi, ek, k_psi))
+        gl4, gr4, go4 = jax.lax.map(
+            lambda y: tuple(a.reshape(4, ns * m, 4, ns * m) for a in pf._gram_segments(_flat4(y), nl, nocc)), x4)
+        idx = jnp.arange(m)
+        P = lambda a, b: pf._pair(a, b, ns, m)
+        npr = c_probe.shape[1]
+        z_g = jnp.zeros((m, m), c_psi.dtype)
+        z_e = jnp.zeros((3, m, m), c_psi.dtype)
+        z_d = jnp.zeros((3, 3, m, m), c_psi.dtype)
+        z_b = jnp.zeros((npr, m), c_psi.dtype)
+
+        def one_q(acc_h, qa):
+            kq_row, c_q = qa
+
+            def one_k(acc, ka):
+                ik, kp, c_k = ka
+                gl, gr, go = gl4[ik], gr4[kp], go4[kp]
+                out = []
+                for g2 in (gr, go):
+                    G = P(gl[0, :, 0], g2[0, :, 0])
+                    E = jnp.stack([P(gl[a, :, 0], g2[0, :, 0]) + P(gl[0, :, 0], g2[a, :, 0]) for a in (1, 2, 3)])
+                    Dm = jnp.stack([jnp.stack([P(gl[a, :, b], g2[0, :, 0]) + P(gl[a, :, 0], g2[0, :, b])
+                                               + P(gl[0, :, b], g2[a, :, 0]) + P(gl[0, :, 0], g2[a, :, b])
+                                               for b in (1, 2, 3)]) for a in (1, 2, 3)])
+                    out += [G, E, Dm]
+                fr = x4[kp, 0].reshape(nb, ns * m)
+                t = (c_k.reshape(npr * nl, nb) @ fr).reshape(npr, nl, ns, m)
+                bk = jnp.einsum("msu,pmsu->pu", jnp.conj(x4[ik, 0, :nl]), t)
+                return tuple(u + v for u, v in zip(acc, tuple(out) + (bk,))), None
+
+            (G, E, Dm, Gd, Ed, Dd, b), _ = jax.lax.scan(
+                one_k, (z_g, z_e, z_d, z_g, z_e, z_d, z_b), (jnp.arange(nk), kq_row, jnp.moveaxis(c_q, 1, 0)))
+            g = 0.5 * (G + jnp.conj(G.T))
+            gd = 0.5 * (Gd + jnp.conj(Gd.T))
+            lam = lam_rel * jnp.real(jnp.trace(g)) / m
+            chol = jnp.linalg.cholesky(g.at[idx, idx].add(lam))
+            cs = lambda rhs: jax.scipy.linalg.solve_triangular(
+                chol, jax.scipy.linalg.solve_triangular(chol, rhs, lower=True), lower=True, trans="C")
+            a = cs(b.T)
+            W = jnp.conj(a) @ a.T
+            e_rhs = jnp.conj(jnp.transpose(E, (2, 0, 1))).reshape(m, 3 * m)
+            F = jnp.conj(jnp.transpose(cs(e_rhs).reshape(m, 3, m), (1, 2, 0)))  # F_a = E_a (G + lam)^-1
+            Eh = jnp.conj(jnp.transpose(E, (0, 2, 1)))
+            Edh = jnp.conj(jnp.transpose(Ed, (0, 2, 1)))
+            Fh = jnp.conj(jnp.transpose(F, (0, 2, 1)))
+            Tv = Dm - jnp.einsum("aij,bjk->abik", F, Eh)
+            FG = jnp.einsum("aij,jk->aik", F, gd)
+            Tx = (Dd - jnp.einsum("aij,bjk->abik", Ed, Fh) - jnp.einsum("aij,bjk->abik", F, Edh)
+                  + jnp.einsum("aij,bjk->abik", FG, Fh))
+            hv = 2 * jnp.real(W[None, None] * Tv)
+            hx = 2 * jnp.real(W[None, None] * Tx)
+            return (acc_h[0] + jnp.einsum("mai,abmn,nbj->ij", Jr, hv, Jr),
+                    acc_h[1] + jnp.einsum("mai,abmn,nbj->ij", Jr, hx, Jr)), None
+
+        zh = jnp.zeros((nf, nf), pts.dtype)
+        (Hv, Hx), _ = jax.lax.scan(one_q, (zh, zh), (kq_sel, c_probe))
+        return Hv, Hx
+
+    _GN_KERNELS[key] = kernel
+    return kernel
 
 
 def gn_hessian(ctx, probes, sp, pts, lam_rel=1e-9, occ_weight=0.5, verbose=False, parts=False):
@@ -343,77 +462,20 @@ def gn_hessian(ctx, probes, sp, pts, lam_rel=1e-9, occ_weight=0.5, verbose=False
         E_a[mu, nu]  = sum_P d_a rho_P(mu) conj(rho_P(nu)),   D_ab[mu, nu] = sum_P d_a rho_P(mu) conj(d_b rho_P(nu)),
 
     all from the band Grams of (psi, grad psi) at the points (16 blocks per window and k).  Cost: one (4 n_s M)^2
-    Gram per window and (q, k), 3 M right-hand sides and about 30 M^3 products per q.  Returns H (n_free, n_free)
-    [and with ``parts`` also (H_v, H_x) unweighted]."""
+    Gram per window and k (hoisted over q), one batched 3 M solve and about 30 M^3 products per q.  Returns
+    H (n_free, n_free) [and with ``parts`` also (H_v, H_x) unweighted]."""
     store, inv = ctx.store, 1.0 / np.sqrt(ctx.wfn.n_r)
-    nk, ns, nl, nocc = ctx.wfn.nk, ctx.wfn.ns, ctx.nl, ctx.nocc
-    kq_sel = np.asarray(ctx.kq)[probes.qs]
-    c = probes.c
+    kq_sel = jnp.asarray(np.asarray(ctx.kq)[probes.qs], jnp.int32)
     nv, nx = float(probes.norm.sum()), float(probes.norm_occ.sum())
-    wv, wx = (1.0 - occ_weight) / nv, occ_weight / nx
-    pts = jnp.asarray(pts, jnp.float64)
-    m = pts.shape[0]
-
-    def psi4(cc, g, k, p):
-        f = lambda q_: og._psi_points_one(cc, g, k, q_, inv)
-        out = [f(p)]
-        for a in range(3):
-            out.append(jax.jvp(f, (p,), (jnp.zeros_like(p).at[:, a].set(1.0),))[1])
-        return jnp.stack(out)                                        # (4, nb, ns, M)
-
-    def gram4(y):
-        f = _flat4(y)
-        return (f @ jnp.conj(f.T)).reshape(4, ns * m, 4, ns * m)
-
-    def blocks(xk, xkp, c_k):
-        gl, gr, go = gram4(xk[:, :nl]), gram4(xkp), gram4(xkp[:, :nocc])
-        P = lambda a, b: _pair(a, b, ns, m)
-        out = []
-        for g2 in (gr, go):
-            G = P(gl[0, :, 0], g2[0, :, 0])
-            E = jnp.stack([P(gl[a, :, 0], g2[0, :, 0]) + P(gl[0, :, 0], g2[a, :, 0]) for a in (1, 2, 3)])
-            Dm = jnp.stack([jnp.stack([P(gl[a, :, b], g2[0, :, 0]) + P(gl[a, :, 0], g2[0, :, b])
-                                       + P(gl[0, :, b], g2[a, :, 0]) + P(gl[0, :, 0], g2[a, :, b])
-                                       for b in (1, 2, 3)]) for a in (1, 2, 3)])
-            out += [G, E, Dm]
-        t = jnp.einsum("pmn,nsu->pmsu", c_k, xkp[0])
-        b = jnp.einsum("msu,pmsu->pu", jnp.conj(xk[0, :nl]), t)
-        return tuple(out) + (b,)
-
-    def solve(G, E, Dm, Gd, Ed, Dd, b):
-        g = 0.5 * (G + jnp.conj(G.T))
-        gd = 0.5 * (Gd + jnp.conj(Gd.T))
-        lam = lam_rel * jnp.real(jnp.trace(g)) / m
-        chol = jnp.linalg.cholesky(g + lam * jnp.eye(m, dtype=g.dtype))
-        cs = lambda rhs: jax.scipy.linalg.solve_triangular(
-            jnp.conj(chol.T), jax.scipy.linalg.solve_triangular(chol, rhs, lower=True), lower=False)
-        a = cs(b.T)                                                  # (M, P)
-        W = jnp.conj(a) @ a.T
-        F = jnp.stack([jnp.conj(cs(jnp.conj(E[i].T)).T) for i in range(3)])      # F_a = E_a (G + lam)^-1
-        Eh = jnp.conj(jnp.transpose(E, (0, 2, 1)))
-        Edh = jnp.conj(jnp.transpose(Ed, (0, 2, 1)))
-        Fh = jnp.conj(jnp.transpose(F, (0, 2, 1)))
-        Tv = Dm - jnp.einsum("aij,bjk->abik", F, Eh)
-        FG = jnp.einsum("aij,jk->aik", F, gd)
-        Tx = Dd - jnp.einsum("aij,bjk->abik", Ed, Fh) - jnp.einsum("aij,bjk->abik", F, Edh) + jnp.einsum("aij,bjk->abik", FG, Fh)
-        return 2 * jnp.real(W[None, None] * Tv), 2 * jnp.real(W[None, None] * Tx)
-
-    psi4_j, blocks_j, solve_j = jax.jit(psi4), jax.jit(blocks), jax.jit(solve)
-    x4 = [psi4_j(store.c[ik], store.g[ik], store.k[ik], pts) for ik in range(nk)]
+    pts_d = jnp.asarray(pts, jnp.float64)
+    m = pts_d.shape[0]
+    g_bounds = getattr(store, "_g_bounds", None) or og._g_bounds(store.g)
     Jr = jnp.asarray(sp.J.reshape(m, 3, sp.n_free))
-    red = jax.jit(lambda h: jnp.einsum("mai,abmn,nbj->ij", Jr, h, Jr))
-    Hv = Hx = 0.0
-    for j in range(len(kq_sel)):
-        acc = None
-        for ik in range(nk):
-            kp = int(kq_sel[j, ik])
-            o = blocks_j(x4[ik], x4[kp], c[j, :, ik])
-            acc = o if acc is None else tuple(u + w_ for u, w_ in zip(acc, o))
-        hv, hx = solve_j(*acc)
-        Hv = Hv + np.asarray(red(hv))
-        Hx = Hx + np.asarray(red(hx))
-        if verbose:
-            print(f"      gn_hessian q {j + 1} / {len(kq_sel)}", flush=True)
+    kernel = _gn_kernel(ctx.nl, ctx.nocc, lam_rel, inv, g_bounds)
+    Hv_d, Hx_d = kernel(pts_d, store.c, store.g, store.k, kq_sel, probes.c, Jr)
+    Hv, Hx = np.asarray(Hv_d), np.asarray(Hx_d)
+    if verbose:
+        print(f"      gn_hessian {len(probes.qs)} q done", flush=True)
     Hv, Hx = 0.5 * (Hv + Hv.T) / nv, 0.5 * (Hx + Hx.T) / nx
     H = (1.0 - occ_weight) * Hv + occ_weight * Hx
     return (H, Hv, Hx) if parts else H

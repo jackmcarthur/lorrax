@@ -121,6 +121,7 @@ class PsiG:
             g[ik, :n] = wfn.gvec(ik)
         self.c, self.g = jnp.asarray(c), jnp.asarray(g)
         self.k = jnp.asarray(wfn.kpts)
+        self._g_bounds = _g_bounds(g)
         self.grid = wfn.fft_grid
         self.n_r = wfn.n_r
 
@@ -145,18 +146,55 @@ def psi_on_grid(store: PsiG):
                       for ik in range(store.c.shape[0])])
 
 
+def _g_bounds(g):
+    """Static integer axis bounds ``(hx, hy, hz) = max |g|`` over all k and G."""
+    return tuple(int(x) for x in np.abs(np.asarray(g)).reshape(-1, 3).max(axis=0))
+
+
+def _phase_tables_1d(pts, bounds):
+    """1D plane-wave phase tables ``exp(2 pi i n u_a)`` for ``n in [-h_a, h_a]``: 3 arrays ``(2 h_a + 1, M)``."""
+    return tuple(
+        jnp.exp((2j * jnp.pi) * (jnp.arange(-h, h + 1, dtype=pts.dtype)[:, None] * pts[None, :, a]))
+        for a, h in enumerate(bounds)
+    )
+
+
+def _phases_from_tables(g, ek, tables, bounds):
+    """Assemble ``exp(2 pi i (k + G).u) = ek[None, :] * prod_a tables[a][g[:, a] + h_a] -> (n_G, M)``."""
+    ex, ey, ez = tables
+    hx, hy, hz = bounds
+    return ex[g[:, 0] + hx] * ey[g[:, 1] + hy] * ez[g[:, 2] + hz] * ek[None, :]
+
+
 @jax.jit
 def _psi_points_one(c, g, kvec, pts, inv_sqrt_n):
     """Exact psi at arbitrary fractional points: one (ng x M) phase matrix, one GEMM. (nb, ns, M)."""
     ph = jnp.exp(2j * jnp.pi * ((g.astype(jnp.float64) + kvec[None, :]) @ pts.T))   # (ng, M)
-    return jnp.einsum("bsg,gm->bsm", c, ph) * inv_sqrt_n
+    return (c.reshape(-1, c.shape[-1]) @ ph).reshape(c.shape[:2] + (pts.shape[0],)) * inv_sqrt_n
+
+
+@partial(jax.jit, static_argnames=("bounds",))
+def _psi_at_points_all(c, g, kvecs, pts, inv_sqrt_n, bounds):
+    """Exact psi at arbitrary fractional points for all k using 1D factored phase tables: (nk, nb, ns, M)."""
+    tables = _phase_tables_1d(pts, bounds)
+    ek = jnp.exp((2j * jnp.pi) * (kvecs @ pts.T)) * inv_sqrt_n
+    m = pts.shape[0]
+
+    def one_k(a):
+        cg, gk, ekk = a
+        ph = _phases_from_tables(gk, ekk, tables, bounds)
+        return (cg.reshape(-1, cg.shape[-1]) @ ph).reshape(cg.shape[:2] + (m,))
+
+    return jax.lax.map(one_k, (c, g, ek))
 
 
 def psi_at_points(store: PsiG, pts):
     pts = jnp.asarray(pts, jnp.float64)
-    inv = 1.0 / np.sqrt(store.n_r)
-    return jnp.stack([_psi_points_one(store.c[ik], store.g[ik], store.k[ik], pts, inv)
-                      for ik in range(store.c.shape[0])])                        # (nk, nb, ns, M)
+    bounds = getattr(store, "_g_bounds", None)
+    if bounds is None:
+        bounds = _g_bounds(store.g)
+        store._g_bounds = bounds
+    return _psi_at_points_all(store.c, store.g, store.k, pts, 1.0 / np.sqrt(store.n_r), bounds)
 
 
 def grid_points(grid):
@@ -186,17 +224,18 @@ def _pair_diag(l, r):
     return jnp.einsum("sta,sta->a", jnp.conj(dl), dr).real
 
 
+@partial(jax.jit, static_argnames=("nl",))
+def _gram_all_q_jit(x_mu, nl, kq):
+    nk, _, ns, m = x_mu.shape
+    flat = lambda y: jnp.transpose(y, (0, 2, 3, 1)).reshape(nk, ns * m, y.shape[1])
+    gram_k = lambda y: flat(y) @ jnp.conj(jnp.transpose(flat(y), (0, 2, 1)))
+    gl, gr = gram_k(x_mu[:, :nl]), gram_k(x_mu)
+    return jax.lax.map(lambda row: jnp.sum((jnp.conj(gl) * gr[row]).reshape(nk, ns, m, ns, m), axis=(0, 1, 3)), kq)
+
+
 def gram_all_q(x_mu, nl, kq):
     """Gram C C^dagger of the points for every q: (nq, M, M). ``x_mu (nk, nb, ns, M)``; L = bands [0, nl)."""
-    nk = x_mu.shape[0]
-    out = []
-    for iq in range(kq.shape[0]):
-        g = 0.0
-        for ik in range(nk):
-            kp = int(kq[iq, ik])
-            g = g + _pair_kernel(x_mu[ik, :nl], x_mu[ik, :nl], x_mu[kp], x_mu[kp])
-        out.append(g)
-    return jnp.stack(out)
+    return _gram_all_q_jit(x_mu, int(nl), jnp.asarray(kq, jnp.int32))
 
 
 def weight_diag(psi_r, nl):

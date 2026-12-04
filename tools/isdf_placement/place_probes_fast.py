@@ -44,13 +44,15 @@ import jax
 import jax.numpy as jnp
 from jax import shard_map
 from jax.experimental import io_callback
-from jax.sharding import Mesh, NamedSharding, PartitionSpec as PS
+from jax.sharding import NamedSharding, PartitionSpec as PS
 
+import place_fast as pf
 import place_lib as pl
+from place_fast import default_mesh
+from place_lib import draw_xi
 from common.fft_helpers import local_fftn3, local_ifftn3
 
 _AX = ("x", "y")
-_KERNELS = {}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -131,64 +133,30 @@ def q_stars(qs, R):
     mates are images of each other, so an objective over the representatives with ``c`` scaled by sqrt(multiplicity)
     is the full sum.  Returns ``(representative indices (n_star,), multiplicities (n_star,), star id (nq,))``.
     """
-    qs = np.asarray(qs, float)
-    sid, reps, mult = -np.ones(len(qs), int), [], []
-    for i in range(len(qs)):
-        if sid[i] >= 0:
-            continue
-        d = (qs[i] @ np.asarray(R, float))[:, None, :] - qs[None, :, :]
-        hit = np.unique(np.where(np.max(np.abs(d - np.round(d)), axis=2) < 1e-6)[1])
-        sid[hit] = len(reps)
-        reps.append(i)
-        mult.append(len(hit))
-    return reps, np.array(mult, float), sid
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# the draw (the statements of place_lib.Probes.draw, so that seeds mean the same probes)
-# ─────────────────────────────────────────────────────────────────────────────
-def draw_xi(ctx, qs, n_rand=32, n_det=1, seed=0, weight="coulomb"):
-    """Probe amplitudes on the pair sphere, sqrt(weight) folded in: ``xi (nq, n_rand + n_det, ng)`` complex
-    (deterministic probes first), with ``(v, live, top)`` as ``Probes._v``, ``_live``, ``_top``."""
-    live = np.asarray(ctx.live)[qs]
-    v = np.asarray(ctx.vq)[qs] if weight == "coulomb" else live.copy()
-    top = np.argsort(-v, axis=1)[:, :n_det]
-    nq, ng = v.shape
-    rng = np.random.default_rng(int(seed) + 777)
-    xi = np.zeros((nq, n_rand + n_det, ng), complex)
-    if n_rand:
-        ph = np.exp(2j * np.pi * rng.random((nq, n_rand, ng))) / np.sqrt(n_rand)
-        ph = ph * live[:, None, :]
-        for j in range(nq):
-            ph[j][:, top[j]] = 0.0
-        xi[:, n_det:] = ph
-    for j in range(nq):
-        xi[j, np.arange(n_det), top[j]] = 1.0
-    return xi * np.sqrt(v)[:, None, :], v, live, top
+    star = pf.q_star_weights(qs, R)
+    reps_arr, sid = np.unique(star, return_inverse=True)
+    mult = np.bincount(sid).astype(float)
+    return reps_arr.tolist(), mult, sid
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # the sharded kernel
 # ─────────────────────────────────────────────────────────────────────────────
-def default_mesh(n_dev=None):
-    """Mesh with axes ('x', 'y') over the first ``n_dev`` devices (all by default): 1x1, 2x1 or 2x2."""
-    dev = jax.devices()
-    n = len(dev) if n_dev is None else int(n_dev)
-    px = 2 if n >= 2 else 1
-    return Mesh(np.array(dev[:n]).reshape(px, n // px), _AX)
-
-
 def _kernel(ctx, mesh, grid, nq, nbt, pb):
-    """Jitted ``f(kps, kinv, i_r, xi, i_s, i_l) -> out (nk_pad, nq nbt, pb, nl, nb)`` sharded on axis 0 (kp), Eqs. (P1), (P2).
+    """Jitted ``f(kps, kinv, i_r, xi, i_s, i_l) -> out (nk_pad, nq, nbt, pb, nl, nb)`` sharded on axis 0 (kp), Eqs. (P1), (P2).
 
     kps (nk_pad,) int32 [x,y]: right k-points; kinv (nk_pad, nq) [x,y]: partner k per q; xi (nq, nbt, pb, ng)
     replicated; i_s (nq, ng) replicated: flat grid index of the pair sphere.
     i_r (nk_pad, nq, ngmax) [x,y]: flat grid index of G' - G0 for the sphere of kp; i_l (nk, ngmax) replicated: flat
     index of the sphere of k.
     """
-    key = (id(ctx), tuple(mesh.devices.flat), tuple(grid), nq, nbt, pb)
-    if key in _KERNELS:
-        return _KERNELS[key]
+    cache = getattr(ctx, "_probe_kernels", None)
+    if cache is None:
+        cache = {}
+        ctx._probe_kernels = cache
+    key = (tuple(mesh.devices.flat), tuple(grid), nq, nbt, pb)
+    if key in cache:
+        return cache[key]
     nl, nb, ns = ctx.nl, ctx.nb, ctx.wfn.ns
     if not hasattr(ctx, "_c_host"):                                 # the host psi(G) store read by the callbacks
         ctx._c_host = np.asarray(ctx.store.c)                       # (nk, nb, ns, ngmax)
@@ -197,36 +165,38 @@ def _kernel(ctx, mesh, grid, nq, nbt, pb):
     n1, n2, n3 = grid
     m_r = n1 * n2 * n3
     sds_r = jax.ShapeDtypeStruct((nb, ns, ngmax), c_host.dtype)
-    sds_l = jax.ShapeDtypeStruct((nq, nl, ns, ngmax), c_host.dtype)
+    sds_l1 = jax.ShapeDtypeStruct((nl, ns, ngmax), c_host.dtype)
     fetch_r = lambda kp: c_host[int(kp)]
-    fetch_l = lambda ks: np.ascontiguousarray(c_host[np.asarray(ks), :nl])
-    jj = jnp.repeat(jnp.arange(nq), nbt)
-    bb = jnp.tile(jnp.arange(nbt), nq)
+    fetch_l1 = lambda k: c_host[int(k), :nl]
 
     def body(kps, kinv, i_r, xi, i_s, i_l):
         def one_kp(a):
             kp, ks, ir = a
             cr = io_callback(fetch_r, sds_r, kp)                    # right window at kp, (nb, ns, ngmax)
-            cl = io_callback(fetch_l, sds_l, ks)                    # left windows at the nq partner k
             crc = jnp.conj(cr.reshape(nb, ns * ngmax)).T
-            box = jax.vmap(lambda c, i: jnp.zeros((nl, ns, m_r), c.dtype).at[:, :, i].add(c))(cl, i_l[ks])
-            u = local_ifftn3(box.reshape(nq, nl, ns, n1, n2, n3))
 
-            def one_task(t):
-                j, b = t
-                wb = jnp.zeros((pb, m_r), cl.dtype).at[:, i_s[j]].add(xi[j, b])
-                w = local_ifftn3(wb.reshape(pb, n1, n2, n3))
-                f = local_fftn3(w[:, None, None] * u[j][None]).reshape(pb * nl, ns, m_r)             # Eq. (P2)
-                t_g = jnp.take(f, ir[j], axis=-1).reshape(pb * nl, ns * ngmax)
-                return (m_r * (t_g @ crc)).reshape(pb, nl, nb)                       # Eq. (P1)
+            def one_q(q_args):
+                k_l, ir_j, xi_j, is_j = q_args
+                cl = io_callback(fetch_l1, sds_l1, k_l)             # one left window (nl, ns, ngmax): nq x less peak HBM
+                box = jnp.zeros((nl, ns, m_r), cl.dtype).at[:, :, i_l[k_l]].add(cl)
+                u_j = local_ifftn3(box.reshape(nl, ns, n1, n2, n3))
 
-            return jax.lax.map(one_task, (jj, bb))
+                def one_batch(xi_jb):
+                    wb = jnp.zeros((pb, m_r), cl.dtype).at[:, is_j].add(xi_jb)
+                    w = local_ifftn3(wb.reshape(pb, n1, n2, n3))
+                    f = local_fftn3(w[:, None, None] * u_j[None]).reshape(pb * nl, ns, m_r)         # Eq. (P2)
+                    t_g = jnp.take(f, ir_j, axis=-1).reshape(pb * nl, ns * ngmax)
+                    return (m_r * (t_g @ crc)).reshape(pb, nl, nb)                                   # Eq. (P1)
+
+                return jax.lax.map(one_batch, xi_j)
+
+            return jax.lax.map(one_q, (ks, ir, xi, i_s))
 
         return jax.lax.map(one_kp, (kps, kinv, i_r))
 
     sh = PS(_AX)
     f = jax.jit(shard_map(body, mesh=mesh, in_specs=(sh, sh, sh, PS(), PS(), PS()), out_specs=sh))
-    _KERNELS[key] = f
+    cache[key] = f
     return f
 
 
@@ -269,7 +239,7 @@ def project(ctx, xi, qs, grid=None, batch=None, mesh=None, stats=None):
     nk_pad = -(-nk // n_dev) * n_dev
     kps = np.arange(nk_pad, dtype=np.int32) % nk                    # pad rows repeat real k-points; dropped below
     shard = NamedSharding(mesh, PS(_AX))
-    put = lambda a: jax.device_put(jnp.asarray(a), shard)
+    put = lambda a: jax.device_put(np.asarray(a), shard)
     f = _kernel(ctx, mesh, grid, nq, nbt, pb)
     t1 = time.time()
     out = f(put(kps), put(kinv.T[kps]), put(a_r[kps]), jnp.asarray(xi_b.reshape(nq, nbt, pb, ng)), jnp.asarray(i_s),
