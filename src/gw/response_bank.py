@@ -12,6 +12,8 @@ from functools import lru_cache
 import hashlib
 import os
 from pathlib import Path
+import sys
+import threading
 import time
 
 import jax
@@ -1548,14 +1550,56 @@ def _packed_v(mesh_xy, n_q, n_packed):
                                 sharding=NamedSharding(mesh_xy, P(None, "x", "y")))
 
 
+_PREWARM_LOCK = threading.Lock()
+_PREWARM_THREAD: threading.Thread | None = None
+
+
+def _prewarm_response_imports() -> None:
+    """Start importing response-rule SciPy/minimax modules on a background thread.
+
+    ``minimax.RESPONSE_NODE_CAPACITY`` lazily triggers ``minimax.response_rules``
+    -> ``scipy.linalg`` + ``scipy.special`` (~5-8 s on shared HPC filesystems on
+    first access). Starting that import in ``compile_coulomb_roots_ahead`` hides
+    the filesystem latency behind the ISDF zeta fit and Coulomb build without
+    changing any numerical or ordering contract.
+    """
+    global _PREWARM_THREAD
+    if "minimax.response_rules" in sys.modules and "gw.response_pencil" in sys.modules:
+        return
+    with _PREWARM_LOCK:
+        if _PREWARM_THREAD is not None:
+            return
+
+        def _load():
+            try:
+                import minimax
+                _ = minimax.RESPONSE_NODE_CAPACITY
+                from . import response_pencil as _rp  # noqa: F401
+            except Exception:
+                pass
+
+        thread = threading.Thread(target=_load, name="lorrax-response-prewarm", daemon=True)
+        thread.start()
+        _PREWARM_THREAD = thread
+
+
+def _wait_response_imports() -> None:
+    """Wait for any in-flight background response-module prewarm."""
+    thread = _PREWARM_THREAD
+    if thread is not None and thread.is_alive():
+        thread.join()
+
+
 def compile_coulomb_roots_ahead(meta, config, mesh_xy, n_q):
     """Submit H = V^(1/2) of the parents (0, n_q) to a helper thread's compile.
 
     Its shape is the centroid basis's and the q wedge's, known before the
     zeta fit, and it is the bank's largest compile; the bank's
     ``_coulomb_roots`` then finds it compiled. A deck whose ``linalg`` is
-    local is skipped: there the bank's ledger picks the layout.
+    local skips the root compile (there the bank's ledger picks the layout),
+    but still pre-warms the pure-Python response-rule imports in the background.
     """
+    _prewarm_response_imports()
     from .gw_config import linalg_resolution
     basis = meta.mu_basis
     if linalg_resolution({"linalg": config.backend.linalg}).layout == "local":
@@ -2972,6 +3016,7 @@ def _stream_executable(wfns, meta, mesh_xy, support, *, q_ids, n_outputs, ordere
 def _direct_passes(wfns, meta, mesh_xy, q_count):
     """The charge direct stream's row passes (``w_isdf._direct_pass_plan``), or ``None``
     without a raw-parent plan."""
+    _wait_response_imports()
     from .w_isdf import _direct_pass_plan
     import minimax
     parent = wfns.green_parent
@@ -3011,6 +3056,7 @@ def stream_segments(wfns, meta, mesh_xy, q_count, vertex):
 
 def _photon_plans(wfns, meta, mesh_xy, families, q_count):
     """The four-current direct stream's window plans per family pair (``w_isdf._photon_pass_plans``)."""
+    _wait_response_imports()
     import minimax
     from .w_isdf import _photon_pass_plans
     half_plans = tuple(plan.dirac_halves()[0] for plan in families.plans)
@@ -3382,14 +3428,18 @@ def response_group_size(meta, mesh_xy, *, n_samples, carry_per_sample, stream_wo
     budget less that room.  Every rank computes the same group.
     """
     from common.gpu_utils import device_budget_bytes
-    from runtime.aot_memory import agreed_chunk
+    from runtime.aot_memory import agreed_chunk, agreed_chunks
     ledger = meta.tangential_capacity
-    # These compiled prices can differ between ranks. Agree them before
-    # choosing the first group signature, not only after check_chunk has
-    # already built a size-dependent executable.
-    stream_workspace = -agreed_chunk(-int(stream_workspace))
-    selection = tuple(-agreed_chunk(-int(value)) for value in selection)
-    device_room = agreed_chunk(ledger.room_bytes_per_rank(ledger.live_stages))
+    # These compiled prices can differ between ranks. Agree them in a single
+    # collective before choosing the first group signature, not only after
+    # check_chunk has already built a size-dependent executable.
+    neg_ws, *neg_sel, device_room = agreed_chunks(
+        -int(stream_workspace),
+        *(-int(value) for value in selection),
+        int(ledger.room_bytes_per_rank(ledger.live_stages)),
+    )
+    stream_workspace = -neg_ws
+    selection = tuple(-v for v in neg_sel)
     fixed = max(int(stream_workspace), int(selection[0]) + int(selection[1]))
     fits = lambda g: (ledger.preview(resident_bytes_per_rank=g*carry_per_sample+int(selection[0]),
         workspace_bytes_per_rank=max(stream_workspace, int(selection[1])),
@@ -3444,6 +3494,7 @@ def produce_sample_bank(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_i
     reads nothing else from it (``gw.tangential_directions.LineSelection``).
     Samples on the imaginary axis and held samples are stored dense.
     """
+    _prewarm_response_imports()
     with timing.section('bank.setup', announce=True):
         header,qids,census = _bank_context(wfns,meta,sym,bank_io,mesh_xy)
         authenticate_sample_plan(sample_plan,header)
