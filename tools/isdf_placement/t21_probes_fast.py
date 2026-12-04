@@ -5,7 +5,6 @@ Per system (Si: L 0:16, R 0:52, 8 occupied, 2x2x2 k; hBN: L 0:28, R 0:40, 16 occ
  2. the same for other draws: n_det = 3, weight "unit" with n_det = 0, a q subset, a probe batch that pads;
  3. ``draw(seed)`` of the fast object = a new ``Probes`` of that seed;  norm, norm_occ, b(pts);
  4. ``CoulombObjective`` value and gradient with the fast object = with the reference object;
- (1b. method "dense", Eq. P3, experimental: printed, NOT counted; it fails on four host devices with >= 9 batches.)
  The tolerance for c is 1e-11 + 20 x the k-point rounding of the file (hBN: k to 9 digits, difference 8.7e-10).
  5. ``q_stars``: the EXACT per-q uncovered fraction (``isdf_metrics_v``) of an orbit-closed set is equal inside
     every star (what licenses probes on star representatives with multiplicities).
@@ -58,12 +57,6 @@ for name in names:
         print(f"1. grid {fp.stats['grid']} batch {fp.stats['batch']} x {fp.stats['n_batch']}: max rel diff {d:.2e}; "
               f"fast {t1:.2f} s (kernel {fp.stats['t_kernel']:.2f} s, first call compiles), reference {t_ref:.2f} s")
         check(f"{name}: c fast = c reference, grid {grid}", d < tol and fp.c.shape == ref.c.shape)
-    t0 = time.time(); fd = pf.fast_probes(ctx, n_rand=32, seed=0, q_subset=qsub, mesh=mesh, method="dense", batch=3)
-    d = rel(fd.c, ref.c)
-    print(f"1. method dense (Eq. P3), batch {fd.stats['batch']} x {fd.stats['n_batch']}: max rel diff {d:.2e}; {time.time() - t0:.2f} s")
-    print(f"  [INFO, not counted] {name}: experimental method dense {'=' if d < tol else 'DIFFERS FROM'} the reference "
-          f"({mesh.devices.size} device(s); known: differs on four host devices with nine or more batches)", flush=True)
-    del fd
     d = max(rel(fp.norm, ref.norm), rel(fp.norm_occ, ref.norm_occ))
     check(f"{name}: norm, norm_occ ({d:.1e})", d < tol)
     q2 = [1, len(ctx.qs) - 1]

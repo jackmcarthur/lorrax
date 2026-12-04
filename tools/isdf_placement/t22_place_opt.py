@@ -113,5 +113,16 @@ for label, run in (("optimise_sym (trust region, SR1)", lambda: po.optimise_sym(
     check(f"{label}: reported value is the objective at the returned points", abs(v1 - info["j1"]) < 1e-9 * abs(v1))
     check(f"{label}: snapshots closed", all(S.closed_ops(s["pts"]) == S.n_sym for s in info["snaps"].values()) and S.closed_ops(p1) == S.n_sym)
 
+# 6. stopping rule of lbfgs_sym: relative decrease of J over the last 5 iterations below 3 %
+p1, orb, info = po.lbfgs_sym(obj, pts0, oid, sym, avec, maxiter=60, stop=(5, 0.03), verbose=False)
+h, k = info["hist"], info["nit"]
+v1 = float(obj.value_and_grad(jnp.asarray(p1))[0])
+print(f"    lbfgs_sym stop=(5, 0.03): J {info['j0']:.4e} -> {info['j1']:.4e}, {k} iterations, {info['nfev']} evaluations; {info['message']}")
+check("stop rule: stops before the cap with its own message", k < 60 and info["message"].startswith("STOP"))
+check("stop rule: criterion true at the stop, false at every earlier iteration",
+      h[k - 5][2] - h[k][2] < 0.03 * h[k][2] and all(h[i - 5][2] - h[i][2] >= 0.03 * h[i][2] for i in range(5, k)))
+check("stop rule: reported value is the objective at the returned points", abs(v1 - info["j1"]) < 1e-9 * abs(v1))
+check("stop rule: returned set closed", S.closed_ops(p1) == S.n_sym)
+
 print("ALL PASS" if ok else "FAILED")
 sys.exit(0 if ok else 1)

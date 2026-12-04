@@ -245,10 +245,17 @@ def optimise_sym(obj, pts0, orbit_id, sym, avec, maxiter=20, snaps=(), verbose=T
     return pts, sp.orbit, info
 
 
-def lbfgs_sym(obj, pts0, orbit_id, sym, avec, maxiter=80, snaps=(), verbose=True, maxcor=20, metric="cart", hess=None):
+class _Stop(Exception):
+    pass
+
+
+def lbfgs_sym(obj, pts0, orbit_id, sym, avec, maxiter=80, snaps=(), verbose=True, maxcor=20, metric="cart", hess=None,
+              stop=None):
     """scipy L-BFGS-B in the reduced variables (the present method up to the scaling of the variables).  With
     ``hess`` (n_free, n_free) positive definite: the variables are changed to L^T t (H = L L^T), i.e. L-BFGS with
-    that initial Hessian.  Snapshots by ITERATION as in place_mem.optimise_sym, each with its nfev."""
+    that initial Hessian.  Snapshots by ITERATION as in place_mem.optimise_sym, each with its nfev.
+    ``stop = (w, r)``: stop at the first iteration k >= w with (J_{k-w} - J_k) < r J_k (relative decrease of J over
+    the last w iterations below r); ``maxiter`` stays the cap.  ``info["hist"]``: (iteration, nfev, J) per iteration."""
     from scipy.optimize import minimize
     sp = OrbitParam(pts0, orbit_id, sym, avec, metric=metric)
     t0 = time.time()
@@ -269,14 +276,24 @@ def lbfgs_sym(obj, pts0, orbit_id, sym, avec, maxiter=80, snaps=(), verbose=True
 
     def cb(zk):
         state["it"] += 1
+        hist.append((state["it"], state["nfev"], state["last"]))
         if state["it"] in snaps:
             snap[state["it"]] = dict(pts=sp.points(Li @ zk) % 1.0, seconds=time.time() - t0, nfev=state["nfev"], j=state["last"])
+        if stop and state["it"] >= stop[0] and hist[-1 - stop[0]][2] - state["last"] < stop[1] * state["last"]:
+            state["z"] = np.array(zk)
+            raise _Stop
 
     j0 = fun(np.zeros(sp.n_free))[0]
-    res = minimize(fun, np.zeros(sp.n_free), jac=True, method="L-BFGS-B", callback=cb,
-                   options=dict(maxiter=maxiter, maxcor=maxcor, ftol=1e-12, gtol=1e-12))
+    hist = [(0, 1, j0)]
+    try:
+        res = minimize(fun, np.zeros(sp.n_free), jac=True, method="L-BFGS-B", callback=cb,
+                       options=dict(maxiter=maxiter, maxcor=maxcor, ftol=1e-12, gtol=1e-12))
+    except _Stop:
+        from scipy.optimize import OptimizeResult
+        res = OptimizeResult(x=state["z"], fun=state["last"], nit=state["it"],
+                             message=f"STOP: relative decrease of J over {stop[0]} iterations below {stop[1]}")
     pts = sp.points(Li @ res.x) % 1.0
-    info = dict(j0=j0, j1=float(res.fun), nit=int(res.nit), nfev=state["nfev"], seconds=time.time() - t0,
+    info = dict(j0=j0, j1=float(res.fun), nit=int(res.nit), nfev=state["nfev"], seconds=time.time() - t0, hist=hist,
                 n_rep=sp.n_rep, n_free=sp.n_free, n_special=sp.n_special, snaps=snap, message=str(res.message),
                 method=f"L-BFGS-B maxcor {maxcor}, metric {metric}, initial Hessian {'identity' if hess is None else 'given'}")
     if verbose:

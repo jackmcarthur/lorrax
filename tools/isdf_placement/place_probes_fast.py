@@ -22,20 +22,14 @@ the continuous integral and so is (P1).  Cost per (q, k): P L n_s FFTs of M_r po
 The reference multiplies Bloch phases of the k-points as stored in the file; (P1) uses the integer G0.  If the file
 holds k to 9 digits (hBN 3x3x2: 0.333333333) the two differ at that level (measured 8.7e-10), not at 1e-15.
 
-Written out, (P2) is a circular convolution, and the same number is (method "dense", EXPERIMENTAL)
-
-    c_p[k, m, n] = sum_s sum_{G in sphere(k)} sum_{G' in sphere(kp)} c_mks(G) xi_p^box(G' - G0 - G) conj(c_n,kp,s(G'))   (P3)
-
-with ``xi_p^box`` the pair-sphere amplitudes scattered on the file grid (index mod grid): a gather and two GEMMs,
-no pair-size FFT.  Status of "dense" (2026-12-03): equal to the reference on one device; on four HOST devices with
-nine or more probe batches the first probe of every batch came out wrong (cause not found), so every use must be
-checked against "fft" (``lane/P_nio_time.py`` does, row field ``rel_diff``).
-
 Distribution (LORRAX form; ``project``): the flat axis of the RIGHT k-point kp is sharded over the mesh axes
 ('x', 'y'); inside ``shard_map`` a ``lax.map`` over the local kp pulls psi(G) of the right window at kp ONCE and the
 left windows of the n_q partner k through ``io_callback`` (host store, never a jit argument), and a second ``lax.map``
-runs over (q, probe batch).  PROTOTYPE MARK: the transforms below call ``jnp.fft`` directly; in a LORRAX stage they go
-through ``LocalFourierPlan`` (sphere <-> box), the one FFT path.
+runs over (q, probe batch).  The transforms are the device-local box FFTs of ``common.fft_helpers`` (the repository's
+import point for FFTs, called inside the ``shard_map``).
+ponytail: full boxes through XLA/cuFFT; ``common.fourier_plan.LocalFourierPlan`` with the per-axis supports of the
+spheres (GEMM legs on compact boxes) is the upgrade, once a process on the A100 loads ``liblorrax_ffi.so`` (its
+constructor requires the native target on CUDA; this campaign's environment unsets ``LORRAX_FFI_SO``).
 
 Public functions: ``exact_grid``, ``draw_xi``, ``project``, ``fast_probes`` (the drop-in for ``place_lib.Probes`` /
 ``place_nio.make_probes``), ``q_stars`` (irreducible q with multiplicities, for objectives on orbit-closed sets),
@@ -53,6 +47,7 @@ from jax.experimental import io_callback
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as PS
 
 import place_lib as pl
+from common.fft_helpers import local_fftn3, local_ifftn3
 
 _AX = ("x", "y")
 _KERNELS = {}
@@ -183,17 +178,15 @@ def default_mesh(n_dev=None):
     return Mesh(np.array(dev[:n]).reshape(px, n // px), _AX)
 
 
-def _kernel(ctx, mesh, grid, nq, nbt, pb, method="fft"):
-    """Jitted ``f(kps, kinv, a_r, xi, i_s, a_l) -> out (nk_pad, nq nbt, pb, nl, nb)`` sharded on axis 0 (kp).
+def _kernel(ctx, mesh, grid, nq, nbt, pb):
+    """Jitted ``f(kps, kinv, i_r, xi, i_s, i_l) -> out (nk_pad, nq nbt, pb, nl, nb)`` sharded on axis 0 (kp), Eqs. (P1), (P2).
 
     kps (nk_pad,) int32 [x,y]: right k-points; kinv (nk_pad, nq) [x,y]: partner k per q; xi (nq, nbt, pb, ng)
     replicated; i_s (nq, ng) replicated: flat grid index of the pair sphere.
-    method "fft"   (Eqs. P1, P2): a_r = i_r (nk_pad, nq, ngmax) [x,y], flat grid index of G' - G0 for the sphere of
-                   kp; a_l = i_l (nk, ngmax) replicated, flat index of the sphere of k.
-    method "dense" (Eq. P3, no FFT of pair size, file grid only): a_r = g0 (nk_pad, nq, 3) [x,y]; a_l = g (nk, ngmax, 3)
-                   replicated, the integer G of every sphere.
+    i_r (nk_pad, nq, ngmax) [x,y]: flat grid index of G' - G0 for the sphere of kp; i_l (nk, ngmax) replicated: flat
+    index of the sphere of k.
     """
-    key = (id(ctx), tuple(mesh.devices.flat), tuple(grid), nq, nbt, pb, method)
+    key = (id(ctx), tuple(mesh.devices.flat), tuple(grid), nq, nbt, pb)
     if key in _KERNELS:
         return _KERNELS[key]
     nl, nb, ns = ctx.nl, ctx.nb, ctx.wfn.ns
@@ -209,27 +202,6 @@ def _kernel(ctx, mesh, grid, nq, nbt, pb, method="fft"):
     fetch_l = lambda ks: np.ascontiguousarray(c_host[np.asarray(ks), :nl])
     jj = jnp.repeat(jnp.arange(nq), nbt)
     bb = jnp.tile(jnp.arange(nbt), nq)
-    ax = (-3, -2, -1)
-
-    def body_dense(kps, kinv, g0, xi, i_s, g):
-        def one_kp(a):
-            kp, ks, g0_row = a
-            cr = io_callback(fetch_r, sds_r, kp)                    # right window at kp, (nb, ns, ngmax)
-            cl = io_callback(fetch_l, sds_l, ks)                    # left windows at the nq partner k
-            crc = jnp.conj(cr.reshape(nb, ns * ngmax)).T
-
-            def one_task(t):
-                j, b = t
-                xb = jnp.zeros((pb, m_r), cl.dtype).at[:, i_s[j]].add(xi[j, b])
-                d = g[kp][None, :, :] - g0_row[j][None, None, :] - g[ks[j]][:, None, :]     # G' - G0 - G, [G, G']
-                idx = ((d[..., 0] % n1) * n2 + d[..., 1] % n2) * n3 + d[..., 2] % n3
-                xm = jnp.take(xb, idx.reshape(-1), axis=1).reshape(pb, ngmax, ngmax)        # xi_p(G' - G0 - G)
-                t_g = jnp.einsum("msg,pgh->pmsh", cl[j], xm).reshape(pb * nl, ns * ngmax)
-                return (t_g @ crc).reshape(pb, nl, nb)                                      # Eq. (P3)
-
-            return jax.lax.map(one_task, (jj, bb))
-
-        return jax.lax.map(one_kp, (kps, kinv, g0))
 
     def body(kps, kinv, i_r, xi, i_s, i_l):
         def one_kp(a):
@@ -238,13 +210,13 @@ def _kernel(ctx, mesh, grid, nq, nbt, pb, method="fft"):
             cl = io_callback(fetch_l, sds_l, ks)                    # left windows at the nq partner k
             crc = jnp.conj(cr.reshape(nb, ns * ngmax)).T
             box = jax.vmap(lambda c, i: jnp.zeros((nl, ns, m_r), c.dtype).at[:, :, i].add(c))(cl, i_l[ks])
-            u = jnp.fft.ifftn(box.reshape(nq, nl, ns, n1, n2, n3), axes=ax)          # PROTOTYPE: LocalFourierPlan
+            u = local_ifftn3(box.reshape(nq, nl, ns, n1, n2, n3))
 
             def one_task(t):
                 j, b = t
                 wb = jnp.zeros((pb, m_r), cl.dtype).at[:, i_s[j]].add(xi[j, b])
-                w = jnp.fft.ifftn(wb.reshape(pb, n1, n2, n3), axes=ax)               # PROTOTYPE: LocalFourierPlan
-                f = jnp.fft.fftn(w[:, None, None] * u[j][None], axes=ax).reshape(pb * nl, ns, m_r)   # Eq. (P2)
+                w = local_ifftn3(wb.reshape(pb, n1, n2, n3))
+                f = local_fftn3(w[:, None, None] * u[j][None]).reshape(pb * nl, ns, m_r)             # Eq. (P2)
                 t_g = jnp.take(f, ir[j], axis=-1).reshape(pb * nl, ns * ngmax)
                 return (m_r * (t_g @ crc)).reshape(pb, nl, nb)                       # Eq. (P1)
 
@@ -253,8 +225,7 @@ def _kernel(ctx, mesh, grid, nq, nbt, pb, method="fft"):
         return jax.lax.map(one_kp, (kps, kinv, i_r))
 
     sh = PS(_AX)
-    f = jax.jit(shard_map(body if method == "fft" else body_dense, mesh=mesh,
-                          in_specs=(sh, sh, sh, PS(), PS(), PS()), out_specs=sh))
+    f = jax.jit(shard_map(body, mesh=mesh, in_specs=(sh, sh, sh, PS(), PS(), PS()), out_specs=sh))
     _KERNELS[key] = f
     return f
 
@@ -266,12 +237,10 @@ def _assemble(out, kq_sel):
     return jnp.take_along_axis(o, kq_sel[:, None, :, None, None], axis=2)
 
 
-def project(ctx, xi, qs, grid=None, batch=None, mesh=None, stats=None, method="fft"):
+def project(ctx, xi, qs, grid=None, batch=None, mesh=None, stats=None):
     """c[j, p, k, m, n] of ``place_lib`` for probe amplitudes ``xi (nq, P, ng)`` on the q indices ``qs``.
 
-    method "fft": Eqs. (P1), (P2);  "dense": Eq. (P3), the convolution as a GEMM with xi_p(G' - G0 - G), exact on
-           the file grid for any spheres, cost P L n_s N_G^2 per (q, k) and no pair-size FFT
-    grid   None: ``exact_grid(ctx, qs)``;  "full": the FFT grid of the file;  or a 3-tuple ("dense": file grid)
+    grid   None: ``exact_grid(ctx, qs)``;  "full": the FFT grid of the file;  or a 3-tuple
     batch  probes per batch (None: about 5 GB of products per device)
     mesh   ``jax.sharding.Mesh`` with axes ('x', 'y') (None: all devices)
     stats  optional dict, filled with ``grid``, ``batch``, ``n_dev``, ``t_tables``, ``t_kernel`` (seconds; the
@@ -281,33 +250,27 @@ def project(ctx, xi, qs, grid=None, batch=None, mesh=None, stats=None, method="f
     t0 = time.time()
     qs = [int(q) for q in qs]
     grid = exact_grid(ctx, qs)[0] if grid is None else tuple(ctx.grid) if isinstance(grid, str) else tuple(grid)
-    if method == "dense":
-        grid = tuple(ctx.grid)
     mesh = default_mesh() if mesh is None else mesh
     n_dev = mesh.devices.size
     nq, n_p, ng = xi.shape
     nk, nl, ns = ctx.wfn.nk, ctx.nl, ctx.wfn.ns
     m_r = int(np.prod(grid))
     if batch is None:
-        per = nl * ns * m_r * 16 if method == "fft" else int(ctx.store.g.shape[1]) ** 2 * 16
-        batch = max(1, int(5e9 // per))
+        batch = max(1, int(5e9 // (nl * ns * m_r * 16)))
     nbt = -(-n_p // min(batch, n_p))
     pb = -(-n_p // nbt)
     kinv, g0 = _umklapp(ctx, qs)                                    # (nq, nk), (nq, nk, 3)
     g = np.asarray(ctx.store.g, np.int64)                           # (nk, ngmax, 3)
     i_s = _flat(_signed(np.asarray(ctx.sph)[qs], ctx.grid), grid)   # (nq, ng)
-    if method == "fft":
-        a_l = _flat(g, grid)                                                                 # (nk, ngmax)
-        a_r = np.transpose(_flat(g[None, :, :, :] - g0[:, :, None, :], grid), (1, 0, 2))     # (nk, nq, ngmax)
-    else:
-        a_l, a_r = g.astype(np.int32), np.transpose(g0, (1, 0, 2)).astype(np.int32)          # (nk, ngmax, 3), (nk, nq, 3)
+    a_l = _flat(g, grid)                                                                     # (nk, ngmax)
+    a_r = np.transpose(_flat(g[None, :, :, :] - g0[:, :, None, :], grid), (1, 0, 2))         # (nk, nq, ngmax)
     xi_b = np.zeros((nq, nbt * pb, ng), complex)
     xi_b[:, :n_p] = xi
     nk_pad = -(-nk // n_dev) * n_dev
     kps = np.arange(nk_pad, dtype=np.int32) % nk                    # pad rows repeat real k-points; dropped below
     shard = NamedSharding(mesh, PS(_AX))
     put = lambda a: jax.device_put(jnp.asarray(a), shard)
-    f = _kernel(ctx, mesh, grid, nq, nbt, pb, method)
+    f = _kernel(ctx, mesh, grid, nq, nbt, pb)
     t1 = time.time()
     out = f(put(kps), put(kinv.T[kps]), put(a_r[kps]), jnp.asarray(xi_b.reshape(nq, nbt, pb, ng)), jnp.asarray(i_s),
             jnp.asarray(a_l))
@@ -315,13 +278,13 @@ def project(ctx, xi, qs, grid=None, batch=None, mesh=None, stats=None, method="f
     c = _assemble(jax.device_put(out, jax.devices()[0]), jnp.asarray(np.asarray(ctx.kq)[qs]))
     c.block_until_ready()
     if stats is not None:
-        stats.update(grid=list(grid), batch=int(pb), n_batch=int(nbt), n_dev=int(n_dev), method=method, t_tables=t1 - t0,
+        stats.update(grid=list(grid), batch=int(pb), n_batch=int(nbt), n_dev=int(n_dev), t_tables=t1 - t0,
                      t_kernel=time.time() - t1)
     return c
 
 
 def fast_probes(ctx, n_rand=32, seed=0, weight="coulomb", n_det=1, q_subset=None, grid=None, batch=None, mesh=None,
-                star_mult=None, method="fft"):
+                star_mult=None):
     """Drop-in for ``place_lib.Probes(ctx, n_rand, seed, weight, n_det, q_subset)`` / ``place_nio.make_probes``.
 
     Returns a ``place_lib.Probes`` object (built without its slow projection) with ``c (nq, P, nk, nl, nb)``, ``qs``,
@@ -342,7 +305,7 @@ def fast_probes(ctx, n_rand=32, seed=0, weight="coulomb", n_det=1, q_subset=None
         p.xi, p._v, p._live, p._top = draw_xi(ctx, p.qs, p.n_rand, p.n_det, seed, weight)
         p.t_draw = time.time() - t0
         t0 = time.time()
-        c = project(ctx, p.xi, p.qs, grid=grid, batch=batch, mesh=mesh, stats=p.stats, method=method)
+        c = project(ctx, p.xi, p.qs, grid=grid, batch=batch, mesh=mesh, stats=p.stats)
         if mult is not None:
             c = c * jnp.asarray(np.sqrt(mult))[:, None, None, None, None]
         p.c = c

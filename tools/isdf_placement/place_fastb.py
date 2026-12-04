@@ -55,6 +55,27 @@ def _b_only(x, kq_row, c_q, nl, nocc):
     return jnp.concatenate([b, bd])
 
 
+def series_box(ctx):
+    """N_j = 4 h_j + 3 (module docstring): the box that holds the series without aliasing, (3,) int."""
+    return 4 * np.abs(np.asarray(ctx.store.g)).reshape(-1, 3).max(axis=0) + 3
+
+
+def series_exact(ctx, kq=None):
+    """(largest distance of k_[k+q] - k - q0 from an integer over the rows ``kq`` (default: all q), q0 (n_q, 3)).
+    The series is exact only where the first is rounding (<= 1e-13)."""
+    kv, kq = np.asarray(ctx.store.k), np.asarray(ctx.kq if kq is None else kq)
+    q0 = kv[kq[:, 0]] - kv[0]
+    dk = kv[kq] - kv[None] - q0[:, None, :]                                       # integers on an exact k grid
+    return float(np.abs(dk - np.rint(dk)).max()), q0
+
+
+def series_gain(ctx):
+    """Size of the GEMMs of b per q in place_fast (n_k of P L x B x n_s M) over those of the series (2P x n_G x M),
+    estimated before the setup with n_G = 8 times the plane waves of one wave function (NiO: 28632 against 29874)."""
+    w = ctx.wfn
+    return w.nk * ctx.nl * ctx.nb * w.ns / (2.0 * 8 * int(np.max(w.ngk)))
+
+
 def probe_series(ctx, c, kq, tol=1e-14, chunk=2048):
     """Fourier series of the probe functions (module docstring).
 
@@ -70,12 +91,10 @@ def probe_series(ctx, c, kq, tol=1e-14, chunk=2048):
     """
     st = ctx.store
     nl, nocc, inv = ctx.nl, ctx.nocc, 1.0 / np.sqrt(ctx.wfn.n_r)
-    box = 4 * np.abs(np.asarray(st.g)).reshape(-1, 3).max(axis=0) + 3
+    box = series_box(ctx)
     grid = np.stack(np.meshgrid(*[np.arange(n) / n for n in box], indexing="ij"), -1).reshape(-1, 3)
-    kv, kq = np.asarray(st.k), np.asarray(kq)
-    q0 = kv[kq[:, 0]] - kv[0]                                                     # (n_q, 3)
-    dk = kv[kq] - kv[None] - q0[:, None, :]                                       # integers on an exact k grid
-    off = float(np.abs(dk - np.rint(dk)).max())
+    kq = np.asarray(kq)
+    off, q0 = series_exact(ctx, kq)
     if off > 1e-13:                                   # measured: hBN k-points stored to 1e-9 give 8e-12 in b
         raise ValueError(f"probe_series: k_[k+q] - k differs from q0 + integer by {off:.1e} (k-points stored to few "
                          "digits): one series per q would carry an error in b; use place_fast.FastObjective")
