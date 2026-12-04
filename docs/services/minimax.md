@@ -23,12 +23,11 @@ and `certified=False`.
 | `Quadrature`, `Provenance` | Nodes, weights, `max_error`, κ₀, and the source (always `runtime-uncertified`: solved in this process) with its hash and backend. | |
 | `analytic_box_rule(box, eps, *, mass_cap=83, relative=None)` | Derived rule for `1/d` on a denominator box `[re_lo, re_hi] × [im_lo, im_hi]` in the executor convention `Σ w e^{itd}`, returned as a `UniformRule`. Crossing boxes: the bent contour (trapezoid line plus two imaginary-time Gauss image sets), a narrow side under 4η built as 4η; sign-definite boxes: the elliptic time-Ritz sector rule with the local extremal-length count. No node is optimized; the weights are one linear least-squares solve. A rung is accepted when the boundary certificate reads sup ≤ eps and term mass ≤ `mass_cap` in the box's currency; each family climbs a fixed ladder, and a rule that does not certify is returned uncertified for the planner to refuse. Runs under the BLAS pin, min(16, CPUs of the affinity mask) threads. Theory: [minimax quadrature §7](../theory/minimax-quadrature.md#sigma-box-rules). | `gw.sigma_box_plan` (the Σ box-rule builder) |
 | `analytic_line_box_rule(box, eps)` | Fixed-height line rule in Σ's `Σ w e^{itd}` convention, checked to peak-relative error. Crossing boxes with one positive imaginary height only. | `gw.sigma_box_plan`, PPM real-pole crossing windows |
-| `fit_damped_reciprocal(rectangles, *, target_error, ...)` | One positive rule `1/d ≈ Σ w e^{−d t}` for `1/(x − iγ)` over rectangles `(x_min, x_max, γ_min, γ_max)`, `x_min > 0`. | none (the Σ windows take `analytic_box_rule`) |
 | `damped_line_rule`, `damped_rectangle_rule`, `damped_rectangle_gauss_rule`, `damped_rectangle_positive_rule` | MPA positive-time line and rectangle rules, § [Damped MPA rules](#damped-mpa-rules). | `damped_line_rule`: `gw.mpa.model`; rectangle rules: none (re-exported by `gw.mpa.evaluator`) |
 | `augment_odd_laplace(times, x_min, x_max, omega, *, tolerance, max_extra=16)` | Odd GN-PPM channel on the even rule's times, § [Odd imaginary-axis channel](#odd-imaginary-axis-channel). | `gw.minimax_screening` |
-| `response_group_rules`, `ResponseGroupTree`, `response_imaginary_rule`, `response_laplace_rule`, `response_bank_rule` | Tangential response rules, § [Response-bank rule sessions](#response-bank-rule-sessions). | `response_group_rules`, `ResponseGroupTree`: `gw.response_bank`; `response_imaginary_rule`: `gw.cd.chi0_rules`; `response_laplace_rule`: `gw.minimax_screening`; `response_bank_rule`: none |
+| `response_group_rules`, `ResponseGroupTree`, `response_imaginary_rule`, `response_laplace_rule` | Tangential response rules, § [Response-bank rule sessions](#response-bank-rule-sessions). | `response_group_rules`, `ResponseGroupTree`: `gw.response_bank`; `response_imaginary_rule`: `gw.cd.chi0_rules`; `response_laplace_rule`: `gw.minimax_screening` |
 | `matsubara_response_rule(beta_ry_inv, delta_max_ry, n_indices, *, rel_tol=1e-8)` | Finite-temperature KMS-paired imaginary-time rule, § [Matsubara rules](#finite-temperature-matsubara-rules). | `gw.w_isdf` |
-| `positive_reciprocal`, `odd_reciprocal`, `damped_line_reciprocal` | Analytic constructions on three one-dimensional reciprocal domains, § [Analytic reciprocal constructors](#analytic-reciprocal-constructors). | none directly; `analytic_line_box_rule` wraps the line rule |
+| `damped_line_reciprocal(u_max, tolerance)` | Analytic fixed-height crossing-line constructor, § [Analytic reciprocal constructors](#analytic-reciprocal-constructors). | `analytic_line_box_rule` wraps it |
 
 `gw.mpa.evaluator` re-exports the four damped builders for import
 compatibility and keeps the scalar MPA kernel as a physics oracle, not a node
@@ -131,20 +130,14 @@ or response arrays, and none certifies W or Σ accuracy.
   certifies the rounded returned arrays, and the degree grows until it passes.
   The norm is relative error. [Derivation and accuracy
   scope](../theory/response-laplace.md).
-* **`response_bank_rule(z_ry, delta_max_ry, *, rel_tol=1e-8, previous=None,
-  domain_pad_ry=0)`** (no production consumer). Positive real-time Hermite
-  panels `(t, h)` returning h e^{izt} and h e^{izt}·it/(2z). The currency is
-  peak-scaled absolute error (η|value|, η³|derivative|, η = min Im z), and
-  the certificate covers the full signed transition interval, both branches,
-  tail and panels.
 
-For the two real-time rules, `domain_pad_ry` enlarges a newly built domain
+For `response_laplace_rule`, `domain_pad_ry` enlarges a newly built domain
 (remote lower padding stops at positivity and cannot cross
 δ_lo > max|Re z|). Reuse of `previous` requires current-domain containment,
 an intact node digest and passing current-frequency bounds at the requested
-tolerance (the bank rule also needs an unchanged tolerance); otherwise a new
-rule is built, and corrupt integration arrays refuse. Results report
-`reuse_status`, `reuse_reason`, `node_digest` and the certified domain.
+tolerance; otherwise a new rule is built, and corrupt integration arrays
+refuse. Results report `reuse_status`, `reuse_reason`, `node_digest` and the
+certified domain.
 
 ## Finite-temperature Matsubara rules
 
@@ -167,13 +160,11 @@ without their nonlinear minimax optimization).
 
 ## Analytic reciprocal constructors
 
-All three take a dimensionless **absolute** tolerance and return an object
-with `times` and `evaluate(x)`.
+`damped_line_reciprocal` takes a dimensionless **absolute** tolerance and
+returns an object with `times` and `evaluate(x)`:
 
 | constructor | target | form | guarantee |
 |---|---|---|---|
-| `positive_reciprocal(R, tolerance)` | 1/x on 1 ≤ x ≤ R | Σ strengths·e^{−(x−1)t} (unshifted coefficients are strengths·e^{t}) | high-precision numerical extremum audit (mpmath), not an interval certificate |
-| `odd_reciprocal(A, tolerance)` | 1/x on [−A, −1] ∪ [1, A] | Σ weights·sin(xt) | exact-arithmetic bound: reported core plus correction bounds |
 | `damped_line_reciprocal(u_max, tolerance)` | 1/(u + i) on \|u\| ≤ u_max | Σ weights·e^{iut}, damping folded into the weights | composite Gauss–Legendre: tail e^{−T}, panel bound from the 2n-derivative remainder |
 
 To approximate the physical 1/(x + i·height) to absolute error ε, construct

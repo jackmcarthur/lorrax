@@ -76,10 +76,10 @@ local LU on every layout, so it has no field.
 
 | op | requested names | `auto` resolves to | `distributed` resolves to |
 |---|---|---|---|
-| `eigh` | `auto off distributed cusolvermp elpa scalapack one_device` | `native` everywhere | CPU → `scalapack`, CUDA → `cusolvermp`, ROCm → `one_device` for `n ≤ 16384`, else `elpa` ([size route](#size-route)) |
+| `eigh` | `auto off distributed cusolvermp elpa scalapack one_device` | `native` everywhere | without room: CPU → `scalapack`, CUDA → `cusolvermp`, ROCm → `elpa`; with room (`budget_bytes`): `one_device` when `analytic_op_bytes` fits the room (and single-matrix `≤ 3.0 GiB`), else the leg's distributed solver ([size route](#size-route)) |
 | `cholesky` | `auto off native2d cusolvermp` | `cusolvermp` on a CUDA mesh with `P_x ≥ 2` and `P_y ≥ 2` when compiled, else `native` | not in the vocabulary |
-| `solve_lu` | `auto off distributed native2d cusolvermp scalapack one_device` | as `cholesky` (ROCm: `native`) | CPU → `scalapack`, CUDA → `cusolvermp`, ROCm → `one_device` within the room, then `native2d` ([size route](#size-route)) |
-| `eigh`, `solve_lu` with a room (`budget_bytes`) | as above | as above | CUDA → `one_device` where one whole matrix's priced program fits the room, else `cusolvermp` ([room leg](#measured-route)) |
+| `solve_lu` | `auto off distributed native2d cusolvermp scalapack one_device` | as `cholesky` (ROCm: `native`) | without room: CPU → `scalapack`, CUDA → `cusolvermp`, ROCm → `native2d`; with room (`budget_bytes`): `one_device` when `analytic_op_bytes` fits the room, else the leg's distributed solver (ROCm: `native2d`, [size route](#size-route)) |
+| `eigh`, `solve_lu` with a room (`budget_bytes`) | as above | as above | unified byte-driven `decide_route` across CUDA, ROCm and CPU: `one_device` while one whole matrix fits the room, else the leg's distributed solver ([analytic byte route](#measured-route)) |
 
 A request for `slate` refuses with "`slate` was removed: ..." naming the
 replacement; the SLATE backend left LORRAX on 2026-10-23.
@@ -200,17 +200,24 @@ are unchanged; the actual executable includes this transport in its price.
 
 ## Distributed is a capacity route {#capacity-route}
 
-### The size route (ROCm) {#size-route}
+### The unified byte-driven size route {#size-route}
 
 `distributed` names "one matrix over the whole mesh" because some matrix
-does not fit one device. Where it does fit, the library's fixed cost is the
-whole cost (the former SLATE eigh on ROCm cost 0.22-0.29 s at `n = 32-128`
-against native 0.0016-0.0045 s). So the ROCM leg declares an eigh size row,
-`resolve.ONE_DEVICE_MAX_N`: `distributed` with a known `n` at or below 16384
-resolves to `one_device`, beyond it to `elpa`. ROCm LU is a room leg
-(`resolve.ONE_DEVICE_BY_ROOM`, as on CUDA, [below](#measured-route)):
-`distributed` resolves to `one_device` where one matrix's priced program
-fits the caller's room (`budget_bytes`), and to `native2d` otherwise.
+does not fit one device. Where it does fit, a distributed library's fixed
+communication latency dominates small solves (e.g. ROCm eigh native 0.0016–0.0045 s
+vs distributed 0.22–0.29 s at `n = 32–128`). Rather than hardcoded per-leg
+matrix-size tables, CUDA, ROCm and CPU share ONE closed-form byte model
+(`distrib_la.analytic_op_bytes` and `distrib_la.decide_route`, driven by
+`budget_bytes` and `SINGLE_MATRIX_DISTRIBUTE_BYTES = 3.0 GiB`):
+
+- Given `budget_bytes`, `distributed` eigh and LU resolve to `one_device` when
+  one whole matrix's analytic working set (`8·n²·item` for `eigh`, `5·n²·item`
+  for `solve_lu`) fits the room (`resolve.one_device_max_n`), and to the leg's
+  distributed solver otherwise (`cusolvermp` on CUDA, `elpa`/`native2d` on
+  ROCm, `scalapack` on CPU).
+- Without `budget_bytes`, `distributed` resolves directly to the leg's
+  distributed solver. No hardcoded matrix-dimension threshold exists anywhere in
+  the router.
 
 The `native2d` LU is blocked Gaussian elimination with global partial
 pivoting, followed by lower/upper triangular solves. It handles general
@@ -278,43 +285,35 @@ SLATE 2×2, 0.72 / 1.53 / 4.10 s against 3.63 / 10.4 / 16.1 s at
 n = 8192 / 12288 / 16384, and it runs to n = 28672 (22.7 s, peak 52.9 GB) on
 one GCD (`ROCSOLVER_LU_REPORT.md` §2).
 
-### The CUDA room leg and the measured size route {#measured-route}
+### Analytic byte-driven routing (CUDA, ROCm, CPU) {#measured-route}
 
-CUDA has no size row. It is a room leg (`resolve.ONE_DEVICE_BY_ROOM`): given a
-room, `distributed` resolves to `one_device` where one whole matrix's priced
-program fits it (`resolve.one_device_max_n`, the largest such `n`), else to
-`cusolvermp`. Without a room it is `cusolvermp`.
+The unified byte model (`distrib_la.analytic_op_bytes` and
+`distrib_la.decide_route`) drives both `resolve._size_route` (on room legs
+`resolve.ONE_DEVICE_BY_ROOM` — CUDA `eigh`/`solve_lu` and ROCm `solve_lu` —
+and whenever a room is given on ROCm `eigh`, bounded by `ONE_DEVICE_MAX_N`)
+and all stack / compound-stage placement (`plan.place`,
+`plan._measured_rounds`, `Plan.admits_local_batch`, identical across CUDA,
+ROCm and CPU):
 
-A `distributed` plan resolved to `one_device` then decides each call signature
-against main's incumbent (`plan._measured_rounds`): `cusolvermp` on CUDA,
-`one_device` in the round rule's count on ROCm. The candidates are the
-`one_device` round counts that could beat it, priced by XLA's
-`memory_analysis` of their compiled programs. The fewest-round candidate whose
-per-rank bytes are within the incumbent's and within the room runs, else the
-incumbent. Every rank's figures are agreed over the coordination service's
-key-value store, with the largest candidate bytes against the smallest
-incumbent bytes. A room that differs across ranks is refused by name. The
-agreed figures are cached on disk and in memory per signature without the
-room, so a later room is decided by arithmetic: no exchange, no disk read, no
-compile. Each decision is a route-ledger line. The result is what
-`Plan.decision` reports ([decision-keyed programs](api.md#eigh-stack)).
-Vendor workspaces allocated at run time (jaxlib's cuSOLVER `getrf`/`getrs`
-scratch) are outside the analysis.
-
-Without a room, `auto` eigh resolves to native and route (c) remains the default
-stack route. A room-bearing `auto` plan with `batched_route="auto"` uses
-`plan._EIGH_SECONDS`: it compares `ceil(B/P)` local solves with `B` mesh solves.
-The ROCm MI250X P4 complex128 anchors span 256–16384, including about 50 ms of
-diagnostic capture/control cost at the small end. Batch-one ELPA was about
-2–3 times faster at 8192/16384; local solves won through 4096. Float64 has its
-own measured row: local solves won through 6144 and ELPA at 8192/16384 after
-the real ELPA thread-cap repair. Below its first 4096 anchor the fixed-cost
-floor favors local solves; unmeasured ROCm float32/complex64 use memory-only
-placement. CUDA retains its historical all-dtype approximation. This estimates
-selection cost, not isolated provider throughput. The existing conservative
-P>4 model is retained. ELPA's
-small, fallback and context allocations remain outside its compiled arena
-([native workspace coverage](../../architecture/memory-model.md#measured)).
+- **Zero compile probes, zero disk caches, zero KV exchanges.** The round count
+  and local-vs-mesh choice follow deterministically from
+  `analytic_op_bytes(op, n, itemsize, share=...)` against `budget_bytes`, the
+  batch size `B`, and `SINGLE_MATRIX_DISTRIBUTE_BYTES = 3.0 GiB`.
+- **Batched stacks (`B > 1`)** always take the fewest local rounds whose
+  per-rank working set fits the room (keeping `P` independent solves running in
+  parallel), falling back to the whole-mesh solver only when even a single
+  whole matrix per rank exceeds the room.
+- **Single matrices (`B == 1`)** route to the whole-mesh solver once the
+  single-matrix working set exceeds `3.0 GiB` (when a distributed provider is
+  available) or exceeds the room.
+- **Unified routing ledger.** Every routing decision — from `resolve._size_route`,
+  `Plan.stack_route`, `Plan.admits_local_batch` and `_size_routed_library` — is
+  recorded into the single ledger `Plan.routing_decisions()` (and formatted as
+  the QC `ROUTING SUMMARY` table in `gwjax.out`). `Plan.decision` reports the
+  chosen `(backend, route, rounds)` ([decision-keyed programs](api.md#eigh-stack)).
+  An unavailable distributed provider can never displace a fitting local route;
+  if no local round fits, the mesh route remains the minimum-footprint
+  candidate with the existing over-budget reporting policy.
 
 **cuSOLVERMp eigh is block-cyclic by relabeling.** A `P('x','y')` operand is
 one `(n/p, n/p)` tile per rank. Handing cuSOLVERMp the same local buffers with

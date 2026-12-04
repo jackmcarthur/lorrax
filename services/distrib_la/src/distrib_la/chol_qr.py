@@ -32,6 +32,7 @@ from lxkit import ordered_psum
 from distrib_la.local_eigh import eigh_local
 
 __all__ = [
+    "chol_qr2",
     "batched_chol_qr2",
     "batched_gram_right_svd",
     "batched_hermitian_subspace_eigh",
@@ -196,6 +197,10 @@ def batched_chol_qr2(A, *, rcond: float | None = None, return_r: bool = True):
         _fallback_qr_only,
         None,
     )
+
+
+#: Alias for :func:`batched_chol_qr2` (accepts single 2D ``(m, n)`` or batched ``(..., m, n)``).
+chol_qr2 = batched_chol_qr2
 
 
 def batched_gram_right_svd(Y):

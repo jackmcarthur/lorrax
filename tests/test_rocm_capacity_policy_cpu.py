@@ -278,17 +278,18 @@ def test_measured_stack_placement_keeps_batches_and_unavailable_provider_local(m
 
     monkeypatch.setattr(pm, 'mesh_platform', lambda _mesh: 'ROCM')
     monkeypatch.setattr(pm, 'resolve_eigh_capacity', lambda *_a, **_k: ('elpa', None))
+    # Dead _EIGH_SECONDS / _eigh_seconds table is deleted; routing is unified byte-driven
+    # across CUDA, ROCm, and CPU (float32 / complex64 stay local-batch when fitting room).
+    assert not hasattr(pm, '_EIGH_SECONDS')
+    assert not hasattr(pm, '_eigh_seconds')
     for dtype in (np.float32, np.complex64):
-        for kind in ('one', 'mesh'):
-            assert pm._eigh_seconds(kind, 8192, 4, 'ROCM', dtype) is None
-            assert pm._eigh_seconds(kind, 8192, 4, 'CUDA', dtype) == pm._eigh_seconds(
-                kind, 8192, 4, 'CUDA', np.complex128)
         policy = pm.plan('eigh', mesh, backend='auto', n=8192,
                          budget_bytes=room, batched_route='auto')
         before = len(provider_calls)
         assert policy.stack_route((1,8192,8192), dtype).route == pm.ROUTE_BATCH_RESHARD
         assert len(provider_calls) == before
-    # The unchanged interpolation can round an anchor by one floating-point ulp.
-    for kind, n, seconds in (('one',8192,2.05), ('mesh',8192,6.53/4),
-                             ('one',16384,13.7), ('mesh',16384,29/4)):
-        assert pm._eigh_seconds(kind,n,4,'CUDA') == pytest.approx(seconds,rel=2e-15)
+    # Unified analytic_op_bytes / decide_route agrees identically across CUDA, ROCm, and CPU.
+    for plat in ('CUDA', 'ROCM', 'cpu'):
+        d_f64 = pm.decide_route('eigh', nb=1, n=6144, dtype=np.float64, ranks=4, room=room, platform=plat)
+        d_c128 = pm.decide_route('eigh', nb=1, n=6144, dtype=np.complex128, ranks=4, room=room, platform=plat)
+        assert d_f64.local_batch and not d_c128.local_batch

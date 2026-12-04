@@ -294,21 +294,48 @@ CUDA, ScaLAPACK `pzheevd` on CPU), one matrix after another. Per device it
 holds the vectors stack $sBn^2/P$, the values and one solve's workspace. It is
 the only route for a matrix that does not fit one device.
 
-**The decision.** `distrib_la.place()` takes route (c), at the fewest rounds
-whose compiled program fits the caller's room, when it is also the faster
-(`_eigh_seconds`); otherwise the whole mesh, priced by its own program compiled
-plus the provider's size query, with one warning when even that is over the
-room. Each comparison is a room test, so the decision is cached per class of
-rooms that decide it alike ([memory model § prices](memory-model.md#measured)). Every site asks for the whole mesh with the deck's eigh
-request, `LinalgResolution.eigh_backend` (`resolve_linalg`, the one owner):
+**The decision.** `distrib_la.decide_route()` (called by `distrib_la.place()`,
+`Plan.admits_local_batch()` and `distrib_la.resolve`) is the single analytic
+byte-driven routing rule across CUDA, ROCm and CPU, with zero hardcoded
+matrix-size thresholds and zero platform-specific timing tables:
+
+- Single-matrix working set `analytic_op_bytes(op, n, itemsize, share=1)` (e.g.
+  `8·n²·item` for `eigh`, `5·n²·item` for `solve_lu`, `4·n²·item` for
+  `cholesky`): a single matrix (`B == 1`) prefers the distributed mesh once its
+  single-matrix working set exceeds `SINGLE_MATRIX_DISTRIBUTE_BYTES = 3.0 GiB`
+  (when a distributed provider is available) or does not fit the room.
+- Batched stacks (`B > 1`): `decide_route` picks route (c) at the fewest rounds
+  whose per-rank working set fits the caller's room (keeping `B` solves
+  parallel across all `P` ranks rather than serializing `B` whole-mesh solves),
+  and routes to the distributed mesh only when even a single local matrix per
+  rank does not fit the room.
+- Every routing decision is recorded once in the unified `Plan.routing_decisions()`
+  ledger and printed in the GW driver's quantum-chemistry-style
+  `MEMORY & ROUTING PLAN` and `ROUTING SUMMARY` tables (`gw.production_report`).
+
+Every site asks for the whole mesh with the deck's eigh request,
+`LinalgResolution.eigh_backend` (`resolve_linalg`, the one owner):
 `linalg = local` asks `auto`, which is the platform's capacity eigh where one
 exists and a refusal by name (`GATE eigh_capacity_route`) at the stack that
-needs it where none does (ROCm today); `linalg = distributed` asks
-`distributed`, refused at plan time where the leg has none. The tangential sectors decide each stack so
-(`gw.tangential_execution.staged_eigh`); a caller that passes a
-room instead lets `distrib_la` decide each stack by the same price
+needs it where none does; `linalg = distributed` asks `distributed`, refused at
+plan time where the leg has none. The tangential sectors decide each stack so
+(`gw.tangential_execution.staged_eigh`); a caller that passes a room instead
+lets `distrib_la` decide each stack by the same byte price
 ([API § eigh-stack](../services/distrib_la/api.md#eigh-stack)). Each figure is
-the largest any rank read and no size is exchanged, so every rank decides alike.
+pure arithmetic on `(op, B, n, dtype, P, room)` so every rank decides alike
+with zero compile probe and zero cross-rank exchange.
+
+**Tall-skinny QR & subspace eigensolvers (`distrib_la.chol_qr`).** Tall-skinny
+orthonormalization and low-rank Gram/Hermitian reductions across active
+subspaces (`LocalSubspacePlan.qr`, `CpuSubspacePlan.qr`, `XlaSubspacePlan.qr`,
+`DistributedSubspacePlan.qr`), tangential response pencils
+(`gw.response_pencil`), tangential direction selection (`n >= 4096`),
+htransform (`bandstructure.fh_interp`) and pseudobands (`solvers.pseudobands`,
+`solvers.pseudobands_v2`) use shared `distrib_la.chol_qr2` / `batched_chol_qr2`
+(two-pass Cholesky-QR2 with automatic rank-deficient fallback to Householder
+QR, preserving $\lVert Q^\dagger Q - I\rVert \le 10^{-13}$ without sequential
+`geqrf`/`orgqr`), `batched_gram_right_svd`, `batched_hermitian_subspace_eigh`,
+and `distributed_chol_qr2`.
 
 **At run time.** An eager route-(c) call admits the executable it runs before it
 executes: the attempt's `memory_analysis` plus the solver workspace outside it

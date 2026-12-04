@@ -111,19 +111,20 @@ the helper retains the constraint; a genuinely different layout still reshards.
 The PPM wrapper likewise adopts matching pole frequencies, even/odd residues,
 validity masks and Wc(0) directly from the producer on its existing face.
 
-CPU compiler heaps are separate from that live-array count. A cold P121
-1 MiB all-to-all compile left 30.39 GiB of node PSS, although glibc had
-already freed most of the compiler scratch. Releasing those free pages
-with input and executable live reduced it to 14.32 GiB, with exact output
-and unchanged warmed collective latency. The shared real-compile boundary
-(`common.jax_compile_cache`) now reclaims free glibc pages only on CPU, when
-both RSS growth and free heap reach the existing malloc trim threshold
-(128 MiB by default). Its RSS watermark spans smaller compiles and follows
-natural deallocation. The existing `LORRAX_MALLOC_TUNE` opt-out and threshold
-win; GPU compiles, persistent-cache hits, and tiny follow-up compiles do not
-trim. The integrated P121 probe used one trim per rank (15.8 ms median,
-4.35 s cold compile); this reduces retained host memory after compilation,
-not the compiler's transient peak (evidence:
+Compiler heaps are separate from that live-array count. A cold P121 1 MiB
+all-to-all compile left 30.39 GiB of node PSS, although glibc had already freed
+most of the compiler scratch. Releasing those free pages with input and
+executable live reduced it to 14.32 GiB, with exact output and unchanged warmed
+collective latency. The shared real-compile boundary
+(`common.jax_compile_cache`) reclaims free glibc pages after real cold compiles
+on **both CPU and GPU** via `malloc_trim(0)` with RSS/free-heap hysteresis
+(both RSS growth and free heap must exceed the malloc trim threshold, 128 MiB
+by default). Its RSS watermark spans smaller compiles and follows natural
+deallocation. The existing `LORRAX_MALLOC_TUNE` opt-out and threshold win;
+persistent-cache hits and tiny follow-up compiles do not trim. The integrated
+P121 probe used one trim per rank (15.8 ms median, 4.35 s cold compile); this
+reduces retained host memory after compilation, not the compiler's transient
+peak (evidence:
 `/pscratch/sd/j/jackm/cs_claude/htransform_followup_20261022/winterp_evidence/collective_p121_*`).
 
 ### Routes and admission {#routes}
@@ -142,7 +143,12 @@ fresh compilation at every candidate mesh. If no square mesh up to P = 4096
 fits the model, the report says so and names the quoted binding stage. A route that opens
 a provider context under `linalg = local` carries it as its `outside` term
 (`memory.contexts()`). Every decision prints once on rank 0 (`route <site>: <route>
-(<prices>)`) and the run report's Routes table lists each with its count.
+(<prices>)`); dense linear-algebra routing follows the unified closed-form byte
+model (`distrib_la.analytic_op_bytes` / `distrib_la.decide_route`, identical
+across CUDA, ROCm and CPU), and `gwjax.out` renders both an upfront
+quantum-chemistry-style `MEMORY & ROUTING PLAN` table and a closing
+`ROUTING SUMMARY` table from the unified `Plan.routing_decisions()` ledger
+(`gw.production_report`).
 
 | site | routes |
 |---|---|
@@ -784,7 +790,7 @@ the static Σ channels read it, before Hartree and the τ sweep.
 | head wings | `n_ends` gathered endpoint blocks `16·N_k·n_s·block·N_b` | `qsgw_head.head_wing_mu_block`: the fixed tile, at least 16 centroids | — |
 | exciton_bands C_q | P_R and its update, one ψ chunk and its Pk | `vq_interp.build_cq_q_chunk`: q rows within the fixed tile | — |
 | htransform R images | f(H)_R and the back-map L_R, `16·N_k·N_B·(N_B + N_T)/P` (`N_B` = spin × nodes, `N_T` = spin × centroids, 0 when they are the nodes), and the int16 WS code tiles `2·N_k·N_B·(N_B + N_T)/P` | `fh_interp.build_fH_R` compiled (one program); `node_pair_table` exact code extents; WS tie-mask tile's own compiled executable | warns and admits |
-| BSE coarse-to-fine W | resident coarse W plus the fine output on the centroid face, and one fixed tile of embedding/FFT scratch | `bse_densify.make_w_densifier` scans centroid-face blocks within `TILE_BYTES`; shared `densify_w` admits the exact executable's output and scratch beside resident arrays | warns and admits |
+| BSE coarse-to-fine W & direct `W_R` | resident coarse W plus the fine output on the centroid face, and one fixed tile of embedding/FFT scratch; BSE direct matvec stores static `W_R` in real `float64` (halving BSE `W_R` HBM capacity and bandwidth: `8·N_k·μ²/P` instead of `16·N_k·μ²/P`) and streams `srlr` directly to `output='R'` | `bse_densify.make_w_densifier` scans centroid-face blocks within `TILE_BYTES`; shared `densify_w` admits the exact executable's output and scratch beside resident arrays | warns and admits |
 | restart write | one sharded tile, `max(16·Q·μ²/P, 16·Q·μ·N_G/P)` (SlabIO writes per-rank hyperslabs) | — | — |
 
 Replicated per-process metadata includes the TRS-augmented centroid permutation

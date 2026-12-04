@@ -241,11 +241,14 @@ The stage owns the transforms and the launch rule. A transform runs one line
 transform per line along z, then y, then x; the forward transform after the Mid
 uses the same axis order. The line transform is the leg's policy, the stage's
 one vendor seam (`line_fft`, with the copy and the lane read): a cuFFTDx thread
-FFT under NVRTC, the kdft direct DFT against compile-time twiddles under hipRTC
-(`LRX_KBOX_DIRECT_DFT`; a wavefront of 64 lanes). `lrx_kbox::fft_direction`
-names the leg's direction type, so one mode text serves both legs; the CUDA
-images are byte-identical to those of the stage before the split (CUDA 13.4
-NVRTC, sm_80, modes 2/3, 7, 8, 9, 11 and the BSE outer load).
+FFT under NVRTC, and the compile-time $O(N\log N)$ `kdft::line_reg` /
+`lrx_kbox::line_fft` engine under hipRTC (`kdft_plan.h`, `kdft_core.h`:
+mixed-radix Stockham + Winograd `{2, 3, 4, 5, 8, 16, 32}` + conjugate-pair `{7}`
++ Rader prime `{11..37}` for $N \le 40$, replacing the retired $O(N^2)$ direct
+DFT; a wavefront of 64 lanes). `lrx_kbox::fft_direction` names the leg's
+direction type, so one mode text serves both legs; the CUDA images are
+byte-identical to those of the stage before the split (CUDA 13.4 NVRTC, sm_80,
+modes 2/3, 7, 8, 9, 11 and the BSE outer load).
 
 **Bank geometry** (`lrx_kbox::Geometry`). A column's z line is padded to
 $n_{kz}|1$ and the column stride to $(n_{kx}n_{ky}(n_{kz}|1))|1$ elements;
@@ -299,7 +302,7 @@ measured record above `ffi.fft.make_kconv_klead_unfold`.
 
 | mode | arm (`arm=`) | condition (`build()`) | cubic grids A100 / H100 / 99 KiB | gain (A100) |
 |---|---|---|---|---|
-| 7 | `m7f`: fused single-arm tile, reading the k-fastest tables | the `_kf` target (the tables present), single arm (a block holds a spin group of ≥ 2 columns), whole group ($d = n_s$), $n_s \le 2$, no tile tables, `pinfo` fits | $n_s$ 1: 2³–13³ / 2³–15³ / 2³–11³; $n_s$ 2: the same | Fe 8³ 7.84 → 4.06 ms |
+| 7 | `m7f`: fused single-arm tile (k-fastest tables, warp/wavefront broadcast of $W_R$, persistent SMEM `kout`/spin cache, identity/diag/antidiag spin fast-paths, 2-stage `(y, x)` IBZ output pruning with `uint16` plane tables; Mode 9→7 fused `W_wedge` variant) | the `_kf` target (the tables present), single arm (a block holds a spin group of ≥ 2 columns), whole group ($d = n_s$), $n_s \le 2$, no tile tables, `pinfo` fits (also ported to ROCm `kdft` with wavefront SSO broadcast) | $n_s$ 1: 2³–13³ / 2³–15³ / 2³–11³; $n_s$ 2: the same | Fe 8³ 7.84 → 4.06 ms |
 | 7 | `tt`: tile tables | single arm, $n_s = 4$, `tile_table_plan` finds a tile at ≥ 2 blocks per SM | 2³–8³ / 2³–9³ / 2³–7³ | 1.90× |
 | 7 | `chain`: stage, transform3, Mid, transform3, store | single arm otherwise: the legacy targets (no k-fastest tables; an output spin block $d < n_s$ only through `_block`), or $n_s = 4$ without a tile | no current caller | (the reference) |
 | 7 | `m7s`: orbit-blocked persistent plane pass, pair-major $W_R$, overlapped column pass | arm 2 (one padded column fits a block), $n_s = 2$, whole group, its static tables fit | 14³–21³ / 16³–23³ / 12³–18³ | 1.10–1.30× |
@@ -308,7 +311,7 @@ measured record above `ffi.fft.make_kconv_klead_unfold`.
 | 9 | `w2`: batched scalar gather, fixed-column store, two blocks a SM | single arm, $n_l = n_r = 1$, sm_80+, $N_k \ge 128$ | 6³–13³ / 6³–15³ / 6³–11³ | Fe 8³ 1.317 → 0.950 ms |
 | 9 | `single` | single arm otherwise | 2³–5³ (all classes) | (the reference) |
 | 9 | `split` | no block holds a group of two columns | ≥ 14³ / ≥ 16³ / ≥ 12³ | (the reference) |
-| 11 | `m11f` (`m11q` with `rows=`): fused single-arm tile | single arm, $n_s = 2$, no vertices, no tile tables, `pinfo` fits | 2³–10³ / 2³–11³ / 2³–9³ | Fe 8³ 9.92 → about 5.0 ms (`acc=None` 2.5×, `rows=` 2.8×) |
+| 11 | `m11f` (`m11q` with `rows=`): universal fused single-arm tile (+ `LRX_ACC_F64` float64 accumulator when `complete=1`, halving HBM traffic) | single arm, $n_s \in \{1, 2, 4\}$ (CUDA `m11f`/`m11q` on $n_s=2$, `tt` on $n_s=4$; ROCm universal `m11f`/`m11q` across $n_s \in \{1, 2, 4\}$ on both single and race-free 3-kernel split arms), no vertices | 2³–10³ / 2³–11³ / 2³–9³ | Fe 8³ 9.92 → about 5.0 ms (`acc=None` 2.5×, `rows=` 2.8×) |
 | 11 | `tt` | single arm, $n_s = 4$, no vertices | 2³–6³ / 2³–7³ / 2³–5³ | 1.73× |
 | 11 | `single` | single arm otherwise ($n_s$ 1, vertices) | $n_s$ 1: 2³–17³ / 2³–19³ / 2³–14³ | (the reference) |
 | 11 | `split` | a pair's $2n_s^2$ columns exceed a block | $n_s$ 2: ≥ 11³ / ≥ 12³ / ≥ 10³ | (the reference) |
@@ -594,6 +597,10 @@ right, then runs mode 0 on $P^L$, $P^R$.
   without a transpose. With it unset, `D` is row-major
   `(parent, spin_l, μ, spin_r, ν)`. Only the load's address arithmetic
   differs.
+- **Conjugation closure (`LRX_CONJ_CLOSE`, modes 1 and 6).** When the paired
+  convolution is Hermitian-closed (e.g. ζ-fit pair Grams where $A = B$), modes
+  1 and 6 support the fused `2 * Re(accum)` closure option on both CUDA and
+  ROCm, halving redundant pair work without a post-pass.
 - **Vertex.** Production folds the post-unfold Lorentz vertex into `coef_r`
   (`isdf.core._parent_conv_vertices`, with the phase conjugated because the
   load returns a conjugate). The kernel's `perm`/`phase` attributes therefore
@@ -636,7 +643,7 @@ both factors at most 40, or $(n, 1)$ for $n \le 40$ without one. Block FFTs
 are not used because cuFFTDx's fp64 database lacks lengths such as 45, 54,
 75, 90, 150 and 250, which would need Bluestein and a host-built workspace.
 
-**ROCM** (`src/ffi/cpp/kdft/plane_gather_*`): the same kernel design and splits (`plane_fft_split`, factors ≤ 40), with three differences. Each factor line is one register Cooley–Tukey step of direct DFTs against the k-box stage's compile-time twiddles ($M = RQ$, $R$ the largest divisor ≤ $\sqrt M$; $M(R+Q)$ products; a prime factor is one direct DFT), the role cuFFTDx's thread FFT plays on CUDA. The gather is synchronous (gfx90a has no `cp.async` in this subset) and the grid is grid-stride, not persistent. $P_B$ is the most planes (≤ 8) within half a block's 64 KiB of LDS, else one plane within all of it (`ffi.fft.kdft_plane_fft_pb`; `GATE kdft-plane-residency` beyond, so 80² keeps the XLA route on ROCM). Measured per call on one GCD: 25² Fe slab 1.32×, 54² 1.31×, 40²–45² 2.4–3.3×, 32² 0.93× (kept on XLA).
+**ROCM** (`src/ffi/cpp/kdft/plane_gather_*`): the same kernel design and splits (`plane_fft_split`, factors ≤ 40), with three differences. Each factor line uses the compile-time $O(N\log N)$ `kdft::line_reg` engine (mixed-radix Stockham + Winograd `{2, 3, 4, 5, 8, 16, 32}` + conjugate-pair `{7}` + Rader prime `{11..37}` for $N \le 40$), the role cuFFTDx's thread FFT plays on CUDA. The gather is synchronous (gfx90a has no `cp.async` in this subset) and the grid is grid-stride, not persistent. $P_B$ is the most planes (≤ 8) within half a block's 64 KiB of LDS, else one plane within all of it (`ffi.fft.kdft_plane_fft_pb`; `GATE kdft-plane-residency` beyond, so 80² keeps the XLA route on ROCM). Measured per call on one GCD: 25² Fe slab 1.32×, 54² 1.31×, 40²–45² 2.4–3.3×, 32² 0.93× (kept on XLA).
 
 `make_plane_fft_gather` decides once, at build, and announces the route.
 Mode 10 serves a plane when both axes split and
@@ -678,7 +685,12 @@ Both native outer providers require complex128 operands. The BSE route owner kee
 $A[k,c,b,\nu] = \sum_{a,\mu}\overline{\psi_c[k,c,a,\mu]}\,U[k,a,\mu,b,\nu]$ ($\psi_c$ the conduction wavefunctions at the centroids) in the store,
 so $U$ never reaches HBM: one resident block per SM, two 8-warp groups
 alternating on two banks, partial sums added in a fixed phase order
-(deterministic). It needs the two banks within the opt-in memory and the
+(deterministic). It supports batched multi-trial decode (a leading trial axis
+$T$, sharing a single `W_R` load across trials with `t_groups` SM wave-tail
+balancing so small-trial stacks keep all SMs saturated) and real `float64`
+`W_R` operands (since static Hermitian $W_{\mu\nu}(q)$ transforms to real
+$W_{\mu\nu}(R)$ under time-reversal/inversion symmetry, halving BSE `W_R` HBM
+capacity and bandwidth). It needs the two banks within the opt-in memory and the
 per-lane accumulator $\lceil N_k/16\rceil\cdot\lceil n_c/8\rceil \le 8$ m8n8
 blocks (`ffi.fft.klead_outer_decode_refusal`). A caller that gets a reason
 from either refusal function keeps the next route down (outer load with an
@@ -692,7 +704,7 @@ its stored U within the fixed tile (`bse_stack_matvec.plan_w_blocks`).
 the tensor cores, for comparing the two on devices where their rates differ.
 
 **ROCM** (`src/ffi/cpp/kdft/kconv_outer_rocm_ffi.cc`, kernels in `kconv_outer_kernel.h` on the
-same k-box stage, line transform the direct DFT): the CUDA kernels' work items, V-reuse order,
+same k-box stage with the $O(N\log N)$ `line_fft` engine, supporting batched multi-trial decode and real `float64` `W_R`): the CUDA kernels' work items, V-reuse order,
 decode phases (`plan_phases`), slots and item counter, with three differences. The K sum and the
 decode run on the FP64 FMA pipe (gfx90a has no spelling of the m8n8k4 fragment contract), so U and
 A agree with the XLA chain to round-off (gate `tests/test_kdft_outer_gate.py`, 1e-12; measured
@@ -756,7 +768,7 @@ not of the traffic.
 | `GATE kdft-kconv-parent-tile` | factory build (ROCM) and kernel build | mode 1's output column ($2n_s^2$ padded columns) does not fit a block's 64 KiB of LDS (`ffi.fft.kdft_parent_refusal`) | none: the factory keeps the XLA route, one warning per grid |
 | `GATE kdft-kconv-outer-box`, `kdft-kconv-outer-decode-slower` | factory build (ROCM) | the measured routing rule: the outer load's 8 × 8 box exceeds half a block's LDS, or the fused decode (always; measured slower) | none: the BSE keeps the next route down, one warning per grid; `LORRAX_KDFT_OUTER=all` is the A/B |
 | `GATE kdft-kconv-outer-tile`, `kdft-kconv-outer-decode-tile` | factory build (ROCM) and kernel build | the ROCM outer load's padded column does not fit a block's 64 KiB of LDS (nk above about 4000), or the fused decode needs more than 32 accumulators per thread (`ffi.fft.kdft_outer_refusal`, `kdft_outer_decode_refusal`) | none: the BSE keeps the next route down (outer load + XLA decode, or the XLA encode + kdft mode 2), one warning per grid |
-| `GATE kdft-kbox-residency` | factory build (ROCM) and kernel build | mode 7's spin group (two columns at $n_s = 1$) does not fit a block's 64 KiB of LDS on the k-box single arm (`ffi.fft.kdft_kbox_refusal`, the handler's `kbox_plan`); the split arm is not ported | none: the router keeps the XLA unfold + kdft route, one warning per grid |
+| `GATE kdft-kbox-residency` | factory build (ROCM) and kernel build | mode 7's spin group does not fit either the single arm or the ported split arms (arm 2 column-resident / arm 1 4-phase) within a block's 64 KiB of LDS (`ffi.fft.kdft_kbox_refusal`, the handler's `kbox_plan`) | none: the router keeps the XLA unfold + kdft route, one warning per grid |
 | `GATE kdft-kbox-residency` (modes 9, 11) | factory build (ROCM) and kernel build | neither k-box arm holds the grid: the single arm's spin group ($n_l n_r$ columns, mode 9) or Green pair ($2 n_s^2$, mode 11) exceeds a block's 64 KiB of LDS and so does the split arm's plane tile of one group ($n_l n_r$, resp. $n_s^2$, columns of a padded $(k_y, k_z)$ plane; e.g. $n_s = 4$ at 16³) (`ffi.fft.kdft_kbox_wedge_refusal` / `kdft_kbox_chi_refusal` via `kdft_kbox_arm`, the handler's `plan()`) | none: the factory keeps its XLA route, one warning per grid |
 | `GATE kdft-nk` (modes 9, 11) | factory build (ROCM) | nk above `ffi.fft.KDFT_KBOX_RSPACE_NK_MAX` = 10240, the k-lead family's verified range (gated at 40×16×16) | none: the factory keeps its XLA route, one warning per grid |
 | `GATE kdft-kbox-chi-2d` | factory build (ROCM) | mode 11 on a 2-D k-grid with an axis above `ffi.fft.KDFT_KBOX_CHI_2D_AXIS_MAX` = 24: measured 0.72–0.91× the XLA route (32×32×1, 40×8×1, 40×40×1; one MI250X GCD, 128×128 tile) | none: the factory keeps its XLA route, one warning per grid |

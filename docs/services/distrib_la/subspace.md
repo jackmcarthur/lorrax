@@ -114,17 +114,25 @@ in use, not the capacity.
 | `eigh(H, active)` | the lowest `n_eig` eigenpairs of the leading `active × active` block; missing values are `+∞`, unused columns zero | none (replicated input) |
 | `reconstruct(V, HV, C, active, template, columns=, compute_image=, start=)` | $X = C^{\mathsf T} V$ and $HX = C^{\mathsf T} HV$ over the active rows | none |
 | `orthogonalize(V, P, active, start=)` | CGS2 of $P$ against the selected rows (below) | coefficients only |
-| `qr(P)` | reduced QR of a block (TSQR when distributed) | small R factors |
+| `qr(P)` | reduced QR of a block (`batched_chol_qr2` locally, `distributed_chol_qr2` / TSQR when distributed) | small Gram / R factors |
 | `normalize(P, rank)` | whitens the first `rank` rows of a correction block by a second Gram | through `project`/`eigh` |
 
 `project` reduces only the new panel because $H$ is already replicated:
 re-summing the old block would multiply it by the rank count.
 
-**TSQR.** The distributed `qr` factors each rank's local tile, gathers only
-the reduced $R$ factors (`(P·b, b)`, the `qr_stacked_r` scratch), takes the QR
-of that small stack and applies each rank's slice of its $Q$ to the local
-factor. Nearly dependent blocks therefore never pass through normal equations,
-which would square their condition number. A tile with fewer entries than the
+**CholQR2 and TSQR.** All four subspace plans (`LocalSubspacePlan`,
+`CpuSubspacePlan`, `XlaSubspacePlan`, `DistributedSubspacePlan`) delegate `qr`
+to `distrib_la.chol_qr`: local tall-skinny blocks run `batched_chol_qr2`
+(two-pass Cholesky-QR2 using GEMM + `potrf` + `trsm`, replacing slow sequential
+Householder `geqrf`/`orgqr`), and distributed blocks run `distributed_chol_qr2`
+(two-pass distributed Gram all-reduce + Cholesky, falling back automatically to
+TSQR on rank-deficient or ill-conditioned blocks whenever a Cholesky factor is
+non-finite or non-PD). Both paths preserve $\lVert Q^\dagger Q - I\rVert \le
+10^{-13}$ and exact subspace projection parity $\le 10^{-12}$, including on
+rank-deficient or zero inputs. When TSQR runs on the fallback path, each rank
+factors its local tile, gathers only the reduced $R$ factors (`(P·b, b)`, the
+`qr_stacked_r` scratch), takes the QR of that small stack and applies each
+rank's slice of its $Q$ to the local factor. A tile with fewer entries than the
 block width contributes its reduced height.
 
 ## CGS2 orthogonalization {#cgs2}

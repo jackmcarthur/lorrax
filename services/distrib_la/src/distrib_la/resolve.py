@@ -801,29 +801,25 @@ def one_device_max_n(op: str, platform: str, room: int | None = None) -> int | N
 
     A size row (:data:`ONE_DEVICE_MAX_N`) is the bound.  A room leg
     (:data:`ONE_DEVICE_BY_ROOM`) derives it from the caller's per-rank ``room``: the
-    largest ``n`` with ``one_device_bytes(op, n) <= room``; no room, no bound.  A shape
+    largest ``n`` with ``analytic_op_bytes(op, n) <= room``; no room, no bound.  A shape
     rule on a value every rank shares: no exchange, no sync."""
     bound = ONE_DEVICE_MAX_N.get((op, str(platform)))
     if bound is not None:
         return bound
     if (op, str(platform)) in ONE_DEVICE_BY_ROOM and room is not None:
-        import math
-        from distrib_la._one_device import one_device_bytes
-        from distrib_la.plan import room_test
-        n = room_test(lambda r: math.isqrt(int(r) // one_device_bytes(op, 1)) if int(r) > 0 else 0, room)
+        from distrib_la.plan import analytic_op_bytes, room_test
+        unit = analytic_op_bytes(op, 1)
+        n = room_test(lambda r, u=unit: math.isqrt(int(r) // u) if int(r) > 0 else 0, room)
         return n if n >= 1 else None
     return None
 
 
 def _size_route(op: str, mesh_xy, n, room: int | None = None) -> str | None:
     """Guard 1b: ``one_device`` when the leg has a size row, ``n`` is known and
-    within it, and (given a ``room``) one whole matrix's priced program fits that
-    room; None (the leg's library) otherwise.  Announced once per decision.
-
-    The room cap is the capacity half of the route: ``one_device`` holds whole
-    matrices on a rank, exactly what a caller that hands ``distributed`` a room
-    has found does not fit (``lxkit.memory.admit``, memory-model.md#routes).
-    A shape price against a caller value every rank shares: no exchange, no sync."""
+    within it, and (given a ``room``) one whole matrix's analytic working set
+    (:func:`distrib_la.plan.analytic_op_bytes`) fits that room; None (the leg's
+    library) otherwise.  Announced once per decision and recorded in the unified
+    :func:`distrib_la.plan.routing_decisions` ledger."""
     platform = mesh_platform(mesh_xy)
     bound = one_device_max_n(op, platform, room)
     if bound is None or n is None:
@@ -832,12 +828,11 @@ def _size_route(op: str, mesh_xy, n, room: int | None = None) -> str | None:
     # Every room leg has a whole-mesh provider, including pure-JAX ROCM LU.
     library = _DISTRIBUTED_DEFAULT.get((op, platform)) or "no library (refused)"
     chosen = ONE_DEVICE if int(n) <= bound else library
+    from distrib_la.plan import analytic_op_bytes, record_routing_decision, room_test
+    need = analytic_op_bytes(op, int(n))
     priced = ""
     if chosen == ONE_DEVICE and room is not None:
-        from distrib_la._one_device import one_device_bytes
-        need = one_device_bytes(op, int(n))
-        from distrib_la.plan import room_test
-        if room_test(lambda r: need > int(r), room):
+        if room_test(lambda r, nd=need: nd > int(r), room):
             chosen = library
         priced = (f"; one whole matrix {need / 1e9:.2f} GB/rank "
                   f"{'over' if chosen != ONE_DEVICE else 'within'} room {int(room) / 1e9:.2f} GB")
@@ -847,6 +842,16 @@ def _size_route(op: str, mesh_xy, n, room: int | None = None) -> str | None:
         f"size route ({'room' if (op, platform) in ONE_DEVICE_BY_ROOM else 'ONE_DEVICE_MAX_N'}: "
         f"n <= {bound} -> {ONE_DEVICE}, larger -> {library}"
         f"{priced})")
+    record_routing_decision(
+        stage=f"distrib_la.resolve.{op}",
+        op=op,
+        shape=f"n={int(n)} ({px}x{py})",
+        workspace_bytes=int(need),
+        room_bytes=None if room is None else int(room),
+        route="local-batch" if chosen == ONE_DEVICE else "distributed-face",
+        reason=(f"size route: n={int(n)} {'<=' if int(n) <= bound else '>'} {bound} -> {chosen}{priced}"),
+        platform=platform,
+    )
     announce_once(
         ("distrib_la.resolve", op, "size-route", platform, px, py, chosen),
         f"  [distrib_la.resolve] {op} 'distributed' on the {px}x{py} {platform} "

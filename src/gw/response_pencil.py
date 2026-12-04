@@ -9,8 +9,9 @@ the rank owns: :data:`DEVICE_PENCILS` is a source with the contract of
 ``minimax.host_pencils``. Every decision (node count, sampled error,
 coefficient mass, stagnation, group split) stays in minimax on the host.
 
-Arithmetic. QR is the leg's ``jnp.linalg.qr``; the SVD of ``R^H`` is the
-Hermitian dilation ``[[0, R^H], [R, 0]]`` solved by
+Arithmetic. QR uses :func:`distrib_la.batched_chol_qr2` (2-pass Cholesky-QR
+with automatic exact ``jnp.linalg.qr`` fallback for ill-conditioned or padded
+pencils); the SVD of ``R^H`` is the Hermitian dilation ``[[0, R^H], [R, 0]]`` solved by
 :func:`distrib_la.eigh_local` (eigenvalues +-sigma; the positive half's
 eigenvectors are ``[u; w] / sqrt 2``), as ``distrib_la``'s polar factor does.
 rocSOLVER's ``zgesvd`` behind ``jnp.linalg.svd`` takes 5.3 s on the n = 1460
@@ -58,14 +59,14 @@ import numpy as np
 
 def _pencil(zps, columns, padding, step, *, size, rank):
     """``(s[:rank], shift[rank, rank])`` of ``minimax.host_pencils`` for one geometry."""
-    from distrib_la import eigh_local
+    from distrib_la import batched_chol_qr2, eigh_local
     rows = jnp.arange(size, dtype=jnp.float64)[:, None]
     base = -padding + (rows + columns[None, :].astype(jnp.float64))*step     # base[:, columns]
     block = 1/(base[None] - zps[:, None, None])                              # (P, size, C)
     scale = 1/jnp.sqrt(jnp.sum(jnp.real(block*jnp.conj(block)), axis=(1, 2)))
     shifted = jnp.swapaxes(scale[:, None, None]/(base[None] + step - zps[:, None, None]), 0, 1)
     hh = jnp.conj(jnp.swapaxes(scale[:, None, None]*block, 1, 2)).reshape(-1, size)   # H^H
-    q, r = jnp.linalg.qr(hh, mode="reduced")
+    q, r = batched_chol_qr2(hh)
     a = jnp.conj(r.T)                                                         # R^H: size x k
     k = a.shape[1]
     dilation = jnp.zeros((size + k, size + k), a.dtype)
@@ -89,7 +90,7 @@ def _use_bucketed_pencil() -> bool:
 def _pencil_bucketed(zp_flat, col_flat, pole_id, live_col, size_val, padding, step,
                      *, size_buck, m_buck, max_rank):
     """Bucketed ``(s[:max_rank], shift[max_rank, max_rank])`` with distinct negative sentinels."""
-    from distrib_la import eigh_local
+    from distrib_la import batched_chol_qr2, eigh_local
     rows = jnp.arange(size_buck, dtype=jnp.float64)[:, None]
     row_live = jnp.arange(size_buck, dtype=jnp.int32)[:, None] < size_val
     valid = row_live & live_col[None, :]
@@ -100,7 +101,7 @@ def _pencil_bucketed(zp_flat, col_flat, pole_id, live_col, size_val, padding, st
     scale = jnp.where(live_col, 1.0 / jnp.sqrt(jnp.where(live_col, pole_norm2[pole_id], 1.0)), 0.0)
     shifted = jnp.where(valid, scale[None, :] / (base + step - zp_flat[None, :]), 0.0)
     hh = jnp.conj(scale[None, :] * block).T                                   # (m_buck, size_buck)
-    q, r = jnp.linalg.qr(hh, mode="reduced")
+    q, r = batched_chol_qr2(hh)
     k = r.shape[0]
     col_live_k = jnp.arange(k, dtype=jnp.int32)[None, :] < size_val
     a = jnp.where(row_live & col_live_k, jnp.conj(r.T), 0.0)                  # R^H: size_buck x k

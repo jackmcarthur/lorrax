@@ -23,7 +23,7 @@ four-current physics and the $1/c$ counting are
 | C, T | the charge family ($A = 0$) and the current family ($A = 1,2,3$) |
 | $n_C$, $n_T$ | packed centroid counts of the charge and current bases (`MuBasis.n_packed`) |
 | $n_S$ | rows of sector $S$: $n_{CC} = n_C$, $n_{TT} = 3n_T$ |
-| $K_S$ | pole budget of sector $S$, $\lceil 1.8\,n_S\rceil$ on the `production` tier |
+| $K_S$ | pole budget of sector $S$, $\lceil 1.0\,n_S\rceil$ on the `production` tier (owner ruling 2026-10-22) |
 | $R_S$ | ordered pencil side of sector $S$ for one round (the `side` of the report line) |
 | $c_S$ | kept-span carrier of a face reduction, `face_ritz_carrier` of $K_S$ |
 | $N$ | parents per construction round |

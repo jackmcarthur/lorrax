@@ -54,18 +54,15 @@ ONE_DEVICE_LU_TILES = 5
 def one_device_bytes(op: str, n: int, itemsize: int = 16) -> int:
     """Per-rank device bytes of the smallest ``one_device`` round: ONE whole matrix.
 
-    eigh: :data:`distrib_la.plan.BATCH_EIGH_TILES` n^2 elements (the stack price of
-    route (c), :func:`distrib_la.eigh_stack_bytes`); solve_lu:
-    :data:`ONE_DEVICE_LU_TILES`.  complex128 by default, the dtype the leg rows
-    were measured at.  A shape rule: every rank computes the same figure."""
-    if op == "eigh":
-        from distrib_la.plan import BATCH_EIGH_TILES
-        tiles = BATCH_EIGH_TILES
-    elif op == "solve_lu":
-        tiles = ONE_DEVICE_LU_TILES
-    else:
+    Delegates to the unified :func:`distrib_la.plan.analytic_op_bytes` byte model
+    (``BATCH_EIGH_TILES`` = 8 tiles for ``eigh``, ``ONE_DEVICE_LU_TILES`` = 5 tiles
+    for ``solve_lu``; complex128 by default).  A shape rule: every rank computes
+    the exact same figure with zero hardcoded matrix extents.
+    """
+    if op not in ("eigh", "solve_lu"):
         raise ValueError(f"one_device_bytes: no one_device route for {op!r}")
-    return int(tiles) * int(n) * int(n) * int(itemsize)
+    from distrib_la.plan import analytic_op_bytes
+    return analytic_op_bytes(op, int(n), itemsize=int(itemsize))
 
 _JIT_CACHE: dict = {}
 
