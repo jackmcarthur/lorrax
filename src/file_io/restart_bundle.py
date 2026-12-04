@@ -661,7 +661,7 @@ def unfold_parent_faces(faces, restart_file, input_file, mesh_xy, *, family="cha
     centroids = load_centroid_basis(path, wfn.fft_grid, sym=sym)
     refuse_lattice_rows(centroids.lattice, wfn.fft_grid, "BSE parent reader")
     idx = centroids.centroid_indices
-    if digest != centroid_table_md5(idx):
+    if digest != centroid_table_md5(idx, centroids.lattice, wfn.fft_grid):
         raise ValueError("BSE parent restart centroid content does not match its deck")
     if not centroids.orbit_closed or (
             np.array_equal(rows, np.arange(sym.nk_tot)) and sym.nk_red != sym.nk_tot):

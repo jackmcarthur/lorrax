@@ -575,7 +575,8 @@ def load_td_model(input_file: str, mesh_xy: Mesh, *, bands, wfn_file: str | None
             refuse_lattice_rows(centroids.lattice, deck_wfn.fft_grid, "TD-GW sampling")
             idx = np.asarray(centroids.centroid_indices)
             digest = header["centroid_hashes"].get("charge")
-            if digest is not None and str(np.asarray(digest).astype(str)) != centroid_table_md5(idx):
+            if digest is not None and str(np.asarray(digest).astype(str)) != centroid_table_md5(
+                    idx, centroids.lattice, deck_wfn.fft_grid):
                 _refuse("td_centroids_md5", "deck centroids differ from the restart's",
                         "the restart's centroid table", "point the deck at the restart's centroids")
             tdgw_wfn = WfnLoader(wfn_file)

@@ -4,6 +4,8 @@ Rows on the FFT box are written as before (no attribute); rows on another
 lattice record it, and every reader refuses a file whose lattice is not the
 one it reads rows on.
 """
+import hashlib
+
 import h5py
 import numpy as np
 import pytest
@@ -11,6 +13,7 @@ import pytest
 from file_io.isdf_header import (
     IsdfHeader, off_box_lattice, require_centroid_rows, write_isdf_header)
 from file_io.restart_bundle import read_isdf_header
+from file_io.wfn_basis import centroid_table_md5
 from zeta_loader import probe_zeta_file
 
 BOX = (12, 10, 18)
@@ -69,3 +72,17 @@ def test_header_records_an_off_box_lattice_and_readers_check_it(tmp_path):
                 require_centroid_rows(f["isdf_header"], other, lattice, BOX)
     with h5py.File(box, "r") as f:
         require_centroid_rows(f["isdf_header"], cells, BOX, BOX)
+
+
+def test_centroid_digest_is_mains_on_the_box_and_names_any_other_lattice():
+    """The restart and receipt stamp: on the box the MD5 of the int64 C-order
+    rows (every stamp written before the lattice); on another lattice the same
+    bytes followed by the three int64 extents."""
+    rows = np.random.default_rng(5).integers(0, 10, size=(7, 3)).astype(np.int32)
+    flat = np.ascontiguousarray(rows.astype(np.int64)).tobytes()
+    assert centroid_table_md5(rows, BOX, BOX) == hashlib.md5(flat).hexdigest()
+    off = centroid_table_md5(rows, FINE, BOX)
+    assert off == hashlib.md5(flat + np.asarray(FINE, np.int64).tobytes()).hexdigest()
+    # The same integers on two lattices are two point sets.
+    assert len({centroid_table_md5(rows, BOX, BOX), off,
+                centroid_table_md5(rows, (24, 20, 36), BOX)}) == 3

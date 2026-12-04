@@ -95,7 +95,7 @@ def test_band_request_every_tool(tmp_path, monkeypatch, request_lines, expected)
                         lambda **k: None)
     monkeypatch.setattr(file_io.centroids, "load_centroid_basis",
                         lambda *a, **k: centroids)
-    monkeypatch.setattr(file_io.wfn_basis, "centroid_table_md5", lambda idx: "md5")
+    monkeypatch.setattr(file_io.wfn_basis, "centroid_table_md5", lambda *a: "md5")
     monkeypatch.setattr(centroid_basis.PackedCentroidBasis, "build",
                         lambda *a, **k: SimpleNamespace(describe=lambda: ""))
     monkeypatch.setattr(gw_init, "coarse_class_for_deck", lambda *a: None)

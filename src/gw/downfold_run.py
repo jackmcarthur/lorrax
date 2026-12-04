@@ -1556,12 +1556,12 @@ def resolve_parent_centroids(cfg, src_restart, mu_large, geom, out_dir, *,
     if isinstance(stamped, bytes):
         stamped = stamped.decode("utf-8")
 
-    def _verdict(fft_idx):
+    def _verdict(fft_idx, fft_grid):
         """(ok, how) for a candidate's FFT-index table against the stamp."""
         if stamped is None:
             return True, (f"row count {mu_large} only — the parent bundle "
                           f"carries no centroids_charge_md5 to check against")
-        if _centroid_table_md5(fft_idx) == stamped:
+        if _centroid_table_md5(fft_idx, fft_grid, fft_grid) == stamped:
             return True, "content-verified against centroids_charge_md5"
         return False, "content does NOT match centroids_charge_md5"
 
@@ -1598,7 +1598,7 @@ def resolve_parent_centroids(cfg, src_restart, mu_large, geom, out_dir, *,
                     f"{mu_large}; the two are not the same ISDF basis, so "
                     f"its centroid table is not written out.")
             else:
-                ok, how = _verdict(idx)
+                ok, how = _verdict(idx, _fft_grid_of(hdr))
                 if not ok:
                     log.info(
                         f"  [downfold] parent zeta_q.h5's centroid table "
@@ -1726,7 +1726,8 @@ def _write_centroid_subset(cfg, keep_idx, out_file, parent_table, fft_grid, *,
                 f"fresh GW run on this basis will re-derive the indices "
                 f"itself; it simply has no stamp to check them against.")
         else:
-            md5 = _centroid_table_md5(_frac_to_fft_idx(kept, fft_grid))
+            md5 = _centroid_table_md5(_frac_to_fft_idx(kept, fft_grid),
+                                      fft_grid, fft_grid)
             with open_h5_settled(out_file, "a") as f:
                 f.attrs["centroids_charge_md5"] = md5
             log.info(f"  [downfold] wrote {out} ({len(keep_idx)} kept "

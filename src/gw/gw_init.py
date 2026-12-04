@@ -1515,7 +1515,8 @@ def _resolve_zeta_fit_contract(
 		meta_transverse.bispinor = True
 		transverse_identity = {
 			"n_rmu": int(n_rmu_T),
-			"centroids_md5": _centroid_table_md5(cent_T_np),
+			"centroids_md5": _centroid_table_md5(
+				cent_T_np, basis_T.lattice, meta.fft_grid),
 			"solver_kind": str(solver_kind_T),
 		}
 		write_ibz_only_transverse = write_ibz_only_charge
@@ -2811,6 +2812,7 @@ def _prepare_fitted_zeta(
     			fft_grid=_meta_receipt_T.fft_grid,
     			centroid_fft_idx=(
     				transverse_wfn_data['centroid_indices']),
+    			centroid_lattice=_meta_receipt_T.mu_basis.lattice,
     			n_rmu_logical=int(_meta_receipt_T.n_rmu),
     			n_rmu_padded=int(_meta_receipt_T.n_rmu_padded)))
     return (zeta_path, mem_est, transverse_wfn_data, transverse_basis_receipt)
@@ -2978,14 +2980,19 @@ def _write_fresh_restart(
                 try:
                         with open_h5_settled(tensors_filename, 'a') as _f:
                                 _f.attrs['centroids_charge_md5'] = (
-                                        _centroid_table_md5(centroid_indices))
+                                        _centroid_table_md5(
+                                                centroid_indices,
+                                                meta.mu_basis.lattice,
+                                                meta.fft_grid))
                                 _f.attrs['charge_representation'] = (
                                         resolve_four_current_representation(
                                                 cfg.bispinor, cfg.bispinor_gw).charge_representation)
                                 if transverse_wfn_data is not None:
                                         _f.attrs['centroids_transverse_md5'] = (
                                                 _centroid_table_md5(
-                                                        transverse_wfn_data['centroid_indices']))
+                                                        transverse_wfn_data['centroid_indices'],
+                                                        transverse_wfn_data['meta'].mu_basis.lattice,
+                                                        meta.fft_grid))
                 except Exception as exc:
                         log.info(f"    [restart stamp] centroid content hashes "
                                f"not stamped ({exc}); a restart will warn "
@@ -3008,6 +3015,7 @@ def _prepare_fresh_isdf(
     	bispinor_lift=representation.charge_lift,
     	band_interval=_basis_band_interval,
     	fft_grid=meta.fft_grid, centroid_fft_idx=centroid_indices,
+    	centroid_lattice=meta.mu_basis.lattice,
     	n_rmu_logical=int(meta.n_rmu),
     	n_rmu_padded=int(meta.n_rmu_padded))
     from common.wfn_transforms import get_enk_bandrange
@@ -3115,11 +3123,12 @@ def _restart_charge_basis(
     		f"with restart = false.  This legacy bundle carries NO "
     		f"WavefunctionBasisReceipt, so authenticated endpoint "
     		f"consumers will refuse. ***")
-    elif _have_c != _centroid_table_md5(centroid_indices):
+    elif _have_c != _centroid_table_md5(
+    		centroid_indices, meta.mu_basis.lattice, meta.fft_grid):
     	raise ValueError(
     		f"restart: {tensors_filename} was written for a "
     		f"DIFFERENT charge centroid table (md5 {_have_c} on "
-    		f"disk vs {_centroid_table_md5(centroid_indices)} "
+    		f"disk vs {_centroid_table_md5(centroid_indices, meta.mu_basis.lattice, meta.fft_grid)} "
     		f"from this run's centroids_file).  Same count, "
     		f"different points ⇒ ψ/V_q sampled at the wrong r_μ "
     		f"(silently wrong physics).  Set restart = false, or "
@@ -3144,6 +3153,7 @@ def _restart_charge_basis(
     		band_interval=_basis_band_interval,
     		fft_grid=meta.fft_grid,
     		centroid_fft_idx=centroid_indices,
+    		centroid_lattice=meta.mu_basis.lattice,
     		n_rmu_logical=int(meta.n_rmu),
     		n_rmu_padded=int(meta.n_rmu_padded)))
     return (_stamped, charge_basis_receipt)
@@ -3262,12 +3272,13 @@ def _restart_current_carrier(
     			f"the wrong r_μ).  If in doubt, rerun with "
     			f"restart = false.  This legacy transverse bundle "
     			f"carries NO WavefunctionBasisReceipt. ***")
-    	elif _have_t != _centroid_table_md5(_cent_T_idx_now):
+    	elif _have_t != _centroid_table_md5(
+    			_cent_T_idx_now, basis_T.lattice, meta.fft_grid):
     		raise ValueError(
     			f"bispinor restart: {tensors_filename} was "
     			f"written for a DIFFERENT transverse centroid "
     			f"table (md5 {_have_t} on disk vs "
-    			f"{_centroid_table_md5(_cent_T_idx_now)} from "
+    			f"{_centroid_table_md5(_cent_T_idx_now, basis_T.lattice, meta.fft_grid)} from "
     			f"centroids_file_current).  Same count "
     			f"({int(_n_rmu_curr_now)}), different points ⇒ "
     			f"Σ^B evaluated with ψ sampled at the wrong r_μ "
@@ -3292,6 +3303,7 @@ def _restart_current_carrier(
     				band_interval=_basis_band_interval,
     				fft_grid=meta.fft_grid,
     				centroid_fft_idx=_cent_T_idx_now,
+    				centroid_lattice=basis_T.lattice,
     				n_rmu_logical=int(_n_rmu_curr_now),
     				n_rmu_padded=_n_rmu_T_padded))
     	from .wavefunction_bundle import (
