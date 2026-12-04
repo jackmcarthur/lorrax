@@ -361,13 +361,35 @@ __device__ __forceinline__ void lrx_dmma(double (&d)[2], double a, double b) {
     asm volatile("mma.sync.aligned.m8n8k4.row.col.f64.f64.f64.f64 {%0, %1}, {%2}, {%3}, {%0, %1};"
                  : "+d"(d[0]), "+d"(d[1]) : "d"(a), "d"(b));
 }
-// Swizzled SoA double shared-memory slabs for DMMA (8 B = 2 banks, 16-lane half-warps):
-// col_swiz = col ^ ((k & 3) << 2) ^ (((k >> 2) & 1) << 1) on unpadded width BM/BN (multiple of 16).
-// Eliminates bank conflicts on all four SMEM phases (As store/load, Bs store/load) and allows
-// sequential scalar A.re / A.im DMMA passes (bit-exact 4M accumulation order) so 64x64 complex128
-// compiles <= 128 regs (2 blocks/SM = 2x occupancy on sm_80) with zero spills.
-__device__ __forceinline__ int lrx_dmma_swiz(int k) {
+// SM80+ asynchronous global->shared copy (16 B .cg L1-bypass for complex128, 8 B .ca for float64)
+// with hardware zero-fill when pred == false (src-size = 0).
+template <typename T>
+__device__ __forceinline__ void lrx_cp_async(T* smem_dst, const T* gmem_src, bool pred) {
+    const unsigned s = static_cast<unsigned>(__cvta_generic_to_shared(smem_dst));
+    if constexpr (sizeof(T) == 16) {
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                     :: "r"(s), "l"(gmem_src), "r"(pred ? 16 : 0) : "memory");
+    } else {
+        asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n"
+                     :: "r"(s), "l"(gmem_src), "r"(pred ? 8 : 0) : "memory");
+    }
+}
+__device__ __forceinline__ void lrx_cp_commit() {
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+__device__ __forceinline__ void lrx_cp_wait0() {
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+}
+// Bank-conflict-free XOR swizzle on unpadded SMEM rows (BM/BN multiple of 16):
+//   SoA / float64 (8 B = 2 banks, 16-lane half-warps):    ((k & 3) << 2) ^ (((k >> 2) & 1) << 1)
+//   AoS complex128 (16 B = 4 banks, 8-lane quarter-warps): ((k & 3) << 1) ^ ((k >> 2) & 1)
+__device__ __forceinline__ int lrx_dmma_swiz_soa(int k) {
     return ((k & 3) << 2) ^ (((k >> 2) & 1) << 1);
+}
+template <typename T>
+__device__ __forceinline__ int lrx_dmma_swiz_aos(int k) {
+    if constexpr (sizeof(T) == 16) return ((k & 3) << 1) ^ ((k >> 2) & 1);
+    else return ((k & 3) << 2) ^ (((k >> 2) & 1) << 1);
 }
 template <typename T, int K, int N>
 struct lrx_dmma_smem {
@@ -381,7 +403,7 @@ struct lrx_dmma_smem<lrx_z, K, N> {
     __device__ __forceinline__ void store(int k, int c, lrx_z v) { re[k][c] = v.re; im[k][c] = v.im; }
 };
 template <int RT, int CT, int BM, int BN>
-__device__ __forceinline__ void lrx_dmma_k4(
+__device__ __forceinline__ void lrx_dmma_k4_soa(
     double (&cr)[RT][CT][2], double (&)[RT][CT][2],
     const lrx_dmma_smem<double, LRX_TK, BM>& As, const lrx_dmma_smem<double, LRX_TK, BN>& Bs,
     int kc, int sw, int row_base, int col_base, int g) {
@@ -396,7 +418,7 @@ __device__ __forceinline__ void lrx_dmma_k4(
     }
 }
 template <int RT, int CT, int BM, int BN>
-__device__ __forceinline__ void lrx_dmma_k4(
+__device__ __forceinline__ void lrx_dmma_k4_soa(
     double (&cr)[RT][CT][2], double (&ci)[RT][CT][2],
     const lrx_dmma_smem<lrx_z, LRX_TK, BM>& As, const lrx_dmma_smem<lrx_z, LRX_TK, BN>& Bs,
     int kc, int sw, int row_base, int col_base, int g) {
@@ -422,44 +444,133 @@ __device__ __forceinline__ void lrx_dmma_k4(
 #pragma unroll
         for (int ct = 0; ct < CT; ++ct) {
             lrx_dmma(cr[rt][ct], -ai, bi[ct]);
-            lrx_dmma(ci[rt][ct],  ai, br[ct]);
+            lrx_dmma(ci[rt][ct], ai, br[ct]);
+        }
+    }
+}
+template <int RT, int CT, int BM, int BN, bool CJ>
+__device__ __forceinline__ void lrx_dmma_k4_aos(
+    double (&cr)[RT][CT][2], double (&)[RT][CT][2],
+    const double (&As)[LRX_TK][BM], const double (&Bs)[LRX_TK][BN],
+    double wk, bool has_w, int kc, int sw, int row_base, int col_base, int g) {
+    double br[CT];
+#pragma unroll
+    for (int ct = 0; ct < CT; ++ct) {
+        double b = Bs[kc][(col_base + ct * 8 + g) ^ sw];
+        if (has_w) b *= wk;
+        br[ct] = b;
+    }
+#pragma unroll
+    for (int rt = 0; rt < RT; ++rt) {
+        const double ar = As[kc][(row_base + rt * 8 + g) ^ sw];
+#pragma unroll
+        for (int ct = 0; ct < CT; ++ct) lrx_dmma(cr[rt][ct], ar, br[ct]);
+    }
+}
+template <int RT, int CT, int BM, int BN, bool CJ>
+__device__ __forceinline__ void lrx_dmma_k4_aos(
+    double (&cr)[RT][CT][2], double (&ci)[RT][CT][2],
+    const lrx_z (&As)[LRX_TK][BM], const lrx_z (&Bs)[LRX_TK][BN],
+    lrx_z wk, bool has_w, int kc, int sw, int row_base, int col_base, int g) {
+    double br[CT], bi[CT];
+#pragma unroll
+    for (int ct = 0; ct < CT; ++ct) {
+        lrx_z b = Bs[kc][(col_base + ct * 8 + g) ^ sw];
+        if constexpr (CJ) b.im = -b.im;
+        if (has_w) b = lrx_mul(b, wk);
+        br[ct] = b.re;
+        bi[ct] = b.im;
+    }
+#pragma unroll
+    for (int rt = 0; rt < RT; ++rt) {
+        const double ar = As[kc][(row_base + rt * 8 + g) ^ sw].re;
+#pragma unroll
+        for (int ct = 0; ct < CT; ++ct) {
+            lrx_dmma(cr[rt][ct], ar, br[ct]);
+            lrx_dmma(ci[rt][ct], ar, bi[ct]);
+        }
+    }
+#pragma unroll
+    for (int rt = 0; rt < RT; ++rt) {
+        const double ai = As[kc][(row_base + rt * 8 + g) ^ sw].im;
+#pragma unroll
+        for (int ct = 0; ct < CT; ++ct) {
+            lrx_dmma(cr[rt][ct], -ai, bi[ct]);
+            lrx_dmma(ci[rt][ct], ai, br[ct]);
         }
     }
 }
 __device__ __forceinline__ double lrx_dacc(double re, double, double) { return re; }
 __device__ __forceinline__ lrx_z lrx_dacc(double re, double im, lrx_z) { lrx_z z; z.re = re; z.im = im; return z; }
 
-// BM x BN block tile (64 x 64 or 32 x 32).
-template <typename T, int BM, int BN, bool CJ>
-__device__ __forceinline__ void lrx_active_gemm_dmma(
-    const T* __restrict__ A, const T* __restrict__ B, const T* __restrict__ W,
-    const int* __restrict__ bounds, int bstride, int nb, T* C, int m, int k, int n,
-    double alpha_re, double alpha_im, double beta_re, double beta_im, int read_c) {
-    constexpr int WM = BM / 2, WN = BN / 4, RT = WM / 8, CT = WN / 8;
-    static_assert(RT * 8 * 2 == BM && CT * 8 * 4 == BN, "block tile / warp grid");
-    static_assert((BM % 16) == 0 && (BN % 16) == 0, "DMMA swizzle tile alignment");
+// 64 x 64 DMMA loop (fe_g, short K): 2-stage SM80 cp.async double-buffering in AoS SMEM
+// (32.25 KiB c128, 128 regs, 0 stack/local, single __syncthreads() per K-slab).
+template <typename T, int BM, int BN, int RT, int CT, bool CJ>
+__device__ __forceinline__ void lrx_dmma_loop_cpasync(
+    double (&cr)[RT][CT][2], double (&ci)[RT][CT][2],
+    const T* __restrict__ Aq, const T* __restrict__ Bq, const T* __restrict__ Wq,
+    int row0, int col0, int m, int k, int n, int lo, int hi, int t, int row_base, int col_base, int g, int kq) {
+    __shared__ T As[2][LRX_TK][BM];
+    __shared__ T Bs[2][LRX_TK][BN];
+    __shared__ T Ws[2][LRX_TK];
+    const T zero = lrx_zero(T());
+    constexpr int EA = (BM * LRX_TK + LRX_NT - 1) / LRX_NT, EB = (LRX_TK * BN + LRX_NT - 1) / LRX_NT;
+    auto issue = [&](int stage, int k0) {
+#pragma unroll
+        for (int x = 0; x < EA; ++x) {
+            const int e = t + x * LRX_NT;
+            if (e < BM * LRX_TK) {
+                const int r = e / LRX_TK, kc = e - r * LRX_TK, i = row0 + r, kk = k0 + kc;
+                const bool ok = i < m && kk < hi;
+                lrx_cp_async(&As[stage][kc][r ^ lrx_dmma_swiz_aos<T>(kc)],
+                             ok ? (Aq + (long long)i * k + kk) : Aq, ok);
+            }
+        }
+#pragma unroll
+        for (int x = 0; x < EB; ++x) {
+            const int e = t + x * LRX_NT;
+            if (e < LRX_TK * BN) {
+                const int kr = e / BN, jc = e - kr * BN, jj = col0 + jc, kk = k0 + kr;
+                const bool ok = kk < hi && jj < n;
+                lrx_cp_async(&Bs[stage][kr][jc ^ lrx_dmma_swiz_aos<T>(kr)],
+                             ok ? (Bq + (long long)kk * n + jj) : Bq, ok);
+            }
+        }
+        if (Wq && t < LRX_TK) {
+            const int kk = k0 + t;
+            const bool ok = kk < hi;
+            lrx_cp_async(&Ws[stage][t], ok ? (Wq + kk) : Wq, ok);
+        }
+        lrx_cp_commit();
+    };
+    const bool has_w = Wq != nullptr;
+    issue(0, lo);
+    int cur = 0;
+    for (int k0 = lo; k0 < hi; k0 += LRX_TK) {
+        lrx_cp_wait0();
+        __syncthreads();
+        if (k0 + LRX_TK < hi) issue(cur ^ 1, k0 + LRX_TK);
+#pragma unroll
+        for (int ks = 0; ks < LRX_TK; ks += 4) {
+            const int kc = ks + kq;
+            lrx_dmma_k4_aos<RT, CT, BM, BN, CJ>(
+                cr, ci, As[cur], Bs[cur], has_w ? Ws[cur][kc] : zero, has_w,
+                kc, lrx_dmma_swiz_aos<T>(kc), row_base, col_base, g);
+        }
+        cur ^= 1;
+    }
+}
+
+// 32 x 32 DMMA loop (fe_w, long K): 8 KiB swizzled SoA SMEM + register prefetch
+// (58 regs, 0 stack/local, 4 blocks/SM; applies Wq once per A load instead of per warp).
+template <typename T, int BM, int BN, int RT, int CT, bool CJ>
+__device__ __forceinline__ void lrx_dmma_loop_soa(
+    double (&cr)[RT][CT][2], double (&ci)[RT][CT][2],
+    const T* __restrict__ Aq, const T* __restrict__ Bq, const T* __restrict__ Wq,
+    int row0, int col0, int m, int k, int n, int lo, int hi, int t, int row_base, int col_base, int g, int kq) {
     __shared__ lrx_dmma_smem<T, LRX_TK, BM> As;
     __shared__ lrx_dmma_smem<T, LRX_TK, BN> Bs;
     const T zero = lrx_zero(T());
-    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
-    const int wr = warp >> 2, wc = warp & 3, g = lane >> 2, kq = lane & 3;
-    const long long q = blockIdx.z;
-    const int row0 = blockIdx.y * BM, col0 = blockIdx.x * BN;
-    bool valid = true;
-    for (int p = 0; p < nb; ++p) {
-        const int l = bounds[2 * p], h = bounds[2 * p + 1];
-        valid = valid && l >= 0 && l <= h && h <= k;
-    }
-    const int lo = valid ? bounds[q * bstride] : 0;
-    const int hi = valid ? bounds[q * bstride + 1] : 0;
-    double cr[RT][CT][2], ci[RT][CT][2];
-#pragma unroll
-    for (int rt = 0; rt < RT; ++rt)
-#pragma unroll
-        for (int ct = 0; ct < CT; ++ct) { cr[rt][ct][0] = cr[rt][ct][1] = 0.0; ci[rt][ct][0] = ci[rt][ct][1] = 0.0; }
-    const T* Aq = A + q * (long long)m * k;
-    const T* Bq = B + q * (long long)k * n;
-    const T* Wq = W ? W + q * (long long)k : nullptr;
     constexpr int EA = (BM * LRX_TK + LRX_NT - 1) / LRX_NT, EB = (LRX_TK * BN + LRX_NT - 1) / LRX_NT;
     T ra[EA], rb[EB];
     auto fetch = [&](int k0) {
@@ -486,28 +597,67 @@ __device__ __forceinline__ void lrx_active_gemm_dmma(
             rb[x] = v;
         }
     };
-    if (lo < hi) fetch(lo);
-    const int row_base = wr * WM, col_base = wc * WN;
-    for (int k0 = lo; k0 < hi; k0 += LRX_TK) {             // uniform per block
+    fetch(lo);
+    for (int k0 = lo; k0 < hi; k0 += LRX_TK) {
 #pragma unroll
         for (int x = 0; x < EA; ++x) {
             const int e = t + x * LRX_NT, r = e / LRX_TK, kc = e - r * LRX_TK;
-            if (e < BM * LRX_TK) As.store(kc, r ^ lrx_dmma_swiz(kc), ra[x]);
+            if (e < BM * LRX_TK) As.store(kc, r ^ lrx_dmma_swiz_soa(kc), ra[x]);
         }
 #pragma unroll
         for (int x = 0; x < EB; ++x) {
             const int e = t + x * LRX_NT, kr = e / BN, jc = e - kr * BN;
-            if (e < LRX_TK * BN) Bs.store(kr, jc ^ lrx_dmma_swiz(kr), rb[x]);
+            if (e < LRX_TK * BN) Bs.store(kr, jc ^ lrx_dmma_swiz_soa(kr), rb[x]);
         }
         __syncthreads();
         if (k0 + LRX_TK < hi) fetch(k0 + LRX_TK);
 #pragma unroll
         for (int ks = 0; ks < LRX_TK; ks += 4) {
             const int kc = ks + kq;
-            lrx_dmma_k4<RT, CT, BM, BN>(cr, ci, As, Bs, kc, lrx_dmma_swiz(kc),
-                                        row_base, col_base, g);
+            lrx_dmma_k4_soa<RT, CT, BM, BN>(cr, ci, As, Bs, kc, lrx_dmma_swiz_soa(kc),
+                                            row_base, col_base, g);
         }
         __syncthreads();
+    }
+}
+
+// BM x BN block tile (64 x 64 SoA register-prefetch or 32 x 32 cp.async double-buffered).
+template <typename T, int BM, int BN, bool CJ>
+__device__ __forceinline__ void lrx_active_gemm_dmma(
+    const T* __restrict__ A, const T* __restrict__ B, const T* __restrict__ W,
+    const int* __restrict__ bounds, int bstride, int nb, T* C, int m, int k, int n,
+    double alpha_re, double alpha_im, double beta_re, double beta_im, int read_c) {
+    constexpr int WM = BM / 2, WN = BN / 4, RT = WM / 8, CT = WN / 8;
+    static_assert(RT * 8 * 2 == BM && CT * 8 * 4 == BN, "block tile / warp grid");
+    static_assert((BM % 16) == 0 && (BN % 16) == 0, "DMMA swizzle tile alignment");
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int wr = warp >> 2, wc = warp & 3, g = lane >> 2, kq = lane & 3;
+    const long long q = blockIdx.z;
+    const int row0 = blockIdx.y * BM, col0 = blockIdx.x * BN;
+    bool valid = true;
+    for (int p = 0; p < nb; ++p) {
+        const int l = bounds[2 * p], h = bounds[2 * p + 1];
+        valid = valid && l >= 0 && l <= h && h <= k;
+    }
+    const int lo = valid ? bounds[q * bstride] : 0;
+    const int hi = valid ? bounds[q * bstride + 1] : 0;
+    double cr[RT][CT][2], ci[RT][CT][2];
+#pragma unroll
+    for (int rt = 0; rt < RT; ++rt)
+#pragma unroll
+        for (int ct = 0; ct < CT; ++ct) { cr[rt][ct][0] = cr[rt][ct][1] = 0.0; ci[rt][ct][0] = ci[rt][ct][1] = 0.0; }
+    const T* Aq = A + q * (long long)m * k;
+    const T* Bq = B + q * (long long)k * n;
+    const T* Wq = W ? W + q * (long long)k : nullptr;
+    const int row_base = wr * WM, col_base = wc * WN;
+    if (lo < hi) {
+        if constexpr (BM >= 64) {
+            lrx_dmma_loop_cpasync<T, BM, BN, RT, CT, CJ>(
+                cr, ci, Aq, Bq, Wq, row0, col0, m, k, n, lo, hi, t, row_base, col_base, g, kq);
+        } else {
+            lrx_dmma_loop_soa<T, BM, BN, RT, CT, CJ>(
+                cr, ci, Aq, Bq, Wq, row0, col0, m, k, n, lo, hi, t, row_base, col_base, g, kq);
+        }
     }
     const T alpha = lrx_scalar(alpha_re, alpha_im, T());
     const T beta = lrx_scalar(beta_re, beta_im, T());

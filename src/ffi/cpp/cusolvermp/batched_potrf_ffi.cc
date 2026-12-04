@@ -23,7 +23,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
+#include <set>
 #include <sstream>
+#include <tuple>
 #include <vector>
 
 #include <cuda_runtime.h>
@@ -65,6 +68,45 @@ static ffi::Error cross_stream_wait_pooled(cudaStream_t waiter,
     return ffi::Error::Success();
 }
 
+// Block-cyclic relabeling for one-tile square-grid operands (O(sqrt(P)) -> O(1) workspace):
+// When a caller hands one local tile per rank (mb == nb == n/Px on a square grid Px == Py > 1)
+// and local > kPotrfBlockMax, reinterpret the SAME local buffer as block-cyclic with square
+// block b = largest divisor of local <= kPotrfBlockMax.  cuSOLVERMp factors Pi A Pi^T = L' L'^H;
+// batched_potrs_ffi.cc applies the exact same rule to descA and descB rows so Pi cancels
+// identically in X = A^{-1} B with zero data movement.
+static constexpr int64_t kPotrfBlockMax = 256;
+static constexpr int64_t kPotrfBlockMin = 32;
+static constexpr int64_t kPotrfForceRelabelAbove = 2048;
+
+static int64_t relabel_block(int64_t local) {
+    if (local <= kPotrfBlockMax) return local;
+    int64_t best = 1;
+    for (int64_t b = kPotrfBlockMax; b >= 1; --b) {
+        if (local % b == 0) { best = b; break; }
+    }
+    return (best >= kPotrfBlockMin || local > kPotrfForceRelabelAbove) ? best : local;
+}
+
+static bool should_relabel_square(int64_t n, int64_t mb, int64_t nb, int Px, int Py) {
+    if (Px != Py || Px <= 1 || n % Px != 0) return false;
+    const int64_t local = n / Px;
+    return mb == local && nb == local && local > kPotrfBlockMax;
+}
+
+static void debug_potrf_layout(int64_t n, int64_t mb_in, int64_t mb_eff, int64_t nb_eff,
+                               size_t d_ws) {
+    static std::mutex mu;
+    static std::set<std::tuple<int64_t, int64_t, int64_t>> seen;
+    const char* dbg = std::getenv("LORRAX_DEBUG_PRINT");
+    if (!dbg || !*dbg || *dbg == '0') return;
+    std::lock_guard<std::mutex> lock(mu);
+    if (!seen.insert({n, mb_eff, nb_eff}).second) return;
+    std::fprintf(stderr, "[cusolvermp potrf] n=%lld tile=%lld -> mb/nb %lld/%lld (%s); "
+                 "workspace %.4f GB\n", (long long)n, (long long)mb_in, (long long)mb_eff,
+                 (long long)nb_eff, mb_eff == mb_in ? "one-tile" : "relabeled block-cyclic",
+                 double(d_ws) / 1e9);
+}
+
 template <typename T>
 static ffi::Error BatchedPotrfImpl(
     int64_t nq, int64_t n, int64_t mb, int64_t nb,
@@ -81,6 +123,12 @@ static ffi::Error BatchedPotrfImpl(
     const int64_t lld_A      = (n + Px - 1) / Px;   // local rows per rank
     const int64_t local_cols = (n + Py - 1) / Py;   // local cols per rank
     const int64_t slice_elems = lld_A * local_cols;
+    int64_t mb_eff = mb, nb_eff = nb;
+    if (should_relabel_square(n, mb, nb, Px, Py)) {
+        const int64_t b = relabel_block(n / Px);
+        mb_eff = b;
+        nb_eff = b;
+    }
 
     // Copy full batch into output, then factor each slice in place.
     // When the caller declares input_output_aliases={0: 0} on the
@@ -98,11 +146,11 @@ static ffi::Error BatchedPotrfImpl(
     // The descriptor and the Potrf workspace sizes, once per shape (mp_plan_cache.h).
     const MpPlan* plan = nullptr;
     const int plan_rc = mp_plan(MpPlanKey{kMpPotrf, reinterpret_cast<int64_t>(ctx),
-            int64_t(mp::CudaDataTypeOf<T>::value), n, mb, nb, lld_A, 0, 0, 0, 0},
+            int64_t(mp::CudaDataTypeOf<T>::value), n, mb_eff, nb_eff, lld_A, 0, 0, 0, 0},
         &plan, [&](MpPlan& p) -> int {
             NvtxRange range("potrf.plan");
             auto st = cusolverMpCreateMatrixDesc(&p.desc[0], ctx->grid, mp::CudaDataTypeOf<T>::value,
-                                                 n, n, mb, nb, 0, 0, lld_A);
+                                                 n, n, mb_eff, nb_eff, 0, 0, lld_A);
             if (st == CUSOLVER_STATUS_SUCCESS)
                 st = mp::PotrfBufferSize<T>(ctx->handle, CUBLAS_FILL_MODE_LOWER, n,
                                             d_L_out, 1, 1, p.desc[0], &p.d_ws, &p.h_ws);
@@ -115,6 +163,7 @@ static ffi::Error BatchedPotrfImpl(
     }
     cusolverMpMatrixDescriptor_t descA = plan->desc[0];
     size_t d_ws = plan->d_ws, h_ws = plan->h_ws;
+    debug_potrf_layout(n, mb, mb_eff, nb_eff, d_ws);
     cusolverStatus_t mp_st = CUSOLVER_STATUS_SUCCESS;
     // Device workspace from XLA's scratch allocator (inside the pool, released
     // when the call's stream work is done -- the exit cross-stream wait orders
@@ -182,7 +231,7 @@ static ffi::Error BatchedPotrfImpl(
             if (info != 0)
                 return info_error(ctx, "cusolverMpPotrf",
                                   "the leading minor is not positive definite",
-                                  info, n, mb, q);
+                                  info, n, mb_eff, q);
         }
     }
 
