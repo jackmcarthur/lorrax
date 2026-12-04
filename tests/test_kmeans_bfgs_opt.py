@@ -311,7 +311,9 @@ def test_shard_mode_auto_selection_and_hlo_collective_floor():
         assert obj_tight._choose_shard_mode(len(probes_full.qs)) == "k"
 
         # HLO collective counts for both "q" and "k" paths
-        for smode, expected in (
+        # Note: XLA GPU's AllGatherCombiner may fuse FastObjective's (x_loc, g_loc) all-gathers (2 -> total 4)
+        # or keep them separate on CPU / large tensors (3 -> total 5).
+        for smode, max_expected in (
             ("q", {"all-reduce": 1, "all-gather": 0, "reduce-scatter": 0, "total": 1}),
             (
                 "k",
@@ -325,7 +327,12 @@ def test_shard_mode_auto_selection_and_hlo_collective_floor():
             lowered = obj._prog.lower(pts_d, obj._psi_g, *q_args, -0.5 / nv, -0.5 / nx)
             hlo = lowered.compile().as_text()
             got = _count_hlo_collectives(hlo)
-            assert got == expected, f"{cls.__name__} shard_mode={smode}: HLO collectives {got} != {expected}"
+            assert got["all-reduce"] == max_expected["all-reduce"], f"{cls.__name__} {smode}: {got}"
+            assert got["reduce-scatter"] == max_expected["reduce-scatter"], f"{cls.__name__} {smode}: {got}"
+            assert got["all-gather"] <= max_expected["all-gather"], f"{cls.__name__} {smode}: {got}"
+            assert got["total"] <= max_expected["total"], f"{cls.__name__} {smode}: {got}"
+            if smode == "q":
+                assert got == max_expected, f"{cls.__name__} q-sharded must hit exact 1-collective floor: {got}"
             v_m, g_m = obj.value_and_grad(pts)
             assert abs(v_m - v_q) < 1e-12 * abs(v_q) + 1e-14
             assert np.linalg.norm(np.asarray(g_m) - np.asarray(g_q)) / np.linalg.norm(np.asarray(g_q)) < 1e-11
