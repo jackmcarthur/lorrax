@@ -565,15 +565,22 @@ def _stream_variant(state, layout):
 
 
 def _resolve_stream_program(state, args, *, ahead=False):
-    """Admit the actual stream before bank dispatch; axis gathers stay inline."""
-    force = state["force"]
-    if ahead:
-        return _program_compiled(_stream_variant(state, force or "axis"), args, ahead=True)
+    """Admit the actual stream before bank dispatch; skip compiling axis when it cannot fit."""
     from lxkit import memory
+    force = state["force"]
+    axis_min = int(state.get("axis_min_bytes", 0))
+    if ahead:
+        initial = force or ("face" if axis_min and axis_min > memory.room(bucketed=False) else "axis")
+        return _program_compiled(_stream_variant(state, initial), args, ahead=True)
     from common.gpu_utils import device_budget_bytes
     from runtime.aot_memory import agreed_chunk, compiled_new_bytes
     device_budget_bytes()
+    room = memory.room(bucketed=False)
     for layout in ((force,) if force else ("axis", "face")):
+        # Analytic lower-bound check BEFORE compiling 'axis': avoids 4.9-9.5 s
+        # of wasted XLA compilation when band-complete operands alone exceed room.
+        if layout == "axis" and not force and axis_min and axis_min > room:
+            continue
         kernel = _stream_variant(state, layout)
         executable = _program_compiled(kernel, args)
         need = -agreed_chunk(-compiled_new_bytes(executable, extra=state["native"]))
@@ -620,7 +627,17 @@ def _response_stream_kernel(mesh_xy, kgrid, n_outputs, shape, *, _ffi_key,
         initial = _force_sum_layout or "axis"
         kernel = _STREAM_KERNELS[key] = build(initial if row_stream else "axis")
         if row_stream:
+            px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+            nk_s, nb_s, n_mu_s, ns_s = (int(v) for v in shape)
+            br = options.get("band_ranges")
+            nb_axis = max((int(hi) - int(lo) for lo, hi in br), default=nb_s) if br else nb_s
+            # Strict lower bound for band-complete ('axis') operands when py > 1:
+            # left + right operands (each nk * nb_axis * (n_mu/px) * ns * 16 B) + native scratch.
+            axis_min_bytes = (
+                (2 * 16 * nk_s * nb_axis * n_mu_s * ns_s) // px + int(_native_scratch)
+                if py > 1 else 0)
             _STREAM_PROGRAMS[kernel] = dict(mesh=mesh_xy, build=build, native=int(_native_scratch),
+                axis_min_bytes=axis_min_bytes,
                 force=_force_sum_layout, variants={initial: kernel}, last_layout=None)
         _release_evicted_programs()
     return kernel
@@ -1213,43 +1230,169 @@ def _bank_execution(meta, mesh_xy, receipt, config, *, photon=False):
     return execute
 
 
-@lru_cache(maxsize=8)
+def _quantize_room(room):
+    """Quantize multi-GiB room budgets down to 256 MiB buckets; keep small test rooms exact."""
+    if room is None:
+        return None
+    r = int(room)
+    return r if r < (1 << 28) else (r >> 28) << 28
+
+
+class _LocalCoulombProgram:
+    """Single-exchange local batch_reshard Coulomb root program with lazy distributed retry.
+
+    Under ``linalg=local``, executes rank-local ``eigh_local`` + local GEMMs in
+    one face->batch->face exchange (zero cuSOLVERMp context, zero 24k NCCL calls)
+    with a backward-stability residual check. Falls back lazily to the checked
+    whole-mesh distributed program only if a local solve ever fails its check.
+    """
+
+    def __init__(self, local_jit, fallback_builder, layout):
+        self._local = local_jit
+        self._fallback_builder = fallback_builder
+        self._fallback = None
+        self.dense_layout = layout
+        self.lower = local_jit.lower
+
+    def finish(self, args, result):
+        out, failed = result
+        if not bool(jax.device_get(failed)):
+            return out
+        del out
+        if self._fallback is None:
+            self._fallback = self._fallback_builder()
+        return self._fallback(*args)
+
+    def __call__(self, *args):
+        return self.finish(args, self._local(*args))
+
+
 def _coulomb_algebra(mesh_xy, n_packed, n_logical, layout, room=None):
     """One cached service plan for H=V^(1/2) and its supported inverse."""
-    from distrib_la import checked_program, matmul, plan
+    return _coulomb_algebra_cached(
+        mesh_xy, int(n_packed), int(n_logical), layout, _quantize_room(room))
+
+
+@lru_cache(maxsize=8)
+def _coulomb_algebra_cached(mesh_xy, n_packed, n_logical, layout, room=None):
+    """Cached builder for H=V^(1/2) and V^(-1/2), keyed on bucketed room."""
+    from distrib_la import checked_program, eigh_local, matmul, plan, ROUTE_BATCH_RESHARD
+    from jax import shard_map
     from .gw_config import linalg_resolution
     resolution = linalg_resolution({"linalg": layout})
-    backend = "off" if resolution.layout == "local" else "distributed"     # the root's GEMMs
-    if resolution.layout == "local":
-        # place() decides the root's eigh in the room beside the bank's live set (the caller's
-        # lxkit.memory.room, bucketed): whole matrices per rank only
-        # where they fit (a whole n^2 per rank unpriced was 115 GB/rank at n 30000).
-        if room is None:
-            from common.gpu_utils import shared_device_room
-            room = shared_device_room("tangential bank Coulomb root eigh")
-        eig = plan("eigh", mesh_xy, n=n_packed, budget_bytes=room)
-    else:
-        eig = plan("eigh", mesh_xy, backend="distributed", n=n_packed,
-                   batched_route=resolution.batched_route)
     face = NamedSharding(mesh_xy, P(None, "x", "y"))
     rep = NamedSharding(mesh_xy, P())
 
-    # The checked eigh returns its status: no host callback.
-    @partial(checked_program, mesh=mesh_xy, out_shardings=(face, face, rep, rep), in_shardings=(face,))
-    def sqrt_v(value):
-        tolerance = n_logical * np.finfo(np.float64).eps
-        lam, vectors = eig.batched(value, cut=tolerance)     # checked on the supported columns
-        scale = jnp.max(jnp.abs(lam), axis=-1, keepdims=True)
-        supported = lam > tolerance * scale
-        root = jnp.sqrt(jnp.where(supported, lam, 0.0))
-        h = matmul(vectors * root[:, None, :], vectors, transb="C",
-                   mesh=mesh_xy, backend=backend, batched_route=resolution.batched_route)
-        inverse = jnp.where(supported, 1.0 / jnp.where(supported, root, 1.0), 0.0)
-        hi = matmul(vectors * inverse[:, None, :], vectors, transb="C",
-                    mesh=mesh_xy, backend=backend, batched_route=resolution.batched_route)
-        return h, hi, jnp.any(lam < -tolerance * scale), jnp.sum(supported, axis=-1)
-    sqrt_v.dense_layout = layout
-    return sqrt_v
+    def _build_checked(eigh_plan, gemm_backend):
+        # The checked eigh returns its status: no host callback.
+        @partial(checked_program, mesh=mesh_xy, out_shardings=(face, face, rep, rep), in_shardings=(face,))
+        def sqrt_v(value):
+            tolerance = n_logical * np.finfo(np.float64).eps
+            lam, vectors = eigh_plan.batched(value, cut=tolerance)     # checked on the supported columns
+            scale = jnp.max(jnp.abs(lam), axis=-1, keepdims=True)
+            supported = lam > tolerance * scale
+            root = jnp.sqrt(jnp.where(supported, lam, 0.0))
+            h = matmul(vectors * root[:, None, :], vectors, transb="C",
+                       mesh=mesh_xy, backend=gemm_backend, batched_route=resolution.batched_route)
+            inverse = jnp.where(supported, 1.0 / jnp.where(supported, root, 1.0), 0.0)
+            hi = matmul(vectors * inverse[:, None, :], vectors, transb="C",
+                        mesh=mesh_xy, backend=gemm_backend, batched_route=resolution.batched_route)
+            return h, hi, jnp.any(lam < -tolerance * scale), jnp.sum(supported, axis=-1)
+        sqrt_v.dense_layout = layout
+        return sqrt_v
+
+    if resolution.layout == "local":
+        # Check whether local whole-matrix eigh fits beside live bank allocations.
+        if room is None:
+            from common.gpu_utils import shared_device_room
+            room = _quantize_room(shared_device_room("tangential bank Coulomb root eigh"))
+        eig = plan("eigh", mesh_xy, n=n_packed, budget_bytes=room)
+        use_local = (
+            eig.is_native
+            or eig.backend == "one_device"
+            or eig.stack_route((int(mesh_xy.size), n_packed, n_packed),
+                               np.complex128, traced=False).route == ROUTE_BATCH_RESHARD
+        )
+        if use_local:
+            px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+            world = px * py
+            m_loc, n_loc = n_packed // px, n_packed // py
+            tol = float(n_logical * np.finfo(np.float64).eps)
+            check_tol = max(1.0e-7, 1.0e3 * float(n_packed) * float(np.finfo(np.float64).eps))
+
+            def _local_one(v_mat):
+                lam, vec = eigh_local(v_mat)
+                scale = jnp.max(jnp.abs(lam))
+                supported = lam > tol * scale
+                root = jnp.sqrt(jnp.where(supported, lam, 0.0))
+                inv = jnp.where(supported, 1.0 / jnp.where(supported, root, 1.0), 0.0)
+                vh = jnp.conj(vec.T)
+                h = (vec * root[None, :]) @ vh
+                hi = (vec * inv[None, :]) @ vh
+                recon = (vec * lam[None, :]) @ vh
+                v_norm = jnp.linalg.norm(v_mat)
+                err = jnp.linalg.norm(v_mat - recon) / jnp.maximum(v_norm, jnp.finfo(np.float64).tiny)
+                finite = jnp.all(jnp.isfinite(lam)) & jnp.all(jnp.isfinite(h)) & jnp.all(jnp.isfinite(hi))
+                bad_solve = (~finite) | ((v_norm > 0.0) & (err > check_tol))
+                neg = jnp.any(lam < -tol * scale)
+                return h, hi, neg, jnp.sum(supported, dtype=jnp.int64), bad_solve
+
+            @partial(jax.jit, in_shardings=(face,),
+                     out_shardings=((face, face, rep, rep), rep))
+            def _local_sqrt_v(value):
+                nb = int(value.shape[0])
+                pad = (-nb) % world
+                v_pad = jnp.pad(value, ((0, pad), (0, 0), (0, 0))) if pad else value
+                local_b = (nb + pad) // world
+
+                def _body(t):
+                    if world > 1:
+                        u = jax.lax.all_to_all(
+                            t.reshape(world, local_b, m_loc, n_loc),
+                            ("x", "y"), split_axis=0, concat_axis=0, tiled=False)
+                        v_loc = u.reshape(px, py, local_b, m_loc, n_loc).transpose(
+                            2, 0, 3, 1, 4).reshape(local_b, n_packed, n_packed)
+                    else:
+                        v_loc = t
+                    r = jax.lax.axis_index("x") * py + jax.lax.axis_index("y")
+                    real = (r * local_b + jnp.arange(local_b)) < nb
+                    v_loc = jnp.where(real[:, None, None], v_loc, 0.0)
+                    h_loc, hi_loc, neg_loc, rank_loc, fail_loc = jax.vmap(_local_one)(v_loc)
+                    neg_any = jnp.any(jnp.where(real, neg_loc, False))
+                    fail_any = jnp.any(jnp.where(real, fail_loc, False))
+                    if world > 1:
+                        def _to_face(a):
+                            s = a.reshape(local_b, px, m_loc, py, n_loc).transpose(
+                                1, 3, 0, 2, 4).reshape(world, local_b, m_loc, n_loc)
+                            w = jax.lax.all_to_all(
+                                s, ("x", "y"), split_axis=0, concat_axis=0, tiled=False)
+                            return w.reshape(nb + pad, m_loc, n_loc)[:nb]
+                        h_f, hi_f = _to_face(h_loc), _to_face(hi_loc)
+                        neg_g = jax.lax.psum(neg_any.astype(jnp.int32), ("x", "y")) > 0
+                        fail_g = jax.lax.psum(fail_any.astype(jnp.int32), ("x", "y")) > 0
+                        ranks_g = jax.lax.all_gather(rank_loc, ("x", "y"), axis=0, tiled=True)[:nb]
+                    else:
+                        h_f, hi_f = h_loc[:nb], hi_loc[:nb]
+                        neg_g, fail_g = neg_any, fail_any
+                        ranks_g = rank_loc[:nb]
+                    return (h_f, hi_f, neg_g, ranks_g), fail_g
+
+                return shard_map(
+                    _body, mesh=mesh_xy,
+                    in_specs=P(None, "x", "y"),
+                    out_specs=((P(None, "x", "y"), P(None, "x", "y"), P(), P()), P()),
+                    check_vma=False)(v_pad)
+
+            return _LocalCoulombProgram(
+                _local_sqrt_v,
+                lambda: _coulomb_algebra_cached(mesh_xy, n_packed, n_logical, "distributed", None),
+                layout,
+            )
+        return _build_checked(eig, "off")
+
+    eig = plan("eigh", mesh_xy, backend="distributed", n=n_packed,
+               batched_route=resolution.batched_route)
+    return _build_checked(eig, "distributed")
 
 
 def _select_coulomb_program(proposed, values, *, mesh_xy, n_logical, layout):

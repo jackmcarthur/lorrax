@@ -1911,8 +1911,15 @@ def _get_w_solve_fn_distributed(mesh_xy: Mesh, nq: int, n_rmu: int,
     # legitimately share one padded extent while owning different logical
     # prefixes (notably scalar charge versus an explicit packed carrier), so
     # omitting n_log would reuse a closure with the wrong exact-zero mask.
+    # Quantize multi-GiB room budgets into 256 MiB buckets (rounding down) so
+    # free-HBM jitter does not cause cache misses; keep tiny test rooms exact.
+    if room is None:
+        room_key = None
+    else:
+        r = int(room)
+        room_key = r if r < (1 << 28) else (r >> 28) << 28
     cache_key = ("distributed", _mesh_key(mesh_xy), nq, n_ext, n_log,
-                 str(distrib_la_batched_route), room)
+                 str(distrib_la_batched_route), room_key)
     if cache_key in _w_solve_cache:
         return _w_solve_cache[cache_key]
 
@@ -1944,7 +1951,7 @@ def _get_w_solve_fn_distributed(mesh_xy: Mesh, nq: int, n_rmu: int,
     # the leg's size route: one_device only where one whole system fits it.
     p = linalg_plan(
         "solve_lu", mesh_xy, backend="distributed", n=n_ext,
-        batched_route=distrib_la_batched_route, budget_bytes=room)
+        batched_route=distrib_la_batched_route, budget_bytes=room_key)
 
     px = int(mesh_xy.shape['x'])
     py = int(mesh_xy.shape['y'])
@@ -2960,6 +2967,28 @@ def photon_blocks_full_q(packed, keys, *, layout, family_plans, qgrid_policy, st
                                  mesh_xy=mesh, keys=keys).items()
 
 
+_photon_charge_restore_cache: list = []
+
+
+def _get_photon_charge_restore(layout, family_plans, policy):
+    """Cached JIT restore of full-zone CC block for :func:`photon_charge_for_restart`."""
+    plans = tuple(family_plans)
+    for entry_layout, entry_plans, entry_policy, fn in _photon_charge_restore_cache:
+        if entry_layout is layout and entry_plans == plans and entry_policy is policy:
+            return fn
+
+    @jax.jit
+    def restore(packed):
+        return next(photon_blocks_full_q(
+            packed, ((0, 0),), layout=layout,
+            family_plans=plans, qgrid_policy=policy))[1]
+
+    if len(_photon_charge_restore_cache) >= 8:
+        _photon_charge_restore_cache.pop(0)
+    _photon_charge_restore_cache.append((layout, plans, policy, restore))
+    return restore
+
+
 def photon_charge_for_restart(response, meta):
     """Capture screened CC on its producer q parents for I/O.
 
@@ -2989,11 +3018,8 @@ def photon_charge_for_restart(response, meta):
         sym_perm=plan.sym_perm, L_table=plan.L_table,
         n_sym_spatial=policy.n_sym_spatial, mu_basis=meta.mu_basis)
 
-    @jax.jit
-    def restore(packed):
-        return next(photon_blocks_full_q(
-            packed, ((0, 0),), layout=response.layout,
-            family_plans=response.family_plans, qgrid_policy=policy))[1]
+    restore = _get_photon_charge_restore(
+        response.layout, response.family_plans, policy)
 
     completion = response.head_completion
     head = HeadSample(
