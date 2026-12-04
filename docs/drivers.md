@@ -71,6 +71,11 @@ working directory. Writes `centroids_frac_<n>[<suffix>].txt`
 The GW deck names the table with `centroids_file`, and the current-channel table
 with `centroids_file_current`. The GW run guards reuse by the table's content
 hash, so regenerating centroids invalidates its ζ and restart tensors.
+A table may instead hold rows of a finer lattice: its header ends with
+`# centroid lattice: M1 M2 M3` and every row is `n1/M1 n2/M2 n3/M3`
+(`file_io.centroids.write_centroid_file`). `lorrax-gw` runs on such a table
+for the charge set of a scalar or spinor deck; a bispinor deck and the other
+drivers refuse it (`GATE centroid_lattice_unported`).
 
 Invoke: `python3 -m centroid.kmeans_cli n_centroids -i deck.in [--density-mode current]`.
 The projector sweep partitions IBZ parents across ranks, so useful parallelism

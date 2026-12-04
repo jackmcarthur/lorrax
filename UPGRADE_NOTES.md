@@ -17,7 +17,8 @@ centroid file or tensor file of FFT-box points is written with the same bytes.
   to box cells on reading). A file on another lattice ends its header with the line
   `# centroid lattice: M1 M2 M3` and writes every row as `n1/M1 n2/M2 n3/M3`, exact integers with
   `0 <= n < M` and `M` up to 2097151. One reader (`file_io.centroids.read_centroid_table`,
-  header through `read_centroid_header`) and one writer (`write_centroid_file`). A program from
+  header through `read_centroid_header`) and one writer (`write_centroid_file`, the selector's
+  too; the downfold still writes its box-point subset tables itself). A program from
   before this entry cannot read a lattice file: `np.loadtxt` stops at the first `/`, it does not
   round the points onto box cells. A malformed lattice line, a row that is not `n/M` with the
   declared `M`, or a repeated row stops the read: `GATE centroid_lattice_header`,
@@ -31,15 +32,46 @@ centroid file or tensor file of FFT-box points is written with the same bytes.
   bundle's lattice (or of `centroid_lattice=` for rows without a bundle) through the same face
   kernel; on the FFT box the faces are the same bits. A lattice whose integer phase residues
   leave int32 (`(n_a // 2) * M_a >= 2**31`) stops: `GATE centroid_lattice_int32`.
-- **No driver takes a lattice file yet.** `lorrax-gw`, the BSE parent reader, static screening,
-  the Fourier-Hamiltonian interpolation, TD-GW sampling and every `load_centroids` caller
-  (`lx doctor`, BSE densify, bsemat export, the transverse centroid set) stop on a centroid file
-  whose lattice is not the FFT grid: `GATE centroid_lattice_unported`. Use a centroid file of
-  FFT-box points with them.
+- **`lorrax-gw` takes a lattice file for the charge set** of a scalar or spinor deck: the ζ fit
+  (route G samples ψ at `rows / M` with the signed Miller index of each G; on the FFT box the
+  box residue and the same bits as before), the orbit packing, k unfold, q wedge, tangential tables
+  and typed ψ transport (translations snapped on the lattice), V_q, W and Σ, a reused ζ (faces
+  from the face kernel) and restart. The selector still writes FFT-box files
+  (`centroid.kmeans_cli` through `write_centroid_file`, same bytes).
+- **Other drivers still refuse a lattice file.** The bispinor deck of `lorrax-gw` (current set
+  and four-current charge carrier), the BSE parent reader, static screening, the
+  Fourier-Hamiltonian interpolation, TD-GW sampling, every `load_centroids` caller (`lx doctor`,
+  BSE densify, bsemat export) and the downfold and exciton-bands parent-table readers
+  (`refuse_lattice_file`) stop on it: `GATE centroid_lattice_unported`; the downfold, BSE V_q
+  interpolation, the epsmat export and every other tensor-file reader that reads box cells stop on
+  an off-box tensor file: `GATE isdf_centroid_lattice`. Use a centroid file of FFT-box points
+  with them.
+- **Service `symmetry_maps`.** New exact integer action on rows of a lattice:
+  `lattice_integer_action`, `require_invariant_lattice`, `invariant_lattice`,
+  `unfold_orbits_on_lattice`, `lattice_orbit_structure`, `snap_representatives_to_lattice`,
+  `rows_on_lattice` (extents 1..2097151 per axis: `GATE centroid_lattice_range`).
+  `centroid_source_map_and_wrap(rows, sym_matrices, translations, lattice, ...)` takes the rows'
+  lattice as its fourth argument (keyword `lattice`, was `fft_grid`; the same arrays on the box)
+  and refuses rows outside `[0, M)` with `ValueError` `GATE centroid_lattice_rows` (callers that
+  catch `RuntimeError` do not swallow it). The float unfold `unfold_orbit_unique_with_id` is
+  removed: use `unfold_orbits_on_lattice`.
+- **ψ off the box, Nyquist slots.** A wavefunction sphere slot on the Nyquist plane of an even box
+  axis (`G_a = n_a/2`) has two Miller indices that agree only at box cells; evaluating ψ at rows
+  off the box with such a slot stops: `GATE centroid_lattice_nyquist`.
+- **Centroid digests.** `centroid_table_md5(rows, lattice, fft_grid)` (restart stamps
+  `centroids_charge_md5`, the wavefunction-basis receipt): on the FFT box the MD5 of the int64
+  rows, unchanged, so every file on disk still matches; on another lattice the same bytes followed
+  by the three int64 extents. A ζ in the run directory fitted on another lattice stops the run
+  before the fit (`GATE isdf_centroid_lattice`); one on the same lattice with other rows is refit,
+  as before.
 - **Code that builds the bundle by hand.** `PackedCentroidBasis` has a required last field
   `lattice`, and `PackedCentroidBasis.build(centroid_indices, sym, lattice, mesh_xy)` takes it
   third; `write_centroid_coordinates(group, rows, crystal, centroid_lattice)` takes the header's
-  lattice (`None` for box cells).
+  lattice (`None` for box cells). Functions that took centroid rows with `fft_grid` take the rows'
+  lattice: `build_centroid_k_unfold_plan(sym, rows, lattice, ...)` (plan field `lattice`, was
+  `fft_grid`), `resolve_qgrid_symmetry_tables(..., lattice=)`, `prepare_band_metadata(...,
+  lattice=)`, `typed_child_G_tables(plan, fft_grid=, lattice=, ...)`; `ZetaLoader(...,
+  centroid_lattice=)` reads an off-box tensor file.
 
 ## 2026-12-02 — I/O: serial HDF5 opens wait out a short file view; the bispinor V can stay in the process
 
