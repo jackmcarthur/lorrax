@@ -18,6 +18,8 @@ Only the eigenvalue index comes back block-cyclic; one ``all_to_all``
 """
 from __future__ import annotations
 
+import math
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -40,11 +42,9 @@ def pad_with_sentinels(a, side: int):
     n = int(a.shape[-1])
     bound = jnp.max(jnp.sum(jnp.abs(a), axis=-1))
     bound = jnp.where(bound > 0, bound, 1).astype(jnp.float64)
-    row = jax.lax.broadcasted_iota(jnp.int32, (side, side), 0)
-    col = jax.lax.broadcasted_iota(jnp.int32, (side, side), 1)
-    sentinel = -2 * bound * (1 + (col - n).astype(jnp.float64) / side)
-    whole = jnp.pad(a, ((0, side - n), (0, side - n)))
-    return whole + jnp.where((row == col) & (col >= n), sentinel, 0).astype(a.dtype)
+    idx = jnp.arange(n, side, dtype=jnp.int32)
+    sentinel = (-2 * bound * (1 + (idx - n).astype(jnp.float64) / side)).astype(a.dtype)
+    return jnp.pad(a, ((0, side - n), (0, side - n))).at[idx, idx].set(sentinel)
 
 
 def cyclic_to_block(Q, *, n: int, p: int, mb: int, axis: str = "x"):
@@ -52,25 +52,56 @@ def cyclic_to_block(Q, *, n: int, p: int, mb: int, axis: str = "x"):
 
     Local row ``c*mb + t`` of ``axis`` rank ``a`` is global row
     ``(c*p + a)*mb + t``; it moves to rank ``g // C``, slot ``g % C`` of
-    the contiguous layout (``g = c*p + a``, ``C = n/(p*mb)``).  Each pair of
-    ranks exchanges a contiguous run of at most ``J`` blocks, padded to
-    ``J`` for one ``all_to_all``.
+    the contiguous layout (``g = c*p + a``, ``C = n/(p*mb)``).
+
+    Zero-padding hybrid exchange: splits ``C = q_full * p + rem``:
+    - the first ``q_full * p`` destination slots of every rank receive exactly
+      ``q_full`` blocks from every source rank, moved in one unpadded ``all_to_all``;
+    - the remaining ``rem < p`` slots form a ``rem``-regular bipartite multigraph
+      decomposed in closed form via ``d = gcd(rem, p)`` into ``rem`` disjoint
+      ``ppermute`` rounds (eliminating the ``O(p/C)`` padding blowup when ``C < p``).
     """
     C = n // (p * mb)
-    runs = [[(max(0, -(-(t * C - a) // p)),
-              min(C, -(-((t + 1) * C - a) // p))) for t in range(p)]
-            for a in range(p)]
-    J = max(hi - lo for row in runs for lo, hi in row)
-    send = np.zeros((p, p * J), np.int32)       # [a, t*J + j] -> local block
-    recv = np.zeros((p, C), np.int32)           # [t, slot] -> s*J + j
-    for a in range(p):
-        for t, (lo, hi) in enumerate(runs[a]):
-            for j, c in enumerate(range(lo, hi)):
-                send[a, t * J + j] = c
-                recv[t, (c * p + a) - t * C] = a * J + j
+    if p <= 1 or C <= 1:
+        return Q
     a = jax.lax.axis_index(axis)
     blocks = Q.reshape(C, mb, Q.shape[-1])
-    out = jnp.take(blocks, jnp.asarray(send)[a], axis=0)
-    out = jax.lax.all_to_all(out, axis, 0, 0, tiled=True)
-    out = jnp.take(out, jnp.asarray(recv)[a], axis=0)
+    q_full, rem = divmod(C, p)
+    parts = []
+    if q_full > 0:
+        bulk_n = q_full * p
+        send = np.empty((p, bulk_n), np.int32)
+        recv = np.empty((p, bulk_n), np.int32)
+        counts = np.zeros((p, p), np.int32)
+        for t in range(p):
+            for s in range(bulk_n):
+                c, src = divmod(t * C + s, p)
+                j = counts[src, t]
+                counts[src, t] = j + 1
+                send[src, t * q_full + j] = c
+                recv[t, s] = src * q_full + j
+        bulk = jnp.take(blocks, jnp.asarray(send)[a], axis=0)
+        bulk = jax.lax.all_to_all(bulk, axis, 0, 0, tiled=True)
+        parts.append(jnp.take(bulk, jnp.asarray(recv)[a], axis=0))
+    if rem > 0:
+        d = math.gcd(rem, p)
+        p_prime = p // d
+        inv_recv = np.empty((p, rem), np.int32)
+        moved = []
+        for k in range(rem):
+            u, v = divmod(k, d)
+            send_c = np.empty(p, np.int32)
+            perm = []
+            for t in range(p):
+                sr = u * d + (v + t // p_prime) % d
+                c, src = divmod(t * C + q_full * p + sr, p)
+                send_c[src] = c
+                inv_recv[t, sr] = k
+                perm.append((src, t))
+            moved.append(jax.lax.ppermute(blocks[jnp.asarray(send_c)[a]], axis, perm=perm))
+        tail = jnp.stack(moved, axis=0)
+        if d > 1:
+            tail = jnp.take(tail, jnp.asarray(inv_recv)[a], axis=0)
+        parts.append(tail)
+    out = jnp.concatenate(parts, axis=0) if len(parts) > 1 else parts[0]
     return out.reshape(Q.shape)

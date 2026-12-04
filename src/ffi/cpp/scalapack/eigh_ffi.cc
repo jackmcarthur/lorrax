@@ -39,11 +39,13 @@
 
 #include "../common/ctx_registry.h"
 #include <algorithm>
+#include <cmath>
 #include <complex>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <sstream>
 #include <type_traits>
@@ -120,6 +122,13 @@ static ffi::Error EighImpl(
         return ffi::Error(ffi::ErrorCode::kInternal, os.str());
     }
 
+    constexpr int64_t kMaxInt = std::numeric_limits<int>::max();
+    if (n < 1 || n > kMaxInt || g < 1 || g > kMaxInt) {
+        std::ostringstream os;
+        os << "GATE scalapack_eigh_int32_overflow: got n=" << n << ", g=" << g
+           << "; want 1 <= n, g <= " << kMaxInt << " (LP64 Fortran int32 ABI)";
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument, os.str());
+    }
     const int i_n = static_cast<int>(n);
     const int i_g = static_cast<int>(g);
     const int izero = 0;
@@ -143,25 +152,23 @@ static ffi::Error EighImpl(
     WorkSizes ws;
     {
         // NP0/MQ0/NQ0 are the "worst rank" local extents the reference
-        // formulas are written against (row/col origin 0).
+        // formulas are written against (row/col origin 0).  Compute every
+        // size in int64_t and guard before narrowing to LP64 Fortran int32.
         const int nmax = std::max<int>(i_n, std::max(i_g, 2));
-        const int np0  = numroc_(&nmax, &i_g, &izero, &izero, &nprow);
-        const int mq0  = numroc_(&nmax, &i_g, &izero, &izero, &npcol);
+        const int64_t np0 = numroc_(&nmax, &i_g, &izero, &izero, &nprow);
+        const int64_t mq0 = numroc_(&nmax, &i_g, &izero, &izero, &npcol);
+        int64_t lwork64 = 1;
+        int64_t lrwork64 = 1;
+        int64_t liwork64 = 7LL * n + 8LL * npcol + 2LL;
         if constexpr (std::is_same_v<T, double>) {
             const int64_t trilwmin =
-                3LL * i_n + std::max<int64_t>(
-                    static_cast<int64_t>(i_g) * (np + 1), 3LL * i_g);
-            ws.lwork = static_cast<int>(
-                std::max<int64_t>(1LL + 6 * i_n + 2LL * np * nq_lc, trilwmin)
-                + 2LL * i_n);
-            ws.lrwork = 1;
+                3LL * n + std::max<int64_t>(g * (static_cast<int64_t>(np) + 1), 3LL * g);
+            lwork64 = std::max<int64_t>(
+                1LL + 6LL * n + 2LL * static_cast<int64_t>(np) * nq_lc, trilwmin) + 2LL * n;
         } else {
-            ws.lwork = static_cast<int>(
-                i_n + (static_cast<int64_t>(np0) + mq0 + i_g) * i_g);
-            ws.lrwork = static_cast<int>(
-                1LL + 9LL * i_n + 3LL * np0 * mq0);
+            lwork64 = n + (np0 + mq0 + g) * g;
+            lrwork64 = 1LL + 9LL * n + 3LL * np0 * mq0;
         }
-        ws.liwork = 7 * i_n + 8 * npcol + 2;
 
         // The eigenvector BACK-TRANSFORM (pXunmtr/pXormtr) is a separate
         // requirement that pXheevd's published LWORK formula does NOT
@@ -179,11 +186,8 @@ static ffi::Error EighImpl(
         // 8N is that, with slack for vendor variation — an O(N) cushion on
         // an O(N²/P) buffer.
         const int64_t unmtr =
-            std::max<int64_t>(static_cast<int64_t>(i_g) * (i_g - 1) / 2,
-                              (static_cast<int64_t>(np0) + mq0) * i_g)
-            + static_cast<int64_t>(i_g) * i_g;
-        ws.lwork = std::max<int>(ws.lwork,
-                                 static_cast<int>(unmtr + 8LL * i_n));
+            std::max<int64_t>(g * (g - 1) / 2, (np0 + mq0) * g) + g * g;
+        lwork64 = std::max<int64_t>(lwork64, unmtr + 8LL * n);
 
         // Vendor query (LWORK = -1): every pXheevd writes the required
         // lengths into WORK(1)/RWORK(1)/IWORK(1) and returns.
@@ -208,13 +212,30 @@ static ffi::Error EighImpl(
                           "reference LWMIN with info=-16)";
             return ffi::Error(ffi::ErrorCode::kInternal, os.str());
         }
-        ws.lwork  = std::max<int>(ws.lwork,  static_cast<int>(
-                                      work_query_value<T>(wq)));
-        ws.lrwork = std::max<int>(ws.lrwork, static_cast<int>(rq));
-        ws.liwork = std::max<int>(ws.liwork, iq);
-        ws.lwork  = std::max(ws.lwork, 1);
-        ws.lrwork = std::max(ws.lrwork, 1);
-        ws.liwork = std::max(ws.liwork, 1);
+        const double wqd = work_query_value<T>(wq);
+        const double kMaxIntD = static_cast<double>(kMaxInt);
+        if (!std::isfinite(wqd) || wqd < 0.0 || wqd > kMaxIntD ||
+            !std::isfinite(rq)  || rq  < 0.0 || rq  > kMaxIntD) {
+            std::ostringstream os;
+            os << "GATE scalapack_eigh_int32_overflow: pXheevd workspace query exceeds LP64 int32 ("
+               << kMaxInt << "): n=" << n << " g=" << g << " grid=" << nprow << "x" << npcol
+               << " wq=" << wqd << " rq=" << rq << " iq=" << iq;
+            return ffi::Error(ffi::ErrorCode::kResourceExhausted, os.str());
+        }
+        lwork64  = std::max<int64_t>(lwork64,  static_cast<int64_t>(std::ceil(wqd)));
+        lrwork64 = std::max<int64_t>(lrwork64, static_cast<int64_t>(std::ceil(rq)));
+        liwork64 = std::max<int64_t>(liwork64, static_cast<int64_t>(iq));
+        if (lwork64 > kMaxInt || lrwork64 > kMaxInt || liwork64 > kMaxInt) {
+            std::ostringstream os;
+            os << "GATE scalapack_eigh_int32_overflow: pXheevd workspace exceeds LP64 int32 ("
+               << kMaxInt << "): n=" << n << " g=" << g << " grid=" << nprow << "x" << npcol
+               << " lwork=" << lwork64 << " lrwork=" << lrwork64 << " liwork=" << liwork64
+               << "; increase the processor grid so local workspace fits int32.";
+            return ffi::Error(ffi::ErrorCode::kResourceExhausted, os.str());
+        }
+        ws.lwork  = static_cast<int>(std::max<int64_t>(lwork64, 1));
+        ws.lrwork = static_cast<int>(std::max<int64_t>(lrwork64, 1));
+        ws.liwork = static_cast<int>(std::max<int64_t>(liwork64, 1));
 
         // Workspace can dwarf the local matrix block on a small grid, and
         // it is invisible to the JAX-side memory planner (it is malloc'd
