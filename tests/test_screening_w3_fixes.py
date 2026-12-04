@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 from unittest.mock import patch
 
+import runtime
+
 import h5py
 import jax
 import jax.numpy as jnp

@@ -1368,8 +1368,8 @@ def _coulomb_algebra_cached(mesh_xy, n_packed, n_logical, layout, room=None):
                                 s, ("x", "y"), split_axis=0, concat_axis=0, tiled=False)
                             return w.reshape(nb + pad, m_loc, n_loc)[:nb]
                         h_f, hi_f = _to_face(h_loc), _to_face(hi_loc)
-                        neg_g = jax.lax.psum(neg_any.astype(jnp.int32), ("x", "y")) > 0
-                        fail_g = jax.lax.psum(fail_any.astype(jnp.int32), ("x", "y")) > 0
+                        neg_g = jax.lax.psum(neg_any.astype(jnp.int32), ("x", "y")) > 0  # exact-reduce: int32 boolean count
+                        fail_g = jax.lax.psum(fail_any.astype(jnp.int32), ("x", "y")) > 0  # exact-reduce: int32 boolean count
                         ranks_g = jax.lax.all_gather(rank_loc, ("x", "y"), axis=0, tiled=True)[:nb]
                     else:
                         h_f, hi_f = h_loc[:nb], hi_loc[:nb]

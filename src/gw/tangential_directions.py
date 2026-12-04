@@ -399,7 +399,7 @@ def _rsvd_face_kernel(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_STEPS):
                 _gather_small, mesh=mesh, in_specs=(P(None, "x", "y"),),
                 out_specs=P(), check_vma=False)(mm(y, y, transa="C"))
             gram = 0.5 * (gram + jnp.conj(jnp.swapaxes(gram, -1, -2)))
-            lam, u = jax.vmap(jnp.linalg.eigh)(gram)
+            lam, u = distrib_la.eigh_local(gram)
             scale = jnp.max(jnp.abs(lam), axis=-1, keepdims=True)
             keep = lam > (ell * np.finfo(np.float64).eps) * scale
             inv_rt = jnp.where(keep, 1.0 / jnp.sqrt(jnp.where(keep, lam, 1.0)), 0.0)
@@ -423,7 +423,7 @@ def _rsvd_face_kernel(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_STEPS):
             _gather_small, mesh=mesh, in_specs=(P(None, "x", "y"),),
             out_specs=P(), check_vma=False)(mm(y, y, transa="C"))
         gy = 0.5 * (gy + jnp.conj(jnp.swapaxes(gy, -1, -2)))
-        lam, u = jax.vmap(jnp.linalg.eigh)(gy)
+        lam, u = distrib_la.eigh_local(gy)
         lam = lam[:, ::-1]
         u = u[:, :, ::-1]
         s = jnp.sqrt(jnp.maximum(lam, 0.0))
