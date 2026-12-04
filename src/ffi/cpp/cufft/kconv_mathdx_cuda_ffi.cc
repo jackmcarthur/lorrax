@@ -131,8 +131,10 @@
 // rank 0.
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <deque>
 #include <initializer_list>
 #include <map>
 #include <optional>
@@ -140,8 +142,11 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
+#include <unordered_set>
 #include <vector>
+#include <unistd.h>
 
 #include "../common/mkl_thread_pin.h"
 #include "../common/lrx_async_gather.h"
@@ -204,18 +209,18 @@ struct PlaneTab {
 
 // Mode 7 typed-unfold tables (the embedded source declares the same struct).
 struct UnfoldTab {
-    const int *row, *trs, *lsrc, *rsrc;          // (nk) (nk) (nk,ml) (nk,nl)
-    const double *mph, *nph, *spin;              // (nk,ml) (nk,nl) (nk,ns,ns) c128
-    long long ml, nl;                            // merged local endpoints mx*ns, my*ns
-    const int* kout;                             // (nk) output row of full k, -1 = none;
+    const int *row = nullptr, *trs = nullptr, *lsrc = nullptr, *rsrc = nullptr;   // (nk) (nk) (nk,ml) (nk,nl)
+    const double *mph = nullptr, *nph = nullptr, *spin = nullptr;                 // (nk,ml) (nk,nl) (nk,ns,ns) c128
+    long long ml = 0, nl = 0;                    // merged local endpoints mx*ns, my*ns
+    const int* kout = nullptr;                   // (nk) output row of full k, -1 = none;
                                                  // null = every k at its own row
-    int conj_trs;                                // antiunitary rows: 0 read the partner tile,
+    int conj_trs = 0;                            // antiunitary rows: 0 read the partner tile,
                                                  // 1 conjugate the phased product, 2 read conj(G)
-    const double* spin_r;                        // (nk,nr_s,nr_s) right action; null = spin
-    int a0, b0;                                  // mode 7: first rows of the output spin block
-    long long x0, bx, xs, xn;                    // mode 7: the stored x block, rows r in [0, xn*bx):
+    const double* spin_r = nullptr;              // (nk,nr_s,nr_s) right action; null = spin
+    int a0 = 0, b0 = 0;                          // mode 7: first rows of the output spin block
+    long long x0 = 0, bx = 0, xs = 0, xn = 0;    // mode 7: the stored x block, rows r in [0, xn*bx):
                                                  // left centroid (r / bx)*xs + x0 + r % bx (bx = 0: all)
-    const int *lkf, *rkf;                        // mode 7 m7f: lsrc / rsrc k-fastest, (ml/ns, nk, ns) and
+    const int *lkf = nullptr, *rkf = nullptr;    // mode 7 m7f: lsrc / rsrc k-fastest, (ml/ns, nk, ns) and
                                                  // (nl/ns, nk, ns) (KleadUnfoldKfConv); null elsewhere
 };
 
@@ -337,36 +342,29 @@ __device__ __forceinline__ lrx_c2 lrx_phase(lrx_c2 z, int code) {
 }
 
 #if LRX_MODE == 1
-// P = conj(sum_cd U_ac conj(U_bd) T[phase_L D_cd conj(phase_R)]) from owner-local maps.
-__device__ __forceinline__ lrx_c2 lrx_parent_load(
-    const lrx_c2* d, ParentTables t, int k, int a, int b, long long row, int ns, bool right) {
-    const int m = row / t.nu, n = row % t.nu;
-    const int p = t.irr[k], op = t.sym[k];
-    const int lm = t.left[op*t.mu+m], rn = t.right[op*t.nu+n];
-    double dl = 0.0, dr = 0.0;
-    for (int i = 0; i < 3; ++i) {
-        dl += t.q[3*p+i]*t.L[3*(op*t.mu+m)+i];
-        dr += t.q[3*p+i]*t.R[3*(op*t.nu+n)+i];
-    }
-    lrx_c2 pl, pr;
-    sincospi(2.0*dl, &pl.y, &pl.x);
-    sincospi(-2.0*dr, &pr.y, &pr.x);
-    const lrx_c2* coef = reinterpret_cast<const lrx_c2*>(right ? t.coef_r : t.coef_l)
-        + ((long long)k*ns*ns + a*ns + b)*ns*ns;
-    lrx_c2 sum = {0.0, 0.0};
-    for (int c = 0; c < ns; ++c) for (int e = 0; e < ns; ++e) {
-        const lrx_c2 weight = coef[c*ns+e];
-        if (weight.x == 0.0 && weight.y == 0.0) continue;
-        const long long index = t.centroid_major
-            ? ((((long long)p*t.nu + rn)*ns + e)*t.mu + lm)*ns + c
-            : (((long long)p*ns + c)*t.mu + lm)*ns*t.nu + e*t.nu + rn;
-        lrx_c2 v = lrx_mul(lrx_mul(pl, d[index]), pr);
-        if (t.trs[k]) v.y = -v.y;
-        v = lrx_mul(weight, v);
-        sum.x += v.x; sum.y += v.y;
-    }
-    sum.y = -sum.y;
-    return sum;
+// Mode 1 typed parent load helpers: compute the combined umklapp phase exp(2*pi*i*(dl - dr))
+// and parent indices (p, lm, rn, trs) once per (k, j) item so D is never re-read ns^4 times
+// and sincospi runs once per (k, j) instead of 4*ns^2 times.
+__device__ __forceinline__ lrx_c2 lrx_parent_phase(
+    const ParentTables& t, int k, int m, int n, int& p, int& lm, int& rn, int& trs) {
+    p = t.irr[k];
+    const int op = t.sym[k];
+    trs = t.trs[k];
+    lm = t.left[op * t.mu + m];
+    rn = t.right[op * t.nu + n];
+    const double* qp = t.q + 3 * p;
+    const double* Lp = t.L + 3 * (op * t.mu + m);
+    const double* Rp = t.R + 3 * (op * t.nu + n);
+    const double diff = qp[0] * (Lp[0] - Rp[0]) + qp[1] * (Lp[1] - Rp[1]) + qp[2] * (Lp[2] - Rp[2]);
+    lrx_c2 ph;
+    sincospi(2.0 * diff, &ph.y, &ph.x);
+    return ph;
+}
+__device__ __forceinline__ long long lrx_parent_index(
+    const ParentTables& t, int p, int lm, int rn, int c, int e, int ns) {
+    return t.centroid_major
+        ? ((((long long)p * t.nu + rn) * ns + e) * t.mu + lm) * ns + c
+        : (((long long)p * ns + c) * t.mu + lm) * ns * t.nu + e * t.nu + rn;
 }
 #endif
 
@@ -425,7 +423,55 @@ extern "C" __global__ void __launch_bounds__(256) lrx_kconv(
     lrx_c2* accum = sm + 2 * RB * SP;
     const long long r0 = (long long)blockIdx.x * RB;
     using namespace cufftdx;
-#if LRX_MODE == 6
+#if LRX_MODE == 1
+    // Precompute (m, n) per row once (eliminates 64-bit div/mod inside the (a,b) loop), and
+    // hoist the combined phase + D_l/D_r reads out of the (a,b) loop when SMEM permits:
+    //   LRX_M1_STAGE == 1: stage phased/conjugated V_l and V_r (2*ns^2 reads total, 1 sincospi)
+    //   LRX_M1_STAGE == 2: stage combined phase ph (1 sincospi per (k,j))
+    //   LRX_M1_STAGE == 0: ns==1 or tiny fallback (fused L/R pair load: 1 sincospi per (k,j))
+    __shared__ int m_row[RB];
+    __shared__ int n_row[RB];
+    for (int j = threadIdx.x; j < RB; j += blockDim.x) {
+        const long long row = r0 + j;
+        m_row[j] = row < rows ? static_cast<int>(row / tables.nu) : 0;
+        n_row[j] = row < rows ? static_cast<int>(row % tables.nu) : 0;
+    }
+    __syncthreads();
+#if LRX_M1_STAGE == 1
+    lrx_c2* vl_sm = sm + 3 * RB * SP;
+    lrx_c2* vr_sm = vl_sm + NS * NS * RB * NK;
+    for (int i = threadIdx.x; i < RB * NK; i += blockDim.x) {
+        const int k = i / RB, j = i % RB;
+        if (r0 + j < rows) {
+            int p, lm, rn, trs;
+            const lrx_c2 ph = lrx_parent_phase(tables, k, m_row[j], n_row[j], p, lm, rn, trs);
+#pragma unroll
+            for (int c = 0; c < NS; ++c) {
+#pragma unroll
+                for (int e = 0; e < NS; ++e) {
+                    const long long idx = lrx_parent_index(tables, p, lm, rn, c, e, NS);
+                    lrx_c2 vl = lrx_mul(ph, ain[idx]);
+                    lrx_c2 vr = lrx_mul(ph, bin[idx]);
+                    if (trs) { vl.y = -vl.y; vr.y = -vr.y; }
+                    vl_sm[(c * NS + e) * (RB * NK) + i] = vl;
+                    vr_sm[(c * NS + e) * (RB * NK) + i] = vr;
+                }
+            }
+        }
+    }
+    __syncthreads();
+#elif LRX_M1_STAGE == 2
+    lrx_c2* ph_sm = sm + 3 * RB * SP;
+    for (int i = threadIdx.x; i < RB * NK; i += blockDim.x) {
+        const int k = i / RB, j = i % RB;
+        if (r0 + j < rows) {
+            int p, lm, rn, trs;
+            ph_sm[i] = lrx_parent_phase(tables, k, m_row[j], n_row[j], p, lm, rn, trs);
+        }
+    }
+    __syncthreads();
+#endif
+#elif LRX_MODE == 6
     // Row j of the block is U row (m, g, p) = r0 + j: its offset in D (minus
     // the k, a and b terms) and in F (minus k), computed once per block.
     __shared__ long long d_off[RB];
@@ -433,11 +479,11 @@ extern "C" __global__ void __launch_bounds__(256) lrx_kconv(
     const long long sb_ = plane.p, sm_ = NS * sb_, sa_ = 2 * plane.c * sm_;
     const long long sg_ = NS * sa_, sk_ = plane.g * sg_, fk_ = plane.g * plane.p;
     const lrx_c2* __restrict__ fph = reinterpret_cast<const lrx_c2*>(plane.phase);
-    if (threadIdx.x < RB) {
-        const long long row = r0 + threadIdx.x, nu = plane.g * plane.p;
+    for (int j = threadIdx.x; j < RB; j += blockDim.x) {
+        const long long row = r0 + j, nu = plane.g * plane.p;
         const long long m = row / nu, n = row - m * nu, g = n / plane.p, p = n - g * plane.p;
-        d_off[threadIdx.x] = g * sg_ + m * sm_ + p;
-        f_off[threadIdx.x] = g * plane.p + p;
+        d_off[j] = g * sg_ + m * sm_ + p;
+        f_off[j] = g * plane.p + p;
     }
     __syncthreads();
 #endif
@@ -453,8 +499,51 @@ extern "C" __global__ void __launch_bounds__(256) lrx_kconv(
                 lrx_c2 av = {0.0, 0.0}, bv = {0.0, 0.0};
                 if (row < rows) {
 #if LRX_MODE == 1
-                    av = lrx_parent_load(ain, tables, k, a, b, row, NS, false);
-                    bv = lrx_parent_load(bin, tables, k, ap, bp, row, NS, true);
+                    const lrx_c2* cl = reinterpret_cast<const lrx_c2*>(tables.coef_l)
+                        + ((long long)k * NS * NS + a * NS + b) * NS * NS;
+                    const lrx_c2* cr = reinterpret_cast<const lrx_c2*>(tables.coef_r)
+                        + ((long long)k * NS * NS + ap * NS + bp) * NS * NS;
+#if LRX_M1_STAGE == 1
+#pragma unroll
+                    for (int ce = 0; ce < NS * NS; ++ce) {
+                        const lrx_c2 wl = cl[ce], wr = cr[ce];
+                        if (wl.x != 0.0 || wl.y != 0.0) lrx_cmac(av, wl, vl_sm[ce * (RB * NK) + i]);
+                        if (wr.x != 0.0 || wr.y != 0.0) lrx_cmac(bv, wr, vr_sm[ce * (RB * NK) + i]);
+                    }
+#else
+                    int p, lm, rn, trs;
+#if LRX_M1_STAGE == 2
+                    p = tables.irr[k];
+                    const int op = tables.sym[k];
+                    trs = tables.trs[k];
+                    lm = tables.left[op * tables.mu + m_row[j]];
+                    rn = tables.right[op * tables.nu + n_row[j]];
+                    const lrx_c2 ph = ph_sm[i];
+#else
+                    const lrx_c2 ph = lrx_parent_phase(tables, k, m_row[j], n_row[j], p, lm, rn, trs);
+#endif
+#pragma unroll
+                    for (int c = 0; c < NS; ++c) {
+#pragma unroll
+                        for (int e = 0; e < NS; ++e) {
+                            const lrx_c2 wl = cl[c * NS + e], wr = cr[c * NS + e];
+                            if ((wl.x == 0.0 && wl.y == 0.0) && (wr.x == 0.0 && wr.y == 0.0)) continue;
+                            const long long idx = lrx_parent_index(tables, p, lm, rn, c, e, NS);
+                            if (wl.x != 0.0 || wl.y != 0.0) {
+                                lrx_c2 vl = lrx_mul(ph, ain[idx]);
+                                if (trs) vl.y = -vl.y;
+                                lrx_cmac(av, wl, vl);
+                            }
+                            if (wr.x != 0.0 || wr.y != 0.0) {
+                                lrx_c2 vr = lrx_mul(ph, bin[idx]);
+                                if (trs) vr.y = -vr.y;
+                                lrx_cmac(bv, wr, vr);
+                            }
+                        }
+                    }
+#endif
+                    av.y = -av.y;
+                    bv.y = -bv.y;
 #elif LRX_MODE == 6
                     // P^X = conj(F * D^X): the typed parent load of the
                     // identity plan (mode 1 with every table trivial).
@@ -2817,17 +2906,26 @@ using TFFT = decltype(cufftdx::Size<M>() + cufftdx::Precision<double>() +
                       cufftdx::Direction<cufftdx::fft_direction::forward>() +
                       cufftdx::Thread() + cufftdx::SM<LRX_SM>());
 
-// Good-Thomas: for N = N1 N2 with gcd(N1, N2) = 1 the length-N DFT is the
-// N1 x N2 DFT of x[(N2 i1 + N1 i2) mod N], and its output (k1, k2) is X[k] for
-// k = k1 (mod N1), k = k2 (mod N2).  Run in place, frequency k ends at slot(k).
+// Good-Thomas when gcd(N1, N2) == 1 (zero twiddles): length-N DFT is the N1 x N2 DFT of
+// x[(N2 i1 + N1 i2) mod N], output frequency k at slot(k) = (N2 (k%N1) + N1 (k%N2)) mod N.
+// Cooley-Tukey when gcd(N1, N2) > 1 (prime powers 64=8*8, 81=9*9, 128=16*8, ...):
+// pass 1 (N1 along j1*N2 + j2) * exp(-2pi i j2 k1 / N), pass 2 (N2 along k1*N2 + j2),
+// output frequency k = k2*N1 + k1 at slot(k) = (k%N1)*N2 + k/N1.
+__device__ constexpr bool lrx_coprime(int a, int b) {
+    while (b) { int t = a % b; a = b; b = t; }
+    return a == 1;
+}
 template <int N, int N1, int N2>
-__device__ __forceinline__ int slot(int k) { return (N2 * (k % N1) + N1 * (k % N2)) % N; }
+__device__ __forceinline__ int slot(int k) {
+    if constexpr (N2 == 1 || lrx_coprime(N1, N2))
+        return (N2 * (k % N1) + N1 * (k % N2)) % N;
+    else
+        return (k % N1) * N2 + (k / N1);
+}
 
-// One factor pass on one line: the M elements at positions (step e + off) mod N
-// (element stride es) of `base`.  FIRST: M = N1, step = N2, off = N1 i; else
-// M = N2, step = N1, off = N2 i.  `live` (the first column pass only) reads a
-// dead plane row as zero; `src` (the first row pass with staging) reads the
-// line from the staging block and writes it to `base`.
+// One factor pass on one line of length M (N1 on FIRST, else N2) along `base` (element stride es).
+// `live` (first column pass only) reads a dead plane row as zero; `src` (first row pass with
+// staging) reads the line from the staging block and writes it to `base`.
 template <int N, int N1, int N2, bool FIRST, bool SRC = false>
 __device__ __forceinline__ void pfa_line(lrx_c2* base, int es, int i, const unsigned char* live,
                                          const lrx_c2* src = nullptr) {
@@ -2835,12 +2933,12 @@ __device__ __forceinline__ void pfa_line(lrx_c2* base, int es, int i, const unsi
     if constexpr (M > 1) {
         using F = TFFT<M>;
         using V = typename F::value_type;
-        constexpr int step = FIRST ? N2 : N1;
-        const int off = (FIRST ? N1 : N2) * i;
+        constexpr bool pfa = (N2 == 1) || lrx_coprime(N1, N2);
         V v[F::storage_size];
 #pragma unroll
         for (int e = 0; e < M; ++e) {
-            const int p = (step * e + off) % N;
+            const int p = pfa ? (((FIRST ? N2 : N1) * e + (FIRST ? N1 : N2) * i) % N)
+                              : (FIRST ? (e * N2 + i) : (i * N2 + e));
             lrx_c2 z = {0.0, 0.0};
             if constexpr (SRC) z = src[p * es];               // the staged row (es = 1)
             else if (live == nullptr || live[p]) z = base[p * es];
@@ -2849,8 +2947,19 @@ __device__ __forceinline__ void pfa_line(lrx_c2* base, int es, int i, const unsi
         F().execute(v);
 #pragma unroll
         for (int e = 0; e < M; ++e) {
-            const int p = (step * e + off) % N;
-            base[p * es].x = v[e].x; base[p * es].y = v[e].y;
+            const int p = pfa ? (((FIRST ? N2 : N1) * e + (FIRST ? N1 : N2) * i) % N)
+                              : (FIRST ? (e * N2 + i) : (i * N2 + e));
+            double rx = v[e].x, ry = v[e].y;
+            if constexpr (!pfa && FIRST) {
+                if (i > 0 && e > 0) {
+                    double sy, cx;
+                    sincospi(-2.0 * static_cast<double>(i * e) / static_cast<double>(N), &sy, &cx);
+                    const double nx = rx * cx - ry * sy;
+                    ry = rx * sy + ry * cx;
+                    rx = nx;
+                }
+            }
+            base[p * es].x = rx; base[p * es].y = ry;
         }
     }
 }
@@ -3024,228 +3133,188 @@ using rtc::toolkit_include;
 // SM, while the tables, O(ns) per pair against an O(ns^2) bank, shrink the tile to two pairs (CrI3
 // 8x8 ns 2: Sigma tau 5.58 -> 6.24 s on the tables).  So: the tables when 12 ns^2 > 64.
 static bool tile_tables_pay(int ns) { return 12 * ns * ns > 64; }
-struct TilePlan { int tp = 0, blocks = 0; long long smem = 0; std::string err; };
-static TilePlan tile_table_plan(int dev, int tp_max, long long bank_pair, int nk, int ns, int nw,
+struct DevProps {
+    int dev = 0, cc_major = 0, cc_minor = 0, smem_optin = 0;
+    int smem_sm = 0, smem_rsv = 0, thr_sm = 0, sms = 0;
+};
+static bool get_dev_props(int dev, DevProps* out, std::string* why) {
+    static std::mutex mu;
+    static std::map<int, DevProps> cache;
+    std::lock_guard<std::mutex> lock(mu);
+    if (auto it = cache.find(dev); it != cache.end()) { *out = it->second; return true; }
+    DevProps dp{};
+    dp.dev = dev;
+    auto attr = [&](cudaDeviceAttr a, int* dst, const char* name) {
+        cudaError_t e = cudaDeviceGetAttribute(dst, a, dev);
+        if (e != cudaSuccess) { *why = std::string(name) + ": " + cudaGetErrorString(e); return false; }
+        return true;
+    };
+    if (!attr(cudaDevAttrComputeCapabilityMajor, &dp.cc_major, "cc major") ||
+        !attr(cudaDevAttrComputeCapabilityMinor, &dp.cc_minor, "cc minor") ||
+        !attr(cudaDevAttrMaxSharedMemoryPerBlockOptin, &dp.smem_optin, "opt-in shared memory") ||
+        !attr(cudaDevAttrMaxSharedMemoryPerMultiprocessor, &dp.smem_sm, "shared memory per SM") ||
+        !attr(cudaDevAttrReservedSharedMemoryPerBlock, &dp.smem_rsv, "reserved shared memory") ||
+        !attr(cudaDevAttrMaxThreadsPerMultiProcessor, &dp.thr_sm, "threads per SM") ||
+        !attr(cudaDevAttrMultiProcessorCount, &dp.sms, "SM count"))
+        return false;
+    *out = cache[dev] = dp;
+    return true;
+}
+
+struct TilePlan { int tp = 0, blocks = 0; long long smem = 0; };
+static TilePlan tile_table_plan(const DevProps& dp, int tp_max, long long bank_pair, int nk, int ns, int nw,
                                 bool most_blocks) {
     TilePlan p;
-    int smem_sm = 0, smem_rsv = 0, optin = 0;
-    if (cudaDeviceGetAttribute(&smem_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&smem_rsv, cudaDevAttrReservedSharedMemoryPerBlock, dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) {
-        p.err = "shared memory per SM / reserved per block / opt-in per block";
-        return p;
-    }
     for (int tp = std::max(1, tp_max); tp >= 1; tp /= 2) {
         const long long blk = tp * bank_pair + lrx_kbox::UnfoldTiles{nk, ns, ns, tp, nw}.bytes();
-        const int nb = blk <= optin ? static_cast<int>(std::min<long long>(4, smem_sm / (blk + smem_rsv))) : 0;
+        const int nb = blk <= dp.smem_optin ? static_cast<int>(std::min<long long>(4, dp.smem_sm / (blk + dp.smem_rsv))) : 0;
         if (nb >= 2 && nb > p.blocks) { p.tp = tp; p.blocks = nb; p.smem = blk; }
         if (!most_blocks && p.tp) break;
     }
     return p;
 }
 
-// nsr: the right endpoint width of mode 9 (0 = ns, every other mode).
-static ffi::Error build(int mode, int nkx, int nky, int nkz, int ns, bool f32,
-                        std::string_view mathdx_root, std::string_view cubin_dir, const Built** out,
-                        int nsr = 0, int variant = 0) {
+struct Prepared {
+    rtc::Program prog;
+    std::string dir, path, key_hex, missing;
+    Built b;
+    int variant_clean = 0;
+    int chi_minb = 1, chi_carve = 100, m1_carve = 0;
+    bool fn2_is_smem3 = false;
+    const char* err_where = nullptr;
+    std::string err_why;
+    ffi::ErrorCode err_code = ffi::ErrorCode::kInternal;
+};
+
+// Pure-CPU planning shared by build() and background sibling pre-warming: decides arm/tile/SMEM/defs
+// and computes the content-addressed disk cache key without touching any CUDA context.
+static bool prepare_program(const DevProps& dp, int mode, int nkx, int nky, int nkz, int ns, int nsr,
+                            bool f32, int variant, std::string_view mathdx_root, std::string_view cubin_dir,
+                            Prepared* out) {
     if (nsr == 0) nsr = ns;
-    const DriverApi& api = driver_api();
-    if (!api.ok) return fail("driver-api resolve", api.err);
-    CUcontext ctx = nullptr;
-    CUresult cr = api.CtxGetCurrent(&ctx);
-    if (cr != CUDA_SUCCESS || ctx == nullptr) {
-        LRX_CUDA_CHECK(cudaFree(nullptr), "context bind (cudaFree(0))");
-        cr = api.CtxGetCurrent(&ctx);
-        if (cr != CUDA_SUCCESS || ctx == nullptr) return fail("cuCtxGetCurrent", err_string(cr));
-    }
-    const Key key{ctx, mode, nkx, nky, nkz, ns, nsr, f32 ? 1 : 0, variant};
-    // kLiveBit: a padded pass's program (the kconv call's live operand present), built apart so the plain
-    // program keeps no live bounds in registers (kbox_stage.cuh Live, LRX_LIVE).
     const int live_prog = (variant & kLiveBit) ? 1 : 0;
     const bool kf_tabs = (variant & kKfBit) != 0;      // mode 7: the k-fastest tables m7f reads
     variant &= ~(kLiveBit | kKfBit);
-    std::lock_guard<std::mutex> lock(g_mu);
-    if (auto it = g_cache.find(key); it != g_cache.end()) { *out = &it->second; return ffi::Error::Success(); }
-    if (auto it = g_fail.find(key); it != g_fail.end()) return fail("kernel build (cached failure)", it->second);
-    auto sticky = [&](const char* where, const std::string& why,
-                      ffi::ErrorCode code = ffi::ErrorCode::kInternal) {
-        g_fail.emplace(key, std::string(where) + " -- " + why);
-        return fail(where, why, code);
+    out->variant_clean = variant;
+    auto bad = [&](const char* where, const std::string& why, ffi::ErrorCode code = ffi::ErrorCode::kInternal) {
+        out->err_where = where; out->err_why = why; out->err_code = code; return false;
     };
-
-    int dev = 0, cc_major = 0, cc_minor = 0, smem_optin = 0;
-    LRX_CUDA_CHECK(cudaGetDevice(&dev), "cudaGetDevice");
-    LRX_CUDA_CHECK(cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev), "cc major");
-    LRX_CUDA_CHECK(cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, dev), "cc minor");
-    LRX_CUDA_CHECK(cudaDeviceGetAttribute(&smem_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev),
-                   "max opt-in shared memory");
+    const int cc_major = dp.cc_major, cc_minor = dp.cc_minor, smem_optin = dp.smem_optin;
     const int nk = nkx * nky * nkz, sp = nk | 1;
-    // Modes 0/1/6 keep three nk-long banks per row (complex128); every other mode sets its own
-    // tile below.  The budget never exceeds this device's opt-in maximum (99 KiB on sm_86/89/120,
-    // below 100 KiB): an unclamped budget asked for more than the device grants at launch.
+    // Modes 0/1/6 keep three nk-long banks per row (complex128); small-nk grids raise RB past
+    // kRowsMax=16 up to ceil(256/lines) so 1^3/2^3/3^3 fill all 8 warps.  Mode 1 hoists D reads
+    // (m1_stage=1: stage phased V_l/V_r once -> 2*ns^2 reads instead of 2*ns^4, 1 sincospi) or the
+    // combined phase (m1_stage=2: 1 sincospi) out of the (a,b) loop when SMEM permits.
     const bool pair = mode < 2 || mode == 6;
     long long row_bytes = 3LL * 16 * sp;
     long long rb = 1;
+    int m1_stage = 0;
+    long long m1_extra = 0;
     if (pair) {
-        const long long pair_row = row_bytes + (mode == 6 ? 16 : 0);   // mode 6 static d_off[RB] + f_off[RB]
-        rb = std::min<long long>(kRowsMax, std::min<long long>(kSmemBudget, smem_optin) / pair_row);
-        if (rb < 1) rb = std::min<long long>(kRowsMax, smem_optin / pair_row);
+        const int max_ax = std::max({nkx, nky, nkz});
+        const int lines = std::max(1, nk / max_ax);
+        const long long rb_cap = std::min<long long>(kThreads, std::max<long long>(kRowsMax, (kThreads + lines - 1) / lines));
+        const long long pair_stat = mode == 6 ? 16 : (mode == 1 ? 8 : 0);
+        const long long pair_row = row_bytes + pair_stat;
+        const long long budget = std::min<long long>(kSmemBudget, smem_optin);
+        rb = std::min<long long>(rb_cap, budget / pair_row);
+        if (rb < 1) rb = std::min<long long>(rb_cap, smem_optin / pair_row);
+        if (mode == 1 && ns > 1 && rb >= 1) {
+            const long long v_extra = 2LL * ns * ns * nk * 16;
+            const long long v_row = pair_row + v_extra;
+            const long long two_blk_budget = std::min<long long>(smem_optin, dp.smem_sm / 2 - dp.smem_rsv);
+            long long rb_v = std::min<long long>(rb_cap, two_blk_budget / v_row);
+            if (rb_v < std::min<long long>(4, rb)) rb_v = std::min<long long>(rb_cap, smem_optin / v_row);
+            if (rb_v >= std::min<long long>(4, rb)) {
+                m1_stage = 1; m1_extra = v_extra; rb = rb_v;
+                if (2 * (rb * (row_bytes + m1_extra) + pair_stat * rb + dp.smem_rsv) <= dp.smem_sm)
+                    out->m1_carve = 100;
+            } else {
+                const long long p_extra = static_cast<long long>(nk) * 16;
+                const long long p_row = pair_row + p_extra;
+                const long long rb_p = std::min<long long>(rb_cap, smem_optin / p_row);
+                if (rb_p >= std::min<long long>(rb, 2)) { m1_stage = 2; m1_extra = p_extra; rb = rb_p; }
+            }
+        }
     }
-    // Mode 8 runs on the k-box stage: the single arm when a tile of whole spin groups (ns^2 padded
-    // columns each, plus the pair's wa*wb W columns when W is read from its parents) fits the
-    // opt-in memory, else the split arm.
     const int lor_wa = mode == 8 ? variant / 8 : 0, lor_wb = mode == 8 ? variant % 8 : 0;
     const int lor_ws = lor_wa * lor_wb;
     const lrx_kbox::Plan lor_plan = mode == 8
         ? lrx_kbox::kbox_plan(nkx, nky, nkz, ns * ns + lor_ws, 1, 16, smem_optin, 2, 1) : lrx_kbox::Plan{};
     const bool lor_split = mode == 8 && lor_plan.arm == 1;
-    // Mode 11 runs on the k-box stage: its launch rule (kbox_plan) decides the arm, the tile and
-    // the shared memory from the grid and this device's opt-in budget; RB is unused.
     const int chi_grp = 2 * ns * ns;
     lrx_kbox::Plan kplan{};
     int chi_trc = 0, chi_ty = 0, chi_threads = 0, chi_threads2 = 0, chi_tt = 0, chi_minb = 1, chi_carve = 100;
     int chi_m11f = 0;
     long long chi_smem = 0, chi_smem2 = 0;
     if (mode == 11) {
-        kplan = lrx_kbox::kbox_plan(nkx, nky, nkz, ns * ns, 2, 16, smem_optin, 1, 1);  // min_tr 1: a gathered group load
+        kplan = lrx_kbox::kbox_plan(nkx, nky, nkz, ns * ns, 2, 16, smem_optin, 1, 1);
         const lrx_kbox::Geometry g{nkx, nky, nkz};
         rb = 1;
         chi_ty = std::max(1, kThreads / chi_grp);
         if (kplan.arm == 0) {
-            chi_trc = kplan.tr * chi_grp;                  // the plan counts whole pairs
+            chi_trc = kplan.tr * chi_grp;
             chi_threads = kplan.threads;
             chi_smem = kplan.smem;
-            // The tile tables (sm_80+ cp.async; tile_table_plan): bank + UnfoldTiles per block at
-            // two or more blocks per SM; none fits: the register load at the plan's tile.
-            // Not with vertices (variant bit 1): their Gc sign is applied on the register load only.
             if (cc_major >= 8 && kplan.threads == kThreads && tile_tables_pay(ns) && !(variant & 6)) {
-                const TilePlan tt = tile_table_plan(dev, kplan.tr, static_cast<long long>(chi_grp) * g.rs() * 16,
+                const TilePlan tt = tile_table_plan(dp, kplan.tr, static_cast<long long>(chi_grp) * g.rs() * 16,
                                                     nk, ns, 0, true);
-                if (!tt.err.empty()) return fail("device attributes", tt.err);
                 if (tt.tp > 0) {
-                    chi_tt = tt.tp;
-                    chi_minb = tt.blocks;
-                    chi_trc = tt.tp * chi_grp;
-                    chi_smem = tt.smem;
+                    chi_tt = tt.tp; chi_minb = tt.blocks; chi_trc = tt.tp * chi_grp; chi_smem = tt.smem;
                 }
             }
-            // Register-load single arm (n_s <= 2, no tile tables): m11f for n_s = 2 without vertices
-            // (0 B static SMEM, so 4^3's 82,944 B bank + 1,024 B reserved fits 2 blocks/SM on A100;
-            // 512 threads when GITEMS = TPP * nk > 256, else 256 for small grids 1^3..3^3), and
-            // 2-block residency + carveout for n_s = 1 / vertex single-arm tiles as well.
             if (!chi_tt && !tile_tables_pay(ns)) {
-                int smem_sm = 0, smem_rsv = 0;
-                LRX_CUDA_CHECK(cudaDeviceGetAttribute(&smem_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev),
-                               "shared memory per SM");
-                LRX_CUDA_CHECK(cudaDeviceGetAttribute(&smem_rsv, cudaDevAttrReservedSharedMemoryPerBlock, dev),
-                               "reserved shared memory per block");
                 if (ns == 2 && !(variant & 2)) {
                     chi_m11f = 1;
                     const long long gitems = static_cast<long long>(chi_trc / chi_grp) * nk;
                     chi_threads = gitems > kThreads ? 2 * kThreads : kThreads;
                 }
-                chi_minb = static_cast<int>(std::max<long long>(1, std::min<long long>(2, smem_sm / (chi_smem + smem_rsv))));
+                chi_minb = static_cast<int>(std::max<long long>(1, std::min<long long>(2, dp.smem_sm / (chi_smem + dp.smem_rsv))));
             }
         } else {
-            // Split arm: plane tiles of kplan.tr (16) columns, whole spin groups; the group pencil
-            // reduces by warp shuffles and stages nothing.  Both passes run 16 warps per SM under a
-            // 128-register bound when the pencil's x-line (4*nkx registers) leaves room: nkx <= 20,
-            // or <= 12 with vertices (ptxas sm_80 at the bound: 20^3 ns 2 and the vertex pencil at
-            // 12^3 no spill; 30^3 464 B, the vertex pencil 60 B at 14^3 and 444 B at 20^3; past them
-            // one 256-thread block per SM).  Two 256-thread blocks where two tiles fit the SM's
-            // shared memory, with the carveout that holds them and the rest left to L1; else one
-            // 512-thread block (one 16-column tile per SM: two 8-column tiles ran the plane pass
-            // 1.17x slower, and a carveout of 100 cost 1.10x, ncu at 20^3: a tile's pairs share
-            // their tables in L1).  At 256 threads and one block the 108 KB tile (20^3) and the
-            // 92 KB pencil stage held 8 warps per SM, both passes latency-bound at ~0.5 TB/s.
-            int smem_sm = 0, smem_rsv = 0;
-            LRX_CUDA_CHECK(cudaDeviceGetAttribute(&smem_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev),
-                           "shared memory per SM");
-            LRX_CUDA_CHECK(cudaDeviceGetAttribute(&smem_rsv, cudaDevAttrReservedSharedMemoryPerBlock, dev),
-                           "reserved shared memory per block");
-            // Two entry points: the plane pass (lrx_kconv) and the group pencil (lrx_kconv_pencil),
-            // each at its own thread count: the plane pass 512 (or two 256-thread blocks where two
-            // tiles fit), the pencil 512 where its x-line leaves the 128-register bound room, else
-            // 256 (the vertex pencil at nkx > 12; one kernel had held both passes at 256).
             const bool wide = nkx <= ((variant & 2) ? 12 : 20);
             chi_trc = kplan.tr;
             chi_smem = static_cast<long long>(chi_trc) * g.pr() * 16;
             chi_smem2 = 0;
-            const bool two = 2 * (chi_smem + smem_rsv) <= smem_sm;
+            const bool two = 2 * (chi_smem + dp.smem_rsv) <= dp.smem_sm;
             chi_threads = two ? kThreads : 2 * kThreads;
             chi_threads2 = wide ? 2 * kThreads : kThreads;
             chi_ty = chi_threads2 / chi_grp;
             chi_minb = two ? 2 : 1;
             chi_carve = static_cast<int>(std::min<long long>(
-                100, (100LL * chi_minb * (chi_smem + smem_rsv) + smem_sm - 1) / smem_sm));
+                100, (100LL * chi_minb * (chi_smem + dp.smem_rsv) + dp.smem_sm - 1) / dp.smem_sm));
         }
     }
-    // Modes 2-5, 8 and 9 run on the k-box stage: kbox_plan decides the arm, the tile and the shared
-    // memory from the grid and this device's opt-in budget (RB is unused).  Modes 2/3 stage
-    // k-leading tiles (128-byte runs per k) and have a split arm; modes 4/5 (k-minor) and 9 (the
-    // gathered wedge unfold) run the single arm only, with one-column tiles as the floor (min_tr
-    // 1), which is what the resident rows they replaced could hold.  Mode 9 takes tiles of whole
-    // spin groups when one fits (its grouped load reads a pair's sources once), else single
-    // columns.  Mode 8 takes the single arm when a spin group fits and the split arm otherwise: the
-    // group pencil forms each member on its own thread (3766 vs 2156 us at 8^3 in the standalone
-    // bench for a per-(k, pair) Mid).  The single arm keeps the resident kernel's per-(k, pair)
-    // group Mid: a member Mid measured 0.76-0.94x at the CrI3 6x6 and Fe 4^3 ns 4 kconv calls (V staged
-    // or not), since the register load fixes one block per SM either way.  Its load holds a spin
-    // group per thread (48 complex values at ns 4), so it runs 256 threads, not the plan's 512 (a
-    // 128-register cap would spill it).  Kept 2026-09-25 (FP): mode 3 is 90% of the
-    // FFT-family time of an Fe 8^3 tangential SC map, and the stage is 1.14-1.23x at its kconv call
-    // (claim 2779); mode 8's split arm serves 10^3-16^3 at ns 4.
     const bool kbox_rows = (mode >= 2 && mode <= 5) || mode == 9;
     const bool kbox_single_only = mode == 4 || mode == 5;
     int kb_arm = 0, kb_tr = 0, kb_ty = 0, kb_threads = 0, kb_threads2 = 0;
     long long kb_smem = 0, kb_smem2 = 0;
-    int lor_trw = 0, kb_threads3 = 0;                  // mode 8 from W parents, split arm
+    int lor_trw = 0, kb_threads3 = 0;
     long long kb_smem3 = 0;
     if (kbox_rows || mode == 8) {
         const lrx_kbox::Geometry g{nkx, nky, nkz};
         rb = 1;
         if (mode == 9) {
-            // Whole spin groups per tile: the single arm when a block holds a group of two or more
-            // columns (the plan counts groups), else the split arm on plane tiles of whole groups.
-            // One column per block (the single arm's floor before) wrote 20^3 W_R at ~85 GB/s, 8
-            // warps per SM; split, 64.9 -> 32.0 ms (20^3), 1.48x at 16^3 (KCOLRES).
             const int ss = ns * nsr;
             const lrx_kbox::Plan kp = lrx_kbox::kbox_plan(nkx, nky, nkz, ss, 1, 16, smem_optin, 1, 1);
             kb_arm = kp.arm != 0 || kp.tr * ss < 2 ? 1 : 0;
             kb_tr = kb_arm == 0 ? kp.tr * ss : split_plane_tile(nky, nkz, g.pr(), ss, smem_optin, true);
-            // Split: 512 threads (16 warps a block, one block a SM by the tile) where the x-line
-            // leaves the 128-register bound room (nkx <= 20), as mode 11's split arm.
             kb_threads = kb_arm == 0 ? kp.threads : (nkx <= 20 ? 2 * kThreads : kThreads);
             kb_smem = kb_arm == 0 ? kp.smem : static_cast<long long>(kb_tr) * g.pr() * 16;
         } else if (kbox_rows) {
             const lrx_kbox::Plan kp = lrx_kbox::kbox_plan(nkx, nky, nkz, 1, 1, f32 ? 8 : 16, smem_optin,
                                                           mode == 2 || mode == 4 ? 2 : 1,
                                                           kbox_single_only ? 1 : 2);
-            kb_arm = kp.arm;
-            kb_tr = kp.tr;
-            kb_threads = kp.arm == 0 ? kp.threads : kThreads;
-            kb_smem = kp.smem;                         // single: the tile; split: the plane pass
+            kb_arm = kp.arm; kb_tr = kp.tr; kb_threads = kp.arm == 0 ? kp.threads : kThreads; kb_smem = kp.smem;
         } else if (!lor_split) {
-            kb_arm = 0;
-            kb_tr = lor_plan.tr * ns * ns;             // the plan counts whole spin groups
-            kb_threads = kThreads;
-            kb_smem = lor_plan.smem;
+            kb_arm = 0; kb_tr = lor_plan.tr * ns * ns; kb_threads = kThreads; kb_smem = lor_plan.smem;
         } else {
             const int ss = ns * ns;
             kb_arm = 1;
-            // Two entry points (lor_split_pass): every pass but W_R's plane at 512 threads (<= 128
-            // registers), W_R's plane (212 registers) at 256.  Plane tiles of the most whole groups
-            // the opt-in memory holds (one block per SM either way).  The vertex pencil holds a pair's
-            // ss columns on one warp and stages nothing (its block stage of nkx * ty * (ss + 17)
-            // elements refused the two-spinor Dirac-quarter kconv calls at 16^3-20^3 and held 2-4 warps
-            // per SM where it fit).
             kb_tr = split_plane_tile(nky, nkz, g.pr(), ss, smem_optin, true);
-            kb_threads = 2 * kThreads;
-            kb_threads2 = kb_threads;                  // the vertex pencil, on the same entry
-            kb_ty = kb_threads2 / ss;                  // pairs per pencil block
-            kb_smem = static_cast<long long>(kb_tr) * g.pr() * 16;
-            kb_smem2 = 0;
-            if (lor_ws > 0) {                          // the W_R chunk: plane tiles of whole Lorentz groups
+            kb_threads = 2 * kThreads; kb_threads2 = kb_threads; kb_ty = kb_threads2 / ss;
+            kb_smem = static_cast<long long>(kb_tr) * g.pr() * 16; kb_smem2 = 0;
+            if (lor_ws > 0) {
                 lor_trw = split_plane_tile(nky, nkz, g.pr(), lor_ws, smem_optin, true);
                 kb_smem3 = static_cast<long long>(lor_trw) * g.pr() * 16;
                 kb_threads3 = kThreads;
@@ -3260,31 +3329,14 @@ static ffi::Error build(int mode, int nkx, int nky, int nkz, int ns, bool f32,
                << " B of opt-in shared memory on "
                   "this device" << (kbox_single_only ? " for one whole column (modes 4 and 5 have no split arm)" : "")
                << "; why: the stage keeps a (ky, kz) plane of its tile columns resident; fix: a smaller k-grid";
-            return sticky("residency", os.str(), ffi::ErrorCode::kInvalidArgument);
+            return bad("residency", os.str(), ffi::ErrorCode::kInvalidArgument);
         }
     }
-    // Mode 7 runs on the k-box stage's single arm: kbox_plan sizes the tile in whole pairs (one pair
-    // = the blk^2 columns of its stored spin block; a convolution: 512 threads at >= 384 lines), or,
-    // where one pair does not fit the opt-in memory, in columns (one element per column; the register
-    // load of the resident arm it replaces at such grids).  Neither fits: refused by name.  The tile
-    // tables (whole 4-spinor groups, sm_80+ cp.async) take the largest tile of at most the plan's
-    // pairs whose bank and tables (UnfoldTiles, W_R staged) fit two blocks on an SM; otherwise the
-    // register load.  A 4-spinor register load keeps 256 threads and the whole register file (12 ns^2
-    // = 192 live registers); an n_s <= 2 register load is built for the blocks the tile's shared memory
-    // admits, at most two (Fe 8^3: 2 x 512 threads at <= 64 registers; unbounded, NVCC took 95 and
-    // held one block per SM).
-    const int blk = (mode == 7 && variant > 0) ? variant : ns;    // mode 7's output spin block
+    const int blk = (mode == 7 && variant > 0) ? variant : ns;
     int m7_tp = 0, m7_blocks = 0, m7_tr = 0, m7_threads = 0, m7_arm = 0, m7_mid = 0, m7_pass = 0, m7_s = 0;
-    int m7_f = 0, m7_col_bps = 1;                      // m7f; m7s: column blocks per SM
+    int m7_f = 0, m7_col_bps = 1;
     long long m7_smem = 0, m7_col_smem = 0;
     if (mode == 7) {
-        // Whole spin groups per tile: the single arm when a block holds a group of two or more
-        // columns, else a split arm on plane tiles of whole groups: arm 2 when one column's padded
-        // box fits a block (the gather plane pass, then the column pass), else arm 1 (four passes,
-        // as modes 2/3).  One column per block (the single arm's floor before) re-gathered a pair's
-        // group for each column: 20^3 ns 2, 1.3 TB of L2 per P64-tile call at 25% warps; arm 1,
-        // 555 -> 237 ms; arm 2 with separate entries, 237 -> 180 ms (KCOLRES).  One group of 4
-        // columns per block (12^3 ns 2) stays single: the split ran it 0.84x.
         const lrx_kbox::Geometry g{nkx, nky, nkz};
         const int sso = blk * blk;
         const lrx_kbox::Plan kp = lrx_kbox::kbox_plan(nkx, nky, nkz, sso, 1, 16, smem_optin, 2, 1);
@@ -3292,98 +3344,52 @@ static ffi::Error build(int mode, int nkx, int nky, int nkz, int ns, bool f32,
         if (m7_arm != 0) {
             m7_tr = split_plane_tile(nky, nkz, g.pr(), sso, smem_optin, true);
             const std::string why = split_tile_refusal(7, nkx, nky, nkz, ns, g.pr(), m7_tr, smem_optin);
-            if (!why.empty()) return sticky("residency", why, ffi::ErrorCode::kInvalidArgument);
-            // Entry threads: 512 for the plane passes and the column pass (<= 128 registers, no
-            // spill); the x pencil with the Mid holds 212 registers and the ns-4 gather (g, U, U_r:
-            // 48 complex) 184-226, so 256.
+            if (!why.empty()) return bad("residency", why, ffi::ErrorCode::kInvalidArgument);
             m7_threads = ns <= 2 ? 2 * kThreads : kThreads;
-            m7_mid = kThreads;
-            m7_pass = 2 * kThreads;
-            m7_smem = static_cast<long long>(m7_tr) * g.pr() * 16;
-            m7_blocks = 1;
-            if (g.rs() * 16 <= smem_optin) {           // one column's box fits a block: arm 2
-                m7_arm = 2;
-                m7_mid = 2 * kThreads;
-                m7_col_smem = g.rs() * 16;
-                // Whole groups of n_s = 2: the m7s passes (blocked pair order, cp.async gather, the
-                // column stage overlapped), when their static tables fit beside the tiles.
+            m7_mid = kThreads; m7_pass = 2 * kThreads;
+            m7_smem = static_cast<long long>(m7_tr) * g.pr() * 16; m7_blocks = 1;
+            if (g.rs() * 16 <= smem_optin) {
+                m7_arm = 2; m7_mid = 2 * kThreads; m7_col_smem = g.rs() * 16;
                 const long long tpp = m7_tr / sso;
                 m7_s = (blk == ns && nsr == ns && ns == 2 && m7_smem + tpp * 16 <= smem_optin &&
                         m7_col_smem + static_cast<long long>(nky) * nkz * 8 <= smem_optin) ? 1 : 0;
                 if (m7_s) {
-                    // The column pass: a thread per (ky, kz) line (whole warps, 256..512), and the
-                    // blocks per SM its bank admits (at most two: 128 registers a thread).
                     const long long pl = static_cast<long long>(nky) * nkz;
                     m7_mid = static_cast<int>(std::min<long long>(512, std::max<long long>(256, (pl + 31) / 32 * 32)));
-                    int smem_sm = 0, smem_rsv = 0, thr_sm = 0;
-                    LRX_CUDA_CHECK(cudaDeviceGetAttribute(&smem_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev),
-                                   "shared memory per SM");
-                    LRX_CUDA_CHECK(cudaDeviceGetAttribute(&smem_rsv, cudaDevAttrReservedSharedMemoryPerBlock, dev),
-                                   "reserved shared memory per block");
-                    LRX_CUDA_CHECK(cudaDeviceGetAttribute(&thr_sm, cudaDevAttrMaxThreadsPerMultiProcessor, dev),
-                                   "threads per SM");
                     m7_col_bps = static_cast<int>(std::max(1LL, std::min<long long>(
-                        {2LL, smem_sm / (m7_col_smem + pl * 8 + smem_rsv), static_cast<long long>(thr_sm) / m7_mid})));
+                        {2LL, dp.smem_sm / (m7_col_smem + pl * 8 + dp.smem_rsv), static_cast<long long>(dp.thr_sm) / m7_mid})));
                 }
             }
         } else {
-            m7_tr = kp.tr * sso;                       // the plan counts whole spin groups
+            m7_tr = kp.tr * sso;
             m7_threads = tile_tables_pay(ns) ? kThreads : kp.threads;
             m7_smem = kp.smem;
             if (blk == ns && nsr == ns && cc_major >= 8 && tile_tables_pay(ns)) {
-                const TilePlan tt = tile_table_plan(dev, kp.tr, static_cast<long long>(sso) * g.rs() * 16, nk, ns, 1,
-                                                    false);
-                if (!tt.err.empty()) return fail("device attributes", tt.err);
-                if (tt.tp > 0) {
-                    m7_tp = tt.tp;
-                    m7_blocks = tt.blocks;
-                    m7_smem = tt.smem;
-                    m7_tr = tt.tp * sso;
-                }
+                const TilePlan tt = tile_table_plan(dp, kp.tr, static_cast<long long>(sso) * g.rs() * 16, nk, ns, 1, false);
+                if (tt.tp > 0) { m7_tp = tt.tp; m7_blocks = tt.blocks; m7_smem = tt.smem; m7_tr = tt.tp * sso; }
             }
-            // The fused single-arm tile (m7f, embedded source): the register load of whole groups,
-            // n_s <= 2, on a call that carries the k-fastest tables (the _kf target; a legacy target
-            // runs the chain), when its static pinfo[2][TPP] (16 B a pair) fits beside the tile.
             m7_f = (kf_tabs && m7_tp == 0 && blk == ns && ns <= 2 &&
                     m7_smem + 32LL * (m7_tr / sso) <= smem_optin) ? 1 : 0;
             if (!tile_tables_pay(ns)) {
-                int smem_sm = 0, smem_rsv = 0;
-                LRX_CUDA_CHECK(cudaDeviceGetAttribute(&smem_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev),
-                               "shared memory per SM");
-                LRX_CUDA_CHECK(cudaDeviceGetAttribute(&smem_rsv, cudaDevAttrReservedSharedMemoryPerBlock, dev),
-                               "reserved shared memory per block");
                 const long long m7_stat = m7_f ? 32LL * (m7_tr / sso) : 0;
-                m7_blocks = static_cast<int>(std::max(1LL, std::min(2LL, smem_sm / (m7_smem + m7_stat + smem_rsv))));
+                m7_blocks = static_cast<int>(std::max(1LL, std::min(2LL, dp.smem_sm / (m7_smem + m7_stat + dp.smem_rsv))));
             }
         }
         rb = m7_tr;
     }
-    long long plane_minb = 1;                          // mode 10: blocks per SM (LRX_RB)
-    long long plane_static = 0;                        // mode 10: its static tables, bytes
-    long long plane_stage = 0;                         // mode 10: one plane's staging block, bytes (0 = off)
-    // Mode 10 packs (c1, occupied rows) into ns.
+    long long plane_minb = 1, plane_static = 0, plane_stage = 0;
     const int plane_c1 = ns & 255, plane_rows = ns >> 8;
-    if (mode == 10) {                                  // whole (n_b, n_c|1) planes per block
+    if (mode == 10) {
         row_bytes = 16LL * nkx * (nky | 1);
-        // The kernel's static tables live[n_b] + rowb[rows] (int) + foff[PB] (long long)
-        // share the block's opt-in budget with the dynamic planes; +16 B alignment
-        // slack.  ffi.fft.plane_resident_bytes is the bound for PB = 1, no staging.
         auto stat = [&](long long pb) { return 5LL * nkx + 8 * pb + 16; };
         rb = row_bytes + stat(1) <= smem_optin
             ? std::max(1LL, std::min(8LL, kPlaneGroupBytes / row_bytes)) : 0;
-        // The asynchronous gather stages the next group's occupied rows beside the
-        // planes when that fits the opt-in budget; otherwise it gathers in place.
-        // Kept 2026-09-25 (FP): 1.11-1.37x on mode 10 at 25^2-80^2 (A100), and mode 10 is
-        // ~20-40% of the FFT-family time of the CrI3 one-shots.
         const long long stage = 16LL * plane_rows * nky;
         if (rb >= 1 && stage > 0) {
             long long pb = std::max(1LL, std::min(8LL, kPlaneGroupBytes / (row_bytes + stage)));
             if (pb * (row_bytes + stage) + stat(pb) <= smem_optin) { rb = pb; plane_stage = stage; }
         }
         plane_static = stat(std::max(1LL, rb));
-        int smem_sm = 0;
-        LRX_CUDA_CHECK(cudaDeviceGetAttribute(&smem_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev),
-                       "shared memory per SM");
         if (rb < 1) {
             std::ostringstream os;
             os << "GATE mathdx-plane-residency: got plane (" << nkx << "," << nky << ") whose resident "
@@ -3391,10 +3397,10 @@ static ffi::Error build(int mode, int nkx, int nky, int nkz, int ns, bool f32,
                << " B; want <= " << smem_optin << " B of opt-in shared memory on this device; why: the plane "
                   "FFT keeps one plane and its row tables in shared memory; fix: "
                   "ffi.fft.make_plane_fft_gather routes such a plane to the XLA route at plan build";
-            return sticky("residency", os.str(), ffi::ErrorCode::kInvalidArgument);
+            return bad("residency", os.str(), ffi::ErrorCode::kInvalidArgument);
         }
         plane_minb = std::max<long long>(
-            1, std::min<long long>(2, smem_sm / (rb * (row_bytes + plane_stage) + plane_static + 1024)));
+            1, std::min<long long>(2, dp.smem_sm / (rb * (row_bytes + plane_stage) + plane_static + 1024)));
     }
     if (mode == 11 && (kplan.arm == 1 ? (chi_trc % (ns * ns) != 0 || chi_smem > smem_optin || chi_smem2 > smem_optin)
                                       : chi_smem > smem_optin)) {
@@ -3405,7 +3411,7 @@ static ffi::Error build(int mode, int nkx, int nky, int nkz, int ns, bool f32,
               "spin groups; why: mode 11 forms each pair from its 2*ns^2 transformed columns; fix: none here -- "
               "the router sends a grid whose split-arm plane tile does not fit to the XLA backend "
               "(ffi.fft.mathdx_refusal), so reaching this gate means that rule and this one disagree";
-        return sticky("residency", os.str(), ffi::ErrorCode::kInvalidArgument);
+        return bad("residency", os.str(), ffi::ErrorCode::kInvalidArgument);
     }
     if (rb < 1) {
         std::ostringstream os;
@@ -3414,23 +3420,23 @@ static ffi::Error build(int mode, int nkx, int nky, int nkz, int ns, bool f32,
            << "; want <= " << smem_optin << " B of opt-in shared memory on this device; why: the fused "
               "one-pass family keeps a k-row in shared memory; fix: a smaller k-grid (the "
               "family has no out-of-core arm)";
-        return sticky("residency", os.str(), ffi::ErrorCode::kInvalidArgument);
+        return bad("residency", os.str(), ffi::ErrorCode::kInvalidArgument);
     }
     std::string why;
     const std::string cuda_inc = toolkit_include(&why);
-    if (cuda_inc.empty()) return sticky("CUDA toolkit headers for NVRTC", why);
+    if (cuda_inc.empty()) return bad("CUDA toolkit headers for NVRTC", why);
     const std::string root(mathdx_root);
     const std::string inc = root + "/include";
-    if (!exists(inc + "/cufftdx.hpp")) {
-        return sticky("GATE mathdx-headers",
-                      "got no cufftdx.hpp under " + inc + "; want the nvidia-mathdx wheel; fix: "
-                      "pip install nvidia-mathdx", ffi::ErrorCode::kFailedPrecondition);
-    }
-    // Options that decide the cubin (include paths do not: two installs of one
-    // wheel version compile the same image).  Line info adds source tables for
-    // ncu's source counters and leaves the SASS unchanged.
+    if (!exists(inc + "/cufftdx.hpp"))
+        return bad("GATE mathdx-headers",
+                   "got no cufftdx.hpp under " + inc + "; want the nvidia-mathdx wheel; fix: "
+                   "pip install nvidia-mathdx", ffi::ErrorCode::kFailedPrecondition);
+    // Options that decide the cubin.  CUFFTDX_DISABLE_CUTLASS_DEPENDENCY skips unused CUTLASS/CuTe
+    // headers; omitting --generate-line-info keeps SASS identical while cutting cubin size ~4x
+    // (8 MB -> 2 MB) and NVRTC wall time ~11%.
     std::vector<std::string> defs = {
-        "--std=c++17", "--device-as-default-execution-space", "--generate-line-info",
+        "--std=c++17", "--device-as-default-execution-space",
+        "-DCUFFTDX_DISABLE_CUTLASS_DEPENDENCY",
         "--gpu-architecture=sm_" + std::to_string(cc_major) + std::to_string(cc_minor),
         "-DLRX_MODE=" + std::to_string(mode), "-DLRX_NX=" + std::to_string(nkx),
         "-DLRX_NY=" + std::to_string(nky), "-DLRX_NZ=" + std::to_string(nkz),
@@ -3438,9 +3444,8 @@ static ffi::Error build(int mode, int nkx, int nky, int nkz, int ns, bool f32,
         "-DLRX_RB=" + std::to_string(mode == 10 ? plane_minb : rb),
         "-DLRX_F32=" + std::string(f32 ? "1" : "0"),
         "-DLRX_SM=" + std::to_string(cc_major * 100 + cc_minor * 10)};
+    if (mode == 1) defs.push_back("-DLRX_M1_STAGE=" + std::to_string(m1_stage));
     if (mode == 7 || mode == 8 || mode == 9 || mode == 11) defs.push_back("-DLRX_LIVE=" + std::to_string(live_prog));
-    // Mode 10: planes per block; a block that has its SM alone runs 512 threads (A100 80^2:
-    // 3.26 -> 2.60 ms; kept 2026-09-25, FP: the 80^2 production planes).
     const int plane_threads = mode == 10 && plane_minb == 1 ? 512 : kThreads;
     if (mode == 7 && blk != ns) defs.push_back("-DLRX_NA=" + std::to_string(blk));
     if (mode == 7) {
@@ -3456,11 +3461,9 @@ static ffi::Error build(int mode, int nkx, int nky, int nkz, int ns, bool f32,
         defs.push_back("-DLRX_M7S=" + std::to_string(m7_s));
         if (m7_s) defs.push_back("-DLRX_MINB2=" + std::to_string(m7_col_bps));
     }
-    bool w2 = false;                                   // mode 9's batched gather
+    bool w2 = false;
     if (kbox_rows || mode == 8) {
         defs.push_back("-DLRX_ARM=" + std::to_string(kb_arm));
-        // Mode 9's batched gather (LRX_W2): a scalar interaction on the single arm from nk = 128,
-        // sm_80+ cp.async, two blocks a SM (ffi.fft's kernel lessons: the measurements).
         if (mode == 9) {
             w2 = kb_arm == 0 && ns == 1 && nsr == 1 && cc_major >= 8 && kb_threads % kb_tr == 0 && nk >= 128;
             defs.push_back("-DLRX_W2=" + std::string(w2 ? "1" : "0"));
@@ -3468,7 +3471,7 @@ static ffi::Error build(int mode, int nkx, int nky, int nkz, int ns, bool f32,
         defs.push_back("-DLRX_TR=" + std::to_string(kb_tr));
         defs.push_back("-DLRX_TY=" + std::to_string(kb_ty));
         defs.push_back("-DLRX_THREADS=" + std::to_string(kb_threads));
-        if (mode == 8 && kb_arm == 1) defs.push_back("-DLRX_THREADS2=" + std::to_string(kThreads));   // W_R's plane
+        if (mode == 8 && kb_arm == 1) defs.push_back("-DLRX_THREADS2=" + std::to_string(kThreads));
         if (mode == 8 && lor_ws > 0) {
             defs.push_back("-DLRX_WA=" + std::to_string(lor_wa));
             defs.push_back("-DLRX_WB=" + std::to_string(lor_wb));
@@ -3495,125 +3498,233 @@ static ffi::Error build(int mode, int nkx, int nky, int nkz, int ns, bool f32,
         defs.push_back("-DLRX_STAGE=" + std::string(plane_stage > 0 ? "1" : "0"));
         defs.push_back("-DLRX_THREADS=" + std::to_string(plane_threads));
     }
-    // Disk cache key: source, the embedded async-gather header when the source
-    // includes it, deciding options and the toolchain (rtc_build.h).
     namespace ag = lorrax_ffi::async_gather;
-    rtc::Program prog;
+    rtc::Program& prog = out->prog;
     prog.src = mode == 10 ? kPlaneSrc : kSrc;
     prog.name = "lrx_kconv_mathdx.cu";
     if (std::string_view(prog.src).find(ag::kHeaderName) != std::string_view::npos)
         prog.headers = {{ag::kHeaderName, ag::kHeaderSrc}};
     if (mode == 7 || mode == 8 || mode == 11 || kbox_rows)
         prog.headers.push_back({kbox::kHeaderName, kbox::kHeaderSrc});
-    prog.defs = defs;
+    prog.defs = std::move(defs);
     rtc::mathdx_toolchain(root, cuda_inc, "cufftdx", &prog);
     prog.kernel = "lrx_kconv";
     if (mode == 7 && m7_arm == 1) prog.entries = {"lrx_kconv_mid", "lrx_kconv_pass"};
     if (mode == 7 && m7_arm == 2) prog.entries = {"lrx_kconv_col"};
     if (mode == 8 && kb_arm == 1) prog.entries = {"lrx_kconv_heavy"};
     if (mode == 11 && kplan.arm == 1) prog.entries = {"lrx_kconv_pencil"};
-    std::string missing;
-    const std::string key_hex = rtc::hex16(rtc::key(prog, &missing));
-    const std::string dir(missing.empty() ? std::string(cubin_dir) : std::string());
-    if (!missing.empty() && !std::string(cubin_dir).empty() && (mklpin::announce_here() || log_enabled()))
-        std::fprintf(stderr, "[kconv_mathdx] disk cubin cache OFF for this build: empty version header(s) %s "
-                     "would drop out of the key\n", missing.c_str());
-    std::string path;
-    if (!dir.empty()) {
+    out->key_hex = rtc::hex16(rtc::key(prog, &out->missing));
+    out->dir = out->missing.empty() ? std::string(cubin_dir) : std::string();
+    if (!out->dir.empty()) {
         std::ostringstream name;
-        name << dir << "/kconv_m" << mode << (mode == 8 && variant ? "w" + std::to_string(variant) : std::string())
+        name << out->dir << "/kconv_m" << mode << (mode == 8 && variant ? "w" + std::to_string(variant) : std::string())
              << "_" << nkx << "x" << nky << "x" << nkz << "_ns" << ns
-             << (nsr != ns ? "x" + std::to_string(nsr) : std::string()) << (f32 ? "_c64" : "") << "_sm" << cc_major << cc_minor << "_" << key_hex << ".cubin";
-        path = name.str();
+             << (nsr != ns ? "x" + std::to_string(nsr) : std::string()) << (f32 ? "_c64" : "") << "_sm" << cc_major << cc_minor << "_" << out->key_hex << ".cubin";
+        out->path = name.str();
     }
-    rtc::Image img;
-    std::string where, err;
-    if (!rtc::build(prog, dir, path, key_hex, &img, &where, &err)) return sticky(where.c_str(), err);
-    const bool from_disk = img.from_disk, stored = img.stored, rebuilt_bad = img.rebuilt_bad;
-    const double ms = img.ms;
-    Built b;
-    b.fn = img.fn;
+    Built& b = out->b;
     b.rb = static_cast<int>(rb);
     b.threads = plane_threads;
-    b.smem = static_cast<int>(rb * (row_bytes + plane_stage));
+    b.smem = static_cast<int>(rb * (row_bytes + (mode == 10 ? plane_stage : m1_extra)));
     if (kbox_rows || mode == 8) {
-        int sms = 0;
-        LRX_CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev), "SM count");
-        b.arm = kb_arm;
-        b.tr = kb_tr;
-        b.rb = kb_tr;                                  // logged as the tile's columns
-        b.ty = kb_ty;
-        b.threads = kb_threads;
-        b.smem = static_cast<int>(kb_smem);
-        b.threads2 = kb_threads2;
-        b.smem2 = static_cast<int>(kb_smem2);
-        b.sms = sms;
-        b.trw = lor_trw;
-        b.threads3 = kb_threads3;
-        b.smem3 = static_cast<int>(kb_smem3);
-        if (mode == 8 && kb_arm == 1) b.fn2 = img.fns[0];   // W_R's plane (phase 4)
+        b.arm = kb_arm; b.tr = kb_tr; b.rb = kb_tr; b.ty = kb_ty; b.threads = kb_threads;
+        b.smem = static_cast<int>(kb_smem); b.threads2 = kb_threads2; b.smem2 = static_cast<int>(kb_smem2);
+        b.sms = dp.sms; b.trw = lor_trw; b.threads3 = kb_threads3; b.smem3 = static_cast<int>(kb_smem3);
+        out->fn2_is_smem3 = (mode == 8 && kb_arm == 1);
         if (mode == 9) b.arm_name = kb_arm ? "split" : (w2 ? "w2" : "single");
     }
     if (mode == 11) {
-        int sms = 0;
-        LRX_CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev), "SM count");
-        b.arm = kplan.arm;
-        b.tr = chi_trc;
-        b.rb = chi_trc;                                // logged as the tile's columns
-        b.ty = chi_ty;
-        b.threads = chi_threads;
-        b.smem = static_cast<int>(chi_smem);
-        b.threads2 = chi_grp * chi_ty;
-        if (kplan.arm == 1) b.fn2 = img.fns[0];         // the group pencil's entry
-        b.smem2 = static_cast<int>(chi_smem2);
-        b.sms = sms;
-        b.m11f = chi_m11f;
-        if (chi_tt) b.grid_cap = static_cast<long long>(sms) * chi_minb;   // a persistent grid
+        b.arm = kplan.arm; b.tr = chi_trc; b.rb = chi_trc; b.ty = chi_ty; b.threads = chi_threads;
+        b.smem = static_cast<int>(chi_smem); b.threads2 = chi_grp * chi_ty;
+        b.smem2 = static_cast<int>(chi_smem2); b.sms = dp.sms; b.m11f = chi_m11f;
+        if (chi_tt) b.grid_cap = static_cast<long long>(dp.sms) * chi_minb;
         b.arm_name = kplan.arm ? "split" : chi_tt ? "tt" : !chi_m11f ? "single" : (variant & 4) ? "m11q" : "m11f";
+        out->chi_minb = chi_minb; out->chi_carve = chi_carve;
     }
-    if (mode == 7) {                                   // tiles of tr columns; the tile tables: a persistent grid
-        int sms = 0;
-        LRX_CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev), "SM count");
-        b.tr = m7_tr;
-        b.rb = m7_tr;                                  // logged as the tile's columns
-        b.threads = m7_threads;
-        b.smem = static_cast<int>(m7_smem);
-        b.arm = m7_arm;
-        b.sms = sms;
-        if (m7_arm) {                                  // the split arms' later entries
-            b.fn2 = img.fns[0];
-            b.threads2 = m7_mid;
-        }
-        if (m7_arm == 1) {
-            b.fn3 = img.fns[1];
-            b.threads3 = m7_pass;
-            b.smem3 = b.smem;
-        }
+    if (mode == 7) {
+        b.tr = m7_tr; b.rb = m7_tr; b.threads = m7_threads; b.smem = static_cast<int>(m7_smem);
+        b.arm = m7_arm; b.sms = dp.sms;
+        if (m7_arm) b.threads2 = m7_mid;
+        if (m7_arm == 1) { b.threads3 = m7_pass; b.smem3 = b.smem; }
         if (m7_arm == 2) b.smem2 = static_cast<int>(m7_col_smem);
         b.m7s = m7_s ? m7_col_bps : 0;
-        if (m7_tp) b.grid_cap = static_cast<long long>(sms) * m7_blocks;
+        if (m7_tp) b.grid_cap = static_cast<long long>(dp.sms) * m7_blocks;
         b.arm_name = m7_arm == 1 ? "arm1" : m7_arm == 2 ? (m7_s ? "m7s" : "arm2")
                    : m7_tp ? "tt" : m7_f ? "m7f" : "chain";
     }
-    if (mode == 10) {                                  // persistent blocks: the resident count
-        int sms = 0;
-        LRX_CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev), "SM count");
-        b.grid_cap = static_cast<long long>(sms) * plane_minb;
+    if (mode == 10) b.grid_cap = static_cast<long long>(dp.sms) * plane_minb;
+    return true;
+}
+
+// Background NVRTC disk-cache pre-warming pool: pure CPU compilation via rtc::try_precompile
+// (never touches CUDA driver state or g_mu), coordinated across ranks via atomic .lock files,
+// with deterministic RAII shutdown so worker threads never outlive static globals.
+struct PrewarmTask {
+    rtc::Program prog;
+    std::string dir, path, key_hex;
+};
+class PrewarmPool {
+  public:
+    static PrewarmPool& instance() {
+        static PrewarmPool pool;
+        return pool;
     }
-    b.compile_ms = ms;
-    // Query each entry's actual static shared memory (CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES) so
-    // dynamic + static is checked against both the 48 KiB default and smem_optin per entry.
+    void enqueue(PrewarmTask task, bool urgent = false) {
+        if (task.path.empty() || task.dir.empty() || rtc::exists(task.path)) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (stop_ || !seen_.insert(task.path).second) return;
+        if (workers_.empty()) {
+            for (int i = 0; i < 3; ++i) workers_.emplace_back([this] { run(); });
+        }
+        if (urgent) queue_.push_front(std::move(task));
+        else queue_.push_back(std::move(task));
+        cv_.notify_one();
+    }
+    void drain() {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_done_.wait(lk, [this] { return queue_.empty() && active_ == 0; });
+    }
+    ~PrewarmPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            queue_.clear();
+        }
+        cv_.notify_all();
+        for (auto& w : workers_) if (w.joinable()) w.join();
+    }
+  private:
+    void run() {
+        while (true) {
+            PrewarmTask task;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [this] { return stop_ || !queue_.empty(); });
+                if (stop_) return;
+                task = std::move(queue_.front());
+                queue_.pop_front();
+                ++active_;
+            }
+            rtc::try_precompile(task.prog, task.dir, task.path, task.key_hex);
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                --active_;
+                if (queue_.empty() && active_ == 0) cv_done_.notify_all();
+            }
+        }
+    }
+    std::mutex mu_;
+    std::condition_variable cv_, cv_done_;
+    std::deque<PrewarmTask> queue_;
+    std::unordered_set<std::string> seen_;
+    std::vector<std::thread> workers_;
+    int active_ = 0;
+    bool stop_ = false;
+};
+
+static void enqueue_one(const DevProps& dp, int mode, int nkx, int nky, int nkz, int ns, int nsr,
+                        int variant, std::string_view mathdx_root, std::string_view cubin_dir,
+                        bool urgent = false) {
+    Prepared prep;
+    if (!prepare_program(dp, mode, nkx, nky, nkz, ns, nsr, false, variant, mathdx_root, cubin_dir, &prep))
+        return;
+    if (!prep.path.empty() && !rtc::exists(prep.path))
+        PrewarmPool::instance().enqueue(PrewarmTask{std::move(prep.prog), std::move(prep.dir),
+                                                    std::move(prep.path), std::move(prep.key_hex)},
+                                        urgent);
+}
+
+// Precompile the sibling GWJAX cubins for (kgrid, ns) in parallel across background threads & peer ranks.
+// The immediate trigger mode starts first (unrotated, urgent) so it never queues behind later stages;
+// the remaining siblings rotate by PID so 4 ranks claim distinct cubins simultaneously with zero duplicates.
+static void enqueue_siblings(const DevProps& dp, int trigger_mode, bool include_trigger,
+                             int nkx, int nky, int nkz, int ns,
+                             std::string_view mathdx_root, std::string_view cubin_dir) {
+    if (cubin_dir.empty() || nkx * nky * nkz <= 2 || ns < 1 || ns > 4) return;
+    if (include_trigger && (trigger_mode == 1 || trigger_mode == 6))
+        enqueue_one(dp, trigger_mode, nkx, nky, nkz, ns, ns, 0, mathdx_root, cubin_dir, /*urgent=*/true);
+    struct Spec { int mode, ns, nsr, variant; };
+    std::vector<Spec> specs;
+    if (trigger_mode != 6) specs.push_back({6, ns, ns, 0});
+    // Mode 11: m11q (variant=4) when ns==2 single arm (chi_q_store_ok), else variant=0;
+    // GWJAX bank.dispatch.direct always passes a padded window `live` operand (kLiveBit).
+    const int v11 = ((ns == 2 && lrx_kbox::kbox_plan(nkx, nky, nkz, ns * ns, 2, 16, dp.smem_optin, 1, 1).arm == 0) ? 4 : 0) | kLiveBit;
+    specs.push_back({11, ns, ns, v11});
+    specs.push_back({9, 1, 1, 0});
+    // Mode 7: m7f (kKfBit) when ns<=2 and single-arm fits (mirrors ffi.fft.klead_unfold_scratch_bytes == 0).
+    const long long rs7 = (static_cast<long long>(nkx) * nky * (nkz | 1) | 1) * 16;
+    const int grp7 = ns * ns;
+    const bool m7_single = grp7 * rs7 <= dp.smem_optin && (grp7 > 1 || 4 * grp7 * rs7 <= dp.smem_optin);
+    specs.push_back({7, ns, ns, (ns <= 2 && m7_single) ? kKfBit : 0});
+    if (specs.empty()) return;
+    const size_t rot = static_cast<size_t>(getpid()) % specs.size();
+    for (size_t i = 0; i < specs.size(); ++i) {
+        const auto& s = specs[(i + rot) % specs.size()];
+        enqueue_one(dp, s.mode, nkx, nky, nkz, s.ns, s.nsr, s.variant, mathdx_root, cubin_dir);
+    }
+}
+
+// nsr: the right endpoint width of mode 9 (0 = ns, every other mode).
+static ffi::Error build(int mode, int nkx, int nky, int nkz, int ns, bool f32,
+                        std::string_view mathdx_root, std::string_view cubin_dir, const Built** out,
+                        int nsr = 0, int variant = 0) {
+    if (nsr == 0) nsr = ns;
+    const DriverApi& api = driver_api();
+    if (!api.ok) return fail("driver-api resolve", api.err);
+    CUcontext ctx = nullptr;
+    CUresult cr = api.CtxGetCurrent(&ctx);
+    if (cr != CUDA_SUCCESS || ctx == nullptr) {
+        LRX_CUDA_CHECK(cudaFree(nullptr), "context bind (cudaFree(0))");
+        cr = api.CtxGetCurrent(&ctx);
+        if (cr != CUDA_SUCCESS || ctx == nullptr) return fail("cuCtxGetCurrent", err_string(cr));
+    }
+    const Key key{ctx, mode, nkx, nky, nkz, ns, nsr, f32 ? 1 : 0, variant};
+    std::lock_guard<std::mutex> lock(g_mu);
+    if (auto it = g_cache.find(key); it != g_cache.end()) { *out = &it->second; return ffi::Error::Success(); }
+    if (auto it = g_fail.find(key); it != g_fail.end()) return fail("kernel build (cached failure)", it->second);
+    auto sticky = [&](const char* where, const std::string& why,
+                      ffi::ErrorCode code = ffi::ErrorCode::kInternal) {
+        g_fail.emplace(key, std::string(where) + " -- " + why);
+        return fail(where, why, code);
+    };
+
+    int dev = 0;
+    LRX_CUDA_CHECK(cudaGetDevice(&dev), "cudaGetDevice");
+    DevProps dp{};
+    std::string dp_why;
+    if (!get_dev_props(dev, &dp, &dp_why)) return fail("device attributes", dp_why);
+    Prepared prep;
+    if (!prepare_program(dp, mode, nkx, nky, nkz, ns, nsr, f32, variant, mathdx_root, cubin_dir, &prep))
+        return sticky(prep.err_where, prep.err_why, prep.err_code);
+    if (!prep.missing.empty() && !cubin_dir.empty() && (mklpin::announce_here() || log_enabled()))
+        std::fprintf(stderr, "[kconv_mathdx] disk cubin cache OFF for this build: empty version header(s) %s "
+                     "would drop out of the key\n", prep.missing.c_str());
+    // On a cold miss of an early GWJAX pair kernel (mode 1 or 6), kick off parallel background
+    // compilation of the remaining sibling cubins BEFORE entering rtc::build's lockfile wait so peer
+    // ranks compile distinct siblings concurrently instead of sleeping idle on our lock.
+    if (!prep.path.empty() && !rtc::exists(prep.path) && (mode == 1 || mode == 6))
+        enqueue_siblings(dp, mode, false, nkx, nky, nkz, ns, mathdx_root, cubin_dir);
+
+    rtc::Image img;
+    std::string where, err;
+    if (!rtc::build(prep.prog, prep.dir, prep.path, prep.key_hex, &img, &where, &err))
+        return sticky(where.c_str(), err);
+    Built b = prep.b;
+    b.fn = img.fn;
+    if (!img.fns.empty()) b.fn2 = img.fns[0];
+    if (img.fns.size() > 1) b.fn3 = img.fns[1];
+    b.compile_ms = img.ms;
     auto set_smem = [&](CUfunction fn, int dyn) -> ffi::Error {
         if (!fn || (dyn <= 0 && mode != 10)) return ffi::Error::Success();
         int stat_smem = 0;
         CUresult gr = api.FuncGetAttribute(&stat_smem, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, fn);
         if (gr != CUDA_SUCCESS) return sticky("cuFuncGetAttribute", err_string(gr));
         const long long total = static_cast<long long>(dyn) + stat_smem;
-        if (total > smem_optin) {
+        if (total > dp.smem_optin) {
             std::ostringstream os;
             os << (mode == 10 ? "GATE mathdx-plane-residency" : "GATE mathdx-kconv-residency")
                << ": got " << dyn << " B dynamic + " << stat_smem << " B static = " << total
-               << " B shared memory; want <= " << smem_optin << " B of opt-in shared memory on this device";
+               << " B shared memory; want <= " << dp.smem_optin << " B of opt-in shared memory on this device";
             return sticky("residency", os.str(), ffi::ErrorCode::kInvalidArgument);
         }
         if (total > 49152 || mode == 10) {
@@ -3622,7 +3733,7 @@ static ffi::Error build(int mode, int nkx, int nky, int nkz, int ns, bool f32,
                 std::ostringstream os;
                 os << "GATE mathdx-plane-residency: got plane (" << nkx << "," << nky << "), " << dyn
                    << " B of dynamic shared memory (+ " << stat_smem << " B static) that this device refused ("
-                   << err_string(sr) << "); want <= " << smem_optin << " B in all; fix: "
+                   << err_string(sr) << "); want <= " << dp.smem_optin << " B in all; fix: "
                       "ffi.fft.make_plane_fft_gather routes such a plane to the XLA route at plan build";
                 return sticky("cuFuncSetAttribute", os.str(), ffi::ErrorCode::kInvalidArgument);
             }
@@ -3632,29 +3743,27 @@ static ffi::Error build(int mode, int nkx, int nky, int nkz, int ns, bool f32,
     };
     if (auto se = set_smem(b.fn, b.smem); !se.success()) return se;
     if (b.fn2) {
-        if (auto se = set_smem(b.fn2, mode == 8 ? b.smem3 : b.smem2); !se.success()) return se;
+        if (auto se = set_smem(b.fn2, prep.fn2_is_smem3 ? b.smem3 : b.smem2); !se.success()) return se;
     }
     if (b.fn3) {
         if (auto se = set_smem(b.fn3, b.smem3); !se.success()) return se;
     }
-    // Modes 11 (two blocks per SM) and 7: a shared-memory carveout that holds every planned block,
-    // so the driver does not pick a split that holds one block fewer (a hint; residency is
-    // unchanged if it declines): the largest for the tile tables and mode 7, the smallest that
-    // holds them for mode 11's split arm (chi_carve; the rest is L1).
-    if ((mode == 11 && chi_minb > 1) || mode == 7) {
-        cr = api.FuncSetAttribute(b.fn, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
-                                  mode == 11 && kplan.arm == 1 ? chi_carve : 100);
-        for (CUfunction f : {b.smem2 > 0 ? b.fn2 : nullptr, b.fn3})   // mode 7's shared-memory entries
-            if (cr == CUDA_SUCCESS && f && mode == 7) cr = api.FuncSetAttribute(f, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100);
+    if ((mode == 11 && prep.chi_minb > 1) || mode == 7 || (mode == 1 && prep.m1_carve > 0)) {
+        const int carve = mode == 11 && b.arm == 1 ? prep.chi_carve : 100;
+        cr = api.FuncSetAttribute(b.fn, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, carve);
+        for (CUfunction f : {b.smem2 > 0 ? b.fn2 : nullptr, b.fn3})
+            if (cr == CUDA_SUCCESS && f && mode == 7)
+                cr = api.FuncSetAttribute(f, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100);
         if (cr != CUDA_SUCCESS) return sticky("cuFuncSetAttribute(carveout)", err_string(cr));
     }
     if (mklpin::announce_here() || log_enabled()) {
         std::fprintf(stderr, "[kconv_mathdx] %s mode=%d%s kgrid=(%d,%d,%d) ns=%d variant=%d arm=%s sm_%d%d in %.1f ms "
                      "(rows/block=%d, smem=%d B, cubin %s)\n",
-                     from_disk ? "disk-cache hit" : (rebuilt_bad ? "NVRTC rebuilt (cached image refused)" : "NVRTC built"), mode, f32 ? " c64" : "", nkx, nky, nkz, ns,
-                     variant, *b.arm_name ? b.arm_name : "-", cc_major, cc_minor, ms, b.rb, b.smem,
-                     path.empty() ? "not cached (no cubin_dir)"
-                                  : (from_disk ? path.c_str() : (stored ? "stored" : "store FAILED")));
+                     img.from_disk ? "disk-cache hit" : (img.rebuilt_bad ? "NVRTC rebuilt (cached image refused)" : "NVRTC built"),
+                     mode, f32 ? " c64" : "", nkx, nky, nkz, ns, prep.variant_clean,
+                     *b.arm_name ? b.arm_name : "-", dp.cc_major, dp.cc_minor, img.ms, b.rb, b.smem,
+                     prep.path.empty() ? "not cached (no cubin_dir)"
+                                       : (img.from_disk ? prep.path.c_str() : (img.stored ? "stored" : "store FAILED")));
     }
     *out = &(g_cache[key] = b);
     return ffi::Error::Success();
@@ -4666,16 +4775,13 @@ static ffi::Error PlaneFftGather(cudaStream_t stream, ffi::AnyBuffer F, ffi::Any
         return fail("plane fft gather", why, ffi::ErrorCode::kInvalidArgument);
     };
     auto split_ok = [](int64_t n, int64_t n1) {
-        if (n < 2 || n1 < 2 || n % n1 != 0 || n1 > kAxisMax || n / n1 > kAxisMax) return false;
-        int64_t a = n1, b = n / n1;
-        while (b) { const int64_t t = a % b; a = b; b = t; }
-        return a == 1;
+        return n >= 2 && n1 >= 2 && n % n1 == 0 && n1 <= kAxisMax && n / n1 <= kAxisMax;
     };
     if (!split_ok(nb, b1) || !split_ok(nc, c1)) {
         std::ostringstream os;
         os << "GATE mathdx-plane-split: got plane (" << nb << "," << nc << ") with splits (" << b1 << ","
-           << c1 << "); want n = n1*n2 with gcd(n1, n2) = 1 and 2 <= n1, n2 <= " << kAxisMax
-           << " (n2 = 1 when n <= " << kAxisMax << "); why: every line FFT is a cuFFTDx thread FFT; "
+           << c1 << "); want n = n1*n2 with 2 <= n1 <= " << kAxisMax << " and 1 <= n2 <= " << kAxisMax
+           << "; why: every line FFT is a cuFFTDx thread FFT; "
               "fix: ffi.fft.make_plane_fft_gather routes such a plane to the XLA route at plan build";
         return bad(os.str());
     }
@@ -4723,6 +4829,32 @@ static ffi::Error PlaneFftGather(cudaStream_t stream, ffi::AnyBuffer F, ffi::Any
 }
 
 }  // namespace lorrax_ffi::kconv_mathdx
+
+// Non-blocking background disk-cache pre-warm C hooks called from ffi/fft.py at factory
+// construction so NVRTC compiles overlap XLA compilation and peer ranks compile distinct cubins.
+extern "C" void lrx_kconv_prewarm_grid(int dev, int mode, int nkx, int nky, int nkz, int ns,
+                                       const char* mathdx_root, const char* cubin_dir) {
+    if (!mathdx_root || !cubin_dir || !*mathdx_root || !*cubin_dir) return;
+    lorrax_ffi::kconv_mathdx::DevProps dp{};
+    std::string why;
+    if (!lorrax_ffi::kconv_mathdx::get_dev_props(dev, &dp, &why)) return;
+    lorrax_ffi::kconv_mathdx::enqueue_siblings(dp, mode, true, nkx, nky, nkz, ns, mathdx_root, cubin_dir);
+}
+
+extern "C" void lrx_kconv_prewarm_plane(int dev, int nb, int nc, int b1, int c1, int rows,
+                                        const char* mathdx_root, const char* cubin_dir) {
+    if (!mathdx_root || !cubin_dir || !*mathdx_root || !*cubin_dir) return;
+    lorrax_ffi::kconv_mathdx::DevProps dp{};
+    std::string why;
+    if (!lorrax_ffi::kconv_mathdx::get_dev_props(dev, &dp, &why)) return;
+    const int row_cap = rows > 0 ? rows : 1;
+    lorrax_ffi::kconv_mathdx::enqueue_one(dp, 10, nb, nc, b1, c1 | (row_cap << 8),
+                                          c1 | (row_cap << 8), 0, mathdx_root, cubin_dir, /*urgent=*/true);
+}
+
+extern "C" void lrx_kconv_prewarm_drain() {
+    lorrax_ffi::kconv_mathdx::PrewarmPool::instance().drain();
+}
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
     KConvMathdxPairCudaFfi, lorrax_ffi::kconv_mathdx::PairDispatch,
