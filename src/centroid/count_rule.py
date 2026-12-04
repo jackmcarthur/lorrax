@@ -38,17 +38,49 @@ Where each piece comes from:
   unrefined selection needs above refined points; ``BUFFER`` = 1.10 (owner's
   choice, 2026-12-04): the largest shortfall seen in a real compound.
 
-Fitted on 27 exact spectra of primitive cells (2.7 % rms on the floor), eight
-more blind (6.9 %).  ``TESTED`` is the range those cover; outside it the rule
-extrapolates and ``kmeans.out`` says so.  Counts are the exchange's;
-quasiparticle energies with the pole model tied to the point count have
-needed up to 1.8 times more (manual: theory/isdf.md#isdf-budget).
+The floor against 35 exact spectra of primitive cells: 20 two-atom spectra
+set the skin constants (2.7 % rms), seven set the semicore coefficient
+(4.7 %), eight were blind (6.9 %); all 35: 4.0 %.  Three 8-atom cells (Si
+ideal and with displaced atoms, MgO) came later, within 6 %.  There the
+displaced cell, which has no symmetry, needed fewer refined points than the
+rule gives (below 0.72 of it), and the ideal cell with 192 operations
+needed 0.90 of it; the unrefined selection was erratic in that ideal cell
+and stayed above 5 meV at ``UNREFINED`` times the refined count.  ``TESTED``
+is the range the spectra cover; outside it the rule extrapolates and
+``kmeans.out`` says so.  Counts are the exchange's; quasiparticle energies
+with the pole model tied to the point count have needed up to 1.8 times
+more (manual: theory/isdf.md#isdf-budget).
 """
 
 from __future__ import annotations
 
+import argparse
 import math
 from dataclasses import dataclass
+
+#: The positional count of ``kmeans_cli`` that asks for the rule's number.
+AUTO_COUNT = "auto"
+
+
+def count_argument(text: str):
+    """The positional ``n_centroids``: a positive integer, or ``auto``.
+
+    Lives here, in a module without the runtime's imports, because the
+    command line builds its parser before the runtime starts.
+    """
+    if str(text).strip().lower() == AUTO_COUNT:
+        return AUTO_COUNT
+    try:
+        value = int(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"n_centroids must be a positive integer or 'auto', got {text!r}"
+        ) from exc
+    if value <= 0:
+        raise argparse.ArgumentTypeError(
+            f"n_centroids must be positive, got {value}")
+    return value
+
 
 A_ATOM = 0.1425
 A_BAND = 0.0157
@@ -62,7 +94,7 @@ TOLERANCES = {10: (3.10e-6, 1.43), 5: (1.16e-6, 1.34), 1: (9.4e-8, 1.34)}
 DEFAULT_TOLERANCE = 5
 #: What the fitted and blind spectra cover: window tops (spinor bands), atoms
 #: per cell, residual.  ``(low, high)`` each.
-TESTED = {"L": (8, 48), "B": (40, 380), "atoms": (1, 6), "J_v": (1e-6, 1e-3)}
+TESTED = {"L": (8, 72), "B": (40, 380), "atoms": (1, 8), "J_v": (1e-6, 1e-3)}
 
 #: s and p electrons of the valence period, neutral ground state, Z = 1..86.
 _OUTER_SHELL = (
@@ -193,7 +225,8 @@ def count_rule_for_windows(*, left, right, nspinor: int, n_occ_bands: int,
 
 
 __all__ = [
-    "A_ATOM", "A_BAND", "BUFFER", "CountRule", "DEFAULT_TOLERANCE", "GAMMA",
+    "A_ATOM", "A_BAND", "AUTO_COUNT", "BUFFER", "CountRule",
+    "DEFAULT_TOLERANCE", "GAMMA", "count_argument",
     "J_STAR", "SEMICORE", "TESTED", "TOLERANCES", "UNREFINED", "count_rule",
     "count_rule_for_windows", "outer_shell_electrons", "semicore_bands",
 ]

@@ -14,6 +14,10 @@ from __future__ import annotations
 
 import argparse
 
+# The parser is built before the runtime starts (see ``__main__`` below), so
+# what it needs is imported here, from a module without the runtime's imports.
+from .count_rule import AUTO_COUNT, count_argument
+
 
 # ─────────────────────────────────────────────────────────────────────────
 # Arg parser
@@ -165,10 +169,9 @@ from .kmeans_isdf import (
     _restore_orbit_pool,
 )
 from .production_output import (
-    AUTO_COUNT,
     KMEANS_STAGES,
+    below_count_rule,
     centroid_budget,
-    count_argument,
     count_rule_lines,
     format_centroid_header,
     kmeans_results_lines,
@@ -561,11 +564,11 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
             # The count rule's number for the windows this run resolves; from
             # here on the run is the same as one given that count.
             rule, _ = _count_rule(args, wfn)
-            refined = getattr(args, "refine", "none") == "coulomb"
-            args.n_centroids = rule.predicted(refined)
+            to_refine = getattr(args, "refine", "none") == "coulomb"
+            args.n_centroids = rule.predicted(to_refine)
             row("count", f"auto: {args.n_centroids} = the count rule at "
                          f"{rule.tolerance_mev} meV for "
-                         f"{'refined' if refined else 'unrefined'} points")
+                         f"{'refined' if to_refine else 'unrefined'} points")
         N_c = int(args.n_centroids)
         M_cand = int(np.ceil(N_c * oversample)) if oversample > 1.0 else N_c
         if M_cand != N_c:
@@ -823,12 +826,15 @@ def _select_and_report(args, run, stages):
     budget = (None if args.density_mode == "current" else
               centroid_budget(left=prune_left, right=prune_right,
                               nspinor=wfn.nspinor))
+    counted = _count_rule(args, wfn)
+    refined = sel.refine is not None
     rank_warning = pool_rank_warning(
-        pool=n_pool, written=n_unique, unpicked=unpicked, budget=budget)
+        pool=n_pool, written=n_unique, unpicked=unpicked, budget=budget,
+        rule=None if counted is None else counted[0], refined=refined)
     if rank_warning is not None:
         # Graded: a WARNING only when the budget stop leaves the set below the
-        # safe 4·S budget (written/budget < 1); at or above it, or with no
-        # budget (current mode), a NOTE.
+        # count rule (written below the predicted count without its buffer);
+        # at or above it, or in current mode (no rule), a NOTE.
         log.warning(
             f"pair-space rank not established: {n_unique} centroids are not a "
             "complete ISDF basis",
@@ -839,8 +845,9 @@ def _select_and_report(args, run, stages):
                 lines=(rank_warning,),
                 fix="raise n_centroids or --oversample until the rank reads "
                     "'pool spent'",
-                kind=(None if budget is not None
-                      and n_unique / float(budget[0]) < 1.0 else "NOTE")))
+                kind=(None if counted is not None and below_count_rule(
+                    written=n_unique, rule=counted[0], refined=refined)
+                    else "NOTE")))
     header = format_centroid_header(
         feature_fit=feature_fit, source_wfn=wfn_path,
         weight_label=weight_label,
@@ -883,11 +890,10 @@ def _select_and_report(args, run, stages):
         timing.report(title="--- kmeans_cli timing (s) ---",
                       wall=selection_wall)
 
-    counted = _count_rule(args, wfn)
     if counted is not None:
         report.emit_lines(count_rule_lines(
             counted[0], species=counted[1], written=n_unique,
-            refined=sel.refine is not None, budget=budget, auto=sel.auto))
+            refined=refined, budget=budget, auto=sel.auto))
     report.emit_lines(kmeans_results_lines(
         requested=N_c, candidates=M_cand, pool=n_pool, written=n_unique,
         out_file=out_file, orbit_aware=orbit_aware, n_sym=n_sym,

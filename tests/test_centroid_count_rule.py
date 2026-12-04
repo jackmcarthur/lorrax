@@ -6,16 +6,21 @@ pinned here are the ones the placement letter prints (Si 16/52: 269 points at
 5 meV) and the ones of monolayer CrI3 with 1040 bands.
 """
 import argparse
+import os
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+import centroid
 from centroid.count_rule import (
-    BUFFER, GAMMA, TOLERANCES, UNREFINED, count_rule, count_rule_for_windows,
-    outer_shell_electrons, semicore_bands)
+    AUTO_COUNT, BUFFER, GAMMA, TOLERANCES, UNREFINED, count_argument,
+    count_rule, count_rule_for_windows, outer_shell_electrons, semicore_bands)
 from centroid.production_output import (
-    AUTO_COUNT, centroid_budget, count_argument, count_rule_lines,
-    kmeans_settings_rows, validate_mode_policy)
+    below_count_rule, centroid_budget, count_rule_lines, kmeans_settings_rows,
+    pool_rank_warning, validate_mode_policy)
 
 SI = dict(L=16, B=52, n_occ=8, n_atoms=2, n_semicore=0)
 CRI3_Z = [24, 24] + [53] * 6
@@ -94,7 +99,7 @@ def test_log_block_of_cri3():
     assert "3084 refined (1.10 x 1.45 x floor); 5089 unrefined (x 1.65)" in text
     assert "10 meV: 2736 refined" in text and "1 meV: 3930 refined" in text
     assert "3072 written, refined: 1.00 x predicted" in text
-    assert "outside the tested range: L = 140 (8 to 48), B = 1040 (40 to 380)" in text
+    assert "outside the tested range: L = 140 (8 to 72), B = 1040 (40 to 380)" in text
     assert "4 S = 7197" in text
     assert max(len(line) for line in lines) <= 100
     # an unrefined set at the refined count is short of its own prediction
@@ -117,12 +122,55 @@ def test_log_block_states_how_the_count_was_set():
     assert "extrapolated" not in text
 
 
+def test_rank_message_is_graded_by_the_rule():
+    # A run at the rule's count that the point budget stopped: the message
+    # gives the rule's count beside the 4 S bound and is not a warning.
+    rule = count_rule(**SI)
+    budget = centroid_budget(left=(0, 16), right=(0, 52), nspinor=2)
+    text = pool_rank_warning(pool=804, written=268, unpicked=1.68e5,
+                             budget=budget, rule=rule, refined=True)
+    assert ("The count rule gives 269 refined points for 5 meV RMS Sigma_x "
+            "(written/predicted = 1.00); the bound for unrefined points is "
+            "4 S = 489.") in text
+    assert not below_count_rule(written=268, rule=rule, refined=True)
+    assert not below_count_rule(written=246, rule=rule, refined=True)   # inside the buffer
+    assert below_count_rule(written=240, rule=rule, refined=True)
+    assert below_count_rule(written=268, rule=rule, refined=False)      # an unrefined set of that size
+    # without a rule (current mode) the 4 S sentence stays as it was
+    old = pool_rank_warning(pool=804, written=268, unpicked=1.68e5, budget=budget)
+    assert "N_mu ~ 4 S = 489 (written/budget = 0.55)" in old
+    assert pool_rank_warning(pool=804, written=268, unpicked=0.5, budget=budget, rule=rule) is None
+
+
 def test_count_argument():
     assert count_argument("auto") == AUTO_COUNT == count_argument("AUTO")
     assert count_argument("64") == 64
     for bad in ("0", "-3", "many"):
         with pytest.raises(argparse.ArgumentTypeError):
             count_argument(bad)
+
+
+def _command_line(*argv):
+    """``python -m centroid.kmeans_cli`` as a user starts it: the parser is
+    built, and bad arguments are answered, before the runtime exists."""
+    src = str(Path(centroid.__file__).resolve().parents[1])
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(
+        [src] + [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]))
+    return subprocess.run(
+        [sys.executable, "-m", "centroid.kmeans_cli", *argv], env=env,
+        capture_output=True, text=True, timeout=300)
+
+
+def test_command_line_starts():
+    # The parser must not need a name the module imports after the runtime.
+    shown = _command_line("--help")
+    assert shown.returncode == 0, shown.stderr[-2000:]
+    assert "'auto'" in shown.stdout and "--tolerance" in shown.stdout
+    assert "--semicore-bands" in shown.stdout and "--refine" in shown.stdout
+    bad = _command_line("0")
+    assert bad.returncode == 2 and "n_centroids must be positive" in bad.stderr
+    worse = _command_line("auto", "--tolerance", "2")
+    assert worse.returncode == 2 and "--tolerance" in worse.stderr
 
 
 def _args(**over):
