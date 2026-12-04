@@ -84,7 +84,7 @@ from .kin_ion import (
     SYM_IDX_DATASET,
     queue_star_kpoints,
 )
-from file_io.restart_bundle import (read_star_map)
+from file_io.restart_bundle import check_kpoints_against_run, read_star_map
 from .commit_state import open_h5_settled
 
 #: Attr prefix under which the pre-extraction star-spread measurement is
@@ -1969,11 +1969,10 @@ def append_eqp_assembly_receipt_h5(
 	supply the file wedge: it labels each full-BZ k with its orbit and says
 	nothing about which k the WFN stored.
 
-	``file_wedge_full_bz_rows`` is checked, not trusted: one row per
-	assembly row, distinct, in range for the cube's mesh, and every stored
-	star reached by at least one row.  The last is the part with content —
-	a file wedge reaches the whole zone under the group, so an assembly
-	short a star, or on another deck's k-set, fails it.
+	Each assembly row names a distinct physical full-BZ index. The WFN
+	file wedge can be smaller than the raw computational star set, e.g.
+	when the driver computes every physical k. In that case authenticate
+	the actual coordinates and require each requested row to be stored.
 	"""
 	abs_path = os.path.abspath(filepath)
 	if not os.path.isfile(abs_path):
@@ -2079,16 +2078,17 @@ def append_eqp_assembly_receipt_h5(
 			f"{int(file_rows.max())} is out of range for the "
 			f"{nk_full}-k mesh {os.path.basename(abs_path)} describes; the "
 			"assembly and the cube are not from the same run.")
-	if compact is not None:
-		covered = np.unique(compact[file_rows])
-		if covered.size != nk_raw:
+	if compact is not None and np.unique(compact[file_rows]).size != nk_raw:
+		# A computational group restricted to identity writes more physical
+		# rows than the WFN. Keep the strict legacy coverage check on cubes
+		# that cannot authenticate which physical points the assembly used.
+		if not check_kpoints_against_run(
+				abs_path, assembly.kpoints_irr_frac, rows=file_rows,
+				print_fn=print_fn or (lambda *_: None)):
 			raise ValueError(
-				"EQP assembly receipt k-set does not cover the raw cube: "
-				f"{file_rows.size} file-wedge rows reach {covered.size} of "
-				f"the {nk_raw} stars {os.path.basename(abs_path)} stores "
-				f"(stars {covered.tolist()}).  Every stored star must be the "
-				"orbit of at least one row.  Fix: assemble on the run's own "
-				"wfn.kpoints set.")
+				"EQP assembly receipt k-set does not cover the raw cube and "
+				"the cube has no full-BZ coordinates to verify the file wedge.")
+		k_irr_rows_for(file_rows, compact, what="EQP assembly receipt")
 	with open_scope(
 			abs_path, STACK_H5PY, "a",
 			where="append_eqp_assembly_receipt_h5"), \
