@@ -18,7 +18,7 @@ $$
 \psi^*_{m\bk}(\br)\,\psi_{n\bk+\bq}(\br) \approx \sum_\mu \zeta_{\bq\mu}(\br)\,\psi^*_{m\bk}(\br_\mu)\,\psi_{n\bk+\bq}(\br_\mu) \tag{1.1}
 $$
 
-The points $\br_\mu$ are FFT-grid points read from `centroids_file` (default `centroids_frac.txt`). They are selected in closed orbits of the crystal's space group, so every operation permutes them ([Centroid selection](centroid-selection.md#cs-symmetry)), and the fit runs only on the irreducible $\bq$ (§2.5). The vectors $\zeta_{\bq\mu}(\br)$ do not depend on the bands, so one set serves χ⁰, $W$, $\Sigma^x$, $\Sigma^c$ and the BSE kernels.
+The points $\br_\mu$ are read from `centroids_file` (default `centroids_frac.txt`): FFT-grid points, or rows of the finer centroid lattice that the file names (`# centroid lattice: M1 M2 M3`), as the Coulomb refinement writes them ([Centroid selection §6](centroid-selection.md#cs-refine)). They are selected in closed orbits of the crystal's space group, so every operation permutes them ([Centroid selection](centroid-selection.md#cs-symmetry)), and the fit runs only on the irreducible $\bq$ (§2.5). The vectors $\zeta_{\bq\mu}(\br)$ do not depend on the bands, so one set serves χ⁰, $W$, $\Sigma^x$, $\Sigma^c$ and the BSE kernels.
 
 ### <span class="n">1.2</span> Band windows {: #isdf-windows }
 
@@ -159,11 +159,11 @@ On 3-D bulk with `mc_average_vcoul_body = true` (default), the G slot nearest $\
 
 ## <span class="n">4</span> Accuracy {: #isdf-accuracy }
 
-No formula predicts the $N_\mu$ that a given accuracy needs across materials. A safe budget exists, and the error falls steadily with $N_\mu$, with no plateau, up to the rank of the pair densities.
+A count rule gives the $N_\mu$ that a tolerance on $\Sigma^x$ needs from the band windows, the atoms and the semicore count ([Centroid selection §4.3](centroid-selection.md#cs-count)); Eq. (4.1) below is the safe budget for points selected without refinement. The error falls steadily with $N_\mu$, with no plateau, up to the rank of the pair densities.
 {: .intro }
 
 !!! note "Measured"
-    The shipped selector (sketched QRCP on a $3N_\mu$ k-means pool, weight $s^{5/6}$), against references converged in $N_\mu$ or computed in plane waves without ISDF; Perlmutter A100. Read the numbers as a calibration.
+    The selector without refinement (sketched QRCP on a $3N_\mu$ k-means pool, weight $s^{5/6}$), against references converged in $N_\mu$ or computed in plane waves without ISDF; Perlmutter A100. Read the numbers as a calibration.
 
 ### <span class="n">4.1</span> The centroid budget {: #isdf-budget }
 
@@ -178,7 +178,7 @@ $$
 
 On ten materials (Si in 2- and 8-atom cells, GaAs, MgO, bcc Fe, monolayer hBN and MoS₂, CrI₃, NiPS₃, CrSBr), 5 meV RMS over the states within 10 eV of $\mu$ needs between 1.4 S and 4.0 S; bcc Fe sets the constant. Eq. (4.1) therefore over-spends by up to about 2.8× (CrI₃, NiPS₃, Si at 600 bands): up to about 8× the time of the stages that scale as $N_\mu^2$, and about 20× for those that scale as $N_\mu^3$. If cost matters, converge $N_\mu$ on your own system. The centroid selector prints the budget as `budget:` beside the written count.
 
-No count in $S$ alone can be accurate. At equal $S$, an 8-atom Si cell needs 1.48× the centroids of the 2-atom cell: within one cell $N_\mu$ grows roughly as $S^{2/3}$, while across cells at equal windows per atom it is nearly extensive. A form that adds the valence-electron count fitted seven materials and failed on the three held out (MgO, Fe, hBN). The measurements reach $S \approx 2400$, and the largest cells needed only 1.4 S, so the over-spend of Eq. (4.1) is likely larger beyond that.
+No count in $S$ alone can be accurate. At equal $S$, an 8-atom Si cell needs 1.48× the centroids of the 2-atom cell: within one cell $N_\mu$ grows roughly as $S^{2/3}$, while across cells at equal windows per atom it is nearly extensive. A form that adds the valence-electron count fitted seven materials and failed on the three held out (MgO, Fe, hBN). The measurements reach $S \approx 2400$, and the largest cells needed only 1.4 S, so the over-spend of Eq. (4.1) is likely larger beyond that. The refinement of [Centroid selection §6](centroid-selection.md#cs-refine) reaches a given Coulomb-weighted fit error with fewer points; these counts are not remeasured with it.
 
 ### <span class="n">4.2</span> Error against N_μ {: #isdf-error }
 
@@ -242,7 +242,7 @@ With `bispinor = true`, each current channel $i = 1,2,3$ inserts its Dirac verte
 
 | Symbol | Meaning |
 |---|---|
-| $N_\mu$, $\br_\mu$ | number of interpolation points; the points (FFT-grid centroids) |
+| $N_\mu$, $\br_\mu$ | number of interpolation points; the points (on the FFT grid or a centroid lattice) |
 | $\zeta_{\bq\mu}(\br)$, $\zeta_{\bq\mu}(\bG)$ | interpolation vectors; their coefficients on $e^{i(\bq+\bG)\cdot\br}$ |
 | $L$, $R$ | left and right band windows of the fit, $[0,b_3)$ and $[0,b_4)$ |
 | $\rho_{mn\bk}(\br)$ | training pair density $\psi^*_{m\bk}(\br)\psi_{n\bk+\bq}(\br)$ |
