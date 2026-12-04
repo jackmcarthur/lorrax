@@ -825,7 +825,7 @@ $2N_\mu$ parent solve. Each parent is then projected as it leaves the Ritz
 stage. The optical space retains up to $N_\mu$ columns including unmodified
 near poles. The projected equal retarded/advanced exterior Gram supplies the
 orthogonal complement up to $\lfloor 3N_\mu/2\rfloor$ positive poles.
-Whole-multiplet cuts must deliver the common width on every physical q.
+Every q has the same carrier width. A checked smaller parent or a downward whole-multiplet cut has fewer active poles, zero-padded factors and inactive unit squared frequencies.
 
 Before the normal writer and restart registration, the constructor combines
 each positive q branch with the conjugated positive branch at its physical
@@ -853,4 +853,4 @@ parent already gave 12.71 and 12.19 meV. A second Ni basis with 1,188
 centroids and an independent exchange check gave 3.12 and 3.13 meV at
 the same 1.5-times-centroid storage ceiling and the same 0.25 eV broadening.
 Both Ni measurements used all 64 physical q. These results qualify individual
-spatial fixtures and broadenings. The input gate requires a one-shot scalar RPA run with the macroscopic head disabled. At 0.05 eV the Fe 2Nμ parent has about 15–16 meV mean error in these optical windows. A denser parent is a research control and the common-width tier refuses a q that cannot meet its specified width with whole multiplets.
+spatial fixtures and broadenings. The input gate requires a one-shot scalar RPA run with the macroscopic head disabled. At 0.05 eV the Fe 2Nμ parent has about 15–16 meV mean error in these optical windows. A denser parent is a research control and the common-width tier refuses an oversized copied sector or an unresolved first complete multiplet.

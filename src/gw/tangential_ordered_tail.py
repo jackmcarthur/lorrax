@@ -275,7 +275,7 @@ def project_ordered_branch(
     )
     if count <= window.target:
         return b, poles2, int(count), dict(info, delivered_count=int(count), projected=False)
-    if low >= window.n_centroids:
+    if low > window.n_centroids:
         raise ValueError("Copied low poles exhaust the signed optical capacity")
     high = int(count - low)
 

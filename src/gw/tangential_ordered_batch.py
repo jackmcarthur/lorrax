@@ -96,7 +96,7 @@ def project_local(
     ):
         raise ValueError("Ordered tail requires positive sorted finite physical poles")
     low = np.sum(on & (energies <= (window.cutoff_ev / RYD_TO_EV) ** 2), axis=1)
-    if np.any(low >= window.n_centroids):
+    if np.any(low > window.n_centroids):
         raise ValueError("Copied low poles exhaust the signed optical capacity")
     high = totals - low
     opt = window.n_centroids - low
@@ -132,22 +132,23 @@ def project_local(
     os, es, ritz = jax.device_get(jax.device_put((os, es, ritz), rep))
     info = []
     for slot, q in enumerate(ids):
-        # A downward cut of either multiplet would miss the strict common width.
+        # A smaller optical prefix changes the exterior complement. Recompute that round
+        # through the original per-q projection, which resolves both whole prefixes.
         # Use the individual face carrier for the original gap convention.
         far = int(column_extent(int(high[slot])))
         nopt = _whole_prefix(
             os[slot, ::-1][: high[slot]], int(opt[slot]), tolerance=tolerance, far=far
         )
+        if nopt != opt[slot]:
+            return None
         n_ext = _whole_prefix(
             es[slot, ::-1][: high[slot] - opt[slot]],
             int(extra[slot]),
             tolerance=tolerance,
             far=far,
         )
-        if nopt != opt[slot] or n_ext != extra[slot]:
-            raise ValueError(
-                f"ordered_optical q={q}: a whole-multiplet cut misses the common target"
-            )
+        if n_ext != extra[slot]:
+            return None
         physical = ritz[slot, : nopt + n_ext]
         if not np.isfinite(physical).all() or physical.min() < np.sqrt(
             energies[slot, low[slot]]

@@ -82,12 +82,21 @@ def project_ordered_round(
             multiplet_tol=tolerance,
             exterior_metric=spec["exterior_metric"],
         )
-        if keep != window.target:
+        if keep > window.target:
             raise ValueError(
-                f"ordered_optical q={q}: whole multiplets deliver {keep}, common target {window.target}"
+                f"ordered_optical q={q}: {keep} active poles exceed the common capacity {window.target}"
             )
         active = jax.device_put(np.arange(width)[None] < keep, rep)
-        child = (face_rows(mesh, (0,), width)(out), squared[:, :width], active)
+        # The source carrier of a checked small parent can itself be narrower than the final capacity.
+        # Only the logical active prefix survives a replay, even if a parent had nonzero padding.
+        take = min(keep, width)
+        import jax.numpy as jnp
+
+        squared = jnp.pad(
+            squared[:, :take], ((0, 0), (0, width - take)), constant_values=1.0
+        )
+        compact_face = face_rows(mesh, (0,), width)(out)
+        child = (jnp.where(active[:, None, :], compact_face, 0.0), squared, active)
         result.append((child, record))
         del b, p, out, squared, active, child
     return result

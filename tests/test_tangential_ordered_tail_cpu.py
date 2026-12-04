@@ -255,3 +255,38 @@ def test_q_local_round_with_different_low_counts_matches_complex_exterior_quadra
         for z in (.6+.13j,1.72+.1j):
             np.testing.assert_allclose(branch(cb,np.sqrt(w2),z),branch(gold_b,gold_t,z),
                                        atol=2.e-10,rtol=2.e-10)
+
+
+def test_mixed_small_parents_share_width_with_inert_padding(monkeypatch):
+    from dataclasses import asdict
+    from types import SimpleNamespace
+    from gw.tangential_ordered_delivery import project_ordered_round
+    from gw.tangential_ordered_tail import ordered_gate_factors
+
+    mesh=Mesh(np.array(jax.devices()[:1]).reshape(1,1),("x","y"))
+    rep=NamedSharding(mesh,P())
+    face=NamedSharding(mesh,P(None,"x","y"))
+    window=OrderedOpticalWindow(7.,22.,16.,.25,4)
+    t=np.array([[.2,.9,1.1,1.8],[.3,1.,1.2,2.]])
+    b=np.arange(32).reshape(2,4,4).astype(complex)+1j
+    with jax.enable_x64(True):
+        v=jax.device_put((t**2,np.ones_like(t,bool)),rep)
+        data=(jax.device_put(b,face),*v)
+        children=project_ordered_round(data,[3,4],ids=[0,1],mesh=mesh,
+            spec=dict(window=asdict(window),exterior_metric="retarded_advanced"),
+            budget=SimpleNamespace(),ledger=SimpleNamespace(),column_extent=lambda n: n,
+            tolerance=1.e-6,backend="auto")
+        for i,((factor,squared,active),rec) in enumerate(children):
+            k=[3,4][i]
+            assert rec["delivered_count"]==k and not rec["projected"]
+            assert factor.shape==(1,4,6)
+            np.testing.assert_array_equal(np.asarray(factor)[0,:,:k],b[i,:,:k])
+            np.testing.assert_array_equal(np.asarray(factor)[0,:,k:],0.)
+            np.testing.assert_array_equal(np.asarray(squared)[0,k:],1.)
+            np.testing.assert_array_equal(np.asarray(active)[0],np.arange(6)<k)
+        plus,minus=(c[0] for c in children)
+        c,mu,on=(np.asarray(a)[0] for a in ordered_gate_factors(plus,(minus[0].conj(),*minus[1:])))
+        z=.7+.03j
+        got=(c*np.where(on,1/(z*mu-1),0))@c.T.conj()
+        gold=branch(b[0,:,:3],t[0,:3],z)+branch(b[1],t[1],-z.conjugate()).conj()
+        np.testing.assert_allclose(got,gold,rtol=1.e-13,atol=1.e-13)
