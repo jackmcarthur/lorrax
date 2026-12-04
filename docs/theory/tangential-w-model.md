@@ -824,6 +824,8 @@ $$
 X_{ij}=\frac{a_i^\dagger a_j}{\Omega_i+\Omega_j-2L}.
 $$
 
+The weighting has a direct meaning. A unit incident charge excites the far-pole amplitudes $e^{-Dt}A^\dagger u$ in imaginary time, with $D_{jj}=\Omega_j-L$ and $A=[a_1,\ldots,a_p]$. Summing over orthonormal charges $u$ and integrating from zero to infinity gives $X$. For a fixed number of directions its leading eigenspace retains the largest possible integrated squared amplitude. The transfer-energy separation enters through $D$ and the Coulomb coupling through $A$.
+
 At a momentum equal to its negative modulo a reciprocal vector, the code first checks that the Coulomb square root and every sampled interaction and slope have a real charge basis under ordinary transpose. In that basis the physical residue is the transpose average of $b b^\dagger$. Its exact positive factors are the real and imaginary parts of $b$ at the same pole. This step can temporarily double the number of factors at these momenta. Other momenta retain their complex factors.
 
 Find the smallest whole-eigenspace prefix of $X$ containing 99.9% of its trace at each momentum. The largest resulting total pole count sets the common array width. Fill that width at each momentum with complete eigenspaces, project the far-pole Hamiltonian into their span and diagonalize it. Each momentum gets a positive real-pole expansion in the ordinary file format. The absolute change to the positive branch of the fitted interaction at transfer energies with real part at most $L$ is bounded in operator norm by twice the sum of the omitted eigenvalues of $X$. The fraction of trace alone has no units of quasiparticle energy.
