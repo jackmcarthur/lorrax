@@ -248,7 +248,12 @@ def test_large_explicit_window_keeps_the_core_count_budget_and_the_outer_endpoin
 
 
 def test_optical_window_and_parent_have_distinct_restart_identities(monkeypatch):
-    from gw.gw_config import parse_w_qp_window_ev
+    from gw.gw_config import DynamicSigmaConfig, parse_w_qp_window_ev
+
+    legacy_cd = DynamicSigmaConfig(-10., 10., .25, .25, 1., True,
+                                   "cover", "mpa", "production", "contour_deformation")
+    assert legacy_cd.frequency_integration == "contour_deformation"
+    assert legacy_cd.w_qp_window_ev == (-2.5, 2.5)
     from gw.qp_support import screening_transfer_reads_ev
 
     assert parse_w_qp_window_ev("") == (-2.5, 2.5)

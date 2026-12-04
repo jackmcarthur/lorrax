@@ -4621,7 +4621,7 @@ class DynamicSigmaConfig:
     out_of_grid: str = "cover"
     w_model: str = "mpa"
     w_accuracy: str = "production"
-    w_qp_window_ev: tuple[float, float] = (-2.5, 2.5)
+    w_qp_window_ev: tuple[float, float] = field(default=(-2.5, 2.5), kw_only=True)
     #: ``sigma_frequency_integration``: pole_model | contour_deformation
     #: (``gw.cd``; gates in :func:`_resolve_cd_inputs`), and the CD sub-keys.
     frequency_integration: str = "pole_model"
