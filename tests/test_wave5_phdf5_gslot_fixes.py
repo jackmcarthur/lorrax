@@ -251,7 +251,7 @@ def test_tangential_store_vectorized_digest_bit_exact(tmp_path, components):
     rng = np.random.default_rng(100 + components)
     factor = rng.standard_normal((n_q, nmu, components, kmax)) + 1j * rng.standard_normal(
         (n_q, nmu, components, kmax))
-    poles = np.zeros((n_q, kmax), dtype=np.float64)
+    poles = np.ones((n_q, kmax), dtype=np.float64)
     for q, k_cnt in enumerate(active_k):
         factor[q, :, :, k_cnt:] = 0.0
         poles[q, :k_cnt] = np.sort(rng.uniform(0.5, 5.0, size=k_cnt))
