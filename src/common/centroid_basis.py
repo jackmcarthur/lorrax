@@ -40,17 +40,28 @@ from runtime.padding import PaddedAxis, padded_mu_extent, spec_divisor
 class PackedCentroidBasis:
     """Canonical centroid table, its orbit-packed runtime layout, and the
     conversions between the two carriers.  ``eq=False``: identity-keyed
-    orchestration metadata, like the k-unfold plan that borrows its layout."""
+    orchestration metadata, like the k-unfold plan that borrows its layout.
+
+    ``canonical_indices`` ``(n_logical, 3)`` int32 are rows on ``lattice``
+    ``(M1, M2, M3)``: centroid ``mu`` sits at ``canonical_indices[mu] /
+    lattice`` in crystal coordinates (FFT-box cells when ``lattice`` is the
+    FFT grid).  Every consumer of the rows reads the lattice from here."""
 
     mesh_xy: Mesh
     layout: SquareGroupedShardLayout
     canonical_indices: np.ndarray
     n_canonical: int
+    lattice: tuple
 
     @classmethod
-    def build(cls, centroid_indices, sym, fft_grid, mesh_xy: Mesh, *,
+    def build(cls, centroid_indices, sym, lattice, mesh_xy: Mesh, *,
               identity: bool = False) -> "PackedCentroidBasis":
-        """Pack orbits of available centroid actions without changing the physical group."""
+        """Pack orbits of available centroid actions without changing the physical group.
+
+        ``centroid_indices`` ``(n, 3)`` integer rows on ``lattice`` (three
+        extents; the FFT grid for box cells).
+        """
+        lattice = tuple(int(v) for v in np.asarray(lattice).reshape(3))
         idx = np.array(jax.device_get(centroid_indices), dtype=np.int32,
                        order="C", copy=True)
         idx.setflags(write=False)
@@ -64,7 +75,7 @@ class PackedCentroidBasis:
                 perm, _ = centroid_source_map_and_wrap(
                     idx, np.asarray(sym.sym_matrices)[:n_spatial],
                     np.asarray(sym.translations)[:n_spatial],
-                    np.asarray(fft_grid, dtype=np.int32), extend_trs=True, validate=False)
+                    np.asarray(lattice, dtype=np.int32), extend_trs=True, validate=False)
                 available = np.all(np.sort(perm, axis=1) == np.arange(idx.shape[0]), axis=1)
                 if np.any(available):
                     groups = permutation_orbit_labels(perm[available])
@@ -80,7 +91,7 @@ class PackedCentroidBasis:
             if groups is None
             else build_square_grouped_shard_layout(groups, shape))
         return cls(mesh_xy=mesh_xy, layout=layout, canonical_indices=idx,
-                   n_canonical=n_canonical)
+                   n_canonical=n_canonical, lattice=lattice)
 
     # ---- extents and tables ------------------------------------------------
     @property

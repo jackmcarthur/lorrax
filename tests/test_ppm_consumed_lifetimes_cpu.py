@@ -20,7 +20,7 @@ def case(side, identity, odd):
     canonical = padded_mu_extent(logical, mesh)
     layout = (identity_square_grouped_shard_layout(logical, canonical, (side,side))
               if identity else build_square_grouped_shard_layout(np.arange(logical)%5, (side,side)))
-    basis = PackedCentroidBasis(mesh, layout, np.zeros((logical,3), np.int32), canonical)
+    basis = PackedCentroidBasis(mesh, layout, np.zeros((logical,3), np.int32), canonical, (1, 1, 1))
     mu = basis.n_packed
     r = np.arange(mu)
     block = basis.active_mask[:,None] & basis.active_mask[None,:]

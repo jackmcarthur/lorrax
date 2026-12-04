@@ -632,7 +632,7 @@ def unfold_parent_faces(faces, restart_file, input_file, mesh_xy, *, family="cha
     """Authenticate canonical parent faces and unfold only the selected BSE bands."""
     from common.centroid_basis import PackedCentroidBasis
     from jax import shard_map
-    from file_io.centroids import load_centroid_basis
+    from file_io.centroids import load_centroid_basis, refuse_lattice_rows
     from file_io.qp_wfn import authenticate_restart_qp_state_source_for_wfn
     from file_io.wfn_basis import centroid_table_md5
     from gw.centroid_k_unfold import build_centroid_k_unfold_plan
@@ -659,6 +659,7 @@ def unfold_parent_faces(faces, restart_file, input_file, mesh_xy, *, family="cha
     path = {"charge": cfg.paths.centroids_file,
             "current": cfg.paths.centroids_file_current}[family]
     centroids = load_centroid_basis(path, wfn.fft_grid, sym=sym)
+    refuse_lattice_rows(centroids.lattice, wfn.fft_grid, "BSE parent reader")
     idx = centroids.centroid_indices
     if digest != centroid_table_md5(idx):
         raise ValueError("BSE parent restart centroid content does not match its deck")

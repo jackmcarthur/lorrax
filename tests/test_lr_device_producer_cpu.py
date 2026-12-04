@@ -49,7 +49,7 @@ def test_device_producer_matches_literal_schur_and_sharded_writer(tmp_path,monke
         from common.grouped_layout import build_square_grouped_shard_layout
         groups=np.repeat(np.arange(7),[3,3,2,2,1,1,1])
         layout=build_square_grouped_shard_layout(groups,(side,side))
-        basis=PackedCentroidBasis(mesh,layout,np.zeros((logical,3),np.int32),mu)
+        basis=PackedCentroidBasis(mesh,layout,np.zeros((logical,3),np.int32),mu,(1,1,1))
         cdev=basis.pack_operator(cdev)
         wdev=basis.pack_operator(wdev)
     q=np.array([[0.,0.,0.],[.2,0.,0.],[-.2,0.,0.]])

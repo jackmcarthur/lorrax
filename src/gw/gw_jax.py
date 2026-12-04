@@ -86,7 +86,7 @@ import jax
 import jax.numpy as jnp
 
 from file_io import (
-    load_kin_ion_submatrix, load_centroid_basis,
+    load_kin_ion_submatrix, load_centroid_basis, refuse_lattice_rows,
 )
 from wfn_loader import WfnLoader                                    # noqa: E402
 from common import Meta, RYD_TO_EV
@@ -412,6 +412,8 @@ def _load_system_inputs(config, input_dir, mesh_xy, report, print0, _config_prov
     if config.bispinor and config.paths.centroids_file_current:
         centroid_sets.append(load_centroid_basis(
             config.paths.centroids_file_current, wfn.fft_grid, sym=sym))
+    for basis in centroid_sets:
+        refuse_lattice_rows(basis.lattice, wfn.fft_grid, f"lorrax-gw ({basis.path})")
     nonclosed = [basis.path for basis in centroid_sets if not basis.orbit_closed]
     if nonclosed:
         log.warning("WARNING: non-orbit-closed centroid set(s): " + ", ".join(nonclosed)
