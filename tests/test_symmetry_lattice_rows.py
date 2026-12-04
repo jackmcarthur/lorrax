@@ -200,6 +200,8 @@ def test_closure_negative_controls_and_refusals():
     assert int(lattice_integer_action((36, 36, 40), Rinv, tau)[2].sum()) == 4
     with pytest.raises(ValueError, match="GATE centroid_lattice_range"):
         require_invariant_lattice((1 << 21,) * 3, Rinv, tau)
+    with pytest.raises(ValueError, match="GATE centroid_lattice_range"):
+        rows_on_lattice([[(1 << 40) - 1, 1, 1]], (1 << 40, 2, 2), (1 << 41, 2, 2))
     with pytest.raises(ValueError, match="GATE centroid_lattice_rows"):
         unfold_orbits_on_lattice([[0, 0, 24]], box, Rinv, tau)
     with pytest.raises(ValueError, match="GATE centroid_lattice_rows"):

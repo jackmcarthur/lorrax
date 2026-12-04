@@ -58,12 +58,14 @@ def _checked_lattice(lattice) -> np.ndarray:
     """``lattice`` as ``(3,) int64``, refusing one a flat cell key cannot hold."""
     lat = np.asarray(lattice)
     if (lat.dtype.kind not in "iu" or lat.size != 3 or int(lat.min()) < 1
+            or int(lat.max()) > (1 << 21) - 1
             or _cell_count(lat.reshape(3)) > LATTICE_CELLS_MAX):
         raise ValueError(
             f"GATE centroid_lattice_range: got: lattice {np.asarray(lattice).tolist()!r}; "
-            "want: three integer extents M_a >= 1 with M1*M2*M3 < 2^63; why: rows are "
-            "looked up by the flat cell key n1*M2*M3 + n2*M3 + n3, which must be an "
-            "exact int64; fix: a lattice of at most 2097151 points per axis (the "
+            "want: three integer extents 1 <= M_a <= 2097151 with M1*M2*M3 < 2^63; why: "
+            "rows are looked up by the flat cell key n1*M2*M3 + n2*M3 + n3 and moved by "
+            "products of extents, which must be exact int64; fix: a lattice of at most "
+            "2097151 points per axis (the "
             f"default fine lattice has {FINE_LATTICE_EXTENT}).")
     return lat.reshape(3).astype(np.int64)
 
