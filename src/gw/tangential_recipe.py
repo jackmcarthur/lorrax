@@ -1412,6 +1412,11 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
     requested_tier = config.sigma.w_accuracy
     optical = requested_tier == 'optical'
     tier = requested_tier
+    ordered_optical = requested_tier == 'ordered_optical'
+    if ordered_optical:
+        if census['trs_allowed'] or photon or charge4:
+            raise ValueError("ordered_optical requires ordered scalar charge screening")
+        tier = 'compact'
     if optical:
         if not census['trs_allowed'] or photon or charge4:
             raise ValueError("The optical far-pole projection requires reciprocal scalar charge screening.")
@@ -1691,6 +1696,20 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
             result['pole_budget'] = min(n, 2 * math.ceil(n * policy['conservative_pole_fraction'] / 2))
         if wide:
             result['line_height_slope'] = slope
+    if ordered_optical:
+        from dataclasses import asdict
+        from .tangential_ordered_tail import OrderedOpticalWindow
+        window = OrderedOpticalWindow.from_bands(
+            config.sigma.w_qp_window_ev, levels[:, wfns.slices.sigma] - mu_ev,
+            levels[:, summed] - mu_ev, f, eta_ev=eta, n_centroids=n)
+        spec = dict(policy='ordered_nested', window=asdict(window),
+                    exterior_metric='retarded_advanced', parent_accuracy=tier,
+                    qp_window_ev=list(config.sigma.w_qp_window_ev),
+                    incident_energy_ev=2., parent_pole_budget=2*n,
+                    parent_recipe_hash=result['recipe_hash'])
+        result.update(accuracy=requested_tier, pole_budget=2*n, tail_compression=spec,
+                      density_gram='incident-2eV', recipe_hash=table_hash(spec),
+                      recipe_version=result['recipe_version'] + '+ordered-optical-v1')
     if optical:
         # Delta E = E-epsilon_m on the empty branch and epsilon_m-E on the
         # occupied branch. Fractional occupations can extend the reach beyond

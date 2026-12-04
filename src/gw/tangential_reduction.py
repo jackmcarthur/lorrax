@@ -525,6 +525,10 @@ def reduce_ordered_tangential_pencil(pencil, active_columns, *, eigh, matmul, ga
     This map stays inside the parent-local round.
     """
     stage = paired_members(pencil, active_columns, gates=gates, matrix_sharding=matrix_sharding, density_gram=density_gram)
+    if density_gram == 'incident-2eV':
+        from gw.tangential_incident import condition_incident_gram
+        stage = condition_incident_gram(stage, pencil, active_columns, gates=gates,
+                                        matrix_sharding=matrix_sharding, eigh=eigh)
     cut = gates["normalized_gram_keep"]["threshold"] if gram_keep is None else gram_keep
     gamma, u = eigh(tile_hermitian(stage["h_vv"], matrix_sharding), cut=cut)     # checked where kept
     stage = keep_stage(stage, gamma, u, matmul=matmul, gates=gates, keep_budget=keep_budget,

@@ -23,7 +23,7 @@ def resolve(monkeypatch, levels, occupations, *, reads=(-100., 50.), sigma_bands
     f = np.atleast_2d(np.asarray(occupations, dtype=float))
     slices = SimpleNamespace(b4_logical=levels.shape[1], b0=0, val=slice(0, 2),
                              cond_all_logical=slice(2, None), cond=slice(2, None),
-                             sigma_sum=slice(0, sigma_bands))
+                             sigma_sum=slice(0, sigma_bands), sigma=slice(0, levels.shape[1]))
     occ = SimpleNamespace(f_kn=f, mu_ry=0.0, smearing_family="fixed") if state else None
     # A stale WFN occupation tests the metallic state's precedence.
     wfns = SimpleNamespace(slices=slices, enk=levels, occ=np.ones_like(f) if state else f)
@@ -275,3 +275,22 @@ def test_optical_window_and_parent_have_distinct_restart_identities(monkeypatch)
     assert bulk["recipe_hash"] != slab["recipe_hash"]
     with pytest.raises(ValueError, match="reciprocal scalar"):
         resolve(*args, **options, trs_allowed=False)
+
+
+def test_ordered_optical_preserves_compact_acquisition_and_binds_two_transfer_windows(monkeypatch):
+    from gw.tangential_ordered_delivery import ordered_partners
+    levels = [-12., -2., 1., 9.]
+    occ = [1., .99, .01, 0.]
+    kw = dict(required_reads=(-12., 9.), reads=(-15., 12.), sigma_bands=3, trs_allowed=False)
+    original = resolve(monkeypatch, levels, occ, **kw)
+    fitted = resolve(monkeypatch, levels, occ, tier='ordered_optical', **kw)
+    np.testing.assert_array_equal(original['z_ry'], fitted['z_ry'])
+    assert fitted['recipe_hash'] != original['recipe_hash']
+    assert fitted['pole_budget'] == 2*fitted['n']
+    assert fitted['tail_compression']['window'] == pytest.approx(dict(
+        transfer_ev=4.5, particle_end_ev=11., hole_end_ev=13., eta_ev=.25, n_centroids=8))
+    with pytest.raises(ValueError, match='ordered scalar charge'):
+        resolve(monkeypatch, levels, occ, tier='ordered_optical')
+    np.testing.assert_array_equal(ordered_partners([3, 1, 0, 2], (1, 1, 4)), [1, 0, 2, 3])
+    with pytest.raises(ValueError, match='every full-grid q'):
+        ordered_partners([0, 1, 2], (1, 1, 4))

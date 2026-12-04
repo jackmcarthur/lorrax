@@ -41,7 +41,7 @@ def test_analytic_exterior_includes_conjugation_and_repeated_poles():
     assert np.linalg.eigvalsh(got)[0] > -1e-12
 
 
-def reference(b, t, low, window, *, paired=False):
+def reference(b, t, low, window, *, paired=False, quadrature_order=240):
     high = t[low:]
     a = b[:, low:] / np.sqrt(2 * high)
     transfer, p, m, h = (
@@ -53,7 +53,7 @@ def reference(b, t, low, window, *, paired=False):
     k = window.n_centroids - low
     hold, rem = u[:, -k:], u[:, :-k]
     # Independent weighted-quadrature expression for the physical exterior Gram.
-    x, w = np.polynomial.legendre.leggauss(240)
+    x, w = np.polynomial.legendre.leggauss(quadrature_order)
     exterior = np.zeros_like(raw)
     signs = (-1, 1) if paired else (1,)
     for end in [p, m]:
@@ -178,3 +178,42 @@ def test_multiplet_cannot_be_split_and_small_parent_passes_through():
             multiplet_tol=1e-6,
         )
     assert out is b and poles is p and k == 3 and not info["projected"]
+
+
+def test_native_fused_round_keeps_only_common_output_and_rebuilds_signed_partner(monkeypatch):
+    from dataclasses import asdict
+    from types import SimpleNamespace
+    from gw import tangential_execution as execution
+    from gw.tangential_ordered_delivery import _pair, project_ordered_round
+    from lxkit import memory
+
+    side = 2 if len(jax.devices()) >= 4 else 1
+    mesh = Mesh(np.array(jax.devices()[:side*side]).reshape(side, side), ('x', 'y'))
+    face, rep = NamedSharding(mesh, P(None, 'x', 'y')), NamedSharding(mesh, P())
+    window = OrderedOpticalWindow(7, 22, 16, .25, 4)
+    t = np.tile([.2, .8, 1.1, 1.35, 1.7, 2., 2.3, 2.75, 3.1, 4.], (2, 1))
+    t[1] *= 1.02
+    rng = np.random.default_rng(7732)
+    b = rng.normal(size=(2, 4, 10)) + 1j*rng.normal(size=(2, 4, 10))
+    prices = []
+    monkeypatch.setattr(memory, 'room', lambda: 10**9)
+    monkeypatch.setattr(execution, 'price_round', lambda executable, *args: prices.append(executable.memory_analysis()))
+    monkeypatch.setattr(execution, 'face_eigh', lambda mesh, n, **kwargs: _local_eigenplan(mesh, n))
+    def extent(n):
+        return side * ((n + side - 1) // side)
+    with jax.enable_x64(True):
+        parents = jax.device_put(b, face), jax.device_put(t**2, rep), jax.device_put(np.ones_like(t, bool), rep)
+        children = project_ordered_round(parents, [10,10], ids=[0,1], mesh=mesh,
+            spec=dict(window=asdict(window), exterior_metric='retarded_advanced'),
+            budget=SimpleNamespace(live=lambda a: None), ledger=SimpleNamespace(entries=[0],price=lambda x: x),
+            column_extent=extent, tolerance=1.e-6, backend='auto')
+        plus, minus = (item[0] for item in children)
+        c, inverse, active = _pair(mesh)(plus, minus)
+        assert len(prices) == 8 and all(item[1]['delivered_count'] == 6 for item in children)
+        assert plus[0].shape == minus[0].shape == (1, 4, 6)
+        z = 1.2 + .3j
+        model = (np.asarray(c)[0] * np.where(np.asarray(active)[0], 1/(z*np.asarray(inverse)[0]-1),0)) @ np.asarray(c)[0].conj().T
+        bp,tp = reference(b[0], t[0], 1, window, paired=True, quadrature_order=512)
+        bm,tm = reference(b[1], t[1], 1, window, paired=True, quadrature_order=512)
+        expected = branch(bp, tp, z) + branch(bm, tm, -z.conjugate()).conj()
+        np.testing.assert_allclose(model, expected, rtol=1.e-11, atol=1.e-11)

@@ -2581,7 +2581,7 @@ def _resolve_tangential_inputs(params):
     from .tangential_recipe import shared_real_pole_v1_r3b as recipe
 
     named = params[_DECK_NAMED_KEYS]
-    for key, choices in (("sigma_w_accuracy", ("production", "compact", "compact_narrow", "optical", "relaxed")),):
+    for key, choices in (("sigma_w_accuracy", ("production", "compact", "compact_narrow", "optical", "ordered_optical", "relaxed")),):
         value = str(params[key]).strip().lower()
         if value not in choices:
             raise ValueError(
@@ -2622,9 +2622,9 @@ def _resolve_tangential_inputs(params):
             "GATE tangential_applicability: sigma_w_accuracy got: "
             f"{params['sigma_w_accuracy']!r} with compute_mode={mode!r}; "
             "want: compute_mode=tangential; why: tier has no other consumer")
-    if "sigma_w_qp_window_ev" in named and params["sigma_w_accuracy"] != "optical":
-        raise ValueError("sigma_w_qp_window_ev requires sigma_w_accuracy = optical")
-    if params["sigma_w_accuracy"] == "optical":
+    if "sigma_w_qp_window_ev" in named and params["sigma_w_accuracy"] not in ("optical", "ordered_optical"):
+        raise ValueError("sigma_w_qp_window_ev requires sigma_w_accuracy = optical or ordered_optical")
+    if params["sigma_w_accuracy"] in ("optical", "ordered_optical"):
         parse_w_qp_window_ev(params["sigma_w_qp_window_ev"])
     if "sigma_w_support_sites_ev" in named and model != "tangential":
         raise ValueError(

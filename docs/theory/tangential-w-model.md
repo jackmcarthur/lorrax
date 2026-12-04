@@ -829,3 +829,24 @@ At a momentum equal to its negative modulo a reciprocal vector, the code first c
 Find the smallest whole-eigenspace prefix of $X$ containing 99.9% of its trace at each momentum. The largest resulting total pole count sets the common array width. Fill that width at each momentum with complete eigenspaces, project the far-pole Hamiltonian into their span and diagonalize it. Each momentum gets a positive real-pole expansion in the ordinary file format. The absolute change to the positive branch of the fitted interaction at transfer energies with real part at most $L$ is bounded in operator norm by twice the sum of the omitted eigenvalues of $X$. The fraction of trace alone has no units of quasiparticle energy.
 
 In one-shot AgI with 1,398 centroids, 26 sampled frequencies and 337–338 delivered poles gave 3.58 meV mean absolute error against contour deformation over the 822 levels in this window. At 0.25 eV broadening the 95th percentile was 4.70 meV and the maximum was 5.28 meV. Larger energy windows, metallic screening, and imaginary self-energies require independent qualification. Time-reversal-broken charge screening needs the signed construction in section 6.
+
+### Ordered optical screening on an explicit physical q grid
+
+The research deck setting `sigma_w_accuracy = ordered_optical` retains the compact
+acquisition over all electronic states that read Σ. The optional
+`sigma_w_qp_window_ev = -2.5:2.5` gives the desired optical interval relative
+to the Fermi reference. A two-eV incidence weight on the measured positive
+imaginary support conditions the ordered Hermitian Gram before its capped
+$2N_\mu$ parent solve. Each parent is then projected as it leaves the Ritz
+stage. The optical space retains up to $N_\mu$ columns including unmodified
+near poles. The projected equal retarded/advanced exterior Gram supplies the
+orthogonal complement up to $\lfloor 3N_\mu/2\rfloor$ positive poles.
+Whole-multiplet cuts must deliver the common width on every physical q.
+
+Before the normal writer and restart registration, the constructor combines
+each positive q branch with the conjugated positive branch at its physical
+−q. It evaluates passivity, held W and its derivative, and the full M1/M3
+defects on this delivered pair. Each receipt preserves the original parent
+measurements. This route currently requires an explicit full q grid in the
+physical centroid gauge. A reduced source star requires transport of its
+spatial factors before it can enter the same check.
