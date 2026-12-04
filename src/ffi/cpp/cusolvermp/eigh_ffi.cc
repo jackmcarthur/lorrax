@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <sstream>
 
 #include <cuda_runtime.h>
@@ -134,22 +135,23 @@ static ffi::Error EighImpl(
     cusolverStatus_t mp_st = CUSOLVER_STATUS_SUCCESS;
     if (prof) LORRAX_GPU_CHECK(cudaEventRecord(ev[3], ctx->stream));
 
-    // Device workspace from XLA's scratch pool, i.e. inside XLA's reserved
-    // pool.  cuSOLVERMp's own internals (NCCL, handles, the context's
-    // grow-only workspace) allocate outside it: up to 4.72 GB/rank at P4.
-    // At fraction 0.89 a 40 GB card leaves 0.11 x 42.4 = 4.66 GB outside
-    // the reservation, so those bytes fit only because the driver releases
-    // idle reserved memory to them on demand (docs/environment/overview.md
-    // §2.1).  What never fits is XLA's LIVE bytes plus these.
+    // Reuse ctx's high-water-mark persistent device workspace (up to 2 GiB) so
+    // cuSOLVERMp / NCCL sees a stable device pointer across calls and avoids
+    // per-call VMM window re-registration (cuMemExport/Import/SetAccess).  Fall
+    // back to XLA's ScratchAllocator for oversize solves or when outside-pool
+    // memory is tight.
     const size_t scratch_bytes = eigh_scratch_bytes(d_ws_bytes);
-    auto ws_opt = scratch.Allocate(scratch_bytes);
-    if (!ws_opt.has_value()) {
-        std::ostringstream os;
-        os << "eigh: XLA scratch allocator failed to provide "
-           << scratch_bytes << " bytes";
-        return ffi::Error(ffi::ErrorCode::kResourceExhausted, os.str());
+    void* d_workspace = nullptr;
+    if (!try_ensure_device_workspace(ctx, scratch_bytes, &d_workspace)) {
+        auto ws_opt = scratch.Allocate(scratch_bytes);
+        if (!ws_opt.has_value()) {
+            std::ostringstream os;
+            os << "eigh: XLA scratch allocator failed to provide "
+               << scratch_bytes << " bytes";
+            return ffi::Error(ffi::ErrorCode::kResourceExhausted, os.str());
+        }
+        d_workspace = *ws_opt;
     }
-    void* d_workspace = *ws_opt;
     // input_output_aliases={0: 2} makes the destroyed-operand result the input
     // buffer itself; the copy below runs only if a caller bound them apart.
     if (static_cast<const void*>(d_operand) != static_cast<const void*>(d_A)) {
@@ -158,15 +160,11 @@ static ffi::Error EighImpl(
                                          cudaMemcpyDeviceToDevice, ctx->stream));
     }
 
-    // Host workspace stays on Ctx (scratch is device-only).
-    if (h_ws_bytes > ctx->h_workspace_bytes) {
-        if (ctx->h_workspace) std::free(ctx->h_workspace);
-        ctx->h_workspace = std::malloc(h_ws_bytes);
-        if (!ctx->h_workspace) {
-            return ffi::Error(ffi::ErrorCode::kInternal,
-                              "malloc(host_workspace) failed");
-        }
-        ctx->h_workspace_bytes = h_ws_bytes;
+    // Persistent high-water-mark host workspace on Ctx (scratch is device-only).
+    try {
+        ensure_workspace(ctx, 0, h_ws_bytes);
+    } catch (const std::exception& ex) {
+        return ffi::Error(ffi::ErrorCode::kResourceExhausted, ex.what());
     }
 
     // The status reports API errors only; a STEDC failure is in d_info (info.h).

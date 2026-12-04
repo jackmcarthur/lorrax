@@ -2113,12 +2113,6 @@ def initialize_communicator_stack(*, platform: str = "gpu",
     6. :func:`common.collectives.prepare_mesh` -- the run's mesh, then
        ``warm_mesh_cliques`` (CPU/MPI) and ``nccl_warmup`` (GPU/NCCL).
        Collective: every rank must reach it.  Needs (4) and (5).
-    6b. :func:`_enforce_required_ffi` -- each gate's :meth:`ffi.gate.Gate.enforce`
-       runs against the fresh mesh, so a missing or unloadable FFI library
-       refuses AT STARTUP, naming the ``.so`` and the fix, instead of at
-       the first kernel factory mid-run; an explicit ``=0`` either refuses
-       (deleted duplicate) or announces the uncertified opt-out here.
-       Needs (6): the refusal/announce vocabulary is mesh-platform-aware.
     7. ``ensure_jax_compile_cache`` -- needs ``jax.process_count()`` from
        (4)/(5), and its P>1 agreement layer rides the coordination service
        that (4) started.  Deliberately AFTER (6): the clique warm-up's jit
@@ -2128,6 +2122,11 @@ def initialize_communicator_stack(*, platform: str = "gpu",
        The exact-line PJRT stderr filter is installed immediately afterward:
        it removes only OpenXLA's upstream-deleted executable-version notice,
        while the compile cache and all compatibility checks remain live.
+    7a. :func:`_enforce_required_ffi` -- each gate's :meth:`ffi.gate.Gate.enforce`
+       runs against the fresh mesh AFTER ``ensure_jax_compile_cache`` so any
+       startup FFI probe JIT rides the persistent compile cache instead of
+       cold-compiling on every warm run, and still refuses AT STARTUP for a
+       missing or unloadable FFI library (before physics or env freeze).
     7b. :mod:`runtime.vendor_kernels` -- the leg's vendor first-use policy:
        its content-keyed kernel stores (rocFFT on ROCM) before the first FFT,
        with no asynchronous BLAS work. The preload already completed at
@@ -2201,8 +2200,6 @@ def initialize_communicator_stack(*, platform: str = "gpu",
     # -- 6 ------------------------------------------------------------------
     from common.collectives import prepare_mesh
     mesh = prepare_mesh(axis_names=tuple(axis_names), print_fn=say)
-    # -- 6b -----------------------------------------------------------------
-    _enforce_required_ffi(mesh, announce=debug_print_enabled())
     _t_mesh = time.perf_counter()
     # -- 7 ------------------------------------------------------------------
     cache_error = None
@@ -2228,6 +2225,11 @@ def initialize_communicator_stack(*, platform: str = "gpu",
         # the failure and leave fd 2 completely unmodified.
         say(f"  [runtime] exact PJRT notice filter unavailable "
             f"({type(exc).__name__}: {exc}); stderr is unfiltered")
+    # -- 7a -----------------------------------------------------------------
+    # Run FFI gate enforcement AFTER ensure_jax_compile_cache() so startup
+    # probe JITs ride the persistent compile cache (and before step 7b freezes
+    # the process environment).
+    _enforce_required_ffi(mesh, announce=debug_print_enabled())
     # -- 7b -----------------------------------------------------------------
     try:
         from .vendor_kernels import arm_runtime_kernel_stores

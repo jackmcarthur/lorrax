@@ -588,11 +588,15 @@ def pool_gram_spectrum(S_q0, mesh_xy, mu_logical: int) -> np.ndarray:
     """
     import distrib_la as dla
     from common.collectives import gather_to_host
+    from common.gpu_utils import shared_device_room
 
     M = int(S_q0.shape[-1])
     n_pad = M - int(mu_logical)
     stack = _face_stack_of(mesh_xy)(S_q0)
-    w, _ = dla.plan("eigh", mesh_xy, n=M).batched(stack)
+    w, _ = dla.plan(
+        "eigh", mesh_xy, n=M,
+        budget_bytes=shared_device_room("downfold pool Gram eigh"),
+    ).batched(stack)
     ev = np.asarray(gather_to_host(w), dtype=np.float64).reshape(-1)[:M]
     if n_pad:
         live = np.sort(np.argsort(np.abs(ev), kind="stable")[n_pad:])
@@ -612,12 +616,35 @@ def _face_stack_of(mesh_xy):
 
 @lru_cache(maxsize=None)
 def _diag_max_of(mesh_xy):
-    """``max Re diag(A)`` of a face, replicated — one program per mesh."""
-    @partial(jax.jit, out_shardings=NamedSharding(mesh_xy, P()))
-    def _diag_max(a):
-        return jnp.max(jnp.real(jnp.diagonal(a)))
+    """``max Re diag(A)`` of a face, replicated — sharded extraction without matrix gather."""
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    if px == py:
+        def _local_max(a_loc):
+            ix = jax.lax.axis_index("x")
+            iy = jax.lax.axis_index("y")
+            loc = jnp.where(
+                ix == iy,
+                jnp.max(jnp.real(jnp.diagonal(a_loc))),
+                jnp.asarray(-jnp.inf, dtype=jnp.float64),
+            )
+            return jax.lax.pmax(loc, ("x", "y"))
+    else:
+        def _local_max(a_loc):
+            ix = jax.lax.axis_index("x")
+            iy = jax.lax.axis_index("y")
+            nr, nc = a_loc.shape
+            r = ix * nr + jnp.arange(nr, dtype=jnp.int32)[:, None]
+            c = iy * nc + jnp.arange(nc, dtype=jnp.int32)[None, :]
+            diag_vals = jnp.where(
+                r == c, jnp.real(a_loc), jnp.asarray(-jnp.inf, dtype=jnp.float64))
+            return jax.lax.pmax(jnp.max(diag_vals), ("x", "y"))
 
-    return _diag_max
+    smap = jax.shard_map(
+        _local_max, mesh=mesh_xy, in_specs=P("x", "y"), out_specs=P(),
+        check_vma=False)
+    return jax.jit(
+        smap, in_shardings=NamedSharding(mesh_xy, P("x", "y")),
+        out_shardings=NamedSharding(mesh_xy, P()))
 
 
 # ---------------------------------------------------------------------------
@@ -1084,9 +1111,11 @@ def select_cur_centroids(
             _oid, NamedSharding(mesh_xy, P(select_axis)))
     piv, _L, rank, _d_final, _d_taken, _trR, psd_info = select_step(
         G_rows, orbit_id_jax, active_init)
-    piv_np = np.asarray(jax.device_get(piv))
-    psd_host = (float(np.asarray(psd_info[0])), int(np.asarray(psd_info[1])),
-                int(np.asarray(psd_info[2])))
+    piv_h, rank_h, psd_h = jax.device_get((piv, rank, psd_info))
+    piv_np = np.asarray(piv_h)
+    rank = int(np.asarray(rank_h))
+    psd_host = (float(np.asarray(psd_h[0])), int(np.asarray(psd_h[1])),
+                int(np.asarray(psd_h[2])))
 
     if orbit_id is None:
         # POINT GRANULARITY — the historical path, taken when no source map
@@ -1734,10 +1763,11 @@ def epsilon_w(W_L, S_LL, W_S, S_SS, mesh_xy, *, axes=("x", "y")):
 
     Returns ``(eps_w, norm2_L, norm2_S)``, all ``(nq,)`` host arrays.
     """
-    n2_L = np.asarray(jax.device_get(observable_norm2(W_L, S_LL, mesh_xy,
-                                                      axes=axes)))
-    n2_S = np.asarray(jax.device_get(observable_norm2(W_S, S_SS, mesh_xy,
-                                                      axes=axes)))
+    n2_L_dev = observable_norm2(W_L, S_LL, mesh_xy, axes=axes)
+    n2_S_dev = observable_norm2(W_S, S_SS, mesh_xy, axes=axes)
+    n2_L_h, n2_S_h = jax.device_get((n2_L_dev, n2_S_dev))
+    n2_L = np.asarray(n2_L_h)
+    n2_S = np.asarray(n2_S_h)
     with np.errstate(divide="ignore", invalid="ignore"):
         ratio = np.where(n2_L > 0.0, n2_S / np.where(n2_L > 0.0, n2_L, 1.0),
                          np.nan)
@@ -1857,6 +1887,7 @@ def stream_transfer(S_LL, S_SS, S_cross, tensors, mesh_xy, *, rcond: float,
     n2 = {n: (np.full(n_q, np.nan), np.full(n_q, np.nan)) for n in names}
     g0_S = None
 
+    pending_norms = []
     for q0 in starts:
         q0j = jnp.int32(q0)
         S_SS_t = take(S_SS, q0j)
@@ -1869,10 +1900,11 @@ def stream_transfer(S_LL, S_SS, S_cross, tensors, mesh_xy, *, rcond: float,
             A_t = take(A, q0j)
             A_S = project(A_t, *ops)
             if name in names:
-                e, nL, nS = epsilon_w(A_t, S_LL_t, A_S, S_SS_t, mesh_xy)
-                eps[name][q0:q0 + width] = e
-                n2[name][0][q0:q0 + width] = nL
-                n2[name][1][q0:q0 + width] = nS
+                pending_norms.append((
+                    name, q0,
+                    observable_norm2(A_t, S_LL_t, mesh_xy),
+                    observable_norm2(A_S, S_SS_t, mesh_xy),
+                ))
             del A_t
             small[name] = put(small[name], A_S, q0j)
         T = put(T, to_face(T_x), q0j)
@@ -1881,6 +1913,18 @@ def stream_transfer(S_LL, S_SS, S_cross, tensors, mesh_xy, *, rcond: float,
         reports[q0:q0 + width] = rep_t
         ev[q0:q0 + width] = ev_t
         del T_x, T_y, ops, S_SS_t, S_LL_t
+    # One batched end-of-loop device_get for all per-tile residual norms.
+    if pending_norms:
+        pulled = jax.device_get([(nL_d, nS_d) for _, _, nL_d, nS_d in pending_norms])
+        for (name, q0, _, _), (nL_h, nS_h) in zip(pending_norms, pulled):
+            nL = np.asarray(nL_h)
+            nS = np.asarray(nS_h)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                ratio = np.where(nL > 0.0, nS / np.where(nL > 0.0, nL, 1.0), np.nan)
+            e = np.sqrt(np.maximum(0.0, 1.0 - ratio))
+            eps[name][q0:q0 + width] = e
+            n2[name][0][q0:q0 + width] = nL
+            n2[name][1][q0:q0 + width] = nS
     return {"small": small, "T": T, "reports": reports, "ev": ev,
             "eps": eps, "norms": n2, "g0_S": g0_S,
             "width": width, "n_tiles": len(starts)}

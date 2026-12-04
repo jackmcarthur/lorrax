@@ -77,6 +77,7 @@ namespace lorrax_ffi::cusolvermp_batched_solve_lu {
 namespace ffi = ::xla::ffi;
 using lorrax_ffi::cusolvermp::LorraxCusolverMpCtx;
 using lorrax_ffi::cusolvermp::ensure_workspace;
+using lorrax_ffi::cusolvermp::try_ensure_device_workspace;
 namespace mp = lorrax_ffi::cusolvermp::mp;
 
 static ffi::Error cross_stream_wait_pooled(cudaStream_t waiter,
@@ -338,8 +339,9 @@ static ffi::Error BatchedSolveLuImpl(
                     double(d_ws_f), double(d_ws_s));
 
     // All device temporaries (pivots, per-call info slots, and SEPARATE getrf/getrs
-    // workspaces — sharing one workspace buffer gave wrong answers on 2D grids) come
-    // from XLA's ScratchAllocator inside the GPU pool (zero blocking cudaMalloc/cudaFree).
+    // workspaces — sharing one workspace buffer gave wrong answers on 2D grids) reuse
+    // ctx's persistent high-water-mark device workspace up to 2 GiB (avoiding per-call
+    // NCCL VMM window re-registration), falling back to XLA's ScratchAllocator above cap.
     const int64_t n_slots = nq * (1 + n_chunks);
     const size_t ipiv_bytes = nq > 0 ? static_cast<size_t>(nq) * ipiv_slice * sizeof(int64_t) : 0;
     const size_t info_bytes = n_slots > 0 ? static_cast<size_t>(2 * n_slots) * sizeof(int) : 0;
@@ -353,15 +355,19 @@ static ffi::Error BatchedSolveLuImpl(
     void* d_ws_f_buf = nullptr;
     void* d_ws_s_buf = nullptr;
     if (total_dev > 0) {
-        auto ws_opt = scratch.Allocate(total_dev);
-        if (!ws_opt.has_value()) {
-            std::ostringstream os;
-            os << "cuSOLVERMp LU: XLA scratch allocator failed to provide " << total_dev
-               << " bytes (n=" << n << ", nrhs=" << nrhs << ", blocks " << mb_a << "x" << nb_a
-               << ", getrs chunk " << chunk_cols << " local columns, rank " << ctx->rank << ")";
-            return ffi::Error(ffi::ErrorCode::kResourceExhausted, os.str());
+        void* dev_buf = nullptr;
+        if (!try_ensure_device_workspace(ctx, total_dev, &dev_buf)) {
+            auto ws_opt = scratch.Allocate(total_dev);
+            if (!ws_opt.has_value()) {
+                std::ostringstream os;
+                os << "cuSOLVERMp LU: XLA scratch allocator failed to provide " << total_dev
+                   << " bytes (n=" << n << ", nrhs=" << nrhs << ", blocks " << mb_a << "x" << nb_a
+                   << ", getrs chunk " << chunk_cols << " local columns, rank " << ctx->rank << ")";
+                return ffi::Error(ffi::ErrorCode::kResourceExhausted, os.str());
+            }
+            dev_buf = *ws_opt;
         }
-        char* base = static_cast<char*>(*ws_opt);
+        char* base = static_cast<char*>(dev_buf);
         if (ipiv_bytes > 0) d_ipiv = reinterpret_cast<int64_t*>(base);
         if (info_bytes > 0) d_infos = reinterpret_cast<int*>(base + ipiv_aligned);
         if (d_ws_f > 0) d_ws_f_buf = base + ipiv_aligned + info_aligned;
@@ -489,14 +495,18 @@ static ffi::Error BatchedGetrfImpl(
     void* d_work = nullptr;
     int* d_infos = nullptr;
     if (work_aligned + info_bytes > 0) {
-        auto ws_opt = scratch.Allocate(work_aligned + info_bytes);
-        if (!ws_opt.has_value()) {
-            std::ostringstream os;
-            os << "cuSOLVERMp getrf: XLA scratch allocator failed to provide "
-               << (work_aligned + info_bytes) << " bytes (n=" << n << ")";
-            return ffi::Error(ffi::ErrorCode::kResourceExhausted, os.str());
+        void* dev_buf = nullptr;
+        if (!try_ensure_device_workspace(ctx, work_aligned + info_bytes, &dev_buf)) {
+            auto ws_opt = scratch.Allocate(work_aligned + info_bytes);
+            if (!ws_opt.has_value()) {
+                std::ostringstream os;
+                os << "cuSOLVERMp getrf: XLA scratch allocator failed to provide "
+                   << (work_aligned + info_bytes) << " bytes (n=" << n << ")";
+                return ffi::Error(ffi::ErrorCode::kResourceExhausted, os.str());
+            }
+            dev_buf = *ws_opt;
         }
-        char* base = static_cast<char*>(*ws_opt);
+        char* base = static_cast<char*>(dev_buf);
         if (d_ws > 0) d_work = base;
         if (info_bytes > 0) {
             d_infos = reinterpret_cast<int*>(base + work_aligned);
@@ -587,14 +597,18 @@ static ffi::Error BatchedGetrsImpl(
     void* d_work = nullptr;
     int* d_infos = nullptr;
     if (work_aligned + info_bytes > 0) {
-        auto ws_opt = scratch.Allocate(work_aligned + info_bytes);
-        if (!ws_opt.has_value()) {
-            std::ostringstream os;
-            os << "cuSOLVERMp getrs: XLA scratch allocator failed to provide "
-               << (work_aligned + info_bytes) << " bytes (n=" << n << ", nrhs=" << nrhs << ")";
-            return ffi::Error(ffi::ErrorCode::kResourceExhausted, os.str());
+        void* dev_buf = nullptr;
+        if (!try_ensure_device_workspace(ctx, work_aligned + info_bytes, &dev_buf)) {
+            auto ws_opt = scratch.Allocate(work_aligned + info_bytes);
+            if (!ws_opt.has_value()) {
+                std::ostringstream os;
+                os << "cuSOLVERMp getrs: XLA scratch allocator failed to provide "
+                   << (work_aligned + info_bytes) << " bytes (n=" << n << ", nrhs=" << nrhs << ")";
+                return ffi::Error(ffi::ErrorCode::kResourceExhausted, os.str());
+            }
+            dev_buf = *ws_opt;
         }
-        char* base = static_cast<char*>(*ws_opt);
+        char* base = static_cast<char*>(dev_buf);
         if (d_ws > 0) d_work = base;
         if (info_bytes > 0) {
             d_infos = reinterpret_cast<int*>(base + work_aligned);

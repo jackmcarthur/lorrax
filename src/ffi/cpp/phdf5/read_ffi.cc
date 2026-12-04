@@ -1311,10 +1311,15 @@ static void for_each_union_run(const std::vector<hsize_t>& shape, int wax,
 //   3. Inside the task, chunk c's copies are issued only after the event
 //      recorded behind chunk c-1's copies has completed, so the H5Dread of
 //      chunk c+1 never fills the half that a copy is still reading.
-//   4. At the end the task records ``h2d_event`` again and syncs
-//      before firing the Promise, so when downstream XLA reads
-//      ``d_dst`` the H2D is already complete.
+//   4. At the end the task records ``h2d_event`` on ``ctx->stream`` and
+//      enqueues a non-blocking ``stream_wait_event(xla_stream, h2d_event, 0)``
+//      before firing the Promise (mirroring ``stage_host_to_output``), so
+//      downstream XLA ops on ``xla_stream`` wait on-device without stalling
+//      the host executor.  ``PinnedBufSettler`` then drains ``h2d_event``
+//      and retires oversize ``pinned_buf`` on this worker thread after the
+//      Promise has already fired.
 static void async_read_kchunk_union_worker(
+    LRX_STREAM_PARAM
     PhdfCtx* ctx,
     hid_t ds_id,
     hid_t native_type,
@@ -1535,6 +1540,8 @@ static void async_read_kchunk_union_worker(
         ~PinnedBufSettler() {
 #if LRX_LEG_DEVICE
             if (*in_flight) (void)lrx::gpu::event_synchronize(ctx->h2d_event);
+#else
+            (void)in_flight;
 #endif
             settle_pinned_buf(ctx);
         }
@@ -1717,14 +1724,25 @@ static void async_read_kchunk_union_worker(
                                std::memory_order_relaxed);
     }
 
-    // The Promise fires only once every copy (and the pad memset) is on the
-    // device, so downstream XLA ops read a complete ``d_dst``.
+    // Order downstream XLA ops on xla_stream behind every copy (and the pad
+    // memset) on ctx->stream WITHOUT stalling the Promise on H2D completion
+    // (mirrors ReadImpl::stage_host_to_output).  PinnedBufSettler runs after
+    // promise.SetAvailable() on this background worker thread to drain
+    // ctx->h2d_event and safely retire oversize ctx->pinned_buf off XLA's
+    // critical path.
 #if LRX_LEG_DEVICE
-    (void)lrx::gpu::event_record(ctx->h2d_event, ctx->stream);
-    (void)lrx::gpu::event_synchronize(ctx->h2d_event);
-    copies_in_flight = false;
+    {
+        lrx::gpu::Error fe = lrx::gpu::event_record(ctx->h2d_event, ctx->stream);
+        if (fe == lrx::gpu::kSuccess)
+            fe = lrx::gpu::stream_wait_event(xla_stream, ctx->h2d_event, 0);
+        if (fe != lrx::gpu::kSuccess) {
+            fail_task(ffi::ErrorCode::kInternal,
+                std::string("phdf5 read_kchunk_union: " LRX_GPU_API " h2d fence failed: ") +
+                lrx::gpu::error_string(fe));
+            return;
+        }
+    }
 #endif
-    settle_pinned_buf(ctx);
     auto t_h2d = now();
 
     if (do_time && ctx->rank == 0) {
@@ -1955,6 +1973,9 @@ static ffi::Future ReadKchunkUnionDispatch(
     ffi::Promise promise;
     ffi::Future future(promise);
     auto task = [ctx,
+#if LRX_LEG_DEVICE
+                 xla_stream,
+#endif
                  ds_id,
                  native_type,
                  d_dst = A_out->untyped_data(),
@@ -1967,6 +1988,7 @@ static ffi::Future ReadKchunkUnionDispatch(
                  promise = std::move(promise)]() mutable
     {
         async_read_kchunk_union_worker(
+            LRX_STREAM_ARG
             ctx, ds_id, native_type, d_dst, element_size,
             std::move(offsets), std::move(counts),
             std::move(per_rank_max), std::move(sharded), kax,

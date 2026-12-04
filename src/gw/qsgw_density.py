@@ -369,7 +369,17 @@ def symmetrise_density(rho_r, sym_perm):
     grid = rho.shape
     perm = jnp.asarray(sym_perm, dtype=jnp.int32)
     flat = rho.reshape(-1)
-    return (jnp.mean(flat[perm], axis=0)).reshape(grid)
+    n_sym = int(perm.shape[0])
+    if n_sym == 0:
+        return jnp.full(grid, jnp.nan, dtype=jnp.float64)
+
+    # Accumulate via lax.scan so peak memory stays O(N_r) instead of O(n_sym * N_r).
+    def _accum(acc, p_s):
+        return acc + flat[p_s], None
+
+    total, _ = jax.lax.scan(
+        _accum, jnp.zeros_like(flat), perm, unroll=1)
+    return (total / float(n_sym)).reshape(grid)
 
 
 #: Electrons per cell the density may leave out of a band cut.  ONE budget
@@ -1279,8 +1289,10 @@ def distributed_eigh_bands(H, *, mesh: Mesh,
         j = np.arange(nb_pad)[None, :]
         on_pad_diag = ((i == j) & (i >= nb))[None]
         H_j = jnp.where(on_pad_diag, sentinel[:, None, None], H_j)
+    from common.gpu_utils import shared_device_room
     plan = distrib_la.plan("eigh", mesh, backend=distrib_la_backend, n=nb_pad,
-                           batched_route=distrib_la_batched_route)
+                           batched_route=distrib_la_batched_route,
+                           budget_bytes=shared_device_room("sc.eigh"))
     E, U = plan.batched(H_j)
     if plan.batch_in_sharding is not None:
         U = distrib_la.ensure_sharding(U, plan.batch_in_sharding)

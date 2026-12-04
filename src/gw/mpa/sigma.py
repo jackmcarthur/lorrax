@@ -602,7 +602,7 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
     ``stage`` prefixes this call's capacity-ledger stage names, which are
     unique per map.
     """
-    _band_fence('tau.synthesis_plan', sync_ranks=True)
+    _band_fence('tau.synthesis_plan', sync_ranks=timing.stage_sync())
     with timing.section('tau.synthesis_plan'):
         from file_io.tangential_store import face_width, read_tangential_faces
         from .sector_sigma import _placer, _zeros
@@ -716,7 +716,7 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
             panels.append(dict(span=(lo, hi), get_kernel=get_kernel,
                                identity=identity, static=static, count=count))
         schedule["native_gemm_workspace_bytes_per_rank"] = native_workspace
-    _band_fence('tau.factor_read', sync_ranks=True)
+    _band_fence('tau.factor_read', sync_ranks=timing.stage_sync())
     with timing.section('tau.factor_read'):
         capacity = getattr(meta, "tangential_capacity", None)
         # The stages live beside this Σ call, as the admitted schedule named them.
@@ -1677,7 +1677,7 @@ def _integrate_sigma_batches(
     # None``), which is never fenced whatever a harness has installed.
     synthesis = w_synthesis is not None
     fence = _band_fence if synthesis else _unfenced
-    fence('tau.setup', sync_ranks=True)
+    fence('tau.setup', sync_ranks=timing.stage_sync())
     with timing.section('tau.setup'):
         s = wfns.slices
         sigma_axis = sigma_band_axis(
@@ -1888,7 +1888,7 @@ def _integrate_sigma_batches(
                 if synthesis else _batch_rows(row, batch))
             if selected is None:
                 continue
-            fence('tau.window_arguments', sync_ranks=True)
+            fence('tau.window_arguments', sync_ranks=timing.stage_sync())
             with timing.section('tau.window_arguments'):
                 win = row.window
                 weight = getattr(row, "band_weight", None)
@@ -2008,7 +2008,7 @@ def _integrate_sigma_batches(
                     row_kernel, tau_arguments, win.nodes.t,
                     win.nodes.alpha, compile_only=True, **window_options)
             if not sweep_started:
-                fence('tau.initial_compile_and_probe', sync_ranks=True)
+                fence('tau.initial_compile_and_probe', sync_ranks=timing.stage_sync())
                 with timing.section('tau.initial_compile_and_probe'):
                     # Every window program this plan runs (one per W orientation its
                     # branches read, :meth:`WSynthesis.branch_orientation`), compiled
@@ -2049,7 +2049,7 @@ def _integrate_sigma_batches(
                     antihermitian=window_options["antihermitian"],
                     overlap=window_options["overlap"])
             else:
-                fence('tau.window_setup', sync_ranks=True)
+                fence('tau.window_setup', sync_ranks=timing.stage_sync())
                 with timing.section('tau.window_setup'):
                     t_nodes = np.asarray(
                         jax.device_get(win.nodes.t), np.complex128)
@@ -2071,7 +2071,7 @@ def _integrate_sigma_batches(
         gc.collect()
     progress.finish()
 
-    fence('tau.finalize', sync_ranks=True)
+    fence('tau.finalize', sync_ranks=timing.stage_sync())
     with timing.section('tau.finalize'):
         def finish(total):
             """One accumulator's fold -> the result's Sigma object."""
@@ -2980,7 +2980,7 @@ def compute_sigma_c_mpa_omega_grid(
                     f"{window['runtime_noise_budget']:.6g}")
         with timing.section("sigma.tau_sweep"):
             if tangential:
-                _band_fence('tau.synthesis_setup', sync_ranks=True)
+                _band_fence('tau.synthesis_setup', sync_ranks=timing.stage_sync())
                 with timing.section('tau.synthesis_setup'):
                     synthesis = (_tangential_w_synthesis(
                         reader, meta, ledger, frequencies, schedule, mesh_xy=mesh_xy,
