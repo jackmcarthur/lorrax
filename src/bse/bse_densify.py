@@ -1341,9 +1341,10 @@ def _position_from_velocity_rule(v, e, n_val, *, rule, gap_ry):
 
 @jax.jit
 def _batched_herm_eigh(f_win):
-    """Batched Hermitian eigendecomposition over the leading q axis via ``jax.vmap(jnp.linalg.eigh)``."""
+    """Batched Hermitian eigendecomposition over the leading q axis via ``distrib_la.eigh_local``."""
+    from distrib_la import eigh_local
     fq = 0.5 * (f_win + jnp.conj(jnp.swapaxes(f_win, -1, -2)))
-    return jax.vmap(jnp.linalg.eigh)(fq)
+    return jax.vmap(eigh_local)(fq)
 
 
 @partial(jax.jit, static_argnames=("n_val", "rule"))
