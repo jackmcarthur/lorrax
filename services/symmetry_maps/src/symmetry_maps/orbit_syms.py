@@ -1702,7 +1702,7 @@ def resolve_qgrid_symmetry(
             sym_matrices=S,
             translations=(np.asarray(tnp) if tnp is not None
                           else np.asarray(tau) * (2.0 * np.pi)),
-            fft_grid=grid.astype(np.int32),
+            lattice=grid.astype(np.int32),
             validate=True,
             extend_trs=extend_trs,
             required_rows=required_rows,
