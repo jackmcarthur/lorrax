@@ -45,6 +45,7 @@ Public surface
 from __future__ import annotations
 
 from contextlib import ExitStack
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -293,6 +294,14 @@ def _compute_tt_head_tensor(
         dtype=np.float64)
 
 
+#: Bounded cache of per-q v(q+G) tile builders keyed on geometry + tile indices,
+#: and a tiny shared cache of the full 3x3 transverse projector evaluation per
+#: (geometry, q_irr_frac, gvec_components) so the 6 TT tiles compute v(q+G) and
+#: P^T(K) ONCE per batch instead of 6 times.
+_TILE_BUILDER_CACHE: dict = {}
+_TT_PROJECTOR_CACHE: dict = {}
+
+
 def _make_per_q_v_builder_for_tile(
     *,
     mu_L: int, nu_L: int,
@@ -370,6 +379,8 @@ def _make_per_q_v_builder_for_tile(
         from vcoul import COULOMB_GAUGE_TT_SIGN, transverse_projector
         tt_metric_sign = float(COULOMB_GAUGE_TT_SIGN)
     bvec_f = np.asarray(bvec, dtype=np.float64)
+    bdot_f = None if bdot is None else np.asarray(bdot, dtype=np.float64)
+    U_f = None if current_U is None else np.asarray(current_U)
 
     _tt_correction_value = None
     if tt_head_correction and not is_CC:
@@ -383,8 +394,8 @@ def _make_per_q_v_builder_for_tile(
                  bvec=bvec_f, cell_volume=cell_volume, sys_dim=sys_dim, kgrid=kgrid))
         if T.shape != (3, 3):
             raise ValueError(f"TT head tensor must be 3x3, got {T.shape}")
-        if current_U is not None:
-            T = current_U @ T @ current_U.conj().T
+        if U_f is not None:
+            T = U_f @ T @ U_f.conj().T
         # Bare (T) -> the same "v(q+G)/Ω_cell already applied" convention
         # compute_v_q_per_G's output carries (vcoul.base.CoulombKernel's
         # own Protocol docstring) — divide by cell_volume ONCE, here, not
@@ -392,26 +403,66 @@ def _make_per_q_v_builder_for_tile(
         # bare, matching minibz_average/minibz_moment_tensor).
         _tt_correction_value = complex(T[i, j] / float(cell_volume))
 
+    geom_key = (
+        bvec_f.tobytes(), float(cell_volume), int(sys_dim),
+        None if vcoul_cutoff_ry is None else float(vcoul_cutoff_ry),
+        None if bdot_f is None else bdot_f.tobytes(), float(eps_K2),
+        None if U_f is None else (U_f.dtype.str, U_f.tobytes()),
+        v_head_fn,
+    )
+    builder_key = (int(mu_L), int(nu_L), geom_key, _tt_correction_value)
+    try:
+        cached_builder = _TILE_BUILDER_CACHE.get(builder_key)
+    except TypeError:
+        cached_builder = None
+        builder_key = None
+    if cached_builder is not None:
+        return cached_builder
+
     def builder(q_irr_frac, gvec_components):
-        v = compute_v_q_per_G(
-            q_irr_frac, gvec_components,
-            bvec=bvec_f, cell_volume=cell_volume,
-            sys_dim=sys_dim, vcoul_cutoff_ry=vcoul_cutoff_ry,
-            bdot=bdot, v_head_fn=v_head_fn,
-        )                                                # (n_q, ngkmax) f64
         if is_CC:
+            v = compute_v_q_per_G(
+                q_irr_frac, gvec_components,
+                bvec=bvec_f, cell_volume=cell_volume,
+                sys_dim=sys_dim, vcoul_cutoff_ry=vcoul_cutoff_ry,
+                bdot=bdot_f, v_head_fn=v_head_fn,
+            )                                                # (n_q, ngkmax) f64
             return v.astype(np.complex128)
-        # K_cart[q, a, g] = sum_b bvec[b, a] · (q + G)[q, b, g]
-        qG_frac = (q_irr_frac[:, :, None]
-                    + np.asarray(gvec_components, dtype=np.float64))
-        K_cart = np.einsum('ba,qbg->qag', bvec_f, qG_frac)
-        K2 = np.sum(K_cart * K_cart, axis=1)             # (n_q, ngkmax)
-        is_gamma_slot = K2 <= eps_K2                     # unique (q=Γ,G=0)
-        t = transverse_projector(np.moveaxis(K_cart, 1, -1), K2, eps_K2=eps_K2)
-        if current_U is not None:
-            # The fit basis's kernel U d Uᴴ (channels c = Σ_i U_ci j_i).
-            t = np.einsum('ai,qgik,bk->qgab', current_U, t, current_U.conj())
-        t = t[:, :, i, j]
+        q_arr = np.asarray(q_irr_frac, dtype=np.float64)
+        g_arr = np.asarray(gvec_components, dtype=np.float64)
+        proj_key = (
+            geom_key, q_arr.shape, g_arr.shape,
+            hashlib.blake2b(q_arr.tobytes(), digest_size=16).digest(),
+            hashlib.blake2b(g_arr.tobytes(), digest_size=16).digest(),
+        )
+        try:
+            shared = _TT_PROJECTOR_CACHE.get(proj_key)
+        except TypeError:
+            shared = None
+            proj_key = None
+        if shared is None:
+            v = compute_v_q_per_G(
+                q_irr_frac, gvec_components,
+                bvec=bvec_f, cell_volume=cell_volume,
+                sys_dim=sys_dim, vcoul_cutoff_ry=vcoul_cutoff_ry,
+                bdot=bdot_f, v_head_fn=v_head_fn,
+            )                                                # (n_q, ngkmax) f64
+            # K_cart[q, a, g] = sum_b bvec[b, a] · (q + G)[q, b, g]
+            qG_frac = q_arr[:, :, None] + g_arr
+            K_cart = np.einsum('ba,qbg->qag', bvec_f, qG_frac)
+            K2 = np.sum(K_cart * K_cart, axis=1)             # (n_q, ngkmax)
+            is_gamma_slot = K2 <= eps_K2                     # unique (q=Γ,G=0)
+            t_full = transverse_projector(np.moveaxis(K_cart, 1, -1), K2, eps_K2=eps_K2)
+            if U_f is not None:
+                # The fit basis's kernel U d Uᴴ (channels c = Σ_i U_ci j_i).
+                t_full = np.einsum('ai,qgik,bk->qgab', U_f, t_full, U_f.conj())
+            shared = (v, t_full, is_gamma_slot)
+            if proj_key is not None:
+                if len(_TT_PROJECTOR_CACHE) >= 8:
+                    _TT_PROJECTOR_CACHE.pop(next(iter(_TT_PROJECTOR_CACHE)))
+                _TT_PROJECTOR_CACHE[proj_key] = shared
+        v, t_full, is_gamma_slot = shared
+        t = t_full[:, :, i, j]
         # Assemble the positive transverse-projector weight first so the
         # finite-q body and optional mini-BZ replacement share one, and only
         # one, Coulomb-gauge spatial-metric sign below.  Stored currents use
@@ -422,6 +473,10 @@ def _make_per_q_v_builder_for_tile(
             v_t = np.where(is_gamma_slot, _tt_correction_value, v_t)
         return tt_metric_sign * v_t
 
+    if builder_key is not None:
+        if len(_TILE_BUILDER_CACHE) >= 32:
+            _TILE_BUILDER_CACHE.pop(next(iter(_TILE_BUILDER_CACHE)))
+        _TILE_BUILDER_CACHE[builder_key] = builder
     return builder
 
 
@@ -521,6 +576,34 @@ def _bispinor_tile_spec(mu_L, nu_L, *, zeta_C, zeta_T, use_ibz_C, use_ibz_T,
         use_ibz=use_ibz)
 
 
+@lru_cache(maxsize=8)
+def _cartesian_tt_rotate_kernel(shardings):
+    """Cached JIT for ``U^H V_fit U`` over the six unique TT tiles."""
+    names = UNIQUE_TILES[1:]
+
+    def rotate(u_mat, *V):
+        tiles = dict(zip(names, V))
+
+        def fit_tile(a, b):
+            if a <= b:
+                return tiles[(a, b)]
+            return jnp.conj(jnp.swapaxes(tiles[(b, a)], -1, -2))
+
+        full = {(a, b): fit_tile(a, b) for a in (1, 2, 3) for b in (1, 2, 3)}
+        out = []
+        for i, j in names:
+            acc = None
+            for a in (1, 2, 3):
+                for b in (1, 2, 3):
+                    w = jnp.conj(u_mat[a - 1, i - 1]) * u_mat[b - 1, j - 1]
+                    term = w * full[(a, b)]
+                    acc = term if acc is None else acc + term
+            out.append(acc)
+        return tuple(out)
+
+    return jax.jit(rotate, out_shardings=shardings)
+
+
 def _cartesian_tt_results(results, current_basis_rows):
     """The six TT tiles in the fit basis → Cartesian: V = Uᴴ V_fit U.
 
@@ -534,31 +617,15 @@ def _cartesian_tt_results(results, current_basis_rows):
     U = current_basis_rows
     if U is None:
         return results
-    names = UNIQUE_TILES[1:]
     shardings = tuple(r[0].sharding for r in results)
-
-    def rotate(*V):
-        tiles = dict(zip(names, V))
-
-        def fit_tile(a, b):
-            if a <= b:
-                return tiles[(a, b)]
-            return jnp.conj(jnp.swapaxes(tiles[(b, a)], -1, -2))
-
-        out = []
-        for i, j in names:
-            acc = None
-            for a in (1, 2, 3):
-                for b in (1, 2, 3):
-                    w = complex(np.conj(U[a - 1, i - 1]) * U[b - 1, j - 1])
-                    if w == 0:
-                        continue
-                    term = w * fit_tile(a, b)
-                    acc = term if acc is None else acc + term
-            out.append(acc)
-        return tuple(out)
-
-    V = jax.jit(rotate, out_shardings=shardings)(*(r[0] for r in results))
+    kernel = _cartesian_tt_rotate_kernel(shardings)
+    u_arr = np.asarray(U, dtype=np.complex128)
+    if shardings and isinstance(shardings[0], NamedSharding):
+        from common.collectives import device_put_process_local
+        u_dev = device_put_process_local(u_arr, NamedSharding(shardings[0].mesh, P()))
+    else:
+        u_dev = jnp.asarray(u_arr)
+    V = kernel(u_dev, *(r[0] for r in results))
     return [(v, r[1]) for v, r in zip(V, results)]
 
 
@@ -652,15 +719,29 @@ _RESIDENT_V: dict = {}
 _RESIDENT_GENERATION = [0]
 
 
+@lru_cache(maxsize=16)
+def _reader_carrier_kernel(mesh_xy, n_L: int, n_R: int, c_L: int, c_R: int):
+    """Cached JIT for logical-block clip + zero-pad to carrier extent."""
+    def form(v):
+        return jnp.pad(v[:, :n_L, :n_R], ((0, 0), (0, c_L - n_L), (0, c_R - n_R)))
+    return jax.jit(form, out_shardings=NamedSharding(mesh_xy, P(None, 'x', 'y')))
+
+
+@lru_cache(maxsize=16)
+def _reshard_tile_kernel(mesh_xy, partition_spec):
+    """Cached identity reshard kernel for :meth:`ResidentBispinorV.tile`."""
+    return jax.jit(lambda v: v, out_shardings=NamedSharding(mesh_xy, partition_spec))
+
+
 def _reader_carrier(V, logical, carrier, mesh_xy):
     """``V`` as :class:`file_io.restart_bundle.BispinorVqReader` reads it back
     from the file: the logical ``(n_L, n_R)`` block, zero-filled to the
     reader's carrier extent, at ``P(None,'x','y')``."""
     (n_L, n_R), (c_L, c_R) = logical, carrier
-
-    def form(v):
-        return jnp.pad(v[:, :n_L, :n_R], ((0, 0), (0, c_L - n_L), (0, c_R - n_R)))
-    return jax.jit(form, out_shardings=NamedSharding(mesh_xy, P(None, 'x', 'y')))(V)
+    want = NamedSharding(mesh_xy, P(None, 'x', 'y'))
+    if tuple(V.shape[1:]) == (c_L, c_R) and (n_L, n_R) == (c_L, c_R) and V.sharding == want:
+        return V
+    return _reader_carrier_kernel(mesh_xy, int(n_L), int(n_R), int(c_L), int(c_R))(V)
 
 
 class ResidentBispinorV:
@@ -742,7 +823,7 @@ class ResidentBispinorV:
         want = NamedSharding(mesh_xy, partition_spec)
         if value.sharding == want:
             return value
-        return jax.jit(lambda v: v, out_shardings=want)(value)
+        return _reshard_tile_kernel(mesh_xy, partition_spec)(value)
 
     def digest(self):
         """Content identity, the same string on every rank (collective).

@@ -4,7 +4,7 @@ from __future__ import annotations
 from ffi import _services
 _services.ensure_on_path()
 from distrib_la import mesh_key as _mesh_key
-from functools import partial
+from functools import lru_cache, partial
 from typing import NamedTuple
 
 import jax
@@ -55,6 +55,48 @@ def _spin_capacity(meta) -> float:
                    == 1) else 1.0
 
 
+def _occ_weights_1d(meta, occupation_state=None) -> np.ndarray:
+    """Host ``(nk, nb_sigma)`` float64 occupation vector with full electron-count validation."""
+    if occupation_state is not None:
+        f = np.asarray(occupation_state.f_kn)
+        if np.iscomplexobj(f):
+            raise TypeError("build_Gij requires real occupation weights")
+        f = f.astype(np.float64).reshape(int(meta.nk_tot), -1)
+        if f.shape[1] < int(meta.nb_sigma):
+            raise ValueError(
+                f"build_Gij: occupation state carries {f.shape[1]} bands but "
+                f"the sigma window needs {int(meta.nb_sigma)}.")
+        f_win = f[:, : int(meta.nb_sigma)]
+        n_win = (_spin_capacity(meta)
+                 * float(np.sum(f_win)) / float(meta.nk_tot))
+        n_target = float(occupation_state.n_electrons)
+        if abs(n_win - n_target) > 1.0e-8:
+            raise ValueError(
+                f"build_Gij: the sigma window holds {n_win:.10f} electrons "
+                f"but the occupation state solved for {n_target:.10f}.  The "
+                "Hartree density would be missing weight carried by bands "
+                "outside the window; widen nb_sigma or re-solve.")
+        return np.ascontiguousarray(f_win, dtype=np.float64)
+    if int(meta.nb_sigma) < int(meta.nelec):
+        raise ValueError(
+            f"build_Gij: sigma window has {int(meta.nb_sigma)} bands but the "
+            f"system has {int(meta.nelec)} occupied bands.  The Hartree "
+            f"density would be missing {int(meta.nelec) - int(meta.nb_sigma)} "
+            "occupied bands, which no centroid count can repair.")
+    nocc = min(int(meta.nelec), int(meta.nb_sigma))
+    occ = np.zeros((int(meta.nk_tot), int(meta.nb_sigma)), dtype=np.float64)
+    occ[:, :nocc] = 1.0
+    return occ
+
+
+def _build_occ_kn(meta, mesh_xy: Mesh, occupation_state=None) -> jax.Array:
+    """Compact ``(nk, nb_sigma)`` occupation weights on device (avoids ``O(nb_sigma^2)`` Gij)."""
+    from common.collectives import device_put_process_local
+    return device_put_process_local(
+        _occ_weights_1d(meta, occupation_state),
+        NamedSharding(mesh_xy, P(None, None)))
+
+
 def build_Gij(meta, mesh_xy: Mesh, occupation_state=None) -> jax.Array:
     """Occupation projector G_ij = diag(1,...,1,0,...,0) for sigma bands.
 
@@ -70,91 +112,32 @@ def build_Gij(meta, mesh_xy: Mesh, occupation_state=None) -> jax.Array:
     ``BandSlices`` is the only band-window source.)
 
     ─ NOTE TO FUTURE EDITORS — THE numpy USAGE BELOW IS INTENTIONAL ─
-    (nk, nb_sigma, nb_sigma) is a tiny host-side matrix (<1 MiB in
-    every realistic case).  The all-``jnp`` version fired 8 standalone
-    pjits per call (zeros, eye, dynamic_slice, scatter, convert) for
-    zero runtime benefit.  Commit 7781b80 (2026-04-18) converted to
-    numpy; the ``device_put`` at the end places it on the mesh.
-    DO NOT "fix" back to ``jnp``.
+    The all-``jnp`` version fired 8 standalone pjits per call for zero runtime
+    benefit.  Internal static Σ paths use :func:`_build_occ_kn` ``(nk, nb_sigma)``
+    so no dense ``(nk, nb_sigma, nb_sigma)`` matrix is replicated unless an
+    explicit 3-D ``Gij`` is requested.
     """
-    # With an occupation state (duck-typed gw.efermi.OccupationState) the
-    # projector is diag(f) — exact for insulators too: step occupations are
-    # exactly {0.0, 1.0}, so diag(f) == the eye(nocc) block bit-for-bit
-    # (asserted in tests/test_sigma_fermi_split.py).  Weights are never
-    # clipped: an MP-overshoot band (f<0 or f>1) contributes with its sign.
-    if occupation_state is not None:
-        f = np.asarray(occupation_state.f_kn)
-        if np.iscomplexobj(f):
-            raise TypeError("build_Gij requires real occupation weights")
-        f = f.astype(np.float64)
-        f = f.reshape(int(meta.nk_tot), -1)
-        if f.shape[1] < int(meta.nb_sigma):
-            raise ValueError(
-                f"build_Gij: occupation state carries {f.shape[1]} bands but "
-                f"the sigma window needs {int(meta.nb_sigma)}.")
-        f_win = f[:, : int(meta.nb_sigma)]
-        # The metallic form of the same V_H-silently-small hazard the
-        # integer guard below prevents: electrons carried by bands outside
-        # the Σ window would silently leave the Hartree density.
-        # ``n_electrons`` is capacity-weighted (the efermi solvers count
-        # f × spin_degeneracy_factor), so the band sum must be too: 2
-        # electrons per band on a spin-restricted scalar WFN, exactly 1.0
-        # for nspinor ≥ 2 (bispinor meta.nspinor=4 included).
-        n_win = (_spin_capacity(meta)
-                 * float(np.sum(f_win)) / float(meta.nk_tot))
-        n_target = float(occupation_state.n_electrons)
-        if abs(n_win - n_target) > 1.0e-8:
-            raise ValueError(
-                f"build_Gij: the sigma window holds {n_win:.10f} electrons "
-                f"but the occupation state solved for {n_target:.10f}.  The "
-                "Hartree density would be missing weight carried by bands "
-                "outside the window; widen nb_sigma or re-solve.")
-        Gij = np.zeros((meta.nk_tot, meta.nb_sigma, meta.nb_sigma),
-                       dtype=np.float64)
-        idx = np.arange(int(meta.nb_sigma))
-        Gij[:, idx, idx] = f_win
-        from common.collectives import device_put_process_local
-        return device_put_process_local(
-            Gij, NamedSharding(mesh_xy, P(None, None, None)))
-    # Integer path (occupation_state None) — unchanged, bit-exact.
-    # The coverage claim above, enforced rather than merely asserted in
-    # prose: if the Σ window were ever narrower than the occupied
-    # manifold, ``min`` would silently drop occupied bands out of ρ and
-    # V_H would come out systematically small with no other symptom.
-    # ``nb_sigma = nelec + ncond`` makes this unreachable for ncond >= 0;
-    # the guard exists so a future band-window change cannot reintroduce
-    # it quietly.
-    if int(meta.nb_sigma) < int(meta.nelec):
-        raise ValueError(
-            f"build_Gij: sigma window has {int(meta.nb_sigma)} bands but the "
-            f"system has {int(meta.nelec)} occupied bands.  The Hartree "
-            f"density would be missing {int(meta.nelec) - int(meta.nb_sigma)} "
-            "occupied bands, which no centroid count can repair.")
-    nocc = min(meta.nelec, meta.nb_sigma)
-    Gij = np.zeros((meta.nk_tot, meta.nb_sigma, meta.nb_sigma), dtype=np.float64)
-    Gij[:, :nocc, :nocc] = np.eye(nocc, dtype=np.float64)
-    # Process-local placement, NOT plain ``jax.device_put``: on a
-    # multi-process mesh the latter silently runs multihost
-    # ``assert_equal`` — a P-linear all-gather of the operand (scorecard
-    # AA.1).  Gij is a pure function of (nk, nb_sigma, nelec) —
-    # bit-identical on every rank by construction (np.eye block, no
-    # roundoff).  LORRAX_CHECK_REPLICA=1 restores the assertion.
+    occ = _occ_weights_1d(meta, occupation_state)
+    Gij = np.zeros((int(meta.nk_tot), int(meta.nb_sigma), int(meta.nb_sigma)),
+                   dtype=np.float64)
+    idx = np.arange(int(meta.nb_sigma))
+    Gij[:, idx, idx] = occ
     from common.collectives import device_put_process_local
     return device_put_process_local(
         Gij, NamedSharding(mesh_xy, P(None, None, None)))
 
 
-def _resolve_Gij(Gij, meta, mesh_xy: Mesh, occupation_state):
+def _resolve_Gij(Gij, meta, mesh_xy: Mesh, occupation_state, *, compact: bool = False):
     """The ONE place the static Σ entries decide their occupation projector.
 
     ``Gij`` supplied by the caller still wins — the SC-COHSEX loop iterates
-    on its own projector.  But a caller handing in BOTH a projector and an
-    occupation state is asking for two occupation models in one Σ, and the
-    state is the one that would be silently dropped (the exact class of
-    defect this threading exists to close).  Refuse instead; TASTE 13.
+    on its own projector.  With ``compact=True`` and ``Gij is None``, returns
+    the 2-D ``(nk, nb_sigma)`` weight vector instead of materialising an
+    ``O(nk * nb_sigma^2)`` replicated diagonal matrix.
     """
     if Gij is None:
-        return build_Gij(meta, mesh_xy, occupation_state)
+        return (_build_occ_kn(meta, mesh_xy, occupation_state) if compact
+                else build_Gij(meta, mesh_xy, occupation_state))
     if occupation_state is not None:
         raise ValueError(
             "static Sigma: both an explicit Gij and an occupation_state "
@@ -171,23 +154,12 @@ def _resolve_Gij(Gij, meta, mesh_xy: Mesh, occupation_state):
 
 @partial(jax.jit, static_argnums=(1, 2))
 def _occ_diag_full(Gij, nb_sigma, nb_full):
-    """(nk, nb_sigma, nb_sigma) diagonal occupation matrix -> (nk,
-    nb_full) weight vector with the occupation dtype, zero-padded beyond nb_sigma.
-    Every production Gij (integer or diag(f), :func:`build_Gij`) is
-    diagonal by construction — obstacle #4's "carry the occupation vector
-    as the common path".  This reads that diagonal rather than doing the
-    O(nb_sigma^2) contraction the face path exists to avoid; it does not
-    detect a genuinely dense (off-diagonal) Gij, which
-    :func:`greens_function_kernel.build_G` already refuses by name for
-    face layout before this is reached.
-
-    ``gw.ppm_sigma``'s invalid-pole static-limit term runs these same static
-    kernels, so it reads the same weight.
-    """
+    """``(nk, nb_sigma)`` weights or ``(nk, nb_sigma, nb_sigma)`` diagonal matrix
+    -> ``(nk, nb_full)`` weight vector zero-padded beyond ``nb_sigma``."""
     if nb_sigma > nb_full:
         raise ValueError(
             f"_occ_diag_full: nb_sigma={nb_sigma} exceeds nb_full={nb_full}")
-    diag = jnp.diagonal(Gij, axis1=1, axis2=2)   # (nk, nb_sigma)
+    diag = Gij if Gij.ndim == 2 else jnp.diagonal(Gij, axis1=1, axis2=2)
     return jnp.pad(diag, ((0, 0), (0, nb_full - nb_sigma)))
 
 
@@ -601,6 +573,20 @@ def _replicate_band_sigma(sigma_kij, mesh_xy: Mesh):
         sigma_kij, NamedSharding(mesh_xy, P(None, None, None)))
 
 
+@lru_cache(maxsize=16)
+def _slice_replicate_sigma_kernel(mesh_xy: Mesh, nb_sigma: int):
+    """Fused slice ``[:, :nb_sigma, :nb_sigma]`` + replicate to ``P(None, None, None)``
+    so padded carrier rows/columns are never replicated."""
+    return jax.jit(
+        lambda s: s[:, :nb_sigma, :nb_sigma],
+        out_shardings=NamedSharding(mesh_xy, P(None, None, None)),
+    )
+
+
+def _finalize_band_sigma(sigma_kij, nb_sigma: int, mesh_xy: Mesh):
+    return _slice_replicate_sigma_kernel(mesh_xy, int(nb_sigma))(sigma_kij)
+
+
 def _add_static_head(sig_sx, sig_coh, *, static_head_terms, meta, mesh_xy,
                      do_screened: bool):
     """Add the q→0 head correction to SX/COH (no-op if terms is None)."""
@@ -677,33 +663,30 @@ def compute_cohsex_sigma(
     upstream in ``ppm_sigma`` and is only collapsed into a replicated
     Σ_xc^QSGW after the energy-domain contraction.
     """
-    Gij = _resolve_Gij(Gij, meta, mesh_xy, occupation_state)
+    occ = _resolve_Gij(Gij, meta, mesh_xy, occupation_state, compact=True)
 
     kgrid = meta.kgrid
     nk_tot = int(meta.nk_tot)
     sigma_sx_k, sigma_coh_k = _make_cohsex_kernels(
         mesh_xy, kgrid, nk_tot, **_face_kwargs(wfns))
 
-    sig_sx  = sigma_sx_k(wfns, Gij, W_q)
+    sig_sx  = sigma_sx_k(wfns, occ, W_q)
     sig_coh = sigma_coh_k(wfns, W_q, V_q)
     nb_sigma = wfns.slices.nb_sigma
-    sig_sx  = _replicate_band_sigma(sig_sx, mesh_xy)
-    sig_coh = _replicate_band_sigma(sig_coh, mesh_xy)
-    sig_sx  = sig_sx[:, :nb_sigma, :nb_sigma]
-    sig_coh = sig_coh[:, :nb_sigma, :nb_sigma]
+    sig_sx  = _finalize_band_sigma(sig_sx, nb_sigma, mesh_xy)
+    sig_coh = _finalize_band_sigma(sig_coh, nb_sigma, mesh_xy)
     sig_sx, sig_coh = _add_static_head(
         sig_sx, sig_coh,
         static_head_terms=static_head_terms,
         meta=meta, mesh_xy=mesh_xy, do_screened=do_screened)
-    sig_sx.block_until_ready()
-    sig_coh.block_until_ready()
+    from common.timing import stage_wait
+    stage_wait(sig_sx, sig_coh)
 
     sig_x = None
     sig_x_b = None
     if compute_bare_x:
-        sig_x = sigma_sx_k(wfns, Gij, V_q)
-        sig_x = _replicate_band_sigma(sig_x, mesh_xy)
-        sig_x = sig_x[:, : wfns.slices.nb_sigma, : wfns.slices.nb_sigma]
+        sig_x = sigma_sx_k(wfns, occ, V_q)
+        sig_x = _finalize_band_sigma(sig_x, nb_sigma, mesh_xy)
         if static_head_terms is not None:
             x_head, _ = static_head_terms_to_kij(
                 static_head_terms, nk_tot=meta.nk_tot, do_screened=False)
@@ -711,36 +694,21 @@ def compute_cohsex_sigma(
             # roundoff-divergence risk and hidden-assert cost as the SX/COH
             # heads; see _replicate_head.
             sig_x = sig_x + _replicate_head(x_head, mesh_xy)
-        sig_x = _replicate_band_sigma(sig_x, mesh_xy)
-        from common.timing import stage_wait
         stage_wait(sig_x)   # a timing-only wait (LORRAX_STAGE_SYNC)
 
         # Bispinor bare exchange: add Σ^B (transverse-only sum over
         # (i, j) ∈ {1, 2, 3}²) to the bare-X diagnostic AND to the
-        # physical occupied/SX component.  The COHSEX dispatcher builds
-        # Sigma_xc = sig_sx + sig_coh, so this is the single seam that carries
-        # Σ^B into Eqp, the live Hamiltonian and sigma_diag without changing
-        # X_ONLY (which uses compute_sigma_x) or the packed full-photon
-        # route (which replaces all three photon components).  No-op when
-        # ``wfns_transverse`` or ``bispinor_v_q_path`` is missing.  See
-        # ``gw.sigma_x_bispinor`` and
-        # ``docs/theory/bispinor-gw.md`` §4.
+        # physical occupied/SX component.
         if wfns_transverse is not None and bispinor_v_q_path is not None:
-            # face-layout defensive backstop REMOVED 2026-08-23
-            # (feat/transverse-zeta-face-2026-08-23): compute_sigma_x_
-            # bispinor is representation-aware since feat/bispinor-
-            # face-2026-08-23 (with_lorentz_vertices, face_kernel_kwargs
-            # dispatch) and the low_mem_bands_bispinor_unported envelope
-            # row that made this branch unreachable for face is now
-            # lifted — this call is the real, gated path, not dead code.
             from .sigma_x_bispinor import compute_sigma_x_bispinor
+            Gij_3d = Gij if Gij is not None else build_Gij(meta, mesh_xy, occupation_state)
             sig_x_b = compute_sigma_x_bispinor(
                 wfns_transverse=wfns_transverse,
-                Gij=Gij,
+                Gij=Gij_3d,
                 bispinor_v_q_path=bispinor_v_q_path, mu_bases=mu_bases,
                 meta=meta, mesh_xy=mesh_xy,
             )
-            sig_x_b.block_until_ready()
+            stage_wait(sig_x_b)
             sig_x = sig_x + sig_x_b
             sig_sx = sig_sx + sig_x_b
 
@@ -786,13 +754,12 @@ def compute_sigma_x(
     :func:`compute_cohsex_sigma`: ``None`` is insulating and bit-exact,
     a state puts ``diag(f)`` into Σ_X.
     """
-    Gij = _resolve_Gij(Gij, meta, mesh_xy, occupation_state)
+    occ = _resolve_Gij(Gij, meta, mesh_xy, occupation_state, compact=True)
     sigma_sx_k, _ = _make_cohsex_kernels(
         mesh_xy, meta.kgrid, int(meta.nk_tot), **_face_kwargs(wfns))
-    sig_x = sigma_sx_k(wfns, Gij, V_q)
-    sig_x = _replicate_band_sigma(sig_x, mesh_xy)
+    sig_x = sigma_sx_k(wfns, occ, V_q)
     nb_sigma = wfns.slices.nb_sigma
-    sig_x = sig_x[:, :nb_sigma, :nb_sigma]
+    sig_x = _finalize_band_sigma(sig_x, nb_sigma, mesh_xy)
     from common.timing import stage_wait
     stage_wait(sig_x)   # a timing-only wait (LORRAX_STAGE_SYNC)
 
@@ -803,22 +770,19 @@ def compute_sigma_x(
         # divergence risk and hidden-assert cost as the SX/COH heads; see
         # _replicate_head.  This is the X_ONLY/PPM production entry.
         sig_x = sig_x + _replicate_head(x_head, mesh_xy)
-        sig_x = _replicate_band_sigma(sig_x, mesh_xy)
-        from common.timing import stage_wait
         stage_wait(sig_x)   # a timing-only wait (LORRAX_STAGE_SYNC)
 
     sig_x_b = None
     if wfns_transverse is not None and bispinor_v_q_path is not None:
-        # face-layout defensive backstop REMOVED 2026-08-23 — see
-        # compute_cohsex_sigma's identical removal, same session/reason.
         from .sigma_x_bispinor import compute_sigma_x_bispinor
+        Gij_3d = Gij if Gij is not None else build_Gij(meta, mesh_xy, occupation_state)
         sig_x_b = compute_sigma_x_bispinor(
             wfns_transverse=wfns_transverse,
-            Gij=Gij,
+            Gij=Gij_3d,
             bispinor_v_q_path=bispinor_v_q_path, mu_bases=mu_bases,
             meta=meta, mesh_xy=mesh_xy,
         )
-        sig_x_b.block_until_ready()
+        stage_wait(sig_x_b)
         sig_x = sig_x + sig_x_b
 
     if return_transverse:

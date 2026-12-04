@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import dataclasses
 from dataclasses import dataclass
+from functools import partial
 from typing import Callable
 
 import jax
-from lxkit import ordered_psum, ordered_psum_scatter
+from lxkit import ordered_psum
 import jax.numpy as jnp
 import os
 import numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
+from common import timing
 from common.collectives import device_put_process_local
 from common.log import get_logger
 
@@ -1017,36 +1019,92 @@ def _rotation_kernel(mesh: Mesh) -> Callable:
     hit = _KERNEL_CACHE.get(key)
     if hit is not None:
         return hit
-    _mesh_xy(mesh)
+    ax_x, ax_y = _mesh_xy(mesh)
+    p_side = int(mesh.shape[ax_x])
+    if p_side != int(mesh.shape[ax_y]):
+        raise ValueError(
+            "_rotation_kernel requires a square mesh, got "
+            f"{p_side}x{int(mesh.shape[ax_y])}")
+    from common.collectives import to_transpose_partner
 
-    def _right_local(v_row, U_col):
-        return jnp.einsum("akim,kmn->akin", v_row, U_col, optimize=True)
+    skew_a = [(x * p_side + y, x * p_side + ((y - x) % p_side))
+              for x in range(p_side) for y in range(p_side)]
+    skew_b = [(x * p_side + y, ((x - y) % p_side) * p_side + y)
+              for x in range(p_side) for y in range(p_side)]
+    shift_m1 = [(i, (i - 1) % p_side) for i in range(p_side)]
 
-    right = shard_map(
-        _right_local,
-        mesh=mesh,
-        in_specs=(P(None, None, "x", None), P(None, None, "y")),
-        out_specs=P(None, None, "x", "y"),
-        check_vma=False,
+    def _cannon_matmul(a_loc, b_loc):
+        if p_side == 1:
+            return jnp.matmul(a_loc, b_loc)
+        a0 = jax.lax.ppermute(a_loc, (ax_x, ax_y), skew_a)
+        b0 = jax.lax.ppermute(b_loc, (ax_x, ax_y), skew_b)
+        acc0 = jnp.zeros(
+            a_loc.shape[:-1] + (b_loc.shape[-1],),
+            dtype=jnp.result_type(a_loc, b_loc),
+        )
+
+        def _step(carry, _):
+            acc, a_cur, b_cur = carry
+            acc = acc + jnp.matmul(a_cur, b_cur)
+            a_next = jax.lax.ppermute(a_cur, ax_y, shift_m1)
+            b_next = jax.lax.ppermute(b_cur, ax_x, shift_m1)
+            return (acc, a_next, b_next), None
+
+        (acc, _, _), _ = jax.lax.scan(_step, (acc0, a0, b0), None, length=p_side)
+        return acc
+
+    def _local(velocity_cart, U):
+        # 2-D Cannon ring contraction: zero all_gather, O(nb^2 / P) memory per rank.
+        u_h = jnp.swapaxes(jnp.conj(to_transpose_partner(U, p_side)), -1, -2)
+
+        def _one_comp(_carry, v_comp):
+            tmp = _cannon_matmul(v_comp, U)
+            return None, _cannon_matmul(u_h, tmp)
+
+        _, rotated = jax.lax.scan(_one_comp, None, velocity_cart)
+        return rotated
+
+    _kernel = jax.jit(
+        shard_map(
+            _local,
+            mesh=mesh,
+            in_specs=(P(None, None, "x", "y"), P(None, "x", "y")),
+            out_specs=P(None, None, "x", "y"),
+            check_vma=False,
+        )
     )
+    _KERNEL_CACHE[key] = _kernel
+    return _kernel
 
-    def _left_local(U_free, tmp_col):
-        return jnp.einsum("kmp,akmn->akpn", jnp.conj(U_free), tmp_col, optimize=True)
 
-    left = shard_map(
-        _left_local,
-        mesh=mesh,
-        in_specs=(P(None, None, "x"), P(None, None, None, "y")),
-        out_specs=P(None, None, "x", "y"),
-        check_vma=False,
-    )
+def _moveaxis_01_kernel(mesh: Mesh) -> Callable:
+    key = ("moveaxis_01", id(mesh))
+    hit = _KERNEL_CACHE.get(key)
+    if hit is not None:
+        return hit
 
-    @jax.jit
-    def _kernel(velocity_cart, U):
-        # Each contraction gathers one band axis only.  The intermediate
-        # and result remain P(component,k,x,y), so no full nb^2 matrix is
-        # resident on a rank.
-        return left(U, right(velocity_cart, U))
+    @partial(jax.jit, out_shardings=NamedSharding(mesh, P(None, None, "x", "y")))
+    def _kernel(v):
+        return jnp.moveaxis(v, 0, 1)
+
+    _KERNEL_CACHE[key] = _kernel
+    return _kernel
+
+
+def _slice_head_row_kernel(mesh: Mesh) -> Callable:
+    key = ("slice_head_row", id(mesh))
+    hit = _KERNEL_CACHE.get(key)
+    if hit is not None:
+        return hit
+    rep = NamedSharding(mesh, P())
+
+    @partial(jax.jit, out_shardings=(rep, rep, rep))
+    def _kernel(y, z, s, idx):
+        return (
+            jax.lax.dynamic_index_in_dim(y, idx, axis=0, keepdims=False),
+            jax.lax.dynamic_index_in_dim(z, idx, axis=0, keepdims=False),
+            jax.lax.dynamic_index_in_dim(s, idx, axis=0, keepdims=False),
+        )
 
     _KERNEL_CACHE[key] = _kernel
     return _kernel
@@ -1352,8 +1410,7 @@ def write_qsgw_dipole(path, velocity: QPVelocity, U_active, energies_qp_kn_ry,
     energies = energies_qp_kn_ry
     energies = np.asarray(gather_to_host(energies) if isinstance(
         energies, jax.Array) else energies, dtype=np.float64)[:, :nb]
-    kmajor = jax.jit(lambda v: jnp.moveaxis(v, 0, 1), out_shardings=NamedSharding(
-        mesh, P(None, None, "x", "y")))(v_qp)
+    kmajor = _moveaxis_01_kernel(mesh)(v_qp)
     del v_qp
     write_dipole(path, kmajor, energies, mesh=mesh, attrs={
         "nbands": nb, "nk": int(energies.shape[0]), "skip_vnl": 0,
@@ -1767,7 +1824,6 @@ def _head_wing_kernel_face(
             f"{int(mesh.shape[ax_x])}x{int(mesh.shape[ax_y])} (repo "
             "docs/architecture/decisions.md 2026-08-01: square meshes only).")
     from jax.experimental.layout import Layout, with_layout_constraint
-    from common.collectives import to_transpose_partner
     from common.wfn_layout import psi_specs
     nmu_spec, mun_spec = psi_specs(layout)
     use_anti = bool(anti) and bool(classes)
@@ -1886,105 +1942,107 @@ def _head_wing_kernel_face(
         n_blocks = -(-mu_local // mu_block_)
         p_side = int(mesh.shape[ax_x])
 
-        # Endpoint blocks ``[k, s, M_b, n]`` with the band tile on X (``_x``)
-        # or on Y (``_y``).  A face's own band axis needs one gather; the
-        # other band axis is its transpose partner's block, then a gather.
-        # The block is pinned row-major and the gather stacks a new leading
-        # tile axis, so only the gathered block is reordered: left free, a
-        # gather along the mu axis let layout assignment copy each whole
-        # resident face (4 x 882 MB on the mu3088 CPU dump; the pin is
-        # common.contract_bands.bands_to_contraction_slabs's).
-        def _block(a, start, axis):
+        # 2-D ring circulation (ppermute, zero all_gather, O(mu_block) per rank):
+        # At ring step s (0..p-1), rank (x, y) holds the endpoint blocks for
+        # mu owner r = (x + y - s) % p with its own resident (band_x, band_y)
+        # tile, adds its partial into a packet circulating along scatter_axis,
+        # unaligns each finished packet to its mu owner, and sums over sum_axis.
+        align_x = [(r * p_side + y, ((r - y) % p_side) * p_side + y)
+                   for r in range(p_side) for y in range(p_side)]
+        align_y = [(x * p_side + r, x * p_side + ((r - x) % p_side))
+                   for x in range(p_side) for r in range(p_side)]
+        align_mun_x = [(r * p_side + x, x * p_side + ((r - x) % p_side))
+                       for r in range(p_side) for x in range(p_side)]
+        align_nmu_y = [(y * p_side + r, ((r - y) % p_side) * p_side + y)
+                       for y in range(p_side) for r in range(p_side)]
+        unalign_x = [(x * p_side + y, ((x + y) % p_side) * p_side + y)
+                     for x in range(p_side) for y in range(p_side)]
+        unalign_y = [(x * p_side + y, x * p_side + ((x + y) % p_side))
+                     for x in range(p_side) for y in range(p_side)]
+        shift_p1 = [(i, (i + 1) % p_side) for i in range(p_side)]
+
+        def _block(a, start, axis, transpose_nmu=False):
             t = jax.lax.dynamic_slice_in_dim(a, start, mu_block_, axis=axis)
-            return with_layout_constraint(t, Layout(major_to_minor=tuple(range(t.ndim))))
+            t = with_layout_constraint(t, Layout(major_to_minor=tuple(range(t.ndim))))
+            return jnp.transpose(t, (0, 2, 3, 1)) if transpose_nmu else t
 
-        def _gathered(t, axis_name, order):
-            g = jax.lax.all_gather(t, axis_name, axis=0, tiled=False)
-            g = jnp.transpose(g, order)
-            return g.reshape(*g.shape[:2], -1, g.shape[-1])
+        def _align(t, perm):
+            return t if p_side == 1 else jax.lax.ppermute(t, (ax_x, ax_y), perm)
 
-        def _mun_y(a, start):
-            return _gathered(_block(a, start, 2), ax_x, (1, 2, 0, 3, 4))
+        def _contract(weight, bra_x, ket_y, bra_y=None, ket_x=None, *, left: bool):
+            def _one_frequency(_carry, weight_w):
+                items = []
+                for a in range(n_vertex):
+                    va = v_local[a]
+                    t = (jnp.conj(va) if left else va) * weight_w
+                    bra_a = jnp.conj(bra_x) if left else bra_x
+                    u = jnp.einsum("ksmi,kij->ksmj", bra_a, t)
+                    u_anti = None
+                    if use_anti:
+                        t_anti = (va if left else jnp.conj(va)) * weight_w
+                        bra_ya = jnp.conj(bra_y) if left else bra_y
+                        u_anti = jnp.einsum("ksmi,kji->ksmj", bra_ya, t_anti)
+                    ket_ya = ket_y if left else jnp.conj(ket_y)
+                    ket_xa = (ket_x if left else
+                              (None if ket_x is None else jnp.conj(ket_x)))
+                    items.append(_k_sum(u, ket_ya, u_anti, ket_xa))
+                return _carry, jnp.stack(items, axis=0 if left else -1)
+            _, out = jax.lax.scan(_one_frequency, None, weight, unroll=1)
+            return out
 
-        def _mun_x(a, start):
-            return _gathered(to_transpose_partner(_block(a, start, 2), p_side),
-                             ax_y, (1, 2, 0, 3, 4))
+        def _pass(bra, ket, axis, transpose_nmu, perm_x, perm_y, left,
+                  scatter_axis, sum_axis, unalign_perm, out_shape, dim):
+            """One wing: per centroid block, circulate endpoints in a 2-D ring
+            (O(mu_block) per rank), accumulate into a circulating packet,
+            deliver each owner's block and sum over the orthogonal band axis."""
+            blk_shape = list(out_shape)
+            blk_shape[dim] = mu_block_
+            blk_shape = tuple(blk_shape)
 
-        def _nmu_x(a, start):
-            return _gathered(_block(a, start, 3), ax_y, (1, 3, 0, 4, 2))
-
-        def _nmu_y(a, start):
-            return _gathered(to_transpose_partner(_block(a, start, 3), p_side),
-                             ax_x, (1, 3, 0, 4, 2))
-
-        def _pass(bra, ket, band_x, band_y, contract, scatter_axis, sum_axis,
-                  out_shape, dim):
-            """One wing: per centroid block, gather the endpoints, contract the
-            local pair tile, reduce-scatter the block onto its own mu tile."""
             def _block_step(acc, blk):
                 start = jnp.minimum(blk * mu_block_, mu_local - mu_block_)
-                ends = (band_x(bra, start), band_y(ket, start))
-                if use_anti:
-                    ends = ends + (band_y(bra, start), band_x(ket, start))
-                part = _weighted_stack(lambda w: contract(w, *ends))
-                part = part.reshape(n_omega_padded, *part.shape[2:])
-                # M_b is tile-major: the scatter's chunk t is mu tile t's block.
-                blk_out = ordered_psum(ordered_psum_scatter(
-                    part, scatter_axis, scatter_dimension=dim, tiled=True), sum_axis)
+                bra_b = _block(bra, start, axis, transpose_nmu)
+                ket_b = _block(ket, start, axis, transpose_nmu)
+                bx0 = _align(bra_b, perm_x)
+                ky0 = _align(ket_b, perm_y)
+                by0 = _align(bra_b, perm_y) if use_anti else None
+                kx0 = _align(ket_b, perm_x) if use_anti else None
+
+                if p_side == 1:
+                    ends = (bx0, ky0, by0, kx0) if use_anti else (bx0, ky0)
+                    part = _weighted_stack(lambda w: _contract(w, *ends, left=left))
+                    blk_out = part.reshape(n_omega_padded, *part.shape[2:])
+                else:
+                    def _ring_step(carry, _):
+                        ring_acc, bx, ky, by, kx = carry
+                        ends = (bx, ky, by, kx) if use_anti else (bx, ky)
+                        part = _weighted_stack(lambda w: _contract(w, *ends, left=left))
+                        part = part.reshape(n_omega_padded, *part.shape[2:])
+                        ring_acc = jax.lax.ppermute(ring_acc + part, scatter_axis, shift_p1)
+                        bx = jax.lax.ppermute(bx, ax_y, shift_p1)
+                        ky = jax.lax.ppermute(ky, ax_x, shift_p1)
+                        if use_anti:
+                            by = jax.lax.ppermute(by, ax_x, shift_p1)
+                            kx = jax.lax.ppermute(kx, ax_y, shift_p1)
+                        return (ring_acc, bx, ky, by, kx), None
+
+                    init = (jnp.zeros(blk_shape, jnp.complex128), bx0, ky0, by0, kx0)
+                    (ring_acc, _, _, _, _), _ = jax.lax.scan(
+                        _ring_step, init, None, length=p_side, unroll=1)
+                    blk_out = ordered_psum(
+                        jax.lax.ppermute(ring_acc, (ax_x, ax_y), unalign_perm), sum_axis)
                 return jax.lax.dynamic_update_slice_in_dim(
                     acc, blk_out, start, axis=dim), None
+
             acc, _ = jax.lax.scan(
                 _block_step, jnp.zeros(out_shape, jnp.complex128),
                 jnp.arange(n_blocks, dtype=jnp.int32), unroll=1)
             return acc[:n_omega]
 
-        # Y[w,a,m] = sum_{k,s,i,j} conj(v)[a,k,i,j] W[w,k,i,j]
-        #                          conj(bra)[k,s,m,i] ket[k,s,m,j]  (mun faces)
-        # Z[w,m,b] = sum_{k,s,i,j} bra[k,s,m,i] conj(ket)[k,s,m,j]
-        #                          W[w,k,i,j] v[b,k,i,j]            (nmu faces)
-        # over this rank's (i_X, j_Y) pair tile, per frequency and vertex:
-        # T = conj(v[a]) W (nk, nbx, nby), then i against the bra, then k, s,
-        # j against the ket; the largest value is T.  An antiunitary child
-        # reads rho_ji: its pair weight is (v W)^T, contracted with the
-        # Y-banded bra and the X-banded ket (see _head_wings_sharded_face).
-        def _contract_left(weight, bra_x, ket_y, bra_y=None, ket_x=None):
-            def _one_frequency(_carry, weight_w):
-                rows = []
-                for a in range(n_vertex):
-                    t = jnp.conj(v_local[a]) * weight_w
-                    u = jnp.einsum("ksmi,kij->ksmj", jnp.conj(bra_x), t)
-                    u_anti = None
-                    if use_anti:
-                        u_anti = jnp.einsum(
-                            "ksmi,kji->ksmj", jnp.conj(bra_y),
-                            v_local[a] * weight_w)
-                    rows.append(_k_sum(u, ket_y, u_anti, ket_x))
-                return _carry, jnp.stack(rows, axis=0)
-            _, y = jax.lax.scan(_one_frequency, None, weight, unroll=1)
-            return y
-
-        def _contract_right(weight, bra_x, ket_y, bra_y=None, ket_x=None):
-            def _one_frequency(_carry, weight_w):
-                cols = []
-                for b in range(n_vertex):
-                    t = weight_w * v_local[b]
-                    u = jnp.einsum("ksmi,kij->ksmj", bra_x, t)
-                    u_anti = None
-                    if use_anti:
-                        u_anti = jnp.einsum(
-                            "ksmi,kji->ksmj", bra_y,
-                            weight_w * jnp.conj(v_local[b]))
-                    cols.append(_k_sum(
-                        u, jnp.conj(ket_y), u_anti,
-                        None if ket_x is None else jnp.conj(ket_x)))
-                return _carry, jnp.stack(cols, axis=-1)
-            _, z = jax.lax.scan(_one_frequency, None, weight, unroll=1)
-            return z
-
-        Y_x = _pass(bra_mun_local, ket_mun_local, _mun_x, _mun_y, _contract_left,
-                    ax_x, ax_y, (n_omega_padded, n_vertex, n_class, mu_local), 3)
-        Z_y = _pass(bra_nmu_local, ket_nmu_local, _nmu_x, _nmu_y, _contract_right,
-                    ax_y, ax_x, (n_omega_padded, n_class, mu_local, n_vertex), 2)
+        Y_x = _pass(bra_mun_local, ket_mun_local, 2, False, align_mun_x, align_x, True,
+                    ax_x, ax_y, unalign_x, (n_omega_padded, n_vertex, n_class, mu_local), 3)
+        Z_y = _pass(bra_nmu_local, ket_nmu_local, 3, True, align_y, align_nmu_y, False,
+                    ax_y, ax_x, unalign_y, (n_omega_padded, n_class, mu_local, n_vertex), 2)
         if not classes:
             return Y_x[:, :, 0], Z_y[:, 0]
         return Y_x, Z_y
@@ -2040,9 +2098,10 @@ def static_head_wings_host(response, mesh: Mesh):
     rep = NamedSharding(mesh, P())
     S_all = response.S_direct
     if not isinstance(S_all, jax.Array):
-        S_all = np.asarray(S_all, dtype=np.complex128)
-    rows = jax.jit(lambda y, z, s: (y[i], z[i], s[i]),
-                   out_shardings=(rep, rep, rep))(response.Y_x, response.Z_y, S_all)
+        S_all = device_put_process_local(np.asarray(S_all, dtype=np.complex128), rep)
+    rows = _slice_head_row_kernel(mesh)(
+        response.Y_x, response.Z_y, S_all,
+        device_put_process_local(np.int32(i), rep))
     from common.host_read import host_tree
     L, R, S = host_tree(rows)
     return {"S_direct": np.asarray(S, dtype=np.complex128),
@@ -2603,9 +2662,9 @@ def static_intraband_body_program(wfns, surface_weight_kn, *, mesh: Mesh, nb_log
 
 def _static_intraband_body_kernel(mesh: Mesh, layout: str, classes: bool,
                                   window: tuple[int, int]) -> Callable:
-    """Each rank's ``(mu_X, nu_Y)`` tile, scanned over k rows: one row's densities
-    gathered over the band axis, the surface ``window`` kept, each class read at
-    its shard-local source centroids (``local_perm``).  Peak ``O(n_mu^2/P + C n_mu nb/sqrt(P))``."""
+    """Each rank's ``(mu_X, nu_Y)`` tile, scanned over k rows and bounded
+    Fermi-surface band panels ``[lo, hi)`` (zero full-band ``all_gather``).
+    Peak ``O(n_mu^2/P + n_mu * panel_n / sqrt(P))``."""
     key = ("static_intraband_body", id(mesh), layout, bool(classes),
            tuple(int(v) for v in window))
     hit = _KERNEL_CACHE.get(key)
@@ -2613,31 +2672,92 @@ def _static_intraband_body_kernel(mesh: Mesh, layout: str, classes: bool,
         return hit
     ax_x, ax_y = _mesh_xy(mesh)
     from common.wfn_layout import psi_specs
+    from runtime.tiles import TILE_BYTES
     nmu_spec, mun_spec = psi_specs(layout)
     distributed_bands = layout == "face"
     lo, hi = (int(v) for v in window)
 
     def _local(psi_mun_local, psi_nmu_local, weight_rows, perm, prefactor):
-        mu_x, nu_y = psi_mun_local.shape[2], psi_nmu_local.shape[3]
+        mu_x, nu_y = int(psi_mun_local.shape[2]), int(psi_nmu_local.shape[3])
+        win_n = hi - lo
+        if win_n <= 0:
+            return jnp.zeros((1, mu_x, nu_y), dtype=jnp.complex128)
+        nb_loc_y = int(psi_mun_local.shape[3])
+        nb_loc_x = int(psi_nmu_local.shape[1])
         if classes:
             perm_x = jax.lax.dynamic_slice_in_dim(
                 perm, jax.lax.axis_index(ax_x) * mu_x, mu_x, axis=1)
             perm_y = jax.lax.dynamic_slice_in_dim(
                 perm, jax.lax.axis_index(ax_y) * nu_y, nu_y, axis=1)
 
+        per_band = max(1, 8 * (mu_x + nu_y))
+        panel_n = min(win_n, max(1, min(256, int(TILE_BYTES) // per_band)))
+        n_panels = -(-win_n // panel_n)
+        pad_n = n_panels * panel_n - win_n
+        y0 = jax.lax.axis_index(ax_y) * nb_loc_y
+        x0 = jax.lax.axis_index(ax_x) * nb_loc_x
+        p_offsets = jnp.arange(panel_n, dtype=jnp.int32)
+
+        def _contract_panel(acc_p, left_p, right_p, w_p):
+            if not classes:
+                return acc_p + (left_p * w_p[0][None, :]) @ right_p
+
+            def _class_step(c_acc, c_xs):
+                px_c, py_c, w_c = c_xs
+                return c_acc + (left_p[px_c] * w_c[None, :]) @ right_p[:, py_c], None
+
+            acc_p, _ = jax.lax.scan(_class_step, acc_p, (perm_x, perm_y, w_p))
+            return acc_p
+
         def row(acc, xs):
-            mun, nmu, w = xs                    # (s, mu_X, n), (n, s, nu_Y), (C, nb)
-            left = jnp.sum(jnp.square(jnp.abs(mun)), axis=0)
-            right = jnp.sum(jnp.square(jnp.abs(nmu)), axis=1)
-            if distributed_bands:
-                left = jax.lax.all_gather(left, ax_y, axis=1, tiled=True)
-                right = jax.lax.all_gather(right, ax_x, axis=0, tiled=True)
-            left, right, w = left[:, lo:hi], right[lo:hi], w[:, lo:hi]
-            if classes:
-                left = left[perm_x]                          # (C, mu_X, n)
-                right = jnp.swapaxes(right[:, perm_y], 0, 1)  # (C, n, nu_Y)
-                return acc + jnp.einsum("cmn,cn,cnv->mv", left, w, right), None
-            return acc + jnp.einsum("mn,n,nv->mv", left, w[0], right), None
+            mun, nmu, w = xs                    # (s, mu_X, nb_loc_y), (nb_loc_x, s, nu_Y), (C, nb)
+            w_win = w[:, lo:hi]
+            if pad_n:
+                w_win = jnp.pad(w_win, ((0, 0), (0, pad_n)))
+            w_panels = w_win.reshape(w_win.shape[0], n_panels, panel_n)
+            w_panels = jnp.swapaxes(w_panels, 0, 1)  # (n_panels, C, panel_n)
+
+            def _panel_step(acc_p, p_xs):
+                p_idx, w_p = p_xs
+                g = lo + p_idx * panel_n + p_offsets
+                in_win = g < hi
+                if distributed_bands:
+                    loc_y = g - y0
+                    own_y = in_win & (loc_y >= 0) & (loc_y < nb_loc_y)
+                    mun_p = jnp.take(mun, jnp.clip(loc_y, 0, nb_loc_y - 1), axis=2)
+                    left_p = jnp.where(
+                        own_y[None, :],
+                        jnp.sum(jnp.square(jnp.abs(mun_p)), axis=0),
+                        0.0,
+                    )
+                    left_p = jax.lax.psum(left_p, ax_y)  # exact-reduce: one owner per band column, zeros elsewhere
+
+                    loc_x = g - x0
+                    own_x = in_win & (loc_x >= 0) & (loc_x < nb_loc_x)
+                    nmu_p = jnp.take(nmu, jnp.clip(loc_x, 0, nb_loc_x - 1), axis=0)
+                    right_p = jnp.where(
+                        own_x[:, None],
+                        jnp.sum(jnp.square(jnp.abs(nmu_p)), axis=1),
+                        0.0,
+                    )
+                    right_p = jax.lax.psum(right_p, ax_x)  # exact-reduce: one owner per band row, zeros elsewhere
+                else:
+                    idx = jnp.clip(g, 0, nb_loc_y - 1)
+                    left_p = jnp.where(
+                        in_win[None, :],
+                        jnp.sum(jnp.square(jnp.abs(jnp.take(mun, idx, axis=2))), axis=0),
+                        0.0,
+                    )
+                    right_p = jnp.where(
+                        in_win[:, None],
+                        jnp.sum(jnp.square(jnp.abs(jnp.take(nmu, idx, axis=0))), axis=1),
+                        0.0,
+                    )
+                return _contract_panel(acc_p, left_p, right_p, w_p), None
+
+            acc, _ = jax.lax.scan(
+                _panel_step, acc, (jnp.arange(n_panels, dtype=jnp.int32), w_panels))
+            return acc, None
 
         acc, _ = jax.lax.scan(
             row, jnp.zeros((mu_x, nu_y), dtype=jnp.float64),
@@ -3734,7 +3854,7 @@ def finalize_iteration_head_samples(
         # not change the value or its sharding -- only when the allocator is
         # asked to account for it -- so it is a pure scheduling change with
         # no bit-exactness impact.
-        jax.block_until_ready(W_gamma)
+        timing.stage_wait(W_gamma)
         if (
             int(W_gamma.shape[-2]) != int(response.Y_x.shape[-1])
             or int(W_gamma.shape[-1]) != int(response.Z_y.shape[-2])
@@ -3763,7 +3883,7 @@ def finalize_iteration_head_samples(
             mesh_xy=mesh,
             fold_scale=response.fold_scale,
         )
-        jax.block_until_ready(S_effective)
+        timing.stage_wait(S_effective)
     if use_fold and static_kappa2 is not None and static_indices.size:
         if static_indices.size != 1:
             raise ValueError(
@@ -4950,7 +5070,7 @@ def build_dft_head_response(
     # unattributed, until whatever LATER stage first forced a host
     # readback -- see the matching boundary + comment in
     # ``finalize_iteration_head_samples``.  Pure scheduling change.
-    jax.block_until_ready((S, Y_x, Z_y, fold_scale))
+    timing.stage_wait((S, Y_x, Z_y, fold_scale))
     e_host = np.asarray(energies)
     n_occ_local = max(0, min(int(meta.nelec) - b0, nb_logical))
     if occupation_state is not None:

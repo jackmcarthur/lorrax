@@ -260,15 +260,11 @@ def compute_static_w(
             # wall time is read off the end-of-run timing report
             # under ``gw_jax.<section>.{chi,W}.{compile,exec}``
             # (section = chi0_W for the static role, chi0_W_probe for
-            # the probe roles).  The
-            # explicit ``block_until_ready`` inside the exec sections
-            # is load-bearing: it (a) pins chi.exec / W.exec wall time
-            # to the actual dispatched compute (not just the host
-            # dispatch), and (b) drops the last Python reference to
-            # χ₀ before the W-solve call so XLA can donate that
-            # buffer.  Do NOT use ``_chi_sec.watch(...)`` here — it
-            # keeps a bound ``block_until_ready`` method alive on the
-            # section object past W-solve, which blocks donation.
+            # the probe roles).  Timing-only waits go through
+            # ``timing.stage_wait`` (no-op unless ``LORRAX_STAGE_SYNC=1``)
+            # so production GPU execution stays pipelined; only the
+            # ``del chi0_q`` release boundary before ``precompile_solve_w``
+            # reads allocator room keeps an unconditional sync.
             if occupation_state is not None:
                 from .w_isdf import compute_chi0_matsubara
                 if role != "static":
@@ -279,7 +275,7 @@ def compute_static_w(
                         wfns, meta, mesh_xy, occupation_state=occupation_state,
                         nu_indices=(0,), rel_tol=config.minimax_config.target_error,
                         ordered=not sym.trs_allowed)
-                    chi0_q.block_until_ready()
+                    timing.stage_wait(chi0_q)
                 if fermi_surface_swap is not None:
                     # The q = 0 row's Fermi-surface block takes the head's measure
                     # (qsgw_head.static_fermi_surface_swap, physical units; chi0
@@ -296,7 +292,7 @@ def compute_static_w(
                             "chi.gamma_static", announce=True,
                             label=f"{_w} Gamma Fermi-surface block: head measure"):
                         chi0_q = chi0_q.at[0].add(swap[0] / _w_solve_pref_scalar(meta))
-                        chi0_q.block_until_ready()
+                        timing.stage_wait(chi0_q)
             elif ordered_orientations:
                 # ORDERED ORIENTATIONS (measured-broken-TR deck, imaginary
                 # probe): the kernel's own orientation and its q-negated
@@ -327,7 +323,7 @@ def compute_static_w(
                     chi0_q = compute_chi0_imag_ordered(
                         wfns, quad, meta, mesh_xy, q_neg_index=_q_neg,
                         energy_reference=e_ref)
-                    chi0_q.block_until_ready()
+                    timing.stage_wait(chi0_q)
             else:
                 with timing.section("chi.compile", announce=True,
                                     label=f"{_w} chi0 compile"):
@@ -340,7 +336,7 @@ def compute_static_w(
                               f"{int(meta.nk_tot)} q, mu={_mu})"):
                     chi0_q = compute_chi0(wfns, quad, meta, mesh_xy,
                                           energy_reference=e_ref)
-                    chi0_q.block_until_ready()
+                    timing.stage_wait(chi0_q)
             # IBZ slice on V_q and χ₀_q.  Both retain the canonical
             # ``P(None, 'x', 'y')`` sharding; the helper locks it in.
             # V is held on the wedge already (its representative rows);
@@ -394,7 +390,7 @@ def compute_static_w(
                     # χ₀ is donated inside solve_w — the reference is
                     # now invalid.  Do NOT touch ``chi0_q_solve`` after this.
                     del chi0_q_solve
-                    W_q_solve.block_until_ready()
+                    timing.stage_wait(W_q_solve)
                 if lr is not None:
                     with timing.section("W.lr_channels"):
                         lr_channels.finish(lr, W_q_solve)
@@ -444,7 +440,7 @@ def compute_static_w(
                     W_q_solve = _hc.combine_head_channel(
                         W_body0, W_bare, head_channel, q_index=q_idx)
                     del W_body0, W_bare
-                    W_q_solve.block_until_ready()
+                    timing.stage_wait(W_q_solve)
             # The wedge W and the tables of its IBZ → full-BZ unfold
             # (centroid double-permute + L-phase + TRS conj), the same
             # wedge V is held on; nothing is unfolded here.
