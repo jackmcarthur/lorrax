@@ -45,10 +45,12 @@
 #include <string_view>
 #include <tuple>
 
+#include "../common/kconv_abi.h"
 #include "../common/mkl_thread_pin.h"
 #include "../common/rtc_build.h"
 #include "kbox_stage.cuh"          // host half: Geometry
 #include "kbox_stage_src.h"        // the same file as text, embedded into the NVRTC program
+#include "kconv_abi_src.h"         // shared pure-POD ABI structs as text for NVRTC
 
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -63,14 +65,8 @@ static constexpr int kAxisMax = 40;        // cuFFTDx fp64 thread-FFT limit
 static constexpr int kThreads = 512;       // 16 warps; one line per thread in each axis pass
 static constexpr int kTile = 8;            // the m8n8 block: 8 x rows by 8 y columns
 
-struct OuterGeo {                          // the embedded source declares the same struct
-    long long na, mx, nb, my;              // U (nk, na, mx, nb, my)
-    long long nxb, nyb;                    // x blocks, y blocks
-    long long ngrp, per;                   // (x block, a) groups per (y block, b), pairs per group
-    long long items;                       // nyb * nb * ngrp
-    double scale;
-    int conj_r;                            // 1: the load reads conj(R) (the BSE right leg is conj(psi))
-};
+using lorrax_ffi::kconv_abi::OuterGeo;
+using lorrax_ffi::kconv_abi::DecodeGeo;
 
 static ffi::Error fail(const char* where, const std::string& detail,
                        ffi::ErrorCode code = ffi::ErrorCode::kInternal) {
@@ -84,15 +80,8 @@ static const char* kOuterSrc = R"__lrx__(
 typedef double lrx_real;
 struct __align__(16) lrx_c2 { double x, y; };
 #include "kbox_stage.cuh"
-
-struct OuterGeo {
-    long long na, mx, nb, my;
-    long long nxb, nyb;
-    long long ngrp, per;
-    long long items;
-    double scale;
-    int conj_r;
-};
+#include "kconv_abi.h"
+using lorrax_ffi::kconv_abi::OuterGeo;
 
 constexpr int NX = LRX_NX, NY = LRX_NY, NZ = LRX_NZ, NK = NX * NY * NZ;
 constexpr int KK = LRX_K, XB = 8, YB = 8, TR = XB * YB, NWARP = LRX_THREADS / 32;
@@ -134,8 +123,8 @@ __device__ __forceinline__ void lrx_dmma(double& d0, double& d1, double a, doubl
 }
 #else
 __device__ __forceinline__ void lrx_dmma(double& d0, double& d1, double a, double b) {
-    asm volatile("mma.sync.aligned.m8n8k4.row.col.f64.f64.f64.f64 {%0,%1}, {%2}, {%3}, {%0,%1};\n"
-                 : "+d"(d0), "+d"(d1) : "d"(a), "d"(b));
+    asm("mma.sync.aligned.m8n8k4.row.col.f64.f64.f64.f64 {%0,%1}, {%2}, {%3}, {%0,%1};\n"
+        : "+d"(d0), "+d"(d1) : "d"(a), "d"(b));
 }
 #endif
 
@@ -230,7 +219,7 @@ using rtc::err_string;
 
 struct Built {
     CUfunction fn = nullptr;
-    int smem = 0, minb = 1, sms = 0, l2_bytes = 0, threads = kThreads, reg_mode = 0, bt_reg = 1;
+    int smem = 0, smem_1v = 0, minb = 1, sms = 0, l2_bytes = 0, threads = kThreads, reg_mode = 0, bt_reg = 1;
 };
 using Key = std::tuple<CUcontext, int, int, int, int, int, int>;   // ctx, nkx, nky, nkz, K, fma, vreal
 static std::mutex g_mu;
@@ -290,7 +279,8 @@ static ffi::Error build(int nkx, int nky, int nkz, int K, int fma, int vreal, st
     rtc::Program prog;
     prog.src = kOuterSrc;
     prog.name = "lrx_kconv_outer.cu";
-    prog.headers = {{kbox::kHeaderName, kbox::kHeaderSrc}};
+    prog.headers = {{kbox::kHeaderName, kbox::kHeaderSrc},
+                    {kconv_abi_src::kHeaderName, kconv_abi_src::kHeaderSrc}};
     prog.defs = {
         "--std=c++17", "--device-as-default-execution-space", "--generate-line-info",
         "--gpu-architecture=sm_" + std::to_string(cc_major) + std::to_string(cc_minor),
@@ -316,6 +306,7 @@ static ffi::Error build(int nkx, int nky, int nkz, int K, int fma, int vreal, st
     Built b;
     b.fn = img.fn;
     b.smem = static_cast<int>(smem);
+    b.smem_1v = static_cast<int>(smem);
     b.minb = minb;
     b.sms = sms;
     cr = api.FuncSetAttribute(b.fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, b.smem);
@@ -481,14 +472,8 @@ static const char* kDecodeSrc = R"__lrx__(
 typedef double lrx_real;
 struct __align__(16) lrx_c2 { double x, y; };
 #include "kbox_stage.cuh"
-
-struct DecodeGeo {
-    long long na, nxb, nb, nyb, mx, my, nc;
-    long long items, per, combos;
-    long long bt, t_groups, work, ngrp, n_chunks, chunk_xb;
-    long long l_stride, r_stride, a_stride;
-    double scale;
-};
+#include "kconv_abi.h"
+using lorrax_ffi::kconv_abi::DecodeGeo;
 
 constexpr int NX = LRX_NX, NY = LRX_NY, NZ = LRX_NZ, NK = NX * NY * NZ;
 constexpr int KK = LRX_K, H = KK / 4, MB = LRX_MB, TR = 64, NWARP = LRX_THREADS / 32;
@@ -579,8 +564,8 @@ __device__ __forceinline__ void lrx_dmma(double& d0, double& d1, double a, doubl
 }
 #else
 __device__ __forceinline__ void lrx_dmma(double& d0, double& d1, double a, double b) {
-    asm volatile("mma.sync.aligned.m8n8k4.row.col.f64.f64.f64.f64 {%0,%1}, {%2}, {%3}, {%0,%1};\n"
-                 : "+d"(d0), "+d"(d1) : "d"(a), "d"(b));
+    asm("mma.sync.aligned.m8n8k4.row.col.f64.f64.f64.f64 {%0,%1}, {%2}, {%3}, {%0,%1};\n"
+        : "+d"(d0), "+d"(d1) : "d"(a), "d"(b));
 }
 #endif
 __device__ __forceinline__ int fperm(int x) { return 3 * (x & 1) + 4 * ((x >> 1) & 1); }
@@ -863,32 +848,100 @@ __device__ __forceinline__ int v_swiz(int /*j*/) { return 0; }
 #endif
 
 // Load: bank[pcol(x, y) * RS + bank_k(k)] = T[k, a, 8 xb + x, b, 8 yb + y] = sum_K L R.
+// Software-pipelined prefetch: issue next (k, h) __ldg loads into separate registers BEFORE
+// issuing the current 4 DMMAs so ptxas overlaps L2/L1 load latency with tensor-core execution.
 __device__ __forceinline__ void load_t(lrx_c2* bank, const double2* lb, const double2* rb,
                                        int wl, int gr, int tk) {
     const int col0 = pcol(gr, 2 * tk) * RS;
     const int col1 = pcol(gr, 2 * tk + 1) * RS;
-#pragma unroll 1
-    for (int k = wl; k < NK; k += GW) {
-        double re0 = 0.0, re1 = 0.0, im0 = 0.0, im1 = 0.0;
-#pragma unroll
-        for (int h = 0; h < H; ++h) {
-            const double2 lv = __ldg(lb + (unsigned)((k * H + h) * 32));
-            const double2 rv = __ldg(rb + (unsigned)((k * H + h) * 32));
-            lrx_dmma(re0, re1, lv.x, rv.x);
+    constexpr bool FULL_2K = (NK >= 2 * GW) && (NK % (2 * GW) == 0);
+    auto dmma4 = [](double& re0, double& re1, double& im0, double& im1, double2 lv, double2 rv) {
+        lrx_dmma(re0, re1, lv.x, rv.x);
 #if LRX_CONJ
-            lrx_dmma(im0, im1, lv.x, -rv.y);
-            lrx_dmma(re0, re1, lv.y, rv.y);
+        lrx_dmma(im0, im1, lv.x, -rv.y);
+        lrx_dmma(re0, re1, lv.y, rv.y);
 #else
-            lrx_dmma(im0, im1, lv.x, rv.y);
-            lrx_dmma(re0, re1, -lv.y, rv.y);
+        lrx_dmma(im0, im1, lv.x, rv.y);
+        lrx_dmma(re0, re1, -lv.y, rv.y);
 #endif
-            lrx_dmma(im0, im1, lv.y, rv.x);
+        lrx_dmma(im0, im1, lv.y, rv.x);
+    };
+    if constexpr (FULL_2K) {
+        double2 lv0 = __ldg(lb + (unsigned)((wl * H) * 32));
+        double2 rv0 = __ldg(rb + (unsigned)((wl * H) * 32));
+#pragma unroll 1
+        for (int k = wl; k < NK; k += 2 * GW) {
+            const int k1 = k + GW;
+            // Step A: k (prefetched in lv0, rv0)
+            double re0 = 0.0, re1 = 0.0, im0 = 0.0, im1 = 0.0;
+            double2 lv1, rv1;
+#pragma unroll
+            for (int h = 0; h < H; ++h) {
+                const bool last_h = (h + 1 == H);
+                const unsigned nxt = last_h ? (unsigned)((k1 * H) * 32)
+                                            : (unsigned)((k * H + h + 1) * 32);
+                if ((h & 1) == 0) {
+                    lv1 = __ldg(lb + nxt);
+                    rv1 = __ldg(rb + nxt);
+                    dmma4(re0, re1, im0, im1, lv0, rv0);
+                } else {
+                    lv0 = __ldg(lb + nxt);
+                    rv0 = __ldg(rb + nxt);
+                    dmma4(re0, re1, im0, im1, lv1, rv1);
+                }
+            }
+            const int bk0 = bank_k(k);
+            bank[col0 + bk0] = {re0, im0};
+            bank[col1 + bk0] = {re1, im1};
+            // Step B: k1 = k + GW (prefetched in lv1 if H odd else lv0)
+            double2 lcur = (H & 1) ? lv1 : lv0;
+            double2 rcur = (H & 1) ? rv1 : rv0;
+            re0 = re1 = im0 = im1 = 0.0;
+            const int k2 = k + 2 * GW;
+            const bool has_k2 = (k2 < NK);
+#pragma unroll
+            for (int h = 0; h < H; ++h) {
+                const bool last_h = (h + 1 == H);
+                double2 lnxt, rnxt;
+                if (!last_h) {
+                    const unsigned nxt = (unsigned)((k1 * H + h + 1) * 32);
+                    lnxt = __ldg(lb + nxt);
+                    rnxt = __ldg(rb + nxt);
+                } else if (has_k2) {
+                    const unsigned nxt = (unsigned)((k2 * H) * 32);
+                    lnxt = __ldg(lb + nxt);
+                    rnxt = __ldg(rb + nxt);
+                }
+                dmma4(re0, re1, im0, im1, lcur, rcur);
+                lcur = lnxt;
+                rcur = rnxt;
+            }
+            lv0 = lcur;
+            rv0 = rcur;
+            const int bk1 = bank_k(k1);
+            bank[col0 + bk1] = {re0, im0};
+            bank[col1 + bk1] = {re1, im1};
         }
-        lrx_c2 v0, v1;
-        v0.x = re0; v0.y = im0; v1.x = re1; v1.y = im1;
-        const int bk = bank_k(k);
-        bank[col0 + bk] = v0;
-        bank[col1 + bk] = v1;
+    } else {
+#pragma unroll 1
+        for (int k = wl; k < NK; k += GW) {
+            double re0 = 0.0, re1 = 0.0, im0 = 0.0, im1 = 0.0;
+            double2 lv = __ldg(lb + (unsigned)((k * H) * 32));
+            double2 rv = __ldg(rb + (unsigned)((k * H) * 32));
+#pragma unroll
+            for (int h = 0; h < H; ++h) {
+                double2 lv_nxt, rv_nxt;
+                if (h + 1 < H) {
+                    lv_nxt = __ldg(lb + (unsigned)((k * H + h + 1) * 32));
+                    rv_nxt = __ldg(rb + (unsigned)((k * H + h + 1) * 32));
+                }
+                dmma4(re0, re1, im0, im1, lv, rv);
+                if (h + 1 < H) { lv = lv_nxt; rv = rv_nxt; }
+            }
+            const int bk = bank_k(k);
+            bank[col0 + bk] = {re0, im0};
+            bank[col1 + bk] = {re1, im1};
+        }
     }
 }
 
@@ -1125,12 +1178,19 @@ __device__ __forceinline__ void conv3_group(
                 const int x = j >> 3, y = (j & 7) ^ fperm(x);
                 if (x < xlim && y < ylim) {
                     const lrx_v_t* vj = vb + (unsigned)((x * my + y) * NK);
+                    constexpr int V_BATCH = (E_REG <= 4) ? E_REG : 4;
 #pragma unroll
-                    for (int e = 0; e < E_REG; ++e) {
-                        const int rk = ((e & 1) << bm_mid.reg[0]) | (((e >> 1) & 1) << bm_mid.reg[1]) |
-                                       (LOG_E > 2 ? (((e >> 2) & 1) << bm_mid.reg[2]) : 0);
-                        const lrx_v_t vt = lrx_vldg(vj + (lane_k | rk));
-                        r[e] = lrx_vmul(r[e], vt);
+                    for (int e0 = 0; e0 < E_REG; e0 += V_BATCH) {
+                        lrx_v_t vt[V_BATCH];
+#pragma unroll
+                        for (int q = 0; q < V_BATCH; ++q) {
+                            const int e = e0 + q;
+                            const int rk = ((e & 1) << bm_mid.reg[0]) | (((e >> 1) & 1) << bm_mid.reg[1]) |
+                                           (LOG_E > 2 ? (((e >> 2) & 1) << bm_mid.reg[2]) : 0);
+                            vt[q] = lrx_vldg(vj + (lane_k | rk));
+                        }
+#pragma unroll
+                        for (int q = 0; q < V_BATCH; ++q) r[e0 + q] = lrx_vmul(r[e0 + q], vt[q]);
                     }
                 } else {
 #pragma unroll
@@ -1151,51 +1211,136 @@ __device__ __forceinline__ void conv3_group(
 #endif
 }
 
+// Streaming evict-first load for one-shot Pcr tiles (avoids evicting reused Rr/V from L2).
+__device__ __forceinline__ double2 lrx_ldcs_pc(const double2* __restrict__ p) {
+    return __ldcs(p);
+}
+
 // Single-bank decode: A[k, c, nu] += conj(Pc[k, c, a, 8 xb + mu]) U[k, mu, nu].
+// Software-pipelined 1-step-ahead prefetch of next (kk, h, mb) Pcr via __ldcs BEFORE issuing
+// the current 4 DMMAs (single-buffered SMEM u to keep register pressure <= 128, 0 spills).
 __device__ __forceinline__ void decode_bank(double (&acc)[KW][MB][4], const lrx_c2* bank,
                                             const double2* pb, int warp, int gr, int tk) {
     const int c0 = pcol(tk, gr) * RS;
     const int c1 = pcol(4 + tk, gr) * RS;
-#pragma unroll
-    for (int kk = 0; kk < KW; ++kk) {
+    constexpr int TOTAL = KW * 2 * MB;
+    constexpr bool FULL_K = (NK % NWARP == 0);
+    auto pc_at = [&](int kk, int h, int mb) -> double2 {
         const int k = warp + kk * NWARP;
-        if (k < NK) {
-            const int bk = bank_k(k);
+        return lrx_ldcs_pc(pb + (unsigned)(((k * MB + mb) * 2 + h) * 32));
+    };
+    if constexpr (FULL_K && TOTAL >= 2 && LRX_SM < 900) {
+        double2 pc = pc_at(0, 0, 0);
 #pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                const lrx_c2 ub = bank[(h == 0 ? c0 : c1) + bk];
+        for (int s = 0; s < TOTAL; ++s) {
+            const int kk = s / (2 * MB);
+            const int rem = s - kk * (2 * MB);
+            const int h = rem / MB;
+            const int mb = rem - h * MB;
+            const lrx_c2 ub = bank[(h == 0 ? c0 : c1) + bank_k(warp + kk * NWARP)];
+            double2 pc_nxt;
+            if (s + 1 < TOTAL) {
+                const int sn = s + 1;
+                const int kkn = sn / (2 * MB);
+                const int remn = sn - kkn * (2 * MB);
+                const int hn = remn / MB;
+                const int mbn = remn - hn * MB;
+                pc_nxt = pc_at(kkn, hn, mbn);
+            }
+            lrx_dmma(acc[kk][mb][0], acc[kk][mb][1], pc.x, ub.x);
+            lrx_dmma(acc[kk][mb][2], acc[kk][mb][3], pc.x, ub.y);
+            lrx_dmma(acc[kk][mb][0], acc[kk][mb][1], pc.y, ub.y);
+            lrx_dmma(acc[kk][mb][2], acc[kk][mb][3], -pc.y, ub.x);
+            if (s + 1 < TOTAL) pc = pc_nxt;
+        }
+    } else {
 #pragma unroll
-                for (int mb = 0; mb < MB; ++mb) {
-                    const double2 pc = __ldg(pb + (unsigned)(((k * MB + mb) * 2 + h) * 32));
+        for (int kk = 0; kk < KW; ++kk) {
+            const int k = warp + kk * NWARP;
+            if (k < NK) {
+                const int bk = bank_k(k);
+                double2 pc = lrx_ldcs_pc(pb + (unsigned)(((k * MB) * 2) * 32));
+#pragma unroll
+                for (int s = 0; s < 2 * MB; ++s) {
+                    const int h = s / MB, mb = s - h * MB;
+                    const lrx_c2 ub = bank[(h == 0 ? c0 : c1) + bk];
+                    double2 pc_nxt;
+                    if (s + 1 < 2 * MB) {
+                        const int hn = (s + 1) / MB, mbn = (s + 1) - hn * MB;
+                        pc_nxt = lrx_ldcs_pc(pb + (unsigned)(((k * MB + mbn) * 2 + hn) * 32));
+                    }
                     lrx_dmma(acc[kk][mb][0], acc[kk][mb][1], pc.x, ub.x);
                     lrx_dmma(acc[kk][mb][2], acc[kk][mb][3], pc.x, ub.y);
                     lrx_dmma(acc[kk][mb][0], acc[kk][mb][1], pc.y, ub.y);
                     lrx_dmma(acc[kk][mb][2], acc[kk][mb][3], -pc.y, ub.x);
+                    if (s + 1 < 2 * MB) pc = pc_nxt;
                 }
             }
         }
     }
 }
 
-// Dual-trial decode sharing one Pc load across bank0 (ti) and bank1 (ti+1), interleaving DMMAs.
+// Dual-trial decode sharing one Pc load across bank0 (ti) and bank1 (ti+1), interleaving DMMAs
+// and prefetching the next (kk, h, mb) Pcr via __ldcs BEFORE issuing the 8 DMMAs.
 __device__ __forceinline__ void decode_bank_dual(double (&acc0)[KW][MB][4], double (&acc1)[KW][MB][4],
                                                  const lrx_c2* bank0, const lrx_c2* bank1,
                                                  const double2* pb, int warp, int gr, int tk) {
     const int c0 = pcol(tk, gr) * RS;
     const int c1 = pcol(4 + tk, gr) * RS;
-#pragma unroll
-    for (int kk = 0; kk < KW; ++kk) {
+    constexpr int TOTAL = KW * 2 * MB;
+    constexpr bool FULL_K = (NK % NWARP == 0);
+    auto pc_at = [&](int kk, int h, int mb) -> double2 {
         const int k = warp + kk * NWARP;
-        if (k < NK) {
-            const int bk = bank_k(k);
+        return lrx_ldcs_pc(pb + (unsigned)(((k * MB + mb) * 2 + h) * 32));
+    };
+    if constexpr (FULL_K && TOTAL >= 2 && LRX_SM < 900) {
+        double2 pc = pc_at(0, 0, 0);
 #pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                const int col = (h == 0 ? c0 : c1) + bk;
-                const lrx_c2 u0 = bank0[col];
-                const lrx_c2 u1 = bank1[col];
+        for (int s = 0; s < TOTAL; ++s) {
+            const int kk = s / (2 * MB);
+            const int rem = s - kk * (2 * MB);
+            const int h = rem / MB;
+            const int mb = rem - h * MB;
+            const int col = (h == 0 ? c0 : c1) + bank_k(warp + kk * NWARP);
+            const lrx_c2 u0 = bank0[col];
+            const lrx_c2 u1 = bank1[col];
+            double2 pc_nxt;
+            if (s + 1 < TOTAL) {
+                const int sn = s + 1;
+                const int kkn = sn / (2 * MB);
+                const int remn = sn - kkn * (2 * MB);
+                const int hn = remn / MB;
+                const int mbn = remn - hn * MB;
+                pc_nxt = pc_at(kkn, hn, mbn);
+            }
+            lrx_dmma(acc0[kk][mb][0], acc0[kk][mb][1], pc.x, u0.x);
+            lrx_dmma(acc1[kk][mb][0], acc1[kk][mb][1], pc.x, u1.x);
+            lrx_dmma(acc0[kk][mb][2], acc0[kk][mb][3], pc.x, u0.y);
+            lrx_dmma(acc1[kk][mb][2], acc1[kk][mb][3], pc.x, u1.y);
+            lrx_dmma(acc0[kk][mb][0], acc0[kk][mb][1], pc.y, u0.y);
+            lrx_dmma(acc1[kk][mb][0], acc1[kk][mb][1], pc.y, u1.y);
+            lrx_dmma(acc0[kk][mb][2], acc0[kk][mb][3], -pc.y, u0.x);
+            lrx_dmma(acc1[kk][mb][2], acc1[kk][mb][3], -pc.y, u1.x);
+            if (s + 1 < TOTAL) pc = pc_nxt;
+        }
+    } else {
 #pragma unroll
-                for (int mb = 0; mb < MB; ++mb) {
-                    const double2 pc = __ldg(pb + (unsigned)(((k * MB + mb) * 2 + h) * 32));
+        for (int kk = 0; kk < KW; ++kk) {
+            const int k = warp + kk * NWARP;
+            if (k < NK) {
+                const int bk = bank_k(k);
+                double2 pc = lrx_ldcs_pc(pb + (unsigned)(((k * MB) * 2) * 32));
+#pragma unroll
+                for (int s = 0; s < 2 * MB; ++s) {
+                    const int h = s / MB, mb = s - h * MB;
+                    const int col = (h == 0 ? c0 : c1) + bk;
+                    const lrx_c2 u0 = bank0[col];
+                    const lrx_c2 u1 = bank1[col];
+                    double2 pc_nxt;
+                    if (s + 1 < 2 * MB) {
+                        const int hn = (s + 1) / MB, mbn = (s + 1) - hn * MB;
+                        pc_nxt = lrx_ldcs_pc(pb + (unsigned)(((k * MB + mbn) * 2 + hn) * 32));
+                    }
                     lrx_dmma(acc0[kk][mb][0], acc0[kk][mb][1], pc.x, u0.x);
                     lrx_dmma(acc1[kk][mb][0], acc1[kk][mb][1], pc.x, u1.x);
                     lrx_dmma(acc0[kk][mb][2], acc0[kk][mb][3], pc.x, u0.y);
@@ -1204,6 +1349,7 @@ __device__ __forceinline__ void decode_bank_dual(double (&acc0)[KW][MB][4], doub
                     lrx_dmma(acc1[kk][mb][0], acc1[kk][mb][1], pc.y, u1.y);
                     lrx_dmma(acc0[kk][mb][2], acc0[kk][mb][3], -pc.y, u0.x);
                     lrx_dmma(acc1[kk][mb][2], acc1[kk][mb][3], -pc.y, u1.x);
+                    if (s + 1 < 2 * MB) pc = pc_nxt;
                 }
             }
         }
@@ -1313,13 +1459,23 @@ __device__ __forceinline__ void run_single_trial(
                         (long long)t * g.l_stride + (unsigned)xb1_ * l_step;
                     const double2* rb = reinterpret_cast<const double2*>(Rr) + lane +
                         (long long)t * g.r_stride + (unsigned)(b * (int)g.nyb + yb) * l_step;
+#if LRX_VSTAGE >= 2
+                    lrx_v_t* const vs1 = vs + TR * VRS;
+                    stage_v(vs1, V, xb1_, yb, g, gtid);
+#endif
                     load_t(bank1, lb, rb, wl, gr, tk);
                 }
                 gsync();
+#if LRX_VSTAGE >= 2
+                lrx_v_t* const vs1 = vs + TR * VRS;
+                conv3_group<true>(bank1, vs1, nullptr, (int)g.my, 8, ylim,
+                                  WaitVGrp0{gsync, true, false}, gtid, wl, lane, gsync);
+#else
                 const int xlim = min(8, (int)g.mx - xb1_ * 8);
                 const lrx_v_t* vb = V + ((long long)xb1_ * 8 * g.my + yb * 8) * NK;
                 conv3_group<false>(bank1, vs, vb, (int)g.my, xlim, ylim,
                                    WaitVGrp1{}, gtid, wl, lane, gsync);
+#endif
             }
             __syncthreads();
             {
@@ -1629,13 +1785,7 @@ extern "C" __global__ void __launch_bounds__(LRX_THREADS, 1) lrx_kconv_outer_dec
 }
 )__lrx__";
 
-struct DecodeGeo {                          // the embedded source declares the same struct
-    long long na, nxb, nb, nyb, mx, my, nc;
-    long long items, per, combos;
-    long long bt, t_groups, work, ngrp, n_chunks, chunk_xb;
-    long long l_stride, r_stride, a_stride;
-    double scale;
-};
+    // DecodeGeo is imported from common/kconv_abi.h at namespace scope above.
 
 static bool is_pow2_le8(int n) { return n >= 1 && n <= 8 && (n & (n - 1)) == 0; }
 
@@ -1682,17 +1832,21 @@ static ffi::Error build_decode(int nkx, int nky, int nkz, int K, int mb, int con
     const long long rs = (reg_mode > 0) ? (nk | 1LL) : geo.rs();
     const long long vrs = (reg_mode == 2) ? nk : ((reg_mode == 1) ? (nk | 1LL) : nk);
     const long long smem2 = 2LL * static_cast<long long>(kTile) * kTile * rs * 16LL;
-    const long long smemv = smem2 + static_cast<long long>(kTile) * kTile * vrs * v_elem_bytes;
-    const int vstage = (smemv + 16 <= smem_optin) ? 1 : 0;
-    const long long smem = vstage ? smemv : smem2;
+    const long long smem_v_slot = static_cast<long long>(kTile) * kTile * vrs * v_elem_bytes;
+    const long long smemv = smem2 + smem_v_slot;
+    const long long smemv2 = smem2 + 2LL * smem_v_slot;
+    const int vstage = (smemv2 + 16 <= smem_optin) ? 2 : ((smemv + 16 <= smem_optin) ? 1 : 0);
+    const long long smem = (vstage == 2) ? smemv2 : ((vstage == 1) ? smemv : smem2);
+    const long long smem_1v = (vstage >= 1) ? smemv : smem2;
 
     const long long kw = (nk + (threads / 32) - 1) / (threads / 32);
     int bt_reg = 1;
     if (kw * mb <= 8) {
         if (reg_mode > 0) {
             const int max_axis = std::max({nkx, nky, nkz});
-            // E_REG == 8 uses 32 fp64-half regs in conv3_group, so cap acc to 4 blocks to stay spill-free.
-            const int max_acc_blocks = (reg_mode == 2 && max_axis == 8) ? 4 : 8;
+            // E_REG == 8 (8x8x1: KW=4, MB=1) fits BT_REG=2 (8 acc blocks + 32 FFT regs <= 128);
+            // keep MB >= 2 capped at BT_REG=1 so register count stays spill-free.
+            const int max_acc_blocks = (reg_mode == 2 && max_axis == 8 && kw * mb > 4) ? 4 : 8;
             const int raw_bt = static_cast<int>(max_acc_blocks / std::max(1LL, kw * mb));
             bt_reg = raw_bt >= 4 ? 4 : (raw_bt >= 2 ? 2 : 1);
         } else {
@@ -1731,7 +1885,8 @@ static ffi::Error build_decode(int nkx, int nky, int nkz, int K, int mb, int con
     rtc::Program prog;
     prog.src = kDecodeSrc;
     prog.name = "lrx_kconv_outer_decode.cu";
-    prog.headers = {{kbox::kHeaderName, kbox::kHeaderSrc}};
+    prog.headers = {{kbox::kHeaderName, kbox::kHeaderSrc},
+                    {kconv_abi_src::kHeaderName, kconv_abi_src::kHeaderSrc}};
     prog.defs = {
         "--std=c++17", "--device-as-default-execution-space", "--generate-line-info",
         "--gpu-architecture=sm_" + std::to_string(cc_major) + std::to_string(cc_minor),
@@ -1751,7 +1906,8 @@ static ffi::Error build_decode(int nkx, int nky, int nkz, int K, int mb, int con
     if (!dir.empty()) {
         std::ostringstream name;
         name << dir << "/kconv_outer_dec_" << nkx << "x" << nky << "x" << nkz << "_K" << K << "_mb" << mb
-             << "_c" << conj_r << (fma ? "_fma" : "") << (vstage ? "_vs" : "_vl2") << (vreal ? "_vr" : "")
+             << "_c" << conj_r << (fma ? "_fma" : "") << (vstage == 2 ? "_vs2" : (vstage ? "_vs" : "_vl2"))
+             << (vreal ? "_vr" : "")
              << "_r" << reg_mode << "_b" << bt_reg << "_sm" << cc_major << cc_minor << "_" << key_hex << ".cubin";
         path = name.str();
     }
@@ -1761,6 +1917,7 @@ static ffi::Error build_decode(int nkx, int nky, int nkz, int K, int mb, int con
     Built b;
     b.fn = img.fn;
     b.smem = static_cast<int>(smem);
+    b.smem_1v = static_cast<int>(smem_1v);
     b.minb = minb;
     b.sms = sms;
     b.l2_bytes = l2_bytes;
@@ -1774,7 +1931,7 @@ static ffi::Error build_decode(int nkx, int nky, int nkz, int K, int mb, int con
                      "V=%s/%s mode=%s bt_reg=%d sm_%d%d in %.1f ms (%d threads, %d blocks/SM, smem=%d B of %d, "
                      "cubin %s)\n",
                      img.from_disk ? "disk-cache hit" : "NVRTC built", nkx, nky, nkz, K, mb, conj_r,
-                     fma ? "fma" : "dmma", vstage ? "staged" : "L2", vreal ? "f64" : "c128",
+                     fma ? "fma" : "dmma", vstage == 2 ? "staged2" : (vstage ? "staged" : "L2"), vreal ? "f64" : "c128",
                      reg_mode == 2 ? "reg-shfl" : (reg_mode == 1 ? "reg-1lane" : "smem-fusedx"), bt_reg,
                      cc_major, cc_minor, img.ms, threads, minb, b.smem, smem_optin,
                      path.empty() ? "not cached (no cubin_dir)"
@@ -1960,9 +2117,10 @@ static ffi::Error KleadOuterDecode(cudaStream_t stream, ffi::ScratchAllocator sc
     void* ap = A->untyped_data();
     void* args[] = {(void*)&lp, (void*)&rp, (void*)&vp, (void*)&cp, (void*)&ap, (void*)&sp, (void*)&np, (void*)&g};
     const long long grid = std::min<long long>(slots_resident, g.work);
+    const int launch_smem = (na == 1) ? k->smem : k->smem_1v;
     CUresult cr = driver_api().LaunchKernel(k->fn, static_cast<unsigned>(grid), 1, 1,
                                             static_cast<unsigned>(k->threads), 1, 1,
-                                            static_cast<unsigned>(k->smem), reinterpret_cast<CUstream>(stream),
+                                            static_cast<unsigned>(launch_smem), reinterpret_cast<CUstream>(stream),
                                             args, nullptr);
     if (cr != CUDA_SUCCESS) return fail("cuLaunchKernel", err_string(cr));
     return ffi::Error::Success();

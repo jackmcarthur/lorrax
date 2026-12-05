@@ -537,6 +537,12 @@ if(LORRAX_CUFFT_ON)
                    "${CMAKE_CURRENT_BINARY_DIR}/generated/kbox_stage_src.h" @ONLY)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
                  "${CMAKE_CURRENT_SOURCE_DIR}/cufft/kbox_stage.cuh")
+    # Pure-POD kconv ABI structs as text for NVRTC (common/kconv_abi_src.h.in).
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/common/kconv_abi.h" LRX_KCONV_ABI_SRC)
+    configure_file("${CMAKE_CURRENT_SOURCE_DIR}/common/kconv_abi_src.h.in"
+                   "${CMAKE_CURRENT_BINARY_DIR}/generated/kconv_abi_src.h" @ONLY)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+                 "${CMAKE_CURRENT_SOURCE_DIR}/common/kconv_abi.h")
     target_compile_options(build_kconv_mathdx_cuda PRIVATE
         -Wall -Wextra)
     # The CUDA FFT leg: the nvidia-mathdx k-convolution family (the cuFFT
@@ -1486,9 +1492,13 @@ configure_file("${CMAKE_CURRENT_SOURCE_DIR}/kdft/kbox_unfold_src.h.in"
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/cufft/kbox_stage.cuh" LRX_KBOX_SRC)
 configure_file("${CMAKE_CURRENT_SOURCE_DIR}/cufft/kbox_stage_src.h.in"
                "${CMAKE_CURRENT_BINARY_DIR}/generated/kbox_stage_src.h" @ONLY)
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/common/kconv_abi.h" LRX_KCONV_ABI_SRC)
+configure_file("${CMAKE_CURRENT_SOURCE_DIR}/common/kconv_abi_src.h.in"
+               "${CMAKE_CURRENT_BINARY_DIR}/generated/kconv_abi_src.h" @ONLY)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
              "${CMAKE_CURRENT_SOURCE_DIR}/kdft/kbox_unfold_kernel.h"
-             "${CMAKE_CURRENT_SOURCE_DIR}/cufft/kbox_stage.cuh")
+             "${CMAKE_CURRENT_SOURCE_DIR}/cufft/kbox_stage.cuh"
+             "${CMAKE_CURRENT_SOURCE_DIR}/common/kconv_abi.h")
 # The k-box R-space kernels (modes 9 and 11, kdft/kbox_rspace_src.h.in) on the same stage text.
 # The device-bounds active-range GEMM kernel (active_gemm/active_gemm_src.h.in), embedded as text.
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/active_gemm/active_gemm_kernel.h" LRX_ACTIVE_GEMM_SRC)

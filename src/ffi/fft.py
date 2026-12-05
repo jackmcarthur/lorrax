@@ -3877,12 +3877,19 @@ def make_kconv_chi_unfold(mesh: Mesh, kgrid, tables, *, n_out: int, complete: bo
     q_store = chi_q_store_ok(mesh, kg, ns, n_out)
     if kconv_backend(mesh, kgrid) == "mathdx":
         _require_target(KCONV_CHI_UNFOLD_TARGET, "CUDA")
+        use_kf = ns <= 2 and chi_unfold_scratch_bytes(kg, ns, 1) == 0
+
+        def _chi_kf_args(t):
+            if not use_kf:
+                return ()
+            return klead_unfold_kf(kg, t.lsrc, t.rsrc, ns)
 
         def apply_q(gv, gc, alpha, gvt, gct, conj_src, t, live, qsel):
             out = jax.ShapeDtypeStruct((1, int(qsel.shape[0]), int(gv.shape[1]), int(gv.shape[3])), jnp.complex128)
             call = jax.ffi.ffi_call(KCONV_CHI_UNFOLD_Q_TARGET, out)
             return call(flat(gv), flat(gvt), flat(gc), flat(gct), t.row, t.trs, t.lsrc, t.rsrc,
-                        t.mph, t.nph, t.spin, alpha, qsel, *(() if live is None else (live,)),
+                        t.mph, t.nph, t.spin, alpha, qsel,
+                        *(() if live is None else (live,)), *_chi_kf_args(t),
                         nkx=np.int64(kg[0]), nky=np.int64(kg[1]), nkz=np.int64(kg[2]),
                         si=np.float64(si), sf=np.float64(sf), conj_trs=np.int64(2 if conj_src else 0),
                         complete=np.int64(complete), **_mathdx_common())
@@ -3899,7 +3906,8 @@ def make_kconv_chi_unfold(mesh: Mesh, kgrid, tables, *, n_out: int, complete: bo
                 call = jax.ffi.ffi_call(KCONV_CHI_UNFOLD_TARGET, jax.ShapeDtypeStruct(acc.shape, acc.dtype),
                                         input_output_aliases={12: 0})
             return call(flat(gv), flat(gvt), flat(gc), flat(gct), t.row, t.trs, t.lsrc, t.rsrc,
-                        t.mph, t.nph, t.spin, alpha, acc, *(() if live is None else (live,)),
+                        t.mph, t.nph, t.spin, alpha, acc,
+                        *(() if live is None else (live,)), *_chi_kf_args(t),
                         nkx=np.int64(kg[0]), nky=np.int64(kg[1]), nkz=np.int64(kg[2]),
                         si=np.float64(si), conj_trs=np.int64(2 if conj_src else 0),
                         complete=np.int64(complete), scratch_bytes=np.int64(budget),

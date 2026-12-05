@@ -14,32 +14,12 @@ namespace lorrax_ffi::fourier_plan {
 
 namespace {
 
-// Granlund-Montgomery unsigned 32-bit invariant fast-divmod:
-// exact for all x in [0, 2^32 - 1] and all d in [1, 2^31].
-struct FastDiv32 {
-    uint32_t d;
-    uint32_t mul;
-    uint32_t sh1;
-    uint32_t sh2;
-};
+using lorrax_ffi::fourier_plan_common::FastDiv32;
+using lorrax_ffi::fourier_plan_common::make_fast_div32;
 
 struct FastDiv32Triple {
     FastDiv32 ax[3];
 };
-
-static inline FastDiv32 make_fast_div32(uint32_t d) {
-    if (d <= 1u) return FastDiv32{1u, 0u, 0u, 0u};
-    uint32_t l = 0u;
-    uint32_t p = 1u;
-    while (p < d) {
-        p <<= 1;
-        ++l;
-    }
-    const uint64_t diff = static_cast<uint64_t>(p) - static_cast<uint64_t>(d);
-    const uint32_t mul =
-        (diff == 0u) ? 0u : static_cast<uint32_t>(((diff << 32) / static_cast<uint64_t>(d)) + 1ULL);
-    return FastDiv32{d, mul, 1u, l - 1u};
-}
 
 __device__ __forceinline__ uint32_t fast_divmod32(uint32_t x, const FastDiv32& fd,
                                                   uint32_t& rem_out) {

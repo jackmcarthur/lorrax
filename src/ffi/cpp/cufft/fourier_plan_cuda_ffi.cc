@@ -141,33 +141,13 @@ struct PlanEntry {
     std::unique_ptr<Plan> plan;
 };
 
-constexpr int64_t kIntMax = 2147483647LL;
-
-// cuFFT's plan API and cuBLAS take int sizes: refuse, by name, anything past INT_MAX.
-static bool fits_int(std::initializer_list<int64_t> v) {
-    for (int64_t x : v) if (x < 0 || x > kIntMax) return false;
-    return true;
-}
-
-constexpr double kPi = 3.14159265358979323846;
+using lorrax_ffi::fourier_plan_common::kIntMax;
+using lorrax_ffi::fourier_plan_common::kPi;
+using lorrax_ffi::fourier_plan_common::fits_int;
+using lorrax_ffi::fourier_plan_common::prod;
 
 static std::mutex g_mu;
 static std::unordered_map<uint64_t, std::vector<PlanEntry>> g_plans;
-
-// A[j', j] = s·exp(sign·2πi·(o[j']·i[j] mod n)/n), row-major (n_out × n_in).
-static std::vector<cuDoubleComplex> fourier_matrix(int64_t n, const int64_t* o, int64_t n_out,
-                                                    const int64_t* in, int64_t n_in, int sign,
-                                                    double s) {
-    std::vector<cuDoubleComplex> a(size_t(n_out) * size_t(n_in));
-    for (int64_t r = 0; r < n_out; ++r)
-        for (int64_t c = 0; c < n_in; ++c) {
-            int64_t m = ((o[r] % n) * (in[c] % n)) % n;
-            if (2 * m > n) m -= n;
-            const double ang = sign * 2.0 * kPi * double(m) / double(n);
-            a[size_t(r) * n_in + c] = make_cuDoubleComplex(s * std::cos(ang), s * std::sin(ang));
-        }
-    return a;
-}
 
 template <class T>
 static ffi::Error upload(Plan& p, const std::vector<T>& h, T** dptr) {
@@ -178,12 +158,6 @@ static ffi::Error upload(Plan& p, const std::vector<T>& h, T** dptr) {
     p.owned.push_back(ptr);
     *dptr = static_cast<T*>(ptr);
     return ffi::Error::Success();
-}
-
-static int64_t prod(const int64_t* e, int d) {
-    int64_t r = 1;
-    for (int a = 0; a < d; ++a) r *= e[a];
-    return r;
 }
 
 // ---- the fused supported pair ------------------------------------------------
@@ -423,8 +397,9 @@ static ffi::Error build_plan(Plan& p, int dev, int64_t batch, ffi::Span<const in
             st.smem = k.smem;
             st.grid = k.grid;
             for (int a : {d - 2, d - 1}) {
-                auto h = fourier_matrix(n[a], out_idx.begin() + ooff[a], kout[a],
-                                        in_idx.begin() + ioff[a], kin[a], sign, scale[a]);
+                auto h = fourier_plan_common::fourier_matrix<cuDoubleComplex>(
+                    n[a], out_idx.begin() + ooff[a], kout[a],
+                    in_idx.begin() + ioff[a], kin[a], sign, scale[a]);
                 if (auto e = upload(p, h, a == d - 2 ? &st.mat : &st.mat2); e.failure()) return e;
             }
             if (alpha_pending) {
@@ -445,8 +420,9 @@ static ffi::Error build_plan(Plan& p, int dev, int64_t batch, ffi::Span<const in
             Step st;
             st.kind = Step::kGemm;
             st.axis = a;
-            auto h = fourier_matrix(n[a], out_idx.begin() + ooff[a], kout[a],
-                                    in_idx.begin() + ioff[a], kin[a], sign, scale[a]);
+            auto h = fourier_plan_common::fourier_matrix<cuDoubleComplex>(
+                n[a], out_idx.begin() + ooff[a], kout[a],
+                in_idx.begin() + ioff[a], kin[a], sign, scale[a]);
             if (auto e = upload(p, h, &st.mat); e.failure()) return e;
             if (alpha_pending) {
                 st.sr = fft_scale;

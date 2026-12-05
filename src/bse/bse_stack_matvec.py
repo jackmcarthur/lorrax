@@ -623,14 +623,37 @@ def _fused_block_batch_A(fused, xs_batch, mu_i, nu_j, W_ij, pc_t, inv_leg=None):
     return _rank_partial(apply(jnp.moveaxis(mu_i[0], 1, -1), R_b, W_ij, pc_t, conj_r=False))
 
 
-def _fused_block_batch_AB(fused, xs_batch, mu_i, nu_j, W_ij, pc_t):
-    """Batched fused coupling-pair decode over ``bt`` trials, reusing hoisted ``pc_t`` and ``W_ij``."""
+def _fused_block_batch_AB(fused, xs_batch, mu_i, nu_j, W_ij, pc_t, inv_leg=None):
+    """Batched fused coupling-pair decode over ``bt`` trials, reusing hoisted ``pc_t``, ``W_ij``,
+    and (when both A and B share a trial-invariant leg at minimal rank) hoisted 4-D ``inv_leg``."""
     prep, apply = fused
     pc_t = prep(mu_i[0]) if pc_t is None else pc_t
     X_batch, Xb_batch, s_batch = xs_batch
     bt = int(X_batch.shape[0])
     psi_c_X, psi_v_X = mu_i[0], mu_i[1]
     psi_v_Y, psi_c_Y = nu_j[0], nu_j[1]
+    # Scale the compact (bt, n_c, n_v, nk) excitation once before einsum instead of
+    # materializing a full (bt, nk, ns, bm, K) scaled copy of L_B.
+    Xb_s = Xb_batch * s_batch[:, None, None, None]
+    r_inv_ab = (psi_v_Y.shape[1] <= psi_c_X.shape[1]) and (psi_v_X.shape[1] >= psi_c_Y.shape[1])
+    l_inv_ab = (psi_v_Y.shape[1] > psi_c_X.shape[1]) and (psi_v_X.shape[1] < psi_c_Y.shape[1])
+    if r_inv_ab:
+        L_A = jnp.einsum("kctM,bcvk->bktMv", psi_c_X, X_batch)
+        L_B = jnp.einsum("kvtM,bcvk->bktMc", psi_v_X, Xb_s)
+        L_cat = jnp.concatenate([L_A, L_B], axis=-1)
+        if inv_leg is not None:
+            return _rank_partial(apply(L_cat, inv_leg, W_ij, pc_t, conj_r=False, r_tiled=True))
+        R_cat = jnp.concatenate([jnp.conj(psi_v_Y), jnp.conj(psi_c_Y)], axis=1)
+        return _rank_partial(apply(L_cat, R_cat, W_ij, pc_t, conj_r=False))
+    if l_inv_ab:
+        R_A = jnp.einsum("kvsN,bcvk->bkcsN", jnp.conj(psi_v_Y), X_batch)
+        R_B = jnp.einsum("kcsN,bcvk->bkvsN", jnp.conj(psi_c_Y), Xb_s)
+        R_cat = jnp.concatenate([R_A, R_B], axis=2)
+        if inv_leg is not None:
+            return _rank_partial(apply(inv_leg, R_cat, W_ij, pc_t, conj_r=False, l_tiled=True))
+        L_cat = jnp.concatenate(
+            [jnp.moveaxis(psi_c_X, 1, -1), jnp.moveaxis(psi_v_X, 1, -1)], axis=-1)
+        return _rank_partial(apply(L_cat, R_cat, W_ij, pc_t, conj_r=False))
     if psi_v_Y.shape[1] <= psi_c_X.shape[1]:
         L_A = jnp.einsum("kctM,bcvk->bktMv", psi_c_X, X_batch)
         R_A = jnp.broadcast_to(jnp.conj(psi_v_Y)[None], (bt,) + psi_v_Y.shape)
@@ -639,10 +662,11 @@ def _fused_block_batch_AB(fused, xs_batch, mu_i, nu_j, W_ij, pc_t):
                                (bt, psi_c_X.shape[0], psi_c_X.shape[2], psi_c_X.shape[3], psi_c_X.shape[1]))
         R_A = jnp.einsum("kvsN,bcvk->bkcsN", jnp.conj(psi_v_Y), X_batch)
     if psi_v_X.shape[1] <= psi_c_Y.shape[1]:
-        L_B = jnp.moveaxis(psi_v_X, 1, -1)[None] * s_batch[:, None, None, None, None]
-        R_B = jnp.einsum("kcsN,bcvk->bkvsN", jnp.conj(psi_c_Y), Xb_batch)
+        L_B = jnp.broadcast_to(jnp.moveaxis(psi_v_X, 1, -1)[None],
+                               (bt, psi_v_X.shape[0], psi_v_X.shape[2], psi_v_X.shape[3], psi_v_X.shape[1]))
+        R_B = jnp.einsum("kcsN,bcvk->bkvsN", jnp.conj(psi_c_Y), Xb_s)
     else:
-        L_B = jnp.einsum("kvtM,bcvk->bktMc", psi_v_X, Xb_batch) * s_batch[:, None, None, None, None]
+        L_B = jnp.einsum("kvtM,bcvk->bktMc", psi_v_X, Xb_s)
         R_B = jnp.broadcast_to(jnp.conj(psi_c_Y)[None], (bt,) + psi_c_Y.shape)
     L_cat = jnp.concatenate([L_A, L_B], axis=-1)
     R_cat = jnp.concatenate([R_A, R_B], axis=2)
@@ -860,6 +884,7 @@ def _blocked_w_term(plan, W_R, w_layout, *, route_name: str, rank: int,
         _, n_c, ns = (int(n) for n in mu[0].shape[:3])
         n_v = int(nu[0].shape[1])
         r_inv_tda = (not coupling) and (n_v <= n_c)
+        r_inv_ab = coupling and (n_v == n_c)
 
         # Byte-driven trial batch cap (fits half of TILE_BYTES for A_j + fused legs).
         leg_bytes = 4 * -(-rank // 4) * (bm + bn) if route_name == "fused" else 0
@@ -914,7 +939,9 @@ def _blocked_w_term(plan, W_R, w_layout, *, route_name: str, rank: int,
                     prep, apply = fused
                     pc_t = prep(mu[0])
                     if coupling:
-                        A_b = _fused_block_batch_AB(fused, xs_batch, mu, nu, W, pc_t)
+                        inv = (apply.prep_r(jnp.concatenate([jnp.conj(nu[0]), jnp.conj(nu[1])], axis=1))
+                               if r_inv_ab else None)
+                        A_b = _fused_block_batch_AB(fused, xs_batch, mu, nu, W, pc_t, inv_leg=inv)
                     else:
                         inv = (apply.prep_r(nu[0]) if r_inv_tda
                                else apply.prep_l(jnp.moveaxis(mu[0], 1, -1)))
@@ -925,8 +952,9 @@ def _blocked_w_term(plan, W_R, w_layout, *, route_name: str, rank: int,
 
             def nu_step(WX, j):
                 nu_j, n0 = _take_block(nu, j, bn, nu_loc)
-                rr_inv = (fused[1].prep_r(nu_j[0])
-                          if (route_name == "fused" and r_inv_tda) else None)
+                rr_inv = (fused[1].prep_r(nu_j[0]) if (route_name == "fused" and r_inv_tda)
+                          else (fused[1].prep_r(jnp.concatenate([jnp.conj(nu_j[0]), jnp.conj(nu_j[1])], axis=1))
+                                if (route_name == "fused" and r_inv_ab) else None))
 
                 def mu_step(A_j, i):
                     mu_i, m0 = _take_block(mu, i, bm, mu_loc)
@@ -934,7 +962,8 @@ def _blocked_w_term(plan, W_R, w_layout, *, route_name: str, rank: int,
                     if route_name == "fused":
                         pc_t = fused[0](mu_i[0])
                         if coupling:
-                            A_ij = _fused_block_batch_AB(fused, xs_batch, mu_i, nu_j, W_ij, pc_t)
+                            A_ij = _fused_block_batch_AB(
+                                fused, xs_batch, mu_i, nu_j, W_ij, pc_t, inv_leg=rr_inv)
                         elif r_inv_tda:
                             A_ij = _fused_block_batch_A(
                                 fused, xs_batch, mu_i, nu_j, W_ij, pc_t, inv_leg=rr_inv)

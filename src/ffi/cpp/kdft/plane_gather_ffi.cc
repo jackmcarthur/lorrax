@@ -27,6 +27,7 @@
 
 #include "../common/ffi_helpers.h"
 #include "../common/gpu_runtime.h"
+#include "../common/kconv_abi.h"
 #include "../common/leg.h"
 #include "../common/rtc_build.h"
 #include "generated/kbox_stage_src.h"
@@ -45,12 +46,7 @@ static ffi::Error fail(const char* gate, const std::string& why,
     return ffi::Error(code, std::string("GATE ") + gate + ": " + why);
 }
 
-struct PlaneGather {                                    // plane_gather_kernel.h, field for field
-    const int* gidx;
-    const int* row_of;
-    const int* start;
-    long long rows, n_col, planes, s_len, n_pg, inner;
-};
+using lorrax_ffi::kconv_abi::PlaneGather;               // plane_gather_kernel.h, field for field
 
 // LDS of PB planes plus the kernel's static tables live[n_b] (1 B), rowb[rows] (4 B), foff[PB] (8 B),
 // 16 B slack (ffi.fft.kdft_plane_fft_pb mirrors it).

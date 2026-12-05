@@ -56,17 +56,15 @@ KDFT_GRIDS_C64 = ((16, 16, 16), (97, 97, 1), (20, 20, 20))
 #: Past the bound: the router keeps these on XLA and names the gate.
 KDFT_REFUSED = (((128, 81, 1), "GATE kdft-nk"), ((129, 1, 1), "GATE kdft-axis"))
 #: The CUDA arm list (kconv.md#arms): (mode, k-grid, n_s, the arm the build log names on an A100).
-#: "chain" is mode 7's stage / transform3 / store chain, reached through the legacy
-#: ``lorrax_mathdx_kconv_klead_unfold_block`` target at an output spin block d < n_s.  Mode 9:
-#: single below N_k = 128 (4^3), w2 from it (6^3, the bottom of its range, and 8^3).
+#: Mode 9: single below N_k = 128 (4^3), w2 from it (6^3, the bottom of its range, and 8^3).
 ARM_OPTIN = 166912
 ARM_CASES = (
-    (7, (6, 6, 6), 2, "m7f"), (7, (6, 6, 6), 1, "m7f"), (7, (4, 4, 4), 4, "tt"), (7, (6, 6, 6), 2, "chain"),
+    (7, (6, 6, 6), 2, "m7f"), (7, (6, 6, 6), 1, "m7f"), (7, (4, 4, 4), 4, "tt"),
     (7, (14, 14, 14), 2, "m7s"), (7, (14, 14, 14), 1, "arm2"), (7, (9, 9, 9), 4, "arm2"),
     (7, (22, 22, 22), 1, "arm1"),
     (9, (4, 4, 4), 1, "single"), (9, (6, 6, 6), 1, "w2"), (9, (8, 8, 8), 1, "w2"),
     (9, (14, 14, 14), 1, "split"),
-    (11, (8, 8, 8), 2, "m11f"), (11, (8, 8, 8), 2, "m11q"), (11, (4, 4, 4), 1, "single"),
+    (11, (8, 8, 8), 2, "m11f"), (11, (8, 8, 8), 2, "m11q"), (11, (4, 4, 4), 1, "m11f"),
     (11, (4, 4, 4), 4, "tt"), (11, (11, 11, 11), 2, "split"),
 )
 
@@ -365,25 +363,6 @@ def arm_cases(mesh):
                             F.make_kconv_klead(mesh, kg, P(None, None, None, None, "x", None, "y"),
                                                P(None, None, None, "x", "y"), norm="ortho", mult=mult))
                 a, b = both(build, lambda fs: fs[0](G, Gt, fs[1].prep(Wk)))
-                if arm == "chain":            # d = 1 of n_s = 2 through the legacy _block target
-                    _, kout = F._store_row_map(rows, nk, "gate")
-                    scale = F.ffi_fft_scale("ifftn", "ortho", nk) * F.ffi_fft_scale("fftn", "ortho", nk) * mult
-                    fs = build()
-                    wp = fs[1].prep(Wk)
-
-                    def local(g, gt, v, tg=tg, kg=kg, kout=kout, scale=scale):
-                        t = local_unfold_load_tables(tg)
-                        n_par, mx, _, my, _ = (int(s) for s in g.shape)
-                        flat = lambda x: x.reshape(n_par, mx * ns, my * ns)
-                        o = jax.ShapeDtypeStruct((len(rows), 1, mx, 1, my), g.dtype)
-                        return jax.ffi.ffi_call("lorrax_mathdx_kconv_klead_unfold_block", o)(
-                            flat(g), flat(gt), t.row, t.trs, t.lsrc, t.rsrc, t.mph, t.nph, t.spin,
-                            jnp.asarray(kout), v, nkx=np.int64(kg[0]), nky=np.int64(kg[1]), nkz=np.int64(kg[2]),
-                            scale=np.float64(scale), conj_src=np.int64(0), spin_block=np.int64(1),
-                            a0=np.int64(1), b0=np.int64(0), **F._mathdx_common())
-                    blk = _gather(jax.block_until_ready(
-                        F._sharded(local, mesh, (g_spec, g_spec, w_spec), u_spec)(G, Gt, wp)))
-                    a, b = np.asarray(blk), np.asarray(a)[:, 1:2, :, 0:1, :]   # against m7f's full group
             elif mode == 9:
                 tw = _tables(rng, nk, n_parent, m, m, 1, 1, 1, (px, py))._replace(
                     spin=np.ones((nk, 1, 1), np.complex128))
