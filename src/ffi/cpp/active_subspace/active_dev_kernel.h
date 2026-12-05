@@ -17,13 +17,44 @@
 // Determinism: every sum has one fixed order (k-split partials reduced in split order), so a
 // result is bitwise reproducible run to run.
 
-struct lz { double x, y; };
+struct alignas(16) lz { double x, y; };
 
-#define LRX_NT 64          // threads of the product kernels (one wavefront on gfx90a)
-#define LRX_RA 4           // A rows per product tile
-#define LRX_RB 8           // B rows per product tile
+#define LRX_NT 128         // 4 warps on CUDA / 2 wavefronts on ROCm
+#define LRX_RA 32          // A rows per product tile
+#define LRX_RB 16          // B rows per product tile
 #define LRX_TP (LRX_RA * LRX_RB)
-#define LRX_JB 8           // coefficient columns per combine item
+#define LRX_TK 16          // K-slab depth for product and combine tiles
+#define LRX_CM 16          // output rows (j) per combine tile
+#define LRX_CN 32          // output cols (k) per combine tile
+
+#ifndef LRX_AS_DMMA
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && !defined(__HIP_PLATFORM_AMD__)
+#define LRX_AS_DMMA 1
+#else
+#define LRX_AS_DMMA 0
+#endif
+#endif
+
+#if defined(__CUDA_ARCH__)
+#define LRX_AS_BOUNDS __launch_bounds__(LRX_NT, 4)
+#else
+#define LRX_AS_BOUNDS __launch_bounds__(LRX_NT)
+#endif
+
+#if LRX_AS_DMMA
+__device__ __forceinline__ void lrx_dmma(double (&d)[2], double a, double b) {
+    asm("mma.sync.aligned.m8n8k4.row.col.f64.f64.f64.f64 {%0, %1}, {%2}, {%3}, {%0, %1};"
+        : "+d"(d[0]), "+d"(d[1]) : "d"(a), "d"(b));
+}
+__device__ __forceinline__ void lrx_cp16(lz* dst, const lz* src, bool ok) {
+    const unsigned s = static_cast<unsigned>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"(s), "l"(src), "r"(ok ? 16 : 0) : "memory");
+}
+__device__ __forceinline__ void lrx_cp_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
+__device__ __forceinline__ void lrx_cp_wait0()  { asm volatile("cp.async.wait_group 0;\n" ::: "memory"); }
+__device__ __forceinline__ void lrx_cp_wait1()  { asm volatile("cp.async.wait_group 1;\n" ::: "memory"); }
+#endif
 
 __device__ inline double lrx_nan() { return __longlong_as_double(0x7ff8000000000000LL); }
 __device__ inline lz lrx_z(double x, double y) { lz r; r.x = x; r.y = y; return r; }
@@ -48,29 +79,42 @@ __device__ inline LrxWin lrx_window(int mode, const int* q, int cap, int nbs) {
 }
 
 // k-splits of one product, from device-known sizes only: enough items to fill the grid,
-// at least 8 k per thread per split, and partials within the scratch budget.  1 = no
+// at least 256 k (16 slabs) per split, and partials within the scratch budget.  1 = no
 // partials: the tile result is written straight to its destination.
 __device__ inline int lrx_splits(int na, int nb, long long d, long long budget_tiles, int target) {
     const long long tiles = (long long)((na + LRX_RA - 1) / LRX_RA) * ((nb + LRX_RB - 1) / LRX_RB);
     if (tiles == 0) return 0;
     long long s = (target + tiles - 1) / tiles;
-    s = lrx_min(s, (d + LRX_NT * 8 - 1) / (LRX_NT * 8));
+    s = lrx_min(s, (d + 255) / 256);
     s = lrx_min(s, budget_tiles / tiles);
     return (int)(s < 1 ? 1 : s);
 }
 
 // out[ra + cap*rb] = sum_k conj(A[ra, k]) * B[rb, k] over the window (one k-split per item).
-extern "C" __global__ void lrx_as_pgemm(const lz* __restrict__ A, const lz* __restrict__ B,
-                                        lz* out, lz* part, const int* q, int mode, int cap,
-                                        int nbs, long long d, long long budget_tiles, int target) {
+// 4-warp 32x16 tile: 3-stage cp.async FP64 DMMA on sm_80+, 4-warp SMEM tiled FMA fallback.
+extern "C" __global__ void LRX_AS_BOUNDS
+lrx_as_pgemm(const lz* __restrict__ A, const lz* __restrict__ B, lz* out, lz* part,
+             const int* q, int mode, int cap, int nbs, long long d, long long budget_tiles,
+             int target) {
     const LrxWin w = lrx_window(mode, q, cap, nbs);
     const int nta = (w.na + LRX_RA - 1) / LRX_RA, ntb = (w.nb + LRX_RB - 1) / LRX_RB;
     const int ns = lrx_splits(w.na, w.nb, d, budget_tiles, target);
     const long long items = (long long)ns * nta * ntb;
     if (items == 0) return;
     const long long chunk = (d + ns - 1) / ns;
-    __shared__ lz red[LRX_TP][LRX_NT];
     const int t = threadIdx.x;
+    const int kc = t & 15, r0 = t >> 4;
+#if LRX_AS_DMMA
+    __shared__ lz As[3][LRX_RA][LRX_TK];
+    __shared__ lz Bs[3][LRX_RB][LRX_TK];
+    const int wid = t >> 5, lid = t & 31, g = lid >> 2, c = lid & 3;
+    const int row_base = (wid >> 1) * 16, col_base = (wid & 1) * 8;
+    const int gsw = (g & 1) << 2, kc_sw = kc ^ ((r0 & 1) << 2);
+#else
+    __shared__ lz As[LRX_RA][LRX_TK + 1];
+    __shared__ lz Bs[LRX_RB][LRX_TK + 1];
+    const int ty = t >> 3, tx = t & 7;
+#endif
     for (long long it = blockIdx.x; it < items; it += gridDim.x) {
         const int tb = (int)(it % ntb);
         const long long rest = it / ntb;
@@ -80,31 +124,91 @@ extern "C" __global__ void lrx_as_pgemm(const lz* __restrict__ A, const lz* __re
         const int ia = w.a0 + ta * LRX_RA, ib = w.b0 + tb * LRX_RB;
         const int nra = (int)lrx_min(LRX_RA, w.na - ta * LRX_RA);
         const int nrb = (int)lrx_min(LRX_RB, w.nb - tb * LRX_RB);
-        double ar[LRX_TP], ai[LRX_TP];
-        for (int p = 0; p < LRX_TP; ++p) { ar[p] = 0.0; ai[p] = 0.0; }
-        for (long long k = k0 + t; k < k1; k += LRX_NT) {
-            lz a[LRX_RA], b[LRX_RB];
-            for (int i = 0; i < LRX_RA; ++i) a[i] = i < nra ? A[(long long)(ia + i) * d + k] : lrx_z(0, 0);
-            for (int j = 0; j < LRX_RB; ++j) b[j] = j < nrb ? B[(long long)(ib + j) * d + k] : lrx_z(0, 0);
-            for (int i = 0; i < LRX_RA; ++i)
-                for (int j = 0; j < LRX_RB; ++j) {
-                    ar[i * LRX_RB + j] += a[i].x * b[j].x + a[i].y * b[j].y;
-                    ai[i * LRX_RB + j] += a[i].x * b[j].y - a[i].y * b[j].x;
-                }
-        }
-        for (int p = 0; p < LRX_TP; ++p) red[p][t] = lrx_z(ar[p], ai[p]);
-        __syncthreads();
-        if (t < LRX_TP) {
-            double sr = 0.0, si = 0.0;
-            for (int u = 0; u < LRX_NT; ++u) { sr += red[t][u].x; si += red[t][u].y; }
-            const int i = t / LRX_RB, j = t % LRX_RB;
+        auto store_out = [&](int i, int j, double sr, double si) {
             if (ns == 1) {
                 if (i < nra && j < nrb) out[(ia + i) + (long long)cap * (ib + j)] = lrx_z(sr, si);
             } else {
-                part[it * LRX_TP + t] = lrx_z(sr, si);
+                part[it * LRX_TP + i * LRX_RB + j] = lrx_z(sr, si);
             }
+        };
+#if LRX_AS_DMMA
+        double dr0[2] = {0.0, 0.0}, di0[2] = {0.0, 0.0};
+        double dr1[2] = {0.0, 0.0}, di1[2] = {0.0, 0.0};
+        if (k0 < k1) {
+            auto issue = [&](int st, long long ks) {
+                const bool k_ok = (ks + kc) < k1;
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    const int r = r0 + u * 8;
+                    const bool ok = k_ok && (r < nra);
+                    lrx_cp16(&As[st][r][kc_sw], ok ? (A + (long long)(ia + r) * d + (ks + kc)) : A, ok);
+                }
+#pragma unroll
+                for (int u = 0; u < 2; ++u) {
+                    const int r = r0 + u * 8;
+                    const bool ok = k_ok && (r < nrb);
+                    lrx_cp16(&Bs[st][r][kc_sw], ok ? (B + (long long)(ib + r) * d + (ks + kc)) : B, ok);
+                }
+                lrx_cp_commit();
+            };
+            issue(0, k0);
+            if (k0 + LRX_TK < k1) issue(1, k0 + LRX_TK);
+            int st = 0;
+            for (long long ks = k0; ks < k1; ks += LRX_TK) {
+                if (ks + LRX_TK < k1) lrx_cp_wait1(); else lrx_cp_wait0();
+                __syncthreads();
+#pragma unroll
+                for (int k4 = 0; k4 < LRX_TK; k4 += 4) {
+                    const int kb = (k4 + c) ^ gsw;
+                    const double2 b  = *reinterpret_cast<const double2*>(&Bs[st][col_base + g][kb]);
+                    const double2 a0 = *reinterpret_cast<const double2*>(&As[st][row_base + g][kb]);
+                    const double2 a1 = *reinterpret_cast<const double2*>(&As[st][row_base + 8 + g][kb]);
+                    lrx_dmma(dr0,  a0.x, b.x); lrx_dmma(di0,  a0.x, b.y);
+                    lrx_dmma(dr1,  a1.x, b.x); lrx_dmma(di1,  a1.x, b.y);
+                    lrx_dmma(dr0,  a0.y, b.y); lrx_dmma(di0, -a0.y, b.x);
+                    lrx_dmma(dr1,  a1.y, b.y); lrx_dmma(di1, -a1.y, b.x);
+                }
+                if (ks + 2 * LRX_TK < k1) issue(st == 0 ? 2 : (st == 1 ? 0 : 1), ks + 2 * LRX_TK);
+                st = (st == 2) ? 0 : (st + 1);
+            }
+            __syncthreads();
         }
-        __syncthreads();
+        const int j0 = col_base + 2 * c;
+        store_out(row_base + g,     j0,     dr0[0], di0[0]);
+        store_out(row_base + g,     j0 + 1, dr0[1], di0[1]);
+        store_out(row_base + 8 + g, j0,     dr1[0], di1[0]);
+        store_out(row_base + 8 + g, j0 + 1, dr1[1], di1[1]);
+#else
+        double dr[2][2] = {{0.0, 0.0}, {0.0, 0.0}}, di[2][2] = {{0.0, 0.0}, {0.0, 0.0}};
+        for (long long ks = k0; ks < k1; ks += LRX_TK) {
+            const bool k_ok = (ks + kc) < k1;
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const int r = r0 + u * 8;
+                As[r][kc] = (k_ok && r < nra) ? A[(long long)(ia + r) * d + (ks + kc)] : lrx_z(0, 0);
+            }
+#pragma unroll
+            for (int u = 0; u < 2; ++u) {
+                const int r = r0 + u * 8;
+                Bs[r][kc] = (k_ok && r < nrb) ? B[(long long)(ib + r) * d + (ks + kc)] : lrx_z(0, 0);
+            }
+            __syncthreads();
+#pragma unroll
+            for (int k = 0; k < LRX_TK; ++k) {
+                const lz a0 = As[ty][k], a1 = As[ty + 16][k];
+                const lz b0 = Bs[tx][k], b1 = Bs[tx + 8][k];
+                dr[0][0] += a0.x * b0.x + a0.y * b0.y; di[0][0] += a0.x * b0.y - a0.y * b0.x;
+                dr[0][1] += a0.x * b1.x + a0.y * b1.y; di[0][1] += a0.x * b1.y - a0.y * b1.x;
+                dr[1][0] += a1.x * b0.x + a1.y * b0.y; di[1][0] += a1.x * b0.y - a1.y * b0.x;
+                dr[1][1] += a1.x * b1.x + a1.y * b1.y; di[1][1] += a1.x * b1.y - a1.y * b1.x;
+            }
+            __syncthreads();
+        }
+        store_out(ty,      tx,     dr[0][0], di[0][0]);
+        store_out(ty,      tx + 8, dr[0][1], di[0][1]);
+        store_out(ty + 16, tx,     dr[1][0], di[1][0]);
+        store_out(ty + 16, tx + 8, dr[1][1], di[1][1]);
+#endif
     }
 }
 
@@ -187,8 +291,10 @@ extern "C" __global__ void lrx_as_project_mirror(lz* out, const int* q, int cap)
 //   dk 1: q = [m, columns, compute_image, start] (reconstruction)
 //   mode 0: overwrite, columns >= `columns` zero; mode 1: subtract; mode 2: as 0, and all zero
 //   when q[2] == 0 (the image of a reconstruction that does not want it).
-extern "C" __global__ void lrx_as_combine(lz* X, const lz* __restrict__ V, const lz* __restrict__ C,
-                                          const int* q, int dk, int mode, int cap, int nb, long long d) {
+// 4-warp 16x32 tile: 3-stage cp.async FP64 DMMA on sm_80+, 4-warp SMEM tiled FMA fallback.
+extern "C" __global__ void LRX_AS_BOUNDS
+lrx_as_combine(lz* X, const lz* __restrict__ V, const lz* __restrict__ C,
+               const int* q, int dk, int mode, int cap, int nb, long long d) {
     int s, n, cols;
     bool ok, zero = false;
     if (dk == 0) {
@@ -199,33 +305,121 @@ extern "C" __global__ void lrx_as_combine(lz* X, const lz* __restrict__ V, const
         ok = n >= 0 && s >= 0 && (long long)s + n <= cap && cols >= 0 && cols <= nb;
         zero = mode == 2 && q[2] == 0;
     }
-    const int ntj = (nb + LRX_JB - 1) / LRX_JB;
-    const long long nkb = (d + LRX_NT - 1) / LRX_NT, items = nkb * ntj;
+    if (ok && mode == 1 && n == 0) return;
+    const int ntj = (nb + LRX_CM - 1) / LRX_CM;
+    const long long nkb = (d + LRX_CN - 1) / LRX_CN, items = nkb * ntj;
+    const int t = threadIdx.x;
+    const int c_rc = t & 15, c_j0 = t >> 4;
+    const int v_kc = t & 31, v_r0 = t >> 5;
+#if LRX_AS_DMMA
+    __shared__ lz Cs[3][LRX_CM][LRX_TK];
+    __shared__ lz Vs[3][LRX_TK][LRX_CN];
+    const int wid = t >> 5, lid = t & 31, g = lid >> 2, c = lid & 3;
+    const int row_base = (wid >> 1) * 8, col_base = (wid & 1) * 16;
+    const int gsw = (g & 1) << 2, c_rsw = c_rc ^ ((c_j0 & 1) << 2);
+    const int v_ksw = v_kc ^ (v_r0 << 1);
+    const int vk0 = (col_base + g) ^ (c << 1), vk1 = (col_base + 8 + g) ^ (c << 1);
+#else
+    __shared__ lz Cs[LRX_CM][LRX_TK + 1];
+    __shared__ lz Vs[LRX_TK][LRX_CN + 1];
+    const int ty = t >> 4, tx = t & 15;
+#endif
     for (long long it = blockIdx.x; it < items; it += gridDim.x) {
-        const int tj = (int)(it % ntj);
-        const long long k = (it / ntj) * LRX_NT + threadIdx.x;
-        if (k >= d) continue;
-        double ar[LRX_JB], ai[LRX_JB];
-        for (int j = 0; j < LRX_JB; ++j) { ar[j] = 0.0; ai[j] = 0.0; }
-        const int jn = (int)lrx_min(LRX_JB, nb - tj * LRX_JB);
-        if (ok && !zero) {
-            for (int r = s; r < s + n; ++r) {
-                const lz v = V[(long long)r * d + k];
-                for (int j = 0; j < LRX_JB; ++j) {
-                    if (j >= jn) break;
-                    const lz c = C[r + (long long)cap * (tj * LRX_JB + j)];
-                    ar[j] += c.x * v.x - c.y * v.y;
-                    ai[j] += c.x * v.y + c.y * v.x;
-                }
-            }
-        }
-        for (int j = 0; j < jn; ++j) {
-            const int jj = tj * LRX_JB + j;
+        const int jb = (int)(it % ntj) * LRX_CM;
+        const long long kb = (it / ntj) * LRX_CN;
+        auto store_x = [&](int jj, long long k, double sr, double si) {
+            if (jj >= nb || k >= d) return;
             lz* x = X + (long long)jj * d + k;
             if (!ok) *x = lrx_z(lrx_nan(), lrx_nan());
-            else if (mode == 1) *x = lrx_z(x->x - ar[j], x->y - ai[j]);
-            else *x = (jj < cols && !zero) ? lrx_z(ar[j], ai[j]) : lrx_z(0, 0);
+            else if (mode == 1) *x = lrx_z(x->x - sr, x->y - si);
+            else *x = (jj < cols && !zero) ? lrx_z(sr, si) : lrx_z(0.0, 0.0);
+        };
+#if LRX_AS_DMMA
+        double dr0[2] = {0.0, 0.0}, di0[2] = {0.0, 0.0};
+        double dr1[2] = {0.0, 0.0}, di1[2] = {0.0, 0.0};
+        if (ok && !zero && n > 0 && jb < cols) {
+            auto issue = [&](int st, int rs) {
+                const bool rc_ok = (rs + c_rc) < n;
+#pragma unroll
+                for (int u = 0; u < 2; ++u) {
+                    const int j = c_j0 + u * 8;
+                    const bool ok_c = rc_ok && (jb + j < cols);
+                    lrx_cp16(&Cs[st][j][c_rsw],
+                             ok_c ? (C + (s + rs + c_rc) + (long long)cap * (jb + j)) : C, ok_c);
+                }
+                const bool k_ok = (kb + v_kc) < d;
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    const int r = v_r0 + u * 4;
+                    const bool ok_v = k_ok && (rs + r < n);
+                    lrx_cp16(&Vs[st][r][v_ksw],
+                             ok_v ? (V + (long long)(s + rs + r) * d + (kb + v_kc)) : V, ok_v);
+                }
+                lrx_cp_commit();
+            };
+            issue(0, 0);
+            if (LRX_TK < n) issue(1, LRX_TK);
+            int st = 0;
+            for (int rs = 0; rs < n; rs += LRX_TK) {
+                if (rs + LRX_TK < n) lrx_cp_wait1(); else lrx_cp_wait0();
+                __syncthreads();
+#pragma unroll
+                for (int k4 = 0; k4 < LRX_TK; k4 += 4) {
+                    const double2 cc = *reinterpret_cast<const double2*>(&Cs[st][row_base + g][(k4 + c) ^ gsw]);
+                    const double2 v0 = *reinterpret_cast<const double2*>(&Vs[st][k4 + c][vk0]);
+                    const double2 v1 = *reinterpret_cast<const double2*>(&Vs[st][k4 + c][vk1]);
+                    lrx_dmma(dr0,  cc.x, v0.x); lrx_dmma(di0, cc.x, v0.y);
+                    lrx_dmma(dr1,  cc.x, v1.x); lrx_dmma(di1, cc.x, v1.y);
+                    lrx_dmma(dr0, -cc.y, v0.y); lrx_dmma(di0, cc.y, v0.x);
+                    lrx_dmma(dr1, -cc.y, v1.y); lrx_dmma(di1, cc.y, v1.x);
+                }
+                if (rs + 2 * LRX_TK < n) issue(st == 0 ? 2 : (st == 1 ? 0 : 1), rs + 2 * LRX_TK);
+                st = (st == 2) ? 0 : (st + 1);
+            }
+            __syncthreads();
         }
+        const int jj = jb + row_base + g;
+        const long long k0 = kb + col_base + 2 * c;
+        store_x(jj, k0,     dr0[0], di0[0]);
+        store_x(jj, k0 + 1, dr0[1], di0[1]);
+        store_x(jj, k0 + 8, dr1[0], di1[0]);
+        store_x(jj, k0 + 9, dr1[1], di1[1]);
+#else
+        double dr[2][2] = {{0.0, 0.0}, {0.0, 0.0}}, di[2][2] = {{0.0, 0.0}, {0.0, 0.0}};
+        if (ok && !zero && n > 0 && jb < cols) {
+            for (int rs = 0; rs < n; rs += LRX_TK) {
+                const bool rc_ok = (rs + c_rc) < n;
+#pragma unroll
+                for (int u = 0; u < 2; ++u) {
+                    const int j = c_j0 + u * 8;
+                    Cs[j][c_rc] = (rc_ok && jb + j < cols)
+                        ? C[(s + rs + c_rc) + (long long)cap * (jb + j)] : lrx_z(0, 0);
+                }
+                const bool k_ok = (kb + v_kc) < d;
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    const int r = v_r0 + u * 4;
+                    Vs[r][v_kc] = (k_ok && rs + r < n)
+                        ? V[(long long)(s + rs + r) * d + (kb + v_kc)] : lrx_z(0, 0);
+                }
+                __syncthreads();
+#pragma unroll
+                for (int r = 0; r < LRX_TK; ++r) {
+                    const lz c0 = Cs[ty][r], c1 = Cs[ty + 8][r];
+                    const lz v0 = Vs[r][tx], v1 = Vs[r][tx + 16];
+                    dr[0][0] += c0.x * v0.x - c0.y * v0.y; di[0][0] += c0.x * v0.y + c0.y * v0.x;
+                    dr[0][1] += c0.x * v1.x - c0.y * v1.y; di[0][1] += c0.x * v1.y + c0.y * v1.x;
+                    dr[1][0] += c1.x * v0.x - c1.y * v0.y; di[1][0] += c1.x * v0.y + c1.y * v0.x;
+                    dr[1][1] += c1.x * v1.x - c1.y * v1.y; di[1][1] += c1.x * v1.y + c1.y * v1.x;
+                }
+                __syncthreads();
+            }
+        }
+        store_x(jb + ty,     kb + tx,      dr[0][0], di[0][0]);
+        store_x(jb + ty,     kb + tx + 16, dr[0][1], di[0][1]);
+        store_x(jb + ty + 8, kb + tx,      dr[1][0], di[1][0]);
+        store_x(jb + ty + 8, kb + tx + 16, dr[1][1], di[1][1]);
+#endif
     }
 }
 
