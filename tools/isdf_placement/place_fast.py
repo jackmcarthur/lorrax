@@ -60,17 +60,35 @@ def q_star_weights(qs, rot, time_reversal=False):
     -------
     star : (n_q,) index of the first member of the star of every q.
     """
+    from scipy.spatial import cKDTree
+
     qs = np.asarray(qs, float)
-    star = -np.ones(len(qs), int)
-    for i in range(len(qs)):
+    nq = len(qs)
+    star = -np.ones(nq, int)
+    if nq == 0:
+        return star
+    rot_f = np.asarray(rot, float)
+    qs_w = np.mod(qs, 1.0)
+    qs_w[qs_w >= 1.0] = 0.0
+    tree = cKDTree(qs_w, boxsize=1.0)
+    for i in range(nq):
         if star[i] >= 0:
             continue
-        img = qs[i] @ np.asarray(rot, float)
+        img = qs[i] @ rot_f
         if time_reversal:
             img = np.concatenate([img, -img])
-        d = img[:, None, :] - qs[None, :, :]
-        hit = np.abs(d - np.rint(d)).max(axis=2).min(axis=0) < 1e-6
-        star[hit & (star < 0)] = i
+        img_w = np.mod(img, 1.0)
+        img_w[img_w >= 1.0] = 0.0
+        nbr_lists = tree.query_ball_point(img_w, r=1e-6 + 1e-12, p=np.inf)
+        cands = set()
+        for nl_i in nbr_lists:
+            cands.update(nl_i)
+        if cands:
+            cand_arr = np.fromiter((j for j in cands if star[j] < 0), dtype=np.int64)
+            if cand_arr.size:
+                d = img[:, None, :] - qs[None, cand_arr, :]
+                hit = np.abs(d - np.rint(d)).max(axis=2).min(axis=0) < 1e-6
+                star[cand_arr[hit]] = i
     return star
 
 
@@ -116,60 +134,109 @@ def _spinor_su2_from_rot(r_inv_frac, avec):
     ], dtype=np.complex128)
 
 
+_G_PACK_OFF = np.int64(1 << 20)
+
+
+def _pack_g_int64(g_arr):
+    """Pack integer 3D G-vectors ``(ng, 3)`` into signed int64 keys (valid for ``|g_a| < 2^20``)."""
+    g = np.asarray(g_arr, dtype=np.int64)
+    return (((g[:, 0] + _G_PACK_OFF) << np.int64(42))
+            | ((g[:, 1] + _G_PACK_OFF) << np.int64(21))
+            | (g[:, 2] + _G_PACK_OFF))
+
+
 @dataclass
 class IBZKTable:
-    """Verified exact IBZ k-point reduction table for a FitContext."""
+    """Verified exact IBZ k-point reduction table for a FitContext.
+
+    Stores per-k block-diagonal band gauge blocks ``u_blocks`` (``None`` for parent identity k-points,
+    else list of ``(b0, b1, u_blk)`` multiplet/slab blocks) instead of a dense ``(nk, B, B)`` tensor
+    (avoids 102.4 GB host/HBM OOM at ``B = 10,000, nk = 64``).  The ``U_band`` property materializes
+    the dense ``(nk, B, B)`` matrix lazily only if explicitly requested.
+    """
     nk: int
     nk_ibz: int
+    nb: int
     parent_k: np.ndarray        # (nk_ibz,) int32: indices of IBZ parent k-points in 0..nk-1
     k_to_ibz: np.ndarray        # (nk,) int32: parent slot in 0..nk_ibz-1 for each k
     R_k: np.ndarray             # (nk, 3, 3) float64: integer rotation R_s for each k (v = R_s (u - tau_s))
     tau_k: np.ndarray           # (nk, 3) float64: fractional translation tau_s for each k
     is_trs: np.ndarray          # (nk,) bool: whether TRS is applied after R_s
     D_spin: np.ndarray          # (nk, ns, ns) complex128: exact spinor matrix D_s (or T D_s for TRS)
-    U_band: np.ndarray          # (nk, B, B) complex128: block-diagonal unitary band gauge matrix (psi_kc = U_band @ tilde_psi)
+    u_blocks: list              # length nk: None (identity) or list[(b0, b1, (d, d) complex128)]
     R_uniq: np.ndarray          # (n_uniq, 3, 3) float64: unique (R_s, tau_s) ops actually used (for fast closure check)
     tau_uniq: np.ndarray        # (n_uniq, 3) float64
     k_to_uniq: np.ndarray       # (nk,) int32: index into unique ops for each k
     k_parent_vec: np.ndarray    # (nk, 3) float64: k_0 vector of each k's parent
 
+    @property
+    def U_band(self) -> np.ndarray:
+        out = np.zeros((self.nk, self.nb, self.nb), dtype=np.complex128)
+        eye = np.eye(self.nb, dtype=np.complex128)
+        for ik, blks in enumerate(self.u_blocks):
+            if blks is None:
+                out[ik] = eye
+            else:
+                for b0, b1, u_blk in blks:
+                    out[ik, b0:b1, b0:b1] = u_blk
+        return out
 
-def _check_slab_unitary_match(c_child, c_tilde, slabs, tol):
-    """Check if c_child = U @ c_tilde with U block-diagonal unitary on each band slab. Returns U or None."""
-    nb = c_child.shape[0]
-    u_full = np.zeros((nb, nb), dtype=np.complex128)
-    cc_flat = c_child.reshape(nb, -1)
-    ct_flat = c_tilde.reshape(nb, -1)
+
+def _multiplet_subslabs(el_row, slabs, degen_tol=1e-3):
+    """Partition disjoint band slabs into degenerate energy multiplet blocks (O(1) width)."""
+    out = []
     for b0, b1 in slabs:
         if b1 <= b0:
             continue
+        cur = b0
+        for b in range(b0 + 1, b1):
+            if abs(float(el_row[b]) - float(el_row[b - 1])) > degen_tol:
+                out.append((cur, b))
+                cur = b
+        out.append((cur, b1))
+    return out
+
+
+def _check_slab_unitary_match(c_child, c_tilde, slabs, tol):
+    """Check if c_child = U @ c_tilde with U block-diagonal unitary on each band block.
+
+    Returns list of ``(b0, b1, u_blk)`` (never allocates dense ``(nb, nb)``) or ``None``.
+    """
+    nb = c_child.shape[0]
+    cc_flat = c_child.reshape(nb, -1)
+    ct_flat = c_tilde.reshape(nb, -1)
+    blocks = []
+    for b0, b1 in slabs:
+        if b1 <= b0:
+            continue
+        d = b1 - b0
         a = cc_flat[b0:b1]
         b = ct_flat[b0:b1]
         norm_a = float(np.linalg.norm(a))
         if norm_a < 1e-14:
-            u_full[b0:b1, b0:b1] = np.eye(b1 - b0, dtype=np.complex128)
+            blocks.append((b0, b1, np.eye(d, dtype=np.complex128)))
             continue
         u_blk = a @ np.conj(b.T)
-        # Check reconstruction error (handles both orthonormal and non-orthonormal? Check unitarity too!)
         res = float(np.linalg.norm(a - u_blk @ b)) / norm_a
         if res > tol:
             return None
-        eye = np.eye(b1 - b0, dtype=np.complex128)
-        unit_err = float(np.linalg.norm(u_blk @ np.conj(u_blk.T) - eye)) / np.sqrt(b1 - b0)
+        eye = np.eye(d, dtype=np.complex128)
+        unit_err = float(np.linalg.norm(u_blk @ np.conj(u_blk.T) - eye)) / np.sqrt(d)
         if unit_err > tol:
             return None
-        u_full[b0:b1, b0:b1] = u_blk
-    return u_full
+        blocks.append((b0, b1, u_blk))
+    return blocks
 
 
-def build_ibz_k_table(ctx, time_reversal=False, tol=1e-6):
+def build_ibz_k_table(ctx, time_reversal=False, tol=1e-10):
     """Build and rigorously verify the IBZ k-point reduction table from ``ctx.store`` and ``ctx.wfn.space_group()``.
 
     Every candidate (k_child -> k_parent, R_s, tau_s, is_trs) is verified against the actual stored
-    plane-wave coefficients across all three disjoint band slabs [0, e1), [e1, e2), [e2, B).
-    Any k-point whose wavefunctions do not satisfy exact symmetry (e.g. magnetic symmetry breaking,
-    cut multiplet, or random synthetic wavefunctions) remains an independent parent.
-    Returns ``IBZKTable`` if ``nk_ibz < nk``, else ``None``.
+    plane-wave coefficients across all three disjoint band slabs [0, e1), [e1, e2), [e2, B) (further
+    refined to degenerate energy multiplets when ``wfn.el`` is available, avoiding dense ``(nk, B, B)``
+    allocations at large ``B``).  Uses packed int64 G-vector keys + ``np.searchsorted`` instead of per-G
+    Python dict lookups.  Default ``tol=1e-10`` guarantees exact drop-in parity with full-BZ ``QObjective``
+    even at ``cond(G + lam) ~ 1e10``.  Returns ``IBZKTable`` if ``nk_ibz < nk``, else ``None``.
     """
     wfn = getattr(ctx, "wfn", None)
     if wfn is None or not hasattr(wfn, "space_group"):
@@ -191,16 +258,28 @@ def build_ibz_k_table(ctx, time_reversal=False, tol=1e-6):
 
     e1, e2 = min(int(ctx.nl), int(ctx.nocc)), max(int(ctx.nl), int(ctx.nocc))
     slabs = [(0, e1), (e1, e2), (e2, nb)]
+    el_all = getattr(wfn, "el", None)
+    if el_all is not None:
+        el_arr = np.asarray(el_all, dtype=np.float64)
+        if el_arr.shape[0] < nk or el_arr.shape[1] < nb:
+            el_arr = None
+    else:
+        el_arr = None
 
-    # Active plane-wave masks per k (non-zero norm across bands & spins)
+    # Active plane-wave counts and sorted packed-int64 G-tables per k (zero per-G Python dicts)
     active_counts = []
-    g_maps = []
+    g_sorted_tables = []
+    use_packed = (g_all.size == 0) or (int(np.max(np.abs(g_all))) < (1 << 19))
     for ik in range(nk):
-        # Identify active G slots: either via wfn.ngk if available or non-zero coefficients
         ng_k = int(wfn.ngk[ik]) if hasattr(wfn, "ngk") else ngmax
         active_counts.append(ng_k)
         g_k = g_all[ik, :ng_k]
-        g_maps.append({(int(v[0]), int(v[1]), int(v[2])): j for j, v in enumerate(g_k)})
+        if use_packed and ng_k > 0:
+            keys = _pack_g_int64(g_k)
+            order = np.argsort(keys, kind="stable")
+            g_sorted_tables.append((keys[order], order))
+        else:
+            g_sorted_tables.append({(int(v[0]), int(v[1]), int(v[2])): j for j, v in enumerate(g_k)})
 
     # Precompute SU(2) spinor candidates per symmetry op if ns == 2
     t_mat = np.array([[0.0, -1.0], [1.0, 0.0]], dtype=np.complex128)
@@ -224,7 +303,7 @@ def build_ibz_k_table(ctx, time_reversal=False, tol=1e-6):
     tau_k = np.zeros((nk, 3), dtype=np.float64)
     is_trs = np.zeros(nk, dtype=bool)
     D_spin = np.zeros((nk, ns, ns), dtype=np.complex128)
-    U_band = np.zeros((nk, nb, nb), dtype=np.complex128)
+    u_blocks = [None] * nk
     op_key_list = []
     k_to_uniq = np.zeros(nk, dtype=np.int32)
     op_key_to_uniq = {}
@@ -244,21 +323,21 @@ def build_ibz_k_table(ctx, time_reversal=False, tol=1e-6):
             break
 
     trs_modes = (False, True) if time_reversal else (False,)
-    eye_b = np.eye(nb, dtype=np.complex128)
 
     for ik in range(nk):
         matched = False
         kc = kpts[ik]
         ng_c = active_counts[ik]
-        gmap_c = g_maps[ik]
+        g_tbl_c = g_sorted_tables[ik]
         c_c = c_all[ik, :, :, :ng_c]
+        subslabs_c = _multiplet_subslabs(el_arr[ik, :nb], slabs) if el_arr is not None else slabs
 
         for p_slot, p_ik in enumerate(parent_k):
+            if el_arr is not None:
+                if float(np.max(np.abs(el_arr[ik, :nb] - el_arr[p_ik, :nb]))) > max(1e-4, 100.0 * tol):
+                    continue
             k0 = kpts[p_ik]
             ng_0 = active_counts[p_ik]
-            if ng_0 != ng_c:
-                # Different sphere sizes cannot be exact G-space bijections unless padding is zero
-                pass
             g0_vec = g_all[p_ik, :ng_0]
             c0 = c_all[p_ik, :, :, :ng_0]
 
@@ -278,22 +357,34 @@ def build_ibz_k_table(ctx, time_reversal=False, tol=1e-6):
                     gs_shift = np.rint(kc - sign * (k0 @ Rs.astype(np.float64))).astype(np.int64)
                     # Mapped G' = sign * (g0 @ Rs) - gs_shift
                     g_prime = int(sign) * (g0_vec @ Rs) - gs_shift[None, :]
-                    # Map each G' into child's G-slot
-                    dst_idx = np.empty(ng_0, dtype=np.int64)
-                    all_found = True
-                    for j in range(ng_0):
-                        gp = g_prime[j]
-                        slot = gmap_c.get((int(gp[0]), int(gp[1]), int(gp[2])), -1)
-                        if slot < 0:
-                            # Allowed only if column j in c0 is zero
-                            if np.max(np.abs(c0[:, :, j])) > tol:
-                                all_found = False
-                                break
-                            dst_idx[j] = -1
-                        else:
-                            dst_idx[j] = slot
-                    if not all_found:
-                        continue
+                    if use_packed and ng_c > 0 and ng_0 > 0:
+                        c_keys_sorted, c_order = g_tbl_c
+                        gp_keys = _pack_g_int64(g_prime)
+                        pos = np.searchsorted(c_keys_sorted, gp_keys, side="right") - 1
+                        in_b = pos >= 0
+                        safe_pos = np.where(in_b, pos, 0)
+                        hit_g = in_b & (c_keys_sorted[safe_pos] == gp_keys)
+                        dst_idx = np.where(hit_g, c_order[safe_pos], -1)
+                        if not np.all(hit_g):
+                            miss = np.flatnonzero(~hit_g)
+                            if float(np.max(np.abs(c0[:, :, miss]))) > tol:
+                                continue
+                    else:
+                        gmap_c = g_tbl_c if isinstance(g_tbl_c, dict) else {}
+                        dst_idx = np.empty(ng_0, dtype=np.int64)
+                        all_found = True
+                        for j in range(ng_0):
+                            gp = g_prime[j]
+                            slot = gmap_c.get((int(gp[0]), int(gp[1]), int(gp[2])), -1)
+                            if slot < 0:
+                                if np.max(np.abs(c0[:, :, j])) > tol:
+                                    all_found = False
+                                    break
+                                dst_idx[j] = -1
+                            else:
+                                dst_idx[j] = slot
+                        if not all_found:
+                            continue
 
                     # Build mapped coefficients c_base in child's G-order (before spin matrix D)
                     c_src = np.conj(c0) if trs_flag else c0
@@ -308,14 +399,14 @@ def build_ibz_k_table(ctx, time_reversal=False, tol=1e-6):
 
                     for d_cand in _spin_candidates(int(s_idx), trs_flag):
                         c_tilde = c_mapped if ns == 1 else np.einsum("ab,mbg->mag", d_cand, c_mapped)
-                        u_blk = _check_slab_unitary_match(c_c, c_tilde, slabs, tol)
-                        if u_blk is not None:
+                        blks = _check_slab_unitary_match(c_c, c_tilde, subslabs_c, tol)
+                        if blks is not None:
                             k_to_ibz[ik] = p_slot
                             R_k[ik] = R_all[s_idx].astype(np.float64)
                             tau_k[ik] = taus
                             is_trs[ik] = trs_flag
                             D_spin[ik] = d_cand
-                            U_band[ik] = u_blk
+                            u_blocks[ik] = blks
                             k_to_uniq[ik] = _register_op(int(s_idx))
                             matched = True
                             break
@@ -334,7 +425,7 @@ def build_ibz_k_table(ctx, time_reversal=False, tol=1e-6):
             tau_k[ik] = np.zeros(3, dtype=np.float64)
             is_trs[ik] = False
             D_spin[ik] = eye_s
-            U_band[ik] = eye_b
+            u_blocks[ik] = None
             k_to_uniq[ik] = _register_op(id_op if id_op >= 0 else -1)
 
     nk_ibz = len(parent_k)
@@ -349,18 +440,73 @@ def build_ibz_k_table(ctx, time_reversal=False, tol=1e-6):
     return IBZKTable(
         nk=nk,
         nk_ibz=nk_ibz,
+        nb=nb,
         parent_k=parent_arr,
         k_to_ibz=k_to_ibz,
         R_k=R_k,
         tau_k=tau_k,
         is_trs=is_trs,
         D_spin=D_spin,
-        U_band=U_band,
+        u_blocks=u_blocks,
         R_uniq=R_uniq,
         tau_uniq=tau_uniq,
         k_to_uniq=k_to_uniq,
         k_parent_vec=k_parent_vec,
     )
+
+
+def _reconstruct_ibz_c(ctx, tbl: IBZKTable) -> np.ndarray:
+    """Reconstruct exact IBZ-unfolded ``c_sym (nk, B, ns, ngmax)`` from ``tbl`` (for SeriesObjective IBZ consistency)."""
+    c_all = np.asarray(ctx.store.c, dtype=np.complex128)
+    g_all = np.asarray(ctx.store.g, dtype=np.int64)
+    kpts = np.asarray(ctx.store.k, dtype=np.float64)
+    wfn = ctx.wfn
+    nk, nb, ns, ngmax = c_all.shape
+    c_sym = c_all.copy()
+    use_packed = (g_all.size == 0) or (int(np.max(np.abs(g_all))) < (1 << 19))
+    for ik in range(nk):
+        p_ik = int(tbl.parent_k[tbl.k_to_ibz[ik]])
+        if p_ik == ik:
+            continue
+        ng_c = int(wfn.ngk[ik]) if hasattr(wfn, "ngk") else ngmax
+        ng_0 = int(wfn.ngk[p_ik]) if hasattr(wfn, "ngk") else ngmax
+        Rs = tbl.R_k[ik].astype(np.int64)
+        taus = tbl.tau_k[ik]
+        kc, k0 = kpts[ik], kpts[p_ik]
+        sign = -1 if tbl.is_trs[ik] else 1
+        gs_shift = np.rint(kc - float(sign) * (k0 @ Rs.astype(np.float64))).astype(np.int64)
+        g_prime = sign * (g_all[p_ik, :ng_0] @ Rs) - gs_shift[None, :]
+        g_c = g_all[ik, :ng_c]
+        if use_packed and ng_c > 0 and ng_0 > 0:
+            ck = _pack_g_int64(g_c)
+            order = np.argsort(ck, kind="stable")
+            ck_s = ck[order]
+            pk = _pack_g_int64(g_prime)
+            pos = np.searchsorted(ck_s, pk, side="right") - 1
+            in_b = pos >= 0
+            safe_pos = np.where(in_b, pos, 0)
+            hit = in_b & (ck_s[safe_pos] == pk)
+            dst_idx = np.where(hit, order[safe_pos], -1)
+        else:
+            gmap = {(int(v[0]), int(v[1]), int(v[2])): j for j, v in enumerate(g_c)}
+            dst_idx = np.array([gmap.get((int(gp[0]), int(gp[1]), int(gp[2])), -1) for gp in g_prime], dtype=np.int64)
+        c_src = np.conj(c_all[p_ik, :, :, :ng_0]) if tbl.is_trs[ik] else c_all[p_ik, :, :, :ng_0].copy()
+        if np.any(np.abs(taus) > 1e-14):
+            ph = np.exp((-2j * np.pi) * ((kc[None, :] + g_prime.astype(np.float64)) @ taus))
+            c_src = c_src * ph[None, None, :]
+        c_mapped = np.zeros((nb, ns, ng_c), dtype=np.complex128)
+        valid = dst_idx >= 0
+        c_mapped[:, :, dst_idx[valid]] = c_src[:, :, valid]
+        c_tilde = c_mapped if ns == 1 else np.einsum("ab,mbg->mag", tbl.D_spin[ik], c_mapped)
+        blks = tbl.u_blocks[ik]
+        if blks is None:
+            c_sym[ik, :, :, :ng_c] = c_tilde
+        else:
+            out_k = np.empty_like(c_tilde)
+            for b0, b1, u_blk in blks:
+                out_k[b0:b1] = np.einsum("nm,msg->nsg", u_blk, c_tilde[b0:b1])
+            c_sym[ik, :, :, :ng_c] = out_k
+    return c_sym
 
 
 def match_point_permutations(pts, R_uniq, tau_uniq, tol=1e-7, cached_perm=None):
@@ -410,10 +556,17 @@ def _flat(y):
     return jnp.transpose(y, (1, 2, 0)).reshape(y.shape[1] * y.shape[2], y.shape[0])
 
 
+def _pin_rm(y):
+    """Pin 2D row-major layout so cuBLAS chooses identical GEMM kernels across 1-dev and multi-dev."""
+    if _with_layout_constraint is not None:
+        return _with_layout_constraint(y, _Layout((0, 1)))
+    return y
+
+
 def _gram_segments(f, nl, nocc):
     """Cumulative Grams ``(A^L, A^R, A^occ)`` of ``f (rows, B)`` from disjoint band segments [0, e1), [e1, e2), [e2, B)."""
     e1, e2 = min(nl, nocc), max(nl, nocc)
-    gram = lambda a: a @ jnp.conj(a.T)
+    gram = lambda a: _pin_rm(a @ jnp.conj(a.T))
     s1 = gram(f[:, :e1])
     s2 = s1 + gram(f[:, e1:e2]) if e2 > e1 else s1
     s3 = s2 + gram(f[:, e2:]) if f.shape[1] > e2 else s2
@@ -433,14 +586,14 @@ def _gram3_stack(x_k, nl, nocc):
 def _gram_l_only(x_k, nl):
     """A^L (ns*M, ns*M) of one k (used by k-streaming without computing A^R/A^occ)."""
     fl = _flat(x_k[:nl])
-    return fl @ jnp.conj(fl.T)
+    return _pin_rm(fl @ jnp.conj(fl.T))
 
 
 def _gram_ro_only(x_k, nocc):
     """Stacked (2, ns*M, ns*M) [A^R, A^occ] of one k from disjoint [0, nocc) and [nocc, B) slabs."""
     f = _flat(x_k)
-    go = f[:, :nocc] @ jnp.conj(f[:, :nocc].T)
-    gr = go + (f[:, nocc:] @ jnp.conj(f[:, nocc:].T)) if f.shape[1] > nocc else go
+    go = _pin_rm(f[:, :nocc] @ jnp.conj(f[:, :nocc].T))
+    gr = go + _pin_rm(f[:, nocc:] @ jnp.conj(f[:, nocc:].T)) if f.shape[1] > nocc else go
     return jnp.stack([gr, go], axis=0)
 
 
@@ -470,23 +623,60 @@ def _ibz_phases(pts, R_k, tau_k, k_parent_vec, is_trs, perm_k):
     return jnp.exp((2j * jnp.pi) * (sign[:, None] * dots))
 
 
+def _spinor_perm_idx(perm, ns, m):
+    """Combined 1D index ``s * m + perm[mu]`` of length ``ns * m`` for 1-pass 2D Gram gather."""
+    if ns == 1:
+        return perm
+    if ns == 2:
+        return jnp.concatenate([perm, perm + m])
+    return (jnp.arange(ns, dtype=perm.dtype)[:, None] * m + perm[None, :]).reshape(-1)
+
+
+def _spinor_matvec_2x2(x, d_mat):
+    """Explicit 2x2 spinor rotation ``sum_b d_mat[a, b] x[..., b, :]`` (no 2x2 einsum/cuBLAS)."""
+    x0, x1 = x[..., 0, :], x[..., 1, :]
+    y0 = d_mat[0, 0] * x0 + d_mat[0, 1] * x1
+    y1 = d_mat[1, 0] * x0 + d_mat[1, 1] * x1
+    return jnp.stack((y0, y1), axis=-2)
+
+
+def _spinor_sandwich_2x2(a, d_left, d_right_conj):
+    """Explicit 2x2 spinor congruence ``sum_{b,c} d_left[i, b] a[..., b, :, c, :] d_right_conj[j, c]``."""
+    a0, a1 = a[..., 0, :, :, :], a[..., 1, :, :, :]
+    l0 = d_left[0, 0] * a0 + d_left[0, 1] * a1
+    l1 = d_left[1, 0] * a0 + d_left[1, 1] * a1
+    c00, c01 = d_right_conj[0, 0], d_right_conj[0, 1]
+    c10, c11 = d_right_conj[1, 0], d_right_conj[1, 1]
+    r00 = l0[..., 0, :] * c00 + l0[..., 1, :] * c01
+    r01 = l0[..., 0, :] * c10 + l0[..., 1, :] * c11
+    r10 = l1[..., 0, :] * c00 + l1[..., 1, :] * c01
+    r11 = l1[..., 0, :] * c10 + l1[..., 1, :] * c11
+    row0 = jnp.stack((r00, r01), axis=-2)
+    row1 = jnp.stack((r10, r11), axis=-2)
+    return jnp.stack((row0, row1), axis=-4)
+
+
 def _unfold_gram_one(g_par, perm, phase, d_spin, is_trs, ns, m):
-    """Unfold one parent band Gram (ns*M, ns*M) to child k: (ns*M, ns*M)."""
-    a = g_par.reshape(ns, m, ns, m)
+    """Unfold one parent band Gram (ns*M, ns*M) to child k in ONE gather pass + explicit 2x2 spinor."""
+    idx = _spinor_perm_idx(perm, ns, m)
+    a = g_par[idx[:, None], idx[None, :]].reshape(ns, m, ns, m)
     a = jnp.where(is_trs, jnp.conj(a), a)
-    a = a[:, perm, :, :][:, :, :, perm]
-    if ns > 1:
+    if ns == 2:
+        a = _spinor_sandwich_2x2(a, d_spin, jnp.conj(d_spin))
+    elif ns > 2:
         a = jnp.einsum("ab,bmcn,dc->amdn", d_spin, a, jnp.conj(d_spin))
     a = a * (phase[None, :, None, None] * jnp.conj(phase)[None, None, None, :])
     return a.reshape(ns * m, ns * m)
 
 
 def _unfold_gram_pair(g_par2, perm, phase, d_spin, is_trs, ns, m):
-    """Unfold stacked (2, ns*M, ns*M) [A^R, A^occ] from parent to child k: (2, ns*M, ns*M)."""
-    a = g_par2.reshape(2, ns, m, ns, m)
+    """Unfold stacked (2, ns*M, ns*M) [A^R, A^occ] from parent to child k in ONE gather pass."""
+    idx = _spinor_perm_idx(perm, ns, m)
+    a = g_par2[:, idx[:, None], idx[None, :]].reshape(2, ns, m, ns, m)
     a = jnp.where(is_trs, jnp.conj(a), a)
-    a = a[:, :, perm, :, :][:, :, :, :, perm]
-    if ns > 1:
+    if ns == 2:
+        a = _spinor_sandwich_2x2(a, d_spin, jnp.conj(d_spin))
+    elif ns > 2:
         a = jnp.einsum("ab,wbmcn,dc->wamdn", d_spin, a, jnp.conj(d_spin))
     a = a * (phase[None, None, :, None, None] * jnp.conj(phase)[None, None, None, None, :])
     return a.reshape(2, ns * m, ns * m)
@@ -495,16 +685,22 @@ def _unfold_gram_pair(g_par2, perm, phase, d_spin, is_trs, ns, m):
 def _fold_gram_bar_one(bar_c, inv_perm, phase, d_spin, is_trs, ns, m):
     """Exact adjoint of ``_unfold_gram_one``: child bar (ns, M, ns, M) -> parent bar (ns, M, ns, M)."""
     t = bar_c * (jnp.conj(phase)[None, :, None, None] * phase[None, None, None, :])
-    if ns > 1:
+    if ns == 2:
+        t = _spinor_sandwich_2x2(t, jnp.conj(d_spin.T), d_spin.T)
+    elif ns > 2:
         t = jnp.einsum("ab,amdn,dc->bmcn", jnp.conj(d_spin), t, d_spin)
-    t = t[:, inv_perm, :, :][:, :, :, inv_perm]
+    inv_idx = _spinor_perm_idx(inv_perm, ns, m)
+    t = t.reshape(ns * m, ns * m)[inv_idx[:, None], inv_idx[None, :]].reshape(ns, m, ns, m)
     return jnp.where(is_trs, jnp.conj(t), t)
 
 
 def _unfold_x_one(x_par, perm, phase, d_spin, is_trs):
     """Unfold parent wavefunctions ``x_par (B, ns, M)`` to child k in parent band gauge: ``(B, ns, M)``."""
     x = jnp.where(is_trs, jnp.conj(x_par), x_par)[:, :, perm]
-    if x_par.shape[1] > 1:
+    ns = x_par.shape[1]
+    if ns == 2:
+        x = _spinor_matvec_2x2(x, d_spin)
+    elif ns > 2:
         x = jnp.einsum("ab,mbu->mau", d_spin, x)
     return x * phase[None, None, :]
 
@@ -512,7 +708,10 @@ def _unfold_x_one(x_par, perm, phase, d_spin, is_trs):
 def _fold_x_bar_one(bar_c, inv_perm, phase, d_spin, is_trs):
     """Exact adjoint of ``_unfold_x_one``: child bar ``(B, ns, M)`` -> parent bar ``(B, ns, M)``."""
     t = bar_c * jnp.conj(phase)[None, None, :]
-    if bar_c.shape[1] > 1:
+    ns = bar_c.shape[1]
+    if ns == 2:
+        t = _spinor_matvec_2x2(t, jnp.conj(d_spin.T))
+    elif ns > 2:
         t = jnp.einsum("ab,mau->mbu", jnp.conj(d_spin), t)
     t = t[:, :, inv_perm]
     return jnp.where(is_trs, jnp.conj(t), t)
@@ -536,11 +735,11 @@ def _q_forward(x, grams, kq_row, c_q, nl, nocc, c_k_first=False, stream_k=False)
         ik, kp, c_k = a
         fr = x[kp].reshape(nb, ns * m)
         c2 = c_k.reshape(npr * nl, nb)
-        t_occ = (c2[:, :nocc] @ fr[:nocc]).reshape(npr, nl, ns, m)
+        t_occ = _pin_rm(c2[:, :nocc] @ fr[:nocc]).reshape(npr, nl, ns, m)
         xl = jnp.conj(x[ik, :nl])
         bd_k = jnp.einsum("msu,pmsu->pu", xl, t_occ)
         if nb > nocc:
-            t_vir = (c2[:, nocc:] @ fr[nocc:]).reshape(npr, nl, ns, m)
+            t_vir = _pin_rm(c2[:, nocc:] @ fr[nocc:]).reshape(npr, nl, ns, m)
             b_k = bd_k + jnp.einsum("msu,pmsu->pu", xl, t_vir)
         else:
             t_vir = None
@@ -574,11 +773,11 @@ def _q_forward_ibz(x_ibz, grams_ibz, kq_row, c_q, nl, nocc, k_to_ibz, perm_k, ph
         x_r = _unfold_x_one(x_ibz[p_r], perm_k[kp], phase_k[kp], d_spin_k[kp], is_trs_k[kp])
         fr = x_r.reshape(nb, ns * m)
         c2 = c_k.reshape(npr * nl, nb)
-        t_occ = (c2[:, :nocc] @ fr[:nocc]).reshape(npr, nl, ns, m)
+        t_occ = _pin_rm(c2[:, :nocc] @ fr[:nocc]).reshape(npr, nl, ns, m)
         cxl = jnp.conj(x_l)
         bd_k = jnp.einsum("msu,pmsu->pu", cxl, t_occ)
         if nb > nocc:
-            t_vir = (c2[:, nocc:] @ fr[nocc:]).reshape(npr, nl, ns, m)
+            t_vir = _pin_rm(c2[:, nocc:] @ fr[nocc:]).reshape(npr, nl, ns, m)
             b_k = bd_k + jnp.einsum("msu,pmsu->pu", cxl, t_vir)
         else:
             t_vir = None
@@ -975,8 +1174,39 @@ def _gram_adjoint_pull_ibz(pts, psi_g_ibz, x_ibz, grams_ibz, xb_k, qqd_all, kq_t
         return _pull_psi_one(cg, g, kvec, pts, bar_x, inv_sqrt_n, ph=ph)
 
     if orbit_grad:
-        # Merge all children onto their IBZ parent BEFORE the (ns*M)^2 x B GEMM and psi pullback!
+        # Merge all children onto their IBZ parent BEFORE the psi pullback (nk_ibz pullbacks only!).
         # Along any orbit-closed displacement d u, sum_mu (R_s^T g_{pi(mu)}) . d u_mu = sum_a g_a . d u_a identically.
+        if stream_k:
+            # CRITICAL OOM FIX: when stream_k=True, NEVER materialize z_bar_g (nk_ibz, 3, ns, m, ns, m)
+            # (192 GB at M=10k, ns=2, nk_ibz=10!).  Contract each child's folded Gram bars linearly against
+            # x_ibz[p_idx] immediately and accumulate ONLY bar_x (nk_ibz, B, ns, m).
+            z_bar_x = jnp.zeros_like(x_ibz)
+
+            def accum_child_stream(bx_acc, a):
+                ik, kq_col, kinv_col = a
+                p_idx = k_to_ibz[ik]
+                bl, br, bo = _child_bars(kq_col, kinv_col)
+                inv_p, ph_k, ds_k, tr_k = inv_perm_k[ik], phase_k[ik], d_spin_k[ik], is_trs_k[ik]
+                bl_p = _fold_gram_bar_one(bl, inv_p, ph_k, ds_k, tr_k, ns, m)
+                br_p = _fold_gram_bar_one(br, inv_p, ph_k, ds_k, tr_k, ns, m)
+                bo_p = _fold_gram_bar_one(bo, inv_p, ph_k, ds_k, tr_k, ns, m)
+                bar_g = _apply_gram_bars(bl_p, br_p, bo_p, x_ibz[p_idx], nl, nocc)
+                if has_xb:
+                    bar_ik = _fold_x_bar_one(xb_k[ik], inv_p, ph_k, ds_k, tr_k) + bar_g
+                else:
+                    bar_ik = bar_g
+                return bx_acc.at[p_idx].add(bar_ik), None
+
+            bx_tot, _ = lax.scan(
+                accum_child_stream, z_bar_x, (jnp.arange(nk, dtype=jnp.int32), kq_t, kinv_t))
+
+            def pull_one_parent_stream(grad, p_idx):
+                return grad + _pull_parent(p_idx, bx_tot[p_idx]), None
+
+            grad, _ = lax.scan(
+                pull_one_parent_stream, jnp.zeros_like(pts), jnp.arange(nk_ibz, dtype=jnp.int32))
+            return grad
+
         z_bar_g = jnp.zeros((nk_ibz, 3, ns, m, ns, m), x_ibz.dtype)
         z_bar_x = jnp.zeros_like(x_ibz) if has_xb else None
 
@@ -1243,22 +1473,114 @@ def _pad0(a, pad):
     return a if not pad else np.pad(a, ((0, pad),) + ((0, 0),) * (a.ndim - 1))
 
 
-def _rotate_c_to_ibz_gauge(c_kf_sh, kq_sh, u_band, nl, mesh):
+def _pack_u_blocks_sparse(u_blocks, nk, nb, nl):
+    """Pack block-diagonal ``u_blocks`` into compact ``(nk, band, w_max)`` arrays for O(nk * B * w_max) gauge rotation.
+
+    Returns ``(u_left_h (nk, nl, w_l), u_col_l (nk, nl, w_l), u_right (nk, nb, w_r), u_col_r (nk, nb, w_r))``,
+    or ``None`` if the largest block width exceeds 64 (dense slab fallback is faster there).
+    """
+    w_l = 1
+    w_r = 1
+    for blks in u_blocks:
+        if blks is None:
+            continue
+        for b0, b1, _ in blks:
+            d = b1 - b0
+            if b1 <= nl:
+                w_l = max(w_l, d)
+            w_r = max(w_r, d)
+    if max(w_l, w_r) > 64:
+        return None
+
+    u_left_h = np.zeros((nk, nl, w_l), dtype=np.complex128)
+    u_col_l = np.zeros((nk, nl, w_l), dtype=np.int32)
+    u_right = np.zeros((nk, nb, w_r), dtype=np.complex128)
+    u_col_r = np.zeros((nk, nb, w_r), dtype=np.int32)
+    for ik, blks in enumerate(u_blocks):
+        if blks is None:
+            u_left_h[ik, :, 0] = 1.0
+            u_col_l[ik, :, 0] = np.arange(nl, dtype=np.int32)
+            u_right[ik, :, 0] = 1.0
+            u_col_r[ik, :, 0] = np.arange(nb, dtype=np.int32)
+            continue
+        for b0, b1, u_blk in blks:
+            d = b1 - b0
+            cols = np.arange(b0, b1, dtype=np.int32)
+            # U_right[ik, z, j] = U[ik, b0 + j, z] for z in [b0, b1)
+            u_right[ik, b0:b1, :d] = u_blk.T
+            u_col_r[ik, b0:b1, :d] = cols[None, :]
+            if b1 <= nl:
+                # U_left_h[ik, x, j] = conj(U[ik, b0 + j, x]) for x in [b0, b1)
+                u_left_h[ik, b0:b1, :d] = np.conj(u_blk.T)
+                u_col_l[ik, b0:b1, :d] = cols[None, :]
+    return u_left_h, u_col_l, u_right, u_col_r
+
+
+def _rotate_c_to_ibz_gauge(c_kf_sh, kq_sh, tbl_or_u, nl, mesh):
     """Absorb block-diagonal band gauge U^{(k)} into sharded probe tensor c_kf (nq, nk, P, L, B) on device.
 
     tilde_c[q, k, p, m', n'] = sum_{m, n} conj(U[k, m, m']) c[q, k, p, m, n] U[kp, n, n'].
+    Executes per-q inside ``lax.map`` so 1-device and multi-device shards compute bit-identical
+    fixed-shape contractions (preventing cuBLAS batch-size layout drift at cond(G+lam) ~ 1e10),
+    and uses compact ``(nk, B, w_max)`` block-sparse gathers when multiplet widths are <= 64.
     """
     axes = tuple(mesh.axis_names)
     rep_spec, by_q_spec = PartitionSpec(), PartitionSpec(axes)
-    u_d = device_put_process_local(np.asarray(u_band, dtype=np.complex128), NamedSharding(mesh, rep_spec))
+    rep_sh = NamedSharding(mesh, rep_spec)
 
-    def body(c_loc, kq_loc, u_b):
-        u_l = jnp.conj(u_b[:, :nl, :nl])
-        tmp = jnp.einsum("kmx,qkpms->qkpxs", u_l, c_loc)
-        return lax.map(lambda a: jnp.einsum("kpyn,knz->kpyz", a[0], u_b[a[1]]), (tmp, kq_loc))
+    if isinstance(tbl_or_u, IBZKTable):
+        packed = _pack_u_blocks_sparse(tbl_or_u.u_blocks, tbl_or_u.nk, tbl_or_u.nb, nl)
+        if packed is not None:
+            ul_d, cl_d, ur_d, cr_d = (device_put_process_local(a, rep_sh) for a in packed)
+
+            def body_sparse(c_loc, kq_loc, u_lh, u_cl, u_r, u_cr):
+                nk_i = c_loc.shape[1]
+                k_idx = jnp.arange(nk_i, dtype=jnp.int32)[:, None, None]
+
+                def one_q_clean(a):
+                    cq, kq_q = a                                # cq: (nk, P, L, B)
+                    # Gather along L (axis 2): shape (nk, L, w_l, P, B)
+                    c_g = jnp.transpose(cq, (0, 2, 1, 3))[k_idx, u_cl]
+                    tmp = jnp.einsum("kxj,kxjpn->kpxn", u_lh, c_g)
+                    # Gather along B (axis 3): shape (nk, B, w_r, P, L)
+                    cr_kp = u_cr[kq_q]
+                    ur_kp = u_r[kq_q]
+                    t_g = jnp.transpose(tmp, (0, 3, 1, 2))[k_idx, cr_kp]
+                    return jnp.einsum("kzjpx,kzj->kpxz", t_g, ur_kp)
+
+                return lax.map(one_q_clean, (c_loc, kq_loc))
+
+            return shard_map(
+                body_sparse, mesh=mesh,
+                in_specs=(by_q_spec, by_q_spec, rep_spec, rep_spec, rep_spec, rep_spec),
+                out_specs=by_q_spec, check_vma=False,
+            )(c_kf_sh, kq_sh, ul_d, cl_d, ur_d, cr_d)
+        u_band = tbl_or_u.U_band
+    else:
+        u_band = np.asarray(tbl_or_u, dtype=np.complex128)
+
+    u_d = device_put_process_local(u_band, rep_sh)
+
+    def body_dense(c_loc, kq_loc, u_b):
+        u_l = jnp.conj(u_b[:, :nl, :nl])                        # (nk, L, L)
+
+        def one_q(a):
+            cq, kq_q = a                                        # cq: (nk, P, L, B)
+            npr, nb_i = cq.shape[1], cq.shape[3]
+
+            def one_k(ka):
+                ck, ul_k, ur_k = ka                             # (P, L, B), (L, L), (B, B)
+                # (L, L)^T @ (L, P*B) -> (L, P*B) with pinned row-major layout
+                t_l = _pin_rm(ul_k.T @ jnp.transpose(ck, (1, 0, 2)).reshape(nl, npr * nb_i))
+                t_l = jnp.transpose(t_l.reshape(nl, npr, nb_i), (1, 0, 2))
+                return _pin_rm(t_l.reshape(npr * nl, nb_i) @ ur_k).reshape(npr, nl, nb_i)
+
+            return lax.map(one_k, (cq, u_l, u_b[kq_q]))
+
+        return lax.map(one_q, (c_loc, kq_loc))
 
     return shard_map(
-        body, mesh=mesh, in_specs=(by_q_spec, by_q_spec, rep_spec), out_specs=by_q_spec, check_vma=False
+        body_dense, mesh=mesh, in_specs=(by_q_spec, by_q_spec, rep_spec), out_specs=by_q_spec, check_vma=False
     )(c_kf_sh, kq_sh, u_d)
 
 
@@ -1280,7 +1602,7 @@ class FastObjective(pl.CoulombObjective):
     """
 
     def __init__(self, ctx, probes, lam_rel=1e-9, occ_weight=0.5, star=False, time_reversal=False, mesh=None,
-                 shard_mode="auto", ibz=True, use_nufft_psi="auto", nufft_w=8, nufft_sigma=2.0,
+                 shard_mode="auto", ibz=True, ibz_tol=1e-10, use_nufft_psi="auto", nufft_w=8, nufft_sigma=2.0,
                  stream_k="auto"):
         if shard_mode not in ("auto", "q", "k"):
             raise ValueError(f"shard_mode must be 'auto', 'q', or 'k'; got {shard_mode!r}")
@@ -1297,6 +1619,7 @@ class FastObjective(pl.CoulombObjective):
         self._by_q = NamedSharding(self.mesh, PartitionSpec(tuple(self.mesh.axis_names)))
         self._shard_mode_req = shard_mode
         self._ibz_req = bool(ibz)
+        self._ibz_tol = float(ibz_tol)
         self._use_nufft_psi_req = use_nufft_psi
         self._nufft_w = int(nufft_w)
         self._nufft_sigma = float(nufft_sigma)
@@ -1324,10 +1647,11 @@ class FastObjective(pl.CoulombObjective):
         # IBZ k-point reduction state (verified once per ctx, cached on ctx)
         self._ibz_table = None
         if self._ibz_req:
-            cache_attr = f"_ibz_k_table_trs{int(self.time_reversal)}_L{ctx.nl}_B{self._nb}_occ{ctx.nocc}"
+            cache_attr = (f"_ibz_k_table_trs{int(self.time_reversal)}_L{ctx.nl}"
+                          f"_B{self._nb}_occ{ctx.nocc}_tol{self._ibz_tol:.3e}")
             tbl = getattr(ctx, cache_attr, None)
             if tbl is None and not hasattr(ctx, cache_attr):
-                tbl = build_ibz_k_table(ctx, time_reversal=self.time_reversal)
+                tbl = build_ibz_k_table(ctx, time_reversal=self.time_reversal, tol=self._ibz_tol)
                 setattr(ctx, cache_attr, tbl)
             self._ibz_table = tbl
         self.ibz_active = self._ibz_table is not None
@@ -1477,7 +1801,7 @@ class FastObjective(pl.CoulombObjective):
             kinv_d = device_put_process_local(kinv, self._by_q)
             c_d = device_put_process_local(c_kf, self._by_q)
             w_d = device_put_process_local(w_p, self._by_q)
-            c_rot = _rotate_c_to_ibz_gauge(c_d, kq_d, self._ibz_table.U_band, self.ctx.nl, self.mesh)
+            c_rot = _rotate_c_to_ibz_gauge(c_d, kq_d, self._ibz_table, self.ctx.nl, self.mesh)
             self._ibz_q_cache = (kq_d, kinv_d, c_rot, w_d)
             self._ibz_q_key = id(p.c)
         return self._ibz_q_cache, self._norm
@@ -1511,10 +1835,13 @@ class FastObjective(pl.CoulombObjective):
         return prog(pts_d, self._psi_g_ibz, self._ibz_meta_dev, perms[0], perms[1],
                     *q_ibz, -(1.0 - alpha) / nv, -alpha / nx)
 
+    def _full_q_args(self):
+        return self._q
+
     def _run(self, pts):
         pts_np = np.asarray(pts, np.float64)
         m = pts_np.shape[0]
-        q, (nv, nx) = self._q_args()
+        _, (nv, nx) = self._q_args()
         alpha = self.occ_weight
         t0 = time.time()
         pts_d = device_put_process_local(pts_np, self._rep)
@@ -1522,6 +1849,7 @@ class FastObjective(pl.CoulombObjective):
         if perms is not None:
             out = self._run_ibz(pts_d, perms, nv, nx, alpha, m)
         else:
+            q = self._full_q_args()
             stream_now = _should_stream_k(
                 self._nk, self._ns, m, 16, self._rank_budget_bytes, self._stream_k_req)
             if stream_now and self._stream_k_req != True:

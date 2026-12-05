@@ -521,15 +521,66 @@ def nearest_pair_distance(pts, avec, chunk=512):
 
 def point_permutations(pts, Rinv, tau, avec, tol_bohr=1e-7):
     """perm[s, mu] = index of the point Rinv_s u_mu + tau_s, or -1 where the set is not closed."""
+    from scipy.spatial import cKDTree
+
+    pts = np.asarray(pts, dtype=np.float64)
+    Rinv = np.asarray(Rinv, dtype=np.float64)
+    tau = np.asarray(tau, dtype=np.float64)
+    avec = np.asarray(avec, dtype=np.float64)
+    n_sym, m = len(Rinv), len(pts)
     offsets = min_image_offsets(avec)
-    perm = np.full((len(Rinv), len(pts)), -1, int)
-    for s in range(len(Rinv)):
+    perm = np.full((n_sym, m), -1, int)
+    if n_sym == 0 or m == 0:
+        return perm
+
+    # Any pair within tol_bohr in Cartesian distance has fractional L_inf delta
+    # bounded by max_a ||inv(avec)[:, a]||_2 * tol_bohr.
+    frac_bound = float(np.max(np.linalg.norm(np.linalg.inv(avec), axis=0))) * float(tol_bohr) + 1e-12
+    if frac_bound >= 0.49:
+        for s in range(n_sym):
+            img = pts @ Rinv[s].T + tau[s]
+            for i0 in range(0, m, 256):
+                _, dist = min_image(img[i0:i0 + 256, None, :] - pts[None, :, :], avec, offsets)
+                j = np.argmin(dist, axis=1)
+                ok = dist[np.arange(len(j)), j] < tol_bohr
+                perm[s, i0:i0 + 256] = np.where(ok, j, -1)
+        return perm
+
+    pts_w = np.mod(pts, 1.0)
+    pts_w[pts_w >= 1.0] = 0.0
+    tree = cKDTree(pts_w, boxsize=1.0)
+    k_q = 2 if m >= 2 else 1
+
+    for s in range(n_sym):
         img = pts @ Rinv[s].T + tau[s]
-        for i0 in range(0, len(pts), 256):
-            _, dist = min_image(img[i0:i0 + 256, None, :] - pts[None, :, :], avec, offsets)
-            j = np.argmin(dist, axis=1)
-            ok = dist[np.arange(len(j)), j] < tol_bohr
-            perm[s, i0:i0 + 256] = np.where(ok, j, -1)
+        img_w = np.mod(img, 1.0)
+        img_w[img_w >= 1.0] = 0.0
+        dists_f, idx_f = tree.query(img_w, k=k_q, p=np.inf)
+        if k_q == 1:
+            j0 = idx_f
+            d0_f = dists_f
+            d1_f = np.full(m, np.inf)
+        else:
+            j0 = idx_f[:, 0]
+            d0_f = dists_f[:, 0]
+            d1_f = dists_f[:, 1]
+        _, d_bohr = min_image(img - pts[j0], avec, offsets)
+        # Fast path: 1st neighbor is within tol_bohr AND no other point can be within frac_bound
+        exact_ok = (d_bohr < tol_bohr) & (d1_f > frac_bound)
+        perm[s, exact_ok] = j0[exact_ok]
+        # Ambiguous points (close neighbors or skewed metric where 2nd frac neighbor is within frac_bound)
+        need_ball = np.flatnonzero((~exact_ok) & (d0_f <= frac_bound))
+        if need_ball.size > 0:
+            nbr_lists = tree.query_ball_point(img_w[need_ball], r=frac_bound, p=np.inf)
+            for loc_i, mu in enumerate(need_ball):
+                nbrs = nbr_lists[loc_i]
+                if not nbrs:
+                    continue
+                nbr_arr = np.asarray(nbrs, dtype=np.int64)
+                _, db = min_image(img[mu][None, :] - pts[nbr_arr], avec, offsets)
+                best = int(np.argmin(db))
+                if db[best] < tol_bohr:
+                    perm[s, mu] = int(nbr_arr[best])
     return perm
 
 
@@ -545,11 +596,13 @@ def prune_orbit_blocked(gram, orbit_id, n_keep, rel_floor=1e-13):
     m = g.shape[0]
     d = np.real(np.diag(g)).copy()
     floor = rel_floor * d.max()
-    orbit_id = np.asarray(orbit_id)
-    n_orb = int(orbit_id.max()) + 1
-    members = [np.flatnonzero(orbit_id == o) for o in range(n_orb)]
-    sizes = np.array([len(x) for x in members])
-    active = np.ones(n_orb, bool)
+    orbit_id = np.asarray(orbit_id, dtype=np.int64)
+    n_orb = int(orbit_id.max()) + 1 if m > 0 else 0
+    sizes = np.bincount(orbit_id, minlength=n_orb)
+    order = np.argsort(orbit_id, kind="stable")
+    members = np.split(order, np.cumsum(sizes)[:-1]) if n_orb > 0 else []
+    inv_sizes = np.where(sizes > 0, 1.0 / np.maximum(sizes, 1), 0.0)
+    active = sizes > 0
     lfac = np.zeros((m, 0), complex)
     kept, rank = [], 0
     while True:
@@ -557,12 +610,15 @@ def prune_orbit_blocked(gram, orbit_id, n_keep, rel_floor=1e-13):
         ok = active & (sizes <= room)
         if not ok.any():
             break
-        score = np.array([d[members[o]].mean() if ok[o] else -1.0 for o in range(n_orb)])
+        orb_sum = np.bincount(orbit_id, weights=d, minlength=n_orb)
+        score = np.where(ok, orb_sum * inv_sizes, -1.0)
         o = int(np.argmax(score))
         if score[o] <= floor:
             break
         new_cols = []
-        for i in sorted(members[o], key=lambda i: -d[i]):
+        mem_o = members[o]
+        for i in mem_o[np.argsort(-d[mem_o], kind="stable")]:
+            i = int(i)
             col = g[:, i] - lfac @ np.conj(lfac[i, :])
             for c in new_cols:
                 col = col - c * np.conj(c[i])
@@ -575,6 +631,6 @@ def prune_orbit_blocked(gram, orbit_id, n_keep, rel_floor=1e-13):
             block = np.stack(new_cols, axis=1)
             lfac = np.concatenate([lfac, block], axis=1)
             d = np.maximum(d - np.sum(np.abs(block) ** 2, axis=1), 0.0)
-        kept.extend(members[o].tolist())
+        kept.extend(mem_o.tolist())
         active[o] = False
     return np.array(sorted(kept)), rank

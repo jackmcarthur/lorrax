@@ -56,8 +56,11 @@ class OrbitParam:
         orbit_id = np.asarray(orbit_id)
         at, ati = avec.T, np.linalg.inv(avec.T)                      # r_cart = avec^T r_frac (rows of avec: lattice vectors)
         reps, bases, img_ops, img_shift = [], [], [], []
-        for o in np.unique(orbit_id):
-            members = pts0[orbit_id == o]
+        order = np.argsort(orbit_id, kind="stable")
+        sorted_oid = orbit_id[order]
+        _, split_idx = np.unique(sorted_oid, return_index=True)
+        groups = np.split(pts0[order], split_idx[1:]) if len(pts0) > 0 else []
+        for members in groups:
             rep = members[0]
             img = rep @ np.transpose(Rinv, (0, 2, 1)) + tau
             _, dist = og.min_image(img - rep[None, :], avec, offsets)
@@ -106,6 +109,9 @@ class OrbitParam:
             self._b_pad[r, :, :d] = b
             var_pos.extend(3 * r + k for k in range(d))
         self._var_pos = np.asarray(var_pos, dtype=np.intp)
+        # Compact block-sparse per-point orbit Jacobian K[p, a, k] = (Rinv[p] @ B_pad[orbit[p]])[a, k]: (M, 3, 3).
+        # Avoids materializing dense (3M, n_free) J (7.2 GB at M=10k) while matching J identically.
+        self._K = np.einsum("pij,pjk->pik", self._rinv_pt, self._b_pad[self.orbit])
         self._J_cache = None
         self.n_special = int(np.sum(self.n_per < self.n_sym))
 
@@ -113,13 +119,13 @@ class OrbitParam:
     def J(self):
         if self._J_cache is None:
             m = len(self.orbit)
-            dims = np.bincount(self.var_orbit, minlength=self.n_rep)
-            J = np.zeros((m, 3, self.n_free))
-            col0 = np.concatenate([[0], np.cumsum(dims)])
-            for p in range(m):
-                r = self.orbit[p]
-                J[p, :, col0[r]:col0[r + 1]] = self._rinv_pt[p] @ self._b_pad[r, :, :dims[r]]
-            self._J_cache = J.reshape(3 * m, self.n_free)
+            j_full = np.zeros((m, 3, 3 * self.n_rep), dtype=np.float64)
+            if m > 0:
+                p_idx = np.arange(m)
+                r_idx = self.orbit
+                for k in range(3):
+                    j_full[p_idx, :, 3 * r_idx + k] = self._K[:, :, k]
+            self._J_cache = j_full[:, :, self._var_pos].reshape(3 * m, self.n_free)
         return self._J_cache
 
     def points(self, t):
@@ -410,12 +416,36 @@ def _gram_cross_ro(fa, fb, nocc):
 _GN_KERNELS = {}
 
 
-def _gn_kernel(mesh, nl, nocc, lam_rel, inv_sqrt_n, g_bounds, stream_k):
+def _pull_hess_block_sparse(h_mm, ka, kb, orbit_idx, var_pos, n_rep):
+    """Exact block-sparse ``J_a^T H J_b`` in ``O(M^2 + n_rep M)`` using compact ``(M, 3)`` orbit Jacobians.
+
+    Avoids materializing dense ``(3M, n_free)`` ``J`` (7.2 GB at M=10k) and cuts the ``O(M^2 n_free)``
+    dense GEMM to two sorted ``segment_sum`` contractions over orbit representatives.
+    """
+    # Step 1: S[q, i] = sum_{p in orb(i)} Ka[p, k(i)] * H[p, q] -> (M, n_free)
+    s_cols = [
+        jax.ops.segment_sum(
+            ka[:, k1:k1 + 1] * h_mm, orbit_idx, num_segments=n_rep, indices_are_sorted=True)
+        for k1 in (0, 1, 2)
+    ]
+    s_mat = jnp.stack(s_cols, axis=1).reshape(3 * n_rep, -1)[var_pos, :].T  # (M, n_free)
+    # Step 2: B[j, i] = sum_{q in orb(j)} Kb[q, k(j)] * S[q, i] -> transpose to (n_free, n_free)
+    b_cols = [
+        jax.ops.segment_sum(
+            kb[:, k2:k2 + 1] * s_mat, orbit_idx, num_segments=n_rep, indices_are_sorted=True)
+        for k2 in (0, 1, 2)
+    ]
+    return jnp.stack(b_cols, axis=1).reshape(3 * n_rep, -1)[var_pos, :].T
+
+
+def _gn_kernel(mesh, nl, nocc, lam_rel, inv_sqrt_n, g_bounds, stream_k, n_rep):
     """Cached mesh-sharded Gauss-Newton Hessian kernel.
 
     - Shards q across ``mesh`` via ``shard_map`` with 1 tiny ``lax.psum`` on (2, nf, nf).
     - Computes ONLY the 10 unique Hermitian Gram blocks (0 <= alpha <= beta <= 3: 37.5% fewer Gram GEMMs)
       and ONLY the 6 upper-triangular spatial blocks (a <= b: 33% fewer M x M GEMMs & HBM).
+    - Applies compact block-sparse ``(M, 3, 3)`` orbit Jacobians directly via ``segment_sum`` (O(M^2)
+      instead of O(M^2 n_free), zero dense ``(3M, n_free)`` ``J`` allocation).
     - When ``stream_k=True`` (automatic when hoisted 10-block gram4 exceeds 15% of rank HBM budget),
       streams gram4 per k inside ``one_k``, cutting NiO single-GPU HBM from ~49-109 GB to ~4 GB.
     """
@@ -423,17 +453,17 @@ def _gn_kernel(mesh, nl, nocc, lam_rel, inv_sqrt_n, g_bounds, stream_k):
     n_dev = int(np.prod([mesh.shape[a] for a in axes]))
     c_axes = axes if n_dev > 1 else ()
     key = (tuple(mesh.devices.flat), axes, int(nl), int(nocc), float(lam_rel),
-           float(inv_sqrt_n), tuple(g_bounds), bool(stream_k))
+           float(inv_sqrt_n), tuple(g_bounds), bool(stream_k), int(n_rep))
     if key in _GN_KERNELS:
         return _GN_KERNELS[key]
 
     # 10 unique (alpha, beta) pairs: 0=(0,0), 1=(1,0), 2=(2,0), 3=(3,0), 4..9=(a+1, b+1) for (a,b) in _UPPER_PAIRS
     blk_pairs = ((0, 0), (1, 0), (2, 0), (3, 0), (1, 1), (1, 2), (1, 3), (2, 2), (2, 3), (3, 3))
 
-    def body(pts, c_psi, g_psi, k_psi, Jr, kq_loc, c_probe_loc, w_loc):
+    def body(pts, c_psi, g_psi, k_psi, k_jac, orbit_idx, var_pos, kq_loc, c_probe_loc, w_loc):
         nk, nb, ns, _ = c_psi.shape
         m = pts.shape[0]
-        nf = Jr.shape[2]
+        nf = var_pos.shape[0]
         tables = og._phase_tables_1d(pts, g_bounds)
         ek = jnp.exp((2j * jnp.pi) * (k_psi @ pts.T)) * inv_sqrt_n
 
@@ -562,10 +592,10 @@ def _gn_kernel(mesh, nl, nocc, lam_rel, inv_sqrt_n, g_bounds, stream_k):
                 tx_ab = (Dd_u[u_idx] - (Ed[a] @ Fh[b_i]) - (F[a] @ Edh[b_i]) + (FG[a] @ Fh[b_i]))
                 hv_ab = 2.0 * jnp.real(W * tv_ab)
                 hx_ab = 2.0 * jnp.real(W * tx_ab)
-                ja = Jr[:, a, :]
-                jb = Jr[:, b_i, :]
-                bv = ja.T @ (hv_ab @ jb)
-                bx = ja.T @ (hx_ab @ jb)
+                ka = k_jac[:, a, :]
+                kb = k_jac[:, b_i, :]
+                bv = _pull_hess_block_sparse(hv_ab, ka, kb, orbit_idx, var_pos, n_rep)
+                bx = _pull_hess_block_sparse(hx_ab, ka, kb, orbit_idx, var_pos, n_rep)
                 if a == b_i:
                     hv_q = hv_q + bv
                     hx_q = hx_q + bx
@@ -584,7 +614,7 @@ def _gn_kernel(mesh, nl, nocc, lam_rel, inv_sqrt_n, g_bounds, stream_k):
     rep, by_all = PS(), PS(axes)
     fn = jax.jit(shard_map(
         body, mesh=mesh,
-        in_specs=(rep, rep, rep, rep, rep, by_all, by_all, by_all),
+        in_specs=(rep, rep, rep, rep, rep, rep, rep, by_all, by_all, by_all),
         out_specs=(rep, rep), check_vma=False))
     _GN_KERNELS[key] = fn
     return fn
@@ -632,10 +662,10 @@ def gn_hessian(ctx, probes, sp, pts, lam_rel=1e-9, occ_weight=0.5, verbose=False
     put_sh = lambda a: pf.device_put_process_local(a, by_all)
 
     nv, nx = float(probes.norm.sum()), float(probes.norm_occ.sum())
-    Jr = sp.J.reshape(m, 3, sp.n_free)
-    kernel = _gn_kernel(mesh, ctx.nl, ctx.nocc, lam_rel, inv, g_bounds, stream_now)
+    kernel = _gn_kernel(mesh, ctx.nl, ctx.nocc, lam_rel, inv, g_bounds, stream_now, sp.n_rep)
     Hv_d, Hx_d = kernel(
-        put_rep(pts_np), put_rep(store.c), put_rep(store.g), put_rep(store.k), put_rep(Jr),
+        put_rep(pts_np), put_rep(store.c), put_rep(store.g), put_rep(store.k),
+        put_rep(sp._K), put_rep(sp.orbit.astype(np.int32)), put_rep(sp._var_pos.astype(np.int32)),
         put_sh(kq_pad), put_sh(c_pad), put_sh(w_pad))
     Hv = np.asarray(Hv_d.addressable_data(0))
     Hx = np.asarray(Hx_d.addressable_data(0))

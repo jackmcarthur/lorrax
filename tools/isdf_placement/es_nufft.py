@@ -259,21 +259,25 @@ def _contract_block_val(u_flat, n2: int, n3: int, ix, iy, iz, wx, wy, wz):
 
 
 def _contract_block_val_grad(u_flat, n2: int, n3: int, ix, iy, iz, wx, wy, wz, dwx, dwy, dwz):
-    """Fused separable 3D gather-contract -> (val (m_blk, C), dx (m_blk, C), dy (m_blk, C), dz (m_blk, C))."""
+    """Fused separable 3D gather-contract -> (val (m_blk, C), dx (m_blk, C), dy (m_blk, C), dz (m_blk, C)).
+
+    Stacks ``[wz, dwz]`` and ``[wy, dwy]`` so ``g_a`` and ``az`` are each read ONCE per x-slice.
+    """
     m_blk, k_len = ix.shape
     nc = u_flat.shape[-1]
     yz_off = iy[:, :, None] * n3 + iz[:, None, :]
+    wz2 = jnp.stack([wz, dwz], axis=-1)             # (m_blk, K, 2)
+    wy2 = jnp.stack([wy, dwy], axis=-1)             # (m_blk, K, 2)
 
     def step_x(acc, a):
         idx_a = (ix[:, a][:, None, None] * (n2 * n3) + yz_off).reshape(-1)
         g_a = jnp.take(u_flat, idx_a, axis=0).reshape(m_blk, k_len, k_len, nc)
-        # Contract z with wz and dwz
-        az = jnp.einsum("mjkc,mk->mjc", g_a, wz)
-        adz = jnp.einsum("mjkc,mk->mjc", g_a, dwz)
-        # Contract y with wy and dwy
-        b0 = jnp.einsum("mjc,mj->mc", az, wy)
-        by = jnp.einsum("mjc,mj->mc", az, dwy)
-        bz = jnp.einsum("mjc,mj->mc", adz, wy)
+        # Single z-contraction reads g_a ONCE for both wz and dwz -> (m_blk, K, C, 2)
+        az2 = jnp.einsum("mjkc,mkd->mjcd", g_a, wz2)
+        # Single y-contraction reads az ONCE for both wy and dwy -> (m_blk, C, 2)
+        b0y = jnp.einsum("mjc,mjd->mcd", az2[..., 0], wy2)
+        b0, by = b0y[..., 0], b0y[..., 1]
+        bz = jnp.einsum("mjc,mj->mc", az2[..., 1], wy)
         wxa = wx[:, a][:, None]
         dwxa = dwx[:, a][:, None]
         v0, vx, vy, vz = acc
@@ -284,19 +288,23 @@ def _contract_block_val_grad(u_flat, n2: int, n3: int, ix, iy, iz, wx, wy, wz, d
 
 
 def _contract_block_grad_only(u_flat, n2: int, n3: int, ix, iy, iz, wx, wy, wz, dwx, dwy, dwz):
-    """Separable 3D gather-contract returning only spatial derivatives (dx, dy, dz), each (m_blk, C)."""
+    """Separable 3D gather-contract returning only spatial derivatives (dx, dy, dz), each (m_blk, C).
+
+    Stacks ``[wz, dwz]`` and ``[wy, dwy]`` so ``g_a`` and ``az`` are each read ONCE per x-slice.
+    """
     m_blk, k_len = ix.shape
     nc = u_flat.shape[-1]
     yz_off = iy[:, :, None] * n3 + iz[:, None, :]
+    wz2 = jnp.stack([wz, dwz], axis=-1)             # (m_blk, K, 2)
+    wy2 = jnp.stack([wy, dwy], axis=-1)             # (m_blk, K, 2)
 
     def step_x(acc, a):
         idx_a = (ix[:, a][:, None, None] * (n2 * n3) + yz_off).reshape(-1)
         g_a = jnp.take(u_flat, idx_a, axis=0).reshape(m_blk, k_len, k_len, nc)
-        az = jnp.einsum("mjkc,mk->mjc", g_a, wz)
-        adz = jnp.einsum("mjkc,mk->mjc", g_a, dwz)
-        b0 = jnp.einsum("mjc,mj->mc", az, wy)
-        by = jnp.einsum("mjc,mj->mc", az, dwy)
-        bz = jnp.einsum("mjc,mj->mc", adz, wy)
+        az2 = jnp.einsum("mjkc,mkd->mjcd", g_a, wz2)
+        b0y = jnp.einsum("mjc,mjd->mcd", az2[..., 0], wy2)
+        b0, by = b0y[..., 0], b0y[..., 1]
+        bz = jnp.einsum("mjc,mj->mc", az2[..., 1], wy)
         wxa = wx[:, a][:, None]
         dwxa = dwx[:, a][:, None]
         vx, vy, vz = acc

@@ -448,7 +448,7 @@ def _series_q_loop(pts, grams, kq, f, q0, gint, w, wv, wx, lam_rel, gs_bounds, r
     nq_loc, two_p, ng = f.shape
     npr = two_p // 2
     # Batched forward GEMM: ph_base read ONCE across all local q-points!
-    b2_all = (f.reshape(nq_loc * two_p, ng) @ ph_base).reshape(nq_loc, two_p, m) * eq0[:, None, :]
+    b2_all = pf._pin_rm(f.reshape(nq_loc * two_p, ng) @ ph_base).reshape(nq_loc, two_p, m) * eq0[:, None, :]
 
     def _pair_q(kq_row):
         if ibz_args is not None:
@@ -746,7 +746,7 @@ class SeriesObjective(pf.FastObjective):
 
     def __init__(self, ctx, probes, lam_rel=1e-9, occ_weight=0.5, star=False, time_reversal=False, mesh=None,
                  tol=1e-14, shard_mode="auto", use_nufft="auto", nufft_w=8, nufft_sigma=2.0,
-                 ibz=True, use_nufft_psi="auto", stream_k="auto"):
+                 ibz=True, ibz_tol=1e-10, use_nufft_psi="auto", stream_k="auto"):
         self._tol, self.t_setup = tol, 0.0
         if use_nufft == "auto":
             # Auto: batched dense f_all @ ph_base runs on FP64 Tensor Cores (and stays exact
@@ -757,10 +757,12 @@ class SeriesObjective(pf.FastObjective):
         else:
             self.use_nufft = bool(use_nufft)
         self._gs_bounds = None
+        self._gs_bounds_ibz = None
         self._q_ibz_series = None
+        self._q_full_key = None
         super().__init__(
             ctx, probes, lam_rel, occ_weight, star, time_reversal, mesh,
-            shard_mode=shard_mode, ibz=ibz, use_nufft_psi=use_nufft_psi,
+            shard_mode=shard_mode, ibz=ibz, ibz_tol=ibz_tol, use_nufft_psi=use_nufft_psi,
             nufft_w=nufft_w, nufft_sigma=nufft_sigma, stream_k=stream_k)
 
     def _build_prog(self, stream_k=False):
@@ -775,77 +777,113 @@ class SeriesObjective(pf.FastObjective):
             chunk_bytes=self._chunk_bytes)
 
     def _get_ibz_prog(self, stream_k, orbit_grad):
-        key = (bool(stream_k), bool(orbit_grad), bool(self.use_nufft), self._gs_bounds, bool(self._ibz_use_nufft_psi))
+        gs_b = self._gs_bounds_ibz if self._gs_bounds_ibz is not None else self._gs_bounds
+        key = (bool(stream_k), bool(orbit_grad), bool(self.use_nufft), gs_b, bool(self._ibz_use_nufft_psi))
         prog = self._ibz_progs.get(key)
         if prog is None:
             prog = compile_value_and_grad_ibz(
                 self.mesh, self.ctx.nl, self.ctx.nocc, self._lam_rel, self._inv_sqrt_n,
-                g_bounds=self._g_bounds, gs_bounds=self._gs_bounds,
+                g_bounds=self._g_bounds, gs_bounds=gs_b,
                 use_nufft=self.use_nufft, nufft_w=self._nufft_w, nufft_sigma=self._nufft_sigma,
                 stream_k=stream_k, orbit_grad=orbit_grad, use_nufft_psi=self._ibz_use_nufft_psi,
                 nb=self._nb, ns=self._ns, chunk_bytes=self._chunk_bytes)
             self._ibz_progs[key] = prog
         return prog
 
+    def _build_series_bundle(self, c_psi_rep, *, for_ibz: bool):
+        p = self.probes
+        sel, _, _, w, w_p, kq_p, kinv_p, kq_t, kinv_t, norm = self._select_q()
+        mode = self._choose_shard_mode(len(sel))
+        self._set_shard_mode(mode)
+        kq_sel = np.asarray(self.ctx.kq)[np.asarray(p.qs)[sel]].astype(np.int32)
+        c_sel = p.c if np.array_equal(sel, np.arange(len(p.qs))) else p.c[jnp.asarray(sel)]
+        kq_d = pf.device_put_process_local(kq_p, self._by_q)
+        kinv_d = pf.device_put_process_local(kinv_p, self._by_q)
+        w_d = pf.device_put_process_local(w_p, self._by_q)
+
+        if self.use_nufft:
+            u_q_pad, q0_pad, _, box, _ = _probe_series_nufft_device(
+                self.ctx, c_sel, kq_sel, mesh=self.mesh, c_psi_rep=c_psi_rep,
+                nufft_w=self._nufft_w, nufft_sigma=self._nufft_sigma,
+                rank_budget_bytes=self._rank_budget_bytes)
+            q0_d = pf.device_put_process_local(q0_pad, self._by_q)
+            q_series = (kq_d, kinv_d, u_q_pad, q0_d, w_d)
+            q_full = q_series if mode == "q" else (
+                kq_d,
+                pf.device_put_process_local(kq_t, self._by_q),
+                pf.device_put_process_local(kinv_t, self._by_q),
+                u_q_pad, q0_d, w_d,
+            )
+            n_g = int(np.prod(u_q_pad.shape[1:4]))
+            gs_bounds = None
+        else:
+            f_pad, gint, q0_pad, _, box, _ = _probe_series_device(
+                self.ctx, c_sel, kq_sel, tol=self._tol, mesh=self.mesh,
+                c_psi_rep=c_psi_rep, rank_budget_bytes=self._rank_budget_bytes)
+            gs_bounds = og._g_bounds(gint)
+            q0_d = pf.device_put_process_local(q0_pad, self._by_q)
+            gint_d = pf.device_put_process_local(gint, self._rep)
+            q_series = (kq_d, kinv_d, f_pad, q0_d, gint_d, w_d)
+            q_full = q_series if mode == "q" else (
+                kq_d,
+                pf.device_put_process_local(kq_t, self._by_q),
+                pf.device_put_process_local(kinv_t, self._by_q),
+                f_pad, q0_d, gint_d, w_d,
+            )
+            n_g = int(f_pad.shape[2])
+
+        if not for_ibz:
+            if not self.use_nufft and (self._prog is None or gs_bounds != self._gs_bounds):
+                self._gs_bounds = gs_bounds
+                self._prog = self._build_prog(stream_k=(self._stream_k_req is True))
+                self._prog_stream = None
+            elif self.use_nufft and self._prog is None:
+                self._prog = self._build_prog(stream_k=(self._stream_k_req is True))
+        return q_series, q_full, gs_bounds, box, n_g, sel, w, norm
+
     def _q_args(self):
         p = self.probes
         if self._q_key != id(p.c):
             t0 = time.time()
-            sel, _, _, w, w_p, kq_p, kinv_p, kq_t, kinv_t, self._norm = self._select_q()
-            mode = self._choose_shard_mode(len(sel))
-            self._set_shard_mode(mode)
-            kq_sel = np.asarray(self.ctx.kq)[np.asarray(p.qs)[sel]].astype(np.int32)
-            c_sel = p.c if np.array_equal(sel, np.arange(len(p.qs))) else p.c[jnp.asarray(sel)]
-            c_psi_rep = self._psi_g[0] if (mode == "q" and not self._use_nufft_psi) else None
-
-            kq_d = pf.device_put_process_local(kq_p, self._by_q)
-            kinv_d = pf.device_put_process_local(kinv_p, self._by_q)
-            w_d = pf.device_put_process_local(w_p, self._by_q)
-
-            if self.use_nufft:
-                u_q_pad, q0_pad, _, self.box, _ = _probe_series_nufft_device(
-                    self.ctx, c_sel, kq_sel, mesh=self.mesh, c_psi_rep=c_psi_rep,
-                    nufft_w=self._nufft_w, nufft_sigma=self._nufft_sigma,
-                    rank_budget_bytes=self._rank_budget_bytes)
-                q0_d = pf.device_put_process_local(q0_pad, self._by_q)
-                if self._prog is None:
-                    self._prog = self._build_prog(stream_k=(self._stream_k_req is True))
-                self._q_ibz_series = (kq_d, kinv_d, u_q_pad, q0_d, w_d)
-                if mode == "q":
-                    self._q = self._q_ibz_series
-                else:
-                    self._q = (
-                        kq_d,
-                        pf.device_put_process_local(kq_t, self._by_q),
-                        pf.device_put_process_local(kinv_t, self._by_q),
-                        u_q_pad, q0_d, w_d,
-                    )
-                self.n_g = int(np.prod(u_q_pad.shape[1:4]))
+            if self._ibz_table is not None:
+                # Build IBZ-consistent probe series from exact IBZ-unfolded wavefunctions c_sym so b_q
+                # lies strictly in the column space of G_q^{IBZ} (prevents out-of-subspace nullspace
+                # amplification when real QE WFNs have non-zero symmetry noise).  Do NOT retain c_sym_rep
+                # permanently on GPU after setup (saves an extra (nk, B, ns, ng) HBM copy at 10k bands).
+                c_sym_rep = pf.device_put_process_local(
+                    pf._reconstruct_ibz_c(self.ctx, self._ibz_table), self._rep)
+                q_series, _, gs_b, self.box, self.n_g, sel, w, self._norm = self._build_series_bundle(
+                    c_sym_rep, for_ibz=True)
+                del c_sym_rep
+                self._q_ibz_series = q_series
+                self._gs_bounds_ibz = gs_b
+                self._q = None
+                self._q_full_key = None
             else:
-                f_pad, gint, q0_pad, _, self.box, _ = _probe_series_device(
-                    self.ctx, c_sel, kq_sel, tol=self._tol, mesh=self.mesh,
-                    c_psi_rep=c_psi_rep, rank_budget_bytes=self._rank_budget_bytes)
-                gs_bounds = og._g_bounds(gint)
-                if self._prog is None or gs_bounds != self._gs_bounds:
-                    self._gs_bounds = gs_bounds
-                    self._prog = self._build_prog(stream_k=(self._stream_k_req is True))
-                    self._prog_stream = None
-                q0_d = pf.device_put_process_local(q0_pad, self._by_q)
-                gint_d = pf.device_put_process_local(gint, self._rep)
-                self._q_ibz_series = (kq_d, kinv_d, f_pad, q0_d, gint_d, w_d)
-                if mode == "q":
-                    self._q = self._q_ibz_series
-                else:
-                    self._q = (
-                        kq_d,
-                        pf.device_put_process_local(kq_t, self._by_q),
-                        pf.device_put_process_local(kinv_t, self._by_q),
-                        f_pad, q0_d, gint_d, w_d,
-                    )
-                self.n_g = int(f_pad.shape[2])
+                mode = self._choose_shard_mode(len(self._select_q()[0]))
+                self._set_shard_mode(mode)
+                c_psi_rep = self._psi_g[0] if (mode == "q" and not self._use_nufft_psi) else None
+                q_series, q_full, gs_b, self.box, self.n_g, sel, w, self._norm = self._build_series_bundle(
+                    c_psi_rep, for_ibz=False)
+                self._q_ibz_series = q_series
+                self._gs_bounds_ibz = gs_b
+                self._q = q_full
+                self._q_full_key = id(p.c)
             self.q_used, self.q_weight, self._q_key = np.asarray(p.qs)[sel], w[sel], id(p.c)
             self.t_setup = time.time() - t0
         return self._q, self._norm
+
+    def _full_q_args(self):
+        """Lazily build full-BZ probe series from raw ctx.store.c only if non-closed points fall back from IBZ."""
+        p = self.probes
+        if self._q is None or self._q_full_key != id(p.c):
+            mode = self._choose_shard_mode(len(self._select_q()[0]))
+            self._set_shard_mode(mode)
+            c_psi_rep = self._psi_g[0] if (mode == "q" and not self._use_nufft_psi) else None
+            _, q_full, _, _, _, _, _, _ = self._build_series_bundle(c_psi_rep, for_ibz=False)
+            self._q = q_full
+            self._q_full_key = id(p.c)
+        return self._q
 
     def _run_ibz(self, pts_d, perms, nv, nx, alpha, m):
         self._ensure_ibz_psi()
