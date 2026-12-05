@@ -33,10 +33,9 @@ import types
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import runtime
 import numpy as np
 import pytest
-
-import runtime
 from runtime.source_closure import ensure_source_closure
 ensure_source_closure()
 
