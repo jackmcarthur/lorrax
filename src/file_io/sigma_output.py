@@ -2107,7 +2107,7 @@ def write_sigma_omega_h5(
 
 	if _compact_on_shell:
 		from common.collectives import rank0_atomic_file_transaction
-		from .commit_state import prestripe_new_file, set_commit_state
+		from .commit_state import assert_committed, prestripe_new_file, set_commit_state
 		from .kin_ion import KPOINTS_FULL_DATASET, KPOINTS_STORED_DATASET
 
 		kpts_pair = None
@@ -2131,7 +2131,7 @@ def write_sigma_omega_h5(
 			est_bytes = sum(int(np.prod(sh)) * int(np.dtype(dt).itemsize)
 			                for _, sh, dt, _, _, _ in ds_manifest)
 			prestripe_new_file(staging, expected_bytes=max(est_bytes, 4096))
-			with open_scope(staging, STACK_H5PY):
+			with open_scope(staging, STACK_H5PY, "w", where="write_sigma_omega_h5_compact"):
 				with h5py.File(staging, "w") as h5:
 					if _run_ids:
 						for key, val in _run_ids.items():
@@ -2162,8 +2162,17 @@ def write_sigma_omega_h5(
 							h5[axis_name].attrs[key] = val
 					set_commit_state(h5, True)
 
+		def _validate_compact(staging):
+			with open_h5_settled(staging, "r") as h5:
+				assert_committed(h5, path=staging)
+				for name, shape, _, _, _, _ in ds_manifest:
+					if name not in h5 or tuple(h5[name].shape) != tuple(shape):
+						raise ValueError(
+							f"write_sigma_omega_h5_compact: missing or malformed dataset {name!r}")
+
 		rank0_atomic_file_transaction(
-			abs_path, stage="write_sigma_omega_h5_compact", write=_write_compact)
+			abs_path, stage="write_sigma_omega_h5_compact",
+			write=_write_compact, validate_file=_validate_compact)
 		return abs_path
 
 	with SlabIO(abs_path, mode="w", mesh=mesh) as io:
