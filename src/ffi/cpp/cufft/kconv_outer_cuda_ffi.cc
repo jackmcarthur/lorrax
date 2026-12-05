@@ -109,6 +109,15 @@ __device__ __forceinline__ lrx_c2 lrx_vmul(lrx_c2 a, lrx_c2 b) {
 // D += A B: A 8x4 row (lane: row lane/4, col lane%4), B 4x8 col (lane: row lane%4, col lane/4),
 // D 8x8 (lane: row lane/4, cols 2(lane%4) + {0, 1}).  On the fp64 tensor cores, or (LRX_FMA, the
 // ksum=1 build, kept buildable) the same fragment contract on the FP64 FMA pipe, as the decode.
+// Fresh threadIdx.x read with an empty asm barrier: stops nvcc LICM from hoisting thread-derived
+// addresses/offsets (Lr+lane, Rr+lane, Pcr+lane, pcol, v_swiz) across conv3_group (E_REG == 8),
+// which otherwise pushes live regs over 128 on 8x8x1 and spills loop-invariant scalars into local mem.
+__device__ __forceinline__ int lrx_tid_fresh() {
+    int t = threadIdx.x;
+    asm volatile("" : "+r"(t));
+    return t;
+}
+
 #if LRX_FMA
 __device__ __forceinline__ void lrx_dmma(double& d0, double& d1, double a, double b) {
     const int l = threadIdx.x & 31, r = l >> 2, c0 = 2 * (l & 3);
@@ -550,6 +559,15 @@ __device__ __forceinline__ lrx_c2 lrx_vldg(const lrx_c2* p) {
 }
 #endif
 
+// Fresh threadIdx.x read with an empty asm barrier: stops nvcc LICM from hoisting thread-derived
+// addresses/offsets (Lr+lane, Rr+lane, Pcr+lane, pcol, v_swiz) across conv3_group (E_REG == 8),
+// which otherwise pushes live regs over 128 on 8x8x1 and spills loop-invariant scalars into local mem.
+__device__ __forceinline__ int lrx_tid_fresh() {
+    int t = threadIdx.x;
+    asm volatile("" : "+r"(t));
+    return t;
+}
+
 #if LRX_FMA
 __device__ __forceinline__ void lrx_dmma(double& d0, double& d1, double a, double b) {
     const int l = threadIdx.x & 31, r = l >> 2, c0 = 2 * (l & 3);
@@ -840,9 +858,11 @@ __device__ __forceinline__ void run_axis_cufftdx(lrx_c2 (&r)[E_REG]) {
     }
 }
 #elif LRX_REGMODE == 1
+constexpr int E_REG = 0;
 __device__ __forceinline__ int bank_k(int k) { return k; }
 __device__ __forceinline__ int v_swiz(int /*j*/) { return 0; }
 #else
+constexpr int E_REG = 0;
 __device__ __forceinline__ int bank_k(int k) { return GK::at(k); }
 __device__ __forceinline__ int v_swiz(int /*j*/) { return 0; }
 #endif
@@ -850,8 +870,20 @@ __device__ __forceinline__ int v_swiz(int /*j*/) { return 0; }
 // Load: bank[pcol(x, y) * RS + bank_k(k)] = T[k, a, 8 xb + x, b, 8 yb + y] = sum_K L R.
 // Software-pipelined prefetch: issue next (k, h) __ldg loads into separate registers BEFORE
 // issuing the current 4 DMMAs so ptxas overlaps L2/L1 load latency with tensor-core execution.
+// For BT_REG >= 2 or E_REG >= 8, step constant-offset pointers lp/rp from a fresh tid so nvcc
+// emits [base + imm] loads and does not keep Lr+lane/Rr+lane/col0/col1 live across conv3_group.
 __device__ __forceinline__ void load_t(lrx_c2* bank, const double2* lb, const double2* rb,
                                        int wl, int gr, int tk) {
+    constexpr bool STEP_PTR = (BT_REG >= 2) || (E_REG >= 8);
+    int lane_l = 0;
+    if constexpr (STEP_PTR) {
+        const int tid_l = lrx_tid_fresh();
+        lane_l = tid_l & 31;
+        wl = (tid_l >> 5) & 7;
+        gr = lane_l >> 2;
+        tk = lane_l & 3;
+    }
+    (void)lane_l;
     const int col0 = pcol(gr, 2 * tk) * RS;
     const int col1 = pcol(gr, 2 * tk + 1) * RS;
     constexpr bool FULL_2K = (NK >= 2 * GW) && (NK % (2 * GW) == 0);
@@ -866,7 +898,87 @@ __device__ __forceinline__ void load_t(lrx_c2* bank, const double2* lb, const do
 #endif
         lrx_dmma(im0, im1, lv.y, rv.x);
     };
-    if constexpr (FULL_2K) {
+    if constexpr (STEP_PTR) {
+        const double2* lp = lb + (unsigned)(wl * H * 32 + lane_l);
+        const double2* rp = rb + (unsigned)(wl * H * 32 + lane_l);
+        constexpr int K_STEP = GW * H * 32;
+        if constexpr (FULL_2K) {
+            double2 lv0 = __ldg(lp);
+            double2 rv0 = __ldg(rp);
+#pragma unroll 1
+            for (int k = wl; k < NK; k += 2 * GW) {
+                const int k1 = k + GW;
+                double re0 = 0.0, re1 = 0.0, im0 = 0.0, im1 = 0.0;
+                double2 lv1, rv1;
+#pragma unroll
+                for (int h = 0; h < H; ++h) {
+                    const int off = (h + 1 == H) ? K_STEP : ((h + 1) * 32);
+                    if ((h & 1) == 0) {
+                        lv1 = __ldg(lp + off);
+                        rv1 = __ldg(rp + off);
+                        dmma4(re0, re1, im0, im1, lv0, rv0);
+                    } else {
+                        lv0 = __ldg(lp + off);
+                        rv0 = __ldg(rp + off);
+                        dmma4(re0, re1, im0, im1, lv1, rv1);
+                    }
+                }
+                const int bk0 = bank_k(k);
+                bank[col0 + bk0] = {re0, im0};
+                bank[col1 + bk0] = {re1, im1};
+                lp += K_STEP;
+                rp += K_STEP;
+                double2 lcur = (H & 1) ? lv1 : lv0;
+                double2 rcur = (H & 1) ? rv1 : rv0;
+                re0 = re1 = im0 = im1 = 0.0;
+                const int k2 = k + 2 * GW;
+                const bool has_k2 = (k2 < NK);
+#pragma unroll
+                for (int h = 0; h < H; ++h) {
+                    double2 lnxt, rnxt;
+                    if (h + 1 < H) {
+                        lnxt = __ldg(lp + (h + 1) * 32);
+                        rnxt = __ldg(rp + (h + 1) * 32);
+                    } else if (has_k2) {
+                        lnxt = __ldg(lp + K_STEP);
+                        rnxt = __ldg(rp + K_STEP);
+                    }
+                    dmma4(re0, re1, im0, im1, lcur, rcur);
+                    lcur = lnxt;
+                    rcur = rnxt;
+                }
+                lv0 = lcur;
+                rv0 = rcur;
+                lp += K_STEP;
+                rp += K_STEP;
+                const int bk1 = bank_k(k1);
+                bank[col0 + bk1] = {re0, im0};
+                bank[col1 + bk1] = {re1, im1};
+            }
+        } else {
+#pragma unroll 1
+            for (int k = wl; k < NK; k += GW) {
+                double re0 = 0.0, re1 = 0.0, im0 = 0.0, im1 = 0.0;
+                double2 lv = __ldg(lp);
+                double2 rv = __ldg(rp);
+#pragma unroll
+                for (int h = 0; h < H; ++h) {
+                    double2 lv_nxt, rv_nxt;
+                    if (h + 1 < H) {
+                        lv_nxt = __ldg(lp + (h + 1) * 32);
+                        rv_nxt = __ldg(rp + (h + 1) * 32);
+                    }
+                    dmma4(re0, re1, im0, im1, lv, rv);
+                    if (h + 1 < H) { lv = lv_nxt; rv = rv_nxt; }
+                }
+                lp += K_STEP;
+                rp += K_STEP;
+                const int bk = bank_k(k);
+                bank[col0 + bk] = {re0, im0};
+                bank[col1 + bk] = {re1, im1};
+            }
+        }
+    } else if constexpr (FULL_2K) {
         double2 lv0 = __ldg(lb + (unsigned)((wl * H) * 32));
         double2 rv0 = __ldg(rb + (unsigned)((wl * H) * 32));
 #pragma unroll 1
@@ -949,6 +1061,7 @@ __device__ __forceinline__ void load_t(lrx_c2* bank, const double2* lb, const do
 // cp.async of the (xb, yb) V tile into vs[j * VRS + (k ^ v_swiz(j))]; padded cells zeroed.
 __device__ __forceinline__ void stage_v(lrx_v_t* vs, const lrx_v_t* __restrict__ V, int xb, int yb,
                                         const DecodeGeo& g, int tid) {
+    if constexpr (BT_REG >= 2 || E_REG >= 8) tid = lrx_tid_fresh() & (GT - 1);
     const int x0 = xb * 8, y0 = yb * 8;
     const int xlim = min(8, (int)g.mx - x0), ylim = min(8, (int)g.my - y0);
     const int my = (int)g.my;
@@ -989,6 +1102,23 @@ __device__ __forceinline__ void stage_v(lrx_v_t* vs, const lrx_v_t* __restrict__
     lrx_kbox::cp_async_commit();
 }
 
+struct WaitVBoth {
+    GroupSync gsync;
+    bool active;
+    bool is_g0;
+    bool notify_g1;
+    __device__ __forceinline__ void operator()() const {
+        if (active) {
+            if (is_g0) {
+                lrx_kbox::cp_async_wait_all();
+                gsync();
+                if (notify_g1) bar_arrive(BAR_VREADY, LRX_THREADS);
+            } else {
+                bar_sync(BAR_VREADY, LRX_THREADS);
+            }
+        }
+    }
+};
 struct WaitVGrp0 {
     GroupSync gsync;
     bool active;
@@ -1008,6 +1138,9 @@ struct WaitVGrp1 {
     }
 };
 #else
+struct WaitVBoth {
+    __device__ __forceinline__ void operator()() const {}
+};
 struct WaitVGrp0 {
     __device__ __forceinline__ void operator()() const {}
 };
@@ -1134,6 +1267,11 @@ __device__ __forceinline__ void conv3_group(
     }
 #else  // LRX_REGMODE == 2
     (void)gtid; (void)gsync;
+    if constexpr (BT_REG >= 2 || E_REG >= 8) {
+        const int tid_c = lrx_tid_fresh();
+        lane = tid_c & 31;
+        wl = (tid_c >> 5) & 7;
+    }
     constexpr BitMap bm_mid = bm_mid_ct();
     const int sl = lane & (S_LANE - 1);
     const int box_in_warp = lane >> LOG_S;
@@ -1225,11 +1363,17 @@ __device__ __forceinline__ void decode_bank(double (&acc)[KW][MB][4], const lrx_
     const int c1 = pcol(4 + tk, gr) * RS;
     constexpr int TOTAL = KW * 2 * MB;
     constexpr bool FULL_K = (NK % NWARP == 0);
+    constexpr bool USE_PBK0 = (BT_REG >= 2) || (MB == 1);
+    const double2* const pb_k0 = USE_PBK0 ? (pb + (unsigned)(warp * MB * 64)) : pb;
     auto pc_at = [&](int kk, int h, int mb) -> double2 {
-        const int k = warp + kk * NWARP;
-        return lrx_ldcs_pc(pb + (unsigned)(((k * MB + mb) * 2 + h) * 32));
+        if constexpr (USE_PBK0) {
+            return lrx_ldcs_pc(pb_k0 + ((kk * NWARP * MB + mb) * 2 + h) * 32);
+        } else {
+            const int k = warp + kk * NWARP;
+            return lrx_ldcs_pc(pb + (unsigned)(((k * MB + mb) * 2 + h) * 32));
+        }
     };
-    if constexpr (FULL_K && TOTAL >= 2 && LRX_SM < 900) {
+    if constexpr (FULL_K && TOTAL >= 2 && (USE_PBK0 || LRX_SM < 900)) {
         double2 pc = pc_at(0, 0, 0);
 #pragma unroll
         for (int s = 0; s < TOTAL; ++s) {
@@ -1259,7 +1403,7 @@ __device__ __forceinline__ void decode_bank(double (&acc)[KW][MB][4], const lrx_
             const int k = warp + kk * NWARP;
             if (k < NK) {
                 const int bk = bank_k(k);
-                double2 pc = lrx_ldcs_pc(pb + (unsigned)(((k * MB) * 2) * 32));
+                double2 pc = pc_at(kk, 0, 0);
 #pragma unroll
                 for (int s = 0; s < 2 * MB; ++s) {
                     const int h = s / MB, mb = s - h * MB;
@@ -1267,7 +1411,7 @@ __device__ __forceinline__ void decode_bank(double (&acc)[KW][MB][4], const lrx_
                     double2 pc_nxt;
                     if (s + 1 < 2 * MB) {
                         const int hn = (s + 1) / MB, mbn = (s + 1) - hn * MB;
-                        pc_nxt = lrx_ldcs_pc(pb + (unsigned)(((k * MB + mbn) * 2 + hn) * 32));
+                        pc_nxt = pc_at(kk, hn, mbn);
                     }
                     lrx_dmma(acc[kk][mb][0], acc[kk][mb][1], pc.x, ub.x);
                     lrx_dmma(acc[kk][mb][2], acc[kk][mb][3], pc.x, ub.y);
@@ -1281,19 +1425,23 @@ __device__ __forceinline__ void decode_bank(double (&acc)[KW][MB][4], const lrx_
 }
 
 // Dual-trial decode sharing one Pc load across bank0 (ti) and bank1 (ti+1), interleaving DMMAs
-// and prefetching the next (kk, h, mb) Pcr via __ldcs BEFORE issuing the 8 DMMAs.
+// and prefetching the next (kk, h, mb) Pcr via __ldcs from a single constant-offset base pointer
+// pb_k0 (eliminates per-load 64-bit LEA/IMAD chains and prevents register spills on 8x8x1).
 __device__ __forceinline__ void decode_bank_dual(double (&acc0)[KW][MB][4], double (&acc1)[KW][MB][4],
                                                  const lrx_c2* bank0, const lrx_c2* bank1,
-                                                 const double2* pb, int warp, int gr, int tk) {
+                                                 const double2* pb, int /*warp_*/, int /*gr_*/, int /*tk_*/) {
+    const int tid_d = lrx_tid_fresh();
+    const int warp = tid_d >> 5, lane_d = tid_d & 31;
+    const int gr = lane_d >> 2, tk = lane_d & 3;
     const int c0 = pcol(tk, gr) * RS;
     const int c1 = pcol(4 + tk, gr) * RS;
     constexpr int TOTAL = KW * 2 * MB;
     constexpr bool FULL_K = (NK % NWARP == 0);
+    const double2* const pb_k0 = pb + (unsigned)(warp * MB * 64 + lane_d);
     auto pc_at = [&](int kk, int h, int mb) -> double2 {
-        const int k = warp + kk * NWARP;
-        return lrx_ldcs_pc(pb + (unsigned)(((k * MB + mb) * 2 + h) * 32));
+        return lrx_ldcs_pc(pb_k0 + ((kk * NWARP * MB + mb) * 2 + h) * 32);
     };
-    if constexpr (FULL_K && TOTAL >= 2 && LRX_SM < 900) {
+    if constexpr (FULL_K && TOTAL >= 2) {
         double2 pc = pc_at(0, 0, 0);
 #pragma unroll
         for (int s = 0; s < TOTAL; ++s) {
@@ -1329,7 +1477,7 @@ __device__ __forceinline__ void decode_bank_dual(double (&acc0)[KW][MB][4], doub
             const int k = warp + kk * NWARP;
             if (k < NK) {
                 const int bk = bank_k(k);
-                double2 pc = lrx_ldcs_pc(pb + (unsigned)(((k * MB) * 2) * 32));
+                double2 pc = pc_at(kk, 0, 0);
 #pragma unroll
                 for (int s = 0; s < 2 * MB; ++s) {
                     const int h = s / MB, mb = s - h * MB;
@@ -1339,7 +1487,7 @@ __device__ __forceinline__ void decode_bank_dual(double (&acc0)[KW][MB][4], doub
                     double2 pc_nxt;
                     if (s + 1 < 2 * MB) {
                         const int hn = (s + 1) / MB, mbn = (s + 1) - hn * MB;
-                        pc_nxt = lrx_ldcs_pc(pb + (unsigned)(((k * MB + mbn) * 2 + hn) * 32));
+                        pc_nxt = pc_at(kk, hn, mbn);
                     }
                     lrx_dmma(acc0[kk][mb][0], acc0[kk][mb][1], pc.x, u0.x);
                     lrx_dmma(acc1[kk][mb][0], acc1[kk][mb][1], pc.x, u1.x);
@@ -1367,6 +1515,7 @@ __device__ __forceinline__ void run_single_trial(
     const GroupSync& gsync) {
     const unsigned l_step = (unsigned)(NK * H * 32);
     const unsigned p_step = (unsigned)(NK * MB * 64);
+    const int lane_lr = (BT_REG >= 2 || E_REG >= 8) ? 0 : lane;
     if ((int)g.na >= 2) {
         for (int xb = xb0; xb < xb1; ++xb) {
             for (int a0 = 0; a0 < (int)g.na; a0 += 2) {
@@ -1376,9 +1525,9 @@ __device__ __forceinline__ void run_single_trial(
 #endif
                 if (grp == 0) {
                     {
-                        const double2* lb = reinterpret_cast<const double2*>(Lr) + lane +
+                        const double2* lb = reinterpret_cast<const double2*>(Lr) + lane_lr +
                             (long long)t * g.l_stride + (unsigned)(a0 * (int)g.nxb + xb) * l_step;
-                        const double2* rb = reinterpret_cast<const double2*>(Rr) + lane +
+                        const double2* rb = reinterpret_cast<const double2*>(Rr) + lane_lr +
                             (long long)t * g.r_stride + (unsigned)(b * (int)g.nyb + yb) * l_step;
 #if LRX_VSTAGE
                         if (do_stage) stage_v(vs, V, xb, yb, g, gtid);
@@ -1397,9 +1546,9 @@ __device__ __forceinline__ void run_single_trial(
 #endif
                 } else if (pair_a) {
                     {
-                        const double2* lb = reinterpret_cast<const double2*>(Lr) + lane +
+                        const double2* lb = reinterpret_cast<const double2*>(Lr) + lane_lr +
                             (long long)t * g.l_stride + (unsigned)((a0 + 1) * (int)g.nxb + xb) * l_step;
-                        const double2* rb = reinterpret_cast<const double2*>(Rr) + lane +
+                        const double2* rb = reinterpret_cast<const double2*>(Rr) + lane_lr +
                             (long long)t * g.r_stride + (unsigned)(b * (int)g.nyb + yb) * l_step;
                         load_t(bank1, lb, rb, wl, gr, tk);
                     }
@@ -1416,13 +1565,18 @@ __device__ __forceinline__ void run_single_trial(
                 }
                 __syncthreads();
                 {
-                    int lane_d = threadIdx.x & 31;
-                    asm volatile("" : "+r"(lane_d) :: "memory");
+                    int warp_d = warp, lane_d = threadIdx.x & 31, gr_d = gr, tk_d = tk;
+                    if constexpr (BT_REG >= 2 || MB == 1) {
+                        const int tid_d = lrx_tid_fresh();
+                        warp_d = tid_d >> 5; lane_d = tid_d & 31; gr_d = lane_d >> 2; tk_d = lane_d & 3;
+                    } else {
+                        asm volatile("" : "+r"(lane_d) :: "memory");
+                    }
                     const double2* P2 = reinterpret_cast<const double2*>(Pcr) + lane_d;
-                    decode_bank(acc, bank0, P2 + (unsigned)(a0 * (int)g.nxb + xb) * p_step, warp, gr, tk);
+                    decode_bank(acc, bank0, P2 + (unsigned)(a0 * (int)g.nxb + xb) * p_step, warp_d, gr_d, tk_d);
                     if (pair_a)
                         decode_bank(acc, bank1, P2 + (unsigned)((a0 + 1) * (int)g.nxb + xb) * p_step,
-                                    warp, gr, tk);
+                                    warp_d, gr_d, tk_d);
                 }
                 __syncthreads();
             }
@@ -1433,9 +1587,9 @@ __device__ __forceinline__ void run_single_trial(
             const bool two = (xb + 1 < xb1);
             if (grp == 0) {
                 {
-                    const double2* lb = reinterpret_cast<const double2*>(Lr) + lane +
+                    const double2* lb = reinterpret_cast<const double2*>(Lr) + lane_lr +
                         (long long)t * g.l_stride + (unsigned)xb * l_step;
-                    const double2* rb = reinterpret_cast<const double2*>(Rr) + lane +
+                    const double2* rb = reinterpret_cast<const double2*>(Rr) + lane_lr +
                         (long long)t * g.r_stride + (unsigned)(b * (int)g.nyb + yb) * l_step;
 #if LRX_VSTAGE
                     stage_v(vs, V, xb, yb, g, gtid);
@@ -1455,9 +1609,9 @@ __device__ __forceinline__ void run_single_trial(
             } else if (two) {
                 const int xb1_ = xb + 1;
                 {
-                    const double2* lb = reinterpret_cast<const double2*>(Lr) + lane +
+                    const double2* lb = reinterpret_cast<const double2*>(Lr) + lane_lr +
                         (long long)t * g.l_stride + (unsigned)xb1_ * l_step;
-                    const double2* rb = reinterpret_cast<const double2*>(Rr) + lane +
+                    const double2* rb = reinterpret_cast<const double2*>(Rr) + lane_lr +
                         (long long)t * g.r_stride + (unsigned)(b * (int)g.nyb + yb) * l_step;
 #if LRX_VSTAGE >= 2
                     lrx_v_t* const vs1 = vs + TR * VRS;
@@ -1479,11 +1633,16 @@ __device__ __forceinline__ void run_single_trial(
             }
             __syncthreads();
             {
-                int lane_d = threadIdx.x & 31;
-                asm volatile("" : "+r"(lane_d) :: "memory");
+                int warp_d = warp, lane_d = threadIdx.x & 31, gr_d = gr, tk_d = tk;
+                if constexpr (BT_REG >= 2 || MB == 1) {
+                    const int tid_d = lrx_tid_fresh();
+                    warp_d = tid_d >> 5; lane_d = tid_d & 31; gr_d = lane_d >> 2; tk_d = lane_d & 3;
+                } else {
+                    asm volatile("" : "+r"(lane_d) :: "memory");
+                }
                 const double2* P2 = reinterpret_cast<const double2*>(Pcr) + lane_d;
-                decode_bank(acc, bank0, P2 + (unsigned)xb * p_step, warp, gr, tk);
-                if (two) decode_bank(acc, bank1, P2 + (unsigned)(xb + 1) * p_step, warp, gr, tk);
+                decode_bank(acc, bank0, P2 + (unsigned)xb * p_step, warp_d, gr_d, tk_d);
+                if (two) decode_bank(acc, bank1, P2 + (unsigned)(xb + 1) * p_step, warp_d, gr_d, tk_d);
             }
             __syncthreads();
         }
@@ -1497,6 +1656,13 @@ template <int MB_CNT>
 __device__ __forceinline__ void store_acc_smem(lrx_c2* buf, const double (&acc)[KW][MB][4],
                                                int mb_beg, int warp, int gr, int tk) {
     static_assert(MB_CNT == 1 || MB_CNT == 2, "MB_CNT must be 1 or 2");
+    if constexpr (BT_REG >= 2 || E_REG >= 8) {
+        const int tid_s = lrx_tid_fresh();
+        warp = tid_s >> 5;
+        const int lane_s = tid_s & 31;
+        gr = lane_s >> 2;
+        tk = lane_s & 3;
+    }
 #pragma unroll
     for (int kk = 0; kk < KW; ++kk) {
         const int k = warp + kk * NWARP;
@@ -1691,10 +1857,10 @@ extern "C" __global__ void __launch_bounds__(LRX_THREADS, 1) lrx_kconv_outer_dec
 #endif
                                         {
                                             const int t_g = t_base + ti + grp;
-                                            const double2* lb = reinterpret_cast<const double2*>(Lr) + lane +
+                                            const double2* lb = reinterpret_cast<const double2*>(Lr) +
                                                 (long long)t_g * g.l_stride +
                                                 (unsigned)(a * (int)g.nxb + xb) * l_step;
-                                            const double2* rb = reinterpret_cast<const double2*>(Rr) + lane +
+                                            const double2* rb = reinterpret_cast<const double2*>(Rr) +
                                                 (long long)t_g * g.r_stride + r_off;
 #if LRX_VSTAGE
                                             if (grp == 0 && do_stage) stage_v(vs, V, xb, yb, g, gtid);
@@ -1702,30 +1868,17 @@ extern "C" __global__ void __launch_bounds__(LRX_THREADS, 1) lrx_kconv_outer_dec
                                             load_t(grp == 0 ? bank0 : bank1, lb, rb, wl, gr, tk);
                                         }
                                         gsync();
-                                        if (grp == 0) {
 #if LRX_VSTAGE
-                                            conv3_group<true>(bank0, vs, nullptr, (int)g.my, 8, ylim,
-                                                              WaitVGrp0{gsync, do_stage, true},
-                                                              gtid, wl, lane, gsync);
+                                        conv3_group<true>(grp == 0 ? bank0 : bank1, vs, nullptr, (int)g.my, 8, ylim,
+                                                          WaitVBoth{gsync, do_stage, grp == 0, true},
+                                                          gtid, wl, lane, gsync);
 #else
-                                            conv3_group<false>(bank0, vs, vb, (int)g.my, xlim, ylim,
-                                                               WaitVGrp0{}, gtid, wl, lane, gsync);
+                                        conv3_group<false>(grp == 0 ? bank0 : bank1, vs, vb, (int)g.my, xlim, ylim,
+                                                           WaitVBoth{}, gtid, wl, lane, gsync);
 #endif
-                                        } else {
-#if LRX_VSTAGE
-                                            conv3_group<true>(bank1, vs, nullptr, (int)g.my, 8, ylim,
-                                                              WaitVGrp1{do_stage},
-                                                              gtid, wl, lane, gsync);
-#else
-                                            conv3_group<false>(bank1, vs, vb, (int)g.my, xlim, ylim,
-                                                               WaitVGrp1{}, gtid, wl, lane, gsync);
-#endif
-                                        }
                                         __syncthreads();
                                         {
-                                            int lane_d = threadIdx.x & 31;
-                                            asm volatile("" : "+r"(lane_d) :: "memory");
-                                            const double2* pc = reinterpret_cast<const double2*>(Pcr) + lane_d +
+                                            const double2* pc = reinterpret_cast<const double2*>(Pcr) +
                                                 (unsigned)(a * (int)g.nxb + xb) * (unsigned)(NK * MB * 64);
                                             decode_bank_dual(acc[ti], acc[ti + 1], bank0, bank1, pc,
                                                              warp, gr, tk);
