@@ -885,6 +885,21 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
                  f"{receipt['evals']} evaluations, lattice {lattice}"
                  + (f"; the lowest J of {len(candidates)} starts"
                     if len(candidates) > 1 else ""))
+        if auto and density_start and counted is not None:
+            from .refine_stage import grow_to_tolerance
+            grown = grow_to_tolerance(
+                args, counted[0], densities, wfn, sym, receipt, n_unique, row,
+                place=lambda n_new: _place_density_start(
+                    args, n_new, avec_ang, weight, mesh, mesh_axis, fft_grid, n_rtot,
+                    orbit_aware, R, Rinv, tau, n_sym),
+                refine=lambda rows_in: refine_selection(
+                    args, wfn, sym, rows_in, fft_grid, group=(Rinv, tau),
+                    windows=(left, right), deck=getattr(args, "sigma_deck", None),
+                    mesh=mesh, log=log, accept_cap=(mode == "auto")))
+            if grown is not None:
+                centroid_indices, lattice, receipt = grown.rows, grown.lattice, grown.receipt
+                n_unique = int(np.asarray(centroid_indices).shape[0])
+                centroids_snapped = centroid_indices / np.asarray(lattice, dtype=float)
 
     return SimpleNamespace(
         wfn=wfn, indices=np.asarray(centroid_indices, dtype=np.int64),
@@ -895,6 +910,21 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
         orbit_aware=orbit_aware, n_sym=n_sym, fft_grid=fft_grid, N_c=N_c,
         lattice=lattice, refine=receipt, auto=auto, counted=counted,
         start="density" if density_start else "pool", starts=tried)
+
+
+def _place_density_start(args, n_points, avec_ang, weight, mesh, mesh_axis, fft_grid, n_rtot,
+                         orbit_aware, R, Rinv, tau, n_sym):
+    """The density start at ``n_points``: weighted k-means on the occupied-density weight, snap and unfold, no
+    pool and no prune; ``(rows (n, 3) on fft_grid, n_unique)``, as the first placement of :func:`select_points`."""
+    target = int(np.ceil(n_points / n_sym)) if orbit_aware else int(n_points)
+    target = min(max(target, 1), n_rtot)
+    init_method, _ = _decide_init_method(int(n_points), n_rtot)
+    _labels, centroids, _steps, _move = weighted_kmeans_jax(
+        avec_ang, weight, N_c=target, seed=int(args.seed), mesh=mesh, mesh_axis=mesh_axis,
+        init_method=init_method, R=R, Rinv=Rinv, tau=tau, return_labels=False)
+    rows, _snapped, n_unique, _orbit_id = _snap_and_unfold(
+        np.asarray(centroids), fft_grid, weight, orbit_aware, Rinv, tau, n_sym, int(n_points))
+    return rows, int(n_unique)
 
 
 def orbit_kmeans_points(wfn_path, n_points: int, *, fit_window, seed: int = 0):
@@ -917,8 +947,10 @@ def _refinement_text(args, receipt) -> str:
     """The RESULTS row of the refinement: what ran and, for ``--refine auto``, why."""
     how = "auto" if getattr(args, "refine_mode", "none") == "auto" else "--refine coulomb"
     if receipt is not None:
+        grown = (f"; grown from {receipt['grown_from']} points in {receipt['rounds']} round(s) to meet "
+                 f"the tolerance's J_v" if receipt.get("grown_from") else "")
         return (f"coulomb ({how}): J {receipt['j_start']:.3e} -> {receipt['j_end']:.3e}, "
-                f"stopped by: {receipt['stop']}")
+                f"J_v {receipt.get('j_v_end', float('nan')):.3e}, stopped by: {receipt['stop']}" + grown)
     if getattr(args, "refine_mode", "none") == "auto":
         return f"none (auto): {getattr(args, 'refine_reason', None) or 'not run'}"
     return "none (--refine none)"

@@ -28,6 +28,12 @@ TAU_DENOMINATOR = 48            # largest denominator a fractional translation i
 TAU_SNAP_TOL = 1e-6             # ... when it is this close: the space-group finder's own tolerance
 DEVICE_FRACTION = 0.85          # share of a card the memory estimate may fill
 DESCENT_OVERHEAD = 1.3          # NiO, 4224 points: 36.4 GB measured over 29 GB of the arrays below (one case)
+#: ``n_centroids auto`` with the refinement: the set grows while the residual J_v the refinement reaches exceeds
+#: ``GROW_SLACK`` times the J_v of the tolerance, at most ``GROW_ROUNDS`` times, each by the ratio of the
+#: phase-space floors at the two residuals, kept between ``GROW_STEP``.  The map J_v(eps) held on every class
+#: measured, also where the count did not (cells with deep kept shells: HfO2, LaAlO3, CsAu, MoS2, 1.05 to 1.74
+#: times short at 5 meV); the check costs one evaluation, a growth round one selection and refinement.
+GROW_SLACK, GROW_ROUNDS, GROW_STEP = 1.15, 3, (1.10, 1.50)
 
 
 def _refuse(name: str, got: str, want: str, why: str, fix: str):
@@ -234,6 +240,40 @@ def _probe_sphere(fft_grid):
     """Signed Miller indices of every FFT-box cell, ``(n_rtot, 3) int32`` (fftfreq convention)."""
     axes = [np.fft.fftfreq(int(m), 1.0 / int(m)).astype(np.int32) for m in fft_grid]
     return np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1).reshape(-1, 3)
+
+
+def grow_to_tolerance(args, rule, densities, wfn, sym, receipt, n_written, row, *, place, refine):
+    """``n_centroids auto`` with the refinement: grow the set while the refinement's J_v exceeds ``GROW_SLACK``
+    times the tolerance's J_v (``rule.residual``).  Each round places the density start at ``N`` times the ratio
+    of the phase-space floors at the two residuals (kept within ``GROW_STEP``) and refines it.  Returns the last
+    refined namespace (``rows``, ``lattice``, ``receipt``, with ``grown_from`` and ``rounds`` in the receipt), or
+    ``None`` when the first set already meets the tolerance."""
+    from .count_rule import phase_space_floor
+    target = float(rule.residual)
+    j_v = float(receipt.get("j_v_end", 0.0))
+    if not densities or j_v <= GROW_SLACK * target:
+        row("count check", f"J_v {j_v:.2e} after the refinement; {target:.2e} needed for "
+                           f"{rule.tolerance_mev:g} meV: kept")
+        return None
+    n0, n_now, best, rounds = int(n_written), int(n_written), None, 0
+    while j_v > GROW_SLACK * target and rounds < GROW_ROUNDS:
+        floors = phase_space_floor(densities["left"], densities["right"], float(wfn.cell_volume),
+                                   left_bands=rule.L, right_bands=rule.B, n_atoms=rule.n_atoms,
+                                   residuals=[target, j_v]).floors
+        step = min(max(floors[0] / max(floors[1], 1.0), GROW_STEP[0]), GROW_STEP[1])
+        n_new = int(np.ceil(n_now * step))
+        row("count check", f"J_v {j_v:.2e} after the refinement; {target:.2e} needed for "
+                           f"{rule.tolerance_mev:g} meV: {n_now} -> {n_new} points")
+        rows_in, _ = place(n_new)
+        best = refine(rows_in)
+        rounds += 1
+        n_now = int(np.asarray(best.rows).shape[0])
+        j_v = float(best.receipt.get("j_v_end", 0.0))
+    best.receipt.update(grown_from=n0, rounds=rounds)
+    row("count check", f"J_v {j_v:.2e} at {n_now} points after {rounds} growth round"
+                       f"{'s' if rounds > 1 else ''}"
+                       + ("" if j_v <= GROW_SLACK * target else "; still above the tolerance's J_v"))
+    return best
 
 
 def device_bytes_estimate(*, n_k: int, n_band: int, n_s: int, n_g: int, n_points: int, n_q: int,
@@ -461,7 +501,9 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
                 "this is a bug of the refinement: report it; --refine none writes the selection")
     hist = res.history
     last = (hist[-1 - STOP_RULE[0]] - hist[-1]) / hist[-1 - STOP_RULE[0]] if len(hist) > STOP_RULE[0] else 0.0
-    receipt = dict(j_start=res.value_start, j_end=res.value, evals=res.n_evals, iterates=len(hist) - 1,
+    final = value_and_grad(problem, res.rows, res.lattice, mesh=mesh)       # J_v and J_x of the rows written
+    receipt = dict(j_start=res.value_start, j_end=res.value, j_v_end=float(final.j_v), j_x_end=float(final.j_x),
+                   evals=res.n_evals, iterates=len(hist) - 1,
                    last_decrease=float(last), stop=res.stop, probes=(n_probe - N_DETERMINISTIC_PROBES, N_DETERMINISTIC_PROBES),
                    q_eval=len(qs), n_q=len(q_all), use_ibz=use_ibz, seed=int(args.seed), sys_dim=int(deck["sys_dim"]),
                    n_g=int(len(probe_miller)), lattice=tuple(res.lattice), closed_wfn_ops=bool(verdict[1].closed),

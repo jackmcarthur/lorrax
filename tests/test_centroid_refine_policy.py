@@ -109,3 +109,33 @@ def test_a_step_that_merges_points_is_refused_not_fatal():
     res = refine_points(pull, rows, box, ident, np.zeros((1, 3)), np.eye(3) * 6.0, fine_lattice=fine,
                         max_iters=60, stop=(5, 0.03), accept_cap=True)
     assert len(np.unique(res.rows, axis=0)) == 2 and res.value < res.value_start
+
+
+def test_auto_count_grows_until_the_tolerances_residual():
+    """``n_centroids auto`` with the refinement: a set whose refined J_v already meets the tolerance's J_v (within
+    the slack) is kept; a set 6 times short grows, each step between 1.1 and 1.5 times, until its J_v meets it or
+    the rounds run out (cells with deep kept shells were 1.05 to 1.74 times short of the count)."""
+    from centroid.refine_stage import GROW_ROUNDS, GROW_SLACK, GROW_STEP, grow_to_tolerance
+    rule = SimpleNamespace(residual=1e-5, L=16.0, B=52.0, n_atoms=2, tolerance_mev=5.0)
+    dens = {"left": np.ones((12, 12, 12)), "right": np.ones((12, 12, 12))}
+    wfn = SimpleNamespace(cell_volume=270.0)
+    rows = []
+    row = lambda label, text: rows.append((label, text))
+    assert grow_to_tolerance(None, rule, dens, wfn, None, {"j_v_end": 1.1e-5}, 272, row,
+                             place=None, refine=None) is None
+    assert rows[-1][0] == "count check" and rows[-1][1].endswith("kept")
+    placed = []
+
+    def place(n):
+        placed.append(n)
+        return np.zeros((n, 3), dtype=np.int64), n
+
+    def refine(rows_in):                       # J_v falls as N^-6 (an exponential tail seen locally)
+        n = len(rows_in)
+        return SimpleNamespace(rows=rows_in, lattice=(1, 1, 1), receipt={"j_v_end": 6e-5 * (272 / n) ** 6})
+
+    got = grow_to_tolerance(None, rule, dens, wfn, None, {"j_v_end": 6e-5}, 272, row, place=place, refine=refine)
+    assert got.receipt["grown_from"] == 272 and 1 <= got.receipt["rounds"] <= GROW_ROUNDS
+    steps = [b / a for a, b in zip([272] + placed[:-1], placed)]
+    assert all(GROW_STEP[0] - 0.01 <= s <= GROW_STEP[1] + 0.01 for s in steps)
+    assert got.receipt["j_v_end"] <= GROW_SLACK * rule.residual
