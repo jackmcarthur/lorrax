@@ -560,7 +560,7 @@ Kernel variant of one spinor contraction. All three are mathematically identical
 {: #spinors }
 
 ### `bispinor` {: .kw data-type="bool" data-default="false" }
-Four-component run: four-channel ζ fit, transverse Σ channels and a second centroid table. A centroid table with a `centroid lattice` line (from `--refine coulomb`) refuses on this route.
+Four-component run: four-channel ζ fit, transverse Σ channels and a second centroid table. A centroid table with a `centroid lattice` line (a refined table) refuses on this route; the selector does not refine for a bispinor input file.
 
 ### `bispinor_gw` {: .kw data-type="enum" data-default="bare_transverse" }
 Four-current screening model.

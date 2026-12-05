@@ -182,23 +182,19 @@ Beyond $k_L+k_B$ the spectrum decays exponentially, so the overlap is continued 
 The production count, which `n_centroids = auto` selects ([centroids](../utilities/centroids.md#count)), adds three factors and a tolerance map:
 
 $$
-N_\mu^{\mathrm{refined}} = 1.10\times1.45\times N_\mathrm{floor}(J_v), \qquad N_\mu^{\mathrm{unrefined}} = 1.65\,N_\mu^{\mathrm{refined}}, \qquad J_v = J_0\,\big(B/N_\mathrm{occ}\big)^{p} \tag{4.3}
+N_\mu^{\mathrm{refined}} = 1.10\times1.45\times N_\mathrm{floor}(J_v), \qquad N_\mu^{\mathrm{unrefined}} = 1.65\,N_\mu^{\mathrm{refined}}, \qquad J_v = 1.16\times10^{-6}\Big(\frac{\epsilon}{5\ \mathrm{meV}}\Big)^{1.73}\Big(\frac{B}{N_\mathrm{occ}}\Big)^{1.34} \tag{4.3}
 $$
 
-| RMS error of $\Sigma^x$ | $J_0$ | $p$ |
-|---|---|---|
-| 10 meV | $3.10\times10^{-6}$ | 1.43 |
-| 5 meV | $1.16\times10^{-6}$ | 1.34 |
-| 1 meV | $9.4\times10^{-8}$ | 1.34 |
+The factor 1.45 (fitted) is what the refined points of §6 need above the best subspace; 1.65 (measured) is what unrefined points need above refined ones. The buffer 1.10 is chosen: the largest shortfall seen in a real compound. The map from the tolerance $\epsilon$ (RMS error of $\Sigma^x$ over the left window, 1 to 10 meV) to the residual is fitted on 122 refined sets of 27 crystals: within one set $\epsilon \propto J^{1/2}$, as for a norm of the fit error, and across sets $J \propto \epsilon^{1.73}$. It has no cell-size factor, and $J_v$ is capped at $10^{-3}$, the top of the tested residuals.
 
-The factor 1.45 (fitted) is what the refined points of §6 need above the best subspace; 1.65 (measured) is what unrefined points need above refined ones. The buffer 1.10 is chosen: the largest shortfall seen in a real compound. $J_0$ and $p$ are fitted per tolerance; the map has no cell-size factor.
+With the refinement, `auto` then checks the count against the residual it reaches. The refinement measures $J_v$ of the written set (Eq. (6.3)); while it exceeds $1.15\,J_v(\epsilon)$, the set is placed again at $N_\mu\,N_\mathrm{floor}(J_v(\epsilon))/N_\mathrm{floor}(J_v^\mathrm{measured})$ points (1.15 to 1.6 times per round, at most five rounds) and refined. The map of Eq. (4.3) held on every class measured, also where the floor did not, so the check corrects the count where Eq. (4.2) is short. The refinement's $J_v$ is the exact residual: their ratio was 1.01 to 1.16 on seven sets, Si on a $3\times3\times3$ grid and a MoS₂ monolayer among them. With the check, LaAlO₃ and HfO₂ with Hf 5s5p reached 2.2 meV (from 1016 to 1267 and from 763 to 970 points); CsAu and Si were kept. HfO₂ with 4f in the valence needed four rounds (890 to 1590 points, 2.1 meV) and a MoS₂ monolayer three (479 to 730, 2.4 meV); the last round can overshoot by up to 1.6 times.
 
 By hand, the band-count form $\tfrac12\big[s' + b\,\ln(J_*/J_v)\big]^3$, with $s'^3 = \big[(L-N_\mathrm{sc})^{1/3} + (B_\mathrm{mat}-N_\mathrm{sc})^{1/3}\big]^3 + 6\,N_\mathrm{sc}$, $b = 0.1425\,N_\mathrm{at}^{1/3} + 0.0157\,\big(L^{1/3}+B_\mathrm{mat}^{1/3}\big)$ and $J_* = 1.86\times10^{-4}$, approximates the floor; `kmeans.out` prints it with $B_\mathrm{mat}$ and the semicore electrons $N_\mathrm{sc}$.
 
 !!! note "Measured"
-    Eq. (4.2) with the skin gives the exact floor of 16 spectra (bulk and monolayers) to 7.4 % RMS at $J=10^{-3}$ and 7.6 % at $10^{-4}$ to $10^{-5}$; the band-count form gives 30 % and 8.9 %. Doubling a MoS₂ monolayer's vacuum raises the exact floor by 1 to 5 %; band counts predict 24 to 29 %. In 8-atom cells the floor is within 6 %; refined sets need 1.17 times it without symmetry, 1.55 with 192 operations. A CrI₃ monolayer (windows 144 and 1018; 507 right-window bands inside the material) reaches 5 meV at 1720 to 1840 points refined on a development branch, 2115 unrefined; Eq. (4.3) gives 2185, the band-count form 3100. Its refined sets need 1.46 times the phase-space floor, at 1.9 times the map's residual.
+    Eq. (4.2) with the skin gives the exact floor of 16 spectra (bulk and monolayers) to 7.4 % RMS at $J=10^{-3}$ and 7.6 % at $10^{-4}$ to $10^{-5}$; the band-count form gives 30 % and 8.9 %. A leave-one-class-out refit of the two tail constants, the material threshold, 1.45 and the buffer changes none of them by more than 3 % in $N$. Doubling a MoS₂ monolayer's vacuum raises the exact floor by 1 to 5 %; band counts predict 24 to 29 %. In 8-atom cells the floor is within 6 %; refined sets need 1.17 times it without symmetry, 1.55 with 192 operations. A CrI₃ monolayer (windows 144 and 1018; 507 right-window bands inside the material) gets 2187 points from Eq. (4.3) and 2.2 meV from them, refined by this stage; 1700 points give 6.9 meV. The band-count form gives 3100.
 
-The count is low where hard shells add a steeper tail below $J_v \approx 10^{-5}$ (MoS₂ by a factor 1.8 at $10^{-6}$), and high for antiferromagnetic NiO (21 % at $10^{-3}$) and for solid CH₄, a stress test (20 to 26 %). The counts are the exchange's: with the pole model of $W$ tied to the point count, quasiparticle energies needed 1.4 to 1.8 times more points in NiO and Si.
+The floor of Eq. (4.2) is low where the pseudopotentials keep deep shells, any shell below the valence with principal quantum number 4 or more (Mo 4s4p, Hf 5s5p and 4f, La 5s5p, Cs 5p, Au 5d): 5 to 26 % at $J_v=10^{-5}$ and up to a factor 2 at $10^{-6}$, where these shells add a steeper tail the densities do not show; refined sets then needed 1.05 to 1.74 times Eq. (4.3) for 5 meV ($\mathrm{HfO_2}$ with 4f in the valence the most). The count check above covers them, and the `hard shells` row of `kmeans.out` names the atoms. The floor is high for antiferromagnetic NiO (21 % at $10^{-3}$; spin-resolved Fermi radii do not change it) and for solid CH₄, a stress test (20 to 26 %). The counts are the exchange's: with the pole model of $W$ tied to the point count, quasiparticle energies needed 1.4 to 1.8 times more points in NiO and Si.
 
 ## <span class="n">5</span> Symmetry closure {: #cs-symmetry }
 
@@ -288,7 +284,7 @@ $$
 \{\br_\mu\} = \big\{R\,\br_o + \boldsymbol\tau \;:\; \{R|\boldsymbol\tau\} \in \mathcal G\big\}, \qquad \br_o = \br_o^{0} + \mathbf u_o, \qquad R\,\mathbf u_o = \mathbf u_o \ \ \text{for } \{R|\boldsymbol\tau\} \in \mathcal G_o \tag{6.7}
 $$
 
-Every trial representative is placed on a centroid lattice of $483840 = 2^9\cdot3^3\cdot5\cdot7$ points per axis, and the integer action of the atomic space group $\mathcal G$ (§5.1) regenerates its images. L-BFGS stops when $J$ fell by less than 3 % over 5 iterates. Reaching the cap of 60 iterates (`--refine-iterations`) refuses, and no file is written.
+Every trial representative is placed on a centroid lattice that contains the FFT box on every axis and that every operation maps onto itself: $483840 = 2^9\cdot3^3\cdot5\cdot7$ points per axis wherever the box divides it, otherwise the multiple of the box extents nearest that size (484000 for an $80\times80\times250$ box; `symmetry_maps.fine_lattice`), and the integer action of the atomic space group $\mathcal G$ (§5.1) regenerates its images. L-BFGS stops when $J$ fell by less than 3 % over 5 iterates. Reaching the cap of 200 iterates (`--refine-iterations`) refuses under `--refine coulomb`, and no file is written; under `auto` the last iterate is kept. A trial step that would put two points on one lattice row is refused by the line search, which shortens the step.
 
 The descent never creates or merges orbits, so a set of few orbits depends on its k-means seed: Si at 269 points ends between 1.1 and 18.3 meV over eight seeds. The final $J$ ranks the seeds (rank correlation 0.98 with the error), and the lower-$J$ seed of the first two gives 1.3 meV. A set of fewer than 12 orbits is therefore refined from three seeds, and the lowest $J$ is kept (`--starts`).
 
@@ -309,18 +305,20 @@ $F_v$ is not known to be attainable, and the selector does not compute it. §4.3
 
 On four A100, NiO with 2112 points from the pool start is refined in 22 s, or 28 s without the compiled programs cached, against 128–209 s for the GW run. Every card holds the whole Gram stacks, which grow as $N_\mu^2 N_k$: 4224 points on the $2\times2\times2$ grid peak at 36.4 GB per card, so an 80 GB card tops out near 5080 points there.
 
-The probe projection holds one array per $\bq$, left band and FFT cell on every card, whatever $N_\mu$. A CrI₃ monolayer at 80 Ry on a $3\times3$ grid ($80\times80\times250$ box, 144 left bands) needs 119 GB per card and refuses. Measured with the refiner of a development branch, a refinement of that system took 395 to 572 s on four A100 (277 s of compilation, 85 s for 49 evaluations) at 53 GB per GPU.
+The probe projection works through the left window in blocks, so that the boxes of one block stay within 12 GB per card (`refine_probes._blocks`); a window that fits is one block. A CrI₃ monolayer at 80 Ry on a $3\times3$ grid ($80\times80\times250$ box, windows 144 and 1018, 9 $\bq$) is refined at the 2187 points of Eq. (4.3) in 407 s on one node with four A100: 36 s of projection and 159 s of descent (43 evaluations), at 42 GB per card and 53 GB of host memory per rank. Before the blocks it needed 119 GB per card. Before the selection is spent, `--refine auto` estimates the stage's memory per card (the Gram stacks, the wavefunctions of the window hull and the couplings) and does not refine above 85 % of a card; a $20\times20\times20$ grid is far beyond that. Points refined on a coarser grid of the same cell serve a denser one in part: at 280 points on $4\times4\times4$, MgO gives 8.2 meV with points refined on $3\times3\times3$, 4.9 with points refined on $4\times4\times4$ and 143 with unrefined points (Si at 272 points on $3\times3\times3$: 4.4, 1.8 and 73).
+
+A faster implementation of the same descent, by another author, is on a development branch (`ag/kmeans-bfgs-opt-20261204`, `tools/isdf_placement/`): projection one $\bq$ partner at a time, wavefunctions and Gram matrices distributed over the cards by $\bk$ and streamed, the irreducible wedge of $\bk$, and a non-uniform FFT for the probe series. It is the model for the next steps of this stage at large $N_\mu$ and dense grids.
 
 ### <span class="n">6.6</span> The refined file {: #cs-refine-file }
 
 `centroid.refine_stage.refine_selection` · `file_io.centroids.write_centroid_file`
 {: .in-code }
 
-The rows are written as exact fractions `n1/M n2/M n3/M`, and the header has two more lines, `refine:` and `# centroid lattice: M M M`. A table from the density start has no `pool rank=` line, because nothing is pruned. `lorrax-gw` reads a refined table for the charge set of a scalar or spinor input file.
+The rows are written as exact fractions `n1/M1 n2/M2 n3/M3`, and the header has two more lines, `refine:` and `# centroid lattice: M1 M2 M3`. A table from the density start has no `pool rank=` line, because nothing is pruned. GW (charge set of a scalar or spinor input file), the BSE (also on `kgrid_fine`), the static-W rebuild, the downfold, exciton bands, htransform and the BerkeleyGW exports read a refined table; they evaluate the wavefunctions at the points by a direct sum over the plane waves.
 
 !!! refuses
-    - Other readers (`GATE centroid_lattice_unported`): the bispinor route, the BSE, static screening, htransform, time-dependent GW, the downfold and exciton bands. The epsmat export refuses the ISDF tensor file fitted on such a table (`GATE isdf_centroid_lattice`).
-    - The stage itself: `GATE refine_wfn_kgrid`, `refine_occupations`, `refine_density_mode`, `refine_coulomb_settings`, `refine_point_count`, `refine_not_converged`, `centroid_orbit_closure` and `centroid_lattice_rescale` (an FFT extent that does not divide 483840, such as 50, 100, 125 or 250). The condition of each is on [centroids](../utilities/centroids.md#refusals).
+    - Readers of FFT-box points only (`GATE centroid_lattice_unported`): the bispinor route and time-dependent GW. `--refine auto` does not refine for a bispinor input file.
+    - The stage under `--refine coulomb`: `GATE refine_bispinor`, `refine_memory`, `refine_wfn_kgrid`, `refine_occupations`, `refine_density_mode`, `refine_coulomb_settings`, `refine_point_count`, `refine_not_converged` and `centroid_orbit_closure`. Under `auto` the same conditions select the unrefined pool start instead. The condition of each is on [centroids](../utilities/centroids.md#refusals).
 
 ## Notation
 
