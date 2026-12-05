@@ -31,18 +31,14 @@ import jax.numpy as jnp
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from jax import shard_map
-from common.fft_helpers import local_fftn3
 from common.wfn_transforms import _plane_geometry
 from common.log import get_logger, record
-from runtime.padding import axis_mask, pad_to_axis, padded_axis
+from runtime.padding import pad_to_axis, padded_axis
 
 log = get_logger(__name__)
 
 _XY = ('x', 'y')
 _kernel_cache: dict = {}
-#: Axial FFT crossover for the Route-G cylinder (dense GEMM for n_a <= 128,
-#: separable O(n_a log n_a) 1D FFT above).
-_CYL_AXIAL_FFT_MIN_NA = 128
 
 
 def _mesh_size(mesh: Mesh) -> int:
@@ -471,7 +467,6 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
     fft_close = (q_neg is not None) and _is_fft_negation(q_neg, kgrid)
     in_kernel_close = (stop_at != 'kconv') and fft_close
     in_kernel_qsel = q_sel if (stop_at != 'kconv' and (q_neg is None or fft_close)) else None
-    use_axial_fft = (int(n_a) > _CYL_AXIAL_FFT_MIN_NA)
     if vertex_terms is None:
         vertex_terms = tuple(((1.0, v, v),) for v in vertices)
     vertex_terms = tuple(tuple((complex(w), int(i), int(j)) for w, i, j in t)
@@ -543,7 +538,7 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
            None if q_neg is None else hash(q_neg.tobytes()), hash(qv.tobytes()),
            int(n_col), int(n_s), hash(pfc.tobytes()), int(n_pg), int(axis), int(n_src),
            vertices, vertex_terms, c_out, n_blk, n_pc, nb_cap, k_ch,
-           equal_windows, use_axial_fft,
+           equal_windows,
            None if zc_compact is None else hash(zc_compact.tobytes()), stop_at)
     hit = _kernel_cache.get(key)
     if hit is not None:
@@ -568,21 +563,21 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
             """Steps 1-3 for the n_pc parents from p0, written into the owner's D̃."""
             sl = lambda a: jax.lax.dynamic_slice_in_dim(a, p0, n_pc, axis=0)
             psi = sl(psi_bar)
-            # 1. X_B = ψ_{nks}(r_μ) = Σ_G c e^{2πi(k+G)·x_μ}/√N, one psum
+            # 1-2. X_B = ψ_{nks}(r_μ) = Σ_G c e^{2πi(k+G)·x_μ}/√N, one psum, then G-space pair GEMM.
             kg = sl(kvecs)[:, None, :] + sl(g3).astype(jnp.float64)     # (k, Gp, 3)
             ph = jnp.exp(2j * jnp.pi * jnp.einsum('kgd,md->kgm', kg, xmu))
+
+            def _pair_step(psi_c, wl_c, wr_c):
+                X_c = jnp.einsum('knsg,kgm->knsm', jnp.conj(psi_c), ph) / np.sqrt(N)
+                X_c = ordered_psum(X_c, _XY) * live[None, None, None, :]
+                if equal_windows:
+                    x_t = jnp.transpose(X_c, (0, 2, 3, 1))
+                    return (jnp.einsum('kamn,kndr->kamdr', x_t * wl_c, psi_c),)
+                return pair_projectors_lr(X_c, psi_c, wl_c, wr_c)
+
             nb_tot = int(psi.shape[1])
             if nb_tot <= nb_cap:
-                X = jnp.einsum('knsg,kgm->knsm', jnp.conj(psi), ph) / np.sqrt(N)
-                # Rank-order sum (lxkit.ordered_psum): RCCL's order follows the GCD placement.
-                X = ordered_psum(X, _XY) * live[None, None, None, :]
-                # 2. pair GEMM in G space on this rank's slice
-                if equal_windows:
-                    x_t = jnp.transpose(X, (0, 2, 3, 1))
-                    D_l = jnp.einsum('kamn,kndr->kamdr', x_t * w_l, psi)
-                    D_r = None
-                else:
-                    D_l, D_r = pair_projectors_lr(X, psi, w_l, w_r)        # (k, s, b, s, Gp)
+                Ds = _pair_step(psi, w_l, w_r)
             else:
                 # Band-chunk X_B so its replicated (n_pc, nb_c, ns, b) footprint stays
                 # O(1) in nb (bounded by TILE_BYTES // 8) at 10,000+ bands.
@@ -593,40 +588,24 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
                 b_offs = (b_starts - b0s).astype(np.int32)
                 b_idx = jnp.arange(nb_c, dtype=jnp.int32)
 
-                if equal_windows:
-                    def band_step_eq(acc, step):
-                        b0, off = step
-                        psi_c = jax.lax.dynamic_slice_in_dim(psi, b0, nb_c, axis=1)
-                        mask = (b_idx >= off).astype(w_l.dtype)
-                        wl_c = jax.lax.dynamic_slice_in_dim(w_l, b0, nb_c, axis=0) * mask
-                        X_c = jnp.einsum('knsg,kgm->knsm', jnp.conj(psi_c), ph) / np.sqrt(N)
-                        X_c = ordered_psum(X_c, _XY) * live[None, None, None, :]
-                        x_t = jnp.transpose(X_c, (0, 2, 3, 1))
-                        return acc + jnp.einsum('kamn,kndr->kamdr', x_t * wl_c, psi_c), None
-                    d_zero = jnp.zeros((n_pc, ns, b, ns, int(psi.shape[-1])), jnp.complex128)
-                    D_l, _ = jax.lax.scan(band_step_eq, d_zero, (jnp.asarray(b0s), jnp.asarray(b_offs)), unroll=1)
-                    D_r = None
-                else:
-                    def band_step(acc, step):
-                        b0, off = step
-                        psi_c = jax.lax.dynamic_slice_in_dim(psi, b0, nb_c, axis=1)
-                        mask = (b_idx >= off).astype(w_l.dtype)
-                        wl_c = jax.lax.dynamic_slice_in_dim(w_l, b0, nb_c, axis=0) * mask
-                        wr_c = jax.lax.dynamic_slice_in_dim(w_r, b0, nb_c, axis=0) * mask
-                        X_c = jnp.einsum('knsg,kgm->knsm', jnp.conj(psi_c), ph) / np.sqrt(N)
-                        X_c = ordered_psum(X_c, _XY) * live[None, None, None, :]
-                        dl_c, dr_c = pair_projectors_lr(X_c, psi_c, wl_c, wr_c)
-                        return (acc[0] + dl_c, acc[1] + dr_c), None
+                def band_step(acc, step):
+                    b0, off = step
+                    psi_c = jax.lax.dynamic_slice_in_dim(psi, b0, nb_c, axis=1)
+                    mask = (b_idx >= off).astype(w_l.dtype)
+                    wl_c = jax.lax.dynamic_slice_in_dim(w_l, b0, nb_c, axis=0) * mask
+                    wr_c = wl_c if equal_windows else jax.lax.dynamic_slice_in_dim(w_r, b0, nb_c, axis=0) * mask
+                    d_c = _pair_step(psi_c, wl_c, wr_c)
+                    return tuple(a + da for a, da in zip(acc, d_c)), None
 
-                    d_zero = jnp.zeros((n_pc, ns, b, ns, int(psi.shape[-1])), jnp.complex128)
-                    (D_l, D_r), _ = jax.lax.scan(
-                        band_step, (d_zero, d_zero), (jnp.asarray(b0s), jnp.asarray(b_offs)),
-                        unroll=1)
+                d_zero = jnp.zeros((n_pc, ns, b, ns, int(psi.shape[-1])), jnp.complex128)
+                Ds, _ = jax.lax.scan(
+                    band_step, (d_zero,) * n_lr, (jnp.asarray(b0s), jnp.asarray(b_offs)),
+                    unroll=1)
             # 3. one all-to-all: G split -> μ owners, [L | R] (or [L] for equal_windows) owner-major
             if equal_windows:
-                d = D_l.reshape(n_pc, ns, P_ * c, ns, -1)
+                d = Ds[0].reshape(n_pc, ns, P_ * c, ns, -1)
             else:
-                d = jnp.stack([D_l, D_r], axis=2).reshape(n_pc, ns, 2, P_, c, ns, -1)
+                d = jnp.stack(Ds, axis=2).reshape(n_pc, ns, 2, P_, c, ns, -1)
                 d = jnp.moveaxis(d, 3, 2).reshape(n_pc, ns, P_ * 2 * c, ns, -1)
             d = jax.lax.all_to_all(d, _XY, split_axis=2, concat_axis=4, tiled=True)
             return jax.lax.dynamic_update_slice_in_dim(D, d, p0, axis=0), None
@@ -639,15 +618,10 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
         ngk1 = int(D.shape[-1])
         D = D.reshape(n_src, ns, n_lr, c, ns, ngk1)
 
-        # The axis transform of every k onto the planes, a block at a time:
-        # dense GEMM (pa_all) for n_a <= 128; separable O(n_a log n_a) 1D FFT for n_a > 128.
-        if not use_axial_fft:
-            pa_all = jnp.exp(-2j * jnp.pi * cax.astype(jnp.float64)[:, None]
-                             * jnp.arange(n_blk * n_pb)[None, :] / n_a)
-            pa_all = pa_all * (jnp.arange(n_blk * n_pb) < n_a)[None, :]
-        else:
-            cax_mod = jnp.mod(cax, n_a)
-            pad_a = n_blk * n_pb - n_a
+        # Dense FP64 Tensor-Core GEMM axial transform onto the planes, one block at a time.
+        pa_all = jnp.exp(-2j * jnp.pi * cax.astype(jnp.float64)[:, None]
+                         * jnp.arange(n_blk * n_pb)[None, :] / n_a)
+        pa_all = pa_all * (jnp.arange(n_blk * n_pb) < n_a)[None, :]
         n_zc, n_za = int(zc.shape[0]), int(za.shape[0])
         q_bc = jnp.asarray(qv[:, (b_ax, c_ax)], dtype=jnp.float64)
         zc_idx = zc if zc_compact is None else jnp.asarray(zc_compact, dtype=jnp.int32)
@@ -678,15 +652,8 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
 
         def _axial_forward(cy, bi):
             """Transform cylinder ``cy (k, ns, n_lr*c_out, ns, n_col, n_s)`` -> ``Fa (k, n_pb, ...)``."""
-            if not use_axial_fft:
-                pa = jax.lax.dynamic_slice_in_dim(pa_all, bi * n_pb, n_pb, axis=1)
-                return jnp.einsum('kasbcj,jp->kpasbc', cy, pa)
-            buf = jnp.zeros(cy.shape[:-1] + (n_a,), jnp.complex128).at[..., cax_mod].add(cy)
-            full_a = jnp.fft.fft(buf, axis=-1, norm='backward')
-            if pad_a > 0:
-                full_a = jnp.pad(full_a, ((0, 0),) * (full_a.ndim - 1) + ((0, pad_a),))
-            blk_a = jax.lax.dynamic_slice_in_dim(full_a, bi * n_pb, n_pb, axis=-1)
-            return jnp.moveaxis(blk_a, -1, 1)
+            pa = jax.lax.dynamic_slice_in_dim(pa_all, bi * n_pb, n_pb, axis=1)
+            return jnp.einsum('kasbcj,jp->kpasbc', cy, pa)
 
         def unfold_chunk(lperm_c, lL_c, k0):
             """Typed unfold of ``k_ch`` child k-points from ``k0`` directly onto the cylinder."""
@@ -754,16 +721,11 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
                         kch[:, axis][:, None, None] * a0[None, :, None] / n_a
                         + kch[:, b_ax][:, None, None] * ib[None, None, :] / n_b
                         + kch[:, c_ax][:, None, None] * ic[None, None, :] / n_c)) / np.sqrt(N)
-                    if not use_axial_fft:
-                        # The axis transform onto the ζ cylinder: one matmul over the
-                        # group's planes, e^{-2πi (q_a + G_a) a/n_a}.
-                        E = jnp.exp(-2j * jnp.pi * (jnp.asarray(qv[:, axis])[:, None, None]
-                                                    + za.astype(jnp.float64)[None, None, :])
-                                    * a0[None, :, None] / n_a) * on[None, :, None]   # (Q, n_pg, n_za)
-                    else:
-                        # Separable axial Bloch phase; the O(n_a log n_a) 1D FFT runs once after all groups.
-                        e_qa = (jnp.exp(-2j * jnp.pi * jnp.asarray(qv[:, axis])[:, None]
-                                        * a0[None, :] / n_a) * on[None, :])          # (Q, n_pg)
+                    # The axis transform onto the ζ cylinder: one matmul over the
+                    # group's planes, e^{-2πi (q_a + G_a) a/n_a}.
+                    E = jnp.exp(-2j * jnp.pi * (jnp.asarray(qv[:, axis])[:, None, None]
+                                                + za.astype(jnp.float64)[None, None, :])
+                                * a0[None, :, None] / n_a) * on[None, :, None]   # (Q, n_pg, n_za)
                     d = d.reshape(nk, n_pg, ns, n_lr * c_out, ns, ps)
                     out = []
                     zp = {}
@@ -794,19 +756,13 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
                         Fz = adj_plane_fft(Z, pre_kvecs=q_bc, pre_phase_sign=-1).reshape(
                             Q, c_out, n_pg, adj_flat_dim)
                         Fz_zc = jnp.take(Fz, zc_idx, axis=-1)                         # (Q, c_out, n_pg, n_zc)
-                        if not use_axial_fft:
-                            out.append(acc_v + jnp.einsum('qcpj,qpg->qcjg', Fz_zc, E))
-                        else:
-                            # Stage phased axial slice into (Q, c_out, n_zc, n_blk * n_pb).
-                            phased = jnp.transpose(Fz_zc * e_qa[:, None, :, None], (0, 1, 3, 2))
-                            out.append(jax.lax.dynamic_update_slice_in_dim(acc_v, phased, a_start, axis=3))
+                        out.append(acc_v + jnp.einsum('qcpj,qpg->qcjg', Fz_zc, E))
                     return tuple(out), None
 
                 acc, _ = jax.lax.scan(group, acc, jnp.arange(n_gb, dtype=jnp.int32), unroll=1)
                 return acc, None
 
-            acc_last = (n_blk * n_pb) if use_axial_fft else n_za
-            init_acc = (jnp.zeros((Q, c_out, n_zc, acc_last), jnp.complex128),) * n_v
+            init_acc = (jnp.zeros((Q, c_out, n_zc, n_za), jnp.complex128),) * n_v
             if n_blk == 1:
                 acc, _ = block(init_acc, jnp.int32(0))
             else:
@@ -815,12 +771,6 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
             if stop_at in ('planes', 'kconv'):
                 return tuple(jnp.zeros((Q, c_out, n_g), jnp.complex128) + jnp.sum(jnp.abs(a))
                              for a in acc)
-            if use_axial_fft:
-                # Single O(n_a log n_a) 1D FFT along the axial dimension -> gather za!
-                za_mod = jnp.mod(za, n_a)
-                acc = tuple(
-                    jnp.take(jnp.fft.fft(a[..., :n_a], axis=-1, norm='backward'), za_mod, axis=-1)
-                    for a in acc)
             return tuple(jnp.take_along_axis(a.reshape(Q, c_out, n_zc * n_za),
                                              zflat[:, None, :], axis=-1) for a in acc)
 
@@ -1448,92 +1398,42 @@ class ZetaG:
             return self._contract_v_and_write(v_table, keep=keep, print_fn=print_fn)
         if self.solver_kind in _FACE_KINDS:
             return self._contract_v_face(v_table, keep=keep, zeta_io=zeta_io, with_v=with_v)
-        t0 = time.perf_counter()
-        st = self.store
-        # Pad q rows and G-tile slots carry v = 0, ngk = 0: inert in V.
-        qa, ga = st.q_axis, st.g_axis
-        v = (np.asarray(pad_to_axis(pad_to_axis(
-            jnp.asarray(v_table, dtype=jnp.complex128), qa, axis=0), ga, axis=1))
-             if with_v else None)
-        ngk = np.asarray(pad_to_axis(jnp.asarray(self.ngk_per_q, jnp.int32), qa, axis=0))
         keep = np.asarray(keep, dtype=np.int32)
-        if keep.ndim != 2 or keep.shape[0] != st.Q:
+        if keep.ndim != 2 or keep.shape[0] != self.store.Q:
             raise ValueError(
-                f"ZetaG.contract_v: keep must be (Q={st.Q}, n) slots; got "
-                f"{keep.shape}.")
-        sl = np.asarray(pad_to_axis(jnp.asarray(keep, jnp.int32), qa, axis=0))
+                f"ZetaG.contract_v: keep must be (Q={self.store.Q}, n) slots; got {keep.shape}.")
+        t0 = time.perf_counter()
+        if with_v and zeta_io is None:
+            return _contract_v_group_face([self], ((0, 0),), [v_table], keep, t0)[0]
+        # Write-only (or with_v + zeta_io) path for q-local LU factors.
+        st, mesh, Q = self.store, self.mesh, self.store.Q
         from common.collectives import device_put_process_local
-        v_dev = (device_put_process_local(v, NamedSharding(self.mesh, P(_XY, None)))
-                 if with_v else None)
-        ngk_dev = device_put_process_local(
-            ngk, NamedSharding(self.mesh, P(_XY)))
-        sl_dev = device_put_process_local(
-            sl, NamedSharding(self.mesh, P(_XY, None)))
-        dbg = _debug_enabled() and with_v
-        step = _v_tile_kernel(self.mesh, self.solver_kind,
-                              self.n_rmu_solve, st.g_tile, debug_m=dbg, with_v=with_v)
-        mu = int(st.mu_pad)
-        carry = _accumulator_shapes(self.mesh, st.Q_pad, mu, int(sl.shape[1]),
-                                    debug_m=dbg, with_v=with_v)
-        zeros = _zero_program(carry)
-        L_arg = self.factor
+        qngk = device_put_process_local(
+            np.asarray(pad_to_axis(jnp.asarray(self.ngk_per_q, jnp.int32), st.q_axis, axis=0)),
+            NamedSharding(mesh, P(_XY)))
         _, _, tile_shape, read_peak = _read_programs(st)
-        step, outputs = _compile_phase(step, L_arg, tile_shape, v_dev, ngk_dev, sl_dev,
-                                       jnp.int32(0), *carry)
-        tail, tail_peak = _tail_plan([self], [carry[0]] if with_v else [],
-                                      [carry[2]] if with_v else [], q_owned=True)
-        writer = _write_program(self, outputs[3], q_owned=True) if zeta_io is not None else None
-        peak = _single_pass_peak(_local_bytes(tile_shape), read_peak,
-                                 _new_bytes(step), tail_peak, writer, zeta_io)
-        debug = None
-        if dbg:
-            final_shape = tail[0].out_info
-            final_shape = jax.ShapeDtypeStruct(final_shape.shape, final_shape.dtype,
-                                               sharding=tail[0].output_shardings)
-            debug = _debug_program(self, L_arg, carry[1], final_shape)
-            peak = max(peak, _local_bytes(final_shape) + _local_bytes(carry[2]) + _new_bytes(debug))
-        _admit_finalize(self.mesh, carry, max(peak, _new_bytes(zeros) - _local_bytes(carry)),
-                        f"zeta q-owner finalize G tile {st.g_tile}")
-        V, M, shell = zeros()
+        solve, zt_shape = _compile_phase(
+            _q_lu_former(mesh, self.n_rmu_solve, st.g_tile, st.Q_pad),
+            self.factor, tile_shape, qngk, jnp.int32(0))
+        writer = _write_program(self, zt_shape, q_owned=True) if zeta_io is not None else None
+        peak = _single_pass_peak(_local_bytes(tile_shape), read_peak, _new_bytes(solve), 0, writer, zeta_io)
+        _admit_finalize(mesh, (), peak, f"zeta q-owner write G tile {st.g_tile}")
         nxt = st.read_tile(0)
         for t in range(st.n_Gt):
             Zt = nxt
-            V, M, shell, zt = step(L_arg, Zt, v_dev, ngk_dev, sl_dev,
-                                   jnp.int32(t), V, M, shell)
+            zt = solve(self.factor, Zt, qngk, jnp.int32(t))
             del Zt
             if zeta_io is not None:
                 self._write_tile(zeta_io, zt, t * st.g_tile, program=writer[0])
                 if st.placement == 'disk':
-                    # The next store read enters another HDF5 handle; the
-                    # asynchronous ζ write must reach MPI-IO first on every
-                    # rank (SlabIO.sync_writes).
                     zeta_io.sync_writes()
             del zt
             nxt = st.read_tile(t + 1) if t + 1 < st.n_Gt else None
-        if not dbg:
-            M = None
         if not with_v:
-            V = None
             self.receipt = (f"  μ-batch ζ pass: {st.n_Gt} G tiles, q-local, "
-                            f"{time.perf_counter() - t0:.2f}s (store read "
-                            f"{st.t_read:.2f}s); zeta file written")
+                            f"{time.perf_counter() - t0:.2f}s (store read {st.t_read:.2f}s); zeta file written")
             return None
-        V = tail[0](V)
-        shell = tail[1](shell)
-        self.shell, self.shell_slots = shell, keep
-        if M is not None:
-            d = float(debug(L_arg, M, V))
-            log.debug(f"  μ-batch V check: conj(C+) M conj(C+) vs zeta-first "
-                      f"rel {d:.3e} (production keeps zeta-first)",
-                      extra=record("isdf.mubatch_v_check", rel=d))
-        peak = (jax.local_devices()[0].memory_stats() or {}).get("peak_bytes_in_use", 0)
-        self.receipt = (f"  μ-batch V_q: {st.n_Gt} G tiles, q-local, "
-                        f"{time.perf_counter() - t0:.2f}s (store read "
-                        f"{st.t_read:.2f}s); zeta file "
-                        f"{'written' if zeta_io is not None else 'not written'}; "
-                        f"device peak so far {peak / 1e9:.2f} GB")
-        log.debug(self.receipt, extra=record("isdf.mubatch_v", text=self.receipt.strip()))
-        return V
+        return _contract_v_group_face([self], ((0, 0),), [v_table], keep, t0)[0]
 
     def _contract_v_and_write(self, v_table, *, keep, print_fn=None):
         """Persist the same ζ tiles used in V, then authenticate the closed file.
@@ -1638,9 +1538,9 @@ class ZetaG:
             inverse=(self.solver_kind == 'inverse'),
             direct_face=direct_face, need_zt=need_zt, room_hint=step_room)
         _, _, tile_shape, read_peak = _read_programs(st)
-        # Launch fused step, zeros, and tail compiles concurrently on helper threads.
+        # Launch fused step and tail compiles concurrently on helper threads while
+        # compiling zeros synchronously on the main thread.
         _compile_phase(step_fn, self.factor, tile_shape, v, ngk, sl, t0_dev, *carry, ahead=True)
-        _zero_program(carry, ahead=True)
         if with_v:
             _tail_program(self, carry[0], shell=False, q_owned=False, ahead=True)
             _tail_program(self, carry[1], shell=True, q_owned=False, ahead=True)
@@ -1716,38 +1616,20 @@ class ZetaG:
         self.shell = None
 
 
-def _debug_enabled() -> bool:
-    from runtime import debug_print_enabled
-    return bool(debug_print_enabled())
-
-
 def _logical_solve(solver_kind: str, n_log: int):
-    """ζ_q = C_q⁻¹ Z_q at the logical μ extent, through the channel's conditioning seam.
-
-    The charge Gram is PSD: C⁺ = B Bᴴ, the λ > rcond·λ_max eigh cut
-    (:mod:`isdf.cplus`).  A current channel's Gram is s × a least-squares
-    Gram (s = −1 for Cartesian α², whose whole spectrum that cut would
-    drop; :func:`common.gamma_matrices.current_fit_terms`), so the
-    currents keep their own seam from :mod:`isdf.core`, the same arithmetic
-    as every transverse fit: the sign-aware ridged pivoted LU factored once
-    per channel (``'lu'``, operand ``(LU, pivots)``, κ_lb certified at
-    factor time).
-    """
-    from isdf.core import _zeta_logical_solvers
-    n_log = int(n_log)
+    """ζ_q = C_q⁻¹ Z_q at the logical μ extent for q-owner LU channels."""
+    from isdf.core import _lu_apply_logical_solver
     if solver_kind != 'lu':
         raise ValueError(f"the q-owner ζ kernels run the current channels' LU; the charge "
                          f"channel's {solver_kind!r} runs on the face (ZetaG._contract_v_face)")
-    lu_apply = _zeta_logical_solvers(n_log)[1]
+    lu_apply = _lu_apply_logical_solver(int(n_log))
     return lambda F, Z: lu_apply(F[0], F[1], Z)
 
 
 def _factor_specs(solver_kind: str):
     """In-specs of the factor operand: whole q tiles on their owners."""
     tile = P(_XY, None, None)
-    if solver_kind == 'lu':
-        return (tile, P(_XY, None))
-    return tile
+    return (tile, P(_XY, None)) if solver_kind == 'lu' else tile
 
 
 #: Accumulator layout: q-local blocks on their owners.
@@ -1758,84 +1640,68 @@ _ACC_SPEC = P(_XY, None, None)
 _FACE_KINDS = ('rank_truncate', 'inverse')
 
 
-
-
 def _face_coulomb_gram(mesh, left, weights, right):
-    """``conj(left) diag(weights) right.T`` through the bounded face GEMM owner.
-
-    Inputs are ``(q, mu, G)`` at ``P(None,'x','y')``; the result is a
-    two-axis matrix face. No implicit partial whole-mu output is formed.
-    """
+    """``conj(left) diag(weights) right.T`` through the bounded face GEMM owner."""
     from distrib_la import matmul
     return matmul(jnp.conj(left) * weights[:, None, :], right,
                   transb="T", mesh=mesh, batched_route="auto")
 
 
-def _face_kernels(mesh, Q, g_tile, with_v, inverse=False):
-    """The face channels' per-tile programs: Z (q-owner) -> its first Q rows at
-    ``P(None,'x','y')``; ζ = B(BᴴZ) by two face GEMMs (``inverse``: ζ = C⁻¹Z, one); then ζ
-    masked by ngk, ``V += conj(ζ) v ζᵀ`` at ``P(None,'x','y')`` and the shell gather at
-    ``P(None,('x','y'),None)``."""
-    # The GEMMs take whole matrices per rank only where they fit the room beside what is live
-    # (distrib_la.matmul.staged_fits: compiled; Q < P only within its small-matrix cap), else the face SUMMA.
-    # The default staged route put a whole B (mu x mu) and Z tile on one rank at Q = 1.
+def _face_room(room_hint: int | None = None) -> int:
+    """Quantize multi-GiB room budgets into 256 MiB buckets so HBM jitter never misses cache."""
     from common.gpu_utils import shared_device_room
-    raw_room = int(shared_device_room("isdf zeta face apply"))
-    # Quantize multi-GiB room budgets into 256 MiB buckets (rounding down) so
-    # free-HBM jitter does not cause cache misses; keep tiny test rooms exact.
-    room = raw_room if raw_room < (1 << 28) else (raw_room >> 28) << 28
+    raw = int(shared_device_room("isdf zeta face apply") if room_hint is None else room_hint)
+    return raw if raw < (1 << 28) else (raw >> 28) << 28
+
+
+def _face_acc_body(mesh, g_tile, with_v, zeta, v, ngk, sl, t, V, S, *, need_zt: bool = True):
+    """Mask ζ by ngk, accumulate V = conj(ζ) v ζᵀ on the face and shell on μ owners."""
+    face = NamedSharding(mesh, P(None, 'x', 'y'))
+    mush = NamedSharding(mesh, P(None, _XY, None))
+    g_idx = t * g_tile + jnp.arange(zeta.shape[-1], dtype=jnp.int32)
+    mask = g_idx[None, :] < ngk[:, None]
+    zeta = jnp.where(mask[:, None, :], zeta, 0)
+    if with_v:
+        vt = jnp.where(mask, jnp.take(v, jnp.clip(g_idx, 0, v.shape[-1] - 1), axis=1), 0)
+        V = jax.lax.with_sharding_constraint(V + _face_coulomb_gram(mesh, zeta, vt, zeta), face)
+    hit = (sl[:, None, :] == g_idx[None, :, None]).astype(zeta.dtype)
+    S = jax.lax.with_sharding_constraint(S + jnp.einsum('qmg,qgs->qms', zeta, hit), mush)
+    return (V, S, jax.lax.with_sharding_constraint(zeta, mush)) if need_zt else (V, S)
+
+
+def _face_kernels(mesh, Q, g_tile, with_v, inverse=False):
+    """Face-channel per-tile ``(to_face, apply, acc)`` programs."""
+    room = _face_room()
     key = ('face', _mesh_id(mesh), int(Q), int(g_tile), bool(with_v), room, bool(inverse))
     hit = _kernel_cache.get(key)
     if hit is not None:
         return hit
-    face, mush = NamedSharding(mesh, P(None, 'x', 'y')), NamedSharding(mesh, P(None, _XY, None))
-    # The store is q-owned. A sharding constraint from that batch layout
-    # to the face makes GSPMD replicate the entire Q_pad x mu x G tile.
-    # Use the same explicit exchange as the other q-owner finalizers, with
-    # the logical-q crop after the exchange so padded parents stay inert.
+    face = NamedSharding(mesh, P(None, 'x', 'y'))
     to_face = _to_mu_owner(mesh, Q, 'xy')
     from distrib_la import cuda_lhs_jit, matmul
     gemm = partial(matmul, mesh=mesh, batched_route="auto", budget_bytes=room)
     apply = cuda_lhs_jit(mesh, (lambda F, Z: gemm(F, Z)) if inverse else
                          (lambda B, Z: gemm(B, gemm(B, Z, transa="C"))), out_shardings=face)
-
-    def acc(zeta, v, ngk, sl, t, V, S):
-        g_idx = t * g_tile + jnp.arange(zeta.shape[-1], dtype=jnp.int32)
-        mask = g_idx[None, :] < ngk[:, None]                                   # (q, g)
-        zeta = jnp.where(mask[:, None, :], zeta, 0)
-        if with_v:
-            vt = jnp.where(mask, jnp.take(v, jnp.clip(g_idx, 0, v.shape[-1] - 1), axis=1), 0)
-            V = jax.lax.with_sharding_constraint(V + _face_coulomb_gram(mesh, zeta, vt, zeta), face)
-        hit = (sl[:, None, :] == g_idx[None, :, None]).astype(zeta.dtype)
-        S = jax.lax.with_sharding_constraint(S + jnp.einsum('qmg,qgs->qms', zeta, hit), mush)
-        return V, S, jax.lax.with_sharding_constraint(zeta, mush)
-    fn = (to_face, apply, cuda_lhs_jit(mesh, acc, donate_argnums=(5, 6)))
+    acc = cuda_lhs_jit(
+        mesh, lambda zeta, v, ngk, sl, t, V, S: _face_acc_body(
+            mesh, g_tile, with_v, zeta, v, ngk, sl, t, V, S, need_zt=True),
+        donate_argnums=(5, 6))
+    fn = (to_face, apply, acc)
     _kernel_cache[key] = fn
     return fn
 
 
 def _face_step_kernel(mesh, Q, g_tile, with_v, *, inverse=False,
                       direct_face=False, need_zt=False, room_hint: int | None = None):
-    """Fused single-program face finalize step: optional ``to_face`` + ``apply`` + ``acc``.
-
-    Replaces the 3 separate ``to_face`` / ``apply`` / ``acc`` micro-programs of
-    :meth:`ZetaG._contract_v_face` with ONE compiled program, quantizes the
-    multi-GiB room budget so free-HBM jitter never misses the cache, and omits
-    the ``zeta -> mush`` reshard completely when ``need_zt=False`` (production
-    runs that do not write a ``zeta_q.h5`` file).
-    """
-    from common.gpu_utils import shared_device_room
+    """Fused single-program face finalize step: optional ``to_face`` + ``apply`` + ``acc``."""
     from distrib_la import cuda_lhs_jit, matmul
-
-    raw_room = int(shared_device_room("isdf zeta face apply") if room_hint is None else room_hint)
-    room = raw_room if raw_room < (1 << 28) else (raw_room >> 28) << 28
+    room = _face_room(room_hint)
     key = ('face_step', _mesh_id(mesh), int(Q), int(g_tile), bool(with_v),
            room, bool(inverse), bool(direct_face), bool(need_zt))
     hit = _kernel_cache.get(key)
     if hit is not None:
         return hit
     face = NamedSharding(mesh, P(None, 'x', 'y'))
-    mush = NamedSharding(mesh, P(None, _XY, None))
     to_face = None if direct_face else _to_mu_owner(mesh, Q, 'xy')
     gemm = partial(matmul, mesh=mesh, batched_route="auto", budget_bytes=room)
 
@@ -1843,82 +1709,15 @@ def _face_step_kernel(mesh, Q, g_tile, with_v, *, inverse=False,
         Z_face = Z_in if to_face is None else to_face(Z_in)
         zeta = gemm(F, Z_face) if inverse else gemm(F, gemm(F, Z_face, transa="C"))
         zeta = jax.lax.with_sharding_constraint(zeta, face)
-        g_idx = t * g_tile + jnp.arange(zeta.shape[-1], dtype=jnp.int32)
-        mask = g_idx[None, :] < ngk[:, None]
-        zeta = jnp.where(mask[:, None, :], zeta, 0)
-        if with_v:
-            vt = jnp.where(mask, jnp.take(v, jnp.clip(g_idx, 0, v.shape[-1] - 1), axis=1), 0)
-            V = jax.lax.with_sharding_constraint(V + _face_coulomb_gram(mesh, zeta, vt, zeta), face)
-        hit = (sl[:, None, :] == g_idx[None, :, None]).astype(zeta.dtype)
-        S = jax.lax.with_sharding_constraint(S + jnp.einsum('qmg,qgs->qms', zeta, hit), mush)
-        if need_zt:
-            return V, S, jax.lax.with_sharding_constraint(zeta, mush)
-        return V, S
+        return _face_acc_body(mesh, g_tile, with_v, zeta, v, ngk, sl, t, V, S, need_zt=need_zt)
 
     fn = cuda_lhs_jit(mesh, step, donate_argnums=(6, 7))
     _kernel_cache[key] = fn
     return fn
 
 
-def _v_tile_kernel(mesh, solver_kind, n_log, g_tile, *, debug_m, with_v=True):
-    """One G tile: ζ = C⁻¹Z, V += conj(ζ) v ζᵀ, shell gather (and M in debug).
-
-    F (Q_pad, μ, μ) and Z (Q_pad, μ, g) are q-local; V, shell and M
-    accumulate on the q owner.  ``with_v=False`` forms ζ only (the
-    accumulators pass through untouched).
-    """
-    key = ('v_tile', _mesh_id(mesh), solver_kind, int(n_log),
-           int(g_tile), bool(debug_m), bool(with_v))
-    fn = _kernel_cache.get(key)
-    if fn is not None:
-        return fn
-    one = _logical_solve(solver_kind, n_log)
-    acc = _ACC_SPEC
-    f_spec = _factor_specs(solver_kind)
-    in_specs = (f_spec, P(_XY, None, None), P(_XY, None),
-                P(_XY), P(_XY, None), P(), acc, acc, acc)
-    z_spec = P(_XY, None, None)
-
-    @partial(shard_map, mesh=mesh, in_specs=in_specs,
-             out_specs=(acc, acc, acc, z_spec), check_vma=False)
-    def k(F, Z, v, ngk, sl, t, V, M, S):
-        n_g = Z.shape[-1]
-        g_idx = t * g_tile + jnp.arange(n_g, dtype=jnp.int32)
-        mask = g_idx[None, :] < ngk[:, None]                    # (q, g)
-        zeta = jnp.where(mask[:, None, :], jax.vmap(one)(F, Z), 0)
-        if not with_v:
-            return V, M, S, zeta
-        vt = jnp.where(mask, jnp.take(v, jnp.clip(g_idx, 0, v.shape[-1] - 1),
-                                      axis=1), 0)
-        dV = jnp.einsum('qmg,qg,qng->qmn', jnp.conj(zeta), vt, zeta)
-        hit = (sl[:, None, :] == g_idx[None, :, None]).astype(zeta.dtype)
-        dS = jnp.einsum('qmg,qgs->qms', zeta, hit)
-        V = V + dV
-        S = S + dS
-        if debug_m:
-            dM = jnp.einsum('qmg,qg,qng->qmn', jnp.conj(Z), vt, Z)
-            M = M + dM
-        return V, M, S, zeta
-
-    fn = jax.jit(k, donate_argnums=(6, 7, 8))
-    _kernel_cache[key] = fn
-    return fn
-
-
 def contract_v_group(zetas, pairs, v_tables, *, keep, print_fn=None):
-    """Several V tiles over several ζ's in ONE pass over the G tiles.
-
-    ``zetas`` are :class:`ZetaG` of one fit (one store geometry and centroid
-    basis: the current family's three channels).  On each G tile every ζ^a =
-    C_a⁺ Z^a is formed once (the ``with_v=False`` half of
-    :meth:`ZetaG.contract_v`), then ``V^{ab}_q += conj(ζ^a) diag(v^{ab}_q)
-    ζ^{bT}`` for every ``(a, b)`` in ``pairs`` with its own ``v_tables[i]``
-    ``(Q, ngkmax)``, and each ζ keeps its ``keep`` columns (``.shell``), as
-    :meth:`ZetaG.contract_v` does.  Returns ``[V^{ab}]`` in ``pairs`` order,
-    ``(Q, μ_pad, μ_pad)`` at ``P(None,'x','y')`` in canonical centroid order.
-    This is what spares the four-current V_q the three ζ_T files: the file
-    route wrote each ζ^a and read it back to form the same sums.
-    """
+    """Several V tiles over several ζ's in ONE pass over the G tiles."""
     t0 = time.perf_counter()
     z0 = zetas[0]
     st0 = z0.store
@@ -1933,21 +1732,24 @@ def contract_v_group(zetas, pairs, v_tables, *, keep, print_fn=None):
     if keep.ndim != 2 or keep.shape[0] != st0.Q:
         raise ValueError(
             f"contract_v_group: keep must be (Q={st0.Q}, n) slots; got {keep.shape}.")
-    mesh = z0.mesh
     return _contract_v_group_face(zetas, pairs, v_tables, keep, t0)
 
 
 def _q_lu_former(mesh, n_log, g_tile, Q_pad):
-    """The existing q-owner LU back-solve, returning only its rectangular ζ tile."""
+    """q-owner LU back-solve returning the ngk-masked rectangular ζ tile."""
     key = ('q_lu_form', _mesh_id(mesh), int(n_log), int(g_tile), int(Q_pad))
     if key not in _kernel_cache:
-        step = _v_tile_kernel(mesh, 'lu', n_log, g_tile, debug_m=False, with_v=False)
+        one = _logical_solve('lu', n_log)
+        z_spec = P(_XY, None, None)
+
+        @partial(shard_map, mesh=mesh,
+                 in_specs=(_factor_specs('lu'), z_spec, P(_XY), P()),
+                 out_specs=z_spec, check_vma=False)
         def form(F, Z, ngk, t):
-            stub = jnp.zeros((Q_pad, 1, 1), jnp.complex128,
-                             device=NamedSharding(mesh, _ACC_SPEC))
-            slots = jnp.zeros((Q_pad, 1), jnp.int32,
-                              device=NamedSharding(mesh, P(_XY, None)))
-            return step(F, Z, None, ngk, slots, t, stub, stub, stub)[3]
+            g_idx = t * g_tile + jnp.arange(Z.shape[-1], dtype=jnp.int32)
+            mask = g_idx[None, :] < ngk[:, None]
+            return jnp.where(mask[:, None, :], jax.vmap(one)(F, Z), 0)
+
         _kernel_cache[key] = jax.jit(form)
     return _kernel_cache[key]
 
@@ -2051,15 +1853,6 @@ def _face_pair_kernel(mesh, g_tile, pairs, n_z):
     fn = cuda_lhs_jit(mesh, acc, donate_argnums=(5, 6))
     _kernel_cache[key] = fn
     return fn
-
-
-def _accumulator_shapes(mesh, Q_pad, mu, n_sh, *, debug_m, with_v=True):
-    vs, ss = (Q_pad, mu, mu), (Q_pad, mu, n_sh)
-    z = lambda shape: _shape(mesh, _ACC_SPEC, shape)
-    stub = lambda shape: z(shape[:1] + (1,) * (len(shape) - 1))
-    if not with_v:                   # ζ only: no V, M or shell is formed
-        return stub(vs), stub(vs), stub(ss)
-    return z(vs), (z(vs) if debug_m else stub(vs)), z(ss)
 
 
 def _to_mu_owner(mesh, Q, split):

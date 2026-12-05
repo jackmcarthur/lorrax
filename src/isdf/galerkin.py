@@ -71,7 +71,6 @@ __all__ = [
     "COUNT_UNREFINED",
     "GalerkinBasis",
     "GalerkinBasisMismatch",
-    "GalerkinStreamPlan",
     "HTransformNodeBudget",
     "LOWER_MANIFOLD_MIN_GAP_EV",
     "LowerManifoldSplit",
@@ -84,7 +83,6 @@ __all__ = [
     "galerkin_rank_record",
     "htransform_node_budget",
     "iter_galerkin_rchunks",
-    "plan_galerkin_stream",
     "read_galerkin_basis",
     "spinor_band_count",
     "verify_lower_manifold_split",
@@ -1952,48 +1950,4 @@ def iter_galerkin_rchunks(
         receipt["fh"] = float(np.sqrt(max(totals[0] - totals[1], 0.0)
                                       / max(totals[0], 1e-300)))
         receipt["zeta"] = float(np.sqrt(totals[2] / max(totals[3], 1e-300)))
-
-
-@dataclass(frozen=True)
-class GalerkinStreamPlan:
-    """The mesh-aligned outer-r schedule selected after rank is known."""
-
-    r_chunk_ranges: tuple[tuple[int, int], ...]
-    max_r_logical: int
-    max_r_carrier: int
-    q_tile_local_bytes: int
-
-
-def plan_galerkin_stream(*, rank: int, nspinor: int, n_rtot: int,
-                         r_mesh_divisor: int,
-                         q_tile_budget: int) -> GalerkinStreamPlan:
-    """Choose the incumbent Q-budget-bounded, mesh-aligned r schedule."""
-    q_bytes_per_local_r = (
-        rank * nspinor * np.dtype(np.complex128).itemsize)
-    r_local_cap = max(1, q_tile_budget // q_bytes_per_local_r)
-    r_chunk = min(n_rtot, r_local_cap * r_mesh_divisor)
-    if r_chunk < n_rtot:
-        r_chunk = max(
-            r_mesh_divisor,
-            (r_chunk // r_mesh_divisor) * r_mesh_divisor,
-        )
-    r_chunk_ranges = tuple(
-        (r0, min(r0 + r_chunk, n_rtot))
-        for r0 in range(0, n_rtot, r_chunk)
-    )
-    max_r_logical = max(r1 - r0 for r0, r1 in r_chunk_ranges)
-    from runtime.padding import padded_axis
-    max_r_carrier = padded_axis(
-        max_r_logical, r_mesh_divisor,
-        name="Galerkin stream real-space carrier").carrier
-    q_tile_local_bytes = (
-        rank * nspinor * (max_r_carrier // r_mesh_divisor)
-        * np.dtype(np.complex128).itemsize
-    )
-    return GalerkinStreamPlan(
-        r_chunk_ranges=r_chunk_ranges,
-        max_r_logical=max_r_logical,
-        max_r_carrier=max_r_carrier,
-        q_tile_local_bytes=q_tile_local_bytes,
-    )
 

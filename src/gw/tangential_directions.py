@@ -18,7 +18,6 @@ import distrib_la
 import jax
 import jax.numpy as jnp
 import numpy as np
-from distrib_la import hermitian_part
 from jax.sharding import NamedSharding, PartitionSpec as P
 
 from common.collectives import device_put_process_local_cached
@@ -315,7 +314,7 @@ def _leading_subspace_batch_kernel(
     return jax.jit(mapped, out_shardings=(rep, out_v, rep))
 
 
-_SUBSPACE_EIGH_MIN_N = 4096
+_SUBSPACE_EIGH_MIN_N = 512
 _PRECOMPILED_AHEAD: set = set()
 
 
@@ -333,7 +332,7 @@ def _compile_ahead_once(fn, *args):
 
 @lru_cache(maxsize=32)
 def _leading_dense_batch_kernel(mesh, n: int, native_eigh, dtype_name: str = "complex128"):
-    """Checked rank-local dense Hermitian eigh for batch-layout ``[B, n, n]`` (``n < 4096``).
+    """Checked rank-local dense Hermitian eigh for batch-layout ``[B, n, n]`` (``n < _SUBSPACE_EIGH_MIN_N``).
 
     Matches :func:`distrib_la.leading_eigenvectors` batch-layout contract bit for
     bit (Hermiticity + finiteness check within ``distrib_la.roundoff_tol``, exact
@@ -410,7 +409,7 @@ def precompile_subspace_eigh_ahead(mesh, n_batch: int, n: int, width: int, *,
 def precompile_leading_eigh_ahead(mesh, n_batch: int, n: int, width: int, *,
                                   native_eigh=None, rcond: float | None = None,
                                   multiplet_tol: float = 1e-6):
-    """Overlap batch-layout leading-eigenvector compile for both ``n < 4096`` and ``n >= 4096``."""
+    """Overlap batch-layout leading-eigenvector compile for dense and subspace regimes."""
     n, width = int(n), int(width)
     if width < 1 or width > n:
         return None
@@ -631,15 +630,11 @@ def _rsvd_batch_kernel(
     tau: float | None = None,
     multiplet_tol: float = 1e-6,
 ):
-    """Residual-gated rank-local block subspace iteration for batch-layout W ``[B, n, n]``.
+    """Rank-local block subspace iteration for batch-layout W ``[B, n, n]``.
 
-    Runs up to ``n_power`` iterations of ``U, R = chol_qr2(W V)``, tiny
-    ``(2*ell x 2*ell)`` Hermitian dilation ``eigh_local`` of ``R`` (linear in
-    singular values, zero ``gesvd``), and ``Z = W^H U``, terminating early as
-    soon as the exact singular-triplet residual ``||W^H u_j - s_j v_j||_2``
-    converges on all required modes (up to ``cap`` + boundary multiplet + 1
-    guard mode above ``tau``).  Stops in 1-2 steps on typical smooth line
-    responses instead of running fixed ``n_power=6`` QR passes.
+    Runs ``n_power - 1`` pure BLAS-3 CholQR2 power steps ``v <- qr(W^H qr(W v))``
+    with ZERO intermediate ``eigh_local`` calls, followed by ONE final
+    ``(2*ell x 2*ell)`` Hermitian dilation ``eigh_local`` on ``R`` (zero ``gesvd``).
     """
     from jax import shard_map
     from jax.sharding import NamedSharding, PartitionSpec as P
@@ -647,13 +642,7 @@ def _rsvd_batch_kernel(
     batch = P(("x", "y"), None, None)
     rep = NamedSharding(mesh, P())
     out_v = NamedSharding(mesh, batch)
-    max_steps = max(1, int(n_power))
-    eps = float(np.finfo(np.float64).eps)
-    tol_rel = 1e-11
-    tol_abs = max(1e-13, 64.0 * math.sqrt(max(int(n), 1)) * eps)
-    margin = max(1e-3, 100.0 * float(multiplet_tol))
-    cut_tau = 0.25 * float(tau) if tau is not None else 1e-12
-    cut_cap = None if cap is None else min(int(cap), ell - 1)
+    n_iters = max(0, int(n_power) - 1)
 
     def _local(w_loc, real_rows):
         local_b = int(w_loc.shape[0])
@@ -661,66 +650,28 @@ def _rsvd_batch_kernel(
         live = (r * local_b + jnp.arange(local_b)) < real_rows
         w = jnp.where(live[:, None, None], w_loc, 0.0)
         wh = jnp.conj(jnp.swapaxes(w, -1, -2))
-        # Real Gaussian probe cast to complex128 spans arbitrary complex subspaces
-        # while preserving realness on real-symmetric inputs.
         omega = jax.random.normal(
             jax.random.PRNGKey(_RSVD_SEED), (n, ell), dtype=jnp.float64
         ).astype(jnp.complex128)
         v0 = distrib_la.batched_chol_qr2(omega, return_r=False)
         v_init = jnp.broadcast_to(v0[None], (local_b, n, ell))
         eye2 = jnp.eye(2 * ell, dtype=jnp.complex128)
-        idx = jnp.arange(ell)[None, :]
         sqrt2 = jnp.asarray(math.sqrt(2.0), dtype=jnp.float64)
-        is_zero_w = jnp.all(w == 0, axis=(-2, -1))
 
-        def _eval_step(v_cur, step_idx):
-            y_cur = jnp.matmul(w, v_cur)
-            u_cur, r_u = distrib_la.batched_chol_qr2(y_cur, return_r=True)
-            dil = jnp.zeros((local_b, 2 * ell, 2 * ell), dtype=jnp.complex128)
-            dil = dil.at[:, :ell, ell:].set(r_u)
-            dil = dil.at[:, ell:, :ell].set(jnp.conj(jnp.swapaxes(r_u, -1, -2)))
-            dil = jnp.where(live[:, None, None], dil, eye2[None])
-            w_d, evec_d = distrib_la.eigh_local(dil)
-            s_cur = jnp.where(live[:, None], jnp.maximum(w_d[:, ::-1][:, :ell], 0.0), 0.0)
-            top_d = sqrt2 * evec_d[:, :, ::-1][:, :, :ell]
-            u_tilde = top_d[:, :ell, :]
-            v_tilde = top_d[:, ell:, :]
-            z_cur = jnp.matmul(wh, u_cur)
-            r2 = jnp.matmul(z_cur, u_tilde) - jnp.matmul(v_cur, v_tilde * s_cur[:, None, :])
-            res_norm = jnp.linalg.norm(r2, axis=-2)
-            s_max = jnp.max(s_cur, axis=-1, keepdims=True)
-            col_ok = res_norm <= (tol_rel * s_cur + tol_abs * s_max)
-            req = (s_cur > cut_tau * s_max) | (idx == 0)
-            if cut_cap is not None:
-                ref_s = s_cur[:, cut_cap - 1:cut_cap] if cut_cap > 0 else s_cur[:, 0:1]
-                near_cut = (
-                    (idx >= max(0, cut_cap - 1))
-                    & (jnp.abs(s_cur - ref_s) <= margin * jnp.maximum(ref_s, s_cur))
-                )
-                last_mult = jnp.max(
-                    jnp.where(near_cut, idx, max(0, cut_cap - 1)), axis=-1, keepdims=True)
-                guard_end = jnp.minimum(ell - 1, last_mult + 1)
-                req = req & (idx <= guard_end)
-            row_ok = (
-                jnp.all(jnp.where(req, col_ok, True), axis=-1)
-                & jnp.all(jnp.isfinite(s_cur), axis=-1)
-                & ((s_max[:, 0] > 0.0) | is_zero_w)
-            )
-            row_ok = jnp.where(live, row_ok, True)
-            return v_cur, z_cur, s_cur, v_tilde, jnp.int32(step_idx), jnp.all(row_ok)
+        def _power_step(_, v_cur):
+            u_cur = distrib_la.batched_chol_qr2(jnp.matmul(w, v_cur), return_r=False)
+            return distrib_la.batched_chol_qr2(jnp.matmul(wh, u_cur), return_r=False)
 
-        def _more(carry):
-            return (~carry[5]) & (carry[4] + 1 < max_steps)
-
-        def _step(carry):
-            v_next = distrib_la.batched_chol_qr2(carry[1], return_r=False)
-            return _eval_step(v_next, carry[4] + 1)
-
-        v_fin, _, s_loc, v_tilde_fin, _, _ = jax.lax.while_loop(
-            _more, _step, _eval_step(v_init, 0),
-        )
-        v_loc = jnp.matmul(v_fin, v_tilde_fin)
-        s_loc = jnp.where(live[:, None], s_loc, 0.0)
+        v_fin = jax.lax.fori_loop(0, n_iters, _power_step, v_init) if n_iters > 0 else v_init
+        _, r_u = distrib_la.batched_chol_qr2(jnp.matmul(w, v_fin), return_r=True)
+        dil = jnp.zeros((local_b, 2 * ell, 2 * ell), dtype=jnp.complex128)
+        dil = dil.at[:, :ell, ell:].set(r_u)
+        dil = dil.at[:, ell:, :ell].set(jnp.conj(jnp.swapaxes(r_u, -1, -2)))
+        dil = jnp.where(live[:, None, None], dil, eye2[None])
+        w_d, evec_d = distrib_la.eigh_local(dil)
+        s_loc = jnp.where(live[:, None], jnp.maximum(w_d[:, ::-1][:, :ell], 0.0), 0.0)
+        top_d = sqrt2 * evec_d[:, :, ::-1][:, :, :ell]
+        v_loc = jnp.matmul(v_fin, top_d[:, ell:, :])
         v_loc = jnp.where(live[:, None, None], v_loc, 0.0)
         s_all = jax.lax.all_gather(s_loc, ("x", "y"), axis=0, tiled=True)
         return s_all, v_loc

@@ -12,15 +12,7 @@ from jax import shard_map
 from common import rank_criterion
 from common import spectral_closure
 from common.log import get_logger, message as log_message, record
-from runtime.padding import (
-	bounded_partition_tile,
-	solve_at_logical,
-)
-from common.gamma_matrices import (
-    gamma_perm_phase as _gamma_perm_phase_mu,
-    gamma_apply,
-)
-from common.wfn_transforms import take_rchunk_padded
+from runtime.padding import solve_at_logical
 # Face-layout CCT: the (s,mu) GEMM-seam merge/split the
 # two-face carrier and the face G-build already use.  ``common/`` layer,
 # same as everything else this module imports -- no ``gw`` dependency.
@@ -604,34 +596,12 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
     return run, zero, dict(tiles=nt, width=width, output_shape=(nq, mu, mu), sharding=out)
 
 
-def precompile_cct_ahead(
-    *, k_unfold_plan, kgrid, mesh_xy, nb: int, n_q_rows: int,
-    layout: str = "face", has_partners: bool = False, fft_close: bool = True,
-    fuse_pad_diag: bool = False, equal_windows: bool = False,
-    gamma_L: int = 0, gamma_R: int = 0, terms=None,
-):
-    """Overlap ``c_q_from_psi_sm`` XLA compile on a helper thread with WFN loading."""
-    from common.jax_compile_cache import compile_ahead
-    from common.wfn_layout import psi_specs
-    from distrib_la import gemm_plan as _gemm_plan, room_test
-    from common.gpu_utils import device_budget_bytes
-    from lxkit import memory
-    from runtime.aot_memory import agreed_chunk
-
-    device_budget_bytes()
-    plan = k_unfold_plan
-    np_ = int(plan.n_parent)
-    ns = int(plan.nspinor)
-    mu = int(plan.n_centroid_packed)
-    nb = int(nb)
-    nk = math.prod(kgrid)
-    nq = int(n_q_rows)
-    gemm = _gemm_plan(
-        mesh_xy, m=mu * ns, k=nb, n=mu * ns, nq=np_,
-        dtype=jnp.complex128, layout=layout, warmup=False)
-
+def _cct_term_spec(ns: int, gamma_L: int, gamma_R: int, equal_windows: bool, terms):
+    """Resolve CCT vertex terms into ``(term_list, multi_term, flip_groups, eq_win, n_terms_prog)``."""
     if terms is not None:
         term_list = [(complex(w), int(gL), int(gR)) for w, gL, gR in terms]
+        if not term_list:
+            raise ValueError("CCT terms must be non-empty")
     else:
         term_list = [(1.0 + 0.0j, int(gamma_L), int(gamma_R))]
     n_terms = len(term_list)
@@ -639,26 +609,24 @@ def precompile_cct_ahead(
     if not multi_term:
         _, gL0, gR0 = term_list[0]
         eq_win = bool(equal_windows) and (ns != 4 or (gL0 == 0 and gR0 == 0))
-        flip_groups = (((0, 0), (0,)),)
-        n_terms_prog = 1
-    else:
-        by_flip: dict[tuple[int, int], list[int]] = {}
-        for idx_t, (_, gL, gR) in enumerate(term_list):
-            fl_pair = (int(gL != 0), int(gR != 0)) if ns == 4 else (0, 0)
-            by_flip.setdefault(fl_pair, []).append(idx_t)
-        flip_groups = tuple((k, tuple(v)) for k, v in by_flip.items())
-        eq_win = bool(equal_windows)
-        n_terms_prog = max(2, n_terms)
+        return term_list, False, (((0, 0), (0,)),), eq_win, 1
+    by_flip: dict[tuple[int, int], list[int]] = {}
+    for idx_t, (_, gL, gR) in enumerate(term_list):
+        fl_pair = (int(gL != 0), int(gR != 0)) if ns == 4 else (0, 0)
+        by_flip.setdefault(fl_pair, []).append(idx_t)
+    flip_groups = tuple((k, tuple(v)) for k, v in by_flip.items())
+    return term_list, True, flip_groups, bool(equal_windows), max(2, n_terms)
 
-    fft_close = bool(fft_close) and bool(has_partners)
-    mun_shape = (np_, ns, mu, nb)
-    nmu_shape = (np_, nb, ns, mu)
-    key = ('cct_parent_columns', plan, gemm, tuple(kgrid), mun_shape,
-           str(jnp.dtype(jnp.complex128)), bool(fuse_pad_diag), nq,
-           bool(has_partners), fft_close, eq_win, n_terms_prog, flip_groups)
+
+def _cct_column_sizing(plan, mesh_xy, *, np_: int, ns: int, mu: int, nk: int, nq: int,
+                       itemsize: int, has_partners: bool, fft_close: bool, eq_win: bool):
+    """Shared room + initial symmetry-closed column width for CCT ahead/live compiles."""
+    from distrib_la import room_test
+    from lxkit import memory
+    from runtime.aot_memory import agreed_chunk
     room = agreed_chunk(int(memory.room()))
     world = int(mesh_xy.size)
-    output_bytes = nq * mu * mu * 16 // world
+    output_bytes = nq * mu * mu * itemsize // world
     columns = mu // int(mesh_xy.shape['y'])
     out_q_tile = nq if (not has_partners or fft_close) else nk
     per_column_min = 16 * (mu // int(mesh_xy.shape['x'])) * (
@@ -675,6 +643,38 @@ def precompile_cct_ahead(
             width = max(1, width // 2)
             continue
         break
+    return room, world, output_bytes, per_column_min, column_plan, width
+
+
+def precompile_cct_ahead(
+    *, k_unfold_plan, kgrid, mesh_xy, nb: int, n_q_rows: int,
+    layout: str = "face", has_partners: bool = False, fft_close: bool = True,
+    fuse_pad_diag: bool = False, equal_windows: bool = False,
+    gamma_L: int = 0, gamma_R: int = 0, terms=None,
+):
+    """Overlap ``c_q_from_psi_sm`` XLA compile on a helper thread with WFN loading."""
+    from common.jax_compile_cache import compile_ahead
+    from common.wfn_layout import psi_specs
+    from distrib_la import gemm_plan as _gemm_plan
+    from common.gpu_utils import device_budget_bytes
+
+    device_budget_bytes()
+    plan = k_unfold_plan
+    np_, ns, mu = int(plan.n_parent), int(plan.nspinor), int(plan.n_centroid_packed)
+    nb, nk, nq = int(nb), math.prod(kgrid), int(n_q_rows)
+    gemm = _gemm_plan(
+        mesh_xy, m=mu * ns, k=nb, n=mu * ns, nq=np_,
+        dtype=jnp.complex128, layout=layout, warmup=False)
+    term_list, multi_term, flip_groups, eq_win, n_terms_prog = _cct_term_spec(
+        ns, gamma_L, gamma_R, equal_windows, terms)
+    fft_close = bool(fft_close) and bool(has_partners)
+    mun_shape, nmu_shape = (np_, ns, mu, nb), (np_, nb, ns, mu)
+    key = ('cct_parent_columns', plan, gemm, tuple(kgrid), mun_shape,
+           str(jnp.dtype(jnp.complex128)), bool(fuse_pad_diag), nq,
+           bool(has_partners), fft_close, eq_win, n_terms_prog, flip_groups)
+    _, _, _, _, _, width = _cct_column_sizing(
+        plan, mesh_xy, np_=np_, ns=ns, mu=mu, nk=nk, nq=nq, itemsize=16,
+        has_partners=bool(has_partners), fft_close=fft_close, eq_win=eq_win)
     variant_key = (key, width)
     if variant_key in _isdf_pipeline_cache or variant_key in _isdf_ahead_futures:
         return None
@@ -684,26 +684,19 @@ def precompile_cct_ahead(
         fft_close=bool(fft_close), equal_windows=eq_win,
         n_terms=n_terms_prog, flip_groups=flip_groups)
     nmu_spec, mun_spec = psi_specs(layout)
-    mun_sh = NamedSharding(mesh_xy, mun_spec)
-    nmu_sh = NamedSharding(mesh_xy, nmu_spec)
-    rep_sh = NamedSharding(mesh_xy, P())
+    mun_sh, nmu_sh, rep_sh = NamedSharding(mesh_xy, mun_spec), NamedSharding(mesh_xy, nmu_spec), NamedSharding(mesh_xy, P())
     S = jax.ShapeDtypeStruct
-    if not multi_term:
-        g_dim = 2 if ns == 4 else ns
-        gamma_abs = (
-            S((2, g_dim), jnp.int32, sharding=rep_sh),
-            S((2, ns), jnp.complex128, sharding=rep_sh),
-            S((2,), jnp.int32, sharding=rep_sh),
-        )
-    else:
-        g_dim = 2 if ns == 4 else ns
-        gamma_abs = (
-            S((n_terms,), jnp.complex128, sharding=rep_sh),
-            S((n_terms, 2, g_dim), jnp.int32, sharding=rep_sh),
-            S((n_terms, 2, ns), jnp.complex128, sharding=rep_sh),
-            S((n_terms, 2), jnp.int32, sharding=rep_sh),
-        )
-    partners_abs = S((nq if has_partners else 0,), jnp.int32, sharding=rep_sh)
+    g_dim = 2 if ns == 4 else ns
+    n_terms = len(term_list)
+    gamma_abs = (
+        (S((2, g_dim), jnp.int32, sharding=rep_sh),
+         S((2, ns), jnp.complex128, sharding=rep_sh),
+         S((2,), jnp.int32, sharding=rep_sh))
+        if not multi_term else
+        (S((n_terms,), jnp.complex128, sharding=rep_sh),
+         S((n_terms, 2, g_dim), jnp.int32, sharding=rep_sh),
+         S((n_terms, 2, ns), jnp.complex128, sharding=rep_sh),
+         S((n_terms, 2), jnp.int32, sharding=rep_sh)))
     args = (
         S(mun_shape, jnp.complex128, sharding=mun_sh),
         S(nmu_shape, jnp.complex128, sharding=nmu_sh),
@@ -711,11 +704,10 @@ def precompile_cct_ahead(
         S((nb,), jnp.float64, sharding=rep_sh),
         gamma_abs,
         S((nq,), jnp.int32, sharding=rep_sh),
-        partners_abs,
+        S((nq if has_partners else 0,), jnp.int32, sharding=rep_sh),
     )
     if fuse_pad_diag:
-        args = (*args, S((mu,), jnp.bool_, sharding=rep_sh),
-                S((), jnp.float64, sharding=rep_sh))
+        args = (*args, S((mu,), jnp.bool_, sharding=rep_sh), S((), jnp.float64, sharding=rep_sh))
     fut = compile_ahead(run, *args)
     _isdf_ahead_futures[variant_key] = (fut, zero, meta_prog)
     return fut
@@ -727,18 +719,7 @@ def c_q_from_psi_sm(
     pad_active_mask=None, n_logical: float | None = None,
     equal_windows: bool = False, terms=None,
 ):
-    """Parent Gram on ``C_q(mu_X,nu_Y)``, with bounded symmetry-closed columns.
-
-    Both parent wavefunction faces retain their band/centroid mesh axes.
-    ``q_rows`` selects full-grid q labels before assembling the output; when
-    ``q_neg_idx`` is given, each bounded tile completes LR+conj(RL at -q)
-    before selection or the caller's channel weights (fused directly into R space
-    via ``U(q) + conj(U(-q)) = FFT_k[2 Re u(R)](q)`` when ``q_neg_idx`` is exact
-    Fourier negation). ``equal_windows=True`` halves SUMMA GEMMs and inverse FFTs
-    when L and R band weights are identical. ``terms`` accepts a sequence of
-    ``(weight, gamma_L, gamma_R)`` tuples, hoisting ``D_l``/``D_r`` SUMMA GEMMs
-    across all terms in one pass.
-    """
+    """Parent Gram on ``C_q(mu_X,nu_Y)``, with bounded symmetry-closed columns."""
     from lxkit import memory
     from distrib_la import room_class, room_test
     from common.gpu_utils import device_budget_bytes
@@ -766,51 +747,25 @@ def c_q_from_psi_sm(
         partners = neg[rows]
         fft_close = _is_fft_negation(neg, kgrid)
 
-    if terms is not None:
-        term_list = [(complex(w), int(gL), int(gR)) for w, gL, gR in terms]
-        if not term_list:
-            raise ValueError("CCT terms must be non-empty")
-    else:
-        term_list = [(1.0 + 0.0j, int(gamma_L), int(gamma_R))]
-    n_terms = len(term_list)
-    multi_term = (n_terms > 1) or (term_list[0][0] != 1.0)
+    term_list, multi_term, flip_groups, eq_win, n_terms_prog = _cct_term_spec(
+        ns, gamma_L, gamma_R, equal_windows, terms)
+
+    def _term_gamma(gL, gR):
+        if ns == 4:
+            (pl, fl), (pr, fr) = map(gamma_perm_phase_host, (gL, gR))
+            return np.stack([pl[:2] % 2, pr[:2] % 2]), np.stack([fl, fr]), np.asarray([gL != 0, gR != 0], np.int32)
+        if gL or gR:
+            raise ValueError("CCT current vertices require four-spinor faces")
+        return np.zeros((2, ns), np.int32), np.ones((2, ns), np.complex128), np.zeros(2, np.int32)
+
     if not multi_term:
         _, gL0, gR0 = term_list[0]
-        if ns == 4:
-            (pl, fl), (pr, fr) = map(gamma_perm_phase_host, (gL0, gR0))
-            gamma = (np.stack([pl[:2] % 2, pr[:2] % 2]), np.stack([fl, fr]),
-                     np.asarray([gL0 != 0, gR0 != 0], np.int32))
-            eq_win = bool(equal_windows) and (gL0 == 0) and (gR0 == 0)
-        else:
-            if gL0 or gR0:
-                raise ValueError("CCT current vertices require four-spinor faces")
-            gamma = (np.zeros((2, ns), np.int32), np.ones((2, ns), np.complex128), np.zeros(2, np.int32))
-            eq_win = bool(equal_windows)
-        flip_groups = (((0, 0), (0,)),)
-        n_terms_prog = 1
+        gamma = _term_gamma(gL0, gR0)
     else:
-        tw_list, tp_list, tph_list, tfl_list = [], [], [], []
-        by_flip: dict[tuple[int, int], list[int]] = {}
-        for idx_t, (wt, gL, gR) in enumerate(term_list):
-            if ns == 4:
-                (pl, fl), (pr, fr) = map(gamma_perm_phase_host, (gL, gR))
-                tp_list.append(np.stack([pl[:2] % 2, pr[:2] % 2]))
-                tph_list.append(np.stack([fl, fr]))
-                fl_pair = (int(gL != 0), int(gR != 0))
-            else:
-                if gL or gR:
-                    raise ValueError("CCT current vertices require four-spinor faces")
-                tp_list.append(np.zeros((2, ns), np.int32))
-                tph_list.append(np.ones((2, ns), np.complex128))
-                fl_pair = (0, 0)
-            tw_list.append(wt)
-            tfl_list.append(np.asarray(fl_pair, np.int32))
-            by_flip.setdefault(fl_pair, []).append(idx_t)
-        gamma = (np.asarray(tw_list, np.complex128), np.stack(tp_list),
-                 np.stack(tph_list), np.stack(tfl_list))
-        flip_groups = tuple((k, tuple(v)) for k, v in by_flip.items())
-        eq_win = bool(equal_windows)
-        n_terms_prog = max(2, n_terms)  # >= 2 enables weighted multi_term path even for 1 weighted term
+        parts = [_term_gamma(gL, gR) for _, gL, gR in term_list]
+        gamma = (np.asarray([wt for wt, _, _ in term_list], np.complex128),
+                 np.stack([p[0] for p in parts]), np.stack([p[1] for p in parts]),
+                 np.stack([p[2] for p in parts]))
     from common.collectives import device_put_process_local
     rep_sh = NamedSharding(mesh_xy, P())
 
@@ -844,18 +799,13 @@ def c_q_from_psi_sm(
     key = ('cct_parent_columns', plan, gemm, tuple(kgrid), tuple(psi_mun_parent.shape),
            str(psi_mun_parent.dtype), fuse_pad, len(rows), partners is not None,
            fft_close, eq_win, n_terms_prog, flip_groups)
-    room = agreed_chunk(int(memory.room()))
-    world = int(mesh_xy.size)
-    output_bytes = len(rows) * mu * mu * int(psi_mun_parent.dtype.itemsize) // world
-    columns = mu // int(mesh_xy.shape['y'])
-    # When Mode 1 selects q rows inside the kernel, output tile holds len(rows), not nk!
-    out_q_tile = len(rows) if (partners is None or fft_close) else nk
-    per_column_min = 16 * (mu // int(mesh_xy.shape['x'])) * (
-        (1 if (eq_win and ns != 4) else 2) * np_ * min(ns, 2)**2 + out_q_tile)
-    column_plan = plan.dirac_halves()[0] if ns == 4 else plan
+    room, world, output_bytes, per_column_min, column_plan, width0 = _cct_column_sizing(
+        plan, mesh_xy, np_=np_, ns=ns, mu=mu, nk=nk, nq=len(rows),
+        itemsize=int(psi_mun_parent.dtype.itemsize),
+        has_partners=(partners is not None), fft_close=fft_close, eq_win=eq_win)
 
     def decide():
-        width = columns
+        width = width0
         previous_shape = None
         while True:
             shape = column_plan.cct_column_shape(width)
@@ -865,8 +815,6 @@ def c_q_from_psi_sm(
                 previous_shape = shape
                 width = max(1, width // 2)
                 continue
-            # The cache holds immutable tables/programs and executable signatures;
-            # wavefunctions and normal matrices never enter it.
             variant_key = (key, width)
             if variant_key not in _isdf_pipeline_cache:
                 ahead = _isdf_ahead_futures.pop(variant_key, None)
@@ -1060,37 +1008,39 @@ def _charge_factor_math(C_log, *, n_log: int, rcond: float, rank_log: bool):
 _charge_face_cache: dict = {}
 
 
-def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT):
-    """The charge factor B (B Bᴴ = C⁺) of the identity-padded CCT stack, ON THE FACE; see docs/architecture/zeta_fit_face_psi_cct.md.
-
-    :func:`isdf.cplus.factor` (cut λ > rcond·λ_max, closure, certificate) on the
-    eigenpairs of distrib_la's checked eigh, checked on the columns the cut keeps
-    (``cut = rcond``).  The pad block is zeroed (its pairs deflate below the cut),
-    so B's pad block is zero and ζ = B(BᴴZ) is the logical solve, pads zero.
-    """
-    from dataclasses import replace
-    from isdf import cplus
+def _charge_factor_room_plan(mesh_xy, shape, dtype):
+    """Shared room/reserve/prefer_local_batch setup for ``_factor_c_q_face`` and ahead compiles."""
     from lxkit import memory
-    from runtime.aot_memory import compiled_price
     from common.gpu_utils import shared_device_room
-    nq, n, _ = C_q.shape
-    n_log = int(n_rmu_logical)
-    rcond = float(zeta_rcond)
+    from distrib_la import eigh_stack_proposal, room_or_exhausted
     room = shared_device_room("isdf zeta charge factor")
     reserve = memory.contexts().at(int(mesh_xy.size)) if int(mesh_xy.size) > 1 else 0
-    from distrib_la import room_or_exhausted
-    plan_room = room_or_exhausted(max(0, int(room)-int(reserve)),
+    plan_room = room_or_exhausted(
+        max(0, int(room) - int(reserve)),
         stage="isdf charge factor provider contexts", priced_bytes=int(reserve),
         available_bytes=int(room)) if int(room) > 0 else room
-    from distrib_la import ROUTE_BATCH_RESHARD, eigh_rounds, eigh_stack_proposal
+    n = int(shape[-1])
     local_linalg = memory.run().get("linalg", "local") == "local"
     prefer_local_batch = (
         local_linalg
         and int(plan_room) > 0
-        and int(n) % int(mesh_xy.shape["x"]) == 0
-        and int(n) % int(mesh_xy.shape["y"]) == 0
-        and eigh_stack_proposal(mesh_xy, C_q.shape, C_q.dtype) <= int(plan_room)
+        and n % int(mesh_xy.shape["x"]) == 0
+        and n % int(mesh_xy.shape["y"]) == 0
+        and eigh_stack_proposal(mesh_xy, shape, dtype) <= int(plan_room)
     )
+    return room, plan_room, prefer_local_batch
+
+
+def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT):
+    """The charge factor B (B Bᴴ = C⁺) of the identity-padded CCT stack, ON THE FACE."""
+    from dataclasses import replace
+    from isdf import cplus
+    from lxkit import memory
+    from runtime.aot_memory import compiled_price
+    from distrib_la import ROUTE_BATCH_RESHARD, eigh_rounds
+    nq, n, _ = C_q.shape
+    n_log, rcond = int(n_rmu_logical), float(zeta_rcond)
+    room, plan_room, prefer_local_batch = _charge_factor_room_plan(mesh_xy, C_q.shape, C_q.dtype)
     variants, prices = {}, {}
 
     def prepare(rounds, *, whole_plan: bool = False):
@@ -1228,29 +1178,12 @@ def precompile_charge_factor_ahead(
     zeta_rcond: float = ZETA_RCOND_DEFAULT,
 ):
     """Overlap ``_charge_factor_program`` first-phase XLA compile with WFN loading / CCT."""
-    from lxkit import memory
-    from common.gpu_utils import shared_device_room
-    from distrib_la import eigh_stack_proposal, room_or_exhausted
-
-    nq, n_pad, n_log = int(nq), int(n_pad), int(n_log)
-    rcond = float(zeta_rcond)
-    room = shared_device_room("isdf zeta charge factor")
-    reserve = memory.contexts().at(int(mesh_xy.size)) if int(mesh_xy.size) > 1 else 0
-    plan_room = room_or_exhausted(
-        max(0, int(room) - int(reserve)),
-        stage="isdf charge factor provider contexts", priced_bytes=int(reserve),
-        available_bytes=int(room)) if int(room) > 0 else room
-    local_linalg = memory.run().get("linalg", "local") == "local"
+    nq, n_pad, n_log, rcond = int(nq), int(n_pad), int(n_log), float(zeta_rcond)
     shape = (nq, n_pad, n_pad)
-    prefer_local_batch = (
-        local_linalg
-        and int(plan_room) > 0
-        and n_pad % int(mesh_xy.shape["x"]) == 0
-        and n_pad % int(mesh_xy.shape["y"]) == 0
-        and eigh_stack_proposal(mesh_xy, shape, jnp.dtype(jnp.complex128)) <= int(plan_room)
-    )
-    face = NamedSharding(mesh_xy, P(None, 'x', 'y'))
-    abstract_c = jax.ShapeDtypeStruct(shape, jnp.complex128, sharding=face)
+    _, plan_room, prefer_local_batch = _charge_factor_room_plan(
+        mesh_xy, shape, jnp.dtype(jnp.complex128))
+    abstract_c = jax.ShapeDtypeStruct(
+        shape, jnp.complex128, sharding=NamedSharding(mesh_xy, P(None, 'x', 'y')))
     _, _, get_phase = _charge_factor_program(
         abstract_c, mesh_xy, n_log, rcond, plan_room, None,
         prefer_local_batch=prefer_local_batch)
@@ -1277,96 +1210,13 @@ def solve_zeta_charge_dense(C, Z, *, charge_zeta_solve: str,
     return cplus.apply(F[0], Z), figures
 
 
-# Largest REPLICATED q-batch handed to one dense factor call.  The factor is
-# per-q independent (one eigh per matrix), but its device workspace
-# scales with the batch: measured ~0.30 GB per q at n_μ = 2416, so the full-BZ
-# MoS2 12×12 stack (nq = 144) asks XLA for a single 42.55 GB allocation and
-# dies on an 80 GB card, while the IBZ stack (nq = 74) fits.  Batching keeps the
-# workspace bounded by nq_chunk instead of nq — the q axis is not a physics
-# knob here, so the split is invisible to the result.
-_REPLICATED_FACTOR_MAX_BATCH_BYTES = 4 * 1024**3
-
-
-def _replicated_factor_q_chunk(nq: int, n_rmu: int) -> int:
-    """q-batch size of the transverse LU's all-ranks execution."""
-    per_q = max(1, int(n_rmu) ** 2 * 16)
-    return max(1, min(int(nq), _REPLICATED_FACTOR_MAX_BATCH_BYTES // per_q))
-
-
-# ---------------------------------------------------------------------------
-# q-PARALLEL EXECUTION of the replicated charge factor — a schedule, NOT a
-# third plan.
-#
-# The replicated plan's contract is its OUTPUT: whole-tile dense per-q
-# factors, bit-identical across process grids and device counts.  Nothing in
-# that contract says every rank must COMPUTE every q — only that every q is
-# factored as ONE dense whole-tile call.  Above the fold threshold the plan
-# therefore scatters the q axis over all devices (the same q-parallel idiom
-# as the W solve's LOCAL plan, ``gw/w_isdf._get_w_solve_fn_local`` /
-# scorecard AN), each device factors its owned q's through the SAME traced
-# kernel (``_charge_factor_math``), and the factors are resharded back to
-# ``P(None, 'x', 'y')``.  Only data movement differs; the values are the
-# same bits, so mesh-invariance survives by construction and the charge
-# factor keeps ONE plan: the mesh-invariant whole-tile factor, q-parallel at
-# P>1.
-#
-# MEASURED motivation (job 7884656, MoS2 4x4 b300, P=16 / 4x4 mesh,
-# nq_ibz=10, mu_log=2979): zeta_fit.cholesky = 105.1 s — one dense eigh per
-# q on EVERY rank — the dominant term of the 64%-of-GW-wall ζ-fit stage.
-# q-parallel caps the per-rank factor count at ceil(nq/P).
-# ---------------------------------------------------------------------------
-
-# Fold threshold, in nq·μ_log³ units (the eigh work the all-ranks execution
-# repeats on every rank).  Calibrated from job 7884656: 105.1 s at
-# nq·μ³ = 10·2979³ ≈ 2.6e11 on a 28-thread CLX rank → ~4e-10 s/unit, so
-# 5e9 ≈ 2 s of redundant per-rank factor work.  Below that, the fold's own
-# costs (two staged all-to-all reshards of the (nq, μ, μ) stack — ~stack/P
-# per rank each way — plus one extra jit compile) outweigh the saving: the
-# fastloop mini-deck (nq=4, μ≈400 → ~2.6e8 ≈ 0.1 s) stays on the pure
-# replicated execution, while every production fit from the b300 deck up
-# folds.  A module CONSTANT on purpose — this is machine capability, not
-# physics policy, and the AV audit retired policy env twins.
-_QPARALLEL_MIN_NQ_MU3 = 5.0e9
-
-
-def _qparallel_factor_ok(nq: int, n_rmu_logical: int, mesh_xy: Mesh) -> bool:
-    """True when the replicated charge factor should EXECUTE q-parallel; see docs/architecture/zeta_fit_face_psi_cct.md."""
-    if int(mesh_xy.devices.size) <= 1:
-        return False
-    return (int(nq) >= 2
-            and float(nq) * float(n_rmu_logical) ** 3
-            >= _QPARALLEL_MIN_NQ_MU3)
-
-
 # =============================================================================
-# The hoisted TRANSVERSE factor stage (bispinor mu_L = 1, 2, 3)
+# Transverse factor stage (bispinor mu_L = 1, 2, 3): face inverse via distrib_la
 # =============================================================================
-#
-# The transverse CCT is s × a PSD least-squares Gram (s = −1 for Cartesian
-# α², common.gamma_matrices.current_fit_terms) — sign-aware LU, no Cholesky,
-# no eigh-based rank truncation.  The functions below factor it once per
-# channel, before the r-tile solve, so no r-chunk repeats the pivoted LU and
-# the q-parallel charge fold applies:
-#
-# * LOCAL plan ('lu') — per-q pivoted LU on the whole ridged LOGICAL
-#   tile, computed ONCE per channel (q-parallel over devices at P>1 under
-#   the charge fold's policy), stored as (LU, perm) with the LU factors
-#   identity-re-embedded at the padded extent so every downstream whole-tile
-#   tier (replicated / local) consumes them exactly like the CCT it
-#   replaced.  BIT-IDENTICAL to the fused per-r-chunk solve:
-#   jnp.linalg.solve(A, b) IS lax.linalg.lu(A) followed by
-#   lax.linalg.lu_solve(lu, perm, b, 0) (jax _solve), and this stage runs
-#   exactly those two ops with the factor cached between r-chunks.
-#   Gate: tests/test_transverse_factor_hoist.py (exact equality).
-# Route G applies a whole-tile factor on each G tile, so this LOCAL plan is
-# the only transverse factor: a block-cyclic provider LU token cannot be
-# applied per tile, and ``factor_c_q`` refuses any other kind.
 
-# Equal-current C and Z carry the same signed-Gram convention; the shared
-# ridge owner preserves that sign in every hoisted and fused LU preparation.
 _TRANSVERSE_LU_RIDGE = 1e-12
-
-_transverse_lu_cache: dict = {}      # hoisted local LU factor kernels
+_TRANSVERSE_LU_BACKWARD_MAX = 1e-8
+_KAPPA_STEPS = 5
 
 
 def _transverse_lu_ridge(trace, n_log):
@@ -1374,21 +1224,8 @@ def _transverse_lu_ridge(trace, n_log):
     return _TRANSVERSE_LU_RIDGE * jnp.sign(jnp.real(trace)) * jnp.abs(trace) / n_log
 
 
-#: Largest normwise backward error of the transverse LU solve, measured on a
-#: fixed probe right-hand side (a stable pivoted LU gives ~1e-15..1e-13).
-_TRANSVERSE_LU_BACKWARD_MAX = 1e-8
-
-
-#: Iterations of the transverse factor's kappa estimator (Hager-Higham, LAPACK xLACN2).
-_KAPPA_STEPS = 5
-
-
 def _kappa_1_lower(C, solve, n_log):
-    """A lower bound on kappa_1 = ||C||_1 ||C^-1||_1 of the Hermitian ridged Gram ``C`` on its
-    logical block, from ``solve(b) = C^-1 b`` alone (Hager-Higham, LAPACK xLACN2; C^H = C, so
-    the transposed solve is the same call): every iterate ||C^-1 x||_1 with ||x||_1 = 1 is
-    <= ||C^-1||_1. The same arithmetic on either route, each with its own solve (the local
-    LU, or the mesh route's C^-1), so the gate does not depend on the route."""
+    """Lower bound on kappa_1 = ||C||_1 ||C^-1||_1 via Hager-Higham (LAPACK xLACN2)."""
     n = C.shape[-1]
     live = jnp.arange(n) < n_log
     norm1 = jnp.max(jnp.sum(jnp.where(live[:, None] & live[None, :], jnp.abs(C), 0), axis=0))
@@ -1403,32 +1240,8 @@ def _kappa_1_lower(C, solve, n_log):
     return (norm1 * best).astype(jnp.float64)
 
 
-def _transverse_lu_math(C_log: jax.Array, n_log: int):
-    """Factor the logical signed Gram with its sign-aware ridge before the unchanged RHS solve.
-
-    Also returns ``[eta, kappa]``: the solve's normwise backward error on one fixed probe,
-    eta = ||C x - b|| / (||C||_F ||x|| + ||b||) with b = C x0 and x0 unit phases, and
-    :func:`_kappa_1_lower`: O(n^2) next to the O(n^3) factor, on the whole tile the factor
-    already holds.  LU and pivots are unchanged by them.
-    """
-    ridge = _transverse_lu_ridge(jnp.trace(C_log), n_log)
-    C_reg = C_log + ridge * jnp.eye(n_log, dtype=C_log.dtype)
-    lu, piv, _perm = jax.lax.linalg.lu(C_reg)
-    piv = piv.astype(jnp.int32)
-    phase = jnp.arange(n_log, dtype=jnp.float64) * 0.6180339887498949
-    x0 = jnp.exp(2j * jnp.pi * phase).astype(C_reg.dtype)
-    b = C_reg @ x0
-    from distrib_la import lu_solve_local   # 2^31-byte span route (ROCM)
-    x = lu_solve_local(lu, piv, b)
-    eta = (jnp.linalg.norm(C_reg @ x - b)
-           / (jnp.linalg.norm(C_reg) * jnp.linalg.norm(x) + jnp.linalg.norm(b)))
-    kappa = _kappa_1_lower(C_reg, lambda v: lu_solve_local(lu, piv, v), n_log)
-    return lu, piv, jnp.stack([eta.astype(jnp.float64), kappa])
-
-
 def _certify_transverse_factor(figures_q, *, where: str) -> None:
-    """The transverse ζ factor's two gates on its per-q ``[eta, kappa]`` figures, either route:
-    the kappa ceiling (:func:`_kappa_1_lower`), then the probe backward error."""
+    """Gate per-q ``[eta, kappa]`` figures against the indefinite ceiling and backward error."""
     mode = rank_criterion.resolve_policy_mode(
         os.environ.get(rank_criterion.POLICY_MODE_ENV))
     if mode == "off":
@@ -1469,8 +1282,7 @@ def _refuse_kappa(kap, *, where: str, estimator: str, mode: str) -> None:
     log.debug(f"  [{where}] conditioning: kappa_lb = {estimator}, "
               f"worst over q = {k_max:.3e} at q={q_at} "
               f"(ridge sign(tr C)*{_TRANSVERSE_LU_RIDGE:.1e}*|tr C|/n; ceiling "
-              f"{ceiling:.1e}).  This is a LOWER BOUND on kappa — above the "
-              f"ceiling it refuses, below it certifies NOTHING.",
+              f"{ceiling:.1e}).",
               extra=record("isdf.transverse_kappa_lb", where=where, estimator=estimator,
                            kappa_lb=k_max, q=q_at, ridge=_TRANSVERSE_LU_RIDGE,
                            ceiling=ceiling))
@@ -1480,11 +1292,6 @@ def _refuse_kappa(kap, *, where: str, estimator: str, mode: str) -> None:
         f"[rank-policy] {where}: kappa_lb = {k_max:.3e} at q={q_at} exceeds "
         f"the indefinite ceiling {ceiling:.1e}, and this is a LOWER bound so "
         f"the true condition number is at least that.\n"
-        f"  cause : the transverse CCT is Hermitian INDEFINITE and a POSITIVE "
-        f"ridge is not a regularizer for it — C + eps*I moves negative "
-        f"eigenvalues TOWARD zero.  Above kappa ~ 1e12 the ridge is measured "
-        f"actively harmful (register bispinor, job 7885987), and the ridge's "
-        f"own docstring mechanism claim was refuted by that measurement.\n"
         f"  fix   : reduce the transverse centroid count, which removes the "
         f"near-null current modes that set kappa.\n"
         f"  override: {rank_criterion.POLICY_MODE_ENV}=warn continues and "
@@ -1499,47 +1306,11 @@ def _refuse_kappa(kap, *, where: str, estimator: str, mode: str) -> None:
         lines=tuple(line.strip() for line in detail)))
 
 
-def transverse_factor_layout(nq: int, n_rmu: int, mesh_xy: Mesh, n_rmu_logical: int) -> str:
-    """``"local"``: the hoisted per-q LU on whole tiles (replicated or q-parallel) and the
-    q-owner back-solve and V; ``"mesh"``: C⁻¹ on the face from one mesh LU solve per q
-    and ζ = C⁻¹Z, V on the face (``ZetaG``, kind ``'inverse'``). The faster route that fits
-    beside what is live (owner rule 2026-10-19: a mesh backup at every whole-matrix site),
-    each priced by its own factor compiled at the face C_q (never run); the apply's whole
-    tiles are admitted where it runs (route G, ``check_chunk``)."""
-    ndev = int(mesh_xy.devices.size)
-    if ndev <= 1:
-        return "local"
-    import distrib_la
-    from lxkit import memory
-    from common.gpu_utils import shared_device_room
-    from distrib_la import lu_workspace_bytes
-    from runtime.aot_memory import compiled_price
-    c = jax.ShapeDtypeStruct((int(nq), int(n_rmu), int(n_rmu)), jnp.complex128,
-                             sharding=NamedSharding(mesh_xy, P(None, 'x', 'y')))
-    n_log = int(n_rmu_logical)
-    local = lambda: compiled_price(lambda C: _factor_c_q_transverse_lu(C, mesh_xy, n_log), c,
-                                   ranks=ndev, face=False, source="per-q LU on whole tiles")
-    # The provider's workspace outside XLA, for the plan the mesh route resolves (its room):
-    # cuSOLVERMp's measured row; the other providers' solves allocate inside the program.
-    def mesh_price():
-        lu = distrib_la.plan("solve_lu", mesh_xy, backend="distributed", n=int(n_rmu), batched_route="auto",
-                             budget_bytes=shared_device_room("transverse zeta inverse"))
-        vendor = lu_workspace_bytes(mesh_xy, int(n_rmu), jnp.complex128, lu.budget_bytes) if lu.backend == "cusolvermp" else 0
-        return compiled_price(lambda C: _factor_c_q_transverse_inverse(C, mesh_xy, n_log), c, ranks=ndev,
-                              face=True, source="mesh LU inverse on the face") + memory.Price(
-            vendor=memory.Term(float(vendor), source=f"{lu.backend} solve_lu workspace (measured row)"),
-            ranks=ndev)
-    return memory.admit(f"transverse zeta factor {int(nq)} x {int(n_rmu)}^2", (
-        ("local", local), ("mesh", mesh_price)),
-        int(shared_device_room("transverse zeta factor")))
-
-
 @lru_cache(maxsize=16)
 def _transverse_inverse_kernels(mesh_xy: Mesh, n: int, n_log: int):
     """Hoisted JIT kernels for :func:`_factor_c_q_transverse_inverse`."""
     face = NamedSharding(mesh_xy, P(None, 'x', 'y'))
     rep = NamedSharding(mesh_xy, P())
-    # Masks are traced iotas, never host constants: an (n, n) constant is a whole n^2 per rank.
     masks = lambda: (lambda live: (live, live[:, None] & live[None, :]))(jnp.arange(n) < n_log)
 
     @partial(jax.jit, out_shardings=(face, face))
@@ -1571,314 +1342,22 @@ def _transverse_inverse_kernels(mesh_xy: Mesh, n: int, n_log: int):
 
 
 def _factor_c_q_transverse_inverse(C_q: jax.Array, mesh_xy: Mesh, n_rmu_logical: int):
-    """The mesh route of the transverse factor: C_reg⁻¹ [nq, n, n] on the face, with the same
-    sign-aware ridge on the logical block as the LU route and a zero pad block (ζ pad rows
-    zero), by distrib_la's mesh LU solve against I. Returns ``(C⁻¹, figures)``, the per-q
-    ``[eta, kappa]`` of :func:`_transverse_lu_math` on the logical block."""
+    """Unified transverse factor: ridged C⁻¹ [nq, n, n] on the face via ``distrib_la`` auto LU."""
     import distrib_la
     from common.gpu_utils import shared_device_room
     _, n, _ = C_q.shape
     ridged, copy_face, figures = _transverse_inverse_kernels(mesh_xy, int(n), int(n_rmu_logical))
     C_reg, eye = ridged(C_q)
-    lu = distrib_la.plan("solve_lu", mesh_xy, backend="distributed", n=int(n),
+    lu = distrib_la.plan("solve_lu", mesh_xy, backend="auto", n=int(n),
                          batched_route="auto",
                          budget_bytes=shared_device_room("transverse zeta inverse"))
-    # The solve consumes its operands (LU in place of A, X of B): it gets a copy of C_reg,
-    # which the probe below reads.
-    inverse = lu.batched(copy_face(C_reg), eye)
+    if lu.is_native:
+        solve = distrib_la.local_batch(
+            lambda a, b: jax.vmap(distrib_la.solve_local)(a, b), mesh_xy, out_layout="face")
+        inverse = solve(copy_face(C_reg), eye)
+    else:
+        inverse = lu.batched(copy_face(C_reg), eye)
     return figures(C_reg, inverse)
-
-
-def _embed_lu_padded(LU_log: jax.Array, n_rmu: int, n_log: int,
-                     mesh_xy: Mesh) -> jax.Array:
-    """Zero-embed per-q LOGICAL LU factors at the padded extent and set identity on the pad-block diagonal (shape/sharding uniformity only: the back-solve slices back to the logical block, so the pad content is never part of any solve — same contract as the charge factor's identity pad); see docs/architecture/zeta_fit_face_psi_cct.md."""
-    if int(n_rmu) == int(n_log):
-        return jax.lax.with_sharding_constraint(
-            LU_log, NamedSharding(mesh_xy, P(None, 'x', 'y')))
-    pad = int(n_rmu) - int(n_log)
-    LU_pad = jnp.pad(LU_log, ((0, 0), (0, pad), (0, pad)))
-    return _identity_pad_block_diagonal(
-        LU_pad, n_rmu_logical=int(n_log), mesh_xy=mesh_xy)
-
-
-def _factor_c_q_transverse_lu(
-    C_q: jax.Array, mesh_xy: Mesh, n_rmu_logical: int,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """LOCAL-plan hoisted transverse factor: per-q pivoted LU of the ridged LOGICAL block, once per channel; see docs/architecture/zeta_fit_face_psi_cct.md."""
-    nq, n_rmu, _ = C_q.shape
-    n_log = int(n_rmu_logical)
-    qparallel = _qparallel_factor_ok(nq, n_log, mesh_xy)
-    out_sh = NamedSharding(mesh_xy, P(None, 'x', 'y'))
-    if not qparallel:
-        # All-ranks execution: replicate whole logical tiles per q-batch
-        # (bounded exactly like the charge factor's batched path) and run
-        # the shared kernel vmapped.  Every rank factors every q —
-        # affordable because it now happens ONCE per channel, not per
-        # r-chunk; per-q independent, so concatenating batches reproduces
-        # the one-shot call.
-        step = _replicated_factor_q_chunk(nq, n_log)
-        key = (_mesh_key(mesh_xy), int(n_rmu), n_log, 'batch')
-        if key not in _transverse_lu_cache:
-            @partial(jax.jit,
-                     out_shardings=(out_sh, NamedSharding(mesh_xy, P(None, None)),
-                                    NamedSharding(mesh_xy, P(None, None))))
-            def _fn(C):
-                def _fact_log(C_log):
-                    C_log = jax.lax.with_sharding_constraint(
-                        C_log, NamedSharding(mesh_xy, P(None, None, None)))
-                    return jax.vmap(
-                        lambda C1: _transverse_lu_math(C1, n_log))(C_log)
-                # Slice to logical, factor, re-embed (LU only; perm is
-                # logical-extent by definition).
-                LU_log, perm, eta = _fact_log(C[:, :n_log, :n_log])
-                return _embed_lu_padded(LU_log, int(n_rmu), n_log,
-                                        mesh_xy), perm, eta
-            _transverse_lu_cache[key] = _fn
-        _fn = _transverse_lu_cache[key]
-        if step >= nq:
-            return _fn(C_q)
-        parts = [_fn(C_q[q0:min(q0 + step, nq)])
-                 for q0 in range(0, nq, step)]
-        LU_q = jax.device_put(
-            jnp.concatenate([p[0] for p in parts], axis=0), out_sh)
-        perm_q = jax.device_put(
-            jnp.concatenate([p[1] for p in parts], axis=0),
-            NamedSharding(mesh_xy, P(None, None)))
-        figures_q = jnp.concatenate([p[2] for p in parts], axis=0)
-        return LU_q, perm_q, figures_q
-    key = (_mesh_key(mesh_xy), int(nq), int(n_rmu), n_log, 'qpar')
-    if key not in _transverse_lu_cache:
-        _qparallel_announce_transverse(nq, n_rmu, n_log, mesh_xy)
-        ndev = int(mesh_xy.devices.size)
-        py = int(mesh_xy.shape['y'])
-        from runtime.padding import padded_axis
-        nq_pad = padded_axis(
-            int(nq), mesh_xy, name="transverse-factor q carrier",
-            spec=P(('x', 'y'), None, None), axis=0).carrier
-        blk = nq_pad // ndev
-        q_sh = NamedSharding(mesh_xy, P(('x', 'y'), None, None))
-        mid_sh = NamedSharding(mesh_xy, P('x', None, 'y'))
-
-        def _local_factor(C_loc):
-            # C_loc: (blk, n_log, n_log) whole logical tiles for the
-            # q's this device owns (global q = dev·blk + i).
-            dev = jax.lax.axis_index('x') * py + jax.lax.axis_index('y')
-
-            def _fact(C1):
-                lu1, perm1, eta1 = _transverse_lu_math(C1[0], n_log)
-                return lu1[None], perm1[None], eta1[None]
-
-            def _skip(C1):
-                return (jnp.zeros_like(C1),
-                        jnp.zeros((1, n_log), dtype=jnp.int32),
-                        jnp.zeros((1, 2), dtype=jnp.float64))
-
-            def _one(i, accs):
-                LU_acc, perm_acc, eta_acc = accs
-                C1 = jax.lax.dynamic_slice_in_dim(C_loc, i, 1, axis=0)
-                LU1, perm1, eta1 = jax.lax.cond(
-                    dev * blk + i < nq, _fact, _skip, C1)
-                return (jax.lax.dynamic_update_slice(
-                            LU_acc, LU1, (i, 0, 0)),
-                        jax.lax.dynamic_update_slice(
-                            perm_acc, perm1, (i, 0)),
-                        jax.lax.dynamic_update_slice(
-                            eta_acc, eta1, (i, 0)))
-
-            return jax.lax.fori_loop(
-                0, blk, _one,
-                (jnp.zeros_like(C_loc),
-                 jnp.zeros((blk, n_log), dtype=jnp.int32),
-                 jnp.zeros((blk, 2), dtype=jnp.float64)))
-
-        _sm = shard_map(_local_factor, mesh=mesh_xy,
-                        in_specs=P(('x', 'y'), None, None),
-                        out_specs=(P(('x', 'y'), None, None),
-                                   P(('x', 'y'), None),
-                                   P(('x', 'y'), None)),
-                        check_vma=False)
-
-        @partial(jax.jit,
-                 out_shardings=(out_sh, NamedSharding(mesh_xy, P(None, None)),
-                                NamedSharding(mesh_xy, P(None, None))))
-        def _fn(C):
-            C = C[:, :n_log, :n_log]
-            if nq_pad > nq:
-                C = jnp.pad(C, ((0, nq_pad - nq), (0, 0), (0, 0)))
-            # Single-axis staging both ways (see the charge fold).
-            C = jax.lax.with_sharding_constraint(C, mid_sh)
-            C = jax.lax.with_sharding_constraint(C, q_sh)
-            LU_log, perm, eta = _sm(C)
-            LU_log = LU_log[:nq]
-            perm = perm[:nq]
-            LU_log = jax.lax.with_sharding_constraint(LU_log, mid_sh)
-            return _embed_lu_padded(LU_log, int(n_rmu), n_log,
-                                    mesh_xy), perm, eta[:nq]
-        _transverse_lu_cache[key] = _fn
-    return _transverse_lu_cache[key](C_q)
-
-
-_transverse_qparallel_announced: set = set()
-
-
-def _qparallel_announce_transverse(nq: int, n_rmu: int, n_log: int,
-                                   mesh_xy: Mesh) -> None:
-    """Rank-0, deduplicated: name the schedule the hoisted transverse
-    factor runs."""
-    if jax.process_index() != 0:
-        return
-    ndev = int(mesh_xy.devices.size)
-    sig = ('T', _mesh_key(mesh_xy), int(nq), int(n_rmu), int(n_log))
-    if sig in _transverse_qparallel_announced:
-        return
-    _transverse_qparallel_announced.add(sig)
-    from runtime.padding import padded_axis
-    q_axis = padded_axis(
-        int(nq), mesh_xy, name="transverse zeta-factor q carrier",
-        spec=P(('x', 'y'), None, None), axis=0)
-    blk = q_axis.carrier // ndev
-    log.debug(f"  [zeta transverse factor] hoisted per-q LU, q-parallel "
-              f"execution: nq={nq} scattered over {ndev} devices "
-              f"(ceil(nq/P)={blk} whole ({n_log},{n_log}) tile(s)/device); "
-              f"factors are bit-identical to the all-ranks execution",
-              extra=record("isdf.transverse_factor_plan", nq=int(nq), devices=ndev,
-                           q_per_device=blk, n_log=int(n_log)))
-    if ndev > int(nq):
-        log.info(f"  [zeta transverse factor] NOTE: the q-parallel fold "
-                 f"saturates at P = nq — {ndev - int(nq)} of {ndev} ranks "
-                 f"idle for this stage (1 q/rank ceiling).  The distributed "
-                 f"transverse plan is the LU family under `linalg = "
-                 f"distributed` (needs mu_T divisible by both mesh axes); a "
-                 f"different gauge, not bit-identical.")
-
-
-# --------------------------------------------------------------------------
-# COLLECTIVE PAYLOAD CHUNKING  (scorecard AF)
-#
-# A memory budget is NOT a transport budget.  A memory cap bounds how much
-# gathered data may be LIVE; it says nothing about how many bytes ONE
-# `all_gather` / `psum_scatter` instruction hands to the interconnect in a
-# single shot.  Those are different quantities, and only
-# the second one is what a fabric actually has to survive.
-#
-# THIS IS TRANSPORT-AGNOSTIC, AND DELIBERATELY SO.  Nothing below is
-# specific to a backend, a fabric or a machine: the tier still issues plain
-# ``lax.all_gather`` / ``lax.psum_scatter``, just in bounded per-instruction
-# payloads.  The identical code path runs unchanged on NCCL/CUDA, on any
-# other XLA backend, and on any interconnect -- there is no transport probe,
-# no per-fabric branch and no environment sniffing anywhere load-bearing.
-# Bounded collectives are simply the robust regime everywhere; large
-# single-shot ones are the fragile regime everywhere, and differ only in HOW
-# they degrade (a slow tail, a retry storm, or an outright transport error).
-# The default below is a transport-agnostic bound, NOT a tuning constant for
-# any one cluster.
-#
-# It was CALIBRATED against the loudest available failure, which is the only
-# reason a specific machine appears here at all.  MEASURED (scorecard AC.2,
-# job 7876062, 72 nodes x 2 ranks, 12x12 mesh, nq=144, mu_pad=2448): the C+
-# formation below issued ONE all_gather of 144*2448*204*16 = 1.15 GB and ONE
-# psum_scatter of the same order, and the job died inside that instruction
-# with MaxRSS 10.69 GB against an 85 GB budget -- i.e. every memory cap was
-# satisfied and it still died.  The counter-evidence that FIXES the bound
-# rather than merely lowering it: the sibling `per_q` tier ran HEALTHY on the
-# identical 144 ranks (job 7876086) while issuing collectives of 0.104 GB.
-# So ~100 MB per instruction is a measured-good payload and ~1.15 GB a
-# measured-fatal one; the default sits just above the measured-good point.
-#
-# The chunking is done as a HOST-LEVEL loop over q-blocks -- one XLA
-# execution per block -- rather than a loop inside one jit.  That is
-# deliberate: XLA carries collective-combiner passes that merge adjacent
-# same-axis collectives back into one instruction, so a loop inside the jit
-# is a chunked-in-Python / fused-in-HLO non-fix.  Separate executions cannot
-# be combined by construction, and the HLO dump gate proves the bound.
-_DEFAULT_COLLECTIVE_CHUNK_MB = 128.0
-
-
-def _collective_chunk_bytes() -> int:
-    """Upper bound on ONE emitted collective's payload, in bytes; see docs/architecture/zeta_fit_face_psi_cct.md."""
-    try:
-        mb = float(os.environ.get("LORRAX_COLLECTIVE_CHUNK_MB",
-                                  _DEFAULT_COLLECTIVE_CHUNK_MB))
-    except ValueError:
-        mb = _DEFAULT_COLLECTIVE_CHUNK_MB
-    if mb <= 0:
-        return 1 << 62                      # "no bound" — reproduction only
-    return max(1, int(mb * (1 << 20)))
-
-
-def _chunk_q(nq: int, per_q_collective_bytes: int) -> int:
-    """Largest q-block whose LARGEST single collective fits the budget; see docs/architecture/zeta_fit_face_psi_cct.md."""
-    return max(1, min(int(nq),
-                      _collective_chunk_bytes()
-                      // max(1, int(per_q_collective_bytes))))
-
-
-_chunk_logged: set = set()
-
-
-def _chunk_log(where: str, nq: int, qb: int, per_q_bytes: int) -> None:
-    """One line per call site naming the emitted per-collective payload; see docs/architecture/zeta_fit_face_psi_cct.md."""
-    # --- LOUD FLOOR (size campaign 2026-07-29, owner-approved) -------------
-    # `_chunk_q` splits the q axis ONLY.  Once ONE q's collective exceeds the
-    # budget its `max(1, ...)` floor returns q_block=1 and there is no
-    # granularity left: the advertised bound is then simply ABANDONED and the
-    # emitted payload grows as mu^2 unchecked.  That is a silent downgrade of a
-    # bound this module advertises, which the project's rules forbid.
-    #
-    # Trigger arithmetic differs PER CALL SITE — do not quote one threshold:
-    #   C+ formation (pinv):     per-q ~ mu^2 * 16 / Px
-    #        -> breaches 128 MiB above mu ~ sqrt(budget*Px/16) = 8,192 (Px=8)
-    #   C+ back-solve (GEMM):    per-q ~ (mu^2/Px + mu*r_chunk/Py) * 16,
-    #        i.e. dominated by the mu*r_chunk term, LINEAR in mu
-    #        -> breaches 128 MiB above mu ~ budget*Py/(16*r_chunk) = 1,456
-    #           at r_chunk = 46,080, Py = 8.
-    # MEASURED, and it corrected the first version of this comment: at the
-    # campaign's SMALLEST deck (mu=2475) the pinv site sits at 12.5 MB/q
-    # (fine, q_block=10) while the back-solve site already emits 230.0 MB/q
-    # (1.7x over).  So the back-solve bound has been violated by essentially
-    # EVERY run this project has ever made, not merely by mu > 8,192.
-    # Larger measured back-solve payloads: 926 MB at mu=10015, 1386 MB at
-    # 15007, 1773 MB at 24933 -- up to 13.2x the cap.
-    # NOTE: no failure has ever been attributed to the violation; this is an
-    # honesty fix, not a wall.  Deliberately announced independently of the
-    # routine receipt below, and with its own dedup key.
-    _budget = _collective_chunk_bytes()
-    if int(qb) <= 1 and int(per_q_bytes) > _budget:
-        _wsig = ("__floor__", where, int(per_q_bytes))
-        if _wsig not in _chunk_logged:
-            _chunk_logged.add(_wsig)
-            log.warning(
-                f"[collective chunk] {where}: cannot honour the "
-                f"payload bound — one q alone emits "
-                f"{per_q_bytes / 1e6:.1f} MB against a "
-                f"{_budget / 1e6:.1f} MB budget "
-                f"({per_q_bytes / max(1.0, _budget):.1f}x). q is the only "
-                f"split axis, so q_block is already 1 and the bound is "
-                f"ABANDONED, not enforced. The per-q payload grows with mu "
-                f"at this site (pinv ~ mu^2/Px; back-solve ~ mu*r_chunk/Py, "
-                f"so the back-solve bound is already unhonourable at the "
-                f"smallest production mu). No failure has been attributed to "
-                f"this; raise LORRAX_COLLECTIVE_CHUNK_MB to silence it "
-                f"honestly, or accept the larger payload.",
-                extra=log_message(
-                    "collective_chunk_floor",
-                    found=("one q emits",
-                           f"{per_q_bytes / 1e6:.1f} MB against a {_budget / 1e6:.1f} MB budget"),
-                    fix="raise LORRAX_COLLECTIVE_CHUNK_MB, or accept the larger payload"))
-    sig = (where, int(nq), int(qb), int(per_q_bytes))
-    if sig in _chunk_logged:
-        return
-    _chunk_logged.add(sig)
-    nblk = (int(nq) + int(qb) - 1) // max(1, int(qb))
-    log.debug(f"  [collective chunk] {where}: nq={nq} q_block={qb} "
-              f"({nblk} executions) max collective/exec = "
-              f"{qb * per_q_bytes / 1e6:.1f} MB "
-              f"(cap {_collective_chunk_bytes() / 1e6:.1f} MB, "
-              f"unchunked would be {nq * per_q_bytes / 1e9:.3f} GB)",
-              extra=record("isdf.collective_chunk", where=where, nq=int(nq), q_block=int(qb),
-                           executions=nblk, max_collective_mb=qb * per_q_bytes / 1e6,
-                           cap_mb=_collective_chunk_bytes() / 1e6,
-                           unchunked_gb=nq * per_q_bytes / 1e9))
 
 
 def factor_c_q(
@@ -1905,26 +1384,16 @@ def factor_c_q(
     C_q = _identity_pad_block_diagonal(
         C_q, n_rmu_logical=n_rmu_logical, mesh_xy=mesh_xy)
 
-    # Indefinite-CCT path: no Cholesky.  A current channel runs route G,
-    # which applies a whole-tile factor on each G tile, so its factor is the
-    # local per-q pivoted LU with the 1e-12 ridge, factored ONCE per channel
-    # and returned as jax's own ``(LU, perm)`` pair.
     if int(vertex_mu_L) != 0:
         t_kind = _resolve_solver_kind(
             int(vertex_mu_L), solver_kind, n_rmu=n_rmu_logical)
-        if t_kind != 'lu':
+        if t_kind not in ('lu', 'inverse'):
             raise ValueError(
                 f"factor_c_q: unknown transverse solver_kind {t_kind!r}")
-        if transverse_factor_layout(int(nq), int(n_rmu), mesh_xy, n_rmu_logical) == "mesh":
-            # (C⁻¹, None): the caller's factor kind is 'inverse' (ζ = C⁻¹Z on the face).
-            inverse, figures_q = _factor_c_q_transverse_inverse(C_q, mesh_xy, n_rmu_logical)
-            _certify_transverse_factor(figures_q, where="zeta transverse ridge (mesh inverse)")
-            return inverse, None
-        LU_q, perm_q, figures_q = _factor_c_q_transverse_lu(
-            C_q, mesh_xy, n_rmu_logical)
-        # The transverse path's conditioning number and residual, the same on either route.
-        _certify_transverse_factor(figures_q, where="zeta transverse ridge (LU)")
-        return LU_q, perm_q
+        # Unified face inverse (C⁻¹, None) via distrib_la solve_lu batched_route="auto".
+        inverse, figures_q = _factor_c_q_transverse_inverse(C_q, mesh_xy, n_rmu_logical)
+        _certify_transverse_factor(figures_q, where="zeta transverse ridge (face inverse)")
+        return inverse, None
 
     solver_kind = _resolve_solver_kind(0, solver_kind)
     if solver_kind != 'rank_truncate':
@@ -1941,26 +1410,16 @@ def _lu_solve_local(LU, piv, Z):
     return lu_solve_local(LU, piv, Z)
 
 
-def _zeta_logical_solvers(
-        n_log):
-    """Produce the existing back-solves restricted to the logical centroid extent."""
-    def _ridge_indef_solve(L: jax.Array, Z: jax.Array) -> jax.Array:
-        """Solve the paired-sign regularized system at the logical centroid extent."""
-        def _ridged_lu(L_log, Z_log):
-            ridge = _transverse_lu_ridge(jnp.trace(L_log), n_log)
-            L_reg = L_log + ridge * jnp.eye(n_log, dtype=L.dtype)
-            from distrib_la import solve_local   # 2^31-byte span route (ROCM)
-            return solve_local(L_reg, Z_log)
-        return solve_at_logical(_ridged_lu, n_log, (L,), Z)
+def _lu_apply_logical_solver(n_log: int):
+    """Hoisted transverse back-solve restricted to the logical centroid extent."""
+    n_log = int(n_log)
 
-    def _lu_apply_logical(LU: jax.Array, piv: jax.Array,
-                          Z: jax.Array) -> jax.Array:
-        """HOISTED transverse back-solve at the LOGICAL μ extent: apply the per-q ``(LU, piv)`` factor that ``factor_c_q`` computed once per channel; see docs/architecture/zeta_fit_face_psi_cct.md."""
+    def _lu_apply_logical(LU: jax.Array, piv: jax.Array, Z: jax.Array) -> jax.Array:
         return solve_at_logical(
             lambda LU_log, Z_log: _lu_solve_local(LU_log, piv, Z_log),
             n_log, (LU,), Z)
 
-    return _ridge_indef_solve, _lu_apply_logical
+    return _lu_apply_logical
 
 
 #: Solver kinds whose factor is a whole-tile ARRAY applied per q.

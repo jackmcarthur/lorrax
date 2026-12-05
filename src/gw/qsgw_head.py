@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import OrderedDict
 import dataclasses
 from dataclasses import dataclass
-from functools import partial
+from functools import lru_cache, partial
 import hashlib
 import threading
 from typing import Callable
@@ -285,54 +285,27 @@ class StaticGaugeHallTransaction:
                 "StaticGaugeHallTransaction sigma_H must be float64[3]")
 
 
-def _pad_head_band_manifold(v, e, f, surface, *, mesh: Mesh):
-    """Zero-pad a logical head manifold for both processor-grid axes.
-
-    The (k, band) tables may be narrower than ``v``'s band axis (the logical
-    manifold); each is padded to the carrier.  ``nb_logical`` remains the
-    authoritative transition mask in every consumer kernel. Padding here is storage only: it makes the two band
-    axes legal for ``P('x', 'y')`` without inventing physical states. A
-    common multiple is intentional because the wing ring uses one band
-    storage extent on both processor axes.
-
-    ``v`` is COMMITTED here to the exact ``P(None, None, 'x', 'y')`` layout
-    every caller's kernel declares (``_s_tensor_kernel``,
-    ``_head_wing_kernel``, ``_drude_tensor_kernel``).  Every caller builds
-    ``v`` via a bare ``jnp.asarray(velocity_cart)`` on a freshly host-read
-    dipole array, which JAX places as an UNCOMMITTED, single-device
-    ``SingleDeviceSharding`` -- never the mesh at all.  Feeding that
-    foreign sharding straight into a ``shard_map``-wrapped ``jax.jit``
-    whose OTHER operands (the centroid ψ copies) already carry proper
-    ``NamedSharding`` on this same mesh forces GSPMD's auto-reshard
-    prologue to reconcile one genuinely off-mesh operand against several
-    on-mesh ones -- and on the production MoS2 9x9x1/626-band/mu=5288
-    shape (P=16) that reconciliation was measured requesting a single
-    81.74 GiB allocation at the ``block_until_ready`` in
-    ``build_dft_head_response``, ~10x one full ``(nk,ns,mu,nb)`` ψ copy,
-    against a compile-only peak of 5.98 GiB for the SAME kernels when
-    every input is ALREADY correctly sharded (2026-08-22 restart-path OOM
-    investigation, branch fix/head-fold-streamed-2026-08-22).  This
-    reproduces byte-for-byte identically whether ``wfns`` came from a
-    fresh zeta fit or a restart load -- the restart loader's ψ contract is
-    not at fault; the fresh path only avoids it because the ISDF zeta fit
-    upstream OOMs first at production scale, on a different binder, so it
-    never reaches this call.  The canonical process-local placement helper
-    puts ``v`` on the mesh before it reaches a kernel, so no jit call in this
-    module dispatches a foreign sharding or invents a second placement path.
-    """
+def _pad_head_band_manifold(v, e, f, surface, *, mesh: Mesh, width: int | None = None,
+                            place_tables: bool = False):
+    """Zero-pad a logical head manifold to ``width`` (or mesh-divisible carrier) and place ``v``."""
     nb = int(v.shape[-1])
-    from runtime.padding import padded_axis
-    band_axis = padded_axis(
-        nb, mesh, name="QSGW head band carrier",
-        specs=((P(None, None, "x", None), 2),
-               (P(None, None, None, "y"), 3)))
-    pad = band_axis.carrier - nb
+    if width is None:
+        from runtime.padding import padded_axis
+        width = padded_axis(
+            nb, mesh, name="QSGW head band carrier",
+            specs=((P(None, None, "x", None), 2),
+                   (P(None, None, None, "y"), 3))).carrier
+    elif int(width) < nb:
+        raise ValueError(f"_pad_head_band_manifold: width={width} < v extent {nb}")
+    pad = int(width) - nb
     if pad:
         v = jnp.pad(v, ((0, 0), (0, 0), (0, pad), (0, pad)))
-    v = device_put_process_local(
-        v, NamedSharding(mesh, P(None, None, "x", "y")))
-    e, f, surface = (_host_or_device(a).pad(a, ((0, 0), (0, band_axis.carrier - a.shape[-1])))
+    v = device_put_process_local(v, NamedSharding(mesh, P(None, None, "x", "y")))
+    e, f, surface = (_host_or_device(a).pad(a, ((0, 0), (0, int(width) - a.shape[-1])))
                      for a in (e, f, surface))
+    if place_tables:
+        rep = NamedSharding(mesh, P(None, None))
+        e, f, surface = (device_put_process_local(a, rep) for a in (e, f, surface))
     return v, e, f, surface
 
 
@@ -1726,85 +1699,142 @@ def _head_wing_interband_weight(
     )
 
 
+def _active_occupation_windows(f_kn, nb_logical: int, surface_kn=None) -> tuple[int, int]:
+    """Return exact ``(n_occ_hi, n_unocc_lo)`` enclosing all nonzero ``f_y - f_x`` and surface pairs.
+
+    Bands ``>= n_occ_hi`` have ``f == 0`` and ``s == 0`` for all ``k``; bands ``< n_unocc_lo``
+    have ``f[:, n] == f[:, 0]`` and ``s == 0`` for all ``k``.  Thus every pair in
+    ``[0, n_unocc_lo)^2`` or ``[n_occ_hi, nb_logical)^2`` contributes identically zero, while
+    partially occupied metallic/MP1 bands ``[n_unocc_lo, n_occ_hi)`` stay fully active.
+    """
+    nb_l = int(nb_logical)
+    f = np.asarray(jax.device_get(f_kn), dtype=np.float64)[:, :nb_l]
+    if surface_kn is not None:
+        s = np.asarray(jax.device_get(surface_kn), dtype=np.float64)[:, :nb_l]
+        s_nz = np.any(s != 0.0, axis=0)
+    else:
+        s_nz = np.zeros(nb_l, dtype=bool)
+    has_occ = np.any(f != 0.0, axis=0) | s_nz
+    n_occ_hi = int(np.flatnonzero(has_occ)[-1]) + 1 if np.any(has_occ) else 0
+    not_core = np.any(f != f[:, :1], axis=0) | s_nz
+    n_unocc_lo = int(np.flatnonzero(not_core)[0]) if np.any(not_core) else nb_l
+    return n_occ_hi, n_unocc_lo
+
+
+@lru_cache(maxsize=64)
+def _band_window_slicer(mesh: Mesh, spec: P, axis: int, start: int, length: int, pad_len: int):
+    """Cached sharded band-window slice + trailing zero-pad onto ``spec``."""
+    out_sh = NamedSharding(mesh, spec)
+    ax, st, ln, pd = int(axis), int(start), int(length), int(pad_len)
+
+    @partial(jax.jit, out_shardings=out_sh)
+    def _slice(arr):
+        sl = jax.lax.slice_in_dim(arr, st, st + ln, axis=ax)
+        if pd > ln:
+            pads = [(0, 0)] * sl.ndim
+            pads[ax] = (0, pd - ln)
+            sl = jnp.pad(sl, pads)
+        return sl
+
+    return _slice
+
+
+@lru_cache(maxsize=64)
+def _v_window_slicer(mesh: Mesh, x0: int, x_len: int, x_pad: int,
+                     y0: int, y_len: int, y_pad: int):
+    """Cached 2-D band-window slice + zero-pad for ``v`` at ``P(None, None, 'x', 'y')``."""
+    out_sh = NamedSharding(mesh, P(None, None, "x", "y"))
+
+    @partial(jax.jit, out_shardings=out_sh)
+    def _slice(v):
+        sl = jax.lax.slice_in_dim(
+            jax.lax.slice_in_dim(v, x0, x0 + x_len, axis=2), y0, y0 + y_len, axis=3)
+        if x_pad > x_len or y_pad > y_len:
+            sl = jnp.pad(sl, ((0, 0), (0, 0), (0, x_pad - x_len), (0, y_pad - y_len)))
+        return sl
+
+    return _slice
+
+
 def _s_tensor_kernel(mesh: Mesh, *, nb_logical: int,
-                     metal_split: bool = False) -> Callable:
-    key = (("head_s", id(mesh), int(nb_logical)) if not metal_split
-           else ("head_s_metal", id(mesh), int(nb_logical)))
+                     metal_split: bool = False,
+                     x_window: tuple[int, int] | None = None,
+                     y_window: tuple[int, int] | None = None,
+                     exclude_box: tuple[int, int, int, int] | None = None) -> Callable:
+    x_win = (0, int(nb_logical)) if x_window is None else (int(x_window[0]), int(x_window[1]))
+    y_win = (0, int(nb_logical)) if y_window is None else (int(y_window[0]), int(y_window[1]))
+    ex_box = None if exclude_box is None else tuple(int(v) for v in exclude_box)
+    key = ("head_s", id(mesh), bool(metal_split), x_win, y_win, ex_box)
     hit = _KERNEL_CACHE.get(key)
     if hit is not None:
         return hit
     ax_x, ax_y = _mesh_xy(mesh)
+    x_start, x_stop = x_win
+    y_start, y_stop = y_win
 
     def _local(v_local, e_bra, e_ket, f_bra, f_ket, omegas, prefactor, eta,
                *split):
-        nx, ny = v_local.shape[-2:]
-        ix = jax.lax.axis_index(ax_x) * nx + jnp.arange(nx)
-        iy = jax.lax.axis_index(ax_y) * ny + jnp.arange(ny)
+        nv, nk, nx, ny = (int(d) for d in v_local.shape)
+        ix = x_start + jax.lax.axis_index(ax_x) * nx + jnp.arange(nx)
+        iy = y_start + jax.lax.axis_index(ax_y) * ny + jnp.arange(ny)
+        logical2d = (ix[:, None] < x_stop) & (iy[None, :] < y_stop)
+        if ex_box is not None:
+            ex0, ex1, ey0, ey1 = ex_box
+            logical2d = logical2d & ~((ix[:, None] >= ex0) & (ix[:, None] < ex1)
+                                      & (iy[None, :] >= ey0) & (iy[None, :] < ey1))
         dE = e_bra[:, :, None] - e_ket[:, None, :]
         f_diff = f_ket[:, None, :] - f_bra[:, :, None]
-        logical = ((ix[:, None] < nb_logical) & (iy[None, :] < nb_logical))[None, :, :]
-        # Sum every energy-ordered band pair split by more than the BGW
-        # degeneracy tolerance.  f_diff is SIGNED (MP1 may overshoot [0, 1]),
-        # so filtering on f_v-f_c>0 would not implement Adler-Wiser.  A pair
-        # inside one multiplet is intraband content (``_interband_weight``).
-        transition = logical & (dE >= TOL_DEGENERACY_RY)
+        transition = logical2d[None, :, :] & (dE >= TOL_DEGENERACY_RY)
         keep = None
         if metal_split:
-            # A metal keeps 1 - phi of each pair here; its Fermi-surface share
-            # phi (``fermi_surface.intraband_pair_fraction``) goes to D.
             from gw.fermi_surface import intraband_pair_fraction
             d_x, d_y, w_x, w_y, moment = split
             keep = 1.0 - intraband_pair_fraction(
                 v_local, dE, d_x, d_y, w_x, w_y, moment, TOL_DEGENERACY_RY,
                 f_diff=f_diff)
 
-        def _one(omega):
-            z = omega + 1j * eta
-            weight = jnp.where(
-                transition,
-                _interband_weight(dE, f_diff, z, prefactor, metal_split=metal_split),
-                jnp.asarray(0.0 + 0.0j, dtype=jnp.complex128),
-            )
-            if keep is not None:
-                weight = weight * keep
-            local = jnp.einsum(
-                "akij,kij,bkij->ab", jnp.conj(v_local), weight, v_local, optimize=True
-            )
-            return ordered_psum(local, (ax_x, ax_y))
-
-        # Bounded frequency-by-band-pair temporary (mirrors
-        # ``_head_wing_kernel``'s ``_HEAD_WING_FREQUENCY_BLOCK`` ring: see
-        # the comment at its definition, which names the wing kernel as
-        # bounding "the ONLY" such temporary -- this one was the omitted
-        # twin).  ``jax.vmap(_one)(omegas)`` batches ``dE``/``weight``
-        # (shape ``(n_omega, nk, nx, ny)``) across the FULL omega axis at
-        # once; on XLA:GPU this is materialised as a standalone buffer
-        # before the reducing einsum, exactly the "global einsum lets XLA
-        # select a full-matrix temporary even though the public result is
-        # 3x3" failure mode commit d2d6d521 fixed for the Schur fold.
-        # Chunking the batch to a fixed block bounds that temporary at
-        # ``block`` frequencies regardless of how many omegas a future
-        # caller (an N-pole GN-PPM fit, a dense MPA frequency walk) asks
-        # for; today's GN-PPM/HL-PPM two-role case pads to one block and
-        # costs nothing extra.
-        n_omega = omegas.shape[0]
-        block = min(_HEAD_WING_FREQUENCY_BLOCK, int(n_omega))
+        n_omega = int(omegas.shape[0])
+        block = min(16, max(1, n_omega))
         from runtime.padding import padded_axis
         n_padded = padded_axis(
-            int(n_omega), block,
-            name="head-wing frequency block carrier").carrier
-        pad = n_padded - int(n_omega)
-        omega_blocks = jnp.pad(
+            n_omega, block, name="head-wing frequency block carrier").carrier
+        pad = n_padded - n_omega
+        z_blocks = (jnp.pad(
             omegas, (0, pad), constant_values=jnp.asarray(1.0j, dtype=omegas.dtype)
-        ).reshape(-1, block)
+        ) + 1j * eta).reshape(-1, block)
+        n_fb = int(z_blocks.shape[0])
+        v_k_major = jnp.swapaxes(v_local, 0, 1)  # (nk, nv, nx, ny)
 
-        def _block(_carry, omega_block):
-            return _carry, jax.vmap(_one)(omega_block)
+        # Contract conj(v) * v ONCE per k outside the frequency loop, then BLAS-3 GEMM
+        # across each frequency block; reduce across the 2-D mesh in ONE ordered_psum.
+        def _k_step(acc, items):
+            v_k, dE_k, fd_k, tr_k, kp_k = items
+            tr_f = tr_k.reshape(-1)
+            dE_f = dE_k.reshape(-1)
+            fd_f = fd_k.reshape(-1)
+            v_f = v_k.reshape(nv, -1)
+            vv = (jnp.conj(v_f)[:, None, :] * v_f[None, :, :]).reshape(nv * nv, -1)
+            if metal_split:
+                vv = vv * jnp.where(tr_f, kp_k.reshape(-1), 0.0)[None, :]
+            else:
+                vv = jnp.where(tr_f[None, :], vv, 0.0)
 
-        _, out_blocks = jax.lax.scan(_block, None, omega_blocks, unroll=1)
-        n_vertex = int(v_local.shape[0])
-        return out_blocks.reshape(
-            n_padded, n_vertex, n_vertex)[:n_omega]
+            def _f_step(_, z_blk):
+                w = jnp.where(
+                    tr_f[:, None],
+                    _interband_weight(dE_f[:, None], fd_f[:, None], z_blk[None, :],
+                                      prefactor, metal_split=metal_split),
+                    jnp.asarray(0.0 + 0.0j, dtype=jnp.complex128))
+                return None, jnp.matmul(vv, w)  # (nv*nv, block)
+
+            _, blk_out = jax.lax.scan(_f_step, None, z_blocks, unroll=1)
+            return acc + blk_out, None
+
+        kp_in = keep if metal_split else jnp.zeros((nk, 1, 1), dtype=jnp.float64)
+        init = jnp.zeros((n_fb, nv * nv, block), dtype=jnp.complex128)
+        total, _ = jax.lax.scan(_k_step, init, (v_k_major, dE, f_diff, transition, kp_in), unroll=1)
+        total = ordered_psum(total, (ax_x, ax_y))
+        return jnp.swapaxes(total, 1, 2).reshape(n_padded, nv, nv)[:n_omega]
 
     split_specs = ((P(None, None, "x"), P(None, None, "y"), P(None, "x"),
                     P(None, "y"), P(None, None)) if metal_split else ())
@@ -1838,13 +1868,20 @@ def _head_wing_kernel(
     layout: str = "face",
     classes: int = 0,
     anti: bool = False,
+    x_window: tuple[int, int] | None = None,
+    y_window: tuple[int, int] | None = None,
+    exclude_box: tuple[int, int, int, int] | None = None,
+    share_yz_ring: bool = False,
+    same_endpoints: bool = False,
 ) -> Callable:
     """Build the canonical face head-wing kernel with bounded centroid tiles."""
     if layout not in ("face", "axis"):
         raise ValueError(f"_head_wing_kernel requires face or axis layout, got {layout!r}")
     return _head_wing_kernel_face(
         mesh, nb_logical=int(nb_logical), include_surface=bool(include_surface),
-        mu_block=int(mu_block), layout=layout, classes=int(classes), anti=bool(anti))
+        mu_block=int(mu_block), layout=layout, classes=int(classes), anti=bool(anti),
+        x_window=x_window, y_window=y_window, exclude_box=exclude_box,
+        share_yz_ring=bool(share_yz_ring), same_endpoints=bool(same_endpoints))
 
 
 def _head_wing_kernel_face(
@@ -1856,50 +1893,28 @@ def _head_wing_kernel_face(
     layout="face",
     classes: int = 0,
     anti: bool = False,
+    x_window: tuple[int, int] | None = None,
+    y_window: tuple[int, int] | None = None,
+    exclude_box: tuple[int, int, int, int] | None = None,
+    share_yz_ring: bool = False,
+    same_endpoints: bool = False,
 ) -> Callable:
     """Contract velocity and density vertices on the vertex's own pair tiles.
 
-    ``classes = 0``: one k sum, outputs ``Y (n_omega, n_vertex, mu)`` and
-    ``Z (n_omega, mu, n_vertex)``.  ``classes = C``: the k axis is the raw
-    parents and two ``(C, n_parent)`` count matrices ``class_u``/``class_a``
-    weight each parent's contraction into its operation classes (see
-    :func:`_head_wings_sharded_face`); outputs gain a class axis, ``Y (n_omega,
-    n_vertex, C, mu)`` and ``Z (n_omega, C, mu, n_vertex)``.  ``anti`` adds
-    the antiunitary partner contraction, which reads the transposed pair
-    weight: an antiunitary child's density is ``rho_ji`` of its parent.
-
-    Residency: the vertex stays ``v[a, k, i_X, j_Y]`` and the pair weight,
-    ``dE``, ``f`` and the masks are built on the same ``(i_X, j_Y)`` tile, so
-    every pair-indexed value is ``1/P``.  ``Y`` reads the mun faces and ``Z``
-    the nmu faces (separate endpoint bundles may differ between the two).
-    Per centroid block ``b`` (one ``mu_block`` slice of each
-    rank's own mu tile) a pass gathers its two endpoints on the block only,
-    ``[k, s, M_b, i_X]`` for the bra and ``[k, s, M_b, j_Y]`` for the ket,
-    ``M_b`` being block ``b`` of every mu tile (square mesh: the X and Y mu
-    tiles are one partition).  The face's own band axis is one gather; the
-    other is the transpose partner's block (``to_transpose_partner``) and
-    one gather.  Each rank contracts its pair tile; ``Y`` is reduce-scattered
-    over X onto ``mu_X`` and summed over Y, ``Z`` the mirror.  The
-    antiunitary term reads the transposed tile, so it also takes the bra
-    with bands on Y and the ket with bands on X.
-
-    ``include_surface`` (a metal) adds two replicated operands, the diagonal
-    velocity ``(3, nk, nb_full)`` and the cell moment ``Q`` of the
-    :class:`MetalPairSplit` the S and D kernels use.  Each pair keeps
-    ``1 - phi`` of its Lehmann weight (``fermi_surface.intraband_pair_fraction``)
-    and the intraband wing takes the rest,
-    ``-pref_surface * phi * wbar / z`` on every pair (``phi = 1`` on the
-    diagonal and on exact multiplets, ``wbar = (w_n + w_m)/2``).  That is the
-    pair weight's ``|z| >> dE``, ``dE << k_B T`` limit, ``-(c/2)(f_diff/dE)/z``
-    with ``f_diff/dE -> w``, so for ``|z| >> dE`` a pair's wing does not depend
-    on ``phi``, and on a multiplet it is the trace ``sum_nm conj(v_nm) rho_nm``,
-    invariant under rotations inside it, as ``D`` is.  Time reversal cancels
-    the intraband wing over the zone; a magnet keeps it.  At ``z = 0`` the
-    term is absent: the static row's density wing is
-    :func:`static_head_wings_sharded` (docs/theory/metal-q0-head.md section 3).
+    Loop order keeps ``(mu_block, 2-D ppermute ring)`` OUTER and ``freq_block`` INNER
+    (cutting 2-D ring traffic 8-16x over multi-frequency grids), fuses
+    ``(freq_block * n_vertex)`` into one batched GEMM contracting the wider band axis
+    first, supports rectangular active ``(x_window, y_window)`` tiles, and shares one
+    Y/Z 2-D ring when ``share_yz_ring=True`` (plus shared bra/ket endpoints when
+    ``same_endpoints=True``).
     """
-    key = ("head_wings_face", id(mesh), int(nb_logical), bool(include_surface),
-           int(mu_block), layout, int(classes), bool(anti))
+    x_win = (0, int(nb_logical)) if x_window is None else (int(x_window[0]), int(x_window[1]))
+    y_win = (0, int(nb_logical)) if y_window is None else (int(y_window[0]), int(y_window[1]))
+    ex_box = None if exclude_box is None else tuple(int(v) for v in exclude_box)
+    share_yz = bool(share_yz_ring)
+    same_end = bool(same_endpoints)
+    key = ("head_wings_face", id(mesh), bool(include_surface), int(mu_block),
+           layout, int(classes), bool(anti), x_win, y_win, ex_box, share_yz, same_end)
     hit = _KERNEL_CACHE.get(key)
     if hit is not None:
         return hit
@@ -1914,6 +1929,8 @@ def _head_wing_kernel_face(
     from common.wfn_layout import psi_specs
     nmu_spec, mun_spec = psi_specs(layout)
     use_anti = bool(anti) and bool(classes)
+    x_start, x_stop = x_win
+    y_start, y_stop = y_win
 
     def _local(
         v_local,
@@ -1934,87 +1951,62 @@ def _head_wing_kernel_face(
         class_u, class_a = extra[2 * include_surface:] if classes else (None, None)
         n_vertex, nk, nbx, nby = (int(n) for n in v_local.shape)
         n_class = max(int(classes), 1)
-        x0 = jax.lax.axis_index(ax_x) * nbx
-        y0 = jax.lax.axis_index(ax_y) * nby
+        rx = jax.lax.axis_index(ax_x)
+        ry = jax.lax.axis_index(ax_y)
+        x0 = rx * nbx
+        y0 = ry * nby
         if layout == "axis":
-            # Axis faces hold whole band axes: keep this rank's pair tile rows.
-            def _x_rows(a):
-                return jax.lax.dynamic_slice_in_dim(a, x0, nbx, axis=1)
+            bra_nmu_local = jax.lax.dynamic_slice_in_dim(bra_nmu_local, x0, nbx, axis=1)
+            ket_nmu_local = jax.lax.dynamic_slice_in_dim(ket_nmu_local, x0, nbx, axis=1)
+            bra_mun_local = jax.lax.dynamic_slice_in_dim(bra_mun_local, y0, nby, axis=3)
+            ket_mun_local = jax.lax.dynamic_slice_in_dim(ket_mun_local, y0, nby, axis=3)
 
-            def _y_cols(a):
-                return jax.lax.dynamic_slice_in_dim(a, y0, nby, axis=3)
-            bra_nmu_local, ket_nmu_local = _x_rows(bra_nmu_local), _x_rows(ket_nmu_local)
-            bra_mun_local, ket_mun_local = _y_cols(bra_mun_local), _y_cols(ket_mun_local)
-
-        def _k_sum(a, b, a_anti=None, b_anti=None):
-            """``sum_{s,j} a b`` per k, weighted into classes (plain k sum
-            when ``classes = 0``)."""
-            if not classes:
-                return jnp.einsum("ksmj,ksmj->m", a, b)[None]
-            out = class_u @ jnp.einsum("ksmj,ksmj->km", a, b)
-            if a_anti is not None:
-                out = out + class_a @ jnp.einsum("ksmj,ksmj->km", a_anti, b_anti)
-            return out
-
-        ix = x0 + jnp.arange(nbx)
-        iy = y0 + jnp.arange(nby)
-        e_x = jax.lax.dynamic_slice_in_dim(energies, x0, nbx, axis=1)
-        e_y = jax.lax.dynamic_slice_in_dim(energies, y0, nby, axis=1)
-        f_x = jax.lax.dynamic_slice_in_dim(occupations, x0, nbx, axis=1)
-        f_y = jax.lax.dynamic_slice_in_dim(occupations, y0, nby, axis=1)
-        logical2d = ((ix[:, None] < nb_logical) & (iy[None, :] < nb_logical))[None, :, :]
+        ix = x_start + x0 + jnp.arange(nbx)
+        iy = y_start + y0 + jnp.arange(nby)
+        nb_e = int(energies.shape[1])
+        ix_c = jnp.clip(ix, 0, nb_e - 1)
+        iy_c = jnp.clip(iy, 0, nb_e - 1)
+        e_x = jnp.take(energies, ix_c, axis=1)
+        e_y = jnp.take(energies, iy_c, axis=1)
+        f_x = jnp.take(occupations, ix_c, axis=1)
+        f_y = jnp.take(occupations, iy_c, axis=1)
+        logical2d = ((ix[:, None] < x_stop) & (iy[None, :] < y_stop))[None, :, :]
+        if ex_box is not None:
+            ex0, ex1, ey0, ey1 = ex_box
+            logical2d = logical2d & ~((ix[:, None] >= ex0) & (ix[:, None] < ex1)
+                                      & (iy[None, :] >= ey0) & (iy[None, :] < ey1))[None, :, :]
         dE = e_x[:, :, None] - e_y[:, None, :]
         f_diff = f_y[:, None, :] - f_x[:, :, None]
-        # Every ordered pair (_head_wing_interband_weight); both orders, so a
-        # magnet's odd-in-z wing survives.
         transition = logical2d & (dE != 0.0)
         if include_surface:
             from gw.fermi_surface import intraband_pair_fraction
-            s_x = jax.lax.dynamic_slice_in_dim(surface_weight, x0, nbx, axis=1)
-            s_y = jax.lax.dynamic_slice_in_dim(surface_weight, y0, nby, axis=1)
+            s_x = jnp.take(surface_weight, ix_c, axis=1)
+            s_y = jnp.take(surface_weight, iy_c, axis=1)
             share = jnp.where(logical2d, intraband_pair_fraction(
-                v_local, dE, jax.lax.dynamic_slice_in_dim(diag, x0, nbx, axis=2),
-                jax.lax.dynamic_slice_in_dim(diag, y0, nby, axis=2),
+                v_local, dE, jnp.take(diag, ix_c, axis=2), jnp.take(diag, iy_c, axis=2),
                 s_x, s_y, moment, TOL_DEGENERACY_RY, f_diff=f_diff), 0.0)
             keep = 1.0 - share
             surface_pair = share * 0.5 * (s_x[:, :, None] + s_y[:, None, :])
         else:
+            keep = None
             surface_pair = jnp.zeros_like(dE)
 
-        n_omega = omegas.shape[0]
+        n_omega = int(omegas.shape[0])
         z = omegas + 1j * eta
         inv_z = jnp.where(
             jnp.abs(omegas) > 1.0e-15, 1.0 / z,
             jnp.asarray(0.0 + 0.0j, dtype=jnp.complex128))
-        freq_block = min(_HEAD_WING_FREQUENCY_BLOCK, int(n_omega))
+        freq_block = min(_HEAD_WING_FREQUENCY_BLOCK, n_omega)
         from runtime.padding import padded_axis
         n_omega_padded = padded_axis(
-            int(n_omega), freq_block,
+            n_omega, freq_block,
             name="face head response frequency carrier").carrier
-        freq_pad = n_omega_padded - int(n_omega)
+        freq_pad = n_omega_padded - n_omega
         z_blocks = jnp.pad(
             z, (0, freq_pad),
             constant_values=jnp.asarray(1.0j, dtype=jnp.complex128),
         ).reshape(-1, freq_block)
         inv_z_blocks = jnp.pad(inv_z, (0, freq_pad)).reshape(-1, freq_block)
-
-        def _weighted_stack(contract):
-            """Stream omega in bounded blocks of the local pair tile."""
-            def _step(_carry, node):
-                z_block, inv_z_block = node
-                weight = _head_wing_interband_weight(
-                    dE[None], f_diff[None],
-                    z_block[:, None, None, None], pref_inter,
-                    transition[None],
-                )
-                if include_surface:
-                    weight = weight * keep[None] - (
-                        pref_surface * inv_z_block[:, None, None, None]
-                        * surface_pair[None])
-                return _carry, contract(weight)
-            _, blocks = jax.lax.scan(
-                _step, None, (z_blocks, inv_z_blocks), unroll=1)
-            return blocks
 
         mu_local = int(bra_mun_local.shape[2])
         if int(bra_nmu_local.shape[-1]) != mu_local:
@@ -2022,18 +2014,10 @@ def _head_wing_kernel_face(
                 "head wing kernel: psi_mun/psi_nmu local mu tiles differ "
                 f"({mu_local} vs {int(bra_nmu_local.shape[-1])}); the pair-tile "
                 "contraction needs one mu partition on X and Y.")
-        # Blocks read the faces in place: the last one is clamped to end at
-        # mu_local and rewrites its overlap with the same rows (no padded
-        # face copies).
         mu_block_ = min(int(mu_block), mu_local)
         n_blocks = -(-mu_local // mu_block_)
         p_side = int(mesh.shape[ax_x])
 
-        # 2-D ring circulation (ppermute, zero all_gather, O(mu_block) per rank):
-        # At ring step s (0..p-1), rank (x, y) holds the endpoint blocks for
-        # mu owner r = (x + y - s) % p with its own resident (band_x, band_y)
-        # tile, adds its partial into a packet circulating along scatter_axis,
-        # unaligns each finished packet to its mu owner, and sums over sum_axis.
         align_x = [(r * p_side + y, ((r - y) % p_side) * p_side + y)
                    for r in range(p_side) for y in range(p_side)]
         align_y = [(x * p_side + r, x * p_side + ((r - x) % p_side))
@@ -2046,6 +2030,8 @@ def _head_wing_kernel_face(
                      for x in range(p_side) for y in range(p_side)]
         unalign_y = [(x * p_side + y, x * p_side + ((x + y) % p_side))
                      for x in range(p_side) for y in range(p_side)]
+        swap_xy = [(x * p_side + y, y * p_side + x)
+                   for x in range(p_side) for y in range(p_side)]
         shift_p1 = [(i, (i + 1) % p_side) for i in range(p_side)]
 
         def _block(a, start, axis, transpose_nmu=False):
@@ -2056,96 +2042,171 @@ def _head_wing_kernel_face(
         def _align(t, perm):
             return t if p_side == 1 else jax.lax.ppermute(t, (ax_x, ax_y), perm)
 
-        def _contract_weighted(t_w, t_anti_w, bra_x, ket_y, bra_y=None, ket_x=None, *, left: bool):
-            # t_w / t_anti_w: (freq_block, n_vertex, nk, nbx, nby), hoisted once per
-            # frequency block outside both the centroid-block and 2-D ring loops.
-            bra_a = jnp.conj(bra_x) if left else bra_x
-            ket_ya = ket_y if left else jnp.conj(ket_y)
-            bra_ya = (jnp.conj(bra_y) if left else bra_y) if use_anti else None
-            ket_xa = ((ket_x if left else jnp.conj(ket_x))
-                      if (use_anti and ket_x is not None) else None)
+        v_conj = jnp.conj(v_local)
+        ns = int(bra_mun_local.shape[1])
+        fv = freq_block * n_vertex
 
-            def _one_frequency(_carry, node):
-                t_f, ta_f = node
-                items = []
-                for a in range(n_vertex):
-                    u = jnp.einsum("ksmi,kij->ksmj", bra_a, t_f[a])
-                    u_anti = (jnp.einsum("ksmi,kji->ksmj", bra_ya, ta_f[a])
-                              if use_anti else None)
-                    items.append(_k_sum(u, ket_ya, u_anti, ket_xa))
-                return _carry, jnp.stack(items, axis=0 if left else -1)
+        def _contract_fv(bra_a, ket_a, t_f):
+            """Fused ``(freq_block * n_vertex)`` batched GEMM, contracting the wider band axis first."""
+            # bra_a: (nk, ns, mu_block_, bi), ket_a: (nk, ns, mu_block_, bj), t_f: (fb, nv, nk, bi, bj)
+            bi, bj = int(bra_a.shape[-1]), int(ket_a.shape[-1])
+            if bi <= bj:
+                t_mat = jnp.transpose(t_f, (2, 0, 1, 3, 4)).reshape(nk, fv * bi, bj)
+                k_mat = jnp.transpose(ket_a, (0, 3, 1, 2)).reshape(nk, bj, ns * mu_block_)
+                u = jnp.matmul(t_mat, k_mat).reshape(nk, fv, bi, ns, mu_block_)
+                km = jnp.einsum("ksmi,kfism->fkm", bra_a, u)
+            else:
+                b_mat = bra_a.reshape(nk, ns * mu_block_, bi)
+                t_mat = jnp.transpose(t_f, (2, 3, 0, 1, 4)).reshape(nk, bi, fv * bj)
+                u = jnp.matmul(b_mat, t_mat).reshape(nk, ns, mu_block_, fv, bj)
+                km = jnp.einsum("ksmfj,ksmj->fkm", u, ket_a)
+            return km  # (fv, nk, mu_block_)
 
-            _, out = jax.lax.scan(
-                _one_frequency, None,
-                (t_w, t_anti_w if use_anti else t_w), unroll=1)
+        def _reduce_k(km, km_anti=None):
+            if not classes:
+                return jnp.sum(km, axis=1)[:, None, :]  # (fv, 1, mu_block_)
+            out = jnp.einsum("ck,fkm->fcm", class_u, km)
+            if km_anti is not None:
+                out = out + jnp.einsum("ck,fkm->fcm", class_a, km_anti)
             return out
 
-        def _pass(t_w, t_anti_w, bra, ket, axis, transpose_nmu, perm_x, perm_y, left,
-                  scatter_axis, sum_axis, unalign_perm, out_shape, dim):
-            """One wing for one frequency block: per centroid block, circulate endpoints in
-            a 2-D ring (O(mu_block) per rank) reusing the hoisted ``v_local * weight``."""
-            blk_shape = list(out_shape)
-            blk_shape[dim] = mu_block_
-            blk_shape = tuple(blk_shape)
+        def _freq_weights(z_block, inv_z_block):
+            weight = _head_wing_interband_weight(
+                dE[None], f_diff[None], z_block[:, None, None, None],
+                pref_inter, transition[None])
+            if include_surface:
+                weight = weight * keep[None] - (
+                    pref_surface * inv_z_block[:, None, None, None] * surface_pair[None])
+            return weight
 
-            def _block_step(acc, blk):
+        def _eval_freq_stack(bx, ky, by, kx, *, mode: str):
+            """Inner scan over frequency blocks for fixed ring endpoints."""
+            need_y = mode in ("y", "yz")
+            need_z = mode in ("z", "yz")
+            bx_c = jnp.conj(bx) if need_y else None
+            ky_c = jnp.conj(ky) if need_z else None
+            by_c = jnp.conj(by) if (use_anti and need_y) else None
+            kx_c = jnp.conj(kx) if (use_anti and need_z) else None
+
+            def _fstep(_, node):
+                w = _freq_weights(*node)
+                tc = v_conj[None] * w[:, None] if (need_y or use_anti) else None
+                tb = v_local[None] * w[:, None] if (need_z or use_anti) else None
+                if need_y:
+                    km_y = _contract_fv(bx_c, ky, tc)
+                    km_ya = _contract_fv(by_c, kx, jnp.swapaxes(tb, -1, -2)) if use_anti else None
+                    y_fb = _reduce_k(km_y, km_ya).reshape(freq_block, n_vertex, n_class, mu_block_)
+                if need_z:
+                    km_z = _contract_fv(bx, ky_c, tb)
+                    km_za = _contract_fv(by, kx_c, jnp.swapaxes(tc, -1, -2)) if use_anti else None
+                    z_fb = jnp.moveaxis(
+                        _reduce_k(km_z, km_za).reshape(freq_block, n_vertex, n_class, mu_block_),
+                        1, -1)  # (freq_block, n_class, mu_block_, n_vertex)
+                if mode == "yz":
+                    return None, (y_fb, z_fb)
+                return None, y_fb if need_y else z_fb
+
+            _, out = jax.lax.scan(_fstep, None, (z_blocks, inv_z_blocks), unroll=1)
+            if mode == "yz":
+                return (out[0].reshape(n_omega_padded, n_vertex, n_class, mu_block_),
+                        out[1].reshape(n_omega_padded, n_class, mu_block_, n_vertex))
+            if need_y:
+                return out.reshape(n_omega_padded, n_vertex, n_class, mu_block_)
+            return out.reshape(n_omega_padded, n_class, mu_block_, n_vertex)
+
+        def _ring_pass(load_ends, *, mode: str, scatter_axis, sum_axis, unalign_perm):
+            """Outer ``(mu_block, 2-D ring)`` pass with frequency scan inside."""
+            dual = (mode == "yz")
+            y_sh = (n_omega_padded, n_vertex, n_class, mu_local)
+            z_sh = (n_omega_padded, n_class, mu_local, n_vertex)
+            y_bsh = (n_omega_padded, n_vertex, n_class, mu_block_)
+            z_bsh = (n_omega_padded, n_class, mu_block_, n_vertex)
+            if dual:
+                init_out = (jnp.zeros(y_sh, jnp.complex128), jnp.zeros(z_sh, jnp.complex128))
+            else:
+                init_out = jnp.zeros(y_sh if mode == "y" else z_sh, jnp.complex128)
+
+            def _blk_step(acc, blk):
                 start = jnp.minimum(blk * mu_block_, mu_local - mu_block_)
-                bra_b = _block(bra, start, axis, transpose_nmu)
-                ket_b = _block(ket, start, axis, transpose_nmu)
-                bx0 = _align(bra_b, perm_x)
-                ky0 = _align(ket_b, perm_y)
-                by0 = _align(bra_b, perm_y) if use_anti else None
-                kx0 = _align(ket_b, perm_x) if use_anti else None
-
+                bx0, ky0, by0, kx0 = load_ends(start)
                 if p_side == 1:
-                    ends = (bx0, ky0, by0, kx0) if use_anti else (bx0, ky0)
-                    blk_out = _contract_weighted(t_w, t_anti_w, *ends, left=left)
+                    blk_out = _eval_freq_stack(bx0, ky0, by0, kx0, mode=mode)
                 else:
-                    def _ring_step(carry, _):
-                        ring_acc, bx, ky, by, kx = carry
-                        ends = (bx, ky, by, kx) if use_anti else (bx, ky)
-                        part = _contract_weighted(t_w, t_anti_w, *ends, left=left)
-                        ring_acc = jax.lax.ppermute(ring_acc + part, scatter_axis, shift_p1)
+                    def _rstep(carry, _):
+                        r_acc, bx, ky, by, kx = carry
+                        part = _eval_freq_stack(
+                            bx, ky, (ky if same_end else by), (bx if same_end else kx), mode=mode)
+                        if dual:
+                            r_acc = (jax.lax.ppermute(r_acc[0] + part[0], scatter_axis, shift_p1),
+                                     jax.lax.ppermute(r_acc[1] + part[1], scatter_axis, shift_p1))
+                        else:
+                            r_acc = jax.lax.ppermute(r_acc + part, scatter_axis, shift_p1)
                         bx = jax.lax.ppermute(bx, ax_y, shift_p1)
                         ky = jax.lax.ppermute(ky, ax_x, shift_p1)
-                        if use_anti:
+                        if use_anti and not same_end:
                             by = jax.lax.ppermute(by, ax_x, shift_p1)
                             kx = jax.lax.ppermute(kx, ax_y, shift_p1)
-                        return (ring_acc, bx, ky, by, kx), None
+                        return (r_acc, bx, ky, by, kx), None
 
-                    init = (jnp.zeros(blk_shape, jnp.complex128), bx0, ky0, by0, kx0)
-                    (ring_acc, _, _, _, _), _ = jax.lax.scan(
-                        _ring_step, init, None, length=p_side, unroll=1)
-                    blk_out = ordered_psum(
-                        jax.lax.ppermute(ring_acc, (ax_x, ax_y), unalign_perm), sum_axis)
-                return jax.lax.dynamic_update_slice_in_dim(
-                    acc, blk_out, start, axis=dim), None
+                    r_init = ((jnp.zeros(y_bsh, jnp.complex128), jnp.zeros(z_bsh, jnp.complex128))
+                              if dual else jnp.zeros(y_bsh if mode == "y" else z_bsh, jnp.complex128))
+                    by_init = None if (not use_anti or same_end) else by0
+                    kx_init = None if (not use_anti or same_end) else kx0
+                    (r_fin, _, _, _, _), _ = jax.lax.scan(
+                        _rstep, (r_init, bx0, ky0, by_init, kx_init), None, length=p_side, unroll=1)
+                    finish = lambda r: ordered_psum(
+                        jax.lax.ppermute(r, (ax_x, ax_y), unalign_perm), sum_axis)
+                    blk_out = (finish(r_fin[0]), finish(r_fin[1])) if dual else finish(r_fin)
+                if dual:
+                    return (jax.lax.dynamic_update_slice_in_dim(acc[0], blk_out[0], start, axis=3),
+                            jax.lax.dynamic_update_slice_in_dim(acc[1], blk_out[1], start, axis=2)), None
+                dim = 3 if mode == "y" else 2
+                return jax.lax.dynamic_update_slice_in_dim(acc, blk_out, start, axis=dim), None
 
-            acc, _ = jax.lax.scan(
-                _block_step, jnp.zeros(out_shape, jnp.complex128),
-                jnp.arange(n_blocks, dtype=jnp.int32), unroll=1)
-            return acc
+            out, _ = jax.lax.scan(_blk_step, init_out, jnp.arange(n_blocks, dtype=jnp.int32), unroll=1)
+            return out
 
-        v_conj = jnp.conj(v_local)
+        if share_yz:
+            # bra_nmu carries (band_x on 'x', mu on 'y'); ket_mun carries (mu on 'x', band_y on 'y').
+            # Works for arbitrary rectangular (nbx, nby) and shares ONE 2-D ring for both Y and Z!
+            def _load_shared(start):
+                bx0 = _align(_block(bra_nmu_local, start, 3, True), align_y)
+                ky0 = _align(_block(ket_mun_local, start, 2, False), align_x)
+                if not use_anti or same_end:
+                    return bx0, ky0, ky0, bx0
+                by0 = _align(_block(bra_mun_local, start, 2, False), align_x)
+                kx0 = _align(_block(ket_nmu_local, start, 3, True), align_y)
+                return bx0, ky0, by0, kx0
 
-        def _freq_block_passes(weight):
-            # Hoist v_local * weight ONCE per frequency block across BOTH wings,
-            # ALL centroid blocks, and ALL p_side ring steps.
-            t_conj = v_conj[None] * weight[:, None]
-            t_bare = v_local[None] * weight[:, None]
-            y_blk = _pass(
-                t_conj, t_bare if use_anti else None,
-                bra_mun_local, ket_mun_local, 2, False, align_mun_x, align_x, True,
-                ax_x, ax_y, unalign_x, (freq_block, n_vertex, n_class, mu_local), 3)
-            z_blk = _pass(
-                t_bare, t_conj if use_anti else None,
-                bra_nmu_local, ket_nmu_local, 3, True, align_y, align_nmu_y, False,
-                ax_y, ax_x, unalign_y, (freq_block, n_class, mu_local, n_vertex), 2)
-            return y_blk, z_blk
+            Y_x, Z_x = _ring_pass(
+                _load_shared, mode="yz", scatter_axis=ax_x, sum_axis=ax_y, unalign_perm=unalign_x)
+            Z_y = Z_x if p_side == 1 else jax.lax.ppermute(Z_x, (ax_x, ax_y), swap_xy)
+        else:
+            def _load_y(start):
+                bra_b = _block(bra_mun_local, start, 2, False)
+                ket_b = bra_b if same_end else _block(ket_mun_local, start, 2, False)
+                bx0 = _align(bra_b, align_mun_x)
+                ky0 = _align(ket_b, align_x)
+                if not use_anti or same_end:
+                    return bx0, ky0, ky0, bx0
+                return bx0, ky0, _align(bra_b, align_x), _align(ket_b, align_mun_x)
 
-        y_blocks, z_blocks = _weighted_stack(_freq_block_passes)
-        Y_x = y_blocks.reshape(n_omega_padded, n_vertex, n_class, mu_local)[:n_omega]
-        Z_y = z_blocks.reshape(n_omega_padded, n_class, mu_local, n_vertex)[:n_omega]
+            def _load_z(start):
+                bra_b = _block(bra_nmu_local, start, 3, True)
+                ket_b = bra_b if same_end else _block(ket_nmu_local, start, 3, True)
+                bx0 = _align(bra_b, align_y)
+                ky0 = _align(ket_b, align_nmu_y)
+                if not use_anti or same_end:
+                    return bx0, ky0, ky0, bx0
+                return bx0, ky0, _align(bra_b, align_nmu_y), _align(ket_b, align_y)
+
+            Y_x = _ring_pass(
+                _load_y, mode="y", scatter_axis=ax_x, sum_axis=ax_y, unalign_perm=unalign_x)
+            Z_y = _ring_pass(
+                _load_z, mode="z", scatter_axis=ax_y, sum_axis=ax_x, unalign_perm=unalign_y)
+
+        Y_x = Y_x[:n_omega]
+        Z_y = Z_y[:n_omega]
         if not classes:
             return Y_x[:, :, 0], Z_y[:, 0]
         return Y_x, Z_y
@@ -2166,8 +2227,6 @@ def _head_wing_kernel_face(
             P(),
             P(),
             P(),
-        # Metal split: diag velocity (3, nk, nb_full) and Q (3, 3), replicated
-        # like the energies (N_b-class, 24 nk nb_full B; no mu axis).
         ) + ((P(), P()) if include_surface else ())
           + ((P(None, None), P(None, None)) if classes else ()),
         out_specs=((P(None, None, "x"), P(None, "y", None)) if not classes
@@ -2210,50 +2269,6 @@ def static_head_wings_host(response, mesh: Mesh):
     return {"S_direct": np.asarray(S, dtype=np.complex128),
             "L": np.asarray(L, dtype=np.complex128),
             "R": np.asarray(R, dtype=np.complex128)}
-
-
-def _pad_head_band_manifold_to(v, e, f, surface, *, mesh: Mesh, width: int):
-    """Like ``_pad_head_band_manifold`` but pads to an EXPLICIT ``width``
-    rather than inferring one from ``v``'s own current extent.
-
-    The face wing kernel's contracted operand (``psi_mun``/``psi_nmu``) is
-    NOT legally sliceable to an arbitrary logical window (obstacle #3: a
-    face-sharded band axis need not be mesh-divisible at that boundary),
-    so the kernel contracts ``v``'s pair tiles against the faces' own band
-    tiles at the full stored ``nb_full`` width.  ``v``/
-    ``e``/``f``/``surface`` must therefore be embedded in that SAME width
-    (zero beyond the physical ``[b0,b4)`` extent — safe, since every
-    consumer masks on ``nb_logical``, never on ``v``'s own shape) rather
-    than the smaller chi0-only padding ``_pad_head_band_manifold`` does
-    for the legacy kernel.  ``nb_full`` is already mesh-divisible by
-    construction of the two-face carrier, so no further rounding is
-    needed here.
-
-    Also fixes the v-sharding-commit defect of the legacy path: every
-    returned array goes
-    through the canonical process-local placement helper onto its declared
-    mesh sharding before any kernel sees it, so a foreign
-    ``SingleDeviceSharding`` operand never reaches this kernel's
-    ``shard_map``.
-    """
-    nb = int(v.shape[-1])
-    if width < nb:
-        raise ValueError(
-            f"_pad_head_band_manifold_to: width={width} smaller than v's "
-            f"own extent {nb}")
-    pad = width - nb
-    if pad:
-        v = jnp.pad(v, ((0, 0), (0, 0), (0, pad), (0, pad)))
-        e = jnp.pad(e, ((0, 0), (0, pad)))
-        f = jnp.pad(f, ((0, 0), (0, pad)))
-        surface = jnp.pad(surface, ((0, 0), (0, pad)))
-    v = device_put_process_local(
-        v, NamedSharding(mesh, P(None, None, "x", "y")))
-    e = device_put_process_local(e, NamedSharding(mesh, P(None, None)))
-    f = device_put_process_local(f, NamedSharding(mesh, P(None, None)))
-    surface = device_put_process_local(
-        surface, NamedSharding(mesh, P(None, None)))
-    return v, e, f, surface
 
 
 def head_wings_sharded(
@@ -2442,8 +2457,8 @@ def _head_wings_sharded_face(
     if surface.shape != e.shape:
         raise ValueError(
             f"surface_weight_kn shape {surface.shape} does not match {e.shape}.")
-    v, e, f, surface = _pad_head_band_manifold_to(
-        v, e, f, surface, mesh=mesh, width=nb_full)
+    v, e, f, surface = _pad_head_band_manifold(
+        v, e, f, surface, mesh=mesh, width=nb_full, place_tables=True)
     split_args = ()
     if include_surface:
         if int(v.shape[0]) != 3:
@@ -2468,23 +2483,87 @@ def _head_wings_sharded_face(
             np.where(mask, _classes.counts, 0.0).astype(np.complex128), rep)
             for mask in (~anti, anti))
     with_anti = _classes is not None and bool(np.any(_classes.antiunitary))
+    same_end = bra_wfns is ket_wfns
+    n_occ_hi, n_unocc_lo = _active_occupation_windows(
+        f, int(nb_logical), surface if include_surface else None)
+    ax_x, ax_y = _mesh_xy(mesh)
+    p_side = int(mesh.shape[ax_x])
+    n_classes = 0 if _classes is None else int(_classes.ops.size)
+    mu_tot = int(bra_wfns.psi_mun.shape[2])
+    n_omega_i = int(omega.shape[0])
+    n_vert_i = int(v.shape[0])
+    if n_occ_hi == 0 or n_unocc_lo >= int(nb_logical):
+        y_sh = ((n_omega_i, n_vert_i, mu_tot) if not n_classes
+                else (n_omega_i, n_vert_i, n_classes, mu_tot))
+        z_sh = ((n_omega_i, mu_tot, n_vert_i) if not n_classes
+                else (n_omega_i, n_classes, mu_tot, n_vert_i))
+        y_spec = P(None, None, "x") if not n_classes else P(None, None, None, "x")
+        z_spec = P(None, "y", None) if not n_classes else P(None, None, "y", None)
+        return (jax.jit(lambda: jnp.zeros(y_sh, jnp.complex128),
+                        out_shardings=NamedSharding(mesh, y_spec))(),
+                jax.jit(lambda: jnp.zeros(z_sh, jnp.complex128),
+                        out_shardings=NamedSharding(mesh, z_spec))())
+    from runtime.padding import padded_axis
+    n_occ_pad = padded_axis(n_occ_hi, p_side, name="head occ bands").carrier
+    n_unocc_len = int(nb_logical) - n_unocc_lo
+    n_unocc_pad = padded_axis(n_unocc_len, p_side, name="head unocc bands").carrier
+    pref_inter_a = jnp.asarray(pref_inter, dtype=jnp.complex128)
+    pref_surface_a = jnp.asarray(pref_surface, dtype=jnp.complex128)
+    eta_a = jnp.asarray(float(eta_ry), dtype=jnp.float64)
+    mu_loc = -(-mu_tot // p_side)
+    n_ends_ring = 2 if (not with_anti or same_end) else 4
+    if 2 * n_occ_pad * n_unocc_pad < nb_full * nb_full:
+        from common.wfn_layout import psi_specs
+        nmu_spec, mun_spec = psi_specs(wfns.layout)
+        # Slice active (occ, unocc) and (unocc, occ) rectangles for 5-10x FLOP reduction
+        # and balanced 2-D mesh work; mask Fermi-surface overlap once on the second rect.
+        sl_nmu_o = _band_window_slicer(mesh, nmu_spec, 1, 0, n_occ_hi, n_occ_pad)
+        sl_nmu_u = _band_window_slicer(mesh, nmu_spec, 1, n_unocc_lo, n_unocc_len, n_unocc_pad)
+        sl_mun_o = _band_window_slicer(mesh, mun_spec, 3, 0, n_occ_hi, n_occ_pad)
+        sl_mun_u = _band_window_slicer(mesh, mun_spec, 3, n_unocc_lo, n_unocc_len, n_unocc_pad)
+        v_ou = _v_window_slicer(mesh, 0, n_occ_hi, n_occ_pad, n_unocc_lo, n_unocc_len, n_unocc_pad)(v)
+        v_uo = _v_window_slicer(mesh, n_unocc_lo, n_unocc_len, n_unocc_pad, 0, n_occ_hi, n_occ_pad)(v)
+        bn_o, bn_u = sl_nmu_o(bra_wfns.psi_nmu), sl_nmu_u(bra_wfns.psi_nmu)
+        bm_o, bm_u = sl_mun_o(bra_wfns.psi_mun), sl_mun_u(bra_wfns.psi_mun)
+        if same_end:
+            kn_o, kn_u, km_o, km_u = bn_o, bn_u, bm_o, bm_u
+        else:
+            kn_o, kn_u = sl_nmu_o(ket_wfns.psi_nmu), sl_nmu_u(ket_wfns.psi_nmu)
+            km_o, km_u = sl_mun_o(ket_wfns.psi_mun), sl_mun_u(ket_wfns.psi_mun)
+        mu_block = head_wing_mu_block(
+            mu_local=mu_loc, nk=int(bra_wfns.psi_mun.shape[0]),
+            ns=int(bra_wfns.psi_mun.shape[1]),
+            nb_full=max(n_occ_pad, n_unocc_pad), n_ends=n_ends_ring)
+        ex_box = ((n_unocc_lo, n_occ_hi, n_unocc_lo, n_occ_hi)
+                  if n_unocc_lo < n_occ_hi else None)
+        k_ou = _head_wing_kernel(
+            mesh, nb_logical=int(nb_logical), include_surface=bool(include_surface),
+            mu_block=mu_block, layout=wfns.layout, classes=n_classes, anti=with_anti,
+            x_window=(0, n_occ_hi), y_window=(n_unocc_lo, int(nb_logical)),
+            share_yz_ring=True, same_endpoints=same_end)
+        k_uo = _head_wing_kernel(
+            mesh, nb_logical=int(nb_logical), include_surface=bool(include_surface),
+            mu_block=mu_block, layout=wfns.layout, classes=n_classes, anti=with_anti,
+            x_window=(n_unocc_lo, int(nb_logical)), y_window=(0, n_occ_hi),
+            exclude_box=ex_box, share_yz_ring=True, same_endpoints=same_end)
+        Y1, Z1 = k_ou(v_ou, bm_u, km_u, bn_o, kn_o, e, f, surface, omega,
+                      pref_inter_a, pref_surface_a, eta_a, *split_args, *class_args)
+        Y2, Z2 = k_uo(v_uo, bm_o, km_o, bn_u, kn_u, e, f, surface, omega,
+                      pref_inter_a, pref_surface_a, eta_a, *split_args, *class_args)
+        return Y1 + Y2, Z1 + Z2
     mu_block = head_wing_mu_block(
-        mu_local=-(-int(bra_wfns.psi_mun.shape[2]) // int(mesh.shape[_mesh_xy(mesh)[0]])),
-        nk=int(bra_wfns.psi_mun.shape[0]), ns=int(bra_wfns.psi_mun.shape[1]),
-        nb_full=nb_full, n_ends=4 if with_anti else 2)
+        mu_local=mu_loc, nk=int(bra_wfns.psi_mun.shape[0]),
+        ns=int(bra_wfns.psi_mun.shape[1]), nb_full=nb_full, n_ends=n_ends_ring)
     return _head_wing_kernel(
         mesh, nb_logical=int(nb_logical),
         include_surface=bool(include_surface), mu_block=mu_block, layout=wfns.layout,
-        classes=0 if _classes is None else int(_classes.ops.size),
-        anti=with_anti)(
+        classes=n_classes, anti=with_anti,
+        share_yz_ring=True, same_endpoints=same_end)(
             v, bra_wfns.psi_mun, ket_wfns.psi_mun,
             bra_wfns.psi_nmu, ket_wfns.psi_nmu,
             e, f, surface, omega,
-            jnp.asarray(pref_inter, dtype=jnp.complex128),
-            jnp.asarray(pref_surface, dtype=jnp.complex128),
-            jnp.asarray(float(eta_ry), dtype=jnp.float64),
-            *split_args,
-            *class_args,
+            pref_inter_a, pref_surface_a, eta_a,
+            *split_args, *class_args,
         )
 
 
@@ -3461,18 +3540,60 @@ def head_s_tensor_sharded(
     if metal_split:
         d_x, d_y, moment = pair_split.operands(v)
         split = (d_x, d_y, surface, surface, moment)
-    interband = _s_tensor_kernel(mesh, nb_logical=int(nb_logical),
-                                 metal_split=metal_split)(
-        v,
-        e,
-        e,
-        f,
-        f,
-        omega,
-        jnp.asarray(pref, dtype=jnp.complex128),
-        jnp.asarray(float(eta_ry), dtype=jnp.float64),
-        *split,
-    )
+    n_occ_hi, n_unocc_lo = _active_occupation_windows(
+        f, int(nb_logical), surface if include_surface else None)
+    ax_x, ax_y = _mesh_xy(mesh)
+    px, py = int(mesh.shape[ax_x]), int(mesh.shape[ax_y])
+    nb_full_s = int(v.shape[2])
+    pref_a = jnp.asarray(pref, dtype=jnp.complex128)
+    eta_a = jnp.asarray(float(eta_ry), dtype=jnp.float64)
+    if n_occ_hi == 0 or n_unocc_lo >= int(nb_logical):
+        interband = jnp.zeros((int(omega.shape[0]), int(v.shape[0]), int(v.shape[0])), jnp.complex128)
+    else:
+        from runtime.padding import padded_axis
+        n_occ_pad_x = padded_axis(n_occ_hi, px, name="head S occ x").carrier
+        n_occ_pad_y = padded_axis(n_occ_hi, py, name="head S occ y").carrier
+        n_unocc_len = int(nb_logical) - n_unocc_lo
+        n_unocc_pad_x = padded_axis(n_unocc_len, px, name="head S unocc x").carrier
+        n_unocc_pad_y = padded_axis(n_unocc_len, py, name="head S unocc y").carrier
+        if (n_occ_pad_x * n_unocc_pad_y + n_unocc_pad_x * n_occ_pad_y) < nb_full_s * nb_full_s:
+            e_np = np.asarray(jax.device_get(e), dtype=np.float64)
+            ex_box = ((n_unocc_lo, n_occ_hi, n_unocc_lo, n_occ_hi)
+                      if n_unocc_lo < n_occ_hi else None)
+
+            def _run_s_rect(x0, x1, x_pad, y0, y1, y_pad, ex_b):
+                # Skip rectangle if dE = e_x - e_y < TOL_DEGENERACY_RY everywhere (sorted insulator occ x unocc).
+                if np.all(np.max(e_np[:, x0:x1], axis=1) - np.min(e_np[:, y0:y1], axis=1) < TOL_DEGENERACY_RY):
+                    return None
+                v_r = _v_window_slicer(mesh, x0, x1 - x0, x_pad, y0, y1 - y0, y_pad)(v)
+                sl_x = _band_window_slicer(mesh, P(None, "x"), 1, x0, x1 - x0, x_pad)
+                sl_y = _band_window_slicer(mesh, P(None, "y"), 1, y0, y1 - y0, y_pad)
+                sp_r = ()
+                if metal_split:
+                    sp_r = (
+                        _band_window_slicer(mesh, P(None, None, "x"), 2, x0, x1 - x0, x_pad)(d_x),
+                        _band_window_slicer(mesh, P(None, None, "y"), 2, y0, y1 - y0, y_pad)(d_y),
+                        sl_x(surface), sl_y(surface), moment,
+                    )
+                return _s_tensor_kernel(
+                    mesh, nb_logical=int(nb_logical), metal_split=metal_split,
+                    x_window=(x0, x1), y_window=(y0, y1), exclude_box=ex_b)(
+                        v_r, sl_x(e), sl_y(e), sl_x(f), sl_y(f), omega, pref_a, eta_a, *sp_r)
+
+            s1 = _run_s_rect(0, n_occ_hi, n_occ_pad_x, n_unocc_lo, int(nb_logical), n_unocc_pad_y, None)
+            s2 = _run_s_rect(n_unocc_lo, int(nb_logical), n_unocc_pad_x, 0, n_occ_hi, n_occ_pad_y, ex_box)
+            if s1 is None and s2 is None:
+                interband = jnp.zeros((int(omega.shape[0]), int(v.shape[0]), int(v.shape[0])), jnp.complex128)
+            elif s1 is None:
+                interband = s2
+            elif s2 is None:
+                interband = s1
+            else:
+                interband = s1 + s2
+        else:
+            interband = _s_tensor_kernel(
+                mesh, nb_logical=int(nb_logical), metal_split=metal_split)(
+                    v, e, e, f, f, omega, pref_a, eta_a, *split)
     if not include_surface:
         return interband
     if int(v.shape[0]) != 3:

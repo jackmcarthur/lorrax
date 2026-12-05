@@ -202,12 +202,20 @@ def test_byte_driven_routing_local_batch_qp_fastpath_qc_tables_and_pruning(mesh2
             assert pm.plan("eigh", mesh2x2, backend="auto", n=6144, budget_bytes=32 << 30, batched_route="auto").stack_route((1, 6144, 6144), np.complex128).route == ed
             assert pm.plan("eigh", mesh2x2, backend="auto", n=12000, budget_bytes=10 << 30, batched_route="auto").stack_route((4, 12000, 12000), np.complex128).route == ed
 
-    # 2. gflat_memory_model budget-invariant tiles & no orbit splitting
+    # 2. gflat_memory_model budget-invariant tiles above ceiling, decoupled Stage-0/1 & no orbit splitting
     m_gf = SimpleNamespace(nk_tot=64, nspinor=2, n_rmu=1104, n_rmu_padded=1104, fft_grid=(36, 36, 36))
     kw_gf = dict(meta=m_gf, mesh_xy=mesh2x2, n_q_selected=10, ngkmax=4000, psi_ngkmax=2000, fit_nb=200, n_col=400, n_s=36, n_parent=10, orbit_width=12, factor_on_face=True)
     ps = [gmm.plan_zeta_route_g(budget_gb=gb, **kw_gf) for gb in (28.0, 31.58, 40.0, 80.0)]
-    assert len({(p.b, p.n_batch, p.r_sub, p.c_out, p.n_blk, p.g_tile) for p in ps}) == 1 and ps[0].b >= 48
+    assert (ps[2].b, ps[2].n_batch, ps[2].r_sub, ps[2].c_out, ps[2].n_blk, ps[2].g_tile) == (ps[3].b, ps[3].n_batch, ps[3].r_sub, ps[3].c_out, ps[3].n_blk, ps[3].g_tile)
+    assert all(p.b >= 48 and p.n_batch == 1 for p in ps) and ps[0].c_out <= ps[1].c_out <= ps[2].c_out
     assert gmm.plan_zeta_route_g(budget_gb=28.0, **{**kw_gf, "orbit_width": 48}).b >= 192
+    # 148-atom scaling check (N=3264, N_mu=20016, orbit_width=6, P=16, 80 GB A100): <= 53 batches, <= 55 GB
+    mesh4x4 = SimpleNamespace(shape={"x": 4, "y": 4}, size=16)
+    m_148 = SimpleNamespace(nk_tot=12, nspinor=2, n_rmu=19998, n_rmu_padded=20016, fft_grid=(128, 128, 250))
+    p_148 = gmm.plan_zeta_route_g(meta=m_148, mesh_xy=mesh4x4, n_q_selected=7, ngkmax=229376, psi_ngkmax=114688, fit_nb=3264, n_col=128, n_s=128, n_parent=7, orbit_width=6, budget_gb=80.0, factor_on_face=True)
+    p_148_eq = gmm.plan_zeta_route_g(meta=m_148, mesh_xy=mesh4x4, n_q_selected=7, ngkmax=229376, psi_ngkmax=114688, fit_nb=3264, n_col=128, n_s=128, n_parent=7, orbit_width=6, budget_gb=80.0, factor_on_face=True, equal_windows=True)
+    assert p_148.n_batch <= 53 and p_148.hwm_bytes <= 55e9 and p_148.c_out >= 3
+    assert p_148_eq.n_batch < p_148.n_batch and p_148_eq.hwm_bytes <= 55e9
 
     # 3. response_bank local-batch Dyson/slope/moments (zero all-gather) + tangential_reduction zero face_matmul
     rng = np.random.default_rng(17)

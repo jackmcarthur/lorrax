@@ -5,18 +5,14 @@ from distrib_la import mesh_key as _mesh_key
 import time
 from dataclasses import dataclass
 from functools import partial
-from pathlib import Path
-from typing import Callable
 
 import jax
 import jax.numpy as jnp
-import jax.scipy.linalg as jsp_linalg
-from jax.experimental import compilation_cache as jax_compilation_cache
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 import numpy as np
 
-from common import Meta, jax_profile
+from common import jax_profile
 from common.log import get_logger, message
 
 log = get_logger(__name__)
@@ -1784,219 +1780,94 @@ def _get_chi_fractional_contour_kernel_face(
 
 
 # ============================================================================
-# W solve — plan 1 of 2: LOCAL (q-parallel per-q dense LU)
+# Shared symmetric-H Dyson primitives & unified W solve (local / distributed)
 # ============================================================================
 
-def _get_w_solve_fn_local(mesh_xy: Mesh, nq: int, n_rmu: int,
-                          n_rmu_logical: int | None = None):
-    """W = (I - V χ)⁻¹ V via q-parallel shard_map; see docs/theory/bispinor-gw.md#dyson."""
-    from jax import shard_map
+def dyson_sym_wc(h, chi_raw, *, n: int, pref, mm, solve, eye=None):
+    """Symmetric-root Dyson correlation ``W_c = H (I - X)^-1 X H``, ``X = pref * H chi H``.
 
-    n_log = int(n_rmu_logical) if n_rmu_logical is not None else int(n_rmu)
-    if n_log > int(n_rmu):
-        raise ValueError(
-            f"_get_w_solve_fn_local: n_rmu_logical={n_log} exceeds extent {n_rmu}")
-    mu_pad = int(n_rmu) - n_log
-
-    cache_key = ("local", _mesh_key(mesh_xy), nq, n_rmu, n_log)
-    if cache_key in _w_solve_cache:
-        return _w_solve_cache[cache_key]
-
-    q_shard = NamedSharding(mesh_xy, P(('x', 'y'), None, None))
-    # ── W COMES OUT 2-D SHARDED: W_q(μ_X, ν_Y) ────────────────────────
-    # This used to be ``rep_3d = P(None, None, None)`` — a full
-    # all-gather of the whole (nq, μ, μ) stack onto every rank, and the
-    # last replicated O(nq·μ²) object in the production path (scorecard
-    # J.2 #3: nq·μ²·16 per rank, ×2 for the static+probe pair, break-μ
-    # ≈ 4.4 k, re-paid every SC iteration).  Nothing wanted it: every
-    # consumer either is layout-agnostic (sigma_dispatch, sc_iteration,
-    # gw_jax) or immediately re-imposes exactly this layout —
-    # ``symmetry_maps.unfold_isdf_operator`` (P(None,'x','y') in and out),
-    # ``cohsex_sigma._convolve``'s 5-D V_FFT5D_SPEC = P(None,None,None,
-    # 'x','y'), ``ppm_sigma.fit_ppm``'s q_shard, and
-    # ``head_wing_schur`` which literally undid the replication by hand.
-    # The ONLY q-index anywhere is ``screening.py``'s ``W[0]``
-    # hermiticity gate, which is a two-reduction check on one tile.
-    # The distributed plan has always returned P(None,'x','y'), so the
-    # whole downstream chain is already proven on this layout.
-    #
-    # Collective-wise the final constraint changes from an ALL-GATHER
-    # (every rank ends holding nq·μ²·16 B) to an ALL-TO-ALL (nq·μ²·16/P
-    # per rank).  The values are untouched — the shard_map above
-    # computes the same numbers either way and this is pure data
-    # movement — so the change is bit-exact by construction.
-    nat_3d = NamedSharding(mesh_xy, P(None, 'x', 'y'))
-    # Intermediate sharding for the reshard from P(None,'x','y') → q_shard.
-    # Routing through P('x',None,'y') (x parks on nq, y stays on μ₂) lets
-    # SPMD plan it as two single-axis all_to_alls instead of the
-    # "Involuntary full rematerialization" it falls into when asked to
-    # un-shard both x and y on μ simultaneously via a fully replicated
-    # intermediate.  Measured at Si 4×4×4 60Ry (nq=64, μ=1200, 2×2 mesh):
-    #   via a fully replicated P(None,None,None) intermediate:
-    #                          peak 2.95 GB/dev (temp 2.21 GB) — Involuntary Remat
-    #   via P('x',None,'y'): peak 1.11 GB/dev (temp 0.37 GB)  -- 62% reduction
-    reshard_mid = NamedSharding(mesh_xy, P('x', None, 'y'))
-    q_spec = P(('x', 'y'), None, None)
-
-    # ``chi_flat`` is donated (position 1): the caller releases χ₀ right
-    # after this call (module contract, same as the distributed plan —
-    # the ``del chi0_q_solve`` inside ``screening.py``'s ``W.exec``
-    # timing block).  ``V_flat`` is NOT donated — V is reused
-    # by COHSEX Σ_SX, Σ_COH, Σ_X and the PPM fit's Wc = W - V step.
-    @partial(jax.jit, donate_argnums=(1,))
-    def _solve_w(V_flat: jax.Array, chi_flat: jax.Array, pref: jax.Array) -> jax.Array:
-        """V_flat, chi_flat: (nq, μ, μ).  Returns W: (nq, μ, μ)."""
-        nq_local = V_flat.shape[0]
-        n = V_flat.shape[1]
-        chi_scaled = pref * chi_flat
-
-        # Pad to device count then reshard to q-parallel
-        from runtime.padding import padded_axis
-        nq_padded = padded_axis(
-            nq_local, mesh_xy, name="local W q carrier",
-            spec=q_spec, axis=0).carrier
-        pad = nq_padded - nq_local
-        V_padded = jnp.pad(V_flat, ((0, pad), (0, 0), (0, 0))) if pad > 0 else V_flat
-        chi_padded = jnp.pad(chi_scaled, ((0, pad), (0, 0), (0, 0))) if pad > 0 else chi_scaled
-        V_q = jax.lax.with_sharding_constraint(
-            jax.lax.with_sharding_constraint(V_padded, reshard_mid), q_shard)
-        chi_q = jax.lax.with_sharding_constraint(
-            jax.lax.with_sharding_constraint(chi_padded, reshard_mid), q_shard)
-
-        def _local_solve(V_local, chi_local):
-            nq_dev = V_local.shape[0]
-
-            def _dyson_log(V_log, chi_log):
-                # Solve at the LOGICAL μ extent (see _get_w_solve_fn_local
-                # docstring; slice/zero-refill via solve_at_logical).
-                # V/χ pad rows are exact zeros, so the sliced system IS
-                # the logical Dyson system; the W pad block is exactly
-                # zero (A_pad = I, RHS_pad = 0).
-                A = jnp.eye(n_log, dtype=V_log.dtype) - V_log @ chi_log
-                # distrib_la.local_lu: the original factor + solve below 2^31 bytes; above it the
-                # span-blocked ROCM route (rocBLAS trsm's in-place path is wrong past it).
-                from distrib_la import solve_local
-                return solve_local(A, V_log, native=lambda a, v: jsp_linalg.lu_solve(
-                    jsp_linalg.lu_factor(a), v))
-
-            def solve_one(iq, W_acc):
-                W_row = solve_at_logical(
-                    _dyson_log, n_log, (V_local[iq], chi_local[iq]),
-                    pad_axes=(-2, -1))
-                return jax.lax.dynamic_update_slice(
-                    W_acc, W_row[None, :, :], (iq, 0, 0))
-            return jax.lax.fori_loop(0, nq_dev, solve_one, jnp.zeros_like(V_local))
-
-        W_flat = shard_map(
-            _local_solve, mesh=mesh_xy,
-            in_specs=(q_spec, q_spec), out_specs=q_spec,
-        )(V_q, chi_q)
-
-        if pad > 0:
-            W_flat = W_flat[:nq_local]
-        # Land W on P(None,'x','y') through the SAME single-axis staging the
-        # input reshard uses, in reverse:
-        #     q-parallel [px·py,1,1] -> P('x',None,'y') [px,1,py]
-        #                            -> P(None,'x','y') [1,px,py]
-        # Asking SPMD for the composite in ONE step makes it
-        # replicate-then-partition: MEASURED on a real 2×2 CUDA mesh and on
-        # CPU, `[SPMD] Involuntary full rematerialization ... cannot go from
-        # {devices=[4,1,1]} to {devices=[1,2,2]} ... op_name=
-        # "jit(_solve_w)/shard_map"`, 1 per rank, where the base (replicated)
-        # output produced none.  That transient is the whole nq·μ² object
-        # this change exists to stop materialising, so the staging is
-        # load-bearing, not cosmetic.  Each stage moves ONE mesh axis, which
-        # is a single all_to_all — the same reasoning (and the same
-        # `reshard_mid`) as the 62 %-peak-reduction note above.
-        W_flat = jax.lax.with_sharding_constraint(W_flat, reshard_mid)
-        return jax.lax.with_sharding_constraint(W_flat, nat_3d)
-
-    _w_solve_cache[cache_key] = _solve_w
-    return _solve_w
+    Preserves Hermiticity and low-eigenvalue accuracy on ill-conditioned PSD V
+    (``cond(V) >= 1e8``, 2D slab / q=0 near-zero modes).
+    """
+    x = pref * mm(mm(h, chi_raw), h)
+    ident = jnp.broadcast_to(jnp.eye(n, dtype=h.dtype) if eye is None else eye, x.shape)
+    return mm(mm(h, solve(ident - x, x)), h)
 
 
-# ============================================================================
-# W solve — plan 2 of 2: DISTRIBUTED (2-D-sharded stacked-GEMM backsolve)
-# ============================================================================
+def dyson_sym_pair(h, chi_raw, dchi_raw, *, n: int, pref, mm, solve, eye=None):
+    """``(W_c, dW_c/ds = W (pref dchi) W)`` with ``W = W_c + H H``."""
+    wc = dyson_sym_wc(h, chi_raw, n=n, pref=pref, mm=mm, solve=solve, eye=eye)
+    w = wc + mm(h, h)
+    return wc, mm(mm(w, pref * dchi_raw), w)
 
-def _get_w_solve_fn_distributed(mesh_xy: Mesh, nq: int, n_rmu: int,
-                                n_rmu_logical: int,
-                                distrib_la_batched_route: str = "batch_reshard",
-                                room: int | None = None):
-    """W = solve(A, V), A = (1 − pref·V·χ₀), everything 2-D sharded; see docs/theory/bispinor-gw.md#dyson."""
+
+def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
+                    mode: str, distrib_la_batched_route: str = "auto",
+                    room: int | None = None):
+    """Unified W = (I - pref·V·χ)⁻¹ V solve on ``P(None,'x','y')`` via ``distrib_la``.
+
+    ``mode='local'`` runs one volume-preserving face↔batch ``all_to_all`` via
+    :func:`distrib_la.local_batch` + :func:`distrib_la.solve_local`; ``mode='distributed'``
+    builds ``A = I - pref·V·χ`` via one batched :func:`distrib_la.panel_matmul` and solves
+    via :func:`distrib_la.plan` (``solve_lu``, ``batched_route``).  Donates ``chi_flat``;
+    never mutates ``V_flat``.  See docs/theory/bispinor-gw.md#dyson.
+    """
     n_ext = int(n_rmu)
     n_log = int(n_rmu_logical)
     if n_log > n_ext:
         raise ValueError(
-            f"_get_w_solve_fn_distributed: n_rmu_logical={n_log} exceeds "
-            f"extent {n_ext}")
-
-    # The local masking closure captures the logical prefix.  Two callers can
-    # legitimately share one padded extent while owning different logical
-    # prefixes (notably scalar charge versus an explicit packed carrier), so
-    # omitting n_log would reuse a closure with the wrong exact-zero mask.
-    # Quantize multi-GiB room budgets into 256 MiB buckets (rounding down) so
-    # free-HBM jitter does not cause cache misses; keep tiny test rooms exact.
+            f"_get_w_solve_fn({mode}): n_rmu_logical={n_log} exceeds extent {n_ext}")
     if room is None:
         room_key = None
     else:
         r = int(room)
         room_key = r if r < (1 << 28) else (r >> 28) << 28
-    cache_key = ("distributed", _mesh_key(mesh_xy), nq, n_ext, n_log,
-                 str(distrib_la_batched_route), room_key)
-    if cache_key in _w_solve_cache:
-        return _w_solve_cache[cache_key]
+    route_key = str(distrib_la_batched_route) if mode == "distributed" else ""
+    cache_key = (mode, _mesh_key(mesh_xy), int(nq), n_ext, n_log, route_key, room_key)
+    hit = _w_solve_cache.get(cache_key)
+    if hit is not None:
+        return hit
+
+    nat = NamedSharding(mesh_xy, P(None, 'x', 'y'))
+
+    if mode == "local":
+        from distrib_la import local_batch, solve_local
+
+        def _local_dyson(V_b, chi_b):
+            eye = jnp.eye(n_log, dtype=V_b.dtype)
+            return solve_at_logical(
+                lambda v, c: solve_local(eye - v @ c, v),
+                n_log, (V_b, chi_b), pad_axes=(-2, -1))
+
+        _run = local_batch(_local_dyson, mesh_xy, out_layout="face")
+
+        @partial(jax.jit, donate_argnums=(1,), out_shardings=nat)
+        def _solve(V_flat: jax.Array, chi_flat: jax.Array, pref: jax.Array) -> jax.Array:
+            return _run(V_flat, pref * chi_flat)
+
+        _w_solve_cache[cache_key] = _solve
+        return _solve
 
     from jax import shard_map
     from ffi import _services
     _services.ensure_on_path()
-    from distrib_la import plan as linalg_plan
-    # House chunking pattern — single source (scorecard AF): one emitted
-    # collective's payload is bounded by LORRAX_COLLECTIVE_CHUNK_MB.
-    # TODO(release): promote _chunk_q/_chunk_log to a public home (e.g.
-    # common/collectives.chunk_q/chunk_log) and import them publicly from
-    # both isdf/core and here — gw physics code should not reach into
-    # another package's underscore-private namespace, and _chunk_log's
-    # module-global dedup set is cross-package shared mutable state with
-    # no public contract (audit fix/zq 2026-07-28, _idx 29; needs an
-    # isdf/core edit, outside this fix's file set).
-    from isdf.core import _chunk_q, _chunk_log
+    from distrib_la import panel_matmul, plan as linalg_plan
 
-    # Every guard fires HERE (vocabulary, platform, capability, process
-    # coverage, mesh geometry — including the 1-D-mesh cusolvermp refusal
-    # — and divisibility) — resolve.py's ladder, with its own messages.
-    # ``distributed`` maps to the platform default (ScaLAPACK on cpu,
-    # cuSOLVERMp on CUDA) in ONE place.  No compensating ``p.is_native``
-    # re-check is needed: an explicit request that cannot be honored
-    # raises at resolve time (the former silent 1-D-mesh degenerate-to-
-    # native was removed; audit fix/zq 2026-07-28), so a returned plan is
-    # always the distributed backend it names.
-    # ``room`` (the plan's bytes per rank beside the faces, _dyson_route) caps
-    # the leg's size route: one_device only where one whole system fits it.
     p = linalg_plan(
         "solve_lu", mesh_xy, backend="distributed", n=n_ext,
         batched_route=distrib_la_batched_route, budget_bytes=room_key)
-
-    px = int(mesh_xy.shape['x'])
-    py = int(mesh_xy.shape['y'])
-    nat = NamedSharding(mesh_xy, P(None, 'x', 'y'))
+    px, py = int(mesh_xy.shape['x']), int(mesh_xy.shape['y'])
+    tile_bytes = 16 * max((n_ext // px) * (n_ext // py), n_ext // px + n_ext // py)
 
     def _logical_tile(A_loc):
-        """Zero the nonphysical rows/columns of one distributed μ tile."""
+        if n_log == n_ext:
+            return A_loc
         i0 = jax.lax.axis_index('x') * (n_ext // px)
         j0 = jax.lax.axis_index('y') * (n_ext // py)
         logical = jnp.logical_and(
             i0 + jnp.arange(n_ext // px)[:, None] < n_log,
             j0 + jnp.arange(n_ext // py)[None, :] < n_log)
-        return jnp.where(logical[None, :, :], A_loc,
-                         jnp.zeros((), dtype=A_loc.dtype))
-
-    # Replacement workspace never grows into a full row/column: the pair
-    # of operand panels shares one face-sized slot, with a one-column floor
-    # for degenerate tiny tiles. The q planner bounds this same live slot.
-    per_q_panel_bytes = 16 * max((n_ext // px) * (n_ext // py),
-                                 n_ext // px + n_ext // py)
-    per_q_coll = per_q_panel_bytes
+        return jnp.where(logical[None, :, :], A_loc, jnp.zeros((), dtype=A_loc.dtype))
 
     @partial(shard_map, mesh=mesh_xy, in_specs=P(None, 'x', 'y'),
              out_specs=P(None, 'x', 'y'), check_vma=False)
@@ -2013,62 +1884,22 @@ def _get_w_solve_fn_distributed(mesh_xy: Mesh, nq: int, n_rmu: int,
             j0 + jnp.arange(n_ext // py)[None, :]).astype(prod.dtype)
         return eye_tile[None, :, :] - prod
 
-    def _a_local(V, chi):
-        from distrib_la import panel_matmul
-        # A = I - V chi. Mask both operands before any communication;
-        # poisoned padding cannot enter physical rows through the product.
-        prod = panel_matmul(_mask_face(V), _mask_face(chi), mesh=mesh_xy,
-                            panel_bytes=V.shape[0] * per_q_panel_bytes)
-        return _identity_minus(prod)
+    @partial(jax.jit, donate_argnums=(1,), out_shardings=(nat, nat))
+    def _prepare_ab(V_flat, chi_flat, pref):
+        V_m = _mask_face(V_flat)
+        chi_m = _mask_face(pref * chi_flat)
+        panel_cap = max(tile_bytes, min(int(V_flat.shape[0]) * tile_bytes, 256 << 20))
+        prod = panel_matmul(V_m, chi_m, mesh=mesh_xy, panel_bytes=panel_cap)
+        # Fresh RHS buffer (never alias caller's V_flat — p.batched donates A & B).
+        B = jnp.copy(V_m) if n_log == n_ext else V_m
+        return _identity_minus(prod), B
 
-    @partial(jax.jit, donate_argnums=(2,), out_shardings=nat)
-    def _a_chunk(V_blk, chi_blk, A_acc, q0):
-        return jax.lax.dynamic_update_slice(
-            A_acc, _a_local(V_blk, chi_blk), (q0, 0, 0))
+    def _solve_dist(V_flat: jax.Array, chi_flat: jax.Array, pref: jax.Array) -> jax.Array:
+        A, B = _prepare_ab(V_flat, chi_flat, pref)
+        return p.batched(A, B)
 
-    # χ is donated here (module contract: the caller releases χ₀ after
-    # solve_w — see screening.py's ``del chi0_q_solve``).
-    @partial(jax.jit, donate_argnums=(0,), out_shardings=nat)
-    def _scale(c, pref):
-        return pref * c
-    _zeros_like = jax.jit(jnp.zeros_like, out_shardings=nat)
-    # RHS must be a FRESH buffer, never an alias of the caller's V —
-    # the FFI backsolve DONATES both operands (DONATES in
-    # docs/services/distrib_la/api.md) and V is still needed by Σ_SX/Σ_COH/Σ_X and the
-    # PPM fit's Wc = W − V.
-    @partial(shard_map, mesh=mesh_xy, in_specs=P(None, 'x', 'y'),
-             out_specs=P(None, 'x', 'y'), check_vma=False)
-    def _zero_pad_rhs_local(V_loc):
-        return _logical_tile(V_loc)
-
-    # This remains a fresh RHS buffer (V is not donated), but unlike a plain
-    # copy it also makes the identity-embedded system's zero pad exact.
-    _copy_zero_pad = jax.jit(_zero_pad_rhs_local, out_shardings=nat)
-
-    def _solve_w_dist(V_flat: jax.Array, chi_flat: jax.Array,
-                      pref: jax.Array) -> jax.Array:
-        """V_flat, chi_flat: (nq, μ, μ) at P(None,'x','y').  Returns W
-        (nq, μ, μ) at P(None,'x','y').  chi_flat's buffer is consumed."""
-        nq_local = int(V_flat.shape[0])
-        qb = _chunk_q(nq_local, per_q_coll)
-        _chunk_log('W Dyson A-build (GEMM)', nq_local, qb, per_q_coll)
-        chi_scaled = _scale(chi_flat, pref)
-        A = _zeros_like(V_flat)
-        # Host-level q-block loop: ONE XLA execution per block, so the
-        # emitted all_gather payloads are bounded by construction and
-        # cannot be re-combined by a compiler pass (AF note in
-        # isdf/core).  At most two compiled shapes (full + remainder).
-        for q0 in range(0, nq_local, qb):
-            q1 = min(q0 + qb, nq_local)
-            A = _a_chunk(V_flat[q0:q1], chi_scaled[q0:q1], A, q0)
-        B = _copy_zero_pad(V_flat)
-        # ONE plan call for the whole stack: one descriptor, one
-        # workspace; A and B are donated into the FFI.
-        W = p.batched(A, B)
-        return W
-
-    _w_solve_cache[cache_key] = _solve_w_dist
-    return _solve_w_dist
+    _w_solve_cache[cache_key] = _solve_dist
+    return _solve_dist
 
 
 def produce_w_bank(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_io, print_fn=print):
@@ -2146,15 +1977,13 @@ def dyson_route_prices(n, stack, ranks, contexts, lu_workspace=None):
     (priced 19.21), relabeled LU 19.66 (6 stacks 19.21 + vendor 0.45), one tile 49.99
     (19.21 + 32.01)."""
     from lxkit import memory
-    from isdf.core import _chunk_q
     n2 = 16.0 * n * n
     stack = int(stack)
     local_price = memory.Price(operands=memory.Term(
         spread=3 * stack * n2, grid=lambda p: n2 * (3 * -(-stack // p) + 2),
         source="V, chi, W faces + whole for ceil(stack/P) parents + one LU pair"), ranks=ranks)
-    # The A-build's q block: the solve's own rule (_chunk_q over one q's face panel).
     tile = n2 / int(ranks)
-    qb = _chunk_q(stack, int(tile))
+    qb = max(1, min(stack, (128 << 20) // max(1, int(tile))))
     ws = lu_workspace or memory.Term()
     build_over = max(0.0, (3 * stack + 6 * qb) * tile - 6 * stack * tile - ws.at(int(ranks)))
     mesh_price = memory.Price(operands=memory.Term(
@@ -2281,12 +2110,9 @@ def _resolve_w_solve_fn(meta, mesh_xy, *, n_rmu, n_rmu_logical=None,
     n_log = (int(getattr(meta, 'mu_solve_extent', meta.n_rmu))
              if n_rmu_logical is None else int(n_rmu_logical))
 
-    if dyson == "distributed":
-        solve_fn = _get_w_solve_fn_distributed(
-            mesh_xy, nq, n_rmu, n_log, distrib_la_batched_route, room=room)
-    else:
-        solve_fn = _get_w_solve_fn_local(
-            mesh_xy, nq, n_rmu, n_rmu_logical=n_log)
+    solve_fn = _get_w_solve_fn(
+        mesh_xy, nq, n_rmu, n_log, mode=dyson,
+        distrib_la_batched_route=distrib_la_batched_route, room=room)
     return solve_fn, jnp.asarray(pref_scalar, dtype=jnp.complex128)
 
 
@@ -3656,161 +3482,118 @@ def compute_chi0_contour_fractional(
 
 
 # ============================================================================
-# Exact finite-occupation response — face-layout ordered-pair kernel
+# Exact finite-occupation response — active-sliced, q-vectorized face kernel
 # ============================================================================
 #
 def _fractional_pair_scan_face(
-    psi_mun_a, psi_nmu_a, psi_mun_b, psi_nmu_b, energy_a, energy_b,
-    occ_a, occ_b, z_values, *,
-    nb_full, nb_logical, tile, unfold_x=None, unfold_y=None, roll_b=None,
-    k_unfold_plan=None, ordered=False,
+    psi_mun, psi_nmu, kmq_rows, energies, occupations, z_values, *,
+    nb_full, occ_lo, occ_hi, unocc_lo, unocc_hi, tile,
+    unfold_x=None, unfold_y=None, k_unfold_plan=None, ordered=False,
 ):
-    """Stream ordered band-pair tiles ``(f_a - f_b) / (e_a - e_b + z)`` at nonzero z from canonical faces with optional typed parent transport.
+    """Exact active-sliced band-pair response ``(f_a - f_b) / (e_a - e_b + z)`` over all q rows.
 
-    The one caller is the MPA metal near-origin sample
-    (:func:`compute_chi0_direct_fractional`), a point no time rule reaches at
-    affordable cost.  Static chi0 (``z = 0``) is not this scan's: it is
-    :func:`compute_chi0_matsubara` at ``n = 0``.  Summing band pairs beside the
-    centroid axis is the TASTE 6 exception this single sample keeps.
-
-    Orientation (same convention as ``_get_chi_fractional_contour_kernel_face``:
-    ``FT_q[f](mu,nu) = sum_R f(r_mu, r_nu+R) e^{iq.R}``).  The incumbent trace
-    accumulates ``w · rho_ab(mu) · conj rho_ab(nu)`` with
-    ``rho_ab = psi_{a,k} conj psi_{b,k-q}``, which is ``FT_q[chi^T]``.
-    ``ordered=True`` (time reversal measured broken) returns the physical
-    ``FT_q[chi]``: the ``b`` role is rolled to ``k+q`` (the caller passes the
-    ``-q`` row's ``k-q`` map) and the conjugation moves to the ``mu`` density,
-    exactly the incumbent row ``-q`` transposed.  Under time reversal the two
-    orientations are equal and the incumbent trace is kept bit for bit.
+    Restricts the scan to the exact support ``[occ_lo, occ_hi) x [unocc_lo, unocc_hi)`` plus its
+    transposed rectangle (masking the overlap square so every active pair has multiplicity 1 and
+    all ``(core, core)`` / ``(empty, empty)`` zero-weight pairs are skipped).  Unfolds and gathers
+    each wavefunction band tile ONCE across all ``q`` rows (``kmq_rows`` ``[nq, nk]``).
+    ``ordered=True`` returns ``FT_q[chi]`` (caller supplies the ``-q`` inverse-permutation map and
+    conjugation moves to the ``mu`` density); ``ordered=False`` keeps ``FT_q[chi^T]``.
     """
-    # The k extent of the PAIR SUM is the energy table's (full BZ).  With
-    # raw parents (``unfold_x``/``unfold_y`` given) the ψ operands carry
-    # n_parent rows and every band tile is unfolded to full k after its
-    # gather -- symmetry_maps.unfold_wavefunction_local, tables already
-    # sliced to this rank's μ slab -- so the tile, not a face, is the
-    # largest full-k ψ object that ever exists.  ``roll_b`` is the k−q map
-    # applied to the "b" role AFTER the unfold (full-k rows).
-    nk = energy_a.shape[0]
-    ns = psi_mun_a.shape[1]
-    nmu_x_loc = psi_mun_a.shape[2]
-    nmu_y_loc = psi_nmu_a.shape[3]
-    if (unfold_x is None) != (unfold_y is None):
-        raise ValueError(
-            "_fractional_pair_scan_face: give unfold tables for BOTH faces "
-            "or neither.")
-
-    def _children(tile_psi, tables):
-        """(n_parent, s, mu_loc, t) -> (nk, s, mu_loc, t) by the typed action;
-        identity when the operand already spans full k."""
-        if tables is None:
-            return tile_psi
-        return k_unfold_plan.unfold_face(
-            tile_psi, spin_axis=1, mu_axis=2, tables=tables)
-
-    def _roll(tile_psi):
-        return tile_psi if roll_b is None else jnp.take(tile_psi, roll_b, axis=0)
-    shard_w_y = psi_mun_a.shape[3]   # psi_mun's own 'y'-shard width (bands)
-    shard_w_x = psi_nmu_a.shape[1]   # psi_nmu's own 'x'-shard width (bands)
+    nk = int(energies.shape[0])
+    nq = int(kmq_rows.shape[0])
+    nmu_x_loc = int(psi_mun.shape[2])
+    nmu_y_loc = int(psi_nmu.shape[3])
+    shard_w_y = int(psi_mun.shape[3])
+    shard_w_x = int(psi_nmu.shape[1])
     y_idx = jax.lax.axis_index('y')
     x_idx = jax.lax.axis_index('x')
 
-    def _gather_mun(psi_mun_local, g_lo):
-        """(nk, s, mu_X_loc, tile) un-conjugated, present on every rank — masked-gather + psum('y') from psi_mun's local shard (bands on 'y'); see docs/architecture/fractional_chi0_response_face.md."""
-        p = jnp.arange(tile, dtype=jnp.int32)
-        global_band = g_lo + p
+    def _children(tile_psi, tables):
+        if tables is None:
+            return tile_psi
+        return k_unfold_plan.unfold_face(tile_psi, spin_axis=1, mu_axis=2, tables=tables)
+
+    def _gather_mun(g_lo):
+        global_band = g_lo + jnp.arange(tile, dtype=jnp.int32)
         if shard_w_y == nb_full:
-            return jnp.take(psi_mun_local, jnp.clip(global_band, 0, nb_full - 1), axis=3)
-        owner = global_band // shard_w_y
-        owns = owner == y_idx
-        local_idx = jnp.clip(
-            global_band - y_idx * shard_w_y, 0, shard_w_y - 1)
-        gathered = jnp.take(psi_mun_local, local_idx, axis=3)
-        gathered = jnp.where(owns[None, None, None, :], gathered, 0)
+            return jnp.take(psi_mun, jnp.clip(global_band, 0, nb_full - 1), axis=3)
+        owns = (global_band // shard_w_y) == y_idx
+        local_idx = jnp.clip(global_band - y_idx * shard_w_y, 0, shard_w_y - 1)
+        gathered = jnp.where(owns[None, None, None, :], jnp.take(psi_mun, local_idx, axis=3), 0)
         return jax.lax.psum(gathered, 'y')  # exact-reduce: masked gather, one owner per band
 
-    def _gather_nmu(psi_nmu_local, g_lo):
-        """(nk, s, mu_Y_loc, tile) un-conjugated, present on every rank — masked-gather + psum('x') from psi_nmu's local shard (bands on 'x'), then a LOCAL (no-comm, bounded-size — this tile is `tile` bands wide, not nb_full) axis reorder: psi_nmu stores (nk, n, s, mu), band axis SECOND, so the post-gather (nk, tile, s, mu_Y_loc) needs one transpose to match the band-last endpoint (nk, s, mu, n) order; see docs/architecture/fractional_chi0_response_face.md."""
-        p = jnp.arange(tile, dtype=jnp.int32)
-        global_band = g_lo + p
+    def _gather_nmu(g_lo):
+        global_band = g_lo + jnp.arange(tile, dtype=jnp.int32)
         if shard_w_x == nb_full:
-            gathered = jnp.take(psi_nmu_local, jnp.clip(global_band, 0, nb_full - 1), axis=1)
-            return jnp.transpose(gathered, (0, 2, 3, 1))
-        owner = global_band // shard_w_x
-        owns = owner == x_idx
-        local_idx = jnp.clip(
-            global_band - x_idx * shard_w_x, 0, shard_w_x - 1)
-        gathered = jnp.take(psi_nmu_local, local_idx, axis=1)
-        gathered = jnp.where(owns[None, :, None, None], gathered, 0)
-        gathered = jax.lax.psum(gathered, 'x')  # exact-reduce: masked gather, one owner per band
+            gathered = jnp.take(psi_nmu, jnp.clip(global_band, 0, nb_full - 1), axis=1)
+        else:
+            owns = (global_band // shard_w_x) == x_idx
+            local_idx = jnp.clip(global_band - x_idx * shard_w_x, 0, shard_w_x - 1)
+            gathered = jnp.where(owns[None, :, None, None], jnp.take(psi_nmu, local_idx, axis=1), 0)
+            gathered = jax.lax.psum(gathered, 'x')  # exact-reduce: masked gather, one owner per band
         return jnp.transpose(gathered, (0, 2, 3, 1))
 
-    # ``nb_full`` is a storage extent and can include rank-padding above the
-    # physical chi window.  Do not execute empty O(nb**2) tile pairs merely
-    # because the carrier is wider than ``nb_logical``.  Keep enough backing
-    # storage for a final partial tile, but size the scans from the logical
-    # sum extent.
-    from runtime.padding import padded_axis
-    nb_pad = padded_axis(
-        int(nb_logical), tile,
-        name="face fractional-response band carrier").carrier
-    pad = max(0, nb_pad - int(nb_full))
-    pad2 = ((0, 0), (0, pad))
-    ea_full = jnp.pad(energy_a, pad2)
-    eb_full = jnp.pad(energy_b, pad2)
-    fa_full = jnp.pad(occ_a, pad2)
-    fb_full = jnp.pad(occ_b, pad2)
+    nt_occ = (int(occ_hi) - int(occ_lo) + tile - 1) // tile
+    nt_unocc = (int(unocc_hi) - int(unocc_lo) + tile - 1) // tile
+    need_b = max(int(energies.shape[1]), int(occ_lo) + nt_occ * tile, int(unocc_lo) + nt_unocc * tile)
+    pad = max(0, need_b - int(energies.shape[1]))
+    e_pad = jnp.pad(energies, ((0, 0), (0, pad))) if pad else energies
+    f_pad = jnp.pad(occupations, ((0, 0), (0, pad))) if pad else occupations
     z = jnp.asarray(z_values, dtype=jnp.complex128)
-    ntiles = nb_pad // tile
 
-    def _pair_contribution(pa_x, pb_x, pa_y, pb_y, ea, eb, fa, fb, ga, gb):
+    def _rect_contrib(pa_x, pb_x, pa_y, pb_y, ea, eb, fa, fb, mask):
         de = ea[:, :, None] - eb[:, None, :]
         df = fa[:, :, None] - fb[:, None, :]
-        weights = df[None, :, :, :] / (de[None, :, :, :] + z[:, None, None, None])
-        logical = (
-            (ga[:, None] < int(nb_logical)) & (gb[None, :] < int(nb_logical))
-        )[None, :, :]
-        weights = jnp.where(logical[None, :, :, :], weights, 0.0)
-        density_x = jnp.einsum(
-            "ksma,ksmb->kmab", pa_x, jnp.conj(pb_x), optimize=True)
-        density_y = jnp.einsum(
-            "ksna,ksnb->knab", pa_y, jnp.conj(pb_y), optimize=True)
+        weights = jnp.where(mask[None, None, :, :],
+                            df[None, :, :, :] / (de[None, :, :, :] + z[:, None, None, None]), 0.0)
+        dx = jnp.einsum("ksma,ksmb->kmab", pa_x, jnp.conj(pb_x), optimize=True)
+        dy = jnp.einsum("ksna,ksnb->knab", pa_y, jnp.conj(pb_y), optimize=True)
         if ordered:
-            # Physical orientation: rows at -q (b rolled to k+q by the
-            # caller) with the conjugation on the mu density; see docstring.
-            return jnp.einsum(
-                "zkab,kmab,knab->zmn", weights, jnp.conj(density_x),
-                density_y, optimize=True)
-        return jnp.einsum(
-            "zkab,kmab,knab->zmn", weights, density_x, jnp.conj(density_y),
-            optimize=True)
+            return jnp.einsum("zkab,kmab,knab->zmn", weights, jnp.conj(dx), dy, optimize=True)
+        return jnp.einsum("zkab,kmab,knab->zmn", weights, dx, jnp.conj(dy), optimize=True)
 
-    zero = jnp.zeros((z.size, nmu_x_loc, nmu_y_loc), dtype=jnp.complex128)
+    zero = jnp.zeros((nq, z.size, nmu_x_loc, nmu_y_loc), dtype=jnp.complex128)
 
     def _outer(acc, ia_step):
-        ia = ia_step * tile
-        ga = ia + jnp.arange(tile)
-        a_x = _children(_gather_mun(psi_mun_a, ia), unfold_x)
-        a_y = _children(_gather_nmu(psi_nmu_a, ia), unfold_y)
-        ea = jax.lax.dynamic_slice(ea_full, (0, ia), (nk, tile))
-        fa = jax.lax.dynamic_slice(fa_full, (0, ia), (nk, tile))
+        ia = int(occ_lo) + ia_step * tile
+        ga = ia + jnp.arange(tile, dtype=jnp.int32)
+        valid_a = ga < int(occ_hi)
+        a_x = _children(_gather_mun(ia), unfold_x)
+        a_y = _children(_gather_nmu(ia), unfold_y)
+        ea = jax.lax.dynamic_slice(e_pad, (jnp.int32(0), ia), (nk, tile))
+        fa = jax.lax.dynamic_slice(f_pad, (jnp.int32(0), ia), (nk, tile))
 
-        def _inner(acc_inner, ib_step):
-            ib = ib_step * tile
-            gb = ib + jnp.arange(tile)
-            b_x = _roll(_children(_gather_mun(psi_mun_b, ib), unfold_x))
-            b_y = _roll(_children(_gather_nmu(psi_nmu_b, ib), unfold_y))
-            eb = jax.lax.dynamic_slice(eb_full, (0, ib), (nk, tile))
-            fb = jax.lax.dynamic_slice(fb_full, (0, ib), (nk, tile))
-            contribution = _pair_contribution(
-                a_x, b_x, a_y, b_y, ea, eb, fa, fb, ga, gb)
-            return acc_inner + contribution, None
+        def _inner(acc_in, ib_step):
+            ib = int(unocc_lo) + ib_step * tile
+            gb = ib + jnp.arange(tile, dtype=jnp.int32)
+            valid_b = gb < int(unocc_hi)
+            b_x = _children(_gather_mun(ib), unfold_x)
+            b_y = _children(_gather_nmu(ib), unfold_y)
+            eb = jax.lax.dynamic_slice(e_pad, (jnp.int32(0), ib), (nk, tile))
+            fb = jax.lax.dynamic_slice(f_pad, (jnp.int32(0), ib), (nk, tile))
+            mask1 = valid_a[:, None] & valid_b[None, :]
+            in_r1 = ((gb[:, None] >= int(occ_lo)) & (gb[:, None] < int(occ_hi))
+                     & (ga[None, :] >= int(unocc_lo)) & (ga[None, :] < int(unocc_hi)))
+            mask2 = (valid_b[:, None] & valid_a[None, :]) & (~in_r1)
 
-        acc_inner, _ = jax.lax.scan(
-            _inner, jnp.zeros_like(acc), jnp.arange(ntiles), unroll=1)
-        return acc + acc_inner, None
+            def _over_q(_, item):
+                prev, row = item
+                c1 = _rect_contrib(
+                    a_x, jnp.take(b_x, row, axis=0), a_y, jnp.take(b_y, row, axis=0),
+                    ea, jnp.take(eb, row, axis=0), fa, jnp.take(fb, row, axis=0), mask1)
+                c2 = _rect_contrib(
+                    b_x, jnp.take(a_x, row, axis=0), b_y, jnp.take(a_y, row, axis=0),
+                    eb, jnp.take(ea, row, axis=0), fb, jnp.take(fa, row, axis=0), mask2)
+                return None, prev + c1 + c2
 
-    chi, _ = jax.lax.scan(_outer, zero, jnp.arange(ntiles), unroll=1)
-    return chi / jnp.sqrt(jnp.asarray(nk, jnp.float64))
+            _, acc_next = jax.lax.scan(_over_q, None, (acc_in, kmq_rows), unroll=1)
+            return acc_next, None
+
+        acc_out, _ = jax.lax.scan(_inner, acc, jnp.arange(nt_unocc, dtype=jnp.int32), unroll=1)
+        return acc_out, None
+
+    chi_qz, _ = jax.lax.scan(_outer, zero, jnp.arange(nt_occ, dtype=jnp.int32), unroll=1)
+    return jnp.swapaxes(chi_qz, 0, 1) / jnp.sqrt(jnp.asarray(nk, jnp.float64))
 
 
 _PARENT_UNFOLD_OPERANDS = {}
@@ -3854,15 +3637,10 @@ def _unfold_tables_from_operands(irr, sym, kfrac, U, perm_x, L_x, perm_y, L_y,
 
 
 def _get_chi_fractional_q_kernel_face(
-    mesh_xy: Mesh, *, nb_full: int, nb_logical: int, pair_tile: int,
-    n_z: int, k_unfold_plan=None, layout="face", ordered=False,
+    mesh_xy: Mesh, *, nb_full: int, occ_lo: int, occ_hi: int, unocc_lo: int, unocc_hi: int,
+    pair_tile: int, n_z: int, n_q: int, k_unfold_plan=None, layout="face", ordered=False,
 ):
-    """Roll the unfolded b endpoint to k−q inside the ordered-pair contraction.
-
-    ``ordered=True`` returns the physical orientation ``FT_q[chi]``; the
-    caller then passes the ``-q`` row's ``k-q`` map (the ``k+q`` map) as
-    ``kminq_idx`` (:func:`_fractional_pair_scan_face`).
-    """
+    """Cached active-sliced, q-vectorized fractional-occupation response kernel."""
     from jax import shard_map
     from common.wfn_layout import psi_specs
     PSI_NMU_SPEC, PSI_MUN_SPEC = psi_specs(layout)
@@ -3870,53 +3648,30 @@ def _get_chi_fractional_q_kernel_face(
     tile = int(pair_tile)
     ordered = bool(ordered)
     key = ("direct_fractional_q_face", _mesh_key(mesh_xy), int(nb_full),
-           int(nb_logical), tile, int(n_z), id(k_unfold_plan), layout, ordered)
+           int(occ_lo), int(occ_hi), int(unocc_lo), int(unocc_hi),
+           tile, int(n_z), int(n_q), id(k_unfold_plan), layout, ordered)
     hit = _chi_minimax_kernel_cache.get(key)
     if hit is not None:
         return hit
 
-    if k_unfold_plan is None:
-        def _local(psi_mun, psi_nmu, kminq_idx, energies, occupations,
-                   z_values):
-            psi_mun_b = jnp.take(psi_mun, kminq_idx, axis=0)
-            psi_nmu_b = jnp.take(psi_nmu, kminq_idx, axis=0)
-            eb = jnp.take(energies, kminq_idx, axis=0)
-            fb = jnp.take(occupations, kminq_idx, axis=0)
-            return _fractional_pair_scan_face(
-                psi_mun, psi_nmu, psi_mun_b, psi_nmu_b, energies, eb,
-                occupations, fb, z_values,
-                nb_full=nb_full, nb_logical=nb_logical, tile=tile,
-                ordered=ordered)
-        in_specs = (PSI_MUN_SPEC, PSI_NMU_SPEC, P(None), P(None, None),
-                    P(None, None), P(None))
-    else:
-        # Raw parents: the k−q roll acts on FULL-k rows, so it is applied
-        # to each unfolded band tile inside the scan (``roll_b``), never to
-        # the parent operand.
-        n_sym_spatial = int(k_unfold_plan.n_sym_spatial)
+    n_sym_spatial = 0 if k_unfold_plan is None else int(k_unfold_plan.n_sym_spatial)
 
-        def _local(psi_mun, psi_nmu, kminq_idx, energies, occupations,
-                   z_values, *tables):
-            unfold_x, unfold_y = _unfold_tables_from_operands(
-                *tables, n_sym_spatial=n_sym_spatial)
-            eb = jnp.take(energies, kminq_idx, axis=0)
-            fb = jnp.take(occupations, kminq_idx, axis=0)
-            return _fractional_pair_scan_face(
-                psi_mun, psi_nmu, psi_mun, psi_nmu, energies, eb,
-                occupations, fb, z_values,
-                nb_full=nb_full, nb_logical=nb_logical, tile=tile,
-                unfold_x=unfold_x, unfold_y=unfold_y, roll_b=kminq_idx,
-                k_unfold_plan=k_unfold_plan, ordered=ordered)
-        in_specs = (PSI_MUN_SPEC, PSI_NMU_SPEC, P(None), P(None, None),
-                    P(None, None), P(None)) + _PARENT_UNFOLD_SPECS
+    def _local(psi_mun, psi_nmu, kmq_rows, energies, occupations, z_values, *tables):
+        unfold_x, unfold_y = (
+            (None, None) if k_unfold_plan is None
+            else _unfold_tables_from_operands(*tables, n_sym_spatial=n_sym_spatial))
+        return _fractional_pair_scan_face(
+            psi_mun, psi_nmu, kmq_rows, energies, occupations, z_values,
+            nb_full=nb_full, occ_lo=occ_lo, occ_hi=occ_hi,
+            unocc_lo=unocc_lo, unocc_hi=unocc_hi, tile=tile,
+            unfold_x=unfold_x, unfold_y=unfold_y,
+            k_unfold_plan=k_unfold_plan, ordered=ordered)
 
+    in_specs = (PSI_MUN_SPEC, PSI_NMU_SPEC, P(None, None), P(None, None),
+                P(None, None), P(None)) + (() if k_unfold_plan is None else _PARENT_UNFOLD_SPECS)
     kernel = jax.jit(shard_map(
-        _local,
-        mesh=mesh_xy,
-        in_specs=in_specs,
-        out_specs=P(None, "x", "y"),
-        check_vma=False,
-    ))
+        _local, mesh=mesh_xy, in_specs=in_specs,
+        out_specs=P(None, None, "x", "y"), check_vma=False))
     _chi_minimax_kernel_cache[key] = kernel
     return kernel
 
@@ -3940,40 +3695,24 @@ def compute_chi0_direct_fractional(
     progress_fn=None,
     ordered=False,
 ):
-    """Exact finite-occupation chi0 at selected nonzero complex frequencies; see docs/architecture/fractional_chi0_response_face.md.
-
-    The MPA metal near-origin sample's producer.  ``z = 0`` refuses: static
-    chi0 is :func:`compute_chi0_matsubara` at ``n = 0``.  ``ordered=True``
-    (time reversal measured broken) returns the physical orientation
-    ``FT_q[chi]`` for every row: the pair kernel runs on the ``-q`` row's
-    ``k-q`` map (the inverse permutation of ``kminq_rows``) with the
-    conjugation on the ``mu`` density (:func:`_fractional_pair_scan_face`).
-    The incumbent trace, ``FT_q[chi^T]``, is kept bit for bit when
-    ``ordered=False``; the two agree under time reversal.
-    """
+    """Exact finite-occupation chi0 at selected nonzero complex frequencies; see docs/architecture/fractional_chi0_response_face.md."""
     e = jnp.asarray(wfns.enk, dtype=jnp.float64)
     f = jnp.asarray(occupation_state.f_kn, dtype=jnp.float64)
     if f.shape != e.shape:
         raise ValueError(
-            f"direct fractional chi occupations {f.shape} do not match "
-            f"energies {e.shape}")
+            f"direct fractional chi occupations {f.shape} do not match energies {e.shape}")
     if int(e.shape[0]) != int(meta.nk_tot):
         raise ValueError(
-            f"direct fractional chi has nk={e.shape[0]}, expected "
-            f"meta.nk_tot={meta.nk_tot}")
+            f"direct fractional chi has nk={e.shape[0]}, expected meta.nk_tot={meta.nk_tot}")
     nb = int(e.shape[1])
     nb_log = nb if nb_logical is None else int(nb_logical)
     if not (0 < nb_log <= nb):
-        raise ValueError(
-            f"direct fractional chi needs 0 < nb_logical <= {nb}; got "
-            f"{nb_logical}")
+        raise ValueError(f"direct fractional chi needs 0 < nb_logical <= {nb}; got {nb_logical}")
     kmq = np.asarray(kminq_rows, dtype=np.int32)
     if kmq.ndim != 2 or kmq.shape[1] != int(e.shape[0]):
         raise ValueError(
-            "direct fractional chi kminq_rows must have shape (n_q, nk="
-            f"{e.shape[0]}); got {kmq.shape}")
+            f"direct fractional chi kminq_rows must have shape (n_q, nk={e.shape[0]}); got {kmq.shape}")
     if ordered:
-        # The -q row's k-q map is the k+q map: the inverse permutation.
         if not np.all(np.sort(kmq, axis=1) == np.arange(kmq.shape[1])[None, :]):
             raise ValueError(
                 "GATE direct_fractional_ordered_rows: got a kminq row that is "
@@ -3983,8 +3722,7 @@ def compute_chi0_direct_fractional(
         kmq = np.argsort(kmq, axis=1, kind="stable").astype(np.int32)
     z = np.asarray(z_values, dtype=np.complex128)
     if z.ndim != 1 or not z.size or not np.all(np.isfinite(z)):
-        raise ValueError(
-            "direct fractional chi z_values must be a finite nonempty vector")
+        raise ValueError("direct fractional chi z_values must be a finite nonempty vector")
     if np.any(z == 0.0):
         raise ValueError(
             "GATE direct_fractional_needs_nonzero_z: the band-pair scan "
@@ -3995,41 +3733,42 @@ def compute_chi0_direct_fractional(
             "nu_indices=(0,) (Fermi-Dirac), whose tau factors carry the "
             "Fermi-surface -df/dE without a divided difference\n"
             "  doc:  docs/architecture/fractional_chi0_response_face.md")
-    # face: wfns.enk is already (nk, nb_full) -- e/f above are ALREADY at
-    # the full loaded extent for this call site (wfns.enk and
-    # occupation_state.f_kn, not a caller-narrowed sub-window), but pad
-    # defensively for the general case rather than assume it.
     nb_full = int(wfns.slices.nb_full)
     if nb_full < nb:
         raise ValueError(
-            "compute_chi0_direct_fractional(layout='face'): the loaded "
-            f"face carrier covers only {nb_full} bands, fewer than the "
-            f"{nb} the caller's energies/occupations table provides")
-    bpad = nb_full - nb
-    pad2 = ((0, 0), (0, bpad))
-    e_full = jnp.pad(e, pad2)
-    f_full = jnp.pad(f, pad2)
+            f"compute_chi0_direct_fractional(layout='face'): the loaded face carrier "
+            f"covers only {nb_full} bands, fewer than the {nb} in energies/occupations")
     carrier = wfns.green_parent
     plan = None if carrier is None else carrier.plan
     psi_mun_in, psi_nmu_in = (
         (wfns.psi_mun, wfns.psi_nmu) if carrier is None
         else (carrier.psi_mun, carrier.psi_nmu))
+    f_host = np.asarray(jax.device_get(f[:, :nb_log]), dtype=np.float64)
+    occ_cols = np.nonzero(np.any(np.abs(f_host) > 0.0, axis=0))[0]
+    unocc_cols = np.nonzero(np.any(np.abs(1.0 - f_host) > 0.0, axis=0))[0]
+    if occ_cols.size == 0 or unocc_cols.size == 0:
+        nmu_x, nmu_y = int(psi_mun_in.shape[2]), int(psi_nmu_in.shape[3])
+        values = jax.jit(
+            lambda: jnp.zeros((z.size, kmq.shape[0], nmu_x, nmu_y), dtype=jnp.complex128),
+            out_shardings=NamedSharding(mesh_xy, P(None, None, "x", "y")))()
+        return values[0] if z.size == 1 else values
+    occ_lo, occ_hi = int(occ_cols[0]), int(occ_cols[-1]) + 1
+    unocc_lo, unocc_hi = int(unocc_cols[0]), int(unocc_cols[-1]) + 1
+    bpad = nb_full - nb
+    e_full = jnp.pad(e, ((0, 0), (0, bpad))) if bpad else e
+    f_full = jnp.pad(f, ((0, 0), (0, bpad))) if bpad else f
     tables = () if plan is None else _parent_face_unfold_operands(plan, mesh_xy)[0]
     kernel = _get_chi_fractional_q_kernel_face(
-        mesh_xy, nb_full=nb_full, nb_logical=nb_log,
-        pair_tile=_FRACTIONAL_PAIR_TILE, n_z=z.size,
-        k_unfold_plan=plan, layout=wfns.layout, ordered=ordered)
-    rows = []
-    for q_row, row in enumerate(kmq):
-        started = time.monotonic()
-        value = kernel(
-            psi_mun_in, psi_nmu_in, jnp.asarray(row), e_full, f_full,
-            jnp.asarray(z), *tables)
-        if progress_fn is not None:
-            value.block_until_ready()
-            progress_fn(q_row + 1, len(kmq), time.monotonic() - started)
-        rows.append(value)
-    values = jnp.stack(rows, axis=1)
+        mesh_xy, nb_full=nb_full, occ_lo=occ_lo, occ_hi=occ_hi,
+        unocc_lo=unocc_lo, unocc_hi=unocc_hi, pair_tile=_FRACTIONAL_PAIR_TILE,
+        n_z=z.size, n_q=kmq.shape[0], k_unfold_plan=plan, layout=wfns.layout,
+        ordered=ordered)
+    started = time.monotonic()
+    values = kernel(psi_mun_in, psi_nmu_in, jnp.asarray(kmq), e_full, f_full,
+                    jnp.asarray(z), *tables)
+    if progress_fn is not None:
+        values.block_until_ready()
+        progress_fn(len(kmq), len(kmq), time.monotonic() - started)
     return values[0] if z.size == 1 else values
 
 

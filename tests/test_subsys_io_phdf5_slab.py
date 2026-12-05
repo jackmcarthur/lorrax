@@ -246,11 +246,12 @@ def test_native_provider_attest_hartree_qp_eigh_and_step_up(mesh2x2, tmp_path, m
     with pytest.raises(npv.LibraryUnusable, match="changed content"):
         npv.open_and_attest(leg, **kw)
 
-    # gflat_memory_model local/dist invariance + bounded plane tile
+    # gflat_memory_model decoupled Stage-0/1 invariance above ceiling + bounded plane tile
     meta = SimpleNamespace(nk_tot=64, nspinor=2, n_rmu=144, n_rmu_padded=144, fft_grid=(36, 36, 36))
     p_kw = dict(meta=meta, mesh_xy=mesh2x2, n_q_selected=10, ngkmax=2500, psi_ngkmax=1400, fit_nb=100, n_col=300, n_s=30, n_parent=10, orbit_width=1, factor_on_face=True)
-    pl, pd = plan_zeta_route_g(budget_gb=31.58, **p_kw), plan_zeta_route_g(budget_gb=28.00, **p_kw)
-    assert (pl.b, pl.r_sub, pl.c_out, pl.n_blk) == (pd.b, pd.r_sub, pd.c_out, pd.n_blk) and pl.hwm_bytes < 3.5 * TILE_BYTES
+    pl, pd, pm = (plan_zeta_route_g(budget_gb=gb, **p_kw) for gb in (31.58, 28.00, 80.00))
+    assert (pl.b, pl.r_sub, pl.c_out, pl.n_blk) == (pm.b, pm.r_sub, pm.c_out, pm.n_blk)
+    assert pd.b == pl.b and pd.c_out <= pl.c_out and pl.hwm_bytes < 16.5 * TILE_BYTES
 
     # Hartree zero-xsdata import + exact Poisson parity
     res = subprocess.run([sys.executable, "-c",
