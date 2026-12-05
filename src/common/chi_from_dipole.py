@@ -131,37 +131,207 @@ Public API
 import functools
 
 import numpy as np
-import h5py
 import jax
 import jax.numpy as jnp
+from jax import shard_map
+from jax.sharding import NamedSharding, PartitionSpec as P
+
+import lxkit
 
 
-def read_dipole_h5(path: str) -> tuple[jnp.ndarray, jnp.ndarray]:
+def _detect_xy_sharding(arr):
+    """Return ``mesh`` if ``arr`` is 2D-sharded as ``P(None, None, 'x', 'y')`` on P>1."""
+    if isinstance(arr, jax.core.Tracer):
+        return None
+    sh = getattr(arr, "sharding", None)
+    if not isinstance(sh, NamedSharding):
+        return None
+    mesh = sh.mesh
+    if mesh.size <= 1:
+        return None
+    spec = sh.spec
+    if len(spec) == 4 and spec[0] is None and spec[1] is None and spec[2] == "x" and spec[3] == "y":
+        return mesh
+    return None
+
+
+def _is_sharded_on(arr, mesh, expected_spec) -> bool:
+    sh = getattr(arr, "sharding", None)
+    return isinstance(sh, NamedSharding) and sh.mesh == mesh and tuple(sh.spec) == tuple(expected_spec)
+
+
+def _ensure_replicated(arr, mesh, dtype=None):
+    """Place a small (<= 2D) array onto ``NamedSharding(mesh, P())``."""
+    from common.collectives import replicate_to_mesh
+    if isinstance(arr, jax.Array):
+        sh = getattr(arr, "sharding", None)
+        if isinstance(sh, NamedSharding) and sh.mesh == mesh and sh.is_fully_replicated:
+            return arr.astype(dtype) if (dtype is not None and arr.dtype != dtype) else arr
+    host = np.asarray(arr, dtype=dtype) if dtype is not None else np.asarray(arr)
+    return replicate_to_mesh(host, mesh)
+
+
+def read_dipole_cv_sharded(
+    path: str,
+    *,
+    nelec: int,
+    mesh,
+    wfn_path=None,
+) -> tuple[jnp.ndarray, jnp.ndarray]:
+    """Read the 2D-sharded ``(c, v)`` dipole block via ``read_dipole_cv_block``.
+
+    Returns ``(v_cvk, dE_cv)`` sharded at ``P(None, None, 'x', 'y')`` and
+    ``P(None, 'x', 'y')`` (carrier-padded with 0 velocity and ``+inf`` ΔE),
+    avoiding any replicated ``(3, nk, nb, nb)`` or ``(nk, nb, nb)`` allocation.
+    """
+    from file_io.restart_bundle import read_dipole_cv_block
+    return read_dipole_cv_block(path, nelec=int(nelec), mesh=mesh, wfn_path=wfn_path)
+
+
+def read_dipole_h5(
+    path: str,
+    *,
+    mesh=None,
+    nelec: int | None = None,
+    wfn_path=None,
+    band_rows: tuple[int, int] | None = None,
+    band_cols: tuple[int, int] | None = None,
+    energies_only: bool = False,
+) -> tuple[jnp.ndarray, jnp.ndarray]:
+    """Read ``dipole.h5`` — 2D-sharded when ``mesh`` is supplied, or sliced/on-the-fly.
+
+    * When ``mesh is not None`` and ``nelec is not None`` (and ``not energies_only``
+      and ``wfn_path is not None``): routes straight through
+      :func:`file_io.restart_bundle.read_dipole_cv_block`, returning 2D-sharded
+      ``(v_cvk, dE_cv)`` at ``P(None, None, 'x', 'y')`` / ``P(None, 'x', 'y')``.
+    * When ``mesh is not None`` (general window or full square): reads
+      ``dipole_cart`` via collective ``SlabIO`` at ``P(None, None, 'x', 'y')`` and
+      either returns replicated 2D ``(nk, nb)`` ``band_energies``
+      (``energies_only=True``) or builds 2D-sharded ``ΔE`` at ``P(None, 'x', 'y')``
+      on-the-fly via :func:`file_io.dipole.delta_e_from_energies_sharded` —
+      never materializing replicated ``(3, nk, nb, nb)`` or ``(nk, nb, nb)``.
+    * When ``mesh is None``: backward-compatible host/single-device read for
+      small files and unit tests; supports ``nelec`` / ``band_rows`` /
+      ``band_cols`` slicing and ``energies_only=True`` (returning ``(nk, nb)``
+      band energies directly).
+    """
     from file_io.commit_state import open_h5_settled
-    from file_io.dipole import delta_e, require_dipole_format
-    with open_h5_settled(path, "r") as h5:
+    from file_io.dipole import (
+        BAND_ENERGIES_DATASET,
+        DIPOLE_DATASET,
+        delta_e_block,
+        delta_e_from_energies_sharded,
+        delta_e_sharded,
+        require_dipole_format,
+    )
+
+    if mesh is not None:
+        if nelec is not None and wfn_path is not None and not energies_only and band_rows is None and band_cols is None:
+            return read_dipole_cv_sharded(path, nelec=int(nelec), mesh=mesh, wfn_path=wfn_path)
+
+        from common.collectives import replicate_to_mesh
+        from file_io.commit_state import rank0_read_payload
+        from file_io.slab_io import SlabIO
+        from runtime.padding import padded_axis
+
+        def _meta():
+            with open_h5_settled(str(path), "r") as h5:
+                require_dipole_format(h5.attrs, dipole_path=path)
+                _, nk_l, nb_l, _ = (int(s) for s in h5[DIPOLE_DATASET].shape)
+                has_e = BAND_ENERGIES_DATASET in h5
+                e_np = np.asarray(h5[BAND_ENERGIES_DATASET][:], dtype=np.float64) if has_e else None
+                return nk_l, nb_l, has_e, e_np
+
+        nk, nb, has_e, energies_np = rank0_read_payload(
+            str(path), stage="chi_from_dipole.read_dipole_h5/meta",
+            read=_meta, mesh=mesh)
+        if nelec is not None and band_rows is None and band_cols is None:
+            nv = max(0, min(int(nelec), nb))
+            rows = (nv, nb)
+            cols = (0, nv)
+        else:
+            rows = (0, nb) if band_rows is None else (int(band_rows[0]), int(band_rows[1]))
+            cols = (0, nb) if band_cols is None else (int(band_cols[0]), int(band_cols[1]))
+        nr, nc = rows[1] - rows[0], cols[1] - cols[0]
+        if nr <= 0 or nc <= 0:
+            v_empty = jnp.zeros((3, nk, max(nr, 0), max(nc, 0)), dtype=jnp.complex128)
+            if energies_only and has_e:
+                return v_empty, replicate_to_mesh(energies_np, mesh)
+            return v_empty, jnp.zeros((nk, max(nr, 0), max(nc, 0)), dtype=jnp.float64)
+        spec = P(None, None, "x", "y")
+        rp = int(padded_axis(nr, mesh, name="dipole rows", spec=spec, axis=2).carrier)
+        cp = int(padded_axis(nc, mesh, name="dipole cols", spec=spec, axis=3).carrier)
+        with SlabIO(str(path), mode="r", mesh=mesh) as io:
+            dipole_sh = io.read_slab(
+                DIPOLE_DATASET,
+                shape=(3, nk, rp, cp),
+                offset=(0, 0, rows[0], cols[0]),
+                valid_shape=(3, nk, nr, nc),
+                dtype=np.complex128,
+                partition_spec=spec,
+            )
+        if energies_only:
+            if not has_e:
+                raise KeyError(
+                    f"{path!s} has no {BAND_ENERGIES_DATASET!r} table; cannot return energies_only=True")
+            if nelec is not None and band_rows is None and band_cols is None:
+                return dipole_sh, (
+                    replicate_to_mesh(np.ascontiguousarray(energies_np[:, rows[0]:rows[1]]), mesh),
+                    replicate_to_mesh(np.ascontiguousarray(energies_np[:, cols[0]:cols[1]]), mesh),
+                )
+            return dipole_sh, replicate_to_mesh(energies_np, mesh)
+        if has_e:
+            delta_sh = delta_e_from_energies_sharded(
+                energies_np, mesh=mesh, band_rows=rows, band_cols=cols, band_shape=(rp, cp))
+        else:
+            delta_sh = delta_e_sharded(
+                path, mesh=mesh, band_rows=rows, band_cols=cols, band_shape=(rp, cp))
+        return dipole_sh, delta_sh
+
+    with open_h5_settled(str(path), "r") as h5:
         require_dipole_format(h5.attrs, dipole_path=path)
-        dipole_np = np.asarray(h5["dipole_cart"])  # (3, nk, nb, nb)
-        deltaE_np = delta_e(h5)                    # (nk, nb, nb)
+        _, nk, nb, _ = (int(s) for s in h5[DIPOLE_DATASET].shape)
+        if nelec is not None and band_rows is None and band_cols is None:
+            nv = max(0, min(int(nelec), nb))
+            rows = (nv, nb)
+            cols = (0, nv)
+        else:
+            rows = (0, nb) if band_rows is None else (int(band_rows[0]), int(band_rows[1]))
+            cols = (0, nb) if band_cols is None else (int(band_cols[0]), int(band_cols[1]))
+        r_sl = slice(rows[0], rows[1])
+        c_sl = slice(cols[0], cols[1])
+        dipole_np = np.asarray(h5[DIPOLE_DATASET][:, :, r_sl, c_sl], dtype=np.complex128)
+        if energies_only:
+            if BAND_ENERGIES_DATASET not in h5:
+                raise KeyError(
+                    f"{path!s} has no {BAND_ENERGIES_DATASET!r} table; cannot return energies_only=True")
+            e_np = np.asarray(h5[BAND_ENERGIES_DATASET][:], dtype=np.float64)
+            if nelec is not None and band_rows is None and band_cols is None:
+                return (
+                    jnp.asarray(dipole_np, dtype=jnp.complex128),
+                    (jnp.asarray(e_np[:, r_sl], dtype=jnp.float64),
+                     jnp.asarray(e_np[:, c_sl], dtype=jnp.float64)),
+                )
+            return jnp.asarray(dipole_np, dtype=jnp.complex128), jnp.asarray(e_np, dtype=jnp.float64)
+        deltaE_np = delta_e_block(h5, row_slice=r_sl, col_slice=c_sl)
     return jnp.asarray(dipole_np, dtype=jnp.complex128), jnp.asarray(deltaE_np, dtype=jnp.float64)
 
 
-@functools.partial(jax.jit, static_argnames=('nelec', 'nb', 'omegas_is_scalar'))
+@functools.partial(jax.jit, static_argnames=('nelec', 'nb', 'omegas_is_scalar', 'delta_is_2d'))
 def _compute_S_omega_jit(
     dipole_cart, deltaE, f_nk, omegas, pref_c, eta_c,
-    *, nelec: int, nb: int, omegas_is_scalar: bool,
+    *, nelec: int, nb: int, omegas_is_scalar: bool, delta_is_2d: bool,
 ):
-    """JIT'd body — all eager arithmetic (arange/gather/subtract/where/
-    einsum/vmap) compiled into one XLA module per (nelec, nb,
-    omegas_is_scalar) combo.  Replaces ~30 eager-pjit cache misses per
-    call (lines 40-50 of the original Python wrapper) with one cached
-    compile.
-    """
+    """JIT'd body — supports both 3D ``deltaE (nk, nb, nb)`` and 2D ``band_energies (nk, nb)``."""
     c_idx = jnp.arange(nelec, nb)
     v_idx = jnp.arange(0, nelec)
 
     v_cvk = dipole_cart[:, :, c_idx[:, None], v_idx[None, :]]  # (3,nk,nc,nv)
-    dE_cv = deltaE[:, c_idx[:, None], v_idx[None, :]]           # (nk,nc,nv)
+    if delta_is_2d:
+        # Compute E_c - E_v on the fly from (nk, nb) band_energies without a full (nk, nb, nb) cube.
+        dE_cv = deltaE[:, c_idx, None] - deltaE[:, None, v_idx]
+    else:
+        dE_cv = deltaE[:, c_idx[:, None], v_idx[None, :]]      # (nk,nc,nv)
     f_v = f_nk[:, v_idx]
     f_c = f_nk[:, c_idx]
     fv_minus_fc = f_v[:, None, :] - f_c[:, :, None]
@@ -170,20 +340,151 @@ def _compute_S_omega_jit(
 
 
 def _S_from_cv(v_cvk, dE_cv, fv_minus_fc, omegas, pref_c, eta_c, *,
-               omegas_is_scalar: bool):
-    """S(ω) from the (c, v) block: the one body both entry points trace."""
+               omegas_is_scalar: bool, mask=None):
+    """S(ω) from the (c, v) block: the one body all entry points trace."""
+    v_use = v_cvk if mask is None else jnp.where(mask[None, :, :, :], v_cvk, 0.0 + 0.0j)
+
     def S_one(omega_val):
         w_c = omega_val + eta_c
-        live = jnp.isfinite(dE_cv)
+        live = jnp.isfinite(dE_cv) if mask is None else (mask & jnp.isfinite(dE_cv))
         de = jnp.where(live, dE_cv, 1.0)
         denom = de * (w_c * w_c - de * de)
         W = jnp.where(live & (jnp.abs(denom) > 1e-16), fv_minus_fc / denom, 0.0 + 0.0j)
         W = pref_c * W
-        return jnp.einsum('ancv,ncv,bncv->ab', jnp.conj(v_cvk), W, v_cvk, optimize=True)
+        return jnp.einsum('ancv,ncv,bncv->ab', jnp.conj(v_use), W, v_use, optimize=True)
 
     if omegas_is_scalar:
         return S_one(omegas)[None, :, :]
     return jax.vmap(S_one, in_axes=0, out_axes=0)(omegas)
+
+
+@functools.lru_cache(maxsize=16)
+def _compute_S_omega_sharded_kernel(
+    mesh, nelec: int, nb: int, omegas_is_scalar: bool, delta_mode: str,
+):
+    """2D-sharded ``compute_S_omega`` kernel: zero band-square replication, reduces only ``(nw, 3, 3)``."""
+    delta_spec = P(None, "x", "y") if delta_mode == "sharded_3d" else P()
+
+    def _body(v_loc, de_in, f_nk, omegas, pref_c, eta_c):
+        tr = int(v_loc.shape[2])
+        tc = int(v_loc.shape[3])
+        r_off = jax.lax.axis_index("x") * tr
+        c_off = jax.lax.axis_index("y") * tc
+        r_idx = r_off + jnp.arange(tr, dtype=jnp.int32)
+        c_idx = c_off + jnp.arange(tc, dtype=jnp.int32)
+        pair_mask = ((r_idx >= nelec) & (r_idx < nb))[None, :, None] & (
+            (c_idx >= 0) & (c_idx < nelec)
+        )[None, None, :]
+        r_safe = jnp.clip(r_idx, 0, max(nb - 1, 0))
+        c_safe = jnp.clip(c_idx, 0, max(nb - 1, 0))
+        if delta_mode == "energies_2d":
+            dE_loc = de_in[:, r_safe, None] - de_in[:, None, c_safe]
+        elif delta_mode == "sharded_3d":
+            dE_loc = de_in
+        else:
+            # Replicated 3D fallback: index only the local (tr, tc) slice.
+            dE_loc = de_in[:, r_safe[:, None], c_safe[None, :]]
+        fv_minus_fc = f_nk[:, None, c_safe] - f_nk[:, r_safe, None]
+        S_local = _S_from_cv(
+            v_loc, dE_loc, fv_minus_fc, omegas, pref_c, eta_c,
+            omegas_is_scalar=omegas_is_scalar, mask=pair_mask,
+        )
+        return lxkit.ordered_psum(S_local, ("x", "y"))
+
+    return jax.jit(shard_map(
+        _body,
+        mesh=mesh,
+        in_specs=(P(None, None, "x", "y"), delta_spec, P(), P(), P(), P()),
+        out_specs=P(),
+        check_vma=False,
+    ))
+
+
+@functools.lru_cache(maxsize=16)
+def _compute_S_omega_cv_sharded_kernel(
+    mesh, omegas_is_scalar: bool, de_mode: str, nc_valid: int, nv_valid: int,
+):
+    """2D-sharded ``compute_S_omega_cv`` kernel with deterministic ``ordered_psum``."""
+    if de_mode == "sharded_3d":
+        def _body(v_loc, dE_loc, omegas, pref_c, eta_c):
+            S_local = _S_from_cv(
+                v_loc, dE_loc, jnp.ones_like(dE_loc), omegas, pref_c, eta_c,
+                omegas_is_scalar=omegas_is_scalar,
+            )
+            return lxkit.ordered_psum(S_local, ("x", "y"))
+
+        return jax.jit(shard_map(
+            _body,
+            mesh=mesh,
+            in_specs=(P(None, None, "x", "y"), P(None, "x", "y"), P(), P(), P()),
+            out_specs=P(),
+            check_vma=False,
+        ))
+
+    if de_mode == "pair_1d_sharded":
+        def _body(v_loc, ec_loc, ev_loc, omegas, pref_c, eta_c):
+            dE_loc = ec_loc[:, :, None] - ev_loc[:, None, :]
+            S_local = _S_from_cv(
+                v_loc, dE_loc, jnp.ones_like(dE_loc), omegas, pref_c, eta_c,
+                omegas_is_scalar=omegas_is_scalar,
+            )
+            return lxkit.ordered_psum(S_local, ("x", "y"))
+
+        return jax.jit(shard_map(
+            _body,
+            mesh=mesh,
+            in_specs=(P(None, None, "x", "y"), P(None, "x"), P(None, "y"), P(), P(), P()),
+            out_specs=P(),
+            check_vma=False,
+        ))
+
+    if de_mode == "pair_replicated":
+        def _body(v_loc, ec_full, ev_full, omegas, pref_c, eta_c):
+            tr = int(v_loc.shape[2])
+            tc = int(v_loc.shape[3])
+            r_idx = jax.lax.axis_index("x") * tr + jnp.arange(tr, dtype=jnp.int32)
+            c_idx = jax.lax.axis_index("y") * tc + jnp.arange(tc, dtype=jnp.int32)
+            valid = (r_idx < nc_valid)[None, :, None] & (c_idx < nv_valid)[None, None, :]
+            r_safe = jnp.minimum(r_idx, max(nc_valid - 1, 0))
+            c_safe = jnp.minimum(c_idx, max(nv_valid - 1, 0))
+            dE_loc = jnp.where(valid, ec_full[:, r_safe, None] - ev_full[:, None, c_safe], jnp.inf)
+            S_local = _S_from_cv(
+                v_loc, dE_loc, jnp.ones_like(dE_loc), omegas, pref_c, eta_c,
+                omegas_is_scalar=omegas_is_scalar, mask=valid,
+            )
+            return lxkit.ordered_psum(S_local, ("x", "y"))
+
+        return jax.jit(shard_map(
+            _body,
+            mesh=mesh,
+            in_specs=(P(None, None, "x", "y"), P(), P(), P(), P(), P()),
+            out_specs=P(),
+            check_vma=False,
+        ))
+
+    # Fallback: replicated 3D dE_cv with sharded v_cvk
+    def _body(v_loc, dE_full, omegas, pref_c, eta_c):
+        tr = int(v_loc.shape[2])
+        tc = int(v_loc.shape[3])
+        r_idx = jax.lax.axis_index("x") * tr + jnp.arange(tr, dtype=jnp.int32)
+        c_idx = jax.lax.axis_index("y") * tc + jnp.arange(tc, dtype=jnp.int32)
+        valid = (r_idx < nc_valid)[None, :, None] & (c_idx < nv_valid)[None, None, :]
+        r_safe = jnp.minimum(r_idx, max(nc_valid - 1, 0))
+        c_safe = jnp.minimum(c_idx, max(nv_valid - 1, 0))
+        dE_loc = jnp.where(valid, dE_full[:, r_safe[:, None], c_safe[None, :]], jnp.inf)
+        S_local = _S_from_cv(
+            v_loc, dE_loc, jnp.ones_like(dE_loc), omegas, pref_c, eta_c,
+            omegas_is_scalar=omegas_is_scalar, mask=valid,
+        )
+        return lxkit.ordered_psum(S_local, ("x", "y"))
+
+    return jax.jit(shard_map(
+        _body,
+        mesh=mesh,
+        in_specs=(P(None, None, "x", "y"), P(), P(), P(), P()),
+        out_specs=P(),
+        check_vma=False,
+    ))
 
 
 def s_tensor_crystal_hessian_to_cartesian_q2(H_crys, bvec_cart):
@@ -224,25 +525,52 @@ def compute_S_omega(
     omegas: jnp.ndarray,
     eta: float = 0.0,
 ) -> jnp.ndarray:
+    """Compute ``S_{αβ}(ω)`` from full ``dipole_cart`` and either ``deltaE (nk, nb, nb)`` or ``band_energies (nk, nb)``.
+
+    When ``dipole_cart`` is 2D-sharded at ``P(None, None, 'x', 'y')`` on a
+    multi-device mesh, runs inside ``shard_map`` and reduces only the
+    ``(n_omega, 3, 3)`` S-tensor via ``lxkit.ordered_psum`` (zero band-square
+    replication).
+    """
     nb = int(f_nk.shape[1])
     occ0 = jnp.asarray(f_nk[0], dtype=jnp.float64)
     nelec = int(jnp.clip(jnp.sum(occ0 > 0.5), 0, nb))
 
     pref = 4.0 / (float(cell_volume) * float(nk_tot) * float(max(nspin, 1)) * float(max(nspinor, 1)))
-    pref_c = jnp.asarray(pref, dtype=jnp.complex128)
-    eta_c = jnp.asarray(1j * float(eta), dtype=jnp.complex128)
-
     omegas_arr = jnp.asarray(omegas, dtype=jnp.complex128)
     omegas_is_scalar = omegas_arr.ndim == 0
+
+    mesh = _detect_xy_sharding(dipole_cart)
+    if mesh is not None:
+        if deltaE.ndim == 2:
+            delta_mode = "energies_2d"
+            de_arg = _ensure_replicated(deltaE, mesh, dtype=jnp.float64)
+        elif _is_sharded_on(deltaE, mesh, (None, "x", "y")):
+            delta_mode = "sharded_3d"
+            de_arg = deltaE
+        else:
+            delta_mode = "replicated_3d"
+            de_arg = _ensure_replicated(deltaE, mesh, dtype=jnp.float64)
+        f_arg = _ensure_replicated(f_nk, mesh, dtype=jnp.float64)
+        w_arg = _ensure_replicated(omegas_arr, mesh, dtype=jnp.complex128)
+        pref_arg = _ensure_replicated(pref, mesh, dtype=jnp.complex128)
+        eta_arg = _ensure_replicated(1j * float(eta), mesh, dtype=jnp.complex128)
+        return _compute_S_omega_sharded_kernel(
+            mesh, nelec, nb, omegas_is_scalar, delta_mode,
+        )(dipole_cart, de_arg, f_arg, w_arg, pref_arg, eta_arg)
+
+    pref_c = jnp.asarray(pref, dtype=jnp.complex128)
+    eta_c = jnp.asarray(1j * float(eta), dtype=jnp.complex128)
     return _compute_S_omega_jit(
         dipole_cart, deltaE, f_nk, omegas_arr, pref_c, eta_c,
         nelec=nelec, nb=nb, omegas_is_scalar=omegas_is_scalar,
+        delta_is_2d=(deltaE.ndim == 2),
     )
 
 
 def compute_S_omega_cv(
     v_cvk: jnp.ndarray,
-    dE_cv: jnp.ndarray,
+    dE_cv: jnp.ndarray | tuple[jnp.ndarray, jnp.ndarray],
     cell_volume: float,
     nk_tot: int,
     nspin: int,
@@ -252,13 +580,52 @@ def compute_S_omega_cv(
 ) -> jnp.ndarray:
     """:func:`compute_S_omega` from the (c, v) block with step occupations
     (f_v − f_c = 1), the static head's case; the block comes from
-    ``file_io.restart_bundle.read_dipole_cv_block``."""
+    ``file_io.restart_bundle.read_dipole_cv_block``.
+
+    ``dE_cv`` may be a 3D ``(nk, nc, nv)`` array (replicated or 2D-sharded at
+    ``P(None, 'x', 'y')``) OR a 2-tuple ``(e_c, e_v)`` of 2D band energies
+    ``(nk, nc)`` and ``(nk, nv)`` from which ``E_c − E_v`` is formed on the fly
+    without materializing ``(nk, nc, nv)``.
+    """
     pref = 4.0 / (float(cell_volume) * float(nk_tot) * float(max(nspin, 1)) * float(max(nspinor, 1)))
     omegas_arr = jnp.asarray(omegas, dtype=jnp.complex128)
+    omegas_is_scalar = omegas_arr.ndim == 0
+
+    mesh = _detect_xy_sharding(v_cvk)
+    if mesh is not None:
+        w_arg = _ensure_replicated(omegas_arr, mesh, dtype=jnp.complex128)
+        pref_arg = _ensure_replicated(pref, mesh, dtype=jnp.complex128)
+        eta_arg = _ensure_replicated(1j * float(eta), mesh, dtype=jnp.complex128)
+        if isinstance(dE_cv, tuple):
+            ec, ev = dE_cv
+            if _is_sharded_on(ec, mesh, (None, "x")) and _is_sharded_on(ev, mesh, (None, "y")):
+                return _compute_S_omega_cv_sharded_kernel(
+                    mesh, omegas_is_scalar, "pair_1d_sharded", int(ec.shape[1]), int(ev.shape[1]),
+                )(v_cvk, ec, ev, w_arg, pref_arg, eta_arg)
+            ec_rep = _ensure_replicated(ec, mesh, dtype=jnp.float64)
+            ev_rep = _ensure_replicated(ev, mesh, dtype=jnp.float64)
+            return _compute_S_omega_cv_sharded_kernel(
+                mesh, omegas_is_scalar, "pair_replicated", int(ec_rep.shape[1]), int(ev_rep.shape[1]),
+            )(v_cvk, ec_rep, ev_rep, w_arg, pref_arg, eta_arg)
+        if _is_sharded_on(dE_cv, mesh, (None, "x", "y")):
+            return _compute_S_omega_cv_sharded_kernel(
+                mesh, omegas_is_scalar, "sharded_3d", int(dE_cv.shape[1]), int(dE_cv.shape[2]),
+            )(v_cvk, dE_cv, w_arg, pref_arg, eta_arg)
+        dE_rep = _ensure_replicated(dE_cv, mesh, dtype=jnp.float64)
+        return _compute_S_omega_cv_sharded_kernel(
+            mesh, omegas_is_scalar, "replicated_3d", int(dE_rep.shape[1]), int(dE_rep.shape[2]),
+        )(v_cvk, dE_rep, w_arg, pref_arg, eta_arg)
+
+    pref_c = jnp.asarray(pref, dtype=jnp.complex128)
+    eta_c = jnp.asarray(1j * float(eta), dtype=jnp.complex128)
+    if isinstance(dE_cv, tuple):
+        ec, ev = dE_cv
+        return _compute_S_omega_cv_pair_jit(
+            v_cvk, ec, ev, omegas_arr, pref_c, eta_c,
+            omegas_is_scalar=omegas_is_scalar)
     return _compute_S_omega_cv_jit(
-        v_cvk, dE_cv, omegas_arr, jnp.asarray(pref, dtype=jnp.complex128),
-        jnp.asarray(1j * float(eta), dtype=jnp.complex128),
-        omegas_is_scalar=omegas_arr.ndim == 0)
+        v_cvk, dE_cv, omegas_arr, pref_c, eta_c,
+        omegas_is_scalar=omegas_is_scalar)
 
 
 @functools.partial(jax.jit, static_argnames=('omegas_is_scalar',))
@@ -268,8 +635,17 @@ def _compute_S_omega_cv_jit(v_cvk, dE_cv, omegas, pref_c, eta_c, *,
                       eta_c, omegas_is_scalar=omegas_is_scalar)
 
 
+@functools.partial(jax.jit, static_argnames=('omegas_is_scalar',))
+def _compute_S_omega_cv_pair_jit(v_cvk, ec, ev, omegas, pref_c, eta_c, *,
+                                 omegas_is_scalar: bool):
+    dE_cv = ec[:, :, None] - ev[:, None, :]
+    return _S_from_cv(v_cvk, dE_cv, jnp.ones_like(dE_cv), omegas, pref_c,
+                      eta_c, omegas_is_scalar=omegas_is_scalar)
+
+
 __all__ = [
     "read_dipole_h5",
+    "read_dipole_cv_sharded",
     "compute_S_omega",
     "compute_S_omega_cv",
     "s_tensor_crystal_hessian_to_cartesian_q2",

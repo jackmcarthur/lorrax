@@ -689,11 +689,12 @@ def vnl_matrix_from_kdata(psi_box, Gk_crys, kdata, mask=None):
 
     psi_G = gather_psi_G_from_crys(psi_box, Gk_crys, mask)
     # Slice to physical spinor components if bispinor wavefunctions have
-    # more spinor components than the E_super block-diagonal (e.g. 4 vs 2).
-    nspinor_E = kdata.E_super.shape[0]
+    # more spinor components than the VNL coupling (e.g. 4 vs 2).
+    coupling = vnl_ops.preferred_coupling(kdata)
+    nspinor_E = vnl_ops.coupling_nspinor(kdata)
     if psi_G.shape[1] > nspinor_E:
         psi_G = psi_G[:, :nspinor_E, :]
-    return vnl_ops.vnl_matrix(psi_G, kdata.Z, kdata.E_super)
+    return vnl_ops.vnl_matrix(psi_G, kdata.Z, coupling)
 
 
 def build_h_diag(
@@ -742,7 +743,7 @@ def setup_H_k_from_kvec(
     meta,
     V_loc_r: jax.Array | None = None,
     ngkmax: int | None = None,
-    *, compact_vnl: bool = False,
+    *, compact_vnl: bool = True,
 ) -> HamiltonianK:
     """Assemble per-k Hamiltonian data (standalone, no SymMaps / WFN.h5).
 
@@ -756,8 +757,9 @@ def setup_H_k_from_kvec(
     V_loc_r : (nx, ny, nz) — ionic local potential alone, for h_diag.
     ngkmax : int, optional — pad all arrays to this size for uniform JIT.
         If None, no padding (arrays have natural nG length).
-    compact_vnl : bool — use compact SOC coupling blocks in vnl_E.
-        Dense remains the default for consumers requiring an array.
+    compact_vnl : bool — use sparse ``CompactVNLCoupling`` (default ``True``,
+        reusing ``vnl_setup.E_compact`` with zero per-k rebuild).  Pass
+        ``False`` only for legacy callers explicitly requiring a dense array.
     """
     import psp.vnl_ops as vnl_ops
 
@@ -765,7 +767,7 @@ def setup_H_k_from_kvec(
     nG_actual = int(Gx.shape[0])
 
     # Pre-pad Gk_int + per-G arrays to ngkmax BEFORE the vnl call so
-    # build_vnl_kdata_from_kvec sees a shape-stable G-sphere across all
+    # build_vnl_kdata_traced sees a shape-stable G-sphere across all
     # k-points — its assembly (the _assemble_Z_jit kernel) then compiles
     # once and is reused for every k.  Tail-G entries hold (0,0,0); Z is
     # computed there at K=kvec (finite, in-table values) and zeroed
@@ -781,14 +783,19 @@ def setup_H_k_from_kvec(
     else:
         mask = jnp.ones(nG_actual, dtype=jnp.bool_)
 
-    Gk_int = np.stack([np.asarray(Gx), np.asarray(Gy), np.asarray(Gz)], axis=-1)
-    kdata = vnl_ops.build_vnl_kdata_from_kvec(kvec, Gk_int, vnl_setup)
+    # Stay on device — avoids per-k D2H sync & immediate re-upload.
+    Gk_int = jnp.stack([Gx, Gy, Gz], axis=-1)
+    kdata = vnl_ops.build_vnl_kdata_traced(
+        jnp.asarray(kvec, dtype=jnp.float64), Gk_int, vnl_setup)
 
     # Tail-G mask: padded Z entries are non-zero (computed at K=kvec) —
     # mask them so apply_vnl / Q-projections never see spurious overlap.
     vnl_Z = jnp.where(mask[None, :], kdata.Z, jnp.zeros((), dtype=kdata.Z.dtype))
-    vnl_E = (vnl_ops.compact_vnl_coupling(vnl_setup)
-             if compact_vnl else kdata.E_super)
+    if compact_vnl:
+        vnl_E = vnl_ops.preferred_coupling(vnl_setup)
+    else:
+        vnl_E = (kdata.E_super if kdata.E_super is not None
+                 else vnl_ops.build_dense_E_super(vnl_setup))
 
     h_diag = (build_h_diag(T_diag, V_loc_r, vnl_Z, vnl_E)
               if V_loc_r is not None else T_diag)
@@ -850,11 +857,9 @@ def apply_H_k(psi_box, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask):
        local_potential(psi_r, V_scf), axes=(-3, -2, -1), norm='ortho'
    )[:, :, Gx, Gy, Gz] * mask_f
 
-    # ── V_NL: Kleinman–Bylander (project → D → unproject) ───────────
-    P = jnp.einsum('RG,vsG->Rsv', jnp.conj(vnl_Z), psi_G, optimize=True)
-    from psp.vnl_ops import apply_projector_coupling
-    D = apply_projector_coupling(P, vnl_E)
-    H_G = H_G + jnp.einsum('RG,Rsv->vsG', vnl_Z, D, optimize=True) * mask_f
+    # ── V_NL: Kleinman–Bylander (transpose-free project → D → unproject) ──
+    from psp.vnl_ops import _apply_vnl_impl
+    H_G = H_G + _apply_vnl_impl(psi_G, vnl_Z, vnl_E) * mask_f
 
     return H_G
 
@@ -904,11 +909,9 @@ def apply_H_k_from_G(psi_G, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask):
     Vpsi_box = local_fftn3(local_potential(psi_r, V_scf), axes=(-3, -2, -1), norm='ortho')
     H_G = H_G + Vpsi_box[:, :, Gx, Gy, Gz] * mask_f
 
-    # V_NL on the G-sphere directly.
-    P = jnp.einsum('RG,vsG->Rsv', jnp.conj(vnl_Z), psi_G_m, optimize=True)
-    from psp.vnl_ops import apply_projector_coupling
-    D = apply_projector_coupling(P, vnl_E)
-    H_G = H_G + jnp.einsum('RG,Rsv->vsG', vnl_Z, D, optimize=True) * mask_f
+    # V_NL on the G-sphere directly (transpose-free).
+    from psp.vnl_ops import _apply_vnl_impl
+    H_G = H_G + _apply_vnl_impl(psi_G_m, vnl_Z, vnl_E) * mask_f
 
     return H_G
 
@@ -993,6 +996,120 @@ def dense_matrix_k(T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask, *, nspinor):
     h_pad = jnp.max(jnp.sum(jnp.abs(H), axis=1)) + 1.0
     pad = jnp.tile(~mask, nspinor)
     return H + jnp.diag(jnp.where(pad, h_pad, 0.0)), h_pad
+
+
+@functools.lru_cache(maxsize=16)
+def _dense_matrix_k_sharded_kernel(mesh, nspinor: int, ngkmax: int, col_chunk: int, e_treedef):
+    from jax import shard_map
+    from jax.sharding import PartitionSpec as P
+    import lxkit
+
+    n = int(nspinor) * int(ngkmax)
+    px = int(mesh.shape["x"])
+    py = int(mesh.shape["y"])
+    r_len = n // px
+    c_len = n // py
+    blk = min(c_len, max(1, int(col_chunk)))
+    n_chunks = (c_len + blk - 1) // blk
+    c_pad = n_chunks * blk
+    E_spec = jax.tree_util.tree_unflatten(e_treedef, [P()] * e_treedef.num_leaves)
+
+    def _build_tile(T_d, V_s, gx, gy, gz, z_proj, e_coup, m_g):
+        ix = jax.lax.axis_index("x")
+        iy = jax.lax.axis_index("y")
+        r0 = ix * r_len
+        c0 = iy * c_len
+
+        def _chunk_step(row_abs_acc, ic):
+            local_c = ic * blk + jnp.arange(blk, dtype=jnp.int32)
+            in_tile = local_c < c_len
+            global_c = jnp.minimum(c0 + local_c, n - 1)
+            unit = (
+                jax.nn.one_hot(global_c, n, dtype=jnp.complex128)
+                * in_tile[:, None]
+            ).reshape(blk, int(nspinor), int(ngkmax))
+            cols = apply_H_k_batched(
+                unit, T_d, V_s, gx, gy, gz, z_proj, e_coup, m_g
+            ).reshape(blk, n)
+            cols_slice = jax.lax.dynamic_slice(
+                cols, (jnp.int32(0), jnp.int32(r0)), (blk, r_len)
+            )
+            cols_slice = jnp.where(in_tile[:, None], cols_slice, 0.0 + 0.0j)
+            row_abs_acc = row_abs_acc + jnp.sum(jnp.abs(cols_slice), axis=0)
+            return row_abs_acc, cols_slice
+
+        row_abs_tile, chunks = jax.lax.scan(
+            _chunk_step,
+            jnp.zeros((r_len,), dtype=jnp.float64),
+            jnp.arange(n_chunks, dtype=jnp.int32),
+        )
+        row_abs = lxkit.ordered_psum(row_abs_tile, "y")
+        h_pad = jax.lax.pmax(jnp.max(row_abs), "x") + 1.0
+        H_tile = chunks.reshape(c_pad, r_len)[:c_len, :].T
+        pad = jnp.tile(~m_g, int(nspinor))
+        r_ids = r0 + jnp.arange(r_len, dtype=jnp.int32)
+        c_ids = c0 + jnp.arange(c_len, dtype=jnp.int32)
+        diag_pad = (r_ids[:, None] == c_ids[None, :]) & pad[r_ids][:, None]
+        H_tile = H_tile + jnp.where(diag_pad, h_pad, 0.0)
+        return H_tile, h_pad
+
+    return jax.jit(shard_map(
+        _build_tile,
+        mesh=mesh,
+        in_specs=(P(), P(), P(), P(), P(), P(), E_spec, P()),
+        out_specs=(P("x", "y"), P()),
+        check_vma=False,
+    ))
+
+
+def dense_matrix_k_sharded(
+    T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask, *,
+    nspinor: int,
+    mesh,
+    col_chunk: int = 128,
+):
+    """Build 2D-sharded ``H_k`` at ``P('x', 'y')`` with ``O(N^2 / P)`` peak HBM per rank.
+
+    Each rank evaluates ``apply_H_k_batched`` only on its column block in
+    chunks of width ``col_chunk`` and retains only its row block, avoiding any
+    single-device ``(N, N)`` allocation.  Requires ``N = nspinor * ngkmax``
+    divisible by both ``mesh.shape['x']`` and ``mesh.shape['y']``.
+    Returns ``(H_sharded, h_pad)`` where ``H_sharded`` has sharding
+    ``NamedSharding(mesh, P('x', 'y'))`` and ``h_pad`` is replicated scalar.
+    """
+    from jax.sharding import NamedSharding
+    from common.collectives import replicate_to_mesh
+
+    ngkmax = int(T_diag.shape[0])
+    n = int(nspinor) * ngkmax
+    px = int(mesh.shape["x"])
+    py = int(mesh.shape["y"])
+    if n % px != 0 or n % py != 0:
+        raise ValueError(
+            f"dense_matrix_k_sharded requires N={n} divisible by mesh "
+            f"shape ({px}, {py})")
+
+    def _rep_leaf(x):
+        if x is None:
+            return None
+        if isinstance(x, jax.Array):
+            sh = getattr(x, "sharding", None)
+            if isinstance(sh, NamedSharding) and sh.mesh == mesh and sh.is_fully_replicated:
+                return x
+        return replicate_to_mesh(np.asarray(x), mesh)
+
+    T_rep = _rep_leaf(T_diag)
+    V_rep = _rep_leaf(V_scf)
+    Gx_rep = _rep_leaf(Gx)
+    Gy_rep = _rep_leaf(Gy)
+    Gz_rep = _rep_leaf(Gz)
+    Z_rep = _rep_leaf(vnl_Z)
+    E_rep = jax.tree_util.tree_map(_rep_leaf, vnl_E)
+    mask_rep = _rep_leaf(mask)
+    e_treedef = jax.tree_util.tree_structure(E_rep)
+    return _dense_matrix_k_sharded_kernel(
+        mesh, int(nspinor), ngkmax, int(col_chunk), e_treedef
+    )(T_rep, V_rep, Gx_rep, Gy_rep, Gz_rep, Z_rep, E_rep, mask_rep)
 
 
 def matrix(psi_box: jax.Array, H_k: HamiltonianK) -> jax.Array:

@@ -85,8 +85,23 @@ def _stack_centres_fn(mesh, nd: int):
 @lru_cache(maxsize=None)
 def _diagonal_hamiltonian_fn(mesh, dtype):
     target_dtype = jnp.dtype(dtype)
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
 
     def _diagonal_hamiltonian(e):
+        nk, nb = int(e.shape[0]), int(e.shape[1])
+        if nb % px == 0 and nb % py == 0:
+            nbx, nby = nb // px, nb // py
+
+            def _local(e_rep):
+                m_idx = jax.lax.axis_index("x") * nbx + jnp.arange(nbx, dtype=jnp.int32)
+                n_idx = jax.lax.axis_index("y") * nby + jnp.arange(nby, dtype=jnp.int32)
+                e_m = jnp.take(e_rep, m_idx, axis=1)
+                diag = (m_idx[:, None] == n_idx[None, :])[None, :, :]
+                return jnp.where(diag, e_m[:, :, None], 0.0).astype(target_dtype)
+
+            return jax.shard_map(
+                _local, mesh=mesh, in_specs=P(),
+                out_specs=P(None, "x", "y"), check_vma=False)(e)
         return jax.vmap(jnp.diag)(e).astype(target_dtype)
 
     return jax.jit(
@@ -1015,6 +1030,47 @@ def line_index_table(
     return np.asarray(lines, dtype=np.int64)
 
 
+def _sharded_identity_stack(n_lines: int, nb: int, dtype, mesh):
+    """Allocate ``(n_lines, nb, nb)`` identity directly at ``P(None, 'x', 'y')``."""
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    line_sharding = NamedSharding(mesh, P(None, "x", "y"))
+    if nb % px != 0 or nb % py != 0:
+        return jax.jit(
+            lambda: jnp.broadcast_to(jnp.eye(nb, dtype=dtype), (n_lines, nb, nb)),
+            out_shardings=line_sharding,
+        )()
+    nbx, nby = nb // px, nb // py
+
+    def _make():
+        m_idx = jax.lax.axis_index("x") * nbx + jnp.arange(nbx, dtype=jnp.int32)
+        n_idx = jax.lax.axis_index("y") * nby + jnp.arange(nby, dtype=jnp.int32)
+        eye_tile = (m_idx[:, None] == n_idx[None, :]).astype(dtype)
+        return jnp.broadcast_to(eye_tile[None, :, :], (n_lines, nbx, nby))
+
+    return jax.jit(jax.shard_map(
+        _make, mesh=mesh, in_specs=(),
+        out_specs=P(None, "x", "y"), check_vma=False))()
+
+
+def _sharded_dagger(A, mesh):
+    """Conjugate-transpose ``(L, nb, nb)`` staying at ``P(None, 'x', 'y')``."""
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    nb = int(A.shape[-1])
+    line_sharding = NamedSharding(mesh, P(None, "x", "y"))
+    if px == py and nb % px == 0:
+        perm = ([(y * px + x, x * px + y) for x in range(px) for y in range(px)]
+                if px > 1 else None)
+
+        def _dag(a_loc):
+            a_t = a_loc if perm is None else jax.lax.ppermute(a_loc, ("x", "y"), perm)
+            return jnp.swapaxes(jnp.conj(a_t), -1, -2)
+
+        return jax.jit(jax.shard_map(
+            _dag, mesh=mesh, in_specs=P(None, "x", "y"),
+            out_specs=P(None, "x", "y"), check_vma=False))(A)
+    return jax.jit(_dagger, out_shardings=line_sharding)(A)
+
+
 def transported_frame(
     links_direction,
     forward_neighbors: np.ndarray,
@@ -1026,57 +1082,116 @@ def transported_frame(
 ) -> tuple[jax.Array, float]:
     """Return the frame parallel-transported along one reduced direction.
 
-    ``U(k)`` is built by walking every ``+b_i`` line of the mesh from its own
-    base point, ``U(k+b_i) = L_i(k)^H U(k)``, and is then TWISTED so the line
-    closes on the torus: with ``S`` the line's holonomy the frame carries an
-    extra ``S^(-t/N)``.  Both properties are needed and neither is optional:
-
-    * transported, so ``H_t = U^H diag(E) U`` is the DFT Hamiltonian in a
-      frame that follows the manifold smoothly THROUGH band crossings — the
-      sorted spectrum's kinks are a property of the labelling, not of the
-      operator (claims 0183, 0187);
-    * closed, so ``H_t`` is PERIODIC along that direction.  Untwisted, the
-      frame jumps by the Wilson loop at the zone boundary and the FFT
-      derivative rings on that discontinuity.
-
-    The spectral derivative along ``b_i`` is a per-line 1-D operation, so
-    nothing is required of this frame in the other two directions; that is
-    why one frame per direction is built rather than one global sweep, whose
-    big-loop holonomies measured 13-18x worse on the crossing fixture.
-
-    In the twisted frame the transported link is the per-line CONSTANT
-    ``S^(-1/N)``, so the fourth-order connection of it carries no
-    finite-difference truncation error of its own.
-
-    Returns ``(U, max|S - 1|)``; the second value is the transport holonomy
-    diagnostic, stamped on the artifact.
+    All ``(n_lines, nb, nb)`` and ``(nk, nb, nb)`` intermediates — including
+    the holonomy ``S``, its Hermitian eigensolve via ``distrib_la``, the
+    per-step twist factors, and the output frame ``U`` — stay 2D-sharded at
+    ``P(None, 'x', 'y')`` from allocation to return (zero ``O(nk * nb^2)``
+    replication on any rank).
     """
+    import distrib_la
+    from lxkit import ordered_psum
+
     links = jnp.asarray(links_direction)
     order = line_index_table(forward_neighbors, direction, extent)
     n_lines, n = order.shape
     nk, nb = int(links.shape[0]), int(links.shape[-1])
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
     line_sharding = NamedSharding(mesh, P(None, "x", "y"))
-    stack_sharding = NamedSharding(mesh, P(None, None, "x", "y"))
+    can_shard_2d = (nb % px == 0 and nb % py == 0)
 
-    frames = [jax.lax.with_sharding_constraint(
-        jnp.broadcast_to(jnp.eye(nb, dtype=links.dtype), (n_lines, nb, nb)),
-        line_sharding)]
+    eye_stack = _sharded_identity_stack(n_lines, nb, links.dtype, mesh)
+    frames = [eye_stack]
     for step in range(1, n):
-        frames.append(band_matmul(
-            _dagger(links[order[:, step - 1]]), frames[-1]))
-    holonomy = band_matmul(_dagger(links[order[:, n - 1]]), frames[-1])
+        step_links = links[order[:, step - 1]]
+        frames.append(band_matmul(_sharded_dagger(step_links, mesh), frames[-1]))
+    last_links = links[order[:, n - 1]]
+    holonomy = band_matmul(_sharded_dagger(last_links, mesh), frames[-1])
+    holonomy = jax.lax.with_sharding_constraint(holonomy, line_sharding)
 
-    # The line holonomies are the ONE object this service replicates: there
-    # are nk/extent of them, i.e. one full-BZ band matrix divided by the
-    # mesh extent, and a batched eigh needs them whole.
+    if can_shard_2d:
+        nbx, nby = nb // px, nb // py
+        S_dag = _sharded_dagger(holonomy, mesh)
+
+        def _combo_and_defect(s_loc, sd_loc):
+            herm = 0.5 * (s_loc + sd_loc)
+            aherm = (s_loc - sd_loc) / 2.0j
+            h_combo = herm + 0.7548 * aherm
+            m_idx = jax.lax.axis_index("x") * nbx + jnp.arange(nbx, dtype=jnp.int32)
+            n_idx = jax.lax.axis_index("y") * nby + jnp.arange(nby, dtype=jnp.int32)
+            eye_tile = (m_idx[:, None] == n_idx[None, :]).astype(s_loc.dtype)
+            loc_max = jnp.max(jnp.abs(s_loc - eye_tile[None, :, :]))
+            return h_combo, jax.lax.pmax(loc_max, ("x", "y"))
+
+        H_combo, defect_dev = jax.jit(jax.shard_map(
+            _combo_and_defect, mesh=mesh,
+            in_specs=(P(None, "x", "y"), P(None, "x", "y")),
+            out_specs=(P(None, "x", "y"), P()),
+            check_vma=False))(holonomy, S_dag)
+
+        if mesh.size == 1:
+            _values, V = eigh_local(H_combo)
+        else:
+            eigh_plan = distrib_la.plan("eigh", mesh, backend="auto")
+            _values, V = eigh_plan.batched(H_combo)
+        V = jax.lax.with_sharding_constraint(V, line_sharding)
+
+        # theta = angle(diag(V† S V)) via 2D sharded SV = S @ V and O(nb) reduction.
+        SV = band_matmul(holonomy, V)
+
+        def _theta_sharded(v_loc, sv_loc):
+            loc_diag = jnp.sum(jnp.conj(v_loc) * sv_loc, axis=1)  # (n_lines, nby)
+            sum_x = ordered_psum(loc_diag, "x") if px > 1 else loc_diag
+            full_diag = (jax.lax.all_gather(sum_x, "y", axis=1, tiled=True)
+                         if py > 1 else sum_x)
+            return jnp.angle(full_diag)
+
+        theta = jax.jit(jax.shard_map(
+            _theta_sharded, mesh=mesh,
+            in_specs=(P(None, "x", "y"), P(None, "x", "y")),
+            out_specs=P(), check_vma=False))(V, SV)
+
+        V_dag = _sharded_dagger(V, mesh)
+
+        def _scale_cols(v_loc, phase_rep):
+            y0 = jax.lax.axis_index("y") * nby
+            p_loc = jax.lax.dynamic_slice_in_dim(phase_rep, y0, nby, axis=1)
+            return v_loc * p_loc[:, None, :]
+
+        scale_cols_fn = jax.jit(jax.shard_map(
+            _scale_cols, mesh=mesh,
+            in_specs=(P(None, "x", "y"), P()),
+            out_specs=P(None, "x", "y"), check_vma=False))
+
+        # Stream twist step-by-step at P(None, 'x', 'y') — never materializes
+        # a replicated (n, n_lines, nb, nb) twist or U array.
+        twisted_steps = [frames[0]]
+        for t in range(1, n):
+            phase_t = jnp.exp((-1.0j * float(t) / float(n)) * theta)
+            V_scaled = scale_cols_fn(V, phase_t)
+            twist_t = band_matmul(V_scaled, V_dag)
+            twisted_steps.append(band_matmul(frames[t], twist_t))
+
+        from common.collectives import replicate_to_mesh
+        inv_order = replicate_to_mesh(
+            np.argsort(order.T.reshape(-1)).astype(np.int32), mesh)
+
+        def _assemble_U(inv_idx, *step_tiles):
+            stacked_loc = jnp.stack(step_tiles, axis=0)  # (n, n_lines, nbx, nby)
+            flat_loc = stacked_loc.reshape(nk, nbx, nby)
+            return jnp.take(flat_loc, inv_idx, axis=0)
+
+        U = jax.jit(jax.shard_map(
+            _assemble_U, mesh=mesh,
+            in_specs=(P(),) + (P(None, "x", "y"),) * n,
+            out_specs=P(None, "x", "y"), check_vma=False))(inv_order, *twisted_steps)
+        defect = float(jax.device_get(defect_dev))
+        return U, defect
+
+    # Fallback only when nb is not divisible by mesh axes (tiny non-padded unit tests).
     S = jax.lax.with_sharding_constraint(holonomy, NamedSharding(mesh, P()))
     eye = jnp.eye(nb, dtype=S.dtype)
     hermitian = 0.5 * (S + _dagger(S))
     antihermitian = (S - _dagger(S)) / 2.0j
-    # S is unitary, so its Hermitian and anti-Hermitian parts commute with it
-    # and with each other; a generic real combination of them therefore has
-    # the same eigenvectors and a batched Hermitian eigh diagonalizes S
-    # exactly, with no matrix-logarithm branch beyond the principal one.
     _values, V = eigh_local(hermitian + 0.7548 * antihermitian)
     theta = jnp.angle(jnp.diagonal(
         _dagger(V) @ S @ V, axis1=-2, axis2=-1))
@@ -1084,16 +1199,15 @@ def transported_frame(
     phase = jnp.exp(1.0j * exponents[:, None, None] * theta[None])
     twist = jnp.einsum("lij,tlj,lkj->tlik", V, phase, jnp.conj(V),
                        optimize=True)
+    stack_sharding = NamedSharding(mesh, P(None, None, "x", "y"))
     twist = jax.lax.with_sharding_constraint(twist, stack_sharding)
-
     stacked = jax.lax.with_sharding_constraint(
         jnp.stack(frames, axis=0), stack_sharding)
     twisted = make_distributed_band_matmul(mesh, n_batch_axes=2)(
         stacked, twist)
-    U = jnp.zeros((nk, nb, nb), dtype=links.dtype)
-    U = U.at[jnp.asarray(order.T.reshape(-1))].set(
-        twisted.reshape(n * n_lines, nb, nb))
-    U = jax.lax.with_sharding_constraint(U, line_sharding)
+    inv_order = jnp.asarray(np.argsort(order.T.reshape(-1)), dtype=jnp.int32)
+    U = jax.lax.with_sharding_constraint(
+        jnp.take(twisted.reshape(nk, nb, nb), inv_order, axis=0), line_sharding)
     defect = float(jax.device_get(jnp.max(jnp.abs(S - eye[None]))))
     return U, defect
 
@@ -1106,11 +1220,149 @@ def head_velocity_set(occupations_kn, tol: float = 1.0e-10):
     term).  Empty-empty and full-full blocks are not read.
     """
     f = jnp.asarray(occupations_kn)
-    nb = f.shape[-1]
-    diagonal = np.eye(nb, dtype=bool)[None]
+    nb = int(f.shape[-1])
+    idx = jnp.arange(nb, dtype=jnp.int32)
+    diagonal = (idx[:, None] == idx[None, :])[None]
     transition = (jnp.abs(f[:, :, None] - f[:, None, :]) > tol) & ~diagonal
     partial = (f > tol) & (f < 1.0 - tol)
     return transition | (diagonal & partial[:, :, None])
+
+
+def _zero_past_judged_sharded(arr, judged: int, *, mesh):
+    """Zero rows/cols ``>= judged`` inside a 2D ``shard_map`` (no ``(nb, nb)`` bool)."""
+    nb = int(arr.shape[-1])
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    if nb % px == 0 and nb % py == 0:
+        nbx, nby = nb // px, nb // py
+
+        def _mask_loc(a):
+            m_idx = jax.lax.axis_index("x") * nbx + jnp.arange(nbx, dtype=jnp.int32)
+            n_idx = jax.lax.axis_index("y") * nby + jnp.arange(nby, dtype=jnp.int32)
+            keep = ((m_idx < judged)[:, None] & (n_idx < judged)[None, :])[None, None]
+            return jnp.where(keep, a, 0.0)
+
+        return jax.jit(jax.shard_map(
+            _mask_loc, mesh=mesh,
+            in_specs=P(None, None, "x", "y"),
+            out_specs=P(None, None, "x", "y"),
+            check_vma=False))(arr)
+    idx = jnp.arange(nb, dtype=jnp.int32)
+    block = ((idx < judged)[:, None] & (idx < judged)[None, :])[None, None]
+    return jnp.where(block, arr, 0.0)
+
+
+def _sharded_velocity_validation_stats(
+    reconstructed, exact, energies, occupations, *, mesh, tol: float = 1.0e-10,
+):
+    """Compute head-set, transition, and per-axis velocity metrics lazily inside ``shard_map``.
+
+    Never materializes any ``(nk, nb, nb)`` boolean or float64 mask: each rank
+    evaluates ``head_velocity_set`` and ``transition`` on the fly from ``(nk, nb)``
+    ``energies`` / ``occupations`` over its own ``(nbx, nby)`` shard and reduces
+    only scalar sums + 3-element per-axis maxima via ``ordered_psum`` / ``pmax``.
+    """
+    from lxkit import ordered_psum
+
+    nb = int(reconstructed.shape[-1])
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    if nb % px == 0 and nb % py == 0:
+        from common.collectives import replicate_to_mesh
+
+        def _rep(x):
+            if isinstance(x, jax.Array):
+                sh = getattr(x, "sharding", None)
+                if isinstance(sh, NamedSharding) and sh.mesh == mesh and sh.is_fully_replicated:
+                    return x
+            return replicate_to_mesh(np.asarray(x, dtype=np.float64), mesh)
+
+        en_rep_in = _rep(energies)
+        occ_rep_in = _rep(occupations)
+        nbx, nby = nb // px, nb // py
+
+        def _local(rec_loc, ex_loc, en_rep, occ_rep):
+            m_idx = jax.lax.axis_index("x") * nbx + jnp.arange(nbx, dtype=jnp.int32)
+            n_idx = jax.lax.axis_index("y") * nby + jnp.arange(nby, dtype=jnp.int32)
+            f_m = jnp.take(occ_rep, m_idx, axis=1)  # (nk, nbx)
+            f_n = jnp.take(occ_rep, n_idx, axis=1)  # (nk, nby)
+            e_m = jnp.take(en_rep, m_idx, axis=1)   # (nk, nbx)
+            e_n = jnp.take(en_rep, n_idx, axis=1)   # (nk, nby)
+
+            diag = (m_idx[:, None] == n_idx[None, :])[None, :, :]          # (1, nbx, nby)
+            occ_diff = jnp.abs(f_m[:, :, None] - f_n[:, None, :]) > tol
+            partial_m = (f_m > tol) & (f_m < 1.0 - tol)
+            head_set = ((occ_diff & ~diag) | (diag & partial_m[:, :, None]))[None]
+
+            diff = rec_loc - ex_loc
+            diff2 = jnp.abs(diff) ** 2
+            ex2 = jnp.abs(ex_loc) ** 2
+            rec2 = jnp.abs(rec_loc) ** 2
+
+            head_err2 = jnp.sum(jnp.where(head_set, diff2, 0.0))
+            head_ref2 = jnp.sum(jnp.where(head_set, ex2, 0.0))
+
+            delta_e = e_m[:, :, None] - e_n[:, None, :]
+            trans = ((delta_e > 0.0) & occ_diff)[None]
+            ex_norm2 = jnp.sum(jnp.where(trans, ex2, 0.0))
+            rec_norm2 = jnp.sum(jnp.where(trans, rec2, 0.0))
+            trans_err2 = jnp.sum(jnp.where(trans, diff2, 0.0))
+            ovlp = jnp.sum(jnp.where(trans, jnp.conj(ex_loc) * rec_loc, 0.0 + 0.0j))
+
+            max_err_ax = jnp.max(jnp.abs(diff).reshape(3, -1), axis=1)
+            max_ex_ax = jnp.max(jnp.abs(ex_loc).reshape(3, -1), axis=1)
+
+            if px * py > 1:
+                axes = ("x", "y")
+                packed_re = ordered_psum(
+                    jnp.stack([head_err2, head_ref2, ex_norm2, rec_norm2, trans_err2]),
+                    axes)
+                ovlp = ordered_psum(ovlp, axes)
+                max_err_ax = jax.lax.pmax(max_err_ax, axes)
+                max_ex_ax = jax.lax.pmax(max_ex_ax, axes)
+            else:
+                packed_re = jnp.stack([head_err2, head_ref2, ex_norm2, rec_norm2, trans_err2])
+            return packed_re, ovlp, max_err_ax, max_ex_ax
+
+        packed_re, overlap_sum, max_err_ax, max_ex_ax = jax.jit(jax.shard_map(
+            _local, mesh=mesh,
+            in_specs=(P(None, None, "x", "y"), P(None, None, "x", "y"), P(), P()),
+            out_specs=(P(), P(), P(), P()),
+            check_vma=False))(reconstructed, exact, en_rep_in, occ_rep_in)
+        head_err2, head_ref2, ex_norm2, rec_norm2, trans_err2 = (
+            packed_re[0], packed_re[1], packed_re[2], packed_re[3], packed_re[4])
+        head_set_rel = jnp.sqrt(head_err2 / jnp.maximum(head_ref2, 1.0e-60))
+        exact_norm = jnp.sqrt(ex_norm2)
+        reconstructed_norm = jnp.sqrt(rec_norm2)
+        transition_error = jnp.sqrt(trans_err2)
+        overlap = overlap_sum / jnp.maximum(
+            exact_norm * reconstructed_norm, jnp.asarray(1.0e-30))
+        return (
+            head_set_rel, max_err_ax, max_ex_ax,
+            transition_error / jnp.maximum(exact_norm, 1.0e-30),
+            jnp.real(overlap), jnp.imag(overlap),
+        )
+
+    # Fallback for tiny unpadded non-divisible unit tests.
+    head_set = head_velocity_set(occupations, tol=tol)[None]
+    head_set_rel = jnp.sqrt(
+        ordered_sum(jnp.where(head_set, jnp.abs(reconstructed - exact) ** 2, 0.0))
+        / jnp.maximum(ordered_sum(jnp.where(head_set, jnp.abs(exact) ** 2, 0.0)),
+                      1.0e-60))
+    axis_error = jnp.abs(reconstructed - exact)
+    max_abs_by_axis_dev = jnp.max(axis_error.reshape(3, -1), axis=1)
+    exact_max_by_axis_dev = jnp.max(jnp.abs(exact).reshape(3, -1), axis=1)
+    delta_e = energies[:, :, None] - energies[:, None, :]
+    occupation_difference = occupations[:, None, :] - occupations[:, :, None]
+    transition = ((delta_e > 0.0) & (jnp.abs(occupation_difference) > tol))[None]
+    exact_norm = jnp.sqrt(ordered_sum(jnp.where(transition, jnp.abs(exact) ** 2, 0.0)))
+    reconstructed_norm = jnp.sqrt(ordered_sum(jnp.where(transition, jnp.abs(reconstructed) ** 2, 0.0)))
+    transition_error = jnp.sqrt(ordered_sum(jnp.where(transition, jnp.abs(reconstructed - exact) ** 2, 0.0)))
+    overlap = ordered_sum(jnp.where(transition, jnp.conj(exact) * reconstructed, 0.0 + 0.0j))
+    overlap = overlap / jnp.maximum(exact_norm * reconstructed_norm, jnp.asarray(1.0e-30))
+    return (
+        head_set_rel, max_abs_by_axis_dev, exact_max_by_axis_dev,
+        transition_error / jnp.maximum(exact_norm, 1.0e-30),
+        jnp.real(overlap), jnp.imag(overlap),
+    )
 
 
 def complete_velocity_validation(
@@ -1206,58 +1458,24 @@ def complete_velocity_validation(
     if not 0 < judged <= nb:
         raise ValueError(f"head_nbands={judged} outside the artifact's {nb} bands")
     if judged < nb:
-        # The head block only: rows and columns past the head are zeroed in
-        # both operands, so every metric below (entrywise, transition
-        # overlap, head response) is the head's.
-        keep = np.arange(nb) < judged
-        block = (keep[:, None] & keep[None, :])[None, None]
-        reconstructed = jnp.where(block, reconstructed, 0.0)
-        exact = jnp.where(block, exact, 0.0)
+        # The head block only: rows and columns past the head are zeroed inside
+        # a 2D shard_map (no replicated (nb, nb) bool mask).
+        reconstructed = _zero_past_judged_sharded(reconstructed, judged, mesh=mesh)
+        exact = _zero_past_judged_sharded(exact, judged, mesh=mesh)
 
     metrics = _velocity_error_metrics(
         reconstructed, exact, atol=float(atol), rtol=float(rtol))
     metrics["band_stop"] = judged
-    # The link error the QSGW head bound multiplies by its Sigma correction
-    # (gw.qsgw_head.link_correction_bound), on the elements the head reads.
-    head_set = head_velocity_set(occupations)[None]
-    head_set_rel = jnp.sqrt(
-        ordered_sum(jnp.where(head_set, jnp.abs(reconstructed - exact) ** 2, 0.0))
-        / jnp.maximum(ordered_sum(jnp.where(head_set, jnp.abs(exact) ** 2, 0.0)),
-                      1.0e-60))
     metrics["entrywise_passed"] = bool(metrics["passed"])
     metrics["stencil_orders"] = tuple(int(o) for o in orders)
     metrics["link_directions"] = int(stencil.ndir)
-    # Per-Cartesian-axis reduction of the same error, so a slab's collapsed
-    # axis (position operator) and its stencil axes are judged separately.
-    axis_error = jnp.abs(reconstructed - exact)
-    max_abs_by_axis_dev = jnp.max(axis_error.reshape(3, -1), axis=1)
-    exact_max_by_axis_dev = jnp.max(jnp.abs(exact).reshape(3, -1), axis=1)
-
-    delta_e = energies[:, :, None] - energies[:, None, :]
-    occupation_difference = (
-        occupations[:, None, :] - occupations[:, :, None])
-    transition = (
-        (delta_e > 0.0) & (jnp.abs(occupation_difference) > 1.0e-10))
-    transition = transition[None]
-    exact_norm = jnp.sqrt(ordered_sum(
-        jnp.where(transition, jnp.abs(exact) ** 2, 0.0)))
-    reconstructed_norm = jnp.sqrt(ordered_sum(
-        jnp.where(transition, jnp.abs(reconstructed) ** 2, 0.0)))
-    transition_error = jnp.sqrt(ordered_sum(jnp.where(
-        transition, jnp.abs(reconstructed - exact) ** 2, 0.0)))
-    overlap = ordered_sum(jnp.where(
-        transition, jnp.conj(exact) * reconstructed, 0.0 + 0.0j))
-    overlap = overlap / jnp.maximum(
-        exact_norm * reconstructed_norm, jnp.asarray(1.0e-30))
+    # Lazily evaluate head_velocity_set and transition masks inside shard_map
+    # from (nk, nb) energies & occupations (zero (nk, nb, nb) mask allocation).
     (head_set_rel_h, max_abs_by_axis_h, exact_max_by_axis_h,
-     trans_rel_h, overlap_re_h, overlap_im_h) = jax.device_get((
-        head_set_rel,
-        max_abs_by_axis_dev,
-        exact_max_by_axis_dev,
-        transition_error / jnp.maximum(exact_norm, 1.0e-30),
-        jnp.real(overlap),
-        jnp.imag(overlap),
-    ))
+     trans_rel_h, overlap_re_h, overlap_im_h) = jax.device_get(
+        _sharded_velocity_validation_stats(
+            reconstructed, exact, energies, occupations,
+            mesh=mesh, tol=1.0e-10))
     metrics["head_set_relative_l2"] = float(head_set_rel_h)
     metrics["max_abs_by_axis"] = tuple(float(v) for v in max_abs_by_axis_h)
     metrics["exact_max_abs_by_axis"] = tuple(float(v) for v in exact_max_by_axis_h)

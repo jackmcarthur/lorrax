@@ -464,26 +464,10 @@ def main(argv=None):
                 "cli" if args.sys_dim is not None else "default"),
             nb_eff=nb_eff, nval=nval, nb_window=nb_window, nband=nband)
 
-        # ---- build structure data ----
-        atom_positions = np.asarray(wfn.atom_crys, dtype=float)
-        atom_types = np.asarray(wfn.atom_types, dtype=int)
-        assignments = build_atom_pp_assignments(
-            jnp.asarray(atom_positions), jnp.asarray(atom_types), pseudos
-        )
-        species_tmp = {}
-        for ap in assignments:
-            if ap.pseudo is None:
-                continue
-            key = id(ap.pseudo)
-            entry = species_tmp.setdefault(key, {"pseudo": ap.pseudo, "positions": []})
-            entry["positions"].append(np.asarray(ap.position, dtype=float))
-        species_payload = [
-            (e["pseudo"], np.asarray(e["positions"], dtype=float)
-             if e["positions"] else np.zeros((0, 3), dtype=float))
-            for e in species_tmp.values()
-        ]
-
         # ---- build V_loc on the FFT grid (k-independent) ----
+        # Use GPU-accelerated ``psp.ionic_gspace.build_ionic_and_core`` on rank 0
+        # and broadcast across ranks via ``psum_replicate`` when world > 1,
+        # eliminating P× replicated CPU SciPy Hankel transforms.
         stages.begin(1, "Ionic potentials", name="kin_ion.potentials")
         log.debug("Building V_loc...")
         vloc_progress = LoopProgress(
@@ -491,20 +475,31 @@ def main(argv=None):
             item_name="FFT-grid potential")
         vloc_progress.start()
         with timing.section("build_V_loc"):
-            V_loc_r = build_local_ionic_potential_on_G_total(
-                assignments=[
-                    {"pseudo": ap.pseudo, "position": np.asarray(ap.position, dtype=float)}
-                    for ap in assignments
-                ],
-                species_groups=species_payload,
-                fft_grid=(nx, ny, nz),
-                bdot=np.asarray(wfn.bdot, dtype=float),
-                cell_volume=float(wfn.cell_volume),
-                bvec=np.asarray(wfn.bvec, dtype=float),
-                blat=float(wfn.blat),
-                truncation_2d=ctx.truncation_2d,
-            )
-            V_loc_r = jnp.asarray(V_loc_r, dtype=jnp.float64)
+            from psp.ionic_gspace import build_ionic_and_core
+            from psp.pseudos import symbol_to_Z
+            present_Z = {int(z) for z in np.asarray(wfn.atom_types).ravel()}
+            live_pseudos = {
+                el: p for el, p in pseudos.items()
+                if symbol_to_Z(el) in present_Z
+            }
+            if not live_pseudos:
+                V_loc_r = jnp.zeros((nx, ny, nz), dtype=jnp.float64)
+            elif world <= 1:
+                V_loc_r = jnp.asarray(
+                    build_ionic_and_core(
+                        wfn, live_pseudos, (nx, ny, nz),
+                        truncation_2d=ctx.truncation_2d)[0],
+                    dtype=jnp.float64)
+            else:
+                if rank == 0:
+                    v_loc_0, _, _ = build_ionic_and_core(
+                        wfn, live_pseudos, (nx, ny, nz),
+                        truncation_2d=ctx.truncation_2d)
+                    v_loc_local = np.asarray(v_loc_0, dtype=np.float64)
+                else:
+                    v_loc_local = np.zeros((nx, ny, nz), dtype=np.float64)
+                V_loc_r = jnp.asarray(
+                    _psum_replicate(v_loc_local, mesh_xy), dtype=jnp.float64)
         vloc_progress.step()
         vloc_progress.finish()
 
@@ -513,8 +508,8 @@ def main(argv=None):
             log.debug("Building unified V_NL setup...")
             # Which PROJECTORS get built — j-resolved (spin-orbit) or j-averaged
             # (scalar-relativistic) — is read from QE's <spinorbit> inside
-            # ``build_vnl_setup`` (psp.vnl_ops.resolve_soc_mode).  The choice
-            # is upstream of the projector contraction and does not touch it.
+            # ``build_vnl_setup`` (psp.vnl_ops.resolve_soc_mode).  ``kin_ion``
+            # never computes dZ, so ``derivatives=False`` skips H_{l+1}.
             vnl_progress = LoopProgress(
                 1, title="nonlocal projector construction",
                 item_name="projector setup")
@@ -526,6 +521,7 @@ def main(argv=None):
                     meta,
                     pseudos,
                     nspinor=int(wfn.nspinor),
+                    derivatives=False,
                 )
             vnl_progress.step()
             vnl_progress.finish()

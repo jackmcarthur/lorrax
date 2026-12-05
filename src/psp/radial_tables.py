@@ -119,12 +119,18 @@ def _odd_double_factorial(n: int) -> float:
 
 
 def projector_reduced_origin(sp: SpeciesData, ip: int) -> float:
-    r"""Exact regular value ``lim_(q->0) F_l(q)/q^l`` as a radial moment."""
+    r"""Exact regular value ``lim_(q->0) F_l(q)/q^l`` as a radial moment.
+
+    Uses QE's ``qe_beta_radial_scheme`` (exact ``kkbeta`` composite-Simpson
+    mesh) so ``G_l(0)`` is strictly consistent with ``F_l(q)/q^l`` for ``q > 0``
+    under 4-point cubic interpolation near the origin.
+    """
     l = int(sp.proj_l[ip])
-    weights = _simpson_weights(len(sp.r)) * sp.rab
+    kkb, weights = qe_beta_radial_scheme(
+        sp.r, sp.rab, int(getattr(sp, "kkbeta", 0)))
     moment = np.sum(
-        np.asarray(sp.beta_r[ip], dtype=np.float64)
-        * sp.r ** (l + 2) * weights)
+        np.asarray(sp.beta_r[ip], dtype=np.float64)[:kkb]
+        * sp.r[:kkb] ** (l + 2) * weights)
     return float(moment / _odd_double_factorial(2 * l + 1))
 
 
@@ -284,161 +290,217 @@ def build_all_tables(
     n_q: int = 4000,
     *,
     projectors: bool = True,
+    include_vloc: bool = True,
+    derivatives: bool = True,
     second_derivatives: bool = False,
+    return_device: bool = False,
 ) -> dict:
     """Build Hankel tables for all species on a uniform q-grid.
 
-    ``projectors=False`` builds only the l=0 rows (vloc + nlcc) and sets
-    ``proj_tables`` / ``deriv_tables`` to ``None`` so an accidental
-    consumer fails loudly instead of reading zeros.  The caller is
-    ``ionic_gspace.build_ionic_and_core``, which consumes ONLY the l=0
-    rows: at its ecut-independent dq (~47k nodes on a 24-cubed Si box)
-    the projector/deriv rows it would throw away cost ~8.3 s of the
-    8.5 s build, the l=0 rows 0.2 s (measured 2026-08-28, WSL CPU x64).
-
-    Per species, forward F_l and analytic derivative H_(l+1) rows sharing
-    a Bessel order are transformed together on the exact kkbeta mesh.
-    Contact setup joins the opt-in l+2 rows. Output tables retain the
-    original projector order.
-    All Bessel evaluation
-    + integrand reduction lives on GPU; only the (n_proj_s, n_q)
-    result moves back to host.  Replaces a per-projector scipy.special
-    .spherical_jn call site (~10 s total on MoS2) with ~1 s of GPU
-    work + persistent-cached compile.
-
-    Returns dict with:
-      q : (n_q,) uniform grid
-      dq : float
-      vloc : (n_species, n_q) V_loc short-range tables  (l=0 Hankel)
-      nlcc : (n_species, n_q) core density tables       (l=0 Hankel)
-      has_vloc, has_nlcc : (n_species,) bool
-      proj_tables   : list of (n_proj_s, n_q) — F_l(q) per species
-      reduced_origins : list of (n_proj_s,) — exact regular
-                       ``lim_(q->0) F_l/q^l`` radial moments.
-      deriv_tables  : list of (n_proj_s, n_q) — raw H_{l+1}(β; q) per
-                       species, the *unscaled* integral that
-                       projector_deriv_table normalises by /q^l.  Caller
-                       (build_vnl_setup) does the q^l division.
-      second_deriv_tables : list of (n_proj_s, n_q) or None — analytic
-                       ``d2(F_l/q^l)/dq2``, including the exact regular
-                       radial-moment value at q=0.  Built only when
-                       ``second_derivatives=True`` so ordinary Hamiltonian
-                       setup does not pay the extra l+2 Bessel pass.
+    Parameters
+    ----------
+    projectors : bool
+        When ``False``, builds only the l=0 rows (vloc + nlcc) and sets
+        ``proj_tables`` / ``deriv_tables`` to ``None``.
+    include_vloc : bool
+        When ``False``, skips ``vloc`` and ``nlcc`` (unused by
+        ``build_vnl_setup`` and ``hubbard_ops.build_atwfc_setup``).
+    derivatives : bool
+        When ``False`` (and ``second_derivatives=False``), skips the
+        ``H_{l+1}`` derivative Hankel pass (unused by ``kin_ion``, ``run_nscf``,
+        ``kpm_dos``) and sets ``deriv_tables`` to ``None``.
+    second_derivatives : bool
+        Opt in to the ``l+2`` pass for analytic ``G''_l(q)`` (uniform contact).
+    return_device : bool
+        When ``True``, keeps projector / derivative tables on device as
+        ``jax.Array`` (avoiding GPU→CPU→GPU round-trips) and includes
+        ``q_device`` in the returned dict.
     """
     import jax.numpy as jnp
-    from psp.radial.radial_jax import spherical_hankel_table_batch_jax
+    from psp.radial.radial_jax import (
+        spherical_hankel_table_batch_jax,
+        spherical_hankel_table_multi_l_jax,
+    )
 
     q = np.linspace(0.0, max(q_max, 1e-8), n_q)
     n_sp = len(species_list)
     q_j = jnp.asarray(q, dtype=jnp.float64)
 
-    vloc = np.zeros((n_sp, n_q), dtype=np.float64)
-    nlcc = np.zeros((n_sp, n_q), dtype=np.float64)
-    has_vloc = np.ones(n_sp, dtype=bool)
-    has_nlcc = np.zeros(n_sp, dtype=bool)
+    need_derivs = bool(derivatives) or bool(second_derivatives)
+
+    if include_vloc:
+        vloc = np.zeros((n_sp, n_q), dtype=np.float64)
+        nlcc = np.zeros((n_sp, n_q), dtype=np.float64)
+        has_vloc = np.ones(n_sp, dtype=bool)
+        has_nlcc = np.zeros(n_sp, dtype=bool)
+    else:
+        vloc = None
+        nlcc = None
+        has_vloc = None
+        has_nlcc = None
+
     proj_tables = []
     reduced_origins = []
-    deriv_tables = []
+    deriv_tables = [] if need_derivs else None
     second_deriv_tables = [] if second_derivatives else None
 
     e2 = 2.0
     for i, sp in enumerate(species_list):
-        n_r = len(sp.r)
-
-        # ── vloc + core (l=0 single rows, batched together) ──
-        # QE convention for BOTH: simpsn over the r ≤ 10 truncated odd
-        # mesh (msh) — upflib/vloc_mod.f90 init_tab_vloc and
-        # upflib/rhoc_mod.f90 init_tab_rhc integrate ``DO ir = 1, msh``.
-        # Full-mesh generic-Simpson weights here put the +0.068 meV
-        # (FR Si) alpha-Z-class tail constant on the scf-potential lane.
-        msh, w0_np = qe_vloc_radial_scheme(sp.r, sp.rab)
-        r0 = sp.r[:msh]
-        r0_j = jnp.asarray(r0, dtype=jnp.float64)
-        w0_j = jnp.asarray(w0_np, dtype=jnp.float64)
-        v_sr_rows = [None, None]
-        safe_r = np.where(r0 > 0, r0, 1.0)
-        erf_over_r = np.where(r0 > 0, scipy_erf(r0) / safe_r,
-                              2.0 / np.sqrt(np.pi))
-        v_sr_rows[0] = sp.vloc_r[:msh] + sp.z_valence * e2 * erf_over_r
-        v_sr_rows[1] = sp.rho_core_r[:msh] if sp.has_nlcc else np.zeros(msh)
-        l0_block = spherical_hankel_table_batch_jax(
-            0, r0_j, jnp.asarray(np.stack(v_sr_rows), dtype=jnp.float64),
-            q_j, w0_j,
-        )
-        l0_np = np.asarray(l0_block)
-        vloc[i] = l0_np[0]
-        if sp.has_nlcc:
-            nlcc[i] = l0_np[1]
-            has_nlcc[i] = True
+        if include_vloc:
+            # ── vloc + core (l=0 single rows, batched together) ──
+            # QE convention for BOTH: simpsn over the r <= 10 truncated odd
+            # mesh (msh) — upflib/vloc_mod.f90 init_tab_vloc and
+            # upflib/rhoc_mod.f90 init_tab_rhc integrate ``DO ir = 1, msh``.
+            msh, w0_np = qe_vloc_radial_scheme(sp.r, sp.rab)
+            r0 = sp.r[:msh]
+            r0_j = jnp.asarray(r0, dtype=jnp.float64)
+            w0_j = jnp.asarray(w0_np, dtype=jnp.float64)
+            safe_r = np.where(r0 > 0, r0, 1.0)
+            erf_over_r = np.where(r0 > 0, scipy_erf(r0) / safe_r,
+                                  2.0 / np.sqrt(np.pi))
+            v_sr_rows = [
+                sp.vloc_r[:msh] + sp.z_valence * e2 * erf_over_r,
+                sp.rho_core_r[:msh] if sp.has_nlcc else np.zeros(msh),
+            ]
+            l0_block = spherical_hankel_table_batch_jax(
+                0, r0_j, jnp.asarray(np.stack(v_sr_rows), dtype=jnp.float64),
+                q_j, w0_j,
+            )
+            l0_np = np.asarray(l0_block)
+            vloc[i] = l0_np[0]
+            if sp.has_nlcc:
+                nlcc[i] = l0_np[1]
+                has_nlcc[i] = True
 
         if not projectors:
             continue
 
-        # ── Projector forward + deriv tables, grouped by l (resp. l+1) ──
+        # ── Projector forward [+ deriv [+ second_deriv]] tables ──
         # β integrals use QE's convention (upflib/beta_mod.f90 init_tab_beta):
         # simpsn weights over EXACTLY kkbeta points, NOT the full mesh.
-        # ONCVPSP l=2 betas end on ~1e-4 nonzero values at the cutoff
-        # index, where full-mesh generic weights disagree with QE —
-        # measured as a +0.004 meV constant on every V_NL diagonal.
         kkb, wb_np = qe_beta_radial_scheme(
             sp.r, sp.rab, int(getattr(sp, "kkbeta", 0)))
+        n_proj = int(sp.n_proj)
+        if n_proj == 0:
+            empty = (jnp.zeros((0, n_q), dtype=jnp.float64)
+                     if return_device else np.zeros((0, n_q), dtype=np.float64))
+            proj_tables.append(empty)
+            reduced_origins.append(np.zeros((0,), dtype=np.float64))
+            if need_derivs:
+                deriv_tables.append(empty)
+            if second_derivatives:
+                second_deriv_tables.append(empty)
+            continue
+
         rb_j = jnp.asarray(sp.r[:kkb], dtype=jnp.float64)
         wb_j = jnp.asarray(wb_np, dtype=jnp.float64)
-
-        n_proj = sp.n_proj
         ls = np.asarray(sp.proj_l, dtype=int)
-        F_table = np.zeros((n_proj, n_q), dtype=np.float64)
-        H_table = np.zeros((n_proj, n_q), dtype=np.float64)
 
         # Forward F_l: integrand is (β/r), Bessel order l_p
         beta_over_r = np.asarray(sp.beta_r, dtype=np.float64)[:, :kkb]  # (n_proj, kkb)
-        # Deriv raw H_{l+1}: integrand is β(r) = (β/r)·r, Bessel order l_p+1
-        beta_full = beta_over_r * sp.r[None, :kkb]                      # (n_proj, kkb)
-
-        # Share each Bessel-order evaluation across forward/derivative
-        # families on this species' exact kkbeta mesh. Only the small radial
-        # input rows are joined; no q×r array is duplicated per family.
-        families = [beta_over_r, beta_full]
+        families = [beta_over_r]
+        if need_derivs:
+            # Deriv raw H_{l+1}: integrand is β(r) = (β/r)·r, Bessel order l_p+1
+            beta_full = beta_over_r * sp.r[None, :kkb]                  # (n_proj, kkb)
+            families.append(beta_full)
         if second_derivatives:
             families.append(beta_full * sp.r[None, :kkb])
-        family_tables = [F_table, H_table]
-        family_tables.extend(np.zeros_like(F_table) for _ in families[2:])
-        orders = np.unique(np.concatenate([ls + order for order in range(len(families))]))
-        for l_val in orders:
-            requests = [(order, np.flatnonzero(ls + order == l_val))
-                        for order in range(len(families))]
-            requests = [(order, idx) for order, idx in requests if len(idx)]
-            radial_rows = np.concatenate([families[order][idx] for order, idx in requests])
-            transformed = np.asarray(spherical_hankel_table_batch_jax(
-                int(l_val), rb_j, jnp.asarray(radial_rows, dtype=jnp.float64),
-                q_j, wb_j))
-            offset = 0
-            for order, idx in requests:
-                family_tables[order][idx] = transformed[offset:offset + len(idx)]
-                offset += len(idx)
 
-        if second_derivatives:
-            J_table = family_tables[2]
-            Gpp_table = np.empty_like(F_table)
-            for ip, l_val in enumerate(ls):
-                origin_moment = float(np.sum(
-                    beta_full[ip] * sp.r[:kkb] ** (int(l_val) + 3) * wb_np))
-                Gpp_table[ip] = _reduced_projector_second_derivative(
-                    q, int(l_val), H_table[ip], J_table[ip], origin_moment)
+        # Group all requested (family, projector) rows by Bessel order and run
+        # ONE multi-order GPU Hankel transform sharing one qr/sin/cos grid.
+        orders_tuple = tuple(int(v) for v in np.unique(
+            np.concatenate([ls + order for order in range(len(families))])))
+        grouped_requests = []
+        f_groups = []
+        for l_val in orders_tuple:
+            reqs = [(order, np.flatnonzero(ls + order == l_val))
+                    for order in range(len(families))]
+            reqs = [(order, idx) for order, idx in reqs if len(idx)]
+            grouped_requests.append(reqs)
+            radial_rows = np.concatenate(
+                [families[order][idx] for order, idx in reqs], axis=0)
+            f_groups.append(jnp.asarray(radial_rows, dtype=jnp.float64))
 
-        proj_tables.append(F_table)
-        reduced_origins.append(np.asarray([
-            projector_reduced_origin(sp, ip) for ip in range(n_proj)
-        ], dtype=np.float64))
-        deriv_tables.append(H_table)
-        if second_derivatives:
-            second_deriv_tables.append(Gpp_table)
+        transformed_groups = spherical_hankel_table_multi_l_jax(
+            orders_tuple, rb_j, tuple(f_groups), q_j, wb_j)
 
-    return dict(q=q, dq=float(q[1] - q[0]) if n_q > 1 else 1.0,
-                vloc=vloc, nlcc=nlcc,
-                has_vloc=has_vloc, has_nlcc=has_nlcc,
-                proj_tables=proj_tables if projectors else None,
-                reduced_origins=reduced_origins if projectors else None,
-                deriv_tables=deriv_tables if projectors else None,
-                second_deriv_tables=(
-                    second_deriv_tables if projectors else None))
+        if return_device:
+            family_rows: list[list[jax.Array | None]] = [
+                [None] * n_proj for _ in range(len(families))]
+            for reqs, block in zip(grouped_requests, transformed_groups):
+                offset = 0
+                for order, idx in reqs:
+                    for k_loc, ip in enumerate(idx):
+                        family_rows[order][int(ip)] = block[offset + k_loc]
+                    offset += len(idx)
+            F_dev = jnp.stack(family_rows[0], axis=0)
+            H_dev = jnp.stack(family_rows[1], axis=0) if need_derivs else None
+            if second_derivatives:
+                J_dev = jnp.stack(family_rows[2], axis=0)
+                q_pos = q_j > 0.0
+                q_safe = jnp.where(q_pos, q_j, 1.0)
+                gpp_rows = []
+                for ip, l_val in enumerate(ls):
+                    lv = int(l_val)
+                    origin_moment = float(np.sum(
+                        beta_full[ip] * sp.r[:kkb] ** (lv + 3) * wb_np))
+                    origin_val = -origin_moment / _odd_double_factorial(2 * lv + 3)
+                    gpp_row = jnp.where(
+                        q_pos,
+                        J_dev[ip] / (q_safe ** lv) - H_dev[ip] / (q_safe ** (lv + 1)),
+                        origin_val,
+                    )
+                    gpp_rows.append(gpp_row)
+                Gpp_dev = jnp.stack(gpp_rows, axis=0)
+            else:
+                Gpp_dev = None
+            proj_tables.append(F_dev)
+            reduced_origins.append(np.asarray([
+                projector_reduced_origin(sp, ip) for ip in range(n_proj)
+            ], dtype=np.float64))
+            if need_derivs:
+                deriv_tables.append(H_dev)
+            if second_derivatives:
+                second_deriv_tables.append(Gpp_dev)
+        else:
+            family_tables = [np.zeros((n_proj, n_q), dtype=np.float64)
+                             for _ in range(len(families))]
+            for reqs, block in zip(grouped_requests, transformed_groups):
+                block_np = np.asarray(block)
+                offset = 0
+                for order, idx in reqs:
+                    family_tables[order][idx] = block_np[offset:offset + len(idx)]
+                    offset += len(idx)
+            F_table = family_tables[0]
+            H_table = family_tables[1] if need_derivs else None
+            if second_derivatives:
+                J_table = family_tables[2]
+                Gpp_table = np.empty_like(F_table)
+                for ip, l_val in enumerate(ls):
+                    origin_moment = float(np.sum(
+                        beta_full[ip] * sp.r[:kkb] ** (int(l_val) + 3) * wb_np))
+                    Gpp_table[ip] = _reduced_projector_second_derivative(
+                        q, int(l_val), H_table[ip], J_table[ip], origin_moment)
+            proj_tables.append(F_table)
+            reduced_origins.append(np.asarray([
+                projector_reduced_origin(sp, ip) for ip in range(n_proj)
+            ], dtype=np.float64))
+            if need_derivs:
+                deriv_tables.append(H_table)
+            if second_derivatives:
+                second_deriv_tables.append(Gpp_table)
+
+    return dict(
+        q=q,
+        q_device=q_j if return_device else None,
+        dq=float(q[1] - q[0]) if n_q > 1 else 1.0,
+        vloc=vloc,
+        nlcc=nlcc,
+        has_vloc=has_vloc,
+        has_nlcc=has_nlcc,
+        proj_tables=proj_tables if projectors else None,
+        reduced_origins=reduced_origins if projectors else None,
+        deriv_tables=deriv_tables if (projectors and need_derivs) else None,
+        second_deriv_tables=(
+            second_deriv_tables if (projectors and second_derivatives) else None),
+    )
