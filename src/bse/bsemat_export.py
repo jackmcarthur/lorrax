@@ -344,8 +344,10 @@ def finite_q_legs(kpts, grid, exciton_Q):
     return qflag, (None if qflag == 0 else grid_index(kpts, grid)), v_rows
 
 
-def require_offgrid_zeta(restart, nk, exciton_Q):
+def require_offgrid_zeta(restart, nk, exciton_Q, *, zeta_lattice):
     """``GATE bsemat_finite_q_offgrid``: the off-grid route (qflag 0) runs only on a full-zone ζ.
+
+    ``zeta_lattice``: the deck's centroid lattice, ``off_box_lattice`` spelling.
 
     That route is implemented but not validated against ``kernel.x``
     (docs/theory/bgw-bsemat-export.md#finite-q). Its exchange is the per-Q ζ refit,
@@ -363,7 +365,7 @@ def require_offgrid_zeta(restart, nk, exciton_Q):
            "full-zone zeta storage")
     if not os.path.exists(path):
         raise ValueError(f"GATE bsemat_finite_q_offgrid: {why}, and {path} is absent. {fix}")
-    with ZetaLoader(path) as zl:
+    with ZetaLoader(path, centroid_lattice=zeta_lattice) as zl:
         layout, nq = str(zl.q_layout), int(zl.n_q_on_disk)
     if layout != "full_bz" or nq != int(nk):
         raise ValueError(f"GATE bsemat_finite_q_offgrid: {why}, and {path} stores {nq} of the grid's "
@@ -1211,7 +1213,7 @@ def _export_context(*, input_file, wfn_co, n_val, n_cond, rcond, bgw_eps, use_ga
     from file_io import bgw_bsemat as F
     from file_io.restart_bundle import (_find_restart_file, read_metadata,
                                         refuse_mpa_static_w)
-    from file_io.centroids import read_centroid_table, refuse_lattice_rows
+    from file_io.centroids import read_centroid_table
     from file_io.isdf_header import off_box_lattice
     from gw.lr_channels import slab_shells
     from .bse_loading import load_bse_data_from_restart_sharded
@@ -1272,11 +1274,8 @@ def _export_context(*, input_file, wfn_co, n_val, n_cond, rcond, bgw_eps, use_ga
                             "restart grid's explicit WFN (BerkeleyGW reads the hole leg from it)"
                             if qflag == 0 else "on the restart grid, where WFNq_co is not read; "
                             "fix: drop --wfnq-co"))
-    if qflag == 0:
-        refuse_lattice_rows(cent_lattice, wfn.fft_grid,
-                            "lorrax-bsemat at an off-grid exciton_Q (its htransform leg and "
-                            "per-Q zeta refit read FFT-box cells)")
-        require_offgrid_zeta(restart, nk, exciton_Q)     # GATE bsemat_finite_q_offgrid
+    if qflag == 0:                                       # GATE bsemat_finite_q_offgrid
+        require_offgrid_zeta(restart, nk, exciton_Q, zeta_lattice=zeta_lattice)
     if c_rows is not None and len(set(c_rows.tolist())) != nk:
         raise ValueError("GATE bsemat_k_bijection: WFN_co k points do not cover the grid once")
     wfn_v = wfnq_co if qflag == 0 else wfn_co            # the file whose gauge the hole leg takes

@@ -111,13 +111,14 @@ def _node_rows(path):
     return np.loadtxt(path, dtype=np.int64, ndmin=2).tolist()
 
 
-def htransform_nodes(wfn, centroid_indices, band_range, *, wfn_path: str,
-                     basis_path: str | None, log_fn=None):
-    """The node set of the nodal basis, ``(n, 3)`` FFT-grid indices.
+def htransform_nodes(wfn, centroid_indices, band_range, *, centroid_lattice,
+                     wfn_path: str, basis_path: str | None, log_fn=None):
+    """The node set of the nodal basis: ``(rows (n, 3), lattice)``.
 
     ``want = NODES_PER_FITTED_BAND x fitted bands`` (owner rule: the fit's
     cost must not grow with the ISDF bundle).  Up to ``KMEANS_ABOVE x want``
-    centroids the nodes are the ISDF centroids (a selection that drops a few
+    centroids the nodes are the ISDF centroids, rows on their own
+    ``centroid_lattice`` (a selection that drops a few
     percent saves nothing and worsens the metric); above it an orbit-closed,
     charge-density-weighted k-means selection of ``want`` points with the
     existing centroid machinery (``centroid.kmeans_cli.orbit_kmeans_points``:
@@ -129,7 +130,9 @@ def htransform_nodes(wfn, centroid_indices, band_range, *, wfn_path: str,
     when all of them match.  Rank 0 decides the cache hit, and rank 0's node
     set reaches every rank through ``common.collectives.rank0_read``, on a
     hit and after a fresh selection alike (the k-means need not be bitwise
-    identical across ranks).  Every rank must enter.
+    identical across ranks).  Every rank must enter.  The k-means nodes are
+    FFT-box cells (lattice ``wfn.fft_grid``, which the WFN fingerprint in the
+    cache name fixes), whatever lattice the centroids lie on.
     """
     import hashlib
     import json
@@ -143,7 +146,8 @@ def htransform_nodes(wfn, centroid_indices, band_range, *, wfn_path: str,
     b0, b1 = (int(v) for v in band_range)
     want = NODES_PER_FITTED_BAND * (b1 - b0)
     if centroids.shape[0] <= KMEANS_ABOVE * want:
-        return centroids
+        return centroids, tuple(int(v) for v in centroid_lattice)
+    box = tuple(int(v) for v in wfn.fft_grid)
     params = dict(selector="centroid.kmeans_cli.orbit_kmeans_points",
                   version=NODE_SELECTION_VERSION, kmeans=KMEANS_VERSION,
                   n_points=want, orbit=True, rho_power=1, seed=0,
@@ -162,7 +166,7 @@ def htransform_nodes(wfn, centroid_indices, band_range, *, wfn_path: str,
             nodes = as_nodes(rows)
             log(f"  [nodes] REUSED {cache}: {nodes.shape[0]} k-means nodes "
                 f"for {b1 - b0} fitted bands (N_mu {centroids.shape[0]})")
-            return nodes
+            return nodes, box
     from centroid.kmeans_cli import orbit_kmeans_points
     t0 = time.perf_counter()
     local = as_nodes(orbit_kmeans_points(
@@ -192,7 +196,7 @@ def htransform_nodes(wfn, centroid_indices, band_range, *, wfn_path: str,
         f"{b1 - b0} fitted bands ({NODES_PER_FITTED_BAND} per band) instead "
         f"of the {centroids.shape[0]} ISDF centroids, "
         f"{time.perf_counter() - t0:.1f} s")
-    return nodes
+    return nodes, box
 
 
 def streaming_galerkin_solve(wfn, sym, meta, centroid_indices, mesh_xy: Mesh,
@@ -203,10 +207,13 @@ def streaming_galerkin_solve(wfn, sym, meta, centroid_indices, mesh_xy: Mesh,
                              qr_eps: float = 1.0e-3,
                              basis_path: str | None = None,
                              rank_record_fn=None, *,
+                             centroid_lattice,
                              wfn_path: str | None = None):
     """Resolve htransform policy around the reusable nodal fit service.
 
-    The nodes are :func:`htransform_nodes` (``wfn_path`` is the WFN file the
+    ``centroid_indices`` are rows on ``centroid_lattice``
+    (``LoadedCentroids.lattice``: the FFT grid for a box table).  The nodes
+    are :func:`htransform_nodes` (``wfn_path`` is the WFN file the
     k-means reads when the bundle has more centroids than the default node
     count; ``None`` keeps the centroids).  ``basis_path`` is the one
     immutable basis artifact this deck owns (the CLI passes
@@ -219,10 +226,15 @@ def streaming_galerkin_solve(wfn, sym, meta, centroid_indices, mesh_xy: Mesh,
     """
     if log_fn is None:
         log_fn = lambda *args, **kwargs: None
-    nodes = (np.asarray(centroid_indices, dtype=np.int64).reshape(-1, 3)
-             if wfn_path is None else htransform_nodes(
-                 wfn, centroid_indices, band_range, wfn_path=wfn_path,
-                 basis_path=basis_path, log_fn=log_fn))
+    centroid_lattice = tuple(int(v) for v in centroid_lattice)
+    nodes, node_lattice = (
+        (np.asarray(centroid_indices, dtype=np.int64).reshape(-1, 3),
+         centroid_lattice)
+        if wfn_path is None else htransform_nodes(
+            wfn, centroid_indices, band_range,
+            centroid_lattice=centroid_lattice, wfn_path=wfn_path,
+            basis_path=basis_path, log_fn=log_fn))
+    lattices = dict(centroid_lattice=centroid_lattice, node_lattice=node_lattice)
     publish = basis_path is not None and not os.path.lexists(basis_path)
     if basis_path is not None and not publish:
         try:
@@ -230,7 +242,7 @@ def streaming_galerkin_solve(wfn, sym, meta, centroid_indices, mesh_xy: Mesh,
                 os.fspath(basis_path), wfn=wfn, meta=meta,
                 centroid_indices=centroid_indices, node_indices=nodes,
                 band_range=band_range, bispinor=bispinor, refit_rcond=qr_eps,
-                mesh_xy=mesh_xy)
+                mesh_xy=mesh_xy, **lattices)
         except GalerkinBasisMismatch as exc:
             log_fn(f"  [galerkin-basis] REFIT: {basis_path} was fitted for "
                    f"other inputs ({exc}); fitting in memory, the file is "
@@ -254,12 +266,13 @@ def streaming_galerkin_solve(wfn, sym, meta, centroid_indices, mesh_xy: Mesh,
         bispinor=bispinor,
         refit_rcond=qr_eps,
         rank_record_fn=rank_record_fn,
+        **lattices,
     )
     if publish:
         write_galerkin_basis(
             os.fspath(basis_path), basis, wfn=wfn, meta=meta,
             centroid_indices=centroid_indices, bispinor=bispinor,
-            refit_rcond=qr_eps, mesh_xy=mesh_xy)
+            refit_rcond=qr_eps, mesh_xy=mesh_xy, **lattices)
         log_fn(
             f"  [galerkin-basis] FITTED and published physical rank "
             f"{basis.rank_physical} to {basis_path}")
@@ -1688,7 +1701,7 @@ def initialize_wfns(input_path: str, params: dict, log_fn, eqp_file: str | None 
     ``min_k ‖O[m,:]‖`` = 0.23…0.27 in the α-space overlap, and the on-grid
     tile null reads 1.267 against a 5.0e-02 bracket.
     """
-    from file_io.centroids import load_centroid_basis, refuse_lattice_rows
+    from file_io.centroids import load_centroid_basis
 
     input_dir = os.path.dirname(os.path.abspath(input_path))
 
@@ -1728,7 +1741,7 @@ def initialize_wfns(input_path: str, params: dict, log_fn, eqp_file: str | None 
     centroid_basis = load_centroid_basis(
         centroid_path, tuple(int(x) for x in wfn.fft_grid), sym=sym,
         selection=centroid_subset_idx)
-    refuse_lattice_rows(centroid_basis.lattice, wfn.fft_grid, "Fourier-Hamiltonian interpolation")
+    # Rows on any lattice: the nodal fit samples psi at rows / lattice.
     centroid_indices = centroid_basis.centroid_indices
     if not centroid_basis.orbit_closed:
         raise ValueError(
@@ -1866,6 +1879,7 @@ def initialize_wfns(input_path: str, params: dict, log_fn, eqp_file: str | None 
         qr_eps=params.get("htransform_qr_eps", 1.0e-3),
         rank_record_fn=rank_record_fn,
         basis_path=basis_path,
+        centroid_lattice=centroid_basis.lattice,
         wfn_path=wfn_file,
     )
     log_fn(f"Loaded wavefunctions: nk={sym.nk_tot}, "

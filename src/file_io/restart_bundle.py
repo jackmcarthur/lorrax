@@ -4505,7 +4505,18 @@ def read_vq_payload(restart_file: str, zeta_file: str, *,
     # pad centroids are inert (zero ψ and ζ rows).
     zx.update(read_coarse_interactions(restart_file, input_file, mesh,
                                        include_interactions=include_interactions))
-    zl = open_zeta(zeta_file, mesh=mesh)
+    # The deck's centroid rows (the table the parent reader authenticated)
+    # lie on their own lattice; the ζ header must record the same one, and
+    # the centroid positions are rows / lattice.
+    from gw.gw_config import LorraxConfig
+    from file_io.centroids import read_centroid_header, rows_to_frac
+    from file_io.isdf_header import off_box_lattice
+    from file_io.mf_header import read_mf_header
+    box = tuple(int(v) for v in read_mf_header(zeta_file).fft_grid)
+    lattice = read_centroid_header(
+        LorraxConfig.from_input_file(input_file).paths.centroids_file)[1] or box
+    zl = open_zeta(zeta_file, mesh=mesh,
+                   centroid_lattice=off_box_lattice(lattice, box))
     zx["_zeta_loader"] = zl
     zx["ZG"] = _ZetaGTiles(zl, path=zeta_file,
                            mu_carrier=int(zx["psi"].shape[-1]))
@@ -4602,10 +4613,7 @@ def read_vq_payload(restart_file: str, zeta_file: str, *,
     zx["k_int"] = np.rint(zx["qfr_raw"] * kg[None, :]).astype(int) % kg[None, :]
     zx["k_lookup"] = {tuple(v): i for i, v in enumerate(zx["k_int"])}
     assert len(zx["k_lookup"]) == zx["nq"], "duplicate k labels in rk list"
-    dims = np.array([zx["nx"], zx["ny"], zx["nz"]])
-    zx["rmu_frac"] = rmu_idx / dims[None, :]     # centroid frac coords s_μ
-    zx["rmu_flat"] = ((rmu_idx[:, 0] * zx["ny"]) + rmu_idx[:, 1]) * zx["nz"] \
-        + rmu_idx[:, 2]
+    zx["rmu_frac"] = rows_to_frac(rmu_idx, lattice)   # centroid frac coords s_μ
     zx["nv"] = int(ifmax.ravel()[0])
     assert np.all(ifmax == zx["nv"]), "ifmax not uniform over k"
     _fix_sphere_wrap(zx)
@@ -5337,12 +5345,13 @@ def read_isdf_header_from_file(f: h5py.File, *, centroid_lattice=None) -> IsdfHe
 def read_recorded_isdf_header(path: str | Path) -> IsdfHeader:
     """The ``isdf_header`` of ``path`` on the lattice the file itself records.
 
-    For a transport that carries the rows unchanged onto another file (the
-    downfold's child ζ and centroid table) and authenticates them against a
-    bundle's ``centroids_charge_md5``, which digests the lattice with the
-    rows.  ``header.centroid_lattice`` is that lattice (``None``: FFT-box
-    cells).  A reader that turns rows into positions uses
-    :func:`read_isdf_header` with its own lattice instead.
+    For a reader that does not turn the rows into positions: a transport
+    that carries them unchanged onto another file (the downfold's child ζ and
+    centroid table) and authenticates them against a bundle's
+    ``centroids_charge_md5``, which digests the lattice with the rows, or a
+    read of scalar metadata (the ζ fit stamp).  ``header.centroid_lattice``
+    is that lattice (``None``: FFT-box cells).  A reader that turns rows into
+    positions uses :func:`read_isdf_header` with its own lattice instead.
     """
     with open_h5_settled(str(path), 'r') as f:
         return _read_isdf_group(f, _RECORDED_LATTICE)

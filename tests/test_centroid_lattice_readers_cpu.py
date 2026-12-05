@@ -307,3 +307,125 @@ def test_bsemat_gauge_map_on_box_cells_and_on_a_doubled_lattice(tmp_path, monkey
             assert fig["lsq_residual_max"] < 1e-10, fig
     np.testing.assert_allclose(got["box"], U_true, rtol=0, atol=1e-10)
     np.testing.assert_allclose(got["fine"], got["box"], rtol=0, atol=1e-12)
+
+
+def test_htransform_basis_and_bands_on_a_doubled_lattice(monkeypatch):
+    """The nodal htransform fit and its interpolated bands, box vs doubled.
+
+    ``isdf.galerkin.fit_galerkin_basis`` samples the fitted window with GW's
+    face kernel at rows / lattice; ``bse_setup.compute_wfns_fi`` interpolates
+    off the coarse grid.  The centroids as the nodes, and box k-means-style
+    nodes with the centroids as back-map targets: the same points on the box
+    and on the doubled lattice give bitwise positions and the same basis and
+    bands to rounding.  The basis artifact's digest keeps a box set's
+    identity and separates the doubled one.
+    """
+    import jax
+    from jax.sharding import Mesh, NamedSharding
+    from bandstructure.bse_setup import compute_wfns_fi
+    from ffi.fft import xla_reference
+    from isdf import galerkin
+    from lxkit import memory
+
+    jax.config.update("jax_enable_x64", True)
+    cpu = jax.devices("cpu")
+    if len(cpu) < 4:
+        pytest.skip("needs four virtual CPU devices")
+    mesh = Mesh(np.asarray(cpu[:4]).reshape(2, 2), ("x", "y"))
+    monkeypatch.setattr(memory, "_RUN", dict(memory._RUN))
+    memory.set_budget(1 << 28)
+
+    grid, kgrid, nb, ns = (6, 6, 6), (2, 2, 2), 8, 1
+    fine_grid = tuple(SCALE * n for n in grid)
+    nk = int(np.prod(kgrid))
+    kfull = np.indices(kgrid).reshape(3, -1).T / np.asarray(kgrid, np.float64)
+    rng = np.random.default_rng(20261206)
+    cube = np.stack(np.meshgrid(*(np.arange(-2, 3),) * 3, indexing="ij"), -1).reshape(-1, 3)
+    miller = cube[np.sum(cube ** 2, axis=1) <= 5]
+    ng = len(miller)
+    cells = np.ravel_multi_index(np.mod(miller, grid).T, grid).astype(np.int32)
+    coef = rng.normal(size=(nk, nb, ns, ng)) + 1j * rng.normal(size=(nk, nb, ns, ng))
+    energies = np.sort(rng.normal(size=(nk, nb)), axis=1)
+
+    class Loader:
+        nbands, nspinor, ngkmax = nb, ns, ng
+        avec, alat = np.eye(3), 8.0
+
+        def box_index(self, *, k):
+            return np.broadcast_to(cells, (nk, ng)).copy()
+
+        def kvecs(self, *, k):
+            return kfull
+
+        def load(self, *, bands, k, sharding, **kwargs):
+            lo, hi = bands
+            return jax.make_array_from_callback(
+                (nk, hi - lo, ns, ng), NamedSharding(mesh, sharding),
+                lambda index: coef[:, lo:hi][index])
+
+    sym = SimpleNamespace(sym_matrices=np.asarray([np.eye(3, dtype=int), -np.eye(3, dtype=int)]),
+                          translations=np.zeros((2, 3)))
+    meta = SimpleNamespace(nspinor=ns, mu_basis=None, fft_grid=grid, nk_tot=nk,
+                           kgrid=kgrid, sys_dim=3, b_id_4_user=nb)
+
+    def closed(n, seed):
+        seeds = _distinct_rows(grid, n, seed)
+        return np.unique(np.concatenate([seeds, (-seeds) % np.asarray(grid)]), axis=0)
+
+    centroids, nodes = closed(14, 1), closed(12, 2)
+    q = rng.random((5, 3)) - 0.5
+
+    # The basis artifact's digest: a box set keeps the identity it had before
+    # the lattice existed; the doubled lattice is another set of rows.
+    import hashlib
+    old = hashlib.sha256(np.asarray(centroids.shape, "<i8").tobytes()
+                         + np.ascontiguousarray(centroids, "<i8").tobytes()).hexdigest()
+    assert galerkin._basis_digest(centroids, grid, grid)[1] == old
+    assert galerkin._basis_digest(centroids * SCALE, fine_grid, grid)[1] != old
+
+    with jax.default_device(cpu[0]):
+        # The nodal samples: integer residues (2Gn mod 2N)/2N == (Gn mod N)/N
+        # and (2n)/(2N) == n/N, so the face kernel's phases, hence the
+        # samples, are bitwise the same.
+        sample = lambda rows, lattice: np.asarray(galerkin._sample(
+            Loader(), meta, rows, lattice, False, mesh, (0, nb), 64))
+        assert np.array_equal(sample(centroids, grid),
+                              sample(centroids * SCALE, fine_grid))
+
+    got = {}
+    with jax.default_device(cpu[0]):
+        for name, rows, lattice in (("box", centroids, grid),
+                                    ("fine", centroids * SCALE, fine_grid)):
+            for case, extra in (("centroid nodes", {}),
+                                ("box nodes", dict(node_indices=nodes, node_lattice=grid))):
+                try:
+                    basis = galerkin.fit_galerkin_basis(
+                        Loader(), sym, meta, rows, mesh, (0, nb),
+                        centroid_lattice=lattice, **extra)
+                except RuntimeError as exc:
+                    if "LibraryNotBuilt" not in str(exc):
+                        raise
+                    pytest.skip("the fit's CPU solve needs liblorrax_ffi_host.so")
+                interp = basis.basis_at_nodes
+                with xla_reference():
+                    bands = compute_wfns_fi(
+                        ctilde=basis.ctilde, B_at_mu=interp, enk_sigma=energies.T,
+                        kgrid_co=kgrid, q_list=q, band_window_fi=(0, nb - 2),
+                        mesh_xy=mesh)
+                got[name, case] = dict(
+                    ctilde=np.asarray(basis.ctilde), nodal=np.asarray(interp.nodal),
+                    target=None if interp.target is None else np.asarray(interp.target),
+                    node_frac=interp.node_frac, target_frac=interp.target_frac,
+                    weights=np.asarray(basis.node_weights),
+                    energies=np.asarray(bands.enk_full),
+                    psi=np.asarray(bands.psi_rmu_Y))
+    for case in ("centroid nodes", "box nodes"):
+        a, b = got["box", case], got["fine", case]
+        assert (a["target"] is None) == (case == "centroid nodes")
+        for key in ("node_frac", "target_frac"):          # n/N == 2n/2N exactly
+            assert np.array_equal(a[key], b[key]), (case, key)
+        for key in ("ctilde", "nodal", "target", "weights", "psi"):
+            if a[key] is not None:
+                scale = max(np.abs(a[key]).max(), 1.0)
+                assert np.abs(a[key] - b[key]).max() <= 1e-10 * scale, (case, key)
+        assert np.abs(a["energies"] - b["energies"]).max() <= 1e-10, case
