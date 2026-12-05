@@ -25,7 +25,10 @@ KMEANS_STAGES = (
 
 def validate_mode_policy(args) -> None:
     """Refuse selector switches outside their domain, and current-mode
-    switches that change its physical metric."""
+    switches that change its physical metric.  A left-out ``n_centroids``
+    becomes ``auto`` here (``args.n_centroids_default`` records it)."""
+    if getattr(args, "n_centroids", None) is None:
+        args.n_centroids, args.n_centroids_default = AUTO_COUNT, True
     if float(getattr(args, "weight_power", 5.0 / 6.0)) <= 0.0:
         raise ValueError("--weight-power must be positive")
     semicore = getattr(args, "semicore_bands", None)
@@ -397,7 +400,8 @@ def kmeans_settings_rows(args, *, source) -> list:
                 "auto" if refine == "auto" and not current else
                 "density" if refined and not current else "pool")
     rows = [
-        Setting("n_centroids", AUTO_COUNT if auto else str(n_c), "cli",
+        Setting("n_centroids", AUTO_COUNT if auto else str(n_c),
+                "default" if getattr(args, "n_centroids_default", False) else "cli",
                 f"the count rule's N at {tolerance:g} meV, set once the "
                 "windows are read" if auto else
                 "point budget: the centroids requested"),

@@ -580,7 +580,8 @@ def test_refine_default_is_auto_and_none_is_main():
     args = kmeans_cli.build_parser().parse_args(["16"])
     assert args.refine == "auto" and args.refine_iterations == 200 and args.refine_probes == 16
     bare = kmeans_cli.build_parser().parse_args([])
-    assert bare.n_centroids == "auto" and bare.refine == "auto"
+    kmeans_cli.validate_mode_policy(bare)
+    assert bare.n_centroids == "auto" and bare.n_centroids_default and bare.refine == "auto"
     assert kmeans_cli.build_parser().parse_args(["16", "--refine", "none"]).refine == "none"
     with pytest.raises(SystemExit):
         kmeans_cli.build_parser().parse_args(["16", "--refine", "kmeans"])

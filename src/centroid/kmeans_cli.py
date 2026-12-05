@@ -28,7 +28,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Weighted k-means for ISDF sampling points.",
     )
     p.add_argument("n_centroids", type=count_argument, nargs="?",
-                   default=AUTO_COUNT,
+                   default=None,
                    help="Number of centroids N_c, or 'auto' (default): the "
                         "count rule's number for --tolerance (refined points "
                         "when the refinement runs, unrefined otherwise), from "
@@ -380,6 +380,10 @@ def _resolve_symmetry(args, wfn):
     if n_sym > 1:
         return R, Rinv, tau, n_sym, True
     return None, None, None, 1, False
+
+
+#: The TIMING row of the refinement stage (label, timing section).
+REFINE_STAGE = ("Coulomb refinement", "refine")
 
 
 def _stage_total(args) -> int:
@@ -936,10 +940,11 @@ def main():
     # pool and achieved rank.
     from common.preprocessing_output import ScientificProductionReport, StageSequence
     report_path = os.path.abspath(f"kmeans{_out_suffix(args)}.out")
-    # the refinement stage is listed once select_points has decided whether it runs (--refine auto)
+    # the TIMING rows: a list read when the report closes, which _select_and_report extends by the refinement
+    # stage once select_points has decided that it runs (--refine auto)
+    args.stage_specs = list(KMEANS_STAGES) + ([REFINE_STAGE] if args.refine == "coulomb" else [])
     with RunSession(RUNTIME, "kmeans", ScientificProductionReport, report_path,
-                    stages=lambda: KMEANS_STAGES + ((("Coulomb refinement", "refine"),)
-                                                    if args.refine == "coulomb" else ()),
+                    stages=args.stage_specs,
                     driver="centroids",
                     purpose="ISDF centroid selection") as run, \
             StageSequence(_stage_total(args)) as stages:
@@ -960,6 +965,9 @@ def _select_and_report(args, run, stages):
     args.sigma_deck, wfn_path = _resolve_deck(args)
     report.settings(kmeans_settings_rows(args, source=report.flag_source))
     sel = select_points(args, wfn_path, stages=stages)
+    specs = getattr(args, "stage_specs", None)
+    if specs is not None and args.refine == "coulomb" and REFINE_STAGE not in specs:
+        specs.append(REFINE_STAGE)
     (wfn, indices, centroids_snapped, n_unique, n_pool, pruned,
      prune_rank, unpicked, weight, weight_label, weight_band_ranges, M_cand,
      orbit_aware, n_sym, fft_grid, N_c) = (
