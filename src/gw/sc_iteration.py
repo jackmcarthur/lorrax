@@ -51,7 +51,6 @@ from __future__ import annotations
 
 import functools as _functools
 import logging
-import math as _math
 import os
 import time
 from dataclasses import dataclass, replace
@@ -76,7 +75,7 @@ from .band_partition import (
     BandPartition)
 from .efermi import (OCCUPATION_CLAMP_TOL_DEFAULT
                      as _OCCUPATION_CLAMP_TOL_DEFAULT, OccupationState)
-from .gw_config import ComputeMode, HeadCorrection, sigma_classification_window_ev
+from .gw_config import HeadCorrection, sigma_classification_window_ev
 from .scissor import (ScissorFit, apply_conduction_scissor_to_tail,
                       classify_scissor_bands, fit_scissor)
 from .sigma_dispatch import (
@@ -784,7 +783,7 @@ def _diag_hamiltonian_on_device(enk_ry: np.ndarray, mesh: Mesh) -> jax.Array:
     at ``P(None, 'x', 'y')`` when divisible.
     """
     enk_np = np.ascontiguousarray(enk_ry, dtype=np.float64)
-    nk, nb = int(enk_np.shape[0]), int(enk_np.shape[1])
+    nb = int(enk_np.shape[1])
     out_sh = _carry_sharding(nb, mesh)
     rep2 = NamedSharding(mesh, P(None, None))
     key = (id(mesh), nb, out_sh.spec)
@@ -1634,21 +1633,14 @@ def qp_eigh(H: jax.Array, *, mesh_xy: Mesh, config, print_fn):
 
 def qp_hamiltonian_sum(kin_ion, sigma_total, mesh_xy):
     """``S = kin_ion + Σ_total`` in one program, kept 2-D band-sharded when divisible."""
-    nb = int(kin_ion.shape[-1])
-    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
-    can_shard = (nb % px == 0 and nb % py == 0)
-    spec = _band_rotation_spec() if can_shard else P(None, None, None)
-    key = (mesh_xy, spec)
-    fn = _QP_HAMILTONIAN_SUM.get(key)
-    if fn is None:
-        @jax.jit(out_shardings=NamedSharding(mesh_xy, spec))
-        def fn(kin, sig):
-            return kin + sig
-        _QP_HAMILTONIAN_SUM[key] = fn
-    return fn(kin_ion, sigma_total)
+    return _band_sharded_add(kin_ion, sigma_total, mesh_xy)
 
 
-_QP_HAMILTONIAN_SUM: dict = {}
+def _is_sharded_array(arr) -> bool:
+    """True when ``arr`` has at least one non-None sharding partition axis."""
+    sh = getattr(arr, "sharding", None)
+    spec = getattr(sh, "spec", None)
+    return spec is not None and any(p is not None for p in spec)
 
 
 def _band_rotation_spec() -> P:
@@ -1878,38 +1870,34 @@ def _rotate_to_dft_basis(O_qp: jax.Array, U: jax.Array, *,
 _BAND_BINARY_CACHE: dict = {}
 
 
-def _band_sharded_add(a: jax.Array, b: jax.Array, mesh: Mesh) -> jax.Array:
-    """``a + b`` pinned to :func:`_carry_sharding` (zero all-gather on 2-D carry)."""
-    nb = int(a.shape[-1])
-    out_sh = _carry_sharding(nb, mesh)
-    key = ("add", id(mesh), nb, out_sh.spec)
+def _cached_band_op(key, builder, out_sh: NamedSharding):
+    """Cached ``jax.jit`` band-carry helper pinned to ``out_sh``."""
     fn = _BAND_BINARY_CACHE.get(key)
     if fn is None:
         if len(_BAND_BINARY_CACHE) >= 32:
             _BAND_BINARY_CACHE.clear()
-        fn = jax.jit(lambda x, y: x + y, out_shardings=out_sh)
+        fn = jax.jit(builder(), out_shardings=out_sh)
         _BAND_BINARY_CACHE[key] = fn
-    return fn(a, b)
+    return fn
+
+
+def _band_sharded_add(a: jax.Array, b: jax.Array, mesh: Mesh) -> jax.Array:
+    """``a + b`` pinned to :func:`_carry_sharding` (zero all-gather on 2-D carry)."""
+    nb = int(a.shape[-1])
+    out_sh = _carry_sharding(nb, mesh)
+    return _cached_band_op(("add", id(mesh), nb, out_sh.spec), lambda: (lambda x, y: x + y), out_sh)(a, b)
 
 
 def _band_sharded_sub_to_entry(
     H_out: jax.Array, H_in: jax.Array, nb: int, nb_pad: int, entry_sh: NamedSharding,
 ) -> jax.Array:
     """``pad(H_out - H_in)`` directly at ``entry_sh`` (zero gather, zero raw device_put)."""
-    key = ("sub_entry", id(entry_sh.mesh), int(nb), int(nb_pad), entry_sh.spec)
-    fn = _BAND_BINARY_CACHE.get(key)
-    if fn is None:
-        if len(_BAND_BINARY_CACHE) >= 32:
-            _BAND_BINARY_CACHE.clear()
-        pad = int(nb_pad) - int(nb)
-        if pad == 0:
-            fn = jax.jit(lambda a, b: a - b, out_shardings=entry_sh)
-        else:
-            fn = jax.jit(
-                lambda a, b: jnp.pad(a - b, ((0, 0), (0, pad), (0, pad))),
-                out_shardings=entry_sh,
-            )
-        _BAND_BINARY_CACHE[key] = fn
+    pad = int(nb_pad) - int(nb)
+    fn = _cached_band_op(
+        ("sub_entry", id(entry_sh.mesh), int(nb), int(nb_pad), entry_sh.spec),
+        lambda: ((lambda a, b: a - b) if pad == 0
+                 else (lambda a, b: jnp.pad(a - b, ((0, 0), (0, pad), (0, pad))))),
+        entry_sh)
     return fn(H_out, H_in)
 
 
@@ -1918,19 +1906,11 @@ def _to_entry_sharded(A: jax.Array, nb: int, nb_pad: int, entry_sh: NamedShardin
     pad = int(nb_pad) - int(nb)
     if pad == 0 and isinstance(A, jax.Array) and getattr(A, "sharding", None) == entry_sh:
         return A
-    key = ("to_entry", id(entry_sh.mesh), int(nb), int(nb_pad), entry_sh.spec)
-    fn = _BAND_BINARY_CACHE.get(key)
-    if fn is None:
-        if len(_BAND_BINARY_CACHE) >= 32:
-            _BAND_BINARY_CACHE.clear()
-        if pad == 0:
-            fn = jax.jit(lambda x: x, out_shardings=entry_sh)
-        else:
-            fn = jax.jit(
-                lambda x: jnp.pad(x, ((0, 0), (0, pad), (0, pad))),
-                out_shardings=entry_sh,
-            )
-        _BAND_BINARY_CACHE[key] = fn
+    fn = _cached_band_op(
+        ("to_entry", id(entry_sh.mesh), int(nb), int(nb_pad), entry_sh.spec),
+        lambda: ((lambda x: x) if pad == 0
+                 else (lambda x: jnp.pad(x, ((0, 0), (0, pad), (0, pad))))),
+        entry_sh)
     return fn(A)
 
 
@@ -2009,38 +1989,9 @@ def _hartree_density_embed_kernel(mesh_xy: Mesh, nb_full: int):
 
 
 def _dft_psi_sphere(inputs):
-    """DFT ψ(G) on the SC k-set over the QP window, loaded ONCE and cached.
-
-    The SC bundle carries ψ at ISDF CENTROIDS, which cannot reconstruct
-    ρ on the FFT grid, so the density rebuild needs the G-sphere.  ψ_DFT
-    is constant across iterations — only U moves — so this is one read per
-    run, not one per iteration.
-
-    ONE WINDOW, READ AT ITS OWN CARRIER, NEVER SLICED.  The density and the
-    matrix sweep both consume exactly ``[b0, b3)``; the loader shards that
-    window over the whole mesh as it reads it (``band_sphere_spec``), which
-    is already the sweep's carrier.  Reading a wider ladder and slicing the
-    band axis afterwards is the defect this replaced: an eager slice of the
-    ``('x','y')``-sharded band axis lowers to a dynamic slice that the
-    partitioner resolves by replicating, and on VI3 12x12 at P100 that was
-    the whole ``(144, 200, 4, 72541)`` c128 window, 124.52 GiB on EVERY
-    rank (``runs/VI3/09_*/11_gnppm_sc_bispinor_ferroU6/gwjax.log``).  Why
-    the tail above ``b3`` may be left out of ρ is argued, and enforced, at
-    :func:`_density_window_occupations`.
-
-    THE BAND RANGE IS GLOBAL, THE CARRY'S EXTENT IS b0-RELATIVE.
-    ``WfnLoader.load`` indexes the file's bands, ``[0, wfn.nbands)``
-    (``wfn_loader.py:1158-1165``), while ``kin_ion_dft`` is
-    ``(nk, nb_sigma, nb_sigma)`` with ``nb_sigma = b3 − b0``
-    (``load_kin_ion_submatrix``, and the shape check in this module's
-    header note).  This used to read ``bands=(0, kin_ion_dft.shape[1])``,
-    which is the correct window only while ``b0 == 0`` and silently the
-    WRONG BANDS otherwise — ``[0, nb_sigma)`` instead of ``[b0, b3)``.
-    V_H is an O(400 Ry) term and the band count would still be right, so
-    neither the electron-count check in ``rho_from_wfns`` nor any norm or
-    hermiticity check downstream would see it.  Take the range from
-    ``band_slices.sigma_range``, which IS the global pair, and never
-    reconstruct one from an extent.
+    """DFT ψ(G) on the SC k-set over global ``band_slices.sigma_range`` ``[b0, b3)``,
+    loaded ONCE at ``band_sphere_spec`` (never read wider and sliced, which
+    replicates the band axis; never reconstructed from ``(0, nb_sigma)``).
     """
     from common.wfn_layout import band_sphere_spec
 
@@ -2151,36 +2102,8 @@ def _density_window_occupations(occ, kweights, nb_window: int,
     return occ[:, :nb_window], dropped
 
 
-# THE DENSITY-SC ROW, AND ITS CHILDREN.  ``vh.rebuild`` is the whole
-# rebuild; under it the timing tree carries ``vh.psi_load``,
-# ``vh.rho``, ``vh.poisson`` and ``mtxel.sweep``;
-# four-current runs also carry ``vh.transverse_field`` while scalar and
-# transverse matrix elements ride the same packed sweep.
-# No ``watch`` on the parent: every child that produces a device array
-# blocks on it (see each one's note), so the last statement of this
-# function has already been synchronised and the inclusive time is real.
-# What is left in the parent's SELF column is host work only —
-# ``padded_gvectors`` and the two scalars ``gw.efermi`` brings back (E_F
-# and the electron count).  ``fermi_level_step`` and ``step_occupations``
-# are jit kernels, so E is no longer read back here.
-#
-# MEASURED, MoS2 4x4 / nb=128 / nk=16 (IBZ 10) / N_mu=785 / P=1, 5
-# iterations, job 7889362.  Per iteration, against a 62.4 s SC iteration:
-#
-#   vh.rebuild        8.90 s   14.3 %
-#     mtxel.sweep     5.72 s    9.2 %   <m|V_H|n> over 16 k x 128 bands
-#     vh.rho          2.96 s    4.7 %   16 k x 128 band inverse FFTs
-#     vh.poisson      0.12 s    0.2 %
-#     vh.rotate_bands 0.04 s    0.1 %
-#     vh.psi_load     0.05 s    0.1 %   (0.272 s once, amortised)
-#     self            0.01 s
-#
-# The same deck with ``density_self_consistent`` off runs the driver in
-# 269.6 s against 312.2 s (53.9 vs 62.4 s/iteration, same job), so the
-# difference confirms the rows: +8.5 s/iteration measured end to end
-# against the +8.90 s the tree reports.  The cost is NOT the rotation the
-# module docstrings worry about — it is the matrix-element sweep, which
-# alone exceeds this deck's whole chi0+W screening (5.51 s/iteration).
+# Timed under ``vh.rebuild`` (children: ``vh.psi_load``, ``vh.rho``,
+# ``vh.poisson``, optional ``vh.transverse_field``, ``mtxel.sweep``).
 @timing.timed("vh.rebuild")
 def rebuild_hartree_dft_basis(inputs, U_qp, occupations_full,
                               efermi_ry: float) -> SCExactHartree:
@@ -2339,44 +2262,26 @@ def rebuild_hartree_dft_basis(inputs, U_qp, occupations_full,
         cell_volume=float(inputs.wfn.cell_volume))
     authenticate_axis(psi_G, geom_matrix.band_axis, axis=1,
                       where='SC exact Hartree matrix band sphere')
-    if V_T_r is not None:
-        H_pair = sweep_matrix_elements(
-            psi_G,
-            operator=four_current_potential_operator(
-                geom_matrix, V_H_r, V_T_r,
-                charge_nspinor=charge_ns),
-            geom=geom_matrix,
-            gvecs=gtab.gvecs, gmask=gtab.mask, box_index=bidx,
-            kvecs=gtab.kvecs)
-        H_scalar, H_transverse = H_pair[:, 0], H_pair[:, 1]
-        del H_pair
-    else:
-        H_scalar = sweep_matrix_elements(
-            psi_G,
-            operator=local_potential_operator(geom_matrix, V_H_r),
-            geom=geom_matrix,
-            gvecs=gtab.gvecs, gmask=gtab.mask, box_index=bidx,
-            kvecs=gtab.kvecs)
-        H_transverse = None
+    op = (four_current_potential_operator(geom_matrix, V_H_r, V_T_r, charge_nspinor=charge_ns)
+          if V_T_r is not None else local_potential_operator(geom_matrix, V_H_r))
+    H_raw = sweep_matrix_elements(
+        psi_G, operator=op, geom=geom_matrix,
+        gvecs=gtab.gvecs, gmask=gtab.mask, box_index=bidx, kvecs=gtab.kvecs)
+    H_scalar, H_transverse = ((H_raw[:, 0], H_raw[:, 1]) if V_T_r is not None else (H_raw, None))
+    del H_raw
     from symmetry_maps import unfold_file_wedge_band_operator
-    H_scalar = unfold_file_wedge_band_operator(inputs.sym, H_scalar, trs_rule="conj")
-    if H_transverse is not None:
-        H_transverse = unfold_file_wedge_band_operator(
-            inputs.sym, H_transverse, trs_rule="conj")
-    # The sweep keeps its mesh-legal carrier by contract.  SCExactHartree
-    # crosses into the physical [b0,b3) carry, whose matrix axes are logical.
-    # Strip by the sweep's receipt on device after the symmetry unfold; both
-    # scalar and current pieces must enter every SC/output seam identically.
-    def physical_hartree(panel, name):
+
+    def _finish_hartree(panel, name):
+        panel = unfold_file_wedge_band_operator(inputs.sym, panel, trs_rule="conj")
         for axis in (-2, -1):
             authenticate_axis(panel, geom_matrix.band_axis, axis=axis,
                               where=f'SC exact Hartree {name}')
         return strip_axis(strip_axis(panel, geom_matrix.band_axis, axis=-2),
                           geom_matrix.band_axis, axis=-1)
 
-    H_scalar = physical_hartree(H_scalar, 'scalar')
+    H_scalar = _finish_hartree(H_scalar, 'scalar')
     if H_transverse is not None:
-        H_transverse = physical_hartree(H_transverse, 'transverse')
+        H_transverse = _finish_hartree(H_transverse, 'transverse')
     return SCExactHartree(
         scalar_dft=H_scalar,
         transverse_dft=H_transverse,
@@ -2665,19 +2570,158 @@ def _report_extrapolation_eqp_shift(
     log.info("\n".join(lines))
 
 
+def resolve_map_tangential_recipe(
+    config, wfns, meta, *, mesh_xy, sym, wfn, energy_ev, states_mask, frame_mu_ev,
+    occupation_state, support_session=None, print_fn=print,
+):
+    """Bind tangential census and resolve recipe (shared by one-shot and SC map)."""
+    from centroid.sampling_metric import full_k_quadrature_weights
+    from .qp_support import requested_reads_ev, screening_transfer_reads_ev
+    from .tangential_recipe import (
+        SUPPORT_READ_PAD_EV, bind_tangential_census, resolve_tangential_recipe)
+
+    census_inputs = dict(
+        trs_allowed=sym.trs_allowed,
+        state_capacity=wfn.occupation_state_capacity,
+        kweights=full_k_quadrature_weights(wfn, wfn.symmetry()),
+    )
+    bind_tangential_census(wfns, meta, occupation_state=occupation_state, **census_inputs)
+    support_reads_ev = frame_mu_ev + requested_reads_ev(
+        energy_ev, states_mask, config.sigma.omega_step_ev, pad_ev=SUPPORT_READ_PAD_EV)
+    required_reads_ev = screening_transfer_reads_ev(
+        config.sigma, energy_ev, states_mask, frame_mu_ev)
+    kwargs = {} if support_session is None else dict(support_session=support_session)
+    meta.tangential_recipe = resolve_tangential_recipe(
+        config, wfns, meta, mesh_xy=mesh_xy, print_fn=print_fn,
+        support_reads_ev=support_reads_ev, required_reads_ev=required_reads_ev,
+        occupation_state=occupation_state, **kwargs)
+    return meta.tangential_recipe, census_inputs, support_reads_ev, required_reads_ev
+
+
+def invoke_screening_model(
+    producer, mode, wfns, V_q, *, quad, e_ref, sym, centroid_indices, config, meta,
+    mesh_xy, run_dir, label, head_resolver, head_channel, wfn, mpa_plan,
+    iteration_head_response, occupation_state, material_class,
+    wfn_fingerprint_binding=None, charge_zeta_identity=None, tensors_filename=None,
+    print_fn=print, **extra,
+):
+    """Single screening-model invocation seam shared by one-shot and SC maps."""
+    kw = dict(
+        quad=quad, e_ref=e_ref, sym=sym, centroid_indices=centroid_indices,
+        config=config, meta=meta, mesh_xy=mesh_xy, run_dir=run_dir, label=label,
+        head_resolver=head_resolver, head_channel=head_channel, wfn=wfn,
+        mpa_plan=mpa_plan, iteration_head_response=iteration_head_response,
+        occupation_state=occupation_state, material_class=material_class,
+        print_fn=print_fn,
+    )
+    if wfn_fingerprint_binding is not None:
+        kw["wfn_fingerprint_binding"] = wfn_fingerprint_binding
+    if charge_zeta_identity is not None:
+        kw["charge_zeta_identity"] = charge_zeta_identity
+    if tensors_filename is not None:
+        kw["tensors_filename"] = tensors_filename
+    kw.update(extra)
+    return producer(mode, wfns, V_q, **kw)
+
+
+def finalize_screening_head(
+    head_response, W_by_role, *, config, wfn, meta, mesh_xy, requests, mode,
+    on_reuse_msg: str | None = None,
+):
+    """Finalize or unpack head samples after screening (shared by one-shot and SC)."""
+    if mode.is_pole_route:
+        if W_by_role.get("mpa_fit_reused", False):
+            if on_reuse_msg:
+                log.info(on_reuse_msg)
+            return None
+        final_head = W_by_role.get("iteration_head")
+        if final_head is None:
+            raise RuntimeError("MPA screening returned no finalized head samples")
+        return final_head
+    from .qsgw_head import finalize_iteration_head_samples
+    head_body = W_by_role if requests else None
+    final_head = finalize_iteration_head_samples(
+        head_response, wfn=wfn, meta=meta, config=config, mesh=mesh_xy,
+        requests=requests, W_by_role=head_body)
+    if head_body:
+        log.debug("    head: folded q-linear wings through screened W_body(Gamma) "
+                  "before the mini-BZ average")
+    return final_head
+
+
+def persist_static_w0_artifact(
+    mode, W_by_role, V_q, *, tensors_filename, head_resolver, config, meta, mesh_xy,
+    sym, centroid_indices, material_class=None, iteration_head=None, head_source=None,
+    photon_response=None, head_response=None, head_wings=None, static_solve_inputs=None,
+    print_fn=print,
+) -> None:
+    """Persist static W(0) + head on the canonical q set (shared by one-shot and SC)."""
+    from .gw_output import persist_w0_and_head
+    from .screening import restart_static_w
+
+    rs_kw = dict(
+        config=config, meta=meta, mesh_xy=mesh_xy, material_class=material_class,
+        head_source=(head_resolver if head_source is None else head_source),
+        print_fn=print_fn,
+    )
+    if static_solve_inputs is not None:
+        rs_kw["static_solve_inputs"] = static_solve_inputs
+    W_static = restart_static_w(mode, W_by_role, V_q, **rs_kw)
+    if W_static is None:
+        return
+    if head_wings is None and head_response is not None:
+        from .qsgw_head import static_head_wings_host
+        head_wings = static_head_wings_host(head_response, mesh_xy)
+    pw_kw = dict(
+        tensors_filename=tensors_filename, head_resolver=head_resolver,
+        config=config, meta=meta, mesh_xy=mesh_xy, sym=sym,
+        centroid_indices=centroid_indices, static_head_only=mode.is_pole_route,
+        print_fn=print_fn,
+    )
+    if iteration_head is not None:
+        pw_kw["iteration_head"] = iteration_head
+    if photon_response is not None:
+        pw_kw["photon_response"] = photon_response
+    if head_wings is not None:
+        pw_kw["head_wings"] = head_wings
+    with timing.section("gw_jax.persist_w0"):
+        persist_w0_and_head(W_static, **pw_kw)
+
+
+def write_qp_rotations_artifact(
+    path, *, U_mnk, E_qp_ry, band_start, band_stop, sym, wfn, kgrid, k_storage,
+    print_fn=print, mesh=None, **extra,
+) -> None:
+    """Shared ``write_qp_rotations_h5`` invocation for one-shot and SC."""
+    from ffi import _services as _svc
+    from file_io.qp_wfn import write_qp_rotations_h5
+    _svc.ensure_on_path()
+    import symmetry_maps as _sm
+    write_qp_rotations_h5(
+        path,
+        U_mnk=U_mnk,
+        E_qp_nk=np.asarray(E_qp_ry) * 0.5,             # Ry -> Hartree
+        band_start=band_start, band_stop=band_stop,
+        kpoints_crys=np.asarray(sym.unfolded_kpts, dtype=np.float64),
+        nkx=int(kgrid[0]), nky=int(kgrid[1]), nkz=int(kgrid[2]),
+        kpoints_reduced=np.asarray(wfn.kpoints, dtype=np.float64),
+        kirr_to_kfull=np.asarray(wfn.symmetry().kirr_fullids, dtype=np.int32),
+        k_storage=str(k_storage),
+        star_tables=_sm.star_tables_of(wfn.symmetry()),
+        source_wfn=wfn,
+        print_fn=print_fn,
+        mesh=mesh,
+        **extra,
+    )
+
+
 def _sc_head_frequency_plan(
         config, quad, *, material_class, certified_fit=None, mesh_xy=None,
-        tangential_recipe=None):
-    """Single frequency plan for SC body W and every head provenance arm.
-
-    A live screening build takes its ceiling from ``quad``.  A certified-fit
-    reuse has no quadrature, so its already-resolved fit path must be supplied
-    and the stored scalar-head samples become the exact plan provenance.
-    """
+        tangential_recipe=None, include_static_g0: bool = True):
+    """Single frequency plan for one-shot/SC body W and every head provenance arm."""
     from .screening import screening_requests_for
 
     requests = screening_requests_for(config.compute_mode, config)
-    mpa_plan = None
     if config.compute_mode.is_pole_route and config.sigma.w_model == "tangential":
         if tangential_recipe is None:
             raise ValueError("GATE tangential_sc_plan: current-map recipe is missing")
@@ -2687,19 +2731,16 @@ def _sc_head_frequency_plan(
             from .qsgw_head import head_quadrature_omegas
             plan = tangential_head_plan(config, tangential_recipe,
                                           material_class=material_class)
-            # The fit nodes, then the head's imaginary-axis moment rule.
             points = list(map(complex, plan_z(plan))) + list(head_quadrature_omegas(config))
-            if bool(config.do_G0) and 0j not in points:
+            if include_static_g0 and bool(config.do_G0) and 0j not in points:
                 points.append(0j)
             return requests, plan, points
-        # Select existing physical fit coordinates; never rebuild an MPA grid
-        # or call the shared recipe resolver a second time for the head.
         ids = np.asarray(tangential_recipe['distinct_id'])
         held = np.asarray(tangential_recipe['held'])
         z = np.asarray(tangential_recipe['z_ry'])
         _, first = np.unique(ids[~held], return_index=True)
         head_omegas = [complex(value) for value in z[~held][np.sort(first)]]
-        if bool(config.do_G0) and 0j not in head_omegas:
+        if include_static_g0 and bool(config.do_G0) and 0j not in head_omegas:
             head_omegas.append(0j)
         return requests, None, head_omegas
     if config.compute_mode.is_pole_route:
@@ -2725,17 +2766,12 @@ def _sc_head_frequency_plan(
                 config, quad, material_class=material_class)
         from .qsgw_head import head_quadrature_omegas
         mpa_z = np.asarray(sample_plan.plan_z(mpa_plan), dtype=np.complex128)
-        # The fit nodes, then the head's imaginary-axis moment rule.
         head_omegas = [complex(value) for value in mpa_z] + list(head_quadrature_omegas(config))
-        # The metallic MPA grid starts just above the origin.  Preserve a
-        # separate exact-static sample for do_G0; it is nonanalytic and must
-        # never enter the Loewner sample vector.
-        if bool(config.do_G0) and not np.any(mpa_z == 0.0 + 0.0j):
+        if include_static_g0 and bool(config.do_G0) and not np.any(mpa_z == 0.0 + 0.0j):
             head_omegas.append(0.0 + 0.0j)
         return requests, mpa_plan, head_omegas
-    head_omegas = (
-        [complex(req.omega_ry) for req in requests]
-        if requests else [0.0 + 0.0j])
+    head_omegas = ([complex(req.omega_ry) for req in requests]
+                   if requests else ([0.0 + 0.0j] if include_static_g0 else []))
     return requests, None, head_omegas
 
 
@@ -3196,46 +3232,12 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
     n_occ = int(inputs.meta.nelec)
     E_qp_ry = U_qp = None
     if state.iteration == 0:
-        # The canonical initial carry (``make_initial_state_from_dft``)
-        # is EXACTLY diag(E_DFT); its eigensystem is (E_DFT, I) by
-        # construction.  Do NOT run eigh on it: LAPACK roundtrips the
-        # eigenvalues at ~1 ulp, and the GN-PPM two-point fit amplifies
-        # ulp-scale enk noise to O(0.1–1 eV) in Σ_c(ω) via near-threshold
-        # pole modes (measured on the MoS2 3×3 fixture: +1 ulp on every
-        # WFN energy → max|ΔΣ_c| = 1.28 eV; the near-threshold-pole
-        # sensitivity of docs/architecture/padding.md#pad-extent-invariance).
-        # The exact
-        # eigensystem keeps SC-iteration-1 ≡ one-shot G0W0 bit-exactly
-        # (gated by tests/test_invariance_gates.py::
-        # test_sc_iteration1_equals_one_shot).
-        #
-        # TWO MORE THINGS THE BYPASS PINS THAT ``eigh`` DOES NOT PROMISE.
-        # (a) ORDER: eigh returns eigenvalues ASCENDING, while every
-        # band-indexed operand here — ``e_dft_active_kn_ry``,
-        # ``valence_mask_active_kn``, ``slices.val``/``cond`` — is in the
-        # WFN's band order.  They coincide only while E_DFT is sorted at
-        # every k; the bypass makes the band labelling identity by
-        # construction instead of by coincidence.
-        # (b) GAUGE IN A DEGENERATE MANIFOLD: for repeated eigenvalues the
-        # eigenvector basis is arbitrary up to a unitary on the degenerate
-        # block, and LAPACK does not promise the identity even for an
-        # exactly diagonal input.  Any such mixing rotates ψ, and Σ's
-        # off-diagonals are not invariant under it.  Returning U = I
-        # removes the dependence rather than relying on it.
-        #
-        # The predicate below is EXACT (bitwise all-zero off-diagonal),
-        # not a tolerance, so it cannot fire on a carry that is merely
-        # nearly diagonal, and a non-finite diagonal makes the difference
-        # non-zero and falls through to eigh.  ``.real`` on the diagonal is
-        # exact for the only producer of iteration 0
-        # (``make_initial_state_from_dft`` writes a real diagonal).
+        # Bitwise-exact bypass for diag(E_DFT): avoids LAPACK ~1 ulp roundtrip,
+        # arbitrary degenerate-subspace gauge, and band reordering so SC iter 1
+        # matches one-shot G0W0 bit-exactly.
         is_exact_diag, E_np = _exact_real_diag_check(state.H_qp_dft)
         nb = int(state.H_qp_dft.shape[1])
         if is_exact_diag:
-            # Map 0 started from DFT, not from an external QP seed, IS the
-            # one-shot: its full-BZ energies are the DFT table itself (used
-            # below), not the star broadcast of it.  Exact test: the carried
-            # diagonal is the DFT table's selection bit for bit.
             e_dft_full = np.asarray(inputs.e_dft_active_kn_ry, dtype=np.float64)
             ks0 = _kstar(inputs)
             if np.array_equal(E_np, e_dft_full if ks0.is_identity
@@ -3245,21 +3247,7 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
             cbm = E_np[:, n_occ:].min() if n_occ < nb else vbm
             efermi_ry = 0.5 * (vbm + cbm)
             rep2 = NamedSharding(inputs.mesh_xy, P(None, None))
-            # U AT band_rotation_spec, NOT REPLICATED.  This is the same
-            # (nk, nb, nb) object ``distributed_eigh_bands`` emits sharded
-            # at every iteration ≥ 1 (9.2 GB replicated at nb=2000/nk=144),
-            # and iteration 0 was the last producer still handing a
-            # replicated one to ``rotate_wavefunctions`` /
-            # ``qsgw_density.rotate_bands``.  Sharding it is free for both:
-            # ``rotate_bands`` takes this layout as-is (measured 115.7 ms
-            # against 117.6 ms replicated, same three collectives, argument
-            # 41 MiB against 44 MiB — job 7889424), and
-            # ``rotate_wavefunctions`` places the two-face band rotation
-            # whichever it gets.  ``_rotate_to_dft_basis`` contracts in
-            # this layout directly and no longer gathers it.
-            # Process-local placement — see the H_qp_dft note above (same
-            # hidden assert_equal; same rank-invariance argument, and here
-            # each rank stages only its own nb²/(px·py) block).
+            # Place U at band_rotation_spec (process-local, zero replica assert_equal).
             E_qp_ry = device_put_process_local(E_np, rep2)
             from runtime.padding import pad_square, padded_axis
             rotation_spec = _band_rotation_spec()
@@ -3432,18 +3420,17 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
             screening_reuse = (
                 cache.get("mapping") if cache is not None else None)
             if screening_reuse is None:
-                screening_reuse = inputs.screening_model_fn(
-                    inputs.config.compute_mode, inputs.wfns_dft, inputs.V_q,
+                screening_reuse = invoke_screening_model(
+                    inputs.screening_model_fn, inputs.config.compute_mode,
+                    inputs.wfns_dft, inputs.V_q,
                     quad=inputs.quad, e_ref=inputs.e_ref, sym=inputs.sym,
                     centroid_indices=inputs.centroid_indices,
-                    config=inputs.config, meta=inputs.meta,
-                    mesh_xy=inputs.mesh_xy,
+                    config=inputs.config, meta=inputs.meta, mesh_xy=inputs.mesh_xy,
                     run_dir=os.path.join(inputs.input_dir, "tmp", "mpa"),
                     label=f"sc_{state.iteration:04d}",
                     head_resolver=inputs.head_resolver,
                     head_channel=getattr(inputs, 'head_channel', None),
-                    wfn=inputs.wfn, mpa_plan=None,
-                    iteration_head_response=None,
+                    wfn=inputs.wfn, mpa_plan=None, iteration_head_response=None,
                     occupation_state=entry_occ_state,
                     material_class=inputs.material_class,
                     print_fn=inputs.print_fn)
@@ -3655,62 +3642,29 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
 
     # Bind SC Matsubara bandwidth hold session (+4 eV pad, gw.w_isdf.matsubara_rule)
     # whenever max_iter > 1 (fixed_quadrature_session is not None); one-shot keeps None.
-    inputs.meta.matsubara_rule_session = (
-        None if inputs.fixed_quadrature_session is None
-        else inputs.fixed_quadrature_session.setdefault("matsubara", {}))
+    sess = inputs.fixed_quadrature_session
+    _sess_slot = lambda k: (None if sess is None else sess.setdefault(k, {}))
+    inputs.meta.matsubara_rule_session = _sess_slot("matsubara")
 
     if inputs.config.sigma.w_model == "tangential":
-        from .tangential_recipe import (
-            SUPPORT_READ_PAD_EV, bind_tangential_census, resolve_tangential_recipe,
-            bind_tangential_sc_identity,
-        )
-        from centroid.sampling_metric import full_k_quadrature_weights
-        bind_tangential_census(
-            wfns_qp, inputs.meta, occupation_state=entry_occ_state,
-            trs_allowed=inputs.sym.trs_allowed,
-            state_capacity=inputs.wfn.occupation_state_capacity,
-            kweights=full_k_quadrature_weights(inputs.wfn, inputs.wfn.symmetry()))
-        from .qp_support import requested_reads_ev, screening_transfer_reads_ev
-        # W's line sites cover this map's requested reads: the states that set the
-        # sampled Sigma support (``_sc_sampled_support``), at E_in +/- the plan pad.
-        inputs.meta.tangential_recipe = resolve_tangential_recipe(
+        from .tangential_recipe import bind_tangential_sc_identity
+        resolve_map_tangential_recipe(
             inputs.config, wfns_qp, inputs.meta, mesh_xy=inputs.mesh_xy,
-            print_fn=inputs.print_fn,
-            support_reads_ev=frame_mu_ev + requested_reads_ev(
-                sc_support.energy, sc_support.requested, inputs.config.sigma.omega_step_ev,
-                pad_ev=SUPPORT_READ_PAD_EV),
-            required_reads_ev=screening_transfer_reads_ev(
-                inputs.config.sigma, sc_support.energy, sc_support.requested, frame_mu_ev),
-            support_session=(None if inputs.fixed_quadrature_session is None else
-                             inputs.fixed_quadrature_session.setdefault(
-                                 "tangential_supports", {})), occupation_state=entry_occ_state)
+            sym=inputs.sym, wfn=inputs.wfn,
+            energy_ev=sc_support.energy, states_mask=sc_support.requested,
+            frame_mu_ev=frame_mu_ev, occupation_state=entry_occ_state,
+            support_session=_sess_slot("tangential_supports"),
+            print_fn=inputs.print_fn)
         _record_tangential_replans(inputs, int(state.iteration),
                                     inputs.meta.tangential_recipe)
         bind_tangential_sc_identity(
             inputs.meta, state, occupation_state=entry_occ_state,
             print_fn=inputs.print_fn)
-        inputs.meta.tangential_response_rules = (
-            None if inputs.fixed_quadrature_session is None else
-            inputs.fixed_quadrature_session.setdefault("chi", {}))
-        # Pre-seed tangential_k_capacity from map 0 onward when max_iter > 1
-        # (fixed_quadrature_session is not None) so map 1 reuses the exact same
-        # store, SlabIO, digest, and Sigma-window shapes with zero new XLA
-        # compiles.  One-shot runs (max_iter == 1) leave this None (exact Kmax).
-        inputs.meta.tangential_k_capacity = (
-            None if inputs.fixed_quadrature_session is None
-            else inputs.fixed_quadrature_session.setdefault("tangential_k_capacity", {}))
-        # The CT round's retained CC/TT span widths (tangential_sectors.cross_span_widths),
-        # held from map 0 on, so no later round or map recompiles CT below them.
-        inputs.meta.tangential_rank_capacity = (
-            None if inputs.fixed_quadrature_session is None
-            else inputs.fixed_quadrature_session.setdefault("tangential_rank_capacity", {}))
-        # The sector writers' held carrier widths (tangential_local.carrier_history,
-        # held_writer_width) live in the session too, the one owner of held SC
-        # state. The round pencils need no hold: their extent is the panels'
-        # capacity, fixed before the first round (round_tables).
-        if inputs.fixed_quadrature_session is not None:
-            inputs.meta._tangential_carrier_history = (
-                inputs.fixed_quadrature_session.setdefault("tangential_carriers", {}))
+        inputs.meta.tangential_response_rules = _sess_slot("chi")
+        inputs.meta.tangential_k_capacity = _sess_slot("tangential_k_capacity")
+        inputs.meta.tangential_rank_capacity = _sess_slot("tangential_rank_capacity")
+        if sess is not None:
+            inputs.meta._tangential_carrier_history = _sess_slot("tangential_carriers")
 
     from .gw_config import (folds_scalar_head,
                             uses_direct_bispinor_tangential_head)
@@ -3734,15 +3688,23 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
     def _screening(mpa_plan, iteration_head_response, *, producer=None,
                    quad_override=None):
         """Call the driver-owned producer/reuse provider at one map seam."""
-        used_producer = (inputs.screening_model_fn
-                         if producer is None else producer)
-        used_quad = inputs.quad if quad_override is None else quad_override
-        # One named SC stage: the map's W, GPU work the Sigma refit follows.
-        with timing.section("sc.w_response", announce=True,
-                            label="SC W response"):
-            produced = used_producer(
+        extra_t = (dict(
+            wfns_transverse=wfns_transverse_qp,
+            bispinor_v_q_path=inputs.bispinor_v_q_path,
+            mu_bases=inputs.mu_bases,
+            photon_g0_vectors=inputs.photon_g0_vectors,
+            photon_head_cache=inputs.screening_seed_cache,
+            photon_head_state=(
+                (U_full, None, None, photon_velocity)
+                if inputs.config.sc.head_update in ("dft_velocity", "parallel_transport")
+                else (None, inputs.wfns_dft, _fixed_dft_head_occupation_state(inputs), None)),
+        ) if inputs.config.sigma.w_model == "tangential" and wfns_transverse_qp is not None else {})
+        with timing.section("sc.w_response", announce=True, label="SC W response"):
+            return invoke_screening_model(
+                inputs.screening_model_fn if producer is None else producer,
                 inputs.config.compute_mode, wfns_qp, inputs.V_q,
-                quad=used_quad, e_ref=inputs.e_ref, sym=inputs.sym,
+                quad=inputs.quad if quad_override is None else quad_override,
+                e_ref=inputs.e_ref, sym=inputs.sym,
                 centroid_indices=inputs.centroid_indices, config=inputs.config,
                 meta=inputs.meta, mesh_xy=inputs.mesh_xy,
                 run_dir=os.path.join(inputs.input_dir, "tmp", "mpa"),
@@ -3757,22 +3719,7 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
                 iteration_head_response=iteration_head_response,
                 occupation_state=metal_occ_state,
                 material_class=inputs.material_class,
-                **(dict(wfns_transverse=wfns_transverse_qp,
-                        bispinor_v_q_path=inputs.bispinor_v_q_path,
-                        mu_bases=inputs.mu_bases,
-                        photon_g0_vectors=inputs.photon_g0_vectors,
-                        photon_head_cache=inputs.screening_seed_cache,
-                        photon_head_state=(
-                            (U_full, None, None, photon_velocity)
-                            if inputs.config.sc.head_update in (
-                                "dft_velocity", "parallel_transport")
-                            else (None, inputs.wfns_dft,
-                                  _fixed_dft_head_occupation_state(inputs),
-                                  None)))
-                   if inputs.config.sigma.w_model == "tangential"
-                   and wfns_transverse_qp is not None else {}),
-                print_fn=inputs.print_fn)
-        return produced
+                print_fn=inputs.print_fn, **extra_t)
 
     # Per-mode screening plan.  The q->0 head uses this exact frequency/role
     # table so a Schur-folded probe can never drift from the body W it folds.
@@ -3801,7 +3748,6 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
          and folds_scalar_head(inputs.config)))
     if pt is not None or fixed_dft_full_head:
         from .head_correction import compute_static_head_terms_from_sample
-        from .qsgw_head import finalize_iteration_head_samples
     if pt is not None:
         from .qsgw_head import (
             InterbandCommutatorHeadData,
@@ -4032,37 +3978,12 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
     else:
         W_by_role = _screening(mpa_plan, iteration_head_response)
 
-    # MPA owns a shared complex-frequency model rather than the finite role
-    # table above.  Its fit mapping is not a body-W role mapping; without
-    # ordinary requests finalize the direct head only.
-    if iteration_head_response is not None and mpa_mode:
-        iteration_head = W_by_role.get("iteration_head")
-        if iteration_head is None:
-            raise RuntimeError(
-                "MPA screening did not return its sampled QSGW head")
-        if bool(inputs.config.do_G0):
-            iteration_static_head_terms = compute_static_head_terms_from_sample(
-                iteration_head.at(0.0 + 0.0j),
-                occ=np.asarray(head_occ_kn[:, :inputs.meta.nb_sigma]),
-                cell_volume=float(inputs.meta.cell_volume),
-                nk_tot=int(inputs.meta.nk_tot),
-            )
-    elif iteration_head_response is not None:
-        head_body_by_role = W_by_role if requests else None
-        iteration_head = finalize_iteration_head_samples(
-            iteration_head_response,
-            wfn=inputs.wfn,
-            meta=inputs.meta,
-            config=inputs.config,
-            mesh=inputs.mesh_xy,
-            requests=requests,
-            W_by_role=head_body_by_role,
-        )
-        if head_body_by_role:
-            log.debug(
-                "    SC head: folded q-linear wings through screened "
-                "W_body(Gamma) before the mini-BZ average")
-        if bool(inputs.config.do_G0):
+    if iteration_head_response is not None:
+        iteration_head = finalize_screening_head(
+            iteration_head_response, W_by_role, config=inputs.config,
+            wfn=inputs.wfn, meta=inputs.meta, mesh_xy=inputs.mesh_xy,
+            requests=requests, mode=inputs.config.compute_mode)
+        if iteration_head is not None and bool(inputs.config.do_G0):
             iteration_static_head_terms = compute_static_head_terms_from_sample(
                 iteration_head.at(0.0 + 0.0j),
                 occ=np.asarray(head_occ_kn[:, :inputs.meta.nb_sigma]),
@@ -4215,75 +4136,32 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
             sigma_result, delta_h_qp_full, delta_h_qp_unextrap_full,
             U_full, exact_hartree_dft, iteration_static_head_terms, ks))
 
-    # Rotate (V_H + Σ_xc) back to DFT basis and form the *full* QSGW H
-    # (as if every band were protected); the partition step below masks
-    # off non-protected off-diagonals and overrides out-of-range
-    # diagonals with the per-iteration scissor.
-    # Σ_xc is genuinely built in the QP basis (from ``wfns_qp``) and must
-    # be rotated back.  V_H is not: under density-SC it arrives already in
-    # the DFT basis and adds to the pristine ``kin_ion_dft`` with no
-    # rotation, which is the whole reason it is contracted with ψ_dft.
-    # Under density-SC the direct field is caller-owned and SigmaResult uses
-    # a scalar-zero sentinel rather than allocating a full zero band matrix.
-    delta_h_dft = _rotate_to_dft_basis(delta_h_qp, U_qp, mesh=inputs.mesh_xy)
-    exact_hartree_terms = None
-    if exact_hartree_dft is not None:
-        scalar = exact_hartree_dft.scalar_dft
-        transverse = exact_hartree_dft.transverse_dft
-        exact_hartree_terms = (scalar, transverse)
-        delta_h_dft = (
-            _add_exact_scalar_hartree(delta_h_dft, scalar)
-            if transverse is None else
-            _add_exact_four_current_hartree(
-                delta_h_dft, scalar, transverse))
-    # Keep the computed full operator. Replacing only its diagonal by a
-    # degenerate-block mean depends on the arbitrary DFT basis within that
-    # block and can create symmetry breaking in the next SC state. BGW
-    # diagonal averaging belongs to the one-shot/output convention.
-    H_qp_dft_full = _band_sharded_add(
-        inputs.kin_ion_dft, delta_h_dft, inputs.mesh_xy)
-    n_frozen_core = int(inputs.config.sc.frozen_core_bands)
-    if n_frozen_core > 0:
-        # Owner 2026-09-23 (CrI3): semicore off the Sigma grid is not updated
-        # at all -- neither Sigma(omega=0) nor a scissor -- but stays in every
-        # band sum.  H is on the loop's k-set; take the same rows of E_DFT.
-        _e_frz = inputs.e_dft_active_kn_ry
-        if not ks.is_identity:
-            _e_frz = ks.select(_e_frz)
-        H_qp_dft_full = _freeze_core_block_to_dft(
-            H_qp_dft_full, _e_frz, n_frozen_core)
-        if int(state.iteration) == 0:
-            _record_sc(inputs, f"    SC frozen core: bands 1-{n_frozen_core} "
-                               "held at their DFT block (not updated)")
-    if semicore_pin is not None:
-        H_qp_dft_full = _pin_semicore_block_to_dft(
-            H_qp_dft_full, e_dft_loop_ry, semicore_pin)
-        if int(state.iteration) == 0:
-            _record_sc(inputs, f"    SC semicore = dft: {int(semicore_pin.sum())} coarse "
-                               "(k,label) hold their DFT block; H_ps reads Sigma_ps at "
-                               "E_DFT_s (mixing kept)")
-
-    # ── THE UN-EXTRAPOLATED TWIN ────────────────────────────────────────
-    # Present only when ``use_band_extrapolation`` drove this stage's Σ.
-    # Assembled through the SAME three steps as the carry above — k-select,
-    # rotate to the DFT basis with the SAME U, add the same density-SC V_H —
-    # so the two Hamiltonians differ in exactly one thing: whether Σ_c
-    # carries the extrapolated band tail.  It is diagonalized, reported and
-    # dropped; it never reaches the carry, rCROP or any artifact.
-    if delta_h_qp_unextrap is not None:
-        delta_h_dft_n3 = _rotate_to_dft_basis(
-            delta_h_qp_unextrap, U_qp, mesh=inputs.mesh_xy)
-        if exact_hartree_terms is not None:
-            scalar, transverse = exact_hartree_terms
-            delta_h_dft_n3 = (
-                _add_exact_scalar_hartree(delta_h_dft_n3, scalar)
-                if transverse is None else
-                _add_exact_four_current_hartree(
-                    delta_h_dft_n3, scalar, transverse))
-        H_n3 = _band_sharded_add(
-            inputs.kin_ion_dft, delta_h_dft_n3, inputs.mesh_xy)
+    def _assemble_h_dft(dh_qp, *, freeze_core: bool = False):
+        dh_dft = _rotate_to_dft_basis(dh_qp, U_qp, mesh=inputs.mesh_xy)
+        if exact_hartree_dft is not None:
+            sc_, tr_ = exact_hartree_dft.scalar_dft, exact_hartree_dft.transverse_dft
+            dh_dft = (_add_exact_scalar_hartree(dh_dft, sc_) if tr_ is None
+                      else _add_exact_four_current_hartree(dh_dft, sc_, tr_))
+        H_out = _band_sharded_add(inputs.kin_ion_dft, dh_dft, inputs.mesh_xy)
+        if freeze_core and n_frozen_core > 0:
+            _e_frz = (inputs.e_dft_active_kn_ry if ks.is_identity
+                      else ks.select(inputs.e_dft_active_kn_ry))
+            H_out = _freeze_core_block_to_dft(H_out, _e_frz, n_frozen_core)
+            if int(state.iteration) == 0:
+                _record_sc(inputs, f"    SC frozen core: bands 1-{n_frozen_core} "
+                                   "held at their DFT block (not updated)")
         if semicore_pin is not None:
-            H_n3 = _pin_semicore_block_to_dft(H_n3, e_dft_loop_ry, semicore_pin)
+            H_out = _pin_semicore_block_to_dft(H_out, e_dft_loop_ry, semicore_pin)
+            if freeze_core and int(state.iteration) == 0:
+                _record_sc(inputs, f"    SC semicore = dft: {int(semicore_pin.sum())} coarse "
+                                   "(k,label) hold their DFT block; H_ps reads Sigma_ps at "
+                                   "E_DFT_s (mixing kept)")
+        return dh_dft, H_out
+
+    n_frozen_core = int(inputs.config.sc.frozen_core_bands)
+    delta_h_dft, H_qp_dft_full = _assemble_h_dft(delta_h_qp, freeze_core=True)
+    if delta_h_qp_unextrap is not None:
+        _, H_n3 = _assemble_h_dft(delta_h_qp_unextrap)
         _report_extrapolation_eqp_shift(
             H_qp_dft_full, H_n3,
             mesh_xy=inputs.mesh_xy, n_occ=n_occ,
@@ -4616,103 +4494,45 @@ def _sc_run() -> "sc_report.SCRun":
     return sc_report.last_run() or sc_report.start_run()
 
 
-def _sc_edge_ambiguity_grid(inputs: SCInputs, sigma) -> tuple[int, str]:
-    """:func:`_sc_edge_ambiguity` on the map's diagonal Sigma_c(omega) cube (``sigma_omega_grid_debug``).
-
-    Sigma_nn(0) is interpolated on the grid and Sigma_nn at the nearer edge is
-    the edge sample, as the grid reads them.  Collective for a band-sharded
-    cube, so every rank calls it.
-    """
-    cube, omega = sigma.sigma_c_omega_kij_ry, sigma.omega_grid_ev
-    if omega is None:
-        return 0, ""
-    from .qsgw_utils import (
-        extract_sigma_diag_replicated, interp_along_omega, sigma_grid_edge_ambiguity)
-    diag = np.asarray(extract_sigma_diag_replicated(cube, inputs.mesh_xy),
-                      dtype=np.complex128) * RYD_TO_EV
-    if sigma.sigma_band_axis is not None:
-        from runtime.padding import strip_axis
-        diag = np.asarray(strip_axis(diag, sigma.sigma_band_axis, axis=-1))
-    e_rel = np.asarray(sigma.e_eval_ev, dtype=np.float64) - float(sigma.efermi_dft_ev)
-    from .scissor import sc_padded_window_ev
-    window = sc_padded_window_ev(*sigma_classification_window_ev(inputs.config.sigma))
-    omega = np.asarray(omega, dtype=np.float64)
-    sig = np.real(diag)
-    lo, hi = min(float(omega[0]), float(window[0])), max(float(omega[-1]), float(window[1]))
-    use_top = np.abs(e_rel - hi) <= np.abs(e_rel - lo)
-    ambiguous, jump = sigma_grid_edge_ambiguity(
-        interp_along_omega(sig, omega, np.zeros_like(e_rel)),
-        np.where(use_top, sig[-1], sig[0]), (float(omega[0]), float(omega[-1])),
-        e_rel, growth_window_ev=window)
-    # Frozen-core bands are held at their DFT block (no Sigma enters them).
-    ambiguous[:, :int(inputs.config.sc.frozen_core_bands)] = False
-    n = int(np.count_nonzero(ambiguous))
-    if not n:
-        return 0, ""
-    k, b = np.unravel_index(int(np.argmax(np.where(ambiguous, np.abs(jump), -1.0))),
-                            jump.shape)
-    return n, (f"largest jump {float(jump[k, b]):+.3f} eV at k={int(k)} sorted band "
-               f"{int(b) + 1}, E-mu={float(e_rel[k, b]):+.3f} eV; grid "
-               f"[{float(omega[0]):+.2f}, {float(omega[-1]):+.2f}] eV, growth window "
-               f"[{window[0]:+.2f}, {window[1]:+.2f}] eV")
-
-
-def _sc_z_factors_grid(inputs: SCInputs, sigma, e_output_kn_ev) -> np.ndarray:
-    """:func:`_sc_z_factors` from the Sigma_c(omega) cube (``sigma_omega_grid_debug``):
-    the +-0.5 eV central difference on the grid.  Collective for a band-sharded
-    cube, so every rank calls this before the snapshot writer's rank gate."""
-    cube = sigma.sigma_c_omega_kij_ry
-    omega = sigma.omega_grid_ev
-    if omega is None:
-        return np.ones_like(e_output_kn_ev, dtype=np.float64)
-    e_eval = np.asarray(sigma.e_eval_ev, dtype=np.float64)
-
-    from .eqp_bgw import compute_z_factor_from_omega_grid
-    from .qsgw_utils import interp_sigma_diag_along_omega
-
-    omega = np.asarray(omega, dtype=np.float64)
-    # The centre and the two probes each read two omega slots from the
-    # sharded cube: no (n_omega, nk, nb) diagonal on the host.
-    _, z_factor = compute_z_factor_from_omega_grid(
-        sigma_c_omega_diag_ev=None,
-        omega_rel_ev=omega,
-        e_dft_rel_ev=e_eval - float(sigma.efermi_dft_ev),
-        interp=lambda e_kn: interp_sigma_diag_along_omega(
-            cube, inputs.mesh_xy, omega, e_kn,
-            band_axis=sigma.sigma_band_axis, scale=RYD_TO_EV),
-    )
-    return np.asarray(z_factor, dtype=np.float64)
-
-
 def _sc_edge_ambiguity(inputs: SCInputs, state_out: SCState) -> tuple[int, str]:
     """Count this map's states that sit within a Sigma-grid edge jump.
 
-    Reads the map's own on-shell ``zero`` and ``edge`` diagonals (Sigma_nn at
-    omega = 0 and at the sampled range's nearer edge, requested only under
-    ``sigma_out_of_grid = static``: ``dynamic_sigma.sigma_on_shell_request``)
-    and evaluation ladder, and applies
-    ``qsgw_utils.sigma_grid_edge_ambiguity``.  Returns (count, detail).
+    Handles both the default on-shell path (``zero``/``edge`` diagonals) and
+    the ``sigma_omega_grid_debug`` cube path in one shared implementation.
     """
-    # Only Sigma(0) jumps at an edge: clamp is continuous there, and cover
-    # leaves no protected identity off the grid.
     if inputs.config.sigma.out_of_grid != "static":
         return 0, ""
     sigma = state_out.outputs.sigma_result
-    if sigma.sigma_c_omega_kij_ry is not None:
-        return _sc_edge_ambiguity_grid(inputs, sigma)
-    if sigma.sigma_c_on_shell is None:
-        return 0, ""
     from .qsgw_utils import sigma_grid_edge_ambiguity
-    on_shell, axis = sigma.sigma_c_on_shell, sigma.sigma_band_axis
-    at_zero, at_edge = (on_shell.diagonal(name, axis) * RYD_TO_EV
-                        for name in ("zero", "edge"))
-    omega = on_shell.request.omega_range_ev
-    e_rel = np.asarray(sigma.e_eval_ev, dtype=np.float64) - float(sigma.efermi_dft_ev)
     from .scissor import sc_padded_window_ev
+
+    e_rel = np.asarray(sigma.e_eval_ev, dtype=np.float64) - float(sigma.efermi_dft_ev)
     window = sc_padded_window_ev(*sigma_classification_window_ev(inputs.config.sigma))
+    if sigma.sigma_c_omega_kij_ry is not None:
+        if sigma.omega_grid_ev is None:
+            return 0, ""
+        from .qsgw_utils import extract_sigma_diag_replicated, interp_along_omega
+        diag = np.asarray(extract_sigma_diag_replicated(
+            sigma.sigma_c_omega_kij_ry, inputs.mesh_xy), dtype=np.complex128) * RYD_TO_EV
+        if sigma.sigma_band_axis is not None:
+            from runtime.padding import strip_axis
+            diag = np.asarray(strip_axis(diag, sigma.sigma_band_axis, axis=-1))
+        omega = np.asarray(sigma.omega_grid_ev, dtype=np.float64)
+        sig = np.real(diag)
+        lo, hi = min(float(omega[0]), float(window[0])), max(float(omega[-1]), float(window[1]))
+        use_top = np.abs(e_rel - hi) <= np.abs(e_rel - lo)
+        at_zero = interp_along_omega(sig, omega, np.zeros_like(e_rel))
+        at_edge = np.where(use_top, sig[-1], sig[0])
+        omega_range = (float(omega[0]), float(omega[-1]))
+    elif sigma.sigma_c_on_shell is not None:
+        on_shell, axis = sigma.sigma_c_on_shell, sigma.sigma_band_axis
+        at_zero, at_edge = (on_shell.diagonal(name, axis) * RYD_TO_EV
+                            for name in ("zero", "edge"))
+        omega_range = on_shell.request.omega_range_ev
+    else:
+        return 0, ""
     ambiguous, jump = sigma_grid_edge_ambiguity(
-        at_zero, at_edge, omega, e_rel, growth_window_ev=window)
-    # Frozen-core bands are held at their DFT block (no Sigma enters them).
+        at_zero, at_edge, omega_range, e_rel, growth_window_ev=window)
     ambiguous[:, :int(inputs.config.sc.frozen_core_bands)] = False
     n = int(np.count_nonzero(ambiguous))
     if not n:
@@ -4721,8 +4541,8 @@ def _sc_edge_ambiguity(inputs: SCInputs, state_out: SCState) -> tuple[int, str]:
                             jump.shape)
     return n, (f"largest jump {float(jump[k, b]):+.3f} eV at k={int(k)} sorted band "
                f"{int(b) + 1}, E-mu={float(e_rel[k, b]):+.3f} eV; grid "
-               f"[{float(omega[0]):+.2f}, {float(omega[-1]):+.2f}] eV, growth window "
-               f"[{window[0]:+.2f}, {window[1]:+.2f}] eV")
+               f"[{float(omega_range[0]):+.2f}, {float(omega_range[-1]):+.2f}] eV, "
+               f"growth window [{window[0]:+.2f}, {window[1]:+.2f}] eV")
 
 
 def _sc_z_factors(
@@ -4730,16 +4550,23 @@ def _sc_z_factors(
     state_out: SCState,
     e_output_kn_ev: np.ndarray,
 ) -> np.ndarray:
-    """Return per-state Z for the exact dynamic Sigma built by one map.
-
-    The exact on-shell dSigma/domega at the map's evaluation energies, on the
-    loop's k-set in the current QP basis (``eqp_bgw.on_shell_z_factor``,
-    which refuses a non-finite Z).  Static modes have zero frequency
-    derivative and therefore return one.
-    """
+    """Return per-state Z for the exact dynamic Sigma built by one map (on-shell or grid)."""
     sigma = state_out.outputs.sigma_result
     if sigma.sigma_c_omega_kij_ry is not None:
-        return _sc_z_factors_grid(inputs, sigma, e_output_kn_ev)
+        if sigma.omega_grid_ev is None:
+            return np.ones_like(e_output_kn_ev, dtype=np.float64)
+        from .eqp_bgw import compute_z_factor_from_omega_grid
+        from .qsgw_utils import interp_sigma_diag_along_omega
+        omega = np.asarray(sigma.omega_grid_ev, dtype=np.float64)
+        e_eval = np.asarray(sigma.e_eval_ev, dtype=np.float64)
+        _, z_factor = compute_z_factor_from_omega_grid(
+            sigma_c_omega_diag_ev=None, omega_rel_ev=omega,
+            e_dft_rel_ev=e_eval - float(sigma.efermi_dft_ev),
+            interp=lambda e_kn: interp_sigma_diag_along_omega(
+                sigma.sigma_c_omega_kij_ry, inputs.mesh_xy, omega, e_kn,
+                band_axis=sigma.sigma_band_axis, scale=RYD_TO_EV),
+        )
+        return np.asarray(z_factor, dtype=np.float64)
     if sigma.sigma_c_on_shell_diag is None:
         return np.ones_like(e_output_kn_ev, dtype=np.float64)
     from .eqp_bgw import on_shell_z_factor
@@ -4900,15 +4727,10 @@ def _sc_identity_for_call(inputs, state_out, e_input_ev, e_output_ev,
     nb = e_output_ev.shape[1]
     u_in_raw = state_out.outputs.sigma_basis_U
 
-    def _is_sharded(arr):
-        sh = getattr(arr, "sharding", None)
-        spec = getattr(sh, "spec", None)
-        return spec is not None and any(p is not None for p in spec)
-
     use_sharded = (
         isinstance(u_out, jax.Array)
         and isinstance(u_in_raw, jax.Array)
-        and (_is_sharded(u_out) or _is_sharded(u_in_raw)
+        and (_is_sharded_array(u_out) or _is_sharded_array(u_in_raw)
              or history.get("u_tracked") is not None)
     )
     if use_sharded:
@@ -5182,73 +5004,18 @@ def _write_sc_eqp_snapshot(
 ) -> str | None:
     """Write one small BGW-shaped record of a completed SC map call.
 
-    The QP column is ``eigvalsh(F(H_in))``.  The active-band and sum-band
-    scissor are the same input law used to build this map's chi/W/Sigma;
-    recording both ranges makes the closure across ``b3`` auditable.
-    (Under the retired two-evaluation rCROP, trial outputs were diagnostics,
-    not accepted iterates.)
-    There is no per-map eqp1: at the fixed point the map output IS the root
-    of the QP equation, so a linearization about it adds nothing
-    (reports/unify_2026-09-26 section 2.6).
-
-    WHICH NUMBER IS THE RESIDUAL, AND WHICH IS NOT.  ``verdict`` is
-    :func:`protected_band_convergence` on THIS call's output against THIS
-    call's own input, over the non-scissored set — the fixed-point residual
-    the driver actually stops on.  It is stamped, labelled as the criterion,
-    with its max-abs beside its RMS.
-
-    ``rms_ev`` / ``rms2_ev`` are the historical output-vs-previous-output
-    diagnostics and they are stamped as such, now WITH the previous call's
-    role.  That role is the whole reason the old stamp misled: under the
-    retired rCROP the preceding call alternated trial / accepted, and a trial step sits
-    near its accepted neighbour by construction, so the number understates
-    the accepted-iterate residual.  MEASURED 2026-08-14 by re-analysing an
-    accepted MPA QSGW run's retained snapshots
-    (`mpa_si_output_lifecycle_0814/run/qp_convergence/eqp0_iter0000..0004.dat`):
-    the ledger figure **2.6571 meV** is a trial-to-accepted all-band RMS,
-    while the last accepted-to-accepted step (0002 -> 0004) moved
-    max|dE| = **50.87 meV** over the protected bands — a factor ~19, made of
-    2.6x (RMS to max-abs) and 5.5x (trial pair to accepted pair).  That run
-    was NOT converged at 2 meV, and the file said it was.  Both numbers are
-    kept because both are real; only one of them is the criterion, and now
-    the file says which.
-
-    THE TWO WEDGES MEET HERE, and they are not the same size.  This writer
-    is a ``.dat`` writer, so its rows are the **file wedge** —
-    ``wfn.kpoints``, what BerkeleyGW means by the IBZ.  Under
-    ``sc_on_ibz`` the loop runs on the **star wedge** (one row per orbit),
-    which is SMALLER on two of the three committed decks: 4 vs 3 on
-    ``cohsex_debug``, 9 vs 5 on ``gnppm_debug``, and 8 = 8 on
-    ``si_cohsex_debug`` — the deck most gates run.  Handing the loop's rows
-    straight to this writer was the ``e_qp shape (5, 46) does not match
-    e_dft (9, 46)`` crash, and it would not have raised on Si.
-
-    So the star-wedge operand goes back through the full BZ and is then
-    reduced to the file wedge, by name, in that order.  Both hops are
-    symmetry service calls; nothing here holds an index table.
+    ``verdict`` is the convergence criterion (F(H_in) vs H_in over non-scissored
+    bands); ``rms_ev``/``rms2_ev`` are all-band map-call diagnostics stamped
+    with ``prev_output_role``.  Loop rows on the star wedge are unfolded to full
+    BZ and reduced to the WFN file wedge via the symmetry service.
     """
     from common.collectives import process_rank
-
     from .eqp_bgw import write_bgw_eqp
 
-    # BEFORE the rank gate, on purpose.  ``e_output_kn_ev`` is a replicated
-    # host array, so the check is bit-identical on every rank and costs a
-    # reduction over (nk, nb); running it here makes the refusal COLLECTIVE
-    # instead of a rank-0 exception that leaves P-1 peers in the next
-    # collective.
+    # Run collective empty/non-finite refusals BEFORE the rank-0 gate so every
+    # rank raises together rather than deadlocking at the next collective.
     e_output = np.asarray(e_output_kn_ev, dtype=np.float64)
     _refuse_empty_map_output(e_output, call_index=call_index, role=role)
-    # AND THE NON-FINITE REFUSAL, HERE, FOR THE SAME REASON.  8c59cb3d put
-    # ``sanity.refuse_nonfinite`` inside ``write_bgw_eqp``, which this
-    # function calls BELOW the rank gate three lines down -- so on a NaN
-    # spectrum rank 0 would raise while P-1 peers walked into the next SC
-    # collective, turning a clean refusal into a hang.  That is exactly the
-    # hazard the paragraph above avoids for the empty-column check, and the
-    # cost argument is the same: ``e_output`` is a replicated host array, so
-    # the verdict is bit-identical on every rank.  The in-writer refusal
-    # stays as defence in depth for the terminal writers (``gw_output`` at
-    # end of run, where a rank-0 raise has no collective left to desert),
-    # but in the SC loop it can no longer be the first to fire.
     from common import sanity
     sanity.refuse_nonfinite(
         f"SC map output E (call {int(call_index)}, role {role})", e_output,
@@ -5614,6 +5381,17 @@ def _clear_sc_rotation_snapshots(
 # Driver
 # ---------------------------------------------------------------------------
 
+def _eval_map_spectrum(inputs: SCInputs, state_out: SCState, H_in, eigvalsh_kshard):
+    """Extract input/output eV spectra for a completed map call (reusing eighs)."""
+    e_in_ev = (
+        np.asarray(state_out.input_eigvals_ry, dtype=np.float64) * RYD_TO_EV
+        if state_out.input_eigvals_ry is not None
+        else np.asarray(eigvalsh_kshard(H_in)) * RYD_TO_EV)
+    out_eig = _map_output_eigensystem(inputs, state_out)
+    e_new_ev = np.asarray(out_eig[0], dtype=np.float64) * RYD_TO_EV
+    return e_in_ev, out_eig, e_new_ev
+
+
 def run_self_consistency(
     state_init: SCState,
     inputs: SCInputs,
@@ -5663,12 +5441,8 @@ def run_self_consistency(
     # One-shot fast path: no acceleration needed.
     if max_iter == 1:
         state_new = gw_iteration_map(state_init, inputs)
-        e_initial_ev = (
-            np.asarray(state_new.input_eigvals_ry, dtype=np.float64) * RYD_TO_EV
-            if state_new.input_eigvals_ry is not None
-            else np.asarray(eigvalsh_kshard(state_init.H_qp_dft)) * RYD_TO_EV)
-        out_eig = _map_output_eigensystem(inputs, state_new)
-        e_new_ev = np.asarray(out_eig[0], dtype=np.float64) * RYD_TO_EV
+        e_initial_ev, out_eig, e_new_ev = _eval_map_spectrum(
+            inputs, state_new, state_init.H_qp_dft, eigvalsh_kshard)
         rms = float(np.sqrt(np.mean((e_new_ev - e_initial_ev) ** 2)))
         verdict, state_new = _sc_identity_for_call(
             inputs, state_new, e_initial_ev, e_new_ev, {}, cutoff_ev=tol_ev,
@@ -5677,17 +5451,9 @@ def run_self_consistency(
                             map_output_ev=e_new_ev)
         _write_sc_eqp_snapshot(
             inputs, state_new, e_new_ev,
-            call_index=0, role="one_shot", rms_ev=rms,
-            rms2_ev=float("nan"),
-            # There is no previous map call; the "previous output" the RMS
-            # is against is the named initial seed spectrum, and saying so
-            # stops it being read as a convergence residual.
-            prev_output_role=getattr(
-                inputs, "initial_state_role", "dft_seed"),
-            verdict=verdict,
-            map_gain=None,
-            output_eigensystem=out_eig,
-        )
+            call_index=0, role="one_shot", rms_ev=rms, rms2_ev=float("nan"),
+            prev_output_role=getattr(inputs, "initial_state_role", "dft_seed"),
+            verdict=verdict, map_gain=None, output_eigensystem=out_eig)
         _record_sc_verdict(inputs, verdict)
         return state_new, []
 
@@ -5767,61 +5533,9 @@ def _run_anderson(
     log.info(
         f"  SC Anderson (one map per iteration): history_depth={history_depth}, "
         f"max_iter={max_iter}, tol={tol_ev:.1e} eV")
-    # PAD, DO NOT DEGRADE.  ``band_rotation_spec`` puts the two band axes
-    # on the two mesh axes, so it needs px | nb and py | nb — the same
-    # condition every other user of that spec is under.  What used to be
-    # here fell back to an UNSHARDED history when nb did not divide, i.e.
-    # to the 92.2 GB-on-one-device wall the residency budget in the
-    # docstring exists to describe.  Zero-padding both band axes up to the
-    # divisor keeps ONE shape and ONE layout for every nb instead, which
-    # is also the difference between one compiled executable and a
-    # recompile per ragged band count.
-    #
-    # PARITY CONTRACT — MEASURED (job 56389339, artifacts under
-    # ~/software/pad_artifacts_2026-08-06), and it is not the contract you
-    # would assume, nor the one the first pass at this change assumed.
-    # Three separate claims, because they have three different answers:
-    #
-    #   1. THE PAD MODES ARE EXACTLY INERT.  H reaches ``gw_iteration_map``
-    #      and ``eigvalsh_kshard`` only at the LOGICAL extent
-    #      (``_to_carry`` slices first), so no spurious zero eigenvalue is
-    #      ever admitted to the RMS-ΔE history, and the pad zone is
-    #      bit-for-bit 0.0 after 12 rCROP iterations — 60, 992 and 3072 pad
-    #      elements, on 4 GPUs and on 4- and 16-device CPU meshes.  Checked
-    #      at the bottom of this function rather than asserted here.
-    #
-    #   2. A DIVISIBLE EXTENT IS BYTE-IDENTICAL to the pre-pad code, and
-    #      SHARDING THE HISTORY IS ITSELF BIT-EXACT.  Both measured 0.0
-    #      difference, bit-identical, in every configuration tried.  That
-    #      second one matters: it means the pad is the ONLY thing in this
-    #      change that moves a number, and it removes the excuse that the
-    #      drift below hides under a pre-existing sharded/unsharded floor.
-    #      There is no such floor here — that comparison is exact.
-    #
-    #   3. THE PAD IS NOT BIT-EXACT, AND THE DRIFT IS NOT A FIXED FEW-eps
-    #      GAUGE.  rCROP's two primitives are full-array REDUCTIONS (the
-    #      (m+1, m+1) Gram, the residual 2-norm), so the extra zero terms
-    #      change how XLA GROUPS the nonzero ones.  That seeds a
-    #      reduction-order error which rCROP then amplifies, and the seed
-    #      grows with the reduction length: after ONE iteration it is 0.2
-    #      eps at nk·nb² = 243 and 39.9 eps at nk·nb² = 29768.  How far it
-    #      then grows is a property of the TRAJECTORY, not of the pad — on
-    #      a contracting one it stayed ≤ 8.3 eps through 12 iterations; on
-    #      a stalled one (residual plateaued, history Gram near-degenerate)
-    #      it reached 2.9e5 eps at 12 iterations and 9.2e6 eps at 16.
-    #      Quoting a single eps figure for this change is therefore wrong.
-    #
-    #      WHAT BOUNDS IT IS THE RESIDUAL, NOT eps.  Across both regimes
-    #      and every iteration count 1–16, |ΔH| stayed ≤ 6.1e-8 of the
-    #      per-element residual norm: the padded and unpadded runs are the
-    #      same iterate to within ~1e-8 of how far either still is from its
-    #      own fixed point.  So this is a gauge in the sense that matters —
-    #      it cannot move a converged answer by more than the convergence
-    #      criterion — but it is NOT a 3-eps effect, and a test that pins
-    #      this path to a few ULPs will fail at production shapes.
-    #
-    # An nb that already divides pads by zero rows: ``pad_axis`` returns
-    # the SAME array, so the production path is byte-identical to before.
+    # Zero-pad both band axes to a common band_rotation_spec divisor so the
+    # carry stays 2-D sharded square for every nb (zero pad for divisible nb;
+    # pad modes stay strictly 0.0 and are stripped before gw_iteration_map).
     from runtime.padding import padded_axis
 
     spec = _band_rotation_spec()
@@ -5961,12 +5675,8 @@ def _run_anderson(
         if _map_event[0]:
             _record_sc(inputs, f"    SC map event at call {_iter_idx[0]}: "
                                "sampled grid or Sigma rule set changed")
-        # Reuse the input spectrum computed by gw_iteration_map's one eigh
-        # (cutting input eigensolves from 2 -> 1 per map).
-        if state_out.input_eigvals_ry is not None:
-            E_in = np.asarray(state_out.input_eigvals_ry, dtype=np.float64) * RYD_TO_EV
-        else:
-            E_in = np.asarray(eigvalsh_kshard(H)) * RYD_TO_EV
+        E_in, _out_eig, E_new = _eval_map_spectrum(
+            inputs, state_out, H, eigvalsh_kshard)
         if not _e_history:
             _e_history.append(E_in.copy())
         _last_outputs[0] = state_out.outputs
@@ -5979,11 +5689,6 @@ def _run_anderson(
         _occ_state[0] = state_out.occupation_state
         _head_surface_weight[0] = state_out.head_surface_weight_kn
         _tail_z[0] = state_out.tail_z_kn
-        # Reuse _out_eig[0] for E_new instead of re-diagonalizing
-        # state_out.H_qp_dft twice (cutting output eigensolves from 2 -> 1;
-        # total per-map Hamiltonian eigensolves cut from 4 -> 2).
-        _out_eig = _map_output_eigensystem(inputs, state_out)
-        E_new = np.asarray(_out_eig[0], dtype=np.float64) * RYD_TO_EV
         # THE CRITERION: the fixed-point residual of THIS call, output
         # against that same call's input.  Not the difference between
         # successive accepted iterates -- under Anderson the accepted
@@ -6087,45 +5792,11 @@ def _run_anderson(
         return _band_sharded_sub_to_entry(
             state_out.H_qp_dft, H, nb, nb_pad, entry_sh)
 
-    # THE SOLVER HAS NO STOPPING AUTHORITY.  ``tol=0.0`` below is not a
-    # disarmed threshold; it is the statement that this solver's job is
-    # to ACCELERATE and the caller's is to decide convergence, using the
-    # exact L-infinity eigenvalue test.  That test is free: the map
-    # already diagonalises H to get QP energies.
-    #
-    # What used to be here was
-    # ``tol_resid = sqrt(n_elem) * tol_ev / RYD_TO_EV``, DELETED rather
-    # than repaired.  The ``sqrt(n_elem)`` was the whole defect: the
-    # comment above it said it converted a per-band ENERGY tolerance into
-    # a per-element RMS on the MATRIX, but for Hermitian H, Weyl gives
-    #
-    #     |dlambda_i| <= ||dH||_2 <= ||dH||_F = ||f||_2
-    #
-    # so the only sound conversion is ``tol_resid = tol_ry``, with no
-    # sqrt at all -- conservative, possibly stopping later than strictly
-    # necessary, never early.  Multiplying by sqrt(n_elem) loosens the
-    # bound by exactly the factor that destroys it.
-    #
-    # THE ARITHMETIC CLOSES EXACTLY.  MEASURED on Si 4x4x4 SYM/SOC at
-    # P=4: the carry is (64, 24, 24) -- the loop runs full-BZ under
-    # ``sc_on_ibz = false`` -- so n_elem = 36864 and sqrt(n_elem) = 192.
-    # At a 2 meV request the threshold became 2.8223e-02 Ry; rCROP
-    # stopped at ||f||_2 = 2.3618e-02 Ry reporting converged=True; and
-    # max|dE| over the non-scissored bands at that call was 0.120477 eV,
-    # 60.2x the cutoff.  The sound threshold, 1.4700e-04 Ry, sits 161x
-    # BELOW the residual it stopped at, so it would not have stopped.
-    # Weyl slack ||dH||_F / max|dlambda| measured 2.67, and
-    # 192 / 2.67 = 72.0x is the predicted looseness at threshold against
-    # 60.2x observed at the actual stop.  Nothing is unaccounted for.
-    #
-    # The deleted comment's care about LOGICAL vs PADDED ``n_elem`` was
-    # correct about padding and beside the point: it fine-tuned a factor
-    # that should not have existed.  Local precision can disguise a
-    # global error, so the factor is gone rather than corrected.
+    # The accelerator has no stopping authority (``tol=0.0``): convergence is
+    # decided solely by the exact L-infinity eigenvalue test inside residual_fn
+    # (Weyl bounds |dlambda| <= ||dH||_2 <= ||dH||_F; never scale by sqrt(n_elem)).
 
-    # THE ACCELERATOR FITS THE PARTITION'S RETAINED BLOCK, the same set the
-    # criterion tests. Each retained k row carries its full-grid multiplicity,
-    # so changing the computational wedge does not change the Gram metric.
+    # Fit the partition's retained block with full-grid star multiplicity.
     _init_partition = _partition_on_loop(state_init.partition, inputs)
     _fit_mask = np.broadcast_to(
         np.asarray(_init_partition.protected_mask, bool)
@@ -6182,7 +5853,6 @@ def _run_anderson(
         _record_sc(inputs, f"  SC checkpoint: map {n} written "
                    f"({nbytes / 2**20:.1f} MiB in {seconds:.1f} s) to {checkpoint_path}")
 
-    acc_resume = None
     if resume is not None:
         st, path, commit = resume["state"], resume["path"], resume["commit"]
         resume = None
@@ -6211,6 +5881,8 @@ def _run_anderson(
                     if "x_best" in cubes else None)
             return AndersonState(pin("X", stack_sh), pin("F", stack_sh), head, filled,
                                  pin("x", entry_sh), pin("f", entry_sh), best, res, fallback)
+    else:
+        acc_resume = None
     try:
         result = anderson_nojit(
             residual_fn,
@@ -6726,31 +6398,16 @@ def load_head_velocity_source(
 def _rotate_head_diagonal_to_dft(
     diag, U_dft_to_qp, *, mesh, weight_dft_qp=None,
 ):
-    """Return the DFT-basis diagonal of a QP-diagonal head operator.
-
-    If ``U[m,n] = <DFT_m|QP_n>``, then
-    ``diag(U diag(h) U†)_m = sum_n |U[m,n]|^2 h_n``.  ``diag`` may carry
-    no k axis, a k axis, or a leading frequency axis.  This avoids forming a
-    dense matrix solely for an opt-in per-band diagnostic.
-    """
-    # Explicit replicated placement: a host ``jnp.asarray`` would create a
-    # single-device array and then collide with the mesh-sharded U operand on
-    # multi-process runs (the same seam documented by ``_place`` itself).
+    """Return the DFT-basis diagonal ``sum_n |U[m,n]|^2 h_n`` of a QP-diagonal head."""
     d = _place(diag, mesh)
     weight = (jnp.real(U_dft_to_qp * jnp.conj(U_dft_to_qp))
               if weight_dft_qp is None else weight_dft_qp)
-    if d.ndim == 1:
-        out = jnp.einsum("kmn,n->km", weight, d)
-        return _place(out, mesh)
-    if d.ndim == 2:
-        out = jnp.einsum("kmn,kn->km", weight, d)
-        return _place(out, mesh)
-    if d.ndim == 3:
-        out = jnp.einsum("kmn,wkn->wkm", weight, d)
-        return _place(out, mesh)
-    raise ValueError(
-        "head diagonal must be (nb,), (nk,nb), or (nomega,nk,nb); "
-        f"got shape {tuple(d.shape)}")
+    eq = {1: "kmn,n->km", 2: "kmn,kn->km", 3: "kmn,wkn->wkm"}.get(d.ndim)
+    if eq is None:
+        raise ValueError(
+            "head diagonal must be (nb,), (nk,nb), or (nomega,nk,nb); "
+            f"got shape {tuple(d.shape)}")
+    return _place(jnp.einsum(eq, weight, d), mesh)
 
 
 def _rotate_static_head_terms_to_dft(
@@ -6760,21 +6417,12 @@ def _rotate_static_head_terms_to_dft(
     if head is None:
         return None
     import dataclasses
-
+    fields = ("sigma_x_diag", "sigma_sx_diag", "sigma_sx_minus_x_diag", "sigma_coh_diag")
     return dataclasses.replace(
         head,
-        sigma_x_diag=_rotate_head_diagonal_to_dft(
-            head.sigma_x_diag, U_dft_to_qp, mesh=mesh,
-            weight_dft_qp=weight_dft_qp),
-        sigma_sx_diag=_rotate_head_diagonal_to_dft(
-            head.sigma_sx_diag, U_dft_to_qp, mesh=mesh,
-            weight_dft_qp=weight_dft_qp),
-        sigma_sx_minus_x_diag=_rotate_head_diagonal_to_dft(
-            head.sigma_sx_minus_x_diag, U_dft_to_qp, mesh=mesh,
-            weight_dft_qp=weight_dft_qp),
-        sigma_coh_diag=_rotate_head_diagonal_to_dft(
-            head.sigma_coh_diag, U_dft_to_qp, mesh=mesh,
-            weight_dft_qp=weight_dft_qp),
+        **{name: _rotate_head_diagonal_to_dft(
+            getattr(head, name), U_dft_to_qp, mesh=mesh, weight_dft_qp=weight_dft_qp)
+           for name in fields},
         source=f"{head.source}; diagonal rotated QP->DFT",
     )
 
@@ -7122,7 +6770,7 @@ def run_sc_driver(
     # from the devices (the map's resident model) or from that map's retained
     # scratch generation.
     from .restart_q_storage import take_pre_unfold
-    from .screening import driver_persists_w0, restart_static_w
+    from .screening import driver_persists_w0
     mpa = config.compute_mode.is_pole_route
     try:
         if driver_persists_w0(config.compute_mode, config):
@@ -7135,32 +6783,17 @@ def run_sc_driver(
                     "tangential model on compute_mode = mpa); why: restart "
                     "persistence must not write head samples without their "
                     "matching W.")
-            W_static = restart_static_w(
+            persist_static_w0_artifact(
                 config.compute_mode,
                 dict(static=screening.static_w, tangential=screening.tangential,
                      iteration_head=screening.iteration_head),
-                V_q, config=config, meta=meta, mesh_xy=mesh_xy,
-                material_class=material_class,
+                V_q, tensors_filename=tensors_filename,
+                head_resolver=head_resolver, iteration_head=screening.iteration_head,
                 head_source=(screening.iteration_head or head_resolver),
+                config=config, meta=meta, mesh_xy=mesh_xy, sym=sym,
+                centroid_indices=centroid_indices, material_class=material_class,
                 print_fn=print_fn)
-            from .gw_output import persist_w0_and_head
-            with timing.section("gw_jax.persist_w0"):
-                if W_static is not None:
-                    persist_w0_and_head(
-                        W_static,
-                        tensors_filename=tensors_filename,
-                        head_resolver=head_resolver,
-                        iteration_head=screening.iteration_head,
-                        config=config, meta=meta, mesh_xy=mesh_xy,
-                        sym=sym, centroid_indices=centroid_indices,
-                        static_head_only=mpa,
-                        print_fn=print_fn,
-                    )
     finally:
-        # The writer consumes this on an IBZ restart write.  On disabled,
-        # absent-file, or non-persisting paths the producer capture still
-        # owns the large pre-unfold W wedge, so the final-map owner must tear
-        # it down explicitly before post-SC artifacts are built.
         take_pre_unfold("W0_qmunu")
     qsgw_dipole_path = None
     if screening.qsgw_velocity is not None:
@@ -7368,26 +7001,8 @@ def run_sc_driver(
         sigma_c_on_shell_diag=None,
         sigma_c_on_shell_diag_unextrap=None,
         sigma_omega_h5_path=sigma_omega_h5_path,
-        # ONE omega reference, fifth site, ACTUALLY ON THE WRITER'S PATH.
-        # This line used to read ``float(wfn.efermi) * RYD_TO_EV``
-        # unconditionally, which OVERWROTE the reference the finalize
-        # interpolated and built its grid with — the fixed-N mu on a metal —
-        # with the loader's mid-gap ½(VBM+CBM) of the DFT spectrum.  That
-        # value is what ``gw_jax`` puts in ``GWResults.efermi_ev`` and what
-        # ``gw_output.write_results`` forms ``e_dft_rel_ev`` from, so the
-        # run's eqp0/eqp1.dat sampled Sigma_c(omega) 2.932 eV away from the
-        # loop's own zero on the sodium deck and clipped at the grid edge —
-        # non-rigidly, hence the jagged final band (claim 0202 §2; the
-        # mechanism there is attributed to ``final_qp_eigenstates``' printed
-        # midgap 4.166867 eV, and the measurement says otherwise: the files
-        # reassemble to 3.6e-4 eV at wfn.efermi = 4.440137 eV and to 3.7 eV
-        # at the loop's mu = 1.507789 eV, so THIS line is the mechanism and
-        # 32564eb7's fix never reached the writer — ``run_sc_driver``
-        # discards the efermi ``dump_qp_wfn_artifacts`` returns).
-        # Static modes never fill it (only the dynamic finalize does), which
-        # is what the unconditional fill was for; keep that and nothing more.
-        # Insulating dynamic decks are byte-identical either way — there the
-        # finalize's own reference IS ``wfn.efermi``.
+        # Preserve the dynamic finalize's own omega reference (e.g. fixed-N mu
+        # on a metal); only static modes leave it None and default to wfn.efermi.
         efermi_dft_ev=(sigma_result.efermi_dft_ev
                        if sigma_result.efermi_dft_ev is not None
                        else float(wfn.efermi) * RYD_TO_EV),
@@ -7454,20 +7069,11 @@ def final_qp_eigenstates(
 
 
 def _loop_arrays_on_full_bz(arrays, *, kstar, state_on_ibz: bool):
-    """The loop's band-index arrays, on the FULL BZ, whichever wedge it ran on.
-
-    Preserves 2-D band sharding on device arrays (``kstar.broadcast`` keeps
-    trailing-axis sharding without gathering to host).
-    """
-    def _is_sharded(a):
-        sh = getattr(a, "sharding", None)
-        spec = getattr(sh, "spec", None)
-        return spec is not None and any(p is not None for p in spec)
-
+    """The loop's band-index arrays on full BZ, preserving 2-D band sharding."""
     if kstar is None or kstar.is_identity or not state_on_ibz:
-        return [a if _is_sharded(a) else np.asarray(a) for a in arrays]
+        return [a if _is_sharded_array(a) else np.asarray(a) for a in arrays]
     return [
-        kstar.broadcast(a) if _is_sharded(a)
+        kstar.broadcast(a) if _is_sharded_array(a)
         else np.asarray(kstar.broadcast(np.asarray(a)))
         for a in arrays
     ]
@@ -7628,94 +7234,22 @@ def dump_qp_wfn_artifacts(
 ) -> tuple[str | None, str, float, np.ndarray]:
     """Write canonical SC U/E and optionally the full ``WFN_qp.h5``.
 
-    Diagonalises ``state.H_qp_dft`` once, then writes:
-
-    * ``WFN_qp.h5`` — full BGW-format wavefunction file with active-block
-      ψ rotated by ``U`` and active-block energies replaced by ``E_qp``;
-      the logical conduction-sum tail keeps DFT orbitals and receives the
-      last map's energy-only scissor; other bands keep their DFT values.
-      Drop-in replacement for downstream BSE / restart paths that read
-      a WFN.h5.
-    * ``qp_wfn_rotations.h5`` — small companion file containing just
-      ``(U, E_qp)`` for tools that prefer to apply the rotation
-      themselves.
-
-    THE TWO WRITERS ARE ON DIFFERENT k-SETS and neither is the loop's:
-
-    * ``write_qp_wfn_h5`` — the **FILE WEDGE**, ``wfn.kpoints``, checked
-      at qp_wfn.py:136.  This writer copies the source file's
-      ``kpoints``/``mtrx``/``tnp`` through unchanged, so its ``U`` must be
-      the rotation of the STORED ψ at the STORED k, in the stored ORDER.
-      ``reduce_full_bz_to_file_wedge`` is the definition of that k-set —
-      ``kirr_fullids`` no longer reads the star labels, it matches
-      ``wfn.kpoints`` against the full grid directly and raises if a stored
-      k is not on it (fix/kirr-fullids-2026-08-08), so
-      ``unfolded_kpts[kirr_fullids] == wfn.kpoints`` holds on every deck by
-      construction.
-
-      IT IS NOT ``KStarMap.select``, and the difference is the two wedges.
-      ``select`` keeps one row per ORBIT — the STAR wedge.  MEASURED over
-      every committed deck, 2026-08-15 (``file wedge`` / ``star wedge`` /
-      ``wfn.nkpts``): si_cohsex_debug 8/8/8, si_bse_debug 8/8/8,
-      hbn_cohsex_debug 18/18/18, **cohsex_debug 4/3/4**,
-      **gnppm_debug 9/5/9**, **bispinor_debug 9/5/9**.
-
-      What the size-matching this replaces actually did, deck by deck:
-      where the two wedges coincide it picked ``select`` and was right;
-      on gnppm/bispinor ``wfn.nkpts`` equals ``nk_tot``, so it picked the
-      full BZ — right there too, because ``kirr_fullids`` measures as the
-      identity ``[0..8]`` on those decks; and on ``cohsex_debug``,
-      ``wfn.nkpts = 4`` is neither the star wedge (3) nor the full BZ (9),
-      so it REFUSED a run that is perfectly well defined.  The named
-      reduction is right on all six without a size argument.
-
-      The remaining un-enforced property is separate and unchanged: that
-      each stored k is reached from its orbit parent by the IDENTITY
-      operation.  It holds on ``si_cohsex_debug`` and on mos2_4x4 and does
-      NOT hold on the 3×3×1 decks (``sym_idx_k[kirr_fullids]`` measures
-      ``[0, 12, 0, 0]`` on ``cohsex_debug``, 12 = pure time reversal).
-      That claim still needs a probe on a new symmetry group; what no
-      longer needs one is the k itself, or its order.
-    * ``write_qp_rotations_h5`` — the FULL BZ.  Its ``kpoints_crys``
-      labels the rows of ``U_mnk``; the canonical writer of this same
-      file passes ``sym.unfolded_kpts`` there (gw_output.py:865-875) and
-      the consumer indexes ``U_mnk`` by full-BZ index
-      (postprocess/rotate_wfn_to_qp.py:159).  In an SC run this is the sole
-      owner: the later generic result writer is told not to overwrite it
-      from its slightly different post-Sigma eigensolve.
-
-    ``state_on_ibz`` says which k-set the loop ran on (``config.sc_on_ibz``)
-    and ``kstar`` is the map.  The loop's rows reach the full BZ through
-    :func:`_loop_arrays_on_full_bz` and the file wedge through the service;
-    there is no star-wedge → file-wedge hop, because there is no such
-    operation.
-
-    ``logical_band_stop`` is the unpadded end of the sum-band ladder.  It
-    is required only when the final map used an energy-only tail scissor.
-
-    ``write_wfn_h5`` controls only the full wavefunction artifact. The small
-    canonical U/E file always carries the accepted, partitioned SC state.
-
-    ``WFN_qp.h5`` is written collectively (every rank its own G-slab
-    through ``file_io.slab_io``); the small companion is a rank-0 write.
-    Each is first written to a same-directory private path, reopened
-    through its format owner, and atomically replaces the final path only
-    after validation.  Every rank returns after both publications finish, or
-    raises the same named failure while any prior final file remains
-    untouched.
+    Diagonalises ``state.H_qp_dft`` once (unless ``eigensystem`` is supplied),
+    then atomically writes and validates:
+    * ``WFN_qp.h5`` (when ``write_wfn_h5``) on the **file wedge** via
+      ``reduce_full_bz_to_file_wedge`` (never ``KStarMap.select``, which is the
+      star wedge);
+    * ``qp_wfn_rotations.h5`` on the **full BZ** (collectively when ``U`` stays
+      2-D band-sharded).
 
     Returns ``(qp_wfn_path, qp_rotations_path, efermi_ry, enk_loop_ry)``.
-    The first path is ``None`` when the full wavefunction file was not
-    requested. The existing small loop-k-set energy array also serves the
-    production gap report, without another diagonalization or artifact read.
     """
     from ffi import _services
     _services.ensure_on_path()
     from symmetry_maps import (
         reduce_full_bz_to_file_wedge, unfold_file_wedge_to_full_bz)
 
-    from file_io.qp_wfn import (
-        validate_qp_wfn_h5, write_qp_rotations_h5, write_qp_wfn_h5)
+    from file_io.qp_wfn import validate_qp_wfn_h5, write_qp_wfn_h5
     from file_io.restart_bundle import validate_qp_rotations_artifact
 
     from psp.dft_scalars import spin_degeneracy_factor
@@ -7726,11 +7260,7 @@ def dump_qp_wfn_artifacts(
             clamp_tol=float(clamp_tol), keep_sharded=True))
     enk_full_ry, U_full = _loop_arrays_on_full_bz(
         (enk_loop_ry, U_loop), kstar=kstar, state_on_ibz=state_on_ibz)
-    u_is_sharded = (
-        isinstance(U_full, jax.Array)
-        and getattr(getattr(U_full, "sharding", None), "spec", None) is not None
-        and any(p is not None for p in U_full.sharding.spec)
-    )
+    u_is_sharded = isinstance(U_full, jax.Array) and _is_sharded_array(U_full)
     # Full BZ → file wedge, by name.  Keep U_wfn sharded on device when U_full is sharded.
     enk_wfn_ry = np.asarray(
         reduce_full_bz_to_file_wedge(wfn.symmetry(), np.asarray(enk_full_ry)))
@@ -7873,28 +7403,16 @@ def dump_qp_wfn_artifacts(
             write=_write_qp_wfn, validate_file=_validate_qp_wfn)
 
     def _write_qp_rotations(staging_path):
-        from ffi import _services as _svc
-        _svc.ensure_on_path()
-        import symmetry_maps as _sm
-        write_qp_rotations_h5(
-            staging_path,
-            U_mnk=U_full,
-            E_qp_nk=enk_full_ry * 0.5,                     # Ry → Hartree
+        write_qp_rotations_artifact(
+            staging_path, U_mnk=U_full, E_qp_ry=enk_full_ry,
             band_start=band_slices.b0, band_stop=band_slices.b3,
-            kpoints_crys=np.asarray(sym.unfolded_kpts, dtype=np.float64),
-            nkx=int(kgrid[0]), nky=int(kgrid[1]), nkz=int(kgrid[2]),
-            kpoints_reduced=np.asarray(wfn.kpoints, dtype=np.float64),
-            kirr_to_kfull=np.asarray(wfn.symmetry().kirr_fullids, dtype=np.int32),
-            k_storage=str(qp_rotations_k_storage),
-            star_tables=_sm.star_tables_of(wfn.symmetry()),
-            source_wfn=wfn,
-            print_fn=print_fn,
+            sym=sym, wfn=wfn, kgrid=kgrid, k_storage=qp_rotations_k_storage,
+            print_fn=print_fn, mesh=mesh_xy if u_is_sharded else None,
             occupations_kn=(None if final_occ_state is None else
                             np.asarray(final_occ_state.f_kn)),
             occupation_state=final_occ_state,
             enk_full_nk_ry=final_energies_full_ry,
             sc_seed_policy=sc_seed_policy,
-            mesh=mesh_xy if u_is_sharded else None,
         )
 
     def _validate_qp_rotations(staging_path):

@@ -34,7 +34,6 @@ file write, QSGW build).
 from __future__ import annotations
 
 
-import os
 from dataclasses import asdict, dataclass, replace
 from functools import lru_cache, partial
 from typing import Callable
@@ -43,7 +42,7 @@ import numpy as np
 
 import jax
 import jax.numpy as jnp
-from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+from jax.sharding import Mesh, NamedSharding
 
 from common import timing
 from common.log import get_logger, message
@@ -628,7 +627,6 @@ def finalize_dynamic_sigma(
     interpolation beside it stays at E_DFT: it is what eqp0 and the
     ``sig_c(Edft)`` diagnostics mean.
     """
-    import common.timing as timing
     from .dynamic_sigma import (
         add_head_sigma_diag,
         eval_sigma_c_at_dft_energies,
@@ -1162,6 +1160,28 @@ def validate_band_extrapolation(config, mode, *, print_fn=None):
     # NOTHING IS REBOUND HERE: the stage kernels select their own band sum.
 
 
+def _call_static_photon_sigma(
+        Gij, config, hartree_basis_rotation, mesh_xy, meta, occupation_state,
+        photon_response, print_fn, wfns, wfns_transverse, *, blocks=None):
+    """Run ``compute_static_photon_sigma`` and unpack head/Lorentz diagnostics."""
+    from .cohsex_sigma import _resolve_Gij
+    from .photon_sigma import compute_static_photon_sigma
+    photon_Gij = _resolve_Gij(Gij, meta, mesh_xy, occupation_state)
+    kwargs = {} if blocks is None else dict(blocks=blocks)
+    (sig_x, sig_sx, sig_coh,
+     head_diag, sigma_diag) = compute_static_photon_sigma(
+        wfns_charge=wfns, wfns_transverse=wfns_transverse,
+        Gij=photon_Gij, response=photon_response, meta=meta, mesh_xy=mesh_xy,
+        head_diagnostics=config.debug.sigma_freq_debug_output,
+        diagnostic_basis_rotation=hartree_basis_rotation,
+        diagnostic_input_basis=(
+            "qp" if hartree_basis_rotation is not None else "dft"),
+        print_fn=print_fn, **kwargs)
+    ph_diag = head_diag.components_tskn_ry if head_diag is not None else None
+    ph_basis = head_diag.output_basis if head_diag is not None else None
+    return photon_Gij, sig_x, sig_sx, sig_coh, ph_diag, ph_basis, sigma_diag.components_skij_ry
+
+
 def _packed_static_sigma_channels(
         Gij, builds_static_screened, config, hartree_basis_rotation, mesh_xy, meta, mode,
         occupation_state, photon_head_sigma_basis, photon_head_sigma_diag, photon_response,
@@ -1185,29 +1205,11 @@ def _packed_static_sigma_channels(
             "q->0 policy already lives in the packed four-current V/W; "
             "a scalar correction would double count the charge sector "
             "and omit coupled current wings.")
-    from .cohsex_sigma import _resolve_Gij
-    photon_Gij = _resolve_Gij(Gij, meta, mesh_xy, occupation_state)
-    from .photon_sigma import compute_static_photon_sigma
-    (sig_x, sig_sx, sig_coh,
-     photon_head_diagnostics,
-     photon_sigma_diagnostics) = compute_static_photon_sigma(
-        wfns_charge=wfns,
-        wfns_transverse=wfns_transverse,
-        Gij=photon_Gij,
-        response=photon_response,
-        meta=meta,
-        mesh_xy=mesh_xy,
-        head_diagnostics=config.debug.sigma_freq_debug_output,
-        diagnostic_basis_rotation=hartree_basis_rotation,
-        diagnostic_input_basis=(
-            "qp" if hartree_basis_rotation is not None else "dft"),
-        print_fn=print_fn,
-    )
-    if photon_head_diagnostics is not None:
-        photon_head_sigma_diag = (
-            photon_head_diagnostics.components_tskn_ry)
-        photon_head_sigma_basis = photon_head_diagnostics.output_basis
-    sigma_lorentz = photon_sigma_diagnostics.components_skij_ry
+    _, sig_x, sig_sx, sig_coh, ph_diag, ph_basis, sigma_lorentz = _call_static_photon_sigma(
+        Gij, config, hartree_basis_rotation, mesh_xy, meta, occupation_state,
+        photon_response, print_fn, wfns, wfns_transverse)
+    if ph_diag is not None:
+        photon_head_sigma_diag, photon_head_sigma_basis = ph_diag, ph_basis
     return sig_x, sig_sx, sig_coh, photon_head_sigma_diag, photon_head_sigma_basis, sigma_lorentz
 
 
@@ -1217,6 +1219,7 @@ def _packed_dynamic_sigma_channels(
         photon_response, print_fn, static_head_terms, wfns, wfns_transverse):
     """Produce the scalar exchange and frozen packed-current Sigma channels."""
     from .cohsex_sigma import compute_sigma_x
+    from .photon_sigma import PHOTON_BLOCKS_CURRENT
     if photon_response is None:
         raise RuntimeError(
             "dynamic packed-photon route reached Sigma without the "
@@ -1230,55 +1233,32 @@ def _packed_dynamic_sigma_channels(
             f"({getattr(mode, 'value', mode)}); the packed current "
             "blocks and a static screened charge Sigma would both "
             "claim the SX/COH columns.")
-    from .cohsex_sigma import _resolve_Gij
-    photon_Gij = _resolve_Gij(Gij, meta, mesh_xy, occupation_state)
+    photon_Gij, cur_x, cur_sx, cur_coh, ph_diag, ph_basis, sigma_lorentz = (
+        _call_static_photon_sigma(
+            Gij, config, hartree_basis_rotation, mesh_xy, meta, occupation_state,
+            photon_response, print_fn, wfns, wfns_transverse,
+            blocks=PHOTON_BLOCKS_CURRENT))
     sig_x = compute_sigma_x(
         wfns, V_q, meta, mesh_xy,
-        Gij=photon_Gij,
-        static_head_terms=static_head_terms,
-        wfns_transverse=None,
-        bispinor_v_q_path=None,
-        occupation_state=None,
-    )
-    from .photon_sigma import (
-        PHOTON_BLOCKS_CURRENT, compute_static_photon_sigma)
-    (cur_x, cur_sx, cur_coh,
-     photon_head_diagnostics,
-     photon_sigma_diagnostics) = compute_static_photon_sigma(
-        wfns_charge=wfns,
-        wfns_transverse=wfns_transverse,
-        Gij=photon_Gij,
-        response=photon_response,
-        meta=meta,
-        mesh_xy=mesh_xy,
-        blocks=PHOTON_BLOCKS_CURRENT,
-        head_diagnostics=config.debug.sigma_freq_debug_output,
-        diagnostic_basis_rotation=hartree_basis_rotation,
-        diagnostic_input_basis=(
-            "qp" if hartree_basis_rotation is not None else "dft"),
-        print_fn=print_fn,
+        Gij=photon_Gij, static_head_terms=static_head_terms,
+        wfns_transverse=None, bispinor_v_q_path=None, occupation_state=None,
     )
     current_correlation = (cur_sx - cur_x) + cur_coh
     sig_x = sig_x + cur_sx + cur_coh
-    sig_x.block_until_ready()
-    sig_sx = sig_coh = None
     if print_fn is not None:
-        _bare_scale = float(jnp.max(jnp.abs(jnp.diagonal(
-            cur_x, axis1=-2, axis2=-1)))) * RYD_TO_EV
-        _corr_scale = float(jnp.max(jnp.abs(jnp.diagonal(
-            current_correlation, axis1=-2, axis2=-1)))) * RYD_TO_EV
+        _bare_ry, _corr_ry = jax.device_get((
+            jnp.max(jnp.abs(jnp.diagonal(cur_x, axis1=-2, axis2=-1))),
+            jnp.max(jnp.abs(jnp.diagonal(current_correlation, axis1=-2, axis2=-1))),
+        ))
         log.debug(
             f"  packed photon current sector (static, w = 0): bare "
-            f"exchange max|diag| = {_bare_scale:.6e} eV, static "
-            f"correlation max|diag| = {_corr_scale:.6e} eV "
-            f"(exactly zero in the bare-transverse family, where "
-            f"W_TT = D_TT and W_CT = 0); both booked into sigX")
-    if photon_head_diagnostics is not None:
-        photon_head_sigma_diag = (
-            photon_head_diagnostics.components_tskn_ry)
-        photon_head_sigma_basis = photon_head_diagnostics.output_basis
-    sigma_lorentz = photon_sigma_diagnostics.components_skij_ry
-    return sig_x, sig_sx, sig_coh, photon_head_sigma_diag, photon_head_sigma_basis, sigma_lorentz
+            f"exchange max|diag| = {float(_bare_ry) * RYD_TO_EV:.6e} eV, static "
+            f"correlation max|diag| = {float(_corr_ry) * RYD_TO_EV:.6e} eV "
+            "(exactly zero in the bare-transverse family, where "
+            "W_TT = D_TT and W_CT = 0); both booked into sigX")
+    if ph_diag is not None:
+        photon_head_sigma_diag, photon_head_sigma_basis = ph_diag, ph_basis
+    return sig_x, None, None, photon_head_sigma_diag, photon_head_sigma_basis, sigma_lorentz
 
 
 def _static_sigma_channels(
@@ -1398,7 +1378,6 @@ def _sigma_hartree_fields(
             mesh=mesh_xy)
     if h_transverse is not None:
         sig_h = sig_h + h_transverse
-        sig_h.block_until_ready()
     return sig_h, v_h_scalar, h_transverse
 
 
@@ -1407,34 +1386,24 @@ def _static_sigma_result(
         sig_coh, sig_h, sig_sx, sig_x, sigma_lorentz, v_h_scalar):
     """Produce the existing static-mode Sigma result."""
     if mode is ComputeMode.X_ONLY:
-        return SigmaResult(
-            v_h_kij_ry=sig_h,
-            v_h_scalar_kij_ry=v_h_scalar,
-            h_transverse_kij_ry=h_transverse,
-            hartree_omitted=bool(omit_v_h),
-            sigma_x_kij_ry=sig_x,
-            sigma_xc_kij_ry=sig_x,
-            sigma_sx_kij_ry=sig_x,
-            sigma_coh_kij_ry=jnp.zeros_like(sig_x),
-            sigma_lorentz_skij_ry=sigma_lorentz,
-            photon_head_sigma_diag_tskn_ry=photon_head_sigma_diag,
-            photon_head_sigma_basis=photon_head_sigma_basis,
-        )
-    if mode is ComputeMode.COHSEX:
-        sigma_xc = sig_sx + sig_coh
-        return SigmaResult(
-            v_h_kij_ry=sig_h,
-            v_h_scalar_kij_ry=v_h_scalar,
-            h_transverse_kij_ry=h_transverse,
-            hartree_omitted=bool(omit_v_h),
-            sigma_x_kij_ry=sig_x,
-            sigma_xc_kij_ry=sigma_xc,
-            sigma_sx_kij_ry=sig_sx,
-            sigma_coh_kij_ry=sig_coh,
-            sigma_lorentz_skij_ry=sigma_lorentz,
-            photon_head_sigma_diag_tskn_ry=photon_head_sigma_diag,
-            photon_head_sigma_basis=photon_head_sigma_basis,
-        )
+        sigma_xc, sx_out, coh_out = sig_x, sig_x, jnp.zeros_like(sig_x)
+    elif mode is ComputeMode.COHSEX:
+        sigma_xc, sx_out, coh_out = sig_sx + sig_coh, sig_sx, sig_coh
+    else:
+        return None
+    return SigmaResult(
+        v_h_kij_ry=sig_h,
+        v_h_scalar_kij_ry=v_h_scalar,
+        h_transverse_kij_ry=h_transverse,
+        hartree_omitted=bool(omit_v_h),
+        sigma_x_kij_ry=sig_x,
+        sigma_xc_kij_ry=sigma_xc,
+        sigma_sx_kij_ry=sx_out,
+        sigma_coh_kij_ry=coh_out,
+        sigma_lorentz_skij_ry=sigma_lorentz,
+        photon_head_sigma_diag_tskn_ry=photon_head_sigma_diag,
+        photon_head_sigma_basis=photon_head_sigma_basis,
+    )
 
 
 def _compute_mpa_sigma(
@@ -1444,7 +1413,6 @@ def _compute_mpa_sigma(
         write_sigma_omega_h5, wfns_transverse, mu_bases):
     """Produce the MPA Sigma result with authenticated head and body inputs."""
     from file_io import restart_bundle as _bundle_reader
-    from file_io import mpa_store
     from .head_correction import HeadSigmaDiag
     from .mpa.sigma import compute_sigma_c_mpa_omega_grid
     from .efermi import resolve_sigma_efermi_ry
@@ -1595,7 +1563,6 @@ def _compute_mpa_sigma(
             efermi_provenance=sigma_efermi_provenance)
 
     if checkpoint is not None and bool(getattr(config, "restart", False)):
-        import common.timing as timing
         from file_io.sigma_checkpoint import read_sigma_checkpoint
         with timing.section("sigma.checkpoint_read", announce=True):
             restored = read_sigma_checkpoint(checkpoint[0], identity=checkpoint[1],
@@ -1606,7 +1573,6 @@ def _compute_mpa_sigma(
     sweep_started = time.monotonic()
     if sector_handle.get("representation") == "sector-ordered-ph":
         from .mpa.sector_sigma import compute_sector_sigma
-        lorentz_shell = None
         if lorentz_output:
             from .qsgw_utils import build_qsgw_sigma_xc
             e_qp_rel_ev = (np.asarray(e_qp_ev, dtype=np.float64)
@@ -1621,6 +1587,8 @@ def _compute_mpa_sigma(
                     band_axis=value.band_axis,
                     out_of_grid=config.sigma.out_of_grid)
                 return shell
+        else:
+            lorentz_shell = None
 
         sector_result = compute_sector_sigma(
             sector_handle, (wfns, wfns_transverse), mu_bases, meta, mesh_xy,
@@ -1729,7 +1697,6 @@ def _compute_mpa_sigma(
                  f"write est {predicted:.0f} s"
                  f"{'' if named else '; a value has no named sharding or its own request'})")
         if pays and named:
-            import common.timing as timing
             from file_io.sigma_checkpoint import discard_sigma_checkpoint
             try:
                 with timing.section("sigma.checkpoint_write", announce=True):
@@ -1869,8 +1836,6 @@ def compute_sigma_xc(
     callers must not read those buffers afterward. V remains borrowed and
     window-source observers disable this transfer.
     """
-    from .cohsex_sigma import compute_cohsex_sigma, compute_sigma_x
-    from .ppm_pipeline import compute_ppm_sigma_pipeline
     _validate_sigma_stage(
         Gij, config, mode, print_fn)
     (W_static, sig_x, sig_sx, sig_coh, sigma_lorentz, photon_head_sigma_diag, photon_head_sigma_basis) = _static_sigma_channels(

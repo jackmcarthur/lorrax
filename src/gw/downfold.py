@@ -150,11 +150,6 @@ from common.log import get_logger
 log = get_logger(__name__)
 
 from common import spectral_closure
-from common.zeta_projection import (
-    least_squares_transfer,
-    project_w_between_zeta_bases,
-    transfer_operands_from_dense,
-)
 
 __all__ = [
     "BandWindow",
@@ -1488,30 +1483,66 @@ def slice_psi_to_centroids(psi_X, psi_Y, keep_idx, mu_small_pad, mesh_xy):
 # D3 — the transfer solve
 # ---------------------------------------------------------------------------
 
-def _sharded_transfer_solve(S_SS, S_cross, mesh_xy, *, rcond: float,
-                            axes=("x", "y"), print_fn=print, announce: bool = True):
-    """2-D distributed ``T = S_SS^+ S_cross`` keeping ``S_SS`` and ``V`` at ``P(None,'x','y')``."""
+@lru_cache(maxsize=8)
+def _distributed_transfer_kernel(mesh_xy, axes):
+    from distrib_la import cuda_lhs_jit, panel_matmul
+    from runtime.tiles import TILE_BYTES
+    ax_x, ax_y = axes
+    face = NamedSharding(mesh_xy, P(None, ax_x, ax_y))
+
+    @cuda_lhs_jit(mesh_xy, out_shardings=face)
+    def _apply(V, w_inv, cross):
+        y = panel_matmul(V, cross, mesh=mesh_xy, panel_bytes=TILE_BYTES, transa="C")
+        return panel_matmul(V, y, mesh=mesh_xy, panel_bytes=TILE_BYTES, weights=w_inv)
+
+    return _apply
+
+
+@lru_cache(maxsize=8)
+def _replicated_transfer_kernel(mesh_xy):
+    rep = NamedSharding(mesh_xy, P(None, None, None))
+
+    @partial(jax.jit, out_shardings=rep)
+    def _apply(V, w_inv, cross):
+        y = jnp.einsum("qij,qik->qjk", jnp.conj(V), cross, optimize=True)
+        return jnp.einsum("qij,qj,qjk->qik", V, w_inv, y, optimize=True)
+
+    return _apply
+
+
+def build_transfer(S_SS, S_cross, mesh_xy, *, rcond: float,
+                   axes=("x", "y"), print_fn=print, announce: bool = True):
+    """``T = S_SS⁺ S_cross`` on one q tile — the rank-truncated transfer.
+
+    Unified onto ``distrib_la.plan("eigh", batched_route="auto")`` and 2-D
+    ``panel_matmul`` wrapped in ``cuda_lhs_jit`` so ``T`` remains strictly
+    2-D sharded at ``P(None,'x','y')`` (O(1/P) per rank, zero O(sqrt(P)) 1-D
+    resharding).  Returns ``(T_xy, T_xy, per_q_reports, ev)`` to preserve the
+    legacy 4-tuple caller contract with zero duplicate buffer.
+    """
     import os
     from common.collectives import gather_to_host
     from common.gpu_utils import shared_device_room
-    from common import spectral_closure
-    from distrib_la import panel_matmul, plan as linalg_plan, resolve_backend
+    from distrib_la import ensure_sharding, plan as linalg_plan
 
     ax_x, ax_y = axes
+    if not (0.0 < float(rcond) < 1.0):
+        raise ValueError(
+            f"downfold_rcond must lie in (0, 1); got {rcond!r}.")
+
+    px, py = int(mesh_xy.shape[ax_x]), int(mesh_xy.shape[ax_y])
+    n_mu_s, n_mu_l = int(S_SS.shape[-1]), int(S_cross.shape[-1])
+    eigh_face_ok = (ax_x == "x" and ax_y == "y" and px == py and n_mu_s % px == 0)
+    face_ok = (eigh_face_ok and n_mu_l % py == 0)
     face = NamedSharding(mesh_xy, P(None, ax_x, ax_y))
-    gram = jax.lax.with_sharding_constraint(S_SS, face)
-    cross = jax.lax.with_sharding_constraint(S_cross, face)
-    n_mu_s = int(gram.shape[-1])
-    room = shared_device_room("downfold S_SS eigh")
-    try:
-        resolve_backend("eigh", "distributed", mesh_xy, n=n_mu_s, room=room)
-        eigh_backend = "distributed"
-    except (RuntimeError, ValueError):
-        eigh_backend = "auto"
+    rep3 = NamedSharding(mesh_xy, P(None, None, None))
+    gram = ensure_sharding(S_SS, face if eigh_face_ok else rep3)
+    room = shared_device_room("downfold S_SS eigh") if eigh_face_ok else None
     w, V = linalg_plan(
-        "eigh", mesh_xy, backend=eigh_backend, n=n_mu_s,
+        "eigh", mesh_xy, backend=("auto" if eigh_face_ok else "off"), n=n_mu_s,
         batched_route="auto",
-        budget_bytes=room).batched(gram)
+        budget_bytes=room,
+    ).batched(gram)
     ev = np.asarray(gather_to_host(w), dtype=np.float64)
     reports = [rank_criterion.rank_report(
         ev[q], rcond, label=f"downfold S_SS q={q}", quantity="eigenvalues",
@@ -1569,80 +1600,13 @@ def _sharded_transfer_solve(S_SS, S_cross, mesh_xy, *, rcond: float,
             f"the spectral-closure guard dropped a degenerate block that "
             f"reached λ_max, which leaves nothing above the cut.")
     w_inv = jnp.where(keep, 1.0 / jnp.where(keep, w, 1.0), 0.0)
-    T_xy = _distributed_transfer_kernel(mesh_xy, axes)(V, w_inv, cross)
-    T_x = _reshard_of(mesh_xy, P(None, None, ax_x))(T_xy)
-    T_y = _reshard_of(mesh_xy, P(None, None, ax_y))(T_xy)
-    return T_x, T_y, reports, ev
-
-
-@lru_cache(maxsize=8)
-def _distributed_transfer_kernel(mesh_xy, axes):
-    from distrib_la import panel_matmul
-    from runtime.tiles import TILE_BYTES
-    ax_x, ax_y = axes
-    face = NamedSharding(mesh_xy, P(None, ax_x, ax_y))
-
-    @partial(jax.jit, out_shardings=face)
-    def _apply(V, w_inv, cross):
-        y = panel_matmul(V, cross, mesh=mesh_xy, panel_bytes=TILE_BYTES, transa="C")
-        return panel_matmul(V, y, mesh=mesh_xy, panel_bytes=TILE_BYTES, weights=w_inv)
-
-    return _apply
-
-
-def build_transfer(S_SS, S_cross, mesh_xy, *, rcond: float,
-                   axes=("x", "y"), print_fn=print, announce: bool = True):
-    """``T = S_SS⁺ S_cross`` on one q tile — the rank-truncated transfer.
-
-    Parameters
-    ----------
-    S_SS : (n_q, μ_S, μ_S) complex128 at ``P(None,'x','y')``
-        Kept 2-D distributed on multi-device square meshes (``distrib_la``
-        distributed ``eigh`` + ``panel_matmul``), falling back to replicated
-        ``eigh_local`` on 1-device or non-divisible small meshes.
-    S_cross : (n_q, μ_S, μ_L) complex128 at ``P(None,'x','y')``
-
-    Returns ``(T_x, T_y, per_q_reports, ev)``: ``T`` at ``P(None,None,'x')``
-    and ``P(None,None,'y')`` (the second a reshard of the first, so both legs
-    of the congruence carry the same numbers), one ``RankReport`` per q, and
-    the ``(n_q, μ_S)`` ascending spectrum of ``S_SS`` on every process.
-    """
-    from common.collectives import gather_to_host
-    from distrib_la import eigh_local
-
-    ax_x, ax_y = axes
-    if not (0.0 < float(rcond) < 1.0):
-        raise ValueError(
-            f"downfold_rcond must lie in (0, 1); got {rcond!r}.")
-
-    px, py = int(mesh_xy.shape[ax_x]), int(mesh_xy.shape[ax_y])
-    n_mu_s = int(S_SS.shape[-1])
-    n_mu_l = int(S_cross.shape[-1])
-    if (int(mesh_xy.size) > 1 and ax_x == "x" and ax_y == "y"
-            and px == py and n_mu_s % px == 0 and n_mu_l % py == 0):
-        return _sharded_transfer_solve(
-            S_SS, S_cross, mesh_xy, rcond=rcond, axes=axes,
-            print_fn=print_fn, announce=announce)
-
-    gram = jax.lax.with_sharding_constraint(
-        S_SS, NamedSharding(mesh_xy, P(None, None, None)))
-    cross_x = jax.lax.with_sharding_constraint(
-        S_cross, NamedSharding(mesh_xy, P(None, None, ax_x)))
-
-    # The per-q truncation report, from the module that owns the criterion,
-    # on the same spectrum the solve truncates.
-    w, V = eigh_local(gram)
-    ev = np.asarray(gather_to_host(w), dtype=np.float64)
-    reports = [rank_criterion.rank_report(
-        ev[q], rcond, label=f"downfold S_SS q={q}", quantity="eigenvalues",
-        n_rows=int(ev.shape[-1])) for q in range(int(ev.shape[0]))]
-    if announce:
-        announce_ranks(reports, rcond, int(gram.shape[-1]), print_fn, ev=ev)
-
-    T_x = least_squares_transfer(gram, cross_x, mesh_xy, ax_x, rcond=rcond,
-                                 print_fn=lambda *a, **k: None, eig=(w, V))
-    T_y = _reshard_of(mesh_xy, P(None, None, ax_y))(T_x)
-    return T_x, T_y, reports, ev
+    if face_ok:
+        T_xy = _distributed_transfer_kernel(mesh_xy, axes)(
+            ensure_sharding(V, face), w_inv, ensure_sharding(S_cross, face))
+    else:
+        T_xy = _replicated_transfer_kernel(mesh_xy)(
+            ensure_sharding(V, rep3), w_inv, ensure_sharding(S_cross, rep3))
+    return T_xy, T_xy, reports, ev
 
 
 def record_kept_rank(sel, report) -> None:
@@ -1654,16 +1618,6 @@ def record_kept_rank(sel, report) -> None:
     """
     sel.kept_report = report
     sel.eigen_rank_kept = int(report.rank_criterion)
-
-
-@lru_cache(maxsize=None)
-def _reshard_of(mesh_xy, spec):
-    """The identity at ``spec`` — one program per (mesh, layout)."""
-    @partial(jax.jit, out_shardings=NamedSharding(mesh_xy, spec))
-    def _reshard(a):
-        return a
-
-    return _reshard
 
 
 def announce_ranks(reports, rcond, mu_s_pad, print_fn, *, ev=None) -> None:
@@ -1730,77 +1684,80 @@ def announce_ranks(reports, rcond, mu_s_pad, print_fn, *, ev=None) -> None:
 # D4 — the congruence, and the vector that rides along with it
 # ---------------------------------------------------------------------------
 
+@lru_cache(maxsize=8)
+def _face_congruence_kernel(mesh_xy, axes):
+    """2-D ``A_S = T A_L T†`` via ``panel_matmul`` wrapped in ``cuda_lhs_jit``."""
+    from distrib_la import cuda_lhs_jit, panel_matmul
+    from runtime.tiles import TILE_BYTES
+    ax_x, ax_y = axes
+    face = NamedSharding(mesh_xy, P(None, ax_x, ax_y))
+
+    @cuda_lhs_jit(mesh_xy, out_shardings=face)
+    def _apply(A_L, T_xy):
+        tmp = panel_matmul(A_L, T_xy, mesh=mesh_xy, panel_bytes=TILE_BYTES, transb="C")
+        return panel_matmul(T_xy, tmp, mesh=mesh_xy, panel_bytes=TILE_BYTES)
+
+    return _apply
+
+
+@lru_cache(maxsize=8)
+def _replicated_congruence_kernel(mesh_xy):
+    rep = NamedSharding(mesh_xy, P(None, None, None))
+
+    @partial(jax.jit, out_shardings=rep)
+    def _apply(A_L, T_xy):
+        tmp = jnp.einsum("qkl,qjl->qkj", A_L, jnp.conj(T_xy), optimize=True)
+        return jnp.einsum("qik,qkj->qij", T_xy, tmp, optimize=True)
+
+    return _apply
+
+
 @lru_cache(maxsize=None)
 def congruence(mesh_xy, *, axes=("x", "y")):
     """``(operands, project)``: ``A_S = T A_L T†`` for every linear object.
 
-    Built once per mesh.  ``operands(T_x, T_y)`` places one tile's transfer in
-    the primitive's layout; ``project(A_L, *operands)`` is
-    ``common.zeta_projection.project_w_between_zeta_bases`` unmodified —
-    ``contract_bands_block_reshard(extra="none", channels="none")`` under the
-    identification (k batch → q; μ,ν → μ_L; m,n → μ_S; ψ_left → conj(T) on
-    'x'; ψ_right → T† on 'y').  It inherits the two-stage ``psum_scatter``, so
-    no (μ_L, μ_L) tile is ever gathered, and it returns at ``P(None,'x','y')``
-    — the layout it consumed.
-
-    Apply once per LINEAR object: V, W(0), each ω/τ tile, and the ``_nohead``
-    twins.  **Not** to a plasmon-pole reduction: ``B_q`` is a residue and
-    would transform, but ``Omega_q`` is a pole POSITION per matrix element
-    and there is no congruence that maps a table of pole frequencies from
-    one basis to another.  Downfold the linear objects and re-fit the PPM /
-    MPA model in the small basis; anyone who congruences ``Omega_q`` gets
-    numbers that look plausible and are meaningless.
+    Contracts 2-D ``T_xy`` (``P(None,'x','y')``) directly with ``panel_matmul``
+    under ``cuda_lhs_jit`` (O(1/P) per rank, zero O(sqrt(P)) 1-D resharding)
+    on square divisible meshes, with a small replicated einsum fallback on
+    non-divisible or non-square meshes.
     """
-    @jax.jit
-    def _operands(a, b):
-        return transfer_operands_from_dense(a, b, mesh_xy, axes)
+    from distrib_la import ensure_sharding
+    ax_x, ax_y = axes
+    px, py = int(mesh_xy.shape[ax_x]), int(mesh_xy.shape[ax_y])
+    face = NamedSharding(mesh_xy, P(None, ax_x, ax_y))
+    rep3 = NamedSharding(mesh_xy, P(None, None, None))
+    face_project = _face_congruence_kernel(mesh_xy, tuple(axes))
+    rep_project = _replicated_congruence_kernel(mesh_xy)
 
-    return _operands, project_w_between_zeta_bases(mesh_xy, axes=axes)
+    def _operands(a, b):
+        if (ax_x == "x" and ax_y == "y" and px == py
+                and int(a.shape[-2]) % px == 0 and int(a.shape[-1]) % py == 0):
+            return (ensure_sharding(a, face),)
+        return (ensure_sharding(a, rep3), None)
+
+    def _project(A_L, *ops):
+        if len(ops) == 1:
+            return face_project(ensure_sharding(A_L, face), ops[0])
+        return rep_project(ensure_sharding(A_L, rep3), ops[0])
+
+    return _operands, _project
 
 
 def transform_head_vector(g0_L, T_x, q_index: int, mesh_xy, *,
                           axes=("x", "y")):
-    """``g0_S = conj(T[q]) · g0_L`` — and the conjugate is LOAD-BEARING.
-
-    ``G0_mu_nu`` in the restart bundle is the single-index object
-    ``g0_μ = ζ̃_{q,μ}(G=0)`` (``gw/v_q_g_flat.py``), stored at the one q it
-    belongs to.  It is not a two-point object, so it does not take the
-    congruence — but it is not a free-standing vector either.  It exists to
-    reconstitute the q→0 Coulomb head as the RANK-1 UPDATE that
-    ``gw.head_correction.apply_q0_head_rank1`` applies:
-
-        V_head[μ,ν] = s · conj(g0_μ) · g0_ν
-
-    so the only correct transformation is the one that makes the congruence
-    of that rank-1 matrix be the SAME rank-1 form in the small basis.
-    Writing u = T conj(g0),
-
-        (T V_head T†)[σ,τ] = s · u_σ · conj(u_τ)  ≡  s · conj(g0^S_σ) · g0^S_τ
-
-    which forces ``g0^S = conj(u) = conj(T) g0``.  Using ``T g0`` instead
-    gives a vector of the right SIZE and the wrong PHASES, so every shape
-    check passes, the run reports a healthy error bar (eps_W never sees the
-    head — it is injected downstream of the bundle), and the BSE exchange
-    kernel is built from a different rank-1 matrix of the same magnitude.
-    MEASURED consequence on si_bse_debug: the lowest exciton moved from
-    2.347 eV to 0.211 eV, a factor of eleven, with every gate green.  That
-    is what this conjugate is worth, and
-    ``test_head_vector_transforms_with_the_conjugate_transfer`` is the twin
-    that holds it.
-
-    THE OPEN OWNER ROW TRAVELS WITH IT: "g0_mu placement" is an unresolved
-    item on the zeta_loader service ledger.  This function inherits that
-    question rather than answering it — what it fixes is the algebra of the
-    map, not where the object should live.
-    """
-    ax_x, _ = axes
-    T_q = jax.lax.with_sharding_constraint(
-        jnp.take(T_x, q_index, axis=0), NamedSharding(mesh_xy, P(None, ax_x)))
-    g0 = jax.lax.with_sharding_constraint(
-        g0_L, NamedSharding(mesh_xy, P(ax_x)))
+    """``g0_S = conj(T[q]) · g0_L`` keeping ``T[q]`` 2-D sharded ``P(x, y)``."""
+    ax_x, ax_y = axes
+    px, py = int(mesh_xy.shape[ax_x]), int(mesh_xy.shape[ax_y])
+    T_q = jnp.take(T_x, q_index, axis=0)
+    if px == py and int(T_q.shape[0]) % px == 0 and int(T_q.shape[1]) % py == 0:
+        T_q = jax.lax.with_sharding_constraint(T_q, NamedSharding(mesh_xy, P(ax_x, ax_y)))
+        g0 = jax.lax.with_sharding_constraint(g0_L, NamedSharding(mesh_xy, P(ax_y)))
+    else:
+        T_q = jax.lax.with_sharding_constraint(T_q, NamedSharding(mesh_xy, P(None, None)))
+        g0 = jax.lax.with_sharding_constraint(g0_L, NamedSharding(mesh_xy, P(None)))
     out = jnp.einsum("mn,n->m", jnp.conj(T_q), g0, optimize=True)
     return jax.lax.with_sharding_constraint(
-        out, NamedSharding(mesh_xy, P("y")))
+        out, NamedSharding(mesh_xy, P("y") if int(T_q.shape[0]) % py == 0 else P(None)))
 
 
 # ---------------------------------------------------------------------------
@@ -1881,30 +1838,19 @@ def epsilon_w(W_L, S_LL, W_S, S_SS, mesh_xy, *, axes=("x", "y")):
 # D3–D5 streamed over q — the distributed plan's q loop
 # ---------------------------------------------------------------------------
 
-def transfer_q_tile(n_q, mu_L_pad, mu_S_pad, mesh_xy, *, residual: bool):
-    """``(width, starts)`` of the q stream, from the shapes alone.
-
-    Per q, per rank, the live set of one D3–D5 step is the parent-tensor
-    slice in flight and, with the residual, the ``S_LL`` slice and the two
-    pinned ``(μ_L, μ_L)`` products (``μ_L²/P`` each); ``S_cross``, ``T`` on
-    both mesh axes, the solve's intermediate and the congruence operands
-    (``μ_S·μ_L/p`` each, one centroid axis sharded); and the replicated
-    ``S_SS``, its eigenvectors and the eigensolver's scratch (``μ_S²``)::
-
-        bytes / q = 16·[(2 + 3·residual)·μ_L²/P + 9·μ_S·μ_L/p + 5·μ_S²]
-
-    :func:`runtime.tiles.tile_plan` of that, so the tile never depends on
-    free memory.  CrI3 8x8 at μ_L 6000, μ_S 1500, P4: 1.55 GB per q, one q
-    per tile; the 3000 → 716 child: 0.42 GB, two q per tile.
-    """
-    from runtime.tiles import tile_plan
-    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
-    P_, p_ = px * py, max(px, py)
+def _transfer_per_q_bytes(mu_L_pad, mu_S_pad, mesh_xy, *, residual: bool) -> float:
+    """Per-rank bytes per q in flight during 2-D D3–D5 transfer + congruence."""
+    P_ = int(mesh_xy.shape["x"]) * int(mesh_xy.shape["y"])
     L2, LS, S2 = (float(mu_L_pad) ** 2, float(mu_S_pad) * float(mu_L_pad),
                   float(mu_S_pad) ** 2)
-    per_q = 16.0 * ((2 + 3 * int(bool(residual))) * L2 / P_
-                    + 9.0 * LS / p_ + 5.0 * S2)
-    return tile_plan(per_q, int(n_q))
+    return 16.0 * ((2 + 3 * int(bool(residual))) * L2 + 4.0 * LS + 5.0 * S2) / P_
+
+
+def transfer_q_tile(n_q, mu_L_pad, mu_S_pad, mesh_xy, *, residual: bool):
+    """``(width, starts)`` of the q stream, from the 2-D O(1/P) shapes alone."""
+    from runtime.tiles import tile_plan
+    return tile_plan(_transfer_per_q_bytes(mu_L_pad, mu_S_pad, mesh_xy, residual=residual),
+                     int(n_q))
 
 
 @lru_cache(maxsize=None)
@@ -1978,7 +1924,6 @@ def stream_transfer(S_LL, S_SS, S_cross, tensors, mesh_xy, *, rcond: float,
                                     residual=S_LL is not None)
     take, put = q_slab_programs(mesh_xy, width)
     operands, project = congruence(mesh_xy)
-    to_face = _reshard_of(mesh_xy, P(None, "x", "y"))
 
     small = {name: _zeros_of(mesh_xy, (n_q, mu_S, mu_S))() for name in tensors}
     T = _zeros_of(mesh_xy, (n_q, mu_S, mu_L))()
@@ -2009,7 +1954,7 @@ def stream_transfer(S_LL, S_SS, S_cross, tensors, mesh_xy, *, rcond: float,
                 ))
             del A_t
             small[name] = put(small[name], A_S, q0j)
-        T = put(T, to_face(T_x), q0j)
+        T = put(T, T_x, q0j)
         if q0 == 0 and g0_L is not None:
             g0_S = transform_head_vector(g0_L, T_x, 0, mesh_xy)
         reports[q0:q0 + width] = rep_t
@@ -2050,8 +1995,7 @@ def resident_bytes_per_rank(*, nk, nb, ns, n_q, mu_L_pad, mu_S_pad,
                   float(mu_S_pad) ** 2)
     width, _ = transfer_q_tile(n_q, mu_L_pad, mu_S_pad, mesh_xy,
                                residual=residual)
-    per_q = 16.0 * ((2 + 3 * int(bool(residual))) * L2 / P_
-                    + 9.0 * LS / p_ + 5.0 * S2)
+    per_q = _transfer_per_q_bytes(mu_L_pad, mu_S_pad, mesh_xy, residual=residual)
     return [
         ("parent psi faces (nk, nb, ns, mu_L)/p, X and Y",
          2 * c * nk * nb * ns * mu_L_pad / p_),

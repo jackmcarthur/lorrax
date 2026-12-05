@@ -880,32 +880,22 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
                           sharding=_default_format(2, NamedSharding(mesh_xy, P(("x", "y"), None))))
                 abs_pf, abs_pp = ((abs_x, None),), (abs_p,)
             else:
-                abs_pf_list, abs_pp_list = [], []
+                abs_pf, abs_pp = [], []
+                lead = (n_chunks,) if chunked else ()
                 for panel in panels:
-                    lo_p, hi_p = panel["span"]
-                    cnt_p = hi_p - lo_p
-                    if layout == "face" and not chunked:
-                        fx_p = tuple(
-                            S((cnt_p, m, 1, width), jnp.complex128,
-                              sharding=_face_factor_format(mesh_xy, spec))
-                            for spec in factor_specs)
-                        pp_p = S((cnt_p, width), jnp.float64, sharding=_default_format(2, rep_sh))
-                    elif not chunked:
-                        fx_p = tuple(
-                            S((cnt_p, m, 1, width), jnp.complex128,
-                              sharding=_default_format(4, NamedSharding(mesh_xy, spec)))
-                            for spec in factor_specs)
-                        pp_p = S((cnt_p, width), jnp.float64, sharding=_default_format(2, rep_sh))
-                    else:
-                        fx_p = tuple(
-                            S((n_chunks, cnt_p, m, 1, width), jnp.complex128,
-                              sharding=_default_format(5, NamedSharding(mesh_xy, P(None, *spec))))
-                            for spec in factor_specs)
-                        pp_p = S((n_chunks, cnt_p, width), jnp.float64,
-                                 sharding=_default_format(3, rep_sh))
-                    abs_pf_list.append(fx_p)
-                    abs_pp_list.append(pp_p)
-                abs_pf, abs_pp = tuple(abs_pf_list), tuple(abs_pp_list)
+                    cnt_p = panel["span"][1] - panel["span"][0]
+                    fx_p = tuple(
+                        S((*lead, cnt_p, m, 1, width), jnp.complex128,
+                          sharding=(_face_factor_format(mesh_xy, spec)
+                                    if layout == "face" and not chunked
+                                    else _default_format(
+                                        4 + len(lead),
+                                        NamedSharding(mesh_xy, P(None, *spec) if chunked else spec))))
+                        for spec in factor_specs)
+                    abs_pf.append(fx_p)
+                    abs_pp.append(S((*lead, cnt_p, width), jnp.float64,
+                                    sharding=_default_format(2 + len(lead), rep_sh)))
+                abs_pf, abs_pp = tuple(abs_pf), tuple(abs_pp)
             abs_syn = WSynthesis(
                 w_kernel,
                 lambda space, intervals, _pf=abs_pf, _pp=abs_pp: (_pf, _pp, intervals, branch_load(space)),
@@ -1748,6 +1738,166 @@ def _pack_pole_fields(basis, Omega, B, B_odd, *, consume=False):
     return Omega, B, B_odd
 
 
+def _padded_sigma_faces(wfns, sigma_axis):
+    """Return ``(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn)`` padded to ``sigma_axis``."""
+    psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn, _, _ = parent_sigma_operands(wfns)
+    return (psi_coh_xn, psi_coh_yr,
+            pad_to_axis(psi_proj_xr, sigma_axis, axis=1),
+            pad_to_axis(psi_proj_yn, sigma_axis, axis=3))
+
+
+@dataclasses.dataclass(frozen=True)
+class _SigmaWindowSpec:
+    """Shared window geometry, accumulator spec, and defer-finish policy for Sigma sweeps."""
+    sigma_axis: object
+    brackets: tuple | None
+    bracketed: bool
+    face_kwargs: dict
+    k_unfold_plan: object
+    spatial_shape: tuple
+    output_sharding: NamedSharding
+    rep_sharding: NamedSharding
+    defer_finish: bool
+    reduce_fn: object
+    deferred_reduce: object
+    omega_axis: int | None
+    omega: np.ndarray | None
+    keep: tuple | None
+    n_counts: int
+    n_matrix: int
+    acc_shape: tuple
+    tau_capacity: int
+
+
+def _sigma_window_spec(
+    wfns, plan, request, omega_grid_ry, mesh_xy, *,
+    brackets=None, matrix_counts=None, scalar_subtile: bool = True, tau_capacity=None,
+) -> _SigmaWindowSpec:
+    """Single source of truth for Sigma window setup (shared by compile-ahead and sweep)."""
+    sigma_axis = sigma_band_axis(int(wfns.slices.nb_sigma), mesh_xy, ansatz="dynamic")
+    bracketed = brackets is not None
+    if bracketed:
+        brackets = tuple((int(lo), None if hi is None else int(hi)) for lo, hi in brackets)
+        if not brackets:
+            raise ValueError("MPA Sigma band-bracket plan must be nonempty")
+    face_kwargs = sigma_face_kernel_kwargs(wfns)
+    face_kwargs["face_band_extent"] = sigma_axis.carrier
+    k_unfold_plan = wfns.green_parent.plan
+    n_parent = int(k_unfold_plan.n_parent)
+    spatial_shape = (n_parent, sigma_axis.carrier, sigma_axis.carrier)
+    output_sharding = NamedSharding(mesh_xy, P(None, None, "x", "y"))
+    rep_sharding = NamedSharding(mesh_xy, P())
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    tau_cap = max(max((len(row.window.nodes.t) for row in plan), default=0), int(tau_capacity or 0))
+    if matrix_counts is not None and request is None:
+        raise ValueError("MPA Sigma matrix_counts (band_extrapolation_checkpoints) "
+                         "needs the on-shell sweep")
+    if request is None:
+        omega = np.asarray(omega_grid_ry, np.float64)
+        if omega.ndim != 1 or not omega.size:
+            raise ValueError("omega_grid_ry must be a nonempty vector")
+        defer_finish = False
+        omega_axis = 0
+        keep = None
+        n_counts = n_matrix = 0
+        if bracketed:
+            reduce_fn = _band_count_reduce(mesh_xy, len(brackets))
+            n_between = max(len(brackets) - 2, 0)
+            acc_shape = (
+                ((omega.size, *spatial_shape),) * (len(brackets) - n_between),
+                ((omega.size, n_parent, sigma_axis.carrier, py),) * n_between,
+            )
+        else:
+            reduce_fn = None
+            acc_shape = (omega.size, *spatial_shape)
+        deferred_reduce = None
+    else:
+        if request.parent_ry.shape[1] != n_parent:
+            raise ValueError(f"on-shell Sigma: the request holds {request.parent_ry.shape[1]} "
+                             f"parent k rows, the k plan {n_parent}")
+        omega = None
+        omega_axis = None
+        n_counts = len(brackets) if bracketed else 1
+        keep = None
+        if matrix_counts is not None:
+            keep = tuple(sorted({int(i) for i in matrix_counts}))
+            if not bracketed or not keep or keep[0] < 0 or keep[-1] >= n_counts:
+                raise ValueError(
+                    f"MPA Sigma matrix_counts {matrix_counts} must index the "
+                    f"{n_counts} band counts of a bracketed on-shell sweep")
+        n_matrix = len(keep) if keep is not None else (2 if n_counts > 1 else 1)
+        from runtime.tiles import TILE_BYTES
+        local_win_bytes = 16 * n_parent * (
+            2 * n_matrix * sigma_axis.carrier * sigma_axis.carrier
+            + n_counts * int(request.n_slot) * sigma_axis.carrier)
+        defer_finish = (scalar_subtile and px == py and px * py > 1
+                        and local_win_bytes <= TILE_BYTES)
+        n_br_key = len(brackets) if bracketed else None
+        reduce_fn = _on_shell_reduce(mesh_xy, n_br_key, keep)
+        deferred_reduce = (_on_shell_local_reduce(n_br_key, keep) if defer_finish else None)
+        acc_shape = (
+            ((2, *spatial_shape),) * n_matrix,
+            ((int(request.n_slot), n_parent, sigma_axis.carrier, py),) * n_counts,
+        )
+    return _SigmaWindowSpec(
+        sigma_axis=sigma_axis, brackets=brackets, bracketed=bracketed,
+        face_kwargs=face_kwargs, k_unfold_plan=k_unfold_plan,
+        spatial_shape=spatial_shape, output_sharding=output_sharding,
+        rep_sharding=rep_sharding, defer_finish=defer_finish,
+        reduce_fn=reduce_fn, deferred_reduce=deferred_reduce,
+        omega_axis=omega_axis, omega=omega, keep=keep,
+        n_counts=n_counts, n_matrix=n_matrix, acc_shape=acc_shape,
+        tau_capacity=tau_cap,
+    )
+
+
+def _build_scalar_synthesis_tau(spec: _SigmaWindowSpec, w_synthesis, prepared, sum_layout, meta, mesh_xy):
+    """Build the scalar parent-k :class:`SynthesisTau` (shared by compile-ahead and sweep)."""
+    from gw.ppm_accumulators import window_pairing
+    from gw.ppm_tau_kernel import sigma_kconv_tables, sigma_pass_price
+    kgrid = (int(meta.nkx), int(meta.nky), int(meta.nkz))
+    sigma_kij = _get_sigma_kij_kernel(
+        mesh_xy=mesh_xy, kgrid=kgrid, brackets=spec.brackets,
+        q_wedge=w_synthesis.q_wedge, sum_layout=sum_layout,
+        defer_finish=spec.defer_finish, **spec.face_kwargs)
+
+    def scalar_spatial(xn, yr, xr, yn, energies, weight, e_ref, t, interactions,
+                       g_load, sigma_kij=sigma_kij):
+        return sigma_kij(xn, yr, xr, yn, energies, weight, e_ref, t, *interactions, g_load)
+    scalar_spatial.price = sigma_pass_price(sigma_kij)
+    spatial_key = (
+        "scalar-parent", mesh_xy, kgrid, spec.brackets, sum_layout,
+        bool(spec.defer_finish), w_synthesis.q_wedge.wedge_key(),
+        tuple(sorted(spec.face_kwargs.items(), key=lambda kv: kv[0])))
+    return SynthesisTau(
+        scalar_spatial, w_synthesis, prepared[1], prepared[3], w_synthesis.native,
+        "sigma.synthesis.window", meta, spatial_key, (spec.k_unfold_plan,),
+        kconv_tables=sigma_kconv_tables(mesh_xy, spec.k_unfold_plan),
+        overlap=window_pairing(mesh_xy))
+
+
+def _unique_synthesis_branches(kernel, plan, lead_space, args_for_space):
+    """Return deduplicated ``(window_kernel, args)`` pairs across ``plan`` from ``lead_space``."""
+    unique, seen = [], []
+    for space in [lead_space] + sorted({r.space for r in plan} - {lead_space}):
+        k = kernel.window_kernel(space)
+        if not any(k is s for s in seen):
+            seen.append(k)
+            unique.append((k, args_for_space(space)))
+    return unique
+
+
+def _compile_synthesis_with_overlap(kernel, compile_all):
+    """Compile all unique branch window programs, disabling overlap if memory does not fit."""
+    compiled = compile_all(kernel.overlap)
+    if (kernel.overlap and not getattr(kernel, "_overlap_verified", False)
+            and not all(kernel.fits(c) for c in compiled)):
+        kernel.overlap = False
+        compiled = compile_all(False)
+    kernel._overlap_verified = True
+    return compiled
+
+
 def _integrate_sigma_batches(
     wfns,
     batches,
@@ -1810,104 +1960,46 @@ def _integrate_sigma_batches(
     fence = _band_fence if synthesis else _unfenced
     fence('tau.setup', sync_ranks=timing.stage_sync())
     with timing.section('tau.setup'):
-        s = wfns.slices
-        sigma_axis = sigma_band_axis(
-            int(s.nb_sigma), mesh_xy, ansatz="dynamic")
-        bracketed = brackets is not None
-        if bracketed:
-            brackets = tuple(
-                (int(lo), None if hi is None else int(hi))
-                for lo, hi in brackets)
-            if not brackets:
-                raise ValueError("MPA Sigma band-bracket plan must be nonempty")
-        face_kwargs = sigma_face_kernel_kwargs(wfns)
-        k_unfold_plan = wfns.green_parent.plan
-        (psi_coh_xn, psi_coh_yr,
-         psi_proj_xr, psi_proj_yn, _, _) = parent_sigma_operands(wfns)
-        psi_proj_xr = pad_to_axis(
-            psi_proj_xr, sigma_axis, axis=1)
-        psi_proj_yn = pad_to_axis(
-            psi_proj_yn, sigma_axis, axis=3)
-        if tau_kernel_factory is None and not synthesis and q_wedge is None:
-            # Full-zone scalar residues use the same bounded row owner as
-            # an irreducible wedge. This is metadata for an identity load,
-            # not another W tensor; source reads and the canonical->packed
-            # I/O seam remain with their existing owners.
+        scalar_subtile = tau_kernel_factory is None
+        spec = _sigma_window_spec(
+            wfns, plan, request, omega_grid_ry, mesh_xy, brackets=brackets,
+            matrix_counts=matrix_counts, scalar_subtile=scalar_subtile,
+            tau_capacity=tau_capacity)
+        sigma_axis, brackets, bracketed = spec.sigma_axis, spec.brackets, spec.bracketed
+        face_kwargs, k_unfold_plan = spec.face_kwargs, spec.k_unfold_plan
+        spatial_shape, output_sharding = spec.spatial_shape, spec.output_sharding
+        defer_finish = spec.defer_finish
+        tau_capacity = spec.tau_capacity
+        psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn = _padded_sigma_faces(wfns, sigma_axis)
+        if scalar_subtile and not synthesis and q_wedge is None:
+            # Full-zone scalar residues use the same bounded row owner as an irreducible wedge.
             from symmetry_maps import QirrOperator
             n_mu = int(face_kwargs["face_shape"][2])
             n_q = int(np.prod((meta.nkx, meta.nky, meta.nkz)))
             q_wedge = dataclasses.replace(QirrOperator.whole_zone(
                 jax.ShapeDtypeStruct((n_q, n_mu, n_mu), jnp.complex128)), values=None)
-        scalar_subtile = tau_kernel_factory is None
         subtile_faces = ((psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn)
                          if scalar_subtile else None)
         if subtile_faces is not None:
             # Overlap Green operand placement XLA compile with sweep/window setup.
             from gw.subtile_stream import _compiled_green_placement
             _compiled_green_placement(mesh_xy, "axis", subtile_faces, ahead=True)
-        if synthesis and tau_kernel_factory is not None:
+        if synthesis and not scalar_subtile:
             # Photon sectors retain their own existing axis-layout contract.
             from gw.subtile_stream import green_operand_program
             psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn = green_operand_program(mesh_xy, "axis")(
                 psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn)
-        spatial_shape = (
-            int(k_unfold_plan.n_parent), sigma_axis.carrier, sigma_axis.carrier)
-        face_kwargs["face_band_extent"] = sigma_axis.carrier
-        output_sharding = NamedSharding(mesh_xy, P(None, None, "x", "y"))
-        if matrix_counts is not None and request is None:
-            raise ValueError("MPA Sigma matrix_counts (band_extrapolation_checkpoints) "
-                             "needs the on-shell sweep")
-        defer_finish = False
-        if request is None:
-            omega = np.asarray(omega_grid_ry, np.float64)
-            if omega.ndim != 1 or not omega.size:
-                raise ValueError("omega_grid_ry must be a nonempty vector")
 
-            def new_accumulator():
-                return _grid_accumulator(omega, spatial_shape, output_sharding,
+        def new_accumulator():
+            if request is None:
+                return _grid_accumulator(spec.omega, spatial_shape, output_sharding,
                                          brackets if bracketed else None,
                                          sigma_axis, mesh_xy)
-        else:
-            if request.parent_ry.shape[1] != int(k_unfold_plan.n_parent):
-                raise ValueError(f"on-shell Sigma: the request holds {request.parent_ry.shape[1]} "
-                                 f"parent k rows, the k plan {k_unfold_plan.n_parent}")
-            n_counts = len(brackets) if bracketed else 1
-            keep = None
-            if matrix_counts is not None:
-                # band_extrapolation_checkpoints: the kept matrices are the
-                # main plan's N1 and N3 among the union's counts.
-                keep = tuple(sorted({int(i) for i in matrix_counts}))
-                if not bracketed or not keep or keep[0] < 0 or keep[-1] >= n_counts:
-                    raise ValueError(
-                        f"MPA Sigma matrix_counts {matrix_counts} must index the "
-                        f"{n_counts} band counts of a bracketed on-shell sweep")
-            n_matrix = len(keep) if keep is not None else (2 if n_counts > 1 else 1)
-            # Defer reduce_scatter_to_band_block out of every tau node to once per
-            # window whenever the rank-local window accumulator fits TILE_BYTES
-            # (10k-band safe: huge nb_sigma automatically keeps per-tau finish).
-            from runtime.tiles import TILE_BYTES
-            px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
-            local_win_bytes = 16 * spatial_shape[0] * (
-                2 * n_matrix * sigma_axis.carrier * sigma_axis.carrier
-                + n_counts * int(request.n_slot) * sigma_axis.carrier)
-            defer_finish = (scalar_subtile and px == py and px * py > 1
-                            and local_win_bytes <= TILE_BYTES)
-            n_br_key = len(brackets) if bracketed else None
-            deferred_reduce = (_on_shell_local_reduce(n_br_key, keep)
-                               if defer_finish else None)
-
-            def new_accumulator():
-                return DeviceOmegaAccumulator(
-                    request, carrier=sigma_axis.carrier, sharding=output_sharding,
-                    reduce=_on_shell_reduce(mesh_xy, n_br_key, keep),
-                    deferred_reduce=deferred_reduce,
-                    shape=(((2, *spatial_shape),) * n_matrix,
-                           ((request.n_slot, spatial_shape[0], sigma_axis.carrier,
-                             int(mesh_xy.shape["y"])),) * n_counts))
-        # keep_branches: one total per causal branch, both always present (a
-        # branch with no window finalizes to zeros).  The window table, the
-        # window counter and the parent tables read no total and are the same
-        # for every accumulator of this call, so the first one serves them.
+            return DeviceOmegaAccumulator(
+                request, carrier=sigma_axis.carrier, sharding=output_sharding,
+                reduce=spec.reduce_fn, deferred_reduce=spec.deferred_reduce,
+                shape=spec.acc_shape)
+        # keep_branches: one total per causal branch, both always present.
         accumulators = ({space: new_accumulator() for space in BRANCH_SPACES}
                         if keep_branches else None)
         accumulator = (new_accumulator() if accumulators is None
@@ -1921,56 +2013,19 @@ def _integrate_sigma_batches(
                     mesh_xy=mesh_xy, kgrid=kgrid, brackets=brackets,
                     q_wedge=q_wedge, sum_layout=sum_layout,
                     defer_finish=defer_finish, **face_kwargs)
-            from gw.ppm_tau_kernel import sigma_kconv_tables, sigma_pass_price
-            sigma_kij = _get_sigma_kij_kernel(
-                mesh_xy=mesh_xy, kgrid=kgrid, brackets=brackets,
-                q_wedge=w_synthesis.q_wedge, sum_layout=sum_layout,
-                defer_finish=defer_finish, **face_kwargs)
+            return _build_scalar_synthesis_tau(spec, w_synthesis, prepared, sum_layout, meta, mesh_xy)
 
-            def scalar_spatial(xn, yr, xr, yn, energies, weight, e_ref, t, interactions,
-                               g_load, sigma_kij=sigma_kij):
-                return sigma_kij(xn, yr, xr, yn, energies, weight, e_ref, t, *interactions,
-                                 g_load)
-            scalar_spatial.price = sigma_pass_price(sigma_kij)
-            spatial_key = ("scalar-parent", mesh_xy, kgrid, brackets, sum_layout,
-                           bool(defer_finish),
-                           w_synthesis.q_wedge.wedge_key(),
-                           tuple(sorted(face_kwargs.items(), key=lambda kv: kv[0])))
-            from gw.ppm_accumulators import window_pairing
-            return SynthesisTau(
-                scalar_spatial, w_synthesis, prepared[1], prepared[3], w_synthesis.native,
-                "sigma.synthesis.window", meta, spatial_key, (k_unfold_plan,),
-                kconv_tables=sigma_kconv_tables(mesh_xy, k_unfold_plan),
-                overlap=window_pairing(mesh_xy))
-
-        if tau_kernel_factory is not None:
-            tau_kernel = tau_kernel_factory(w_synthesis, sigma_axis)
-        else:
-            # The first window prices its complete executable at abstract
-            # placement outputs before any full summed-band axis bank exists.
-            tau_kernel = None
-        # The residues' carrier on the wedge: the pair-transpose tables with
-        # their device load, placed once per run (see ppm_tau_kernel).
+        tau_kernel = None if scalar_subtile else tau_kernel_factory(w_synthesis, sigma_axis)
         q_pair = (None if q_wedge is None else dataclasses.replace(
             q_wedge, values=None, load=None, trs_rule="pair_transpose").with_load(mesh_xy))
-        # The Green kconv call's tables on the wedge, placed once per run and plan
-        # (ppm_tau_kernel.sigma_kconv_tables): a τ argument, never a constant.
         g_load = None
-        if q_wedge is not None and tau_kernel_factory is None and not synthesis:
+        if q_wedge is not None and scalar_subtile and not synthesis:
             from gw.ppm_tau_kernel import sigma_kconv_tables
             g_load = sigma_kconv_tables(mesh_xy, k_unfold_plan)
-        small = NamedSharding(mesh_xy, P())
-        # A held SC plan's executables keep one node capacity (the session's
-        # largest, never lowered), so a refit recompiles them only if it
-        # raises it; a one-shot sizes it from its own windows.
-        tau_capacity = max(max((len(row.window.nodes.t) for row in plan), default=0),
-                           int(tau_capacity or 0))
+        small = spec.rep_sharding
         window_table = counter = None
         window_index = 0
         if synthesis:
-            # Every window's operands (nodes, coefficient inputs, intervals,
-            # band masks, reference energies, active count) placed once per Σ
-            # call; a window reads its row on device behind the counter.
             window_table = _sigma_window_table(accumulator, w_synthesis, plan, tau_capacity)
             counter = accumulator.window_counter()
             if request is not None:
@@ -2064,13 +2119,13 @@ def _integrate_sigma_batches(
                     if q_wedge is not None:
                         B_branch = dataclasses.replace(q_pair, values=B_branch)
 
-                def arguments(kernel, prepared, space=row.space):
+                def arguments(kernel, prepared, space=row.space, _Omega=Omega):
                     xn, yr, xr, yn = prepared
                     if synthesis:
                         return kernel.window_arguments(
                             xn, xr, E_A_call, selector, e_ref_a, e_ref_b, space,
                             operands.get("intervals"))
-                    return (xn, yr, xr, yn, E_A_call, selector, B_branch, Omega,
+                    return (xn, yr, xr, yn, E_A_call, selector, B_branch, _Omega,
                             pole_indices, bounds, phase_real, e_ref_a, e_ref_b, g_load)
 
                 if scalar_subtile and tau_kernel is None:
@@ -2080,30 +2135,16 @@ def _integrate_sigma_batches(
                     def build(sum_layout, prepared):
                         kernel = scalar_tau(sum_layout, prepared)
                         if synthesis:
-                            # Dedupe branches that share one window_kernel so we never
-                            # lower, compile, or collective-probe the same program twice.
-                            unique_spaces, seen_k = [], []
-                            for space in [row.space] + sorted({r.space for r in plan} - {row.space}):
-                                k = kernel.window_kernel(space)
-                                if not any(k is s for s in seen_k):
-                                    seen_k.append(k)
-                                    unique_spaces.append((space, k))
-
-                            def compile_all():
-                                entries = [
-                                    (k, arguments(kernel, prepared, space),
-                                     t_pad, coeff, n_active, active_count)
-                                    for space, k in unique_spaces
-                                ]
-                                return _drain_and_compile_windows(
-                                    target, entries,
-                                    antihermitian=(win.project_code == 1),
-                                    overlap=kernel.overlap)
-                            compiled = compile_all()
-                            if kernel.overlap and not all(kernel.fits(c) for c in compiled):
-                                kernel.overlap = False
-                                compiled = compile_all()
-                            kernel._overlap_verified = True
+                            programs = _unique_synthesis_branches(
+                                kernel, plan, row.space,
+                                lambda sp: arguments(kernel, prepared, sp))
+                            compiled = _compile_synthesis_with_overlap(
+                                kernel,
+                                lambda ov: _drain_and_compile_windows(
+                                    target,
+                                    [(k, a, t_pad, coeff, n_active, active_count)
+                                     for k, a in programs],
+                                    antihermitian=(win.project_code == 1), overlap=ov))
                             native = kernel._native
                         else:
                             compiled = [target.integrate_window(
@@ -2134,53 +2175,42 @@ def _integrate_sigma_batches(
                 antihermitian=(win.project_code == 1),
                 omega_indices=row.omega_idx, omega_values=row.omega_abs,
                 overlap=getattr(tau_kernel, "overlap", False))
-            # The total this window folds into: its branch's (keep_branches) or the one.
             target = accumulator if accumulators is None else accumulators[row.space]
 
-            def compile_window(row_kernel=row_kernel, tau_arguments=tau_arguments):
+            def compile_window(row_kernel=row_kernel, tau_arguments=tau_arguments, ov=None):
                 if synthesis:
                     return target.run_window(
                         row_kernel, tau_arguments, t_pad, coeff, n_active, active_count,
                         antihermitian=window_options["antihermitian"],
-                        overlap=window_options["overlap"], compile_only=True)
+                        overlap=window_options["overlap"] if ov is None else ov,
+                        compile_only=True)
                 return target.integrate_window(
                     row_kernel, tau_arguments, win.nodes.t,
                     win.nodes.alpha, compile_only=True, **window_options)
             if not sweep_started:
                 fence('tau.initial_compile_and_probe', sync_ranks=timing.stage_sync())
                 with timing.section('tau.initial_compile_and_probe'):
-                    # Every window program this plan runs (one per W orientation its
-                    # branches read, :meth:`WSynthesis.branch_orientation`), compiled
-                    # here and priced together: the largest is admitted.
-                    programs = [(row_kernel, tau_arguments)]
                     if synthesis:
-                        for space in sorted({r.space for r in plan} - {row.space}):
-                            other = tau_kernel.window_kernel(space)
-                            if any(other is k for k, _ in programs):
-                                continue
-                            programs.append((other, tau_kernel.window_arguments(
+                        programs = _unique_synthesis_branches(
+                            tau_kernel, plan, row.space,
+                            lambda sp: tau_kernel.window_arguments(
                                 psi_coh_xn, psi_proj_xr, E_A_call, selector,
-                                e_ref_a, e_ref_b, space, operands.get("intervals"))))
-                    compiled_all = [compile_window(k, a) for k, a in programs]
-                    if (window_options["overlap"]
-                            and not getattr(tau_kernel, "_overlap_verified", False)
-                            and not all(tau_kernel.fits(c) for c in compiled_all)):
-                        # Two nodes in flight do not fit beside the live
-                        # stages: one node per trip, the default schedule (the
-                        # stage table's window price then names no pairing).
-                        tau_kernel.overlap = window_options["overlap"] = False
-                        compiled_all = [compile_window(k, a) for k, a in programs]
-                    compiled = compiled_all[0]
-                    if synthesis:
+                                e_ref_a, e_ref_b, sp, operands.get("intervals")))
+                        compiled_all = _compile_synthesis_with_overlap(
+                            tau_kernel,
+                            lambda ov, _cw=compile_window: [_cw(k, a, ov) for k, a in programs])
+                        window_options["overlap"] = tau_kernel.overlap
                         from runtime.aot_memory import aot_kernel_peak_bytes
                         largest = max(range(len(compiled_all)), key=lambda i: int(
                             aot_kernel_peak_bytes(compiled_all[i]).total))
                         tau_kernel.admit(compiled_all[largest], programs[largest][1])
+                        del programs
+                    else:
+                        compile_window(row_kernel, tau_arguments)
                     log.debug(
                         "  MPA Sigma sweep begin: one executable per window "
                         "prewarmed")
                     sweep_started = True
-                    del programs
             if synthesis:
                 # One executable per window: the node loop runs on device.
                 total = target.run_window(
@@ -2203,6 +2233,7 @@ def _integrate_sigma_batches(
             n_sweeps += 1
             # Compile-only argument lists/defaults must not pin an old ordered
             # residue branch into the next window's allocation.
+            arguments = None
             del compile_window, tau_arguments
             if not synthesis:
                 del B_branch
@@ -2244,7 +2275,7 @@ def _integrate_sigma_batches(
         if bracketed:
             if band_counts is None:
                 band_counts = tuple(
-                    int(s.nb_sigma_sum) if hi is None else int(hi)
+                    int(wfns.slices.nb_sigma_sum) if hi is None else int(hi)
                     for _lo, hi in brackets)
             else:
                 band_counts = tuple(int(count) for count in band_counts)
@@ -2271,9 +2302,9 @@ def _integrate_sigma_batches(
             band_axis=sigma_axis,
             band_counts=(() if band_counts is None else tuple(band_counts)),
             odd_even_residue_ratio=ratio,
-            omega_ry=None if request is not None else omega,
+            omega_ry=None if request is not None else spec.omega,
             omega_ev=(None if request is not None else
-                      np.asarray(omega * RYD_TO_EV, np.float64)),
+                      np.asarray(spec.omega * RYD_TO_EV, np.float64)),
             branches=branches)
 
 
@@ -2420,51 +2451,11 @@ def _band_count_rows_fn(sym, mesh_xy):
                    out_shardings=NamedSharding(mesh_xy, P(None, None, "x", "y")))
 
 
-@lru_cache(maxsize=8)
-def _on_shell_local_reduce(n_brackets, keep=None):
-    """Rank-local twin of :func:`_on_shell_reduce` for deferred window-end reduce-scatter."""
-    def reduce_local(sigma_loc):
-        if n_brackets is None:
-            return (sigma_loc,), (jnp.diagonal(sigma_loc, axis1=-2, axis2=-1),)
-        running = sigma_loc[0]
-        if keep is not None:
-            matrices, diagonals = [], []
-            for b in range(n_brackets):
-                if b:
-                    running = running + sigma_loc[b]
-                if b in keep:
-                    matrices.append(running)
-                diagonals.append(jnp.diagonal(running, axis1=-2, axis2=-1))
-            return tuple(matrices), tuple(diagonals)
-        matrices, diagonals = [running], [jnp.diagonal(running, axis1=-2, axis2=-1)]
-        for b in range(1, n_brackets):
-            running = running + sigma_loc[b]
-            diagonals.append(jnp.diagonal(running, axis1=-2, axis2=-1))
-        if n_brackets > 1:
-            matrices.append(running)
-        return tuple(matrices), tuple(diagonals)
-
-    return reduce_local
-
-
-@lru_cache(maxsize=8)
-def _on_shell_reduce(mesh_xy, n_brackets, keep=None):
-    """``sigma(t)`` -> the on-shell fold's ``(matrices, diagonals)``.
-
-    The matrices are the cumulative first and last counts (one with no
-    brackets, ``n_brackets`` None), the diagonals those of EVERY cumulative
-    count (``(k, nb, p_y)``, :func:`gw.ppm_sigma.band_diagonal_slots`), whose
-    slots the extrapolation combines.  ``keep`` (ascending count indices,
-    ``band_extrapolation_checkpoints``): the matrices of those counts instead
-    of the first and last.
-    """
-    from gw.ppm_sigma import band_diagonal_slots
-    # A square mesh is resolve_mesh's invariant (band_diagonal_slots checks it).
-    diag_slots = band_diagonal_slots(mesh_xy, 3)
-
+def _build_on_shell_reduce(n_brackets, keep, diag_fn):
+    """Build cumulative bracket ``(matrices, diagonals)`` reducer using ``diag_fn``."""
     def reduce(sigma):
         if n_brackets is None:
-            return (sigma,), (diag_slots(sigma),)
+            return (sigma,), (diag_fn(sigma),)
         running = sigma[0]
         if keep is not None:
             matrices, diagonals = [], []
@@ -2473,17 +2464,29 @@ def _on_shell_reduce(mesh_xy, n_brackets, keep=None):
                     running = running + sigma[b]
                 if b in keep:
                     matrices.append(running)
-                diagonals.append(diag_slots(running))
+                diagonals.append(diag_fn(running))
             return tuple(matrices), tuple(diagonals)
-        matrices, diagonals = [running], [diag_slots(running)]
+        matrices, diagonals = [running], [diag_fn(running)]
         for b in range(1, n_brackets):
             running = running + sigma[b]
-            diagonals.append(diag_slots(running))
+            diagonals.append(diag_fn(running))
         if n_brackets > 1:
             matrices.append(running)
         return tuple(matrices), tuple(diagonals)
-
     return reduce
+
+
+@lru_cache(maxsize=8)
+def _on_shell_local_reduce(n_brackets, keep=None):
+    """Rank-local twin of :func:`_on_shell_reduce` for deferred window-end reduce-scatter."""
+    return _build_on_shell_reduce(n_brackets, keep, lambda s: jnp.diagonal(s, axis1=-2, axis2=-1))
+
+
+@lru_cache(maxsize=8)
+def _on_shell_reduce(mesh_xy, n_brackets, keep=None):
+    """``sigma(t)`` -> the on-shell fold's ``(matrices, diagonals)``."""
+    from gw.ppm_sigma import band_diagonal_slots
+    return _build_on_shell_reduce(n_brackets, keep, band_diagonal_slots(mesh_xy, 3))
 
 
 @lru_cache(maxsize=8)
@@ -3028,12 +3031,8 @@ def compute_sigma_c_mpa_omega_grid(
         if (tau_kernel_factory is None and sector_context is None
                 and getattr(wfns, "green_parent", None) is not None):
             from gw.subtile_stream import _compiled_green_placement
-            _sigma_axis_pre = sigma_band_axis(
-                int(wfns.slices.nb_sigma), mesh_xy, ansatz="dynamic")
-            (_p_xn, _p_yr, _p_xr, _p_yn, _, _) = parent_sigma_operands(wfns)
-            _p_xr = pad_to_axis(_p_xr, _sigma_axis_pre, axis=1)
-            _p_yn = pad_to_axis(_p_yn, _sigma_axis_pre, axis=3)
-            _pre_subtile_faces = (_p_xn, _p_yr, _p_xr, _p_yn)
+            _pre_subtile_faces = _padded_sigma_faces(
+                wfns, sigma_band_axis(int(wfns.slices.nb_sigma), mesh_xy, ansatz="dynamic"))
             _compiled_green_placement(mesh_xy, "axis", _pre_subtile_faces, ahead=True)
         # Rule fitting is its own timing row: on the Si b80/c504 deck the
         # cold fits took ~180 s of a 194 s "Sigma" stage while the tau
@@ -3136,146 +3135,66 @@ def compute_sigma_c_mpa_omega_grid(
                     def _on_planned_window0(abs_syn):
                         from gw.subtile_stream import (
                             _compiled_green_placement, _with_borrowed_green_faces)
-                        from gw.ppm_tau_kernel import sigma_kconv_tables, sigma_pass_price
-                        from gw.ppm_accumulators import _device_window_runner, window_pairing
+                        from gw.ppm_accumulators import _device_window_runner
                         from lxkit import device_vendor, memory
                         from runtime.aot_memory import agreed_chunk, compiled_new_bytes
-                        from runtime.tiles import TILE_BYTES
 
+                        if request is None and (grid_ry is None or not np.asarray(grid_ry).size):
+                            return
+                        spec = _sigma_window_spec(
+                            wfns, plan, request, grid_ry, mesh_xy,
+                            brackets=band_brackets, matrix_counts=band_matrix_counts,
+                            scalar_subtile=True, tau_capacity=geometry.get("sc_tau_capacity"))
+                        if spec.tau_capacity <= 0:
+                            return
                         placement = _compiled_green_placement(mesh_xy, "axis", _pre_subtile_faces)
-                        place_new = -agreed_chunk(-compiled_new_bytes(placement))
-                        sum_layout = ("axis" if place_new <= memory.room(bucketed=False)
-                                      else "face")
+                        sum_layout = ("axis" if -agreed_chunk(-compiled_new_bytes(placement))
+                                      <= memory.room(bucketed=False) else "face")
                         if sum_layout != "axis":
-                            placement = _compiled_green_placement(
-                                mesh_xy, sum_layout, _pre_subtile_faces)
+                            placement = _compiled_green_placement(mesh_xy, sum_layout, _pre_subtile_faces)
                         out_formats = getattr(placement, "output_formats", None)
                         placed_abs = (
-                            jax.tree.map(
-                                lambda a, f: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=f),
-                                placement.out_info, out_formats)
+                            jax.tree.map(lambda a, f: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=f),
+                                         placement.out_info, out_formats)
                             if out_formats is not None else
-                            jax.tree.map(
-                                lambda a: jax.ShapeDtypeStruct(
-                                    a.shape, a.dtype, sharding=getattr(a, "format", a.sharding)),
+                            jax.tree.map(lambda a: jax.ShapeDtypeStruct(
+                                a.shape, a.dtype, sharding=getattr(a, "format", a.sharding)),
                                 placement.out_info))
                         source_abs = jax.tree.map(
                             lambda a: jax.ShapeDtypeStruct(
                                 a.shape, a.dtype, sharding=getattr(a, "format", a.sharding)),
                             _pre_subtile_faces)
-                        prepared_abs = _with_borrowed_green_faces(
-                            sum_layout, source_abs, placed_abs)
+                        prepared_abs = _with_borrowed_green_faces(sum_layout, source_abs, placed_abs)
 
-                        s_axis = sigma_band_axis(
-                            int(wfns.slices.nb_sigma), mesh_xy, ansatz="dynamic")
-                        f_kwargs = sigma_face_kernel_kwargs(wfns)
-                        f_kwargs["face_band_extent"] = s_axis.carrier
-                        k_plan = wfns.green_parent.plan
-                        n_par = int(k_plan.n_parent)
-                        spatial_shape = (n_par, s_axis.carrier, s_axis.carrier)
-                        out_sh = NamedSharding(mesh_xy, P(None, None, "x", "y"))
-                        rep_sh = NamedSharding(mesh_xy, P())
-                        px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
-                        is_gpu = device_vendor(mesh_xy.devices.flat[0]) in ("cuda", "rocm")
-                        br_norm = (
-                            tuple((int(lo), None if hi is None else int(hi))
-                                  for lo, hi in band_brackets)
-                            if band_brackets is not None else None)
-                        bracketed = br_norm is not None
                         S = jax.ShapeDtypeStruct
-                        tau_cap = max(
-                            max((len(r.window.nodes.t) for r in plan), default=0),
-                            int(geometry.get("sc_tau_capacity") or 0))
-                        if tau_cap <= 0:
-                            return
-                        if request is None:
-                            om_vec = np.asarray(grid_ry, np.float64)
-                            if om_vec.ndim != 1 or not om_vec.size:
-                                return
-                            defer_finish = False
-                            omega_axis = 0
-                            if bracketed:
-                                reduce_fn = _band_count_reduce(mesh_xy, len(br_norm))
-                                n_between = max(len(br_norm) - 2, 0)
-                                abs_total = (
-                                    tuple(S((om_vec.size, *spatial_shape), jnp.complex128,
-                                            sharding=_default_format(4, out_sh))
-                                          for _ in range(len(br_norm) - n_between)),
-                                    tuple(S((om_vec.size, n_par, s_axis.carrier, py),
-                                            jnp.complex128, sharding=_default_format(4, out_sh))
-                                          for _ in range(n_between)),
-                                )
-                            else:
-                                reduce_fn = None
-                                abs_total = S((om_vec.size, *spatial_shape), jnp.complex128,
-                                              sharding=_default_format(4, out_sh))
-                            deferred_reduce = None
-                            abs_coeff = S((tau_cap, om_vec.size), jnp.complex128,
-                                          sharding=_default_format(2, rep_sh))
+                        out_sh, rep_sh = spec.output_sharding, spec.rep_sharding
+                        is_gpu = device_vendor(mesh_xy.devices.flat[0]) in ("cuda", "rocm")
+                        abs_s = lambda sh, dt=jnp.complex128, s=rep_sh: S(
+                            sh, dt, sharding=_default_format(len(sh), s))
+                        if request is None and not spec.bracketed:
+                            abs_total = abs_s(spec.acc_shape, s=out_sh)
                         else:
-                            n_counts = len(br_norm) if bracketed else 1
-                            keep = (tuple(sorted({int(i) for i in band_matrix_counts}))
-                                    if band_matrix_counts is not None else None)
-                            n_matrix = len(keep) if keep is not None else (2 if n_counts > 1 else 1)
-                            local_win_bytes = 16 * n_par * (
-                                2 * n_matrix * s_axis.carrier * s_axis.carrier
-                                + n_counts * int(request.n_slot) * s_axis.carrier)
-                            defer_finish = (px == py and px * py > 1
-                                            and local_win_bytes <= TILE_BYTES)
-                            n_br_key = len(br_norm) if bracketed else None
-                            reduce_fn = _on_shell_reduce(mesh_xy, n_br_key, keep)
-                            deferred_reduce = (_on_shell_local_reduce(n_br_key, keep)
-                                               if defer_finish else None)
-                            omega_axis = None
-                            abs_total = (
-                                tuple(S((2, *spatial_shape), jnp.complex128,
-                                        sharding=_default_format(4, out_sh))
-                                      for _ in range(n_matrix)),
-                                tuple(S((int(request.n_slot), n_par, s_axis.carrier, py),
-                                        jnp.complex128, sharding=_default_format(4, out_sh))
-                                      for _ in range(n_counts)),
-                            )
-                            pad_c = int(s_axis.carrier) - int(request.parent_ry.shape[-1])
+                            abs_total = tuple(
+                                tuple(abs_s(sh, s=out_sh) for sh in grp) for grp in spec.acc_shape)
+                        if request is None:
+                            abs_coeff = abs_s((spec.tau_capacity, spec.omega.size))
+                        else:
+                            pad_c = int(spec.sigma_axis.carrier) - int(request.parent_ry.shape[-1])
                             own_sh = request.parent_index.shape[:-1] + (
                                 int(request.parent_index.shape[-1]) + pad_c,)
                             om_sh = request.parent_ry.shape[:-1] + (
                                 int(request.parent_ry.shape[-1]) + pad_c,)
-                            om_dt = np.asarray(request.parent_ry).dtype
                             abs_coeff = dict(
-                                alpha=S((tau_cap,), jnp.complex128,
-                                        sharding=_default_format(1, rep_sh)),
-                                own=S(own_sh, jnp.bool_,
-                                      sharding=_default_format(len(own_sh), rep_sh)),
-                                scal=S((4,), jnp.complex128,
-                                       sharding=_default_format(1, rep_sh)),
-                                omega=S(om_sh, om_dt,
-                                        sharding=_default_format(len(om_sh), rep_sh)),
+                                alpha=abs_s((spec.tau_capacity,)),
+                                own=abs_s(own_sh, jnp.bool_),
+                                scal=abs_s((4,)),
+                                omega=abs_s(om_sh, np.asarray(request.parent_ry).dtype),
                             )
-                        kgrid_pre = (int(meta.nkx), int(meta.nky), int(meta.nkz))
-                        sigma_kij = _get_sigma_kij_kernel(
-                            mesh_xy=mesh_xy, kgrid=kgrid_pre, brackets=br_norm,
-                            q_wedge=abs_syn.q_wedge, sum_layout=sum_layout,
-                            defer_finish=defer_finish, **f_kwargs)
-
-                        def scalar_spatial(xn, yr, xr, yn, energies, weight, e_ref, t,
-                                           interactions, g_load, sigma_kij=sigma_kij):
-                            return sigma_kij(xn, yr, xr, yn, energies, weight, e_ref, t,
-                                             *interactions, g_load)
-                        scalar_spatial.price = sigma_pass_price(sigma_kij)
-                        spatial_key = (
-                            "scalar-parent", mesh_xy, kgrid_pre, br_norm, sum_layout,
-                            bool(defer_finish), abs_syn.q_wedge.wedge_key(),
-                            tuple(sorted(f_kwargs.items(), key=lambda kv: kv[0])))
-                        syn_tau = SynthesisTau(
-                            scalar_spatial, abs_syn, prepared_abs[1], prepared_abs[3],
-                            abs_syn.native, "sigma.synthesis.window", meta, spatial_key,
-                            (k_plan,), kconv_tables=sigma_kconv_tables(mesh_xy, k_plan),
-                            overlap=window_pairing(mesh_xy))
-                        t_pad_abs = S((tau_cap,), jnp.complex128,
-                                      sharding=_default_format(1, rep_sh))
-                        n_act_abs = S((), jnp.int32, sharding=_default_format(0, rep_sh))
-                        act_cnt_abs = S((), jnp.int32, sharding=_default_format(0, rep_sh))
-                        e_ref_abs = S((), jnp.float64, sharding=_default_format(0, rep_sh))
+                        syn_tau = _build_scalar_synthesis_tau(
+                            spec, abs_syn, prepared_abs, sum_layout, meta, mesh_xy)
+                        t_pad_abs = abs_s((spec.tau_capacity,))
+                        n_act_abs = abs_s((), jnp.int32)
+                        e_ref_abs = abs_s((), jnp.float64)
                         seen = set()
                         for r in plan:
                             k_fn = syn_tau.window_kernel(r.space)
@@ -3284,29 +3203,25 @@ def compute_sigma_c_mpa_omega_grid(
                             if sig in seen:
                                 continue
                             seen.add(sig)
-                            e_par = k_plan.parent_rows(r.E_A)
-                            m_par = k_plan.parent_rows(r.window.mask_A)
-                            e_abs = S(
-                                tuple(e_par.shape), e_par.dtype,
-                                sharding=(e_par.format if isinstance(e_par, jax.Array)
-                                          else _default_format(e_par.ndim, rep_sh)))
-                            sel_dt = (jnp.float64 if r.band_weight is not None else jnp.bool_)
-                            sel_abs = S(tuple(m_par.shape), sel_dt,
-                                        sharding=_default_format(m_par.ndim, rep_sh))
+                            e_par = spec.k_unfold_plan.parent_rows(r.E_A)
+                            m_par = spec.k_unfold_plan.parent_rows(r.window.mask_A)
+                            e_abs = S(tuple(e_par.shape), e_par.dtype,
+                                      sharding=(e_par.format if isinstance(e_par, jax.Array)
+                                                else _default_format(e_par.ndim, rep_sh)))
+                            sel_abs = abs_s(tuple(m_par.shape),
+                                            jnp.float64 if r.band_weight is not None else jnp.bool_)
                             iv0 = np.ascontiguousarray(abs_syn.window_intervals(
                                 r.pole_indices, r.bounds))
-                            iv_abs = S(iv0.shape, iv0.dtype,
-                                       sharding=_default_format(iv0.ndim, rep_sh))
                             tau_args = syn_tau.window_arguments(
                                 prepared_abs[0], prepared_abs[2], e_abs, sel_abs,
-                                e_ref_abs, e_ref_abs, r.space, iv_abs)
+                                e_ref_abs, e_ref_abs, r.space, abs_s(iv0.shape, iv0.dtype))
                             run = _device_window_runner(
-                                k_fn, out_sh, ah, reduce_fn,
-                                bool(syn_tau.overlap) and is_gpu, omega_axis,
-                                deferred_reduce)
+                                k_fn, out_sh, ah, spec.reduce_fn,
+                                bool(syn_tau.overlap) and is_gpu, spec.omega_axis,
+                                spec.deferred_reduce)
                             _start_window_compile_ahead(
                                 run, (abs_total, tuple(tau_args), t_pad_abs,
-                                      abs_coeff, n_act_abs, act_cnt_abs))
+                                      abs_coeff, n_act_abs, n_act_abs))
                 else:
                     _on_planned_window0 = None
 
