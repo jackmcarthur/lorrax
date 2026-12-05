@@ -111,6 +111,7 @@ applied ONCE, not twice: ``B`` has no ``D`` term.
 from __future__ import annotations
 
 import math
+import weakref
 from functools import lru_cache, partial
 
 import jax
@@ -195,22 +196,46 @@ class _BseApplier:
         self._fn = fn
         self._mesh_xy = mesh_xy
         self._w_arg_idx = int(w_arg_idx)
-        self._cached_w_src = None
+        self._cached_w_src_ref = None
+        self._cached_w_eff = None
+
+    def _clear_w_cache(self):
+        self._cached_w_src_ref = None
         self._cached_w_eff = None
 
     def _resolve_w(self, w):
-        if (not isinstance(w, jax.Array)
-                or isinstance(w, jax.core.Tracer)
-                or jnp.dtype(w.dtype) != jnp.dtype(jnp.complex128)):
+        if not isinstance(w, jax.Array) or isinstance(w, jax.core.Tracer):
             return w
-        if w is self._cached_w_src:
-            return self._cached_w_eff
+        if jnp.dtype(w.dtype) != jnp.dtype(jnp.complex128):
+            # Already float64 (or another dtype): release any stale cached pair.
+            if self._cached_w_eff is not None and self._cached_w_eff is not w:
+                self._clear_w_cache()
+            return w
+        src_ref = self._cached_w_src_ref
+        if src_ref is not None and src_ref() is w:
+            return w if self._cached_w_eff is None else self._cached_w_eff
+        self._clear_w_cache()
         local_bytes = int(w.nbytes) // max(int(self._mesh_xy.size), 1)
         budget = device_budget_bytes()
         cap = max((int(budget) // 3) if budget else 0, 256 << 20)
         eff = maybe_real_w_r(w, self._mesh_xy) if (local_bytes // 2) <= cap else w
-        self._cached_w_src = w
-        self._cached_w_eff = eff
+        if eff is not w:
+            # Hold only a weak reference to ``w`` and drop the converted ``eff``
+            # as soon as the caller frees ``w`` (prevents HBM retention across
+            # stages such as Davidson -> Haydock when plan caches keep appliers).
+            self_ref = weakref.ref(self)
+
+            def _on_src_gone(_dead_ref, _sr=self_ref):
+                owner = _sr()
+                if owner is not None and owner._cached_w_src_ref is _dead_ref:
+                    owner._clear_w_cache()
+
+            self._cached_w_src_ref = weakref.ref(w, _on_src_gone)
+            self._cached_w_eff = eff
+        else:
+            # No extra buffer allocated; still avoid re-checking the same object.
+            self._cached_w_src_ref = weakref.ref(w)
+            self._cached_w_eff = None
         return eff
 
     def __call__(self, *args, **kwargs):

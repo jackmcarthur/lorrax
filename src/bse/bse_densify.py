@@ -2004,7 +2004,7 @@ def densified_dipoles(velocity, *, sym, basis, fine, fh_energies,
     n_shared, _, nb_fi = W_np.shape
     del U_sub, C_sub, C_state_sub, row_mask, W_dev
 
-    def _w_tile(idx):
+    def _w_tile(idx, _w=W_np):
         n_sl, b_sl, i_sl = idx
         n0, n1, _ = n_sl.indices(n_shared)
         b0_i, b1_i, _ = b_sl.indices(nbp)
@@ -2012,14 +2012,14 @@ def densified_dipoles(velocity, *, sym, basis, fine, fh_energies,
         tile = np.zeros((n1 - n0, b1_i - b0_i, i1 - i0), dtype=np.complex128)
         vb1 = min(b1_i, nb_fit)
         if vb1 > b0_i:
-            tile[:, :vb1 - b0_i, :] = W_np[n0:n1, b0_i:vb1, i0:i1]
+            tile[:, :vb1 - b0_i, :] = _w[n0:n1, b0_i:vb1, i0:i1]
         return tile
 
     W_x = device_put_process_tiles(
         (n_shared, nbp, nb_fi), NamedSharding(mesh_xy, P(None, "x", None)), _w_tile)
     W_y = device_put_process_tiles(
         (n_shared, nbp, nb_fi), NamedSharding(mesh_xy, P(None, "y", None)), _w_tile)
-    del W_np
+    del W_np, _w_tile
 
     rep = NamedSharding(mesh_xy, P())
     take_dev = device_put_process_local(irr_k.astype(np.int32), rep)

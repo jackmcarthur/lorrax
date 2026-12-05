@@ -6151,10 +6151,14 @@ def _run_anderson(
         cubes = dict(X=acc.X, F=acc.F, x=acc.x, f=acc.f)
         if acc.best is not None:  # outside the window: its own pair
             cubes.update(x_best=acc.best[0], f_best=acc.best[1])
+        identity_state = dict(_identity_history)
+        u_tracked = identity_state.pop("u_tracked", None)
+        if u_tracked is not None:
+            cubes["u_tracked"] = u_tracked
         state = dict(
             head=int(acc.head), filled=int(acc.filled),
             res=[float(r) for r in acc.res], fallback=bool(acc.fallback),
-            tail_z=_tail_z[0], identity=dict(_identity_history),
+            tail_z=_tail_z[0], identity=identity_state,
             floor=list(_floor_history), e_history=list(_e_history),
             rms=list(rms_history), gain=_gain_previous[0],
             session=_held_session(inputs.fixed_quadrature_session),
@@ -6195,6 +6199,8 @@ def _run_anderson(
             """The solver's window, read when it asks, so no caller keeps it."""
             from file_io.sigma_checkpoint import read_checkpoint_cubes
             cubes = read_checkpoint_cubes(path, commit=commit, mesh=mesh)
+            if "u_tracked" in cubes:
+                _identity_history["u_tracked"] = cubes.pop("u_tracked")
 
             def pin(name, sharding):
                 return _fit_band_carrier(cubes.pop(name), nb, nb_pad, sharding)

@@ -50,6 +50,33 @@ def _dipole_block_program(sharding, d_sharding, out_sharding, pair_axis: bool, p
                    out_shardings=out_sharding)
 
 
+@lru_cache(maxsize=32)
+def _dipole_head_program(sharding, d_sharding, out_sharding, pair_axis: bool, paired: bool, n_states: int):
+    """Cached single-shot dipole contraction for ``A[:n_states]`` (no offset transfer)."""
+    import jax
+
+    def contract(A, d):
+        if int(A.shape[0]) != n_states:
+            A = A[:n_states]
+        if not pair_axis:
+            return exciton_dipole_projections(A, d)
+        return exciton_dipole_projections(A[:, 0], d, Y=A[:, 1] if paired else None)
+
+    return jax.jit(contract, in_shardings=(sharding, d_sharding),
+                   out_shardings=out_sharding)
+
+
+@lru_cache(maxsize=16)
+def _divide_velocity_program(out_sharding):
+    """Cached ``velocity / delta[None]`` on the dipole's CV-sharded layout."""
+    import jax
+
+    def divide(velocity, delta):
+        return velocity / delta[None]
+
+    return jax.jit(divide, out_shardings=out_sharding)
+
+
 @lru_cache(maxsize=16)
 def _window_transitions_program(mesh, nc: int, nv: int):
     """Cached transition-energy difference matrix with live mask."""
@@ -73,8 +100,10 @@ def _pad_dipole_bse_program(out_sharding, pad_c: int, pad_v: int):
     import jax.numpy as jnp
 
     def pad_bse(d):
-        return jnp.pad(d.transpose(0, 2, 3, 1),
-                       ((0, 0), (0, pad_c), (0, pad_v), (0, 0)))
+        t = d.transpose(0, 2, 3, 1)
+        if pad_c == 0 and pad_v == 0:
+            return t
+        return jnp.pad(t, ((0, 0), (0, pad_c), (0, pad_v), (0, 0)))
 
     return jax.jit(pad_bse, out_shardings=out_sharding)
 
@@ -274,6 +303,11 @@ def exciton_dipoles_distributed(eigenvectors, d_block, n_states: int):
         d_sharding = out_sharding = sharding
 
     d_block = jnp.asarray(d_block)
+    if n_states == 0:
+        return np.zeros((0, int(d_block.shape[0])), np.complex128)
+    if n_states <= block:
+        prog = _dipole_head_program(sharding, d_sharding, out_sharding, pair_axis, paired, n_states)
+        return np.asarray(gather_to_host(prog(eigenvectors, d_block)), dtype=np.complex128)
     out = np.zeros((n_states, int(d_block.shape[0])), np.complex128)
     is_named = isinstance(sharding, NamedSharding)
     if is_named:
@@ -594,6 +628,8 @@ def window_dipoles(data, dipole_file, *, n_occ, wfn_path):
         band_rows=rows, band_cols=cols,
         band_shape=output_shape if qp is None else None)
     if qp is None:
+        if _is_jax_array(velocity) and _is_jax_array(delta):
+            return _divide_velocity_program(velocity.sharding)(velocity, delta), delta
         return velocity / delta[None], delta
     if bool(attrs.get("skip_vnl", False)):
         raise ValueError(
@@ -1041,6 +1077,118 @@ def _noeh_record(ik, ic, iv, c, v, d):
         fortran_e(x, 16, 8) for x in (c, v, c - v, float(abs(d) ** 2), d.real, d.imag))
 
 
+#: Maximum transitions gathered & formatted per chunk in
+#: :func:`write_bgw_eigenvalues_noeh`.  At 262,144 transitions (12 MiB for
+#: three polarizations), typical BSE windows gather in a single call while
+#: 10k-band runs stay bounded in device and host memory.
+_NOEH_CHUNK_TRANS = 262_144
+
+_ZERO_POS_E16_8 = np.frombuffer(b"  0.00000000E+00", dtype=np.uint8)
+_ZERO_NEG_E16_8 = np.frombuffer(b" -0.00000000E+00", dtype=np.uint8)
+
+
+def _fortran_e16_8_bytes(values: np.ndarray) -> np.ndarray:
+    """Vectorized bit-exact ``fortran_e(x, 16, 8)`` as ``(N, 16)`` uint8 ASCII.
+
+    Matches :func:`fortran_e` character-for-character on every IEEE-754 float64
+    value including ``+0.0``, ``-0.0``, subnormals, ``|x| >= 1e99`` (3-digit
+    exponent without ``E``), ``NaN``, and ``+/-Infinity``.
+    """
+    arr = np.asarray(values, dtype=np.float64).reshape(-1)
+    n = arr.size
+    out = np.empty((n, 16), dtype=np.uint8)
+    if n == 0:
+        return out
+    abs_arr = np.abs(arr)
+    finite = np.isfinite(arr)
+    is_zero = arr == 0.0
+    # 1e-98 <= |x| < 1e98 guarantees 14-byte C "%+.7e" with |exp+1| <= 99 even
+    # when 9.99999999e97 rounds up to 1.0000000e+98 (fortran exponent +99).
+    normal = finite & (abs_arr >= 1e-98) & (abs_arr < 1e98)
+    if np.any(normal):
+        xn = arr[normal]
+        m = xn.size
+        raw = np.frombuffer((b"%+.7e" * m) % tuple(xn.tolist()),
+                            dtype=np.uint8).reshape(m, 14)
+        sub = np.empty((m, 16), dtype=np.uint8)
+        sub[:, 0] = 32                                         # ' '
+        sub[:, 1] = np.where(raw[:, 0] == 45, 45, 32)          # '-' or ' '
+        sub[:, 2] = 48                                         # '0'
+        sub[:, 3] = 46                                         # '.'
+        sub[:, 4] = raw[:, 1]                                  # leading digit
+        sub[:, 5:12] = raw[:, 3:10]                            # 7 frac digits
+        sub[:, 12] = 69                                        # 'E'
+        exp_abs = ((raw[:, 12].astype(np.int32) - 48) * 10
+                   + (raw[:, 13].astype(np.int32) - 48))
+        exp_val = np.where(raw[:, 11] == 45, -exp_abs, exp_abs) + 1
+        sub[:, 13] = np.where(exp_val < 0, 45, 43)             # '-' or '+'
+        e_out = np.abs(exp_val)
+        sub[:, 14] = (48 + (e_out // 10)).astype(np.uint8)
+        sub[:, 15] = (48 + (e_out % 10)).astype(np.uint8)
+        out[normal] = sub
+    if np.any(is_zero):
+        z_neg = np.signbit(arr[is_zero])
+        z_buf = np.broadcast_to(_ZERO_POS_E16_8, (z_neg.size, 16)).copy()
+        if np.any(z_neg):
+            z_buf[z_neg] = _ZERO_NEG_E16_8
+        out[is_zero] = z_buf
+    rare = ~(normal | is_zero)
+    if np.any(rare):
+        rare_idx = np.flatnonzero(rare)
+        for i in rare_idx:
+            out[i] = np.frombuffer(fortran_e(arr[i], 16, 8).encode("ascii"), dtype=np.uint8)
+    return out
+
+
+def _noeh_int6_table(n: int) -> np.ndarray:
+    """Lookup table ``(n, 6)`` uint8 of 1-based Fortran ``i6`` fields."""
+    if n <= 0:
+        return np.empty((0, 6), dtype=np.uint8)
+    return np.frombuffer(
+        (b"%6d" * n) % tuple(range(1, n + 1)), dtype=np.uint8
+    ).reshape(n, 6)
+
+
+def _format_noeh_chunk_prefix(flat: np.ndarray, ec: np.ndarray, ev: np.ndarray,
+                              nc: int, nv: int,
+                              ik_tbl: np.ndarray, ic_tbl: np.ndarray,
+                              iv_tbl: np.ndarray,
+                              ec_bytes: np.ndarray, ev_bytes: np.ndarray) -> np.ndarray:
+    """Format the polarization-independent first 72 bytes of each noeh row."""
+    m = flat.size
+    ik = flat // (nc * nv)
+    rem = flat - ik * (nc * nv)
+    ic = rem // nv
+    iv = rem - ic * nv
+    iv_rev = (nv - 1) - iv
+    prefix = np.empty((m, 72), dtype=np.uint8)
+    prefix[:, 0:6] = ik_tbl[ik]
+    prefix[:, 6:12] = ic_tbl[ic]
+    prefix[:, 12:18] = iv_tbl[iv]
+    prefix[:, 18:24] = np.frombuffer(b"     1", dtype=np.uint8)
+    prefix[:, 24:40] = ec_bytes[ik, ic]
+    prefix[:, 40:56] = ev_bytes[ik, iv_rev]
+    prefix[:, 56:72] = _fortran_e16_8_bytes(ec[ik, ic] - ev[ik, iv_rev])
+    return prefix
+
+
+def _format_noeh_pol_bytes(prefix: np.ndarray, d_vals: np.ndarray) -> bytes:
+    """Combine shared 72-byte prefix with one polarization's 3 dipole fields + ``\\n``."""
+    m = prefix.shape[0]
+    d_arr = np.asarray(d_vals, dtype=np.complex128).reshape(m)
+    dr = d_arr.real
+    di = d_arr.imag
+    # Match float(abs(d) ** 2) = hypot(dr, di) ** 2 bit-for-bit on every element.
+    d_abs2 = np.abs(d_arr) ** 2
+    buf = np.empty((m, 121), dtype=np.uint8)
+    buf[:, 0:72] = prefix
+    buf[:, 72:88] = _fortran_e16_8_bytes(d_abs2)
+    buf[:, 88:104] = _fortran_e16_8_bytes(dr)
+    buf[:, 104:120] = _fortran_e16_8_bytes(di)
+    buf[:, 120] = 10                                           # '\n'
+    return buf.tobytes()
+
+
 def bgw_noeh_lines(ec_eV, ev_eV, d_pol, *, n_spin: int, n_spinor: int,
                    vol_supercell: float) -> list[str]:
     """The lines of one BerkeleyGW ``eigenvalues*_noeh.dat`` (complex flavor).
@@ -1070,11 +1218,23 @@ def bgw_noeh_lines(ec_eV, ev_eV, d_pol, *, n_spin: int, n_spinor: int,
     if d.shape != (nk, nc, nv):
         raise ValueError(f"bgw_noeh_lines: dipoles {d.shape} for window ({nk}, {nc}, {nv})")
     lines = _noeh_header(nk, nc, nv, n_spin, n_spinor, vol_supercell)
-    for ik in range(nk):
-        for ic in range(nc):
-            for iv in range(nv):
-                c, v, s = ec[ik, ic], ev[ik, nv - 1 - iv], d[ik, ic, nv - 1 - iv]
-                lines.append(_noeh_record(ik, ic, iv, c, v, s))
+    n_trans = nk * nc * nv
+    if n_trans == 0:
+        return lines
+    if max(nk, nc, nv) >= 1_000_000:
+        for ik in range(nk):
+            for ic in range(nc):
+                for iv in range(nv):
+                    c, v, s = ec[ik, ic], ev[ik, nv - 1 - iv], d[ik, ic, nv - 1 - iv]
+                    lines.append(_noeh_record(ik, ic, iv, c, v, s))
+        return lines
+    ik_tbl, ic_tbl, iv_tbl = _noeh_int6_table(nk), _noeh_int6_table(nc), _noeh_int6_table(nv)
+    ec_bytes = _fortran_e16_8_bytes(ec).reshape(nk, nc, 16)
+    ev_bytes = _fortran_e16_8_bytes(ev).reshape(nk, nv, 16)
+    flat = np.arange(n_trans, dtype=np.int64)
+    prefix = _format_noeh_chunk_prefix(flat, ec, ev, nc, nv, ik_tbl, ic_tbl, iv_tbl, ec_bytes, ev_bytes)
+    raw = _format_noeh_pol_bytes(prefix, d[:, :, ::-1].reshape(n_trans))
+    lines.extend(raw.decode("ascii").splitlines())
     return lines
 
 
@@ -1092,33 +1252,59 @@ def write_bgw_eigenvalues_noeh(directory, ec_eV, ev_eV, d_alpha, *, n_spin,
     if directions is None:
         directions, labels = np.eye(3), BGW_POLARIZATION_SUFFIXES
     d = project_dipoles(d_alpha, directions)
-    ec, ev = np.asarray(ec_eV), np.asarray(ev_eV)
+    ec = np.asarray(ec_eV, dtype=np.float64)
+    ev = np.asarray(ev_eV, dtype=np.float64)
     nk, nc, nv = int(ec.shape[0]), int(ec.shape[1]), int(ev.shape[1])
+    n_trans = nk * nc * nv
     paths = [str(directory / name.replace(".dat", "_noeh.dat"))
              for name in eigenvalue_file_names(labels)]
+    use_vec = max(nk, nc, nv, 1) < 1_000_000
+    ik_tbl = ic_tbl = iv_tbl = ec_bytes = ev_bytes = None
     stack, files = ExitStack(), []
+
     def open_files():
+        nonlocal ik_tbl, ic_tbl, iv_tbl, ec_bytes, ev_bytes
+        hdr = ("\n".join(_noeh_header(nk, nc, nv, n_spin, n_spinor, vol_supercell)) + "\n").encode("ascii")
         for path in paths:
-            f = stack.enter_context(open(path, "w"))
+            f = stack.enter_context(open(path, "wb"))
             files.append(f)
-            f.write("\n".join(_noeh_header(nk, nc, nv, n_spin, n_spinor, vol_supercell)) + "\n")
+            f.write(hdr)
+        if use_vec and n_trans > 0:
+            ik_tbl = _noeh_int6_table(nk)
+            ic_tbl = _noeh_int6_table(nc)
+            iv_tbl = _noeh_int6_table(nv)
+            ec_bytes = _fortran_e16_8_bytes(ec).reshape(nk, nc, 16)
+            ev_bytes = _fortran_e16_8_bytes(ev).reshape(nk, nv, 16)
+
     try:
         rank0_transaction(directory, stage="bse.noeh.open", write=open_files)
-        # At most 1024 transitions (48 KiB for three polarizations) leave
-        # the device at once. Every rank participates; only rank 0 writes.
-        for start in range(0, nk * nc * nv, 1024):
-            stop = min(start + 1024, nk * nc * nv)
+        # Gather all transitions in 1 call when n_trans <= _NOEH_CHUNK_TRANS
+        # (262,144), while keeping chunked memory bounds for 10k-band grids.
+        # Every rank participates; only rank 0 formats and writes.
+        chunk = _NOEH_CHUNK_TRANS
+        for start in range(0, n_trans, chunk):
+            stop = min(start + chunk, n_trans)
             if _is_jax_array(d):
                 values = gather_to_host(_noeh_block_program(d.sharding.mesh, nc, nv)(
                     d, np.arange(start, stop, dtype=np.int32)))
             else:
-                idx = np.arange(start, stop)
+                idx = np.arange(start, stop, dtype=np.int64)
                 values = d[:, idx // (nc * nv), idx // nv % nc, nv - 1 - idx % nv]
-            def write_block():
-                for k, flat in enumerate(range(start, stop)):
-                    ik, ic, iv = flat // (nc * nv), flat // nv % nc, flat % nv
-                    for f, value in zip(files, values[:, k]):
-                        f.write(_noeh_record(ik, ic, iv, ec[ik, ic], ev[ik, nv - 1 - iv], value) + "\n")
+
+            def write_block(_start=start, _stop=stop, _values=values):
+                if use_vec:
+                    flat = np.arange(_start, _stop, dtype=np.int64)
+                    prefix = _format_noeh_chunk_prefix(
+                        flat, ec, ev, nc, nv, ik_tbl, ic_tbl, iv_tbl, ec_bytes, ev_bytes)
+                    for f, pol_vals in zip(files, _values):
+                        f.write(_format_noeh_pol_bytes(prefix, pol_vals))
+                else:
+                    for k, flat in enumerate(range(_start, _stop)):
+                        ik, ic, iv = flat // (nc * nv), flat // nv % nc, flat % nv
+                        for f, value in zip(files, _values[:, k]):
+                            f.write((_noeh_record(
+                                ik, ic, iv, ec[ik, ic], ev[ik, nv - 1 - iv], value) + "\n").encode("ascii"))
+
             rank0_transaction(directory, stage="bse.noeh.block", write=write_block)
     finally:
         rank0_transaction(directory, stage="bse.noeh.close", write=stack.close)

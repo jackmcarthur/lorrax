@@ -215,6 +215,7 @@ def _parent_conv_vertices(tables, vertex_l, vertex_r):
 
 # Cache for ISDF pipeline jitted functions
 _isdf_pipeline_cache = {}  # ISDF pipeline (c_q from psi_sm) kernels
+_isdf_ahead_futures = {}   # variant_key -> (Future[Compiled], zero, meta)
 
 
 # ============================================================================
@@ -603,6 +604,123 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
     return run, zero, dict(tiles=nt, width=width, output_shape=(nq, mu, mu), sharding=out)
 
 
+def precompile_cct_ahead(
+    *, k_unfold_plan, kgrid, mesh_xy, nb: int, n_q_rows: int,
+    layout: str = "face", has_partners: bool = False, fft_close: bool = True,
+    fuse_pad_diag: bool = False, equal_windows: bool = False,
+    gamma_L: int = 0, gamma_R: int = 0, terms=None,
+):
+    """Overlap ``c_q_from_psi_sm`` XLA compile on a helper thread with WFN loading."""
+    from common.jax_compile_cache import compile_ahead
+    from common.wfn_layout import psi_specs
+    from distrib_la import gemm_plan as _gemm_plan, room_test
+    from common.gpu_utils import device_budget_bytes
+    from lxkit import memory
+    from runtime.aot_memory import agreed_chunk
+
+    device_budget_bytes()
+    plan = k_unfold_plan
+    np_ = int(plan.n_parent)
+    ns = int(plan.nspinor)
+    mu = int(plan.n_centroid_packed)
+    nb = int(nb)
+    nk = math.prod(kgrid)
+    nq = int(n_q_rows)
+    gemm = _gemm_plan(
+        mesh_xy, m=mu * ns, k=nb, n=mu * ns, nq=np_,
+        dtype=jnp.complex128, layout=layout, warmup=False)
+
+    if terms is not None:
+        term_list = [(complex(w), int(gL), int(gR)) for w, gL, gR in terms]
+    else:
+        term_list = [(1.0 + 0.0j, int(gamma_L), int(gamma_R))]
+    n_terms = len(term_list)
+    multi_term = (n_terms > 1) or (term_list[0][0] != 1.0)
+    if not multi_term:
+        _, gL0, gR0 = term_list[0]
+        eq_win = bool(equal_windows) and (ns != 4 or (gL0 == 0 and gR0 == 0))
+        flip_groups = (((0, 0), (0,)),)
+        n_terms_prog = 1
+    else:
+        by_flip: dict[tuple[int, int], list[int]] = {}
+        for idx_t, (_, gL, gR) in enumerate(term_list):
+            fl_pair = (int(gL != 0), int(gR != 0)) if ns == 4 else (0, 0)
+            by_flip.setdefault(fl_pair, []).append(idx_t)
+        flip_groups = tuple((k, tuple(v)) for k, v in by_flip.items())
+        eq_win = bool(equal_windows)
+        n_terms_prog = max(2, n_terms)
+
+    fft_close = bool(fft_close) and bool(has_partners)
+    mun_shape = (np_, ns, mu, nb)
+    nmu_shape = (np_, nb, ns, mu)
+    key = ('cct_parent_columns', plan, gemm, tuple(kgrid), mun_shape,
+           str(jnp.dtype(jnp.complex128)), bool(fuse_pad_diag), nq,
+           bool(has_partners), fft_close, eq_win, n_terms_prog, flip_groups)
+    room = agreed_chunk(int(memory.room()))
+    world = int(mesh_xy.size)
+    output_bytes = nq * mu * mu * 16 // world
+    columns = mu // int(mesh_xy.shape['y'])
+    out_q_tile = nq if (not has_partners or fft_close) else nk
+    per_column_min = 16 * (mu // int(mesh_xy.shape['x'])) * (
+        (1 if (eq_win and ns != 4) else 2) * np_ * min(ns, 2) ** 2 + out_q_tile)
+    column_plan = plan.dirac_halves()[0] if ns == 4 else plan
+    width = columns
+    previous_shape = None
+    while True:
+        shape = column_plan.cct_column_shape(width)
+        lower = output_bytes + per_column_min * shape[1]
+        if (not room_test(lambda r, minimum=lower: minimum <= r, room)
+                and shape != previous_shape and width > 1):
+            previous_shape = shape
+            width = max(1, width // 2)
+            continue
+        break
+    variant_key = (key, width)
+    if variant_key in _isdf_pipeline_cache or variant_key in _isdf_ahead_futures:
+        return None
+    run, zero, meta_prog = _c_q_parent_program(
+        plan, tuple(kgrid), gemm, mun_shape, jnp.dtype(jnp.complex128), nq,
+        bool(has_partners), width, init_zero=True, fuse_pad_diag=bool(fuse_pad_diag),
+        fft_close=bool(fft_close), equal_windows=eq_win,
+        n_terms=n_terms_prog, flip_groups=flip_groups)
+    nmu_spec, mun_spec = psi_specs(layout)
+    mun_sh = NamedSharding(mesh_xy, mun_spec)
+    nmu_sh = NamedSharding(mesh_xy, nmu_spec)
+    rep_sh = NamedSharding(mesh_xy, P())
+    S = jax.ShapeDtypeStruct
+    if not multi_term:
+        g_dim = 2 if ns == 4 else ns
+        gamma_abs = (
+            S((2, g_dim), jnp.int32, sharding=rep_sh),
+            S((2, ns), jnp.complex128, sharding=rep_sh),
+            S((2,), jnp.int32, sharding=rep_sh),
+        )
+    else:
+        g_dim = 2 if ns == 4 else ns
+        gamma_abs = (
+            S((n_terms,), jnp.complex128, sharding=rep_sh),
+            S((n_terms, 2, g_dim), jnp.int32, sharding=rep_sh),
+            S((n_terms, 2, ns), jnp.complex128, sharding=rep_sh),
+            S((n_terms, 2), jnp.int32, sharding=rep_sh),
+        )
+    partners_abs = S((nq if has_partners else 0,), jnp.int32, sharding=rep_sh)
+    args = (
+        S(mun_shape, jnp.complex128, sharding=mun_sh),
+        S(nmu_shape, jnp.complex128, sharding=nmu_sh),
+        S((nb,), jnp.float64, sharding=rep_sh),
+        S((nb,), jnp.float64, sharding=rep_sh),
+        gamma_abs,
+        S((nq,), jnp.int32, sharding=rep_sh),
+        partners_abs,
+    )
+    if fuse_pad_diag:
+        args = (*args, S((mu,), jnp.bool_, sharding=rep_sh),
+                S((), jnp.float64, sharding=rep_sh))
+    fut = compile_ahead(run, *args)
+    _isdf_ahead_futures[variant_key] = (fut, zero, meta_prog)
+    return fut
+
+
 def c_q_from_psi_sm(
     psi_mun_parent, psi_nmu_parent, weight_l, weight_r, *, k_unfold_plan,
     kgrid, mesh_xy, gemm, gamma_L=0, gamma_R=0, q_rows=None, q_neg_idx=None,
@@ -740,16 +858,25 @@ def c_q_from_psi_sm(
             # wavefunctions and normal matrices never enter it.
             variant_key = (key, width)
             if variant_key not in _isdf_pipeline_cache:
-                run, zero, meta = _c_q_parent_program(
-                    plan, tuple(kgrid), gemm, tuple(psi_mun_parent.shape),
-                    psi_mun_parent.dtype, len(rows), partners is not None, width,
-                    init_zero=True, fuse_pad_diag=fuse_pad, fft_close=fft_close,
-                    equal_windows=eq_win, n_terms=n_terms_prog, flip_groups=flip_groups)
-                try:
-                    executable = run.lower(*args).compile()
-                    need = -agreed_chunk(-compiled_new_bytes(executable))
-                except ModuleDoesNotFit:
-                    executable, need = None, 1 << 62
+                ahead = _isdf_ahead_futures.pop(variant_key, None)
+                if ahead is not None:
+                    fut, zero, meta = ahead
+                    try:
+                        executable = fut.result()
+                        need = -agreed_chunk(-compiled_new_bytes(executable))
+                    except ModuleDoesNotFit:
+                        executable, need = None, 1 << 62
+                else:
+                    run, zero, meta = _c_q_parent_program(
+                        plan, tuple(kgrid), gemm, tuple(psi_mun_parent.shape),
+                        psi_mun_parent.dtype, len(rows), partners is not None, width,
+                        init_zero=True, fuse_pad_diag=fuse_pad, fft_close=fft_close,
+                        equal_windows=eq_win, n_terms=n_terms_prog, flip_groups=flip_groups)
+                    try:
+                        executable = run.lower(*args).compile()
+                        need = -agreed_chunk(-compiled_new_bytes(executable))
+                    except ModuleDoesNotFit:
+                        executable, need = None, 1 << 62
                 _isdf_pipeline_cache[variant_key] = (executable, zero, meta, need)
             executable, zero, meta, need = _isdf_pipeline_cache[variant_key]
             fit = room_test(lambda r, price=need: price <= r, room)
@@ -1023,7 +1150,12 @@ def _charge_factor_program(C_q, mesh_xy, n_log, rcond, room, rounds=None,
     face, rep = NamedSharding(mesh_xy, P(None, 'x', 'y')), NamedSharding(mesh_xy, P())
     # Abstract operand so lazy compilation never retains a reference to concrete C_q.
     abstract_c = jax.ShapeDtypeStruct(C_q.shape, C_q.dtype, sharding=C_q.sharding)
-    key = (_mesh_key(mesh_xy), tuple(C_q.shape), str(C_q.dtype), str(getattr(C_q, 'format', None)),
+    _fmt_layout = getattr(getattr(C_q, 'format', None), 'layout', None)
+    if (_fmt_layout is not None
+            and tuple(getattr(_fmt_layout, 'major_to_minor', ())) == tuple(range(len(C_q.shape)))
+            and not getattr(_fmt_layout, 'tiling', ())):
+        _fmt_layout = None
+    key = (_mesh_key(mesh_xy), tuple(C_q.shape), str(C_q.dtype), str(_fmt_layout),
            C_q.sharding, int(n_log), float(rcond), rounds, bool(prefer_local_batch),
            room if isinstance(room, RoomExhausted) else None)
 
@@ -1040,17 +1172,78 @@ def _charge_factor_program(C_q, mesh_xy, n_log, rcond, room, rounds=None,
                 eigh=lambda c: eig.batched(c, cut=rcond, _rounds=rounds))
             return B, figures
         compiled = {}
+        pending = {}
+
+        def _first_jit():
+            fn = getattr(_fn, "first", None)
+            if fn is not None and hasattr(fn, "lower"):
+                return fn
+            for cell in (getattr(_fn.compiled, "__closure__", None) or ()):
+                val = cell.cell_contents
+                if hasattr(val, "lower") and hasattr(val, "__call__") and val is not _fn:
+                    return val
+            return None
+
+        def start_ahead(phase='first'):
+            if phase in compiled or phase in pending:
+                return pending.get(phase)
+            from common.jax_compile_cache import compile_ahead
+            target = _first_jit() if phase == 'first' else _fn
+            if target is None or not hasattr(target, "lower"):
+                return None
+            fut = compile_ahead(target, abstract_c)
+            pending[phase] = fut
+            return fut
 
         def get_phase(phase):
             ex = compiled.get(phase)
             if ex is None:
-                ex = _fn.compiled(abstract_c)[0] if phase == 'first' else _fn.lower(abstract_c).compile()
+                fut = pending.pop(phase, None)
+                if fut is not None:
+                    ex = fut.result()
+                else:
+                    ex = _fn.compiled(abstract_c)[0] if phase == 'first' else _fn.lower(abstract_c).compile()
                 compiled[phase] = ex
             return ex
 
+        get_phase.start_ahead = start_ahead
         return eig, _fn, get_phase
 
     return room_class(_charge_face_cache, key, int(room), build)
+
+
+def precompile_charge_factor_ahead(
+    *, mesh_xy, nq: int, n_pad: int, n_log: int,
+    zeta_rcond: float = ZETA_RCOND_DEFAULT,
+):
+    """Overlap ``_charge_factor_program`` first-phase XLA compile with WFN loading / CCT."""
+    from lxkit import memory
+    from common.gpu_utils import shared_device_room
+    from distrib_la import eigh_stack_proposal, room_or_exhausted
+
+    nq, n_pad, n_log = int(nq), int(n_pad), int(n_log)
+    rcond = float(zeta_rcond)
+    room = shared_device_room("isdf zeta charge factor")
+    reserve = memory.contexts().at(int(mesh_xy.size)) if int(mesh_xy.size) > 1 else 0
+    plan_room = room_or_exhausted(
+        max(0, int(room) - int(reserve)),
+        stage="isdf charge factor provider contexts", priced_bytes=int(reserve),
+        available_bytes=int(room)) if int(room) > 0 else room
+    local_linalg = memory.run().get("linalg", "local") == "local"
+    shape = (nq, n_pad, n_pad)
+    prefer_local_batch = (
+        local_linalg
+        and int(plan_room) > 0
+        and n_pad % int(mesh_xy.shape["x"]) == 0
+        and n_pad % int(mesh_xy.shape["y"]) == 0
+        and eigh_stack_proposal(mesh_xy, shape, jnp.dtype(jnp.complex128)) <= int(plan_room)
+    )
+    face = NamedSharding(mesh_xy, P(None, 'x', 'y'))
+    abstract_c = jax.ShapeDtypeStruct(shape, jnp.complex128, sharding=face)
+    _, _, get_phase = _charge_factor_program(
+        abstract_c, mesh_xy, n_log, rcond, plan_room, None,
+        prefer_local_batch=prefer_local_batch)
+    return get_phase.start_ahead('first')
 
 
 def solve_zeta_charge_dense(C, Z, *, charge_zeta_solve: str,

@@ -3900,7 +3900,8 @@ def integrate_response_group(wfns, meta, mesh_xy, rules, group, *, q_ids,
     return execute(kernel, common + tuple(fixed) + tail + (raw,), "direct", runtime_bytes=scratch)
 
 
-def _stream_executable(wfns, meta, mesh_xy, support, *, q_ids, n_outputs, ordered, vertex):
+def _stream_executable(wfns, meta, mesh_xy, support, *, q_ids, n_outputs, ordered, vertex,
+                       ahead=False):
     """The group stream at ``n_outputs``, compiled once under the key its dispatch
     looks up (:func:`_compiled`), using abstract ShapeDtypeStructs (zero stage compiles)."""
     import minimax
@@ -3922,6 +3923,8 @@ def _stream_executable(wfns, meta, mesh_xy, support, *, q_ids, n_outputs, ordere
             S(np.shape(support["refs"]), jnp.float64, sharding=rep0),
             S((2, 4, capacity), jnp.complex128, sharding=rep0),
             _group_carry(mesh_xy, (n_outputs, len(q_ids), n, n)))
+    if ahead:
+        return _compiled(kernel, args, ahead=True)
     with timing.section('bank.compile.direct', announce=True):
         compiled = _compiled(kernel, args)
     if compiled.memory_analysis() is None:
@@ -4577,6 +4580,28 @@ def produce_sample_bank(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_i
         from lxkit import memory
         scratch = _stream_scratch(wfns, meta, mesh_xy, vertex)
 
+        # Overlap direct-stream and rSVD compilation with CPU rule construction
+        # whenever the exact target group width is already known before rules_pre
+        # (block quadrature, or a held SC rule from map >= 0) or on device-resident
+        # line selection.
+        _room_amb = ledger.room_bytes_per_rank(ambient)
+        if (p1 > p0 and selection is not None
+                and not (segments is not None and len(z) * carry_per_sample > _room_amb)
+                and hasattr(selection, "precompile_ahead")):
+            selection.precompile_ahead()
+        _pre_stream_cap = None
+        if "blocks" in support:
+            _pre_stream_cap = len(z)
+        else:
+            _held_rule = (getattr(meta, "tangential_response_rules", None) or {}).get("frequency")
+            if _held_rule is not None and _held_rule.get("rule_groups"):
+                _pre_stream_cap = max(len(g["members"]) for g in _held_rule["rule_groups"])
+        if (_pre_stream_cap is not None
+                and not (segments is not None and _pre_stream_cap * carry_per_sample > _room_amb)):
+            _stream_executable(wfns, meta, mesh_xy, support,
+                q_ids=response_rows, n_outputs=2 * _pre_stream_cap,
+                ordered=ordered, vertex=vertex, ahead=True)
+
         # Build the shared-node quadrature rule FIRST (when not using block
         # quadrature) because the rule does not depend on group_size: knowing
         # the largest actual rule group (e.g. 12 instead of 23) lets
@@ -4587,6 +4612,14 @@ def produce_sample_bank(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_i
                                          group_size=len(z), print_fn=print_fn))
         plan_cap = (len(z) if rules_pre is None else
                     max(len(g["members"]) for g in rules_pre["groups"]))
+
+        # Launch direct-stream compile on a helper thread as soon as plan_cap is
+        # known (before blocking on Dyson futures below).
+        if (plan_cap != _pre_stream_cap
+                and not (segments is not None and plan_cap * carry_per_sample > ledger.room_bytes_per_rank(ambient))):
+            _stream_executable(wfns, meta, mesh_xy, support,
+                q_ids=response_rows, n_outputs=2 * plan_cap,
+                ordered=ordered, vertex=vertex, ahead=True)
 
         # Collect the already-launched Dyson compilation futures now that rules_pre finished.
         chosen = (0, 0) if selection is None else (selection_resident, selection_workspace)
@@ -4878,13 +4911,37 @@ def produce_sample_bank(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_i
         receipt["bank_residence"]["device_bytes_per_rank"] = max(stream_bank.in_flight*pass_carry,
                                                                  3*2*q_width*face_bytes)
 
-    # Overlap first line-selection rSVD XLA compile with group direct-stream GPU execution.
+    # Overlap first line-selection rSVD XLA compile and Round-0 constructor
+    # direction-selection compiles with group direct-stream GPU execution.
     if p1 > p0:
         _pre_sels = list(line_selections.values()) if line_selections else (
             [selection] if selection is not None else [])
         for _sel in _pre_sels:
             if hasattr(_sel, "precompile_ahead"):
                 _sel.precompile_ahead()
+    if (vertex is None and selection is not None and selection.execution == "local"
+            and getattr(meta, "tangential_recipe", None) is not None):
+        from .tangential_directions import precompile_constructor_entry_ahead
+        _rec = meta.tangential_recipe
+        _dense_fit_cnt = sum(1 for i in _rec["fit_ids"] if not p0 <= int(i) < p1)
+        _chg_plan = selection.plans.get("charge")
+        precompile_constructor_entry_ahead(
+            mesh_xy, n=int(meta.n_rmu_padded), logical_n=int(meta.n_rmu),
+            n_batch=int(mesh_xy.size), n_dense_fit=_dense_fit_cnt, recipe=_rec,
+            native_eigh=None if _chg_plan is None else _chg_plan.native_fn)
+
+    from runtime.aot_memory import compiled_new_bytes as _compiled_new_bytes
+    _to_face_bytes_cache: dict = {}
+
+    def _to_face_compiled_bytes(to_face_fn, fields):
+        sig = (to_face_fn, tuple(
+            (tuple(x.shape), str(x.dtype), getattr(x, "sharding", None))
+            for x in fields))
+        b = _to_face_bytes_cache.get(sig)
+        if b is None:
+            b = int(_compiled_new_bytes(_compiled(to_face_fn, fields)))
+            _to_face_bytes_cache[sig] = b
+        return b
 
     for group in rules["groups"]:
         members = [int(m) for m in group["members"]]
@@ -4993,8 +5050,7 @@ def produce_sample_bank(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_i
                                 sel.mirror(sample, lines, pair)
                         del pair
                         del constant
-                        from runtime.aot_memory import compiled_new_bytes
-                        memory.book(memory.priced(sum(compiled_new_bytes(_compiled(sel.to_face, fields))
+                        memory.book(memory.priced(sum(_to_face_compiled_bytes(sel.to_face, fields)
                                                       for _, _, fields in sel.panel_fields(lines)),
                             "line panels: to_face compiled at its fields", increment=True), stage='bank.line_panels')
                         with timing.section('bank.line_panels'):

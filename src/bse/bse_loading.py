@@ -383,6 +383,7 @@ def load_bse_data_from_restart_sharded(
 
     from common.collectives import _require_addressable
     _require_addressable(mesh_xy, origin="BSE restart reader")
+    from file_io.commit_state import rank0_read_payload
     from file_io.restart_bundle import (read_metadata, read_bse_payload,
                                         refuse_mpa_static_w, require_ladder_w0,
                                         resolve_bse_w_series)
@@ -394,11 +395,28 @@ def load_bse_data_from_restart_sharded(
     elif w_series is None:
         w_series = resolve_bse_w_series(
             _read_lorrax_input_quietly(input_file) if input_file else None)
+    # ONE rank-0 metadata open + broadcast (consolidates MPA check + metadata +
+    # W0 provenance + wavefunction/parent receipts into a single serial open).
+    header = rank0_read_payload(
+        restart_file, stage="bse_loading.read_metadata",
+        read=lambda: read_metadata(restart_file, w_series=w_series),
+        mesh=mesh_xy)
     if need_W:
-        refuse_mpa_static_w(restart_file)            # GATE bse_mpa_w0
+        if ("gw_compute_mode" in header
+                and getattr(refuse_mpa_static_w, "__module__", "") == "file_io.restart_bundle"):
+            if header["gw_compute_mode"] == "mpa":
+                raise ValueError(
+                    f"GATE bse_mpa_w0: {restart_file} was written by compute_mode = mpa, "
+                    "whose W comes from the pole fit; the BSE needs the static W(0) of a "
+                    "static GW run; fix: rerun GW on this deck with compute_mode = cohsex "
+                    "(or gn_ppm, hl_ppm) and write_restart_tensors = true, and point the "
+                    "BSE at that restart.")
+        else:
+            refuse_mpa_static_w(restart_file)        # GATE bse_mpa_w0
+    header_for_payload = header
     if w_series == "w_bse":
         require_ladder_w0(restart_file)              # GATE bse_ladder_w0
-    header = read_metadata(restart_file, w_series=w_series)
+        header_for_payload = {**header, "ladder_w0_checked": True}
     enk_full = header["energies"]
     nkx, nky, nkz = (int(n) for n in header["grid"])
     n_rmu = header["centroid_count"]
@@ -489,7 +507,8 @@ def load_bse_data_from_restart_sharded(
     psi_v_X, psi_c_X, V_q0, W_q, V_q_full = read_bse_payload(
         restart_file, input_file, mesh_xy, read_val, read_cond,
         nohead=use_nohead, full_exchange=load_v_full, screened_w=screened_w,
-        screened=need_W, read_psi=not densify_pending, w_series=w_series)
+        screened=need_W, read_psi=not densify_pending, w_series=w_series,
+        sym=sym, header=header_for_payload)
     screened_w = None                # relaid out as W_q: one W layout survives
     if not need_W:
         W_q = no_w_operand(mesh_xy)

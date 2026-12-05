@@ -48,8 +48,9 @@ def write_sc_sigma_lorentz_h5(path, components_skij_ev, rotation_kij,
 		raise ValueError("SC Lorentz matrices, rotation and k points disagree")
 
 	def _write(staging):
-		prestripe_new_file(
-			staging, expected_bytes=parts.nbytes + rotation.nbytes + kpoints.nbytes)
+		est_bytes = parts.nbytes + rotation.nbytes + kpoints.nbytes
+		if est_bytes >= 4 * 1024 * 1024:
+			prestripe_new_file(staging, expected_bytes=est_bytes)
 		with h5py.File(staging, "w") as h5:
 			h5.create_dataset("sigma_lorentz_skij_ev", data=parts)
 			h5.create_dataset("U_dft_to_qp_kij", data=rotation)
@@ -1036,6 +1037,101 @@ _DIRECT_SUM_KERNELS: dict = {}
 #: h5py fast path in :func:`write_sigma_omega_h5` (avoids 10+ collective SlabIO
 #: opens/drains for small payloads like Si 4^3).
 _COMPACT_ON_SHELL_H5_MAX_BYTES = 16 * 1024 * 1024
+#: Minimum payload size for explicit Lustre pre-striping (matches commit_state._MIN_STRIPED_BYTES).
+_MIN_PRESTRIPE_BYTES = 4 * 1024 * 1024
+
+
+def _gather_compact_payload_host(payload: dict) -> None:
+	"""Batch-gather a compact (<= 16 MiB) on-shell payload to host NumPy in-place.
+
+	Combines all local / replicated arrays and all 2D band-sharded ``('x', 'y')``
+	local shards into ONE ``jax.device_get`` and (when multi-process sharded)
+	ONE single packed 1-D ``all_gather_processes`` call, eliminating 4-6 separate
+	3D/4D ``process_allgather`` XLA compiles and NCCL syncs.
+	"""
+	import jax
+	from common.collectives import all_gather_processes
+
+	nprocs = int(jax.process_count())
+	direct_keys, direct_handles = [], []
+	sharded_entries = []
+	fallback_keys = []
+
+	for k, v in list(payload.items()):
+		if v is None or isinstance(v, np.ndarray):
+			continue
+		if getattr(v, "is_fully_addressable", True):
+			direct_keys.append(k)
+			direct_handles.append(v)
+			continue
+		if getattr(v, "is_fully_replicated", False):
+			direct_keys.append(k)
+			direct_handles.append(v.addressable_data(0))
+			continue
+		info = _band_sharded_2d_info(v)
+		if info is not None:
+			mesh_v, _ = info
+			px, py = int(mesh_v.shape["x"]), int(mesh_v.shape["y"])
+			v_shape = tuple(int(s) for s in v.shape)
+			shards_v = getattr(v, "addressable_shards", ())
+			if (
+				len(shards_v) == 1
+				and int(mesh_v.size) == nprocs
+				and mesh_v.devices.ndim == 2
+				and v_shape[-2] % px == 0
+				and v_shape[-1] % py == 0
+			):
+				sharded_entries.append(
+					(k, v_shape, np.dtype(v.dtype), mesh_v, shards_v[0].data))
+				continue
+		fallback_keys.append(k)
+
+	all_handles = direct_handles + [e[4] for e in sharded_entries]
+	fetched = list(jax.device_get(all_handles)) if all_handles else []
+	n_direct = len(direct_keys)
+	for k, h in zip(direct_keys, fetched[:n_direct]):
+		payload[k] = np.asarray(h)
+
+	if sharded_entries:
+		local_shards = [
+			np.ascontiguousarray(h, dtype=e[2])
+			for e, h in zip(sharded_entries, fetched[n_direct:])
+		]
+		byte_lens = [int(a.nbytes) for a in local_shards]
+		total_local_bytes = sum(byte_lens)
+		packed = np.empty((total_local_bytes,), dtype=np.uint8)
+		off = 0
+		for a, nb_bytes in zip(local_shards, byte_lens):
+			packed[off:off + nb_bytes] = a.view(np.uint8).ravel()
+			off += nb_bytes
+		if total_local_bytes % 8 == 0:
+			gathered_raw = all_gather_processes(packed.view(np.int64))
+			gathered_bytes = np.ascontiguousarray(gathered_raw).view(np.uint8).reshape(
+				nprocs, total_local_bytes)
+		else:
+			gathered_bytes = np.ascontiguousarray(
+				all_gather_processes(packed)).reshape(nprocs, total_local_bytes)
+
+		off = 0
+		for (k, v_shape, v_dtype, mesh_v, _), a_loc, nb_bytes in zip(
+			sharded_entries, local_shards, byte_lens
+		):
+			px, py = int(mesh_v.shape["x"]), int(mesh_v.shape["y"])
+			mb_l, nb_l = v_shape[-2] // px, v_shape[-1] // py
+			loc_shape = a_loc.shape
+			out = np.empty(v_shape, dtype=v_dtype)
+			ax_x = mesh_v.axis_names.index("x")
+			for ix in range(px):
+				for iy in range(py):
+					dev = mesh_v.devices[ix, iy] if ax_x == 0 else mesh_v.devices[iy, ix]
+					p_idx = int(dev.process_index)
+					tile = gathered_bytes[p_idx, off:off + nb_bytes].view(v_dtype).reshape(loc_shape)
+					out[..., ix * mb_l:(ix + 1) * mb_l, iy * nb_l:(iy + 1) * nb_l] = tile
+			payload[k] = out
+			off += nb_bytes
+
+	for k in fallback_keys:
+		payload[k] = _slab_to_host(payload[k])
 
 
 def _band_sharded_2d_info(arr):
@@ -1954,19 +2050,7 @@ def write_sigma_omega_h5(
 			for v in payload.values() if v is not None)
 		_compact_on_shell = (_total_bytes <= _COMPACT_ON_SHELL_H5_MAX_BYTES)
 	if _compact_on_shell:
-		_local_keys, _local_vals = [], []
-		for _k, _v in list(payload.items()):
-			if _v is None or isinstance(_v, np.ndarray):
-				continue
-			if getattr(_v, "is_fully_addressable", True):
-				_local_keys.append(_k)
-				_local_vals.append(_v)
-			else:
-				payload[_k] = _slab_to_host(_v)
-		if _local_vals:
-			import jax
-			for _k, _h in zip(_local_keys, jax.device_get(_local_vals)):
-				payload[_k] = np.asarray(_h)
+		_gather_compact_payload_host(payload)
 
 	# The ordering is :func:`extract_and_stamp_k_irr`'s, shared with the
 	# QSGW appender rather than spelled twice.
@@ -2130,7 +2214,8 @@ def write_sigma_omega_h5(
 		def _write_compact(staging):
 			est_bytes = sum(int(np.prod(sh)) * int(np.dtype(dt).itemsize)
 			                for _, sh, dt, _, _, _ in ds_manifest)
-			prestripe_new_file(staging, expected_bytes=max(est_bytes, 4096))
+			if est_bytes >= _MIN_PRESTRIPE_BYTES:
+				prestripe_new_file(staging, expected_bytes=est_bytes)
 			with open_scope(staging, STACK_H5PY, "w", where="write_sigma_omega_h5_compact"):
 				with h5py.File(staging, "w") as h5:
 					if _run_ids:
@@ -2385,13 +2470,6 @@ def append_eqp_assembly_receipt_h5(
 	c_basis = EQP_ASSEMBLY_DFT_BAND_BASIS
 
 	values = np.stack((h, x, c), axis=0)
-	with open_scope(
-			abs_path, STACK_H5PY, "r",
-			where="append_eqp_assembly_receipt_h5 star-map read"), \
-			open_h5_settled(abs_path, "r") as raw_h5:
-		star = _read_star_map_from_handle(
-			raw_h5, "sigma_c_kij_ev", k_axis=1, path=abs_path)
-		nk_raw = int(raw_h5["sigma_c_kij_ev"].shape[1])
 	file_rows = np.asarray(file_wedge_full_bz_rows, dtype=np.int64)
 	if file_rows.ndim != 1 or file_rows.shape != (h.shape[0],):
 		raise ValueError(
@@ -2406,30 +2484,33 @@ def append_eqp_assembly_receipt_h5(
 		raise ValueError(
 			"EQP assembly receipt file-wedge rows must be distinct "
 			f"non-negative full-BZ indices; got {file_rows.tolist()}.")
-	# The mesh the cube's tables describe: without a star map the cube is
-	# the full BZ, with one the tables are (nk_full,).
-	compact = None if star is None else np.asarray(star[0])
-	nk_full = nk_raw if compact is None else int(compact.size)
-	if file_rows.size and int(file_rows.max()) >= nk_full:
-		raise ValueError(
-			"EQP assembly receipt file-wedge row "
-			f"{int(file_rows.max())} is out of range for the "
-			f"{nk_full}-k mesh {os.path.basename(abs_path)} describes; the "
-			"assembly and the cube are not from the same run.")
-	if compact is not None:
-		covered = np.unique(compact[file_rows])
-		if covered.size != nk_raw:
-			raise ValueError(
-				"EQP assembly receipt k-set does not cover the raw cube: "
-				f"{file_rows.size} file-wedge rows reach {covered.size} of "
-				f"the {nk_raw} stars {os.path.basename(abs_path)} stores "
-				f"(stars {covered.tolist()}).  Every stored star must be the "
-				"orbit of at least one row.  Fix: assemble on the run's own "
-				"wfn.kpoints set.")
 	with open_scope(
 			abs_path, STACK_H5PY, "a",
 			where="append_eqp_assembly_receipt_h5"), \
-			open_h5_settled(abs_path, "a") as h5:
+			open_h5_settled(abs_path, "r+") as h5:
+		star = _read_star_map_from_handle(
+			h5, "sigma_c_kij_ev", k_axis=1, path=abs_path)
+		nk_raw = int(h5["sigma_c_kij_ev"].shape[1])
+		# The mesh the cube's tables describe: without a star map the cube is
+		# the full BZ, with one the tables are (nk_full,).
+		compact = None if star is None else np.asarray(star[0])
+		nk_full = nk_raw if compact is None else int(compact.size)
+		if file_rows.size and int(file_rows.max()) >= nk_full:
+			raise ValueError(
+				"EQP assembly receipt file-wedge row "
+				f"{int(file_rows.max())} is out of range for the "
+				f"{nk_full}-k mesh {os.path.basename(abs_path)} describes; the "
+				"assembly and the cube are not from the same run.")
+		if compact is not None:
+			covered = np.unique(compact[file_rows])
+			if covered.size != nk_raw:
+				raise ValueError(
+					"EQP assembly receipt k-set does not cover the raw cube: "
+					f"{file_rows.size} file-wedge rows reach {covered.size} of "
+					f"the {nk_raw} stars {os.path.basename(abs_path)} stores "
+					f"(stars {covered.tolist()}).  Every stored star must be the "
+					"orbit of at least one row.  Fix: assemble on the run's own "
+					"wfn.kpoints set.")
 		present, bad = _raw_operator_stamp_errors(h5)
 		if not present:
 			raise ValueError(
@@ -2618,8 +2699,9 @@ def append_qsgw_datasets_h5(
 	if not payload:
 		return []
 
-	# The file's OWN k storage, learned from a dataset it was created with.
-	with open_h5_settled(abs_path, "r") as h5:
+	# Single open in r+: learn k storage, validate, and append without a second Lustre open/close.
+	written = []
+	with open_h5_settled(abs_path, "r+") as h5:
 		present = [n for n in SIGMA_CUBE_DATASETS if n in h5]
 		if not present:
 			raise ValueError(
@@ -2633,26 +2715,24 @@ def append_qsgw_datasets_h5(
 		nk_stored = int(h5[ref].shape[SIGMA_K_AXIS[ref]])
 		star = _read_star_map_from_handle(
 			h5, ref, k_axis=SIGMA_K_AXIS[ref], path=abs_path)
-	nk_full = int(np.asarray(star[0]).size) if star is not None else nk_stored
+		nk_full = int(np.asarray(star[0]).size) if star is not None else nk_stored
 
-	# Same ordering as the creating writer, same function: measure on the
-	# complete arrays, then drop.
-	payload, attrs_for, _, _ = extract_and_stamp_k_irr(
-		payload, star, omega_ev=omega_ev, nk_full=nk_full,
-		on_shell_pairs=None if omega_ev is None else (),
-		star_already_selected=star_already_selected, print_fn=print_fn)
-	if star is None:
-		for name, arr in payload.items():
-			nk_seen = int(np.shape(arr)[SIGMA_K_AXIS[name]])
-			if nk_seen != nk_stored:
-				raise ValueError(
-					f"{name}: axis {SIGMA_K_AXIS[name]} has {nk_seen} rows "
-					f"but {os.path.basename(abs_path)} stores {nk_stored} on "
-					f"the full BZ ({ref}).  Appending a dataset on a "
-					f"different k set would make one file mean two things.")
+		# Same ordering as the creating writer, same function: measure on the
+		# complete arrays, then drop.
+		payload, attrs_for, _, _ = extract_and_stamp_k_irr(
+			payload, star, omega_ev=omega_ev, nk_full=nk_full,
+			on_shell_pairs=None if omega_ev is None else (),
+			star_already_selected=star_already_selected, print_fn=print_fn)
+		if star is None:
+			for name, arr in payload.items():
+				nk_seen = int(np.shape(arr)[SIGMA_K_AXIS[name]])
+				if nk_seen != nk_stored:
+					raise ValueError(
+						f"{name}: axis {SIGMA_K_AXIS[name]} has {nk_seen} rows "
+						f"but {os.path.basename(abs_path)} stores {nk_stored} on "
+						f"the full BZ ({ref}).  Appending a dataset on a "
+						f"different k set would make one file mean two things.")
 
-	written = []
-	with open_h5_settled(abs_path, "a") as h5:
 		for name in QSGW_PLOT_DATASETS:
 			if name not in payload:
 				continue

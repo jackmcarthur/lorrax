@@ -9,6 +9,7 @@ and every HDF5 payload or metadata item crosses the SlabIO public API.
 from __future__ import annotations
 
 from functools import lru_cache, partial
+import logging
 from pathlib import Path
 
 import jax
@@ -19,12 +20,13 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 
 from common.parallel_transport import (
     band_storage_extent,
-    build_g_wrap_lookup,
+    build_g_table_index,
     build_neighbor_table,
     link_connection,
     link_covariant_derivative,
     link_stencil,
     g_wrap_for_step,
+    lookup_g_wrap_indexed,
     make_cross_k_overlap,
     make_distributed_band_matmul,
     MIN_STENCIL_POINTS,
@@ -70,16 +72,60 @@ def _stack_faces_fn(mesh):
 
 
 @lru_cache(maxsize=None)
-def _stack_centres_fn(mesh, nd: int):
+def _concat_centres_fn(mesh, nd: int):
     nd_eff = max(int(nd), 1)
 
-    def _stack_centres(*rows):
-        return jnp.stack(rows).reshape(
-            (len(rows) // nd_eff, nd_eff) + rows[0].shape)
+    def _concat_centres(*chunks):
+        flat = chunks[0] if len(chunks) == 1 else jnp.concatenate(chunks, axis=0)
+        return flat.reshape((flat.shape[0] // nd_eff, nd_eff) + flat.shape[1:])
 
     return jax.jit(
-        _stack_centres,
+        _concat_centres,
         out_shardings=NamedSharding(mesh, P(None, None, "x", "y")))
+
+
+@lru_cache(maxsize=None)
+def _tile_overlap_scan_fn(mesh):
+    """Fused tile overlap scan: outer scan over centres, inner scan over directions.
+
+    Reshards each centre sphere to ``P(None, 'x', None, None)`` once per centre
+    and contracts all ``nd`` directions inside one compiled graph, returning
+    ``(m_c * nd, nb_pad, nb_pad)`` at ``P(None, 'x', 'y')`` ready for batched polar.
+    """
+    sphere_x = NamedSharding(mesh, P(None, "x", None, None))
+    sphere_y = NamedSharding(mesh, P(None, "y", None, None))
+    block_xy = NamedSharding(mesh, P("x", "y"))
+    out_sh = NamedSharding(mesh, P(None, "x", "y"))
+
+    @partial(jax.jit, out_shardings=out_sh)
+    def _scan_overlaps(center_tile, neighbor_tile, c_indices, neigh_idx, g_idx, g_val):
+        def _one_center(_, c_xs):
+            c_i, n_ids_c, g_idx_c, g_val_c = c_xs
+            center_xy = jax.lax.dynamic_slice_in_dim(center_tile, c_i, 1, axis=0)
+            center_x = jax.lax.with_sharding_constraint(center_xy, sphere_x)
+
+            def _one_dir(_, d_xs):
+                n_i, g_i, g_v = d_xs
+                neighbor_xy = jax.lax.dynamic_slice_in_dim(neighbor_tile, n_i, 1, axis=0)
+                neighbor = jnp.take(neighbor_xy, g_i, axis=-1)
+                neighbor = jnp.where(
+                    g_v[None, None, None, :], neighbor,
+                    jnp.zeros((), dtype=neighbor.dtype))
+                neighbor_y = jax.lax.with_sharding_constraint(neighbor, sphere_y)
+                raw = jnp.einsum(
+                    "kbsg,knsg->kbn", jnp.conj(center_x), neighbor_y,
+                    optimize=True)[0]
+                raw = jax.lax.with_sharding_constraint(raw, block_xy)
+                return None, raw
+
+            _, raw_c = jax.lax.scan(_one_dir, None, (n_ids_c, g_idx_c, g_val_c))
+            return None, raw_c
+
+        _, raw_all = jax.lax.scan(
+            _one_center, None, (c_indices, neigh_idx, g_idx, g_val))
+        return raw_all.reshape((-1,) + raw_all.shape[2:])
+
+    return _scan_overlaps
 
 
 @lru_cache(maxsize=None)
@@ -88,7 +134,7 @@ def _diagonal_hamiltonian_fn(mesh, dtype):
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
 
     def _diagonal_hamiltonian(e):
-        nk, nb = int(e.shape[0]), int(e.shape[1])
+        nb = int(e.shape[1])
         if nb % px == 0 and nb % py == 0:
             nbx, nby = nb // px, nb // py
 
@@ -600,54 +646,89 @@ def _write_link_stage(
         sym.kvecs_asints, wfn.kgrid, source_steps)
     source_plus = full_plus[source_full]
     wraps = np.empty((nrk, nd, 3), dtype=np.int32)
-    singular_values = []
     center_on_x, overlap_kernel = make_cross_k_overlap(mesh)
     # Independent small overlap faces pass through the native bounded polar
     # service; the physical Marzari-Vanderbilt direction set stays unchanged.
-    group_size = int(mesh.size)
     from distrib_la import ROUTE_BATCH_RESHARD
+    from runtime.tiles import TILE_BYTES
+    from common.collectives import device_put_process_local
     route = polar_plan.batched_route
-    if route != ROUTE_BATCH_RESHARD:
+    if route == ROUTE_BATCH_RESHARD:
+        nb_pad = int(polar_plan.n)
+        bytes_per_slot = 352 * nb_pad * nb_pad
+        k_max = max(1, int((TILE_BYTES * 3 // 4) // max(bytes_per_slot, 1)))
+        group_size = min(64, k_max * int(mesh.size))
+    else:
         group_size = 1
     log.debug(f"  parallel-transport links: {nd*nrk} edges, group={group_size}, "
               f"polar route={route}, matrix={polar_plan.n}, "
               "raw overlaps and links at P(None,x,y)")
-    overlaps, edge_ids = [], []
+    overlaps = []
     # Bind the stack's layout in the executable: on a 1 x 1 mesh an eager
     # stack of P('x','y') faces carries no named layout.
     stack_faces = _stack_faces_fn(mesh)
+    scan_overlaps = _tile_overlap_scan_fn(mesh)
+    rep_sharding = NamedSharding(mesh, P())
 
-    # Solved links wait here, one row per edge in (centre, direction) order,
-    # until whole centres are complete; each run of complete centres is one
-    # hyperslab write, not one write per edge.
-    solved = []
+    # Solved link chunks wait here in (centre, direction) order until whole
+    # centres are complete; each tile is concatenated from 1-4 whole chunks
+    # and written as one hyperslab (never per-edge slices or 256-arg stacks).
+    solved_chunks = []
+    solved_edges = [0]
+    sv_chunks = []
     written = [0]
-    stack_centres = _stack_centres_fn(mesh, nd)
+    concat_centres = _concat_centres_fn(mesh, nd)
+    g_index_cache: dict[int, tuple] = {}
+
+    def _neighbor_g_index(neighbor_full: int):
+        hit = g_index_cache.get(neighbor_full)
+        if hit is None:
+            g_n = wfn.gvecs(k=[neighbor_full])[0]
+            ngn = int(wfn.ngk_valid(k=[neighbor_full])[0])
+            hit = build_g_table_index(g_n, ngn)
+            g_index_cache[neighbor_full] = hit
+        return hit
 
     with SlabIO(path, mode="a", mesh=mesh) as io:
         def flush():
             if not overlaps:
                 return
             link, values = polar_plan.batched(stack_faces(*overlaps))
-            for j, (ik, direction) in enumerate(edge_ids):
-                solved.append(link[j])
-                singular_values.append(values[j, :nb])
+            solved_chunks.append(link)
+            solved_edges[0] += int(link.shape[0])
+            sv_chunks.append(values[:, :nb])
             overlaps.clear()
-            edge_ids.clear()
 
         def write_complete():
             """Write the complete centres solved so far as one hyperslab, then
             finish the write before WfnLoader enters its next collective read."""
-            n_c = len(solved) // nd if nd else 0
+            n_c = solved_edges[0] // nd if nd else 0
             if n_c == 0:
                 return
-            rows = solved[:n_c * nd]
-            del solved[:n_c * nd]
-            io.write_slab(LINKS_DATASET, stack_centres(*rows),
+            total_e = n_c * nd
+            if solved_edges[0] == total_e:
+                chunks = tuple(solved_chunks)
+                solved_chunks.clear()
+                solved_edges[0] = 0
+            else:
+                chunks_list, rem = [], total_e
+                while rem > 0:
+                    c0 = solved_chunks[0]
+                    n0 = int(c0.shape[0])
+                    if n0 <= rem:
+                        chunks_list.append(solved_chunks.pop(0))
+                        rem -= n0
+                    else:
+                        chunks_list.append(c0[:rem])
+                        solved_chunks[0] = c0[rem:]
+                        rem = 0
+                solved_edges[0] -= total_e
+                chunks = tuple(chunks_list)
+            io.write_slab(LINKS_DATASET, concat_centres(*chunks),
                           offset=(written[0], 0, 0, 0),
                           global_shape=(nrk, nd, nb, nb))
             written[0] += n_c
-            del rows
+            del chunks
             io.sync_writes()
 
         # A tile of centres and the union of their forward neighbours are two
@@ -661,8 +742,10 @@ def _write_link_stage(
             file_nspinor=int(wfn.nspinor), ngkmax=int(wfn.ngkmax), n_dir=nd,
             n_centers=nrk)
         row = _sphere_row_kernel(mesh)
+        ngkmax = int(wfn.ngkmax)
         for t0 in range(0, nrk if nd else 0, tile):
             t1 = min(nrk, t0 + tile)
+            n_c_tile = t1 - t0
             center_tile = wfn.load(
                 bands=(0, nb),
                 k=(IBZRows(tuple(range(t0, t1))) if reduced
@@ -675,48 +758,95 @@ def _write_link_stage(
                 if hold else None)
             neighbor_at = {int(k): j for j, k in enumerate(neighbor_rows)}
 
-            for ik_irr in range(t0, t1):
-                center_full = int(source_full[ik_irr])
-                center_ids = (IBZRows((ik_irr,)) if reduced else [center_full])
-                center_x = center_on_x(center_tile if t1 - t0 == 1
-                                       else row(center_tile, np.int32(ik_irr - t0)))
-                g_center = wfn.gvecs(k=center_ids)[0]
-                ngk_center = int(wfn.ngk_valid(k=center_ids)[0])
+            if hold:
+                # Build all G-wrap lookup tables for this tile on host using
+                # cached sorted neighbour keys, then transfer once per tile and
+                # run a single fused nested-scan overlap kernel per polar group.
+                neigh_idx_np = np.empty((n_c_tile, nd), dtype=np.int32)
+                g_idx_np = np.empty((n_c_tile, nd, ngkmax), dtype=np.int32)
+                g_val_np = np.empty((n_c_tile, nd, ngkmax), dtype=bool)
+                center_tile_ids = (
+                    IBZRows(tuple(range(t0, t1))) if reduced
+                    else [int(k) for k in source_full[t0:t1]])
+                g_centers = wfn.gvecs(k=center_tile_ids)
+                ngk_centers = wfn.ngk_valid(k=center_tile_ids)
+                for lc, ik_irr in enumerate(range(t0, t1)):
+                    center_full = int(source_full[ik_irr])
+                    g_center = g_centers[lc]
+                    ngk_center = int(ngk_centers[lc])
+                    for idir in range(nd):
+                        neighbor_full = int(source_plus[ik_irr, idir])
+                        wrap = g_wrap_for_step(
+                            sym.unfolded_kpts, center_full, neighbor_full,
+                            source_steps[idir], wfn.kgrid)
+                        wraps[ik_irr, idir] = wrap
+                        g_index, g_valid = lookup_g_wrap_indexed(
+                            _neighbor_g_index(neighbor_full),
+                            g_center, wrap, ngk_center=ngk_center)
+                        neigh_idx_np[lc, idir] = neighbor_at[neighbor_full]
+                        g_idx_np[lc, idir] = g_index
+                        g_val_np[lc, idir] = g_valid
 
-                for idir in range(nd):
-                    neighbor_full = int(source_plus[ik_irr, idir])
-                    neighbor_ids = [neighbor_full]
-                    wrap = g_wrap_for_step(
-                        sym.unfolded_kpts, center_full, neighbor_full,
-                        source_steps[idir], wfn.kgrid)
-                    wraps[ik_irr, idir] = wrap
-                    g_neighbor = wfn.gvecs(k=neighbor_ids)[0]
-                    ngk_neighbor = int(wfn.ngk_valid(k=neighbor_ids)[0])
-                    g_index, g_valid = build_g_wrap_lookup(
-                        g_neighbor, g_center, wrap,
-                        ngk_neighbor=ngk_neighbor, ngk_center=ngk_center)
+                c_idx_dev = device_put_process_local(
+                    np.arange(n_c_tile, dtype=np.int32), rep_sharding)
+                neigh_idx_dev = device_put_process_local(neigh_idx_np, rep_sharding)
+                g_idx_dev = device_put_process_local(g_idx_np, rep_sharding)
+                g_val_dev = device_put_process_local(g_val_np, rep_sharding)
+                c_chunk = max(1, group_size // nd)
+                for c0 in range(0, n_c_tile, c_chunk):
+                    c1 = min(n_c_tile, c0 + c_chunk)
+                    raw_chunk = scan_overlaps(
+                        center_tile, neighbor_tile,
+                        c_idx_dev[c0:c1], neigh_idx_dev[c0:c1],
+                        g_idx_dev[c0:c1], g_val_dev[c0:c1])
+                    n_edges = int(raw_chunk.shape[0])
+                    for e0 in range(0, n_edges, group_size):
+                        e1 = min(n_edges, e0 + group_size)
+                        sub = (raw_chunk if (e0 == 0 and e1 == n_edges)
+                               else raw_chunk[e0:e1])
+                        link_chunk, val_chunk = polar_plan.batched(sub)
+                        solved_chunks.append(link_chunk)
+                        solved_edges[0] += int(link_chunk.shape[0])
+                        sv_chunks.append(val_chunk[:, :nb])
+                del c_idx_dev, neigh_idx_dev, g_idx_dev, g_val_dev
+            else:
+                for ik_irr in range(t0, t1):
+                    center_full = int(source_full[ik_irr])
+                    center_ids = (IBZRows((ik_irr,)) if reduced else [center_full])
+                    center_x = center_on_x(center_tile if n_c_tile == 1
+                                           else row(center_tile, np.int32(ik_irr - t0)))
+                    g_center = wfn.gvecs(k=center_ids)[0]
+                    ngk_center = int(wfn.ngk_valid(k=center_ids)[0])
 
-                    neighbor_xy = (
-                        row(neighbor_tile, np.int32(neighbor_at[neighbor_full]))
-                        if hold else wfn.load(
+                    for idir in range(nd):
+                        neighbor_full = int(source_plus[ik_irr, idir])
+                        neighbor_ids = [neighbor_full]
+                        wrap = g_wrap_for_step(
+                            sym.unfolded_kpts, center_full, neighbor_full,
+                            source_steps[idir], wfn.kgrid)
+                        wraps[ik_irr, idir] = wrap
+                        g_index, g_valid = lookup_g_wrap_indexed(
+                            _neighbor_g_index(neighbor_full),
+                            g_center, wrap, ngk_center=ngk_center)
+
+                        neighbor_xy = wfn.load(
                             bands=(0, nb), k=neighbor_ids,
-                            sharding=band_sphere_spec(), bispinor=bool(bispinor)))
-                    # WfnLoader owns the exact zero band pad.  distrib_la's
-                    # polar contract returns the canonical partial isometry
-                    # for those null directions; slicing the physical leading
-                    # block is therefore well-defined and does not perturb
-                    # the link.
-                    raw = overlap_kernel(center_x, neighbor_xy, g_index, g_valid)
-                    # Finish the contraction before releasing its spheres.
-                    # Only small overlap faces survive into the bounded
-                    # solve group.
-                    raw.block_until_ready()
-                    overlaps.append(raw)
-                    edge_ids.append((ik_irr, idir))
-                    del neighbor_xy
-                    if len(overlaps) == group_size:
-                        flush()
-                del center_x
+                            sharding=band_sphere_spec(), bispinor=bool(bispinor))
+                        # WfnLoader owns the exact zero band pad.  distrib_la's
+                        # polar contract returns the canonical partial isometry
+                        # for those null directions; slicing the physical leading
+                        # block is therefore well-defined and does not perturb
+                        # the link.
+                        raw = overlap_kernel(center_x, neighbor_xy, g_index, g_valid)
+                        # Finish the contraction before releasing its spheres
+                        # on the per-k fallback (hold=False).
+                        if not hold:
+                            raw.block_until_ready()
+                        overlaps.append(raw)
+                        del neighbor_xy
+                        if len(overlaps) == group_size:
+                            flush()
+                    del center_x
             del center_tile, neighbor_tile
             # The tile's last solve group closes with the tile, so the tile
             # is one hyperslab: polar batches are independent matrices.
@@ -729,7 +859,7 @@ def _write_link_stage(
             raise AssertionError(
                 f"parallel-transport links: {written[0]} of {nrk} centres written")
         singular_values_device = (
-            jnp.stack(singular_values).reshape(nrk, nd, nb) if nd
+            jnp.concatenate(sv_chunks, axis=0).reshape(nrk, nd, nb) if nd
             else jnp.zeros((nrk, 0, nb), dtype=jnp.float64))
         singular_values_device = jax.lax.with_sharding_constraint(
             singular_values_device, NamedSharding(mesh, P()))
@@ -756,7 +886,8 @@ def _write_connection_stage(
     source_steps: np.ndarray,
     directed_edge_orbit_table,
     apply_band_matrix_symmetry,
-) -> None:
+    return_links_state: bool = False,
+):
     """Read compact links, unfold through SymMaps, and write A once."""
     nb = int(nbands)
     nb_storage = band_storage_extent(mesh, nb)
@@ -858,11 +989,11 @@ def _write_connection_stage(
                 "gw.qsgw_head.reduced_covector_to_cartesian; merge the QSGW "
                 "head service lane") from exc
 
-        @jax.jit
+        @partial(jax.jit, out_shardings=block_sharding)
         def _to_cart(A):
             out = reduced_covector_to_cartesian(A, reciprocal)
-            out = 0.5 * (out + jnp.swapaxes(jnp.conj(out), -1, -2))
-            return jax.lax.with_sharding_constraint(out, block_sharding)
+            out = jax.lax.with_sharding_constraint(out, block_sharding)
+            return 0.5 * (out + _sharded_dagger(out, mesh))
 
         connection_cart = _to_cart(connection_reduced)
         # NEVER STAMP ``connection_complete = 1`` OVER AN ALL-ZERO BLOCK.
@@ -908,6 +1039,10 @@ def _write_connection_stage(
             io.write_attr("directed_edge_reverse", table["reverse"])
             io.write_attr("directed_edge_antiunitary", table["antiunitary"])
         io.write_attr("connection_complete", np.int32(1))
+    if return_links_state:
+        links_padded = _add_pad_identity_links(full_links, nb, mesh)
+        return links_padded, np.asarray(full_plus, dtype=np.int64), position
+    return None
 
 
 def write_parallel_transport_artifact(
@@ -921,7 +1056,8 @@ def write_parallel_transport_artifact(
     batched_route: str,
     eigh_backend: str,
     rcond: float = 1.0e-10,
-) -> None:
+    return_links_state: bool = False,
+):
     """Append streamed links and the full-BZ connection to an initialized file.
 
     ``batched_route`` and ``eigh_backend`` are the deck's ``linalg``
@@ -966,12 +1102,13 @@ def write_parallel_transport_artifact(
     full_plus, source_full, source_steps = _write_link_stage(
         str(path), wfn=wfn, sym=sym, mesh=mesh, nbands=int(nbands),
         bispinor=bool(bispinor), polar_plan=polar_plan)
-    _write_connection_stage(
+    return _write_connection_stage(
         str(path), wfn=wfn, sym=sym, mesh=mesh, nbands=int(nbands),
         full_plus=full_plus, source_full=source_full,
         source_steps=source_steps,
         directed_edge_orbit_table=edge_table,
-        apply_band_matrix_symmetry=apply_symmetry)
+        apply_band_matrix_symmetry=apply_symmetry,
+        return_links_state=return_links_state)
 
 
 def _dagger(matrices):
@@ -1052,12 +1189,13 @@ def _sharded_identity_stack(n_lines: int, nb: int, dtype, mesh):
         out_specs=P(None, "x", "y"), check_vma=False))()
 
 
-def _sharded_dagger(A, mesh):
-    """Conjugate-transpose ``(L, nb, nb)`` staying at ``P(None, 'x', 'y')``."""
+@lru_cache(maxsize=None)
+def _sharded_dagger_kernel(mesh, ndim: int, nb: int):
+    """Cached P2P ``ppermute`` conjugate-transpose for ``(..., nb, nb)`` on ``P(..., 'x', 'y')``."""
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
-    nb = int(A.shape[-1])
-    line_sharding = NamedSharding(mesh, P(None, "x", "y"))
-    if px == py and nb % px == 0:
+    spec = P(*(None,) * (int(ndim) - 2), "x", "y")
+    sharding = NamedSharding(mesh, spec)
+    if px == py and int(nb) % px == 0:
         perm = ([(y * px + x, x * px + y) for x in range(px) for y in range(px)]
                 if px > 1 else None)
 
@@ -1066,9 +1204,48 @@ def _sharded_dagger(A, mesh):
             return jnp.swapaxes(jnp.conj(a_t), -1, -2)
 
         return jax.jit(jax.shard_map(
-            _dag, mesh=mesh, in_specs=P(None, "x", "y"),
-            out_specs=P(None, "x", "y"), check_vma=False))(A)
-    return jax.jit(_dagger, out_shardings=line_sharding)(A)
+            _dag, mesh=mesh, in_specs=spec, out_specs=spec, check_vma=False))
+    return jax.jit(_dagger, out_shardings=sharding)
+
+
+def _sharded_dagger(A, mesh):
+    """Conjugate-transpose ``(..., nb, nb)`` staying at ``P(..., 'x', 'y')``."""
+    return _sharded_dagger_kernel(mesh, int(A.ndim), int(A.shape[-1]))(A)
+
+
+@lru_cache(maxsize=None)
+def _add_pad_identity_kernel(mesh, nb_storage: int):
+    """Add identity on pad diagonal ``[nb, nb_storage)`` inside 2D ``shard_map``."""
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    nbx, nby = int(nb_storage) // px, int(nb_storage) // py
+
+    def _add_loc(links_loc, nb_s):
+        m_idx = jax.lax.axis_index("x") * nbx + jnp.arange(nbx, dtype=jnp.int32)
+        n_idx = jax.lax.axis_index("y") * nby + jnp.arange(nby, dtype=jnp.int32)
+        pad_diag = ((m_idx >= nb_s)[:, None] & (m_idx[:, None] == n_idx[None, :]))[None, None]
+        return links_loc + pad_diag.astype(links_loc.dtype)
+
+    return jax.jit(jax.shard_map(
+        _add_loc, mesh=mesh,
+        in_specs=(P(None, None, "x", "y"), P()),
+        out_specs=P(None, None, "x", "y"),
+        check_vma=False))
+
+
+def _add_pad_identity_links(links, nb_logical: int, mesh):
+    """Set pad diagonal ``[nb_logical, nb_storage)`` to 1 without replicated ``nb^2`` arrays."""
+    nb_storage = int(links.shape[-1])
+    nb = int(nb_logical)
+    if nb_storage <= nb:
+        return links
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    if nb_storage % px == 0 and nb_storage % py == 0:
+        from common.collectives import device_put_process_local
+        nb_dev = device_put_process_local(np.int32(nb), NamedSharding(mesh, P()))
+        return _add_pad_identity_kernel(mesh, nb_storage)(links, nb_dev)
+    idx = jnp.arange(nb_storage, dtype=jnp.int32)
+    pad_diag = ((idx >= nb)[:, None] & (idx[:, None] == idx[None, :]))[None, None]
+    return links + pad_diag.astype(links.dtype)
 
 
 def transported_frame(
@@ -1228,45 +1405,126 @@ def head_velocity_set(occupations_kn, tol: float = 1.0e-10):
     return transition | (diagonal & partial[:, :, None])
 
 
+@lru_cache(maxsize=None)
+def _zero_past_judged_kernel(mesh, nb: int):
+    """Cached 2D ``shard_map`` kernel zeroing rows/cols ``>= judged``."""
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    nbx, nby = int(nb) // px, int(nb) // py
+
+    def _mask_loc(a, judged_s):
+        m_idx = jax.lax.axis_index("x") * nbx + jnp.arange(nbx, dtype=jnp.int32)
+        n_idx = jax.lax.axis_index("y") * nby + jnp.arange(nby, dtype=jnp.int32)
+        keep = ((m_idx < judged_s)[:, None] & (n_idx < judged_s)[None, :])[None, None]
+        return jnp.where(keep, a, 0.0)
+
+    return jax.jit(jax.shard_map(
+        _mask_loc, mesh=mesh,
+        in_specs=(P(None, None, "x", "y"), P()),
+        out_specs=P(None, None, "x", "y"),
+        check_vma=False))
+
+
 def _zero_past_judged_sharded(arr, judged: int, *, mesh):
     """Zero rows/cols ``>= judged`` inside a 2D ``shard_map`` (no ``(nb, nb)`` bool)."""
     nb = int(arr.shape[-1])
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
     if nb % px == 0 and nb % py == 0:
-        nbx, nby = nb // px, nb // py
-
-        def _mask_loc(a):
-            m_idx = jax.lax.axis_index("x") * nbx + jnp.arange(nbx, dtype=jnp.int32)
-            n_idx = jax.lax.axis_index("y") * nby + jnp.arange(nby, dtype=jnp.int32)
-            keep = ((m_idx < judged)[:, None] & (n_idx < judged)[None, :])[None, None]
-            return jnp.where(keep, a, 0.0)
-
-        return jax.jit(jax.shard_map(
-            _mask_loc, mesh=mesh,
-            in_specs=P(None, None, "x", "y"),
-            out_specs=P(None, None, "x", "y"),
-            check_vma=False))(arr)
+        from common.collectives import device_put_process_local
+        j_dev = device_put_process_local(np.int32(judged), NamedSharding(mesh, P()))
+        return _zero_past_judged_kernel(mesh, nb)(arr, j_dev)
     idx = jnp.arange(nb, dtype=jnp.int32)
     block = ((idx < judged)[:, None] & (idx < judged)[None, :])[None, None]
     return jnp.where(block, arr, 0.0)
 
 
-def _sharded_velocity_validation_stats(
-    reconstructed, exact, energies, occupations, *, mesh, tol: float = 1.0e-10,
-):
-    """Compute head-set, transition, and per-axis velocity metrics lazily inside ``shard_map``.
-
-    Never materializes any ``(nk, nb, nb)`` boolean or float64 mask: each rank
-    evaluates ``head_velocity_set`` and ``transition`` on the fly from ``(nk, nb)``
-    ``energies`` / ``occupations`` over its own ``(nbx, nby)`` shard and reduces
-    only scalar sums + 3-element per-axis maxima via ``ordered_psum`` / ``pmax``.
-    """
+@lru_cache(maxsize=None)
+def _velocity_validation_stats_kernel(mesh, nb: int):
+    """Cached single-pass ``shard_map`` for head, transition, per-axis, and entrywise stats."""
     from lxkit import ordered_psum
 
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    nbx, nby = int(nb) // px, int(nb) // py
+
+    def _local(rec_loc, ex_loc, en_rep, occ_rep, tol_s, atol_s, rtol_s):
+        m_idx = jax.lax.axis_index("x") * nbx + jnp.arange(nbx, dtype=jnp.int32)
+        n_idx = jax.lax.axis_index("y") * nby + jnp.arange(nby, dtype=jnp.int32)
+        f_m = jnp.take(occ_rep, m_idx, axis=1)  # (nk, nbx)
+        f_n = jnp.take(occ_rep, n_idx, axis=1)  # (nk, nby)
+        e_m = jnp.take(en_rep, m_idx, axis=1)   # (nk, nbx)
+        e_n = jnp.take(en_rep, n_idx, axis=1)   # (nk, nby)
+
+        diag = (m_idx[:, None] == n_idx[None, :])[None, :, :]          # (1, nbx, nby)
+        occ_diff = jnp.abs(f_m[:, :, None] - f_n[:, None, :]) > tol_s
+        partial_m = (f_m > tol_s) & (f_m < 1.0 - tol_s)
+        head_set = ((occ_diff & ~diag) | (diag & partial_m[:, :, None]))[None]
+
+        diff = rec_loc - ex_loc
+        err = jnp.abs(diff)
+        ex_abs = jnp.abs(ex_loc)
+        diff2 = err * err
+        ex2 = ex_abs * ex_abs
+        rec2 = jnp.real(jnp.conj(rec_loc) * rec_loc)
+
+        head_err2 = jnp.sum(jnp.where(head_set, diff2, 0.0))
+        head_ref2 = jnp.sum(jnp.where(head_set, ex2, 0.0))
+
+        delta_e = e_m[:, :, None] - e_n[:, None, :]
+        trans = ((delta_e > 0.0) & occ_diff)[None]
+        ex_norm2 = jnp.sum(jnp.where(trans, ex2, 0.0))
+        rec_norm2 = jnp.sum(jnp.where(trans, rec2, 0.0))
+        trans_err2 = jnp.sum(jnp.where(trans, diff2, 0.0))
+        ovlp = jnp.sum(jnp.where(trans, jnp.conj(ex_loc) * rec_loc, 0.0 + 0.0j))
+
+        max_err_ax = jnp.max(err.reshape(3, -1), axis=1)
+        max_ex_ax = jnp.max(ex_abs.reshape(3, -1), axis=1)
+        max_abs = jnp.max(max_err_ax)
+        max_rel = jnp.max(err / jnp.maximum(ex_abs, atol_s))
+        max_diag = jnp.max(jnp.where(diag[None], err, 0.0))
+        max_off = jnp.max(jnp.where(~diag[None], err, 0.0))
+        entry_fail = jnp.any(err > atol_s + rtol_s * ex_abs).astype(jnp.float64)
+
+        sums_loc = jnp.stack([
+            head_err2, head_ref2, ex_norm2, rec_norm2, trans_err2,
+            jnp.real(ovlp), jnp.imag(ovlp),
+        ])
+        maxs_loc = jnp.concatenate([
+            max_err_ax, max_ex_ax,
+            jnp.stack([max_abs, max_rel, max_diag, max_off, entry_fail]),
+        ])
+        if px * py > 1:
+            axes = ("x", "y")
+            sums = ordered_psum(sums_loc, axes)
+            maxs = jax.lax.pmax(maxs_loc, axes)
+        else:
+            sums = sums_loc
+            maxs = maxs_loc
+        return sums, maxs
+
+    return jax.jit(jax.shard_map(
+        _local, mesh=mesh,
+        in_specs=(P(None, None, "x", "y"), P(None, None, "x", "y"),
+                  P(), P(), P(), P(), P()),
+        out_specs=(P(), P()),
+        check_vma=False))
+
+
+def _sharded_velocity_validation_stats(
+    reconstructed, exact, energies, occupations, *, mesh, tol: float = 1.0e-10,
+    include_entrywise: bool = False, atol: float = 0.0, rtol: float = 0.0,
+):
+    """Compute head-set, transition, per-axis (and optionally entrywise) metrics lazily inside ``shard_map``.
+
+    Never materializes any ``(nk, nb, nb)`` boolean or float64 mask or
+    replicated ``np.eye(nb)``: each rank evaluates masks on the fly over its
+    own ``(nbx, nby)`` shard and reduces only packed scalars via one
+    ``ordered_psum`` and one ``pmax``.
+    """
     nb = int(reconstructed.shape[-1])
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
     if nb % px == 0 and nb % py == 0:
-        from common.collectives import gather_to_host, replicate_to_mesh
+        from common.collectives import device_put_process_local, gather_to_host, replicate_to_mesh
+
+        rep = NamedSharding(mesh, P())
 
         def _rep(x):
             if isinstance(x, jax.Array):
@@ -1278,91 +1536,64 @@ def _sharded_velocity_validation_stats(
 
         en_rep_in = _rep(energies)
         occ_rep_in = _rep(occupations)
-        nbx, nby = nb // px, nb // py
+        tol_dev = device_put_process_local(np.float64(tol), rep)
+        atol_dev = device_put_process_local(np.float64(max(float(atol), 1.0e-300) if not include_entrywise else float(atol)), rep)
+        rtol_dev = device_put_process_local(np.float64(rtol), rep)
 
-        def _local(rec_loc, ex_loc, en_rep, occ_rep):
-            m_idx = jax.lax.axis_index("x") * nbx + jnp.arange(nbx, dtype=jnp.int32)
-            n_idx = jax.lax.axis_index("y") * nby + jnp.arange(nby, dtype=jnp.int32)
-            f_m = jnp.take(occ_rep, m_idx, axis=1)  # (nk, nbx)
-            f_n = jnp.take(occ_rep, n_idx, axis=1)  # (nk, nby)
-            e_m = jnp.take(en_rep, m_idx, axis=1)   # (nk, nbx)
-            e_n = jnp.take(en_rep, n_idx, axis=1)   # (nk, nby)
-
-            diag = (m_idx[:, None] == n_idx[None, :])[None, :, :]          # (1, nbx, nby)
-            occ_diff = jnp.abs(f_m[:, :, None] - f_n[:, None, :]) > tol
-            partial_m = (f_m > tol) & (f_m < 1.0 - tol)
-            head_set = ((occ_diff & ~diag) | (diag & partial_m[:, :, None]))[None]
-
-            diff = rec_loc - ex_loc
-            diff2 = jnp.abs(diff) ** 2
-            ex2 = jnp.abs(ex_loc) ** 2
-            rec2 = jnp.abs(rec_loc) ** 2
-
-            head_err2 = jnp.sum(jnp.where(head_set, diff2, 0.0))
-            head_ref2 = jnp.sum(jnp.where(head_set, ex2, 0.0))
-
-            delta_e = e_m[:, :, None] - e_n[:, None, :]
-            trans = ((delta_e > 0.0) & occ_diff)[None]
-            ex_norm2 = jnp.sum(jnp.where(trans, ex2, 0.0))
-            rec_norm2 = jnp.sum(jnp.where(trans, rec2, 0.0))
-            trans_err2 = jnp.sum(jnp.where(trans, diff2, 0.0))
-            ovlp = jnp.sum(jnp.where(trans, jnp.conj(ex_loc) * rec_loc, 0.0 + 0.0j))
-
-            max_err_ax = jnp.max(jnp.abs(diff).reshape(3, -1), axis=1)
-            max_ex_ax = jnp.max(jnp.abs(ex_loc).reshape(3, -1), axis=1)
-
-            if px * py > 1:
-                axes = ("x", "y")
-                packed_re = ordered_psum(
-                    jnp.stack([head_err2, head_ref2, ex_norm2, rec_norm2, trans_err2]),
-                    axes)
-                ovlp = ordered_psum(ovlp, axes)
-                max_err_ax = jax.lax.pmax(max_err_ax, axes)
-                max_ex_ax = jax.lax.pmax(max_ex_ax, axes)
-            else:
-                packed_re = jnp.stack([head_err2, head_ref2, ex_norm2, rec_norm2, trans_err2])
-            return packed_re, ovlp, max_err_ax, max_ex_ax
-
-        packed_re, overlap_sum, max_err_ax, max_ex_ax = jax.jit(jax.shard_map(
-            _local, mesh=mesh,
-            in_specs=(P(None, None, "x", "y"), P(None, None, "x", "y"), P(), P()),
-            out_specs=(P(), P(), P(), P()),
-            check_vma=False))(reconstructed, exact, en_rep_in, occ_rep_in)
-        head_err2, head_ref2, ex_norm2, rec_norm2, trans_err2 = (
-            packed_re[0], packed_re[1], packed_re[2], packed_re[3], packed_re[4])
+        sums, maxs = _velocity_validation_stats_kernel(mesh, nb)(
+            reconstructed, exact, en_rep_in, occ_rep_in,
+            tol_dev, atol_dev, rtol_dev)
+        head_err2, head_ref2, ex_norm2, rec_norm2, trans_err2, ov_re, ov_im = (
+            sums[0], sums[1], sums[2], sums[3], sums[4], sums[5], sums[6])
+        max_err_ax = maxs[:3]
+        max_ex_ax = maxs[3:6]
         head_set_rel = jnp.sqrt(head_err2 / jnp.maximum(head_ref2, 1.0e-60))
         exact_norm = jnp.sqrt(ex_norm2)
         reconstructed_norm = jnp.sqrt(rec_norm2)
         transition_error = jnp.sqrt(trans_err2)
-        overlap = overlap_sum / jnp.maximum(
-            exact_norm * reconstructed_norm, jnp.asarray(1.0e-30))
-        return (
+        denom = jnp.maximum(exact_norm * reconstructed_norm, jnp.asarray(1.0e-30))
+        out6 = (
             head_set_rel, max_err_ax, max_ex_ax,
             transition_error / jnp.maximum(exact_norm, 1.0e-30),
-            jnp.real(overlap), jnp.imag(overlap),
+            ov_re / denom, ov_im / denom,
         )
+        if not include_entrywise:
+            return out6
+        return out6 + (maxs[6], maxs[7], maxs[8], maxs[9], maxs[10] == 0.0)
 
     # Fallback for tiny unpadded non-divisible unit tests.
     head_set = head_velocity_set(occupations, tol=tol)[None]
-    head_set_rel = jnp.sqrt(
-        ordered_sum(jnp.where(head_set, jnp.abs(reconstructed - exact) ** 2, 0.0))
-        / jnp.maximum(ordered_sum(jnp.where(head_set, jnp.abs(exact) ** 2, 0.0)),
-                      1.0e-60))
     axis_error = jnp.abs(reconstructed - exact)
+    ex_abs = jnp.abs(exact)
+    head_set_rel = jnp.sqrt(
+        ordered_sum(jnp.where(head_set, axis_error ** 2, 0.0))
+        / jnp.maximum(ordered_sum(jnp.where(head_set, ex_abs ** 2, 0.0)),
+                      1.0e-60))
     max_abs_by_axis_dev = jnp.max(axis_error.reshape(3, -1), axis=1)
-    exact_max_by_axis_dev = jnp.max(jnp.abs(exact).reshape(3, -1), axis=1)
+    exact_max_by_axis_dev = jnp.max(ex_abs.reshape(3, -1), axis=1)
     delta_e = energies[:, :, None] - energies[:, None, :]
     occupation_difference = occupations[:, None, :] - occupations[:, :, None]
     transition = ((delta_e > 0.0) & (jnp.abs(occupation_difference) > tol))[None]
-    exact_norm = jnp.sqrt(ordered_sum(jnp.where(transition, jnp.abs(exact) ** 2, 0.0)))
+    exact_norm = jnp.sqrt(ordered_sum(jnp.where(transition, ex_abs ** 2, 0.0)))
     reconstructed_norm = jnp.sqrt(ordered_sum(jnp.where(transition, jnp.abs(reconstructed) ** 2, 0.0)))
-    transition_error = jnp.sqrt(ordered_sum(jnp.where(transition, jnp.abs(reconstructed - exact) ** 2, 0.0)))
+    transition_error = jnp.sqrt(ordered_sum(jnp.where(transition, axis_error ** 2, 0.0)))
     overlap = ordered_sum(jnp.where(transition, jnp.conj(exact) * reconstructed, 0.0 + 0.0j))
     overlap = overlap / jnp.maximum(exact_norm * reconstructed_norm, jnp.asarray(1.0e-30))
-    return (
+    out6 = (
         head_set_rel, max_abs_by_axis_dev, exact_max_by_axis_dev,
         transition_error / jnp.maximum(exact_norm, 1.0e-30),
         jnp.real(overlap), jnp.imag(overlap),
+    )
+    if not include_entrywise:
+        return out6
+    idx = jnp.arange(nb, dtype=jnp.int32)
+    diag = (idx[:, None] == idx[None, :])[None, None]
+    return out6 + (
+        jnp.max(axis_error),
+        jnp.max(axis_error / jnp.maximum(ex_abs, float(atol))),
+        jnp.max(jnp.where(diag, axis_error, 0.0)),
+        jnp.max(jnp.where(~diag, axis_error, 0.0)),
+        jnp.all(axis_error <= float(atol) + float(rtol) * ex_abs),
     )
 
 
@@ -1447,44 +1678,60 @@ def complete_velocity_validation(
         raise ValueError(
             f"forward_neighbors must be ({nk}, {nd}); got {plus.shape}")
     band_matmul = make_distributed_band_matmul(mesh, n_batch_axes=1)
+    block_sharding = NamedSharding(mesh, P(None, None, "x", "y"))
     H = _diagonal_hamiltonian_fn(mesh, links.dtype)(
         energies.astype(links.real.dtype))
     orders = link_stencil_orders(grid)
-    reduced = link_covariant_derivative(
-        H, links, plus, stencil, band_matmul=band_matmul,
-        collapsed_position=collapsed_position)
-    reconstructed = reduced_covector_to_cartesian(reduced, reciprocal)
+
+    @partial(jax.jit, out_shardings=block_sharding)
+    def _covariant_velocity_cart(h_mat, lnks, pos):
+        red = link_covariant_derivative(
+            h_mat, lnks, plus, stencil, band_matmul=band_matmul,
+            collapsed_position=pos)
+        return reduced_covector_to_cartesian(red, reciprocal)
+
+    reconstructed = _covariant_velocity_cart(H, links, collapsed_position)
     outer_reconstructed = reconstructed
     judged = int(nb if head_nbands is None else head_nbands)
     if not 0 < judged <= nb:
         raise ValueError(f"head_nbands={judged} outside the artifact's {nb} bands")
     if judged < nb:
         # The head block only: rows and columns past the head are zeroed inside
-        # a 2D shard_map (no replicated (nb, nb) bool mask).
+        # a cached 2D shard_map (no replicated (nb, nb) bool mask).
         reconstructed = _zero_past_judged_sharded(reconstructed, judged, mesh=mesh)
         exact = _zero_past_judged_sharded(exact, judged, mesh=mesh)
 
-    metrics = _velocity_error_metrics(
-        reconstructed, exact, atol=float(atol), rtol=float(rtol))
-    metrics["band_stop"] = judged
-    metrics["entrywise_passed"] = bool(metrics["passed"])
-    metrics["stencil_orders"] = tuple(int(o) for o in orders)
-    metrics["link_directions"] = int(stencil.ndir)
-    # Lazily evaluate head_velocity_set and transition masks inside shard_map
-    # from (nk, nb) energies & occupations (zero (nk, nb, nb) mask allocation).
+    # Lazily evaluate entrywise, head_velocity_set, transition, and per-axis
+    # metrics in ONE cached shard_map pass (zero replicated np.eye(nb) or
+    # (nk, nb, nb) mask allocations, and one single device_get sync).
     (head_set_rel_h, max_abs_by_axis_h, exact_max_by_axis_h,
-     trans_rel_h, overlap_re_h, overlap_im_h) = jax.device_get(
+     trans_rel_h, overlap_re_h, overlap_im_h,
+     max_abs_h, max_rel_h, max_diag_h, max_off_h, entry_passed_h) = jax.device_get(
         _sharded_velocity_validation_stats(
             reconstructed, exact, energies, occupations,
-            mesh=mesh, tol=1.0e-10))
-    metrics["head_set_relative_l2"] = float(head_set_rel_h)
-    metrics["max_abs_by_axis"] = tuple(float(v) for v in max_abs_by_axis_h)
-    metrics["exact_max_abs_by_axis"] = tuple(float(v) for v in exact_max_by_axis_h)
+            mesh=mesh, tol=1.0e-10,
+            include_entrywise=True, atol=float(atol), rtol=float(rtol)))
+    metrics: dict[str, object] = {
+        "passed": bool(entry_passed_h),
+        "atol": float(atol),
+        "rtol": float(rtol),
+        "max_abs": float(max_abs_h),
+        "max_rel": float(max_rel_h),
+        "max_abs_diagonal": float(max_diag_h),
+        "max_abs_offdiagonal": float(max_off_h),
+        "band_stop": judged,
+        "entrywise_passed": bool(entry_passed_h),
+        "stencil_orders": tuple(int(o) for o in orders),
+        "link_directions": int(stencil.ndir),
+        "head_set_relative_l2": float(head_set_rel_h),
+        "max_abs_by_axis": tuple(float(v) for v in max_abs_by_axis_h),
+        "exact_max_abs_by_axis": tuple(float(v) for v in exact_max_by_axis_h),
+        "transition_relative_l2": float(trans_rel_h),
+        "transition_overlap_real": float(overlap_re_h),
+        "transition_overlap_imag": float(overlap_im_h),
+    }
     for name, value in zip("xyz", metrics["max_abs_by_axis"]):
         metrics[f"max_abs_axis_{name}"] = float(value)
-    metrics["transition_relative_l2"] = float(trans_rel_h)
-    metrics["transition_overlap_real"] = float(overlap_re_h)
-    metrics["transition_overlap_imag"] = float(overlap_im_h)
 
     response_kwargs = dict(
         mesh=mesh,
@@ -1543,7 +1790,7 @@ def complete_velocity_validation(
                       metrics["max_abs_by_axis"],
                       metrics["exact_max_abs_by_axis"],
                       metrics["head_response_ratio_by_axis"])))
-    if blocks:
+    if blocks and log.isEnabledFor(logging.DEBUG):
         metrics["blocks"] = _block_scoped_metrics(
             outer_reconstructed, jnp.asarray(velocity_exact_cart), blocks,
             atol=float(atol), rtol=float(rtol))
@@ -1606,6 +1853,7 @@ def load_full_bz_links(
     nk: int,
     nb_storage: int,
     nb_logical: int,
+    nd: int | None = None,
 ):
     """Read the stored links and return them as ``(nd, nk, nb, nb)``.
 
@@ -1622,9 +1870,9 @@ def load_full_bz_links(
     source_full = np.asarray(io.read_slab(
         "source_full_ids", partition_spec=P(None), as_numpy=True))
     n_source = int(source_full.size)
-    nd = stored_link_steps(io).shape[0]
+    n_dir = int(stored_link_steps(io).shape[0]) if nd is None else int(nd)
     stored = io.read_slab(
-        LINKS_DATASET, shape=(n_source, nd, nb_storage, nb_storage),
+        LINKS_DATASET, shape=(n_source, n_dir, nb_storage, nb_storage),
         partition_spec=block_spec)
     if n_source == nk:
         links = jnp.moveaxis(stored, 1, 0)
@@ -1660,10 +1908,7 @@ def load_full_bz_links(
         # The stored pad block is zero.  Identity links make a pad operator
         # exactly inert under finite-link transport without changing any
         # logical row or column.
-        pad = np.zeros((nb_storage, nb_storage), dtype=np.complex128)
-        rows = np.arange(nb, nb_storage)
-        pad[rows, rows] = 1.0
-        links = links + pad[None, None]
+        links = _add_pad_identity_links(links, nb, mesh)
     return links
 
 
@@ -1710,6 +1955,9 @@ def validate_parallel_transport_artifact(
     rtol: float,
     scope_blocks=None,
     head_nbands=None,
+    preloaded_links_state=None,
+    preloaded_energies=None,
+    preloaded_occupations=None,
 ) -> dict[str, object]:
     """Read the artifact through SlabIO and execute its mandatory gate."""
     nb = int(nbands)
@@ -1721,32 +1969,42 @@ def validate_parallel_transport_artifact(
             VELOCITY_DFT_DATASET,
             shape=(3, nk, nb_storage, nb_storage),
             partition_spec=P(None, None, "x", "y"))
-        energies = io.read_slab(
-            ENERGIES_DATASET,
-            shape=(nk, nb_storage),
-            partition_spec=P(None, ("x", "y")))
-        occupations = io.read_slab(
-            OCCUPATIONS_DATASET,
-            shape=(nk, nb_storage),
-            partition_spec=P(None, ("x", "y")))
-        forward_neighbors = np.asarray(io.read_slab(
-            "full_forward_neighbors",
-            shape=(nk, stored_link_steps(io).shape[0]),
-            partition_spec=P(None, None), as_numpy=True), dtype=np.int64)
-        links = load_full_bz_links(
-            io, mesh=mesh, nk=nk, nb_storage=nb_storage,
-            nb_logical=nb)
-        collapsed_position = None
-        if collapsed_axes(grid):
-            collapsed_position = io.read_slab(
-                COLLAPSED_POSITION_DATASET,
-                shape=(3, nk, nb_storage, nb_storage),
-                partition_spec=P(None, None, "x", "y"))
+        if preloaded_energies is not None and preloaded_occupations is not None:
+            energies = preloaded_energies
+            occupations = preloaded_occupations
+        else:
+            energies = io.read_slab(
+                ENERGIES_DATASET,
+                shape=(nk, nb_storage),
+                partition_spec=P(None, ("x", "y")))
+            occupations = io.read_slab(
+                OCCUPATIONS_DATASET,
+                shape=(nk, nb_storage),
+                partition_spec=P(None, ("x", "y")))
+        if preloaded_links_state is not None:
+            links, forward_neighbors, collapsed_position = preloaded_links_state
+        else:
+            nd = int(stored_link_steps(io).shape[0])
+            forward_neighbors = np.asarray(io.read_slab(
+                "full_forward_neighbors",
+                shape=(nk, nd),
+                partition_spec=P(None, None), as_numpy=True), dtype=np.int64)
+            links = load_full_bz_links(
+                io, mesh=mesh, nk=nk, nb_storage=nb_storage,
+                nb_logical=nb, nd=nd)
+            collapsed_position = None
+            if collapsed_axes(grid):
+                collapsed_position = io.read_slab(
+                    COLLAPSED_POSITION_DATASET,
+                    shape=(3, nk, nb_storage, nb_storage),
+                    partition_spec=P(None, None, "x", "y"))
     if nb <= 0 or nb > int(np.shape(energies)[1]):
         raise ValueError(
             f"nbands={nb} outside SlabIO energy extent {np.shape(energies)[1]}")
     if scope_blocks is None:
-        scope_blocks = tuple(range(8, nb, 8)) + (nb,)
+        scope_blocks = (
+            tuple(range(8, nb, 8)) + (nb,)
+            if log.isEnabledFor(logging.DEBUG) else ())
     return complete_velocity_validation(
         path, mesh=mesh, kgrid=grid, bvec_cart=bvec_cart,
         energies_full=energies,
@@ -1772,19 +2030,25 @@ def _velocity_error_metrics(
         raise ValueError(
             f"reconstructed/exact shapes differ: {reconstructed.shape} "
             f"vs {exact.shape}")
-    error = jnp.abs(reconstructed - exact)
-    scale = jnp.maximum(jnp.abs(exact), float(atol))
-    relative = error / scale
-    nband = exact.shape[-1]
-    diagonal = np.eye(nband, dtype=bool)[None, None, :, :]
-    off_diagonal = ~diagonal
-    max_abs_h, max_rel_h, max_diag_h, max_off_h, passed_h = jax.device_get((
-        jnp.max(error),
-        jnp.max(relative),
-        jnp.max(jnp.where(diagonal, error, 0.0)),
-        jnp.max(jnp.where(off_diagonal, error, 0.0)),
-        jnp.all(error <= float(atol) + float(rtol) * jnp.abs(exact)),
-    ))
+
+    @jax.jit
+    def _reduce(rec, ex):
+        error = jnp.abs(rec - ex)
+        ex_abs = jnp.abs(ex)
+        scale = jnp.maximum(ex_abs, float(atol))
+        relative = error / scale
+        idx = jnp.arange(ex.shape[-1], dtype=jnp.int32)
+        diagonal = (idx[:, None] == idx[None, :])[None, None]
+        return (
+            jnp.max(error),
+            jnp.max(relative),
+            jnp.max(jnp.where(diagonal, error, 0.0)),
+            jnp.max(jnp.where(~diagonal, error, 0.0)),
+            jnp.all(error <= float(atol) + float(rtol) * ex_abs),
+        )
+
+    max_abs_h, max_rel_h, max_diag_h, max_off_h, passed_h = jax.device_get(
+        _reduce(reconstructed, exact))
     return {
         "passed": bool(passed_h),
         "atol": float(atol),
@@ -2070,15 +2334,26 @@ def complete_parallel_transport(path, *, wfn, sym, mesh, nbands, bispinor,
         log.info(f"\nWrote DFT-velocity-only parallel-transport data to {path}")
         return
     with timing.section("parallel_transport_links"):
-        write_parallel_transport_artifact(
+        links_state = write_parallel_transport_artifact(
             path, wfn=wfn, sym=sym, mesh=mesh, nbands=nbands,
             bispinor=bispinor, batched_route=batched_route,
-            eigh_backend=eigh_backend, rcond=rcond)
+            eigh_backend=eigh_backend, rcond=rcond,
+            return_links_state=True)
     with timing.section("parallel_transport_validation"):
+        nb_int = int(nbands)
+        nb_storage = band_storage_extent(mesh, nb_int)
+        en_np, occ_np = _full_band_tables(wfn, sym, nb_int)
+        if nb_storage > nb_int:
+            en_np = np.pad(en_np, ((0, 0), (0, nb_storage - nb_int)))
+            occ_np = np.pad(occ_np, ((0, 0), (0, nb_storage - nb_int)))
         metrics = validate_parallel_transport_artifact(
             path, mesh=mesh, kgrid=wfn.kgrid, nbands=nbands,
             bvec_cart=np.asarray(wfn.bvec) * float(wfn.blat),
-            atol=atol, rtol=rtol, head_nbands=head_nbands)
+            atol=atol, rtol=rtol, head_nbands=head_nbands,
+            preloaded_links_state=links_state,
+            preloaded_energies=en_np,
+            preloaded_occupations=occ_np)
+    del links_state
     verdict = "within rtol" if metrics["passed"] else "above rtol (diagnostic)"
     log.info(f"  DFT covariant-velocity reconstruction: {verdict}; "
              f"max_abs={metrics['max_abs']:.6e}, "

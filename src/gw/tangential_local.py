@@ -791,6 +791,130 @@ def host_tree(tree):
     return read(tree)
 
 
+_LOCAL_PRECOMPILED_AHEAD: set = set()
+
+
+def _local_compile_ahead_once(fn, *args):
+    """Deduplicated ``compile_ahead`` for batch-round programs."""
+    import jax
+    from common.jax_compile_cache import compile_ahead
+    sig = (fn, jax.tree.structure(args), tuple(
+        (tuple(x.shape), str(x.dtype), getattr(x, "sharding", None))
+        if hasattr(x, "shape") else x for x in jax.tree.leaves(args)))
+    if sig in _LOCAL_PRECOMPILED_AHEAD:
+        return None
+    _LOCAL_PRECOMPILED_AHEAD.add(sig)
+    return compile_ahead(fn, *args)
+
+
+def precompile_reduce_round_ahead(
+    slots: int, n: int, widths, infinity_width: int, n_infinity_panels: int, tables, *,
+    mesh_xy, native_eigh, ordered: bool, odd_moments: bool, keep_budget,
+    all_live: bool = False,
+):
+    """Overlap ``round_program`` and ``pack_round`` XLA compiles in parallel on helper threads."""
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    slots, n, infinity_width = int(slots), int(n), int(infinity_width)
+    extent = int(tables["extent"])
+    halves = int(tables["order"].shape[-1]) // extent
+    blocks = int(tables["blocks"])
+    F = extent * halves
+    side = int(tables["active"].shape[-1])
+    column_extent = tables["column_extent"]
+    widths_i = [int(w) for w in widths]
+    shapes = ((n, "complex128"),) * 3
+    key = (mesh_xy, "batch", slots, F, shapes)
+    S = jax.ShapeDtypeStruct
+    bsh = NamedSharding(mesh_xy, P(BATCH))
+    rep = NamedSharding(mesh_xy, P())
+    futs = []
+
+    # Launch the heaviest executable (round_program) first so it overlaps with
+    # pad_states and the smaller pack_round micro-programs.
+    budget = None if keep_budget is None else int(keep_budget)
+    prog = round_program(mesh_xy, native_eigh, bool(ordered), bool(odd_moments), budget,
+                         False, None, budget, bool(all_live))
+    inf_abs = tuple(
+        S((slots, n, infinity_width), jnp.complex128, sharding=bsh)
+        for _ in range(int(n_infinity_panels))
+    )
+    futs.append(_local_compile_ahead_once(
+        prog,
+        S((slots,), jnp.bool_, sharding=bsh),
+        S((slots, F), jnp.complex128, sharding=bsh),
+        S((slots, side), jnp.bool_, sharding=bsh),
+        S((slots, n, F), jnp.complex128, sharding=bsh),
+        S((slots, n, F), jnp.complex128, sharding=bsh),
+        S((slots, n, F), jnp.complex128, sharding=bsh),
+        inf_abs,
+    ))
+
+    futs.append(_local_compile_ahead_once(_pack_round_start(*key, halves)))
+    accs_abs = tuple(S((slots * F, 2 * n), jnp.float64, sharding=bsh) for _ in range(3))
+    state_abs = (
+        S((slots, halves), jnp.int32, sharding=bsh),
+        S((slots, F), jnp.complex128, sharding=bsh),
+        S((slots, F), jnp.bool_, sharding=bsh),
+    )
+    live_abs = S((slots,), jnp.bool_, sharding=bsh)
+    table_abs = S((len(tables["nodes"]),), jnp.complex128, sharding=rep)
+    idx_abs = S((), jnp.int32, sharding=rep)
+    top = max(widths_i + [infinity_width])
+    rungs = tuple(int(column_extent(c)) if c else 0 for c in range(top + 1))
+    for w in dict.fromkeys(widths_i):
+        ladder = rungs[:w + 1]
+        panels_abs = tuple(S((slots, n, w), jnp.complex128, sharding=bsh) for _ in range(3))
+        futs.append(_local_compile_ahead_once(
+            _pack_round_place(*key, w, halves, extent, ladder),
+            accs_abs, panels_abs, live_abs, state_abs, table_abs, idx_abs, idx_abs,
+        ))
+    infinity_ladder = rungs[:infinity_width + 1]
+    qi_abs = S((slots, n, infinity_width), jnp.complex128, sharding=bsh)
+    futs.append(_local_compile_ahead_once(
+        _pack_round_finish(*key, blocks, infinity_width, infinity_ladder),
+        accs_abs, state_abs, live_abs, qi_abs,
+    ))
+    return [f for f in futs if f is not None]
+
+
+def precompile_round_checks_ahead(
+    model, signed, qi, *, n_held: int, mesh_xy, native_eigh,
+    ordered: bool, all_live: bool = False,
+):
+    """Overlap ``round_checks`` XLA compile with Coulomb + held/moment HDF5 reads."""
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    slots, n = int(model[0].shape[0]), int(model[0].shape[1])
+    S = jax.ShapeDtypeStruct
+    bsh = NamedSharding(mesh_xy, P(BATCH))
+    rep = NamedSharding(mesh_xy, P())
+    prog = round_checks(mesh_xy, native_eigh, bool(ordered), bool(all_live))
+    model_abs = jax.tree.map(lambda a: S(a.shape, a.dtype, sharding=a.sharding), model)
+    signed_abs = jax.tree.map(lambda a: S(a.shape, a.dtype, sharding=a.sharding), signed)
+    mat_abs = S((slots, n, n), jnp.complex128, sharding=bsh)
+    held_abs = S((slots, int(n_held), n, n), jnp.complex128, sharding=bsh)
+    qi_abs = S(qi.shape, qi.dtype, sharding=qi.sharding)
+    return _local_compile_ahead_once(
+        prog,
+        S((slots,), jnp.bool_, sharding=bsh),
+        model_abs,
+        signed_abs,
+        mat_abs,
+        held_abs,
+        held_abs,
+        S((int(n_held),), jnp.complex128, sharding=rep),
+        S((), jnp.float64, sharding=rep),
+        mat_abs,
+        mat_abs,
+        qi_abs,
+    )
+
+
 def reduce_round(states, infinity, tables, *, real, mesh_xy, native_eigh, ordered, odd_moments, keep_budget,
                  retain_span=False, gram_keep=None, beside=None, all_live=False):
     """Run ``round_program`` on one round: host tables in, round-order results out.

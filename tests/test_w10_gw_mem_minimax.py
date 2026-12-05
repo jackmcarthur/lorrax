@@ -133,17 +133,17 @@ def test_w10_thresholds_and_cache_caps():
     from gw import w_isdf
     from gw.response_pencil import _HOST_PENCIL_MAX_SIZE, _bucket_extent, DevicePencils
 
-    assert _SUBSPACE_EIGH_MIN_N == 512
+    assert _SUBSPACE_EIGH_MIN_N == 4096
     assert "len(_CHARGE_KCONV) >= 4" in inspect.getsource(w_isdf._charge_window_kconv)
-    assert _HOST_PENCIL_MAX_SIZE == 768
+    assert _HOST_PENCIL_MAX_SIZE == 1024
 
-    # Coarse GPU bucket collapse for size > 768: 800..1536 -> 1536, 1537..3072 -> 3072
-    assert _bucket_extent(800) == 1536
+    # Coarse GPU bucket collapse for size > 1024: <=1024 -> 1024, 1025..1536 -> 1536, 1537..2048 -> 2048
+    assert _bucket_extent(800) == 1024
     assert _bucket_extent(1460) == 1536
-    assert _bucket_extent(2000) == 3072
-    # DevicePencils.prepare compiles 0 shapes when all size <= 768
+    assert _bucket_extent(2000) == 2048
+    # DevicePencils.prepare compiles 0 shapes when all size <= 1024
     dp = DevicePencils()
-    assert dp.prepare([(128, 4, 3), (512, 6, 4), (768, 8, 2)]) == 0
+    assert dp.prepare([(128, 4, 3), (512, 6, 4), (1024, 8, 2)]) == 0
 
 
 def test_best_owner_orbit_batches_exact_parity(monkeypatch):

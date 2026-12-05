@@ -309,7 +309,8 @@ _MPL_STATE: dict = {"thread": None, "plt": None, "err": None}
 
 def _start_mpl_preimport() -> None:
     """Start a rank-0 daemon thread to pre-import ``matplotlib.pyplot`` (Agg)
-    behind GPU Davidson compute so ``exb.outputs`` does not stall all ranks."""
+    and warm font/mathtext caches behind GPU Davidson compute so
+    ``exb.outputs`` does not stall all ranks."""
     with _MPL_LOCK:
         if _MPL_STATE["plt"] is not None or _MPL_STATE["thread"] is not None:
             return
@@ -318,7 +319,18 @@ def _start_mpl_preimport() -> None:
             try:
                 import matplotlib
                 matplotlib.use("Agg")
+                import matplotlib.font_manager as _fm
+                import matplotlib.mathtext as _mt
                 import matplotlib.pyplot as plt
+                # Warm font discovery, mathtext parsing, and an Agg draw
+                # behind Davidson compute so exb.outputs renders immediately.
+                _ = _fm.fontManager
+                _ = _mt.MathTextParser("agg")
+                _fig = plt.figure(figsize=(1.0, 1.0))
+                _ax = _fig.add_subplot(111)
+                _ax.set_ylabel("$E_S(Q)$ (eV)")
+                _fig.canvas.draw()
+                plt.close(_fig)
                 _MPL_STATE["plt"] = plt
             except Exception as exc:                                  # noqa: BLE001
                 _MPL_STATE["err"] = exc
@@ -373,6 +385,140 @@ def _q_row_payload_kernel(mesh_xy: Mesh, has_head: bool, has_partner: bool):
 
     _EXB_KERNELS[key] = _slice_and_pair
     return _slice_and_pair
+
+
+def _ongrid_q_torus_map(Qpath: np.ndarray, nkx: int, nky: int, nkz: int,
+                        *, tol: float = 1e-8):
+    """Exact torus index map ``(nQ, nk)`` int32 when every ``Q`` in ``Qpath``
+    lands on the BSE k-grid ``(nkx, nky, nkz)`` within ``tol`` fractional
+    lattice units, else ``None``.
+
+    Entry ``torus_idx[iQ, ik]`` is the flat C-order index of ``(k_ik + Q_iQ) mod 1``
+    on ``(nkx, nky, nkz)``, matching LORRAX's periodic Bloch convention.
+    """
+    q_arr = np.asarray(Qpath, dtype=np.float64)
+    grid = np.array([int(nkx), int(nky), int(nkz)], dtype=np.int64)
+    nk = int(grid[0] * grid[1] * grid[2])
+    if q_arr.ndim != 2 or q_arr.shape[1] != 3:
+        return None
+    if q_arr.shape[0] == 0:
+        return np.empty((0, nk), dtype=np.int32)
+    frac = q_arr * grid[None, :]
+    shift_int = np.rint(frac).astype(np.int64)
+    if float(np.max(np.abs(frac - shift_int))) > float(tol):
+        return None
+    ix, iy, iz = np.meshgrid(
+        np.arange(int(nkx), dtype=np.int64),
+        np.arange(int(nky), dtype=np.int64),
+        np.arange(int(nkz), dtype=np.int64),
+        indexing="ij",
+    )
+    ix = ix.reshape(1, nk)
+    iy = iy.reshape(1, nk)
+    iz = iz.reshape(1, nk)
+    jx = (ix + shift_int[:, 0:1]) % int(nkx)
+    jy = (iy + shift_int[:, 1:2]) % int(nky)
+    jz = (iz + shift_int[:, 2:3]) % int(nkz)
+    return ((jx * int(nky) + jy) * int(nkz) + jz).astype(np.int32)
+
+
+def _ongrid_q_stack_program(mesh_xy: Mesh, full_bse: bool):
+    """Cached sharded torus-permutation program for exact on-grid ``Q+k`` stacks."""
+    key = ("ongrid_q_stacks", _mesh_key(mesh_xy), bool(full_bse))
+    fn = _EXB_KERNELS.get(key)
+    if fn is not None:
+        return fn
+    x5 = NamedSharding(mesh_xy, P(None, None, None, None, "x"))
+    y5 = NamedSharding(mesh_xy, P(None, None, None, None, "y"))
+    rep = NamedSharding(mesh_xy, P())
+    if not full_bse:
+        @partial(jax.jit, out_shardings=(x5, y5, rep))
+        def _perm_tda(psi_c_X, psi_c_Y, eps_c, idx):
+            return (jnp.take(psi_c_X, idx, axis=0),
+                    jnp.take(psi_c_Y, idx, axis=0),
+                    jnp.take(eps_c, idx, axis=0))
+        fn = _EXB_KERNELS[key] = _perm_tda
+    else:
+        @partial(jax.jit, out_shardings=(x5, y5, rep, x5, y5, rep))
+        def _perm_full(psi_c_X, psi_c_Y, eps_c, psi_v_X, psi_v_Y, eps_v, idx):
+            return (jnp.take(psi_c_X, idx, axis=0),
+                    jnp.take(psi_c_Y, idx, axis=0),
+                    jnp.take(eps_c, idx, axis=0),
+                    jnp.take(psi_v_X, idx, axis=0),
+                    jnp.take(psi_v_Y, idx, axis=0),
+                    jnp.take(eps_v, idx, axis=0))
+        fn = _EXB_KERNELS[key] = _perm_full
+    return fn
+
+
+def _build_ongrid_q_stacks(data: dict, torus_idx: np.ndarray, mesh_xy: Mesh,
+                           *, full_bse: bool = False):
+    """Exact on-grid ``(psi_cQ_X, psi_cQ_Y, eps_cQ, partner)`` by permuting
+    resident restart wavefunctions and energies along ``torus_idx`` (zero
+    htransform Galerkin solve, zero host round-trip)."""
+    idx_dev = device_put_process_local(
+        np.asarray(torus_idx, dtype=np.int32), NamedSharding(mesh_xy, P()))
+    fn = _ongrid_q_stack_program(mesh_xy, full_bse)
+    if not full_bse:
+        cX, cY, ec = fn(data["psi_c_X"], data["psi_c_Y"], data["eps_c"], idx_dev)
+        return cX, cY, ec, None
+    cX, cY, ec, vX, vY, ev = fn(
+        data["psi_c_X"], data["psi_c_Y"], data["eps_c"],
+        data["psi_v_X"], data["psi_v_Y"], data["eps_v"], idx_dev)
+    partner = dict(psi_vQ_X=vX, psi_vQ_Y=vY, eps_vQ=ev,
+                   psi_c_X=data["psi_c_X"], psi_c_Y=data["psi_c_Y"],
+                   eps_c=head_shifted_eps_c(data["eps_c"], data))
+    return cX, cY, ec, partner
+
+
+def _ongrid_bypass_stacks(
+    args, wfn, data, Qpath, x_path, node_idx, node_labels, *,
+    mesh_xy, nkx, nky, nkz, n_val, n_cond, nv_pad, nc_pad, n_rmu,
+    centroids_path, keep_idx, t_setup0, tick, stage_row, stages, log,
+):
+    """Exact on-grid ``Q+k`` bypass when every ``k + Q mod 1`` lands on
+    ``(nkx, nky, nkz)`` within ``1e-8`` fractional units, else ``None``.
+    """
+    need_w_coarse_meta = (
+        args.w_coarse_grid is not None
+        and tuple(int(x) for x in args.w_coarse_grid.split(",")) != (nkx, nky, nkz)
+    )
+    if need_w_coarse_meta:
+        return None
+    torus_idx = _ongrid_q_torus_map(Qpath, nkx, nky, nkz, tol=1e-8)
+    if torus_idx is None:
+        return None
+    nQ = int(Qpath.shape[0])
+    nk = int(nkx) * int(nky) * int(nkz)
+    tick("htransform_setup", t_setup0)
+    stage_row("Q path", "\n".join(
+        [f"{nQ} points"] + path_node_lines(Qpath, node_idx, node_labels)))
+    t0 = time.time()
+    nelec = int(wfn.nelec)
+    stage_row("BSE bands", f"valence {band_range(nelec - n_val, nelec)}, "
+                           f"conduction {band_range(nelec, nelec + n_cond)} "
+                           f"({float(getattr(wfn, 'num_electrons', nelec)):.5f} "
+                           "electrons)")
+    stage_row("transitions", f"{int(n_cond * n_val * nk)} per Q "
+                             f"({int(nc_pad * nv_pad * nk)} padded)")
+    stage_row("centroids", f"{int(n_rmu)} from " + (
+        f"the parent htransform sites {os.path.basename(str(centroids_path))} "
+        "(the downfold selection is stored in the restart)"
+        if keep_idx is not None else os.path.basename(str(centroids_path))))
+    stage_row("Q+k conduction",
+              f"exact on-grid torus permutation on {nkx} x {nky} x {nkz} "
+              "(htransform bypassed)")
+    psi_cQ_X, psi_cQ_Y, eps_cQ, partner = _build_ongrid_q_stacks(
+        data, torus_idx, mesh_xy, full_bse=getattr(args, "full_bse", False))
+    continuum_ry = _continuum_threshold_ry(
+        eps_cQ, data["eps_v"], n_val=n_val, n_cond=n_cond)
+    tick("htransform_psi_cQ", t0)
+    log(f"  [on-grid-bypass] all {nQ} Q on {nkx}x{nky}x{nkz} BSE grid "
+        "(<=1e-8 frac tol); permuted resident psi/eps directly "
+        "(htransform_setup, htransform_psi_cQ & gamma_gate bypassed)")
+    stages.result(f"psi_c(k+Q), eps_c(k+Q) of {n_cond} conduction bands "
+                  f"at {nQ} Q x {nk} k (exact on-grid permutation)")
+    return psi_cQ_X, psi_cQ_Y, eps_cQ, partner, continuum_ry
 
 
 def _dedup_path_q_list(Qpath: np.ndarray, k_frac: np.ndarray,
@@ -584,7 +730,7 @@ def _solve_tda_bse_warm(payload: dict, mesh_xy: Mesh, *, n_eig: int,
                         davidson_precond: str = "exact",
                         davidson_olsen: bool = False,
                         davidson_eps_shift_Ry: float = 1e-3,
-                        davidson_margin: int = 8,
+                        davidson_margin: int | None = None,
                         davidson_margin_tol_Ry=None,
                         davidson_m_max=None,
                         davidson_n_random_init: int = 5):
@@ -656,7 +802,9 @@ def _solve_tda_bse_warm(payload: dict, mesh_xy: Mesh, *, n_eig: int,
         return precond_apply(pld[1], R, values, X)
 
     n_phys = n_cond * n_val * nk
-    n_solve = n_eig + max(0, min(int(davidson_margin), n_phys // 2 - n_eig))
+    eff_margin = (min(8, max(4, int(n_eig)))
+                  if davidson_margin is None else int(davidson_margin))
+    n_solve = n_eig + max(0, min(eff_margin, n_phys // 2 - n_eig))
     X0 = init_bse_subspace(
         eps_c, eps_v, n_eig=n_solve,
         n_cond=n_cond, n_val=n_val,
@@ -671,7 +819,7 @@ def _solve_tda_bse_warm(payload: dict, mesh_xy: Mesh, *, n_eig: int,
                 A_prev, psi_c_X, c_prev, X0)
 
     m_max_warm = max(int(davidson_m_max) if davidson_m_max
-                     else DEFAULT_M_MAX_FACTOR * n_eig, 2 * n_solve)
+                     else DEFAULT_M_MAX_FACTOR * n_solve, 2 * n_solve)
     m_max_warm = min(m_max_warm, int(np.prod(X0.shape[1:])))
     plan_key = (None if davidson_plan_key is None else (
         davidson_plan_key, mesh_xy, bool(include_W), head_tensor is not None,
@@ -683,7 +831,7 @@ def _solve_tda_bse_warm(payload: dict, mesh_xy: Mesh, *, n_eig: int,
         plan_key=plan_key, data=solver_data, m_max=m_max_warm,
         max_iter=max_iter, tol=float(davidson_tol_Ry), verbose=True,
         lock_converged=True,
-        margin_lock=(1.0 if davidson_margin_tol_Ry is None else
+        margin_lock=(10.0 if davidson_margin_tol_Ry is None else
                      max(1.0, float(davidson_margin_tol_Ry) / float(davidson_tol_Ry))),
     )
     return (replicate_to_mesh(np.asarray(eigenvalues)[:n_eig], mesh_xy),
@@ -1099,6 +1247,9 @@ def _band_solver(args, mesh_xy, nkx, nky, nkz, nc_pad, nv_pad, n_cond, n_val, W_
     from common.collectives import process_rank
     if process_rank() == 0 and not getattr(args, "no_plot", False):
         _start_mpl_preimport()
+    tuning = _davidson_tuning(args)
+    if "davidson_margin" not in getattr(args, "deck_named", frozenset()):
+        tuning["davidson_margin"] = min(8, max(4, int(args.n_eig)))
     return build_path_solver_davidson(
         mesh_xy, nkx, nky, nkz, nc_pad, nv_pad, n_cond, n_val, n_eig=args.n_eig,
         max_iter=(max(30, min(200, n_phys // 2)) if args.max_iter is None
@@ -1108,7 +1259,7 @@ def _band_solver(args, mesh_xy, nkx, nky, nkz, nc_pad, nv_pad, n_cond, n_val, W_
         cert_tol_mev=0.1 * CERT_TOL_BY_GRADE[args.cert_grade] if cert_rows else None,
         full=(dict(solver=args.full_solver, on_indefinite=args.full_instability)
               if getattr(args, "full_bse", False) else None),
-        davidson=_davidson_tuning(args),
+        davidson=tuning,
         q_star_map=q_star_map,
         Qpath=Qpath)
 
@@ -2460,6 +2611,7 @@ def main(argv=None):
             # itself for the bundle "carrying none" — measured, job 56612363 step
             # .60, the first time the refit ever got that far.
             load_v_full=(args.vq_mode in ("ongrid", "refit")),
+            sym=sym,
             degeneracy_mode=args.band_degeneracy,
             degeneracy_tol_ry=args.degeneracy_tol_ry,
             distrib_la_batched_route=args.distrib_la_batched_route,
@@ -2515,138 +2667,81 @@ def main(argv=None):
             restart_file, params, args.input, n_rmu_bundle=n_rmu, log=log)
         params["centroids_file"] = centroids_path
 
-        # ── htransform setup + Q path ────────────────────────────────────────
+        # ── htransform setup + Q path (with exact on-grid Q+k bypass) ────────
         t0 = time.time()
-        # The sole published nodal fit evaluates its basis directly at the
-        # downfold's ordered child rows, so no parent-width B or
-        # projected-wavefunction cache is ever formed.
-        _fit_subset = keep_idx
-        _path_rank_records = []
-        (wfn, sym, meta, _mesh, basis,
-         enk_sigma) = ht.initialize_wfns(
-             args.input, params, log, mesh_xy=mesh_xy,
-             centroid_subset_idx=_fit_subset, wfn_sym=(wfn, sym),
-             rank_record_fn=_path_rank_records.append,
-             basis_path="auto")
-        ctilde, B_at_mu = basis.ctilde, basis.basis_at_nodes
-        if enk_qp_full is not None:
-            # The interpolated leg.  ``initialize_wfns(eqp_file=...)`` is NOT used:
-            # this driver has already parsed and symmetry-unfolded the columnar IBZ
-            # eqp table once through ``bse_io.read_bgw_eqp``.  Parsing it again in
-            # htransform would duplicate that ownership and risk a second ordering
-            # convention.  Both stored and interpolated legs slice the same
-            # ``enk_qp_full`` authority here.
-            _b0 = int(wfn.nelec) - int(params["nval"])
-            _b1 = int(wfn.nelec) + int(params["ncond"])
-            enk_sigma = jnp.asarray(enk_qp_full[:, _b0:_b1].T)      # (nb, nk) Ry
-            log(f"  [eqp] htransform enk_sigma <- QP bands [{_b0},{_b1})")
-        kpath_frac, x_path, node_idx, node_labels, _gp = ht.initialize_kpath(
-            wfn, params)
+        kpath_frac, x_path, node_idx, node_labels, _gp = ht.initialize_kpath(wfn, params)
         Qpath = np.asarray(kpath_frac, dtype=np.float64)
         nQ_path = Qpath.shape[0]
         nQ = nQ_path
-        log(f"Q path: {nQ_path} path points, nodes at "
-            f"{list(map(int, node_idx))} labels {node_labels}")
-        tick("htransform_setup", t0)
-        if len(_path_rank_records) != 1:
-            raise RuntimeError(
-                "exciton_bands htransform returned "
-                f"{len(_path_rank_records)} spectral receipts; expected one")
-        _record_htransform_receipts("exciton_bands.path_htransform",
-                                    _path_rank_records)
-        stage_row("Q path", "\n".join(
-            [f"{int(nQ_path)} points"] + path_node_lines(Qpath, node_idx, node_labels)))
-
-        # ── conduction caches ψ_c(k+Q), ε_c(k+Q) for the whole path ──────────
-        # fH is built from every band of ``ctilde``; the BSE conduction bands
-        # are returned from its interior, above by the guard bands, so no
-        # selection edge cuts a near-degenerate pair (resolve_conduction_window).
-        t0 = time.time()
-        nb_window = int(ctilde.shape[1])    # bands in the htransform fH (= input nval+ncond)
-        nval_in = int(params["nval"])       # window-relative CBM index (VBM = nval_in-1)
-        b_min, b_max, n_guard = resolve_conduction_window(
-            enk_sigma, nb_window=nb_window, nval_in=nval_in, n_cond=n_cond,
-            tol_ry=args.degeneracy_tol_ry, mode=args.band_degeneracy,
-            input_file=args.input, log_fn=log)
-        _nelec = int(wfn.nelec)
-        stage_row("BSE bands", f"valence {band_range(_nelec - n_val, _nelec)}, "
-                               f"conduction {band_range(_nelec, _nelec + n_cond)} "
-                               f"({float(getattr(wfn, 'num_electrons', _nelec)):.5f} "
-                               "electrons)")
-        stage_row("fitted bands", f"{band_range(_nelec - nval_in, _nelec - nval_in + nb_window)} "
-                                  f"({int(n_guard)} conduction guard band"
-                                  f"{'' if int(n_guard) == 1 else 's'})")
-        stage_row("transitions", f"{int(n_cond * n_val * nk)} per Q "
-                                 f"({int(nc_pad * nv_pad * nk)} padded)")
-        stage_row("centroids", f"{int(n_rmu)} from " + (
-            f"the parent htransform sites {os.path.basename(str(centroids_path))} "
-            "(the downfold selection is stored in the restart)"
-            if keep_idx is not None else os.path.basename(str(centroids_path))))
-        k_frac = np.stack(np.meshgrid(np.arange(nkx) / nkx, np.arange(nky) / nky,
-                                      np.arange(nkz) / nkz, indexing="ij"),
-                          axis=-1).reshape(-1, 3)
-        q_list, _q_inv = _dedup_path_q_list(Qpath, k_frac)
-        # kgrid_co is the COARSE grid that ``ctilde`` lives on (= the WFN/restart
-        # grid, from ``meta``), NOT ``(nkx,nky,nkz)`` — those come from ``data`` and
-        # are the FINE grid after a ``kgrid_fine`` coarse→fine densification, which
-        # ``k_frac`` above correctly uses for the fine BSE k-sum.  ``build_fH_R``
-        # ifft-reshapes ctilde's k-axis into ``kgrid_co``, so it MUST equal
-        # ``prod(coarse)``; passing the fine grid crashes (36-k ctilde ≠ 12×12).
-        # No-op when kgrid_fine is unset (data grid == meta grid).
-        kgrid_co_ct = (int(meta.nkx), int(meta.nky), int(meta.nkz))
-        _path_quality_records = []
-        bundle = compute_wfns_fi(
-            ctilde=ctilde, B_at_mu=B_at_mu, enk_sigma=enk_sigma,
-            kgrid_co=kgrid_co_ct,
-            band_window_fi=_htransform_window(args, nval_in, n_val, b_min, b_max),
-            mesh_xy=mesh_xy, q_list=q_list, a_band_index=args.a_band,
-            batch_size=int(params.get("wfn_fi_q_chunk", 0)),
-            use_low_mem_eigh=_use_low_mem_eigh, log_fn=log,
-            htransform_quality_record_fn=_path_quality_records.append,
-            n_mu_out=n_rmu_pad)
-        if len(_path_quality_records) != 1:
-            raise RuntimeError(
-                "exciton_bands htransform returned "
-                f"{len(_path_quality_records)} interpolation-quality receipts; "
-                "expected one")
-        _record_htransform_receipts("exciton_bands.path_htransform",
-                                    quality_records=_path_quality_records)
-        psi_cQ_X, psi_cQ_Y, eps_cQ, partner = _path_stacks(
-            args, bundle, data, nQ, nk, n_rmu, mesh_xy, q_inv=_q_inv)
-        continuum_ry = _continuum_threshold_ry(
-            eps_cQ, data["eps_v"], n_val=n_val, n_cond=n_cond)
-        # The htransform's buffers have now moved into the conduction
-        # stacks. Drop the remaining bundle metadata before the V_Q model
-        # build: ``vq_interp.build_cq`` now returns C_q as a (μ, ν)-face SHARDED
-        # device array (no per-proc host gather), but the coarse ζ / P_R
-        # intermediates it builds still want the htransform leftovers gone.
-        del bundle, ctilde, B_at_mu, enk_sigma
-        tick("htransform_psi_cQ", t0)
-
-        # on-grid gate at the first Γ node (path convention: starts at Γ)
-        iGamma = [i for i in range(nQ)
-                  if np.linalg.norm(Qpath[i] - np.round(Qpath[i])) < 1e-9]
-        if iGamma:
-            # ψ stays ON DEVICE (μ-sharded): the gate contracts μ there and only
-            # the (nk, nc, nc) Gram comes to host.  ε is replicated, so it is
-            # gathered cheaply inside the gate.  See gate_htransform_vs_stored.
-            # TIMED because it is a DIAGNOSTIC on the critical path: it runs one
-            # host ``svd`` per k.  A diagnostic is allowed to cost something; it
-            # is not allowed to cost something invisibly.
+        log(f"Q path: {nQ_path} path points, nodes at {list(map(int, node_idx))} labels {node_labels}")
+        meta = None
+        _bypass = _ongrid_bypass_stacks(
+            args, wfn, data, Qpath, x_path, node_idx, node_labels,
+            mesh_xy=mesh_xy, nkx=nkx, nky=nky, nkz=nkz, n_val=n_val, n_cond=n_cond,
+            nv_pad=nv_pad, nc_pad=nc_pad, n_rmu=n_rmu, centroids_path=centroids_path,
+            keep_idx=keep_idx, t_setup0=t0, tick=tick, stage_row=stage_row, stages=stages, log=log)
+        if _bypass is not None:
+            psi_cQ_X, psi_cQ_Y, eps_cQ, partner, continuum_ry = _bypass
+        else:
+            _path_rank_records = []
+            wfn, sym, meta, _mesh, basis, enk_sigma = ht.initialize_wfns(
+                args.input, params, log, mesh_xy=mesh_xy, centroid_subset_idx=keep_idx,
+                wfn_sym=(wfn, sym), rank_record_fn=_path_rank_records.append, basis_path="auto")
+            ctilde, B_at_mu = basis.ctilde, basis.basis_at_nodes
+            if enk_qp_full is not None:
+                _b0, _b1 = int(wfn.nelec) - int(params["nval"]), int(wfn.nelec) + int(params["ncond"])
+                enk_sigma = jnp.asarray(enk_qp_full[:, _b0:_b1].T)
+                log(f"  [eqp] htransform enk_sigma <- QP bands [{_b0},{_b1})")
+            tick("htransform_setup", t0)
+            if len(_path_rank_records) != 1:
+                raise RuntimeError(
+                    f"exciton_bands htransform returned {len(_path_rank_records)} spectral receipts; expected one")
+            _record_htransform_receipts("exciton_bands.path_htransform", _path_rank_records)
+            stage_row("Q path", "\n".join(
+                [f"{int(nQ_path)} points"] + path_node_lines(Qpath, node_idx, node_labels)))
             t0 = time.time()
-            # ``data`` is the POST-kgrid_fine bundle.  When densification is on,
-            # both its psi/eps and this Q=Gamma cache live on the FINE grid; the
-            # native coarse restart is no longer either operand.  Comparing a
-            # coarse/fine intersection here used the coarse energy cardinality
-            # left behind by the invalid post-densification eqp_corrections path to index an
-            # already-fine psi table, turning an operand-provenance bug into a
-            # spurious subspace-overlap failure.  The gate below first verifies
-            # each psi/eps pair has one k axis, then compares all actual rows.
-            gate_htransform_vs_stored(
-                psi_cQ_X[iGamma[0]], eps_cQ[iGamma[0]], data, mesh_xy, log=log)
-            tick("gamma_gate", t0)
-        stages.result(f"psi_c(k+Q), eps_c(k+Q) of {n_cond} conduction bands "
-                      f"at {nQ} Q x {nk} k")
+            nb_window, nval_in = int(ctilde.shape[1]), int(params["nval"])
+            b_min, b_max, n_guard = resolve_conduction_window(
+                enk_sigma, nb_window=nb_window, nval_in=nval_in, n_cond=n_cond,
+                tol_ry=args.degeneracy_tol_ry, mode=args.band_degeneracy, input_file=args.input, log_fn=log)
+            _nelec = int(wfn.nelec)
+            stage_row("BSE bands", f"valence {band_range(_nelec - n_val, _nelec)}, "
+                                   f"conduction {band_range(_nelec, _nelec + n_cond)} "
+                                   f"({float(getattr(wfn, 'num_electrons', _nelec)):.5f} electrons)")
+            stage_row("fitted bands", f"{band_range(_nelec - nval_in, _nelec - nval_in + nb_window)} "
+                                      f"({int(n_guard)} conduction guard band{'' if int(n_guard) == 1 else 's'})")
+            stage_row("transitions", f"{int(n_cond * n_val * nk)} per Q ({int(nc_pad * nv_pad * nk)} padded)")
+            stage_row("centroids", f"{int(n_rmu)} from " + (
+                f"the parent htransform sites {os.path.basename(str(centroids_path))} "
+                "(the downfold selection is stored in the restart)"
+                if keep_idx is not None else os.path.basename(str(centroids_path))))
+            k_frac = np.stack(np.meshgrid(np.arange(nkx) / nkx, np.arange(nky) / nky,
+                                          np.arange(nkz) / nkz, indexing="ij"), axis=-1).reshape(-1, 3)
+            q_list, _q_inv = _dedup_path_q_list(Qpath, k_frac)
+            _path_quality_records = []
+            bundle = compute_wfns_fi(
+                ctilde=ctilde, B_at_mu=B_at_mu, enk_sigma=enk_sigma,
+                kgrid_co=(int(meta.nkx), int(meta.nky), int(meta.nkz)),
+                band_window_fi=_htransform_window(args, nval_in, n_val, b_min, b_max),
+                mesh_xy=mesh_xy, q_list=q_list, a_band_index=args.a_band,
+                batch_size=int(params.get("wfn_fi_q_chunk", 0)),
+                use_low_mem_eigh=_use_low_mem_eigh, log_fn=log,
+                htransform_quality_record_fn=_path_quality_records.append, n_mu_out=n_rmu_pad)
+            if len(_path_quality_records) != 1:
+                raise RuntimeError(
+                    f"exciton_bands htransform returned {len(_path_quality_records)} interpolation-quality receipts; expected one")
+            _record_htransform_receipts("exciton_bands.path_htransform", quality_records=_path_quality_records)
+            psi_cQ_X, psi_cQ_Y, eps_cQ, partner = _path_stacks(
+                args, bundle, data, nQ, nk, n_rmu, mesh_xy, q_inv=_q_inv)
+            continuum_ry = _continuum_threshold_ry(eps_cQ, data["eps_v"], n_val=n_val, n_cond=n_cond)
+            del bundle, ctilde, B_at_mu, enk_sigma
+            tick("htransform_psi_cQ", t0)
+            iGamma = [i for i in range(nQ) if np.linalg.norm(Qpath[i] - np.round(Qpath[i])) < 1e-9]
+            if iGamma:
+                t0 = time.time()
+                gate_htransform_vs_stored(psi_cQ_X[iGamma[0]], eps_cQ[iGamma[0]], data, mesh_xy, log=log)
+                tick("gamma_gate", t0)
+            stages.result(f"psi_c(k+Q), eps_c(k+Q) of {n_cond} conduction bands at {nQ} Q x {nk} k")
         stages.begin(3, "Exchange kernel V_Q", name="exb.exchange")
 
         # ── V_Q tiles ─ ONE shared arbitrary-Q model build.  The kgrid_fine
@@ -3210,19 +3305,22 @@ def main(argv=None):
                 ax.set_title("Exciton bandstructure (full BSE)" if getattr(args, "full_bse", False)
                              else "Exciton bandstructure (TDA)")
                 ax.legend(loc="best", fontsize="small")
-                fig.tight_layout()
+                fig.subplots_adjust(
+                    left=0.13, right=0.97, top=0.91,
+                    bottom=0.18 if cert_worst is not None else 0.12,
+                )
                 if cert_worst is not None:
                     # ON THE PICTURE ITSELF.  A .dat header travels with the data and
                     # a log travels with nobody; the figure is the thing that ends up
                     # in a talk, and it is the one artefact that must not be able to
-                    # arrive without its grade.  ``tight_layout`` first, then the
-                    # reserved strip, so the stamp cannot be laid over the axes.
-                    fig.subplots_adjust(bottom=0.18)
+                    # arrive without its grade.  Bottom margin 0.18 reserves the strip
+                    # so the stamp cannot be laid over the axes.
                     fig.text(0.01, 0.012,
                              cert_grade_stamp(args.cert_grade, cert_worst),
                              fontsize=6.5, color="#5A5A5A", ha="left", va="bottom")
                 png = args.out_prefix + ".png"
                 fig.savefig(png, dpi=180)
+                plt.close(fig)
                 _LOGGER.info(f"Wrote {png}")
             else:
                 _LOGGER.info("Skipped plot (--no-plot)")

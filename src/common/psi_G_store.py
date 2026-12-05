@@ -1286,6 +1286,14 @@ def load_parent_psi_G(
         return compiled
 
     consumers, inserts = {}, {}
+    finish_pending = None
+    if with_faces:
+        from common.wfn_transforms import _cached_jit
+        _convert = _gslot_faces_kernel(mesh_xy)
+        _fin_kern = _cached_jit(
+            'centroid_finish', (finish, int(nk), _convert),
+            lambda: jax.jit(lambda y, x: finish(*_convert(y, x), nk)))
+        finish_pending = _start_ahead(_fin_kern, (acc_y, acc_x))
     pending = None
     for lo in range(b0, b0 + nb_c, w):
         if lo >= int(loader.nbands):
@@ -1360,6 +1368,10 @@ def load_parent_psi_G(
         t_keep += t3 - t2
     faces = None
     if with_faces:
+        if finish_pending is not None and finish_pending[1] is not None:
+            _fin_key, _fin_fut = finish_pending
+            if _fin_key not in _EXECUTABLES:
+                _EXECUTABLES[_fin_key] = _fin_fut.result()
         # _finish_centroid_faces already calls block_until_ready on the faces.
         faces = _finish_centroid_faces(finish, (acc_y, acc_x), nk,
                                        convert=_gslot_faces_kernel(mesh_xy))

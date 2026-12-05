@@ -1644,54 +1644,65 @@ def _enforce_gpu_placement() -> None:
 
 
 def nccl_warmup(mesh_xy) -> None:
-    """Pre-initialise every NCCL communicator we'll need later.
+    """Pre-initialise every NCCL communicator and P2P channel we'll need later.
 
     First call on a new NCCL communicator pays ``ncclCommInitRank`` cost
-    (~1-2 s on A100) — topology discovery.  Each unique ``replica_groups``
-    pattern is a separate communicator.  Our mesh uses three patterns:
+    (~1-2 s on A100) — topology discovery, and the first ``all_to_all`` pays
+    an additional P2P channel-setup cost (~280-350 ms across GWJAX, BSE,
+    HTransform, Exciton Bands).  Each unique ``replica_groups`` pattern is a
+    separate communicator.  Our 2D mesh uses three clique patterns:
 
-      * full-mesh psum     — ``{{0,1,2,3}}``   (used by ``jnp.mean``,
-                                                 reductions with no axis
-                                                 arg, etc.)
-      * 'x'-axis psum      — ``{{0,1},{2,3}}`` (sigma reduce-scatter x
-                                                 stage; also triggered by
-                                                 any axis-'x' psum)
-      * 'y'-axis psum      — ``{{0,2},{1,3}}`` (sigma reduce-scatter y
-                                                 stage; any axis-'y' psum)
+      * full-mesh ``('x','y')`` — ``{{0,1,2,3}}``
+      * ``'x'``-axis            — ``{{0,1},{2,3}}``
+      * ``'y'``-axis            — ``{{0,2},{1,3}}``
 
-    Firing a dummy psum on each pattern at driver init moves the
-    multi-second first-call cost off whatever timed section would
-    otherwise have hit it (most recently: a 1.9 s single ``all-reduce-start``
-    inside ``jit(_mean)/reduce_sum`` during the sigma phase, traced via
-    the profiling stack).  No-op in single-process mode.
+    Firing tiny dummy ``psum``, ``all_to_all``, ``all_gather``, and
+    ``psum_scatter`` ops across all three patterns in ONE fused
+    ``jit(shard_map(...))`` at driver init moves the multi-second first-call
+    cost off timed stages (1 compile + 1 sync).  No-op in single-process mode.
     """
     import jax
     import jax.numpy as jnp
     import numpy as np
     if jax.process_count() <= 1:
         return
+    from jax import shard_map
     from jax.sharding import NamedSharding, PartitionSpec as P
     from common.collectives import device_put_process_local
-    # Each (axis_spec) shape below has its reduction emit a distinct NCCL
-    # communicator at XLA lower time.  ``jnp.sum`` on an array sharded
-    # over the given axes lowers to the right psum; ``jax.lax.psum`` isn't
-    # callable from top-level jit (needs shard_map/pmap context), so we
-    # route all three cliques through ONE fused jit over pre-placed arrays
-    # (1 compile + 1 sync instead of 6 compiles + 3 syncs).
-    shape2d = tuple(int(mesh_xy.shape[ax]) for ax in mesh_xy.axis_names)
-    warm_specs = [(shape2d, P(*mesh_xy.axis_names))]       # full-mesh psum
-    for ax in mesh_xy.axis_names:
-        n_ax = int(mesh_xy.shape[ax])
-        warm_specs.append(((n_ax,), P(ax)))                # per-axis psum
-    arrs = tuple(
-        device_put_process_local(np.ones(shape, dtype=np.float64),
-                                 NamedSharding(mesh_xy, spec))
-        for shape, spec in warm_specs)
 
-    def _warm_nccl_cliques(*xs):
-        return tuple(jnp.sum(x) for x in xs)
+    ax_names = tuple(mesh_xy.axis_names)
+    p_total = int(mesh_xy.size)
+    full_shape = tuple(int(mesh_xy.shape[ax]) for ax in ax_names) + (p_total,)
+    full_spec = P(*ax_names, None)
+    x_in = device_put_process_local(
+        np.zeros(full_shape, dtype=np.float64),
+        NamedSharding(mesh_xy, full_spec))
 
-    jax.block_until_ready(jax.jit(_warm_nccl_cliques)(*arrs))
+    def _local_warm(a):
+        acc = jax.lax.psum(a, ax_names)  # exact-reduce: nccl warmup of zeros
+        acc = acc + jax.lax.all_to_all(
+            a, ax_names, split_axis=-1, concat_axis=-1, tiled=True)
+        acc = acc + jax.lax.all_gather(a[..., :1], ax_names, axis=-1, tiled=True)
+        sc_full = jax.lax.psum_scatter(  # exact-reduce: nccl warmup of zeros
+            a, ax_names, scatter_dimension=a.ndim - 1, tiled=True)
+        acc = acc + jnp.sum(sc_full, axis=-1, keepdims=True)
+        for ax in ax_names:
+            if int(mesh_xy.shape[ax]) > 1:
+                acc = acc + jax.lax.psum(a, ax)  # exact-reduce: nccl warmup of zeros
+                acc = acc + jax.lax.all_to_all(
+                    a, ax, split_axis=-1, concat_axis=-1, tiled=True)
+                g_ax = jax.lax.all_gather(a[..., :1], ax, axis=-1, tiled=True)
+                acc = acc + jnp.sum(g_ax, axis=-1, keepdims=True)
+                s_ax = jax.lax.psum_scatter(  # exact-reduce: nccl warmup of zeros
+                    a, ax, scatter_dimension=a.ndim - 1, tiled=True)
+                acc = acc + jnp.sum(s_ax, axis=-1, keepdims=True)
+        return jnp.sum(acc)
+
+    mapped = shard_map(
+        _local_warm, mesh=mesh_xy, in_specs=full_spec, out_specs=P(),
+        check_vma=False)
+    jax.block_until_ready(
+        jax.jit(mapped, out_shardings=NamedSharding(mesh_xy, P()))(x_in))
 
 
 def _gpu_is_present() -> bool:

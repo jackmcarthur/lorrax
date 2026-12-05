@@ -312,14 +312,10 @@ def batched_hermitian_subspace_eigh(
 
     real_dtype = A.real.dtype
     key = jax.random.PRNGKey(int(seed))
-    if jnp.issubdtype(A.dtype, jnp.complexfloating):
-        k1, k2 = jax.random.split(key)
-        omega = (
-            jax.random.normal(k1, (n, ell), dtype=real_dtype)
-            + 1j * jax.random.normal(k2, (n, ell), dtype=real_dtype)
-        ).astype(A.dtype) / jnp.asarray(math.sqrt(2.0), dtype=real_dtype)
-    else:
-        omega = jax.random.normal(key, (n, ell), dtype=A.dtype)
+    # Real starting probe cast to A.dtype: still spans arbitrary complex
+    # eigenvectors while preserving exact realness span(Q) = span(conj(Q))
+    # on real-symmetric TRIM matrices stored in complex128.
+    omega = jax.random.normal(key, (n, ell), dtype=real_dtype).astype(A.dtype)
 
     x0 = batched_chol_qr2(omega, return_r=False)
     x = jnp.broadcast_to(x0[None], (n_batch, n, ell))
@@ -329,7 +325,13 @@ def batched_hermitian_subspace_eigh(
     idx = jnp.arange(ell)[None, :]
     margin = max(1e-3, 100.0 * float(multiplet_tol))
     tol_val = float(tol)
+    eps = float(jnp.finfo(real_dtype).eps)
     rcond_gate = None if rcond is None else 0.25 * float(rcond)
+    denom_floor = (
+        max(100.0 * eps, float(rcond))
+        if rcond is not None
+        else max(1e-12, 100.0 * eps)
+    )
     tiny = float(jnp.finfo(real_dtype).tiny)
 
     def _ritz(x_cur, step_idx):
@@ -341,7 +343,7 @@ def batched_hermitian_subspace_eigh(
         v_cur = jnp.matmul(x_cur, u)
         r_all = jnp.matmul(y_cur, u) - v_cur * mu[:, None, :]
         v_norm = jnp.max(jnp.abs(mu), axis=-1, keepdims=True)
-        denom = jnp.maximum(jnp.maximum(jnp.abs(mu), 1e-4 * v_norm), tiny)
+        denom = jnp.maximum(jnp.maximum(jnp.abs(mu), denom_floor * v_norm), tiny)
         res_col = jnp.linalg.norm(r_all, axis=-2) / denom
 
         ref_lam = mu[:, width - 1:width]

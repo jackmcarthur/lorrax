@@ -2488,6 +2488,9 @@ def _compute_scalar_vq(
     return V_q_raw, G0_all, head_channel
 
 
+_COULOMB_AHEAD: dict = {}
+
+
 @lru_cache(maxsize=8)
 def _select_q_rows_program(rows_tuple):
     """Cached canonical representative row selector; metadata only."""
@@ -2498,6 +2501,56 @@ def _select_q_rows_program(rows_tuple):
     def select(values):
         return QirrOperator.of(values).at_rows(rows)
     return select
+
+
+@lru_cache(maxsize=8)
+def _pack_coulomb_program(basis, spec):
+    """Cached canonical-to-packed centroid operator packer; metadata only."""
+    @jax.jit
+    def pack(values):
+        return values if basis is None else basis.pack_operator(values, spec=spec)
+    return pack
+
+
+def precompile_coulomb_wedge_ahead(
+    *, sym, centroid_indices, meta, mesh_xy, n_q_full: int | None = None,
+):
+    """Overlap ``_select_q_rows_program`` and ``_pack_coulomb_program`` compiles with mubatch."""
+    from common.jax_compile_cache import compile_ahead
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from runtime.padding import padded_mu_extent
+    from .v_q_g_flat import q_wedge
+
+    wedge = q_wedge(sym=sym, centroid_indices=centroid_indices, meta=meta,
+                    context="bare V on the q wedge")
+    basis = getattr(meta, 'mu_basis', None)
+    mu_canon = int(padded_mu_extent(int(meta.n_rmu), mesh_xy))
+    spec = P(None, 'x', 'y')
+    face = NamedSharding(mesh_xy, spec)
+    S = jax.ShapeDtypeStruct
+    futs = []
+    if wedge is not None:
+        tables = wedge[0]
+        rows_tuple = tuple(int(v) for v in np.asarray(tables['full_rows']))
+        n_q_sel = len(rows_tuple)
+        if n_q_full is not None and int(n_q_full) > n_q_sel:
+            sel = _select_q_rows_program(rows_tuple)
+            sel_shape = (int(n_q_full), mu_canon, mu_canon)
+            sel_key = ('select', rows_tuple, sel_shape, face)
+            if sel_key not in _COULOMB_AHEAD:
+                _COULOMB_AHEAD[sel_key] = compile_ahead(
+                    sel, S(sel_shape, jnp.complex128, sharding=face))
+                futs.append(_COULOMB_AHEAD[sel_key])
+    else:
+        n_q_sel = int(n_q_full) if n_q_full is not None else int(meta.nk_tot)
+    pack = _pack_coulomb_program(basis, spec)
+    pack_shape = (n_q_sel, mu_canon, mu_canon)
+    pack_key = ('pack', basis, spec, pack_shape, face)
+    if pack_key not in _COULOMB_AHEAD:
+        _COULOMB_AHEAD[pack_key] = compile_ahead(
+            pack, S(pack_shape, jnp.complex128, sharding=face))
+        futs.append(_COULOMB_AHEAD[pack_key])
+    return futs
 
 
 def _select_coulomb_q_rows(V_full, *, sym, centroid_indices, meta):
@@ -2524,8 +2577,11 @@ def _select_coulomb_q_rows(V_full, *, sym, centroid_indices, meta):
                 QirrOperator(values=None, **canonical[0])):
             raise ValueError("GATE bare_coulomb_q_identity: canonical producer tables differ")
         return V_full.values, tables
-    select = _select_q_rows_program(tuple(int(v) for v in np.asarray(tables['full_rows'])))
-    compiled = select.lower(V_full).compile()
+    rows_tuple = tuple(int(v) for v in np.asarray(tables['full_rows']))
+    select = _select_q_rows_program(rows_tuple)
+    sel_key = ('select', rows_tuple, tuple(V_full.shape), V_full.sharding)
+    fut = _COULOMB_AHEAD.pop(sel_key, None)
+    compiled = fut.result() if fut is not None else select.lower(V_full).compile()
     need = -agreed_chunk(-compiled_new_bytes(compiled))
     ranks = int(V_full.sharding.mesh.size)
     source = "canonical Coulomb representative rows"
@@ -2547,12 +2603,10 @@ def _coulomb_on_wedge(V_selected, *, q_tables, meta):
     from runtime.aot_memory import agreed_chunk, compiled_new_bytes
     basis = getattr(meta, 'mu_basis', None)
     spec = V_selected.sharding.spec
-
-    @jax.jit
-    def pack(values):
-        return values if basis is None else basis.pack_operator(values, spec=spec)
-
-    compiled = pack.lower(V_selected).compile()
+    pack = _pack_coulomb_program(basis, spec)
+    pack_key = ('pack', basis, spec, tuple(V_selected.shape), V_selected.sharding)
+    fut = _COULOMB_AHEAD.pop(pack_key, None)
+    compiled = fut.result() if fut is not None else pack.lower(V_selected).compile()
     need = -agreed_chunk(-compiled_new_bytes(compiled))
     ranks = int(V_selected.sharding.mesh.size)
     source = "canonical Coulomb centroid packing"
@@ -3202,8 +3256,44 @@ def load_dual_centroid_parent_psi_G(
             mesh_xy, ((nk, nb_h_pad, ns_curr, ngk_in),), (band_sphere_spec(),))
         hartree_dev = zero_h()
 
+    from common.jax_compile_cache import compile_ahead
+    from common.wfn_transforms import _EXECUTABLES, _cached_jit
+    from common.gpu_utils import device_budget_bytes as _dev_budget
+    from lxkit import memory as _lx_memory
+    from runtime.aot_memory import compiled_price as _compiled_price
+
+    def _start_ahead(kern, args):
+        key = (kern, tuple((tuple(a.shape), str(a.dtype), getattr(a, "sharding", None))
+                           for a in jax.tree.leaves(args)))
+        if key in _EXECUTABLES:
+            return key, None
+        return key, compile_ahead(kern, *args)
+
+    def _finish_priced(key, fut, stage, extra=0):
+        if key not in _EXECUTABLES:
+            _EXECUTABLES[key] = fut.result()
+        compiled = _EXECUTABLES[key]
+        _dev_budget()
+        ranks = len(jax.tree.leaves(compiled.output_shardings)[0].device_set)
+        face = all(isinstance(s, NamedSharding) and set(jax.tree.leaves(tuple(s.spec)))
+                   == set(s.mesh.axis_names) for s in jax.tree.leaves(compiled.output_shardings))
+        price = replace(_compiled_price(compiled=compiled, ranks=ranks, face=face,
+                        source=stage, extra=int(extra)), increment=True)
+        _lx_memory.admit(stage, price, _lx_memory.room(bucketed=False))
+        _lx_memory.book(price)
+        return compiled
+
     t_read = t_xform = t_keep = 0.0
     consumers, inserts = {}, {}
+    convert = _gslot_faces_kernel(mesh_xy)
+    _fin_C_kern = _cached_jit(
+        'centroid_finish', (finish_C, int(nk), convert),
+        lambda: jax.jit(lambda y, x: finish_C(*convert(y, x), nk)))
+    _fin_T_kern = _cached_jit(
+        'centroid_finish', (finish_T, int(nk), convert),
+        lambda: jax.jit(lambda y, x: finish_T(*convert(y, x), nk)))
+    finish_C_pending = _start_ahead(_fin_C_kern, (acc_y_C, acc_x_C))
+    finish_T_pending = _start_ahead(_fin_T_kern, (acc_y_T, acc_x_T))
     pending = None
     for lo in range(b0, b0 + nb_c, w):
         if lo >= int(wfn.nbands):
@@ -3212,6 +3302,7 @@ def load_dual_centroid_parent_psi_G(
         first, last = max(lo, keep0), min(lo + wc, keep1)
         n_copy = last - first
         chunk_bytes = nk * wc * ns_curr * ngk_c * 16 // P_
+        consumer_pending = None
         if wc not in consumers:
             kern = _dual_gslot_face_kernel(
                 mesh_xy, fft_grid, nk, wc, ns_charge, ns_curr, ngk_c,
@@ -3223,15 +3314,14 @@ def load_dual_centroid_parent_psi_G(
                 abstract, sidx, kvecs_dev, r_mu_C, w_mu_C, r_mu_T, w_mu_T,
                 acc_y_C, acc_x_C, acc_y_T, acc_x_T, jnp.int32(0),
             )
-            consumers[wc] = _priced_executable(
-                kern, args, "psi_G_store.dual.a2a_faces", extra=chunk_bytes)
+            consumer_pending = _start_ahead(kern, args)
+        insert_pending = None
         if need_store and n_copy > 0 and (wc, n_copy) not in inserts:
             g_abs = jax.ShapeDtypeStruct(
                 (nk, wc, ns_curr, ngk_c), jnp.complex128, sharding=gspec)
-            inserts[(wc, n_copy)] = _priced_executable(
+            insert_pending = _start_ahead(
                 _gslot_insert_kernel(mesh_xy, n_copy),
-                (store, g_abs, jnp.int32(0), jnp.int32(0)),
-                "psi_G_store.dual.keep", extra=chunk_bytes)
+                (store, g_abs, jnp.int32(0), jnp.int32(0)))
 
         t0 = _time.perf_counter()
         with timing.section("psi_G_store.gslot.read"):
@@ -3242,6 +3332,13 @@ def load_dual_centroid_parent_psi_G(
             if chunk is None:
                 continue
         t1 = _time.perf_counter()
+
+        if consumer_pending is not None:
+            consumers[wc] = _finish_priced(
+                *consumer_pending, "psi_G_store.dual.a2a_faces", extra=chunk_bytes)
+        if insert_pending is not None:
+            inserts[(wc, n_copy)] = _finish_priced(
+                *insert_pending, "psi_G_store.dual.keep", extra=chunk_bytes)
 
         if retain_hartree and not hartree_spilled and lo < nb_h:
             n_h_copy = min(wc, nb_h - lo)
@@ -3289,7 +3386,11 @@ def load_dual_centroid_parent_psi_G(
             mesh=mesh_xy, psi_G=hartree_dev)
         del hartree_dev
 
-    convert = _gslot_faces_kernel(mesh_xy)
+    for _fin_pend in (finish_C_pending, finish_T_pending):
+        if _fin_pend is not None and _fin_pend[1] is not None:
+            _fk, _ff = _fin_pend
+            if _fk not in _EXECUTABLES:
+                _EXECUTABLES[_fk] = _ff.result()
     faces_C = _finish_centroid_faces(finish_C, (acc_y_C, acc_x_C), nk, convert=convert)
     faces_T = _finish_centroid_faces(finish_T, (acc_y_T, acc_x_T), nk, convert=convert)
 
@@ -3390,6 +3491,45 @@ def _prepare_fresh_parent_faces(
     _hartree_nb = min(_hartree_nb, int(wfn.nbands))
     preloaded_current = None
     with timing.section("gw_jax.load_centroid_wfns"):
+    	if (not charge_zeta_reused and _parent_zeta_plan is not None
+    			and _mb_plan is not None):
+    		from isdf.core import (
+    			precompile_cct_ahead, precompile_charge_factor_ahead,
+    			_is_fft_negation)
+    		_use_ibz_pre = (bool(zeta_contract.write_ibz_only_charge)
+    		                and getattr(sym, 'q_irr_full_idx', None) is not None)
+    		if _use_ibz_pre:
+    			from .qgrid_symmetry import resolve_qgrid_symmetry_tables
+    			_use_ibz_pre = bool(resolve_qgrid_symmetry_tables(
+    				sym=sym, centroid_indices=centroid_indices,
+    				fft_grid=meta.fft_grid, translations=wfn.translations,
+    				context="ζ̃ IBZ precompile",
+    				announce_fallback=False).use_ibz)
+    		_nq_pre = (int(sym.q_irr_full_idx.shape[0]) if _use_ibz_pre
+    		           else int(meta.nk_tot))
+    		_complete_pairs_pre = (
+    			tuple(zeta_contract.band_range_left)
+    			!= tuple(zeta_contract.band_range_right))
+    		_fft_close_pre = False
+    		if _complete_pairs_pre:
+    			from symmetry_maps import q_negation_index
+    			_fft_close_pre = _is_fft_negation(
+    				q_negation_index(meta.kgrid), meta.kgrid)
+    		_n_rmu_solve_pre = int(getattr(meta, 'mu_solve_extent', meta.n_rmu))
+    		_fuse_pad_pre = (
+    			_n_rmu_solve_pre == int(meta.n_rmu_padded)
+    			and int(meta.n_rmu_padded) > int(meta.n_rmu))
+    		precompile_cct_ahead(
+    			k_unfold_plan=_parent_zeta_plan, kgrid=meta.kgrid,
+    			mesh_xy=mesh_xy,
+    			nb=int(band_slices.full_range[1] - band_slices.full_range[0]),
+    			n_q_rows=_nq_pre, layout="face",
+    			has_partners=_complete_pairs_pre, fft_close=_fft_close_pre,
+    			fuse_pad_diag=_fuse_pad_pre,
+    			equal_windows=(not _complete_pairs_pre))
+    		precompile_charge_factor_ahead(
+    			mesh_xy=mesh_xy, nq=_nq_pre, n_pad=int(meta.n_rmu_padded),
+    			n_log=_n_rmu_solve_pre, zeta_rcond=cfg.backend.zeta_rcond)
     	if _use_dual_bispinor_pass:
     		_need_charge_store = _mb_plan is not None
     		_need_current_store = not all(

@@ -425,7 +425,7 @@ def build_all_tables(
             orders_tuple, rb_j, tuple(f_groups), q_j, wb_j)
 
         if return_device:
-            family_rows: list[list[jax.Array | None]] = [
+            family_rows: list[list[jnp.ndarray | None]] = [
                 [None] * n_proj for _ in range(len(families))]
             for reqs, block in zip(grouped_requests, transformed_groups):
                 offset = 0

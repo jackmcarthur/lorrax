@@ -578,8 +578,90 @@ def _w_orientation(all_identity, reads_w, reads_wt, *, weights_on_load=True):
     return "plus" if reads_w else "transpose"
 
 
+#: Window-0 (and multi-branch) compile_ahead futures overlapping tau.factor_read / setup.
+_WINDOW_AHEAD: dict = {}
+
+
+@lru_cache(maxsize=32)
+def _default_layout(ndim: int):
+    """Backend-native default layout for an ``ndim``-dimensional JAX array."""
+    return jnp.zeros((1,) * int(ndim), jnp.int32).format.layout
+
+
+def _default_format(ndim: int, sharding):
+    """Exact ``Format`` matching a live default-layout ``jax.Array`` on ``sharding``."""
+    from jax.experimental.layout import Format
+    return Format(_default_layout(int(ndim)), sharding)
+
+
+def _face_factor_format(mesh_xy, spec):
+    """Exact ``Format`` matching ``_face_factor_panel`` output (pole-major 4D)."""
+    from jax.experimental.layout import Format, Layout
+    dl = _default_layout(4)
+    return Format(
+        Layout(
+            major_to_minor=(3, 0, 1, 2),
+            tiling=dl.tiling,
+            sub_byte_element_size_in_bits=dl.sub_byte_element_size_in_bits,
+        ),
+        NamedSharding(mesh_xy, spec),
+    )
+
+
+def _window_compiled_key(run, arguments):
+    """Cache key identical to ``DeviceOmegaAccumulator.run_window``."""
+    return (
+        run,
+        jax.tree.structure(arguments),
+        tuple((tuple(x.shape), str(x.dtype), getattr(x, 'format', x.sharding))
+              for x in jax.tree.leaves(arguments)),
+    )
+
+
+def _start_window_compile_ahead(run, arguments):
+    """Lower synchronously and launch background XLA compilation into ``_WINDOW_AHEAD``."""
+    from common.jax_compile_cache import compile_ahead
+    from gw.ppm_accumulators import _WINDOW_COMPILED
+    key = _window_compiled_key(run, arguments)
+    if key in _WINDOW_COMPILED or key in _WINDOW_AHEAD:
+        return key
+    _WINDOW_AHEAD[key] = compile_ahead(run, *arguments)
+    return key
+
+
+def _drain_and_compile_windows(target, entries, *, antihermitian, overlap):
+    """Resolve precompiled window futures and compile any remaining spaces concurrently."""
+    from common.jax_compile_cache import compile_ahead
+    from gw.ppm_accumulators import _WINDOW_COMPILED, _device_window_runner
+    pending = []
+    for k, tau_args, t_pad, pack, n_active, active_count in entries:
+        run = _device_window_runner(
+            k, target._sharding, bool(antihermitian), target._reduce,
+            bool(overlap) and target._gpu, target._omega_axis,
+            target._deferred_reduce)
+        coeff = pack if target.is_grid else dict(pack, omega=target._omega)
+        arguments = (target._total, tuple(tau_args), t_pad, coeff, n_active, active_count)
+        key = _window_compiled_key(run, arguments)
+        if key in _WINDOW_COMPILED:
+            continue
+        fut = _WINDOW_AHEAD.pop(key, None)
+        if fut is not None:
+            pending.append((key, fut))
+        elif len(entries) > 1:
+            pending.append((key, compile_ahead(run, *arguments)))
+    for key, fut in pending:
+        if key not in _WINDOW_COMPILED:
+            _WINDOW_COMPILED[key] = fut.result()
+    return [
+        target.run_window(
+            k, tau_args, t_pad, pack, n_active, active_count,
+            antihermitian=antihermitian, overlap=overlap, compile_only=True)
+        for k, tau_args, t_pad, pack, n_active, active_count in entries
+    ]
+
+
 def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy, layout="face",
-                             weights_fn=_tangential_weights, stage="sigma"):
+                             weights_fn=_tangential_weights, stage="sigma", on_planned=None):
     """Read the factors once and bind W(τ) on the irreducible q for the window executable.
 
     Returns a :class:`WSynthesis` whose ``q_wedge`` is the store's q wedge
@@ -716,6 +798,125 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
             panels.append(dict(span=(lo, hi), get_kernel=get_kernel,
                                identity=identity, static=static, count=count))
         schedule["native_gemm_workspace_bytes_per_rank"] = native_workspace
+        # Per branch: the pair, or (every panel's realization the identity) the one orientation
+        # its load reads.  The unread tile slot carries the read one; the load never reads it.
+        all_identity = all(p["identity"] for p in panels)
+        from distrib_la import active_weights_on_load, mesh_platform
+        weights_on_load = active_weights_on_load(mesh_platform(mesh_xy))
+        def branch_orientation(space):
+            return _w_orientation(all_identity, *branch_reads(space), weights_on_load=weights_on_load)
+        def _w_kernel_for(orientation):
+            spans = tuple((p["span"], p["get_kernel"](orientation)) for p in panels)
+            def w_kernel(factors_by_panel, poles_by_panel, intervals, load, e_ref, t_node):
+                pair = None
+                for ((lo, hi), kernel), factors, poles2 in zip(spans, factors_by_panel, poles_by_panel):
+                    ranges = intervals[lo:hi]
+                    if pair is not None:
+                        # One panel's temporaries at a time: the next panel's
+                        # synthesis waits for the running pair.
+                        pair, factors, poles2 = jax.lax.optimization_barrier((pair, factors, poles2))
+                    if not chunked:
+                        part = kernel(factors, poles2, jnp.clip(ranges, 0, width), e_ref, t_node)
+                        if pair is None and (lo, hi) == (0, nq):
+                            # The one all-parent panel IS the parent pair.
+                            pair = part
+                        else:
+                            base = (_zeros(mesh_xy, (nq, m, m))(),) * 2 if pair is None else pair
+                            pair = tuple(b.at[lo:hi].add(v) for b, v in zip(base, part))
+                        continue
+
+                    def chunk(j, acc, factors=factors, poles2=poles2, ranges=ranges, lo=lo, hi=hi,
+                              kernel=kernel):
+                        selected = jnp.clip(ranges - j*width, 0, width)
+
+                        def add(acc):
+                            # Chunk j is read from the counter once, behind a barrier
+                            # (the R82 remat hazard, as the window runner's node reads).
+                            faces, poles_j = jax.lax.optimization_barrier((
+                                tuple(jax.lax.dynamic_index_in_dim(f, j, 0, keepdims=False)
+                                      for f in factors),
+                                jax.lax.dynamic_index_in_dim(poles2, j, 0, keepdims=False)))
+                            part = kernel(faces, poles_j, selected, e_ref, t_node)
+                            return tuple(a.at[lo:hi].add(v) for a, v in zip(acc, part))
+                        # A chunk with no active column in this window adds nothing.
+                        return jax.lax.cond(jnp.any(selected[:, 1] > selected[:, 0]),
+                                            add, lambda acc: acc, acc)
+                    pair = jax.lax.fori_loop(
+                        0, n_chunks, chunk,
+                        (_zeros(mesh_xy, (nq, m, m))(),) * 2 if pair is None else pair)
+                return (*pair, load)
+            return w_kernel
+        # Build only the orientation plans actually needed by this store's branches.
+        w_kernels = {}
+
+        def _get_w_kernel(orientation):
+            if orientation not in w_kernels:
+                w_kernels[orientation] = _w_kernel_for(orientation)
+            return w_kernels[orientation]
+
+        active_orientations = {branch_orientation(sp) for sp in (("cond", "val") if ordered else ("cond",))}
+        for o in sorted(active_orientations | {"pair"}):
+            _get_w_kernel(o)
+        w_kernel = w_kernels["pair"]
+
+        def window_intervals(indices, bounds):
+            # Host plan data: the Σ executor stacks every window's intervals into
+            # its window table (placed once per Σ call, read on device per window).
+            return tangential_intervals(frequencies, np.asarray(indices), np.asarray(bounds))
+
+        key = ("scalar-parent", mesh_xy, nq, m, width, n_chunks, ordered, q_wedge.wedge_key(),
+               tuple((p["span"], p["count"], p["static"]) for p in panels))
+        if weights_fn is not _tangential_weights:
+            key += (weights_fn.__name__,)
+        if on_planned is not None:
+            S = jax.ShapeDtypeStruct
+            rep_sh = NamedSharding(mesh_xy, P())
+            if local:
+                ndev = int(mesh_xy.size)
+                nq_pad = ((nq + ndev - 1) // ndev) * ndev
+                abs_x = S((nq_pad, m, width), jnp.complex128,
+                          sharding=_default_format(3, NamedSharding(mesh_xy, P(("x", "y"), None, None))))
+                abs_p = S((nq_pad, width), jnp.float64,
+                          sharding=_default_format(2, NamedSharding(mesh_xy, P(("x", "y"), None))))
+                abs_pf, abs_pp = ((abs_x, None),), (abs_p,)
+            else:
+                abs_pf_list, abs_pp_list = [], []
+                for panel in panels:
+                    lo_p, hi_p = panel["span"]
+                    cnt_p = hi_p - lo_p
+                    if layout == "face" and not chunked:
+                        fx_p = tuple(
+                            S((cnt_p, m, 1, width), jnp.complex128,
+                              sharding=_face_factor_format(mesh_xy, spec))
+                            for spec in factor_specs)
+                        pp_p = S((cnt_p, width), jnp.float64, sharding=_default_format(2, rep_sh))
+                    elif not chunked:
+                        fx_p = tuple(
+                            S((cnt_p, m, 1, width), jnp.complex128,
+                              sharding=_default_format(4, NamedSharding(mesh_xy, spec)))
+                            for spec in factor_specs)
+                        pp_p = S((cnt_p, width), jnp.float64, sharding=_default_format(2, rep_sh))
+                    else:
+                        fx_p = tuple(
+                            S((n_chunks, cnt_p, m, 1, width), jnp.complex128,
+                              sharding=_default_format(5, NamedSharding(mesh_xy, P(None, *spec))))
+                            for spec in factor_specs)
+                        pp_p = S((n_chunks, cnt_p, width), jnp.float64,
+                                 sharding=_default_format(3, rep_sh))
+                    abs_pf_list.append(fx_p)
+                    abs_pp_list.append(pp_p)
+                abs_pf, abs_pp = tuple(abs_pf_list), tuple(abs_pp_list)
+            abs_syn = WSynthesis(
+                w_kernel,
+                lambda space, intervals, _pf=abs_pf, _pp=abs_pp: (_pf, _pp, intervals, branch_load(space)),
+                lambda _pf=abs_pf, _pp=abs_pp: (_pf, _pp),
+                lambda _result=None: None,
+                native_workspace, key, tile_bytes=16 * nq * m * m // int(mesh_xy.size),
+                window_intervals=window_intervals)
+            abs_syn.q_wedge = q_wedge
+            abs_syn.branch_orientation = branch_orientation
+            abs_syn.w_kernel_for = lambda space: _get_w_kernel(branch_orientation(space))
+            on_planned(abs_syn)
     _band_fence('tau.factor_read', sync_ranks=timing.stage_sync())
     with timing.section('tau.factor_read'):
         capacity = getattr(meta, "tangential_capacity", None)
@@ -765,72 +966,6 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
             capacity.live_stages = (*ambient, f"{stage}.synthesis.resident")
             capacity.at_phase()
 
-    # Per branch: the pair, or (every panel's realization the identity) the one orientation
-    # its load reads.  The unread tile slot carries the read one; the load never reads it.
-    all_identity = all(p["identity"] for p in panels)
-    from distrib_la import active_weights_on_load, mesh_platform
-    weights_on_load = active_weights_on_load(mesh_platform(mesh_xy))
-    def branch_orientation(space):
-        return _w_orientation(all_identity, *branch_reads(space), weights_on_load=weights_on_load)
-    def _w_kernel_for(orientation):
-        spans = tuple((p["span"], p["get_kernel"](orientation)) for p in panels)
-        def w_kernel(factors_by_panel, poles_by_panel, intervals, load, e_ref, t_node):
-            pair = None
-            for ((lo, hi), kernel), factors, poles2 in zip(spans, factors_by_panel, poles_by_panel):
-                ranges = intervals[lo:hi]
-                if pair is not None:
-                    # One panel's temporaries at a time: the next panel's
-                    # synthesis waits for the running pair.
-                    pair, factors, poles2 = jax.lax.optimization_barrier((pair, factors, poles2))
-                if not chunked:
-                    part = kernel(factors, poles2, jnp.clip(ranges, 0, width), e_ref, t_node)
-                    if pair is None and (lo, hi) == (0, nq):
-                        # The one all-parent panel IS the parent pair.
-                        pair = part
-                    else:
-                        base = (_zeros(mesh_xy, (nq, m, m))(),) * 2 if pair is None else pair
-                        pair = tuple(b.at[lo:hi].add(v) for b, v in zip(base, part))
-                    continue
-
-                def chunk(j, acc, factors=factors, poles2=poles2, ranges=ranges, lo=lo, hi=hi,
-                          kernel=kernel):
-                    selected = jnp.clip(ranges - j*width, 0, width)
-
-                    def add(acc):
-                        # Chunk j is read from the counter once, behind a barrier
-                        # (the R82 remat hazard, as the window runner's node reads).
-                        faces, poles_j = jax.lax.optimization_barrier((
-                            tuple(jax.lax.dynamic_index_in_dim(f, j, 0, keepdims=False)
-                                  for f in factors),
-                            jax.lax.dynamic_index_in_dim(poles2, j, 0, keepdims=False)))
-                        part = kernel(faces, poles_j, selected, e_ref, t_node)
-                        return tuple(a.at[lo:hi].add(v) for a, v in zip(acc, part))
-                    # A chunk with no active column in this window adds nothing.
-                    return jax.lax.cond(jnp.any(selected[:, 1] > selected[:, 0]),
-                                        add, lambda acc: acc, acc)
-                pair = jax.lax.fori_loop(
-                    0, n_chunks, chunk,
-                    (_zeros(mesh_xy, (nq, m, m))(),) * 2 if pair is None else pair)
-            return (*pair, load)
-        return w_kernel
-    # Build only the orientation plans actually needed by this store's branches.
-    w_kernels = {}
-
-    def _get_w_kernel(orientation):
-        if orientation not in w_kernels:
-            w_kernels[orientation] = _w_kernel_for(orientation)
-        return w_kernels[orientation]
-
-    active_orientations = {branch_orientation(sp) for sp in (("cond", "val") if ordered else ("cond",))}
-    for o in sorted(active_orientations | {"pair"}):
-        _get_w_kernel(o)
-    w_kernel = w_kernels["pair"]
-
-    def window_intervals(indices, bounds):
-        # Host plan data: the Σ executor stacks every window's intervals into
-        # its window table (placed once per Σ call, read on device per window).
-        return tangential_intervals(frequencies, np.asarray(indices), np.asarray(bounds))
-
     def window_operands(space, intervals):
         return (panel_factors, panel_poles, intervals, branch_load(space))
 
@@ -849,10 +984,6 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
                 capacity.live_stages = ambient
             closed = True
 
-    key = ("scalar-parent", mesh_xy, nq, m, width, n_chunks, ordered, q_wedge.wedge_key(),
-           tuple((p["span"], p["count"], p["static"]) for p in panels))
-    if weights_fn is not _tangential_weights:
-        key += (weights_fn.__name__,)
     synthesis = WSynthesis(w_kernel, window_operands, lambda: (panel_factors, panel_poles),
                            close, native_workspace, key, tile_bytes=16 * nq * m * m // int(mesh_xy.size),
                            window_intervals=window_intervals)
@@ -1959,11 +2090,15 @@ def _integrate_sigma_batches(
                                     unique_spaces.append((space, k))
 
                             def compile_all():
-                                return [target.run_window(
-                                    k, arguments(kernel, prepared, space),
-                                    t_pad, coeff, n_active, active_count,
-                                    antihermitian=(win.project_code == 1), overlap=kernel.overlap,
-                                    compile_only=True) for space, k in unique_spaces]
+                                entries = [
+                                    (k, arguments(kernel, prepared, space),
+                                     t_pad, coeff, n_active, active_count)
+                                    for space, k in unique_spaces
+                                ]
+                                return _drain_and_compile_windows(
+                                    target, entries,
+                                    antihermitian=(win.project_code == 1),
+                                    overlap=kernel.overlap)
                             compiled = compile_all()
                             if kernel.overlap and not all(kernel.fits(c) for c in compiled):
                                 kernel.overlap = False
@@ -2888,6 +3023,18 @@ def compute_sigma_c_mpa_omega_grid(
                 edge_factor=edge_factor, pole_offset=lo))
             del Omega, B, B_odd
             gc.collect()
+        # Overlap Green operand placement compilation with CPU minimax rule planning.
+        _pre_subtile_faces = None
+        if (tau_kernel_factory is None and sector_context is None
+                and getattr(wfns, "green_parent", None) is not None):
+            from gw.subtile_stream import _compiled_green_placement
+            _sigma_axis_pre = sigma_band_axis(
+                int(wfns.slices.nb_sigma), mesh_xy, ansatz="dynamic")
+            (_p_xn, _p_yr, _p_xr, _p_yn, _, _) = parent_sigma_operands(wfns)
+            _p_xr = pad_to_axis(_p_xr, _sigma_axis_pre, axis=1)
+            _p_yn = pad_to_axis(_p_yn, _sigma_axis_pre, axis=3)
+            _pre_subtile_faces = (_p_xn, _p_yr, _p_xr, _p_yn)
+            _compiled_green_placement(mesh_xy, "axis", _pre_subtile_faces, ahead=True)
         # Rule fitting is its own timing row: on the Si b80/c504 deck the
         # cold fits took ~180 s of a 194 s "Sigma" stage while the tau
         # sweep took 6 s (2026-09-03, runs/DEV/122), and the table
@@ -2984,11 +3131,191 @@ def compute_sigma_c_mpa_omega_grid(
                     f"{window['runtime_noise_budget']:.6g}")
         with timing.section("sigma.tau_sweep"):
             if tangential:
+                if (sector_context is None and tau_kernel_factory is None
+                        and _pre_subtile_faces is not None and plan):
+                    def _on_planned_window0(abs_syn):
+                        from gw.subtile_stream import (
+                            _compiled_green_placement, _with_borrowed_green_faces)
+                        from gw.ppm_tau_kernel import sigma_kconv_tables, sigma_pass_price
+                        from gw.ppm_accumulators import _device_window_runner, window_pairing
+                        from lxkit import device_vendor, memory
+                        from runtime.aot_memory import agreed_chunk, compiled_new_bytes
+                        from runtime.tiles import TILE_BYTES
+
+                        placement = _compiled_green_placement(mesh_xy, "axis", _pre_subtile_faces)
+                        place_new = -agreed_chunk(-compiled_new_bytes(placement))
+                        sum_layout = ("axis" if place_new <= memory.room(bucketed=False)
+                                      else "face")
+                        if sum_layout != "axis":
+                            placement = _compiled_green_placement(
+                                mesh_xy, sum_layout, _pre_subtile_faces)
+                        out_formats = getattr(placement, "output_formats", None)
+                        placed_abs = (
+                            jax.tree.map(
+                                lambda a, f: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=f),
+                                placement.out_info, out_formats)
+                            if out_formats is not None else
+                            jax.tree.map(
+                                lambda a: jax.ShapeDtypeStruct(
+                                    a.shape, a.dtype, sharding=getattr(a, "format", a.sharding)),
+                                placement.out_info))
+                        source_abs = jax.tree.map(
+                            lambda a: jax.ShapeDtypeStruct(
+                                a.shape, a.dtype, sharding=getattr(a, "format", a.sharding)),
+                            _pre_subtile_faces)
+                        prepared_abs = _with_borrowed_green_faces(
+                            sum_layout, source_abs, placed_abs)
+
+                        s_axis = sigma_band_axis(
+                            int(wfns.slices.nb_sigma), mesh_xy, ansatz="dynamic")
+                        f_kwargs = sigma_face_kernel_kwargs(wfns)
+                        f_kwargs["face_band_extent"] = s_axis.carrier
+                        k_plan = wfns.green_parent.plan
+                        n_par = int(k_plan.n_parent)
+                        spatial_shape = (n_par, s_axis.carrier, s_axis.carrier)
+                        out_sh = NamedSharding(mesh_xy, P(None, None, "x", "y"))
+                        rep_sh = NamedSharding(mesh_xy, P())
+                        px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+                        is_gpu = device_vendor(mesh_xy.devices.flat[0]) in ("cuda", "rocm")
+                        br_norm = (
+                            tuple((int(lo), None if hi is None else int(hi))
+                                  for lo, hi in band_brackets)
+                            if band_brackets is not None else None)
+                        bracketed = br_norm is not None
+                        S = jax.ShapeDtypeStruct
+                        tau_cap = max(
+                            max((len(r.window.nodes.t) for r in plan), default=0),
+                            int(geometry.get("sc_tau_capacity") or 0))
+                        if tau_cap <= 0:
+                            return
+                        if request is None:
+                            om_vec = np.asarray(grid_ry, np.float64)
+                            if om_vec.ndim != 1 or not om_vec.size:
+                                return
+                            defer_finish = False
+                            omega_axis = 0
+                            if bracketed:
+                                reduce_fn = _band_count_reduce(mesh_xy, len(br_norm))
+                                n_between = max(len(br_norm) - 2, 0)
+                                abs_total = (
+                                    tuple(S((om_vec.size, *spatial_shape), jnp.complex128,
+                                            sharding=_default_format(4, out_sh))
+                                          for _ in range(len(br_norm) - n_between)),
+                                    tuple(S((om_vec.size, n_par, s_axis.carrier, py),
+                                            jnp.complex128, sharding=_default_format(4, out_sh))
+                                          for _ in range(n_between)),
+                                )
+                            else:
+                                reduce_fn = None
+                                abs_total = S((om_vec.size, *spatial_shape), jnp.complex128,
+                                              sharding=_default_format(4, out_sh))
+                            deferred_reduce = None
+                            abs_coeff = S((tau_cap, om_vec.size), jnp.complex128,
+                                          sharding=_default_format(2, rep_sh))
+                        else:
+                            n_counts = len(br_norm) if bracketed else 1
+                            keep = (tuple(sorted({int(i) for i in band_matrix_counts}))
+                                    if band_matrix_counts is not None else None)
+                            n_matrix = len(keep) if keep is not None else (2 if n_counts > 1 else 1)
+                            local_win_bytes = 16 * n_par * (
+                                2 * n_matrix * s_axis.carrier * s_axis.carrier
+                                + n_counts * int(request.n_slot) * s_axis.carrier)
+                            defer_finish = (px == py and px * py > 1
+                                            and local_win_bytes <= TILE_BYTES)
+                            n_br_key = len(br_norm) if bracketed else None
+                            reduce_fn = _on_shell_reduce(mesh_xy, n_br_key, keep)
+                            deferred_reduce = (_on_shell_local_reduce(n_br_key, keep)
+                                               if defer_finish else None)
+                            omega_axis = None
+                            abs_total = (
+                                tuple(S((2, *spatial_shape), jnp.complex128,
+                                        sharding=_default_format(4, out_sh))
+                                      for _ in range(n_matrix)),
+                                tuple(S((int(request.n_slot), n_par, s_axis.carrier, py),
+                                        jnp.complex128, sharding=_default_format(4, out_sh))
+                                      for _ in range(n_counts)),
+                            )
+                            pad_c = int(s_axis.carrier) - int(request.parent_ry.shape[-1])
+                            own_sh = request.parent_index.shape[:-1] + (
+                                int(request.parent_index.shape[-1]) + pad_c,)
+                            om_sh = request.parent_ry.shape[:-1] + (
+                                int(request.parent_ry.shape[-1]) + pad_c,)
+                            om_dt = np.asarray(request.parent_ry).dtype
+                            abs_coeff = dict(
+                                alpha=S((tau_cap,), jnp.complex128,
+                                        sharding=_default_format(1, rep_sh)),
+                                own=S(own_sh, jnp.bool_,
+                                      sharding=_default_format(len(own_sh), rep_sh)),
+                                scal=S((4,), jnp.complex128,
+                                       sharding=_default_format(1, rep_sh)),
+                                omega=S(om_sh, om_dt,
+                                        sharding=_default_format(len(om_sh), rep_sh)),
+                            )
+                        kgrid_pre = (int(meta.nkx), int(meta.nky), int(meta.nkz))
+                        sigma_kij = _get_sigma_kij_kernel(
+                            mesh_xy=mesh_xy, kgrid=kgrid_pre, brackets=br_norm,
+                            q_wedge=abs_syn.q_wedge, sum_layout=sum_layout,
+                            defer_finish=defer_finish, **f_kwargs)
+
+                        def scalar_spatial(xn, yr, xr, yn, energies, weight, e_ref, t,
+                                           interactions, g_load, sigma_kij=sigma_kij):
+                            return sigma_kij(xn, yr, xr, yn, energies, weight, e_ref, t,
+                                             *interactions, g_load)
+                        scalar_spatial.price = sigma_pass_price(sigma_kij)
+                        spatial_key = (
+                            "scalar-parent", mesh_xy, kgrid_pre, br_norm, sum_layout,
+                            bool(defer_finish), abs_syn.q_wedge.wedge_key(),
+                            tuple(sorted(f_kwargs.items(), key=lambda kv: kv[0])))
+                        syn_tau = SynthesisTau(
+                            scalar_spatial, abs_syn, prepared_abs[1], prepared_abs[3],
+                            abs_syn.native, "sigma.synthesis.window", meta, spatial_key,
+                            (k_plan,), kconv_tables=sigma_kconv_tables(mesh_xy, k_plan),
+                            overlap=window_pairing(mesh_xy))
+                        t_pad_abs = S((tau_cap,), jnp.complex128,
+                                      sharding=_default_format(1, rep_sh))
+                        n_act_abs = S((), jnp.int32, sharding=_default_format(0, rep_sh))
+                        act_cnt_abs = S((), jnp.int32, sharding=_default_format(0, rep_sh))
+                        e_ref_abs = S((), jnp.float64, sharding=_default_format(0, rep_sh))
+                        seen = set()
+                        for r in plan:
+                            k_fn = syn_tau.window_kernel(r.space)
+                            ah = bool(r.window.project_code == 1)
+                            sig = (id(k_fn), ah, bool(r.band_weight is not None))
+                            if sig in seen:
+                                continue
+                            seen.add(sig)
+                            e_par = k_plan.parent_rows(r.E_A)
+                            m_par = k_plan.parent_rows(r.window.mask_A)
+                            e_abs = S(
+                                tuple(e_par.shape), jnp.asarray(e_par).dtype,
+                                sharding=(e_par.format if isinstance(e_par, jax.Array)
+                                          else _default_format(e_par.ndim, rep_sh)))
+                            sel_dt = (jnp.float64 if r.band_weight is not None else jnp.bool_)
+                            sel_abs = S(tuple(m_par.shape), sel_dt,
+                                        sharding=_default_format(m_par.ndim, rep_sh))
+                            iv0 = np.ascontiguousarray(abs_syn.window_intervals(
+                                r.pole_indices, r.bounds))
+                            iv_abs = S(iv0.shape, iv0.dtype,
+                                       sharding=_default_format(iv0.ndim, rep_sh))
+                            tau_args = syn_tau.window_arguments(
+                                prepared_abs[0], prepared_abs[2], e_abs, sel_abs,
+                                e_ref_abs, e_ref_abs, r.space, iv_abs)
+                            run = _device_window_runner(
+                                k_fn, out_sh, ah, reduce_fn,
+                                bool(syn_tau.overlap) and is_gpu, omega_axis,
+                                deferred_reduce)
+                            _start_window_compile_ahead(
+                                run, (abs_total, tuple(tau_args), t_pad_abs,
+                                      abs_coeff, n_act_abs, act_cnt_abs))
+                else:
+                    _on_planned_window0 = None
+
                 _band_fence('tau.synthesis_setup', sync_ranks=timing.stage_sync())
                 with timing.section('tau.synthesis_setup'):
                     synthesis = (_tangential_w_synthesis(
                         reader, meta, ledger, frequencies, schedule, mesh_xy=mesh_xy,
-                        layout=schedule.get("factor_layout", wfns.layout))
+                        layout=schedule.get("factor_layout", wfns.layout),
+                        on_planned=_on_planned_window0)
                         if sector_context is None else sector_context["synthesis"](
                             reader, ledger, frequencies, schedule))
                     log.debug("  " + getattr(synthesis, "path_note",

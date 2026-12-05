@@ -79,10 +79,9 @@ def _pencil(zps, columns, padding, step, *, size, rank):
 def _bucket_extent(n: int) -> int:
     """Coarse bucket >= n so ragged pencils share at most 1-2 XLA executables."""
     n = max(1, int(n))
-    if n <= 1536:
-        return 1536
-    if n <= 3072:
-        return 3072
+    for b in (1024, 1536, 2048, 3072):
+        if n <= b:
+            return b
     return 1 << (n - 1).bit_length()
 
 
@@ -173,11 +172,11 @@ def _program(key):
 
 
 #: Shift pencils at or below this row extent run directly on host SciPy
-#: (``minimax.host_pencils`` at pinned BLAS threads: ~12 ms at size 512, full
-#: bidiagonal SVD precision, zero XLA compiles). Larger pencils (e.g. Fe V2
-#: size 1460, ~1.3 s/geometry on CPU) compile and run on the process's
-#: accelerator in at most 1-2 coarse buckets.
-_HOST_PENCIL_MAX_SIZE = 768
+#: (``minimax.host_pencils`` at pinned BLAS threads: ~15-30 ms at size 800-1024,
+#: full bidiagonal SVD precision, zero XLA compiles and zero GPU dilation HBM).
+#: Larger pencils (e.g. Fe V2 size 1460, ~1.3 s/geometry on CPU) compile and run
+#: on the process's accelerator in tight buckets [1024, 1536, 2048, 3072].
+_HOST_PENCIL_MAX_SIZE = 1024
 
 
 from contextlib import contextmanager

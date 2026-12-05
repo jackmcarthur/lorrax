@@ -1,4 +1,3 @@
-import gc
 import os
 import time
 from typing import NamedTuple
@@ -124,6 +123,8 @@ def _fit_mubatch(
     distrib_la_batched_route, n_rmu_solve,
     q_irr_full_idx, q_neg_idx, q_frac, sphere_idx, ngk_per_q,
     mu_basis, gvec_components, scratch_dir, print_fn, defer_zeta_write=False,
+    precompiled_route_g=None, precomputed_tables=None,
+    precompile_n_keep=None, precompile_sym=None,
 ):
     """The μ-batch fit: Z^{μ_L}_q(G) of every channel by batches, C⁻¹ on the sphere.
 
@@ -207,8 +208,12 @@ def _fit_mubatch(
             np.asarray(k_unfold_plan.irr_idx, np.int32),
             np.asarray(k_unfold_plan.sym_idx, np.int32), anti,
             np.asarray(k_unfold_plan.spin_action_full, np.complex128), pslot, phase, kv))
-        cyl = psi_cylinder_tables(wfn.box_index(k="full_bz"), fft_grid, axis,
-                                  ngkmax=int(wfn.ngkmax))
+        if precomputed_tables is not None:
+            cyl, zt_pre = precomputed_tables
+        else:
+            cyl = psi_cylinder_tables(wfn.box_index(k="full_bz"), fft_grid, axis,
+                                      ngkmax=int(wfn.ngkmax))
+            zt_pre = None
     def _pad_band_weights(wf):
         vals = np.asarray(jax.device_get(wf))[:nb]
         return vals if nb_p == nb else np.pad(vals, (0, nb_p - nb))
@@ -222,7 +227,8 @@ def _fit_mubatch(
     # ---- the named pads shared by kernel, store and finalize --------------
     q_axis = padded_axis(Q, P_, name="μ-batch stored q rows")
     g_axis = padded_axis(ngkmax, int(plan.g_tile), name="μ-batch ζ-sphere G tiles")
-    zt = zmb.zeta_plane_tables(gvec_components, ngk_per_q, fft_grid, axis, g_axis)
+    zt = (zt_pre if zt_pre is not None
+          else zmb.zeta_plane_tables(gvec_components, ngk_per_q, fft_grid, axis, g_axis))
     # μ-owned rows: rank p owns slots p·c + [0, c) of every batch, whole
     # orbits per owner (the owner unfolds its own pair projectors).
     # The planner floors the bins at the widest orbit; the owner streams its
@@ -255,6 +261,13 @@ def _fit_mubatch(
         mb = zmb.best_owner_orbit_batches(k_unfold_plan, mu_pad, P_, c_max=int(c_max))
         c_out, n_blk_ = route_g_plane_chunk(plan, int(mb.c), P_)
         n_blk = n_blk_ if n_blk is None else int(n_blk)
+        pre_key = (int(c_max), int(n_blk))
+        if precompiled_route_g is not None and pre_key in precompiled_route_g:
+            mb_p, c_out_p, n_blk_p, kern_args, kernel, fut = precompiled_route_g.pop(pre_key)
+            with timing.section("zeta_fit.mubatch.compile"):
+                compiled = fut.result()
+            builds[int(c_max)] = (mb_p, c_out_p, n_blk_p, kern_args, kernel, compiled)
+            return compiled
         kern_args = dict(
             mesh=mesh_xy, kgrid=kgrid, fft_grid=fft_grid, ns=ns, b=int(mb.b),
             q_sel=q_irr_full_idx, q_axis=q_axis, q_neg=q_neg_idx, qvec_frac=q_frac,
@@ -397,9 +410,39 @@ def _fit_mubatch(
                             'reduce-scatter', 'collective-permute')}
         log.debug(f"[mubatch_dbg] route G collectives in the batch HLO (stage 0 once, run per "
                   f"parent chunk): {n_coll}")
+    # Pre-construct ZetaG handles so post-loop V-contraction / wedge-packing
+    # XLA compilations can overlap with the GPU mubatch loop below.
+    zetas = {}
+    for ch, store in zip(channels, stores):
+        zetas[int(ch.vertex)] = zmb.ZetaG(
+            store, mesh=mesh_xy, L_q=ch.L_q, lu_piv=ch.lu_piv,
+            solver_kind=ch.solver_kind,
+            batched_route=distrib_la_batched_route,
+            n_rmu_solve=n_rmu_solve, n_rmu=int(meta.n_rmu), mu_basis=mu_basis,
+            ngk_per_q=ngk_per_q, gvec_components=gvec_components,
+            path=ch.output_file, print_fn=print_fn)
+
+    def _overlap_post_mubatch_compiles():
+        if vertices == (0,):
+            z0 = zetas[0]
+            ch0 = channels[0]
+            if (precompile_n_keep is not None
+                    and z0.solver_kind in ('rank_truncate', 'inverse')):
+                z0.precompile_contract_v_ahead(
+                    with_v=True,
+                    need_zt=bool(ch0.write and defer_zeta_write),
+                    n_keep=int(precompile_n_keep),
+                    room_hint=room)
+            if precompile_sym is not None:
+                from .gw_init import precompile_coulomb_wedge_ahead
+                precompile_coulomb_wedge_ahead(
+                    sym=precompile_sym, centroid_indices=centroid_indices,
+                    meta=meta, mesh_xy=mesh_xy)
+
     with timing.section("zeta_fit.mubatch.loop"):
         # One batch of lookahead: β+1 is on the device while β is written.
         pending = launch(0)
+        _overlap_post_mubatch_compiles()
         for beta in range(n_batch):
             t0 = time.perf_counter()
             rows = pending
@@ -438,15 +481,8 @@ def _fit_mubatch(
              f"{resolved_plan.placement}, overlapped with the next batch)")
 
     # ---- ζ = C⁻¹ Z, held lazily; written only for a file consumer --------
-    zetas = {}
     for ch, store in zip(channels, stores):
-        zeta_g = zmb.ZetaG(
-            store, mesh=mesh_xy, L_q=ch.L_q, lu_piv=ch.lu_piv,
-            solver_kind=ch.solver_kind,
-            batched_route=distrib_la_batched_route,
-            n_rmu_solve=n_rmu_solve, n_rmu=int(meta.n_rmu), mu_basis=mu_basis,
-            ngk_per_q=ngk_per_q, gvec_components=gvec_components,
-            path=ch.output_file, print_fn=print_fn)
+        zeta_g = zetas[int(ch.vertex)]
         if ch.write:
             # ONE ζ file open at a time: the SlabIO writer is asynchronous
             # and its writes are collective MPI-IO, so two handles with
@@ -471,7 +507,6 @@ def _fit_mubatch(
             log.debug(f"  μ-batch ζ file (μ_L={ch.vertex}) prepared in "
                      f"{time.perf_counter() - t_w:.2f}s")
         log.debug(store.receipt())
-        zetas[int(ch.vertex)] = zeta_g
     return zetas, n_run, n_batch
 
 
@@ -706,6 +741,114 @@ def fit_zeta_to_h5(
         nq=int(k_unfold_plan.n_parent), dtype=jnp.complex128, layout=layout,
         warmup=False)
     log.debug(f"  {_face_gemm.describe()}")
+    # Overlap route-G mubatch kernel compilation with CCT + cholesky below.
+    _precompiled_route_g = {}
+    _precomputed_tables = None
+    _precompile_n_keep = None
+    _vertex_terms = tuple(current_fit_terms(v, current_basis_rows) for v in vertices)
+    if parent_psi is not None and hasattr(parent_psi, "psi_G"):
+        from isdf import zeta_mubatch as _zmb
+        from common.wfn_transforms import psi_cylinder_tables as _psi_cyl_tables
+        from common.jax_compile_cache import compile_ahead as _compile_ahead
+        from runtime.padding import mesh_divisor as _mesh_div, padded_axis as _padded_axis
+        from gw.gflat_memory_model import route_g_plane_chunk as _route_g_plane_chunk
+        _P = int(_mesh_div(mesh_xy))
+        _fft_grid = tuple(int(v) for v in meta.fft_grid)
+        _axis = int(np.argmax(_fft_grid))
+        _Q_pre = int(_gflat_sphere_idx_padded.shape[0])
+        _ngkmax_pre = int(_gflat_sphere_idx_padded.shape[1])
+        _q_ax_pre = _padded_axis(_Q_pre, _P, name="μ-batch stored q rows")
+        _g_ax_pre = _padded_axis(_ngkmax_pre, int(mubatch_plan.g_tile), name="μ-batch ζ-sphere G tiles")
+        _cyl_pre = _psi_cyl_tables(
+            wfn.box_index(k="full_bz"), _fft_grid, _axis, ngkmax=int(wfn.ngkmax))
+        _zt_pre = _zmb.zeta_plane_tables(
+            _gflat_gvec_components, _gflat_ngk_per_q, _fft_grid, _axis, _g_ax_pre)
+        _precomputed_tables = (_cyl_pre, _zt_pre)
+        _plane_from_col_pre = np.asarray(jax.device_get(_cyl_pre[2]))
+        _n_par_pre, _nb_p_pre, _ns_pre, _ngk_c_pre = (int(v) for v in parent_psi.psi_G.shape)
+        _b_lo_pre = int(band_range_full[0])
+        _b_hi_pre = min(int(band_range_full[1]),
+                        int(getattr(meta, "b_id_4_user", 0) or band_range_full[1]))
+        _nb_pre = _b_hi_pre - _b_lo_pre
+        _wl_pre = np.asarray(jax.device_get(weight_l_face))[:_nb_pre]
+        _wr_pre = np.asarray(jax.device_get(weight_r_face))[:_nb_pre]
+        if _nb_p_pre != _nb_pre:
+            _wl_pre = np.pad(_wl_pre, (0, _nb_p_pre - _nb_pre))
+            _wr_pre = np.pad(_wr_pre, (0, _nb_p_pre - _nb_pre))
+        _eq_win_pre = bool(np.array_equal(_wl_pre, _wr_pre))
+        _c_plan_pre = max(int(mubatch_plan.min_c), int(mubatch_plan.b) // _P)
+        _mb_pre = _zmb.best_owner_orbit_batches(
+            k_unfold_plan, int(n_rmu_padded), _P, c_max=int(_c_plan_pre))
+        _c_out_pre, _n_blk_pre = _route_g_plane_chunk(mubatch_plan, int(_mb_pre.c), _P)
+        _kern_args_pre = dict(
+            mesh=mesh_xy, kgrid=tuple(int(v) for v in kgrid), fft_grid=_fft_grid,
+            ns=int(meta.nspinor), b=int(_mb_pre.b),
+            q_sel=q_irr_full_idx, q_axis=_q_ax_pre, q_neg=_q_neg_idx,
+            qvec_frac=q_irr_frac,
+            n_col=int(_cyl_pre[0].shape[1]), n_s=int(_cyl_pre[0].shape[2]),
+            plane_from_col=_plane_from_col_pre, n_pg=int(mubatch_plan.r_sub),
+            axis=_axis, n_src=_n_par_pre, vertices=vertices,
+            c_out=_c_out_pre, n_blk=_n_blk_pre,
+            n_pc=int(mubatch_plan.p_chunk(int(_mb_pre.b))),
+            vertex_terms=_vertex_terms, equal_windows=_eq_win_pre,
+            zc_static=_zt_pre[0])
+        _kern_pre = _zmb.make_route_g_kernel(**_kern_args_pre)
+        _rep_sh = NamedSharding(mesh_xy, P())
+        _rank_sh = NamedSharding(mesh_xy, P(('x', 'y')))
+        _g_sh = NamedSharding(mesh_xy, P(None, None, None, ('x', 'y')))
+        _g3_sh = NamedSharding(mesh_xy, P(None, ('x', 'y'), None))
+        _ngk_child_pre = int(wfn.gvecs(k="full_bz").shape[1])
+        _spin_shape_pre = tuple(int(v) for v in np.asarray(k_unfold_plan.spin_action_full).shape)
+        _S = jax.ShapeDtypeStruct
+        _abs_args = (
+            _S((_n_par_pre, _nb_p_pre, _ns_pre, _ngk_c_pre), parent_psi.psi_G.dtype, sharding=_g_sh),
+            _S((_nb_p_pre,), _wl_pre.dtype, sharding=_rep_sh),
+            _S((_nb_p_pre,), _wr_pre.dtype, sharding=_rep_sh),
+            _S((_n_par_pre, 3), jnp.float64, sharding=_rep_sh),
+            _S((_n_par_pre, _ngk_c_pre, 3), jnp.int32, sharding=_g3_sh),
+            _S((int(_mb_pre.b), 3), jnp.float64, sharding=_rep_sh),
+            _S((int(_mb_pre.b),), jnp.float64, sharding=_rep_sh),
+            tuple(_S(np.asarray(a).shape, np.asarray(a).dtype, sharding=_rep_sh) for a in _cyl_pre[:2]),
+            tuple(_S(a.shape, a.dtype, sharding=_rep_sh) for a in _zt_pre),
+            (
+                _S((nk_tot,), jnp.int32, sharding=_rep_sh),
+                _S((nk_tot,), jnp.int32, sharding=_rep_sh),
+                _S((nk_tot,), jnp.bool_, sharding=_rep_sh),
+                _S(_spin_shape_pre, jnp.complex128, sharding=_rep_sh),
+                _S((nk_tot, _ngk_child_pre), jnp.int32, sharding=_rep_sh),
+                _S((nk_tot, _ngk_child_pre), jnp.complex128, sharding=_rep_sh),
+                _S((nk_tot, 3), jnp.float64, sharding=_rep_sh),
+            ),
+            tuple(_S(a.shape, a.dtype, sharding=_rank_sh)
+                  for a in (_mb_pre.left_perm[0], _mb_pre.left_L[0])),
+        )
+        _fut_pre = _compile_ahead(_kern_pre, *_abs_args)
+        _precompiled_route_g[(int(_c_plan_pre), int(_n_blk_pre))] = (
+            _mb_pre, _c_out_pre, _n_blk_pre, _kern_args_pre, _kern_pre, _fut_pre)
+    if vertices == (0,):
+        from .v_q_g_flat import (
+            _resolve_ibz_q_list, _one_leg_columns, _head_slot_table, _head_shell)
+        _ibz_pre = _resolve_ibz_q_list(
+            sym=sym, centroid_indices=_cent_idx_np,
+            kgrid=kgrid, fft_grid=meta.fft_grid, context="V_q g-flat precompile")
+        _, _qf_pre, _, _rows_pre, _, _, _red_pre = _ibz_pre
+        _one_leg_pre = (
+            _one_leg_columns(
+                _gflat_gvec_components, sym=sym, sym_idx=_rows_pre,
+                q_irr_frac=q_irr_frac, kgrid=kgrid, fft_grid=meta.fft_grid)[0]
+            if (_red_pre and write_ibz_only) else None)
+        _head_pre = (
+            _head_slot_table(
+                q_irr_frac, _gflat_gvec_components, sys_dim=int(meta.sys_dim),
+                bvec=CoulombGeometry.from_wfn(wfn).bvec,
+                cell_volume=meta.cell_volume,
+                bdot=(np.asarray(wfn.bdot, dtype=np.float64)
+                      if int(meta.sys_dim) == 0 else None),
+                fft_grid=meta.fft_grid,
+                bare_coulomb_cutoff_ry=float(zeta_cutoff_ry)).sel
+            if int(meta.sys_dim) == 3 else None)
+        _precompile_n_keep = int(_head_shell(n_q_disk, _one_leg_pre, _head_pre).shape[1])
+
     channels = []
     _charge_rank = None
     for v in vertices:
@@ -774,7 +917,6 @@ def fit_zeta_to_h5(
             L_q, lu_piv = zeta_factor_resident(
                 L_q, lu_piv, mesh_xy, solver_kind=_kind)
         del C_q_flat
-        gc.collect()
 
         # zeta_q.h5 carries the source WFN's mf_header verbatim and an
         # isdf_header with the ζ-specific metadata.  SlabIO(mode='w') creates
@@ -800,7 +942,6 @@ def fit_zeta_to_h5(
                 rank0_transaction(path, stage="zeta_fit_headers", write=headers)
         channels.append(ZetaChannel(v, L_q, lu_piv, _kind, _write_file, output_files[v]))
     del _face_gemm
-    gc.collect()
 
     t_mb0 = time.perf_counter()
     zetas, n_run, n_total = _fit_mubatch(
@@ -810,14 +951,18 @@ def fit_zeta_to_h5(
         bispinor_lift=bispinor_lift, k_unfold_plan=k_unfold_plan,
         weight_l_face=weight_l_face, weight_r_face=weight_r_face,
         channels=channels,
-        vertex_terms=tuple(current_fit_terms(v, current_basis_rows) for v in vertices),
+        vertex_terms=_vertex_terms,
         distrib_la_batched_route=distrib_la_batched_route,
         n_rmu_solve=n_rmu_solve, q_irr_full_idx=q_irr_full_idx,
         q_neg_idx=_q_neg_idx, q_frac=q_irr_frac,
         sphere_idx=_gflat_sphere_idx_padded, ngk_per_q=_gflat_ngk_per_q,
         mu_basis=mu_basis, gvec_components=_gflat_gvec_components,
         scratch_dir=os.path.dirname(os.path.abspath(output_files[vertices[0]])),
-        print_fn=print_fn, defer_zeta_write=defer_zeta_write)
+        print_fn=print_fn, defer_zeta_write=defer_zeta_write,
+        precompiled_route_g=_precompiled_route_g,
+        precomputed_tables=_precomputed_tables,
+        precompile_n_keep=_precompile_n_keep,
+        precompile_sym=sym)
     if _charge_rank is not None:
         from isdf import cplus
         log.info(cplus.rank_text(_charge_rank), extra=block("isdf", label="zeta rank"))

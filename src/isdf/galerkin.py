@@ -155,7 +155,8 @@ class NodalInterp:
     """
 
     def __init__(self, nodal, node_frac, lattice_bohr, sys_dim, nspinor,
-                 target=None, target_frac=None, *, _aux_keys=None):
+                 target=None, target_frac=None, *, rank_carrier=None,
+                 n_targets=None, _aux_keys=None):
         self.nodal = nodal
         if _aux_keys is not None:
             self._node_key, self._lattice_key, self._target_key = _aux_keys
@@ -177,6 +178,19 @@ class NodalInterp:
         if (target is None) != (self.target_frac is None):
             raise ValueError("NodalInterp: target and target_frac go together")
         self.target = target
+        if nodal is not None:
+            self._rank_carrier = int(nodal.shape[2])
+        elif rank_carrier is not None:
+            self._rank_carrier = int(rank_carrier)
+        else:
+            raise ValueError(
+                "NodalInterp: rank_carrier is required when nodal is None")
+        if self.target_frac is not None:
+            self._n_targets = int(self.target_frac.shape[0])
+        elif n_targets is not None:
+            self._n_targets = int(n_targets)
+        else:
+            self._n_targets = int(self.node_frac.shape[0])
 
     @property
     def n_nodes(self) -> int:
@@ -190,7 +204,12 @@ class NodalInterp:
     def target_values(self):
         """``(nk, nb, t_carrier)`` states at the targets (the nodes' own
         nodal values when the targets are the nodes)."""
-        return self.nodal if self.target is None else self.target
+        val = self.nodal if self.target is None else self.target
+        if val is None:
+            raise RuntimeError(
+                "NodalInterp was loaded with need_backmap=False; "
+                "nodal/target back-map values are not resident")
+        return val
 
     @property
     def target_positions(self) -> np.ndarray:
@@ -198,12 +217,12 @@ class NodalInterp:
 
     @property
     def shape(self):
-        return (int(self.nodal.shape[2]), self.nspinor,
-                int(self.target_positions.shape[0]))
+        return (self._rank_carrier, self.nspinor, self._n_targets)
 
     def tree_flatten(self):
         aux = (self._node_key, self._lattice_key, self.sys_dim,
-               self.nspinor, self._target_key)
+               self.nspinor, self._target_key,
+               self._rank_carrier, self._n_targets)
         return (self.nodal, self.target), aux
 
     @classmethod
@@ -211,6 +230,7 @@ class NodalInterp:
         return cls(children[0], aux[0].array, aux[1].array,
                    aux[2], aux[3], target=children[1],
                    target_frac=None if aux[4] is None else aux[4].array,
+                   rank_carrier=aux[5], n_targets=aux[6],
                    _aux_keys=(aux[0], aux[1], aux[4]))
 
 
@@ -493,8 +513,18 @@ def _basis_read_meta(io) -> dict:
 
 def read_galerkin_basis(path, *, wfn, meta, centroid_indices, node_indices,
                         band_range, bispinor, refit_rcond, mesh_xy: Mesh,
-                        extra_rank_pad: int = 0) -> GalerkinBasis:
-    """Collectively validate and read a basis on the caller's target mesh."""
+                        extra_rank_pad: int = 0,
+                        need_backmap: bool = True,
+                        ctilde_spec: P | None = None) -> GalerkinBasis:
+    """Collectively validate and read a basis on the caller's target mesh.
+
+    When ``need_backmap=False`` (e.g. standalone ``htransform`` band paths
+    without ``get_centroids_fi`` or ``--qp-rotations``), skips reading the
+    unread ``nodal``, ``loewdin``, and ``target`` datasets while preserving
+    full provenance and geometry metadata.  ``ctilde_spec`` optionally places
+    ``ctilde`` directly into its consumer layout (e.g. ``P(None, None, 'x')``)
+    to eliminate a post-read reshard.
+    """
     import os
     from file_io.slab_io import SlabIO
 
@@ -510,21 +540,28 @@ def read_galerkin_basis(path, *, wfn, meta, centroid_indices, node_indices,
                 "Galerkin basis provenance mismatch: " + ", ".join(mismatches))
         carrier = _rank_carrier(stored["rank"], mesh_xy, extra_rank_pad)
         rows = P(None, None, ("x", "y"))
+        c_spec = rows if ctilde_spec is None else ctilde_spec
         nk, nb = stored["nk"], stored["nb"]
         # SlabIO's registered shape>dataset contract zero-extends the physical
         # logical dataset directly into the mesh-legal carrier shape.
-        nb_pad = -(-nb // int(mesh_xy.shape['x'])) * int(mesh_xy.shape['x'])
-        ctilde, nodal, loewdin = (
-            io.read_slab(name, shape=shape, partition_spec=spec)
-            for name, shape, spec in zip(
-                _BASIS_ARRAYS[:3], ((nk, nb, carrier),) * 2 + ((nk, nb_pad, nb_pad),),
-                (rows,) * 2 + (P(None, 'x', 'y'),)))
+        ctilde = io.read_slab(
+            _BASIS_ARRAYS[0], shape=(nk, nb, carrier), partition_spec=c_spec)
+        nodal = None
+        loewdin = None
         target = None
-        if stored["targets"]:
-            t_carrier = _rank_carrier(
-                stored["nspinor"] * stored["centroid_shape"][0], mesh_xy, 0)
-            target = io.read_slab(_BASIS_ARRAYS[3], shape=(nk, nb, t_carrier),
-                                  partition_spec=rows)
+        if need_backmap:
+            nb_pad = -(-nb // int(mesh_xy.shape['x'])) * int(mesh_xy.shape['x'])
+            nodal = io.read_slab(
+                _BASIS_ARRAYS[1], shape=(nk, nb, carrier), partition_spec=rows)
+            loewdin = io.read_slab(
+                _BASIS_ARRAYS[2], shape=(nk, nb_pad, nb_pad),
+                partition_spec=P(None, 'x', 'y'))
+            if stored["targets"]:
+                t_carrier = _rank_carrier(
+                    stored["nspinor"] * stored["centroid_shape"][0], mesh_xy, 0)
+                target = io.read_slab(
+                    _BASIS_ARRAYS[3], shape=(nk, nb, t_carrier),
+                    partition_spec=rows)
     requested = np.asarray(node_indices, dtype=np.int64).reshape(-1, 3)
     kept = requested[stored["node_keep"]]
     basis = GalerkinBasis(
@@ -532,7 +569,9 @@ def read_galerkin_basis(path, *, wfn, meta, centroid_indices, node_indices,
         basis_at_nodes=_node_interp(
             kept, nodal, meta=meta, wfn=wfn,
             nspinor=stored["nspinor"], target=target,
-            centroid_indices=centroid_indices),
+            centroid_indices=centroid_indices,
+            rank_carrier=carrier,
+            n_targets=stored["centroid_shape"][0]),
         rank_physical=stored["rank"], band_range=stored["band_range"],
         node_indices=_index_rows(kept), loewdin=loewdin,
         node_weights=stored["node_weights"],
@@ -563,7 +602,9 @@ def _index_rows(indices) -> tuple:
 
 
 def _node_interp(node_indices, nodal, *, meta, wfn, nspinor: int,
-                 target=None, centroid_indices=None) -> NodalInterp:
+                 target=None, centroid_indices=None,
+                 rank_carrier: int | None = None,
+                 n_targets: int | None = None) -> NodalInterp:
     """The :class:`NodalInterp` of the nodes around ``nodal``; with
     ``target`` the states at the ISDF centroids ``centroid_indices``."""
     from common.ws_images import lattice_bohr
@@ -572,7 +613,8 @@ def _node_interp(node_indices, nodal, *, meta, wfn, nspinor: int,
     return NodalInterp(nodal, frac(node_indices), lattice_bohr(wfn),
                        int(meta.sys_dim), nspinor, target=target,
                        target_frac=None if target is None else
-                       frac(centroid_indices))
+                       frac(centroid_indices),
+                       rank_carrier=rank_carrier, n_targets=n_targets)
 
 
 #: Scratch bound for one streamed normal-equation node-pair block.

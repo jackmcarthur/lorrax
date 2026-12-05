@@ -268,6 +268,8 @@ class HTransformProductionReport(ProductionReport):
             ("pre-main + imports", total("htransform.imports")),
             ("input + Galerkin", total("initialize_wfns")),
             ("fH construction", total("ht.build_fH_R")),
+            ("WS code table", total("ht.ws_code_table")),
+            ("path prep", total("ht.kpath_prep")),
             ("path eigensolve", total("ht.kpath_loop")),
             ("path recovery", total("ht.post_kpath")
              + total("ht.kpath_host_tail")),

@@ -272,23 +272,39 @@ def _validate_band_window_receipts(stored_w, stored_carrier, filename):
     return logical, carrier
 
 
-def _validate_window_from_open_h5(f, filename, band_slices=None,
-                                  n_rmu_logical=None) -> None:
-    """Authenticate a current bundle's window and centroid receipts on an open handle."""
-    from .commit_state import assert_committed
-    _require_current(f)
-    assert_committed(f, path=filename)
-    stored_w = np.asarray(f["band_window"]).tolist() if "band_window" in f else None
-    stored_split = (np.asarray(f["band_window_split"]).tolist()
-                    if "band_window_split" in f else None)
-    stored_schema = (
-        int(np.asarray(f[BAND_WINDOW_SCHEMA_DATASET])[()])
-        if BAND_WINDOW_SCHEMA_DATASET in f else None)
-    stored_carrier = (
-        np.asarray(f[BAND_WINDOW_CARRIER_DATASET]).tolist()
-        if BAND_WINDOW_CARRIER_DATASET in f else None)
-    stored_mu = (int(np.asarray(f["n_rmu_logical"])[()])
-                 if "n_rmu_logical" in f else None)
+def _extract_window_receipt(f) -> dict:
+    """Capture the small window/commit receipt fields from an already-open HDF5 handle."""
+    from .commit_state import COMMIT_STATE
+    return dict(
+        committed=(None if COMMIT_STATE not in f else int(f[COMMIT_STATE][0])),
+        stored_w=np.asarray(f["band_window"]).tolist() if "band_window" in f else None,
+        stored_split=(np.asarray(f["band_window_split"]).tolist()
+                      if "band_window_split" in f else None),
+        stored_schema=(
+            int(np.asarray(f[BAND_WINDOW_SCHEMA_DATASET])[()])
+            if BAND_WINDOW_SCHEMA_DATASET in f else None),
+        stored_carrier=(
+            np.asarray(f[BAND_WINDOW_CARRIER_DATASET]).tolist()
+            if BAND_WINDOW_CARRIER_DATASET in f else None),
+        stored_mu=(int(np.asarray(f["n_rmu_logical"])[()])
+                   if "n_rmu_logical" in f else None),
+    )
+
+
+def _validate_window_receipt(receipt: dict, filename, band_slices=None,
+                             n_rmu_logical=None) -> None:
+    """Validate pre-extracted window/commit receipt fields (no HDF5 reopen)."""
+    committed = receipt["committed"]
+    if committed is not None and committed != 1:
+        raise ValueError(
+            f"GATE io_global_commit: path={filename}; "
+            "stage=restart read; artifact is not globally committed. "
+            "Do not reuse this incomplete artifact; rebuild in a new run directory.")
+    stored_w = receipt["stored_w"]
+    stored_split = receipt["stored_split"]
+    stored_schema = receipt["stored_schema"]
+    stored_carrier = receipt["stored_carrier"]
+    stored_mu = receipt["stored_mu"]
 
     if stored_schema is not None:
         if stored_schema != BAND_WINDOW_SCHEMA_VERSION:
@@ -366,6 +382,15 @@ def _validate_window_from_open_h5(f, filename, band_slices=None,
                 f"differs, so V_qmunu / psi_parent_y are not reusable.  Set "
                 f"restart=false (or point at the matching centroid file)."
             )
+
+
+def _validate_window_from_open_h5(f, filename, band_slices=None,
+                                  n_rmu_logical=None) -> None:
+    """Authenticate a current bundle's window and centroid receipts on an open handle."""
+    _require_current(f)
+    _validate_window_receipt(
+        _extract_window_receipt(f), filename,
+        band_slices=band_slices, n_rmu_logical=n_rmu_logical)
 
 
 def assert_restart_window_matches(filename, band_slices=None,
@@ -1158,29 +1183,64 @@ def write_restart_bundle_v3(filename, **kwargs) -> None:
         pass
 
 
-def unfold_parent_faces(faces, restart_file, input_file, mesh_xy, *, family="charge"):
+@functools.lru_cache(maxsize=32)
+def _unfold_face_program(mesh_xy, shape, dtype_str, n_sym_spatial: int):
+    """Cached ``shard_map``+``jit`` wavefunction unfold keyed by ``(mesh, shape, dtype, n_sym_spatial)``."""
+    del shape, dtype_str
+    from jax import shard_map
+    from symmetry_maps import unfold_wavefunction_local
+
+    spec = P(None, None, None, "x")
+    rep = P()
+
+    def _unfold_face(a, irr_idx, sym_idx, k_irr_frac, local_perm, L_table, spin_action_full):
+        return unfold_wavefunction_local(
+            a, irr_idx=irr_idx, sym_idx=sym_idx, k_irr_frac=k_irr_frac,
+            local_perm=local_perm, L_table=L_table,
+            spin_action_full=spin_action_full, n_sym_spatial=n_sym_spatial,
+            spin_axis=2, mu_axis=3, mesh_axis="x")
+
+    return jax.jit(
+        shard_map(
+            _unfold_face,
+            mesh=mesh_xy,
+            in_specs=(spec, rep, rep, rep, rep, rep, rep),
+            out_specs=spec,
+            check_vma=False,
+        ),
+        out_shardings=NamedSharding(mesh_xy, spec),
+    )
+
+
+def unfold_parent_faces(faces, restart_file, input_file, mesh_xy, *,
+                        family="charge", sym=None, header=None):
     """Authenticate canonical parent faces and unfold only the selected BSE bands."""
     from common.centroid_basis import PackedCentroidBasis
-    from jax import shard_map
     from file_io.centroids import load_centroid_basis
     from file_io.qp_wfn import authenticate_restart_qp_state_source_for_wfn
     from file_io.wfn_basis import centroid_table_md5
     from gw.centroid_k_unfold import build_centroid_k_unfold_plan
     from wfn_loader import WfnLoader
 
-    def _read_parent_meta():
-        with open_h5_settled(restart_file, "r") as f:
-            _require_current(f)
-            r = np.asarray(f["psi_parent_k_rows"])
-            d = f.attrs.get({"charge": "centroids_charge_md5",
-                             "current": "centroids_transverse_md5"}[family])
-            if isinstance(d, bytes):
-                d = d.decode("utf-8")
-            return r, d
+    if (header is not None
+            and header.get("parent_k_rows") is not None
+            and family in header.get("centroid_hashes", {})):
+        rows = np.asarray(header["parent_k_rows"])
+        digest = header["centroid_hashes"][family]
+    else:
+        def _read_parent_meta():
+            with open_h5_settled(restart_file, "r") as f:
+                _require_current(f)
+                r = np.asarray(f["psi_parent_k_rows"])
+                d = f.attrs.get({"charge": "centroids_charge_md5",
+                                 "current": "centroids_transverse_md5"}[family])
+                if isinstance(d, bytes):
+                    d = d.decode("utf-8")
+                return r, d
 
-    rows, digest = rank0_read_payload(
-        restart_file, stage="restart.unfold_parent/meta",
-        read=_read_parent_meta, mesh=mesh_xy)
+        rows, digest = rank0_read_payload(
+            restart_file, stage="restart.unfold_parent/meta",
+            read=_read_parent_meta, mesh=mesh_xy)
     if any(face.shape[0] != len(rows) for face in faces):
         raise ValueError("BSE parent face extent does not match its saved parent rows")
     if input_file is None:
@@ -1188,45 +1248,62 @@ def unfold_parent_faces(faces, restart_file, input_file, mesh_xy, *, family="cha
     from gw.gw_config import LorraxConfig
     cfg = LorraxConfig.from_input_file(input_file)
     wfn = WfnLoader(cfg.paths.wfn_file)
-    # The band request resolves against the WFN as gw resolves it
-    # (number_bands_protected -> nval/ncond), before any band window is built.
-    cfg = cfg.with_band_request(wfn, lambda *args: None)
-    authenticate_restart_qp_state_source_for_wfn(
-        wfn=wfn, state_artifact_path=restart_file, where="BSE parent reader")
-    sym = wfn.symmetry()
-    path = {"charge": cfg.paths.centroids_file,
-            "current": cfg.paths.centroids_file_current}[family]
-    centroids = load_centroid_basis(path, wfn.fft_grid, sym=sym)
-    idx = centroids.centroid_indices
-    if digest != centroid_table_md5(idx):
-        raise ValueError("BSE parent restart centroid content does not match its deck")
-    if not centroids.orbit_closed or (
-            np.array_equal(rows, np.arange(sym.nk_tot)) and sym.nk_red != sym.nk_tot):
-        sym = sym.trivial_view()
-    from gw.gw_init import prepare_band_metadata
-    _, bands, _ = prepare_band_metadata(
-        idx, cfg, mesh_xy, centroids.n_rmu, lambda *args: None, sym, wfn)
-    rank0_read_payload(
-        restart_file, stage="restart.unfold_parent/window_check",
-        read=lambda: assert_restart_window_matches(
-            restart_file, band_slices=bands, n_rmu_logical=centroids.n_rmu),
-        mesh=mesh_xy)
-    basis = PackedCentroidBasis.build(idx, sym, wfn.fft_grid, mesh_xy)
-    plan = build_centroid_k_unfold_plan(
-        sym, idx, wfn.fft_grid, mesh_xy, nspinor=faces[0].shape[2],
-        parent_k_frac=wfn.kvecs(k=sym.parent_k_domain), layout=basis.layout)
+    try:
+        # The band request resolves against the WFN as gw resolves it
+        # (number_bands_protected -> nval/ncond), before any band window is built.
+        cfg = cfg.with_band_request(wfn, lambda *args: None)
+        authenticate_restart_qp_state_source_for_wfn(
+            wfn=wfn, state_artifact_path=restart_file, where="BSE parent reader")
+        sym_use = wfn.symmetry() if sym is None else sym
+        path = {"charge": cfg.paths.centroids_file,
+                "current": cfg.paths.centroids_file_current}[family]
+        centroids = load_centroid_basis(path, wfn.fft_grid, sym=sym_use)
+        idx = centroids.centroid_indices
+        if digest != centroid_table_md5(idx):
+            raise ValueError("BSE parent restart centroid content does not match its deck")
+        if not centroids.orbit_closed or (
+                np.array_equal(rows, np.arange(sym_use.nk_tot))
+                and sym_use.nk_red != sym_use.nk_tot):
+            sym_use = sym_use.trivial_view()
+        from gw.gw_init import prepare_band_metadata
+        _, bands, _ = prepare_band_metadata(
+            idx, cfg, mesh_xy, centroids.n_rmu, lambda *args: None, sym_use, wfn)
+        if header is not None and header.get("window_receipt") is not None:
+            _validate_window_receipt(
+                header["window_receipt"], restart_file,
+                band_slices=bands, n_rmu_logical=centroids.n_rmu)
+        else:
+            rank0_read_payload(
+                restart_file, stage="restart.unfold_parent/window_check",
+                read=lambda: assert_restart_window_matches(
+                    restart_file, band_slices=bands, n_rmu_logical=centroids.n_rmu),
+                mesh=mesh_xy)
+        basis = PackedCentroidBasis.build(idx, sym_use, wfn.fft_grid, mesh_xy)
+        plan = build_centroid_k_unfold_plan(
+            sym_use, idx, wfn.fft_grid, mesh_xy, nspinor=faces[0].shape[2],
+            parent_k_frac=wfn.kvecs(k=sym_use.parent_k_domain), layout=basis.layout)
+    finally:
+        if hasattr(wfn, "close"):
+            wfn.close()
     if not np.array_equal(rows, plan.parent_full_rows):
         raise ValueError("BSE parent restart rows do not match the authenticated file wedge")
     spec = P(None, None, None, "x")
-
-    def _unfold_face(a):
-        return plan.unfold_face(a, spin_axis=2, mu_axis=3, mesh_axis="x")
-
-    unfold = jax.jit(shard_map(
-        _unfold_face,
-        mesh=mesh_xy, in_specs=spec, out_specs=spec, check_vma=False))
-    return tuple(basis.unpack_axis(unfold(basis.pack_axis(a, 3, spec=spec)),
-                                   3, spec=spec) for a in faces)
+    rep_sh = NamedSharding(mesh_xy, P())
+    tables = plan.wavefunction_unfold_tables()
+    n_sym_spatial = int(tables["n_sym_spatial"])
+    table_args = tuple(
+        device_put_process_local(np.asarray(tables[k]), rep_sh)
+        for k in ("irr_idx", "sym_idx", "k_irr_frac", "local_perm",
+                  "L_table", "spin_action_full")
+    )
+    out = []
+    for a in faces:
+        packed = basis.pack_axis(a, 3, spec=spec)
+        unfold = _unfold_face_program(
+            mesh_xy, tuple(int(s) for s in packed.shape),
+            str(packed.dtype), n_sym_spatial)
+        out.append(basis.unpack_axis(unfold(packed, *table_args), 3, spec=spec))
+    return tuple(out)
 
 
 def read_head_metadata(filename):
@@ -1321,9 +1398,14 @@ def _read_metadata_from_open_h5(f, *, w_series="w_rpa"):
         screened_ready=(w0_name in f and bool(f[w0_name].attrs.get("W0_ready", False))),
         family_shapes={family: tuple(f[name].shape) for family, name in
             (("charge", "psi_parent_y"), ("current", "psi_parent_y_transverse")) if name in f},
+        family_dtypes={family: f[name].dtype for family, name in
+            (("charge", "psi_parent_y"), ("current", "psi_parent_y_transverse")) if name in f},
         centroid_hashes=centroid_hashes,
         charge_representation=charge_rep,
         format_version=_restart_format_version(f),
+        gw_compute_mode=str(np.asarray(f.attrs.get("gw_compute_mode", "")).astype(str)).lower(),
+        w0_provenance=_read_w0_provenance_from_open_h5(f),
+        window_receipt=_extract_window_receipt(f),
     )
 
 
@@ -1832,7 +1914,8 @@ def read_interaction_qgrid(filename, kind, mesh_xy, grid, *, nohead=False):
     return out
 
 
-def read_wavefunctions(filename, input_file, mesh_xy, *, bands=None, family="charge"):
+def read_wavefunctions(filename, input_file, mesh_xy, *, bands=None,
+                       family="charge", sym=None, header=None):
     """Return full-k ψ(k, band, spin, μ_X) in canonical centroid order.
 
     ``bands`` is a contiguous sequence of indices in the stored band window.
@@ -1842,14 +1925,20 @@ def read_wavefunctions(filename, input_file, mesh_xy, *, bands=None, family="cha
     names = {"charge": "psi_parent_y", "current": "psi_parent_y_transverse"}
     name = names[family]
 
-    def _read_wfn_meta():
-        with open_h5_settled(filename, "r") as f:
-            _require_current(f)
-            return tuple(int(s) for s in f[name].shape), f[name].dtype
+    if (header is not None
+            and family in header.get("family_shapes", {})
+            and family in header.get("family_dtypes", {})):
+        shape = tuple(int(s) for s in header["family_shapes"][family])
+        dtype = header["family_dtypes"][family]
+    else:
+        def _read_wfn_meta():
+            with open_h5_settled(filename, "r") as f:
+                _require_current(f)
+                return tuple(int(s) for s in f[name].shape), f[name].dtype
 
-    shape, dtype = rank0_read_payload(
-        filename, stage=f"restart.read_wavefunctions/{name}",
-        read=_read_wfn_meta, mesh=mesh_xy)
+        shape, dtype = rank0_read_payload(
+            filename, stage=f"restart.read_wavefunctions/{name}",
+            read=_read_wfn_meta, mesh=mesh_xy)
     if bands is None:
         bands = np.arange(shape[1])
     bands = np.asarray(bands, dtype=np.int64)
@@ -1862,7 +1951,8 @@ def read_wavefunctions(filename, input_file, mesh_xy, *, bands=None, family="cha
         face = io.read_slab(name, shape=(shape[0], bands.size, shape[2], width),
             dtype=dtype, offset=(0, int(bands[0]), 0, 0), mesh=mesh_xy,
             partition_spec=spec)
-    return unfold_parent_faces((face,), filename, input_file, mesh_xy, family=family)[0]
+    return unfold_parent_faces((face,), filename, input_file, mesh_xy,
+                               family=family, sym=sym, header=header)[0]
 
 
 def read_lr_channels(filename, *, mesh):
@@ -1913,7 +2003,8 @@ def _slice_band_window_kernel(sharding, start: int, stop: int):
     return jax.jit(lambda x: x[:, start:stop], out_shardings=sharding)
 
 
-def _read_bse_psi_pair(filename, input_file, mesh_xy, val_indices, cond_indices):
+def _read_bse_psi_pair(filename, input_file, mesh_xy, val_indices, cond_indices,
+                       *, sym=None, header=None):
     """Read (psi_v, psi_c) in ONE SlabIO + unfold pass whenever their union is compact."""
     vi = np.asarray(val_indices, dtype=np.int64)
     ci = np.asarray(cond_indices, dtype=np.int64)
@@ -1921,27 +2012,34 @@ def _read_bse_psi_pair(filename, input_file, mesh_xy, val_indices, cond_indices)
                  and np.array_equal(vi, np.arange(vi[0], vi[0] + vi.size)))
     ci_contig = (ci.size > 0
                  and np.array_equal(ci, np.arange(ci[0], ci[0] + ci.size)))
+    extra = {}
+    if sym is not None:
+        extra["sym"] = sym
+    if header is not None:
+        extra["header"] = header
     if vi_contig and ci_contig:
         lo = int(min(vi[0], ci[0]))
         hi = int(max(vi[-1], ci[-1])) + 1
         # Single-pass union read whenever the gap is small (BSE val+cond are adjacent).
         if (hi - lo) <= 2 * int(vi.size + ci.size):
             union_psi = read_wavefunctions(
-                filename, input_file, mesh_xy, bands=np.arange(lo, hi, dtype=np.int64))
+                filename, input_file, mesh_xy,
+                bands=np.arange(lo, hi, dtype=np.int64), **extra)
             sh = union_psi.sharding
             v = _slice_band_window_kernel(
                 sh, int(vi[0]) - lo, int(vi[0]) - lo + int(vi.size))(union_psi)
             c = _slice_band_window_kernel(
                 sh, int(ci[0]) - lo, int(ci[0]) - lo + int(ci.size))(union_psi)
             return v, c
-    v = read_wavefunctions(filename, input_file, mesh_xy, bands=val_indices)
-    c = read_wavefunctions(filename, input_file, mesh_xy, bands=cond_indices)
+    v = read_wavefunctions(filename, input_file, mesh_xy, bands=val_indices, **extra)
+    c = read_wavefunctions(filename, input_file, mesh_xy, bands=cond_indices, **extra)
     return v, c
 
 
 def read_bse_payload(filename, input_file, mesh_xy, val_indices, cond_indices,
                      *, nohead=False, full_exchange=False, screened_w=None,
-                     screened=True, read_psi=True, w_series="w_rpa"):
+                     screened=True, read_psi=True, w_series="w_rpa",
+                     sym=None, header=None):
     """Return canonical BSE ψ faces, Γ exchange and the screened q grid.
 
     A missing stored W is accepted only with an explicit screened body
@@ -1956,21 +2054,32 @@ def read_bse_payload(filename, input_file, mesh_xy, val_indices, cond_indices,
             "GATE bse_ladder_w0: bse_screening_diagrams = w_bse reads the stored "
             "ladder W(0); a rebuilt static W is the RPA one")
 
-    # ONE rank-0 serial open + ONE broadcast for ladder gate, metadata, and W0 provenance.
-    def _read_bse_meta():
-        with open_h5_settled(filename, "r") as f:
-            if screened and w_series == "w_bse":
-                _require_ladder_w0_from_open_h5(f, filename)
-            meta = _read_metadata_from_open_h5(
-                f, w_series=w_series if screened else "w_rpa")
-            prov = (_read_w0_provenance_from_open_h5(f)
-                    if (screened and screened_w is None and w_series != "w_bse")
-                    else None)
-            return meta, prov
+    need_prov = bool(screened and screened_w is None and w_series != "w_bse")
+    need_ladder = bool(screened and w_series == "w_bse")
+    if (header is not None
+            and (not need_prov or "w0_provenance" in header)
+            and (not need_ladder or header.get("ladder_w0_checked"))):
+        m = header
+        w0_prov = header.get("w0_provenance") if need_prov else None
+    elif getattr(read_metadata, "__module__", "") != __name__:
+        if need_ladder:
+            require_ladder_w0(filename)
+        m = read_metadata(filename, w_series=w_series if screened else "w_rpa")
+        w0_prov = (m.get("w0_provenance") or read_w0_provenance(filename)) if need_prov else None
+    else:
+        # ONE rank-0 serial open + ONE broadcast for ladder gate, metadata, and W0 provenance.
+        def _read_bse_meta():
+            with open_h5_settled(filename, "r") as f:
+                if need_ladder:
+                    _require_ladder_w0_from_open_h5(f, filename)
+                meta = _read_metadata_from_open_h5(
+                    f, w_series=w_series if screened else "w_rpa")
+                prov = meta["w0_provenance"] if need_prov else None
+                return meta, prov
 
-    m, w0_prov = rank0_read_payload(
-        filename, stage="restart.read_bse_payload/meta",
-        read=_read_bse_meta, mesh=mesh_xy)
+        m, w0_prov = rank0_read_payload(
+            filename, stage="restart.read_bse_payload/meta",
+            read=_read_bse_meta, mesh=mesh_xy)
     if screened and not m["screened_ready"] and screened_w is None:
         raise ValueError(
             "GATE bse_requires_screened_w0: missing stored W0 and no "
@@ -1978,7 +2087,8 @@ def read_bse_payload(filename, input_file, mesh_xy, val_indices, cond_indices,
     v = c = None
     if read_psi:
         v, c = _read_bse_psi_pair(
-            filename, input_file, mesh_xy, val_indices, cond_indices)
+            filename, input_file, mesh_xy, val_indices, cond_indices,
+            sym=sym, header=m)
     grid = tuple(int(n) for n in m["grid"])
     # Γ's exchange tile alone; the full-zone V only when a caller asks for it.
     V0 = read_interaction_gamma(filename, "bare", mesh_xy, nohead=nohead)

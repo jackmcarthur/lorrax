@@ -130,54 +130,92 @@ from gw.hartree import (                                            # noqa: E402
 # by ``common.parallel_transport.wfn_fingerprint``; this module owns only its
 # generator-commit stamp.
 
+def _read_git_head_short(start_dir: str, *, short_len: int = 9) -> str:
+    """Resolve the short HEAD commit hash directly from ``.git`` files (no fork).
+
+    Handles standard clones, git worktrees (``.git`` file with ``gitdir:`` and
+    optional ``commondir``), detached HEADs, loose refs, and ``packed-refs``.
+    """
+    cur = os.path.abspath(start_dir)
+    dot_git = None
+    while True:
+        candidate = os.path.join(cur, ".git")
+        if os.path.exists(candidate):
+            dot_git = candidate
+            break
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return "unknown:not-a-git-checkout"
+        cur = parent
+
+    if os.path.isdir(dot_git):
+        git_dir = dot_git
+        common_dir = dot_git
+    else:
+        with open(dot_git, "r", encoding="utf-8") as fh:
+            first = fh.readline().strip()
+        if not first.startswith("gitdir:"):
+            return "unknown:not-a-git-checkout"
+        raw_gd = first[len("gitdir:"):].strip()
+        git_dir = os.path.normpath(os.path.join(os.path.dirname(dot_git), raw_gd))
+        common_file = os.path.join(git_dir, "commondir")
+        if os.path.isfile(common_file):
+            with open(common_file, "r", encoding="utf-8") as fh:
+                raw_cd = fh.readline().strip()
+            common_dir = os.path.normpath(os.path.join(git_dir, raw_cd))
+        else:
+            common_dir = git_dir
+
+    head_path = os.path.join(git_dir, "HEAD")
+    if not os.path.isfile(head_path):
+        return "unknown:missing-head"
+    with open(head_path, "r", encoding="utf-8") as fh:
+        head = fh.readline().strip()
+
+    sha = None
+    if head.startswith("ref:"):
+        ref_name = head[len("ref:"):].strip()
+        for base in (git_dir, common_dir):
+            ref_path = os.path.join(base, *ref_name.split("/"))
+            if os.path.isfile(ref_path):
+                with open(ref_path, "r", encoding="utf-8") as fh:
+                    sha = fh.readline().strip()
+                break
+        if sha is None:
+            packed = os.path.join(common_dir, "packed-refs")
+            if os.path.isfile(packed):
+                with open(packed, "r", encoding="utf-8") as fh:
+                    for line in fh:
+                        s = line.strip()
+                        if not s or s.startswith("#") or s.startswith("^"):
+                            continue
+                        parts = s.split(None, 1)
+                        if len(parts) == 2 and parts[1] == ref_name:
+                            sha = parts[0]
+                            break
+    else:
+        sha = head
+
+    if not sha or len(sha) < 7:
+        return "unknown:unresolved-head"
+    try:
+        int(sha, 16)
+    except ValueError:
+        return "unknown:invalid-head"
+    return sha[:short_len]
+
+
 def _generator_commit() -> str:
     """Commit of the SOURCE TREE THIS MODULE RAN FROM — not the cwd's.
 
-    The CLI is normally invoked from a scratch work directory that is not
-    a checkout (or is a *different* one), so ``git rev-parse`` in the cwd
-    names the wrong tree or nothing at all; ``git -C <src>`` anchors it to
-    the file that is actually executing.  Falls back to
-    ``'unknown:<reason>'`` rather than an empty string or a fake hash — a
-    named reason is information, a blank attr is the failure mode this
-    stamp exists to remove.
-
-    PRICED, because a provenance stamp that costs real wall is a stamp
-    someone will delete.  MEASURED from inside the shifter container with
-    the device stack up (the tree on Lustre), against 0.03 s for the same
-    commands from a login shell:
-
-        bare fork of this process        0.181 s   (page tables of a live
-                                                    JAX runtime)
-        rev-parse --short HEAD           0.519 s
-        status --porcelain -uno          0.625 s
-        describe --always --dirty        3.583 s   <- rejected
-
-    so this pair is ~1.1 s, once, on rank 0 — three orders below the
-    generator run it stamps at any production shape, and it is charged to
-    the ``write_h5`` timing section rather than hidden in ``(untimed)``.
-    ``describe --dirty`` would have done it in one fork and costs 3× more:
-    it walks the tag graph on top of the same worktree refresh.
-
-    The ``-dirty`` suffix is not decoration.  A stamp that reads clean on
-    an edited tree is worse than no stamp, because it is the exact claim
-    the reader wanted to check.
+    Reads ``.git/HEAD`` (and loose/packed refs, including git worktree
+    ``gitdir``/``commondir`` indirection) directly in-process with ZERO
+    ``subprocess``/``fork`` under live GPU page tables.  Falls back to
+    ``'unknown:<reason>'`` rather than an empty string or a fake hash.
     """
-    import subprocess
     src = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     try:
-        rev = subprocess.run(
-            ["git", "-C", src, "rev-parse", "--short", "HEAD"],
-            capture_output=True, text=True, timeout=60)
-        if rev.returncode != 0:
-            return "unknown:not-a-git-checkout"
-        out = rev.stdout.strip()
-        dirty = subprocess.run(
-            ["git", "-C", src, "status", "--porcelain",
-             "--untracked-files=no"],
-            capture_output=True, text=True, timeout=60)
-        if dirty.returncode == 0 and dirty.stdout.strip():
-            out += "-dirty"
-        return out
+        return _read_git_head_short(src)
     except Exception as exc:                                  # noqa: BLE001
         return f"unknown:{type(exc).__name__}"
 
@@ -487,10 +525,12 @@ def main(argv=None):
             else:
                 # Run identically on all ranks so every process executes the exact same
                 # JAX Hankel compile sequence (INVARIANTS 21 cross_rank_compile_agreement).
+                # need_core=False: kin_ion discards rho_core_r, skipping its IFFT & host sync.
                 V_loc_r = jnp.asarray(
                     build_ionic_and_core(
                         wfn, live_pseudos, (nx, ny, nz),
-                        truncation_2d=ctx.truncation_2d)[0],
+                        truncation_2d=ctx.truncation_2d,
+                        need_core=False)[0],
                     dtype=jnp.float64)
         vloc_progress.step()
         vloc_progress.finish()

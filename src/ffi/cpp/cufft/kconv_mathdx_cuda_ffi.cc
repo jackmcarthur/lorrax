@@ -1791,7 +1791,13 @@ __device__ __forceinline__ lrx_c2 lrx_unfold_scalar_w(
     lrx_c2 g = lrx_mulf(lrx_mulf(mp, sv), np);
     if (anti && tw.conj_trs == 1) g.y = -g.y;
     const lrx_c2 uu = lrx_ldg_c2(reinterpret_cast<const lrx_c2*>(tw.spin) + k);
-    const lrx_c2 ur = lrx_ldg_c2(reinterpret_cast<const lrx_c2*>(tw.spin_r ? tw.spin_r : tw.spin) + k);
+    if (!tw.spin_r) {
+        if (uu.y == 0.0 && (uu.x == 1.0 || uu.x == -1.0)) return g;
+        const double s = fma(uu.x, uu.x, __dmul_rn(uu.y, uu.y));
+        return lrx_c2{__dmul_rn(g.x, s), __dmul_rn(g.y, s)};
+    }
+    const lrx_c2 ur = lrx_ldg_c2(reinterpret_cast<const lrx_c2*>(tw.spin_r) + k);
+    if (uu.y == 0.0 && ur.y == 0.0 && uu.x == ur.x && (uu.x == 1.0 || uu.x == -1.0)) return g;
     lrx_c2 left = {0.0, 0.0}, out = {0.0, 0.0};
     lrx_cmac(left, uu, g);
     lrx_cmac_conj(out, left, ur);
@@ -1851,6 +1857,9 @@ struct M7MidWBank {                            // LRX_M7W single-arm chain: tile
 #ifndef LRX_M7F_SMEM_SPIN
 #define LRX_M7F_SMEM_SPIN 0
 #endif
+#ifndef LRX_M7F_DB
+#define LRX_M7F_DB 0
+#endif
 #ifndef LRX_M7_TT_PRUNE
 #define LRX_M7_TT_PRUNE 0
 #endif
@@ -1876,7 +1885,9 @@ struct M7MidWBank {                            // LRX_M7W single-arm chain: tile
 namespace m7f {
 constexpr int NT = TRC;
 constexpr int TPP = TRC / SSO;                 // pairs per tile
-constexpr long long BANK_BYTES = (long long)(TRC + (LRX_M7W ? TPP : 0)) * KG::RS * 16;
+constexpr long long BANK_STRIDE = (long long)TRC * KG::RS;
+constexpr long long BANK_BYTES =
+    ((LRX_M7F_DB ? 2LL : 1LL) * BANK_STRIDE + (LRX_M7W ? (long long)TPP * KG::RS : 0LL)) * 16;
 constexpr long long APNT_BYTES = ((2LL * NY * NZ + 15) / 16) * 16;
 constexpr long long KOUT_BYTES = LRX_M7F_SMEM_KOUT ? ((4LL * KG::NK + 15) / 16) * 16 : 0;
 
@@ -2059,12 +2070,129 @@ __device__ __forceinline__ void apply_spin_cached(const lrx_c2* __restrict__ spi
 constexpr int GITEMS = KG::NK * TPP;           // (k, pair) items of a tile
 constexpr int GCHUNKS = (GITEMS + LRX_THREADS - 1) / LRX_THREADS;
 static_assert(LRX_THREADS % 32 == 0, "m7f gather requires whole warps");
+static_assert(!LRX_M7F_DB || GCHUNKS == 1, "m7f double-buffered gather requires GCHUNKS == 1");
 
 struct ChunkMeta {
     int k;
     int jp;
     unsigned vmask;                            // bits 0..NS*NS-1 valid cells; bit 16 antiunitary
 };
+
+// Issue one chunk [i0, i0 + LRX_THREADS) of cp.async raw cell copies into bank and commit.
+__device__ __forceinline__ ChunkMeta gather_issue_chunk(
+    lrx_c2* __restrict__ bank, const lrx_c2* __restrict__ gp,
+    const lrx_c2* __restrict__ gt, const UnfoldTab& t,
+    const PInfo* __restrict__ pi, int i0) {
+    const int i = i0 + threadIdx.x;
+    const bool inb = i < GITEMS;
+    const int k = inb ? (i / TPP) : 0;
+    const int jp = inb ? (i - k * TPP) : 0;
+    const PInfo p = inb ? pi[jp] : PInfo{0, 0, 0, 0};
+    const bool real = inb && ((p.flags & 2) != 0);
+    int ls[NS], rs[NS];
+#pragma unroll
+    for (int c = 0; c < NS; ++c) { ls[c] = -1; rs[c] = -1; }
+    long long roff = 0;                        // >= 0: gp offset; < 0: gt at (-1 - roff)
+    unsigned vm = 0u;
+    if (real) {
+        const bool anti = __ldg(t.trs + k) != 0;
+        if (anti) vm = 1u << 16;
+        roff = (long long)__ldg(t.row + k) * t.ml * t.nl;
+        if (anti && t.conj_trs == 0) roff = -1 - roff;
+        lrx_kbox::load_ns<NS>(t.lkf + ((long long)p.xx * KG::NK + k) * NS, ls);
+        lrx_kbox::load_ns<NS>(t.rkf + ((long long)p.yy * KG::NK + k) * NS, rs);
+#pragma unroll
+        for (int c = 0; c < NS; ++c)
+#pragma unroll
+            for (int d = 0; d < NS; ++d)
+                if (ls[c] >= 0 && rs[d] >= 0) vm |= 1u << (c * NS + d);
+    }
+#if LRX_NS == 2
+    // Warp-cooperative lane-per-cell A1: 4 lanes per item (8 items/round x 4 rounds = 32),
+    // coalescing adjacent d = 0, 1 spin columns into 32-byte sectors.
+    const int lane = threadIdx.x & 31;
+    const int e = lane & 3, c = e >> 1, d = e & 1;
+    const int wbase = i0 + (threadIdx.x & ~31);
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int sl = 8 * r + (lane >> 2);
+        const int ii = wbase + sl;
+        const long long ro = __shfl_sync(0xffffffffu, roff, sl);
+        const int ql0 = __shfl_sync(0xffffffffu, ls[0], sl);
+        const int ql1 = __shfl_sync(0xffffffffu, ls[1], sl);
+        const int qr0 = __shfl_sync(0xffffffffu, rs[0], sl);
+        const int qr1 = __shfl_sync(0xffffffffu, rs[1], sl);
+        if (ii < GITEMS) {
+            const int kk = ii / TPP, jj = ii - kk * TPP;
+            const int l = c ? ql1 : ql0;
+            const int r_idx = d ? qr1 : qr0;
+            const bool ok = l >= 0 && r_idx >= 0;
+            const bool part = ro < 0;
+            const lrx_c2* src = (part ? gt : gp) + (part ? -1 - ro : ro) + (long long)l * t.nl + r_idx;
+            lrx_async::cell16(bank + (jj * SSO + e) * KG::RS + KG::at(kk), ok ? src : gp, ok);
+        }
+    }
+#else
+    if (inb) {
+        const bool part = roff < 0;
+        const lrx_c2* src = (part ? gt : gp) + (part ? -1 - roff : roff);
+        lrx_c2* cell = bank + (jp * SSO) * KG::RS + KG::at(k);
+#pragma unroll
+        for (int c = 0; c < NS; ++c) {
+#pragma unroll
+            for (int d = 0; d < NS; ++d) {
+                const bool ok = ls[c] >= 0 && rs[d] >= 0;
+                lrx_async::cell16(cell + (c * NS + d) * KG::RS,
+                                  ok ? src + (long long)ls[c] * t.nl + rs[d] : gp, ok);
+            }
+        }
+    }
+#endif
+    lrx_async::commit();
+    return ChunkMeta{k, jp, vm};
+}
+
+// Apply phases, TRS conjugation, and spin action to one landed chunk in bank.
+__device__ __forceinline__ void gather_finish_chunk(
+    lrx_c2* __restrict__ bank, const UnfoldTab& t, const PInfo* __restrict__ pi,
+    const ChunkMeta& m, const lrx_c2* __restrict__ spin_sm,
+    const unsigned char* __restrict__ stag_sm) {
+    constexpr unsigned kAllValid = (1u << (NS * NS)) - 1u;
+    if ((m.vmask & kAllValid) == 0u) return;   // invalid/empty cells already zero-filled by cp.async
+    const lrx_c2* __restrict__ mph = reinterpret_cast<const lrx_c2*>(t.mph);
+    const lrx_c2* __restrict__ nph = reinterpret_cast<const lrx_c2*>(t.nph);
+    const lrx_c2* __restrict__ spin_g = reinterpret_cast<const lrx_c2*>(t.spin);
+    const PInfo p = pi[m.jp];
+    lrx_c2* cell = bank + (m.jp * SSO) * KG::RS + KG::at(m.k);
+    const bool anti = (m.vmask & (1u << 16)) != 0u;
+    const bool conj_row = anti && t.conj_trs == 1;
+    const bool conj_src = anti && t.conj_trs == 2;
+    lrx_c2 g[NS][NS], out[NS][NS], nph_v[NS];
+    const long long rbase = (long long)m.k * t.nl + (long long)p.yy * NS;
+#pragma unroll
+    for (int d = 0; d < NS; ++d) nph_v[d] = lrx_ldg_c2(nph + rbase + d);
+    const long long lbase = (long long)m.k * t.ml + (long long)p.xx * NS;
+#pragma unroll
+    for (int c = 0; c < NS; ++c) {
+        const lrx_c2 mp = lrx_ldg_c2(mph + lbase + c);
+#pragma unroll
+        for (int d = 0; d < NS; ++d) {
+            lrx_c2 v = {0.0, 0.0};
+            if (m.vmask & (1u << (c * NS + d))) {
+                lrx_c2 sv = cell[(c * NS + d) * KG::RS];
+                if (conj_src) sv.y = -sv.y;
+                v = lrx_mulf(lrx_mulf(mp, sv), nph_v[d]);
+                if (conj_row) v.y = -v.y;
+            }
+            g[c][d] = v;
+        }
+    }
+    apply_spin_cached(spin_g, spin_sm, stag_sm, m.k, g, out);
+#pragma unroll
+    for (int aa = 0; aa < NS; ++aa)
+#pragma unroll
+        for (int bb = 0; bb < NS; ++bb) cell[(aa * NS + bb) * KG::RS] = out[aa][bb];
+}
 
 // A0 + A1 + A2 chunk-pipelined with cp.async wait_prior<1>() (and 4-lane-per-item warp-cooperative
 // cell issue for NS = 2, ported from m11f).  Ends with a barrier.
@@ -2073,120 +2201,11 @@ __device__ __forceinline__ void gather(lrx_c2* __restrict__ bank, const lrx_c2* 
                                        const PInfo* __restrict__ pi,
                                        const lrx_c2* __restrict__ spin_sm,
                                        const unsigned char* __restrict__ stag_sm) {
-    const lrx_c2* __restrict__ mph = reinterpret_cast<const lrx_c2*>(t.mph);
-    const lrx_c2* __restrict__ nph = reinterpret_cast<const lrx_c2*>(t.nph);
-    const lrx_c2* __restrict__ spin_g = reinterpret_cast<const lrx_c2*>(t.spin);
-    constexpr unsigned kAllValid = (1u << (NS * NS)) - 1u;
-
-    auto issue_chunk = [&](int i0) -> ChunkMeta {
-        const int i = i0 + threadIdx.x;
-        const bool inb = i < GITEMS;
-        const int k = inb ? (i / TPP) : 0;
-        const int jp = inb ? (i - k * TPP) : 0;
-        const PInfo p = inb ? pi[jp] : PInfo{0, 0, 0, 0};
-        const bool real = inb && ((p.flags & 2) != 0);
-        int ls[NS], rs[NS];
-#pragma unroll
-        for (int c = 0; c < NS; ++c) { ls[c] = -1; rs[c] = -1; }
-        long long roff = 0;                    // >= 0: gp offset; < 0: gt at (-1 - roff)
-        unsigned vm = 0u;
-        if (real) {
-            const bool anti = __ldg(t.trs + k) != 0;
-            if (anti) vm = 1u << 16;
-            roff = (long long)__ldg(t.row + k) * t.ml * t.nl;
-            if (anti && t.conj_trs == 0) roff = -1 - roff;
-            lrx_kbox::load_ns<NS>(t.lkf + ((long long)p.xx * KG::NK + k) * NS, ls);
-            lrx_kbox::load_ns<NS>(t.rkf + ((long long)p.yy * KG::NK + k) * NS, rs);
-#pragma unroll
-            for (int c = 0; c < NS; ++c)
-#pragma unroll
-                for (int d = 0; d < NS; ++d)
-                    if (ls[c] >= 0 && rs[d] >= 0) vm |= 1u << (c * NS + d);
-        }
-#if LRX_NS == 2
-        // Warp-cooperative lane-per-cell A1: 4 lanes per item (8 items/round x 4 rounds = 32),
-        // coalescing adjacent d = 0, 1 spin columns into 32-byte sectors.
-        const int lane = threadIdx.x & 31;
-        const int e = lane & 3, c = e >> 1, d = e & 1;
-        const int wbase = i0 + (threadIdx.x & ~31);
-#pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            const int sl = 8 * r + (lane >> 2);
-            const int ii = wbase + sl;
-            const long long ro = __shfl_sync(0xffffffffu, roff, sl);
-            const int ql0 = __shfl_sync(0xffffffffu, ls[0], sl);
-            const int ql1 = __shfl_sync(0xffffffffu, ls[1], sl);
-            const int qr0 = __shfl_sync(0xffffffffu, rs[0], sl);
-            const int qr1 = __shfl_sync(0xffffffffu, rs[1], sl);
-            if (ii < GITEMS) {
-                const int kk = ii / TPP, jj = ii - kk * TPP;
-                const int l = c ? ql1 : ql0;
-                const int r_idx = d ? qr1 : qr0;
-                const bool ok = l >= 0 && r_idx >= 0;
-                const bool part = ro < 0;
-                const lrx_c2* src = (part ? gt : gp) + (part ? -1 - ro : ro) + (long long)l * t.nl + r_idx;
-                lrx_async::cell16(bank + (jj * SSO + e) * KG::RS + KG::at(kk), ok ? src : gp, ok);
-            }
-        }
-#else
-        if (inb) {
-            const bool part = roff < 0;
-            const lrx_c2* src = (part ? gt : gp) + (part ? -1 - roff : roff);
-            lrx_c2* cell = bank + (jp * SSO) * KG::RS + KG::at(k);
-#pragma unroll
-            for (int c = 0; c < NS; ++c) {
-#pragma unroll
-                for (int d = 0; d < NS; ++d) {
-                    const bool ok = ls[c] >= 0 && rs[d] >= 0;
-                    lrx_async::cell16(cell + (c * NS + d) * KG::RS,
-                                      ok ? src + (long long)ls[c] * t.nl + rs[d] : gp, ok);
-                }
-            }
-        }
-#endif
-        lrx_async::commit();
-        return ChunkMeta{k, jp, vm};
-    };
-
-    auto finish_chunk = [&](const ChunkMeta& m) {
-        if ((m.vmask & kAllValid) == 0u) return;   // invalid/empty cells already zero-filled by cp.async
-        const PInfo p = pi[m.jp];
-        lrx_c2* cell = bank + (m.jp * SSO) * KG::RS + KG::at(m.k);
-        const bool anti = (m.vmask & (1u << 16)) != 0u;
-        const bool conj_row = anti && t.conj_trs == 1;
-        const bool conj_src = anti && t.conj_trs == 2;
-        lrx_c2 g[NS][NS], out[NS][NS], nph_v[NS];
-        const long long rbase = (long long)m.k * t.nl + (long long)p.yy * NS;
-#pragma unroll
-        for (int d = 0; d < NS; ++d) nph_v[d] = lrx_ldg_c2(nph + rbase + d);
-        const long long lbase = (long long)m.k * t.ml + (long long)p.xx * NS;
-#pragma unroll
-        for (int c = 0; c < NS; ++c) {
-            const lrx_c2 mp = lrx_ldg_c2(mph + lbase + c);
-#pragma unroll
-            for (int d = 0; d < NS; ++d) {
-                lrx_c2 v = {0.0, 0.0};
-                if (m.vmask & (1u << (c * NS + d))) {
-                    lrx_c2 sv = cell[(c * NS + d) * KG::RS];
-                    if (conj_src) sv.y = -sv.y;
-                    v = lrx_mulf(lrx_mulf(mp, sv), nph_v[d]);
-                    if (conj_row) v.y = -v.y;
-                }
-                g[c][d] = v;
-            }
-        }
-        apply_spin_cached(spin_g, spin_sm, stag_sm, m.k, g, out);
-#pragma unroll
-        for (int aa = 0; aa < NS; ++aa)
-#pragma unroll
-            for (int bb = 0; bb < NS; ++bb) cell[(aa * NS + bb) * KG::RS] = out[aa][bb];
-    };
-
-    ChunkMeta cur = issue_chunk(0);
+    ChunkMeta cur = gather_issue_chunk(bank, gp, gt, t, pi, 0);
     for (int ch = 0; ch < GCHUNKS; ++ch) {
         ChunkMeta nxt{0, 0, 0u};
         if (ch + 1 < GCHUNKS) {
-            nxt = issue_chunk((ch + 1) * LRX_THREADS);
+            nxt = gather_issue_chunk(bank, gp, gt, t, pi, (ch + 1) * LRX_THREADS);
             lrx_async::wait_prior<1>();            // chunk ch landed; chunk ch + 1 stays in flight
         } else {
             lrx_async::wait_all();
@@ -2194,7 +2213,7 @@ __device__ __forceinline__ void gather(lrx_c2* __restrict__ bank, const lrx_c2* 
 #if LRX_NS == 2
         __syncwarp();                              // publish cells issued by peer lanes in this warp
 #endif
-        finish_chunk(cur);
+        gather_finish_chunk(bank, t, pi, cur, spin_sm, stag_sm);
         cur = nxt;
     }
     __syncthreads();
@@ -2889,7 +2908,7 @@ extern "C" __global__ void __launch_bounds__(LRX_THREADS, LRX_MINB) lrx_kconv(M7
     }
 #elif LRX_M7F
     const m7f::Span sp = m7f::span_of(cb, ce, my, pairs, xb);
-    __shared__ m7f::PInfo pinfo[2][m7f::TPP];
+    __shared__ m7f::PInfo pinfo[LRX_M7F_DB ? 3 : 2][m7f::TPP];
     __shared__ unsigned short active_kz[NZ];
     __shared__ int n_active_z, n_active_pnt;
     const long long cstep = (long long)gridDim.x * TRC;
@@ -2903,10 +2922,63 @@ extern "C" __global__ void __launch_bounds__(LRX_THREADS, LRX_MINB) lrx_kconv(M7
         unsigned char* stag_sm = (LRX_M7F_SMEM_SPIN == 2)
             ? reinterpret_cast<unsigned char*>(extra + m7f::APNT_BYTES + m7f::KOUT_BYTES) : nullptr;
 #if LRX_M7W
-        lrx_c2* smw = sm + (long long)TRC * KG::RS;
+        lrx_c2* smw = sm + (LRX_M7F_DB ? 2LL : 1LL) * m7f::BANK_STRIDE;
 #endif
         m7f::preload(t, sp, col0, pinfo[0], apnt_sm, kout_sm, spin_sm, stag_sm,
                      active_kz, n_active_pnt, n_active_z);
+#if LRX_M7F_DB
+        if (col0 + cstep < ce) {
+            m7f::fill_pinfo(pinfo[1], sp, col0 + cstep);
+            __syncthreads();
+        }
+        if (col0 < ce && n_br > 0) {
+            m7f::ChunkMeta cur_meta = m7f::gather_issue_chunk(sm, gp, gt, t, pinfo[0], 0);
+            int p_cur = 0, buf = 0;
+            for (; col0 < ce; col0 += cstep, p_cur = (p_cur == 2 ? 0 : p_cur + 1)) {
+                const int p_nxt = (p_cur == 2 ? 0 : p_cur + 1);
+                const int p_nxt2 = (p_nxt == 2 ? 0 : p_nxt + 1);
+#if LRX_M7W
+                m7f::gather_w(smw, ex.wp, ex.wt, ex.tw, pinfo[p_cur]);
+                const lrx_c2* kptr = smw;
+#else
+                const lrx_c2* kptr = kern;
+#endif
+                for (int br = 0; br < n_br; ++br) {
+                    const bool next_same = (br + 1 < n_br);
+                    const bool has_next = next_same || (col0 + cstep < ce);
+                    const int next_br = next_same ? (br + 1) : 0;
+                    const int next_p = next_same ? p_cur : p_nxt;
+                    m7f::ChunkMeta nxt_meta{0, 0, 0u};
+                    lrx_c2* bank_cur = sm + (long long)buf * m7f::BANK_STRIDE;
+                    if (has_next) {
+                        lrx_c2* bank_nxt = sm + (long long)(buf ^ 1) * m7f::BANK_STRIDE;
+                        nxt_meta = m7f::gather_issue_chunk(
+                            bank_nxt, gp + next_br * ex.g_stride,
+                            gt + next_br * ex.g_stride, t, pinfo[next_p], 0);
+                        lrx_async::wait_prior<1>();
+                    } else {
+                        lrx_async::wait_all();
+                    }
+#if LRX_NS == 2
+                    __syncwarp();
+#endif
+                    m7f::gather_finish_chunk(bank_cur, t, pinfo[p_cur], cur_meta, spin_sm, stag_sm);
+                    __syncthreads();
+                    lrx_kbox::axis_pass<NX, NY, NZ, TRC, LRX_SM, fft_direction::inverse, 2>(bank_cur);
+                    lrx_kbox::axis_pass<NX, NY, NZ, TRC, LRX_SM, fft_direction::inverse, 1>(bank_cur);
+                    m7f::mid_x(bank_cur, kptr, sp, pinfo[p_cur]);
+                    lrx_kbox::axis_pass<NX, NY, NZ, TRC, LRX_SM, fft_direction::forward, 2>(bank_cur);
+                    lrx_pruned_fwd_y<TRC>(bank_cur, active_kz, n_active_z);
+                    m7f::store_x(bank_cur, y + br * ex.u_stride, t, sp, scale,
+                                 pinfo[p_cur], pinfo[p_nxt2],
+                                 (br + 1 == n_br) ? (col0 + 2 * cstep) : sp.ce,
+                                 kout_sm, apnt_sm, n_active_pnt);
+                    cur_meta = nxt_meta;
+                    buf ^= 1;
+                }
+            }
+        }
+#else
         for (int par = 0; col0 < ce; col0 += cstep, par ^= 1) {
 #if LRX_M7W
             m7f::gather_w(smw, ex.wp, ex.wt, ex.tw, pinfo[par]);
@@ -2926,6 +2998,7 @@ extern "C" __global__ void __launch_bounds__(LRX_THREADS, LRX_MINB) lrx_kconv(M7
                              kout_sm, apnt_sm, n_active_pnt);
             }
         }
+#endif
     }
 #else
 #if LRX_M7W
@@ -4922,7 +4995,7 @@ static bool prepare_program(const DevProps& dp, int mode, int nkx, int nky, int 
     }
     const int blk = (mode == 7 && variant > 0) ? variant : ns;
     int m7_tp = 0, m7_blocks = 0, m7_tr = 0, m7_threads = 0, m7_arm = 0, m7_mid = 0, m7_pass = 0, m7_s = 0;
-    int m7_f = 0, m7_col_bps = 1, m7_f_kout = 0, m7_f_spin = 0, m7_tt_prune = 0;
+    int m7_f = 0, m7_col_bps = 1, m7_f_kout = 0, m7_f_spin = 0, m7_f_db = 0, m7_tt_prune = 0;
     long long m7_smem = 0, m7_col_smem = 0;
     if (mode == 7) {
         const lrx_kbox::Geometry g{nkx, nky, nkz};
@@ -4997,6 +5070,19 @@ static bool prepare_program(const DevProps& dp, int mode, int nkx, int nky, int 
                 m7_smem += dyn_extra;
                 m7_blocks = static_cast<int>(std::max(1LL, std::min<long long>(
                     {2LL, thr_cap, dp.smem_sm / (m7_smem + m7_f_stat + dp.smem_rsv)})));
+                // Double-buffer G bank across consecutive (tile, br) items when GCHUNKS == 1
+                // and runtime opt-in + per-SM SMEM fit without reducing block residency
+                // (portable across sm_80 A100, sm_90 H100, and future architectures).
+                const long long m7_tpp = m7_tr / sso;
+                const long long m7_gitems = static_cast<long long>(nk) * m7_tpp;
+                const long long smem_g = static_cast<long long>(m7_tr) * g.rs() * 16;
+                const long long db_stat_extra = 16LL * m7_tpp;
+                if (cc_major >= 8 && m7_gitems <= m7_threads &&
+                    m7_smem + smem_g + m7_f_stat + db_stat_extra <= smem_optin &&
+                    dp.smem_sm / (m7_smem + smem_g + m7_f_stat + db_stat_extra + dp.smem_rsv) >= m7_blocks) {
+                    m7_f_db = 1;
+                    m7_smem += smem_g;
+                }
             } else if (!tile_tables_pay(ns)) {
                 m7_blocks = static_cast<int>(std::max(1LL, std::min(2LL, dp.smem_sm / (m7_smem + dp.smem_rsv))));
             }
@@ -5092,6 +5178,7 @@ static bool prepare_program(const DevProps& dp, int mode, int nkx, int nky, int 
         if (m7_f) {
             defs.push_back("-DLRX_M7F_SMEM_KOUT=" + std::to_string(m7_f_kout));
             defs.push_back("-DLRX_M7F_SMEM_SPIN=" + std::to_string(m7_f_spin));
+            if (m7_f_db) defs.push_back("-DLRX_M7F_DB=1");
         }
         if (m7_tp) defs.push_back("-DLRX_M7_TT_PRUNE=" + std::to_string(m7_tt_prune));
         if (m7_arm) defs.push_back("-DLRX_THREADS2=" + std::to_string(m7_mid));

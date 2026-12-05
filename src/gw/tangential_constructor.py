@@ -114,7 +114,9 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
         from gw.tangential_local import (batch_to_face, canonical_factors, check_round, face_rows,
                                           own_extent_receipts, reduce_round, round_tables,
                                           recipe_panel_widths, recipe_infinity_width, pad_states,
-                                          carrier_history, held_round_width, SC_ROUND_HEADROOM)
+                                          carrier_history, held_round_width, SC_ROUND_HEADROOM,
+                                          precompile_reduce_round_ahead,
+                                          precompile_round_checks_ahead)
         from gw.tangential_capacity import round_padding_output_bytes
         from gw.tangential_recipe import (
             build_construction_row, charge4_gates, construction_receipt,
@@ -249,25 +251,13 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
         read_spec = batch_spec if execution == 'local' else None
         kernels = _round_kernels(mesh_xy, 'batch' if execution == 'local' else 'face')
         to_batch = face_to_batch_reshard(mesh_xy)
-    # Overlap Round-0 direction-selection XLA compiles with RoundReader HDF5 reads.
+    # Overlap Round-0 direction-selection XLA compiles (both N < 4096 dense eigh
+    # and N >= 4096 subspace eigh) with RoundReader HDF5 opens and scratch reads.
     if rounds and execution == 'local':
-        import jax.numpy as jnp
-        from common.jax_compile_cache import compile_ahead
-        from gw.tangential_directions import precompile_subspace_eigh_ahead
-        _r0_batch = len(rounds[0][0])
-        _bsh = NamedSharding(mesh_xy, P(("x", "y"), None, None))
-        compile_ahead(
-            kernels.hermitian,
-            jax.ShapeDtypeStruct((_r0_batch, n, n), jnp.complex128, sharding=_bsh))
-        _inf_w = min(logical_n, max(1, int(recipe["infinity_width"])))
-        precompile_subspace_eigh_ahead(
-            mesh_xy, _r0_batch, n, _inf_w,
-            multiplet_tol=float(recipe["multiplet_relative_tolerance"]))
-        if dense_fit:
-            _imag_w = min(logical_n, max(1, int(recipe["imaginary_width"])))
-            precompile_subspace_eigh_ahead(
-                mesh_xy, _r0_batch * len(dense_fit), n, _imag_w,
-                multiplet_tol=float(recipe["multiplet_relative_tolerance"]))
+        from gw.tangential_directions import precompile_constructor_entry_ahead
+        precompile_constructor_entry_ahead(
+            mesh_xy, n=n, logical_n=logical_n, n_batch=len(rounds[0][0]),
+            n_dense_fit=len(dense_fit), recipe=recipe, native_eigh=eig.native_fn)
     # One read handle per bank for every round (RoundReader): the bank and
     # moments files are opened, and their datasets opened, once.
     with RoundReader(bank["path"], mesh_xy=mesh_xy) as bank_rounds, \
@@ -341,6 +331,15 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 # Resolve before either reduction program is traced; the ledger
                 # warns when the route price is over the budget.
                 local_eigh = budget.eigenplan(side)
+                if execution == 'local':
+                    # Overlap round_program and pack_round compiles on helper threads
+                    # with budget.plan and pad_states.
+                    precompile_reduce_round_ahead(
+                        len(ids), n, widths, infinity_width, len(infinity), tables,
+                        mesh_xy=mesh_xy, native_eigh=local_eigh.native_fn,
+                        ordered=ordered, odd_moments=odd_moments,
+                        keep_budget=recipe.get("pole_budget"),
+                        all_live=all_rounds_full)
                 # The reservation holds the round's operands; a face round's program is priced by
                 # its compiled figure where it runs (face_reduce_round). The eigh rooms below still
                 # subtract the admitted (conservative) program.
@@ -400,6 +399,13 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         (tuple(round_diagnostics), tuple(vectors)))
                 del round_states, infinity
                 budget.retained_panels = tuple(factors)
+                if execution == 'local':
+                    # Overlap round_checks XLA compile with gates, Coulomb eigensolve,
+                    # and held/moment HDF5 reads.
+                    precompile_round_checks_ahead(
+                        round_model, round_signed, qi, n_held=len(held_ids),
+                        mesh_xy=mesh_xy, native_eigh=local_eigh.native_fn,
+                        ordered=ordered, all_live=all_rounds_full)
             with phase("gates"):
                 import numpy as np
                 # Host-side context for the zero-Ritz refusal: the round's own diagnostics.

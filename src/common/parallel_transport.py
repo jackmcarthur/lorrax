@@ -28,7 +28,9 @@ from common.wfn_layout import band_sphere_spec
 
 __all__ = [
     "build_neighbor_table",
+    "build_g_table_index",
     "build_g_wrap_lookup",
+    "lookup_g_wrap_indexed",
     "band_storage_extent",
     "link_connection",
     "link_covariant_derivative",
@@ -500,6 +502,10 @@ def _fingerprint_wfn_file(digest, path) -> None:
                 )
 
 
+_WFN_FINGERPRINT_CACHE: dict[tuple, str] = {}
+_WFN_FINGERPRINT_CACHE_MAX = 64
+
+
 def wfn_fingerprint(wfn) -> str:
     """Cheap, location-independent SHA-256 identity for a fixed-gauge WFN.
 
@@ -515,6 +521,7 @@ def wfn_fingerprint(wfn) -> str:
     storage layout are not part of the mean-field identity.
     """
     import hashlib
+    import os
 
     digest = hashlib.sha256()
     digest.update(WFN_FINGERPRINT_SCHEME.encode("ascii"))
@@ -531,9 +538,37 @@ def wfn_fingerprint(wfn) -> str:
     )
 
     path = getattr(wfn, "path", None)
-    if path is not None:
-        _fingerprint_wfn_file(digest, path)
-    return digest.hexdigest()
+    if path is None:
+        return digest.hexdigest()
+
+    cache_key = None
+    try:
+        real_path = os.path.realpath(os.fspath(path))
+        st = os.stat(real_path)
+        cache_key = (
+            digest.digest(),
+            real_path,
+            int(st.st_dev),
+            int(st.st_ino),
+            int(st.st_size),
+            int(st.st_mtime_ns),
+            int(st.st_ctime_ns),
+        )
+    except OSError:
+        cache_key = None
+
+    if cache_key is not None:
+        cached = _WFN_FINGERPRINT_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
+    _fingerprint_wfn_file(digest, path)
+    hex_digest = digest.hexdigest()
+    if cache_key is not None:
+        if len(_WFN_FINGERPRINT_CACHE) >= _WFN_FINGERPRINT_CACHE_MAX:
+            _WFN_FINGERPRINT_CACHE.clear()
+        _WFN_FINGERPRINT_CACHE[cache_key] = hex_digest
+    return hex_digest
 
 
 class _BoundWfnFingerprint:
@@ -670,6 +705,112 @@ def g_wrap_for_step(
     return wrap
 
 
+_G_KEY_BIAS = np.int64(1 << 20)
+_G_KEY_LIMIT = 1 << 20
+
+
+def _pack_g_keys(g_rows: np.ndarray) -> np.ndarray | None:
+    """Pack integer ``(n, 3)`` Miller indices into 63-bit ``int64`` keys.
+
+    Returns ``None`` if any coordinate lies outside ``[-2^20, 2^20)`` so the
+    caller falls back to exact tuple hashing without overflow.
+    """
+    if g_rows.size == 0:
+        return np.empty((0,), dtype=np.int64)
+    g64 = np.asarray(g_rows, dtype=np.int64)
+    if int(g64.min()) < -_G_KEY_LIMIT or int(g64.max()) >= _G_KEY_LIMIT:
+        return None
+    return (
+        ((g64[:, 0] + _G_KEY_BIAS) << 42)
+        | ((g64[:, 1] + _G_KEY_BIAS) << 21)
+        | (g64[:, 2] + _G_KEY_BIAS)
+    )
+
+
+def build_g_table_index(g_neighbor: np.ndarray, ngk_neighbor: int):
+    """Build a reusable sorted key index for one neighbour G sphere.
+
+    Returns ``(sorted_keys, order, g_n_len)`` for packed 64-bit keys, or
+    ``(None, row_dict, g_n_len)`` if Miller indices exceed ``[-2^20, 2^20)``.
+    """
+    g_n = np.asarray(g_neighbor)
+    if g_n.ndim != 2 or g_n.shape[1] != 3:
+        raise ValueError(f"g_neighbor must be (ngkmax, 3); got {g_n.shape}")
+    ngn = int(ngk_neighbor)
+    if not (0 <= ngn <= g_n.shape[0]):
+        raise ValueError(
+            f"logical ngk outside ngkmax={g_n.shape[0]}: neighbor={ngn}")
+    keys_n = _pack_g_keys(g_n[:ngn])
+    if keys_n is not None:
+        order = np.argsort(keys_n, kind="stable").astype(np.int32)
+        return keys_n[order], order, int(g_n.shape[0])
+    row_for = {tuple(int(x) for x in row): i for i, row in enumerate(g_n[:ngn])}
+    return None, row_for, int(g_n.shape[0])
+
+
+def lookup_g_wrap_indexed(
+    table_index,
+    g_center: np.ndarray,
+    g_wrap: np.ndarray,
+    *,
+    ngk_center: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized G-wrap lookup against a pre-indexed neighbour sphere."""
+    sorted_keys, order_or_dict, ngkmax = table_index
+    g_c = np.asarray(g_center)
+    wrap = np.asarray(g_wrap)
+    if g_c.shape != (ngkmax, 3):
+        raise ValueError(
+            "central and neighbour fixed G tables must have equal shapes; "
+            f"got {g_c.shape} and ({ngkmax}, 3)")
+    if wrap.shape != (3,):
+        raise ValueError(f"g_wrap must have shape (3,); got {wrap.shape}")
+    ngc = int(ngk_center)
+    if not (0 <= ngc <= ngkmax):
+        raise ValueError(
+            f"logical ngk outside ngkmax={ngkmax}: center={ngc}")
+
+    index = np.zeros(ngkmax, dtype=np.int32)
+    valid = np.zeros(ngkmax, dtype=bool)
+    if ngc == 0:
+        return index, valid
+
+    targets = np.asarray(g_c[:ngc], dtype=np.int64) + np.asarray(wrap, dtype=np.int64)[None, :]
+    if sorted_keys is not None:
+        if sorted_keys.size == 0:
+            return index, valid
+        keys_t = _pack_g_keys(targets)
+        if keys_t is not None:
+            pos = np.searchsorted(sorted_keys, keys_t, side="right") - 1
+            in_bounds = pos >= 0
+            pos_safe = np.where(in_bounds, pos, 0)
+            hit = in_bounds & (sorted_keys[pos_safe] == keys_t)
+            index[:ngc] = np.where(hit, order_or_dict[pos_safe], 0).astype(np.int32)
+            valid[:ngc] = hit
+            return index, valid
+        # Target overflowed 21-bit range while neighbour did not: no match possible
+        # for out-of-range targets; only check in-range targets via searchsorted.
+        in_range = np.all((targets >= -_G_KEY_LIMIT) & (targets < _G_KEY_LIMIT), axis=1)
+        if np.any(in_range):
+            keys_t = _pack_g_keys(targets[in_range])
+            pos = np.searchsorted(sorted_keys, keys_t, side="right") - 1
+            in_bounds = pos >= 0
+            pos_safe = np.where(in_bounds, pos, 0)
+            hit = in_bounds & (sorted_keys[pos_safe] == keys_t)
+            ir_idx = np.flatnonzero(in_range)
+            index[ir_idx] = np.where(hit, order_or_dict[pos_safe], 0).astype(np.int32)
+            valid[ir_idx] = hit
+        return index, valid
+
+    row_for = order_or_dict
+    for ig, target in enumerate(targets):
+        hit = row_for.get(tuple(int(x) for x in target))
+        if hit is not None:
+            index[ig] = hit
+            valid[ig] = True
+    return index, valid
+
+
 def build_g_wrap_lookup(
     g_neighbor: np.ndarray,
     g_center: np.ndarray,
@@ -700,17 +841,8 @@ def build_g_wrap_lookup(
         raise ValueError(
             f"logical ngk outside ngkmax={g_n.shape[0]}: "
             f"neighbor={ngn}, center={ngc}")
-
-    row_for = {tuple(int(x) for x in row): i
-               for i, row in enumerate(g_n[:ngn])}
-    index = np.zeros(g_c.shape[0], dtype=np.int32)
-    valid = np.zeros(g_c.shape[0], dtype=bool)
-    for ig, target in enumerate(g_c[:ngc] + wrap[None, :]):
-        hit = row_for.get(tuple(int(x) for x in target))
-        if hit is not None:
-            index[ig] = hit
-            valid[ig] = True
-    return index, valid
+    return lookup_g_wrap_indexed(
+        build_g_table_index(g_n, ngn), g_c, wrap, ngk_center=ngc)
 
 
 def make_cross_k_overlap(mesh):

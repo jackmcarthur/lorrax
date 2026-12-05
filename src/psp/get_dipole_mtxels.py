@@ -55,7 +55,9 @@ from common.parallel_transport import (
 	WFN_FINGERPRINT_SCHEME, build_g_wrap_lookup, wfn_fingerprint,
 )
 from common.wfn_layout import band_sphere_spec
-from common.wfn_transforms import iter_kpoint_fftbox_local
+from common.wfn_transforms import (
+    iter_kpoint_fftbox_local, load_kpoint_fftbox_local,
+)
 from common.bispinor_init import ALPHA_FS
 from common.log import get_logger, message, record
 from common.gamma_matrices import gamma_apply, gamma_perm_phase
@@ -1354,9 +1356,14 @@ def main(argv=None):
 		print_atomic_structure(wfn, pseudos)
 
 		# G scaffolding: the loader's own fixed-shape (nk, ngkmax, 3) table
-		# plus its pad mask (owner decision D10).  Every per-k kernel below
-		# therefore sees ONE operand shape for the whole sweep.
-		gtab = padded_gvectors(wfn, k="full_bz")
+		# plus its pad mask (owner decision D10).  Only build the full-BZ table
+		# when a full-BZ consumer actually runs (static-gauge Hall, numeric V_NL,
+		# finite-q SOS, or debug block print); the default analytic q=0 sweep
+		# uses the file-wedge (ibz) table directly.
+		gtab = (padded_gvectors(wfn, k="full_bz")
+		        if (args.static_gauge_hall_only or args.vnl_mode == "numeric"
+		            or args.with_finite_q or debug)
+		        else None)
 
 		# Build unified VNL setup once; radial tables and custom JAX JVPs stay centralized here.
 		vnl_setup = vnl_ops.build_vnl_setup(

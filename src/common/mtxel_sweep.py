@@ -1307,13 +1307,22 @@ def _step_bytes(geom: SweepGeometry, ops: tuple) -> tuple[int, float]:
     g_carrier = padded_axis(
         geom.ngkmax, geom.mesh, name="matrix-element sweep G all-to-all",
         spec=P(None, None, None, ("x", "y")), axis=3).carrier
-    c = sum(max(int(o.ncomp), 1) for o in ops)
+    c = sum(
+        max(int(o.ncomp), 1)
+        for o in ops
+        if o.apply is not None or o.apply_g is not None
+    )
+    c_sep = sum(
+        max(int(o.ncomp), 1)
+        for o in ops
+        if o.apply is None and o.apply_g is None
+    )
     ket_copies = sum(
         (2 * max(int(o.ncomp), 1) if o.apply is not None else 0)
         + (max(int(o.ncomp), 1) if o.apply_g is not None else 0)
         for o in ops)
     step = ((2 + ket_copies) * nb_rank * geom.ns * g_carrier * c128
-            + 2.0 * c * float(geom.nb) ** 2 * c128)
+            + (2.0 * c + c_sep / max(int(geom.p_prod), 1)) * float(geom.nb) ** 2 * c128)
     return g_carrier, step
 
 

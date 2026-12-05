@@ -102,19 +102,46 @@ __device__ __forceinline__ void lrx_lg_project_impl(
     T* __restrict__ o_w = w_out + p_off;
     T* __restrict__ o_wt = wt_out + p_off;
 
+    // Bank-conflict-free 32x32 transpose staging tile for partner_transposed == 1:
+    // stride-1 along di (write) and odd stride-33 along dj (read) give 0 bank
+    // conflicts for 64-bit double loads/stores on both sm_80 (A100), sm_90 (H100),
+    // and ROCm LDS, while keeping total static SMEM ~26.5 KiB (well below 48 KiB).
+    __shared__ double sm_part_re[LRX_LG_BN][LRX_LG_BM + 1];
+    __shared__ double sm_part_im[LRX_LG_BN][LRX_LG_BM + 1];
+
     // Fast uniform paths for identity-only parents (mode 3: copy, mode 5: fixed-q average).
     if (mode == 3 || mode == 5) {
+        if (partner_transposed) {
+            const int i_l = i0 + tx;
+            if (i_l < ml) {
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const int dj = ty + 8 * r;
+                    const int j_l = j0 + dj;
+                    if (j_l < nl) {
+                        const lrx_z64 vt = lrx_load_z(p_part, static_cast<long long>(j_l) * ml + i_l);
+                        sm_part_re[dj][tx] = vt.re;
+                        sm_part_im[dj][tx] = vt.im;
+                    }
+                }
+            }
+            __syncthreads();
+        }
         if (j_ok) {
 #pragma unroll
             for (int r = 0; r < 4; ++r) {
-                const int i = i0 + ty + 8 * r;
+                const int di = ty + 8 * r;
+                const int i = i0 + di;
                 if (i < ml) {
                     const long long dst = static_cast<long long>(i) * nl + j;
-                    const long long psrc = partner_transposed
-                        ? (static_cast<long long>(j) * ml + i)
-                        : dst;
                     const lrx_z64 vp = lrx_load_z(p_plus, dst);
-                    const lrx_z64 vt = lrx_load_z(p_part, psrc);
+                    lrx_z64 vt;
+                    if (partner_transposed) {
+                        vt.re = sm_part_re[tx][di];
+                        vt.im = sm_part_im[tx][di];
+                    } else {
+                        vt = lrx_load_z(p_part, dst);
+                    }
                     if (mode == 3) {
                         lrx_store_z(o_w, dst, vp);
                         lrx_store_z(o_wt, dst, vt);
@@ -163,27 +190,61 @@ __device__ __forceinline__ void lrx_lg_project_impl(
             }
             __syncthreads();
 
-            if (j_ok) {
+            if (partner_transposed) {
+                const bool i_l_ok = (i0 + tx < ml);
                 for (int ko = 0; ko < k_cnt; ++ko) {
-                    const int ly = sm_ly[ko][tx];
+                    if (i_l_ok) {
+                        const int lx_l = sm_lx[ko][tx];
 #pragma unroll
-                    for (int r = 0; r < 4; ++r) {
-                        const int di = ty + 8 * r;
-                        if (i0 + di < ml) {
-                            const int lx = sm_lx[ko][di];
-                            const long long idx_p = static_cast<long long>(lx) * nl + ly;
-                            const long long idx_t = partner_transposed
-                                ? (static_cast<long long>(ly) * ml + lx)
-                                : idx_p;
-                            const lrx_z64 vp = lrx_load_z(p_plus, idx_p);
-                            const lrx_z64 vt = lrx_load_z(p_part, idx_t);
-                            acc[r].re += vp.re + vt.re;
-                            acc[r].im += vp.im + vt.im;
+                        for (int r = 0; r < 4; ++r) {
+                            const int dj = ty + 8 * r;
+                            if (j0 + dj < nl) {
+                                const int ly_l = sm_ly[ko][dj];
+                                const lrx_z64 vt = lrx_load_z(
+                                    p_part, static_cast<long long>(ly_l) * ml + lx_l);
+                                sm_part_re[dj][tx] = vt.re;
+                                sm_part_im[dj][tx] = vt.im;
+                            }
+                        }
+                    }
+                    __syncthreads();
+
+                    if (j_ok) {
+                        const int ly = sm_ly[ko][tx];
+#pragma unroll
+                        for (int r = 0; r < 4; ++r) {
+                            const int di = ty + 8 * r;
+                            if (i0 + di < ml) {
+                                const int lx = sm_lx[ko][di];
+                                const long long idx_p = static_cast<long long>(lx) * nl + ly;
+                                const lrx_z64 vp = lrx_load_z(p_plus, idx_p);
+                                acc[r].re += vp.re + sm_part_re[tx][di];
+                                acc[r].im += vp.im + sm_part_im[tx][di];
+                            }
+                        }
+                    }
+                    __syncthreads();
+                }
+            } else {
+                if (j_ok) {
+                    for (int ko = 0; ko < k_cnt; ++ko) {
+                        const int ly = sm_ly[ko][tx];
+#pragma unroll
+                        for (int r = 0; r < 4; ++r) {
+                            const int di = ty + 8 * r;
+                            if (i0 + di < ml) {
+                                const int lx = sm_lx[ko][di];
+                                const long long idx_p = static_cast<long long>(lx) * nl + ly;
+                                const lrx_z64 vp = lrx_load_z(p_plus, idx_p);
+                                const lrx_z64 vt = lrx_load_z(p_part, idx_p);
+                                acc[r].re += vp.re + vt.re;
+                                acc[r].im += vp.im + vt.im;
+                            }
                         }
                     }
                 }
+                __syncthreads();
             }
-            __syncthreads();
         }
 
         if (j_ok) {
@@ -244,29 +305,65 @@ __device__ __forceinline__ void lrx_lg_project_impl(
             }
             __syncthreads();
 
-            if (j_ok) {
+            if (partner_transposed) {
+                const bool i_l_ok = (i0 + tx < ml);
                 for (int ko = 0; ko < k_cnt; ++ko) {
-                    const int ly = sm_ly[ko][tx];
-                    const double sy = sm_phy[ko][tx].re;
+                    if (i_l_ok) {
+                        const int lx_l = sm_lx[ko][tx];
 #pragma unroll
-                    for (int r = 0; r < 4; ++r) {
-                        const int di = ty + 8 * r;
-                        if (i0 + di < ml) {
-                            const int lx = sm_lx[ko][di];
-                            const double sgn = sm_phx[ko][di].re * sy;
-                            const long long idx_p = static_cast<long long>(lx) * nl + ly;
-                            const long long idx_t = partner_transposed
-                                ? (static_cast<long long>(ly) * ml + lx)
-                                : idx_p;
-                            const lrx_z64 vp = lrx_load_z(p_plus, idx_p);
-                            const lrx_z64 vt = lrx_load_z(p_part, idx_t);
-                            acc[r].re = fma(sgn, vp.re + vt.re, acc[r].re);
-                            acc[r].im = fma(sgn, vp.im + vt.im, acc[r].im);
+                        for (int r = 0; r < 4; ++r) {
+                            const int dj = ty + 8 * r;
+                            if (j0 + dj < nl) {
+                                const int ly_l = sm_ly[ko][dj];
+                                const lrx_z64 vt = lrx_load_z(
+                                    p_part, static_cast<long long>(ly_l) * ml + lx_l);
+                                sm_part_re[dj][tx] = vt.re;
+                                sm_part_im[dj][tx] = vt.im;
+                            }
+                        }
+                    }
+                    __syncthreads();
+
+                    if (j_ok) {
+                        const int ly = sm_ly[ko][tx];
+                        const double sy = sm_phy[ko][tx].re;
+#pragma unroll
+                        for (int r = 0; r < 4; ++r) {
+                            const int di = ty + 8 * r;
+                            if (i0 + di < ml) {
+                                const int lx = sm_lx[ko][di];
+                                const double sgn = sm_phx[ko][di].re * sy;
+                                const long long idx_p = static_cast<long long>(lx) * nl + ly;
+                                const lrx_z64 vp = lrx_load_z(p_plus, idx_p);
+                                acc[r].re = fma(sgn, vp.re + sm_part_re[tx][di], acc[r].re);
+                                acc[r].im = fma(sgn, vp.im + sm_part_im[tx][di], acc[r].im);
+                            }
+                        }
+                    }
+                    __syncthreads();
+                }
+            } else {
+                if (j_ok) {
+                    for (int ko = 0; ko < k_cnt; ++ko) {
+                        const int ly = sm_ly[ko][tx];
+                        const double sy = sm_phy[ko][tx].re;
+#pragma unroll
+                        for (int r = 0; r < 4; ++r) {
+                            const int di = ty + 8 * r;
+                            if (i0 + di < ml) {
+                                const int lx = sm_lx[ko][di];
+                                const double sgn = sm_phx[ko][di].re * sy;
+                                const long long idx_p = static_cast<long long>(lx) * nl + ly;
+                                const lrx_z64 vp = lrx_load_z(p_plus, idx_p);
+                                const lrx_z64 vt = lrx_load_z(p_part, idx_p);
+                                acc[r].re = fma(sgn, vp.re + vt.re, acc[r].re);
+                                acc[r].im = fma(sgn, vp.im + vt.im, acc[r].im);
+                            }
                         }
                     }
                 }
+                __syncthreads();
             }
-            __syncthreads();
         }
 
         if (j_ok) {
@@ -334,37 +431,84 @@ __device__ __forceinline__ void lrx_lg_project_impl(
         }
         __syncthreads();
 
-        if (j_ok) {
+        if (partner_transposed) {
+            const bool i_l_ok = (i0 + tx < ml);
             for (int ko = 0; ko < k_cnt; ++ko) {
-                const int ly = sm_ly[ko][tx];
-                const lrx_z64 phy = sm_phy[ko][tx];
-                const int anti = sm_anti[ko];
+                if (i_l_ok) {
+                    const int lx_l = sm_lx[ko][tx];
 #pragma unroll
-                for (int r = 0; r < 4; ++r) {
-                    const int di = ty + 8 * r;
-                    if (i0 + di < ml) {
-                        const int lx = sm_lx[ko][di];
-                        const lrx_z64 phx = sm_phx[ko][di];
-                        const double pr = fma(phx.re, phy.re, -(phx.im * phy.im));
-                        const double pi = fma(phx.re, phy.im,   phx.im * phy.re);
-                        const long long idx_p = static_cast<long long>(lx) * nl + ly;
-                        const long long idx_t = partner_transposed
-                            ? (static_cast<long long>(ly) * ml + lx)
-                            : idx_p;
-                        const lrx_z64 vp = lrx_load_z(p_plus, idx_p);
-                        const lrx_z64 vt = lrx_load_z(p_part, idx_t);
-                        if (!anti) {
-                            lrx_cmac(acc_w[r], pr, pi, vp);
-                            lrx_cmac_conj_phi(acc_wt[r], pr, pi, vt);
-                        } else {
-                            lrx_cmac_conj_phi(acc_w[r], pr, pi, vt);
-                            lrx_cmac(acc_wt[r], pr, pi, vp);
+                    for (int r = 0; r < 4; ++r) {
+                        const int dj = ty + 8 * r;
+                        if (j0 + dj < nl) {
+                            const int ly_l = sm_ly[ko][dj];
+                            const lrx_z64 vt = lrx_load_z(
+                                p_part, static_cast<long long>(ly_l) * ml + lx_l);
+                            sm_part_re[dj][tx] = vt.re;
+                            sm_part_im[dj][tx] = vt.im;
+                        }
+                    }
+                }
+                __syncthreads();
+
+                if (j_ok) {
+                    const int ly = sm_ly[ko][tx];
+                    const lrx_z64 phy = sm_phy[ko][tx];
+                    const int anti = sm_anti[ko];
+#pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        const int di = ty + 8 * r;
+                        if (i0 + di < ml) {
+                            const int lx = sm_lx[ko][di];
+                            const lrx_z64 phx = sm_phx[ko][di];
+                            const double pr = fma(phx.re, phy.re, -(phx.im * phy.im));
+                            const double pi = fma(phx.re, phy.im,   phx.im * phy.re);
+                            const long long idx_p = static_cast<long long>(lx) * nl + ly;
+                            const lrx_z64 vp = lrx_load_z(p_plus, idx_p);
+                            lrx_z64 vt;
+                            vt.re = sm_part_re[tx][di];
+                            vt.im = sm_part_im[tx][di];
+                            if (!anti) {
+                                lrx_cmac(acc_w[r], pr, pi, vp);
+                                lrx_cmac_conj_phi(acc_wt[r], pr, pi, vt);
+                            } else {
+                                lrx_cmac_conj_phi(acc_w[r], pr, pi, vt);
+                                lrx_cmac(acc_wt[r], pr, pi, vp);
+                            }
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        } else {
+            if (j_ok) {
+                for (int ko = 0; ko < k_cnt; ++ko) {
+                    const int ly = sm_ly[ko][tx];
+                    const lrx_z64 phy = sm_phy[ko][tx];
+                    const int anti = sm_anti[ko];
+#pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        const int di = ty + 8 * r;
+                        if (i0 + di < ml) {
+                            const int lx = sm_lx[ko][di];
+                            const lrx_z64 phx = sm_phx[ko][di];
+                            const double pr = fma(phx.re, phy.re, -(phx.im * phy.im));
+                            const double pi = fma(phx.re, phy.im,   phx.im * phy.re);
+                            const long long idx_p = static_cast<long long>(lx) * nl + ly;
+                            const lrx_z64 vp = lrx_load_z(p_plus, idx_p);
+                            const lrx_z64 vt = lrx_load_z(p_part, idx_p);
+                            if (!anti) {
+                                lrx_cmac(acc_w[r], pr, pi, vp);
+                                lrx_cmac_conj_phi(acc_wt[r], pr, pi, vt);
+                            } else {
+                                lrx_cmac_conj_phi(acc_w[r], pr, pi, vt);
+                                lrx_cmac(acc_wt[r], pr, pi, vp);
+                            }
                         }
                     }
                 }
             }
+            __syncthreads();
         }
-        __syncthreads();
     }
 
     if (j_ok) {

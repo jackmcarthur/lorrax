@@ -733,13 +733,22 @@ def _local_bytes(values):
                for v in jax.tree.leaves(values))
 
 
-def _compile_phase(fn, *args):
+_phase_futures: dict = {}
+
+
+def _compile_phase(fn, *args, ahead: bool = False):
     """Compile a phase and retain its output geometry without allocating its arrays."""
     key = ('compiled_phase', fn, tuple((tuple(a.shape), str(a.dtype), a.sharding,
                                        bool(getattr(a, 'weak_type', False)))
                                       for a in jax.tree.leaves(args)))
+    if ahead:
+        if key not in _kernel_cache and key not in _phase_futures:
+            from common.jax_compile_cache import compile_ahead
+            _phase_futures[key] = compile_ahead(fn, *args)
+        return _phase_futures.get(key)
     if key not in _kernel_cache:
-        executable = fn.lower(*args).compile()
+        fut = _phase_futures.pop(key, None)
+        executable = fut.result() if fut is not None else fn.lower(*args).compile()
         shapes = jax.tree.map(
             lambda a, s: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=s),
             jax.eval_shape(fn, *args), executable.output_shardings)
@@ -770,14 +779,26 @@ def _admit_finalize(mesh, carries, peak, label):
     memory.book(price)
 
 
-def _zero_program(shapes):
+def _zero_program(shapes, *, ahead: bool = False):
     """The admitted carry allocation, compiled and executed as the same program."""
     key = ('zero_program', jax.tree.structure(shapes),
            tuple((a.shape, str(a.dtype), a.sharding) for a in jax.tree.leaves(shapes)))
+    if ahead:
+        if key not in _kernel_cache and key not in _phase_futures:
+            from common.jax_compile_cache import compile_ahead
+            fn = jax.jit(
+                lambda: jax.tree.map(lambda a: jnp.zeros(a.shape, a.dtype), shapes),
+                out_shardings=jax.tree.map(lambda a: a.sharding, shapes))
+            _phase_futures[key] = compile_ahead(fn)
+        return _phase_futures.get(key)
     if key not in _kernel_cache:
-        _kernel_cache[key] = jax.jit(
-            lambda: jax.tree.map(lambda a: jnp.zeros(a.shape, a.dtype), shapes),
-            out_shardings=jax.tree.map(lambda a: a.sharding, shapes)).lower().compile()
+        fut = _phase_futures.pop(key, None)
+        if fut is not None:
+            _kernel_cache[key] = fut.result()
+        else:
+            _kernel_cache[key] = jax.jit(
+                lambda: jax.tree.map(lambda a: jnp.zeros(a.shape, a.dtype), shapes),
+                out_shardings=jax.tree.map(lambda a: a.sharding, shapes)).lower().compile()
     return _kernel_cache[key]
 
 
@@ -828,11 +849,11 @@ def _read_programs(st):
     return _kernel_cache[key]
 
 
-def _tail_program(zeta, value, *, shell=False, q_owned=True):
+def _tail_program(zeta, value, *, shell=False, q_owned=True, ahead: bool = False):
     """The actual terminal exchange/unpack, including its output allocation."""
     mesh, Q, basis = zeta.mesh, zeta.store.Q, zeta.mu_basis
     if not q_owned and basis is None:
-        return None, value
+        return None if ahead else (None, value)
     key = ('finalize_tail', _mesh_id(mesh), Q, id(basis), bool(shell), bool(q_owned))
     def finish(x):
         if q_owned:
@@ -843,7 +864,7 @@ def _tail_program(zeta, value, *, shell=False, q_owned=True):
         return x
     if key not in _kernel_cache:
         _kernel_cache[key] = jax.jit(finish)
-    return _compile_phase(_kernel_cache[key], value)
+    return _compile_phase(_kernel_cache[key], value, ahead=ahead)
 
 
 def _tail_plan(zetas, V, S, *, q_owned):
@@ -1395,40 +1416,86 @@ class ZetaG:
         self.pending_file = None
         return V
 
+    def precompile_contract_v_ahead(self, keep_cols: int, *, with_v: bool = True,
+                                    with_zeta_io: bool = False,
+                                    room_hint: int | None = None):
+        """Overlap face-finalize XLA compiles with ``zeta_fit.mubatch.loop`` GPU work."""
+        if self.solver_kind not in _FACE_KINDS:
+            return []
+        st, mesh, Q = self.store, self.mesh, self.store.Q
+        mu = int(st.mu_pad)
+        n_keep = int(keep_cols)
+        rep = NamedSharding(mesh, P())
+        S = jax.ShapeDtypeStruct
+        direct_face = getattr(st, '_read_layout', 'q') == 'face'
+        need_zt = bool(with_zeta_io)
+        carry = (_shape(mesh, P(None, 'x', 'y'), (Q, mu, mu)) if with_v else None,
+                 _shape(mesh, P(None, _XY, None), (Q, mu, n_keep)))
+        if direct_face:
+            tile_shape = _shape(mesh, P(None, 'x', 'y'), (Q, mu, int(st.g_tile)))
+        else:
+            tile_shape = _shape(mesh, P(_XY, None, None), (int(st.Q_pad), mu, int(st.g_tile)))
+        step_fn = _face_step_kernel(
+            mesh, Q, st.g_tile, bool(with_v),
+            inverse=(self.solver_kind == 'inverse'),
+            direct_face=direct_face, need_zt=need_zt, room_hint=room_hint)
+        v_abs = S((Q, int(st.g_axis.carrier)), jnp.complex128, sharding=rep) if with_v else None
+        ngk_abs = S((Q,), jnp.int32, sharding=rep)
+        sl_abs = S((Q, n_keep), jnp.int32, sharding=rep)
+        t_abs = S((), jnp.int32, sharding=rep)
+        futs = [
+            _compile_phase(step_fn, self.factor, tile_shape, v_abs, ngk_abs, sl_abs, t_abs, *carry, ahead=True),
+            _zero_program(carry, ahead=True),
+        ]
+        if with_v:
+            futs.append(_tail_program(self, carry[0], shell=False, q_owned=False, ahead=True))
+            futs.append(_tail_program(self, carry[1], shell=True, q_owned=False, ahead=True))
+        return [f for f in futs if f is not None]
+
     def _contract_v_face(self, v_table, *, keep, zeta_io, with_v, print_fn=None):
         """:meth:`contract_v` for the charge channel's face factor (:mod:`isdf.cplus`): each Z
         tile moves to the face, ζ = B(BᴴZ) is formed there, and V and the shell accumulate in
         their final layouts (V at ``P(None,'x','y')``), so no rank holds a whole (μ, μ) tile."""
+        from common.collectives import device_put_process_local
         t0 = time.perf_counter()
         st, mesh, Q = self.store, self.mesh, self.store.Q
         keep = np.asarray(keep, dtype=np.int32)
         if keep.ndim != 2 or keep.shape[0] != Q:
             raise ValueError(f"ZetaG.contract_v: keep must be (Q={Q}, n) slots; got {keep.shape}.")
-        v = (jnp.asarray(pad_to_axis(jnp.asarray(v_table, dtype=jnp.complex128), st.g_axis, axis=1))
-             if with_v else None)
-        ngk, sl = jnp.asarray(self.ngk_per_q, jnp.int32), jnp.asarray(keep)
-        to_face, apply, acc = _face_kernels(mesh, Q, st.g_tile, bool(with_v),
-                                            inverse=self.solver_kind == 'inverse')
+        rep = NamedSharding(mesh, P())
+        if with_v:
+            v_np = np.asarray(v_table, dtype=np.complex128)
+            pad_g = int(st.g_axis.carrier) - int(v_np.shape[1])
+            if pad_g > 0:
+                v_np = np.pad(v_np, ((0, 0), (0, pad_g)))
+            v = device_put_process_local(np.ascontiguousarray(v_np), rep)
+        else:
+            v = None
+        ngk = device_put_process_local(np.ascontiguousarray(self.ngk_per_q, dtype=np.int32), rep)
+        sl = device_put_process_local(np.ascontiguousarray(keep, dtype=np.int32), rep)
+        t0_dev = device_put_process_local(np.int32(0), rep)
         mu = int(st.mu_pad)
         carry = (_shape(mesh, P(None, 'x', 'y'), (Q, mu, mu)) if with_v else None,
                  _shape(mesh, P(None, _XY, None), (Q, mu, int(sl.shape[1]))))
-        zeros = _zero_program(carry)
-        _, _, tile_shape, read_peak = _read_programs(st)
         direct_face = getattr(st, '_read_layout', 'q') == 'face'
-        if direct_face:
-            e1, face = None, tile_shape
-            e2, applied = _compile_phase(apply, self.factor, face)
-            e3, outputs = _compile_phase(acc, applied, v, ngk, sl, jnp.int32(0), *carry)
-            step = max(_new_bytes(e2), _local_bytes(applied) + _new_bytes(e3))
-        else:
-            e1, face = _compile_phase(to_face, tile_shape)
-            e2, applied = _compile_phase(apply, self.factor, face)
-            e3, outputs = _compile_phase(acc, applied, v, ngk, sl, jnp.int32(0), *carry)
-            step = max(_new_bytes(e1), _local_bytes(face) + _new_bytes(e2),
-                       _local_bytes(applied) + _new_bytes(e3))
+        need_zt = zeta_io is not None
+        step_fn = _face_step_kernel(
+            mesh, Q, st.g_tile, bool(with_v),
+            inverse=(self.solver_kind == 'inverse'),
+            direct_face=direct_face, need_zt=need_zt)
+        _, _, tile_shape, read_peak = _read_programs(st)
+        # Launch fused step, zeros, and tail compiles concurrently on helper threads.
+        _compile_phase(step_fn, self.factor, tile_shape, v, ngk, sl, t0_dev, *carry, ahead=True)
+        _zero_program(carry, ahead=True)
+        if with_v:
+            _tail_program(self, carry[0], shell=False, q_owned=False, ahead=True)
+            _tail_program(self, carry[1], shell=True, q_owned=False, ahead=True)
+        zeros = _zero_program(carry)
+        e_step, outputs = _compile_phase(step_fn, self.factor, tile_shape, v, ngk, sl, t0_dev, *carry)
+        step = _new_bytes(e_step)
         tail, tail_peak = _tail_plan([self], [carry[0]] if with_v else [],
                                       [carry[1]] if with_v else [], q_owned=False)
-        writer = _write_program(self, outputs[2], q_owned=False) if zeta_io is not None else None
+        writer = _write_program(self, outputs[2], q_owned=False) if need_zt else None
         peak = _single_pass_peak(_local_bytes(tile_shape), read_peak, step, tail_peak, writer, zeta_io)
         _admit_finalize(mesh, carry, max(peak, _new_bytes(zeros) - _local_bytes(carry)),
                         f"zeta face finalize G tile {st.g_tile}")
@@ -1437,13 +1504,17 @@ class ZetaG:
         for t in range(st.n_Gt):
             Zt = nxt
             nxt = st.read_tile(t + 1) if t + 1 < st.n_Gt else None
-            Z_face = Zt if direct_face else e1(Zt)
-            V, S, zt = e3(e2(self.factor, Z_face), v, ngk, sl, jnp.int32(t), V, S)
-            if zeta_io is not None:      # zt is already in the writer's layout (P(None,('x','y'),None), Q rows)
+            t_dev = t0_dev if t == 0 else device_put_process_local(np.int32(t), rep)
+            res = e_step(self.factor, Zt, v, ngk, sl, t_dev, V, S)
+            if need_zt:
+                V, S, zt = res
                 self._write_tile(zeta_io, zt, t * st.g_tile, program=writer[0])
                 if st.placement == 'disk':
                     zeta_io.sync_writes()
-            del Zt, zt
+                del zt
+            else:
+                V, S = res
+            del Zt, res
         where = f"{st.n_Gt} G tiles, on the face, {time.perf_counter() - t0:.2f}s (store read {st.t_read:.2f}s)"
         if not with_v:
             self.receipt = f"  μ-batch ζ pass: {where}; zeta file written"
@@ -1581,6 +1652,52 @@ def _face_kernels(mesh, Q, g_tile, with_v, inverse=False):
         S = jax.lax.with_sharding_constraint(S + jnp.einsum('qmg,qgs->qms', zeta, hit), mush)
         return V, S, jax.lax.with_sharding_constraint(zeta, mush)
     fn = (to_face, apply, jax.jit(acc, donate_argnums=(5, 6)))
+    _kernel_cache[key] = fn
+    return fn
+
+
+def _face_step_kernel(mesh, Q, g_tile, with_v, *, inverse=False,
+                      direct_face=False, need_zt=False, room_hint: int | None = None):
+    """Fused single-program face finalize step: optional ``to_face`` + ``apply`` + ``acc``.
+
+    Replaces the 3 separate ``to_face`` / ``apply`` / ``acc`` micro-programs of
+    :meth:`ZetaG._contract_v_face` with ONE compiled program, quantizes the
+    multi-GiB room budget so free-HBM jitter never misses the cache, and omits
+    the ``zeta -> mush`` reshard completely when ``need_zt=False`` (production
+    runs that do not write a ``zeta_q.h5`` file).
+    """
+    from common.gpu_utils import shared_device_room
+    from distrib_la import matmul
+
+    raw_room = int(shared_device_room("isdf zeta face apply") if room_hint is None else room_hint)
+    room = raw_room if raw_room < (1 << 28) else (raw_room >> 28) << 28
+    key = ('face_step', _mesh_id(mesh), int(Q), int(g_tile), bool(with_v),
+           room, bool(inverse), bool(direct_face), bool(need_zt))
+    hit = _kernel_cache.get(key)
+    if hit is not None:
+        return hit
+    face = NamedSharding(mesh, P(None, 'x', 'y'))
+    mush = NamedSharding(mesh, P(None, _XY, None))
+    to_face = None if direct_face else _to_mu_owner(mesh, Q, 'xy')
+    gemm = partial(matmul, mesh=mesh, batched_route="auto", budget_bytes=room)
+
+    def step(F, Z_in, v, ngk, sl, t, V, S):
+        Z_face = Z_in if to_face is None else to_face(Z_in)
+        zeta = gemm(F, Z_face) if inverse else gemm(F, gemm(F, Z_face, transa="C"))
+        zeta = jax.lax.with_sharding_constraint(zeta, face)
+        g_idx = t * g_tile + jnp.arange(zeta.shape[-1], dtype=jnp.int32)
+        mask = g_idx[None, :] < ngk[:, None]
+        zeta = jnp.where(mask[:, None, :], zeta, 0)
+        if with_v:
+            vt = jnp.where(mask, jnp.take(v, jnp.clip(g_idx, 0, v.shape[-1] - 1), axis=1), 0)
+            V = jax.lax.with_sharding_constraint(V + _face_coulomb_gram(mesh, zeta, vt, zeta), face)
+        hit = (sl[:, None, :] == g_idx[None, :, None]).astype(zeta.dtype)
+        S = jax.lax.with_sharding_constraint(S + jnp.einsum('qmg,qgs->qms', zeta, hit), mush)
+        if need_zt:
+            return V, S, jax.lax.with_sharding_constraint(zeta, mush)
+        return V, S
+
+    fn = jax.jit(step, donate_argnums=(6, 7))
     _kernel_cache[key] = fn
     return fn
 

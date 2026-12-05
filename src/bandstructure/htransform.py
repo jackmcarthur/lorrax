@@ -526,6 +526,35 @@ def write_fine_grid_bands(params, *, ctilde, B_at_mu, enk_sigma, meta, wfn, mesh
     return path
 
 
+def _fetch_host_enk_and_stats(enk_sigma, c_stats_dev):
+    """Fetch optional device ``ctilde`` finite-stats and host ``enk_sigma`` in one sync."""
+    if isinstance(enk_sigma, np.ndarray):
+        c_host = (None if c_stats_dev is None
+                  else np.asarray(jax.device_get(c_stats_dev), dtype=np.float64))
+        return enk_sigma, c_host
+    if c_stats_dev is None:
+        return np.asarray(jax.device_get(enk_sigma), dtype=np.float64), None
+    enk_h, c_h = jax.device_get((enk_sigma, c_stats_dev))
+    return (np.asarray(enk_h, dtype=np.float64),
+            np.asarray(c_h, dtype=np.float64))
+
+
+def _report_input_finiteness(ctilde, enk_host: np.ndarray, c_stats_host,
+                             sanity_mod, log) -> None:
+    """Report ``ctilde`` and ``enk_sigma`` finiteness without redundant device syncs."""
+    if not sanity_mod.sanity_enabled():
+        return
+    if c_stats_host is not None:
+        sanity_mod.report_finite_stats(
+            "htransform ctilde",
+            (int(c_stats_host[0]), int(c_stats_host[1]),
+             float(c_stats_host[2]), int(ctilde.size)),
+            print_fn=log)
+    else:
+        sanity_mod.check_finite("htransform ctilde", ctilde, print_fn=log)
+    sanity_mod.check_finite("htransform band energies", enk_host, print_fn=log)
+
+
 def main(argv=None):
     parser = add_band_character_arguments(argparse.ArgumentParser(
         allow_abbrev=False, description="Hamiltonian interpolation driver"))
@@ -649,7 +678,9 @@ def main(argv=None):
                 centroid_record_fn=_centroid_records.append,
                 rank_record_fn=_rank_records.append,
                 require_all_occupied=True,
-                basis_path=GALERKIN_BASIS_FILE)
+                basis_path=GALERKIN_BASIS_FILE,
+                need_backmap=bool(_fine_enabled or _qp_rotations_path),
+                compact_ctilde=(_qp_rotations_path is None))
         ctilde, B_at_mu = basis.ctilde, basis.basis_at_nodes
         qp_corrected_band_range = None
         if _qp_rotations_path is not None:
@@ -667,8 +698,12 @@ def main(argv=None):
         # garbage.  A −136 eV QP energy fed into htransform yields a
         # bandstructure.dat that is numerically finite, plots fine, and is
         # wrong.  Bracket it here, where the file name is still in scope.
-        sanity.check_finite("htransform ctilde", ctilde, print_fn=log)
-        sanity.check_finite("htransform band energies", enk_sigma, print_fn=log)
+        _c_dev = (
+            sanity.finite_stats_program(
+                ctilde.shape, ctilde.dtype, getattr(ctilde, "sharding", None))(ctilde)
+            if sanity.sanity_enabled() and isinstance(ctilde, jax.Array) else None)
+        _enk, _c_host = _fetch_host_enk_and_stats(enk_sigma, _c_dev)
+        _report_input_finiteness(ctilde, _enk, _c_host, sanity, log)
         # Bandwidth, not absolute energy: the zero of a pseudopotential
         # eigenvalue is convention-dependent, but the *spread* of a Σ-window
         # band set is not — 272 eV is far wider than any real
@@ -676,7 +711,6 @@ def main(argv=None):
         # corruption.  A subtler check (comparing --eqp-file energies against
         # the DFT ones they replace) is proposed but not implemented here;
         # see the workstream-O report.
-        _enk = np.asarray(jax.device_get(enk_sigma), dtype=np.float64)
         if _enk.size:
             _spread = float(_enk.max() - _enk.min()) * RYD_TO_EV
             log(f"  E_nk spread: {_spread:.4f} eV over {_enk.size} states")
@@ -791,7 +825,7 @@ def main(argv=None):
                       + (f" (+{len(_moment_files)} band-character files)"
                          if _moment_files else ""))
         stages.end()
-        report.results(result=result, enk_sigma_ry=enk_sigma,
+        report.results(result=result, enk_sigma_ry=_enk,
                        n_val=int(params["nval"]), energy_source=_energy_source,
                        written=os.path.basename(output_path)
                        + " (band, k, energy in eV on the path)")
