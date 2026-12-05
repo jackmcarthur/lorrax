@@ -443,15 +443,47 @@ def test_d1_d4_parallel_transport_links_read_write_counts_and_parity(tmp_path):
     mesh = _mesh_2x2()
 
     # Check D3 group_size formula across scales (TILE_BYTES = 1 GiB):
-    # - 2 * nb_pad <= 32 (nb_pad <= 16): capped at mesh.size (k_local == 1) so
-    #   jaxlib's cusolver_syevd_ffi stays on cusolverDnZheevd across all tile plans.
-    # - nb_pad > 16: full bounded group_size up to 64.
+    # - 2 * nb_pad <= 64 (nb_pad <= 32): capped at mesh.size (k_local == 1) and
+    #   reuses shared overlap_kernel so per_k/fixed/tile7 stay bit-exact on GPU.
+    # - nb_pad > 32: full bounded group_size up to 64 + fused _tile_overlap_scan_fn.
     from runtime.tiles import TILE_BYTES
-    for nb_pad, expected in [(12, 4), (16, 4), (120, 64), (450, 44), (1600, 4)]:
+    for nb_pad, expected in [(12, 4), (16, 4), (24, 4), (32, 4), (120, 64), (450, 44), (1600, 4)]:
         bytes_per_slot = 352 * nb_pad * nb_pad
         k_max = max(1, int((TILE_BYTES * 3 // 4) // max(bytes_per_slot, 1)))
-        gs = int(mesh.size) if 2 * nb_pad <= 32 else min(64, k_max * int(mesh.size))
+        gs = int(mesh.size) if 2 * nb_pad <= 64 else min(64, k_max * int(mesh.size))
         assert gs == expected, (nb_pad, gs, expected)
+
+    # Also directly test the production fused nested-scan kernel (_tile_overlap_scan_fn)
+    # at nb_pad=40 (>32) against make_cross_k_overlap for bit-exactness.
+    from common.parallel_transport import make_cross_k_overlap
+    from common.wfn_transforms import band_sphere_spec
+    rng_scan = np.random.default_rng(1102)
+    n_c_s, n_n_s, nb_s, ns_s, ng_s, nd_s = 4, 5, 40, 2, 48, 3
+    sh_bs = NamedSharding(mesh, band_sphere_spec())
+    sh_rep = NamedSharding(mesh, P())
+    ct_np = rng_scan.standard_normal((n_c_s, nb_s, ns_s, ng_s)) + 1j * rng_scan.standard_normal((n_c_s, nb_s, ns_s, ng_s))
+    nt_np = rng_scan.standard_normal((n_n_s, nb_s, ns_s, ng_s)) + 1j * rng_scan.standard_normal((n_n_s, nb_s, ns_s, ng_s))
+    neigh_idx_s = rng_scan.integers(0, n_n_s, size=(n_c_s, nd_s), dtype=np.int32)
+    g_idx_s = rng_scan.integers(0, ng_s, size=(n_c_s, nd_s, ng_s), dtype=np.int32)
+    g_val_s = rng_scan.random((n_c_s, nd_s, ng_s)) > 0.2
+    ct_dev = _put(ct_np, sh_bs)
+    nt_dev = _put(nt_np, sh_bs)
+    scan_out = _host(pt._tile_overlap_scan_fn(mesh)(
+        ct_dev, nt_dev,
+        _put(np.arange(n_c_s, dtype=np.int32), sh_rep),
+        _put(neigh_idx_s, sh_rep),
+        _put(g_idx_s, sh_rep),
+        _put(g_val_s, sh_rep),
+    ))
+    c_on_x, ov_k = make_cross_k_overlap(mesh)
+    row_k = pt._sphere_row_kernel(mesh)
+    ref_edges = []
+    for ci in range(n_c_s):
+        cx = c_on_x(row_k(ct_dev, np.int32(ci)))
+        for di in range(nd_s):
+            ny = row_k(nt_dev, np.int32(neigh_idx_s[ci, di]))
+            ref_edges.append(_host(ov_k(cx, ny, g_idx_s[ci, di], g_val_s[ci, di])))
+    np.testing.assert_allclose(scan_out, np.stack(ref_edges, axis=0), rtol=0, atol=1e-13)
 
     fixtures = [
         ("h2m", HSUITE / "fixture" / "WFN.h5"),

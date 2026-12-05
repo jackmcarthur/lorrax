@@ -168,7 +168,7 @@ def _encode_payload(value):
     if isinstance(value, np.dtype):
         return {"__t__": "dt", "v": value.str}
     if isinstance(value, np.ndarray):
-        arr = np.ascontiguousarray(value)
+        arr = value if value.ndim == 0 else np.ascontiguousarray(value)
         if arr.dtype == object:
             return {"__t__": "nd_obj", "s": list(arr.shape),
                     "v": [_encode_payload(v) for v in arr.ravel().tolist()]}

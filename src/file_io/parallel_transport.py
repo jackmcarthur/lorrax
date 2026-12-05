@@ -653,19 +653,22 @@ def _write_link_stage(
     from runtime.tiles import TILE_BYTES
     from common.collectives import device_put_process_local
     route = polar_plan.batched_route
+    nb_pad = int(polar_plan.n)
+    # Small-band fixtures (nb_pad <= 32, dilation 2*nb_pad <= 64, e.g. h2m
+    # nb_pad=12, na nb_pad=16) can carry near-singular edges (s_min ~ 4e-9..3e-7)
+    # where even a 1-ULP difference between two compiled cuBLAS GEMM autotunes
+    # (_tile_overlap_scan_fn vs overlap_kernel) or between cusolverDnZheevd
+    # (k_local == 1) and cusolverDnZheevjBatched (k_local > 1, n_dilation <= 32)
+    # amplifies to 1e-10..1e-8.  For nb_pad <= 32, keep the shared overlap_kernel
+    # executable and k_local == 1 (group_size = mesh.size) across per_k/fixed/tiled
+    # paths (still async with no block_until_ready when hold=True, vectorized
+    # G-wrap lookup, and whole-chunk writes); production decks (nb_pad > 32,
+    # e.g. Si nb=120) take the full fused nested-scan + group_size <= 64 path.
+    small_dilation = (2 * nb_pad <= 64)
     if route == ROUTE_BATCH_RESHARD:
-        nb_pad = int(polar_plan.n)
         bytes_per_slot = 352 * nb_pad * nb_pad
         k_max = max(1, int((TILE_BYTES * 3 // 4) // max(bytes_per_slot, 1)))
-        # For dilation 2 * nb_pad <= 32 (nb_pad <= 16), jaxlib's
-        # cusolver_syevd_ffi switches from cusolverDnZheevd (k_local == 1) to
-        # cusolverDnZheevjBatched (k_local > 1), whose O(eps) solver difference
-        # is amplified by 1/s_min on near-singular small-band fixtures (e.g.
-        # h2m s_min = 4.1e-9 -> 8.8e-9 between per_k and fixed tile).  Keep
-        # k_local == 1 (group_size = mesh.size) when 2 * nb_pad <= 32 so every
-        # tile width runs the exact same solver, while production decks
-        # (nb_pad > 16) take the full bounded group_size (up to 64).
-        if 2 * nb_pad <= 32:
+        if small_dilation:
             group_size = int(mesh.size)
         else:
             group_size = min(64, k_max * int(mesh.size))
@@ -769,7 +772,7 @@ def _write_link_stage(
                 if hold else None)
             neighbor_at = {int(k): j for j, k in enumerate(neighbor_rows)}
 
-            if hold:
+            if hold and not small_dilation:
                 # Build all G-wrap lookup tables for this tile on host using
                 # cached sorted neighbour keys, then transfer once per tile and
                 # run a single fused nested-scan overlap kernel per polar group.
@@ -803,9 +806,7 @@ def _write_link_stage(
                 neigh_idx_dev = device_put_process_local(neigh_idx_np, rep_sharding)
                 g_idx_dev = device_put_process_local(g_idx_np, rep_sharding)
                 g_val_dev = device_put_process_local(g_val_np, rep_sharding)
-                scan_edges = (max(group_size, 64) if 2 * int(polar_plan.n) <= 32
-                              else group_size)
-                c_chunk = max(1, scan_edges // nd)
+                c_chunk = max(1, group_size // nd)
                 for c0 in range(0, n_c_tile, c_chunk):
                     c1 = min(n_c_tile, c0 + c_chunk)
                     raw_chunk = scan_overlaps(
@@ -842,9 +843,11 @@ def _write_link_stage(
                             _neighbor_g_index(neighbor_full),
                             g_center, wrap, ngk_center=ngk_center)
 
-                        neighbor_xy = wfn.load(
-                            bands=(0, nb), k=neighbor_ids,
-                            sharding=band_sphere_spec(), bispinor=bool(bispinor))
+                        neighbor_xy = (
+                            row(neighbor_tile, np.int32(neighbor_at[neighbor_full]))
+                            if hold else wfn.load(
+                                bands=(0, nb), k=neighbor_ids,
+                                sharding=band_sphere_spec(), bispinor=bool(bispinor)))
                         # WfnLoader owns the exact zero band pad.  distrib_la's
                         # polar contract returns the canonical partial isometry
                         # for those null directions; slicing the physical leading

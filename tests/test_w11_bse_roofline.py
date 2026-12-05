@@ -671,3 +671,71 @@ def test_p6_unfold_cache_and_sym_header_forwarding(tmp_path, monkeypatch):
         bse_loading.load_bse_data_from_restart_sharded(
             str(mpa_path), n_val=1, n_cond=1, mesh_xy=mesh, n_occ=1, cell_volume=20.0)
     assert len(open_calls) == 1
+
+
+def test_p6_commit_state_encode_decode_0d_ndarray_and_read_metadata_roundtrip(tmp_path):
+    """Verify commit_state._encode_payload/_decode_payload preserve 0-D ndarrays across P>1 broadcast."""
+    import json
+    from file_io import commit_state as cs
+    from file_io import restart_bundle as rb
+
+    def _roundtrip(obj):
+        encoded = cs._encode_payload(obj)
+        wire = json.loads(json.dumps(encoded))
+        return cs._decode_payload(wire)
+
+    # 1. Exact 0-D ndarray round-trip across dtypes (incl. complex(vhead) and object)
+    samples = [
+        np.asarray(1.25, dtype=np.float64),
+        np.asarray(1.25 + 0.5j, dtype=np.complex128),
+        np.asarray(1.25 + 0.0j, dtype=np.complex128),
+        np.asarray(-7, dtype=np.int32),
+        np.asarray(True, dtype=np.bool_),
+        np.array("scalar_obj", dtype=object),
+    ]
+    for arr in samples:
+        assert arr.shape == ()
+        dec = _roundtrip(arr)
+        assert isinstance(dec, np.ndarray)
+        assert dec.shape == (), f"0-D shape corrupted to {dec.shape} for dtype {arr.dtype}"
+        assert dec.dtype == arr.dtype
+        assert dec.item() == arr.item()
+
+    vhead_dec = _roundtrip(np.asarray(1.25 + 0.0j, dtype=np.complex128))
+    assert complex(vhead_dec) == 1.25 + 0.0j
+
+    # Strided non-contiguous >0-D array still round-trips cleanly
+    strided = np.arange(12, dtype=np.float64).reshape(3, 4)[:, ::2]
+    assert not strided.flags["C_CONTIGUOUS"]
+    strided_dec = _roundtrip(strided)
+    assert strided_dec.shape == (3, 2)
+    np.testing.assert_array_equal(strided_dec, strided)
+
+    # 2. Full read_metadata() + JSON encode/decode round-trip (as rank0_read_payload executes on P>1)
+    h5_path = tmp_path / "restart_vhead.h5"
+    with h5py.File(h5_path, "w") as f:
+        f.create_dataset("restart_format_version", data=np.int64(3))
+        f.attrs["gw_compute_mode"] = "cohsex"
+        f.attrs["centroids_charge_md5"] = "deadbeef"
+        f.create_dataset("enk_full", data=np.array([[-0.5, 0.5]], dtype=np.float64))
+        f.create_dataset("kgrid", data=np.array([1, 1, 1], dtype=np.int64))
+        f.create_dataset("psi_parent_k_rows", data=np.array([0], dtype=np.int64))
+        f.create_dataset("band_window", data=np.array([0, 0, 1, 2, 2], dtype=np.int64))
+        f.create_dataset("band_window_carrier", data=np.array([0, 0, 1, 2, 2], dtype=np.int64))
+        f.create_dataset("band_window_split", data=np.array([2, 2], dtype=np.int64))
+        f.create_dataset("band_window_schema", data=np.int64(rb.BAND_WINDOW_SCHEMA_VERSION))
+        f.create_dataset("n_rmu_logical", data=np.int64(2))
+        f.create_dataset("psi_parent_y", data=np.ones((1, 2, 1, 2), dtype=np.complex128))
+        f.create_dataset("vhead", data=np.complex128(31.25 + 0.0j))
+        f.create_dataset("whead", data=np.array([18.0 + 0.0j], dtype=np.complex128))
+        f.create_dataset("G0_mu_nu", data=np.array([1.0, 0.5], dtype=np.complex128))
+        w0 = f.create_dataset("W0_qmunu", data=np.ones((1, 2, 2), dtype=np.complex128))
+        w0.attrs["W0_ready"] = True
+
+    meta = rb.read_metadata(str(h5_path))
+    meta_dec = _roundtrip(meta)
+    assert meta_dec["bare_head"].shape == ()
+    assert complex(meta_dec["bare_head"]) == 31.25 + 0.0j
+    assert meta_dec["family_dtypes"]["charge"] == np.dtype(np.complex128)
+    np.testing.assert_array_equal(meta_dec["energies"], meta["energies"])
+    np.testing.assert_array_equal(meta_dec["screened_head"], meta["screened_head"])
