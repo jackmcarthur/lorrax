@@ -116,6 +116,20 @@ def build_parser() -> argparse.ArgumentParser:
                         "count rule aims at: 5 (default), 1 or 10. Sets the "
                         "predicted N in kmeans.out and the N of 'auto'; an "
                         "explicit count is used as given.")
+    p.add_argument("--start", choices=("auto", "density", "pool"),
+                   default="auto",
+                   help="Start of the selection. 'density': weighted k-means "
+                        "on the occupied charge density at n_centroids, no "
+                        "pool and no prune; --refine coulomb then moves the "
+                        "points with the full band windows. 'pool': k-means "
+                        "on an oversampled pool, then the sketched QRCP prune. "
+                        "'auto' (default): density with --refine coulomb on "
+                        "the charge channel, pool otherwise.")
+    p.add_argument("--starts", type=int, default=0, metavar="K",
+                   help="Density start with --refine coulomb: k-means seeds "
+                        "tried (seed, seed + 1, ...); each is refined and the "
+                        "lowest J is kept. 0 (default): 3 when the set has "
+                        "fewer than 12 orbits, else 1.")
     p.add_argument("--semicore-bands", type=int, default=None, metavar="N",
                    help="Count rule: spinor bands of shells below the atoms' "
                         "outermost s shells (N_sc). Default: the file's "
@@ -358,25 +372,51 @@ def _resolve_symmetry(args, wfn):
     return None, None, None, 1, False
 
 
-def _count_rule(args, wfn):
+def _start_mode(args) -> str:
+    """``'density'`` or ``'pool'``: the resolved ``--start``."""
+    start = getattr(args, "start", "auto")
+    if start != "auto":
+        return start
+    refined = getattr(args, "refine", "none") == "coulomb"
+    return "density" if refined and args.density_mode == "scalar" else "pool"
+
+
+def _count_rule(args, wfn, densities=None):
     """``(rule, species)`` of :mod:`centroid.count_rule` for this run's
     windows and ``--tolerance``, or ``None`` in current mode (the rule is the
-    charge channel's)."""
+    charge channel's).  ``densities`` (``{'left': rho_L, 'right': rho_R}`` on
+    the FFT grid, from the weight sweep) makes the floor the count from the
+    two window densities; without them it is the band-count form."""
     if args.density_mode == "current":
         return None
     from .count_rule import count_rule_for_windows
     resolve_sigma_ncond(args, wfn, log.debug)
     left, right, _ = prune_band_ranges(args, *_resolve_sigma_window(args, wfn))
+    pair = (None if not densities
+            else (densities["left"], densities["right"]))
     return count_rule_for_windows(
         left=left, right=right, nspinor=int(wfn.nspinor),
         n_occ_bands=int(wfn.nelec),
         n_electrons=float(getattr(wfn, "num_electrons", np.nan)),
         atomic_numbers=[int(z) for z in np.asarray(wfn.atom_types)],
         tolerance_mev=int(args.tolerance),
-        n_semicore=getattr(args, "semicore_bands", None))
+        n_semicore=getattr(args, "semicore_bands", None),
+        densities=pair, cell_volume=float(wfn.cell_volume))
 
 
-def _resolve_weight(args, wfn, sym, R, tau, dist_mesh=None):
+def _window_densities(args, wfn, sym, dist_mesh, out) -> None:
+    """Fill ``out`` with the densities of the two pair-density windows when
+    the k-means weight was built on other windows (the density start)."""
+    from .sampling_metric import build_feature_metric_diagonal
+    left, right, _ = prune_band_ranges(args, *_resolve_sigma_window(args, wfn))
+    _, pair = build_feature_metric_diagonal(
+        wfn, sym, left, right, gamma_mode="charge", dist_mesh=dist_mesh,
+        verbose=False, return_densities=True)
+    out["left"], out["right"] = pair
+
+
+def _resolve_weight(args, wfn, sym, R, tau, dist_mesh=None, windows=None,
+                    densities=None):
     """Build the feature-row norm used by both k-means and pruning.
 
     The cheap stage uses ``sqrt(diag(G))`` for the exact left/right windows
@@ -399,6 +439,9 @@ def _resolve_weight(args, wfn, sym, R, tau, dist_mesh=None):
     resolve_sigma_ncond(args, wfn, log.info)
     left_range, right_range, range_label = prune_band_ranges(
         args, n_val, n_cond)
+    if windows is not None:      # the density start: the occupied bands alone
+        left_range, right_range = windows
+        range_label = "occupied x occupied, the start of the refinement"
     mode = "transverse" if args.density_mode == "current" else "charge"
     channel = ("Σ_i |Ψ_m†α_iΨ_n/α_fs|²" if mode == "transverse" else
                "|ψ_m†ψ_n|²")
@@ -406,11 +449,16 @@ def _resolve_weight(args, wfn, sym, R, tau, dist_mesh=None):
         f"k-means weight: sqrt(Σ_k w_k Σ_{{m∈{left_range},n∈{right_range}}} "
         f"{channel}); [{range_label}], unit band weights")
     from .sampling_metric import build_feature_metric_diagonal
+    keep = densities is not None and mode == "charge"
     metric_diagonal = build_feature_metric_diagonal(
         wfn, sym, left_range, right_range, gamma_mode=mode,
         dist_mesh=dist_mesh,
         verbose=(debug_print_enabled() and process_rank() == 0),
+        return_densities=keep,
     )
+    if keep:
+        metric_diagonal, pair = metric_diagonal
+        densities["left"], densities["right"] = pair
     if R is not None:
         from .charge_density import symmetrize_on_grid
         metric_diagonal = symmetrize_on_grid(metric_diagonal, R, tau)
@@ -521,6 +569,15 @@ def _prune(args, wfn, sym, mesh, cand_idx, orbit_id, n_unique, N_c):
 # Main
 # ─────────────────────────────────────────────────────────────────────────
 
+#: Under the density start a set of fewer than ``FEW_ORBITS`` orbits is
+#: placed and refined from ``FEW_ORBIT_STARTS`` k-means seeds (``--starts``
+#: overrides): in Si at 269 points, 5.6 orbits of 48, the seeds differ by a
+#: factor 2 to 3 after the refinement and its J ranks them (rank correlation
+#: 0.98); NiO at 24 orbits and hBN at 15 do not depend on the seed.
+FEW_ORBITS = 12
+FEW_ORBIT_STARTS = 3
+
+
 class _NoStages:
     """Library calls of :func:`select_points` print no ``[i/N]`` banners."""
 
@@ -538,13 +595,24 @@ class _NoStages:
 
 
 def select_points(args, wfn_path, *, keep_weight=None, stages=None):
-    """THE selection, as :func:`main` runs it: weight, weighted k-means in
-    orbits, snap and unfold, then the sketched QRCP prune of the
-    over-sampled pool.  ``args`` is this module's parsed namespace (with
-    ``sigma_ncond``); every rank must enter.  Returns a namespace with the
-    FFT-grid ``indices`` (``(n, 3)``), their fractional ``snapped`` positions
-    and the selection's receipts.  ``keep_weight`` (default ``args.plot``)
-    keeps the weight array for the caller.  ``stages`` (the driver's
+    """THE selection, as :func:`main` runs it.
+
+    Two starts (``--start``, :func:`_start_mode`).  ``pool``: weight on the
+    pair-density windows, weighted k-means in orbits on an oversampled pool,
+    snap and unfold, then the sketched QRCP prune.  ``density`` (the default
+    with ``--refine coulomb``): weight on the occupied bands alone, weighted
+    k-means at ``n_centroids``, no pool and no prune; in a set of few orbits
+    several seeds are placed and refined and the lowest J is kept.  With
+    ``--refine coulomb`` the set is then moved downhill in J with the full
+    windows (:mod:`centroid.refine_stage`).
+
+    ``args`` is this module's parsed namespace (with ``sigma_ncond``); every
+    rank must enter.  Returns a namespace with the ``indices`` (``(n, 3)``
+    rows on ``lattice``), their fractional ``snapped`` positions and the
+    selection's receipts, among them ``counted``, the count rule for this
+    run's windows from the window densities (``None`` in current mode).
+    ``keep_weight`` (default ``args.plot``) keeps the weight array for the
+    caller.  ``stages`` (the driver's
     ``common.preprocessing_output.StageSequence``) opens the main log's
     ``[i/N]`` stages; the last stays open for the caller's file write."""
     from types import SimpleNamespace
@@ -553,56 +621,22 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
     row = stage_row if stages is not None else _NoStages.row
     stages = stages if stages is not None else _NoStages()
 
-    oversample = float(args.oversample)
+    refine = getattr(args, "refine", "none") == "coulomb"
+    density_start = _start_mode(args) == "density"
+    oversample = 1.0 if density_start else float(args.oversample)
     stages.begin(1, "Feature weight", name="centroid.feature_weight")
     with timing.section("setup.wfn_io"):
         wfn = WfnLoader(wfn_path)
         sym = wfn.symmetry()
 
-        auto = args.n_centroids == AUTO_COUNT
-        if auto:
-            # The count rule's number for the windows this run resolves; from
-            # here on the run is the same as one given that count.
-            rule, _ = _count_rule(args, wfn)
-            to_refine = getattr(args, "refine", "none") == "coulomb"
-            args.n_centroids = rule.predicted(to_refine)
-            row("count", f"auto: {args.n_centroids} = the count rule at "
-                         f"{rule.tolerance_mev} meV for "
-                         f"{'refined' if to_refine else 'unrefined'} points")
-        N_c = int(args.n_centroids)
-        M_cand = int(np.ceil(N_c * oversample)) if oversample > 1.0 else N_c
-        if M_cand != N_c:
-            log.debug(f"Over-sampling: k-means M = {M_cand}, prune to "
-                      f"n_centroids = {N_c} (ratio {oversample:g})")
-        else:
-            log.debug(f"Using n_centroids = {N_c} clusters (no pruning)")
-
-        n_rtot = int(np.prod(wfn.fft_grid))
-        if N_c > n_rtot:
-            raise ValueError(
-                f"requested {N_c} centroids but the FFT grid contains only "
-                f"{n_rtot} distinct points; request fewer centroids or a finer FFT grid")
-        init_method, init_msg = _decide_init_method(N_c, n_rtot)
-        if init_msg is not None:
-            log.debug(init_msg)
-        dense_warn = _warn_dense_grid_regime(M_cand, N_c, n_rtot)
-        if dense_warn is not None:
-            log.warning(
-                dense_warn.removeprefix("WARNING: "),
-                extra=message(
-                    id="centroid_dense_grid",
-                    found=("requested centroids",
-                           f"n_centroids = {N_c} of {n_rtot} FFT-grid points"),
-                    needs="candidate coverage and Gram conditioning checked",
-                    fix="read the pool rank in the centroid header"))
-
     fft_grid = tuple(int(x) for x in wfn.fft_grid)
+    n_rtot = int(np.prod(fft_grid))
 
     avec_ang = np.asarray(wfn.avec) * float(wfn.alat) * BOHR_TO_ANG
     log.debug(f"WFN FFT-grid shape: {fft_grid}")
     log.debug(f"Lattice lengths: {np.linalg.norm(avec_ang, axis=1)} Å")
 
-    mesh = dist.build_mesh(int(np.prod(fft_grid)))
+    mesh = dist.build_mesh(n_rtot)
     mesh_axis = dist.MESH_AXES
 
     # The loader was necessarily built mesh-less (the mesh is sized from
@@ -613,17 +647,64 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
     wfn.adopt_mesh(mesh)
 
     R, Rinv, tau, n_sym, orbit_aware = _resolve_symmetry(args, wfn)
-    if args.refine == "coulomb":          # the refinement's static refusals, before the selection is spent
+    n_val, n_cond = _resolve_sigma_window(args, wfn)
+    if refine:          # the refinement's static refusals, before the selection is spent
         from .refine_stage import preflight
-        n_val, n_cond = _resolve_sigma_window(args, wfn)
         preflight(args, wfn, getattr(args, "sigma_deck", None), prune_band_ranges(args, n_val, n_cond)[:2])
 
+    # The weight, and from the same sweep the densities of the two
+    # pair-density windows, which the count rule reads.
+    densities = {} if args.density_mode == "scalar" else None
     with timing.section("setup.weight"):
-        weight, weight_label, weight_band_ranges = _resolve_weight(
-            args, wfn, sym, R, tau, dist_mesh=mesh)
+        if density_start:
+            occupied = ((0, int(n_val)), (0, int(n_val)))
+            weight, weight_label, weight_band_ranges = _resolve_weight(
+                args, wfn, sym, R, tau, dist_mesh=mesh, windows=occupied)
+            _window_densities(args, wfn, sym, mesh, densities)
+        else:
+            weight, weight_label, weight_band_ranges = _resolve_weight(
+                args, wfn, sym, R, tau, dist_mesh=mesh, densities=densities)
+    counted = _count_rule(args, wfn, densities)
+
+    auto = args.n_centroids == AUTO_COUNT
+    if auto:
+        # The count rule's number for the windows this run resolves; from
+        # here on the run is the same as one given that count.
+        rule = counted[0]
+        args.n_centroids = rule.predicted(refine)
+        row("count", f"auto: {args.n_centroids} = the count rule at "
+                     f"{rule.tolerance_mev} meV for "
+                     f"{'refined' if refine else 'unrefined'} points")
+    N_c = int(args.n_centroids)
+    M_cand = int(np.ceil(N_c * oversample)) if oversample > 1.0 else N_c
+    if M_cand != N_c:
+        log.debug(f"Over-sampling: k-means M = {M_cand}, prune to "
+                  f"n_centroids = {N_c} (ratio {oversample:g})")
+    else:
+        log.debug(f"Using n_centroids = {N_c} clusters (no pruning)")
+    if N_c > n_rtot:
+        raise ValueError(
+            f"requested {N_c} centroids but the FFT grid contains only "
+            f"{n_rtot} distinct points; request fewer centroids or a finer FFT grid")
+    init_method, init_msg = _decide_init_method(N_c, n_rtot)
+    if init_msg is not None:
+        log.debug(init_msg)
+    dense_warn = _warn_dense_grid_regime(M_cand, N_c, n_rtot)
+    if dense_warn is not None:
+        log.warning(
+            dense_warn.removeprefix("WARNING: "),
+            extra=message(
+                id="centroid_dense_grid",
+                found=("requested centroids",
+                       f"n_centroids = {N_c} of {n_rtot} FFT-grid points"),
+                needs="candidate coverage and Gram conditioning checked",
+                fix="read the pool rank in the centroid header"))
+
     row("windows", f"left {weight_band_ranges[0][0] + 1}-{weight_band_ranges[0][1]} x "
                    f"right {weight_band_ranges[1][0] + 1}-{weight_band_ranges[1][1]} "
-                   f"over {int(np.asarray(sym.nk_tot))} k, unit band weights")
+                   f"over {int(np.asarray(sym.nk_tot))} k, unit band weights"
+                   + (" (the occupied density: the density start)"
+                      if density_start else ""))
     stages.result(f"weight on {n_rtot} grid points ({fft_grid[0]} x {fft_grid[1]} "
                   f"x {fft_grid[2]})")
 
@@ -657,37 +738,53 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
             f"{n_rtot} logical FFT-grid points")
         kmeans_target = n_rtot
 
+    # A set of few orbits keeps a memory of its k-means seed through the
+    # refinement (orbits are never created or merged); the refiner's own J
+    # ranks the seeds, so place a few and keep the lowest.
+    n_starts = 1
+    if density_start and refine:
+        n_starts = int(getattr(args, "starts", 0)) or (
+            FEW_ORBIT_STARTS if kmeans_target < FEW_ORBITS else 1)
+
     stages.begin(2, "Weighted k-means", name="centroid.kmeans")
     row("target", f"{M_cand} candidates = {kmeans_target} orbit representatives "
                   f"x {n_sym} operations" if orbit_aware else
                   f"{kmeans_target} candidates (literal points)")
-    with timing.section("kmeans") as kmeans_section:
-        labels, centroids, _lloyd_steps, _lloyd_move_sq = weighted_kmeans_jax(
-            avec_ang, weight, N_c=kmeans_target, seed=args.seed,
-            mesh=mesh, mesh_axis=mesh_axis,
-            init_method=init_method,
-            R=R, Rinv=Rinv, tau=tau,
-            return_labels=False,
-        )
-        # The host materialises ``centroids`` immediately below.  Watch every
-        # returned device value here so this phase measures completion rather
-        # than asynchronous dispatch; this is one semantic boundary, not an
-        # inner-loop synchronization point.
-        kmeans_section.watch(
-            labels, centroids, _lloyd_steps, _lloyd_move_sq)
-    centroids_frac = np.asarray(centroids)
+    candidates = []
+    for i in range(n_starts):
+        with timing.section("kmeans") as kmeans_section:
+            labels, centroids, _lloyd_steps, _lloyd_move_sq = weighted_kmeans_jax(
+                avec_ang, weight, N_c=kmeans_target, seed=int(args.seed) + i,
+                mesh=mesh, mesh_axis=mesh_axis,
+                init_method=init_method,
+                R=R, Rinv=Rinv, tau=tau,
+                return_labels=False,
+            )
+            # The host materialises ``centroids`` immediately below.  Watch every
+            # returned device value here so this phase measures completion rather
+            # than asynchronous dispatch; this is one semantic boundary, not an
+            # inner-loop synchronization point.
+            kmeans_section.watch(
+                labels, centroids, _lloyd_steps, _lloyd_move_sq)
+        centroids_frac = np.asarray(centroids)
 
-    with timing.section("snap_unfold"):
-        centroid_indices, centroids_snapped, n_unique, orbit_id_arr = \
-            _snap_and_unfold(centroids_frac, fft_grid, weight, orbit_aware,
-                             Rinv, tau, n_sym, M_cand)
+        with timing.section("snap_unfold"):
+            candidates.append(
+                _snap_and_unfold(centroids_frac, fft_grid, weight, orbit_aware,
+                                 Rinv, tau, n_sym, M_cand))
+        if n_starts > 1:
+            row(f"start {i + 1}", f"seed {int(args.seed) + i}: "
+                                  f"{int(candidates[-1][2])} grid points")
+    centroid_indices, centroids_snapped, n_unique, orbit_id_arr = candidates[0]
 
-    stages.result(f"pool of {int(n_unique)} grid points after "
+    stages.result((f"{n_starts} starts of about {int(n_unique)} grid points"
+                   if n_starts > 1 else
+                   f"{'start' if density_start else 'pool'} of {int(n_unique)} "
+                   "grid points") + " after "
                   + ("orbit unfold and " if orbit_aware else "") + "FFT snap")
     pruned = False
     prune_rank = unpicked = None
     n_pool = int(n_unique)
-    refine = getattr(args, "refine", "none") == "coulomb"
     if stages.total - refine == 3:
         stages.begin(3, "Sketched QRCP selection", name="centroid.select")
     if oversample > 1.0 and n_unique > N_c:
@@ -717,21 +814,37 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
         row("pruning", f"not needed: the pool holds {n_pool} <= {N_c} points")
 
     lattice, receipt = fft_grid, None
+    tried = []
     if refine:
         from .refine_stage import refine_selection
         stages.begin(stages.total, "Coulomb refinement", name="centroid.refine")
-        n_val, n_cond = _resolve_sigma_window(args, wfn)
         left, right, _ = prune_band_ranges(args, n_val, n_cond)
-        with timing.section("refine"):
-            refined = refine_selection(
-                args, wfn, sym, centroid_indices, fft_grid, group=(Rinv, tau),
-                windows=(left, right), deck=getattr(args, "sigma_deck", None),
-                mesh=mesh, log=log)
+        best = None
+        for i in range(len(candidates)):
+            rows_in = centroid_indices if i == 0 else candidates[i][0]
+            with timing.section("refine"):
+                refined = refine_selection(
+                    args, wfn, sym, rows_in, fft_grid, group=(Rinv, tau),
+                    windows=(left, right), deck=getattr(args, "sigma_deck", None),
+                    mesh=mesh, log=log)
+            tried.append((int(args.seed) + i, int(np.asarray(rows_in).shape[0]),
+                          float(refined.receipt["j_start"]),
+                          float(refined.receipt["j_end"])))
+            if len(candidates) > 1:
+                row(f"start {i + 1}", f"seed {tried[-1][0]}, {tried[-1][1]} "
+                                      f"points: J {tried[-1][2]:.4e} -> "
+                                      f"{tried[-1][3]:.4e}")
+            if best is None or (float(refined.receipt["j_end"])
+                                < float(best.receipt["j_end"])):
+                best = refined
         centroid_indices, lattice, receipt = (
-            refined.rows, refined.lattice, refined.receipt)
+            best.rows, best.lattice, best.receipt)
+        n_unique = int(np.asarray(centroid_indices).shape[0])
         centroids_snapped = centroid_indices / np.asarray(lattice, dtype=float)
         row("J", f"{receipt['j_start']:.4e} -> {receipt['j_end']:.4e} in "
-                 f"{receipt['evals']} evaluations, lattice {lattice}")
+                 f"{receipt['evals']} evaluations, lattice {lattice}"
+                 + (f"; the lowest J of {len(candidates)} starts"
+                    if len(candidates) > 1 else ""))
 
     return SimpleNamespace(
         wfn=wfn, indices=np.asarray(centroid_indices, dtype=np.int64),
@@ -740,7 +853,8 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
         weight=weight, weight_label=weight_label,
         weight_band_ranges=weight_band_ranges, M_cand=M_cand,
         orbit_aware=orbit_aware, n_sym=n_sym, fft_grid=fft_grid, N_c=N_c,
-        lattice=lattice, refine=receipt, auto=auto)
+        lattice=lattice, refine=receipt, auto=auto, counted=counted,
+        start="density" if density_start else "pool", starts=tried)
 
 
 def orbit_kmeans_points(wfn_path, n_points: int, *, fit_window, seed: int = 0):
@@ -779,7 +893,8 @@ def main():
                                             if args.refine == "coulomb" else ()),
                     driver="centroids",
                     purpose="ISDF centroid selection") as run, \
-            StageSequence((3 if float(args.oversample) > 1.0 else 2)
+            StageSequence((3 if _start_mode(args) == "pool"
+                           and float(args.oversample) > 1.0 else 2)
                           + (args.refine == "coulomb")) as stages:
         return _select_and_report(args, run, stages)
 
@@ -826,7 +941,7 @@ def _select_and_report(args, run, stages):
     budget = (None if args.density_mode == "current" else
               centroid_budget(left=prune_left, right=prune_right,
                               nspinor=wfn.nspinor))
-    counted = _count_rule(args, wfn)
+    counted = sel.counted
     refined = sel.refine is not None
     rank_warning = pool_rank_warning(
         pool=n_pool, written=n_unique, unpicked=unpicked, budget=budget,
@@ -897,7 +1012,10 @@ def _select_and_report(args, run, stages):
     report.emit_lines(kmeans_results_lines(
         requested=N_c, candidates=M_cand, pool=n_pool, written=n_unique,
         out_file=out_file, orbit_aware=orbit_aware, n_sym=n_sym,
-        windows=(prune_left, prune_right), window_label=prune_label,
+        windows=(tuple(sel.weight_band_ranges) if sel.start == "density"
+                 else (prune_left, prune_right)),
+        window_label=("occupied x occupied, the density start"
+                      if sel.start == "density" else prune_label),
         density_mode=args.density_mode, prune_rank=prune_rank,
         unpicked=unpicked, lattice=sel.lattice, fft_grid=fft_grid))
 
