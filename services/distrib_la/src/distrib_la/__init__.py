@@ -125,7 +125,12 @@ from distrib_la.matmul import (
     matmul,
     resolve_matmul_backend, route_bytes, staged_fits)
 from distrib_la.matmul_plan import GemmPlan, gemm_plan, local_gemm_plan
-from distrib_la._panel_matmul import batch_gram, panel_matmul
+from distrib_la._panel_matmul import (
+    batch_gram,
+    cuda_lhs_compiler_options,
+    cuda_lhs_jit,
+    panel_matmul,
+)
 from distrib_la._column_panels import column_norms, project_out, replicated_gram
 from distrib_la.plan import RoomExhausted, room_class, room_or_exhausted, room_test, workspace_bytes_per_rank  # noqa: E402
 from distrib_la.plan import (
@@ -227,6 +232,7 @@ __all__ = [
     "matmul", "resolve_matmul_backend", "MATMUL_BACKEND_CHOICES",
     # planned N,N GEMM (trace-safe, for hot loops)
     "GemmPlan", "gemm_plan", "local_gemm_plan", "panel_matmul", "batch_gram",
+    "cuda_lhs_compiler_options", "cuda_lhs_jit",
     # in-place column-panel projection and the replicated Gram (flattened mesh)
     "project_out", "column_norms", "replicated_gram",
     # the batched route toggle and its dial

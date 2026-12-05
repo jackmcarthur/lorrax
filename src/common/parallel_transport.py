@@ -34,6 +34,7 @@ __all__ = [
     "band_storage_extent",
     "link_connection",
     "link_covariant_derivative",
+    "link_covariant_derivative_diagonal",
     "LinkStencil",
     "link_stencil",
     "g_wrap_for_step",
@@ -982,6 +983,7 @@ def link_connection(
     *,
     band_matmul,
     collapsed_position=None,
+    dagger_fn=None,
 ) -> jax.Array:
     """The Hermitian reduced-coordinate connection on the link stencil.
 
@@ -997,6 +999,7 @@ def link_connection(
     position = _check_stencil_inputs(links, plus, stencil, collapsed_position)
     minus = inverse_neighbor_table(plus)
     coeff = np.asarray(stencil.coefficients, dtype=np.float64)
+    dag = _dagger if dagger_fn is None else dagger_fn
     acc = [None, None, None]
 
     def _add(a, term):
@@ -1005,13 +1008,15 @@ def link_connection(
     for d in range(stencil.ndir):
         lp1 = links[d]
         km1 = minus[:, d]
-        lm1 = _dagger(lp1[km1])
+        lm1 = dag(lp1[km1])
         if stencil.orders[d] == 2:
             Ad = 0.5j * (lp1 - lm1)
         else:
             km2 = minus[km1, d]
             lp2 = band_matmul(lp1, lp1[plus[:, d]])
-            lm2 = band_matmul(lm1, _dagger(lp1[km2]))
+            # Algebraic identity: L_{-2}(k) = L_{-1}(k) L_{-1}(k-b_d)
+            # = L_{+1}(k-b_d)^H L_{+1}(k-2b_d)^H = L_{+2}(k-2b_d)^H.
+            lm2 = dag(lp2[km2])
             Ad = (1.0j / 12.0) * (-lp2 + 8.0 * lp1 - 8.0 * lm1 + lm2)
         for a in range(3):
             if coeff[d, a] != 0.0:
@@ -1022,7 +1027,7 @@ def link_connection(
             A = position[a]
         else:
             A = acc[a]
-        components.append(0.5 * (A + _dagger(A)))
+        components.append(0.5 * (A + dag(A)))
     return jnp.stack(components, axis=0)
 
 
@@ -1034,6 +1039,7 @@ def link_covariant_derivative(
     *,
     band_matmul,
     collapsed_position=None,
+    dagger_fn=None,
 ) -> jax.Array:
     r"""Differentiate a band operator after finite-link parallel transport.
 
@@ -1073,17 +1079,18 @@ def link_covariant_derivative(
     position = _check_stencil_inputs(links, plus, stencil, collapsed_position)
     minus = inverse_neighbor_table(plus)
     coeff = np.asarray(stencil.coefficients, dtype=np.float64)
+    dag = _dagger if dagger_fn is None else dagger_fn
 
     def _transport(transport, neighbour_operator):
         return band_matmul(
-            band_matmul(transport, neighbour_operator), _dagger(transport))
+            band_matmul(transport, neighbour_operator), dag(transport))
 
     acc = [None, None, None]
     for d in range(stencil.ndir):
         lp1 = links[d]
         kp1 = plus[:, d]
         km1 = minus[:, d]
-        lm1 = _dagger(lp1[km1])
+        lm1 = dag(lp1[km1])
         tp1 = _transport(lp1, operator[kp1])
         tm1 = _transport(lm1, operator[km1])
         if stencil.orders[d] == 2:
@@ -1092,7 +1099,7 @@ def link_covariant_derivative(
             kp2 = plus[kp1, d]
             km2 = minus[km1, d]
             lp2 = band_matmul(lp1, lp1[kp1])
-            lm2 = band_matmul(lm1, _dagger(lp1[km2]))
+            lm2 = dag(lp2[km2])
             tp2 = _transport(lp2, operator[kp2])
             tm2 = _transport(lm2, operator[km2])
             Dd = (-tp2 + 8.0 * tp1 - 8.0 * tm1 + tm2) / 12.0
@@ -1106,6 +1113,119 @@ def link_covariant_derivative(
             Z = position[a]
             rows.append((-1.0j) * (
                 band_matmul(Z, operator) - band_matmul(operator, Z)))
+        else:
+            rows.append(acc[a])
+    return jnp.stack(rows, axis=0)
+
+
+def link_covariant_derivative_diagonal(
+    energies_k: jax.Array,
+    forward_links: jax.Array,
+    forward_neighbors: np.ndarray,
+    stencil: LinkStencil,
+    *,
+    mesh,
+    band_matmul,
+    band_matmul_adj=None,
+    collapsed_position=None,
+    dagger_fn=None,
+) -> jax.Array:
+    r"""Exact covariant derivative of a diagonal operator ``H(k) = diag(E_k)``.
+
+    Algebraically identical to ``link_covariant_derivative(diag(E_k), ...)``
+    without allocating the ``(nk, nb, nb)`` diagonal matrix:
+
+    * each transport ``L diag(E) L^H`` runs as ``(L * E[:, None, :]) @ L^H``
+      (1 distributed GEMM instead of 2, using ``band_matmul_adj`` when given);
+    * ``L_{-2}(k) = L_{+2}(k - 2 b_d)^H`` saves half of the order-4 link products;
+    * every collapsed axis ``-i [Z_a, diag(E)]_{mn} = -i Z_{a,mn} (E_n - E_m)``
+      is evaluated locally in a 2D ``shard_map`` with zero GEMMs and zero comms.
+    """
+    energies = jnp.asarray(energies_k)
+    links = jnp.asarray(forward_links)
+    plus = np.asarray(forward_neighbors, dtype=np.int32)
+    if energies.ndim != 2:
+        raise ValueError(
+            f"energies_k must be (nk, nb); got {tuple(energies.shape)}")
+    nk, nb = int(energies.shape[0]), int(energies.shape[1])
+    if tuple(links.shape[1:]) != (nk, nb, nb):
+        raise ValueError(
+            f"forward_links must have shape (nd, {nk}, {nb}, {nb}); "
+            f"got {tuple(links.shape)}")
+    position = _check_stencil_inputs(links, plus, stencil, collapsed_position)
+    minus = inverse_neighbor_table(plus)
+    coeff = np.asarray(stencil.coefficients, dtype=np.float64)
+    dag = _dagger if dagger_fn is None else dagger_fn
+
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    can_shard_2d = (nb % px == 0 and nb % py == 0)
+    rep = NamedSharding(mesh, P())
+    energies_rep = jax.lax.with_sharding_constraint(
+        energies.astype(links.real.dtype), rep)
+
+    if can_shard_2d:
+        nbx, nby = nb // px, nb // py
+
+        def _scale_cols_loc(l_loc, e_rep):
+            y0 = jax.lax.axis_index("y") * nby
+            e_loc = jax.lax.dynamic_slice_in_dim(e_rep, y0, nby, axis=1)
+            return l_loc * e_loc[:, None, :]
+
+        scale_cols = jax.shard_map(
+            _scale_cols_loc, mesh=mesh,
+            in_specs=(P(None, "x", "y"), P()),
+            out_specs=P(None, "x", "y"), check_vma=False)
+
+        def _collapsed_comm_loc(z_loc, e_rep):
+            x0 = jax.lax.axis_index("x") * nbx
+            y0 = jax.lax.axis_index("y") * nby
+            e_m = jax.lax.dynamic_slice_in_dim(e_rep, x0, nbx, axis=1)
+            e_n = jax.lax.dynamic_slice_in_dim(e_rep, y0, nby, axis=1)
+            return (-1.0j) * z_loc * (e_n[:, None, :] - e_m[:, :, None])
+
+        collapsed_comm = jax.shard_map(
+            _collapsed_comm_loc, mesh=mesh,
+            in_specs=(P(None, "x", "y"), P()),
+            out_specs=P(None, "x", "y"), check_vma=False)
+    else:
+        def scale_cols(l_arr, e_arr):
+            return l_arr * e_arr[:, None, :]
+
+        def collapsed_comm(z_arr, e_arr):
+            return (-1.0j) * z_arr * (e_arr[:, None, :] - e_arr[:, :, None])
+
+    def _transport_diag(transport, e_shifted):
+        scaled = scale_cols(transport, e_shifted)
+        if band_matmul_adj is not None:
+            return band_matmul_adj(scaled, transport)
+        return band_matmul(scaled, dag(transport))
+
+    acc = [None, None, None]
+    for d in range(stencil.ndir):
+        lp1 = links[d]
+        kp1 = plus[:, d]
+        km1 = minus[:, d]
+        lm1 = dag(lp1[km1])
+        tp1 = _transport_diag(lp1, energies_rep[kp1])
+        tm1 = _transport_diag(lm1, energies_rep[km1])
+        if stencil.orders[d] == 2:
+            Dd = 0.5 * (tp1 - tm1)
+        else:
+            kp2 = plus[kp1, d]
+            km2 = minus[km1, d]
+            lp2 = band_matmul(lp1, lp1[kp1])
+            lm2 = dag(lp2[km2])
+            tp2 = _transport_diag(lp2, energies_rep[kp2])
+            tm2 = _transport_diag(lm2, energies_rep[km2])
+            Dd = (-tp2 + 8.0 * tp1 - 8.0 * tm1 + tm2) / 12.0
+        for a in range(3):
+            if coeff[d, a] != 0.0:
+                term = float(coeff[d, a]) * Dd
+                acc[a] = term if acc[a] is None else acc[a] + term
+    rows = []
+    for a in range(3):
+        if stencil.axis_rules[a] == COLLAPSED_AXIS:
+            rows.append(collapsed_comm(position[a], energies_rep))
         else:
             rows.append(acc[a])
     return jnp.stack(rows, axis=0)

@@ -1497,11 +1497,10 @@ class ZetaG:
         V, M, shell = zeros()
         nxt = st.read_tile(0)
         for t in range(st.n_Gt):
-            # Tile t+1 is read while tile t is contracted.
             Zt = nxt
-            nxt = st.read_tile(t + 1) if t + 1 < st.n_Gt else None
             V, M, shell, zt = step(L_arg, Zt, v_dev, ngk_dev, sl_dev,
                                    jnp.int32(t), V, M, shell)
+            del Zt
             if zeta_io is not None:
                 self._write_tile(zeta_io, zt, t * st.g_tile, program=writer[0])
                 if st.placement == 'disk':
@@ -1509,7 +1508,8 @@ class ZetaG:
                     # asynchronous ζ write must reach MPI-IO first on every
                     # rank (SlabIO.sync_writes).
                     zeta_io.sync_writes()
-            del Zt, zt
+            del zt
+            nxt = st.read_tile(t + 1) if t + 1 < st.n_Gt else None
         if not dbg:
             M = None
         if not with_v:
@@ -1657,9 +1657,9 @@ class ZetaG:
         nxt = st.read_tile(0)
         for t in range(st.n_Gt):
             Zt = nxt
-            nxt = st.read_tile(t + 1) if t + 1 < st.n_Gt else None
             t_dev = t0_dev if t == 0 else device_put_process_local(np.int32(t), rep)
             res = e_step(self.factor, Zt, v, ngk, sl, t_dev, V, S)
+            del Zt
             if need_zt:
                 V, S, zt = res
                 self._write_tile(zeta_io, zt, t * st.g_tile, program=writer[0])
@@ -1668,7 +1668,11 @@ class ZetaG:
                 del zt
             else:
                 V, S = res
-            del Zt, res
+            del res
+            # Dispatch e_step(t) + async write_slab(t) before staging tile t+1
+            # so tile t's D2H/H5Dwrite enters the collective lane ahead of t+1's
+            # H2D transfer and overlaps with host->device staging of tile t+1.
+            nxt = st.read_tile(t + 1) if t + 1 < st.n_Gt else None
         where = f"{st.n_Gt} G tiles, on the face, {time.perf_counter() - t0:.2f}s (store read {st.t_read:.2f}s)"
         if not with_v:
             self.receipt = f"  μ-batch ζ pass: {where}; zeta file written"
@@ -1790,10 +1794,10 @@ def _face_kernels(mesh, Q, g_tile, with_v, inverse=False):
     # Use the same explicit exchange as the other q-owner finalizers, with
     # the logical-q crop after the exchange so padded parents stay inert.
     to_face = _to_mu_owner(mesh, Q, 'xy')
-    from distrib_la import matmul
+    from distrib_la import cuda_lhs_jit, matmul
     gemm = partial(matmul, mesh=mesh, batched_route="auto", budget_bytes=room)
-    apply = jax.jit((lambda F, Z: gemm(F, Z)) if inverse else
-                    (lambda B, Z: gemm(B, gemm(B, Z, transa="C"))), out_shardings=face)
+    apply = cuda_lhs_jit(mesh, (lambda F, Z: gemm(F, Z)) if inverse else
+                         (lambda B, Z: gemm(B, gemm(B, Z, transa="C"))), out_shardings=face)
 
     def acc(zeta, v, ngk, sl, t, V, S):
         g_idx = t * g_tile + jnp.arange(zeta.shape[-1], dtype=jnp.int32)
@@ -1805,7 +1809,7 @@ def _face_kernels(mesh, Q, g_tile, with_v, inverse=False):
         hit = (sl[:, None, :] == g_idx[None, :, None]).astype(zeta.dtype)
         S = jax.lax.with_sharding_constraint(S + jnp.einsum('qmg,qgs->qms', zeta, hit), mush)
         return V, S, jax.lax.with_sharding_constraint(zeta, mush)
-    fn = (to_face, apply, jax.jit(acc, donate_argnums=(5, 6)))
+    fn = (to_face, apply, cuda_lhs_jit(mesh, acc, donate_argnums=(5, 6)))
     _kernel_cache[key] = fn
     return fn
 
@@ -1821,7 +1825,7 @@ def _face_step_kernel(mesh, Q, g_tile, with_v, *, inverse=False,
     runs that do not write a ``zeta_q.h5`` file).
     """
     from common.gpu_utils import shared_device_room
-    from distrib_la import matmul
+    from distrib_la import cuda_lhs_jit, matmul
 
     raw_room = int(shared_device_room("isdf zeta face apply") if room_hint is None else room_hint)
     room = raw_room if raw_room < (1 << 28) else (raw_room >> 28) << 28
@@ -1851,7 +1855,7 @@ def _face_step_kernel(mesh, Q, g_tile, with_v, *, inverse=False,
             return V, S, jax.lax.with_sharding_constraint(zeta, mush)
         return V, S
 
-    fn = jax.jit(step, donate_argnums=(6, 7))
+    fn = cuda_lhs_jit(mesh, step, donate_argnums=(6, 7))
     _kernel_cache[key] = fn
     return fn
 
@@ -2043,7 +2047,8 @@ def _face_pair_kernel(mesh, g_tile, pairs, n_z):
         S = tuple(jax.lax.with_sharding_constraint(S[a] + jnp.einsum('qmg,qgs->qms', Z[a], hit), mush)
                   for a in range(n_z))
         return V, S
-    fn = jax.jit(acc, donate_argnums=(5, 6))
+    from distrib_la import cuda_lhs_jit
+    fn = cuda_lhs_jit(mesh, acc, donate_argnums=(5, 6))
     _kernel_cache[key] = fn
     return fn
 

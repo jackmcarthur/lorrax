@@ -8,6 +8,7 @@ and every HDF5 payload or metadata item crosses the SlabIO public API.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 from functools import lru_cache, partial
 import logging
 from pathlib import Path
@@ -24,6 +25,7 @@ from common.parallel_transport import (
     build_neighbor_table,
     link_connection,
     link_covariant_derivative,
+    link_covariant_derivative_diagonal,
     link_stencil,
     g_wrap_for_step,
     lookup_g_wrap_indexed,
@@ -61,6 +63,36 @@ HUBBARD_PROVENANCE_ATTR = "hubbard_provenance_utf8"
 COLLAPSED_POSITION_DATASET = "collapsed_position_reduced"
 ENERGIES_DATASET = "dft_energies_ry_full"
 OCCUPATIONS_DATASET = "dft_occupations_full"
+
+@lru_cache(maxsize=None)
+def _moveaxis_k_dir_fn(mesh):
+    """Rank-local transpose ``(nk, 3, nb, nb) -> (3, nk, nb, nb)`` at ``P(None, None, 'x', 'y')``."""
+    block_sharding = NamedSharding(mesh, P(None, None, "x", "y"))
+
+    @partial(jax.jit, out_shardings=block_sharding)
+    def _move(x):
+        return jnp.moveaxis(x, 1, 0)
+
+    return _move
+
+
+def _pt_face_matmuls(mesh, nb: int):
+    """Return ``(matmul, matmul_adj)`` for ``(nk, nb, nb)`` faces at ``P(None, 'x', 'y')``.
+
+    On square meshes with mesh-padded ``nb``, uses bounded 2D SUMMA
+    :func:`distrib_la.panel_matmul` (avoiding full ``P(None, 'x', None)``
+    all-gathers and exposing ``transb='C'`` for single-product ``L diag(E) L^H``).
+    Falls back to :func:`make_distributed_band_matmul` on unpadded test shapes.
+    """
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    if px == py and int(nb) > 0 and int(nb) % px == 0:
+        from distrib_la import panel_matmul
+        from runtime.tiles import TILE_BYTES
+        bm = partial(panel_matmul, mesh=mesh, panel_bytes=TILE_BYTES)
+        bm_adj = partial(panel_matmul, mesh=mesh, panel_bytes=TILE_BYTES, transb="C")
+        return bm, bm_adj
+    return make_distributed_band_matmul(mesh, n_batch_axes=1), None
+
 
 @lru_cache(maxsize=None)
 def _stack_faces_fn(mesh):
@@ -321,7 +353,8 @@ def initialize_parallel_transport_artifact(
     collapsed_position_kmajor=None,
     collapsed_axis_centers=None,
     velocity_kinetic_kmajor=None,
-) -> None:
+    return_position_dir_major: bool = False,
+):
     """Create the schema and write exact velocity before the WFN stream.
 
     ``vnl_included`` is the operator provenance of the stored velocity
@@ -491,19 +524,14 @@ def initialize_parallel_transport_artifact(
                 "hermitian": True,
                 "conversion": "A_cart = B^{-T} A_reduced",
             })
-        velocity_dir_major = jnp.moveaxis(velocity, 1, 0)
-        velocity_dir_major = jax.lax.with_sharding_constraint(
-            velocity_dir_major,
-            NamedSharding(mesh, P(None, None, "x", "y")))
+        move_k_dir = _moveaxis_k_dir_fn(mesh)
+        velocity_dir_major = move_k_dir(velocity)
         io.write_slab(VELOCITY_DFT_DATASET, velocity_dir_major)
         if velocity_kinetic_kmajor is not None:
-            io.write_slab(VELOCITY_KINETIC_DATASET, jax.lax.with_sharding_constraint(
-                jnp.moveaxis(velocity_kinetic_kmajor, 1, 0),
-                NamedSharding(mesh, P(None, None, "x", "y"))))
+            io.write_slab(VELOCITY_KINETIC_DATASET, move_k_dir(velocity_kinetic_kmajor))
+        position_dir_major = None
         if position is not None:
-            position_dir_major = jax.lax.with_sharding_constraint(
-                jnp.moveaxis(position, 1, 0),
-                NamedSharding(mesh, P(None, None, "x", "y")))
+            position_dir_major = move_k_dir(position)
             io.write_slab(COLLAPSED_POSITION_DATASET, position_dir_major)
         if orders is not None:
             io.write_attr("link_stencil_orders",
@@ -559,10 +587,17 @@ def initialize_parallel_transport_artifact(
         io.write_attr("connection_complete", np.int32(0))
         io.write_attr("velocity_validation_complete", np.int32(0))
         io.write_attr("velocity_validation_passed", np.int32(0))
+    if return_position_dir_major and position_dir_major is not None:
+        from common.gpu_utils import device_budget_bytes
+        per_rank = float(position_dir_major.nbytes) / max(1, int(mesh.size))
+        if per_rank <= 0.20 * float(device_budget_bytes()):
+            return position_dir_major
+    return None
 
 
 def _link_center_tile(mesh, *, nbands: int, nspinor: int, file_nspinor: int,
-                      ngkmax: int, n_dir: int, n_centers: int) -> tuple[int, bool]:
+                      ngkmax: int, n_dir: int, n_centers: int,
+                      budget_bytes: float | None = None) -> tuple[int, bool]:
     """``(tile, hold)``: link centres per collective read, from the fixed tile (``runtime.tiles``).
 
     Per rank, a one-k sphere on the loader's band-sharded layout is
@@ -581,7 +616,11 @@ def _link_center_tile(mesh, *, nbands: int, nspinor: int, file_nspinor: int,
       (``6 s``: the x-face centre, the gathered and masked neighbour, the
       contraction), so a centre costs ``(1 + n_dir) s + n_dir l``.
 
-    The tile is the most centres that fit ``TILE_BYTES`` in both phases.
+    The tile is the most centres that fit the tile cap in both phases.
+    When ``budget_bytes`` is supplied (e.g. a 40–80 GiB GPU), the cap scales
+    to ``min(8 * TILE_BYTES, 0.20 * budget_bytes)`` (at least ``TILE_BYTES``)
+    so large supercells keep ``hold=True`` and fused tile reads instead of
+    degrading to per-k ``WFN.h5`` reads and per-edge ``block_until_ready()``.
     ``hold`` is False when not even one centre fits: the stage then holds
     one centre and reads its neighbours one at a time, the pre-tile pattern
     (its measured peak, about ``8.4 s``, is the edge working set and two
@@ -597,8 +636,10 @@ def _link_center_tile(mesh, *, nbands: int, nspinor: int, file_nspinor: int,
     nd = int(n_dir)
     read = s + nd * (s + 2.0 * s_f + lift + 16.0 * int(ngkmax) + links)
     work = (1 + nd) * s + nd * links
-    fit = int(min(float(TILE_BYTES) // read,
-                  (float(TILE_BYTES) - 6.0 * s) // work))
+    cap = (float(TILE_BYTES) if budget_bytes is None
+           else max(float(TILE_BYTES), min(8.0 * float(TILE_BYTES), 0.20 * float(budget_bytes))))
+    fit = int(min(cap // read,
+                  (cap - 6.0 * s) // work))
     if fit < 1:
         return 1, False
     return min(fit, max(1, int(n_centers))), True
@@ -625,7 +666,10 @@ def _write_link_stage(
     nbands: int,
     bispinor: bool,
     polar_plan,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    io=None,
+    return_source_links: bool = False,
+    defer_attrs: bool = False,
+):
     """Stream IBZ wavefunctions and write links plus fixed-reference data."""
     from wfn_loader import IBZRows
 
@@ -691,6 +735,7 @@ def _write_link_stage(
     solved_edges = [0]
     sv_chunks = []
     written = [0]
+    retained_slabs = [] if return_source_links else None
     concat_centres = _concat_centres_fn(mesh, nd)
     g_index_cache: dict[int, tuple] = {}
 
@@ -703,7 +748,10 @@ def _write_link_stage(
             g_index_cache[neighbor_full] = hit
         return hit
 
-    with SlabIO(path, mode="a", mesh=mesh) as io:
+    from common.gpu_utils import device_budget_bytes
+    link_budget = float(device_budget_bytes())
+    io_cm = nullcontext(io) if io is not None else SlabIO(path, mode="a", mesh=mesh)
+    with io_cm as active_io:
         def flush():
             if not overlaps:
                 return
@@ -713,7 +761,7 @@ def _write_link_stage(
             sv_chunks.append(values[:, :nb])
             overlaps.clear()
 
-        def write_complete():
+        def write_complete(*, sync_after: bool = True):
             """Write the complete centres solved so far as one hyperslab, then
             finish the write before WfnLoader enters its next collective read."""
             n_c = solved_edges[0] // nd if nd else 0
@@ -738,12 +786,16 @@ def _write_link_stage(
                         rem = 0
                 solved_edges[0] -= total_e
                 chunks = tuple(chunks_list)
-            io.write_slab(LINKS_DATASET, concat_centres(*chunks),
-                          offset=(written[0], 0, 0, 0),
-                          global_shape=(nrk, nd, nb, nb))
+            centres_slab = concat_centres(*chunks)
+            active_io.write_slab(LINKS_DATASET, centres_slab,
+                                 offset=(written[0], 0, 0, 0),
+                                 global_shape=(nrk, nd, nb, nb))
+            if retained_slabs is not None:
+                retained_slabs.append(centres_slab)
             written[0] += n_c
-            del chunks
-            io.sync_writes()
+            del chunks, centres_slab
+            if sync_after:
+                active_io.sync_writes()
 
         # A tile of centres and the union of their forward neighbours are two
         # collective reads (the loader's union read, one window per raw
@@ -754,7 +806,7 @@ def _write_link_stage(
         tile, hold = _link_center_tile(
             mesh, nbands=nb, nspinor=4 if bispinor else int(wfn.nspinor),
             file_nspinor=int(wfn.nspinor), ngkmax=int(wfn.ngkmax), n_dir=nd,
-            n_centers=nrk)
+            n_centers=nrk, budget_bytes=link_budget)
         row = _sphere_row_kernel(mesh)
         ngkmax = int(wfn.ngkmax)
         for t0 in range(0, nrk if nd else 0, tile):
@@ -866,11 +918,13 @@ def _write_link_stage(
             del center_tile, neighbor_tile
             # The tile's last solve group closes with the tile, so the tile
             # is one hyperslab: polar batches are independent matrices.
+            # Drain before another WfnLoader collective read, but leave the
+            # final tile asynchronous so it overlaps connection assembly.
             flush()
-            write_complete()
+            write_complete(sync_after=(t1 < nrk))
 
         flush()
-        write_complete()
+        write_complete(sync_after=False)
         if written[0] != (nrk if nd else 0):
             raise AssertionError(
                 f"parallel-transport links: {written[0]} of {nrk} centres written")
@@ -879,14 +933,33 @@ def _write_link_stage(
             else jnp.zeros((nrk, 0, nb), dtype=jnp.float64))
         singular_values_device = jax.lax.with_sharding_constraint(
             singular_values_device, NamedSharding(mesh, P()))
-        io.write_slab(
+        active_io.write_slab(
             SINGULAR_VALUES_DATASET, singular_values_device,
             global_shape=(nrk, nd, nb))
-        io.write_attr("source_steps", source_steps)
-        io.write_attr("source_full_ids", source_full)
-        io.write_attr("source_neighbor_full_ids", source_plus)
-        io.write_attr("g_wrap_ibz", wraps)
-        io.write_attr("full_forward_neighbors", full_plus)
+        link_attrs = (
+            ("source_steps", source_steps),
+            ("source_full_ids", source_full),
+            ("source_neighbor_full_ids", source_plus),
+            ("g_wrap_ibz", wraps),
+            ("full_forward_neighbors", full_plus),
+        )
+        if not defer_attrs:
+            for attr_name, attr_val in link_attrs:
+                active_io.write_attr(attr_name, attr_val)
+    if return_source_links:
+        block_sharding = NamedSharding(mesh, P(None, None, "x", "y"))
+        if nd == 0:
+            source_links = jax.lax.with_sharding_constraint(
+                jnp.zeros((nrk, 0, nb_pad, nb_pad), dtype=jnp.complex128),
+                block_sharding)
+        elif len(retained_slabs) == 1:
+            source_links = retained_slabs[0]
+        else:
+            source_links = jax.lax.with_sharding_constraint(
+                jnp.concatenate(retained_slabs, axis=0), block_sharding)
+        if nb_pad > nb and nd > 0:
+            source_links = _zero_past_judged_sharded(source_links, nb, mesh=mesh)
+        return full_plus, source_full, source_steps, source_links, link_attrs
     return full_plus, source_full, source_steps
 
 
@@ -903,8 +976,14 @@ def _write_connection_stage(
     directed_edge_orbit_table,
     apply_band_matrix_symmetry,
     return_links_state: bool = False,
+    preloaded_source_links=None,
+    preloaded_collapsed_position=None,
+    io=None,
+    deferred_link_attrs=None,
 ):
-    """Read compact links, unfold through SymMaps, and write A once."""
+    """Unfold links (in-memory or via SlabIO) and write the Berry connection once."""
+    from distrib_la import cuda_lhs_jit
+
     nb = int(nbands)
     nb_storage = band_storage_extent(mesh, nb)
     reduced = link_symmetry_reduction_applies(
@@ -928,26 +1007,31 @@ def _write_connection_stage(
             f"{int(source_full.size)} source rows for nk_tot={int(sym.nk_tot)}")
     block_spec = P(None, None, "x", "y")
     block_sharding = NamedSharding(mesh, block_spec)
-    band_matmul = make_distributed_band_matmul(mesh, n_batch_axes=1)
+    band_matmul, _ = _pt_face_matmuls(mesh, nb_storage)
+    dag_fn = partial(_sharded_dagger, mesh=mesh)
 
-    with SlabIO(path, mode="a", mesh=mesh) as io:
-        # This append handle did not create ``links_ibz`` even though the
-        # artifact initializer did.  Register the existing logical geometry
-        # collectively before the padded read: otherwise SlabIO has to learn
-        # it through a serial-h5py introspection while its writable parallel
-        # HDF5 handle is live, which the one-owner guard correctly refuses.
-        # ``create_dataset`` is idempotent for an identical existing dataset
-        # and leaves its contents untouched.
+    io_cm = nullcontext(io) if io is not None else SlabIO(path, mode="a", mesh=mesh)
+    with io_cm as active_io:
         nd = int(np.asarray(source_steps).shape[0])
-        io.create_dataset(
-            LINKS_DATASET,
-            shape=(int(source_full.size), nd, nb, nb),
-            dtype=np.complex128,
-        )
-        source_links = io.read_slab(
-            LINKS_DATASET,
-            shape=(int(source_full.size), nd, nb_storage, nb_storage),
-            partition_spec=block_spec)
+        if preloaded_source_links is not None:
+            source_links = preloaded_source_links
+        else:
+            # This append handle did not create ``links_ibz`` even though the
+            # artifact initializer did.  Register the existing logical geometry
+            # collectively before the padded read: otherwise SlabIO has to learn
+            # it through a serial-h5py introspection while its writable parallel
+            # HDF5 handle is live, which the one-owner guard correctly refuses.
+            # ``create_dataset`` is idempotent for an identical existing dataset
+            # and leaves its contents untouched.
+            active_io.create_dataset(
+                LINKS_DATASET,
+                shape=(int(source_full.size), nd, nb, nb),
+                dtype=np.complex128,
+            )
+            source_links = active_io.read_slab(
+                LINKS_DATASET,
+                shape=(int(source_full.size), nd, nb_storage, nb_storage),
+                partition_spec=block_spec)
         if table is None:
             # The source rows ARE the targets, in full-BZ id order, and each
             # already carries its own elementary step: the unfold is the
@@ -963,33 +1047,38 @@ def _write_connection_stage(
                 sewing_start=None,
                 sewing_end=None,
             )
-        full_links = jnp.moveaxis(full_target_major, 1, 0)
-        full_links = jax.lax.with_sharding_constraint(
-            full_links, block_sharding)
+        full_links = _moveaxis_k_dir_fn(mesh)(full_target_major)
 
         stencil = wfn_link_stencil(wfn)
         position = None
         if COLLAPSED_AXIS in stencil.axis_rules:
-            # Same collective registration as ``links_ibz`` above: this
-            # append handle did not create the dataset.
-            io.create_dataset(
-                COLLAPSED_POSITION_DATASET,
-                shape=(3, int(sym.nk_tot), nb, nb), dtype=np.complex128)
-            position = io.read_slab(
-                COLLAPSED_POSITION_DATASET,
-                shape=(3, int(sym.nk_tot), nb_storage, nb_storage),
-                partition_spec=block_spec)
+            if (preloaded_collapsed_position is not None
+                    and tuple(preloaded_collapsed_position.shape)
+                    == (3, int(sym.nk_tot), nb_storage, nb_storage)):
+                position = preloaded_collapsed_position
+                if nb_storage > nb:
+                    position = _zero_past_judged_sharded(position, nb, mesh=mesh)
+            else:
+                # Same collective registration as ``links_ibz`` above: this
+                # append handle did not create the dataset.
+                active_io.create_dataset(
+                    COLLAPSED_POSITION_DATASET,
+                    shape=(3, int(sym.nk_tot), nb, nb), dtype=np.complex128)
+                position = active_io.read_slab(
+                    COLLAPSED_POSITION_DATASET,
+                    shape=(3, int(sym.nk_tot), nb_storage, nb_storage),
+                    partition_spec=block_spec)
 
         # Bind the executable output itself: a constraint after dispatch
         # cannot repair a replicated intermediate. A collapsed-axis position
         # table, when present, retains these same all-P matrix faces.
         position_sharding = block_sharding if position is not None else None
-        @partial(jax.jit, in_shardings=(block_sharding, position_sharding),
-                 out_shardings=block_sharding)
+        @cuda_lhs_jit(mesh, in_shardings=(block_sharding, position_sharding),
+                      out_shardings=block_sharding)
         def _connection(links, position):
             return link_connection(
                 links, full_plus, stencil, band_matmul=band_matmul,
-                collapsed_position=position)
+                collapsed_position=position, dagger_fn=dag_fn)
 
         connection_reduced = _connection(full_links, position)
         connection_reduced = jax.lax.with_sharding_constraint(
@@ -1041,20 +1130,23 @@ def _write_connection_stage(
                 "connection stage.  doc: "
                 "docs/architecture/symmetry_register.md")
         connection_shape = (3, int(sym.nk_tot), nb, nb)
-        io.write_slab(
+        active_io.write_slab(
             CONNECTION_REDUCED_DATASET, connection_reduced,
             global_shape=connection_shape)
-        io.write_slab(
+        active_io.write_slab(
             CONNECTION_CART_DATASET, connection_cart,
             global_shape=connection_shape)
+        if deferred_link_attrs is not None:
+            for attr_name, attr_val in deferred_link_attrs:
+                active_io.write_attr(attr_name, attr_val)
         if table is not None:
-            io.write_attr("directed_edge_source_row", table["source_row"])
-            io.write_attr(
+            active_io.write_attr("directed_edge_source_row", table["source_row"])
+            active_io.write_attr(
                 "directed_edge_source_direction", table["source_direction"])
-            io.write_attr("directed_edge_sym_idx", table["sym_idx"])
-            io.write_attr("directed_edge_reverse", table["reverse"])
-            io.write_attr("directed_edge_antiunitary", table["antiunitary"])
-        io.write_attr("connection_complete", np.int32(1))
+            active_io.write_attr("directed_edge_sym_idx", table["sym_idx"])
+            active_io.write_attr("directed_edge_reverse", table["reverse"])
+            active_io.write_attr("directed_edge_antiunitary", table["antiunitary"])
+        active_io.write_attr("connection_complete", np.int32(1))
     if return_links_state:
         links_padded = _add_pad_identity_links(full_links, nb, mesh)
         return links_padded, np.asarray(full_plus, dtype=np.int64), position
@@ -1073,6 +1165,7 @@ def write_parallel_transport_artifact(
     eigh_backend: str,
     rcond: float = 1.0e-10,
     return_links_state: bool = False,
+    preloaded_collapsed_position=None,
 ):
     """Append streamed links and the full-BZ connection to an initialized file.
 
@@ -1115,6 +1208,34 @@ def write_parallel_transport_artifact(
     polar_plan = plan_polar(
         mesh, n=nb_padded, backend=str(eigh_backend), rcond=float(rcond),
         batched_route=str(batched_route))
+    from common.gpu_utils import device_budget_bytes
+    reduced = link_symmetry_reduction_applies(sym, kgrid, wfn=wfn)
+    nrk = int(np.asarray(sym.kirr_fullids).size) if reduced else int(sym.nk_tot)
+    nd = int(wfn_link_stencil(wfn).steps.shape[0])
+    links_per_rank = (
+        float(nrk) * float(nd) * float(nb_padded) * float(nb_padded) * 16.0
+        / max(1, int(mesh.size)))
+    keep_links = links_per_rank <= 0.25 * float(device_budget_bytes())
+    if keep_links:
+        # Share one SlabIO handle across links + connection: keeps source_links
+        # resident (skipping the collective links_ibz readback) and overlaps
+        # the final links_ibz flush with connection assembly.
+        with SlabIO(str(path), mode="a", mesh=mesh) as io:
+            full_plus, source_full, source_steps, source_links, link_attrs = (
+                _write_link_stage(
+                    str(path), wfn=wfn, sym=sym, mesh=mesh, nbands=int(nbands),
+                    bispinor=bool(bispinor), polar_plan=polar_plan,
+                    io=io, return_source_links=True, defer_attrs=True))
+            return _write_connection_stage(
+                str(path), wfn=wfn, sym=sym, mesh=mesh, nbands=int(nbands),
+                full_plus=full_plus, source_full=source_full,
+                source_steps=source_steps,
+                directed_edge_orbit_table=edge_table,
+                apply_band_matrix_symmetry=apply_symmetry,
+                return_links_state=return_links_state,
+                preloaded_source_links=source_links,
+                preloaded_collapsed_position=preloaded_collapsed_position,
+                io=io, deferred_link_attrs=link_attrs)
     full_plus, source_full, source_steps = _write_link_stage(
         str(path), wfn=wfn, sym=sym, mesh=mesh, nbands=int(nbands),
         bispinor=bool(bispinor), polar_plan=polar_plan)
@@ -1124,7 +1245,8 @@ def write_parallel_transport_artifact(
         source_steps=source_steps,
         directed_edge_orbit_table=edge_table,
         apply_band_matrix_symmetry=apply_symmetry,
-        return_links_state=return_links_state)
+        return_links_state=return_links_state,
+        preloaded_collapsed_position=preloaded_collapsed_position)
 
 
 def _dagger(matrices):
@@ -1693,20 +1815,22 @@ def complete_velocity_validation(
     if plus.shape != (nk, nd):
         raise ValueError(
             f"forward_neighbors must be ({nk}, {nd}); got {plus.shape}")
-    band_matmul = make_distributed_band_matmul(mesh, n_batch_axes=1)
+    from distrib_la import cuda_lhs_jit
+    band_matmul, band_matmul_adj = _pt_face_matmuls(mesh, nb)
+    dag_fn = partial(_sharded_dagger, mesh=mesh)
     block_sharding = NamedSharding(mesh, P(None, None, "x", "y"))
-    H = _diagonal_hamiltonian_fn(mesh, links.dtype)(
-        energies.astype(links.real.dtype))
     orders = link_stencil_orders(grid)
 
-    @partial(jax.jit, out_shardings=block_sharding)
-    def _covariant_velocity_cart(h_mat, lnks, pos):
-        red = link_covariant_derivative(
-            h_mat, lnks, plus, stencil, band_matmul=band_matmul,
-            collapsed_position=pos)
+    @cuda_lhs_jit(mesh, out_shardings=block_sharding)
+    def _covariant_velocity_cart(e_k, lnks, pos):
+        red = link_covariant_derivative_diagonal(
+            e_k, lnks, plus, stencil, mesh=mesh, band_matmul=band_matmul,
+            band_matmul_adj=band_matmul_adj, collapsed_position=pos,
+            dagger_fn=dag_fn)
         return reduced_covector_to_cartesian(red, reciprocal)
 
-    reconstructed = _covariant_velocity_cart(H, links, collapsed_position)
+    reconstructed = _covariant_velocity_cart(
+        energies.astype(links.real.dtype), links, collapsed_position)
     outer_reconstructed = reconstructed
     judged = int(nb if head_nbands is None else head_nbands)
     if not 0 < judged <= nb:
@@ -1974,46 +2098,59 @@ def validate_parallel_transport_artifact(
     preloaded_links_state=None,
     preloaded_energies=None,
     preloaded_occupations=None,
+    preloaded_velocity=None,
 ) -> dict[str, object]:
-    """Read the artifact through SlabIO and execute its mandatory gate."""
+    """Read any non-preloaded artifact tensors through SlabIO and run the mandatory gate."""
     nb = int(nbands)
     nb_storage = band_storage_extent(mesh, nb)
     grid = tuple(int(x) for x in kgrid)
     nk = int(np.prod(grid))
-    with SlabIO(str(path), mode="r", mesh=mesh) as io:
-        velocity = io.read_slab(
-            VELOCITY_DFT_DATASET,
-            shape=(3, nk, nb_storage, nb_storage),
-            partition_spec=P(None, None, "x", "y"))
-        if preloaded_energies is not None and preloaded_occupations is not None:
-            energies = preloaded_energies
-            occupations = preloaded_occupations
-        else:
-            energies = io.read_slab(
-                ENERGIES_DATASET,
-                shape=(nk, nb_storage),
-                partition_spec=P(None, ("x", "y")))
-            occupations = io.read_slab(
-                OCCUPATIONS_DATASET,
-                shape=(nk, nb_storage),
-                partition_spec=P(None, ("x", "y")))
-        if preloaded_links_state is not None:
-            links, forward_neighbors, collapsed_position = preloaded_links_state
-        else:
-            nd = int(stored_link_steps(io).shape[0])
-            forward_neighbors = np.asarray(io.read_slab(
-                "full_forward_neighbors",
-                shape=(nk, nd),
-                partition_spec=P(None, None), as_numpy=True), dtype=np.int64)
-            links = load_full_bz_links(
-                io, mesh=mesh, nk=nk, nb_storage=nb_storage,
-                nb_logical=nb, nd=nd)
-            collapsed_position = None
-            if collapsed_axes(grid):
-                collapsed_position = io.read_slab(
-                    COLLAPSED_POSITION_DATASET,
+    need_velocity = preloaded_velocity is None
+    need_tables = (preloaded_energies is None or preloaded_occupations is None)
+    need_links = preloaded_links_state is None
+    if need_velocity or need_tables or need_links:
+        with SlabIO(str(path), mode="r", mesh=mesh) as io:
+            if need_velocity:
+                velocity = io.read_slab(
+                    VELOCITY_DFT_DATASET,
                     shape=(3, nk, nb_storage, nb_storage),
                     partition_spec=P(None, None, "x", "y"))
+            else:
+                velocity = preloaded_velocity
+            if need_tables:
+                energies = io.read_slab(
+                    ENERGIES_DATASET,
+                    shape=(nk, nb_storage),
+                    partition_spec=P(None, ("x", "y")))
+                occupations = io.read_slab(
+                    OCCUPATIONS_DATASET,
+                    shape=(nk, nb_storage),
+                    partition_spec=P(None, ("x", "y")))
+            else:
+                energies = preloaded_energies
+                occupations = preloaded_occupations
+            if need_links:
+                nd = int(stored_link_steps(io).shape[0])
+                forward_neighbors = np.asarray(io.read_slab(
+                    "full_forward_neighbors",
+                    shape=(nk, nd),
+                    partition_spec=P(None, None), as_numpy=True), dtype=np.int64)
+                links = load_full_bz_links(
+                    io, mesh=mesh, nk=nk, nb_storage=nb_storage,
+                    nb_logical=nb, nd=nd)
+                collapsed_position = None
+                if collapsed_axes(grid):
+                    collapsed_position = io.read_slab(
+                        COLLAPSED_POSITION_DATASET,
+                        shape=(3, nk, nb_storage, nb_storage),
+                        partition_spec=P(None, None, "x", "y"))
+            else:
+                links, forward_neighbors, collapsed_position = preloaded_links_state
+    else:
+        velocity = preloaded_velocity
+        energies = preloaded_energies
+        occupations = preloaded_occupations
+        links, forward_neighbors, collapsed_position = preloaded_links_state
     if nb <= 0 or nb > int(np.shape(energies)[1]):
         raise ValueError(
             f"nbands={nb} outside SlabIO energy extent {np.shape(energies)[1]}")
@@ -2284,7 +2421,7 @@ def collapsed_axis_position_operators(
     position = jnp.zeros_like(Z_vec)
     for axis in axes:
         Z_full = jnp.einsum("j,kjmn->kmn", bhat[axis], Z_vec, optimize=True)
-        Z_full = 0.5 * (Z_full + jnp.swapaxes(jnp.conj(Z_full), -1, -2))
+        Z_full = 0.5 * (Z_full + _sharded_dagger(Z_full, geom.mesh))
         position = position.at[:, axis].set(Z_full)
     return position, centers
 
@@ -2293,7 +2430,8 @@ def publish_dft_velocity(path, velocity_kmajor, psi_G, *, wfn, sym, geom,
                          gtab_file, mesh, nbands, effective_nspinor, bispinor,
                          hubbard_provenance, wfn_path,
                          vnl_included, rcond, emit=print,
-                         velocity_kinetic=None) -> None:
+                         velocity_kinetic=None,
+                         return_collapsed_position: bool = False):
     """The artifact's velocity stage, from the producer's live sweep.
 
     The exact DFT velocity ``v = p + i[V_NL, r]`` stays sharded and is
@@ -2313,7 +2451,7 @@ def publish_dft_velocity(path, velocity_kmajor, psi_G, *, wfn, sym, geom,
             psi_G, wfn=wfn, sym=sym, geom=geom, gtab_file=gtab_file,
             emit=emit)
     with timing.section("parallel_transport_velocity"):
-        initialize_parallel_transport_artifact(
+        position_dir_major = initialize_parallel_transport_artifact(
             path, wfn=wfn, sym=sym, mesh=mesh, nbands=nbands,
             effective_nspinor=effective_nspinor, bispinor=bispinor,
             velocity_dft_kmajor=velocity_kmajor,
@@ -2322,13 +2460,19 @@ def publish_dft_velocity(path, velocity_kmajor, psi_G, *, wfn, sym, geom,
             vnl_included=vnl_included,
             rcond=rcond, collapsed_position_kmajor=position,
             collapsed_axis_centers=centers,
-            velocity_kinetic_kmajor=velocity_kinetic)
+            velocity_kinetic_kmajor=velocity_kinetic,
+            return_position_dir_major=bool(return_collapsed_position))
+    if return_collapsed_position:
+        return position_dir_major
+    return None
 
 
 def complete_parallel_transport(path, *, wfn, sym, mesh, nbands, bispinor,
                                 batched_route, eigh_backend,
                                 rcond, velocity_only, atol, rtol,
-                                report, head_nbands=None) -> None:
+                                report, head_nbands=None,
+                                preloaded_velocity_kmajor=None,
+                                preloaded_collapsed_position=None) -> None:
     """The links, the fourth-order connection and the velocity-identity gate.
 
     ``velocity_only`` stops after the velocity stage: the link stream, the
@@ -2354,21 +2498,33 @@ def complete_parallel_transport(path, *, wfn, sym, mesh, nbands, bispinor,
             path, wfn=wfn, sym=sym, mesh=mesh, nbands=nbands,
             bispinor=bispinor, batched_route=batched_route,
             eigh_backend=eigh_backend, rcond=rcond,
-            return_links_state=True)
+            return_links_state=True,
+            preloaded_collapsed_position=preloaded_collapsed_position)
     with timing.section("parallel_transport_validation"):
         nb_int = int(nbands)
         nb_storage = band_storage_extent(mesh, nb_int)
+        nk_full = int(sym.nk_tot)
         en_np, occ_np = _full_band_tables(wfn, sym, nb_int)
         if nb_storage > nb_int:
             en_np = np.pad(en_np, ((0, 0), (0, nb_storage - nb_int)))
             occ_np = np.pad(occ_np, ((0, 0), (0, nb_storage - nb_int)))
+        preloaded_velocity = None
+        if (preloaded_velocity_kmajor is not None
+                and tuple(preloaded_velocity_kmajor.shape)
+                == (nk_full, 3, nb_storage, nb_storage)):
+            preloaded_velocity = _moveaxis_k_dir_fn(mesh)(preloaded_velocity_kmajor)
+            if nb_storage > nb_int:
+                preloaded_velocity = _zero_past_judged_sharded(
+                    preloaded_velocity, nb_int, mesh=mesh)
         metrics = validate_parallel_transport_artifact(
             path, mesh=mesh, kgrid=wfn.kgrid, nbands=nbands,
             bvec_cart=np.asarray(wfn.bvec) * float(wfn.blat),
             atol=atol, rtol=rtol, head_nbands=head_nbands,
             preloaded_links_state=links_state,
             preloaded_energies=en_np,
-            preloaded_occupations=occ_np)
+            preloaded_occupations=occ_np,
+            preloaded_velocity=preloaded_velocity)
+        del preloaded_velocity
     del links_state
     verdict = "within rtol" if metrics["passed"] else "above rtol (diagnostic)"
     log.info(f"  DFT covariant-velocity reconstruction: {verdict}; "

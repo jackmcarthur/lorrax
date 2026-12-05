@@ -538,7 +538,7 @@ def _panel_plan(mesh: Mesh, *, m, k, n, nq, dtype, alpha, beta) -> GemmPlan:
     all-gathers bounded band panels and multiplies them into each rank's own
     output tile.  The panel budget is one output tile per rank, the bound a
     Green build reserves (``gw.greens_function_kernel.green_panel_bytes``)."""
-    from distrib_la._panel_matmul import panel_matmul
+    from distrib_la._panel_matmul import cuda_lhs_jit, panel_matmul
     px, py = _mesh_shape(mesh)
     tile = int(dtype.itemsize) * nq * (m // px) * (n // py)
     real = dtype.kind != "c"
@@ -555,20 +555,20 @@ def _panel_plan(mesh: Mesh, *, m, k, n, nq, dtype, alpha, beta) -> GemmPlan:
 
     face = NamedSharding(mesh, P(None, "x", "y"))
 
-    @jax.jit
+    @cuda_lhs_jit(mesh)
     def with_c(a, b, c):
         return finish(product(a, b), c)
 
-    @jax.jit
+    @cuda_lhs_jit(mesh)
     def active_with_c(a, b, bounds, w, c):
         return finish(product(a, b, bounds, w), c)
 
     if beta == 0:
-        @jax.jit
+        @cuda_lhs_jit(mesh)
         def no_c(a, b):
             return finish(product(a, b), None)
 
-        @jax.jit
+        @cuda_lhs_jit(mesh)
         def active_no_c(a, b, bounds, w):
             return finish(product(a, b, bounds, w), None)
     else:

@@ -714,9 +714,10 @@ def _transpose_partner_kernel(mesh: Mesh, in_spec: P, out_spec: P):
 
 @lru_cache(maxsize=None)
 def _panel_matmul_kernel(mesh: Mesh, transa: str = 'N', transb: str = 'N'):
-    from distrib_la import panel_matmul
+    from distrib_la import cuda_lhs_jit, panel_matmul
     from runtime.tiles import TILE_BYTES
-    return jax.jit(
+    return cuda_lhs_jit(
+        mesh,
         partial(panel_matmul, mesh=mesh, panel_bytes=TILE_BYTES,
                 transa=transa, transb=transb),
         out_shardings=NamedSharding(mesh, P(None, 'x', 'y')))
@@ -867,11 +868,11 @@ def _contract_axis_kernel(mesh: Mesh, nspinor: int, nodes: int):
 
 @lru_cache(maxsize=None)
 def _add_gram_kernel(mesh: Mesh):
-    from distrib_la import panel_matmul
+    from distrib_la import cuda_lhs_jit, panel_matmul
     from runtime.tiles import TILE_BYTES
 
-    @partial(jax.jit, out_shardings=NamedSharding(mesh, P(None, 'x', 'y')),
-             donate_argnums=(1,))
+    @cuda_lhs_jit(mesh, out_shardings=NamedSharding(mesh, P(None, 'x', 'y')),
+                  donate_argnums=(1,))
     def _add_gram(a, g):
         return g + panel_matmul(a, a, mesh=mesh, panel_bytes=TILE_BYTES, transb='C')
     return _add_gram
@@ -902,7 +903,7 @@ def _gram_factor_kernel(mesh: Mesh, n_nodes: int):
 
 @lru_cache(maxsize=None)
 def _rows_kernel(mesh: Mesh, n_nodes: int, rank: int, nspinor: int):
-    from distrib_la import panel_matmul
+    from distrib_la import cuda_lhs_jit, panel_matmul
     from runtime.tiles import TILE_BYTES
     p = int(mesh.shape['x'])
     face = NamedSharding(mesh, P(None, 'x', 'y'))
@@ -914,8 +915,8 @@ def _rows_kernel(mesh: Mesh, n_nodes: int, rank: int, nspinor: int):
             z = jax.lax.all_to_all(z, 'x', split_axis=2, concat_axis=1, tiled=True)
         return z[0, :n_nodes]
 
-    @partial(jax.jit, out_shardings=(NamedSharding(mesh, P(None, None, ('y', 'x'))),
-                                     NamedSharding(mesh, P()), face))
+    @cuda_lhs_jit(mesh, out_shardings=(NamedSharding(mesh, P(None, None, ('y', 'x'))),
+                                       NamedSharding(mesh, P()), face))
     def _rows(factor, acc):
         zeta = panel_matmul(factor, panel_matmul(factor, acc, mesh=mesh,
             panel_bytes=TILE_BYTES, transa='C'), mesh=mesh, panel_bytes=TILE_BYTES)
@@ -931,11 +932,11 @@ def _rows_kernel(mesh: Mesh, n_nodes: int, rank: int, nspinor: int):
 
 @lru_cache(maxsize=None)
 def _part_residual_kernel(mesh: Mesh, nspinor: int):
-    from distrib_la import panel_matmul
+    from distrib_la import cuda_lhs_jit, panel_matmul
     from runtime.tiles import TILE_BYTES
     rep = NamedSharding(mesh, P())
 
-    @partial(jax.jit, out_shardings=(rep, rep))
+    @cuda_lhs_jit(mesh, out_shardings=(rep, rep))
     def _part_residual(phi, psi, zeta):
         bands = int(phi.shape[2]) // (int(psi.shape[0]) * nspinor)
         sampled = _psi_matrix(psi, mesh, bands)
@@ -1812,13 +1813,13 @@ def _node_gram_factor(basis: GalerkinBasis, *, nspinor: int, mesh_xy: Mesh,
 @lru_cache(maxsize=None)
 def _zeta_kernel(mesh: Mesh, nspinor: int):
     """One coefficient-block/r product with all operands on mesh faces."""
-    from distrib_la import panel_matmul
+    from distrib_la import cuda_lhs_jit, panel_matmul
     from runtime.tiles import TILE_BYTES
     face = NamedSharding(mesh, P(None, 'x', 'y'))
     psi_spec = NamedSharding(mesh, P(None, None, None, ('y', 'x')))
 
-    @partial(jax.jit, donate_argnums=(2,),
-             in_shardings=(psi_spec, face, face), out_shardings=face)
+    @cuda_lhs_jit(mesh, donate_argnums=(2,),
+                  in_shardings=(psi_spec, face, face), out_shardings=face)
     def accumulate(psi, phi, acc):
         bands = int(phi.shape[2]) // (int(psi.shape[0]) * nspinor)
         sampled = _psi_matrix(psi, mesh, bands)
