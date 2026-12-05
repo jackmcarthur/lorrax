@@ -161,8 +161,22 @@ def _local_batch_dyson_ws(mesh_xy, n: int, nb: int, dtype) -> int:
     return int(share * _WHOLE_PARENT_MATRICES * int(np.dtype(dtype).itemsize) * int(n) * int(n))
 
 
+class _RoutedProgramMixin:
+    """Shared call / lower / finish forwarding for room-routed bank programs."""
+
+    def __call__(self, *args):
+        return self.resolve(*args)(*args)
+
+    def lower(self, *args):
+        return self.resolve(*args).lower(*args)
+
+    def finish(self, args, result):
+        signature = tuple((tuple(a.shape), str(a.dtype)) for a in args)
+        return self.resolved[signature].finish(args, result)
+
+
 @dataclass(frozen=True)
-class _LocalOrFaceProgram:
+class _LocalOrFaceProgram(_RoutedProgramMixin):
     """Non-LU bank algebra (slope, charge moments): local-batch when room fits, face otherwise.
 
     Deliberately NOT a ``_Decided`` subclass (contains no LU solve and never trips LU guards
@@ -184,52 +198,28 @@ class _LocalOrFaceProgram:
         nb = max(int(a.shape[0]) for a in args if getattr(a, "ndim", 0) == 3)
         ws_local = _local_batch_dyson_ws(mesh, n, nb, x.dtype)
         room = _dyson_room(self.ledger, mesh, args)
-        tiles_mesh = (n % px == 0 and n % py == 0)
-        use_local = bool(tiles_mesh and room is not None and ws_local <= int(room))
+        use_local = bool(n % px == 0 and n % py == 0 and room is not None and ws_local <= int(room))
         reason = (f"ws {ws_local / (1 << 20):.1f} MiB <= room {int(room) / (1 << 20):.1f} MiB"
                   if use_local else
                   f"ws {ws_local / (1 << 20):.1f} MiB > room {(0 if room is None else int(room)) / (1 << 20):.1f} MiB")
         Plan.record_routing_decision(
-            stage=self.stage,
-            op=self.name,
-            shape=f"({nb}, {n}, {n}) {x.dtype}",
-            workspace_bytes=ws_local,
-            room_bytes=room,
+            stage=self.stage, op=self.name, shape=f"({nb}, {n}, {n}) {x.dtype}",
+            workspace_bytes=ws_local, room_bytes=room,
             route="local-batch" if use_local else "distributed-face",
-            reason=reason,
-            platform=mesh_platform(mesh),
+            reason=reason, platform=mesh_platform(mesh),
         )
         signature = tuple((tuple(a.shape), str(a.dtype)) for a in args)
         key = (self.builder, "nosolve:" + self.name, signature, use_local)
         if key not in _VARIANTS:
-            built = _response_programs(*self.builder)
-            _VARIANTS[key] = built.nosolve_for(self.name, use_local)
+            _VARIANTS[key] = _response_programs(*self.builder).nosolve_for(self.name, use_local)
         program = _VARIANTS[key]
         self.resolved[signature] = program
         return program
 
-    def __call__(self, *args):
-        return self.resolve(*args)(*args)
-
-    def lower(self, *args):
-        return self.resolve(*args).lower(*args)
-
-    def finish(self, args, result):
-        signature = tuple((tuple(a.shape), str(a.dtype)) for a in args)
-        return self.resolved[signature].finish(args, result)
-
 
 @dataclass(frozen=True)
-class _Decided:
-    """A solve-bearing response program keyed on the Dyson LU plan's decision.
-
-    The room enters the HLO only through ``Plan.decision`` (backend, route, rounds) and
-    the unified byte-driven local-batch check. Every solve in these bodies takes ``(b, n, n)``
-    operands at the face, ``b`` the leading extent of operand 1, so each call signature takes
-    the variant cached on ``(builder, name, signature, route_key)``, built with this room's
-    plan on a miss and only ever traced on that signature: a room that moves without moving
-    the decision lowers and compiles nothing again (COMPILEAUDIT 2026-10-05 rule 4).
-    """
+class _Decided(_RoutedProgramMixin):
+    """A solve-bearing response program keyed on the Dyson LU plan's decision."""
     builder: tuple
     name: str
     ledger: object = field(compare=False, repr=False)
@@ -260,14 +250,10 @@ class _Decided:
             use_local_batch, reason = lu.admits_local_batch(
                 ws_local, nb=nb, n=n, dtype=x.dtype, room=room)
         Plan.record_routing_decision(
-            stage="bank.dispatch.sample_dyson",
-            op=self.name,
-            shape=f"({nb}, {n}, {n}) {x.dtype}",
-            workspace_bytes=ws_local,
-            room_bytes=room,
+            stage="bank.dispatch.sample_dyson", op=self.name, shape=f"({nb}, {n}, {n}) {x.dtype}",
+            workspace_bytes=ws_local, room_bytes=room,
             route="local-batch" if use_local_batch else "distributed-face",
-            reason=reason,
-            platform=mesh_platform(mesh),
+            reason=reason, platform=mesh_platform(mesh),
         )
         signature = tuple((tuple(a.shape), str(a.dtype)) for a in args)
         route_key = ("local_batch", dec) if use_local_batch else dec
@@ -283,16 +269,6 @@ class _Decided:
         program = _VARIANTS[key]
         self.resolved[signature] = program
         return program
-
-    def __call__(self, *args):
-        return self.resolve(*args)(*args)
-
-    def lower(self, *args):
-        return self.resolve(*args).lower(*args)
-
-    def finish(self, args, result):
-        signature = tuple((tuple(a.shape), str(a.dtype)) for a in args)
-        return self.resolved[signature].finish(args, result)
 
 
 def _dyson_plan(mesh_xy, n, backend, route, room):
@@ -358,30 +334,15 @@ def _response_programs(mesh_xy, n, backend, route, pref, ordered, volume):
     def bodies(solve, _mm=mm):
         """The solve-bearing bodies over ``solve`` and ``_mm``: name -> (body, inputs, outputs,
         resident, layout, donate)."""
-        def _cong(h, a):
-            return congruence(h, a, _mm=_mm)
-
-        def _deriv(w, dchi_raw):
-            return derivative(w, dchi_raw, _mm=_mm)
+        from .w_isdf import dyson_sym_pair, dyson_sym_wc
 
         def wc(h, chi_raw):
-            # Wc = H X (I-X)^-1 H = H (I-X)^-1 X H: X is the right-hand side the LU
-            # overwrites, so no identity right-hand side is held and no product follows it
-            # (not H ((I-X)^-1 - I) H: that cancels to eps/||X|| as X -> 0).
-            x = pref * _cong(h, chi_raw)
-            identity = jnp.broadcast_to(jnp.eye(n, dtype=h.dtype), x.shape)
-            return _cong(h, solve(identity - x, x))
+            return dyson_sym_wc(h, chi_raw, n=n, pref=pref, mm=_mm, solve=solve)
 
         def pair(h, chi_raw, dchi_raw):
-            value = wc(h, chi_raw)
-            return value, _deriv(value + _mm(h, h), dchi_raw)
+            return dyson_sym_pair(h, chi_raw, dchi_raw, n=n, pref=pref, mm=_mm, solve=solve)
 
         if volume is None:
-            # Local: one sample's value and slope in one program, the roots H laid out
-            # once for every sample (no exchange), and a 'batch' consumer takes both outputs
-            # without the exchange back. On the face, value then slope (two programs, the
-            # same products): dχ/ds is not live beside the value's LU and first GEMMs.
-            # The χ rows are donated (fresh rows of the carry).
             resident = (0,) if backend == "off" else ()
             out = {"value": (wc, 2, 1, (), "face", (1,))}
             for layout in (("face", "batch") if backend == "off" else ()):
@@ -389,7 +350,6 @@ def _response_programs(mesh_xy, n, backend, route, pref, ordered, volume):
             return out
 
         def infinity(v, contact):
-            # chi(z)=chi_param(z)-contact, so W_inf=(I+V contact)^-1 V.
             identity = jnp.broadcast_to(jnp.eye(n, dtype=v.dtype), v.shape)
             return solve(identity + _mm(v, jnp.broadcast_to(volume * contact, v.shape)), v.copy())
 
@@ -399,15 +359,10 @@ def _response_programs(mesh_xy, n, backend, route, pref, ordered, volume):
             return solve(identity - _mm(v, chi), v.copy()) - v
 
         def photon_pair(v, chi_raw, dchi_raw, contact, constant):
-            # The split routines' order: Wc = (W - V) - (W_inf - V), and the
-            # slope reads W = (Wc + (W_inf - V)) + V.
             value = w_minus_v(v, chi_raw, contact) - constant
-            return value, _deriv((value + constant) + v, dchi_raw)
+            return value, derivative((value + constant) + v, dchi_raw, _mm=_mm)
 
         def photon_moments(v, a0, a1, o0, o1, contact):
-            # W=W_inf + sum C_k/z^k. Dyson recurrence
-            # C_k=W_inf [chi_k W_inf + sum_{i=1}^{k-1} chi_i C_(k-i)].
-            # Bare coefficients are already physically scaled.
             winf = infinity(v, contact)
             coefficients = (o0, a0, o1, a1)
             result = []
@@ -435,9 +390,6 @@ def _response_programs(mesh_xy, n, backend, route, pref, ordered, volume):
     names = tuple(bodies(None))
 
     if volume is None:
-        def _slope_body(_mm):
-            return lambda h, wc, dchi_raw: derivative(wc + _mm(h, h), dchi_raw, _mm=_mm)
-
         def _moments_body(_mm):
             def _fn(h, a0, a1):
                 b0 = congruence(h, a0, _mm=_mm)
@@ -446,54 +398,40 @@ def _response_programs(mesh_xy, n, backend, route, pref, ordered, volume):
                         0.5 * congruence(h, b1 + _mm(b0, b0), _mm=_mm))
             return _fn
 
-        slope = program(3, donate=(2,))(_slope_body(mm))
-        moments = program(3, 2, donate=(1, 2))(_moments_body(mm))
-        if ordered:
-            # chi_scaled = o0/z + a0/z^2 + o1/z^3 + a1/z^4 with no time-reversal or reality
-            # assumption; X_k = H chi_k H and Wc = H X (I-X)^-1 H. Coefficients C1..C4 of
-            # 1/z..1/z^4 keep every X1 cross term (o0 vanishes only in a complete basis), by
-            # the Dyson recurrence C_k = X_k + sum_(i<k) X_i C_(k-i) (the photon moments'
-            # form): 6 products, not 12 of the expanded series. M_k = C_(k+1)/2 (the
-            # constructor's convention); with o0=o1=0 the even pair reduces to the incumbent
-            # M1/M3 exactly. One program per step (:func:`ordered_moments`), each result in a
-            # consumed operand's face: in one program XLA held the independent products side
-            # by side (17 faces of temporaries at n 30000, P16, compiled on XLA:CPU).
-            moments = SimpleNamespace(
-                term=program(2, donate=(1,))(lambda h, chi: congruence(h, chi)),
-                add_product=program(3)(lambda c, x, y: c + mm(x, y)),
-                accumulate=program(3, donate=(0,))(lambda c, x, y: c + mm(x, y)),
-                half_term=program(2, donate=(1,))(lambda h, c: 0.5 * congruence(h, c)))
-        _nosolve_face = {
-            "slope": slope,
-            "moments": moments if not ordered else None,
-            "term": moments.term if ordered else None,
-            "add_product": moments.add_product if ordered else None,
-            "accumulate": moments.accumulate if ordered else None,
-            "half_term": moments.half_term if ordered else None,
-        }
-        _nosolve_local_builders = {
-            "slope": lambda: _LocalDysonVariant(local_batch(_slope_body(mm_local), mesh_xy, out_layout="face")),
-            "moments": lambda: _LocalDysonVariant(local_batch(_moments_body(mm_local), mesh_xy, out_layout="face")),
-            "term": lambda: _LocalDysonVariant(local_batch(lambda h, chi: congruence(h, chi, _mm=mm_local), mesh_xy, out_layout="face")),
-            "add_product": lambda: _LocalDysonVariant(local_batch(lambda c, x, y: c + mm_local(x, y), mesh_xy, out_layout="face")),
-            "accumulate": lambda: _LocalDysonVariant(local_batch(lambda c, x, y: c + mm_local(x, y), mesh_xy, out_layout="face")),
-            "half_term": lambda: _LocalDysonVariant(local_batch(lambda h, c: 0.5 * congruence(h, c, _mm=mm_local), mesh_xy, out_layout="face")),
+        _nosolve_specs = {
+            "slope": (lambda _mm: lambda h, wc, dchi_raw: derivative(wc + _mm(h, h), dchi_raw, _mm=_mm), 3, 1, (2,)),
+            "moments": (_moments_body, 3, 2, (1, 2)),
+            "term": (lambda _mm: lambda h, chi: congruence(h, chi, _mm=_mm), 2, 1, (1,)),
+            "add_product": (lambda _mm: lambda c, x, y: c + _mm(x, y), 3, 1, ()),
+            "accumulate": (lambda _mm: lambda c, x, y: c + _mm(x, y), 3, 1, (0,)),
+            "half_term": (lambda _mm: lambda h, c: 0.5 * congruence(h, c, _mm=_mm), 2, 1, (1,)),
         }
     else:
-        def _photon_slope_body(_mm):
-            return lambda v, wc, dchi_raw: derivative(wc + v, dchi_raw, _mm=_mm)
-
-        slope = program(3)(_photon_slope_body(mm))
-        moments = None
-        _nosolve_face = {"slope": slope}
-        _nosolve_local_builders = {
-            "slope": lambda: _LocalDysonVariant(local_batch(_photon_slope_body(mm_local), mesh_xy, out_layout="face")),
+        _nosolve_specs = {
+            "slope": (lambda _mm: lambda v, wc, dchi_raw: derivative(wc + v, dchi_raw, _mm=_mm), 3, 1, ()),
         }
+
+    _nosolve_face = {}
+
+    def _face_nosolve(name):
+        if name not in _nosolve_face:
+            fn_factory, nin, nout, donate = _nosolve_specs[name]
+            _nosolve_face[name] = program(nin, nout, donate=donate)(fn_factory(mm))
+        return _nosolve_face[name]
+
+    slope = _face_nosolve("slope")
+    if volume is not None:
+        moments = None
+    elif ordered:
+        moments = SimpleNamespace(**{
+            k: _face_nosolve(k) for k in ("term", "add_product", "accumulate", "half_term")})
+    else:
+        moments = _face_nosolve("moments")
 
     def nosolve_for(name, use_local: bool):
         if use_local:
-            return _nosolve_local_builders[name]()
-        return _nosolve_face[name]
+            return _LocalDysonVariant(local_batch(_nosolve_specs[name][0](mm_local), mesh_xy, out_layout="face"))
+        return _face_nosolve(name)
 
     def bind(ledger):
         # Configuration only: the actual operand batch and live room own the
@@ -1308,120 +1246,14 @@ def _charge_moment_kernel(
     return kernel, (wfns.green_parent.psi_mun, wfns.green_parent.psi_nmu), plan
 
 
-def _charge_moment_fullk_kernel(wfns, meta, *, mesh_xy, q_ids, ordered):
-    """Cached 8-unique-G full-k charge moment program (when ``wfns.green_parent is None``)."""
-    from ffi import ffi_dial_key
-    from common.fft_helpers import kconv_backend, make_flat_k_fftn
-    from common.wfn_layout import psi_specs
-    from distrib_la import gemm_plan
-    from .greens_function_kernel import build_G_tau
-    from .wavefunction_bundle import CHI_Q_SPEC, G_FFT7D_SPEC, G_FLATK_SPEC
-
-    kgrid = (int(meta.nkx), int(meta.nky), int(meta.nkz))
-    nk = int(np.prod(kgrid))
-    nb_full = int(wfns.slices.nb_full)
-    n_rmu = int(meta.mu_basis.n_packed)
-    ns = int(meta.nspinor)
-    ordered = bool(ordered)
-    selected_q = tuple(int(q) for q in q_ids)
-    key = ("charge_moments_8g_fullk", mesh_xy, kgrid, (nk, nb_full, n_rmu, ns),
-           wfns.layout, selected_q, ordered, ffi_dial_key(), kconv_backend(mesh_xy, kgrid))
-    kernel = _STREAM_KERNELS.get(key)
-    if kernel is not None:
-        return kernel
-
-    def negate(rows):
-        coords = np.unravel_index(np.asarray(rows), kgrid)
-        return tuple(int(i) for i in np.ravel_multi_index(
-            tuple((-c) % n for c, n in zip(coords, kgrid)), kgrid))
-
-    gather_q_arr = np.asarray(negate(selected_q) if ordered else selected_q, np.int32)
-    G_fftn = make_flat_k_fftn(mesh_xy, kgrid, G_FFT7D_SPEC, norm="ortho")
-    chi_fftn = make_flat_k_fftn(mesh_xy, kgrid, CHI_Q_SPEC, norm="ortho")
-    g_plan = gemm_plan(mesh_xy, m=n_rmu * ns, k=nb_full, n=n_rmu * ns,
-                       nq=nk, dtype=jnp.complex128, layout=wfns.layout, warmup=False)
-    PSI_NMU_SPEC, PSI_MUN_SPEC = psi_specs(wfns.layout)
-    G_shard = NamedSharding(mesh_xy, G_FLATK_SPEC)
-    selected_shard = NamedSharding(mesh_xy, P(None, None, "x", "y"))
-    rep3 = NamedSharding(mesh_xy, P(None, None, None))
-    rep2 = NamedSharding(mesh_xy, P(None, None))
-    rep0 = NamedSharding(mesh_xy, P())
-
-    @partial(
-        jax.jit,
-        in_shardings=(
-            NamedSharding(mesh_xy, PSI_MUN_SPEC),
-            NamedSharding(mesh_xy, PSI_NMU_SPEC),
-            rep2, rep3, rep3, rep0,
-        ),
-        out_shardings=selected_shard,
-    )
-    def integrate(psi_mun, psi_nmu, enk_full, wf_stack, wu_stack, pref):
-        def green_R(weight):
-            g = build_G_tau(
-                psi_mun, psi_nmu, enk_full, jnp.float64(0.0),
-                e_ref=jnp.float64(0.0), band_weight=weight,
-                layout=wfns.layout, gemm=g_plan, real_weights=True)
-            if not ordered:
-                g = jnp.conj(g)
-            return G_fftn(jax.lax.with_sharding_constraint(g, G_shard))
-
-        Gf_R = [green_R(wf_stack[a]) for a in range(4)]
-
-        def corr(gu_R, a):
-            return jnp.einsum("Rmanb,Rmanb->Rmn", gu_R, jnp.conj(Gf_R[a]))
-
-        Gf_R, wu_b0 = jax.lax.optimization_barrier((Gf_R, wu_stack[0]))
-        Gu0 = green_R(wu_b0)
-        acc_a0 = (-2.0 * pref) * jnp.real(corr(Gu0, 1))
-        acc_a1 = (-2.0 * pref) * jnp.real(corr(Gu0, 3))
-        acc_o0 = (2.0 * pref) * jnp.imag(corr(Gu0, 0)) if ordered else None
-        acc_o1 = (2.0 * pref) * jnp.imag(corr(Gu0, 2)) if ordered else None
-
-        acc_a0, acc_a1, acc_o1, wu_b1 = jax.lax.optimization_barrier(
-            (acc_a0, acc_a1, acc_o1, wu_stack[1]))
-        Gu1 = green_R(wu_b1)
-        acc_a0 = acc_a0 + (2.0 * pref) * jnp.real(corr(Gu1, 0))
-        acc_a1 = acc_a1 + (6.0 * pref) * jnp.real(corr(Gu1, 2))
-        if ordered:
-            acc_o1 = acc_o1 + (-4.0 * pref) * jnp.imag(corr(Gu1, 1))
-
-        acc_a1, acc_o1, wu_b2 = jax.lax.optimization_barrier(
-            (acc_a1, acc_o1, wu_stack[2]))
-        Gu2 = green_R(wu_b2)
-        acc_a1 = acc_a1 + (-6.0 * pref) * jnp.real(corr(Gu2, 1))
-        if ordered:
-            acc_o1 = acc_o1 + (2.0 * pref) * jnp.imag(corr(Gu2, 0))
-
-        acc_a1, wu_b3 = jax.lax.optimization_barrier((acc_a1, wu_stack[3]))
-        Gu3 = green_R(wu_b3)
-        acc_a1 = acc_a1 + (2.0 * pref) * jnp.real(corr(Gu3, 0))
-
-        gq = jnp.asarray(gather_q_arr)
-        a0_q = jnp.take(chi_fftn(acc_a0.astype(jnp.complex128)), gq, axis=0)
-        a1_q = jnp.take(chi_fftn(acc_a1.astype(jnp.complex128)), gq, axis=0)
-        if ordered:
-            o0_q = 1j * jnp.take(chi_fftn(acc_o0.astype(jnp.complex128)), gq, axis=0)
-            o1_q = 1j * jnp.take(chi_fftn(acc_o1.astype(jnp.complex128)), gq, axis=0)
-            return jnp.stack((a0_q, a1_q, o0_q, o1_q))
-        return jnp.stack((a0_q, a1_q))
-
-    _STREAM_KERNELS[key] = integrate
-    return integrate
-
-
 def exact_bare_moments(wfns, meta, *, mesh_xy, q_ids, execute, ordered=False,
                        vertex=None, first_pair_only=False):
     """Compute A0/A1 (and O0/O1 when ordered) of scaled chi=A0/s+A1/s^2.
 
-    The binomial coefficients expand ``(E_u-E_f)`` and its cube (and powers 0, 2
-    for ordered banks). For charge carriers (``vertex is None``), all 6 (or 10)
-    moment correlations are evaluated from ONLY the 8 unique real-weighted t=0
-    Greens ``G^f_{0..3}`` and ``G^u_{0..3}`` (``real_weights=True``, eliminating
-    antiunitary partner GEMMs) with 2 (or 3-4) forward FFTs instead of 12-20
-    Green builds and 6-10 forward FFTs. ``execute`` admits compiled aggregate
-    memory before calling each kernel and records its timing. Returned moments
-    are face-sharded ``[b,mu_p,mu_p]``.
+    For parent-backed charge carriers (``vertex is None`` and ``wfns.green_parent is not None``),
+    all 6 (or 10) moment correlations reuse ONLY the 8 unique real-weighted t=0 Greens.
+    Other carriers (photon vertex, ``first_pair_only``, or full-k) route through
+    :func:`response_stream`.  Returned moments are face-sharded ``[b,mu_p,mu_p]``.
     """
     from file_io.tangential_store import charge_representation
     from .w_isdf import _w_solve_pref_scalar
@@ -1434,7 +1266,8 @@ def exact_bare_moments(wfns, meta, *, mesh_xy, q_ids, execute, ordered=False,
     pref = _w_solve_pref_scalar(meta)
     n_out = 4 if ordered else 2
 
-    if not first_pair_only and vertex is None and charge_representation(meta):
+    if (not first_pair_only and vertex is None
+            and charge_representation(meta) and wfns.green_parent is not None):
         wf_stack = stream_weights(wfns, np.stack([f * erel**a for a in range(4)]),
                                   mesh_xy, dtype=np.float64)
         wu_stack = stream_weights(wfns, np.stack([u * erel**b for b in range(4)]),
@@ -1442,27 +1275,14 @@ def exact_bare_moments(wfns, meta, *, mesh_xy, q_ids, execute, ordered=False,
         from common.collectives import device_put_process_local
         pref_d = device_put_process_local(
             np.asarray(pref, dtype=np.float64), NamedSharding(mesh_xy, P()))
-        if wfns.green_parent is not None:
-            band_ranges = _moment_band_ranges(f, u)
-            kernel, fixed, _ = _charge_moment_kernel(
-                wfns, meta, mesh_xy=mesh_xy, q_ids=tuple(q_ids), ordered=ordered,
-                band_ranges=band_ranges, stream_pass=False)
-            raw = execute(kernel, (*fixed, wf_stack, wu_stack, pref_d),
-                          "moment_correlation",
-                          runtime_bytes=_stream_scratch(wfns, meta, mesh_xy, None))
-            return (*(raw[o] for o in range(n_out)), census)
-        from runtime.tiles import TILE_BYTES
-        px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
-        nk = int(meta.nk_tot)
-        n_mu = int(meta.mu_basis.n_packed)
-        ns = int(meta.nspinor)
-        if 4 * 16 * nk * (n_mu // px) * (n_mu // py) * ns * ns <= int(TILE_BYTES):
-            kernel = _charge_moment_fullk_kernel(
-                wfns, meta, mesh_xy=mesh_xy, q_ids=tuple(q_ids), ordered=ordered)
-            raw = execute(kernel, (wfns.psi_mun, wfns.psi_nmu, wfns.enk,
-                                   wf_stack, wu_stack, pref_d),
-                          "moment_correlation", runtime_bytes=0)
-            return (*(raw[o] for o in range(n_out)), census)
+        band_ranges = _moment_band_ranges(f, u)
+        kernel, fixed, _ = _charge_moment_kernel(
+            wfns, meta, mesh_xy=mesh_xy, q_ids=tuple(q_ids), ordered=ordered,
+            band_ranges=band_ranges, stream_pass=False)
+        raw = execute(kernel, (*fixed, wf_stack, wu_stack, pref_d),
+                      "moment_correlation",
+                      runtime_bytes=_stream_scratch(wfns, meta, mesh_xy, None))
+        return (*(raw[o] for o in range(n_out)), census)
 
     kernel, fixed = response_stream(wfns, meta, mesh_xy=mesh_xy,
                                     q_ids=q_ids, n_outputs=1, ordered=ordered,
@@ -2672,23 +2492,16 @@ def streamed_moment_totals(wfns, meta, *, mesh_xy, qids, width, execute, ordered
                            vertex=None):
     """Every parent's exact-moment totals from one pass of the row-pass engine, or ``None``.
 
-    For charge carriers (``vertex is None``), every pass reuses ONLY the 8 unique
-    real-weighted t=0 parent Greens ``G^f_{0..3}`` and ``G^u_{0..3}`` (``real_weights=True``,
-    zero antiunitary partner GEMMs), accumulating the disjoint binomial pairs into
-    float64 even-moment accumulators (``complete=True``) and complex128 odd-moment
-    accumulators before 2 (or 3-4) forward FFTs instead of 12-20 Green builds and
-    6-10 forward FFTs. For the four-current stream (``vertex``), each correlation of
-    :data:`EVEN_MOMENT_TERMS` and :data:`ODD_MOMENT_TERMS` runs as a direct node at
-    t = 0 across its family pairs' passes. Each finished pass goes to a
-    :class:`file_io.slab_io.StreamedBank` whose outputs are the totals of one q batch
-    of ``width`` parents, so a batch's totals are read back as one run. Returns
-    ``(bank, finish)`` (``finish`` takes a read run to the canonical photon order;
-    ``None`` for charge), or ``None`` without the engine (mathdx mode 11 from raw
-    parents) or when the store cannot be reserved.
+    Charge carriers (``vertex is None``) reuse the 8 unique real-weighted t=0 parent Greens;
+    four-current streams (``vertex``) run each correlation directly across its family pairs'
+    passes.  Returns ``(bank_or_direct, finish)`` or ``None`` when unavailable/unfit.
     """
+    from common.collectives import device_put_process_local
     from common.gpu_utils import host_bytes_per_process
     from file_io.slab_io import StreamedBank
+    from lxkit import memory
     from .w_isdf import _w_solve_pref_scalar
+
     energy, f, u, reference, _ = response_weights(wfns, meta)
     erel, pref = energy - reference, _w_solve_pref_scalar(meta)
     totals = ([(terms, -1j) for terms in EVEN_MOMENT_TERMS]
@@ -2696,6 +2509,58 @@ def streamed_moment_totals(wfns, meta, *, mesh_xy, qids, width, execute, ordered
     n_out, nq = len(totals), len(qids)
     n_batch = -(-nq // int(width))
     n_nodes = sum(len(terms) for terms, _ in totals)
+    ledger = meta.tangential_capacity
+    scratch = _stream_scratch(wfns, meta, mesh_xy, vertex)
+    cached = getattr(meta, "_last_direct_stream", None)
+    can_reuse = (cached is not None and not cached["streamed"] and n_batch == 1
+                 and cached["vertex"] is vertex and cached["ordered"] == ordered
+                 and cached["q_ids"] == tuple(qids))
+
+    def _run_device_reuse(carry_bytes, run_fn, *, passes_count, extra=None):
+        live = ledger.live_stages
+        carries, _ = _reserve(meta, "moment_pass_carry", 0, carry_bytes, book=False)
+        ledger.live_stages = live + (carries,)
+        memory.book(memory.priced(carry_bytes, "moment direct device carry", increment=True))
+        carry = run_fn()
+        ledger.live_stages = live
+        receipt["correlation_count"] += n_nodes
+        receipt["moment_stream"] = dict(
+            residence="device_reuse", passes=passes_count, nodes=n_nodes,
+            q_batches=1, width=int(width), **(extra or {}))
+        return _DirectMomentCarrier(carry, n_out, nq), None
+
+    def _run_streamed_bank(seg_list, tile_shape, common, tail, pass_builder, *, finish, extra=None):
+        nbytes = n_batch * n_out * 16 * int(width) * sum(r * c for r, c, _ in seg_list)
+        bank = StreamedBank(
+            mesh_xy, root=root, label="moments",
+            kind="host" if nbytes <= host_bytes_per_process() // 2 else "file",
+            n_out=n_batch * n_out, q=int(width), segments=seg_list, tile=tile_shape)
+        if not bank.fits:
+            return None
+        order = _moment_batch_major(mesh_xy, n_out, int(width), n_batch)
+        outputs = [(r, r) for r in range(n_batch * n_out)]
+        live = ledger.live_stages
+        in_flight = (bank.in_flight * 2 * n_batch * int(width) * n_out * 16
+                     * max(r * c for r, c, _ in seg_list))
+        carries, _ = _reserve(meta, "moment_pass_carry", 0, in_flight, book=False)
+        ledger.live_stages = live + (carries,)
+        memory.book(memory.priced(
+            in_flight, "moment passes in flight (carry and its batch-major copy)",
+            increment=True))
+        passes = _passes_ahead(bank.shapes, (n_out, nq), mesh_xy, common, tail, pass_builder)
+        for p, (k_p, fix_p, shape) in enumerate(passes):
+            carry = _group_zeros(mesh_xy, shape)
+            carry = execute(k_p, common + tuple(fix_p) + tail + (carry, jnp.int32(p)),
+                            "moment_correlation", runtime_bytes=scratch)
+            bank.put(p, order(carry), outputs)
+            del carry
+        bank.commit()
+        ledger.live_stages = live
+        receipt["correlation_count"] += n_nodes
+        receipt["moment_stream"] = dict(
+            bank.receipt(), passes=len(bank.shapes), nodes=n_nodes,
+            q_batches=n_batch, width=int(width), **(extra or {}))
+        return bank, finish
 
     if vertex is None:
         from file_io.tangential_store import charge_representation
@@ -2708,99 +2573,39 @@ def streamed_moment_totals(wfns, meta, *, mesh_xy, qids, width, execute, ordered
         px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
         n_dim = int(meta.mu_basis.n_packed)
         band_ranges = _moment_band_ranges(f, u)
-        wf_stack = stream_weights(wfns, np.stack([f * erel**a for a in range(4)]),
-                                  mesh_xy, dtype=np.float64)
-        wu_stack = stream_weights(wfns, np.stack([u * erel**b for b in range(4)]),
-                                  mesh_xy, dtype=np.float64)
-        from common.collectives import device_put_process_local
-        rep0 = NamedSharding(mesh_xy, P())
-        pref_d = device_put_process_local(np.asarray(pref, np.float64), rep0)
-        scratch = _stream_scratch(wfns, meta, mesh_xy, None)
-        ledger = meta.tangential_capacity
-
-        cached = getattr(meta, "_last_direct_stream", None)
-        if (cached is not None and not cached["streamed"] and n_batch == 1
-                and cached["vertex"] is None and cached["ordered"] == ordered
-                and cached["q_ids"] == tuple(qids)):
+        tail = (
+            stream_weights(wfns, np.stack([f * erel**a for a in range(4)]), mesh_xy, dtype=np.float64),
+            stream_weights(wfns, np.stack([u * erel**b for b in range(4)]), mesh_xy, dtype=np.float64),
+            device_put_process_local(np.asarray(pref, np.float64), NamedSharding(mesh_xy, P())),
+        )
+        if can_reuse:
             carry_bytes = n_out * nq * (16 * n_dim * n_dim // mesh_xy.size)
             if carry_bytes <= ledger.room_bytes_per_rank(ledger.live_stages):
                 kernel, fixed, _ = _charge_moment_kernel(
                     wfns, meta, mesh_xy=mesh_xy, q_ids=tuple(qids), ordered=ordered,
                     band_ranges=band_ranges, stream_pass=False)
-                live = ledger.live_stages
-                carries, _ = _reserve(meta, "moment_pass_carry", 0, carry_bytes, book=False)
-                ledger.live_stages = live + (carries,)
-                from lxkit import memory
-                memory.book(memory.priced(carry_bytes, "moment direct device carry",
-                                          increment=True))
-                carry = execute(kernel, (*fixed, wf_stack, wu_stack, pref_d),
-                                "moment_correlation", runtime_bytes=scratch)
-                ledger.live_stages = live
-                receipt["correlation_count"] += n_nodes
-                receipt["moment_stream"] = dict(
-                    residence="device_reuse", passes=len(plan.passes), nodes=n_nodes,
-                    unique_greens=8, q_batches=1, width=int(width))
-                return _DirectMomentCarrier(carry, n_out, nq), None
-
-        seg_list = tuple(segment_blocks(plan, p, n_dim // py)[1:]
-                         for p in range(len(plan.passes)))
-        nbytes = n_batch * n_out * 16 * int(width) * sum(r * c for r, c, _ in seg_list)
-        bank = StreamedBank(
-            mesh_xy, root=root, label="moments",
-            kind="host" if nbytes <= host_bytes_per_process() // 2 else "file",
-            n_out=n_batch * n_out, q=int(width), segments=seg_list,
-            tile=(n_dim // px, n_dim // py))
-        if not bank.fits:
-            return None
-        order = _moment_batch_major(mesh_xy, n_out, int(width), n_batch)
-        outputs = [(r, r) for r in range(n_batch * n_out)]
-        live = ledger.live_stages
-        in_flight = (bank.in_flight * 2 * n_batch * int(width) * n_out * 16
-                     * max(r * c for r, c, _ in seg_list))
-        carries, _ = _reserve(meta, "moment_pass_carry", 0, in_flight, book=False)
-        ledger.live_stages = live + (carries,)
-        from lxkit import memory
-        memory.book(memory.priced(
-            in_flight, "moment passes in flight (carry and its batch-major copy)",
-            increment=True))
+                return _run_device_reuse(
+                    carry_bytes,
+                    lambda: execute(kernel, (*fixed, *tail), "moment_correlation", runtime_bytes=scratch),
+                    passes_count=len(plan.passes), extra=dict(unique_greens=8))
+        seg_list = tuple(segment_blocks(plan, p, n_dim // py)[1:] for p in range(len(plan.passes)))
         kernel, fixed, _ = _charge_moment_kernel(
             wfns, meta, mesh_xy=mesh_xy, q_ids=tuple(qids), ordered=ordered,
             band_ranges=band_ranges, stream_pass=True)
-        tail = (wf_stack, wu_stack, pref_d)
-        passes = _passes_ahead(bank.shapes, (n_out, nq), mesh_xy, (), tail,
-                               lambda _p: (kernel, fixed))
-        for p, (k_p, fix_p, shape) in enumerate(passes):
-            carry = _group_zeros(mesh_xy, shape)
-            carry = execute(k_p, tuple(fix_p) + tail + (carry, jnp.int32(p)),
-                            "moment_correlation", runtime_bytes=scratch)
-            bank.put(p, order(carry), outputs)
-            del carry
-        bank.commit()
-        ledger.live_stages = live
-        receipt["correlation_count"] += n_nodes
-        receipt["moment_stream"] = dict(
-            bank.receipt(), passes=len(bank.shapes), nodes=n_nodes,
-            unique_greens=8, q_batches=n_batch, width=int(width))
-        return bank, None
+        return _run_streamed_bank(
+            seg_list, (n_dim // px, n_dim // py), (), tail,
+            lambda _p: (kernel, fixed), finish=None, extra=dict(unique_greens=8))
 
     segments = stream_segments(wfns, meta, mesh_xy, len(qids), vertex)
     if segments is None:
         return None
-    # Reuse the direct-stream executable already compiled by produce_sample_bank
-    # when all parents fit in one device carry and the exact moment band support
-    # lies inside its compiled band_ranges (eliminates a second jit(integrate)
-    # compile and the StreamedBank pack/checksum/unpack/split compiles).
-    cached = getattr(meta, "_last_direct_stream", None)
-    if (cached is not None and not cached["streamed"] and n_batch == 1
-            and cached["vertex"] is vertex and cached["ordered"] == ordered
-            and cached["q_ids"] == tuple(qids) and cached["n_outputs"] >= n_out):
+    if can_reuse and cached["n_outputs"] >= n_out:
         from .greens_function_kernel import _phase_band_interval
         lo_b, hi_b = _phase_band_interval(np.stack((np.asarray(f), np.asarray(u))))
         mom_ranges = tuple((int(lo.min()), int(hi.max())) for lo, hi in zip(lo_b, hi_b))
         cbr = cached["band_ranges"]
-        n_dim = meta.mu_basis.n_packed if vertex is None else vertex.n
+        n_dim = vertex.n
         carry_bytes = cached["n_outputs"] * nq * (16 * n_dim * n_dim // mesh_xy.size)
-        ledger = meta.tangential_capacity
         if ((cbr is None or all(a >= c and b <= d for (a, b), (c, d) in zip(mom_ranges, cbr)))
                 and carry_bytes <= ledger.room_bytes_per_rank(ledger.live_stages)):
             import minimax
@@ -2815,7 +2620,6 @@ def streamed_moment_totals(wfns, meta, *, mesh_xy, qids, width, execute, ordered
                     weights[0, o, idx] = scale * pref * c
                     weights[1, o, idx] = -scale * pref * c
                     idx += 1
-            n_nodes = idx
             times_d, weights_d, refs_d, poly_d = _direct_placed(
                 mesh_xy, np.zeros(cap, np.complex128), weights,
                 np.asarray([reference, reference], np.float64), poly)
@@ -2825,20 +2629,12 @@ def streamed_moment_totals(wfns, meta, *, mesh_xy, qids, width, execute, ordered
                 wfns, meta, mesh_xy=mesh_xy, q_ids=tuple(qids), n_outputs=cached["n_outputs"],
                 pair_mode="direct", bank_carry=True, ordered=ordered, vertex=vertex,
                 band_ranges=cbr, node_poly=True)
-            scratch = _stream_scratch(wfns, meta, mesh_xy, vertex)
-            live = ledger.live_stages
-            carries, _ = _reserve(meta, "moment_pass_carry", 0, carry_bytes, book=False)
-            ledger.live_stages = live + (carries,)
-            from lxkit import memory
-            memory.book(memory.priced(carry_bytes, "moment direct device carry", increment=True))
-            carry = _group_zeros(mesh_xy, (cached["n_outputs"], nq, n_dim, n_dim))
-            carry = execute(kernel, (times_d, weights_d) + tuple(fixed) + tail + (carry,),
-                            "moment_correlation", runtime_bytes=scratch)
-            ledger.live_stages = live
-            receipt["correlation_count"] += n_nodes
-            receipt["moment_stream"] = dict(residence="device_reuse", passes=1, nodes=n_nodes,
-                                            q_batches=1, width=int(width))
-            return _DirectMomentCarrier(carry, n_out, nq), None
+            return _run_device_reuse(
+                carry_bytes,
+                lambda: execute(kernel, (times_d, weights_d) + tuple(fixed) + tail
+                                + (_group_zeros(mesh_xy, (cached["n_outputs"], nq, n_dim, n_dim)),),
+                                "moment_correlation", runtime_bytes=scratch),
+                passes_count=1)
 
     lower, upper, columns = [], [], []
     for o, (terms, scale) in enumerate(totals):
@@ -2848,49 +2644,18 @@ def streamed_moment_totals(wfns, meta, *, mesh_xy, qids, width, execute, ordered
             column = np.zeros((2, len(totals)), np.complex128)
             column[:, o] = scale * pref * c * np.asarray([1., -1.])
             columns.append(column)
-    n_nodes = len(columns)
-    nbytes = n_batch * n_out * 16 * int(width) * sum(r * c for r, c, _ in segments[0])
-    bank = StreamedBank(mesh_xy, root=root, label="moments",
-                        kind="host" if nbytes <= host_bytes_per_process() // 2 else "file",
-                        n_out=n_batch * n_out, q=int(width), segments=segments[0], tile=segments[1])
-    if not bank.fits:
-        return None
-    from common.collectives import device_put_process_local
     rep1, rep0 = NamedSharding(mesh_xy, P(None)), NamedSharding(mesh_xy, P())
     common = (device_put_process_local(np.zeros(n_nodes, np.complex128), rep1),
               device_put_process_local(np.ascontiguousarray(np.stack(columns, axis=-1)), rep0))
     tail = (stream_weights(wfns, np.stack(lower), mesh_xy, dtype=np.complex128),
             stream_weights(wfns, np.stack(upper), mesh_xy, dtype=np.complex128),
             device_put_process_local(np.asarray([reference, reference], np.float64), rep0))
-    scratch = _stream_scratch(wfns, meta, mesh_xy, vertex)
-    order = _moment_batch_major(mesh_xy, n_out, int(width), n_batch)
-    outputs = [(r, r) for r in range(n_batch * n_out)]
-    # The passes being drained stay live beside every correlation's admission.
-    ledger = meta.tangential_capacity
-    live = ledger.live_stages
-    in_flight = bank.in_flight * 2 * n_batch * int(width) * n_out * 16 * max(r * c for r, c, _ in segments[0])
-    carries, _ = _reserve(meta, "moment_pass_carry", 0, in_flight, book=False)
-    ledger.live_stages = live + (carries,)
-    # The stream's own price: what it holds now (bank, weights, scratch: measured) and the
-    # passes in flight; each pass's dispatch is priced by its program (bank.dispatch).
-    from lxkit import memory
-    memory.book(memory.priced(in_flight, "moment passes in flight (carry and its batch-major copy)",
-                              increment=True))
-    passes = _passes_ahead(bank.shapes, (n_out, nq), mesh_xy, common, tail, lambda p: response_stream(
-        wfns, meta, mesh_xy=mesh_xy, q_ids=tuple(qids), n_outputs=n_out, pair_mode="direct",
-        bank_carry=True, ordered=ordered, vertex=vertex, stream_pass=p))
-    for p, (kernel, fixed, shape) in enumerate(passes):
-        carry = _group_zeros(mesh_xy, shape)
-        carry = execute(kernel, common + tuple(fixed) + tail + (carry, jnp.int32(p)),
-                        "moment_correlation", runtime_bytes=scratch)
-        bank.put(p, order(carry), outputs)
-        del carry
-    bank.commit()
-    ledger.live_stages = live
-    receipt["correlation_count"] += n_nodes
-    receipt["moment_stream"] = dict(bank.receipt(), passes=len(bank.shapes), nodes=n_nodes,
-                                    q_batches=n_batch, width=int(width))
-    return bank, segments[2]
+    return _run_streamed_bank(
+        segments[0], segments[1], common, tail,
+        lambda p: response_stream(
+            wfns, meta, mesh_xy=mesh_xy, q_ids=tuple(qids), n_outputs=n_out, pair_mode="direct",
+            bank_carry=True, ordered=ordered, vertex=vertex, stream_pass=p),
+        finish=segments[2])
 
 
 def compute_moment_bank(wfns, meta, config, *, mesh_xy, sym, bank_io,

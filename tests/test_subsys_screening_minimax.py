@@ -91,21 +91,21 @@ def test_response_pencils_buckets_coulomb_stats_algebra_and_reciprocity(mesh2x2,
     from symmetry_maps import QirrOperator, QirrTables
     import inspect
 
-    # W10 tuned constants & coarse buckets
-    assert _SUBSPACE_EIGH_MIN_N == 4096
+    # W14 tuned constants & coarse buckets
+    assert _SUBSPACE_EIGH_MIN_N == 512
     assert "len(_CHARGE_KCONV) >= 4" in inspect.getsource(w_isdf._charge_window_kconv)
-    assert _HOST_PENCIL_MAX_SIZE == 1024
-    assert (_bucket_extent(800), _bucket_extent(1460), _bucket_extent(2000)) == (1024, 1536, 2048)
+    assert _HOST_PENCIL_MAX_SIZE == 64
+    assert (_bucket_extent(200), _bucket_extent(400), _bucket_extent(800), _bucket_extent(1460), _bucket_extent(2000)) == (256, 512, 1024, 1536, 2048)
 
-    # DevicePencils host SciPy zero-compile + bucketed single-compile + SVD parity
+    # DevicePencils host SciPy zero-compile (<=64) + bucketed device path (>64) + SVD parity
     dp = DevicePencils()
     compiles = []
     orig_c = compiler.compile_or_get_cached
     monkeypatch.setattr(compiler, "compile_or_get_cached", lambda *a, **kw: (compiles.append(a[1]), orig_c(*a, **kw))[1])
-    assert dp.prepare([(64, 2, 6), (300, 16, 114), (1024, 8, 2)]) == 0
+    assert dp.prepare([(32, 2, 6), (64, 4, 8)]) == 0
     rng = np.random.default_rng(2026)
     steps = ((0.25, 0.31), (0.42, 0.19))
-    for size, n_p, n_c in ((64, 2, 6), (260, 4, 70)):
+    for size, n_p, n_c in ((64, 2, 6),):
         zps = rng.uniform(0.1, 1.5, n_p) + 1j * rng.uniform(0.5, 2.5, n_p)
         cols = np.arange(n_c, dtype=np.int64) * 2
         got, ref = list(dp(zps, size, cols, steps)), _pencil_ref(zps, size, cols, steps)
@@ -117,6 +117,15 @@ def test_response_pencils_buckets_coulomb_stats_algebra_and_reciprocity(mesh2x2,
             np.testing.assert_allclose(ord_(np.linalg.eigvals(sh[:k, :k])), ord_(np.linalg.eigvals(shr[:k, :k])), rtol=2e-7, atol=2e-8)
     assert not compiles
     monkeypatch.setattr(compiler, "compile_or_get_cached", orig_c)
+    # Device path for size > 64 (e.g. 260) matches host SciPy reference
+    zps_d = rng.uniform(0.1, 1.5, 4) + 1j * rng.uniform(0.5, 2.5, 4)
+    cols_d = np.arange(70, dtype=np.int64) * 2
+    for (s, sh), (sr, shr) in zip(list(dp(zps_d, 260, cols_d, steps)), _pencil_ref(zps_d, 260, cols_d, steps)):
+        live = sr > 1e-10 * sr[0]
+        np.testing.assert_allclose(s[live], sr[live], rtol=1e-10, atol=1e-12)
+        k = int(min(20, np.sum(sr > 1e-6 * sr[0])))
+        ord_ = lambda x: x[np.lexsort((x.imag, x.real))]
+        np.testing.assert_allclose(ord_(np.linalg.eigvals(sh[:k, :k])), ord_(np.linalg.eigvals(shr[:k, :k])), rtol=2e-7, atol=2e-8)
     if _use_bucketed_pencil():
         assert dp.prepare([(1100, 12, 100), (1200, 10, 120), (1460, 8, 180), (1050, 16, 90)]) == 1
 

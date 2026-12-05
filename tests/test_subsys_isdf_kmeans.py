@@ -130,7 +130,7 @@ def test_batched_gram_svd_subspace_eigh_and_top_block_eigh(mesh2x2, monkeypatch)
         assert np.linalg.norm(p_g - p_r) / np.sqrt(r) < 1e-10
 
     # batched_hermitian_subspace_eigh + leading_response_directions (3D & 4D + indefinite fallback)
-    assert td._SUBSPACE_EIGH_MIN_N >= 4096
+    assert td._SUBSPACE_EIGH_MIN_N == 512
     monkeypatch.setattr(td, "_SUBSPACE_EIGH_MIN_N", 64)
     width = 10
     def _herm(eigs):

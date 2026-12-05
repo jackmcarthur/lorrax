@@ -243,7 +243,8 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
                       budget_gb: float,
                       psi_face_bytes: float = 0.0, n_vertex: int = 1,
                       n_parent: int | None = None, orbit_width: int = 1,
-                      factor_on_face: bool = False) -> MuBatchPlan:
+                      factor_on_face: bool = False,
+                      equal_windows: bool = False) -> MuBatchPlan:
     """Size the route-G μ-batch fit (docs/architecture/zeta_fit_mubatch.md).
 
     ``factor_on_face``: the family's factor is applied on the face (the charge
@@ -295,6 +296,7 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
     nb = padded_axis(int(fit_nb), P_, name="route-G fit bands").carrier
     budget = target = float(budget_gb) * 1e9
     n_v = int(n_vertex)
+    n_lr = 1 if equal_windows else 2
     base = {
         "C factor": n_v * (_c128(Q, mu, mu, shard=P_) if factor_on_face else _c128(Q_loc, mu, mu)),
         "centroid faces": float(psi_face_bytes),
@@ -308,44 +310,36 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
     n_za = min(n_a, math.ceil(2 * r_zeta) + 1)
 
     def stages(b, n_pg, c_out=None, n_blk=1):
-        """The batch's live sets per stage; the working set is their max
-        (XLA frees each stage's inputs before the next; measured VI3 P16:
-        28.2 GB peak against 53.4 GB for the old sum of all terms).  The
-        source rows (X_B, pair projectors, Z rows) are the batch's ``b``; the
-        owner's plane stage streams ``c_out`` rows at a time (default b/P)
-        and ``n_blk`` blocks of the plane axis."""
+        """The batch's live sets per stage; the working set is their max."""
         c, r_pl = b // P_, n_pg * ps
         co = c if c_out is None else int(c_out)
         n_ap = math.ceil(math.ceil(n_a / n_pg) / int(n_blk)) * n_pg   # planes per block
         rows = {"Z rows (+1 lookahead)": 2 * n_v * _c128(Q, c, N_G)}
-        d_g = 2 * _c128(n_p, ns, b, ns, Gp)                 # D~ L+R, one copy
+        d_g = n_lr * _c128(n_p, ns, b, ns, Gp)               # D~ L(+R), one copy
         n_pc = p_chunk(b)
-        # One chunk is the pad of the all-to-all output, so the owner's D~ is
-        # a separate array only from two.
         return [
             dict(rows, **{"pair projectors (owner)": d_g if n_pc < n_p else 0.0,
                           "parent chunk in flight": in_flight(n_pc, b)}),
             dict(rows, **{"pair projectors (owner)": d_g,
-                          "D cylinder (plane block)": _c128(nk, n_ap, ns, 2 * co, ns, n_col)
-                          + _c128(ns, 2 * co, ns, n_col, n_s)}),
-            dict(rows, **{"D cylinder (plane block)": _c128(nk, n_ap, ns, 2 * co, ns, n_col),
-                          # streamed chunks keep the owner's source rows live
+                          "D cylinder (plane block)": _c128(nk, n_ap, ns, n_lr * co, ns, n_col)
+                          + _c128(ns, n_lr * co, ns, n_col, n_s)}),
+            dict(rows, **{"D cylinder (plane block)": _c128(nk, n_ap, ns, n_lr * co, ns, n_col),
                           "pair projectors (owner)": d_g if co < c or n_blk > 1 else 0.0,
-                          "plane group": 2 * _c128(nk, n_pg, ns, 2 * co, ns, ps),
+                          "plane group": 2 * _c128(nk, n_pg, ns, n_lr * co, ns, ps),
                           "k-conv + Z": 9 * _c128(nk, co, r_pl) + 3 * n_v * _c128(Q, co, r_pl),
                           "ζ cylinder accumulator": n_v * _c128(Q, co, n_zc, n_za)}),
         ]
 
     def in_flight(n_pc, b):
-        """A stage-0 chunk of ``n_pc`` raw parents in flight: at its GEMM, X_B,
-        its psum and the two weighted copies, the phases, the ψ slice and its
-        conj beside the GEMM output; at its all-to-all, its D~ rows in and out.
-        ``X_B`` is band-chunked when its per-parent footprint would exceed
-        ``TILE_BYTES // 8`` (``isdf.zeta_mubatch.make_route_g_kernel``)."""
+        """Stage-0 chunk of ``n_pc`` raw parents in flight (strictly monotone in ``b``).
+
+        Resident ``psi_bar`` is already priced in ``psi_bytes`` and sliced zero-copy
+        (``sl(psi_bar)``), so only band-chunked ``X_B``, phases, and ``D~`` are live.
+        """
         xb_per_band = max(1.0, _c128(n_pc, 1, ns, b))
-        nb_c = min(nb, max(1, int((TILE_BYTES // 8) // xb_per_band)))
-        x_c = 3 * _c128(n_pc, nb_c, ns, b) + _c128(n_pc, Gp, b) + 2 * _c128(n_pc, nb_c, ns, Gp)
-        d_c = 2 * _c128(n_pc, ns, b, ns, Gp)
+        xb_bytes = min(_c128(n_pc, nb, ns, b), max(xb_per_band, float(TILE_BYTES // 8)))
+        x_c = 3 * xb_bytes + _c128(n_pc, Gp, b)
+        d_c = n_lr * _c128(n_pc, ns, b, ns, Gp)
         return max(x_c + d_c, 2 * d_c)
 
     def p_chunk(b):
@@ -356,61 +350,37 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
     def ws(b, n_pg, c_out=None, n_blk=1):
         return max(stages(b, n_pg, c_out, n_blk), key=lambda d: sum(d.values()))
 
-    # The memory split (owner rule): ψ(G) resident iff what is left after
-    # the fixed terms holds it and the smallest batch; then the remaining
-    # bytes buy the widest batch whose working set fits (below).  Partially
-    # cached ψ is never optimal (the stream
-    # cost ∝ (1-x)/(M_f - xΨ) is monotone in x), so there is no middle tier.
     psi_bytes = base.pop("conj ψ(G) slice")
     base_total = sum(base.values())
-    M_f = target - base_total
-
-    def batch_bytes(b, n_pg):
-        return sum(ws(b, n_pg).values())
+    avail = max(0.0, target - base_total - psi_bytes)
 
     def working_set(b_src, n_pg_, c_out, n_blk):
         return base_total + psi_bytes + sum(ws(b_src, n_pg_, c_out, n_blk).values())
 
     green = _c128(nk, ns * ns, mu, mu, shard=P_)
-    # The smallest route-G configuration: ψ(G) resident (its streaming in
-    # band-chunk buffers is not implemented), one widest orbit per owner, one
-    # plane per block.
     need_min = working_set(b_min, 1, 1, n_a)
     b_top = math.ceil(mu / P_) * P_
-    # The batch, at one plane per group (the smallest plane stage): the widest
-    # b whose working set, the whole plane axis in one block, fits the fixed
-    # tile ceiling min(M_f - psi_bytes, 4*TILE_BYTES), by bisection (the working
-    # set is monotone in b and superlinear: a slope taken at b = P..2P overshoots
-    # the target, MoS2/hBN N_mu 8160). Capping at 4*TILE_BYTES keeps b, n_batch,
-    # r_sub, c_out, and n_blk budget-independent across 28/31.58/40/80 GB devices
-    # without halving large-cell mu-batches (e.g. 148-atom P=16 b=192, 105 batches),
-    # while stepping down cleanly on tight devices (and NEVER splitting orbits:
-    # b >= b_min = P*c_orb always).
-    batch_cap = min(M_f - psi_bytes, 4.0 * float(TILE_BYTES))
-    fits_at = lambda c: batch_bytes(P_ * c, 1) <= batch_cap
+    # Decouple Stage-0 source batch b (sized against Stage 0 + Z rows) from
+    # Stage-1 plane chunk c_out (sized independently below), never splitting
+    # orbits (b >= b_min = P*c_orb).
+    src_cap = min(0.45 * avail, 24.0 * float(TILE_BYTES))
+    fits_src = lambda c: sum(stages(P_ * c, 1, 1, 1)[0].values()) <= src_cap
     b = b_min
-    if fits_at(c_orb):
-        lo, hi = c_orb, b_top // P_            # fits_at(lo); the widest fitting c in [lo, hi]
+    if fits_src(c_orb):
+        lo, hi = c_orb, b_top // P_
         while lo < hi:
             mid = (lo + hi + 1) // 2
-            lo, hi = (mid, hi) if fits_at(mid) else (lo, mid - 1)
+            lo, hi = (mid, hi) if fits_src(mid) else (lo, mid - 1)
         b = P_ * lo
-        b = max(b_min, math.ceil(math.ceil(mu / math.ceil(mu / b)) / P_) * P_)   # balance
-    # The plane-group width: the most planes whose share of the owner plane
-    # stage for one row (plane group, k-convolution and Z rows) fits one tile,
-    # balanced over the plane axis; row chunking then caps the joint (c_out, n_pg)
-    # plane-stage working set at 2*TILE_BYTES above the resident floor (budget-
-    # independent whenever the budget exceeds that cap, so local and dist share
-    # one compiled executable and HBM stays bounded).
+        b = max(b_min, math.ceil(math.ceil(mu / math.ceil(mu / b)) / P_) * P_)
     plane = stages(b, 1, 1, 1)[2]
     n_pg = _balanced(n_a, tile_units(plane["plane group"] + plane["k-conv + Z"], n_a))
-    plane_tile_bytes = base_total + psi_bytes + 2.0 * float(TILE_BYTES)
+    plane_tile_bytes = base_total + psi_bytes + min(0.45 * avail, 16.0 * float(TILE_BYTES))
     c_out, n_blk, fits = _plane_stage(working_set, target, c_plan=b // P_, c_src=b // P_,
                                       n_pg=n_pg, n_planes=n_a, n_ranks=P_,
                                       plane_tile_bytes=plane_tile_bytes)
     base["conj ψ(G) slice (resident)"] = psi_bytes
-    # The all-to-all floor: every pair projector crosses the network once.
-    t_a2a_floor = mu * 2 * _c128(n_p, ns, 1, ns, Gp) / comm_model.BETA_BPS
+    t_a2a_floor = mu * n_lr * _c128(n_p, ns, 1, ns, Gp) / comm_model.BETA_BPS
     n_batch = math.ceil(mu / b)
     n_pc = p_chunk(b)
     n_ch0 = -(-n_p // n_pc)
@@ -435,7 +405,7 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
     store_total = n_v * Q * mu * N_G * 16.0
     transfer = {
         f"pair-projector all-to-all (floor {t_a2a_floor:.0f} s)":
-            mu * 2 * _c128(n_p, ns, 1, ns, Gp),
+            mu * n_lr * _c128(n_p, ns, 1, ns, Gp),
         f"X_B psum ({_c128(n_p, nb, ns, b) / 1e6:.0f} MB per batch, "
         f"{n_ch0} parent chunk(s))":
             mu * _c128(n_p, nb, ns, 1),
@@ -446,7 +416,7 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
         green_tile_bytes=float(green), min_config_bytes=float(need_min),
         collectives_per_batch=2 * n_ch0,
         store_bytes=float(store), host_budget_bytes=float(host_budget),
-        min_call_bytes=float(min(_c128(n_pc, nb, ns, b), 2 * _c128(n_pc, ns, b, ns, Gp))),
+        min_call_bytes=float(min(_c128(n_pc, nb, ns, b), n_lr * _c128(n_pc, ns, b, ns, Gp))),
         min_efficient_bytes=comm_model.min_efficient_payload(P_ - 1),
         n_vertex=n_v, route='G', source='resident', band_chunk=int(load_bc), k_chunk=int(nk),
         working_set=working_set, p_chunk=p_chunk, min_c=int(c_orb), c_out=int(c_out), n_blk=int(n_blk),

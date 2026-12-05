@@ -56,7 +56,7 @@ of a metal, or the loaded step table of an insulator.
 from __future__ import annotations
 
 import dataclasses
-from functools import lru_cache
+from functools import lru_cache, partial
 import json
 import os
 import time
@@ -820,36 +820,29 @@ def build_contraction_kernels(mesh_xy, *, nk, nq_loc, eta, h_ry, beta, band_tile
 
 
 def build_dyson_kernels(mesh_xy, *, n, pref):
-    """Dyson pair on the (q, z)-parallel flat layout P(('x','y'), None, None): local batched LU.
+    """Dyson pair/value on ``P(('x','y'), None, None)`` via shared :func:`gw.w_isdf.dyson_sym_wc`."""
+    from gw.w_isdf import dyson_sym_pair, dyson_sym_wc
 
-    pair(H [b, n, n], chi [b, n, n], dchi/ds [b, n, n]) -> (W_c, dW_c/ds); value(H, chi) -> W_c, with
-    X = pref H chi H, (I - X) Y = X solved via :func:`distrib_la.solve_local` (avoiding explicit dense
-    matrix inversion, 2x fewer FLOPs), W_c = H Y H, W = W_c + H H, dW_c/ds = W (pref dchi/ds) W.
-    Donates ``chi_flat`` (and ``dchi_flat``) in-place into the flat outputs.
-    """
-    key = (mesh_xy, int(n), float(pref))
+    n_i, pref_f = int(n), float(pref)
+    key = (mesh_xy, n_i, pref_f)
     hit = _DYSON_KERNELS.get(key)
     if hit is not None:
         return hit
-    eye = jnp.eye(n, dtype=jnp.complex128)
+    eye = jnp.eye(n_i, dtype=jnp.complex128)
     flat = NamedSharding(mesh_xy, P(("x", "y"), None, None))
 
     def one_value(h, chi_raw):
-        x = pref * (h @ chi_raw @ h)
-        # Solve (I - X) Y = X directly instead of forming explicit (I - X)^-1 then X @ inv.
-        y = solve_local(eye - x, x)
-        return h @ y @ h
+        return dyson_sym_wc(h, chi_raw, n=n_i, pref=pref_f, mm=jnp.matmul, solve=solve_local, eye=eye)
 
     def one_pair(h, chi_raw, dchi_raw):
-        wc = one_value(h, chi_raw)
-        w = wc + h @ h
-        return wc, w @ (pref * dchi_raw) @ w
+        return dyson_sym_pair(h, chi_raw, dchi_raw, n=n_i, pref=pref_f, mm=jnp.matmul, solve=solve_local, eye=eye)
 
     def cd_dyson_pair(hs, chi_flat, dchi_flat):
         return jax.vmap(one_pair)(hs, chi_flat, dchi_flat)
 
     def cd_dyson_value(hs, chi_flat):
         return jax.vmap(one_value)(hs, chi_flat)
+
     return _cache_put(_DYSON_KERNELS, key, (
         jax.jit(cd_dyson_pair, out_shardings=(flat, flat), donate_argnums=(1, 2)),
         jax.jit(cd_dyson_value, out_shardings=flat, donate_argnums=(1,)),
@@ -857,19 +850,15 @@ def build_dyson_kernels(mesh_xy, *, n, pref):
 
 
 def build_dyson_kernels_face(mesh_xy, *, n, pref):
-    """Face-sharded Dyson fallback on ``P(None, 'x', 'y')`` via ``distrib_la`` for large ``N_mu``.
-
-    Solves ``(I - X) Y = X`` across the 2-D mesh using ``distrib_la.plan('solve_lu', ...)``
-    and ``distrib_la.matmul`` so no single device ever holds a full ``(n, n)`` matrix.
-    """
+    """Face-sharded Dyson on ``P(None, 'x', 'y')`` via shared :func:`gw.w_isdf.dyson_sym_wc` + ``distrib_la``."""
     from distrib_la import matmul as dla_matmul, plan as dla_plan
+    from gw.w_isdf import dyson_sym_pair, dyson_sym_wc
 
-    key = ("face", mesh_xy, int(n), float(pref))
+    n_i, pref_f = int(n), float(pref)
+    key = ("face", mesh_xy, n_i, pref_f)
     hit = _DYSON_KERNELS.get(key)
     if hit is not None:
         return hit
-    n_i = int(n)
-    pref_f = float(pref)
     lu_plan = dla_plan("solve_lu", mesh_xy, n=n_i)
     face3 = NamedSharding(mesh_xy, P(None, "x", "y"))
 
@@ -877,20 +866,13 @@ def build_dyson_kernels_face(mesh_xy, *, n, pref):
         return jnp.eye(n_i, dtype=jnp.complex128)[None, :, :]
 
     eye_face = jax.jit(_eye_face, out_shardings=face3)()
+    mm = partial(dla_matmul, mesh=mesh_xy)
 
     def face_value(hs, chis):
-        x = pref_f * dla_matmul(
-            dla_matmul(hs, chis, mesh=mesh_xy), hs, mesh=mesh_xy)
-        a = eye_face - x
-        y = lu_plan.batched(a, x)
-        return dla_matmul(dla_matmul(hs, y, mesh=mesh_xy), hs, mesh=mesh_xy)
+        return dyson_sym_wc(hs, chis, n=n_i, pref=pref_f, mm=mm, solve=lu_plan.batched, eye=eye_face)
 
     def face_pair(hs, chis, dchis):
-        wc = face_value(hs, chis)
-        w = wc + dla_matmul(hs, hs, mesh=mesh_xy)
-        dw = dla_matmul(
-            dla_matmul(w, pref_f * dchis, mesh=mesh_xy), w, mesh=mesh_xy)
-        return wc, dw
+        return dyson_sym_pair(hs, chis, dchis, n=n_i, pref=pref_f, mm=mm, solve=lu_plan.batched, eye=eye_face)
 
     return _cache_put(_DYSON_KERNELS, key, (face_pair, face_value))
 
@@ -1702,10 +1684,9 @@ def compute_sigma_c_cd_omega_grid(
     K = build_contraction_kernels(mesh_xy, nk=nk, nq_loc=nq_loc, eta=eta, h_ry=h_ry, beta=beta, band_tile=band_tile,
                                   own0=o0, shard_acc=True, acc_pad=padw)
 
-    # ---- Coulomb: wedge operator, full zone, roots ------------------------------------------------------
+    # ---- Coulomb: wedge operator, roots -----------------------------------------------------------------
     V_q = cd_handle["V_q"]
     if hasattr(V_q, "unfold"):
-        v_full = V_q.unfold(mesh_xy)
         v_irr = V_q.values
         if not np.array_equal(np.asarray(V_q.full_rows), q_irr):
             raise ValueError(f"GATE cd_vq_wedge: V_q.full_rows {np.asarray(V_q.full_rows).tolist()} differ from "
@@ -1713,13 +1694,11 @@ def compute_sigma_c_cd_omega_grid(
         unfold_w = None if V_q.is_whole_zone() else (
             lambda w_irr: dataclasses.replace(V_q, values=w_irr, trs_rule="pair_transpose").unfold(mesh_xy))
     else:
-        v_full, v_irr, unfold_w = V_q, V_q, None
+        v_irr, unfold_w = V_q, None
         if nq_irr != nk:
             raise ValueError("GATE cd_vq_wedge: V_q carries no unfold but the q wedge is reduced")
     if unfold_w is None and not np.array_equal(q_irr, np.arange(nk)):
         raise ValueError("GATE cd_vq_wedge: whole-zone V_q but sym.q_irr_full_idx is not 0..nk-1")
-    if int(v_full.shape[-1]) != n:
-        v_full = meta.mu_basis.pack_operator(v_full, spec=P(None, "x", "y"))
     if int(v_irr.shape[-1]) != n:
         v_irr = meta.mu_basis.pack_operator(v_irr, spec=P(None, "x", "y"))
     sqrt_v = rb._coulomb_algebra(mesh_xy, n, int(meta.mu_basis.n_logical), "local")
@@ -1815,12 +1794,27 @@ def compute_sigma_c_cd_omega_grid(
             f"; band windows (margin {chi_rule['band_windows']['margin_ev']:g} eV): "
             + ", ".join(f"{k} {v} nodes" for k, v in chi_rule["band_windows"]["nodes"].items())))
 
-    # ---- Sigma_x identity (INVARIANT: the CD pair densities reproduce the static exchange) ------------
+    # ---- Sigma_x: delegate to O(N^3 log N) cohsex_sigma.compute_sigma_x when full bundle present -------
     t0 = time.monotonic()
-    sx_cd = K.sigma_x(to_qpar(v_full), zeros(n_rows, nb_s, nb_s), tabs)
-    sx_cd = sx_cd[:nk_red] if cert else sx_cd
-    del v_full                                                     # the full-zone V_q is read by Sigma_x only
-    sx_cd_h = host(sx_cd)
+    _use_fast_sx = (
+        m0 == 0 and hasattr(wfns, "layout")
+        and (wfns.green_parent is not None or hasattr(wfns, "psi_mun"))
+        and all(hasattr(meta, a) for a in ("nb_sigma", "nelec", "nspinor", "n_rmu"))
+        and m1 <= int(meta.nb_sigma)
+    )
+    if _use_fast_sx:
+        from gw.cohsex_sigma import compute_sigma_x
+        sx_full = compute_sigma_x(wfns, V_q, meta, mesh_xy, occupation_state=occupation_state)
+        sx_cd_h = np.asarray(host(sx_full))[kw_rows][:, m0:m1, m0:m1]
+        del sx_full
+    else:
+        v_full = V_q.unfold(mesh_xy) if hasattr(V_q, "unfold") else V_q
+        if int(v_full.shape[-1]) != n:
+            v_full = meta.mu_basis.pack_operator(v_full, spec=P(None, "x", "y"))
+        sx_cd = K.sigma_x(to_qpar(v_full), zeros(n_rows, nb_s, nb_s), tabs)
+        sx_cd = sx_cd[:nk_red] if cert else sx_cd
+        del v_full
+        sx_cd_h = host(sx_cd)
     clock("sigma_x", t0)
     sx_note = "sig_x not comparable (shape)"
     if sig_x is not None:
