@@ -198,7 +198,7 @@ echo "[build_host] CUDA-free OK."
 # checked for what it actually claimed to build and nothing else.  The
 # ScaLAPACK group carries the two GEMM/FFT handlers because they ride its
 # link line, not because they call ScaLAPACK.
-WANT="PhdfReadHostFfi PhdfReadKchunkHostFfi PhdfReadKchunkUnionHostFfi \
+WANT="PhdfReadHostFfi PhdfReadKchunkUnionHostFfi \
 PhdfWriteHostFfi PhdfWriteIndependentHostFfi"
 if [ "$LORRAX_HOST_SCALAPACK" = 1 ]; then
     # ScaLAPACK group (+ the handlers that share its link line), and the MPI
