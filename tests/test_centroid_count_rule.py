@@ -167,6 +167,7 @@ def test_command_line_starts():
     assert shown.returncode == 0, shown.stderr[-2000:]
     assert "'auto'" in shown.stdout and "--tolerance" in shown.stdout
     assert "--semicore-bands" in shown.stdout and "--refine" in shown.stdout
+    assert "--start {auto,density,pool}" in shown.stdout and "--starts" in shown.stdout
     bad = _command_line("0")
     assert bad.returncode == 2 and "n_centroids must be positive" in bad.stderr
     worse = _command_line("auto", "--tolerance", "2")
@@ -200,3 +201,100 @@ def test_auto_count_policy_and_settings():
         _args(n_centroids=64), source=lambda *flags: "default")}
     assert fixed["n_centroids"].value == "64"
     assert "192 k-means candidates" in fixed["oversample"].effect
+
+
+# ── the count from the two window densities ──────────────────────────────
+
+def _slab(nz, inside_cells, left_bands, bound_bands, free_density, volume):
+    """A slab along z in a cell with vacuum: the left window fills the slab,
+    the right window holds bound bands in the slab and a uniform background."""
+    import numpy as np
+    inside = np.arange(nz) < inside_cells
+    dv = volume / nz
+    rho_left = inside * (left_bands / (inside.sum() * dv))
+    rho_right = inside * (bound_bands / (inside.sum() * dv)) + free_density
+    return rho_left, rho_right, float(rho_right.sum() * dv)
+
+
+def test_uniform_densities_give_the_old_volume_term():
+    import numpy as np
+    from centroid.count_rule import phase_space_floor
+    L, B, volume = 16.0, 52.0, 270.0            # Si: exact floors 95 / 130 / 178 / 233
+    space = phase_space_floor(np.ones(1000), np.ones(1000), volume,
+                              left_bands=L, right_bands=B, n_atoms=2,
+                              residuals=(1e-3, 1e-4, 1e-5, 1e-6))
+    sharp = 0.5 * (L ** (1 / 3) + B ** (1 / 3)) ** 3
+    assert space.edge == pytest.approx(sharp, rel=1e-9)
+    assert space.material_fraction == pytest.approx(1.0)
+    assert space.right_material == pytest.approx(B)
+    for got, exact in zip(space.floors, (94.9, 130.3, 178.1, 232.8)):
+        assert got == pytest.approx(exact, rel=0.07)
+    assert list(space.floors) == sorted(space.floors)
+
+
+def test_vacuum_bands_cost_nothing():
+    from centroid.count_rule import count_rule, phase_space_floor
+    floors, edges = [], []
+    for nz, volume in ((300, 3000.0), (600, 6000.0)):      # the vacuum doubled
+        rho_l, rho_r, B = _slab(nz, 100, 34.0, 60.0, 0.03, volume)
+        space = phase_space_floor(rho_l, rho_r, volume, left_bands=34.0,
+                                  right_bands=B, n_atoms=3,
+                                  residuals=(1e-3, 1e-4, 1e-5))
+        floors.append(space.floors)
+        edges.append(count_rule(L=34, B=B, n_occ=26, n_atoms=3,
+                                n_semicore=0).volume / 2)
+        assert space.right_material == pytest.approx(90.0, rel=1e-6)
+    for a, b in zip(*floors):
+        assert b == pytest.approx(a, rel=1e-6)      # same count with twice the vacuum
+    assert edges[1] > 1.3 * edges[0]                # the band-count edge grows with B
+
+
+def test_rule_from_densities_and_its_block():
+    rho_l, rho_r, B = _slab(600, 100, 34.0, 60.0, 0.03, 6000.0)
+    rule, species = count_rule_for_windows(
+        left=(0, 34), right=(0, int(round(B))), nspinor=2, n_occ_bands=26,
+        n_electrons=26.0, atomic_numbers=[42, 16, 16],
+        densities=(rho_l, rho_r), cell_volume=6000.0)
+    plain, _ = count_rule_for_windows(
+        left=(0, 34), right=(0, int(round(B))), nspinor=2, n_occ_bands=26,
+        n_electrons=26.0, atomic_numbers=[42, 16, 16])
+    assert rule.residual == plain.residual and plain.edge is None
+    assert rule.floor < plain.floor                 # vacuum bands no longer counted
+    assert rule.material_fraction == pytest.approx(1 / 6, rel=1e-6)
+    assert rule.right_material == pytest.approx(90.0, rel=1e-6)
+    assert rule.refined == round(BUFFER * GAMMA * rule.floor)
+    assert [t for t, _, _ in rule.others] == [10, 1]
+    text = "\n".join(count_rule_lines(rule, species=species,
+                                      written=rule.refined, refined=True, auto=True))
+    assert "the left window fills 16.7 % of the cell; 90 of 240 right-window bands inside it" in text
+    assert f"N_floor(J_v) = {rule.floor:.0f}, phase-space count of the window densities" in text
+    assert "with B -> 90, N_sc = 13" in text
+    assert "volume " not in text and "semicore " not in text
+    assert "hard shells" not in text                # J_v = 2.3e-5 at 5 meV
+    tight, _ = count_rule_for_windows(
+        left=(0, 34), right=(0, int(round(B))), nspinor=2, n_occ_bands=26,
+        n_electrons=26.0, atomic_numbers=[42, 16, 16], tolerance_mev=1,
+        densities=(rho_l, rho_r), cell_volume=6000.0)
+    assert tight.residual < 1e-5 and tight.floor > rule.floor
+    block = count_rule_lines(tight, species=species, written=tight.refined,
+                             refined=True)
+    assert any(line.lstrip().startswith("hard shells") for line in block)
+
+
+def test_start_and_starts_policy():
+    validate_mode_policy(_args(start="density", refine="coulomb", starts=3))
+    validate_mode_policy(_args(start="auto", refine="coulomb", starts=2))
+    with pytest.raises(ValueError, match="--start density"):
+        validate_mode_policy(_args(n_centroids=64, start="density",
+                                   density_mode="current", no_symmetries=False))
+    with pytest.raises(ValueError, match="--starts"):
+        validate_mode_policy(_args(starts=2))                  # no refinement
+    with pytest.raises(ValueError, match="--starts"):
+        validate_mode_policy(_args(start="pool", refine="coulomb", starts=2))
+    rows = {r.key: r for r in kmeans_settings_rows(
+        _args(n_centroids=64, refine="coulomb"), source=lambda *flags: "default")}
+    assert rows["start"].value == "density"
+    assert "not used" in rows["oversample"].effect
+    rows = {r.key: r for r in kmeans_settings_rows(
+        _args(n_centroids=64), source=lambda *flags: "default")}
+    assert rows["start"].value == "pool"
