@@ -31,7 +31,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Number of centroids N_c, or 'auto': the count rule's "
                         "number for --tolerance (refined points with "
                         "--refine coulomb, unrefined otherwise), from the "
-                        "band windows, the atoms and the semicore count.")
+                        "densities of the two band windows.")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--plot", action="store_true",
                    help="Emit a 3D matplotlib plot of centroids over ρ "

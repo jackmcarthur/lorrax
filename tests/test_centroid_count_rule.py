@@ -266,7 +266,8 @@ def test_rule_from_densities_and_its_block():
     assert [t for t, _, _ in rule.others] == [10, 1]
     text = "\n".join(count_rule_lines(rule, species=species,
                                       written=rule.refined, refined=True, auto=True))
-    assert "the left window fills 16.7 % of the cell; 90 of 240 right-window bands inside it" in text
+    assert "left window in 16.7 % of the cell; 90 of 240 right-window bands inside it" in text
+    assert max(len(line) for line in text.splitlines()) <= 100
     assert f"N_floor(J_v) = {rule.floor:.0f}, phase-space count of the window densities" in text
     assert "with B -> 90, N_sc = 13" in text
     assert "volume " not in text and "semicore " not in text
