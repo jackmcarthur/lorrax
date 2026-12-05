@@ -3583,7 +3583,7 @@ def _prepare_fresh_parent_faces(
     			from .qgrid_symmetry import resolve_qgrid_symmetry_tables
     			_use_ibz_pre = bool(resolve_qgrid_symmetry_tables(
     				sym=sym, centroid_indices=centroid_indices,
-    				fft_grid=meta.fft_grid, translations=wfn.translations,
+    				lattice=meta.mu_basis.lattice, translations=wfn.translations,
     				context="ζ̃ IBZ precompile",
     				announce_fallback=False).use_ibz)
     		_nq_pre = (int(sym.q_irr_full_idx.shape[0]) if _use_ibz_pre
