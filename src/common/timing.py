@@ -2,46 +2,22 @@
 
 MANUAL STAGES (the ``[i/N]`` banners of a driver's main log)::
 
-    from common import timing
-    from common.log import block, get_logger
-    log = get_logger(__name__)
-
     with timing.manual_stage(1, 4, "ISDF basis and Coulomb metric",
                              name="ISDF basis + wavefunctions") as st:
-        ...                                  # the stage's work, unchanged
+        ...
         log.info("route G, 1 batch of 6 centroids", extra=block("detail", label="zeta plan"))
         st.result("zeta and V(q) on 6 centroids, 9 q")
 
-prints, in the main log and on the rank stream::
+prints::
 
-    ==========================================================================
-    [1/4] ISDF basis and Coulomb metric                                    14:44:29
-    ==========================================================================
+    [1/4] ISDF basis and Coulomb metric                                         14:44:29
+    ------------------------------------------------------------------------------------
           zeta plan      route G, 1 batch of 6 centroids
-          => zeta and V(q) on 6 centroids, 9 q                        2.4 s · 0.13 GB
+          => zeta and V(q) on 6 centroids, 9 q                            2.4 s · 0.13 GB
 
-(a blank line above the first rule; the rules are 100 columns, and the clock
-and the ``wall · peak`` end at column 100).  The manual stage IS a
-:func:`section`: ``name`` (default ``title``) is its TIMING-tree node, so pass
-the name of the top-level section it replaces and the TIMING table keeps its
-rows.  ``announce=True`` (default) gives it the 60 s heartbeat, a row under
-the stage: ``      .. still running, 60 s`` (a nested announced section that
-speaks names itself: ``      .. SC W response still running, 2 min 00 s``).
-Every section opened inside it is nested, so its ``->``/``<-`` traces are
-DEBUG.  Within one manual stage, a second and later ``LoopProgress`` loop with
-the same title prints only ``Started``, its final bar and ``Finished`` in the
-main log (:meth:`ManualStage.first_loop`; the rank stream keeps every bar).  The ``=>`` line's device peak is the high-water the
-section's ``lxkit.memory`` tracker read at the stage's own boundaries (no extra
-read, no sync); it is left out when nothing was read.  A stage that raises
-prints its ``[EXC]`` exit line instead of the ``=>`` line.  Stage rows are
-``log.info(value, extra=block(<name>, label=<key>))``
-(``report_blocks.stage_detail``: indent 6, key padded to 15).
-
-Top-level sections that are not manual stages print their ``->``/``<-`` lines
-at INFO while :data:`PLAIN_STAGE_TRACES_IN_MAIN_LOG` is true, DEBUG otherwise
-(the default: every production driver opens manual stages); that constant is
-the one switch.  The TIMING table reads the section records, not these lines.
-``report(...)`` timing tables are DEBUG.
+``announce=True`` (default) emits 60 s ``.. still running`` heartbeats on rank 0's
+live stream (kept out of the permanent ``.out`` file unless verbose).  Normal
+section ``->``/``<-`` traces are DEBUG; ``[EXC]`` exception exits stay INFO.
 """
 
 from __future__ import annotations
@@ -59,55 +35,11 @@ from typing import Any, Callable
 
 from common.log import block, get_logger
 
-# ---------------------------------------------------------------------------
-# STAGE CADENCE (scorecard AI; the observability gap AC.2 / AC.3c / AF.4c
-# each hit independently).
-#
-# ``timing.section`` accumulates into a tree that is printed ONCE, at the
-# end of the run.  Every stage in this codebase is therefore silent while
-# it runs, and three separate 30 min-to-3 h stages (the ``pzheevd`` eigh,
-# the restart-tensor write, the screening solve) have now been
-# indistinguishable from a hang while alive — a job that prints nothing
-# cannot be triaged, only waited out or killed.
-#
-# ``LORRAX_DEBUG_PRINT=1`` makes every section announce its entry and
-# exit with a wall-clock timestamp on rank 0.  That is a milestone
-# cadence for the WHOLE code, including stages that are one monolithic
-# jit call and so cannot carry a ``LoopProgress``.  Print-only; the
-# accumulated tree and the final report are byte-identical either way.
-# Debug tracing is capped at nesting depth 3.  There is deliberately no
-# second depth knob: one driver has one debug-print control.
-#
-# Sections that must ALWAYS announce (env-independent stage cadence —
-# e.g. the screening phases, whose silence was paid for three times:
-# AC.2's 30-minute silent pzheevd, AF.4c's 2 h 55 m silent restart
-# write, the 2.5 h silent c2406 screening stage) pass
-# ``announce=True`` (optionally with a human ``label``) to
-# ``timing.section``.  A collector-owned daemon emits elapsed-wall heartbeats
-# every 60 seconds until the section and its registered async watchers finish.
-# It proves that the Python scope is alive, not that a GPU counter advanced.
-# Same formatting path, same rank-0 gate, no depth cap — ONE cadence mechanism,
-# not two.  The lines are ``lorrax.stage`` log records (``common.log``) at the
-# level :func:`_trace_level` gives: an outermost plain section's at INFO (the
-# main log) under ``PLAIN_STAGE_TRACES_IN_MAIN_LOG``, a nested one's, a worker
-# thread's and a manual stage's own at DEBUG; heartbeats and ``[EXC]`` exits
-# stay INFO at any depth.
-# Driver-owned announced sections begin after runtime/bootstrap; raw
-# process forks after runtime startup are unsupported throughout LORRAX.
-# ---------------------------------------------------------------------------
-# The knob is read at USE time, not import time: common.timing is
-# imported by essentially every LORRAX CLI.  Use-time reads also let tests
-# and driver wrappers set the shared runtime switch after import.
+# Stage cadence: LORRAX_DEBUG_PRINT=1 traces section entry/exit up to depth 3;
+# announce=True emits 60 s heartbeats on rank 0's live stream (and [EXC] at INFO).
 _TRACE_RANK0: bool | None = None
 _TRACE_DEPTH = 3
 _ANNOUNCED_HEARTBEAT_SECONDS = 60.0
-
-#: Whether a top-level section that is not a manual stage prints its ``->`` /
-#: ``<-`` lines in the main log (INFO) rather than at DEBUG.  False: every
-#: production driver opens its stages with :func:`manual_stage`, so a plain
-#: top-level trace is a substep between banners.  The one switch:
-#: :func:`_trace_level` is its only reader.
-PLAIN_STAGE_TRACES_IN_MAIN_LOG = False
 
 
 def _trace_flag() -> bool:
@@ -185,25 +117,9 @@ _STAGE_LOG = get_logger("stage")
 _STAGE_BLOCK = block("stage")
 
 
-def _trace_level(*, depth: int, manual: bool = False, failed: bool = False) -> int:
-    """The level of a section's ``->`` / ``<-`` line: the one place that decides.
-
-    * an exit by exception (``[EXC]``) is INFO at any depth: the raising rank's
-      record of the cause, and a harness failure signature;
-    * a trace inside another timed section (``depth > 0``) is a substep of the
-      stage whose banner the main log already shows: DEBUG.  So is any section
-      entered off the main thread: a worker's stack starts empty, so its depth
-      says nothing about the stage it serves (this was the one way a substep
-      could still reach the main log at INFO);
-    * a manual stage's own ``->`` / ``<-`` lines are DEBUG: its ``[i/N]`` banner
-      and ``=>`` line replace them;
-    * any other top-level section: INFO while :data:`PLAIN_STAGE_TRACES_IN_MAIN_LOG`.
-    """
-    if failed:
-        return logging.INFO
-    if depth > 0 or manual or threading.current_thread() is not threading.main_thread():
-        return logging.DEBUG
-    return logging.INFO if PLAIN_STAGE_TRACES_IN_MAIN_LOG else logging.DEBUG
+def _trace_level(*, depth: int = 0, manual: bool = False, failed: bool = False) -> int:
+    """Exit by exception stays INFO at any depth; normal section traces are DEBUG."""
+    return logging.INFO if failed else logging.DEBUG
 
 
 def _trace(msg: str, *, level: int = logging.INFO) -> None:
@@ -850,10 +766,10 @@ class ManualStage:
 
 #: Line width of the main log (``report_blocks.WIDTH``) and the indent of a
 #: stage's rows (``report_blocks.DETAIL_INDENT``).
-STAGE_WIDTH = 100
+STAGE_WIDTH = 92
 STAGE_INDENT = 6
-#: The rule above and below a manual stage's banner.
-STAGE_RULE = "=" * STAGE_WIDTH
+#: The rule under a manual stage's banner.
+STAGE_RULE = "-" * STAGE_WIDTH
 
 
 def fmt_wall(seconds: float) -> str:
@@ -942,10 +858,7 @@ def manual_stage(index: int, total: int, title: str, *, name: str | None = None,
 		banner = stage_banner(index, total, title, time.strftime("%H:%M:%S"))
 	except Exception:          # noqa: BLE001 - output never fails a run
 		banner = f"[{index}/{total}] {title}"
-	# The banner between two ``=`` rules, a blank line above (the main log's
-	# layout grid, ``report_blocks``).
 	_say_stage("")
-	_say_stage(STAGE_RULE)
 	_say_stage(banner, stage_index=stage.index, stage_total=stage.total,
 	           stage_title=stage.title)
 	_say_stage(STAGE_RULE)
@@ -1095,23 +1008,3 @@ def fence(name: str, *, sync_ranks: bool = True) -> None:
     if sync_ranks:
         with section(prefix + ".rank_wait." + band):
             barrier("timing-" + name)
-
-
-@contextmanager
-def fenced_section(name: str, *, sync_ranks: bool = True,
-                   announce: bool = False, label: str | None = None):
-    """``fence(name)`` and then ``section(name)``, so the name is written once.
-
-    A fully profiled stage is a sequence of these: the fence attributes the
-    device and rank waits to the band that is about to start, and the section
-    then times the band itself.  Spelling the pair by hand let the two names
-    drift apart, which silently files a band's waits under a different band.
-
-    ``announce``/``label`` forward to :func:`section` so a fenced stage can
-    carry the 60 s heartbeat.  Without that forwarding every caller reaching
-    for the fence -- which is the entire tangential path -- was structurally
-    unable to announce, whatever it passed.
-    """
-    fence(name, sync_ranks=sync_ranks)
-    with section(name, announce=announce, label=label) as node:
-        yield node
