@@ -219,30 +219,57 @@ def _plan_two_component_evidence(
     Every row is a spatial partner: the check runs only when QE types every
     row unitary (:func:`qe_trs_off_reason`).
     """
+    from scipy.spatial import cKDTree
+
     kpts = np.asarray(kpoints, dtype=np.float64)
     spatial = np.asarray(sym_mats_k, dtype=np.int64)
+    nk = int(kpts.shape[0])
+    n_sym = int(spatial.shape[0])
     candidates: list[_TRSEvidence] = []
-    for i, ki in enumerate(kpts):
-        raw = [j for j, kj in enumerate(kpts)
-               if _periodic_max_delta(kj, -ki) < tol]
-        if raw:
-            j = int(raw[0])
-            if j == i:
-                candidates.append(_TRSEvidence("trim", i, j))
-            elif i < j:
-                candidates.append(_TRSEvidence("raw-pair", i, j))
-            continue
+    if nk == 0:
+        return candidates
 
-        hit = None
-        for j, kj in enumerate(kpts):
-            for s, S in enumerate(spatial):
-                if _periodic_max_delta(S @ kj, -ki) < tol:
-                    hit = _TRSEvidence("spatial-pair", i, j, s)
-                    break
-            if hit is not None:
+    def _wrap01(pts):
+        w = np.mod(pts, 1.0)
+        w[w >= 1.0] = 0.0
+        return w
+
+    kpts_w = _wrap01(kpts)
+    neg_kpts = -kpts
+    neg_kpts_w = _wrap01(neg_kpts)
+    query_r = float(tol) + 1.0e-12
+
+    tree_k = cKDTree(kpts_w, boxsize=1.0)
+    raw_nbrs = tree_k.query_ball_point(neg_kpts_w, r=query_r, p=np.inf)
+    unmatched: list[int] = []
+    for i in range(nk):
+        hit_j = None
+        for j in sorted(raw_nbrs[i]):
+            if _periodic_max_delta(kpts[j], neg_kpts[i]) < tol:
+                hit_j = int(j)
                 break
-        if hit is not None:
-            candidates.append(hit)
+        if hit_j is not None:
+            if hit_j == i:
+                candidates.append(_TRSEvidence("trim", i, hit_j))
+            elif i < hit_j:
+                candidates.append(_TRSEvidence("raw-pair", i, hit_j))
+        else:
+            unmatched.append(i)
+
+    if unmatched and n_sym > 0:
+        # Layout (nk, n_sym, 3) -> flat = j * n_sym + s so ascending flat index
+        # matches the exact (smallest j, smallest s) search order.
+        imgs = np.einsum("sij,kj->ksi", spatial, kpts).reshape(nk * n_sym, 3)
+        tree_img = cKDTree(_wrap01(imgs), boxsize=1.0)
+        unmatched_arr = np.asarray(unmatched, dtype=np.int64)
+        sp_nbrs = tree_img.query_ball_point(
+            neg_kpts_w[unmatched_arr], r=query_r, p=np.inf)
+        for u_idx, i in enumerate(unmatched):
+            for flat in sorted(sp_nbrs[u_idx]):
+                if _periodic_max_delta(imgs[flat], neg_kpts[i]) < tol:
+                    j, s = divmod(int(flat), n_sym)
+                    candidates.append(_TRSEvidence("spatial-pair", i, j, s))
+                    break
 
     priority = {"raw-pair": 0, "spatial-pair": 1, "trim": 2}
     candidates.sort(key=lambda e: (
@@ -331,22 +358,43 @@ def _theta_overlap(
             "TRS target is not reciprocal-equivalent to -k_source: "
             f"k_source+k_target={shift_f.tolist()}")
 
-    target_lookup = {
-        tuple(int(v) for v in g): i
-        for i, g in enumerate(np.asarray(target_g, dtype=np.int64))
-    }
-    src_rows: list[int] = []
-    dst_rows: list[int] = []
-    for ig, g in enumerate(np.asarray(source_g, dtype=np.int64)):
-        jg = target_lookup.get(tuple(int(v) for v in (-g - shift)))
-        if jg is not None:
-            src_rows.append(ig)
-            dst_rows.append(jg)
-    if not src_rows:
+    tg = np.asarray(target_g, dtype=np.int64)
+    sg_wanted = -np.asarray(source_g, dtype=np.int64) - shift[None, :]
+    if tg.shape[0] == 0 or sg_wanted.shape[0] == 0:
         return np.zeros((dst.shape[0], src.shape[0]), dtype=np.complex128)
 
-    si = np.asarray(src_rows, dtype=np.int64)
-    ti = np.asarray(dst_rows, dtype=np.int64)
+    _G_OFF = np.int64(1 << 20)
+    if (int(np.max(np.abs(tg))) < (1 << 20)
+            and int(np.max(np.abs(sg_wanted))) < (1 << 20)):
+        tkeys = (((tg[:, 0] + _G_OFF) << np.int64(42))
+                 | ((tg[:, 1] + _G_OFF) << np.int64(21))
+                 | (tg[:, 2] + _G_OFF))
+        skeys = (((sg_wanted[:, 0] + _G_OFF) << np.int64(42))
+                 | ((sg_wanted[:, 1] + _G_OFF) << np.int64(21))
+                 | (sg_wanted[:, 2] + _G_OFF))
+        order = np.argsort(tkeys, kind="stable")
+        tkeys_sorted = tkeys[order]
+        pos = np.searchsorted(tkeys_sorted, skeys, side="right") - 1
+        in_bounds = pos >= 0
+        safe_pos = np.where(in_bounds, pos, 0)
+        matched = in_bounds & (tkeys_sorted[safe_pos] == skeys)
+        si = np.flatnonzero(matched).astype(np.int64)
+        ti = order[safe_pos[matched]].astype(np.int64)
+    else:
+        target_lookup = {tuple(int(v) for v in g): i for i, g in enumerate(tg)}
+        src_rows: list[int] = []
+        dst_rows: list[int] = []
+        for ig, g in enumerate(sg_wanted):
+            jg = target_lookup.get(tuple(int(v) for v in g))
+            if jg is not None:
+                src_rows.append(ig)
+                dst_rows.append(jg)
+        si = np.asarray(src_rows, dtype=np.int64)
+        ti = np.asarray(dst_rows, dtype=np.int64)
+
+    if si.size == 0:
+        return np.zeros((dst.shape[0], src.shape[0]), dtype=np.complex128)
+
     return _theta_gemm(dst, src, ti, si)
 
 

@@ -644,7 +644,8 @@ def _select_block_kernel(mesh: Mesh, m_pad: int, n_rows_pad: int, n_rows: int,
         X = _right_solve_upper_h(Cs, L_sel)
         H2 = distrib_la.replicated_gram(X, axes=CAND)
         H2 = jnp.where(pad[:, None] | pad[None, :], jnp.zeros((), H2.dtype), H2)
-        H2 = H2 + jnp.diag(pad.astype(H2.dtype))
+        diag_idx = jnp.arange(t_pad)
+        H2 = H2.at[diag_idx, diag_idx].add(pad.astype(H2.dtype))
         X = _right_solve_upper_h(X, jnp.linalg.cholesky(H2))
         return lax.all_gather(X, CAND, axis=0, tiled=True)
 
@@ -672,10 +673,14 @@ def _select_block_kernel(mesh: Mesh, m_pad: int, n_rows_pad: int, n_rows: int,
         C, H = block_sm(Y, ids)
         dd0 = jnp.where(col_ok, jnp.real(jnp.diagonal(H)), 0.0)
 
+        slot_offsets = jnp.arange(s_max, dtype=jnp.int32)
+
         def accept_slot(j, st):
             (dd, used, L, sel, n_dir, opiv, odtk, n_pts,
              done, rem, n_acc, acc, H_rem, P_blk, p_cnt) = st
             base = j * s_max
+            cols = base + slot_offsets
+            n_members = slot_size[j]
 
             def _flush_panel(state_h):
                 h_cur, p_cur, _ = state_h
@@ -686,10 +691,12 @@ def _select_block_kernel(mesh: Mesh, m_pad: int, n_rows_pad: int, n_rows: int,
             def _keep_panel(state_h):
                 return state_h
 
-            def member(_, carry):
-                (dd, used, L, sel, n_dir, opiv, odtk, n_pts,
+            def member_cond(carry):
+                return carry[0] < n_members
+
+            def member_body(carry):
+                (k, dd, used, L, sel, n_dir, opiv, odtk, n_pts,
                  H_rem, P_blk, p_cnt) = carry
-                cols = base + jnp.arange(s_max)
                 live = col_ok[cols] & ~used[cols]
                 q = jnp.argmax(jnp.where(live, dd[cols], minus_inf)).astype(jnp.int32)
                 p = base + q
@@ -718,14 +725,16 @@ def _select_block_kernel(mesh: Mesh, m_pad: int, n_rows_pad: int, n_rows: int,
                 odtk = odtk.at[at].set(jnp.where(there, jnp.where(take, dd[p] / sh, 0.0),
                                                  odtk[at]))
                 used = used.at[p].set(used[p] | there)
-                return (dd_new, used, L, sel, n_dir + take.astype(jnp.int32), opiv,
+                return (k + jnp.int32(1), dd_new, used, L, sel,
+                        n_dir + take.astype(jnp.int32), opiv,
                         odtk, n_pts + there.astype(jnp.int32),
                         H_rem, P_blk, p_cnt_next)
 
-            carry = lax.fori_loop(
-                0, s_max, member,
-                (dd, used, L, sel, n_dir, opiv, odtk, n_pts, H_rem, P_blk, p_cnt))
-            (dd, used, L, sel, n_dir, opiv, odtk, n_pts,
+            carry = lax.while_loop(
+                member_cond, member_body,
+                (jnp.int32(0), dd, used, L, sel, n_dir, opiv, odtk, n_pts,
+                 H_rem, P_blk, p_cnt))
+            (_, dd, used, L, sel, n_dir, opiv, odtk, n_pts,
              H_rem, P_blk, p_cnt) = carry
             acc = acc.at[n_acc].set(top_o[j])
             return (dd, used, L, sel, n_dir, opiv, odtk, n_pts, done.at[j].set(True),
@@ -758,7 +767,8 @@ def _select_block_kernel(mesh: Mesh, m_pad: int, n_rows_pad: int, n_rows: int,
         pad = sel < 0
         L_sel = jnp.take(L, jnp.clip(sel, 0, m_b - 1), axis=0)
         L_sel = jnp.where(pad[:, None], jnp.zeros((), L.dtype), L_sel)
-        L_sel = jnp.tril(L_sel) + jnp.diag(pad.astype(L.dtype))
+        diag_idx = jnp.arange(t_pad)
+        L_sel = jnp.tril(L_sel).at[diag_idx, diag_idx].add(pad.astype(L.dtype))
         Q = basis_sm(C, sel, L_sel)
         took = jnp.zeros((G + 1,), bool).at[jnp.where(acc >= 0, acc, G)].set(True)
         took = took.at[G].set(False)
@@ -840,8 +850,10 @@ def sketch_block_select(Y, mesh: Mesh, *, group_id, n_groups: int,
     order = np.argsort(gid, kind="stable")
     starts = np.concatenate([[0], np.cumsum(sizes)])
     members = np.full((G + 1, s_max), -1, dtype=np.int32)
-    for g in range(G):
-        members[g, :sizes[g]] = order[starts[g]:starts[g + 1]]
+    if M > 0:
+        sorted_gid = gid[order]
+        col_pos = np.arange(M, dtype=np.int64) - starts[sorted_gid]
+        members[sorted_gid, col_pos] = order.astype(np.int32)
     sizes_s = np.concatenate([sizes, [0]]).astype(np.int32)
     cand = NamedSharding(mesh, P(CAND))
     rep = NamedSharding(mesh, P())

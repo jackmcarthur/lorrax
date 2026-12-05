@@ -493,16 +493,8 @@ def directed_edge_orbit_table(
 
     n_target = target_steps_i.shape[0]
     shape = (nk, n_target)
-    source_row = np.full(shape, -1, dtype=np.int32)
-    source_direction = np.full(shape, -1, dtype=np.int32)
-    sym_idx = np.full(shape, -1, dtype=np.int32)
-    reverse = np.zeros(shape, dtype=np.bool_)
-    stored_start = np.full(shape, -1, dtype=np.int32)
-    stored_end = np.full(shape, -1, dtype=np.int32)
     target_start = np.broadcast_to(
         np.arange(nk, dtype=np.int32)[:, None], shape).copy()
-    target_end = np.empty(shape, dtype=np.int32)
-    source_step = np.empty(shape + (3,), dtype=np.int32)
 
     grid_rows = _grid_rows(kg)
     shifted_by_source = np.asarray([
@@ -514,71 +506,78 @@ def directed_edge_orbit_table(
         for step in target_steps_i
     ])
 
-    for target in range(nk):
-        for idir, target_step in enumerate(target_steps_i):
-            end = int(shifted_by_target[idir, target])
-            target_end[target, idir] = end
+    target_end = shifted_by_target.T.astype(np.int32)
 
-            src_row = int(irr[target])
-            isym = int(sidx[target])
-            src_start = int(src_ids[src_row])
-            forward = []
-            for jdir in range(source_steps_i.shape[0]):
-                mapped = mapped_steps[isym, jdir]
-                src_end = int(shifted_by_source[jdir, src_start])
-                if (np.array_equal(mapped, target_step)
-                        and int(perms[isym, src_end]) == end):
-                    forward.append((src_row, jdir, isym, src_start, src_end))
-            if len(forward) > 1:
-                _refuse(
-                    "PT-EDGE-CONFLICT",
-                    f"{len(forward)} start-canonical images for target edge "
-                    f"({target}->{end}, step={target_step.tolist()})",
-                    "exactly one source direction per target image",
-                    "remove duplicate/conflicting source directions",
-                )
-            if forward:
-                chosen = forward[0]
-                use_reverse = False
-            else:
-                src_row = int(irr[end])
-                isym = int(sidx[end])
-                src_start = int(src_ids[src_row])
-                backward = []
-                for jdir in range(source_steps_i.shape[0]):
-                    mapped = mapped_steps[isym, jdir]
-                    src_end = int(shifted_by_source[jdir, src_start])
-                    if (np.array_equal(mapped, -target_step)
-                            and int(perms[isym, src_end]) == target):
-                        backward.append((src_row, jdir, isym, src_start, src_end))
-                if len(backward) > 1:
-                    _refuse(
-                        "PT-EDGE-CONFLICT",
-                        f"{len(backward)} endpoint-canonical images for target edge "
-                        f"({target}->{end}, step={target_step.tolist()})",
-                        "exactly one adjoint source direction per target image",
-                        "remove duplicate/conflicting source directions",
-                    )
-                if not backward:
-                    _refuse(
-                        "PT-EDGE-INCOMPLETE",
-                        f"no image for target edge ({target}->{end}, "
-                        f"step={target_step.tolist()})",
-                        "a start-canonical forward image or endpoint-canonical adjoint image",
-                        "include the missing compact source step/representative",
-                    )
-                chosen = backward[0]
-                use_reverse = True
+    # Vectorized forward & adjoint matching over (nk, n_target, n_source).
+    fwd_src_row = irr                                                # (nk,)
+    fwd_isym = sidx                                                  # (nk,)
+    fwd_src_start = src_ids[fwd_src_row]                             # (nk,)
+    fwd_mapped = mapped_steps[fwd_isym]                              # (nk, n_src, 3)
+    fwd_src_end = shifted_by_source[:, fwd_src_start].T              # (nk, n_src)
+    fwd_perm_end = perms[fwd_isym[:, None], fwd_src_end]             # (nk, n_src)
+    fwd_match = (
+        np.all(fwd_mapped[:, None, :, :] == target_steps_i[None, :, None, :], axis=-1)
+        & (fwd_perm_end[:, None, :] == target_end[:, :, None])
+    )                                                                # (nk, n_tgt, n_src)
+    fwd_count = fwd_match.sum(axis=-1)                               # (nk, n_tgt)
 
-            src_row, jdir, isym, src_start, src_end = chosen
-            source_row[target, idir] = src_row
-            source_direction[target, idir] = jdir
-            sym_idx[target, idir] = isym
-            reverse[target, idir] = use_reverse
-            stored_start[target, idir] = src_start
-            stored_end[target, idir] = src_end
-            source_step[target, idir] = (
-                -source_steps_i[jdir] if use_reverse else source_steps_i[jdir])
+    bwd_src_row = irr[target_end]                                    # (nk, n_tgt)
+    bwd_isym = sidx[target_end]                                      # (nk, n_tgt)
+    bwd_src_start = src_ids[bwd_src_row]                             # (nk, n_tgt)
+    bwd_mapped = mapped_steps[bwd_isym]                              # (nk, n_tgt, n_src, 3)
+    bwd_src_end = shifted_by_source.T[bwd_src_start]                 # (nk, n_tgt, n_src)
+    bwd_perm_end = perms[bwd_isym[:, :, None], bwd_src_end]          # (nk, n_tgt, n_src)
+    bwd_match = (
+        np.all(bwd_mapped == (-target_steps_i)[None, :, None, :], axis=-1)
+        & (bwd_perm_end == target_start[:, :, None])
+    )                                                                # (nk, n_tgt, n_src)
+    bwd_count = bwd_match.sum(axis=-1)                               # (nk, n_tgt)
+
+    bad = (fwd_count > 1) | ((fwd_count == 0) & (bwd_count != 1))
+    if np.any(bad):
+        flat_bad = int(np.argmax(bad.ravel()))
+        target, idir = divmod(flat_bad, n_target)
+        end = int(target_end[target, idir])
+        tstep = target_steps_i[idir]
+        fc = int(fwd_count[target, idir])
+        if fc > 1:
+            _refuse(
+                "PT-EDGE-CONFLICT",
+                f"{fc} start-canonical images for target edge "
+                f"({target}->{end}, step={tstep.tolist()})",
+                "exactly one source direction per target image",
+                "remove duplicate/conflicting source directions",
+            )
+        bc = int(bwd_count[target, idir])
+        if bc > 1:
+            _refuse(
+                "PT-EDGE-CONFLICT",
+                f"{bc} endpoint-canonical images for target edge "
+                f"({target}->{end}, step={tstep.tolist()})",
+                "exactly one adjoint source direction per target image",
+                "remove duplicate/conflicting source directions",
+            )
+        _refuse(
+            "PT-EDGE-INCOMPLETE",
+            f"no image for target edge ({target}->{end}, "
+            f"step={tstep.tolist()})",
+            "a start-canonical forward image or endpoint-canonical adjoint image",
+            "include the missing compact source step/representative",
+        )
+
+    use_reverse = (fwd_count == 0)
+    fwd_jdir = np.argmax(fwd_match, axis=-1).astype(np.int32)
+    bwd_jdir = np.argmax(bwd_match, axis=-1).astype(np.int32)
+    source_direction = np.where(use_reverse, bwd_jdir, fwd_jdir).astype(np.int32)
+    source_row = np.where(use_reverse, bwd_src_row, fwd_src_row[:, None]).astype(np.int32)
+    sym_idx = np.where(use_reverse, bwd_isym, fwd_isym[:, None]).astype(np.int32)
+    reverse = use_reverse.astype(np.bool_)
+    stored_start = np.where(use_reverse, bwd_src_start, fwd_src_start[:, None]).astype(np.int32)
+    fwd_chosen_end = fwd_src_end[np.arange(nk)[:, None], fwd_jdir]
+    bwd_chosen_end = np.take_along_axis(bwd_src_end, bwd_jdir[:, :, None], axis=-1)[..., 0]
+    stored_end = np.where(use_reverse, bwd_chosen_end, fwd_chosen_end).astype(np.int32)
+    chosen_steps = source_steps_i[source_direction]
+    source_step = np.where(use_reverse[:, :, None], -chosen_steps, chosen_steps).astype(np.int32)
 
     source_start = np.where(reverse, stored_end, stored_start).astype(np.int32)
     source_end = np.where(reverse, stored_start, stored_end).astype(np.int32)
