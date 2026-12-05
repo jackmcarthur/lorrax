@@ -726,9 +726,8 @@ def resolve_isdf_basis(restart_file, params, input_file, *, n_rmu_bundle,
     for path, whence in cands:
         if not os.path.isfile(path):
             continue
-        from file_io.centroids import refuse_lattice_file
-        refuse_lattice_file(path, "exciton_bands downfold parent table")
-        n_rows = int(np.loadtxt(path, ndmin=2).shape[0])
+        from file_io.centroids import count_centroid_rows
+        n_rows = count_centroid_rows(path)
         if mu_parent and n_rows != mu_parent:
             log(f"  [downfold] {path} ({whence}) has {n_rows} rows, not the "
                 f"parent's {mu_parent} — not the table this bundle was "

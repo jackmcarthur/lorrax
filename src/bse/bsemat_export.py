@@ -507,11 +507,16 @@ def _head_parents(keys, *, tables, sym, grid, n_rmu_pad):
     return tp, q_full, q_parent, idx, need
 
 
-def _parent_columns(need, *, zeta_path, n_qi, n_rmu, n_rmu_pad, mesh_xy):
-    """``ζ_{q_p}(μ, G_p)/√Ω`` at every distinct parent slot of ``need`` (device, mu_pad each), and Omega."""
+def _parent_columns(need, *, zeta_path, zeta_lattice, n_qi, n_rmu, n_rmu_pad, mesh_xy):
+    """``ζ_{q_p}(μ, G_p)/√Ω`` at every distinct parent slot of ``need`` (device, mu_pad each), and Omega.
+
+    ``zeta_lattice``: the lattice of the deck's centroid rows in the
+    ``file_io.isdf_header.off_box_lattice`` spelling (``None`` for box cells); a
+    ζ fitted on other rows is refused by the loader.
+    """
     from zeta_loader import ZetaLoader
     cols = {}
-    with ZetaLoader(zeta_path, mesh=mesh_xy) as zl:
+    with ZetaLoader(zeta_path, mesh=mesh_xy, centroid_lattice=zeta_lattice) as zl:
         omega = float(zl.cell_volume)
         gcomp = np.asarray(zl.gvec_components, dtype=np.int64)
         ngk = np.asarray(zl.ngk_per_q, dtype=np.int64)
@@ -576,11 +581,13 @@ def _unfold_to_keys(cols, need, keys, *, tp, sym, grid, n_qi, n_rmu_pad, mesh_xy
     return out
 
 
-def head_columns(keys, *, zeta_path, tables, sym, grid, n_rmu, n_rmu_pad, mesh_xy):
+def head_columns(keys, *, zeta_path, zeta_lattice, tables, sym, grid, n_rmu, n_rmu_pad,
+                 mesh_xy):
     """ζ_q(μ, G)/√Ω at each requested ``(iq, G)`` of the full grid (device, (n_keys, mu_pad)).
 
     Each key's parent column is ``G_p = S⁻¹(q + G) − q_p`` at its wedge q_p, read
-    from ``zeta_q.h5`` and carried to q by ``symmetry_maps.unfold_isdf_one_leg``
+    from ``zeta_q.h5`` (centroid rows on ``zeta_lattice``, :func:`_parent_columns`)
+    and carried to q by ``symmetry_maps.unfold_isdf_one_leg``
     (preselected carrier). Keys of one wedge q that need different parent
     slots (zone-boundary ties) go through separate unfold layers.
     """
@@ -588,8 +595,9 @@ def head_columns(keys, *, zeta_path, tables, sym, grid, n_rmu, n_rmu_pad, mesh_x
     _services.ensure_on_path()
     tp, q_full, q_parent, _, need = _head_parents(keys, tables=tables, sym=sym, grid=grid,
                                                   n_rmu_pad=n_rmu_pad)
-    cols, omega = _parent_columns(need, zeta_path=zeta_path, n_qi=q_parent.shape[0],
-                                  n_rmu=n_rmu, n_rmu_pad=n_rmu_pad, mesh_xy=mesh_xy)
+    cols, omega = _parent_columns(need, zeta_path=zeta_path, zeta_lattice=zeta_lattice,
+                                  n_qi=q_parent.shape[0], n_rmu=n_rmu, n_rmu_pad=n_rmu_pad,
+                                  mesh_xy=mesh_xy)
     out = _unfold_to_keys(cols, need, keys, tp=tp, sym=sym, grid=grid, n_qi=q_parent.shape[0],
                           n_rmu_pad=n_rmu_pad, mesh_xy=mesh_xy)
     return out, q_full, omega
@@ -626,8 +634,8 @@ def _self_images(parents, *, q_parent, idx, tp, sym, grid):
     return out
 
 
-def head_split_keys(keys, z_keys, V_flat, W_flat, *, zeta_path, tables, sym, grid, n_rmu,
-                    n_rmu_pad, v_head_q, q_frac, head_K, bvec, rcond, mesh_xy):
+def head_split_keys(keys, z_keys, V_flat, W_flat, *, zeta_path, zeta_lattice, tables, sym, grid,
+                    n_rmu, n_rmu_pad, v_head_q, q_frac, head_K, bvec, rcond, mesh_xy):
     """E3–E5 at every head key from ONE eigendecomposition per wedge q (docs/theory/bgw-bsemat-export.md#split-ibz).
 
     A star member S q of wedge q_p carries the parent tiles by the centroid action
@@ -663,8 +671,8 @@ def head_split_keys(keys, z_keys, V_flat, W_flat, *, zeta_path, tables, sym, gri
     slots = sorted({need[kk] for kk, (iq, _) in enumerate(keys) if iq != 0})
     parents = sorted({p for p, _ in slots})
     self_iq = _self_images(parents, q_parent=q_parent, idx=idx, tp=tp, sym=sym, grid=grid)
-    cols, _ = _parent_columns(slots, zeta_path=zeta_path, n_qi=n_qi, n_rmu=n_rmu,
-                              n_rmu_pad=n_rmu_pad, mesh_xy=mesh_xy)
+    cols, _ = _parent_columns(slots, zeta_path=zeta_path, zeta_lattice=zeta_lattice, n_qi=n_qi,
+                              n_rmu=n_rmu, n_rmu_pad=n_rmu_pad, mesh_xy=mesh_xy)
 
     face = NamedSharding(mesh_xy, P("x", "y"))
     rs = NamedSharding(mesh_xy, P())
@@ -755,47 +763,46 @@ def head_split_keys(keys, z_keys, V_flat, W_flat, *, zeta_path, tables, sym, gri
 # 4. gauge map into the coarse WFN's coefficient gauge
 # ---------------------------------------------------------------------------
 
-#: Bytes of one FFT-box chunk in the gauge map's ψ_file(r_μ) evaluation (``gflat_to_rmu`` scan).
-GAUGE_BOX_CHUNK_BYTES = 1 << 28
 #: Relative singular-value cut of the block polar factor (the parallel-transport links' value).
 GAUGE_POLAR_RCOND = 1.0e-10
 
 
-def gauge_map(psi, *, wfn_co, k_rows, bands_abs, centroid_frac, fft_grid, nv, enk_win, mesh_xy,
-              guard=8):
+def gauge_map(psi, *, wfn_co, k_rows, bands_abs, centroid_rows, centroid_lattice, fft_grid, nv,
+              enk_win, mesh_xy, guard=8):
     """Window unitaries ``U[k] (nb, nb)`` with ψ_LX ≈ ψ_file U, valence and conduction blocks.
 
     ``psi`` (nk_L, nb, ns, μ) device, LORRAX ψ at the centroids (canonical order,
     bands ascending); ``k_rows[j]`` the LORRAX k of WFN row j; ``bands_abs``
     the absolute 0-based file bands of ψ's band axis; ``enk_win`` (nk_L, nb) Ry
-    the restart's energies of those bands (gated against the file's). The file states over the
-    window plus ``guard`` bands each side are evaluated at the (grid-rounded)
-    centroids, ψ_LX is fitted by least squares (the centroids are not a
-    quadrature, dipfix), and each block's polar factor is kept. Returns
-    ``(U (nk_wfn, nb_pad, nb_pad) device face, figures)``.
+    the restart's energies of those bands (gated against the file's).
+    ``centroid_rows`` (μ, 3) integer rows on ``centroid_lattice`` (M1, M2, M3),
+    the FFT grid for box cells (``file_io.centroids.read_centroid_table``). The
+    file states over the window plus ``guard`` bands each side are evaluated at
+    the centroids ``u_μ = rows / lattice``, ψ_LX is fitted by least squares (the
+    centroids are not a quadrature, dipfix), and each block's polar factor is
+    kept. Returns ``(U (nk_wfn, nb_pad, nb_pad) device face, figures)``.
 
     Device route, all existing LORRAX paths: ``WfnLoader.load(k='ibz')`` reads the
-    file's own rows (no unfold; the collective read at P > 1) and the GW face
-    transform ``gflat_to_rmu`` evaluates them at the centroid grid points,
-    ``ψ_file,b(r_μ) = Σ_G c_b(G) e^{2πi(G+k)·r_μ}`` (``norm='forward'``, the
-    loader's own k table). The normal equations ``(A*Aᵀ) X = A*Bᵀ`` are formed
+    file's own rows (no unfold; the collective read at P > 1) and GW's centroid
+    face kernel (``common.psi_G_store.load_parent_psi_G``, faces only) evaluates
+    ``ψ_file,b(u_μ) = Σ_G c_b(G) e^{2πi(G+k)·u_μ}`` on the box or off it (the
+    loader's own k table; the kernel's 1/√N_r is undone, so A is the
+    forward-normalised sample). The normal equations ``(A*Aᵀ) X = A*Bᵀ`` are formed
     with μ over the whole mesh and solved batched over k; the block polar factors
     go through ``distrib_la.plan_polar_factor(...).batched`` on the batch-reshard
     route, as the parallel-transport links do. ``mesh_xy`` is the run's mesh.
     """
+    from types import SimpleNamespace
     from file_io.commit_state import open_h5_settled
     import distrib_la as dla
     from wfn_loader import WfnLoader
-    from common.collectives import device_put_process_local
     from common.gvec_fft_box import build_sphere_box_index
-    from common.wfn_layout import band_sphere_spec
-    from common.wfn_transforms import gflat_to_rmu, load_psi_gflat_padded
+    from common.psi_G_store import load_parent_psi_G
     from runtime.padding import padded_axis
     t0 = time.time()
     grid = tuple(int(n) for n in fft_grid)
-    r_mu = np.mod(np.rint(np.asarray(centroid_frac) * np.asarray(grid)[None, :]).astype(np.int64),
-                  np.asarray(grid)[None, :]).astype(np.int32)
-    nb, ns, n_mu = int(psi.shape[1]), int(psi.shape[2]), len(r_mu)
+    rows = np.asarray(centroid_rows, dtype=np.int64)
+    nb, ns, n_mu = int(psi.shape[1]), int(psi.shape[2]), int(rows.shape[0])
     nc = nb - nv
     k_rows = np.asarray(k_rows, dtype=np.int64)
     with open_h5_settled(wfn_co, "r") as w:
@@ -810,11 +817,8 @@ def gauge_map(psi, *, wfn_co, k_rows, bands_abs, centroid_frac, fft_grid, nv, en
         raise ValueError(f"GATE bsemat_band_offset: WFN_co row {j} window energies differ "
                          f"from the restart's by {de[j]:.3e} Ry; want the same bands.")
 
-    # The target carrier is legal before the FFT, so its existing explicit
-    # band-to-centroid mover never needs an unshardable physical-mu slice.
     mu_w = int(padded_axis(n_mu, mesh_xy, name="bsemat gauge centroid axis").carrier)
-    r_mu = np.pad(r_mu, ((0, mu_w-n_mu), (0, 0)))
-    # ψ_file(r_μ): (nk_wfn, nbg_pad, ns, μ), bands over XY (zero pad bands).
+    # ψ_file(u_μ): (nk_wfn, nbg, ns, μ) on GW's centroid face.
     with WfnLoader(wfn_co, mesh=mesh_xy) as loader:
         if int(loader.nspinor) != ns or int(loader.nkpts) != nk_w:
             raise ValueError(f"GATE bsemat_gauge_layout: WFN_co has nspinor {int(loader.nspinor)}, "
@@ -826,18 +830,16 @@ def gauge_map(psi, *, wfn_co, k_rows, bands_abs, centroid_frac, fft_grid, nv, en
             if np.unique(g_index[j, :ngk[j]]).size != int(ngk[j]):
                 raise ValueError(f"GATE bsemat_gauge_box_alias: WFN_co row {j}'s G sphere aliases "
                                  f"on the FFT grid {grid}; the centroid grid must hold the sphere.")
-        psi_G = load_psi_gflat_padded(loader, (b_lo, b_hi), mesh_xy=mesh_xy, bispinor=False, k="ibz")
-        A_r = gflat_to_rmu(
-            psi_G, device_put_process_local(g_index, NamedSharding(mesh_xy, P(None, None))), r_mu,
-            mesh=mesh_xy, fft_grid=grid, kvecs_frac=loader.kvecs(k="ibz"), norm="forward",
-            chunk_size=max(1, GAUGE_BOX_CHUNK_BYTES // (ns * int(np.prod(grid)) * 16)))
-        del psi_G
+        meta = SimpleNamespace(fft_grid=grid, nspinor=ns, nk_tot=nk_w, b_id_4_user=b_hi)
+        A_r = load_parent_psi_G(
+            wfn=loader, mesh_xy=mesh_xy, meta=meta, band_range=(b_lo, b_hi), band_chunk=nbg,
+            centroid_indices=rows, centroid_lattice=centroid_lattice, placement="none",
+            k_domain="ibz", print_fn=log.debug).faces[0]
 
-    # Keep the FFT result on all-rank centroids using the existing exact
-    # band-product mover, then fit only the requested logical band window.
-    from common.staged_reshard import band_to_product_r_reshard
-    A_r = band_to_product_r_reshard(mesh_xy)(A_r)
-    A_r = _canonical_psi(A_r, mesh_xy, n_mu_logical=n_mu, n_mu_out=mu_w)
+    # The face onto all-rank centroids, at the forward normalisation, then the
+    # fit of the requested logical band window.
+    A_r = _canonical_psi(A_r * np.sqrt(float(np.prod(grid))), mesh_xy,
+                         n_mu_logical=n_mu, n_mu_out=mu_w)
     B = _canonical_psi(psi, mesh_xy, n_mu_logical=n_mu, n_mu_out=mu_w, rows=k_rows)
     U, fig = _gauge_unitaries(A_r, B, nbg=nbg, w0=w0, nv=nv, mesh_xy=mesh_xy)
     fig.update(energy_mismatch_max_ry=float(np.max(de)), wall_s=round(time.time()-t0, 3))
@@ -1209,7 +1211,8 @@ def _export_context(*, input_file, wfn_co, n_val, n_cond, rcond, bgw_eps, use_ga
     from file_io import bgw_bsemat as F
     from file_io.restart_bundle import (_find_restart_file, read_metadata,
                                         refuse_mpa_static_w)
-    from file_io.centroids import load_centroids
+    from file_io.centroids import read_centroid_table, refuse_lattice_rows
+    from file_io.isdf_header import off_box_lattice
     from gw.lr_channels import slab_shells
     from .bse_loading import load_bse_data_from_restart_sharded
     from .bse_window import resolve_n_occ
@@ -1229,6 +1232,14 @@ def _export_context(*, input_file, wfn_co, n_val, n_cond, rcond, bgw_eps, use_ga
     wfn = WfnLoader(wfn_path)
     sym = wfn.symmetry()
     header = read_metadata(restart)
+    # The deck's centroid rows on their lattice (the FFT grid for box cells):
+    # the ζ columns are read on it and the gauge map samples the file there.
+    centroids_path = (params["centroids_file"] if os.path.isabs(params["centroids_file"])
+                      else os.path.join(os.path.dirname(os.path.abspath(input_file)),
+                                        params["centroids_file"]))
+    _, cent_rows, cent_lattice, _ = read_centroid_table(
+        centroids_path, tuple(int(x) for x in wfn.fft_grid))
+    zeta_lattice = off_box_lattice(cent_lattice, wfn.fft_grid)
 
     # ── 1. the bundle at full q ───────────────────────────────────────────
     data = load_bse_data_from_restart_sharded(
@@ -1262,6 +1273,9 @@ def _export_context(*, input_file, wfn_co, n_val, n_cond, rcond, bgw_eps, use_ga
                             if qflag == 0 else "on the restart grid, where WFNq_co is not read; "
                             "fix: drop --wfnq-co"))
     if qflag == 0:
+        refuse_lattice_rows(cent_lattice, wfn.fft_grid,
+                            "lorrax-bsemat at an off-grid exciton_Q (its htransform leg and "
+                            "per-Q zeta refit read FFT-box cells)")
         require_offgrid_zeta(restart, nk, exciton_Q)     # GATE bsemat_finite_q_offgrid
     if c_rows is not None and len(set(c_rows.tolist())) != nk:
         raise ValueError("GATE bsemat_k_bijection: WFN_co k points do not cover the grid once")
@@ -1314,8 +1328,9 @@ def _export_context(*, input_file, wfn_co, n_val, n_cond, rcond, bgw_eps, use_ga
     key_pair = np.array([[key_of[(int(iq_pair[i, j]), tuple(int(v) for v in np.rint(
         K[i, j] - q_full_L[iq_pair[i, j]]).astype(np.int64)))] for j in range(nk)] for i in range(nk)])
     zeta_path = os.path.join(os.path.dirname(restart), "zeta_q.h5")
-    z_keys, _, omega = head_columns(keys, zeta_path=zeta_path, tables=tables, sym=sym, grid=grid,
-                                    n_rmu=n_rmu, n_rmu_pad=n_rmu_pad, mesh_xy=mesh_xy)
+    z_keys, _, omega = head_columns(keys, zeta_path=zeta_path, zeta_lattice=zeta_lattice,
+                                    tables=tables, sym=sym, grid=grid, n_rmu=n_rmu,
+                                    n_rmu_pad=n_rmu_pad, mesh_xy=mesh_xy)
     n_ties = len(keys) - len({k[0] for k in keys})
     _log(f"[bsemat] {nk} k, {len(keys)} head columns ({n_ties} extra from zone-boundary ties, "
          f"kernel q list of {len(q_list)} from the {q_src}); Ω = {omega:.4f} bohr³")
@@ -1336,7 +1351,8 @@ def _export_context(*, input_file, wfn_co, n_val, n_cond, rcond, bgw_eps, use_ga
     V_flat = jax.jit(lambda w: w.reshape(w.shape[0], w.shape[1], -1),
                      out_shardings=NamedSharding(mesh_xy, P("x", "y", None)))(data["V_q_full"])
     W11, y_keys, figs, split_stats = head_split_keys(
-        keys, z_keys, V_flat, W_flat, zeta_path=zeta_path, tables=tables, sym=sym, grid=grid,
+        keys, z_keys, V_flat, W_flat, zeta_path=zeta_path, zeta_lattice=zeta_lattice,
+        tables=tables, sym=sym, grid=grid,
         n_rmu=n_rmu, n_rmu_pad=n_rmu_pad, v_head_q=v_head_q, q_frac=q_full_L, head_K=K_ch,
         bvec=bvec, rcond=rcond, mesh_xy=mesh_xy)
     _log("[bsemat] split: max solve residual %.2e, head_row min/max %.6f/%.6f, "
@@ -1355,15 +1371,12 @@ def _export_context(*, input_file, wfn_co, n_val, n_cond, rcond, bgw_eps, use_ga
     n_occ_w = int(resolve_n_occ(enk, input_file=input_file))
     bands_abs = b0 + np.arange(n_occ_w - n_val, n_occ_w + n_cond)
     enk_win = enk[:, n_occ_w - n_val:n_occ_w + n_cond]
-    cent_frac = load_centroids(params["centroids_file"] if os.path.isabs(params["centroids_file"])
-                               else os.path.join(os.path.dirname(os.path.abspath(input_file)),
-                                                 params["centroids_file"]),
-                               tuple(int(x) for x in wfn.fft_grid))[0]
     nb = n_val + n_cond
     eye = lambda: _identity_gauge(nk, nb, mesh_xy)
     gmap = lambda psi, wfile, rows, e: gauge_map(
-        psi, wfn_co=wfile, k_rows=rows, bands_abs=bands_abs, centroid_frac=cent_frac,
-        fft_grid=wfn.fft_grid, nv=n_val, enk_win=e, mesh_xy=mesh_xy)
+        psi, wfn_co=wfile, k_rows=rows, bands_abs=bands_abs, centroid_rows=cent_rows,
+        centroid_lattice=cent_lattice, fft_grid=wfn.fft_grid, nv=n_val, enk_win=e,
+        mesh_xy=mesh_xy)
     if use_gauge_map:
         U_file, gfig = gmap(psi_win, wfn_v, kv_rows, enk_win)
     else:

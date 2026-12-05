@@ -74,8 +74,12 @@ hash, so regenerating centroids invalidates its ζ and restart tensors.
 A table may instead hold rows of a finer lattice: its header ends with
 `# centroid lattice: M1 M2 M3` and every row is `n1/M1 n2/M2 n3/M3`
 (`file_io.centroids.write_centroid_file`). `lorrax-gw` runs on such a table
-for the charge set of a scalar or spinor deck; a bispinor deck and the other
-drivers refuse it (`GATE centroid_lattice_unported`).
+for the charge set of a scalar or spinor deck, and so do the drivers after it:
+the BSE (its restart reader and static-W rebuild), `lorrax-bsemat` on the
+restart grid, the downfold and `lx doctor`. A bispinor deck, htransform and
+every driver that needs it (BSE on `kgrid_fine`, exciton bands, `lorrax-bsemat`
+at an off-grid `exciton_Q`) and TD-GW refuse it
+(`GATE centroid_lattice_unported`).
 
 Invoke: `python3 -m centroid.kmeans_cli n_centroids -i deck.in [--density-mode current]`.
 The projector sweep partitions IBZ parents across ranks, so useful parallelism

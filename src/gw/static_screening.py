@@ -81,7 +81,7 @@ def build_static_w_from_restart(filename, input_file, mesh_xy, *, print_fn=print
     no rank-one head (the BSE loader inserts the returned head once).
     """
     from wfn_loader import WfnLoader
-    from file_io import load_centroid_basis, refuse_lattice_rows
+    from file_io import load_centroid_basis
     from .gw_init import prepare_band_metadata, prepare_isdf_and_wavefunctions
     from .head_correction import HeadResolver
     from .restart_q_storage import take_pre_unfold
@@ -105,8 +105,10 @@ def build_static_w_from_restart(filename, input_file, mesh_xy, *, print_fn=print
     wfn = WfnLoader(config.paths.wfn_file, mesh=mesh_xy)
     material_class = infer_material_class(wfn.occs)
     sym = wfn.symmetry()
+    # Rows on any lattice: GW's own ISDF setup reads them (its face kernel
+    # samples psi at rows / lattice) and the screening's q wedge and long-range
+    # channels take meta.mu_basis.lattice; a bispinor deck refused above.
     basis = load_centroid_basis(config.paths.centroids_file, wfn.fft_grid, sym=sym)
-    refuse_lattice_rows(basis.lattice, wfn.fft_grid, "static screening")
     if not basis.orbit_closed:
         sym = sym.trivial_view()
     config = dataclasses.replace(config, restart=True, do_screened=True).with_band_request(
