@@ -26,7 +26,11 @@ import jax.numpy as jnp
 from psp.radial.build_projectors_qe import (
     build_E_blocks_full, pseudo_has_j_channels, pseudo_soc_strength_ry,
 )
-from psp.radial.solid_harmonics import solid_harmonics_jax as _solid_harmonics_jax
+from psp.radial.solid_harmonics import (
+    all_solid_harmonics as _all_solid_harmonics,
+    all_solid_harmonics_and_grad as _all_solid_harmonics_and_grad,
+    solid_harmonics_jax as _solid_harmonics_jax,
+)
 from runtime.padding import padded_axis
 from common.log import block as log_block, get_logger, message
 
@@ -34,23 +38,104 @@ log = get_logger(__name__)
 
 
 @functools.partial(jax.tree_util.register_dataclass,
-                   data_fields=('groups',),
-                   meta_fields=('spans', 'nspinor', 'total_R'))
+                   data_fields=('groups', 'fast_mats', 'diag_real_all'),
+                   meta_fields=('spans', 'kinds', 'dims', 'nspinor',
+                                'total_R', 'is_hermitian'))
 @dataclass(frozen=True)
 class CompactVNLCoupling:
-    """SOC matrices once per channel, with canonical contiguous row spans."""
+    """SOC matrices once per channel with exact sparsity fast-paths.
+
+    ``groups`` holds the canonical ``(ns, ns, R_ch, R_ch)`` channel blocks
+    (tiny, independent of ``natoms``).  ``fast_mats`` holds the specialized
+    representation per channel selected by exact-zero classification in
+    :func:`compact_vnl_coupling`:
+
+    - ``"diag_real"``: real, spin-diagonal, row-diagonal ``(R_ch, ns)`` f64.
+      When every channel qualifies, ``diag_real_all`` ``(total_R, ns)`` f64
+      reduces the entire coupling to a single elementwise multiply.
+    - ``"real_spin_diag_m_diag"``: real, spin-diagonal, spin-identical,
+      m-diagonal ``D_beta`` ``(nbeta, nbeta)`` f64 (QE ``average_pp`` and
+      scalar-relativistic non-diagonal ``PP_DIJ``).
+    - ``"beta_diag_soc"``: complex128 SOC block-diagonal across ``beta``,
+      ``(nbeta, msize * ns, msize * ns)``.
+    - ``"full"``: general complex128 ``(R_ch * ns, R_ch * ns)`` (e.g. Gaunt
+      off-diagonal ``PP_DIJ`` with ``soc=True``).
+    """
     groups: tuple
+    fast_mats: tuple
+    diag_real_all: jax.Array | None
     spans: tuple
+    kinds: tuple
+    dims: tuple
     nspinor: int
     total_R: int
+    is_hermitian: bool = True
+
+
+def _classify_channel_coupling(E_np: np.ndarray, nbeta: int, msize: int):
+    """Exact-zero algebraic classification of one ``(ns, ns, R_ch, R_ch)`` block."""
+    ns = int(E_np.shape[0])
+    R_ch = int(E_np.shape[2])
+    is_real = bool(np.all(E_np.imag == 0.0))
+    spin_diag = (ns == 1) or bool(
+        np.all(E_np[0, 1] == 0.0) and np.all(E_np[1, 0] == 0.0)
+    )
+    if is_real and spin_diag:
+        # Check row-diagonal: E[s, s, r, q] == 0 for r != q.
+        eye_r = np.eye(R_ch, dtype=bool)
+        row_diag = all(
+            bool(np.all(E_np[s, s].real[~eye_r] == 0.0)) for s in range(ns)
+        )
+        if row_diag:
+            d_rs = np.stack(
+                [np.diag(E_np[s, s].real) for s in range(ns)], axis=1
+            ).astype(np.float64, copy=False)  # (R_ch, ns)
+            return "diag_real", jnp.asarray(d_rs, dtype=jnp.float64)
+
+        # Check spin-identical and m-diagonal/m-independent: D_beta (x) I_m (x) I_s.
+        spin_same = (ns == 1) or bool(np.array_equal(E_np[0, 0].real, E_np[1, 1].real))
+        if spin_same and nbeta * msize == R_ch:
+            E4 = E_np[0, 0].real.reshape(nbeta, msize, nbeta, msize)
+            eye_m = np.eye(msize, dtype=bool)
+            m_off = E4.transpose(0, 2, 1, 3)[..., ~eye_m]
+            if bool(np.all(m_off == 0.0)):
+                D0 = E4[:, 0, :, 0]
+                if all(bool(np.array_equal(E4[:, m, :, m], D0)) for m in range(1, msize)):
+                    return "real_spin_diag_m_diag", jnp.asarray(
+                        np.ascontiguousarray(D0, dtype=np.float64), dtype=jnp.float64)
+
+    # Check beta-diagonal SOC (standard ONCV FR without off-diagonal PP_DIJ).
+    if nbeta > 1 and nbeta * msize == R_ch:
+        E6 = E_np.reshape(ns, ns, nbeta, msize, nbeta, msize)
+        eye_b = np.eye(nbeta, dtype=bool)
+        if bool(np.all(E6.transpose(0, 1, 3, 5, 2, 4)[..., ~eye_b] == 0.0)):
+            # (nbeta, msize, ns, msize, ns) -> (nbeta, msize*ns, msize*ns)
+            blocks = [
+                np.ascontiguousarray(
+                    E6[:, :, b, :, b, :].transpose(2, 0, 3, 1).reshape(
+                        msize * ns, msize * ns),
+                    dtype=np.complex128)
+                for b in range(nbeta)
+            ]
+            return "beta_diag_soc", jnp.asarray(np.stack(blocks, axis=0), dtype=jnp.complex128)
+
+    # General dense channel block with fused (r, s) and (q, t) axes.
+    E_rs = np.ascontiguousarray(
+        E_np.transpose(2, 0, 3, 1).reshape(R_ch * ns, R_ch * ns),
+        dtype=np.complex128)
+    return "full", jnp.asarray(E_rs, dtype=jnp.complex128)
 
 
 def compact_vnl_coupling(setup):
     """Plan the ordinary VNL action from authenticated coupled row metadata."""
     max_rows = max((ch.R for ch in setup.channels), default=1)
     blocks = _coupled_projector_row_blocks(setup, max_rows)
-    groups, spans = [], []
+    groups, fast_mats, spans, kinds, dims = [], [], [], [], []
+    diag_chunks = []
+    all_diag_real = True
+    is_hermitian = True
     cursor = 0
+    ns = int(setup.nspinor)
     for ich, ch in enumerate(setup.channels):
         rows = [(start, stop) for start, stop, channel in blocks if channel == ich]
         if not rows:
@@ -59,55 +144,192 @@ def compact_vnl_coupling(setup):
             if start != cursor:
                 raise ValueError('compact VNL requires canonical contiguous channel rows')
             cursor = stop
-        E = np.asarray(ch.E)[:setup.nspinor, :setup.nspinor]
-        if E.shape != (setup.nspinor, setup.nspinor, ch.R, ch.R):
+        E = np.asarray(ch.E, dtype=np.complex128)[:ns, :ns]
+        if E.shape != (ns, ns, ch.R, ch.R):
             raise ValueError('compact VNL coupling has inconsistent SOC block shape')
-        groups.append(jnp.asarray(E))
+        scale = float(np.max(np.abs(E))) if E.size else 0.0
+        if scale > 0.0:
+            herm_err = float(np.max(np.abs(E - np.conj(E.transpose(1, 0, 3, 2)))))
+            if herm_err > 1e-13 * max(scale, 1.0):
+                is_hermitian = False
+        kind, fast_mat = _classify_channel_coupling(E, int(ch.nbeta), int(ch.msize))
+        groups.append(jnp.asarray(E, dtype=jnp.complex128))
+        fast_mats.append(fast_mat)
         spans.append((rows[0][0], rows[-1][1]))
-    return CompactVNLCoupling(tuple(groups), tuple(spans),
-                              int(setup.nspinor), int(setup.total_R))
+        kinds.append(kind)
+        dims.append((len(rows), int(ch.nbeta), int(ch.msize), int(ch.R)))
+        if kind == "diag_real":
+            diag_chunks.append(np.tile(np.asarray(fast_mat, dtype=np.float64), (len(rows), 1)))
+        else:
+            all_diag_real = False
+    if all_diag_real and int(setup.total_R) > 0:
+        diag_real_all = jnp.asarray(np.concatenate(diag_chunks, axis=0), dtype=jnp.float64)
+    elif all_diag_real and int(setup.total_R) == 0:
+        diag_real_all = jnp.zeros((0, ns), dtype=jnp.float64)
+    else:
+        diag_real_all = None
+    return CompactVNLCoupling(
+        groups=tuple(groups),
+        fast_mats=tuple(fast_mats),
+        diag_real_all=diag_real_all,
+        spans=tuple(spans),
+        kinds=tuple(kinds),
+        dims=tuple(dims),
+        nspinor=ns,
+        total_R=int(setup.total_R),
+        is_hermitian=bool(is_hermitian),
+    )
+
+
+def build_dense_E_super(setup: "VNLSetup") -> jax.Array:
+    """Explicitly materialize dense ``(ns, ns, total_R, total_R)`` ``E_super`` on demand.
+
+    Production paths consume :class:`CompactVNLCoupling` exclusively so setup
+    memory stays O(n_species) instead of O(N_atom^2).  This helper exists only
+    for legacy diagnostics or unit tests that explicitly inspect dense ``E_super``.
+    """
+    ns = int(setup.nspinor)
+    total_R = int(setup.total_R)
+    E_super = np.zeros((ns, ns, total_R, total_R), dtype=np.complex128)
+    offset = 0
+    for ch in setup.channels:
+        E_np = np.asarray(ch.E, dtype=np.complex128)[:ns, :ns]
+        for _a in range(int(ch.natoms)):
+            E_super[:, :, offset:offset + ch.R, offset:offset + ch.R] = E_np
+            offset += ch.R
+    return jnp.asarray(E_super, dtype=jnp.complex128)
+
+
+def coupling_nspinor(obj) -> int:
+    """Return the spinor count of a ``VNLSetup``, ``VNLKData``, or coupling."""
+    ns = getattr(obj, "nspinor", None)
+    if ns is not None:
+        return int(ns)
+    compact = getattr(obj, "E_compact", None)
+    if compact is not None:
+        return int(compact.nspinor)
+    e_sup = getattr(obj, "E_super", None)
+    if e_sup is not None:
+        return int(e_sup.shape[0])
+    if isinstance(obj, CompactVNLCoupling):
+        return int(obj.nspinor)
+    return int(obj.shape[0])
 
 
 def preferred_coupling(obj):
     """Return sparse :class:`CompactVNLCoupling` when attached, else dense ``E_super``."""
     compact = getattr(obj, "E_compact", None)
-    return compact if compact is not None else obj.E_super
+    if compact is not None:
+        return compact
+    e_sup = getattr(obj, "E_super", None)
+    if e_sup is not None:
+        return e_sup
+    if isinstance(obj, VNLSetup):
+        return compact_vnl_coupling(obj)
+    raise ValueError("object carries neither E_compact nor E_super")
 
 
 def apply_projector_coupling(coefficients, coupling):
     """Apply E to ``coefficients[..., row, spin, vector]`` in either representation.
 
     Supports arbitrary leading batch axes (e.g. Cartesian ``(3, R, s, v)`` or
-    second-derivative ``(3, 3, R, s, v)``) by folding leading axes into the
-    vector GEMM axis so all components contract in one BLAS-3 call per channel
-    group with zero dense off-block zeros.
+    stacked ``(4, R, s, v)``) without full-tensor ``moveaxis`` copies, using
+    real / spin-diagonal / m-diagonal / beta-diagonal fast paths whenever the
+    channel matrix has exact zero structure.
     """
     if coefficients.ndim < 3:
         raise ValueError(
             f"apply_projector_coupling: expected ndim >= 3, got shape {coefficients.shape}")
     lead = coefficients.shape[:-3]
     n_row, n_spin, n_vec = coefficients.shape[-3:]
-    if lead:
-        n_lead = int(np.prod(lead))
-        coeff_3d = jnp.moveaxis(
-            coefficients.reshape((n_lead, n_row, n_spin, n_vec)), 0, 2
-        ).reshape(n_row, n_spin, n_lead * n_vec)
-        out_3d = apply_projector_coupling(coeff_3d, coupling)
-        return jnp.moveaxis(
-            out_3d.reshape(n_row, n_spin, n_lead, n_vec), 2, 0
-        ).reshape(lead + (n_row, n_spin, n_vec))
     if not isinstance(coupling, CompactVNLCoupling):
+        if lead:
+            return jnp.einsum('stRQ,...Qtv->...Rsv', coupling, coefficients, optimize=True)
         return jnp.einsum('stRQ,Qtv->Rsv', coupling, coefficients, optimize=True)
+
+    # Whole-operator fast path: every channel is real, spin-diagonal, row-diagonal.
+    if coupling.diag_real_all is not None:
+        d = coupling.diag_real_all.reshape((1,) * len(lead) + (n_row, n_spin, 1))
+        return coefficients * d
+
+    if not coupling.fast_mats:
+        return jnp.zeros_like(coefficients)
+
+    n_lead = int(np.prod(lead)) if lead else 1
+    c_4d = coefficients.reshape((n_lead, n_row, n_spin, n_vec))
     results = []
-    for E, (start, stop) in zip(coupling.groups, coupling.spans):
-        block = coefficients[start:stop].reshape(
-            -1, E.shape[-1], *coefficients.shape[1:])
-        # Fold atom and vector into one GEMM axis; avoid a separate tiny
-        # batched GEMM per atom, as well as dynamic gather/scatter kernels.
-        block = jnp.einsum('strq,aqtv->arsv', E, block, optimize=True)
-        results.append(block.reshape(stop-start, *coefficients.shape[1:]))
-    return (jnp.concatenate(results, axis=0) if results
-            else jnp.zeros_like(coefficients))
+    for mat, (start, stop), kind, (natoms, nbeta, msize, R_ch) in zip(
+            coupling.fast_mats, coupling.spans, coupling.kinds, coupling.dims):
+        blk = c_4d[:, start:stop, :, :]  # (L, natoms*R_ch, ns, nv)
+        if kind == "diag_real":
+            # mat: (R_ch, ns) float64 -> elementwise multiply
+            out = blk.reshape(n_lead, natoms, R_ch, n_spin, n_vec) * mat[None, None, :, :, None]
+        elif kind == "real_spin_diag_m_diag":
+            # mat: (nbeta, nbeta) float64
+            blk_f = blk.reshape(n_lead * natoms, nbeta, msize * n_spin * n_vec)
+            out = jnp.einsum('pq,aqk->apk', mat, blk_f, optimize=True)
+        elif kind == "beta_diag_soc":
+            # mat: (nbeta, msize*ns, msize*ns) complex128; (m, s) are contiguous!
+            blk_f = blk.reshape(n_lead * natoms, nbeta, msize * n_spin, n_vec)
+            out = jnp.einsum('bij,abjv->abiv', mat, blk_f, optimize=True)
+        else:
+            # full: mat (R_ch*ns, R_ch*ns) complex128; (r, s) are contiguous!
+            blk_f = blk.reshape(n_lead * natoms, R_ch * n_spin, n_vec)
+            if n_lead * natoms == 1:
+                out = mat @ blk_f[0]
+            else:
+                out = jnp.einsum('ij,ajv->aiv', mat, blk_f, optimize=True)
+        results.append(out.reshape(n_lead, stop - start, n_spin, n_vec))
+    merged = results[0] if len(results) == 1 else jnp.concatenate(results, axis=1)
+    return merged.reshape(lead + (n_row, n_spin, n_vec))
+
+
+def apply_projector_coupling_rns(coefficients, coupling):
+    """Transpose-free E coupling for ``coefficients[..., row, vector, spin]``.
+
+    Matches ``psi_G``'s contiguous ``(nb, ns, nG)`` layout so ``apply_vnl`` /
+    ``apply_H_k`` / ``apply_vnl_velocity_to_ket`` avoid swapping ``(nb, ns)``
+    around the O(nG) projection and re-expansion GEMMs.
+    """
+    if coefficients.ndim < 3:
+        raise ValueError(
+            f"apply_projector_coupling_rns: expected ndim >= 3, got shape {coefficients.shape}")
+    lead = coefficients.shape[:-3]
+    n_row, n_vec, n_spin = coefficients.shape[-3:]
+    if not isinstance(coupling, CompactVNLCoupling):
+        if lead:
+            return jnp.einsum('stRQ,...Qvt->...Rvs', coupling, coefficients, optimize=True)
+        return jnp.einsum('stRQ,Qvt->Rvs', coupling, coefficients, optimize=True)
+
+    if coupling.diag_real_all is not None:
+        d = coupling.diag_real_all.reshape((1,) * len(lead) + (n_row, 1, n_spin))
+        return coefficients * d
+
+    if not coupling.fast_mats:
+        return jnp.zeros_like(coefficients)
+
+    n_lead = int(np.prod(lead)) if lead else 1
+    c_4d = coefficients.reshape((n_lead, n_row, n_vec, n_spin))
+    results = []
+    for mat, (start, stop), kind, (natoms, nbeta, msize, R_ch) in zip(
+            coupling.fast_mats, coupling.spans, coupling.kinds, coupling.dims):
+        blk = c_4d[:, start:stop, :, :]  # (L, natoms*R_ch, nv, ns)
+        if kind == "diag_real":
+            out = blk.reshape(n_lead, natoms, R_ch, n_vec, n_spin) * mat[None, None, :, None, :]
+        elif kind == "real_spin_diag_m_diag":
+            blk_f = blk.reshape(n_lead * natoms, nbeta, msize * n_vec * n_spin)
+            out = jnp.einsum('pq,aqk->apk', mat, blk_f, optimize=True)
+        elif kind == "beta_diag_soc":
+            mat5 = mat.reshape(nbeta, msize, n_spin, msize, n_spin)
+            blk_f = blk.reshape(n_lead * natoms, nbeta, msize, n_vec, n_spin)
+            out = jnp.einsum('bmsqt,abqvt->abmvs', mat5, blk_f, optimize=True)
+        else:
+            mat4 = mat.reshape(R_ch, n_spin, R_ch, n_spin)
+            blk_f = blk.reshape(n_lead * natoms, R_ch, n_vec, n_spin)
+            out = jnp.einsum('rsqt,aqvt->arvs', mat4, blk_f, optimize=True)
+        results.append(out.reshape(n_lead, stop - start, n_vec, n_spin))
+    merged = results[0] if len(results) == 1 else jnp.concatenate(results, axis=1)
+    return merged.reshape(lead + (n_row, n_vec, n_spin))
 
 
 def projector_coupling_diagonal(Z, coupling):
@@ -118,17 +340,108 @@ def projector_coupling_diagonal(Z, coupling):
             result = result + jnp.real(jnp.sum(
                 jnp.conj(Z) * (coupling[spin, spin] @ Z), axis=0))
         return result
+    if coupling.diag_real_all is not None:
+        spin_sum_d = jnp.sum(coupling.diag_real_all, axis=1)  # (total_R,)
+        return jnp.sum((Z.real * Z.real + Z.imag * Z.imag) * spin_sum_d[:, None], axis=0)
     result = jnp.zeros(Z.shape[1], dtype=Z.real.dtype)
-    for E, (start, stop) in zip(coupling.groups, coupling.spans):
-        block_Z = Z[start:stop].reshape(-1, E.shape[-1], Z.shape[1])
-        EZ = jnp.einsum('ssrq,aqg->arg', E, block_Z, optimize=True)
-        result = result + jnp.real(jnp.sum(jnp.conj(block_Z) * EZ, axis=(0, 1)))
+    ns = int(coupling.nspinor)
+    for E, mat, (start, stop), kind, (natoms, nbeta, msize, R_ch) in zip(
+            coupling.groups, coupling.fast_mats, coupling.spans,
+            coupling.kinds, coupling.dims):
+        block_Z = Z[start:stop]
+        if kind == "diag_real":
+            d_sum = jnp.sum(mat, axis=1)  # (R_ch,)
+            bz = block_Z.reshape(natoms, R_ch, Z.shape[1])
+            result = result + jnp.sum(
+                (bz.real * bz.real + bz.imag * bz.imag) * d_sum[None, :, None],
+                axis=(0, 1))
+        elif kind == "real_spin_diag_m_diag":
+            bz = block_Z.reshape(natoms, nbeta, msize, Z.shape[1])
+            EZ = jnp.einsum('pq,aqmg->apmg', float(ns) * mat, bz, optimize=True)
+            result = result + jnp.real(jnp.sum(jnp.conj(bz) * EZ, axis=(0, 1, 2)))
+        else:
+            bz = block_Z.reshape(natoms, R_ch, Z.shape[1])
+            E_ss = jnp.einsum('ssrq->rq', E)
+            EZ = jnp.einsum('rq,aqg->arg', E_ss, bz, optimize=True)
+            result = result + jnp.real(jnp.sum(jnp.conj(bz) * EZ, axis=(0, 1)))
     return result
 
 
 # ---------------------------------------------------------------------------
 # Data structures
 # ---------------------------------------------------------------------------
+
+def _build_unique_atom_and_eigts(
+    row_tau_np: np.ndarray,
+    B: np.ndarray,
+    q_max: float,
+    fft_grid=None,
+):
+    """Deduplicate atom positions and precompute 1D ``eigts1/2/3`` phase tables.
+
+    Returns ``(atom_tau, atom_tau_cart, row_atom_idx, eigts_x, eigts_y,
+    eigts_z, eigts_half, Binv)`` on device (except ``eigts_half`` static tuple).
+    """
+    B_np = np.asarray(B, dtype=np.float64)
+    det = float(np.linalg.det(B_np)) if B_np.shape == (3, 3) else 0.0
+    Binv_np = np.linalg.inv(B_np) if abs(det) > 1e-30 else np.zeros((3, 3), dtype=np.float64)
+
+    tau_2d = np.asarray(row_tau_np, dtype=np.float64).reshape(-1, 3)
+    n_rows = int(tau_2d.shape[0])
+    if n_rows == 0:
+        z_tau = jnp.zeros((0, 3), dtype=jnp.float64)
+        z_idx = jnp.zeros((0,), dtype=jnp.int32)
+        z_eig = jnp.zeros((0, 1), dtype=jnp.complex128)
+        return (z_tau, z_tau, z_idx, z_eig, z_eig, z_eig, (0, 0, 0),
+                jnp.asarray(Binv_np, dtype=jnp.float64))
+
+    # Deduplicate exact crystal-coordinate triples while preserving first-seen order.
+    uniq_list: list[np.ndarray] = []
+    key_to_idx: dict[tuple[float, float, float], int] = {}
+    row_atom_idx_np = np.empty(n_rows, dtype=np.int32)
+    for r in range(n_rows):
+        t = tau_2d[r]
+        key = (float(t[0]), float(t[1]), float(t[2]))
+        idx = key_to_idx.get(key)
+        if idx is None:
+            idx = len(uniq_list)
+            key_to_idx[key] = idx
+            uniq_list.append(t)
+        row_atom_idx_np[r] = idx
+
+    atom_tau_np = np.asarray(uniq_list, dtype=np.float64).reshape(-1, 3)
+    atom_tau_cart_np = atom_tau_np @ Binv_np.T
+
+    # Size each 1D phase table to cover the full FFT box and the q_max sphere.
+    half = [8, 8, 8]
+    if abs(det) > 1e-30 and float(q_max) > 0.0:
+        for d in range(3):
+            col_norm = float(np.linalg.norm(Binv_np[:, d]))
+            bound = int(np.ceil(float(q_max) * col_norm)) + 4
+            half[d] = max(half[d], bound)
+    if fft_grid is not None:
+        for d in range(3):
+            half[d] = max(half[d], int(fft_grid[d]))
+
+    eigts = []
+    for d in range(3):
+        m_d = int(half[d])
+        g_vals = np.arange(-m_d, m_d + 1, dtype=np.float64)
+        # Integer lattice shifts leave exp(-2pi i g * tau) invariant; wrap tau to
+        # [0, 1) so large supercell/shifted coordinates avoid sin/cos arg-reduction loss.
+        tau_frac = atom_tau_np[:, d] - np.floor(atom_tau_np[:, d])
+        tab = np.exp(-2j * np.pi * np.outer(tau_frac, g_vals))
+        eigts.append(jnp.asarray(tab, dtype=jnp.complex128))
+
+    return (
+        jnp.asarray(atom_tau_np, dtype=jnp.float64),
+        jnp.asarray(atom_tau_cart_np, dtype=jnp.float64),
+        jnp.asarray(row_atom_idx_np, dtype=jnp.int32),
+        eigts[0], eigts[1], eigts[2],
+        (int(half[0]), int(half[1]), int(half[2])),
+        jnp.asarray(Binv_np, dtype=jnp.float64),
+    )
+
 
 @dataclass
 class ChannelMeta:
@@ -147,22 +460,23 @@ class ChannelMeta:
 class VNLSetup:
     """K-independent VNL data.  Built once from pseudopotentials.
 
-    Radial form factors are stored as tables on a uniform q-grid.
-    Per-row metadata (beta_idx, l, m, tau) is pre-flattened so the
-    per-k Z assembly is a single vectorized operation — no loops.
+    Radial form factors are stored as 4-point cubic Lagrange tables on a
+    uniform q-grid.  Per-row metadata (beta_idx, l, m, atom_idx) and 1D
+    separable ``eigts1/2/3`` atomic phase tables are precomputed on device so
+    per-k Z and dZ assembly is fully vectorized with zero ``exp`` over G.
     """
     channels: list[ChannelMeta]
     dq: float
     n_q: int
     q_max: float
     G_table: jax.Array              # (total_nbeta, n_q)
-    Gp_table: jax.Array             # (total_nbeta, n_q)
+    Gp_table: jax.Array | None      # (total_nbeta, n_q) or None if derivatives=False
     prefactor: float                # 4π/√Ω
     B: np.ndarray                   # (3,3) crystal→Cartesian
     cell_volume: float
     total_R: int
     nspinor: int
-    E_super: jax.Array | None = None  # (nspinor, nspinor, total_R, total_R)
+    E_super: jax.Array | None = None  # lazy/on-demand only (None by default)
     E_compact: CompactVNLCoupling | None = None
     l_max: int = 0
     # WHICH PROJECTORS THESE ARE.  True = j-resolved (spin-orbit in V_NL);
@@ -172,50 +486,70 @@ class VNLSetup:
     # ``nspinor``.
     soc: bool = True
     # HOW ``soc`` was decided, as one human-readable line for the
-    # producers' report blocks.  The production stdout filter keeps only
-    # WARNING-class legacy prints, so this line is how an informational
-    # verdict reaches the report.
+    # producers' report blocks.
     soc_provenance: str = ""
-    # ── Pre-flattened per-row metadata for vectorized Z assembly ──
-    # Each row r of Z(total_R, nG) is: c_il * G[beta_idx[r], q] * S[l[r], m[r], G] * phase[tau[r], G]
-    row_beta_idx: jax.Array | None = None  # (total_R,) int — which G_table row
-    row_l: jax.Array | None = None         # (total_R,) int — angular momentum
-    row_m: jax.Array | None = None         # (total_R,) int — m index into S_all[l]
-    row_tau: jax.Array | None = None       # (total_R, 3) float — atom position (crystal)
-    # ``(start, stop, channel_index)`` for each independently coupled atom
-    # block.  Low-memory kernels traverse these blocks without ever splitting
-    # a canonical ``ChannelMeta.E`` matrix or inventing a second dense D.
+    # ── Pre-flattened per-row metadata for vectorized Z/dZ assembly ──
+    row_beta_idx: jax.Array | None = None  # (total_R,) int32 — which G_table row
+    row_l: jax.Array | None = None         # (total_R,) int32 — angular momentum
+    row_m: jax.Array | None = None         # (total_R,) int32 — m index into S_all[l]
+    row_tau: jax.Array | None = None       # (total_R, 3) float64 — atom position (crystal)
     coupled_row_blocks: tuple[tuple[int, int, int], ...] = ()
-    # Analytic second radial derivative of the reduced projector form factor.
-    # Kept beside G/Gp so every VNL derivative consumes the same radial owner.
     Gpp_table: jax.Array | None = None     # (total_nbeta, n_q)
-    # Content identity built from the host radial/projector/E data before
-    # device transfer.  Empty only on hand-built test fixtures; production
-    # uniform gauge transactions refuse an empty value.
     uniform_gauge_fingerprint: str = ""
+    # ── On-device constants & 1D eigts1/2/3 atomic phase tables ──
+    B_dev: jax.Array | None = None         # (3, 3) float64
+    Binv_dev: jax.Array | None = None      # (3, 3) float64
+    dq_dev: jax.Array | None = None        # () float64
+    prefactor_dev: jax.Array | None = None # () float64
+    row_cil: jax.Array | None = None       # (total_R,) complex128: prefactor * i^l
+    atom_tau: jax.Array | None = None      # (N_at, 3) float64
+    atom_tau_cart: jax.Array | None = None # (N_at, 3) float64: atom_tau @ Binv.T
+    row_atom_idx: jax.Array | None = None  # (total_R,) int32
+    eigts_x: jax.Array | None = None       # (N_at, 2*Mx+1) complex128
+    eigts_y: jax.Array | None = None       # (N_at, 2*My+1) complex128
+    eigts_z: jax.Array | None = None       # (N_at, 2*Mz+1) complex128
+    eigts_half: tuple[int, int, int] | None = None
+
+    def __post_init__(self):
+        if self.B_dev is None and self.B is not None:
+            self.B_dev = jnp.asarray(np.asarray(self.B, dtype=np.float64), dtype=jnp.float64)
+        if self.dq_dev is None:
+            self.dq_dev = jnp.asarray(float(self.dq), dtype=jnp.float64)
+        if self.prefactor_dev is None:
+            self.prefactor_dev = jnp.asarray(float(self.prefactor), dtype=jnp.float64)
+        if self.row_cil is None and self.row_l is not None:
+            row_l_np = np.asarray(self.row_l, dtype=np.int64)
+            self.row_cil = jnp.asarray(
+                float(self.prefactor) * (1j) ** row_l_np, dtype=jnp.complex128)
+        if (self.atom_tau is None or self.eigts_x is None) and self.row_tau is not None:
+            (self.atom_tau, self.atom_tau_cart, self.row_atom_idx,
+             self.eigts_x, self.eigts_y, self.eigts_z,
+             self.eigts_half, Binv_dev) = _build_unique_atom_and_eigts(
+                np.asarray(self.row_tau, dtype=np.float64),
+                np.asarray(self.B, dtype=np.float64),
+                float(self.q_max),
+            )
+            if self.Binv_dev is None:
+                self.Binv_dev = Binv_dev
+        elif self.Binv_dev is None and self.B is not None:
+            B_np = np.asarray(self.B, dtype=np.float64)
+            det = float(np.linalg.det(B_np)) if B_np.shape == (3, 3) else 0.0
+            self.Binv_dev = jnp.asarray(
+                np.linalg.inv(B_np) if abs(det) > 1e-30 else np.zeros((3, 3)),
+                dtype=jnp.float64)
 
 
 @dataclass
 class VNLKData:
     """Per-k-point VNL projector data.  Precomputed for fast apply."""
     Z: jax.Array                    # (total_R, nG) complex128
-    E_super: jax.Array              # (nspinor, nspinor, total_R, total_R)
+    E_super: jax.Array | None       # (nspinor, nspinor, total_R, total_R) or None
     nG: int
     total_R: int
-    # Optional: Cartesian k-derivatives for velocity.  ``None`` IF AND ONLY
-    # IF the builder was called with ``compute_dZ=False`` — a builder asked
-    # for dZ always returns a ``(3, total_R, nG)`` array, including the
-    # degenerate ``total_R == 0`` case (no channels), where it is the empty
-    # array rather than ``None``.  Consumers may therefore branch on
-    # ``compute_dZ``, never on ``dZ is None`` after asking for it.
     dZ: jax.Array | None            # (3, total_R, nG), or None iff not asked for
-    # 1 on the k's physical G, 0 on the ngkmax pad — None when the G-list
-    # was the k's own ragged sphere.  Set by ``build_vnl_kdata`` (the
-    # SymMaps path), which ALSO zeroes Z/dZ on the pad columns, so this
-    # field documents the layout rather than being a required argument to
-    # anything: a kdata from that route is already inert on the pad.
     g_mask: np.ndarray | None = None   # (nG,) float64 or None
     E_compact: CompactVNLCoupling | None = None
+    Z_dZ: jax.Array | None = None      # (4, total_R, nG) stacked [Z, dZ] when compute_dZ=True
 
 
 @dataclass(frozen=True)
@@ -443,6 +777,7 @@ def build_vnl_setup(
     nspinor: int | None = None,
     q_max: float | None = None,
     compute_contact: bool = False,
+    derivatives: bool = True,
     print_fn=None,
 ) -> VNLSetup:
     """Build k-independent VNL data: radial tables, channel metadata.
@@ -454,26 +789,23 @@ def build_vnl_setup(
     meta : Meta, optional — used with sym for q_max scan.
     pseudos : dict — element → UPF
     n_q : int, optional — radial-table node count.  ``None`` (default)
-        scales it with q_max so the grid spacing dq is ECUT-INDEPENDENT
-        (target 5e-4 bohr⁻¹, floor 4000 nodes).  The historical fixed
-        n_q=4000 made dq GROW with the cutoff — at 80 Ry (dq ≈ 2.3e-3)
-        the linear interp of the sharply curved Fe/Zn 3d/semicore-s form
-        factors cost a measured 0.0024/0.0011 meV on the KIH diagonal vs
-        QE (2026-08-28 atom sweep); at dq = 5e-4 that is ~1e-4 meV, below
-        the light-element agreement floor, for a ~3 s (was ~1 s) one-time
-        per-run table build.  Pass an explicit n_q to override.
+        scales it with q_max for 4-point cubic Lagrange interpolation at
+        ecut-independent spacing ``dq ≈ 5e-3 bohr⁻¹`` (floor 400 nodes),
+        achieving ``<1e-11`` accuracy at ~10× smaller tables than linear
+        interpolation at ``dq = 5e-4``.  Pass an explicit ``n_q`` to override.
     q_max : float, optional — if provided, skip the k-point scan for q_max.
+    compute_contact : bool
+        Opt in to the extra analytic ``G''`` radial table needed by the
+        uniform nonlocal contact and uniform-gauge content fingerprint.
+    derivatives : bool
+        Build ``Gp_table`` (``H_{l+1}`` derivative Hankel).  Pass ``False``
+        from callers that never compute ``dZ`` (``kin_ion``, ``kpm_dos``,
+        ``run_nscf``) to skip the ``l+1`` radial pass.
 
     j-RESOLVED vs j-AVERAGED projectors are read from QE's
     ``<spinorbit>`` (:func:`resolve_soc_mode`); there is no ``soc`` input.
     The verdict lands in :attr:`VNLSetup.soc` and, as one human-readable
     line, :attr:`VNLSetup.soc_provenance`.
-
-    compute_contact : bool
-        Opt in to the extra analytic ``G''`` radial table needed by the
-        uniform nonlocal contact.  False by default so existing Hamiltonian,
-        NSCF, and dipole setup pays no l+2 Bessel compilation/pass and no
-        uniform-gauge content-fingerprint pass.
     """
     from psp.species import extract_species, build_atom_species_map
     from psp.radial_tables import build_all_tables
@@ -506,58 +838,57 @@ def build_vnl_setup(
                 G_pad, g_mask = tab.at(ik)
                 kvec = np.asarray(tab.kvecs[ik], dtype=float)
                 K_cart = (G_pad.astype(float) + kvec[None, :]) @ B
-                # Pad rows are G=(0,0,0), i.e. |k| — small, but not
-                # provably below the physical maximum, so zero them
-                # rather than argue about it.  q_max only ever grows the
-                # radial table, so an over-estimate is harmless while an
-                # under-estimate silently clips the form factors.
                 qk = np.sqrt(np.sum(K_cart ** 2, axis=1)) * g_mask
                 if qk.size:
                     q_max = max(q_max, float(np.max(qk)))
     q_max *= 1.01
 
     if n_q is None:
-        # dq ecut-independent (see docstring): a fixed node count over a
-        # cutoff-dependent [0, q_max] hands the COARSEST table to exactly
-        # the hard-pseudo/high-ecut decks whose form factors curve most.
-        n_q = max(4000, int(np.ceil(q_max / 5.0e-4)) + 1)
+        # 4-point cubic Lagrange at dq ≈ 5e-3 bohr⁻¹ achieves <1e-11 error
+        # with ~10× smaller L1/L2-resident tables than linear at dq = 5e-4.
+        n_q = max(400, int(np.ceil(q_max / 5.0e-3)) + 1)
 
-    # Extract species data and projector tables
-    species_list = extract_species(pseudos)
+    # Filter species with natoms > 0 BEFORE running any radial Hankel transform.
+    all_species = extract_species(pseudos)
+    all_natoms, all_tau, _ = build_atom_species_map(wfn, all_species)
+    live_indices = [isp for isp in range(len(all_species))
+                    if int(all_natoms[isp]) > 0]
+    species_list = [all_species[isp] for isp in live_indices]
+    species_natoms = [int(all_natoms[isp]) for isp in live_indices]
+    species_tau = [all_tau[isp, :int(all_natoms[isp])] for isp in live_indices]
+
     compute_contact = bool(compute_contact)
+    need_derivs = bool(derivatives) or compute_contact
     tables = build_all_tables(
         species_list, q_max, n_q,
-        second_derivatives=compute_contact)
-    species_natoms, species_tau, _ = build_atom_species_map(wfn, species_list)
-    q_grid = tables["q"]
-    dq = tables["dq"]
+        projectors=True,
+        include_vloc=False,
+        derivatives=need_derivs,
+        second_derivatives=compute_contact,
+        return_device=True,
+    )
+    dq = float(tables["dq"])
+    q_dev = tables["q_device"]
+    q_pos = q_dev > 0.0
+    q_safe = jnp.where(q_pos, q_dev, 1.0)
 
     # ── E blocks: the ONLY soc-dependent piece of the whole setup ──
-    # A non-j-averageable FR pseudopotential (opposite-sign D_jj, QE's
-    # average_pp would NaN) raises ValueError here when QE <spinorbit>=false
-    # or nspinor=1 promised the averaged operator.
-    live = [sp.element for isp, sp in enumerate(species_list)
-            if int(species_natoms[isp]) > 0]
+    live = [sp.element for sp in species_list]
     E_by_el = {el: build_E_blocks_full(pseudos[el], soc=soc_resolved)
                for el in live}
 
-    # Build channels and G_l/G'_l tables from species projectors
+    # Build channels and G_l/G'_l tables directly on device (no CPU q^l round-trip).
     channels: list[ChannelMeta] = []
-    channel_elements: list[str] = []
-    G_rows: list[np.ndarray] = []
-    Gp_rows: list[np.ndarray] = []
-    Gpp_rows: list[np.ndarray] = []
+    G_rows: list[jax.Array] = []
+    Gp_rows: list[jax.Array] = []
+    Gpp_rows: list[jax.Array] = []
     beta_idx = 0
 
     for isp, sp in enumerate(species_list):
-        natoms = int(species_natoms[isp])
-        if natoms == 0:
-            continue
-        tau = species_tau[isp, :natoms]
-
+        natoms = species_natoms[isp]
+        tau = species_tau[isp]
         E_blocks = E_by_el[sp.element]
 
-        # Group projectors by l
         per_l: dict[int, list[int]] = {}
         for ip in range(sp.n_proj):
             l = int(sp.proj_l[ip])
@@ -570,33 +901,24 @@ def build_vnl_setup(
             nbeta = len(proj_ids)
             msize = 2 * l + 1
             R = nbeta * msize
+            ql = None if l == 0 else (q_safe ** l)
 
-            # F_l(q) from pre-built tables → G_l = F_l/q^l.
-            # Gp_l = dG_l/dq is obtained ANALYTICALLY via the Bessel-recurrence
-            # formula  dG_l/dq = -H_{l+1}(β; q)/q^l  (see radial_tables.py).
-            # H_{l+1} is the *raw* (unscaled) deriv Hankel pre-computed by
-            # build_all_tables on GPU; we apply the q^l division here.  This
-            # replaces an earlier central-FD derivative which was O(dq²)
-            # biased for curved G_l(q) and led to ~10% errors in velocity
-            # matrix elements taken via jax.jvp through _table_interp.
             for ip in proj_ids:
                 F_vals = tables["proj_tables"][isp][ip]
-                H_vals = tables["deriv_tables"][isp][ip]
+                H_vals = tables["deriv_tables"][isp][ip] if need_derivs else None
                 Gpp_vals = (tables["second_deriv_tables"][isp][ip]
                             if compute_contact else None)
                 if l == 0:
-                    G_vals = F_vals.copy()
-                    Gp_vals = -H_vals
+                    G_vals = F_vals
+                    Gp_vals = -H_vals if need_derivs else None
                 else:
-                    G_vals = np.empty(n_q, dtype=np.float64)
-                    G_vals[1:] = F_vals[1:] / q_grid[1:] ** l
-                    G_vals[0] = tables["reduced_origins"][isp][ip]
-                    Gp_vals = np.zeros(n_q, dtype=np.float64)
-                    Gp_vals[1:] = -H_vals[1:] / q_grid[1:] ** l
-                    # q=0 limit of dG_l/dq is 0 (j_{l+1}(qr) ~ q^{l+1}, so
-                    # H_{l+1}/q^l → 0 as q → 0).
+                    origin_val = float(tables["reduced_origins"][isp][ip])
+                    G_vals = jnp.where(q_pos, F_vals / ql, origin_val)
+                    Gp_vals = (jnp.where(q_pos, -H_vals / ql, 0.0)
+                               if need_derivs else None)
                 G_rows.append(G_vals)
-                Gp_rows.append(Gp_vals)
+                if need_derivs:
+                    Gp_rows.append(Gp_vals)
                 if compute_contact:
                     Gpp_rows.append(Gpp_vals)
 
@@ -605,27 +927,24 @@ def build_vnl_setup(
                 tau=tau, E=E_np, beta_table_start=beta_idx,
                 natoms=natoms,
             ))
-            channel_elements.append(sp.element)
             beta_idx += nbeta
 
-    G_table_np = (np.stack(G_rows).astype(np.float64, copy=False)
-                  if G_rows else np.zeros((0, n_q), dtype=np.float64))
-    Gp_table_np = (np.stack(Gp_rows).astype(np.float64, copy=False)
-                   if Gp_rows else np.zeros((0, n_q), dtype=np.float64))
-    Gpp_table_np = (
-        (np.stack(Gpp_rows).astype(np.float64, copy=False)
-         if Gpp_rows else np.zeros((0, n_q), dtype=np.float64))
-        if compute_contact else None)
-    G_table = jnp.asarray(G_table_np, dtype=jnp.float64)
-    Gp_table = jnp.asarray(Gp_table_np, dtype=jnp.float64)
-    Gpp_table = (None if Gpp_table_np is None
-                 else jnp.asarray(Gpp_table_np, dtype=jnp.float64))
+    G_table = (jnp.stack(G_rows, axis=0).astype(jnp.float64)
+               if G_rows else jnp.zeros((0, n_q), dtype=jnp.float64))
+    Gp_table = (
+        (jnp.stack(Gp_rows, axis=0).astype(jnp.float64)
+         if Gp_rows else jnp.zeros((0, n_q), dtype=jnp.float64))
+        if need_derivs else None
+    )
+    Gpp_table = (
+        (jnp.stack(Gpp_rows, axis=0).astype(jnp.float64)
+         if Gpp_rows else jnp.zeros((0, n_q), dtype=jnp.float64))
+        if compute_contact else None
+    )
     total_R = sum(ch.R * ch.natoms for ch in channels)
     l_max = max((ch.l for ch in channels), default=0)
 
-    # ── Pre-flatten per-row metadata for vectorized Z assembly ──
-    # Each row of Z corresponds to one (atom, beta, m) combination.
-    # Flatten ALL channels into (total_R,) index arrays.
+    # ── Pre-flatten per-row metadata for vectorized Z/dZ assembly ──
     row_beta_idx = []
     row_l = []
     row_m = []
@@ -647,21 +966,25 @@ def build_vnl_setup(
                 (block_start, row_offset, channel_index))
 
     row_beta_idx_j = jnp.asarray(row_beta_idx, dtype=jnp.int32)
-    row_l_j = jnp.asarray(row_l, dtype=jnp.int32)
+    row_l_np = np.asarray(row_l, dtype=np.int32)
+    row_l_j = jnp.asarray(row_l_np, dtype=jnp.int32)
     row_m_j = jnp.asarray(row_m, dtype=jnp.int32)
-    row_tau_np = np.array(row_tau, dtype=np.float64).reshape(-1, 3) if row_tau else np.zeros((0, 3), dtype=np.float64)
+    row_tau_np = (np.array(row_tau, dtype=np.float64).reshape(-1, 3)
+                  if row_tau else np.zeros((0, 3), dtype=np.float64))
     row_tau_j = jnp.asarray(row_tau_np, dtype=jnp.float64)
 
-    # ── Pre-build E_super (k-independent block-diagonal D-matrix) ──
-    E_super = np.zeros((nspinor, nspinor, total_R, total_R),
-                       dtype=np.complex128)
-    offset = 0
-    for ch, el in zip(channels, channel_elements):
-        E_np = np.asarray(E_by_el[el][ch.l])[:nspinor, :nspinor]
-        for _a in range(ch.natoms):
-            E_super[:, :, offset:offset + ch.R, offset:offset + ch.R] = E_np
-            offset += ch.R
+    fft_grid = getattr(wfn, "fft_grid", None)
+    if fft_grid is None and meta is not None:
+        fft_grid = getattr(meta, "fft_grid", None)
+    (atom_tau_j, atom_tau_cart_j, row_atom_idx_j,
+     eigts_x, eigts_y, eigts_z, eigts_half, Binv_dev) = _build_unique_atom_and_eigts(
+        row_tau_np, B, q_max, fft_grid=fft_grid)
+    row_cil_j = jnp.asarray(
+        float(prefactor) * (1j) ** row_l_np.astype(np.int64),
+        dtype=jnp.complex128)
 
+    # E_super is NOT built eagerly (O(N_atom^2) memory bomb at 1k atoms).
+    # E_compact is mandatory everywhere; build_dense_E_super(setup) exists on demand.
     uniform_gauge_fingerprint = ""
     setup = VNLSetup(
         channels=channels,
@@ -670,13 +993,23 @@ def build_vnl_setup(
         prefactor=prefactor,
         B=B, cell_volume=cell_volume,
         total_R=total_R, nspinor=nspinor,
-        E_super=jnp.asarray(E_super, dtype=jnp.complex128), l_max=l_max,
+        E_super=None, l_max=l_max,
         soc=bool(soc_resolved),
         row_beta_idx=row_beta_idx_j,
         row_l=row_l_j, row_m=row_m_j, row_tau=row_tau_j,
         coupled_row_blocks=tuple(coupled_row_blocks),
         Gpp_table=Gpp_table,
         uniform_gauge_fingerprint=uniform_gauge_fingerprint,
+        B_dev=jnp.asarray(B, dtype=jnp.float64),
+        Binv_dev=Binv_dev,
+        dq_dev=jnp.asarray(dq, dtype=jnp.float64),
+        prefactor_dev=jnp.asarray(prefactor, dtype=jnp.float64),
+        row_cil=row_cil_j,
+        atom_tau=atom_tau_j,
+        atom_tau_cart=atom_tau_cart_j,
+        row_atom_idx=row_atom_idx_j,
+        eigts_x=eigts_x, eigts_y=eigts_y, eigts_z=eigts_z,
+        eigts_half=eigts_half,
     )
     setup.E_compact = compact_vnl_coupling(setup)
 
@@ -694,16 +1027,16 @@ def build_vnl_setup(
             f"{el} '{v}'" for el, v in gaunt.items())
     setup.soc_provenance = provenance
     if compute_contact:
-        # Authenticate the exact host values before device transfer.  This is
-        # the single PP/SOC/radial identity consumed by the uniform current,
-        # contact, and Hall transaction; ordinary VNL/dipole setup neither
-        # has the G'' capability nor pays this O(table-size) pass.
+        # Authenticate exact radial/projector/E_compact values (no dense E_super!).
         import hashlib
         from common.parallel_transport import fingerprint_update_value
 
         digest = hashlib.sha256()
-        digest.update(b"lorrax.vnl_uniform_gauge/v1\0")
+        digest.update(b"lorrax.vnl_uniform_gauge/v2\0")
 
+        G_table_np = np.asarray(G_table, dtype=np.float64)
+        Gp_table_np = np.asarray(Gp_table, dtype=np.float64)
+        Gpp_table_np = np.asarray(Gpp_table, dtype=np.float64)
         for label, value in (
             ("B_cart", B),
             ("cell_volume", np.float64(cell_volume)),
@@ -715,13 +1048,15 @@ def build_vnl_setup(
             ("Gp", Gp_table_np),
             ("Gpp", Gpp_table_np),
             ("row_beta", np.asarray(row_beta_idx, dtype=np.int32)),
-            ("row_l", np.asarray(row_l, dtype=np.int32)),
+            ("row_l", row_l_np),
             ("row_m", np.asarray(row_m, dtype=np.int32)),
             ("row_tau", row_tau_np),
             ("coupled_blocks", np.asarray(coupled_row_blocks, dtype=np.int64)),
-            ("E_super", np.asarray(setup.E_super)),
+            ("E_compact_spans", np.asarray(setup.E_compact.spans, dtype=np.int64)),
         ):
             fingerprint_update_value(digest, label, value)
+        for ig, grp in enumerate(setup.E_compact.groups):
+            fingerprint_update_value(digest, f"E_compact_group_{ig}", np.asarray(grp))
         setup.uniform_gauge_fingerprint = (
             "sha256:" + digest.hexdigest())
 
@@ -729,12 +1064,44 @@ def build_vnl_setup(
 
 
 # ---------------------------------------------------------------------------
-# Table-lookup radial evaluation
+# Table-lookup radial evaluation (4-point cubic Lagrange)
 # ---------------------------------------------------------------------------
+
+def _cubic_stencil(q, dq, n_q: int):
+    """Centered 4-point cubic Lagrange stencil indices & weights on uniform grid.
+
+    Returns ``(i0, w0, w1, w2, w3)`` with each weight of shape ``(nG,)``.
+    For degenerate tables with ``n_q < 4``, returns ``None`` so callers fall
+    back to linear interpolation.
+    """
+    if n_q < 4:
+        return None
+    x = q / dq
+    i0 = jnp.clip(jnp.floor(x).astype(jnp.int32) - 1, 0, n_q - 4)
+    u = jnp.clip(x - i0.astype(q.dtype), 0.0, 3.0)
+    um1 = 1.0 - u
+    um2 = 2.0 - u
+    um3 = 3.0 - u
+    w0 = (um1 * um2 * um3) / 6.0
+    w1 = (u * um2 * um3) / 2.0
+    w2 = (-u * um1 * um3) / 2.0
+    w3 = (u * um1 * um2) / 6.0
+    return i0, w0, w1, w2, w3
+
+
+def _apply_cubic_weights(table, stencil):
+    i0, w0, w1, w2, w3 = stencil
+    return (
+        w0[None, :] * table[:, i0]
+        + w1[None, :] * table[:, i0 + 1]
+        + w2[None, :] * table[:, i0 + 2]
+        + w3[None, :] * table[:, i0 + 3]
+    )
+
 
 @jax.jit
 def _table_interp(q, dq, table):
-    """Linear interpolation on uniform grid.
+    """4-point cubic Lagrange interpolation on uniform q-grid (linear if n_q < 4).
 
     q     : (nG,) query points
     dq    : scalar grid spacing
@@ -742,29 +1109,33 @@ def _table_interp(q, dq, table):
 
     Returns (nbeta, nG).
     """
-    n_q = table.shape[1]
-    idx = jnp.floor(q / dq).astype(jnp.int32)
-    idx = jnp.clip(idx, 0, n_q - 2)
-    t = (q - idx * dq) / dq
-    t = jnp.clip(t, 0.0, 1.0)
-    return (1.0 - t)[None, :] * table[:, idx] + t[None, :] * table[:, idx + 1]
+    n_q = int(table.shape[1])
+    stencil = _cubic_stencil(q, dq, n_q)
+    if stencil is not None:
+        return _apply_cubic_weights(table, stencil)
+    idx = jnp.clip(jnp.floor(q / dq).astype(jnp.int32), 0, max(n_q - 2, 0))
+    t = jnp.clip((q - idx * dq) / dq, 0.0, 1.0)
+    return (1.0 - t)[None, :] * table[:, idx] + t[None, :] * table[:, jnp.minimum(idx + 1, n_q - 1)]
+
+
+def _table_interp_pair(q, dq, table_a, table_b):
+    """Evaluate two radial tables at ``q`` sharing ONE cubic index/weight calculation."""
+    n_q = int(table_a.shape[1])
+    stencil = _cubic_stencil(q, dq, n_q)
+    if stencil is not None:
+        return _apply_cubic_weights(table_a, stencil), _apply_cubic_weights(table_b, stencil)
+    idx = jnp.clip(jnp.floor(q / dq).astype(jnp.int32), 0, max(n_q - 2, 0))
+    idx1 = jnp.minimum(idx + 1, n_q - 1)
+    t = jnp.clip((q - idx * dq) / dq, 0.0, 1.0)
+    om = 1.0 - t
+    a = om[None, :] * table_a[:, idx] + t[None, :] * table_a[:, idx1]
+    b = om[None, :] * table_b[:, idx] + t[None, :] * table_b[:, idx1]
+    return a, b
 
 
 @jax.custom_jvp
 def _interp_with_deriv(q, dq, table, deriv_table):
-    """Linear interp of ``table`` at ``q``, with a custom JVP that uses
-    ``deriv_table`` as the q-tangent instead of the forward-slope of the
-    linear interpolation.
-
-    Drop-in replacement for ``_table_interp(q, dq, table)`` whenever callers
-    want ``jax.jvp`` / ``jax.jacfwd`` through the form factor to produce the
-    **physical** derivative (velocity operator matrix elements, k·p response,
-    ∂χ/∂q in the Sternheimer solver).  The physical dG/dq is tabulated at
-    setup time via the Bessel-recurrence identity (see
-    ``radial_tables.projector_deriv_table``) and passed in as
-    ``deriv_table`` — this avoids the O(dq²) bias that afflicts the
-    forward-slope derivative of the linear interpolant.
-    """
+    """4-point cubic interp of ``table`` at ``q`` with physical ``deriv_table`` JVP."""
     return _table_interp(q, dq, table)
 
 
@@ -772,8 +1143,7 @@ def _interp_with_deriv(q, dq, table, deriv_table):
 def _interp_with_deriv_jvp(primals, tangents):
     q, dq, table, deriv_table = primals
     q_dot, _, _, _ = tangents
-    val = _table_interp(q, dq, table)
-    slope = _table_interp(q, dq, deriv_table)
+    val, slope = _table_interp_pair(q, dq, table, deriv_table)
     return val, slope * q_dot
 
 
@@ -793,12 +1163,58 @@ def _interp_with_two_derivs_jvp(primals, tangents):
     return value, slope * q_dot
 
 
-def _reduced_radial_values_on_cart(K_cart, dq, table):
+def _reduced_radial_values_on_cart(K_cart, dq, table, deriv_table=None):
     """Exact-origin reduced radial values shared by H and gauge vertices."""
     q2 = jnp.sum(K_cart * K_cart, axis=1)
     q_safe = jnp.sqrt(jnp.where(q2 > 0.0, q2, 1.0))
     q = jnp.where(q2 > 0.0, q_safe, 0.0)
+    if deriv_table is not None:
+        return _interp_with_deriv(q, dq, table, deriv_table)
     return _table_interp(q, dq, table)
+
+
+# ---------------------------------------------------------------------------
+# Separable 1D eigts1/2/3 unique-atom structure factors
+# ---------------------------------------------------------------------------
+
+def _atom_phase_factors(
+    kvec, Gk_int, K_crys,
+    atom_tau, eigts_x, eigts_y, eigts_z,
+    *, eigts_half: tuple[int, int, int],
+):
+    """Compute ``exp(-2πi (k+G)·τ_a)`` ONCE per unique atom ``(N_at, nG)``.
+
+    Uses 3 separable 1D table lookups + 2 complex multiplies (zero ``exp`` over
+    ``nG``) whenever every integer Miller index falls inside ``[-M_d, M_d]``,
+    with an exact ``lax.cond`` fallback to direct ``exp`` on ``(N_at, nG)`` for
+    any out-of-range ``G``.  The tiny ``(N_at,)`` ``k``-phase factor keeps
+    exact forward-mode autodiff wrt ``kvec`` (required by Sternheimer JVPs).
+    """
+    mx, my, mz = eigts_half
+    if int(atom_tau.shape[0]) == 0:
+        return jnp.zeros((0, Gk_int.shape[0]), dtype=jnp.complex128)
+    gx = Gk_int[:, 0]
+    gy = Gk_int[:, 1]
+    gz = Gk_int[:, 2]
+    in_bounds = (
+        jnp.all((gx >= -mx) & (gx <= mx))
+        & jnp.all((gy >= -my) & (gy <= my))
+        & jnp.all((gz >= -mz) & (gz <= mz))
+    )
+
+    def _from_eigts(op):
+        kv, _ = op
+        ix = jnp.clip(gx + mx, 0, 2 * mx)
+        iy = jnp.clip(gy + my, 0, 2 * my)
+        iz = jnp.clip(gz + mz, 0, 2 * mz)
+        k_phase = jnp.exp(-2j * jnp.pi * (atom_tau @ kv))  # (N_at,)
+        return (k_phase[:, None] * eigts_x[:, ix]) * (eigts_y[:, iy] * eigts_z[:, iz])
+
+    def _direct(op):
+        _, kc = op
+        return jnp.exp(-2j * jnp.pi * (kc @ atom_tau.T)).T
+
+    return jax.lax.cond(in_bounds, _from_eigts, _direct, operand=(kvec, K_crys))
 
 
 # ---------------------------------------------------------------------------
@@ -811,34 +1227,31 @@ def build_vnl_kdata(
     wfn, sym, meta,
     *,
     compute_dZ: bool = False,
+    include_phase_deriv: bool = False,
     gvectors=None,
 ) -> VNLKData:
-    """Build dense Z [and dZ] for one k-point (SymMaps path).
-
-    The G-list is the loader's FIXED ``(ngkmax, 3)`` table, so
-    ``_assemble_Z_jit`` — whose compile cache is keyed on ``nG`` — lowers
-    ONCE for the whole k sweep instead of once per distinct ``ngk``.
-
-    Z and dZ are returned already ZEROED on the pad columns, and the mask
-    that did it is carried on :attr:`VNLKData.g_mask`.  That is what makes
-    this route safe to drop into a caller that does not mask ψ: every
-    contraction in ``vnl_matrix`` / ``apply_vnl`` / ``vnl_velocity_matrix``
-    passes through Z or dZ at least once, so a zero there is enough.
-    (Left unmasked, the pad columns would be finite — the core evaluates
-    Z at K = kvec on those rows — and would contract against ψ(Γ), which
-    the pad rows alias.)
-
-    Pass ``gvectors`` (a :class:`psp.dft_operators.PaddedGVectors`) to
-    reuse one table across a sweep.
-    """
+    """Build dense Z [and dZ] for one k-point (SymMaps path)."""
     from psp.dft_operators import padded_gvectors
 
     tab = padded_gvectors(wfn, k="full_bz") if gvectors is None else gvectors
     G_pad, g_mask = tab.at(k_idx)
     kvec = np.asarray(tab.kvecs[int(k_idx)], dtype=float)
-    kdata = _build_vnl_kdata_core(kvec, np.asarray(G_pad, dtype=int),
-                                  setup, compute_dZ=compute_dZ)
+    kdata = _build_vnl_kdata_core(
+        kvec, np.asarray(G_pad, dtype=int), setup,
+        compute_dZ=compute_dZ, include_phase_deriv=include_phase_deriv)
     mask_j = jnp.asarray(g_mask, dtype=kdata.Z.real.dtype)
+    if kdata.Z_dZ is not None:
+        z_dz = kdata.Z_dZ * mask_j[None, None, :]
+        return VNLKData(
+            Z=z_dz[0],
+            E_super=kdata.E_super,
+            nG=kdata.nG,
+            total_R=kdata.total_R,
+            dZ=z_dz[1:],
+            g_mask=g_mask,
+            E_compact=kdata.E_compact,
+            Z_dZ=z_dz,
+        )
     return VNLKData(
         Z=kdata.Z * mask_j[None, :],
         E_super=kdata.E_super,
@@ -847,6 +1260,7 @@ def build_vnl_kdata(
         dZ=None if kdata.dZ is None else kdata.dZ * mask_j[None, None, :],
         g_mask=g_mask,
         E_compact=kdata.E_compact,
+        Z_dZ=None,
     )
 
 
@@ -858,243 +1272,170 @@ def build_vnl_kdata_from_kvec(
     meta=None,
     *,
     compute_dZ: bool = False,
+    include_phase_deriv: bool = False,
 ) -> VNLKData:
     """Build dense Z [and dZ] from explicit k-vector + G-list (no SymMaps)."""
     return _build_vnl_kdata_core(
-        np.asarray(kvec, dtype=float), np.asarray(Gk_int, dtype=int),
-        setup, compute_dZ=compute_dZ)
+        jnp.asarray(kvec, dtype=jnp.float64),
+        jnp.asarray(Gk_int, dtype=jnp.int32),
+        setup,
+        compute_dZ=compute_dZ,
+        include_phase_deriv=include_phase_deriv,
+    )
 
 
-def build_vnl_kdata_traced(kvec, Gk_int, setup: VNLSetup, *,
-                           compute_dZ: bool = False) -> VNLKData:
-    """:func:`build_vnl_kdata_from_kvec` for a TRACED ``kvec``/``Gk_int``.
-
-    Same body, minus the ``np.asarray`` coercion of the two per-k
-    operands — which is what forbids the eager entry point inside a
-    trace: ``np.asarray`` on a ``lax.scan`` carry raises
-    ``TracerArrayConversionError``.  The core is already pure jax in
-    both branches (``_assemble_Z_jit`` for ``compute_dZ=False``,
-    ``_assemble_Z_dZ_jit`` for the derivative — a jit call inside a
-    trace inlines), so nothing else has to change.
-
-    The caller is ``common.mtxel_sweep``'s V_NL and dipole operators,
-    which build Z (and dZ) for the scan's current k.  Everything the
-    setup carries is k-independent and closes over as a constant; only
-    ``kvec`` and the D10 fixed-shape G table vary per iteration, so the
-    body lowers ONCE for the whole sweep.
-    """
-    return _build_vnl_kdata_core(kvec, Gk_int, setup, compute_dZ=compute_dZ)
+def build_vnl_kdata_traced(
+    kvec, Gk_int, setup: VNLSetup, *,
+    compute_dZ: bool = False,
+    include_phase_deriv: bool = False,
+) -> VNLKData:
+    """:func:`build_vnl_kdata_from_kvec` for a TRACED or device ``kvec``/``Gk_int``."""
+    return _build_vnl_kdata_core(
+        kvec, Gk_int, setup,
+        compute_dZ=compute_dZ,
+        include_phase_deriv=include_phase_deriv,
+    )
 
 
-@functools.partial(jax.jit, static_argnames=('l_max', 'chan_meta'))
+@functools.partial(
+    jax.jit,
+    static_argnames=('l_max', 'eigts_half', 'include_phase_deriv'),
+)
 def _assemble_Z_dZ_jit(
     kvec, Gk_int,
-    B, dq, G_table, Gp_table, prefactor,
-    row_beta_idx, row_l, row_m, row_tau, chan_taus,
-    *, l_max, chan_meta,
+    B, dq, G_table, Gp_table,
+    row_beta_idx, row_l, row_m, row_atom_idx, row_cil,
+    atom_tau, atom_tau_cart, eigts_x, eigts_y, eigts_z,
+    *, l_max: int, eigts_half: tuple[int, int, int],
+    include_phase_deriv: bool = False,
 ):
-    """JIT'd body of ``_build_vnl_kdata_core`` for ``compute_dZ=True``.
+    """Vectorized JIT builder of stacked ``[Z, dZ]`` of shape ``(4, total_R, nG)``.
 
-    Returns ``(Z, dZ)`` with shapes ``(total_R, nG)`` / ``(3, total_R, nG)``.
-
-    The per-channel Python loop is NOT vectorised — it UNROLLS at trace
-    time, which is the right cost model: ``chan_meta`` is one entry per
-    (species, l) channel (3 for Si, ~n_species·(l_max+1) in general —
-    tens at production scale, independent of natoms), and each entry's
-    static ints (l, nbeta, natoms, beta_table_start, R) shape its block.
-    ``chan_taus`` (one ``(natoms, 3)`` array per channel) rides along as
-    a pytree operand so atom positions stay dynamic.
-
-    WHY THIS EXISTS: the historical eager path re-traced three
-    ``jax.jvp``s through the solid harmonics per channel on EVERY k —
-    measured 48.9-51.5 ms/k on the Si 4x4x4 SR deck (vs 0.7 ms/k for the
-    ``compute_dZ=False`` twin), i.e. ~3.3 s of pure re-trace over a
-    64-point full-BZ finite-q dipole sweep.  Jitting with the loop
-    unrolled lowers ONCE per (shape, chan_meta) and replays from the
-    compile cache.  Same primitives in the same order as the eager block
-    it replaces — only the dispatch changed — but XLA fusion moves ~26 %
-    of Z/dZ elements by <=1.4e-16 (1-ulp class; owner accepted the shift
-    2026-08-28).
+    Zero per-channel Python loops, zero ``jax.jvp`` calls, zero ``exp`` over
+    ``nG`` (1D ``eigts1/2/3`` tables), exact origin ``q = 0``, shared cubic
+    radial weights for ``G``/``Gp``, and omits the identically-canceling
+    ``dZ_phase = -2πi τ_α Z`` term for atom-diagonal ``V_NL`` velocity paths
+    unless ``include_phase_deriv=True`` (cross-atom overlaps such as Löwdin
+    Hubbard ``hubbard_ops.py``).
     """
-    from psp.radial.solid_harmonics import all_solid_harmonics
-
-    nG = Gk_int.shape[0]
     K_crys = Gk_int.astype(jnp.float64) + kvec[None, :]
     K_cart = K_crys @ B
-    # Regularizer: see _assemble_Z_jit.
-    q = jnp.sqrt(jnp.sum(K_cart ** 2, axis=1) + 1e-8)
+    q2 = jnp.sum(K_cart * K_cart, axis=1)
+    nonzero = q2 > 0.0
+    q_safe = jnp.sqrt(jnp.where(nonzero, q2, 1.0))
+    q = jnp.where(nonzero, q_safe, 0.0)
+    K_over_q = jnp.where(nonzero[:, None], K_cart / q_safe[:, None], 0.0)  # (nG, 3)
 
-    G_all = _interp_with_deriv(q, dq, G_table, Gp_table)
-    S_all = all_solid_harmonics(K_cart, l_max=l_max)
+    # Shared 4-point cubic interpolation for BOTH G and Gp in one stencil pass.
+    G_all, Gp_all = _table_interp_pair(q, dq, G_table, Gp_table)
 
-    G_r = G_all[row_beta_idx]
-    S_r = S_all[row_l, row_m]
-    phase_r = jnp.exp(-2j * jnp.pi * (K_crys @ row_tau.T)).T
-    c_il_r = prefactor * (1j) ** row_l
-    Z = c_il_r[:, None] * G_r * S_r * phase_r             # (total_R, nG)
+    # Analytic degree <= 3 solid harmonics and exact Cartesian gradients.
+    S_all, dS_all = _all_solid_harmonics_and_grad(K_cart, l_max=l_max)
 
-    K_over_q = K_cart / q[:, None]
-    Gp_all = _table_interp(q, dq, Gp_table)
-    dZ_blocks = []
-    for (l, nbeta, natoms, beta_table_start, R), tau_j in zip(
-            chan_meta, chan_taus):
-        c_il = prefactor * (1j) ** l
+    # Unique-atom 1D separable phase factors (N_at, nG).
+    phase_atom = _atom_phase_factors(
+        kvec, Gk_int, K_crys, atom_tau, eigts_x, eigts_y, eigts_z,
+        eigts_half=eigts_half)
 
-        G_bG = G_all[beta_table_start:beta_table_start + nbeta]
-        Gp_bG = Gp_all[beta_table_start:beta_table_start + nbeta]
-        S = S_all[l, :2 * l + 1]
-        phase = jnp.exp(-2j * jnp.pi * (K_crys @ tau_j.T)).T
+    G_r = G_all[row_beta_idx]                 # (total_R, nG)
+    Gp_r = Gp_all[row_beta_idx]               # (total_R, nG)
+    S_r = S_all[row_l, row_m]                 # (total_R, nG)
+    dS_r = dS_all[:, row_l, row_m]            # (3, total_R, nG)
+    pref_phase_r = row_cil[:, None] * phase_atom[row_atom_idx]  # (total_R, nG)
 
-        dS = jnp.stack([
-            jax.jvp(lambda K, l=l: _solid_harmonics_jax(l, K),
-                    (K_cart,), (jnp.zeros((nG, 3)).at[:, j].set(1.0),))[1]
-            for j in range(3)
-        ], axis=0)
+    Z = pref_phase_r * (G_r * S_r)            # (total_R, nG)
+    GpS_r = Gp_r * S_r                        # (total_R, nG)
+    dZ = pref_phase_r[None, :, :] * (
+        GpS_r[None, :, :] * K_over_q.T[:, None, :]
+        + G_r[None, :, :] * dS_r
+    )                                         # (3, total_R, nG)
+    if include_phase_deriv:
+        tau_cart_r = atom_tau_cart[row_atom_idx]  # (total_R, 3)
+        dZ = dZ + (-2j * jnp.pi) * tau_cart_r.T[:, :, None] * Z[None, :, :]
 
-        Binv = jnp.linalg.inv(B)
-        dphase = -2j * jnp.pi * (tau_j @ Binv.T)[:, :, None] * phase[:, None, :]
-        drad = Gp_bG[None, :, :] * K_over_q.T[:, None, :]
-        core = drad[:, :, None, :] * S[None, None, :, :] + G_bG[None, :, None, :] * dS[:, None, :, :]
-        dZ_core = c_il * phase[:, None, None, None, :] * core[None, :]
-        radS = G_bG[:, None, :] * S[None, :, :]
-        dZ_phase = c_il * radS[None, None, :, :, :] * dphase[:, :, None, None, :]
-        dZ_blocks.append((dZ_core + dZ_phase).transpose(1, 0, 2, 3, 4).reshape(3, natoms * R, nG))
-    dZ = jnp.concatenate(dZ_blocks, axis=1)
-    return Z, dZ
+    return jnp.concatenate([Z[None, :, :], dZ], axis=0)   # (4, total_R, nG)
 
 
-@functools.partial(jax.jit, static_argnames=('l_max',))
+@functools.partial(jax.jit, static_argnames=('l_max', 'eigts_half'))
 def _assemble_Z_jit(
     kvec, Gk_int,
-    B, dq, G_table, prefactor,
-    row_beta_idx, row_l, row_m, row_tau,
-    *, l_max,
+    B, dq, G_table, Gp_table,
+    row_beta_idx, row_l, row_m, row_atom_idx, row_cil,
+    atom_tau, eigts_x, eigts_y, eigts_z,
+    *, l_max: int, eigts_half: tuple[int, int, int],
 ):
-    """JIT'd body of ``_build_vnl_kdata_core`` for ``compute_dZ=False``.
-
-    Pulled to module scope so its compile cache is shared across every
-    per-k call site (run_sternheimer, run_nscf Davidson, kpm_dos,
-    get_dipole_mtxels).  Without this, each k re-traces the eager
-    ``K_cart``/``q``/``S_all``/``G_all``/``Z`` arithmetic and emits a
-    long tail of single-primitive XLA modules.
-
-    All inputs are JAX arrays — ``setup`` is decomposed at the call site
-    so the dataclass (a Python pytree, not abstractable positionally)
-    doesn't enter the jit.  ``l_max`` is the only static arg (it
-    controls the unrolled solid-harmonics block).
-    """
+    """Vectorized JIT builder of ``Z`` ``(total_R, nG)`` with 1D ``eigts1/2/3``."""
     K_crys = Gk_int.astype(jnp.float64) + kvec[None, :]
     K_cart = K_crys @ B
     G_all = _reduced_radial_values_on_cart(
-        K_cart, dq, G_table)                                  # (total_nbeta, nG)
-    return _assemble_projector_rows(
-        K_crys, K_cart, G_all, prefactor,
-        row_beta_idx, row_l, row_m, row_tau, l_max=l_max)
+        K_cart, dq, G_table, deriv_table=Gp_table)        # (total_nbeta, nG)
+    S_all = _all_solid_harmonics(K_cart, l_max=l_max)
+    phase_atom = _atom_phase_factors(
+        kvec, Gk_int, K_crys, atom_tau, eigts_x, eigts_y, eigts_z,
+        eigts_half=eigts_half)
+    G_r = G_all[row_beta_idx]
+    S_r = S_all[row_l, row_m]
+    return (row_cil[:, None] * phase_atom[row_atom_idx]) * (G_r * S_r)
 
 
 def _build_vnl_kdata_core(
-    kvec: np.ndarray,
-    Gk_np: np.ndarray,
+    kvec,
+    Gk_int,
     setup: VNLSetup,
     *,
     compute_dZ: bool = False,
+    include_phase_deriv: bool = False,
 ) -> VNLKData:
-    """Build dense VNL projectors Z — fully vectorized, no Python loops.
-
-    Z[r, G] = c_il * G_beta(q) * S_lm(K) * exp(-2πi K·τ)
-
-    All per-row metadata (beta_idx, l, m, tau) was pre-flattened at setup time.
-
-    Tail-G handling: if ``Gk_np`` is pre-padded by the caller (e.g.
-    ``setup_H_k_from_kvec`` padding to ``ngkmax``), Z is computed at
-    those padded entries too — at K = kvec (no zero-G in the padded
-    rows), which gives finite, in-table values for q.  The caller is
-    responsible for masking Z at padded entries before any contraction.
-    """
-    nG = Gk_np.shape[0]
+    """Build dense VNL projectors Z [and dZ] — vectorized, on-device constants."""
+    nG = int(Gk_int.shape[0])
+    kvec_j = jnp.asarray(kvec, dtype=jnp.float64)
+    Gk_j = jnp.asarray(Gk_int, dtype=jnp.int32)
 
     if not compute_dZ:
         Z = _assemble_Z_jit(
-            jnp.asarray(kvec, dtype=jnp.float64),
-            jnp.asarray(Gk_np, dtype=jnp.int32),
-            jnp.asarray(setup.B, dtype=jnp.float64),
-            jnp.asarray(setup.dq, dtype=jnp.float64),
-            setup.G_table,
-            jnp.asarray(setup.prefactor, dtype=jnp.float64),
-            setup.row_beta_idx, setup.row_l, setup.row_m, setup.row_tau,
+            kvec_j, Gk_j,
+            setup.B_dev, setup.dq_dev, setup.G_table, setup.Gp_table,
+            setup.row_beta_idx, setup.row_l, setup.row_m,
+            setup.row_atom_idx, setup.row_cil,
+            setup.atom_tau, setup.eigts_x, setup.eigts_y, setup.eigts_z,
             l_max=int(setup.l_max),
+            eigts_half=setup.eigts_half,
         )
         return VNLKData(Z=Z, E_super=setup.E_super, nG=nG,
                         total_R=setup.total_R, dZ=None,
-                        E_compact=setup.E_compact)
+                        E_compact=setup.E_compact, Z_dZ=None)
 
-    # ── compute_dZ=True path: jitted at module scope (_assemble_Z_dZ_jit),
-    #    same math, static per-channel metadata.  Historically this branch
-    #    ran EAGER — every call re-traced three jax.jvp's through the solid
-    #    harmonics per channel, ~50 ms/k measured on the Si 4x4x4 SR deck
-    #    — and is 1-ulp-equivalent jitted.
-    #
-    # ``compute_dZ=True`` PROMISES AN ARRAY, and the empty-channel case
-    # used to break that promise silently.  A setup with no channels
-    # (no pseudopotentials loaded, or none covering the structure)
-    # produces no dZ blocks; returning ``None`` there handed a
-    # `NoneType` to ``apply_vnl_velocity_to_ket``, which conjugates its
-    # ``dZ`` argument — so the failure surfaced ~30 s later as
-    # ``TypeError: conjugate requires ndarray or scalar arguments`` six
-    # frames inside a jitted einsum, naming neither the deck nor the
-    # missing file.  ``Z`` already degrades gracefully in that case (it
-    # is the ``(0, nG)`` empty projector matrix and every contraction
-    # through it is zero); ``dZ`` degrades the SAME way, at
-    # ``(3, total_R, nG)`` with ``total_R == 0``.
-    #
-    # THIS IS THE SECOND LINE OF DEFENCE, NOT THE FIX.  A zero V_NL
-    # velocity is the arithmetically correct answer for an empty
-    # projector set and the wrong ANSWER for a real deck, which is why
-    # the drivers must refuse the empty set up front —
-    # ``psp.operator_checks.validate_operator_inputs``, now called by
-    # ``get_dipole_mtxels`` as it already was by ``gw.kin_ion_io`` and
-    # ``get_DFT_mtxels``.  What this branch buys is that the kernel's
-    # documented contract is true for every caller, including the ones
-    # that legitimately hold no projectors.
-    if not setup.channels:
-        Z = _assemble_Z_jit(
-            jnp.asarray(kvec, dtype=jnp.float64),
-            jnp.asarray(Gk_np, dtype=jnp.int32),
-            jnp.asarray(setup.B, dtype=jnp.float64),
-            jnp.asarray(setup.dq, dtype=jnp.float64),
-            setup.G_table,
-            jnp.asarray(setup.prefactor, dtype=jnp.float64),
-            setup.row_beta_idx, setup.row_l, setup.row_m, setup.row_tau,
-            l_max=int(setup.l_max),
-        )
+    if setup.Gp_table is None:
+        raise ValueError(
+            "VNLSetup was built with derivatives=False (Gp_table is None); "
+            "rebuild with derivatives=True to compute dZ")
+
+    if not setup.channels or int(setup.total_R) == 0:
+        Z = jnp.zeros((0, nG), dtype=jnp.complex128)
+        Z_dZ = jnp.zeros((4, 0, nG), dtype=jnp.complex128)
         return VNLKData(Z=Z, E_super=setup.E_super, nG=nG,
                         total_R=setup.total_R,
-                        dZ=jnp.zeros((3, int(setup.total_R), nG),
-                                     dtype=Z.dtype),
-                        E_compact=setup.E_compact)
+                        dZ=Z_dZ[1:],
+                        E_compact=setup.E_compact,
+                        Z_dZ=Z_dZ)
 
-    chan_meta = tuple(
-        (int(ch.l), int(ch.nbeta), int(ch.natoms),
-         int(ch.beta_table_start), int(ch.R))
-        for ch in setup.channels)
-    chan_taus = tuple(jnp.asarray(ch.tau, dtype=jnp.float64)
-                      for ch in setup.channels)
-    Z, dZ_j = _assemble_Z_dZ_jit(
-        jnp.asarray(kvec, dtype=jnp.float64),
-        jnp.asarray(Gk_np, dtype=jnp.int32),
-        jnp.asarray(setup.B, dtype=jnp.float64),
-        jnp.asarray(setup.dq, dtype=jnp.float64),
-        setup.G_table, setup.Gp_table,
-        jnp.asarray(setup.prefactor, dtype=jnp.float64),
-        setup.row_beta_idx, setup.row_l, setup.row_m, setup.row_tau,
-        chan_taus,
-        l_max=int(setup.l_max), chan_meta=chan_meta,
+    Z_dZ = _assemble_Z_dZ_jit(
+        kvec_j, Gk_j,
+        setup.B_dev, setup.dq_dev, setup.G_table, setup.Gp_table,
+        setup.row_beta_idx, setup.row_l, setup.row_m,
+        setup.row_atom_idx, setup.row_cil,
+        setup.atom_tau, setup.atom_tau_cart,
+        setup.eigts_x, setup.eigts_y, setup.eigts_z,
+        l_max=int(setup.l_max),
+        eigts_half=setup.eigts_half,
+        include_phase_deriv=bool(include_phase_deriv),
     )
 
     return VNLKData(
-        Z=Z, E_super=setup.E_super, nG=nG,
-        total_R=setup.total_R, dZ=dZ_j,
+        Z=Z_dZ[0], E_super=setup.E_super, nG=nG,
+        total_R=setup.total_R, dZ=Z_dZ[1:],
         E_compact=setup.E_compact,
+        Z_dZ=Z_dZ,
     )
 
 
@@ -1138,9 +1479,7 @@ def _assemble_projector_rows(
     row_beta_idx, row_l, row_m, row_tau, *, l_max,
 ):
     """The single flattened production projector-row spelling."""
-    from psp.radial.solid_harmonics import all_solid_harmonics
-
-    S_all = all_solid_harmonics(K_cart, l_max=l_max)
+    S_all = _all_solid_harmonics(K_cart, l_max=l_max)
     G_r = G_all[row_beta_idx]
     S_r = S_all[row_l, row_m]
     phase_r = jnp.exp(-2j * jnp.pi * (K_crys @ row_tau.T)).T
@@ -1153,15 +1492,129 @@ def _assemble_uniform_projector_rows(
     row_beta_idx, row_l, row_m, row_tau,
 ):
     """Gauge-differentiable view of the canonical flattened row owner."""
-    B = jnp.asarray(setup.B, dtype=jnp.float64)
     K_crys = G_int.astype(jnp.float64) + k_crys[None, :]
-    K_cart = K_crys @ B
+    K_cart = K_crys @ setup.B_dev
     G_all = _interp_reduced_on_cart(
-        K_cart, jnp.asarray(setup.dq), setup.G_table, setup.Gp_table,
+        K_cart, setup.dq_dev, setup.G_table, setup.Gp_table,
         setup.Gpp_table)
     return _assemble_projector_rows(
-        K_crys, K_cart, G_all, jnp.asarray(setup.prefactor),
+        K_crys, K_cart, G_all, setup.prefactor_dev,
         row_beta_idx, row_l, row_m, row_tau, l_max=int(setup.l_max))
+
+
+def _atom_independent_gs_derivatives(
+    G_chunk, k_crys, setup: VNLSetup, *, derivative_order: int,
+):
+    """Precompute atom-independent radial & solid-harmonic derivatives for one G chunk.
+
+    Hoisted out of ``row_pass`` in :func:`_apply_vnl_derivatives_between_g_carriers`
+    so ``G_all`` and ``S_all`` (and their 1st/2nd Cartesian derivatives) are
+    evaluated ONCE per G chunk instead of once per ``(atom_block, G_chunk)``.
+    """
+    l_max = int(setup.l_max)
+    order = int(derivative_order)
+    K_crys = G_chunk.astype(jnp.float64) + k_crys[None, :]
+    K_cart = K_crys @ setup.B_dev
+    q2 = jnp.sum(K_cart * K_cart, axis=1)
+    nonzero = q2 > 0.0
+    q_safe = jnp.sqrt(jnp.where(nonzero, q2, 1.0))
+    q = jnp.where(nonzero, q_safe, 0.0)
+
+    if order == 0:
+        G0 = _table_interp(q, setup.dq_dev, setup.G_table)
+        S0 = _all_solid_harmonics(K_cart, l_max=l_max)
+        return (K_crys, G0, S0)
+
+    if order == 1:
+        K_over_q = jnp.where(nonzero[:, None], K_cart / q_safe[:, None], 0.0)
+        G0, Gp0 = _table_interp_pair(q, setup.dq_dev, setup.G_table, setup.Gp_table)
+        dG = Gp0[None, :, :] * K_over_q.T[:, None, :]   # (3, nbeta, g)
+        S0, dS = _all_solid_harmonics_and_grad(K_cart, l_max=l_max)
+        return (K_crys, G0, dG, S0, dS)
+
+    # order == 2: exact analytic radial Hessian + polynomial solid-harmonic Hessian.
+    G0, Gp0 = _table_interp_pair(q, setup.dq_dev, setup.G_table, setup.Gp_table)
+    Gpp0 = _table_interp(q, setup.dq_dev, setup.Gpp_table)
+    gp_over_q = jnp.where(nonzero[None, :], Gp0 / q_safe[None, :], Gpp0)
+    dG = gp_over_q[None, :, :] * K_cart.T[:, None, :]   # (3, nbeta, g)
+    q2_safe = jnp.where(nonzero, q2, 1.0)
+    rad_coeff = jnp.where(nonzero[None, :], (Gpp0 - gp_over_q) / q2_safe[None, :], 0.0)
+    eye3 = jnp.eye(3, dtype=K_cart.dtype)
+    KK = K_cart.T[:, None, :] * K_cart.T[None, :, :]    # (3, 3, g)
+    d2G = (
+        gp_over_q[None, None, :, :] * eye3[:, :, None, None]
+        + rad_coeff[None, None, :, :] * KK[:, :, None, :]
+    )                                                    # (3, 3, nbeta, g)
+
+    S0, dS = _all_solid_harmonics_and_grad(K_cart, l_max=l_max)
+    zero3 = jnp.zeros((3,), dtype=jnp.float64)
+    # Only 3D shift jacfwd over polynomial dS, hoisted ONCE per G chunk.
+    d2S = jnp.moveaxis(
+        jax.jacfwd(
+            lambda shift: _all_solid_harmonics_and_grad(
+                K_cart + shift[None, :], l_max=l_max)[1]
+        )(zero3),
+        -1, 1,
+    )                                                    # (3, 3, l_max+1, 2*l_max+1, g)
+    return (K_crys, G0, dG, d2G, S0, dS, d2S)
+
+
+def _assemble_row_derivatives_from_precomputed(
+    gs_chunk, mask_part, row_beta, row_l, row_m, row_tau, row_tau_cart,
+    row_cil, row_mask, *, derivative_order: int,
+):
+    """Combine precomputed ``(G, S)`` derivatives with one row block's atomic phases."""
+    order = int(derivative_order)
+    K_crys = gs_chunk[0]
+    phase = jnp.exp(-2j * jnp.pi * (K_crys @ row_tau.T)).T  # (row_width, g)
+    mask = (
+        row_mask[:, None].astype(phase.real.dtype)
+        * mask_part[None, :].astype(phase.real.dtype))
+    pref_phase = row_cil[:, None] * phase * mask             # (row_width, g)
+
+    if order == 0:
+        _, G0, S0 = gs_chunk
+        Z = pref_phase * (G0[row_beta] * S0[row_l, row_m])
+        return (Z,)
+
+    phi = (-2j * jnp.pi) * row_tau_cart.T[:, :, None]        # (3, row_width, 1)
+
+    if order == 1:
+        _, G0, dG, S0, dS = gs_chunk
+        Gr = G0[row_beta]
+        dGr = dG[:, row_beta]
+        Sr = S0[row_l, row_m]
+        dSr = dS[:, row_l, row_m]
+        F = Gr * Sr
+        dF = dGr * Sr[None, :, :] + Gr[None, :, :] * dSr
+        Z = pref_phase * F
+        dZ = pref_phase[None, :, :] * (dF + phi * F[None, :, :])
+        return (Z, dZ)
+
+    _, G0, dG, d2G, S0, dS, d2S = gs_chunk
+    Gr = G0[row_beta]
+    dGr = dG[:, row_beta]
+    d2Gr = d2G[:, :, row_beta]
+    Sr = S0[row_l, row_m]
+    dSr = dS[:, row_l, row_m]
+    d2Sr = d2S[:, :, row_l, row_m]
+    F = Gr * Sr
+    dF = dGr * Sr[None, :, :] + Gr[None, :, :] * dSr
+    d2F = (
+        d2Gr * Sr[None, None, :, :]
+        + dGr[:, None, :, :] * dSr[None, :, :, :]
+        + dGr[None, :, :, :] * dSr[:, None, :, :]
+        + Gr[None, None, :, :] * d2Sr
+    )
+    Z = pref_phase * F
+    dZ = pref_phase[None, :, :] * (dF + phi * F[None, :, :])
+    d2Z = pref_phase[None, None, :, :] * (
+        d2F
+        + phi[:, None, :, :] * dF[None, :, :, :]
+        + phi[None, :, :, :] * dF[:, None, :, :]
+        + (phi[:, None, :, :] * phi[None, :, :, :]) * F[None, None, :, :]
+    )
+    return (Z, dZ, d2Z)
 
 
 def _projector_derivatives_cartesian_rows(
@@ -1170,52 +1623,63 @@ def _projector_derivatives_cartesian_rows(
     *, derivative_order: int = 2,
 ):
     """Z and Cartesian derivatives through requested order zero to two."""
-    if int(derivative_order) not in (0, 1, 2):
+    order = int(derivative_order)
+    if order not in (0, 1, 2):
         raise ValueError("derivative_order must be 0, 1, or 2")
-    B = jnp.asarray(setup.B, dtype=jnp.float64)
-    Binv = jnp.linalg.inv(B)
-
-    def z_at_cart_shift(delta_cart):
-        shifted_k = k_crys + delta_cart @ Binv
-        return _assemble_uniform_projector_rows(
-            shifted_k, G_chunk, setup,
-            row_beta_idx, row_l, row_m, row_tau)
-
-    zero = jnp.zeros((3,), dtype=jnp.float64)
-    Z = z_at_cart_shift(zero)
-    mask = (
-        row_mask[:, None].astype(Z.real.dtype)
-        * g_mask[None, :].astype(Z.real.dtype))
-    Z = Z * mask
-    if int(derivative_order) == 0:
-        return (Z,)
-    dZ = jnp.moveaxis(jax.jacfwd(z_at_cart_shift)(zero), -1, 0)
-    through_first = (
-        Z,
-        dZ * mask[None, :, :],
-    )
-    if int(derivative_order) == 1:
-        return through_first
-    d2_raw = jax.jacfwd(jax.jacfwd(z_at_cart_shift))(zero)
-    d2Z = jnp.moveaxis(d2_raw, (-2, -1), (0, 1))
-    through_second = through_first + (
-        d2Z * mask[None, None, :, :],
-    )
-    return through_second
+    gs = _atom_independent_gs_derivatives(
+        G_chunk, k_crys, setup, derivative_order=order)
+    row_tau_cart = row_tau @ setup.Binv_dev.T
+    row_cil = setup.prefactor_dev * (1j) ** row_l
+    return _assemble_row_derivatives_from_precomputed(
+        gs, g_mask, row_beta_idx, row_l, row_m, row_tau, row_tau_cart,
+        row_cil, row_mask, derivative_order=order)
 
 
 def _contract_projector_coefficients(
     psi_G, Z, dZ, d2Z, E,
 ):
-    """Contract one G tile into the private low-rank coefficient carrier."""
-    return _VNLProjectorCoefficientBlock(
-        c=jnp.einsum("RG,nsG->Rsn", jnp.conj(Z), psi_G, optimize=True),
-        dc_cart=(None if dZ is None else jnp.einsum(
-            "aRG,nsG->aRsn", jnp.conj(dZ), psi_G, optimize=True)),
-        d2c_cart=(None if d2Z is None else jnp.einsum(
-            "abRG,nsG->abRsn", jnp.conj(d2Z), psi_G, optimize=True)),
-        E=E,
-    )
+    """Contract one G tile into the private low-rank coefficient carrier.
+
+    Fuses ``[Z, dZ]`` into ONE contiguous ZGEMM when ``dZ`` is provided and
+    ``d2Z`` is None, reading ``psi_G`` once from HBM with zero ``psi_G``
+    transpose.
+    """
+    nb, ns, nG = int(psi_G.shape[0]), int(psi_G.shape[1]), int(psi_G.shape[2])
+    R = int(Z.shape[0])
+    psi_2d = psi_G.reshape(nb * ns, nG)
+
+    if dZ is not None and d2Z is None:
+        Z_dZ = jnp.concatenate([Z[None, :, :], dZ], axis=0)   # (4, R, nG)
+        all_rnb = jax.lax.dot_general(
+            jnp.conj(Z_dZ.reshape(4 * R, nG)), psi_2d,
+            (((1,), (1,)), ((), ())),
+        ).reshape(4, R, nb, ns)
+        all_rsn = (all_rnb.reshape(4, R, ns, nb) if ns == 1
+                   else jnp.swapaxes(all_rnb, -2, -1))
+        return _VNLProjectorCoefficientBlock(
+            c=all_rsn[0], dc_cart=all_rsn[1:], d2c_cart=None, E=E)
+
+    c_rnb = jax.lax.dot_general(
+        jnp.conj(Z), psi_2d, (((1,), (1,)), ((), ())),
+    ).reshape(R, nb, ns)
+    c = c_rnb.reshape(R, ns, nb) if ns == 1 else jnp.swapaxes(c_rnb, -2, -1)
+
+    dc = None
+    if dZ is not None:
+        dc_rnb = jax.lax.dot_general(
+            jnp.conj(dZ.reshape(3 * R, nG)), psi_2d, (((1,), (1,)), ((), ())),
+        ).reshape(3, R, nb, ns)
+        dc = dc_rnb.reshape(3, R, ns, nb) if ns == 1 else jnp.swapaxes(dc_rnb, -2, -1)
+
+    d2c = None
+    if d2Z is not None:
+        d2c_rnb = jax.lax.dot_general(
+            jnp.conj(d2Z.reshape(9 * R, nG)), psi_2d, (((1,), (1,)), ((), ())),
+        ).reshape(3, 3, R, nb, ns)
+        d2c = (d2c_rnb.reshape(3, 3, R, ns, nb) if ns == 1
+               else jnp.swapaxes(d2c_rnb, -2, -1))
+
+    return _VNLProjectorCoefficientBlock(c=c, dc_cart=dc, d2c_cart=d2c, E=E)
 
 
 def _coupled_projector_coefficients(block):
@@ -1236,11 +1700,8 @@ def _apply_vnl_current_from_coupled(Ec, Edc, Z, dZ):
         + jnp.einsum("RG,aRsn->ansG", Z, Edc, optimize=True))
 
 
-def _apply_vnl_gauge_from_coefficients(block, Z, dZ, d2Z):
-    """Re-expand current/contact only where a G-space action is requested."""
-    Ec, Edc, Ed2c = _coupled_projector_coefficients(block)
-    if Ed2c is None:
-        raise ValueError("uniform contact requires second projector coefficients")
+def _apply_vnl_contact_from_coupled(Ec, Edc, Ed2c, Z, dZ, d2Z):
+    """Re-expand VNL current + contact from already-coupled ``Ec, Edc, Ed2c``."""
     gamma = _apply_vnl_current_from_coupled(Ec, Edc, Z, dZ)
     contact = (
         jnp.einsum("abRG,Rsn->abnsG", d2Z, Ec, optimize=True)
@@ -1249,6 +1710,14 @@ def _apply_vnl_gauge_from_coefficients(block, Z, dZ, d2Z):
         + jnp.einsum("RG,abRsn->abnsG", Z, Ed2c, optimize=True))
     return VNLGaugeKetDerivatives(
         gamma_cart_ket=gamma, lambda_cart_ket=contact)
+
+
+def _apply_vnl_gauge_from_coefficients(block, Z, dZ, d2Z):
+    """Re-expand current/contact only where a G-space action is requested."""
+    Ec, Edc, Ed2c = _coupled_projector_coefficients(block)
+    if Ed2c is None:
+        raise ValueError("uniform contact requires second projector coefficients")
+    return _apply_vnl_contact_from_coupled(Ec, Edc, Ed2c, Z, dZ, d2Z)
 
 
 def _coupled_projector_row_blocks(setup: VNLSetup, max_rows: int):
@@ -1470,7 +1939,22 @@ def _apply_vnl_derivatives_between_g_carriers(
     row_l_padded = jnp.pad(setup.row_l, (0, row_width))
     row_m_padded = jnp.pad(setup.row_m, (0, row_width))
     row_tau_padded = jnp.pad(setup.row_tau, ((0, row_width), (0, 0)))
+    row_tau_cart_padded = row_tau_padded @ setup.Binv_dev.T
+    row_cil_padded = jnp.pad(setup.row_cil, (0, row_width))
     channel_E = _compact_channel_couplings(setup, row_width)
+
+    # Hoist atom-independent G_all / S_all (and derivatives) ONCE per G chunk
+    # OUTSIDE row_pass (reused across every atom block, and shared between
+    # source and target when the same G carrier is passed).
+    same_carrier = G_source_int is G_target_int
+
+    def _precompute_gs(G_part):
+        return _atom_independent_gs_derivatives(
+            G_part, k_crys, setup, derivative_order=order)
+
+    src_gs_chunks = jax.lax.map(_precompute_gs, G_source_chunks)
+    tgt_gs_chunks = (src_gs_chunks if same_carrier
+                     else jax.lax.map(_precompute_gs, G_target_chunks))
 
     def row_pass(total, row_spec):
         row_start, row_length, row_channel = row_spec
@@ -1482,6 +1966,10 @@ def _apply_vnl_derivatives_between_g_carriers(
             row_m_padded, row_start, row_width, axis=0)
         row_tau = jax.lax.dynamic_slice_in_dim(
             row_tau_padded, row_start, row_width, axis=0)
+        row_tau_cart = jax.lax.dynamic_slice_in_dim(
+            row_tau_cart_padded, row_start, row_width, axis=0)
+        row_cil = jax.lax.dynamic_slice_in_dim(
+            row_cil_padded, row_start, row_width, axis=0)
         row_mask = jnp.arange(row_width, dtype=jnp.int32) < row_length
         E_block = channel_E[row_channel]
         E_block = E_block * (
@@ -1497,10 +1985,11 @@ def _apply_vnl_derivatives_between_g_carriers(
                 (3, 3, row_width, 2, nband), dtype=psi.dtype),)
 
         def coefficient_pass(carry, xs):
-            psi_part, G_part, mask_part = xs
-            derivatives = _projector_derivatives_cartesian_rows(
-                k_crys, G_part, setup, row_beta, row_l, row_m, row_tau,
-                mask_part, row_mask, derivative_order=order)
+            psi_part, gs_part, mask_part = xs
+            derivatives = _assemble_row_derivatives_from_precomputed(
+                gs_part, mask_part, row_beta, row_l, row_m,
+                row_tau, row_tau_cart, row_cil, row_mask,
+                derivative_order=order)
             Z = derivatives[0]
             dZ = derivatives[1] if order >= 1 else None
             d2Z = derivatives[2] if order >= 2 else None
@@ -1515,38 +2004,39 @@ def _apply_vnl_derivatives_between_g_carriers(
 
         coefficient_arrays, _ = jax.lax.scan(
             coefficient_pass, coeff_zero,
-            (psi_chunks, G_source_chunks, mask_source_chunks), unroll=1)
+            (psi_chunks, src_gs_chunks, mask_source_chunks), unroll=1)
         coefficients = _VNLProjectorCoefficientBlock(
             c=coefficient_arrays[0],
             dc_cart=(coefficient_arrays[1] if order >= 1 else None),
             d2c_cart=(coefficient_arrays[2] if order >= 2 else None),
             E=E_block)
+        # Hoist E @ c / E @ dc / E @ d2c ONCE outside expansion_pass!
+        Ec, Edc, Ed2c = _coupled_projector_coefficients(coefficients)
 
         def expansion_pass(carry, xs):
-            G_part, mask_part = xs
-            derivatives = _projector_derivatives_cartesian_rows(
-                k_crys, G_part, setup, row_beta, row_l, row_m, row_tau,
-                mask_part, row_mask, derivative_order=order)
+            gs_part, mask_part = xs
+            derivatives = _assemble_row_derivatives_from_precomputed(
+                gs_part, mask_part, row_beta, row_l, row_m,
+                row_tau, row_tau_cart, row_cil, row_mask,
+                derivative_order=order)
             Z = derivatives[0]
             if order == 0:
-                Ec, _, _ = _coupled_projector_coefficients(coefficients)
                 outputs = (jnp.einsum(
                     "RG,Rsn->nsG", Z, Ec, optimize=True),)
             elif order == 1:
                 dZ = derivatives[1]
-                Ec, Edc, _ = _coupled_projector_coefficients(coefficients)
                 outputs = (_apply_vnl_current_from_coupled(
                     Ec, Edc, Z, dZ),)
             else:
                 dZ = derivatives[1]
-                out = _apply_vnl_gauge_from_coefficients(
-                    coefficients, Z, dZ, derivatives[2])
+                out = _apply_vnl_contact_from_coupled(
+                    Ec, Edc, Ed2c, Z, dZ, derivatives[2])
                 outputs = (out.gamma_cart_ket, out.lambda_cart_ket)
             return carry, outputs
 
         _, expanded_chunks = jax.lax.scan(
             expansion_pass, None,
-            (G_target_chunks, mask_target_chunks), unroll=1)
+            (tgt_gs_chunks, mask_target_chunks), unroll=1)
         if order == 0:
             value_chunks = expanded_chunks[0]
             value_block = jnp.transpose(
@@ -1605,19 +2095,51 @@ def apply_uniform_vnl_derivatives_to_ket(
 
 
 # ---------------------------------------------------------------------------
-# Core operators — single JIT, no loops
+# Core operators — transpose-free, fused ZGEMMs, Hermitian velocity
 # ---------------------------------------------------------------------------
+
+def _apply_vnl_impl(psi_G, Z, coupling):
+    """Transpose-free ``V_NL |psi> = Z E Z† |psi>`` keeping ``(nb, ns)`` contiguous."""
+    nv, ns, nG = int(psi_G.shape[0]), int(psi_G.shape[1]), int(psi_G.shape[2])
+    R = int(Z.shape[0])
+    psi_2d = psi_G.reshape(nv * ns, nG)
+    P = jax.lax.dot_general(
+        jnp.conj(Z), psi_2d, (((1,), (1,)), ((), ())),
+    ).reshape(R, nv, ns)
+    D = apply_projector_coupling_rns(P, coupling)
+    out_2d = jax.lax.dot_general(
+        D.reshape(R, nv * ns), Z, (((0,), (0,)), ((), ())),
+    )
+    return out_2d.reshape(nv, ns, nG)
+
 
 @jax.jit
 def apply_vnl(psi_G, Z, E_super):
     """V_NL|psi> = Z E Z† |psi>.   (nvec, nspinor, nG) → same.
 
     Z       : (total_R, nG)
-    E_super : (nspinor, nspinor, total_R, total_R)
+    E_super : CompactVNLCoupling or dense (nspinor, nspinor, total_R, total_R)
     """
-    P = jnp.einsum('RG,vsG->Rsv', jnp.conj(Z), psi_G, optimize=True)
-    D = apply_projector_coupling(P, E_super)
-    return jnp.einsum('RG,Rsv->vsG', Z, D, optimize=True)
+    return _apply_vnl_impl(psi_G, Z, E_super)
+
+
+def projector_coefficients_stacked(psi_G, Z_dZ):
+    """Fused single-ZGEMM projection ``[Z, dZ]† psi_G`` → ``(4, R, ns, nb)``.
+
+    Reads ``psi_G`` ``(nb, ns, nG)`` ONCE from HBM with zero ``psi_G``
+    transpose, returning a single stacked ``(4, R, ns, nb)`` leaf (index 0 =
+    ``c``, indices 1..3 = ``dc``) for one-collective ``ordered_psum`` /
+    ``ordered_psum_scatter`` reductions in ``common.mtxel_sweep``.
+    """
+    nb, ns, nG = int(psi_G.shape[0]), int(psi_G.shape[1]), int(psi_G.shape[2])
+    n_comp = int(Z_dZ.shape[0])
+    R = int(Z_dZ.shape[1])
+    out = jax.lax.dot_general(
+        jnp.conj(Z_dZ.reshape(n_comp * R, nG)),
+        psi_G.reshape(nb * ns, nG),
+        (((1,), (1,)), ((), ())),
+    ).reshape(n_comp, R, nb, ns)
+    return out.reshape(n_comp, R, ns, nb) if ns == 1 else jnp.swapaxes(out, -2, -1)
 
 
 def projector_coefficients(psi_G, Z, dZ=None):
@@ -1625,37 +2147,54 @@ def projector_coefficients(psi_G, Z, dZ=None):
 
     ``psi_G`` is ``(nb, ns, nG)``, ``Z`` ``(R, nG)``, ``dZ`` ``(3, R, nG)``;
     returns ``c`` ``(R, ns, nb)`` and ``dc`` ``(3, R, ns, nb)`` (``None``
-    without ``dZ``), band LAST.  Linear in the G sum, so a G slab's result
-    is a partial that sums over slabs — the form
-    ``common.mtxel_sweep`` reduces over the mesh.
+    without ``dZ``), band LAST.  Uses a single fused ZGEMM when ``dZ`` is given.
     """
-    block = _contract_projector_coefficients(psi_G, Z, dZ, None, None)
-    return block.c, block.dc_cart
+    if dZ is not None:
+        stacked = projector_coefficients_stacked(
+            psi_G, jnp.concatenate([Z[None, :, :], dZ], axis=0))
+        return stacked[0], stacked[1:]
+    nb, ns, nG = int(psi_G.shape[0]), int(psi_G.shape[1]), int(psi_G.shape[2])
+    R = int(Z.shape[0])
+    out = jax.lax.dot_general(
+        jnp.conj(Z), psi_G.reshape(nb * ns, nG), (((1,), (1,)), ((), ())),
+    ).reshape(R, nb, ns)
+    c = out.reshape(R, ns, nb) if ns == 1 else jnp.swapaxes(out, -2, -1)
+    return c, None
 
 
 def vnl_block_from_coefficients(c_m, c_n, E_super):
-    """``⟨m|V_NL|n⟩ = Σ_{R,s} c*_{Rsm} (E c)_{Rsn}`` from projections.
-
-    ``c_m`` / ``c_n`` are :func:`projector_coefficients` restricted to the
-    bra and the ket bands; returns ``(nb_m, nb_n)``.
-    """
+    """``⟨m|V_NL|n⟩ = Σ_{R,s} c*_{Rsm} (E c)_{Rsn}`` from projections."""
     D = apply_projector_coupling(c_n, E_super)
     return jnp.einsum('Rsm,Rsn->mn', jnp.conj(c_m), D, optimize=True)
 
 
-def vnl_velocity_block_from_coefficients(c_m, dc_m, c_n, dc_n, E_super):
-    """``⟨m|∂V_NL/∂K_cart|n⟩ = (dc_m)† E c_n + c_m† E dc_n``.  ``(3, nb_m, nb_n)``.
+def vnl_velocity_half_block_from_stacked(cd_m, cd_n, coupling):
+    """Half-velocity term ``T[j, m, n] = (dc_m[j])† E c_n`` from stacked ``(4, R, ns, nb)``.
 
-    ``∂V_NL/∂K = (∂Z) E Z† + Z E (∂Z)†`` contracted on both sides, i.e. the
-    bra contraction of :func:`apply_vnl_velocity_to_ket` without
-    materialising its ``(3, nb, ns, nG)`` ket.  Accepts either sparse
-    :class:`CompactVNLCoupling` or dense ``E_super`` and batches all 3
-    Cartesian components of ``dc_n`` in one coupling call.
+    For Hermitian ``E = E†`` (every physical pseudopotential), the full
+    velocity matrix is ``T + T†`` (or ``T + ppermute(T, transpose)†`` on a 2D
+    square mesh), halving both projector coupling and band-pair GEMMs.
     """
-    D = apply_projector_coupling(c_n, E_super)
-    dD = apply_projector_coupling(dc_n, E_super)
-    return (jnp.einsum('jRsm,Rsn->jmn', jnp.conj(dc_m), D, optimize=True)
-            + jnp.einsum('Rsm,jRsn->jmn', jnp.conj(c_m), dD, optimize=True))
+    D = apply_projector_coupling(cd_n[0], coupling)
+    return jnp.einsum('jRsm,Rsn->jmn', jnp.conj(cd_m[1:]), D, optimize=True)
+
+
+def vnl_velocity_block_from_stacked(cd_m, cd_n, coupling):
+    """Full velocity block ``(dc_m)† E c_n + c_m† E dc_n`` from stacked ``(4, R, ns, nb)``.
+
+    Batches ``[c_n, dc_n]`` through ONE ``apply_projector_coupling`` call.
+    """
+    D_all = apply_projector_coupling(cd_n, coupling)
+    return (jnp.einsum('jRsm,Rsn->jmn', jnp.conj(cd_m[1:]), D_all[0], optimize=True)
+            + jnp.einsum('Rsm,jRsn->jmn', jnp.conj(cd_m[0]), D_all[1:], optimize=True))
+
+
+def vnl_velocity_block_from_coefficients(c_m, dc_m, c_n, dc_n, E_super):
+    """``⟨m|∂V_NL/∂K_cart|n⟩ = (dc_m)† E c_n + c_m† E dc_n``.  ``(3, nb_m, nb_n)``."""
+    cd_n = jnp.concatenate([c_n[None], dc_n], axis=0)
+    D_all = apply_projector_coupling(cd_n, E_super)
+    return (jnp.einsum('jRsm,Rsn->jmn', jnp.conj(dc_m), D_all[0], optimize=True)
+            + jnp.einsum('Rsm,jRsn->jmn', jnp.conj(c_m), D_all[1:], optimize=True))
 
 
 @jax.jit
@@ -1669,24 +2208,30 @@ def vnl_matrix(psi_G, Z, E_super):
 def apply_vnl_velocity_to_ket(psi_G, Z, dZ, E_super):
     """∂V_NL/∂K_cart^α applied to a ket on the G-sphere.
 
-    Returns ``(3, nb, nspinor, nG)`` complex — the velocity-applied ket
-    ``v_NL^α |n,k⟩``  in the SAME G-sphere layout as ``psi_G``.
-
-    Math:  ``∂V_NL/∂k^α = (∂Z^α) E Z† + Z E (∂Z^α)†``  (k-dependence
-    flows through the projectors Z(k); E_super is k-independent).  The
-    apply form leaves the bra index free so callers can either contract
-    against ``conj(psi_G)`` to get the q=0 matrix element (see
-    :func:`vnl_velocity_matrix`) OR against a different bra at a
-    different k for the finite-q matrix element used in the SOS chi
-    head/wing pipeline.
+    Returns ``(3, nb, nspinor, nG)`` complex using ONE fused ``[Z, dZ]``
+    projection GEMM, ONE batched coupling call on ``(4, R, nb, ns)``, and
+    transpose-free ``(nb, ns)``-contiguous re-expansion.
     """
-    coefficients = _contract_projector_coefficients(
-        psi_G, Z, dZ, None, E_super)
-    D, dD, _ = _coupled_projector_coefficients(coefficients)
-    # (∂Z^j) D — first piece in the symmetrized derivative
-    t1 = jnp.einsum('jRG,Rsn->jnsG', dZ, D, optimize=True)
-    # Z dD — second piece
-    t2 = jnp.einsum('RG,jRsn->jnsG', Z, dD, optimize=True)
+    nb, ns, nG = int(psi_G.shape[0]), int(psi_G.shape[1]), int(psi_G.shape[2])
+    R = int(Z.shape[0])
+    Z_dZ = jnp.concatenate([Z[None, :, :], dZ], axis=0)   # (4, R, nG)
+    P_all = jax.lax.dot_general(
+        jnp.conj(Z_dZ.reshape(4 * R, nG)),
+        psi_G.reshape(nb * ns, nG),
+        (((1,), (1,)), ((), ())),
+    ).reshape(4, R, nb, ns)
+    D_all = apply_projector_coupling_rns(P_all, E_super)   # (4, R, nb, ns)
+    D_flat = D_all[0].reshape(R, nb * ns)
+    dD_flat = D_all[1:].reshape(3, R, nb * ns)
+    # t1[j, v, G] = sum_R dZ[j, R, G] * D[R, v]
+    t1 = jax.lax.dot_general(
+        D_flat, dZ, (((0,), (1,)), ((), ())),
+    )                                                      # (v, 3, nG)
+    t1 = jnp.swapaxes(t1, 0, 1).reshape(3, nb, ns, nG)
+    # t2[j, v, G] = sum_R dD[j, R, v] * Z[R, G]
+    t2 = jax.lax.dot_general(
+        dD_flat, Z, (((1,), (0,)), ((), ())),
+    ).reshape(3, nb, ns, nG)
     return t1 + t2
 
 
@@ -1694,15 +2239,16 @@ def apply_vnl_velocity_to_ket(psi_G, Z, dZ, E_super):
 def vnl_velocity_matrix(psi_G, Z, dZ, E_super):
     """⟨m | ∂V_NL/∂K_cart^α | n⟩ matrix elements at one k.  Returns (3, nb, nb).
 
-    At q=0 the bra and ket share the same projector coefficients, so form
-    the matrix directly as ``(dP)† D + P† dD`` with ``P = Z† psi`` and
-    ``D = E P``.  This is exactly the bra contraction of
-    :func:`apply_vnl_velocity_to_ket`, without materializing its
-    ``(3, nb, nspinor, nG)`` output.  The apply-to-ket endpoint remains the
-    owner for finite-q matrix elements, where the bra is a different state.
+    Uses ONE fused ``[Z, dZ]`` projection GEMM and exploits Hermiticity
+    ``E = E†`` to compute ``T = (dc)† (E c)`` and return ``T + T†``, halving
+    coupling and band-pair GEMM FLOPs.
     """
-    c, dc = projector_coefficients(psi_G, Z, dZ)
-    return vnl_velocity_block_from_coefficients(c, dc, c, dc, E_super)
+    cd = projector_coefficients_stacked(
+        psi_G, jnp.concatenate([Z[None, :, :], dZ], axis=0))
+    if isinstance(E_super, CompactVNLCoupling) and E_super.is_hermitian:
+        T = vnl_velocity_half_block_from_stacked(cd, cd, E_super)
+        return T + jnp.conj(jnp.swapaxes(T, -1, -2))
+    return vnl_velocity_block_from_stacked(cd, cd, E_super)
 
 
 def vnl_velocity_finite_difference(matrix_at, kpoint_crys, G_phys_crys, B,

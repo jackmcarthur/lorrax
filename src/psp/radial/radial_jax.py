@@ -159,44 +159,110 @@ def interp_uniform_jax(
     return jnp.where(mask, out, 0.0)
 
 
-def spherical_jn_jax(l: int, x: jax.Array) -> jax.Array:
-    """Spherical Bessel j_l(x) via Miller's backward recurrence.
+_BESSEL_SMALL_THRESH = (0.2, 0.4, 0.8, 1.3, 1.8, 2.3)
 
-    Forward recurrence is unstable for l >= 2 at large x (mixes in
-    neumann functions).  Miller's algorithm recurs downward from a
-    high l_start, producing unnormalized j_l, then rescales using
-    the known j_0 = sin(x)/x.
+
+def _spherical_jn_taylor(l: int, x: jax.Array, x2: jax.Array, n_terms: int = 12) -> jax.Array:
+    """Small-x Horner Taylor series for spherical Bessel j_l(x), accurate to <1e-15."""
+    double_fact = 1.0
+    for k in range(1, 2 * l + 2, 2):
+        double_fact *= float(k)
+    acc = jnp.ones_like(x)
+    for k in range(n_terms, 0, -1):
+        denom = float(2 * k * (2 * l + 2 * k + 1))
+        acc = 1.0 - acc * (x2 / denom)
+    if l == 0:
+        xl = jnp.ones_like(x)
+    elif l == 1:
+        xl = x
+    elif l == 2:
+        xl = x2
+    elif l == 3:
+        xl = x * x2
+    elif l == 4:
+        xl = x2 * x2
+    elif l == 5:
+        xl = x * (x2 * x2)
+    else:
+        xl = x ** l
+    return (xl / double_fact) * acc
+
+
+def _spherical_jn_closed_from_sincos(
+    l: int,
+    x: jax.Array,
+    x2: jax.Array,
+    sinx: jax.Array,
+    cosx: jax.Array,
+    inv: jax.Array,
+    inv2: jax.Array,
+) -> jax.Array:
+    """Closed-form spherical Bessel j_l(x) for l = 0..5 sharing precomputed sin/cos/inv.
+
+    Assumes ``inv = 1 / where(|x| < 0.2, 1.0, x)`` and ``inv2 = inv * inv``.
+    Matches ``scipy.special.spherical_jn`` to <= 4e-15 across all real x.
     """
+    thresh = _BESSEL_SMALL_THRESH[l]
+    small = jnp.abs(x) < thresh
+    if l == 0:
+        large = sinx * inv
+        n_terms = 6
+    elif l == 1:
+        large = (sinx * inv - cosx) * inv
+        n_terms = 7
+    elif l == 2:
+        large = ((3.0 * inv2 - 1.0) * sinx - 3.0 * inv * cosx) * inv
+        n_terms = 9
+    elif l == 3:
+        large = ((15.0 * inv2 - 6.0) * inv * sinx - (15.0 * inv2 - 1.0) * cosx) * inv
+        n_terms = 10
+    elif l == 4:
+        inv4 = inv2 * inv2
+        large = (
+            (105.0 * inv4 - 45.0 * inv2 + 1.0) * sinx
+            - (105.0 * inv2 - 10.0) * inv * cosx
+        ) * inv
+        n_terms = 11
+    elif l == 5:
+        inv4 = inv2 * inv2
+        large = (
+            (945.0 * inv4 - 420.0 * inv2 + 15.0) * inv * sinx
+            - (945.0 * inv4 - 105.0 * inv2 + 1.0) * cosx
+        ) * inv
+        n_terms = 12
+    else:
+        raise ValueError(f"closed-form spherical_jn only defined for 0 <= l <= 5, got {l}")
+    jl_small = _spherical_jn_taylor(l, x, x2, n_terms=n_terms)
+    return jnp.where(small, jl_small, large)
+
+
+def spherical_jn_jax(l: int, x: jax.Array) -> jax.Array:
+    """Spherical Bessel j_l(x): closed-form + small-x Taylor for l <= 5, Miller fallback for l >= 6.
+
+    Closed-form Rayleigh formulas for l = 0..5 share one ``sin(x)``/``cos(x)``
+    pair and avoid the 80-iteration Miller ``fori_loop``, matching
+    ``scipy.special.spherical_jn`` to <= 4e-15 across all real x.
+    """
+    if 0 <= l <= 5:
+        sx = jnp.where(jnp.abs(x) < _BESSEL_SMALL_THRESH[0], 1.0, x)
+        inv = 1.0 / sx
+        inv2 = inv * inv
+        sinx = jnp.sin(sx)
+        cosx = jnp.cos(sx)
+        return _spherical_jn_closed_from_sincos(l, x, x * x, sinx, cosx, inv, inv2)
+
+    # Miller's backward recurrence fallback for l >= 6.
     small = jnp.abs(x) < 0.1
     sx = jnp.where(small, 1.0, x)
     sinx = jnp.sin(sx)
-    cosx = jnp.cos(sx)
-
     j0_exact = sinx / sx
 
-    if l == 0:
-        x2 = x * x
-        j0_small = 1.0 - x2 / 6.0 + x2**2 / 120.0
-        return jnp.where(small, j0_small, j0_exact)
-
-    if l == 1:
-        j1_large = sinx / sx**2 - cosx / sx
-        x2 = x * x
-        j1_small = x / 3.0 - x * x2 / 30.0 + x * x2**2 / 840.0
-        return jnp.where(small, j1_small, j1_large)
-
-    # Miller's backward recurrence for l >= 2, using lax.fori_loop
-    # to avoid unrolling 80 iterations into the XLA graph.
-    # Recurrence: j_{n-1} = (2n+1)/x j_n - j_{n+1}, downward from l_start to 0.
-    # Capture j_l during the sweep, normalize at the end via j_0 = sin(x)/x.
     l_start = max(l + 30, 80)
 
     def _miller_body(step, carry):
-        # step counts 0..l_start-1; actual n = l_start - step
         jn_lo, jn_hi, jl_unnorm = carry
         n = l_start - step
         jn_prev = (2 * n + 1) / sx * jn_lo - jn_hi
-        # Capture j_l when we reach n-1 == l
         jl_unnorm = jnp.where(n - 1 == l, jn_prev, jl_unnorm)
         return (jn_prev, jn_lo, jl_unnorm)
 
@@ -205,17 +271,7 @@ def spherical_jn_jax(l: int, x: jax.Array) -> jax.Array:
 
     scale = j0_exact / jn_lo
     jl_large = jl_unnorm * scale
-
-    # Small-x Taylor: j_l(x) ≈ x^l / (2l+1)!! [1 - x²/(2(2l+3)) + ...]
-    x2 = x * x
-    double_fact = 1.0
-    for k in range(1, 2 * l + 2, 2):
-        double_fact *= k
-    jl_small = (
-        jnp.abs(x) ** l / double_fact
-        * (1.0 - x2 / (2.0 * (2 * l + 3))
-           + x2**2 / (8.0 * (2 * l + 3) * (2 * l + 5)))
-    )
+    jl_small = _spherical_jn_taylor(l, x, x * x, n_terms=8)
     return jnp.where(small, jl_small, jl_large)
 
 
@@ -240,7 +296,7 @@ def spherical_hankel_table_jax(
     """Tabulate ∫ dr r² f(r) j_l(qr) for one radial function."""
     qr = q[:, None] * r[None, :]
     j_l = spherical_jn_jax(l, qr)
-    return jnp.sum(j_l * (r * r * f_r)[None, :] * weights[None, :], axis=1)
+    return j_l @ (r * r * f_r * weights)
 
 
 @functools.partial(jax.jit, static_argnames=("l",))
@@ -262,8 +318,51 @@ def spherical_hankel_table_batch_jax(
     """
     qr = q[:, None] * r[None, :]
     j_l = spherical_jn_jax(l, qr)
-    base = j_l * weights[None, :]
-    return jnp.einsum("qr,fr,r->fq", base, f_br, r * r, optimize=True)
+    weighted_f = f_br * (r * r * weights)[None, :]
+    return weighted_f @ j_l.T
+
+
+@functools.partial(jax.jit, static_argnames=("orders",))
+def spherical_hankel_table_multi_l_jax(
+    orders: tuple[int, ...],
+    r: jax.Array,
+    f_groups: tuple[jax.Array, ...],
+    q: jax.Array,
+    weights: jax.Array,
+) -> tuple[jax.Array, ...]:
+    """Batched multi-order Hankel transforms sharing ONE ``qr``, ``sin(qr)``, ``cos(qr)``.
+
+    Parameters
+    ----------
+    orders   : static tuple of Bessel orders (e.g. ``(0, 1, 2, 3)``)
+    r        : (n_r,) radial grid
+    f_groups : tuple of ``(n_f_k, n_r)`` radial inputs, one per order
+    q        : (n_q,) momentum grid
+    weights  : (n_r,) radial quadrature weights (including ``rab``)
+
+    Returns
+    -------
+    tuple of ``(n_f_k, n_q)`` transformed tables matching ``f_groups``.
+    """
+    qr = q[:, None] * r[None, :]
+    r2w = (r * r * weights)[None, :]
+    use_shared_sincos = any(0 <= l <= 5 for l in orders)
+    if use_shared_sincos:
+        qr2 = qr * qr
+        sx = jnp.where(jnp.abs(qr) < _BESSEL_SMALL_THRESH[0], 1.0, qr)
+        inv = 1.0 / sx
+        inv2 = inv * inv
+        sinx = jnp.sin(sx)
+        cosx = jnp.cos(sx)
+    out = []
+    for l_val, f_br in zip(orders, f_groups):
+        if 0 <= l_val <= 5:
+            j_l = _spherical_jn_closed_from_sincos(
+                l_val, qr, qr2, sinx, cosx, inv, inv2)
+        else:
+            j_l = spherical_jn_jax(l_val, qr)
+        out.append((f_br * r2w) @ j_l.T)
+    return tuple(out)
 
 
 def _spherical_hankel_table_np(
@@ -347,6 +446,7 @@ __all__ = [
     "radial_weights",
     "spherical_hankel_table_batch_jax",
     "spherical_hankel_table_jax",
+    "spherical_hankel_table_multi_l_jax",
     "spherical_jn_deriv_jax",
     "spherical_jn_jax",
 ]

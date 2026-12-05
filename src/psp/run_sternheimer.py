@@ -1163,11 +1163,15 @@ def run_sternheimer(
                 K_bar_sq_full, en_occ_full, U_box_full,
                 fft_grid_static=fft_grid_static,
             )
+            from psp.vnl_ops import CompactVNLCoupling
+            _vnl_E = H_cache[0][0].vnl_E
+            _vnl_E_arg = (_vnl_E if isinstance(_vnl_E, CompactVNLCoupling)
+                          else jnp.asarray(_vnl_E))
             chi_per_k = chi_vmap_over_k(
                 stk_q['kvec_p_stack'], stk_q['Gkmq_int_stack'],
                 stk_q['mask_stack'],
                 stk_q['Gx_stack'], stk_q['Gy_stack'], stk_q['Gz_stack'],
-                V_scf, jnp.asarray(H_cache[0][0].vnl_E),
+                V_scf, _vnl_E_arg,
                 stk_q['U_kmq_G_stack'], stk_q['eps_vk_stack'],
                 stk_q['precond_diag_stack'],
                 stk_q['U_k_box_stack'], stk_q['b_stack'],
@@ -1250,7 +1254,10 @@ def run_sternheimer(
             for ik in range(nk_full)
         ], axis=0)
         eps_v_stack_S = en_occ_full
-        vnl_E_super_jnp = jnp.asarray(H_cache[0][0].vnl_E)
+        from psp.vnl_ops import CompactVNLCoupling
+        _vnl_E_s = H_cache[0][0].vnl_E
+        vnl_E_super_jnp = (_vnl_E_s if isinstance(_vnl_E_s, CompactVNLCoupling)
+                           else jnp.asarray(_vnl_E_s))
 
         # Wrap the vmap'd kernel in a jit closure that captures
         # vnl_setup + fft_grid_static (Python pytrees not abstractable

@@ -180,7 +180,8 @@ def run_kpm_dos(
         # .save route) is authoritative inside build_vnl_setup.
         vnl_setup = vnl_ops.build_vnl_setup(
             crystal, pseudos=pseudos, nspinor=nspinor,
-            q_max=float(np.sqrt(ecutwfc)) * 1.01)
+            q_max=float(np.sqrt(ecutwfc)) * 1.01,
+            derivatives=False)
 
     # ── k-point grid ───────────────────────────────────────────────
     kpoints, weights = crystal.build_kgrid(

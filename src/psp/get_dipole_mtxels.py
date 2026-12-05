@@ -123,7 +123,7 @@ def compute_vnl_matrix_from_setup(
 	# runs through ψ_G at least once.
 	psi_G = gather_psi_G_from_crys(wfn_k, Gk_crys, g_mask)
 	# Slice to physical spinor components for bispinor wavefunctions
-	nspinor_E = int(getattr(vnl_setup, "nspinor", kdata.E_super.shape[0]))
+	nspinor_E = vnl_ops.coupling_nspinor(vnl_setup)
 	if psi_G.shape[1] > nspinor_E:
 		psi_G = psi_G[:, :nspinor_E, :]
 	return vnl_ops.vnl_matrix(psi_G, kdata.Z, vnl_ops.preferred_coupling(kdata))
@@ -146,7 +146,7 @@ def compute_vnl_velocity_cart(
 	)
 	psi_G = gather_psi_G_from_crys(wfn_k, Gk_crys, g_mask)
 	# Slice to physical spinor components for bispinor wavefunctions
-	nspinor_E = int(getattr(vnl_setup, "nspinor", kdata.E_super.shape[0]))
+	nspinor_E = vnl_ops.coupling_nspinor(vnl_setup)
 	if psi_G.shape[1] > nspinor_E:
 		psi_G = psi_G[:, :nspinor_E, :]
 	return vnl_ops.vnl_velocity_matrix(
@@ -188,35 +188,47 @@ def _cell_overlap_with_lookup(c_can_m, c_n_k, vket_alpha, vbra_alpha,
     # Bra aligned to ket's G-axis: (nc, ns, nG_k).
     bra_aligned = jnp.take(c_can_m, map_arr, axis=-1)
     bra_aligned = jnp.where(mask[None, None, :], bra_aligned,
-                              jnp.zeros((), dtype=bra_aligned.dtype))
+                            jnp.zeros((), dtype=bra_aligned.dtype))
     vbra_aligned = jnp.take(vbra_alpha, map_arr, axis=-1)               # (3, nc, ns, nG_k)
     vbra_aligned = jnp.where(mask[None, None, None, :], vbra_aligned,
-                               jnp.zeros((), dtype=vbra_aligned.dtype))
+                             jnp.zeros((), dtype=vbra_aligned.dtype))
 
-    rho_mn = jnp.einsum('msG,nsG->mn', jnp.conj(bra_aligned), c_n_k,
-                          optimize=True)
-    # v_R: original bra dotted with v-applied ket  (bra at k-q, ket apply v(k))
-    v_R = jnp.einsum('msG,ansG->amn', jnp.conj(bra_aligned), vket_alpha,
-                       optimize=True)
-    # v_L: v-applied bra (now aligned and conjugated) dotted with original ket
-    v_L = jnp.einsum('amsG,nsG->amn', jnp.conj(vbra_aligned), c_n_k,
-                       optimize=True)
-    v_sym = 0.5 * (v_R + v_L)
+    nc, ns, nG_k = int(bra_aligned.shape[0]), int(bra_aligned.shape[1]), int(bra_aligned.shape[2])
+    nv = int(c_n_k.shape[0])
+    sG = ns * nG_k
 
-    alpha_mn = None
+    # Stack [c_n_k, vket_alpha (, alpha_kets)] so bra_aligned is read ONCE in
+    # ONE contiguous ZGEMM (3 -> 2 GEMMs standard, 6 -> 2 GEMMs bispinor).
+    bra_2d = jnp.conj(bra_aligned).reshape(nc, sG)
+    ket_blocks = [c_n_k[None, :, :, :], vket_alpha]
     if selected_dirac_current:
-        if c_n_k.shape[1] != 4:
+        if ns != 4:
             raise ValueError(
                 "selected Dirac current requires four-spinor coefficients; "
-                f"got spin axis {c_n_k.shape[1]}")
-        alpha_channels = []
-        for mu in (1, 2, 3):
-            perm, phase = gamma_perm_phase(mu)
-            alpha_ket = gamma_apply(c_n_k, perm, phase, axis=1)
-            alpha_channels.append(jnp.einsum(
-                'msG,nsG->mn', jnp.conj(bra_aligned), alpha_ket,
-                optimize=True))
-        alpha_mn = jnp.stack(alpha_channels, axis=0)
+                f"got spin axis {ns}")
+        alpha_kets = jnp.stack([
+            gamma_apply(c_n_k, *gamma_perm_phase(mu), axis=1)
+            for mu in (1, 2, 3)
+        ], axis=0)
+        ket_blocks.append(alpha_kets)
+    ket_stacked = jnp.concatenate(ket_blocks, axis=0)                   # (K_s, nv, ns, nG_k)
+    n_kstack = int(ket_stacked.shape[0])
+    # GEMM 1: (nc, sG) @ (K_s * nv, sG)^T -> (nc, K_s, nv) -> (K_s, nc, nv)
+    stacked_mn = jax.lax.dot_general(
+        bra_2d, ket_stacked.reshape(n_kstack * nv, sG),
+        (((1,), (1,)), ((), ())),
+    ).reshape(nc, n_kstack, nv).transpose(1, 0, 2)
+    rho_mn = stacked_mn[0]
+    v_R = stacked_mn[1:4]
+    alpha_mn = stacked_mn[4:7] if selected_dirac_current else None
+
+    # GEMM 2: v_L = (3 * nc, sG) @ (nv, sG)^T -> (3, nc, nv)
+    v_L = jax.lax.dot_general(
+        jnp.conj(vbra_aligned).reshape(3 * nc, sG),
+        c_n_k.reshape(nv, sG),
+        (((1,), (1,)), ((), ())),
+    ).reshape(3, nc, nv)
+    v_sym = 0.5 * (v_R + v_L)
     return rho_mn, v_sym, alpha_mn
 
 
@@ -395,95 +407,7 @@ def compute_finite_q_mtxels(
                                        sym.irr_idx_k, dtype=np.int32)]
                         if bispinor else None)
 
-    # ── Per-k apply: kinetic + VNL on the ket side, plus same on bra side ──
-    # Note: the apply'd vectors live on each k's own G-sphere.  We need
-    # the apply at every full-BZ k since both ket-side (k) and bra-side
-    # (canonical k-q) draw from the same set of full-BZ k-vectors.  Build
-    # once.
-    if diagnostic_fn is not None:
-        diagnostic_fn(
-            f"  finite-q: applying v_kin + V_NL to {nv_eff} valence + "
-            f"{nc_eff} conduction × {nk_full} k-points (G-sphere)")
-
-    # Per-k (kdata, vket_v, vket_c).  Every k now presents the SAME
-    # (ngkmax) G-axis, so these lists hold uniformly-shaped arrays and
-    # each kernel below lowers once for the whole sweep.
-    #
-    # THESE FOUR LISTS ARE THE REMAINING n_k-SCALING RESIDENCY of the
-    # finite-q path, and they are NOT removable by streaming: the (k, q)
-    # loop below pairs ket k with bra canonical(k−q), so an arbitrary
-    # pair of k must be live at once.  Cost is
-    # ``n_k · 4 · (nv+nc) · ns · ngkmax · 16`` B — 514 MB on MoS₂ 4×4 at
-    # nval=26/ncond=102, against the 3.0 GB of FFT box the old route held
-    # for the same sweep.  Sharding them needs a k-partition of the (k, q)
-    # loop plus one gather of the G-sphere blocks; it is not done here.
-    vket_v_per_k = []     # (3, nv, ns, ngkmax)  each
-    vket_c_per_k = []     # (3, nc, ns, ngkmax)  each
-    psi_v_per_k  = []     # (nv, ns, ngkmax)
-    psi_c_per_k  = []     # (nc, ns, ngkmax)
-    prep_progress = LoopProgress(
-        nk_full,
-        title="finite-q velocity preparation", item_name="full-BZ k point",
-        enabled=progress_fn is not None and jax.process_index() == 0)
-    prep_progress.start()
-    # ONE k's FFT box at a time, process-local: (nb, ns, nx, ny, nz).  The
-    # rows are read k_tile full-zone k per process-local WFN read (one read
-    # per k before 2026-11-22): the most k whose raw band windows fit
-    # runtime.tiles.TILE_BYTES on this process, the tile's whole extra
-    # residency.
-    k_tile = finite_q_k_tile(gtab, nb=int(nb), nk=nk_full,
-                             nspinor=4 if bispinor else int(meta.nspinor))
-    boxes = iter_kpoint_fftbox_local(wfn, meta, range(nk_full), int(nb), k_tile=k_tile,
-                                     bispinor=bool(bispinor))
-    for ik, psi_k in boxes:
-        kvec = jnp.asarray(kpts_full[ik], dtype=jnp.float64)
-        G_pad, g_mask = gtab.at(ik)
-        Gk_int = jnp.asarray(G_pad, dtype=jnp.int32)                   # (ngkmax, 3)
-        # Gather FFT-box layout → G-sphere coeffs at this k's integer G-list.
-        # The mask zeroes the pad columns, which is what makes the finite,
-        # K=kvec values of Z/dZ on those columns inert downstream.
-        psi_k_G = gather_psi_G_from_crys(psi_k, Gk_int, g_mask)        # (nb, ns, ngkmax)
-        del psi_k                       # the box dies here, not at loop end
-        # Valence [v_lo:n_occ) and conduction [n_occ:c_hi) are contiguous:
-        # apply v_kin + V_NL (+ V_U) ONCE to [v_lo:c_hi) and split afterwards.
-        psi_vc = psi_k_G[v_lo:c_hi]
-        psi_v = psi_vc[:nv_eff]
-        psi_c = psi_vc[nv_eff:]
-        psi_v_per_k.append(psi_v)
-        psi_c_per_k.append(psi_c)
-
-        v_kin_vc = apply_kinetic_velocity_to_ket(psi_vc, Gk_int, kvec, bvec_blat)
-        kdata = vnl_ops.build_vnl_kdata_from_kvec(
-            np.asarray(kpts_full[ik], dtype=float),
-            np.asarray(Gk_int, dtype=int),
-            vnl_setup, compute_dZ=True,
-        )
-        ns_e = int(getattr(vnl_setup, "nspinor", kdata.E_super.shape[0]))
-        v_NL_vc = vnl_ops.apply_vnl_velocity_to_ket(
-            psi_vc[:, :ns_e], kdata.Z, kdata.dZ,
-            vnl_ops.preferred_coupling(kdata))
-        if v_NL_vc.shape[2] < v_kin_vc.shape[2]:
-            pad = v_kin_vc.shape[2] - v_NL_vc.shape[2]
-            v_NL_vc = jnp.concatenate([v_NL_vc, jnp.zeros(
-                v_NL_vc.shape[:2] + (pad,) + v_NL_vc.shape[3:],
-                dtype=v_NL_vc.dtype)], axis=2)
-        if hubbard is not None:
-            from psp.hubbard_ops import apply_hubbard_velocity_to_ket
-            gm = jnp.asarray(g_mask, dtype=jnp.float64)
-            _vu = apply_hubbard_velocity_to_ket(
-                psi_vc[:, :2], kvec, Gk_int, gm, hubbard)
-            if _vu.shape[2] < v_kin_vc.shape[2]:
-                _vu = jnp.concatenate([_vu, jnp.zeros(
-                    _vu.shape[:2] + (v_kin_vc.shape[2] - _vu.shape[2],) + _vu.shape[3:],
-                    dtype=_vu.dtype)], axis=2)
-            v_NL_vc = v_NL_vc + _vu
-        vket_vc = v_kin_vc + v_NL_vc
-        vket_v_per_k.append(vket_vc[:, :nv_eff])
-        vket_c_per_k.append(vket_vc[:, nv_eff:])
-        prep_progress.step()
-    prep_progress.finish()
-
-    # ── Sharded & byte-batched (k, q) overlap sweep (eliminates per-pair host syncs) ──
+    # ── Sharded & byte-batched prep + (k, q) overlap sweep ──
     from common.collectives import all_gather_processes
     from runtime.tiles import tile_units
 
@@ -508,16 +432,109 @@ def compute_finite_q_mtxels(
 
     n_pairs = nq * nk_full
     if n_pairs > 0:
-        psi_v_all = jnp.stack(psi_v_per_k, axis=0)
-        psi_c_all = jnp.stack(psi_c_per_k, axis=0)
-        vket_v_all = jnp.stack(vket_v_per_k, axis=0)
-        vket_c_all = jnp.stack(vket_c_per_k, axis=0)
-        del psi_v_per_k, psi_c_per_k, vket_v_per_k, vket_c_per_k
+        nproc = int(jax.process_count())
+        rank = int(jax.process_index())
+        k_per_rank = (nk_full + nproc - 1) // nproc
+        k_lo = min(rank * k_per_rank, nk_full)
+        k_hi = min(k_lo + k_per_rank, nk_full)
+        local_ks = list(range(k_lo, k_hi))
+        n_k_local = len(local_ks)
+
+        if diagnostic_fn is not None:
+            diagnostic_fn(
+                f"  finite-q: applying v_kin + V_NL to {nv_eff} valence + "
+                f"{nc_eff} conduction × {nk_full} k-points across {nproc} rank(s) (G-sphere)")
+
+        prep_progress = LoopProgress(
+            max(1, n_k_local),
+            title="finite-q velocity preparation", item_name="full-BZ k point",
+            enabled=progress_fn is not None and rank == 0)
+        prep_progress.start()
+
+        ns_req = 4 if bispinor else int(meta.nspinor)
+        ngkmax = int(np.asarray(gtab.at(0)[0]).shape[0])
+        # Every rank enters finite_q_k_tile with the same k_per_rank so
+        # lxkit.memory.admit agrees across processes.
+        k_tile = finite_q_k_tile(gtab, nb=int(c_hi - v_lo), nk=max(1, k_per_rank),
+                                 nspinor=ns_req)
+        boxes = iter_kpoint_fftbox_local(
+            wfn, meta, local_ks, int(c_hi), b_lo=int(v_lo), k_tile=k_tile,
+            bispinor=bool(bispinor))
+
+        psi_vc_loc_list = []
+        vket_vc_loc_list = []
+        ns_e = vnl_ops.coupling_nspinor(vnl_setup) if vnl_setup is not None else 0
+        vnl_coupling = (vnl_ops.preferred_coupling(vnl_setup)
+                        if vnl_setup is not None else None)
+        for ik, psi_k in boxes:
+            kvec = jnp.asarray(kpts_full[ik], dtype=jnp.float64)
+            G_pad, g_mask = gtab.at(ik)
+            Gk_int = jnp.asarray(G_pad, dtype=jnp.int32)               # (ngkmax, 3)
+            # Gather FFT-box layout → G-sphere coeffs for [v_lo:c_hi) directly.
+            psi_vc = gather_psi_G_from_crys(psi_k, Gk_int, g_mask)     # (nv+nc, ns, ngkmax)
+            del psi_k
+            psi_vc_loc_list.append(psi_vc)
+
+            v_kin_vc = apply_kinetic_velocity_to_ket(psi_vc, Gk_int, kvec, bvec_blat)
+            if vnl_setup is not None:
+                # Pass device kvec & Gk_int directly — zero per-k D2H sync!
+                kdata = vnl_ops.build_vnl_kdata_traced(
+                    kvec, Gk_int, vnl_setup, compute_dZ=True)
+                v_NL_vc = vnl_ops.apply_vnl_velocity_to_ket(
+                    psi_vc[:, :ns_e], kdata.Z, kdata.dZ, vnl_coupling)
+                if v_NL_vc.shape[2] < v_kin_vc.shape[2]:
+                    pad = v_kin_vc.shape[2] - v_NL_vc.shape[2]
+                    v_NL_vc = jnp.concatenate([v_NL_vc, jnp.zeros(
+                        v_NL_vc.shape[:2] + (pad,) + v_NL_vc.shape[3:],
+                        dtype=v_NL_vc.dtype)], axis=2)
+            else:
+                v_NL_vc = jnp.zeros_like(v_kin_vc)
+            if hubbard is not None:
+                from psp.hubbard_ops import apply_hubbard_velocity_to_ket
+                gm = jnp.asarray(g_mask, dtype=jnp.float64)
+                _vu = apply_hubbard_velocity_to_ket(
+                    psi_vc[:, :2], kvec, Gk_int, gm, hubbard)
+                if _vu.shape[2] < v_kin_vc.shape[2]:
+                    _vu = jnp.concatenate([_vu, jnp.zeros(
+                        _vu.shape[:2] + (v_kin_vc.shape[2] - _vu.shape[2],) + _vu.shape[3:],
+                        dtype=_vu.dtype)], axis=2)
+                v_NL_vc = v_NL_vc + _vu
+            vket_vc_loc_list.append(v_kin_vc + v_NL_vc)
+            prep_progress.step()
+        prep_progress.finish()
+
+        nvc = nv_eff + nc_eff
+        if psi_vc_loc_list:
+            psi_vc_loc = jnp.stack(psi_vc_loc_list, axis=0)
+            vket_vc_loc = jnp.stack(vket_vc_loc_list, axis=0)
+            ns_eff = int(psi_vc_loc.shape[2])
+        else:
+            ns_eff = ns_req
+            psi_vc_loc = jnp.zeros((0, nvc, ns_eff, ngkmax), dtype=jnp.complex128)
+            vket_vc_loc = jnp.zeros((0, 3, nvc, ns_eff, ngkmax), dtype=jnp.complex128)
+        del psi_vc_loc_list, vket_vc_loc_list
+
+        if nproc > 1:
+            if n_k_local < k_per_rank:
+                pad_k = k_per_rank - n_k_local
+                psi_vc_loc = jnp.pad(psi_vc_loc, ((0, pad_k), (0, 0), (0, 0), (0, 0)))
+                vket_vc_loc = jnp.pad(vket_vc_loc, ((0, pad_k), (0, 0), (0, 0), (0, 0), (0, 0)))
+            psi_vc_all = jnp.asarray(
+                all_gather_processes(psi_vc_loc, tiled=True)[:nk_full])
+            vket_vc_all = jnp.asarray(
+                all_gather_processes(vket_vc_loc, tiled=True)[:nk_full])
+            del psi_vc_loc, vket_vc_loc
+        else:
+            psi_vc_all = psi_vc_loc
+            vket_vc_all = vket_vc_loc
+
+        psi_v_all = psi_vc_all[:, :nv_eff]
+        psi_c_all = psi_vc_all[:, nv_eff:]
+        vket_v_all = vket_vc_all[:, :, :nv_eff]
+        vket_c_all = vket_vc_all[:, :, nv_eff:]
 
         ngkmax = int(psi_v_all.shape[-1])
         ns_eff = int(psi_v_all.shape[-2])
-        nproc = int(jax.process_count())
-        rank = int(jax.process_index())
         per_rank = (n_pairs + nproc - 1) // nproc
         p_lo = min(rank * per_rank, n_pairs)
         p_hi = min(p_lo + per_rank, n_pairs)

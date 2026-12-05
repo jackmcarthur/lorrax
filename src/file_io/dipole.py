@@ -78,7 +78,10 @@ __all__ = [
     "velocity_stamp",
     "wfn_psi_basis",
     "delta_e",
+    "delta_e_block",
     "delta_e_cv",
+    "delta_e_from_energies_sharded",
+    "delta_e_sharded",
     "read_band_energies",
     "energy_extent",
     "finite_q_payload",
@@ -408,17 +411,47 @@ def read_band_energies(path) -> np.ndarray:
     return energies
 
 
-def delta_e(h5) -> np.ndarray:
-    """``(nk, nb, nb)`` float64 ``E_m(k) − E_n(k)`` of an open ``dipole.h5``."""
+def delta_e_block(
+    h5,
+    *,
+    row_slice: slice | tuple[int, int] | None = None,
+    col_slice: slice | tuple[int, int] | None = None,
+) -> np.ndarray:
+    """``(nk, nr, nc)`` float64 ``E_m(k) − E_n(k)`` for a selected band block.
+
+    When ``band_energies`` is stored (all current ``dipole.h5`` files), computes
+    the block on the fly from the ``(nk, nb)`` table without materializing the
+    full ``(nk, nb, nb)`` cube.  For legacy files storing ``deltaE``, slices
+    only the requested block from HDF5.
+    """
+    r_sl = slice(*row_slice) if isinstance(row_slice, tuple) else (
+        slice(None) if row_slice is None else row_slice)
+    c_sl = slice(*col_slice) if isinstance(col_slice, tuple) else (
+        slice(None) if col_slice is None else col_slice)
     energies = _band_energies(h5)
     if energies is not None:
-        return energies[:, :, None] - energies[:, None, :]
+        return energies[:, r_sl, None] - energies[:, None, c_sl]
     if LEGACY_DELTA_E_DATASET in h5:
-        return _whole_float64(h5, LEGACY_DELTA_E_DATASET)
+        return np.asarray(h5[LEGACY_DELTA_E_DATASET][:, r_sl, c_sl], dtype=np.float64)
     raise KeyError(
         f"{getattr(h5, 'filename', 'dipole.h5')} has neither "
         f"{BAND_ENERGIES_DATASET!r} nor {LEGACY_DELTA_E_DATASET!r}; it is "
         "not a psp.get_dipole_mtxels artifact")
+
+
+def delta_e(
+    h5,
+    *,
+    row_slice: slice | tuple[int, int] | None = None,
+    col_slice: slice | tuple[int, int] | None = None,
+) -> np.ndarray:
+    """``(nk, nr, nc)`` float64 ``E_m(k) − E_n(k)`` of an open ``dipole.h5``.
+
+    With default ``row_slice=None, col_slice=None``, returns the full
+    ``(nk, nb, nb)`` table (small files and tests).  Pass slices to avoid
+    materializing the full square.
+    """
+    return delta_e_block(h5, row_slice=row_slice, col_slice=col_slice)
 
 
 def delta_e_cv(h5, *, nv: int, nc: int) -> np.ndarray | None:
@@ -431,3 +464,161 @@ def delta_e_cv(h5, *, nv: int, nc: int) -> np.ndarray | None:
     if energies is None:
         return None
     return (energies[:, nv:nv + nc, None] - energies[:, None, :nv])
+
+
+@functools.lru_cache(maxsize=16)
+def _delta_e_sharded_kernel(mesh, nr: int, nc: int, rp: int, cp: int):
+    """Compiled ``shard_map`` builder for ``E_m - E_n`` at ``P(None, 'x', 'y')``."""
+    import jax
+    import jax.numpy as jnp
+    from jax import shard_map
+    from jax.sharding import PartitionSpec as P
+
+    px = int(mesh.shape["x"])
+    py = int(mesh.shape["y"])
+    tr = rp // px
+    tc = cp // py
+
+    def _build(er, ec):
+        ix = jax.lax.axis_index("x")
+        iy = jax.lax.axis_index("y")
+        r_idx = ix * tr + jnp.arange(tr, dtype=jnp.int32)
+        c_idx = iy * tc + jnp.arange(tc, dtype=jnp.int32)
+        r_valid = r_idx < nr
+        c_valid = c_idx < nc
+        r_safe = jnp.minimum(r_idx, max(nr - 1, 0))
+        c_safe = jnp.minimum(c_idx, max(nc - 1, 0))
+        de = er[:, r_safe, None] - ec[:, None, c_safe]
+        valid = r_valid[None, :, None] & c_valid[None, None, :]
+        return jnp.where(valid, de, jnp.inf)
+
+    return jax.jit(shard_map(
+        _build,
+        mesh=mesh,
+        in_specs=(P(), P()),
+        out_specs=P(None, "x", "y"),
+        check_vma=False,
+    ))
+
+
+def delta_e_from_energies_sharded(
+    energies,
+    *,
+    mesh,
+    band_rows: tuple[int, int] | None = None,
+    band_cols: tuple[int, int] | None = None,
+    band_shape: tuple[int, int] | None = None,
+):
+    """Build 2D-sharded ``(nk, rp, cp)`` ``E_m − E_n`` at ``P(None, 'x', 'y')``.
+
+    Computes differences lazily per shard directly from the ``(nk, nb)`` band
+    energies table so neither host nor device ever allocates a replicated
+    ``(nk, nb, nb)`` matrix.  Carrier-padded entries beyond ``(nr, nc)`` carry
+    ``+inf`` (matching ``file_io.restart_bundle.load_dipole_h5``).
+    """
+    from common.collectives import replicate_to_mesh
+    from jax.sharding import PartitionSpec as P
+    from runtime.padding import padded_axis
+
+    e_np = np.asarray(energies, dtype=np.float64)
+    if e_np.ndim != 2:
+        raise ValueError(f"energies must be 2D (nk, nb), got shape {e_np.shape}")
+    nk, nb = int(e_np.shape[0]), int(e_np.shape[1])
+    r0, r1 = (0, nb) if band_rows is None else (int(band_rows[0]), int(band_rows[1]))
+    c0, c1 = (0, nb) if band_cols is None else (int(band_cols[0]), int(band_cols[1]))
+    nr, nc = r1 - r0, c1 - c0
+    spec = P(None, "x", "y")
+    if band_shape is None:
+        rp = int(padded_axis(nr, mesh, name="dipole deltaE rows", spec=spec, axis=1).carrier)
+        cp = int(padded_axis(nc, mesh, name="dipole deltaE cols", spec=spec, axis=2).carrier)
+    else:
+        rp, cp = int(band_shape[0]), int(band_shape[1])
+        if rp < nr or cp < nc or rp % int(mesh.shape["x"]) or cp % int(mesh.shape["y"]):
+            raise ValueError(
+                "band_shape must cover the selected window and tile mesh ('x', 'y')")
+    er = replicate_to_mesh(np.ascontiguousarray(e_np[:, r0:r1]), mesh)
+    ec = replicate_to_mesh(np.ascontiguousarray(e_np[:, c0:c1]), mesh)
+    return _delta_e_sharded_kernel(mesh, nr, nc, rp, cp)(er, ec)
+
+
+@functools.lru_cache(maxsize=16)
+def _mask_legacy_delta_e_kernel(mesh, nr: int, nc: int, rp: int, cp: int):
+    import jax
+    import jax.numpy as jnp
+    from jax import shard_map
+    from jax.sharding import PartitionSpec as P
+
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    tr, tc = rp // px, cp // py
+    spec = P(None, "x", "y")
+
+    def _mask_pad(d_loc):
+        r_idx = jax.lax.axis_index("x") * tr + jnp.arange(tr, dtype=jnp.int32)
+        c_idx = jax.lax.axis_index("y") * tc + jnp.arange(tc, dtype=jnp.int32)
+        valid = (r_idx < nr)[None, :, None] & (c_idx < nc)[None, None, :]
+        return jnp.where(valid, d_loc, jnp.inf)
+
+    return jax.jit(shard_map(
+        _mask_pad, mesh=mesh, in_specs=spec, out_specs=spec, check_vma=False,
+    ))
+
+
+def delta_e_sharded(
+    path,
+    *,
+    mesh,
+    band_rows: tuple[int, int] | None = None,
+    band_cols: tuple[int, int] | None = None,
+    band_shape: tuple[int, int] | None = None,
+):
+    """Read ``ΔE`` directly into ``P(None, 'x', 'y')`` without ``(nk, nb, nb)`` replication.
+
+    Current-format files read only the ``(nk, nb)`` ``band_energies`` table and
+    materialize ``E_m − E_n`` per shard via :func:`delta_e_from_energies_sharded`.
+    Legacy files (storing ``deltaE``) read their 2D shard directly via SlabIO.
+    """
+    from .commit_state import rank0_read_payload
+    from jax.sharding import PartitionSpec as P
+    from runtime.padding import padded_axis
+    from .slab_io import SlabIO
+
+    def _meta():
+        with open_h5_settled(str(path), "r") as h5:
+            require_dipole_format(h5.attrs, dipole_path=path)
+            if BAND_ENERGIES_DATASET in h5:
+                return True, np.asarray(h5[BAND_ENERGIES_DATASET][:], dtype=np.float64), None
+            if LEGACY_DELTA_E_DATASET in h5:
+                sh = tuple(int(s) for s in h5[LEGACY_DELTA_E_DATASET].shape)
+                return False, None, sh
+            raise KeyError(
+                f"{path!s} has neither {BAND_ENERGIES_DATASET!r} nor "
+                f"{LEGACY_DELTA_E_DATASET!r}; it is not a psp.get_dipole_mtxels artifact")
+
+    has_e, energies_np, legacy_shape = rank0_read_payload(
+        str(path), stage="dipole.delta_e_sharded/meta", read=_meta, mesh=mesh)
+    if has_e:
+        return delta_e_from_energies_sharded(
+            energies_np, mesh=mesh, band_rows=band_rows,
+            band_cols=band_cols, band_shape=band_shape)
+    nk, nb, _ = legacy_shape
+    r0, r1 = (0, nb) if band_rows is None else (int(band_rows[0]), int(band_rows[1]))
+    c0, c1 = (0, nb) if band_cols is None else (int(band_cols[0]), int(band_cols[1]))
+    nr, nc = r1 - r0, c1 - c0
+    spec = P(None, "x", "y")
+    if band_shape is None:
+        rp = int(padded_axis(nr, mesh, name="dipole deltaE rows", spec=spec, axis=1).carrier)
+        cp = int(padded_axis(nc, mesh, name="dipole deltaE cols", spec=spec, axis=2).carrier)
+    else:
+        rp, cp = int(band_shape[0]), int(band_shape[1])
+    with SlabIO(str(path), mode="r", mesh=mesh) as io:
+        de = io.read_slab(
+            LEGACY_DELTA_E_DATASET,
+            shape=(nk, rp, cp),
+            offset=(0, r0, c0),
+            valid_shape=(nk, nr, nc),
+            dtype=np.float64,
+            partition_spec=spec,
+        )
+    if rp == nr and cp == nc:
+        return de
+    return _mask_legacy_delta_e_kernel(mesh, nr, nc, rp, cp)(de)

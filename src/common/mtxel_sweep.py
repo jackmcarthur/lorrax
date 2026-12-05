@@ -664,33 +664,65 @@ def _pad_spinor(x, ns: int):
     return jnp.pad(x, tuple(pad))
 
 
+def _make_vnl_velocity_separable(geom: SweepGeometry, vnl_setup, *, scale=None):
+    """Build shared separable ``(coeffs, couple)`` slots for ``∂V_NL/∂K_cart``.
+
+    Uses:
+    - ONE fused ``[Z, dZ]`` projection ZGEMM returning a single stacked
+      ``(4, R, ns_e, nb)`` leaf (1 collective per k-tile instead of 2);
+    - Sparse real/spin-diagonal/m-diagonal ``CompactVNLCoupling``;
+    - Hermitian ``T + ppermute(T, transpose)†`` on square meshes (``px == py``),
+      halving coupling and band-pair GEMMs.
+    """
+    from psp import vnl_ops
+
+    ns_e = vnl_ops.coupling_nspinor(vnl_setup)
+    coupling = vnl_ops.preferred_coupling(vnl_setup)
+    px, py = int(geom.mesh.shape["x"]), int(geom.mesh.shape["y"])
+    is_herm = isinstance(coupling, vnl_ops.CompactVNLCoupling) and coupling.is_hermitian
+    use_herm = (px == py) and is_herm
+    transpose_perm = (
+        [(y * px + x, x * px + y) for x in range(px) for y in range(px)]
+        if (use_herm and px > 1) else None
+    )
+
+    def coeffs(psi, gvec, gmask, kvec, *_unused_consts):
+        del gmask, _unused_consts          # ψ arrives masked
+        kdata = vnl_ops.build_vnl_kdata_traced(
+            kvec, gvec, vnl_setup, compute_dZ=True)
+        return (vnl_ops.projector_coefficients_stacked(
+            psi[:, :ns_e], kdata.Z_dZ),)
+
+    def couple(bra, ket, *_unused_consts):
+        del _unused_consts
+        if use_herm:
+            T = vnl_ops.vnl_velocity_half_block_from_stacked(
+                bra[0], ket[0], coupling)
+            T_other = (T if transpose_perm is None
+                       else jax.lax.ppermute(T, ("x", "y"), transpose_perm))
+            out = T + jnp.conj(jnp.swapaxes(T_other, -1, -2))
+        else:
+            out = vnl_ops.vnl_velocity_block_from_stacked(
+                bra[0], ket[0], coupling)
+        if scale is not None:
+            out = out * scale.astype(out.real.dtype)
+        return out
+
+    return dict(coeffs=coeffs, couple=couple)
+
+
 def vnl_operator(geom: SweepGeometry, vnl_setup) -> Operator:
     """``⟨m|V_NL|n⟩ = Σ c*_m E c_n`` with ``c = Z† ψ`` — SEPARABLE.
 
     V_NL is ``Z E Z†`` with a projector count ``R`` far below ``nb·ns``, so
     it never needs a G-space ket: each rank projects its G slab of every
     band onto the projectors built ON THAT SLAB (``c`` partial, ``R·ns·nb``),
-    the sweep psums the partials, and the bra and ket blocks couple through
-    ``E`` (:func:`psp.vnl_ops.vnl_block_from_coefficients`).  The same
-    ``Z E Z†`` the local plan's ``vnl_ops.vnl_matrix`` contracts, with the G
-    sum split over ranks: gate at 1e-12 relative, not bit-identity.
-
-    The pad columns are inert because the sweep masks ψ before calling
-    ``coeffs``: ``Z`` itself is FINITE on a pad column (evaluated at
-    ``K = kvec``), so it is ψ that must be zero there.
-
-    The projector BUILD is slab-sized too: ``Z`` is ``(R, G/P)`` per rank,
-    where the band-split plan this replaced built the whole ``(R, ngkmax)``
-    on every rank for every k (replicated work, measured flat in P at MoS2
-    4×4, job 7889392).
-
-    A bispinor ψ carries 4 components of which V_NL acts on the first
-    ``E_super``'s ``nspinor``: the projections run over those alone, which
-    is identical to padding the ket with exact-zero rows.
+    the sweep reduces the partials, and the bra and ket blocks couple through
+    ``E`` (:func:`psp.vnl_ops.vnl_block_from_coefficients`).
     """
     from psp import vnl_ops
 
-    ns_e = int(getattr(vnl_setup, "nspinor", vnl_setup.E_super.shape[0]))
+    ns_e = vnl_ops.coupling_nspinor(vnl_setup)
     coupling = vnl_ops.preferred_coupling(vnl_setup)
 
     def coeffs(psi, gvec, gmask, kvec):
@@ -776,25 +808,10 @@ def dipole_operator(geom: SweepGeometry, *, bvec, blat,
         return jnp.moveaxis(
             apply_kinetic_velocity_to_ket(psi, gvec, kvec, B), 0, -1)
 
-    separable = {}
-    if vnl_setup is not None:
-        ns_e = int(getattr(vnl_setup, "nspinor", vnl_setup.E_super.shape[0]))
-        coupling = vnl_ops.preferred_coupling(vnl_setup)
-
-        def coeffs(psi, gvec, gmask, kvec, B):
-            del gmask, B                    # ψ arrives masked
-            kdata = vnl_ops.build_vnl_kdata_traced(kvec, gvec, vnl_setup,
-                                                   compute_dZ=True)
-            return vnl_ops.projector_coefficients(
-                psi[:, :ns_e], kdata.Z, kdata.dZ)
-
-        def couple(bra, ket, B):
-            del B
-            # The sweep ADDS this block to p's.
-            return vnl_ops.vnl_velocity_block_from_coefficients(
-                bra[0], bra[1], ket[0], ket[1], coupling)
-
-        separable = dict(coeffs=coeffs, couple=couple)
+    separable = (
+        _make_vnl_velocity_separable(geom, vnl_setup)
+        if vnl_setup is not None else {}
+    )
 
     hub = {}
     if hubbard is not None:
@@ -833,23 +850,10 @@ def vnl_velocity_operator(geom: SweepGeometry, *,
     if vnl_setup is None and hubbard is None:
         raise ValueError("vnl_velocity_operator requires at least one of vnl_setup or hubbard")
 
-    separable = {}
-    if vnl_setup is not None:
-        ns_e = int(getattr(vnl_setup, "nspinor", vnl_setup.E_super.shape[0]))
-        coupling = vnl_ops.preferred_coupling(vnl_setup)
-
-        def coeffs(psi, gvec, gmask, kvec):
-            del gmask
-            kdata = vnl_ops.build_vnl_kdata_traced(kvec, gvec, vnl_setup,
-                                                   compute_dZ=True)
-            return vnl_ops.projector_coefficients(
-                psi[:, :ns_e], kdata.Z, kdata.dZ)
-
-        def couple(bra, ket):
-            return vnl_ops.vnl_velocity_block_from_coefficients(
-                bra[0], bra[1], ket[0], ket[1], coupling)
-
-        separable = dict(coeffs=coeffs, couple=couple)
+    separable = (
+        _make_vnl_velocity_separable(geom, vnl_setup)
+        if vnl_setup is not None else {}
+    )
 
     hub = {}
     if hubbard is not None:
@@ -981,6 +985,29 @@ def uniform_gauge_operator(geom: SweepGeometry, *, bvec, blat,
             "kinetic-balance lift (common.four_current_model); got "
             f"kinetic_balance_lift={kinetic_balance_lift!r}")
 
+    operator_key = (
+        ("uniform_gauge_current_contact" if contact_enabled
+         else "uniform_gauge_current_sep"), geom.ngkmax, geom.ns,
+        float(blat), id(vnl_setup))
+
+    if not contact_enabled:
+        # Separable G-split path: alpha_i acts directly on the G-slab (zero ket
+        # all-to-all), while (alpha_FS/2) dV_NL/dK_i uses the slab-local
+        # separable coeffs/couple path on psi[:, :2] (zero 2->4 zero-padding,
+        # zero P× full-ngkmax Z/dZ replication, Hermitian T + ppermute(T)†).
+        def op_g(psi, gvec, gmask, kvec):
+            del gvec, gmask, kvec
+            return jnp.stack([
+                gamma_apply(psi, perm, phase, axis=1)
+                for perm, phase in alpha_vertices
+            ], axis=-1)
+
+        separable = _make_vnl_velocity_separable(
+            geom, vnl_setup, scale=halfalpha)
+        return Operator(
+            apply_g=op_g, post=1.0, ncomp=3, key=operator_key,
+            **separable)
+
     def op(psi_n, gvec, gmask, bidx, kvec):
         del bidx
         psi_4 = _ket(psi_n, gmask)
@@ -996,31 +1023,23 @@ def uniform_gauge_operator(geom: SweepGeometry, *, bvec, blat,
 
         vnl = vnl_ops.apply_uniform_vnl_derivatives_to_ket(
             psi_L, gvec, kvec, vnl_setup, gmask,
-            compute_contact=contact_enabled)
+            compute_contact=True)
         gamma_vnl = _pad_spinor(
             halfalpha.astype(psi_4.real.dtype)
             * vnl.gamma_cart_ket,
             int(psi_4.shape[1]))
         gamma = gamma_kin + gamma_vnl
 
-        fields = [gamma]
-        if contact_enabled:
-            lambda_kin = apply_kinetic_contact_to_ket(psi_L)
-            lambda_large = halfalpha.astype(psi_4.real.dtype) * (
-                lambda_kin + vnl.lambda_cart_ket)
-            contact = _pad_spinor(lambda_large, int(psi_4.shape[1]))
-            fields.append(contact.reshape(9, *contact.shape[2:]))
-        packed = jnp.concatenate(tuple(fields), axis=0)
+        lambda_kin = apply_kinetic_contact_to_ket(psi_L)
+        lambda_large = halfalpha.astype(psi_4.real.dtype) * (
+            lambda_kin + vnl.lambda_cart_ket)
+        contact = _pad_spinor(lambda_large, int(psi_4.shape[1]))
+        packed = jnp.concatenate(
+            (gamma, contact.reshape(9, *contact.shape[2:])), axis=0)
         return jnp.moveaxis(packed, 0, -1)[None]
 
-    operator_key = (
-        ("uniform_gauge_current_contact" if contact_enabled
-         else "uniform_gauge_current"), geom.ngkmax, geom.ns,
-        float(blat), id(vnl_setup))
     return Operator(
-        apply=op, post=1.0,
-        ncomp=(12 if contact_enabled else 3),
-        key=operator_key)
+        apply=op, post=1.0, ncomp=12, key=operator_key)
 
 
 def _gauge_hamiltonian_operator_fingerprint(
@@ -1409,6 +1428,25 @@ def _sweep_body(geom: SweepGeometry, operators: tuple, spans: tuple,
     def per_k(fn, consts):
         return jax.vmap(lambda *a: fn(*a, *consts))
 
+    def per_k_seq(fn, consts):
+        """Evaluate ``fn`` over the leading ``K`` tile axis without ``vmap``.
+
+        Keeps ``lax.cond`` (e.g. 1D ``eigts`` bounds guard) as a true branch
+        and bounds transient projector memory to 1× rather than K×.
+        """
+        def _call(*args):
+            if K == 1:
+                a0 = jax.tree_util.tree_map(lambda x: x[0], args)
+                out0 = fn(*a0, *consts)
+                return jax.tree_util.tree_map(lambda x: x[None], out0)
+            return jax.lax.map(lambda xs: fn(*xs, *consts), args)
+        return _call
+
+    square_transpose_perm = (
+        [(y * px + x, x * px + y) for x in range(px) for y in range(px)]
+        if (px == py and px > 1) else None
+    )
+
     def my_slab(a):
         """(K, ngkmax, …) replicated table → this rank's (K, g_slab, …)."""
         pad = [(0, 0)] * a.ndim
@@ -1460,20 +1498,36 @@ def _sweep_body(geom: SweepGeometry, operators: tuple, spans: tuple,
                 0, n_panels, panel, jnp.zeros(shape, psi_g.dtype))
             blk = blk[..., :nbx, :]
         if operator.coeffs is not None:
-            # Separable terms: psum the slab projections (R·ns·nb, no G
-            # axis), then couple this rank's bra rows and ket columns.
-            from lxkit import ordered_psum          # rank order on every GCD placement
-            co = jax.tree_util.tree_map(lambda v: ordered_psum(v, axes), per_k(operator.coeffs, consts)(
-                psi_g, gv_s, gm_s, t["kvec"]))
-            x0 = jax.lax.axis_index("x") * nbx
-            y0 = jax.lax.axis_index("y") * nby
-
-            def cols(start, width):
-                return jax.tree_util.tree_map(
+            # Separable terms: reduce slab projections over the mesh without
+            # replicating O(R·nb) on 2D square meshes (ordered_psum_scatter +
+            # 1D axis all_gather + transpose ppermute scales as O(R·nb / √P)).
+            from lxkit import ordered_psum, ordered_psum_scatter
+            raw_co = per_k_seq(operator.coeffs, consts)(
+                psi_g, gv_s, gm_s, t["kvec"])
+            if px == 1 and py == 1:
+                bra_co, ket_co = raw_co, raw_co
+            elif square_transpose_perm is not None:
+                def _scatter_gather_bra(v):
+                    vc = ordered_psum_scatter(
+                        v, axes, scatter_dimension=v.ndim - 1, tiled=True)
+                    return jax.lax.all_gather(
+                        vc, "y", axis=vc.ndim - 1, tiled=True)
+                bra_co = jax.tree_util.tree_map(_scatter_gather_bra, raw_co)
+                ket_co = jax.tree_util.tree_map(
+                    lambda b: jax.lax.ppermute(b, axes, square_transpose_perm),
+                    bra_co)
+            else:
+                co = jax.tree_util.tree_map(
+                    lambda v: ordered_psum(v, axes), raw_co)
+                x0 = jax.lax.axis_index("x") * nbx
+                y0 = jax.lax.axis_index("y") * nby
+                bra_co = jax.tree_util.tree_map(
                     lambda a: jax.lax.dynamic_slice_in_dim(
-                        a, start, width, axis=a.ndim - 1), co)
-            sb = per_k(operator.couple, consts)(cols(x0, nbx),
-                                                cols(y0, nby))
+                        a, x0, nbx, axis=a.ndim - 1), co)
+                ket_co = jax.tree_util.tree_map(
+                    lambda a: jax.lax.dynamic_slice_in_dim(
+                        a, y0, nby, axis=a.ndim - 1), co)
+            sb = per_k(operator.couple, consts)(bra_co, ket_co)
             blk = sb if blk is None else blk + sb
         return blk * operator.post
 

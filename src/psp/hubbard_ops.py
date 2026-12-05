@@ -325,9 +325,13 @@ def build_atwfc_setup(wfn, upf_paths: dict, *, nspinor: int = 2,
         q_max = float(np.sqrt(float(wfn.ecutwfc)))
     q_max *= 1.01
     if n_q is None:
-        n_q = max(4000, int(np.ceil(q_max / 5.0e-4)) + 1)
-    tables = build_all_tables(species, q_max, n_q)
-    q_grid = tables["q"]
+        n_q = max(400, int(np.ceil(q_max / 5.0e-3)) + 1)
+    tables = build_all_tables(
+        species, q_max, n_q,
+        include_vloc=False, derivatives=True, return_device=True)
+    q_dev = tables["q_device"]
+    q_pos = q_dev > 0.0
+    q_safe = jnp.where(q_pos, q_dev, 1.0)
 
     channels, G_rows, Gp_rows, row_labels = [], [], [], []
     row_beta, row_l, row_m, row_tau = [], [], [], []
@@ -342,17 +346,16 @@ def build_atwfc_setup(wfn, upf_paths: dict, *, nspinor: int = 2,
             per_l.setdefault(int(sp.proj_l[ip]), []).append(ip)
         for l, ids in per_l.items():
             start = beta_idx
+            ql = None if l == 0 else (q_safe ** l)
             for ip in ids:
                 F = tables["proj_tables"][isp][ip]
                 H = tables["deriv_tables"][isp][ip]
                 if l == 0:
-                    G, Gp = F.copy(), -H
+                    G, Gp = F, -H
                 else:
-                    G = np.empty(n_q)
-                    G[1:] = F[1:] / q_grid[1:] ** l
-                    G[0] = tables["reduced_origins"][isp][ip]
-                    Gp = np.zeros(n_q)
-                    Gp[1:] = -H[1:] / q_grid[1:] ** l
+                    orig = float(tables["reduced_origins"][isp][ip])
+                    G = jnp.where(q_pos, F / ql, orig)
+                    Gp = jnp.where(q_pos, -H / ql, 0.0)
                 G_rows.append(G)
                 Gp_rows.append(Gp)
                 beta_idx += 1
@@ -371,18 +374,37 @@ def build_atwfc_setup(wfn, upf_paths: dict, *, nspinor: int = 2,
                         row_tau.append(tau[ia])
                         row_labels.append((a, sp.element, wfc_meta[isp][ip]["label"], l, m))
     total_R = len(row_labels)
+    row_tau_np = (np.asarray(row_tau, dtype=np.float64).reshape(-1, 3)
+                  if row_tau else np.zeros((0, 3), dtype=np.float64))
+    row_l_np = np.asarray(row_l, dtype=np.int32)
+    fft_grid = getattr(wfn, "fft_grid", None)
+    (atom_tau_j, atom_tau_cart_j, row_atom_idx_j,
+     eigts_x, eigts_y, eigts_z, eigts_half, Binv_dev) = (
+        vnl_ops._build_unique_atom_and_eigts(
+            row_tau_np, B, q_max, fft_grid=fft_grid))
+    prefactor = 4.0 * np.pi / np.sqrt(cell_volume)
     setup = vnl_ops.VNLSetup(
         channels=channels, dq=tables["dq"], n_q=n_q, q_max=q_max,
-        G_table=jnp.asarray(np.stack(G_rows)), Gp_table=jnp.asarray(np.stack(Gp_rows)),
-        prefactor=4.0 * np.pi / np.sqrt(cell_volume), B=B, cell_volume=cell_volume,
+        G_table=jnp.stack(G_rows, axis=0), Gp_table=jnp.stack(Gp_rows, axis=0),
+        prefactor=prefactor, B=B, cell_volume=cell_volume,
         total_R=total_R, nspinor=nspinor,
-        E_super=jnp.zeros((nspinor, nspinor, total_R, total_R), dtype=jnp.complex128),
-        l_max=max(ch.l for ch in channels), soc=False,
+        E_super=None,
+        l_max=max((ch.l for ch in channels), default=0), soc=False,
         soc_provenance="atomic wavefunctions (j-averaged), not a V_NL",
         row_beta_idx=jnp.asarray(row_beta, dtype=jnp.int32),
-        row_l=jnp.asarray(row_l, dtype=jnp.int32),
+        row_l=jnp.asarray(row_l_np, dtype=jnp.int32),
         row_m=jnp.asarray(row_m, dtype=jnp.int32),
-        row_tau=jnp.asarray(np.asarray(row_tau).reshape(-1, 3)))
+        row_tau=jnp.asarray(row_tau_np, dtype=jnp.float64),
+        B_dev=jnp.asarray(B, dtype=jnp.float64),
+        Binv_dev=Binv_dev,
+        dq_dev=jnp.asarray(tables["dq"], dtype=jnp.float64),
+        prefactor_dev=jnp.asarray(prefactor, dtype=jnp.float64),
+        row_cil=jnp.asarray(prefactor * (1j) ** row_l_np.astype(np.int64), dtype=jnp.complex128),
+        atom_tau=atom_tau_j, atom_tau_cart=atom_tau_cart_j,
+        row_atom_idx=row_atom_idx_j,
+        eigts_x=eigts_x, eigts_y=eigts_y, eigts_z=eigts_z,
+        eigts_half=eigts_half,
+    )
     return setup, row_labels
 
 
@@ -533,7 +555,10 @@ def apply_hubbard_velocity_to_ket(psi_G, kvec, Gk_int, gmask, hub: "HubbardSetup
     ``vnl_ops.apply_vnl_velocity_to_ket``.
     """
     from psp import vnl_ops
-    kd = vnl_ops.build_vnl_kdata_traced(kvec, Gk_int, hub.atwfc, compute_dZ=True)
+    # Cross-atom Loewdin O_{IJ} = <Phi_I|Phi_J> requires the phase derivative
+    # -2pi i tau_I Phi_I on dZ (unlike atom-diagonal V_NL velocity).
+    kd = vnl_ops.build_vnl_kdata_traced(
+        kvec, Gk_int, hub.atwfc, compute_dZ=True, include_phase_deriv=True)
     m = jnp.asarray(gmask).astype(kd.Z.dtype)
     Zt, dZt, _ = lowdin_rows_with_derivative(
         kd.Z * m[None, :], kd.dZ * m[None, None, :], hub.hub_idx)
