@@ -2756,3 +2756,87 @@ def append_qsgw_datasets_h5(
 			+ (f" (k_irr, {nk_full} -> {nk_stored} rows)" if star is not None
 			   else f" (full BZ, {nk_stored} rows)"))
 	return written
+
+
+def append_qsgw_cube_slab_h5(
+	filepath,
+	name,
+	array,
+	*,
+	mesh=None,
+	star_already_selected=False,
+	print_fn=None,
+):
+	"""Collectively append a ``P(None,'x','y')``-sharded QSGW cube via ``SlabIO``.
+
+	Preserves exact parity with :func:`append_qsgw_datasets_h5` (same k-star
+	extraction, same dataset attrs, same logical band crop) without ever
+	gathering the ``(nk, nb, nb)`` cube onto rank 0.  COLLECTIVE over ``mesh``.
+	"""
+	import jax
+	import jax.numpy as jnp
+	from .commit_state import rank0_read_payload
+	from .slab_io import SlabIO
+
+	abs_path = os.path.abspath(filepath)
+	if mesh is None:
+		sh = getattr(array, "sharding", None)
+		mesh = getattr(sh, "mesh", None)
+	if mesh is None:
+		raise ValueError(
+			"append_qsgw_cube_slab_h5: mesh is required for collective SlabIO write")
+
+	def _prep_meta():
+		if not os.path.isfile(abs_path):
+			raise FileNotFoundError(
+				f"append_qsgw_cube_slab_h5: {abs_path} does not exist.")
+		with open_h5_settled(abs_path, "r+") as h5:
+			present = [n for n in SIGMA_CUBE_DATASETS if n in h5]
+			if not present:
+				raise ValueError(
+					f"append_qsgw_cube_slab_h5: {os.path.basename(abs_path)} holds "
+					f"none of {list(SIGMA_CUBE_DATASETS)}.")
+			ref = present[0]
+			ref_shape = tuple(int(v) for v in h5[ref].shape)
+			nk_stored = int(ref_shape[SIGMA_K_AXIS[ref]])
+			nb_r, nb_c = int(ref_shape[-2]), int(ref_shape[-1])
+			omega_ev = (np.asarray(h5["omega_ev"][()])
+			            if "omega_ev" in h5 else None)
+			star = _read_star_map_from_handle(
+				h5, ref, k_axis=SIGMA_K_AXIS[ref], path=abs_path)
+			if name in h5:
+				del h5[name]
+		return nk_stored, nb_r, nb_c, omega_ev, star
+
+	nk_stored, nb_r, nb_c, omega_ev, star = rank0_read_payload(
+		abs_path, stage="append_qsgw_cube_slab_meta", read=_prep_meta, mesh=mesh)
+	nk_full = int(np.asarray(star[0]).size) if star is not None else nk_stored
+	arr_c = array.astype(jnp.complex128) if getattr(array, "dtype", None) != jnp.complex128 else array
+	payload, attrs_for, _, _ = extract_and_stamp_k_irr(
+		{name: arr_c}, star, omega_ev=omega_ev, nk_full=nk_full,
+		on_shell_pairs=None if omega_ev is None else (),
+		star_already_selected=star_already_selected,
+		print_fn=print_fn if jax.process_index() == 0 else None)
+	out_arr = payload[name]
+	if star is None:
+		nk_seen = int(np.shape(out_arr)[SIGMA_K_AXIS[name]])
+		if nk_seen != nk_stored:
+			raise ValueError(
+				f"{name}: axis {SIGMA_K_AXIS[name]} has {nk_seen} rows "
+				f"but {os.path.basename(abs_path)} stores {nk_stored} on "
+				"the full BZ.")
+	with SlabIO(abs_path, mode="a", mesh=mesh) as io:
+		io.create_dataset(
+			name,
+			shape=(nk_stored, nb_r, nb_c),
+			dtype=np.complex128,
+			attrs=attrs_for(name) or {},
+		)
+		io.write_slab(name, out_arr)
+	if print_fn is not None and jax.process_index() == 0:
+		print_fn(
+			f"  QSGW plot datasets -> {os.path.basename(abs_path)}: {name}"
+			+ (f" (k_irr, {nk_full} -> {nk_stored} rows, SlabIO)"
+			   if star is not None
+			   else f" (full BZ, {nk_stored} rows, SlabIO)"))
+	return [name]

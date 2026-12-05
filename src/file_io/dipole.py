@@ -70,6 +70,7 @@ __all__ = [
     "DIPOLE_FORMAT_VERSION",
     "FINITE_Q_GROUP",
     "LEGACY_DELTA_E_DATASET",
+    "DipoleSlabWriter",
     "band_energies_on_full_bz",
     "require_dipole_bands",
     "require_dipole_basis",
@@ -323,50 +324,124 @@ def _moveaxis_1_0(mesh):
 
 
 def write_dipole(path, velocity_kmajor, band_energies, *, mesh, attrs,
-                 finite_q=None) -> None:
+                 finite_q=None, nb_rows: int | None = None) -> None:
     """Write ``dipole.h5`` through SlabIO.  COLLECTIVE over ``mesh``.
 
     ``velocity_kmajor`` is ``(nk, 3, nb_pad, nb_pad)``: the sweep's sharded
     output (band axes on ``('x','y')``) or a replicated host array.  The
     logical ``nb`` comes from ``band_energies``, ``(nk, nb)``; pad rows past
-    it are dropped by SlabIO.  ``attrs`` are the root attributes.
+    it are dropped by SlabIO.  When ``nb_rows`` is given (``1 <= nb_rows <= nb``),
+    only the leading ``nb_rows`` band rows are written to ``dipole_cart``.
+    ``attrs`` are the root attributes.
     ``finite_q`` is ``None`` or ``{"datasets": {name: (array, attrs)},
     "attrs": {...}}``, all replicated host values.
     """
-    import jax
-    import jax.numpy as jnp
-    from jax.sharding import NamedSharding, PartitionSpec as P
-
-    from .slab_io import SlabIO
-
     energies = np.asarray(band_energies, dtype=np.float64)
     nk, nb = (int(n) for n in energies.shape)
+    nrows = nb if nb_rows is None else int(nb_rows)
+    if not 1 <= nrows <= nb:
+        raise ValueError(f"nb_rows={nrows} must lie in [1, {nb}]")
     if (len(velocity_kmajor.shape) != 4
             or tuple(velocity_kmajor.shape[:2]) != (nk, 3)
-            or min(velocity_kmajor.shape[-2:]) < nb):
+            or velocity_kmajor.shape[-2] < nrows
+            or velocity_kmajor.shape[-1] < nb):
         raise ValueError(
-            f"velocity must be (nk={nk}, 3, >= {nb}, >= {nb}); got "
+            f"velocity must be (nk={nk}, 3, >= {nrows}, >= {nb}); got "
             f"{tuple(velocity_kmajor.shape)}")
-    if isinstance(velocity_kmajor, jax.Array):
-        velocity = _moveaxis_1_0(mesh)(velocity_kmajor)
-    else:
-        velocity = np.ascontiguousarray(np.moveaxis(
-            np.asarray(velocity_kmajor, dtype=np.complex128), 1, 0))
-    with SlabIO(str(path), mode="w", mesh=mesh) as io:
-        io.create_dataset(DIPOLE_DATASET, shape=(3, nk, nb, nb),
-                          dtype=np.complex128)
-        io.write_slab(DIPOLE_DATASET, velocity)
-        io.write_attr(BAND_ENERGIES_DATASET, energies)
+    with DipoleSlabWriter(path, nk=nk, nb=nb, mesh=mesh, nb_rows=nrows) as writer:
+        writer.write_k_slab(velocity_kmajor, k_offset=0)
+        writer.finalize(energies, attrs=attrs, finite_q=finite_q)
+
+
+class DipoleSlabWriter:
+    """Collective k-streaming SlabIO writer for ``dipole.h5``.
+
+    Produces the exact same HDF5 layout, dataset shapes, and root attributes as
+    :func:`write_dipole`, while letting the producer stream one IBZ k-tile (and
+    its unfolded star) at a time so full-BZ ``(nk, 3, nb, nb)`` never has to
+    reside in device HBM simultaneously.
+    """
+
+    def __init__(self, path, *, nk: int, nb: int, mesh,
+                 nb_rows: int | None = None):
+        from .slab_io import SlabIO
+
+        self.path = str(path)
+        self.nk = int(nk)
+        self.nb = int(nb)
+        self.nb_rows = self.nb if nb_rows is None else int(nb_rows)
+        if not 1 <= self.nb_rows <= self.nb:
+            raise ValueError(
+                f"DipoleSlabWriter: nb_rows={self.nb_rows} must lie in [1, {self.nb}]")
+        self.mesh = mesh
+        self._io = SlabIO(self.path, mode="w", mesh=mesh)
+        self._io.create_dataset(
+            DIPOLE_DATASET, shape=(3, self.nk, self.nb_rows, self.nb),
+            dtype=np.complex128)
+        self._finalized = False
+
+    def __enter__(self) -> "DipoleSlabWriter":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def write_k_slab(self, velocity_kmajor, *, k_offset: int,
+                     sync: bool = False) -> None:
+        """Write a contiguous full-BZ k-slab ``(nk_slab, 3, >=nb_rows, >=nb)`` at ``k_offset``."""
+        import jax
+
+        k0 = int(k_offset)
+        if len(velocity_kmajor.shape) != 4 or int(velocity_kmajor.shape[1]) != 3:
+            raise ValueError(
+                f"DipoleSlabWriter.write_k_slab: expected (nk_slab, 3, nr, nc); "
+                f"got {tuple(velocity_kmajor.shape)}")
+        nk_slab = int(velocity_kmajor.shape[0])
+        if nk_slab == 0:
+            return
+        if k0 < 0 or k0 + nk_slab > self.nk:
+            raise ValueError(
+                f"DipoleSlabWriter.write_k_slab: slice [{k0}, {k0 + nk_slab}) "
+                f"out of bounds for nk={self.nk}")
+        if isinstance(velocity_kmajor, jax.Array):
+            velocity = _moveaxis_1_0(self.mesh)(velocity_kmajor)
+        else:
+            velocity = np.ascontiguousarray(np.moveaxis(
+                np.asarray(velocity_kmajor, dtype=np.complex128), 1, 0))
+        self._io.write_slab(DIPOLE_DATASET, velocity, offset=(0, k0, 0, 0))
+        if sync:
+            self._io.sync_writes()
+
+    def finalize(self, band_energies, *, attrs, finite_q=None) -> None:
+        """Stamp ``band_energies``, optional ``finite_q``, and root provenance attributes."""
+        energies = np.asarray(band_energies, dtype=np.float64)
+        if energies.shape != (self.nk, self.nb):
+            raise ValueError(
+                f"DipoleSlabWriter.finalize: band_energies must be "
+                f"({self.nk}, {self.nb}); got {energies.shape}")
+        self._io.write_attr(BAND_ENERGIES_DATASET, energies)
         if finite_q is not None:
             for name, (value, ds_attrs) in finite_q["datasets"].items():
-                io.write_attr(f"{FINITE_Q_GROUP}/{name}", value)
+                self._io.write_attr(f"{FINITE_Q_GROUP}/{name}", value)
                 if ds_attrs:
-                    io.stamp_dataset_attrs(f"{FINITE_Q_GROUP}/{name}",
-                                           ds_attrs)
-            io.stamp_dataset_attrs(FINITE_Q_GROUP, dict(finite_q["attrs"]))
-        io.stamp_dataset_attrs(
-            "/", {**dict(attrs), DIPOLE_FORMAT_ATTR: DIPOLE_FORMAT_VERSION,
-                  DIPOLE_BAND_MIN_ATTR: 0, DIPOLE_BAND_MAX_ATTR: nb})
+                    self._io.stamp_dataset_attrs(f"{FINITE_Q_GROUP}/{name}",
+                                                 ds_attrs)
+            self._io.stamp_dataset_attrs(FINITE_Q_GROUP, dict(finite_q["attrs"]))
+        root_attrs = {
+            **dict(attrs),
+            DIPOLE_FORMAT_ATTR: DIPOLE_FORMAT_VERSION,
+            DIPOLE_BAND_MIN_ATTR: 0,
+            DIPOLE_BAND_MAX_ATTR: self.nb,
+        }
+        if self.nb_rows != self.nb:
+            root_attrs["dipole_band_rows"] = int(self.nb_rows)
+        self._io.stamp_dataset_attrs("/", root_attrs)
+        self._finalized = True
+
+    def close(self) -> None:
+        if self._io is not None:
+            self._io.close()
+            self._io = None
 
 
 def energy_extent(h5) -> tuple[int, ...] | None:

@@ -408,8 +408,10 @@ __device__ __forceinline__ void lrx_active_gemm_mfma(
 #error "the DMMA path is laid out for 256 threads (8 warps) and TK a multiple of 4"
 #endif
 __device__ __forceinline__ void lrx_dmma(double (&d)[2], double a, double b) {
-    asm volatile("mma.sync.aligned.m8n8k4.row.col.f64.f64.f64.f64 {%0, %1}, {%2}, {%3}, {%0, %1};"
-                 : "+d"(d[0]), "+d"(d[1]) : "d"(a), "d"(b));
+    // Pure register arithmetic (no memory side effects, always called in warp-uniform
+    // control flow): omitting `volatile` lets ptxas overlap LDS.128 loads with DMMA pipes.
+    asm("mma.sync.aligned.m8n8k4.row.col.f64.f64.f64.f64 {%0, %1}, {%2}, {%3}, {%0, %1};"
+        : "+d"(d[0]), "+d"(d[1]) : "d"(a), "d"(b));
 }
 // SM80+ asynchronous global->shared copy (16 B .cg L1-bypass for complex128, 8 B .ca for float64)
 // with hardware zero-fill when pred == false (src-size = 0).
@@ -471,26 +473,33 @@ __device__ __forceinline__ void lrx_dmma_k4_aos(
     double br[CT], bi[CT];
 #pragma unroll
     for (int ct = 0; ct < CT; ++ct) {
-        const lrx_z b = Bs[kc][(col_base + ct * 8 + g) ^ sw];
-        br[ct] = b.re;
-        bi[ct] = CJ ? -b.im : b.im;
+        const double2 b = *reinterpret_cast<const double2*>(
+            &Bs[kc][(col_base + ct * 8 + g) ^ sw]);
+        br[ct] = b.x;
+        bi[ct] = CJ ? -b.y : b.y;
+    }
+    double ar[RT], ai[RT];
+#pragma unroll
+    for (int rt = 0; rt < RT; ++rt) {
+        const double2 a = *reinterpret_cast<const double2*>(
+            &As[kc][(row_base + rt * 8 + g) ^ sw]);
+        ar[rt] = a.x;
+        ai[rt] = a.y;
     }
 #pragma unroll
     for (int rt = 0; rt < RT; ++rt) {
-        const double ar = As[kc][(row_base + rt * 8 + g) ^ sw].re;
 #pragma unroll
         for (int ct = 0; ct < CT; ++ct) {
-            lrx_dmma(cr[rt][ct], ar, br[ct]);
-            lrx_dmma(ci[rt][ct], ar, bi[ct]);
+            lrx_dmma(cr[rt][ct], ar[rt], br[ct]);
+            lrx_dmma(ci[rt][ct], ar[rt], bi[ct]);
         }
     }
 #pragma unroll
     for (int rt = 0; rt < RT; ++rt) {
-        const double ai = As[kc][(row_base + rt * 8 + g) ^ sw].im;
 #pragma unroll
         for (int ct = 0; ct < CT; ++ct) {
-            lrx_dmma(cr[rt][ct], -ai, bi[ct]);
-            lrx_dmma(ci[rt][ct], ai, br[ct]);
+            lrx_dmma(cr[rt][ct], -ai[rt], bi[ct]);
+            lrx_dmma(ci[rt][ct], ai[rt], br[ct]);
         }
     }
 }

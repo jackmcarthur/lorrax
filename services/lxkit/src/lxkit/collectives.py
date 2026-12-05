@@ -16,10 +16,11 @@ bits), one rank, and integer or boolean operands.
 
 Memory.  The library reduce-scatter writes a ``1/n`` output; the ordered one
 also needs the ``all_to_all`` output, a second buffer the size of the operand.
-Above ``slab_bytes`` (8 MiB) the operand is
-reduced in slabs inside a ``fori_loop`` (the all-reduce in place, in the operand's own
-buffer, as the library all-reduce is), so the extra transient is a few slabs whatever
-the operand size.  Every element is still summed ``c[0] + ... +
+Above ``slab_bytes`` (64 MiB) the operand is
+reduced in slabs inside a ``fori_loop`` (the all-reduce in place when
+``check_vma=False`` or into an invariant output buffer when ``check_vma=True``,
+with zero trailing collective), so the extra transient is bounded in slabs.
+Every element is still summed ``c[0] + ... +
 c[n-1]``, so the slabbed and one-shot results are bitwise equal (the last slab's
 start is clamped and its overlap is recomputed to the same bits).
 
@@ -47,7 +48,7 @@ __all__ = ["ordered_psum_scatter", "ordered_psum", "ordered_reduce", "ordered_su
 #: count (integer operand, one owner per element, zeros), followed by the reason.
 EXACT_MARKER = "exact-reduce:"
 
-DEFAULT_SLAB_BYTES = 8 << 20
+DEFAULT_SLAB_BYTES = 64 << 20
 #: Device bytes an ordered reduction may hold beyond the library collective, in slabs:
 #: the slabbed reduce-scatter's slab copy and its all_to_all output (the all-reduce runs
 #: in the operand's buffer). Small all-reduces gather the original terms when
@@ -60,7 +61,7 @@ _GUARD = {"mode": None}
 
 
 def slab_bytes() -> int:
-    """The slab size of the rank-order reductions (:data:`DEFAULT_SLAB_BYTES`, 8 MiB)."""
+    """The slab size of the rank-order reductions (:data:`DEFAULT_SLAB_BYTES`, 64 MiB)."""
     return DEFAULT_SLAB_BYTES
 
 
@@ -206,6 +207,17 @@ def _all_gather_invariant(part, axis_name):
     return lax.all_gather(part, axis_name, tiled=True, to="invarying")
 
 
+def _pvary(x, axes):
+    """Cast an invariant value to varying over ``axes`` (zero communication)."""
+    if not axes:
+        return x
+    import jax.version
+    from jax import lax
+    if tuple(jax.version.__version_info__[:2]) == (0, 9):
+        return lax.pvary(x, axes)
+    return lax.pcast(x, tuple(axes), to="varying")
+
+
 def _ordered_psum_leaf(x, axis_name, slab):
     import jax.numpy as jnp
     from jax import lax
@@ -242,25 +254,38 @@ def _ordered_psum_leaf(x, axis_name, slab):
     b = max(1, min(L // n, slab // (n * item)))
     w = n * b
     k = L // w
-
-    def body(i, buf):
-        # Full slabs are disjoint, so the carry is the operand itself: each slab is read
-        # before it is overwritten and no summed value is read back (no new S buffer).
-        part = _a2a_sum(lax.dynamic_slice(buf, (i * w,), (w,)).reshape(1, n, b), axis_name)[0]
-        return lax.dynamic_update_slice(buf, lax.all_gather(part, axis_name, tiled=True), (i * w,))
-
-    out = lax.fori_loop(0, k, body, flat)
     t = L - k * w
-    if t:                                           # static tail, padded to the rank count
-        tp = -(-t // n) * n
-        tail = jnp.concatenate([out[k * w:], jnp.zeros((tp - t,), flat.dtype)]) if tp > t else out[k * w:]
-        part = _a2a_sum(tail.reshape(1, n, tp // n), axis_name)[0]
-        out = lax.dynamic_update_slice(out, lax.all_gather(part, axis_name, tiled=True)[:t], (k * w,))
+
     if invariant:
-        # The in-place buffer is the (varying) operand.  One exact one-owner sum types the
-        # result invariant without a second buffer: rank 0's bits plus zeros, in any order.
-        out = lax.psum(jnp.where(lax.axis_index(axis_name) == 0, out, jnp.zeros((), out.dtype)),
-                       axis_name)  # exact-reduce: one owner (rank 0), zeros elsewhere
+        # Maintain an invariant accumulator across the slab loop so every
+        # gathered slab lands directly in an invariant buffer (zero extra
+        # trailing lax.psum / all-reduce over the full payload).
+        other_axes = tuple(ax for ax in varying_axes(x) if ax not in set(names))
+        out0 = _pvary(jnp.zeros(flat.shape, flat.dtype), other_axes)
+
+        def body(i, out):
+            part = _a2a_sum(lax.dynamic_slice(flat, (i * w,), (w,)).reshape(1, n, b), axis_name)[0]
+            return lax.dynamic_update_slice(out, _all_gather_invariant(part, axis_name), (i * w,))
+
+        out = lax.fori_loop(0, k, body, out0)
+        if t:                                           # static tail, padded to the rank count
+            tp = -(-t // n) * n
+            tail = jnp.concatenate([flat[k * w:], jnp.zeros((tp - t,), flat.dtype)]) if tp > t else flat[k * w:]
+            part = _a2a_sum(tail.reshape(1, n, tp // n), axis_name)[0]
+            out = lax.dynamic_update_slice(out, _all_gather_invariant(part, axis_name)[:t], (k * w,))
+    else:
+        def body(i, buf):
+            # Full slabs are disjoint, so the carry is the operand itself: each slab is read
+            # before it is overwritten and no summed value is read back (no new S buffer).
+            part = _a2a_sum(lax.dynamic_slice(buf, (i * w,), (w,)).reshape(1, n, b), axis_name)[0]
+            return lax.dynamic_update_slice(buf, lax.all_gather(part, axis_name, tiled=True), (i * w,))
+
+        out = lax.fori_loop(0, k, body, flat)
+        if t:                                           # static tail, padded to the rank count
+            tp = -(-t // n) * n
+            tail = jnp.concatenate([out[k * w:], jnp.zeros((tp - t,), flat.dtype)]) if tp > t else out[k * w:]
+            part = _a2a_sum(tail.reshape(1, n, tp // n), axis_name)[0]
+            out = lax.dynamic_update_slice(out, lax.all_gather(part, axis_name, tiled=True)[:t], (k * w,))
     _record("psum", x, n, f"slabbed {k}x{w}+{t}", 3 * w * item, 0)
     return out.reshape(shape)
 

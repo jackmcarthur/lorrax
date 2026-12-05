@@ -73,17 +73,130 @@ class OwnerOrbitBatches(NamedTuple):
         return int(self.mu.shape[1])
 
 
+def _x_local_orbit_layout(plan, packing, mu_pad: int, n_ranks: int):
+    """Return ``(px, py, sub_packings)`` when orbits stay within ``'x'`` shards.
+
+    When every unfold orbit sits inside a single ``'x'`` shard of
+    ``plan.mesh_xy`` (true for every :class:`PackedCentroidBasis` layout with
+    ``px > 1``), assigning x-shard ``rx``'s orbit bins exclusively to ranks
+    ``rx * py + [0, py)`` makes ``ZStore`` face-layout reads 100% x-local:
+    :func:`_face_slots_to_packed` becomes a pure rank-local gather with zero
+    inter-node ``'x'`` all-to-alls.
+    """
+    mesh = getattr(plan, 'mesh_xy', None)
+    if mesh is None:
+        return None
+    px, py = int(mesh.shape['x']), int(mesh.shape['y'])
+    if px <= 1 or px * py != int(n_ranks) or int(mu_pad) % px != 0:
+        return None
+    mu_x = int(mu_pad) // px
+    members, _, _ = packing
+    if not members:
+        return None
+    per_x: list[list[np.ndarray]] = [[] for _ in range(px)]
+    for m in members:
+        rx = int(m[0]) // mu_x
+        if rx < 0 or rx >= px or np.any(m // mu_x != rx):
+            return None
+        per_x[rx].append(m)
+    sub_packings = []
+    for groups in per_x:
+        if not groups:
+            sub_packings.append(None)
+            continue
+        sizes_x = np.asarray([len(g) for g in groups], dtype=np.int64)
+        by_size_x = sorted(range(len(groups)),
+                           key=lambda i: (-int(sizes_x[i]), int(groups[i][0])))
+        sub_packings.append((groups, sizes_x, by_size_x))
+    return px, py, sub_packings
+
+
+def _is_x_local_pfs(pfs: np.ndarray, px: int, slots: int) -> bool:
+    """True when every active centroid in x-shard ``rx`` reads from x-shard ``rx``."""
+    px = int(px)
+    if px <= 1:
+        return True
+    mu_pad = int(pfs.shape[0])
+    if mu_pad % px != 0 or int(slots) % px != 0:
+        return False
+    mu_x = mu_pad // px
+    slots_x = int(slots) // px
+    if slots_x <= 0:
+        return False
+    arr = np.asarray(pfs, dtype=np.int64).reshape(px, mu_x)
+    live = arr >= 0
+    if not np.any(live):
+        return True
+    owners = arr // slots_x
+    want = np.arange(px, dtype=np.int64)[:, None]
+    return bool(np.all(np.where(live, (arr < int(slots)) & (owners == want), True)))
+
+
+def _pack_x_local_shape(sub_packings, py: int, c_target: int):
+    """Run LPT per x-shard and return ``(parts, n_batch, width)``."""
+    from gw.centroid_k_unfold import _partition_orbit_bins
+    parts = []
+    n_batch = 1
+    width = 1
+    for sub in sub_packings:
+        if sub is None:
+            parts.append(None)
+            continue
+        owner_x, loads_x, w_x = _partition_orbit_bins(sub, 1, max(1, int(c_target)))
+        parts.append((owner_x, loads_x, int(w_x)))
+        n_batch = max(n_batch, -(-len(loads_x) // py))
+        width = max(width, int(w_x))
+    return parts, int(n_batch), int(width)
+
+
 def owner_orbit_batches(plan, mu_pad: int, n_ranks: int, *, c_target: int):
     """Whole-orbit bins of about ``c_target`` (one per owner), ``P`` bins a batch.
 
     The owner unfolds the left endpoint of its pair projectors inside its own
     bin, so a bin must hold whole orbits
     (:func:`gw.centroid_k_unfold.orbit_mu_batches` with one rank).  Empty
-    bins pad the last batch.
+    bins pad the last batch.  When every unfold orbit sits inside a single
+    ``'x'`` shard of ``plan.mesh_xy``, each x-shard's bins are assigned only
+    to ranks in that x-shard so ``ZStore`` face-layout reads need zero ``'x'``
+    all-to-alls.
     """
-    from gw.centroid_k_unfold import orbit_mu_batches
+    from gw.centroid_k_unfold import (_unfold_orbit_packing, mu_batch_tables,
+                                      orbit_mu_batches)
     P_ = int(n_ranks)
-    bins = orbit_mu_batches(plan, int(mu_pad), 1, b_target=max(1, int(c_target)))
+    mu_pad_i = int(mu_pad)
+    if getattr(plan, 'n_centroid_packed', None) == mu_pad_i:
+        packing = _unfold_orbit_packing(plan)
+        x_layout = _x_local_orbit_layout(plan, packing, mu_pad_i, P_)
+    else:
+        x_layout = None
+    if x_layout is not None:
+        px, py, sub_packings = x_layout
+        parts, n_batch, c = _pack_x_local_shape(sub_packings, py, c_target)
+        mu_bins = np.full((n_batch, P_, c), -1, dtype=np.int32)
+        for rx, (sub, part) in enumerate(zip(sub_packings, parts)):
+            if sub is None or part is None:
+                continue
+            groups_x, _, _ = sub
+            owner_x, loads_x, _ = part
+            for k in range(len(loads_x)):
+                mem = np.sort(np.concatenate(
+                    [groups_x[g] for g in np.flatnonzero(owner_x == k)]))
+                beta, ry = divmod(k, py)
+                mu_bins[beta, rx * py + ry, :mem.size] = mem
+        lp_flat, lL_flat, _ = mu_batch_tables(plan, mu_bins.reshape(n_batch * P_, c))
+        n_rows = int(lp_flat.shape[1])
+        mu = mu_bins.reshape(n_batch, P_ * c)
+        slot_of_packed = np.full((mu_pad_i,), -1, dtype=np.int32)
+        flat_mu = mu.reshape(-1)
+        hit = flat_mu >= 0
+        slot_of_packed[flat_mu[hit]] = np.flatnonzero(hit).astype(np.int32)
+        return OwnerOrbitBatches(
+            mu=mu,
+            left_perm=lp_flat.reshape(n_batch, P_, n_rows, c).astype(np.int32),
+            left_L=lL_flat.reshape(n_batch, P_, n_rows, c, 3).astype(np.int32),
+            c=c, n_batch=n_batch,
+            slot_of_packed=slot_of_packed)
+    bins = orbit_mu_batches(plan, mu_pad_i, 1, b_target=max(1, int(c_target)))
     c = int(bins.b)
     n_bins = int(bins.n_batch)
     n_batch = -(-n_bins // P_)
@@ -98,7 +211,7 @@ def owner_orbit_batches(plan, mu_pad: int, n_ranks: int, *, c_target: int):
         left_perm=lp.reshape(n_batch, P_, n_rows, c).astype(np.int32),
         left_L=lL.reshape(n_batch, P_, n_rows, c, 3).astype(np.int32),
         c=c, n_batch=n_batch,
-        slot_of_packed=np.asarray(bins.packed_to_slot(int(mu_pad)), dtype=np.int32))
+        slot_of_packed=np.asarray(bins.packed_to_slot(mu_pad_i), dtype=np.int32))
 
 
 _BEST_ORBIT_BATCHES_CACHE: dict = {}
@@ -129,7 +242,10 @@ def best_owner_orbit_batches(plan, mu_pad: int, n_ranks: int, *, c_max: int):
     from gw.centroid_k_unfold import _partition_orbit_bins, _unfold_orbit_packing
     packing = _unfold_orbit_packing(plan)
     _, sizes, _ = packing
-    cache_key = (id(plan), int(mu_pad), int(n_ranks), c_top, int(sizes.size), int(sizes.sum()))
+    x_layout = (_x_local_orbit_layout(plan, packing, int(mu_pad), int(n_ranks))
+                if getattr(plan, 'n_centroid_packed', None) == int(mu_pad) else None)
+    x_key = (x_layout[0], x_layout[1]) if x_layout is not None else None
+    cache_key = (id(plan), int(mu_pad), int(n_ranks), c_top, int(sizes.size), int(sizes.sum()), x_key)
     hit = _BEST_ORBIT_BATCHES_CACHE.get(cache_key)
     if hit is not None:
         return hit
@@ -138,9 +254,14 @@ def best_owner_orbit_batches(plan, mu_pad: int, n_ranks: int, *, c_max: int):
     best = None
     c = c_top
     while c >= min_c:
-        _, loads, width = _partition_orbit_bins(packing, 1, c)
+        if x_layout is not None:
+            _, py, sub_packings = x_layout
+            _, n_batch, width = _pack_x_local_shape(sub_packings, py, c)
+        else:
+            _, loads, width = _partition_orbit_bins(packing, 1, c)
+            n_batch = -(-len(loads) // int(n_ranks))
         if not (best is not None and width > c_top):
-            cost = -(-len(loads) // int(n_ranks)) * (width + 1)
+            cost = n_batch * (width + 1)
             if best is None or cost < best[0]:
                 best = (cost, c)
         # Every c' in [width, c] yields the identical LPT bin count and loads.
@@ -821,8 +942,12 @@ def _read_programs(st):
     """
     slots = st.n_batch * st.b
     layout = getattr(st, '_read_layout', 'q')
+    x_local = False
+    if layout == 'face':
+        src_pfs = st._face_host_pfs if st.placement == 'host' else st._pfs
+        x_local = _is_x_local_pfs(src_pfs, int(st.mesh.shape['x']), slots)
     key = ('store_read', _mesh_id(st.mesh), st.placement, layout, st.Q, st.Q_pad,
-           slots, st.mu_pad, st.g_tile)
+           slots, st.mu_pad, st.g_tile, x_local)
     if key not in _kernel_cache:
         pfs = jax.ShapeDtypeStruct((st.mu_pad,), jnp.int32,
                                    sharding=NamedSharding(st.mesh, P()))
@@ -835,7 +960,8 @@ def _read_programs(st):
                 move = _rows_to_face_slots(st.mesh, st.Q, slots, st.g_tile, from_disk=True)
             first, moved = _compile_phase(move, raw)
             second, tile = _compile_phase(
-                _face_slots_to_packed(st.mesh, st.Q, slots, st.mu_pad, st.g_tile),
+                _face_slots_to_packed(st.mesh, st.Q, slots, st.mu_pad, st.g_tile,
+                                      x_local=x_local),
                 moved, pfs)
         else:
             if st.placement == 'host':
@@ -1072,10 +1198,10 @@ class ZStore:
             out = move(local)
         # Store slot order → packed centroid order (a prefix for contiguous
         # batches, a gather for orbit batches).
-        from common.collectives import device_put_process_local
+        from common.collectives import device_put_process_local_cached
         src_pfs = (self._face_host_pfs if (face_layout and self.placement == 'host')
                    else self._pfs)
-        pfs = device_put_process_local(src_pfs, NamedSharding(self.mesh, P()))
+        pfs = device_put_process_local_cached(src_pfs, NamedSharding(self.mesh, P()))
         out = pack(out, pfs)
         # Not blocked: the caller prefetches tile t+1 behind tile t's work.
         self.bytes_read += self.Q * self.mu_pad * self.g_tile * 16
@@ -1171,16 +1297,26 @@ def _rows_to_face_slots(mesh, Q, slots, g_tile, *, from_disk: bool):
     return fn
 
 
-def _face_slots_to_packed(mesh, Q, slots, mu_pad, g_tile):
-    """Permute/crop ``(Q, slots, g_tile)`` → ``(Q, mu_pad, g_tile)`` on ``P(None, 'x', 'y')``
-    in strictly ``O(1/P)`` memory per rank using two ``'x'`` all-to-alls."""
-    key = ('face_slots_to_packed', _mesh_id(mesh), int(Q), int(slots), int(mu_pad), int(g_tile))
+def _face_slots_to_packed(mesh, Q, slots, mu_pad, g_tile, *, x_local: bool = False):
+    """Permute/crop ``(Q, slots, g_tile)`` → ``(Q, mu_pad, g_tile)`` on ``P(None, 'x', 'y')``.
+
+    When ``x_local=True`` (the standard case for x-aligned host ``ZStore``
+    orbit batches), every active centroid in x-shard ``rx`` already sits in
+    that x-shard's local slot range, so the gather is 100% rank-local with
+    zero ``'x'`` all-to-alls.  Otherwise falls back to the general ``O(1/P)``
+    two-``'x'``-all-to-all permute.
+    """
+    x_local = bool(x_local)
+    key = ('face_slots_to_packed', _mesh_id(mesh), int(Q), int(slots), int(mu_pad),
+           int(g_tile), x_local)
     fn = _kernel_cache.get(key)
     if fn is None:
         px, py = int(mesh.shape['x']), int(mesh.shape['y'])
         m_y = int(g_tile) // py
         M = int(Q) * m_y
         M_pad = -(-M // px) * px
+        slots_x = int(slots) // px
+        mu_x = int(mu_pad) // px
         spec = P(None, 'x', 'y')
 
         @partial(shard_map, mesh=mesh, in_specs=(spec, P()),
@@ -1189,7 +1325,13 @@ def _face_slots_to_packed(mesh, Q, slots, mu_pad, g_tile):
             if px == 1:
                 y = jnp.take(x, jnp.clip(pfs, 0, None), axis=1)
                 return jnp.where((pfs >= 0)[None, :, None], y, 0)
-            flat = jnp.moveaxis(x, 1, 0).reshape(int(slots) // px, M)
+            if x_local:
+                rx = jax.lax.axis_index('x')
+                loc_pfs = jax.lax.dynamic_slice_in_dim(pfs, rx * mu_x, mu_x, axis=0)
+                loc_idx = loc_pfs - rx * slots_x
+                y = jnp.take(x, jnp.clip(loc_idx, 0, slots_x - 1), axis=1)
+                return jnp.where((loc_pfs >= 0)[None, :, None], y, 0)
+            flat = jnp.moveaxis(x, 1, 0).reshape(slots_x, M)
             if M_pad > M:
                 flat = jnp.pad(flat, ((0, 0), (0, M_pad - M)))
             flat = jax.lax.all_to_all(flat, 'x', split_axis=1, concat_axis=0, tiled=True)
@@ -1198,7 +1340,7 @@ def _face_slots_to_packed(mesh, Q, slots, mu_pad, g_tile):
             out = jax.lax.all_to_all(gathered, 'x', split_axis=0, concat_axis=1, tiled=True)
             if M_pad > M:
                 out = out[:, :M]
-            return jnp.moveaxis(out.reshape(int(mu_pad) // px, int(Q), m_y), 0, 1)
+            return jnp.moveaxis(out.reshape(mu_x, int(Q), m_y), 0, 1)
         fn = jax.jit(_g)
         _kernel_cache[key] = fn
     return fn

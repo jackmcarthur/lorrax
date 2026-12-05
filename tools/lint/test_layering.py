@@ -716,7 +716,7 @@ _DRIVER_MAIN_STATEMENTS = {
     "bse.exciton_bands": (("main",), 346),
     "bandstructure.htransform": (("main",), 117),
     "gw.kin_ion_io": (("main",), 113),
-    "psp.get_dipole_mtxels": (("main",), 206),
+    "psp.get_dipole_mtxels": (("main",), 199),
     "tdagw.tdgw_jax": (("main",), 12),
 }
 

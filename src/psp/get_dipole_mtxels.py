@@ -34,8 +34,9 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 
-from wfn_loader import WfnLoader                                    # noqa: E402
-from symmetry_maps import unfold_file_wedge_polar_matrix            # noqa: E402
+from wfn_loader import IBZRows, WfnLoader                            # noqa: E402
+from symmetry_maps import (apply_band_matrix_symmetry, star_broadcast,  # noqa: E402
+                           star_tables_of, unfold_file_wedge_polar_matrix)
 from common import timing
 from common.collectives import gather_k_blocks
 from common.preprocessing_output import (
@@ -73,8 +74,9 @@ from psp.pseudos import load_pseudopotentials, print_atomic_structure
 from psp.dft_operators import (padded_gvectors, gather_psi_G_from_crys,
                                momentum_matrix_k)
 import psp.vnl_ops as vnl_ops
-from file_io.dipole import (DIPOLE_BASIS_ATTR, band_energies_on_full_bz,
-                            finite_q_payload, wfn_psi_basis, write_dipole)
+from file_io.dipole import (DIPOLE_BASIS_ATTR, DipoleSlabWriter,
+                            band_energies_on_full_bz, finite_q_payload,
+                            wfn_psi_basis, write_dipole)
 from file_io.parallel_transport import (complete_parallel_transport,
                                         publish_dft_velocity)
 from runtime.run_session import RunSession
@@ -274,8 +276,6 @@ def _q0_dipole_ops(geom, *, wfn, vnl_setup, hubbard_setup, skip_vnl: bool,
 
 def _run_q0_dipole_sweep(psi_G, *, ops_spec, geom, sym, gtab_file, wfn):
     """Run ``sweep_matrix_elements`` once and return ``(H_v, [H_p])`` unfolded."""
-    from symmetry_maps import unfold_file_wedge_polar_matrix
-
     mode, ops = ops_spec
     raw = sweep_matrix_elements(
         psi_G, operator=ops, geom=geom,
@@ -291,6 +291,181 @@ def _run_q0_dipole_sweep(psi_G, *, ops_spec, geom, sym, gtab_file, wfn):
     h_v = unfold_file_wedge_polar_matrix(sym, h_p_ibz + h_nl_ibz)
     h_p = unfold_file_wedge_polar_matrix(sym, h_p_ibz)
     return (h_v, h_p)
+
+
+#: Hard per-GPU peak ceiling for streamed q=0 dipole construction (16 GiB).
+_DIPOLE_STREAM_PEAK_CAP_BYTES = 16 * (1 << 30)
+
+
+def should_stream_dipole_k(
+    nk_ibz: int,
+    nk_full: int,
+    nb: int,
+    ns: int,
+    ngkmax: int,
+    n_ranks: int,
+    budget_bytes: float,
+    *,
+    want_kinetic: bool = False,
+    threshold: float = 0.25,
+) -> bool:
+    """True when holding full-IBZ ``psi_G`` + full-BZ ``H_v`` exceeds ``0.25 * budget``."""
+    nk_i = int(nk_ibz)
+    if nk_i <= 1 or float(budget_bytes) <= 0.0:
+        return False
+    P_ = max(1, int(n_ranks))
+    psi_bytes = float(nk_i) * float(nb) * float(ns) * float(ngkmax) * 16.0 / P_
+    hv_mult = 2.0 if want_kinetic else 1.0
+    hv_bytes = hv_mult * float(nk_full) * 3.0 * float(nb) * float(nb) * 16.0 / P_
+    return (psi_bytes + hv_bytes) > (float(threshold) * float(budget_bytes))
+
+
+def dipole_ibz_k_tile(
+    nk_ibz: int,
+    nb: int,
+    ns: int,
+    ngkmax: int,
+    n_ranks: int,
+    budget_bytes: float,
+    *,
+    max_star_size: int = 1,
+    peak_cap_bytes: int = _DIPOLE_STREAM_PEAK_CAP_BYTES,
+) -> int:
+    """IBZ k-points per streamed dipole tile, keeping per-GPU peak ``<= min(16 GiB, 0.25 * budget)``."""
+    nk_i = max(1, int(nk_ibz))
+    P_ = max(1, int(n_ranks))
+    psi_per_k = float(nb) * float(ns) * float(ngkmax) * 16.0 / P_
+    hv_per_k = 3.0 * float(nb) * float(nb) * 16.0 / P_
+    per_ibz_k = psi_per_k + (1.0 + float(max(1, int(max_star_size)))) * hv_per_k
+    cap = float(peak_cap_bytes)
+    if float(budget_bytes) > 0.0:
+        cap = min(cap, 0.25 * float(budget_bytes))
+    return max(1, min(nk_i, int(cap // max(per_ibz_k, 1.0))))
+
+
+def unfold_ibz_k_slice_polar_matrix(
+    sym,
+    data_ibz_slice,
+    ibz_indices,
+    *,
+    component_axis: int = -3,
+    time_odd: bool = True,
+):
+    """Unfold one IBZ k-slice onto its full-BZ star rows, matching ``unfold_file_wedge_polar_matrix``."""
+    irr, sidx, nss = star_tables_of(sym)
+    ibz_arr = np.asarray(ibz_indices, dtype=np.int32).reshape(-1)
+    if int(np.shape(data_ibz_slice)[0]) != int(ibz_arr.size):
+        raise ValueError(
+            f"unfold_ibz_k_slice_polar_matrix: data has {int(np.shape(data_ibz_slice)[0])} rows "
+            f"for {int(ibz_arr.size)} IBZ indices")
+    full_rows = np.flatnonzero(np.isin(irr, ibz_arr)).astype(np.int32)
+    if full_rows.size == 0:
+        return full_rows, None
+    out = star_broadcast(
+        data_ibz_slice, irr[full_rows], sidx[full_rows], nss,
+        irr_labels=ibz_arr, trs_reference="ibz_slab")
+    rotations = np.asarray(
+        sym.cartesian_action(sidx[full_rows], axial=False, time_odd=bool(time_odd)),
+        dtype=np.float64)
+    unfolded = apply_band_matrix_symmetry(
+        out, component_mix=rotations, component_axis=component_axis)
+    return full_rows, unfolded
+
+
+def _contiguous_k_runs(full_rows: np.ndarray) -> list[tuple[int, int, int]]:
+    """Split sorted full-BZ indices into contiguous ``(src_lo, src_hi, dst_k0)`` runs."""
+    rows = np.asarray(full_rows, dtype=np.int64).reshape(-1)
+    if rows.size == 0:
+        return []
+    breaks = np.flatnonzero(np.diff(rows) != 1) + 1
+    starts = np.concatenate(([0], breaks))
+    stops = np.concatenate((breaks, [rows.size]))
+    return [(int(s), int(e), int(rows[s])) for s, e in zip(starts, stops)]
+
+
+def stream_q0_dipole_to_h5(
+    out_path,
+    *,
+    wfn,
+    sym,
+    meta,
+    mesh,
+    nb: int,
+    bispinor: bool,
+    vnl_setup,
+    hubbard_setup,
+    skip_vnl: bool,
+    gtab_file,
+    band_energies: np.ndarray,
+    attrs: dict,
+    finite_q=None,
+    nb_rows: int | None = None,
+    k_tile: int | None = None,
+    budget_bytes: float | None = None,
+) -> int:
+    """Stream q=0 velocity matrix IBZ k-tile by k-tile directly into ``dipole.h5``.
+
+    Loads only ``k_tile`` IBZ wavefunctions at a time, runs ``sweep_matrix_elements``
+    on that tile, unfolds its full-BZ star(s), writes contiguous full-BZ slabs to
+    ``dipole.h5`` via :class:`DipoleSlabWriter`, and immediately frees each tile.
+    """
+    nk_ibz = int(sym.nk_red)
+    nk_full = int(sym.nk_tot)
+    irr = np.asarray(sym.irr_idx_k, dtype=np.int32)
+    _, counts = np.unique(irr, return_counts=True)
+    max_star = int(counts.max()) if counts.size else 1
+    if k_tile is None:
+        if budget_bytes is None:
+            from common.gpu_utils import device_budget_bytes
+            budget_bytes = float(device_budget_bytes())
+        k_tile = dipole_ibz_k_tile(
+            nk_ibz, nb, int(meta.nspinor), int(wfn.ngkmax),
+            int(mesh.size), float(budget_bytes), max_star_size=max_star)
+    k_tile = max(1, min(int(k_tile), nk_ibz))
+    log.info(
+        f"  [dipole IBZ k-stream] streaming {nk_ibz} IBZ k-points ({nk_full} full BZ) "
+        f"in tiles of {k_tile} (nb={nb}, max_star={max_star})")
+    kvecs_all = np.asarray(gtab_file.kvecs)
+    with DipoleSlabWriter(out_path, nk=nk_full, nb=nb, mesh=mesh,
+                          nb_rows=nb_rows) as writer:
+        for k0 in range(0, nk_ibz, k_tile):
+            k1 = min(k0 + k_tile, nk_ibz)
+            ibz_rows = tuple(range(k0, k1))
+            k_spec = IBZRows(ibz_rows)
+            with timing.section("load_psi_sphere"):
+                psi_tile = wfn.load(
+                    bands=(0, nb), k=k_spec,
+                    sharding=band_sphere_spec(), bispinor=bispinor)
+                psi_tile.block_until_ready()
+            geom_tile = SweepGeometry(
+                mesh=mesh, fft_grid=meta.fft_grid,
+                ngkmax=int(psi_tile.shape[3]), nb=nb,
+                ns=int(psi_tile.shape[2]), nk=len(ibz_rows),
+                cell_volume=float(wfn.cell_volume))
+            _, ops_tile = _q0_dipole_ops(
+                geom_tile, wfn=wfn, vnl_setup=vnl_setup,
+                hubbard_setup=hubbard_setup, skip_vnl=skip_vnl,
+                want_kinetic=False)
+            with timing.section("dipole_sweep"):
+                raw_tile = sweep_matrix_elements(
+                    psi_tile, operator=ops_tile, geom=geom_tile,
+                    gvecs=gtab_file.gvecs[k0:k1],
+                    gmask=gtab_file.mask[k0:k1],
+                    box_index=wfn.box_index(k=k_spec),
+                    kvecs=kvecs_all[k0:k1])[0]
+                del psi_tile
+                full_rows, unfolded = unfold_ibz_k_slice_polar_matrix(
+                    sym, raw_tile, ibz_rows)
+                del raw_tile
+            if unfolded is not None:
+                with timing.section("write_h5"):
+                    for s0, s1, dst_k0 in _contiguous_k_runs(full_rows):
+                        writer.write_k_slab(
+                            unfolded[s0:s1], k_offset=dst_k0, sync=True)
+                del unfolded
+        with timing.section("write_h5"):
+            writer.finalize(band_energies, attrs=attrs, finite_q=finite_q)
+    return k_tile
 
 
 def finite_q_iq_list(requested, nk_red):
@@ -831,6 +1006,9 @@ def _parallel_transport_outer_bands(args, wfn, head_nbands, parser):
     outer set above it (``--parallel-transport-bands``, default every WFN
     band) and the velocity gate judges only the head block
     (:func:`file_io.parallel_transport.complete_velocity_validation`).
+    Passing an explicit ``--parallel-transport-bands N`` with
+    ``1 <= N < head_nbands`` caps parallel transport to the leading ``N``
+    protected bands while keeping ``dipole.h5`` on ``head_nbands``.
     Without links the extent is the head's.
     """
     from common.parallel_transport import undersampled_link_axes
@@ -847,15 +1025,18 @@ def _parallel_transport_outer_bands(args, wfn, head_nbands, parser):
         args.parallel_transport_out = None
     if (args.parallel_transport_out is None
             or args.parallel_transport_velocity_only):
+        args.parallel_transport_sweep_bands = int(head_nbands)
+        args.parallel_transport_head_bands = int(head_nbands)
         return int(head_nbands), int(head_nbands)
-    outer = int(args.parallel_transport_bands) or min(
-        int(wfn.nbands), -(-5 * int(head_nbands) // 4))
-    if not int(head_nbands) <= outer <= int(wfn.nbands):
+    req = int(getattr(args, "parallel_transport_bands", 0))
+    outer = req or min(int(wfn.nbands), -(-5 * int(head_nbands) // 4))
+    if not 1 <= outer <= int(wfn.nbands):
         parser.error(
             f"--parallel-transport-bands={outer} must lie in "
-            f"[{int(head_nbands)}, {int(wfn.nbands)}] (the deck's bands, "
-            "the WFN's bands)")
-    return outer, int(head_nbands)
+            f"[1, {int(wfn.nbands)}] (the WFN's bands)")
+    args.parallel_transport_sweep_bands = int(outer)
+    args.parallel_transport_head_bands = min(int(head_nbands), int(outer))
+    return max(int(head_nbands), int(outer)), int(head_nbands)
 
 
 def _resolve_dipole_nb_written(wfn, *, ncond, nband) -> int:
@@ -1003,14 +1184,22 @@ def build_parser() -> argparse.ArgumentParser:
 		     "validation.  Requires --parallel-transport-out.",
 	)
 	parser.add_argument(
+		"--dipole-band-rows",
+		type=int,
+		default=0,
+		help="Optional cap on the leading band rows written to dipole_cart "
+		     "(shape (3, nk, N, head_nbands)).  0 (default) writes the full "
+		     "square (3, nk, head_nbands, head_nbands) matrix.",
+	)
+	parser.add_argument(
 		"--parallel-transport-bands",
 		type=int,
 		default=0,
-		help="Outer band set of the parallel-transport links (and of the "
+		help="Band set of the parallel-transport links (and of the "
 		     "velocity written with them): bands 1..N.  0 (default) takes "
-		     "min(WFN bands, ceil(1.25 x the deck's bands)).  The velocity "
-		     "reconstruction is judged on the deck's own bands (the head), "
-		     "so the outer edge's link collapse stays in the buffer above it.",
+		     "min(WFN bands, ceil(1.25 x the deck's bands)).  Values below "
+		     "the deck's bands cap parallel transport to the leading N "
+		     "protected bands while keeping dipole.h5 on the full deck bands.",
 	)
 	parser.add_argument(
 		"--parallel-transport-rcond",
@@ -1072,6 +1261,10 @@ def parse_args(argv=None):
 	parser = build_parser()
 	args = parser.parse_args(argv)
 
+	if int(args.dipole_band_rows) < 0:
+		parser.error("--dipole-band-rows must be >= 0")
+	if int(args.parallel_transport_bands) < 0:
+		parser.error("--parallel-transport-bands must be >= 0")
 	if args.static_gauge_hall_out is not None and not args.static_gauge_hall_only:
 		parser.error(
 			"--static-gauge-hall-out requires --static-gauge-hall-only")
@@ -1192,6 +1385,127 @@ def _report_results(report, stages, *, args, out_path, bands, nk, operator,
         finite_q=finite_q, parallel_transport=parallel_transport))
 
 
+def _run_capped_pt_velocity(
+    args, *, wfn, sym, meta, mesh, pt_sweep_bands, bispinor, vnl_setup,
+    hubbard_setup, hubbard_stamp, wfn_path, gtab_file,
+):
+    """Run the small protected-band sweep and publish parallel-transport DFT velocity."""
+    nk_file = int(sym.nk_red)
+    with timing.section("load_psi_sphere"):
+        psi_pt = wfn.load(
+            bands=(0, pt_sweep_bands), k="ibz",
+            sharding=band_sphere_spec(), bispinor=bispinor)
+        psi_pt.block_until_ready()
+    geom_pt = SweepGeometry(
+        mesh=mesh, fft_grid=meta.fft_grid,
+        ngkmax=int(psi_pt.shape[3]), nb=pt_sweep_bands,
+        ns=int(psi_pt.shape[2]), nk=nk_file,
+        cell_volume=float(wfn.cell_volume))
+    ops_pt = _q0_dipole_ops(
+        geom_pt, wfn=wfn, vnl_setup=vnl_setup,
+        hubbard_setup=hubbard_setup, skip_vnl=args.skip_vnl,
+        want_kinetic=True)
+    with timing.section("dipole_sweep"):
+        H_v_pt, H_p_pt = _run_q0_dipole_sweep(
+            psi_pt, ops_spec=ops_pt, geom=geom_pt, sym=sym,
+            gtab_file=gtab_file, wfn=wfn)
+        pt_path = _publish_dft_velocity(
+            args, H_v_pt, psi_pt, wfn=wfn, sym=sym, geom=geom_pt,
+            gtab_file=gtab_file, mesh=mesh, nbands=pt_sweep_bands,
+            effective_nspinor=int(meta.nspinor), bispinor=bispinor,
+            hubbard_provenance=hubbard_stamp, wfn_path=str(wfn_path),
+            vnl_included=not args.skip_vnl,
+            rcond=float(args.parallel_transport_rcond),
+            emit=_sidecar_line("dipole.parallel_transport.collapsed_axis"),
+            velocity_kinetic=H_p_pt)
+    del H_v_pt, H_p_pt, psi_pt
+    return pt_path
+
+
+def _run_analytic_q0_stage(
+    args, *, out_path, wfn, sym, meta, mesh, nb, head_nbands, dipole_nb_rows,
+    pt_sweep_bands, pt_head_bands, bispinor, vnl_setup, hubbard_setup,
+    hubbard_stamp, wfn_path, band_energies, dipole_attrs, params, pt_capture,
+):
+    """Execute the analytic q=0 velocity stage (streamed or monolithic) + optional PT."""
+    from common.gpu_utils import device_budget_bytes
+
+    nk_file, nk = int(sym.nk_red), int(sym.nk_tot)
+    gtab_file = padded_gvectors(wfn, k="ibz")
+    dip_budget = float(device_budget_bytes())
+    pt_capped = (args.parallel_transport_out is not None
+                 and pt_sweep_bands < head_nbands)
+    can_stream = (not args.with_finite_q
+                  and (args.parallel_transport_out is None or pt_capped)
+                  and should_stream_dipole_k(
+                      nk_file, nk, head_nbands, int(meta.nspinor),
+                      int(wfn.ngkmax), int(mesh.size),
+                      dip_budget, want_kinetic=False))
+    pt_path = None
+    velocity = None
+    if can_stream:
+        stream_q0_dipole_to_h5(
+            out_path, wfn=wfn, sym=sym, meta=meta, mesh=mesh,
+            nb=head_nbands, bispinor=bispinor, vnl_setup=vnl_setup,
+            hubbard_setup=hubbard_setup, skip_vnl=args.skip_vnl,
+            gtab_file=gtab_file, band_energies=band_energies,
+            attrs=dipole_attrs, finite_q=None,
+            nb_rows=dipole_nb_rows, budget_bytes=dip_budget)
+        already_written = True
+    else:
+        with timing.section("load_psi_sphere"):
+            psi_G = wfn.load(bands=(0, nb), k="ibz",
+                             sharding=band_sphere_spec(), bispinor=bispinor)
+            psi_G.block_until_ready()
+        geom = SweepGeometry(mesh=mesh, fft_grid=meta.fft_grid,
+                             ngkmax=int(psi_G.shape[3]), nb=nb,
+                             ns=int(psi_G.shape[2]), nk=nk_file,
+                             cell_volume=float(wfn.cell_volume))
+        ops = _q0_dipole_ops(
+            geom, wfn=wfn, vnl_setup=vnl_setup,
+            hubbard_setup=hubbard_setup, skip_vnl=args.skip_vnl,
+            want_kinetic=(args.parallel_transport_out is not None
+                          and not pt_capped))
+        with timing.section("dipole_sweep") as sweep:
+            H_v, *H_p = _run_q0_dipole_sweep(
+                psi_G, ops_spec=ops, geom=geom, sym=sym,
+                gtab_file=gtab_file, wfn=wfn)
+            if args.parallel_transport_out is not None and not pt_capped:
+                pt_path = _publish_dft_velocity(
+                    args, H_v, psi_G, wfn=wfn, sym=sym, geom=geom,
+                    gtab_file=gtab_file, mesh=mesh, nbands=nb,
+                    effective_nspinor=int(meta.nspinor), bispinor=bispinor,
+                    hubbard_provenance=hubbard_stamp, wfn_path=str(wfn_path),
+                    vnl_included=not args.skip_vnl,
+                    rcond=float(args.parallel_transport_rcond),
+                    emit=_sidecar_line("dipole.parallel_transport.collapsed_axis"),
+                    velocity_kinetic=H_p[0])
+                del H_p
+            velocity = H_v
+            sweep.watch(velocity)
+        del H_v, psi_G
+        already_written = False
+    if pt_capped:
+        pt_path = _run_capped_pt_velocity(
+            args, wfn=wfn, sym=sym, meta=meta, mesh=mesh,
+            pt_sweep_bands=pt_sweep_bands, bispinor=bispinor,
+            vnl_setup=vnl_setup, hubbard_setup=hubbard_setup,
+            hubbard_stamp=hubbard_stamp, wfn_path=wfn_path,
+            gtab_file=gtab_file)
+    if pt_path is not None:
+        pt_path = _complete_parallel_transport(
+            args, pt_path, wfn=wfn, sym=sym, mesh=mesh,
+            nbands=pt_sweep_bands, bispinor=bispinor,
+            batched_route=resolve_distrib_la_batched_route(params),
+            eigh_backend=resolve_eigh_backend(params),
+            rcond=float(args.parallel_transport_rcond),
+            velocity_only=bool(args.parallel_transport_velocity_only),
+            atol=float(args.parallel_transport_validation_atol),
+            rtol=float(args.parallel_transport_validation_rtol),
+            report=pt_capture, head_nbands=pt_head_bands)
+    return velocity, pt_path, already_written
+
+
 def main(argv=None):
 	parser, args = parse_args(argv)
 	input_path = Path(args.input).resolve()
@@ -1278,6 +1592,14 @@ def main(argv=None):
 		nband_eff, head_nbands = _parallel_transport_outer_bands(
 			args, wfn, _resolve_dipole_nb_written(wfn, ncond=ncond, nband=nband),
 			parser)
+		pt_sweep_bands = int(getattr(args, "parallel_transport_sweep_bands", nband_eff))
+		pt_head_bands = int(getattr(args, "parallel_transport_head_bands", head_nbands))
+		dipole_nb_rows = (int(head_nbands) if int(args.dipole_band_rows) == 0
+		                  else int(args.dipole_band_rows))
+		if not 1 <= dipole_nb_rows <= int(head_nbands):
+			parser.error(
+				f"--dipole-band-rows={dipole_nb_rows} must lie in "
+				f"[1, {int(head_nbands)}] (the deck's written bands)")
 
 		log.debug("\nCreating system metadata...")
 		meta = Meta.from_system(wfn, sym, nval, ncond, nband, 0, bispinor)
@@ -1637,6 +1959,27 @@ def main(argv=None):
 			1, title="q=0 velocity matrix construction",
 			item_name="distributed band-matrix sweep")
 		dipole_progress.start()
+		out_path = Path(args.out).resolve()
+		note = ('dipole_cart[3,x,y] = p_i (V_NL skipped, --skip-vnl); '
+		        if args.skip_vnl
+		        else f'dipole_cart[3,x,y] = {_arm}'
+		             + ('' if hubbard_setup is None else ' + i[V_U, r] (prov_hubbard)')
+		             + '; ')
+		note += 'band_energies[k,b] = E_b(k); deltaE = E_b - E_b\' derived on read'
+		dipole_attrs = {
+			"nbands": int(wfn.nbands), "nk": int(sym.nk_tot),
+			"skip_vnl": bool(args.skip_vnl), "note": note,
+			DIPOLE_BASIS_ATTR: wfn_psi_basis(wfn_path),
+			**dipole_provenance(
+				wfn=wfn, wfn_path=str(wfn_path), nval=nval,
+				ncond=ncond, nband=nband, nb_written=head_nbands,
+				bispinor=bispinor, skip_vnl=bool(args.skip_vnl),
+				vnl_mode=str(args.vnl_mode),
+				nspinor=int(wfn.nspinor), soc=bool(vnl_setup.soc),
+				hubbard=hubbard_stamp),
+		}
+		already_written = False
+		velocity = None
 		if args.vnl_mode == "numeric":
 			with timing.section("dipole_sweep"):
 				# The validation arm: replicated on the host of every rank,
@@ -1650,56 +1993,15 @@ def main(argv=None):
 			# debug_print already writes on rank 0 only.
 			if debug:
 				_dipole_block(debug_kindex)     # the table, nothing else
-			nk_file = int(sym.nk_red)
-			gtab_file = padded_gvectors(wfn, k="ibz")
-			# The sphere read is its own timed stage (~48 s of the q=0
-			# section at VI3 12x12 P16, runs/runtime/mtxel_sweep_20260923 c01);
-			# the sync keeps the device transfer out of the sweep's row.
-			with timing.section("load_psi_sphere"):
-				psi_G = wfn.load(bands=(0, nb), k="ibz",
-				                 sharding=band_sphere_spec(), bispinor=bispinor)
-				psi_G.block_until_ready()
-			geom = SweepGeometry(mesh=RUNTIME.mesh, fft_grid=meta.fft_grid,
-			                     ngkmax=int(psi_G.shape[3]), nb=nb,
-			                     ns=int(psi_G.shape[2]), nk=nk_file,
-			                     cell_volume=float(wfn.cell_volume))
-			ops = _q0_dipole_ops(
-				geom, wfn=wfn, vnl_setup=vnl_setup,
-				hubbard_setup=hubbard_setup, skip_vnl=args.skip_vnl,
-				want_kinetic=args.parallel_transport_out is not None)
-			with timing.section("dipole_sweep") as sweep:
-				H_v, *H_p = _run_q0_dipole_sweep(
-					psi_G, ops_spec=ops, geom=geom, sym=sym,
-					gtab_file=gtab_file, wfn=wfn)
-				if args.parallel_transport_out is not None:
-					pt_path = _publish_dft_velocity(
-						args, H_v, psi_G, wfn=wfn, sym=sym, geom=geom,
-						gtab_file=gtab_file, mesh=RUNTIME.mesh, nbands=nb,
-						effective_nspinor=int(meta.nspinor), bispinor=bispinor,
-						hubbard_provenance=hubbard_stamp, wfn_path=str(wfn_path),
-						vnl_included=not args.skip_vnl,
-						rcond=float(args.parallel_transport_rcond),
-						emit=_sidecar_line("dipole.parallel_transport.collapsed_axis"),
-						velocity_kinetic=H_p[0])
-					del H_p
-				# The velocity stays sharded, 1/P of (nk, 3, nb, nb) per rank,
-				# until SlabIO writes it from those shards below.
-				velocity = H_v
-				sweep.watch(velocity)
-			del H_v, psi_G
-			if pt_path is not None:
-				# ψ is dead here (the velocity keeps its 1/P shard for
-				# dipole.h5), so the link stream never holds both.
-				pt_path = _complete_parallel_transport(
-					args, pt_path, wfn=wfn, sym=sym, mesh=RUNTIME.mesh, nbands=nb,
-					bispinor=bispinor,
-					batched_route=resolve_distrib_la_batched_route(params),
-					eigh_backend=resolve_eigh_backend(params),
-					rcond=float(args.parallel_transport_rcond),
-					velocity_only=bool(args.parallel_transport_velocity_only),
-					atol=float(args.parallel_transport_validation_atol),
-					rtol=float(args.parallel_transport_validation_rtol),
-					report=pt_capture, head_nbands=head_nbands)
+			velocity, pt_path, already_written = _run_analytic_q0_stage(
+				args, out_path=out_path, wfn=wfn, sym=sym, meta=meta,
+				mesh=RUNTIME.mesh, nb=nb, head_nbands=head_nbands,
+				dipole_nb_rows=dipole_nb_rows, pt_sweep_bands=pt_sweep_bands,
+				pt_head_bands=pt_head_bands, bispinor=bispinor,
+				vnl_setup=vnl_setup, hubbard_setup=hubbard_setup,
+				hubbard_stamp=hubbard_stamp, wfn_path=wfn_path,
+				band_energies=band_energies, dipole_attrs=dipole_attrs,
+				params=params, pt_capture=pt_capture)
 		dipole_progress.step()
 		dipole_progress.finish()
 		pt_text = _parallel_transport_outcome(args, pt_path, pt_capture)
@@ -1737,27 +2039,12 @@ def main(argv=None):
 
 		stages.begin(stages.total, "Dipole artifact write", name="dipole.write")
 
-		out_path = Path(args.out).resolve()
-		note = ('dipole_cart[3,x,y] = p_i (V_NL skipped, --skip-vnl); '
-		        if args.skip_vnl
-		        else f'dipole_cart[3,x,y] = {_arm}'
-		             + ('' if hubbard_setup is None else ' + i[V_U, r] (prov_hubbard)')
-		             + '; ')
-		note += 'band_energies[k,b] = E_b(k); deltaE = E_b - E_b\' derived on read'
-		with timing.section("write_h5"):
-			write_dipole(
-				out_path, velocity, band_energies, mesh=RUNTIME.mesh,
-				attrs={"nbands": int(wfn.nbands), "nk": int(sym.nk_tot),
-				       "skip_vnl": bool(args.skip_vnl), "note": note,
-				       DIPOLE_BASIS_ATTR: wfn_psi_basis(wfn_path),
-				       **dipole_provenance(
-				           wfn=wfn, wfn_path=str(wfn_path), nval=nval,
-				           ncond=ncond, nband=nband, nb_written=head_nbands,
-				           bispinor=bispinor, skip_vnl=bool(args.skip_vnl),
-				           vnl_mode=str(args.vnl_mode),
-				           nspinor=int(wfn.nspinor), soc=bool(vnl_setup.soc),
-				           hubbard=hubbard_stamp)},
-				finite_q=finite_q)
+		if not already_written:
+			with timing.section("write_h5"):
+				write_dipole(
+					out_path, velocity, band_energies, mesh=RUNTIME.mesh,
+					attrs=dipole_attrs, finite_q=finite_q,
+					nb_rows=dipole_nb_rows)
 		del velocity, finite_q
 		_report_results(report, stages, args=args, out_path=out_path,
 		                bands=band_range(0, head_nbands), nk=nk, operator=_operator,

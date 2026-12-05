@@ -871,6 +871,36 @@ def fit_zeta_to_h5(
             if int(meta.sys_dim) == 3 else None)
         _precompile_n_keep = int(_head_shell(n_q_disk, _one_leg_pre, _head_pre).shape[1])
 
+    _parent_psi_spilled = False
+    if parent_psi is not None and getattr(parent_psi, "psi_G", None) is not None:
+        from .gw_init import should_spill_parent_psi_during_cct, spill_parent_psi_g
+        _px_sp, _py_sp = int(mesh_xy.shape['x']), int(mesh_xy.shape['y'])
+        _P_sp = max(1, _px_sp * _py_sp)
+        _psi_g_bytes = float(parent_psi.psi_G.size * parent_psi.psi_G.dtype.itemsize) / _P_sp
+        _faces_bytes = float(
+            psi_mun_parent.size * psi_mun_parent.dtype.itemsize
+            + psi_nmu_parent.size * psi_nmu_parent.dtype.itemsize
+        ) / _P_sp
+        _cct_factor_bytes = float(
+            n_q_disk * (n_rmu_padded // _px_sp) * (n_rmu_padded // _py_sp)
+            * 16 * (2 + len(vertices))
+        )
+        if mubatch_plan is not None and getattr(mubatch_plan, "budget_bytes", 0):
+            _sp_budget = float(mubatch_plan.budget_bytes)
+        else:
+            from common.gpu_utils import device_budget_bytes
+            _sp_budget = float(device_budget_bytes())
+        if should_spill_parent_psi_during_cct(
+                _psi_g_bytes, _cct_factor_bytes, _faces_bytes, _sp_budget):
+            log.info(
+                f"  [ISDF spill] spilling parent_psi.psi_G ({_psi_g_bytes / 1e9:.2f} GB/rank) "
+                f"to host across zeta_fit.CCT + cholesky (psi_G + CCT/factor + faces = "
+                f"{(_psi_g_bytes + _cct_factor_bytes + _faces_bytes) / 1e9:.2f} GB/rank > "
+                f"0.75 * {_sp_budget / 1e9:.2f} GB/rank)"
+            )
+            parent_psi = spill_parent_psi_g(parent_psi)
+            _parent_psi_spilled = True
+
     channels = []
     _charge_rank = None
     for v in vertices:
@@ -965,6 +995,12 @@ def fit_zeta_to_h5(
                 rank0_transaction(path, stage="zeta_fit_headers", write=headers)
         channels.append(ZetaChannel(v, L_q, lu_piv, _kind, _write_file, output_files[v]))
     del _face_gemm
+    if _parent_psi_spilled or hasattr(parent_psi, "restore"):
+        with timing.section("zeta_fit.restore_parent_psi"):
+            parent_psi = parent_psi.restore()
+    if mubatch_plan is not None and getattr(mubatch_plan, "placement", None) == "host":
+        from .gw_init import check_zstore_host_ram
+        check_zstore_host_ram(float(mubatch_plan.store_bytes))
 
     t_mb0 = time.perf_counter()
     zetas, n_run, n_total = _fit_mubatch(

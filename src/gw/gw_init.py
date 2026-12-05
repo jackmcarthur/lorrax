@@ -2929,6 +2929,70 @@ class _SpilledParentPsiG:
             self.band_range, None)
 
 
+def should_spill_parent_psi_during_cct(
+    psi_g_bytes: float,
+    cct_factor_bytes: float,
+    faces_bytes: float,
+    budget_bytes: float,
+    *,
+    threshold: float = 0.75,
+) -> bool:
+    """True when holding ``parent_psi.psi_G`` across ``CCT + cholesky`` risks OOM."""
+    if float(psi_g_bytes) <= 0.0 or float(budget_bytes) <= 0.0:
+        return False
+    return (float(psi_g_bytes) + float(cct_factor_bytes) + float(faces_bytes)) > (
+        float(threshold) * float(budget_bytes)
+    )
+
+
+def spill_parent_psi_g(parent_psi) -> _SpilledParentPsiG:
+    """Spill ``parent_psi.psi_G`` (1/P local shards) to host RAM and free device memory."""
+    from common.collectives import spill_to_host
+
+    if isinstance(parent_psi, _SpilledParentPsiG):
+        return parent_psi
+    spill = spill_to_host(parent_psi.psi_G)
+    parent_psi.psi_G.delete()
+    return _SpilledParentPsiG(
+        spill=spill,
+        sphere_index=parent_psi.sphere_index,
+        kvecs_frac=parent_psi.kvecs_frac,
+        band_range=parent_psi.band_range,
+    )
+
+
+def check_zstore_host_ram(
+    store_bytes_per_rank: float,
+    *,
+    avail_bytes_per_rank: float | None = None,
+    warn_frac: float = 0.8,
+) -> tuple[bool, str | None]:
+    """Warn before host ``ZStore`` allocation when bytes approach ``0.8 * MemAvailable``."""
+    store = float(store_bytes_per_rank)
+    if store <= 0.0:
+        return False, None
+    if avail_bytes_per_rank is None:
+        from common.gpu_utils import get_host_memory_available_gb, _processes_on_this_node
+        avail_gb = get_host_memory_available_gb()
+        if avail_gb is None:
+            return False, None
+        avail = float(avail_gb) * 1e9 / max(1, int(_processes_on_this_node()))
+    else:
+        avail = float(avail_bytes_per_rank)
+    if avail <= 0.0:
+        return False, None
+    frac = store / avail
+    if frac >= float(warn_frac):
+        msg = (
+            f"Host ZStore requires {store / 1e9:.2f} GB/rank vs "
+            f"{avail / 1e9:.2f} GB/rank MemAvailable ({frac:.0%} >= "
+            f"{float(warn_frac):.0%}); consider disk ZStore placement or more ranks."
+        )
+        log.warning("  [zstore host-RAM guard] %s", msg)
+        return True, msg
+    return False, None
+
+
 @lru_cache(maxsize=16)
 def _zero_small_spinors_donate(mesh):
     """In-place donated zeroing of lower two bispinor components ``[ψ_L; ψ_S] -> [ψ_L; 0]``."""

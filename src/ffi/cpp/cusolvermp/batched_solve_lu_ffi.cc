@@ -110,11 +110,20 @@ static constexpr size_t kGetrsDefaultCap = size_t(2) << 30;
 
 static std::mutex room_mu;
 static std::map<std::pair<int64_t, int64_t>, uint64_t> posted_rooms;   // (n, nrhs) -> bytes/rank
+static uint64_t room_epoch = 1;  // bumped collectively on every lrx_lu_getrs_room update
 
 static uint64_t getrs_cap(int64_t n, int64_t nrhs) {
     std::lock_guard<std::mutex> lock(room_mu);
     auto it = posted_rooms.find({n, nrhs});
     return it == posted_rooms.end() ? uint64_t(kGetrsDefaultCap) : it->second;
+}
+
+static void getrs_cap_and_epoch(int64_t n, int64_t nrhs, uint64_t* cap_out,
+                                uint64_t* epoch_out) {
+    std::lock_guard<std::mutex> lock(room_mu);
+    auto it = posted_rooms.find({n, nrhs});
+    *cap_out = it == posted_rooms.end() ? uint64_t(kGetrsDefaultCap) : it->second;
+    *epoch_out = room_epoch;
 }
 
 // ``v[0..count)`` reduced over the grid's ranks (ncclMax or ncclMin) through the device words
@@ -149,6 +158,8 @@ struct LuPlan {
     bool getrf = false;
     std::map<int64_t, GetrsChunk> chunks;               // k -> its chunk, sized when first probed
     uint64_t* d_agree = nullptr;                        // two device words for agree()
+    uint64_t agreed_cap_epoch = 0;                      // room_epoch when agreed_cap was cached
+    uint64_t agreed_cap = 0;                            // cached ncclMin(cap) across the grid
 };
 
 static std::mutex plan_mu;
@@ -319,14 +330,29 @@ static ffi::Error BatchedSolveLuImpl(
     int64_t* piv_tok = reinterpret_cast<int64_t*>(ctx->d_info);
     LuPlan* plan = nullptr;
     const int64_t blk = B_local_cols / std::max<int64_t>(1, nb_b);
-    uint64_t cap = getrs_cap(n, nrhs);
+    uint64_t cap = 0, cap_epoch = 0;
+    getrs_cap_and_epoch(n, nrhs, &cap, &cap_epoch);
     int64_t kc = 1;
     const GetrsChunk* chunk = nullptr;
     FFI_RETURN_IF_ERROR(lu_plan<T>(ctx, n, nrhs, mb_a, nb_a, mb_b, nb_b, true, true,
                                    d_A_factored_out, piv_tok, &plan));
-    // Only multi-block RHS layouts can chunk; skip the collective cap agreement for blk == 1.
+    // Only multi-block RHS layouts can chunk; cache the collective cap agreement per
+    // (LuPlan, room_epoch) so repeated Dyson solves skip H2D + ncclAllReduce + D2H + sync.
     if (blk > 1) {
-        FFI_RETURN_IF_ERROR(agree(ctx, plan->d_agree, &cap, 1, ncclMin));
+        bool cap_hit = false;
+        {
+            std::lock_guard<std::mutex> lock(plan_mu);
+            if (plan->agreed_cap_epoch == cap_epoch) {
+                cap = plan->agreed_cap;
+                cap_hit = true;
+            }
+        }
+        if (!cap_hit) {
+            FFI_RETURN_IF_ERROR(agree(ctx, plan->d_agree, &cap, 1, ncclMin));
+            std::lock_guard<std::mutex> lock(plan_mu);
+            plan->agreed_cap = cap;
+            plan->agreed_cap_epoch = cap_epoch;
+        }
     }
     FFI_RETURN_IF_ERROR(getrs_chunk<T>(ctx, *plan, n, nrhs, mb_b, nb_b, d_A_factored_out,
                                        piv_tok, d_X_out, cap, &kc, &chunk));
@@ -864,6 +890,7 @@ extern "C" int lrx_lu_getrs_room(int64_t n, int64_t nrhs, int64_t bytes) {
     std::lock_guard<std::mutex> lock(lu::room_mu);
     if (bytes < 0) lu::posted_rooms.erase({n, nrhs});
     else lu::posted_rooms[{n, nrhs}] = uint64_t(bytes);
+    ++lu::room_epoch;
     return 0;
 }
 

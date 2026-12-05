@@ -1028,9 +1028,9 @@ def write_qsgw_sigma_cube(
       converged single write, and BEFORE ``run_sc_driver`` rotates the
       matrix back to the DFT basis.
 
-    A replicated cube is appended by rank 0.  A band-sharded cube is not
-    gathered for this optional appendix; the omission is announced and all
-    ranks meet the same barrier.
+    A replicated cube is appended by rank 0.  A band-sharded cube
+    (``P(None,'x','y')``) is appended collectively through ``SlabIO`` without
+    gathering ``(nk, nb, nb)`` onto rank 0.
     """
     if not bool(getattr(config, "write_qsgw_datasets", False)):
         return False
@@ -1038,14 +1038,17 @@ def write_qsgw_sigma_cube(
         return False
     from common.collectives import barrier
     from file_io import append_qsgw_datasets_h5
+    from file_io.sigma_output import append_qsgw_cube_slab_h5
 
     if _is_band_sharded_static(sigma_xc_qsgw_kij_ry):
-        log.debug(
-            "  QSGW cube appendix omitted: the live operator is "
-            "P(None,'x','y')-sharded and this optional rank-0 writer does "
-            "not gather it")
-        barrier("qsgw_sigma_cube_append_sharded_skip")
-        return False
+        append_qsgw_cube_slab_h5(
+            sigma_omega_h5_path,
+            "sigma_xc_qsgw_kij_ev",
+            RYD_TO_EV * sigma_xc_qsgw_kij_ry,
+            star_already_selected=star_already_selected,
+            print_fn=print_fn)
+        barrier("qsgw_sigma_cube_append_sharded")
+        return True
 
     if jax.process_index() == 0:
         append_qsgw_datasets_h5(

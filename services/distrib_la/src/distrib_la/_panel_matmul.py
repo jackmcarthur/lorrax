@@ -353,6 +353,12 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
     out = (P(None, 'x', 'y'),) * 2 if partner else P(None, 'x', 'y')
     kernel = shard_map(local, mesh=mesh, in_specs=(P(None, 'x', 'y'),) * 2 + (P(),) * len(extra),
                        out_specs=out, check_vma=False)
-    options = None if compiler_options is None else dict(compiler_options)
+    if compiler_options is None and mesh_platform(mesh) == "CUDA" and p > 1 and n_panel > 1:
+        # Overlap the prefetched panel all-gathers with the local GEMMs on CUDA
+        # (remat is disabled globally; ROCm disables async collectives to avoid
+        # RCCL cross-communicator deadlock).
+        options = {"xla_gpu_enable_latency_hiding_scheduler": True}
+    else:
+        options = None if compiler_options is None else dict(compiler_options)
     return jax.jit(kernel, in_shardings=(face, face) + (rep,) * len(extra),
                    out_shardings=(face,) * n_out if partner else face, compiler_options=options)

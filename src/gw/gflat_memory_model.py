@@ -212,6 +212,32 @@ def log_mubatch_plan(plan: "MuBatchPlan", *, summary: bool = False,
                      extra=block("memory", label="resident psi" + suffix))
 
 
+def route_g_load_band_chunk(
+    n_p: int, nb: int, ns: int, psi_ngkmax: int, n_ranks: int, *,
+    tile_bytes: int = TILE_BYTES,
+) -> int:
+    """Band-chunk width for :func:`common.psi_G_store.load_parent_psi_G` on route G.
+
+    ``load_parent_psi_G`` holds the band-sharded read ``chunk`` and its
+    G-sharded ``g_chunk`` simultaneously per rank (``2 * n_p * wc * ns * Gp * 16``
+    bytes).  Setting ``band_chunk = nb`` on large-cell decks (e.g. ``nb = 9092,
+    ngk = 250k``) allocates a ``2x psi_G`` spike (~60-72 GB/GPU).  Capping the
+    live ``chunk + g_chunk`` pair at ``TILE_BYTES`` (so total staging including
+    reduce-scatter stays strictly ``<= 2 * TILE_BYTES``) bounds the transient
+    independently of device budget while leaving small decks at ``int(nb)``.
+    """
+    P_ = max(1, int(n_ranks))
+    nb_i = max(1, int(nb))
+    Gp = math.ceil(max(1, int(psi_ngkmax)) / P_)
+    per_band_staging = 2.0 * _c128(max(1, int(n_p)), 1, max(1, int(ns)), Gp)
+    fit = int(float(tile_bytes) // max(per_band_staging, 1.0))
+    if fit >= nb_i:
+        return nb_i
+    if fit >= P_:
+        return (fit // P_) * P_
+    return min(nb_i, P_)
+
+
 def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
                       psi_ngkmax: int, fit_nb: int, n_col: int, n_s: int,
                       budget_gb: float,
@@ -353,13 +379,14 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
     b_top = math.ceil(mu / P_) * P_
     # The batch, at one plane per group (the smallest plane stage): the widest
     # b whose working set, the whole plane axis in one block, fits the fixed
-    # tile ceiling min(M_f - psi_bytes, 2*TILE_BYTES), by bisection (the working
+    # tile ceiling min(M_f - psi_bytes, 4*TILE_BYTES), by bisection (the working
     # set is monotone in b and superlinear: a slope taken at b = P..2P overshoots
-    # the target, MoS2/hBN N_mu 8160). Capping at 2*TILE_BYTES makes b, n_batch,
+    # the target, MoS2/hBN N_mu 8160). Capping at 4*TILE_BYTES keeps b, n_batch,
     # r_sub, c_out, and n_blk budget-independent across 28/31.58/40/80 GB devices
+    # without halving large-cell mu-batches (e.g. 148-atom P=16 b=192, 105 batches),
     # while stepping down cleanly on tight devices (and NEVER splitting orbits:
     # b >= b_min = P*c_orb always).
-    batch_cap = min(M_f - psi_bytes, 2.0 * float(TILE_BYTES))
+    batch_cap = min(M_f - psi_bytes, 4.0 * float(TILE_BYTES))
     fits_at = lambda c: batch_bytes(P_ * c, 1) <= batch_cap
     b = b_min
     if fits_at(c_orb):
@@ -388,7 +415,7 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
     n_pc = p_chunk(b)
     n_ch0 = -(-n_p // n_pc)
     per_g = 6.0 * _c128(Q_pad, mu, 1, shard=P_)
-    g_cap = min(0.25 * target, float(TILE_BYTES))
+    g_cap = min(0.20 * target, 8.0 * float(TILE_BYTES))
     g_tile = int(max(P_, (g_cap // max(per_g, 1.0)) // P_ * P_))
     g_tile = min(g_tile, math.ceil(N_G / P_) * P_)
     n_Gt = math.ceil(N_G / g_tile)
@@ -414,13 +441,14 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
             mu * _c128(n_p, nb, ns, 1),
         "Z store write": store_total / P_, "Z store read": store_total / P_,
     }
+    load_bc = route_g_load_band_chunk(n_p, nb, ns, psi_ngkmax, P_)
     return MuBatchPlan(
         green_tile_bytes=float(green), min_config_bytes=float(need_min),
         collectives_per_batch=2 * n_ch0,
         store_bytes=float(store), host_budget_bytes=float(host_budget),
         min_call_bytes=float(min(_c128(n_pc, nb, ns, b), 2 * _c128(n_pc, ns, b, ns, Gp))),
         min_efficient_bytes=comm_model.min_efficient_payload(P_ - 1),
-        n_vertex=n_v, route='G', source='resident', band_chunk=int(nb), k_chunk=int(nk),
+        n_vertex=n_v, route='G', source='resident', band_chunk=int(load_bc), k_chunk=int(nk),
         working_set=working_set, p_chunk=p_chunk, min_c=int(c_orb), c_out=int(c_out), n_blk=int(n_blk),
         plane_tile_bytes=float(plane_tile_bytes),
         b=int(b), n_batch=int(n_batch), r_sub=int(n_pg), row_chunk=0, n_planes=int(n_a),
