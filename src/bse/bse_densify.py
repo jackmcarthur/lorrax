@@ -325,11 +325,11 @@ def w_tile_centroid_frac(wfn, centroids_file, keep_idx, n_mu: int, *,
         receipt = f.attrs.get("centroids_charge_md5")
     if receipt is not None:
         receipt = receipt.decode() if isinstance(receipt, bytes) else str(receipt)
-        if receipt != centroid_table_md5(idx):
+        if receipt != centroid_table_md5(idx, grid, grid):
             raise ValueError(
                 f"GATE w_pair_centroids: the centroid rows of "
                 f"{centroids_file} are not the μ axis {restart_file} was "
-                f"built on (index digest {centroid_table_md5(idx)} vs "
+                f"built on (index digest {centroid_table_md5(idx, grid, grid)} vs "
                 f"receipt {receipt}); the W densifier would embed the tile "
                 f"on the wrong positions.")
     else:

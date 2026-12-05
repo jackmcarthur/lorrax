@@ -21,60 +21,30 @@ import numpy as np
 from distrib_la import hermitian_part
 from jax.sharding import NamedSharding, PartitionSpec as P
 
-
-#: Placed replicated constants by (mesh, dtype, shape, bytes): see :func:`replicated`.
-_PLACED = {}
-#: Values up to this size are placed once and reused; larger tables are placed per call.
-_PLACED_MAX_BYTES = 4096
+from common.collectives import device_put_process_local_cached
+from common.device_index import device_index
 
 
-def replicated(mesh_xy):
-    """Place a small host scalar or table replicated on the mesh (sample indices, node scales).
-
-    Every process holds the same value, so it is placed process-locally: a
-    raw ``jax.device_put`` to a multi-process sharding first all-gathers the
-    value to assert equality (``lxkit.placement``), one collective and host
-    wait per index or scale.  ``LORRAX_CHECK_REPLICA=1`` restores that check.
-
-    The values are the recipe's sample and entry indices, node scales and
-    panel offsets, the same in every round and SC map of a deck, so each
-    distinct value is placed ONCE per mesh and the device array is reused
-    (no program donates one); a value larger than ``_PLACED_MAX_BYTES`` is
-    placed per call.
-    """
-    from common.collectives import device_put_process_local
-    sharding = NamedSharding(mesh_xy, P())
-
-    def put(value):
-        a = np.asarray(value)
-        if a.nbytes > _PLACED_MAX_BYTES:
-            return device_put_process_local(value, sharding)
-        key = (mesh_xy, a.dtype.str, a.shape, a.tobytes())
-        hit = _PLACED.get(key)
-        if hit is None or hit.is_deleted():
-            hit = _PLACED[key] = device_put_process_local(value, sharding)
-        return hit
-    put.mesh = mesh_xy
-    return put
+def device_points(mesh_xy, points):
+    """Place complex frequency coordinates as replicated data on the mesh."""
+    return device_put_process_local_cached(np.asarray(points, np.complex128), NamedSharding(mesh_xy, P()))
 
 
-# Device scalar indices (compiled constants): ``common.device_index``.
-from common.device_index import device_index  # noqa: E402,F401  (re-exported)
-
-
-@lru_cache(maxsize=None)
-def _point_table(mesh_xy, points):
-    """The recipe's sample points ``z[sample_id]`` (complex128, replicated), placed once."""
-    return replicated(mesh_xy)(np.asarray(points, np.complex128))
+def _complex_point(value):
+    return complex(value["real"], value["imag"]) if isinstance(value, dict) else complex(value)
 
 
 def sample_points(mesh_xy, recipe):
-    """:func:`_point_table` of ``recipe``: every distinct sample's physical point, by sample id."""
-    ids = sorted({int(i) for i in np.asarray(recipe["distinct_id"]).reshape(-1)})
-    points = [0j] * (max(ids) + 1)
-    for sid in ids:
-        points[sid] = _sample_point(recipe, sid)
-    return _point_table(mesh_xy, tuple(complex(z) for z in points))
+    """Map each finite sample ID to its physical frequency, including repeated roles."""
+    ids = np.asarray(recipe["distinct_id"], np.int64)
+    active = ids >= 0
+    finite_ids = ids[active]
+    values = np.asarray([_complex_point(z) for z in recipe["z_ry"]], np.complex128)[active]
+    points = np.zeros(finite_ids.max(initial=-1) + 1, np.complex128)
+    points[finite_ids] = values
+    if not np.all(points[finite_ids] == values):
+        raise ValueError(_SAMPLE_ID_ERROR)
+    return device_points(mesh_xy, points)
 
 
 def _node_scale(zs, jz, scale):
@@ -89,15 +59,20 @@ def _node_scale(zs, jz, scale):
     return factor * (jnp.conj(z) if conjugate else z)
 
 
+_SAMPLE_ID_ERROR = ("GATE tangential_sample_identity: got: absent/inconsistent point; "
+                    "want: one z per distinct_id; why: roles share bank evaluations only")
+
+
 def _sample_point(recipe, sample_id):
     """Read a deduplicated physical point from the canonical role arrays."""
     rows = np.flatnonzero(np.asarray(recipe["distinct_id"]) == sample_id)
-    points = [complex(value["real"], value["imag"]) if isinstance(value, dict)
-              else complex(value) for value in recipe["z_ry"]]
-    values = np.asarray(points)[rows]
-    if not len(rows) or not np.all(values == values[0]):
-        raise ValueError("GATE tangential_sample_identity: got: absent/inconsistent point; want: one z per distinct_id; why: roles share bank evaluations only")
-    return complex(values[0])
+    if not len(rows):
+        raise ValueError(_SAMPLE_ID_ERROR)
+    points = recipe["z_ry"]
+    z = _complex_point(points[rows[0]])
+    if not all(_complex_point(points[i]) == z for i in rows):
+        raise ValueError(_SAMPLE_ID_ERROR)
+    return z
 
 
 @lru_cache(maxsize=None)
@@ -999,7 +974,7 @@ def _needs_partner(z, kind, *, ordered):
 
 
 def _sample_states(k, W, dW, j, z, kind, direction, widths, recipe, *, ordered, real, eigh_plan,
-                   column_extent, put, prepared=None, points=None, jz=None):
+                   column_extent, prepared=None, points=None, jz=None):
     """The states one fitted role of one sample contributes, before its mirrors.
 
     ``direction`` [.., n, r] is the role's selection. The state at the node
@@ -1042,7 +1017,7 @@ def _sample_states(k, W, dW, j, z, kind, direction, widths, recipe, *, ordered, 
     return states, flags, counts
 
 
-def _mirror_states(k, states, flags, z, *, W=None, dW=None, j=None, partner=None, put, points, jz):
+def _mirror_states(k, states, flags, z, *, W=None, dW=None, j=None, partner=None, mesh_xy, points, jz):
     """Ordered states X(-node) on each state's directions (W 25).
 
     They act with W_q(-conj z) = conj(W_{-q}(z)): the original state at z needs
@@ -1057,7 +1032,7 @@ def _mirror_states(k, states, flags, z, *, W=None, dW=None, j=None, partner=None
                              "needs W_q(-conj z) on the ordered route")
         xs = k.stack(*[st[1] for st in states])
         flat = k.minus_q_partner(tuple(flags))(
-            partner[0], partner[1], xs, device_index(put.mesh, 0), points, jz)
+            partner[0], partner[1], xs, device_index(mesh_xy, 0), points, jz)
         results = [(flat[2 * i], flat[2 * i + 1]) for i in range(len(states))]
         del xs
     else:
@@ -1098,7 +1073,6 @@ def line_sample_states(W, dW, recipe, *, sid, ordered, real, mesh_xy, eigh_plan,
     z = _sample_point(recipe, sid)
     if z.real == 0:
         raise ValueError(f"GATE tangential_line_panel: sample {sid} lies on the imaginary axis; it stays dense")
-    put = replicated(mesh_xy)
     q_all, values = _select(k, W, entries[:1], "line", {sid: 0}, recipe, real=real, eigh_plan=eigh_plan,
                             column_extent=column_extent, logical_n=logical_n)
     if W.ndim == 3:
@@ -1111,7 +1085,7 @@ def line_sample_states(W, dW, recipe, *, sid, ordered, real, mesh_xy, eigh_plan,
         raise ValueError(f"GATE tangential_directions: got: ranks {widths[:real]}; want: 1..{logical_n}; why: empty or padded physical direction set")
     states, flags, counts = _sample_states(k, W, dW, device_index(mesh_xy, 0), z, "line", direction, widths,
                                            recipe, ordered=ordered, real=real, eigh_plan=eigh_plan,
-                                           column_extent=column_extent, put=put,
+                                           column_extent=column_extent,
                                            points=sample_points(mesh_xy, recipe), jz=device_index(mesh_xy, sid))
     return dict(states=states, flags=flags, counts=np.asarray(widths, np.int64))
 
@@ -1119,9 +1093,8 @@ def line_sample_states(W, dW, recipe, *, sid, ordered, real, mesh_xy, eigh_plan,
 def line_sample_mirrors(line, partner, recipe, *, sid, mesh_xy):
     """Ordered mirror states of one line sample on its stored directions (``_mirror_states``)."""
     k = _round_kernels(mesh_xy, "face" if is_face_stack(partner[0]) else "batch")
-    put = replicated(mesh_xy)
     return _mirror_states(k, line["states"], line["flags"], _sample_point(recipe, sid),
-                          partner=partner, put=put, points=sample_points(mesh_xy, recipe),
+                          partner=partner, mesh_xy=mesh_xy, points=sample_points(mesh_xy, recipe),
                           jz=device_index(mesh_xy, sid))
 
 
@@ -1411,7 +1384,6 @@ def select_round_states(samples, recipe, *, sample_ids, real, mesh_xy, eigh_plan
     entries = _role_entries(recipe)
     if any(sid not in index and sid not in line_states for sid, _ in entries):
         raise ValueError("GATE tangential_sample_identity: a fitted sample is neither dense nor a stored line sample")
-    put = replicated(mesh_xy)
     points = sample_points(mesh_xy, recipe)
     kinds = {kind: [(sid, label) for sid, label in entries
                     if sid not in line_states and label.split(":", 1)[0] == kind]
@@ -1421,7 +1393,7 @@ def select_round_states(samples, recipe, *, sample_ids, real, mesh_xy, eigh_plan
                 for kind in kinds if kinds[kind]}
     prepared = _prepare_partners(k, W, dW, recipe, kinds, selected, index, real=real, ordered=ordered,
                                  eigh_plan=eigh_plan, column_extent=column_extent,
-                                 logical_n=logical_n, put=put, line_states=line_states, points=points)
+                                 logical_n=logical_n, mesh_xy=mesh_xy, line_states=line_states, points=points)
     states, counts, records, mirrors, mirror_counts, mirror_records = [], [], [], [], [], []
     for sid in (int(i) for i in recipe["fit_ids"]):
         labels = [label for s, label in entries if s == sid]
@@ -1448,7 +1420,7 @@ def select_round_states(samples, recipe, *, sample_ids, real, mesh_xy, eigh_plan
                     raise ValueError(f"GATE tangential_directions: got: ranks {widths[:real]}; want: 1..{logical_n}; why: empty or padded physical direction set")
                 new, flags, new_counts = _sample_states(
                     k, W, dW, j, z, kind, direction, widths, recipe, ordered=ordered, real=real,
-                    eigh_plan=eigh_plan, column_extent=column_extent, put=put,
+                    eigh_plan=eigh_plan, column_extent=column_extent,
                     prepared=prepared.get((kind, e)), points=points, jz=jz)
                 sample_states += new
                 sample_flags += flags
@@ -1458,7 +1430,7 @@ def select_round_states(samples, recipe, *, sample_ids, real, mesh_xy, eigh_plan
         counts += sample_counts
         records += sample_records
         if ordered and sample_states:
-            mirrors += _mirror_states(k, sample_states, sample_flags, z, W=W, dW=dW, j=j, put=put,
+            mirrors += _mirror_states(k, sample_states, sample_flags, z, W=W, dW=dW, j=j, mesh_xy=mesh_xy,
                                       points=points, jz=jz)
             mirror_counts += sample_counts
             mirror_records += sample_records
@@ -1471,7 +1443,7 @@ def select_round_states(samples, recipe, *, sample_ids, real, mesh_xy, eigh_plan
 
 
 def _prepare_partners(k, W, dW, recipe, kinds, selected, index, *, real, ordered, eigh_plan,
-                      column_extent, logical_n, put, line_states, points):
+                      column_extent, logical_n, mesh_xy, line_states, points):
     """Every partner-taking role's original state and partner directions, for the whole round.
 
     The roles are independent (each reads its own sample of W), so their partner
@@ -1480,7 +1452,7 @@ def _prepare_partners(k, W, dW, recipe, kinds, selected, index, *, real, ordered
     original states are those :func:`_sample_states` forms (same programs, same
     operands). Returns ``{(kind, entry): (state, (directions, widths))}``.
     """
-    jobs, mesh_xy = [], put.mesh
+    jobs = []
     for sid in (int(i) for i in recipe["fit_ids"]):
         if sid in line_states:
             continue

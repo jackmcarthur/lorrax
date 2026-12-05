@@ -103,6 +103,7 @@ nav:
       - Non-Hermitian GN-PPM: theory/gn-ppm-nonhermitian.md
       - Multipole frequency integration (MPA): theory/THEORY_mpa_implementation.md
       - Tangential screened interaction: theory/tangential-w-model.md
+      - Quasiparticle-window screening: theory/quasiparticle-window-screening.md
       - The Sigma(omega) quadrature problem: theory/sigma-quadrature-problem.md
       - Sigma_c band extrapolation: theory/band-extrapolation.md
       - On-shell Sigma_c: theory/sigma-on-shell.md

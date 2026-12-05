@@ -98,12 +98,19 @@ The surface
     integer labels, the exact intersection of two native uniform grids, and
     the IBZ reduction (derive-IBZ and anchored-IBZ branches).
 ``real_space_action_tables`` / ``orbit_images`` / ``canonicalize_orbit`` /
-``unfold_orbit_unique_with_id`` / ``centroid_source_map_and_wrap`` /
+``centroid_source_map_and_wrap`` /
 ``fft_grid_pullback_perm`` / ``recover_atomic_space_group`` /
 ``recover_symmorphic_density_point_group``
     Real space: the FFT-grid permutation tables the ISDF centroids and
     the ρ symmetrisation ride on, and the holohedry recovery for decks
     whose header symmetry list is a subset of the true point group.
+``lattice_integer_action`` / ``require_invariant_lattice`` /
+``invariant_lattice`` / ``unfold_orbits_on_lattice`` /
+``lattice_orbit_structure`` / ``snap_representatives_to_lattice`` /
+``rows_on_lattice``
+    The exact integer action on rows of a lattice ``(M1, M2, M3)`` (the
+    FFT box or a centroid lattice): one test of invariance, one unfold,
+    the orbit structure with its site symmetry.  Host NumPy only.
 ``write_qirr_tensor`` / ``read_tensor`` / ``read_tables`` /
 ``allocate_qirr_placeholder`` / ``QirrTables`` / ``QirrHeader``
     q_irr restart tensors: the PRE-UNFOLD wedge on disk with the tables
@@ -273,6 +280,17 @@ from symmetry_maps.qirr_store import (
     validate_qirr_tables,
     write_qirr_tensor,
 )
+from symmetry_maps.lattice_rows import (
+    FINE_LATTICE_EXTENT,
+    LATTICE_TAU_STEP_TOL,
+    invariant_lattice,
+    lattice_integer_action,
+    lattice_orbit_structure,
+    require_invariant_lattice,
+    rows_on_lattice,
+    snap_representatives_to_lattice,
+    unfold_orbits_on_lattice,
+)
 from symmetry_maps.orbit_syms import (
     lattice_grid_point_group,
     CLOSURE_TOL_DEFAULT,
@@ -294,7 +312,6 @@ from symmetry_maps.orbit_syms import (
     recover_atomic_space_group,
     recover_symmorphic_density_point_group,
     resolve_qgrid_symmetry,
-    unfold_orbit_unique_with_id,
     verify_centroid_orbit_closure,
 )
 from symmetry_maps.orbit_syms import (        # noqa: F401  (compat surface)
@@ -366,7 +383,7 @@ __all__ = [
     "tau_phase_row", "tau_phase_row_jax", "unfold_reciprocal_carriers",
     # real-space orbits
     "real_space_action_tables", "lattice_grid_point_group", "orbit_images", "canonicalize_orbit",
-    "unfold_orbit_unique_with_id", "centroid_source_map_and_wrap",
+    "centroid_source_map_and_wrap",
     "permutation_orbit_labels",
     "fft_grid_pullback_perm", "grid_point_image_perm",
     "PolarFFTFieldProjection", "project_polar_fft_field",
@@ -374,6 +391,11 @@ __all__ = [
     "snap_to_grid_and_split_wrap",
     "recover_atomic_space_group",
     "recover_symmorphic_density_point_group",
+    # exact integer action on rows of a lattice (the FFT box or a centroid lattice)
+    "lattice_integer_action", "require_invariant_lattice", "invariant_lattice",
+    "unfold_orbits_on_lattice", "lattice_orbit_structure",
+    "snap_representatives_to_lattice", "rows_on_lattice",
+    "LATTICE_TAU_STEP_TOL", "FINE_LATTICE_EXTENT",
     # orbit closure: the measurement, its verdict, its tolerance
     "verify_centroid_orbit_closure", "CentroidClosureVerdict",
     "CLOSURE_TOL_DEFAULT",

@@ -860,12 +860,12 @@ def forget_resident_bispinor_v(path):
     _RESIDENT_V.pop(os.path.abspath(os.fspath(path)), None)
 
 
-def _bispinor_ibz(sym, centroid_idx, kgrid, fft_grid, context):
+def _bispinor_ibz(sym, centroid_idx, kgrid, lattice, context):
     from .v_q_g_flat import _resolve_ibz_q_list
     if sym is None:
         raise ValueError("Bispinor V requires q-IBZ storage; rerun with symmetry enabled.")
     use_ibz = _resolve_ibz_q_list(
-        sym=sym, centroid_indices=centroid_idx, kgrid=kgrid, fft_grid=fft_grid,
+        sym=sym, centroid_indices=centroid_idx, kgrid=kgrid, lattice=lattice,
         context=context, return_resolution=True)[6]
     if not use_ibz:
         raise ValueError("Bispinor V requires two orbit-closed centroid families.")
@@ -900,6 +900,7 @@ def compute_bispinor_cc_tile(
     results = _compute_V_q_g_flat_tiles(
         [spec], kgrid=kgrid, fft_grid=fft_grid, mesh_xy=mesh_xy,
         g_chunk=g_chunk, sym=sym, centroid_indices=centroid_C_idx,
+        centroid_lattice=fft_grid,
         qgrid_policy=_bispinor_qgrid_policy(sym=sym, kgrid=kgrid),
         verbose=verbose)
     return ParkedVTiles(results, capture="V_qmunu", what="the CC tile",
@@ -941,6 +942,7 @@ def compute_bispinor_tt_tiles(
     results = _compute_V_q_g_flat_tiles(
         specs, kgrid=kgrid, fft_grid=fft_grid, mesh_xy=mesh_xy,
         g_chunk=g_chunk, sym=sym, centroid_indices=centroid_T_idx,
+        centroid_lattice=fft_grid,
         qgrid_policy=_bispinor_qgrid_policy(sym=sym, kgrid=kgrid),
         verbose=verbose)
     results = _cartesian_tt_results(results, current_basis_rows)
@@ -1027,10 +1029,10 @@ def compute_V_q_bispinor_g_flat_to_h5(
     if not use_ibz or sym is None:
         raise ValueError("Bispinor V requires q-IBZ storage; rerun with symmetry enabled.")
     _ibz_C = _resolve_ibz_q_list(
-        sym=sym, centroid_indices=centroid_C_idx, kgrid=kgrid, fft_grid=fft_grid,
+        sym=sym, centroid_indices=centroid_C_idx, kgrid=kgrid, lattice=fft_grid,
         context="bispinor charge V", return_resolution=True)
     _ibz_T = _resolve_ibz_q_list(
-        sym=sym, centroid_indices=centroid_T_idx, kgrid=kgrid, fft_grid=fft_grid,
+        sym=sym, centroid_indices=centroid_T_idx, kgrid=kgrid, lattice=fft_grid,
         context="bispinor current V", return_resolution=True)
     _use_ibz_C, _use_ibz_T = _ibz_C[6], _ibz_T[6]
     if not (_use_ibz_C and _use_ibz_T):
@@ -1090,6 +1092,7 @@ def compute_V_q_bispinor_g_flat_to_h5(
                 sym=sym if use_ibz else None,
                 centroid_indices=((centroid_C_idx if is_CC_group else centroid_T_idx)
                                   if use_ibz else None),
+                centroid_lattice=fft_grid,
                 qgrid_policy=qgrid_policy,
                 verbose=verbose,
             )

@@ -43,14 +43,15 @@ def main():
     sym = SymMaps(wfn)
     indices = np.zeros((logical, 3), np.int32); indices[:, 0] = np.arange(logical)
     layout = build_square_grouped_shard_layout([0] * 9 + [1] * 2 + [2] * 2, (2, 2))
-    basis = PackedCentroidBasis(mesh, layout, indices, int(padded_mu_extent(logical, mesh)))
+    basis = PackedCentroidBasis(mesh, layout, indices, int(padded_mu_extent(logical, mesh)),
+                                grid)
     assert not basis.is_identity and np.any(~basis.active_mask)
     meta = SimpleNamespace(nkx=59, nky=1, nkz=1, nk_tot=nq, nspinor=2,
         nspinor_wfnfile=2, nspin=1, n_rmu=logical, n_rmu_padded=basis.n_packed,
         mu_basis=basis, fft_grid=(16, 1, 1), cell_volume=64.)
     ledger = CapacityLedger(meta, mesh_xy=mesh, device_budget_bytes=int(device_budget_bytes()))
     ledger.live_stages = (); meta.tangential_capacity = ledger
-    tables = _tangential_tables(meta, sym, indices)
+    tables = _tangential_tables(meta, sym, indices, meta.fft_grid)
     assert len(tables['q_irr_full_idx']) == nq
     z = np.asarray([.1 + .02 * s + .2j for s in range(32)]
                    + [.5j, 1j, 2j, 3j, .35 + .2j, .55 + .2j, .7j, 1.4j], complex)

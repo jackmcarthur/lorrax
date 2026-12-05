@@ -108,6 +108,32 @@ or response arrays, and none certifies W or Σ accuracy.
   (the pin of `analytic_box_rule`): the pencil's QR,
   SVD and least squares pick different times at different thread counts, and
   the tangential W poles inherit them.
+* The compact scalar charge bank can share a Gaussian time rule across a
+  failed group. The first group accepted along the tree's low-frequency
+  branch sets the maximum number of simultaneous frequencies for this
+  alternative. Both orientations can share a real-time integral. A strictly
+  decaying reverse branch can instead use imaginary time within the
+  occupation envelope. A bound on the omitted tail and polynomial quadrature
+  error covers the full transition interval for η times the value error and
+  η³ times the slope error. If both branches fit the existing 384 time
+  slots, the bank also prices the two halves. A cheaper split exposes distinct
+  time scales. Each half containing several sites can then try its native fit
+  and keep the shorter rule. A final Gaussian group longer than one pencil
+  (192 times) also supplies candidate times for the shared fit below. Its
+  Gaussian orders are recorded only if the original weights are used.
+  When the original frequency budget constrains a wider gapped line and all
+  sample rows fit, the bank first tries a single Gaussian packet for the
+  full off-axis line. Two long Gauss–Laguerre times on the 45-degree contour
+  supplement it for the imaginary samples. The combined rule must fit one
+  192-node pencil and pass the same independent value, slope and
+  coefficient-mass checks. Smaller allocations and rejected proposals use the
+  ordinary packet planner. A held rule keeps its nodes if evaluation batches shrink.
+  For a set of accepted pencil times, the automatic compact bank fits the
+  values and slopes together on a common energy grid. Pivoted QR ranks the
+  times by their largest contribution to any requested response. The reduced
+  set must pass the original value, slope and coefficient-mass tests at all
+  frequencies. A rejected reduction retains the original rule. A previously
+  held set of times is tried before a new pencil is constructed.
 * **`ResponseGroupTree(lo_ry, hi_ry, z_ry, *, rel_tol=1e-8, previous=None,
   decay_rate=0)`** (the same build, one node at a time). Nodes are tuples of
   sample indices; `children(node)` gives the two halves, `tried(node)` is False

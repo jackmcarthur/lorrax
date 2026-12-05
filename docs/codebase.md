@@ -212,9 +212,13 @@ else.
 | `charge_density.py` | Averages a grid field over the space group (`symmetrize_on_grid`). |
 | `distribution.py` | Distributes centroid work and selected points. |
 | `kmeans_cli.py` | Command-line entry point for centroid generation. |
-| `kmeans_isdf.py` | Implements centroid selection and refinement. |
+| `kmeans_isdf.py` | Density-weighted periodic k-means (Lloyd) of the selection. |
 | `kmeans_plot.py` | Produces centroid diagnostics and plots. |
 | `production_output.py` | Writes centroid-production reports and provenance. |
+| `refine_descent.py` | `--refine coulomb`: L-BFGS of an orbit-closed set in its reduced orbit variables, rows on the fine lattice. |
+| `refine_objective.py` | `--refine coulomb`: the Coulomb placement objective J and its gradient, one mesh program. |
+| `refine_probes.py` | `--refine coulomb`: Coulomb-coloured probes projected onto the pair densities on the mesh. |
+| `refine_stage.py` | `--refine coulomb`: the stage (the run's Coulomb kernel, q stars, refusals, closure verdict, receipt). |
 | `sampling_metric.py` | Resolves stored-k sampling weights and quadrature tables. |
 | `sketch_select.py` | Prunes the candidate pool by orbit-blocked QRCP on a Gaussian sketch of the q = 0 pair matrix. |
 

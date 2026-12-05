@@ -80,6 +80,10 @@ class ZetaFileProbe:
         Its ``shape[0]`` is the HEADER's centroid count and its values
         are flat FFT-box indices, so a caller can check both the count
         and the grid they were built on.
+    centroid_lattice
+        ``isdf_header/centroids`` attribute ``centroid_lattice`` as three
+        ints, or ``None``: the rows index that lattice instead of the FFT
+        box.  A caller that reads rows as box cells refuses when it is set.
     """
 
     exists: bool
@@ -89,6 +93,7 @@ class ZetaFileProbe:
     mu_extent: int | None
     zeta_done: bool | None
     r_mu_fft_idx: np.ndarray | None
+    centroid_lattice: tuple | None = None
 
 
 #: The probe's bound on a transiently short size view; the same number as
@@ -152,6 +157,7 @@ def probe_zeta_file(path: str | Path) -> ZetaFileProbe:
     mu_extent: int | None = None
     zeta_done: bool | None = None
     r_mu: np.ndarray | None = None
+    lattice: tuple | None = None
     try:
         with _open_settled(p) as f:
             for _name, _mu_axis in _ZETA_DATASETS:
@@ -167,6 +173,9 @@ def probe_zeta_file(path: str | Path) -> ZetaFileProbe:
                 cent = hdr.get("centroids/r_mu_fft_idx")
                 if cent is not None:
                     r_mu = np.asarray(cent, dtype=np.int64)
+                    recorded = hdr["centroids"].attrs.get("centroid_lattice")
+                    if recorded is not None:
+                        lattice = tuple(int(v) for v in np.asarray(recorded).reshape(3))
     except Exception as exc:                                # noqa: BLE001
         # Everything: OSError from a non-HDF5 or truncated file, KeyError
         # from a half-written group, IsADirectoryError, a native h5py
@@ -175,4 +184,4 @@ def probe_zeta_file(path: str | Path) -> ZetaFileProbe:
         return ZetaFileProbe(True, False, f"{type(exc).__name__}: {exc}",
                              None, None, None, None)
 
-    return ZetaFileProbe(True, True, None, name, mu_extent, zeta_done, r_mu)
+    return ZetaFileProbe(True, True, None, name, mu_extent, zeta_done, r_mu, lattice)

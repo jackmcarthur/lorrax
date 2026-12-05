@@ -108,7 +108,7 @@ def _local_batch_plan(eigh, mesh):
 
 
 def _reduce_even_local_batch(pencil, active_columns, *, mesh, gates, keep_budget, rounding,
-                             local_carrier):
+                             local_carrier, density_gram=False):
     """Run even tangential reduction rank-locally via 1 all_to_all in and 1 all_to_all out."""
     from jax import shard_map
     from jax.sharding import PartitionSpec as P
@@ -148,6 +148,7 @@ def _reduce_even_local_batch(pencil, active_columns, *, mesh, gates, keep_budget
             eigh=_local_eigh, matmul=_local_matmul, gates=gates,
             keep_budget=keep_budget, rounding=r_loc,
             matrix_sharding=None, carrier=local_carrier,
+            density_gram=density_gram,
         )
         b_face = _b2f_tile(b_loc, px, py)
         coeff_face = _b2f_tile(coeff_loc, px, py)
@@ -173,7 +174,8 @@ def _reduce_even_local_batch(pencil, active_columns, *, mesh, gates, keep_budget
 
 
 def _reduce_ordered_local_batch(pencil, active_columns, *, mesh, gates, keep_budget,
-                                retain_span, gram_keep, local_carrier):
+                                retain_span, gram_keep, local_carrier,
+                                density_gram=False):
     """Run ordered tangential reduction rank-locally via 1 all_to_all in and 1 all_to_all out."""
     from jax import shard_map
     from jax.sharding import PartitionSpec as P
@@ -215,6 +217,7 @@ def _reduce_ordered_local_batch(pencil, active_columns, *, mesh, gates, keep_bud
             eigh=_local_eigh, matmul=_local_matmul, gates=gates,
             keep_budget=keep_budget, retain_span=retain_span,
             matrix_sharding=None, gram_keep=gram_keep, carrier=local_carrier,
+            density_gram=density_gram,
         )
         (b_loc, poles_loc, pos_loc), (c_loc, mu_loc, ret_loc), diag_loc = reduced[:3]
         gather = lambda x: jax.lax.all_gather(x, ("x", "y"), axis=0, tiled=True)
@@ -276,7 +279,7 @@ def _face_diagonal_real(a, matrix_sharding=None):
                      out_specs=P(), check_vma=False)(a)
 
 
-def _metric_inverse_root(metric, *, matmul, tolerance, matrix_sharding=None):
+def _metric_inverse_root(metric, *, matmul, tolerance, matrix_sharding=None, reference_side=None):
     """Correct a dimensionless Hermitian metric by coupled Newton–Schulz.
 
     ``metric`` is [b,R,R], complex128 in the caller's face layout. Products
@@ -285,7 +288,9 @@ def _metric_inverse_root(metric, *, matmul, tolerance, matrix_sharding=None):
     The initial infinity norm bounds the spectral error. For radius d<1,
     d_next <= d**2*(3+d)/4 <= d**2; choose the entire iteration count from
     that initial bound, never from an on-device residual convergence test.
-    The returned diagnostics include the measured ZAZ-I residual and guard.
+    The ZAZ-I residual is relative to the Frobenius norm of the identity.
+    For a compact reciprocal metric, ``reference_side`` includes omitted
+    exact identity rows, preserving the full pencil's residual gate.
     """
     identity = _matrix_layout(diagonal_like(jnp.ones(metric.shape[:1] + metric.shape[-1:]), metric), matrix_sharding)
     radius = jnp.max(jnp.sum(jnp.abs(identity - metric), axis=-1), axis=-1)
@@ -308,7 +313,7 @@ def _metric_inverse_root(metric, *, matmul, tolerance, matrix_sharding=None):
     _, correction = jax.lax.fori_loop(0, iterations, step, (metric, identity))
     residual = matmul(correction, matmul(metric, correction)) - identity
     absolute = jnp.linalg.norm(residual, axis=(-2, -1))
-    relative = absolute / jnp.sqrt(metric.shape[-1])
+    relative = absolute / jnp.sqrt(metric.shape[-1] if reference_side is None else reference_side)
     diagnostics = {
         "metric_initial_infinity_norm": radius,
         "metric_inverse_root_iterations": jnp.full(radius.shape, iterations),
@@ -423,9 +428,9 @@ def _within_budget(gamma, budget):
     """The largest ``budget`` entries of each ascending spectrum row (all when None),
     closed downward over the edge multiplet: an entry tied to its neighbour below
     the cut (the direction selection's relative multiplet tolerance, or within
-    the eigensolver's R u gamma_max) leaves with it.  The kept span then never
-    depends on the eigenbasis a solver route chose inside a degenerate multiplet,
-    and K <= budget, so every carrier sized on the budget still holds it."""
+    the eigensolver's R u gamma_max) leaves with it. If that would drop the
+    entire retained range, the index cut stays and the basis inside that
+    unresolved leading multiplet can depend on the solver. K <= budget."""
     side = gamma.shape[-1]
     if budget is None or int(budget) >= side:
         return True
@@ -462,8 +467,100 @@ def _validity_floor(scale, rounding, output_norm, largest, *, gates, matrix_shar
     return jnp.maximum(fixed, factor * bound + scale.shape[-1] * _UNIT_ROUNDOFF * jnp.maximum(largest, 0))
 
 
+def face_ritz_carrier(mesh, keep_budget):
+    """Columns of a face pencil's kept span: the pole budget, per-rank tile on the extent ladder.
+
+    The local round solves its kept span on at most ``keep_budget`` columns
+    (``reduce_round``); the face solves it on this carrier, so its retained
+    metric and Ritz eigensolve run at the budget's side (twice it for the ordered Ritz solve). The keep cut
+    retains at most ``keep_budget`` directions, so no kept column is ever cut.
+    The per-rank tile sits on ``runtime.padding.ladder_extent`` (a multiple of
+    a power of two, at most 12.5 % padding): cuSOLVERMp's block edge is the
+    largest divisor of n/p up to 256, and the budget rounded only to the mesh
+    can give a prime n/p (Fe 4^3 on 2x2: 778/2 = 389, block 1, and the face
+    reduction ran 12x slower). CrI3 24x24 on 8x8: 5991 -> 6144, tile 768.
+    No budget (the relaxed tier) gives None: the face solves the whole side.
+    """
+    import math
+    from runtime.padding import ladder_extent
+    if keep_budget is None:
+        return None
+    divisor = math.lcm(int(mesh.shape['x']), int(mesh.shape['y']))
+    return divisor * ladder_extent(-(-max(1, int(keep_budget)) // divisor))
+
+
+def _multiplet_traces(node, strength, live, *quantities):
+    """Sum column norms over contiguous singular multiplets in physical column order."""
+    from gw.tangential_recipe import shared_real_pole_v1_r3b
+    tolerance = shared_real_pole_v1_r3b["multiplet_relative_tolerance"]
+    same = (live[1:] & live[:-1] & (node[1:] == node[:-1]) &
+            (abs(strength[1:] - strength[:-1]) <= tolerance*jnp.maximum(strength[1:], strength[:-1])))
+    first = jnp.concatenate((jnp.ones(1, jnp.int32), (~same).astype(jnp.int32)))
+    group = jnp.cumsum(first) - 1
+    return jax.ops.segment_sum(jnp.stack((live, *quantities), axis=-1),
+                               group, num_segments=node.size)[group].T
+
+
+def _phase_charge_power(gram, hamiltonian, charge, node, live):
+    """Squared output of a Hermite state after each measured resolvent phase (W 8.2).
+
+    One parent: G=X.H X and H=X.H T X [R,R] in the local or face layout,
+    charge=||CX_j||, node=s_j in Ry², and live [R]. At a complex node a the
+    measured incident Q rows are orthogonal. Replacing their output by
+    Q.H C (T-a)/(T-conj(a)) X changes the squared norm for each row i by
+    4 Im(a) Im(G_ij conj(H_ij)) / ||Q_i||². Average by sites, not columns.
+    """
+    # The positive line acts on unit right singular vectors. Its conjugate
+    # acts on WQ, whose squared norm equals ||W.H WQ|| for each singular vector.
+    incident_norm2 = jnp.where(node.imag < 0, charge, 1.)
+    measured = live & jnp.isfinite(node) & (node.imag != 0) & (incident_norm2 > 0)
+    # Packed per-site panels have a physical prefix and may contain inert columns.
+    # Compare with the preceding measured row, skipping any intervening padding.
+    col = jnp.arange(node.size, dtype=jnp.int32)
+    last = jax.lax.cummax(jnp.where(measured, col, -1), axis=0)
+    previous = jnp.concatenate((jnp.full((1,), -1, dtype=col.dtype), last[:-1]))
+    first = (previous < 0) | (node != node[jnp.maximum(previous, 0)])
+    count = jnp.maximum(1, jnp.sum(measured & first))
+    weight = jnp.where(measured, 4 * node.imag / jnp.where(measured, incident_norm2, 1.), 0.) / count
+    # Two row contractions of the existing G and H. Each face reduces along
+    # its sharded row axis; no additional matrix product or excitation basis.
+    def contract(left, right):
+        return jnp.sum(jnp.where(measured[:, None], weight[:, None] * left * right, 0.), axis=0)
+    im_re = contract(gram.imag, hamiltonian.real)
+    re_im = contract(gram.real, hamiltonian.imag)
+    power = charge**2 + (im_re - re_im)
+    # Only a rounding-sized negative squared norm can be zeroed. Larger defects
+    # propagate to the existing native Gram-validity check.
+    tolerance = 32 * jnp.finfo(power.dtype).eps * node.size * (charge**2 + abs(im_re) + abs(re_im))
+    return jnp.where(live, jnp.where(power >= -tolerance, jnp.maximum(0., power), jnp.nan), 0.)
+
+
+def _density_gram_scale(gram, hamiltonian, diagonal, output_norm, points, active):
+    """Reciprocal Hermite column scales from the phase-averaged charge (W 8.2).
+
+    G,H [b,R,R] remain in the pencil layout. The [b,R] scales are constant
+    within each measured singular multiplet, with total Gram trace equal to
+    the number of active columns. Finite points [b,F] omit the infinity block.
+    """
+    side = diagonal.shape[-1]
+    points = jnp.pad(points, ((0, 0), (0, side-points.shape[-1])), constant_values=jnp.inf)
+
+    def parent(g, h, norm2, charge, node, live):
+        observed = _phase_charge_power(g, h, charge, node, live)
+        singular = jnp.where(node.imag < 0, jnp.sqrt(charge), charge)
+        count, trace, strength = _multiplet_traces(node, singular, live, norm2, observed)
+        safe = jnp.where(trace > 0, trace, 1.)
+        unit_scale = jnp.sqrt(count) / jnp.sqrt(safe)
+        weight = jnp.where(live, strength / safe, 0.)
+        mean = jnp.sum(weight * norm2 * unit_scale**2) / jnp.maximum(1, live.sum())
+        relative = weight / jnp.where(mean == 0., 1., mean)
+        return unit_scale * jnp.sqrt(jnp.where(mean == 0., 1., relative))
+
+    return jax.vmap(parent)(gram, hamiltonian, diagonal, output_norm, points, active)
+
+
 def reduce_tangential_pencil(pencil, active_columns, *, eigh, matmul, gates, keep_budget=None,
-                              rounding=None, matrix_sharding=None, carrier=None):
+                              rounding=None, matrix_sharding=None, carrier=None, density_gram=False):
     """Equilibrate the Gram matrix and compute its corrected Ritz model.
 
     Parameters
@@ -488,21 +585,23 @@ def reduce_tangential_pencil(pencil, active_columns, *, eigh, matmul, gates, kee
         ``points`` [b,F] (s), ``derivative_norm`` [b,F] and ``rows`` (n) of the
         finite columns, for the Gram validity floor (``gram_rounding_floor``).
         Without it (direct unit calls) the floor is the legacy fixed row.
+    matrix_sharding : NamedSharding, optional
+        P(None, 'x', 'y') for a face pencil. The local round owns whole matrices.
     carrier : int, optional
-        Kept-span width for face-sharded pencils (``face_ritz_carrier``); on a
-        local pencil defaults to ``keep_budget`` when given.
+        Static retained width K, capped at R. A budgeted local solve defaults
+        to the budget, a face to ``face_ritz_carrier``. One inert column (one
+        face tile per rank) suffices for a zero budget.
 
     Returns
     -------
     model : tuple
-        b [parent,n,W], poles2 [parent,W], active [parent,W], where W <= R is
-        the kept-span width. Inactive poles use 1 Ry**2.
+        b [parent,n,K], poles2 [parent,K], active [parent,K]. Inactive poles use 1 Ry**2.
         Columns have not yet been compacted into the active prefix.
     diagnostics : mapping
         Device-resident predicates and scalars. Caller evaluates all ranks'
         reductions before formatting and refuses failed predicates.
     coefficients : array
-        [b,R,W] physical Ritz coefficient map Y, including equilibration and
+        [b,R,K] physical Ritz coefficient map Y, including equilibration and
         rotation: b=O_original Y and Y.H G_original Y=diag(active).
         Returned for retained-space diagnostics, never a frozen SC basis.
     """
@@ -537,6 +636,7 @@ def reduce_tangential_pencil(pencil, active_columns, *, eigh, matmul, gates, kee
                         pencil, active_columns, mesh=mesh, gates=gates,
                         keep_budget=keep_budget, rounding=rounding,
                         local_carrier=local_carrier,
+                        density_gram=density_gram,
                     )
     # Raw column norms, before equilibration: the rounding floor's |O_a|.
     output_norm = None if rounding is None else jnp.linalg.norm(output, axis=-2)
@@ -548,6 +648,8 @@ def reduce_tangential_pencil(pencil, active_columns, *, eigh, matmul, gates, kee
     # diagonal_ok is a compulsory refusal predicate, never a diagonal floor.
     scale = jnp.where(active_columns,
                       1 / jnp.sqrt(jnp.where(diagonal > 0, diagonal, 1)), 0)
+    if density_gram:
+        scale = _density_gram_scale(g, h, diagonal, output_norm, rounding["points"], active_columns)
     g = scale[:, :, None] * g * scale[:, None, :]
     h = scale[:, :, None] * h * scale[:, None, :]
     output = output * scale[:, None, :]
@@ -563,24 +665,29 @@ def reduce_tangential_pencil(pencil, active_columns, *, eigh, matmul, gates, kee
     keep = gamma > gates["normalized_gram_keep"]["threshold"] * largest[:, None]
     keep = keep & (largest[:, None] > 0) & _within_budget(gamma, keep_budget)
     count = jnp.sum(keep, axis=-1, dtype=jnp.int64)
-    # Budget-excluded leading columns are identically zero; slice u down to the
-    # kept-span width (matching keep_stage on the ordered route) before all
-    # post-Gram GEMMs and the second eigh.
-    width = int(gamma.shape[-1])
-    if keep_budget is not None and (matrix_sharding is None or carrier is not None):
-        width = min(width, max(1, int(keep_budget if carrier is None else carrier)))
+    # The keep cut and multiplet decision use the entire ascending spectrum.
+    # Only its suffix can carry weight, and every parent uses the same width.
+    side = gamma.shape[-1]
+    width = side
+    if keep_budget is not None:
+        if int(keep_budget) < 0:
+            raise ValueError("a tangential pole budget must be nonnegative")
+        if carrier is None:
+            carrier = (keep_budget if matrix_sharding is None else
+                       face_ritz_carrier(matrix_sharding.mesh, keep_budget))
+        width = min(side, max(1, int(carrier)))
+        if width < min(side, int(keep_budget)):
+            raise ValueError("the reciprocal Ritz carrier must hold the full pole budget")
     kept, values = keep[:, -width:], gamma[:, -width:]
-    z = _matrix_layout(
-        u[..., -width:] * (kept / jnp.sqrt(jnp.where(kept, values, 1)))[:, None, :],
-        matrix_sharding)
+    z = _matrix_layout(u[..., -width:] * (kept / jnp.sqrt(jnp.where(kept, values, 1)))[:, None, :],
+                       matrix_sharding)
     del u
 
     metric = matmul(z, matmul(g, z), transa="C")
     null_identity = diagonal_like(~kept, metric)
     correction, metric_ok, metric_diagnostics = _metric_inverse_root(
-        hermitian_part(metric) + null_identity, matmul=matmul,
-        tolerance=gates["retained_subspace_moments"]["threshold"],
-        matrix_sharding=matrix_sharding)
+        hermitian_part(metric) + null_identity, matmul=matmul, matrix_sharding=matrix_sharding,
+        tolerance=gates["retained_subspace_moments"]["threshold"], reference_side=side)
     z = matmul(z, correction) * kept[:, None, :]
     del correction
     metric = matmul(z, matmul(g, z), transa="C")
@@ -595,7 +702,7 @@ def reduce_tangential_pencil(pencil, active_columns, *, eigh, matmul, gates, kee
     # inert rows, 1-ulp perturbations: 16/400 common, 0/400 distinct; crash
     # lane pool log crash_rb_ep1).  The inert vectors are discarded either way.
     sentinel = -(jnp.linalg.norm(t, axis=(-2, -1)) + 1)
-    spread = 1 + jnp.arange(width, dtype=sentinel.dtype) / width
+    spread = 1 + jnp.arange(side - width, side, dtype=sentinel.dtype) / side
     t = t + null_identity * (sentinel[:, None] * spread[None, :])[:, None, :]
     del null_identity
     poles, rotation = eigh(t)
@@ -705,7 +812,7 @@ def _restricted_block(ww, wv, vv, matrix_sharding=None):
 
 
 def reduce_ordered_tangential_pencil(pencil, active_columns, *, eigh, matmul, gates, keep_budget=None,
-                                     retain_span=False, matrix_sharding=None, gram_keep=None, carrier=None):
+                                     retain_span=False, matrix_sharding=None, gram_keep=None, carrier=None, density_gram=False):
     """Paired-basis Ritz reduction of the particle-hole pencil.
 
     ``pencil=(G,H,O,z)`` from ``assemble_ordered_tangential_pencil`` over paired
@@ -781,8 +888,13 @@ def reduce_ordered_tangential_pencil(pencil, active_columns, *, eigh, matmul, ga
                         pencil, active_columns, mesh=mesh, gates=gates,
                         keep_budget=keep_budget, retain_span=retain_span,
                         gram_keep=gram_keep, local_carrier=local_carrier,
+                        density_gram=density_gram,
                     )
-    stage = paired_members(pencil, active_columns, gates=gates, matrix_sharding=matrix_sharding)
+    stage = paired_members(pencil, active_columns, gates=gates, matrix_sharding=matrix_sharding, density_gram=density_gram)
+    if density_gram == 'incident-2eV':
+        from gw.tangential_incident import condition_incident_gram
+        stage = condition_incident_gram(stage, pencil, active_columns, gates=gates,
+                                        matrix_sharding=matrix_sharding, eigh=eigh)
     cut = gates["normalized_gram_keep"]["threshold"] if gram_keep is None else gram_keep
     gamma, u = eigh(tile_hermitian(stage["h_vv"], matrix_sharding), cut=cut)     # checked where kept
     stage = keep_stage(stage, gamma, u, matmul=matmul, gates=gates, keep_budget=keep_budget,
@@ -803,7 +915,48 @@ def reduce_ordered_tangential_pencil(pencil, active_columns, *, eigh, matmul, ga
 # A stage takes and returns a dict of arrays; no array crosses a stage boundary
 # that the next stage does not read.
 
-def paired_members(pencil, active_columns, *, gates, matrix_sharding=None):
+def _ordered_density_scale(v_energy, w_energy, o_w, o_v, nodes, live_f, live_inf, p):
+    """Scale w=A v and v together using their outgoing densities in common units.
+
+    For a tangent multiplet I use ν²=tr(Hww_I)/tr(Hvv_I) and the squared density
+    (||Cw_I||_F²+ν²||Cv_I||_F²)/tr(Hvv_I). Both traces and both responses are
+    invariant under rotations of the multiplet. At reciprocity Cv vanishes.
+    """
+    sizes = (nodes.shape[-1], live_inf.shape[-1])
+    points = join_vectors((nodes, jnp.zeros_like(live_inf, dtype=nodes.dtype)), p)
+    live = jnp.concatenate((live_f, live_inf), axis=-1)
+    # Infinity follows the contiguous finite slots while identifying multiplets. The
+    # face's two pieces can separate a genuine multiplet at the rank boundary.
+    def logical(x):
+        return jnp.concatenate(split_vectors(x, sizes, p), axis=-1)
+
+    even_norm = jnp.linalg.norm(o_w, axis=-2)
+    odd_norm = jnp.linalg.norm(o_v, axis=-2)
+    original_norm = jnp.linalg.norm(o_w + points[:, None, :] * o_v, axis=-2)
+    # The line selector diagonalizes W†W. The original output norms are σ,
+    # the conjugate-state outputs W†WQ have norms σ². An imaginary support
+    # diagonalizes -Herm W and the infinity support selects with Herm M1.
+    strength = jnp.where(points.real != 0,
+                         jnp.where(points.imag < 0, jnp.sqrt(original_norm), original_norm), even_norm)
+    # A negative imaginary node is a rank-repair slot. Its selecting residual
+    # spectrum is absent in this pencil, so its complete measured span shares a scale.
+    strength = jnp.where((points.real == 0) & (points.imag < 0), 0., strength)
+    node = jnp.concatenate((nodes, jnp.full_like(live_inf, jnp.inf, dtype=nodes.dtype)), axis=-1)
+
+    def parent(hv, hw, even, odd, strength, node, live):
+        count, hv, hw, even, odd = _multiplet_traces(node, strength, live, hv, hw, even, odd)
+        safe = jnp.where(hv > 0, hv, 1.)
+        density = jnp.where(live, (even + jnp.maximum(hw, 0.)*odd/safe)/safe, 0.)
+        mean = jnp.sum(density)/jnp.maximum(1, jnp.sum(live))
+        relative = density/jnp.where(mean > 0, mean, 1.)
+        return jnp.sqrt(count/safe * jnp.where(mean > 0, (1.+relative)/2., 1.))
+
+    scale = jax.vmap(parent)(logical(v_energy), logical(w_energy), logical(even_norm**2),
+                             logical(odd_norm**2), logical(strength), node, live)
+    return join_vectors((scale[:, :sizes[0]], scale[:, sizes[0]:]), p)
+
+
+def paired_members(pencil, active_columns, *, gates, matrix_sharding=None, density_gram=False):
     """Stage 1: the paired-basis members of (G, H, O), equilibrated; ``h_vv`` goes to the first eigh."""
     g, h, output, points = pencil
     side, finite = int(g.shape[-1]), int(points.shape[-1])
@@ -829,6 +982,9 @@ def paired_members(pencil, active_columns, *, gates, matrix_sharding=None):
     diagonal = _face_diagonal_real(h_vv, matrix_sharding)
     diagonal_ok = jnp.all(jnp.where(active, jnp.isfinite(diagonal) & (diagonal > 0), diagonal == 0), axis=-1)
     scale = jnp.where(active, 1 / jnp.sqrt(jnp.where(diagonal > 0, diagonal, 1)), 0)
+    if density_gram:
+        w_energy = _face_diagonal_real(h_ww, matrix_sharding)
+        scale = _ordered_density_scale(diagonal, w_energy, o_w, o_v, nodes, live_f, live_inf, p)
     sandwich = lambda a: scale[:, :, None] * a * scale[:, None, :]
     g_ww, g_wv, g_vv, h_ww, h_wv, h_vv = (sandwich(a) for a in (g_ww, g_wv, g_vv, h_ww, h_wv, h_vv))
     o_w, o_v = o_w * scale[:, None, :], o_v * scale[:, None, :]

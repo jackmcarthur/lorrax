@@ -199,7 +199,44 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
         # A face plan waits for its room (face_eigh_room, below).
         eig = budget.eigenplan(n) if execution != 'face' else None
         receipts, factors, store_poles, store_counts, placed = {}, [], [], [], []
+        common_tail = recipe.get('tail_compression', {}).get('policy') == 'common_trace'
+        required_counts, original_low_counts, parent_allowed = {}, {}, {}
+        trim = {}
+        if common_tail and not ordered:
+            from gw.tangential_tail import trim_gauge
+            trim = trim_gauge(header["q_irr_full_idx"], (int(meta.nkx), int(meta.nky), int(meta.nkz)),
+                (*recipe["fit_ids"], *recipe["held_ids"]), bank.get("trim_input_gauge"),
+                bank.get("trim_coulomb_root_gauge"), gates["model_reciprocity"]["threshold"]["model_relative_max"])
+
+        ordered_spec = recipe.get('tail_compression', {}) if ordered else {}
+        ordered_tail = ordered_spec.get('policy') == 'ordered_nested'
+        if ordered_tail:
+            if not odd_moments:
+                raise ValueError('ordered_optical requires all four signed reference moments M0 through M3')
+            from gw.tangential_ordered_delivery import ordered_partners, project_ordered_round, check_ordered_delivery
+            partners = ordered_partners(header['q_irr_full_idx'], (meta.nkx, meta.nky, meta.nkz))
+            from gw.tangential_execution import compiled_for, price_round
+            from gw.tangential_ordered_support import POLICY, RELATIVE_MARGIN, mask_tail, supported_count
+            support = moments.get('physical_support') or {}
+            full_q = np.asarray(header['q_irr_full_idx'])
+            if (ordered_spec.get('physical_support') != POLICY or support.get('policy') != POLICY
+                    or set(support.get('rows') or {}) != {str(int(q)) for q in full_q}):
+                raise ValueError('ordered_optical requires the matching passive two-moment support at every q')
+            delivered = {}
+
         receipt_entry_start = 0
+
+        def retained_models(skip=None):
+            if ordered_tail:
+                return tuple(a for model in delivered.values() for a in model)
+            # During common-cap selection both the factor and its two pole rows survive.
+            panels = []
+            for i, factor in enumerate(factors):
+                if i != skip:
+                    panels.append(factor)
+                    if common_tail:
+                        panels.extend(store_poles[i][0])
+            return tuple(panels)
         held_ids = [int(i) for i in recipe["held_ids"]]
         if not held_ids:
             raise ValueError("GATE tangential_held: got: no held samples; want: at least one held support; why: the model checks compare W and dW/ds there")
@@ -210,9 +247,10 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
         # all ranks. Both take fixed-width rounds from the one schedule
         # (``parent_rounds``); a short last round repeats its last parent.
         face_batch = 1
+        density_gram = recipe.get('density_gram', False)
         if execution == 'face':
             from gw.tangential_capacity import check_eigh_room, face_eigh_room
-            from gw.tangential_execution import face_batch_width, face_ritz_carrier, face_round_compiled_bytes
+            from gw.tangential_execution import face_batch_width, face_ritz_carrier, face_round_compiled_price
             keep_budget = recipe.get("pole_budget")
             # The conservative round's infinity carrier and its block in the pencil side
             # (constructor_side_upper_bound), for the width's compiled admission.
@@ -222,16 +260,17 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                           carrier=face_ritz_carrier(mesh_xy, keep_budget))
             face_batch, execution_receipt['face_batch'] = face_batch_width(
                 meta, resolution, mesh=mesh_xy, ledger=ledger, upstream=upstream,
-                side=conservative_side, nq=nq,
+                side=conservative_side, nq=1 if ordered_tail else nq,
                 held=execution_receipt['retained_output_upper_bound_bytes_per_rank'],
                 selection=dict(sample_batch=len(dense_fit), selection_faces=selection_faces),
-                compiled=lambda width, room: face_round_compiled_bytes(
+                compiled=lambda width, room: face_round_compiled_price(
                     mesh_xy, width, rows=n, finite=conservative_side - infinity_block, infinity_width=infinity_cap,
                     infinities=1 + len(moment_fields), ordered=ordered, odd_moments=odd_moments,
-                    keep_budget=keep_budget, carrier=sizing['carrier'],
+                    keep_budget=keep_budget, carrier=sizing['carrier'], density_gram=density_gram,
                     eigh_backend=resolution.eigh_backend, room=room))
             # Every face round's reduction is priced at this size.
             budget.program_bytes = execution_receipt['face_batch']['program_bytes_per_rank']
+            budget.resharded_eigh_scratch = execution_receipt['face_batch']['resharded_eigh_scratch_per_rank']
             reduction_room = execution_receipt['face_batch'].pop('eigh_room')
             # distrib_la decides each eigh stack against the room beside the
             # admitted batch and the retained factors: whole matrices per rank
@@ -265,7 +304,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
         for ids, real, slots in rounds:
             with phase("batch_admission"):
                 budget.batch_width = len(ids)
-                budget.retained_panels = tuple(factors)
+                budget.retained_panels = retained_models()
                 budget.plan(
                     conservative_side, phase="selection",
                     sample_batch=len(dense_fit), selection_faces=selection_faces,
@@ -309,7 +348,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 del samples, line, line_states, qi
             with phase("reduction_admission"):
                 infinity_counts = [int(v.shape[-1]) for v in round_infinity_values]
-                budget.retained_panels = tuple(factors)
+                budget.retained_panels = retained_models()
                 budget.batch_width = len(ids)
                 # Every state panel is padded to its recipe carrier, so the round
                 # program's inputs have one shape; the pencil extent is grow-only
@@ -339,7 +378,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         mesh_xy=mesh_xy, native_eigh=local_eigh.native_fn,
                         ordered=ordered, odd_moments=odd_moments,
                         keep_budget=recipe.get("pole_budget"),
-                        all_live=all_rounds_full)
+                        all_live=all_rounds_full, density_gram=density_gram)
                 # The reservation holds the round's operands; a face round's program is priced by
                 # its compiled figure where it runs (face_reduce_round). The eigh rooms below still
                 # subtract the admitted (conservative) program.
@@ -354,9 +393,6 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
             with phase("gram_reduction"):
                 if execution == 'face':
                     from gw.tangential_execution import face_reduce_round
-                    # The kept span on the budget's carrier, as the local round
-                    # solves it on its Ritz carrier: the Schur and final eigh run
-                    # at about 2 x budget instead of the pencil side.
                     # The room the batch width compiled this program in: a room beside the
                     # admitted row would hold the program's own stacks twice (room 0).
                     room = reduction_room
@@ -364,13 +400,14 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         round_states, infinity, tables, mesh=mesh_xy,
                         budget=budget, ordered=ordered, odd_moments=odd_moments,
                         keep_budget=keep_budget, eigh_backend=resolution.eigh_backend,
-                        admit=False, room=room, carrier=sizing['carrier'],
-                        beside=budget.ledger.price(reduction_row))
+                        admit=False, room=room, carrier=sizing['carrier'], density_gram=density_gram,
+                        beside=budget.ledger.price(reduction_row), consume_states=True)
                 else:
                     round_model, round_signed, vectors, round_diagnostics = reduce_round(
                         round_states, infinity, tables, real=real, mesh_xy=mesh_xy,
                         native_eigh=local_eigh.native_fn, ordered=ordered,
                         odd_moments=odd_moments, keep_budget=recipe.get("pole_budget"),
+                        density_gram=density_gram,
                         beside=budget.ledger.price(reduction_row),
                         all_live=all_rounds_full)
                 qi = infinity[0]
@@ -394,11 +431,11 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         round_states, infinity, tables, real=real, mesh_xy=mesh_xy,
                         native_eigh=native_eigh_jacobi, ordered=ordered,
                         odd_moments=odd_moments, keep_budget=recipe.get("pole_budget"),
-                        all_live=all_rounds_full)
+                        density_gram=density_gram, all_live=all_rounds_full)
                     (round_reduction, round_zero, round_retained, round_permutation), (poles, active) = host_tree(
                         (tuple(round_diagnostics), tuple(vectors)))
                 del round_states, infinity
-                budget.retained_panels = tuple(factors)
+                budget.retained_panels = retained_models()
                 if execution == 'local':
                     # Overlap round_checks XLA compile with gates, Coulomb eigensolve,
                     # and held/moment HDF5 reads.
@@ -459,8 +496,8 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                     coulomb_sqrt, part, receipt = response_coulomb_powers(
                         meta, coulomb_config, mesh_xy=mesh_xy, bank_io=bank,
                         q_span=(lo, hi))
-                    del coulomb_sqrt
                     parts.append(part)
+                    del coulomb_sqrt, part
                     # One parent's support rank and the resource hash; the resource
                     # itself (path, q order) is the bank's, stated once.
                     coulomb.update({q: dict(sha256=receipt["coulomb_identity"].get("sha256"),
@@ -511,7 +548,9 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         raise ValueError(passivity_refusal(
                             passive, slot, q, gates=gates, eta_ev=float(recipe["eta_ev"]),
                             ordered=ordered, gate_hash=recipe["gate_hash"]))
-                    if not ordered and not np.all(reciprocity["passed"][slot]):
+                    # The globally selected model is checked at the same held nodes after
+                    # the common projection. Keep this intermediate parent's measured row.
+                    if not ordered and not common_tail and not np.all(reciprocity["passed"][slot]):
                         raise ValueError(f"GATE tangential_model_reciprocity: got: { {k: v[slot].tolist() for k, v in reciprocity.items()} } at q={q}; want: model preserves transpose symmetry of symmetric held data; why: conjugate-port closure must survive reduction")
             with phase("receipts"):
                 price = budget.plan(side)
@@ -538,9 +577,80 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         measurements, capacity=ledger,
                         capacity_entry_start=receipt_entry_start, ordered=ordered,
                         charge4=charge4)
-                    receipt.update(identity=identity, constructor=row)
+                    receipt.update(identity=identity, constructor=row,
+                                   recipe_version=recipe['recipe_version'], recipe_hash=recipe['recipe_hash'])
                     receipts[q] = receipt
                 receipt_entry_start = len(ledger.entries)
+            if common_tail:
+                from gw.tangential_tail import close_trim_round, required_tail_counts, minimum_optical_widths
+                with phase('common_tail_selection'):
+                    cutoff2 = (recipe['tail_compression']['cutoff_ev'] / RYD_TO_EV)**2
+                    low = (active & (poles <= cutoff2)).sum(axis=1)
+                    original_low_counts.update((q, int(k)) for q, k in zip(ids[:real], low[:real]))
+                    bank_gauge = np.asarray([trim.get(q, {}).get('applied', False) for q in ids])
+                    # A checked parent is itself an exact zero-loss candidate. If its
+                    # copied pole pairs already fill that width, no tail solve can win.
+                    passed = np.asarray(reciprocity['passed'])[:real].reshape((real, -1)).all(axis=1)
+                    parent_allowed.update(zip(ids[:real], passed))
+                    allowed = np.asarray([parent_allowed[q] for q in ids])
+                    compare = ~allowed | (low * np.where(bank_gauge, 2, 1) < counts)
+                    round_signed = qi = vectors = None
+                    required = counts.copy()
+                    if np.any(compare[:real]):
+                        budget.live(round_model)
+                        trial, (trial_poles, trial_active) = close_trim_round(round_model, poles, active,
+                            bank_gauge & compare, mesh=mesh_xy, local=execution == 'local',
+                            budget=budget, row=model_row, column_extent=column_extent)
+                        budget.live((*round_model, *trial))
+                        trace_rank = required_tail_counts(trial, trial_poles, trial_active, recipe,
+                            mesh=mesh_xy, local=execution == 'local', budget=budget,
+                            row=model_row, column_extent=column_extent)
+                        required = minimum_optical_widths(counts, np.where(compare, trace_rank, counts), allowed)
+                        del trial, trial_poles, trial_active
+                    required_counts.update((q, int(k)) for q, k in zip(ids[:real], required[:real]))
+            if ordered_tail:
+                with phase('ordered_optical_projection'):
+                    del round_signed, qi, vectors
+                    children = project_ordered_round(round_model, counts[:real], ids=ids[:real],
+                        spec=ordered_spec, mesh=mesh_xy, budget=budget, ledger=ledger,
+                        column_extent=column_extent, tolerance=recipe['multiplet_relative_tolerance'],
+                        backend=resolution.eigh_backend)
+                    for slot, (q, (child, info)) in enumerate(zip(ids[:real], children, strict=True)):
+                        support_row = support['rows'][str(int(full_q[q]))]
+                        upper = support_row['upper_ry']
+                        parent_count = int(counts[slot])
+                        parent_keep = supported_count(poles[slot], parent_count, upper)
+                        before = info['delivered_count']
+                        count = supported_count(np.asarray(child[1])[0], before, upper)
+                        if count == 0:
+                            raise ValueError(f'ordered_optical q={q}: no positive poles remain within the physical support')
+                        if count < before:
+                            from common.collectives import device_put_process_local
+                            args = (*child, device_put_process_local(np.int32(count), NamedSharding(mesh_xy, P())))
+                            program = compiled_for(mask_tail(mesh_xy), args)
+                            budget.live((*round_model, *(a for other, _ in children for a in other), *args))
+                            price_round(program, mesh_xy, ledger.price(ledger.entries[-1]))
+                            child = program(*args)
+                        info.update(delivered_count=count, support=dict(support_row, policy=POLICY,
+                            relative_margin=RELATIVE_MARGIN, parent_above=parent_count-parent_keep,
+                            projected_count=before, projected_above=before-count))
+                        width = int(child[0].shape[-1])
+                        delivered[q] = child
+                        factors.append(child[0])
+                        store_poles.append((child[1:], (1, width)))
+                        store_counts.append(np.array([count], dtype=np.int64))
+                        placed.append(q)
+                        receipt = receipts[q]
+                        row = receipt['constructor']
+                        receipt['gate_operator'] = 'unreduced parent; delivered signed checks in delivered_ordered_pair'
+                        row['ordered_optical'] = info
+                        row['diagnostic_operator'] = 'unreduced parent except delivered K, J and storage'
+                        row.update(K=[count], J=int(np.unique(np.asarray(child[1])[0,:count]).size),
+                                   storage_bytes=count*(16*logical_n+8))
+                    del children, round_model, reductions
+                    ledger.live_stages = upstream
+                    budget.retained_panels = retained_models()
+                continue
             with phase("export_prepare"):
                 # The sorted model is an active prefix: keep the round's widest K, then restore to the face.
                 # On SC runs (tangential_k_capacity bound from map 0), hold a fixed padded round width in
@@ -548,7 +658,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 live_kmax = int(counts[:real].max())
                 live_width = column_extent(live_kmax)
                 sc_k_cap = getattr(meta, "tangential_k_capacity", None)
-                if sc_k_cap is not None:
+                if not common_tail and sc_k_cap is not None:
                     export_key = ("scalar_export_width", logical_n, ordered, odd_moments)
                     width = held_round_width(
                         live_width,
@@ -562,15 +672,121 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                     )
                 else:
                     width = live_width
-                factors.append(face_rows(mesh_xy, tuple(range(real)), width)(round_model[0]) if execution == 'face' else
-                               batch_to_face(mesh_xy, real=real, width=width)(round_model[0]))
+                if common_tail:
+                    # Keep this round in its solver layout until every physical q has voted.
+                    factors.append(round_model[0][..., :width])
+                    pair = tuple(a[..., :width] for a in round_model[1:])
+                else:
+                    factors.append(
+                        face_rows(mesh_xy, tuple(range(real)), width)(round_model[0])
+                        if execution == 'face' else
+                        batch_to_face(mesh_xy, real=real, width=width)(round_model[0]))
+                    pair = vectors
                 # The round's sorted poles stay on the device; the writer joins them there.
-                store_poles.append(((vectors[0], vectors[1]), (int(real), int(width))))
+                store_poles.append((pair, (int(real), int(width))))
+                del pair
                 store_counts.append(counts[:real])
                 placed += list(ids[:real])
                 del round_model, round_signed, qi, reductions, vectors
                 ledger.live_stages = upstream
-                budget.retained_panels = tuple(factors)
+                budget.retained_panels = retained_models()
+    if common_tail:
+        from gw.tangential_tail import reduce_tail_round, tail_reciprocity_round
+        from gw.tangential_recipe import reciprocity_row_verdict, gate_receipt
+        from gw.tangential_gates import reciprocity_from_defects
+        if sorted(required_counts) != list(range(nq)):
+            raise ValueError("GATE common optical width: missing q in far-tail trace counts")
+        target = max(required_counts.values())
+        if target > logical_n:
+            q = max(required_counts, key=required_counts.get)
+            raise ValueError(f"Optical W at q={q} needs {target} symmetry-preserving columns. "
+                             f"Its parent failed the held symmetry check and the storage limit is "
+                             f"{logical_n} centroids. Use contour deformation for this energy window.")
+        replicated = NamedSharding(mesh_xy, P())
+        from common.collectives import device_put_process_local
+        with phase('common_tail_projection'):
+            for i, (ids, real, _) in enumerate(rounds):
+                parent = (factors[i], *store_poles[i][0])
+                budget.batch_width = len(ids)
+                budget.retained_panels = retained_models(skip=i)
+                model_row = budget.plan(parent[0].shape[-1], phase='model')
+                budget.live(parent)
+                poles, active = jax.device_get(
+                    tuple(device_put_process_local(a, replicated) for a in parent[1:]))
+                originals = active.sum(axis=1, dtype=np.int64)
+                keep_parent = (originals <= target) & np.asarray([parent_allowed[q] for q in ids])
+                real_factors = ~keep_parent & np.asarray([trim.get(q, {}).get('applied', False) for q in ids])
+                model_defects = None
+                if np.all(keep_parent[:real]):
+                    child, bound = parent, np.zeros(len(ids))
+                else:
+                    trial, (poles, active) = close_trim_round(parent, poles, active, real_factors,
+                        mesh=mesh_xy, local=execution == 'local', budget=budget,
+                        row=model_row, column_extent=column_extent)
+                    budget.live((*parent, *trial))
+                    child, (poles, active), bound = reduce_tail_round(
+                        trial, poles, active, recipe, target=target, mesh=mesh_xy, local=execution == 'local',
+                        budget=budget, row=model_row, column_extent=column_extent)
+                    del trial
+                    model_defects = tail_reciprocity_round(child, [_sample_point(recipe, j) for j in held_ids],
+                        mesh=mesh_xy, local=execution == 'local', budget=budget, row=model_row)
+                counts = active[:real].sum(axis=1, dtype=np.int64)
+                for slot, q in enumerate(ids[:real]):
+                    count = int(counts[slot])
+                    if not required_counts[q] <= count <= target:
+                        raise ValueError(f"GATE common optical width: q={q} needs {required_counts[q]} "
+                                         f"through {target} poles, got {count}")
+                    gates_q = receipts[q]['gates']
+                    loc = next(j for j, g in enumerate(gates_q) if g['name'] == 'model_reciprocity')
+                    old_gate = gates_q[loc]
+                    if not keep_parent[slot]:
+                        exact = np.asarray(old_gate['value']['reference_relative'])
+                        measured = model_defects[slot].reshape(exact.shape)
+                        check = {k: np.asarray(v).tolist() for k, v in
+                                 reciprocity_from_defects(measured, exact, gates=gates, xp=np).items()}
+                        if not np.all(check['passed']):
+                            raise ValueError(f"GATE tangential_model_reciprocity: delivered common-width "
+                                             f"model fails held W/dW transpose symmetry at q={q}: {check}")
+                        gates_q[loc] = gate_receipt('model_reciprocity', check, table=gates,
+                            passed=reciprocity_row_verdict(check), reason='delivered common-width W and dW/ds at held nodes')
+                    scope = 'delivered parent' if keep_parent[slot] else 'unreduced parent except delivered model_reciprocity'
+                    receipts[q]['gate_operator'] = scope
+                    row = receipts[q]['constructor']
+                    parent_distinct, original_count = row['J'], int(row['K'][0])
+                    row['diagnostic_operator'] = scope
+                    row.update(K=[count], J=int(np.unique(poles[slot, active[slot]]).size),
+                               storage_bytes=count*(16*logical_n + 8))
+                    row['positive_tail'] = dict(parent_count=original_count,
+                        kept_parent=bool(keep_parent[slot]), used_real_factors=bool(real_factors[slot]),
+                        gram_input_count=original_count*(2 if real_factors[slot] else 1),
+                        parent_low_count=original_low_counts[q],
+                        copied_low_count=original_low_counts[q]*(2 if real_factors[slot] else 1),
+                        trim_real_gauge=trim.get(q),
+                        parent_distinct_poles=parent_distinct, minimum_count=required_counts[q],
+                        common_target=target, delivered_count=count,
+                        positive_branch_absolute_bound_ry=float(bound[slot]),
+                        positive_branch_bound_method=('twice-parent-far-static-trace' if
+                            recipe['tail_compression'].get('charge_criterion') else 'discarded-Hankel-sum'),
+                        held_errors_passivity_moments_scope='delivered parent' if keep_parent[slot] else 'unreduced parent',
+                        parent_reciprocity=old_gate, reciprocity_scope='delivered model')
+                width = column_extent(int(counts.max()))
+                factor = child[0] if execution == 'face' else to_face(child[0])
+                factors[i] = face_rows(mesh_xy, tuple(range(real)), width)(factor)
+                store_poles[i] = (
+                    tuple(device_put_process_local(a, replicated) for a in child[1:]),
+                    (int(real), int(width)))
+                store_counts[i] = counts
+                del parent, child, factor
+                ledger.live_stages = upstream
+            budget.retained_panels = retained_models()
+    if ordered_tail:
+        with phase('delivered_ordered_checks'):
+            check_ordered_delivery(delivered, partners, receipts, bank=bank, moments=moments,
+                header=header, moment_header=moment_header, meta=meta, config=coulomb_config,
+                mesh=mesh_xy, budget=budget, ledger=ledger, recipe=recipe, gates=gates,
+                column_extent=column_extent, backend=resolution.eigh_backend)
+            ledger.live_stages = upstream
+            del delivered
     with phase("writer_stack"):
         if sorted(placed) != list(range(nq)):
             raise ValueError(f"GATE tangential_rounds: got: parents {sorted(placed)}; want: each of {nq} parents once; why: one canonical store")

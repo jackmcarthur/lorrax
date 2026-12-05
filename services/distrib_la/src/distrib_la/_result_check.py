@@ -219,6 +219,36 @@ from distrib_la.local_eigh import eigh_local_jacobi as _eigh_local_jacobi
 native_eigh_jacobi = jax.jit(deflate_zero_rows(_eigh_local_jacobi))
 
 
+def checked_local_eigh(a):
+    """Solve a batch of Hermitian matrices on their owning device.
+
+    A failed GPU eigenpair is retried by Jacobi on the same matrix. A failure
+    of both solvers propagates to the caller. These checks and retries require
+    no exchange of distributed matrix tiles.
+    """
+    defect = jnp.max(jnp.abs(a - jnp.conj(jnp.swapaxes(a, -1, -2))), axis=(-2, -1))
+    scale = jnp.max(jnp.abs(a), axis=(-2, -1))
+    valid = jnp.all(jnp.isfinite(scale) & (defect <= accept(a.shape[-1], a.dtype) * scale))
+    def solve(value):
+        w, v = native_eigh(value)
+        if jax.devices()[0].platform != 'gpu':
+            return w, v
+        # Divide-and-conquer failed on finite GaAs moments and on a finite
+        # 288-column TlBr tail. Some GPU solvers return finite values and NaN vectors.
+        good = jnp.all(jnp.isfinite(w), axis=-1) & jnp.all(jnp.isfinite(v), axis=(-2, -1))
+        def repair(_):
+            def row(args):
+                matrix, values, vectors, valid = args
+                return jax.lax.cond(valid, lambda _: (values, vectors),
+                                    lambda _: tuple(native_eigh_jacobi(matrix)), None)
+            return jax.lax.map(row, (value, w, v, good))
+        return jax.lax.cond(jnp.all(good), lambda _: (w, v), repair, None)
+    def refuse(value):
+        return (jnp.full(value.shape[:-1], jnp.nan, dtype=value.real.dtype),
+                jnp.zeros_like(value))
+    return jax.lax.cond(valid, solve, refuse, a)
+
+
 def orthonormalize(vectors, *, matmul, mesh=None):
     """Newton-Schulz polar iteration V <- V (3I - V^H V) / 2, GEMMs only.
 
@@ -588,9 +618,14 @@ def _in_phase(fn, phase):
     return run
 
 
-def checked_shapes(fn, *args):
-    """``jax.eval_shape`` of ``fn`` as :func:`checked_program`'s first program traces it."""
-    return jax.eval_shape(_in_phase(fn, "first"), *args)[0]
+def checked_shapes(fn, *args, with_eighs=False):
+    """First-attempt output shapes and, on request, its checked eigensystem orders and dtypes."""
+    first = _in_phase(fn, "first")
+    shapes = jax.eval_shape(first, *args)[0]
+    if with_eighs:
+        return shapes, tuple(dict.fromkeys((n, dtype) for op, n, dtype, _ in first.infos[_signature(args)]
+                                            if op == "eigh"))
+    return shapes
 
 
 def _cache_key(args):

@@ -174,7 +174,7 @@ def resolve_qgrid_symmetry_tables(
     *,
     sym,
     centroid_indices,
-    fft_grid,
+    lattice,
     context: str,
     translations=None,
     announce_fallback: bool = True,
@@ -188,10 +188,11 @@ def resolve_qgrid_symmetry_tables(
         BGW ``mtrx``) and ``sym.translations`` (BGW ``tnp`` = 2π·τ,
         already sliced to ``ntran``) are read off it.
     centroid_indices
-        ``(n_rmu, 3)`` integer FFT-grid indices.  Device arrays are
+        ``(n_rmu, 3)`` integer rows on ``lattice``.  Device arrays are
         accepted; they are pulled to the host here.
-    fft_grid
-        ``(3,)`` int — the grid ``centroid_indices`` indexes.
+    lattice
+        ``(3,)`` int — the lattice ``centroid_indices`` index
+        (``meta.mu_basis.lattice``; the FFT grid for box cells).
     context
         Names the call site in the announcement, e.g. ``"V_q / W q-grid
         reduction"``.  The bispinor path passes the channel, because
@@ -240,7 +241,7 @@ def resolve_qgrid_symmetry_tables(
         np.asarray(jax.device_get(centroid_indices), dtype=np.int32),
         np.asarray(sym.sym_matrices[:n_tran]),
         tnp=tnp[:n_tran],
-        fft_grid=np.asarray(fft_grid, dtype=np.int32),
+        fft_grid=np.asarray(lattice, dtype=np.int32),
         extend_trs=True,
         required_rows=np.asarray(sym.sym_idx_q),
         context=context,

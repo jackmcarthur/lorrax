@@ -11,6 +11,8 @@ import jax.numpy as jnp
 import numpy as np
 from jax.sharding import NamedSharding, PartitionSpec as P
 
+from gw.tangential_reduction import face_ritz_carrier
+
 
 def constructor_side_upper_bound(recipe, *, ordered, odd_moments,
                                  logical_n=None,
@@ -333,7 +335,7 @@ def face_program(fn, mesh, *, outputs='matrices'):
     def program(*args):
         signature = jax.tree.structure(args), tuple((a.shape,a.dtype) for a in jax.tree.leaves(args))
         if signature not in compiled:
-            shapes = distrib_la.checked_shapes(fn, *args)
+            shapes, first_eighs = distrib_la.checked_shapes(fn, *args, with_eighs=True)
             rep=NamedSharding(mesh,P())
             def matrix(v):
                 if v.ndim < 3:
@@ -360,6 +362,7 @@ def face_program(fn, mesh, *, outputs='matrices'):
             else:
                 raise ValueError('unknown explicit constructor output contract '+outputs)
             compiled[signature]=distrib_la.checked_program(fn,mesh,out,compiler_options=FACE_COMPILER_OPTIONS)
+            compiled[signature].first_eighs = first_eighs
         return compiled[signature]
     run = lambda *args: program(*args)(*args)
     run.checked = program
@@ -428,38 +431,16 @@ def face_eigh_price(mesh, n, *, backend):
     return _face_eigh(mesh, int(n), str(backend))
 
 
-def face_ritz_carrier(mesh, keep_budget):
-    """Columns of a face pencil's kept span: the pole budget, per-rank tile on the extent ladder.
-
-    The local round solves its kept span on at most ``keep_budget`` columns
-    (``reduce_round``); the face solves it on this carrier, so its Schur and
-    final eigensolves run at the budget's side, not the pencil's. The keep cut
-    retains at most ``keep_budget`` directions, so no kept column is ever cut.
-    The per-rank tile sits on ``runtime.padding.ladder_extent`` (a multiple of
-    a power of two, at most 12.5 % padding): cuSOLVERMp's block edge is the
-    largest divisor of n/p up to 256, and the budget rounded only to the mesh
-    can give a prime n/p (Fe 4^3 on 2x2: 778/2 = 389, block 1, and the face
-    reduction ran 12x slower). CrI3 24x24 on 8x8: 5991 -> 6144, tile 768.
-    No budget (the relaxed tier) gives None: the face solves the whole side.
-    """
-    import math
-    from runtime.padding import ladder_extent
-    if keep_budget is None:
-        return None
-    divisor = math.lcm(int(mesh.shape['x']), int(mesh.shape['y']))
-    return divisor * ladder_extent(-(-int(keep_budget) // divisor))
-
-
 @lru_cache(maxsize=None)
 def face_parent_program(mesh,ordered,odd_moments,keep_budget,retain_span,side,gram_keep=None,eigh_plan=None,
-                        carrier=None,room=None):
+                        carrier=None,room=None,density_gram=False):
     """Retained static-layout executable builder; all state values are operands.
 
     ``eigh_plan`` (``face_eigh`` at the reduction's room) decides the pencil's
     eigh stacks; ``room`` (:func:`plan_room`) keys the program with it, since plan
     equality ignores the room the stacks were decided in. ``carrier``
-    (``face_ritz_carrier``) solves an ordered pencil's kept span on that many
-    columns, None keeping the whole H'_vv side. The state columns arrive packed
+    (``face_ritz_carrier``) sets the kept-span width of a budgeted pencil. An ordered
+    pencil given no carrier keeps the full H'_vv side. The state columns arrive packed
     (``tangential_local.pack_panels``), so the program's shape is the round's
     extent and never its panel count.
     """
@@ -475,7 +456,7 @@ def face_parent_program(mesh,ordered,odd_moments,keep_budget,retain_span,side,gr
         reduced=solve_parent_pencil(points,q,o,d,infinity,active,
             eigh=eigh,matmul=mm,gates=gates,ordered=ordered,odd_moments=odd_moments,
             keep_budget=keep_budget,retain_span=retain_span,gram_keep=gram_keep,
-            matrix_sharding=NamedSharding(mesh,P(None,"x","y")),carrier=carrier)
+            matrix_sharding=NamedSharding(mesh,P(None,"x","y")),carrier=carrier,density_gram=density_gram)
         model,signed,diagnostics=reduced[:3]
         model,permutation=sort_tangential_columns(model, matrix_sharding=NamedSharding(mesh,P(None,"x","y")))
         result=model,signed,(*diagnostics,permutation)
@@ -485,15 +466,16 @@ def face_parent_program(mesh,ordered,odd_moments,keep_budget,retain_span,side,gr
 
 def face_reduce_round(states,infinity,tables,*,mesh,budget,ordered,odd_moments,
                       keep_budget,eigh_backend,room,retain_span=False,admit=True,gram_keep=None,carrier=None,
-                      beside=None):
+                      beside=None,density_gram=False,consume_states=False):
     """A fixed-width batch of parents with every matrix tiled over all ranks.
 
     ``room`` is the room the pencil's eigh stacks are decided against
-    (``face_eigh``; the batch admission's row beside its compiled program). ``carrier`` is the kept-span width of an
-    ordered reduction (``face_ritz_carrier``), None solving the whole H'_vv
-    side. ``eigh_backend`` is the deck's eigh request (``face_eigh``). A short last round's synthetic slots repeat its last parent
+    (``face_eigh``; the batch admission's row beside its compiled program). ``carrier`` is the kept-span width
+    (``face_ritz_carrier``). ``eigh_backend`` is the deck's eigh request (``face_eigh``). A short last round's synthetic slots repeat its last parent
     (``parent_rounds``); callers read only the leading real slots. An ordered round's
-    columns enter the tile-interleaved order of the face (``interleave_tables``)."""
+    columns enter the tile-interleaved order of the face (``interleave_tables``).
+    With ``consume_states=True`` the caller transfers its state list: after packing,
+    release the individual panels before the solve, including any solver retries."""
     from gw.tangential_pencil import interleave_tables
     if ordered:
         tables=interleave_tables(tables,int(mesh.shape['y']))
@@ -502,13 +484,15 @@ def face_reduce_round(states,infinity,tables,*,mesh,budget,ordered,odd_moments,
         budget.plan(side,phase='reduction')
     program=lambda room: face_parent_program(mesh,ordered,odd_moments,keep_budget,retain_span,side,gram_keep,
                                              face_eigh(mesh,side,room=room,backend=eigh_backend),
-                                             None if carrier is None else int(carrier),plan_room(room))
+                                             None if carrier is None else int(carrier),plan_room(room),density_gram)
     from gw.tangential_local import pack_panels
     packed=pack_panels(tuple([s[k] for s in states] for k in (1,2,3)),tables['order'],
                        [int(s[1].shape[-1]) for s in states],mesh_xy=mesh,layout='face')
+    if consume_states:
+        states.clear()
     args=(tables['points'],tables['active'],*packed,tuple(infinity))
     executable,run=face_compiled(('parent',mesh,ordered,odd_moments,keep_budget,retain_span,side,gram_keep,
-                                  str(eigh_backend),carrier),room,program,args)
+                                  str(eigh_backend),carrier,density_gram),room,program,args)
     if beside is not None:
         price_round(executable,mesh,beside)
     result=run(*args)
@@ -628,9 +612,9 @@ def _face_price(mesh, rows, width, side, phase, **terms):
     return FACE_PROGRAM_COPIES * int(price['terms_bytes_per_rank']['phase_dense_temporaries'])
 
 
-def face_round_compiled_bytes(mesh, width, *, rows, finite, infinity_width, infinities, ordered,
-                              odd_moments, keep_budget, carrier, eigh_backend, room):
-    """Per-rank bytes of ``face_parent_program`` for ``width`` parents, compiled
+def face_round_compiled_price(mesh, width, *, rows, finite, infinity_width, infinities, ordered,
+                              odd_moments, keep_budget, carrier, eigh_backend, room, density_gram=False):
+    """Per-rank executable bytes and extra scratch of q-local eighs for ``width`` parents, compiled
     (``compiled_new_bytes``, the largest any rank read; never run) at abstract operands of the round's layout: ``finite`` packed columns of
     ``rows`` rows (Q, WQ, dWQ on the face), ``infinities`` infinity panels of ``infinity_width``,
     the pencil side ``finite`` plus the infinity block, its eighs decided in ``room``."""
@@ -646,10 +630,13 @@ def face_round_compiled_bytes(mesh, width, *, rows, finite, infinity_width, infi
     carrier = None if carrier is None else int(carrier)
     program = lambda r: face_parent_program(mesh, bool(ordered), bool(odd_moments), keep_budget, False, side,
                                             None, face_eigh(mesh, side, room=r, backend=eigh_backend), carrier,
-                                            plan_room(r))
+                                            plan_room(r), density_gram)
     executable = face_compiled(("parent", mesh, bool(ordered), bool(odd_moments), keep_budget, False, side, None,
-                                str(eigh_backend), carrier), room, program, args)[0]
-    return -agreed_chunk(-compiled_new_bytes(executable))
+                                str(eigh_backend), carrier, density_gram), room, program, args)[0]
+    from distrib_la import resharded_eigh_scratch
+    checks = program(room).checked(*args).first_eighs
+    scratch = resharded_eigh_scratch(face_eigh(mesh, side, room=room, backend=eigh_backend), b, checks)
+    return -agreed_chunk(-compiled_new_bytes(executable)), scratch
 
 
 def face_reduction_bytes(mesh, width, *, rows, side, carrier, retain_span=False):
@@ -681,9 +668,9 @@ def face_batch_width(meta, resolution, *, mesh, ledger, upstream, side, nq, comp
     matrix tiled over all ranks (``face_reduce_round``); the bispinor sectors
     size their rounds by P instead (``tangential_sectors.sector_route``). Before
     any bank read, at the conservative recipe side, the ``selection`` price
-    (its ``quote`` arguments) may reject a width; ``compiled(width, room)``, the
-    reduction program compiled at that width's abstract operands with its eighs
-    decided in the room beside the operands and ``held`` alone (the largest), admits it beside
+    (its ``quote`` arguments) may reject a width; ``compiled(width, room)`` returns the
+    executable bytes and external q-local eigh scratch for that width's abstract operands.
+    The eighs are decided in the room beside the operands and ``held`` alone (the largest), then admitted beside
     ``extra(width)`` resident bytes; the receipt's ``eigh_room`` is that room, the one the
     rounds run in, so their stacks decide as they were priced. Every rank compiles the same shapes. Widths start
     at every parent, so a deck that fits runs one round and compiles each program once
@@ -701,7 +688,7 @@ def face_batch_width(meta, resolution, *, mesh, ledger, upstream, side, nq, comp
         return ledger.preview(resident_bytes_per_rank=price['resident_bytes_per_rank'] + extra,
                               workspace_bytes_per_rank=sum(native.values()), concurrent_with=upstream)
     while True:
-        budget.batch_width, budget.program_bytes = width, None
+        budget.batch_width, budget.program_bytes, budget.resharded_eigh_scratch = width, None, 0
         if selection is not None and width > 1:
             # Workspace is nonnegative. A resident-only rejection cannot be
             # rescued by compiling the selection's standalone eigh stack.
@@ -728,10 +715,15 @@ def face_batch_width(meta, resolution, *, mesh, ledger, upstream, side, nq, comp
             continue
         room = face_eigh_room(reduction, held - int(reduction['workspace_bytes_per_rank']),
                               stage="tangential constructor batch admission")
-        price = budget.program_bytes = max(1, int(compiled(width, room)))
-        reduction = row('reduction', extra(width), eigen_side=eigen_side)
+        program, budget.resharded_eigh_scratch = compiled(width, room)
+        price = budget.program_bytes = max(1, int(program))
+        # The last round retains the factors of each earlier physical parent.
+        prior_parents = ((int(nq) - 1) // width) * width
+        prior_outputs = (int(held) * prior_parents + int(nq) - 1) // int(nq)
+        reduction = row('reduction', extra(width) + prior_outputs, eigen_side=eigen_side)
         receipt = dict(parent_batch=width, program_bytes_per_rank=price, selection=picked, reduction=reduction,
-                       eigh_room=room)
+                       prior_output_bound_per_rank=prior_outputs,
+                       eigh_room=room, resharded_eigh_scratch_per_rank=budget.resharded_eigh_scratch)
         if reduction['device_budget_status'] == 'PASS' or width == 1:
             return width, receipt
         # Every term of the row grows about linearly in the width, so step by the whole

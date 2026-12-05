@@ -2877,6 +2877,12 @@ def load_centroids_band_chunked(
     faces = str(faces).strip().lower()
     if faces not in ("xy", "cand"):
         raise ValueError(f"load_centroids_band_chunked: faces must be 'xy' or 'cand'; got {faces!r}")
+    if getattr(meta, 'mu_basis', None) is not None:
+        # The box gather samples FFT-box cells; rows of another lattice go
+        # through the face kernel (common.psi_G_store.load_parent_psi_G).
+        from file_io.centroids import refuse_lattice_rows
+        refuse_lattice_rows(meta.mu_basis.lattice, meta.fft_grid,
+                            "the FFT-box centroid gather (load_centroids_band_chunked)")
     if faces == "cand" and return_ibz_parents:
         raise ValueError("load_centroids_band_chunked: faces='cand' returns no IBZ parent faces")
     (b_start, b_end, nb_total, domain, return_parents, nk_tot, nspinor, mu_basis, mu_active_mask, n_rmu, centroid_idx_np, n_rtot) = _centroid_sampling_geometry(

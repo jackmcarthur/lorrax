@@ -115,8 +115,9 @@ identity otherwise. The spinor factor is
 the antiunitary factor is formed where it is used. \(n_s=2\) means
 noncollinear, with or without spin–orbit coupling.
 
-Centroids are FFT-grid points and every operation is commensurate with the
-grid, so \(\alpha_s\) is an exact permutation of a closed set; the
+Centroids are rows of a lattice that every operation maps onto itself (the
+FFT grid, or a finer centroid lattice named in the centroid file), so
+\(\alpha_s\) is an exact permutation of a closed set; the
 [register](../architecture/symmetry_register.md#3-centroid-tables) gives the
 rounding rule that makes \(\mathbf L\) exact.
 

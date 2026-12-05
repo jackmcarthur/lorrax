@@ -7,8 +7,9 @@ and its conditioning are owned by [ISDF](isdf-zeta-vq.md) and the
 [rank policy](../architecture/rank_truncation_policy.md); the rule for the selected
 band windows and the counts it takes are in
 [ISDF exchange accuracy](isdf-exchange-accuracy.md#selection-window).
-Full-grid pivoting and continuous point refinement below are designs, not
-implemented production routes or measured speedups.
+Full-grid pivoting below is a design, not an implemented route. Continuous
+refinement of the selected points is implemented as one stage of the selection,
+`kmeans_cli --refine coulomb` (off by default; [drivers](../drivers.md)).
 
 When snapping merges candidates, the selector restores the candidate pool
 from the highest-weight unoccupied FFT-grid points. Symmetric selection
@@ -231,18 +232,16 @@ The Fourier expression and its derivatives are well defined at continuous r:
 \]
 
 Continuous points could refine coverage or a regularized volume objective.
-Neither grants a global optimum or ensures pencil stability. More basically,
-the current centroid contract uses integer grid indices: grid-residue phases,
-grid pullbacks, orbit packing and C_q sampling share that contract. Wrapped
-FFT-box G indices are equivalent to physical signed G **only on the grid**;
-inserting fractional positions into the existing residue phase is wrong.
-Off-grid support must use the loader's paired (k,G) convention and change the
-canonical geometry/transport once, including nonsymmorphic translations.
-Simply saving unsnapped Lloyd points is not a supported implementation.
-The face loaders already use direct Fourier evaluation, but off-grid C_q
-must also come from those directly sampled projectors, rather than grid
-extraction from Z_q. This is a change to the shared representation contract,
-not just to the selector's output format.
+Neither grants a global optimum or ensures pencil stability. Off-grid points
+are carried as integer rows on a centroid lattice `(M1, M2, M3)` (position
+`rows / M`; the FFT box is the case `M = fft_grid`): the symmetry service acts
+on rows in exact integers (orbit packing, k unfold, q wedge, nonsymmorphic
+translations on the lattice); off the box the ζ fit and the faces evaluate ψ
+at the rows with the signed Miller index of each G, never the box residue
+phase (on the box they keep the residue phase and its bits). The
+one stage that writes such rows is the Coulomb refinement (`--refine coulomb`:
+the Coulomb-weighted fit residual, whole orbits moved in their site subspace,
+rows on 483840³). Saving unsnapped Lloyd points is not a supported route.
 
 ## A coverage-preserving alternative to full-grid factors
 
@@ -277,7 +276,7 @@ First separate input reads, diagonal construction, Lloyd assignment/update,
 the candidate sketch and its QRCP in a real selector timing. Benchmark proposed
 arithmetic against that breakdown. Exact periodic distance and a cheaper
 equivalent assignment are useful independently of a new physics objective.
-Then compare global blocked selection or continuous refinement at fixed M
+Then compare global blocked selection or the Coulomb refinement at fixed M
 and fixed windows by fit residual/discarded weight at several q, effective
 conditioning, and a QP reference. Keep geometrical coverage as a diagnostic,
 not a substitute for those observables. Do not make an unmeasured method the

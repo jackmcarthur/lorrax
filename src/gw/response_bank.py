@@ -1411,7 +1411,7 @@ def _charge_moment_fullk_kernel(wfns, meta, *, mesh_xy, q_ids, ordered):
 
 
 def exact_bare_moments(wfns, meta, *, mesh_xy, q_ids, execute, ordered=False,
-                       vertex=None):
+                       vertex=None, first_pair_only=False):
     """Compute A0/A1 (and O0/O1 when ordered) of scaled chi=A0/s+A1/s^2.
 
     The binomial coefficients expand ``(E_u-E_f)`` and its cube (and powers 0, 2
@@ -1428,11 +1428,13 @@ def exact_bare_moments(wfns, meta, *, mesh_xy, q_ids, execute, ordered=False,
 
     energy, f, u, reference, census = response_weights(wfns, meta)
     ordered = ordered or vertex is not None
+    if first_pair_only and not ordered:
+        raise ValueError("the first signed moment pair requires an ordered response")
     erel = energy - reference
     pref = _w_solve_pref_scalar(meta)
     n_out = 4 if ordered else 2
 
-    if vertex is None and charge_representation(meta):
+    if not first_pair_only and vertex is None and charge_representation(meta):
         wf_stack = stream_weights(wfns, np.stack([f * erel**a for a in range(4)]),
                                   mesh_xy, dtype=np.float64)
         wu_stack = stream_weights(wfns, np.stack([u * erel**b for b in range(4)]),
@@ -1466,7 +1468,9 @@ def exact_bare_moments(wfns, meta, *, mesh_xy, q_ids, execute, ordered=False,
                                     q_ids=q_ids, n_outputs=1, ordered=ordered,
                                     vertex=vertex)
     totals = []
-    for moment_terms in EVEN_MOMENT_TERMS:
+    if first_pair_only and not ordered:
+        raise ValueError("the first signed moment pair requires an ordered response")
+    for moment_terms in EVEN_MOMENT_TERMS[:1] if first_pair_only else EVEN_MOMENT_TERMS:
         total = None
         for coefficient, a, b in moment_terms:
             weight_f = stream_weights(wfns, f * erel**a, mesh_xy)
@@ -1484,7 +1488,7 @@ def exact_bare_moments(wfns, meta, *, mesh_xy, q_ids, execute, ordered=False,
     # Odd coefficients of 1/z and 1/z^3: sum (P - conj P_{-q}) Delta^m, m=0,2.
     # Real particle weights keep the retarded difference -i(X - conj X), so
     # the chi coefficient is i*raw. Four more correlations, same kernel.
-    for moment_terms in ODD_MOMENT_TERMS:
+    for moment_terms in ODD_MOMENT_TERMS[:1] if first_pair_only else ODD_MOMENT_TERMS:
         total = None
         for coefficient, a, b in moment_terms:
             weight_f = stream_weights(wfns, f * erel**a, mesh_xy)
@@ -1577,7 +1581,7 @@ def _record_odd_moments(q0, M0, M1, M2, M3, receipt):
     receipt.setdefault("odd_moments", []).extend(rows)
 
 
-def _bank_context(wfns, meta, sym, bank_io, mesh_xy):
+def _bank_context(wfns, meta, sym, bank_io, mesh_xy, *, census=None):
     """Authenticate A/B's existing scratch transaction and physical state."""
     from file_io.tangential_store import (charge_representation,
                                            validate_tangential_bank)
@@ -1593,7 +1597,8 @@ def _bank_context(wfns, meta, sym, bank_io, mesh_xy):
     if not np.array_equal(qids, header["q_irr_full_idx"]):
         raise ValueError("GATE response_q_identity: scratch parent order differs")
     authenticate_coulomb(bank_io, qids)
-    _, _, _, _, census = response_weights(wfns, meta)
+    if census is None:
+        _, _, _, _, census = response_weights(wfns, meta)
     for name, field in (("energies", "energy_sha256"),
                         ("occupations", "occupation_sha256")):
         if bank_io["identity"][name] != census[field]:
@@ -2518,6 +2523,16 @@ def _receipt(stage, census, bank_io):
 
 def _finish_receipt(receipt, meta, header, started):
     _resolve_reciprocity(receipt)
+    roots = receipt.pop("_trim_roots", {})
+    if roots:
+        values = np.asarray(jnp.stack(list(roots.values())))
+        receipt["trim_coulomb_root_gauge"] = {str(q): float(v) for q, v in zip(roots, values)}
+    pending = receipt.pop("_trim_fields", [])
+    if pending:
+        defects = np.asarray(jnp.stack([fields for _, _, _, fields in pending]))
+        receipt["trim_input_gauge"] = [
+            dict(q_parent=q, q_full=full, sample=sample, Wc=float(w), dWc_ds=float(dw))
+            for (q, full, sample, _), (w, dw) in zip(pending, defects)]
     receipt["seconds"]["total"] = time.monotonic()-started
     receipt["bank_complete"] = bool(header["complete"])
     receipt["capacity"] = meta.tangential_capacity.receipt()
@@ -2631,13 +2646,17 @@ def _batch_totals(run, finish, split):
     return _run_priced(split, canonical, label="moment correlations")
 
 
-def ordered_moments(steps, execute, h, a0, a1, o0, o1):
+def ordered_moments(steps, execute, h, a0, a1, o0, o1, *, support=None):
     """M0..M3 of an ordered charge bank from its scaled totals, one step per dispatch
     (``_response_programs``' ordered ``moments``). Every total is consumed: X_k is formed in
     its total's face, C_k accumulates in a face of its own (X2 and X3 are read again; C4 in
     X4's), and M_k in C_k's. At most X1..X3, C2, C3, the running C4 and one product's work
     are live."""
     xs = [execute(steps.term, (h, v), "moment_dyson") for v in (o0, a0, o1, a1)]
+    if support is not None:
+        # X0 and X1 are still bare and Coulomb-normalized here. The later
+        # physical Mj include the dressed recurrence and two more Coulomb roots.
+        support(xs[0], xs[1])
     cs = [xs[0]]
     for k in range(1, 4):
         c = xs[k]
@@ -2878,7 +2897,8 @@ def compute_moment_bank(wfns, meta, config, *, mesh_xy, sym, bank_io,
                         vertex=None, contact=None, direct_head=None):
     """Stage B: six exact correlations, physical recurrence, scratch write."""
     from file_io.tangential_store import write_tangential_bank
-    header, qids, census = _bank_context(wfns, meta, sym, bank_io, mesh_xy)
+    state = response_weights(wfns, meta)
+    header, qids, census = _bank_context(wfns, meta, sym, bank_io, mesh_xy, census=state[-1])
     receipt = _receipt("moments", census, bank_io)
     if not bool(sym.trs_allowed):
         # M1/M3 are the 1/s and 1/s^2 coefficients; the odd channel starts at
@@ -2894,6 +2914,25 @@ def compute_moment_bank(wfns, meta, config, *, mesh_xy, sym, bank_io,
     ordered = vertex is not None or not bool(sym.trs_allowed)
     _, _, moments, receipt["algebra"] = response_algebra(meta, config,
         mesh_xy=mesh_xy, n=n, ordered=ordered, photon=vertex is not None)
+    support_policy = (header["recipe"].get("tail_compression") or {}).get("physical_support")
+    if support_policy is not None:
+        from .tangential_ordered_support import POLICY, bounds, norm_program, transition_span
+        if support_policy != POLICY or not ordered or vertex is not None:
+            raise ValueError("ordered_optical support policy requires ordered scalar charge moments")
+        energy, occ = state[:2]
+        n_band = census["band_stop"] - census["band_start"]
+        gap = transition_span(energy[:, :n_band], occ[:, :n_band])
+        support_rows = {}
+        receipt["physical_support"] = dict(policy=POLICY, rows=support_rows)
+    del state
+
+    def record_support(x0, x1):
+        norm = np.asarray(execute(norm_program(mesh_xy), (x0, x1), "support_norm"))
+        ids = qids[q0:q1]
+        for q, (a, b), upper in zip(ids, norm, bounds(gap, norm), strict=True):
+            support_rows[str(int(q))] = dict(transfer_ry=gap, bare_0_upper_ry=float(a),
+                                             bare_1_upper_ry2=float(b), upper_ry=float(upper))
+
     # Every parent's totals in one stream (correlations outer would repeat each
     # correlation's Greens and kconv calls per q batch); a bank partly written
     # by an earlier attempt and a backend without the row-pass engine take the
@@ -2937,7 +2976,21 @@ def compute_moment_bank(wfns, meta, config, *, mesh_xy, sym, bank_io,
             ledger.live_stages = ambient
             name,_ = _reserve(meta,"bank_outputs_moments",(per_q*(q1-q0)+16)*face_bytes, book=False)
             ledger.live_stages = ambient+(name,)
-            if not np.asarray(header["moment_written"])[q0:q1].all():
+            complete = np.asarray(header["moment_written"])[q0:q1].all()
+            if complete and support_policy is not None:
+                # A partially completed bank can resume without its atomically
+                # committed per-q support receipt. Its stored Mj are *dressed*.
+                # Recover only the three equal-time terms in bare O0 and A0;
+                # the completed four physical moment arrays stay untouched.
+                with _moment_phase(receipt, "support_recovery"):
+                    h, _, _ = _coulomb_batch(meta, config, bank_io, mesh_xy, (q0, q1), execute)
+                    a0, o0, _ = exact_bare_moments(wfns, meta, mesh_xy=mesh_xy, q_ids=tuple(qids[q0:q1]),
+                                                   execute=execute, ordered=True, first_pair_only=True)
+                    record_support(execute(moments.term, (h, o0), "moment_dyson"),
+                                   execute(moments.term, (h, a0), "moment_dyson"))
+                    del h, o0, a0
+                    receipt["correlation_count"] += 3
+            if not complete:
                 # The roots first: their factorization runs beside no total.
                 with _moment_phase(receipt, "coulomb"):
                     h, hi, ranks = _coulomb_batch(meta, config, bank_io, mesh_xy, (q0,q1), execute)
@@ -2966,7 +3019,8 @@ def compute_moment_bank(wfns, meta, config, *, mesh_xy, sym, bank_io,
                         _check_bare_hermitian(mesh_xy, q0, receipt, A0=a0, A1=a1)
                 operands = (h,a0,a1,o0,o1) if ordered else (h,a0,a1)
                 with _moment_phase(receipt, "dyson"):
-                    result = (ordered_moments(moments, execute, *operands) if ordered and vertex is None
+                    result = (ordered_moments(moments, execute, *operands,
+                                              support=record_support if support_policy is not None else None) if ordered and vertex is None
                               else execute(moments, operands + (() if vertex is None else (contact,)),
                                            "moment_dyson"))
                     timing.stage_wait(result)
@@ -3075,6 +3129,19 @@ def _reciprocity_census_batch(receipt, value, trim_parents, qids, q0, u_ry, mesh
     entries = [(dict(q_parent=int(iq), q_full=int(qids[iq]), u_ry=float(u_ry)), i)
                for i, iq in enumerate(trim_parents)]
     receipt.setdefault("_reciprocity_pending", []).append((scalars, entries))
+
+
+@lru_cache(maxsize=None)
+def _trim_field_program(mesh):
+    from common.collectives import transpose_xy
+
+    @jax.jit
+    def measure(w, dw):
+        def defect(a):
+            return (jnp.linalg.norm(a-transpose_xy(a, mesh)) /
+                    jnp.maximum(jnp.linalg.norm(a), jnp.finfo(jnp.float64).tiny))
+        return jnp.stack((defect(w), defect(dw)))
+    return measure
 
 
 def _reciprocity_census(receipt, value, z_batch, q_full, parent, meta):
@@ -3253,7 +3320,8 @@ def _rule_round(trees, known, world):
         candidates = []
 
         def descend(i, node, odds, depth):
-            for half in trees[i].children(node):
+            tree = trees[i]
+            for half in getattr(tree, "speculative_children", tree.children)(node):
                 if trees[i].tried(half):
                     if half not in known[i]:
                         candidates.append((-odds, depth, len(candidates), i, half))
@@ -3578,8 +3646,9 @@ def response_quadrature(meta, sample_plan, receipt, support, *, group_size, prin
 
     Each node is ONE Green-pair evaluation that serves every member's forward
     and reverse orientation (see ``minimax.response_group_rules``).  The rule
-    is fitted on all samples at once, so its nodes and eqp do not depend on
-    ``group_size``; the evaluation streams the rule's nodes for at most
+    is fitted on the requested samples. A fresh compact, insulating bank can
+    coalesce a costly line when all sample rows fit. Held rules keep their
+    time nodes when memory changes. Evaluation streams at most
     ``group_size`` members per pass (``groups``).  A support with ``blocks``
     (the TD refit) takes :func:`_block_quadrature`.
 
@@ -3597,6 +3666,7 @@ def response_quadrature(meta, sample_plan, receipt, support, *, group_size, prin
                                  group_size=group_size, print_fn=print_fn)
     import minimax
     from .sigma_box_plan import snap_outward
+    from .tangential_recipe import SHARED_LINE_TIME_RULE
     z = bank_points(sample_plan)
     f, u, refs = support["f"], support["u"], support["refs"].copy()
     mu = support["mu"]
@@ -3608,6 +3678,16 @@ def response_quadrature(meta, sample_plan, receipt, support, *, group_size, prin
     session = getattr(meta, "tangential_response_rules", None)
     old = None if session is None else session.get("frequency")
     metallic = sample_plan["census"]["partial_at_mu"]
+    packet_rule = sample_plan.get("response_time_rule") if requests is None and not rule_options else None
+    requests = (response_groups(z, len(z)) if requests is None
+                else [[int(m) for m in members] for members in requests])
+    options = dict(rule_options or {})
+    # Packet slots only batch evaluation. Accuracy, requested members and construction gates
+    # determine which scalar rows were certified and belong to the held rule.
+    rule_request = (float(sample_plan["bank_rule_tolerance"]), tuple(map(tuple, requests)), options)
+    if packet_rule:
+        rule_request += (packet_rule,)
+    same_request = old is not None and old.get("rule_request") == rule_request
     failed = [] if old is None else [
         text for text, held in (
             (f"lo {old['lo']:.6g} -> {lo:.6g} Ry", old["lo"] <= lo),
@@ -3616,6 +3696,7 @@ def response_quadrature(meta, sample_plan, receipt, support, *, group_size, prin
              old["decay_rate"] <= decay_rate),
             (f"amplitude {old['amplitude']:.6g} -> {amplitude:.6g}", old["amplitude"] >= amplitude),
             (f"metallic {old['metallic']} -> {metallic}", old["metallic"] == metallic),
+            ("rule tolerance, member groups or options changed", same_request),
             (f"z moved (max {np.max(np.abs(old['z']-z))*RYD_TO_EV:.3g} eV)"
              if np.shape(old["z"]) == np.shape(z) else "z sample count changed",
              np.array_equal(old["z"], z)))
@@ -3641,16 +3722,11 @@ def response_quadrature(meta, sample_plan, receipt, support, *, group_size, prin
             else amplitude)
         plan = dict(lo=snap_outward(support["lo"]-pad, 1., -1),
                     hi=snap_outward(support["hi"]+pad, 1., +1), z=z, metallic=metallic,
-                    decay_rate=plan_decay_rate, amplitude=plan_amplitude)
+                    decay_rate=plan_decay_rate, amplitude=plan_amplitude, rule_request=rule_request)
         plan["reference"] = 0. if plan["decay_rate"] else plan["lo"]
-        # One rule on every sample, whatever the evaluation group: the node set
-        # (and so eqp) never depends on the memory budget; the group only
-        # batches the evaluation below.
-        requests = (response_groups(z, len(z)) if requests is None
-                    else [[int(m) for m in r] for r in requests])
-        previous = [] if old is None else old["rule_groups"]
+        # A held rule certifies the same samples when evaluation batches shrink.
+        previous = old["rule_groups"] if same_request else []
         from .response_pencil import response_pencil_source
-        options = dict(rule_options or {})
         pencil = response_pencil_source()
         if options.get("capacity") not in (None, minimax.RESPONSE_RULE_CAPACITY):
             pencil = None                     # the device pencils serve the bank's rank only
@@ -3660,11 +3736,14 @@ def response_quadrature(meta, sample_plan, receipt, support, *, group_size, prin
         def tree(members):
             local = {m: i for i, m in enumerate(members)}
             warm = [dict(rule, members=[local[m] for m in rule["members"]])
-                    for rule in previous if set(rule["members"]) <= set(members)]
+                    for rule in previous if "causal_orders" not in rule and set(rule["members"]) <= set(members)]
             return minimax.ResponseGroupTree(
                 plan["lo"], plan["hi"], z[members],
                 rel_tol=sample_plan["bank_rule_tolerance"]/plan["amplitude"],
-                decay_rate=plan["decay_rate"], previous=warm, pencil=pencil, **options)
+                decay_rate=plan["decay_rate"], previous=warm, pencil=pencil,
+                causal_packets=bool(packet_rule),
+                share_line=(packet_rule == SHARED_LINE_TIME_RULE and len(members) <= group_size),
+                **options)
 
         with timing.section("bank.rule_construction", announce=True):
             plan["rule_groups"] = [
@@ -3684,10 +3763,15 @@ def response_quadrature(meta, sample_plan, receipt, support, *, group_size, prin
               for a in range(0, len(rule["members"]), group_size)]
     receipt["rule_provider"] = ("minimax shared-node group fit (forward t, reverse conj t from "
                                 "one Green pair); sampled scalar accuracy")
+    if any("shared_line_times" in g for g in groups):
+        receipt["rule_provider"] += "; imaginary samples share the off-axis times"
+    if any("causal_orders" in g for g in groups):
+        receipt["rule_provider"] += "; causal orders mark continuum-bounded Gaussian packets"
     receipt["rule"] = dict(interval_ry=[plan["lo"], plan["hi"]], group_size=group_size,
         groups=[dict(members=[int(m) for m in g["members"]], count=int(g["count"]),
                      sampled_error=g["sampled_error"].tolist(),
-                     coefficient_mass=g["coefficient_mass"].tolist()) for g in groups],
+                     coefficient_mass=g["coefficient_mass"].tolist(),
+                     **({"causal_orders": g["causal_orders"]} if "causal_orders" in g else {})) for g in groups],
         decay_rate_ry_inv=plan["decay_rate"], occupation_amplitude=plan["amplitude"], reused=reuse)
     receipt["nodes"] = int(sum(g["count"] for g in groups))
     if jax.process_index() == 0:
@@ -4432,6 +4516,9 @@ def produce_sample_bank(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_i
         # ordered=True stores the physical orientation W_q = FT_q[W].
         ordered = vertex is not None or not bool(sym.trs_allowed)
         tr_odd_census = bool(config.debug.sigma_freq_debug_output)
+        certify_trim = (not ordered and sample_plan.get("tail_compression", {}).get("trim_closure")
+                        == "verified-real-charge-v1")
+
         if ordered != bool(header.get("ordered")):
             raise ValueError("GATE response_representation: got: a bank whose ordered layout disagrees "
                              "with the measured time reversal; fix: rebuild the bank")
@@ -4852,6 +4939,20 @@ def produce_sample_bank(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_i
                            if partner else direct_head["dWc_ds"][sample])
             slope = gamma_add(slope, coefficient)
             value = gamma_add(value, head_update)
+        if certify_trim and not partner:
+            # Inspect the original dense operators while both fields still exist,
+            # including real-line samples normally retained only as action panels.
+            from common.collectives import xy_tile_mesh
+            for iq in range(q0, q1):
+                full = int(qids[iq])
+                if _self_negative(full, meta):
+                    roots_measured = receipt.setdefault("_trim_roots", {})
+                    if iq not in roots_measured:
+                        root = _parent_row(h, iq-q0, mesh_xy)
+                        roots_measured[iq] = _trim_field_program(xy_tile_mesh(root))(root, root)[0]
+                    fields = tuple(_parent_row(a, iq-q0, mesh_xy) for a in (value, slope))
+                    measured = _trim_field_program(xy_tile_mesh(fields[0]))(*fields)
+                    receipt.setdefault("_trim_fields", []).append((iq, full, sample, measured))
         if need_value and not partner:
             if vertex is not None:
                 _photon_sample_norms(receipt,value,q0,sample,bank_io["photon_layout"],mesh_xy)

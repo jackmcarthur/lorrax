@@ -41,7 +41,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
-from distrib_la._result_check import native_eigh
+from distrib_la._result_check import checked_local_eigh, native_eigh
 from jax import shard_map
 from distrib_la.local_lu import solve_local
 from distrib_la.resolve import mesh_key
@@ -153,30 +153,9 @@ def _pad_leading(a, amount: int):
     return jnp.pad(a, ((0, amount), (0, 0), (0, 0)))
 
 
-def _checked_eigh(a):
-    """Check Hermiticity where eigh already owns local complete matrices.
-
-    The reduction fuses the local transpose/difference, with no face
-    exchange. Invalid local batches skip the solver and return a NaN spectrum;
-    the existing replicated-spectrum readback refuses them on every rank.
-    """
-    from distrib_la.tolerance import roundoff_tol
-    defect = jnp.max(jnp.abs(a - jnp.conj(jnp.swapaxes(a, -1, -2))), axis=(-2, -1))
-    scale = jnp.max(jnp.abs(a), axis=(-2, -1))
-    valid = jnp.all(jnp.isfinite(scale) & (defect <= roundoff_tol(a.shape[-1], dtype=a.dtype) * scale))
-    def solve(value):
-        return native_eigh(value)
-    def refuse(value):
-        return (jnp.full(value.shape[:-1], jnp.nan, dtype=value.real.dtype),
-                jnp.zeros_like(value))
-    return jax.lax.cond(valid, solve, refuse, a)
-
-
 def _real_mask(local_nb: int, nbatch: int, py: int):
     first = (jax.lax.axis_index("x") * py + jax.lax.axis_index("y")) * local_nb
     return first + jnp.arange(local_nb) < nbatch
-
-
 def _local_stack_eigh(op: str, A, *, nbatch: int, py: int):
     """Eigh of a rank's whole local stack in ONE batched call.
 
@@ -195,7 +174,7 @@ def _local_stack_eigh(op: str, A, *, nbatch: int, py: int):
     if op == "normal_eigh":
         w, z = _normal_svd(A, native_eigh)
     elif op == "checked_eigh":
-        w, z = _checked_eigh(A)
+        w, z = checked_local_eigh(A)
     else:
         w, z = native_eigh(A)
     return (jnp.where(real[:, None], w, jnp.zeros((), w.dtype)),

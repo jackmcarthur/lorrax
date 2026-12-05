@@ -22,6 +22,11 @@ What lives in ``isdf_header``
   (= ``r_mu_fft_idx / FFTgrid``).  Carried for human-readable
   inspection and for downstream callers that work in fractional
   coords; redundant with ``r_mu_fft_idx``.
+- ``centroids`` attribute ``centroid_lattice`` (3,) int64, only when the
+  rows index a lattice ``M`` other than the FFT box: the rows of
+  ``r_mu_fft_idx`` are then rows on ``M`` and ``r_mu_crystal`` is
+  ``r_mu_fft_idx / M``.  Every reader compares it with the lattice it
+  reads rows on and refuses a difference (``GATE isdf_centroid_lattice``).
 - ``zeta_is_done`` (scalar bool, dataset shape ()):  ``True`` once the
   whole ``zeta_q`` dataset has been written.  The writer initially
   writes ``False`` alongside ``mf_header`` / centroid tables, and
@@ -65,6 +70,7 @@ from .wfn_basis import (
     WavefunctionBasisReceipt,
     centroid_table_md5,
 )
+from .centroids import rows_to_frac
 from .commit_state import open_h5_settled
 
 
@@ -158,6 +164,13 @@ class IsdfHeader:
                                  # refits unless this matches the current run
                                  # EXACTLY.  ``None`` on legacy files => no
                                  # reuse (refit), which is the safe direction.
+    centroid_lattice: tuple | None = None
+                                 # ``(M1, M2, M3)`` when the rows of
+                                 # ``r_mu_fft_idx`` index a lattice other than
+                                 # the FFT box (``centroids`` attribute
+                                 # ``centroid_lattice``); ``None`` for FFT-box
+                                 # cells, the reading of every file without
+                                 # the attribute.
 
     @property
     def n_rmu(self) -> int:
@@ -183,10 +196,14 @@ class IsdfHeader:
         ngk_per_q: np.ndarray | None = None,
         zeta_cutoff_ry: float | None = None,
         fit_provenance: str | None = None,
+        lattice: tuple[int, int, int] | None = None,
     ) -> 'IsdfHeader':
-        """Build a header from centroid FFT-grid indices.
+        """Build a header from centroid rows.
 
-        ``r_mu_crystal`` is derived as ``r_mu_fft_idx / fft_grid``.
+        The rows of ``r_mu_fft_idx`` index ``lattice`` ``(M1, M2, M3)``, the
+        FFT grid when ``lattice`` is ``None``; ``r_mu_crystal`` is derived as
+        ``r_mu_fft_idx / lattice``, and a lattice other than ``fft_grid`` is
+        recorded as ``centroid_lattice``.
         ``zeta_is_done`` defaults ``False`` for the writer path — the
         writer flips it to ``True`` via :func:`mark_zeta_done` after
         the final chunk is on disk.  ``zeta_layout`` defaults to
@@ -203,8 +220,10 @@ class IsdfHeader:
         if idx.ndim != 2 or idx.shape[1] != 3:
             raise ValueError(
                 f"r_mu_fft_idx must be (n_rmu, 3); got {idx.shape}")
-        fg = np.asarray(fft_grid, dtype=np.float64).reshape(3)
-        crystal = idx.astype(np.float64) / fg[None, :]
+        centroid_lattice = (None if lattice is None
+                            else off_box_lattice(lattice, fft_grid))
+        crystal = rows_to_frac(
+            idx, np.asarray(centroid_lattice or fft_grid).reshape(3))
 
         # G-flat metadata coercion / validation.
         gv = None
@@ -244,7 +263,63 @@ class IsdfHeader:
             zeta_cutoff_ry=cutoff,
             fit_provenance=(None if fit_provenance is None
                             else str(fit_provenance)),
+            centroid_lattice=centroid_lattice,
         )
+
+
+def off_box_lattice(lattice, fft_grid) -> tuple | None:
+    """``lattice`` as three ints, or ``None`` when it is the FFT grid.
+
+    The header's spelling of the lattice centroid rows index: only a lattice
+    other than the FFT box is recorded, so files of box cells keep their bytes.
+    """
+    lattice = tuple(int(v) for v in np.asarray(lattice).reshape(3))
+    box = tuple(int(v) for v in np.asarray(fft_grid).reshape(3))
+    return None if lattice == box else lattice
+
+
+def refuse_isdf_lattice(recorded, expected, where) -> None:
+    """Refuse centroid rows recorded on another lattice than the reader's.
+
+    ``recorded`` / ``expected``: :func:`off_box_lattice` spellings (``None``
+    for FFT-box cells) of the file's lattice and of the lattice the reader
+    turns rows into positions with.
+    """
+    name = lambda m: "the FFT box" if m is None else f"the lattice {tuple(m)}"
+    recorded = None if recorded is None else tuple(int(v) for v in recorded)
+    expected = None if expected is None else tuple(int(v) for v in expected)
+    if recorded != expected:
+        raise ValueError(
+            f"GATE isdf_centroid_lattice: got: {where} with centroid rows on "
+            f"{name(recorded)}; want: rows on {name(expected)}; why: this "
+            "reader turns the rows into positions on its own lattice and "
+            "would place every centroid wrongly; fix: use the tensor file "
+            "fitted with this run's centroid file, or refit.")
+
+
+def require_centroid_rows(group, rows, lattice, fft_grid) -> None:
+    """Refuse a header group that was not made with these centroid rows.
+
+    ``group``: an open header group holding ``centroids``
+    (:func:`write_centroid_coordinates`); ``rows`` (n_mu, 3) integers on
+    ``lattice`` ``(M1, M2, M3)``.  The file's lattice and its rows must both
+    be the run's: the same integers on another lattice are other points.
+    """
+    centroids = group['centroids']
+    where = f"{group.file.filename}:{group.name}"
+    refuse_isdf_lattice(centroids.attrs.get('centroid_lattice'),
+                        off_box_lattice(lattice, fft_grid), where)
+    got = np.asarray(centroids['r_mu_fft_idx'][:], dtype=np.int64)
+    want = np.asarray(rows, dtype=np.int64)
+    if got.shape != want.shape or not np.array_equal(got, want):
+        raise ValueError(
+            f"GATE isdf_centroid_lattice: got: {where} with {got.shape[0]} "
+            f"centroid rows that are not this run's {want.shape[0]} rows on "
+            f"the lattice {tuple(int(v) for v in lattice)}; want: the same "
+            "rows in the same order; why: the tensors are indexed by "
+            "centroid, so another set makes every element a different "
+            "quantity; fix: use the tensor file fitted with this run's "
+            "centroid file, or refit.")
 
 
 # ---------------------------------------------------------------------------
@@ -294,15 +369,22 @@ def bind_isdf_attrs(obj: object, isdf: IsdfHeader) -> None:
 # Write
 # ---------------------------------------------------------------------------
 
-def write_centroid_coordinates(group, r_mu_fft_idx, r_mu_crystal):
+def write_centroid_coordinates(group, r_mu_fft_idx, r_mu_crystal,
+                               centroid_lattice):
     """Write the shared spatial-coordinate table below an HDF5 header group.
 
-    Both arrays have shape (n_mu, 3), in FFT-grid and fractional crystal
-    coordinates respectively. Only small host metadata enters this routine.
+    Both arrays have shape (n_mu, 3): integer rows and fractional crystal
+    coordinates ``rows / lattice``.  ``centroid_lattice`` is the
+    :func:`off_box_lattice` spelling of the lattice the rows index: ``None``
+    for FFT-box cells (nothing more is written), else ``(M1, M2, M3)``,
+    recorded as the int64 attribute ``centroids.attrs['centroid_lattice']``
+    that every reader checks.  Only small host metadata enters this routine.
     """
     c = group.create_group('centroids')
     c.create_dataset('r_mu_fft_idx', data=r_mu_fft_idx)
     c.create_dataset('r_mu_crystal', data=r_mu_crystal)
+    if centroid_lattice is not None:
+        c.attrs['centroid_lattice'] = np.asarray(centroid_lattice, dtype=np.int64)
 
 
 def write_isdf_header(
@@ -326,7 +408,8 @@ def write_isdf_header(
         g.create_dataset('vertex_mu_L', data=np.int32(header.vertex_mu_L))
         g.create_dataset('zeta_is_done', data=np.bool_(header.zeta_is_done))
         g.create_dataset('zeta_layout', data=np.bytes_(header.zeta_layout))
-        write_centroid_coordinates(g, header.r_mu_fft_idx, header.r_mu_crystal)
+        write_centroid_coordinates(g, header.r_mu_fft_idx, header.r_mu_crystal,
+                                   header.centroid_lattice)
         # G-flat metadata — only written when present.
         if header.gvec_components is not None:
             g.create_dataset('gvec_components', data=header.gvec_components)

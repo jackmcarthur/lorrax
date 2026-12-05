@@ -407,6 +407,99 @@ def refuse_padded_gvecs_without_mask(
 #  The gather index
 # ===========================================================================
 
+def box_cells_to_miller(cells, fft_grid, *, xp=np):
+    """Inverse of :func:`build_sphere_box_index` on live slots.
+
+    ``cells`` ``(...)`` int: flat C-order FFT-box cells of sphere slots, a
+    value ``>= n_rtot`` on a pad slot.  Returns ``(miller (..., 3) int32,
+    live (...) bool)``: the signed Miller index ``G`` of every live slot
+    (``(0, 0, 0)`` on a pad slot) in the ``fftfreq`` convention, a box
+    component ``c`` in ``[0, n)`` meaning ``c - n`` when ``2c >= n``.  A
+    wavefunction sphere never reaches the Nyquist component, so this is the
+    ``G`` the file stored.  ``xp`` is ``numpy`` (host tables) or
+    ``jax.numpy`` (inside a kernel, on the replicated sphere index).
+    """
+    nx, ny, nz = (int(v) for v in fft_grid)
+    live = cells < nx * ny * nz
+    c = xp.where(live, cells, 0)
+    comp = xp.stack([c // (ny * nz), (c // nz) % ny, c % nz], axis=-1)
+    box = xp.asarray((nx, ny, nz), dtype=comp.dtype)
+    return xp.where(2 * comp >= box, comp - box, comp).astype(xp.int32), live
+
+
+def lattice_phase_tile(miller, live, rows, lattice):
+    """``E[g, μ] = exp(2πi G_g · r_μ / M)``, zero on pad slots; exact residues.
+
+    The kernel of ``ψ(u_μ) = Σ_G c(G) e^{2πi G·u_μ}`` at points
+    ``u_μ = r_μ / M`` of a lattice ``M = (M_1, M_2, M_3)``.  The residue
+    ``(G_a r_{μa} mod M_a) / M_a`` is formed in integers, the twiddles an FFT
+    on that lattice uses, so the phase carries no rounding from ``G·u``.
+
+    Parameters
+    ----------
+    miller : (n_g, 3) int32
+        Signed Miller indices (:func:`box_cells_to_miller`).
+    live : (n_g,) bool
+        False on pad slots (their row of E is zero).
+    rows : (n_μ, 3) int32
+        Lattice rows in ``[0, M_a)``.
+    lattice : (3,) int32
+        Lattice extents; ``|G_a| r_a`` must stay below 2³¹
+        (:func:`refuse_residue_overflow`).
+
+    Returns
+    -------
+    (n_g, n_μ) complex128, unsharded: call inside a ``shard_map`` on one
+    rank's slots and one centroid tile (``16·n_g·n_μ`` bytes).
+    """
+    import jax.numpy as jnp
+    frac = jnp.sum(
+        (jnp.mod(miller[:, None, :] * rows[None, :, :], lattice)
+         ).astype(jnp.float64) / lattice.astype(jnp.float64), axis=-1)
+    return jnp.where(live[:, None], jnp.exp(2j * jnp.pi * frac), 0)
+
+
+def refuse_residue_overflow(fft_grid, lattice, who: str) -> None:
+    """Refuse a lattice whose residues ``G_a r_a`` leave int32.
+
+    ``|G_a| <= n_a // 2`` on the FFT box ``n`` and ``r_a < M_a``, so the
+    products of :func:`lattice_phase_tile` are exact when
+    ``(n_a // 2) M_a < 2³¹`` on every axis.
+    """
+    worst = max((int(n) // 2) * int(m) for n, m in zip(fft_grid, lattice))
+    if worst >= 2**31:
+        raise ValueError(
+            f"GATE centroid_lattice_int32: got: {who} with the centroid "
+            f"lattice {tuple(int(m) for m in lattice)} on the FFT box "
+            f"{tuple(int(n) for n in fft_grid)} (largest residue product "
+            f"{worst}); want: (n_a // 2) * M_a < 2**31 on every axis; why: "
+            "the phase residues G_a r_a are formed in int32 and would wrap; "
+            "fix: place the centroids on a coarser invariant lattice.")
+
+
+def refuse_nyquist_slots(cells, fft_grid, who: str) -> None:
+    """Refuse a live sphere slot on the Nyquist plane of an even box axis.
+
+    :func:`box_cells_to_miller` reads a slot at ``c_a = n_a / 2`` as
+    ``G_a = -n_a / 2``; the two Miller indices give the same phase at box
+    cells only.  A caller that evaluates the sphere at points off the box
+    calls this first.  ``cells`` as in :func:`box_cells_to_miller` (numpy).
+    """
+    box = np.asarray(fft_grid, dtype=np.int64).reshape(3)
+    flat = np.asarray(cells, dtype=np.int64)
+    flat = flat[flat < int(np.prod(box))]
+    comp = np.stack([flat // (box[1] * box[2]), (flat // box[2]) % box[1],
+                     flat % box[2]], axis=-1)
+    if np.any(2 * comp == box[None, :]):
+        raise ValueError(
+            f"GATE centroid_lattice_nyquist: got: a live plane-wave slot at "
+            f"G_a = n_a/2 of the FFT box {tuple(box.tolist())} ({who}); want: "
+            f"every |G_a| < n_a/2; why: such a slot has two Miller indices "
+            f"(+-n_a/2) that agree only at box cells, and the centroid rows lie "
+            f"off the box; fix: a larger FFT box, or a centroid file of FFT-box "
+            f"points.")
+
+
 def build_sphere_box_index(
     gvecs_per_k: Sequence[np.ndarray] | np.ndarray,
     fft_grid: tuple[int, int, int],

@@ -17,28 +17,38 @@ import numpy as np
 #: Existing restart/ISDF centroid-table content identity, now named once.
 #: The bytes are unchanged from the historical
 #: ``gw.gw_init._centroid_table_md5`` contract: int64, C order, bare MD5
-#: hexadecimal digest.
+#: hexadecimal digest; rows off the FFT box append their lattice
+#: (:func:`centroid_table_md5`).
 CENTROID_TABLE_FINGERPRINT_SCHEME = "int64-c-order-md5-v1"
 
 
-def centroid_table_md5(centroid_fft_idx) -> str:
+def centroid_table_md5(centroid_rows, lattice, fft_grid) -> str:
     """Return the canonical restart centroid-table content digest.
 
-    FFT-grid indices, rather than fractional-coordinate text, define the
-    sampled basis: distinct text representations that snap to the same grid
-    points therefore have one identity.
+    ``centroid_rows`` ``(n_rmu, 3)`` integer rows on ``lattice``
+    ``(M1, M2, M3)`` (``file_io.centroids``).  Rows, rather than
+    fractional-coordinate text, define the sampled basis: distinct text
+    representations that snap to the same points therefore have one
+    identity.  On the FFT box (``lattice == fft_grid``) the digest is the MD5
+    of the int64 C-order rows, every digest written before the lattice
+    existed; on any other lattice the same bytes are followed by the three
+    int64 extents, so one row table on two lattices has two identities.
     """
     try:
         import jax
-        values = jax.device_get(centroid_fft_idx)
+        values = jax.device_get(centroid_rows)
     except ImportError:  # pragma: no cover - h5py-only inspection installs
-        values = centroid_fft_idx
+        values = centroid_rows
     table = np.ascontiguousarray(np.asarray(values, dtype=np.int64))
     if table.ndim != 2 or table.shape[1] != 3:
         raise ValueError(
-            "centroid_table_md5 requires FFT-grid indices with shape "
+            "centroid_table_md5 requires centroid rows with shape "
             f"(n_rmu, 3); got {table.shape}")
-    return hashlib.md5(table.tobytes()).hexdigest()
+    digest = hashlib.md5(table.tobytes())
+    grid = np.asarray(lattice, dtype=np.int64).reshape(3)
+    if not np.array_equal(grid, np.asarray(fft_grid, dtype=np.int64).reshape(3)):
+        digest.update(grid.tobytes())
+    return digest.hexdigest()
 
 
 @dataclass(frozen=True)
@@ -163,15 +173,20 @@ class WavefunctionBasisReceipt:
         band_interval,
         fft_grid,
         centroid_fft_idx,
+        centroid_lattice,
         n_rmu_logical: int,
         n_rmu_padded: int,
     ) -> "WavefunctionBasisReceipt":
-        """Build the receipt from the canonical WFN/transform/hash owners."""
+        """Build the receipt from the canonical WFN/transform/hash owners.
+
+        ``centroid_fft_idx`` are rows on ``centroid_lattice`` (the FFT grid
+        for box cells; :func:`centroid_table_md5`)."""
         return cls._from_source(
             wfn=wfn, wfn_fingerprint_binding=None,
             role=role, bispinor=bispinor, band_interval=band_interval,
             bispinor_lift=bispinor_lift,
             fft_grid=fft_grid, centroid_fft_idx=centroid_fft_idx,
+            centroid_lattice=centroid_lattice,
             n_rmu_logical=n_rmu_logical, n_rmu_padded=n_rmu_padded)
 
     @classmethod
@@ -186,6 +201,7 @@ class WavefunctionBasisReceipt:
         band_interval,
         fft_grid,
         centroid_fft_idx,
+        centroid_lattice,
         n_rmu_logical: int,
         n_rmu_padded: int,
     ) -> "WavefunctionBasisReceipt":
@@ -195,6 +211,7 @@ class WavefunctionBasisReceipt:
             role=role, bispinor=bispinor, band_interval=band_interval,
             bispinor_lift=bispinor_lift,
             fft_grid=fft_grid, centroid_fft_idx=centroid_fft_idx,
+            centroid_lattice=centroid_lattice,
             n_rmu_logical=n_rmu_logical, n_rmu_padded=n_rmu_padded)
 
     @classmethod
@@ -209,6 +226,7 @@ class WavefunctionBasisReceipt:
         band_interval,
         fft_grid,
         centroid_fft_idx,
+        centroid_lattice,
         n_rmu_logical: int,
         n_rmu_padded: int,
     ) -> "WavefunctionBasisReceipt":
@@ -254,12 +272,12 @@ class WavefunctionBasisReceipt:
             raise ValueError(
                 "WavefunctionBasisReceipt logical centroid extent differs "
                 f"from the exact table: {logical} vs {centroids.shape[0]}")
-        grid_array = np.asarray(grid, dtype=np.int64)
+        lattice = tuple(int(v) for v in np.asarray(centroid_lattice).reshape(3))
         if (np.any(centroids < 0)
-                or np.any(centroids >= grid_array[None, :])):
+                or np.any(centroids >= np.asarray(lattice, np.int64)[None, :])):
             raise ValueError(
-                "WavefunctionBasisReceipt centroid indices must lie inside "
-                f"fft_grid={grid}")
+                "WavefunctionBasisReceipt centroid rows must lie inside "
+                f"their lattice {lattice} (fft_grid={grid})")
         fingerprint = (
             wfn_fingerprint(wfn)
             if wfn_fingerprint_binding is None
@@ -271,7 +289,7 @@ class WavefunctionBasisReceipt:
             band_interval=(start, stop),
             fft_grid=grid,
             centroid_fingerprint_scheme=CENTROID_TABLE_FINGERPRINT_SCHEME,
-            centroid_table_md5=centroid_table_md5(centroids),
+            centroid_table_md5=centroid_table_md5(centroids, lattice, grid),
             n_rmu_logical=logical,
             n_rmu_padded=int(n_rmu_padded),
             source_identity=FULL_BLOCH_TRANSFORM_SCHEME,
@@ -291,6 +309,7 @@ class WavefunctionBasisReceipt:
         band_interval,
         fft_grid,
         centroid_fft_idx,
+        centroid_lattice,
         n_rmu_logical: int,
         n_rmu_padded: int,
         where: str,
@@ -301,6 +320,7 @@ class WavefunctionBasisReceipt:
             bispinor_lift=bispinor_lift,
             band_interval=band_interval, fft_grid=fft_grid,
             centroid_fft_idx=centroid_fft_idx,
+            centroid_lattice=centroid_lattice,
             n_rmu_logical=n_rmu_logical, n_rmu_padded=n_rmu_padded)
         differing = [
             item.name for item in fields(self)

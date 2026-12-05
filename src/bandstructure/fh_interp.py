@@ -3009,7 +3009,7 @@ def initialize_wfns(input_path: str, params: dict, log_fn, eqp_file: str | None 
     ``min_k ‖O[m,:]‖`` = 0.23…0.27 in the α-space overlap, and the on-grid
     tile null reads 1.267 against a 5.0e-02 bracket.
     """
-    from file_io.centroids import load_centroid_basis
+    from file_io.centroids import load_centroid_basis, refuse_lattice_rows
 
     input_dir = os.path.dirname(os.path.abspath(input_path))
 
@@ -3049,6 +3049,7 @@ def initialize_wfns(input_path: str, params: dict, log_fn, eqp_file: str | None 
     centroid_basis = load_centroid_basis(
         centroid_path, tuple(int(x) for x in wfn.fft_grid), sym=sym,
         selection=centroid_subset_idx)
+    refuse_lattice_rows(centroid_basis.lattice, wfn.fft_grid, "Fourier-Hamiltonian interpolation")
     centroid_indices = centroid_basis.centroid_indices
     if not centroid_basis.orbit_closed:
         raise ValueError(

@@ -340,6 +340,26 @@ $$
 
 $E$ runs over the reads, each requested state's energy plus multiples of `sigma_omega_step_ev` within ±5 eV, and $\Omega_R=\max|E-E_F|$ is their reach. The requested states are set by `sigma_out_of_grid` (under `cover`, every active band above `sc_frozen_core_bands`), `sigma_omega_min_ev` and `sigma_omega_max_ev`. Under `qp_solver = self_consistent` a requested state must also be a quasiparticle, $Z\in(0,1]$; that class is taken at map 1 and held, so a state whose $Z$ crosses the bound between maps never moves the line. With $\epsilon=10^{-3}$ and $h=2.6$ eV the spacing $\pi h/\ln(4/\epsilon)$ is 0.98 eV. The sites run from $\max(h,\text{first spacing})$ to the largest crossing, and crossings at or below $h$ count as none. The clamp keeps at least 18 supports in the pencil, line and imaginary together, and at most 40 bank samples, held supports included, and where the two conflict the floor wins.
 
+With `sigma_w_accuracy = compact`, the initial row also accounts for the occupations in the physical Σ sum. A partially occupied intermediate level can resonate on either branch. If the established row ends before any transfer in the requested Σ interval, its endpoint is extended to cover that transfer. The header records the furthest reachable transfer and the actual endpoint. Compact then retains a subset of the row, including both endpoints, with the imaginary supports and the moment constraints described below. The list of retained sites and the cap on the number of poles are described in the [compact model prescription](https://github.com/jackmcarthur/lorrax/blob/main/docs/theory/tangential-w-model.md#compact-frequency-sampling).
+
+**Choosing an accuracy**
+
+For full-Hamiltonian one-shot optical levels, set `compute_mode = tangential`
+and `sigma_w_accuracy = optical`. The default interval is $E_F\pm 2.5$ eV
+and the measured broadening is 0.25 eV. The WFN time-reversal verdict selects
+the charge model. Reciprocal inputs keep at least 99.9% of each optical and
+exterior charge trace or the checked parent at each momentum. Broken-time-reversal
+inputs use the signed model with passive occupations, one-shot RPA, every
+physical q and `head_correction = off`. The model retains the full external
+Hamiltonian in either case. At 0.25 eV broadening the mean absolute error in
+this window was 4.00 meV in AgI, 3.19 meV in TlBr, 4.39 meV in Fe and
+3.15 meV in Ni. With 348 rather than 1,188 centroids, Ni gave 12.48 meV.
+For wider energy windows, smaller broadenings or linewidths, compare with
+contour deformation on the same spatial basis. See the [optical model and benchmark conditions](https://github.com/jackmcarthur/lorrax/blob/main/docs/theory/tangential-w-model.md#optical-quasiparticle-window).
+
+- With 0.25 eV broadening, `sigma_w_accuracy = compact` gave mean on-shell quasiparticle errors of 2.36, 3.29 and 1.45 meV in 16-band Si, MgO and diamond against contour deformation. The respective largest errors were 21.5, 72.7 and 40.7 meV. Screening used 100, 200 and 60 bands.
+- Check metals, smaller broadenings and 1 meV targets against contour deformation in the requested band interval. In ferromagnetic Fe at 0.25 eV, the mean over 484 levels within 2.5 eV of the Fermi energy was 40.46 meV with `compact` and 52.32 meV with `production` (839 centroids, 64 momenta, full 35-band Hamiltonian). In Si at 0.05 eV, `compact_narrow` gave 0.33 meV within 2 eV and 14.19 meV across all 16 bands.
+
 ### <span class="n">7.2</span> Imaginary supports {: #sup-imag }
 
 `gw.tangential_recipe.imaginary_sample_count`
@@ -508,6 +528,7 @@ The synthesis of (6.1) with the weight $-1/\Omega_j$ in place of the time factor
 |---|---|---|
 | [`compute_mode`](../drivers/gw/keywords.md#compute_mode) | `auto` | `tangential` selects this model; `auto` never selects it. |
 | [`sigma_w_accuracy`](../drivers/gw/keywords.md#sigma_w_accuracy) | `production` | Recipe tier, which sets every constant of §[8.4](#keys-recipe). `relaxed` also defaults an omitted `sigma_quadrature_eps` to `5e-4`. |
+| [`sigma_w_qp_window_ev`](../drivers/gw/keywords.md#sigma_w_qp_window_ev) | `-2.5:2.5` | Optical quasiparticle window relative to the self-energy Fermi energy (eV). |
 | [`sigma_regularization_ev`](../drivers/gw/keywords.md#sigma_regularization_ev) | `0.25` | $\eta$, which sets $h=\max(2.6\ \mathrm{eV},4\eta)$, $u_{\min}=\max(E_g,4\eta)$ and the width of $g$. |
 | [`sigma_w_support_sites_ev`](../drivers/gw/keywords.md#sigma_w_support_sites_ev) | empty | Explicit line and imaginary sites and an optional height (§[7.3](#sup-held)). Debug. |
 | [`sigma_omega_step_ev`](../drivers/gw/keywords.md#sigma_omega_step_ev) | `0.25` | Step of the reads within ±5 eV of each requested state. |
@@ -528,7 +549,7 @@ The synthesis of (6.1) with the weight $-1/\Omega_j$ in place of the time factor
 
 ### <span class="n">8.4</span> Recipe constants {: #keys-recipe }
 
-No input key reaches the constants below. `sigma_w_accuracy` picks a column of the hashed recipe table `shared_real_pole_v1_r3b` (`RECIPE_VERSION = shared_real_pole_v1_r5`). The table hash enters the model identity, so a store built under another recipe is rebuilt on restart, not reused.
+No input key reaches the constants below. `sigma_w_accuracy` picks a column of the hashed recipe table `shared_real_pole_v1_r3b` (`RECIPE_VERSION = shared_real_pole_v1_r5`). The R5 identity applies to the `production` and `relaxed` columns. The compact tier authenticates its own reduction rule, delivered frequencies and line heights in the model identity.
 
 | Constant | `production` | `relaxed` | Role |
 |---|---|---|---|

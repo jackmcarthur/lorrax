@@ -85,7 +85,7 @@ def test_parent_loader_prices_before_read_and_rechecks_cached_programs(monkeypat
             memory.set_budget(memory._in_use() + 64)
         def load():
             return G.load_parent_psi_G(wfn=loader, mesh_xy=mesh, meta=meta,
-                band_range=(3, read_stop), band_chunk=8, centroid_indices=coords,
+                band_range=(3, read_stop), band_chunk=8, centroid_indices=coords, centroid_lattice=grid,
                 store_band_range=(5, 13), print_fn=lambda *_a: None)
         if repeat:
             with pytest.warns(RuntimeWarning, match='memory'):

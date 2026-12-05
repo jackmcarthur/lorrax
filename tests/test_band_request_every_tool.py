@@ -88,14 +88,14 @@ def test_band_request_every_tool(tmp_path, monkeypatch, request_lines, expected)
     wfn_r = SimpleNamespace(nelec=18, nbands=304, fft_grid=(4, 4, 4),
                             symmetry=lambda: sym)
     centroids = SimpleNamespace(centroid_indices=np.zeros((1, 3), dtype=int),
-                                orbit_closed=True, n_rmu=1)
+                                lattice=(4, 4, 4), orbit_closed=True, n_rmu=1)
     monkeypatch.setattr(restart_bundle, "_require_current", lambda f: None)
     monkeypatch.setattr(wfn_loader, "WfnLoader", lambda path, **k: wfn_r)
     monkeypatch.setattr(file_io.qp_wfn, "authenticate_restart_qp_state_source_for_wfn",
                         lambda **k: None)
     monkeypatch.setattr(file_io.centroids, "load_centroid_basis",
                         lambda *a, **k: centroids)
-    monkeypatch.setattr(file_io.wfn_basis, "centroid_table_md5", lambda idx: "md5")
+    monkeypatch.setattr(file_io.wfn_basis, "centroid_table_md5", lambda *a: "md5")
     monkeypatch.setattr(centroid_basis.PackedCentroidBasis, "build",
                         lambda *a, **k: SimpleNamespace(describe=lambda: ""))
     monkeypatch.setattr(gw_init, "coarse_class_for_deck", lambda *a: None)
@@ -108,7 +108,8 @@ def test_band_request_every_tool(tmp_path, monkeypatch, request_lines, expected)
     if raw.number_bands_protected is not None:
         # An unresolved request is a named refusal, not a TypeError.
         with pytest.raises(ValueError, match="GATE band_request_unresolved"):
-            gw_init.prepare_band_metadata(None, raw, None, 1, quiet, sym, wfn_r)
+            gw_init.prepare_band_metadata(None, raw, None, 1, quiet, sym, wfn_r,
+                                          lattice=(4, 4, 4))
     with pytest.raises(_Reached):
         restart_bundle.unfold_parent_faces(
             (np.zeros(1),), str(restart), str(deck), mesh_xy=None)

@@ -338,6 +338,7 @@ class ConstructorCapacity:
         self.face_room = None
         # Face route: the reduction program's price per rank (the batch admission).
         self.program_bytes = None
+        self.resharded_eigh_scratch = 0
 
     def eigenplan(self, side):
         """One service plan per configured execution layout and actual side;
@@ -418,6 +419,8 @@ class ConstructorCapacity:
         # provider's workspace query: the room distrib_la reads to run a stack one whole
         # matrix per rank is what this admission leaves over.
         self._native_maxima["eigh"] = max(self.eigh_bytes(e) for e in sorted(extents)) if eigh else 0
+        if eigh and phase == "reduction":
+            self._native_maxima["eigh"] = max(self._native_maxima["eigh"], self.resharded_eigh_scratch)
         self._workspace = sum(self._native_maxima.values())
 
         return price, dict(self._native_maxima)
@@ -472,8 +475,11 @@ class ConstructorCapacity:
             workspace_bytes_per_rank=sum(native.values()),
             concurrent_with=self._upstream)
 
-    def live(self, arrays):
-        """Bind the ledger's ambient lifetimes to exactly these live arrays."""
+    def live(self, arrays, *, eigen_sides=()):
+        """Bind the ledger to these live arrays and any sequential native eigensolves."""
+        if eigen_sides:
+            self._native_maxima["eigh"] = max(self.eigh_bytes(n) for n in eigen_sides)
+            self._workspace = sum(self._native_maxima.values())
         # Callees price only their additional allocations. Supply their
         # exact current inputs instead of the future dense-phase envelope,
         # so a store read does not count its own returned arrays twice.

@@ -77,13 +77,19 @@ Optional
 {: .kw-values }
 
 ### `sigma_w_accuracy` {: .kw data-type="enum" data-default="production" }
-Tier of the tangential recipe.
+Frequency and spatial resolution of the shared-pole model. The default is `production`.
 
-`relaxed` also sets an omitted `sigma_quadrature_eps` to `5e-4`. Applies under `compute_mode = tangential`, and refuses without it.
+Under `compute_mode = tangential`, `compact` selects a subset of the computed frequency line and budgets poles from the centroid count. `compact_narrow` adjusts the line height for reciprocal charge screening at small broadening. `optical` compresses the high-energy poles for quasiparticle levels near the Fermi energy and chooses the pole count automatically. For reciprocal charge screening it retains 99.9% of both the optical and exterior charge traces, including in nonmagnetic metals. Tests at 0.25 eV broadening include bulk semiconductors, monolayer MoS₂ and a finite bcc Na mesh. `relaxed` sets an omitted `sigma_quadrature_eps` to `5e-4`. See the [tested energy windows and broadenings](../../theory/tangential-w.md#sup-line).
 {: .kw-details }
 
-`production` `relaxed`
+`production` `compact` `compact_narrow` `optical` `relaxed`
 {: .kw-values }
+
+### `sigma_w_qp_window_ev` {: .kw data-type="string" data-default="-2.5:2.5" }
+Energy interval for optical quasiparticle accuracy, in eV relative to the self-energy Fermi reference.
+
+Use with `sigma_w_accuracy = optical`. The default interval extends 2.5 eV on either side. The sampled self-energy output grid and the Hamiltonian still cover the requested external bands. The code chooses the screening frequencies and a common pole-array width across momenta. The WFN time-reversal symmetry selects the construction. With broken time reversal, use one-shot scalar RPA and `head_correction = off`; the calculation evaluates every physical q. An explicit `ordered_optical` value requires this signed route. See the [optical pole prescription](https://github.com/jackmcarthur/lorrax/blob/main/docs/theory/tangential-w-model.md#optical-quasiparticle-window).
+{: .kw-details }
 
 ### `sigma_frequency_integration` {: .kw data-type="enum" data-default="pole_model" }
 Frequency integration of $\Sigma^c$.

@@ -160,3 +160,33 @@ def test_the_device_cut_equals_the_host_sequence():
     _retained_spectra_are_read_only_on_request()
     for shape in ((312,), (4, 312), (2, 3, 17)):
         _agreed_spectrum_is_bitwise_the_replica(shape)
+
+
+def test_failed_batch_normal_row_preserves_other_pairs_and_physical_scale(monkeypatch):
+    """The Si Γ failure returned an entirely NaN spectrum on one finite q matrix."""
+    import jax.numpy as jnp
+    import distrib_la
+    from distrib_la import _batch_reshard
+    mesh, w, _ = _stacks("batch", 4)
+    w = (w * 2.75e7).at[1, -5:, :].set(0).at[1, :, -5:].set(0)
+    opts = dict(tau=0.1, eigh_plan=_plan(mesh), column_extent=_extent, real_rows=3)
+    expected_q, expected_s = distrib_la.right_singular_vectors(w, **opts)
+    native = _batch_reshard.batch_layout_eigh_call
+
+    def failing_row(op, mesh, data, **kwargs):
+        s, v = native(op, mesh, data, **kwargs)
+        return s.at[1].set(jnp.nan), v.at[1].set(jnp.nan)
+
+    monkeypatch.setattr(_batch_reshard, "batch_layout_eigh_call", failing_row)
+    q, s = distrib_la.right_singular_vectors(w, **opts)
+    assert q.sharding == expected_q.sharding
+    assert len(s[-1]) == 0
+    for i in (0, 2, 3):
+        np.testing.assert_array_equal(s[i], expected_s[i])
+        np.testing.assert_array_equal(q[i], expected_q[i])
+    np.testing.assert_allclose(s[1], expected_s[1], rtol=3e-13)
+    a = np.asarray(q[1])[:, :len(s[1])]
+    b = np.asarray(expected_q[1])[:, :len(s[1])]
+    np.testing.assert_allclose(a@a.conj().T, b@b.conj().T, atol=2e-12)
+    with pytest.raises(ValueError, match="nonfinite singular spectrum"):
+        distrib_la.right_singular_vectors(w.at[1, 0, 0].set(jnp.nan), **opts)

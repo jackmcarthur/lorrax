@@ -86,7 +86,7 @@ import jax
 import jax.numpy as jnp
 
 from file_io import (
-    load_kin_ion_submatrix, load_centroid_basis,
+    load_kin_ion_submatrix, load_centroid_basis, refuse_lattice_rows,
 )
 from wfn_loader import WfnLoader                                    # noqa: E402
 from common import Meta, RYD_TO_EV
@@ -105,7 +105,7 @@ from .gw_config import (
 	folds_scalar_head, uses_direct_bispinor_tangential_head,
 	uses_full_bispinor_tangential, uses_bare_transverse_tangential,
 	uses_four_spinor_finite_q_charge, uses_static_photon_response,
-	infer_material_class, resolve_mpa_sampling_alpha,
+	infer_material_class, resolve_mpa_sampling_alpha, resolve_optical_config,
 	require_deck_keys, validate_material_inputs)
 from .gw_init import (prepare_isdf_and_wavefunctions,
                       prepare_band_metadata,
@@ -406,12 +406,20 @@ def _load_system_inputs(config, input_dir, mesh_xy, report, print0, _config_prov
     validate_material_inputs(config, material_class)
     log.info(f"  Material class: {material_class} (inferred from WFN occupations)")
     sym = wfn.symmetry()
+    config = resolve_optical_config(config, trs_allowed=sym.trs_allowed)
     centroid_basis = load_centroid_basis(
         config.paths.centroids_file, wfn.fft_grid, sym=sym)
     centroid_sets = [centroid_basis]
     if config.bispinor and config.paths.centroids_file_current:
         centroid_sets.append(load_centroid_basis(
             config.paths.centroids_file_current, wfn.fft_grid, sym=sym))
+    # Rows on a lattice other than the FFT box run on the charge set of a
+    # scalar or spinor deck; the bispinor path (the current set and the
+    # four-current charge carrier) reads FFT-box cells only.
+    if config.bispinor:
+        for basis in centroid_sets:
+            refuse_lattice_rows(basis.lattice, wfn.fft_grid,
+                                f"lorrax-gw bispinor ({basis.path})")
     nonclosed = [basis.path for basis in centroid_sets if not basis.orbit_closed]
     if nonclosed:
         log.warning("WARNING: non-orbit-closed centroid set(s): " + ", ".join(nonclosed)
@@ -428,6 +436,14 @@ def _load_system_inputs(config, input_dir, mesh_xy, report, print0, _config_prov
                 f"orbit-closed centroid set; fix: regenerate the centroids with "
                 f"kmeans (orbit-closed), or use screening_diagrams = w_rpa; doc: "
                 f"docs/architecture/symmetry_register.md §7.")
+    elif (config.sigma.w_accuracy == "ordered_optical"
+          and len(sym.q_irr_full_idx) < sym.nk_tot):
+        # The signed delivery gate needs measured +q and −q factors in their
+        # physical frames. Unfold the WFN with its original measured group,
+        # then compute every q using the identity computational group.
+        log.info(f"  Ordered optical screening expands {len(sym.q_irr_full_idx)} "
+                 f"irreducible q to {sym.nk_tot} physical q for the signed pole pairs.")
+        sym = sym.trivial_view()
     # Before any basis, bank or constructor: the w_bse ladder and HL-PPM
     # refuse an ordered store, and full_tangential a store with time
     # reversal, here, on the final symmetry verdict.
@@ -563,20 +579,23 @@ def _prepare_isdf_carriers(
                              kweights=full_k_quadrature_weights(wfn, wfn.symmetry()))
         bind_tangential_census(
             wfns, meta, occupation_state=oneshot_occupation_state, **census_inputs)
-        from .qp_support import requested_reads_ev
+        from .qp_support import requested_reads_ev, screening_transfer_reads_ev
         energy, states, frame_mu_ev = _oneshot_requested(
             config, enk_dft, wfn, oneshot_occupation_state, material_class)
         support_reads_ev = frame_mu_ev + requested_reads_ev(
             energy, states, config.sigma.omega_step_ev, pad_ev=SUPPORT_READ_PAD_EV)
+        required_reads_ev = screening_transfer_reads_ev(config.sigma, energy, states, frame_mu_ev)
         meta.tangential_recipe = resolve_tangential_recipe(
             config, wfns, meta, mesh_xy=mesh_xy, print_fn=print0,
-            support_reads_ev=support_reads_ev)
+            support_reads_ev=support_reads_ev, required_reads_ev=required_reads_ev,
+            occupation_state=oneshot_occupation_state)
         from .ppm_pipeline import observing_window_source, publish_window_source
         if observing_window_source():
             # TD-aGW's tangential refit re-resolves this recipe at its own census
             # (tdagw.dynsig.spm_screening); one empty list test otherwise.
             publish_window_source(recipe_inputs=dict(
-                census_inputs, support_reads_ev=np.array(support_reads_ev, np.float64)))
+                census_inputs, support_reads_ev=np.array(support_reads_ev, np.float64),
+                required_reads_ev=required_reads_ev))
     wfns_transverse = getattr(isdf, 'wf_bundle_transverse', None)
     if config.bispinor and wfns_transverse is None:
         raise RuntimeError(
@@ -2032,7 +2051,8 @@ def _run_gw_stages(args, _t_main, _pre_main, opened):
 	    config, input_dir, mesh_xy, report, print0, _config_provenance)
 	(
 	    meta, band_slices, zeta_fit_edge) = prepare_band_metadata(
-	    centroid_indices, config, mesh_xy, n_rmu, print0, sym, wfn)
+	    centroid_indices, config, mesh_xy, n_rmu, print0, sym, wfn,
+	    lattice=centroid_basis.lattice)
 	(
 	    enk_dft) = _report_sampling_and_bands(
 	    band_slices, centroid_basis, config, material_class, mesh_xy, meta, mode,

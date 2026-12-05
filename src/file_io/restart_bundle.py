@@ -1216,7 +1216,7 @@ def unfold_parent_faces(faces, restart_file, input_file, mesh_xy, *,
                         family="charge", sym=None, header=None):
     """Authenticate canonical parent faces and unfold only the selected BSE bands."""
     from common.centroid_basis import PackedCentroidBasis
-    from file_io.centroids import load_centroid_basis
+    from file_io.centroids import load_centroid_basis, refuse_lattice_rows
     from file_io.qp_wfn import authenticate_restart_qp_state_source_for_wfn
     from file_io.wfn_basis import centroid_table_md5
     from gw.centroid_k_unfold import build_centroid_k_unfold_plan
@@ -1258,8 +1258,9 @@ def unfold_parent_faces(faces, restart_file, input_file, mesh_xy, *,
         path = {"charge": cfg.paths.centroids_file,
                 "current": cfg.paths.centroids_file_current}[family]
         centroids = load_centroid_basis(path, wfn.fft_grid, sym=sym_use)
+        refuse_lattice_rows(centroids.lattice, wfn.fft_grid, "BSE parent reader")
         idx = centroids.centroid_indices
-        if digest != centroid_table_md5(idx):
+        if digest != centroid_table_md5(idx, centroids.lattice, wfn.fft_grid):
             raise ValueError("BSE parent restart centroid content does not match its deck")
         if not centroids.orbit_closed or (
                 np.array_equal(rows, np.arange(sym_use.nk_tot))
@@ -1267,7 +1268,8 @@ def unfold_parent_faces(faces, restart_file, input_file, mesh_xy, *,
             sym_use = sym_use.trivial_view()
         from gw.gw_init import prepare_band_metadata
         _, bands, _ = prepare_band_metadata(
-            idx, cfg, mesh_xy, centroids.n_rmu, lambda *args: None, sym_use, wfn)
+            idx, cfg, mesh_xy, centroids.n_rmu, lambda *args: None, sym_use, wfn,
+            lattice=centroids.lattice)
         if header is not None and header.get("window_receipt") is not None:
             _validate_window_receipt(
                 header["window_receipt"], restart_file,
@@ -1278,9 +1280,9 @@ def unfold_parent_faces(faces, restart_file, input_file, mesh_xy, *,
                 read=lambda: assert_restart_window_matches(
                     restart_file, band_slices=bands, n_rmu_logical=centroids.n_rmu),
                 mesh=mesh_xy)
-        basis = PackedCentroidBasis.build(idx, sym_use, wfn.fft_grid, mesh_xy)
+        basis = PackedCentroidBasis.build(idx, sym_use, centroids.lattice, mesh_xy)
         plan = build_centroid_k_unfold_plan(
-            sym_use, idx, wfn.fft_grid, mesh_xy, nspinor=faces[0].shape[2],
+            sym_use, idx, centroids.lattice, mesh_xy, nspinor=faces[0].shape[2],
             parent_k_frac=wfn.kvecs(k=sym_use.parent_k_domain), layout=basis.layout)
     finally:
         if hasattr(wfn, "close"):
@@ -3152,8 +3154,9 @@ class BispinorVqReader:
                 policy = qgrid_trs_policy_for(sym=sym, irr_idx_q=sym.irr_idx_q,
                     sym_idx_q=sym.sym_idx_q, kgrid=self.kgrid,
                     n_sym_spatial=plan.n_sym_spatial, context="photon V reader")
+                from file_io.centroids import rows_to_frac
                 closure = verify_centroid_orbit_closure(
-                    basis.canonical_indices / np.asarray(plan.fft_grid),
+                    rows_to_frac(basis.canonical_indices, basis.lattice),
                     plan.spatial_ops, tnp=plan.translations)
                 if self.q_headers[family].centroid_hash != closure.centroid_hash:
                     raise ValueError("Photon V centroid set differs from the run; rerun restart=false.")
@@ -3569,28 +3572,19 @@ def read_eqp_assembly_receipt(filepath):
 				f"malformed {EQP_ASSEMBLY_DEGENERACY_TOL_ATTR}={tol_ry!r}.")
 		eval_rel_ev, eval_provenance, eval_coverage = (
 			_eval_metadata_from_open_h5(h5))
-		if eval_rel_ev is not None and eval_rel_ev.shape != values.shape[1:]:
-			# The stamp is on the star wedge (the cube writer put it there);
-			# the receipt is on the file wedge.  Pairing them would hand a
-			# star parent's evaluation energies to another member of that
-			# star, which k_irr_rows_for refuses, so this refuses and names
-			# which mismatch it is.
-			diagnosis = ""
-			nk_receipt, nk_eval = int(values.shape[1]), int(eval_rel_ev.shape[0])
-			if nk_eval != nk_receipt:
-				diagnosis = (
-					f"  The stamp has {nk_eval} k rows against the receipt's "
-					f"{nk_receipt}: the stamp is on the cube's STAR wedge and "
-					f"the receipt on the FILE wedge, and pairing them needs the "
-					f"star substitution this module refuses (k_irr_rows_for).  "
-					f"OPEN RULING for a deck whose two wedges differ — stamp "
-					f"the evaluation energies on the file wedge, or declare "
-					f"them star-invariant and unfold: "
-					f"tests/known_failures/2026-09-25-eqp-receipt-wedge-ruling.md.")
-			raise ValueError(
-				f"{SIGMA_EVAL_DATASET} has shape {eval_rel_ev.shape}; expected "
-				f"the receipt's file-wedge/window shape {values.shape[1:]}."
-				f"{diagnosis}")
+		if eval_rel_ev is not None:
+			# The stamp follows the raw cube's k storage. Read only the exact
+			# physical points used by the assembly, in WFN file order.
+			from file_io.sigma_output import k_irr_rows_for
+			star = read_star_map(abs_path, SIGMA_EVAL_DATASET)
+			compact = (np.arange(eval_rel_ev.shape[0], dtype=np.int64)
+			           if star is None else star[0])
+			rows = k_irr_rows_for(file_rows, compact, what=SIGMA_EVAL_DATASET)
+			eval_rel_ev = eval_rel_ev[rows]
+			if eval_rel_ev.shape != values.shape[1:]:
+				raise ValueError(
+					f"{SIGMA_EVAL_DATASET} has shape {eval_rel_ev.shape} on the "
+					f"receipt rows; expected {values.shape[1:]}.")
 		return {
 			"hartree_diag_ev": np.real(values[0]),
 			"hartree_scalar_diag_ev": (
@@ -4315,26 +4309,15 @@ def read_star_map(h5_path: str, dataset: str = "kin_ion", *, k_axis: int = 0):
 			h5, dataset, k_axis=k_axis, path=h5_path)
 
 
-def check_kpoints_against_run(h5_path, kpoints_crys, *, rows=None, print_fn=print,
-                              tol=1e-6):
-	"""Refuse a star-wedge file whose full-BZ k list is not this run's.
-
-	``kpoints_crys`` is ``(n, 3)`` crystal coordinates of the rows the caller
-	will index the UNFOLDED array with: its full-BZ list
-	(``wfn.kvecs()``), or with ``rows`` (``(n,)`` full-BZ indices) the subset
-	it takes, e.g. the WFN k at ``kirr_to_kfull``.  Coordinates compare
-	modulo a reciprocal lattice vector.  A file written before the k lists
-	existed (no :data:`file_io.kin_ion.KPOINTS_FULL_DATASET`) is read
-	unchecked with one NOTE.  Returns True when the check ran.
-	"""
+def _check_kpoints_from_handle(h5, name, kpoints_crys, *, rows=None,
+                               print_fn=print, tol=1e-6):
+	"""Check ``KPOINTS_FULL_DATASET`` on an already-open HDF5 file handle."""
 	from file_io.kin_ion import KPOINTS_FULL_DATASET
-	name = os.path.basename(h5_path)
-	with open_h5_settled(h5_path, "r") as h5:
-		if KPOINTS_FULL_DATASET not in h5:
-			print_fn(f"  NOTE: {name} carries no {KPOINTS_FULL_DATASET} (written "
-			         f"before 2026-11-16); its k order is not checked.")
-			return False
-		full = np.asarray(h5[KPOINTS_FULL_DATASET][()], dtype=np.float64)
+	if KPOINTS_FULL_DATASET not in h5:
+		print_fn(f"  NOTE: {name} carries no {KPOINTS_FULL_DATASET} (written "
+		         f"before 2026-11-16); its k order is not checked.")
+		return False
+	full = np.asarray(h5[KPOINTS_FULL_DATASET][()], dtype=np.float64)
 	want = np.asarray(kpoints_crys, dtype=np.float64)
 	got = full if rows is None else full[np.asarray(rows, dtype=np.int64)]
 	if got.shape != want.shape:
@@ -4355,6 +4338,24 @@ def check_kpoints_against_run(h5_path, kpoints_crys, *, rows=None, print_fn=prin
 			f"on another k list, and its rows would be paired with other k. "
 			f"Fix: regenerate {name} from this run's WFN.")
 	return True
+
+
+def check_kpoints_against_run(h5_path, kpoints_crys, *, rows=None, print_fn=print,
+                              tol=1e-6):
+	"""Refuse a star-wedge file whose full-BZ k list is not this run's.
+
+	``kpoints_crys`` is ``(n, 3)`` crystal coordinates of the rows the caller
+	will index the UNFOLDED array with: its full-BZ list
+	(``wfn.kvecs()``), or with ``rows`` (``(n,)`` full-BZ indices) the subset
+	it takes, e.g. the WFN k at ``kirr_to_kfull``.  Coordinates compare
+	modulo a reciprocal lattice vector.  A file written before the k lists
+	existed (no :data:`file_io.kin_ion.KPOINTS_FULL_DATASET`) is read
+	unchecked with one NOTE.  Returns True when the check ran.
+	"""
+	name = os.path.basename(h5_path)
+	with open_h5_settled(h5_path, "r") as h5:
+		return _check_kpoints_from_handle(
+			h5, name, kpoints_crys, rows=rows, print_fn=print_fn, tol=tol)
 
 
 def _eval_metadata_from_open_h5(h5):
@@ -6233,9 +6234,16 @@ def read_kin_ion_diagonal(
     return full_diag[np.asarray(rows, dtype=np.int64)]
 
 
-def _read_isdf_group(f: h5py.File) -> IsdfHeader:
-    from file_io.isdf_header import IsdfHeader, _GROUP
+def _read_isdf_group(f: h5py.File, centroid_lattice=None) -> IsdfHeader:
+    from file_io.isdf_header import IsdfHeader, _GROUP, refuse_isdf_lattice
     g = f[_GROUP]
+    # The lattice the centroid rows index, when it is not the FFT box
+    # (file_io.isdf_header.write_centroid_coordinates).  Checked on every
+    # read against the lattice the caller reads rows on.
+    recorded = g['centroids'].attrs.get('centroid_lattice')
+    if recorded is not None:
+        recorded = tuple(int(v) for v in np.asarray(recorded).reshape(3))
+    refuse_isdf_lattice(recorded, centroid_lattice, f.filename)
     # Legacy files predate the ``zeta_is_done`` field; treat as ``True``
     # (they were always written atomically at end-of-fit).  Legacy files
     # also predate ``zeta_layout``; treat as ``'r_space'``.  New files
@@ -6264,6 +6272,7 @@ def _read_isdf_group(f: h5py.File) -> IsdfHeader:
         ngk_per_q=nk,
         zeta_cutoff_ry=cutoff,
         fit_provenance=prov,
+        centroid_lattice=recorded,
     )
 
 
@@ -6273,15 +6282,21 @@ def _decode_isdf_str(v) -> str:
     return str(v)
 
 
-def read_isdf_header(path: str | Path) -> IsdfHeader:
-    """Open ``path`` and return its ``isdf_header`` group."""
+def read_isdf_header(path: str | Path, *, centroid_lattice=None) -> IsdfHeader:
+    """Open ``path`` and return its ``isdf_header`` group.
+
+    ``centroid_lattice``: the lattice the caller reads the centroid rows on,
+    in the :func:`file_io.isdf_header.off_box_lattice` spelling (``None``:
+    FFT-box cells).  A file whose rows index another lattice is refused
+    (``GATE isdf_centroid_lattice``).
+    """
     with open_h5_settled(str(path), 'r') as f:
-        return _read_isdf_group(f)
+        return _read_isdf_group(f, centroid_lattice)
 
 
-def read_isdf_header_from_file(f: h5py.File) -> IsdfHeader:
+def read_isdf_header_from_file(f: h5py.File, *, centroid_lattice=None) -> IsdfHeader:
     """Same as :func:`read_isdf_header` but operates on an open handle."""
-    return _read_isdf_group(f)
+    return _read_isdf_group(f, centroid_lattice)
 
 
 def require_parent_screening_consumer(config):

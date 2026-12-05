@@ -149,7 +149,7 @@ def main():
         started = time.monotonic()
         product = load_parent_psi_G(wfn=loader, mesh_xy=mesh, meta=meta,
             band_range=read, band_chunk=128 if args.large else 4,
-            centroid_indices=coords, placement=placement,
+            centroid_indices=coords, centroid_lattice=grid, placement=placement,
             mu_tile_bytes=16*((ng+3)//4)*2, store_band_range=retained)
         interval = read if retained is None else retained
         assert product.band_range == interval

@@ -470,8 +470,8 @@ def persist_ladder_w0(W_q, *, tensors_filename: str, head_resolver, config, meta
     W_op = interaction_operator(W_q)
     resolution = resolve_restart_q_storage_for_run(
         config, sym=sym, centroid_indices=centroid_indices,
-        fft_grid=getattr(meta, "fft_grid", None), print_fn=print_fn,
-        context="ladder W0 restart tensor")
+        lattice=None if centroid_indices is None else meta.mu_basis.lattice,
+        print_fn=print_fn, context="ladder W0 restart tensor")
     capture = None
     if not W_op.is_whole_zone():
         # The wedge the ladder was assembled on, offered exactly as the RPA
@@ -737,14 +737,11 @@ def persist_w0_and_head(
     with _tmg.section("persist_w0.resolve"):
         _qirr = resolve_restart_q_storage_for_run(
         config, sym=sym, centroid_indices=centroid_indices,
-        # ``getattr``, not ``meta.fft_grid``: the grid is read ONLY when
-        # ``sym``/``centroid_indices`` are both present (the resolver
+        # The lattice is read ONLY with ``centroid_indices`` (the resolver
         # short-circuits to ``full`` otherwise), and this function is
-        # reachable with a minimal meta that carries neither.  Evaluating
-        # it unconditionally would make a caller that asked for nothing
-        # new fail on an attribute it never needed.
-            fft_grid=getattr(meta, "fft_grid", None), print_fn=print_fn,
-            context="W0 restart tensor")
+        # reachable with a minimal meta that carries no centroid basis.
+            lattice=None if centroid_indices is None else meta.mu_basis.lattice,
+            print_fn=print_fn, context="W0 restart tensor")
     with _tmg.section("persist_w0.write_w0"):
         # W is held on its q parents (screening's wedge, the tangential
         # evaluation at V's parents, the packed photon's parents).  On the
@@ -1788,17 +1785,18 @@ def write_results(
     # through the symmetry service, as ``htransform.read_eqp_energies``
     # and ``bse_io.apply_eqp_corrections`` now do.
     from symmetry_maps import reduce_full_bz_to_file_wedge
+    file_sym = wfn.symmetry()
 
     def _wedge(a):
         """The result's tagged k-set -> file wedge, through the service."""
         return sigma_table_to_file_wedge(
-            sym, a, source_kset=results.sigma_kset, file_sym=wfn.symmetry())
+            sym, a, source_kset=results.sigma_kset, file_sym=file_sym)
 
     def _wedge_sigma_c(a):
         """A diagonal of the dynamic, time-ordered Sigma_c -> file wedge."""
         return sigma_table_to_file_wedge(
             sym, np.asarray(a, dtype=np.complex128),
-            source_kset=results.sigma_kset, file_sym=wfn.symmetry(),
+            source_kset=results.sigma_kset, file_sym=file_sym,
             time_ordered_diagonal=True)
 
     def _wedge_sectors(a):
@@ -1809,7 +1807,7 @@ def write_results(
     # reduction, so the coordinates and the rows cannot disagree about
     # which k they are: one selection applied twice.
     kpts_irr = np.asarray(reduce_full_bz_to_file_wedge(
-        wfn.symmetry(), np.asarray(sym.unfolded_kpts, dtype=np.float64)))
+        file_sym, np.asarray(sym.unfolded_kpts, dtype=np.float64)))
 
     # ── THE STAR SPREAD IS MEASURED HERE, BECAUSE HERE IS WHERE IT EXISTS ─
     # ``_star_spread`` (tests/harness.py) is the worst per-band
@@ -2090,7 +2088,7 @@ def write_results(
             assembly=assembly,
             file_wedge_full_bz_rows=np.asarray(
                 reduce_full_bz_to_file_wedge(
-                    sym, np.arange(
+                    file_sym, np.arange(
                         int(np.shape(sym.unfolded_kpts)[0]),
                         dtype=np.int64))),
             degeneracy_policy=degeneracy_policy,

@@ -527,7 +527,7 @@ def load_td_model(input_file: str, mesh_xy: Mesh, *, bands, wfn_file: str | None
     from file_io.restart_bundle import (_find_restart_file, read_coulomb_policy_from_h5,
                                         read_interaction_gamma, read_metadata)
     from gw.gw_config import LorraxConfig
-    from file_io.centroids import load_centroid_basis
+    from file_io.centroids import load_centroid_basis, refuse_lattice_rows
     from file_io.wfn_basis import centroid_table_md5
     from wfn_loader import WfnLoader
 
@@ -573,9 +573,11 @@ def load_td_model(input_file: str, mesh_xy: Mesh, *, bands, wfn_file: str | None
                         "ψ from one source", "drop wfn_file (the densified ψ is the htransform's)")
             centroids = load_centroid_basis(cfg.paths.centroids_file, deck_wfn.fft_grid,
                                             sym=deck_wfn.symmetry())
+            refuse_lattice_rows(centroids.lattice, deck_wfn.fft_grid, "TD-GW sampling")
             idx = np.asarray(centroids.centroid_indices)
             digest = header["centroid_hashes"].get("charge")
-            if digest is not None and str(np.asarray(digest).astype(str)) != centroid_table_md5(idx):
+            if digest is not None and str(np.asarray(digest).astype(str)) != centroid_table_md5(
+                    idx, centroids.lattice, deck_wfn.fft_grid):
                 _refuse("td_centroids_md5", "deck centroids differ from the restart's",
                         "the restart's centroid table", "point the deck at the restart's centroids")
             tdgw_wfn = WfnLoader(wfn_file)

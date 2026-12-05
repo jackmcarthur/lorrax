@@ -5,6 +5,99 @@ results move, and what a user must change in decks, environment or files.
 The binding rulings behind breaking changes are in
 `docs/architecture/decisions.md`; older history is in git.
 
+## 2026-12-03 — `kmeans_cli --refine coulomb`: Coulomb-weighted refinement of the ISDF points
+
+New, off by default. With `--refine none` (the default) the selector writes the same centroid file
+as before, byte for byte, and imports nothing new; no deck or file has to change.
+
+- **What it does.** After the prune, `--refine coulomb` moves one representative per orbit inside
+  its site-symmetry subspace downhill in `J = (J_v + J_x)/2`, the Coulomb-weighted residual of the
+  ISDF fit of the pair densities of the selection's windows (`J_x` on the occupied right bands),
+  estimated with 16 probes per q (15 random + 1 deterministic; `--refine-probes`) on one q per
+  star of the operations the symmetry service certifies for GW's q wedge. It stops when J fell by
+  less than 3 % over 5 iterates, at most 60 iterates (`--refine-iterations`). The table is written
+  on the fine invariant lattice (`# centroid lattice: M M M`, rows `n/M`), closed under the
+  crystal's symmetries by integer arithmetic, with one more header line
+  `refine: coulomb J <start> -> <end>, ...`. `lorrax-gw` reads it as any lattice table.
+- **The kernel is the GW run's.** `-i <deck>` is required: `v_q(G)` comes from the production V_q
+  builder with the deck's `sys_dim` (slab truncation for 2), `bare_coulomb_cutoff`,
+  `mc_average_vcoul_body` and `vhead`.
+- **Refusals.** `GATE refine_coulomb_settings` (no deck; `sys_dim` 0; `use_bgw_vcoul`;
+  `mc_average_placement` other than `off`; `bgw_metal_q0_treatment` other than `exact`),
+  `GATE refine_wfn_kgrid`, `GATE refine_occupations` (metals, smeared occupations),
+  `GATE refine_density_mode` (`--density-mode current`), `GATE centroid_orbit_closure`,
+  `GATE refine_point_count`, `GATE refine_not_converged` (no file is written).
+- **Results that move.** None by default. A refined table is a different point set: a ζ file
+  fitted on the selection refuses with it (`GATE isdf_centroid_lattice`); refit.
+
+## 2026-12-03 — ISDF centroids: the centroid file and the tensor file header can name a lattice other than the FFT box
+
+Centroid positions are integer rows on a lattice `(M1, M2, M3)`, position `n_a / M_a`, and the
+lattice travels with the rows (centroid file, `LoadedCentroids.lattice`,
+`PackedCentroidBasis.lattice`, the `isdf_header` of the tensor file). With the lattice equal to
+the FFT grid everything is as before: no number moves, no input file has to change, and a
+centroid file or tensor file of FFT-box points is written with the same bytes.
+
+- **Centroid file.** A file of FFT-box points is unchanged (`%.6f` fractional coordinates, rounded
+  to box cells on reading). A file on another lattice ends its header with the line
+  `# centroid lattice: M1 M2 M3` and writes every row as `n1/M1 n2/M2 n3/M3`, exact integers with
+  `0 <= n < M` and `M` up to 2097151. One reader (`file_io.centroids.read_centroid_table`,
+  header through `read_centroid_header`) and one writer (`write_centroid_file`, the selector's
+  too; the downfold still writes its box-point subset tables itself). A program from
+  before this entry cannot read a lattice file: `np.loadtxt` stops at the first `/`, it does not
+  round the points onto box cells. A malformed lattice line, a row that is not `n/M` with the
+  declared `M`, or a repeated row stops the read: `GATE centroid_lattice_header`,
+  `GATE centroid_lattice_rows`, `GATE centroid_rows_duplicate`.
+- **Tensor file header.** `isdf_header/centroids` (and the exported `poles_header` and `w_header` groups)
+  carries the int64 attribute `centroid_lattice` only when the rows index a lattice other than
+  the FFT box; `r_mu_crystal` is then `rows / M`. Every reader states the lattice it reads rows on
+  (`read_isdf_header(path, centroid_lattice=...)`, default FFT-box cells) and a difference stops
+  the read: `GATE isdf_centroid_lattice`. Files without the attribute read as before.
+- **ψ at lattice rows.** `common.psi_G_store.load_parent_psi_G` evaluates the faces at rows of the
+  bundle's lattice (or of `centroid_lattice=` for rows without a bundle) through the same face
+  kernel; on the FFT box the faces are the same bits. A lattice whose integer phase residues
+  leave int32 (`(n_a // 2) * M_a >= 2**31`) stops: `GATE centroid_lattice_int32`.
+- **`lorrax-gw` takes a lattice file for the charge set** of a scalar or spinor deck: the ζ fit
+  (route G samples ψ at `rows / M` with the signed Miller index of each G; on the FFT box the
+  box residue and the same bits as before), the orbit packing, k unfold, q wedge, tangential tables
+  and typed ψ transport (translations snapped on the lattice), V_q, W and Σ, a reused ζ (faces
+  from the face kernel) and restart. Without `--refine coulomb` the selector writes FFT-box
+  files (`centroid.kmeans_cli` through `write_centroid_file`, same bytes).
+- **Other drivers still refuse a lattice file.** The bispinor deck of `lorrax-gw` (current set
+  and four-current charge carrier), the BSE parent reader, static screening, the
+  Fourier-Hamiltonian interpolation, TD-GW sampling, every `load_centroids` caller (`lx doctor`,
+  BSE densify, bsemat export) and the downfold and exciton-bands parent-table readers
+  (`refuse_lattice_file`) stop on it: `GATE centroid_lattice_unported`; the downfold, BSE V_q
+  interpolation, the epsmat export and every other tensor-file reader that reads box cells stop on
+  an off-box tensor file: `GATE isdf_centroid_lattice`. Use a centroid file of FFT-box points
+  with them.
+- **Service `symmetry_maps`.** New exact integer action on rows of a lattice:
+  `lattice_integer_action`, `require_invariant_lattice`, `invariant_lattice`,
+  `unfold_orbits_on_lattice`, `lattice_orbit_structure`, `snap_representatives_to_lattice`,
+  `rows_on_lattice` (extents 1..2097151 per axis: `GATE centroid_lattice_range`).
+  `centroid_source_map_and_wrap(rows, sym_matrices, translations, lattice, ...)` takes the rows'
+  lattice as its fourth argument (keyword `lattice`, was `fft_grid`; the same arrays on the box)
+  and refuses rows outside `[0, M)` with `ValueError` `GATE centroid_lattice_rows` (callers that
+  catch `RuntimeError` do not swallow it). The float unfold `unfold_orbit_unique_with_id` is
+  removed: use `unfold_orbits_on_lattice`.
+- **ψ off the box, Nyquist slots.** A wavefunction sphere slot on the Nyquist plane of an even box
+  axis (`G_a = n_a/2`) has two Miller indices that agree only at box cells; evaluating ψ at rows
+  off the box with such a slot stops: `GATE centroid_lattice_nyquist`.
+- **Centroid digests.** `centroid_table_md5(rows, lattice, fft_grid)` (restart stamps
+  `centroids_charge_md5`, the wavefunction-basis receipt): on the FFT box the MD5 of the int64
+  rows, unchanged, so every file on disk still matches; on another lattice the same bytes followed
+  by the three int64 extents. A ζ in the run directory fitted on another lattice stops the run
+  before the fit (`GATE isdf_centroid_lattice`); one on the same lattice with other rows is refit,
+  as before.
+- **Code that builds the bundle by hand.** `PackedCentroidBasis` has a required last field
+  `lattice`, and `PackedCentroidBasis.build(centroid_indices, sym, lattice, mesh_xy)` takes it
+  third; `write_centroid_coordinates(group, rows, crystal, centroid_lattice)` takes the header's
+  lattice (`None` for box cells). Functions that took centroid rows with `fft_grid` take the rows'
+  lattice: `build_centroid_k_unfold_plan(sym, rows, lattice, ...)` (plan field `lattice`, was
+  `fft_grid`), `resolve_qgrid_symmetry_tables(..., lattice=)`, `prepare_band_metadata(...,
+  lattice=)`, `typed_child_G_tables(plan, fft_grid=, lattice=, ...)`; `ZetaLoader(...,
+  centroid_lattice=)` reads an off-box tensor file.
+
 ## 2026-12-02 — I/O: serial HDF5 opens wait out a short file view; the bispinor V can stay in the process
 
 Two changes to how a run reads and writes its files. No number moves and no input file has to change.
@@ -91,6 +184,15 @@ names.
 `davidson_tol_mev`. On Si with spin–orbit coupling (the `examples/Si_soc` inputs, 6 × 6 × 6, 8 × 8
 bands, four GPU ranks) the ten lowest Tamm–Dancoff excitons start at 3.0678 eV and the full-BSE
 ones at 3.0671 eV.
+
+## 2026-11-28 — Compact tangential screening
+
+For `compute_mode = tangential`, set `sigma_w_accuracy = compact` to reduce the number of
+frequency samples and positive poles. The compact model selects directions from the measured
+charge response before its final Ritz solve. `compact_narrow` uses the same reduction with
+a different frequency grid for reciprocal scalar screening at small broadening. The input
+reference gives their budgets, and the manual tabulates the measured quasiparticle accuracy.
+The default `production` and the `relaxed` tier retain their R5 sampling and restart identities.
 
 ## 2026-11-27 — BSE: superseded eigensolver routes retired; two modules renamed
 

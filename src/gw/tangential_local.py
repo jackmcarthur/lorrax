@@ -423,8 +423,7 @@ def pack_round(fields, widths, nodes, infinity, infinity_width, *, extent, halve
     extent and ``halves`` 2 on the ordered route (originals, then mirrors), else 1; ``blocks``
     the infinity blocks of ``active`` (``round_tables``).  Returns ``(live [B], points [B, F],
     active [B, side], (Q, WQ, dWQ) [B, n_k, F])`` at ``P(BATCH)``: the values
-    :func:`round_tables` + :func:`round_operands` + :func:`pack_panels` give, with nothing
-    crossing from the host.
+    :func:`round_tables` + :func:`round_operands` + :func:`pack_panels` give, with the retained column counts kept on the devices.
 
     A state's retained count on each slot is read from its own direction panel, the number
     of its nonzero columns: retained directions are nonzero (unit vectors, or W applied to
@@ -432,18 +431,19 @@ def pack_round(fields, widths, nodes, infinity, infinity_width, *, extent, halve
     ``_times_zero`` for an empty partner), and synthetic slots count none (``live``).  Each
     panel's program places its columns at the slot's running position in its half, on the
     carrier ``column_extent(count)`` (a static ladder table), sets ``points`` to its node
-    (a per-map constant table read at the panel's device index) and ``active`` on its count,
+    (read from the shared frequency array at the panel's device index) and ``active`` on its count,
     and advances the position: the host loop of ``round_tables``, element for element.
     """
     import numpy as np
-    from gw.tangential_directions import device_index
+    from common.device_index import device_index
+    from gw.tangential_directions import device_points
     slots, states = int(fields[0][0].shape[0]), len(widths)
     F = int(extent) * int(halves)
     shapes = tuple((int(panels[0].shape[1]), np.dtype(panels[0].dtype).name) for panels in fields)
     key = (mesh_xy, 'batch', slots, F, shapes)
     accs, state = _pack_round_start(*key, int(halves))()
     live = _live_mask(mesh_xy, slots, int(real))
-    table = _node_table(mesh_xy, tuple(complex(z) for z in nodes))
+    table = device_points(mesh_xy, nodes)
     per_half = states // int(halves)
     # The carrier ladder once per round (column_extent is a host call per count): each panel's
     # and the infinity block's ladder are its leading entries.
@@ -460,20 +460,12 @@ def pack_round(fields, widths, nodes, infinity, infinity_width, *, extent, halve
     return out
 
 
-@lru_cache(maxsize=None)
 def _live_mask(mesh_xy, slots, real):
-    """``arange(slots) < real`` at ``P(BATCH)``, placed once (no compile)."""
-    import numpy as np
-    return _batch_put(mesh_xy, np.arange(int(slots)) < int(real))
-
-
-@lru_cache(maxsize=None)
-def _node_table(mesh_xy, nodes):
-    """The round's state nodes [S] complex128, replicated and placed once (no compile)."""
+    """Mark the real parents of a padded round on its batch axis."""
     import numpy as np
     from jax.sharding import NamedSharding, PartitionSpec as P
-    from common.collectives import device_put_process_local
-    return device_put_process_local(np.asarray(nodes, np.complex128), NamedSharding(mesh_xy, P()))
+    from common.collectives import device_put_process_local_cached
+    return device_put_process_local_cached(np.arange(slots) < real, NamedSharding(mesh_xy, P(BATCH)))
 
 
 @lru_cache(maxsize=None)
@@ -810,7 +802,7 @@ def _local_compile_ahead_once(fn, *args):
 def precompile_reduce_round_ahead(
     slots: int, n: int, widths, infinity_width: int, n_infinity_panels: int, tables, *,
     mesh_xy, native_eigh, ordered: bool, odd_moments: bool, keep_budget,
-    all_live: bool = False,
+    all_live: bool = False, density_gram=False,
 ):
     """Overlap ``round_program`` and ``pack_round`` XLA compiles in parallel on helper threads."""
     import jax
@@ -836,7 +828,7 @@ def precompile_reduce_round_ahead(
     # pad_states and the smaller pack_round micro-programs.
     budget = None if keep_budget is None else int(keep_budget)
     prog = round_program(mesh_xy, native_eigh, bool(ordered), bool(odd_moments), budget,
-                         False, None, budget, bool(all_live))
+                         False, None, budget, density_gram=density_gram, all_live=bool(all_live))
     inf_abs = tuple(
         S((slots, n, infinity_width), jnp.complex128, sharding=bsh)
         for _ in range(int(n_infinity_panels))
@@ -916,10 +908,10 @@ def precompile_round_checks_ahead(
 
 
 def reduce_round(states, infinity, tables, *, real, mesh_xy, native_eigh, ordered, odd_moments, keep_budget,
-                 retain_span=False, gram_keep=None, beside=None, all_live=False):
+                 retain_span=False, gram_keep=None, beside=None, density_gram=False, all_live=False):
     """Run ``round_program`` on one round: host tables in, round-order results out.
 
-    An ordered round solves its kept span on the carrier of its pole budget
+    A round solves its kept span on the carrier of its pole budget
     (the keep cut retains at most ``keep_budget`` directions), as the face
     round does on ``face_ritz_carrier``: the carrier is known before the
     first round, so one program serves every round and SC map, and only
@@ -935,7 +927,8 @@ def reduce_round(states, infinity, tables, *, real, mesh_xy, native_eigh, ordere
     args = (live, points, active, q, o, d, tuple(infinity))
     budget = None if keep_budget is None else int(keep_budget)
     program = round_program(mesh_xy, native_eigh, bool(ordered), bool(odd_moments), budget,
-                            bool(retain_span), gram_keep, budget, bool(all_live))
+                            bool(retain_span), gram_keep, budget,
+                            density_gram=density_gram, all_live=bool(all_live))
     if beside is None:
         return program(*args)
     from gw.tangential_execution import compiled_for, price_round
@@ -946,7 +939,7 @@ def reduce_round(states, infinity, tables, *, real, mesh_xy, native_eigh, ordere
 
 def solve_parent_pencil(points, q, o, d, infinity, active, *, eigh, matmul,
                         gates, ordered, odd_moments, keep_budget, retain_span=False, matrix_sharding=None,
-                        gram_keep=None, carrier=None):
+                        gram_keep=None, carrier=None, density_gram=False):
     """One equation owner for local and whole-mesh parent execution.
 
     Inputs carry one or more independent parents. Execution adapters supply
@@ -966,10 +959,15 @@ def solve_parent_pencil(points, q, o, d, infinity, active, *, eigh, matmul,
                                                      matmul=matmul, matrix_sharding=matrix_sharding)
         reduced = reduce_ordered_tangential_pencil(
             pencil, active, eigh=eigh, matmul=matmul, gates=gates, keep_budget=keep_budget,
-            retain_span=retain_span, matrix_sharding=matrix_sharding, gram_keep=gram_keep, carrier=carrier)
+            retain_span=retain_span, matrix_sharding=matrix_sharding, gram_keep=gram_keep, carrier=carrier,
+            density_gram=density_gram)
         model, signed, reduction = reduced[:3]
         if retain_span:
             coefficients = reduced[3]
+        elif keep_budget is not None and carrier is not None:
+            # The signed solve has two halves. output_stage pads its result to
+            # the pencil side for the CT span; scalar checks need only those halves.
+            signed = tuple(array[..., :2 * max(1, int(carrier))] for array in signed)
         retained = ordered_moment_identity(signed, infinity, matmul=matmul) if odd_moments else {}
         model, zero = apply_tangential_zero_policy(model, gates=gates)
         zero["zero_policy"] = zero["zero_policy"] & reduction["infinite_weight_ok"]
@@ -977,7 +975,7 @@ def solve_parent_pencil(points, q, o, d, infinity, active, *, eigh, matmul,
         pencil = assemble_tangential_pencil(finite, infinity, matmul=matmul)
         model, reduction, coefficients = reduce_tangential_pencil(
             pencil, active, eigh=eigh, matmul=matmul, gates=gates, keep_budget=keep_budget,
-            rounding=rounding, matrix_sharding=matrix_sharding, carrier=carrier)
+            rounding=rounding, matrix_sharding=matrix_sharding, carrier=carrier, density_gram=density_gram)
         model, zero = apply_tangential_zero_policy(model, gates=gates)
         # The infinity block occupies the last r_inf columns of X; slice directly.
         retained = retained_moment_identity(pencil, coefficients, model,
@@ -991,7 +989,7 @@ def solve_parent_pencil(points, q, o, d, infinity, active, *, eigh, matmul,
 
 @lru_cache(maxsize=None)
 def round_program(mesh_xy, native_eigh, ordered, odd_moments, keep_budget, retain_span=False,
-                  gram_keep=None, carrier=None, all_live=False):
+                  gram_keep=None, carrier=None, density_gram=False, all_live=False):
     """Assemble, reduce, gate and sort a round of parents, each on its own rank.
 
     One program over batch layout: rank r takes slot r's packed Q, WQ, dWQ
@@ -1008,9 +1006,12 @@ def round_program(mesh_xy, native_eigh, ordered, odd_moments, keep_budget, retai
 
     Arguments ``(live [P], points, active, Q, WQ, dWQ [P, n, F], infinity)``, all
     in batch layout. Returns ``(model, signed, vectors, (reduction, zero,
-    retained, permutation))`` in round order: model (b [P, n, side], poles2,
+    retained, permutation))`` in round order: model (b [P, n, K], poles2,
     active) and signed (c, mu, retained; ordered route, else ``()``) in batch
-    layout, ``vectors`` = (poles2, active) and the diagnostics replicated.
+    layout, ``vectors`` = (poles2, active) and the diagnostics replicated. K
+    is the reciprocal Ritz carrier or the ordered positive model's full side.
+    A budgeted scalar ordered round retains both solved halves in the signed
+    factors. A CT round keeps its full signed layout and coefficient span.
     """
     import jax
     import jax.numpy as jnp
@@ -1028,7 +1029,7 @@ def round_program(mesh_xy, native_eigh, ordered, odd_moments, keep_budget, retai
         return solve_parent_pencil(points, q, o, d, infinity, active,
             eigh=eigh, matmul=_mm, gates=gates, ordered=ordered,
             odd_moments=odd_moments, keep_budget=keep_budget, retain_span=retain_span, gram_keep=gram_keep,
-            carrier=carrier)
+            carrier=carrier, density_gram=density_gram)
 
     def body(live, points, active, q, o, d, infinity):
         args = (points, q, o, d, infinity, active)
@@ -1103,7 +1104,7 @@ def book_check_eighs(eigh_plan, n, executable=None):
 
 
 def check_round(model, signed, inverse_coulomb_sqrt, held, moments, infinity_directions, *, real, nodes, eta_ry,
-                mesh_xy, eigh_plan, ordered, room=None, all_live=False):
+                mesh_xy, eigh_plan, ordered, room=None, admit_local=None, all_live=False):
     """Run ``round_checks`` through the plan matching the arrays' layout.
 
     A face round given ``room`` decides its eighs against ``room(price)``, the room beside
@@ -1145,12 +1146,18 @@ def check_round(model, signed, inverse_coulomb_sqrt, held, moments, infinity_dir
     # plan's public trace-safe native callable. Face arrays were dispatched
     # above and use the plan's eager ``batched`` surface in their own program.
     program = round_checks(mesh_xy, eigh_plan.native_fn, bool(ordered), bool(all_live))
-    # The live slots, held nodes and eta repeat from round to round: compiled constants.
+    from common.collectives import device_put_process_local_cached
+    from gw.tangential_directions import device_points
     live = _live_mask(mesh_xy, int(model[0].shape[0]), int(real))
-    z, eta = _check_constants(mesh_xy, tuple(complex(v) for v in nodes), float(eta_ry))
-    out = program(live, model, signed, inverse_coulomb_sqrt, *held, z, eta,
-                  *moments, infinity_directions)
-    return host_tree(out)
+    z = device_points(mesh_xy, nodes)
+    eta = device_put_process_local_cached(np.float64(eta_ry), replicated)
+    args = (live, model, signed, inverse_coulomb_sqrt, *held, z, eta,
+            *moments, infinity_directions)
+    if admit_local is not None:
+        from gw.tangential_execution import compiled_for
+        program = compiled_for(program, args)
+        admit_local(program)
+    return host_tree(program(*args))
 
 
 @lru_cache(maxsize=None)
@@ -1168,23 +1175,15 @@ def store_pole_rows(mesh_xy, blocks, width, order):
     permutation = np.asarray(order, np.int64)
 
     def join(poles, active):
-        rows = [jnp.pad(p[:r, :k], ((0, 0), (0, width - min(int(p.shape[1]), k))), constant_values=1.0)
-                for p, (r, k) in zip(poles, blocks)]
+        # A local reciprocal factor can be narrower than its mesh-aligned
+        # writer block. Pad from the actual pole row, as face_rows does for b.
+        rows = [p[:r, :k] for p, (r, k) in zip(poles, blocks)]
+        rows = [jnp.pad(row, ((0, 0), (0, width - row.shape[-1])), constant_values=1.0)
+                for row in rows]
         counts = [a[:r].sum(axis=-1, dtype=jnp.int64) for a, (r, _) in zip(active, blocks)]
         return jnp.concatenate(rows)[permutation], jnp.concatenate(counts)[permutation]
     rep = NamedSharding(mesh_xy, P())
     return jax.jit(join, out_shardings=(rep, rep))
-
-
-@lru_cache(maxsize=None)
-def _check_constants(mesh_xy, nodes, eta):
-    """The held nodes [S] complex128 and eta float64, replicated and placed once (no compile)."""
-    import numpy as np
-    from jax.sharding import NamedSharding, PartitionSpec as P
-    from common.collectives import device_put_process_local
-    rep = NamedSharding(mesh_xy, P())
-    return (device_put_process_local(np.asarray(nodes, np.complex128), rep),
-            device_put_process_local(np.float64(eta), rep))
 
 
 def _leading_row(array, *, slot):

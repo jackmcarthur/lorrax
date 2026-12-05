@@ -36,6 +36,7 @@ from common.collectives import barrier
 from common.four_current_model import resolve_four_current_representation
 from runtime import debug_print_enabled
 from file_io.wfn_basis import centroid_table_md5 as _centroid_table_md5
+from file_io.isdf_header import off_box_lattice
 
 # The env grammar and the XLA memory reading come from their owners in
 # ``runtime`` (L3, jax-free); the deck vocabulary from ``gw_config``.
@@ -81,7 +82,7 @@ from vcoul import CoulombGeometry                                # noqa: E402
 
 
 def _check_zeta_h5_matches_basis(zeta_h5_path, n_rmu, print_fn=print,
-                                 *, fft_grid=None):
+                                 *, lattice, fft_grid):
 	"""Fail fast when ``tmp/zeta_q.h5`` belongs to a different ISDF basis.
 
 	``tmp_dir`` is hardwired to ``<input_dir>/tmp`` and the ζ file is a fixed
@@ -133,6 +134,9 @@ def _check_zeta_h5_matches_basis(zeta_h5_path, n_rmu, print_fn=print,
 	existing = probe.mu_extent          # μ off the ζ BLOCK (dispatch: public API)
 	zeta_done = probe.zeta_done         # isdf_header/zeta_is_done
 	header_grid = probe.r_mu_fft_idx    # isdf_header/centroids/r_mu_fft_idx
+	from file_io.isdf_header import refuse_isdf_lattice
+	refuse_isdf_lattice(probe.centroid_lattice, off_box_lattice(lattice, fft_grid),
+	                    zeta_h5_path)
 	if existing is not None and existing != int(n_rmu):
 		raise ValueError(
 			f"{zeta_h5_path} holds a ζ for n_mu={existing}, but this run has "
@@ -153,11 +157,10 @@ def _check_zeta_h5_matches_basis(zeta_h5_path, n_rmu, print_fn=print,
 			f"{zeta_h5_path} isdf_header lists {header_grid.shape[0]} "
 			f"centroids but this run has n_mu={n_rmu} — the header and the ζ "
 			f"dataset in that file disagree, so it is corrupt.  Delete it.")
-	if (header_grid is not None and fft_grid is not None
-			and header_grid.size):
-		fg = np.asarray(fft_grid, dtype=np.int64).reshape(3)
-		# Centroid FFT indices are bounded by the grid they were kmeans'd
-		# on; an index at or beyond this run's grid proves a different grid.
+	if header_grid is not None and header_grid.size:
+		fg = np.asarray(lattice, dtype=np.int64).reshape(3)
+		# Centroid rows are bounded by the lattice they index (the FFT grid
+		# for box cells); a row at or beyond it proves a different grid.
 		if bool(np.any(header_grid.max(axis=0) >= fg)):
 			raise ValueError(
 				f"{zeta_h5_path} was built on a different FFT grid: its "
@@ -515,7 +518,7 @@ def _same_wfn_file(old_path, new_path, *, old_bytes=None, new_bytes=None):
 
 
 def _zeta_reuse_ok(zeta_h5_path, provenance_json, centroid_fft_idx,
-                   print_fn=print, *, n_rmu_expected=None,
+                   print_fn=print, *, centroid_lattice, n_rmu_expected=None,
                    q_irr_is_full_identity=False):
 	"""Can we skip the ζ fit and reuse ``zeta_h5_path`` as-is?
 
@@ -534,7 +537,10 @@ def _zeta_reuse_ok(zeta_h5_path, provenance_json, centroid_fft_idx,
 	     file has many names, so two spellings that resolve to the same
 	     file are not a difference (:func:`_same_wfn_file`) — while two
 	     that resolve to different files refit, naming BOTH paths;
-	  4. the on-disk centroid table equals this run's centroid indices;
+	  4. the on-disk centroid table equals this run's centroid rows, on
+	     this run's lattice (``centroid_lattice``, the
+	     ``file_io.isdf_header.off_box_lattice`` spelling: a file recording
+	     another lattice is refused by the header reader, hence refit);
 	  5. (``n_rmu_expected`` given) the ζ DATASET's μ extent equals it.
 	     The header and the dataset are written by two different calls,
 	     so a file can carry a good header over a ζ of the wrong shape.
@@ -553,7 +559,7 @@ def _zeta_reuse_ok(zeta_h5_path, provenance_json, centroid_fft_idx,
 		return False
 	try:
 		from file_io.restart_bundle import (read_isdf_header)
-		hdr = read_isdf_header(zeta_h5_path)
+		hdr = read_isdf_header(zeta_h5_path, centroid_lattice=centroid_lattice)
 	except Exception as exc:
 		log.info(f"    [zeta reuse] {zeta_h5_path}: unreadable isdf_header "
 		         f"({exc}) — refitting.")
@@ -1441,7 +1447,8 @@ def _resolve_zeta_fit_contract(
 
 	zeta_h5_path = os.path.join(tmp_dir, "zeta_q.h5")
 	_check_zeta_h5_matches_basis(
-		zeta_h5_path, int(meta.n_rmu), print_fn, fft_grid=meta.fft_grid)
+		zeta_h5_path, int(meta.n_rmu), print_fn,
+		lattice=meta.mu_basis.lattice, fft_grid=meta.fft_grid)
 	band_norms = getattr(wfn, "band_norms", None)
 
 	write_ibz_only_charge = True
@@ -1513,7 +1520,8 @@ def _resolve_zeta_fit_contract(
 		meta_transverse.bispinor = True
 		transverse_identity = {
 			"n_rmu": int(n_rmu_T),
-			"centroids_md5": _centroid_table_md5(cent_T_np),
+			"centroids_md5": _centroid_table_md5(
+				cent_T_np, basis_T.lattice, meta.fft_grid),
 			"solver_kind": str(solver_kind_T),
 		}
 		write_ibz_only_transverse = write_ibz_only_charge
@@ -1552,12 +1560,16 @@ def _resolve_zeta_fit_contract(
 	q_irr_identity = bool(sym.q_irr_is_full_identity)
 	reuse_charge = _zeta_reuse_ok(
 		zeta_h5_path, provenance, centroid_indices,
-		print_fn=print_fn, n_rmu_expected=int(meta.n_rmu),
+		print_fn=print_fn,
+		centroid_lattice=off_box_lattice(meta.mu_basis.lattice, meta.fft_grid),
+		n_rmu_expected=int(meta.n_rmu),
 		q_irr_is_full_identity=q_irr_identity)
 	reuse_transverse = tuple(
 		bool(_zeta_reuse_ok(
 			path_T, provenance_T, centroids_transverse,
 			print_fn=print_fn,
+			centroid_lattice=off_box_lattice(
+				meta_transverse.mu_basis.lattice, meta.fft_grid),
 			n_rmu_expected=int(meta_transverse.n_rmu),
 			q_irr_is_full_identity=q_irr_identity))
 		for path_T, provenance_T in
@@ -2161,6 +2173,7 @@ def _build_head_channel(zeta_io, *, cfg, meta, wfn, bvec, mesh_xy, sym,
 	g_head, table, full_to_irr_idx = compute_head_channel_zeta(
 		zeta_io,
 		kgrid=meta.kgrid, fft_grid=meta.fft_grid,
+		centroid_lattice=meta.mu_basis.lattice,
 		bvec=bvec, cell_volume=meta.cell_volume,
 		mesh_xy=mesh_xy, sys_dim=meta.sys_dim,
 		bdot=(np.asarray(wfn.bdot, dtype=np.float64)
@@ -2434,7 +2447,8 @@ def _compute_photon_vq(
             "head channel is built only for the BGW metal q0 shift.  Run "
             "with bispinor = false, or leave mc_average_placement = off.")
     if bool(getattr(cfg.head, 'uses_bgw_metal_q0shift', False)):
-        with ZetaLoader(zeta_h5_path, mesh=mesh_xy) as zeta_io:
+        with ZetaLoader(zeta_h5_path, mesh=mesh_xy, centroid_lattice=off_box_lattice(
+                meta.mu_basis.lattice, meta.fft_grid)) as zeta_io:
             head_channel = _build_head_channel(
                 zeta_io, cfg=cfg, meta=meta, wfn=wfn, bvec=bvec,
                 mesh_xy=mesh_xy, sym=sym,
@@ -2453,7 +2467,9 @@ def _compute_scalar_vq(
     # The μ-batch fit's ZetaG (Z store + C⁺) stands in for the file reader.
     _zeta_ctx = (contextlib.nullcontext(zeta_h5_path)
                  if hasattr(zeta_h5_path, 'contract_v')
-                 else ZetaLoader(zeta_h5_path, mesh=mesh_xy))
+                 else ZetaLoader(zeta_h5_path, mesh=mesh_xy,
+                                 centroid_lattice=off_box_lattice(
+                                     meta.mu_basis.lattice, meta.fft_grid)))
     with timing.section("gw_jax.V_q_compute"), jax_profile.trace_section("V_q_compute"):
         with _zeta_ctx as zeta_io:
             _cent_idx_np = (
@@ -2473,6 +2489,7 @@ def _compute_scalar_vq(
                 bgw_v_grid_fn=bgw_v_grid_fn,
                 sym=sym,
                 centroid_indices=_cent_idx_np,
+                centroid_lattice=meta.mu_basis.lattice,
                 g_chunk_size=int(cfg.memory.vq_g_chunk_size),
                 consume_fit_factor=True,
                 retain_wedge=True,
@@ -2869,7 +2886,7 @@ def _prepare_parent_wavefunction_plan(
 
 	require_parent_screening_consumer(cfg)
 	plan = build_centroid_k_unfold_plan(
-		sym, centroid_indices, meta.fft_grid, mesh_xy,
+		sym, centroid_indices, meta.mu_basis.lattice, mesh_xy,
 		nspinor=int(meta.nspinor), parent_k_frac=wfn.kvecs(k=sym.parent_k_domain),
 		layout=meta.mu_basis.layout)
 	return plan, True, True
@@ -3638,6 +3655,20 @@ def _prepare_fresh_parent_faces(
     		# store fills (VI3 12x12 P16 OOM, p4v_vi3_p16_whole).  Collective.
     		wfn.release_read_staging()
     		del _parent_psi
+    	elif tuple(meta.mu_basis.lattice) != tuple(int(v) for v in meta.fft_grid):
+    		# Rows off the FFT box (a reused ζ): the box gather samples box
+    		# cells only, so the faces come from the face kernel, which
+    		# evaluates ψ at rows / lattice (faces only, no G-slot store).
+    		from common.psi_G_store import load_parent_psi_G
+    		parent_y, parent_x = load_parent_psi_G(
+    			wfn=wfn, mesh_xy=mesh_xy, meta=meta,
+    			band_range=band_slices.full_range,
+    			band_chunk=int(load_band_chunk),
+    			centroid_indices=centroid_indices, placement="none",
+    			bispinor=bool(int(meta.nspinor) == 4),
+    			bispinor_lift=representation.charge_lift,
+    			k_domain=sym.parent_k_domain, print_fn=print0).faces
+    		wfn.release_read_staging()
     	else:
     		parent_y, parent_x = load_centroids_band_chunked(
     			wfn, sym, meta, centroid_indices,
@@ -3690,6 +3721,7 @@ def _prepare_fitted_zeta(
     			fft_grid=_meta_receipt_T.fft_grid,
     			centroid_fft_idx=(
     				transverse_wfn_data['centroid_indices']),
+    			centroid_lattice=_meta_receipt_T.mu_basis.lattice,
     			n_rmu_logical=int(_meta_receipt_T.n_rmu),
     			n_rmu_padded=int(_meta_receipt_T.n_rmu_padded)))
     return (zeta_path, mem_est, transverse_wfn_data, transverse_basis_receipt)
@@ -3805,7 +3837,7 @@ def _write_fresh_restart(
         cfg, tensors_filename)
     _qirr = resolve_restart_q_storage_for_run(
         cfg, sym=sym, centroid_indices=centroid_indices,
-        fft_grid=meta.fft_grid, print_fn=print0)
+        lattice=meta.mu_basis.lattice, print_fn=print0)
     if not _write_restart:
         return None
 
@@ -3825,13 +3857,16 @@ def _write_fresh_restart(
     basis_T = (None if transverse_wfn_data is None
                else transverse_wfn_data['meta'].mu_basis)
     file_attrs = {
-        "centroids_charge_md5": _centroid_table_md5(centroid_indices),
+        "centroids_charge_md5": _centroid_table_md5(
+            centroid_indices, meta.mu_basis.lattice, meta.fft_grid),
         "charge_representation": resolve_four_current_representation(
             cfg.bispinor, cfg.bispinor_gw).charge_representation,
     }
     if transverse_wfn_data is not None:
         file_attrs["centroids_transverse_md5"] = _centroid_table_md5(
-            transverse_wfn_data["centroid_indices"])
+            transverse_wfn_data["centroid_indices"],
+            transverse_wfn_data["meta"].mu_basis.lattice,
+            meta.fft_grid)
     session = open_restart_bundle_v3_session(
         tensors_filename,
         n_rmu_logical=int(meta.n_rmu),
@@ -3887,6 +3922,7 @@ def _prepare_fresh_isdf(
     	bispinor_lift=representation.charge_lift,
     	band_interval=_basis_band_interval,
     	fft_grid=meta.fft_grid, centroid_fft_idx=centroid_indices,
+    	centroid_lattice=meta.mu_basis.lattice,
     	n_rmu_logical=int(meta.n_rmu),
     	n_rmu_padded=int(meta.n_rmu_padded))
     from common.wfn_transforms import get_enk_bandrange
@@ -4010,11 +4046,12 @@ def _restart_charge_basis(
     		f"with restart = false.  This legacy bundle carries NO "
     		f"WavefunctionBasisReceipt, so authenticated endpoint "
     		f"consumers will refuse. ***")
-    elif _have_c != _centroid_table_md5(centroid_indices):
+    elif _have_c != _centroid_table_md5(
+    		centroid_indices, meta.mu_basis.lattice, meta.fft_grid):
     	raise ValueError(
     		f"restart: {tensors_filename} was written for a "
     		f"DIFFERENT charge centroid table (md5 {_have_c} on "
-    		f"disk vs {_centroid_table_md5(centroid_indices)} "
+    		f"disk vs {_centroid_table_md5(centroid_indices, meta.mu_basis.lattice, meta.fft_grid)} "
     		f"from this run's centroids_file).  Same count, "
     		f"different points ⇒ ψ/V_q sampled at the wrong r_μ "
     		f"(silently wrong physics).  Set restart = false, or "
@@ -4039,6 +4076,7 @@ def _restart_charge_basis(
     		band_interval=_basis_band_interval,
     		fft_grid=meta.fft_grid,
     		centroid_fft_idx=centroid_indices,
+    		centroid_lattice=meta.mu_basis.lattice,
     		n_rmu_logical=int(meta.n_rmu),
     		n_rmu_padded=int(meta.n_rmu_padded)))
     return (_stamped, charge_basis_receipt)
@@ -4090,7 +4128,8 @@ def _restart_charge_carrier(
     		else float(cfg.head.bare_coulomb_cutoff))
     	cent_idx_np = np.asarray(
     		jax.device_get(centroid_indices), dtype=np.int32)
-    	with ZetaLoader(zeta_path, mesh=mesh_xy) as zeta_io:
+    	with ZetaLoader(zeta_path, mesh=mesh_xy, centroid_lattice=off_box_lattice(
+    			meta.mu_basis.lattice, meta.fft_grid)) as zeta_io:
     		head_channel = _build_head_channel(
     			zeta_io, cfg=cfg, meta=meta, wfn=wfn,
     			bvec=bvec, mesh_xy=mesh_xy, sym=sym,
@@ -4157,12 +4196,13 @@ def _restart_current_carrier(
     			f"the wrong r_μ).  If in doubt, rerun with "
     			f"restart = false.  This legacy transverse bundle "
     			f"carries NO WavefunctionBasisReceipt. ***")
-    	elif _have_t != _centroid_table_md5(_cent_T_idx_now):
+    	elif _have_t != _centroid_table_md5(
+    			_cent_T_idx_now, basis_T.lattice, meta.fft_grid):
     		raise ValueError(
     			f"bispinor restart: {tensors_filename} was "
     			f"written for a DIFFERENT transverse centroid "
     			f"table (md5 {_have_t} on disk vs "
-    			f"{_centroid_table_md5(_cent_T_idx_now)} from "
+    			f"{_centroid_table_md5(_cent_T_idx_now, basis_T.lattice, meta.fft_grid)} from "
     			f"centroids_file_current).  Same count "
     			f"({int(_n_rmu_curr_now)}), different points ⇒ "
     			f"Σ^B evaluated with ψ sampled at the wrong r_μ "
@@ -4187,6 +4227,7 @@ def _restart_current_carrier(
     				band_interval=_basis_band_interval,
     				fft_grid=meta.fft_grid,
     				centroid_fft_idx=_cent_T_idx_now,
+    				centroid_lattice=basis_T.lattice,
     				n_rmu_logical=int(_n_rmu_curr_now),
     				n_rmu_padded=_n_rmu_T_padded))
     	from .wavefunction_bundle import (
@@ -4496,8 +4537,12 @@ def transverse_exchange_skip_bands(config, wfn, print0):
     return n_skip
 
 
-def prepare_band_metadata(centroid_indices, config, mesh_xy, n_rmu, print0, sym, wfn):
-    """Produce the physical and padded band windows on the packed centroid basis."""
+def prepare_band_metadata(centroid_indices, config, mesh_xy, n_rmu, print0, sym, wfn,
+                          *, lattice):
+    """Produce the physical and padded band windows on the packed centroid basis.
+
+    ``centroid_indices`` are rows on ``lattice`` (``LoadedCentroids.lattice``);
+    the basis carries it as ``meta.mu_basis.lattice``."""
     if config.nval is None or config.ncond is None:
         raise ValueError(
             "GATE band_request_unresolved: got: nval="
@@ -4513,7 +4558,7 @@ def prepare_band_metadata(centroid_indices, config, mesh_xy, n_rmu, print0, sym,
         config.bispinor, config.bispinor_gw)
     from common.centroid_basis import PackedCentroidBasis
     mu_basis = PackedCentroidBasis.build(
-        centroid_indices, sym, wfn.fft_grid, mesh_xy)
+        centroid_indices, sym, lattice, mesh_xy)
     log.debug(f"  {mu_basis.describe()}")
     coarse = None
     if config.compute_mode.is_dynamic:

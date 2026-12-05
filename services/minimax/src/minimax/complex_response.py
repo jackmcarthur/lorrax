@@ -21,6 +21,12 @@ _RESPONSE_MAX_KAPPA = RESPONSE_MAX_KAPPA
 # without a decade of accuracy; the next geometry, then a smaller group, is
 # tried. A single sample keeps the full scan, so it never refuses earlier.
 _STAGNATION_NODES = 24
+_PROBE_COUNT = 2501
+_RESONANCE_OFFSETS = np.linspace(-5., 5., 500)
+
+
+def _cheb_rows(span, n=1400):
+    return span/2*(1-np.cos(np.pi*(np.arange(n)+.5)/n))
 
 
 def _eval_basis_d(d, times, origin, decay_rate):
@@ -39,6 +45,9 @@ def _project(lo, hi, pole, times, decay_rate=0., *, shared=None, tol=None, max_k
     eta = abs(pole.imag)
     span, zp = (hi-lo)/eta, (pole-lo)/eta
     origin = 0. if decay_rate else lo
+    # Fit rows: 1400 Chebyshev points, or two per node above 700 nodes.  A
+    # closed-form set of ~1640 nodes (ZnO crossing window) is nearly square on
+    # 1400 + 500 rows and oscillates between them; n <= 700 is unchanged, bitwise.
     ncheb = max(1400, 2*np.size(times))
 
     # Precompute the pole-independent Chebyshev grid and its exponential basis
@@ -46,15 +55,12 @@ def _project(lo, hi, pole, times, decay_rate=0., *, shared=None, tol=None, max_k
     if shared is not None and "cheb" in shared:
         d_cheb, a_cheb, w_cheb = shared["cheb"]
     else:
-        d_cheb = np.unique(np.r_[
-            lo, hi,
-            lo + 0.5*(hi - lo)*(1.0 - np.cos(np.pi*(np.arange(ncheb) + 0.5)/ncheb)),
-        ])
+        d_cheb = np.unique(np.r_[lo, hi, lo + _cheb_rows(hi - lo, ncheb)])
         a_cheb, w_cheb = _eval_basis_d(d_cheb, times, origin, decay_rate)
         if shared is not None:
             shared["cheb"] = (d_cheb, a_cheb, w_cheb)
 
-    d_loc = pole.real + eta * np.linspace(-5.0, 5.0, 500)
+    d_loc = pole.real + eta * _RESONANCE_OFFSETS
     d_loc = d_loc[(d_loc >= lo) & (d_loc <= hi)]
     if d_loc.size:
         a_loc, w_loc = _eval_basis_d(d_loc, times, origin, decay_rate)
@@ -86,7 +92,7 @@ def _project(lo, hi, pole, times, decay_rate=0., *, shared=None, tol=None, max_k
 
     mass = np.sum(np.abs(coeff), axis=0)
     # Check x-grid residual first: x is a subset of probe, so error_probe >= err_x.
-    # Skipping the 2501-pt probe on rejected candidates saves ~70% of exp() work.
+    # Skipping the _PROBE_COUNT probe on rejected candidates saves ~70% of exp() work.
     err_x = np.max(np.abs(a_raw @ coeff - weight[:, None] * np.column_stack((f, f * f))), axis=0)
     if tol is not None:
         s_err_x = float(np.max(err_x * [1.0, pole.imag / (2.0 * abs(pole))]))
@@ -94,11 +100,11 @@ def _project(lo, hi, pole, times, decay_rate=0., *, shared=None, tol=None, max_k
                 max_kappa is not None and mass[0] > max_kappa):
             return coeff / np.array([eta, eta * eta]), err_x, mass
 
-    # Precompute the pole-independent 2501-pt uniform probe basis ONCE per candidate ``times``.
+    # Precompute the pole-independent uniform probe basis ONCE per candidate ``times``.
     if shared is not None and "unif" in shared:
         d_unif, a_unif, w_unif = shared["unif"]
     else:
-        d_unif = np.linspace(lo, hi, 2501)
+        d_unif = np.linspace(lo, hi, _PROBE_COUNT)
         a_unif, w_unif = _eval_basis_d(d_unif, times, origin, decay_rate)
         if shared is not None:
             shared["unif"] = (d_unif, a_unif, w_unif)
@@ -183,7 +189,7 @@ def _pencil(lo, hi, poles, tol, decay_rate):
 
 
 def _shared_times(lo, hi, poles, tol, previous=None, decay_rate=0., patience=None, pencil=None,
-                  capacity=RESPONSE_RULE_CAPACITY, max_kappa=_RESPONSE_MAX_KAPPA):
+                  capacity=RESPONSE_RULE_CAPACITY, max_kappa=_RESPONSE_MAX_KAPPA, joint=False):
     """Complex times shared by every pole, or None.
 
     A stacked (multi-channel) Hankel shift pencil: each pole contributes the
@@ -199,6 +205,11 @@ def _shared_times(lo, hi, poles, tol, previous=None, decay_rate=0., patience=Non
         fits, _, _ = _fits(lo, hi, poles, previous, tol, decay_rate, order, max_kappa)
         if fits is not None:
             return previous, fits
+    scan_options = dict(max_kappa=max_kappa)
+    joint = joint and len(poles) >= 8
+    if joint:
+        from .response_projection import project, trim
+        scan_options['project'] = project
     eta, zps, geometry, size = _pencil(lo, hi, poles, tol, decay_rate)
     columns = _pencil_columns(size, len(zps))
     steps = [(padding, (geometry+padding)/(2*size)) for padding, _ in _GEOMETRIES]
@@ -210,7 +221,7 @@ def _shared_times(lo, hi, poles, tol, previous=None, decay_rate=0., patience=Non
         for g, ((_, flatten), (_, step), (s, shift)) in enumerate(zip(_GEOMETRIES, steps, source)):
             start = list(order)
             got = _scan(lo, hi, poles, tol, decay_rate, patience, order, eta, step, flatten, s, shift,
-                        max_kappa=max_kappa)
+                        **scan_options)
             if got is not None and pencil is not None and not _resolved(pencil, s, got[2]):
                 # The source cannot resolve the accepted count's smallest
                 # singular value: the geometry is decided on the reference
@@ -221,8 +232,10 @@ def _shared_times(lo, hi, poles, tol, previous=None, decay_rate=0., patience=Non
                 order[:] = start
                 s, shift = next(host_pencils(zps, size, columns, steps[g:g+1], rank=capacity))
                 got = _scan(lo, hi, poles, tol, decay_rate, patience, order, eta, step, flatten, s, shift,
-                            max_kappa=max_kappa)
+                            **scan_options)
             if got is not None:
+                if joint:
+                    return trim(lo, hi, poles, *got[:2], tol, decay_rate, max_kappa)
                 return got[:2]
     finally:
         source.close()
@@ -357,7 +370,7 @@ def _abandoned(history, last):
 
 
 def _scan(lo, hi, poles, tol, decay_rate, patience, order, eta, step, flatten, s, shift, abandon=True,
-          max_kappa=_RESPONSE_MAX_KAPPA):
+          max_kappa=_RESPONSE_MAX_KAPPA, project=None):
     """Node counts n = 8, 12, ... of one geometry's pencil: ``(times, fits, n)`` or None.
 
     ``abandon``: apply :func:`_abandoned` after each rejected candidate.
@@ -365,6 +378,7 @@ def _scan(lo, hi, poles, tol, decay_rate, patience, order, eta, step, flatten, s
     best, best_n = np.inf, 0
     counts = range(8, len(shift) + 1, 4)
     history = []
+    fit = _fits_mass if project is None else project
     for n in counts:
         roots = la.eigvals(shift[:n, :n]/np.sqrt(s[:n, None]*s[None, :n]),
                           check_finite=False)
@@ -377,7 +391,7 @@ def _scan(lo, hi, poles, tol, decay_rate, patience, order, eta, step, flatten, s
             times = times[times.real <= decay_rate]
         if not len(times):
             continue
-        fits, error, mass_rejected, mass = _fits_mass(lo, hi, poles, times, tol, decay_rate, order, max_kappa)
+        fits, error, mass_rejected, mass = fit(lo, hi, poles, times, tol, decay_rate, order, max_kappa)
         if fits is not None:
             return times, fits, n
         if mass_rejected:
@@ -432,11 +446,9 @@ def _sampled(lo, hi, pole, times, coeff, decay_rate):
     """
     eta = abs(pole.imag)
     span, zp = (hi-lo)/eta, (pole-lo)/eta
-    x = np.unique(np.r_[0., span,
-        span/2*(1-np.cos(np.pi*(np.arange(1400)+.5)/1400)),
-        zp.real+np.linspace(-5, 5, 500)])
+    x = np.unique(np.r_[0., span, _cheb_rows(span), zp.real+_RESONANCE_OFFSETS])
     x = x[(x >= 0) & (x <= span)]
-    probe = np.unique(np.r_[x, np.linspace(0, span, 2501)])
+    probe = np.unique(np.r_[x, np.linspace(0, span, _PROBE_COUNT)])
     origin = 0. if decay_rate else lo
     scaled = coeff*np.array([eta, eta*eta])
     error = np.zeros(2)
@@ -627,7 +639,8 @@ class ResponseGroupTree:
     """
 
     def __init__(self, lo_ry, hi_ry, z_ry, *, rel_tol=1e-8, previous=None, decay_rate=0.,
-                 pencil=None, panels=False, capacity=None, max_kappa=None):
+                 pencil=None, panels=False, capacity=None, max_kappa=None, causal_packets=False,
+                 share_line=False):
         lo, hi = float(lo_ry), float(hi_ry)
         z = np.asarray(z_ry, dtype=np.complex128).reshape(-1)
         if (not z.size or not np.isfinite([lo, hi, rel_tol, decay_rate]).all()
@@ -651,6 +664,14 @@ class ResponseGroupTree:
             raise ValueError('closed-form panels serve the bank capacity and mass gate only')
         self.reference = 0. if decay_rate else lo
         self.root = tuple(range(len(z)))
+        self._anchor_width = 0 if causal_packets and not (self._tuned or self.panels) else None
+        self._line_rule = None
+        if share_line and self._anchor_width == 0 and lo > 0 and not decay_rate:
+            from .response_projection import share_line_times
+            with _pinned_blas_threads():
+                self._line_rule = share_line_times(z, lo, hi, rel_tol, self.capacity, self.max_kappa)
+        self._packet_rules = {}
+        self._split_fallback = {}
         self._old = {frozenset(rule["members"]): rule["t"][:rule["count"]]
                      for rule in (previous or ())}
 
@@ -681,6 +702,30 @@ class ResponseGroupTree:
         half = len(members)//2
         return () if len(members) == 1 else (tuple(members[:half]), tuple(members[half:]))
 
+    def _packet(self, node):
+        """A bounded analytic fallback, inside the first successful native group's width."""
+        if not self._anchor_width or not 2 <= len(node) <= self._anchor_width:
+            return None
+        if node in self._split_fallback:
+            return [self._split_fallback[node]]
+        if node not in self._packet_rules:
+            from .causal_packets import causal_packet_rules
+            packet = causal_packet_rules(
+                self.z, node, self.lo, self.hi, self.rel_tol, self.decay_rate)
+            if packet and len(packet) == 2 and len(node) >= 4:
+                # Distinct time scales justify a native fit on each half.
+                # Keep its certified bound if that fit fails or costs more.
+                self._split_fallback.update(zip(self.children(node), packet))
+                packet = None
+            self._packet_rules[node] = packet
+        return self._packet_rules[node]
+
+    def speculative_children(self, node):
+        """Skip descendants when either a native fit or a certified packet will accept."""
+        if self._anchor_width == 0:
+            return self.children(node)[:1]
+        return () if self._packet(node) is not None else self.children(node)
+
     def tried(self, members):
         """False when the node's pencil is wider than both halves': built as halves untried."""
         # The narrowest height (one half) and the farthest reach (the
@@ -701,6 +746,8 @@ class ResponseGroupTree:
         lo, hi, z, tol, decay_rate = self.lo, self.hi, self.z, self.rel_tol/2, self.decay_rate
         poles = _poles(z[members])
         tuned = dict(capacity=self.capacity, max_kappa=self.max_kappa) if self._tuned else {}
+        if self._anchor_width is not None:
+            tuned['joint'] = True
         # A single sample keeps the full scan (its refusal is final) unless panels
         # follow a failed pencil: then it stops at the group's stagnation patience too.
         got = _shared_times(lo, hi, poles, tol, self._old.get(frozenset(members)), decay_rate,
@@ -755,7 +802,25 @@ class ResponseGroupTree:
 
     def pending(self, attempts):
         """Tried nodes of the serial walk whose attempts are not in ``attempts``, in walk order."""
+        if self._line_rule is not None:
+            return []
         out = []
+        if self._anchor_width == 0:
+            # Follow the native walk containing the first site. Any group it
+            # accepts would already have been allocated. The serial left path
+            # defines that width even when other MPI ranks finish attempts first.
+            node = self.root
+            while True:
+                if self.tried(node):
+                    if node not in attempts:
+                        return [node]
+                    if attempts[node] is not None:
+                        if isinstance(attempts[node], list):
+                            self._anchor_width = len(node)
+                        else:
+                            return []  # recorded attempt exception; the gather owner reports it
+                        break
+                node = self.children(node)[0]
 
         def walk(node):
             if self.tried(node):
@@ -764,6 +829,8 @@ class ResponseGroupTree:
                     return
                 if attempts[node] is not None:
                     return
+            if self._packet(node) is not None:
+                return
             for half in self.children(node):
                 walk(half)
         walk(self.root)
@@ -771,14 +838,29 @@ class ResponseGroupTree:
 
     def rules(self, attempts=None):
         """The serial walk's rules; attempts missing from ``attempts`` are computed here."""
+        if self._line_rule is not None:
+            return [self._line_rule]
         attempts = {} if attempts is None else attempts
 
         def build(node):
             if self.tried(node):
                 got = attempts[node] if node in attempts else self._attempt(list(node))
                 if got is not None:
+                    if self._anchor_width == 0:
+                        self._anchor_width = len(node)
+                    fallback = self._split_fallback.get(node)
+                    if fallback is not None and fallback['count'] < got[0]['count']:
+                        return [fallback]
                     return got
+            packet = self._packet(node)
+            if packet is not None:
+                return packet
             return [rule for half in self.children(node) for rule in build(half)]
 
         with _pinned_blas_threads():
-            return build(self.root)
+            from .response_projection import trim_causal
+            groups = build(self.root)
+            return [trim_causal(g, self.z[g['members']], self.lo, self.hi, self.rel_tol,
+                                self.decay_rate, self.max_kappa)
+                    if 'causal_orders' in g and g['count'] > RESPONSE_RULE_CAPACITY else g
+                    for g in groups]

@@ -85,6 +85,24 @@ def build_parser() -> argparse.ArgumentParser:
                         "orbit is admitted while its in-block mean residual "
                         "is at least G times the block's leading score "
                         "(0 < G <= 1; default 0.7).")
+    p.add_argument("--refine", choices=("none", "coulomb"), default="none",
+                   help="'coulomb': after the prune, move the orbit-closed "
+                        "set downhill in the Coulomb-weighted fit residual "
+                        "J = (J_v + J_x)/2 of the pair densities of the same "
+                        "windows, with the deck's Coulomb kernel (slab "
+                        "truncation included; needs -i), and write it on "
+                        "the fine invariant centroid lattice, still closed "
+                        "under the crystal's symmetries. 'none' (default): "
+                        "the selection is written as it is.")
+    p.add_argument("--refine-iterations", type=int, default=60, metavar="N",
+                   help="Cap on L-BFGS iterates of --refine coulomb "
+                        "(default 60). Descent stops when J fell by less "
+                        "than 3%% over 5 iterates; reaching the cap first "
+                        "refuses (GATE refine_not_converged).")
+    p.add_argument("--refine-probes", type=int, default=16, metavar="P",
+                   help="Coulomb probes per q of --refine coulomb: P - 1 "
+                        "random, 1 on the largest v_q(G) (default 16). "
+                        "--seed seeds them.")
     return p
 
 
@@ -371,58 +389,50 @@ def _resolve_weight(args, wfn, sym, R, tau, dist_mesh=None):
     return weight, label, (left_range, right_range)
 
 
-def _snap_and_unfold(centroids_frac, fft_grid, weight, orbit_aware,
+def _snap_and_unfold(centroids_frac, lattice, weight, orbit_aware,
                      Rinv, tau, n_sym, M_cand):
-    """Fractional centroids → unique FFT-grid points.
+    """Fractional centroids → distinct rows of the lattice ``lattice``.
 
-    Returns ``(indices, fractional, n_unique, orbit_id)``.
+    ``lattice`` ``(M1, M2, M3)`` is the lattice the weight is sampled on (the
+    FFT box in :func:`select_points`); a row ``n`` is the point ``n / M``.
+    With symmetry, the representatives are rounded to rows and unfolded by
+    the service's exact integer action ``n' = (A_s n + t_s) mod M``
+    (``r' = Rinv·r + τ``), so the set is closed with no tolerance; a lattice
+    the group does not map onto itself refuses by name.
+
+    Returns ``(indices (n, 3) int64, fractional (n, 3), n_unique, orbit_id)``.
     """
     if orbit_aware:
-        # Snap reps to the FFT grid FIRST. Lloyd produces off-grid fp64 reps,
-        # and their fp64 sym images would round inconsistently — two
-        # mathematically sym-related reps could land on different grid
-        # cells. Snap-then-unfold guarantees on-grid orbit closure (because
-        # R is integer and τ × fft_grid is integer for grid-commensurate τ).
-        _, reps_snapped, _ = snap_centroids_to_grid(
-            centroids_frac, fft_grid, deduplicate=False)
-        # Unfold with Rinv = inv(mtrx): the BGW r-action is r' = Rinv·r + τ,
-        # matching centroid_source_map_and_wrap and validate_atomic_symmetries.
-        # A no-op vs forward S on symmorphic systems (CrI3, MoS2); critical
-        # for Si Fd-3m.
-        from symmetry_maps import unfold_orbit_unique_with_id
-        unfolded, orbit_id = unfold_orbit_unique_with_id(
-            reps_snapped, np.asarray(Rinv), np.asarray(tau))
+        indices, orbit_id = symmetry_maps.unfold_orbits_on_lattice(
+            symmetry_maps.snap_representatives_to_lattice(
+                centroids_frac, lattice, Rinv, tau), lattice, Rinv, tau)
         log.debug(f"\nUnfolded {centroids_frac.shape[0]} reps → "
-                  f"{unfolded.shape[0]} distinct centroids (n_sym={n_sym})")
-        indices, snapped, _ = snap_centroids_to_grid(
-            unfolded, fft_grid, deduplicate=False)
+                  f"{indices.shape[0]} distinct centroids (n_sym={n_sym})")
         before = len(indices)
         indices = _restore_orbit_pool(
-            indices, fft_grid, weight, Rinv, tau, M_cand)
+            indices, lattice, weight, Rinv, tau, M_cand)
         if len(indices) > before:
-            # Reuse the symmetry service's orbit IDs for every point,
-            # including the redistributed ones, before grouped pruning.
-            snapped = indices.astype(float) / np.asarray(fft_grid)
-            unfolded, orbit_id = unfold_orbit_unique_with_id(
-                snapped, np.asarray(Rinv), np.asarray(tau))
-            indices, snapped, _ = snap_centroids_to_grid(
-                unfolded, fft_grid, deduplicate=False)
+            # Orbit ids for every point, the restored ones included, before
+            # grouped pruning.
+            indices, orbit_id = symmetry_maps.unfold_orbits_on_lattice(
+                indices, lattice, Rinv, tau)
             log.info(f"Restored snapped candidate pool: {before} → "
                      f"{len(indices)} unique points in complete spatial orbits")
-        return indices, snapped, indices.shape[0], orbit_id
+        return (indices, indices.astype(float) / np.asarray(lattice),
+                indices.shape[0], orbit_id)
 
-    log.debug(f"\nSnapping {M_cand} centroids to FFT grid {fft_grid}...")
+    log.debug(f"\nSnapping {M_cand} centroids to the lattice {lattice}...")
     indices, snapped, n_dups = snap_centroids_to_grid(
-        centroids_frac, fft_grid, deduplicate=True)
+        centroids_frac, lattice, deduplicate=True)
     if n_dups == 0:
         log.debug(f"✓ All {indices.shape[0]} centroids on unique grid points.")
         return indices, snapped, indices.shape[0], None
 
     log.debug(f"⚠ {n_dups} duplicates; redistributing to nearby grid points...")
     snapped = ensure_unique_centroids(
-        centroids_frac, fft_grid, rho=weight)
-    indices = (np.round(snapped * np.asarray(fft_grid))
-               .astype(np.int64) % np.asarray(fft_grid))
+        centroids_frac, lattice, rho=weight)
+    indices = (np.round(snapped * np.asarray(lattice))
+               .astype(np.int64) % np.asarray(lattice))
     return indices, snapped, snapped.shape[0], None
 
 
@@ -555,6 +565,10 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
     wfn.adopt_mesh(mesh)
 
     R, Rinv, tau, n_sym, orbit_aware = _resolve_symmetry(args, wfn)
+    if args.refine == "coulomb":          # the refinement's static refusals, before the selection is spent
+        from .refine_stage import preflight
+        n_val, n_cond = _resolve_sigma_window(args, wfn)
+        preflight(args, wfn, getattr(args, "sigma_deck", None), prune_band_ranges(args, n_val, n_cond)[:2])
 
     with timing.section("setup.weight"):
         weight, weight_label, weight_band_ranges = _resolve_weight(
@@ -625,7 +639,8 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
     pruned = False
     prune_rank = unpicked = None
     n_pool = int(n_unique)
-    if stages.total == 3:
+    refine = getattr(args, "refine", "none") == "coulomb"
+    if stages.total - refine == 3:
         stages.begin(3, "Sketched QRCP selection", name="centroid.select")
     if oversample > 1.0 and n_unique > N_c:
         release_arrays = [labels, centroids]
@@ -650,8 +665,25 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
                  "directions certified; rank deficiency is reported")
         row("pivots", f"{int(rank)} independent of {n_unique} kept, from the "
                       f"{n_pool}-point pool")
-    elif stages.total == 3:
+    elif stages.total - refine == 3:
         row("pruning", f"not needed: the pool holds {n_pool} <= {N_c} points")
+
+    lattice, receipt = fft_grid, None
+    if refine:
+        from .refine_stage import refine_selection
+        stages.begin(stages.total, "Coulomb refinement", name="centroid.refine")
+        n_val, n_cond = _resolve_sigma_window(args, wfn)
+        left, right, _ = prune_band_ranges(args, n_val, n_cond)
+        with timing.section("refine"):
+            refined = refine_selection(
+                args, wfn, sym, centroid_indices, fft_grid, group=(Rinv, tau),
+                windows=(left, right), deck=getattr(args, "sigma_deck", None),
+                mesh=mesh, log=log)
+        centroid_indices, lattice, receipt = (
+            refined.rows, refined.lattice, refined.receipt)
+        centroids_snapped = centroid_indices / np.asarray(lattice, dtype=float)
+        row("J", f"{receipt['j_start']:.4e} -> {receipt['j_end']:.4e} in "
+                 f"{receipt['evals']} evaluations, lattice {lattice}")
 
     return SimpleNamespace(
         wfn=wfn, indices=np.asarray(centroid_indices, dtype=np.int64),
@@ -659,7 +691,8 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
         pruned=pruned, prune_rank=prune_rank, unpicked=unpicked,
         weight=weight, weight_label=weight_label,
         weight_band_ranges=weight_band_ranges, M_cand=M_cand,
-        orbit_aware=orbit_aware, n_sym=n_sym, fft_grid=fft_grid, N_c=N_c)
+        orbit_aware=orbit_aware, n_sym=n_sym, fft_grid=fft_grid, N_c=N_c,
+        lattice=lattice, refine=receipt)
 
 
 def orbit_kmeans_points(wfn_path, n_points: int, *, fit_window, seed: int = 0):
@@ -694,9 +727,12 @@ def main():
     from common.preprocessing_output import ScientificProductionReport, StageSequence
     report_path = os.path.abspath(f"kmeans{_out_suffix(args)}.out")
     with RunSession(RUNTIME, "kmeans", ScientificProductionReport, report_path,
-                    stages=KMEANS_STAGES, driver="centroids",
+                    stages=KMEANS_STAGES + ((("Coulomb refinement", "refine"),)
+                                            if args.refine == "coulomb" else ()),
+                    driver="centroids",
                     purpose="ISDF centroid selection") as run, \
-            StageSequence(3 if float(args.oversample) > 1.0 else 2) as stages:
+            StageSequence((3 if float(args.oversample) > 1.0 else 2)
+                          + (args.refine == "coulomb")) as stages:
         return _select_and_report(args, run, stages)
 
 
@@ -714,7 +750,7 @@ def _select_and_report(args, run, stages):
     args.sigma_deck, wfn_path = _resolve_deck(args)
     report.settings(kmeans_settings_rows(args, source=report.flag_source))
     sel = select_points(args, wfn_path, stages=stages)
-    (wfn, _indices, centroids_snapped, n_unique, n_pool, pruned,
+    (wfn, indices, centroids_snapped, n_unique, n_pool, pruned,
      prune_rank, unpicked, weight, weight_label, weight_band_ranges, M_cand,
      orbit_aware, n_sym, fft_grid, N_c) = (
         sel.wfn, sel.indices, sel.snapped, sel.n_unique, sel.pool, sel.pruned,
@@ -770,21 +806,24 @@ def _select_and_report(args, run, stages):
         prune_left=prune_left, prune_right=prune_right,
         prune_label=prune_label, orbit_aware=orbit_aware, n_sym=n_sym,
         density_mode=args.density_mode, pool=n_pool, unpicked=unpicked,
-        budget=budget)
-    # ONE writer.  Every rank used to reach this savetxt on the same shared
+        budget=budget, lattice=sel.lattice)
+    if sel.refine is not None:
+        from .refine_stage import receipt_line
+        header += "\n" + receipt_line(sel.refine)
+    # ONE writer.  Every rank used to reach this write on the same shared
     # path.  It survived P=16 only because all ranks write identical bytes —
     # which is precisely the latent form of the bug that DID bite at P=64 in
     # ``bse_io.write_eigenvectors_stream`` (64 concurrent h5py creators,
-    # rc=1 plus a structurally valid file; wk_REL S4.8).  ``centroids_snapped``
+    # rc=1 plus a structurally valid file; wk_REL S4.8).  ``indices``
     # is a pure function of the WFN + seed + candidate list and is identical on
     # every rank, so rank 0's file is the file any rank would have written.
-    # No collective below this point, so gating cannot deadlock.
+    # No collective below this point, so gating cannot deadlock.  Rows on
+    # the FFT box are the box spelling (no lattice line, ``%.6f``
+    # coordinates); refined rows carry ``centroid lattice: M1 M2 M3``.
     if process_rank() == 0:
-        np.savetxt(
-            out_file, centroids_snapped,
-            header=header,
-            fmt="%.6f", delimiter=" ", comments="# ",
-        )
+        from file_io.centroids import write_centroid_file
+        write_centroid_file(out_file, indices, sel.lattice, fft_grid,
+                            header=header)
         log.info(f"Saved centroids to {out_file}")
         # The table's own header is the selection's full record.
         log.debug("centroid table header", extra=record(
@@ -804,7 +843,7 @@ def _select_and_report(args, run, stages):
         out_file=out_file, orbit_aware=orbit_aware, n_sym=n_sym,
         windows=(prune_left, prune_right), window_label=prune_label,
         density_mode=args.density_mode, prune_rank=prune_rank,
-        unpicked=unpicked, budget=budget))
+        unpicked=unpicked, budget=budget, lattice=sel.lattice, fft_grid=fft_grid))
 
     if args.plot:
         from .kmeans_plot import plot_density_and_centroids, interpolate_density

@@ -238,6 +238,42 @@ def passivity_refusal(passive, slot, q, *, gates, eta_ev, ordered, gate_hash):
         "  why:  passive screening")
 
 
+def transpose_defect(value, *, mesh=None):
+    """Relative Frobenius norm of the transpose defect of each response face.
+
+    When ``value`` is 2D-sharded across ``('x', 'y')`` (``mesh`` passed or
+    read from ``value``), the transpose runs via ``to_transpose_partner``
+    inside ``shard_map`` so GSPMD never replicates the full matrix.
+    """
+    from common.collectives import xy_tile_mesh
+    xy_mesh = mesh if mesh is not None else xy_tile_mesh(value)
+    if xy_mesh is not None:
+        from jax import shard_map
+        from jax.sharding import PartitionSpec as P
+        from lxkit import ordered_psum
+        from common.collectives import to_transpose_partner
+        p = int(xy_mesh.shape["x"])
+        if int(xy_mesh.shape["y"]) != p:
+            raise ValueError(
+                f"transpose_defect: mesh {dict(xy_mesh.shape)} is not square")
+        spec = P(*((None,) * (value.ndim - 2)), "x", "y")
+        out_spec = P(*((None,) * (value.ndim - 2)))
+
+        def _local(t):
+            diff = t - to_transpose_partner(jnp.swapaxes(t, -1, -2), p)
+            sums = jnp.stack((
+                jnp.sum(jnp.real(diff * jnp.conj(diff)), axis=(-2, -1)),
+                jnp.sum(jnp.real(t * jnp.conj(t)), axis=(-2, -1)),
+            ))
+            num2, den2 = ordered_psum(sums, ("x", "y"))
+            return jnp.sqrt(num2) / jnp.maximum(
+                jnp.sqrt(den2), jnp.finfo(jnp.float64).tiny)
+        return shard_map(_local, mesh=xy_mesh, in_specs=spec,
+                         out_specs=out_spec, check_vma=False)(value)
+    return jnp.linalg.norm(value - jnp.swapaxes(value, -1, -2), axis=(-2, -1)) / jnp.maximum(
+        jnp.linalg.norm(value, axis=(-2, -1)), jnp.finfo(jnp.float64).tiny)
+
+
 def tangential_reciprocity(value, reference, *, gates, mesh=None):
     """Check W(s).T=W(s) where held input data have this extra symmetry.
 
@@ -252,40 +288,17 @@ def tangential_reciprocity(value, reference, *, gates, mesh=None):
     read from ``value``), the transpose runs via ``to_transpose_partner``
     inside ``shard_map`` so GSPMD never replicates the full matrix.
     """
-    from common.collectives import xy_tile_mesh
-    threshold = gates["model_reciprocity"]["threshold"]
-    xy_mesh = mesh if mesh is not None else xy_tile_mesh(value)
-    if xy_mesh is not None:
-        from jax import shard_map
-        from jax.sharding import PartitionSpec as P
-        from lxkit import ordered_psum
-        from common.collectives import to_transpose_partner
-        p = int(xy_mesh.shape["x"])
-        if int(xy_mesh.shape["y"]) != p:
-            raise ValueError(
-                f"tangential_reciprocity: mesh {dict(xy_mesh.shape)} is not square")
-        spec = P(*((None,) * (value.ndim - 2)), "x", "y")
-        out_spec = P(*((None,) * (value.ndim - 2)))
+    return reciprocity_from_defects(
+        transpose_defect(value, mesh=mesh),
+        transpose_defect(reference, mesh=mesh),
+        gates=gates)
 
-        def defect(a):
-            def _local(t):
-                diff = t - to_transpose_partner(jnp.swapaxes(t, -1, -2), p)
-                sums = jnp.stack((
-                    jnp.sum(jnp.real(diff * jnp.conj(diff)), axis=(-2, -1)),
-                    jnp.sum(jnp.real(t * jnp.conj(t)), axis=(-2, -1)),
-                ))
-                num2, den2 = ordered_psum(sums, ("x", "y"))
-                return jnp.sqrt(num2) / jnp.maximum(
-                    jnp.sqrt(den2), jnp.finfo(jnp.float64).tiny)
-            return shard_map(_local, mesh=xy_mesh, in_specs=spec,
-                             out_specs=out_spec, check_vma=False)(a)
-    else:
-        def defect(a):
-            return jnp.linalg.norm(a - jnp.swapaxes(a, -1, -2), axis=(-2, -1)) / jnp.maximum(
-                jnp.linalg.norm(a, axis=(-2, -1)), jnp.finfo(jnp.float64).tiny)
-    exact, measured = defect(reference), defect(value)
+
+def reciprocity_from_defects(measured, exact, *, gates, xp=jnp):
+    """Apply the same held-reference eligibility and model tolerance to measured defects."""
+    threshold = gates["model_reciprocity"]["threshold"]
     applicable = exact <= threshold["reference_relative_max"]
-    passed = (jnp.isfinite(exact) & jnp.isfinite(measured)
+    passed = (xp.isfinite(exact) & xp.isfinite(measured)
               & (~applicable | (measured <= threshold["model_relative_max"])))
     return {"passed": passed, "applicable": applicable,
             "reference_relative": exact, "model_relative": measured}

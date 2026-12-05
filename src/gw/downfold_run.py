@@ -1478,7 +1478,9 @@ def _isdf_fft_grid(src_restart):
     try:
         from file_io.restart_bundle import (read_isdf_header)
         return _fft_grid_of(read_isdf_header(zeta))
-    except (OSError, KeyError, ValueError):
+    except (OSError, KeyError, ValueError) as exc:
+        if str(exc).startswith("GATE "):
+            raise                        # e.g. isdf_centroid_lattice: off-box rows
         return None
 
 
@@ -1599,12 +1601,12 @@ def resolve_parent_centroids(cfg, src_restart, mu_large, geom, out_dir, *,
     if isinstance(stamped, bytes):
         stamped = stamped.decode("utf-8")
 
-    def _verdict(fft_idx):
+    def _verdict(fft_idx, fft_grid):
         """(ok, how) for a candidate's FFT-index table against the stamp."""
         if stamped is None:
             return True, (f"row count {mu_large} only — the parent bundle "
                           f"carries no centroids_charge_md5 to check against")
-        if _centroid_table_md5(fft_idx) == stamped:
+        if _centroid_table_md5(fft_idx, fft_grid, fft_grid) == stamped:
             return True, "content-verified against centroids_charge_md5"
         return False, "content does NOT match centroids_charge_md5"
 
@@ -1628,6 +1630,8 @@ def resolve_parent_centroids(cfg, src_restart, mu_large, geom, out_dir, *,
             from file_io.restart_bundle import (read_isdf_header)
             hdr = read_isdf_header(src_zeta)
         except (OSError, KeyError, ValueError) as exc:      # noqa: BLE001
+            if str(exc).startswith("GATE "):
+                raise                    # e.g. isdf_centroid_lattice: off-box rows
             hdr = None
             log.info(f"  [downfold] parent zeta_q.h5 has no readable "
                      f"isdf_header ({type(exc).__name__}: {exc}); falling "
@@ -1641,7 +1645,7 @@ def resolve_parent_centroids(cfg, src_restart, mu_large, geom, out_dir, *,
                     f"{mu_large}; the two are not the same ISDF basis, so "
                     f"its centroid table is not written out.")
             else:
-                ok, how = _verdict(idx)
+                ok, how = _verdict(idx, _fft_grid_of(hdr))
                 if not ok:
                     log.info(
                         f"  [downfold] parent zeta_q.h5's centroid table "
@@ -1678,7 +1682,9 @@ def resolve_parent_centroids(cfg, src_restart, mu_large, geom, out_dir, *,
             os.path.join(d, f"centroids_frac_{mu_large}*.txt")))
     seen = set()
     cands = [c for c in cands if not (c in seen or seen.add(c))]
+    from file_io.centroids import refuse_lattice_file
     for c in cands:
+        refuse_lattice_file(c, "downfold parent-table search")
         try:
             rows = np.loadtxt(c, ndmin=2)
         except (OSError, ValueError):
@@ -1745,6 +1751,8 @@ def _write_centroid_subset(cfg, keep_idx, out_file, parent_table, fft_grid, *,
     # the others on the barrier below.  np.loadtxt of a centroid table is
     # host-local and cheap; only the write is rank-gated.
     src = parent_table
+    from file_io.centroids import refuse_lattice_file
+    refuse_lattice_file(src, "downfold centroid subset")
     rows = np.loadtxt(src)
     if rows.ndim == 1:
         rows = rows.reshape(1, -1)
@@ -1769,7 +1777,8 @@ def _write_centroid_subset(cfg, keep_idx, out_file, parent_table, fft_grid, *,
                 f"fresh GW run on this basis will re-derive the indices "
                 f"itself; it simply has no stamp to check them against.")
         else:
-            md5 = _centroid_table_md5(_frac_to_fft_idx(kept, fft_grid))
+            md5 = _centroid_table_md5(_frac_to_fft_idx(kept, fft_grid),
+                                      fft_grid, fft_grid)
             with open_h5_settled(out_file, "a") as f:
                 f.attrs["centroids_charge_md5"] = md5
             log.info(f"  [downfold] wrote {out} ({len(keep_idx)} kept "

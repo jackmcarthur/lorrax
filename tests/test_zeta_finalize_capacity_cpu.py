@@ -162,7 +162,7 @@ def test_priced_terminal_programs_preserve_nonidentity_centroid_io_order():
     logical, q, qpad, ng = 7, 3, 4, 8
     layout = build_square_grouped_shard_layout(np.array([0]*5 + [1]*2), (2, 2))
     basis = PackedCentroidBasis(mesh, layout, np.zeros((logical, 3), np.int32),
-                                int(padded_mu_extent(logical, mesh)))
+                                int(padded_mu_extent(logical, mesh)), (1, 1, 1))
     assert not basis.is_identity and basis.n_packed != basis.n_canonical
     rng = np.random.default_rng(20261027)
     matrix = np.zeros((q, basis.n_canonical, basis.n_canonical), complex)

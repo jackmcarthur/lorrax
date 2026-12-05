@@ -286,11 +286,20 @@ def _stamp_header(path, header, stage):
     rank0_transaction(path, stage=stage, write=publish)
 
 
+def _basis_digest(basis, fft_grid):
+    """SHA-256 of the basis's canonical rows (int32 LE); rows off the FFT box
+    append their int64 lattice (the centroid digest rule of
+    ``file_io.wfn_basis.centroid_table_md5``)."""
+    data = np.asarray(basis.canonical_indices, dtype="<i4").tobytes()
+    if tuple(basis.lattice) != tuple(int(v) for v in fft_grid):
+        data += np.asarray(basis.lattice, dtype="<i8").tobytes()
+    return hashlib.sha256(data).hexdigest()
+
+
 def _check_basis(meta, header, basis=None):
     """Authenticate scientific centroid order independently of mesh padding."""
     basis = meta.mu_basis if basis is None else basis
-    digest = hashlib.sha256(np.asarray(
-        basis.canonical_indices, dtype="<i4").tobytes()).hexdigest()
+    digest = _basis_digest(basis, meta.fft_grid)
     logical = (header["photon_layout"]["logical_extents"][0]
                if "photon_layout" in header else header["n_mu_logical"])
     if "photon_layout" in header:
@@ -348,8 +357,7 @@ def _metadata(meta, tables, recipe, identity, ordered=None, *, basis=None, secto
         _refuse("QirrTables uses unauthorized operation rows")
     if not isinstance(recipe, dict) or not recipe:
         _refuse("missing resolved recipe and gate versions")
-    centroid_hash = hashlib.sha256(np.asarray(
-        basis.canonical_indices, dtype="<i4").tobytes()).hexdigest()
+    centroid_hash = _basis_digest(basis, meta.fft_grid)
     if sector is not None:
         recipe = dict(recipe, operator_realization="raw-sector-endpoint-v1")
     header = {
@@ -3212,15 +3220,18 @@ def _export_spatial_header(path, source_wfn, meta, *, kind, source):
     striping policy. Serial metadata appends never create or replace it.
     """
     from file_io.mf_header import copy_mf_header
-    from file_io.isdf_header import write_centroid_coordinates
+    from file_io.centroids import rows_to_frac
+    from file_io.isdf_header import off_box_lattice, write_centroid_coordinates
 
     def append():
         copy_mf_header(source_wfn, path, dst_mode="a")
         with open_h5_settled(path, "a") as f:
             group = f.create_group(kind + "_header")
             indices = np.asarray(meta.mu_basis.canonical_indices, np.int32)
+            lattice = meta.mu_basis.lattice
             write_centroid_coordinates(
-                group, indices, indices / np.asarray(meta.fft_grid, np.float64))
+                group, indices, rows_to_frac(indices, lattice),
+                off_box_lattice(lattice, meta.fft_grid))
             group.create_dataset("source_store", data=np.bytes_(str(source)))
             group.create_dataset("q_order", data=np.bytes_("canonical raw irreducible parents"))
             if kind == "poles":

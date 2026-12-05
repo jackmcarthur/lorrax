@@ -134,7 +134,21 @@ def table_hash(table):
                                      allow_nan=False).encode()).hexdigest()
 
 
+# Earlier tiers keep their restart identities. Compact adds a distinct policy
+# hash even when a deck supplies all the sites itself: its pole cap still differs.
 RECIPE_HASH = table_hash(shared_real_pole_v1_r3b)
+_COMPACT_VERSION = "shared_real_pole_v1_r7"
+SHARED_LINE_TIME_RULE = 'shared-packet-projection-v5'
+_compact_base_hash = table_hash(dict(shared_real_pole_v1_r3b, version=_COMPACT_VERSION,
+    support_branch_policy="extend-equilibrium-row-on-required-transfer-escape-v1"))
+shared_real_pole_v1_r3b["compact"] = dict(
+    shared_real_pole_v1_r3b["production"], line_retained_fraction=0.75, pole_budget_fraction=0.75,
+    wide_line_fraction=0.875, conservative_pole_fraction=15 / 16, wide_height_slope=1 / 48)
+_COMPACT_HASH = table_hash(dict(base=_compact_base_hash, compact=shared_real_pole_v1_r3b["compact"],
+                               line_rule="held-line-hermite-product-v2", charge_gram="reciprocal-replica-invariant-charge-scale-v1"))
+# Explicit narrow support uses the same phase-charge Ritz map and pole cap.
+shared_real_pole_v1_r3b["compact_narrow"] = dict(shared_real_pole_v1_r3b["compact"])
+_NARROW_HASH = table_hash(dict(base=_COMPACT_HASH, support="rms-midpoint-height-endpoint-imag-v1"))
 #: Pad (eV) of the W line reads around each requested state (``qp_support.requested_reads_ev``).
 SUPPORT_READ_PAD_EV = shared_real_pole_v1_r3b["support_read_pad_ev"]
 #: The Sigma quadrature is not W.  A tier's default for an omitted
@@ -803,9 +817,8 @@ def tangential_restart_handle(restart_path, *, expected_identity, meta,
         log.info(f"tangential restart: {exc}; build and register a new member")
         return None
     stored = header.get('recipe', {})
-    # Table hashes bind the deterministic recipe; state identity binds its
-    # energy/occupation/WFN/centroid inputs. Tier, eta and n distinguish the
-    # physical choices without binding mesh-dependent planning bytes into W.
+    # Compact authenticates the resolved ladders. The older tiers use the R5
+    # table identity. All tiers also bind the state, accuracy, eta and n.
     for key in keys:
         if stored.get(key) != recipe[key]:
             raise TangentialMemberRefused(
@@ -1072,7 +1085,7 @@ def imaginary_sample_count(kappa, tier, recipe=shared_real_pole_v1_r3b):
     the tier's fixed count.  One owner for the tangential imaginary ladder and
     the Matsubara index set.
     """
-    if tier == 'production':
+    if tier != 'relaxed':
         return max(recipe['imaginary_min_count'], round(
             math.log(16 * kappa**2) * math.log(4 / recipe['imaginary_count_epsilon'])
             / (2 * math.pi**2)))
@@ -1115,7 +1128,49 @@ def support_line_count(reads_ev, height_ev, imaginary_count, held_count,
     return count, dict(reach_ev=reach, strip=int(strip), floor=floor, cap=cap, count=count)
 
 
-def _held_line_sites(sites_for, line_count, line_count_rule, support_receipt, support_session):
+def _compact_hermite_line(line, height, fraction, tolerance, *, budget=None):
+    """Retain the endpoints and resolve the largest remaining Cauchy-kernel error.
+
+    Parameters
+    ----------
+    line : array of float, shape (n,)
+        Increasing trial frequencies in eV, all at imaginary height `height` (eV).
+    fraction : float
+        Lower bound on the retained fraction of native line sites.
+    tolerance : float
+        Maximum relative scalar-kernel error at an omitted trial site. With
+        values and slopes, each measured point multiplies that error by
+        |(z-z_j)/(z-conj(z_j))|². This controls frequency coverage on the
+        sampling line. The Ritz and self-energy errors also depend on space.
+    budget : int, optional
+        Limit on the nominal number of sites. The residual test can require
+        further sites even after this count has been reached.
+    """
+    size = line.size
+    target = min(size, max(2, math.ceil(fraction * size)))
+    if budget is not None:
+        target = min(target, max(2, budget))
+    separation = (line[:, None] - line[None, :]) ** 2
+    factors = separation / (separation + 4.0 * height**2)
+    chosen = np.zeros(size, dtype=bool)
+    chosen[[0, -1]] = True
+    error = factors[:, 0] * factors[:, -1]
+    while np.count_nonzero(chosen) < target or np.max(error) > tolerance:
+        j = int(np.argmax(np.where(chosen, -1., error)))
+        chosen[j] = True
+        error *= factors[:, j]
+    return line[chosen], dict(original_count=size, indices=np.flatnonzero(chosen).tolist(),
+                              count=int(chosen.sum()), omitted_kernel_error=float(error.max()))
+
+
+def _midpoint_height(line_ev, eta_ev):
+    """Minimizer of the single-site Cauchy error at an RMS half-gap, in eV."""
+    half_gap = 0.5 * float(np.sqrt(np.mean(np.diff(line_ev) ** 2)))
+    return math.hypot(eta_ev, half_gap)
+
+
+def _held_line_sites(sites_for, line_count, line_count_rule, support_receipt, support_session,
+                     *, minimum_top_ev=0.0):
     """This map's line sites, held across SC maps (pad-then-hold, owner 2026-09-25).
 
     ``sites_for(n)`` places n sites by the support rule over this map's reads.  Map 0
@@ -1126,8 +1181,8 @@ def _held_line_sites(sites_for, line_count, line_count_rule, support_receipt, su
       so the sites stay comparable with the held ones;
     * the held sites stay while the rule would place every site within
       max(LINE_SITE_HOLD_EV, a tenth of the last SC residual) of them;
-    * a larger count (requested reads past the held reach) or a larger drift
-      re-plans, logged as ``line_site_replan``.
+    * if a live transfer passes the held endpoint within that tolerance,
+      only the last site moves. Each site change advances the recorded epoch.
 
     The receipt is hashed with the recipe (JSON, no NaN or inf): the drift is a
     float, or null when the count changed, with ``line_site_count`` [held, now].
@@ -1149,12 +1204,19 @@ def _held_line_sites(sites_for, line_count, line_count_rule, support_receipt, su
         support_receipt['line_site_drift_ev'] = drift
         support_receipt['line_site_count'] = [int(held.size), int(line.size)]
         hold = max(LINE_SITE_HOLD_EV, 0.1 * float(support_session.get('sc_residual_ev', 0.0)))
-        if same and drift <= hold:
+        keep_interior = same and drift <= hold
+        if keep_interior and held[-1] >= minimum_top_ev:
             line = held
         else:
             support_session['epoch'] += 1
             support_receipt.update(status='expanded', epoch=support_session['epoch'])
-            if same:
+            if keep_interior:
+                line = held.copy()
+                line[-1] = minimum_top_ev
+                support_receipt['line_site_replan'] = (
+                    f"new resonant transfer at {minimum_top_ev:.6f} eV exceeds the "
+                    f"held endpoint {held[-1]:.6f} eV; epoch {support_session['epoch']}")
+            elif same:
                 worst = int(np.argmax(np.abs(line - held)))
                 support_receipt['line_site_replan'] = (
                     f"max site drift {drift:.4f} eV > {hold:.4f} eV "
@@ -1170,41 +1232,74 @@ def _held_line_sites(sites_for, line_count, line_count_rule, support_receipt, su
     return line, line_count_rule
 
 
-def support_rule_line_sites(energies_ev, mu_ev, eta_ev, height_ev, reads_ev, count,
-                            recipe=shared_real_pole_v1_r3b, grid=4001):
-    """Line sites from the band structure alone: the support rule (report section IV.B).
+def _transfer_arms(energies_ev, mu_ev, reads_ev, branch_masks):
+    """Signed (read, level) pairs with a positive resonant pole energy.
 
-    Sigma evaluates W on the line at the crossings |E - eps|: E a read, the energy (eV,
-    relative to ``mu_ev``) at which a requested state reads Sigma
-    (``qp_support.requested_reads_ev``), and eps any level, at any k (k - q spans the
-    zone), strictly between mu and E. ``energies_ev`` [k, bands]. The crossing density
-    rho broadens each crossing at ``eta_ev``; ``count`` sites sit at equal quantiles of
-    rho**alpha on [omega_lo, omega_reach], omega_reach the largest crossing and omega_lo
-    the fixed point max(height, first spacing). Crossings at or below the height count
-    as none; with none rho is flat on [omega_lo, max(|reads|, 2 height)]. Distances from
-    mu are binned at 0.01 eV (far below eta) and paired by one correlation per side of
-    mu; sites land on a grid of ``grid`` points. Returns strictly increasing sites in eV.
+    Empty states give Omega = E - epsilon, occupied states Omega = epsilon - E.
+    Select each branch before rounding energies for the site-density histogram.
     """
     levels = np.asarray(energies_ev, dtype=np.float64).ravel() - mu_ev
-    evaluation, delta = np.asarray(reads_ev, dtype=np.float64).ravel(), 0.01
+    reads = np.asarray(reads_ev, dtype=np.float64).ravel()
+    if branch_masks is None:
+        # The native equilibrium support uses levels strictly on either side of mu.
+        branch_masks = (levels > 0, levels < 0)
+    arms = []
+    for sign, mask in zip((1.0, -1.0), branch_masks, strict=True):
+        e = sign * reads
+        eps = sign * levels[np.asarray(mask, dtype=bool).ravel()]
+        if eps.size and e.size:
+            e = e[e > eps.min()]
+            eps = eps[eps < e.max()] if e.size else eps[:0]
+        else:
+            e, eps = e[:0], eps[:0]
+        arms.append((e, eps))
+    return arms
+
+
+def _transfer_reach(arms):
+    return [float(e.max() - eps.min()) if eps.size else 0.0 for e, eps in arms]
+
+
+_SUPPORT_BIN_EV = 0.01
+
+
+def _histogram_top(arms, height_ev, reads_ev):
+    """Last occupied positive-lag bin above the line height, or the flat prior's edge."""
+    widths = [np.rint(e.max() / _SUPPORT_BIN_EV) - np.rint(eps.min() / _SUPPORT_BIN_EV)
+              for e, eps in arms if eps.size]
+    largest = max(widths, default=0.)
+    if largest > np.floor(height_ev / _SUPPORT_BIN_EV):
+        return float(largest * _SUPPORT_BIN_EV)
+    return max(float(np.max(np.abs(reads_ev))), 2. * height_ev)
+
+
+def _support_sites(arms, eta_ev, height_ev, reads_ev, count, recipe, grid, *, exact_edge=True):
+    delta = _SUPPORT_BIN_EV
     pairs = np.zeros(1)
-    for side in (1.0, -1.0):
-        e, eps = side * evaluation, side * levels
-        e, eps = e[e > 0], eps[eps > 0]
-        if not e.size:
+    for e, eps in arms:
+        if not eps.size:
             continue
-        n = int(np.rint(e.max() / delta)) + 1
-        he = np.bincount(np.rint(e / delta).astype(np.int64), minlength=n)
-        hs = np.bincount(np.rint(eps[eps <= e.max()] / delta).astype(np.int64), minlength=n)[:n]
-        lagged = np.correlate(he, hs, 'full')[n - 1:]            # [l] = sum_i he[i] hs[i - l]
+        read_bins = np.rint(e / delta).astype(np.int64)
+        level_bins = np.rint(eps / delta).astype(np.int64)
+        origin = min(read_bins.min(), level_bins.min())
+        n = int(read_bins.max() - origin + 1)
+        he = np.bincount(read_bins - origin, minlength=n)
+        hs = np.bincount(level_bins - origin, minlength=n)
+        lagged = np.correlate(he, hs, 'full')[n - 1:]
         pairs = np.pad(pairs, (0, max(0, n - pairs.size))) + np.pad(lagged, (0, max(0, pairs.size - n)))
     pairs[:int(np.floor(height_ev / delta)) + 1] = 0
     lags = np.flatnonzero(pairs)
-    flat = max(float(np.max(np.abs(evaluation))) if evaluation.size else 0.0, 2.0 * float(height_ev))
+    flat = max(float(np.max(np.abs(reads_ev))) if np.size(reads_ev) else 0.0, 2.0 * float(height_ev))
     reach = float(lags[-1] * delta) if lags.size else flat
     x = np.linspace(0.0, reach, grid)
-    rho = (eta_ev / math.pi * (pairs[lags] / ((x[:, None] - lags * delta) ** 2 + eta_ev ** 2)).sum(axis=1)
-           ) ** recipe['support_density_power'] if lags.size else np.ones(grid)
+    if lags.size:
+        shift = lags * delta
+        mass = pairs[lags]
+        # One density row at a time bounds host scratch for a wide transfer range.
+        rho = np.array([(mass / ((u - shift) ** 2 + eta_ev ** 2)).sum() for u in x])
+        rho = (eta_ev / math.pi * rho) ** recipe['support_density_power']
+    else:
+        rho = np.ones(grid)
     lo = float(height_ev)
     for _ in range(200):
         k = x >= lo - 1e-12
@@ -1213,7 +1308,26 @@ def support_rule_line_sites(energies_ev, mu_ev, eta_ev, height_ev, reads_ev, cou
         lo, previous = max(float(height_ev), float(sites[1] - sites[0])), lo
         if abs(lo - previous) < 1e-10:
             break
+    # The histogram bins choose interior sites. Keep the exact outer read when
+    # separately rounding E and epsilon would put their difference past the row.
+    if exact_edge:
+        sites[-1] = max(sites[-1], max(_transfer_reach(arms)))
     return sites
+
+
+def support_rule_line_sites(energies_ev, mu_ev, eta_ev, height_ev, reads_ev, count,
+                            recipe=shared_real_pole_v1_r3b, grid=4001, *, branch_masks=None):
+    """Line-site quantiles of the broadened resonant transfer density.
+
+    ``reads_ev`` are relative to ``mu_ev``, ``energies_ev`` are absolute. Supply
+    the Sigma sum's (empty, occupied) masks to include its fractional and
+    inverted populations. Without masks use the native equilibrium step with
+    levels strictly above or below the chemical potential. Positive transfers up to the height
+    influence the reach but do not enter the crossing-density quantiles.
+    """
+    arms = _transfer_arms(energies_ev, mu_ev, reads_ev, branch_masks)
+    return _support_sites(arms, eta_ev, height_ev, reads_ev, count, recipe, grid,
+                          exact_edge=branch_masks is not None)
 
 
 def matsubara_indices(beta_ry_inv, bandwidth_ry, tier, recipe=shared_real_pole_v1_r3b):
@@ -1237,7 +1351,8 @@ def matsubara_indices(beta_ry_inv, bandwidth_ry, tier, recipe=shared_real_pole_v
 
 
 def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
-                              support_reads_ev, support_session=None):
+                              support_reads_ev, support_session=None, occupation_state=None,
+                              required_reads_ev=None):
     """Resolve DESIGN §5 from current metadata into scalars and small arrays.
 
     ``bind_tangential_census`` must have consumed this map's occupation state.
@@ -1255,10 +1370,15 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
     Enclosed current intervals retain the same points and roles, while
     the census and capacity ledger remain fresh.
     Expanding intervals enlarge the envelope; policy changes start a new one.
+    For compact screening, ``occupation_state`` is the state passed to the census
+    and Sigma, or None for the insulating step. ``required_reads_ev`` contains
+    the physical read extrema including the Sigma plan's pad
+    and any explicit frequency window. The broader ``support_reads_ev`` design margin
+    places the equilibrium sites. Callers supplying one literal read set require all of it.
     All ranks execute the metadata work; only ``print_fn`` may filter by rank.
     """
     from common.units import RYD_TO_EV
-    from .gw_config import (uses_bare_transverse_tangential,
+    from .gw_config import (optical_accuracy_for, uses_bare_transverse_tangential,
                             uses_full_bispinor_tangential)
 
     if config.sigma.w_model != "tangential":
@@ -1289,8 +1409,29 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
              f"live outside the ledger at bind (the driver's arrays); admissions see "
              f"{(budget - baseline) / 1e9:.2f} GB/rank")
     recipe = shared_real_pole_v1_r3b
-    tier = config.sigma.w_accuracy
+    requested_tier = optical_accuracy_for(config.sigma.w_accuracy, trs_allowed=census['trs_allowed'])
+    optical = requested_tier == 'optical'
+    tier = requested_tier
+    if optical:
+        if photon or charge4:
+            raise ValueError("The optical far-pole projection requires reciprocal scalar charge screening.")
+        # The slab benchmark resolves its near resonances with the full sample row.
+        tier = 'production' if config.sys_dim == 2 else 'compact'
+        if required_reads_ev is None:
+            raise ValueError("The optical recipe needs its requested window in the Sigma energy frame.")
+    ordered_optical = requested_tier == 'ordered_optical'
+    if ordered_optical:
+        if photon or charge4:
+            raise ValueError("ordered_optical requires ordered scalar charge screening")
+        tier = 'compact'
     policy = recipe[tier]
+    narrow = tier == 'compact_narrow'
+    compact = tier in ('compact', 'compact_narrow')
+    policy_hash = _COMPACT_HASH if compact else RECIPE_HASH
+    if narrow:
+        if not census['trs_allowed'] or photon or charge4:
+            raise ValueError('compact_narrow requires reciprocal scalar charge screening.')
+        policy_hash = _NARROW_HASH
     eta = float(config.sigma.regularization_ev)
     if not math.isfinite(eta) or eta <= 0:
         raise ValueError("GATE tangential_eta: got: invalid eta; want: finite positive sigma_regularization_ev; why: causal sampling height")
@@ -1303,14 +1444,22 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
     umin = max(recipe['height_eta_factor'] * eta, census['gap_ev'])
     umax = max(recipe['imaginary_floor_max_ev'], top)
     reads_abs = np.asarray(support_reads_ev, dtype=np.float64).ravel()
+    if compact or optical:
+        required_abs = reads_abs if required_reads_ev is None else np.asarray(
+            required_reads_ev, dtype=np.float64).ravel()
+        if not required_abs.size or not np.isfinite(required_abs).all():
+            raise ValueError("Tangential sampling requires finite physical Sigma read energies.")
+        if not reads_abs.size:
+            reads_abs = required_abs
     if not reads_abs.size or not np.isfinite(reads_abs).all():
         raise ValueError("GATE tangential_support_reads: got: no finite requested reads; want: qp_support.requested_reads_ev of this map's requested states; why: the line sites are placed over the energies Sigma reads")
-    reads = reads_abs - census['mu_ry'] * RYD_TO_EV
+    mu_ev = census['mu_ry'] * RYD_TO_EV
+    reads = reads_abs - mu_ev
     if umin >= umax:
         raise ValueError(f"GATE tangential_interval: got: u_min={umin} >= u_max={umax} eV; want: u_min < u_max; why: imaginary support interval is unresolved")
     support_receipt = None
     if support_session is not None:
-        key = (RECIPE_HASH, tier, eta, int(meta.nspinor), int(meta.n_rmu),
+        key = (policy_hash, requested_tier, eta, int(meta.nspinor), int(meta.n_rmu),
                census['logical_band_count'],
                '' if override is None else override['text'])
         support_receipt = _support_envelope(
@@ -1322,25 +1471,81 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
     kappa = top / umin
     count = imaginary_sample_count(kappa, tier, recipe)
     imaginary = np.geomspace(umin, umax, count)
+    levels = energies * RYD_TO_EV
+    equilibrium = _transfer_arms(levels, mu_ev, reads, None)
+    prior_top = (max(float(np.max(np.abs(reads))), 2. * height) if tier == 'relaxed'
+                 else _histogram_top(equilibrium, height, reads))
+    physical_reach = 0.
+    if compact or optical:
+        occupations = np.asarray(wfns.occ if occupation_state is None else
+                                 occupation_state.f_kn, dtype=np.float64)[:, :stop]
+        if ((occupation_state is None) != (census['occupation_source'] == 'logical insulating step')
+                or hashlib.sha256(occupations.tobytes()).hexdigest() != census['occupation_sha256']):
+            raise ValueError("Tangential line sites require the occupation state used to bind the current census.")
+        summed = wfns.slices.sigma_sum
+        f = occupations[:, summed]
+        if occupation_state is None:
+            occupied = f > 0.5
+            branch_masks = (~occupied, occupied)
+        else:
+            from .efermi import band_in_occupation_window
+            branch_masks = (band_in_occupation_window(1.0 - f), band_in_occupation_window(f))
+        def live_arms(read_set):
+            return _transfer_arms(levels[:, summed], mu_ev, read_set, branch_masks)
+
+        if optical:
+            outer = levels[:, wfns.slices.sigma]
+            exterior_ev = _transfer_reach(live_arms(np.array([outer.min(), outer.max()]) - mu_ev))
+        required = np.array([required_abs.min(), required_abs.max()]) - mu_ev
+        electron_reach, hole_reach = _transfer_reach(live_arms(required))
+        physical_reach = max(electron_reach, hole_reach)
+        design_reach = _transfer_reach(live_arms(reads))
+    # Retain the native line whenever it already covers the required physical transfers.
+    extend = physical_reach > prior_top
     line_count_rule = None
+    wide = False
     if tier == 'relaxed':
-        line = np.linspace(0.0, max(float(np.max(np.abs(reads))), 2.0 * height),
-                           policy['line_count'])
-    else:
-        # The strip-law count over the reads' reach, placed by the support rule.
+        line = np.linspace(0.0, prior_top, policy['line_count'])
+    elif override is None or not compact:
         held_count = len(recipe['held_line_fractions']) + np.unique(
             np.sqrt(imaginary[[0, -2]] * imaginary[[1, -1]])).size
-        line_count, line_count_rule = support_line_count(reads, height, count, held_count, recipe, tier)
+        placement_reads = reads
+        arms = equilibrium
+        reach = float(np.max(np.abs(reads)))
+        if extend:
+            outside = required[(required < reads.min()) | (required > reads.max())]
+            placement_reads = np.concatenate((reads, outside))
+            arms = live_arms(placement_reads)
+            reach = max(float(np.max(np.abs(placement_reads))), physical_reach, max(design_reach))
+        line_count, line_count_rule = support_line_count(
+            [reach], height, count, held_count, recipe, tier)
         line, line_count_rule = _held_line_sites(
-            lambda n: support_rule_line_sites(energies * RYD_TO_EV, census['mu_ry'] * RYD_TO_EV, eta,
-                                              height, reads, n),
-            line_count, line_count_rule, support_receipt, support_session)
+            lambda n: _support_sites(arms, eta, height, placement_reads, n, recipe, 4001,
+                                     exact_edge=extend),
+            line_count, line_count_rule, support_receipt, support_session,
+            minimum_top_ev=physical_reach)
+        if 'line_retained_fraction' in policy:
+            # A retained SC line stays wide when the instantaneous transfer range shrinks.
+            wide = not narrow and len(line) >= line_count_rule['cap']
+            fraction = policy['wide_line_fraction'] if wide else policy['line_retained_fraction']
+            if narrow:
+                imaginary = imaginary[[0, -1]]
+                count = len(imaginary)
+                line, subset = _compact_hermite_line(line, _midpoint_height(line, eta), fraction, 1.)
+            else:
+                # Price the wider frequency line against the original count. The
+                # scalar residual can require more sites than this nominal budget.
+                native_count, _ = support_line_count(reads, height, count, held_count, recipe, 'production')
+                if support_session is not None and support_receipt['status'] != 'initial_reference':
+                    if support_receipt['status'] not in ('initial', 'policy_changed'):
+                        native_count = max(native_count, support_session.get('native_line_count', 0))
+                    support_session['native_line_count'] = native_count
+                budget = math.ceil(policy['wide_line_fraction'] * native_count)
+                line, subset = _compact_hermite_line(line, height, fraction,
+                                                     recipe['imaginary_count_epsilon'], budget=budget)
+                subset.update(native_line_count=native_count, nominal_budget=budget)
+            line_count_rule = dict(line_count_rule, **subset)
     if override is not None:
-        # Both ladders are replaced together; held fractions, widths, zero
-        # policy and every gate stay the resolver's own, and so does the height
-        # unless the override names one. u_min/u_max/kappa follow the delivered
-        # imaginary ladder so the reported scalars and the sampled geometry
-        # cannot disagree.
         if override.get('height_ev') is not None:
             height = float(override['height_ev'])
         line = np.asarray(override['line_ev'], dtype=np.float64)
@@ -1348,6 +1553,24 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
         count = int(imaginary.size)
         umin, umax = float(imaginary[0]), float(imaginary[-1])
         kappa = top / umin
+    narrow_height = narrow and (override is None or override['height_ev'] is None)
+    if narrow_height:
+        height = math.sqrt(height * _midpoint_height(line, eta))
+    coverage = {}
+    if compact or optical:
+        transfer_coverage = dict(empty_max_ev=electron_reach, occupied_max_ev=hole_reach,
+                                 max_ev=physical_reach, line_top_ev=float(line[-1]),
+                                 beyond_line_ev=max(0.0, physical_reach - float(line[-1])))
+        coverage = dict(
+            transfer_coverage=transfer_coverage,
+            transfer_design=dict(required_reads_ev=[float(required_abs.min()), float(required_abs.max())],
+                                 padded_empty_max_ev=design_reach[0], padded_occupied_max_ev=design_reach[1],
+                                 equilibrium_top_ev=prior_top,
+                                 placement=('explicit' if override is not None else
+                                            'extended' if extend else 'equilibrium')))
+        if override is not None and transfer_coverage['beyond_line_ev'] > 0.0:
+            log.warning(f"The supplied W line ends at {line[-1]:.6g} eV. Active Sigma denominators "
+                        f"have resonant transfers up to {physical_reach:.6g} eV.")
     mids = 0.5 * (line[:-1] + line[1:])
     held_pairs = [int(np.argmin(abs(mids - (line[0] + fraction*(line[-1] - line[0])))))
                   for fraction in recipe['held_line_fractions']]
@@ -1367,13 +1590,18 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
         distinct_ids.append(points.index(z))
         held_flags.append(held)
         support_pairs.append([-1, -1] if pair is None else pair)
+    slope = policy['wide_height_slope'] if wide else 0.
+    def line_height(e):
+        if narrow_height:
+            return math.hypot(height, max(0., e - physical_reach))
+        return math.hypot(height, slope * e) if wide else height
     for i, e in enumerate(line):
-        add(e, height, 'line', False)
+        add(e, line_height(e), 'line', False)
     for i, u in enumerate(imaginary):
         add(0.0, u, 'imaginary', False)
     for i, e in enumerate(held_line):
         j = held_pairs[i]
-        add(e, height, 'held_line', True, [j, j+1])
+        add(e, line_height(e), 'held_line', True, [j, j+1])
     for i, u in enumerate(held_imag):
         add(0.0, u, 'held_imaginary', True,
             [0, 1] if i == 0 else [count-2, count-1])
@@ -1384,15 +1612,19 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
     # The operator is the spin-traced charge response [q, mu, mu] on scalar
     # and two-component decks alike (tangential_store.charge_representation).
     n = int(meta.n_rmu)
-    # A support override is a different physical sampling geometry, so it must
-    # be a different recipe identity: restart membership, the bank header and
-    # the model identity all authenticate through these two fields, and an
-    # unchanged hash would let a store built on one ladder be reused on another.
+    # A compact restart authenticates the actual window and any retained SC row.
+    # Existing tiers keep their R5 restart identities.
     version, table = RECIPE_VERSION, RECIPE_HASH
+    if compact:
+        version = _COMPACT_VERSION + '+' + tier
+        table = table_hash(dict(policy=policy_hash, line_ev=line.tolist(),
+                                imaginary_ev=imaginary.tolist(), height_ev=height,
+                                line_height_slope=slope))
+    if narrow_height:
+        table = table_hash(dict(base=table, line_height_ev=[line_height(e) for e in (*line, *held_line)]))
     if override is not None:
-        version = RECIPE_VERSION + '+support_sites'
-        table = hashlib.sha256(
-            (RECIPE_HASH + '|' + override['text']).encode()).hexdigest()
+        version += '+support_sites'
+        table = hashlib.sha256((table + '|' + override['text']).encode()).hexdigest()
     if sector_treatment is not None:
         version += '+sector_treatment'
         treatment_identity = {key: sector_treatment[key] for key in (
@@ -1421,6 +1653,7 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
         'line_ev': line, 'imaginary_ev': imaginary,
         # The Sigma planner reads these from the model header (gw.sigma_box_plan).
         'support_top_ev': float(line[-1]),
+        **coverage,
         'support_reads_ev': [float(reads_abs.min()), float(reads_abs.max())],
         'line_count_rule': line_count_rule,
         'held_line_ev': held_line, 'held_imaginary_ev': held_imag,
@@ -1448,6 +1681,52 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
         'operator_realization': recipe['operator_realization'],
         'U_bytes_per_rank': meta.tangential_capacity.U_bytes_per_rank,
     }
+    if compact:
+        if not (photon or charge4):
+            capped_line = wide and line_count_rule['nominal_budget'] < math.ceil(
+                policy['wide_line_fraction'] * line_count_rule['original_count'])
+            result['response_time_rule'] = (SHARED_LINE_TIME_RULE if capped_line and not census['partial_at_mu']
+                                            else 'shared-packet-projection-v4')
+            rules = dict(base=table, time_rule=result['response_time_rule'])
+            if census['trs_allowed']:
+                result['reciprocal_gram'] = 'measured-phase-charge-v1'
+                result['recipe_version'] += '+phase-ports'
+                rules['reciprocal_gram'] = result['reciprocal_gram']
+            result['recipe_hash'] = table_hash(rules)
+            result['density_gram'] = True
+        if wide or not census['trs_allowed']:
+            # The tighter budget preserves more of a sampling-limited or signed response.
+            result['pole_budget'] = min(n, 2 * math.ceil(n * policy['conservative_pole_fraction'] / 2))
+        if wide:
+            result['line_height_slope'] = slope
+    if optical:
+        # Delta E = E-epsilon_m on the empty branch and epsilon_m-E on the
+        # occupied branch. Fractional occupations can extend the reach beyond
+        # the stated window even when that window is centered on the Fermi level.
+        window = config.sigma.w_qp_window_ev
+        transfer = max(physical_reach, abs(window[0]), abs(window[1]))
+        spec = dict(policy="common_trace", trace_fraction=1.e-3, transfer_ev=transfer,
+                    cutoff_ev=transfer + 2 * eta, projection="positive-joint-charge-v1", trim_closure="verified-real-charge-v1",
+                    qp_window_ev=list(window), width_ceiling="centroids-with-checked-parent-v1", parent_accuracy=tier,
+                    exterior_trace_endpoints_ev=list(exterior_ev), charge_criterion="equal-optical-exterior-v1",
+                    parent_recipe_hash=result['recipe_hash'])
+        result.update(accuracy=requested_tier, tail_compression=spec,
+                      recipe_hash=table_hash(spec), recipe_version=result['recipe_version'] + '+optical-joint-charge-v1')
+    if ordered_optical:
+        from dataclasses import asdict
+        from .tangential_ordered_tail import OrderedOpticalWindow
+        from .tangential_ordered_support import POLICY
+        window = OrderedOpticalWindow.from_bands(
+            config.sigma.w_qp_window_ev, levels[:, wfns.slices.sigma] - mu_ev,
+            levels[:, summed] - mu_ev, f, eta_ev=eta, n_centroids=n)
+        spec = dict(policy='ordered_nested', physical_support=POLICY, window=asdict(window),
+                    exterior_metric='retarded_advanced', parent_accuracy=tier,
+                    qp_window_ev=list(config.sigma.w_qp_window_ev),
+                    incident_energy_ev=2., parent_pole_budget=2*n,
+                    parent_recipe_hash=result['recipe_hash'])
+        result.update(accuracy=requested_tier, pole_budget=2*n, tail_compression=spec,
+                      density_gram='incident-2eV', recipe_hash=table_hash(spec),
+                      recipe_version=result['recipe_version'] + '+ordered-optical-v2')
     if charge4:
         result['charge_operator'] = 'four-component-spin-traced-v1'
     if support_receipt is not None:
@@ -1461,11 +1740,11 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
         'height': 'h=4*eta', 'eta': 'literal sigma_regularization_ev',
         'plasma': '2*sqrt(4*pi*active_electrons/volume) Ry',
         'imaginary_top': 'L=omega_p+3.5 eV (imaginary ladder only)',
-        'line': 'production: strip-law count ceil((max|read-mu|-h) ln(4/eps)/(pi h)) within [18 - imaginary count, 40 - imaginary - held], quantiles of the crossing density of the requested reads; relaxed 8 sites on [0, max|read-mu|]',
+        'line': 'production: strip-law count ceil((max|read-mu|-h) ln(4/eps)/(pi h)) within [18 - imaginary count, 40 - imaginary - held], quantiles of the crossing density of the requested reads; compact retains a Hermite subset with the same endpoints; relaxed 8 sites on [0, max|read-mu|]',
         'support_top': 'largest line site, eV; read by the Sigma planner',
         'support_reads': 'absolute eV extent of the requested reads (E_in +/- the plan pad)',
-        'line_direction_cap': 'production ceil(n/16) right singular directions per line support (whole multiplets); relaxed none',
-        'pole_budget': 'production ceil(1.0 n) retained Gram directions per parent (largest first); relaxed none',
+        'line_direction_cap': 'production and compact ceil(n/16) right singular directions per line support (whole multiplets); relaxed none',
+        'pole_budget': 'production n; compact ceil(3n/4) or even-rounded 15n/16 on capped lines or ordered spectra; relaxed none',
         'imaginary': 'log-spaced u_min..u_max; round(log(16*(L/u_min)^2)*log(4000)/(2*pi^2)), min2; tier width ceil(f*n)',
         'held_line': 'adjacent-support midpoint nearest 25%/65% of the line interval; lower-index tie',
         'held_imaginary': 'geometric midpoint of first/last adjacent imaginary pair',
@@ -1474,10 +1753,16 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
         'multiplet': 'whole multiplets within relative 1e-6',
         'bank': 'fixed Hermite certificate tolerance 1e-8',
         'census': 'current full-band occupations, authenticated k weights/capacity; active band top >= mu-15 eV',
+        'transfer_coverage': 'maximum positive resonant transfer on each live Sigma branch; beyond_line_ev measures endpoint extrapolation',
         'sector_pole_treatment': 'bispinor-only numerical treatment at twice the chi transition span, held while the current span stays inside it; not a physical pole bound',
         'U_bytes': '16*nk_full*(nspinor*nmu)^2/(Px*Py), logical bytes/rank',
         'metadata': 'sum of replicated metadata array nbytes',
     }
+    if narrow:
+        rules.update(height=('geometric mean of native and RMS-gap midpoint height, rising beyond the live transfer reach'
+                             if narrow_height else 'literal support-list height'),
+                     imaginary=('endpoints of the native imaginary ladder' if override is None else 'explicit imaginary sites'),
+                     line='fixed three-quarter Hermite subset evaluated at the RMS-gap midpoint height; explicit lists take precedence')
     if support_receipt is not None:
         rules.update(imaginary_top='SC high-water envelope of omega_p+3.5 eV',
                      u_min='SC low-water envelope of max(h,logical gap)',
@@ -1488,8 +1773,8 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
         shown = value.tolist() if isinstance(value, np.ndarray) else value
         rule = next((v for prefix, v in rules.items() if key.startswith(prefix)),
                     'canonical role/ID census and versioned recipe; no accuracy inferred from missing evidence')
-        log.debug(f'  [tangential recipe {RECIPE_VERSION}] {key}={shown} (rule: {rule})')
+        log.debug(f'  [tangential recipe {version}] {key}={shown} (rule: {rule})')
         receipt[str(key)] = dict(value=shown, rule=rule)
-    log.debug(f'tangential recipe {RECIPE_VERSION}', extra=record(
-        'tangential.recipe', version=RECIPE_VERSION, entries=receipt))
+    log.debug(f'tangential recipe {version}', extra=record(
+        'tangential.recipe', version=version, entries=receipt))
     return result

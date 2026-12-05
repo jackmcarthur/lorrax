@@ -24,7 +24,7 @@ def main():
     layout = build_square_grouped_shard_layout(labels, tuple(mesh.shape[a] for a in ('x', 'y')))
     basis = PackedCentroidBasis(mesh, layout,
         np.stack((np.arange(n), np.zeros(n), np.zeros(n)), axis=1).astype(np.int32),
-        int(padded_mu_extent(n, mesh)))
+        int(padded_mu_extent(n, mesh)), (n, 1, 1))
     assert not basis.is_identity and basis.n_canonical != basis.n_packed
     canonical = np.zeros((nq, basis.n_canonical, basis.n_canonical), np.complex128)
     canonical[:, :n, :n] = rng.normal(size=(nq, n, n)) + 1j*rng.normal(size=(nq, n, n))

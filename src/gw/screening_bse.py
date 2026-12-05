@@ -462,8 +462,8 @@ def _refuse_unusable_restart(config, meta, sym, centroid_indices,
             "= true run must point at the directory that owns them.")
     decision = resolve_restart_q_storage_for_run(
         config, sym=sym, centroid_indices=centroid_indices,
-        fft_grid=getattr(meta, "fft_grid", None), print_fn=print_fn,
-        context=f"{diagram_name} ladder restart handoff")
+        lattice=None if centroid_indices is None else meta.mu_basis.lattice,
+        print_fn=print_fn, context=f"{diagram_name} ladder restart handoff")
     return decision
 
 
