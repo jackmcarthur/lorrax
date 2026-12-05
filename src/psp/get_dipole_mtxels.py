@@ -942,8 +942,8 @@ def _sidecar_line(key: str):
     return emit
 
 
-def _publish_dft_velocity(args, H_v, psi_G, **kwargs):
-    """The artifact's velocity stage; returns its path, or None when dropped.
+def _publish_dft_velocity(args, H_v, psi_G, *, return_collapsed_position: bool = False, **kwargs):
+    """The artifact's velocity stage; returns its path (or ``(path, pos)``), or None when dropped.
 
     A DEFAULTED artifact whose velocity stage refuses (a deterministic
     ``ValueError`` on every rank, e.g. ``GATE pt_collapsed_axis_cut_density``)
@@ -952,17 +952,21 @@ def _publish_dft_velocity(args, H_v, psi_G, **kwargs):
     import os
     pt_path = Path(args.parallel_transport_out).resolve()
     if not getattr(args, "parallel_transport_defaulted", False):
-        publish_dft_velocity(pt_path, H_v, psi_G, **kwargs)
-        return pt_path
+        pos = publish_dft_velocity(
+            pt_path, H_v, psi_G,
+            return_collapsed_position=return_collapsed_position, **kwargs)
+        return (pt_path, pos) if return_collapsed_position else pt_path
     try:
-        publish_dft_velocity(pt_path, H_v, psi_G, **kwargs)
+        pos = publish_dft_velocity(
+            pt_path, H_v, psi_G,
+            return_collapsed_position=return_collapsed_position, **kwargs)
     except ValueError as exc:
         if jax.process_index() == 0 and pt_path.exists():
             os.remove(pt_path)
         _note_parallel_transport_dropped(args, exc)
         log.info(f"  parallel-transport artifact: not written ({exc})")
-        return None
-    return pt_path
+        return (None, None) if return_collapsed_position else None
+    return (pt_path, pos) if return_collapsed_position else pt_path
 
 
 def _complete_parallel_transport(args, pt_path, **kwargs):
@@ -1409,7 +1413,7 @@ def _run_capped_pt_velocity(
         H_v_pt, H_p_pt = _run_q0_dipole_sweep(
             psi_pt, ops_spec=ops_pt, geom=geom_pt, sym=sym,
             gtab_file=gtab_file, wfn=wfn)
-        pt_path = _publish_dft_velocity(
+        pt_path, pt_pos = _publish_dft_velocity(
             args, H_v_pt, psi_pt, wfn=wfn, sym=sym, geom=geom_pt,
             gtab_file=gtab_file, mesh=mesh, nbands=pt_sweep_bands,
             effective_nspinor=int(meta.nspinor), bispinor=bispinor,
@@ -1417,9 +1421,14 @@ def _run_capped_pt_velocity(
             vnl_included=not args.skip_vnl,
             rcond=float(args.parallel_transport_rcond),
             emit=_sidecar_line("dipole.parallel_transport.collapsed_axis"),
-            velocity_kinetic=H_p_pt)
-    del H_v_pt, H_p_pt, psi_pt
-    return pt_path
+            velocity_kinetic=H_p_pt,
+            return_collapsed_position=True)
+    del H_p_pt, psi_pt
+    from common.gpu_utils import device_budget_bytes
+    per_rank_v = float(H_v_pt.nbytes) / max(1, int(mesh.size))
+    kept_v = H_v_pt if (pt_path is not None and per_rank_v <= 0.15 * float(device_budget_bytes())) else None
+    del H_v_pt
+    return pt_path, kept_v, pt_pos
 
 
 def _run_analytic_q0_stage(
@@ -1442,6 +1451,8 @@ def _run_analytic_q0_stage(
                       int(wfn.ngkmax), int(mesh.size),
                       dip_budget, want_kinetic=False))
     pt_path = None
+    pt_velocity = None
+    pt_collapsed_pos = None
     velocity = None
     if can_stream:
         stream_q0_dipole_to_h5(
@@ -1471,7 +1482,7 @@ def _run_analytic_q0_stage(
                 psi_G, ops_spec=ops, geom=geom, sym=sym,
                 gtab_file=gtab_file, wfn=wfn)
             if args.parallel_transport_out is not None and not pt_capped:
-                pt_path = _publish_dft_velocity(
+                pt_path, pt_collapsed_pos = _publish_dft_velocity(
                     args, H_v, psi_G, wfn=wfn, sym=sym, geom=geom,
                     gtab_file=gtab_file, mesh=mesh, nbands=nb,
                     effective_nspinor=int(meta.nspinor), bispinor=bispinor,
@@ -1479,14 +1490,16 @@ def _run_analytic_q0_stage(
                     vnl_included=not args.skip_vnl,
                     rcond=float(args.parallel_transport_rcond),
                     emit=_sidecar_line("dipole.parallel_transport.collapsed_axis"),
-                    velocity_kinetic=H_p[0])
+                    velocity_kinetic=H_p[0],
+                    return_collapsed_position=True)
                 del H_p
             velocity = H_v
+            pt_velocity = velocity
             sweep.watch(velocity)
         del H_v, psi_G
         already_written = False
     if pt_capped:
-        pt_path = _run_capped_pt_velocity(
+        pt_path, pt_velocity, pt_collapsed_pos = _run_capped_pt_velocity(
             args, wfn=wfn, sym=sym, meta=meta, mesh=mesh,
             pt_sweep_bands=pt_sweep_bands, bispinor=bispinor,
             vnl_setup=vnl_setup, hubbard_setup=hubbard_setup,
@@ -1502,7 +1515,10 @@ def _run_analytic_q0_stage(
             velocity_only=bool(args.parallel_transport_velocity_only),
             atol=float(args.parallel_transport_validation_atol),
             rtol=float(args.parallel_transport_validation_rtol),
-            report=pt_capture, head_nbands=pt_head_bands)
+            report=pt_capture, head_nbands=pt_head_bands,
+            preloaded_velocity_kmajor=pt_velocity,
+            preloaded_collapsed_position=pt_collapsed_pos)
+    del pt_velocity, pt_collapsed_pos
     return velocity, pt_path, already_written
 
 

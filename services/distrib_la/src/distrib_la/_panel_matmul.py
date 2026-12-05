@@ -12,6 +12,75 @@ from .resolve import mesh_platform
 from ._active_local import active_local_route
 
 
+def cuda_lhs_compiler_options(mesh) -> dict[str, bool] | None:
+    """CUDA-only latency-hiding scheduler options for multi-GPU SUMMA kernels.
+
+    Enabled ONLY on multi-GPU CUDA meshes (``px > 1`` and ``py > 1``) so
+    XLA overlaps ``panel_matmul``'s prefetched panel all-gathers behind the
+    local GEMMs.  Returns ``None`` on ROCm (avoids RCCL async-collective
+    cross-communicator deadlocks), CPU, and 1x1 meshes.
+    """
+    if mesh_platform(mesh) != "CUDA":
+        return None
+    px = int(mesh.shape.get("x", 1))
+    py = int(mesh.shape.get("y", 1))
+    if px <= 1 or py <= 1:
+        return None
+    return {"xla_gpu_enable_latency_hiding_scheduler": True}
+
+
+def _has_tracer(obj) -> bool:
+    for leaf in jax.tree.leaves(obj):
+        if isinstance(leaf, jax.core.Tracer):
+            return True
+    return False
+
+
+class _CudaLhsJit:
+    """Trace-safe ``jax.jit`` wrapper applying CUDA LHS only at top level.
+
+    JAX rejects ``compiler_options`` on nested ``jax.jit`` calls (including
+    ``jax.eval_shape`` and outer ``jax.jit``/``lax.scan``).  Concrete
+    top-level calls and ``.lower(...)`` run the CUDA LHS-scheduled executable;
+    traced (nested) calls fall back to the identical plain ``jax.jit``
+    without ``compiler_options`` or buffer donation.
+    """
+
+    def __init__(self, fn, compiler_options: dict[str, bool], jit_kwargs: dict):
+        self._fn = fn
+        self.compiler_options = dict(compiler_options)
+        top_kwargs = dict(jit_kwargs)
+        top_kwargs.pop("compiler_options", None)
+        self._top = jax.jit(fn, compiler_options=self.compiler_options, **top_kwargs)
+        nested_kwargs = {
+            k: v for k, v in top_kwargs.items()
+            if k not in ("donate_argnums", "donate_argnames")
+        }
+        self._nested = jax.jit(fn, **nested_kwargs)
+
+    def __call__(self, *args, **kwargs):
+        if _has_tracer(args) or (kwargs and _has_tracer(kwargs)):
+            return self._nested(*args, **kwargs)
+        return self._top(*args, **kwargs)
+
+    def lower(self, *args, **kwargs):
+        return self._top.lower(*args, **kwargs)
+
+    def trace(self, *args, **kwargs):
+        return self._top.trace(*args, **kwargs)
+
+
+def cuda_lhs_jit(mesh, fn=None, **jit_kwargs):
+    """Wrap ``fn`` in ``jax.jit`` with top-level-only CUDA LHS on multi-GPU CUDA."""
+    def _wrap(target):
+        opts = cuda_lhs_compiler_options(mesh)
+        if opts is None:
+            return jax.jit(target, **jit_kwargs)
+        return _CudaLhsJit(target, opts, jit_kwargs)
+
+    return _wrap if fn is None else _wrap(fn)
+
+
 # Kernel lessons: the batched 2-D SUMMA Green build (numbers: sandbox claim ids).
 # Over plain JAX: none; it is XLA collectives plus the local active-range GEMM, 1.03-1.43x slower
 #   than the retired band-complete XLA gather, kept by the layout rule, not for speed (2949).
