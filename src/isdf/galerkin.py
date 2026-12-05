@@ -42,6 +42,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import lru_cache, partial
 import hashlib
+import math
 import time
 
 import jax
@@ -62,15 +63,31 @@ log = get_logger(__name__)
 
 
 __all__ = [
+    "COUNT_A_ATOM",
+    "COUNT_A_BAND",
+    "COUNT_BUFFER",
+    "COUNT_GAMMA",
+    "COUNT_MATERIAL_DENSITY",
+    "COUNT_UNREFINED",
     "GalerkinBasis",
     "GalerkinBasisMismatch",
     "GalerkinStreamPlan",
+    "HTransformNodeBudget",
+    "LOWER_MANIFOLD_MIN_GAP_EV",
+    "LowerManifoldSplit",
+    "NODE_EXPANSION_FACTOR",
+    "NODE_METRIC_EPS_TARGET",
+    "NODE_METRIC_EPS_WARN",
     "NodalInterp",
+    "find_gapped_lower_manifold_split",
     "fit_galerkin_basis",
     "galerkin_rank_record",
+    "htransform_node_budget",
     "iter_galerkin_rchunks",
     "plan_galerkin_stream",
     "read_galerkin_basis",
+    "spinor_band_count",
+    "verify_lower_manifold_split",
     "write_galerkin_basis",
 ]
 
@@ -84,12 +101,27 @@ NODE_SELECTION_VERSION = "kmeans-nodes-orbit-nnls-loewdin-v3"
 #: max doubles between eps 0.1 and 0.4.  MoS2 9x9 at 1198 centroids reads
 #: eps 1.7e-2 with the same error as the 1183-node k-means set (4.6e-2).
 NODE_METRIC_EPS_WARN = 1.0e-1
-#: Node count per fitted band that reached eps <= 1e-2 on Si 4^3 (780/36).
+#: Layer-2 self-auditing metric target (half of NODE_METRIC_EPS_WARN).
+NODE_METRIC_EPS_TARGET = 5.0e-2
+#: Bounded Layer-2 node expansion multiplier when initial eps > target.
+NODE_EXPANSION_FACTOR = 1.4
+#: Minimum verified global band gap (eV) for Kohn-analytic lower-manifold
+#: isolation of deep semicore states [0, b_split) from [b_split, b1).
+LOWER_MANIFOLD_MIN_GAP_EV = 3.0
+#: Legacy node count per fitted spinor band that reached eps <= 1e-2 on Si 4^3.
 NODES_PER_FITTED_BAND = 22
-#: The ISDF centroids are kept as the nodes up to this factor above
-#: NODES_PER_FITTED_BAND x fitted bands (a k-means set that drops only a few
-#: percent of the nodes saves nothing and worsens eps: MoS2 1198 -> 1183).
+#: The ISDF centroids are kept as the nodes up to this factor above the
+#: Layer-1 adaptive node budget (a selection that drops only a few percent
+#: saves nothing and can worsen eps: MoS2 1198 -> 1183).
 KMEANS_ABOVE = 1.25
+#: Phase-space skin & quadrature constants shared with ``centroid.count_rule``
+#: (fe3883cc3).
+COUNT_A_ATOM = 0.1425
+COUNT_A_BAND = 0.0157
+COUNT_MATERIAL_DENSITY = 1.0e-3
+COUNT_GAMMA = 1.45
+COUNT_UNREFINED = 1.65
+COUNT_BUFFER = 1.10
 _BASIS_FORMAT = 6
 _BASIS_ARRAYS = ("galerkin_ctilde", "galerkin_nodal", "galerkin_loewdin",
                  "galerkin_target")
@@ -266,6 +298,7 @@ class GalerkinBasis:
     n_orbits: int = 0
     fit_seconds: float = 0.0
     requested_nodes: tuple = ()
+    expanded_from: int = 0
 
     def __post_init__(self) -> None:
         if self.ctilde.ndim != 3:
@@ -1114,10 +1147,338 @@ def _sample(wfn, sym, meta, indices, bispinor, mesh_xy, band_range,
     return psi_y
 
 
+def spinor_band_count(n_bands: int, nspinor: int) -> int:
+    """Convert file band count to spinor bands ``W = (2 / n_s) * n_bands``."""
+    ns = int(nspinor)
+    if ns not in (1, 2):
+        raise ValueError(
+            f"spinor_band_count: expected nspinor in (1, 2), got {ns}")
+    nb = int(n_bands)
+    if nb <= 0:
+        raise ValueError(
+            f"spinor_band_count: n_bands must be positive, got {nb}")
+    return (2 // ns) * nb
+
+
+@dataclass(frozen=True)
+class HTransformNodeBudget:
+    """Layer-1 per-state-normalized L^2 phase-space nodal budget."""
+
+    n_nodes: int
+    floor: float
+    weyl_floor: float
+    spinor_bands: int
+    n_semicore: float
+    material_fraction: float
+    window_material: float
+    kappa: float
+    j_target: float
+    refined: bool
+
+
+def _lens_same(k: np.ndarray, r: np.ndarray) -> np.ndarray:
+    """Overlap volume of two equal Fermi balls of radius ``r`` at separation ``k``."""
+    full = (4.0 * np.pi / 3.0) * (r ** 3)
+    part = np.pi * ((2.0 * r - k) ** 2) * (k + 4.0 * r) / 12.0
+    return np.where(k <= 0.0, full, np.where(k >= 2.0 * r, 0.0, part))
+
+
+def _l2_phase_space_floor(
+    vol: np.ndarray,
+    r: np.ndarray,
+    rho_bin: np.ndarray,
+    kappa: float,
+    j_target: float,
+    n_k: int,
+) -> float:
+    """Level-set count of the per-state-normalized L^2 symbol ``n_tilde_W(r, k)``."""
+    k_edge = 2.0 * r
+    x = (np.arange(int(n_k), dtype=np.float64) + 0.5) / float(n_k)
+    k_max = k_edge + 30.0 * kappa
+    k = x[None, :] * k_max[:, None]
+    dk = k_max[:, None] / float(n_k)
+    overlap = _lens_same(k, r[:, None])
+    k_join = np.maximum(k_edge - 2.0 * kappa, r)[:, None]
+    at_join = _lens_same(k_join, r[:, None])
+    overlap = np.where(
+        k > k_join,
+        at_join * np.exp(-np.maximum(k - k_join, 0.0) / kappa),
+        overlap,
+    )
+    weight = overlap / np.maximum(rho_bin[:, None], COUNT_MATERIAL_DENSITY)
+    cells = vol[:, None] * (4.0 * np.pi * (k ** 2) * dk / ((2.0 * np.pi) ** 3))
+    order = np.argsort(-weight, axis=None)
+    w_s = weight.ravel()[order]
+    c_s = cells.ravel()[order]
+    count = np.cumsum(c_s)
+    covered = np.cumsum(w_s * c_s)
+    left_out = np.maximum(1.0 - covered / covered[-1], 1.0e-300)
+    return float(np.interp(-math.log(j_target), -np.log(left_out), count))
+
+
+def htransform_node_budget(
+    *,
+    n_bands: int,
+    nspinor: int,
+    n_atoms: int,
+    rho_window: np.ndarray | None = None,
+    cell_volume: float | None = None,
+    n_semicore: float = 0.0,
+    eps_target: float = NODE_METRIC_EPS_TARGET,
+    refined: bool = True,
+    max_nodes: int | None = None,
+    n_bins: int = 128,
+    n_k: int = 400,
+) -> HTransformNodeBudget:
+    """Layer-1 per-state-normalized L^2 phase-space nodal rank bound.
+
+    Reuses ``centroid.count_rule``'s skin & quadrature constants on
+    ``L = R = W = (2 / n_s) * n_bands`` spinor bands with the scale-invariant
+    symbol ``lens(k; k_W, k_W) / max(rho_W(r), 1e-3)`` and exponential skin
+    continuation beyond ``k_join = max(2 k_W - 2 kappa, k_W)``.  Equal
+    per-band weighting matches ``eps = max_k ||G_k - I||_2`` across localized
+    3d/semicore and delocalized sp/metallic states, is invariant to slab
+    vacuum and scalar-vs-spinor storage, and obeys the Weyl floor ``4W - N_sc``.
+    """
+    W = spinor_band_count(n_bands, nspinor)
+    n_at = int(n_atoms)
+    if n_at <= 0:
+        raise ValueError(f"htransform_node_budget: n_atoms must be positive, got {n_at}")
+    if not (0.0 < float(eps_target) < 1.0):
+        raise ValueError(
+            f"htransform_node_budget: eps_target must lie in (0, 1), got {eps_target}")
+    n_sc = min(max(0.0, float(n_semicore)), float(W))
+    weyl_floor = max(1.0, 4.0 * float(W) - n_sc)
+    j_target = float(np.clip((float(eps_target) / 5.0) ** 2, 1.0e-7, 0.25))
+
+    if rho_window is not None:
+        if cell_volume is None or not (np.isfinite(float(cell_volume)) and float(cell_volume) > 0.0):
+            raise ValueError("htransform_node_budget: rho_window requires positive cell_volume")
+        r_arr = np.maximum(np.asarray(rho_window, dtype=np.float64).ravel(), 0.0)
+        if r_arr.size == 0 or not (float(r_arr.sum()) > 0.0):
+            raise ValueError("htransform_node_budget: rho_window must be non-empty and positive")
+        omega = float(cell_volume)
+        dv = omega / float(r_arr.size)
+        r_arr = r_arr * (float(W) / (float(r_arr.sum()) * dv))
+        k_w = (3.0 * np.pi ** 2 * r_arr) ** (1.0 / 3.0)
+        material = r_arr > COUNT_MATERIAL_DENSITY
+        if not material.any():
+            material = np.ones_like(material)
+        omega_mat = omega * float(material.mean())
+        w_mat = float(r_arr[material].sum() * dv)
+        kappa = float(
+            (3.0 * np.pi ** 2 / omega_mat) ** (1.0 / 3.0)
+            * (COUNT_A_ATOM * (float(n_at) ** (1.0 / 3.0))
+               + 2.0 * COUNT_A_BAND * (w_mat ** (1.0 / 3.0)))
+        )
+        low = max(float(k_w.max()) * 1.0e-5, 1.0e-8)
+        log_k = np.log(np.maximum(k_w, low))
+        hist, edges = np.histogram(log_k, bins=int(n_bins))
+        sum_k, _ = np.histogram(log_k, bins=edges, weights=k_w)
+        sum_rho, _ = np.histogram(log_k, bins=edges, weights=r_arr)
+        filled = hist > 0
+        floor = _l2_phase_space_floor(
+            hist[filled].astype(np.float64) * dv,
+            sum_k[filled] / hist[filled],
+            sum_rho[filled] / hist[filled],
+            kappa, j_target, int(n_k),
+        )
+        mat_frac = omega_mat / omega
+        n_fft = int(r_arr.size)
+    else:
+        # Uniform-density scale-invariant fallback (independent of cell volume)
+        # with exact Weyl volume 4*W - N_sc.
+        omega = (float(cell_volume)
+                 if cell_volume is not None and float(cell_volume) > 0.0 else 1.0)
+        w_eff = max(0.25, weyl_floor / 4.0)
+        rho_u = w_eff / omega
+        r_u = np.array([(3.0 * np.pi ** 2 * rho_u) ** (1.0 / 3.0)], dtype=np.float64)
+        kappa = float(
+            (3.0 * np.pi ** 2 / omega) ** (1.0 / 3.0)
+            * (COUNT_A_ATOM * (float(n_at) ** (1.0 / 3.0))
+               + 2.0 * COUNT_A_BAND * (float(W) ** (1.0 / 3.0)))
+        )
+        floor = _l2_phase_space_floor(
+            np.array([omega], dtype=np.float64), r_u,
+            np.array([max(rho_u, COUNT_MATERIAL_DENSITY)], dtype=np.float64),
+            kappa, j_target, int(n_k),
+        )
+        mat_frac = 1.0
+        w_mat = float(W)
+        n_fft = None
+
+    floor = max(floor, weyl_floor)
+    factor = (COUNT_GAMMA * COUNT_UNREFINED if refined
+              else COUNT_BUFFER * COUNT_GAMMA * COUNT_UNREFINED)
+    n_nodes = max(int(math.ceil(factor * floor)), int(math.ceil(weyl_floor)), int(n_bands))
+    if max_nodes is not None:
+        n_nodes = min(n_nodes, max(1, int(max_nodes)))
+    if n_fft is not None:
+        n_nodes = min(n_nodes, n_fft)
+    return HTransformNodeBudget(
+        n_nodes=int(n_nodes),
+        floor=float(floor),
+        weyl_floor=float(weyl_floor),
+        spinor_bands=int(W),
+        n_semicore=float(n_sc),
+        material_fraction=float(mat_frac),
+        window_material=float(w_mat),
+        kappa=float(kappa),
+        j_target=float(j_target),
+        refined=bool(refined),
+    )
+
+
+@dataclass(frozen=True)
+class LowerManifoldSplit:
+    """Verified Kohn-analytic gapped lower-manifold isolation decision."""
+
+    b_split: int
+    global_gap_ev: float
+    direct_min_gap_ev: float
+    isolated: bool
+
+
+def _as_nk_nb(arr, name: str) -> np.ndarray:
+    a = np.asarray(arr, dtype=np.float64)
+    if a.ndim == 3:
+        if a.shape[0] != 1:
+            raise ValueError(f"{name}: expected single spin channel, got shape {a.shape}")
+        a = a[0]
+    if a.ndim != 2 or a.shape[0] == 0 or a.shape[1] == 0:
+        raise ValueError(f"{name}: expected non-empty (nk, nb) array, got shape {a.shape}")
+    return a
+
+
+def verify_lower_manifold_split(
+    enk_ry: np.ndarray,
+    b_split: int,
+    *,
+    nelec: int,
+    occs: np.ndarray | None = None,
+    min_gap_ev: float = LOWER_MANIFOLD_MIN_GAP_EV,
+) -> LowerManifoldSplit:
+    """Verify that ``b_split`` isolates deep states ``[0, b_split)`` below a
+    global band gap ``>= min_gap_ev`` (default 3.0 eV) and is multiplet-clean.
+
+    By Kohn's exponential localization theorem, the isolated upper-manifold
+    projector remains C^infinity analytic in k with zero lower-edge ringing.
+    """
+    from common.band_degeneracy import DEGENERACY_TOL_RY, boundary_min_gaps
+    from common.units import RYD_TO_EV
+
+    b = int(b_split)
+    n_occ = int(nelec)
+    if b == 0:
+        return LowerManifoldSplit(0, float("inf"), float("inf"), False)
+    e = _as_nk_nb(enk_ry, "enk_ry")
+    nb_tot = int(e.shape[1])
+    if not (0 < b < n_occ) or b >= nb_tot:
+        raise ValueError(
+            f"lower-manifold split b_split={b} must satisfy 0 < b_split < "
+            f"nelec={n_occ} within nbands={nb_tot}")
+    if occs is not None:
+        occ_2d = _as_nk_nb(occs, "occs")
+        if occ_2d.shape[1] < b:
+            raise ValueError(
+                f"lower-manifold split b_split={b} exceeds occs band count {occ_2d.shape[1]}")
+        min_occ = float(np.min(occ_2d[:, :b]))
+        if min_occ < 1.0 - 1.0e-3:
+            raise ValueError(
+                f"lower-manifold split b_split={b} cuts partially occupied "
+                f"metallic states (min occupation {min_occ:.3f} < 1.0 in [0,{b}))")
+    direct_ry = float(np.min(e[:, b] - e[:, b - 1]))
+    multiplet_ry = float(boundary_min_gaps(e, is_full_spectrum=True)[b])
+    global_ry = float(np.min(e[:, b]) - np.max(e[:, b - 1]))
+    direct_ev = direct_ry * RYD_TO_EV
+    global_ev = global_ry * RYD_TO_EV
+    if multiplet_ry <= DEGENERACY_TOL_RY or direct_ry <= DEGENERACY_TOL_RY:
+        raise ValueError(
+            f"lower-manifold split b_split={b} cuts a degenerate multiplet "
+            f"(min direct separation {direct_ev * 1e3:.3f} meV)")
+    if global_ev < float(min_gap_ev):
+        raise ValueError(
+            f"lower-manifold split b_split={b} has global gap {global_ev:.3f} eV "
+            f"(direct min gap {direct_ev:.3f} eV) below required "
+            f"{float(min_gap_ev):.2f} eV")
+    return LowerManifoldSplit(
+        b_split=b,
+        global_gap_ev=float(global_ev),
+        direct_min_gap_ev=float(direct_ev),
+        isolated=True,
+    )
+
+
+def find_gapped_lower_manifold_split(
+    enk_ry: np.ndarray,
+    *,
+    requested_b_min: int,
+    nelec: int,
+    occs: np.ndarray | None = None,
+    min_gap_ev: float = LOWER_MANIFOLD_MIN_GAP_EV,
+) -> LowerManifoldSplit:
+    """Return the highest verified ``b_split <= requested_b_min`` separated by
+    a global gap ``>= min_gap_ev``, or ``b_split=0`` if none exists."""
+    e = _as_nk_nb(enk_ry, "enk_ry")
+    occ_2d = None if occs is None else _as_nk_nb(occs, "occs")
+    hi = min(int(requested_b_min), int(nelec) - 1, int(e.shape[1]) - 1)
+    for b in range(hi, 0, -1):
+        try:
+            return verify_lower_manifold_split(
+                e, b, nelec=int(nelec), occs=occ_2d, min_gap_ev=float(min_gap_ev))
+        except ValueError:
+            continue
+    return LowerManifoldSplit(0, float("inf"), float("inf"), False)
+
+
+def _expand_orbit_closed_nodes(
+    nodes: np.ndarray,
+    pool: np.ndarray,
+    sym,
+    meta,
+    *,
+    target_n: int,
+) -> np.ndarray:
+    """Expand ``nodes`` to at least ``target_n`` (capped at ``len(pool)``) by
+    appending complete spatial symmetry orbits from ``pool``."""
+    n_pool = int(pool.shape[0])
+    if target_n >= n_pool:
+        return pool
+    pool_labels, _ = _orbit_labels(pool, sym, meta, "candidate pool")
+    existing = set(_index_rows(nodes))
+    first_idx: dict[int, int] = {}
+    orbits: dict[int, list[int]] = {}
+    for i, orb in enumerate(pool_labels.tolist()):
+        if orb not in first_idx:
+            first_idx[orb] = i
+            orbits[orb] = []
+        orbits[orb].append(i)
+    added = []
+    n_cur = int(nodes.shape[0])
+    for orb in sorted(orbits, key=first_idx.__getitem__):
+        pts = pool[orbits[orb]]
+        rows = _index_rows(pts)
+        if any(r in existing for r in rows):
+            continue
+        if n_cur + len(rows) > n_pool:
+            return pool
+        added.append(pts)
+        n_cur += len(rows)
+        if n_cur >= target_n:
+            break
+    if not added:
+        return pool
+    return np.concatenate([nodes, *added], axis=0)
+
+
 def fit_galerkin_basis(
         wfn, sym, meta, centroid_indices, mesh_xy: Mesh,
         band_range: tuple[int, int], *,
         node_indices=None,
+        candidate_nodes=None,
+        eps_target: float = NODE_METRIC_EPS_TARGET,
+        expansion_factor: float = NODE_EXPANSION_FACTOR,
+        expand_nodes_fn=None,
         log_fn=None,
         band_chunk_size: int = 64,
         bispinor: bool = False,
@@ -1129,9 +1490,13 @@ def fit_galerkin_basis(
 
     ``node_indices`` (FFT-grid indices, default: the ISDF centroids
     ``centroid_indices``) and the centroids must both be orbit-closed
-    (refused otherwise, naming the remedy).  When the nodes are not the
-    centroids the window is also sampled at the centroids, the back-map
-    targets.  ``refit_rcond`` is recorded for :func:`iter_galerkin_rchunks`.
+    (refused otherwise, naming the remedy).  When ``eps > eps_target``
+    (default 0.05) and a larger orbit-closed candidate pool (``candidate_nodes``
+    or ``centroid_indices``) or ``expand_nodes_fn`` is available, Layer 2
+    performs one bounded ``expansion_factor`` (1.4x) orbit-closed node
+    expansion capped at the pool size.  When the nodes are not the centroids
+    the window is also sampled at the centroids, the back-map targets.
+    ``refit_rcond`` is recorded for :func:`iter_galerkin_rchunks`.
     """
     if log_fn is None:
         log_fn = lambda *a, **kw: None
@@ -1161,12 +1526,79 @@ def fit_galerkin_basis(
     if not same:
         _orbit_labels(centroids, sym, meta, "ISDF centroids (targets)")
     n_orbits = int(labels.max()) + 1
+    pool = (np.asarray(candidate_nodes, dtype=np.int64).reshape(-1, 3)
+            if candidate_nodes is not None else
+            (centroids if (not same and centroids.shape[0] > nodes.shape[0]) else None))
+    can_expand = (
+        eps_target is not None
+        and float(eps_target) > 0.0
+        and float(expansion_factor) > 1.0
+        and ((pool is not None and pool.shape[0] > nodes.shape[0])
+             or expand_nodes_fn is not None)
+    )
     phi = _sample(wfn, sym, meta, nodes, bispinor, mesh_xy, (b_start, b_end),
                   band_chunk_size)                       # (nk, nb, ns, n_mu)
     t_sample = time.perf_counter() - t0
-    w, gram = _quadrature_metric(phi, labels, mesh_xy=mesh_xy)
-    inv_half, eps = _loewdin(gram, mesh_xy=mesh_xy, n_bands=nb)
-    del gram
+    try:
+        w, gram = _quadrature_metric(phi, labels, mesh_xy=mesh_xy)
+        inv_half, eps = _loewdin(gram, mesh_xy=mesh_xy, n_bands=nb)
+        del gram
+    except ValueError:
+        if not can_expand:
+            raise
+        w, inv_half, eps = None, None, float("inf")
+
+    expanded_from = 0
+    if can_expand and eps > float(eps_target):
+        n0 = int(nodes.shape[0])
+        target_n = int(math.ceil(float(expansion_factor) * n0))
+        expanded = None
+        if pool is not None and pool.shape[0] > n0:
+            expanded = _expand_orbit_closed_nodes(
+                nodes, pool, sym, meta,
+                target_n=min(target_n, int(pool.shape[0])))
+        elif expand_nodes_fn is not None:
+            cand = np.asarray(expand_nodes_fn(target_n), dtype=np.int64).reshape(-1, 3)
+            if cand.shape[0] > n0:
+                expanded = cand
+        if expanded is not None and expanded.shape[0] > n0:
+            exp_labels, _ = _orbit_labels(expanded, sym, meta, "expanded nodes")
+            exp_phi = _sample(
+                wfn, sym, meta, expanded, bispinor, mesh_xy,
+                (b_start, b_end), band_chunk_size)
+            try:
+                exp_w, exp_gram = _quadrature_metric(
+                    exp_phi, exp_labels, mesh_xy=mesh_xy)
+                exp_inv_half, exp_eps = _loewdin(
+                    exp_gram, mesh_xy=mesh_xy, n_bands=nb)
+                del exp_gram
+            except ValueError:
+                del exp_phi
+                if inv_half is None:
+                    raise
+                exp_inv_half, exp_eps = None, float("inf")
+            if exp_inv_half is not None and exp_eps < eps:
+                log_fn(
+                    f"  [nodes/layer2] metric eps {eps:.3e} > target "
+                    f"{float(eps_target):.3e}; expanded {n0} -> "
+                    f"{expanded.shape[0]} orbit-closed nodes, eps -> {exp_eps:.3e}")
+                del phi
+                if inv_half is not None:
+                    del inv_half
+                nodes, labels, phi, w, inv_half, eps = (
+                    expanded, exp_labels, exp_phi, exp_w, exp_inv_half, exp_eps)
+                same = (nodes.shape == centroids.shape
+                        and np.array_equal(nodes, centroids))
+                n_mu = int(nodes.shape[0])
+                n_orbits = int(labels.max()) + 1
+                expanded_from = n0
+            else:
+                del exp_phi, exp_inv_half
+    if inv_half is None:
+        raise ValueError(
+            "fit_galerkin_basis: the quadrature-metric Gram Phi^H W Phi is "
+            "not positive definite even after Layer-2 node expansion")
+
     # Zero-weight rows are exactly null. Select them on the distributed
     # rank; even pre-drop centroid targets stay on the mesh throughout.
     requested, keep = nodes, w > 0.0
@@ -1216,6 +1648,7 @@ def fit_galerkin_basis(
         f"{carrier - rank_phys} pad); fit {seconds:.2f} s (sampling "
         f"{t_sample:.2f} s)")
     if eps > NODE_METRIC_EPS_WARN:
+        w_spinor = spinor_band_count(nb, nspinor)
         log.warning(
             "the nodal Loewdin frame mixes window-edge states",
             extra=message(
@@ -1223,8 +1656,8 @@ def fit_galerkin_basis(
                 found=("nodal metric eps", f"{eps:.3e}"),
                 needs=f"eps <= {NODE_METRIC_EPS_WARN:g}",
                 lines=("the off-grid interpolation error grows",
-                       f"use at least {NODES_PER_FITTED_BAND} x {nb} fitted bands = "
-                       f"{NODES_PER_FITTED_BAND * nb} orbit-closed nodes; this set "
+                       f"use at least {NODES_PER_FITTED_BAND} x {w_spinor} fitted spinor bands = "
+                       f"{NODES_PER_FITTED_BAND * w_spinor} orbit-closed nodes; this set "
                        f"has {requested.shape[0]}",),
                 fix="more orbit-closed ISDF centroids: python -m centroid.kmeans_cli "
                     "with a larger n_centroids"))
@@ -1243,6 +1676,7 @@ def fit_galerkin_basis(
         refit_rcond=float(refit_rcond),
         n_orbits=n_orbits,
         fit_seconds=float(seconds),
+        expanded_from=int(expanded_from),
     )
     if rank_record_fn is not None:
         rank_record_fn(galerkin_rank_record(basis, meta=meta))

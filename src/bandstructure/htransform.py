@@ -236,8 +236,8 @@ def band_character_and_moments(*, colors, moments_grid, velocity, wfn, sym,
     kgrid = (int(meta.nkx), int(meta.nky), int(meta.nkz))
     nk, nb_fit = int(ctilde.shape[0]), int(ctilde.shape[1])
     band_start = int(result["band_start"])
-    # Electrons in the window: the count, less one per (spinor) band below.
-    nelec = float(wfn.num_electrons) - band_start
+    # Electrons in the window: the count, less (2 / nspinor) per band below.
+    nelec = float(wfn.num_electrons) - (2 // int(wfn.nspinor)) * band_start
     width = params.get("occ_smearing_width_ry")
     if width is None:   # QE's float count: 1e-5 noise picks the gap edge E_F sits at
         nelec = float(round(nelec))

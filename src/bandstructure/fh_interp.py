@@ -40,15 +40,19 @@ from runtime.padding import spec_divisor
 from common.wfn_transforms import get_enk_bandrange
 from isdf.galerkin import (
     GalerkinBasisMismatch,
+    LOWER_MANIFOLD_MIN_GAP_EV,
+    find_gapped_lower_manifold_split,
     fit_galerkin_basis,
     galerkin_rank_record,
+    htransform_node_budget,
     read_galerkin_basis,
+    spinor_band_count,
+    verify_lower_manifold_split,
     write_galerkin_basis,
 )
 from common.fft_helpers import (
     FLAT_K_FFT_VALUE_RTOL,
     make_flat_k_ifftn,
-    make_local_flat_k_fftn,
     xla_reference,
 )
 from jax import shard_map
@@ -224,43 +228,151 @@ def _node_rows(path):
     return np.loadtxt(path, dtype=np.int64, ndmin=2).tolist()
 
 
+def _window_density_on_grid(wfn, sym, band_range: tuple[int, int],
+                            mesh_xy: Mesh | None,
+                            band_chunk: int = 64) -> np.ndarray:
+    """Real-space spin-summed window density ``rho_W(r)`` on the WFN FFT grid."""
+    from centroid.sampling_metric import _quadrature_tables
+    from common.collectives import single_device_mesh
+    from common.wfn_layout import band_sphere_spec
+    from gw.qsgw_density import rho_from_wfns
+    from wfn_loader import IBZRows
+
+    b0, b1 = (int(v) for v in band_range)
+    ns = int(wfn.nspinor)
+    mesh = single_device_mesh() if mesh_xy is None else mesh_xy
+    parents, star_plan, _ = _quadrature_tables(wfn, sym)
+    fft_grid = tuple(int(v) for v in wfn.fft_grid)
+    k_spec = IBZRows(tuple(int(p) for p in parents))
+    box_index = wfn.box_index(k=k_spec, cache=False)
+    rho_k = np.zeros((len(parents),) + fft_grid, dtype=np.float64)
+    for lo in range(b0, b1, int(band_chunk)):
+        hi = min(lo + int(band_chunk), b1)
+        psi_g = wfn.load(bands=(lo, hi), k=k_spec, sharding=band_sphere_spec())
+        unit = np.ones((len(parents), hi - lo), dtype=np.float64)
+        part = np.asarray(rho_from_wfns(
+            psi_g, unit, np.ones(len(parents)), mesh=mesh, box_index=box_index,
+            fft_grid=fft_grid, cell_volume=float(wfn.cell_volume),
+            spin_degeneracy=float(2 // ns), per_k=True))
+        rho_k += part
+        del psi_g, part
+    sym_rows = np.unique(np.concatenate([star_plan[int(p)][0] for p in parents]))
+    row_slot = {int(r): i for i, r in enumerate(sym_rows)}
+    row_w = np.zeros((len(parents), len(sym_rows)), np.float64)
+    for i, p in enumerate(parents):
+        for r, wt in zip(*star_plan[int(p)]):
+            row_w[i, row_slot[int(r)]] += float(wt)
+    row_fields = np.einsum("kg,kr->gr", row_w, rho_k.reshape(len(parents), -1))
+    out = np.zeros(int(np.prod(fft_grid)), dtype=np.float64)
+    for slot, r in enumerate(sym_rows):
+        pb = sym.fft_grid_pullback(
+            np.asarray([int(r)], dtype=np.int32), fft_grid,
+            validate=True, cache=False)[0]
+        out += row_fields[slot][pb]
+    return np.maximum(out.reshape(fft_grid), 0.0)
+
+
+def _orbit_kmeans_from_density(wfn, rho_window: np.ndarray, n_points: int,
+                               mesh_xy: Mesh | None) -> np.ndarray:
+    """Orbit-closed density-weighted k-means directly on ``rho_window``
+    (supports isolated upper manifolds ``b0 > 0`` without GW's b0==0 gate)."""
+    import math
+    import symmetry_maps
+    from centroid.charge_density import symmetrize_on_grid
+    from centroid.kmeans_isdf import (
+        _restore_orbit_pool,
+        snap_centroids_to_grid,
+        weighted_kmeans_jax,
+    )
+    from common.collectives import single_device_mesh
+
+    mesh = single_device_mesh() if mesh_xy is None else mesh_xy
+    mesh_axis = tuple(mesh.axis_names)
+    R, Rinv, tau = symmetry_maps.recover_atomic_space_group(
+        np.asarray(wfn.avec), np.asarray(wfn.atom_crys),
+        np.asarray(wfn.atom_types))
+    n_sym = int(R.shape[0])
+    fft_grid = tuple(int(v) for v in wfn.fft_grid)
+    avec_bohr = np.asarray(wfn.avec, dtype=np.float64) * float(wfn.alat)
+    w_sym = symmetrize_on_grid(rho_window, R, tau)
+    if n_sym > 1:
+        n_rep = max(1, int(math.ceil(int(n_points) / float(n_sym))))
+        reps = np.asarray(weighted_kmeans_jax(
+            avec_bohr, w_sym, n_rep, return_labels=False,
+            R=R, Rinv=Rinv, tau=tau, seed=0,
+            mesh=mesh, mesh_axis=mesh_axis)[1])
+        _, reps_s, _ = snap_centroids_to_grid(reps, fft_grid, deduplicate=False)
+        unfolded, _ = symmetry_maps.unfold_orbit_unique_with_id(
+            reps_s, Rinv, tau)
+        idx, _, _ = snap_centroids_to_grid(unfolded, fft_grid, deduplicate=False)
+        return np.asarray(_restore_orbit_pool(
+            idx, fft_grid, w_sym, Rinv, tau, int(n_points)), dtype=np.int64)
+    centers = np.asarray(weighted_kmeans_jax(
+        avec_bohr, w_sym, int(n_points), return_labels=False, seed=0,
+        mesh=mesh, mesh_axis=mesh_axis)[1])
+    idx, _, _ = snap_centroids_to_grid(centers, fft_grid, deduplicate=True)
+    return np.asarray(idx, dtype=np.int64)
+
+
 def htransform_nodes(wfn, centroid_indices, band_range, *, wfn_path: str,
-                     basis_path: str | None, log_fn=None):
+                     basis_path: str | None, log_fn=None,
+                     rho_window: np.ndarray | None = None,
+                     sym=None, mesh_xy: Mesh | None = None,
+                     n_semicore: float = 0.0,
+                     return_cache_path: bool = False):
     """The node set of the nodal basis, ``(n, 3)`` FFT-grid indices.
 
-    ``want = NODES_PER_FITTED_BAND x fitted bands`` (owner rule: the fit's
-    cost must not grow with the ISDF bundle).  Up to ``KMEANS_ABOVE x want``
-    centroids the nodes are the ISDF centroids (a selection that drops a few
-    percent saves nothing and worsens the metric); above it an orbit-closed,
-    charge-density-weighted k-means selection of ``want`` points with the
-    existing centroid machinery (``centroid.kmeans_cli.orbit_kmeans_points``:
-    the crystal's symmetries, fit window = the fitted bands on both legs),
-    cached beside the basis artifact as
-    ``galerkin_nodes_<N>_b<b0>-<b1>_<wfn>_<params>.txt`` (``params``: a hash
-    of the selector, its version, the k-means version
-    ``centroid.kmeans_isdf.KMEANS_VERSION`` and the arguments) and reused
-    when all of them match.  Rank 0 decides the cache hit, and rank 0's node
-    set reaches every rank through ``common.collectives.rank0_read``, on a
-    hit and after a fresh selection alike (the k-means need not be bitwise
-    identical across ranks).  Every rank must enter.
+    Uses Layer-1 :func:`isdf.galerkin.htransform_node_budget` on spinor bands
+    ``W = (2 / n_s) * (b1 - b0)`` (fixing the 2x scalar-vs-spinor mismatch)
+    with the per-state-normalized L^2 phase-space prior when the window
+    density ``rho_window`` is available (or computed on demand from the WFN).
+    Up to ``KMEANS_ABOVE x want`` centroids the nodes are the ISDF centroids;
+    above it an orbit-closed density-weighted k-means selection of ``want``
+    points is built and cached beside ``basis_path``.  Every rank must enter.
     """
     import hashlib
     import json
     from centroid.kmeans_isdf import KMEANS_VERSION
     from common.collectives import rank0_atomic_file_transaction, rank0_read
     from common.parallel_transport import wfn_fingerprint
-    from isdf.galerkin import (KMEANS_ABOVE, NODE_SELECTION_VERSION,
-                               NODES_PER_FITTED_BAND)
+    from isdf.galerkin import KMEANS_ABOVE, NODE_SELECTION_VERSION
+    from wfn_loader import WfnLoader
+
     log = log_fn if log_fn is not None else (lambda *a, **k: None)
     centroids = np.asarray(centroid_indices, dtype=np.int64).reshape(-1, 3)
     b0, b1 = (int(v) for v in band_range)
-    want = NODES_PER_FITTED_BAND * (b1 - b0)
+    nb = b1 - b0
+    nspinor = int(getattr(wfn, "nspinor", 2))
+    W = spinor_band_count(nb, nspinor)
+    n_atoms = int(getattr(wfn, "nat", len(getattr(wfn, "atom_types", (1,))) or 1))
+    cell_volume = getattr(wfn, "cell_volume", None)
+    n_sc = 0.0 if b0 > 0 else float(n_semicore)
+    # Only scan rho_window when centroids exceed the absolute Weyl floor and
+    # subsampling could actually trigger.
+    rho_w = rho_window
+    if (rho_w is None and sym is not None and isinstance(wfn, WfnLoader)
+            and centroids.shape[0] > KMEANS_ABOVE * max(1, 4 * W)):
+        rho_w = _window_density_on_grid(wfn, sym, (b0, b1), mesh_xy)
+    use_refined = (b0 == 0)
+    budget = htransform_node_budget(
+        n_bands=nb,
+        nspinor=nspinor,
+        n_atoms=n_atoms,
+        rho_window=rho_w,
+        cell_volume=cell_volume,
+        n_semicore=n_sc,
+        refined=use_refined,
+        max_nodes=int(centroids.shape[0]),
+    )
+    want = int(budget.n_nodes)
     if centroids.shape[0] <= KMEANS_ABOVE * want:
-        return centroids
-    params = dict(selector="centroid.kmeans_cli.orbit_kmeans_points",
+        return (centroids, None) if return_cache_path else centroids
+    selector_name = ("centroid.kmeans_cli.orbit_kmeans_points" if b0 == 0
+                     else "bandstructure.fh_interp._orbit_kmeans_from_density")
+    params = dict(selector=selector_name,
                   version=NODE_SELECTION_VERSION, kmeans=KMEANS_VERSION,
-                  n_points=want, orbit=True, rho_power=1, seed=0,
-                  fit_window=[[b0, b1], [b0, b1]])
+                  n_points=want, spinor_bands=W, orbit=True, rho_power=1,
+                  seed=0, fit_window=[[b0, b1], [b0, b1]])
     key = hashlib.sha256(json.dumps(params, sort_keys=True).encode()
                          ).hexdigest()[:10]
     tag = f"{want}_b{b0}-{b1}_{wfn_fingerprint(wfn)[:12]}_{key}"
@@ -274,19 +386,29 @@ def htransform_nodes(wfn, centroid_indices, band_range, *, wfn_path: str,
         if rows is not None:
             nodes = as_nodes(rows)
             log(f"  [nodes] REUSED {cache}: {nodes.shape[0]} k-means nodes "
-                f"for {b1 - b0} fitted bands (N_mu {centroids.shape[0]})")
-            return nodes
-    from centroid.kmeans_cli import orbit_kmeans_points
+                f"for {nb} file / {W} spinor bands (budget {want}, N_mu {centroids.shape[0]})")
+            return (nodes, cache) if return_cache_path else nodes
     t0 = time.perf_counter()
-    local = as_nodes(orbit_kmeans_points(
-        wfn_path, want, fit_window=((b0, b1), (b0, b1))))
+    if b0 == 0:
+        from centroid.kmeans_cli import orbit_kmeans_points
+        local = as_nodes(orbit_kmeans_points(
+            wfn_path, want, fit_window=((b0, b1), (b0, b1))))
+    elif rho_w is not None:
+        local = as_nodes(_orbit_kmeans_from_density(wfn, rho_w, want, mesh_xy))
+    else:
+        from isdf.galerkin import _expand_orbit_closed_nodes
+        local = as_nodes(_expand_orbit_closed_nodes(
+            centroids[:0], centroids, sym,
+            type("_M", (), {"fft_grid": wfn.fft_grid})(),
+            target_n=want)) if sym is not None else centroids[:want]
     if cache is None:
         nodes = as_nodes(rank0_read(f"{wfn_path}:htransform_nodes",
                                     stage="htransform_nodes/broadcast",
                                     read=local.tolist))
     else:
         header = (f"htransform nodes: orbit-closed k-means (symmetric, rho-power "
-                  f"1, fit window {b0}:{b1},{b0}:{b1}), requested {want}; FFT "
+                  f"1, fit window {b0}:{b1},{b0}:{b1}), requested {want} "
+                  f"(W={W} spinor bands, floor={budget.floor:.1f}); FFT "
                   f"indices; WFN {wfn_fingerprint(wfn)}; selector {params}")
 
         def check(path):
@@ -302,10 +424,11 @@ def htransform_nodes(wfn, centroid_indices, band_range, *, wfn_path: str,
         nodes = as_nodes(rank0_read(cache, stage="htransform_nodes/read",
                                     read=lambda: _node_rows(cache)))
     log(f"  [nodes] k-means: {nodes.shape[0]} orbit-closed nodes for "
-        f"{b1 - b0} fitted bands ({NODES_PER_FITTED_BAND} per band) instead "
-        f"of the {centroids.shape[0]} ISDF centroids, "
-        f"{time.perf_counter() - t0:.1f} s")
-    return nodes
+        f"{nb} file / {W} spinor bands (L^2 prior {want}, floor "
+        f"{budget.floor:.1f}, Weyl {budget.weyl_floor:.0f}, "
+        f"f_mat={budget.material_fraction:.2f}) instead of the "
+        f"{centroids.shape[0]} ISDF centroids, {time.perf_counter() - t0:.1f} s")
+    return (nodes, cache) if return_cache_path else nodes
 
 
 def streaming_galerkin_solve(wfn, sym, meta, centroid_indices, mesh_xy: Mesh,
@@ -322,8 +445,8 @@ def streaming_galerkin_solve(wfn, sym, meta, centroid_indices, mesh_xy: Mesh,
     """Resolve htransform policy around the reusable nodal fit service.
 
     The nodes are :func:`htransform_nodes` (``wfn_path`` is the WFN file the
-    k-means reads when the bundle has more centroids than the default node
-    count; ``None`` keeps the centroids).  ``basis_path`` is the one
+    k-means reads when the bundle has more centroids than the adaptive node
+    budget; ``None`` keeps the centroids).  ``basis_path`` is the one
     immutable basis artifact this deck owns (the CLI passes
     ``galerkin_dft.h5`` beside the deck; nothing else is searched).  If it
     exists and ``read_galerkin_basis`` finds the exact provenance (WFN
@@ -334,10 +457,14 @@ def streaming_galerkin_solve(wfn, sym, meta, centroid_indices, mesh_xy: Mesh,
     """
     if log_fn is None:
         log_fn = lambda *args, **kwargs: None
-    nodes = (np.asarray(centroid_indices, dtype=np.int64).reshape(-1, 3)
-             if wfn_path is None else htransform_nodes(
-                 wfn, centroid_indices, band_range, wfn_path=wfn_path,
-                 basis_path=basis_path, log_fn=log_fn))
+    node_cache = None
+    if wfn_path is None:
+        nodes = np.asarray(centroid_indices, dtype=np.int64).reshape(-1, 3)
+    else:
+        nodes, node_cache = htransform_nodes(
+            wfn, centroid_indices, band_range, wfn_path=wfn_path,
+            basis_path=basis_path, log_fn=log_fn, sym=sym, mesh_xy=mesh_xy,
+            return_cache_path=True)
     publish = basis_path is not None and not os.path.lexists(basis_path)
     if basis_path is not None and not publish:
         _prewarm_mesh_cliques(mesh_xy)
@@ -374,6 +501,26 @@ def streaming_galerkin_solve(wfn, sym, meta, centroid_indices, mesh_xy: Mesh,
         rank_record_fn=rank_record_fn,
     )
     if publish:
+        if basis.expanded_from and node_cache is not None:
+            from common.collectives import rank0_atomic_file_transaction
+            expanded_rows = np.asarray(
+                basis.requested_nodes or basis.node_indices, dtype=np.int64
+            ).reshape(-1, 3)
+
+            def _check_expanded(path):
+                if not np.array_equal(
+                        np.loadtxt(path, dtype=np.int64, ndmin=2), expanded_rows):
+                    raise ValueError(
+                        f"expanded node cache {path} does not read back as written")
+
+            rank0_atomic_file_transaction(
+                node_cache, stage="htransform_nodes/layer2_update",
+                write=lambda path: np.savetxt(
+                    path, expanded_rows, fmt="%d",
+                    header=f"htransform nodes: Layer-2 expanded from "
+                           f"{basis.expanded_from} to {expanded_rows.shape[0]} "
+                           f"orbit-closed nodes (eps={basis.metric_eps:.3e})"),
+                validate_file=_check_expanded)
         write_galerkin_basis(
             os.fspath(basis_path), basis, wfn=wfn, meta=meta,
             centroid_indices=centroid_indices, bispinor=bispinor,
@@ -1906,55 +2053,6 @@ def _parseval_and_locality_receipt_kernel(mesh_xy: Mesh, *,
                     bool(has_active), bool(has_locality)), _build)
 
 
-def _fft_receipt_kernel(mesh_xy: Mesh, kgrid_co: tuple[int, int, int],
-                        active_slice: tuple[int, int] | None = None):
-    """Unified slab-streamed FFT round-trip receipt for ``fH_R`` or ``active_R``."""
-    kgrid_t = tuple(int(v) for v in kgrid_co)
-
-    def _build():
-        local_fftn_slab = make_local_flat_k_fftn(mesh_xy, kgrid_t, norm="backward")
-        axes = tuple(mesh_xy.axis_names)
-
-        def _local(operator_R_local, ctilde_i, ctilde_j, *extra):
-            local_rank = int(operator_R_local.shape[-2])
-            rows = max(1, (local_rank + 15) // 16)
-            slabs = (local_rank + rows - 1) // rows
-            if active_slice is None:
-                bw = jnp.sqrt(jnp.clip(-extra[0].T, 0.0, None))
-                rhs_j = jnp.conj(ctilde_j * bw[..., None])
-            else:
-                s0, s1 = active_slice
-                bw, rhs_j = None, jnp.conj(ctilde_j[:, s0:s1, :])
-
-            def _slab_receipt(i, maxima):
-                start = jnp.minimum(i * rows, local_rank - rows)
-                r_slab = lax.dynamic_slice_in_dim(operator_R_local, start, rows, axis=1)
-                c_slab = lax.dynamic_slice_in_dim(ctilde_i, start, rows, axis=2)
-                if active_slice is None:
-                    expected_k = -jnp.einsum(
-                        "kim,kin->kmn", c_slab * bw[..., None], rhs_j, optimize=True)
-                else:
-                    s0, s1 = active_slice
-                    expected_k = jnp.einsum(
-                        "kim,kin->kmn", c_slab[:, s0:s1, :], rhs_j, optimize=True)
-                rec = local_fftn_slab(r_slab)
-                return (jnp.maximum(maxima[0], jnp.max(jnp.abs(rec - expected_k))),
-                        jnp.maximum(maxima[1], jnp.max(jnp.abs(expected_k))))
-
-            zero = jnp.asarray(0.0, dtype=operator_R_local.real.dtype)
-            abs_err, scale = lax.fori_loop(0, slabs, _slab_receipt, (zero, zero))
-            return (lax.pmax(abs_err, axis_name=axes),
-                    lax.pmax(scale, axis_name=axes))
-
-        in_specs = (P(None, "x", "y"), P(None, None, "x"), P(None, None, "y")) + (
-            (P(),) if active_slice is None else ())
-        return jax.jit(shard_map(
-            _local, mesh=mesh_xy, in_specs=in_specs,
-            out_specs=(P(), P()), check_vma=False))
-
-    return _cached(("fft_receipt", _mesh_key(mesh_xy), kgrid_t, active_slice), _build)
-
-
 def build_fH_R(ctilde: jax.Array, enk_sigma: jax.Array,
                kgrid_co: tuple[int, int, int], mesh_xy: Mesh,
                *, a_band_index: int | None = None,
@@ -3036,15 +3134,46 @@ def initialize_wfns(input_path: str, params: dict, log_fn, eqp_file: str | None 
     ncond = int(params["ncond"])
     nband = int(params["nband"])
     if require_all_occupied and nval != int(wfn.nelec):
-        raise ValueError(
-            "standalone htransform output requires every occupied band in "
-            "its one contiguous Hamiltonian: "
-            f"nval={nval}, occupied bands={int(wfn.nelec)}, so absolute "
-            f"bands [{int(wfn.nelec)-nval},{int(wfn.nelec)}) would be "
-            "omitted. A lower spectral boundary can be recovered exactly at "
-            "sampled k while producing uncontrolled off-grid ringing. Set "
-            f"nval={int(wfn.nelec)}. Internal BSE interpolation retains its "
-            "explicit window contract and does not use this standalone gate.")
+        b_split = int(wfn.nelec) - nval
+        energies = getattr(wfn, "energies", None)
+        if 0 < nval < int(wfn.nelec) and energies is not None:
+            occs = getattr(wfn, "occs", None)
+            try:
+                split = verify_lower_manifold_split(
+                    energies, b_split, nelec=int(wfn.nelec), occs=occs)
+            except ValueError as exc:
+                alt = find_gapped_lower_manifold_split(
+                    energies, requested_b_min=b_split,
+                    nelec=int(wfn.nelec), occs=occs)
+                hint = (
+                    f"Nearest verified gapped split below band {b_split} is "
+                    f"b_split={alt.b_split} (nval={int(wfn.nelec) - alt.b_split}, "
+                    f"global gap {alt.global_gap_ev:.2f} eV), or set "
+                    f"nval={int(wfn.nelec)}."
+                    if alt.isolated else f"Set nval={int(wfn.nelec)}.")
+                raise ValueError(
+                    "standalone htransform output requires every occupied band "
+                    f"unless omitted lower bands [0,{b_split}) are separated by "
+                    f"a verified global gap >= {LOWER_MANIFOLD_MIN_GAP_EV:.1f} eV: "
+                    f"{exc}. {hint}"
+                ) from None
+            log_fn(
+                f"  [lower-manifold] isolating upper manifold "
+                f"[{b_split}, {int(wfn.nelec) + ncond}) above deep semicore "
+                f"[0, {b_split}) across verified {split.global_gap_ev:.2f} eV "
+                f"global gap (>= {LOWER_MANIFOLD_MIN_GAP_EV:.1f} eV; "
+                "multiplet-clean)")
+        else:
+            raise ValueError(
+                "standalone htransform output requires every occupied band in "
+                "its one contiguous Hamiltonian: "
+                f"nval={nval}, occupied bands={int(wfn.nelec)}, so absolute "
+                f"bands [0,{b_split}) would be omitted. A lower spectral "
+                "boundary without a verified >= "
+                f"{LOWER_MANIFOLD_MIN_GAP_EV:.1f} eV global gap can produce "
+                f"uncontrolled off-grid ringing. Set nval={int(wfn.nelec)}. "
+                "Internal BSE interpolation retains its explicit window "
+                "contract and does not use this standalone gate.")
     centroid_path = _resolve(params.get("centroids_file", "centroids_frac.txt"))
     centroid_basis = load_centroid_basis(
         centroid_path, tuple(int(x) for x in wfn.fft_grid), sym=sym,
