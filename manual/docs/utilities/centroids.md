@@ -1,6 +1,6 @@
 # Centroids utility
 
-`centroid.kmeans_cli` The ISDF interpolation points, selected by weighted k-means and pruned by column-pivoted QR on a Gaussian sketch, optionally refined off the FFT grid by the Coulomb-weighted fit error.
+`centroid.kmeans_cli` The ISDF interpolation points: weighted k-means, then either a prune by column-pivoted QR on a Gaussian sketch or a refinement off the FFT grid by the Coulomb-weighted fit error.
 {: .page-summary }
 
 <div class="workflow-map" data-driver="centroids" data-page="files"></div>
@@ -60,10 +60,12 @@ This spin-traced density is the charge density that standard GW screens, and the
 
 <figure class="flowchart" markdown>
 [![ISDF centroid selection](../assets/figures/k1.png)](../assets/figures/k1.png)
-<figcaption><strong>Fig. K1.</strong> The selection and its consumer, top to bottom: the feature weight $w(\br)$ from the band-window densities; weighted Lloyd k-means for an oversampled candidate pool; the Gaussian sketch of the pair densities on the candidates; the blocked column-pivoted QR, which keeps whole symmetry orbits until the point budget is spent; and the $\zeta$ fit on the selected points.</figcaption>
+<figcaption><strong>Fig. K1.</strong> The pool start and its consumer, top to bottom: the feature weight $w(\br)$ from the band-window densities; weighted Lloyd k-means for an oversampled candidate pool; the Gaussian sketch of the pair densities on the candidates; the blocked column-pivoted QR, which keeps whole symmetry orbits until the point budget is spent; and the $\zeta$ fit on the selected points.</figcaption>
 </figure>
 
-The weight is the diagonal of the $\bq = 0$ pair-density Gram over the left and right band windows $L$ and $R$, $s(\br) = \sum_\bk w_\bk\,\rho^L_\bk(\br)\,\rho^R_\bk(\br) = K(\br,\br)$, and Lloyd's mass is $w(\br) = s(\br)^{5/6}$, which places points with density $\propto s^{1/2}$; occupations do not enter. Lloyd places $\lceil 3\,N_\mu\rceil$ candidates as orbit representatives. Each representative is snapped to the FFT grid and then unfolded by the space group of the decorated atoms, so every orbit lands exactly on grid points. Column-pivoted QR on a Gaussian sketch of the candidates' pair densities, whose expected Gram is $K(\br_a,\br_b)$, then keeps the candidates that add the most independent directions, admitting or rejecting whole orbits, never single points, until $N_\mu$ points are used. With `--refine coulomb` a last stage moves one representative per orbit, inside its site-symmetry subspace, down the Coulomb energy of the fit error at every $\bq$, and writes the set on a finer centroid lattice ([Centroid selection §6](../theory/centroid-selection.md#cs-refine)). The written set is therefore closed under every spatial operation, including improper and nonsymmorphic ones ([Centroid selection §5](../theory/centroid-selection.md#cs-symmetry)). The objective, the Gram and the limits of the method are on [Centroid selection](../theory/centroid-selection.md); the fit that consumes the points is on [ISDF and V(q)](../theory/isdf.md).
+Without refinement, and on the current channel, the selection is the pool start of Fig. K1 (`--start pool`). Lloyd's algorithm places $\lceil 3\,N_\mu\rceil$ candidates on the FFT grid where the weight $s(\br) = \sum_\bk w_\bk\,\rho^L_\bk(\br)\,\rho^R_\bk(\br)$ of the two band windows is large, in whole orbits of the crystal's space group ([Centroid selection §5](../theory/centroid-selection.md#cs-symmetry)). Column-pivoted QR on a Gaussian sketch of the candidates' pair densities then admits the orbits that add the most independent directions, until $N_\mu$ points are used ([Centroid selection](../theory/centroid-selection.md)).
+
+With `--refine coulomb` the points start from weighted k-means on the occupied charge density, at `n_centroids` points, with no pool and no prune (`--start density`). The refinement then moves one representative per orbit down the Coulomb energy of the fit error of the two band windows, and writes the set on a finer centroid lattice ([Centroid selection §6](../theory/centroid-selection.md#cs-refine)). A set of fewer than 12 orbits is refined from three k-means seeds, and the lowest fit error is kept. The fit that consumes the points is on [ISDF and V(q)](../theory/isdf.md).
 
 !!! note
     The selection must be made against the band window that $\Sigma^c$ and $\chi^0$ consume. The default right window is every band in `WFN.h5`, and the default left window is the occupied bands plus the input file's `ncond` protected conduction bands, so always pass `-i`. For the count, see [How many points](#count) below.
@@ -73,35 +75,32 @@ The weight is the diagonal of the $\bq = 0$ pair-density Gram over the left and 
 `centroid.count_rule`
 {: .in-code }
 
-The count that a tolerance on the bare exchange $\Sigma^x$ needs follows from numbers the run already has: the tops $L$ and $B$ of the left and right windows and the occupied bands $N_\mathrm{occ}$, all in spinor bands (a scalar file counts each band twice), and the atoms in the cell $N_\mathrm{at}$. The $\bk$ grid does not enter.
+The count is the number of functions that the pair densities of the two band windows need for a fit residual $J_v$, computed from the two window densities on the FFT grid. At each grid point the windows fill Fermi balls of radii $k_X(\br) = (3\pi^2\rho_X(\br))^{1/3}$, and the floor $N_\mathrm{floor}(J_v)$ is the volume of the phase-space cells where the Coulomb-weighted overlap of the two balls exceeds the level that $J_v$ sets ([Centroid selection §4.3](../theory/centroid-selection.md#cs-count)).
 
-1. **Semicore.** $N_\mathrm{sc}$ is the number of electrons in shells below each atom's outermost $s$ shell that the pseudopotentials keep (Na 2s2p: 8; Ga or Br 3d: 10; Ni 3s3p3d: 16). The selector takes it as the electrons of the file minus the outer-shell electrons of its atoms. It is the only input that depends on the species.
-2. **Volume.** $s'^3 = \big[(L-N_\mathrm{sc})^{1/3} + (B-N_\mathrm{sc})^{1/3}\big]^3 + 6\,N_\mathrm{sc}$.
-3. **Skin.** $b = 0.1425\,N_\mathrm{at}^{1/3} + 0.0157\,\big(L^{1/3}+B^{1/3}\big)$.
-4. **Residual.** $J_v = J_0\,(B/N_\mathrm{occ})^{p}$, with $(J_0, p) = (3.10\times10^{-6},\,1.43)$ for 10 meV RMS on $\Sigma^x$, $(1.16\times10^{-6},\,1.34)$ for 5 meV and $(9.4\times10^{-8},\,1.34)$ for 1 meV.
-5. **Count.** $N = 1.10 \times 1.45 \times \tfrac12\big[s' + b\,\ln(1.86\times10^{-4}/J_v)\big]^3$ for points refined with `--refine coulomb`, and 1.65 times more without refinement.
+$$
+N = 1.10 \times 1.45 \times N_\mathrm{floor}(J_v), \qquad J_v = J_0\,(B/N_\mathrm{occ})^{p}
+$$
 
-Give `auto` in place of the count to select the predicted number; `--tolerance 1` or `--tolerance 10` picks one of the other two tolerances. `kmeans.out` prints every step for the windows of the run, here silicon with windows 16 and 52:
+This $N$ is for points refined with `--refine coulomb`; unrefined points need 1.65 times more. $B$ is the top of the right window and $N_\mathrm{occ}$ the occupied bands, in spinor bands, and $(J_0, p)$ is $(3.10\times10^{-6},\,1.43)$ for 10 meV RMS on the bare exchange $\Sigma^x$, $(1.16\times10^{-6},\,1.34)$ for 5 meV and $(9.4\times10^{-8},\,1.34)$ for 1 meV. The $\bk$ grid is not an input.
+
+`auto` in place of the count selects this number; `--tolerance 1` or `--tolerance 10` picks another tolerance. `kmeans.out` prints the count for the windows of the run, here silicon with windows 16 and 52:
 
 ```text
 POINT COUNT RULE
 ----------------
   windows          L = 16, B = 52 (window tops, spinor bands); N_occ = 8; N_at = 2
-  semicore         N_sc = 0 = 8 electrons - 8 outer-shell (2 Si x 4)
-  volume           s'^3 = [(L - N_sc)^1/3 + (B - N_sc)^1/3]^3 + 6 N_sc = 244
-  skin             b = 0.1425 N_at^1/3 + 0.0157 (L^1/3 + B^1/3) = 0.278
+  material         left window in 100.0 % of the cell; 52 of 52 right-window bands inside it
   residual         J_v = 1.16e-6 (B/N_occ)^1.34 = 1.42e-5 at 5 meV RMS on Sigma_x
-  floor            N_floor = 1/2 [s' + b ln(1.86e-4/J_v)]^3 = 169
-  predicted N      269 refined (1.10 x 1.45 x floor); 445 unrefined (x 1.65)
-  other tolerances 10 meV: 234 refined, 386 unrefined; 1 meV: 359 refined, 592 unrefined
-  this run         268 written, refined: 1.00 x predicted (n_centroids = auto)
+  floor            N_floor(J_v) = 170, phase-space count of the window densities (edge 122)
+  by hand          1/2 [s' + b ln(1.86e-4/J_v)]^3 = 169 with B -> 52, N_sc = 0, b = 0.278
+  predicted N      272 refined (1.10 x 1.45 x floor); 449 unrefined (x 1.65)
+  other tolerances 10 meV: 237 refined, 391 unrefined; 1 meV: 360 refined, 595 unrefined
+  this run         272 written, refined: 1.00 x predicted (n_centroids = auto)
   safe budget      4 S = 489: bound for unrefined points on every material measured
 ```
 
-[Centroid selection §4.3](../theory/centroid-selection.md#cs-count) says where each term comes from and how it was tested.
-
 !!! note "Measured"
-    The rule reproduces the exact count of 35 band-window sets in 19 materials to 4.0 % RMS; eight of them were predicted before they were computed (6.9 % RMS). The count is the exchange's: quasiparticle energies needed 1.4 to 1.8 times more points in NiO and Si, because the pole model of $W$ grows with the point count. In 8-atom cells of Si and MgO the exact count stays within 6 % of the rule, and a cell without symmetry needed fewer points than the rule gives. A CrI₃ monolayer with 1018 bands reached 5 meV at 2115 unrefined points, against 5116 from the rule. An `extrapolated` row appears in the block when $L$, $B$ or the atoms per cell lie outside the tested range ($L$ 8–72, $B$ 40–380, 1–8 atoms). The last row, `safe budget`, is $4S$ of [ISDF §4.1](../theory/isdf.md#isdf-budget), the bound for points selected without refinement.
+    The count reproduces the exact floor of 16 band-window sets to 7.4 % RMS at $J_v=10^{-3}$ and 7.6 % at $10^{-4}$ to $10^{-5}$. CrI₃ with 1018 bands reaches 5 meV at 1720 to 1840 points refined on a development branch; the count gives 2185. The count is the exchange's: quasiparticle energies needed 1.4 to 1.8 times more points in NiO and Si. Below $J_v=10^{-5}$ semicore and 2p shells can need up to twice the count (`hard shells` row). The `safe budget` row is $4S$ of [ISDF §4.1](../theory/isdf.md#isdf-budget).
 
 ## Running {: #run }
 
@@ -144,25 +143,34 @@ Each line below is one calculation. Open it to see the input file and the comman
     python -m centroid.kmeans_cli auto -i gw.in --fit-window 0:16,0:52 --refine coulomb
     ```
 
-    `auto` takes the count of [How many points](#count) for the two windows at 5 meV, and the selection runs as usual. The refinement then moves the 268 points, in whole orbits of the crystal's 48 operations, down the Coulomb-weighted fit error $J$ of [Centroid selection §6](../theory/centroid-selection.md#cs-refine). It needs `-i`: the kernel is the one the GW run builds from the same input file. Use the GW input file itself; the three keys above are the least it needs. The run prints
+    `auto` takes the count of [How many points](#count) for the two windows at 5 meV. The points start from k-means on the occupied charge density, with no pool and no prune. The refinement then moves them, in whole orbits of the crystal's 48 operations, down the Coulomb-weighted fit error $J$ of [Centroid selection §6](../theory/centroid-selection.md#cs-refine); a set of fewer than 12 orbits is refined from three k-means seeds, and the lowest $J$ is written. The refinement needs `-i`: its kernel is the one the GW run builds from the same input file, and the three keys above are the least it needs. The run prints
 
     ```text
-    [4/4] Coulomb refinement                                                                    11:11:21
-          J              8.8200e-04 -> 8.3163e-06 in 35 evaluations, lattice (483840, 483840, 483840)
-          => 268 centroids written to centroids_frac_268.txt closed under the crystal's symmetries  24.6 s
+    [2/3] Weighted k-means                                                                      17:25:53
+          target         272 candidates = 6 orbit representatives x 48 operations
+          start 1        seed 0: 272 grid points
+          start 2        seed 1: 272 grid points
+          start 3        seed 2: 288 grid points
+          => 3 starts of about 272 grid points after orbit unfold and FFT snap                     6.4 s
+    [3/3] Coulomb refinement                                                                    17:25:59
+          start 1        seed 0, 272 points: J 1.0760e-03 -> 4.1844e-06
+          start 2        seed 1, 272 points: J 2.0390e-03 -> 5.1017e-06
+          start 3        seed 2, 288 points: J 1.7356e-03 -> 2.4582e-05
+          J              1.0760e-03 -> 4.1844e-06 in 40 evaluations, lattice (483840, 483840, 483840);
+                         the lowest J of 3 starts
+          => 272 centroids written to centroids_frac_272.txt closed under the crystal's symmetries  68.5 s
     ```
 
     and the table ends its header with
 
     ```text
-    # coordinates: x y z = n/M on the centroid lattice (483840, 483840, 483840); 268 unique points
+    # coordinates: x y z = n/M on the centroid lattice (483840, 483840, 483840); 272 unique points
     # intended channels: gamma^0 (charge) ISDF
-    # refine: coulomb J 8.820026e-04 -> 8.316303e-06, 35 evaluations, 28 iterates, stopped by: rule, last 5-iterate decrease 0.0243 (rule < 0.03), probes 15+1, q stars 8/8, sys_dim 3, seed 0
+    # refine: coulomb J 1.075996e-03 -> 4.184420e-06, 40 evaluations, 29 iterates, stopped by: rule, last 5-iterate decrease 0.0273 (rule < 0.03), probes 15+1, q stars 8/8, sys_dim 3, seed 0
     # centroid lattice: 483840 483840 483840
-    40644/483840 40644/483840 430781/483840
     ```
 
-    $J$ fell by a factor of 106, and the descent stopped by its rule (less than 3 % over the last five iterates) at iterate 28 of the 60 allowed. On 64 CPU cores the whole workflow step took 2 min 47 s, of which the refinement took 25 s.
+    Three seeds were refined. The first ended lowest, with $J$ falling from $1.08\times10^{-3}$ to $4.2\times10^{-6}$ in 29 iterates of the 60 allowed, and its 272 points were written; the third had unfolded to 288 points and ended six times higher. On 64 CPU cores the whole workflow step took 2 min 11 s, of which the three refinements took 69 s. With `--starts 1` the same table is written in 38 s.
 
     Set `centroids_file` in the GW input file as usual. `lorrax-gw` reads the lattice rows for the charge set of a scalar or spinor input file. A $\zeta$ file or ISDF tensor file in the run directory that was fitted on other points stops the run (`GATE isdf_centroid_lattice`): move it away and the run fits again. The BSE, the bispinor route, the downfold, exciton bands and the Fourier-Hamiltonian interpolation do not read a lattice table yet: give them a table selected without `--refine`.
 
@@ -171,7 +179,7 @@ Each line below is one calculation. Open it to see the input file and the comman
     python -m centroid.kmeans_cli auto -i gw.in --refine coulomb --tolerance 1
     ```
 
-    `--tolerance` is the RMS error of the bare exchange that the count aims at: 5 meV by default, 1 or 10 meV on request. For silicon with windows 16 and 52 the three counts are 359, 269 and 234 refined points. A number in place of `auto` is used as given, and the block in `kmeans.out` then says how it compares with the rule.
+    `--tolerance` is the RMS error of the bare exchange that the count aims at: 5 meV by default, 1 or 10 meV on request. The `other tolerances` row of the count block in `kmeans.out` lists the counts at the two tolerances not chosen. A number in place of `auto` is used as given, and the block then says how it compares with the count.
 
 ## Keywords {: #keywords }
 
@@ -185,10 +193,10 @@ Required
 ### `n_centroids` {: .kw data-type="int or auto" data-default="required" }
 Number of points to select, or `auto` for the count of [How many points](#count); positional.
 
-`auto` takes the count for refined points with `--refine coulomb` and the count for unrefined points otherwise, at `--tolerance`. It is the charge rule: `--density-mode current` needs a number.
+`auto` takes the count for refined points with `--refine coulomb` and the count for unrefined points otherwise, at `--tolerance`. The count is the charge channel's: `--density-mode current` needs a number.
 {: .kw-details }
 
-The delivered number of centroids may be slightly below `n_centroids`, because the points are selected in symmetric "orbits of points".
+The written number can differ slightly from `n_centroids`, because the points come in whole symmetry orbits. It is at most `n_centroids` with the pool start and can exceed it with the density start, which prunes nothing.
 {: .kw-details }
 
 **Input keys**
@@ -221,10 +229,27 @@ Explicit windows `L0:L1,R0:R1`, 0-based and half-open, for both the weight and t
 Both windows must start at band 0 and reach the occupied-band count.
 {: .kw-details }
 
+**Start**
+
+### `--start` {: .kw data-type="enum" data-default="auto" }
+Where the selection starts. `density` runs weighted k-means on the occupied charge density at `n_centroids`, with no pool and no prune. `pool` runs k-means on an oversampled pool and prunes it by sketched QRCP.
+
+`auto` takes `density` with `--refine coulomb` on the charge channel and `pool` otherwise.
+{: .kw-details }
+
+`auto` `density` `pool`
+{: .kw-values }
+
+### `--starts` {: .kw data-type="int" data-default="0 (auto)" }
+Number of k-means seeds tried by the density start with `--refine coulomb`: `--seed`, `--seed` + 1, and so on. Each start is refined, and the one with the lowest $J$ is written.
+
+`0` takes 3 for a set of fewer than 12 orbits and 1 otherwise. Each start costs one refinement.
+{: .kw-details }
+
 **Selection**
 
 ### `--oversample` {: .kw data-type="float" data-default="3" }
-Candidate factor: k-means places $\lceil n_{\mathrm{centroids}} \cdot \mathrm{oversample}\rceil$ points before pruning.
+Candidate factor of the pool start: k-means places $\lceil n_{\mathrm{centroids}} \cdot \mathrm{oversample}\rceil$ points before pruning. The density start does not use it.
 
 `1.0` disables pruning. Without pruning the symmetric unfold can return more than `n_centroids` points.
 {: .kw-details }
@@ -265,12 +290,12 @@ RMS error of the bare exchange, in meV, that the count rule aims at. Sets the pr
 {: .kw-values }
 
 ### `--semicore-bands` {: .kw data-type="int" data-default="from the atoms" }
-The semicore count $N_\mathrm{sc}$ of the rule, in spinor bands. By default it is the electrons of the file minus the outer-shell electrons of its atoms; give it for a charged cell.
+The semicore count $N_\mathrm{sc}$, in spinor bands, of the `by hand` row of the count block in `kmeans.out`; the count itself does not use it. By default it is the electrons of the file minus the outer-shell electrons of its atoms; give it for a charged cell.
 
 **Refinement**
 
 ### `--refine` {: .kw data-type="enum" data-default="none" }
-`coulomb` moves the selected set down the Coulomb-weighted fit error of the same windows and writes it on the centroid lattice. Needs `-i`.
+`coulomb` moves the points down the Coulomb-weighted fit error of the two band windows and writes them on the centroid lattice. The points then start from the occupied density (`--start`). Needs `-i`.
 
 `none` `coulomb`
 {: .kw-values }
@@ -310,10 +335,10 @@ Feature family used by both k-means and pruning. `scalar` is the charge density 
 <div class="file-list" markdown>
 
 `centroids_frac_<N><suffix>.txt`
-:   The $N$ written points in fractional crystal coordinates, one point per line: on the FFT grid as `%.6f` fractions, or, after `--refine coulomb`, as exact rows `n1/M n2/M n3/M` of the centroid lattice named by the header's last line, `# centroid lattice: M M M`. A header of `#` lines records the source WFN, the band windows, the requested and written counts, the symmetry closure, the pool rank and the safe budget $4S$; a refined table also records the descent in a `refine:` line. Written in the working directory by rank 0.
+:   The $N$ written points in fractional crystal coordinates, one point per line: on the FFT grid as `%.6f` fractions, or, after `--refine coulomb`, as exact rows `n1/M n2/M n3/M` of the centroid lattice given in the header's last line, `# centroid lattice: M M M`. A header of `#` lines records the source WFN, the band windows, the requested and written counts, the symmetry closure, the safe budget $4S$ and, for the pool start, the pool rank. A refined table also records the descent of the start it wrote in a `refine:` line. Written in the working directory by rank 0.
 
 `kmeans<suffix>.out`
-:   Run report: architecture, settings, the stages, the [point count rule](#count) for the run's windows, results, file paths, phase timings and any warnings.
+:   Run report: architecture, settings, the stages, the [point count](#count) for the run's windows, results, file paths, phase timings and any warnings. When several starts are refined, the refinement stage lists the $J$ of each.
 
 </div>
 
@@ -329,6 +354,7 @@ The GW run hashes the table's contents. A new table, even with the same count, i
     - `--sketch-rows` below `n_centroids`, `--sketch-gamma` outside $(0, 1]$, or a `--weight-power` that is not positive.
     - No `n_centroids` on the command line, or one that is neither a positive integer nor `auto`.
     - `auto` with `--density-mode current` or with an explicit `--sketch-rows`; a negative `--semicore-bands`; an atom beyond $Z = 86$ without `--semicore-bands`.
+    - `--start density` with `--density-mode current`; `--starts` above 1 without `--refine coulomb` or with `--start pool`; a negative `--starts`.
     - `--refine coulomb` without `-i`, with `sys_dim` other than 2 or 3, with `use_bgw_vcoul`, with an `mc_average_placement` other than `off` or a `bgw_metal_q0_treatment` other than `exact` (`GATE refine_coulomb_settings`); on the current channel (`GATE refine_density_mode`); with smeared or $\bk$-dependent occupations (`GATE refine_occupations`); or on a WFN whose $\bk$ points are not each node of the regular grid once (`GATE refine_wfn_kgrid`).
     - A descent that reaches `--refine-iterations` (`GATE refine_not_converged`: no table is written), a move that makes two points coincide (`GATE refine_point_count`), or a refined set that is no longer closed under the crystal's operations (`GATE centroid_orbit_closure`).
     - `--refine coulomb` on an FFT grid with an extent that does not divide $483840 = 2^9\cdot3^3\cdot5\cdot7$, such as 50, 100, 125 or 250 (`GATE centroid_lattice_rescale`), or on a system whose probe projection exceeds the memory of a card (`GATE xla_rematerialization`; a CrI₃ monolayer at 80 Ry on a $3\times3$ grid needs 119 GB).

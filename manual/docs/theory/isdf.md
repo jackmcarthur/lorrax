@@ -159,7 +159,7 @@ On 3-D bulk with `mc_average_vcoul_body = true` (default), the G slot nearest $\
 
 ## <span class="n">4</span> Accuracy {: #isdf-accuracy }
 
-A count rule gives the $N_\mu$ that a tolerance on $\Sigma^x$ needs from the band windows, the atoms and the semicore count ([Centroid selection §4.3](centroid-selection.md#cs-count)); Eq. (4.1) below is the safe budget for points selected without refinement. The error falls steadily with $N_\mu$, with no plateau, up to the rank of the pair densities.
+A count rule gives the $N_\mu$ that a tolerance on $\Sigma^x$ needs from the densities of the two band windows ([Centroid selection §4.3](centroid-selection.md#cs-count)); Eq. (4.1) below is the safe budget for points selected without refinement. The error falls steadily with $N_\mu$, with no plateau, up to the rank of the pair densities.
 {: .intro }
 
 !!! note "Measured"

@@ -140,7 +140,7 @@ $$
 \psi^*_{m\bk}(\br)\,\psi_{n,\bk+\bq}(\br) \approx \sum_\mu \zeta_{\bq\mu}(\br)\,\psi^*_{m\bk}(\br_\mu)\,\psi_{n,\bk+\bq}(\br_\mu) \tag{4.1}
 $$
 
-$\zeta$ is the least-squares fit over the band windows that $\chi^0$ and Σ consume. The points are chosen by weighted k-means on the band density and pruned by sketched column-pivoted QR; on request they are then refined against the Coulomb energy of the fit error ([centroid selection](centroid-selection.md)).
+$\zeta$ is the least-squares fit over the band windows that $\chi^0$ and Σ consume. The points are chosen by weighted k-means on the band density and pruned by sketched column-pivoted QR; on request they are instead placed on the occupied density and refined against the Coulomb energy of the fit error ([centroid selection](centroid-selection.md)).
 
 ### <span class="n">4.2</span> Two-body objects in the ζ basis {: #isdf-v }
 
