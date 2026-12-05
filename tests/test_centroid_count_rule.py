@@ -47,13 +47,17 @@ def test_tolerances_order_the_count():
 
 
 def test_any_tolerance_from_1_to_10_meV():
-    """--tolerance takes any value in the calibrated span: the three calibrated rows exactly, monotone and
-    continuous between them; the parser refuses a number outside the span or a word."""
+    """--tolerance takes any value from 1 to 10 meV through one formula, J_v = J5 (eps/5)^1.73 (B/N_occ)^1.34:
+    the 5 meV fit exactly, the earlier 10 and 1 meV fits within 3 % in N (Si), monotone; the parser refuses a
+    number outside the span or a word."""
     import numpy as np
     from centroid.count_rule import residual_coefficients, tolerance_argument
     import argparse
-    for t, coeff in TOLERANCES.items():
-        assert residual_coefficients(t) == coeff and residual_coefficients(float(t)) == coeff
+    assert residual_coefficients(5) == (1.16e-6, 1.34)
+    for t, (j0, p) in ((10, (3.10e-6, 1.43)), (1, (9.4e-8, 1.34))):       # the per-tolerance fits it replaces
+        old = 0.5 * (count_rule(**SI, tolerance_mev=5).volume ** (1 / 3)
+                     + count_rule(**SI, tolerance_mev=5).skin * np.log(1.855e-4 / (j0 * (52 / 8) ** p))) ** 3
+        assert abs(count_rule(**SI, tolerance_mev=t).floor / old - 1) < 0.03
     grid = np.exp(np.linspace(np.log(1.0), np.log(10.0), 91))
     counts = [count_rule(**SI, tolerance_mev=t).floor for t in grid]
     assert all(a >= b for a, b in zip(counts, counts[1:]))          # looser tolerance, fewer points
@@ -134,7 +138,7 @@ def test_log_block_of_cri3():
     assert "N_sc = 86 = 130 electrons - 44 outer-shell (2 Cr x 1 + 6 I x 7)" in text
     assert "J_v = 1.16e-6 (B/N_occ)^1.34 = 1.88e-5 at 5 meV RMS on Sigma_x" in text
     assert "3084 refined (1.10 x 1.45 x floor); 5089 unrefined (x 1.65)" in text
-    assert "10 meV: 2736 refined" in text and "1 meV: 3930 refined" in text
+    assert "10 meV: 2727 refined" in text and "1 meV: 4030 refined" in text
     assert "3072 written, refined: 1.00 x predicted" in text
     assert "outside the tested range: L = 140 (8 to 72), B = 1040 (40 to 380)" in text
     assert "4 S = 7197" in text
@@ -151,12 +155,12 @@ def test_log_block_states_how_the_count_was_set():
         left=(0, 16), right=(0, 52), nspinor=2, n_occ_bands=8,
         n_electrons=8.0, atomic_numbers=[14, 14], tolerance_mev=1,
         n_semicore=0)
-    text = "\n".join(count_rule_lines(rule, species=species, written=360,
+    text = "\n".join(count_rule_lines(rule, species=species, written=370,
                                       refined=True, auto=True))
     assert "N_sc = 0 (--semicore-bands)" in text
     assert "at 1 meV RMS on Sigma_x" in text
-    assert "360 written, refined: 1.00 x predicted (n_centroids = auto)" in text
-    assert "extrapolated" not in text
+    assert "370 written, refined: 1.00 x predicted (n_centroids = auto)" in text
+    assert "J_v = 8.80e-07 (1e-05 to 0.001; used)" in text      # 1 meV in Si lies below the tested residuals
 
 
 def test_rank_message_is_graded_by_the_rule():
@@ -308,7 +312,7 @@ def test_rule_from_densities_and_its_block():
     assert f"N_floor(J_v) = {rule.floor:.0f}, phase-space count of the window densities" in text
     assert "with B -> 90, N_sc = 13" in text
     assert "volume " not in text and "semicore " not in text
-    assert "hard shells" not in text                # J_v = 2.3e-5 at 5 meV
+    assert "deep shells kept (Mo): 5-13 % more points needed at 5 meV" in text   # MoS2 needed 13 % more
     tight, _ = count_rule_for_windows(
         left=(0, 34), right=(0, int(round(B))), nspinor=2, n_occ_bands=26,
         n_electrons=26.0, atomic_numbers=[42, 16, 16], tolerance_mev=1,

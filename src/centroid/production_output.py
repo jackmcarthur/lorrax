@@ -167,8 +167,8 @@ def count_rule_lines(rule, *, species, written: int, refined: bool,
     :func:`centroid_budget`'s safe bound, printed last for comparison.
     """
     from .count_rule import (A_ATOM, A_BAND, BUFFER, GAMMA, J_STAR,
-                             TOLERANCES, UNREFINED, count_rule, residual_coefficients,
-                             same_tolerance)
+                             TOLERANCES, UNREFINED, count_rule, hard_shell_atoms,
+                             residual_coefficients, same_tolerance)
     tol = float(rule.tolerance_mev)
     j0, p = residual_coefficients(tol)
     n_sc = rule.n_semicore
@@ -230,7 +230,12 @@ def count_rule_lines(rule, *, species, written: int, refined: bool,
                      + (" (n_centroids = auto)" if auto else "") + short),
         ("scope", "Sigma_x RMS over the left window; QP energies needed up to 1.8 x (W pole model)"),
     ]
-    if rule.residual < HARD_SHELL_RESIDUAL:
+    heavy = hard_shell_atoms(n_sc, [z for z, n, _ in species] if species else [])
+    if heavy:
+        names = _species_text(tuple((z, 1, 0) for z in heavy)).replace(" x 0", "").replace("1 ", "")
+        rows.append(("hard shells", f"deep shells kept ({names}): 5-13 % more points needed at "
+                                    "5 meV, up to 2 x at 1 meV"))
+    elif rule.residual < HARD_SHELL_RESIDUAL:
         rows.append(("hard shells", f"J_v below {_sci(HARD_SHELL_RESIDUAL, 0)}: "
                                     "semicore and 2p shells can need up to twice "
                                     "the count"))

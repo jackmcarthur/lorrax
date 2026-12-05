@@ -115,26 +115,15 @@ def tolerance_argument(text: str) -> float:
 
 
 def residual_coefficients(tolerance_mev: float) -> tuple[float, float]:
-    """``(J_0, p)`` of ``J_v = J_0 (B/N_occ)^p`` at any tolerance in :data:`TOLERANCE_RANGE`.
-
-    The calibrated values at 1, 5 and 10 meV (fitted); between them ``ln J_0`` and ``p`` are linear in
-    ``ln eps`` (a choice: the three fits lie within 10 % in ``J`` of one power law ``J_0 ~ eps^1.5``, and ``N``
-    depends on ``J`` only logarithmically).  Refuses a tolerance outside the range.
+    """``(J_0, p)`` of ``J_v = J_0 (B/N_occ)^p`` at a tolerance in :data:`TOLERANCE_RANGE`:
+    ``J_0 = J5 (eps / 5 meV)^Q_EPS``, ``p = P_BAND`` (fitted; see the constants).  Refuses outside the range.
     """
     eps = float(tolerance_mev)
     lo, hi = TOLERANCE_RANGE
     if not lo * (1.0 - 1e-9) <= eps <= hi * (1.0 + 1e-9):
         raise ValueError(f"count rule: tolerance {eps:g} meV is outside {lo:g} to {hi:g} meV")
     eps = min(max(eps, lo), hi)
-    nodes = sorted(TOLERANCES)
-    for t in nodes:
-        if abs(eps - t) <= 1e-9 * t:
-            return TOLERANCES[t]
-    a = max(t for t in nodes if t < eps)
-    b = min(t for t in nodes if t > eps)
-    w = (math.log(eps) - math.log(a)) / (math.log(b) - math.log(a))
-    (ja, pa), (jb, pb) = TOLERANCES[a], TOLERANCES[b]
-    return math.exp((1.0 - w) * math.log(ja) + w * math.log(jb)), (1.0 - w) * pa + w * pb
+    return J5 * (eps / DEFAULT_TOLERANCE) ** Q_EPS, P_BAND
 
 
 def same_tolerance(a: float, b: float) -> bool:
@@ -169,8 +158,13 @@ SEMICORE = 6.0
 GAMMA = 1.45
 BUFFER = 1.10
 UNREFINED = 1.65
-#: Calibrated exchange tolerances (meV) -> ``(J_0, p)`` of ``J_v = J_0 (B/N_occ)^p``.
-TOLERANCES = {10: (3.10e-6, 1.43), 5: (1.16e-6, 1.34), 1: (9.4e-8, 1.34)}
+#: The residual for a tolerance eps (meV): ``J_v = J5 (eps / 5)^Q (B/N_occ)^P`` (fitted: 122 rows of residual
+#: against rms error from 27 refined primitive sets; within a set eps ~ J^(1/2), across sets J ~ eps^1.73).  The
+#: three per-tolerance fits it replaces, ``(J_0, p)`` = (3.10e-6, 1.43), (1.16e-6, 1.34), (9.4e-8, 1.34) at 10, 5
+#: and 1 meV, lie within 2 and 3 % in N of it at 10 and 1 meV.
+J5, Q_EPS, P_BAND = 1.16e-6, 1.73, 1.34
+#: Tolerances the log lists beside the chosen one (meV).
+TOLERANCES = (10, 5, 1)
 DEFAULT_TOLERANCE = 5
 #: Tolerances the rule accepts (meV): the calibrated span.
 TOLERANCE_RANGE = (1.0, 10.0)
@@ -179,11 +173,15 @@ TOLERANCE_RANGE = (1.0, 10.0)
 MATERIAL_DENSITY = 1.0e-3
 #: What the fitted and blind spectra cover: window tops (spinor bands), atoms
 #: per cell, residual.  ``(low, high)`` each.
-TESTED = {"L": (8, 72), "B": (40, 380), "atoms": (1, 8), "J_v": (1e-6, 1e-3)}
+TESTED = {"L": (8, 72), "B": (40, 380), "atoms": (1, 8), "J_v": (1e-5, 1e-3)}
 #: Largest residual the count uses: the top of the tested range.  The map J_0 (B/N_occ)^p was fitted up to
 #: B/N_occ = 47; at the right windows of production runs (B/N_occ of 100 and more) it would exceed this, and
 #: at B/N_occ = 1e4 and 10 meV it gives J_v > 1, a count of zero.  Capped, the count errs high.
 J_V_MAX = 1.0e-3
+#: Atoms from Rb on whose pseudopotentials keep shells below the outer s shell (principal quantum number 4 or more:
+#: Mo 4s4p, Hf 4f, Cs 5p, Au 5d) are the one class the count misses: the floor 10 to 13 % low at J = 1e-5 and up to
+#: 2 times low at 1e-6; refined sets 5 to 13 % short at 5 meV (MoS2, CsAu, HfO2 with 4f).  A warning, not a factor.
+HARD_SHELL_Z = 37
 
 #: s and p electrons of the valence period, neutral ground state, Z = 1..118 (actinides and 6d atoms counted
 #: like the lanthanides and 5d atoms of period 6: 7s2).
@@ -209,6 +207,14 @@ def outer_shell_electrons(z: int) -> int:
             f"count rule: no outer-shell count for atomic number {z} "
             f"(1 to {len(_OUTER_SHELL)})")
     return _OUTER_SHELL[z - 1]
+
+
+def hard_shell_atoms(n_semicore: float, atomic_numbers) -> tuple[int, ...]:
+    """Atomic numbers from :data:`HARD_SHELL_Z` on in a cell whose pseudopotentials keep semicore electrons
+    (``n_semicore > 0``): the cells where the count runs short.  Flags the cell, not the atom that keeps them."""
+    if float(n_semicore) <= 0:
+        return ()
+    return tuple(sorted({int(z) for z in atomic_numbers if int(z) >= HARD_SHELL_Z}))
 
 
 def semicore_bands(n_electrons: float, atomic_numbers):
@@ -460,6 +466,7 @@ __all__ = [
     "DEFAULT_TOLERANCE", "GAMMA", "MATERIAL_DENSITY", "PhaseSpace",
     "count_argument", "phase_space_floor",
     "J_STAR", "SEMICORE", "TESTED", "TOLERANCES", "TOLERANCE_RANGE", "UNREFINED", "count_rule",
-    "residual_coefficients", "same_tolerance", "tolerance_argument",
+    "residual_coefficients", "same_tolerance", "tolerance_argument", "J5", "Q_EPS", "P_BAND", "HARD_SHELL_Z",
+    "hard_shell_atoms",
     "count_rule_for_windows", "outer_shell_electrons", "semicore_bands",
 ]
