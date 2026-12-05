@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 
 from symmetry_maps import (
-    FINE_LATTICE_EXTENT, centroid_source_map_and_wrap, invariant_lattice,
+    FINE_LATTICE_EXTENT, centroid_source_map_and_wrap, fine_lattice, invariant_lattice,
     lattice_integer_action, lattice_orbit_structure, permutation_orbit_labels,
     recover_atomic_space_group, require_invariant_lattice, rows_on_lattice,
     snap_representatives_to_lattice, unfold_orbits_on_lattice,
@@ -77,6 +77,34 @@ def _exact_tau(tau):
     exact = [[Fraction(float(v)).limit_denominator(240) for v in row] for row in tau]
     assert np.max(np.abs(np.array(exact, float) - tau)) < 1e-9
     return exact
+
+
+@pytest.mark.parametrize("name", list(CRYSTALS))
+def test_fine_lattice_holds_every_invariant_box(name):
+    """``fine_lattice`` (the lattice of refined points): the 483840 lattice wherever the FFT box divides it, so refined
+    files of such boxes come out as before; for extents 483840 does not hold (250 beside 80, 81, 125, 243 x 250 x
+    256) a lattice that contains the box, is mapped onto itself by every operation and stays below 2^21 per axis,
+    with a step no coarser than about a third of the default; a box the group does not map onto itself refuses."""
+    R, Rinv, tau, box = _group(name)
+    assert fine_lattice(box, Rinv, tau) == invariant_lattice(tau)
+    rng = np.random.default_rng(11)
+    n_tested = 0
+    for cand in ((80, 80, 250), (250, 250, 250), (81, 81, 81), (125, 125, 250), (243, 250, 256), (72, 72, 245),
+                 (100, 100, 100), (500, 500, 500), (100, 100, 500), (84, 84, 1000)):
+        if not lattice_integer_action(cand, Rinv, tau)[2].all():
+            if int(np.lcm.reduce(np.array(cand))) > (1 << 21) - 1:
+                with pytest.raises(ValueError, match="GATE centroid_lattice_invariance"):
+                    fine_lattice(cand, Rinv, tau)
+            continue
+        lat = fine_lattice(cand, Rinv, tau)
+        assert all(m % n == 0 for m, n in zip(lat, cand)), (cand, lat)
+        assert lattice_integer_action(lat, Rinv, tau)[2].all(), (cand, lat)
+        assert max(lat) < (1 << 21) and min(lat) >= FINE_LATTICE_EXTENT // 3, (cand, lat)
+        rows = np.column_stack([rng.integers(0, n, 5) for n in cand])
+        back = rows_on_lattice(rows, cand, lat)
+        assert np.array_equal(rows_on_lattice(back, lat, cand), rows)
+        n_tested += 1
+    assert n_tested >= 1
 
 
 @pytest.mark.parametrize("name", list(CRYSTALS))

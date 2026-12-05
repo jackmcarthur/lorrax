@@ -283,6 +283,7 @@ from symmetry_maps.qirr_store import (
 from symmetry_maps.lattice_rows import (
     FINE_LATTICE_EXTENT,
     LATTICE_TAU_STEP_TOL,
+    fine_lattice,
     invariant_lattice,
     lattice_integer_action,
     lattice_orbit_structure,
@@ -392,7 +393,7 @@ __all__ = [
     "recover_atomic_space_group",
     "recover_symmorphic_density_point_group",
     # exact integer action on rows of a lattice (the FFT box or a centroid lattice)
-    "lattice_integer_action", "require_invariant_lattice", "invariant_lattice",
+    "lattice_integer_action", "require_invariant_lattice", "invariant_lattice", "fine_lattice",
     "unfold_orbits_on_lattice", "lattice_orbit_structure",
     "snap_representatives_to_lattice", "rows_on_lattice",
     "LATTICE_TAU_STEP_TOL", "FINE_LATTICE_EXTENT",

@@ -266,6 +266,66 @@ def invariant_lattice(tau, *, extent: int = FINE_LATTICE_EXTENT):
         "rational, or select without symmetry (--no-symmetries).")
 
 
+def fine_lattice(fft_grid, Rinv, tau, *, extent: int = FINE_LATTICE_EXTENT):
+    """The lattice refined points are stored on: invariant under the group and containing the FFT box.
+
+    Three forms, the first that exists:
+
+    1. :func:`invariant_lattice` ``(tau, extent)`` when every FFT extent divides its ``M`` (every box of extents
+       ``2^a 3^b 5 7`` up to 96 with the default extent); this is the lattice of every refined file written before
+       2026-12-05, so those files come out the same;
+    2. the uniform lattice ``j k L``, ``L`` = lcm of the three FFT extents, ``k`` the nearest integer to
+       ``extent / L`` (at least 1) and ``j`` the multiple :func:`invariant_lattice` needs for the translations (an
+       FFT extent of 250 next to 80 gives ``L = 2000``, ``M = 484000``);
+    3. when no such ``M`` stays below ``2^21``: the scaled box ``(c n_1, c n_2, c n_3)`` with ``c = ceil(extent /
+       max n_a)``; it is invariant exactly when the FFT box is, which the selection on the box already needs.
+
+    Parameters
+    ----------
+    fft_grid : (3,) int
+        Extents ``n_a`` of the FFT box the selection lives on.
+    Rinv, tau : (n_sym, 3, 3) int, (n_sym, 3) float
+        The group, ``r' = Rinv r + tau``.
+    extent : int
+        Target points per axis (one step of about 1e-5 Angstrom at the default).
+
+    Returns
+    -------
+    (M1, M2, M3) : tuple of int, with every ``M_a`` a multiple of ``n_a``.
+
+    Refuses ``GATE centroid_lattice_invariance`` (form 3 on a box the group does not map onto itself).
+    """
+    box = np.asarray(fft_grid, dtype=np.int64).reshape(3)
+    bound = (1 << 21) - 1
+
+    def contains_box(lat):
+        return all(int(m) % int(n) == 0 for m, n in zip(lat, box))
+
+    try:
+        lat = invariant_lattice(tau, extent=int(extent))
+        if contains_box(lat) and max(lat) <= bound:
+            return lat
+    except ValueError:
+        pass
+    L = int(np.lcm.reduce(box))
+    if L <= bound:
+        k = max(1, int(round(int(extent) / L)))
+        while k * L > bound and k > 1:
+            k -= 1
+        try:
+            lat = invariant_lattice(tau, extent=k * L)
+            if contains_box(lat) and max(lat) <= bound:
+                return lat
+        except ValueError:
+            pass
+    c = -(-int(extent) // int(box.max()))
+    while c > 1 and c * int(box.max()) > bound:
+        c -= 1
+    lat = tuple(int(c * n) for n in box)
+    require_invariant_lattice(lat, Rinv, tau)
+    return lat
+
+
 def _images(rows: np.ndarray, lat: np.ndarray, A: np.ndarray, t: np.ndarray):
     """``(n_sym, n, 3) int64`` images ``(A[s] @ rows[i] + t[s]) mod M``."""
     return (np.einsum("sab,ib->sia", A, rows) + t[:, None, :]) % lat
