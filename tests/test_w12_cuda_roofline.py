@@ -165,10 +165,13 @@ def test_kconv_outer_roofline_invariants():
     # Non-volatile lrx_dmma (preserves "+d" operand dependency without pinning loads).
     assert 'asm volatile("mma.sync.aligned.m8n8k4' not in src
     assert src.count('asm("mma.sync.aligned.m8n8k4.row.col.f64.f64.f64.f64') == 2
-    # Streaming evict-first Pcr loads + software-pipelined prefetching.
+    # Streaming evict-first Pcr loads + software-pipelined prefetching + 8x8x1 0-spill guards.
     assert "__ldcs(p)" in src
     assert "FULL_2K" in src
     assert "pc_nxt" in src
+    assert "lrx_tid_fresh()" in src
+    assert "struct WaitVBoth" in src
+    assert "const double2* const pb_k0 =" in src
     # BT_REG=2 unlocked for 8x8x1 MB=1 (kw*mb == 4 <= 4).
     assert "max_axis == 8 && kw * mb > 4" in src
     # 3-level vstage with dual V slots for na == 1 and smem_1v for na >= 2.
@@ -341,6 +344,9 @@ def test_lg_project_kernel_portability_and_nvrtc():
     assert "#include" not in lg
     assert "LRX_LG_BOUNDS" in lg
     assert "__launch_bounds__(LRX_LG_NT, 3)" in lg
+    assert "LRX_LG_NOINLINE" in lg
+    assert "lrx_lg_prep_general(" in lg
+    assert "if (mode == 4)" in lg
     assert "cp.async.ca.shared.global" in lg
     assert "lrx_ldg(" in lg
     assert "if ((w0 | w1 | w2) != 0)" in lg
@@ -367,7 +373,7 @@ def test_lg_project_kernel_portability_and_nvrtc():
                 check=True,
             )
 
-    # Verify exact headerless NVRTC compilation on sm_80 when libnvrtc is available.
+    # Verify exact headerless NVRTC compilation (and 0-spill ptxas sm_80) when CUDA is available.
     nvrtc_path = Path("/usr/local/cuda/lib64/libnvrtc.so")
     if nvrtc_path.exists():
         nvrtc = ctypes.CDLL(str(nvrtc_path))
@@ -382,4 +388,21 @@ def test_lg_project_kernel_portability_and_nvrtc():
             nvrtc.nvrtcGetProgramLog(prog, buf)
             nvrtc.nvrtcDestroyProgram(ctypes.byref(prog))
             pytest.fail(f"NVRTC failed on lg_project_kernel.h:\n{buf.value.decode()}")
+        if shutil.which("ptxas") is not None:
+            ptx_sz = ctypes.c_size_t()
+            nvrtc.nvrtcGetPTXSize(prog, ctypes.byref(ptx_sz))
+            ptx_buf = ctypes.create_string_buffer(ptx_sz.value)
+            nvrtc.nvrtcGetPTX(prog, ptx_buf)
+            with tempfile.TemporaryDirectory() as td:
+                ptx_file = Path(td) / "lg.ptx"
+                cubin_file = Path(td) / "lg.cubin"
+                ptx_file.write_bytes(ptx_buf.raw[:-1])
+                res = subprocess.run(
+                    ["ptxas", "-arch=sm_80", "-v", str(ptx_file), "-o", str(cubin_file)],
+                    capture_output=True, text=True, check=True,
+                )
+                spill_lines = [l for l in res.stderr.splitlines() if "spill stores" in l]
+                assert spill_lines, res.stderr
+                for line in spill_lines:
+                    assert "0 bytes spill stores, 0 bytes spill loads" in line, line
         nvrtc.nvrtcDestroyProgram(ctypes.byref(prog))
