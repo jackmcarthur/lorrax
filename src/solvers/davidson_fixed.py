@@ -54,18 +54,47 @@ def _put(a, b, start):
     return jax.lax.dynamic_update_slice_in_dim(a, b, start, axis=0)
 
 
+def _tail_block_width(block: int) -> int:
+    """Power-of-two small-tier width for 2-tier ``_active_blocks`` (``<= block // 4``, min 1)."""
+    if block < 4:
+        return 1
+    return 1 << ((block // 4).bit_length() - 1)
+
+
 def _active_blocks(count, block, state, operation, constrain=lambda x: x):
-    """Full blocks followed by binary-sized tails; no padded H application."""
+    """2-tier active block dispatch: full ``block`` width plus one power-of-two ``small`` tier.
+
+    Collapses the former ``O(log2(block))`` binary-tail ladder (up to 6 separate traces of
+    ``apply_h``) to at most 2 traced widths: ``block`` and ``small = _tail_block_width(block)``.
+    For ``0 <= count <= block`` (the Davidson correction step, where rows ``[count, block)``
+    are zero-padded):
+      * ``count == 0``: 0 operator calls;
+      * ``1 <= count <= block // 2``: ``ceil(count / small)`` calls at width ``small``;
+      * ``block // 2 < count <= block``: 1 call at width ``block``.
+    For ``count > block``: ``count // block`` full calls followed by ``small``-width tail steps.
+    """
     count = jnp.asarray(count, jnp.int32)
+    full = count // block
+    rem = count - full * block
+    half = block // 2
+    if block == 1:
+        return jax.lax.fori_loop(
+            jnp.int32(0), full,
+            lambda i, s: constrain(operation(i * block, block, s)), constrain(state))
+    # When count < block (full == 0) and rem > half, promote to one full-width call so we reuse
+    # the full-tier trace (rows [count, block) are zero-padded and masked out by the caller).
+    promote = (full == 0) & (rem > half)
+    n_full = jnp.where(promote, jnp.int32(1), full)
     state = jax.lax.fori_loop(
-        jnp.int32(0), count // block,
-        lambda i, s: constrain(operation(i*block, block, s)), constrain(state))
-    offset = (count // block)*block
-    for bit in reversed(range((block-1).bit_length())):
-        width = 1 << bit
-        use = count-offset >= width
-        state = constrain(jax.lax.cond(use, lambda s: constrain(operation(offset, width, s)), constrain, state))
-        offset += jnp.where(use, width, 0).astype(jnp.int32)
+        jnp.int32(0), n_full,
+        lambda i, s: constrain(operation(i * block, block, s)), constrain(state))
+    tail_rem = jnp.where(promote, jnp.int32(0), rem)
+    offset = full * block
+    small = _tail_block_width(block)
+    n_small = (tail_rem + small - 1) // small
+    state = jax.lax.fori_loop(
+        jnp.int32(0), n_small,
+        lambda i, s: constrain(operation(offset + i * small, small, s)), constrain(state))
     return state
 
 
@@ -174,9 +203,12 @@ def _make_step(apply_h, precondition, subspace, normalizer, block, capacity, dat
             # directions that fit after the optional Ritz restart.
             room = capacity-jnp.where(restart, block, m)
             rank = jnp.minimum(rank, jnp.maximum(0, room)).astype(jnp.int32)
+            row_idx = jnp.arange(block, dtype=jnp.int32).reshape((block,) + (1,) * (p.ndim - 1))
+            p_live = jnp.where(row_idx < rank, p, jnp.zeros((), p.dtype))
             hp = _active_blocks(rank, block, jnp.zeros_like(p),
-                                lambda i, w, hp: _put(hp, apply_h(data, _take(p, i, w)), i),
+                                lambda i, w, hp: _put(hp, apply_h(data, _take(p_live, i, w)), i),
                                 constrain=normalizer.constrain)
+            hp = jnp.where(row_idx < rank, hp, jnp.zeros((), hp.dtype))
             return normalizer.constrain(p), normalizer.constrain(hp), rank, finite_correction & jnp.all(jnp.isfinite(hp))
 
         p, hp, rank, finite_correction = jax.lax.cond(

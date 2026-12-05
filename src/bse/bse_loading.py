@@ -1,6 +1,7 @@
 """BSE window, padding and head assembly on the shared bundle reader."""
 from __future__ import annotations
 
+from functools import lru_cache
 import os
 from typing import Optional
 
@@ -26,6 +27,40 @@ from file_io.restart_bundle import (apply_eqp_corrections)
 from common.log import get_logger
 
 log = get_logger(__name__)
+
+
+@lru_cache(maxsize=16)
+def _post_load_prep_jit(mesh_xy: Mesh, pad_v: int, pad_c: int, coupling_legs: bool):
+    """Fused post-load preparation: band-axis zero-padding, Y-reshard, and M = conj(psi_c) psi_v."""
+    sh_x = NamedSharding(mesh_xy, P(None, None, None, "x"))
+    sh_y = NamedSharding(mesh_xy, P(None, None, None, "y"))
+    sh_m = NamedSharding(mesh_xy, P(None, "x", "y", None))
+
+    if coupling_legs:
+        def _prep_full(pv, pc):
+            if pad_v:
+                pv = jnp.pad(pv, ((0, 0), (0, pad_v), (0, 0), (0, 0)))
+            if pad_c:
+                pc = jnp.pad(pc, ((0, 0), (0, pad_c), (0, 0), (0, 0)))
+            M = jax.lax.with_sharding_constraint(compute_pair_amplitude(pc, pv), sh_m)
+            pv_y = jax.lax.with_sharding_constraint(pv, sh_y)
+            pc_y = jax.lax.with_sharding_constraint(pc, sh_y)
+            return pv, pc, pv_y, pc_y, M
+
+        return jax.jit(_prep_full, in_shardings=(sh_x, sh_x),
+                       out_shardings=(sh_x, sh_x, sh_y, sh_y, sh_m))
+
+    def _prep_tda(pv, pc):
+        if pad_v:
+            pv = jnp.pad(pv, ((0, 0), (0, pad_v), (0, 0), (0, 0)))
+        if pad_c:
+            pc = jnp.pad(pc, ((0, 0), (0, pad_c), (0, 0), (0, 0)))
+        M = jax.lax.with_sharding_constraint(compute_pair_amplitude(pc, pv), sh_m)
+        pv_y = jax.lax.with_sharding_constraint(pv, sh_y)
+        return pc, pv_y, M
+
+    return jax.jit(_prep_tda, in_shardings=(sh_x, sh_x),
+                   out_shardings=(sh_x, sh_y, sh_m))
 
 
 def refuse_zero_head_densify(whead_ry_bohr3: float, fine_grid) -> None:
@@ -251,6 +286,7 @@ def load_bse_data_from_restart_sharded(
     coupling_legs: bool = True,
     exchange_channel: str | None = None,
     w_series: Optional[str] = None,
+    sym=None,
 ) -> dict:
     """Load BSE tensors from canonical gw_jax restart state (psi_parent_y/enk_full).
 
@@ -410,8 +446,8 @@ def load_bse_data_from_restart_sharded(
         assert_bse_window_in_zeta_training(header, n_occ-n_val, n_occ+n_cond)
         read_val = np.arange(n_occ-n_val, n_occ)
         read_cond = np.arange(n_occ, n_occ+n_cond)
-        eps_v = jnp.asarray(enk_full[:, read_val])
-        eps_c = jnp.asarray(enk_full[:, read_cond])
+        eps_v_host = np.asarray(enk_full[:, read_val])
+        eps_c_host = np.asarray(enk_full[:, read_cond])
     else:
         if densify_pending and velocity_full_window:
             raise ValueError(
@@ -429,12 +465,13 @@ def load_bse_data_from_restart_sharded(
             restart_file, input_file, qp_rotations_file, header=header,
             n_occ=n_occ, n_val=n_val, n_cond=n_cond,
             degeneracy_mode=degeneracy_mode,
-            degeneracy_tol_ry=degeneracy_tol_ry, log=_log0)
+            degeneracy_tol_ry=degeneracy_tol_ry, log=_log0,
+            mesh_xy=mesh_xy, sym=sym)
         n_val, n_cond = qp_rotation["n_val"], qp_rotation["n_cond"]
         q0, q1 = qp_rotation["band_range"]
         read_val, read_cond = np.arange(q0, n_occ), np.arange(n_occ, q1)
-        eps_v = jnp.asarray(qp_rotation["eps_v"])
-        eps_c = jnp.asarray(qp_rotation["eps_c"])
+        eps_v_host = np.asarray(qp_rotation["eps_v"])
+        eps_c_host = np.asarray(qp_rotation["eps_c"])
     grid_x, grid_y = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
     g0_X = g0_Y = None
     vhead_restart = header["bare_head"]
@@ -464,27 +501,34 @@ def load_bse_data_from_restart_sharded(
     if pad_bands:
         # ψ pad = 0 (bilinear ⇒ inert, and it is what decouples the pad
         # block); ε pad = signed sentinel (diagonal of a diagonalisation).
-        # ``.padded`` by name: n_val_pad / n_cond_pad are the MESH-ROUNDED
-        # extents (bse_ring_comm asserts ``n_cond_pad % px == 0``), never
-        # the logical band counts; ε and ψ pad the band axis alike.
-        _ev = pad_axis(eps_v, grid_y, axis=1, fill=-PAD_EPS_GUARD_RY)
-        _ec = pad_axis(eps_c, grid_x, axis=1, fill=PAD_EPS_GUARD_RY)
-        eps_v, n_val_pad = _ev.array, _ev.padded
-        eps_c, n_cond_pad = _ec.array, _ec.padded
-        if not densify_pending:
-            psi_v_X = pad_axis(psi_v_X, grid_y, axis=1).array
-            psi_c_X = pad_axis(psi_c_X, grid_x, axis=1).array
+        # Pad tiny host ε in NumPy (zero XLA compiles) and fuse ψ padding +
+        # Y-reshard + pair amplitude M into ONE cached post-load prep JIT.
+        pad_v = (-int(eps_v_host.shape[1])) % grid_y
+        pad_c = (-int(eps_c_host.shape[1])) % grid_x
+        if pad_v:
+            eps_v_host = np.pad(eps_v_host, ((0, 0), (0, pad_v)),
+                                constant_values=-PAD_EPS_GUARD_RY)
+        if pad_c:
+            eps_c_host = np.pad(eps_c_host, ((0, 0), (0, pad_c)),
+                                constant_values=PAD_EPS_GUARD_RY)
     else:
-        n_val_pad = int(eps_v.shape[1])
-        n_cond_pad = int(eps_c.shape[1])
+        pad_v = 0
+        pad_c = 0
+    n_val_pad = int(eps_v_host.shape[1])
+    n_cond_pad = int(eps_c_host.shape[1])
     # Replicated on the mesh: a single-device ε meeting the sharded solver
     # operands would compile a reshard program per shape.
     eps_v, eps_c = (device_put_process_local(e, NamedSharding(mesh_xy, P()))
-                    for e in (eps_v, eps_c))
-    psi_v_Y = psi_c_Y = None
+                    for e in (eps_v_host, eps_c_host))
+    psi_v_Y = psi_c_Y = M = None
     if not densify_pending:
-        psi_v_Y = jax.lax.with_sharding_constraint(psi_v_X, NamedSharding(mesh_xy, P(None, None, None, "y")))
-        psi_c_Y = jax.lax.with_sharding_constraint(psi_c_X, NamedSharding(mesh_xy, P(None, None, None, "y")))
+        prep_fn = _post_load_prep_jit(mesh_xy, pad_v, pad_c, bool(coupling_legs))
+        if coupling_legs:
+            psi_v_X, psi_c_X, psi_v_Y, psi_c_Y, M = prep_fn(psi_v_X, psi_c_X)
+        else:
+            psi_c_X, psi_v_Y, M = prep_fn(psi_v_X, psi_c_X)
+            psi_v_X = None
+            psi_c_Y = None
 
     resolve_w_head_densify(                  # refuses a retired mode by name
         w_head_densify, _read_lorrax_input_quietly(input_file))
@@ -539,15 +583,6 @@ def load_bse_data_from_restart_sharded(
                 "q0_head": q0_head,
             }
 
-    # Exchange pair amplitude M(k,c,v,μ) = Σ_s conj(ψ_c) ψ_v, hoisted so the
-    # per-iteration matvec receives it instead of rebuilding it from ψ.  ONE
-    # copy in the transition layout (c on x, v on y, μ whole): 1/P per rank,
-    # and both V-term legs (encode, decode) read it locally.  Was two copies
-    # sharded on μ only (M_X μ on x, M_Y ν on y), 2·M/√P per rank.
-    M = None if densify_pending else jax.lax.with_sharding_constraint(
-        compute_pair_amplitude(psi_c_X, psi_v_X),
-        NamedSharding(mesh_xy, P(None, "x", "y", None)))
-
     data = {
         "psi_c_X": psi_c_X,
         "psi_c_Y": psi_c_Y,
@@ -582,6 +617,7 @@ def load_bse_data_from_restart_sharded(
         "q0_head": q0_head,
         "q0_head_ry": q0_head_ry,
         "w_loaded": bool(need_W),
+        "w_r_static_real": bool(need_W),
         "exchange_channel": exchange_channel,
     }
     # The bundle holds the only references: the densifier pops the coarse W

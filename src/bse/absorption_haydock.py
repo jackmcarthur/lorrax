@@ -55,7 +55,7 @@ if __name__ == "__main__":  # retired entry point: refuse before importing jax
 from runtime import bootstrap
 bootstrap()
 
-from functools import partial
+from functools import lru_cache, partial
 from pathlib import Path
 
 import jax
@@ -122,10 +122,9 @@ def haydock_recursion_block(matvec_block, d_block, n_iter, constrain=lambda x: x
     return alphas_T.T, betas_T.T, norms
 
 
-def haydock_program(mesh_xy, kgrid, n_iter, exchange_channel="singlet"):
-    """The jitted recursion ``(d_seed, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c,
-    eps_v, W_R, V_q0, M) -> (alphas, betas, norms)``: every device array an
-    argument, the stack matvec inside one ``lax.scan`` of ``n_iter`` steps."""
+@lru_cache(maxsize=16)
+def _haydock_program_cached(mesh_xy, kgrid, n_iter, exchange_channel, backend_tag):
+    del backend_tag
     sh = make_bse_shardings(mesh_xy)
     matvec_stack = build_bse_stack_matvec(mesh_xy, *kgrid, kernel="bse",
                                          exchange_channel=exchange_channel)
@@ -150,6 +149,17 @@ def haydock_program(mesh_xy, kgrid, n_iter, exchange_channel="singlet"):
             constrain=lambda x: jax.lax.with_sharding_constraint(x, sh.X))
 
     return _run
+
+
+def haydock_program(mesh_xy, kgrid, n_iter, exchange_channel="singlet"):
+    """The jitted recursion ``(d_seed, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c,
+    eps_v, W_R, V_q0, M) -> (alphas, betas, norms)``: every device array an
+    argument, the stack matvec inside one ``lax.scan`` of ``n_iter`` steps."""
+    from .bse_stack_matvec import _w_route_tag
+    kgrid_t = tuple(int(v) for v in kgrid)
+    return _haydock_program_cached(
+        mesh_xy, kgrid_t, int(n_iter), str(exchange_channel),
+        _w_route_tag(mesh_xy, kgrid_t))
 
 
 def haydock_coefficients(data, mesh_xy, d_block_np, n_iter):

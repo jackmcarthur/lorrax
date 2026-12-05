@@ -596,6 +596,45 @@ template <int NX, int NY, int NZ, int TR, int Arch, fft_direction Dir, int RSTR 
 __device__ void transform3(C* bank) {
     transform3<NX, NY, NZ, TR, Arch, Dir, RSTR>(bank, (int)threadIdx.x, (int)blockDim.x, BlockSync{});
 }
+// Fused 3-D convolution on a resident padded bank: z-inv, y-inv, optional before_x() hook (e.g.
+// cp.async wait for staged V), then per x-line in registers (x-inv -> mid(j, k, v) -> x-fwd),
+// then y-fwd, z-fwd.  Eliminates 4 of 14 shared-memory sweeps and 2 barriers relative to separate
+// transform3(inv) + mid + transform3(fwd); mathematically identical on every line.
+template <int NX, int NY, int NZ, int TR, int Arch, int RSTR = Geo<NX, NY, NZ>::RS,
+          class C, class Mid, class BeforeX, class Sync>
+__device__ void conv3_fused_x(C* bank, const Mid& mid, const BeforeX& before_x, int tid, int nthr,
+                              const Sync& sync) {
+    using G = Geo<NX, NY, NZ>;
+    axis_pass<NX, NY, NZ, TR, Arch, fft_direction::inverse, 2, RSTR>(bank, tid, nthr, sync);
+    axis_pass<NX, NY, NZ, TR, Arch, fft_direction::inverse, 1, RSTR>(bank, tid, nthr, sync);
+    before_x();
+    constexpr int n = NY * NZ;
+    int j, li;
+    for (int l = tid; l < TR * n; l += nthr) {
+        line_of<TR>(l, n, j, li);
+        C* p = bank + j * RSTR + G::plane_at(li);
+        C v[NX];
+#pragma unroll
+        for (int kx = 0; kx < NX; ++kx) v[kx] = p[kx * NY * G::ZP];
+        if constexpr (NX > 1) line_fft<NX, Arch, fft_direction::inverse>(v, 1);
+#pragma unroll
+        for (int kx = 0; kx < NX; ++kx) v[kx] = mid(j, kx * n + li, v[kx]);
+        if constexpr (NX > 1) line_fft<NX, Arch, fft_direction::forward>(v, 1);
+#pragma unroll
+        for (int kx = 0; kx < NX; ++kx) p[kx * NY * G::ZP] = v[kx];
+    }
+    sync();
+    axis_pass<NX, NY, NZ, TR, Arch, fft_direction::forward, 1, RSTR>(bank, tid, nthr, sync);
+    axis_pass<NX, NY, NZ, TR, Arch, fft_direction::forward, 2, RSTR>(bank, tid, nthr, sync);
+}
+struct NoOp {
+    __device__ __forceinline__ void operator()() const {}
+};
+template <int NX, int NY, int NZ, int TR, int Arch, int RSTR = Geo<NX, NY, NZ>::RS,
+          class C, class Mid, class Sync>
+__device__ void conv3_fused_x(C* bank, const Mid& mid, int tid, int nthr, const Sync& sync) {
+    conv3_fused_x<NX, NY, NZ, TR, Arch, RSTR>(bank, mid, NoOp{}, tid, nthr, sync);
+}
 // The (ky, kz) plane passes of a split arm's TP plane columns (column t at sm + t * PR): the z lines,
 // a barrier, the y lines, a barrier (both barriers also where an axis is 1).
 template <int NX, int NY, int NZ, int TP, int Arch, fft_direction Dir, class C>

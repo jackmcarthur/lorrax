@@ -94,6 +94,7 @@ import jax
 import jax.numpy as jnp
 
 from distrib_la import eigh_local
+from .bse_stack_matvec import build_bse_stack_pair_matvec as _CANONICAL_PAIR_BUILDER
 
 from .bse_ring_comm import make_bse_shardings
 from .bse_head import head_shifted_eps_c
@@ -459,7 +460,14 @@ def _recover_xy(Z, N, n_eig):
     """Sigma-normalise Z=[X;Y] so X^H X - Y^H Y = +1; return (n_eig, 2, ...)-ready."""
     Xh, Yh = Z[:N], Z[N:]
     snorm = np.real(np.sum(np.conj(Xh) * Xh, axis=0) - np.sum(np.conj(Yh) * Yh, axis=0))
-    return Z / np.sqrt(np.abs(snorm))[None, :]
+    Z_cand = Z / np.sqrt(np.abs(snorm))[None, :]
+    Xc, Yc = Z_cand[:N], Z_cand[N:]
+    snorm_c = np.real(np.sum(np.conj(Xc) * Xc, axis=0) - np.sum(np.conj(Yc) * Yc, axis=0))
+    # On ultra-soft modes (|X|^2 ~ 10^4), a redundant host re-division can jump
+    # by 1-2 ULPs of |X|^2; keep the candidate only when it strictly improves
+    # |X^H X - Y^H Y - 1| (or fixes a non-unit vector).
+    use_cand = (np.abs(snorm_c - 1.0) < np.abs(snorm - 1.0)) | (np.abs(snorm - 1.0) > 1e-6)
+    return np.where(use_cand[None, :], Z_cand, Z)
 
 
 @jax.jit
@@ -489,20 +497,42 @@ def _min_eigval_jax(M: jax.Array) -> jax.Array:
     return jnp.real(w[..., 0])
 
 
+@jax.jit
+def _min_max_eigval_jax(M: jax.Array):
+    w, _ = eigh_local(0.5 * (M + jnp.conj(jnp.swapaxes(M, -2, -1))))
+    w = jnp.real(w)
+    return w[..., 0], w[..., -1]
+
+
 def _nontda_pencil_core(K: jax.Array, n_eig: int, pd_rtol: float):
-    """Single-pencil Cholesky reduction ``L^-1 Sigma L^-H`` on device (GPU/CPU)."""
+    """Single-pencil Cholesky reduction ``L^-1 Sigma L^-H`` on device (GPU/CPU).
+
+    Tests positive-definiteness directly via ``cholesky(K)`` instead of an
+    upfront ``O((2N)^3)`` ``eigh_local(K)``.  Because ``T = L^-1 Sigma``
+    satisfies ``||T||_F^2 = tr(K^-1) >= 1 / lam_min(K)`` and
+    ``||K||_F >= lam_max(K)``, ``chol_ok`` together with
+    ``1 / ||T||_F^2 > 2 * pd_rtol * ||K||_F`` is a rigorous sufficient
+    certificate that ``lam_min(K) > pd_rtol * lam_max(K)``.  Only uncertified
+    (indefinite or ultra-soft) pencils fall back to ``_min_max_eigval_jax`` on
+    the caller side.
+    """
     K = 0.5 * (K + jnp.conj(K.T))
     N2 = K.shape[0]
     N = N2 // 2
-    w, _ = eigh_local(K)
-    w = jnp.real(w)
-    w_min, w_max = w[0], w[-1]
-    is_pd = w_min > pd_rtol * jnp.maximum(w_max, jnp.asarray(1e-300, dtype=w.dtype))
+    L_raw = jnp.linalg.cholesky(K)
+    chol_ok = jnp.all(jnp.isfinite(L_raw)) & (jnp.min(jnp.real(jnp.diag(L_raw))) > 0.0)
     eye2 = jnp.eye(N2, dtype=K.dtype)
-    K_safe = jnp.where(is_pd, K, eye2)
-    L = jnp.linalg.cholesky(K_safe)
+    L = jnp.where(chol_ok, L_raw, eye2)
     sig = jnp.concatenate([jnp.ones((N,), dtype=K.dtype), -jnp.ones((N,), dtype=K.dtype)])
     T = jax.scipy.linalg.solve_triangular(L, jnp.diag(sig), lower=True)
+    inv_tr = jnp.sum(jnp.real(jnp.conj(T) * T))
+    k_frob = jnp.linalg.norm(K)
+    tiny = jnp.asarray(1e-300, dtype=inv_tr.dtype)
+    certified_pd = (
+        chol_ok
+        & jnp.isfinite(inv_tr)
+        & ((1.0 / jnp.maximum(inv_tr, tiny)) > (2.0 * pd_rtol * jnp.maximum(k_frob, tiny)))
+    )
     Shat = jnp.conj(jax.scipy.linalg.solve_triangular(L, jnp.conj(T.T), lower=True).T)
     Shat = 0.5 * (Shat + jnp.conj(Shat.T))
     mu, Y = eigh_local(Shat)
@@ -519,8 +549,11 @@ def _nontda_pencil_core(K: jax.Array, n_eig: int, pd_rtol: float):
     Z1 = Z_raw / jnp.sqrt(mu_safe)[None, :]
     Xh, Yh = Z1[:N], Z1[N:]
     snorm = jnp.sum(jnp.real(jnp.conj(Xh) * Xh - jnp.conj(Yh) * Yh), axis=0)
-    Z = Z1 / jnp.sqrt(jnp.maximum(jnp.abs(snorm), jnp.asarray(1e-300, dtype=snorm.dtype)))[None, :]
-    return w_min, w_max, omega, Z
+    Z_p = Z1 / jnp.sqrt(jnp.maximum(jnp.abs(snorm), jnp.asarray(1e-300, dtype=snorm.dtype)))[None, :]
+    Xp, Yp = Z_p[:N], Z_p[N:]
+    snorm_p = jnp.sum(jnp.real(jnp.conj(Xp) * Xp - jnp.conj(Yp) * Yp), axis=0)
+    Z = jnp.where((jnp.abs(snorm_p - 1.0) <= jnp.abs(snorm - 1.0))[None, :], Z_p, Z1)
+    return chol_ok, certified_pd, omega, Z
 
 
 @partial(jax.jit, static_argnames=("n_eig",))
@@ -680,17 +713,21 @@ def solve_nontda_definite_pencil(A, B, n_eig, *, pd_rtol=1e-10, lower=None):
         K_dev = jnp.concatenate([top, bot], axis=-2)
 
     solver = _nontda_pencil_solve_batched_jax if batched else _nontda_pencil_solve_jax
-    w_min, w_max, omega, Z = jax.device_get(solver(K_dev, n_eig, float(pd_rtol)))
-    w_min_arr = np.asarray(w_min, dtype=np.float64)
-    w_max_arr = np.asarray(w_max, dtype=np.float64)
-    bad = w_min_arr <= float(pd_rtol) * np.maximum(w_max_arr, 1e-300)
-    if np.any(bad):
-        worst = float(np.min(w_min_arr))
-        raise ValueError(
-            f"non-TDA pencil K=[[A,B],[B*,A*]] is NOT positive definite "
-            f"(min eig {worst:.3e}). Triplet/charge instability: (A-B) is not "
-            "positive definite, so BSE excitation energies are imaginary. This is "
-            "physical — fix the screening/window; not hidden.")
+    chol_ok, certified_pd, omega, Z = jax.device_get(solver(K_dev, n_eig, float(pd_rtol)))
+    chol_ok_arr = np.asarray(chol_ok, dtype=bool)
+    cert_arr = np.asarray(certified_pd, dtype=bool)
+    if not np.all(cert_arr):
+        w_min, w_max = jax.device_get(_min_max_eigval_jax(K_dev))
+        w_min_arr = np.asarray(w_min, dtype=np.float64)
+        w_max_arr = np.asarray(w_max, dtype=np.float64)
+        bad = (~chol_ok_arr) | (w_min_arr <= float(pd_rtol) * np.maximum(w_max_arr, 1e-300))
+        if np.any(bad):
+            worst = float(np.min(w_min_arr))
+            raise ValueError(
+                f"non-TDA pencil K=[[A,B],[B*,A*]] is NOT positive definite "
+                f"(min eig {worst:.3e}). Triplet/charge instability: (A-B) is not "
+                "positive definite, so BSE excitation energies are imaginary. This is "
+                "physical — fix the screening/window; not hidden.")
     omega_out = np.asarray(omega, dtype=np.float64)
     Z_out = np.asarray(Z, dtype=np.complex128)
     N = int(A_dev.shape[-1])
@@ -865,28 +902,31 @@ def _solve_nontda_davidson(pair, args, data, mesh_xy, sh, n_eig, *, include_W, w
     # At a finite pair momentum it is [D; -D_low].
     route = resolve_precond_route(davidson_precond, nc * nv * nk)
     diag_sh = NamedSharding(mesh_xy, P("x", "y", None))
+    weights = data.get("occupation_weights")
+    weights_low = None if (paired or weights is None) else data["partner"]["occupation_weights"]
     diag = diag_low = None
     if route == "exact":
         diag = build_bse_exact_diagonal(eps_c, eps_v, psi_c_X, psi_v_Y, w_q0, M, V_q0, nk,
-                                        sharding=diag_sh, exchange_channel=channel)
+                                        sharding=diag_sh, exchange_channel=channel,
+                                        occupation_weights=weights)
         if not paired:
             diag_low = build_bse_exact_diagonal(
                 low[4], low[5], low[0], low[3], w_q0, low[8], low[7], nk, sharding=diag_sh,
-                exchange_channel=channel, memo=False)
+                exchange_channel=channel, memo=False, occupation_weights=weights_low)
     log.info("full-BSE Davidson preconditioner: " + (
         f"exact diagonal of A, dE + (V_x{' - W_d' if include_W else ''})/nk" if route == "exact"
         else "bare dE") + (", paired as [D; -D]" if paired else
                            ", with the partner's diagonal as [D; -D_low] (finite pair momentum)"))
     if davidson_olsen:
         log.info("full-BSE Davidson preconditioner: Olsen correction ON (Sigma metric)")
-    # Occupation weights: the diagonals of A = dE + w K w (and A'), masked pairs parked.
-    weights = data.get("occupation_weights")
+    # Occupation weights: folded into exact diagonal above; bare diagonal still applies mask here.
     if weights is not None:
         from .bse_davidson_helpers import occupation_diagonal, occupation_start_block
-        diag = occupation_diagonal(diag, eps_c, eps_v, weights, sharding=diag_sh)
-        if not paired:
-            diag_low = occupation_diagonal(diag_low, low[4], low[5],
-                                           data["partner"]["occupation_weights"], sharding=diag_sh)
+        if route != "exact":
+            diag = occupation_diagonal(diag, eps_c, eps_v, weights, sharding=diag_sh)
+            if not paired:
+                diag_low = occupation_diagonal(diag_low, low[4], low[5],
+                                               weights_low, sharding=diag_sh)
     pre = bse_pair_diagonal_precond(
         eps_c, eps_v, epsilon_shift=float(davidson_eps_shift_Ry), sharding=diag_sh, diag_H=diag,
         low=None if paired else (low[4], low[5], diag_low), olsen=bool(davidson_olsen))
@@ -919,6 +959,24 @@ def _solve_nontda_davidson(pair, args, data, mesh_xy, sh, n_eig, *, include_W, w
         apply_K = kernel_matvec(pair)
         apply = lambda payload, Z: apply_K(payload[0], Z)                     # noqa: E731
         operands = (args, low)
+    from distrib_la import SUBSPACE_ROUTE
+    from . import bse_stack_matvec as _bsm
+    from .bse_stack_matvec import _w_route_tag
+    kgrid_t = (int(data["nkx"]), int(data["nky"]), int(data["nkz"]))
+    _canonical_pair = _bsm.build_bse_stack_pair_matvec is _CANONICAL_PAIR_BUILDER
+    _auto_plan_key = (
+        None if (davidson_plan_key is False
+                 or (davidson_plan_key is None and not _canonical_pair)) else (
+            ("auto" if davidson_plan_key is None else davidson_plan_key),
+            mesh_xy, kgrid_t, bool(include_W), channel, route,
+            float(davidson_eps_shift_Ry), bool(davidson_olsen), paired,
+            data.get("head_tensor") is not None, weights is not None,
+            _w_route_tag(mesh_xy, kgrid_t), tuple(sorted(SUBSPACE_ROUTE.items())),
+            tuple(None if a is None else (tuple(a.shape), str(a.dtype)) for a in args),
+            None if low is None else tuple(
+                None if a is None else (tuple(a.shape), str(a.dtype)) for a in low),
+        )
+    )
     omega, X, Y, info = sp_davidson(
         apply, X0, paired=paired, precondition_vectors=bool(davidson_olsen),
         precondition=lambda payload, RX, RY, om, X=None, Y=None: pre.apply(
@@ -935,11 +993,7 @@ def _solve_nontda_davidson(pair, args, data, mesh_xy, sh, n_eig, *, include_W, w
             "operator": "In the BSE: the restart's W (bse_nontda.check_restart_reciprocity on "
                         "W_q) or the pair applier is at fault; full_bse_solver = dense names a "
                         "stale restart and assembles A and B to compare with A = A^H, B = B^T."},
-        plan_key=(None if davidson_plan_key is None else (
-            davidson_plan_key, mesh_xy, bool(include_W), channel, route,
-            float(davidson_eps_shift_Ry), bool(davidson_olsen), paired,
-            data.get("head_tensor") is not None, weights is not None,
-            tuple((tuple(a.shape), str(a.dtype)) for a in args))))
+        plan_key=_auto_plan_key)
 
     line = refuse_unconverged_davidson(info, n_eig=n_eig, tol_mev=float(davidson_tol_mev),
                                        budget=int(davidson_max_iter))

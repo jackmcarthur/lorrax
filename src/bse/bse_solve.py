@@ -28,6 +28,7 @@ log = get_logger(__name__)
 
 
 from common.units import RYD_TO_EV
+from .bse_stack_matvec import build_bse_stack_matvec as _CANONICAL_TDA_BUILDER
 
 #: The Davidson residual tolerance of the default lowest-N solve, meV.
 DAVIDSON_TOL_MEV = 0.01
@@ -342,7 +343,8 @@ def solve_bse_sharded(
             _diag_H = build_bse_exact_diagonal(
                 eps_c, eps_v, psi_c_X, psi_v_Y, _W_q0, M, V_q0,
                 nk, sharding=NamedSharding(mesh_xy, P("x", "y", None)),
-                exchange_channel=data.get("exchange_channel", "singlet"))
+                exchange_channel=data.get("exchange_channel", "singlet"),
+                occupation_weights=occupation_weights)
             _sec_diag.watch(_diag_H)
         _memoised = exact_diagonal_memo_stats()["hits"] > _memo_before
         log.info(f"Davidson preconditioner: EXACT diag(H) "
@@ -350,13 +352,13 @@ def solve_bse_sharded(
                  f"{'from memo (same payload)' if _memoised else 'assembled'}")
     else:
         log.info("Davidson preconditioner: bare dE")
+        if occupation_weights is not None:
+            # Bare dE with finite-T/metallic occupations: masked pairs parked far above roots.
+            from .bse_davidson_helpers import occupation_diagonal
+            _diag_H = occupation_diagonal(None, eps_c, eps_v, occupation_weights,
+                                          sharding=NamedSharding(mesh_xy, P("x", "y", None)))
     if davidson_olsen:
         log.info("Davidson preconditioner: Olsen correction ON")
-    if occupation_weights is not None:
-        # The diagonal of A = dE + w K w; masked pairs parked far above the roots.
-        from .bse_davidson_helpers import occupation_diagonal
-        _diag_H = occupation_diagonal(_diag_H, eps_c, eps_v, occupation_weights,
-                                      sharding=NamedSharding(mesh_xy, P("x", "y", None)))
 
     precond_fn = bse_diagonal_precond(
         eps_c, eps_v, sharding=NamedSharding(mesh_xy, P("x", "y", None)),
@@ -396,16 +398,37 @@ def solve_bse_sharded(
                 f" (locked at {float(davidson_margin_tol_Ry) * RY_TO_MEV:g} meV)") + ", "
              f"m_max={m_max_warm}, storing 2*m_max = {2 * m_max_warm} trial vectors")
     _price_davidson_basis(m_max_warm, X0, mesh_xy)
-    eigenvalues, eigenvectors = davidson(
-        apply_H, n_eig=n_solve, n_converge=n_eig, precond_fn=apply_precond, X0=X0,
-        # A caller that solves many same-shape payloads (exciton_bands, one per
-        # Q) names the run; the key adds everything the two programs close over.
-        plan_key=(None if davidson_plan_key is None else (
-            davidson_plan_key, mesh_xy, bool(include_W), head_tensor is not None,
+    from . import bse_stack_matvec as _bsm
+    _canonical_builder = _bsm.build_bse_stack_matvec is _CANONICAL_TDA_BUILDER
+    if davidson_plan_key is False or (davidson_plan_key is None and not _canonical_builder):
+        _plan_key = None
+    else:
+        from distrib_la import SUBSPACE_ROUTE
+        from .bse_stack_matvec import _w_route_tag
+        _op_sig = tuple(
+            (tuple(a.shape), str(a.dtype)) if a is not None else None
+            for a in operator_data
+        )
+        _plan_key = (
+            "bse_tda_auto" if davidson_plan_key is None else davidson_plan_key,
+            mesh_xy,
+            (int(nkx), int(nky), int(nkz)),
+            _w_route_tag(mesh_xy, (nkx, nky, nkz)),
+            tuple(sorted(SUBSPACE_ROUTE.items())),
+            bool(include_W),
+            head_tensor is not None,
             occupation_weights is not None,
             data.get("exchange_channel", "singlet"),
-            davidson_precond, bool(davidson_olsen), float(davidson_eps_shift_Ry),
-            tuple((tuple(a.shape), str(a.dtype)) for a in operator_data))),
+            davidson_precond,
+            bool(davidson_olsen),
+            float(davidson_eps_shift_Ry),
+            _op_sig,
+        )
+    eigenvalues, eigenvectors = davidson(
+        apply_H, n_eig=n_solve, n_converge=n_eig, precond_fn=apply_precond, X0=X0,
+        # Auto structural plan_key reuses the compiled DavidsonPlan across same-shape
+        # solves (0 ms re-trace); pass davidson_plan_key=False to opt out explicitly.
+        plan_key=_plan_key,
         data=solver_data,
         m_max=m_max_warm,
         max_iter=max_iter, tol=float(davidson_tol_Ry),

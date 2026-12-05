@@ -141,16 +141,18 @@ _REAL_W_R_TOL = 1.0e-12
 
 
 @lru_cache(maxsize=8)
-def _w_r_imag_ratio_fn(mesh_xy: Mesh):
-    """Cached sharded reduction returning ``(max|Im(W_R)|, max|W_R|)`` across the mesh."""
+def _w_r_is_real_fn(mesh_xy: Mesh, tol: float):
+    """Cached sharded reduction returning a single boolean ``max|Im(W_R)| < tol * max|W_R|``."""
     def _local(w):
         mi = jnp.max(jnp.abs(jnp.imag(w)))
         ma = jnp.max(jnp.abs(w))
-        return lax.pmax(mi, ("x", "y")), lax.pmax(ma, ("x", "y"))
+        mi = lax.pmax(mi, ("x", "y"))
+        ma = lax.pmax(ma, ("x", "y"))
+        return (ma == 0.0) | (mi < tol * ma)
     return jax.jit(
         _shard_map_fn(_local, mesh=mesh_xy,
                       in_specs=(P("x", "y", None, None, None),),
-                      out_specs=(P(), P()), check_vma=False))
+                      out_specs=P(), check_vma=False))
 
 
 @lru_cache(maxsize=8)
@@ -173,10 +175,8 @@ def maybe_real_w_r(W_R, mesh_xy: Mesh, *, tol: float = _REAL_W_R_TOL):
     """
     if jnp.dtype(W_R.dtype) != jnp.dtype(jnp.complex128):
         return W_R
-    max_im, max_abs = _w_r_imag_ratio_fn(mesh_xy)(W_R)
-    mi = float(gather_to_host(max_im))
-    ma = float(gather_to_host(max_abs))
-    if ma == 0.0 or mi < float(tol) * ma:
+    is_real = _w_r_is_real_fn(mesh_xy, float(tol))(W_R)
+    if bool(gather_to_host(is_real)):
         return _w_r_to_real_fn(mesh_xy)(W_R)
     return W_R
 
@@ -483,6 +483,15 @@ def _make_outer_router(mesh_xy, kgrid):
             built["conv"] = make_local_kconv_klead_outer(mesh_xy, kgrid, norm="ortho")
         return built["conv"]
     return route
+
+
+def _w_route_tag(mesh_xy: Mesh, kgrid) -> tuple:
+    """Hashable cache tag capturing the active k-convolution backend and native-outer route."""
+    from ffi.gate import mesh_ffi_platform
+    kg = tuple(int(v) for v in kgrid)
+    backend = kconv_backend(mesh_xy, kg)
+    plat = mesh_ffi_platform(mesh_xy)
+    return (backend, plat, klead_outer_refusal(mesh_xy, kg))
 
 
 def _w_route(route, rank, mesh_xy, kgrid, n_c, *, operand_dtypes):
@@ -841,6 +850,17 @@ def _blocked_w_term(plan, W_R, w_layout, *, route_name: str, rank: int,
             single_block = block_AB if coupling else block_A
 
         def _eval_block_outer_or_xla(xs_batch, mu_i, nu_j, W_ij):
+            # Zero-lax.scan fast path for single-trial batches (cuts trace/compile bloat on small-tier tails).
+            if int(xs_batch[0].shape[0]) == 1:
+                if route_name == "outer" and not coupling:
+                    X_0 = xs_batch[0][0]
+                    if n_v <= n_c:
+                        L_b = jnp.einsum("kctM,cvk->ktMv", mu_i[0], X_0)
+                        return _rank_partial(_decode_tm(conv(L_b, nu_j[0], W_ij, conj_r=True), mu_i[0]))[None]
+                    R_b = jnp.einsum("kvsN,cvk->kcsN", jnp.conj(nu_j[0]), X_0)
+                    return _rank_partial(_decode_tm(conv(jnp.moveaxis(mu_i[0], 1, -1), R_b, W_ij, conj_r=False), mu_i[0]))[None]
+                xs_0 = tuple(a[0] for a in xs_batch)
+                return _rank_partial(single_block(xs_0, mu_i, nu_j, W_ij))[None]
             if route_name == "outer" and not coupling:
                 # Hoist the trial-invariant leg out of the trial scan.
                 if n_v <= n_c:

@@ -228,7 +228,10 @@ using rtc::DriverApi;
 using rtc::driver_api;
 using rtc::err_string;
 
-struct Built { CUfunction fn = nullptr; int smem = 0, minb = 1, sms = 0, l2_bytes = 0; };
+struct Built {
+    CUfunction fn = nullptr;
+    int smem = 0, minb = 1, sms = 0, l2_bytes = 0, threads = kThreads, reg_mode = 0, bt_reg = 1;
+};
 using Key = std::tuple<CUcontext, int, int, int, int, int, int>;   // ctx, nkx, nky, nkz, K, fma, vreal
 static std::mutex g_mu;
 static std::map<Key, Built> g_cache;
@@ -470,7 +473,7 @@ struct __align__(16) lrx_c2 { double x, y; };
 #include "kbox_stage.cuh"
 
 struct DecodeGeo {
-    long long na, nxb, nb, nyb, mx, my, nc;
+    long long na, nxb, nxh, nb, nyb, mx, my, nc;
     long long pairs, items, per, combos;
     long long bt, t_groups, work, ngrp, n_chunks, chunk_pairs;
     long long l_stride, r_stride, a_stride;
@@ -487,7 +490,10 @@ static_assert(LRX_THREADS == 512, "two groups of 8 warps");
 using GK = lrx_kbox::Geo<NX, NY, NZ>;
 
 // Named barriers: 0 is __syncthreads; 1, 2 the groups; the rest the hand-off (512 threads).
-constexpr int BAR_G = 1, BAR_FULL = 3, BAR_EMPTY = 5, BAR_VREADY = 7, BAR_GO = 8;
+constexpr int BAR_G = 1, BAR_FULL = 3, BAR_EMPTY = 5, BAR_GO = 8;
+#if LRX_VSTAGE
+constexpr int BAR_VREADY = 7;
+#endif
 __device__ __forceinline__ void bar_sync(int id, int n) {
     asm volatile("bar.sync %0, %1;\n" ::"r"(id), "r"(n) : "memory");
 }
@@ -509,10 +515,18 @@ __device__ __forceinline__ lrx_c2 lrx_vmul(lrx_c2 a, double b) {
     lrx_c2 z = {a.x * b, a.y * b};
     return z;
 }
+__device__ __forceinline__ double lrx_vzero() { return 0.0; }
+__device__ __forceinline__ double lrx_vldg(const double* p) { return __ldg(p); }
 #else
 using lrx_v_t = lrx_c2;
 __device__ __forceinline__ lrx_c2 lrx_vmul(lrx_c2 a, lrx_c2 b) {
     return lrx_mul(a, b);
+}
+__device__ __forceinline__ lrx_c2 lrx_vzero() { lrx_c2 z = {0.0, 0.0}; return z; }
+__device__ __forceinline__ lrx_c2 lrx_vldg(const lrx_c2* p) {
+    const double2 v = __ldg(reinterpret_cast<const double2*>(p));
+    lrx_c2 z = {v.x, v.y};
+    return z;
 }
 #endif
 #if LRX_FMA
@@ -538,11 +552,9 @@ __device__ __forceinline__ void lrx_dmma(double& d0, double& d1, double a, doubl
 __device__ __forceinline__ int fperm(int x) { return 3 * (x & 1) + 4 * ((x >> 1) & 1); }
 __device__ __forceinline__ int pcol(int x, int y) { return x * 8 + (y ^ fperm(x)); }
 
-// Load: bank[pcol(x, y), k] = T[k, a, 8 xb + x, b, 8 yb + y] = sum_K L R on the tensor cores, K
-// chunks in order (re and im interleaved, each accumulator's order that of the U arm).  The
-// group's warps take k = wl, wl + GW, ..., two k in flight (measured: 1 and 4 in flight 3% slower).
+// Load: bank[pcol(x, y), k] = T[k, a, 8 xb + x, b, 8 yb + y] = sum_K L R on the tensor cores.
 __device__ __forceinline__ void load_t(lrx_c2* bank, const double2* lb, const double2* rb, int wl, int gr,
-                                       int tg) {
+                                       int tk) {
 #pragma unroll 2
     for (int k = wl; k < NK; k += GW) {
         double re0 = 0.0, re1 = 0.0, im0 = 0.0, im1 = 0.0;
@@ -562,13 +574,13 @@ __device__ __forceinline__ void load_t(lrx_c2* bank, const double2* lb, const do
         }
         lrx_c2 v0, v1;
         v0.x = re0; v0.y = im0; v1.x = re1; v1.y = im1;
-        bank[pcol(gr, 2 * tg) * GK::RS + GK::at(k)] = v0;
-        bank[pcol(gr, 2 * tg + 1) * GK::RS + GK::at(k)] = v1;
+        bank[pcol(gr, 2 * tk) * GK::RS + GK::at(k)] = v0;
+        bank[pcol(gr, 2 * tk + 1) * GK::RS + GK::at(k)] = v1;
     }
 }
 
 #if LRX_VSTAGE
-// cp.async of the (xb, yb) V tile into vs[j * NK + k], bank column order; padded cells skipped.
+// cp.async of the (xb, yb) V tile into vs[j * NK + k], bank column order; padded cells zeroed.
 __device__ __forceinline__ void stage_v(lrx_v_t* vs, const lrx_v_t* __restrict__ V, int xb, int yb,
                                         const DecodeGeo& g, int tid) {
     const int x0 = xb * 8, y0 = yb * 8;
@@ -579,75 +591,70 @@ __device__ __forceinline__ void stage_v(lrx_v_t* vs, const lrx_v_t* __restrict__
         if (x < xlim && y < ylim)
             lrx_kbox::cp_async<static_cast<int>(sizeof(lrx_v_t))>(
                 vs + o, vb + (unsigned)((x * (int)g.my + y) * NK + k));
+        else
+            vs[o] = lrx_vzero();
     }
     lrx_kbox::cp_async_commit();
 }
-// Mid: mode 2's KernMid product with the staged tile.
-__device__ __forceinline__ void mid_staged(lrx_c2* bank, const lrx_v_t* vs, int xlim, int ylim, int tid) {
-    for (int i = tid; i < TR * NK; i += GT) {
-        const int k = i % NK, j = i / NK, x = j >> 3, y = (j & 7) ^ fperm(x);
-        if (x < xlim && y < ylim) {
-            lrx_c2* e = bank + j * GK::RS + GK::at(k);
-            *e = lrx_vmul(*e, vs[i]);
-        }
-    }
-}
 #endif
-// Mid: mode 2's KernMid product with V[x, y, k] read from L2 (k fastest: a warp reads 512
-// contiguous bytes for c128, 256 for f64), MLP loads in flight per thread before the products.
-constexpr int MLP = 8;
-__device__ __forceinline__ void mid_l2(lrx_c2* bank, const lrx_v_t* __restrict__ V, int xb, int yb, int xlim,
-                                       int ylim, const DecodeGeo& g, int tid) {
-#if LRX_VREAL
-    const double* vb = V + ((long long)xb * 8 * g.my + yb * 8) * NK;
-#else
-    const double2* vb = reinterpret_cast<const double2*>(V + ((long long)xb * 8 * g.my + yb * 8) * NK);
-#endif
-    const int my = (int)g.my;
-    for (int i0 = tid; i0 < TR * NK; i0 += GT * MLP) {
-#if LRX_VREAL
-        double vv[MLP];
-#else
-        double2 vv[MLP];
-#endif
-#pragma unroll
-        for (int u = 0; u < MLP; ++u) {
-            const int i = i0 + u * GT, k = i % NK, j = i / NK, x = j >> 3, y = (j & 7) ^ fperm(x);
-#if LRX_VREAL
-            vv[u] = (i < TR * NK && x < xlim && y < ylim) ? __ldg(vb + (unsigned)((x * my + y) * NK + k)) : 0.0;
-#else
-            vv[u] = (i < TR * NK && x < xlim && y < ylim) ? __ldg(vb + (unsigned)((x * my + y) * NK + k))
-                                                          : make_double2(0.0, 0.0);
-#endif
-        }
-#pragma unroll
-        for (int u = 0; u < MLP; ++u) {
-            const int i = i0 + u * GT, k = i % NK, j = i / NK, x = j >> 3, y = (j & 7) ^ fperm(x);
-            if (i < TR * NK && x < xlim && y < ylim) {
-                lrx_c2* e = bank + j * GK::RS + GK::at(k);
-#if LRX_VREAL
-                *e = lrx_vmul(*e, vv[u]);
-#else
-                lrx_c2 v; v.x = vv[u].x; v.y = vv[u].y;
-                *e = lrx_mul(*e, v);
-#endif
-            }
-        }
-    }
-}
 
-// Decode: A[k, c, nu] += conj(Pc[k, c, a, 8 xb + mu]) U[k, mu, nu] for this warp's k (the one-group
-// kernel's owner map, k = warp + kk NWARP); per accumulator the sums run mu-chunk (h) in order,
-// re: Pr Ur then Pi Ui, im: Pr Ui then -Pi Ur.
+struct MidL2 {
+    const lrx_v_t* vb;
+    int my, xlim, ylim;
+    __device__ __forceinline__ lrx_c2 operator()(int j, int k, lrx_c2 val) const {
+        const int x = j >> 3, y = (j & 7) ^ fperm(x);
+        if (x < xlim && y < ylim)
+            return lrx_vmul(val, lrx_vldg(vb + (unsigned)((x * my + y) * NK + k)));
+        return val;
+    }
+};
+#if LRX_VSTAGE
+struct MidStaged {
+    const lrx_v_t* vs;
+    int xlim, ylim;
+    __device__ __forceinline__ lrx_c2 operator()(int j, int k, lrx_c2 val) const {
+        const int x = j >> 3, y = (j & 7) ^ fperm(x);
+        return (x < xlim && y < ylim) ? lrx_vmul(val, vs[j * NK + k]) : val;
+    }
+};
+struct MidStagedOrL2 {
+    const lrx_v_t* vs;
+    const lrx_v_t* vb;
+    int my, xlim, ylim;
+    bool use_staged;
+    __device__ __forceinline__ lrx_c2 operator()(int j, int k, lrx_c2 val) const {
+        const int x = j >> 3, y = (j & 7) ^ fperm(x);
+        if (x < xlim && y < ylim) {
+            if (use_staged) return lrx_vmul(val, vs[j * NK + k]);
+            return lrx_vmul(val, lrx_vldg(vb + (unsigned)((x * my + y) * NK + k)));
+        }
+        return val;
+    }
+};
+struct WaitVGrp0 {
+    GroupSync gsync;
+    bool two;
+    __device__ __forceinline__ void operator()() const {
+        lrx_kbox::cp_async_wait_all();
+        gsync();
+        if (two) bar_arrive(BAR_VREADY, LRX_THREADS);
+    }
+};
+struct WaitVGrp1 {
+    __device__ __forceinline__ void operator()() const { bar_sync(BAR_VREADY, LRX_THREADS); }
+};
+#endif
+
+// Decode: A[k, c, nu] += conj(Pc[k, c, a, 8 xb + mu]) U[k, mu, nu] for this warp's k.
 __device__ __forceinline__ void decode_bank(double (&acc)[KW][MB][4], const lrx_c2* bank, const double2* pb,
-                                            int warp, int gr, int tg) {
+                                            int warp, int gr, int tk) {
 #pragma unroll
     for (int kk = 0; kk < KW; ++kk) {
         const int k = warp + kk * NWARP;
         if (k < NK) {
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
-                const lrx_c2 ub = bank[pcol(4 * h + tg, gr) * GK::RS + GK::at(k)];
+                const lrx_c2 ub = bank[pcol(4 * h + tk, gr) * GK::RS + GK::at(k)];
                 double2 pc[MB];
 #pragma unroll
                 for (int mb = 0; mb < MB; ++mb) pc[mb] = __ldg(pb + (unsigned)(((k * MB + mb) * 2 + h) * 32));
@@ -672,7 +679,7 @@ extern "C" __global__ void __launch_bounds__(LRX_THREADS, 1) lrx_kconv_outer_dec
     __shared__ int last;
     using namespace cufftdx;
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    const int gr = lane >> 2, tg = lane & 3;
+    const int gr = lane >> 2, tk = lane & 3;
     const int grp = warp / GW, wl = warp % GW, gtid = threadIdx.x % GT;
     lrx_c2* const bank0 = smem;
     lrx_c2* const bank1 = smem + TR * GK::RS;
@@ -683,21 +690,28 @@ extern "C" __global__ void __launch_bounds__(LRX_THREADS, 1) lrx_kconv_outer_dec
     const double2* L2 = reinterpret_cast<const double2*>(Lr) + lane;
     const double2* R2 = reinterpret_cast<const double2*>(Rr) + lane;
     const double2* P2 = reinterpret_cast<const double2*>(Pcr) + lane;
-    const int nb = (int)g.nb, na = (int)g.na, items = (int)g.items;
+    const int nb = (int)g.nb, na = (int)g.na, nyb = (int)g.nyb, items = (int)g.items;
     const int ngrp = (int)g.ngrp, n_chunks = (int)g.n_chunks, c_pairs = (int)g.chunk_pairs, bt = (int)g.bt;
-    const int t_groups = (int)g.t_groups, n_combos = (int)g.combos, n_work = (int)g.work;
+    const int t_groups = (int)g.t_groups, n_work = (int)g.work, my = (int)g.my;
+    const int nt_b = nb * t_groups, per_ph = nyb * nt_b;
     double acc[KW][MB][4];
 #pragma unroll
     for (int kk = 0; kk < KW; ++kk)
 #pragma unroll
         for (int mb = 0; mb < MB; ++mb) acc[kk][mb][0] = acc[kk][mb][1] = acc[kk][mb][2] = acc[kk][mb][3] = 0.0;
     for (int blk = blockIdx.x; blk < n_work; blk += gridDim.x) {
-        const int tgrp = blk / n_combos, c = blk - tgrp * n_combos;
+        // ph outer, yb middle, (b, tgrp) inner: concurrent SMs share one yb slice of W_R in L2.
+        const int ph = blk / per_ph;
+        const int rem = blk - ph * per_ph;
+        const int yb = rem / nt_b;
+        const int rem2 = rem - yb * nt_b;
+        const int b = rem2 / t_groups;
+        const int tgrp = rem2 - b * t_groups;
+        const int it = yb * nb + b;
+        const int c = ph * items + it;
         const int t_beg = (tgrp * bt) / t_groups, t_end = ((tgrp + 1) * bt) / t_groups;
-        const int ph = c / items, it = c % items;
-        const int b = it % nb, yb = it / nb;
         const int p0_ph = ph * (int)g.per, p1_ph = min((int)g.pairs, p0_ph + (int)g.per);
-        const int ylim = min(8, (int)g.my - yb * 8);
+        const int ylim = min(8, my - yb * 8);
         for (int ch = 0; ch < n_chunks; ++ch) {
             const int p0 = p0_ph + ch * c_pairs;
             if (p0 >= p1_ph) break;
@@ -708,11 +722,11 @@ extern "C" __global__ void __launch_bounds__(LRX_THREADS, 1) lrx_kconv_outer_dec
             for (int t = t_beg; t < t_end; ++t) {
                 const double2* L2t = L2 + (long long)t * g.l_stride;
                 const double2* R2t = R2 + (long long)t * g.r_stride;
-                const double2* rb = R2t + (unsigned)(b * (int)g.nyb + yb) * (unsigned)(NK * H * 32);
+                const double2* rb = R2t + (unsigned)(b * nyb + yb) * (unsigned)(NK * H * 32);
                 for (int s = 0; s < nstep; ++s) {
                     const int pa = p0 + 2 * s, pb_ = pa + 1;
-                    const bool two = pb_ < p1;                       // this step has group 1's pair
-                    const bool two_next = pa + 3 < p1;               // the next step has group 1's pair
+                    const bool two = pb_ < p1;
+                    const bool two_next = pa + 3 < p1;
                     const int aA = pa % na, xA = pa / na;
                     const double2* pcA = P2 + (unsigned)(aA * (int)g.nxb + xA) * (unsigned)(NK * MB * 64);
                     if (grp == 0) {
@@ -720,28 +734,25 @@ extern "C" __global__ void __launch_bounds__(LRX_THREADS, 1) lrx_kconv_outer_dec
 #if LRX_VSTAGE
                         stage_v(vs, V, xA, yb, g, gtid);
 #endif
-                        load_t(bank0, L2t + (unsigned)(aA * (int)g.nxb + xA) * (unsigned)(NK * H * 32), rb, wl, gr, tg);
+                        load_t(bank0, L2t + (unsigned)(aA * (int)g.nxb + xA) * (unsigned)(NK * H * 32), rb, wl, gr, tk);
                         gsync();
                         if (s == 0 && two) bar_arrive(BAR_GO, LRX_THREADS);
-                        lrx_kbox::transform3<NX, NY, NZ, TR, LRX_SM, fft_direction::inverse>(bank0, gtid, GT, gsync);
                         const int xlim = min(8, (int)g.mx - xA * 8);
 #if LRX_VSTAGE
-                        lrx_kbox::cp_async_wait_all();
-                        gsync();
-                        if (two) bar_arrive(BAR_VREADY, LRX_THREADS);
-                        mid_staged(bank0, vs, xlim, ylim, gtid);
+                        lrx_kbox::conv3_fused_x<NX, NY, NZ, TR, LRX_SM>(
+                            bank0, MidStaged{vs, xlim, ylim}, WaitVGrp0{gsync, two}, gtid, GT, gsync);
 #else
-                        mid_l2(bank0, V, xA, yb, xlim, ylim, g, gtid);
+                        const lrx_v_t* vb = V + ((long long)xA * 8 * my + yb * 8) * NK;
+                        lrx_kbox::conv3_fused_x<NX, NY, NZ, TR, LRX_SM>(
+                            bank0, MidL2{vb, my, xlim, ylim}, gtid, GT, gsync);
 #endif
-                        gsync();
-                        lrx_kbox::transform3<NX, NY, NZ, TR, LRX_SM, fft_direction::forward>(bank0, gtid, GT, gsync);
                         bar_arrive(BAR_FULL + 0, LRX_THREADS);
-                        decode_bank(acc, bank0, pcA, warp, gr, tg);
+                        decode_bank(acc, bank0, pcA, warp, gr, tk);
                         if (two) {
                             const int aB = pb_ % na, xB = pb_ / na;
                             bar_sync(BAR_FULL + 1, LRX_THREADS);
                             decode_bank(acc, bank1, P2 + (unsigned)(aB * (int)g.nxb + xB) * (unsigned)(NK * MB * 64),
-                                        warp, gr, tg);
+                                        warp, gr, tk);
                             if (two_next) bar_arrive(BAR_EMPTY + 1, LRX_THREADS);
                         }
                     } else {
@@ -749,28 +760,27 @@ extern "C" __global__ void __launch_bounds__(LRX_THREADS, 1) lrx_kconv_outer_dec
                             const int aB = pb_ % na, xB = pb_ / na;
                             if (s > 0) bar_sync(BAR_EMPTY + 1, LRX_THREADS);
                             if (s == 0) bar_sync(BAR_GO, LRX_THREADS);
-                            load_t(bank1, L2t + (unsigned)(aB * (int)g.nxb + xB) * (unsigned)(NK * H * 32), rb, wl, gr, tg);
+                            load_t(bank1, L2t + (unsigned)(aB * (int)g.nxb + xB) * (unsigned)(NK * H * 32), rb, wl, gr, tk);
                             gsync();
-                            lrx_kbox::transform3<NX, NY, NZ, TR, LRX_SM, fft_direction::inverse>(bank1, gtid, GT, gsync);
                             const int xlim = min(8, (int)g.mx - xB * 8);
 #if LRX_VSTAGE
-                            bar_sync(BAR_VREADY, LRX_THREADS);
-                            if (xB == xA) mid_staged(bank1, vs, xlim, ylim, gtid);
-                            else mid_l2(bank1, V, xB, yb, xlim, ylim, g, gtid);
+                            const lrx_v_t* vb = V + ((long long)xB * 8 * my + yb * 8) * NK;
+                            lrx_kbox::conv3_fused_x<NX, NY, NZ, TR, LRX_SM>(
+                                bank1, MidStagedOrL2{vs, vb, my, xlim, ylim, xB == xA}, WaitVGrp1{}, gtid, GT, gsync);
 #else
-                            mid_l2(bank1, V, xB, yb, xlim, ylim, g, gtid);
+                            const lrx_v_t* vb = V + ((long long)xB * 8 * my + yb * 8) * NK;
+                            lrx_kbox::conv3_fused_x<NX, NY, NZ, TR, LRX_SM>(
+                                bank1, MidL2{vb, my, xlim, ylim}, gtid, GT, gsync);
 #endif
-                            gsync();
-                            lrx_kbox::transform3<NX, NY, NZ, TR, LRX_SM, fft_direction::forward>(bank1, gtid, GT, gsync);
                             bar_arrive(BAR_FULL + 1, LRX_THREADS);
                             bar_sync(BAR_FULL + 0, LRX_THREADS);
-                            decode_bank(acc, bank0, pcA, warp, gr, tg);
+                            decode_bank(acc, bank0, pcA, warp, gr, tk);
                             if (s + 1 < nstep) bar_arrive(BAR_EMPTY + 0, LRX_THREADS);
                             decode_bank(acc, bank1, P2 + (unsigned)(aB * (int)g.nxb + xB) * (unsigned)(NK * MB * 64),
-                                        warp, gr, tg);
-                        } else {                                     // the odd last pair: bank 0 only
+                                        warp, gr, tk);
+                        } else {
                             bar_sync(BAR_FULL + 0, LRX_THREADS);
-                            decode_bank(acc, bank0, pcA, warp, gr, tg);
+                            decode_bank(acc, bank0, pcA, warp, gr, tk);
                         }
                     }
                 }
@@ -778,7 +788,6 @@ extern "C" __global__ void __launch_bounds__(LRX_THREADS, 1) lrx_kconv_outer_dec
                 lrx_c2* At = A + (long long)t * g.a_stride;
                 const int nc = (int)g.nc, y0 = yb * 8;
                 if (ngrp == 1) {
-                    // Sole owner of item it: write or accumulate straight into A[t], zero scratch.
 #pragma unroll
                     for (int kk = 0; kk < KW; ++kk) {
                         const int k = warp + kk * NWARP;
@@ -787,17 +796,17 @@ extern "C" __global__ void __launch_bounds__(LRX_THREADS, 1) lrx_kconv_outer_dec
                             if (k < NK) {
                                 const int cc = mb * 8 + gr;
                                 if (cc < nc) {
-                                    const int nu0 = 2 * tg;
+                                    const int nu0 = 2 * tk;
                                     const int nu1 = nu0 + 1;
-                                    lrx_c2* ap = At + (((long long)k * nc + cc) * nb + b) * g.my + y0;
-                                    if (y0 + nu0 < (int)g.my) {
+                                    lrx_c2* ap = At + (((long long)k * nc + cc) * nb + b) * my + y0;
+                                    if (y0 + nu0 < my) {
                                         double rx = acc[kk][mb][0], ry = acc[kk][mb][2];
                                         if (!first_ch) { const lrx_c2 prev = ap[nu0]; rx += prev.x; ry += prev.y; }
                                         if (last_ch) { rx *= g.scale; ry *= g.scale; }
                                         lrx_c2 w; w.x = rx; w.y = ry;
                                         ap[nu0] = w;
                                     }
-                                    if (y0 + nu1 < (int)g.my) {
+                                    if (y0 + nu1 < my) {
                                         double rx = acc[kk][mb][1], ry = acc[kk][mb][3];
                                         if (!first_ch) { const lrx_c2 prev = ap[nu1]; rx += prev.x; ry += prev.y; }
                                         if (last_ch) { rx *= g.scale; ry *= g.scale; }
@@ -811,8 +820,6 @@ extern "C" __global__ void __launch_bounds__(LRX_THREADS, 1) lrx_kconv_outer_dec
                     }
                     __syncthreads();
                 } else {
-                    // The combo's scaled partial to its slot (t, c); the combo completing (t, it) sums
-                    // the item's slots in phase order into A[t, k, c, b, y].
                     const unsigned long long t_off = (unsigned long long)t * (unsigned long long)g.combos;
                     lrx_c2* sb = slots + (t_off + (unsigned long long)c) * SLOT;
 #pragma unroll
@@ -824,7 +831,7 @@ extern "C" __global__ void __launch_bounds__(LRX_THREADS, 1) lrx_kconv_outer_dec
                                 lrx_c2 a0, a1;
                                 a0.x = acc[kk][mb][0] * g.scale; a0.y = acc[kk][mb][2] * g.scale;
                                 a1.x = acc[kk][mb][1] * g.scale; a1.y = acc[kk][mb][3] * g.scale;
-                                lrx_c2* q = sb + ((k * MB + mb) * 8 + gr) * 8 + 2 * tg;
+                                lrx_c2* q = sb + ((k * MB + mb) * 8 + gr) * 8 + 2 * tk;
                                 q[0] = a0;
                                 q[1] = a1;
                             }
@@ -839,7 +846,7 @@ extern "C" __global__ void __launch_bounds__(LRX_THREADS, 1) lrx_kconv_outer_dec
                         __threadfence();
                         for (int e = threadIdx.x; e < NK * nc * 8; e += blockDim.x) {
                             const int nu = e % 8, cc = (e / 8) % nc, k = e / (8 * nc);
-                            if (y0 + nu < (int)g.my) {
+                            if (y0 + nu < my) {
                                 const unsigned o = (unsigned)((k * MB * 8 + cc) * 8 + nu);
                                 double2 s_val = __ldcg(reinterpret_cast<const double2*>(
                                     slots + (t_off + (unsigned long long)it) * SLOT + o));
@@ -849,7 +856,7 @@ extern "C" __global__ void __launch_bounds__(LRX_THREADS, 1) lrx_kconv_outer_dec
                                     s_val.x += tv.x; s_val.y += tv.y;
                                 }
                                 lrx_c2 w; w.x = s_val.x; w.y = s_val.y;
-                                At[(((long long)k * nc + cc) * nb + b) * g.my + y0 + nu] = w;
+                                At[(((long long)k * nc + cc) * nb + b) * my + y0 + nu] = w;
                             }
                         }
                     }
@@ -861,13 +868,780 @@ extern "C" __global__ void __launch_bounds__(LRX_THREADS, 1) lrx_kconv_outer_dec
 }
 )__lrx__";
 
-struct DecodeGeo {                          // the embedded source declares the same struct
-    long long na, nxb, nb, nyb, mx, my, nc;
+// Register-resident 3-D cuFFTDx + fused Mid outer-product decode for nk <= 64 (Phase 10 P5):
+//   * TR = 32 (4 x 8 x-half tile, xh in {0, 1}): packs two a-components (or two trials when na is
+//     odd and R is shared) into one m8n8k4 DMMA, halving bank size (RS = NK | 1, no zp=5 padding)
+//     to unlock LRX_VSTAGE = 1 AND 2 blocks/SM (256 threads, 82.9 KiB/blk <= 166,912/2 on A100).
+//   * REG_MODE == 1 (NK <= 8): full 3-D box per lane, 0 shuffles, 0 barriers, cufftdx::Thread<N>.
+//   * REG_MODE == 2 (8 < NK <= 64, power-of-2 axes <= 8): warp-shuffle register-resident 3-D
+//     cufftdx::Thread<N> FFTs + XOR-swizzled bank-conflict-free register-fused Mid, 0 barriers.
+//   * t-inner register blocking (BT_REG in {1, 2, 4}): reuses staged vs (W_R) and L1 Pcr across
+//     all a and BT_REG trials; yb-outer block schedule shares W_R across concurrent SMs in L2.
+static const char* kDecodeRegSrc = R"__lrx__(
+#include <cufftdx.hpp>
+typedef double lrx_real;
+struct __align__(16) lrx_c2 { double x, y; };
+#include "kbox_stage.cuh"
+
+struct DecodeGeo {
+    long long na, nxb, nxh, nb, nyb, mx, my, nc;
     long long pairs, items, per, combos;
     long long bt, t_groups, work, ngrp, n_chunks, chunk_pairs;
     long long l_stride, r_stride, a_stride;
     double scale;
 };
+
+constexpr int NX = LRX_NX, NY = LRX_NY, NZ = LRX_NZ, NK = NX * NY * NZ;
+constexpr int KK = LRX_K, H = KK / 4, MB = LRX_MB, TR = 32, NWARP = LRX_THREADS / 32;
+constexpr int KW = (NK + NWARP - 1) / NWARP;
+constexpr int RS = NK | 1;                          // flat-k odd stride (no zp padding)
+#if LRX_VSTAGE
+constexpr int VRS = NK | 1;                         // odd staged-V stride (bank-conflict-free)
+#endif
+constexpr int BT_REG = LRX_BTREG;
+constexpr int REG_MODE = LRX_REGMODE;
+constexpr unsigned SLOT = NK * MB * 64;
+static_assert(KK % 4 == 0, "K is a multiple of the m8n8k4 chunk (the kconv call zero-pads)");
+static_assert(REG_MODE == 1 || REG_MODE == 2, "register-resident decode requires REG_MODE 1 or 2");
+static_assert(BT_REG == 1 || BT_REG == 2 || BT_REG == 4, "BT_REG must be 1, 2, or 4");
+
+__device__ __forceinline__ lrx_c2 lrx_mul(lrx_c2 a, lrx_c2 b) {
+    lrx_c2 z = {a.x*b.x - a.y*b.y, a.x*b.y + a.y*b.x};
+    return z;
+}
+#if LRX_VREAL
+using lrx_v_t = double;
+__device__ __forceinline__ lrx_c2 lrx_vmul(lrx_c2 a, double b) {
+    lrx_c2 z = {a.x * b, a.y * b};
+    return z;
+}
+__device__ __forceinline__ double lrx_vzero() { return 0.0; }
+__device__ __forceinline__ double lrx_vldg(const double* p) { return __ldg(p); }
+#else
+using lrx_v_t = lrx_c2;
+__device__ __forceinline__ lrx_c2 lrx_vmul(lrx_c2 a, lrx_c2 b) {
+    return lrx_mul(a, b);
+}
+__device__ __forceinline__ lrx_c2 lrx_vzero() { lrx_c2 z = {0.0, 0.0}; return z; }
+__device__ __forceinline__ lrx_c2 lrx_vldg(const lrx_c2* p) {
+    const double2 v = __ldg(reinterpret_cast<const double2*>(p));
+    lrx_c2 z = {v.x, v.y};
+    return z;
+}
+#endif
+
+#if LRX_FMA
+__device__ __forceinline__ void lrx_dmma(double& d0, double& d1, double a, double b) {
+    const int l = threadIdx.x & 31, r = l >> 2, c0 = 2 * (l & 3);
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const double aq = __shfl_sync(0xffffffffu, a, r * 4 + q);
+        const double b0 = __shfl_sync(0xffffffffu, b, c0 * 4 + q);
+        const double b1 = __shfl_sync(0xffffffffu, b, (c0 + 1) * 4 + q);
+        d0 = fma(aq, b0, d0);
+        d1 = fma(aq, b1, d1);
+    }
+}
+#else
+__device__ __forceinline__ void lrx_dmma(double& d0, double& d1, double a, double b) {
+    asm volatile("mma.sync.aligned.m8n8k4.row.col.f64.f64.f64.f64 {%0,%1}, {%2}, {%3}, {%0,%1};\n"
+                 : "+d"(d0), "+d"(d1) : "d"(a), "d"(b));
+}
+#endif
+
+__device__ __forceinline__ int fperm(int x) { return 3 * (x & 1) + 4 * ((x >> 1) & 1); }
+__device__ __forceinline__ int pcol4(int x4, int y) { return x4 * 8 + (y ^ fperm(x4)); }
+
+__device__ __forceinline__ lrx_c2 shfl_xor_c2(lrx_c2 v, int mask) {
+    lrx_c2 r;
+    r.x = __shfl_xor_sync(0xffffffffu, v.x, mask);
+    r.y = __shfl_xor_sync(0xffffffffu, v.y, mask);
+    return r;
+}
+
+template <class T>
+__device__ __forceinline__ T pick4_v(T v0, T v1, T v2, T v3, int idx) {
+    const T a = (idx & 1) ? v1 : v0;
+    const T b = (idx & 1) ? v3 : v2;
+    return (idx & 2) ? b : a;
+}
+template <class T>
+__device__ __forceinline__ T pick8_v(const T* v, int idx) {
+    const T lo = pick4_v(v[0], v[1], v[2], v[3], idx);
+    const T hi = pick4_v(v[4], v[5], v[6], v[7], idx);
+    return (idx & 4) ? hi : lo;
+}
+
+// Compile-time bit-permutation planner for REG_MODE == 2 (8 < NK <= 64, power-of-2 axes <= 8).
+__host__ __device__ constexpr int ilog2_ct(int n) {
+    int r = 0;
+    while ((1 << r) < n) ++r;
+    return r;
+}
+__host__ __device__ constexpr int max3_ct(int a, int b, int c) {
+    return (a > b ? (a > c ? a : c) : (b > c ? b : c));
+}
+
+#if LRX_REGMODE == 2
+constexpr int E_REG = max3_ct(NX, NY, NZ);
+constexpr int S_LANE = NK / E_REG;
+constexpr int LOG_E = ilog2_ct(E_REG);
+constexpr int LOG_S = ilog2_ct(S_LANE);
+constexpr int BPW = 32 / S_LANE;
+constexpr int LX = ilog2_ct(NX), LY = ilog2_ct(NY), LZ = ilog2_ct(NZ);
+
+struct BitMap {
+    int reg[3];
+    int lane[4];
+};
+struct AxisSwap {
+    int w;
+    int lane_pos[3];
+    int pre_perm[8];
+    int inv_pre[8];
+    int post_perm[8];
+    int inv_post[8];
+    BitMap after;
+};
+
+__host__ __device__ constexpr BitMap init_bitmap() {
+    BitMap bm{{0, 0, 0}, {0, 0, 0, 0}};
+    for (int p = 0; p < LOG_S; ++p) bm.lane[p] = p;
+    for (int i = 0; i < LOG_E; ++i) bm.reg[i] = LOG_S + i;
+    return bm;
+}
+
+__host__ __device__ constexpr AxisSwap plan_bring(BitMap cur, int ax_lo, int ax_len) {
+    AxisSwap sp{0, {0, 0, 0}, {0,1,2,3,4,5,6,7}, {0,1,2,3,4,5,6,7},
+                {0,1,2,3,4,5,6,7}, {0,1,2,3,4,5,6,7}, cur};
+    if (ax_len <= 0) return sp;
+    int w = 0;
+    for (int p = 0; p < LOG_S; ++p) {
+        if (cur.lane[p] >= ax_lo && cur.lane[p] < ax_lo + ax_len) sp.lane_pos[w++] = p;
+    }
+    sp.w = w;
+    int evict[3] = {0, 0, 0}, keep[3] = {0, 0, 0};
+    int ne = 0, nk_ = 0;
+    for (int i = 0; i < LOG_E; ++i) {
+        const bool in_ax = (cur.reg[i] >= ax_lo && cur.reg[i] < ax_lo + ax_len);
+        if (!in_ax && ne < w) evict[ne++] = i;
+        else keep[nk_++] = i;
+    }
+    int src_pre[3] = {0, 0, 0};
+    int mid_reg[3] = {0, 0, 0};
+    for (int d = 0; d < w; ++d) { src_pre[d] = evict[d]; mid_reg[d] = cur.reg[evict[d]]; }
+    for (int d = w; d < LOG_E; ++d) { src_pre[d] = keep[d - w]; mid_reg[d] = cur.reg[keep[d - w]]; }
+    for (int e_new = 0; e_new < E_REG; ++e_new) {
+        int e_old = 0;
+        for (int d = 0; d < LOG_E; ++d) e_old |= (((e_new >> d) & 1) << src_pre[d]);
+        sp.pre_perm[e_new] = e_old;
+        sp.inv_pre[e_old] = e_new;
+    }
+    int sw_reg[3] = {mid_reg[0], mid_reg[1], mid_reg[2]};
+    BitMap nxt = cur;
+    for (int d = 0; d < w; ++d) {
+        sw_reg[d] = cur.lane[sp.lane_pos[d]];
+        nxt.lane[sp.lane_pos[d]] = mid_reg[d];
+    }
+    for (int d = 0; d < ax_len; ++d) nxt.reg[d] = ax_lo + d;
+    int nr = ax_len;
+    for (int i = 0; i < LOG_E; ++i) {
+        if (sw_reg[i] < ax_lo || sw_reg[i] >= ax_lo + ax_len) nxt.reg[nr++] = sw_reg[i];
+    }
+    int src_post[3] = {0, 0, 0};
+    for (int d = 0; d < LOG_E; ++d) {
+        for (int i = 0; i < LOG_E; ++i) {
+            if (sw_reg[i] == nxt.reg[d]) { src_post[d] = i; break; }
+        }
+    }
+    for (int e_new = 0; e_new < E_REG; ++e_new) {
+        int e_old = 0;
+        for (int d = 0; d < LOG_E; ++d) e_old |= (((e_new >> d) & 1) << src_post[d]);
+        sp.post_perm[e_new] = e_old;
+        sp.inv_post[e_old] = e_new;
+    }
+    sp.after = nxt;
+    return sp;
+}
+
+template <int STEP>
+__host__ __device__ constexpr AxisSwap sw_step() {
+    constexpr AxisSwap sw_x = plan_bring(init_bitmap(), LY + LZ, LX);
+    if constexpr (STEP == 0) return sw_x;
+    constexpr AxisSwap sw_y = plan_bring(sw_x.after, LZ, LY);
+    if constexpr (STEP == 1) return sw_y;
+    return plan_bring(sw_y.after, 0, LZ);
+}
+__host__ __device__ constexpr BitMap bm_mid_ct() { return sw_step<2>().after; }
+
+template <int W, int M0, int M1, int M2>
+__device__ __forceinline__ void warp_swap_mask(lrx_c2 (&r)[E_REG], int sl) {
+    if constexpr (W == 1) {
+        const int b = (sl & M0) ? 1 : 0;
+#pragma unroll
+        for (int g = 0; g < E_REG; g += 2) {
+            const lrx_c2 send = b ? r[g] : r[g + 1];
+            const lrx_c2 recv = shfl_xor_c2(send, M0);
+            if (b) r[g] = recv;
+            else r[g + 1] = recv;
+        }
+    } else if constexpr (W == 2) {
+        const int b = ((sl & M0) ? 1 : 0) | ((sl & M1) ? 2 : 0);
+#pragma unroll
+        for (int g = 0; g < E_REG; g += 4) {
+            lrx_c2 p0 = pick4_v(r[g], r[g + 1], r[g + 2], r[g + 3], b ^ 0);
+            lrx_c2 p1 = pick4_v(r[g], r[g + 1], r[g + 2], r[g + 3], b ^ 1);
+            lrx_c2 p2 = pick4_v(r[g], r[g + 1], r[g + 2], r[g + 3], b ^ 2);
+            lrx_c2 p3 = pick4_v(r[g], r[g + 1], r[g + 2], r[g + 3], b ^ 3);
+            p1 = shfl_xor_c2(p1, M0);
+            p2 = shfl_xor_c2(p2, M1);
+            p3 = shfl_xor_c2(p3, M0 | M1);
+            r[g + 0] = pick4_v(p0, p1, p2, p3, b ^ 0);
+            r[g + 1] = pick4_v(p0, p1, p2, p3, b ^ 1);
+            r[g + 2] = pick4_v(p0, p1, p2, p3, b ^ 2);
+            r[g + 3] = pick4_v(p0, p1, p2, p3, b ^ 3);
+        }
+    } else if constexpr (W == 3) {
+        const int b = ((sl & M0) ? 1 : 0) | ((sl & M1) ? 2 : 0) | ((sl & M2) ? 4 : 0);
+        lrx_c2 p[8];
+#pragma unroll
+        for (int d = 0; d < 8; ++d) p[d] = pick8_v(r, b ^ d);
+        p[1] = shfl_xor_c2(p[1], M0);
+        p[2] = shfl_xor_c2(p[2], M1);
+        p[3] = shfl_xor_c2(p[3], M0 | M1);
+        p[4] = shfl_xor_c2(p[4], M2);
+        p[5] = shfl_xor_c2(p[5], M0 | M2);
+        p[6] = shfl_xor_c2(p[6], M1 | M2);
+        p[7] = shfl_xor_c2(p[7], M0 | M1 | M2);
+#pragma unroll
+        for (int d = 0; d < 8; ++d) r[d] = pick8_v(p, b ^ d);
+    }
+}
+
+__host__ __device__ constexpr bool perm_is_id(const int (&p)[8]) {
+    for (int e = 0; e < E_REG; ++e) if (p[e] != e) return false;
+    return true;
+}
+
+template <int STEP>
+__device__ __forceinline__ void apply_bring(lrx_c2 (&r)[E_REG], int sl) {
+    constexpr AxisSwap sp = sw_step<STEP>();
+    if constexpr (!perm_is_id(sp.pre_perm)) {
+        lrx_c2 t[E_REG];
+#pragma unroll
+        for (int e = 0; e < E_REG; ++e) t[e] = r[sp.pre_perm[e]];
+#pragma unroll
+        for (int e = 0; e < E_REG; ++e) r[e] = t[e];
+    }
+    if constexpr (sp.w > 0) {
+        constexpr int m0 = 1 << sp.lane_pos[0];
+        constexpr int m1 = sp.w > 1 ? (1 << sp.lane_pos[1]) : 0;
+        constexpr int m2 = sp.w > 2 ? (1 << sp.lane_pos[2]) : 0;
+        warp_swap_mask<sp.w, m0, m1, m2>(r, sl);
+    }
+    if constexpr (!perm_is_id(sp.post_perm)) {
+        lrx_c2 t[E_REG];
+#pragma unroll
+        for (int e = 0; e < E_REG; ++e) t[e] = r[sp.post_perm[e]];
+#pragma unroll
+        for (int e = 0; e < E_REG; ++e) r[e] = t[e];
+    }
+}
+
+template <int STEP>
+__device__ __forceinline__ void undo_bring(lrx_c2 (&r)[E_REG], int sl) {
+    constexpr AxisSwap sp = sw_step<STEP>();
+    if constexpr (!perm_is_id(sp.inv_post)) {
+        lrx_c2 t[E_REG];
+#pragma unroll
+        for (int e = 0; e < E_REG; ++e) t[e] = r[sp.inv_post[e]];
+#pragma unroll
+        for (int e = 0; e < E_REG; ++e) r[e] = t[e];
+    }
+    if constexpr (sp.w > 0) {
+        constexpr int m0 = 1 << sp.lane_pos[0];
+        constexpr int m1 = sp.w > 1 ? (1 << sp.lane_pos[1]) : 0;
+        constexpr int m2 = sp.w > 2 ? (1 << sp.lane_pos[2]) : 0;
+        warp_swap_mask<sp.w, m0, m1, m2>(r, sl);
+    }
+    if constexpr (!perm_is_id(sp.inv_pre)) {
+        lrx_c2 t[E_REG];
+#pragma unroll
+        for (int e = 0; e < E_REG; ++e) t[e] = r[sp.inv_pre[e]];
+#pragma unroll
+        for (int e = 0; e < E_REG; ++e) r[e] = t[e];
+    }
+}
+
+template <int N, cufftdx::fft_direction Dir>
+__device__ __forceinline__ void run_axis_cufftdx(lrx_c2 (&r)[E_REG]) {
+    if constexpr (N > 1) {
+#pragma unroll
+        for (int g = 0; g < E_REG; g += N)
+            lrx_kbox::line_fft<N, LRX_SM, Dir>(r + g, 1);
+    }
+}
+#endif
+
+// Dual-a / dual-t half-tile DMMA load: lanes 0..15 compute bank0 (x4 = 0..3), lanes 16..31 compute
+// bank1 (x4 = 0..3) against the same R[k, K, b, 8 yb + y] fragment -> 100% DMMA efficiency.
+__device__ __forceinline__ void load_t_dual(lrx_c2* bank0, lrx_c2* bank1, const double2* lb0,
+                                            const double2* lb1, const double2* rb, int warp, int lane,
+                                            bool has_second) {
+    const double2* lb = (lane < 16) ? lb0 : (has_second ? lb1 : lb0);
+    const int x4 = (lane >> 2) & 3;
+    const int tk = lane & 3;
+    const int col0 = pcol4(x4, 2 * tk) * RS;
+    const int col1 = pcol4(x4, 2 * tk + 1) * RS;
+#pragma unroll 2
+    for (int k = warp; k < NK; k += NWARP) {
+        double re0 = 0.0, re1 = 0.0, im0 = 0.0, im1 = 0.0;
+#pragma unroll
+        for (int h = 0; h < H; ++h) {
+            const double2 lv = __ldg(lb + (unsigned)((k * H + h) * 32));
+            const double2 rv = __ldg(rb + (unsigned)((k * H + h) * 32));
+            lrx_dmma(re0, re1, lv.x, rv.x);
+#if LRX_CONJ
+            lrx_dmma(im0, im1, lv.x, -rv.y);
+            lrx_dmma(re0, re1, lv.y, rv.y);
+#else
+            lrx_dmma(im0, im1, lv.x, rv.y);
+            lrx_dmma(re0, re1, -lv.y, rv.y);
+#endif
+            lrx_dmma(im0, im1, lv.y, rv.x);
+        }
+        lrx_c2 v0, v1;
+        v0.x = re0; v0.y = im0; v1.x = re1; v1.y = im1;
+        if (lane < 16) {
+            bank0[col0 + k] = v0;
+            bank0[col1 + k] = v1;
+        } else if (has_second) {
+            bank1[col0 + k] = v0;
+            bank1[col1 + k] = v1;
+        }
+    }
+}
+
+#if LRX_VSTAGE
+__device__ __forceinline__ void stage_v_half(lrx_v_t* vs, const lrx_v_t* __restrict__ V, int xb, int xh,
+                                             int yb, const DecodeGeo& g, int tid) {
+    const int x0 = xb * 8 + xh * 4, y0 = yb * 8;
+    const int xlim = min(4, (int)g.mx - x0), ylim = min(8, (int)g.my - y0);
+    const lrx_v_t* vb = V + ((long long)x0 * g.my + y0) * NK;
+    for (int o = tid; o < TR * NK; o += LRX_THREADS) {
+        const int k = o % NK, j = o / NK, x4 = j >> 3, y = (j & 7) ^ fperm(x4);
+        if (x4 < xlim && y < ylim)
+            lrx_kbox::cp_async<static_cast<int>(sizeof(lrx_v_t))>(
+                vs + j * VRS + k, vb + (unsigned)((x4 * (int)g.my + y) * NK + k));
+        else
+            vs[j * VRS + k] = lrx_vzero();
+    }
+    lrx_kbox::cp_async_commit();
+}
+#endif
+
+// Register-resident 3-D cuFFTDx convolution + fused Mid across bank0 (and bank1 if has_second).
+__device__ __forceinline__ void conv3_reg(lrx_c2* bank0, lrx_c2* bank1,
+                                          const lrx_v_t* __restrict__ v_src, int my, int xlim, int ylim,
+                                          int warp, int lane, bool has_second) {
+    using cufftdx::fft_direction;
+    const int nboxes = has_second ? (2 * TR) : TR;
+#if LRX_REGMODE == 1
+    for (int b0 = warp * 32; b0 < nboxes; b0 += NWARP * 32) {
+        const int bx = b0 + lane;
+        lrx_c2* bptr = (bx < TR) ? bank0 : bank1;
+        const int j = bx & 31;
+        lrx_c2 v[NK];
+#pragma unroll
+        for (int k = 0; k < NK; ++k) v[k] = bptr[j * RS + k];
+        if constexpr (NZ > 1) {
+#pragma unroll
+            for (int m = 0; m < NX * NY; ++m)
+                lrx_kbox::line_fft<NZ, LRX_SM, fft_direction::inverse>(v + m * NZ, 1);
+        }
+        if constexpr (NY > 1) {
+#pragma unroll
+            for (int ix = 0; ix < NX; ++ix)
+#pragma unroll
+                for (int iz = 0; iz < NZ; ++iz)
+                    lrx_kbox::line_fft<NY, LRX_SM, fft_direction::inverse>(v + ix * NY * NZ + iz, NZ);
+        }
+        if constexpr (NX > 1) {
+#pragma unroll
+            for (int m = 0; m < NY * NZ; ++m)
+                lrx_kbox::line_fft<NX, LRX_SM, fft_direction::inverse>(v + m, NY * NZ);
+        }
+#if LRX_VSTAGE
+        const lrx_v_t* vj = v_src + j * VRS;
+#pragma unroll
+        for (int k = 0; k < NK; ++k) v[k] = lrx_vmul(v[k], vj[k]);
+#else
+        const int x4 = j >> 3, y = (j & 7) ^ fperm(x4);
+        if (x4 < xlim && y < ylim) {
+            const lrx_v_t* vj = v_src + (unsigned)((x4 * my + y) * NK);
+#pragma unroll
+            for (int k = 0; k < NK; ++k) v[k] = lrx_vmul(v[k], lrx_vldg(vj + k));
+        } else {
+#pragma unroll
+            for (int k = 0; k < NK; ++k) { v[k].x = 0.0; v[k].y = 0.0; }
+        }
+#endif
+        if constexpr (NX > 1) {
+#pragma unroll
+            for (int m = 0; m < NY * NZ; ++m)
+                lrx_kbox::line_fft<NX, LRX_SM, fft_direction::forward>(v + m, NY * NZ);
+        }
+        if constexpr (NY > 1) {
+#pragma unroll
+            for (int ix = 0; ix < NX; ++ix)
+#pragma unroll
+                for (int iz = 0; iz < NZ; ++iz)
+                    lrx_kbox::line_fft<NY, LRX_SM, fft_direction::forward>(v + ix * NY * NZ + iz, NZ);
+        }
+        if constexpr (NZ > 1) {
+#pragma unroll
+            for (int m = 0; m < NX * NY; ++m)
+                lrx_kbox::line_fft<NZ, LRX_SM, fft_direction::forward>(v + m * NZ, 1);
+        }
+#pragma unroll
+        for (int k = 0; k < NK; ++k) bptr[j * RS + k] = v[k];
+    }
+#else
+    constexpr BitMap bm_mid = bm_mid_ct();
+    const int sl = lane & (S_LANE - 1);
+    const int box_in_warp = lane >> LOG_S;
+    int lane_k = 0;
+#pragma unroll
+    for (int p = 0; p < LOG_S; ++p) lane_k |= (((sl >> p) & 1) << bm_mid.lane[p]);
+    for (int b0 = warp * BPW; b0 < nboxes; b0 += NWARP * BPW) {
+        const int bx = b0 + box_in_warp;
+        lrx_c2* bptr = (bx < TR) ? bank0 : bank1;
+        const int j = bx & 31;
+        lrx_c2 r[E_REG];
+#pragma unroll
+        for (int e = 0; e < E_REG; ++e) r[e] = bptr[j * RS + e * S_LANE + sl];
+        apply_bring<0>(r, sl);
+        run_axis_cufftdx<NX, fft_direction::inverse>(r);
+        apply_bring<1>(r, sl);
+        run_axis_cufftdx<NY, fft_direction::inverse>(r);
+        apply_bring<2>(r, sl);
+        run_axis_cufftdx<NZ, fft_direction::inverse>(r);
+        // Register-fused Mid: XOR-swizzled SMEM reads when reg holds low bits -> 1.00-way bank-free.
+#if LRX_VSTAGE
+        const lrx_v_t* vj = v_src + j * VRS;
+        constexpr bool low_bits_e4 = (E_REG == 4 && bm_mid.reg[0] == 0 && bm_mid.reg[1] == 1 && S_LANE >= 8);
+        constexpr bool low_bits_e8 = (E_REG == 8 && bm_mid.reg[0] == 0 && bm_mid.reg[1] == 1 &&
+                                      bm_mid.reg[2] == 2 && S_LANE >= 8);
+        if constexpr (low_bits_e4) {
+            const int sft = LRX_VREAL ? ((lane_k >> 4) & 3) : ((lane_k >> 3) & 3);
+            const lrx_v_t vt0 = vj[lane_k | (0 ^ sft)];
+            const lrx_v_t vt1 = vj[lane_k | (1 ^ sft)];
+            const lrx_v_t vt2 = vj[lane_k | (2 ^ sft)];
+            const lrx_v_t vt3 = vj[lane_k | (3 ^ sft)];
+            r[0] = lrx_vmul(r[0], pick4_v(vt0, vt1, vt2, vt3, 0 ^ sft));
+            r[1] = lrx_vmul(r[1], pick4_v(vt0, vt1, vt2, vt3, 1 ^ sft));
+            r[2] = lrx_vmul(r[2], pick4_v(vt0, vt1, vt2, vt3, 2 ^ sft));
+            r[3] = lrx_vmul(r[3], pick4_v(vt0, vt1, vt2, vt3, 3 ^ sft));
+        } else if constexpr (low_bits_e8) {
+            const int sft = (lane_k >> 3) & 7;
+            lrx_v_t vt[8];
+#pragma unroll
+            for (int e = 0; e < 8; ++e) vt[e] = vj[lane_k | (e ^ sft)];
+#pragma unroll
+            for (int e = 0; e < 8; ++e) r[e] = lrx_vmul(r[e], pick8_v(vt, e ^ sft));
+        } else {
+#pragma unroll
+            for (int e = 0; e < E_REG; ++e) {
+                const int rk = ((e & 1) << bm_mid.reg[0]) | (((e >> 1) & 1) << bm_mid.reg[1]) |
+                               (LOG_E > 2 ? (((e >> 2) & 1) << bm_mid.reg[2]) : 0);
+                r[e] = lrx_vmul(r[e], vj[lane_k | rk]);
+            }
+        }
+#else
+        const int x4 = j >> 3, y = (j & 7) ^ fperm(x4);
+        if (x4 < xlim && y < ylim) {
+            const lrx_v_t* vj = v_src + (unsigned)((x4 * my + y) * NK);
+#pragma unroll
+            for (int e = 0; e < E_REG; ++e) {
+                const int rk = ((e & 1) << bm_mid.reg[0]) | (((e >> 1) & 1) << bm_mid.reg[1]) |
+                               (LOG_E > 2 ? (((e >> 2) & 1) << bm_mid.reg[2]) : 0);
+                r[e] = lrx_vmul(r[e], lrx_vldg(vj + (lane_k | rk)));
+            }
+        } else {
+#pragma unroll
+            for (int e = 0; e < E_REG; ++e) { r[e].x = 0.0; r[e].y = 0.0; }
+        }
+#endif
+        run_axis_cufftdx<NZ, fft_direction::forward>(r);
+        undo_bring<2>(r, sl);
+        run_axis_cufftdx<NY, fft_direction::forward>(r);
+        undo_bring<1>(r, sl);
+        run_axis_cufftdx<NX, fft_direction::forward>(r);
+        undo_bring<0>(r, sl);
+#pragma unroll
+        for (int e = 0; e < E_REG; ++e) bptr[j * RS + e * S_LANE + sl] = r[e];
+    }
+#endif
+    (void)my; (void)xlim; (void)ylim;
+}
+
+// Half-tile decode: contracts 4 x-rows (xh in {0, 1}) of Pcr with 4x8 bank on m8n8k4 DMMA.
+__device__ __forceinline__ void decode_half(double (&acc)[KW][MB][4], const lrx_c2* bank,
+                                            const double2* pb, int xh, int warp, int gr, int tk) {
+#pragma unroll
+    for (int kk = 0; kk < KW; ++kk) {
+        const int k = warp + kk * NWARP;
+        if (k < NK) {
+            const lrx_c2 ub = bank[pcol4(tk, gr) * RS + k];
+            double2 pc[MB];
+#pragma unroll
+            for (int mb = 0; mb < MB; ++mb) pc[mb] = __ldg(pb + (unsigned)(((k * MB + mb) * 2 + xh) * 32));
+#pragma unroll
+            for (int mb = 0; mb < MB; ++mb) lrx_dmma(acc[kk][mb][0], acc[kk][mb][1], pc[mb].x, ub.x);
+#pragma unroll
+            for (int mb = 0; mb < MB; ++mb) lrx_dmma(acc[kk][mb][2], acc[kk][mb][3], pc[mb].x, ub.y);
+#pragma unroll
+            for (int mb = 0; mb < MB; ++mb) lrx_dmma(acc[kk][mb][0], acc[kk][mb][1], pc[mb].y, ub.y);
+#pragma unroll
+            for (int mb = 0; mb < MB; ++mb) lrx_dmma(acc[kk][mb][2], acc[kk][mb][3], -pc[mb].y, ub.x);
+        }
+    }
+}
+
+__device__ __forceinline__ void flush_trial(double (&acc)[KW][MB][4], lrx_c2* A, lrx_c2* slots,
+                                            int* count, int& last_sh, int t, int c, int it, int b, int yb,
+                                            bool first_ch, bool last_ch, int warp, int gr, int tk,
+                                            const DecodeGeo& g) {
+    lrx_c2* At = A + (long long)t * g.a_stride;
+    const int nc = (int)g.nc, nb = (int)g.nb, my = (int)g.my, y0 = yb * 8;
+    const int ngrp = (int)g.ngrp, items = (int)g.items;
+    if (ngrp == 1) {
+#pragma unroll
+        for (int kk = 0; kk < KW; ++kk) {
+            const int k = warp + kk * NWARP;
+#pragma unroll
+            for (int mb = 0; mb < MB; ++mb) {
+                if (k < NK) {
+                    const int cc = mb * 8 + gr;
+                    if (cc < nc) {
+                        const int nu0 = 2 * tk;
+                        const int nu1 = nu0 + 1;
+                        lrx_c2* ap = At + (((long long)k * nc + cc) * nb + b) * my + y0;
+                        if (y0 + nu0 < my) {
+                            double rx = acc[kk][mb][0], ry = acc[kk][mb][2];
+                            if (!first_ch) { const lrx_c2 prev = ap[nu0]; rx += prev.x; ry += prev.y; }
+                            if (last_ch) { rx *= g.scale; ry *= g.scale; }
+                            lrx_c2 w; w.x = rx; w.y = ry;
+                            ap[nu0] = w;
+                        }
+                        if (y0 + nu1 < my) {
+                            double rx = acc[kk][mb][1], ry = acc[kk][mb][3];
+                            if (!first_ch) { const lrx_c2 prev = ap[nu1]; rx += prev.x; ry += prev.y; }
+                            if (last_ch) { rx *= g.scale; ry *= g.scale; }
+                            lrx_c2 w; w.x = rx; w.y = ry;
+                            ap[nu1] = w;
+                        }
+                    }
+                }
+                acc[kk][mb][0] = acc[kk][mb][1] = acc[kk][mb][2] = acc[kk][mb][3] = 0.0;
+            }
+        }
+    } else {
+        const unsigned long long t_off = (unsigned long long)t * (unsigned long long)g.combos;
+        lrx_c2* sb = slots + (t_off + (unsigned long long)c) * SLOT;
+#pragma unroll
+        for (int kk = 0; kk < KW; ++kk) {
+            const int k = warp + kk * NWARP;
+#pragma unroll
+            for (int mb = 0; mb < MB; ++mb) {
+                if (k < NK) {
+                    lrx_c2 a0, a1;
+                    a0.x = acc[kk][mb][0] * g.scale; a0.y = acc[kk][mb][2] * g.scale;
+                    a1.x = acc[kk][mb][1] * g.scale; a1.y = acc[kk][mb][3] * g.scale;
+                    lrx_c2* q = sb + ((k * MB + mb) * 8 + gr) * 8 + 2 * tk;
+                    q[0] = a0;
+                    q[1] = a1;
+                }
+                acc[kk][mb][0] = acc[kk][mb][1] = acc[kk][mb][2] = acc[kk][mb][3] = 0.0;
+            }
+        }
+        __threadfence();
+        __syncthreads();
+        if (threadIdx.x == 0) last_sh = atomicAdd(count + t * items + it, 1) == ngrp - 1;
+        __syncthreads();
+        if (last_sh) {
+            __threadfence();
+            for (int e = threadIdx.x; e < NK * nc * 8; e += blockDim.x) {
+                const int nu = e % 8, cc = (e / 8) % nc, k = e / (8 * nc);
+                if (y0 + nu < my) {
+                    const unsigned o = (unsigned)((k * MB * 8 + cc) * 8 + nu);
+                    double2 s_val = __ldcg(reinterpret_cast<const double2*>(
+                        slots + (t_off + (unsigned long long)it) * SLOT + o));
+                    for (int q = 1; q < ngrp; ++q) {
+                        const double2 tv = __ldcg(reinterpret_cast<const double2*>(
+                            slots + (t_off + (unsigned long long)q * items + it) * SLOT + o));
+                        s_val.x += tv.x; s_val.y += tv.y;
+                    }
+                    lrx_c2 w; w.x = s_val.x; w.y = s_val.y;
+                    At[(((long long)k * nc + cc) * nb + b) * my + y0 + nu] = w;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(LRX_THREADS, LRX_MINB) lrx_kconv_outer_decode(
+    const lrx_c2* __restrict__ Lr, const lrx_c2* __restrict__ Rr, const lrx_v_t* __restrict__ V,
+    const lrx_c2* __restrict__ Pcr, lrx_c2* __restrict__ A, lrx_c2* __restrict__ slots,
+    int* __restrict__ count, DecodeGeo g) {
+    extern __shared__ lrx_c2 smem[];
+    __shared__ int last;
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int gr = lane >> 2, tk = lane & 3, l16 = lane & 15;
+    lrx_c2* const bank0 = smem;
+    lrx_c2* const bank1 = smem + TR * RS;
+#if LRX_VSTAGE
+    lrx_v_t* const vs = reinterpret_cast<lrx_v_t*>(smem + 2 * TR * RS);
+#endif
+    const double2* L_raw = reinterpret_cast<const double2*>(Lr) + l16;
+    const double2* R_raw = reinterpret_cast<const double2*>(Rr) + lane;
+    const double2* P_raw = reinterpret_cast<const double2*>(Pcr) + lane;
+    const int na = (int)g.na, nxb = (int)g.nxb, nxh = (int)g.nxh;
+    const int nb = (int)g.nb, nyb = (int)g.nyb, items = (int)g.items, my = (int)g.my;
+    const int n_chunks = (int)g.n_chunks, c_xh = (int)g.chunk_pairs, bt = (int)g.bt;
+    const int t_groups = (int)g.t_groups, n_work = (int)g.work;
+    const int nt_b = nb * t_groups, per_ph = nyb * nt_b;
+    const unsigned l_step = (unsigned)(NK * H * 32);
+    const unsigned p_step = (unsigned)(NK * MB * 64);
+
+    double acc[BT_REG][KW][MB][4];
+#pragma unroll
+    for (int ti = 0; ti < BT_REG; ++ti)
+#pragma unroll
+        for (int kk = 0; kk < KW; ++kk)
+#pragma unroll
+            for (int mb = 0; mb < MB; ++mb)
+                acc[ti][kk][mb][0] = acc[ti][kk][mb][1] = acc[ti][kk][mb][2] = acc[ti][kk][mb][3] = 0.0;
+
+    for (int blk = blockIdx.x; blk < n_work; blk += gridDim.x) {
+        // ph outer, yb middle, (b, tgrp) inner -> concurrent SMs share W_R[:, yb, :] in L2.
+        const int ph = blk / per_ph;
+        const int rem = blk - ph * per_ph;
+        const int yb = rem / nt_b;
+        const int rem2 = rem - yb * nt_b;
+        const int b = rem2 / t_groups;
+        const int tgrp = rem2 - b * t_groups;
+        const int it = yb * nb + b;
+        const int c = ph * items + it;
+        const int t_beg = (tgrp * bt) / t_groups, t_end = ((tgrp + 1) * bt) / t_groups;
+        const int xh0_ph = ph * (int)g.per, xh1_ph = min(nxh, xh0_ph + (int)g.per);
+        const int ylim = min(8, my - yb * 8);
+        const unsigned r_off = (unsigned)(b * nyb + yb) * l_step;
+
+        for (int ch = 0; ch < n_chunks; ++ch) {
+            const int xh0 = xh0_ph + ch * c_xh;
+            if (xh0 >= xh1_ph) break;
+            const int xh1 = min(xh1_ph, xh0 + c_xh);
+            const bool first_ch = (ch == 0);
+            const bool last_ch = (xh1 >= xh1_ph);
+
+            for (int t_base = t_beg; t_base < t_end; t_base += BT_REG) {
+                const int t_cur = min(BT_REG, t_end - t_base);
+                for (int xh_idx = xh0; xh_idx < xh1; ++xh_idx) {
+                    const int xb = xh_idx >> 1, xh = xh_idx & 1;
+                    const int xlim = min(4, (int)g.mx - (xb * 8 + xh * 4));
+#if LRX_VSTAGE
+                    stage_v_half(vs, V, xb, xh, yb, g, threadIdx.x);
+                    const lrx_v_t* v_src = vs;
+                    bool v_pending = true;
+#else
+                    const lrx_v_t* v_src = V + ((long long)(xb * 8 + xh * 4) * my + yb * 8) * NK;
+#endif
+                    for (int a0 = 0; a0 < na; a0 += 2) {
+                        const bool pair_a = (a0 + 1 < na);
+                        const double2* pc0 = P_raw + (unsigned)(a0 * nxb + xb) * p_step;
+                        if constexpr (BT_REG >= 2) {
+                            if (!pair_a && g.r_stride == 0) {
+                                // Odd trailing a (e.g. scalar na=1) with shared R across trials: pair (ti, ti+1).
+                                const double2* rb = R_raw + r_off;
+#pragma unroll
+                                for (int ti = 0; ti < BT_REG; ti += 2) {
+                                    if (ti < t_cur) {
+                                        const bool pair_t = (ti + 1 < t_cur);
+                                        const int t0 = t_base + ti;
+                                        const int t1 = pair_t ? (t0 + 1) : t0;
+                                        const double2* lb0 = L_raw + (long long)t0 * g.l_stride + xh * 16 +
+                                                             (unsigned)(a0 * nxb + xb) * l_step;
+                                        const double2* lb1 = L_raw + (long long)t1 * g.l_stride + xh * 16 +
+                                                             (unsigned)(a0 * nxb + xb) * l_step;
+                                        load_t_dual(bank0, bank1, lb0, lb1, rb, warp, lane, pair_t);
+#if LRX_VSTAGE
+                                        if (v_pending) { lrx_kbox::cp_async_wait_all(); v_pending = false; }
+#endif
+                                        __syncthreads();
+                                        conv3_reg(bank0, bank1, v_src, my, xlim, ylim, warp, lane, pair_t);
+                                        __syncthreads();
+                                        decode_half(acc[ti], bank0, pc0, xh, warp, gr, tk);
+                                        if (pair_t) decode_half(acc[ti + 1], bank1, pc0, xh, warp, gr, tk);
+                                        __syncthreads();
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                        const double2* pc1 = pair_a ? (P_raw + (unsigned)((a0 + 1) * nxb + xb) * p_step) : pc0;
+#pragma unroll
+                        for (int ti = 0; ti < BT_REG; ++ti) {
+                            if (ti < t_cur) {
+                                const int t = t_base + ti;
+                                const double2* Lt = L_raw + (long long)t * g.l_stride + xh * 16;
+                                const double2* rb = R_raw + (long long)t * g.r_stride + r_off;
+                                const double2* lb0 = Lt + (unsigned)(a0 * nxb + xb) * l_step;
+                                const double2* lb1 = pair_a ? (Lt + (unsigned)((a0 + 1) * nxb + xb) * l_step) : lb0;
+                                load_t_dual(bank0, bank1, lb0, lb1, rb, warp, lane, pair_a);
+#if LRX_VSTAGE
+                                if (v_pending) { lrx_kbox::cp_async_wait_all(); v_pending = false; }
+#endif
+                                __syncthreads();
+                                conv3_reg(bank0, bank1, v_src, my, xlim, ylim, warp, lane, pair_a);
+                                __syncthreads();
+                                decode_half(acc[ti], bank0, pc0, xh, warp, gr, tk);
+                                if (pair_a) decode_half(acc[ti], bank1, pc1, xh, warp, gr, tk);
+                                __syncthreads();
+                            }
+                        }
+                    }
+                }
+#pragma unroll
+                for (int ti = 0; ti < BT_REG; ++ti) {
+                    if (ti < t_cur)
+                        flush_trial(acc[ti], A, slots, count, last, t_base + ti, c, it, b, yb,
+                                    first_ch, last_ch, warp, gr, tk, g);
+                }
+                __syncthreads();
+            }
+        }
+    }
+}
+)__lrx__";
+
+struct DecodeGeo {                          // the embedded sources declare the same struct
+    long long na, nxb, nxh, nb, nyb, mx, my, nc;
+    long long pairs, items, per, combos;
+    long long bt, t_groups, work, ngrp, n_chunks, chunk_pairs;
+    long long l_stride, r_stride, a_stride;
+    double scale;
+};
+
+static bool is_pow2_le8(int n) { return n >= 1 && n <= 8 && (n & (n - 1)) == 0; }
+
+static int select_reg_mode(int nkx, int nky, int nkz) {
+    const int nk = nkx * nky * nkz;
+    if (nk <= 8) return 1;
+    if (nk <= 64 && is_pow2_le8(nkx) && is_pow2_le8(nky) && is_pow2_le8(nkz)) return 2;
+    return 0;
+}
 
 // ctx, nkx, nky, nkz, K, MB, conj_r, fma, vstage, vreal
 using DKey = std::tuple<CUcontext, int, int, int, int, int, int, int, int, int>;
@@ -885,23 +1659,53 @@ static ffi::Error build_decode(int nkx, int nky, int nkz, int K, int mb, int con
         cr = api.CtxGetCurrent(&ctx);
         if (cr != CUDA_SUCCESS || ctx == nullptr) return fail("cuCtxGetCurrent", err_string(cr));
     }
-    int dev = 0, cc_major = 0, cc_minor = 0, smem_optin = 0, sms = 0, l2_bytes = 0;
+    int dev = 0, cc_major = 0, cc_minor = 0, smem_optin = 0, smem_sm = 0, sms = 0, l2_bytes = 0;
     if (cudaGetDevice(&dev) != cudaSuccess ||
         cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
         cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
         cudaDeviceGetAttribute(&smem_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&smem_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev) != cudaSuccess ||
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess)
         return fail("device attributes", "cudaDeviceGetAttribute");
     if (cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, dev) != cudaSuccess) l2_bytes = 0;
-    // Two banks always; the staged V tile when it fits beside them (the static `last` and the
-    // alignment slack are the 16 B).  Real float64 V halves the staged tile (64 -> 32 KiB at 8x8),
-    // unlocking LRX_VSTAGE = 1 on A100 (163 KiB opt-in SMEM).
+
     const lrx_kbox::Geometry geo{nkx, nky, nkz};
     const long long nk = static_cast<long long>(nkx) * nky * nkz;
     const long long v_elem_bytes = vreal ? 8LL : 16LL;
-    const long long smem2 = 2LL * kTile * kTile * geo.rs() * 16;
-    const long long smemv = smem2 + static_cast<long long>(kTile) * kTile * nk * v_elem_bytes;
+    const int reg_mode = select_reg_mode(nkx, nky, nkz);
+
+    long long smem2 = 0, smemv = 0;
+    int threads = kThreads, minb = 1, bt_reg = 1;
+    if (reg_mode > 0) {
+        const long long rs = nk | 1LL;
+        const long long vrs = nk | 1LL;
+        smem2 = 2LL * 32LL * rs * 16LL;
+        smemv = smem2 + 32LL * vrs * v_elem_bytes;
+    } else {
+        smem2 = 2LL * kTile * kTile * geo.rs() * 16LL;
+        smemv = smem2 + static_cast<long long>(kTile) * kTile * nk * v_elem_bytes;
+    }
     const int vstage = smemv + 16 <= smem_optin ? 1 : 0;
+    const long long smem = vstage ? smemv : smem2;
+    if (reg_mode > 0) {
+        const long long kw256 = (nk + 7) / 8;
+        if (2LL * (smem + 16) <= smem_sm && kw256 * mb <= 8) {
+            threads = 256;
+            minb = 2;
+        } else {
+            threads = 512;
+            minb = 1;
+        }
+        const long long kw = (nk + (threads / 32) - 1) / (threads / 32);
+        const int max_axis = std::max({nkx, nky, nkz});
+        // E_REG == 8 uses 32 fp64-half regs in conv3_reg, so cap acc to 4 blocks to stay spill-free.
+        const int max_acc_blocks = (reg_mode == 2 && max_axis == 8) ? 4 : 8;
+        if (kw * mb <= 8) {
+            const int raw_bt = static_cast<int>(max_acc_blocks / std::max(1LL, kw * mb));
+            bt_reg = raw_bt >= 4 ? 4 : (raw_bt >= 2 ? 2 : 1);
+        }
+    }
+
     const DKey key{ctx, nkx, nky, nkz, K, mb, conj_r, fma, vstage, vreal};
     std::lock_guard<std::mutex> lock(g_mu);
     if (auto it = g_dcache.find(key); it != g_dcache.end()) { *out = &it->second; return ffi::Error::Success(); }
@@ -915,7 +1719,7 @@ static ffi::Error build_decode(int nkx, int nky, int nkz, int K, int mb, int con
         return sticky("GATE mathdx-kconv-outer-arch", "got sm_" + std::to_string(cc_major * 10 + cc_minor) +
                       "; want sm_80+ (fp64 mma.m8n8k4); fix: none here -- the router keeps the unfused chain",
                       ffi::ErrorCode::kFailedPrecondition);
-    const long long kw = (nk + kThreads / 32 - 1) / (kThreads / 32);
+    const long long kw = (nk + threads / 32 - 1) / (threads / 32);
     if (smem2 + 16 > smem_optin || kw * mb > 8) {
         std::ostringstream os;
         os << "GATE mathdx-kconv-outer-decode-tile: got k-grid (" << nkx << "," << nky << "," << nkz << "), "
@@ -924,7 +1728,6 @@ static ffi::Error build_decode(int nkx, int nky, int nkz, int K, int mb, int con
               "here -- ffi.fft.klead_outer_decode_refusal routes such a shape to the outer conv + XLA decode";
         return sticky("tile", os.str(), ffi::ErrorCode::kInvalidArgument);
     }
-    const long long smem = vstage ? smemv : smem2;
     std::string why;
     const std::string cuda_inc = rtc::toolkit_include(&why);
     if (cuda_inc.empty()) return sticky("CUDA toolkit headers for NVRTC", why);
@@ -933,16 +1736,18 @@ static ffi::Error build_decode(int nkx, int nky, int nkz, int K, int mb, int con
         return sticky("GATE mathdx-headers", "got no cufftdx.hpp under " + root + "/include; want the "
                       "nvidia-mathdx wheel; fix: pip install nvidia-mathdx", ffi::ErrorCode::kFailedPrecondition);
     rtc::Program prog;
-    prog.src = kDecodeSrc;
-    prog.name = "lrx_kconv_outer_decode.cu";
+    prog.src = reg_mode > 0 ? kDecodeRegSrc : kDecodeSrc;
+    prog.name = reg_mode > 0 ? "lrx_kconv_outer_decode_reg.cu" : "lrx_kconv_outer_decode.cu";
     prog.headers = {{kbox::kHeaderName, kbox::kHeaderSrc}};
     prog.defs = {
         "--std=c++17", "--device-as-default-execution-space", "--generate-line-info",
         "--gpu-architecture=sm_" + std::to_string(cc_major) + std::to_string(cc_minor),
         "-DLRX_NX=" + std::to_string(nkx), "-DLRX_NY=" + std::to_string(nky), "-DLRX_NZ=" + std::to_string(nkz),
-        "-DLRX_K=" + std::to_string(K), "-DLRX_THREADS=" + std::to_string(kThreads),
-        "-DLRX_MB=" + std::to_string(mb), "-DLRX_CONJ=" + std::to_string(conj_r), "-DLRX_FMA=" + std::to_string(fma),
+        "-DLRX_K=" + std::to_string(K), "-DLRX_THREADS=" + std::to_string(threads),
+        "-DLRX_MINB=" + std::to_string(minb), "-DLRX_MB=" + std::to_string(mb),
+        "-DLRX_CONJ=" + std::to_string(conj_r), "-DLRX_FMA=" + std::to_string(fma),
         "-DLRX_VSTAGE=" + std::to_string(vstage), "-DLRX_VREAL=" + std::to_string(vreal),
+        "-DLRX_REGMODE=" + std::to_string(reg_mode), "-DLRX_BTREG=" + std::to_string(bt_reg),
         "-DLRX_SM=" + std::to_string(cc_major * 100 + cc_minor * 10)};
     rtc::mathdx_toolchain(root, cuda_inc, "cufftdx", &prog);
     prog.kernel = "lrx_kconv_outer_decode";
@@ -952,9 +1757,9 @@ static ffi::Error build_decode(int nkx, int nky, int nkz, int K, int mb, int con
     std::string path;
     if (!dir.empty()) {
         std::ostringstream name;
-        name << dir << "/kconv_outer_dec_" << nkx << "x" << nky << "x" << nkz << "_K" << K << "_mb" << mb << "_c"
-             << conj_r << (fma ? "_fma" : "") << (vstage ? "_vs" : "_vl2") << (vreal ? "_vr" : "")
-             << "_sm" << cc_major << cc_minor << "_" << key_hex << ".cubin";
+        name << dir << "/kconv_outer_dec_" << nkx << "x" << nky << "x" << nkz << "_K" << K << "_mb" << mb
+             << "_c" << conj_r << (fma ? "_fma" : "") << (vstage ? "_vs" : "_vl2") << (vreal ? "_vr" : "")
+             << "_r" << reg_mode << "_b" << bt_reg << "_sm" << cc_major << cc_minor << "_" << key_hex << ".cubin";
         path = name.str();
     }
     rtc::Image img;
@@ -963,16 +1768,22 @@ static ffi::Error build_decode(int nkx, int nky, int nkz, int K, int mb, int con
     Built b;
     b.fn = img.fn;
     b.smem = static_cast<int>(smem);
-    b.minb = 1;
+    b.minb = minb;
     b.sms = sms;
     b.l2_bytes = l2_bytes;
+    b.threads = threads;
+    b.reg_mode = reg_mode;
+    b.bt_reg = bt_reg;
     cr = api.FuncSetAttribute(b.fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, b.smem);
     if (cr != CUDA_SUCCESS) return sticky("cuFuncSetAttribute", err_string(cr));
     if (mklpin::announce_here() || mklpin::debug_print_here()) {
-        std::fprintf(stderr, "[kconv_outer] decode %s kgrid=(%d,%d,%d) K=%d c-blocks=%d conj_r=%d K-sum=%s V=%s/%s sm_%d%d "
-                     "in %.1f ms (8x8 tile, ping-pong 2 x 8 warps, 1 block/SM, smem=%d B of %d, cubin %s)\n",
-                     img.from_disk ? "disk-cache hit" : "NVRTC built", nkx, nky, nkz, K, mb, conj_r, fma ? "fma" : "dmma",
-                     vstage ? "staged" : "L2", vreal ? "f64" : "c128", cc_major, cc_minor, img.ms, b.smem, smem_optin,
+        std::fprintf(stderr, "[kconv_outer] decode %s kgrid=(%d,%d,%d) K=%d c-blocks=%d conj_r=%d K-sum=%s "
+                     "V=%s/%s mode=%s bt_reg=%d sm_%d%d in %.1f ms (%d threads, %d blocks/SM, smem=%d B of %d, "
+                     "cubin %s)\n",
+                     img.from_disk ? "disk-cache hit" : "NVRTC built", nkx, nky, nkz, K, mb, conj_r,
+                     fma ? "fma" : "dmma", vstage ? "staged" : "L2", vreal ? "f64" : "c128",
+                     reg_mode == 2 ? "reg-shfl" : (reg_mode == 1 ? "reg-1lane" : "smem-fusedx"), bt_reg,
+                     cc_major, cc_minor, img.ms, threads, minb, b.smem, smem_optin,
                      path.empty() ? "not cached (no cubin_dir)"
                                   : (img.from_disk ? path.c_str() : (img.stored ? "stored" : "store FAILED")));
     }
@@ -980,19 +1791,75 @@ static ffi::Error build_decode(int nkx, int nky, int nkz, int K, int mb, int con
     return ffi::Error::Success();
 }
 
-// The phase count: the fewest (waves x (pairs per combo + 1)), a flush weighed as one pair, with
-// the slots (one combo partial each) capped at 1/16 of U's bytes (one phase always allowed).
-static long long plan_phases(long long items, long long pairs, long long slots_resident, long long slot_bytes,
-                             long long u_bytes) {
-    long long best = 1, best_cost = -1;
-    const long long cap = std::max(items * slot_bytes, u_bytes / 16);
-    for (long long ngrp = 1; ngrp <= pairs; ++ngrp) {
-        const long long per = (pairs + ngrp - 1) / ngrp, n = (pairs + per - 1) / per;
-        if (n != ngrp) continue;
-        if (items * n * slot_bytes > cap) break;
-        const long long waves = (items * n + slots_resident - 1) / slots_resident;
-        const long long cost = waves * (per + 1);
-        if (best_cost < 0 || cost < best_cost) { best = n; best_cost = cost; }
+struct DecodePlan {
+    long long ngrp;
+    long long t_groups;
+    long long n_chunks;
+    long long chunk_units;
+};
+
+// Unified 2-D (ngrp, t_groups) cost search: jointly balances SM wave occupancy (over slots_resident
+// = sms * minb), scratch cost (capped to <= 256 MiB and bt * u_bytes / 16), in-SMEM/L2 W_R reuse
+// across trials, and yb-outer L2 chunking (with n_chunks = 1 whenever a single pass fits or tb <= bt_reg).
+static DecodePlan plan_decode_grid(long long items, long long work_units, long long bt,
+                                   long long slots_resident, long long slot_bytes, long long u_bytes,
+                                   long long l2_bytes, long long nb, long long nyb, long long v_unit_bytes,
+                                   long long a_tile_bytes, long long na, int bt_reg, bool is_reg_mode) {
+    DecodePlan best{1, 1, 1, work_units};
+    double best_cost = 1e30;
+    const long long max_scratch = std::min(256LL << 20, std::max(bt * items * slot_bytes, (bt * u_bytes) / 16));
+    const long long slots = std::max(1LL, slots_resident);
+    const long long reg_cap = std::max(1LL, static_cast<long long>(bt_reg));
+
+    for (long long t_grp = 1; t_grp <= bt; ++t_grp) {
+        const long long tb_max = (bt + t_grp - 1) / t_grp;
+        const long long actual_tg = (bt + tb_max - 1) / tb_max;
+        if (actual_tg != t_grp) continue;
+        // Per-trial effective work factor: slight advantage when bt_reg > 1 reuses staged V across trials.
+        const double reuse_div = static_cast<double>(std::min(tb_max, reg_cap));
+        const double trial_factor = 1.0 + 0.08 / reuse_div;
+
+        for (long long ngrp = 1; ngrp <= work_units; ++ngrp) {
+            const long long per = (work_units + ngrp - 1) / ngrp;
+            const long long actual_ng = (work_units + per - 1) / per;
+            if (actual_ng != ngrp) continue;
+            if (ngrp > 1 && bt * items * ngrp * slot_bytes > max_scratch) break;
+
+            const long long total_blocks = items * ngrp * t_grp;
+            const long long waves = (total_blocks + slots - 1) / slots;
+            const double flush_pen = (ngrp > 1) ? (3.5 * static_cast<double>(tb_max)) : 0.5;
+            const double cost = static_cast<double>(waves) *
+                                (static_cast<double>(per * tb_max) * trial_factor + flush_pen);
+            if (cost < best_cost) {
+                best_cost = cost;
+                best.ngrp = ngrp;
+                best.t_groups = t_grp;
+                best.chunk_units = per;
+            }
+            if (ngrp > 1 && total_blocks >= 4 * slots) break;
+        }
+    }
+
+    best.n_chunks = 1;
+    const long long tb_max = (bt + best.t_groups - 1) / best.t_groups;
+    const long long passes_per_block = (tb_max + reg_cap - 1) / reg_cap;
+    const long long x_tiles = is_reg_mode ? work_units : (work_units / std::max(1LL, na));
+    if (best.ngrp == 1 && passes_per_block > 1 && l2_bytes > 0 && x_tiles > 1) {
+        // With yb-outer, (b, tgrp) inner: at most ceil(slots / (nb * t_groups)) distinct yb tiles
+        // are active concurrently in L2.
+        const long long active_yb = std::min(nyb, (slots + nb * best.t_groups - 1) / (nb * best.t_groups));
+        const long long l2_budget = (l2_bytes * 3) / 5;
+        const long long max_x = std::max(1LL, l2_budget / std::max(1LL, active_yb * v_unit_bytes));
+        if (max_x < x_tiles) {
+            const long long cand_chunks = (x_tiles + max_x - 1) / max_x;
+            const long long v_saved = (passes_per_block - 1) * x_tiles * v_unit_bytes;
+            const long long a_extra = 2LL * (cand_chunks - 1) * tb_max * a_tile_bytes;
+            if (v_saved > a_extra) {
+                const long long chunk_x = (x_tiles + cand_chunks - 1) / cand_chunks;
+                best.chunk_units = is_reg_mode ? chunk_x : (chunk_x * na);
+                best.n_chunks = (work_units + best.chunk_units - 1) / best.chunk_units;
+            }
+        }
     }
     return best;
 }
@@ -1036,6 +1903,7 @@ static ffi::Error KleadOuterDecode(cudaStream_t stream, ffi::ScratchAllocator sc
         return bad("batched trial counts bl/br must be 1 or match A's batch dimension bt");
     const int64_t na = ld[lo + 0], nxb = ld[lo + 1], H = ld[lo + 3];
     const int64_t nb = rd[ro + 0], nyb = rd[ro + 1], mx = vd[0], my = vd[1], mb = pd[3];
+    const int64_t nxh = (mx + 3) / 4;
     const int64_t nc = ad[ao + 1], items = nb * nyb, pairs = na * nxb;
     if (ld[lo + 2] != nk || ld[lo + 4] != 8 || ld[lo + 5] != 4 || rd[ro + 2] != nk || rd[ro + 3] != H ||
         rd[ro + 4] != 8 || rd[ro + 5] != 4 || vd[2] != nk || pd[0] != na || pd[1] != nxb || pd[2] != nk ||
@@ -1053,49 +1921,26 @@ static ffi::Error KleadOuterDecode(cudaStream_t stream, ffi::ScratchAllocator sc
                                     vreal, mathdx_root, cubin_dir, &k);
         !e.success())
         return e;
+    const bool is_reg = k->reg_mode > 0;
+    const long long work_units = is_reg ? nxh : pairs;
     const long long slot_bytes = nk * mb * 64 * 16;
-    const long long ngrp = plan_phases(items, pairs, k->sms, bt * slot_bytes, nk * na * mx * nb * my * 16);
-    long long n_chunks = 1, chunk_pairs = (pairs + ngrp - 1) / ngrp;
-    if (ngrp == 1 && bt > 1 && k->l2_bytes > 0 && nxb > 1) {
-        const long long active_items = std::min<long long>(items, k->sms);
-        const long long active_yb = std::min<long long>(nyb, (active_items + nb - 1) / nb);
-        const long long v_tile_bytes = 64LL * nk * (vreal ? 8LL : 16LL);
-        const long long a_tile_bytes = nk * nc * 8LL * 16LL;
-        const long long l2_budget = (static_cast<long long>(k->l2_bytes) * 3) / 5;
-        const long long max_xb = std::max(1LL, l2_budget / std::max(1LL, active_yb * v_tile_bytes));
-        if (max_xb < nxb) {
-            const long long cand_chunks = (nxb + max_xb - 1) / max_xb;
-            const long long v_saved = (bt - 1) * nxb * v_tile_bytes;
-            const long long a_extra = 2LL * (cand_chunks - 1) * bt * a_tile_bytes;
-            if (v_saved > a_extra) {
-                const long long chunk_xb = (nxb + cand_chunks - 1) / cand_chunks;
-                chunk_pairs = chunk_xb * na;
-                n_chunks = (pairs + chunk_pairs - 1) / chunk_pairs;
-            }
-        }
-    }
+    const long long slots_resident = static_cast<long long>(k->sms) * k->minb;
+    const long long v_unit_bytes = (is_reg ? 32LL : 64LL) * nk * (vreal ? 8LL : 16LL);
+    const long long a_tile_bytes = nk * nc * 8LL * 16LL;
+    const DecodePlan plan = plan_decode_grid(
+        items, work_units, bt, slots_resident, slot_bytes, nk * na * mx * nb * my * 16,
+        k->l2_bytes, nb, nyb, v_unit_bytes, a_tile_bytes, na, k->bt_reg, is_reg);
+    const long long ngrp = plan.ngrp;
+    const long long t_groups = plan.t_groups;
     const long long combos = items * ngrp;
-    // Split bt trials across t_groups blocks when combos alone suffers SM wave-quantization tail
-    // (e.g. 138 items on 108 SMs leaves 78 SMs idle in wave 2). Minimizes waves * (tb + 0.35)
-    // to balance full SM occupancy against in-L2 W_R reuse across trials, with zero extra scratch.
-    long long t_groups = 1;
-    if (bt > 1 && k->sms > 1) {
-        double best_cost = 1e30;
-        for (long long tg = 1; tg <= bt; ++tg) {
-            const long long tb_max = (bt + tg - 1) / tg;
-            const long long w_cnt = combos * tg;
-            const long long waves = (w_cnt + k->sms - 1) / k->sms;
-            const double cost = static_cast<double>(waves) * (static_cast<double>(tb_max) + 0.35);
-            if (cost < best_cost) { best_cost = cost; t_groups = tg; }
-        }
-    }
+
     DecodeGeo g{};
-    g.na = na; g.nxb = nxb; g.nb = nb; g.nyb = nyb; g.mx = mx; g.my = my; g.nc = nc;
+    g.na = na; g.nxb = nxb; g.nxh = nxh; g.nb = nb; g.nyb = nyb; g.mx = mx; g.my = my; g.nc = nc;
     g.pairs = pairs; g.items = items;
-    g.per = (pairs + ngrp - 1) / ngrp;
+    g.per = (work_units + ngrp - 1) / ngrp;
     g.combos = combos;
     g.bt = bt; g.t_groups = t_groups; g.work = combos * t_groups;
-    g.ngrp = ngrp; g.n_chunks = n_chunks; g.chunk_pairs = chunk_pairs;
+    g.ngrp = ngrp; g.n_chunks = plan.n_chunks; g.chunk_pairs = plan.chunk_units;
     g.l_stride = bl > 1 ? na * nxb * nk * H * 32 : 0;
     g.r_stride = br > 1 ? nb * nyb * nk * H * 32 : 0;
     g.a_stride = nk * nc * nb * my;
@@ -1120,8 +1965,9 @@ static ffi::Error KleadOuterDecode(cudaStream_t stream, ffi::ScratchAllocator sc
     const void* cp = Pcr.untyped_data();
     void* ap = A->untyped_data();
     void* args[] = {(void*)&lp, (void*)&rp, (void*)&vp, (void*)&cp, (void*)&ap, (void*)&sp, (void*)&np, (void*)&g};
-    const long long grid = std::min<long long>(k->sms, g.work);
-    CUresult cr = driver_api().LaunchKernel(k->fn, static_cast<unsigned>(grid), 1, 1, kThreads, 1, 1,
+    const long long grid = std::min<long long>(slots_resident, g.work);
+    CUresult cr = driver_api().LaunchKernel(k->fn, static_cast<unsigned>(grid), 1, 1,
+                                            static_cast<unsigned>(k->threads), 1, 1,
                                             static_cast<unsigned>(k->smem), reinterpret_cast<CUstream>(stream),
                                             args, nullptr);
     if (cr != CUDA_SUCCESS) return fail("cuLaunchKernel", err_string(cr));

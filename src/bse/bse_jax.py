@@ -102,6 +102,8 @@ def _preview_lanczos(
     report=None,
     full_bse_solver: str = "davidson",
     full_bse_instability: str = "refuse",
+    exchange_channel: str | None = None,
+    sym=None,
 ) -> dict:
     full_davidson = not tda and full_bse_solver == "davidson"
     if not tda and not full_davidson and kgrid is not None:
@@ -145,6 +147,9 @@ def _preview_lanczos(
             q0_head="diagonal",       # operands via bse_head.head_shifted_eps_c
             need_W=include_W,         # local_fields: no W read, rebuilt or kept
             coupling_legs=not tda,    # TDA: psi_c_Y / psi_v_X are never read
+            cell_volume=cell_volume,
+            exchange_channel=exchange_channel,
+            sym=sym,
         )
         qp_rotation = data.get("qp_rotation")
         grid_x, grid_y = mesh_xy.devices.shape
@@ -356,34 +361,8 @@ def _preview_lanczos(
             _out.result(f"eigenvectors.h5: {int(n_write)} states"
                         + (" with <0|r|S>" if dipoles is not None else ""))
 
-    # Every root, in BerkeleyGW's own files (with its dipoles when computed).
-    energies_ev = eigenvalues_host[:n_eig] * ryd2ev
-    noeh = None
-    if d_alpha is not None:
-        from .absorption_common import window_band_energies
-        ec_ry, ev_ry = window_band_energies(data)
-        noeh = (ec_ry * ryd2ev, ev_ry * ryd2ev, d_alpha)
-    roots_files = _write_all_roots(
-        input_file, energies_ev, dipoles, nk, noeh=noeh,
-        polarization=(spectrum or haydock or {}).get("polarization"),
-        triplet=bgw_spin_kernel(int(data["psi_c_X"].shape[2]), include_W,
-                               channel=data.get("exchange_channel", "singlet")) == 0)
-    spectrum_files = []
-    if dipoles is not None and spectrum is not None:
-        # BerkeleyGW's absorption_eh.dat / absorption_noeh.dat from the solved
-        # states and the window transitions (complete below the highest root).
-        from .absorption_common import polarization_directions, write_state_spectra
-        from .bse_window import _parse_wfn_path
-        directions, labels = polarization_directions(
-            spectrum["polarization"], _parse_wfn_path(input_file))
-        spectrum_files = write_state_spectra(
-            energies_Ry=eigenvalues_host[:n_eig], exciton_dipoles=dipoles,
-            d_alpha=d_alpha, de_cv=de_op, directions=directions, labels=labels,
-            V_cell=float(cell_volume), nk=nk, n_spinor=int(data["psi_c_X"].shape[2]),
-            width_eV=spectrum["width_ev"], kind=spectrum["kind"],
-            omegas_eV=spectrum["omegas_ev"], no_eps1=spectrum["no_eps1"],
-            prefix=spectrum["prefix"])
-        log.info(f"absorption spectra from {int(n_eig)} states: {', '.join(spectrum_files)}")
+    # Run Haydock BEFORE rank-0 root/spectrum file writes so peer ranks do not
+    # sit idle waiting at Haydock's first collective while rank 0 writes .dat files.
     haydock_files = []
     if haydock is not None:
         # ε₂(ω) by the Haydock recursion on THIS payload: the loaded bundle,
@@ -423,6 +402,35 @@ def _preview_lanczos(
                           if data["densified"] else None))
             _hay.result(f"{haydock['out_prefix']}.h5, eta "
                         f"{haydock['eta_ev']:.4f} eV")
+
+    # Every root, in BerkeleyGW's own files (with its dipoles when computed).
+    energies_ev = eigenvalues_host[:n_eig] * ryd2ev
+    noeh = None
+    if d_alpha is not None:
+        from .absorption_common import window_band_energies
+        ec_ry, ev_ry = window_band_energies(data)
+        noeh = (ec_ry * ryd2ev, ev_ry * ryd2ev, d_alpha)
+    roots_files = _write_all_roots(
+        input_file, energies_ev, dipoles, nk, noeh=noeh,
+        polarization=(spectrum or haydock or {}).get("polarization"),
+        triplet=bgw_spin_kernel(int(data["psi_c_X"].shape[2]), include_W,
+                               channel=data.get("exchange_channel", "singlet")) == 0)
+    spectrum_files = []
+    if dipoles is not None and spectrum is not None:
+        # BerkeleyGW's absorption_eh.dat / absorption_noeh.dat from the solved
+        # states and the window transitions (complete below the highest root).
+        from .absorption_common import polarization_directions, write_state_spectra
+        from .bse_window import _parse_wfn_path
+        directions, labels = polarization_directions(
+            spectrum["polarization"], _parse_wfn_path(input_file))
+        spectrum_files = write_state_spectra(
+            energies_Ry=eigenvalues_host[:n_eig], exciton_dipoles=dipoles,
+            d_alpha=d_alpha, de_cv=de_op, directions=directions, labels=labels,
+            V_cell=float(cell_volume), nk=nk, n_spinor=int(data["psi_c_X"].shape[2]),
+            width_eV=spectrum["width_ev"], kind=spectrum["kind"],
+            omegas_eV=spectrum["omegas_ev"], no_eps1=spectrum["no_eps1"],
+            prefix=spectrum["prefix"])
+        log.info(f"absorption spectra from {int(n_eig)} states: {', '.join(spectrum_files)}")
 
     if report is not None:
         # RESULTS: the exciton table, the window's lowest direct transition
@@ -1183,7 +1191,7 @@ def _report_environment(report, args):
             if args.write_eigs is not None else "not requested"),
     ))
     report.sampling(wfn=wfn, sym=sym)
-    return wfn_path, wfn
+    return wfn_path, wfn, sym
 
 
 def main(argv=None) -> int:
@@ -1207,7 +1215,7 @@ def main(argv=None) -> int:
         report.devices(mesh_role="BSE transition axes c x v")
         report.settings(settings_rows(args, source=deck_source(args.deck_named)))
 
-        wfn_path, wfn = _report_environment(report, args)
+        wfn_path, wfn, sym = _report_environment(report, args)
 
         result = _preview_lanczos(
             args.input,
@@ -1240,6 +1248,8 @@ def main(argv=None) -> int:
             report=report,
             full_bse_solver=args.full_bse_solver,
             full_bse_instability=args.full_bse_instability,
+            exchange_channel=getattr(args, "spin_channel", None),
+            sym=sym,
         )
 
         wfn.close()
