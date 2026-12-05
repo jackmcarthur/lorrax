@@ -887,8 +887,10 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
                     if len(candidates) > 1 else ""))
         if auto and density_start and counted is not None:
             from .refine_stage import grow_to_tolerance
+            deck = getattr(args, "sigma_deck", None) or {}
             grown = grow_to_tolerance(
                 args, counted[0], densities, wfn, sym, receipt, n_unique, row,
+                sys_dim=int(deck.get("sys_dim", 3) or 3),
                 place=lambda n_new: _place_density_start(
                     args, n_new, avec_ang, weight, mesh, mesh_axis, fft_grid, n_rtot,
                     orbit_aware, R, Rinv, tau, n_sym),

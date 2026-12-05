@@ -139,3 +139,7 @@ def test_auto_count_grows_until_the_tolerances_residual():
     steps = [b / a for a, b in zip([272] + placed[:-1], placed)]
     assert all(GROW_STEP[0] - 0.01 <= s <= GROW_STEP[1] + 0.01 for s in steps)
     assert got.receipt["j_v_end"] <= GROW_SLACK * rule.residual
+    # a slab is checked, not grown: the map is about ten times conservative for the slab kernel (WSe2)
+    assert grow_to_tolerance(None, rule, dens, wfn, None, {"j_v_end": 6e-5}, 272, row,
+                             place=None, refine=None, sys_dim=2) is None
+    assert "slab" in rows[-1][1]

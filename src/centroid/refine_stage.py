@@ -242,18 +242,21 @@ def _probe_sphere(fft_grid):
     return np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1).reshape(-1, 3)
 
 
-def grow_to_tolerance(args, rule, densities, wfn, sym, receipt, n_written, row, *, place, refine):
+def grow_to_tolerance(args, rule, densities, wfn, sym, receipt, n_written, row, *, place, refine, sys_dim=3):
     """``n_centroids auto`` with the refinement: grow the set while the refinement's J_v exceeds ``GROW_SLACK``
-    times the tolerance's J_v (``rule.residual``).  Each round places the density start at ``N`` times the ratio
+    times the tolerance's J_v (``rule.residual``).  Bulk cells only (``sys_dim`` 3): for the slab kernel the map is
+    about ten times conservative in J (WSe2 met 1.15 meV at 2.4 times the target), so a slab is checked and kept.  Each round places the density start at ``N`` times the ratio
     of the phase-space floors at the two residuals (kept within ``GROW_STEP``) and refines it.  Returns the last
     refined namespace (``rows``, ``lattice``, ``receipt``, with ``grown_from`` and ``rounds`` in the receipt), or
     ``None`` when the first set already meets the tolerance."""
     from .count_rule import phase_space_floor
     target = float(rule.residual)
     j_v = float(receipt.get("j_v_end", 0.0))
-    if not densities or j_v <= GROW_SLACK * target:
+    if not densities or j_v <= GROW_SLACK * target or int(sys_dim) != 3:
         row("count check", f"J_v {j_v:.2e} after the refinement; {target:.2e} needed for "
-                           f"{rule.tolerance_mev:g} meV: kept")
+                           f"{rule.tolerance_mev:g} meV: kept"
+                           + ("" if j_v <= GROW_SLACK * target or int(sys_dim) == 3 else
+                              " (slab: the map is conservative for the slab kernel)"))
         return None
     n0, n_now, best, rounds = int(n_written), int(n_written), None, 0
     while j_v > GROW_SLACK * target and rounds < GROW_ROUNDS:
