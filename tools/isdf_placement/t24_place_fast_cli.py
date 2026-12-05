@@ -11,6 +11,7 @@ start of N points (default 336 / 480);  nio: the centroid file given (L 1-64, R 
 CLI options after the second argument are passed on (e.g. --star --n-probe 8 --maxiter 10 --objective series).
 """
 import json, os, subprocess, sys, time
+os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
 import numpy as np
 
 name, item, extra = sys.argv[1], (sys.argv[2] if len(sys.argv) > 2 else ""), sys.argv[3:]
