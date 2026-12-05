@@ -107,6 +107,11 @@ inline Plan kbox_plan(int nx, int ny, int nz, int group, int n_operands, int ele
     const int tp = 16;
     return Plan{1, tp, threads, 8, (long long)n_operands * tp * g.pr() * elem};
 }
+
+inline bool is_pow2_le8(int n) { return n >= 1 && n <= 8 && (n & (n - 1)) == 0; }
+inline bool warp_fft3d_eligible(int nx, int ny, int nz) {
+    return (nx * ny * nz <= 64) && is_pow2_le8(nx) && is_pow2_le8(ny) && is_pow2_le8(nz);
+}
 #endif
 
 }  // namespace lrx_kbox
@@ -996,6 +1001,266 @@ __device__ void pencil_group_warp_pass(const C* y, long long ncols, long long n_
         mid.finish(p, inst, member, live, v);
     }
 }
+
+#if !LRX_KBOX_DIRECT_DFT
+// Warp-shuffle register-resident 3-D FFT for power-of-2 grids with NK <= 64 and axes <= 8
+// (shared by kconv_outer REG_MODE==2 and kconv_mathdx Mode 1 register path).
+// Each sub-warp of S_LANE = NK / E_REG lanes holds one complete 3-D box in E_REG = max(NX,NY,NZ)
+// registers per lane (BPW = 32 / S_LANE boxes per warp), executing Z -> Y -> X cuFFTDx Thread
+// FFTs with 0 SMEM and 0 __syncthreads() via split-.x/.y 1-bit butterfly warp shuffles.
+template <int NX, int NY, int NZ, int Arch>
+struct WarpFft3D {
+    __host__ __device__ static constexpr int ilog2_ct(int n) {
+        int r = 0;
+        while ((1 << r) < n) ++r;
+        return r;
+    }
+    __host__ __device__ static constexpr int max3_ct(int a, int b, int c) {
+        return (a > b ? (a > c ? a : c) : (b > c ? b : c));
+    }
+    static constexpr int NK = NX * NY * NZ;
+    static constexpr int E_REG = max3_ct(NX, NY, NZ);
+    static constexpr int S_LANE = NK / E_REG;
+    static constexpr int LOG_E = ilog2_ct(E_REG);
+    static constexpr int LOG_S = ilog2_ct(S_LANE);
+    static constexpr int BPW = 32 / S_LANE;
+    static constexpr int LX = ilog2_ct(NX), LY = ilog2_ct(NY), LZ = ilog2_ct(NZ);
+    static constexpr bool BANK_YXZ = (LZ >= LY);
+
+    struct BitMap { int reg[3]; int lane[4]; };
+    struct AxisSwap {
+        int w;
+        int lane_pos[3];
+        int pre_perm[8], inv_pre[8], post_perm[8], inv_post[8];
+        BitMap after;
+    };
+    struct SwizPlan { int n; int bit[4]; };
+
+    // Bank k-index permutation: Z in high bits (loaded directly into registers for Z pass) and
+    // Y/X in low lane bits so after Z->Y->X, bit 0 stays in `lane` (16-byte aligned V swizzle).
+    __device__ __forceinline__ static int bank_k(int k) {
+        const int kz = k & (NZ - 1);
+        const int ky = (k >> LZ) & (NY - 1);
+        const int kx = k >> (LY + LZ);
+        if constexpr (BANK_YXZ) return (kz << (LX + LY)) | (kx << LY) | ky;
+        else                    return (kz << (LX + LY)) | (ky << LX) | kx;
+    }
+
+    __host__ __device__ static constexpr BitMap init_bitmap() {
+        int bits[6] = {0, 0, 0, 0, 0, 0};
+        int pos = 0;
+        if constexpr (BANK_YXZ) {
+            for (int i = 0; i < LY; ++i) bits[pos++] = LZ + i;
+            for (int i = 0; i < LX; ++i) bits[pos++] = LY + LZ + i;
+            for (int i = 0; i < LZ; ++i) bits[pos++] = i;
+        } else {
+            for (int i = 0; i < LX; ++i) bits[pos++] = LY + LZ + i;
+            for (int i = 0; i < LY; ++i) bits[pos++] = LZ + i;
+            for (int i = 0; i < LZ; ++i) bits[pos++] = i;
+        }
+        BitMap bm{{0, 0, 0}, {0, 0, 0, 0}};
+        for (int p = 0; p < LOG_S; ++p) bm.lane[p] = bits[p];
+        for (int i = 0; i < LOG_E; ++i) bm.reg[i] = bits[LOG_S + i];
+        return bm;
+    }
+
+    __host__ __device__ static constexpr AxisSwap plan_bring(BitMap cur, int ax_lo, int ax_len) {
+        AxisSwap sp{0, {0, 0, 0}, {0,1,2,3,4,5,6,7}, {0,1,2,3,4,5,6,7},
+                    {0,1,2,3,4,5,6,7}, {0,1,2,3,4,5,6,7}, cur};
+        if (ax_len <= 0) return sp;
+        int w = 0;
+        for (int p = 0; p < LOG_S; ++p)
+            if (cur.lane[p] >= ax_lo && cur.lane[p] < ax_lo + ax_len) sp.lane_pos[w++] = p;
+        sp.w = w;
+        int evict[3] = {0, 0, 0}, keep[3] = {0, 0, 0}, ne = 0, nk_ = 0;
+        for (int i = 0; i < LOG_E; ++i) {
+            const bool in_ax = (cur.reg[i] >= ax_lo && cur.reg[i] < ax_lo + ax_len);
+            if (!in_ax && ne < w) evict[ne++] = i;
+            else keep[nk_++] = i;
+        }
+        int src_pre[3] = {0, 0, 0}, mid_reg[3] = {0, 0, 0};
+        for (int d = 0; d < w; ++d) { src_pre[d] = evict[d]; mid_reg[d] = cur.reg[evict[d]]; }
+        for (int d = w; d < LOG_E; ++d) { src_pre[d] = keep[d - w]; mid_reg[d] = cur.reg[keep[d - w]]; }
+        for (int e_new = 0; e_new < E_REG; ++e_new) {
+            int e_old = 0;
+            for (int d = 0; d < LOG_E; ++d) e_old |= (((e_new >> d) & 1) << src_pre[d]);
+            sp.pre_perm[e_new] = e_old;
+            sp.inv_pre[e_old] = e_new;
+        }
+        int sw_reg[3] = {mid_reg[0], mid_reg[1], mid_reg[2]};
+        BitMap nxt = cur;
+        for (int d = 0; d < w; ++d) {
+            sw_reg[d] = cur.lane[sp.lane_pos[d]];
+            nxt.lane[sp.lane_pos[d]] = mid_reg[d];
+        }
+        for (int d = 0; d < ax_len; ++d) nxt.reg[d] = ax_lo + d;
+        int nr = ax_len;
+        for (int i = 0; i < LOG_E; ++i)
+            if (sw_reg[i] < ax_lo || sw_reg[i] >= ax_lo + ax_len) nxt.reg[nr++] = sw_reg[i];
+        int src_post[3] = {0, 0, 0};
+        for (int d = 0; d < LOG_E; ++d)
+            for (int i = 0; i < LOG_E; ++i)
+                if (sw_reg[i] == nxt.reg[d]) { src_post[d] = i; break; }
+        for (int e_new = 0; e_new < E_REG; ++e_new) {
+            int e_old = 0;
+            for (int d = 0; d < LOG_E; ++d) e_old |= (((e_new >> d) & 1) << src_post[d]);
+            sp.post_perm[e_new] = e_old;
+            sp.inv_post[e_old] = e_new;
+        }
+        sp.after = nxt;
+        return sp;
+    }
+
+    template <int STEP>
+    __host__ __device__ static constexpr AxisSwap sw_step() {
+        constexpr AxisSwap sw_z = plan_bring(init_bitmap(), 0, LZ);
+        if constexpr (STEP == 0) return sw_z;
+        constexpr AxisSwap sw_y = plan_bring(sw_z.after, LZ, LY);
+        if constexpr (STEP == 1) return sw_y;
+        return plan_bring(sw_y.after, LY + LZ, LX);
+    }
+    __host__ __device__ static constexpr BitMap bm_mid_ct() { return sw_step<2>().after; }
+
+    __host__ __device__ static constexpr int reg_k(BitMap bm, int e) {
+        int rk = 0;
+        for (int d = 0; d < LOG_E; ++d) rk |= (((e >> d) & 1) << bm.reg[d]);
+        return rk;
+    }
+    __device__ __forceinline__ static int lane_k(BitMap bm, int sl) {
+        int lk = 0;
+#pragma unroll
+        for (int p = 0; p < LOG_S; ++p) lk |= (((sl >> p) & 1) << bm.lane[p]);
+        return lk;
+    }
+
+    __host__ __device__ static constexpr SwizPlan v_swiz_plan() {
+        constexpr BitMap bm = bm_mid_ct();
+        SwizPlan sp{0, {0, 0, 0, 0}};
+        for (int b = 0; b < 4; ++b) {
+            bool in_lane = false;
+            for (int p = 0; p < LOG_S; ++p)
+                if (bm.lane[p] == b) in_lane = true;
+            if (!in_lane) sp.bit[sp.n++] = b;
+        }
+        return sp;
+    }
+    __host__ __device__ static constexpr bool v_swiz_valid() {
+        constexpr SwizPlan sp = v_swiz_plan();
+        for (int d = 0; d < sp.n; ++d)
+            if (sp.bit[d] <= 0 || sp.bit[d] >= LX + LY + LZ) return false;
+        return true;
+    }
+    __device__ __forceinline__ static int v_swiz(int j) {
+        constexpr SwizPlan sp = v_swiz_plan();
+        int x = 0;
+#pragma unroll
+        for (int d = 0; d < 4; ++d)
+            if (d < sp.n) x |= (((j >> d) & 1) << sp.bit[d]);
+        return x;
+    }
+
+    template <int N_ELEM, int STRIDE, int MASK, class C>
+    __device__ __forceinline__ static void butterfly_stage(C* p, int sl) {
+        using R = decltype(C::x);
+        const bool b = (sl & MASK) != 0;
+#pragma unroll
+        for (int i = 0; i < N_ELEM; i += 2 * STRIDE) {
+#pragma unroll
+            for (int k = 0; k < STRIDE; ++k) {
+                const int a = i + k, c = a + STRIDE;
+                const R sx = b ? p[a].x : p[c].x;
+                const R rx = __shfl_xor_sync(0xffffffffu, sx, MASK);
+                if (b) p[a].x = rx; else p[c].x = rx;
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < N_ELEM; i += 2 * STRIDE) {
+#pragma unroll
+            for (int k = 0; k < STRIDE; ++k) {
+                const int a = i + k, c = a + STRIDE;
+                const R sy = b ? p[a].y : p[c].y;
+                const R ry = __shfl_xor_sync(0xffffffffu, sy, MASK);
+                if (b) p[a].y = ry; else p[c].y = ry;
+            }
+        }
+    }
+
+    template <int W, int M0, int M1, int M2, class C>
+    __device__ __forceinline__ static void warp_swap_mask(C (&r)[E_REG], int sl) {
+        if constexpr (W == 1) {
+#pragma unroll
+            for (int g = 0; g < E_REG; g += 2) butterfly_stage<2, 1, M0>(r + g, sl);
+        } else if constexpr (W == 2) {
+#pragma unroll
+            for (int g = 0; g < E_REG; g += 4) {
+                butterfly_stage<4, 1, M0>(r + g, sl);
+                butterfly_stage<4, 2, M1>(r + g, sl);
+            }
+        } else if constexpr (W == 3) {
+            butterfly_stage<8, 1, M0>(r, sl);
+            butterfly_stage<8, 2, M1>(r, sl);
+            butterfly_stage<8, 4, M2>(r, sl);
+        }
+    }
+
+    __host__ __device__ static constexpr bool perm_is_id(const int (&p)[8]) {
+        for (int e = 0; e < E_REG; ++e) if (p[e] != e) return false;
+        return true;
+    }
+
+    template <class C>
+    __device__ __forceinline__ static void permute_reg(C (&r)[E_REG], const int (&p)[8]) {
+        C t[E_REG];
+#pragma unroll
+        for (int e = 0; e < E_REG; ++e) t[e] = r[p[e]];
+#pragma unroll
+        for (int e = 0; e < E_REG; ++e) r[e] = t[e];
+    }
+
+    template <int STEP, bool INV, class C>
+    __device__ __forceinline__ static void bring_impl(C (&r)[E_REG], int sl) {
+        constexpr AxisSwap sp = sw_step<STEP>();
+        if constexpr (!INV) {
+            if constexpr (!perm_is_id(sp.pre_perm)) permute_reg(r, sp.pre_perm);
+        } else {
+            if constexpr (!perm_is_id(sp.inv_post)) permute_reg(r, sp.inv_post);
+        }
+        if constexpr (sp.w > 0) {
+            constexpr int m0 = 1 << sp.lane_pos[0];
+            constexpr int m1 = sp.w > 1 ? (1 << sp.lane_pos[1]) : 0;
+            constexpr int m2 = sp.w > 2 ? (1 << sp.lane_pos[2]) : 0;
+            warp_swap_mask<sp.w, m0, m1, m2>(r, sl);
+        }
+        if constexpr (!INV) {
+            if constexpr (!perm_is_id(sp.post_perm)) permute_reg(r, sp.post_perm);
+        } else {
+            if constexpr (!perm_is_id(sp.inv_pre)) permute_reg(r, sp.inv_pre);
+        }
+    }
+
+    template <int N, fft_direction Dir, class C>
+    __device__ __forceinline__ static void run_axis(C (&r)[E_REG]) {
+        if constexpr (N > 1) {
+#pragma unroll
+            for (int g = 0; g < E_REG; g += N) line_fft<N, Arch, Dir>(r + g, 1);
+        }
+    }
+
+    template <class C>
+    __device__ __forceinline__ static void fft_inv(C (&r)[E_REG], int sl) {
+        bring_impl<0, false>(r, sl); run_axis<NZ, fft_direction::inverse>(r);
+        bring_impl<1, false>(r, sl); run_axis<NY, fft_direction::inverse>(r);
+        bring_impl<2, false>(r, sl); run_axis<NX, fft_direction::inverse>(r);
+    }
+
+    template <class C>
+    __device__ __forceinline__ static void fft_fwd(C (&r)[E_REG], int sl) {
+        run_axis<NX, fft_direction::forward>(r); bring_impl<2, true>(r, sl);
+        run_axis<NY, fft_direction::forward>(r); bring_impl<1, true>(r, sl);
+        run_axis<NZ, fft_direction::forward>(r); bring_impl<0, true>(r, sl);
+    }
+};
+#endif
 
 }  // namespace lrx_kbox
 #endif

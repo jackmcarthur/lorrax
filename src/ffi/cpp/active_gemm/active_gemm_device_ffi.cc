@@ -148,8 +148,8 @@ static ffi::Error kernels(std::string_view cache_dir, Kernels* out) {
     if (dmma) {
         k.smem_z = static_cast<unsigned>(dmma_stages * 2 * kTk * kTm * 16);
         k.smem_d = static_cast<unsigned>(dmma_stages * 2 * kTk * kTm * 8);
-        k.smem_z32 = static_cast<unsigned>(2 * 2 * kTk * 32 * 16);
-        k.smem_d32 = static_cast<unsigned>(2 * 2 * kTk * 32 * 8);
+        k.smem_z32 = static_cast<unsigned>(3 * 2 * kTk * 32 * 16);
+        k.smem_d32 = static_cast<unsigned>(3 * 2 * kTk * 32 * 8);
 #if defined(LRX_LEG_CUDA)
         const rtc::DriverApi& api = rtc::driver_api();
         auto set_optin = [&](rtc::Function f, unsigned bytes) -> ffi::Error {
@@ -232,7 +232,8 @@ static ffi::Error Launch(lrx::gpu::Stream stream, ffi::AnyBuffer a, ffi::AnyBuff
     const auto useful = [&](int64_t t) {
         return double(m) * double(n) / (double((m + t - 1) / t * t) * double((n + t - 1) / t * t));
     };
-    const bool small = ks.z32 != nullptr && useful(32) > useful(64) + 0.05 && (m + 31) / 32 <= 65535;
+    const bool small = ks.z32 != nullptr && useful(32) > useful(64) + 0.05 &&
+                       (useful(64) < 0.75 || (m < n ? m : n) <= 256) && (m + 31) / 32 <= 65535;
     const int64_t bt = small ? 32 : kTm;
     const bool cj = conj_b != 0 && dt == ffi::DataType::C128;   // real B: conj is the identity
     rtc::Function fn = dt == ffi::DataType::C128

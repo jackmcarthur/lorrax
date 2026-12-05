@@ -510,7 +510,7 @@ __device__ __forceinline__ lrx_z lrx_dacc(double re, double im, lrx_z) { lrx_z z
 // TK-slab):
 //   * 64x64: 3-stage TK=8 (48 KiB c128, wait_group 1, 2 blocks/SM on A100/H100) or 2-stage
 //            fallback (32 KiB c128) on smaller-SMEM GPUs.
-//   * 32x32: 2-stage TK=8 (16 KiB c128, 4 blocks/SM on A100/H100).
+//   * 32x32: 3-stage TK=8 (24 KiB c128, wait_group 1, 4 blocks/SM on A100/H100).
 // Both As and Bs stream asynchronously via cp.async; after wait_group completes for stage `cur`,
 // each thread weights only the As[cur] elements it itself issued (already in SMEM, zero HBM stall,
 // zero extra barrier) before the slab's single __syncthreads(), hoisting Wq completely out of the
@@ -611,7 +611,7 @@ __device__ __forceinline__ void lrx_dmma_loop_cpasync(
     }
 }
 
-// BM x BN block tile (64 x 64 2/3-stage or 32 x 32 2-stage cp.async in dynamic AoS SMEM).
+// BM x BN block tile (64 x 64 2/3-stage or 32 x 32 3-stage cp.async in dynamic AoS SMEM).
 template <typename T, int BM, int BN, bool CJ>
 __device__ __forceinline__ void lrx_active_gemm_dmma(
     const T* __restrict__ A, const T* __restrict__ B, const T* __restrict__ W,
@@ -619,7 +619,7 @@ __device__ __forceinline__ void lrx_active_gemm_dmma(
     double alpha_re, double alpha_im, double beta_re, double beta_im, int read_c) {
     extern __shared__ unsigned char lrx_dmma_smem_raw[];
     constexpr int WM = BM / 2, WN = BN / 4, RT = WM / 8, CT = WN / 8;
-    constexpr int kStages = (BM >= 64) ? LRX_DMMA_STAGES : 2;
+    constexpr int kStages = (BM >= 64) ? LRX_DMMA_STAGES : 3;
     static_assert(RT * 8 * 2 == BM && CT * 8 * 4 == BN, "block tile / warp grid");
     static_assert((BM % 16) == 0 && (BN % 16) == 0, "DMMA swizzle tile alignment");
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;

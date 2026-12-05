@@ -21,7 +21,7 @@
 
 namespace lorrax_ffi::lg_project {
 
-constexpr int kBm = 32;
+constexpr int kBm = 16;
 constexpr int kBn = 32;
 constexpr int kThreads = 256;
 
@@ -31,8 +31,10 @@ static ffi::Error fail(const char* gate, const std::string& why,
 }
 
 struct Kernels {
-    rtc::Function z = nullptr;
-    rtc::Function c = nullptr;
+    rtc::Function z0 = nullptr;
+    rtc::Function z1 = nullptr;
+    rtc::Function c0 = nullptr;
+    rtc::Function c1 = nullptr;
 };
 
 static std::mutex g_mu;
@@ -56,8 +58,8 @@ static ffi::Error kernels(std::string_view cache_dir, Kernels* out) {
     rtc::Program prog;
     prog.src = kKernelSrc;
     prog.name = "lrx_lg_project";
-    prog.kernel = "lrx_lg_project_z";
-    prog.entries = {"lrx_lg_project_c"};
+    prog.kernel = "lrx_lg_project_z_pt0";
+    prog.entries = {"lrx_lg_project_z_pt1", "lrx_lg_project_c_pt0", "lrx_lg_project_c_pt1"};
     prog.defs = {rtc::kOptOption, "-std=c++17", rtc::arch_option(arch)};
 
     const std::string key_hex = rtc::hex16(rtc::key(prog, nullptr));
@@ -80,10 +82,14 @@ static ffi::Error kernels(std::string_view cache_dir, Kernels* out) {
                      arch.c_str(), img.ms, img.stored ? " (stored)" : "");
     }
     Kernels ks;
-    ks.z = img.fn;
-    ks.c = img.fns.empty() ? nullptr : img.fns[0];
-    if (ks.z == nullptr || ks.c == nullptr) {
-        return fail("lg-project-build", "missing entry lrx_lg_project_{z,c}", ffi::ErrorCode::kInternal);
+    ks.z0 = img.fn;
+    if (img.fns.size() == 3) {
+        ks.z1 = img.fns[0];
+        ks.c0 = img.fns[1];
+        ks.c1 = img.fns[2];
+    }
+    if (ks.z0 == nullptr || ks.z1 == nullptr || ks.c0 == nullptr || ks.c1 == nullptr) {
+        return fail("lg-project-build", "missing entry lrx_lg_project_{z,c}_pt{0,1}", ffi::ErrorCode::kInternal);
     }
     g_cache.emplace(dev, ks);
     *out = ks;
@@ -158,7 +164,8 @@ static ffi::Error Dispatch(
 
     Kernels ks;
     FFI_RETURN_IF_ERROR(kernels(cubin_dir, &ks));
-    rtc::Function fn = (dt == ffi::DataType::C128) ? ks.z : ks.c;
+    const bool pt = (partner_transposed != 0);
+    rtc::Function fn = (dt == ffi::DataType::C128) ? (pt ? ks.z1 : ks.z0) : (pt ? ks.c1 : ks.c0);
 
     const void* p_plus = plus.untyped_data();
     const void* p_partner = partner.untyped_data();
@@ -179,12 +186,11 @@ static ffi::Error Dispatch(
     int ml_i = static_cast<int>(ml);
     int nl_i = static_cast<int>(nl);
     int mg_i = static_cast<int>(m_global);
-    int pt_i = partner_transposed ? 1 : 0;
 
     void* args[] = {
         &p_plus, &p_partner, &p_x, &p_y, &p_lx, &p_ly, &p_w,
         &p_off, &p_ids, &p_anti, &p_mode, &p_scale, &p_qf, &p_q2,
-        &p_out_w, &p_out_wt, &ml_i, &nl_i, &mg_i, &pt_i
+        &p_out_w, &p_out_wt, &ml_i, &nl_i, &mg_i
     };
     const unsigned gx = static_cast<unsigned>((nl + kBn - 1) / kBn);
     const unsigned gy = static_cast<unsigned>((ml + kBm - 1) / kBm);

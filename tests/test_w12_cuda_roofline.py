@@ -23,6 +23,149 @@ CUFFT_DIR = CPP_DIR / "cufft"
 HIPFFT_DIR = CPP_DIR / "hipfft"
 KDFT_DIR = CPP_DIR / "kdft"
 LG_DIR = CPP_DIR / "lg_project"
+ACTIVE_GEMM_DIR = CPP_DIR / "active_gemm"
+
+
+def _find_ptxas() -> str | None:
+    p = shutil.which("ptxas")
+    if p:
+        return p
+    for base in (os.environ.get("CUDA_HOME", ""), "/usr/local/cuda"):
+        if base:
+            cand = Path(base) / "bin" / "ptxas"
+            if cand.exists():
+                return str(cand)
+    return None
+
+
+def _load_nvrtc() -> ctypes.CDLL | None:
+    cands = []
+    if os.environ.get("CUDA_HOME"):
+        cands.append(str(Path(os.environ["CUDA_HOME"]) / "lib64" / "libnvrtc.so"))
+    cands.extend(["/usr/local/cuda/lib64/libnvrtc.so", "libnvrtc.so", "libnvrtc.so.12"])
+    for cand in cands:
+        try:
+            return ctypes.CDLL(cand)
+        except OSError:
+            continue
+    return None
+
+
+def _nvrtc_compile_to_ptx(src: str, name: str, opts: list[str],
+                          headers: list[tuple[str, str]] | None = None) -> bytes | None:
+    nvrtc = _load_nvrtc()
+    if nvrtc is None:
+        return None
+    nvrtc.nvrtcCreateProgram.argtypes = [
+        ctypes.POINTER(ctypes.c_void_p), ctypes.c_char_p, ctypes.c_char_p,
+        ctypes.c_int, ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(ctypes.c_char_p),
+    ]
+    nvrtc.nvrtcCompileProgram.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_char_p)]
+    nvrtc.nvrtcGetProgramLogSize.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)]
+    nvrtc.nvrtcGetProgramLog.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    nvrtc.nvrtcGetPTXSize.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)]
+    nvrtc.nvrtcGetPTX.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    nvrtc.nvrtcDestroyProgram.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+
+    headers = headers or []
+    h_srcs = (ctypes.c_char_p * len(headers))(*[h[1].encode() for h in headers]) if headers else None
+    h_names = (ctypes.c_char_p * len(headers))(*[h[0].encode() for h in headers]) if headers else None
+    prog = ctypes.c_void_p()
+    assert nvrtc.nvrtcCreateProgram(ctypes.byref(prog), src.encode(), name.encode(),
+                                    len(headers), h_srcs, h_names) == 0
+    opt_arr = (ctypes.c_char_p * len(opts))(*[o.encode() for o in opts])
+    rc = nvrtc.nvrtcCompileProgram(prog, len(opts), opt_arr)
+    if rc != 0:
+        sz = ctypes.c_size_t()
+        nvrtc.nvrtcGetProgramLogSize(prog, ctypes.byref(sz))
+        buf = ctypes.create_string_buffer(sz.value)
+        nvrtc.nvrtcGetProgramLog(prog, buf)
+        nvrtc.nvrtcDestroyProgram(ctypes.byref(prog))
+        pytest.fail(f"NVRTC failed on {name}:\n{buf.value.decode(errors='replace')}")
+    ptx_sz = ctypes.c_size_t()
+    nvrtc.nvrtcGetPTXSize(prog, ctypes.byref(ptx_sz))
+    ptx_buf = ctypes.create_string_buffer(ptx_sz.value)
+    nvrtc.nvrtcGetPTX(prog, ptx_buf)
+    nvrtc.nvrtcDestroyProgram(ctypes.byref(prog))
+    return ptx_buf.raw[:-1]
+
+
+def _ptxas_sm80_assert_zero_spills(ptx: bytes, expected_entries: int | None = None) -> None:
+    ptxas = _find_ptxas()
+    if ptxas is None:
+        return
+    with tempfile.TemporaryDirectory() as td:
+        ptx_file = Path(td) / "k.ptx"
+        cubin_file = Path(td) / "k.cubin"
+        ptx_file.write_bytes(ptx)
+        res = subprocess.run(
+            [ptxas, "-arch=sm_80", "-v", str(ptx_file), "-o", str(cubin_file)],
+            capture_output=True, text=True, check=True,
+        )
+        spill_lines = [line for line in res.stderr.splitlines() if "spill stores" in line]
+        assert spill_lines, res.stderr
+        if expected_entries is not None:
+            assert len(spill_lines) == expected_entries, (len(spill_lines), res.stderr)
+        for line in spill_lines:
+            assert "0 bytes stack frame" in line, line
+            assert "0 bytes spill stores, 0 bytes spill loads" in line, line
+
+
+_CUFFTDX_POW2_MOCK = r"""
+#pragma once
+namespace cufftdx {
+enum class fft_direction { forward = 0, inverse = 1 };
+enum class fft_type { c2c = 0 };
+template <typename T> struct complex { T x, y; complex() {} complex(T a, T b) : x(a), y(b) {} };
+struct Thread {};
+template <int N> struct Size { static constexpr int value = N; };
+template <fft_type T> struct Type { static constexpr fft_type value = T; };
+template <fft_direction D> struct Direction { static constexpr fft_direction value = D; };
+template <typename T> struct Precision { using type = T; };
+template <int S> struct SM { static constexpr int value = S; };
+template <int N, fft_direction DIR, typename T> struct MockFFT {
+    using value_type = complex<T>;
+    static constexpr int storage_size = N, stride = 1;
+    __device__ __forceinline__ void execute(value_type* v) const {
+        if constexpr (N == 2) {
+            value_type a = v[0], b = v[1];
+            v[0] = {a.x + b.x, a.y + b.y}; v[1] = {a.x - b.x, a.y - b.y};
+        } else if constexpr (N == 4) {
+            value_type a0 = {v[0].x + v[2].x, v[0].y + v[2].y}, a1 = {v[0].x - v[2].x, v[0].y - v[2].y};
+            value_type b0 = {v[1].x + v[3].x, v[1].y + v[3].y}, b1 = {v[1].x - v[3].x, v[1].y - v[3].y};
+            v[0] = {a0.x + b0.x, a0.y + b0.y}; v[2] = {a0.x - b0.x, a0.y - b0.y};
+            if constexpr (DIR == fft_direction::forward) {
+                v[1] = {a1.x + b1.y, a1.y - b1.x}; v[3] = {a1.x - b1.y, a1.y + b1.x};
+            } else {
+                v[1] = {a1.x - b1.y, a1.y + b1.x}; v[3] = {a1.x + b1.y, a1.y - b1.x};
+            }
+        } else if constexpr (N == 8) {
+            value_type ev[4] = {v[0], v[2], v[4], v[6]}, od[4] = {v[1], v[3], v[5], v[7]};
+            MockFFT<4, DIR, T>().execute(ev); MockFFT<4, DIR, T>().execute(od);
+            constexpr double c = 0.70710678118654752440, s = (DIR == fft_direction::forward) ? -c : c;
+            value_type t1 = {od[1].x * c - od[1].y * s, od[1].x * s + od[1].y * c};
+            value_type t2 = (DIR == fft_direction::forward) ? value_type{od[2].y, -od[2].x} : value_type{-od[2].y, od[2].x};
+            value_type t3 = {-od[3].x * c - od[3].y * s, od[3].x * s - od[3].y * c};
+            v[0] = {ev[0].x + od[0].x, ev[0].y + od[0].y}; v[4] = {ev[0].x - od[0].x, ev[0].y - od[0].y};
+            v[1] = {ev[1].x + t1.x, ev[1].y + t1.y};       v[5] = {ev[1].x - t1.x, ev[1].y - t1.y};
+            v[2] = {ev[2].x + t2.x, ev[2].y + t2.y};       v[6] = {ev[2].x - t2.x, ev[2].y - t2.y};
+            v[3] = {ev[3].x + t3.x, ev[3].y + t3.y};       v[7] = {ev[3].x - t3.x, ev[3].y - t3.y};
+        }
+    }
+};
+template <int N = 1, fft_direction DIR = fft_direction::forward, typename T = double>
+struct Plan : MockFFT<N, DIR, T> {
+    template <int NN> Plan<NN, DIR, T> operator+(Size<NN>) const { return {}; }
+    template <fft_type TP> Plan<N, DIR, T> operator+(Type<TP>) const { return {}; }
+    template <fft_direction DD> Plan<N, DD, T> operator+(Direction<DD>) const { return {}; }
+    template <typename TT> Plan<N, DIR, TT> operator+(Precision<TT>) const { return {}; }
+    Plan<N, DIR, T> operator+(Thread) const { return {}; }
+    template <int S> Plan<N, DIR, T> operator+(SM<S>) const { return {}; }
+};
+template <int NN, fft_type TP> Plan<NN, fft_direction::forward, double> operator+(Size<NN>, Type<TP>) { return {}; }
+template <int NN, typename TT> Plan<NN, fft_direction::forward, TT> operator+(Size<NN>, Precision<TT>) { return {}; }
+}
+"""
 
 
 # ---------------------------------------------------------------------------
@@ -165,12 +308,15 @@ def test_kconv_outer_roofline_invariants():
     # Non-volatile lrx_dmma (preserves "+d" operand dependency without pinning loads).
     assert 'asm volatile("mma.sync.aligned.m8n8k4' not in src
     assert src.count('asm("mma.sync.aligned.m8n8k4.row.col.f64.f64.f64.f64') == 2
-    # Streaming evict-first Pcr loads + software-pipelined prefetching + 8x8x1 0-spill guards.
+    # Streaming evict-first Pcr loads + software-pipelined prefetching + 4x4x4 & 8x8x1 0-spill guards.
     assert "__ldcs(p)" in src
     assert "FULL_2K" in src
     assert "pc_nxt" in src
     assert "lrx_tid_fresh()" in src
     assert "struct WaitVBoth" in src
+    assert "struct BlockState" in src
+    assert "lrx_kbox::WarpFft3D" in src
+    assert "--generate-line-info" not in src
     assert "const double2* const pb_k0 =" in src
     # BT_REG=2 unlocked for 8x8x1 MB=1 (kw*mb == 4 <= 4).
     assert "max_axis == 8 && kw * mb > 4" in src
@@ -192,6 +338,37 @@ def test_kconv_outer_roofline_invariants():
         slot = 64 * vrs * ve
         vs = 2 if smem2 + 2 * slot + 16 <= optin else (1 if smem2 + slot + 16 <= optin else 0)
         assert vs == expect_vs
+
+    # NVRTC -> ptxas sm_80 0-spill & 0-stack-frame gate for 4x4x4 (K=4,8; V=f64 & c128) and 8x8x1 (K=8, V=f64).
+    m = re.search(r'kDecodeSrc\s*=\s*R"([^(]*)\((.*?)\)\1"', src, re.S)
+    assert m is not None
+    dec_src = m.group(2)
+    kbox_src = (CUFFT_DIR / "kbox_stage.cuh").read_text()
+    abi_src = (COMMON_DIR / "kconv_abi.h").read_text()
+    headers = [
+        ("cufftdx.hpp", _CUFFTDX_POW2_MOCK),
+        ("kbox_stage.cuh", kbox_src),
+        ("kconv_abi.h", abi_src),
+    ]
+    for nx, ny, nz, kk, vreal, vstage in [
+        (4, 4, 4, 4, 1, 1),
+        (4, 4, 4, 8, 1, 1),
+        (4, 4, 4, 4, 0, 0),
+        (4, 4, 4, 8, 0, 0),
+        (8, 8, 1, 8, 1, 1),
+    ]:
+        opts = [
+            "--std=c++17", "--device-as-default-execution-space",
+            "--gpu-architecture=compute_80", "-DLRX_SM=800",
+            f"-DLRX_NX={nx}", f"-DLRX_NY={ny}", f"-DLRX_NZ={nz}",
+            f"-DLRX_K={kk}", "-DLRX_THREADS=512", "-DLRX_MINB=1",
+            "-DLRX_MB=1", "-DLRX_CONJ=1", "-DLRX_FMA=0",
+            f"-DLRX_VSTAGE={vstage}", f"-DLRX_VREAL={vreal}",
+            "-DLRX_REGMODE=2", "-DLRX_BTREG=2",
+        ]
+        ptx = _nvrtc_compile_to_ptx(dec_src, f"kconv_outer_dec_{nx}x{ny}x{nz}_K{kk}_vr{vreal}.cu", opts, headers)
+        if ptx is not None:
+            _ptxas_sm80_assert_zero_spills(ptx, expected_entries=1)
 
 
 @pytest.mark.parametrize("n_v,n_c", [(4, 8), (4, 4), (6, 4), (3, 5)])
@@ -329,9 +506,22 @@ def test_kconv_mathdx_roofline_upgrades_present():
     # m7f mid_x multi-lane W_R hoist & DB unlock:
     assert "W_PER_LANE" in src
     assert "m7_threads == kThreads && m7_gitems <= 2 * kThreads" in src
+    # Mode 1 W14 warp-register 3D FFT + centroid_major coalescing + shared spin/gather helpers:
+    assert "LRX_M1_REG" in src
+    assert "lrx_kbox::WarpFft3D" in src
+    assert "lrx_m1_row_mn" in src
+    assert "lrx_load_spin_cache" in src
+    assert "lrx_apply_spin_cached" in src
+    assert "lrx_gather_issue_chunk" in src
+    assert "LRX_NA" not in src
     # fft.py passes klead_unfold_kf to chi_unfold when single-arm ns <= 2:
     fft_py = (REPO / "src" / "ffi" / "fft.py").read_text()
     assert "_chi_kf_args(t)" in fft_py
+    # active_gemm W14 fixes: z32 routing guard + 3-stage async pipeline:
+    ag_ffi = (ACTIVE_GEMM_DIR / "active_gemm_device_ffi.cc").read_text()
+    ag_kern = (ACTIVE_GEMM_DIR / "active_gemm_kernel.h").read_text()
+    assert "useful(64) < 0.75" in ag_ffi
+    assert "constexpr int kStages = (BM >= 64) ? LRX_DMMA_STAGES : 3;" in ag_kern
 
 
 # ---------------------------------------------------------------------------
@@ -343,9 +533,15 @@ def test_lg_project_kernel_portability_and_nvrtc():
     # Zero #include directives (compiled headerless by NVRTC and hipRTC).
     assert "#include" not in lg
     assert "LRX_LG_BOUNDS" in lg
-    assert "__launch_bounds__(LRX_LG_NT, 3)" in lg
-    assert "LRX_LG_NOINLINE" in lg
-    assert "lrx_lg_prep_general(" in lg
+    assert "__launch_bounds__(LRX_LG_NT, 4)" in lg
+    assert "#define LRX_LG_BM 16" in lg
+    assert "#define LRX_LG_KO 8" in lg
+    assert "LRX_LG_NOINLINE" not in lg
+    assert "lrx_lg_prep_general" not in lg
+    assert "lrx_sincospi2" in lg
+    for sym in ("lrx_lg_project_z_pt0", "lrx_lg_project_z_pt1",
+                "lrx_lg_project_c_pt0", "lrx_lg_project_c_pt1"):
+        assert sym in lg
     assert "if (mode == 4)" in lg
     assert "cp.async.ca.shared.global" in lg
     assert "lrx_ldg(" in lg
@@ -363,9 +559,7 @@ def test_lg_project_kernel_portability_and_nvrtc():
                 "#define __global__\n#define __device__\n#define __forceinline__ inline\n"
                 "#define __shared__ static\n#define __launch_bounds__(...)\n"
                 "static inline void __syncthreads() {}\n"
-                "static inline void sincospi(double x, double* s, double* c) {"
-                " *s = std::sin(3.14159265358979323846*x); *c = std::cos(3.14159265358979323846*x); }\n"
-                "using std::fma;\n" + lg
+                "using std::fma; using std::rint;\n" + lg
             )
             subprocess.run(
                 ["g++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
@@ -373,36 +567,7 @@ def test_lg_project_kernel_portability_and_nvrtc():
                 check=True,
             )
 
-    # Verify exact headerless NVRTC compilation (and 0-spill ptxas sm_80) when CUDA is available.
-    nvrtc_path = Path("/usr/local/cuda/lib64/libnvrtc.so")
-    if nvrtc_path.exists():
-        nvrtc = ctypes.CDLL(str(nvrtc_path))
-        prog = ctypes.c_void_p()
-        assert nvrtc.nvrtcCreateProgram(ctypes.byref(prog), lg.encode(), b"lrx_lg_project", 0, None, None) == 0
-        opts = (ctypes.c_char_p * 2)(b"-std=c++17", b"--gpu-architecture=sm_80")
-        rc = nvrtc.nvrtcCompileProgram(prog, 2, opts)
-        if rc != 0:
-            sz = ctypes.c_size_t()
-            nvrtc.nvrtcGetProgramLogSize(prog, ctypes.byref(sz))
-            buf = ctypes.create_string_buffer(sz.value)
-            nvrtc.nvrtcGetProgramLog(prog, buf)
-            nvrtc.nvrtcDestroyProgram(ctypes.byref(prog))
-            pytest.fail(f"NVRTC failed on lg_project_kernel.h:\n{buf.value.decode()}")
-        if shutil.which("ptxas") is not None:
-            ptx_sz = ctypes.c_size_t()
-            nvrtc.nvrtcGetPTXSize(prog, ctypes.byref(ptx_sz))
-            ptx_buf = ctypes.create_string_buffer(ptx_sz.value)
-            nvrtc.nvrtcGetPTX(prog, ptx_buf)
-            with tempfile.TemporaryDirectory() as td:
-                ptx_file = Path(td) / "lg.ptx"
-                cubin_file = Path(td) / "lg.cubin"
-                ptx_file.write_bytes(ptx_buf.raw[:-1])
-                res = subprocess.run(
-                    ["ptxas", "-arch=sm_80", "-v", str(ptx_file), "-o", str(cubin_file)],
-                    capture_output=True, text=True, check=True,
-                )
-                spill_lines = [l for l in res.stderr.splitlines() if "spill stores" in l]
-                assert spill_lines, res.stderr
-                for line in spill_lines:
-                    assert "0 bytes spill stores, 0 bytes spill loads" in line, line
-        nvrtc.nvrtcDestroyProgram(ctypes.byref(prog))
+    # Verify exact headerless NVRTC compilation and 0-stack / 0-spill ptxas sm_80 across all 4 entries.
+    ptx = _nvrtc_compile_to_ptx(lg, "lrx_lg_project.cu", ["-std=c++17", "--gpu-architecture=compute_80"])
+    if ptx is not None:
+        _ptxas_sm80_assert_zero_spills(ptx, expected_entries=4)
