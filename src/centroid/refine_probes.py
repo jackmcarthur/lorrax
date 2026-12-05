@@ -298,7 +298,7 @@ def _kernel(read_psi_G, mesh, grid, shapes, left, right, nq_pad: int, nbt: int, 
             else:
                 kp, ks, ir = a
                 cr = io_callback(fetch_r, sds_r, kp, ordered=False)
-            crc = jnp.conj(cr.reshape(nb, ns * ng)).T
+            crc = jnp.conj(cr.reshape(nb, ns * ng))                         # (nb, ns*ng), no transpose copy
 
             def one_q(q_args):
                 if hoist_w:
@@ -316,7 +316,8 @@ def _kernel(read_psi_G, mesh, grid, shapes, left, right, nq_pad: int, nbt: int, 
                     def one_batch_w(w_b):
                         f = local_fftn3(w_b[:, None, None] * u_j[None]).reshape(pb * nl, ns, m_r)
                         t_g = jnp.take(f, ir_j, axis=-1).reshape(pb * nl, ns * ng)
-                        return (m_r * (t_g @ crc)).reshape(pb, nl, nb)
+                        out = lax.dot_general(t_g, crc, (((1,), (1,)), ((), ())))
+                        return (m_r * out).reshape(pb, nl, nb)
 
                     return lax.map(one_batch_w, w_j)
 
@@ -325,7 +326,8 @@ def _kernel(read_psi_G, mesh, grid, shapes, left, right, nq_pad: int, nbt: int, 
                     w = local_ifftn3(wb.reshape(pb, n1, n2, n3))
                     f = local_fftn3(w[:, None, None] * u_j[None]).reshape(pb * nl, ns, m_r)
                     t_g = jnp.take(f, ir_j, axis=-1).reshape(pb * nl, ns * ng)
-                    return (m_r * (t_g @ crc)).reshape(pb, nl, nb)
+                    out = lax.dot_general(t_g, crc, (((1,), (1,)), ((), ())))
+                    return (m_r * out).reshape(pb, nl, nb)
 
                 return lax.map(one_batch, xi_j)
 
@@ -337,13 +339,14 @@ def _kernel(read_psi_G, mesh, grid, shapes, left, right, nq_pad: int, nbt: int, 
         nk_loc = out_loc.shape[0]
         out_loc = out_loc.reshape(nk_loc, nq_pad, nbt * pb, nl, nb)[:, :, :n_p]
 
-        # 3. Mesh all_to_all directly into by_q sharding (zero GPU-0 gather)
+        # 3. Mesh all_to_all directly into by_q sharding (zero GPU-0 gather); fused k-perm + transpose
         if n_dev > 1:
             by_q_loc = lax.all_to_all(out_loc, axes, split_axis=1, concat_axis=0, tiled=True)
         else:
             by_q_loc = out_loc
-        o = jnp.transpose(by_q_loc[:n_k], (1, 2, 0, 3, 4))          # (nq_loc, n_p, n_k, L, B)
-        return jnp.take_along_axis(o, kq_loc[:, None, :, None, None], axis=2)
+        by_q_k = by_q_loc[:n_k]                                     # (n_k, nq_loc, n_p, L, B)
+        return jax.vmap(lambda q_i, kq_q: jnp.transpose(by_q_k[kq_q, q_i], (1, 0, 2, 3)))(
+            jnp.arange(kq_loc.shape[0], dtype=jnp.int32), kq_loc)
 
     sh, rep = PartitionSpec(axes), PartitionSpec()
     il_spec = sh if (hoist_ul and n_dev > 1) else rep

@@ -694,3 +694,147 @@ def test_w12_task3_off_box_lattice_bse_and_galerkin(tmp_path, monkeypatch):
     root = Path(__file__).resolve().parents[1]
     assert "refuse_lattice_rows" not in (root / "src/bandstructure/fh_interp.py").read_text()
     assert "refuse_lattice_rows" not in (root / "src/file_io/restart_bundle.py").read_text()
+
+
+# ── 8. Wave 13 Roofline Strike: HLO zero-shuffle invariants, dense gauge path, & exact GN Hessian referee ───────
+def test_w13_roofline_hlo_invariants_and_gn_referee(monkeypatch):
+    import re
+    from centroid import es_nufft as en
+    from centroid import refine_objective as ro
+    from centroid.refine_descent import reduced_basis
+    from symmetry_maps import lattice_orbit_structure, require_invariant_lattice
+
+    one, four = _mesh((1, 1)), _mesh((2, 2))
+    rep = NamedSharding(four, jax.sharding.PartitionSpec())
+    s = _ref._system()
+    probe_miller, xi = _ref.complete_probes()
+    c_lo = _ref.brute_couplings(xi, probe_miller)[:, :, :, :4, :]
+    rows, _ = _closed_fine_rows()
+    prob = _make_sym_problem(c_lo, left=(0, 4), right=(0, 7), n_occ=4, with_sym=True, with_energies=True)
+    plan = ro._window_plan(prob.left, prob.right, prob.n_occ)
+    g_bounds = ro._g_bounds_from_miller(prob.miller, prob.live)
+
+    # 8a. HLO invariant: es_nufft.pull_bloch_nufft emits ZERO 4D stencil transposes (contract-C-first float64 pullback)
+    u_grid = jnp.ones((24, 24, 24, 14), dtype=jnp.complex128)
+    pts = jnp.asarray(rows / np.asarray(_ref.FINE, np.float64))
+    bar = jnp.ones((14, len(rows)), dtype=jnp.complex128)
+    kvec = jnp.array([0.25, 0.25, 0.0])
+    hlo_pull = jax.jit(lambda g, k, p, b: en.pull_bloch_nufft(g, k, p, b, x_val=b)).lower(
+        u_grid, kvec, pts, bar).compile().as_text()
+    assert not re.search(r"c128\[\d+,\d+,\d+,\d+\]\{[^}]*\}\s+transpose\(", hlo_pull), (
+        "es_nufft.pull_bloch_nufft must have ZERO 4D stencil HLO transposes!")
+
+    # 8b. HLO invariant: _program_ibz emits ZERO 4D (M, L, ns, P) transposes inside _q_forward / _b_adjoint
+    tbl = ro._get_ibz_table(prob, 1e-10)
+    psi_ibz, meta_dev = ro._ibz_psi_resident(prob, tbl, four, g_bounds, False, 8, 2.0)
+    kq_d, kinv_d, _, _, c_kf_d, w_d, _ = ro._q_side(prob, four)
+    c_rot_d = ro._ibz_c_rotated(prob, tbl, c_kf_d, kq_d, four)
+    perms = ro._ibz_perms_dev(tbl, rows / np.asarray(_ref.FINE, np.float64), four)
+    prog_ibz = ro._program_ibz(four, plan, _ref.RIDGE, g_bounds, False, True, True, True, False, 7, 1, 8, 2.0, 24 << 20)
+    hlo_ibz = prog_ibz.lower(
+        ro.device_put_process_local(rows.astype(np.int32), rep),
+        ro.device_put_process_local(np.asarray(_ref.FINE, np.int32), rep),
+        psi_ibz, meta_dev, perms[0], perms[1], kq_d, kinv_d, c_rot_d, w_d,
+    ).compile().as_text()
+    assert not re.search(r"c128\[\d+,\d+,\d+,\d+\]\{[^}]*\}\s+transpose\(", hlo_ibz), (
+        "_program_ibz must have ZERO 4D transposes in _q_forward/_b_adjoint!")
+
+    # 8c. _rotate_c_to_ibz_gauge dense fallback matches sparse fast-path (w==1 & w>1) to < 1e-14
+    monkeypatch.setattr(ro, "_pack_u_blocks_sparse", lambda *a, **kw: None)
+    c_rot_dense = ro._rotate_c_to_ibz_gauge(c_kf_d, kq_d, tbl, prob.left, prob.right, four)
+    np.testing.assert_allclose(np.asarray(c_rot_dense), np.asarray(c_rot_d), rtol=1e-14, atol=1e-14)
+    monkeypatch.undo()
+
+    # 8d. Independent dense Gauss-Newton Hessian referee parity (< 1e-12) for ns=1 & ns=2, stream_k=False/True!
+    W_grp, w_tau = _ref._group()
+    orbit_id, rep_index, _, projector = lattice_orbit_structure(rows, _ref.FINE, W_grp, w_tau)
+    A_lat, t_lat = require_invariant_lattice(_ref.FINE, W_grp, w_tau)
+    images = (np.einsum("sab,ob->soa", A_lat, rows[rep_index]) + t_lat[:, None, :]) % np.asarray(_ref.FINE)
+    op = np.argmax(np.all(images[:, orbit_id, :] == rows[None], axis=-1), axis=0)
+    basis = reduced_basis(projector, _ref.AVEC)
+    active = np.any(basis != 0.0, axis=1)
+    nf = int(active.sum())
+    # Dense orbit Jacobian J_full[a, mu, f] = d u_mu_a / d theta_f
+    j_full = np.zeros((3, len(rows), nf), dtype=np.float64)
+    k_jac = np.einsum("iab,ibc->iac", W_grp[op].astype(np.float64), basis[orbit_id])
+    var_pos = np.flatnonzero(active.reshape(-1))
+    pos_map = {int(v): f for f, v in enumerate(var_pos)}
+    for mu in range(len(rows)):
+        o = int(orbit_id[mu])
+        for k_i in range(3):
+            vp = 3 * o + k_i
+            if vp in pos_map:
+                j_full[:, mu, pos_map[vp]] = k_jac[mu, :, k_i]
+
+    def _dense_gn_referee(psi_arr, c_arr, ridge):
+        nk_i, _, ns_i, _ = psi_arr.shape
+        u = rows / np.asarray(_ref.FINE, np.float64)
+        # Evaluate psi and dpsi/du_a at u for all k
+        x_val = np.zeros((nk_i, 7, ns_i, len(rows)), dtype=np.complex128)
+        dx_val = np.zeros((3, nk_i, 7, ns_i, len(rows)), dtype=np.complex128)
+        for ik in range(nk_i):
+            gk = s.miller[ik].astype(np.float64) + s.kpts[ik][None, :]
+            ph = np.where(s.live[ik][:, None], np.exp(2j * np.pi * (gk @ u.T)), 0.0)
+            x_val[ik] = np.einsum("bsg,gm->bsm", psi_arr[ik], ph)
+            for a in range(3):
+                dph = (2j * np.pi) * gk[:, a:a + 1] * ph
+                dx_val[a, ik] = np.einsum("bsg,gm->bsm", psi_arr[ik], dph)
+        # Pair-density matrices C_q (n_pair, M) and dC_q/du_a (3, n_pair, M)
+        n_p, n_l, n_r = c_arr.shape[1], c_arr.shape[3], c_arr.shape[4]
+        occ_mask = np.tile(np.arange(n_r) < 4, nk_i * n_l)
+        hv_ref = np.zeros((nf, nf), dtype=np.float64)
+        hx_ref = np.zeros((nf, nf), dtype=np.float64)
+        nv = float(np.sum(np.abs(c_arr) ** 2))
+        nx = float(np.sum(np.abs(c_arr[..., :4]) ** 2))
+        for iq in range(nk_i):
+            kp = s.kq[iq]
+            c_mat = np.einsum("klsm,krsm->klrm", x_val[:, :n_l], x_val[kp, :n_r].conj()).reshape(-1, len(rows))
+            dc_mat = np.zeros((3, c_mat.shape[0], len(rows)), dtype=np.complex128)
+            for a in range(3):
+                dc_mat[a] = (
+                    np.einsum("klsm,krsm->klrm", dx_val[a, :, :n_l], x_val[kp, :n_r].conj())
+                    + np.einsum("klsm,krsm->klrm", x_val[:, :n_l], dx_val[a, kp, :n_r].conj())
+                ).reshape(-1, len(rows))
+            g = c_mat.conj().T @ c_mat
+            lam = ridge * np.trace(g).real / len(rows)
+            gi = np.linalg.inv(g + lam * np.eye(len(rows)))
+            pi = c_mat @ gi @ c_mat.conj().T
+            cm = c_arr[iq].reshape(n_p, -1).T  # (n_pair, P)
+            a_sol = gi @ (c_mat.conj().T @ cm)  # (M, P)
+            t_all = np.zeros((nf, c_mat.shape[0], n_p), dtype=np.complex128)
+            dr_v = np.zeros((nf, c_mat.shape[0], n_p), dtype=np.complex128)
+            for f in range(nf):
+                dc_f = sum(dc_mat[a] * j_full[a, None, :, f] for a in range(3))
+                t_f = dc_f @ a_sol
+                t_all[f] = t_f
+                dr_v[f] = t_f - pi @ t_f
+            hv_q = 2.0 * np.real(np.einsum("fip,gip->fg", t_all.conj(), dr_v))
+            dr_x = dr_v[:, occ_mask, :]
+            hx_q = 2.0 * np.real(np.einsum("fip,gip->fg", dr_x.conj(), dr_x))
+            hv_ref += hv_q
+            hx_ref += hx_q
+        hv_ref /= nv
+        hx_ref /= nx
+        return 0.5 * (hv_ref + hx_ref), hv_ref, hx_ref
+
+    # Test ns=1 (with ridge=1e-4 so exact GN matches without ill-conditioning noise)
+    ridge_wc = 1e-4
+    prob_wc = prob._replace(ridge_rel=ridge_wc)
+    h_ref1, hv_ref1, hx_ref1 = _dense_gn_referee(s.psi, c_lo, ridge_wc)
+    for mesh, sk in ((one, False), (four, False), (four, True)):
+        h_got, hv_got, hx_got = ro.gn_hessian(prob_wc, rows, _ref.FINE, W_grp, w_tau, _ref.AVEC,
+                                              mesh=mesh, stream_k=sk, parts=True)
+        np.testing.assert_allclose(hv_got, hv_ref1, rtol=1e-12, atol=1e-12 * np.abs(hv_ref1).max())
+        np.testing.assert_allclose(hx_got, hx_ref1, rtol=1e-12, atol=1e-12 * np.abs(hx_ref1).max())
+        np.testing.assert_allclose(h_got, h_ref1, rtol=1e-12, atol=1e-12 * np.abs(h_ref1).max())
+
+    # Test ns=2 spinor wavefunctions through gn_hessian (verifies 4D spinor transpose & P4 contraction!)
+    rng_s = np.random.default_rng(1313)
+    psi2 = np.concatenate([s.psi, 0.3 * s.psi * np.exp(1j * rng_s.uniform(-1, 1, s.psi.shape))], axis=2)
+    prob_s2 = prob_wc._replace(read_psi_G=lambda k, _p=psi2: _p[int(k)])
+    h_ref2, hv_ref2, hx_ref2 = _dense_gn_referee(psi2, c_lo, ridge_wc)
+    h_got2, hv_got2, hx_got2 = ro.gn_hessian(prob_s2, rows, _ref.FINE, W_grp, w_tau, _ref.AVEC,
+                                             mesh=four, stream_k=False, parts=True)
+    np.testing.assert_allclose(hv_got2, hv_ref2, rtol=1e-12, atol=1e-12 * np.abs(hv_ref2).max())
+    np.testing.assert_allclose(hx_got2, hx_ref2, rtol=1e-12, atol=1e-12 * np.abs(hx_ref2).max())
+    np.testing.assert_allclose(h_got2, h_ref2, rtol=1e-12, atol=1e-12 * np.abs(h_ref2).max())

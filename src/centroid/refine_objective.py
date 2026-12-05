@@ -683,7 +683,7 @@ def _pack_u_blocks_sparse(u_blocks, nk: int, left: tuple[int, int], right: tuple
 
 
 def _rotate_c_to_ibz_gauge(c_kf_sh, kq_sh, tbl: IBZKTable, left: tuple[int, int], right: tuple[int, int], mesh):
-    """Absorb block-diagonal band gauge ``U^{(k)}`` into sharded ``c_kf (nq_pad, nk, P, L, B)`` on device."""
+    """Absorb block-diagonal band gauge ``U^{(k)}`` into sharded ``c_kf (nq_pad, nk, B, P, L)`` on device."""
     axes = tuple(mesh.axis_names)
     rep_spec, by_q_spec = PartitionSpec(), PartitionSpec(axes)
     rep_sh = NamedSharding(mesh, rep_spec)
@@ -692,6 +692,8 @@ def _rotate_c_to_ibz_gauge(c_kf_sh, kq_sh, tbl: IBZKTable, left: tuple[int, int]
 
     packed = _pack_u_blocks_sparse(tbl.u_blocks, tbl.nk, left, right)
     if packed is not None:
+        ul_np, cl_np, ur_np, cr_np = packed
+        w_l, w_r = int(ul_np.shape[2]), int(ur_np.shape[2])
         ul_d, cl_d, ur_d, cr_d = (device_put_process_local(a, rep_sh) for a in packed)
 
         def body_sparse(c_loc, kq_loc, u_lh, u_cl, u_r, u_cr):
@@ -699,11 +701,17 @@ def _rotate_c_to_ibz_gauge(c_kf_sh, kq_sh, tbl: IBZKTable, left: tuple[int, int]
             k_idx = jnp.arange(nk_i, dtype=jnp.int32)[:, None, None]
 
             def one_q(a):
-                cq, kq_q = a
-                c_g = jnp.transpose(cq, (0, 2, 1, 3))[k_idx, u_cl]
-                tmp = jnp.einsum("kxj,kxjpn->kpxn", u_lh, c_g)
-                t_g = jnp.transpose(tmp, (0, 3, 1, 2))[k_idx, u_cr[kq_q]]
-                return jnp.einsum("kzjpx,kzj->kpxz", t_g, u_r[kq_q])
+                cq, kq_q = a                                                # (nk, B, P, L)
+                if w_l == 1:
+                    tmp = cq * u_lh[:, None, None, :, 0]                    # zero-transpose phase multiply
+                else:
+                    c_g = jnp.transpose(cq, (0, 3, 1, 2))[k_idx, u_cl]      # (nk, L, w_l, B, P)
+                    tmp = jnp.einsum("kxj,kxjnp->knpx", u_lh, c_g)          # (nk, B, P, L)
+                if w_r == 1:
+                    return tmp * u_r[kq_q][:, :, None, None, 0]             # zero-transpose phase multiply
+                # Right band axis B is already at axis 1: ZERO transpose before or after gather!
+                t_g = tmp[k_idx, u_cr[kq_q]]                                # (nk, B, w_r, P, L)
+                return jnp.einsum("kzjpx,kzj->kzpx", t_g, u_r[kq_q])        # (nk, B, P, L)
 
             return lax.map(one_q, (c_loc, kq_loc))
 
@@ -721,14 +729,13 @@ def _rotate_c_to_ibz_gauge(c_kf_sh, kq_sh, tbl: IBZKTable, left: tuple[int, int]
 
     def body_dense(c_loc, kq_loc, u_l, u_r):
         def one_q(a):
-            cq, kq_q = a
-            npr = cq.shape[1]
+            cq, kq_q = a                                                    # (nk, B, P, L)
+            npr = cq.shape[2]
 
             def one_k(ka):
-                ck, ul_k, ur_k = ka
-                t_l = _pin_rm(ul_k.T @ jnp.transpose(ck, (1, 0, 2)).reshape(nl, npr * nb_r))
-                t_l = jnp.transpose(t_l.reshape(nl, npr, nb_r), (1, 0, 2))
-                return _pin_rm(t_l.reshape(npr * nl, nb_r) @ ur_k).reshape(npr, nl, nb_r)
+                ck, ul_k, ur_k = ka                                         # (B, P, L), (L, L), (B, B)
+                t_l = _pin_rm(ck.reshape(nb_r * npr, nl) @ ul_k)
+                return _pin_rm(ur_k.T @ t_l.reshape(nb_r, npr * nl)).reshape(nb_r, npr, nl)
 
             return lax.map(one_k, (cq, u_l, u_r[kq_q]))
 
@@ -945,15 +952,19 @@ def _eval_psi_all(psi_pack, rows, lattice, g_bounds: tuple[int, int, int]):
 
 
 def _eval_psi_nufft_all(u_psi, kpts, u, nb: int, ns: int, nufft_w: int, nufft_beta: float, chunk_bytes: int):
-    """Evaluate psi at ``u (M, 3)`` for all k using precomputed oversampled ES NUFFT grids ``u_psi``."""
+    """Evaluate psi at ``u (M, 3)`` for all k with hoisted 1D ES stencil tables and Bloch phases."""
     m = u.shape[0]
+    weights = _en.prepare_eval_weights(u, u_psi.shape[1:4], w=nufft_w, beta=nufft_beta, need_grad=True)
+    ek = jnp.exp((2j * jnp.pi) * (kpts @ u.T))
 
     def one_k(a):
-        u_k, kvec = a
-        y = _en.eval_bloch_nufft(u_k, kvec, u, scale=1.0, w=nufft_w, beta=nufft_beta, chunk_bytes=chunk_bytes)
+        u_k, kvec, ek_k = a
+        y = _en.eval_bloch_nufft(
+            u_k, kvec, u, scale=1.0, w=nufft_w, beta=nufft_beta, chunk_bytes=chunk_bytes,
+            weights=weights, ek=ek_k)
         return y.reshape(nb, ns, m)
 
-    return lax.map(one_k, (u_psi, kpts))
+    return lax.map(one_k, (u_psi, kpts, ek)), weights, ek
 
 
 def _prepare_psi_nufft_grids(c_arr, miller_arr, live_arr, bounds, w: int = 8, sigma: float = 2.0):
@@ -979,26 +990,26 @@ def _pull_psi_one(psi_k, miller_k, kvec, ph, bar):
 
 # ── Core forward, batched solve-adjoint, b-adjoint, and Gram-adjoint pullback ─────────────────────────────────────
 def _q_forward(x, grams, kq_row, c_q, plan: _WindowPlan, stream_k: bool = False):
-    """``G_q, G_D (M, M)``, ``b, b_D (M, P)`` and kept ``(t_occ, t_vir)`` of one q (``c_q`` is ``(nk, P, L, B)``)."""
+    """``G_q, G_D (M, M)``, ``b, b_D (M, P)`` and kept ``(t_occ, t_vir)`` of one q (``c_q`` is ``(nk, B, P, L)``)."""
     nk, _, ns, m = x.shape
     (l0, l1), (r0, r1) = plan.left, plan.right
     nl, nb_r, no = l1 - l0, r1 - r0, plan.no
-    npr = c_q.shape[1]
+    npr = c_q.shape[2]
 
     def step(acc, a):
         ik, kp, c_k = a
         fr = x[kp, r0:r1].reshape(nb_r, ns * m)
-        c2 = c_k.reshape(npr * nl, nb_r)
+        c2 = c_k.reshape(nb_r, npr * nl)
         xl = jnp.conj(x[ik, l0:l1])
         if no > 0:
-            t_occ = _pin_rm(c2[:, :no] @ fr[:no]).reshape(npr, nl, ns, m)
-            bd_k = jnp.einsum("msu,pmsu->up", xl, t_occ)
+            t_occ = _pin_rm(lax.dot_general(c2[:no], fr[:no], (((0,), (0,)), ((), ())))).reshape(npr, nl, ns, m)
+            bd_k = jnp.sum(xl[None] * t_occ, axis=(1, 2))                   # (P, M) coalesced, zero 4D transpose
         else:
             t_occ = None
-            bd_k = jnp.zeros((m, npr), x.dtype)
+            bd_k = jnp.zeros((npr, m), x.dtype)
         if nb_r > no:
-            t_vir = _pin_rm(c2[:, no:] @ fr[no:]).reshape(npr, nl, ns, m)
-            b_k = bd_k + jnp.einsum("msu,pmsu->up", xl, t_vir)
+            t_vir = _pin_rm(lax.dot_general(c2[no:], fr[no:], (((0,), (0,)), ((), ())))).reshape(npr, nl, ns, m)
+            b_k = bd_k + jnp.sum(xl[None] * t_vir, axis=(1, 2))
         else:
             t_vir = None
             b_k = bd_k
@@ -1011,9 +1022,9 @@ def _q_forward(x, grams, kq_row, c_q, plan: _WindowPlan, stream_k: bool = False)
             g2_k = _pair_from_stack(grams[ik, plan.idx_l], grams[kp], plan, ns, m)
         return (g2 + g2_k, b + b_k, bd + bd_k), (t_occ, t_vir)
 
-    z2, zb = jnp.zeros((2, m, m), x.dtype), jnp.zeros((m, npr), x.dtype)
-    (g2, b, bd), (t_occ, t_vir) = lax.scan(step, (z2, zb, zb), (jnp.arange(nk, dtype=jnp.int32), kq_row, c_q))
-    return g2[0], g2[1], b, bd, t_occ, t_vir
+    z2, zb = jnp.zeros((2, m, m), x.dtype), jnp.zeros((npr, m), x.dtype)
+    (g2, b_pm, bd_pm), (t_occ, t_vir) = lax.scan(step, (z2, zb, zb), (jnp.arange(nk, dtype=jnp.int32), kq_row, c_q))
+    return g2[0], g2[1], b_pm.T, bd_pm.T, t_occ, t_vir
 
 
 def _q_forward_ibz(x_ibz, grams_ibz, kq_row, c_q, plan: _WindowPlan,
@@ -1027,7 +1038,7 @@ def _q_forward_ibz(x_ibz, grams_ibz, kq_row, c_q, plan: _WindowPlan,
     _, ns, m = x_ibz.shape[1], x_ibz.shape[2], x_ibz.shape[3]
     (l0, l1), (r0, r1) = plan.left, plan.right
     nl, nb_r, no = l1 - l0, r1 - r0, plan.no
-    npr = c_q.shape[1]
+    npr = c_q.shape[2]
 
     def step(acc, a):
         ik, kp, c_k = a
@@ -1038,17 +1049,17 @@ def _q_forward_ibz(x_ibz, grams_ibz, kq_row, c_q, plan: _WindowPlan,
             x_l = _unfold_x_one(x_ibz[p_l, l0:l1], perm_k[ik], phase_k[ik], d_spin_k[ik], is_trs_k[ik])
             x_r = _unfold_x_one(x_ibz[p_r, r0:r1], perm_k[kp], phase_k[kp], d_spin_k[kp], is_trs_k[kp])
         fr = x_r.reshape(nb_r, ns * m)
-        c2 = c_k.reshape(npr * nl, nb_r)
+        c2 = c_k.reshape(nb_r, npr * nl)
         cxl = jnp.conj(x_l)
         if no > 0:
-            t_occ = _pin_rm(c2[:, :no] @ fr[:no]).reshape(npr, nl, ns, m)
-            bd_k = jnp.einsum("msu,pmsu->up", cxl, t_occ)
+            t_occ = _pin_rm(lax.dot_general(c2[:no], fr[:no], (((0,), (0,)), ((), ())))).reshape(npr, nl, ns, m)
+            bd_k = jnp.sum(cxl[None] * t_occ, axis=(1, 2))
         else:
             t_occ = None
-            bd_k = jnp.zeros((m, npr), x_ibz.dtype)
+            bd_k = jnp.zeros((npr, m), x_ibz.dtype)
         if nb_r > no:
-            t_vir = _pin_rm(c2[:, no:] @ fr[no:]).reshape(npr, nl, ns, m)
-            b_k = bd_k + jnp.einsum("msu,pmsu->up", cxl, t_vir)
+            t_vir = _pin_rm(lax.dot_general(c2[no:], fr[no:], (((0,), (0,)), ((), ())))).reshape(npr, nl, ns, m)
+            b_k = bd_k + jnp.sum(cxl[None] * t_vir, axis=(1, 2))
         else:
             t_vir = None
             b_k = bd_k
@@ -1071,9 +1082,9 @@ def _q_forward_ibz(x_ibz, grams_ibz, kq_row, c_q, plan: _WindowPlan,
         g2, b, bd = acc
         return (g2 + g2_k, b + b_k, bd + bd_k), (t_occ, t_vir)
 
-    z2, zb = jnp.zeros((2, m, m), x_ibz.dtype), jnp.zeros((m, npr), x_ibz.dtype)
-    (g2, b, bd), (t_occ, t_vir) = lax.scan(step, (z2, zb, zb), (jnp.arange(nk, dtype=jnp.int32), kq_row, c_q))
-    return g2[0], g2[1], b, bd, t_occ, t_vir
+    z2, zb = jnp.zeros((2, m, m), x_ibz.dtype), jnp.zeros((npr, m), x_ibz.dtype)
+    (g2, b_pm, bd_pm), (t_occ, t_vir) = lax.scan(step, (z2, zb, zb), (jnp.arange(nk, dtype=jnp.int32), kq_row, c_q))
+    return g2[0], g2[1], b_pm.T, bd_pm.T, t_occ, t_vir
 
 
 def _solve_adjoint(g, gd, bm, bdm, wv, wx, ridge_rel):
@@ -1111,31 +1122,32 @@ def _solve_adjoint(g, gd, bm, bdm, wv, wx, ridge_rel):
 
 
 def _b_adjoint(xb, x, kq_row, c_q, t_occ, t_vir, bb, bdb, plan: _WindowPlan):
-    """Add cotangent of ``b, b_D`` (``bb, bdb (M, P)``) to ``xb (nk, n_band, ns, M)``."""
+    """Add cotangent of ``b, b_D`` (``bb, bdb (M, P)``) to ``xb (nk, n_band, ns, M)`` (``c_q`` is ``(nk, B, P, L)``)."""
     nk, _, ns, m = x.shape
     (l0, l1), (r0, r1) = plan.left, plan.right
     nl, nb_r, no = l1 - l0, r1 - r0, plan.no
-    npr = c_q.shape[1]
-    bb_occ = bb + bdb                                                       # (M, P)
-    cbb_occ, cbb = jnp.conj(bb_occ), jnp.conj(bb)
+    npr = c_q.shape[2]
+    bb_t = bb.T                                                             # (P, M) hoisted once per q
+    bb_occ_t = bb_t + bdb.T                                                 # (P, M)
+    cbb_occ_t, cbb_t = jnp.conj(bb_occ_t), jnp.conj(bb_t)
 
     def step(xb_c, a):
         ik, kp, c_k, to_k, tv_k = a
         if no > 0 and nb_r > no:
-            bar_l = jnp.einsum("up,pmsu->msu", cbb_occ, to_k) + jnp.einsum("up,pmsu->msu", cbb, tv_k)
+            bar_l = jnp.sum(cbb_occ_t[:, None, None, :] * to_k + cbb_t[:, None, None, :] * tv_k, axis=0)
         elif no > 0:
-            bar_l = jnp.einsum("up,pmsu->msu", cbb_occ, to_k)
+            bar_l = jnp.sum(cbb_occ_t[:, None, None, :] * to_k, axis=0)
         else:
-            bar_l = jnp.einsum("up,pmsu->msu", cbb, tv_k)
+            bar_l = jnp.sum(cbb_t[:, None, None, :] * tv_k, axis=0)
         xl = x[ik, l0:l1]                                                   # (L, ns, M)
-        c2 = c_k.reshape(npr * nl, nb_r)
+        c2 = c_k.reshape(nb_r, npr * nl)
         parts = []
         if no > 0:
-            y_occ = (bb_occ.T[:, None, None, :] * xl[None]).reshape(npr * nl, ns * m)
-            parts.append(_pin_rm(jnp.conj(c2[:, :no]).T @ y_occ))
+            y_occ = (bb_occ_t[:, None, None, :] * xl[None]).reshape(npr * nl, ns * m)
+            parts.append(_pin_rm(jnp.conj(c2[:no]) @ y_occ))
         if nb_r > no:
-            y_vir = (bb.T[:, None, None, :] * xl[None]).reshape(npr * nl, ns * m)
-            parts.append(_pin_rm(jnp.conj(c2[:, no:]).T @ y_vir))
+            y_vir = (bb_t[:, None, None, :] * xl[None]).reshape(npr * nl, ns * m)
+            parts.append(_pin_rm(jnp.conj(c2[no:]) @ y_vir))
         bar_r = (parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=0)).reshape(nb_r, ns, m)
         return xb_c.at[ik, l0:l1].add(bar_l).at[kp, r0:r1].add(bar_r), None
 
@@ -1153,28 +1165,29 @@ def _b_adjoint_ibz(xb_k, x_ibz, kq_row, c_q, t_occ, t_vir, bb, bdb, plan: _Windo
     _, ns, m = x_ibz.shape[1], x_ibz.shape[2], x_ibz.shape[3]
     (l0, l1), (r0, r1) = plan.left, plan.right
     nl, nb_r, no = l1 - l0, r1 - r0, plan.no
-    npr = c_q.shape[1]
-    bb_occ = bb + bdb
-    cbb_occ, cbb = jnp.conj(bb_occ), jnp.conj(bb)
+    npr = c_q.shape[2]
+    bb_t = bb.T
+    bb_occ_t = bb_t + bdb.T
+    cbb_occ_t, cbb_t = jnp.conj(bb_occ_t), jnp.conj(bb_t)
 
     def step(xb_c, a):
         ik, kp, c_k, to_k, tv_k = a
         if no > 0 and nb_r > no:
-            bar_l = jnp.einsum("up,pmsu->msu", cbb_occ, to_k) + jnp.einsum("up,pmsu->msu", cbb, tv_k)
+            bar_l = jnp.sum(cbb_occ_t[:, None, None, :] * to_k + cbb_t[:, None, None, :] * tv_k, axis=0)
         elif no > 0:
-            bar_l = jnp.einsum("up,pmsu->msu", cbb_occ, to_k)
+            bar_l = jnp.sum(cbb_occ_t[:, None, None, :] * to_k, axis=0)
         else:
-            bar_l = jnp.einsum("up,pmsu->msu", cbb, tv_k)
+            bar_l = jnp.sum(cbb_t[:, None, None, :] * tv_k, axis=0)
         p_l = k_to_ibz[ik]
         xl = _unfold_x_one(x_ibz[p_l, l0:l1], perm_k[ik], phase_k[ik], d_spin_k[ik], is_trs_k[ik])
-        c2 = c_k.reshape(npr * nl, nb_r)
+        c2 = c_k.reshape(nb_r, npr * nl)
         parts = []
         if no > 0:
-            y_occ = (bb_occ.T[:, None, None, :] * xl[None]).reshape(npr * nl, ns * m)
-            parts.append(_pin_rm(jnp.conj(c2[:, :no]).T @ y_occ))
+            y_occ = (bb_occ_t[:, None, None, :] * xl[None]).reshape(npr * nl, ns * m)
+            parts.append(_pin_rm(jnp.conj(c2[:no]) @ y_occ))
         if nb_r > no:
-            y_vir = (bb.T[:, None, None, :] * xl[None]).reshape(npr * nl, ns * m)
-            parts.append(_pin_rm(jnp.conj(c2[:, no:]).T @ y_vir))
+            y_vir = (bb_t[:, None, None, :] * xl[None]).reshape(npr * nl, ns * m)
+            parts.append(_pin_rm(jnp.conj(c2[no:]) @ y_vir))
         bar_r = (parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=0)).reshape(nb_r, ns, m)
         return xb_c.at[ik, l0:l1].add(bar_l).at[kp, r0:r1].add(bar_r), None
 
@@ -1228,7 +1241,7 @@ def _apply_gram_bars(bars, x_k, plan: _WindowPlan, xb_k=None):
 def _gram_adjoint_pull(u, psi_pack, x, grams, xb, qqd_all, kq_t, kinv_t, plan: _WindowPlan,
                        tables=None, ek=None, g_bounds=None, stream_k: bool = False, x_full=None,
                        u_psi=None, nufft_w: int = 8, nufft_beta: float | None = None,
-                       chunk_bytes: int = _en._DEFAULT_CHUNK_BYTES):
+                       chunk_bytes: int = _en._DEFAULT_CHUNK_BYTES, nufft_weights=None):
     """Position gradient ``(M, 3)`` for local k-points via deduplicated Gram bars and transpose-free pullbacks."""
     x_ref = x if x_full is None else x_full
     nk_loc, nb, ns, m = x.shape
@@ -1253,7 +1266,7 @@ def _gram_adjoint_pull(u, psi_pack, x, grams, xb, qqd_all, kq_t, kinv_t, plan: _
 
     def step(grad, a):
         if use_nufft:
-            u_k, kvec, x_k, xb_k, kq_col, kinv_col = a
+            u_k, kvec, x_k, xb_k, kq_col, kinv_col, ek_k = a
         else:
             psi_k, miller_k, live_k, kvec, x_k, xb_k, kq_col, kinv_col, ek_k = a
 
@@ -1276,14 +1289,15 @@ def _gram_adjoint_pull(u, psi_pack, x, grams, xb, qqd_all, kq_t, kinv_t, plan: _
         if use_nufft:
             g_step = _en.pull_bloch_nufft(
                 u_k, kvec, u, bar_x.reshape(nb * ns, m), x_val=x_k.reshape(nb * ns, m),
-                scale=1.0, w=nufft_w, beta=nufft_beta, chunk_bytes=chunk_bytes)
+                scale=1.0, w=nufft_w, beta=nufft_beta, chunk_bytes=chunk_bytes,
+                weights=nufft_weights, ek=ek_k)
         else:
             ph = _phases_from_tables(miller_k, live_k, ek_k, tables, g_bounds)
             g_step = _pull_psi_one(psi_k, miller_k, kvec, ph, bar_x)
         return grad + g_step, None
 
     if use_nufft:
-        xs = (u_psi, psi_pack[3], x, xb, kq_t, kinv_t)
+        xs = (u_psi, psi_pack[3], x, xb, kq_t, kinv_t, ek_seq)
     else:
         xs = psi_pack + (x, xb, kq_t, kinv_t, ek_seq)
     grad, _ = lax.scan(step, jnp.zeros((m, 3), jnp.float64), xs)
@@ -1295,7 +1309,7 @@ def _gram_adjoint_pull_ibz(u, psi_ibz, x_ibz, grams_ibz, xb_k, qqd_all, kq_t, ki
                            tables=None, ek_ibz=None, g_bounds=None, grams_full=None,
                            stream_k: bool = False, orbit_grad: bool = False,
                            u_psi_ibz=None, nufft_w: int = 8, nufft_beta: float | None = None,
-                           chunk_bytes: int = _en._DEFAULT_CHUNK_BYTES):
+                           chunk_bytes: int = _en._DEFAULT_CHUNK_BYTES, nufft_weights=None):
     """IBZ Gram adjoint and pullback using hoisted ``grams_full`` (when available) & single stacked ``_fold_gram_bars``."""
     nk_ibz, nb, ns, m = x_ibz.shape
     nk = k_to_ibz.shape[0]
@@ -1348,7 +1362,8 @@ def _gram_adjoint_pull_ibz(u, psi_ibz, x_ibz, grams_ibz, xb_k, qqd_all, kq_t, ki
             return _en.pull_bloch_nufft(
                 u_psi_ibz[p_idx], psi_ibz[3][p_idx], u,
                 bar_x.reshape(nb * ns, m), x_val=x_ibz[p_idx].reshape(nb * ns, m),
-                scale=1.0, w=nufft_w, beta=nufft_beta, chunk_bytes=chunk_bytes)
+                scale=1.0, w=nufft_w, beta=nufft_beta, chunk_bytes=chunk_bytes,
+                weights=nufft_weights, ek=ek_ibz[p_idx])
         psi_k, miller_k, live_k, kvec = psi_ibz[0][p_idx], psi_ibz[1][p_idx], psi_ibz[2][p_idx], psi_ibz[3][p_idx]
         ph = _phases_from_tables(miller_k, live_k, ek_ibz[p_idx], tables, g_bounds)
         return _pull_psi_one(psi_k, miller_k, kvec, ph, bar_x)
@@ -1463,9 +1478,9 @@ def _pack_ordered_psum(cv_s, cx_s, grad, axes):
 
 
 def _norms_ordered(c_kf, w, no: int, axes):
-    """Compute ``(norm_v, norm_x)`` with rank-ordered sum over ``axes``."""
+    """Compute ``(norm_v, norm_x)`` with rank-ordered sum over ``axes`` (``c_kf`` is ``(nq_loc, nk, B, P, L)``)."""
     nv_loc = jnp.sum(w * jnp.sum(jnp.abs(c_kf) ** 2, axis=(1, 2, 3, 4)))
-    nx_loc = (jnp.sum(w * jnp.sum(jnp.abs(c_kf[..., :no]) ** 2, axis=(1, 2, 3, 4)))
+    nx_loc = (jnp.sum(w * jnp.sum(jnp.abs(c_kf[:, :, :no]) ** 2, axis=(1, 2, 3, 4)))
               if no > 0 else jnp.zeros_like(nv_loc))
     if not axes:
         return nv_loc, nx_loc
@@ -1690,13 +1705,14 @@ def _q_side(problem: RefineProblem, mesh):
     rep = NamedSharding(mesh, PartitionSpec())
     put = lambda a: device_put_process_local(np.ascontiguousarray(a), by_q)
     c = problem.couplings
+    # Store c_kf in (nq_pad, nk, B, P, L) layout so [:no] and [no:] are zero-copy contiguous leading-axis slices!
     if isinstance(c, jax.Array) and getattr(c.sharding, "mesh", None) == mesh:
-        if ("pad_q_kf", mesh) not in _PROGRAMS:
-            _PROGRAMS["pad_q_kf", mesh] = jax.jit(
-                lambda a, i: jnp.moveaxis(a[i], 2, 1), out_shardings=by_q)
-        c_kf = _PROGRAMS["pad_q_kf", mesh](c, device_put_process_local(sel.astype(np.int32), rep))
+        if ("pad_q_kf_bpl", mesh) not in _PROGRAMS:
+            _PROGRAMS["pad_q_kf_bpl", mesh] = jax.jit(
+                lambda a, i: jnp.transpose(a[i], (0, 2, 4, 1, 3)), out_shardings=by_q)
+        c_kf = _PROGRAMS["pad_q_kf_bpl", mesh](c, device_put_process_local(sel.astype(np.int32), rep))
     else:
-        c_kf = put(np.moveaxis(np.asarray(c, np.complex128)[sel], 2, 1))
+        c_kf = put(np.transpose(np.asarray(c, np.complex128)[sel], (0, 2, 4, 1, 3)))
     kq_t = _pad0_np(np.ascontiguousarray(kq_sel.T), kpad)
     kinv_t = _pad0_np(np.ascontiguousarray(kinv_sel.T), kpad)
     entry = (put(kq_sel), put(kinv_sel), put(kq_t), put(kinv_t), c_kf, put(w), n_q)
@@ -1820,17 +1836,19 @@ def _program_full(mesh, nk: int, nk_pad: int, plan: _WindowPlan, ridge_rel: floa
             wx = (-0.5 / norm_x) if plan.no > 0 else jnp.zeros_like(wv)
             if use_nufft:
                 u_psi = psi_pack[0]
-                x = _eval_psi_nufft_all(u_psi, psi_pack[3], u, nb, ns, nufft_w, nufft_beta, chunk_bytes)
-                tables, ek = None, None
+                x, nufft_weights, ek = _eval_psi_nufft_all(
+                    u_psi, psi_pack[3], u, nb, ns, nufft_w, nufft_beta, chunk_bytes)
+                tables = None
             else:
-                u_psi = None
+                u_psi, nufft_weights = None, None
                 x, tables, ek = _eval_psi_all(psi_pack, rows, lattice, g_bounds)
             grams = None if stream_k else lax.map(lambda x_k: _gram_windows_stack(x_k, plan), x)
             xb, (cv, cx, qqd_all) = _fast_q_loop(x, grams, kq, c_kf, w, wv, wx, plan, ridge_rel, stream_k=stream_k)
             grad = _gram_adjoint_pull(
                 u, psi_pack, x, grams, xb, qqd_all, kq.T, kinv.T, plan,
                 tables=tables, ek=ek, g_bounds=g_bounds, stream_k=stream_k,
-                u_psi=u_psi, nufft_w=nufft_w, nufft_beta=nufft_beta, chunk_bytes=chunk_bytes)
+                u_psi=u_psi, nufft_w=nufft_w, nufft_beta=nufft_beta, chunk_bytes=chunk_bytes,
+                nufft_weights=nufft_weights)
             cap_v, cap_x, grad = _pack_ordered_psum(jnp.sum(cv), jnp.sum(cx), grad, c_axes)
             j_v = 1.0 - cap_v / norm_v
             j_x = (1.0 - cap_x / norm_x) if plan.no > 0 else jnp.zeros_like(j_v)
@@ -1848,10 +1866,11 @@ def _program_full(mesh, nk: int, nk_pad: int, plan: _WindowPlan, ridge_rel: floa
             wx = (-0.5 / norm_x) if plan.no > 0 else jnp.zeros_like(wv)
             if use_nufft:
                 u_psi_loc = psi_loc[0]
-                x_loc = _eval_psi_nufft_all(u_psi_loc, psi_loc[3], u, nb, ns, nufft_w, nufft_beta, chunk_bytes)
-                tables, ek_loc = None, None
+                x_loc, nufft_weights, ek_loc = _eval_psi_nufft_all(
+                    u_psi_loc, psi_loc[3], u, nb, ns, nufft_w, nufft_beta, chunk_bytes)
+                tables = None
             else:
-                u_psi_loc = None
+                u_psi_loc, nufft_weights = None, None
                 x_loc, tables, ek_loc = _eval_psi_all(psi_loc, rows, lattice, g_bounds)
             x = lax.all_gather(x_loc, c_axes, axis=0, tiled=True)[:nk] if c_axes else x_loc
             if stream_k:
@@ -1869,7 +1888,8 @@ def _program_full(mesh, nk: int, nk_pad: int, plan: _WindowPlan, ridge_rel: floa
             grad = _gram_adjoint_pull(
                 u, psi_loc, x_loc, grams, xb_loc, qqd_full, kq_t_loc, kinv_t_loc, plan,
                 tables=tables, ek=ek_loc, g_bounds=g_bounds, stream_k=stream_k, x_full=x,
-                u_psi=u_psi_loc, nufft_w=nufft_w, nufft_beta=nufft_beta, chunk_bytes=chunk_bytes)
+                u_psi=u_psi_loc, nufft_w=nufft_w, nufft_beta=nufft_beta, chunk_bytes=chunk_bytes,
+                nufft_weights=nufft_weights)
             cap_v, cap_x, grad = _pack_ordered_psum(jnp.sum(cv), jnp.sum(cx), grad, c_axes)
             j_v = 1.0 - cap_v / norm_v
             j_x = (1.0 - cap_x / norm_x) if plan.no > 0 else jnp.zeros_like(j_v)
@@ -1909,10 +1929,11 @@ def _program_ibz(mesh, plan: _WindowPlan, ridge_rel: float, g_bounds,
         phase_k = _ibz_phases(u, R_k, tau_k, k_parent_vec, is_trs_k, perm_k)
         if use_nufft:
             u_psi_ibz = psi_ibz[0]
-            x_ibz = _eval_psi_nufft_all(u_psi_ibz, psi_ibz[3], u, nb, ns, nufft_w, nufft_beta, chunk_bytes)
-            tables, ek_ibz = None, None
+            x_ibz, nufft_weights, ek_ibz = _eval_psi_nufft_all(
+                u_psi_ibz, psi_ibz[3], u, nb, ns, nufft_w, nufft_beta, chunk_bytes)
+            tables = None
         else:
-            u_psi_ibz = None
+            u_psi_ibz, nufft_weights = None, None
             x_ibz, tables, ek_ibz = _eval_psi_all(psi_ibz, rows, lattice, g_bounds)
         grams_ibz = None if stream_k else lax.map(lambda x_k: _gram_windows_stack(x_k, plan), x_ibz)
 
@@ -1939,7 +1960,8 @@ def _program_ibz(mesh, plan: _WindowPlan, ridge_rel: float, g_bounds,
             k_to_ibz, R_k, perm_k, inv_perm_k, phase_k, d_spin_k, is_trs_k,
             tables=tables, ek_ibz=ek_ibz, g_bounds=g_bounds, grams_full=grams_full,
             stream_k=stream_k, orbit_grad=orbit_grad,
-            u_psi_ibz=u_psi_ibz, nufft_w=nufft_w, nufft_beta=nufft_beta, chunk_bytes=chunk_bytes)
+            u_psi_ibz=u_psi_ibz, nufft_w=nufft_w, nufft_beta=nufft_beta, chunk_bytes=chunk_bytes,
+            nufft_weights=nufft_weights)
         cap_v, cap_x, grad = _pack_ordered_psum(jnp.sum(cv), jnp.sum(cx), grad, c_axes)
         j_v = 1.0 - cap_v / norm_v
         j_x = (1.0 - cap_x / norm_x) if plan.no > 0 else jnp.zeros_like(j_v)
@@ -2038,49 +2060,89 @@ def value_and_grad(problem: RefineProblem, rows, lattice, *, mesh,
     return RefineValue(float(j), float(j_v), float(j_x), grad.astype(np.float64))
 
 
-# ── Variable-projection Gauss-Newton Hessian (Wave 11 Fix #4 cached psi + Wave 12 batched solves) ──────────────────
-def _gram_cross_seg(fa_mat, fb_mat, lo: int, hi: int):
-    """Cross-Gram ``F_a[:, lo:hi] F_b[:, lo:hi]^H`` from native ``(B, ns*M)`` arrays (zero transpose)."""
-    return jnp.conj(_pin_rm(jnp.conj(fa_mat[lo:hi]).T @ fb_mat[lo:hi]))
+# ── Variable-projection Gauss-Newton Hessian (Wave 11 Fix #4 cached psi + Wave 12/13 batched solves & GEMMs) ───────
+def _pull_hess_blocks_all(h6_pair, k_jac, orbit_idx, var_pos, n_rep: int):
+    """Exact block-sparse ``sum_{a,b} J_a^T H_{ab} J_b`` for BOTH ``(Hv, Hx)`` in 6 ``segment_sum``s total.
+
+    ``h6_pair`` has shape ``(2, 6, M, M)`` storing the 6 upper-triangular spatial blocks ``_UPPER_PAIRS``
+    for ``(Hv, Hx)``. Expands the symmetric ``(2, 3, 3, M, M)`` tensor (``H_{ba} = H_{ab}^T``) and pulls back
+    left and right orbit Jacobians in ONE call outside the ``q``-scan (eliminating ``72 * nq`` ``segment_sum``s).
+    """
+    # Expand (2, 6, M, M) -> (2, 3, 3, M, M) with H_{b, a} = H_{a, b}^T for a < b
+    h00, h01, h02, h11, h12, h22 = (h6_pair[:, i] for i in range(6))
+    h10 = jnp.swapaxes(h01, -2, -1)
+    h20 = jnp.swapaxes(h02, -2, -1)
+    h21 = jnp.swapaxes(h12, -2, -1)
+    h_full = jnp.stack([
+        jnp.stack([h00, h01, h02], axis=1),
+        jnp.stack([h10, h11, h12], axis=1),
+        jnp.stack([h20, h21, h22], axis=1),
+    ], axis=1)                                                                  # (2, 3, 3, M, M) = (t, a, b, mu, nu)
+
+    # Left pass: contract a with k_jac[mu, a, k1] and segment_sum mu -> o1 (3 segment_sums total)
+    s_cols = []
+    for k1 in (0, 1, 2):
+        # Sum over a in {0, 1, 2}: w_l[mu, t, b, nu] -> (M, 2, 3, M)
+        w_l = jnp.einsum("ma,tabmn->mtbn", k_jac[:, :, k1], h_full)
+        s_cols.append(jax.ops.segment_sum(w_l, orbit_idx, num_segments=n_rep, indices_are_sorted=True))
+    # (n_rep, 3, 2, 3, M) -> select active var_pos -> (nf, 2, 3, M) -> (M, 2, 3, nf)
+    s_mat = jnp.stack(s_cols, axis=1).reshape(3 * n_rep, 2, 3, -1)[var_pos]     # (nf, 2, 3, M)
+
+    # Right pass: contract b with k_jac[nu, b, k2] and segment_sum nu -> o2 (3 segment_sums total)
+    b_cols = []
+    for k2 in (0, 1, 2):
+        # Sum over b in {0, 1, 2}: w_r[nu, t, nf] -> (M, 2, nf)
+        w_r = jnp.einsum("nb,ftbn->ntf", k_jac[:, :, k2], s_mat)
+        b_cols.append(jax.ops.segment_sum(w_r, orbit_idx, num_segments=n_rep, indices_are_sorted=True))
+    # (n_rep, 3, 2, nf) -> select var_pos -> (nf_col, 2, nf_row) -> (2, nf_row, nf_col)
+    h_red = jnp.stack(b_cols, axis=1).reshape(3 * n_rep, 2, -1)[var_pos]
+    return jnp.transpose(h_red, (1, 2, 0))                                      # (2, nf, nf)
 
 
-def _gram_cross_stack(fa_mat, fb_mat, plan: _WindowPlan):
-    """Deduplicated cross-Grams ``(n_u, ns*M, ns*M)`` from ``fa_mat, fb_mat (B, ns*M)``."""
-    nsm = fa_mat.shape[1]
+def _gn_10blocks_seg(y4_seg):
+    """Compute all 10 unique Hermitian Gram blocks ``((0..3,0), (1,1..3), (2,2..3), (3,3))`` in 4 wide GEMMs.
+
+    ``y4_seg`` has shape ``(4, B_seg, nsm)``. Output shape is ``(10, nsm, nsm)`` with ZERO extra FLOPs vs 10 GEMMs.
+    """
+    nsm = y4_seg.shape[2]
+    # 4 blocks (0..3, 0): (4*nsm, B_seg) @ (B_seg, nsm) -> (4, nsm, nsm)
+    b0 = jnp.conj(lax.dot_general(jnp.conj(y4_seg), y4_seg[0], (((1,), (0,)), ((), ()))))
+    # 3 blocks (1, 1..3): compute conj(y4[1:4]) @ y4[1] -> (3, nsm, nsm) = (y4[1..3], y4[1])^T, then transpose
+    # Or directly (nsm, B) @ (B, 3*nsm) via dot_general -> (nsm, 3, nsm)
+    b1 = jnp.moveaxis(
+        jnp.conj(lax.dot_general(jnp.conj(y4_seg[1]), y4_seg[1:4], (((0,), (1,)), ((), ())))), 1, 0)
+    b2 = jnp.moveaxis(
+        jnp.conj(lax.dot_general(jnp.conj(y4_seg[2]), y4_seg[2:4], (((0,), (1,)), ((), ())))), 1, 0)
+    b3 = jnp.conj(_pin_rm(jnp.conj(y4_seg[3]).T @ y4_seg[3]))[None]
+    return jnp.concatenate([b0, b1, b2, b3], axis=0)
+
+
+def _gn_10blocks_stack(y4, plan: _WindowPlan):
+    """Deduplicated 10-block Gram stack ``(10, n_u, ns, M, ns, M)`` for one k via 4 wide GEMMs per segment."""
+    _, nb, ns, m = y4.shape
+    nsm = ns * m
+    y4_m = y4.reshape(4, nb, nsm)
     out = [None] * plan.n_u
     for lo, hi, slots in plan.segs:
-        s = _gram_cross_seg(fa_mat, fb_mat, lo, hi)
+        s10 = _gn_10blocks_seg(y4_m[:, lo:hi])                                  # (10, nsm, nsm)
         for slot in slots:
-            out[slot] = s if out[slot] is None else (out[slot] + s)
-    z = jnp.zeros((nsm, nsm), fa_mat.dtype)
-    return jnp.stack([z if o is None else o for o in out], axis=0)
-
-
-def _pull_hess_block_sparse(h_mm, ka, kb, orbit_idx, var_pos, n_rep: int):
-    """Exact block-sparse ``J_a^T H J_b`` in ``O(M^2 + n_rep * M)`` using compact ``(M, 3)`` orbit Jacobians."""
-    s_cols = [
-        jax.ops.segment_sum(ka[:, k1:k1 + 1] * h_mm, orbit_idx, num_segments=n_rep, indices_are_sorted=True)
-        for k1 in (0, 1, 2)
-    ]
-    s_mat = jnp.stack(s_cols, axis=1).reshape(3 * n_rep, -1)[var_pos, :].T
-    b_cols = [
-        jax.ops.segment_sum(kb[:, k2:k2 + 1] * s_mat, orbit_idx, num_segments=n_rep, indices_are_sorted=True)
-        for k2 in (0, 1, 2)
-    ]
-    return jnp.stack(b_cols, axis=1).reshape(3 * n_rep, -1)[var_pos, :].T
+            out[slot] = s10 if out[slot] is None else (out[slot] + s10)
+    z = jnp.zeros((10, nsm, nsm), y4.dtype)
+    return jnp.stack([z if o is None else o for o in out], axis=1).reshape(10, plan.n_u, ns, m, ns, m)
 
 
 def _gn_kernel(mesh, plan: _WindowPlan, ridge_rel: float, g_bounds, stream_k: bool, n_rep: int):
-    """Cached mesh-sharded Gauss-Newton Hessian kernel (10 Hermitian blocks, 6 spatial blocks, batched solves)."""
+    """Cached mesh-sharded Gauss-Newton Hessian kernel (4-GEMM 10-block hoist, vectorized 6-pair, batched 18-GEMM)."""
     axes = tuple(mesh.axis_names)
     c_axes = axes if int(mesh.devices.size) > 1 else ()
     key = (mesh, plan, float(ridge_rel), tuple(g_bounds), bool(stream_k), int(n_rep))
     if key in _GN_KERNELS:
         return _GN_KERNELS[key]
 
-    blk_pairs = ((0, 0), (1, 0), (2, 0), (3, 0), (1, 1), (1, 2), (1, 3), (2, 2), (2, 3), (3, 3))
     (l0, l1), (r0, r1) = plan.left, plan.right
     nl, nb_r = l1 - l0, r1 - r0
+    ua_np = np.array([a for a, _ in _UPPER_PAIRS], dtype=np.int32)
+    ub_np = np.array([b for _, b in _UPPER_PAIRS], dtype=np.int32)
 
     def body(rows, lattice, psi_pack, k_jac, orbit_idx, var_pos, kq_loc, c_kf_loc, w_loc):
         psi_c, miller, live, kpts = psi_pack
@@ -2103,23 +2165,16 @@ def _gn_kernel(mesh, plan: _WindowPlan, ridge_rel: float, g_bounds, stream_k: bo
             return jnp.transpose(out, (2, 0, 1, 3))                               # (4, nb, ns, M)
 
         x4 = lax.map(eval_psi4, (psi_c, miller, live, kpts, ek))
-
-        if not stream_k:
-            def _hoist_k(y4):
-                mats = [y4[i].reshape(nb, nsm) for i in range(4)]
-                return jnp.stack([_gram_cross_stack(mats[ai], mats[bi], plan) for ai, bi in blk_pairs], axis=0)
-
-            g10 = lax.map(_hoist_k, x4)                                           # (nk, 10, n_u, nsm, nsm)
-        else:
-            g10 = None
+        g10 = None if stream_k else lax.map(lambda y4: _gn_10blocks_stack(y4, plan), x4)
 
         idx = jnp.arange(m)
-        P_fn = lambda a, b: _pair(a, b, ns, m)
-        npr = c_kf_loc.shape[2]
+        ua_j, ub_j = jnp.asarray(ua_np), jnp.asarray(ub_np)
+        P4 = lambda a, b: jnp.sum(jnp.conj(a) * b, axis=(-4, -2))
+        npr = c_kf_loc.shape[3]
         z_g = jnp.zeros((m, m), psi_c.dtype)
         z_e = jnp.zeros((3, m, m), psi_c.dtype)
         z_d = jnp.zeros((6, m, m), psi_c.dtype)
-        z_b = jnp.zeros((m, npr), psi_c.dtype)
+        z_b = jnp.zeros((npr, m), psi_c.dtype)
 
         def one_q(acc_h, qa):
             kq_row, c_q, w_q = qa
@@ -2127,61 +2182,38 @@ def _gn_kernel(mesh, plan: _WindowPlan, ridge_rel: float, g_bounds, stream_k: bo
             def one_k(acc, ka):
                 ik, kp, c_k = ka
                 if stream_k:
-                    ml = [x4[ik, i].reshape(nb, nsm) for i in range(4)]
-                    mr = [x4[kp, i].reshape(nb, nsm) for i in range(4)]
-                    gl_0 = [_gram_cross_seg(ml[i], ml[0], l0, l1) for i in range(4)]
-                    gro_0 = [_gram_cross_stack(mr[i], mr[0], plan) for i in range(4)]
-                    gr_0 = [g[plan.idx_r] for g in gro_0]
-                    go_0 = [g[plan.idx_o] if plan.idx_o >= 0 else jnp.zeros((nsm, nsm), psi_c.dtype) for g in gro_0]
-                    G = P_fn(gl_0[0], gr_0[0])
-                    Gd = P_fn(gl_0[0], go_0[0])
-                    E = jnp.stack([P_fn(gl_0[a], gr_0[0]) + P_fn(gl_0[0], gr_0[a]) for a in (1, 2, 3)])
-                    Ed = jnp.stack([P_fn(gl_0[a], go_0[0]) + P_fn(gl_0[0], go_0[a]) for a in (1, 2, 3)])
-                    gl_0h = [jnp.conj(gl_0[b].T) for b in (1, 2, 3)]
-                    gr_0h = [jnp.conj(gr_0[b].T) for b in (1, 2, 3)]
-                    go_0h = [jnp.conj(go_0[b].T) for b in (1, 2, 3)]
-                    dm_list, dd_list = [], []
-                    for a, b in _UPPER_PAIRS:
-                        da, db = a + 1, b + 1
-                        gl_ab = _gram_cross_seg(ml[da], ml[db], l0, l1)
-                        gab = _gram_cross_stack(mr[da], mr[db], plan)
-                        gr_ab = gab[plan.idx_r]
-                        go_ab = gab[plan.idx_o] if plan.idx_o >= 0 else jnp.zeros((nsm, nsm), psi_c.dtype)
-                        dm_list.append(P_fn(gl_ab, gr_0[0]) + P_fn(gl_0[da], gr_0h[b])
-                                       + P_fn(gl_0h[b], gr_0[da]) + P_fn(gl_0[0], gr_ab))
-                        dd_list.append(P_fn(gl_ab, go_0[0]) + P_fn(gl_0[da], go_0h[b])
-                                       + P_fn(gl_0h[b], go_0[da]) + P_fn(gl_0[0], go_ab))
-                    Dm_u = jnp.stack(dm_list, axis=0)
-                    Dd_u = jnp.stack(dd_list, axis=0)
+                    ml = x4[ik].reshape(4, nb, nsm)[:, l0:l1]
+                    gl = _gn_10blocks_seg(ml).reshape(10, ns, m, ns, m)
+                    gro = _gn_10blocks_stack(x4[kp], plan)
+                    gr = gro[:, plan.idx_r]
+                    go = gro[:, plan.idx_o] if plan.idx_o >= 0 else jnp.zeros_like(gr)
                 else:
                     gl = g10[ik, :, plan.idx_l]
                     gr = g10[kp, :, plan.idx_r]
                     go = g10[kp, :, plan.idx_o] if plan.idx_o >= 0 else jnp.zeros_like(gr)
-                    G = P_fn(gl[0], gr[0])
-                    Gd = P_fn(gl[0], go[0])
-                    E = jnp.stack([P_fn(gl[a], gr[0]) + P_fn(gl[0], gr[a]) for a in (1, 2, 3)])
-                    Ed = jnp.stack([P_fn(gl[a], go[0]) + P_fn(gl[0], go[a]) for a in (1, 2, 3)])
-                    gl_0h = [jnp.conj(gl[b].T) for b in (1, 2, 3)]
-                    gr_0h = [jnp.conj(gr[b].T) for b in (1, 2, 3)]
-                    go_0h = [jnp.conj(go[b].T) for b in (1, 2, 3)]
-                    dm_list, dd_list = [], []
-                    for u_idx, (a, b) in enumerate(_UPPER_PAIRS):
-                        da, ab_slot = a + 1, 4 + u_idx
-                        dm_list.append(P_fn(gl[ab_slot], gr[0]) + P_fn(gl[da], gr_0h[b])
-                                       + P_fn(gl_0h[b], gr[da]) + P_fn(gl[0], gr[ab_slot]))
-                        dd_list.append(P_fn(gl[ab_slot], go[0]) + P_fn(gl[da], go_0h[b])
-                                       + P_fn(gl_0h[b], go[da]) + P_fn(gl[0], go[ab_slot]))
-                    Dm_u = jnp.stack(dm_list, axis=0)
-                    Dd_u = jnp.stack(dd_list, axis=0)
+
+                G = P4(gl[0], gr[0])
+                Gd = P4(gl[0], go[0])
+                E = P4(gl[1:4], gr[0:1]) + P4(gl[0:1], gr[1:4])
+                Ed = P4(gl[1:4], go[0:1]) + P4(gl[0:1], go[1:4])
+                gl_h = jnp.conj(jnp.transpose(gl[1:4], (0, 3, 4, 1, 2)))
+                gr_h = jnp.conj(jnp.transpose(gr[1:4], (0, 3, 4, 1, 2)))
+                go_h = jnp.conj(jnp.transpose(go[1:4], (0, 3, 4, 1, 2)))
+                gl_da, gr_da, go_da = gl[1:4][ua_j], gr[1:4][ua_j], go[1:4][ua_j]
+                gl_hb, gr_hb, go_hb = gl_h[ub_j], gr_h[ub_j], go_h[ub_j]
+                Dm_u = P4(gl[4:10], gr[0:1]) + P4(gl_da, gr_hb) + P4(gl_hb, gr_da) + P4(gl[0:1], gr[4:10])
+                Dd_u = P4(gl[4:10], go[0:1]) + P4(gl_da, go_hb) + P4(gl_hb, go_da) + P4(gl[0:1], go[4:10])
 
                 fr = x4[kp, 0, r0:r1].reshape(nb_r, nsm)
-                t = _pin_rm(c_k.reshape(npr * nl, nb_r) @ fr).reshape(npr, nl, ns, m)
-                bk = jnp.einsum("msu,pmsu->up", jnp.conj(x4[ik, 0, l0:l1]), t)
+                t = _pin_rm(lax.dot_general(
+                    c_k.reshape(nb_r, npr * nl), fr, (((0,), (0,)), ((), ())))).reshape(npr, nl, ns, m)
+                bk = jnp.sum(jnp.conj(x4[ik, 0, l0:l1])[None] * t, axis=(1, 2))
                 return (acc[0] + G, acc[1] + E, acc[2] + Dm_u,
                         acc[3] + Gd, acc[4] + Ed, acc[5] + Dd_u, acc[6] + bk), None
 
-            (G, E, Dm_u, Gd, Ed, Dd_u, bm), _ = lax.scan(
+            (G, E, Dm_u, Gd, Ed, Dd_u, bm_pm), _ = lax.scan(
                 one_k, (z_g, z_e, z_d, z_g, z_e, z_d, z_b), (jnp.arange(nk, dtype=jnp.int32), kq_row, c_q))
+            bm = bm_pm.T
 
             g = 0.5 * (G + jnp.conj(G.T))
             gd = 0.5 * (Gd + jnp.conj(Gd.T))
@@ -2198,29 +2230,20 @@ def _gn_kernel(mesh, plan: _WindowPlan, ridge_rel: float, g_bounds, stream_k: bo
             Eh = jnp.conj(jnp.transpose(E, (0, 2, 1)))
             Edh = jnp.conj(jnp.transpose(Ed, (0, 2, 1)))
             Fh = jnp.conj(jnp.transpose(F, (0, 2, 1)))
-            FG = jnp.einsum("aij,jk->aik", F, gd)
+            # Wave 13: algebraic factor Mh = gd @ Fh - Edh cuts 6 (M, M) GEMMs, and 1 batched (18, M, M) GEMM
+            # replaces 24 serial GEMMs per q!
+            Mh = jnp.einsum("ij,bjk->bik", gd, Fh) - Edh
+            lhs18 = jnp.concatenate([F[ua_j], Ed[ua_j], F[ua_j]], axis=0)
+            rhs18 = jnp.concatenate([Eh[ub_j], Fh[ub_j], Mh[ub_j]], axis=0)
+            prod18 = lax.dot_general(lhs18, rhs18, (((2,), (1,)), ((0,), (0,))))
+            hv_all = 2.0 * jnp.real(W[None] * (Dm_u - prod18[0:6]))
+            hx_all = 2.0 * jnp.real(W[None] * (Dd_u - prod18[6:12] + prod18[12:18]))
+            return (acc_h[0] + w_q * hv_all, acc_h[1] + w_q * hx_all), None
 
-            hv_q = jnp.zeros((nf, nf), jnp.float64)
-            hx_q = jnp.zeros((nf, nf), jnp.float64)
-            for u_idx, (a, b_i) in enumerate(_UPPER_PAIRS):
-                tv_ab = Dm_u[u_idx] - _pin_rm(F[a] @ Eh[b_i])
-                tx_ab = Dd_u[u_idx] - _pin_rm(Ed[a] @ Fh[b_i]) - _pin_rm(F[a] @ Edh[b_i]) + _pin_rm(FG[a] @ Fh[b_i])
-                hv_ab = 2.0 * jnp.real(W * tv_ab)
-                hx_ab = 2.0 * jnp.real(W * tx_ab)
-                ka, kb = k_jac[:, a, :], k_jac[:, b_i, :]
-                bv = _pull_hess_block_sparse(hv_ab, ka, kb, orbit_idx, var_pos, n_rep)
-                bx = _pull_hess_block_sparse(hx_ab, ka, kb, orbit_idx, var_pos, n_rep)
-                if a == b_i:
-                    hv_q = hv_q + bv
-                    hx_q = hx_q + bx
-                else:
-                    hv_q = hv_q + bv + bv.T
-                    hx_q = hx_q + bx + bx.T
-            return (acc_h[0] + w_q * hv_q, acc_h[1] + w_q * hx_q), None
-
-        zh = jnp.zeros((nf, nf), jnp.float64)
-        (Hv, Hx), _ = lax.scan(one_q, (zh, zh), (kq_loc, c_kf_loc, w_loc))
-        stacked = jnp.stack([Hv, Hx], axis=0)
+        zh6 = jnp.zeros((6, m, m), jnp.float64)
+        (hv6, hx6), _ = lax.scan(one_q, (zh6, zh6), (kq_loc, c_kf_loc, w_loc))
+        # Pull back orbit Jacobians ONCE outside the q-scan (6 segment_sums total instead of 72 * nq_loc!)
+        stacked = _pull_hess_blocks_all(jnp.stack([hv6, hx6], axis=0), k_jac, orbit_idx, var_pos, n_rep)
         if c_axes:
             stacked = ordered_psum(stacked, c_axes)
         return stacked[0] / norm_v, (stacked[1] / norm_x if plan.no > 0 else jnp.zeros_like(stacked[1]))
