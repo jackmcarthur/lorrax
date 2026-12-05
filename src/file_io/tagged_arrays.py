@@ -1,36 +1,24 @@
-"""Canonical restart-state I/O for GW/BSE workflows.
-
-This module reads/writes HDF5 restart files in the v2 format used by gw_jax.
-"""
+"""Canonical restart-state I/O for GW/BSE workflows."""
 from __future__ import annotations
 
-import functools
-import hashlib
-import time
 import os
+import time
 from pathlib import Path
 
-import numpy as np
 import jax
 import jax.numpy as jnp
-import h5py
-from jax.sharding import NamedSharding, PartitionSpec as P
+import numpy as np
 
-from common.collectives import (
-    barrier, rank0_read, rank0_transaction,
-)
+from common.collectives import rank0_read, rank0_transaction
 from common.log import get_logger
-from .commit_state import set_commit_state
-import common.timing as timing
 from runtime.padding import (
     authenticate_axis,
     authenticate_padded_axis,
     mesh_divisor,
-    pad_to_axis,
     padded_axis,
     padded_mu_axis,
 )
-from .commit_state import open_h5_settled
+from .commit_state import open_h5_settled, set_commit_state
 
 
 log = get_logger(__name__)
@@ -673,417 +661,39 @@ def write_restart_state_to_h5(
     zeta_fit_windows=None,
     bispinor_v_receipt: str | None = None,
 ):
-    """Write (subset of) canonical restart state via SlabIO.
+    """Compatibility shim forwarding to :func:`file_io.restart_bundle.write_restart_bundle_v3`.
 
-    All array arguments are optional — only the provided ones are
-    written, so this function can be called multiple times to flush
-    pieces of the restart state as they become available.  With
-    ``mode="w"`` the file is truncated first (and the format-version
-    attribute written); with ``mode="a"`` the file is opened for
-    append / overwrite of the named datasets.
-
-    ``n_rmu_logical`` (= ``meta.n_rmu``) is the μ extent stated on
-    disk; SlabIO clips the in-memory pad rows against it.  In-memory arrays
-    carry the P-dependent padded extent ``meta.n_rmu_padded`` whose pad
-    rows are exact zeros, and persisting them verbatim would make the
-    restart file unreadable at a different device count
-    (docs/architecture/padding.md#pad-extent-invariance).
-    ``load_restart_state_from_h5`` re-pads on read.
-
-    ``init_W0=True`` pre-allocates an all-zeros W0_qmunu dataset sized
-    from ``V_qmunu``; the ``W0_ready`` attr on that dataset is set to
-    False so downstream readers (bse_io) know to treat it as a
-    placeholder.  Passing ``W0_qmunu`` directly flips ``W0_ready`` to
-    True.
-
-    ``psi_parent_y`` and ``psi_parent_y_mun`` store the two raw-parent
-    orientations, (parent_k, band, spin, centroid) and
-    (parent_k, spin, centroid, band). Both memory layouts write these same
-    logical arrays. Current-family companions use their own centroid extent.
-    ``file_io.restart_bundle`` restores the requested sharding on read.
-
-    ``qirr`` IS THE ONE RESOLUTION FOR BOTH TENSORS.  A
-    ``gw.restart_q_storage.RestartQStorage`` whose ``.store_wedge`` is True
-    means V is written on the IBZ q wedge (from ``qirr.capture.X_ibz``, the
-    PRE-UNFOLD block the producer held) and the W0 placeholder is sized from
-    THAT — which is the coupling this function's comment has been asking the
-    next writer to close since dbe3b4ec.  ``None`` (the default, and what
-    every existing caller passes) is today's behaviour exactly: full-BZ V,
-    full-BZ placeholder, no stamp, no table group.
-
-    ``qp_state_source_record`` identifies the WFN whose matched
-    ``psi_parent_y`` / ``enk_full`` state this restart stores.  Its format and
-    serialization belong only to :mod:`file_io.qp_wfn`; this writer transports
-    the opaque bytes through the incumbent SlabIO metadata path on ``mode=w``.
+    Legacy ``psi_parent_y_mun`` and ``psi_parent_y_transverse_mun`` arguments are
+    accepted and ignored because schema v3 derives the ``*_mun`` views on-device.
     """
-    from .slab_io import SlabIO
-
-    encoded_charge_zeta_identity = _encode_charge_zeta_identity(
-        charge_zeta_identity)
-    if encoded_charge_zeta_identity is not None and mode != "w":
-        raise ValueError(
-            "charge_zeta_identity is immutable restart provenance and may "
-            "only be stamped by the mode='w' transaction")
-
-    # ---- THE ONE RESOLUTION, APPLIED ONCE, BEFORE ANY WRITE -----------
-    # Both the tensor and the placeholder are decided here, together, from
-    # one object.  The old shape-inheritance is what made V's decision
-    # silently become W0's; the substitution below is the whole of the
-    # change, and the placeholder block further down reads ``V_on_disk``
-    # rather than ``V_qmunu`` for exactly that reason.
-    V_on_disk = V_qmunu
-    if qirr is not None and qirr.store_wedge and V_qmunu is not None:
-        if qirr.capture is None:
-            raise ValueError(
-                "write_restart_state_to_h5: restart_q_storage resolved to "
-                "'ibz' but no pre-unfold capture reached the writer.  The "
-                "wedge exists for one statement inside the V_q producer and "
-                "is offered to an open capture scope there; a resolution "
-                "that says 'ibz' with nothing captured would otherwise "
-                "SLICE the unfolded tensor, which is a different array whose "
-                "equality to the wedge depends on an op-selection policy "
-                "nobody froze for this purpose.")
-        V_on_disk = qirr.capture.X_ibz
-
-    # Resolve EVERY logical storage shape before SlabIO opens.  SlabIO's
-    # ``mode='w'`` replaces the inode during construction; discovering a short
-    # producer inside ``_write`` would therefore already have destroyed the
-    # previous file.  The plan also keeps the producer carrier shape beside the
-    # logical disk shape instead of making readers reverse-engineer one from
-    # the other.
-    carrier_divisor = mesh_divisor(
-        mesh if mesh is not None else int(jax.device_count()))
-    band_receipts = None
-    n_band_logical = None
-    loaded_band_tag = None
-    if band_slices is not None:
-        band_receipts = _band_window_receipts(band_slices)
-        n_band_logical = int(band_receipts[0][4] - band_receipts[0][0])
-        loaded_band_tag = _loaded_band_axis(
-            n_band_logical,
-            mesh if mesh is not None else carrier_divisor)
-        authenticate_padded_axis(
-            n_band_logical,
-            int(band_receipts[1][4] - band_receipts[1][0]),
-            loaded_band_tag.divisor, name=loaded_band_tag.name)
-    elif mode != "w" and any(
-            arr is not None for arr in (
-                psi_parent_y, psi_parent_y_mun,
-                psi_parent_y_transverse, psi_parent_y_transverse_mun, enk_full)):
-        # Append calls intentionally do not repeat band_slices.  A schema-2
-        # file's band_window is logical, so it is sufficient to clip the later
-        # psi faces to the same portable disk extent.  A legacy file has no
-        # way to distinguish physical rows from its mesh pad and stays on its
-        # historical full-carrier storage path.
-        def _read_band_window():
-            with open_h5_settled(filename, "r") as f:
-                schema = (int(np.asarray(f[BAND_WINDOW_SCHEMA_DATASET])[()])
-                          if BAND_WINDOW_SCHEMA_DATASET in f else None)
-                if schema != BAND_WINDOW_SCHEMA_VERSION or "band_window" not in f:
-                    return None
-                stored = [int(v) for v in np.asarray(f["band_window"]).reshape(-1)]
-                if len(stored) != 5:
-                    raise ValueError(
-                        f"Restart file {filename}: schema-{schema} band_window "
-                        f"has {len(stored)} entries, expected 5.")
-                return stored
-
-        stored_logical = rank0_read(
-            filename, stage="restart.band_receipt/read", read=_read_band_window)
-        if stored_logical is not None:
-            n_band_logical = int(stored_logical[4]) - int(stored_logical[0])
-            loaded_band_tag = _loaded_band_axis(
-                n_band_logical,
-                mesh if mesh is not None else carrier_divisor)
-
-    if ((psi_parent_y_transverse is not None
-         or psi_parent_y_transverse_mun is not None)
-            and n_rmu_transverse_logical is None):
-        raise ValueError(
-            "write_restart_state_to_h5: transverse psi requires "
-            "n_rmu_transverse_logical (the transverse centroid count).")
-    n_T = (int(n_rmu_transverse_logical)
-           if n_rmu_transverse_logical is not None else None)
-
-    write_plan = {}
-    def _plan(name, arr, *, mu_axes=(), n_logical=None, band_axes=()):
-        if arr is None:
-            return
-        n_log = n_rmu_logical if n_logical is None else n_logical
-        ndim = len(tuple(arr.shape))
-        axis_receipts = []
-        mu_tag = padded_mu_axis(int(n_log), carrier_divisor)
-        shape = _mu_logical_shape(
-            arr.shape, mu_axes, n_log,
-            where=f"write_restart_state_to_h5 dataset {name!r}")
-        for raw_axis in mu_axes:
-            axis = int(raw_axis) % ndim
-            authenticate_axis(
-                arr, mu_tag, axis=axis,
-                where=f"write_restart_state_to_h5 dataset {name!r}")
-            axis_receipts.append((axis, mu_tag))
-        if band_axes and n_band_logical is not None:
-            band_tag = loaded_band_tag
-            if band_tag is None:
-                raise RuntimeError(
-                    f"restart dataset {name!r}: missing loaded-band receipt")
-            shape = _logical_storage_shape(
-                shape, band_axes, n_band_logical,
-                where=f"write_restart_state_to_h5 dataset {name!r} band axis")
-            for raw_axis in band_axes:
-                axis = int(raw_axis) % ndim
-                authenticate_axis(
-                    arr, band_tag, axis=axis,
-                    where=f"write_restart_state_to_h5 dataset {name!r}")
-                axis_receipts.append((axis, band_tag))
-        write_plan[name] = (
-            shape, _shape_receipt_attrs(
-                arr.shape, shape, axis_receipts=axis_receipts))
-
-    _plan("V_qmunu", V_on_disk, mu_axes=(-2, -1))
-    _plan("S_qmunu", S_qmunu, mu_axes=(-2, -1))
-    _plan("V0_noG0_munu", V0_noG0_munu, mu_axes=(-2, -1))
-    _plan("G0_mu_nu", G0_mu_nu, mu_axes=(-1,))
-    # Parents-only storage (gw_init): the raw-parent faces in CANONICAL
-    # centroid order, n_parent = k_irr rows, and nothing on the full BZ.
-    # ``psi_parent_k_rows`` names the full-k row each parent IS
-    # (SymMaps.kirr_fullids), so a restart can check its plan against the
-    # file before trusting the rows.
-    _plan("psi_parent_y", psi_parent_y, mu_axes=(-1,), band_axes=(1,))
-    _plan("psi_parent_y_mun", psi_parent_y_mun, mu_axes=(-2,),
-          band_axes=(-1,))
-    if (psi_parent_y is None) != (psi_parent_y_mun is None) or (
-            (psi_parent_y is not None) != (parent_k_rows is not None)):
-        raise ValueError(
-            "write_restart_state_to_h5: psi_parent_y, psi_parent_y_mun and "
-            "parent_k_rows travel together (all or none).")
-    if (psi_parent_y_transverse is None) != (psi_parent_y_transverse_mun is None):
-        raise ValueError("write_restart_state_to_h5: transverse parent faces travel together.")
-    if psi_parent_y_transverse is not None and (
-            psi_parent_y is None or psi_parent_y_transverse.shape[0] != psi_parent_y.shape[0]):
-        raise ValueError("write_restart_state_to_h5: both families must share the raw-parent rows.")
-    _plan("psi_parent_y_transverse", psi_parent_y_transverse,
-          mu_axes=(-1,), n_logical=n_T, band_axes=(1,))
-    _plan("psi_parent_y_transverse_mun", psi_parent_y_transverse_mun,
-          mu_axes=(-2,), n_logical=n_T, band_axes=(-1,))
-    _plan("enk_full", enk_full, band_axes=(-1,))
-    _plan("W0_qmunu", W0_qmunu, mu_axes=(-2, -1))
-
-    if init_W0 and W0_qmunu is None:
-        if V_qmunu is None:
-            raise ValueError("init_W0=True requires V_qmunu to size the placeholder")
-        # V_on_disk, not the possibly full-BZ V_qmunu, is the resolved q
-        # storage.  Its preflight above covers the placeholder too.
-        v_shape, v_attrs = write_plan["V_qmunu"]
-        write_plan["W0_qmunu"] = (v_shape, dict(v_attrs))
-
-    with SlabIO(filename, mode=mode, mesh=mesh,
-) as io:
-        if parent_k_rows is not None:
-            io.write_attr("psi_parent_k_rows",
-                          np.asarray(parent_k_rows, dtype=np.int64))
-        if mode == "w":
-            io.write_attr("restart_format_version", np.int64(2))
-            if qp_state_source_record is not None:
-                from .qp_wfn import (
-                    QP_STATE_SOURCE_DATASET,
-                    encode_qp_state_source_provenance,
-                )
-                io.write_attr(
-                    QP_STATE_SOURCE_DATASET,
-                    encode_qp_state_source_provenance(
-                        qp_state_source_record))
-            if encoded_charge_zeta_identity is not None:
-                io.write_attr(
-                    CHARGE_ZETA_IDENTITY_DATASET,
-                    encoded_charge_zeta_identity)
-            if bispinor_v_receipt is not None:
-                io.write_attr(
-                    BISPINOR_V_RECEIPT_DATASET,
-                    np.asarray([bispinor_v_receipt], dtype="S"))
-        # kgrid attr lets BSE recover the (nkx,nky,nkz) split from
-        # flat-q V_qmunu / W0_qmunu without re-opening the WFN.  Stored
-        # as a length-3 int64 dataset (the SlabIO ``write_attr`` path
-        # accepts list/tuple).  Optional: callers that don't pass it
-        # leave the attr unset; BSE falls back to reading WFN.
-        if kgrid is not None and mode == "w":
-            io.write_attr("kgrid", np.asarray(kgrid, dtype=np.int64))
-        # BAND-WINDOW PROVENANCE.  V_qmunu / psi_parent_y / enk_full are all
-        # indexed by the band window they were BUILT under; a restart that
-        # changes nval/ncond/nband re-reads them under a different window and
-        # silently misindexes Sigma -- no crash, just wrong physics (job
-        # 7874375: window 70 tensors reused at window 80 gave a QP gap of
-        # -135 eV while every stage reported success).  Stamp the window here
-        # so :func:`assert_restart_window_matches` can refuse that on load.
-        if band_receipts is not None and mode == "w":
-            logical_window, carrier_window, logical_split = band_receipts
-            # Schema 2 changes ``band_window`` from a P-dependent carrier
-            # receipt to the physical identity.  The producer carrier remains
-            # available under its own explicit name; readers never compare it
-            # as physics.  Presence of the schema dataset makes legacy files
-            # unambiguous.
-            if enk_full is not None:
-                actual_top = logical_window[0] + int(enk_full.shape[-1])
-                carrier_window = carrier_window[:4] + (actual_top,)
-            io.write_attr(BAND_WINDOW_SCHEMA_DATASET,
-                          np.int64(BAND_WINDOW_SCHEMA_VERSION))
-            io.write_attr("band_window", np.asarray(
-                logical_window, dtype=np.int64))
-            io.write_attr(BAND_WINDOW_CARRIER_DATASET, np.asarray(
-                carrier_window, dtype=np.int64))
-            # THE χ / Σ SPLIT, IN A SEPARATE ATTR ON PURPOSE (2026-08-16).
-            # Widening ``band_window`` from 5 entries to 7 would have made
-            # every restart file already on disk compare unequal and strand
-            # it.  A new attr instead: absent == "written by an unsplit run",
-            # which resolves to (b4, b4) and matches an unsplit run exactly.
-            io.write_attr("band_window_split", np.asarray(
-                logical_split, dtype=np.int64))
-        # ζ TRAINING SET (2026-09-26): the (left, right) band legs the
-        # interaction was fitted on, as (L0, L1, R0, R1).  The BSE refuses a
-        # band window outside it.  Absent on older bundles.
-        if zeta_fit_windows is not None and mode == "w":
-            io.write_attr(ZETA_FIT_WINDOWS_DATASET, np.asarray(
-                [int(v) for leg in zeta_fit_windows for v in leg],
-                dtype=np.int64))
-        if mode == "w":
-            io.write_attr("n_rmu_logical", np.int64(int(n_rmu_logical)))
-        # COULOMB-KERNEL PROVENANCE.  Unconditional on the ``w`` pass: a
-        # restart written without it is exactly the file this stamp exists
-        # to stop producing, so there is no opt-in.  Callers that pass
-        # nothing get the stamp with empty values, which still records
-        # "this writer knew about the policy and was handed none" — a
-        # different and more useful fact than an absent dataset.
-        if mode == "w":
-            io.write_attr(
-                COULOMB_POLICY_DATASET,
-                np.asarray(format_coulomb_policy(coulomb_policy or {})
-                           .encode("utf-8"), dtype="S"))
-
-        # DEBUG PER-DATASET LIVENESS (scorecard AF.4c): in driver debug
-        # mode every dataset below emits one [restart_write] line naming
-        # its size as it is handed to the writer thread.  The transfer is
-        # asynchronous and timed where it completes, on the debug-only
-        # SlabIO.close drain line.  The one-switch/rank-0 policy lives at
-        # :func:`_restart_write_log_on` / :func:`_log_restart_write`.
-
-        def _write(name, arr):
-            """create+write one dataset, μ axes clipped to ``n_logical``
-            (default: the charge ``n_rmu_logical``), with the AF.4c
-            debug telemetry line.  Single write path for every dataset in
-            this file, including the transverse ψ and the real W0
-            (audit 2026-07-28 — the transverse block used to be an
-            inline copy of this helper)."""
-            if arr is None:
-                return
-            shape, attrs = write_plan[name]
-            if name.startswith("psi_parent_"):
-                from common.wfn_layout import psi_specs
-                psi_specs(psi_layout)
-                attrs = dict(attrs, psi_layout=psi_layout)
-            _t0 = time.time()
-            # The LOGICAL shape is stated once, to create_dataset; the
-            # write clips ``arr``'s μ pad rows against it on its own
-            # (decisions.md 2026-08-04).
-            io.create_dataset(name, shape=shape, dtype=arr.dtype, attrs=attrs)
-            io.write_slab(name, arr)
-            _log_restart_write(name, shape, arr.dtype, time.time() - _t0)
-
-        _write("V_qmunu", V_on_disk)
-        _write("S_qmunu", S_qmunu)
-        _write("V0_noG0_munu", V0_noG0_munu)
-        _write("G0_mu_nu", G0_mu_nu)
-        # (nk, s, μ, n): μ is axis -2, not -1 — the mun face's axis order
-        # differs from every other dataset this writer knows about.
-        # Parents-only storage: the raw-parent faces (k_irr rows), same
-        # two axis orders as the full-k pair above.
-        _write("psi_parent_y", psi_parent_y)
-        _write("psi_parent_y_mun", psi_parent_y_mun)
-        _write("enk_full", enk_full)
-
-        # Bispinor per-channel ψ: μ axis clipped to the TRANSVERSE
-        # logical extent (its own centroid count, not n_rmu_logical).
-        _write("psi_parent_y_transverse", psi_parent_y_transverse)
-        _write("psi_parent_y_transverse_mun", psi_parent_y_transverse_mun)
-        if psi_parent_y_transverse is not None:
-            io.write_attr("n_rmu_transverse_logical", np.int64(n_T))
-
-        # W0_qmunu: either write the real data or pre-allocate an
-        # all-zeros placeholder.
-        w0_touched = W0_qmunu is not None or init_W0
-        w0_ready = False
-        if W0_qmunu is not None:
-            _write("W0_qmunu", W0_qmunu)
-            w0_ready = True
-        elif init_W0:
-            # THE PLACEHOLDER'S SHAPE IS V'S SHAPE.  W0 is allocated here
-            # from ``V_qmunu.shape``, so V's storage decision silently
-            # becomes W0's — including its q extent.  That coupling is
-            # fine and deliberate while both tensors are full-BZ, and it
-            # is a TRAP the moment they need not be: a run that stored V
-            # on the q wedge and W0 on the full BZ (or the reverse) would
-            # get a placeholder of the wrong length here, and
-            # ``write_w0_qmunu_to_h5`` re-creates the dataset later, so
-            # the mismatch would surface as a shape error deep in the W
-            # write rather than as a decision anyone took.
-            # THE RULE: V and W0 resolve their q storage ONCE, together.
-            # Whoever teaches this writer about wedge storage must pass
-            # the resolved mode in rather than let it be inherited from
-            # an argument's shape.
-            # ``V_on_disk``, NOT ``V_qmunu``: when the resolution says
-            # wedge the two differ on the q axis, and taking the
-            # placeholder from the in-memory full-BZ tensor is precisely
-            # the inheritance the rule above forbids.  ONE resolution
-            # decided both, which is what dbe3b4ec asked for.
-            v_shape, v_attrs = write_plan["W0_qmunu"]
-            v_dtype = V_on_disk.dtype
-            _t0 = time.time()
-            io.create_dataset("W0_qmunu", shape=v_shape, dtype=v_dtype,
-                              attrs=v_attrs)
-            if _restart_write_log_on():
-                # Allocation ONLY -- no data is written here, so this
-                # deliberately does NOT use the _log_restart_write
-                # completed-write format.  Naming that explicitly
-                # matters: under parallel HDF5 this call makes the file
-                # jump by the full tensor size, which reads exactly like
-                # progress and is not (AC.3b).
-                _nb = int(np.prod(v_shape)) * int(np.dtype(v_dtype).itemsize)
-                log.debug(f"  [restart_write] W0_qmunu placeholder ALLOCATED "
-                          f"{tuple(int(v) for v in v_shape)} {_nb / 1e9:.2f} GB "
-                          f"in {time.time() - _t0:.1f} s (no data written)")
-
-    # bse_io.py reads W0_ready as an HDF5 attr on the W0_qmunu dataset.
-    # Set it rank-0-only after SlabIO has released the file, to stay
-    # compatible with that reader.
-    #
-    # ``V_ready`` IS THE SAME PROMISE FOR V, AND IT IS NEW.  W0 has carried
-    # a persisted flag since the April all-zero-screening incident, and
-    # every W0 consumer gates on it; V_qmunu carried nothing, and
-    # ``bse_io._load_ring_subset`` read it unconditionally on the same line
-    # that gated W0.  Today that asymmetry is harmless — V is never
-    # allocated as a placeholder, so present implies written — but "the
-    # invariant happens to hold" and "the file says so" are different
-    # states, and only the second survives a writer that grows a
-    # placeholder path.  Stamped True here because reaching this line means
-    # the data went in; readers treat ABSENT as True so every restart file
-    # written before this attr existed keeps loading byte-for-byte.
-    v_touched = V_qmunu is not None
-    def _publish_readiness():
-        if not (w0_touched or v_touched):
-            return
-        with open_h5_settled(filename, "a") as f:
-            set_commit_state(f, False)
-            if qirr is not None and qirr.store_wedge:
-                _stamp_qirr(f, qirr, n_rmu_logical,
-                            v_touched=v_touched,
-                            w0_placeholder=(w0_touched and not w0_ready),
-                            w0_data=(w0_touched and w0_ready))
-            if w0_touched:
-                f["W0_qmunu"].attrs["W0_ready"] = w0_ready
-            if v_touched:
-                f["V_qmunu"].attrs["V_ready"] = True
-            set_commit_state(f, True)
-    rank0_transaction(filename, stage="restart.readiness", write=_publish_readiness)
-
+    del psi_parent_y_mun, psi_parent_y_transverse_mun
+    from .restart_bundle import write_restart_bundle_v3
+    write_restart_bundle_v3(
+        filename,
+        n_rmu_logical=n_rmu_logical,
+        V_qmunu=V_qmunu,
+        psi_parent_y=psi_parent_y,
+        psi_parent_y_transverse=psi_parent_y_transverse,
+        parent_k_rows=parent_k_rows,
+        psi_layout=psi_layout,
+        n_rmu_transverse_logical=n_rmu_transverse_logical,
+        enk_full=enk_full,
+        S_qmunu=S_qmunu,
+        V0_noG0_munu=V0_noG0_munu,
+        G0_mu_nu=G0_mu_nu,
+        W0_qmunu=W0_qmunu,
+        init_W0=init_W0,
+        mesh=mesh,
+        mode=mode,
+        kgrid=kgrid,
+        band_slices=band_slices,
+        qirr=qirr,
+        coulomb_policy=coulomb_policy,
+        qp_state_source_record=qp_state_source_record,
+        charge_zeta_identity=charge_zeta_identity,
+        zeta_fit_windows=zeta_fit_windows,
+        bispinor_v_receipt=bispinor_v_receipt,
+    )
 
 
 def _stamp_qirr(f, qirr, n_rmu_logical, *, v_touched, w0_placeholder,
@@ -1447,26 +1057,15 @@ def write_head_scalars_to_h5(
 
 
 
-@functools.lru_cache(maxsize=None)
-def _parent_face_orientations(mesh):
-    from common.wfn_layout import psi_specs
-    nmu, mun = psi_specs("axis")
-
-    def _orient(a):
-        return a, a.transpose(0, 2, 3, 1)
-
-    return jax.jit(
-        _orient,
-        out_shardings=(NamedSharding(mesh, nmu), NamedSharding(mesh, mun)))
-
-
 def write_parent_wavefunctions(filename, psi, *, n_rmu_logical, mesh):
-    """Persist an unreduced parent set in both canonical face orientations.
-
-    ``psi`` is (parent_k, band, spin, centroid) in canonical centroid order.
-    An unreduced downfold has every k as a parent and needs no new k action.
-    """
-    y, x = _parent_face_orientations(mesh)(psi)
-    write_restart_state_to_h5(filename, n_rmu_logical=n_rmu_logical,
-        psi_parent_y=y, psi_parent_y_mun=x,
-        parent_k_rows=np.arange(psi.shape[0]), psi_layout="axis", mesh=mesh, mode="a")
+    """Persist an unreduced parent set in canonical centroid order (schema v3)."""
+    from .restart_bundle import write_restart_bundle_v3
+    write_restart_bundle_v3(
+        filename,
+        n_rmu_logical=n_rmu_logical,
+        psi_parent_y=psi,
+        parent_k_rows=np.arange(psi.shape[0]),
+        psi_layout="axis",
+        mesh=mesh,
+        mode="a",
+    )

@@ -284,7 +284,7 @@ def test_native_provider_attest_hartree_qp_eigh_and_step_up(mesh2x2, tmp_path, m
 def test_tangential_store_digest_and_static_gauge_head(mesh2x2, tmp_path, components):
     from common.collectives import replicate_to_mesh
     from file_io import commit_state as cs, static_gauge_head as sgh
-    from file_io.tangential_store import _json, _model_digest
+    from file_io.tangential_store import _finish_inflight_digest, _hash_factor_batch, _json, _model_digest
     from gw.qsgw_head import _STATIC_GAUGE_HALL_PRODUCER_ID, _STATIC_GAUGE_HALL_TOKEN, StaticGaugeHallTransaction
     from gw.tangential_recipe import CapacityLedger
 
@@ -312,6 +312,11 @@ def test_tangential_store_digest_and_static_gauge_head(mesh2x2, tmp_path, compon
                 rh[i * components + c] = np.frombuffer(hashlib.sha256(np.asarray(factor[q, i, c], "<c16").tobytes()).digest(), np.uint8)
         dig.update(rh.tobytes()); dig.update(np.asarray(poles[q:q + 1], "<f8").tobytes())
     assert _model_digest(p, hdr, mesh2x2, capacity=cap) == dig.hexdigest()
+    # In-flight digest parity (zero Lustre readback)
+    fac_sh = wf.put(np.pad(factor, ((0, 0), (0, 1), (0, 0), (0, 1))), mesh2x2, P(None, "x", None, "y"))
+    h0 = _hash_factor_batch(fac_sh[:2], poles[:2], nmu=nmu, components=components, kmax=kmax, mesh=mesh2x2)
+    h1 = _hash_factor_batch(fac_sh[2:], poles[2:], nmu=nmu, components=components, kmax=kmax, mesh=mesh2x2)
+    assert _finish_inflight_digest(hdr, {0: (2, *h0), 2: (5, *h1)}, mesh2x2) == dig.hexdigest()
 
     if components == 1:
         out_p = tmp_path / "static_gauge_hall.h5"
@@ -424,7 +429,7 @@ def test_restart_bundle_v3_v2_cc_tile_and_non_square_transpose(mesh2x2, tmp_path
     pol = {"truncation_2d": False, "head_mode": "analytic", "vcoul_cutoff_ry": 12.0}
     c_tbl = np.arange(18, dtype=np.int32).reshape(6, 3)
     fattrs = {"centroids_charge_md5": centroid_table_md5(c_tbl, (4, 4, 4), (4, 4, 4)), "centroids_transverse_md5": centroid_table_md5(np.arange(27, dtype=np.int32).reshape(9, 3), (4, 4, 4), (4, 4, 4)), "charge_representation": "pauli_2spinor"}
-    v3, v2 = tmp_path / "r_v3.h5", tmp_path / "r_v2.h5"
+    v3, v_shim, v2 = tmp_path / "r_v3.h5", tmp_path / "r_shim.h5", tmp_path / "r_v2.h5"
 
     opens = []; orig_si = SlabIO.__init__
     with patch.object(SlabIO, "__init__", lambda self, p, *a, **k: (opens.append((str(p), k.get("mode", a[0] if a else None))), orig_si(self, p, *a, **k))[1]):
@@ -436,12 +441,20 @@ def test_restart_bundle_v3_v2_cc_tile_and_non_square_transpose(mesh2x2, tmp_path
         sess.close()
     assert opens == [(str(v3), "w")]
     write_restart_state_to_h5(
-        str(v2), n_rmu_logical=6, V_qmunu=wf.put(V_np, mesh2x2, P(None, "x", "y")), G0_mu_nu=wf.put(G0_np, mesh2x2, P("y")),
+        str(v_shim), n_rmu_logical=6, V_qmunu=wf.put(V_np, mesh2x2, P(None, "x", "y")), G0_mu_nu=wf.put(G0_np, mesh2x2, P("y")),
         enk_full=enk_np, psi_parent_y=wf.put(psi_C, mesh2x2, P(None, "x", None, "y")), psi_parent_y_mun=wf.put(psi_C.transpose(0, 2, 3, 1), mesh2x2, P(None, None, "x", "y")),
         psi_parent_y_transverse=wf.put(psi_T, mesh2x2, P(None, "x", None, "y")), psi_parent_y_transverse_mun=wf.put(psi_T.transpose(0, 2, 3, 1), mesh2x2, P(None, None, "x", "y")),
         n_rmu_transverse_logical=9, parent_k_rows=np.arange(2, dtype=np.int64), psi_layout="face", init_W0=True, mesh=mesh2x2, kgrid=(2, 2, 1), band_slices=bs, coulomb_policy=pol)
-    with h5py.File(v3, "r") as f3, h5py.File(v2, "r") as f2:
+    # Synthesize a legacy schema-v2 bundle with duplicate *_mun datasets on disk
+    v2.write_bytes(v_shim.read_bytes())
+    with h5py.File(v2, "a") as f2:
+        del f2["restart_format_version"]
+        f2.create_dataset("restart_format_version", data=np.int64(2))
+        f2.create_dataset("psi_parent_y_mun", data=psi_C[:, :5, :, :6].transpose(0, 2, 3, 1))
+        f2.create_dataset("psi_parent_y_transverse_mun", data=psi_T[:, :5, :, :9].transpose(0, 2, 3, 1))
+    with h5py.File(v3, "r") as f3, h5py.File(v_shim, "r") as fs, h5py.File(v2, "r") as f2:
         assert int(f3["restart_format_version"][()]) == 3 and "psi_parent_y_mun" not in f3
+        assert int(fs["restart_format_version"][()]) == 3 and "psi_parent_y_mun" not in fs
         assert int(f2["restart_format_version"][()]) == 2 and "psi_parent_y_mun" in f2
         assert v3.stat().st_size < v2.stat().st_size
 

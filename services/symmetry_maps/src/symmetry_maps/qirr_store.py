@@ -779,38 +779,15 @@ def stamp_qirr_tensor(
     n_rmu_logical: int | None = None,
     provenance: dict | None = None,
     data_ready: bool = True,
+    trailing_3d: bool = False,
     mode: str = "a",
 ):
     """Make an ALREADY-WRITTEN dataset a q_irr tensor: tables + attrs only.
 
-    WHY THIS EXISTS BESIDE :func:`write_qirr_tensor`.  The GW producer does
-    not write its restart tensors with h5py — it writes them through
-    ``file_io.slab_io.SlabIO``, where every rank contributes its own (μ, ν)
-    hyperslab and no rank ever holds the whole array.  A format function
-    that insists on creating the dataset itself would force that write back
-    through one process, which is a bigger regression than the file size it
-    was saving.  So the producer writes the wedge with the machinery it
-    already has, and this stamps it.
-
-    THE SPLIT IS EXACTLY ONE THING: who calls ``create_dataset``.
-    Everything else — the closure refusal, the μ-pad strip and its three
-    invariants, the table validation, the digest, the attrs, the provenance
-    — is this function, and :func:`write_qirr_tensor` calls it.  One
-    implementation of the stamp, because a second one is a second answer to
-    "what does this file claim".
-
-    THE TENSOR'S PAD IS ALREADY OFF, and that is the one asymmetry with
-    :func:`write_qirr_tensor`.  ``SlabIO`` clips the μ axes to the logical
-    extent on the way out (``tagged_arrays._mu_logical_shape``), so the
-    dataset on disk is logical before this runs and there is no tensor tail
-    left to check.  The TABLES still carry the producer's pad, so
-    ``n_rmu_logical`` strips them — with the identity-tail / zero-wrap
-    assertions intact, since those are the ones that would catch a table
-    that addresses real centroids past the declared extent.  The dataset's
-    own μ extent is asserted against ``n_rmu_logical`` instead: that is the
-    check that replaces the tensor-tail one, and it is what makes a
-    half-clipped write refuse rather than produce a file whose tables and
-    tensor describe different centroid sets.
+    With ``trailing_3d=False`` (default, v1) the dataset must have rank 3
+    ``(n_q_ibz, n_mu, n_mu)``; with ``trailing_3d=True`` (v2 frequency-resolved
+    MPA stores) rank 3 or 4 ``(..., n_q_ibz, n_mu, n_mu)`` is accepted and the
+    trailing 3 axes are validated against ``tables``.
     """
     if not isinstance(closure_verdict, CentroidClosureVerdict):
         raise TypeError(
@@ -829,10 +806,12 @@ def stamp_qirr_tensor(
                 f"stamp_qirr_tensor stamps a dataset the caller has already "
                 f"written; use write_qirr_tensor to create one.")
         ds = grp[name]
-        if ds.ndim != 3 or int(ds.shape[1]) != int(ds.shape[2]):
+        allowed_ndims = (3, 4) if trailing_3d else (3,)
+        if ds.ndim not in allowed_ndims or int(ds.shape[-2]) != int(ds.shape[-1]):
+            expected = "(..., n_q_ibz, n_mu, n_mu) (rank 3 or 4)" if trailing_3d else "(n_q_ibz, n_mu, n_mu)"
             raise ValueError(
-                f"qirr_store: {name!r} is {ds.shape}; expected "
-                f"(n_q_ibz, n_mu, n_mu).")
+                f"qirr_store: {name!r} is {ds.shape}; expected {expected}.")
+        n_q_on_disk = int(ds.shape[-3])
         n_mu_on_disk = int(ds.shape[-1])
         if n_rmu_logical is not None and n_mu_on_disk != int(n_rmu_logical):
             raise ValueError(
@@ -841,7 +820,7 @@ def stamp_qirr_tensor(
                 f"stripped to the logical extent and the tensor must "
                 f"already be at it; a disagreement here means the tensor "
                 f"and its tables would describe different centroid sets.")
-        q_storage = validate_qirr_tables(can, int(ds.shape[0]), n_mu_on_disk)
+        q_storage = validate_qirr_tables(can, n_q_on_disk, n_mu_on_disk)
         table_hash = can.digest()
 
         tgrp_name = name + QIRR_TABLE_SUFFIX
@@ -915,7 +894,7 @@ def _header_from(ds, tgrp, tables):
     return QirrHeader(
         q_storage=qirr_attr_str(ds, "q_storage"),
         format_version=int(ds.attrs[QIRR_VERSION_ATTR]),
-        n_q_on_disk=int(ds.shape[0]),
+        n_q_on_disk=int(ds.shape[-3]),
         n_q_full=int(ds.attrs["qirr_n_q_full"]),
         n_mu=int(ds.shape[-1]),
         n_rmu_logical=int(ds.attrs.get("qirr_n_rmu_logical",

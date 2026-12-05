@@ -334,7 +334,7 @@ def assert_occupation_stamps(
     hard-wired ``mode='r'``, so passing the PATH while holding the file
     open ``'a'`` yourself puts a second h5py handle on it.
     """
-    stamps = _bundle_reader.read_occupation_stamps(src)
+    stamps = read_occupation_stamps(src)
     if stamps is None:
         raise ValueError(
             f"{where}: no occupation stamps present. A metallic reuse "
@@ -813,7 +813,7 @@ def _values_equal(left, right):
 
 def _validate_w_component_for_resume(src, name, spec):
     """Validate one surviving sample component against its full contract."""
-    header = _bundle_reader.read_w_header(src, name)
+    header = read_w_header(src, name)
     shape, dtype = _w_storage_geometry(
         spec["n_omega"], spec["n_q_on_disk"], spec["n_mu"],
         spec.get("dtype"), spec["closure_verdict"],
@@ -932,7 +932,7 @@ def prepare_w_sample_store_collective(
         allocate_w_omega_collective(
             path, name, mesh_xy=mesh_xy, mode=mode, **spec)
     headers = {
-        name: _bundle_reader.read_w_header(path, name)
+        name: read_w_header(path, name)
         for name in names
     }
     # The caller's next operation is normally a collective sample write.
@@ -1003,8 +1003,6 @@ def stamp_w_omega(
                 f"mpa_store: {name!r} has μ extents {ds.shape[2]} x "
                 f"{ds.shape[3]}; W_q(μ,ν) is square in the ISDF basis.")
         n_omega = int(ds.shape[0])
-        n_q_on_disk = int(ds.shape[1])
-        n_mu = int(ds.shape[3])
 
         w, line = _normalise_grid(omega, omega_line, n_omega)
         san, extra = _canonical_sampling(sampling)
@@ -1021,41 +1019,14 @@ def stamp_w_omega(
                 f"slab: a ledger that cannot address every slab cannot "
                 f"say which of them are data.")
 
-        # THE V1 STAMP, ON A 3-D VIEW.  ``stamp_qirr_tensor`` writes the
-        # tables, the digest, the closure record and the provenance —
-        # everything the two versions share — and it insists on rank 3,
-        # which a v2 dataset is not.  So the shared attrs are taken from
-        # a scratch 3-D dataset of ONE SLAB'S shape (zero-filled, never
-        # read) and copied across.  The alternative is a second
-        # implementation of the stamp, which is a second claim about
-        # what the file says, differing on the day one of them gains an
-        # attr.
-        scratch = name + "__v1stamp_scratch"
-        if scratch in grp:
-            del grp[scratch]
-        grp.create_dataset(scratch, shape=(n_q_on_disk, n_mu, n_mu),
-                           dtype=ds.dtype)
-        try:
-            qs.stamp_qirr_tensor(
-                grp, scratch, tables=can,
-                closure_verdict=closure_verdict,
-                provenance=provenance,
-                data_ready=bool(ready.all()))
-            src = grp[scratch]
-            for key, val in src.attrs.items():
-                ds.attrs[key] = val
-            tgrp_name = name + qs.QIRR_TABLE_SUFFIX
-            if tgrp_name in grp:
-                del grp[tgrp_name]
-            grp.copy(grp[scratch + qs.QIRR_TABLE_SUFFIX], tgrp_name)
-        finally:
-            del grp[scratch]
-            stale = scratch + qs.QIRR_TABLE_SUFFIX
-            if stale in grp:
-                del grp[stale]
+        qs.stamp_qirr_tensor(
+            grp, name, tables=can,
+            closure_verdict=closure_verdict,
+            provenance=provenance,
+            data_ready=bool(ready.all()),
+            trailing_3d=True)
 
-        # THE VERSION BUMP AND THE AXIS.  Written AFTER the v1 stamp so
-        # it overwrites rather than races it.
+        # Bump to v2 and stamp the leading frequency axis after the v1 attrs.
         ds.attrs[qs.QIRR_VERSION_ATTR] = np.int64(QIRR_FORMAT_VERSION_FREQ)
         ds.attrs[_FREQ_ATTR] = _FREQ_ATTR_VALUE
         ds.attrs["mpa_n_omega"] = np.int64(n_omega)
@@ -1089,7 +1060,7 @@ def stamp_w_omega(
         mgrp.create_dataset("omega_line", data=line)
         mgrp.create_dataset("data_ready", data=ready)
         mgrp.attrs["grid_hash"] = grid_hash
-        return _bundle_reader.read_w_header(grp, name)
+        return read_w_header(grp, name)
 
 
 def _mark_w_slab_ready(ds, mgrp, i_omega, ready):
@@ -1191,7 +1162,7 @@ def write_w_slab_collective(
         "write_w_slab_collective requires W on P(None,'x','y'); "
         "the producer must return the native SlabIO layout rather "
         "than resharding a bulk tensor at the writer seam")
-    header = _bundle_reader.read_w_header(dest, name)
+    header = read_w_header(dest, name)
     if (header["n_omega"], header["n_q_on_disk"], header["n_mu"],
             header["n_mu"]) != shape:
         raise ValueError(
@@ -2483,7 +2454,7 @@ def refuse_finalized_fit_replacement(fit_path, *, overwrite_completed=False):
     if not os.path.exists(path):
         return None
     try:
-        _bundle_reader.validate_fit_store(path)
+        validate_fit_store(path)
     except (KeyError, TypeError, ValueError, OSError):
         return None
     if not bool(overwrite_completed):
@@ -2992,4 +2963,502 @@ def _pole_range(ledger, pole_slice, where):
     return int(lo), int(hi)
 
 
-from file_io import restart_bundle as _bundle_reader
+# ---------------------------------------------------------------------------
+# Readers and validators (consolidated here; re-exported by restart_bundle)
+# ---------------------------------------------------------------------------
+
+
+def open_pole_reader(src, *, mesh_xy, allow_partial=False, mode="r"):
+    """Open a collective :class:`PoleReader` holding one SlabIO handle across pole batches."""
+    return PoleReader(src, mesh_xy=mesh_xy, allow_partial=allow_partial, mode=mode)
+
+
+class PoleReader:
+    """One collective ``SlabIO`` read handle serving every pole batch of an iteration.
+
+    Reads the ledger and unfold tables via h5py BEFORE opening the collective handle,
+    so no h5py open overlaps the live SlabIO handle.
+    """
+
+    def __init__(self, src, *, mesh_xy, allow_partial=False, mode="r"):
+        if mesh_xy is None:
+            raise ValueError(
+                "PoleReader requires mesh_xy: it exists to hold ONE "
+                "collective handle open across an iteration's pole "
+                "batches; pole reads are collective only.")
+        self.src = src
+        self.mesh_xy = mesh_xy
+        with _h5(src, mode) as grp:
+            self.ledger = fit_completion_ledger(grp)
+            _refuse_unfinalized(grp, self.ledger, allow_partial, "PoleReader")
+        self.tables = (read_fit_unfold_tables(src)
+                       if self.ledger["q_storage"] == "ibz" else None)
+        self.n_poles = int(self.ledger["n_p"])
+        from file_io.slab_io import SlabIO
+        self._io = SlabIO(src, mode="r", mesh=mesh_xy)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+
+    def close(self):
+        io, self._io = getattr(self, "_io", None), None
+        if io is not None:
+            io.close()
+
+    def read(self, pole_slice=None, *, unfold=False, return_sharded=False,
+             to_unit=None, include_odd=False):
+        """Read one contiguous pole range through the open collective handle."""
+        if self._io is None:
+            raise ValueError(
+                "PoleReader.read after close(): the collective handle this "
+                "reader owns is gone.  Open a new reader rather than "
+                "reopening this one.")
+        from jax.sharding import PartitionSpec as P
+
+        lo, hi = _pole_range(self.ledger, pole_slice, "PoleReader.read")
+        shape = (hi - lo, *_pole_read_shape(self.ledger, self.mesh_xy))
+        spec = P(None, None, "x", "y")
+        Omega = self._io.read_slab("Omega_p", shape=shape, offset=(lo, 0, 0, 0), partition_spec=spec)
+        Bp = self._io.read_slab("B_p", shape=shape, offset=(lo, 0, 0, 0), partition_spec=spec)
+        B_odd = (
+            self._io.read_slab("B_odd_p", shape=shape, offset=(lo, 0, 0, 0), partition_spec=spec)
+            if include_odd and self.ledger["ordered_residues"] else None
+        )
+        return _finish_pole_read(
+            Omega, Bp, self.ledger, mesh_xy=self.mesh_xy,
+            unfold=unfold, return_sharded=return_sharded, to_unit=to_unit,
+            tables=self.tables, B_odd=B_odd, include_odd=include_odd)
+
+
+def read_fit_unfold_tables(src, *, mode="r"):
+    """Return the fit store's q-unfold tables, or ``None`` for full BZ."""
+    qs = _qs()
+    with _h5(src, mode) as grp:
+        if FIT_TABLE_OWNER + qs.QIRR_TABLE_SUFFIX not in grp:
+            return None
+        return qs.read_tables(grp, FIT_TABLE_OWNER, mode=mode)
+
+
+def validate_fit_store(src, *, expected_identity=None,
+                       expected_screening_diagrams=None, mode="r"):
+    """Validate the finalized fit contract before Sigma reads pole bytes."""
+    ledger = fit_completion_ledger(src, mode=mode)
+    if expected_screening_diagrams is not None:
+        want = str(getattr(expected_screening_diagrams, "value", expected_screening_diagrams))
+        got = ledger["provenance"].get("screening_diagrams")
+        if got is None:
+            raise ValueError(
+                f"MPA fit store carries no screening_diagrams stamp, so it "
+                f"cannot say whether its poles came from the RPA W or the "
+                f"ladder-corrected W; this run is {want!r}.  Regenerate the "
+                f"fit with a writer that stamps it (gw.mpa.model.build_mpa_fit does).")
+        if str(got) != want:
+            raise ValueError(
+                f"MPA fit provenance mismatch: the store was built with "
+                f"screening_diagrams = {str(got)!r} and this run is {want!r}.")
+    if not ledger["complete"]:
+        raise ValueError("MPA Sigma requires a finalized pole fit store")
+    if ledger["energy_unit"] not in FIT_ENERGY_UNITS:
+        raise ValueError("MPA fit store does not declare a supported unit")
+    _validate_pole_payload_metadata(src, ledger, mode=mode)
+    for key, want in (expected_identity or {}).items():
+        if key in MPA_IDENTITY_PROVENANCE_KEYS:
+            got = ledger["provenance"].get(key)
+        elif key in ("w_grid_hash", "w_table_hash", "w_centroid_hash"):
+            got = ledger[key]
+        else:
+            raise KeyError(f"unknown MPA fit identity field {key!r}")
+        if got is None or str(got) != str(want):
+            raise ValueError(
+                f"MPA fit identity mismatch for {key}: got {got!r}, expected {want!r}")
+    missing = [key + "_max_allowed" for key in CERTIFICATION_METRICS
+               if key + "_max_allowed" not in ledger["certification"]]
+    if missing:
+        raise ValueError(
+            "MPA Sigma requires certified pole fits; the store is missing "
+            + ", ".join(missing))
+    for metric_key in CERTIFICATION_METRICS:
+        key = metric_key + "_max_allowed"
+        allowed = ledger["certification"][key]
+        if not np.isfinite(float(allowed)) or float(allowed) <= 0.0:
+            raise ValueError(f"MPA fit has invalid stored certification {key}={allowed!r}")
+        metric = metric_key + "_max"
+        got = ledger[metric]
+        if got is None or float(got) > float(allowed):
+            raise ValueError(
+                f"MPA fit failed its stored certification: {metric}={got!r} exceeds {allowed!r}")
+    return ledger
+
+
+def validate_fit_store_for_resume(
+        src, *, n_q, n_mu, n_p, energy_unit, grid_hash, table_hash,
+        centroid_hash, provenance, ordered_residues, schedule,
+        occupation_state=None, mode="r"):
+    """Authenticate a partial fit and prove its ledger matches the column schedule."""
+    ledger = fit_completion_ledger(src, mode=mode)
+    expected = {
+        "format_version": MPA_FIT_FORMAT_VERSION,
+        "n_q": int(n_q), "n_mu": int(n_mu), "n_p": int(n_p),
+        "energy_unit": str(energy_unit),
+        "w_grid_hash": str(grid_hash), "w_table_hash": str(table_hash),
+        "w_centroid_hash": str(centroid_hash),
+        "ordered_residues": bool(ordered_residues),
+        "diagnostic_keys": ",".join(PERSISTED_DIAGNOSTICS),
+    }
+    faults = [
+        f"{key}: stored={ledger.get(key)!r}, expected={want!r}"
+        for key, want in expected.items()
+        if not _values_equal(ledger.get(key), want)
+    ]
+    stored_provenance = dict(ledger.get("provenance") or {})
+    expected_provenance = dict(provenance or {})
+    if (set(stored_provenance) != set(expected_provenance)
+            or any(not _values_equal(stored_provenance[key], value)
+                   for key, value in expected_provenance.items()
+                   if key in stored_provenance)):
+        faults.append(
+            f"provenance differs: stored keys={sorted(stored_provenance)}, "
+            f"expected keys={sorted(expected_provenance)}")
+    stored_occ = read_occupation_stamps(src, mode=mode)
+    expected_occ = None if occupation_state is None else _occ_stamp_values(occupation_state)
+    if ((stored_occ is None) != (expected_occ is None)
+            or (stored_occ is not None and any(
+                not _values_equal(stored_occ[key], expected_occ[key])
+                for key in expected_occ))):
+        faults.append("occupation provenance differs")
+    if faults:
+        raise ValueError(
+            "MPA partial fit store is incompatible:\n  " + "\n  ".join(faults))
+
+    _validate_pole_payload_metadata(src, ledger, mode=mode)
+    done = np.asarray(ledger["blocks_done"], dtype=bool)
+    if done.shape != (int(n_q), int(n_mu)):
+        raise ValueError(
+            f"MPA partial fit blocks_done has shape {done.shape}, expected {(int(n_q), int(n_mu))}")
+    journal = np.asarray(ledger["journal"], dtype=np.int64)
+    if journal.ndim != 2 or journal.shape[1:] != (3,):
+        raise ValueError(
+            f"MPA partial fit journal must have shape (n,3); got {journal.shape}")
+    n_records = int(journal.shape[0])
+    for key in CERTIFICATION_METRICS:
+        values = np.asarray(ledger["block_" + key + "_max"], np.float64)
+        if values.shape != (n_records,):
+            raise ValueError(
+                f"MPA partial fit {key} diagnostics length {values.shape} "
+                f"does not equal journal length {n_records}")
+        if not np.all(np.isfinite(values)):
+            raise ValueError(
+                f"MPA partial fit {key} diagnostics contain non-finite values")
+
+    schedule = tuple(schedule)
+    allowed = {(int(q), int(lo), int(hi)) for q, lo, hi in schedule}
+    if len(allowed) != len(schedule):
+        raise ValueError("MPA fit schedule itself contains duplicate ranges")
+    schedule_union = np.zeros_like(done)
+    for q, lo, hi in allowed:
+        if not (0 <= q < int(n_q) and 0 <= lo < hi <= int(n_mu)):
+            raise ValueError(f"MPA fit schedule carries invalid range {(q, lo, hi)}")
+        if bool(schedule_union[q, lo:hi].any()):
+            raise ValueError(f"MPA fit schedule carries overlapping range {(q, lo, hi)}")
+        schedule_union[q, lo:hi] = True
+    if not bool(schedule_union.all()):
+        raise ValueError("MPA fit schedule does not cover every q/column pair")
+    union = np.zeros_like(done)
+    seen = set()
+    for row in journal:
+        record = tuple(int(value) for value in row)
+        if record not in allowed:
+            raise ValueError(
+                f"MPA partial fit journal range {record} is outside the current column schedule")
+        if record in seen:
+            raise ValueError(
+                f"MPA partial fit journal repeats scheduled range {record}")
+        seen.add(record)
+        q, lo, hi = record
+        if bool(union[q, lo:hi].any()):
+            raise ValueError(
+                f"MPA partial fit journal range {record} overlaps an earlier committed range")
+        union[q, lo:hi] = True
+    if not np.array_equal(done, union):
+        raise ValueError(
+            "MPA partial fit blocks_done does not exactly equal the union of "
+            "its validated journal ranges")
+    return ledger
+
+
+def read_head_fit_collective(src, *, mesh_xy, to_unit=None):
+    """Collectively read and certify the scalar head fit through SlabIO."""
+    from file_io.commit_state import rank0_read_payload
+    from file_io.slab_io import SlabIO
+
+    def _read_head_meta():
+        led = validate_fit_store(src)
+        with _h5(src, "r") as grp:
+            _open_fit(grp)
+            if MPA_HEAD_SUFFIX not in grp:
+                raise ValueError("MPA fit store carries no scalar head")
+            head = grp[MPA_HEAD_SUFFIX]
+            if int(head.attrs.get("format_version", -1)) != 2:
+                raise ValueError("collective scalar-head reader requires format version 2")
+            if not bool(head.attrs.get("ready", False)):
+                raise ValueError("scalar MPA head is NOT READY")
+            qs = _qs()
+            src_u = qs.qirr_attr_str(head, "frequency_unit")
+            mod = qs.qirr_attr_str(head, "model")
+            gh = qs.qirr_attr_str(head, "mpa_grid_hash")
+            occ_st = (
+                {"occ_hash": qs.qirr_attr_str(head, "mpa_occ_hash"),
+                 "mu_ry": float(head.attrs["mpa_mu_ry"])}
+                if ("mpa_" + _OCC_STAMP_ORDER[0]) in head.attrs else None
+            )
+            diags = {
+                key: float(head.attrs[key])
+                for key in ("fit_condition", "fit_backward_error", "fit_max_abs_residual")
+            }
+            prov = {
+                str(key)[len("fit_"):]: head.attrs[key]
+                for key in head.attrs
+                if str(key).startswith("fit_") and str(key) not in diags
+            }
+        return str(led["w_grid_hash"]), src_u, mod, gh, occ_st, diags, prov
+
+    (ledger_grid_hash, source_unit, model, grid_hash,
+     occupation_stamps, diagnostics, provenance) = rank0_read_payload(
+        str(src), stage="restart.read_head_fit/meta",
+        read=_read_head_meta, mesh=mesh_xy)
+    if str(grid_hash) != ledger_grid_hash:
+        raise ValueError("scalar-head/body MPA grid hashes differ")
+    if str(model) not in _HEAD_FIT_MODELS:
+        raise ValueError(
+            f"read_head_fit_collective: stored head model {model!r} is not "
+            f"one of {_HEAD_FIT_MODELS}")
+    if diagnostics["fit_condition"] > float(provenance.get("condition_max_allowed", np.inf)):
+        raise ValueError("scalar-head MPA fit exceeds its condition gate")
+    if diagnostics["fit_backward_error"] > float(provenance.get("backward_error_max_allowed", np.inf)):
+        raise ValueError("scalar-head MPA fit exceeds its backward-error gate")
+
+    prefix = MPA_HEAD_SUFFIX + "/"
+    with SlabIO(src, mode="r", mesh=mesh_xy) as io:
+        z, wc, poles, residues = (
+            np.asarray(io.read_small(prefix + name, dtype=np.complex128), dtype=np.complex128)
+            for name in ("sample_z", "sample_Wc", "Omega_p", "B_p")
+        )
+    if z.shape != wc.shape or poles.shape != residues.shape:
+        raise ValueError("collective scalar-head payload has inconsistent shapes")
+    if not all(np.all(np.isfinite(x)) for x in (z, wc, poles, residues)):
+        raise ValueError("collective scalar-head payload is not finite")
+    if to_unit is not None:
+        scale = _unit_scale(source_unit, to_unit, "read_head_fit_collective")
+        z, poles, residues = z * scale, poles * scale, residues * scale
+        source_unit = str(to_unit)
+    return {
+        "sample_z": z, "sample_Wc": wc, "Omega_p": poles, "B_p": residues,
+        "units": {"frequency": source_unit, "Wc": "a.u.", "residue": f"{source_unit}*a.u."},
+        "diagnostics": diagnostics, "provenance": provenance,
+        "moment_m1": (None if "moment_m1" not in provenance else complex(provenance["moment_m1"])),
+        "model": model, "occupation_stamps": occupation_stamps, "ready": True,
+    }
+
+
+def open_w_column_reader(src, *, mesh_xy, headers):
+    """Open the persistent source reader for one fit checkpoint epoch."""
+    return WColumnReader(src, mesh_xy=mesh_xy, headers=headers)
+
+
+class WColumnReader:
+    """One collective ``SlabIO`` source handle held across a bounded fit epoch."""
+
+    def __init__(self, src, *, mesh_xy, headers):
+        if mesh_xy is None:
+            raise ValueError("WColumnReader requires mesh_xy: its source handle is collective")
+        rows = {str(name): dict(header) for name, header in dict(headers).items()}
+        if not rows:
+            raise ValueError("WColumnReader requires at least one authenticated header")
+        self.src = os.fspath(src)
+        self.mesh_xy = mesh_xy
+        self.headers = rows
+        self.h5d_reads = 0
+        from file_io.slab_io import SlabIO
+        self._io = SlabIO(self.src, mode="r", mesh=mesh_xy)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+
+    def close(self):
+        io, self._io = getattr(self, "_io", None), None
+        if io is not None:
+            io.close()
+
+    def read(self, name, q, mu_cols, *, n_cols_buffer, tile_bytes=None):
+        """Read one contiguous all-frequency column tile through the live handle."""
+        from jax.sharding import PartitionSpec as P
+        from file_io.slab_io import mesh_divisible_shape
+
+        if self._io is None:
+            raise ValueError("WColumnReader.read after close(): open a new epoch reader")
+        key = str(name)
+        if key not in self.headers:
+            raise KeyError(
+                f"WColumnReader has no authenticated header for {key!r}; "
+                f"available={sorted(self.headers)}")
+        header = self.headers[key]
+        n_mu, n_omega = int(header["n_mu"]), int(header["n_omega"])
+        iq, cols, budget = _validate_column_request(
+            header, q, mu_cols, tile_bytes, f"WColumnReader.read({key!r})")
+        lo, _, sel = _column_span(cols)
+        if sel is not None:
+            raise ValueError(
+                "WColumnReader.read requires one contiguous column range; "
+                "the production fit schedule emits contiguous blocks")
+        width = int(n_cols_buffer)
+        if width < int(cols.size) or width > budget:
+            raise ValueError(
+                f"WColumnReader.read: n_cols_buffer={width}, actual "
+                f"width={int(cols.size)}, budget={budget}; require actual <= buffer <= budget")
+        spec = P(None, None, ("x", "y"), None)
+        shape = mesh_divisible_shape((n_omega, 1, n_mu, width), self.mesh_xy, spec)
+        block = self._io.read_slab(
+            key, shape=shape, offset=(0, iq, 0, lo),
+            valid_shape=(n_omega, 1, n_mu, int(cols.size)), partition_spec=spec)
+        self.h5d_reads += 1
+        return block
+
+
+def read_w_columns_collective(
+    src, name, q, mu_cols, *, mesh_xy, n_cols_buffer, tile_bytes=None, header=None,
+):
+    """One-shot collective read of an all-frequency column tile."""
+    hdr = read_w_header(src, name) if header is None else header
+    with WColumnReader(src, mesh_xy=mesh_xy, headers={name: hdr}) as reader:
+        return reader.read(name, q, mu_cols, n_cols_buffer=n_cols_buffer, tile_bytes=tile_bytes)
+
+
+def read_w_tables(src, name, *, mode="r"):
+    """Read the stored ω-independent q-unfold tables through the ownership-tracked handle."""
+    with _h5(src, mode) as grp:
+        return _qs().read_tables(grp, name)
+
+
+def read_w_header(src, name, *, mode="r"):
+    """Validate and return metadata for frequency-resolved dataset ``name`` without reading tensor data."""
+    qs = _qs()
+    with _h5(src, mode) as grp:
+        ds, mgrp = _open_w(grp, name)
+        version = _refuse_unless_rank_matches_version(ds, name)
+        if version != QIRR_FORMAT_VERSION_FREQ:
+            raise ValueError(
+                f"mpa_store: {name!r} is format version {version}; the "
+                f"frequency-resolved readers are version {QIRR_FORMAT_VERSION_FREQ}.  "
+                f"Use qirr_store.read_tensor for a version-1 tensor.")
+        absent = [a for a in _MPA_OWNED_ATTRS if a not in ds.attrs]
+        if absent:
+            raise ValueError(
+                f"mpa_store: {name!r} is a version {QIRR_FORMAT_VERSION_FREQ} "
+                f"tensor missing {absent}.  A half-stamped file is refused.")
+        n_omega = int(ds.shape[0])
+        stamped_n = int(ds.attrs["mpa_n_omega"])
+        if stamped_n != n_omega:
+            raise ValueError(
+                f"mpa_store: {name!r} stamps mpa_n_omega={stamped_n} but "
+                f"its leading axis is {n_omega}.")
+        omega = mgrp["omega"][()]
+        line = mgrp["omega_line"][()]
+        ready = np.asarray(mgrp["data_ready"][()], dtype=bool)
+        for label, arr in (("omega", omega), ("omega_line", line), ("data_ready", ready)):
+            if int(np.asarray(arr).shape[0]) != n_omega:
+                raise ValueError(
+                    f"mpa_store: {name!r} has {n_omega} frequency slabs "
+                    f"but its {label} is length {int(np.asarray(arr).shape[0])}.")
+        sampling, _ = _canonical_sampling({
+            key: (qs.qirr_attr_str(ds, "mpa_" + key) if key == "protocol"
+                  else ds.attrs["mpa_" + key])
+            for key in _SAMPLING_ORDER})
+        recomputed = omega_grid_digest(omega, line, sampling)
+        stamped_hash = qs.qirr_attr_str(ds, "mpa_grid_hash")
+        if stamped_hash != recomputed:
+            raise ValueError(
+                f"mpa_store: {name!r} ω-grid hash mismatch.  Stamped "
+                f"{stamped_hash}, on disk hashes to {recomputed}.")
+        scalar_ready = ds.attrs.get("qirr_data_ready", None)
+        if scalar_ready is not None and bool(scalar_ready) != bool(ready.all()):
+            raise ValueError(
+                f"mpa_store: {name!r} stamps qirr_data_ready={bool(scalar_ready)} "
+                f"but its per-frequency ledger has {int(ready.sum())} of {n_omega} slabs ready.")
+        tables = qs.read_tables(grp, name)
+        can = tables.canonical()
+        if can.digest() != qs.qirr_attr_str(ds, "qirr_table_hash"):
+            raise ValueError(f"mpa_store: {name!r} table hash mismatch.")
+        n_q_on_disk, n_mu = int(ds.shape[1]), int(ds.shape[3])
+        shape_says = qs.validate_qirr_tables(can, n_q_on_disk, n_mu)
+        attr_says = qs.qirr_attr_str(ds, "q_storage")
+        if attr_says != shape_says:
+            raise ValueError(
+                f"mpa_store: {name!r} shape says q_storage={shape_says!r} "
+                f"but the attr says {attr_says!r}.")
+        prov = {k[len("prov_"):]: v for k, v in ds.attrs.items()
+                if str(k).startswith("prov_")}
+        sampling_extra = {k[len("mpa_prov_"):]: v for k, v in ds.attrs.items()
+                          if str(k).startswith("mpa_prov_")}
+        for key in ("qirr_generator_commit", "qirr_written_utc", "qirr_writer", "mpa_writer"):
+            if key in ds.attrs:
+                prov[key] = qs.qirr_attr_str(ds, key)
+        return {
+            "format_version": version,
+            "freq_axis": qs.qirr_attr_str(ds, _FREQ_ATTR),
+            "n_omega": n_omega, "omega": omega, "omega_line": line,
+            "omega_units": qs.qirr_attr_str(ds, "mpa_omega_units"),
+            "sampling": sampling, "grid_hash": recomputed,
+            "data_ready": ready, "n_ready": int(ready.sum()),
+            "q_storage": shape_says, "n_q_on_disk": n_q_on_disk,
+            "n_q_full": can.n_q_full, "n_mu": n_mu,
+            "dtype": np.dtype(ds.dtype),
+            "n_rmu_logical": int(ds.attrs["qirr_n_rmu_logical"]),
+            "centroid_hash": qs.qirr_attr_str(ds, "qirr_centroid_hash"),
+            "table_hash": can.digest(),
+            "closure_verdict": qs.qirr_attr_str(ds, "qirr_closure_verdict"),
+            "provenance": prov, "sampling_extra": sampling_extra,
+        }
+
+
+def read_w_slab_collective(src, name, i_omega, *, mesh_xy, require_ready=True):
+    """Read one frequency slab directly into ``P(None,'x','y')`` with canonical μ padding."""
+    from jax.sharding import PartitionSpec as P
+    from file_io.slab_io import SlabIO
+    from runtime.padding import padded_mu_extent
+
+    header = read_w_header(src, name)
+    i = int(i_omega)
+    if not 0 <= i < header["n_omega"]:
+        raise IndexError(
+            f"read_w_slab_collective: frequency index {i} is outside [0,{header['n_omega']}) for {name!r}")
+    if require_ready and not bool(header["data_ready"][i]):
+        raise ValueError(f"read_w_slab_collective: {name!r} slab {i} is allocated but not ready")
+    logical = (1, header["n_q_on_disk"], header["n_mu"], header["n_mu"])
+    n_mu_padded = int(padded_mu_extent(header["n_mu"], mesh_xy))
+    shape = (1, header["n_q_on_disk"], n_mu_padded, n_mu_padded)
+    with SlabIO(src, mode="r", mesh=mesh_xy) as io:
+        slab = io.read_slab(
+            name, shape=shape, offset=(i, 0, 0, 0),
+            valid_shape=logical, partition_spec=P(None, None, "x", "y"))
+    return slab[0], header
+
+
+def read_occupation_stamps(src, *, mode="r"):
+    """Return the fit store's occupation stamps, or None if unstamped."""
+    qs = _qs()
+    with _h5(src, mode) as grp:
+        if ("mpa_" + _OCC_STAMP_ORDER[0]) not in grp.attrs:
+            return None
+        return {
+            "occ_hash": qs.qirr_attr_str(grp, "mpa_occ_hash"),
+            "mu_ry": float(grp.attrs["mpa_mu_ry"]),
+            "smearing_family": qs.qirr_attr_str(grp, "mpa_smearing_family"),
+            "smearing_width_ry": float(grp.attrs["mpa_smearing_width_ry"]),
+            "occ_nelec": float(grp.attrs["mpa_occ_nelec"]),
+        }

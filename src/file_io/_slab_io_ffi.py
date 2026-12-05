@@ -1,31 +1,8 @@
 """FFI SlabIO backend — collective MPI-IO via ``ffi.io``.
 
-THE transport.  Not a tier: the capability router, the sibling tiers
-(``PHDF5_HOST``, ``H5PY_ALLGATHER``), the ``slab_io`` and ``use_ffi_io``
-deck keys and the ``SlabIOBackend`` enum were all deleted in the
-one-backend port.  :mod:`file_io.slab_io` has one path and it is this
-one; if ``liblorrax_ffi*.so`` is missing or lacks the write symbol,
-SlabIO REFUSES naming the library rather than moving the bytes some
-other way.  Nothing falls back, because the thing it used to fall back
-to gathered a global array onto one rank -- an OOM at the design
-envelope, not a slow path.
-
-PLATFORM-AGNOSTIC.  Nothing in this module is CUDA-specific: the
-``jax.ffi.ffi_call`` sites name only the target string, and
-``ffi_loader`` registers ``liblorrax_ffi.so``'s handlers under
-platform="CUDA" and ``liblorrax_ffi_host.so``'s under platform="cpu"
-against those same strings.  So this backend drives the GPU collective
-write and (since workstream AE) the host one — on CPU the C++ side
-skips the D2H staging entirely and H5Dwrite reads the XLA buffer in
-place.  The capability probe for it lives in ``ffi_loader.has_phdf5_write``;
-``gw_config._route_cpu_slab_io``, which used to consume that probe to
-pick a tier, was deleted with the router.
-
-Every operation derives per-rank hyperslab offsets from the sharding
-spec of the JAX array being written (or a caller-provided one for
-reads) plus a global-origin ``offset`` argument.  The C++ handler
-un-ravels the rank id through ``mesh_shape`` and advances along every
-sharded dim.  See ``ffi/cpp/phdf5/write_ffi.cc`` for the C++ side.
+Platform-agnostic: ``ffi_loader`` binds ``liblorrax_ffi*.so`` for CUDA, ROCm,
+and host CPU under the same target strings. Every operation derives per-rank
+hyperslab offsets from the JAX array's ``NamedSharding`` plus ``offset``.
 """
 from __future__ import annotations
 
@@ -46,40 +23,16 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from common.collectives import (barrier as _barrier, device_put_process_local,
                                 device_put_process_local_cached,
-                                device_put_process_tiles, gather_to_host)
+                                device_put_process_tiles, gather_to_host)  # noqa: F401
 from common.log import get_logger, message as log_message
 from runtime import debug_print_enabled
 from runtime.padding import authenticate_padded_axis, padded_axis
 
 from . import h5_journal as _journal
-from .commit_state import (
-    _LL_IOC_LOV_SETSTRIPE,
-    _LOV_USER_MAGIC_V1,
-    _MIN_STRIPED_BYTES,
-    _O_LOV_DELAY_CREATE,
-    _STRIPE_COUNT_MAX,
-    _STRIPE_COUNT_MIN,
-    _STRIPE_UNIT_MAX,
-    _STRIPE_UNIT_MIN,
-    _create_striped_inode_ioctl,
-    _is_lustre_path,
-    _resolve_striping,
-    _stripe_count,
-    _stripe_policy,
-    _stripe_size_bytes,
-    open_h5_settled,
-    prestripe_new_file,
-    size_aware_stripe_policy,
-)
+from .commit_state import _resolve_striping, open_h5_settled
 
 log = get_logger(__name__)
 
-#: The two HDF5 library instances, spelled as ``file_io.hdf5_owner`` and
-#: ``file_io.h5_journal`` spell them.  Every HDF5 call this module makes
-#: is journaled AT ISSUE under one of them — the collective transport
-#: under ``ffi``, the two serial-h5py metadata touches under ``h5py`` —
-#: so the per-rank journal shows both libraries' traffic on one file in
-#: one stream (SLAB_IO_ROOT_CAUSE_AUDIT.md §C).
 _J_FFI = "ffi"
 _J_H5PY = "h5py"
 
@@ -88,133 +41,22 @@ def _rank0() -> bool:
     return jax.process_index() == 0
 
 
-# ``_barrier`` is ``common.collectives.barrier``.  It used to be a local
-# copy whose whole body was ``try: sync_global_devices(tag); except
-# Exception: pass`` — seven lines below an import of the very module that
-# owns the correct one.  The swallow is the defect: every use of it here
-# guards a WRITE ordering (the inode replacement before the collective
-# open, the rank-0
-# deferred-attr write before close), so a barrier that silently did
-# nothing would let a rank read a file whose stripe layout or metadata
-# the writer has not finished changing — a data defect that reports rc=0.
-# ``collectives.barrier`` instead returns False for the legitimate
-# single-process no-op and RAISES (after naming the barrier) when a real
-# multi-process barrier fails.
-
-
-# ---------------------------------------------------------------------------
-# Lustre striping policy — imported from ``commit_state`` (zero-JAX single owner)
-# ---------------------------------------------------------------------------
-# Cray ROMIO sets ``cb_nodes = min(striping_factor, nranks)``; ``_stripe_policy``
-# resolves ``clamp(nranks, 4, 128)`` and the 1→4 MiB geometric ramp matching
-# ``ffi/cpp/phdf5/context.cc`` (``stripe_policy_count`` / ``stripe_policy_unit``).
-
-# A multi-GiB read is operationally expensive enough that its physical inode
-# layout belongs in the ordinary run record, not behind debug mode.  Bulk Bi's
-# 48.1-GB one-stripe restart took 380 s at P=36 while the log was silent.
 _LARGE_READ_LAYOUT_BYTES = 1 << 30
 _READ_HEARTBEAT_SECONDS = 60.0
 _READ_LAYOUT_ANNOUNCED: set[str] = set()
 
-
-#: The boolean env grammar, ONE copy.  Mirrors the C++ writer's
-#: ``env_flag`` (``ffi/cpp/phdf5/context.cc``) so the Python and C++ halves
-#: of the phdf5 writer stay one grammar. This file once spelled the same
-#: tuple inline three times; keeping one local copy avoids an uphill
-#: L3 -> L1 import.
-# ONE PARSER (2026-08-22).  These three used to be a local copy of the
-# grammar, and the copy SWALLOWED: an unrecognised token resolved to False
-# with nothing printed, so a typo in a knob name's VALUE turned a
-# default-on knob off in silence.  ``runtime.env_flags`` (L3, no jax) owns
-# the table and the once-per-value announcement now; the local tuples were
-# a deliberate duplicate to avoid an uphill L3 -> L1 import into
-# ``gw_config``, and moving the grammar down removes the reason for it.
 from runtime.env_flags import ENV_FALSE as _FALSE   # noqa: F401
 from runtime.env_flags import ENV_TRUE as _TRUE     # noqa: F401
 from runtime.env_flags import env_bool as _env_flag  # noqa: F401
 
 
-#: Paths already announced as taking the legacy serial-h5py introspect.
-#: One line per path per process, not one per dataset: the fact being
-#: reported is a property of the DEPLOYED LIBRARY, and repeating it per
-#: dataset would bury it under itself.
-_LEGACY_INTROSPECT_ANNOUNCED: set = set()
-
-
-def _announce_legacy_introspect(path: str) -> None:
-    """Say, once, that this file's geometry came from the OTHER HDF5 stack.
-
-    The FFI has owned dataset introspection since 2026-08-22
-    (``lrx_phdf5_dataset_geometry``).  A library built before that exports
-    no such entry point, so a read-only handle still falls back to a
-    serial-h5py open of the same path — legal, counted by
-    ``file_io.hdf5_owner``, and exactly the cohabitation the metadata
-    entry points exist to retire.  A writable handle refuses instead
-    (``_introspect_dataset``); on a read-only one the fallback is forensic
-    detail, so this receipt prints under ``LORRAX_DEBUG_PRINT`` only.
-    """
-    if path in _LEGACY_INTROSPECT_ANNOUNCED:
-        return
-    _LEGACY_INTROSPECT_ANNOUNCED.add(path)
-    log.debug(f"  [SlabIO] {os.path.basename(path)}: dataset geometry read "
-              f"through SERIAL h5py — the loaded FFI library predates "
-              f"lrx_phdf5_dataset_geometry (2026-08-22), so two HDF5 library "
-              f"instances touch this path.  Read-only on both sides, so it is "
-              f"allowed and counted; a handle that could WRITE would refuse "
-              f"here.  Rebuild to retire it: src/ffi/cpp/build.sh (CUDA leg), "
-              f"config/perlmutter/build_ffi_host.sh (host leg).")
-
-
 def _close_log_level() -> int:
-    """Return 0=quiet production close or 2=driver debug detail.
-
-    Storage-library progress is debug detail.  Worker errors remain
-    unconditional below, but healthy drains, joins and ``H5Fclose`` calls do
-    not belong in a production physics log.
-    """
+    """Return 0=quiet production close or 2=driver debug detail."""
     return 2 if debug_print_enabled() else 0
 
 
 def file_stripe_layout(path: str) -> tuple[int, int] | None:
-    """The stripe layout the FILE ACTUALLY HAS, or ``None`` if unknowable.
-
-    This is a DIFFERENT question from :func:`_stripe_count`, which is the
-    layout we would REQUEST.  A Lustre layout is a property of the inode,
-    fixed at create (see :func:`_replace_inode_for_write`), so on a
-    ``mode='r'`` open of a file LORRAX did not write the policy is inert
-    and *this* is the only number that governs the read.  Every ``WFN.h5``
-    is in that class: ``pw2bgw`` creates it, not us.
-
-    WHY THIS EXISTS.  ``striping_factor`` sets ``cb_nodes =
-    min(striping_factor, nranks)``, so a one-stripe file pins the read to a
-    SINGLE aggregator at any rank count.  Measured 2026-08-06, ``lfs
-    getstripe -c -S`` on two production files --
-    ``pre_august/ZG_yifan/WFN.h5`` and ``int0807_art/bse/WFN.h5`` -- both
-    return ``stripe_count 1, stripe_size 1 MiB``, which is also
-    ``/pscratch``'s directory default.  The ledger's cold-read ladder at 64
-    ranks puts a 1-stripe file at ~0.6-0.8 GiB/s against 5.6 for a striped
-    one.  No LORRAX code change reaches it -- the remedy is ``lfs setstripe``
-    on the deck directory BEFORE ``pw2bgw``, or ``lfs migrate`` after.
-
-    Nothing in the tree reported this before: ``_FfiBackend.__init__`` logs
-    striping only on ``mode='w'``, deliberately, because on a read the
-    POLICY is meaningless.  The file's own layout is not, and it was the
-    dominant term nobody could see.
-
-    Returns ``(stripe_count, stripe_size_bytes)``.  ``None`` when the path
-    is not on Lustre, carries a composite (PFL) layout, or the read fails
-    for any reason -- this is an observation, never a gate, and must not
-    break a read.
-
-    READ FROM THE ``lustre.lov`` XATTR, NOT ``lfs`` (2026-09-23).  The
-    ``lfs`` probe did not answer in production: zeta_mubatch_20260923
-    p4u_cri3_p16/gwjax.log reports "layout=UNKNOWN" for a WFN.h5 that is a
-    plain 1 x 1 MiB Lustre file (``lfs getstripe`` on a login node).  The
-    xattr is the same ``lov_user_md`` the ``lfs`` binary decodes, needs no
-    subprocess, and answered on compute nodes
-    (runs/runtime/io_layer_20260923/p4_stripe: 1x1M, 4x1M, 8x4M, 16x4M,
-    16x16M, each matching the requested hint).
-    """
+    """Return ``(stripe_count, stripe_size_bytes)`` from the ``lustre.lov`` xattr, or ``None``."""
     try:
         import struct
         raw = os.getxattr(str(path), "lustre.lov")
@@ -327,27 +169,7 @@ def _large_read_progress(path: str, name: str, *, global_bytes: int,
 
 
 def _replace_inode_for_write(path: str) -> None:
-    """Rank-0 unlink + barrier so ``mode='w'`` REPLACES the file's inode.
-
-    Called by the one PHDF5 writer before any rank opens the file,
-    UNCONDITIONALLY of ``lfs`` availability. Rationale: a Lustre
-    stripe layout is a property of the INODE, fixed at create time —
-    ``lfs setstripe``, MPI-IO's ``striping_factor`` hint and
-    ``H5Fcreate(H5F_ACC_TRUNC)`` are all no-ops against an existing
-    inode, so a rerun over an existing 1-stripe file keeps 1 stripe
-    forever (measured: job 7876423 funnelled 13.3 GB of ``V_qmunu``
-    through a single OST).  The only unlink used to live inside the
-    deleted ``lfs setstripe`` prestripe helper AFTER its lfs-missing
-    early return, i.e. it never ran in the production apptainer image
-    (audit 2026-07-28).
-
-    ``os.path.lexists`` (not ``exists``) so a dangling symlink is also
-    replaced; a live symlink is announced before removal because the
-    new file lands at ``path`` itself, not at the link's old target.
-    A failed unlink RAISES rather than falling through: proceeding
-    would H5F_ACC_TRUNC the old inode and silently inherit its stripe
-    layout — ``mode='w'`` is a replace contract.
-    """
+    """Rank-0 unlink + barrier so ``mode='w'`` replaces the inode (and Lustre stripe layout)."""
     if _rank0() and os.path.lexists(path):
         if os.path.islink(path):
             try:
@@ -422,76 +244,13 @@ def _assert_shared_directory(path: str) -> None:
     _SHARED_DIRS.add(directory)
 
 
-# ---------------------------------------------------------------------------
-# The MPI world this context ACTUALLY has, vs the one it was opened for
-# ---------------------------------------------------------------------------
-#
-# MEASURED, job 56389339, 4 nodes / 16 ranks, ``srun --mpi=pmi2`` (the wrong
-# PMI flavour for this stack; the right one is ``cray_shasta``):
-#
-#     MPI_Comm_size(MPI_COMM_WORLD) == 1 on every rank
-#     jax.process_count()           == 16
-#     ... 8 hostile geometries written and read back BIT-EXACT, rc=0,
-#         file 16-striped and fully populated, no warning anywhere.
-#
-# Nothing in the stack noticed.  ``ffi.io.open_file`` checks ``p*q ==
-# jax.process_count()``, and ``shard_index.h::validate_shard_encoding`` checks
-# ``prod(mesh_shape) == ctx->world_size`` — but ``ctx->world_size`` is
-# ``jax.process_count()``, passed down from Python.  Both checks compare JAX
-# to JAX and agree.  The MPI communicator that H5Dwrite actually collects on
-# is never consulted, so a PMI-mismatched launch gives every rank a private
-# singleton MPI_COMM_WORLD and 16 unsynchronised writers on one file.
-#
-# It "works" only because the hyperslabs happen to be disjoint and each rank
-# is writing its own byte ranges: there is no collective handshake left to
-# fail.  Change the geometry so two ranks touch one HDF5 chunk, or let one
-# rank's metadata update race another's, and it is silent corruption with
-# rc=0 — which is precisely the class of defect the collective path exists
-# to make impossible.
-#
-# With collective writes ON (the current default) the same launch does NOT
-# survive, but it does not diagnose either: it dies inside Cray ROMIO as
-#     Out of memory in .../ad_cray/ad_cray_write_coll.c, line 669
-# followed by MPI_Abort and "HDF5: infinite loop closing library".  That is
-# the SAME line ``stage/phdf5_stage_cray.sh`` documents as a known Cray-MPICH
-# >=1 GB/rank OOM whose remedy was independent transfers (the env switches
-# for them are removed).  An operator who followed that documented
-# remedy converted the loud crash into the silent-wrong-answer regime above.
-# So the misdiagnosis is not hypothetical; the tree points at it.
-#
-# Hence: ask MPI, once, at the first collective open.  The verdict is
-# rank-invariant by construction (every rank compares its own
-# MPI_Comm_size against a replicated jax.process_count()), so it refuses
-# everywhere or nowhere — the only kind of refusal a collective tolerates.
-#
-# CALLED ON EVERY PATH THAT OPENS A FILE COLLECTIVELY.  Both of them:
-# ``_FfiBackend.__init__`` (tier 1) and ``_MpiHostBackend.__init__``
-# (tier 2).  Tier 2 had no guard until 2026-08-06 even though it is a
-# routine multi-process route — a guard installed on one of two routes is
-# a guard on neither.  The remaining ``h5py.File`` opens in this package
-# are rank-0-only serial handles (``_introspect_dataset``, the deferred
-# attribute write in ``close``); they derive no per-rank hyperslab and
-# collect on nothing, so there is no MPI world for them to disagree with.
+# Live MPI world size vs jax.process_count() guard (catches PMI-mismatched singleton MPI).
 _MPI_WORLD_VERDICT: dict[str, tuple[str, str]] = {}
 
 
 def _mpi_world_verdict(mpi_size, proc_count, probe_detail, *,
                        tier="PHDF5_FFI"):
-    """Pure decision function for the MPI-world guard — ``(verdict, msg)``.
-
-    Split out from the ctypes probe so it can be tested without an MPI.
-    ``verdict`` is one of ``"ok"``, ``"unprobed"``, ``"refuse"``.
-
-    The UNPROBED case warns and the MISMATCH case refuses.  That asymmetry
-    is deliberate — "we could not check" and "we checked and it is broken"
-    are different facts.  The mismatch has no downgrade, because CLAIMS 68
-    measured what proceeding costs — with
-    a private singleton ``MPI_COMM_WORLD`` per rank the 8 hostile
-    geometries wrote and read back bit-exact at rc=0, correctly striped,
-    and only because disjoint hyperslabs need no collective handshake.
-    Two ranks on one chunk would be silent corruption. There is nothing
-    to downgrade to.
-    """
+    """Pure decision function for the MPI-world guard: ``('ok'|'unprobed'|'refuse', msg)``."""
     if mpi_size is None:
         msg = (f"SlabIO {tier}: could not verify the MPI world size "
                f"({probe_detail}).  jax.process_count()={proc_count}; if the "
@@ -795,25 +554,18 @@ def _probe_mpi_bootstrap(platform: str) -> tuple[bool, str]:
     if not so:
         return False, (f"no loaded {platform} FFI library to probe MPI init "
                        f"with")
-    # The child is handed a PATH, not a platform, and opens the .so itself —
-    # so it cannot go through ffi_loader._bind_c_abi and has to know the
-    # naming rule.  cpp/common/c_abi.h suffixes the HOST leg's C ABI with
-    # ``_host`` so the two platform libraries share no dynamic symbol
-    # (KNOWN_FAILURES L1); a pre-2026-08-08 .so of either leg has only the
-    # unsuffixed name.  Ask for both, refuse if neither is there — a probe
-    # that silently found no entry point would report "MPI cannot bootstrap"
-    # for a build problem.
-    child = ("import ctypes, sys\n"
-             "lib = ctypes.CDLL(sys.argv[1], mode=ctypes.RTLD_GLOBAL)\n"
-             "for _n in ('lrx_phdf5_init_mpi_host', 'lrx_phdf5_init_mpi'):\n"
-             "    _f = getattr(lib, _n, None)\n"
-             "    if _f is not None:\n"
-             "        _f(); break\n"
-             "else:\n"
-             "    raise SystemExit('no lrx_phdf5_init_mpi entry point in '\n"
-             "                     + sys.argv[1])\n")
+    from ffi.common.ffi_loader import LEGS
+    sym = "lrx_phdf5_init_mpi" + (LEGS[platform].c_abi_suffix if platform in LEGS else "")
+    child = (
+        "import ctypes, sys\n"
+        "lib = ctypes.CDLL(sys.argv[1], mode=ctypes.RTLD_GLOBAL)\n"
+        "fn = getattr(lib, sys.argv[2], None)\n"
+        "if fn is None:\n"
+        "    raise SystemExit(f'missing {sys.argv[2]} in {sys.argv[1]}')\n"
+        "fn()\n"
+    )
     return _mpi_singleton_probe(child, f"MPI_Init_thread ({platform} FFI)",
-                                argv_extra=(so,))
+                                argv_extra=(so, sym))
 
 
 def _default_ffi_platform() -> str:
@@ -825,30 +577,7 @@ def _default_ffi_platform() -> str:
 
 
 def probe_availability(platform: str | None = None) -> tuple[bool, str, str]:
-    """``(ok, stage, reason)`` — can this process write one tile per rank?
-
-    Two things must hold, and they fail for unrelated reasons, so the
-    stage is reported alongside the verdict:
-
-    1. this platform's FFI library exports ``lorrax_phdf5_write`` and
-       ``lorrax_phdf5_write_independent`` (the file-order row-block write,
-       :func:`_file_order_plan`; a library built before 2026-09-25 lacks it
-       and is refused by name here rather than at the first write).  Probed
-       with :func:`ffi_loader.probe_target`, not a bare ``has_target``:
-       its three-state reason separates "never built with the handler"
-       (rebuild) from "could not be loaded" (``LD_LIBRARY_PATH``) from
-       "a stale .so is first on the path" — a distinction that cost
-       workstream P a day, and the distinction the refusal's *fix* line
-       is keyed on.
-    2. MPI can bootstrap here.  Handler presence is NOT capability: the
-       write calls ``MPI_Init_thread``, and on a bare launch with no PMI
-       environment Intel MPI aborts the process inside ``MPIR_pmi_init``
-       (job 7884926 — the fastloop's bare P=1 gw stage died at the first
-       collective H5Fcreate).
-
-    Cached per process; the answer cannot change and probing can cost a
-    subprocess.
-    """
+    """``(ok, stage, reason)`` — check phdf5 write handlers and MPI bootstrap (cached)."""
     global _AVAILABILITY
     if _AVAILABILITY is not None:
         return _AVAILABILITY
@@ -875,29 +604,7 @@ def probe_availability(platform: str | None = None) -> tuple[bool, str, str]:
 
 
 def probe_read_availability(platform: str | None = None) -> tuple[bool, str]:
-    """``(ok, reason)`` — can ``platform``'s library serve a slab READ?
-
-    Probes the multi-window read target (``lorrax_phdf5_read_kchunk_union``,
-    the one :meth:`_FfiBackend.read_slabs` dispatches) through
-    :func:`ffi_loader.probe_target`, whose three-state reason separates
-    "not a target of this library" from "the library could not be loaded"
-    from "loaded but does not export the symbol" — three different fixes,
-    which is why the reason comes back verbatim instead of a bool.
-
-    NOT cached, and deliberately NOT sharing :func:`probe_availability`'s
-    ``_AVAILABILITY``.  That one memoises a single verdict with no platform
-    key, which is fine for the write entry point (it asks once, about here) and
-    wrong for this one: the only way a caller uses this is a
-    ("CUDA", "cpu") ladder, and a platform-blind cache would hand the FIRST
-    platform's answer back for the second — reporting a host library that
-    exports the handler on a node where only the CUDA one does.  The probe
-    is a symbol lookup on an already-loaded library, so there is nothing to
-    memoise anyway; ``probe_availability``'s cache is there for the MPI
-    bootstrap subprocess, which this entry point does not run.
-
-    Never raises: a broken ``ffi_loader`` import is a reason, not a crash,
-    because the caller is choosing between transports.
-    """
+    """``(ok, reason)`` — uncached probe of ``lorrax_phdf5_read_kchunk_union`` on ``platform``."""
     if platform is None:
         platform = _default_ffi_platform()
     try:
@@ -909,19 +616,7 @@ def probe_read_availability(platform: str | None = None) -> tuple[bool, str]:
 
 
 def assert_available(platform: str | None = None) -> None:
-    """Refuse, naming the failed probe, if the tile path cannot run here.
-
-    THE ONLY REFUSAL LEFT ON THIS AXIS.  There used to be three tiers and
-    a router, and the router's job was to pick a lesser transport when
-    this probe failed; the lesser transports are gone (see
-    ``file_io.slab_io``'s module docstring), so a failed probe is now a
-    plain "this deployment cannot do the thing" and says which part.
-
-    Nothing here is about process count.  The old refusals all keyed on
-    ``process_count() > 1`` because the tier they guarded was legal at
-    exactly one process; this one is not legal-at-P=1-only, it is the
-    only path there is, so it either works or the deployment is broken.
-    """
+    """Refuse, naming the failed probe stage, if the tile phdf5 path cannot run here."""
     ok, stage, reason = probe_availability(platform)
     if ok:
         return
@@ -942,22 +637,7 @@ def assert_available(platform: str | None = None) -> None:
 
 
 def _slab_io_geometry() -> str:
-    """The run geometry, as a one-line fragment for the refusal.
-
-    Printed WITH the decision, on purpose.  No archived multi-node log
-    records a node count, so settling "does phdf5 work across nodes"
-    needed an archaeology pass rather than a grep.  The geometry belongs
-    next to the decision it qualifies.
-
-    SLURM's own node count is reported when present but is NOT the
-    primary source, and the spelling matters.  Measured inside the
-    Shifter container on Perlmutter, 2026-08-05, ``srun -N 4 -n 16``:
-    ``SLURM_NNODES=4``, ``SLURM_NTASKS=16`` and ``SLURM_JOB_NODELIST``
-    are all present, while ``SLURM_JOB_NUM_NODES`` is ABSENT — it is a
-    batch/allocation-level variable, not a step-level one.  JAX's own
-    process/device counts do not depend on the launcher's vocabulary at
-    all, so they come first.
-    """
+    """One-line process/device/Slurm geometry string for refusal messages."""
     parts = []
     try:
         parts.append(f"processes={jax.process_count()}")
@@ -996,31 +676,6 @@ def mesh_divisible_shape(shape, mesh, partition_spec) -> tuple[int, ...]:
         out[d] = padded_axis(
             out[d], div, name=f"SlabIO dimension {d}").carrier
     return tuple(out)
-
-
-# ``_shard_read_plan`` — the per-device (local_shape, dst, disk) hyperslab
-# arithmetic — was DELETED on 2026-08-11.  It was written in the 2026-07-28
-# audit as the single source of truth for a clip that TWO backends had
-# copy-pasted (``_slab_io_allgather``'s sharded fast path and
-# ``_slab_io_mpi_host.read_slab``), and both of those backends went away
-# with the tier deletion at 233a830d.  Nothing has called it since; the FFI
-# read path does its own clipping in ``_normalize_valid_shape`` plus the C
-# handler's rank arithmetic.  A de-duplication helper whose duplicates are
-# both gone is not a helper.
-
-
-# The ``lfs setstripe`` prestripe helper that used to live here was
-# DELETED (owner-approved, 2026-07-31): the production apptainer image
-# does not ship ``lfs``, so it had never once set a stripe (measured,
-# job 7876423 — both output files came back ``lmm_stripe_count: 1``).
-# The Lustre layout is requested through MPI-IO's ``striping_factor``/
-# ``striping_unit`` hints instead, which ROMIO applies via ``llapi``
-# with no binary on PATH (``_slab_io_mpi_host._mpi_io_hints``;
-# ``ffi/cpp/phdf5/context.cc``).  The ``mode='w'`` inode replace is
-# :func:`_replace_inode_for_write`, unconditional of ``lfs``.
-
-# Lazy imports happen inside the class methods; module-level imports
-# of ffi.io would break users who don't build the FFI .so.
 
 
 def _sharding_to_axis_info(
@@ -1535,35 +1190,12 @@ def _normalize_slab_request(
     return off, shape, gshape
 
 
-# ---------------------------------------------------------------------------
-# The logical extent of a slab — derived, not configured
-# ---------------------------------------------------------------------------
-#
-# decisions.md 2026-08-04, "Padding is SlabIO's business, not the caller's":
-# a caller states LOGICAL shapes only.  ``valid_shape`` therefore DEFAULTS to
-# the operand's own extent clipped to the dataset, and survives only as an
-# OVERRIDE for the ragged-chunk case (a chunk buffer whose tail is not part of
-# the write, which SlabIO cannot derive because both extents are legitimate).
-#
-# The derivation is the whole point of the entry: it is exactly the arithmetic
-# that every call site used to do by hand, and getting it wrong at any one of
-# them produced a wholly-padded rank, an overrun, or a silent prefix write.
 def _derive_valid_shape(
     slab_shape: Sequence[int],
     offset: Sequence[int],
     ds_shape: Sequence[int],
 ) -> tuple[int, ...]:
-    """``min(slab, dataset - offset)`` per dim, floored at 0.
-
-    ``slab_shape`` is the PHYSICAL extent the caller handed us (possibly
-    padded for mesh divisibility); ``ds_shape`` is the dataset's LOGICAL
-    extent.  The clip is what turns "my buffer has pad rows" into "those
-    rows are not part of the file", with no caller-side arithmetic.
-
-    A slab that starts past the end of the dataset yields 0 on that dim,
-    i.e. a globally empty request, which is a legitimate no-op rendezvous
-    (every rank selects nothing) and not a refusal.
-    """
+    """``min(slab, dataset - offset)`` per dim, floored at 0."""
     return tuple(max(0, min(int(s), int(g) - int(o)))
                  for s, o, g in zip(slab_shape, offset, ds_shape))
 
@@ -1577,25 +1209,7 @@ def _normalize_valid_shape(
     offset: Sequence[int],
     ds_shape: Sequence[int] | None = None,
 ) -> tuple[int, ...]:
-    """Return the logical on-file extent inside a possibly padded slab.
-
-    ``slab_shape`` is the physical JAX array shape.  ``ds_shape`` is the
-    dataset's own extent — a REPLICATED quantity (it comes from the
-    create_dataset call, the auto-create global shape, or a metadata read
-    every rank performs), which is what makes the bounds verdict below
-    rank-invariant.
-
-    ``valid_shape=None`` (the ordinary case) derives the extent via
-    :func:`_derive_valid_shape`.  An explicit ``valid_shape`` is the
-    ragged-chunk override: it must fit inside the physical slab, and
-    ``offset + valid_shape`` must fit inside the dataset — an override
-    that overruns is a REFUSAL, because the caller asserted an extent
-    SlabIO has no licence to silently shrink.
-
-    ``ds_shape=None`` means the dataset does not exist yet and is about
-    to be created at exactly ``slab_shape``; then the whole slab is
-    valid by construction.
-    """
+    """Return the logical on-file extent inside a possibly padded slab."""
     shape = tuple(int(s) for s in slab_shape)
     off = tuple(int(o) for o in offset)
     gshape = None if ds_shape is None else tuple(int(s) for s in ds_shape)
@@ -1642,50 +1256,10 @@ def _normalize_valid_shape(
     return vshape
 
 
-# ---------------------------------------------------------------------------
-# The same clip, once per (rank, window) — the multi-window read's table
-# ---------------------------------------------------------------------------
-#
-# :meth:`_FfiBackend.read_slabs` asks the C++ union handler for n windows of
-# ONE common slab shape in ONE H5Dread, and the handler shifts each rank onto
-# its own block of every window before it selects.  So each rank needs its OWN
-# count row per window, and that row is exactly :func:`_derive_valid_shape` of
-# (the rank's block shape, the rank's offset INSIDE the window, the window's
-# valid extent) — the same clip the one-rectangle path applies, evaluated
-# world x n_windows times.
-#
-# THE TABLE USED TO LIVE IN THE PSI LOADER (``file_io/wfn_loader.py``'s
-# ``_build_phdf5_clamped_counts``), one import away from the clip it was
-# applying, and the two DIVERGED on the band axis: the loader's copy clipped
-# to ``mnband`` (the FILE extent) while its own serial reader clipped to
-# ``b_hi`` (the LOGICAL window) and zeroed the rest.  A load refuses
-# ``b_hi > mnband``, so the file clip is never the tighter of the two — it
-# fires only past EOF and NOT on the pad rows between ``b_hi`` and
-# ``b_lo + nb_padded``.  Those rows came back holding real file bands on the
-# collective path and zeros on the serial one, on every request whose band
-# count did not divide the world size; the parity harness's own geometry
-# happened to divide, which is why it went unseen (22049c3, fixed 2026-08-06).
-# Layout and clip now live in THIS file, three definitions apart, and the
-# caller states LOGICAL extents only — which is the rule ``valid_shape``
-# already follows for one rectangle.  That is the whole reason the table
-# moved: the divergence class dies structurally rather than by a test.
-
-
 def _normalize_window_tables(
     *, name: str, offsets, valid_shapes, ndim: int,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """The two per-window tables as ``(n, ndim)`` int64 — or a REFUSAL.
-
-    ``read_slabs`` reads n windows of ONE slab shape, so the tables describe
-    the same n windows and must agree with each other on n and with the slab
-    on ndim.  Checked HERE, by name and with both shapes, because neither
-    mismatch has a symptom downstream: the tables are dispatched into a
-    compiled ``shard_map`` whose complaint would name a traced buffer, and a
-    table at the wrong ndim is read row-major by the C++ handler as a
-    different set of windows entirely — a wrong hyperslab that returns
-    rc=0 data.  Rank-invariant: every rank builds these from the same
-    request.
-    """
+    """Validate and return ``(offsets, valid_shapes)`` as ``(n, ndim)`` int64."""
     off = np.asarray(offsets, dtype=np.int64)
     val = np.asarray(valid_shapes, dtype=np.int64)
     for what, tbl in (("offsets", off), ("valid_shapes", val)):
@@ -1784,50 +1358,10 @@ def _derive_window_counts(
 
 
 # ---------------------------------------------------------------------------
-# Dataset geometry — the replicated record that makes the derivation legal
+# Dataset geometry and shared request normalization (shared by FFI & serial)
 # ---------------------------------------------------------------------------
 class _DatasetGeometry:
-    """Per-handle record of each dataset's LOGICAL shape and dtype.
-
-    Every entry is written from a RANK-INDEPENDENT quantity: the shape
-    passed to ``create_dataset`` (SPMD by contract), the ``global_shape``
-    an auto-creating ``write_slab`` used, or a metadata read that every
-    rank performs on the same file.  So ``_known_shape`` returns the same
-    tuple on every rank, which is the precondition for deriving
-    ``valid_shape`` from it — a per-rank dataset shape would put the
-    ranks back on different sides of the bounds test.
-
-    The record is authoritative because ``create_dataset`` REFUSES a
-    shape/dtype change on an existing dataset (decisions.md 2026-08-04);
-    without that rule an ``H5Dopen`` of a differently-shaped dataset
-    would leave this dict describing geometry the file does not have.
-
-    THAT REFUSAL IS THE C HANDLER'S, not this class's.  A Python
-    ``_refuse_geometry_change`` method used to live here and raise the
-    reuse-or-refuse ValueError; it was DELETED on 2026-08-11 with zero
-    callers.  ``lrx_phdf5_ensure_dataset`` performs the same check
-    collectively on every rank, which is where it has to be — a Python
-    twin can only see the ranks that reach it, and the two could disagree.
-
-    The emulated tier has its own Python twin of that rule, and it is not
-    the one deleted above: ``_slab_io_serial._SerialBackend.create_dataset``
-    restates reuse-or-refuse in Python because it never calls
-    ``lrx_phdf5_ensure_dataset`` at all — there is no C handler on that
-    path.  The 2026-08-11 argument does not reach it either, because the
-    tier exists only at ``process_count() == 1``: with exactly one rank,
-    "a Python twin can only see the ranks that reach it" is a distinction
-    without a difference.  If the two wordings ever have to say the same
-    thing, they are ``_slab_io_ffi``'s C call and that method.
-
-    The geometry and normalisation helpers below are shared, not private
-    to this transport: ``_slab_io_serial`` imports ``_DatasetGeometry``,
-    ``_normalize_slab_request``, ``_normalize_valid_shape``,
-    ``_normalize_window_tables``, ``_replace_inode_for_write``,
-    ``_sharding_to_axis_info``, ``_shard_divisors``,
-    ``_validate_block_divisible``, ``_apply_dataset_attrs`` and
-    ``mesh_divisible_shape`` from here.  They are underscore-private to the
-    package, not to this module, and changing one changes both tiers.
-    """
+    """Per-handle record of dataset logical geometry and shared request validation."""
 
     def _geom_init(self) -> None:
         self._ds_geom: dict[str, tuple[tuple[int, ...], "np.dtype"]] = {}
@@ -1840,6 +1374,135 @@ class _DatasetGeometry:
         got = self._ds_geom.get(str(name))
         return None if got is None else got[0]
 
+    def _drain_for_read(self) -> None:
+        """Hook overridden by async backends before any read or geometry query."""
+
+    def write_attr(self, name: str, value) -> None:
+        """Queue a small replicated dataset for rank-0 publication at close()."""
+        self._deferred_attrs.append((name, value))
+
+    def padded_shape_for(self, name: str, *, mesh: Mesh, partition_spec: P
+                         ) -> tuple[int, ...]:
+        """Return dataset shape rounded UP to be shardable by ``partition_spec``."""
+        self._drain_for_read()
+        ds_shape, _ = self._dataset_geom(name)
+        return mesh_divisible_shape(ds_shape, mesh, partition_spec)
+
+    def _resolve_write_geometry(
+        self,
+        name: str,
+        *,
+        slab_shape: Sequence[int],
+        offset: Sequence[int] | None,
+        global_shape: Sequence[int] | None,
+        valid_shape: Sequence[int] | None,
+        create_fn,
+        sharding: NamedSharding | None = None,
+    ):
+        """Normalize a write_slab request, validate block divisibility, auto-create if new."""
+        off, shape, req_gshape = _normalize_slab_request(
+            op="write_slab", name=name, offset=offset,
+            slab_shape=slab_shape, global_shape=global_shape,
+            check_bounds=False)
+        mesh_shape = tuple(int(self.mesh.shape[ax]) for ax in self.mesh.axis_names)
+        if sharding is not None:
+            axis_count_per_dim, axis_flat = _sharding_to_axis_info(
+                sharding, len(shape))
+            _validate_block_divisible(
+                op="write_slab", name=name, shape=shape,
+                axis_count_per_dim=axis_count_per_dim,
+                axis_flat=axis_flat, mesh_shape=mesh_shape)
+        ds_shape = self._known_shape(name)
+        if ds_shape is None:
+            ds_shape = req_gshape
+            create_fn(ds_shape)
+        elif global_shape is not None and req_gshape != ds_shape:
+            raise ValueError(
+                f"write_slab {name!r}: global_shape={req_gshape} contradicts "
+                f"the dataset's extent {ds_shape}.  global_shape is only "
+                f"needed to CREATE a dataset; drop it and SlabIO uses the "
+                f"dataset's own shape.")
+        vshape = _normalize_valid_shape(
+            op="write_slab", name=name, valid_shape=valid_shape,
+            slab_shape=shape, offset=off, ds_shape=ds_shape)
+        return off, shape, ds_shape, vshape, mesh_shape
+
+    def _prepare_read_slab(
+        self,
+        name: str,
+        *,
+        shape: Sequence[int] | None,
+        dtype,
+        offset: Sequence[int] | None,
+        valid_shape: Sequence[int] | None,
+        mesh: Mesh,
+        partition_spec: P | None,
+        op: str = "read_slab",
+    ):
+        """Validate a single-slab read request against dataset geometry and mesh sharding."""
+        ds_shape, ds_dtype = self._dataset_geom(name)
+        if shape is None:
+            shape = ds_shape
+        if dtype is None:
+            dtype = ds_dtype
+        off, read_shape, _ = _normalize_slab_request(
+            op=op, name=name, offset=offset,
+            slab_shape=shape, global_shape=None, check_bounds=False)
+        if partition_spec is None:
+            partition_spec = P(*([None] * len(read_shape)))
+        sharding = NamedSharding(mesh, partition_spec)
+        axis_count_per_dim, axis_flat = _sharding_to_axis_info(
+            sharding, len(read_shape))
+        mesh_shape = tuple(int(mesh.shape[ax]) for ax in mesh.axis_names)
+        vshape = _normalize_valid_shape(
+            op=op, name=name, valid_shape=valid_shape,
+            slab_shape=read_shape, offset=off, ds_shape=ds_shape)
+        _validate_block_divisible(
+            op=op, name=name, shape=read_shape,
+            axis_count_per_dim=axis_count_per_dim,
+            axis_flat=axis_flat, mesh_shape=mesh_shape)
+        return (ds_shape, dtype, off, read_shape, vshape, partition_spec,
+                sharding, axis_count_per_dim, axis_flat, mesh_shape)
+
+    def _prepare_read_slabs(
+        self,
+        name: str,
+        *,
+        shape: Sequence[int],
+        offsets,
+        valid_shapes,
+        partition_spec: P,
+        dtype,
+        mesh: Mesh,
+    ):
+        """Validate a multi-window read_slabs request against dataset geometry and mesh."""
+        ds_shape, ds_dtype = self._dataset_geom(name)
+        slab_shape = tuple(int(s) for s in shape)
+        if dtype is None:
+            dtype = ds_dtype
+        offsets_t, valid_t = _normalize_window_tables(
+            name=name, offsets=offsets, valid_shapes=valid_shapes,
+            ndim=len(slab_shape))
+        for w, (off, valid) in enumerate(zip(offsets_t, valid_t)):
+            _normalize_valid_shape(
+                op=f"read_slabs window {w}", name=name,
+                valid_shape=valid, slab_shape=slab_shape,
+                offset=off, ds_shape=ds_shape)
+        sharding = NamedSharding(mesh, partition_spec)
+        axis_count_per_dim, axis_flat = _sharding_to_axis_info(
+            sharding, len(slab_shape))
+        mesh_shape = tuple(int(mesh.shape[ax]) for ax in mesh.axis_names)
+        _validate_block_divisible(
+            op="read_slabs", name=name, shape=slab_shape,
+            axis_count_per_dim=axis_count_per_dim,
+            axis_flat=axis_flat, mesh_shape=mesh_shape)
+        divs = _shard_divisors(
+            axis_count_per_dim=axis_count_per_dim, axis_flat=axis_flat,
+            mesh_shape=mesh_shape, ndim=len(slab_shape))
+        per_rank_shape = tuple(s // d for s, d in zip(slab_shape, divs))
+        return (ds_shape, dtype, slab_shape, offsets_t, valid_t,
+                axis_count_per_dim, axis_flat, mesh_shape, divs, per_rank_shape)
+
 
 def _shard_divisors(
     *,
@@ -1848,13 +1511,7 @@ def _shard_divisors(
     mesh_shape: Sequence[int],
     ndim: int,
 ) -> tuple[int, ...]:
-    """Per-dim product of the mesh axis sizes sharding that dim (1 = replicated).
-
-    The divisor the FFI's equal-block rank arithmetic needs each dim to
-    be a multiple of — which is also JAX's own divisor for building a
-    ``NamedSharding`` block over that dim.  Read by
-    :func:`_validate_block_divisible`.
-    """
+    """Per-dim product of the mesh axis sizes sharding that dim (1 = replicated)."""
     divs: list[int] = []
     flat_idx = 0
     for d in range(ndim):
@@ -1876,27 +1533,7 @@ def _validate_block_divisible(
     axis_flat: Sequence[int],
     mesh_shape: Sequence[int],
 ) -> None:
-    """Reject a (shape, spec) pair that cannot form equal block shards.
-
-    NOT a SlabIO padding requirement — decisions.md 2026-08-04 takes
-    divisibility out of the caller's contract, and this check is what is
-    left after it: a restatement of JAX's OWN constraint, raised early
-    and with the numbers named.
-
-    MEASURED (gate ``PADRANK_CASE=nodiv``, job 7888644, jax 0.9.1): a
-    ``jax.Array`` whose sharded dim does not divide its mesh-axis product
-    cannot be constructed at all — ``device_put`` raises
-    ``IndivisibleError``.  So SlabIO is never HANDED such an operand on
-    the write path (there is nothing to pad), and on the read path it
-    could not RETURN one either: padding the read and trimming would
-    only replace this message with JAX's, at the same refusal.  That also
-    settles the audit's item 5 — ``_MpiHostBackend``'s absent check is
-    not a capability difference, because the case it would accept cannot
-    be expressed.
-
-    A caller who wants a padded extent asks for the padded SHAPE, which
-    is a legitimate request and needs no other argument.
-    """
+    """Reject a ``(shape, spec)`` pair that cannot form equal block shards."""
     divs = _shard_divisors(
         axis_count_per_dim=axis_count_per_dim, axis_flat=axis_flat,
         mesh_shape=mesh_shape, ndim=len(tuple(shape)))
@@ -1908,36 +1545,9 @@ def _validate_block_divisible(
 # ---------------------------------------------------------------------------
 # Module-level shard_map kernel factories (read / write)
 # ---------------------------------------------------------------------------
-#
-# A jit'd shard_map per ``(mesh, sharding, mesh_shape, axis layout,
-# dtype/shape)`` signature.  Caching at module scope means all
-# ``_FfiBackend`` instances share one cache — re-opening the same file,
-# or opening any file with a matching FFI signature, reuses the compile.
-# The closure is built INSIDE the cached factory so its Python ``id()``
-# is stable per cache entry (vs ``functools.partial``, which constructs
-# a fresh wrapper each call and defeats JAX's trace-cache identity test).
-#
-# ``ctx_handle`` and ``ds_id`` are NOT in that signature: they travel as
-# a runtime ``(2,)`` int64 buffer (``ffi.io.handle_vector``), so one
-# compiled module serves every file, every dataset and every process.
-#
-# They used to be FFI Attrs, which are baked into the HLO.  ctx_handle is
-# a heap address, so the module differed in EVERY PROCESS and the JAX
-# persistent compile cache could never hit one — it wrote a fresh entry
-# every run, forever.  MEASURED 2026-08-07, byte-identical workload into
-# a private cache dir: ``jit__per_rank`` entries went 4 -> 8 -> 12 across
-# three runs while a plain ``jax.jit`` control stayed at 1, and the
-# shared ``$SCRATCH/lorrax_jax_cache/np1`` had accumulated 6813 such dead
-# entries out of 14443 (47%, 27 MB, growing without bound).  The HLO diff
-# between two processes was a single token: ``ctx_handle = 56960080`` vs
-# ``58537408``.  ds_id moved out with it because as an Attr it forked a
-# module per (file, dataset) pair, so the module count scaled with the
-# deck rather than with the geometry.
-#
-# The C++ side reads both out of the buffer at the top of ReadDispatch /
-# WriteDispatch (one 16-byte D2H copy, alongside the two already there
-# for offset/valid_shape).  Changing one side without the other is a hard
-# FFI signature mismatch at the first call — they land together.
+# Cached at module scope so all _FfiBackend instances share compiled modules.
+# ctx_handle and ds_id travel via runtime posted control (ABI 7), not HLO attrs,
+# so one compiled module serves every file, dataset, and process.
 
 def _get_read_sm(mesh, partition_spec, *,
                  mesh_shape, axis_count_per_dim, axis_flat, out_struct):
@@ -2169,47 +1779,10 @@ def _get_write_sm(mesh, in_specs, *,
 
 
 # ---------------------------------------------------------------------------
-# Dataset attributes
+# Dataset attributes (deferred to rank-0 h5py commit on close)
 # ---------------------------------------------------------------------------
-# ``create_dataset(attrs=...)`` used to be DISCARDED here, with a
-# ``warnings.warn`` where the write should have been.  That is the
-# defect fixed on 2026-08-08, and it was a production one rather than a
-# cosmetic one: ``file_io.sigma_output`` stamps ``k_storage="ibz"`` on
-# each Σ dataset through exactly this argument, and ``kin_ion``'s reader
-# is specified so that a dataset with NO ``k_storage`` attr means stored
-# on the full BZ (the back-compat rule that keeps every pre-format file
-# readable).  So a wedge cube written through this transport — the only
-# transport SlabIO has, and therefore every cluster-written cube — came
-# back claiming to be a full-BZ cube with nrk rows, and every k_irr
-# consumer indexed full-BZ rows into it.  The warning made that visible
-# to nobody: it goes to stderr in the middle of a run's write telemetry,
-# and the file it describes is wrong for the rest of its life.
-#
-# A transport does not get to drop the caller's data and call the
-# warning a mitigation.  These attrs are written, by the same rank-0
-# h5py machinery ``write_attr`` already defers its small datasets to,
-# and through the same ``ds.attrs[key] = value`` assignment that the
-# host-side writers (``gw.kin_ion_io``, ``sigma_output``'s QSGW
-# appender) use — so a stamp written by the FFI transport and the same
-# stamp written host-side are the same bytes in the file, not merely
-# the same intent.
-
 def _host_attr_value(value):
-    """The value h5py is handed, host-side, for one attribute.
-
-    Almost everything passes through UNTOUCHED, and that is the point:
-    ``ds.attrs["k_storage"] = "ibz"`` writes a variable-length UTF-8
-    string, while ``ds.attrs["k_storage"] = np.asarray("ibz")`` writes a
-    fixed-length byte string that reads back as ``b"ibz"`` — and
-    :func:`file_io.kin_ion.read_star_map` does ``str(...)`` on what it
-    reads, so the second spelling produces the literal ``"b'ibz'"`` and
-    refuses the file it just wrote.  A helpful coercion here would be a
-    second format.
-
-    Only a device array needs anything done to it, and what it needs is
-    the pull to host that ``write_attr``'s drain does for the same
-    reason: h5py cannot serialise a ``jax.Array``.
-    """
+    """Return host value for h5py attribute assignment (preserving Python str)."""
     if isinstance(value, (str, bytes, bool, int, float,
                           np.generic, np.ndarray)):
         return value
@@ -2217,21 +1790,7 @@ def _host_attr_value(value):
 
 
 def _apply_dataset_attrs(h5, pending) -> None:
-    """Stamp ``pending`` — ``[(dataset_name, attrs_dict), …]`` — onto ``h5``.
-
-    ``h5`` is an OPEN ``h5py.File`` in a writable mode; the caller owns
-    the open, because on the transport this runs inside the one rank-0
-    reopen that also lands the deferred small datasets.
-
-    A name that is not in the file RAISES.  The alternative — skip it,
-    the dataset is gone anyway — is the shape of the defect this
-    function exists to close: an attr silently not written is a file
-    that lies about what it holds, and the stamps that come through
-    here are the ones that say whether an array is a wedge or the full
-    BZ.  Every caller of ``create_dataset`` creates the dataset in the
-    same breath, so a miss here is a transport bug and should read as
-    one.
-    """
+    """Stamp ``pending`` ``[(dataset_name, attrs_dict), ...]`` onto open ``h5``."""
     for name, attrs in pending:
         if name not in h5:
             raise KeyError(
@@ -2551,69 +2110,14 @@ class _FfiBackend(_DatasetGeometry):
             self._owner_token = None
             raise
         self._ds_ids: dict[str, int] = {}
-        # Replicated record of every dataset's LOGICAL geometry — the
-        # thing ``valid_shape`` is derived from.  See _DatasetGeometry.
         self._geom_init()
-        # write_attr needs plain h5py (the FFI doesn't expose a
-        # collective attr-write path), so we defer attr writes to
-        # close() — concurrent h5py + MPI-IO on the same file would
-        # corrupt HDF5 metadata.
+        # Deferred metadata landed by rank-0 h5py reopen after collective H5Fclose.
         self._deferred_attrs: list[tuple[str, object]] = []
-        # ``create_dataset(attrs=...)`` rides the SAME deferral, for the
-        # same reason and into the same rank-0 reopen: an H5 attribute
-        # write is metadata on a file MPI-IO still holds open.  See
-        # :func:`_apply_dataset_attrs`.
         self._deferred_ds_attrs: list[tuple[str, dict]] = []
-        # Python-level async writer.  ``write_slab`` enqueues a callable
-        # here; the ``AsyncDispatcher`` worker pops it and calls
-        # ``jax.jit(shard_map(_per_rank))(A).block_until_ready()``.
-        # Rationale: XLA's ``ffi::Future`` async mechanism registers the
-        # Future with XLA's scheduler but still blocks the caller
-        # (Python main thread) of ``jit(...)(A)`` until the Future
-        # resolves — i.e. until ``H5Dwrite`` completes.  By doing the
-        # jit on a dedicated Python worker thread, we leave the main
-        # Python thread free to build the next chunk while the current
-        # one is still writing.  One worker per backend (FIFO) ensures
-        # every rank dispatches in the same order, which is the MPI-IO
-        # collective rendezvous requirement.  See
-        # ``reports/session_2026-04-18_async_probe/report.md``.
-        # Compiled shard_map cache lives at module level — see
-        # ``_get_read_sm`` / ``_get_write_sm``.  Instance no longer
-        # carries its own ``_sm_cache``; the module-level lru_cache is
-        # shared across all _FfiBackend instances, so re-opening the
-        # same (or another) file with matching FFI signature reuses
-        # the cached compile.
-        # Bound the write-dispatch queue to prevent GPU memory growth
-        # across chunks.  Each queued ``_task`` closure captures its
-        # input ``A`` (the jax.Array being written) by Python reference
-        # — XLA's allocator counts A as live-in-use until the closure
-        # runs and returns.  With H5Dwrite at ~11 s per chunk and
-        # chunk-compute at ~1-2 s, an unbounded queue grows ~1 task per
-        # chunk at steady state: each chunk's A accumulates on GPU and
-        # ``bytes_in_use`` rises by ~1 zeta_chunk/rank/chunk until OOM.
-        #
-        # Total in-flight A-holding at queue-cap K = (K queued +
-        # 1 being processed + 1 in main-thread transpose view).
-        # Throughput cost vs unbounded is small above K=2; writer is
-        # already the bottleneck on typical H5Dwrite rates.
-        #
-        # Measured at Si 4x4x4 60Ry / 2400c / mem16:
-        #   K=0 unbounded: 12.91 → 22.48+ GB / 28 s zeta_fit (OOM-bound)
-        #   K=2:           12.91 → 16.47 GB (flat) / 97 s zeta_fit
-        #   K=4:           12.91 → 18.50 GB (flat) / 92 s zeta_fit
-        # K=2 gives identical throughput to K=4 on this system (writer
-        # saturates) while saving 2 × zeta_chunk/rank.
-        # This handle's slot in the process's one collective lane
-        # (``_CollectiveLane``), not a writer thread of its own.
+        # This handle's slot in the process-wide collective lane (_CollectiveLane,
+        # bounded queue K=2 to cap retained device write inputs).
         self._dispatcher = _LaneSlot()
-        # Bytes handed to the writer thread that are not on disk yet.
-        # write_slab returns as soon as the task is queued, so the
-        # only place that can put a denominator under the flush is the
-        # drain — see close().
         self._queued_bytes: int = 0
-        # Writes submitted on this handle, and how many of them every rank
-        # has agreed are error-free (``_drain_for_read``).  Both advance in
-        # program order on every rank, since every write is collective.
         self._writes_submitted: int = 0
         self._writes_agreed: int = 0
         if mode != "r":
@@ -2683,50 +2187,22 @@ class _FfiBackend(_DatasetGeometry):
             )
         self._ds_ids[name] = ds_id
         self._remember_geom(name, shape, jnp.dtype(dtype))
-        # THE ATTRS ARE WRITTEN.  Queued here and landed by
-        # :func:`_apply_dataset_attrs` inside close()'s rank-0 reopen,
-        # because an H5 attribute write is metadata on a file collective
-        # MPI-IO is still holding — the same constraint that put
-        # ``write_attr`` on the same queue, and the same rendezvous
-        # pays for both.  The record is a COPY: the caller's dict is
-        # theirs to mutate between here and close().
         if attrs:
             self._deferred_ds_attrs.append((name, dict(attrs)))
-    # ------------------------------------------------------------------
-    def write_attr(self, name: str, value) -> None:
-        # Deferred to close() to avoid interleaving rank-0 h5py with
-        # active MPI-IO on the same file.  Small arrays only; this is
-        # not meant for large data.
-        self._deferred_attrs.append((name, value))
 
     # ------------------------------------------------------------------
     def _drain_pending(self) -> int:
         """Block until all queued write tasks finish; return their bytes.
 
-        The byte count is what the drain actually moved, which is the
-        numerator the caller needs to turn a duration into a rate.
-
-        Never raises a writer error.  That error is sticky on the dispatcher
-        and every rank agrees on it in :meth:`close`: a rank that raised
-        here would skip the collectives its peers are still inside
-        (``common.async_io`` has the reproduction).
+        Never raises a sticky writer error (agreed collectively in ``close``
+        or ``_drain_for_read``).
         """
         self._dispatcher.drain()
         nbytes, self._queued_bytes = self._queued_bytes, 0
         return nbytes
 
     def _drain_for_read(self) -> None:
-        """Drain, then agree on the writer error before a read can see its bytes.
-
-        The drain never raises (see :meth:`_drain_pending`), so without this
-        a read of a dataset whose write failed on one rank returns the stale
-        or unwritten bytes silently until :meth:`close`, and a value derived
-        from them can land in another file that commits first.  Every rank
-        reaches this point in the same program order (reads are collective),
-        and ``_writes_submitted`` advances identically on every rank, so the
-        agreement is taken by all ranks or by none.  It is taken once per
-        batch of writes followed by a read, not once per read.
-        """
+        """Drain queued writes and agree on any sticky writer error before reading."""
         self._drain_pending()
         if self.mode == "r" or self._writes_submitted == self._writes_agreed:
             return
@@ -2737,171 +2213,41 @@ class _FfiBackend(_DatasetGeometry):
 
     # ------------------------------------------------------------------
     def _introspect_dataset(self, name: str) -> tuple[tuple[int, ...], "np.dtype"]:
-        """Return ``(shape, dtype)`` of an existing dataset.
-
-        THROUGH THE FFI — the same library instance that already holds
-        this file open (``ffi_loader.phdf5_dataset_geometry``).  Cached so
-        repeated lookups for the same name are free.
-
-        WHY THIS IS NOT h5py ANY MORE (2026-08-22).  It used to open
-        ``self.path`` a second time with serial h5py while the collective
-        handle was live.  That is legal only while BOTH stacks are
-        read-only, and ``file_io.hdf5_owner`` refuses it by name — as it
-        must — the moment the live FFI handle can write.  A real caller
-        walked into exactly that: ``get_dipole_mtxels
-        --parallel-transport-out`` held ``parallel_transport.h5``
-        ``mode='a'`` and then introspected ``links_ibz``, so every rank
-        died on the one-owner refusal AFTER the expensive PT tensor was
-        already on disk and BEFORE ``dipole.h5`` was written.  The guard
-        was right and the caller was wrong; the repair is to stop needing
-        a second library at all.
-
-        OLDER LIBRARIES.  A ``.so`` built before 2026-08-22 exports no
-        geometry entry point.  On a read-only handle the h5py introspect
-        is still legal, so it is taken, announced ONCE per process and
-        counted by the registry.  On a handle that can write there is
-        nothing legal to fall back to, so this refuses by name and points
-        at the rebuild — which is the same failure as before, with a
-        message that names its repair.
-        """
+        """Return ``(shape, dtype)`` of an existing dataset via the live FFI handle (cached)."""
         cache = getattr(self, "_introspect_cache", None)
         if cache is None:
             cache = {}
             self._introspect_cache = cache
         if name in cache:
             return cache[name]
-
-        if self._loader.has_phdf5_metadata_api(self._platform()):
-            # DRAIN FIRST.  This route is a COLLECTIVE HDF5 operation — it
-            # routes through the same cached ``H5Dopen`` ``_ds_id`` uses —
-            # where the h5py route below was a local POSIX read.  So it
-            # inherits ``_ds_id``'s hazard verbatim: entering HDF5/MPI-IO
-            # on this file handle while the asynchronous writer thread is
-            # still inside it interleaves MPI's datatype-cache state, and
-            # a rank that opens while a peer writes mismatches the
-            # collective order.  ``read_slab`` / ``read_slabs`` /
-            # ``padded_shape_for`` already drain before reaching here;
-            # ``read_whole`` reaches it directly, which is why the drain
-            # belongs at THIS choke point rather than at each caller.
-            self._drain_pending()
-            with _journal.op_scope("attr_r", self.path, stack=_J_FFI,
-                                   ds=name, mode=self.mode, handle=self.fh):
-                shape, dtype_name = self._loader.phdf5_dataset_geometry(
-                    self.fh, name, platform=self._platform())
-            got = (tuple(int(s) for s in shape), np.dtype(dtype_name))
-            cache[name] = got
-            return got
-
-        if self.mode != "r":
+        if not self._loader.has_phdf5_metadata_api(self._platform()):
             raise RuntimeError(
-                f"SlabIO({os.path.basename(self.path)}, mode={self.mode!r}): "
-                f"learning the geometry of dataset {name!r} needs either the "
-                f"FFI metadata entry points (lrx_phdf5_dataset_geometry, "
-                f"added 2026-08-22) or a serial-h5py open of a file this "
-                f"handle can WRITE — and the second is refused by "
-                f"file_io.hdf5_owner, correctly (audit A1; two HDF5 library "
-                f"instances, one file, one of them a writer).\n"
-                f"  fix= rebuild the FFI library from this tree "
-                f"(src/ffi/cpp/build.sh for the CUDA leg, "
-                f"config/perlmutter/build_ffi_host.sh for the host leg), or "
-                f"pre-register the geometry on this handle with "
-                f"create_dataset({name!r}, shape=..., dtype=...) — which is "
-                f"idempotent for an identical existing dataset and is the "
-                f"ordering file_io/parallel_transport.py already uses.")
-
-        _announce_legacy_introspect(self.path)
-        import h5py
-
-        from .hdf5_owner import STACK_H5PY, open_scope
-        # Read-only on both sides, which is the one cross-stack overlap the
-        # registry allows.  It is still counted, and it is still the route
-        # this method exists to retire.
-        with open_scope(self.path, STACK_H5PY, "r",
-                        where=f"_FfiBackend._introspect_dataset({name!r})"), \
-                _journal.op_scope("attr_r", self.path, stack=_J_H5PY,
-                                  ds=name, mode="r", handle=self.fh):
-            with open_h5_settled(self.path, "r") as f:
-                ds = f[name]
-                shape = tuple(int(s) for s in ds.shape)
-                dtype = np.dtype(ds.dtype)
-        cache[name] = (shape, dtype)
-        return shape, dtype
+                f"SlabIO({os.path.basename(self.path)}): loaded FFI library lacks "
+                f"lrx_phdf5_dataset_geometry; rebuild the FFI library.")
+        # Collective H5Dopen: drain queued async writes first.
+        self._drain_pending()
+        with _journal.op_scope("attr_r", self.path, stack=_J_FFI,
+                               ds=name, mode=self.mode, handle=self.fh):
+            shape, dtype_name = self._loader.phdf5_dataset_geometry(
+                self.fh, name, platform=self._platform())
+        got = (tuple(int(s) for s in shape), np.dtype(dtype_name))
+        cache[name] = got
+        return got
 
     def _platform(self) -> str | None:
-        """Which FFI library owns this handle ("CUDA"/"cpu"), or None.
-
-        Every lifecycle call on a ``PhdfCtx*`` must go through the library
-        that allocated it (``ffi.io.platform_for_handle``); the two new
-        metadata calls are lifecycle calls like any other.
-        """
+        """Return the FFI platform key owning ``self.fh``."""
         from ffi.io import platform_for_handle
         return platform_for_handle(self.fh)
 
     def read_whole(self, name: str, *, dtype=None):
-        """Read a WHOLE small dataset into a host ``np.ndarray``, every rank.
-
-        The rank-0 / scalar entry point.  ``read_slab`` cannot serve a scalar: a
-        rank-0 dataspace has no hyperslab to select, and the request is
-        refused before it reaches HDF5 ("slab shape must be non-empty").
-        Every stamp ``write_attr`` publishes is such a dataset, which is
-        why ``gw.qsgw_head.load_parallel_transport_head`` could never read
-        its own artifact.
-
-        FOR SCALARS AND SMALL REPLICATED VECTORS.  See
-        ``ffi_loader.phdf5_read_whole``; the payload must be O(1) in the
-        design envelope because every rank materialises all of it.
-
-        COLLECTIVE in the same sense as :meth:`read_slab`: the geometry
-        query behind it is a collective ``H5Dopen``, so every rank calls
-        this with the same name, in the same order.  It drains queued
-        writes first for the reasons :meth:`read_slab` lists — nothing
-        here may enter HDF5 while the writer thread is inside it.
-        """
+        """Collectively read a small replicated dataset (including rank-0 scalars) via FFI."""
         self._drain_for_read()
         shape, ds_dtype = self._dataset_geom(name)
         want = np.dtype(dtype) if dtype is not None else np.dtype(ds_dtype)
         if not self._loader.has_phdf5_metadata_api(self._platform()):
-            # SAME LEGACY ROUTE AS ``_introspect_dataset``, and for the same
-            # reason it has one: on a READ-ONLY handle a serial-h5py open is
-            # the one cross-stack overlap ``hdf5_owner`` allows, and it is
-            # what ``gw.qsgw_head`` was doing on origin/main -- through its
-            # own short-lived owner -- when this method did not exist.
-            # Refusing here instead would take a path that WORKS today on
-            # every deployed .so and break it until a rebuild lands, on the
-            # metallic-head route (`sc_head_update = dft_velocity`) every
-            # accepted sodium number came through.  A ratchet belongs on the
-            # artifact, not on a caller who has no way to satisfy it.
-            #
-            # On a WRITABLE handle there is still nothing legal to fall back
-            # to (two HDF5 instances, one file, one of them a writer -- audit
-            # A1), so that arm keeps the refusal and names the rebuild.
-            if self.mode != "r":
-                raise RuntimeError(
-                    f"SlabIO.read_small({name!r}) on "
-                    f"SlabIO({os.path.basename(self.path)}, "
-                    f"mode={self.mode!r}): the loaded FFI library predates "
-                    f"the metadata entry points (lrx_phdf5_read_whole, "
-                    f"2026-08-22), and the serial-h5py fallback is legal "
-                    f"only while BOTH stacks are read-only -- this handle "
-                    f"can write, so file_io.hdf5_owner refuses it, "
-                    f"correctly.\n"
-                    f"  fix= rebuild the FFI library from this tree "
-                    f"(src/ffi/cpp/build.sh for the CUDA leg, "
-                    f"config/perlmutter/build_ffi_host.sh for the host leg), "
-                    f"or reopen this file mode='r' for the stamp read.")
-            _announce_legacy_introspect(self.path)
-            import h5py
-
-            from .hdf5_owner import STACK_H5PY, open_scope
-            with open_scope(self.path, STACK_H5PY, "r",
-                            where=f"_FfiBackend.read_whole({name!r})"), \
-                    _journal.op_scope("read", self.path, stack=_J_H5PY,
-                                      ds=name, mode="r", handle=self.fh):
-                with open_h5_settled(self.path, "r") as f:
-                    out = np.asarray(f[name][()])
-            return out.astype(want, copy=False) if dtype is not None else out
-        # Journaled by ``SlabIO.read_small``, the public entry point — one line
-        # per op, as for every other method here.
+            raise RuntimeError(
+                f"SlabIO.read_small({name!r}): loaded FFI library lacks "
+                f"lrx_phdf5_read_whole; rebuild the FFI library.")
         return self._loader.phdf5_read_whole(
             self.fh, name, shape=shape, dtype_name=str(want.name),
             platform=self._platform())
@@ -2996,9 +2342,6 @@ class _FfiBackend(_DatasetGeometry):
         require_finite: bool = False,
     ) -> None:
         if not isinstance(A, jax.Array):
-            # Host data: staged replicated from this process's own copy, once
-            # (``_onto_handle_mesh``'s first case without the detour through one
-            # device and back to the host).  Dtype as ``jnp.asarray`` gives it.
             host = np.asarray(A)
             canonical = jax.dtypes.canonicalize_dtype(host.dtype)
             if host.dtype != canonical:
@@ -3007,33 +2350,9 @@ class _FfiBackend(_DatasetGeometry):
         if (not isinstance(A.sharding, NamedSharding)
                 or A.sharding.mesh is not self.mesh):
             A = _onto_handle_mesh(A, self.mesh, name)
-        axis_count_per_dim, axis_flat = _sharding_to_axis_info(
-            A.sharding, A.ndim)
-        off, slab_shape, req_gshape = _normalize_slab_request(
-            op="write_slab", name=name, offset=offset,
-            slab_shape=A.shape, global_shape=global_shape,
-            check_bounds=False)
-        mesh_shape = tuple(self.mesh.shape[ax] for ax in self.mesh.axis_names)
-        _validate_block_divisible(
-            op="write_slab", name=name, shape=slab_shape,
-            axis_count_per_dim=axis_count_per_dim,
-            axis_flat=axis_flat, mesh_shape=mesh_shape)
 
-        # The dataset's LOGICAL extent, in this order of authority:
-        #   1. what this handle already created/opened for ``name``;
-        #   2. the caller's ``global_shape`` (creating the dataset now);
-        #   3. ``A.shape`` (whole-dataset write of a fresh dataset).
-        # A caller that states BOTH must agree with the file, or the
-        # dataset it thinks it is writing is not the one on disk.
-        ds_shape = self._known_shape(name)
-        if ds_shape is None:
-            ds_shape = req_gshape
+        def _auto_create(ds_shape):
             self._drain_pending()
-            # The SECOND ensure_dataset site — a write that creates its
-            # own dataset.  Journaled like the first: an ``ensure`` is a
-            # collective H5Dcreate, i.e. file metadata, and a create this
-            # path made is one the reader of the log will otherwise not
-            # find any ``create`` line for.
             with _journal.op_scope("create", self.path, stack=_J_FFI,
                                    ds=name,
                                    cnt=tuple(int(s) for s in ds_shape),
@@ -3044,19 +2363,10 @@ class _FfiBackend(_DatasetGeometry):
                 )
             self._ds_ids[name] = ds_id
             self._remember_geom(name, ds_shape, A.dtype)
-        elif global_shape is not None and req_gshape != ds_shape:
-            raise ValueError(
-                f"write_slab {name!r}: global_shape={req_gshape} contradicts "
-                f"the dataset's extent {ds_shape}.  global_shape is only "
-                f"needed to CREATE a dataset; drop it and SlabIO uses the "
-                f"dataset's own shape.")
 
-        vshape = _normalize_valid_shape(
-            op="write_slab", name=name, valid_shape=valid_shape,
-            slab_shape=slab_shape, offset=off, ds_shape=ds_shape)
-        # File order.  Each write leaves as file-order row blocks, written
-        # independently, or -- when no bounded way to cut it exists -- as it
-        # is, collectively (_file_order_plan says which and why).
+        off, _slab_shape, ds_shape, vshape, mesh_shape = self._resolve_write_geometry(
+            name, slab_shape=A.shape, offset=offset, global_shape=global_shape,
+            valid_shape=valid_shape, create_fn=_auto_create, sharding=A.sharding)
         plan = _write_route(A.shape, vshape, A.sharding.spec,
                             jnp.dtype(A.dtype).itemsize, self.mesh, ds_shape)
         if plan is None:
@@ -3150,19 +2460,6 @@ class _FfiBackend(_DatasetGeometry):
     # ------------------------------------------------------------------
     # FFI read padding contract: output ``shape`` is equal-block
     # sharded; C++ reads only ``valid_shape`` and zero-fills the rest.
-    def padded_shape_for(self, name: str, *, mesh: Mesh, partition_spec: P
-                         ) -> tuple[int, ...]:
-        """The dataset's shape rounded UP to be shardable by ``partition_spec``.
-
-        What ``SlabIO.read_slab`` uses when the caller omits ``shape``.
-        Kept on the backend rather than in ``slab_io.py`` because it needs
-        the dataset geometry, which only the backend knows; the rounding
-        rule itself is :func:`mesh_divisible_shape`, single-sourced.
-        """
-        self._drain_for_read()
-        ds_shape, _ = self._dataset_geom(name)
-        return mesh_divisible_shape(ds_shape, mesh, partition_spec)
-
     def read_slab(
         self,
         name: str,
@@ -3173,60 +2470,16 @@ class _FfiBackend(_DatasetGeometry):
         valid_shape: Sequence[int] | None = None,
         mesh: Mesh | None = None,
         partition_spec: P | None = None,
-        as_numpy: bool = False,  # accepted for signature compatibility;
-        # the public SlabIO.read_slab handles the numpy conversion.
+        as_numpy: bool = False,
     ) -> jax.Array:
         mesh = mesh or self.mesh
-        # Drain queued writes BEFORE anything in this method touches the
-        # file.  Three distinct hazards, all of them silent:
-        #
-        #  1. Read-after-write ordering.  ``write_slab`` only ENQUEUES; a
-        #     read issued before the queue drains sees the pre-write bytes
-        #     with no error anywhere.
-        #  2. ``ctx->pinned_buf`` is one buffer shared by the writer thread
-        #     and this read.  ``ReadImpl`` runs SYNCHRONOUSLY on the XLA
-        #     thread and starts with ensure_pinned + memset; on the CUDA
-        #     build that is the very buffer an in-flight H5Dwrite is reading
-        #     from, and ensure_pinned may free and realloc it underneath.
-        #  3. Two threads inside HDF5/MPI-IO on one file handle.  This is
-        #     the hazard ``create_dataset`` and ``_ds_id`` already drain for
-        #     ("MPI's datatype-cache state on the file handle interleaves"),
-        #     and worse for a collective transfer: rank A doing read-then-
-        #     write while rank B does write-then-read mismatches the
-        #     MPI-IO collective order and hangs.
-        #
-        # ``_ds_id`` drains too, but only on the first sight of a dataset
-        # name — a read of an ALREADY-cached dataset skipped every drain in
-        # the method, and ``_introspect_dataset`` (serial h5py on the same
-        # path) ran before even that.  One unconditional drain at the top.
+        # Unconditional drain before read: enforces read-after-write order,
+        # protects shared ctx pinned buffer, and prevents HDF5/MPI-IO thread interleave.
         self._drain_for_read()
-        ds_shape, ds_dtype = self._dataset_geom(name)
-        if shape is None:
-            # Symmetry with the allgather backend: callers that don't
-            # need padding shouldn't have to compute shape themselves.
-            shape = ds_shape
-        if dtype is None:
-            dtype = ds_dtype
-        off, read_shape, _ = _normalize_slab_request(
-            op="read_slab", name=name, offset=offset,
-            slab_shape=shape, global_shape=None, check_bounds=False)
-
-        # Default: fully replicated.  Caller can provide partition_spec
-        # to shard the read.
-        if partition_spec is None:
-            partition_spec = P(*([None] * len(read_shape)))
-        sharding = NamedSharding(mesh, partition_spec)
-        axis_count_per_dim, axis_flat = _sharding_to_axis_info(
-            sharding, len(read_shape))
-        mesh_shape = tuple(mesh.shape[ax] for ax in mesh.axis_names)
-
-        vshape = _normalize_valid_shape(
-            op="read_slab", name=name, valid_shape=valid_shape,
-            slab_shape=read_shape, offset=off, ds_shape=ds_shape)
-        _validate_block_divisible(
-            op="read_slab", name=name, shape=read_shape,
-            axis_count_per_dim=axis_count_per_dim,
-            axis_flat=axis_flat, mesh_shape=mesh_shape)
+        (ds_shape, dtype, off, read_shape, vshape, partition_spec, sharding,
+         axis_count_per_dim, axis_flat, mesh_shape) = self._prepare_read_slab(
+            name, shape=shape, dtype=dtype, offset=offset,
+            valid_shape=valid_shape, mesh=mesh, partition_spec=partition_spec)
 
         plan = _file_order_read_plan(read_shape, vshape, partition_spec,
                                      jnp.dtype(dtype).itemsize, mesh, ds_shape)
@@ -3447,40 +2700,12 @@ class _FfiBackend(_DatasetGeometry):
         from ffi.io import read_kchunk_union_sharded
 
         mesh = mesh or self.mesh
-        # Same unconditional drain, for the same three hazards, as
-        # :meth:`read_slab` — read-after-write ordering, the shared
-        # ``ctx->pinned_buf``, and two threads inside HDF5/MPI-IO on one
-        # file handle.  A multi-window read is one collective like any
-        # other, so none of them get weaker.
         self._drain_for_read()
-        ds_shape, ds_dtype = self._dataset_geom(name)
-        slab_shape = tuple(int(s) for s in shape)
-        if dtype is None:
-            dtype = ds_dtype
-        offsets_t, valid_t = _normalize_window_tables(
-            name=name, offsets=offsets, valid_shapes=valid_shapes,
-            ndim=len(slab_shape))
-        # Use the single-slab admission rule for each explicit window.  A
-        # valid extent beyond ``shape`` was previously silently truncated by
-        # the per-rank counts, while an extent past the file reached H5Dread.
-        for w, (off, valid) in enumerate(zip(offsets_t, valid_t)):
-            _normalize_valid_shape(
-                op=f"read_slabs window {w}", name=name,
-                valid_shape=valid, slab_shape=slab_shape,
-                offset=off, ds_shape=ds_shape)
-
-        sharding = NamedSharding(mesh, partition_spec)
-        axis_count_per_dim, axis_flat = _sharding_to_axis_info(
-            sharding, len(slab_shape))
-        mesh_shape = tuple(int(mesh.shape[ax]) for ax in mesh.axis_names)
-        _validate_block_divisible(
-            op="read_slabs", name=name, shape=slab_shape,
-            axis_count_per_dim=axis_count_per_dim,
-            axis_flat=axis_flat, mesh_shape=mesh_shape)
-        divs = _shard_divisors(
-            axis_count_per_dim=axis_count_per_dim, axis_flat=axis_flat,
-            mesh_shape=mesh_shape, ndim=len(slab_shape))
-        per_rank_shape = tuple(s // d for s, d in zip(slab_shape, divs))
+        (ds_shape, dtype, slab_shape, offsets_t, valid_t,
+         axis_count_per_dim, axis_flat, mesh_shape, _divs,
+         per_rank_shape) = self._prepare_read_slabs(
+            name, shape=shape, offsets=offsets, valid_shapes=valid_shapes,
+            partition_spec=partition_spec, dtype=dtype, mesh=mesh)
         me = _mesh_position(mesh)
         counts_local = _derive_window_counts(
             per_rank_shape=per_rank_shape,

@@ -79,7 +79,6 @@ def write_sc_sigma_lorentz_h5(path, components_skij_ev, rotation_kij,
 from .kin_ion import (
     IRR_IDX_DATASET,
     K_STORAGE_ATTR,
-    K_STORAGE_FULL,
     K_STORAGE_IBZ,
     K_STORAGE_VERSION,
     K_STORAGE_VERSION_ATTR,
@@ -90,8 +89,6 @@ from .kin_ion import (
 from file_io.restart_bundle import (
     _check_kpoints_from_handle,
     _read_star_map_from_handle,
-    check_kpoints_against_run,
-    read_star_map,
 )
 from .commit_state import open_h5_settled
 
@@ -332,6 +329,31 @@ RAW_SIGMA_NOTE = (
 	"to BerkeleyGW at the same number_bands")
 
 
+def _decode_attr_str(value) -> str:
+	return value.decode("utf-8") if isinstance(value, bytes) else str(value)
+
+
+def _prepare_text_kpoints_and_path(kpoints_crys, nk: int, filename, what: str):
+	kpts = np.asarray(kpoints_crys, dtype=np.float64)
+	if kpts.shape != (nk, 3):
+		raise ValueError(
+			f"kpoints_crys shape {kpts.shape} does not match the {nk} "
+			f"{what} of {os.path.basename(str(filename))} — the "
+			f"k-list and the data are on different k-bases.")
+	abs_path = os.path.abspath(filename)
+	dirname = os.path.dirname(abs_path)
+	if dirname:
+		os.makedirs(dirname, exist_ok=True)
+	return kpts, abs_path
+
+
+def _write_kpoint_block_header(f, k: int, kpts: np.ndarray, *, rule_width: int | None = None) -> None:
+	f.write(f"\nk-point {k}:\n")
+	f.write(f"# kcrys {kpts[k, 0]:15.9f}{kpts[k, 1]:15.9f}{kpts[k, 2]:15.9f}\n")
+	if rule_width is not None:
+		f.write("-" * rule_width + "\n")
+
+
 def write_sigma_to_file(
 	sigma_sx_kij_eV,
 	filename="eqp0.dat",
@@ -356,83 +378,7 @@ def write_sigma_to_file(
 	z_note: str = "1/(1 - dRe sigC/dw) at E_DFT",
 	omitted_note: str | None = None,
 ):
-	"""Write self-energy components to file.
-
-	Args:
-		sigma_sx_kij_eV: Exchange-like self-energy in eV, shape (nk, nb, nb),
-			or its already-extracted diagonal with shape (nk, nb).
-		filename: Output file path
-		kpoints_crys: (nk, 3) crystal coordinates, ONE ROW PER Sigma ROW.
-			REQUIRED, and checked against ``nk``.  See the k-BASIS note
-			below: this file's rows are whatever basis the caller's Sigma
-			is on, and this argument is how the file says which.
-		sigma_coh_kij_eV: Correlation-like self-energy in eV, shape (nk, nb, nb)
-		hartree_kij_eV: Hartree matrix elements in eV, shape (nk, nb, nb)
-		energies_dft_ev: DFT (mean-field) band energies in eV, shape (nk, nb).
-			When given, an ``Eo=`` column is written per row so the file can be
-			aligned band-for-band against a BGW ``sigma_hp`` output (which lists
-			``Eo``) — the mean-field energy is the reference-free key that ties
-			LORRAX's band window to BGW's.
-		sx_label: Text label for first self-energy column
-		corr_label: Text label for second self-energy column
-		omitted_note: With ``sigma_coh_kij_eV`` None, the header line naming
-			the omitted correlation and total columns and why.
-		total_label: Text label for the sum of first and second columns
-		hartree_label: Text label for the direct-field column
-		sigma_lorentz_skn_eV: Optional physical Sigma total split with axes
-			(CC, CT+TC, TT, k, band), or the same with two band-matrix axes.
-			When present the named ``sigCC``, ``sigTT``, ``sigCT`` columns are
-			written.  None leaves the historical scalar file byte-identical.
-		sigma_c_odd_kn_eV: Optional measured broken-TR contribution to Sigma_c,
-			shape (nk, band), written as ``sigC_odd``.  None omits the column.
-		z_factor_kn: Optional raw quasiparticle residue, shape ``(nk, band)``.
-			When present, every row records ``Z`` without clipping it.
-		sigma_c_raw_kn_eV: Optional raw Sigma_c(E_DFT), shape ``(nk, band)``:
-			the band sum truncated at N bands with no spectral_shell tail,
-			written after ``Z`` as ``sigC_raw`` (see :data:`RAW_SIGMA_NOTE`).
-			None (every run without band extrapolation) omits the column.
-		eqp_raw_kn_eV: Optional ``(eqp0, eqp1)`` pair, each ``(nk, band)``,
-			assembled from the raw Sigma_c exactly as eqp0.dat/eqp1.dat are
-			from the extrapolated one; written LAST as ``eqp0_raw`` and
-			``eqp1_raw``.  Requires ``sigma_c_raw_kn_eV``.
-
-	k-BASIS — WHY EVERY BLOCK CARRIES ITS COORDINATE
-	------------------------------------------------
-	The block label ``k-point N`` is a POSITION in whatever array the
-	caller handed in, and nothing in the file used to say which k that
-	was.  Three separate downstream comparisons then paired this file's
-	rows against BerkeleyGW's IBZ blocks by position, because positions
-	0,1,2 coincide on Si 4x4x4 and only diverge from row 3 on (the true
-	map is ``[0,1,2,5,6,7,10,27]``).  The worst of them reported a
-	291 meV disagreement where the real figure was 28 meV; an earlier
-	one manufactured a 600 meV "non-symmorphic phase bug".
-
-	So the coordinate is written on every block, and ``kpoints_crys`` is
-	REQUIRED and length-checked against the Sigma rows.  A consumer can
-	now join on the coordinate instead of the position, and a reader can
-	see at a glance which basis the file is on -- an IBZ file and a
-	full-BZ file no longer look identical.
-
-	This writer does NOT decide the basis; ``gw_output.write_results``
-	does, and since 2026-08-15 it writes EVERY text file on the
-	irreducible wedge — the k-set Sigma is actually extracted on.  The
-	full-BZ arrays are that wedge's symmetry image and carry no
-	independent information, so writing them was writing the same numbers
-	several times under indices nothing in the file explained.
-	A consumer that genuinely needs the full BZ unfolds through the
-	symmetry service (``symmetry_maps.star_broadcast``, via
-	``file_io.kin_ion.broadcast_ibz_to_full_bz``), which is what
-	``htransform.read_eqp_energies`` and ``bse_io.apply_eqp_corrections``
-	do.  Nothing reconstructs a star by hand.
-
-	The coordinate goes on its OWN line, never appended to the
-	``k-point N:`` header and never onto a data row.  Both of those
-	placements break parsers in tree: htransform anchors its header
-	regex with ``$`` (``htransform.py:1153``), and six parsers
-	discriminate header-from-body by "exactly four whitespace tokens".
-	A separate ``#`` line is invisible to every one of them, exactly as
-	the existing ruler line already is.
-	"""
+	"""Write self-energy diagonal components (eV) per k-point block with ``# kcrys`` headers."""
 	_shape = np.shape(sigma_sx_kij_eV)
 	if len(_shape) == 2:
 		nk, nbands = _shape
@@ -442,43 +388,11 @@ def write_sigma_to_file(
 		raise ValueError(
 			"sigma_sx_kij_eV must be (nk,nb) or (nk,nb,nb); got "
 			f"{_shape}")
-	kpts = np.asarray(kpoints_crys, dtype=np.float64)
-	if kpts.shape != (nk, 3):
-		# The structural guard: handing 64 rows of full-BZ Sigma an
-		# 8-row IBZ k-list (or vice versa) is the mistake this file
-		# exists to make impossible, so it is refused rather than
-		# written out and discovered downstream.
-		raise ValueError(
-			f"kpoints_crys shape {kpts.shape} does not match the {nk} "
-			f"Sigma k-rows of {os.path.basename(str(filename))} — the "
-			f"k-list and the self-energy are on different k-bases.")
-
-	# ------------------------------------------------------------------
-	# REAL-VS-COMPLEX IS ONE DECISION PER COLUMN, TAKEN OVER THE WHOLE ARRAY
-	# ------------------------------------------------------------------
-	# This used to be decided PER SCALAR: each row asked whether its own
-	# imaginary part exceeded 1e-10 and appended either "+x.xxxxxxi" or a
-	# 12-space filler.  A run where one band's Sigma carries a numerically
-	# significant imaginary part and its neighbours do not therefore emits
-	# rows of two different SHAPES in one column — which is the malformed
-	# dump seen in the frontier artifacts.  Two ways it bites: a
-	# whitespace-splitting parser reads the next column's value into this
-	# one, and the `VH` branch below had no filler at all, so the trailing
-	# `Eo=` column moved horizontally depending on the row.
-	#
-	# A file format is a property of the FILE.  So the question is asked
-	# once per component, over every element that will be written (the
-	# diagonal of every k-point), and every row of that column then has the
-	# same width whatever its own value happens to be.  A column that is
-	# complex ANYWHERE is written complex EVERYWHERE, which is also the
-	# honest report: "this quantity is complex in this run".
-	#
-	# Threshold unchanged (1e-10) and still absolute — this is a formatting
-	# decision about eV-scale numbers, not a convergence test.
+	kpts, abs_path = _prepare_text_kpoints_and_path(
+		kpoints_crys, nk, filename, "Sigma k-rows")
 	_IM_TOL = 1e-10
 
 	def _diag(a):
-		"""The (nk, nbands) diagonal actually written, or None."""
 		if a is None:
 			return None
 		arr = np.asarray(a)
@@ -541,33 +455,16 @@ def write_sigma_to_file(
 	coh_cplx = _is_complex(coh_diag)
 	tot_cplx = _is_complex(tot_diag)
 	hv_cplx = _is_complex(hv_diag)
-	lorentz_cplx = ([ _is_complex(lorentz_diag[s]) for s in range(3)]
-	                 if lorentz_diag is not None else None)
+	lorentz_cplx = ([_is_complex(lorentz_diag[s]) for s in range(3)]
+	                if lorentz_diag is not None else None)
 	odd_cplx = _is_complex(odd_diag)
 	raw_cplx = _is_complex(raw_diag)
-
-	#: Width of the omitted "+x.xxxxxxi" field, so a real column occupies
-	#: exactly as many characters as a complex one would.
 	_IM_PAD = " " * 12
 
 	def _im(value, complex_column):
-		"""The imaginary field for a column, or the exact-width filler.
-
-		One function for both branches so the widths cannot drift apart:
-		``+`` + 10 + ``i`` is 12 characters, and so is :data:`_IM_PAD`.
-		"""
-		if not complex_column:
-			return _IM_PAD
-		return f"+{float(value):>10.6f}i"
-
-	# Resolve to absolute path, ensure directory exists
-	abs_path = os.path.abspath(filename)
-	dirname = os.path.dirname(abs_path)
-	if dirname:
-		os.makedirs(dirname, exist_ok=True)
+		return f"+{float(value):>10.6f}i" if complex_column else _IM_PAD
 
 	with open(abs_path, "w") as f:
-		# Write header with units
 		f.write(provenance_header())
 		f.write("# Sigma output (all in eV)\n")
 		f.write(f"# {total_label} = {sx_label} + {corr_label}\n")
@@ -586,11 +483,6 @@ def write_sigma_to_file(
 			f.write(f"# omitted: {omitted_note}\n")
 		f.write(f"# k-basis: irreducible wedge, {nk} k-points; each block "
 		        f"states its crystal coordinate on a '# kcrys' line\n")
-		# The star-spread diagnostic, MEASURED ON THE FULL BZ upstream (see
-		# ``gw_output._star_spread_of_sigma_diag``) because a wedge file
-		# cannot carry it: unfolding the wedge back is a gather, so the
-		# spread would read 0.000 by construction.  Recorded here so the
-		# check survives the file's move to the wedge.
 		if star_spread_ev is not None:
 			f.write(f"# star_spread_ev {float(star_spread_ev):.9e}   "
 			        f"# max over ALL {nbands} bands of the per-band max-min "
@@ -612,104 +504,54 @@ def write_sigma_to_file(
 			f.write("# star_spread_ev_per_band "
 			        + " ".join(f"{float(v):.9e}" for v in _pb) + "\n")
 		if star_spread_multiplet_ev is not None:
-			# THE DEGENERACY-RESOLVED TWIN, and it is not a refinement of the
-			# row above -- it answers a question that one cannot.  A single
-			# band inside a degenerate multiplet has no symmetry-invariant
-			# Re Sigma_bb: any unitary mixing within the subspace is an
-			# equally valid eigenbasis, so the per-band row measures the
-			# eigensolver's gauge there as much as the physics.  The TRACE
-			# over the multiplet IS invariant.  Entries are per band (the
-			# subspace spread divided by its size) so the two rows compare
-			# element by element; where a band is isolated the two agree by
-			# construction.  See gw_output._star_spread_over_multiplets.
 			_mp = np.asarray(star_spread_multiplet_ev, dtype=np.float64)
 			if _mp.shape != (nbands,):
 				raise ValueError(
 					f"star_spread_multiplet_ev has shape {_mp.shape}, "
 					f"expected ({nbands},) — one entry per written band.")
-			# NAMED "star_spread_multiplet_ev*", NOT "star_spread_ev_*_multiplet".
-			# "# star_spread_ev" is already a PREFIX of
-			# "# star_spread_ev_per_band", and any reader that counts rows by
-			# prefix -- tests/test_eqp_kpoint_basis.py does -- breaks the
-			# moment a third key extends that stem.  Measured: the first
-			# spelling of this row did exactly that.  A new header key must
-			# not extend an existing one.
 			f.write(f"# star_spread_multiplet_ev {float(_mp.max()):.9e}\n")
 			f.write("# star_spread_multiplet_ev_per_band "
 			        + " ".join(f"{float(v):.9e}" for v in _mp) + "\n")
 		for k in range(nk):
-			f.write(f"\nk-point {k}:\n")
-			f.write(f"# kcrys {kpts[k, 0]:15.9f}{kpts[k, 1]:15.9f}"
-			        f"{kpts[k, 2]:15.9f}\n")
-			f.write("-" * 100 + "\n")
+			_write_kpoint_block_header(f, k, kpts, rule_width=100)
 			for n in range(nbands):
 				sx_re = float(np.real(sx_diag[k, n]))
 				sx_im = float(np.imag(sx_diag[k, n]))
-				line = f"n={n:<3} {sx_label}={sx_re:>12.6f}"
-				line += _im(sx_im, sx_cplx)
-
+				line = f"n={n:<3} {sx_label}={sx_re:>12.6f}" + _im(sx_im, sx_cplx)
 				if coh_diag is not None:
 					coh_re = float(np.real(coh_diag[k, n]))
 					coh_im = float(np.imag(coh_diag[k, n]))
-					line += f"  {corr_label}={coh_re:>12.6f}"
-					line += _im(coh_im, coh_cplx)
-					# Total COHSEX
 					total_re = sx_re + coh_re
 					total_im = sx_im + coh_im
-					line += f"  {total_label}={total_re:>12.6f}"
-					line += _im(total_im, tot_cplx)
-
+					line += (f"  {corr_label}={coh_re:>12.6f}" + _im(coh_im, coh_cplx)
+					         + f"  {total_label}={total_re:>12.6f}" + _im(total_im, tot_cplx))
 				if lorentz_diag is not None:
-					# Stable public order follows the requested names, while the
-					# internal sector order remains CC, CT+TC, TT.  The old total's
-					# six-decimal spelling is a compatibility contract.  Quantize the
-					# two independently computed current sectors to that same public
-					# precision, then spell CC as the residual, so parsing the text
-					# preserves sigCC+sigTT+sigCT=total below 1e-9 eV without moving
-					# or respelling any incumbent column.
 					display_re = [
 						float(f"{float(np.real(lorentz_diag[s, k, n])):.6f}")
 						for s in range(3)]
 					display_re[0] = (
 						float(f"{total_re:.6f}") - display_re[1] - display_re[2])
-					for label, sector in (("sigCC", 0), ("sigTT", 2),
-					                      ("sigCT", 1)):
+					for label, sector in (("sigCC", 0), ("sigTT", 2), ("sigCT", 1)):
 						value = lorentz_diag[sector, k, n]
-						line += f"  {label}={display_re[sector]:>12.6f}"
-						line += _im(float(np.imag(value)),
-						            lorentz_cplx[sector])
-
+						line += (f"  {label}={display_re[sector]:>12.6f}"
+						         + _im(float(np.imag(value)), lorentz_cplx[sector]))
 				if odd_diag is not None:
 					value = odd_diag[k, n]
-					line += f"  sigC_odd={float(np.real(value)):>12.6f}"
-					line += _im(float(np.imag(value)), odd_cplx)
-
+					line += f"  sigC_odd={float(np.real(value)):>12.6f}" + _im(float(np.imag(value)), odd_cplx)
 				if hv_diag is not None:
 					hv_re = float(np.real(hv_diag[k, n]))
 					hv_im = float(np.imag(hv_diag[k, n]))
-					line += f"  {hartree_label}={hv_re:>12.6f}"
-					# Padded on the real branch too — it was NOT before, so
-					# the trailing Eo= column moved row to row.
-					line += _im(hv_im, hv_cplx)
-
-				# Trailing Eo= column (mean-field energy) — appended last so
-				# existing sigSX/sigCOH/sigTOT/VH parsers are unaffected.
+					line += f"  {hartree_label}={hv_re:>12.6f}" + _im(hv_im, hv_cplx)
 				if energies_dft_ev is not None:
 					line += f"  Eo={float(energies_dft_ev[k, n]):>12.6f}"
-
 				if z_diag is not None:
 					line += f"  Z={float(z_diag[k, n]):>12.6f}"
-
-				# Last, so every existing column keeps its position.
 				if raw_diag is not None:
 					value = raw_diag[k, n]
-					line += f"  sigC_raw={float(np.real(value)):>12.6f}"
-					line += _im(float(np.imag(value)), raw_cplx)
+					line += f"  sigC_raw={float(np.real(value)):>12.6f}" + _im(float(np.imag(value)), raw_cplx)
 				if eqp_raw is not None:
-					# eqp0.dat's precision, so the columns compare exactly.
 					line += (f"  eqp0_raw={eqp_raw[0][k, n]:>15.9f}"
 					         f"  eqp1_raw={eqp_raw[1][k, n]:>15.9f}")
-
 				f.write(line + "\n")
 
 
@@ -720,55 +562,21 @@ def write_eqp_g0w0(
 	*,
 	kpoints_crys,
 ):
-	"""Write E_DFT next to diagonal (H0 + Sigma_xc(E_DFT)) for G0W0 comparisons.
-
-	Parameters
-	----------
-	eqp_path : str
-		Output file path.
-	energies_dft_ev : array (nk, nb)
-		DFT eigenvalues in eV.
-	g0w0_diag_ev : array (nk, nb)
-		Diagonal matrix elements of (kin_ion + V_H + Sigma_xc(E_DFT)) in eV.
-	kpoints_crys : array (nk, 3)
-		Crystal coordinates, one row per energy row.  REQUIRED and
-		length-checked, for the reason spelled out in the k-BASIS note
-		of :func:`write_sigma_to_file` — this file has the same
-		``k-point N:`` block layout and was paired by position by the
-		same downstream scripts.  On the irreducible wedge, like every
-		other text file ``gw_output.write_results`` emits; its one
-		former full-BZ consumer was the out-of-tree
-		``make_eqp_htformat.py``, whose whole job was pre-unfolding this
-		file for htransform — which now reads the wedge and unfolds
-		through the symmetry service itself.
-	"""
+	"""Write E_DFT next to diagonal (H0 + Sigma_xc(E_DFT)) in eV per k-point block."""
 	energies_dft_ev = np.asarray(energies_dft_ev, dtype=np.float64)
 	g0w0_diag_ev = np.asarray(g0w0_diag_ev, dtype=np.complex128)
 	if energies_dft_ev.shape != g0w0_diag_ev.shape:
 		raise ValueError(
 			f"Shape mismatch for eqp_g0w0: DFT {energies_dft_ev.shape} vs G0W0 {g0w0_diag_ev.shape}"
 		)
-	kpts = np.asarray(kpoints_crys, dtype=np.float64)
-	if kpts.shape != (energies_dft_ev.shape[0], 3):
-		raise ValueError(
-			f"kpoints_crys shape {kpts.shape} does not match the "
-			f"{energies_dft_ev.shape[0]} energy k-rows of eqp_g0w0 — the "
-			f"k-list and the energies are on different k-bases.")
-
-	abs_path = os.path.abspath(eqp_path)
-	dirname = os.path.dirname(abs_path)
-	if dirname:
-		os.makedirs(dirname, exist_ok=True)
-
+	kpts, abs_path = _prepare_text_kpoints_and_path(
+		kpoints_crys, energies_dft_ev.shape[0], eqp_path, "energy k-rows")
 	with open(abs_path, "w") as f:
 		f.write(provenance_header())
 		f.write("# G0W0 diagonal energies (eV)\n")
 		f.write("# columns: band  E_DFT  Re[H0+Sigma_xc(E_DFT)]  Im[H0+Sigma_xc(E_DFT)]\n")
 		for k in range(energies_dft_ev.shape[0]):
-			f.write(f"\nk-point {k}:\n")
-			f.write(f"# kcrys {kpts[k, 0]:15.9f}{kpts[k, 1]:15.9f}"
-			        f"{kpts[k, 2]:15.9f}\n")
-			f.write("-" * 80 + "\n")
+			_write_kpoint_block_header(f, k, kpts, rule_width=80)
 			for n in range(energies_dft_ev.shape[1]):
 				e_dft = float(energies_dft_ev[k, n])
 				val = complex(g0w0_diag_ev[k, n])
@@ -785,38 +593,7 @@ def write_sigma_freq_debug_table(
 	kpoints_crys,
 	metadata: dict[str, str] | None = None,
 ) -> str:
-	"""Write a per-(k, n) decomposition table.
-
-	``kpoints_crys`` is (nk, 3) crystal coordinates, REQUIRED and
-	length-checked against the columns, and written as a ``# kcrys`` line
-	under each ``k-point N:`` header — the same rule the other two text
-	writers in this module follow, for the same reason.  This file carries
-	``k`` as a DATA COLUMN, which makes it look self-describing and is
-	exactly the trap: that integer is a position in whatever array the
-	caller passed, and pairing it against another code's k-order by value
-	is the mistake that produced 291 meV and 600 meV phantom
-	disagreements elsewhere in this tree.  The coordinate is the join key;
-	the integer is not.
-
-	Each entry in ``columns`` is a ``(name, array)`` pair, where ``array``
-	has shape ``(nk, nb)`` and is real or complex.  Real arrays produce one
-	column; complex arrays produce two adjacent ``Re/Im`` sub-columns.  All
-	values are assumed to already be in eV — the caller does the Ry→eV
-	conversion at the seam (consistent with the rule "internals in Ry, eV
-	only at print").
-
-	Optional ``metadata`` is written into this same canonical receipt as stable
-	``# metadata key=value`` lines.  Keys and values must each be single-line;
-	the caller owns their semantics and authentication.
-
-	The first row is a comment header naming all columns; subsequent rows
-	are tab-separated numerical values, one per ``(k, n)`` pair, with k
-	and n as the leading two integer columns.
-
-	Returns
-	-------
-	The absolute path written.
-	"""
+	"""Write a per-(k, n) tab-separated decomposition table (eV) with ``# kcrys`` headers."""
 	if not columns:
 		raise ValueError("write_sigma_freq_debug_table: ``columns`` is empty.")
 	metadata = {} if metadata is None else dict(metadata)
@@ -833,14 +610,9 @@ def write_sigma_freq_debug_table(
 		if arr.shape != (nk, nb):
 			raise ValueError(
 				f"column {name!r}: shape {arr.shape} != ({nk}, {nb})")
-	kpts = np.asarray(kpoints_crys, dtype=np.float64)
-	if kpts.shape != (nk, 3):
-		raise ValueError(
-			f"kpoints_crys shape {kpts.shape} does not match the {nk} k-rows "
-			f"of {os.path.basename(str(filepath))} — the k-list and the "
-			f"columns are on different k-bases.")
+	kpts, abs_path = _prepare_text_kpoints_and_path(
+		kpoints_crys, nk, filepath, "k-rows")
 
-	# Column header — Re/Im split for complex arrays.
 	header = ["k", "n"]
 	for name, arr in arrays:
 		if np.iscomplexobj(arr):
@@ -848,24 +620,11 @@ def write_sigma_freq_debug_table(
 		else:
 			header.append(name)
 
-	abs_path = os.path.abspath(filepath)
-	dirname = os.path.dirname(abs_path)
-	if dirname:
-		os.makedirs(dirname, exist_ok=True)
-
 	col_w = 16
 
-	def _hdr(name: str) -> str:
-		return f"{name:<{col_w}s}"
-
 	def _val(x) -> str:
-		if isinstance(x, complex) or np.iscomplexobj(x):
-			# Should never reach here — complex columns are split above.
-			x = float(np.real(x))
-		fx = float(x)
-		if np.isnan(fx):
-			return f"{'nan':>{col_w}s}"
-		return f"{fx:>+{col_w}.6f}"
+		fx = float(np.real(x)) if (isinstance(x, complex) or np.iscomplexobj(x)) else float(x)
+		return f"{'nan':>{col_w}s}" if np.isnan(fx) else f"{fx:>+{col_w}.6f}"
 
 	with open(abs_path, "w") as f:
 		f.write(provenance_header())
@@ -875,120 +634,23 @@ def write_sigma_freq_debug_table(
 		)
 		for key in sorted(metadata):
 			f.write(f"# metadata {key}={metadata[key]}\n")
-		f.write("# " + "\t".join(_hdr(h) for h in header) + "\n")
+		f.write("# " + "\t".join(f"{h:<{col_w}s}" for h in header) + "\n")
 		for ik in range(nk):
-			f.write(f"\nk-point {ik}:\n")
-			f.write(f"# kcrys {kpts[ik, 0]:15.9f}{kpts[ik, 1]:15.9f}"
-			        f"{kpts[ik, 2]:15.9f}\n")
+			_write_kpoint_block_header(f, ik, kpts)
 			for ib in range(nb):
 				row = [f"{ik:>{col_w}d}", f"{ib:>{col_w}d}"]
-				for name, arr in arrays:
+				for _, arr in arrays:
 					v = arr[ik, ib]
 					if np.iscomplexobj(arr):
 						row += [_val(v.real), _val(v.imag)]
 					else:
 						row.append(_val(v))
 				f.write("\t".join(row) + "\n")
-
 	return abs_path
 
 
-# ===========================================================================
-# HOW sigma_mnk.h5 STORES ITS k AXIS — the SELECTION, and what it is not
-# ===========================================================================
-# This file can store its k axis on the irreducible wedge, and the way it
-# does so is a SELECTION of rows that were already accumulated: the Σ sweep
-# runs at every full-BZ k exactly as before, the cube is completed, the
-# kernel exits, and only then does the writer keep one row per star and drop
-# the rest.  Nothing is reconstructed, nothing is substituted, and the rows
-# that survive are bit-for-bit the rows the full-BZ file held.
-#
-# THAT IS NOT THE THING THIS FILE REFUSED, and the distinction is the whole
-# design.  What was refused — and stays refused — is storing the wedge and
-# REBUILDING the other nk−nrk rows from it on read.  ``gw.sc_iteration``
-# performs the extraction at its one map-output seam.  Every full-BZ k is an
-# INDEPENDENT evaluation, so an unfold would replace nk−nrk
-# measurements with reconstructions, and on a deck whose quadrature is not
-# orbit-closed those reconstructions are wrong by the amounts below.  No
-# reader in this module unfolds; a consumer that wants full-BZ Σ rows must
-# get them from a run, not from this file.
-#
-# The reason a selection is nevertheless sound is that nothing downstream
-# consumes the dropped rows.  EQP consumption (kin_ion + live V_H + Σ^xc)
-# is already k_irr-side, and the static Hermitianization now happens on the
-# selected rows only, so the extraction removes payload that had no reader.
-#
-# WHAT THE DROPPED ROWS USED TO LET YOU MEASURE, and where it went.  Because
-# the star relation is the metric the whole orbit-closure program is priced
-# in (SPEC_qirr_restart_tensors §2a: Σ star spread 16.884 → 0.743 meV, a 23x
-# gain, against +4.4 meV on BSE at fixed rank), an artifact that no longer
-# carries the star members cannot be measured for it afterwards.  So the
-# measurement runs before selection: at WRITE time for one-shot results, via
-# :func:`sigma_star_spread_stats`, and inside the SC map before its retained
-# output seam.  An SC terminal write receives only the retained star wedge,
-# so it omits the unrecoverable per-dataset spread attrs rather than unfolding
-# and stamping a manufactured zero.
-#
-# THE NUMBERS, and what they turned out to be.  Measured on
-# ``tests/regression/cohsex_debug/sigma_mnk.h5`` (nk 9, nrk 3 — a 3.00x
-# reduction on this deck, not the 8x a Si 4³/48-op deck would suggest),
-# residual of ``unfold(select(A))`` against ``A``:
-#
-#     dataset                worst element   Re-diag spread   after degen-avg
-#     hartree_kij_ev            113.08 eV         61.51 eV         56.76 eV
-#     sigma_total_kij_ev        105.27 eV         59.53 eV         54.75 eV
-#     sigma_sx_kij_ev             8.89 eV          1.21 eV          1.16 eV
-#     sigma_xc_qsgw_kij_ev        7.28 eV          4.30 eV          4.20 eV
-#     sigma_c_kij_ev              1.43 eV          0.98 eV          0.97 eV
-#
-# The 113.08 eV was investigated before the extraction was written, on the
-# owner's instruction, because a number that large usually means the Σ
-# procedure did something wrong.  It did not, and the answer is in two
-# halves.
-#
-# HALF ONE: the raw metric can read enormous from gauge alone.  ⟨mk|O|nk⟩
-# is not a physical quantity when m and n are degenerate — the diagonaliser
-# picks a basis inside each manifold independently at every k.  ``kin_ion``,
-# built on the exact FFT grid with no ISDF quadrature anywhere in its path,
-# is the control: it reads 2.861e-01 relative and 7.78 Ry on its worst
-# element under this metric, and 6.4e-13 under one the gauge cannot move.
-# The 113.08 eV element itself sits at (k, m, n) = (8, 0, 6), OFF-DIAGONAL,
-# stored −52.7533+20.3097i against an unfold of +52.7210−20.4598i: the
-# magnitudes are 56.5278 and 56.5518, agreeing to 4 parts in 10⁴, with the
-# phase inverted, and band 0 lies in a manifold of multiplicity 2.  A 56 eV
-# element reports 113 eV the moment the sign convention differs.
-#
-# HALF TWO: what is left after the gauge is removed is real, and it is this
-# fixture's quadrature.  Degeneracy-averaging the Hartree diagonal takes its
-# star spread only from 61.51 eV to 56.76 eV — 7.7 % was gauge.
-# ``verify_centroid_orbit_closure`` on this deck's own
-# ``centroids_frac_60.txt`` returns the identity op at exactly 0.0000 and
-# all eleven genuine rotations at 0.166 … 0.276, and the Σ spread has the
-# same signature: relations needing a rotation break at 8e-02 … 3e-01
-# gauge-blind, relations needing none hold at 1.1e-04 (hartree) and 2.6e-04
-# (sigma_sx).  Cause and effect line up op by op.
-#
-# NONE OF WHICH THE SELECTION TOUCHES.  A run whose quadrature is not
-# orbit-closed has a Σ that differs across a star, and that was true of the
-# full-BZ file too; the extraction neither creates the disagreement nor
-# hides it, because the stamped stats report it on every run.  What the
-# extraction does mean is that the file no longer offers a CHOICE of which
-# star member to believe — it keeps the first, which is the row every
-# k_irr-side consumer was already reading.
-#
-# CORRECTED WHILE MEASURING.  ``sigma_total_kij_ev`` reproduces
-# ``c + sx[None] + h[None]`` on that fixture to max|Δ| 4.3511e-05 eV, and
-# this block used to attribute the gap to an unpinned association order.  It
-# is not that.  All three association orders give BIT-IDENTICALLY the same
-# 4.3511e-05 eV, so reassociation is not what moves it; every one of the four
-# arrays is exactly a float32 value widened into a complex128 container, and
-# 4.3511e-05 against a peak of 384.51 eV is 1.13e-07 relative, which is
-# float32 epsilon.  The fixture is a single-precision artifact.  Pinning the
-# association would not have made it exact — and the writer's two paths
-# already share one association order by construction, ``(c + sx) + h``, in
-# both the replicated derivation below and ``gw.ppm_pipeline``'s sharded
-# one.  What was missing was a gate saying so, and
-# ``tests/test_sigma_kirr_extraction.py`` is now it.
+# sigma_mnk.h5 stores k on the irreducible star wedge by pure row selection
+# (measured for star spread before dropping rows; no reconstruction on read).
 
 
 def star_select_k_irr(values, rows_to_keep, *, k_axis=0):
@@ -1256,7 +918,7 @@ def _sigma_star_spread_stats_sharded(
 	"""Zero-gather 2D ``shard_map`` star-spread statistics for ``P(..., 'x', 'y')`` arrays."""
 	import jax
 	from jax.sharding import NamedSharding, PartitionSpec as P
-	from common.collectives import device_put_process_local
+	from common.collectives import device_put_process_local_cached
 	from ffi import _services
 	_services.ensure_on_path()
 	import symmetry_maps
@@ -1297,10 +959,10 @@ def _sigma_star_spread_stats_sharded(
 	fn = _get_star_spread_kernel(mesh, ndim, on_shell_pair, n_keep)
 	raw_d, diag_d, sq_d, tr_d = fn(
 		values,
-		device_put_process_local(parent_k, rep1),
-		device_put_process_local(conj_flag, rep1),
-		device_put_process_local(compact, rep1),
-		device_put_process_local(np.asarray(w_idx, dtype=np.int32), rep0),
+		device_put_process_local_cached(np.ascontiguousarray(parent_k), rep1),
+		device_put_process_local_cached(np.ascontiguousarray(conj_flag), rep1),
+		device_put_process_local_cached(np.ascontiguousarray(compact), rep1),
+		device_put_process_local_cached(np.asarray(w_idx, dtype=np.int32), rep0),
 	)
 	raw_h, diag_h, sq_h, tr_h = jax.device_get((raw_d, diag_d, sq_d, tr_d))
 	frob_k = np.sqrt(np.maximum(np.asarray(sq_h, dtype=np.float64), 0.0))
@@ -2191,27 +1853,27 @@ def write_sigma_omega_h5(
 		at.update(extrap_attrs)
 		ds_manifest.append((name, tuple(arr.shape), np.complex128, at, arr, "slab"))
 
+	# Build the shared small-dataset manifest once for both compact h5py and SlabIO.
+	meta_datasets: list[tuple[str, np.ndarray]] = [
+		(EQP_ASSEMBLY_EXPECTED_DATASET, np.asarray(receipt_schema, dtype=np.int32)),
+		((OMEGA_DATASET, np.asarray(omega_ev, dtype=np.float64)) if on_shell is None
+		 else (SIGMA_EVALUATION_ATTR, np.asarray(b"on_shell"))),
+	]
+	if star is not None:
+		meta_datasets.append((IRR_IDX_DATASET, np.asarray(compact_irr, dtype=np.int32)))
+		meta_datasets.append((SYM_IDX_DATASET, np.asarray(sym_idx_k, dtype=np.int32)))
+
+		class _AttrCollector:
+			def write_attr(self, k, v):
+				meta_datasets.append((k, v))
+
+		queue_star_kpoints(
+			_AttrCollector(), kpoints, n_rows=int(np.max(compact_irr)) + 1,
+			nk_full=int(np.asarray(compact_irr).size), where="write_sigma_omega_h5")
+
 	if _compact_on_shell:
 		from common.collectives import rank0_atomic_file_transaction
 		from .commit_state import assert_committed, prestripe_new_file, set_commit_state
-		from .kin_ion import KPOINTS_FULL_DATASET, KPOINTS_STORED_DATASET
-
-		kpts_pair = None
-		if star is not None:
-			if kpoints is None:
-				raise ValueError(
-					"write_sigma_omega_h5: star tables given without their k lists; pass "
-					"kpoints=file_io.kin_ion.star_wedge_kpoints(sym).")
-			n_rows_k = int(np.max(compact_irr)) + 1
-			nk_full_k = int(np.asarray(compact_irr).size)
-			stored_k, full_k = (np.asarray(a, dtype=np.float64) for a in kpoints)
-			if stored_k.shape != (n_rows_k, 3) or full_k.shape != (nk_full_k, 3):
-				raise ValueError(
-					f"write_sigma_omega_h5: k lists {stored_k.shape} / {full_k.shape} do not "
-					f"match the {n_rows_k} stored rows and {nk_full_k} full-BZ rows of "
-					"the star tables; pass file_io.kin_ion.star_wedge_kpoints(sym) "
-					"of the same SymMaps as the tables.")
-			kpts_pair = (stored_k, full_k)
 
 		def _write_compact(staging):
 			est_bytes = sum(int(np.prod(sh)) * int(np.dtype(dt).itemsize)
@@ -2220,23 +1882,10 @@ def write_sigma_omega_h5(
 				prestripe_new_file(staging, expected_bytes=est_bytes)
 			with open_scope(staging, STACK_H5PY, "w", where="write_sigma_omega_h5_compact"):
 				with h5py.File(staging, "w") as h5:
-					if _run_ids:
-						for key, val in _run_ids.items():
-							h5.attrs[key] = val
-					h5.create_dataset(
-						EQP_ASSEMBLY_EXPECTED_DATASET,
-						data=np.asarray(receipt_schema, dtype=np.int32))
-					h5.create_dataset(
-						SIGMA_EVALUATION_ATTR, data=np.asarray(b"on_shell"))
-					if star is not None:
-						h5.create_dataset(
-							IRR_IDX_DATASET,
-							data=np.asarray(compact_irr, dtype=np.int32))
-						h5.create_dataset(
-							SYM_IDX_DATASET,
-							data=np.asarray(sym_idx_k, dtype=np.int32))
-						h5.create_dataset(KPOINTS_STORED_DATASET, data=kpts_pair[0])
-						h5.create_dataset(KPOINTS_FULL_DATASET, data=kpts_pair[1])
+					for key, val in (_run_ids or {}).items():
+						h5.attrs[key] = val
+					for name, data in meta_datasets:
+						h5.create_dataset(name, data=data)
 					for name, shape, dtype, attrs, arr, _ in ds_manifest:
 						host_arr = np.asarray(arr, dtype=dtype)
 						if host_arr.shape != shape:
@@ -2263,29 +1912,12 @@ def write_sigma_omega_h5(
 		return abs_path
 
 	with SlabIO(abs_path, mode="w", mesh=mesh) as io:
-		# Run-level identities (the bispinor carrier, the transverse terms),
-		# as in the text headers: ROOT ATTRIBUTES.
 		if _run_ids:
 			io.stamp_dataset_attrs("/", _run_ids)
-		io.write_attr(
-			EQP_ASSEMBLY_EXPECTED_DATASET,
-			np.asarray(receipt_schema, dtype=np.int32),
-		)
-		if on_shell is None:
-			io.write_attr("omega_ev", np.asarray(omega_ev, dtype=np.float64))
-		else:
-			io.write_attr(SIGMA_EVALUATION_ATTR, np.asarray(b"on_shell"))
+		for name, data in meta_datasets:
+			io.write_attr(name, data)
 		if axis_extra_attrs:
 			io.stamp_dataset_attrs(axis_name, axis_extra_attrs)
-		if star is not None:
-			io.write_attr(IRR_IDX_DATASET,
-				np.asarray(compact_irr, dtype=np.int32))
-			io.write_attr(SYM_IDX_DATASET,
-				np.asarray(sym_idx_k, dtype=np.int32))
-			queue_star_kpoints(
-				io, kpoints, n_rows=int(np.max(compact_irr)) + 1,
-				nk_full=np.asarray(compact_irr).size,
-				where="write_sigma_omega_h5")
 		# Batch ALL create_dataset calls BEFORE ANY write_slab call (10 drains -> 1).
 		for name, shape, dtype, attrs, _, _ in ds_manifest:
 			io.create_dataset(name, shape=shape, dtype=dtype, attrs=attrs)
@@ -2299,21 +1931,8 @@ def write_sigma_omega_h5(
 	return abs_path
 
 
-
-
-
-
-
-
-
-
-
-
 def _raw_operator_stamp_errors(h5):
 	"""Return ``(present, bad)`` for the exact raw-operator contract."""
-	def _text(value):
-		return value.decode("utf-8") if isinstance(value, bytes) else str(value)
-
 	present = [name for name in SIGMA_RAW_OPERATOR_DATASETS if name in h5]
 	bad = []
 	for name in present:
@@ -2322,7 +1941,7 @@ def _raw_operator_stamp_errors(h5):
 			version = int(attrs.get(SIGMA_OPERATOR_STATE_VERSION_ATTR, -1))
 		except (TypeError, ValueError):
 			version = -1
-		if (_text(attrs.get(SIGMA_OPERATOR_STATE_ATTR, "missing"))
+		if (_decode_attr_str(attrs.get(SIGMA_OPERATOR_STATE_ATTR, "missing"))
 				!= SIGMA_OPERATOR_STATE_RAW
 				or version != SIGMA_OPERATOR_STATE_VERSION):
 			bad.append(name)
@@ -2331,9 +1950,6 @@ def _raw_operator_stamp_errors(h5):
 
 def _validate_raw_direct_component_contract(h5, *, required):
 	"""Validate the additive raw Hdir/V_H/H_T layout without loading cubes."""
-	def _text(value):
-		return value.decode("utf-8") if isinstance(value, bytes) else str(value)
-
 	names = ("hartree_kij_ev",) + SIGMA_DIRECT_COMPONENT_DATASETS
 	companions = tuple(
 		name for name in SIGMA_DIRECT_COMPONENT_DATASETS if name in h5)
@@ -2350,11 +1966,11 @@ def _validate_raw_direct_component_contract(h5, *, required):
 			f"raw Hdir/V_H/H_T shapes disagree: {shapes}.")
 	for name in names:
 		attrs = h5[name].attrs
-		if (_text(attrs.get(DIRECT_FIELD_SUM_RULE_ATTR, "missing"))
+		if (_decode_attr_str(attrs.get(DIRECT_FIELD_SUM_RULE_ATTR, "missing"))
 				!= DIRECT_FIELD_SUM_RULE
 				or not (bool(attrs.get(DIRECT_FIELD_SUM_FULL_BZ_ATTR, False))
 					or (bool(attrs.get(DIRECT_FIELD_SUM_STAR_WEDGE_ATTR, False))
-						and _text(attrs.get(K_STORAGE_ATTR, "")) == K_STORAGE_IBZ))
+						and _decode_attr_str(attrs.get(K_STORAGE_ATTR, "")) == K_STORAGE_IBZ))
 				or not bool(attrs.get(DIRECT_FIELD_SUM_FILE_WEDGE_ATTR, False))):
 			raise ValueError(
 				f"{name} lacks the authenticated input/file-wedge "
@@ -2621,74 +2237,26 @@ def append_eqp_assembly_receipt_h5(
 
 
 
-# ===========================================================================
-# THE OPT-IN PLOTTING PAYLOAD — the QSGW Σ_xc cube and the QP ladders
-# ===========================================================================
-# These four datasets had NO PRODUCER between 2026-04-11 (``Rewrite
-# QP/output section``, which deleted the block that wrote them together
-# with a pile of genuinely dead code) and this commit; they survived only
-# in ``tests/regression/cohsex_debug/sigma_mnk.h5``, which is why the
-# k_irr landing found their names in :data:`SIGMA_K_AXIS` with nothing on
-# the other end.  The owner's ruling restores them: gated by the deck,
-# default off, "a lot of people will want to plot that".
-#
-# WHY AN APPEND AND NOT A LONGER ``write_sigma_omega_h5`` SIGNATURE.  On
-# the one-shot path the file is written INSIDE
-# ``gw.ppm_pipeline.compute_ppm_sigma_pipeline`` (its step 5), and the
-# QSGW cube does not exist yet at that moment — ``build_qsgw_sigma_xc``
-# runs after the pipeline returns, in ``gw.sigma_dispatch``.  The QP
-# ladders are later still: two of the three need ``kin_ion``, which the Σ
-# dispatch never sees.  Widening the writer's signature would mean
-# holding the whole ω-cube back until the last of its companions existed,
-# which is the opposite of what the single-write consolidation bought.
-# So each producer writes at its own seam, and they all come through here.
-#
-# THE FILE, NOT THE CALLER, DECIDES THE k SET.  This function reads its
-# own storage from the cube datasets already in it (via
-# ``kin_ion.read_star_map``) instead of taking a ``star`` argument.  That
-# is not tidiness: a caller-supplied triple that disagreed with the file
-# would produce a HETEROGENEOUS artifact — some datasets on the wedge and
-# some on the full BZ, all of them shaped plausibly — and no reader in the
-# tree checks across datasets.  Reading the file also means every refusal
-# ``read_star_map`` already owns (a truncated slab, tables of the wrong
-# length, an unknown version, a storage value that is neither legal one)
-# guards the append too, with no second copy of any of them here.
+def _read_sigma_append_meta(h5, abs_path: str, where: str):
+	"""Inspect an open ``sigma_mnk.h5`` to learn its cube geometry and star map."""
+	present = [n for n in SIGMA_CUBE_DATASETS if n in h5]
+	if not present:
+		raise ValueError(
+			f"{where}: {os.path.basename(abs_path)} holds none of "
+			f"{list(SIGMA_CUBE_DATASETS)}, so it is not a sigma_mnk.h5.")
+	ref = present[0]
+	ref_shape = tuple(int(v) for v in h5[ref].shape)
+	nk_stored = int(ref_shape[SIGMA_K_AXIS[ref]])
+	omega_ev = np.asarray(h5["omega_ev"][()]) if "omega_ev" in h5 else None
+	star = _read_star_map_from_handle(
+		h5, ref, k_axis=SIGMA_K_AXIS[ref], path=abs_path)
+	return ref, ref_shape, nk_stored, omega_ev, star
 
 
 def append_qsgw_datasets_h5(
 	filepath, payload, *, star_already_selected=False, print_fn=None,
 ):
-	"""Add the QSGW / QP-ladder datasets to an existing ``sigma_mnk.h5``.
-
-	Parameters
-	----------
-	filepath
-		An existing ``sigma_mnk.h5``.  This function never CREATES one:
-		the datasets describe a Σ that file already holds, and a file with
-		only the appendix in it would answer ``sigma_c_kij_ev`` with a
-		``KeyError`` where today's consumers get an honest
-		``FileNotFoundError``.
-	payload
-		``name → array`` for any subset of :data:`QSGW_PLOT_DATASETS`.
-		Arrays ordinarily arrive on the full BZ.  With
-		``star_already_selected=True`` they arrive on the SC map's retained
-		star wedge and are stamped without a second selection.  A ``None``
-		value is skipped, which is how a mode that did not build a quantity
-		says so.
-	print_fn
-		Rank-0 print.  Gets the spread lines and one summary naming every
-		dataset written.
-
-	Returns the list of dataset names actually written.
-
-	CALL THIS ON RANK 0 ONLY, with a barrier after — h5py is a
-	single-writer library and every array here is replicated (the QSGW
-	cube is forced replicated by ``qsgw_utils.build_qsgw_sigma_xc``'s
-	final ``with_sharding_constraint``; the ladders are host eigenvalues).
-	There is no sharded slab to write, so ``SlabIO``'s collective
-	transport would buy nothing and would make the write impossible on any
-	box without ``liblorrax_ffi``.
-	"""
+	"""Add the QSGW / QP-ladder datasets to an existing ``sigma_mnk.h5`` (rank 0)."""
 	abs_path = os.path.abspath(filepath)
 	if not os.path.isfile(abs_path):
 		raise FileNotFoundError(
@@ -2701,26 +2269,11 @@ def append_qsgw_datasets_h5(
 	if not payload:
 		return []
 
-	# Single open in r+: learn k storage, validate, and append without a second Lustre open/close.
 	written = []
 	with open_h5_settled(abs_path, "r+") as h5:
-		present = [n for n in SIGMA_CUBE_DATASETS if n in h5]
-		if not present:
-			raise ValueError(
-				f"append_qsgw_datasets_h5: {os.path.basename(abs_path)} holds "
-				f"none of {list(SIGMA_CUBE_DATASETS)}, so it is not a "
-				f"sigma_mnk.h5 and its k storage cannot be read off it.  "
-				f"Refusing to append rather than guessing the k axis.")
-		ref = present[0]
-		omega_ev = (np.asarray(h5["omega_ev"][()])
-		            if "omega_ev" in h5 else None)
-		nk_stored = int(h5[ref].shape[SIGMA_K_AXIS[ref]])
-		star = _read_star_map_from_handle(
-			h5, ref, k_axis=SIGMA_K_AXIS[ref], path=abs_path)
+		ref, _, nk_stored, omega_ev, star = _read_sigma_append_meta(
+			h5, abs_path, "append_qsgw_datasets_h5")
 		nk_full = int(np.asarray(star[0]).size) if star is not None else nk_stored
-
-		# Same ordering as the creating writer, same function: measure on the
-		# complete arrays, then drop.
 		payload, attrs_for, _, _ = extract_and_stamp_k_irr(
 			payload, star, omega_ev=omega_ev, nk_full=nk_full,
 			on_shell_pairs=None if omega_ev is None else (),
@@ -2734,15 +2287,11 @@ def append_qsgw_datasets_h5(
 						f"but {os.path.basename(abs_path)} stores {nk_stored} on "
 						f"the full BZ ({ref}).  Appending a dataset on a "
 						f"different k set would make one file mean two things.")
-
 		for name in QSGW_PLOT_DATASETS:
 			if name not in payload:
 				continue
 			arr = np.asarray(payload[name])
-			arr = arr.astype(np.complex128 if np.iscomplexobj(arr)
-			                 else np.float64)
-			# Rewritten, not merged: a rerun in the same directory must
-			# leave the stamp and the values describing THIS run.
+			arr = arr.astype(np.complex128 if np.iscomplexobj(arr) else np.float64)
 			if name in h5:
 				del h5[name]
 			ds = h5.create_dataset(name, data=arr)
@@ -2767,12 +2316,7 @@ def append_qsgw_cube_slab_h5(
 	star_already_selected=False,
 	print_fn=None,
 ):
-	"""Collectively append a ``P(None,'x','y')``-sharded QSGW cube via ``SlabIO``.
-
-	Preserves exact parity with :func:`append_qsgw_datasets_h5` (same k-star
-	extraction, same dataset attrs, same logical band crop) without ever
-	gathering the ``(nk, nb, nb)`` cube onto rank 0.  COLLECTIVE over ``mesh``.
-	"""
+	"""Collectively append a ``P(None,'x','y')``-sharded QSGW cube via ``SlabIO``."""
 	import jax
 	import jax.numpy as jnp
 	from .commit_state import rank0_read_payload
@@ -2791,22 +2335,11 @@ def append_qsgw_cube_slab_h5(
 			raise FileNotFoundError(
 				f"append_qsgw_cube_slab_h5: {abs_path} does not exist.")
 		with open_h5_settled(abs_path, "r+") as h5:
-			present = [n for n in SIGMA_CUBE_DATASETS if n in h5]
-			if not present:
-				raise ValueError(
-					f"append_qsgw_cube_slab_h5: {os.path.basename(abs_path)} holds "
-					f"none of {list(SIGMA_CUBE_DATASETS)}.")
-			ref = present[0]
-			ref_shape = tuple(int(v) for v in h5[ref].shape)
-			nk_stored = int(ref_shape[SIGMA_K_AXIS[ref]])
-			nb_r, nb_c = int(ref_shape[-2]), int(ref_shape[-1])
-			omega_ev = (np.asarray(h5["omega_ev"][()])
-			            if "omega_ev" in h5 else None)
-			star = _read_star_map_from_handle(
-				h5, ref, k_axis=SIGMA_K_AXIS[ref], path=abs_path)
+			_, ref_shape, nk_stored, omega_ev, star = _read_sigma_append_meta(
+				h5, abs_path, "append_qsgw_cube_slab_h5")
 			if name in h5:
 				del h5[name]
-		return nk_stored, nb_r, nb_c, omega_ev, star
+		return nk_stored, int(ref_shape[-2]), int(ref_shape[-1]), omega_ev, star
 
 	nk_stored, nb_r, nb_c, omega_ev, star = rank0_read_payload(
 		abs_path, stage="append_qsgw_cube_slab_meta", read=_prep_meta, mesh=mesh)

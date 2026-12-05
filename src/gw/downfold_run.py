@@ -71,9 +71,12 @@ from file_io import (
     parse_coulomb_policy,
     read_coulomb_policy_from_h5,
     write_head_scalars_to_h5,
-    write_restart_state_to_h5,
 )
-from file_io.restart_bundle import read_downfold_inputs, read_interaction_orbits
+from file_io.restart_bundle import (
+    read_downfold_inputs,
+    read_interaction_orbits,
+    write_restart_bundle_v3,
+)
 from file_io.wfn_basis import centroid_table_md5 as _centroid_table_md5
 from gw.downfold import (
     BandWindow,
@@ -943,16 +946,15 @@ def _write_small_bundle(cfg, geom, small, g0_S, enk_full, psi_S, keep_idx,
     # silent-disagreement bug of exactly the class the stamp exists to
     # prevent, so the small bundle carries the parent's policy string rather
     # than an empty one.
-    write_restart_state_to_h5(
+    write_restart_bundle_v3(
         out_file, n_rmu_logical=int(mu_S),
         V_qmunu=small["V_qmunu"], W0_qmunu=small["W0_qmunu"],
         G0_mu_nu=g0_S, enk_full=enk_full,
-        mesh=mesh_xy, mode="w",
+        psi_parent_y=psi_S, parent_k_rows=np.arange(psi_S.shape[0]),
+        psi_layout="axis", mesh=mesh_xy, mode="w",
         qp_state_source_record=read_qp_state_source_provenance(parent_file),
         kgrid=tuple(int(v) for v in geom["kgrid"]),
         band_slices=band_slices, coulomb_policy=policy)
-    from file_io.tagged_arrays import write_parent_wavefunctions
-    write_parent_wavefunctions(out_file, psi_S, n_rmu_logical=int(mu_S), mesh=mesh_xy)
 
     # The _nohead twins, when the parent had them.  Same congruence, same
     # writer; they are read-only opt-ins that nothing in-tree writes, so a
