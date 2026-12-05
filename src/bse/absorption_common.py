@@ -548,14 +548,16 @@ def slice_dipole_to_bse_window(dipole_cart, deltaE, n_occ, n_val, n_cond):
     return d_alpha, de_cv
 
 
-def _deck_wfn_fingerprint(wfn_path):
+def _deck_wfn_fingerprint(wfn_path, *, wfn=None):
     """``wfn_fingerprint`` of the deck WFN (header and bounded samples)."""
     from common.parallel_transport import wfn_fingerprint
+    if wfn is not None:
+        return wfn_fingerprint(wfn)
     from wfn_loader import WfnLoader
     return wfn_fingerprint(WfnLoader(str(wfn_path)))
 
 
-def window_dipoles(data, dipole_file, *, n_occ, wfn_path):
+def window_dipoles(data, dipole_file, *, n_occ, wfn_path, wfn=None):
     """``(d_alpha, de_cv)`` of the BSE window ``data`` solves: THE dipole source.
 
     A ``kgrid_fine`` bundle carries its own (``data["dipoles"]``, built by
@@ -616,7 +618,7 @@ def window_dipoles(data, dipole_file, *, n_occ, wfn_path):
         dipole_path=dipole_file)
     require_dipole_wfn_fingerprint(attrs, dipole_path=dipole_file,
                                    wfn_path=wfn_path,
-                                   want=_deck_wfn_fingerprint(wfn_path))
+                                   want=_deck_wfn_fingerprint(wfn_path, wfn=wfn))
     mesh = data["psi_c_X"].sharding.mesh
     nc, nv = int(data["n_cond"]), int(data["n_val"])
     output_shape = int(data["n_cond_pad"]), int(data["n_val_pad"])
@@ -715,7 +717,7 @@ def lorentzian_broaden(omegas, energies, weights, eta):
     return out
 
 
-def polarization_directions(polarization, wfn_path):
+def polarization_directions(polarization, wfn_path, *, wfn=None):
     """``(directions, labels)``: the light polarizations a spectrum is computed for.
 
     ``polarization`` unset: the three Cartesian axes x, y, z (rows of the
@@ -733,9 +735,11 @@ def polarization_directions(polarization, wfn_path):
     if p.size != 3 or not np.all(np.isfinite(p)) or not np.any(p):
         raise ValueError(f"polarization takes three components p1 p2 p3 along b1 b2 b3, "
                          f"not all zero; got {polarization!r}")
-    import h5py
-    with open_h5_settled(wfn_path, "r") as f:
-        bvec = np.asarray(f["mf_header/crystal/bvec"][()], dtype=np.float64)  # rows b_i
+    if wfn is not None and getattr(wfn, "bvec", None) is not None:
+        bvec = np.asarray(wfn.bvec, dtype=np.float64)
+    else:
+        with open_h5_settled(wfn_path, "r") as f:
+            bvec = np.asarray(f["mf_header/crystal/bvec"][()], dtype=np.float64)  # rows b_i
     e = p @ bvec
     return (e / np.linalg.norm(e))[None, :], ("e",)
 

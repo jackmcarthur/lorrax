@@ -257,36 +257,56 @@ class HeadChannel:
 # The two V arms and the post-solve combine
 # ---------------------------------------------------------------------------
 
+def _extract_v_body_sharded_kernel():
+    """Lazily constructed zero-comm rank-1 head-channel subtract JIT."""
+    import jax
+    import jax.numpy as jnp
+    from functools import partial
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    @partial(jax.jit, static_argnames=("mesh_xy",))
+    def _extract(V_q, g0_x, g0_y, v_head_q, *, mesh_xy):
+        rank1 = (jnp.conj(g0_x)[:, :, None]) * (g0_y[:, None, :])
+        V_body = V_q - v_head_q[:, None, None] * rank1
+        return jax.lax.with_sharding_constraint(
+            V_body, NamedSharding(mesh_xy, P(None, "x", "y")))
+
+    return _extract
+
+
+_EXTRACT_V_BODY_SHARDED = None
+
+
+def extract_V_body_sharded(V_q, g0_x, g0_y, v_head_q, *, mesh_xy):
+    """Zero-comm rank-1 subtract ``V_q - v_head * conj(g0_x) (x) g0_y``."""
+    global _EXTRACT_V_BODY_SHARDED
+    if _EXTRACT_V_BODY_SHARDED is None:
+        _EXTRACT_V_BODY_SHARDED = _extract_v_body_sharded_kernel()
+    return _EXTRACT_V_BODY_SHARDED(V_q, g0_x, g0_y, v_head_q, mesh_xy=mesh_xy)
+
+
 def _rank1_subtract(V_q, g_head, scale_q, mesh_xy):
     """``V_q - scale_q[q] * sum_j conj(g_j) (x) g_j``, one tied slot at a time.
 
-    Delegates the per-column arithmetic to
-    ``head_wing_schur.extract_V_body_sharded``, which is the tested,
-    zero-communication form of exactly this outer product (its HLO is
-    asserted collective-free in ``tests/test_head_wing_schur.py``).  Padding
-    columns are exact zeros, so the loop trip count is a compile-time
-    constant and short-circuiting on the per-q multiplicity would only
-    cost a recompile.
+    Padding columns are exact zeros, so the loop trip count is a compile-time
+    constant and short-circuiting on the per-q multiplicity would only cost a
+    recompile.
     """
     import jax
     import jax.numpy as jnp
     from jax.sharding import NamedSharding, PartitionSpec as P
 
-    from .experimental.head_wing_schur import (G0_X_SPEC, G0_Y_SPEC,
-                                               extract_V_body_sharded)
-
     scale = jnp.asarray(np.asarray(scale_q, dtype=np.float64),
                         dtype=jnp.complex128)
     k = int(g_head.shape[1])
     out = V_q
+    g0_x_sh = NamedSharding(mesh_xy, P(None, "x"))
+    g0_y_sh = NamedSharding(mesh_xy, P(None, "y"))
     for j in range(k):
         col = g_head[:, j, :]
-        g_x = jax.lax.with_sharding_constraint(
-            col, NamedSharding(mesh_xy, G0_X_SPEC))
-        g_y = jax.lax.with_sharding_constraint(
-            col, NamedSharding(mesh_xy, G0_Y_SPEC))
+        g_x = jax.lax.with_sharding_constraint(col, g0_x_sh)
+        g_y = jax.lax.with_sharding_constraint(col, g0_y_sh)
         out = extract_V_body_sharded(out, g_x, g_y, scale, mesh_xy=mesh_xy)
-    del P
     return out
 
 

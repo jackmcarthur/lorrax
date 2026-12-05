@@ -750,7 +750,7 @@ def enforce_trs_pair_gauge(data, mesh_xy):
     return out
 
 
-def _symmetry_tables(input_file: str):
+def _symmetry_tables(input_file: str, *, wfn=None):
     """The ONE canonical ``SymMaps`` object for ``input_file``'s WFN.
 
     Carries the IBZ q-wedge (``q_irr_kgrid_int``) AND the full-BZ unfold tables
@@ -758,16 +758,18 @@ def _symmetry_tables(input_file: str):
     ``symmetry_maps.unfold_isdf_operator``.  Single source: no BSE-side copy of
     the wedge arithmetic — :func:`_symmetry_reduced_q_list` is a projection of
     this, not a second construction."""
+    if wfn is not None:
+        return wfn.symmetry()
     from wfn_loader import WfnLoader
     from .bse_io import _parse_wfn_path
     return WfnLoader(_parse_wfn_path(input_file)).symmetry()
 
 
-def _symmetry_reduced_q_list(input_file: str) -> np.ndarray:
+def _symmetry_reduced_q_list(input_file: str, *, wfn=None) -> np.ndarray:
     """Symmetry-reduced (IBZ) q-grid points as integer kgrid steps ``(n_q, 3)``,
     from the ONE canonical ``SymMaps`` table (``q_irr_kgrid_int``); no new sym
     helper.  Row 0 is Γ = (0,0,0)."""
-    return np.asarray(_symmetry_tables(input_file).q_irr_kgrid_int, dtype=int)
+    return np.asarray(_symmetry_tables(input_file, wfn=wfn).q_irr_kgrid_int, dtype=int)
 
 
 def _resolvent_response_actions(solve, rhs, z, value):

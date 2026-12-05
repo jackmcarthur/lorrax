@@ -183,7 +183,6 @@ _LEGACY_RATCHET: dict[str, int] = {
     "src/gw/v_q_bispinor.py": 1,
     "src/gw/wavefunction_bundle.py": 1,
     "src/isdf/core.py": 1,
-    "src/psp/finite_q_head_interp.py": 1,
     "src/tdagw/dynsig.py": 1,
     "src/tdagw/eom.py": 1,
 }

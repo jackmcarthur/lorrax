@@ -2263,52 +2263,6 @@ def _coefficients_by_q(coeffs, carrier, mesh_xy):
     return _sjit(_id_op, NamedSharding(mesh_xy, P(("x", "y"), None, None)))(padded)
 
 
-def _dipole_on_grid_identity(out, ctilde, coeffs, *, ops_host=None,
-                             ref_blocks=None, k_coarse, q_fine, window_start,
-                             fh_energies, state_ctilde=None):
-    """The two on-grid identities of :func:`densified_dipoles`.
-
-    ``out`` (carrier, 4, nb_fi, nb_fi) is ``interpolate_band_operator``'s
-    output, ``ctilde`` (nk_co, nb_fit, rank), ``coeffs`` (nk_f, rank, nb_fi),
-    and either ``ref_blocks`` (n_shared, 4, nb_fi, nb_fi) pre-contracted on
-    2D-sharded operator tiles or ``ops_host = (v_full (nk_co, 3, nb_fit, nb_fit),
-    f_full (nk_co, nb_fit))``.  Runs the state-overlap SVD and relative image
-    deviation on device (no host Python SVD loop).
-    """
-    from common.collectives import gather_to_host
-
-    fi, co = _match_shared_k_pairs(k_coarse, q_fine)
-    dev0 = jax.local_devices()[0]
-    U = jnp.asarray(np.asarray(gather_to_host(coeffs[fi])), device=dev0)
-    C = jnp.asarray(np.asarray(gather_to_host(ctilde[co])), device=dev0)
-    O = jnp.asarray(np.asarray(gather_to_host(out[fi])), device=dev0)
-    has_state_c = state_ctilde is not None
-    C_state = (
-        jnp.asarray(np.asarray(gather_to_host(state_ctilde[co])), device=dev0)
-        if has_state_c else C
-    )
-    nb_fi = int(U.shape[2])
-    row_mask = jnp.asarray(
-        _window_row_mask(np.asarray(fh_energies, dtype=np.float64)[co],
-                         int(window_start), nb_fi),
-        device=dev0,
-    )
-    W, state_dev, defect = _on_grid_state_metrics_jit(
-        C, U, C_state, row_mask, has_state_c=has_state_c)
-    if ref_blocks is not None:
-        ref = jnp.asarray(np.asarray(gather_to_host(ref_blocks)), device=dev0)
-    else:
-        v_full, f_full = ops_host
-        v_sub = jnp.asarray(np.asarray(v_full[co], dtype=np.complex128), device=dev0)
-        f_sub = jnp.asarray(np.asarray(f_full[co], dtype=np.float64), device=dev0)
-        v_ref = jnp.einsum("nmi,nxmp,npj->nxij", jnp.conj(W), v_sub, W)
-        f_ref = jnp.einsum("nmi,nm,nmj->nij", jnp.conj(W), f_sub, W)
-        ref = jnp.concatenate([v_ref, f_ref[:, None]], axis=1)
-    on_grid_rel = _on_grid_rel_dev_jit(O, ref)
-    rel_h, sdev_h, def_h = jax.device_get((on_grid_rel, state_dev, defect))
-    return float(rel_h), float(sdev_h), float(def_h), int(fi.size)
-
-
 @lru_cache(maxsize=16)
 def _split_pad_kernel(mesh_xy: Mesh, n_val: int, n_cond: int,
                       nv_pad: int, nc_pad: int, n_rmu_pad: int):
@@ -2362,6 +2316,8 @@ def _interpolate_bse_data_to_grid(
     velocity_pair_gap_ev: float = 0.05,
     velocity_position_fix: bool = False,
     fine_shift=(0.0, 0.0, 0.0),
+    wfn=None,
+    sym=None,
     log_fn=log.debug,
 ) -> dict:
     """Interpolate the WHOLE coarse BSE ``data`` bundle onto ``fine_grid``.
@@ -2480,7 +2436,10 @@ def _interpolate_bse_data_to_grid(
         params, override=distrib_la_batched_route)
     # The deck's Sigma window: number_bands_protected resolves as in gw.
     from .bse_window import _parse_wfn_path
-    wfn_sym = ht.setup_wfn_and_sym(_parse_wfn_path(input_file), mesh_xy=mesh_xy)
+    if wfn is not None:
+        wfn_sym = (wfn, sym if sym is not None else wfn.symmetry())
+    else:
+        wfn_sym = ht.setup_wfn_and_sym(_parse_wfn_path(input_file), mesh_xy=mesh_xy)
     resolve_band_request(params, wfn_sym[0], log_fn)
     fine_shift = tuple(float(x) for x in fine_shift)
     nc_coarse = coarse_conduction_count(params, n_cond, log_fn=log_fn)

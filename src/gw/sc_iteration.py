@@ -844,7 +844,7 @@ def make_initial_state_from_dft(inputs: SCInputs) -> SCState:
             # ``config.occ_broadening_ry`` is the deck's ONE width.
             from .efermi import (OccupationState as _OS,
                                  assert_wfn_occupation_consistency)
-            from psp.get_DFT_mtxels import spin_degeneracy_factor
+            from psp.dft_scalars import spin_degeneracy_factor
             w_ibz = np.asarray(inputs.wfn.kweights, dtype=np.float64)
             w_ibz = w_ibz / w_ibz.sum()
             capacity = float(spin_degeneracy_factor(inputs.wfn))
@@ -2208,8 +2208,8 @@ def rebuild_hartree_dft_basis(inputs, U_qp, occupations_full,
     from gw.efermi import occupied_band_count
     from gw.qsgw_density import rho_from_wfns
     from common.four_current_model import resolve_four_current_representation
-    from psp.get_DFT_mtxels import spin_degeneracy_factor
-    from psp.get_DFT_mtxels import build_hartree_potential
+    from psp.dft_scalars import spin_degeneracy_factor
+    from psp.dft_scalars import build_hartree_potential
     from file_io.qe_save_reader import dft_sys_dim
     from common.mtxel_sweep import (SweepGeometry,
                                     four_current_potential_operator,
@@ -7718,7 +7718,7 @@ def dump_qp_wfn_artifacts(
         validate_qp_wfn_h5, write_qp_rotations_h5, write_qp_wfn_h5)
     from file_io.restart_bundle import validate_qp_rotations_artifact
 
-    from psp.get_DFT_mtxels import spin_degeneracy_factor
+    from psp.dft_scalars import spin_degeneracy_factor
     enk_loop_ry, U_loop, efermi_ry = (
         eigensystem if eigensystem is not None else final_qp_eigenstates(
             state, n_occ=n_occ, mesh_xy=mesh_xy,

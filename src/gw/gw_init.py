@@ -4512,7 +4512,7 @@ def coarse_class_for_deck(config, wfn, print0):
     n_occ = int(wfn.nelec)
     metal = infer_material_class(wfn.occs) == "metal"
     if metal:
-        from psp.get_DFT_mtxels import spin_degeneracy_factor
+        from psp.dft_scalars import spin_degeneracy_factor
         from .efermi import OccupationState
         w = np.asarray(wfn.kweights, dtype=np.float64)
         mu = float(OccupationState.solve_smearing(

@@ -41,6 +41,8 @@ import numpy as np
 
 from common.band_degeneracy import (DEFAULT_MODE, DEGENERACY_TOL_RY,
                                     check_band_window, resolve_band_window)
+from common.collectives import (all_gather_processes, gather_to_host,
+                                process_count, process_rank)
 from common.log import get_logger
 
 from .bse_densify import (W_HEAD_DENSIFY_MODES, _interpolate_bse_data_to_grid,
@@ -55,8 +57,7 @@ from .bse_loading import (_load_ring_subset, _pad_first_two_axes, _pad_last_axis
 from .bse_window import (PAD_EPS_GUARD_RY, _copy_mf_header, _generate_kpts_grid,
                          _log0, _parse_wfn_path, apply_eqp_and_reslice_bands,
                          n_pad_transitions, pad_zone_mask, pad_zone_mask_np,
-                         resolve_n_occ,
-                         write_eigenvectors_stream as _write_eigenvectors_serial)
+                         resolve_n_occ)
 
 log = get_logger(__name__)
 
@@ -198,6 +199,7 @@ def _write_eigenvectors_skeleton(
     spin_kernel: int,
     wfn_path,
     wfn_grid: bool,
+    write_body=None,
 ):
     """Create the BGW ``eigenvectors.h5`` header + zero-initialized datasets on rank 0."""
     import h5py
@@ -244,12 +246,17 @@ def _write_eigenvectors_skeleton(
 
         exciton_data = f.create_group("exciton_data")
         exciton_data.create_dataset("eigenvalues", data=np.asarray(eigenvalues_ev, np.float64))
-        for name in ("eigenvectors", "eigenvectors_left",
-                     "eigenvectors_deexcitation", "eigenvectors_deexcitation_left"):
+        dsets = tuple(
             exciton_data.create_dataset(name, shape=shape, dtype=np.float64)
+            for name in ("eigenvectors", "eigenvectors_left",
+                         "eigenvectors_deexcitation", "eigenvectors_deexcitation_left")
+        )
 
         if wfn_path is not None:
             _copy_mf_header(f, wfn_path, None if wfn_grid else (kpts, (nkx, nky, nkz), k_shift))
+
+        if write_body is not None:
+            write_body(*dsets)
 
         if dipoles is not None:
             dset = exciton_data.create_dataset(
@@ -257,6 +264,109 @@ def _write_eigenvectors_skeleton(
                 data=np.stack([dipoles.real, dipoles.imag], axis=-1)[None])
             for key, value in (dipole_attrs or {}).items():
                 dset.attrs[key] = value
+
+
+def _write_eigenvectors_serial(
+    output_file,
+    eigenvalues,
+    eigenvectors,
+    n_val: int,
+    n_cond: int,
+    nkx: int,
+    nky: int,
+    nkz: int,
+    n_write: int,
+    *,
+    use_tda: bool = True,
+    dipoles=None,
+    qp_rotations_file=None,
+    dipole_attrs=None,
+    k_shift=(0.0, 0.0, 0.0),
+    spin_kernel: int = 1,
+    wfn_path=None,
+    wfn_grid: bool = True,
+) -> None:
+    """Rank-0 serial BGW ``eigenvectors.h5`` writer sharing ``_write_eigenvectors_skeleton``."""
+    ryd2ev = 13.6056980659
+    if dipoles is not None:
+        dipoles = np.asarray(dipoles)
+        if dipoles.shape != (int(n_write), 3):
+            raise ValueError(
+                f"write_eigenvectors_stream: dipoles must be the per-state "
+                f"(n_write, 3) = ({int(n_write)}, 3) array; got shape "
+                f"{dipoles.shape} with use_tda={use_tda}")
+    evals_ev = gather_to_host(eigenvalues[:n_write]) * ryd2ev
+    n_cond, n_val = int(n_cond), int(n_val)
+    _nc_arr, _nv_arr = (int(s) for s in eigenvectors.shape[-3:-1])
+    if _nc_arr < n_cond or _nv_arr < n_val:
+        raise ValueError(
+            f"write_eigenvectors_stream: declared window n_cond={n_cond} "
+            f"n_val={n_val} does not fit the eigenvectors' (nc, nv) = "
+            f"({_nc_arr}, {_nv_arr}).  Pass the LOADER's resolved counts "
+            f"(data['n_cond'] / data['n_val']) — under band_degeneracy = snap "
+            f"the resolved window is the wider one.")
+
+    def _to_bgw(comp, which):
+        comp = np.asarray(comp)
+        kept = comp[:n_cond, :n_val, :]
+        if comp.shape[0] > n_cond or comp.shape[1] > n_val:
+            w_kept = float(np.max(np.abs(kept))) if kept.size else 0.0
+            w_drop = max(
+                float(np.max(np.abs(comp[n_cond:, :, :]))) if comp.shape[0] > n_cond else 0.0,
+                float(np.max(np.abs(comp[:, n_val:, :]))) if comp.shape[1] > n_val else 0.0,
+            )
+            if w_drop > 1.0e-10 * max(w_kept, 1.0e-300):
+                raise ValueError(
+                    f"write_eigenvectors_stream: trimming eigenvector {which} "
+                    f"from (nc, nv) = ({comp.shape[0]}, {comp.shape[1]}) down "
+                    f"to the declared window ({n_cond}, {n_val}) would DISCARD "
+                    f"amplitude {w_drop:.3e} against a kept scale of {w_kept:.3e}.")
+        c = np.ascontiguousarray(
+            np.transpose(kept, (2, 0, 1))[:, :, ::-1][..., None], dtype=np.complex128)
+        return c.view(np.float64).reshape(*c.shape, 2)
+
+    v0_x = v0_y = None
+    if n_write > 0:
+        v0 = gather_to_host(eigenvectors[0])
+        if use_tda:
+            v0_x = _to_bgw(v0[0] if np.ndim(v0) == 4 else v0, "0 (resonant X)")
+        else:
+            v0_x = _to_bgw(v0[0], "0 (resonant X)")
+            v0_y = _to_bgw(v0[1], "0 (coupling Y)")
+
+    if process_rank() != 0:
+        for i in range(1, n_write):
+            gather_to_host(eigenvectors[i])
+        return
+
+    def _write_states(evec_dset, left_dset, deex_dset, deex_left_dset):
+        for i in range(n_write):
+            if i == 0:
+                packed_x, packed_y = v0_x, v0_y
+            else:
+                vec = gather_to_host(eigenvectors[i])
+                if use_tda:
+                    packed_x = _to_bgw(vec[0] if vec.ndim == 4 else vec, f"{i} (resonant X)")
+                    packed_y = None
+                else:
+                    packed_x = _to_bgw(vec[0], f"{i} (resonant X)")
+                    packed_y = _to_bgw(vec[1], f"{i} (coupling Y)")
+            evec_dset[0, i] = packed_x
+            if packed_y is not None:
+                left_dset[0, i] = packed_x
+                deex_dset[0, i] = packed_y
+                deex_left_dset[0, i] = -packed_y
+
+    _write_eigenvectors_skeleton(
+        output_file, evals_ev,
+        n_val=n_val, n_cond=n_cond, nkx=nkx, nky=nky, nkz=nkz, n_write=n_write,
+        use_tda=use_tda, dipoles=dipoles, qp_rotations_file=qp_rotations_file,
+        dipole_attrs=dipole_attrs, k_shift=k_shift, spin_kernel=spin_kernel,
+        wfn_path=wfn_path, wfn_grid=wfn_grid, write_body=_write_states,
+    )
+    log.info(f"Wrote {n_write} eigenvectors to {output_file}"
+             + ("" if use_tda else " (+ coupling Y)")
+             + ("" if dipoles is None else " (+ per-state dipoles)"))
 
 
 def _can_use_slab_io(eigenvectors, mesh_xy) -> tuple[bool, object]:
@@ -323,10 +433,6 @@ def write_eigenvectors_stream(
     full eigenvectors to rank 0.  Otherwise falls back cleanly to the serial
     rank-0 writer (still calling ``prestripe_new_file`` on rank 0).
     """
-    import jax
-    from common.collectives import all_gather_processes, gather_to_host, process_count, process_rank
-    from file_io.commit_state import prestripe_new_file
-
     n_write = int(n_write)
     n_val = int(n_val)
     n_cond = int(n_cond)
@@ -334,9 +440,6 @@ def write_eigenvectors_stream(
     use_parallel, mesh = _can_use_slab_io(eigenvectors, mesh_xy)
 
     if not use_parallel:
-        if process_rank() == 0:
-            shape = (1, n_write, nk, n_cond, n_val, 1, 2)
-            prestripe_new_file(output_file, expected_bytes=4 * int(np.prod(shape)) * 8)
         return _write_eigenvectors_serial(
             output_file, eigenvalues, eigenvectors, n_val, n_cond, nkx, nky, nkz, n_write,
             use_tda=use_tda, dipoles=dipoles, qp_rotations_file=qp_rotations_file,

@@ -348,7 +348,7 @@ def kinetic_operator(geom: SweepGeometry, bdot) -> Operator:
     never the transform.  Diagonal in G, so it acts on the G slab and its
     ket never crosses the mesh.
     """
-    from psp.get_DFT_mtxels import kinetic_diagonal
+    from psp.dft_scalars import kinetic_diagonal
 
     def op_g(psi, gvec, gmask, kvec, bdot_j):
         T_G = kinetic_diagonal(gvec, kvec, bdot_j, g_mask=gmask)
@@ -392,7 +392,7 @@ def local_potential_operator(
     # become jaxpr literals instead of riding through the scan as
     # operands, which is one fewer thing for XLA to keep live per
     # iteration.
-    from psp.get_DFT_mtxels import local_potential_scalars
+    from psp.dft_scalars import local_potential_scalars
     _sc = local_potential_scalars(geom.cell_volume, geom.ngrid)
     scale = float(_sc.scale)
     deltaV = float(_sc.deltaV)
@@ -476,7 +476,7 @@ def four_current_potential_operator(
     """
     from common.fft_helpers import local_fftn3, local_ifftn3
     from common.gamma_matrices import gamma_apply, gamma_perm_phase
-    from psp.get_DFT_mtxels import local_potential_scalars
+    from psp.dft_scalars import local_potential_scalars
 
     if int(geom.ns) != 4:
         raise ValueError(

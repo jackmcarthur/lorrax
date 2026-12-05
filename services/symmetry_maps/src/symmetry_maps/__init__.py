@@ -256,12 +256,6 @@ from symmetry_maps.unfold_load import (
     local_unfold_load_tables,
     apply_unfold_load_tables_local,
 )
-# Pre-sweep spellings.  Imported from the modules that define them, so
-# the public API and the module bind the SAME object and cannot drift apart.
-from symmetry_maps.maps import (              # noqa: F401  (compat surface)
-    trs_augment_U,
-    unfold_v_q,
-)
 from symmetry_maps.qirr_store import (
     QIRR_FORMAT_VERSION,
     QIRR_RANK_BY_VERSION,
@@ -314,11 +308,6 @@ from symmetry_maps.orbit_syms import (
     resolve_qgrid_symmetry,
     verify_centroid_orbit_closure,
 )
-from symmetry_maps.orbit_syms import (        # noqa: F401  (compat surface)
-    build_real_space_syms,
-    compute_centroid_sym_perm,
-    compute_rgrid_sym_perm,
-)
 from symmetry_maps.qgrid_trs import (
     QgridTrsPolicy,
     build_qgrid_trs_policy,
@@ -339,7 +328,6 @@ from symmetry_maps.qe_schema import (
     read_qe_symmetry_receipt,
     resolve_qe_symmetry_binding,
 )
-from symmetry_maps._compat import RENAMES, RETIREMENT_GATE  # noqa: F401
 
 __all__ = [
     # tables
@@ -431,15 +419,4 @@ __all__ = [
     "project_little_group_operator", "little_group_projection_is_identity",
     "self_negative_q_mask",
     "trs_pair_coherent_unfold_sym_idx", "trs_project_self_negative_q_rows",
-    # ---------------------------------------------------------------
-    # PRE-SWEEP SPELLINGS.  Aliases, not definitions — see
-    # ``symmetry_maps._compat`` for the map and the retirement gate
-    # (the documentation pass).  They are in ``__all__`` because a name
-    # that ``from symmetry_maps import *`` drops is a name a consumer
-    # discovers is missing at run time rather than at import time, and
-    # the whole point of the alias is that nothing discovers anything.
-    "unfold_v_q", "trs_augment_U",
-    "compute_centroid_sym_perm", "compute_rgrid_sym_perm",
-    "build_real_space_syms",
-    "RENAMES", "RETIREMENT_GATE",
 ]

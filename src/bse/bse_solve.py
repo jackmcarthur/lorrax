@@ -125,11 +125,16 @@ def solve_bse_sharded(
     davidson_tol_Ry: float = DAVIDSON_TOL_MEV / RY_TO_MEV,
     tda: bool = True,
     keep_W_R: bool = False,
-    davidson_margin: int = DAVIDSON_MARGIN_ROOTS,
+    davidson_margin: int | None = DAVIDSON_MARGIN_ROOTS,
     davidson_margin_tol_Ry: float | None = None,
     davidson_plan_key=None,
     full_solver: str = "dense",
     full_on_indefinite: str = "refuse",
+    X0_override: jax.Array | None = None,
+    X0_transform=None,
+    return_raw_eigenvectors: bool = False,
+    davidson_margin_lock_default: float = 1.0,
+    davidson_m_max_use_n_solve: bool = False,
 ) -> Tuple[jax.Array, jax.Array]:
     """The BSE eigensolve (the Tamm-Dancoff Davidson, or the full BSE) on any mesh.
 
@@ -374,8 +379,12 @@ def solve_bse_sharded(
     # the lowest n_eig.  Fewer when the physical space cannot hold a
     # 2 x n_solve basis.
     n_phys = int(data["n_cond"]) * int(data["n_val"]) * nk
-    n_solve = n_eig + max(0, min(int(davidson_margin), n_phys // 2 - n_eig))
-    if occupation_weights is not None:
+    eff_margin = (min(8, max(4, int(n_eig)))
+                  if davidson_margin is None else int(davidson_margin))
+    n_solve = n_eig + max(0, min(eff_margin, n_phys // 2 - n_eig))
+    if X0_override is not None:
+        X0 = X0_override
+    elif occupation_weights is not None:
         from .bse_davidson_helpers import occupation_start_block
         X0 = occupation_start_block(
             eps_c, eps_v, occupation_weights, n_rows=n_solve, n_cond=int(data["n_cond"]),
@@ -386,12 +395,15 @@ def solve_bse_sharded(
             n_cond=int(data["n_cond"]), n_val=int(data["n_val"]),
             n_random=davidson_n_random_init,
             mesh=mesh_xy, sharding=bse_sharding)
+    if X0_transform is not None:
+        X0 = X0_transform(X0, n_solve)
 
 
     # One fixed-capacity solve replaces the former shape warmup ladder.
     from solvers.davidson import DEFAULT_M_MAX_FACTOR
+    m_max_base = n_solve if davidson_m_max_use_n_solve else n_eig
     m_max_warm = max(int(davidson_m_max) if davidson_m_max
-                     else DEFAULT_M_MAX_FACTOR * n_eig, 2 * n_solve)
+                     else DEFAULT_M_MAX_FACTOR * m_max_base, 2 * n_solve)
     m_max_warm = min(m_max_warm, int(np.prod(X0.shape[1:])))
     log.info(f"Davidson: {n_eig} roots + {n_solve - n_eig} margin"
              + ("" if davidson_margin_tol_Ry is None else
@@ -437,7 +449,7 @@ def solve_bse_sharded(
         # is applied only to the open roots' directions.  Si 8^3 lowest 40
         # at 0.01 meV (dense CPU count): 265 H applications, 800 without.
         lock_converged=True,
-        margin_lock=(1.0 if davidson_margin_tol_Ry is None else
+        margin_lock=(float(davidson_margin_lock_default) if davidson_margin_tol_Ry is None else
                      max(1.0, float(davidson_margin_tol_Ry) / float(davidson_tol_Ry))),
     )
 
@@ -445,11 +457,12 @@ def solve_bse_sharded(
         LAST_RUN as _DAV_HIST, instrumentation_summary as _dav_summary)
     log.debug(_dav_summary())
 
-    # Keep the physical (c, v) axes distributed across all processors.
-    # The writer gathers explicitly when serializing eigenvectors.
-    root_sharding = NamedSharding(mesh_xy, P(None, None, "x", "y", None))
-    eigenvectors = _slice_reshape_roots_jit(
-        int(n_eig), nc_pad, nv_pad, nk, root_sharding)(eigenvectors)
+    if not return_raw_eigenvectors:
+        # Keep the physical (c, v) axes distributed across all processors.
+        # The writer gathers explicitly when serializing eigenvectors.
+        root_sharding = NamedSharding(mesh_xy, P(None, None, "x", "y", None))
+        eigenvectors = _slice_reshape_roots_jit(
+            int(n_eig), nc_pad, nv_pad, nk, root_sharding)(eigenvectors)
     # ``davidson`` returns eigenvalues as a HOST numpy array (it needs them
     # on the host for its own convergence test).  ``replicate_to_mesh`` declares the identical
     # per-rank copy as the replica with NO collective; its precondition —

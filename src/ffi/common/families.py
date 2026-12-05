@@ -129,7 +129,7 @@ FAMILIES: Mapping[str, Family] = MappingProxyType({
     "lg_project": Family(
         ("lorrax_lg_project",), "lg_project",
         _legs(("built", ""), ("built", ""), ("built", "")),
-        gate="tests/test_w6_lg_project_and_sigma.py (ffi.lg_project.xla_reference on the same "
+        gate="tests/test_subsys_gw_sigma.py (ffi.lg_project.xla_reference on the same "
              "device, CUDA and cpu, general/TRIM/antiunitary/fixed_q_trs/non-square/partner_transposed)",
         tol=1e-13,
         note="Fused shard-local little-group Reynolds projector + fixed-q TRS average + optional "

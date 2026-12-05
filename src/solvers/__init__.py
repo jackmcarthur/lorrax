@@ -9,8 +9,7 @@ from solvers.chebyshev import (
     reconstruct_dos,
 )
 from solvers.dos import compute_dos, estimate_spectrum, dos_weighted_windows, geometric_windows, compute_window_partition, DOSResult, WindowPartition
-from solvers.pseudobands import ritz_pseudobands, PseudobandsResult
-from solvers.pseudobands_v2 import ritz_pseudobands_v2
+from solvers.pseudobands_v2 import PseudobandsResult, ritz_pseudobands_v2
 
 __all__ = [
     "DavidsonPlan", "DavidsonInfo", "plan_local_davidson",
@@ -26,7 +25,6 @@ __all__ = [
     "dos_weighted_windows",
     "geometric_windows",
     "DOSResult",
-    "ritz_pseudobands",
     "ritz_pseudobands_v2",
     "PseudobandsResult",
 ]

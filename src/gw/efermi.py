@@ -1329,7 +1329,7 @@ def solve_oneshot_occupations(config, wfn, wfns, material_class,
     """
     if material_class != "metal":
         return None
-    from psp.get_DFT_mtxels import spin_degeneracy_factor
+    from psp.dft_scalars import spin_degeneracy_factor
 
     energies = np.asarray(wfns.enk, dtype=np.float64)
     if energies.ndim != 2 or min(energies.shape) < 1:

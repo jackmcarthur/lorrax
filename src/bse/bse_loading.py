@@ -287,6 +287,7 @@ def load_bse_data_from_restart_sharded(
     exchange_channel: str | None = None,
     w_series: Optional[str] = None,
     sym=None,
+    wfn=None,
 ) -> dict:
     """Load BSE tensors from canonical gw_jax restart state (psi_parent_y/enk_full).
 
@@ -433,7 +434,7 @@ def load_bse_data_from_restart_sharded(
             restart_file, input_file, mesh_xy, print_fn=_log0)
         w0_ready = True
     n_occ = resolve_n_occ(enk_full, n_occ=n_occ, input_file=input_file,
-        fermi_energy=fermi_energy if fermi_energy != 0.0 else None)
+        fermi_energy=fermi_energy if fermi_energy != 0.0 else None, wfn=wfn)
     n_val, n_cond = require_band_counts(n_val, n_cond, n_occ,
                                         header["logical_band_count"])
     if n_val <= 0 or n_cond <= 0:
@@ -484,7 +485,7 @@ def load_bse_data_from_restart_sharded(
             n_occ=n_occ, n_val=n_val, n_cond=n_cond,
             degeneracy_mode=degeneracy_mode,
             degeneracy_tol_ry=degeneracy_tol_ry, log=_log0,
-            mesh_xy=mesh_xy, sym=sym)
+            mesh_xy=mesh_xy, sym=sym, wfn=wfn)
         n_val, n_cond = qp_rotation["n_val"], qp_rotation["n_cond"]
         q0, q1 = qp_rotation["band_range"]
         read_val, read_cond = np.arange(q0, n_occ), np.arange(n_occ, q1)
@@ -565,7 +566,7 @@ def load_bse_data_from_restart_sharded(
         head_src = "none"
         if g0_X is not None:
             vhead, whead, cell_volume, head_src = _resolve_head_params(
-                input_file, vhead_restart, whead_restart, cell_volume)
+                input_file, vhead_restart, whead_restart, cell_volume, wfn=wfn)
         vhead = vhead if inject_head else None
         whead = whead if apply_w_head else None
         if inject_w_head is True and (whead is None or cell_volume is None):
@@ -668,7 +669,9 @@ def load_bse_data_from_restart_sharded(
             velocity_pair_rule=str(velocity_pair_rule),
             velocity_position_fix=bool(velocity_position_fix),
             velocity_pair_gap_ev=float(velocity_pair_gap_ev),
-            fine_shift=fine_shift)
+            fine_shift=fine_shift,
+            wfn=wfn,
+            sym=sym)
     # A densified bundle's ε already carry ``eqp_file``; the drivers re-slice
     # the coarse restart's QP energies only when this is False.
     data["densified"] = bool(densify_pending)

@@ -1,0 +1,223 @@
+"""Scalar DFT matrix-element normalization, kinetic diagonal, spin degeneracy,
+and Hartree potential construction.
+
+Extracted from the retired standalone ``psp.get_DFT_mtxels`` CLI driver so
+library modules (``common.mtxel_sweep``, ``gw.efermi``, ``gw.gw_init``,
+``gw.sc_iteration``) consume these four shared definitions directly without
+importing a CLI driver or UPF/XML parsers.
+"""
+from __future__ import annotations
+
+from functools import partial
+from typing import NamedTuple
+import warnings
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from common.fft_helpers import local_fftn3
+from common.log import get_logger
+from psp.dft_operators import poisson_potential_from_rhoG
+
+log = get_logger(__name__)
+
+_RHO_SYM_PERM_CACHE: dict[tuple, np.ndarray | None] = {}
+RHO_SYM_WARN = 1.0e-3
+
+
+def spin_degeneracy_factor(wfn) -> float:
+    """Electrons per occupied band for this WFN's spin treatment.
+
+    Spin-restricted scalar calculations (``nspin == 1``, ``nspinor == 1``)
+    carry 2 electrons per occupied band; spinor (``nspinor == 2``) and
+    collinear spin-polarized (``nspin == 2``) calculations carry 1.
+    """
+    return float(wfn.occupation_state_capacity)
+
+
+class LocalPotentialScalars(NamedTuple):
+    """The four normalization constants of a ``<m|V(r)|n>`` FFT round trip."""
+    scale: jax.Array
+    deltaV: jax.Array
+    fft_norm: jax.Array
+    post: jax.Array
+
+
+def local_potential_scalars(volume, ngrid) -> LocalPotentialScalars:
+    """Single source of truth for local-potential FFT matrix-element scaling."""
+    ngrid_f = jnp.asarray(ngrid, dtype=jnp.float64)
+    volume_f = jnp.asarray(volume, dtype=jnp.float64)
+    return LocalPotentialScalars(
+        scale=jnp.sqrt(ngrid_f / volume_f),
+        deltaV=volume_f / ngrid_f,
+        fft_norm=jnp.sqrt(ngrid_f),
+        post=jnp.sqrt(1.0 / volume_f),
+    )
+
+
+def kinetic_diagonal(G_float, kpoint_crys, bdot, g_mask=None):
+    """``T_G = |k + G|^2`` in Ry, optionally masked to zero on pad columns."""
+    K_crys = (
+        jnp.asarray(G_float, dtype=jnp.float64)
+        + jnp.asarray(kpoint_crys, dtype=jnp.float64)[None, :]
+    )
+    T_G = jnp.einsum(
+        "gi,ij,gj->g",
+        K_crys,
+        jnp.asarray(bdot, dtype=jnp.float64),
+        K_crys,
+        optimize=True,
+    )
+    if g_mask is not None:
+        T_G = T_G * jnp.asarray(g_mask, dtype=jnp.float64)
+    return T_G
+
+
+def _rho_sym_perm(wfn, fft_grid: tuple[int, int, int]):
+    """Space-group FFT-grid pullback permutation table, or ``None``."""
+    ntran = int(getattr(wfn, "ntran", 0) or 0)
+    mats = getattr(wfn, "sym_matrices", None)
+    taus = getattr(wfn, "translations", None)
+    if ntran <= 1 or mats is None or taus is None:
+        return None
+    mats = np.asarray(mats)[:ntran].astype(np.int64)
+    taus = np.asarray(taus, dtype=np.float64)[:ntran]
+    key = (tuple(int(s) for s in fft_grid), mats.tobytes(), taus.tobytes())
+    if key in _RHO_SYM_PERM_CACHE:
+        return _RHO_SYM_PERM_CACHE[key]
+
+    from ffi import _services
+    _services.ensure_on_path()
+    from symmetry_maps import fft_grid_pullback_perm
+
+    try:
+        perm = fft_grid_pullback_perm(mats, taus, fft_grid, validate=True)
+    except Exception as exc:  # noqa: BLE001
+        warnings.warn(
+            f"rho symmetrisation is UNAVAILABLE on the {tuple(fft_grid)} "
+            f"grid: {exc!r}.  The density is left as accumulated, so V_H "
+            f"keeps whatever symmetry residual it carries and is only as "
+            f"star-invariant as the density that generated it.",
+            RuntimeWarning,
+        )
+        perm = None
+    _RHO_SYM_PERM_CACHE[key] = perm
+    return perm
+
+
+@jax.jit
+def _symmetrise_with_movement(rho, perm):
+    """Star average plus ``max|rho|`` and ``max|rho_sym - rho|`` in one jit."""
+    from gw.qsgw_density import symmetrise_density
+    rho_sym = symmetrise_density(rho, perm)
+    return rho_sym, jnp.max(jnp.abs(rho)), jnp.max(jnp.abs(rho_sym - rho))
+
+
+def symmetrize_valence_density(rho_r, wfn, *, print_fn=None):
+    """Project ``rho(r)`` onto the WFN space group's invariant subspace."""
+    grid = tuple(int(s) for s in np.shape(rho_r))
+    perm = _rho_sym_perm(wfn, grid)
+    if perm is None:
+        return rho_r
+
+    rho_sym, scale, moved = _symmetrise_with_movement(
+        jnp.asarray(rho_r, dtype=jnp.float64), jnp.asarray(perm, jnp.int32)
+    )
+    moved_rel = float(moved) / (float(scale) or 1.0)
+    if print_fn is not None:
+        print_fn(
+            f"    rho symmetrisation: {int(perm.shape[0])} space-group "
+            f"operations, max|Δρ|/max|ρ| = {moved_rel:.3e}"
+        )
+    if moved_rel > RHO_SYM_WARN:
+        warnings.warn(
+            f"the density moved by {moved_rel:.3e} (relative) under the "
+            f"space-group average, far more than an accumulation residual. "
+            f"Expected when rho was built from a REDUCED k-set (the "
+            f"projection is then what makes it the crystal's density at "
+            f"all); otherwise the file's symmetry block does not describe "
+            f"these wavefunctions, and "
+            f"symmetry_maps.check_density_symmetries will have said so at "
+            f"load time.",
+            RuntimeWarning,
+        )
+    return rho_sym
+
+
+def compute_hartree_potential_real(
+    rho_valence_padded: jnp.ndarray,
+    bdot: jnp.ndarray,
+    bvec: jnp.ndarray | None = None,
+    blat: float | None = None,
+    truncation_2d: bool = False,
+) -> jnp.ndarray:
+    """Compute real-space Hartree potential ``V_H(r)`` (Ry) via FFT Poisson solve."""
+    rho_G = local_fftn3(rho_valence_padded, axes=(-3, -2, -1), norm="ortho")
+    return poisson_potential_from_rhoG(rho_G, bdot, bvec, blat, truncation_2d)
+
+
+@partial(jax.jit, static_argnames=("blat", "truncation_2d"))
+def _hartree_potential_and_sums(rho_r, bdot, bvec, *, blat, truncation_2d):
+    """``(V_H(r), sum(rho), sum(rho * V_H))`` in one compiled executable."""
+    V_H_r = compute_hartree_potential_real(
+        rho_r, bdot, bvec=bvec, blat=blat, truncation_2d=truncation_2d
+    )
+    return V_H_r, jnp.sum(rho_r), jnp.sum(rho_r * V_H_r)
+
+
+def build_hartree_potential(
+    rho_r: jnp.ndarray,
+    wfn,
+    *,
+    truncation_2d: bool,
+    expected_electrons: float | None = None,
+    charge_tol: float = 1.0e-3,
+    print_fn=None,
+) -> jnp.ndarray:
+    """``rho(r) -> V_H(r)`` (Ry) with space-group projection and charge check."""
+    say = print_fn if print_fn is not None else log.info
+    rho_r = symmetrize_valence_density(rho_r, wfn, print_fn=say)
+    volume = float(wfn.cell_volume)
+    ngrid = int(np.prod(rho_r.shape))
+    V_H_r, rho_sum, rho_v_sum = _hartree_potential_and_sums(
+        rho_r,
+        jnp.asarray(wfn.bdot, dtype=jnp.float64),
+        jnp.asarray(wfn.bvec, dtype=jnp.float64),
+        blat=float(wfn.blat),
+        truncation_2d=bool(truncation_2d),
+    )
+    charge = float(rho_sum) * volume / ngrid
+    if expected_electrons is not None:
+        rel = abs(charge - expected_electrons) / max(1.0, abs(expected_electrons))
+        say(
+            f"    rho normalisation: ∫ρ d³r = {charge:.6f} e "
+            f"(expected {expected_electrons:.6f}, rel err {rel:.2e})"
+        )
+        if rel > charge_tol:
+            raise ValueError(
+                f"Valence density normalisation is off: ∫ρ d³r = {charge:.6f} "
+                f"but {expected_electrons:.6f} electrons were expected "
+                f"(rel err {rel:.2e} > {charge_tol:.1e}).  V_H is a ~500 eV "
+                "term in H0 — refusing to fold in a mis-normalised density."
+            )
+    else:
+        say(f"    rho normalisation: ∫ρ d³r = {charge:.6f} e")
+    say(
+        f"    Hartree Coulomb: {'2D slab-truncated (Ismail-Beigi)' if truncation_2d else '3D periodic'}"
+    )
+    hartree_energy = 0.5 * float(rho_v_sum) * volume / ngrid
+    say(f"    Hartree energy (½∫ρV_H) = {hartree_energy:.6f} Ry")
+    return V_H_r
+
+
+__all__ = [
+    "LocalPotentialScalars",
+    "RHO_SYM_WARN",
+    "build_hartree_potential",
+    "compute_hartree_potential_real",
+    "kinetic_diagonal",
+    "local_potential_scalars",
+    "spin_degeneracy_factor",
+    "symmetrize_valence_density",
+]

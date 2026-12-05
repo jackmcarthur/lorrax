@@ -33,14 +33,12 @@ from functools import lru_cache
 from file_io.restart_bundle import apply_eqp_corrections
 from typing import Optional
 
-import h5py
 import jax
 import jax.numpy as jnp
 import numpy as np
 
 from common.band_degeneracy import (DEFAULT_MODE, DEGENERACY_TOL_RY,
                                     check_band_window)
-from common.collectives import gather_to_host
 from common.units import RYD_TO_EV
 from runtime.padding import pad_axis
 from common.log import get_logger, message
@@ -204,292 +202,10 @@ def _copy_mf_header(f, wfn_path: str, fine_grid=None) -> None:
     kp.create_dataset("shift", data=np.asarray(shift, np.float64))
 
 
-def write_eigenvectors_stream(
-    output_file: str,
-    eigenvalues: jax.Array,
-    eigenvectors: jax.Array,
-    n_val: int,
-    n_cond: int,
-    nkx: int,
-    nky: int,
-    nkz: int,
-    n_write: int,
-    use_tda: bool = True,
-    dipoles: Optional[np.ndarray] = None,
-    qp_rotations_file: Optional[str] = None,
-    dipole_attrs: Optional[dict] = None,
-    k_shift=(0.0, 0.0, 0.0),
-    spin_kernel: int = 3,
-    wfn_path: Optional[str] = None,
-    wfn_grid: bool = True,
-) -> None:
-    # BerkeleyGW's ``Common/evecs.f90`` (``evecs_create_and_write_header_hdf5``,
-    # ``evecs_write_*_hdf5``) is the layout, read back by its own reader:
-    # integers int32 scalars (``hdf5_write_int``, logicals as 0/1), the
-    # Fortran dims reversed (``kpts`` (nk, 3), ``exciton_Q_shifts`` (nQ, 3),
-    # eigenvectors (nQ, nevecs, nk, nc, nv, ns, 2)), the four eigenvector
-    # datasets always created (unwritten ones read as zeros under the TDA),
-    # ``mf_header`` the WFN's (``wfn_path``) and no other header group.
-    # ``spin_kernel``: ``bse_preconditioner.bgw_spin_kernel``.  ``wfn_grid``
-    # False (a kgrid_fine run): the WFN's mf_header with its k-point list
-    # replaced by the BSE grid and its per-k band data dropped (no WFN exists
-    # on that grid).
-    # ``qp_rotations_file``: the amplitudes are on QP-rotated states
-    # (``bse.bse_qp_rotation``); stamped as ``exciton_header`` attributes
-    # ``transition_basis = "qp_rotations"`` and the artifact's path.  Absent
-    # means the deck WFN's DFT bands, so ``nv``/``nc`` index ``dipole.h5``.
-    # ── WHICH WINDOW DOES THIS FILE DESCRIBE? ─────────────────────────────
-    # The LOGICAL one the loader RESOLVED (``data['n_val']``/``data['n_cond']``).
-    # These become BGW's ``nv``/``nc`` header fields, and
-    # an absorption post-processor slices ``dipole.h5`` with exactly those against
-    # ``n_occ`` — bands ``[n_occ - nv, n_occ)`` and ``[n_occ, n_occ + nc)`` —
-    # so they have to name REAL bands.
-    #
-    # Two other numbers get mistaken for them and neither belongs in the file:
-    #
-    #   * the CLI ``number_val_bands_fine``/``number_cond_bands_fine`` REQUEST, which is PRE-guard and so
-    #     can be NARROWER than what was solved whenever ``band_degeneracy
-    #     = snap`` widened it (on the Si deck ``number_cond_bands_fine = 4`` becomes 8).
-    #     Declaring the request created the dataset at the wrong ``nc`` and
-    #     the write died part-way, leaving a truncated ``eigenvectors.h5``
-    #     behind — worse than writing none.
-    #
-    #   * the mesh-rounded PAD extents ``n_cond_pad``/``n_val_pad``, which is
-    #     what the incoming array is actually shaped by.  Those are not bands:
-    #     ``pad_zone_mask``'s block is decoupled by construction (ψ pad = 0)
-    #     and its amplitudes are exact zero, so writing them would put a
-    #     column of zeros in the file under a band label the dipole file has
-    #     no matching entry for.  They are dropped BY COUNT here, the same
-    #     spelling as ``pad_zone_mask_np`` — never by thresholding a value.
-    #
-    # So the caller declares the logical counts and this writer TRIMS to them
-    # (see ``_to_bgw``); trusting the array's own shape would re-export the pad.
-    #
-    # AND THE TRIM IS CHECKED, because the two reasons an incoming component is
-    # WIDER than the declared window need opposite treatment and cannot be told
-    # apart by shape: mesh pad must be dropped, a stale pre-guard count must be
-    # REFUSED (the bands it drops are real and carry weight).  What separates
-    # them is a value, and it separates them exactly: the pad block is
-    # decoupled by construction and its amplitudes are EXACT zero, so a
-    # discarded block with any weight in it is not pad.  A silent truncation
-    # here would be a worse bug than the loud broadcast error it replaced.
-    #
-    # TDA eigenvectors arrive as ``(n_write, 1, nc, nv, nk)`` (resonant X
-    # only); full-BSE (non-TDA) as ``(n_write, 2, nc, nv, nk)`` = the paired
-    # (X, Y) with X^H X - Y^H Y = +1.  For non-TDA BerkeleyGW's right vector
-    # is u_r = (X, Y) and its left one u_l = (X, -Y) (the sigma_z metric:
-    # u_l^H u_r = 1, and ``BSE/diag.f90``'s dipoles_l then equals dipoles_r),
-    # written as ``eigenvectors`` = X, ``eigenvectors_deexcitation`` = Y,
-    # ``eigenvectors_left`` = X, ``eigenvectors_deexcitation_left`` = -Y
-    # (``evecs_reshape_Avc``).  BGW eigenvectors.h5 stores
-    # eigenvalues in eV (BSE/diag.f90's write path; ``eigenvalues.dat``'s
-    # header says "eig (eV)") and our solvers return Ry — convert here.
-    #
-    # ``dipoles`` (optional): the host ``(n_write, 3)`` per-state ⟨0|r̂_α|S⟩
-    # from ``absorption_common.exciton_dipoles_distributed`` (TDA: X; full
-    # BSE: both halves, Σ X conj(d) − Σ Y d), written beside the eigenvectors
-    # as ``exciton_data/dipoles`` (1, n_write, 3, 2) — a LORRAX extension BGW
-    # readers ignore (``eigenvectors.h5.spec``).
-    # ``dipole_attrs`` (optional) are written as that dataset's attributes:
-    # a kgrid_fine run stamps where its dipoles came from.
-    RYD2EV = 13.6056980659
-    if dipoles is not None:
-        dipoles = np.asarray(dipoles)
-        if dipoles.shape != (int(n_write), 3):
-            raise ValueError(
-                f"write_eigenvectors_stream: dipoles must be the per-state "
-                f"(n_write, 3) = ({int(n_write)}, 3) array; got shape "
-                f"{dipoles.shape} with use_tda={use_tda}")
-    # ``gather_to_host``, not ``device_get``: see the ONE-writer note below for
-    # why this writer must not assume any particular solver's sharding.  On the
-    # replicated Lanczos arrays and on Davidson's already-host eigenvalues the
-    # helper degrades to the plain ``device_get`` that was here before.
-    eigenvalues = gather_to_host(eigenvalues[:n_write]) * RYD2EV
-    # The declared window must FIT inside what the solver actually carried.
-    # ``>=`` is the pad (trimmed in ``_to_bgw``); ``<`` is a caller that named
-    # more bands than it solved, which h5py would have reported five frames
-    # deeper as an unattributable "Can't broadcast".
-    n_cond, n_val = int(n_cond), int(n_val)
-    _nc_arr, _nv_arr = (int(s) for s in eigenvectors.shape[-3:-1])
-    if _nc_arr < n_cond or _nv_arr < n_val:
-        raise ValueError(
-            f"write_eigenvectors_stream: declared window n_cond={n_cond} "
-            f"n_val={n_val} does not fit the eigenvectors' (nc, nv) = "
-            f"({_nc_arr}, {_nv_arr}).  Pass the LOADER's resolved counts "
-            f"(data['n_cond'] / data['n_val']), not the CLI request — under "
-            f"band_degeneracy = snap the resolved window is the wider one.")
-    kpts = _generate_kpts_grid(nkx, nky, nkz, k_shift)
-    nk = kpts.shape[0]
-    ns = 1
-    nQ = 1
-    flavor = 2
-    bse_hamiltonian_size = ns * nk * n_val * n_cond
-    evec_sz = bse_hamiltonian_size if use_tda else 2 * bse_hamiltonian_size
-    exciton_Q_shifts = np.zeros((nQ, 3), dtype=np.float64)
-
-    def _to_bgw(comp, which):
-        # comp: (nc_pad, nv_pad, nk) -> BGW (nk, nc, nv, ns) layout.
-        #
-        # TRIM FIRST, FLIP SECOND, and the order is load-bearing.  The pad is
-        # appended at the TOP of each band axis, while BGW's convention
-        # reverses the valence axis (v=0 = highest valence,
-        # BSE/input_fi.f90:407) where our internal slice puts v=0 at the
-        # deepest valence.  Flipping before the trim would slide the pad
-        # columns to the FRONT and then keep them as the "highest valence"
-        # bands — zeros written under real band labels, silently.
-        comp = np.asarray(comp)
-        kept = comp[:n_cond, :n_val, :]
-        if comp.shape[0] > n_cond or comp.shape[1] > n_val:
-            # Everything outside the kept block, in one number.  The reference
-            # is the KEPT block's own scale, so this is a statement about
-            # weight and not about units.
-            w_kept = float(np.max(np.abs(kept))) if kept.size else 0.0
-            w_drop = max(
-                float(np.max(np.abs(comp[n_cond:, :, :])))
-                if comp.shape[0] > n_cond else 0.0,
-                float(np.max(np.abs(comp[:, n_val:, :])))
-                if comp.shape[1] > n_val else 0.0)
-            if w_drop > 1.0e-10 * max(w_kept, 1.0e-300):
-                raise ValueError(
-                    f"write_eigenvectors_stream: trimming eigenvector {which} "
-                    f"from (nc, nv) = ({comp.shape[0]}, {comp.shape[1]}) down "
-                    f"to the declared window ({n_cond}, {n_val}) would DISCARD "
-                    f"amplitude {w_drop:.3e} against a kept scale of "
-                    f"{w_kept:.3e}.  The mesh pad is exactly zero, so this is "
-                    f"not pad: the declared window is narrower than the one "
-                    f"that was solved.  Pass the LOADER's resolved counts "
-                    f"(data['n_cond'] / data['n_val']) — under "
-                    f"band_degeneracy = snap they exceed the CLI request.")
-        c = np.ascontiguousarray(
-            np.transpose(kept, (2, 0, 1))[:, :, ::-1][..., None],
-            dtype=np.complex128)
-        # Contiguous (nk, nc, nv, 1, 2) float64 view (real, imag interleaved)
-        # so HDF5 writes ONE contiguous slab per state instead of two stride-2
-        # hyperslabs along the innermost axis.
-        return c.view(np.float64).reshape(*c.shape, 2)
-
-    # ── PRE-FLIGHT, before any file exists ────────────────────────────────
-    # The declared window is a property of the RUN, not of a state, so state 0
-    # settles it for all of them — and settling it here means a wrong window
-    # refuses with nothing on disk instead of leaving the truncated
-    # ``eigenvectors.h5`` that the pre-fix crash left behind.  Runs on EVERY
-    # rank, above the rank-0 gate, for the lockstep reason set out below: the
-    # gather is a global collective and the refusal is a function of shapes and
-    # values every rank holds identically, so all ranks raise together.
-    _v0_packed_x = _v0_packed_y = None
-    if n_write > 0:
-        _v0 = gather_to_host(eigenvectors[0])
-        if use_tda:
-            _v0_packed_x = _to_bgw(
-                _v0[0] if np.ndim(_v0) == 4 else _v0, "0 (resonant X)")
-        else:
-            _v0_packed_x = _to_bgw(_v0[0], "0 (resonant X)")
-            _v0_packed_y = _to_bgw(_v0[1], "0 (coupling Y)")
-
-    # ── ONE writer ────────────────────────────────────────────────────────
-    # Only rank 0 may open ``output_file``.  MEASURED at P=64 / N_mu=10015
-    # (job 7879470, leg m24x64) when every rank reached the ``h5py.File(...,
-    # "w")`` below on one shared path: the ranks race each other truncating
-    # it and the step exits rc=1 with "Unable to synchronously create file
-    # (file signature not found)" — QUALITY_PATTERNS #7 in production.
-    #
-    # WHY ``gather_to_host`` AND NOT ``jax.device_get``.  A writer must not
-    # depend on a solver's layout to be correct.  Replication holds on the
-    # Lanczos routes but NOT on ``solver = davidson``, which returns ``X`` on
-    # the solve sharding ``P(None,"x","y",None)``; a bare ``device_get`` died
-    # there on every rank at P>1 with "Fetching value for `jax.Array` that
-    # spans non-addressable (non process local) devices".  ``bse_solve``
-    # now pins Davidson to the replicated convention too, but any future
-    # solver — or any caller handing this function a solve-sharded array —
-    # would resurrect the crash.  ``common.collectives.gather_to_host`` asks
-    # "does this process hold all of it?" instead of assuming, and degrades
-    # to exactly ``device_get`` when the array is replicated or
-    # single-process, so the 1-GPU path is unchanged.
-    #
-    # The fetches stay UNGATED on both branches on purpose: ``eigenvectors[i]``
-    # slices a GLOBAL array, which dispatches an XLA computation every process
-    # must enter, and ``gather_to_host``'s collective arm is chosen on
-    # ``is_fully_addressable``/``is_fully_replicated``, both GLOBAL properties —
-    # so every rank takes the same arm and the ranks stay in lockstep.  A
-    # rank-0-only body would hang the multi-process client rather than fix
-    # anything.  State 0 was already gathered on every rank in pre-flight above,
-    # so both branches start at state 1.
-    if jax.process_index() != 0:
-        for i in range(1, n_write):
-            gather_to_host(eigenvectors[i])
-        return
-
-    def _int(group, name, value):
-        group.create_dataset(name, data=np.int32(value))
-
-    with h5py.File(output_file, "w") as f:
-        exciton_header = f.create_group("exciton_header")
-        _int(exciton_header, "versionnumber", 1)
-        _int(exciton_header, "flavor", flavor)
-        if qp_rotations_file is not None:
-            exciton_header.attrs["transition_basis"] = "qp_rotations"
-            exciton_header.attrs["qp_rotations_file"] = os.path.abspath(
-                qp_rotations_file)
-
-        params = exciton_header.create_group("params")
-        _int(params, "bse_hamiltonian_size", bse_hamiltonian_size)
-        _int(params, "evec_sz", evec_sz)
-        _int(params, "nevecs", n_write)
-        _int(params, "ns", ns)
-        _int(params, "nc", n_cond)
-        _int(params, "nv", n_val)
-        _int(params, "spin_kernel", spin_kernel)
-        _int(params, "use_tda", 1 if use_tda else 0)
-
-        kpoints = exciton_header.create_group("kpoints")
-        _int(kpoints, "nk", nk)
-        _int(kpoints, "nQ", nQ)
-        kpoints.create_dataset("kpts", data=kpts)                     # (nk, 3)
-        kpoints.create_dataset("exciton_Q_shifts", data=exciton_Q_shifts)
-
-        exciton_data = f.create_group("exciton_data")
-        exciton_data.create_dataset("eigenvalues", data=np.asarray(eigenvalues, np.float64))
-        shape = (nQ, n_write, nk, n_cond, n_val, ns, 2)
-        evec_dset, left_dset, deex_dset, deex_left_dset = (
-            exciton_data.create_dataset(name, shape=shape, dtype=np.float64)
-            for name in ("eigenvectors", "eigenvectors_left",
-                         "eigenvectors_deexcitation",
-                         "eigenvectors_deexcitation_left"))
-
-        if wfn_path is not None:
-            _copy_mf_header(f, wfn_path, None if wfn_grid else (kpts, (nkx, nky, nkz), k_shift))
-
-        for i in range(n_write):
-            if i == 0:
-                packed_x = _v0_packed_x
-                packed_y = _v0_packed_y
-            else:
-                vec = gather_to_host(eigenvectors[i])
-                if use_tda:
-                    # (1, nc, nv, nk) sharded or (nc, nv, nk) unsharded -> resonant X.
-                    Xc = vec[0] if vec.ndim == 4 else vec
-                    packed_x = _to_bgw(Xc, f"{i} (resonant X)")
-                    packed_y = None
-                else:
-                    # (2, nc, nv, nk) = paired (X, Y) from the non-TDA solver.
-                    packed_x = _to_bgw(vec[0], f"{i} (resonant X)")
-                    packed_y = _to_bgw(vec[1], f"{i} (coupling Y)")
-            evec_dset[0, i] = packed_x
-            if packed_y is not None:
-                left_dset[0, i] = packed_x
-                deex_dset[0, i] = packed_y
-                deex_left_dset[0, i] = -packed_y
-
-        if dipoles is not None:
-            dset = exciton_data.create_dataset(
-                "dipoles",
-                data=np.stack([dipoles.real, dipoles.imag], axis=-1)[None])
-            for key, value in (dipole_attrs or {}).items():
-                dset.attrs[key] = value
-
-    log.info(f"Wrote {n_write} eigenvectors to {output_file}"
-             + ("" if use_tda else " (+ coupling Y)")
-             + ("" if dipoles is None else " (+ per-state dipoles)"))
+def write_eigenvectors_stream(*args, **kwargs):
+    """Canonical BGW ``eigenvectors.h5`` writer (unified in ``bse.bse_io``)."""
+    from .bse_io import write_eigenvectors_stream as _impl
+    return _impl(*args, **kwargs)
 
 
 
@@ -608,6 +324,7 @@ def resolve_n_occ(
     n_occ: Optional[int] = None,
     input_file: Optional[str] = None,
     fermi_energy: Optional[float] = None,
+    wfn=None,
 ) -> int:
     """Determine n_occ (count of occupied bands) for BSE band slicing.
 
@@ -636,6 +353,8 @@ def resolve_n_occ(
     """
     if n_occ is not None:
         return int(n_occ)
+    if wfn is not None:
+        return int(wfn.nelec)
 
     if input_file is not None:
         try:
@@ -693,6 +412,7 @@ def apply_eqp_and_reslice_bands(
     degeneracy_tol_ry: float = DEGENERACY_TOL_RY,
     *,
     enk_qp: Optional[np.ndarray] = None,
+    wfn=None,
 ) -> tuple[jax.Array, jax.Array, int]:
     """Apply BGW ``eqp1.dat`` corrections and re-slice the BSE band window.
 
@@ -717,7 +437,7 @@ def apply_eqp_and_reslice_bands(
             state_artifact_path=restart_file)
     else:
         enk_full_np = np.asarray(enk_qp)
-    n_occ_eff = resolve_n_occ(enk_full_np, n_occ=n_occ, input_file=input_file)
+    n_occ_eff = resolve_n_occ(enk_full_np, n_occ=n_occ, input_file=input_file, wfn=wfn)
     # Degeneracy guard, REPORT-ONLY here by construction.  The loader already
     # snapped the window on the DFT spectrum and ψ has been read at those
     # shapes; this function only re-derives ENERGIES, so widening now would
