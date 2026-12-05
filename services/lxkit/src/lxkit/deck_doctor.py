@@ -378,13 +378,19 @@ def inspect_deck(args) -> None:
                   Path(config.paths.kin_ion_file).resolve()),
     ))
 
-    from file_io.centroids import load_centroids
+    from file_io.centroids import read_centroid_table, refuse_lattice_rows
     from file_io.mf_header import read_mf_header
 
     header = read_mf_header(config.paths.wfn_file)
     material = infer_material_class(header.occs)
     validate_material_inputs(config, material)
-    _, _, n_rmu = load_centroids(config.paths.centroids_file, header.fft_grid)
+    _, _, lattice, n_rmu = read_centroid_table(
+        config.paths.centroids_file, header.fft_grid)
+    if config.bispinor:
+        # lorrax-gw's own limitation (gw_jax._load_system_inputs), said here
+        # before any GPU is spent.
+        refuse_lattice_rows(lattice, header.fft_grid,
+                            f"lorrax-gw bispinor ({config.paths.centroids_file})")
     print(f"MATERIAL_CLASS {material} source=WFN occupations")
 
     rows = required_input_paths(config, deck, n_rmu=n_rmu)

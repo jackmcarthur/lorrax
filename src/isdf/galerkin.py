@@ -6,10 +6,15 @@ when there are at most ``KMEANS_ABOVE x NODES_PER_FITTED_BAND`` per fitted
 band, else a smaller selection at ``NODES_PER_FITTED_BAND`` per band
 (``bandstructure.fh_interp.htransform_nodes``, cached beside the basis
 artifact).  Every coarse state of the fitted window
-is sampled there once, through the GW centroid-face path
-(``common.wfn_transforms.load_centroids_band_chunked``):
+is sampled there once, through GW's centroid face kernel
+(``common.psi_G_store.load_parent_psi_G``, a direct sum over the G sphere):
 
     Phi_k[(s, nu), n] = psi_{nk,s}(r_nu)                       nodal values.
+
+A point set is integer rows on a lattice, ``r = rows / lattice``: the FFT
+box for k-means nodes and box centroid tables, a finer centroid lattice for a
+refined centroid file (``file_io.centroids``); nodes and centroids each carry
+their own.
 
 Nodal values carry no metric, so the basis adds the diagonal quadrature
 metric ``W = diag(w_nu)`` of the nodes: one non-negative weight per node
@@ -52,10 +57,7 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 from jax import shard_map
 from common.collectives import device_put_process_local, gather_to_host
 from common.log import get_logger, message
-from common.wfn_transforms import (
-    FULL_BLOCH_TRANSFORM_SCHEME,
-    load_centroids_band_chunked,
-)
+from common.wfn_transforms import FULL_BLOCH_TRANSFORM_SCHEME
 from runtime.padding import spec_divisor
 
 log = get_logger(__name__)
@@ -186,8 +188,9 @@ class GalerkinBasis:
     ``node_weights``
     are the metric weights ``w_nu``, ``metric_eps = max_k ||G_k - 1||_2``.
     ``rank_physical = ns * n_nodes`` excludes the exact-null mesh pad.
-    ``node_indices`` are the nodes' FFT-grid indices (zero-weight nodes
-    dropped); ``requested_nodes`` the node set the fit was asked for, when
+    ``node_indices`` are the nodes' rows on their lattice (zero-weight nodes
+    dropped; ``basis_at_nodes.node_frac`` holds the positions);
+    ``requested_nodes`` the node set the fit was asked for, when
     it differs (the artifact's provenance).  ``refit_rcond`` (deck
     key ``htransform_qr_eps``) is used only by :func:`iter_galerkin_rchunks`,
     the relative cutoff of its node-Gram pseudo-inverse.  ``fit_seconds`` is
@@ -271,23 +274,31 @@ def _basis_decode(value) -> str:
     return bytes(raw.astype(np.uint8)).decode()
 
 
-def _basis_digest(indices) -> tuple[tuple[int, ...], str]:
+def _basis_digest(indices, lattice, fft_grid) -> tuple[tuple[int, ...], str]:
+    """Shape and digest of point rows on ``lattice``; the lattice enters the
+    digest only off the FFT box, so a box set keeps its earlier identity."""
     values = np.ascontiguousarray(np.asarray(indices, dtype="<i8"))
     shape = tuple(int(n) for n in values.shape)
     digest = hashlib.sha256()
     digest.update(np.asarray(shape, dtype="<i8").tobytes())
     digest.update(values.tobytes())
+    grid = np.asarray(lattice, dtype="<i8").reshape(3)
+    if not np.array_equal(grid, np.asarray(fft_grid, dtype="<i8").reshape(3)):
+        digest.update(grid.tobytes())
     return shape, digest.hexdigest()
 
 
-def _basis_provenance(*, wfn, meta, centroid_indices, node_indices,
-                      band_range, bispinor, refit_rcond) -> dict:
+def _basis_provenance(*, wfn, meta, centroid_indices, centroid_lattice,
+                      node_indices, node_lattice, band_range, bispinor,
+                      refit_rcond) -> dict:
     from common.parallel_transport import (
         WFN_FINGERPRINT_SCHEME, wfn_fingerprint)
 
     b0, b1 = (int(n) for n in band_range)
-    shape, centroid_hash = _basis_digest(centroid_indices)
-    node_shape, node_hash = _basis_digest(node_indices)
+    shape, centroid_hash = _basis_digest(centroid_indices, centroid_lattice,
+                                         meta.fft_grid)
+    node_shape, node_hash = _basis_digest(node_indices, node_lattice,
+                                          meta.fft_grid)
     refit_rcond = float(refit_rcond)
     if b1 <= b0:
         raise ValueError("Galerkin basis band window is empty")
@@ -357,18 +368,23 @@ def _basis_write_meta(io, basis: GalerkinBasis, provenance: dict) -> None:
 
 
 def write_galerkin_basis(path, basis: GalerkinBasis, *, wfn, meta,
-                         centroid_indices, bispinor, refit_rcond,
-                         mesh_xy: Mesh) -> None:
-    """Collectively publish one immutable mesh-neutral basis artifact."""
+                         centroid_indices, centroid_lattice, node_lattice,
+                         bispinor, refit_rcond, mesh_xy: Mesh) -> None:
+    """Collectively publish one immutable mesh-neutral basis artifact.
+
+    ``centroid_lattice`` / ``node_lattice`` are the lattices of the centroid
+    rows and of ``basis.node_indices``; both enter the provenance digests.
+    """
     import os
     from common.collectives import barrier, process_count, process_rank
     from file_io.slab_io import SlabIO
 
     provenance = _basis_provenance(
         wfn=wfn, meta=meta, centroid_indices=centroid_indices,
+        centroid_lattice=centroid_lattice,
         node_indices=basis.requested_nodes or basis.node_indices,
-        band_range=basis.band_range, bispinor=bispinor,
-        refit_rcond=refit_rcond)
+        node_lattice=node_lattice, band_range=basis.band_range,
+        bispinor=bispinor, refit_rcond=refit_rcond)
     _basis_check(basis, provenance)
     destination = os.path.abspath(os.fspath(path))
     job, step = os.environ.get("SLURM_JOB_ID", "local"), os.environ.get(
@@ -451,16 +467,22 @@ def _basis_read_meta(io) -> dict:
     }
 
 
-def read_galerkin_basis(path, *, wfn, meta, centroid_indices, node_indices,
-                        band_range, bispinor, refit_rcond, mesh_xy: Mesh,
+def read_galerkin_basis(path, *, wfn, meta, centroid_indices, centroid_lattice,
+                        node_indices, node_lattice, band_range, bispinor,
+                        refit_rcond, mesh_xy: Mesh,
                         extra_rank_pad: int = 0) -> GalerkinBasis:
-    """Collectively validate and read a basis on the caller's target mesh."""
+    """Collectively validate and read a basis on the caller's target mesh.
+
+    The centroid and node rows are compared with the artifact together with
+    their lattices (``centroid_lattice``, ``node_lattice``).
+    """
     import os
     from file_io.slab_io import SlabIO
 
     expected = _basis_provenance(
         wfn=wfn, meta=meta, centroid_indices=centroid_indices,
-        node_indices=node_indices, band_range=band_range, bispinor=bispinor,
+        centroid_lattice=centroid_lattice, node_indices=node_indices,
+        node_lattice=node_lattice, band_range=band_range, bispinor=bispinor,
         refit_rcond=refit_rcond)
     with SlabIO(os.path.abspath(os.fspath(path)), mode="r", mesh=mesh_xy) as io:
         stored = _basis_read_meta(io)
@@ -490,9 +512,10 @@ def read_galerkin_basis(path, *, wfn, meta, centroid_indices, node_indices,
     basis = GalerkinBasis(
         ctilde=ctilde,
         basis_at_nodes=_node_interp(
-            kept, nodal, meta=meta, wfn=wfn,
+            kept, node_lattice, nodal, meta=meta, wfn=wfn,
             nspinor=stored["nspinor"], target=target,
-            centroid_indices=centroid_indices),
+            centroid_indices=centroid_indices,
+            centroid_lattice=centroid_lattice),
         rank_physical=stored["rank"], band_range=stored["band_range"],
         node_indices=_index_rows(kept), loewdin=loewdin,
         node_weights=stored["node_weights"],
@@ -517,22 +540,25 @@ def _rank_carrier(physical: int, mesh_xy: Mesh, extra_rank_pad: int) -> int:
 
 
 def _index_rows(indices) -> tuple:
-    """FFT-grid index rows ``(n, 3)`` as a hashable tuple of int triples."""
+    """Lattice rows ``(n, 3)`` as a hashable tuple of int triples."""
     return tuple(tuple(int(v) for v in row)
                  for row in np.asarray(indices, dtype=np.int64).reshape(-1, 3))
 
 
-def _node_interp(node_indices, nodal, *, meta, wfn, nspinor: int,
-                 target=None, centroid_indices=None) -> NodalInterp:
-    """The :class:`NodalInterp` of the nodes around ``nodal``; with
-    ``target`` the states at the ISDF centroids ``centroid_indices``."""
+def _node_interp(node_indices, node_lattice, nodal, *, meta, wfn,
+                 nspinor: int, target=None, centroid_indices=None,
+                 centroid_lattice=None) -> NodalInterp:
+    """The :class:`NodalInterp` of the nodes around ``nodal`` (positions
+    ``rows / lattice``); with ``target`` the states at the ISDF centroids
+    ``centroid_indices`` on ``centroid_lattice``."""
     from common.ws_images import lattice_bohr
-    grid = np.asarray(meta.fft_grid, dtype=np.float64)[None, :]
-    frac = lambda idx: np.asarray(idx, dtype=np.int64).reshape(-1, 3) / grid
-    return NodalInterp(nodal, frac(node_indices), lattice_bohr(wfn),
-                       int(meta.sys_dim), nspinor, target=target,
+    from file_io.centroids import rows_to_frac
+    rows = lambda idx: np.asarray(idx, dtype=np.int64).reshape(-1, 3)
+    return NodalInterp(nodal, rows_to_frac(rows(node_indices), node_lattice),
+                       lattice_bohr(wfn), int(meta.sys_dim), nspinor,
+                       target=target,
                        target_frac=None if target is None else
-                       frac(centroid_indices))
+                       rows_to_frac(rows(centroid_indices), centroid_lattice))
 
 
 #: Scratch bound for one streamed normal-equation node-pair block.
@@ -782,9 +808,9 @@ def _loewdin(gram, *, mesh_xy=None, n_bands=None):
     return inv_half, float(np.max(np.abs(vals_host - 1.0)))
 
 
-def _orbit_labels(indices, sym, meta, what: str):
-    """Orbit label of every point of an orbit-closed FFT-index set (refused
-    otherwise, naming the remedy)."""
+def _orbit_labels(indices, lattice, sym, what: str):
+    """Orbit label of every point of an orbit-closed set of rows on
+    ``lattice`` (refused otherwise, naming the remedy)."""
     from symmetry_maps import (centroid_source_map_and_wrap,
                                permutation_orbit_labels)
     sym_matrices = np.asarray(sym.sym_matrices)
@@ -792,7 +818,7 @@ def _orbit_labels(indices, sym, meta, what: str):
         perm, _wrap = centroid_source_map_and_wrap(
             np.asarray(indices, dtype=np.int64), sym_matrices,
             np.asarray(sym.translations)[:sym_matrices.shape[0]],
-            tuple(int(n) for n in meta.fft_grid))
+            tuple(int(n) for n in lattice))
     except RuntimeError as exc:
         raise ValueError(
             f"fit_galerkin_basis: the {what} are not orbit-closed under the "
@@ -804,15 +830,28 @@ def _orbit_labels(indices, sym, meta, what: str):
     return permutation_orbit_labels(perm), int(sym_matrices.shape[0])
 
 
-def _sample(wfn, sym, meta, indices, bispinor, mesh_xy, band_range,
+def _sample(wfn, meta, indices, lattice, bispinor, mesh_xy, band_range,
             band_chunk_size):
-    """Mesh-legal ``(nk,nb,ns,n_pad)`` y-face samples, without a host gather."""
+    """Mesh-legal ``(nk,nb,ns,n_pad)`` y-face samples, without a host gather.
+
+    ``psi_{nk,s}(rows / lattice)`` at every full-zone k through GW's face
+    kernel (``common.psi_G_store.load_parent_psi_G``: one ψ(G) read, a direct
+    sum over each rank's G slots), on the FFT box or off it; returned at
+    ``P(None, None, None, 'y')``.
+    """
+    from common.psi_G_store import load_parent_psi_G
     nb = int(band_range[1]) - int(band_range[0])
-    psi_y, psi_x = load_centroids_band_chunked(
-        wfn, sym, meta, np.asarray(indices, dtype=np.int64), bool(bispinor),
-        mesh_xy, band_range=tuple(int(v) for v in band_range),
-        band_chunk_size=int(band_chunk_size))
+    psi_y, psi_x = load_parent_psi_G(
+        wfn=wfn, mesh_xy=mesh_xy, meta=meta,
+        band_range=tuple(int(v) for v in band_range),
+        band_chunk=int(band_chunk_size),
+        centroid_indices=np.asarray(indices, dtype=np.int64),
+        centroid_lattice=tuple(int(v) for v in lattice), placement="none",
+        bispinor=bool(bispinor), k_domain="full_bz",
+        print_fn=log.debug).faces
     del psi_x
+    psi_y = jax.jit(lambda a: a, out_shardings=NamedSharding(
+        mesh_xy, P(None, None, None, 'y')))(psi_y)
     if int(psi_y.shape[2]) != int(meta.nspinor) or int(psi_y.shape[1]) != nb:
         raise ValueError(
             f"fit_galerkin_basis: centroid faces {tuple(psi_y.shape)} do "
@@ -823,7 +862,9 @@ def _sample(wfn, sym, meta, indices, bispinor, mesh_xy, band_range,
 def fit_galerkin_basis(
         wfn, sym, meta, centroid_indices, mesh_xy: Mesh,
         band_range: tuple[int, int], *,
+        centroid_lattice,
         node_indices=None,
+        node_lattice=None,
         log_fn=None,
         band_chunk_size: int = 64,
         bispinor: bool = False,
@@ -833,11 +874,12 @@ def fit_galerkin_basis(
 ) -> GalerkinBasis:
     """Sample the fitted window at the nodes (module docstring).
 
-    ``node_indices`` (FFT-grid indices, default: the ISDF centroids
-    ``centroid_indices``) and the centroids must both be orbit-closed
-    (refused otherwise, naming the remedy).  When the nodes are not the
-    centroids the window is also sampled at the centroids, the back-map
-    targets.  ``refit_rcond`` is recorded for :func:`iter_galerkin_rchunks`.
+    ``centroid_indices`` are rows on ``centroid_lattice`` (the FFT grid for a
+    box table); ``node_indices`` rows on ``node_lattice`` (default: the ISDF
+    centroids on their lattice).  Both sets must be orbit-closed (refused
+    otherwise, naming the remedy).  When the nodes are not the centroids the
+    window is also sampled at the centroids, the back-map targets.
+    ``refit_rcond`` is recorded for :func:`iter_galerkin_rchunks`.
     """
     if log_fn is None:
         log_fn = lambda *a, **kw: None
@@ -845,10 +887,15 @@ def fit_galerkin_basis(
     b_start, b_end = (int(v) for v in band_range)
     nb = b_end - b_start
     nspinor = int(meta.nspinor)
+    centroid_lattice = tuple(int(v) for v in centroid_lattice)
     centroids = np.asarray(centroid_indices, dtype=np.int64).reshape(-1, 3)
-    nodes = (centroids if node_indices is None else
-             np.asarray(node_indices, dtype=np.int64).reshape(-1, 3))
-    same = nodes.shape == centroids.shape and np.array_equal(nodes, centroids)
+    if node_indices is None:
+        nodes, node_lattice = centroids, centroid_lattice
+    else:
+        nodes = np.asarray(node_indices, dtype=np.int64).reshape(-1, 3)
+        node_lattice = tuple(int(v) for v in node_lattice)
+    same = (node_lattice == centroid_lattice and nodes.shape == centroids.shape
+            and np.array_equal(nodes, centroids))
     n_mu = int(nodes.shape[0])
     if nb <= 0:
         raise ValueError(
@@ -863,12 +910,13 @@ def fit_galerkin_basis(
             "(meta.mu_basis); the nodal htransform samples the canonical "
             "centroid table and needs meta.mu_basis = None")
 
-    labels, n_ops = _orbit_labels(nodes, sym, meta, "nodes")
+    labels, n_ops = _orbit_labels(nodes, node_lattice, sym, "nodes")
     if not same:
-        _orbit_labels(centroids, sym, meta, "ISDF centroids (targets)")
+        _orbit_labels(centroids, centroid_lattice, sym,
+                      "ISDF centroids (targets)")
     n_orbits = int(labels.max()) + 1
-    phi = _sample(wfn, sym, meta, nodes, bispinor, mesh_xy, (b_start, b_end),
-                  band_chunk_size)                       # (nk, nb, ns, n_mu)
+    phi = _sample(wfn, meta, nodes, node_lattice, bispinor, mesh_xy,
+                  (b_start, b_end), band_chunk_size)     # (nk, nb, ns, n_mu)
     t_sample = time.perf_counter() - t0
     w, gram = _quadrature_metric(phi, labels, mesh_xy=mesh_xy)
     inv_half, eps = _loewdin(gram, mesh_xy=mesh_xy, n_bands=nb)
@@ -900,12 +948,13 @@ def fit_galerkin_basis(
     ctilde = _compact_rows(coeff, nb, mesh_xy)
     nodal = _compact_rows(raw, nb, mesh_xy)
     del coeff, raw, weighted
+    from_centroids = (node_lattice == centroid_lattice
+                      and requested.shape == centroids.shape
+                      and np.array_equal(requested, centroids))
     target = None
     if not same:
-        from_centroids = (requested.shape == centroids.shape
-                          and np.array_equal(requested, centroids))
         target_phi = phi if from_centroids else _sample(
-            wfn, sym, meta, centroids, bispinor, mesh_xy,
+            wfn, meta, centroids, centroid_lattice, bispinor, mesh_xy,
             (b_start, b_end), band_chunk_size)
         target_face = _nodal_face(target_phi, np.arange(len(centroids)), mesh_xy)
         target = _compact_rows(target_face, nb, mesh_xy)
@@ -913,8 +962,6 @@ def fit_galerkin_basis(
     del phi
     loewdin = inv_half
     seconds = time.perf_counter() - t0
-    from_centroids = (requested.shape == centroids.shape
-                      and np.array_equal(requested, centroids))
     log_fn(
         f"  [nodes] {n_mu} nodes"
         + (" (the ISDF centroids)" if same else
@@ -943,8 +990,9 @@ def fit_galerkin_basis(
     basis = GalerkinBasis(
         ctilde=ctilde,
         basis_at_nodes=_node_interp(
-            nodes, nodal, meta=meta, wfn=wfn, nspinor=nspinor,
-            target=target, centroid_indices=None if same else centroids),
+            nodes, node_lattice, nodal, meta=meta, wfn=wfn, nspinor=nspinor,
+            target=target, centroid_indices=None if same else centroids,
+            centroid_lattice=centroid_lattice),
         rank_physical=rank_phys,
         band_range=(b_start, b_end),
         node_indices=_index_rows(nodes),

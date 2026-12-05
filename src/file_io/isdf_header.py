@@ -70,7 +70,7 @@ from .wfn_basis import (
     WavefunctionBasisReceipt,
     centroid_table_md5,
 )
-from .centroids import rows_to_frac
+from .centroids import read_centroid_header, rows_to_frac
 from .commit_state import open_h5_settled
 
 
@@ -276,6 +276,17 @@ def off_box_lattice(lattice, fft_grid) -> tuple | None:
     lattice = tuple(int(v) for v in np.asarray(lattice).reshape(3))
     box = tuple(int(v) for v in np.asarray(fft_grid).reshape(3))
     return None if lattice == box else lattice
+
+
+def table_lattice(centroids_file, fft_grid) -> tuple | None:
+    """The :func:`off_box_lattice` spelling of a centroid file's lattice.
+
+    What a reader of the tensor file fitted on ``centroids_file`` passes as
+    its ``centroid_lattice`` when it needs no rows itself: ``None`` for a
+    table of FFT-box cells (no lattice line, or a line naming the box).
+    """
+    lattice = read_centroid_header(centroids_file)[1]
+    return None if lattice is None else off_box_lattice(lattice, fft_grid)
 
 
 def refuse_isdf_lattice(recorded, expected, where) -> None:
