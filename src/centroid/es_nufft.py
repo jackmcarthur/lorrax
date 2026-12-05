@@ -202,6 +202,18 @@ def _es_weights_1d(u_1d, n_grid: int, w: int, beta: float, need_grad: bool):
     return idx, ker, dker
 
 
+def prepare_eval_weights(pts, grid_shape, w: int = 8, beta: float | None = None, sigma: float = 2.0,
+                         need_grad: bool = True):
+    """Precompute 1D periodic ES stencil indices and weights once across all k-points for a given ``pts (M, 3)``."""
+    w_i = int(w)
+    b = default_beta(w_i, sigma) if beta is None else float(beta)
+    n1, n2, n3 = (int(x) for x in grid_shape[:3])
+    ix, wx, dwx = _es_weights_1d(pts[:, 0], n1, w_i, b, need_grad=need_grad)
+    iy, wy, dwy = _es_weights_1d(pts[:, 1], n2, w_i, b, need_grad=need_grad)
+    iz, wz, dwz = _es_weights_1d(pts[:, 2], n3, w_i, b, need_grad=need_grad)
+    return (ix, iy, iz, wx, wy, wz, dwx, dwy, dwz)
+
+
 def _point_chunk_size(m: int, k_len: int, nc: int, itemsize: int, chunk_bytes: int) -> int:
     """Byte-driven point chunk size ``m_blk`` so each x-slice gather ``(m_blk, K, K, C)`` fits ``chunk_bytes``."""
     bytes_per_pt = max(1, int(k_len) * int(k_len) * int(nc) * int(itemsize))
@@ -209,7 +221,7 @@ def _point_chunk_size(m: int, k_len: int, nc: int, itemsize: int, chunk_bytes: i
 
 
 def _contract_block_val(u_flat, n2: int, n3: int, ix, iy, iz, wx, wy, wz):
-    """Separable 3D gather-contract for one chunk of points -> ``(m_blk, C)``, scanning over x-stencil."""
+    """Zero-transpose coalesced separable 3D gather-contract -> ``(m_blk, C)``, scanning over x-stencil."""
     m_blk, k_len = ix.shape
     nc = u_flat.shape[-1]
     yz_off = iy[:, :, None] * n3 + iz[:, None, :]
@@ -217,8 +229,9 @@ def _contract_block_val(u_flat, n2: int, n3: int, ix, iy, iz, wx, wy, wz):
     def step_x(acc, a):
         idx_a = (ix[:, a][:, None, None] * (n2 * n3) + yz_off).reshape(-1)
         g_a = jnp.take(u_flat, idx_a, axis=0).reshape(m_blk, k_len, k_len, nc)
-        tmp_y = jnp.einsum("mjkc,mk->mjc", g_a, wz)
-        tmp_x = jnp.einsum("mjc,mj->mc", tmp_y, wy)
+        # Coalesced along innermost C: avoids XLA's (m_blk, K, K, C) -> (m_blk, K, C, K) transpose copy!
+        tmp_y = jnp.sum(g_a * wz[:, None, :, None], axis=2)
+        tmp_x = jnp.sum(tmp_y * wy[:, :, None], axis=1)
         return acc + tmp_x * wx[:, a][:, None], None
 
     val, _ = lax.scan(step_x, jnp.zeros((m_blk, nc), u_flat.dtype), jnp.arange(k_len, dtype=jnp.int32))
@@ -226,20 +239,19 @@ def _contract_block_val(u_flat, n2: int, n3: int, ix, iy, iz, wx, wy, wz):
 
 
 def _contract_block_val_grad(u_flat, n2: int, n3: int, ix, iy, iz, wx, wy, wz, dwx, dwy, dwz):
-    """Fused separable 3D gather-contract -> ``(val, dx, dy, dz)``, each ``(m_blk, C)``."""
+    """Zero-transpose coalesced fused 3D gather-contract -> ``(val, dx, dy, dz)``, each ``(m_blk, C)``."""
     m_blk, k_len = ix.shape
     nc = u_flat.shape[-1]
     yz_off = iy[:, :, None] * n3 + iz[:, None, :]
-    wz2 = jnp.stack([wz, dwz], axis=-1)
-    wy2 = jnp.stack([wy, dwy], axis=-1)
 
     def step_x(acc, a):
         idx_a = (ix[:, a][:, None, None] * (n2 * n3) + yz_off).reshape(-1)
         g_a = jnp.take(u_flat, idx_a, axis=0).reshape(m_blk, k_len, k_len, nc)
-        az2 = jnp.einsum("mjkc,mkd->mjcd", g_a, wz2)
-        b0y = jnp.einsum("mjc,mjd->mcd", az2[..., 0], wy2)
-        b0, by = b0y[..., 0], b0y[..., 1]
-        bz = jnp.einsum("mjc,mj->mc", az2[..., 1], wy)
+        az = jnp.sum(g_a * wz[:, None, :, None], axis=2)
+        adz = jnp.sum(g_a * dwz[:, None, :, None], axis=2)
+        b0 = jnp.sum(az * wy[:, :, None], axis=1)
+        by = jnp.sum(az * dwy[:, :, None], axis=1)
+        bz = jnp.sum(adz * wy[:, :, None], axis=1)
         wxa = wx[:, a][:, None]
         dwxa = dwx[:, a][:, None]
         v0, vx, vy, vz = acc
@@ -249,39 +261,46 @@ def _contract_block_val_grad(u_flat, n2: int, n3: int, ix, iy, iz, wx, wy, wz, d
     return lax.scan(step_x, (z0, z0, z0, z0), jnp.arange(k_len, dtype=jnp.int32))[0]
 
 
-def _contract_block_grad_only(u_flat, n2: int, n3: int, ix, iy, iz, wx, wy, wz, dwx, dwy, dwz):
-    """Separable 3D gather-contract returning only spatial derivatives ``(dx, dy, dz)``, each ``(m_blk, C)``."""
+def _contract_block_pull(u_flat, n2: int, n3: int, ix, iy, iz, wx, wy, wz, dwx, dwy, dwz, cb_b):
+    """Contract-C-first exact pullback -> ``(m_blk, 3)`` float64 with ZERO stencil transpose or C-sized intermediates.
+
+    Because the ES weights ``wx, wy, wz, dwx, dwy, dwz`` are purely real, taking ``Re(sum_c conj(bar[c, m]) * U[...])``
+    immediately collapses the innermost contiguous ``C`` axis via a single zero-transpose batched GEMV into a tiny
+    ``float64 (m_blk, K, K)`` scalar field, eliminating both the ``(m_blk, K, K, C)`` transpose-copy and all ``(3, m_blk, C)``
+    accumulators while reducing real FLOPs.
+    """
     m_blk, k_len = ix.shape
     nc = u_flat.shape[-1]
     yz_off = iy[:, :, None] * n3 + iz[:, None, :]
-    wz2 = jnp.stack([wz, dwz], axis=-1)
-    wy2 = jnp.stack([wy, dwy], axis=-1)
 
     def step_x(acc, a):
         idx_a = (ix[:, a][:, None, None] * (n2 * n3) + yz_off).reshape(-1)
-        g_a = jnp.take(u_flat, idx_a, axis=0).reshape(m_blk, k_len, k_len, nc)
-        az2 = jnp.einsum("mjkc,mkd->mjcd", g_a, wz2)
-        b0y = jnp.einsum("mjc,mjd->mcd", az2[..., 0], wy2)
-        b0, by = b0y[..., 0], b0y[..., 1]
-        bz = jnp.einsum("mjc,mj->mc", az2[..., 1], wy)
-        wxa = wx[:, a][:, None]
-        dwxa = dwx[:, a][:, None]
-        vx, vy, vz = acc
-        return (vx + b0 * dwxa, vy + by * wxa, vz + bz * wxa), None
+        g_a = jnp.take(u_flat, idx_a, axis=0).reshape(m_blk, k_len * k_len, nc)
+        r_a = jnp.real(jnp.einsum("mnc,mc->mn", g_a, cb_b)).reshape(m_blk, k_len, k_len)
+        az = jnp.sum(r_a * wz[:, None, :], axis=2)
+        adz = jnp.sum(r_a * dwz[:, None, :], axis=2)
+        b0 = jnp.sum(az * wy, axis=1)
+        by = jnp.sum(az * dwy, axis=1)
+        bz = jnp.sum(adz * wy, axis=1)
+        wxa = wx[:, a]
+        dwxa = dwx[:, a]
+        return acc + jnp.stack([b0 * dwxa, by * wxa, bz * wxa], axis=1), None
 
-    z0 = jnp.zeros((m_blk, nc), u_flat.dtype)
-    return lax.scan(step_x, (z0, z0, z0), jnp.arange(k_len, dtype=jnp.int32))[0]
+    return lax.scan(step_x, jnp.zeros((m_blk, 3), jnp.float64), jnp.arange(k_len, dtype=jnp.int32))[0]
 
 
-def _eval_nufft_raw(u_grid, pts, w: int, beta: float, chunk_bytes: int):
+def _eval_nufft_raw(u_grid, pts, w: int, beta: float, chunk_bytes: int, weights=None):
     """Forward evaluation without ``custom_vjp`` wrapper -> ``(C, M)``."""
     n1, n2, n3, nc = u_grid.shape
     m = pts.shape[0]
     k_len = 2 * w
     u_flat = u_grid.reshape(n1 * n2 * n3, nc)
-    ix, wx, _ = _es_weights_1d(pts[:, 0], n1, w, beta, need_grad=False)
-    iy, wy, _ = _es_weights_1d(pts[:, 1], n2, w, beta, need_grad=False)
-    iz, wz, _ = _es_weights_1d(pts[:, 2], n3, w, beta, need_grad=False)
+    if weights is None:
+        ix, wx, _ = _es_weights_1d(pts[:, 0], n1, w, beta, need_grad=False)
+        iy, wy, _ = _es_weights_1d(pts[:, 1], n2, w, beta, need_grad=False)
+        iz, wz, _ = _es_weights_1d(pts[:, 2], n3, w, beta, need_grad=False)
+    else:
+        ix, iy, iz, wx, wy, wz = weights[:6]
 
     m_blk = _point_chunk_size(m, k_len, nc, jnp.dtype(u_grid.dtype).itemsize, chunk_bytes)
     n_full = m // m_blk
@@ -311,7 +330,7 @@ def _eval_nufft_raw(u_grid, pts, w: int, beta: float, chunk_bytes: int):
 
 
 def pull_nufft(u_grid, pts, bar, w: int = 8, beta: float | None = None, sigma: float = 2.0,
-               chunk_bytes: int = _DEFAULT_CHUNK_BYTES):
+               chunk_bytes: int = _DEFAULT_CHUNK_BYTES, weights=None):
     """Exact adjoint pullback: ``grad[mu, d] = Re sum_c conj(bar[c, mu]) * d/du_d f_c(u_mu)`` -> ``(M, 3)``."""
     w_i = int(w)
     b = default_beta(w_i, sigma) if beta is None else float(beta)
@@ -319,22 +338,17 @@ def pull_nufft(u_grid, pts, bar, w: int = 8, beta: float | None = None, sigma: f
     m = pts.shape[0]
     k_len = 2 * w_i
     u_flat = u_grid.reshape(n1 * n2 * n3, nc)
-    ix, wx, dwx = _es_weights_1d(pts[:, 0], n1, w_i, b, need_grad=True)
-    iy, wy, dwy = _es_weights_1d(pts[:, 1], n2, w_i, b, need_grad=True)
-    iz, wz, dwz = _es_weights_1d(pts[:, 2], n3, w_i, b, need_grad=True)
+    if weights is None or weights[6] is None:
+        ix, wx, dwx = _es_weights_1d(pts[:, 0], n1, w_i, b, need_grad=True)
+        iy, wy, dwy = _es_weights_1d(pts[:, 1], n2, w_i, b, need_grad=True)
+        iz, wz, dwz = _es_weights_1d(pts[:, 2], n3, w_i, b, need_grad=True)
+    else:
+        ix, iy, iz, wx, wy, wz, dwx, dwy, dwz = weights
     cbar = jnp.conj(bar.T)
 
     m_blk = _point_chunk_size(m, k_len, nc, jnp.dtype(u_grid.dtype).itemsize, chunk_bytes)
     n_full = m // m_blk
     rem = m - n_full * m_blk
-
-    def one_blk(ix_b, iy_b, iz_b, wx_b, wy_b, wz_b, dwx_b, dwy_b, dwz_b, cb_b):
-        vx, vy, vz = _contract_block_grad_only(
-            u_flat, n2, n3, ix_b, iy_b, iz_b, wx_b, wy_b, wz_b, dwx_b, dwy_b, dwz_b)
-        gx = jnp.real(jnp.sum(cb_b * vx, axis=1))
-        gy = jnp.real(jnp.sum(cb_b * vy, axis=1))
-        gz = jnp.real(jnp.sum(cb_b * vz, axis=1))
-        return jnp.stack([gx, gy, gz], axis=1)
 
     parts = []
     if n_full > 0:
@@ -352,19 +366,19 @@ def pull_nufft(u_grid, pts, bar, w: int = 8, beta: float | None = None, sigma: f
             cbar[:n_m].reshape(n_full, m_blk, nc),
         )
         if n_full == 1:
-            parts.append(one_blk(*(a[0] for a in args)))
+            parts.append(_contract_block_pull(u_flat, n2, n3, *(a[0] for a in args)))
         else:
-            _, out_b = lax.scan(lambda _, a: (None, one_blk(*a)), None, args)
+            _, out_b = lax.scan(lambda _, a: (None, _contract_block_pull(u_flat, n2, n3, *a)), None, args)
             parts.append(out_b.reshape(n_m, 3))
     if rem > 0:
         s = n_full * m_blk
-        parts.append(one_blk(
-            ix[s:], iy[s:], iz[s:], wx[s:], wy[s:], wz[s:], dwx[s:], dwy[s:], dwz[s:], cbar[s:]))
+        parts.append(_contract_block_pull(
+            u_flat, n2, n3, ix[s:], iy[s:], iz[s:], wx[s:], wy[s:], wz[s:], dwx[s:], dwy[s:], dwz[s:], cbar[s:]))
     return parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=0)
 
 
 def eval_and_grad_nufft(u_grid, pts, w: int = 8, beta: float | None = None, sigma: float = 2.0,
-                        chunk_bytes: int = _DEFAULT_CHUNK_BYTES):
+                        chunk_bytes: int = _DEFAULT_CHUNK_BYTES, weights=None):
     """Fused single-pass evaluation of ``val (C, M)`` and exact analytic spatial gradient ``dval (3, C, M)``."""
     w_i = int(w)
     b = default_beta(w_i, sigma) if beta is None else float(beta)
@@ -372,9 +386,12 @@ def eval_and_grad_nufft(u_grid, pts, w: int = 8, beta: float | None = None, sigm
     m = pts.shape[0]
     k_len = 2 * w_i
     u_flat = u_grid.reshape(n1 * n2 * n3, nc)
-    ix, wx, dwx = _es_weights_1d(pts[:, 0], n1, w_i, b, need_grad=True)
-    iy, wy, dwy = _es_weights_1d(pts[:, 1], n2, w_i, b, need_grad=True)
-    iz, wz, dwz = _es_weights_1d(pts[:, 2], n3, w_i, b, need_grad=True)
+    if weights is None or weights[6] is None:
+        ix, wx, dwx = _es_weights_1d(pts[:, 0], n1, w_i, b, need_grad=True)
+        iy, wy, dwy = _es_weights_1d(pts[:, 1], n2, w_i, b, need_grad=True)
+        iz, wz, dwz = _es_weights_1d(pts[:, 2], n3, w_i, b, need_grad=True)
+    else:
+        ix, iy, iz, wx, wy, wz, dwx, dwy, dwz = weights
 
     m_blk = _point_chunk_size(m, k_len, nc, jnp.dtype(u_grid.dtype).itemsize, chunk_bytes)
     n_full = m // m_blk
@@ -434,10 +451,12 @@ _EVAL_VJP_CACHE: dict[tuple[int, float, int], object] = {}
 
 
 def eval_nufft(u_grid, pts, w: int = 8, beta: float | None = None, sigma: float = 2.0,
-               chunk_bytes: int = _DEFAULT_CHUNK_BYTES):
+               chunk_bytes: int = _DEFAULT_CHUNK_BYTES, weights=None):
     """Evaluate 3D ES Type-2 NUFFT at fractional points ``pts (M, 3)`` -> ``(C, M)``, with exact ``custom_vjp``."""
     w_i = int(w)
     b = default_beta(w_i, sigma) if beta is None else float(beta)
+    if weights is not None:
+        return _eval_nufft_raw(u_grid, pts, w_i, b, int(chunk_bytes), weights=weights)
     key = (w_i, b, int(chunk_bytes))
     fn = _EVAL_VJP_CACHE.get(key)
     if fn is None:
@@ -447,19 +466,20 @@ def eval_nufft(u_grid, pts, w: int = 8, beta: float | None = None, sigma: float 
 
 
 def eval_bloch_nufft(u_grid, kvec, pts, scale: float = 1.0, w: int = 8, beta: float | None = None,
-                     sigma: float = 2.0, chunk_bytes: int = _DEFAULT_CHUNK_BYTES):
+                     sigma: float = 2.0, chunk_bytes: int = _DEFAULT_CHUNK_BYTES, weights=None, ek=None):
     """Evaluate ``scale * exp(2 pi i kvec . u_mu) * sum_G F[c, G] exp(2 pi i G . u_mu)`` -> ``(C, M)``."""
-    ek = jnp.exp((2j * jnp.pi) * (pts @ kvec)) * scale
-    return eval_nufft(u_grid, pts, w=w, beta=beta, sigma=sigma, chunk_bytes=chunk_bytes) * ek[None, :]
+    ek_v = (jnp.exp((2j * jnp.pi) * (pts @ kvec)) * scale) if ek is None else ek
+    return eval_nufft(u_grid, pts, w=w, beta=beta, sigma=sigma, chunk_bytes=chunk_bytes, weights=weights) * ek_v[None, :]
 
 
 def pull_bloch_nufft(u_grid, kvec, pts, bar, x_val=None, scale: float = 1.0, w: int = 8,
-                     beta: float | None = None, sigma: float = 2.0, chunk_bytes: int = _DEFAULT_CHUNK_BYTES):
+                     beta: float | None = None, sigma: float = 2.0, chunk_bytes: int = _DEFAULT_CHUNK_BYTES,
+                     weights=None, ek=None):
     """Exact pullback of ``f_c(u) = scale * exp(2 pi i k.u) * g_c(u)``: ``grad[mu, :] = Re sum_c conj(bar) d f_c / d u``."""
-    ek = jnp.exp((2j * jnp.pi) * (pts @ kvec)) * scale
-    bar_g = bar * jnp.conj(ek)[None, :]
-    grad_g = pull_nufft(u_grid, pts, bar_g, w=w, beta=beta, sigma=sigma, chunk_bytes=chunk_bytes)
+    ek_v = (jnp.exp((2j * jnp.pi) * (pts @ kvec)) * scale) if ek is None else ek
+    bar_g = bar * jnp.conj(ek_v)[None, :]
+    grad_g = pull_nufft(u_grid, pts, bar_g, w=w, beta=beta, sigma=sigma, chunk_bytes=chunk_bytes, weights=weights)
     if x_val is None:
-        x_val = eval_nufft(u_grid, pts, w=w, beta=beta, sigma=sigma, chunk_bytes=chunk_bytes) * ek[None, :]
+        x_val = eval_nufft(u_grid, pts, w=w, beta=beta, sigma=sigma, chunk_bytes=chunk_bytes, weights=weights) * ek_v[None, :]
     grad_k = (-2.0 * jnp.pi) * jnp.imag(jnp.sum(jnp.conj(bar) * x_val, axis=0))[:, None] * kvec[None, :]
     return grad_g + grad_k
