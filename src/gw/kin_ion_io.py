@@ -484,22 +484,14 @@ def main(argv=None):
             }
             if not live_pseudos:
                 V_loc_r = jnp.zeros((nx, ny, nz), dtype=jnp.float64)
-            elif world <= 1:
+            else:
+                # Run identically on all ranks so every process executes the exact same
+                # JAX Hankel compile sequence (INVARIANTS 21 cross_rank_compile_agreement).
                 V_loc_r = jnp.asarray(
                     build_ionic_and_core(
                         wfn, live_pseudos, (nx, ny, nz),
                         truncation_2d=ctx.truncation_2d)[0],
                     dtype=jnp.float64)
-            else:
-                if rank == 0:
-                    v_loc_0, _, _ = build_ionic_and_core(
-                        wfn, live_pseudos, (nx, ny, nz),
-                        truncation_2d=ctx.truncation_2d)
-                    v_loc_local = np.asarray(v_loc_0, dtype=np.float64)
-                else:
-                    v_loc_local = np.zeros((nx, ny, nz), dtype=np.float64)
-                V_loc_r = jnp.asarray(
-                    _psum_replicate(v_loc_local, mesh_xy), dtype=jnp.float64)
         vloc_progress.step()
         vloc_progress.finish()
 

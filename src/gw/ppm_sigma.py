@@ -1290,6 +1290,7 @@ def _invalid_static_kernels(wfns, Wc0_q, invalid_mask, meta, mesh_xy, q_wedge):
 @lru_cache(maxsize=8)
 def _mask_band_sigma_program(mesh_xy: Mesh, nb_sigma: int):
     """Zero carrier pad rows/columns past ``nb_sigma`` while keeping ``P(None,'x','y')``."""
+    from functools import partial
     @partial(jax.jit, out_shardings=NamedSharding(mesh_xy, P(None, "x", "y")))
     def _mask(sigma_kij):
         n = int(sigma_kij.shape[-1])

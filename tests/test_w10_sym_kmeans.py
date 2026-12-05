@@ -675,7 +675,7 @@ def test_kmeans_orbit_reduced_kpp_and_canonical_cache_reuse():
         labels, centroids, steps, mv_sq = km.weighted_kmeans_jax(
             avec, rho, N_c=4, max_steps=10, tolerance=1e-8, seed=42,
             mesh=mesh, mesh_axis=("x", "y"), init_method="kpp",
-            R=R, Rinv=Rinv, tau=tau, return_labels=False,
+            R=R, Rinv=Rinv, tau=tau, return_labels=False, orbit_init=True,
         )
     assert labels is None
     assert seen["n_logical"] == flat_idx.size

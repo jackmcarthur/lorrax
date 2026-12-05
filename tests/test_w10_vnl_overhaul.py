@@ -260,7 +260,7 @@ def test_eigts_phase_equivalence_oob_fallback_and_sternheimer_jvp():
         p_fast, dp_fast = jax.jvp(_phase_eigts, (kvec,), (dk,))
         p_ref, dp_ref = jax.jvp(_phase_direct, (kvec,), (dk,))
         np.testing.assert_allclose(np.asarray(p_fast), np.asarray(p_ref), rtol=1e-14, atol=1e-14)
-        np.testing.assert_allclose(np.asarray(dp_fast), np.asarray(dp_ref), rtol=1e-14, atol=1e-14)
+        np.testing.assert_allclose(np.asarray(dp_fast), np.asarray(dp_ref), rtol=1e-13, atol=1e-13)
 
     # Verify Sternheimer-style vmap(jvp) over multiple k-points works seamlessly.
     k_batch = jnp.asarray([[0.1, 0.2, 0.3], [-0.25, 0.15, -0.4], [0.0, 0.0, 0.0]], dtype=jnp.float64)

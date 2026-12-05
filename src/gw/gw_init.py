@@ -3450,6 +3450,7 @@ def _prepare_fresh_parent_faces(
     					name="Hartree precompile G slots").carrier)
     				_nb_h_pad0 = int(padded_axis(
     					_hartree_nb, _p_h0, name="Hartree retained bands").carrier)
+    				from jax.sharding import NamedSharding, PartitionSpec as P
     				compile_ahead(
     					_gslot_to_band_hartree_kernel(
     						mesh_xy, _hartree_nb, _nb_h_pad0, _ngk_in0),

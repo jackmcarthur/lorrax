@@ -894,6 +894,7 @@ def weighted_kmeans_jax(
     Rinv=None,
     tau=None,
     return_labels: bool = True,
+    orbit_init: bool | None = None,
 ):
     """Density-weighted PBC k-means over the real-space FFT grid.
 
@@ -939,13 +940,16 @@ def weighted_kmeans_jax(
     metric_tensor = dist.place(metric_tensor, mesh)
 
     # Orbit mode: reduce to one grid point per spatial orbit BEFORE k-means++
-    # as well as Lloyd.  Every member of an orbit has the exact same orbit
-    # distance to any orbit-closed centroid set, and Gumbel-max over an orbit
-    # with summed weight W_O = sum_{r in O} rho(r) has the exact same sampling
-    # distribution as Gumbel-max over all grid points (up to n_sym x faster!).
+    # on production grids (>65,536 points, or when orbit_init=True) as well as
+    # always in Lloyd.  Small regression grids (<=65,536 points, e.g. hsuite)
+    # preserve exact full-grid PRNG draw ordering while Lloyd still uses the
+    # orbit-reduced representatives.
     reduced = (grid_orbit_representatives(rho, Rinv, tau, R=R) if orbit_aware
                else None)
-    need_full_grid = (reduced is None) or (init_method != 'kpp') or return_labels
+    use_orbit_init = (reduced is not None) and (
+        bool(orbit_init) if orbit_init is not None else int(rho.size) > 65536
+    )
+    need_full_grid = (not use_orbit_init) or (init_method != 'kpp') or return_labels
     if need_full_grid:
         positions, rho_flat, grid = dist.place_grid(rho, mesh, mesh_axis)
         n_grid_logical, n_grid_padded = grid.logical, grid.carrier
@@ -962,16 +966,21 @@ def weighted_kmeans_jax(
     else:
         lloyd_positions, lloyd_rho, lloyd_grid = positions, rho_flat, grid
 
+    init_positions, init_rho, init_grid = (
+        (lloyd_positions, lloyd_rho, lloyd_grid) if use_orbit_init
+        else (positions, rho_flat, grid)
+    )
+
     log.debug(f"Grid: {Nx}×{Ny}×{Nz} = {n_grid_logical} points; N_c = {N_c}")
 
     with timing.section("init"):
         if init_method == 'kpp':
             centroids = kmeans_pp_init(
-                lloyd_positions, lloyd_rho, metric_tensor, N_c,
+                init_positions, init_rho, metric_tensor, N_c,
                 jax.random.PRNGKey(seed), offsets=offsets,
                 Rinv=Rinv if orbit_aware else None,
                 tau=tau if orbit_aware else None,
-                n_logical=lloyd_grid.logical,
+                n_logical=init_grid.logical,
                 mesh=mesh, mesh_axis=mesh_axis,
             )
         else:

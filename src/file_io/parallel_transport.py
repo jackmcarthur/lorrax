@@ -1266,13 +1266,14 @@ def _sharded_velocity_validation_stats(
     nb = int(reconstructed.shape[-1])
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
     if nb % px == 0 and nb % py == 0:
-        from common.collectives import replicate_to_mesh
+        from common.collectives import gather_to_host, replicate_to_mesh
 
         def _rep(x):
             if isinstance(x, jax.Array):
                 sh = getattr(x, "sharding", None)
                 if isinstance(sh, NamedSharding) and sh.mesh == mesh and sh.is_fully_replicated:
                     return x
+                x = gather_to_host(x)
             return replicate_to_mesh(np.asarray(x, dtype=np.float64), mesh)
 
         en_rep_in = _rep(energies)

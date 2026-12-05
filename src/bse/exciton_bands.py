@@ -704,6 +704,7 @@ def _build_exchange_tiles(Qpath, *, route, mesh_xy, V_q0, V_ongrid, kgrid_vq,
     from .exchange_path import _hermitize, _place_xy, _slice_ongrid_herm, _stack_xy_fn, _tile_index
     grid_xy = NamedSharding(mesh_xy, P("x", "y"))
     nQ = int(np.shape(Qpath)[0])
+    from .exchange_path import is_gamma_q
     kgrid_vq = np.asarray(kgrid_vq, dtype=np.int64)
     v_gamma = (device_put_process_local(V_q0, grid_xy)
                if mesh_xy is None else _place_xy(V_q0, mesh_xy))

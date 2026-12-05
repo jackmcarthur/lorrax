@@ -1078,7 +1078,7 @@ def dense_matrix_k_sharded(
     ``NamedSharding(mesh, P('x', 'y'))`` and ``h_pad`` is replicated scalar.
     """
     from jax.sharding import NamedSharding
-    from common.collectives import replicate_to_mesh
+    from common.collectives import gather_to_host, replicate_to_mesh
 
     ngkmax = int(T_diag.shape[0])
     n = int(nspinor) * ngkmax
@@ -1096,6 +1096,7 @@ def dense_matrix_k_sharded(
             sh = getattr(x, "sharding", None)
             if isinstance(sh, NamedSharding) and sh.mesh == mesh and sh.is_fully_replicated:
                 return x
+            x = gather_to_host(x)
         return replicate_to_mesh(np.asarray(x), mesh)
 
     T_rep = _rep_leaf(T_diag)

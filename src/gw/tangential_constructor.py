@@ -251,6 +251,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
         to_batch = face_to_batch_reshard(mesh_xy)
     # Overlap Round-0 direction-selection XLA compiles with RoundReader HDF5 reads.
     if rounds and execution == 'local':
+        import jax.numpy as jnp
         from common.jax_compile_cache import compile_ahead
         from gw.tangential_directions import precompile_subspace_eigh_ahead
         _r0_batch = len(rounds[0][0])
