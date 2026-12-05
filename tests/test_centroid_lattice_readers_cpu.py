@@ -328,6 +328,29 @@ def test_bsemat_gauge_map_on_box_cells_and_on_a_doubled_lattice(tmp_path, monkey
     np.testing.assert_allclose(got["fine"], got["box"], rtol=0, atol=1e-12)
 
 
+def _pin_in_process_solves(monkeypatch):
+    """Pin the fit's ``distributed`` solves to routes one process can run.
+
+    On a CPU mesh ``distributed`` is ScaLAPACK, which needs one JAX process per
+    mesh device (and the host FFI library); this test's mesh is four virtual
+    devices in one process.  ``solve_lu`` (the metric's nonnegative fit) takes
+    ``native2d`` and ``eigh`` (the Loewdin step) takes ``auto``; neither
+    changes what the doubled-lattice comparison compares.
+    """
+    import distrib_la
+    import distrib_la.nonnegative as nonnegative
+
+    def pinned(plan):
+        def pick(op, mesh, **kw):
+            if kw.get("backend") == "distributed":
+                kw["backend"] = "native2d" if op == "solve_lu" else "auto"
+            return plan(op, mesh, **kw)
+        return pick
+
+    monkeypatch.setattr(distrib_la, "plan", pinned(distrib_la.plan))
+    monkeypatch.setattr(nonnegative, "plan", pinned(nonnegative.plan))
+
+
 def test_htransform_basis_and_bands_on_a_doubled_lattice(monkeypatch):
     """The nodal htransform fit and its interpolated bands, box vs doubled.
 
@@ -353,6 +376,7 @@ def test_htransform_basis_and_bands_on_a_doubled_lattice(monkeypatch):
     mesh = Mesh(np.asarray(cpu[:4]).reshape(2, 2), ("x", "y"))
     monkeypatch.setattr(memory, "_RUN", dict(memory._RUN))
     memory.set_budget(1 << 28)
+    _pin_in_process_solves(monkeypatch)
 
     grid, kgrid, nb, ns = (6, 6, 6), (2, 2, 2), 8, 1
     fine_grid = tuple(SCALE * n for n in grid)
@@ -417,14 +441,9 @@ def test_htransform_basis_and_bands_on_a_doubled_lattice(monkeypatch):
                                     ("fine", centroids * SCALE, fine_grid)):
             for case, extra in (("centroid nodes", {}),
                                 ("box nodes", dict(node_indices=nodes, node_lattice=grid))):
-                try:
-                    basis = galerkin.fit_galerkin_basis(
-                        Loader(), sym, meta, rows, mesh, (0, nb),
-                        centroid_lattice=lattice, **extra)
-                except RuntimeError as exc:
-                    if "LibraryNotBuilt" not in str(exc):
-                        raise
-                    pytest.skip("the fit's CPU solve needs liblorrax_ffi_host.so")
+                basis = galerkin.fit_galerkin_basis(
+                    Loader(), sym, meta, rows, mesh, (0, nb),
+                    centroid_lattice=lattice, **extra)
                 interp = basis.basis_at_nodes
                 with xla_reference():
                     bands = compute_wfns_fi(
