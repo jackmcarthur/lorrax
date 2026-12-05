@@ -42,6 +42,7 @@ import place_fastb as pb
 import place_lib as pl
 import place_nio as pn
 import place_opt as po
+import place_probes_fast as ppf
 from test_w7_bfgs_ibz_nufft import _make_symmetric_ctx
 
 
@@ -444,7 +445,6 @@ def test_place_fast_stream_k_orbit_grad_no_z_bar_g_oom_and_parity(ns):
     assert abs(v_s - v_h) < 1e-13 * abs(v_h) + 1e-15
     assert abs(v_s - v_ref) < 1e-12 * abs(v_ref) + 1e-15
     # Along any orbit-closed direction (OrbitParam pull), orbit_grad=True matches unconstrained ref identically!
-    oid = np.zeros(len(pts), dtype=int)
     # Assign proper orbit IDs via point_permutations
     perm = og.point_permutations(pts, Rinv, tau, ctx.wfn.avec)
     visited = np.full(len(pts), -1, dtype=int)
@@ -456,7 +456,6 @@ def test_place_fast_stream_k_orbit_grad_no_z_bar_g_oom_and_parity(ns):
             cur += 1
     sp = po.OrbitParam(pts, visited, sym, ctx.wfn.avec)
     order = np.argsort(visited, kind="stable")
-    inv_order = np.argsort(order)
     # Verify exact parity between stream_k=True and stream_k=False raw gradients (both orbit_grad=True)
     assert np.linalg.norm(np.asarray(g_s) - np.asarray(g_h)) / np.linalg.norm(np.asarray(g_h)) < 1e-12
     # Verify pulled orbit gradient matches full-BZ unconstrained reference
@@ -591,3 +590,266 @@ def test_place_fastb_ibz_consistency_with_wfn_noise_and_fallback():
     assert s_fb._q is not None  # lazily built on non-closed fallback
     assert abs(vs_rnd - vr_rnd) < 1e-11 * abs(vr_rnd) + 1e-15
     assert np.linalg.norm(np.asarray(gs_rnd) - np.asarray(gr_rnd)) / np.linalg.norm(np.asarray(gr_rnd)) < 1e-10
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 6. Wave 11 Roofline Polish Fixes (#1-#5)
+# ─────────────────────────────────────────────────────────────────────────────
+def _walk_jaxpr_shapes(jpr):
+    out = set()
+    for e in jpr.eqns:
+        for v in e.outvars:
+            if hasattr(v, "aval"):
+                out.add(v.aval.shape)
+        for pval in e.params.values():
+            if hasattr(pval, "jaxpr"):
+                out |= _walk_jaxpr_shapes(pval.jaxpr)
+    return out
+
+
+def test_w11_fix4_probe_draw_and_gn_hessian_device_cache(monkeypatch):
+    """Fix #4: zero per-call D2H/H2D bounce of ctx.store.c in place_probes_fast.project & place_opt.gn_hessian."""
+    ctx = _make_symmetric_ctx(seed=201, ns=2, nl=4, nb=6, nocc=2, kmesh=(2, 2, 2), grid=(6, 6, 6))
+    mesh = _all_dev_mesh()
+    orig_put = pf.device_put_process_local
+    puts = []
+
+    def _spy_put(arr, sharding, **kw):
+        puts.append((isinstance(arr, jax.Array), tuple(arr.shape), int(arr.nbytes)))
+        return orig_put(arr, sharding, **kw)
+
+    monkeypatch.setattr(pf, "device_put_process_local", _spy_put)
+
+    # Cold probe draw: ctx.store.c must stay on device (no _c_host D2H, no numpy bounce of store.c)
+    p = ppf.fast_probes(ctx, n_rand=3, seed=0, mesh=mesh)
+    assert not hasattr(ctx, "_c_host"), "hoisted dev_cr=True must never copy ctx.store.c to host!"
+    cold_c_puts = [rec for rec in puts if rec[1] == tuple(ctx.store.c.shape)]
+    assert len(cold_c_puts) == 1 and cold_c_puts[0][0] is True, f"cold probe_draw bounced store.c to numpy: {cold_c_puts}"
+
+    # Warm probe draw: c & index tables hit cache -> ONLY xi_b is placed!
+    puts.clear()
+    p.draw(1)
+    assert len(puts) == 1, f"warm probe.draw should only place xi_b, got {puts}"
+    ref1 = pl.Probes(ctx, n_rand=3, seed=1)
+    assert np.allclose(np.asarray(p.c), np.asarray(ref1.c), rtol=1e-12, atol=1e-13)
+
+    # Warm gn_hessian: cold uses device jax.Array (no D2H), warm does ZERO store.c/g/k puts!
+    sym = ctx.wfn.space_group()
+    _, Rinv, tau = sym
+    reps = np.array([[0.21, 0.0, 0.0], [0.19, 0.19, 0.0]])
+    pts0, oid, _ = og.unfold_continuous(reps, Rinv, tau, ctx.wfn.avec, tol_bohr=1e-4)
+    sp = po.OrbitParam(pts0, oid, sym, ctx.wfn.avec)
+    pts_ord = sp.points(np.zeros(sp.n_free))
+
+    puts.clear()
+    h1 = po.gn_hessian(ctx, p, sp, pts_ord, occ_weight=0.5, mesh=mesh)
+    gn_cold_c = [rec for rec in puts if rec[1] == tuple(ctx.store.c.shape)]
+    assert len(gn_cold_c) == 1 and gn_cold_c[0][0] is True, f"cold gn_hessian bounced store.c to host: {gn_cold_c}"
+
+    puts.clear()
+    h2 = po.gn_hessian(ctx, p, sp, pts_ord, occ_weight=0.5, mesh=mesh)
+    gn_warm_c = [rec for rec in puts if rec[1] in (tuple(ctx.store.c.shape), tuple(ctx.store.g.shape))]
+    assert not gn_warm_c, f"warm gn_hessian re-transferred store.c/g: {gn_warm_c}"
+    assert np.allclose(h1, h2, rtol=1e-14, atol=1e-15)
+
+    # Cache invalidates cleanly when ctx.store.c is replaced
+    old_c = ctx.store.c
+    ctx.store.c = old_c * (1.0 + 0.0j) * np.exp(0.3j)
+    h3 = po.gn_hessian(ctx, p, sp, pts_ord, occ_weight=0.5, mesh=mesh)
+    assert np.allclose(h1, h3, rtol=1e-13, atol=1e-14)
+    assert ctx._gn_psi_refs[0] is ctx.store.c
+
+
+def test_w11_fix5_build_ibz_k_table_prescreen_fast_reject_and_parity():
+    """Fix #5: build_ibz_k_table 2-4 band pre-screen rejects broken symmetries without touching all nb bands."""
+    ctx_sym = _make_symmetric_ctx(seed=202, ns=2, nl=8, nb=16, nocc=6, kmesh=(2, 2, 2), grid=(6, 6, 6))
+    nk, nb, ns, ngmax = ctx_sym.store.c.shape
+    # Rebuild child wavefunctions in strict 2-band degenerate multiplet gauge so 2-band el is exact
+    tbl_raw = pf.build_ibz_k_table(ctx_sym, time_reversal=False, tol=1e-10)
+    assert tbl_raw is not None and tbl_raw.nk_ibz < nk
+    rng = np.random.default_rng(203)
+    for ik in range(nk):
+        if tbl_raw.u_blocks[ik] is not None:
+            blks = []
+            for b0 in range(0, nb, 2):
+                z = rng.standard_normal((2, 2)) + 1j * rng.standard_normal((2, 2))
+                q, _ = np.linalg.qr(z)
+                blks.append((b0, b0 + 2, q))
+            tbl_raw.u_blocks[ik] = blks
+    c_mult = pf._reconstruct_ibz_c(ctx_sym, tbl_raw)
+    ctx_sym.store.c = jnp.asarray(c_mult)
+    # Assign realistic degenerate 2-band multiplet energies identical across k-points (like AFM NiO)
+    el_row = np.repeat(np.arange(nb // 2, dtype=np.float64), 2)
+    ctx_sym.wfn.el = np.broadcast_to(el_row[None, :], (nk, nb)).copy()
+
+    # Valid crystal symmetry still reduces identically
+    tbl_ok = pf.build_ibz_k_table(ctx_sym, time_reversal=False, tol=1e-10)
+    assert tbl_ok is not None and tbl_ok.nk_ibz == tbl_raw.nk_ibz
+
+    # Spy wrapper around ctx.store.c that records whether the full (nk, nb, ns, ngmax) array is ever copied
+    class _BandTrackingStore:
+        def __init__(self, arr):
+            self._arr = np.asarray(arr, dtype=np.complex128)
+            self.shape = self._arr.shape
+            self.dtype = self._arr.dtype
+            self.full_copied = False
+            self.sliced_bands = []
+
+        def __array__(self, dtype=None, copy=None):
+            self.full_copied = True
+            return np.asarray(self._arr, dtype=dtype)
+
+        def __getitem__(self, item):
+            if isinstance(item, tuple) and len(item) >= 2:
+                self.sliced_bands.append(np.asarray(item[1]).tolist())
+            return self._arr[item]
+
+    # Case A: AFM-like broken symmetry on ALL bands -> rejected on first multiplet, ZERO full copy!
+    c_afm = c_mult.copy()
+    c_afm[1:] += 0.25 * (rng.standard_normal(c_afm[1:].shape) + 1j * rng.standard_normal(c_afm[1:].shape))
+    spy_afm = _BandTrackingStore(c_afm)
+    ctx_afm = SimpleNamespace(
+        wfn=ctx_sym.wfn, nl=ctx_sym.nl, nb=ctx_sym.nb, nocc=ctx_sym.nocc,
+        store=SimpleNamespace(c=spy_afm, g=ctx_sym.store.g, k=ctx_sym.store.k),
+    )
+    assert pf.build_ibz_k_table(ctx_afm, time_reversal=False, tol=1e-10) is None
+    assert not spy_afm.full_copied, "broken AFM symmetry must never materialize all nb bands!"
+    assert spy_afm.sliced_bands and len(spy_afm.sliced_bands[0]) <= 4
+
+    # Case B: Deep core bands 0..1 are symmetric, but VBM bands 4..5 break symmetry -> STILL caught in pre-screen!
+    c_vbm = c_mult.copy()
+    c_vbm[1:, 4:6] += 0.25 * (rng.standard_normal(c_vbm[1:, 4:6].shape) + 1j * rng.standard_normal(c_vbm[1:, 4:6].shape))
+    spy_vbm = _BandTrackingStore(c_vbm)
+    ctx_vbm = SimpleNamespace(
+        wfn=ctx_sym.wfn, nl=ctx_sym.nl, nb=ctx_sym.nb, nocc=ctx_sym.nocc,
+        store=SimpleNamespace(c=spy_vbm, g=ctx_sym.store.g, k=ctx_sym.store.k),
+    )
+    assert pf.build_ibz_k_table(ctx_vbm, time_reversal=False, tol=1e-10) is None
+    assert not spy_vbm.full_copied, "VBM-broken symmetry must be caught by VBM pre-screen without full copy!"
+
+
+@pytest.mark.parametrize("ns", [1, 2])
+@pytest.mark.parametrize("stream_k", [False, True])
+def test_w11_fix1_gram_adjoint_pull_tiled_parity_and_hbm_bound(ns, stream_k):
+    """Fix #1: M-row tiled _gram_bars_and_apply_tiled matches naive full-matrix reference & caps HBM."""
+    rng = np.random.default_rng(204 + 10 * ns + int(stream_k))
+    nk, nb, nl, nocc, m = 4, 6, 4, 2, 20
+    x = jnp.asarray(rng.standard_normal((nk, nb, ns, m)) + 1j * rng.standard_normal((nk, nb, ns, m)))
+    grams = jax.lax.map(lambda xk: pf._gram3_stack(xk, nl, nocc), x)
+    g4 = grams.reshape(nk, 3, ns, m, ns, m)
+
+    for nq in (1, 5):
+        z = rng.standard_normal((nq, 2, m, m)) + 1j * rng.standard_normal((nq, 2, m, m))
+        qqd = jnp.asarray(0.5 * (z + np.conj(np.swapaxes(z, -1, -2))))
+        kp_col = jnp.asarray(rng.integers(0, nk, size=nq), dtype=jnp.int32)
+        km_col = jnp.asarray(rng.integers(0, nk, size=nq), dtype=jnp.int32)
+
+        # Exact untiled reference
+        bl = jnp.zeros((ns, m, ns, m), dtype=jnp.complex128)
+        br = jnp.zeros((ns, m, ns, m), dtype=jnp.complex128)
+        bo = jnp.zeros((ns, m, ns, m), dtype=jnp.complex128)
+        for q in range(nq):
+            qe = qqd[q, 0][None, :, None, :]
+            qde = qqd[q, 1][None, :, None, :]
+            glm = grams[int(km_col[q]), 0].reshape(ns, m, ns, m)
+            grp = grams[int(kp_col[q]), 1].reshape(ns, m, ns, m)
+            gop = grams[int(kp_col[q]), 2].reshape(ns, m, ns, m)
+            bl = bl + jnp.conj(qe) * grp + jnp.conj(qde) * gop
+            br = br + qe * glm
+            bo = bo + qde * glm
+        ref = np.asarray(pf._apply_gram_bars(bl, br, bo, x[0], nl, nocc))
+
+        # Verify exact parity across exact-divisor, non-divisor (rem > 0), and full m_tile
+        for m_tile in (5, 7, m):
+            got = np.asarray(pf._gram_bars_and_apply_tiled(
+                x[0], None if stream_k else g4, x if stream_k else None,
+                qqd, kp_col, km_col, nl, nocc, stream_k=stream_k, m_tile=m_tile,
+            ))
+            assert np.linalg.norm(got - ref) / np.linalg.norm(ref) < 1e-13
+
+    # JAXPR HBM invariant: tiling m_tile=7 on m=20 must NEVER materialize full (ns, m, ns, m) bars
+    qqd5 = jnp.zeros((5, 2, m, m), dtype=jnp.complex128)
+    kp5 = jnp.zeros((5,), dtype=jnp.int32)
+    jpr = jax.make_jaxpr(
+        lambda xk, g_, xr, q_, kp_, km_: pf._gram_bars_and_apply_tiled(
+            xk, None if stream_k else g_, xr if stream_k else None,
+            q_, kp_, km_, nl, nocc, stream_k=stream_k, m_tile=7)
+    )(x[0], g4, x, qqd5, kp5, kp5)
+    shapes = _walk_jaxpr_shapes(jpr.jaxpr)
+    assert (ns, m, ns, m) not in shapes
+    assert (ns * m, ns * m) not in shapes
+
+
+def test_w11_fix2_hermitian_rfp_pack_unpack_and_hlo_all_gather_halving():
+    """Fix #2: RFP Hermitian pack/unpack gives 0.00e+00 parity, 0 scatters, and 2x smaller AG(grams/qqd)."""
+    rng = np.random.default_rng(205)
+    for n in (1, 2, 3, 4, 5, 16, 17, 40, 41):
+        z = rng.standard_normal((2, 3, n, n)) + 1j * rng.standard_normal((2, 3, n, n))
+        h = 0.5 * (z + np.conj(np.swapaxes(z, -1, -2)))
+        p = pf._pack_hermitian_rfp(jnp.asarray(h))
+        assert int(p.shape[-2] * p.shape[-1]) == n * (n + 1) // 2
+        u = np.asarray(pf._unpack_hermitian_rfp(p, n))
+        assert float(np.max(np.abs(u - h))) == 0.0
+        if n in (16, 17):
+            hlo_p = jax.jit(pf._pack_hermitian_rfp).lower(jnp.asarray(h)).compile().as_text()
+            hlo_u = jax.jit(lambda a: pf._unpack_hermitian_rfp(a, n)).lower(p).compile().as_text()
+            assert "scatter(" not in hlo_p and "scatter(" not in hlo_u
+
+    # Multi-device HLO proof: shard_mode='k' all-gather uses RFP half-size tensors for grams and qqd!
+    if len(jax.devices()) >= 2:
+        import re
+        ctx = _make_symmetric_ctx(seed=206, ns=2, nl=4, nb=6, nocc=2, kmesh=(2, 2, 2), grid=(6, 6, 6))
+        mesh = _all_dev_mesh()
+        probes = ppf.fast_probes(ctx, n_rand=3, seed=2, mesh=mesh)
+        pts = rng.random((20, 3))
+        pts_d = pf.device_put_process_local(pts, jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec()))
+        obj = pb.SeriesObjective(ctx, probes, mesh=mesh, shard_mode="k", ibz=False, use_nufft=False)
+        q_args, (nv, nx) = obj._q_args()
+        hlo = obj._prog.lower(pts_d, obj._psi_g, *q_args, -0.5 / nv, -0.5 / nx).compile().as_text()
+        ag_lines = [ln for ln in hlo.splitlines() if re.search(r"=\s+[^\n]*\ball-gather(?:-start)?\(", ln)]
+        assert any("[8,3,41,20]" in ln for ln in ag_lines), f"expected RFP grams [8,3,41,20] in {ag_lines}"
+        assert any("[8,2,21,10]" in ln for ln in ag_lines), f"expected RFP qqd [8,2,21,10] in {ag_lines}"
+
+
+def test_w11_fix3_series_q_loop_fused_gemm_chunk_parity_and_no_w_g_sum():
+    """Fix #3: fused [f; gint*f] @ ph_base matches reference across G-chunks and never allocates w_g_sum."""
+    ctx = _make_symmetric_ctx(seed=207, ns=1, nl=4, nb=6, nocc=2, kmesh=(2, 2, 2), grid=(6, 6, 6))
+    mesh = _one_dev_mesh()
+    probes = ppf.fast_probes(ctx, n_rand=4, seed=3, mesh=mesh)
+    pts = np.random.default_rng(208).random((18, 3))
+
+    ref_f = pf.FastObjective(ctx, probes, occ_weight=0.5, mesh=mesh, ibz=False)
+    ser = pb.SeriesObjective(ctx, probes, occ_weight=0.5, mesh=mesh, ibz=False, use_nufft=False)
+    vf, gf = ref_f.value_and_grad(pts)
+    vs, gs = ser.value_and_grad(pts)
+    assert abs(vs - vf) < 1e-12 * abs(vf) + 1e-15
+    assert np.linalg.norm(np.asarray(gs) - np.asarray(gf)) / np.linalg.norm(np.asarray(gf)) < 1e-11
+
+    # Direct _series_q_loop multi-chunk parity (g_chunk=17 with tail remainder vs unchunked) + JAXPR proof
+    pts_j = jnp.asarray(pts)
+    x, _, _ = pf._eval_psi_all((ctx.store.c, ctx.store.g, ctx.store.k), pts_j, ser._inv_sqrt_n, g_bounds=ser._g_bounds)
+    grams = jax.lax.map(lambda xk: pf._gram3_stack(xk, ctx.nl, ctx.nocc), x)
+    kq_d, _, f_d, q0_d, gint_d, w_d = ser._q_ibz_series
+    ng = int(f_d.shape[2])
+    m = len(pts)
+    assert ng > 25
+
+    gb_ref, (cv_r, cx_r, qqd_r) = pb._series_q_loop(
+        pts_j, grams, kq_d, f_d, q0_d, gint_d, w_d, -0.5, -0.5, 1e-9, ser._gs_bounds, g_chunk=ng)
+    for g_ch in (17, 25):
+        gb_c, (cv_c, cx_c, qqd_c) = pb._series_q_loop(
+            pts_j, grams, kq_d, f_d, q0_d, gint_d, w_d, -0.5, -0.5, 1e-9, ser._gs_bounds, g_chunk=g_ch)
+        assert np.allclose(np.asarray(gb_c), np.asarray(gb_ref), rtol=1e-12, atol=1e-13)
+        assert np.allclose(np.asarray(cv_c), np.asarray(cv_r), rtol=1e-13, atol=1e-14)
+        assert np.allclose(np.asarray(cx_c), np.asarray(cx_r), rtol=1e-13, atol=1e-14)
+        assert np.linalg.norm(np.asarray(qqd_c) - np.asarray(qqd_r)) / np.linalg.norm(np.asarray(qqd_r)) < 1e-12
+
+    # JAXPR proof: with g_chunk=17, NO full (ng, m) w_g_sum or ph_base is allocated, and GEMM has 4*q2p rows
+    jpr = jax.make_jaxpr(
+        lambda p_, g_, kq_, f_, q0_, gi_, w_: pb._series_q_loop(
+            p_, g_, kq_, f_, q0_, gi_, w_, -0.5, -0.5, 1e-9, ser._gs_bounds, g_chunk=17)
+    )(pts_j, grams, kq_d, f_d, q0_d, gint_d, w_d)
+    shapes = _walk_jaxpr_shapes(jpr.jaxpr)
+    assert (ng, m) not in shapes, f"full (n_G, M) w_g_sum/ph_base must not be materialized: {(ng, m)}"
+    q2p = int(f_d.shape[0] * f_d.shape[1])
+    assert (4 * q2p, 17) in shapes, "expected 4x widened [f; gint*f] GEMM LHS"

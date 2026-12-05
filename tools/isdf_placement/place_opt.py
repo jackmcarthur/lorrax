@@ -620,6 +620,31 @@ def _gn_kernel(mesh, nl, nocc, lam_rel, inv_sqrt_n, g_bounds, stream_k, n_rep):
     return fn
 
 
+def _get_gn_psi_rep(ctx, mesh):
+    """Cached replicated ``(c, g, k)`` on ``mesh`` for ``gn_hessian`` without per-call D2H/H2D bounce."""
+    store = ctx.store
+    refs = (store.c, store.g, store.k)
+    prev_refs = getattr(ctx, "_gn_psi_refs", None)
+    if prev_refs is None or any(a is not b for a, b in zip(prev_refs, refs)):
+        ctx._gn_psi_cache = {}
+        ctx._gn_psi_refs = refs
+    cache = ctx._gn_psi_cache
+    axes = tuple(mesh.axis_names)
+    key = (tuple(mesh.devices.flat), axes)
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+    rep = NamedSharding(mesh, PS())
+    placed = tuple(
+        pf.device_put_process_local(a if isinstance(a, jax.Array) else np.asarray(a), rep)
+        for a in refs
+    )
+    if len(cache) >= 2:
+        cache.pop(next(iter(cache)))
+    cache[key] = placed
+    return placed
+
+
 def gn_hessian(ctx, probes, sp, pts, lam_rel=1e-9, occ_weight=0.5, verbose=False, parts=False,
                mesh=None, stream_k="auto"):
     """Variable-projection Gauss-Newton matrix of J = (1 - a) J_v + a J_x in the reduced variables of ``sp``
@@ -658,13 +683,14 @@ def gn_hessian(ctx, probes, sp, pts, lam_rel=1e-9, occ_weight=0.5, verbose=False
 
     rep = NamedSharding(mesh, PS())
     by_all = NamedSharding(mesh, PS(axes))
-    put_rep = lambda a: pf.device_put_process_local(np.asarray(a), rep)
+    put_rep = lambda a: pf.device_put_process_local(a if isinstance(a, jax.Array) else np.asarray(a), rep)
     put_sh = lambda a: pf.device_put_process_local(a, by_all)
 
+    c_rep, g_rep, k_rep = _get_gn_psi_rep(ctx, mesh)
     nv, nx = float(probes.norm.sum()), float(probes.norm_occ.sum())
     kernel = _gn_kernel(mesh, ctx.nl, ctx.nocc, lam_rel, inv, g_bounds, stream_now, sp.n_rep)
     Hv_d, Hx_d = kernel(
-        put_rep(pts_np), put_rep(store.c), put_rep(store.g), put_rep(store.k),
+        put_rep(pts_np), c_rep, g_rep, k_rep,
         put_rep(sp._K), put_rep(sp.orbit.astype(np.int32)), put_rep(sp._var_pos.astype(np.int32)),
         put_sh(kq_pad), put_sh(c_pad), put_sh(w_pad))
     Hv = np.asarray(Hv_d.addressable_data(0))

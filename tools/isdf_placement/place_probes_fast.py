@@ -133,16 +133,23 @@ def _kernel(ctx, mesh, grid, nk, nq_pad, n_p, nbt, pb, hoist_w, hoist_ul, dev_cr
         return cache[key]
 
     nl, nb, ns = ctx.nl, ctx.nb, ctx.wfn.ns
-    if not hasattr(ctx, "_c_host"):                                 # host psi(G) store for io_callback fallback
-        ctx._c_host = np.asarray(ctx.store.c)                       # (nk, nb, ns, ngmax)
-    c_host = ctx._c_host
-    ngmax = c_host.shape[-1]
+    ngmax = int(ctx.store.c.shape[-1])
+    c_dtype = ctx.store.c.dtype
     n1, n2, n3 = grid
     m_r = n1 * n2 * n3
-    sds_r = jax.ShapeDtypeStruct((nb, ns, ngmax), c_host.dtype)
-    sds_l1 = jax.ShapeDtypeStruct((nl, ns, ngmax), c_host.dtype)
-    fetch_r = lambda kp: c_host[int(kp)]
-    fetch_l1 = lambda k: c_host[int(k), :nl]
+    need_host_c = (not dev_cr) or (not hoist_ul and not dev_cl)
+    if need_host_c:
+        if not hasattr(ctx, "_c_host") or getattr(ctx, "_c_host_ref", None) is not ctx.store.c:
+            ctx._c_host = np.asarray(ctx.store.c)                   # (nk, nb, ns, ngmax)
+            ctx._c_host_ref = ctx.store.c
+        c_host = ctx._c_host
+        sds_r = jax.ShapeDtypeStruct((nb, ns, ngmax), c_host.dtype)
+        sds_l1 = jax.ShapeDtypeStruct((nl, ns, ngmax), c_host.dtype)
+        fetch_r = lambda kp: c_host[int(kp)]
+        fetch_l1 = lambda k: c_host[int(k), :nl]
+    else:
+        sds_r = sds_l1 = fetch_r = fetch_l1 = None
+    del c_dtype
 
     def body(kps, kinv, i_r, kq_loc, xi, i_s, i_l, cr_arg, cl_arg):
         # 1. Hoist probe IFFTs w(q, bt, pb, r) ONCE outside one_kp (eliminates nk_loc x redundant IFFTs!)
@@ -248,6 +255,132 @@ def _assemble(out, kq_sel):
     return jnp.take_along_axis(o, kq_sel[:, None, :, None, None], axis=2)
 
 
+def _get_probe_c_dev(ctx, mesh, kps, nk, nk_pad, nl, dev_cr, hoist_ul, dev_cl):
+    """Cached device-resident ``(cr_arg, cl_arg)`` for ``project`` without per-call D2H/H2D bounce."""
+    c_src = ctx.store.c
+    if getattr(ctx, "_probe_c_ref", None) is not c_src:
+        ctx._probe_c_cache = {}
+        ctx._probe_c_ref = c_src
+    cache = ctx._probe_c_cache
+    axes = tuple(mesh.axis_names)
+    n_dev = int(np.prod([mesh.shape[a] for a in axes]))
+    key = (tuple(mesh.devices.flat), axes, int(nk), int(nk_pad), int(nl),
+           bool(dev_cr), bool(hoist_ul), bool(dev_cl))
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+
+    sh = NamedSharding(mesh, PS(axes))
+    rep = NamedSharding(mesh, PS())
+    c_dtype = c_src.dtype
+    is_dev = isinstance(c_src, jax.Array)
+
+    if dev_cr:
+        if is_dev:
+            c_pad = c_src if nk_pad == nk else c_src[jnp.asarray(kps)]
+            cr_arg = pf.device_put_process_local(c_pad, sh)
+        else:
+            c_np = np.asarray(c_src)
+            cr_arg = pf.device_put_process_local(c_np if nk_pad == nk else c_np[kps], sh)
+    else:
+        cr_arg = pf.device_put_process_local(np.zeros((1,), dtype=c_dtype), rep)
+
+    if hoist_ul and n_dev > 1:
+        if dev_cr:
+            cl_arg = cr_arg[:, :nl]                                 # pure local slice of sharded cr_arg
+        elif is_dev:
+            c_l = c_src[:, :nl] if nk_pad == nk else c_src[jnp.asarray(kps), :nl]
+            cl_arg = pf.device_put_process_local(c_l, sh)
+        else:
+            c_np = np.asarray(c_src)
+            cl_arg = pf.device_put_process_local(c_np[kps, :nl], sh)
+    elif dev_cl:
+        if is_dev:
+            cl_arg = pf.device_put_process_local(c_src[:, :nl], rep)
+        else:
+            cl_arg = pf.device_put_process_local(np.asarray(c_src)[:, :nl], rep)
+    else:
+        cl_arg = pf.device_put_process_local(np.zeros((1,), dtype=c_dtype), rep)
+
+    if len(cache) >= 2:
+        cache.pop(next(iter(cache)))
+    cache[key] = (cr_arg, cl_arg)
+    return cr_arg, cl_arg
+
+
+def _get_probe_tables_dev(ctx, qs, grid_req, mesh, n_dev, nk, nk_pad, nq, nq_pad, budget):
+    """Cached grid, hoisting flags, and device index tables for ``project`` (keyed on ``ctx``)."""
+    refs = (ctx.store.g, ctx.sph, ctx.live, ctx.kq)
+    prev_refs = getattr(ctx, "_probe_tbl_refs", None)
+    if prev_refs is None or any(a is not b for a, b in zip(prev_refs, refs)):
+        ctx._probe_grid_cache = {}
+        ctx._probe_tbl_cache = {}
+        ctx._probe_tbl_refs = refs
+
+    qs_key = tuple(qs)
+    grid_key = (qs_key, grid_req)
+    grid = ctx._probe_grid_cache.get(grid_key)
+    if grid is None:
+        if grid_req is None:
+            grid = exact_grid(ctx, qs)[0]
+        elif isinstance(grid_req, str):
+            grid = tuple(ctx.grid)
+        else:
+            grid = tuple(grid_req)
+        if len(ctx._probe_grid_cache) >= 4:
+            ctx._probe_grid_cache.pop(next(iter(ctx._probe_grid_cache)))
+        ctx._probe_grid_cache[grid_key] = grid
+
+    nl, nb, ns = ctx.nl, ctx.nb, ctx.wfn.ns
+    ngmax = int(ctx.store.c.shape[-1])
+    m_r = int(np.prod(grid))
+    cr_shard_bytes = (nk_pad // n_dev) * nb * ns * ngmax * 16
+    dev_cr = cr_shard_bytes <= int(_CR_DEV_HBM_FRACTION * budget)
+    cl_bytes = nk * nl * ns * ngmax * 16
+    dev_cl = cl_bytes <= int(_CL_DEV_HBM_FRACTION * budget)
+    ul_bytes = nk * nl * ns * m_r * 16
+    hoist_ul = dev_cl and (ul_bytes <= int(_UL_HOIST_HBM_FRACTION * budget))
+    sh_il = bool(hoist_ul and n_dev > 1)
+
+    axes = tuple(mesh.axis_names)
+    tbl_key = (qs_key, tuple(grid), tuple(mesh.devices.flat), axes, int(nk_pad), int(nq_pad), sh_il)
+    cached = ctx._probe_tbl_cache.get(tbl_key)
+    if cached is not None:
+        return grid, dev_cr, dev_cl, hoist_ul, cached
+
+    kinv, g0 = _umklapp(ctx, qs)                                    # (nq, nk), (nq, nk, 3)
+    g = np.asarray(ctx.store.g, np.int64)                           # (nk, ngmax, 3)
+    i_s = _flat(_signed(np.asarray(ctx.sph)[qs], ctx.grid), grid)   # (nq, ng)
+    a_l = _flat(g, grid)                                            # (nk, ngmax)
+    a_r = np.transpose(_flat(g[None, :, :, :] - g0[:, :, None, :], grid), (1, 0, 2))   # (nk, nq, ngmax)
+
+    kps = np.arange(nk_pad, dtype=np.int32) % nk
+    q_idx_pad = np.concatenate([np.arange(nq, dtype=np.int32), np.zeros(nq_pad - nq, dtype=np.int32)])
+    i_s_pad = i_s[q_idx_pad]
+    kinv_pad = kinv[q_idx_pad]                                      # (nq_pad, nk)
+    a_r_pad = a_r[:, q_idx_pad, :]                                  # (nk, nq_pad, ngmax)
+    kq_pad = np.asarray(ctx.kq, np.int32)[np.asarray(qs)[q_idx_pad]]   # (nq_pad, nk)
+
+    sh = NamedSharding(mesh, PS(axes))
+    rep = NamedSharding(mesh, PS())
+    put_sh = lambda a: pf.device_put_process_local(np.asarray(a), sh)
+    put_rep = lambda a: pf.device_put_process_local(np.asarray(a), rep)
+
+    entry = (
+        kps,
+        put_sh(kps),
+        put_sh(kinv_pad.T[kps]),
+        put_sh(a_r_pad[kps]),
+        put_sh(kq_pad),
+        put_rep(i_s_pad),
+        put_sh(a_l[kps]) if sh_il else put_rep(a_l),
+    )
+    if len(ctx._probe_tbl_cache) >= 2:
+        ctx._probe_tbl_cache.pop(next(iter(ctx._probe_tbl_cache)))
+    ctx._probe_tbl_cache[tbl_key] = entry
+    return grid, dev_cr, dev_cl, hoist_ul, entry
+
+
 def project(ctx, xi, qs, grid=None, batch=None, mesh=None, stats=None):
     """c[j, p, k, m, n] of ``place_lib`` for probe amplitudes ``xi (nq, P, ng)`` on the q indices ``qs``.
 
@@ -259,14 +392,20 @@ def project(ctx, xi, qs, grid=None, batch=None, mesh=None, stats=None):
     """
     t0 = time.time()
     qs = [int(q) for q in qs]
-    grid = exact_grid(ctx, qs)[0] if grid is None else tuple(ctx.grid) if isinstance(grid, str) else tuple(grid)
+    grid_req = None if grid is None else ("full" if isinstance(grid, str) else tuple(grid))
     mesh = default_mesh() if mesh is None else mesh
     axes = tuple(mesh.axis_names)
     n_dev = int(np.prod([mesh.shape[a] for a in axes]))
     budget = pf._rank_hbm_budget_bytes(mesh)
     nq, n_p, ng = xi.shape
-    nk, nl, nb, ns = ctx.wfn.nk, ctx.nl, ctx.nb, ctx.wfn.ns
-    ngmax = int(ctx.store.c.shape[-1])
+    nk, nl, ns = ctx.wfn.nk, ctx.nl, ctx.wfn.ns
+    nk_pad = -(-nk // n_dev) * n_dev
+    nq_pad = -(-nq // n_dev) * n_dev
+
+    grid, dev_cr, dev_cl, hoist_ul, tbl = _get_probe_tables_dev(
+        ctx, qs, grid_req, mesh, n_dev, nk, nk_pad, nq, nq_pad, budget)
+    kps, kps_d, kinv_d, ar_d, kq_d, is_d, il_arg = tbl
+
     m_r = int(np.prod(grid))
     if batch is None:
         prod_budget = min(5_000_000_000, max(64 << 20, budget // 4))
@@ -274,67 +413,21 @@ def project(ctx, xi, qs, grid=None, batch=None, mesh=None, stats=None):
     nbt = -(-n_p // min(batch, n_p))
     pb = -(-n_p // nbt)
 
-    kinv, g0 = _umklapp(ctx, qs)                                    # (nq, nk), (nq, nk, 3)
-    g = np.asarray(ctx.store.g, np.int64)                           # (nk, ngmax, 3)
-    i_s = _flat(_signed(np.asarray(ctx.sph)[qs], ctx.grid), grid)   # (nq, ng)
-    a_l = _flat(g, grid)                                            # (nk, ngmax)
-    a_r = np.transpose(_flat(g[None, :, :, :] - g0[:, :, None, :], grid), (1, 0, 2))   # (nk, nq, ngmax)
-
-    # Pad both nk and nq to multiples of n_dev for clean shard_map + all_to_all
-    nk_pad = -(-nk // n_dev) * n_dev
-    nq_pad = -(-nq // n_dev) * n_dev
-    kps = np.arange(nk_pad, dtype=np.int32) % nk
-    q_idx_pad = np.concatenate([np.arange(nq, dtype=np.int32), np.zeros(nq_pad - nq, dtype=np.int32)])
-
     xi_b = np.zeros((nq_pad, nbt * pb, ng), np.complex128)
     xi_b[:nq, :n_p] = xi
     if nq_pad > nq:
         xi_b[nq:] = xi_b[0:1]
-    i_s_pad = i_s[q_idx_pad]
-    kinv_pad = kinv[q_idx_pad]                                      # (nq_pad, nk)
-    a_r_pad = a_r[:, q_idx_pad, :]                                  # (nk, nq_pad, ngmax)
-    kq_pad = np.asarray(ctx.kq, np.int32)[np.asarray(qs)[q_idx_pad]]   # (nq_pad, nk)
 
-    # Byte-driven hoisting decisions (generalize across CUDA, ROCm, and CPU)
     w_bytes = nq_pad * nbt * pb * m_r * 16
     hoist_w = w_bytes <= int(_W_HOIST_HBM_FRACTION * budget)
-    cr_shard_bytes = (nk_pad // n_dev) * nb * ns * ngmax * 16
-    dev_cr = cr_shard_bytes <= int(_CR_DEV_HBM_FRACTION * budget)
-    cl_bytes = nk * nl * ns * ngmax * 16
-    dev_cl = cl_bytes <= int(_CL_DEV_HBM_FRACTION * budget)
-    ul_bytes = nk * nl * ns * m_r * 16
-    hoist_ul = dev_cl and (ul_bytes <= int(_UL_HOIST_HBM_FRACTION * budget))
 
-    sh = NamedSharding(mesh, PS(axes))
     rep = NamedSharding(mesh, PS())
-    put_sh = lambda a: pf.device_put_process_local(np.asarray(a), sh)
-    put_rep = lambda a: pf.device_put_process_local(np.asarray(a), rep)
-
-    c_np = np.asarray(ctx.store.c)
-    cr_arg = put_sh(c_np[kps]) if dev_cr else put_rep(np.zeros((1,), dtype=c_np.dtype))
-    if hoist_ul and n_dev > 1:
-        cl_arg = put_sh(c_np[kps, :nl])
-        il_arg = put_sh(a_l[kps])
-    elif dev_cl:
-        cl_arg = put_rep(c_np[:, :nl])
-        il_arg = put_rep(a_l)
-    else:
-        cl_arg = put_rep(np.zeros((1,), dtype=c_np.dtype))
-        il_arg = put_rep(a_l)
+    xi_d = pf.device_put_process_local(xi_b.reshape(nq_pad, nbt, pb, ng), rep)
+    cr_arg, cl_arg = _get_probe_c_dev(ctx, mesh, kps, nk, nk_pad, nl, dev_cr, hoist_ul, dev_cl)
 
     fn = _kernel(ctx, mesh, grid, nk, nq_pad, n_p, nbt, pb, hoist_w, hoist_ul, dev_cr, dev_cl)
     t1 = time.time()
-    c_pad = fn(
-        put_sh(kps),
-        put_sh(kinv_pad.T[kps]),
-        put_sh(a_r_pad[kps]),
-        put_sh(kq_pad),
-        put_rep(xi_b.reshape(nq_pad, nbt, pb, ng)),
-        put_rep(i_s_pad),
-        il_arg,
-        cr_arg,
-        cl_arg,
-    )
+    c_pad = fn(kps_d, kinv_d, ar_d, kq_d, xi_d, is_d, il_arg, cr_arg, cl_arg)
     c = c_pad if nq_pad == nq else c_pad[:nq]
     c.block_until_ready()
     if stats is not None:
