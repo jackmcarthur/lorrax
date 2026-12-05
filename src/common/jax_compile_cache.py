@@ -107,6 +107,7 @@ class _CacheState:
         # this thread is compiling.
         self._compile_local = threading.local()
         self._ahead: dict = {}         # id(module) -> _Ahead, until its Compiled exists
+        self._ahead_once: dict = {}    # (id(program), arg_sig) -> Future for compile_ahead_once
         self._pool = None              # compile_ahead's helper threads
         self.enabled = False
         self.dir = ""
@@ -1321,6 +1322,33 @@ def compile_ahead(program, *args) -> Future:
         if s._ahead.get(id(module)) is None:
             s._ahead[id(module)] = entry
     return _pool().submit(_compile_in_slot, lowered, entry)
+
+
+def _ahead_arg_key(arg):
+    """Hashable structural signature of a ``compile_ahead_once`` argument."""
+    shape = getattr(arg, "shape", None)
+    dtype = getattr(arg, "dtype", None)
+    if shape is not None and dtype is not None:
+        return (tuple(int(d) for d in shape), str(dtype), getattr(arg, "sharding", None))
+    return (type(arg), arg)
+
+
+def compile_ahead_once(program, *args) -> Future:
+    """Idempotent :func:`compile_ahead` deduplicated per ``(program, arg_signatures)``."""
+    try:
+        key = (id(program), tuple(_ahead_arg_key(a) for a in args))
+        hash(key)
+    except TypeError:
+        return compile_ahead(program, *args)
+    s = _STATE
+    with s._compile_event_lock:
+        fut = s._ahead_once.get(key)
+        if fut is not None and not (fut.done() and fut.exception() is not None):
+            return fut
+    fut = compile_ahead(program, *args)
+    with s._compile_event_lock:
+        s._ahead_once[key] = fut
+    return fut
 
 
 def compile_threads() -> int:

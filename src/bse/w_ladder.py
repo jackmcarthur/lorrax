@@ -142,33 +142,6 @@ def build_ladder_resolvent(mesh_xy: Mesh, data: dict, *, include_w: bool = True,
     return matvec, diag_h, gen, snapshot, make_bse_shardings(mesh_xy)
 
 
-def refuse_chain_path(include_w: bool) -> None:
-    """Refuse the ``w_omega_chain`` z^2 reduction for the ladder operator.
-
-    Wired-but-refused in the ``head_channel.refuse_if_unimplemented`` style: the
-    path is named, the reason is the algebra, and the generalization is a named
-    deferral rather than a half-build.
-    """
-    if not include_w:
-        return
-    raise NotImplementedError(
-        "w_omega_chain is refused for the ladder operator (include_w=True). "
-        "Its z^2 reduction assumes A - B = D EXACTLY (w_omega_chain.py:39-46 — "
-        "S = D^{1/2}(A+B)D^{1/2}, seed and readout scaled by D^{1/2}), which "
-        "holds for the RPA screening operator (A = D + V, B = V) and is broken "
-        "by the ladder: A - B = D - W_d + W_d^B. Using the chain here would "
-        "silently evaluate a DIFFERENT operator at every frequency, not an "
-        "approximation of this one. Physical finite-q R/A states also have "
-        "distinct vertices and diagonals; they cannot be identified in a "
-        "single N-dimensional real-linear action. The "
-        "correct structural certificate is full-space eta-pseudo-Hermiticity "
-        "(eta H = (eta H)^dag, eta = diag(I,-I)), not the N-dimensional SDY "
-        "kappa metric. A reusable frequency basis must retain the full 2N "
-        "operator. The direct path evaluates each "
-        "frequency with its own shifted block-GMRES solve "
-        "(bse_w_exact.apply_screening_resolvent_block).")
-
-
 @dataclass(frozen=True)
 class WLadderWedge:
     """The ladder ``W(z) - v`` bodies on the irreducible q-wedge.

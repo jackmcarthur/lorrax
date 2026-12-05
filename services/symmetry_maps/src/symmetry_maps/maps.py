@@ -14,7 +14,6 @@ import jax
 import jax.numpy as jnp
 from lxkit import device_put_process_local, device_put_process_local_cached
 from lxkit import permute_rows_local as _permute_isdf_rows_local
-from ._compat import deprecated_alias
 from .directed_edges import apply_band_matrix_symmetry
 from jax import shard_map
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
@@ -3951,18 +3950,3 @@ class KStarMap:
                 f"reduction={self.reduction:.2f}x, "
                 f"n_sym_spatial={self.n_sym_spatial})")
 
-
-# ─────────────────────────────────────────────────────────────────────────
-# Pre-sweep spellings — MODULE-LEVEL half of the compat layer
-# ─────────────────────────────────────────────────────────────────────────
-# The public API binds these too (``symmetry_maps/__init__.py``).  Both
-# levels are bound on purpose: a consumer that reaches this module
-# directly (the wave-1 shims did, and the sibling stamp branch still
-# calls the old names) must not care which binding it came through.
-# Retirement: see :mod:`symmetry_maps._compat`.
-
-#: DEPRECATED — :func:`unfold_isdf_operator`.
-unfold_v_q = deprecated_alias(unfold_isdf_operator, "unfold_v_q")
-#: DEPRECATED — :func:`spinor_rotation_for_sym_row`.
-trs_augment_U = deprecated_alias(
-    spinor_rotation_for_sym_row, "trs_augment_U")

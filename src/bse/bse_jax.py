@@ -104,6 +104,7 @@ def _preview_lanczos(
     full_bse_instability: str = "refuse",
     exchange_channel: str | None = None,
     sym=None,
+    wfn=None,
 ) -> dict:
     full_davidson = not tda and full_bse_solver == "davidson"
     if not tda and not full_davidson and kgrid is not None:
@@ -150,6 +151,7 @@ def _preview_lanczos(
             cell_volume=cell_volume,
             exchange_channel=exchange_channel,
             sym=sym,
+            wfn=wfn,
         )
         qp_rotation = data.get("qp_rotation")
         grid_x, grid_y = mesh_xy.devices.shape
@@ -166,7 +168,7 @@ def _preview_lanczos(
                 restart_file, eqp_file, input_file,
                 int(data["n_val"]), int(data["n_cond"]), n_occ, grid_x,
                 grid_y, degeneracy_mode=degeneracy_mode,
-                degeneracy_tol_ry=degeneracy_tol_ry)
+                degeneracy_tol_ry=degeneracy_tol_ry, wfn=wfn)
         # The BSE-grid htransform (kgrid_fine) and QP-rotation receipts: one
         # row each here, the whole receipt in the JSON sidecar.
         from common.scientific_output import (htransform_quality_lines,
@@ -286,11 +288,11 @@ def _preview_lanczos(
         from .bse_window import _parse_wfn_path
         n_occ_dip = (n_occ_eqp if n_occ_eqp is not None else resolve_n_occ(
             read_metadata(restart_file)["energies"], n_occ=n_occ,
-            input_file=input_file))
+            input_file=input_file, wfn=wfn))
         with timing.section("bse.exciton_dipoles"):
             d_alpha, de_cv = window_dipoles(
                 data, dipole_file, n_occ=n_occ_dip,
-                wfn_path=_parse_wfn_path(input_file))
+                wfn_path=_parse_wfn_path(input_file), wfn=wfn)
         # The noeh spectra sit at the operator's own (QP) transitions, not at
         # the velocity's (DFT) energies that divide the dipoles.
         de_op = window_transition_energies(data)
@@ -374,7 +376,7 @@ def _preview_lanczos(
         from .absorption_haydock import haydock_coefficients, write_haydock_outputs
         from .bse_window import _parse_wfn_path
         directions, labels = polarization_directions(
-            haydock["polarization"], _parse_wfn_path(input_file))
+            haydock["polarization"], _parse_wfn_path(input_file), wfn=wfn)
         with manual_stage(n_stages, n_stages, "Haydock absorption",
                           name="bse.haydock") as _hay:
             stage_row("recursion", f"{len(labels)} block(s) "
@@ -414,7 +416,8 @@ def _preview_lanczos(
         input_file, energies_ev, dipoles, nk, noeh=noeh,
         polarization=(spectrum or haydock or {}).get("polarization"),
         triplet=bgw_spin_kernel(int(data["psi_c_X"].shape[2]), include_W,
-                               channel=data.get("exchange_channel", "singlet")) == 0)
+                               channel=data.get("exchange_channel", "singlet")) == 0,
+        wfn=wfn)
     spectrum_files = []
     if dipoles is not None and spectrum is not None:
         # BerkeleyGW's absorption_eh.dat / absorption_noeh.dat from the solved
@@ -422,7 +425,7 @@ def _preview_lanczos(
         from .absorption_common import polarization_directions, write_state_spectra
         from .bse_window import _parse_wfn_path
         directions, labels = polarization_directions(
-            spectrum["polarization"], _parse_wfn_path(input_file))
+            spectrum["polarization"], _parse_wfn_path(input_file), wfn=wfn)
         spectrum_files = write_state_spectra(
             energies_Ry=eigenvalues_host[:n_eig], exciton_dipoles=dipoles,
             d_alpha=d_alpha, de_cv=de_op, directions=directions, labels=labels,
@@ -529,7 +532,7 @@ def _files_text(paths) -> str:
 
 
 def _write_all_roots(input_file, energies_ev, dipoles, nk: int, *, noeh=None,
-                     polarization=None, triplet=False) -> list[str]:
+                     polarization=None, triplet=False, wfn=None) -> list[str]:
     """Every root to BerkeleyGW's ``eigenvalues.dat`` (energies, or the dipole
     along a deck ``polarization``) or, with dipoles and no ``polarization``,
     its three-axis ``eigenvalues_b1.dat`` .. ``_b3.dat``
@@ -544,12 +547,16 @@ def _write_all_roots(input_file, energies_ev, dipoles, nk: int, *, noeh=None,
                                     write_bgw_eigenvalues, write_bgw_eigenvalues_noeh)
     from .bse_window import _parse_wfn_path
     wfn_path = _parse_wfn_path(input_file)
-    directions, labels = polarization_directions(polarization, wfn_path)
-    import h5py
-    with open_h5_settled(wfn_path, "r") as f:
-        celvol = float(f["mf_header/crystal/celvol"][()])
-        n_spin = int(f["mf_header/kpoints/nspin"][()])
-        n_spinor = int(f["mf_header/kpoints/nspinor"][()])
+    directions, labels = polarization_directions(polarization, wfn_path, wfn=wfn)
+    if wfn is not None:
+        celvol = float(wfn.cell_volume)
+        n_spin = int(wfn.nspin)
+        n_spinor = int(wfn.nspinor)
+    else:
+        with open_h5_settled(wfn_path, "r") as f:
+            celvol = float(f["mf_header/crystal/celvol"][()])
+            n_spin = int(f["mf_header/kpoints/nspin"][()])
+            n_spinor = int(f["mf_header/kpoints/nspinor"][()])
     if noeh is not None:
         write_bgw_eigenvalues_noeh(".", *noeh, n_spin=n_spin, n_spinor=n_spinor,
                                    vol_supercell=float(nk) * celvol,
@@ -1250,6 +1257,7 @@ def main(argv=None) -> int:
             full_bse_instability=args.full_bse_instability,
             exchange_channel=getattr(args, "spin_channel", None),
             sym=sym,
+            wfn=wfn,
         )
 
         wfn.close()

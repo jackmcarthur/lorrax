@@ -62,6 +62,7 @@ _BANNED_CLI_MODULES = frozenset({
     "psp.run_dense_h",
     "psp.run_nscf",
     "psp.run_sternheimer",
+    "runtime.chain",
     "tdagw.kernel_export",
     "tdagw.tdgw_bridge",
     "tdagw.tdgw_jax",
@@ -73,7 +74,6 @@ _BANNED_CLI_MODULES = frozenset({
 _DUAL_ROLE_CLI_MODULES = frozenset({
     "bse.exciton_bands",
     "gw.kin_ion_io",
-    "psp.get_DFT_mtxels",
     "psp.get_dipole_mtxels",
 })
 
@@ -81,14 +81,10 @@ _DUAL_ROLE_CLI_MODULES = frozenset({
 #: Never increase a count or add a new entry; delete entries once extracted.
 _LEGACY_LAZY_CLI_RATCHET: dict[tuple[str, str], int] = {
     ("bse.bse_densify", "bse.exciton_bands"): 1,
-    ("common.mtxel_sweep", "psp.get_DFT_mtxels"): 3,
     ("file_io.restart_bundle", "psp.get_dipole_mtxels"): 2,
     ("gw.cd.sigma", "gw.kin_ion_io"): 1,
     ("gw.dynamic_sigma", "gw.kin_ion_io"): 1,
-    ("gw.efermi", "psp.get_DFT_mtxels"): 1,
-    ("gw.gw_init", "psp.get_DFT_mtxels"): 1,
     ("gw.qsgw_head", "psp.get_dipole_mtxels"): 1,
-    ("gw.sc_iteration", "psp.get_DFT_mtxels"): 4,
 }
 
 

@@ -1147,22 +1147,6 @@ def _interp_with_deriv_jvp(primals, tangents):
     return val, slope * q_dot
 
 
-@jax.custom_jvp
-def _interp_with_two_derivs(q, dq, table, deriv_table, second_deriv_table):
-    """Table interpolation carrying two physical derivative levels."""
-    return _table_interp(q, dq, table)
-
-
-@_interp_with_two_derivs.defjvp
-def _interp_with_two_derivs_jvp(primals, tangents):
-    q, dq, table, deriv_table, second_deriv_table = primals
-    q_dot, _, _, _, _ = tangents
-    value = _table_interp(q, dq, table)
-    slope = _interp_with_deriv(
-        q, dq, deriv_table, second_deriv_table)
-    return value, slope * q_dot
-
-
 def _reduced_radial_values_on_cart(K_cart, dq, table, deriv_table=None):
     """Exact-origin reduced radial values shared by H and gauge vertices."""
     q2 = jnp.sum(K_cart * K_cart, axis=1)
@@ -1220,49 +1204,6 @@ def _atom_phase_factors(
 # ---------------------------------------------------------------------------
 # Per-k projector construction
 # ---------------------------------------------------------------------------
-
-def build_vnl_kdata(
-    k_idx: int,
-    setup: VNLSetup,
-    wfn, sym, meta,
-    *,
-    compute_dZ: bool = False,
-    include_phase_deriv: bool = False,
-    gvectors=None,
-) -> VNLKData:
-    """Build dense Z [and dZ] for one k-point (SymMaps path)."""
-    from psp.dft_operators import padded_gvectors
-
-    tab = padded_gvectors(wfn, k="full_bz") if gvectors is None else gvectors
-    G_pad, g_mask = tab.at(k_idx)
-    kvec = np.asarray(tab.kvecs[int(k_idx)], dtype=float)
-    kdata = _build_vnl_kdata_core(
-        kvec, np.asarray(G_pad, dtype=int), setup,
-        compute_dZ=compute_dZ, include_phase_deriv=include_phase_deriv)
-    mask_j = jnp.asarray(g_mask, dtype=kdata.Z.real.dtype)
-    if kdata.Z_dZ is not None:
-        z_dz = kdata.Z_dZ * mask_j[None, None, :]
-        return VNLKData(
-            Z=z_dz[0],
-            E_super=kdata.E_super,
-            nG=kdata.nG,
-            total_R=kdata.total_R,
-            dZ=z_dz[1:],
-            g_mask=g_mask,
-            E_compact=kdata.E_compact,
-            Z_dZ=z_dz,
-        )
-    return VNLKData(
-        Z=kdata.Z * mask_j[None, :],
-        E_super=kdata.E_super,
-        nG=kdata.nG,
-        total_R=kdata.total_R,
-        dZ=None if kdata.dZ is None else kdata.dZ * mask_j[None, None, :],
-        g_mask=g_mask,
-        E_compact=kdata.E_compact,
-        Z_dZ=None,
-    )
-
 
 def build_vnl_kdata_from_kvec(
     kvec: np.ndarray,
@@ -1437,69 +1378,6 @@ def _build_vnl_kdata_core(
         E_compact=setup.E_compact,
         Z_dZ=Z_dZ,
     )
-
-
-# ---------------------------------------------------------------------------
-# Uniform-gauge derivatives — canonical rows, bounded private coefficients
-# ---------------------------------------------------------------------------
-
-@jax.custom_jvp
-def _interp_reduced_on_cart(
-    K_cart, dq, table, dtable, d2table,
-):
-    """Exact-origin reduced radial table with physical Cartesian JVPs."""
-    return _reduced_radial_values_on_cart(K_cart, dq, table)
-
-
-@_interp_reduced_on_cart.defjvp
-def _interp_reduced_on_cart_jvp(primals, tangents):
-    K_cart, dq, table, dtable, d2table = primals
-    dK_cart, _, _, _, _ = tangents
-    q2 = jnp.sum(K_cart * K_cart, axis=1)
-    q_safe = jnp.sqrt(jnp.where(q2 > 0.0, q2, 1.0))
-    q = jnp.where(q2 > 0.0, q_safe, 0.0)
-    value = _reduced_radial_values_on_cart(K_cart, dq, table)
-    # The current/contact traces consume G'' only as a primal; its JVP slot
-    # is zero because no third Cartesian derivative is ever requested.
-    zero_d3 = jnp.zeros_like(d2table)
-    radial_prime = _interp_with_two_derivs(
-        q, dq, dtable, d2table, zero_d3)
-    radial_second = _interp_with_deriv(q, dq, d2table, zero_d3)
-    radial_prime_over_q = jnp.where(
-        q2[None, :] > 0.0,
-        radial_prime / q_safe[None, :],
-        radial_second)
-    tangent = radial_prime_over_q * jnp.sum(
-        K_cart * dK_cart, axis=1)[None, :]
-    return value, tangent
-
-
-def _assemble_projector_rows(
-    K_crys, K_cart, G_all, prefactor,
-    row_beta_idx, row_l, row_m, row_tau, *, l_max,
-):
-    """The single flattened production projector-row spelling."""
-    S_all = _all_solid_harmonics(K_cart, l_max=l_max)
-    G_r = G_all[row_beta_idx]
-    S_r = S_all[row_l, row_m]
-    phase_r = jnp.exp(-2j * jnp.pi * (K_crys @ row_tau.T)).T
-    c_il_r = prefactor * (1j) ** row_l
-    return c_il_r[:, None] * G_r * S_r * phase_r
-
-
-def _assemble_uniform_projector_rows(
-    k_crys, G_int, setup: VNLSetup,
-    row_beta_idx, row_l, row_m, row_tau,
-):
-    """Gauge-differentiable view of the canonical flattened row owner."""
-    K_crys = G_int.astype(jnp.float64) + k_crys[None, :]
-    K_cart = K_crys @ setup.B_dev
-    G_all = _interp_reduced_on_cart(
-        K_cart, setup.dq_dev, setup.G_table, setup.Gp_table,
-        setup.Gpp_table)
-    return _assemble_projector_rows(
-        K_crys, K_cart, G_all, setup.prefactor_dev,
-        row_beta_idx, row_l, row_m, row_tau, l_max=int(setup.l_max))
 
 
 def _atom_independent_gs_derivatives(

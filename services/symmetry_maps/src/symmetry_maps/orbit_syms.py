@@ -30,7 +30,6 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 
-from ._compat import deprecated_alias
 
 #: A service is independently installable and imports no ``common.log``: it logs on the
 #: ``lorrax.`` namespace directly (the handlers in ``common.log`` sit on that root).
@@ -2371,21 +2370,3 @@ def fft_grid_pullback_cached(sym_matrices, translations, fft_grid, *,
         matrices.tobytes(), matrices.shape, taus.tobytes(), taus.shape,
         grid, bool(validate))
 
-
-# ─────────────────────────────────────────────────────────────────────────
-# Pre-sweep spellings — MODULE-LEVEL half of the compat layer
-# ─────────────────────────────────────────────────────────────────────────
-# See the twin block at the foot of :mod:`symmetry_maps.maps` and the
-# retirement gate in :mod:`symmetry_maps._compat`.  The pair below is the
-# one the sweep existed for: identical names, opposite directions, a
-# recorded 4 eV silent failure for confusing them.
-
-#: DEPRECATED — :func:`centroid_source_map_and_wrap` (SOURCE map + wrap).
-compute_centroid_sym_perm = deprecated_alias(
-    centroid_source_map_and_wrap, "compute_centroid_sym_perm")
-#: DEPRECATED — :func:`fft_grid_pullback_perm` (PULL-BACK permutation).
-compute_rgrid_sym_perm = deprecated_alias(
-    fft_grid_pullback_perm, "compute_rgrid_sym_perm")
-#: DEPRECATED — :func:`real_space_action_tables`.
-build_real_space_syms = deprecated_alias(
-    real_space_action_tables, "build_real_space_syms")

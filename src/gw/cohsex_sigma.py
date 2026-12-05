@@ -531,39 +531,6 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
 # Static head addition — q→0 band-diagonal head correction for COHSEX.
 # ---------------------------------------------------------------------------
 
-def _replicate_head(head_kij, mesh_xy: Mesh):
-    """Replicate a q→0 head matrix (nk, nb_sigma, nb_sigma) on the mesh.
-
-    Shared by all four head placement sites (SX/COH in
-    :func:`_add_static_head`; bare-X in :func:`compute_cohsex_sigma` and
-    :func:`compute_sigma_x`).  Two concerns, in order:
-
-    1. The q→0 head is a GLOBAL correction and must be bit-identical on
-       every process.  On the full-BZ fallback path (e.g. a centroid set
-       whose orbit closure fails) each rank can compute it with
-       roundoff-level (~1e-19) divergence, so rank 0's copy is broadcast
-       first.  No-op single-process, and a value no-op when the ranks
-       already agree (the IBZ cascade path).
-    2. Placement uses ``device_put_process_local``, NOT a bare
-       ``jax.device_put``: on a multi-process replicated sharding the
-       latter silently runs multihost ``assert_equal`` — a P-linear
-       all-gather of the (nk, nb_sigma, nb_sigma) complex128 operand
-       (scorecard AA.1/Y.5).  Post-broadcast bit-identity is exactly
-       device_put_process_local's documented precondition;
-       LORRAX_CHECK_REPLICA=1 restores the assertion.  (AO-sweep
-       stragglers: the bare-X sites had neither the broadcast nor the
-       process-local placement, and _add_static_head paid the assert
-       all-gather on top of its broadcast — consolidated here, release
-       audit 2026-07-28.)
-    """
-    if jax.process_count() > 1:
-        from jax.experimental import multihost_utils
-        head_kij = multihost_utils.broadcast_one_to_all(head_kij)
-    from common.collectives import device_put_process_local
-    return device_put_process_local(
-        head_kij, NamedSharding(mesh_xy, P(None, None, None)))
-
-
 def _replicate_band_sigma(sigma_kij, mesh_xy: Mesh):
     """Place an already distributed N_b-class Sigma at its output seam.
 

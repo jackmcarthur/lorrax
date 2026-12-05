@@ -723,121 +723,6 @@ def _transport_warm_subspace_kernel(mesh_xy: Mesh, n_cond: int, nc_pad: int,
     return _transport
 
 
-def _solve_tda_bse_warm(payload: dict, mesh_xy: Mesh, *, n_eig: int,
-                        max_iter: int, davidson_tol_Ry: float,
-                        davidson_plan_key: str,
-                        warm_prev=None,
-                        davidson_precond: str = "exact",
-                        davidson_olsen: bool = False,
-                        davidson_eps_shift_Ry: float = 1e-3,
-                        davidson_margin: int | None = None,
-                        davidson_margin_tol_Ry=None,
-                        davidson_m_max=None,
-                        davidson_n_random_init: int = 5):
-    """TDA BSE Davidson solve matching ``bse_solve.solve_bse_sharded`` with
-    optional gauge-covariant adiabatic Q-continuation warm start.
-
-    Reuses the exact ``plan_key`` scheme of ``solve_bse_sharded`` (one compiled
-    Davidson plan across the entire Q-path) and updates ``solvers.davidson.LAST_RUN``.
-    Returns ``(eigenvalues_dev, raw_eigenvectors_dev, n_iter)``.
-    """
-    from common.collectives import replicate_to_mesh
-    from solvers.davidson import DEFAULT_M_MAX_FACTOR, LAST_RUN, davidson
-    from .bse_davidson_helpers import (
-        bse_diagonal_precond, build_bse_exact_diagonal, init_bse_subspace,
-        resolve_precond_route, w_q0_for_precond,
-    )
-    from .bse_solve import make_bse_shardings
-    from .bse_stack_matvec import build_bse_stack_matvec
-
-    nkx, nky, nkz = int(payload["nkx"]), int(payload["nky"]), int(payload["nkz"])
-    nk = nkx * nky * nkz
-    nc_pad, nv_pad = int(payload["n_cond_pad"]), int(payload["n_val_pad"])
-    n_cond, n_val = int(payload["n_cond"]), int(payload["n_val"])
-    n_flat = nc_pad * nv_pad * nk
-    sh = make_bse_shardings(mesh_xy)
-    head_tensor = payload.get("head_tensor")
-    exchange_channel = payload.get("exchange_channel", "singlet")
-    include_W = payload.get("W_R") is not None
-
-    matvec_ring = build_bse_stack_matvec(
-        mesh_xy, nkx, nky, nkz, kernel="bse" if include_W else "rpa",
-        exchange_channel=exchange_channel,
-        **({"head_tensor": True} if head_tensor is not None else {}),
-    )
-    if davidson_precond == "auto":
-        davidson_precond = resolve_precond_route("auto", n_flat)
-
-    _W_q0 = w_q0_for_precond(payload) if (include_W and davidson_precond == "exact") else None
-    psi_c_X, psi_c_Y = payload["psi_c_X"], payload["psi_c_Y"]
-    psi_v_X, psi_v_Y = payload["psi_v_X"], payload["psi_v_Y"]
-    eps_c = head_shifted_eps_c(payload["eps_c"], payload)
-    eps_v = payload["eps_v"]
-    W_R = payload["W_R"]
-    V_q0 = payload["V_q0"]
-    M = payload["M"]
-
-    operator_data = (psi_c_X, psi_c_Y, psi_v_X, psi_v_Y,
-                     eps_c, eps_v, W_R, V_q0, M, *(head_tensor or ()))
-
-    def apply_H(solver_data, V):
-        V = jax.lax.with_sharding_constraint(V, sh.X)
-        return matvec_ring(V, *solver_data[0])
-
-    bse_sharding = NamedSharding(mesh_xy, P(None, "x", "y", None))
-    diag_sh = NamedSharding(mesh_xy, P("x", "y", None))
-    _diag_H = None
-    if davidson_precond == "exact":
-        _diag_H = build_bse_exact_diagonal(
-            eps_c, eps_v, psi_c_X, psi_v_Y, _W_q0, M, V_q0,
-            nk, sharding=diag_sh, exchange_channel=exchange_channel)
-    precond_fn = bse_diagonal_precond(
-        eps_c, eps_v, sharding=diag_sh,
-        epsilon_shift=davidson_eps_shift_Ry,
-        diag_H=_diag_H, olsen=davidson_olsen)
-    solver_data = (operator_data, precond_fn.data)
-    precond_apply = precond_fn.apply
-
-    def apply_precond(pld, R, values, X):
-        return precond_apply(pld[1], R, values, X)
-
-    n_phys = n_cond * n_val * nk
-    eff_margin = (min(8, max(4, int(n_eig)))
-                  if davidson_margin is None else int(davidson_margin))
-    n_solve = n_eig + max(0, min(eff_margin, n_phys // 2 - n_eig))
-    X0 = init_bse_subspace(
-        eps_c, eps_v, n_eig=n_solve,
-        n_cond=n_cond, n_val=n_val,
-        n_random=davidson_n_random_init,
-        mesh=mesh_xy, sharding=bse_sharding)
-    if warm_prev is not None:
-        A_prev, c_prev = warm_prev
-        if tuple(A_prev.shape) == tuple(X0.shape):
-            X0 = _transport_warm_subspace_kernel(
-                mesh_xy, n_cond, nc_pad, n_eig=n_eig, n_solve=n_solve,
-                n_random=davidson_n_random_init, out_sharding=X0.sharding)(
-                A_prev, psi_c_X, c_prev, X0)
-
-    m_max_warm = max(int(davidson_m_max) if davidson_m_max
-                     else DEFAULT_M_MAX_FACTOR * n_solve, 2 * n_solve)
-    m_max_warm = min(m_max_warm, int(np.prod(X0.shape[1:])))
-    plan_key = (None if davidson_plan_key is None else (
-        davidson_plan_key, mesh_xy, bool(include_W), head_tensor is not None,
-        False, exchange_channel, davidson_precond, bool(davidson_olsen),
-        float(davidson_eps_shift_Ry),
-        tuple((tuple(a.shape), str(a.dtype)) for a in operator_data)))
-    eigenvalues, eigenvectors = davidson(
-        apply_H, n_eig=n_solve, n_converge=n_eig, precond_fn=apply_precond, X0=X0,
-        plan_key=plan_key, data=solver_data, m_max=m_max_warm,
-        max_iter=max_iter, tol=float(davidson_tol_Ry), verbose=True,
-        lock_converged=True,
-        margin_lock=(10.0 if davidson_margin_tol_Ry is None else
-                     max(1.0, float(davidson_margin_tol_Ry) / float(davidson_tol_Ry))),
-    )
-    return (replicate_to_mesh(np.asarray(eigenvalues)[:n_eig], mesh_xy),
-            eigenvectors, int(LAST_RUN["iter"][0]))
-
-
 def _build_exchange_tiles(Qpath, *, route, mesh_xy, V_q0, V_ongrid, kgrid_vq,
                           n_rmu, n_rmu_pad, refit=None, interp=None,
                           head_mbz=False, alpha=None, cert_idx=(),
@@ -1022,11 +907,29 @@ def build_path_solver_davidson(mesh_xy: Mesh, nkx: int, nky: int, nkz: int,
                     row_tol = min(row_tol, cert_tol_mev / (2 * scale))
                     del stability[-1]
                     continue
-                ev, evecs, n_it = _solve_tda_bse_warm(
+                x0_transform = None
+                if row_warm is not None and attempt == 0:
+                    _a_prev, _c_prev = row_warm
+                    _n_rand = int(tuning.get("davidson_n_random_init", 5))
+
+                    def x0_transform(x0_cold, n_solve_eff, _ap=_a_prev, _cp=_c_prev, _nr=_n_rand):
+                        if tuple(_ap.shape) != tuple(x0_cold.shape):
+                            return x0_cold
+                        return _transport_warm_subspace_kernel(
+                            mesh_xy, int(payload["n_cond"]), int(payload["n_cond_pad"]),
+                            n_eig=n_eig, n_solve=n_solve_eff,
+                            n_random=_nr, out_sharding=x0_cold.sharding,
+                        )(_ap, c_X, _cp, x0_cold)
+
+                ev, evecs, n_it = solve_bse_sharded(
                     payload, mesh_xy, n_eig=n_eig, max_iter=max_iter,
+                    include_W=payload.get("W_R") is not None,
                     davidson_tol_Ry=row_tol / RY_TO_MEV,
                     davidson_plan_key="exciton_bands",
-                    warm_prev=row_warm if attempt == 0 else None,
+                    X0_transform=x0_transform,
+                    return_raw_eigenvectors=True,
+                    davidson_margin_lock_default=10.0,
+                    davidson_m_max_use_n_solve=True,
                     **tuning)
                 davidson_stop_line(n_eig=n_eig, tol_mev=row_tol, budget=max_iter,
                                    cap="the cap is solver_max_iter", where=f" at Q row {iQ}",

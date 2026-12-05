@@ -3430,293 +3430,115 @@ def _read_input_section(
     return (section, end)
 
 
-def _report_early_retired_keys(
-        section):
+_EARLY_RETIRED_GROUPS = (
+    (_EQP2_RETIRED_KEYS,
+     "GATE eqp2_retired: input key(s) {names} have been REMOVED with the fixed-Sigma eqp2 ladder.\n"
+     "  why:  Sigma_c is evaluated on shell (the QSGW pair, the eqp readers' values and the exact dSigma/domega); eqp2.dat and its fixed-Sigma eigenvalue self-consistency are gone.  The omega-grid debug path (sigma_omega_grid_debug = true) is kept, without eqp2.\n"
+     "  fix:  delete the line(s); nothing replaces them.\n"
+     "  doc:  UPGRADE_NOTES.md, \"Sigma_c on shell only\" and \"Sigma(omega) grid debug restored\"; docs/theory/sigma-on-shell.md."),
+    (_HTRANSFORM_QRCP_RETIRED_KEYS,
+     "GATE htransform_qrcp_retired: input key(s) {names} have been REMOVED with the randomized-QRCP htransform basis.\n"
+     "  why:  the htransform basis is nodal (orbit-closed nodes, Loewdin frame); its rank is spin x nodes and there is no rank search or random sketch to seed.\n"
+     "  fix:  delete the line(s).  The node count is the ISDF centroids, or 22 x fitted bands by k-means above 1.25 x that.\n"
+     "  doc:  UPGRADE_NOTES.md, \"htransform nodal basis\"; docs/how-to/htransform-and-exciton-bands.md."),
+)
+
+_EARLY_RETIRED_WARNINGS = (
+    (("chunk_size",),
+     "Input key 'chunk_size' is no longer supported and will be ignored (it was a no-op; chunk sizing is planner-owned — see 'memory_per_device_gb').",
+     "IGNORED — it was a no-op; chunk sizing is planner-owned (see 'memory_per_device_gb')"),
+    (("output_file", "eqp_output_file"),
+     "Input key '{key}' is no longer supported and will be ignored.  ``output_file`` (LORRAX-native eqp0) is now ``sigma_diag_file`` (defaults to ``sigma_diag.dat``); BGW-format ``eqp0.dat`` and ``eqp1.dat`` (with Z-linearization) are written automatically.  Remove '{key}' from your input file.",
+     "IGNORED — the LORRAX-native eqp0 filename is now 'sigma_diag_file'; eqp0.dat / eqp1.dat are written automatically"),
+)
+
+_EARLY_RETIRED_ERRORS = (
+    (("slab_io", "use_ffi_io"), "Input key '{key}' is no longer supported and must be removed: there is one sharded-slab transport and the deck does not select an HDF5 implementation."),
+    (("gspace_mode",), "Input key 'gspace_mode' is no longer supported and must be removed: the fit builds one all-rank-sharded ψ(r) cache, then releases the host ψ(G) tiles before the r-chunk loop.  The former file_reread mode no longer described a distinct execution path."),
+    (("bispinor_tt_head_correction",),
+     "Input key 'bispinor_tt_head_correction' has been REMOVED and must be deleted from the deck (any value, including the old default false).\n"
+     "  want: nothing -- the transverse q=Gamma, G=0 head is carried by the packed static photon route's Gamma-cell completion (bispinor_gw = bare_transverse or full_static_cohsex, head_correction = full), which inserts the same <D_TT> = -<v P^T> the overlay wrote.\n"
+     "  why:  heads are always on with bispinors (owner ruling 2026-09-01, docs/architecture/decisions.md; TASTE.md row 20), so a deck dial that turns one off is not a dial.  The overlay code (gw.v_q_bispinor._tt_head_tensor) survives only for the incumbent non-packed route, which is being retired; nothing reads a deck value for it.\n"
+     "  doc:  docs/input_reference.md, bispinor_gw / head_correction."),
+    (("occ_smearing_family",),
+     "GATE metal_occupations_fermi_dirac: input key 'occ_smearing_family' has been REMOVED (got {val!r}).\n"
+     "  want: no key -- a metal's occupations are always Fermi-Dirac (owner ruling 2026-09-17), so the key has no choice left to make; Methfessel-Paxton and every other family refuse by name.\n"
+     "  fix:  delete the line; occ_smearing_width_ry (Fermi-Dirac kBT, Ry) is the metal's one occupation input.\n"
+     "  doc:  docs/input_reference.md, occ_smearing_width_ry."),
+    (("hartree_source",), "Input key 'hartree_source' has been removed: Hartree is always built live in G-space from the run's WFN.  Remove the key; stored, folded, and ISDF Hartree paths no longer exist."),
+    (("regenerate_minimax_tables",), "Input key 'regenerate_minimax_tables' is retired: there are no shipped minimax tables on the production path any more.  Every screening rule is computed in process at run time and certified there, so there is nothing to regenerate and nothing to reuse.  Remove the key."),
+    (("sigma_quadrature_reduction_seconds", "sigma_quadrature_reduction_steps"),
+     "Input key '{key}' is retired: the Sigma box-rule builder no longer takes a budget of any kind.  A crossing window stops when its placement meets the certificate and a sign-definite window when its reduction runs out of accepted removals, so the delivered node count is a function of the deck alone and no longer of how loaded the machine was.  Remove the key; sigma_quadrature_eps still sets the accuracy."),
+    (("mpa_sigma_sector_target_error",), "{key} is retired: MPA Sigma uses one uniform denominator-box rule per product window and has no measured-sector error apportionment. Remove the key and use sigma_quadrature_eps (default 1e-4)."),
+    (("mpa_sigma_max_nodes",), "{key} is retired: the pair ceiling is gone and the box plan never refuses on count. Remove the key; sigma_quadrature_eps is the only accuracy dial."),
+    (("sigma_regularization_floor_ev",), "{key} is retired: sigma_regularization_ev is the broadening every ansatz runs at and nothing raises it. Remove the key."),
+    (("transverse_zeta_rcond",), "{key} is retired: the transverse ζ is solved by the ridge LU family, which has no rank cut. Remove the key."),
+    (("ppm_sigma_target_error", "ppm_sigma_max_nodes"), "Input key '{key}' is retired: GN/HL-PPM now writes a one-pole MPA store and uses the shared dynamic Sigma route. Remove the key and use sigma_quadrature_eps."),
+)
+
+_REMAINING_RETIRED_ERRORS = (
+    (("distributed_zeta_solve", "distributed_cholesky", "distributed_lu", "w_dyson_solver", "distrib_la_batched_route", "charge_zeta_solve", "transverse_zeta_solve", "eigh_backend", "sc_eigh", "use_low_mem_eigh"),
+     "Input key '{key}' is retired; use 'linalg = local | distributed'."),
+    (("band_chunk_size",), "Input key 'band_chunk_size' is retired; band chunks are sized from memory_per_device_gb.  Remove the key."),
+    (("sc_exact_degeneracy_tol_ev",), "Input key 'sc_exact_degeneracy_tol_ev' is retired: the SC stop test reads each sorted pair on its own and the state identity matches single projector overlaps, so nothing groups levels into multiplets.  Remove the key."),
+    (("sc_tail_fit",), "Input key 'sc_tail_fit' is retired: the sum-band tail is always one rigid shift, the Z-weighted mean QP correction of the conduction states that read their own Sigma(E) (sc_iteration._fit_sum_band_tail).  Remove the key."),
+    (("sc_buffer_nbands", "sc_buffer_mode"), "Input key '{key}' is retired: every QP-window identity keeps its full Sigma and there is no diagonal buffer; widen nval/ncond instead.  Remove the key."),
+    (("sigma_at_dft_extrapolate",), "Input key 'sigma_at_dft_extrapolate' is retired: there is no scissor extrapolation of Sigma(omega).  Remove the key."),
+    (("occupation_window_threshold",), "Input key 'occupation_window_threshold' is retired: a band belongs to a Green's-function branch iff its weight (f, or 1 - f) has |w| >= 1e-5, 11.5 kBT for Fermi-Dirac (gw.efermi.band_in_occupation_window), the same support for the one-shot and every SC map.  Remove the key."),
+    (("sigma_quadrature_cache_dir",), "Input key 'sigma_quadrature_cache_dir' is retired: no quadrature rule is stored across runs; every Sigma plan builds its rules cold (seconds) and reuses them only within the run.  Remove the key."),
+    (("low_mem_bands",), "Input key 'low_mem_bands' is retired: ψ is always stored band-distributed (bands on one mesh axis, centroids on the other), and each band contraction gathers its band panels in as few chunks as memory_per_device_gb allows (docs/architecture/memory-model.md, ψ carriers).  Remove the key."),
+    (("r_chunk_size", "gflat_chunk_size"), "Input key '{key}' is retired with the r-tile ζ fit; every ζ channel runs route G, whose planner sizes its own batches from memory_per_device_gb.  Remove the key."),
+    (("strict_keys",), "Input key 'strict_keys' is retired; remove it (unknown deck keys are always refused)."),
+)
+
+
+def _raise_for_retired_table(section, table):
+    for keys, template in table:
+        for key in keys:
+            val = section.get(key, fallback=None)
+            if val is not None:
+                raise ValueError(template.format(key=key, val=val))
+
+
+def _report_early_retired_keys(section):
     """Produce the early retired-key findings after dedicated refusals."""
-    named = [key for key in _EQP2_RETIRED_KEYS
-             if section.get(key, fallback=None) is not None]
-    if named:
-        raise ValueError(
-            f"GATE eqp2_retired: input key(s) {', '.join(named)} "
-            "have been REMOVED with the fixed-Sigma eqp2 ladder.\n"
-            "  why:  Sigma_c is evaluated on shell (the QSGW pair, the eqp "
-            "readers' values and the exact dSigma/domega); eqp2.dat and its "
-            "fixed-Sigma eigenvalue self-consistency are gone.  The omega-grid "
-            "debug path (sigma_omega_grid_debug = true) is kept, without eqp2.\n"
-            "  fix:  delete the line(s); nothing replaces them.\n"
-            "  doc:  UPGRADE_NOTES.md, \"Sigma_c on shell only\" and "
-            "\"Sigma(omega) grid debug restored\"; docs/theory/sigma-on-shell.md.")
-    named = [key for key in _HTRANSFORM_QRCP_RETIRED_KEYS
-             if section.get(key, fallback=None) is not None]
-    if named:
-        raise ValueError(
-            f"GATE htransform_qrcp_retired: input key(s) {', '.join(named)} "
-            "have been REMOVED with the randomized-QRCP htransform basis.\n"
-            "  why:  the htransform basis is nodal (orbit-closed nodes, "
-            "Loewdin frame); its rank is spin x nodes and there is no rank "
-            "search or random sketch to seed.\n"
-            "  fix:  delete the line(s).  The node count is "
-            "the ISDF centroids, or 22 x fitted bands by k-means above 1.25 x "
-            "that.\n"
-            "  doc:  UPGRADE_NOTES.md, \"htransform nodal basis\"; "
-            "docs/how-to/htransform-and-exciton-bands.md.")
+    import warnings
+    for group_keys, template in _EARLY_RETIRED_GROUPS:
+        named = [k for k in group_keys if section.get(k, fallback=None) is not None]
+        if named:
+            raise ValueError(template.format(names=", ".join(named)))
     if section.get("use_shipped_minimax_tables", fallback=None) is not None:
         raise ValueError(
-            "Input key 'use_shipped_minimax_tables' is no longer supported, "
-            "and neither is its replacement 'regenerate_minimax_tables': "
-            "there are no shipped minimax tables on the production path any "
-            "more.  Every screening rule is computed in process at run time "
-            "and certified there.  Remove the key.")
-    retired = []                         # (key, what the run does with it)
-    if section.get("chunk_size", fallback=None) is not None:
-        import warnings
-        warnings.warn(
-            "Input key 'chunk_size' is no longer supported and will be "
-            "ignored (it was a no-op; chunk sizing is planner-owned — "
-            "see 'memory_per_device_gb').",
-            DeprecationWarning, stacklevel=2,
-        )
-        retired.append((
-            "chunk_size",
-            "IGNORED — it was a no-op; chunk sizing is planner-owned "
-            "(see 'memory_per_device_gb')"))
-    for legacy_key in ("output_file", "eqp_output_file"):
-        if section.get(legacy_key, fallback=None) is not None:
-            import warnings
-            warnings.warn(
-                f"Input key '{legacy_key}' is no longer supported and "
-                f"will be ignored.  ``output_file`` (LORRAX-native eqp0) "
-                f"is now ``sigma_diag_file`` (defaults to "
-                f"``sigma_diag.dat``); BGW-format ``eqp0.dat`` and "
-                f"``eqp1.dat`` (with Z-linearization) are written "
-                f"automatically.  Remove '{legacy_key}' from your "
-                f"input file.",
-                DeprecationWarning, stacklevel=2,
-            )
-            retired.append((
-                legacy_key,
-                "IGNORED — the LORRAX-native eqp0 filename is now "
-                "'sigma_diag_file'; eqp0.dat / eqp1.dat are written "
-                "automatically"))
-    for legacy_key in ("slab_io", "use_ffi_io"):
-        if section.get(legacy_key, fallback=None) is not None:
-            raise ValueError(
-                f"Input key '{legacy_key}' is no longer supported and "
-                f"must be removed: there is one sharded-slab transport "
-                f"and the deck does not select an HDF5 implementation."
-            )
-    if section.get("gspace_mode", fallback=None) is not None:
-        raise ValueError(
-            "Input key 'gspace_mode' is no longer supported and must "
-            "be removed: the fit builds one all-rank-sharded ψ(r) "
-            "cache, then releases the host ψ(G) tiles before the "
-            "r-chunk loop.  The former file_reread mode no longer "
-            "described a distinct execution path."
-        )
-    if section.get(
-            "bispinor_tt_head_correction", fallback=None) is not None:
-        raise ValueError(
-            "Input key 'bispinor_tt_head_correction' has been REMOVED "
-            "and must be deleted from the deck (any value, including "
-            "the old default false).\n"
-            "  want: nothing -- the transverse q=Gamma, G=0 head is "
-            "carried by the packed static photon route's Gamma-cell "
-            "completion (bispinor_gw = bare_transverse or "
-            "full_static_cohsex, head_correction = full), which inserts "
-            "the same <D_TT> = -<v P^T> the overlay wrote.\n"
-            "  why:  heads are always on with bispinors (owner ruling "
-            "2026-09-01, docs/architecture/decisions.md; TASTE.md row "
-            "20), so a deck dial that turns one off is not a dial.  The "
-            "overlay code (gw.v_q_bispinor._tt_head_tensor) survives "
-            "only for the incumbent non-packed route, which is being "
-            "retired; nothing reads a deck value for it.\n"
-            "  doc:  docs/input_reference.md, bispinor_gw / "
-            "head_correction."
-        )
-    if section.get("occ_smearing_family", fallback=None) is not None:
-        raise ValueError(
-            "GATE metal_occupations_fermi_dirac: input key "
-            "'occ_smearing_family' has been REMOVED (got "
-            f"{section.get('occ_smearing_family')!r}).\n"
-            "  want: no key -- a metal's occupations are always Fermi-Dirac "
-            "(owner ruling 2026-09-17), so the key has no choice left to "
-            "make; Methfessel-Paxton and every other family refuse by name.\n"
-            "  fix:  delete the line; occ_smearing_width_ry (Fermi-Dirac "
-            "kBT, Ry) is the metal's one occupation input.\n"
-            "  doc:  docs/input_reference.md, occ_smearing_width_ry."
-        )
-    if section.get("hartree_source", fallback=None) is not None:
-        raise ValueError(
-            "Input key 'hartree_source' has been removed: Hartree is "
-            "always built live in G-space from the run's WFN.  Remove "
-            "the key; stored, folded, and ISDF Hartree paths no longer "
-            "exist."
-        )
-    if section.get("regenerate_minimax_tables", fallback=None) is not None:
-        raise ValueError(
-            "Input key 'regenerate_minimax_tables' is retired: there are no "
-            "shipped minimax tables on the production path any more.  Every "
-            "screening rule is computed in process at run time and certified "
-            "there, so there is nothing to regenerate and nothing to reuse.  "
-            "Remove the key."
-        )
-    for legacy_key in ("sigma_quadrature_reduction_seconds",
-                       "sigma_quadrature_reduction_steps"):
-        if section.get(legacy_key, fallback=None) is not None:
-            raise ValueError(
-                f"Input key '{legacy_key}' is retired: the Sigma box-rule "
-                "builder no longer takes a budget of any kind.  A crossing "
-                "window stops when its placement meets the certificate and a "
-                "sign-definite window when its reduction runs out of accepted "
-                "removals, so the delivered node count is a function of the "
-                "deck alone and no longer of how loaded the machine was.  "
-                "Remove the key; sigma_quadrature_eps still sets the accuracy."
-            )
-    for legacy_key, message in (
-            ("mpa_sigma_sector_target_error",
-             "MPA Sigma uses one uniform denominator-box rule per product "
-             "window and has no measured-sector error apportionment. Remove "
-             "the key and use sigma_quadrature_eps (default 1e-4)."),
-            ("mpa_sigma_max_nodes",
-             "the pair ceiling is gone and the box plan never refuses on "
-             "count. Remove the key; sigma_quadrature_eps is the only "
-             "accuracy dial."),
-            ("sigma_regularization_floor_ev",
-             "sigma_regularization_ev is the broadening every ansatz runs "
-             "at and nothing raises it. Remove the key."),
-            ("transverse_zeta_rcond",
-             "the transverse ζ is solved by the ridge LU family, which has "
-             "no rank cut. Remove the key.")):
-        if section.get(legacy_key, fallback=None) is not None:
-            raise ValueError(f"{legacy_key} is retired: {message}")
-    for legacy_key in ("ppm_sigma_target_error", "ppm_sigma_max_nodes"):
-        if section.get(legacy_key, fallback=None) is not None:
-            raise ValueError(
-                f"Input key '{legacy_key}' is retired: GN/HL-PPM now "
-                "writes a one-pole MPA store and uses the shared dynamic "
-                "Sigma route. Remove the key and use "
-                "sigma_quadrature_eps."
-            )
-    return (retired)
+            "Input key 'use_shipped_minimax_tables' is no longer supported, and neither is its replacement 'regenerate_minimax_tables': "
+            "there are no shipped minimax tables on the production path any more.  Every screening rule is computed in process at run time and certified there.  Remove the key.")
+    retired = []
+    for keys, msg_tpl, note in _EARLY_RETIRED_WARNINGS:
+        for key in keys:
+            if section.get(key, fallback=None) is not None:
+                warnings.warn(msg_tpl.format(key=key), DeprecationWarning, stacklevel=2)
+                retired.append((key, note))
+    _raise_for_retired_table(section, _EARLY_RETIRED_ERRORS)
+    return retired
 
 
-def _report_remaining_retired_keys(
-        end, filename, lines, retired, section, start):
+def _report_remaining_retired_keys(end, filename, lines, retired, section, start):
     """Report the remaining retired-key rules and their located provenance."""
-    for legacy_key in (
-        "distributed_zeta_solve",
-        "distributed_cholesky",
-        "distributed_lu",
-        "w_dyson_solver",
-        "distrib_la_batched_route",
-        "charge_zeta_solve",
-        "transverse_zeta_solve",
-        "eigh_backend",
-        "sc_eigh",
-        "use_low_mem_eigh",
-    ):
-        if section.get(legacy_key, fallback=None) is not None:
-            raise ValueError(
-                f"Input key '{legacy_key}' is retired; use "
-                "'linalg = local | distributed'.")
-    if section.get("band_chunk_size", fallback=None) is not None:
-        raise ValueError(
-            "Input key 'band_chunk_size' is retired; band chunks are sized "
-            "from memory_per_device_gb.  Remove the key.")
-    if section.get("sc_exact_degeneracy_tol_ev", fallback=None) is not None:
-        raise ValueError(
-            "Input key 'sc_exact_degeneracy_tol_ev' is retired: the SC stop "
-            "test reads each sorted pair on its own and the state identity "
-            "matches single projector overlaps, so nothing groups levels into "
-            "multiplets.  Remove the key.")
-    if section.get("sc_tail_fit", fallback=None) is not None:
-        raise ValueError(
-            "Input key 'sc_tail_fit' is retired: the sum-band tail is always "
-            "one rigid shift, the Z-weighted mean QP correction of the "
-            "conduction states that read their own Sigma(E) "
-            "(sc_iteration._fit_sum_band_tail).  Remove the key.")
-    for legacy_key in ("sc_buffer_nbands", "sc_buffer_mode"):
-        if section.get(legacy_key, fallback=None) is not None:
-            raise ValueError(
-                f"Input key '{legacy_key}' is retired: every QP-window "
-                "identity keeps its full Sigma and there is no diagonal "
-                "buffer; widen nval/ncond instead.  Remove the key.")
-    if section.get("sigma_at_dft_extrapolate", fallback=None) is not None:
-        raise ValueError(
-            "Input key 'sigma_at_dft_extrapolate' is retired: there is no "
-            "scissor extrapolation of Sigma(omega).  Remove the key.")
-    if section.get("occupation_window_threshold", fallback=None) is not None:
-        raise ValueError(
-            "Input key 'occupation_window_threshold' is retired: a band "
-            "belongs to a Green's-function branch iff its weight (f, or "
-            "1 - f) has |w| >= 1e-5, 11.5 kBT for Fermi-Dirac "
-            "(gw.efermi.band_in_occupation_window), the same support for the "
-            "one-shot and every SC map.  Remove the key.")
-    if section.get("sigma_quadrature_cache_dir", fallback=None) is not None:
-        raise ValueError(
-            "Input key 'sigma_quadrature_cache_dir' is retired: no quadrature "
-            "rule is stored across runs; every Sigma plan builds its rules "
-            "cold (seconds) and reuses them only within the run.  Remove "
-            "the key.")
-    if section.get("low_mem_bands", fallback=None) is not None:
-        raise ValueError(
-            "Input key 'low_mem_bands' is retired: ψ is always stored "
-            "band-distributed (bands on one mesh axis, centroids on the "
-            "other), and each band contraction gathers its band panels in "
-            "as few chunks as memory_per_device_gb allows "
-            "(docs/architecture/memory-model.md, ψ carriers).  Remove the "
-            "key.")
-    for legacy_key in ("r_chunk_size", "gflat_chunk_size"):
-        if section.get(legacy_key, fallback=None) is not None:
-            raise ValueError(
-                f"Input key '{legacy_key}' is retired with the r-tile ζ fit; "
-                "every ζ channel runs route G, whose planner sizes its own "
-                "batches from memory_per_device_gb.  Remove the key.")
-    if section.get("strict_keys", fallback=None) is not None:
-        raise ValueError(
-            "Input key 'strict_keys' is retired; remove it (unknown "
-            "deck keys are always refused).")
-    _acc = section.get("sigma_omega_accumulation", fallback=None)
-    if _acc is not None:
-        if _acc.strip().strip('"\'').lower() == "kij_stream":
-            raise ValueError(
-                "sigma_omega_accumulation = kij_stream was REMOVED; "
-                "host-tile accumulation is the only mode and the "
-                "end-of-stage dynamic Sigma cube is always sharded")
-        import warnings
-        warnings.warn(
-            "Input key 'sigma_omega_accumulation' is no longer "
-            "supported and will be ignored (host-tile accumulation is "
-            "the only mode).  Remove it from your input file.",
-            DeprecationWarning, stacklevel=2,
-        )
-        retired.append((
-            "sigma_omega_accumulation",
-            "IGNORED — host-tile accumulation is the only mode"))
-    for legacy_key, replacement in (
-        ("self_consistent", "qp_solver = self_consistent"),
-        ("sigma_at_dft_energies", "qp_solver = one_shot_dft (the default)"),
-    ):
-        if section.get(legacy_key, fallback=None) is not None:
-            import warnings
-            warnings.warn(
-                f"Input key '{legacy_key}' is deprecated; it is honored "
-                f"via ``qp_solver = auto`` resolution.  Set "
-                f"'{replacement}' instead.",
-                DeprecationWarning, stacklevel=2,
-            )
-            retired.append((
-                legacy_key,
-                f"deprecated but still HONORED via 'qp_solver = auto' "
-                f"resolution; set '{replacement}' instead"))
+    import warnings
+    _raise_for_retired_table(section, _REMAINING_RETIRED_ERRORS)
+    acc = section.get("sigma_omega_accumulation", fallback=None)
+    if acc is not None:
+        if acc.strip().strip('"\'').lower() == "kij_stream":
+            raise ValueError("sigma_omega_accumulation = kij_stream was REMOVED; host-tile accumulation is the only mode and the end-of-stage dynamic Sigma cube is always sharded")
+        warnings.warn("Input key 'sigma_omega_accumulation' is no longer supported and will be ignored (host-tile accumulation is the only mode).  Remove it from your input file.", DeprecationWarning, stacklevel=2)
+        retired.append(("sigma_omega_accumulation", "IGNORED — host-tile accumulation is the only mode"))
+    for key, repl in (("self_consistent", "qp_solver = self_consistent"), ("sigma_at_dft_energies", "qp_solver = one_shot_dft (the default)")):
+        if section.get(key, fallback=None) is not None:
+            warnings.warn(f"Input key '{key}' is deprecated; it is honored via ``qp_solver = auto`` resolution.  Set '{repl}' instead.", DeprecationWarning, stacklevel=2)
+            retired.append((key, f"deprecated but still HONORED via 'qp_solver = auto' resolution; set '{repl}' instead"))
     if retired:
         _print_deck_report(
-            f"read_lorrax_input: {len(retired)} retired deck key(s) in "
-            f"{filename}:\n"
-            + "\n".join(
-                f"    {key} "
-                f"({_deck_key_line(lines, start, end, key)}): {note}"
-                for key, note in retired))
+            f"read_lorrax_input: {len(retired)} retired deck key(s) in {filename}:\n"
+            + "\n".join(f"    {k} ({_deck_key_line(lines, start, end, k)}): {note}" for k, note in retired))
 
 
 def _refuse_unknown_input_keys(

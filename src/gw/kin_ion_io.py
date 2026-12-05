@@ -68,7 +68,6 @@ from common.log import get_logger
 
 log = get_logger(__name__)
 
-from common.gvec_fft_box import refuse_padded_gvecs_without_mask
 from common.collectives import process_rank_world
 import common.timing as timing
 from common.preprocessing_output import (
@@ -90,9 +89,8 @@ from gw.gw_config import (
     read_lorrax_input as read_cohsex_input,
 )
 from psp.pseudos import load_pseudopotentials, build_atom_pp_assignments
-from psp.dft_operators import padded_gvectors, vnl_matrix_from_kdata
+from psp.dft_operators import padded_gvectors
 from psp.radial.build_projectors_qe import build_local_ionic_potential_on_G_total
-from psp.get_DFT_mtxels import compute_kinetic_k, compute_local_V_k
 from psp.operator_checks import validate_operator_inputs
 import psp.vnl_ops as vnl_ops
 from runtime.run_session import RunSession                      # noqa: E402
@@ -218,62 +216,6 @@ def _generator_commit() -> str:
         return _read_git_head_short(src)
     except Exception as exc:                                  # noqa: BLE001
         return f"unknown:{type(exc).__name__}"
-
-
-def get_kin_ion_k(wfn_k, Gk_crys, kvec, V_loc_r, vnl_setup, wfn, g_mask=None,
-                  V_H_r=None):
-    """Compute T + V_loc + V_NL (+ V_H) for a single k-point.
-
-    Parameters
-    ----------
-    wfn_k : (nb, nspinor, nx, ny, nz) — wavefunctions in FFT box
-    Gk_crys : (nG, 3) int — G-vector indices for this k.  May be the
-        k's own ``ngk`` rows or the ``ngkmax``-padded table, in which
-        case ``g_mask`` is REQUIRED (pad rows are the FFT-box pad
-        sentinel — a valid box index, so an absent mask double-counts
-        that component rather than crashing).  Enforced by
-        :func:`common.gvec_fft_box.refuse_padded_gvecs_without_mask`,
-        which lives beside the routine that BUILDS the pad so the
-        detector and the producer share one invariant.
-    kvec : (3,) float — k-point in crystal coords
-    V_loc_r : (nx, ny, nz) — local ionic potential on FFT grid
-    vnl_setup : VNLSetup from vnl_ops.build_vnl_setup (or None to skip V_NL)
-    wfn : WFNReader (for bdot, bvec, blat, cell_volume)
-    g_mask : (nG,) float or None — 1 on physical G, 0 on pad columns.
-    V_H_r : (nx, ny, nz) or None — mean-field Hartree potential on the
-        SAME FFT grid as ``V_loc_r``.  Folded in through the identical
-        local-potential route, so H₀'s ~500 eV cancellation closes inside
-        one exact routine instead of across two numerical schemes.
-    """
-    Gk_np = np.asarray(Gk_crys, dtype=int)
-    if g_mask is None:
-        refuse_padded_gvecs_without_mask(
-            Gk_np, getattr(wfn, "fft_grid", None),
-            where="get_kin_ion_k: Gk_crys")
-    bdot_np = np.asarray(wfn.bdot, dtype=float)
-    T_k = compute_kinetic_k(wfn_k, Gk_crys, kvec, bdot_np, g_mask=g_mask)
-    V_loc_k = compute_local_V_k(
-        wfn_k, Gk_crys, V_loc_r, wfn.cell_volume, g_mask=g_mask
-    )
-
-    V_NL_k = 0.0
-    if vnl_setup is not None:
-        # Z is built ON THE SAME (padded) G-list, which is the contract
-        # ``_build_vnl_kdata_core`` documents: Z at a pad row is finite
-        # (it is evaluated at K = kvec) and the caller must mask before
-        # contracting.  Masking ψ_G is sufficient and is what
-        # ``vnl_matrix_from_kdata(mask=…)`` does — every contraction in
-        # ``vnl_ops.vnl_matrix`` runs through ψ_G at least once.
-        kdata = vnl_ops.build_vnl_kdata_from_kvec(
-            np.asarray(kvec, dtype=float), Gk_np, vnl_setup)
-        V_NL_k = vnl_matrix_from_kdata(wfn_k, Gk_crys, kdata, mask=g_mask)
-
-    H_k = T_k + V_loc_k + V_NL_k
-    if V_H_r is not None:
-        H_k = H_k + compute_local_V_k(
-            wfn_k, Gk_crys, V_H_r, wfn.cell_volume, g_mask=g_mask
-        )
-    return H_k
 
 
 def _kin_ion_provenance(*, args, wfn, wfn_path, sym, meta, nb, nk_irr,

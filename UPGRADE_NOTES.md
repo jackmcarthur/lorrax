@@ -5,6 +5,30 @@ results move, and what a user must change in decks, environment or files.
 The binding rulings behind breaking changes are in
 `docs/architecture/decisions.md`; older history is in git.
 
+## 2026-12-05 — Retired legacy drivers/shims (`psp.get_DFT_mtxels`, `solvers.pseudobands` v1, `psp.finite_q_head_interp`, `gw.experimental`, `symmetry_maps._compat`) and added `python -m runtime.chain`
+
+Cleanup and consolidation pass with zero physics or numerical changes.
+
+- **`psp.get_DFT_mtxels` retired; shared helpers moved to `psp.dft_scalars`.** The standalone
+  `python -m psp.get_DFT_mtxels` CLI driver and dead `gw.kin_ion_io.get_kin_ion_k` per-k helper
+  have been removed (`gw.kin_ion_io` and `common.mtxel_sweep` own all matrix-element sweeps).
+  The four live helpers (`kinetic_diagonal`, `local_potential_scalars`, `spin_degeneracy_factor`,
+  `build_hartree_potential`) now live in `psp.dft_scalars`.
+- **`solvers.pseudobands` (v1) retired.** `psp.run_nscf` with `pb_version != 2` now refuses with
+  `GATE pseudobands_v1_retired`; use Galerkin–Ritz v2 (`solvers.pseudobands_v2`, default
+  `pb_version = 2`).
+- **Retired zero-caller PoCs and legacy compatibility shims:** deleted `psp.finite_q_head_interp`,
+  `gw.experimental.head_wing_schur` (`extract_V_body_sharded` inlined into `gw.head_channel`),
+  and the deprecated pre-sweep alias table `symmetry_maps._compat` (`unfold_v_q` →
+  `unfold_isdf_operator`, `trs_augment_U` → `spinor_rotation_for_sym_row`,
+  `compute_centroid_sym_perm` → `centroid_source_map_and_wrap`,
+  `compute_rgrid_sym_perm` → `fft_grid_pullback_perm`,
+  `build_real_space_syms` → `real_space_action_tables`).
+- **New `python -m runtime.chain` in-process multi-stage driver runner.** Initializes the
+  communicator stack once and executes `kin_ion`, `dipole`, `gw`, `bse`, `htransform`, and/or
+  `exciton_bands` in-process with `gc.collect()` between stages.
+
+
 ## 2026-12-02 — I/O: serial HDF5 opens wait out a short file view; the bispinor V can stay in the process
 
 Two changes to how a run reads and writes its files. No number moves and no input file has to change.

@@ -113,6 +113,8 @@ def _resolve_head_params(
     vhead_restart,
     whead_restart,
     cell_volume: Optional[float] = None,
+    *,
+    wfn=None,
 ):
     """Resolve ``(vhead, whead, cell_volume, source)`` for q=0 head injection.
 
@@ -142,6 +144,8 @@ def _resolve_head_params(
         "deck" if whead0_in is not None else
         ("restart" if whead_restart is not None else "none"),
     )
+    if cell_volume is None and wfn is not None:
+        cell_volume = float(wfn.cell_volume)
     if cell_volume is None and input_file is not None:
         try:
             from ffi import _services

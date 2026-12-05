@@ -442,10 +442,13 @@ def run_nscf(
     # ══════════════════════════════════════════════════════════════
 
     if do_pseudobands:
-        if pb_version == 2:
-            from solvers.pseudobands_v2 import ritz_pseudobands_v2 as _pb_func
-        else:
-            from solvers.pseudobands import ritz_pseudobands as _pb_func
+        if pb_version != 2:
+            raise ValueError(
+                f"GATE pseudobands_v1_retired: pb_version={pb_version!r} is no longer supported; "
+                "pseudobands v1 (solvers.pseudobands) has been retired in favor of Galerkin-Ritz "
+                "v2 (solvers.pseudobands_v2). Remove 'pb_version = 1' or set 'pb_version = 2'."
+            )
+        from solvers.pseudobands_v2 import ritz_pseudobands_v2 as _pb_func
 
         if verbose:
             log.info(f"\n── Pseudobands v{pb_version} (k={pb_k}, M_max={pb_M_max}, "
@@ -462,24 +465,16 @@ def run_nscf(
         Phi_dav_0 = all_evecs[0].reshape(nbnd, -1)
         E_dav_0 = eigenvalues[0, :nbnd] if eigenvalues.ndim == 2 else eigenvalues[:nbnd]
 
-        if pb_version == 2:
-            pb0 = _pb_func(
-                apply_H0_flat, dim=dim_flat,
-                Phi_dav=Phi_dav_0, E_dav=E_dav_0, E_fermi=0.0,
-                k=pb_k, M_max=pb_M_max, F=pb_F,
-                n_prot=pb_n_prot,
-                n_windows_target=pb_n_windows,
-                verbose=verbose, seed=pb_seed)
-        else:
-            pb0 = _pb_func(
-                apply_H0_flat, dim=dim_flat,
-                Phi_det=Phi_dav_0, E_det=E_dav_0, E_fermi=0.0,
-                k=pb_k, M_max=pb_M_max, F=pb_F,
-                n_windows_target=pb_n_windows,
-                verbose=verbose, seed=pb_seed)
+        pb0 = _pb_func(
+            apply_H0_flat, dim=dim_flat,
+            Phi_dav=Phi_dav_0, E_dav=E_dav_0, E_fermi=0.0,
+            k=pb_k, M_max=pb_M_max, F=pb_F,
+            n_prot=pb_n_prot,
+            n_windows_target=pb_n_windows,
+            verbose=verbose, seed=pb_seed)
 
         n_total = pb0.Phi_out.shape[0]
-        n_prot_k0 = pb0.n_prot if pb_version == 2 else pb0.n_det
+        n_prot_k0 = pb0.n_prot
         if verbose:
             log.info(f"  Total bands per k: {n_prot_k0} prot + {pb0.n_pseudo} pseudo = {n_total}")
 
@@ -501,26 +496,16 @@ def run_nscf(
             Phi_dav_k = all_evecs[ik].reshape(nbnd, -1)
             E_dav_k = eigenvalues[ik, :nbnd] if eigenvalues.ndim == 2 else eigenvalues[:nbnd]
 
-            if pb_version == 2:
-                pb_ik = _pb_func(
-                    apply_H_flat, dim=dim_flat,
-                    Phi_dav=Phi_dav_k, E_dav=E_dav_k, E_fermi=0.0,
-                    k=pb_k, M_max=pb_M_max, F=pb_F,
-                    n_prot=pb_n_prot,
-                    n_windows_target=pb_n_windows,
-                    dos_result=pb0.dos,
-                    n_prot_override=n_prot_k0,
-                    boundaries_override=pb0.windows,
-                    verbose=False, seed=ik + pb_seed * 10000)
-            else:
-                pb_ik = _pb_func(
-                    apply_H_flat, dim=dim_flat,
-                    Phi_det=Phi_dav_k, E_det=E_dav_k, E_fermi=0.0,
-                    k=pb_k, M_max=pb_M_max, F=pb_F,
-                    n_windows_target=pb_n_windows,
-                    dos_result=pb0.dos,
-                    n_protected=n_prot_k0,
-                    verbose=False, seed=ik + pb_seed * 10000)
+            pb_ik = _pb_func(
+                apply_H_flat, dim=dim_flat,
+                Phi_dav=Phi_dav_k, E_dav=E_dav_k, E_fermi=0.0,
+                k=pb_k, M_max=pb_M_max, F=pb_F,
+                n_prot=pb_n_prot,
+                n_windows_target=pb_n_windows,
+                dos_result=pb0.dos,
+                n_prot_override=n_prot_k0,
+                boundaries_override=pb0.windows,
+                verbose=False, seed=ik + pb_seed * 10000)
 
             if pb_rank == 0:
                 _write_pb_k(pb_writer, ik, pb_ik, H_k, gvecs_per_k[ik], nspinor, ngkmax)
