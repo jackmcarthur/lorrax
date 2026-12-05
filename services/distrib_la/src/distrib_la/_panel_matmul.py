@@ -110,7 +110,7 @@ def panel_matmul(a, b, *, mesh, panel_bytes, bounds=None, weights=None, partner=
     width = _interleaved_width(k, px, limit)
     in_trace = isinstance(a, jax.core.Tracer) or isinstance(b, jax.core.Tracer)
     if compiler_options is None and in_trace:
-        eff_opts = ()
+        eff_opts = False
     elif compiler_options is None:
         eff_opts = None
     else:
@@ -362,11 +362,11 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
                        out_specs=out, check_vma=False)
     if compiler_options is None and mesh_platform(mesh) == "CUDA" and p > 1 and n_panel > 1:
         # Overlap the prefetched panel all-gathers with the local GEMMs on CUDA
-        # (top-level calls only; nested callers pass compiler_options=() to
+        # (top-level calls only; nested callers pass compiler_options=False to
         # avoid JAX's top-level-only compiler_options restriction; ROCm keeps
         # async collectives off to avoid RCCL cross-communicator deadlock).
         options = {"xla_gpu_enable_latency_hiding_scheduler": True}
-    elif not compiler_options:
+    elif compiler_options is False or compiler_options is None:
         options = None
     else:
         options = dict(compiler_options)
