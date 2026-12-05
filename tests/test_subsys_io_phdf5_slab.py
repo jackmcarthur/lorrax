@@ -380,8 +380,8 @@ def test_single_pass_dual_centroid_wfn_and_hartree_reuse(mesh2x2, ns_charge):
     cent_C, cent_T = rng.integers(0, 4, (7, 3), np.int32), rng.integers(0, 4, (10, 3), np.int32)
     meta_C = SimpleNamespace(fft_grid=fft_grid, nspinor=ns_charge, nk_tot=nk, n_rmu=7, n_rmu_padded=8, mu_basis=None, b_id_4_user=nb)
     meta_T = SimpleNamespace(fft_grid=fft_grid, nspinor=4, nk_tot=nk, n_rmu=10, n_rmu_padded=12, mu_basis=None, b_id_4_user=nb)
-    ref_C = load_parent_psi_G(wfn=wfn, mesh_xy=mesh2x2, meta=meta_C, band_range=(0, nb), band_chunk=4, centroid_indices=cent_C, placement="device", store_band_range=(1, 6), bispinor=(ns_charge == 4), bispinor_lift=(LARGE_BLOCK_LIFT if ns_charge == 4 else None), k_domain="ibz", print_fn=lambda *a, **k: None)
-    ref_T = load_parent_psi_G(wfn=wfn, mesh_xy=mesh2x2, meta=meta_T, band_range=(0, nb), band_chunk=4, centroid_indices=cent_T, placement="device", store_band_range=(1, 6), bispinor=True, bispinor_lift=RAW_KINETIC_BALANCE_LIFT, k_domain="ibz", print_fn=lambda *a, **k: None)
+    ref_C = load_parent_psi_G(wfn=wfn, mesh_xy=mesh2x2, meta=meta_C, band_range=(0, nb), band_chunk=4, centroid_indices=cent_C, centroid_lattice=fft_grid, placement="device", store_band_range=(1, 6), bispinor=(ns_charge == 4), bispinor_lift=(LARGE_BLOCK_LIFT if ns_charge == 4 else None), k_domain="ibz", print_fn=lambda *a, **k: None)
+    ref_T = load_parent_psi_G(wfn=wfn, mesh_xy=mesh2x2, meta=meta_T, band_range=(0, nb), band_chunk=4, centroid_indices=cent_T, centroid_lattice=fft_grid, placement="device", store_band_range=(1, 6), bispinor=True, bispinor_lift=RAW_KINETIC_BALANCE_LIFT, k_domain="ibz", print_fn=lambda *a, **k: None)
     assert wfn._load_calls == 4
     hartree.clear_retained_psi_G(); wfn._load_calls = 0
     dual = load_dual_centroid_parent_psi_G(wfn=wfn, mesh_xy=mesh2x2, meta_charge=meta_C, centroid_indices_charge=cent_C, meta_current=meta_T, centroid_indices_current=cent_T, band_range=(0, nb), band_chunk=4, store_band_range=(1, 6), need_charge_store=True, need_current_store=True, current_lift=RAW_KINETIC_BALANCE_LIFT, k_domain="ibz", hartree_nb=5, print_fn=lambda *a, **k: None)
@@ -422,7 +422,7 @@ def test_restart_bundle_v3_v2_cc_tile_and_non_square_transpose(mesh2x2, tmp_path
     bs = SimpleNamespace(b0=0, b1=1, b2=3, b3=4, b4=6, b4_logical=5, b4_chi=5, b4_sigma=5, b4_green=5)
     pol = {"truncation_2d": False, "head_mode": "analytic", "vcoul_cutoff_ry": 12.0}
     c_tbl = np.arange(18, dtype=np.int32).reshape(6, 3)
-    fattrs = {"centroids_charge_md5": centroid_table_md5(c_tbl), "centroids_transverse_md5": centroid_table_md5(np.arange(27, dtype=np.int32).reshape(9, 3)), "charge_representation": "pauli_2spinor"}
+    fattrs = {"centroids_charge_md5": centroid_table_md5(c_tbl, (4, 4, 4), (4, 4, 4)), "centroids_transverse_md5": centroid_table_md5(np.arange(27, dtype=np.int32).reshape(9, 3), (4, 4, 4), (4, 4, 4)), "charge_representation": "pauli_2spinor"}
     v3, v2 = tmp_path / "r_v3.h5", tmp_path / "r_v2.h5"
 
     opens = []; orig_si = SlabIO.__init__
@@ -445,7 +445,7 @@ def test_restart_bundle_v3_v2_cc_tile_and_non_square_transpose(mesh2x2, tmp_path
         assert v3.stat().st_size < v2.stat().st_size
 
     s_opens = []; orig_op = rb.open_h5_settled
-    meta_stub = SimpleNamespace(sys_dim=3, n_rmu=6, n_rmu_padded=8, nspinor=2, fft_grid=(4, 4, 4))
+    meta_stub = SimpleNamespace(sys_dim=3, n_rmu=6, n_rmu_padded=8, nspinor=2, fft_grid=(4, 4, 4), mu_basis=SimpleNamespace(lattice=(4, 4, 4)))
     with patch.object(rb, "open_h5_settled", side_effect=lambda p, m="r", *a, **k: (s_opens.append(m) if str(p) == str(v3) else None, orig_op(p, m, *a, **k))[1]), \
          patch.object(rb, "coulomb_policy_from_config", return_value=pol):
         rs3 = rb.load_restart_state_from_h5(str(v3), mesh2x2, band_slices=bs, n_rmu_logical=6)

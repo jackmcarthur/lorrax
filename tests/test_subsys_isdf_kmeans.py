@@ -364,8 +364,8 @@ def test_symmetry_maps_ibz_unfold_lorentz_evidence_and_directed_edges(mesh1x1):
     qfull = np.stack([a.ravel() for a in np.meshgrid(np.arange(2), np.arange(2), np.arange(2), indexing="ij")], axis=1)
     iq_irr, iq_sym, q_irr = sym_maps.find_irreducible_bz_points(qfull, Smkn)
     q_irr_f = sym_maps.bgw_integer_q_to_fractional(q_irr, np.array([2, 2, 2]))
-    c_frac, _ = orbit_syms.unfold_orbit_unique_with_id(np.array([[0., 0., 0.]]), Rninv, taun)
-    c_idx = np.rint(c_frac * 4).astype(np.int64) % 4
+    from symmetry_maps import unfold_orbits_on_lattice
+    c_idx, _ = unfold_orbits_on_lattice(np.array([[0, 0, 0]], dtype=np.int64), (4, 4, 4), Rninv, taun)
     p_sp, L_sp = orbit_syms.centroid_source_map_and_wrap(c_idx, Rn, taun * 2 * np.pi, np.array([4, 4, 4]))
     p_all, L_all = np.concatenate([p_sp, p_sp]), np.concatenate([L_sp, L_sp])
     sym_ns = SimpleNamespace(sym_matrices=Rn, sym_mats_k=Smkn, translations=taun * 2 * np.pi, kvecs_asints=qfull, q_irr_kgrid_int=q_irr, irr_idx_q=iq_irr)

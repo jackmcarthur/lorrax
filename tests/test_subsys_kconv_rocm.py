@@ -211,7 +211,7 @@ def test_psi_g_store_twiddles_galerkin_cache_and_zero_jit_lambdas(mesh2x2, monke
                 return wf.put(buf, mesh2x2, sharding)
 
         prod = G.load_parent_psi_G(wfn=Loader(), mesh_xy=mesh2x2, meta=meta, band_range=(1, 13), band_chunk=4,
-                                   centroid_indices=coords, store_band_range=(3, 11), placement="device", print_fn=lambda *_: None)
+                                   centroid_indices=coords, centroid_lattice=grid, store_band_range=(3, 11), placement="device", print_fn=lambda *_: None)
         exp_store = np.zeros((nk, 8, ns, 20), np.complex128)
         exp_store[..., :ng] = full_vals[:, 3:11]
         np.testing.assert_array_equal(wf.gather(prod.psi_G), exp_store)

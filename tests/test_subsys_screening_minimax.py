@@ -358,14 +358,14 @@ def test_tangential_reduction_reciprocity_act_pair_round_and_bank_residence(mesh
     r_args = (wf.put(np.ones(world, bool), mesh2x2, P(BATCH)), wf.put(pts_r, mesh2x2, P(BATCH)), wf.put(np.ones((world, f_c + r_i), bool), mesh2x2, P(BATCH)),
               wf.put(q_r, mesh2x2, P(BATCH)), wf.put(o_r, mesh2x2, P(BATCH)), wf.put(d_r, mesh2x2, P(BATCH)),
               tuple(wf.put(a_, mesh2x2, P(BATCH)) for a_ in (qi_r, m1_r, m3_r)))
-    pl, pc = round_program(mesh2x2, nat_r, False, False, b_r, False, None, b_r, True), round_program(mesh2x2, nat_r, False, False, b_r, False, None, b_r, False)
+    pl, pc = round_program(mesh2x2, nat_r, False, False, b_r, False, None, b_r, all_live=True), round_program(mesh2x2, nat_r, False, False, b_r, False, None, b_r, all_live=False)
     assert pl.lower(*r_args).compile().as_text().count("conditional(") < pc.lower(*r_args).compile().as_text().count("conditional(")
     np.testing.assert_allclose(np.asarray(jax.device_get(pl(*r_args)[2][0])), np.asarray(jax.device_get(pc(*r_args)[2][0])), rtol=1e-13, atol=1e-14)
 
     # 7. _bank_residence on linalg="distributed" & _scalar_model_residence
     logical = 12
     idx_c = np.zeros((logical, 3), np.int32); idx_c[:, 0] = np.arange(logical)
-    basis = PackedCentroidBasis(mesh2x2, build_square_grouped_shard_layout([0] * logical, (2, 2)), idx_c, int(padded_mu_extent(logical, mesh2x2)))
+    basis = PackedCentroidBasis(mesh2x2, build_square_grouped_shard_layout([0] * logical, (2, 2)), idx_c, int(padded_mu_extent(logical, mesh2x2)), (16, 4, 4))
     meta_r = SimpleNamespace(nkx=4, nky=1, nkz=1, nk_tot=4, nspinor=2, nspinor_wfnfile=2, nspin=1, n_rmu=logical, n_rmu_padded=basis.n_packed, mu_basis=basis, fft_grid=(8, 1, 1), cell_volume=64.0,
                              tangential_recipe=dict(version="w5", role_codes=dict(ROLE_CODES), z_ry=np.asarray([0.5j, 1j, 0.2 + 0.3j, 1.5j]), role=np.asarray([ROLE_CODES["imaginary"], ROLE_CODES["imaginary"], ROLE_CODES["line"], ROLE_CODES["held_imaginary"]], np.int8), distinct_id=np.arange(4, dtype=np.int64), held=np.asarray([False, False, False, True]), support_pair=np.zeros((4, 2), np.int64), fit_ids=np.arange(3, dtype=np.int64), held_ids=np.asarray([3], np.int64), imaginary_width=4, infinity_width=4, line_direction_cap=4, pole_budget=8, multiplet_relative_tolerance=1e-6))
     led = CapacityLedger(meta_r, mesh_xy=mesh2x2, device_budget_bytes=8 << 30); led.live_stages = (); meta_r.tangential_capacity = led
