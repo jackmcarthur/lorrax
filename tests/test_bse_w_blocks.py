@@ -143,7 +143,6 @@ def _route_patches(route):
 
     forced = lambda *a, **k: "forced by tests/test_bse_w_blocks.py"
     return {"fused": {"_make_outer_router": outer},
-            "outer": {"_make_outer_router": outer, "klead_outer_decode_refusal": forced},
             "xla": {"klead_outer_refusal": forced}}[route]
 
 
@@ -202,7 +201,7 @@ def run_cases(mesh, *, xla_reference=False):
             if pair is not None:
                 ref = ref - pair[1] * _w_reference_B(ops["Yc"], ops["pc"], ops["pvX"], ops["pcY"],
                                                      ops["pv"], ops["W_R"], KGRID)
-            for route in ("fused", "outer", "xla"):
+            for route in ("fused", "xla"):
                 whole = None
                 for plan in ("whole", "cap_a", "cap_b") + (("cap_c",) if route != "fused" else ()):
                     tile_attrs, mod_attrs = _plan_patches(route, plan, ns)

@@ -133,7 +133,6 @@ from functools import partial
 # mesh every NamedSharding embeds is the one the report above describes.
 from runtime import debug_print, initialize_communicator_stack
 
-import h5py                                                         # noqa: E402
 import numpy as np                                                  # noqa: E402
 
 RUNTIME = initialize_communicator_stack(print_fn=debug_print)
@@ -145,7 +144,6 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from common.band_degeneracy import DEFAULT_MODE, DEGENERACY_TOL_RY, MODES
 from common.log import get_logger, message, record
-from common.fft_helpers import make_kfft_kminor
 from common.preprocessing_output import (ScientificProductionReport,
                                          StageSequence, stage_row)
 from common.provenance import lorrax_version, provenance_header
@@ -159,7 +157,7 @@ from .bse_deck import (DeckError, Key, check_fine_grid_keys, deck_params, deck_s
                        eqp_file, read_settings, refuse_retired_keys,
                        refuse_retired_solver, spin_kernel)
 from .bse_deck import _FALSE as _DECK_FALSE
-from .bse_io import (load_bse_data_from_restart_sharded, decimate_W_q_to_subgrid, make_w_densifier, w_pair_embedding, resolve_w_head_densify, PAD_EPS_GUARD_RY)
+from .bse_io import (load_bse_data_from_restart_sharded, decimate_W_q_to_subgrid, w_pair_embedding, resolve_w_head_densify, PAD_EPS_GUARD_RY)
 from file_io.restart_bundle import (_find_restart_file)
 from .bse_ring_comm import create_mesh_xy_from_flags, make_bse_shardings
 
@@ -616,6 +614,52 @@ def dedup_star_qpath(Qpath, *, sym=None, kgrids=(), keep_indices=(),
     return np.asarray(unique_idx, dtype=np.int32), inv_idx
 
 
+def _polar_unitary_and_mean_sv(s_mat):
+    """Batched polar factor ``U = W V^H`` and ``mean(sv) = mean(Re Tr(U^H S))``.
+
+    Uses monotone 3rd-order Newton-Schulz (pure batched GEMMs, avoiding ~10k
+    tiny cuSOLVER SVD launches) with exact ``lax.cond`` SVD fallback whenever
+    unitarity residual exceeds ``1e-12`` (ill-conditioned or singular blocks).
+    """
+    nb = int(s_mat.shape[-1])
+    idx = jnp.arange(nb)
+    abs_s = jnp.abs(s_mat)
+    alpha = jnp.minimum(
+        jnp.linalg.norm(s_mat, axis=(-2, -1)),
+        jnp.sqrt(jnp.max(jnp.sum(abs_s, axis=-2), axis=-1)
+                 * jnp.max(jnp.sum(abs_s, axis=-1), axis=-1)),
+    )
+    ok_scale = alpha > 1e-30
+    X0 = s_mat / jnp.where(ok_scale, alpha, 1.0)[:, None, None]
+
+    def _cond(st):
+        _, err, it = st
+        return (err > 1e-13) & (it < 12)
+
+    def _body(st):
+        X, _, it = st
+        Y = jnp.matmul(jnp.conj(jnp.swapaxes(X, -2, -1)), X)
+        err = jnp.max(jnp.abs(Y.at[:, idx, idx].add(-1.0)))
+        poly = (-(10.0 / 8.0) * Y + (3.0 / 8.0) * jnp.matmul(Y, Y)).at[:, idx, idx].add(15.0 / 8.0)
+        return jnp.matmul(X, poly), err, it + 1
+
+    X_ns, _, _ = lax.while_loop(
+        _cond, _body,
+        (X0, jnp.asarray(1.0, dtype=s_mat.real.dtype), jnp.asarray(0, jnp.int32)))
+    final_y = jnp.matmul(jnp.conj(jnp.swapaxes(X_ns, -2, -1)), X_ns)
+    final_err = jnp.max(jnp.abs(final_y.at[:, idx, idx].add(-1.0)))
+    use_ns = jnp.all(ok_scale) & jnp.isfinite(final_err) & (final_err <= 1e-12)
+
+    def _from_ns(_):
+        return X_ns, jnp.mean(jnp.real(jnp.sum(jnp.conj(X_ns) * s_mat, axis=-1)))
+
+    def _from_svd(_):
+        W, sv, Vh = jnp.linalg.svd(s_mat, full_matrices=False)
+        return jnp.matmul(W, Vh), jnp.mean(sv)
+
+    return lax.cond(use_ns, _from_ns, _from_svd, operand=None)
+
+
 def _transport_warm_subspace_kernel(mesh_xy: Mesh, n_cond: int, nc_pad: int,
                                     *, n_eig: int = 1, n_solve: int | None = None,
                                     n_random: int = 5, out_sharding=None):
@@ -656,13 +700,12 @@ def _transport_warm_subspace_kernel(mesh_xy: Mesh, n_cond: int, nc_pad: int,
             c_prev[:, :n_cond],
             optimize=True,
         )
-        # Normalize columns/rows of S only through SVD polar projection W @ V^H.
-        W, sv, Vh = jnp.linalg.svd(s_mat, full_matrices=False)
-        U = jnp.einsum("kac,kcb->kab", W, Vh, optimize=True)
+        # Batched monotone 3rd-order Newton-Schulz polar projection (+ SVD fallback).
+        U, mean_sv = _polar_unitary_and_mean_sv(s_mat)
         n_cur = jnp.sqrt(jnp.maximum(jnp.sum(jnp.abs(c_curr[:, :n_cond]) ** 2, axis=(2, 3)), 1e-30))
         n_prv = jnp.sqrt(jnp.maximum(jnp.sum(jnp.abs(c_prev[:, :n_cond]) ** 2, axis=(2, 3)), 1e-30))
         scale = jnp.mean(n_cur * n_prv)
-        overlap_quality = jnp.mean(sv) / jnp.maximum(scale, 1e-30)
+        overlap_quality = mean_sv / jnp.maximum(scale, 1e-30)
         if nc_pad > n_cond:
             pad_c = nc_pad - n_cond
             U_pad = jnp.pad(U, ((0, 0), (0, pad_c), (0, pad_c)))
@@ -907,7 +950,6 @@ def build_path_solver_davidson(mesh_xy: Mesh, nkx: int, nky: int, nkz: int,
                     row_tol = min(row_tol, cert_tol_mev / (2 * scale))
                     del stability[-1]
                     continue
-                x0_transform = None
                 if row_warm is not None and attempt == 0:
                     _a_prev, _c_prev = row_warm
                     _n_rand = int(tuning.get("davidson_n_random_init", 5))
@@ -920,6 +962,8 @@ def build_path_solver_davidson(mesh_xy: Mesh, nkx: int, nky: int, nkz: int,
                             n_eig=n_eig, n_solve=n_solve_eff,
                             n_random=_nr, out_sharding=x0_cold.sharding,
                         )(_ap, c_X, _cp, x0_cold)
+                else:
+                    x0_transform = None
 
                 ev, evecs, n_it = solve_bse_sharded(
                     payload, mesh_xy, n_eig=n_eig, max_iter=max_iter,
@@ -1453,15 +1497,15 @@ def _certify_refit_against_stored(cert_idx, Qpath, evs_refit_route,
                f"quoted number, and this run missed the reference gate by "
                f"{worst / max(float(tol_mev), 1e-300):.0f}x — decide whether "
                f"the deliverable is a picture before reaching for it.\n")
-            + f"  This is not a tolerance to widen.  What it says is that the "
-            f"re-fitted ζ' is not the same exchange operator on the BSE pair "
-            f"space as the producer's ζ, which is a statement about the "
-            f"WINDOW and the BASIS:\n"
-            f"    * the refit window may be too narrow to carry the BSE "
-            f"window's pair densities — widen the deck's nval/ncond and "
-            f"re-run;\n"
-            f"    * or the fitted nodal basis may not represent this "
-            f"window — check the [nodes] metric eps line, the "
+            + "  This is not a tolerance to widen.  What it says is that the "
+            "re-fitted ζ' is not the same exchange operator on the BSE pair "
+            "space as the producer's ζ, which is a statement about the "
+            "WINDOW and the BASIS:\n"
+            "    * the refit window may be too narrow to carry the BSE "
+            "window's pair densities — widen the deck's nval/ncond and "
+            "re-run;\n"
+            "    * or the fitted nodal basis may not represent this "
+            "window — check the [nodes] metric eps line, the "
             f"build_fH_R receipts and the full-r residual from "
             f"refit_prepare;\n"
             f"    * or the BSE window itself cuts a multiplet — check the "
@@ -2904,7 +2948,7 @@ def main(argv=None):
                     f"certification; the .dat will carry no ``# refit-cert:`` "
                     f"line and the figure no meV stamp.")
             else:
-                log(f"  [refit-cert] "
+                log("  [refit-cert] "
                     + ("BSE-window ζ': the tile null does NOT apply (ζ' ≠ ζ).  "
                        "Certifying the CONTRACTED object instead"
                        if args.refit_window == "bse" else

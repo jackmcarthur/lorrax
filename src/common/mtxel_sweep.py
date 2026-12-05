@@ -1507,35 +1507,49 @@ def _sweep_body(geom: SweepGeometry, operators: tuple, spans: tuple,
                 0, n_panels, panel, jnp.zeros(shape, psi_g.dtype))
             blk = blk[..., :nbx, :]
         if operator.coeffs is not None:
-            # Separable terms: reduce slab projections over the mesh without
-            # replicating O(R·nb) on 2D square meshes (ordered_psum_scatter +
-            # 1D axis all_gather + transpose ppermute scales as O(R·nb / √P)).
+            # Separable terms: pack same-dtype leaves into ONE collective
+            # (cuts multi-leaf NCCL calls by N_leaves, e.g. 4x for (c, dc_x,
+            # dc_y, dc_z)) while scaling as O(R·nb / √P) on 2D square meshes.
             from lxkit import ordered_psum, ordered_psum_scatter
             raw_co = per_k_seq(operator.coeffs, consts)(
                 psi_g, gv_s, gm_s, t["kvec"])
-            if px == 1 and py == 1:
+            leaves, treedef = jax.tree_util.tree_flatten(raw_co)
+            if not leaves or (px == 1 and py == 1):
                 bra_co, ket_co = raw_co, raw_co
-            elif square_transpose_perm is not None:
-                def _scatter_gather_bra(v):
-                    vc = ordered_psum_scatter(
-                        v, axes, scatter_dimension=v.ndim - 1, tiled=True)
-                    return jax.lax.all_gather(
-                        vc, "y", axis=vc.ndim - 1, tiled=True)
-                bra_co = jax.tree_util.tree_map(_scatter_gather_bra, raw_co)
-                ket_co = jax.tree_util.tree_map(
-                    lambda b: jax.lax.ppermute(b, axes, square_transpose_perm),
-                    bra_co)
             else:
-                co = jax.tree_util.tree_map(
-                    lambda v: ordered_psum(v, axes), raw_co)
-                x0 = jax.lax.axis_index("x") * nbx
-                y0 = jax.lax.axis_index("y") * nby
-                bra_co = jax.tree_util.tree_map(
-                    lambda a: jax.lax.dynamic_slice_in_dim(
-                        a, x0, nbx, axis=a.ndim - 1), co)
-                ket_co = jax.tree_util.tree_map(
-                    lambda a: jax.lax.dynamic_slice_in_dim(
-                        a, y0, nby, axis=a.ndim - 1), co)
+                by_dtype = {}
+                for idx, v in enumerate(leaves):
+                    by_dtype.setdefault(v.dtype, []).append(idx)
+                bra_leaves = [None] * len(leaves)
+                ket_leaves = [None] * len(leaves)
+                for idxs in by_dtype.values():
+                    shapes = [leaves[i].shape[:-1] for i in idxs]
+                    sizes = [int(np.prod(s, dtype=np.int64)) for s in shapes]
+                    nb_ax = int(leaves[idxs[0]].shape[-1])
+                    packed = (
+                        leaves[idxs[0]].reshape(sizes[0], nb_ax)
+                        if len(idxs) == 1 else jnp.concatenate(
+                            [leaves[i].reshape(sz, nb_ax)
+                             for i, sz in zip(idxs, sizes)], axis=0))
+                    if square_transpose_perm is not None:
+                        vc = ordered_psum_scatter(
+                            packed, axes, scatter_dimension=1, tiled=True)
+                        b_pk = jax.lax.all_gather(vc, "y", axis=1, tiled=True)
+                        k_pk = jax.lax.ppermute(
+                            b_pk, axes, square_transpose_perm)
+                    else:
+                        co = ordered_psum(packed, axes)
+                        b_pk = jax.lax.dynamic_slice_in_dim(
+                            co, jax.lax.axis_index("x") * nbx, nbx, axis=1)
+                        k_pk = jax.lax.dynamic_slice_in_dim(
+                            co, jax.lax.axis_index("y") * nby, nby, axis=1)
+                    off = 0
+                    for i, shp, sz in zip(idxs, shapes, sizes):
+                        bra_leaves[i] = b_pk[off:off + sz].reshape(*shp, nbx)
+                        ket_leaves[i] = k_pk[off:off + sz].reshape(*shp, nby)
+                        off += sz
+                bra_co = treedef.unflatten(bra_leaves)
+                ket_co = treedef.unflatten(ket_leaves)
             sb = per_k(operator.couple, consts)(bra_co, ket_co)
             blk = sb if blk is None else blk + sb
         return blk * operator.post
@@ -1746,6 +1760,7 @@ def sweep_matrix_elements(
     # ``gw.sc_iteration._PSI_G_CACHE`` holds the SAME ψ across every
     # density-SC iteration, so a blanket donation would invalidate a buffer
     # the next iteration reads.
+    from distrib_la import cuda_lhs_jit
     fn = _cached_jit(
         'sweep_matrix_elements',
         (psi.shape, geom.ngkmax, geom.ns, nk, bool(use_scan),
@@ -1755,7 +1770,7 @@ def sweep_matrix_elements(
          None if bidx_j is None else tuple(bidx_j.shape),
          tuple((tuple(int(d) for d in c.shape), str(c.dtype))
                for c in op_consts)),
-        lambda: jax.jit(_run))
+        lambda: cuda_lhs_jit(mesh, _run))
     blocks = fn(psi, gvecs_j, gmask_j, kvecs_j, bidx_j, *op_consts)
     return blocks[0] if single else blocks
 
@@ -1838,3 +1853,26 @@ def blocks_to_host(H, *, nb: int, owner_only: bool = False):
                 out = np.empty((nk,) + blk.shape[1:], dtype=blk.dtype)
             out[a:a + blk.shape[0]] = blk
     return out
+
+
+def ring_shift_process_local(a, b, *, mesh):
+    """Ring-shift a pair of process-local arrays one step: rank r -> (r + 1) % nproc."""
+    nproc = int(jax.process_count())
+    devs_flat = list(mesh.devices.ravel())
+    slot_of_proc = {int(d.process_index): i for i, d in enumerate(devs_flat)}
+    perm = tuple((slot_of_proc[p], slot_of_proc[(p + 1) % nproc])
+                 for p in range(nproc))
+    axes = ("x", "y")
+    spec = P(axes)
+    sh = NamedSharding(mesh, spec)
+    mesh_sig = (tuple(mesh.devices.shape), tuple(int(d.id) for d in mesh.devices.flat))
+    fn = _cached_jit(
+        "ring_shift_pair", (mesh_sig, perm),
+        lambda: jax.jit(jax.shard_map(
+            lambda x, y: jax.lax.ppermute((x, y), axes, perm),
+            mesh=mesh, in_specs=(spec, spec), out_specs=(spec, spec),
+            check_vma=False)))
+    a_n, b_n = fn(
+        jax.make_array_from_process_local_data(sh, a),
+        jax.make_array_from_process_local_data(sh, b))
+    return a_n.addressable_shards[0].data, b_n.addressable_shards[0].data

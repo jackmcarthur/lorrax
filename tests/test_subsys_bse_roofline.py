@@ -146,7 +146,6 @@ def test_bse_stack_matvec_exchange_occ_real_wr_d_head_haydock_and_applier(mesh2x
     outer_stub = lambda m, k_: (lambda _r, _c=make_local_kconv_klead_outer(m, k_, norm="ortho"): _c)
     for route, rpatch, tpatch, mpatch in (
         ("fused", {"_make_outer_router": outer_stub}, {}, {"_HANDLER_ELEMENTS": 800}),
-        ("outer", {"_make_outer_router": outer_stub, "klead_outer_decode_refusal": forced}, {"TILE_BYTES": 16 * nk * 5 * 64}, {}),
         ("xla", {"klead_outer_refusal": forced}, {"TILE_BYTES": 16 * nk * 5 * 64}, {}),
     ):
         with F.xla_reference(), wf.patched(B, **rpatch, **mpatch), wf.patched(tiles, **tpatch):
@@ -253,7 +252,6 @@ def test_bse_ring_comm_physical_rpa_snapshot_unified_outer_and_finite_q(mesh2x2)
         ref_u = wf.gather(build_bse_ring_matvec_full(mesh2x2, *f2["kgrid"], low_mem=False, include_W=True, screening=True, physical_branches=True)(XY2, *ops_w2))
         for route, rpatch, tpatch in (
             ("fused", {"_make_outer_router": outer_stub}, {}),
-            ("outer", {"_make_outer_router": outer_stub, "klead_outer_decode_refusal": forced}, {"TILE_BYTES": 16 * f2["nk"] * 5 * 16}),
             ("xla", {"klead_outer_refusal": forced}, {"TILE_BYTES": 16 * f2["nk"] * 5 * 16}),
         ):
             with wf.patched(B, **rpatch), wf.patched(tiles, **tpatch):

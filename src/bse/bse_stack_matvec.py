@@ -112,7 +112,7 @@ from __future__ import annotations
 
 import math
 import weakref
-from functools import lru_cache, partial
+from functools import lru_cache
 
 import jax
 import jax.numpy as jnp
@@ -520,17 +520,8 @@ def _w_route_tag(mesh_xy: Mesh, kgrid) -> tuple:
 
 
 def _w_route(route, rank, mesh_xy, kgrid, n_c, *, operand_dtypes):
-    """``(name, conv, fused)``: the W term's route for this mesh, grid, leg rank K and band count.
-
-    ``'fused'``: the outer-product load forms T and its store contracts U with conj(ψ^X_c)
-    (``fused`` is ``make_local_kconv_klead_outer_decode``'s ``(prep, apply)``): neither T nor U
-    reaches HBM.  ``'outer'``: the load forms T (``conv``) and writes U; XLA decodes it.
-    ``'xla'``: XLA builds T and the k-leading convolution writes U.  Decided at trace time and
-    announced once (``[bse] W term:``, ``[bse] W term decode:``).
-    """
+    """``(name, conv, fused)``: ``'fused'`` (no T/U stored) or ``'xla'`` fallback."""
     from ffi.gate import announce_once
-    # Both native outer providers accept complex128 legs and complex128 or float64 W_R.
-    # Keep the existing materialized convolution for C64 and mixed leg operands; no hidden casts.
     if (not operand_dtypes
             or any(jnp.dtype(d) != jnp.dtype(jnp.complex128) for d in operand_dtypes[:-1])
             or jnp.dtype(operand_dtypes[-1]) not in (jnp.dtype(jnp.complex128), jnp.dtype(jnp.float64))):
@@ -543,15 +534,14 @@ def _w_route(route, rank, mesh_xy, kgrid, n_c, *, operand_dtypes):
     why = klead_outer_decode_refusal(mesh_xy, kgrid, n_c)
     announce_once(("bse", "w_term_decode", why is None),
                   "[bse] W term decode: " + ("fused into the outer load's store (U never stored)"
-                                             if why is None else "XLA on the stored U: " + why))
+                                             if why is None else "XLA fallback: " + why))
     if why is not None:
-        return "outer", conv, None
+        return "xla", None, None
     return "fused", conv, make_local_kconv_klead_outer_decode(mesh_xy, kgrid, norm="ortho")
 
 
 def _w_layout(name):
-    """The route's view of a ``W_R`` block (μ_b, ν_b, kx, ky, kz): k-minor for the outer
-    load (a reshape), k-leading for the XLA route's convolution (a copy)."""
+    """The route's view of a ``W_R`` block (μ_b, ν_b, kx, ky, kz): k-minor for fused, k-leading for XLA."""
     return _w_r_klead if name == "xla" else _w_r_kminor
 
 
@@ -562,115 +552,66 @@ def _fused_decode(fused, L, R, W, pc, pc_t, conj_r):
     return _rank_partial(apply(L, R, W, prep(pc) if pc_t is None else pc_t, conj_r=conj_r))
 
 
-def _pair_blocks(name, conv, fused, kconv, pc_t, *, cast_real_w: bool = False):
-    """``(block_AB, block_A)``: the W term on one (μ, ν) block, decoded through (t, μ).
+def _xla_block_pair(kconv, *, cast_real_w: bool = False):
+    """``(block_AB, block_A)`` for the XLA materialized-T/U fallback route."""
+    def chain(T, mu, W):
+        return _decode_tm(_xla_conv(kconv, T, W, cast_real_w=cast_real_w), mu[0])
 
-    ``xs = (X_b, Xb_b, s_b)``: the whole trial, the antiresonant block and its sign; ``mu = (ψ^X_c, ψ^X_v)`` and
-    ``nu = (ψ^Y_v, ψ^Y_c)``: the block's slices of the legs (the B encode's leg swap reads ψ^X_v on μ and
-    ψ^Y_c on ν, :func:`_encode_T_B` / :func:`_outer_legs_B`), ``W`` the block of ``W_R`` in the
-    route's layout (:func:`_w_layout`).  ``block_A`` is the resonant block alone, the
-    Tamm-Dancoff W term: it reads ``xs[0]``, ``mu[0]`` and ``nu[0]`` only, so the Tamm-Dancoff
-    matvec calls it with ``xs = (X_b,)``, ``mu = (ψ^X_c,)``, ``nu = (ψ^Y_v,)``.  ``block_AB`` is the
-    fused applier's ONE chain of ``T_A + s·T_B`` (legs concatenated along K on the outer load).
-    Each returns A (nk, c_full, ns, ν_b) for :func:`_blocked_w_term`.  Route ``xla``: T by
-    :func:`_encode_T_A` / :func:`_encode_T_B`, :func:`_xla_conv`; ``outer``: T on the load from
-    :func:`_outer_legs`, U stored; ``fused``: :func:`_fused_decode`.
-    """
-    if name == "xla":
-        def chain(T, mu, W):
-            return _decode_tm(_xla_conv(kconv, T, W, cast_real_w=cast_real_w), mu[0])
+    return (
+        lambda xs, mu, nu, W: chain(
+            _encode_T_A(xs[0], mu[0], nu[0]) + xs[2] * _encode_T_B(xs[1], nu[1], mu[1]),
+            mu, W),
+        lambda xs, mu, nu, W: chain(_encode_T_A(xs[0], mu[0], nu[0]), mu, W),
+    )
 
-        def T_A(xs, mu, nu):
-            return _encode_T_A(xs[0], mu[0], nu[0])
 
-        def T_B(xs, mu, nu):
-            return _encode_T_B(xs[1], nu[1], mu[1])
-        return (lambda xs, mu, nu, W: chain(T_A(xs, mu, nu) + xs[2] * T_B(xs, mu, nu), mu, W),
-                lambda xs, mu, nu, W: chain(T_A(xs, mu, nu), mu, W))
-
-    def decode(L, R, cj, mu, W):
-        if name == "outer":
-            return _decode_tm(conv(L, R, W, conj_r=cj), mu[0])
-        return _fused_decode(fused, L, R, W, mu[0], pc_t, cj)
-
-    def block_AB(xs, mu, nu, W):
-        L_A, R_A, cA = _outer_legs(xs[0], mu[0], nu[0])
-        L_B, R_B = _outer_legs_B(xs[1], nu[1], mu[1])
-        R_A = jnp.conj(R_A) if cA else R_A      # one convention for the concatenation
-        return decode(jnp.concatenate([L_A, xs[2] * L_B], axis=-1),
-                      jnp.concatenate([R_A, R_B], axis=1), False, mu, W)
-
-    def block_A(xs, mu, nu, W):
-        L_A, R_A, cA = _outer_legs(xs[0], mu[0], nu[0])
-        return decode(L_A, R_A, cA, mu, W)
-
-    return block_AB, block_A
+def _batch_legs_pair(psi_l, psi_r, X_b, *, swap_cv: bool, conj_r_val: bool = True):
+    """Build batched ``(L, R, r_is_inv)`` for T_A (``swap_cv=False``) or T_B (``swap_cv=True``)."""
+    if int(psi_r.shape[1]) <= int(psi_l.shape[1]):
+        L = jnp.einsum("kvtM,bcvk->bktMc" if swap_cv else "kctM,bcvk->bktMv", psi_l, X_b)
+        return L, (jnp.conj(psi_r) if conj_r_val else psi_r), True
+    R = jnp.einsum("kcsN,bcvk->bkvsN" if swap_cv else "kvsN,bcvk->bkcsN", jnp.conj(psi_r), X_b)
+    return jnp.moveaxis(psi_l, 1, -1), R, False
 
 
 def _fused_block_batch_A(fused, xs_batch, mu_i, nu_j, W_ij, pc_t, inv_leg=None):
     """Batched fused TDA decode over ``bt`` trials, reusing hoisted ``pc_t`` and trial-invariant leg."""
     prep, apply = fused
     pc_t = prep(mu_i[0]) if pc_t is None else pc_t
-    X_batch = xs_batch[0]                                        # (bt, c_full, v_full, nk)
-    if nu_j[0].shape[1] <= mu_i[0].shape[1]:
-        L_b = jnp.einsum("kctM,bcvk->bktMv", mu_i[0], X_batch)   # (bt, nk, ns, bm, n_v)
-        if inv_leg is not None:
-            return _rank_partial(apply(L_b, inv_leg, W_ij, pc_t, conj_r=True, r_tiled=True))
-        return _rank_partial(apply(L_b, nu_j[0], W_ij, pc_t, conj_r=True))
-    R_b = jnp.einsum("kvsN,bcvk->bkcsN", jnp.conj(nu_j[0]), X_batch)  # (bt, nk, n_c, ns, bn)
-    if inv_leg is not None:
-        return _rank_partial(apply(inv_leg, R_b, W_ij, pc_t, conj_r=False, l_tiled=True))
-    return _rank_partial(apply(jnp.moveaxis(mu_i[0], 1, -1), R_b, W_ij, pc_t, conj_r=False))
+    L, R, r_inv = _batch_legs_pair(mu_i[0], nu_j[0], xs_batch[0], swap_cv=False, conj_r_val=False)
+    if r_inv:
+        return _rank_partial(apply(L, R if inv_leg is None else inv_leg, W_ij, pc_t,
+                                   conj_r=True, r_tiled=(inv_leg is not None)))
+    return _rank_partial(apply(L if inv_leg is None else inv_leg, R, W_ij, pc_t,
+                               conj_r=False, l_tiled=(inv_leg is not None)))
 
 
 def _fused_block_batch_AB(fused, xs_batch, mu_i, nu_j, W_ij, pc_t, inv_leg=None):
-    """Batched fused coupling-pair decode over ``bt`` trials, reusing hoisted ``pc_t``, ``W_ij``,
-    and (when both A and B share a trial-invariant leg at minimal rank) hoisted 4-D ``inv_leg``."""
+    """Batched fused coupling-pair decode over ``bt`` trials, reusing hoisted ``pc_t``, ``W_ij``, and ``inv_leg``."""
     prep, apply = fused
     pc_t = prep(mu_i[0]) if pc_t is None else pc_t
     X_batch, Xb_batch, s_batch = xs_batch
     bt = int(X_batch.shape[0])
-    psi_c_X, psi_v_X = mu_i[0], mu_i[1]
-    psi_v_Y, psi_c_Y = nu_j[0], nu_j[1]
-    # Scale the compact (bt, n_c, n_v, nk) excitation once before einsum instead of
-    # materializing a full (bt, nk, ns, bm, K) scaled copy of L_B.
     Xb_s = Xb_batch * s_batch[:, None, None, None]
-    r_inv_ab = (psi_v_Y.shape[1] <= psi_c_X.shape[1]) and (psi_v_X.shape[1] >= psi_c_Y.shape[1])
-    l_inv_ab = (psi_v_Y.shape[1] > psi_c_X.shape[1]) and (psi_v_X.shape[1] < psi_c_Y.shape[1])
-    if r_inv_ab:
-        L_A = jnp.einsum("kctM,bcvk->bktMv", psi_c_X, X_batch)
-        L_B = jnp.einsum("kvtM,bcvk->bktMc", psi_v_X, Xb_s)
-        L_cat = jnp.concatenate([L_A, L_B], axis=-1)
-        if inv_leg is not None:
-            return _rank_partial(apply(L_cat, inv_leg, W_ij, pc_t, conj_r=False, r_tiled=True))
-        R_cat = jnp.concatenate([jnp.conj(psi_v_Y), jnp.conj(psi_c_Y)], axis=1)
-        return _rank_partial(apply(L_cat, R_cat, W_ij, pc_t, conj_r=False))
-    if l_inv_ab:
-        R_A = jnp.einsum("kvsN,bcvk->bkcsN", jnp.conj(psi_v_Y), X_batch)
-        R_B = jnp.einsum("kcsN,bcvk->bkvsN", jnp.conj(psi_c_Y), Xb_s)
-        R_cat = jnp.concatenate([R_A, R_B], axis=2)
-        if inv_leg is not None:
-            return _rank_partial(apply(inv_leg, R_cat, W_ij, pc_t, conj_r=False, l_tiled=True))
-        L_cat = jnp.concatenate(
-            [jnp.moveaxis(psi_c_X, 1, -1), jnp.moveaxis(psi_v_X, 1, -1)], axis=-1)
-        return _rank_partial(apply(L_cat, R_cat, W_ij, pc_t, conj_r=False))
-    if psi_v_Y.shape[1] <= psi_c_X.shape[1]:
-        L_A = jnp.einsum("kctM,bcvk->bktMv", psi_c_X, X_batch)
-        R_A = jnp.broadcast_to(jnp.conj(psi_v_Y)[None], (bt,) + psi_v_Y.shape)
-    else:
-        L_A = jnp.broadcast_to(jnp.moveaxis(psi_c_X, 1, -1)[None],
-                               (bt, psi_c_X.shape[0], psi_c_X.shape[2], psi_c_X.shape[3], psi_c_X.shape[1]))
-        R_A = jnp.einsum("kvsN,bcvk->bkcsN", jnp.conj(psi_v_Y), X_batch)
-    if psi_v_X.shape[1] <= psi_c_Y.shape[1]:
-        L_B = jnp.broadcast_to(jnp.moveaxis(psi_v_X, 1, -1)[None],
-                               (bt, psi_v_X.shape[0], psi_v_X.shape[2], psi_v_X.shape[3], psi_v_X.shape[1]))
-        R_B = jnp.einsum("kcsN,bcvk->bkvsN", jnp.conj(psi_c_Y), Xb_s)
-    else:
-        L_B = jnp.einsum("kvtM,bcvk->bktMc", psi_v_X, Xb_s)
-        R_B = jnp.broadcast_to(jnp.conj(psi_c_Y)[None], (bt,) + psi_c_Y.shape)
-    L_cat = jnp.concatenate([L_A, L_B], axis=-1)
-    R_cat = jnp.concatenate([R_A, R_B], axis=2)
-    return _rank_partial(apply(L_cat, R_cat, W_ij, pc_t, conj_r=False))
+    La, Ra, ra_inv = _batch_legs_pair(mu_i[0], nu_j[0], X_batch, swap_cv=False)
+    Lb, Rb, rb_inv = _batch_legs_pair(mu_i[1], nu_j[1], Xb_s, swap_cv=True)
+    if ra_inv and rb_inv:
+        L_cat = jnp.concatenate([La, Lb], axis=-1)
+        R_in = jnp.concatenate([Ra, Rb], axis=1) if inv_leg is None else inv_leg
+        return _rank_partial(apply(L_cat, R_in, W_ij, pc_t, conj_r=False,
+                                   r_tiled=(inv_leg is not None)))
+    if not ra_inv and not rb_inv:
+        R_cat = jnp.concatenate([Ra, Rb], axis=2)
+        L_in = jnp.concatenate([La, Lb], axis=-1) if inv_leg is None else inv_leg
+        return _rank_partial(apply(L_in, R_cat, W_ij, pc_t, conj_r=False,
+                                   l_tiled=(inv_leg is not None)))
+    La = La if ra_inv else jnp.broadcast_to(La[None], (bt,) + La.shape)
+    Ra = jnp.broadcast_to(Ra[None], (bt,) + Ra.shape) if ra_inv else Ra
+    Lb = Lb if rb_inv else jnp.broadcast_to(Lb[None], (bt,) + Lb.shape)
+    Rb = jnp.broadcast_to(Rb[None], (bt,) + Rb.shape) if rb_inv else Rb
+    return _rank_partial(apply(
+        jnp.concatenate([La, Lb], axis=-1),
+        jnp.concatenate([Ra, Rb], axis=2), W_ij, pc_t, conj_r=False))
 
 
 # ===========================================================================
@@ -744,16 +685,14 @@ def plan_w_blocks(route, *, nk, ns, mu_loc, nu_loc, n_c, rank):
       halves until it does.  An 8 x 8 block that still breaks the rule refuses
       (``GATE bse_w_block_operand``).
     """
-    if route not in ("fused", "outer", "xla"):
-        raise ValueError(f"plan_w_blocks: route must be 'fused', 'outer' or 'xla', got {route!r}")
+    if route not in ("fused", "xla"):
+        raise ValueError(f"plan_w_blocks: route must be 'fused' or 'xla', got {route!r}")
     nk, ns, mu_loc, nu_loc, n_c, rank = (int(v) for v in (nk, ns, mu_loc, nu_loc, n_c, rank))
     h = -(-rank // 4)                                    # K in the load's m8n8k4 chunks
 
     def largest_operand(bm, bn):                         # elements of the call's largest operand
         if route == "xla":
             return 0
-        if route == "outer":                             # U, L, R
-            return max(nk * ns * ns * bm * bn, nk * ns * bm * 4 * h, nk * 4 * h * ns * bn)
         xb, yb, mb = -(-bm // 8), -(-bn // 8), -(-n_c // 8)   # V, Pc, L, R fragments, A
         return max(bm * bn * nk, ns * xb * nk * mb * 64, ns * xb * nk * h * 32,
                    ns * yb * nk * h * 32, nk * n_c * ns * bn)
@@ -854,26 +793,14 @@ def _w_block(W_R, m0, n0, bm, bn):
 
 
 def _blocked_w_term(plan, W_R, w_layout, *, route_name: str, rank: int,
-                    conv=None, fused=None, kconv=None, coupling: bool = False,
+                    fused=None, kconv=None, coupling: bool = False,
                     cast_real_w: bool = False):
     """``wterm(xs_full, mu, nu, sqrt_nk) -> WX``: this rank's ``(n_trials, c_full, v_full, nk)``
     W-term partial summed over the ``(μ, ν)`` blocks of ``plan``.
 
-    INVERTED LOOP ORDER: ``(ν_block, μ_block)`` OUTER, ``trial`` BATCH INNER.
-    Hoisting the ``(ν, μ)`` block loop outside the trial loop lets every block:
-
-    * slice and lay out ``W_ij`` ONCE for the whole trial batch (not ``n_trials`` times),
-    * prepare ``Pcr = prep(ψ^X_c)`` ONCE per ``(ν_block, μ_block)`` (eliminating
-      ``(n_trials - 1) · nm · nn`` redundant pads/transposes),
-    * prepare the trial-invariant leg (``Rr`` per ``ν_block`` when ``n_v <= n_c``, or
-      ``Lr`` per ``μ_block`` when ``n_c < n_v``) ONCE outside the trial loop, and
-    * on the ``fused`` route, dispatch ONE batched ``lrx_kconv_outer_decode`` call that
-      streams ``W_ij`` once across all ``bt`` trials in L2.
-
-    On ``outer`` and ``xla`` (which materialize ``T``/``U``), the innermost ``lax.scan``
-    over trials uses ``unroll=1`` so ONLY ONE ``T``/``U`` block is alive at a time.
-    For very large ``n_trials``, trials are tiled into byte-driven batches ``bt`` via
-    ``runtime.tiles.tile_units`` so ``A_j`` and legs never exceed half of ``TILE_BYTES``.
+    Inverted loop order: ``(ν_block, μ_block)`` outer, ``trial`` batch inner so each block
+    lays out ``W_ij``, prepares ``Pcr = prep(ψ^X_c)``, and prepares trial-invariant legs ONCE
+    per trial batch.  Trials are tiled via ``runtime.tiles.tile_units`` to half of ``TILE_BYTES``.
     """
     (bm, nm), (bn, nn) = plan
     mu_loc, nu_loc = int(W_R.shape[0]), int(W_R.shape[1])
@@ -886,94 +813,53 @@ def _blocked_w_term(plan, W_R, w_layout, *, route_name: str, rank: int,
         r_inv_tda = (not coupling) and (n_v <= n_c)
         r_inv_ab = coupling and (n_v == n_c)
 
-        # Byte-driven trial batch cap (fits half of TILE_BYTES for A_j + fused legs).
         leg_bytes = 4 * -(-rank // 4) * (bm + bn) if route_name == "fused" else 0
         per_trial = 16 * nk * ns * (n_c * bn + leg_bytes)
         bt_fit = tiles.tile_units(2 * per_trial, n_trials, floor=1)
         n_tbatches = -(-n_trials // bt_fit)
         bt = -(-n_trials // n_tbatches)
 
-        # Single-trial block callables for the outer / xla routes (keeps 1 T/U alive).
         if route_name != "fused":
-            block_AB, block_A = _pair_blocks(
-                route_name, conv, None, kconv, None, cast_real_w=cast_real_w)
+            block_AB, block_A = _xla_block_pair(kconv, cast_real_w=cast_real_w)
             single_block = block_AB if coupling else block_A
 
-        def _eval_block_outer_or_xla(xs_batch, mu_i, nu_j, W_ij):
-            # Zero-lax.scan fast path for single-trial batches (cuts trace/compile bloat on small-tier tails).
-            if int(xs_batch[0].shape[0]) == 1:
-                if route_name == "outer" and not coupling:
-                    X_0 = xs_batch[0][0]
-                    if n_v <= n_c:
-                        L_b = jnp.einsum("kctM,cvk->ktMv", mu_i[0], X_0)
-                        return _rank_partial(_decode_tm(conv(L_b, nu_j[0], W_ij, conj_r=True), mu_i[0]))[None]
-                    R_b = jnp.einsum("kvsN,cvk->kcsN", jnp.conj(nu_j[0]), X_0)
-                    return _rank_partial(_decode_tm(conv(jnp.moveaxis(mu_i[0], 1, -1), R_b, W_ij, conj_r=False), mu_i[0]))[None]
-                xs_0 = tuple(a[0] for a in xs_batch)
-                return _rank_partial(single_block(xs_0, mu_i, nu_j, W_ij))[None]
-            if route_name == "outer" and not coupling:
-                # Hoist the trial-invariant leg out of the trial scan.
-                if n_v <= n_c:
-                    R_inv = nu_j[0]
-                    def _t_step(_, X_b):
-                        L_b = jnp.einsum("kctM,cvk->ktMv", mu_i[0], X_b)
-                        return None, _rank_partial(_decode_tm(conv(L_b, R_inv, W_ij, conj_r=True), mu_i[0]))
-                    _, A_ij = lax.scan(_t_step, None, xs_batch[0], unroll=1)
-                    return A_ij
-                L_inv = jnp.moveaxis(mu_i[0], 1, -1)
-                def _t_step(_, X_b):
-                    R_b = jnp.einsum("kvsN,cvk->kcsN", jnp.conj(nu_j[0]), X_b)
-                    return None, _rank_partial(_decode_tm(conv(L_inv, R_b, W_ij, conj_r=False), mu_i[0]))
-                _, A_ij = lax.scan(_t_step, None, xs_batch[0], unroll=1)
-                return A_ij
+        def _prep_r_inv(nu_b):
+            if route_name != "fused":
+                return None
+            if r_inv_tda:
+                return fused[1].prep_r(nu_b[0])
+            if r_inv_ab:
+                return fused[1].prep_r(jnp.concatenate([jnp.conj(nu_b[0]), jnp.conj(nu_b[1])], axis=1))
+            return None
 
-            def _t_step(_, xs_b):
-                return None, _rank_partial(single_block(xs_b, mu_i, nu_j, W_ij))
-            _, A_ij = lax.scan(_t_step, None, xs_batch, unroll=1)
+        def _eval_block(xs_batch, mu_i, nu_j, W_ij, rr_inv):
+            if route_name == "fused":
+                pc_t = fused[0](mu_i[0])
+                if coupling:
+                    return _fused_block_batch_AB(fused, xs_batch, mu_i, nu_j, W_ij, pc_t, inv_leg=rr_inv)
+                inv = rr_inv if r_inv_tda else fused[1].prep_l(jnp.moveaxis(mu_i[0], 1, -1))
+                return _fused_block_batch_A(fused, xs_batch, mu_i, nu_j, W_ij, pc_t, inv_leg=inv)
+            if int(xs_batch[0].shape[0]) == 1:
+                return _rank_partial(single_block(tuple(a[0] for a in xs_batch), mu_i, nu_j, W_ij))[None]
+            _, A_ij = lax.scan(
+                lambda _, xs_b: (None, _rank_partial(single_block(xs_b, mu_i, nu_j, W_ij))),
+                None, xs_batch, unroll=1)
             return A_ij
 
         def _run_batch(xs_batch):
             if nm * nn == 1:
-                W = w_layout(W_R)
-                if route_name == "fused":
-                    prep, apply = fused
-                    pc_t = prep(mu[0])
-                    if coupling:
-                        inv = (apply.prep_r(jnp.concatenate([jnp.conj(nu[0]), jnp.conj(nu[1])], axis=1))
-                               if r_inv_ab else None)
-                        A_b = _fused_block_batch_AB(fused, xs_batch, mu, nu, W, pc_t, inv_leg=inv)
-                    else:
-                        inv = (apply.prep_r(nu[0]) if r_inv_tda
-                               else apply.prep_l(jnp.moveaxis(mu[0], 1, -1)))
-                        A_b = _fused_block_batch_A(fused, xs_batch, mu, nu, W, pc_t, inv_leg=inv)
-                else:
-                    A_b = _eval_block_outer_or_xla(xs_batch, mu, nu, W)
-                return _decode_v_batch(A_b, nu[0], sqrt_nk)
+                return _decode_v_batch(
+                    _eval_block(xs_batch, mu, nu, w_layout(W_R), _prep_r_inv(nu)),
+                    nu[0], sqrt_nk)
 
             def nu_step(WX, j):
                 nu_j, n0 = _take_block(nu, j, bn, nu_loc)
-                rr_inv = (fused[1].prep_r(nu_j[0]) if (route_name == "fused" and r_inv_tda)
-                          else (fused[1].prep_r(jnp.concatenate([jnp.conj(nu_j[0]), jnp.conj(nu_j[1])], axis=1))
-                                if (route_name == "fused" and r_inv_ab) else None))
+                rr_inv = _prep_r_inv(nu_j)
 
                 def mu_step(A_j, i):
                     mu_i, m0 = _take_block(mu, i, bm, mu_loc)
                     W_ij = w_layout(_w_block(W_R, m0, n0, bm, bn))
-                    if route_name == "fused":
-                        pc_t = fused[0](mu_i[0])
-                        if coupling:
-                            A_ij = _fused_block_batch_AB(
-                                fused, xs_batch, mu_i, nu_j, W_ij, pc_t, inv_leg=rr_inv)
-                        elif r_inv_tda:
-                            A_ij = _fused_block_batch_A(
-                                fused, xs_batch, mu_i, nu_j, W_ij, pc_t, inv_leg=rr_inv)
-                        else:
-                            lr_inv = fused[1].prep_l(jnp.moveaxis(mu_i[0], 1, -1))
-                            A_ij = _fused_block_batch_A(
-                                fused, xs_batch, mu_i, nu_j, W_ij, pc_t, inv_leg=lr_inv)
-                    else:
-                        A_ij = _eval_block_outer_or_xla(xs_batch, mu_i, nu_j, W_ij)
-                    return A_j + A_ij, None
+                    return A_j + _eval_block(xs_batch, mu_i, nu_j, W_ij, rr_inv), None
 
                 A0 = mark_varying(jnp.zeros((int(xs_batch[0].shape[0]), nk, n_c, ns, bn), mu[0].dtype),
                                   ("x", "y"))
@@ -991,8 +877,7 @@ def _blocked_w_term(plan, W_R, w_layout, *, route_name: str, rank: int,
         def tb_step(WX_all, tb):
             b0 = jnp.minimum(tb * bt, n_trials - bt)
             xs_tb = tuple(lax.dynamic_slice_in_dim(a, b0, bt, axis=0) for a in xs_full)
-            out_tb = _run_batch(xs_tb)
-            return lax.dynamic_update_slice_in_dim(WX_all, out_tb, b0, axis=0), None
+            return lax.dynamic_update_slice_in_dim(WX_all, _run_batch(xs_tb), b0, axis=0), None
 
         WX_init = mark_varying(jnp.zeros((n_trials, n_c, n_v, nk), mu[0].dtype), ("x", "y"))
         WX_all, _ = lax.scan(tb_step, WX_init, jnp.arange(n_tbatches), unroll=1)
@@ -1136,12 +1021,12 @@ def _make_w(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, coupling: bool = Fal
     def _blocks(k_rank, mu, nu, W_R, operand_dtypes, *, is_coupling: bool):
         """Route, block plan and the inverted block-outer / trial-inner callable."""
         psi_c_X = mu[0]
-        name, conv, fused = _w_route(outer_route, k_rank, mesh_xy, (nkx, nky, nkz), psi_c_X.shape[1],
+        name, _conv, fused = _w_route(outer_route, k_rank, mesh_xy, (nkx, nky, nkz), psi_c_X.shape[1],
             operand_dtypes=operand_dtypes)
         plan = _w_plan(name, k_rank, W_R, mu, nu)
         return _blocked_w_term(
             plan, W_R, _w_layout(name), route_name=name, rank=k_rank,
-            conv=conv, fused=fused, kconv=kconv, coupling=is_coupling,
+            fused=fused, kconv=kconv, coupling=is_coupling,
             cast_real_w=cast_real_w)
 
     # ── W term: one shard_map over ('x','y'); (ν_block, μ_block) outer, trial batch inner ──

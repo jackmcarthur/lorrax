@@ -506,12 +506,12 @@ def test_w11_fix4_cached_c_psi_gn_hessian_and_probe_draw():
     np.testing.assert_allclose(np.asarray(c1_four), want1, atol=1e-11 * np.abs(want1).max())
     assert not reads, f"warm project_probes re-read psi from host: {reads}"
 
-    # Cold gn_hessian on 4 devices -> populates 1-slot _RESIDENT cache
+    # Cold full-BZ gn_hessian on 4 devices -> populates 1-slot _RESIDENT cache
     prob_c = prob._replace(couplings=c0_four)
     rows, _ = _closed_fine_rows()
     W, w_tau = _ref._group()
     reads.clear()
-    h4, hv4, hx4 = ro.gn_hessian(prob_c, rows, _ref.FINE, W, w_tau, _ref.AVEC, mesh=four, parts=True)
+    h4, hv4, hx4 = ro.gn_hessian(prob_c, rows, _ref.FINE, W, w_tau, _ref.AVEC, mesh=four, parts=True, ibz=False)
     assert len(ro._RESIDENT) == 1
     assert np.allclose(h4, h4.T, atol=1e-14)
     assert np.allclose(h4, 0.5 * (hv4 + hx4), rtol=1e-14, atol=1e-14)
@@ -520,12 +520,21 @@ def test_w11_fix4_cached_c_psi_gn_hessian_and_probe_draw():
 
     # Warm gn_hessian (even with stream_k=True!) -> ZERO additional read_psi_G calls & exact parity!
     reads.clear()
-    h4_stream = ro.gn_hessian(prob_c, rows, _ref.FINE, W, w_tau, _ref.AVEC, mesh=four, stream_k=True)
+    h4_stream = ro.gn_hessian(prob_c, rows, _ref.FINE, W, w_tau, _ref.AVEC, mesh=four, stream_k=True, ibz=False)
     assert not reads, f"warm gn_hessian re-read psi from host: {reads}"
     np.testing.assert_allclose(h4_stream, h4, rtol=1e-11, atol=1e-11 * np.abs(h4).max())
 
+    # IBZ & IBZ+ES-NUFFT gn_hessian reuse warm device psi (ZERO reads once IBZ table is built) and match full-BZ!
+    h4_ibz = ro.gn_hessian(prob_c, rows, _ref.FINE, W, w_tau, _ref.AVEC, mesh=four, ibz=True)
+    assert len(ro._IBZ_PSI_CACHE) == 1
+    np.testing.assert_allclose(h4_ibz, h4, rtol=1e-11, atol=1e-11 * np.abs(h4).max())
+    reads.clear()
+    h4_ibz_nufft = ro.gn_hessian(prob_c, rows, _ref.FINE, W, w_tau, _ref.AVEC, mesh=four, ibz=True, use_nufft_psi=True)
+    assert not reads, f"warm IBZ+NUFFT gn_hessian re-read psi from host: {reads}"
+    np.testing.assert_allclose(h4_ibz_nufft, h4, rtol=1e-9, atol=1e-9 * np.abs(h4).max())
+
     # Switching mesh (4-dev -> 1-dev) preserves 1-slot bound AND < 1e-14 multi-device parity!
-    h1 = ro.gn_hessian(prob_c, rows, _ref.FINE, W, w_tau, _ref.AVEC, mesh=one)
+    h1 = ro.gn_hessian(prob_c, rows, _ref.FINE, W, w_tau, _ref.AVEC, mesh=one, ibz=False)
     assert len(ro._RESIDENT) == 1
     np.testing.assert_allclose(h1, h4, rtol=1e-14, atol=1e-14 * np.abs(h4).max())
 

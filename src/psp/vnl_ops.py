@@ -553,21 +553,6 @@ class VNLKData:
 
 
 @dataclass(frozen=True)
-class _VNLProjectorCoefficientBlock:
-    r"""Private in-memory ``<beta|psi>`` operator-derivative carrier.
-
-    It has no G axis and never crosses a public/persistence boundary. A
-    durable carrier would require a canonical k/G/mask/PP/SOC/band-window
-    fingerprint, which no shared artifact contract owns yet.
-    """
-
-    c: jax.Array                    # (R, spin, band)
-    dc_cart: jax.Array | None       # (cart, R, spin, band)
-    d2c_cart: jax.Array | None      # (cart, cart, R, spin, band)
-    E: jax.Array
-
-
-@dataclass(frozen=True)
 class VNLGaugeKetDerivatives:
     """Canonical VNL current/contact action on a two-component ket block."""
 
@@ -1380,15 +1365,15 @@ def _build_vnl_kdata_core(
     )
 
 
+_SYM_A = (0, 0, 0, 1, 1, 2)
+_SYM_B = (0, 1, 2, 1, 2, 2)
+_SYM_UNPACK = ((0, 1, 2), (1, 3, 4), (2, 4, 5))
+
+
 def _atom_independent_gs_derivatives(
     G_chunk, k_crys, setup: VNLSetup, *, derivative_order: int,
 ):
-    """Precompute atom-independent radial & solid-harmonic derivatives for one G chunk.
-
-    Hoisted out of ``row_pass`` in :func:`_apply_vnl_derivatives_between_g_carriers`
-    so ``G_all`` and ``S_all`` (and their 1st/2nd Cartesian derivatives) are
-    evaluated ONCE per G chunk instead of once per ``(atom_block, G_chunk)``.
-    """
+    """Precompute atom-independent radial & solid-harmonic derivatives for one G chunk."""
     l_max = int(setup.l_max)
     order = int(derivative_order)
     K_crys = G_chunk.astype(jnp.float64) + k_crys[None, :]
@@ -1410,7 +1395,6 @@ def _atom_independent_gs_derivatives(
         S0, dS = _all_solid_harmonics_and_grad(K_cart, l_max=l_max)
         return (K_crys, G0, dG, S0, dS)
 
-    # order == 2: exact analytic radial Hessian + polynomial solid-harmonic Hessian.
     G0, Gp0 = _table_interp_pair(q, setup.dq_dev, setup.G_table, setup.Gp_table)
     Gpp0 = _table_interp(q, setup.dq_dev, setup.Gpp_table)
     gp_over_q = jnp.where(nonzero[None, :], Gp0 / q_safe[None, :], Gpp0)
@@ -1426,7 +1410,6 @@ def _atom_independent_gs_derivatives(
 
     S0, dS = _all_solid_harmonics_and_grad(K_cart, l_max=l_max)
     zero3 = jnp.zeros((3,), dtype=jnp.float64)
-    # Only 3D shift jacfwd over polynomial dS, hoisted ONCE per G chunk.
     d2S = jnp.moveaxis(
         jax.jacfwd(
             lambda shift: _all_solid_harmonics_and_grad(
@@ -1437,62 +1420,35 @@ def _atom_independent_gs_derivatives(
     return (K_crys, G0, dG, d2G, S0, dS, d2S)
 
 
-def _assemble_row_derivatives_from_precomputed(
-    gs_chunk, mask_part, row_beta, row_l, row_m, row_tau, row_tau_cart,
-    row_cil, row_mask, *, derivative_order: int,
-):
-    """Combine precomputed ``(G, S)`` derivatives with one row block's atomic phases."""
-    order = int(derivative_order)
-    K_crys = gs_chunk[0]
-    phase = jnp.exp(-2j * jnp.pi * (K_crys @ row_tau.T)).T  # (row_width, g)
-    mask = (
-        row_mask[:, None].astype(phase.real.dtype)
-        * mask_part[None, :].astype(phase.real.dtype))
-    pref_phase = row_cil[:, None] * phase * mask             # (row_width, g)
+def _form_factor_derivatives(gs_chunk, row_beta, row_l, row_m, *, derivative_order: int):
+    """Stack real atom-independent form-factor derivatives ``(D, R, g)``.
 
+    ``D = 1`` (``[F]``), ``4`` (``[F, dF_0..2]``), or ``10`` (``[F, dF_0..2,
+    d2F_sym_0..5]`` in upper-triangular ``(00,01,02,11,12,22)`` order).
+    """
+    order = int(derivative_order)
     if order == 0:
         _, G0, S0 = gs_chunk
-        Z = pref_phase * (G0[row_beta] * S0[row_l, row_m])
-        return (Z,)
-
-    phi = (-2j * jnp.pi) * row_tau_cart.T[:, :, None]        # (3, row_width, 1)
-
+        return (G0[row_beta] * S0[row_l, row_m])[None, :, :]
     if order == 1:
         _, G0, dG, S0, dS = gs_chunk
-        Gr = G0[row_beta]
-        dGr = dG[:, row_beta]
-        Sr = S0[row_l, row_m]
-        dSr = dS[:, row_l, row_m]
+        Gr, dGr = G0[row_beta], dG[:, row_beta]
+        Sr, dSr = S0[row_l, row_m], dS[:, row_l, row_m]
         F = Gr * Sr
-        dF = dGr * Sr[None, :, :] + Gr[None, :, :] * dSr
-        Z = pref_phase * F
-        dZ = pref_phase[None, :, :] * (dF + phi * F[None, :, :])
-        return (Z, dZ)
-
+        dF = dGr * Sr[None] + Gr[None] * dSr
+        return jnp.concatenate([F[None], dF], axis=0)
     _, G0, dG, d2G, S0, dS, d2S = gs_chunk
-    Gr = G0[row_beta]
-    dGr = dG[:, row_beta]
-    d2Gr = d2G[:, :, row_beta]
-    Sr = S0[row_l, row_m]
-    dSr = dS[:, row_l, row_m]
-    d2Sr = d2S[:, :, row_l, row_m]
+    Gr, dGr, d2Gr = G0[row_beta], dG[:, row_beta], d2G[_SYM_A, _SYM_B][:, row_beta]
+    Sr, dSr, d2Sr = S0[row_l, row_m], dS[:, row_l, row_m], d2S[_SYM_A, _SYM_B][:, row_l, row_m]
     F = Gr * Sr
-    dF = dGr * Sr[None, :, :] + Gr[None, :, :] * dSr
+    dF = dGr * Sr[None] + Gr[None] * dSr
     d2F = (
-        d2Gr * Sr[None, None, :, :]
-        + dGr[:, None, :, :] * dSr[None, :, :, :]
-        + dGr[None, :, :, :] * dSr[:, None, :, :]
-        + Gr[None, None, :, :] * d2Sr
+        d2Gr * Sr[None]
+        + dGr[_SYM_A, :] * dSr[_SYM_B, :]
+        + dGr[_SYM_B, :] * dSr[_SYM_A, :]
+        + Gr[None] * d2Sr
     )
-    Z = pref_phase * F
-    dZ = pref_phase[None, :, :] * (dF + phi * F[None, :, :])
-    d2Z = pref_phase[None, None, :, :] * (
-        d2F
-        + phi[:, None, :, :] * dF[None, :, :, :]
-        + phi[None, :, :, :] * dF[:, None, :, :]
-        + (phi[:, None, :, :] * phi[None, :, :, :]) * F[None, None, :, :]
-    )
-    return (Z, dZ, d2Z)
+    return jnp.concatenate([F[None], dF, d2F], axis=0)
 
 
 def _projector_derivatives_cartesian_rows(
@@ -1506,96 +1462,30 @@ def _projector_derivatives_cartesian_rows(
         raise ValueError("derivative_order must be 0, 1, or 2")
     gs = _atom_independent_gs_derivatives(
         G_chunk, k_crys, setup, derivative_order=order)
-    row_tau_cart = row_tau @ setup.Binv_dev.T
+    F_all = _form_factor_derivatives(
+        gs, row_beta_idx, row_l, row_m, derivative_order=order)
+    K_crys = gs[0]
+    phase = jnp.exp(-2j * jnp.pi * (K_crys @ row_tau.T)).T
+    mask = (row_mask[:, None].astype(phase.real.dtype)
+            * g_mask[None, :].astype(phase.real.dtype))
     row_cil = setup.prefactor_dev * (1j) ** row_l
-    return _assemble_row_derivatives_from_precomputed(
-        gs, g_mask, row_beta_idx, row_l, row_m, row_tau, row_tau_cart,
-        row_cil, row_mask, derivative_order=order)
-
-
-def _contract_projector_coefficients(
-    psi_G, Z, dZ, d2Z, E,
-):
-    """Contract one G tile into the private low-rank coefficient carrier.
-
-    Fuses ``[Z, dZ]`` into ONE contiguous ZGEMM when ``dZ`` is provided and
-    ``d2Z`` is None, reading ``psi_G`` once from HBM with zero ``psi_G``
-    transpose.
-    """
-    nb, ns, nG = int(psi_G.shape[0]), int(psi_G.shape[1]), int(psi_G.shape[2])
-    R = int(Z.shape[0])
-    psi_2d = psi_G.reshape(nb * ns, nG)
-
-    if dZ is not None and d2Z is None:
-        Z_dZ = jnp.concatenate([Z[None, :, :], dZ], axis=0)   # (4, R, nG)
-        all_rnb = jax.lax.dot_general(
-            jnp.conj(Z_dZ.reshape(4 * R, nG)), psi_2d,
-            (((1,), (1,)), ((), ())),
-        ).reshape(4, R, nb, ns)
-        all_rsn = (all_rnb.reshape(4, R, ns, nb) if ns == 1
-                   else jnp.swapaxes(all_rnb, -2, -1))
-        return _VNLProjectorCoefficientBlock(
-            c=all_rsn[0], dc_cart=all_rsn[1:], d2c_cart=None, E=E)
-
-    c_rnb = jax.lax.dot_general(
-        jnp.conj(Z), psi_2d, (((1,), (1,)), ((), ())),
-    ).reshape(R, nb, ns)
-    c = c_rnb.reshape(R, ns, nb) if ns == 1 else jnp.swapaxes(c_rnb, -2, -1)
-
-    dc = None
-    if dZ is not None:
-        dc_rnb = jax.lax.dot_general(
-            jnp.conj(dZ.reshape(3 * R, nG)), psi_2d, (((1,), (1,)), ((), ())),
-        ).reshape(3, R, nb, ns)
-        dc = dc_rnb.reshape(3, R, ns, nb) if ns == 1 else jnp.swapaxes(dc_rnb, -2, -1)
-
-    d2c = None
-    if d2Z is not None:
-        d2c_rnb = jax.lax.dot_general(
-            jnp.conj(d2Z.reshape(9 * R, nG)), psi_2d, (((1,), (1,)), ((), ())),
-        ).reshape(3, 3, R, nb, ns)
-        d2c = (d2c_rnb.reshape(3, 3, R, ns, nb) if ns == 1
-               else jnp.swapaxes(d2c_rnb, -2, -1))
-
-    return _VNLProjectorCoefficientBlock(c=c, dc_cart=dc, d2c_cart=d2c, E=E)
-
-
-def _coupled_projector_coefficients(block):
-    """Apply the canonical PP/SOC E block once to c/dc/d2c (dense or compact)."""
-    E = block.E
-    Ec = apply_projector_coupling(block.c, E)
-    Edc = (None if block.dc_cart is None
-           else apply_projector_coupling(block.dc_cart, E))
-    Ed2c = (None if block.d2c_cart is None
-            else apply_projector_coupling(block.d2c_cart, E))
-    return Ec, Edc, Ed2c
-
-
-def _apply_vnl_current_from_coupled(Ec, Edc, Z, dZ):
-    """Re-expand one VNL current action from canonical coupled coefficients."""
-    return (
-        jnp.einsum("aRG,Rsn->ansG", dZ, Ec, optimize=True)
-        + jnp.einsum("RG,aRsn->ansG", Z, Edc, optimize=True))
-
-
-def _apply_vnl_contact_from_coupled(Ec, Edc, Ed2c, Z, dZ, d2Z):
-    """Re-expand VNL current + contact from already-coupled ``Ec, Edc, Ed2c``."""
-    gamma = _apply_vnl_current_from_coupled(Ec, Edc, Z, dZ)
-    contact = (
-        jnp.einsum("abRG,Rsn->abnsG", d2Z, Ec, optimize=True)
-        + jnp.einsum("aRG,bRsn->abnsG", dZ, Edc, optimize=True)
-        + jnp.einsum("bRG,aRsn->abnsG", dZ, Edc, optimize=True)
-        + jnp.einsum("RG,abRsn->abnsG", Z, Ed2c, optimize=True))
-    return VNLGaugeKetDerivatives(
-        gamma_cart_ket=gamma, lambda_cart_ket=contact)
-
-
-def _apply_vnl_gauge_from_coefficients(block, Z, dZ, d2Z):
-    """Re-expand current/contact only where a G-space action is requested."""
-    Ec, Edc, Ed2c = _coupled_projector_coefficients(block)
-    if Ed2c is None:
-        raise ValueError("uniform contact requires second projector coefficients")
-    return _apply_vnl_contact_from_coupled(Ec, Edc, Ed2c, Z, dZ, d2Z)
+    pref_phase = row_cil[:, None] * phase * mask
+    Z = pref_phase * F_all[0]
+    if order == 0:
+        return (Z,)
+    phi = (-2j * jnp.pi) * (row_tau @ setup.Binv_dev.T).T[:, :, None]  # (3, R, 1)
+    F, dF = F_all[0], F_all[1:4]
+    dZ = pref_phase[None] * (dF + phi * F[None])
+    if order == 1:
+        return (Z, dZ)
+    d2F = F_all[4:10]
+    d2Z_sym = pref_phase[None] * (
+        d2F
+        + phi[_SYM_A, :] * dF[_SYM_B, :]
+        + phi[_SYM_B, :] * dF[_SYM_A, :]
+        + (phi[_SYM_A, :] * phi[_SYM_B, :]) * F[None]
+    )
+    return (Z, dZ, d2Z_sym[jnp.asarray(_SYM_UNPACK)])
 
 
 def _coupled_projector_row_blocks(setup: VNLSetup, max_rows: int):
@@ -1618,9 +1508,7 @@ def _coupled_projector_row_blocks(setup: VNLSetup, max_rows: int):
                 f"{raw_block!r}; want: (start, stop, channel_index); why: "
                 "each projector row block must name its exact coupling "
                 "channel.")
-        block_start, block_stop, channel_index = raw_block
-        start, stop = int(block_start), int(block_stop)
-        ich = int(channel_index)
+        start, stop, ich = int(raw_block[0]), int(raw_block[1]), int(raw_block[2])
         if start != expected or stop <= start:
             raise ValueError(
                 "GATE EM-VERTEX-VNL-ROW-COVERAGE: coupled_row_interval got: "
@@ -1652,40 +1540,30 @@ def _coupled_projector_row_blocks(setup: VNLSetup, max_rows: int):
             "GATE EM-VERTEX-VNL-ROW-COVERAGE: final_row_stop got: "
             f"{expected}; want: total_R={int(setup.total_R)}; why: coupled "
             "blocks must cover every canonical projector row exactly once.")
-
-    cursor = 0
-    for start, stop, _ in normalized:
-        if start != cursor or stop <= start:
-            raise AssertionError(
-                "internal VNL row packer produced a gap/overlap/duplicate")
-        cursor = stop
-    if cursor != int(setup.total_R):
-        raise AssertionError("internal VNL row packer lost projector rows")
     return tuple(normalized)
 
 
-def _compact_channel_couplings(setup: VNLSetup, row_width: int):
-    """Stack canonical ``ChannelMeta.E`` blocks at one bounded scan shape.
-
-    There is one compact entry per channel, not one ``total_R x total_R``
-    matrix and not one duplicate per atom.  ``E_super`` remains the ordinary
-    Hamiltonian owner's derived dense representation; this gauge action never
-    pads or copies it.
-    """
-    blocks = []
-    for ich, channel in enumerate(setup.channels):
-        E = jnp.asarray(channel.E[:2, :2], dtype=jnp.complex128)
-        R = int(channel.R)
-        if E.shape != (2, 2, R, R):
-            raise ValueError(
-                "GATE EM-VERTEX-VNL-E-PROVENANCE: ChannelMeta.E.shape got: "
-                f"{E.shape} for channel={ich}; want: (2, 2, {R}, {R}); "
-                "why: Pauli spin and projector-row axes must match the "
-                "authenticated channel metadata.")
-        blocks.append(jnp.pad(
-            E, ((0, 0), (0, 0), (0, row_width - R),
-                (0, row_width - R))))
-    return jnp.stack(blocks, axis=0)
+def _expand_vnl_derivatives_from_coupled(B, EC, *, order: int, nband: int):
+    """Re-expand ``[value]`` / ``[gamma]`` / ``[gamma, contact_sym]`` via fat ZGEMMs."""
+    g = int(B.shape[-1])
+    if order == 0:
+        return (jax.lax.dot_general(
+            EC[0], B[0], (((0,), (0,)), ((), ()))).reshape(nband, 2, g),)
+    if order == 1:
+        t1 = jnp.swapaxes(jax.lax.dot_general(
+            EC[0], B[1:4], (((0,), (1,)), ((), ()))), 0, 1)
+        t2 = jax.lax.dot_general(EC[1:4], B[0], (((1,), (0,)), ((), ())))
+        return ((t1 + t2).reshape(3, nband, 2, g),)
+    m_ec = jnp.swapaxes(jax.lax.dot_general(
+        EC[0], B[1:10], (((0,), (1,)), ((), ()))), 0, 1)
+    m_z = jax.lax.dot_general(EC[1:10], B[0], (((1,), (0,)), ((), ())))
+    x = jnp.transpose(jax.lax.dot_general(
+        EC[1:4], B[1:4], (((1,), (1,)), ((), ()))), (2, 0, 1, 3))
+    x_sym = x[_SYM_A, _SYM_B] + x[_SYM_B, _SYM_A]
+    return (
+        (m_ec[:3] + m_z[:3]).reshape(3, nband, 2, g),
+        (m_ec[3:9] + m_z[3:9] + x_sym).reshape(6, nband, 2, g),
+    )
 
 
 def _apply_vnl_derivatives_between_g_carriers(
@@ -1698,22 +1576,20 @@ def _apply_vnl_derivatives_between_g_carriers(
     g_mask_target,
     *,
     derivative_order: int,
-    projector_row_chunk: int = 64,
-    g_chunk: int = 1024,
+    projector_row_chunk: int = 512,
+    g_chunk: int | None = None,
 ) -> VNLGaugeKetDerivatives:
-    r"""One bounded source-coefficient/target-expansion derivative owner.
+    r"""Bounded fat-block source-coefficient / target-expansion V_NL derivative owner.
 
-    ``psi_G`` must be the explicit two-component large-component block
-    ``Psi_L=(band,2,G)``. Four-component input refuses; the named bispinor
-    owner must slice once before entering this Pauli pseudopotential API.
-
-    One fixed-shape outer ``lax.scan`` traverses packed complete E blocks.
-    Two inner G scans first accumulate private ``c/dc/d2c`` and then
-    re-expand the action. No full-G Z/dZ/d2Z or band-square matrix exists.
-    ``derivative_order`` selects value only (0), current (1), or
-    current/contact (2). The uniform
-    callers supply the same G carrier twice.
+    Groups same-channel atoms into fat projector blocks (``R ~ 256-512``,
+    bounded by ``TILE_BYTES``), evaluates separable 1D ``eigts1/2/3`` atomic
+    phases via :func:`_atom_phase_factors`, omits the identically-canceling
+    atom-diagonal ``-2πi τ Z`` phase derivative (exact at orders 0, 1, and 2),
+    packs the 6 symmetric Hessian components into one fused ZGEMM, and reuses
+    ``[Z, dZ, d2Z]`` without recomputation whenever the G carrier fits one tile.
     """
+    from runtime.tiles import TILE_BYTES
+
     order = int(derivative_order)
     if order not in (0, 1, 2):
         raise ValueError("derivative_order must be 0, 1, or 2")
@@ -1740,8 +1616,7 @@ def _apply_vnl_derivatives_between_g_carriers(
             "from compute_contact=True; why: the VNL contact vertex cannot "
             "be evaluated without them.")
     if (setup.row_beta_idx is None or setup.row_l is None
-            or setup.row_m is None
-            or setup.row_tau is None):
+            or setup.row_m is None or setup.row_tau is None):
         missing = [
             name for name in ("row_beta_idx", "row_l", "row_m", "row_tau")
             if getattr(setup, name) is None
@@ -1761,12 +1636,38 @@ def _apply_vnl_derivatives_between_g_carriers(
         raise ValueError(
             "paired target G/mask mismatch: got "
             f"G={G_target.shape}, mask={mask_target.shape}")
-    if int(g_chunk) <= 0:
+    if g_chunk is not None and int(g_chunk) <= 0:
         raise ValueError("g_chunk must be positive")
 
     nband, nG_source = int(psi.shape[0]), int(psi.shape[-1])
     nG_target = int(G_target.shape[0])
-    gstep = int(g_chunk)
+    row_blocks = _coupled_projector_row_blocks(setup, int(projector_row_chunk))
+    if not row_blocks:
+        return VNLGaugeKetDerivatives(
+            gamma_cart_ket=(jnp.zeros((3, nband, 2, nG_target), dtype=psi.dtype)
+                            if order >= 1 else None),
+            lambda_cart_ket=(jnp.zeros((3, 3, nband, 2, nG_target), dtype=psi.dtype)
+                             if order >= 2 else None),
+            value_ket=(jnp.zeros((nband, 2, nG_target), dtype=psi.dtype)
+                       if order == 0 else None))
+
+    D = (1, 4, 10)[order]
+    max_ch_R = max(stop - start for start, stop, _ in row_blocks)
+    tile_half = max(int(TILE_BYTES) // 2, 1 << 20)
+    nG_max = max(nG_source, nG_target, 1)
+    if g_chunk is None:
+        fit_R = tile_half // (16 * D * nG_max)
+        if fit_R >= max(256, max_ch_R):
+            fat_row_cap = min(int(projector_row_chunk), max(max_ch_R, min(512, fit_R)))
+            gstep = nG_max
+        else:
+            fat_row_cap = min(int(projector_row_chunk), max(max_ch_R, 256))
+            gstep = max(64, min(nG_max, tile_half // max(16 * D * fat_row_cap, 1)))
+    else:
+        gstep = int(g_chunk)
+        fit_R = tile_half // max(16 * D * gstep, 1)
+        fat_row_cap = min(int(projector_row_chunk), max(max_ch_R, min(512, fit_R)))
+
     source_carrier = padded_axis(
         nG_source, gstep, name="source nonlocal-projector G chunk").carrier
     target_carrier = padded_axis(
@@ -1787,167 +1688,165 @@ def _apply_vnl_derivatives_between_g_carriers(
     G_target_chunks = G_target_pad.reshape(target_chunks, gstep, 3)
     mask_target_chunks = mask_target_pad.reshape(target_chunks, gstep)
 
-    value_zero = (jnp.zeros((nband, 2, target_carrier), dtype=psi.dtype)
-                  if order == 0 else None)
-    gamma_zero = (jnp.zeros(
-        (3, nband, 2, target_carrier), dtype=psi.dtype)
-        if order >= 1 else None)
-    contact_zero = (jnp.zeros(
-        (3, 3, nband, 2, target_carrier), dtype=psi.dtype)
-        if order >= 2 else None)
-    row_blocks = _coupled_projector_row_blocks(
-        setup, int(projector_row_chunk))
-    if not row_blocks:
-        return VNLGaugeKetDerivatives(
-            gamma_cart_ket=(None if gamma_zero is None
-                            else gamma_zero[..., :nG_target]),
-            lambda_cart_ket=(None if contact_zero is None
-                             else contact_zero[..., :nG_target]),
-            value_ket=(None if value_zero is None
-                       else value_zero[..., :nG_target]))
-
-    row_width = max(stop - start for start, stop, _ in row_blocks)
-    row_starts = jnp.asarray(
-        [start for start, _, _ in row_blocks], jnp.int32)
-    row_lengths = jnp.asarray(
-        [stop - start for start, stop, _ in row_blocks], jnp.int32)
-    row_channels = jnp.asarray(
-        [channel for _, _, channel in row_blocks], jnp.int32)
-    row_beta_padded = jnp.pad(setup.row_beta_idx, (0, row_width))
-    row_l_padded = jnp.pad(setup.row_l, (0, row_width))
-    row_m_padded = jnp.pad(setup.row_m, (0, row_width))
-    row_tau_padded = jnp.pad(setup.row_tau, ((0, row_width), (0, 0)))
-    row_tau_cart_padded = row_tau_padded @ setup.Binv_dev.T
-    row_cil_padded = jnp.pad(setup.row_cil, (0, row_width))
-    channel_E = _compact_channel_couplings(setup, row_width)
-
-    # Hoist atom-independent G_all / S_all (and derivatives) ONCE per G chunk
-    # OUTSIDE row_pass (reused across every atom block, and shared between
-    # source and target when the same G carrier is passed).
-    same_carrier = G_source_int is G_target_int
+    same_g = G_source_int is G_target_int
+    same_masked_carrier = same_g and (g_mask_source is g_mask_target)
 
     def _precompute_gs(G_part):
         return _atom_independent_gs_derivatives(
             G_part, k_crys, setup, derivative_order=order)
 
-    src_gs_chunks = jax.lax.map(_precompute_gs, G_source_chunks)
-    tgt_gs_chunks = (src_gs_chunks if same_carrier
-                     else jax.lax.map(_precompute_gs, G_target_chunks))
+    if source_chunks == 1:
+        src_gs_chunks = jax.tree_util.tree_map(
+            lambda a: a[None], _precompute_gs(G_source_chunks[0]))
+    else:
+        src_gs_chunks = jax.lax.map(_precompute_gs, G_source_chunks)
+    if same_g:
+        tgt_gs_chunks = src_gs_chunks
+    elif target_chunks == 1:
+        tgt_gs_chunks = jax.tree_util.tree_map(
+            lambda a: a[None], _precompute_gs(G_target_chunks[0]))
+    else:
+        tgt_gs_chunks = jax.lax.map(_precompute_gs, G_target_chunks)
 
-    def row_pass(total, row_spec):
-        row_start, row_length, row_channel = row_spec
-        row_beta = jax.lax.dynamic_slice_in_dim(
-            row_beta_padded, row_start, row_width, axis=0)
-        row_l = jax.lax.dynamic_slice_in_dim(
-            row_l_padded, row_start, row_width, axis=0)
-        row_m = jax.lax.dynamic_slice_in_dim(
-            row_m_padded, row_start, row_width, axis=0)
-        row_tau = jax.lax.dynamic_slice_in_dim(
-            row_tau_padded, row_start, row_width, axis=0)
-        row_tau_cart = jax.lax.dynamic_slice_in_dim(
-            row_tau_cart_padded, row_start, row_width, axis=0)
-        row_cil = jax.lax.dynamic_slice_in_dim(
-            row_cil_padded, row_start, row_width, axis=0)
-        row_mask = jnp.arange(row_width, dtype=jnp.int32) < row_length
-        E_block = channel_E[row_channel]
-        E_block = E_block * (
-            row_mask[None, None, :, None]
-            * row_mask[None, None, None, :]).astype(E_block.dtype)
-        coeff_zero = (jnp.zeros(
-            (row_width, 2, nband), dtype=psi.dtype),)
-        if order >= 1:
-            coeff_zero = coeff_zero + (jnp.zeros(
-                (3, row_width, 2, nband), dtype=psi.dtype),)
-        if order >= 2:
-            coeff_zero = coeff_zero + (jnp.zeros(
-                (3, 3, row_width, 2, nband), dtype=psi.dtype),)
+    # Group validated atom-blocks by species/angular channel for fat-block GEMMs.
+    by_channel: dict[int, list[tuple[int, int]]] = {}
+    for start, stop, ich in row_blocks:
+        by_channel.setdefault(ich, []).append((start, stop))
 
-        def coefficient_pass(carry, xs):
-            psi_part, gs_part, mask_part = xs
-            derivatives = _assemble_row_derivatives_from_precomputed(
-                gs_part, mask_part, row_beta, row_l, row_m,
-                row_tau, row_tau_cart, row_cil, row_mask,
-                derivative_order=order)
-            Z = derivatives[0]
-            dZ = derivatives[1] if order >= 1 else None
-            d2Z = derivatives[2] if order >= 2 else None
-            part = _contract_projector_coefficients(
-                psi_part, Z, dZ, d2Z, E_block)
-            updated = (carry[0] + part.c,)
-            if order >= 1:
-                updated = updated + (carry[1] + part.dc_cart,)
-            if order >= 2:
-                updated = updated + (carry[2] + part.d2c_cart,)
-            return updated, None
-
-        coefficient_arrays, _ = jax.lax.scan(
-            coefficient_pass, coeff_zero,
-            (psi_chunks, src_gs_chunks, mask_source_chunks), unroll=1)
-        coefficients = _VNLProjectorCoefficientBlock(
-            c=coefficient_arrays[0],
-            dc_cart=(coefficient_arrays[1] if order >= 1 else None),
-            d2c_cart=(coefficient_arrays[2] if order >= 2 else None),
-            E=E_block)
-        # Hoist E @ c / E @ dc / E @ d2c ONCE outside expansion_pass!
-        Ec, Edc, Ed2c = _coupled_projector_coefficients(coefficients)
-
-        def expansion_pass(carry, xs):
-            gs_part, mask_part = xs
-            derivatives = _assemble_row_derivatives_from_precomputed(
-                gs_part, mask_part, row_beta, row_l, row_m,
-                row_tau, row_tau_cart, row_cil, row_mask,
-                derivative_order=order)
-            Z = derivatives[0]
-            if order == 0:
-                outputs = (jnp.einsum(
-                    "RG,Rsn->nsG", Z, Ec, optimize=True),)
-            elif order == 1:
-                dZ = derivatives[1]
-                outputs = (_apply_vnl_current_from_coupled(
-                    Ec, Edc, Z, dZ),)
-            else:
-                dZ = derivatives[1]
-                out = _apply_vnl_contact_from_coupled(
-                    Ec, Edc, Ed2c, Z, dZ, derivatives[2])
-                outputs = (out.gamma_cart_ket, out.lambda_cart_ket)
-            return carry, outputs
-
-        _, expanded_chunks = jax.lax.scan(
-            expansion_pass, None,
-            (tgt_gs_chunks, mask_target_chunks), unroll=1)
-        if order == 0:
-            value_chunks = expanded_chunks[0]
-            value_block = jnp.transpose(
-                value_chunks, (1, 2, 0, 3)).reshape(
-                    nband, 2, target_carrier)
-            updated_total = (total[0] + value_block,)
-        else:
-            gamma_chunks = expanded_chunks[0]
-            gamma_block = jnp.transpose(
-                gamma_chunks, (1, 2, 3, 0, 4)).reshape(
-                    3, nband, 2, target_carrier)
-            updated_total = (total[0] + gamma_block,)
-        if order >= 2:
-            contact_chunks = expanded_chunks[1]
-            contact_block = jnp.transpose(
-                contact_chunks, (1, 2, 3, 4, 0, 5)).reshape(
-                    3, 3, nband, 2, target_carrier)
-            updated_total = updated_total + (total[1] + contact_block,)
-        return updated_total, None
-
-    initial = (value_zero if order == 0 else gamma_zero,)
+    V = nband * 2
+    totals = (
+        jnp.zeros((nband, 2, target_carrier), dtype=psi.dtype) if order == 0
+        else jnp.zeros((3, nband, 2, target_carrier), dtype=psi.dtype),
+    )
     if order >= 2:
-        initial = initial + (contact_zero,)
-    totals, _ = jax.lax.scan(
-        row_pass, initial,
-        (row_starts, row_lengths, row_channels), unroll=1)
+        totals = totals + (
+            jnp.zeros((6, nband, 2, target_carrier), dtype=psi.dtype),)
+
+    def _stitch_chunks(chunks):
+        # chunks: (n_tgt, *lead, nband, 2, gstep) -> (*lead, nband, 2, target_carrier)
+        lead = chunks.shape[1:-3]
+        perm = tuple(range(1, 1 + len(lead) + 2)) + (0, 1 + len(lead) + 2)
+        return jnp.transpose(chunks, perm).reshape(*lead, nband, 2, target_carrier)
+
+    for ich, spans in by_channel.items():
+        R_ch = int(setup.channels[ich].R)
+        E_ch = jnp.asarray(setup.channels[ich].E[:2, :2], dtype=jnp.complex128)
+        if E_ch.shape != (2, 2, R_ch, R_ch):
+            raise ValueError(
+                "GATE EM-VERTEX-VNL-E-PROVENANCE: ChannelMeta.E.shape got: "
+                f"{E_ch.shape} for channel={ich}; want: (2, 2, {R_ch}, {R_ch}); "
+                "why: Pauli spin and projector-row axes must match the "
+                "authenticated channel metadata.")
+
+        s0, e0 = spans[0]
+        ch_beta = setup.row_beta_idx[s0:e0]
+        ch_l = setup.row_l[s0:e0]
+        ch_m = setup.row_m[s0:e0]
+        ch_cil = setup.row_cil[s0:e0]  # (R_ch,)
+
+        def _ch_form(gs_part):
+            return (
+                _form_factor_derivatives(
+                    gs_part, ch_beta, ch_l, ch_m, derivative_order=order)
+                * ch_cil[None, :, None]
+            )
+
+        if source_chunks == 1:
+            src_F_chunks = _ch_form(jax.tree_util.tree_map(lambda a: a[0], src_gs_chunks))[None]
+        else:
+            src_F_chunks = jax.lax.map(_ch_form, src_gs_chunks)
+        if same_g:
+            tgt_F_chunks = src_F_chunks
+        elif target_chunks == 1:
+            tgt_F_chunks = _ch_form(jax.tree_util.tree_map(lambda a: a[0], tgt_gs_chunks))[None]
+        else:
+            tgt_F_chunks = jax.lax.map(_ch_form, tgt_gs_chunks)
+
+        n_atoms_ch = len(spans)
+        atoms_per_blk = max(1, min(n_atoms_ch, fat_row_cap // R_ch))
+        n_fat = (n_atoms_ch + atoms_per_blk - 1) // atoms_per_blk
+        pad_a = n_fat * atoms_per_blk - n_atoms_ch
+        R_fat = atoms_per_blk * R_ch
+
+        atom_ids = setup.row_atom_idx[jnp.asarray([s for s, _ in spans], dtype=jnp.int32)]
+        atom_mask = jnp.ones((n_atoms_ch,), dtype=jnp.float64)
+        if pad_a:
+            atom_ids = jnp.pad(atom_ids, (0, pad_a))
+            atom_mask = jnp.pad(atom_mask, (0, pad_a))
+        blk_atom_ids = atom_ids.reshape(n_fat, atoms_per_blk)
+        blk_atom_mask = atom_mask.reshape(n_fat, atoms_per_blk)
+
+        def _fat_chunk_step(acc, blk_spec):
+            a_ids, a_mask = blk_spec
+            tau_c = setup.atom_tau[a_ids]
+            ex_c = setup.eigts_x[a_ids]
+            ey_c = setup.eigts_y[a_ids]
+            ez_c = setup.eigts_z[a_ids]
+
+            def _build_B(G_part, K_crys, F_part, mask_part):
+                phase = _atom_phase_factors(
+                    k_crys, G_part, K_crys, tau_c, ex_c, ey_c, ez_c,
+                    eigts_half=setup.eigts_half)
+                w = phase * (a_mask[:, None] * mask_part[None, :])
+                return (w[None, :, None, :] * F_part[:, None, :, :]).reshape(D, R_fat, gstep)
+
+            if same_masked_carrier and source_chunks == 1:
+                B = _build_B(
+                    G_source_chunks[0], src_gs_chunks[0][0],
+                    src_F_chunks[0], mask_source_chunks[0])
+                C = jax.lax.dot_general(
+                    jnp.conj(B.reshape(D * R_fat, gstep)),
+                    psi_chunks[0].reshape(V, gstep),
+                    (((1,), (1,)), ((), ())),
+                ).reshape(D, atoms_per_blk, R_ch, nband, 2)
+                EC = jnp.einsum(
+                    "stRQ,daQnt->daRns", E_ch, C, optimize=True).reshape(D, R_fat, V)
+                out = _expand_vnl_derivatives_from_coupled(
+                    B, EC, order=order, nband=nband)
+                return tuple(t + o for t, o in zip(acc, out)), None
+
+            def _coeff_step(C_acc, xs):
+                psi_part, G_part, K_part, F_part, m_part = xs
+                B = _build_B(G_part, K_part, F_part, m_part)
+                part = jax.lax.dot_general(
+                    jnp.conj(B.reshape(D * R_fat, gstep)),
+                    psi_part.reshape(V, gstep),
+                    (((1,), (1,)), ((), ())),
+                ).reshape(D, atoms_per_blk, R_ch, nband, 2)
+                return C_acc + part, None
+
+            C_zero = jnp.zeros((D, atoms_per_blk, R_ch, nband, 2), dtype=psi.dtype)
+            C, _ = jax.lax.scan(
+                _coeff_step, C_zero,
+                (psi_chunks, G_source_chunks, src_gs_chunks[0],
+                 src_F_chunks, mask_source_chunks),
+                unroll=1)
+            EC = jnp.einsum(
+                "stRQ,daQnt->daRns", E_ch, C, optimize=True).reshape(D, R_fat, V)
+
+            def _expand_step(carry, xs):
+                G_part, K_part, F_part, m_part = xs
+                B = _build_B(G_part, K_part, F_part, m_part)
+                return carry, _expand_vnl_derivatives_from_coupled(
+                    B, EC, order=order, nband=nband)
+
+            _, out_chunks = jax.lax.scan(
+                _expand_step, None,
+                (G_target_chunks, tgt_gs_chunks[0], tgt_F_chunks, mask_target_chunks),
+                unroll=1)
+            return tuple(t + _stitch_chunks(c) for t, c in zip(acc, out_chunks)), None
+
+        if n_fat == 1:
+            totals, _ = _fat_chunk_step(totals, (blk_atom_ids[0], blk_atom_mask[0]))
+        else:
+            totals, _ = jax.lax.scan(
+                _fat_chunk_step, totals, (blk_atom_ids, blk_atom_mask), unroll=1)
+
     return VNLGaugeKetDerivatives(
-        gamma_cart_ket=(totals[0][..., :nG_target]
-                        if order >= 1 else None),
-        lambda_cart_ket=(totals[1][..., :nG_target]
+        gamma_cart_ket=(totals[0][..., :nG_target] if order >= 1 else None),
+        lambda_cart_ket=(totals[1][jnp.asarray(_SYM_UNPACK)][..., :nG_target]
                          if order >= 2 else None),
-        value_ket=(totals[0][..., :nG_target]
-                   if order == 0 else None))
+        value_ket=(totals[0][..., :nG_target] if order == 0 else None))
 
 
 def apply_uniform_vnl_derivatives_to_ket(
@@ -1957,8 +1856,8 @@ def apply_uniform_vnl_derivatives_to_ket(
     setup: VNLSetup,
     g_mask,
     *,
-    projector_row_chunk: int = 64,
-    g_chunk: int = 1024,
+    projector_row_chunk: int = 512,
+    g_chunk: int | None = None,
     compute_contact: bool = True,
 ) -> VNLGaugeKetDerivatives:
     r"""Apply uniform VNL Gamma/Lambda through the shared bounded core.
@@ -1969,7 +1868,8 @@ def apply_uniform_vnl_derivatives_to_ket(
     return _apply_vnl_derivatives_between_g_carriers(
         psi_G, G_int, G_int, k_crys, setup, g_mask, g_mask,
         derivative_order=(2 if bool(compute_contact) else 1),
-        projector_row_chunk=int(projector_row_chunk), g_chunk=int(g_chunk))
+        projector_row_chunk=int(projector_row_chunk),
+        g_chunk=(None if g_chunk is None else int(g_chunk)))
 
 
 # ---------------------------------------------------------------------------
