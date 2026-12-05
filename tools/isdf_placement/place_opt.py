@@ -639,8 +639,7 @@ def _get_gn_psi_rep(ctx, mesh):
         pf.device_put_process_local(a if isinstance(a, jax.Array) else np.asarray(a), rep)
         for a in refs
     )
-    if len(cache) >= 2:
-        cache.pop(next(iter(cache)))
+    cache.clear()                                                   # 1-slot cache: release prior mesh immediately
     cache[key] = placed
     return placed
 

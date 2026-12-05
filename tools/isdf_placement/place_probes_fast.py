@@ -275,8 +275,19 @@ def _get_probe_c_dev(ctx, mesh, kps, nk, nk_pad, nl, dev_cr, hoist_ul, dev_cl):
     c_dtype = c_src.dtype
     is_dev = isinstance(c_src, jax.Array)
 
+    gn_refs = getattr(ctx, "_gn_psi_refs", None)
+    gn_cache = getattr(ctx, "_gn_psi_cache", None)
+    mesh_key = (tuple(mesh.devices.flat), axes)
+    c_rep_cached = (
+        gn_cache[mesh_key][0]
+        if (gn_refs is not None and gn_refs[0] is c_src and gn_cache is not None and mesh_key in gn_cache)
+        else None
+    )
+
     if dev_cr:
-        if is_dev:
+        if c_rep_cached is not None and n_dev == 1 and nk_pad == nk:
+            cr_arg = pf.device_put_process_local(c_rep_cached, sh)
+        elif is_dev:
             c_pad = c_src if nk_pad == nk else c_src[jnp.asarray(kps)]
             cr_arg = pf.device_put_process_local(c_pad, sh)
         else:
@@ -295,15 +306,16 @@ def _get_probe_c_dev(ctx, mesh, kps, nk, nk_pad, nl, dev_cr, hoist_ul, dev_cl):
             c_np = np.asarray(c_src)
             cl_arg = pf.device_put_process_local(c_np[kps, :nl], sh)
     elif dev_cl:
-        if is_dev:
+        if c_rep_cached is not None:
+            cl_arg = c_rep_cached[:, :nl]                           # reuse gn_hessian's replicated c_rep
+        elif is_dev:
             cl_arg = pf.device_put_process_local(c_src[:, :nl], rep)
         else:
             cl_arg = pf.device_put_process_local(np.asarray(c_src)[:, :nl], rep)
     else:
         cl_arg = pf.device_put_process_local(np.zeros((1,), dtype=c_dtype), rep)
 
-    if len(cache) >= 2:
-        cache.pop(next(iter(cache)))
+    cache.clear()                                                   # 1-slot cache: release prior mesh immediately
     cache[key] = (cr_arg, cl_arg)
     return cr_arg, cl_arg
 
@@ -375,8 +387,7 @@ def _get_probe_tables_dev(ctx, qs, grid_req, mesh, n_dev, nk, nk_pad, nq, nq_pad
         put_rep(i_s_pad),
         put_sh(a_l[kps]) if sh_il else put_rep(a_l),
     )
-    if len(ctx._probe_tbl_cache) >= 2:
-        ctx._probe_tbl_cache.pop(next(iter(ctx._probe_tbl_cache)))
+    ctx._probe_tbl_cache.clear()                                    # 1-slot cache: bound HBM
     ctx._probe_tbl_cache[tbl_key] = entry
     return grid, dev_cr, dev_cl, hoist_ul, entry
 

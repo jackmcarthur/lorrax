@@ -667,79 +667,6 @@ def _gram3_stack(x_k, nl, nocc):
     return jnp.stack(_gram3(x_k, nl, nocc), axis=0)
 
 
-def _pack_hermitian_rfp(a):
-    """Pack Hermitian ``(..., n, n)`` matrices into exact ``n*(n+1)//2`` Rectangular Full Packed (RFP) form.
-
-    Uses pure contiguous slices, register-computed ``iota`` masks, transpose, and concat (ZERO scatter,
-    ZERO gather, ZERO index arrays) while halving NCCL ``all_gather`` volume to the exact lower bound
-    ``n*(n+1)//2`` for both even and odd ``n``.  Reads only the upper triangle ``i <= j``.
-    """
-    n = a.shape[-1]
-    if n <= 1:
-        return a
-    lead = [(0, 0)] * (a.ndim - 2)
-    if n % 2 == 0:
-        k = n // 2
-        a00 = a[..., :k, :k]
-        a01 = a[..., :k, k:]
-        a11 = a[..., k:, k:]
-        u00_pad = jnp.pad(a00, lead + [(0, 1), (0, 0)])
-        l11_pad = jnp.pad(jnp.conj(jnp.swapaxes(a11, -1, -2)), lead + [(1, 0), (0, 0)])
-        mask = jnp.arange(k + 1)[:, None] <= jnp.arange(k)[None, :]
-        t_blk = jnp.where(mask, u00_pad, l11_pad)
-        return jnp.concatenate([t_blk, a01], axis=-2)               # (..., n + 1, n // 2)
-    k = (n + 1) // 2
-    a00 = a[..., :k, :k]
-    a01 = a[..., :k, k:]
-    a11 = a[..., k:, k:]
-    l11_pad = jnp.pad(jnp.conj(jnp.swapaxes(a11, -1, -2)), lead + [(1, 0), (0, 1)])
-    m_u = jnp.arange(k)[:, None] <= jnp.arange(k)[None, :]
-    t_blk = jnp.where(m_u, a00, l11_pad)
-    a01_t = jnp.swapaxes(a01, -1, -2)
-    return jnp.concatenate([t_blk, a01_t], axis=-2)                 # (..., n, (n + 1) // 2)
-
-
-def _unpack_hermitian_rfp(p, n):
-    """Exact inverse of ``_pack_hermitian_rfp``: ``(..., r, c)`` -> Hermitian ``(..., n, n)`` (0.00e+00 error)."""
-    if n <= 1:
-        return p
-    if n % 2 == 0:
-        k = n // 2
-        t_blk = p[..., :k + 1, :]
-        a01 = p[..., k + 1:, :]
-        a10 = jnp.conj(jnp.swapaxes(a01, -1, -2))
-        m_u = jnp.arange(k)[:, None] <= jnp.arange(k)[None, :]
-        t_top = t_blk[..., :k, :]
-        a00 = jnp.where(m_u, t_top, jnp.conj(jnp.swapaxes(t_top, -1, -2)))
-        t_bot = t_blk[..., 1:, :]
-        a11 = jnp.where(m_u, jnp.conj(jnp.swapaxes(t_bot, -1, -2)), t_bot)
-        top = jnp.concatenate([a00, a01], axis=-1)
-        bot = jnp.concatenate([a10, a11], axis=-1)
-        return jnp.concatenate([top, bot], axis=-2)
-    k = (n + 1) // 2
-    k1 = k - 1
-    t_blk = p[..., :k, :]
-    a01_t = p[..., k:, :]
-    a01 = jnp.swapaxes(a01_t, -1, -2)
-    a10 = jnp.conj(a01_t)
-    m_u = jnp.arange(k)[:, None] <= jnp.arange(k)[None, :]
-    a00 = jnp.where(m_u, t_blk, jnp.conj(jnp.swapaxes(t_blk, -1, -2)))
-    t_bot = t_blk[..., 1:, :k1]
-    m_u1 = jnp.arange(k1)[:, None] <= jnp.arange(k1)[None, :]
-    a11 = jnp.where(m_u1, jnp.conj(jnp.swapaxes(t_bot, -1, -2)), t_bot)
-    top = jnp.concatenate([a00, a01], axis=-1)
-    bot = jnp.concatenate([a10, a11], axis=-1)
-    return jnp.concatenate([top, bot], axis=-2)
-
-
-def _all_gather_hermitian(arr, axes):
-    """All-gather Hermitian matrices ``(..., n, n)`` along axis 0 at 2x lower NCCL volume via RFP packing."""
-    n = arr.shape[-1]
-    packed = _pack_hermitian_rfp(arr)
-    gathered = lax.all_gather(packed, axes, axis=0, tiled=True)
-    return _unpack_hermitian_rfp(gathered, n)
-
-
 def _gram_l_only(x_k, nl):
     """A^L (ns*M, ns*M) of one k (used by k-streaming without computing A^R/A^occ)."""
     fl = _flat(x_k[:nl])
@@ -1188,146 +1115,9 @@ def _apply_gram_bars(bl, br, bo, x_k, nl, nocc):
     return jnp.transpose(bar_f.reshape(ns, m, nb), (2, 0, 1))
 
 
-def _gram_bars_and_apply_tiled(x_k, g4, x_ref, qqd, kq_col, kinv_col, nl, nocc, stream_k=False, m_tile=None):
-    """L2-tiled Gram-adjoint accumulation fused with ``_apply_gram_bars`` -> ``Xbar_g (B, ns, M)``.
-
-    Tiles over ``M``-row blocks (fitting ``(bl_T, br_T, bo_T)`` inside A100 40 MB L2) and reduces
-    q-contributions in byte-bounded chunks before contracting each row block directly with ``f = _flat(x_k)``.
-    Never materializes the full ``(3, ns, M, ns, M)`` Gram-bar tensors in HBM (-1.4 GB peak HBM and
-    eliminates 2*nq carry ping-pong passes in HBM).
-    """
-    nb, ns, m = x_k.shape
-    nq_local = qqd.shape[0]
-    e1, e2 = min(nl, nocc), max(nl, nocc)
-    f = _flat(x_k)                                                  # (ns * m, nb)
-
-    if m_tile is None:
-        # Target <= 28 MiB per M-tile for (bl_T, br_T, bo_T) (fits A100 40 MB L2 cache)
-        row_bytes = 3 * ns * ns * m * 16
-        b_m = max(1, min(m, (28 << 20) // max(1, row_bytes)))
-        align = max(1, 64 // ns)
-        if b_m >= align:
-            b_m = (b_m // align) * align
-    else:
-        b_m = max(1, min(m, int(m_tile)))
-
-    tile_3_bytes = max(1, 3 * ns * b_m * ns * m * 16)
-    q_max = max(1, min(nq_local, (224 << 20) // tile_3_bytes))
-    if q_max >= nq_local:
-        q_blk = nq_local
-    else:
-        n_qch = -(-nq_local // q_max)
-        q_blk = max(1, min(q_max, -(-nq_local // n_qch)))
-
-    def _contract_tile(bl_t, br_t, bo_t, tile_m):
-        mid4 = br_t + (bl_t if nl >= nocc else bo_t)
-        low = (mid4 + (bo_t if nl >= nocc else bl_t)).reshape(ns * tile_m, ns * m)
-        parts = [_pin_rm(low @ f[:, :e1])]
-        if e2 > e1:
-            parts.append(_pin_rm(mid4.reshape(ns * tile_m, ns * m) @ f[:, e1:e2]))
-        if nb > e2:
-            parts.append(_pin_rm(br_t.reshape(ns * tile_m, ns * m) @ f[:, e2:]))
-        bar_f_t = 2.0 * (parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=1))
-        return bar_f_t.reshape(ns, tile_m, nb)
-
-    def _eval_tile(mu0, tile_m):
-        z0, o1 = jnp.int32(0), jnp.int32(1)
-        mu0_i = jnp.asarray(mu0, dtype=jnp.int32)
-        qqd_t = lax.dynamic_slice_in_dim(qqd, mu0_i, tile_m, axis=2)  # (nq_local, 2, tile_m, m)
-        if stream_k:
-            def _one_q_stream(qqd_i, kp, km):
-                kp_i = jnp.asarray(kp, dtype=jnp.int32)
-                km_i = jnp.asarray(km, dtype=jnp.int32)
-                qe = qqd_i[0][None, :, None, :]
-                qde = qqd_i[1][None, :, None, :]
-                xl_full = _flat(x_ref[km_i, :nl])
-                xl_t = _flat(lax.dynamic_slice(x_ref, (km_i, z0, z0, mu0_i), (1, nl, ns, tile_m))[0])
-                glm = _pin_rm(xl_t @ jnp.conj(xl_full.T)).reshape(ns, tile_m, ns, m)
-                xr_full = _flat(x_ref[kp_i])
-                xr_t = _flat(lax.dynamic_slice(x_ref, (kp_i, z0, z0, mu0_i), (1, nb, ns, tile_m))[0])
-                gop = _pin_rm(xr_t[:, :nocc] @ jnp.conj(xr_full[:, :nocc].T)).reshape(ns, tile_m, ns, m)
-                grp = (gop + _pin_rm(xr_t[:, nocc:] @ jnp.conj(xr_full[:, nocc:].T)).reshape(ns, tile_m, ns, m)) \
-                    if nb > nocc else gop
-                return jnp.conj(qe) * grp + jnp.conj(qde) * gop, qe * glm, qde * glm
-
-            if nq_local == 1:
-                bl_t, br_t, bo_t = _one_q_stream(qqd_t[0], kq_col[0], kinv_col[0])
-            else:
-                z_t = jnp.zeros((ns, tile_m, ns, m), x_k.dtype)
-
-                def acc_s(bars, b):
-                    dbl, dbr, dbo = _one_q_stream(b[0], b[1], b[2])
-                    return (bars[0] + dbl, bars[1] + dbr, bars[2] + dbo), None
-
-                (bl_t, br_t, bo_t), _ = lax.scan(acc_s, (z_t, z_t, z_t), (qqd_t, kq_col, kinv_col))
-            return _contract_tile(bl_t, br_t, bo_t, tile_m)
-
-        def _reduce_q_chunk(qqd_c, kp_c, km_c):
-            kp_i = jnp.asarray(kp_c, dtype=jnp.int32)
-            km_i = jnp.asarray(km_c, dtype=jnp.int32)
-            glm = jax.vmap(
-                lambda km: lax.dynamic_slice(g4, (km, z0, z0, mu0_i, z0, z0), (1, 1, ns, tile_m, ns, m))[0, 0]
-            )(km_i)
-            gro = jax.vmap(
-                lambda kp: lax.dynamic_slice(g4, (kp, o1, z0, mu0_i, z0, z0), (1, 2, ns, tile_m, ns, m))[0]
-            )(kp_i)
-            q_e = qqd_c[:, :, None, :, None, :]                     # (q_c, 2, 1, tile_m, 1, m)
-            bl_c = jnp.sum(jnp.conj(q_e) * gro, axis=(0, 1))
-            br_bo_c = jnp.sum(q_e * glm[:, None], axis=0)
-            return bl_c, br_bo_c[0], br_bo_c[1]
-
-        if nq_local == 1:
-            qe = qqd_t[0, 0][None, :, None, :]
-            qde = qqd_t[0, 1][None, :, None, :]
-            km0 = jnp.asarray(kinv_col[0], dtype=jnp.int32)
-            kp0 = jnp.asarray(kq_col[0], dtype=jnp.int32)
-            glm = lax.dynamic_slice(g4, (km0, z0, z0, mu0_i, z0, z0), (1, 1, ns, tile_m, ns, m))[0, 0]
-            gro = lax.dynamic_slice(g4, (kp0, o1, z0, mu0_i, z0, z0), (1, 2, ns, tile_m, ns, m))[0]
-            bl_t = jnp.conj(qe) * gro[0] + jnp.conj(qde) * gro[1]
-            br_t = qe * glm
-            bo_t = qde * glm
-        elif q_blk >= nq_local:
-            bl_t, br_t, bo_t = _reduce_q_chunk(qqd_t, kq_col, kinv_col)
-        else:
-            n_qf = nq_local // q_blk
-            q_rem = nq_local - n_qf * q_blk
-            z_t = jnp.zeros((ns, tile_m, ns, m), x_k.dtype)
-            qqd_b = qqd_t[:n_qf * q_blk].reshape(n_qf, q_blk, 2, tile_m, m)
-            kp_b = kq_col[:n_qf * q_blk].reshape(n_qf, q_blk)
-            km_b = kinv_col[:n_qf * q_blk].reshape(n_qf, q_blk)
-
-            def acc_q(bars, blk):
-                dbl, dbr, dbo = _reduce_q_chunk(blk[0], blk[1], blk[2])
-                return (bars[0] + dbl, bars[1] + dbr, bars[2] + dbo), None
-
-            (bl_t, br_t, bo_t), _ = lax.scan(acc_q, (z_t, z_t, z_t), (qqd_b, kp_b, km_b))
-            if q_rem > 0:
-                dbl, dbr, dbo = _reduce_q_chunk(
-                    qqd_t[n_qf * q_blk:], kq_col[n_qf * q_blk:], kinv_col[n_qf * q_blk:])
-                bl_t, br_t, bo_t = bl_t + dbl, br_t + dbr, bo_t + dbo
-        return _contract_tile(bl_t, br_t, bo_t, tile_m)
-
-    if b_m >= m:
-        bar_f = _eval_tile(jnp.int32(0), m)
-        return jnp.transpose(bar_f, (2, 0, 1))
-
-    n_full = m // b_m
-    rem = m - n_full * b_m
-    starts = jnp.arange(n_full, dtype=jnp.int32) * b_m
-    full_out = lax.map(lambda mu0: _eval_tile(mu0, b_m), starts)    # (n_full, ns, b_m, nb)
-    full_out = jnp.transpose(full_out, (1, 0, 2, 3)).reshape(ns, n_full * b_m, nb)
-    if rem > 0:
-        tail_out = _eval_tile(jnp.int32(n_full * b_m), rem)
-        bar_f = jnp.concatenate([full_out, tail_out], axis=1)
-    else:
-        bar_f = full_out
-    return jnp.transpose(bar_f, (2, 0, 1))
-
-
 def _gram_adjoint_pull(pts, psi_g, x, grams, xb, qqd_all, kq_t, kinv_t, nl, nocc, inv_sqrt_n,
                        tables=None, ek=None, g_bounds=None, stream_k=False, x_full=None,
-                       u_psi=None, nufft_w=8, nufft_beta=None, chunk_bytes=en._DEFAULT_CHUNK_BYTES,
-                       m_tile=None):
+                       u_psi=None, nufft_w=8, nufft_beta=None, chunk_bytes=en._DEFAULT_CHUNK_BYTES):
     """Position gradient (M, 3) for the local k-points ``psi_g``, ``x``, ``xb`` (optional): per k, the adjoint of the
     three Gram factors from ``qqd_all (n_q, 2, M, M)`` (or ``(q_all, qd_all)`` tuple), their pull-back to Xbar_k,
     and the pull-back to positions.
@@ -1340,10 +1130,23 @@ def _gram_adjoint_pull(pts, psi_g, x, grams, xb, qqd_all, kq_t, kinv_t, nl, nocc
     x_ref = x if x_full is None else x_full
     qqd = jnp.stack(qqd_all, axis=1) if isinstance(qqd_all, tuple) else qqd_all
     nk_loc, nb, ns, m = x.shape
-    g4 = None if stream_k else g_all.reshape(g_all.shape[0], 3, ns, m, ns, m)
+    r4 = lambda a: a.reshape(ns, m, ns, m)
+    zero = jnp.zeros((ns, m, ns, m), x.dtype)
     ek_seq = jnp.zeros((nk_loc, 1), pts.dtype) if ek is None else ek
     has_xb = xb is not None
     use_nufft = u_psi is not None
+    nq_local = qqd.shape[0]
+
+    def _get_ro(kp):
+        if stream_k:
+            gro = _gram_ro_only(x_ref[kp], nocc)
+            return r4(gro[0]), r4(gro[1])
+        return r4(g_all[kp, 1]), r4(g_all[kp, 2])
+
+    def _get_l(km):
+        if stream_k:
+            return r4(_gram_l_only(x_ref[km], nl))
+        return r4(g_all[km, 0])
 
     def step(grad, a):
         if use_nufft:
@@ -1357,8 +1160,24 @@ def _gram_adjoint_pull(pts, psi_g, x, grams, xb, qqd_all, kq_t, kinv_t, nl, nocc
             else:
                 cg, g, kvec, x_k, kq_col, kinv_col, ek_k = a
 
-        bar_g = _gram_bars_and_apply_tiled(
-            x_k, g4, x_ref, qqd, kq_col, kinv_col, nl, nocc, stream_k=stream_k, m_tile=m_tile)
+        if nq_local == 1:
+            qe, qde = qqd[0, 0][None, :, None, :], qqd[0, 1][None, :, None, :]
+            glm = _get_l(kinv_col[0])
+            grp, gop = _get_ro(kq_col[0])
+            bl = jnp.conj(qe) * grp + jnp.conj(qde) * gop
+            br = qe * glm
+            bo = qde * glm
+        else:
+            def acc(bars, b):
+                qqd_i, kp, km = b
+                qe, qde = qqd_i[0][None, :, None, :], qqd_i[1][None, :, None, :]
+                glm = _get_l(km)
+                grp, gop = _get_ro(kp)
+                return (bars[0] + jnp.conj(qe) * grp + jnp.conj(qde) * gop,
+                        bars[1] + qe * glm, bars[2] + qde * glm), None
+
+            (bl, br, bo), _ = lax.scan(acc, (zero, zero, zero), (qqd, kq_col, kinv_col))
+        bar_g = _apply_gram_bars(bl, br, bo, x_k, nl, nocc)
         bar_x = xb_k + bar_g if has_xb else bar_g
         if use_nufft:
             g_step = en.pull_bloch_nufft(
@@ -1540,14 +1359,11 @@ def _k_forward_gather(pts, psi_g_loc, nk, nl, nocc, inv_sqrt_n, g_bounds, axes, 
         x = lax.all_gather(x_loc, axes, axis=0, tiled=True)[:nk] if axes else x_loc
         return x_loc, tables, ek_loc, x, None
 
+    g_loc = lax.map(lambda x_k: _gram3_stack(x_k, nl, nocc), x_loc)
     if not axes:
-        g_loc = lax.map(lambda x_k: _gram3_stack(x_k, nl, nocc), x_loc)
         return x_loc, tables, ek_loc, (x_loc if need_x else None), g_loc
-    nsm = x_loc.shape[2] * x_loc.shape[3]
-    g_loc_p = lax.map(lambda x_k: _pack_hermitian_rfp(_gram3_stack(x_k, nl, nocc)), x_loc)
     x = lax.all_gather(x_loc, axes, axis=0, tiled=True)[:nk] if need_x else None
-    g_all_p = lax.all_gather(g_loc_p, axes, axis=0, tiled=True)[:nk]
-    g_all = _unpack_hermitian_rfp(g_all_p, nsm)
+    g_all = lax.all_gather(g_loc, axes, axis=0, tiled=True)[:nk]
     return x_loc, tables, ek_loc, x, g_all
 
 
@@ -1555,8 +1371,8 @@ def _k_backward_pull(pts, psi_g_loc, x_loc, grams, xb, qqd_loc, kq_t_loc, kinv_t
                      nk, nk_pad, nl, nocc, inv_sqrt_n, tables, ek_loc, g_bounds, axes,
                      stream_k=False, x_full=None, u_psi_loc=None, nufft_w=8, nufft_beta=None,
                      chunk_bytes=en._DEFAULT_CHUNK_BYTES):
-    """RFP-packed 2x-smaller all_gather of Hermitian (Q, Q_D) over q, reduce-scatter Xbar over k, pull on local k."""
-    qqd_full = _all_gather_hermitian(qqd_loc, axes) if axes else qqd_loc
+    """Zero-copy packed all_gather of (Q, Q_D) over q, reduce-scatter Xbar over k (if given), pull on local k."""
+    qqd_full = lax.all_gather(qqd_loc, axes, axis=0, tiled=True) if axes else qqd_loc
     if xb is None:
         xb_loc = None
     elif axes:

@@ -416,12 +416,10 @@ def _pair_sum_ibz(x_ibz, grams_ibz, kq_row, nl, nocc, k_to_ibz, perm_k, phase_k,
 
 
 def _series_q_loop(pts, grams, kq, f, q0, gint, w, wv, wx, lam_rel, gs_bounds, rank_budget_bytes=None,
-                   stream_k=False, x_full=None, nl=None, nocc=None, ibz_args=None, g_chunk=None):
-    """Batched dense per-q loop of SeriesObjective: fuses ``[f; gint_x*f; gint_y*f; gint_z*f] @ ph_base``
-    into one wider FP64 GEMM (4*n_q*2P rows hitting 64x64 DMMA tiles) with byte-bounded G-chunking,
-    eliminating the ``(n_G, M)`` ``w_g_sum`` HBM allocation (-0.5..1.0 GB peak HBM) and backward GEMM."""
+                   stream_k=False, x_full=None, nl=None, nocc=None, ibz_args=None):
+    """Batched dense fallback per-q loop of SeriesObjective: ONE forward f_all @ ph_base GEMM and ONE backward
+    f_all.T @ bar_eq GEMM across all local q-points so ph_base streams once per direction instead of 2*n_q_local."""
     m = pts.shape[0]
-    budget = (1 << 34) if rank_budget_bytes is None else int(rank_budget_bytes)
     if ibz_args is not None:
         x_ibz, grams_ibz, k_to_ibz, perm_k, phase_k, d_spin_k, is_trs_k = ibz_args
         ns = x_ibz.shape[2]
@@ -435,57 +433,22 @@ def _series_q_loop(pts, grams, kq, f, q0, gint, w, wv, wx, lam_rel, gs_bounds, r
         g_all = pf._grams_as_stack(grams)
         nk = g_all.shape[0]
         ns = g_all.shape[2] // m
+        budget = (1 << 34) if rank_budget_bytes is None else int(rank_budget_bytes)
         k_blk = _pair_chunk_size(nk, ns, m, jnp.dtype(g_all.dtype).itemsize, budget)
 
     gint_f = gint.astype(pts.dtype)
-    tables_s = og._phase_tables_1d(pts, gs_bounds) if gs_bounds is not None else None
+    if gs_bounds is not None:
+        tables_s = og._phase_tables_1d(pts, gs_bounds)
+        hs0, hs1, hs2 = gs_bounds
+        ph_base = tables_s[0][gint[:, 0] + hs0] * tables_s[1][gint[:, 1] + hs1] * tables_s[2][gint[:, 2] + hs2]
+    else:
+        ph_base = jnp.exp((2j * jnp.pi) * (gint_f @ pts.T))
     eq0 = jnp.exp((2j * jnp.pi) * (q0 @ pts.T))                                     # (n_q_local, M)
 
     nq_loc, two_p, ng = f.shape
     npr = two_p // 2
-    q2p = nq_loc * two_p
-    f_mat = f.reshape(q2p, ng)
-
-    # Fuse value and 3 spatial G-derivative projections into ONE widened (4*q2p, g_c) @ (g_c, M) GEMM,
-    # chunked over G so neither ph_base nor w_g_sum (n_G, M) ever spikes HBM.
-    if g_chunk is None:
-        g_budget = min(256 << 20, max(32 << 20, budget // 32))
-        g_blk = max(1, min(ng, g_budget // max(1, 16 * (m + 4 * q2p))))
-    else:
-        g_blk = max(1, min(ng, int(g_chunk)))
-
-    def _eval_g_chunk(f_c, g_i, g_f):
-        if gs_bounds is not None:
-            hs0, hs1, hs2 = gs_bounds
-            ph_c = tables_s[0][g_i[:, 0] + hs0] * tables_s[1][g_i[:, 1] + hs1] * tables_s[2][g_i[:, 2] + hs2]
-        else:
-            ph_c = jnp.exp((2j * jnp.pi) * (g_f @ pts.T))
-        f4_c = jnp.concatenate(
-            [f_c[None, :, :], f_c[None, :, :] * g_f.T[:, None, :]], axis=0
-        ).reshape(4 * q2p, f_c.shape[1])
-        return pf._pin_rm(f4_c @ ph_c).reshape(4, q2p, m)
-
-    if g_blk >= ng:
-        val_d = _eval_g_chunk(f_mat, gint, gint_f)
-    else:
-        n_full = ng // g_blk
-        rem = ng - n_full * g_blk
-        starts = jnp.arange(n_full, dtype=jnp.int32) * g_blk
-        z_vd = jnp.zeros((4, q2p, m), f.dtype)
-
-        def acc_g(acc, g0_i):
-            f_c = lax.dynamic_slice_in_dim(f_mat, g0_i, g_blk, axis=1)
-            gi_c = lax.dynamic_slice_in_dim(gint, g0_i, g_blk, axis=0)
-            gf_c = lax.dynamic_slice_in_dim(gint_f, g0_i, g_blk, axis=0)
-            return acc + _eval_g_chunk(f_c, gi_c, gf_c), None
-
-        val_d, _ = lax.scan(acc_g, z_vd, starts)
-        if rem > 0:
-            off = n_full * g_blk
-            val_d = val_d + _eval_g_chunk(f_mat[:, off:], gint[off:], gint_f[off:])
-
-    b2_all = val_d[0].reshape(nq_loc, two_p, m) * eq0[:, None, :]
-    db2_raw = val_d[1:]                                                             # (3, q2p, M)
+    # Batched forward GEMM: ph_base read ONCE across all local q-points!
+    b2_all = pf._pin_rm(f.reshape(nq_loc * two_p, ng) @ ph_base).reshape(nq_loc, two_p, m) * eq0[:, None, :]
 
     def _pair_q(kq_row):
         if ibz_args is not None:
@@ -509,9 +472,10 @@ def _series_q_loop(pts, grams, kq, f, q0, gint, w, wv, wx, lam_rel, gs_bounds, r
     else:
         grad_q0, (cv, cx, qqd_all, bar_all) = lax.scan(one_q, jnp.zeros_like(pts), (kq, b2_all, q0, w))
 
-    # Zero-HBM backward contraction directly against pre-projected db2_raw (no w_g_sum (n_G, M)!)
-    bar_eq = (jnp.conj(bar_all) * eq0[:, None, :]).reshape(q2p, m)
-    grad_g = (-2.0 * jnp.pi) * jnp.sum(jnp.imag(bar_eq[None, :, :] * db2_raw), axis=1).T
+    # Batched backward GEMM: sum_q f_q^T @ (conj(bar_q) * eq0_q) in ONE GEMM, reading ph_base ONCE!
+    bar_eq = jnp.conj(bar_all) * eq0[:, None, :]                                    # (nq_loc, 2P, M)
+    w_g_sum = f.reshape(nq_loc * two_p, ng).T @ bar_eq.reshape(nq_loc * two_p, m)   # (n_G, M)
+    grad_g = (-2.0 * jnp.pi) * (jnp.imag(ph_base * w_g_sum).T @ gint_f)
     return grad_g + grad_q0, (cv, cx, qqd_all)
 
 
