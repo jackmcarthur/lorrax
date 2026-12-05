@@ -1,5 +1,5 @@
 """Native 2-D face GEMM: batched SUMMA over bounded band panels on the square mesh."""
-from functools import lru_cache, partial
+from functools import lru_cache
 
 import jax
 import jax.numpy as jnp
@@ -207,58 +207,77 @@ def _interleaved_width(k, p, limit):
     return -(-kl // n_panel)
 
 
+_PREPARED_TARGET = "lorrax_cublas_local_prepared_active_range_gemm"
+_PREPARED_WORKSPACE_BYTES = 4 * 1024 * 1024
+
+
+def _prepared_native(a, b, c, *, active_bounds, alpha, beta):
+    """Full-panel cuBLAS/rocBLAS in-place beta=1 accumulation (compile-time bounds attr)."""
+    output = jax.ShapeDtypeStruct((a.shape[0], a.shape[1], b.shape[2]), a.dtype)
+    workspace = jax.ShapeDtypeStruct((_PREPARED_WORKSPACE_BYTES,), jnp.uint8)
+    call = jax.ffi.ffi_call(
+        _PREPARED_TARGET, (output, workspace),
+        input_layouts=[(0, 1, 2), (0, 1, 2), (0, 1, 2)],
+        output_layouts=[(0, 1, 2), (0,)],
+        input_output_aliases={2: 0}, vmap_method="sequential",
+    )
+    result, _ = call(
+        a, b, c,
+        nq=a.shape[0], m=a.shape[1], k=a.shape[2], n=b.shape[2],
+        alpha_re=float(alpha.real), alpha_im=float(alpha.imag),
+        beta_re=float(beta.real), beta_im=float(beta.imag),
+        active_bounds=active_bounds,
+    )
+    return result
+
+
 def _panel_contraction(mesh, active=True):
-    """``(left, right, bounds, c)``: ``c + left[:, :, lo:hi] @ right[:, lo:hi]`` per row
-    (``c=None``: a fresh product), the local active-range GEMM of this mesh's platform,
-    accumulating in place (beta = 1, ``c`` aliased to the result).  ``bounds=None``
-    (``active=False``): every column into a given ``c``, through the prepared cuBLAS/rocBLAS
-    target, whose interval is a compile-time attribute (full vendor GEMM throughput, in-place
-    beta = 1, no host bounds read and no stream sync).
-    The bounds are valid by construction (``_interleaved_kernel``), so no guard runs."""
+    """``(left, right, bounds, c, weights=None, conj_b=False)``:
+    ``c + left[:, :, lo:hi] @ diag(weights) @ op(right[:, lo:hi])`` per row
+    (``c=None``: fresh product; ``conj_b=True``: ``conj(right)`` on load),
+    accumulating in place (beta = 1, ``c`` aliased to the result).
+    ``active=False`` on GPU uses the prepared cuBLAS/rocBLAS target for full-K
+    in-place accumulation (no host bounds read, no stream sync)."""
     one = np.complex128(1.0)
     platform = mesh_platform(mesh)
     route = active_local_route(platform)
-    if not active and route in ("native", "device"):
-        from ._active_local_cuda import (_prepared_native,
-                                         require_prepared_active_local_cuda)
-        require_prepared_active_local_cuda(platform)
+    if not active and route == "device":
+        from .loader import probe_target
+        usable, reason = probe_target(_PREPARED_TARGET, platform)
+        if not usable:
+            raise RuntimeError("local prepared active cuBLAS GEMM is unavailable: " + reason)
 
-        def contract(left, right, bounds, c):
+        def contract(left, right, bounds, c, *, weights=None, conj_b=False):
+            if weights is not None:
+                left = left * weights[:, None, :].astype(left.dtype)
+            if conj_b and right.dtype.kind == "c":
+                right = jnp.conj(right)
             every = np.array([0, left.shape[2]], np.int64)
             return _prepared_native(left, right, c, active_bounds=every, alpha=one, beta=one)
-    elif route == "native":
-        from ._active_local_cuda import (_native, _native_out, _prepared_native,
-                                         require_active_local_cuda)
-        require_active_local_cuda(platform)
-
-        def contract(left, right, bounds, c):
-            if bounds is None:
-                every = np.array([0, left.shape[2]], np.int64)
-                return _prepared_native(left, right, c, active_bounds=every, alpha=one, beta=one)
-            if c is None:
-                return _native_out(left, right, bounds, alpha=one)
-            return _native(left, right, bounds, c, alpha=one, beta=one)
     elif route == "device":
         from ._active_local_device import device_call, require_active_local_device
         require_active_local_device(platform)
 
-        def contract(left, right, bounds, c):
+        def contract(left, right, bounds, c, *, weights=None, conj_b=False):
+            w = None if weights is None else weights.astype(left.dtype)
             if bounds is None:
-                every = np.broadcast_to(np.array([0, left.shape[2]], np.int32),
-                                        (left.shape[0], 2))
-                return device_call(left, right, jnp.asarray(every), None, c, alpha=one, beta=one)
-            if c is None:
-                return device_call(left, right, bounds, None, None, alpha=one, beta=0)
-            return device_call(left, right, bounds, None, c, alpha=one, beta=one)
+                bounds = jnp.asarray(np.broadcast_to(
+                    np.array([0, left.shape[2]], np.int32), (left.shape[0], 2)))
+            return device_call(left, right, bounds, w, c,
+                               alpha=one, beta=0 if c is None else one, conj_b=conj_b)
     else:
-        from ._active_local import local_active_impl
-        active_impl = local_active_impl(mesh_platform(mesh))
+        from ._active_local import active_local_matmul
 
-        def contract(left, right, bounds, c):
+        def contract(left, right, bounds, c, *, weights=None, conj_b=False):
+            if conj_b and right.dtype.kind == "c":
+                right = jnp.conj(right)
             if bounds is None:
-                return c + left @ right
-            weights = jnp.ones(left.shape[::2], left.dtype)
-            return active_impl(left, right, bounds, weights, c, alpha=one,
+                if weights is not None:
+                    left = left * weights[:, None, :].astype(left.dtype)
+                return left @ right if c is None else c + left @ right
+            w = (jnp.ones(left.shape[::2], left.dtype) if weights is None
+                 else weights.astype(left.dtype))
+            return active_local_matmul(left, right, bounds, w, c, alpha=one,
                                        beta=np.complex128(0.0) if c is None else one)
     return contract
 
@@ -271,7 +290,8 @@ def batch_gram(b, weights, bounds, *, mesh, nbatch, right=None, partner=False):
     in the batch layout (:func:`distrib_la.batch_layout`; ``nbatch`` real rows of
     ``Bp``); ``right`` ``c`` ``(Bp,n,K)`` likewise, ``b`` itself when ``None``.
     Each rank contracts its own rows over their intervals with the same local
-    active-range GEMM a :func:`panel_matmul` panel uses, and only ``W`` moves,
+    active-range GEMM a :func:`panel_matmul` panel uses (fusing per-column weights
+    and right-operand conjugation on load), and only ``W`` moves,
     batch to face (:func:`distrib_la.local_batch`): per call a rank sends its
     ``W`` rows, never the factors, which stay resident.  Returns
     ``(nbatch,m,n)`` at ``P(None,'x','y')``.  ``partner``: also the
@@ -284,10 +304,12 @@ def batch_gram(b, weights, bounds, *, mesh, nbatch, right=None, partner=False):
     bounds = bounds.astype(jnp.int32)
 
     def gram(b, c, w, limits):
-        value = contract(b * w[:, None, :], jnp.swapaxes(jnp.conj(c), -1, -2), limits, None)
+        ct = jnp.swapaxes(c, -1, -2)
+        value = contract(b, ct, limits, None, weights=w, conj_b=True)
         if not partner:
             return value
-        return value, contract(jnp.conj(b) * w[:, None, :], jnp.swapaxes(c, -1, -2), limits, None)
+        b_conj = jnp.conj(b) if b.dtype.kind == "c" else b
+        return value, contract(b_conj, ct, limits, None, weights=w)
     if right is None:
         return local_batch(lambda b, w, limits: gram(b, b, w, limits), mesh, resident=(0, 1, 2),
                            nbatch=nbatch)(b, weights, bounds)
@@ -379,22 +401,25 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
 
         def product(cs, panel, j):
             left, right = panel
-            if partner:
+            bnd = interval(j) if active else None
+            wc = None
+            if partner and weighted:
                 cols = (owner.T * kl + first(j) + position[None, :]).reshape(-1)
-                wc = (jnp.take(weights, cols, axis=1)[:, None, :] if weighted
-                      else jnp.ones((), left.dtype))
-                pairs = ((left * wc, right), (jnp.conj(left) * wc, jnp.conj(right)))
-            else:
-                pairs = ((left, right),)
+                wc = jnp.take(weights, cols, axis=1)
+            specs = (((left, False), (jnp.conj(left) if left.dtype.kind == "c" else left, True))
+                     if partner else ((left, False),))
             outs = []
-            for i, (lhs, rhs) in enumerate(pairs):
+            for i, (lhs, cj) in enumerate(specs):
                 c = None if cs is None else cs[i]
                 if active:
-                    outs.append(contract(lhs, rhs, interval(j), c))
-                elif c is None:
-                    outs.append(lhs @ rhs)
+                    outs.append(contract(lhs, right, bnd, c, weights=wc, conj_b=cj))
                 else:
-                    outs.append(c + lhs @ rhs if contract is None else contract(lhs, rhs, None, c))
+                    a_op = lhs if wc is None else lhs * wc[:, None, :]
+                    b_op = jnp.conj(right) if (cj and right.dtype.kind == "c") else right
+                    if c is None:
+                        outs.append(a_op @ b_op)
+                    else:
+                        outs.append(c + a_op @ b_op if contract is None else contract(a_op, b_op, None, c))
             return tuple(outs)
 
         # One scan over the middle panels, every step the same program: gather panel j+1,

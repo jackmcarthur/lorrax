@@ -1107,6 +1107,14 @@ def _measured_rounds(p, A, args, single: bool = False):
     if room is None:
         return 1 if single else None
 
+    def _record_measured(ws: int, route: str, reason: str) -> None:
+        record_routing_decision(
+            stage=f"distrib_la.{p.op}", op=p.op,
+            shape=f"{shapes[0]} {np.dtype(dtypes[0]).name}",
+            workspace_bytes=int(ws), room_bytes=int(room),
+            route=route, reason=reason, platform=platform,
+        )
+
     for r in candidates:
         share_r = 1 if single else max(1, -(-(-(-nb // r)) // ranks))
         upper_r = analytic_op_bytes(
@@ -1121,16 +1129,8 @@ def _measured_rounds(p, A, args, single: bool = False):
             _resolve._SIZE_DECISIONS.setdefault(("measured",) + key, line)
             _resolve.announce_once(("distrib_la.plan", "measured", key),
                                    f"  [distrib_la.plan] {line}", scope="rank0")
-            record_routing_decision(
-                stage=f"distrib_la.{p.op}",
-                op=p.op,
-                shape=f"{shapes[0]} {np.dtype(dtypes[0]).name}",
-                workspace_bytes=int(upper_r),
-                room_bytes=int(room),
-                route="local-batch",
-                reason=f"fits room in {r} round(s), {share_r}/rank (analytic)",
-                platform=platform,
-            )
+            _record_measured(upper_r, "local-batch",
+                             f"fits room in {r} round(s), {share_r}/rank (analytic)")
             return r
 
     # Razor-thin boundary band (one_device_bytes <= room < upper_r): verify actual
@@ -1164,31 +1164,16 @@ def _measured_rounds(p, A, args, single: bool = False):
             if costs.get(r) is not None and room_test(lambda rr, c=costs[r]: c <= rr, room)]
     if fits:
         chosen = fits[0]
-        record_routing_decision(
-            stage=f"distrib_la.{p.op}",
-            op=p.op,
-            shape=f"{shapes[0]} {np.dtype(dtypes[0]).name}",
-            workspace_bytes=int(costs[chosen]),
-            room_bytes=int(room),
-            route="local-batch",
-            reason=f"boundary check fits in {chosen} round(s)",
-            platform=platform,
-        )
+        _record_measured(costs[chosen], "local-batch",
+                         f"boundary check fits in {chosen} round(s)")
         return chosen
     try:
         p._library_plan()
     except (RuntimeError, ValueError):
         return None
-    record_routing_decision(
-        stage=f"distrib_la.{p.op}",
-        op=p.op,
-        shape=f"{shapes[0]} {np.dtype(dtypes[0]).name}",
-        workspace_bytes=int(min(c for c in costs.values() if c is not None)),
-        room_bytes=int(room),
-        route="distributed-face",
-        reason=f"one_device exceeds room {room / (1 << 30):.2f} GiB -> {library}",
-        platform=platform,
-    )
+    _record_measured(min(c for c in costs.values() if c is not None),
+                     "distributed-face",
+                     f"one_device exceeds room {room / (1 << 30):.2f} GiB -> {library}")
     return 0
 
 
@@ -2003,7 +1988,7 @@ class Plan:
             from distrib_la._batch_reshard import batch_layout_eigh_call
             from distrib_la._result_check import call_site
             W, Z = batch_layout_eigh_call("checked_eigh", self.mesh, A)
-            if not np.all(np.isfinite(np.asarray(W.addressable_shards[0].data))):
+            if not bool(jnp.all(jnp.isfinite(W))):
                 raise RuntimeError(
                     f"distrib_la eigh (batch layout): a member of the {tuple(A.shape)} stack is "
                     f"not Hermitian to roundoff or not finite; refused (caller {call_site()})")

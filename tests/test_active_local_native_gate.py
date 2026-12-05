@@ -1,37 +1,14 @@
-"""The native active-range local GEMM (``lorrax_cublas_local_*``) against the XLA routes on the
-same device.
+"""The device-bounds active-range local GEMM (``lorrax_active_gemm_device*``) and
+prepared full-panel accumulation (``lorrax_cublas_local_prepared_active_range_gemm``)
+against the XLA ``interval`` reference on the same device.
 
-Two native routes.  ``"device"`` (``ACTIVE_LOCAL_ROUTE``'s ROCM row; ``_active_local_device``,
-``src/ffi/cpp/active_gemm/``): one run-time-compiled kernel that reads the bounds on the device.
-``"native"`` (the CUDA row; built and gated on ROCM too) is one leg-neutral source (``src/ffi/cpp/cublas/local_active_gemm_ffi.cc`` over ``common/gpu_blas.h``:
-cuBLAS / rocBLAS strided-batched GEMMs on pointer views of the original buffers).  Gate
-(``ffi.common.families`` row ``cublas_local``, tol 1e-13 relative to max|reference|):
-
-* raw targets on each process's GCD -- the aliased ``_native`` (beta 0 and complex beta), the
-  ``_out`` target (beta 0, no C), the ``_prepared`` target (bounds as attributes) -- and the
-  guarded Python arm ``active_local_cuda`` against ``masked_local_matmul``,
-  ``active_local_matmul`` (interval) and a host reference, for mixed / equal / full / empty
-  intervals with NaN in every inactive column of A, row of B and entry of w, complex128 and
-  float64, and the two Fe Sigma tau shapes;
-* the plan: ``local_gemm_plan(enable_active_range=True)`` on the run's mesh (P=1 or the 2x2
-  P=4 mesh), ``active_range`` and ``prepare_active_range``, native vs the plans rebuilt with the
-  row set to ``masked`` and ``interval``, compared per addressable shard;
-* invalid bounds: the guarded arm gives all-NaN (no native call); the raw target refuses
-  with the CUDA contract's message (``0 <= lo <= hi <= storage K``).
-
-Plus a timing section (one GCD): N chained calls in ONE executable (an optimization barrier
-per step, so no call is CSE'd), native (per-call bounds read + stream sync) vs prepared (no
-read) vs masked, so the bounds read's cost is the native - prepared difference.
-
-Device: ``python -m tests.test_active_local_native_gate [--time]`` on any mesh.  Under pytest
-only the CPU checks run (the ROCm targets are registered in both tables; the poison helper).
+Device: ``python -m tests.test_active_local_native_gate [--time]`` on any mesh.
 """
 import sys
 
 # runtime before numpy (GATE blas_spin).
-import runtime  # noqa: F401,E402
+import runtime  # noqa: E402
 import numpy as np  # noqa: E402
-import pytest  # noqa: E402
 
 TOL = 1e-13
 NQ, M, K, N = 5, 7, 37, 6
@@ -96,19 +73,21 @@ def _rel(x, ref):
 
 
 def raw_cases(platform):
-    """Every raw target and the guarded arm on this process's first GCD."""
+    """Device-bounds and prepared targets on this process's first GCD."""
     import jax
     import jax.numpy as jnp
-    from distrib_la import _active_local_cuda as nat
     from distrib_la import _active_local_device as dvc
-    from distrib_la._active_local import active_local_matmul, masked_local_matmul
+    from distrib_la._active_local import active_local_matmul
+    from distrib_la._panel_matmul import _PREPARED_TARGET, _prepared_native
+    from distrib_la.loader import probe_target
 
     dvc.require_active_local_device(platform)
-    nat.require_active_local_cuda(platform)
-    nat.require_prepared_active_local_cuda(platform)
+    usable, reason = probe_target(_PREPARED_TARGET, platform)
+    if not usable:
+        raise RuntimeError("local prepared active cuBLAS GEMM is unavailable: " + reason)
     dev = jax.local_devices()[0]
     put = lambda x: jax.device_put(jnp.asarray(x), dev)
-    out, loud, conj_bitwise = {}, {}, {}
+    out, conj_bitwise = {}, {}
     cases = [(name, (NQ, M, K, N), dt, bd) for name, bd in BOUNDS.items()
              for dt in (np.complex128, np.float64)]
     rng0 = np.random.default_rng(11)
@@ -124,26 +103,11 @@ def raw_cases(platform):
             tag = f"{name}/{np.dtype(dt).name}/beta{'0' if beta == 0 else 'c'}"
             ref = _reference(a0, b0, w0, bounds, c, alpha, beta)
             A, B, W, C, BD = (put(x) for x in (a, b, w, c, bounds))
-            wa = jax.jit(lambda A, W: A * W[:, None, :])(A, W)       # the arm's weighted A
+            wa = jax.jit(lambda A, W: A * W[:, None, :])(A, W)
             got = {}
-            for guard in ("cond", "select"):
-                got[f"arm_{guard}"] = jax.jit(lambda A, B, BD, W, C: nat.active_local_cuda(
-                    A, B, BD, W, C if beta != 0 else None, alpha=alpha, beta=beta,
-                    guard=guard))(A, B, BD, W, C)
-            # "full": exact on finite inactive storage; on NaN storage, loud (NaN), never wrong
-            A0, W0 = put(a0), put(w0)
-            got["arm_full"] = jax.jit(lambda A, B, BD, W, C: nat.active_local_cuda(
-                A, B, BD, W, C if beta != 0 else None, alpha=alpha, beta=beta,
-                guard="full"))(A0, put(b0), BD, W0, C)
-            pf = np.asarray(jax.jit(lambda A, B, BD, W, C: nat.active_local_cuda(
-                A, B, BD, W, C if beta != 0 else None, alpha=alpha, beta=beta,
-                guard="full"))(A, B, BD, W, C))
-            ok = np.isnan(pf) | (np.abs(pf - ref) <= TOL * max(np.abs(ref).max(), 1.0))
-            loud[tag] = bool(ok.all())
             got["device"] = jax.jit(lambda A, B, BD, W, C: dvc.active_local_device(
                 A, B, BD, W, C if beta != 0 else None, alpha=alpha, beta=beta))(A, B, BD, W, C)
             if name == "mixed" and beta != 0:
-                # A distributed panel accumulation can supply distinct input and output buffers.
                 separate = jax.ffi.ffi_call(dvc._TARGET, jax.ShapeDtypeStruct(C.shape, C.dtype),
                                             vmap_method="sequential")
                 got["device_separate"] = separate(
@@ -152,8 +116,6 @@ def raw_cases(platform):
                     beta_re=float(beta.real), beta_im=float(beta.imag),
                     cubin_dir=dvc._cache_dir()).block_until_ready()
                 np.testing.assert_array_equal(np.asarray(C), c)
-            # conj_b: the kernel reads conj(Bc) on load; on Bc = conj(b) it must reproduce the
-            # plain call bit for bit (the same products in the same order).
             Bc = put(np.conj(b))
             got["device_conj_b"] = jax.jit(lambda A, B, BD, W, C: dvc.active_local_device(
                 A, B, BD, W, C if beta != 0 else None, alpha=alpha, beta=beta,
@@ -165,63 +127,34 @@ def raw_cases(platform):
             if np.all(bounds == bounds[0]):
                 got["device_1pair"] = jax.jit(lambda A, B, BD, W, C: dvc.device_call(
                     A, B, BD[:1], W, C if beta != 0 else None, alpha=alpha, beta=beta))(A, B, BD, W, C)
-            got["masked"] = jax.jit(lambda A, B, BD, W, C: masked_local_matmul(
-                A, B, BD, W, C, alpha=alpha, beta=beta))(A, B, BD, W, C)
             got["interval"] = jax.jit(lambda A, B, BD, W, C: active_local_matmul(
                 A, B, BD, W, C, alpha=alpha, beta=beta))(A, B, BD, W, C)
-            got["native"] = jax.jit(lambda X, B, BD, C: nat._native(
-                X, B, BD, C, alpha=alpha, beta=beta))(wa, B, BD, C)
             pairs = np.asarray(bounds, np.int64).reshape(-1)
-            got["prepared"] = jax.jit(lambda X, B, C: nat._prepared_native(
+            got["prepared"] = jax.jit(lambda X, B, C: _prepared_native(
                 X, B, C, active_bounds=pairs, alpha=alpha, beta=beta))(wa, B, C)
-            if beta == 0:
-                got["native_out"] = jax.jit(lambda X, B, BD: nat._native_out(
-                    X, B, BD, alpha=alpha))(wa, B, BD)
-                # one shared bound pair (n_bounds == 1), the handler's other bounds shape
-                if np.all(bounds == bounds[0]):
-                    got["native_out_1pair"] = jax.jit(lambda X, B, BD: nat._native_out(
-                        X, B, BD[:1], alpha=alpha))(wa, B, BD)
-            ref_m = np.asarray(got["masked"])
-            out[tag] = {k2: (_rel(v, ref), _rel(v, ref_m)) for k2, v in got.items()}
-    # invalid bounds: the guarded arm gives NaN without a native call; the raw target refuses
+            ref_i = np.asarray(got["interval"])
+            out[tag] = {k2: (_rel(v, ref), _rel(v, ref_i)) for k2, v in got.items()}
     rng = np.random.default_rng(1)
     a, b, w, c = _operands(rng, NQ, M, K, N, np.complex128)
     A, B, W = (put(x) for x in (a, b, w))
     inval = {}
     for bad in ([-1, 4], [6, 3], [0, K + 1]):
         BD = np.array([bad] * NQ, np.int32)
-        BD[1] = (2, 9)                                            # one valid row: still all-NaN
+        BD[1] = (2, 9)
         BD = put(BD)
-        for guard in ("cond", "select"):
-            g = np.asarray(jax.jit(lambda A, B, BD, W: nat.active_local_cuda(
-                A, B, BD, W, alpha=np.complex128(1), beta=np.complex128(0),
-                guard=guard))(A, B, BD, W))
-            inval[f"arm_{guard}{bad}"] = bool(np.all(np.isnan(g)))
-        g = np.asarray(jax.jit(lambda A, B, BD, W: nat.active_local_cuda(
-            A, B, BD, W, alpha=np.complex128(1), beta=np.complex128(0),
-            guard="full"))(A, B, BD, W))
-        inval[f"arm_full{bad}"] = bool(np.all(np.isnan(g)))
         g = np.asarray(jax.jit(lambda A, B, BD, W: dvc.active_local_device(
             A, B, BD, W, alpha=np.complex128(1), beta=np.complex128(0)))(A, B, BD, W))
         inval[f"device{bad}"] = bool(np.all(np.isnan(g)))
         g = np.asarray(jax.jit(lambda A, B, BD, W, C: dvc.active_local_device(
             A, B, BD, W, C, alpha=np.complex128(1), beta=np.complex128(0.5)))(A, B, BD, W, put(c)))
         inval[f"device_withC{bad}"] = bool(np.all(np.isnan(g)))
-    for tag, v in loud.items():
-        inval[f"full_poisoned_is_nan_or_exact {tag}"] = v
     for tag, v in conj_bitwise.items():
         inval[f"device_conj_b_bitwise {tag}"] = v
-    try:
-        BD = put(np.array([[6, 3]] * NQ, np.int32))
-        np.asarray(jax.jit(lambda A, B, BD: nat._native_out(A, B, BD, alpha=np.complex128(1)))(A, B, BD))
-        inval["raw_refuses"] = False
-    except Exception as exc:                                      # noqa: BLE001
-        inval["raw_refuses"] = "0 <= lo <= hi <= storage K" in str(exc)
     return out, inval
 
 
 def plan_cases(mesh, platform):
-    """local_gemm_plan active_range / prepare_active_range: native vs the XLA rows."""
+    """local_gemm_plan active_range / prepare_active_range: device vs interval."""
     import jax
     import jax.numpy as jnp
     from jax.sharding import NamedSharding, PartitionSpec as P
@@ -244,7 +177,7 @@ def plan_cases(mesh, platform):
     row0 = al.ACTIVE_LOCAL_ROUTE[platform]
     res = {}
     try:
-        for route in ("device", "native", "masked", "interval"):
+        for route in ("device", "interval"):
             al.ACTIVE_LOCAL_ROUTE[platform] = route
             plan = local_gemm_plan(mesh, m=m, k=k, n=n, nq=nq, dtype=jnp.complex128,
                                    alpha=alpha, beta=beta, enable_active_range=True)
@@ -253,7 +186,6 @@ def plan_cases(mesh, platform):
                                     weights=jnp.asarray(w))
             prep = plan.prepare_active_range(lo.tolist(), hi.tolist())
             got_p = prep(A, B, glob(c, so), weights=jnp.asarray(w))
-            # conj_b on conj(b): every route must reproduce the plain contraction
             got_cj = plan.active_range(A, glob(np.conj(b), sb), jnp.asarray(lo), jnp.asarray(hi),
                                        glob(c, so), weights=jnp.asarray(w), conj_b=True)
             for label, arr in ((route, got), (route + "_prepared", got_p),
@@ -269,21 +201,20 @@ def timing(platform, reps=64, rounds=5):
     import time
     import jax
     import jax.numpy as jnp
-    from distrib_la import _active_local_cuda as nat
     from distrib_la import _active_local_device as dvc
-    from distrib_la._active_local import masked_local_matmul
+    from distrib_la._panel_matmul import _prepared_native
 
     dev = jax.local_devices()[0]
     out = {}
     one = np.complex128(1.0)
     shapes = dict(FE_SHAPES)
     shapes.update({f"{k2}_distinct": v for k2, v in FE_SHAPES.items()})
-    shapes.update({f"{k2}_fullK": v for k2, v in FE_SHAPES.items()})   # live 1.0: kernel efficiency
+    shapes.update({f"{k2}_fullK": v for k2, v in FE_SHAPES.items()})
     for name, (nq, m, k, n) in shapes.items():
         rng = np.random.default_rng(3)
         a, b, w, c = _operands(rng, nq, m, k, n, np.complex128)
         bounds = _fe_bounds(rng, nq, k)
-        if name.endswith("_distinct"):          # every parent its own interval: nq BLAS calls
+        if name.endswith("_distinct"):
             lo = rng.integers(0, k // 2, nq)
             bounds = np.stack([lo, np.minimum(k, lo + rng.integers(1, k // 2, nq))], 1).astype(np.int32)
         if name.endswith("_fullK"):
@@ -294,29 +225,21 @@ def timing(platform, reps=64, rounds=5):
 
         def chain(step, ew=0):
             def f(A, B, BD, W, C):
-                for _ in range(reps):                      # unrolled: no device loop trips
-                    # a barrier per step: fresh operand values, so XLA cannot CSE the dots
+                for _ in range(reps):
                     A, B, BD, W, C = jax.lax.optimization_barrier((A, B, BD, W, C))
                     C = step(A, B, BD, W, C)
-                    for _ in range(ew):                    # small unfusable kernels between calls
+                    for _ in range(ew):
                         C = jax.lax.optimization_barrier(C * (1 + 1e-12) + 1e-30)
                 return C
             return jax.jit(f)
-        nat_step = lambda A, B, BD, W, C: nat._native(A, B, BD, C, alpha=small, beta=one)
-        prep_step = lambda A, B, BD, W, C: nat._prepared_native(
+        prep_step = lambda A, B, BD, W, C: _prepared_native(
             A, B, C, active_bounds=pairs, alpha=small, beta=one)
-        mask_step = lambda A, B, BD, W, C: masked_local_matmul(A, B, BD, W, C, alpha=small, beta=one)
-        arm_step = lambda A, B, BD, W, C: nat.active_local_cuda(A, B, BD, W, C, alpha=small, beta=one)
         dev_step = lambda A, B, BD, W, C: dvc.active_local_device(A, B, BD, W, C, alpha=small, beta=one)
-        fns = {"native": chain(nat_step), "prepared": chain(prep_step), "masked": chain(mask_step),
-               "arm": chain(arm_step),
-               "arm_full": chain(lambda A, B, BD, W, C: nat.active_local_cuda(
-                   A, B, BD, W, C, alpha=small, beta=one, guard="full")),
+        fns = {"prepared": chain(prep_step),
                "device": chain(dev_step),
                "device_unweighted": chain(lambda A, B, BD, W, C: dvc.device_call(
                    A, B, BD, None, C, alpha=small, beta=one)),
-               "native+8ew": chain(nat_step, 8), "device+8ew": chain(dev_step, 8),
-               "masked+8ew": chain(mask_step, 8)}
+               "device+8ew": chain(dev_step, 8)}
         for label, f in fns.items():
             f(A, B, BD, W, C).block_until_ready()
             best = []
@@ -331,7 +254,6 @@ def timing(platform, reps=64, rounds=5):
 
 
 def main() -> int:
-    import runtime
     stack = runtime.initialize_communicator_stack()
     import jax
     jax.config.update("jax_enable_x64", True)

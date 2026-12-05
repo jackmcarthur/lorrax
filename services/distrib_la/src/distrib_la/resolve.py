@@ -275,19 +275,8 @@ _SPEC = {
     ("eigh", "elpa"):           ("lorrax_elpa_eigh",        ("ROCM",)),
     ("eigh", "scalapack"):      ("lorrax_scalapack_eigh",           ("cpu",)),
     ("cholesky", "cusolvermp"): ("lorrax_cusolvermp_batched_potrf", ("CUDA",)),
-    ("solve_lu", "cusolvermp"): (("lorrax_cusolvermp_batched_solve_lu_factors",
-                                    "lorrax_cusolvermp_batched_getrf",
-                                    "lorrax_cusolvermp_batched_getrs"),
-                                   ("CUDA",)),
-    # The scalapack LU family is THREE handlers since the transverse
-    # factor hoist (2026-08): the fused solve (legacy callers) plus the
-    # split getrf/getrs pair the hoisted ζ factor stage requires.  All
-    # three are probed — an old host .so without the pair refuses at
-    # resolve time instead of dying mid-run inside the factor stage.
-    ("solve_lu", "scalapack"):  (("lorrax_scalapack_batched_solve_lu_factors",
-                                  "lorrax_scalapack_batched_getrf",
-                                  "lorrax_scalapack_batched_getrs"),
-                                 ("cpu",)),
+    ("solve_lu", "cusolvermp"): ("lorrax_cusolvermp_batched_solve_lu_factors", ("CUDA",)),
+    ("solve_lu", "scalapack"):  ("lorrax_scalapack_batched_solve_lu_factors", ("cpu",)),
 }
 
 

@@ -234,21 +234,19 @@ def _ordered_psum_leaf(x, axis_name, slab):
     from lxkit import varying_axes
     names = axis_name if isinstance(axis_name, (tuple, list)) else (axis_name,)
     invariant = bool(set(names) & varying_axes(x))
+    gather = ((lambda p: _all_gather_invariant(p, axis_name)) if invariant
+              else (lambda p: lax.all_gather(p, axis_name, tiled=True)))
     if n * L * item <= slab:
         # Small metadata does not need a padded all-to-all/reduce-scatter.
         # Gather the original terms, then use the same left-to-right rank sum.
-        terms = (_all_gather_invariant(flat, axis_name) if invariant
-                 else lax.all_gather(flat, axis_name, tiled=True))
-        out = _rank_order_sum(terms.reshape(n, L)).reshape(shape)
+        out = _rank_order_sum(gather(flat).reshape(n, L)).reshape(shape)
         _record("psum", x, n, "gather", (n + 2) * L * item, 0)
         return out
     if L * item <= slab or L < 2 * n:
         pad = (-L) % n
         if pad:
             flat = jnp.concatenate([flat, jnp.zeros((pad,), flat.dtype)])
-        part = _a2a_sum(flat.reshape(1, n, -1), axis_name)[0]
-        full = (_all_gather_invariant(part, axis_name) if invariant
-                else lax.all_gather(part, axis_name, tiled=True))
+        full = gather(_a2a_sum(flat.reshape(1, n, -1), axis_name)[0])
         _record("psum", x, n, "one-shot", 3 * (L + pad) * item, 0)
         return (full[:L] if pad else full).reshape(shape)
     b = max(1, min(L // n, slab // (n * item)))
@@ -256,36 +254,23 @@ def _ordered_psum_leaf(x, axis_name, slab):
     k = L // w
     t = L - k * w
 
-    if invariant:
-        # Maintain an invariant accumulator across the slab loop so every
-        # gathered slab lands directly in an invariant buffer (zero extra
-        # trailing lax.psum / all-reduce over the full payload).
-        other_axes = tuple(ax for ax in varying_axes(x) if ax not in set(names))
-        out0 = _pvary(jnp.zeros(flat.shape, flat.dtype), other_axes)
+    # Invariant: keep an invariant accumulator so gathered slabs land directly
+    # without a trailing all-reduce. Varying: reuse flat as carry (disjoint slabs).
+    other_axes = tuple(ax for ax in varying_axes(x) if ax not in set(names))
+    init = _pvary(jnp.zeros(flat.shape, flat.dtype), other_axes) if invariant else flat
 
-        def body(i, out):
-            part = _a2a_sum(lax.dynamic_slice(flat, (i * w,), (w,)).reshape(1, n, b), axis_name)[0]
-            return lax.dynamic_update_slice(out, _all_gather_invariant(part, axis_name), (i * w,))
+    def body(i, buf):
+        src = flat if invariant else buf
+        part = _a2a_sum(lax.dynamic_slice(src, (i * w,), (w,)).reshape(1, n, b), axis_name)[0]
+        return lax.dynamic_update_slice(buf, gather(part), (i * w,))
 
-        out = lax.fori_loop(0, k, body, out0)
-        if t:                                           # static tail, padded to the rank count
-            tp = -(-t // n) * n
-            tail = jnp.concatenate([flat[k * w:], jnp.zeros((tp - t,), flat.dtype)]) if tp > t else flat[k * w:]
-            part = _a2a_sum(tail.reshape(1, n, tp // n), axis_name)[0]
-            out = lax.dynamic_update_slice(out, _all_gather_invariant(part, axis_name)[:t], (k * w,))
-    else:
-        def body(i, buf):
-            # Full slabs are disjoint, so the carry is the operand itself: each slab is read
-            # before it is overwritten and no summed value is read back (no new S buffer).
-            part = _a2a_sum(lax.dynamic_slice(buf, (i * w,), (w,)).reshape(1, n, b), axis_name)[0]
-            return lax.dynamic_update_slice(buf, lax.all_gather(part, axis_name, tiled=True), (i * w,))
-
-        out = lax.fori_loop(0, k, body, flat)
-        if t:                                           # static tail, padded to the rank count
-            tp = -(-t // n) * n
-            tail = jnp.concatenate([out[k * w:], jnp.zeros((tp - t,), flat.dtype)]) if tp > t else out[k * w:]
-            part = _a2a_sum(tail.reshape(1, n, tp // n), axis_name)[0]
-            out = lax.dynamic_update_slice(out, lax.all_gather(part, axis_name, tiled=True)[:t], (k * w,))
+    out = lax.fori_loop(0, k, body, init)
+    if t:                                               # static tail, padded to the rank count
+        tp = -(-t // n) * n
+        rem = (flat if invariant else out)[k * w:]
+        tail = jnp.concatenate([rem, jnp.zeros((tp - t,), flat.dtype)]) if tp > t else rem
+        part = _a2a_sum(tail.reshape(1, n, tp // n), axis_name)[0]
+        out = lax.dynamic_update_slice(out, gather(part)[:t], (k * w,))
     _record("psum", x, n, f"slabbed {k}x{w}+{t}", 3 * w * item, 0)
     return out.reshape(shape)
 

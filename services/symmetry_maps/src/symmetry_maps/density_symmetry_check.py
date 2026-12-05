@@ -423,8 +423,11 @@ def _theta_gemm(dst, src, ti, si) -> np.ndarray:
         return (np.conj(dst[:, 0, ti]) @ np.conj(src[:, 1, si]).T
                 - np.conj(dst[:, 1, ti]) @ np.conj(src[:, 0, si]).T)
     import jax
+    import jax.numpy as jnp
     device = jax.local_devices()[0]
-    acc = None
+    with jax.default_device(device):
+        acc = jnp.zeros((dst.shape[0], src.shape[0]), dtype=jnp.complex128)
+    step = _theta_block()
     for lo in range(0, ti.size, _THETA_G_BLOCK):
         t, s = ti[lo:lo + _THETA_G_BLOCK], si[lo:lo + _THETA_G_BLOCK]
         blocks = []
@@ -432,20 +435,21 @@ def _theta_gemm(dst, src, ti, si) -> np.ndarray:
             pad = np.zeros((x.shape[0], _THETA_G_BLOCK), dtype=np.complex128)
             pad[:, :x.shape[1]] = x
             blocks.append(jax.device_put(pad, device))
-        # Summed on the host: an eager device add would be a second program
-        # that only item-owning processes compile.
-        part = np.asarray(_theta_block()(*blocks))
-        acc = part if acc is None else acc + part
-    return acc
+        acc = step(acc, *blocks)
+    return np.asarray(acc)
 
 
 def _warm_theta_gemm(n_rows: int) -> None:
     """Compile the device overlap program on every process (zeros input)."""
     if _theta_on_device():
         import jax
+        import jax.numpy as jnp
+        device = jax.local_devices()[0]
+        with jax.default_device(device):
+            acc = jnp.zeros((int(n_rows), int(n_rows)), dtype=jnp.complex128)
         zero = jax.device_put(np.zeros((int(n_rows), _THETA_G_BLOCK),
-                                       dtype=np.complex128), jax.local_devices()[0])
-        _theta_block()(zero, zero, zero, zero).block_until_ready()
+                                       dtype=np.complex128), device)
+        _theta_block()(acc, zero, zero, zero, zero).block_until_ready()
 
 
 _THETA_BLOCK = None
@@ -456,8 +460,11 @@ def _theta_block():
     if _THETA_BLOCK is None:
         import jax
         import jax.numpy as jnp
-        _THETA_BLOCK = jax.jit(lambda d_up, s_dn, d_dn, s_up: (
-            jnp.conj(d_up) @ jnp.conj(s_dn).T - jnp.conj(d_dn) @ jnp.conj(s_up).T))
+        _THETA_BLOCK = jax.jit(
+            lambda acc, d_up, s_dn, d_dn, s_up: (
+                acc + jnp.conj(d_up) @ jnp.conj(s_dn).T
+                - jnp.conj(d_dn) @ jnp.conj(s_up).T),
+            donate_argnums=(0,))
     return _THETA_BLOCK
 
 
@@ -500,10 +507,6 @@ def occupation_operator_residual(
     residual = float(np.sqrt(max(0.0, distance2) / denom))
     singular = np.linalg.svd(M, compute_uv=False)
     return residual, (float(np.min(singular)) if singular.size else 0.0)
-
-
-# Compatibility for focused tests and older diagnostic imports.
-_occupation_operator_residual = occupation_operator_residual
 
 
 def _classify_trs_evidence(
@@ -745,17 +748,10 @@ def check_spinor_reference_trs(
     loader,
     *,
     tol_trs: float | None = None,
-    tol_spatial: float | None = None,
     max_k: int | None = None,
     nocc: int | None = None,
-    want_transverse: bool = True,
-    valence_density_fn=None,
-    spin_degeneracy_fn=None,
-    spin_density_fields_fn=None,
 ) -> DensitySymmetryReport:
     """Check a two-component DFT reference before antiunitary unfolding."""
-    del tol_spatial, want_transverse, valence_density_fn
-    del spin_degeneracy_fn, spin_density_fields_fn
     tol = TOL_TRS if tol_trs is None else float(tol_trs)
     cap = MAX_K_DEFAULT if max_k is None else int(max_k)
     nspin = int(getattr(loader, "nspin", 1) or 1)

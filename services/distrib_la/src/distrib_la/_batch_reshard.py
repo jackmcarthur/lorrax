@@ -468,42 +468,31 @@ def reshard_program(op: str, mesh: Mesh, signature, rcond=None):
                 for a in local_faces)
             A = local[0]
 
+            real = _real_mask(int(A.shape[0]), nbatch, py) if batch_pad else None
+
+            def _mask(x, fill=None):
+                if real is None:
+                    return x
+                f = jnp.zeros((), x.dtype) if fill is None else fill
+                return jnp.where(real[(...,) + (None,) * (x.ndim - 1)], x, f)
+
             if op == "polar":
                 from distrib_la.polar import _polar_from_matrix
-                if batch_pad:
-                    real = _real_mask(int(A.shape[0]), nbatch, py)
-                    A = jnp.where(real[:, None, None], A, jnp.zeros((), A.dtype))
-                    Z, W = _polar_from_matrix(A, native_eigh, rcond)
-                    W = jnp.where(real[:, None], W, jnp.zeros((), W.dtype))
-                    Z = jnp.where(real[:, None, None], Z, jnp.zeros((), Z.dtype))
-                else:
-                    Z, W = _polar_from_matrix(A, native_eigh, rcond)
-                return (_replicate_batch_vector(W, px=px, py=py)[:nbatch],
-                        _batch_to_face(Z, px=px, py=py)[:nbatch])
+                Z, W = _polar_from_matrix(_mask(A), native_eigh, rcond)
+                return (_replicate_batch_vector(_mask(W), px=px, py=py)[:nbatch],
+                        _batch_to_face(_mask(Z), px=px, py=py)[:nbatch])
 
             if op in ("eigh", "checked_eigh", "normal_eigh"):
                 W, Z = _local_stack_eigh(op, A, nbatch=nbatch, py=py)
                 return (_replicate_batch_vector(W, px=px, py=py)[:nbatch],
                         _batch_to_face(Z, px=px, py=py)[:nbatch])
             if op == "cholesky":
-                if batch_pad:
-                    real = _real_mask(int(A.shape[0]), nbatch, py)
-                    eye = jnp.eye(A.shape[-1], dtype=A.dtype)
-                    L = jnp.linalg.cholesky(jnp.where(real[:, None, None], A, eye))
-                    L = jnp.where(real[:, None, None], L, jnp.zeros((), L.dtype))
-                else:
-                    L = jnp.linalg.cholesky(A)
+                eye = jnp.eye(A.shape[-1], dtype=A.dtype) if real is not None else None
+                L = _mask(jnp.linalg.cholesky(_mask(A, eye)))
                 return _batch_to_face(L, px=px, py=py)[:nbatch]
 
-            if batch_pad:
-                real = _real_mask(int(A.shape[0]), nbatch, py)
-                eye = jnp.eye(A.shape[-1], dtype=A.dtype)
-                A_safe = jnp.where(real[:, None, None], A, eye)
-                B_safe = jnp.where(real[:, None, None], local[1], jnp.zeros((), local[1].dtype))
-                X = jnp.where(real[:, None, None], solve_local(A_safe, B_safe),
-                              jnp.zeros((), local[1].dtype))
-            else:
-                X = solve_local(A, local[1])
+            eye = jnp.eye(A.shape[-1], dtype=A.dtype) if real is not None else None
+            X = _mask(solve_local(_mask(A, eye), _mask(local[1])))
             return _batch_to_face(X, px=px, py=py)[:nbatch]
 
         mapped = shard_map(
@@ -519,60 +508,67 @@ def reshard_program(op: str, mesh: Mesh, signature, rcond=None):
     return fn
 
 
-def reshard_rounds_call(op: str, mesh: Mesh, A, *, rounds: int, shifted: bool = False):
+def reshard_rounds_call(op: str, mesh: Mesh, *ops, rounds: int, shifted: bool = False):
     """Route (c) on a face stack in ``rounds`` slices of ``m = ceil(B/rounds)`` matrices.
 
-    One ``lax.scan`` over the slice starts: each slice runs
-    :func:`batch_reshard_call` (exchange, local eigh, inverse exchange) and
-    is written in place into the face outputs, so a rank holds one slice's
-    whole matrices at a time beside the outputs. The last slice starts at
-    ``B - m``; the matrices it shares with the previous slice are solved
-    again and written with the same values. ``op`` is ``eigh``,
-    ``checked_eigh`` or ``normal_eigh``; outputs follow
-    :func:`batch_reshard_call`. ``shifted`` solves each slice as the checked
-    eigh's shifted retry (:func:`distrib_la._result_check.shifted`), its
-    vectors re-orthonormalized by GEMMs on that slice, so the retry holds no
-    more whole matrices per rank than the first attempt.
+    Supports single-operand eigh ops (``eigh``, ``checked_eigh``, ``normal_eigh``)
+    and two-operand ``solve_lu`` (``A, B``). One ``lax.scan`` over slice starts
+    writes each round in place into the face output(s), holding one slice's whole
+    matrices per rank at a time.
     """
-    rounds = int(rounds)
-    nb, n = int(A.shape[0]), int(A.shape[-1])
+    nb = int(ops[0].shape[0])
+    rounds = max(1, min(int(rounds), nb))
     m = -(-nb // rounds)
-    validate_batch_reshard_operands(op, mesh, (jax.ShapeDtypeStruct((m, n, n), A.dtype),))
+    slice_structs = tuple(jax.ShapeDtypeStruct((m, *x.shape[1:]), x.dtype) for x in ops)
+    validate_batch_reshard_operands(op, mesh, slice_structs)
+    sig = tuple((tuple(int(s) for s in x.shape), str(x.dtype)) for x in slice_structs)
 
     def slice_program():
-        program = reshard_program(op, mesh, (((m, n, n), str(A.dtype)),))
+        program = reshard_program(op, mesh, sig)
         if not shifted:
             return program
         from distrib_la._result_check import shifted as shift
         from distrib_la.matmul import matmul
-        # The staged route needs no provider: 'off' makes it legal on a non-square mesh, where
-        # route (c) runs (any other name resolves the face GEMM, which refuses px != py).  On a
-        # square mesh the staged route computes the same thing either way.
         return shift(program, matmul=partial(matmul, mesh=mesh, backend="off"))
+
     if rounds == 1:
-        return slice_program()(A)
-    key = ("rounds", op, mesh_key(mesh), nb, n, str(A.dtype), rounds, bool(shifted))
+        return slice_program()(*ops)
+    full_sig = tuple((tuple(int(s) for s in x.shape), str(x.dtype)) for x in ops)
+    key = ("rounds", op, mesh_key(mesh), full_sig, rounds, bool(shifted))
     fn = _JIT_CACHE.get(key)
     if fn is None:
         program = slice_program()
         face, replicated = NamedSharding(mesh, P(None, "x", "y")), NamedSharding(mesh, P())
-        # Host constants: the program may first be built inside a caller's trace.
         starts = np.asarray([min(r * m, nb - m) for r in range(rounds)], np.int32)
-        real = np.empty((), A.dtype).real.dtype
+        if op == "solve_lu":
+            @partial(jax.jit, out_shardings=face)
+            def fn(a, b):
+                def body(x_all, start):
+                    cut = lambda t: jax.lax.with_sharding_constraint(
+                        jax.lax.dynamic_slice_in_dim(t, start, m, axis=0), face)
+                    x = program(cut(a), cut(b))
+                    return jax.lax.with_sharding_constraint(
+                        jax.lax.dynamic_update_slice_in_dim(x_all, x, start, axis=0), face), None
+                x, _ = jax.lax.scan(
+                    body, jax.lax.with_sharding_constraint(jnp.zeros_like(b), face), starts, unroll=1)
+                return x
+        else:
+            n = int(ops[0].shape[-1])
+            real = np.empty((), ops[0].dtype).real.dtype
 
-        @partial(jax.jit, out_shardings=(replicated, face))
-        def fn(a):
-            def body(carry, start):
-                w_all, z_all = carry
-                x = jax.lax.with_sharding_constraint(
-                    jax.lax.dynamic_slice_in_dim(a, start, m, axis=0), face)
-                w, z = program(x)
-                return (jax.lax.dynamic_update_slice_in_dim(w_all, w.astype(w_all.dtype), start, axis=0),
-                        jax.lax.with_sharding_constraint(
-                            jax.lax.dynamic_update_slice_in_dim(z_all, z, start, axis=0), face)), None
-            init = (jnp.zeros((nb, n), real),
-                    jax.lax.with_sharding_constraint(jnp.zeros_like(a), face))
-            (w, z), _ = jax.lax.scan(body, init, starts)
-            return w, z
+            @partial(jax.jit, out_shardings=(replicated, face))
+            def fn(a):
+                def body(carry, start):
+                    w_all, z_all = carry
+                    x = jax.lax.with_sharding_constraint(
+                        jax.lax.dynamic_slice_in_dim(a, start, m, axis=0), face)
+                    w, z = program(x)
+                    return (jax.lax.dynamic_update_slice_in_dim(w_all, w.astype(w_all.dtype), start, axis=0),
+                            jax.lax.with_sharding_constraint(
+                                jax.lax.dynamic_update_slice_in_dim(z_all, z, start, axis=0), face)), None
+                init = (jnp.zeros((nb, n), real),
+                        jax.lax.with_sharding_constraint(jnp.zeros_like(a), face))
+                (w, z), _ = jax.lax.scan(body, init, starts)
+                return w, z
         _JIT_CACHE[key] = fn
-    return fn(A)
+    return fn(*ops)

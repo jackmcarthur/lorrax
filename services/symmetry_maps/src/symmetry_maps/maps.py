@@ -2792,98 +2792,26 @@ class SymMaps:
 
     def _initialize_k_maps(self, wfn, _operator_tables):
         """Initialize full-zone parent maps and their Cartesian and spinor actions."""
-        # The list of full-zone k-points.  The k_full -> k_irr PARENT MAP
-        # this used to compute alongside it is gone (design decision 4):
-        # it was a second, independently-ruled derivation of the same
-        # relationship ``find_symmetry_ops_simple`` produces below, it was
-        # published as ``self.kpoint_map``, and nothing live read it.
-        self.unfolded_kpts = self.create_kpoint_symmetry_map(wfn)
+        self.unfolded_kpts = self._generate_uniform_full_kpoints(wfn)
         # Validate the WFN's own stored rows before a coverage failure can
         # hide a contradictory kgrid/shift behind a generic symmetry error.
         self.kirr_fullids = self._match_file_wedge_rows(wfn)
 
-        # ``None`` for the retired parent map: the parameter stays in the
-        # signature for older callers, and the method has discarded its
-        # argument since the ``del kpoint_map`` at the top of its body.
+        # ``None`` for the retired parent map (kept in signature for callers).
         self.irr_idx_k, self.sym_idx_k = self.find_symmetry_ops_simple(
             wfn, None, self.unfolded_kpts)
-
 
         self.nk_tot = int(self.unfolded_kpts.shape[0])
         self.nk_red = int(wfn.nkpts)
 
-        # ``kirr_fullids[i]`` is the row of ``unfolded_kpts`` that IS the
-        # WFN file's irreducible k-point ``i``.  Every consumer states that
-        # contract in those words — ``gw_output.write_results`` ("the full-BZ
-        # index of IBZ point i", and it subsets every eqp{0,1}.dat column with
-        # it), ``qp_wfn``'s own dataset note, ``eqp_bgw``'s wedge subset — and
-        # the two properties they lean on are that
-        # ``unfolded_kpts[kirr_fullids]`` reproduces ``wfn.kpoints`` exactly
-        # and that ``sym_idx_k[kirr_fullids]`` is the identity, so a row taken
-        # here is the STORED wavefunction rather than a rotated or
-        # time-reversed image of it.
-        #
-        # THE ROW IS NOW FOUND BY MATCHING k ITSELF, not by reading the star
-        # labels, and that is the whole of the 2026-08-08 fix.  What stood
-        # here before was "the first full-BZ row carrying irreducible label
-        # ``i``", taken out of ``irr_idx_k``, with an identity fallback
-        # ``kirr_fullids[i] = i`` for any label no row carries.  Both halves
-        # are unsound.
-        #
-        # ``irr_idx_k`` is under no obligation to use every label.  It comes
-        # from ``find_symmetry_ops_simple``, whose op-selection policy is
-        # register-don't-touch (survey §8.1): the inner loop carries no
-        # ``break``, so a full-BZ row reachable from more than one entry of
-        # ``wfn.kpoints`` is labelled with the HIGHEST such entry, and the
-        # lower ones are left with no members at all.  A WFN's k-list is
-        # reduced by whatever code wrote the file and not by this class, so
-        # two stored entries lying in one orbit is ordinary rather than
-        # exotic, and every deck where it happens has orphaned labels.  For
-        # an orphaned label the fallback then wrote ``i`` — an unrelated
-        # full-BZ row — and said nothing about it.
-        #
-        # MEASURED on the four in-tree decks at bc37b4d3, which is why this
-        # is not a cosmetic change.  ``gnppm_debug`` and ``bispinor_debug``
-        # (9 k, ntran 2, stored IBZ list equal to the full grid) produced
-        # ``[0, 1, 1, 3, 4, 5, 3, 5, 4]`` where the answer is ``[0..8]``:
-        # four rows name a k a third of a reciprocal lattice vector away
-        # from the one they claim, three pairs of rows collide, and IBZ
-        # k 2, 6, 7 and 8 are never emitted at all.  ``cohsex_debug``
-        # produced ``[0, 1, 1, 4]`` for ``[0, 1, 2, 4]``.
-        # ``si_cohsex_debug`` came out right by luck: with 48 operations its
-        # eight stars are disjoint, no label is orphaned, and each star's
-        # first member happens to be the stored k.  An eqp{0,1}.dat written
-        # through the broken list carries duplicated and mislabelled wedge
-        # rows while the full-BZ arrays behind it are perfectly correct,
-        # which is the shape of defect that survives every norm, degeneracy
-        # and electron-count check downstream of it.
-        #
-        # The match is exact rather than nearest-neighbour.  ``unfolded_kpts``
-        # is the uniform grid this class generates from ``wfn.kgrid`` and
-        # ``wfn.shift``, so a stored IBZ point that is not ON it means the
-        # file's metadata disagrees with its own k-list; there is no useful
-        # row to return in that case and it raises instead of guessing.  The
-        # tolerance is ``find_symmetry_ops_simple``'s 1e-6, the same number
-        # the star map two lines up was built with.
-        # useful maps:
-        # k (full zone) to kbar 
-        # k,q (both full zone) to k-q (full zone)
-
-        # Get rotation matrices and their spinor representations
+        # ``kirr_fullids[i]`` is the exact full-BZ row matching ``wfn.kpoints[i]``
+        # (matched directly by k, not via ``irr_idx_k`` star labels which may orphan
+        # duplicate-orbit stored rows). Raises if any stored IBZ k is off-grid.
         self.R_grid = np.rint(self.sym_matrices).astype(np.int32)
         self.Rinv_grid = np.rint(np.linalg.inv(self.R_grid)).astype(np.int32)
 
-
-        # ``R_cart`` covers the full ``2·ntran``-row sym_mats_k (kept for
-        # any caller that needs cartesian-frame rotations e.g. for current
-        # density / transverse channels). ``U_spinor`` is restricted to the
-        # SPATIAL half: the TRS-row spinor is ``iσ_y · conj(U_spinor[s])``
-        # (computed inside ``unfold_psi`` and similar consumers). Before
-        # 2026-05-14 this array was length 2·ntran with the TRS half
-        # computed wrong by ``get_spinor_rotations(-S_spatial)``'s
-        # det<0→-R flip; restricting to length ntran here makes the bug
-        # unreachable by construction. See ``reports/trs_sym_audit_2026-05-14``
-        # Site #6 for the per-element derivation.
+        # ``R_cart`` covers all 2*ntran rows; ``U_spinor`` is spatial-only (ntran),
+        # with TRS spinor rows formed as i*sigma_y * conj(U_spinor[s]).
         self.R_cart = _operator_tables.R_cart
         self.U_spinor = _operator_tables.U_spinor
 
@@ -2925,15 +2853,6 @@ class SymMaps:
         # the q_irr_kgrid_int row ordering).
         _, first_occ = np.unique(irr_idx_q, return_index=True)
         self.q_irr_full_idx = np.sort(first_occ).astype(np.int32)
-
-
-
-    def get_qpt_id_from_kkp(self, kidx, kpidx):
-        # meant to return the unique q idx of kp-k, so that sym.all_unfolded_qpts[qpt_id] = kp-k
-        kpminkvec = self.kvecs_asints[kpidx] - self.kvecs_asints[kidx]
-        return np.where(np.all(self.all_unfolded_qpts == kpminkvec, axis=1))[0][0]
-
-        
 
     @staticmethod
     def _wrap_to_bz(kpts):
@@ -2979,10 +2898,6 @@ class SymMaps:
 
         kpts_mesh = np.meshgrid(kx, ky, kz, indexing='ij')
         return self._wrap_to_bz(np.stack([k.flatten() for k in kpts_mesh]).T)
-
-    def create_kpoint_symmetry_map(self, wfn):
-        """The full-grid k-point list; see docs/architecture/symmetry_register.md."""
-        return self._generate_uniform_full_kpoints(wfn)
 
     def find_symmetry_ops_simple(self, wfn, kpoint_map, full_kpts):
         del kpoint_map  # kept in signature for compatibility with older callers
@@ -3118,37 +3033,6 @@ class SymMaps:
                 failures.append(
                     f"sym {sym_idx}: atom {first_fail} maps to {transformed[first_fail].tolist()} "
                     "with no unique same-species match"
-                )
-
-        return failures
-
-    def validate_kgrid_unfolding(self, wfn, tol=1e-6):
-        """Return a list of failures for full-grid k-point unfolding."""
-        failures = []
-        full_grid = self._generate_uniform_full_kpoints(wfn)
-        if full_grid.shape != self.unfolded_kpts.shape:
-            return [
-                f"full-grid size mismatch: generated {full_grid.shape[0]} points, "
-                f"SymMaps has {self.unfolded_kpts.shape[0]}"
-            ]
-
-        for ik, k_full in enumerate(full_grid):
-            metric = np.max(np.abs(self._periodic_delta(self.unfolded_kpts, k_full)), axis=1)
-            ik_full = int(np.argmin(metric))
-            if metric[ik_full] > tol:
-                failures.append(
-                    f"uniform-grid point {ik} {k_full.tolist()} missing from SymMaps.unfolded_kpts"
-                )
-                continue
-
-            ik_irr = int(self.irr_idx_k[ik_full])
-            sym_idx = int(self.sym_idx_k[ik_full])
-            sym_krep = np.asarray(self.sym_mats_k[sym_idx], dtype=np.int32)
-            kg0 = self.get_umklapp_vector(wfn, ik_full, sym_idx, ik_irr, sym_krep)
-            mapped = sym_krep @ np.asarray(wfn.kpoints[ik_irr], dtype=np.float64) + kg0
-            if np.max(np.abs(mapped - self.unfolded_kpts[ik_full])) > tol:
-                failures.append(
-                    f"ik_full={ik_full}: S*k_irr + kg0 does not reproduce full k-point"
                 )
 
         return failures
@@ -3343,16 +3227,6 @@ class SymMaps:
             spinor_matrices[isym] = spinor
         
         return spinor_matrices
-
-    def get_kminusq_map(self, wfn, full_kpts):
-        """Create mapping between k and k-q points in the full k-point grid; see docs/architecture/symmetry_register.md."""
-        return self._get_kminusq_index_map(
-            full_kpts, np.asarray(wfn.kpoints), name="reduced q grid")
-
-    def get_kminusqfull_map(self, wfn, full_kpts):
-        del wfn
-        return self._get_kminusq_index_map(
-            full_kpts, full_kpts, name="full q grid")
 
     @staticmethod
     def _get_kminusq_index_map(full_kpts, qpts, *, name):

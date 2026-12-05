@@ -885,8 +885,7 @@ def leading_eigenvectors_above(perp, top, cutoff, *, real, eigh_plan, column_ext
     if top_agreed is None or agreed is None:
         raise ValueError("GATE spectral_cut_agreement: leading_eigenvectors_above needs "
                          "mesh-replicated spectra (an eigh on the plan's mesh)")
-    b, m = int(perp.shape[0]), int(perp.shape[-1])
-    full_dev, closed_dev, word = _partner_cut_program(
+    closed_dev, word = _partner_cut_program(
         eigh_plan.mesh, tuple(agreed.shape), float(cutoff) ** 2, float(multiplet_tol),
         int(real), None if real_rows is None else int(real_rows))(top_agreed, agreed)
     word = np.asarray(word)        # [counts..., nonfinite top, nonfinite perp, perp above top]
@@ -904,32 +903,23 @@ def leading_eigenvectors_above(perp, top, cutoff, *, real, eigh_plan, column_ext
         _refuse_nonfinite_spectrum(perp, read.host(), mesh=eigh_plan.mesh,
                                    what="leading eigenvalue spectra")
     counts = tuple(int(v) for v in word[:-3])
-    full = tuple(m if real_rows is None or i < real_rows else 0 for i in range(b))
-
     if max(counts) == 0:
         return None, counts
-    # The two selects of the host sequence, on the same carriers: perp's full
-    # leading set, then the retained prefix of it.
-    directions, _ = _retained_columns(q, read, full, mesh=eigh_plan.mesh,
-                                      column_extent=column_extent, layout=layout,
-                                      device_counts=full_dev)
-    kept, _ = _retained_columns(directions, read, counts, mesh=eigh_plan.mesh,
-                                column_extent=column_extent,
-                                layout=_direction_output_layout(directions, eigh_plan.mesh),
-                                descending=True, device_counts=closed_dev)
+    kept, _ = _retained_columns(q, read, counts, mesh=eigh_plan.mesh,
+                                column_extent=column_extent, layout=layout,
+                                device_counts=closed_dev)
     return kept, counts
 
 
 @lru_cache(maxsize=16)
 def _partner_cut_program(mesh, shape, threshold, tolerance, real, real_rows):
-    """``(full, closed, word)`` of :func:`leading_eigenvectors_above` from the two agreed spectra.
+    """``(closed, word)`` of :func:`leading_eigenvectors_above` from the two agreed spectra.
 
-    ``full`` the leading set's counts (m per real row), ``closed`` the retained
-    counts, ``word`` = ``[closed..., nonfinite top rows, nonfinite perp rows,
-    real rows whose perp lies above top]`` (the premise of the check cut).
-    ``threshold`` is ``cutoff**2`` (a host float, as the host product used it).
+    ``closed`` the retained counts, ``word`` = ``[closed..., nonfinite top rows,
+    nonfinite perp rows, real rows whose perp lies above top]`` (the premise of
+    the check cut). ``threshold`` is ``cutoff**2``.
     """
-    b, m = shape
+    b = shape[0]
 
     def program(top, agreed):
         rows = agreed[..., ::-1]
@@ -941,13 +931,27 @@ def _partner_cut_program(mesh, shape, threshold, tolerance, real, real_rows):
         if real_rows is not None:
             closed = jnp.where(index < real_rows, closed, 0)
         closed = closed.astype(jnp.int64)
-        full = jnp.where(index < (b if real_rows is None else real_rows), m, 0).astype(jnp.int64)
         above = (index < real) & (agreed[..., -1] > top[..., -1] * (1.0 + PARTNER_COVER_SLACK))
         word = jnp.concatenate([closed, _nonfinite_rows(top), _nonfinite_rows(agreed),
                                 jnp.any(above)[None].astype(jnp.int64)])
-        return full, closed, word
+        return closed, word
     replicated = NamedSharding(mesh, P())
-    return jax.jit(program, out_shardings=(replicated, replicated, replicated))
+    return jax.jit(program, out_shardings=(replicated, replicated))
+
+
+@lru_cache(maxsize=16)
+def _hermitian_check_kernel(mesh, ndim):
+    """One fused device check: every matrix in W is finite and Hermitian within tol."""
+    face = NamedSharding(mesh, _layout_spec("face", ndim))
+
+    @jax.jit(out_shardings=NamedSharding(mesh, P()))
+    def check(w, tol):
+        adj = jax.lax.with_sharding_constraint(jnp.conj(jnp.swapaxes(w, -1, -2)), face)
+        defect = jnp.max(jnp.abs(w - adj), axis=(-2, -1))
+        scale = jnp.max(jnp.abs(w), axis=(-2, -1))
+        return jnp.all(jnp.isfinite(scale) & (defect <= tol * scale))
+
+    return check
 
 
 def _leading_eigh(W, eigh_plan, layout, real_rows, cut=None):
@@ -959,18 +963,11 @@ def _leading_eigh(W, eigh_plan, layout, real_rows, cut=None):
     if layout == 'batch':
         from distrib_la._batch_reshard import batch_layout_eigh_call
         return batch_layout_eigh_call("checked_eigh", eigh_plan.mesh, W, real_rows=real_rows)
-    # Checked once on the faces, before either route: a non-Hermitian W
-    # is the caller's, refused by name, never a solver failure to retry.
-    # A distributed solver never owns complete local rows; checking
-    # arbitrary off-diagonal faces still requires peer communication.
-    # W - W^H = 2 (W - Herm W), with Herm W kept on W's faces (blocks.hermitian_part):
-    # an eager swapaxes difference of a face stack comes back replicated.
-    from distrib_la.blocks import hermitian_part
+    # Checked once on the faces in one fused jitted kernel + 1-byte D2H sync:
+    # a non-Hermitian W is the caller's, refused by name, never a solver failure to retry.
     from distrib_la.tolerance import roundoff_tol
-    defect = 2 * jnp.max(jnp.abs(W - hermitian_part(W)), axis=(-2, -1))
-    scale = jnp.max(jnp.abs(W), axis=(-2, -1))
-    tol = roundoff_tol(W.shape[-1], dtype=W.dtype)
-    if not bool(jnp.all(jnp.isfinite(scale) & (defect <= tol * scale))):
+    tol = float(roundoff_tol(W.shape[-1], dtype=W.dtype))
+    if not bool(_hermitian_check_kernel(eigh_plan.mesh, W.ndim)(W, tol)):
         raise ValueError("leading_eigenvectors requires finite Hermitian W")
     # One decision: Plan.batched runs the stack on the route it decides.
     checked = {} if cut is None else {"cut": cut}

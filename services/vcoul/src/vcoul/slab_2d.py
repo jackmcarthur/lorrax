@@ -2,26 +2,15 @@
 
   v_2D(q+G) = (8π/|q+G|²) · (1 − exp(−zc·|q‖+G‖|) cos((qz+Gz)·zc)),  zc = π/b_z
 
-:func:`~vcoul.minibz.sample_minibz_qpoints` already sets ``qz=0`` when
-``is_2d``; this module just supplies the formula.
-
-THE q→0 CELL AVERAGE HAS ONE OWNER (2026-09-01).  ``⟨v⟩`` and
-``⟨v/(1 − v qᵀSq)⟩`` at Γ are evaluated on the exact Wigner--Seitz
-Duffy--Gauss ladder issued by
-:func:`~vcoul.minibz.slab_minibz_photon_cubature` — the same provider
-receipt, the same nodes and the same weights the packed bispinor Γ
-completion (``gw.head_correction.complete_static_slab_photon_q0``)
-consumes, so the scalar route and the packed completion evaluate the same
-integral with the same rule.  The historical scrambled-Sobol draw is the
-named DEBUG rule ``sobol_debug``: it carries a ~0.1–0.2 % sampling error
-on the ``|q|`` cusp that is deterministic per seed and therefore invisible
-as noise (+5.72 meV per occupied state on MoS2 3×3, lane J claim 0586).
+``⟨v⟩`` and ``⟨v/(1 − v qᵀSq)⟩`` at Γ are evaluated on the exact Wigner--Seitz
+Duffy--Gauss ladder issued by :func:`~vcoul.minibz.slab_minibz_photon_cubature`
+— the same receipt, nodes, and weights consumed by the packed bispinor Γ
+completion (``gw.head_correction.complete_static_slab_photon_q0``).
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 import logging
-import warnings
 
 import jax
 import jax.numpy as jnp
@@ -29,21 +18,14 @@ import numpy as np
 
 from vcoul.base import SysDim, v_qG_single
 from vcoul.geometry import CoulombGeometry
-from vcoul.minibz import (_sample_q0_minibz_qpoints, minibz_average,
-                          minibz_inscribed_sphere_r2, minibz_voronoi_batches,
-                          slab_minibz_photon_cubature)
+from vcoul.minibz import (minibz_average, minibz_inscribed_sphere_r2,
+                          minibz_voronoi_batches, slab_minibz_photon_cubature)
 
-__all__ = ["Slab2D", "SlabQ0Certificate", "Q0_RULE_EXACT",
-           "Q0_RULE_SOBOL_DEBUG"]
+__all__ = ["Slab2D", "SlabQ0Certificate", "Q0_RULE_EXACT"]
 
-#: The production q→0 cell-average rule: the exact mini-lattice
-#: Wigner--Seitz polygon, Γ-to-edge Duffy triangulation, graded radial
-#: 16/24/32 Gauss--Legendre ladder. ONE owner, shared with the packed completion.
+#: The production q→0 cell-average rule: exact mini-lattice Wigner--Seitz
+#: polygon, Γ-to-edge Duffy triangulation, graded radial 16/24/32 Gauss ladder.
 Q0_RULE_EXACT = "wigner_seitz_polygon"
-#: DEBUG/DIAGNOSTIC ONLY: the historical scrambled-Sobol Voronoi draw.
-#: Reachable only by naming it; never a production rule.
-Q0_RULE_SOBOL_DEBUG = "sobol_debug"
-_Q0_RULES = (Q0_RULE_EXACT, Q0_RULE_SOBOL_DEBUG)
 
 # Same mixed absolute+relative budget the packed completion applies to its
 # own polygon ladder (``gw.head_correction``
@@ -70,22 +52,12 @@ class SlabQ0Certificate:
     final_error_ratio: float
 
 
-def _announce_q0_rule(line: str, *, warn: bool = False) -> None:
-    """Name the q→0 rule that answered, once per process.
-
-    The line is an INFO record on ``lorrax.vcoul``: the rank log of a LORRAX
-    driver run carries it, and a direct caller (a test, a tool) sees it through
-    the ``common.log`` fallback handler.  ``warn=True`` also
-    raises a ``RuntimeWarning``, which that boundary DOES route into the
-    driver's warning block — reserved for selecting the DEBUG rule, which
-    must never run unnoticed inside a production driver.
-    """
+def _announce_q0_rule(line: str) -> None:
+    """Name the q→0 rule that answered, once per process."""
     if line in _Q0_RULE_ANNOUNCED:
         return
     _Q0_RULE_ANNOUNCED.add(line)
     _LOG.info(line)
-    if warn:
-        warnings.warn(line, RuntimeWarning, stacklevel=3)
 
 
 class Slab2D:
@@ -104,9 +76,8 @@ class Slab2D:
                rule=Q0_RULE_EXACT, certificate_fn=None, ...)
         ``(⟨v⟩, ⟨v/(1 − v qᵀSq)⟩)`` over the Γ mini-BZ cell in BARE units
         (Ry·bohr³), evaluated on the exact Wigner–Seitz polygon cubature
-        (:func:`~vcoul.minibz.slab_minibz_photon_cubature`).  ``rule`` is
-        ``Q0_RULE_EXACT`` or the debug ``Q0_RULE_SOBOL_DEBUG``;
-        ``certificate_fn`` receives the :class:`SlabQ0Certificate`.
+        (:func:`~vcoul.minibz.slab_minibz_photon_cubature`).  ``rule`` must be
+        ``Q0_RULE_EXACT``; ``certificate_fn`` receives the :class:`SlabQ0Certificate`.
         ``analytic_sphere=True`` and ``static_kappa2`` refuse.
     q0_average_transverse_tensor(geometry, kgrid)
         The bare transverse head tensor on the same receipt.
@@ -235,66 +206,34 @@ class Slab2D:
     ):
         """``(⟨v⟩, ⟨v/(1 − v qᵀSq)⟩)`` over the Γ mini-BZ cell, bare units.
 
-        ONE OWNER.  ``rule`` is a named selection with no silent
-        alternative:
-
-        * ``"wigner_seitz_polygon"`` (default, PRODUCTION) — the exact
-          mini-lattice Wigner--Seitz polygon cubature issued by
-          :func:`~vcoul.minibz.slab_minibz_photon_cubature`.  The scalar
-          charge head and the packed bispinor Γ completion therefore
-          evaluate the same integral on the same nodes and weights.  The
-          16/24/32 ladder's last pair must converge under the mixed
-          absolute+relative budget or the call REFUSES; the certificate is
-          announced once per process.
-        * ``"sobol_debug"`` — DEBUG/DIAGNOSTIC ONLY, the historical
-          scrambled-Sobol Voronoi draw, kept so the superseded estimator
-          stays reproducible.  ``nsamples``/``method``/``qmc_reps`` and
-          ``analytic_sphere`` are ITS dials and have no meaning under the
-          production rule, which is exact and takes no order knob.  It
-          announces itself on stdout.
-
-        ``analytic_sphere`` is the deck's ``head_minibz_average`` key.  For
-        the slab it only ever widened the Sobol draw's Voronoi fold
-        (``nmax`` 1→3); the exact rule integrates the Wigner--Seitz cell
-        itself, so there is no fold to widen and the key is REFUSED rather
-        than silently ignored.
-
-        ``epshead`` (no ``S_cart``) keeps the historical Ismail--Beigi
-        gamma model for ``wcoul0``, now evaluated on the same exact nodes.
+        Evaluated on the exact mini-lattice Wigner--Seitz polygon cubature
+        issued by :func:`~vcoul.minibz.slab_minibz_photon_cubature`
+        (``rule=Q0_RULE_EXACT``).  ``nsamples``/``method``/``qmc_reps`` are
+        accepted for API parity with :class:`Bulk3D` and ignored.
+        ``analytic_sphere=True`` refuses (2D has no Baldereschi sphere).
+        ``epshead`` (no ``S_cart``) keeps the Ismail--Beigi gamma model on the
+        same exact nodes.
         """
+        del nsamples, method, qmc_reps
         if static_kappa2 is not None:
             raise NotImplementedError(
                 "static_kappa2 is the 3D Thomas-Fermi model; the 2D metallic "
                 "q->0 form requires its separate |q| kernel")
-        if rule not in _Q0_RULES:
+        if rule != Q0_RULE_EXACT:
             raise ValueError(
                 "GATE slab_q0_rule_unknown: the slab q->0 cell average has "
-                f"one production rule and one debug rule; got rule={rule!r}, "
-                f"want one of {_Q0_RULES!r}.  Fix: drop the argument to take "
-                f"{Q0_RULE_EXACT!r}.  doc: docs/services/vcoul.md.")
-        if rule == Q0_RULE_SOBOL_DEBUG:
-            _announce_q0_rule(
-                "[vcoul] q0_average rule = sobol_debug (DEBUG): scrambled-"
-                f"Sobol Voronoi draw, nsamples={nsamples}, method={method!r}, "
-                f"qmc_reps={qmc_reps}, analytic_sphere={bool(analytic_sphere)}."
-                "  This is NOT the production rule; it carries a ~0.1-0.2 % "
-                "sampling error on the |q| cusp (claim 0586).  Production is "
-                f"rule={Q0_RULE_EXACT!r}.", warn=True)
-            return self._q0_average_sobol_debug(
-                geometry, kgrid, S_cart=S_cart, epshead=epshead,
-                nsamples=nsamples, method=method, qmc_reps=qmc_reps,
-                analytic_sphere=analytic_sphere)
+                f"one rule; got rule={rule!r}, want {Q0_RULE_EXACT!r}.  "
+                f"Fix: drop the argument to take {Q0_RULE_EXACT!r}.  "
+                "doc: docs/services/vcoul.md.")
         if analytic_sphere:
             raise ValueError(
                 "GATE slab_q0_analytic_sphere_unavailable: "
-                "head_minibz_average/analytic_sphere widened the Sobol "
-                "draw's Voronoi fold; got analytic_sphere=True, want False. "
-                f"The production rule {Q0_RULE_EXACT!r} integrates the exact "
-                "Wigner-Seitz cell, so there is no fold to widen and no "
+                "head_minibz_average/analytic_sphere is unsupported for slabs; "
+                f"got analytic_sphere=True, want False.  The rule {Q0_RULE_EXACT!r} "
+                "integrates the exact Wigner-Seitz cell, and there is no "
                 "Baldereschi-Tosatti sphere in 2D (the slab head is a |q| "
                 "cusp, not a 1/q^2 pole).  Fix: unset head_minibz_average on "
-                f"a sys_dim=2 deck, or ask for rule={Q0_RULE_SOBOL_DEBUG!r} "
-                "explicitly.  doc: docs/services/vcoul.md.")
+                "a sys_dim=2 deck.  doc: docs/services/vcoul.md.")
         return self._q0_average_wigner_seitz(
             geometry, kgrid, S_cart=S_cart, epshead=epshead,
             certificate_fn=certificate_fn)
@@ -437,75 +376,6 @@ class Slab2D:
         wq = vc_q / (1.0 + vc_q * (kxy * kxy) * gamma)
         return complex(
             8.0 * np.pi * float(np.sum(weight * wq) / np.sum(weight)))
-
-    def _q0_average_sobol_debug(
-        self, geometry: CoulombGeometry, kgrid, *,
-        S_cart, epshead, nsamples: int, method: str, qmc_reps: int,
-        analytic_sphere: bool,
-    ):
-        """DEBUG RULE ONLY — the superseded scrambled-Sobol Voronoi draw.
-
-        Byte-for-byte the estimator that shipped before 2026-09-01, kept so
-        the superseded numbers stay reproducible (claim 0586 measured it
-        against the exact rule).  It has NO production caller; see the
-        module docstring for why.
-        """
-        nkx, nky, nkz = (int(s) for s in kgrid)
-        bvec = jnp.asarray(geometry.bvec, dtype=jnp.float64)
-        self.truncation_half_height(geometry)  # orientation refusal
-        zc = jnp.pi / bvec[2, 2]  # retain the incumbent device arithmetic
-
-        # 2D head is a |Q| cusp, not a 1/q² pole → no analytic sphere term;
-        # the flag only widens the Voronoi fold (nmax 1→3, BGW ncell=3).
-        # Default (flag off) keeps nmax=1 → bit-identical.
-        batches = _sample_q0_minibz_qpoints(
-            geometry, (nkx, nky, nkz), nsamples=nsamples, method=method,
-            qmc_reps=qmc_reps, analytic_sphere=analytic_sphere, is_2d=True,
-        )
-        # Sobol path uses the per-rep formula with the *cosine* term included
-        # (since rq.z is exactly zero by construction, cos(qz·zc) == 1, but
-        # we mirror the historical 8π form for bit-identity with prior runs).
-        # Uniform fallback uses the 4π form below.
-        # In practice: Sobol uses the explicit formula in the historical
-        # code; we replicate it.
-        def _vq_sobol(rq):
-            denom = jnp.einsum("ij,ij->i", rq, rq)
-            base = 8.0 * jnp.pi / denom
-            kxy = jnp.linalg.norm(rq[:, :2], axis=1)
-            # rq[:, 2] is already 0 → cos(...) is 1 numerically, kept for
-            # explicitness against prior bit-identical reference output.
-            f2d = 1.0 - jnp.exp(-zc * kxy) * jnp.cos(rq[:, 2] * zc)
-            return base * f2d
-
-        means = [jnp.mean(_vq_sobol(rq)) for rq in batches]
-        vc0_mean = jnp.mean(jnp.stack(means))
-
-        if S_cart is not None:
-            S = jnp.asarray(S_cart, dtype=jnp.complex128)
-            wmeans = []
-            for rq in batches:
-                vq = _vq_sobol(rq).astype(jnp.complex128)
-                qSq = jnp.einsum('qi,ij,qj->q', rq, S, rq)
-                wmeans.append(jnp.mean(vq / (1.0 - vq * qSq)))
-            wcoul0 = jnp.mean(jnp.stack(wmeans))
-            return vc0_mean.astype(jnp.complex128), wcoul0.astype(jnp.complex128)
-
-        # 2D Ismail-Beigi gamma fallback (epshead-driven, isotropic).
-        q0_crys = jnp.asarray((0.001, 0.0, 0.0), dtype=jnp.float64)
-        q0_cart = q0_crys @ bvec
-        q0len = jnp.linalg.norm(q0_cart)
-        vc_q0 = (1.0 - jnp.exp(-q0len * zc)) / jnp.where(
-            q0len > 0, q0len * q0len, 1.0)
-        eps_real = jnp.asarray(jnp.real(epshead), dtype=jnp.float64)
-        gamma = (1.0 / eps_real - 1.0) / jnp.where(
-            vc_q0 > 0, (q0len * q0len) * vc_q0, 1.0)
-        # Build w(q) on the same Sobol points (qz=0 shell)
-        rq_last = batches[-1]
-        kxy = jnp.linalg.norm(rq_last[:, :2], axis=1)
-        vc_q = (1.0 - jnp.exp(-kxy * zc)) / (kxy * kxy)
-        wq = vc_q / (1.0 + vc_q * (kxy * kxy) * gamma)
-        wcoul0 = 8.0 * jnp.pi * jnp.mean(wq)
-        return vc0_mean.astype(jnp.complex128), wcoul0.astype(jnp.complex128)
 
     def q0_average_transverse_tensor(
         self, geometry: CoulombGeometry, kgrid, *,
