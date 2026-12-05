@@ -1710,6 +1710,10 @@ def _integrate_sigma_batches(
         scalar_subtile = tau_kernel_factory is None
         subtile_faces = ((psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn)
                          if scalar_subtile else None)
+        if subtile_faces is not None:
+            # Overlap Green operand placement XLA compile with sweep/window setup.
+            from gw.subtile_stream import _compiled_green_placement
+            _compiled_green_placement(mesh_xy, "axis", subtile_faces, ahead=True)
         if synthesis and tau_kernel_factory is not None:
             # Photon sectors retain their own existing axis-layout contract.
             from gw.subtile_stream import green_operand_program

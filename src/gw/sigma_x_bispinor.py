@@ -172,14 +172,15 @@ def transverse_exchange_occupations(Gij, meta, slices, *, print_fn=None):
     if n_skip == 0:
         return Gij
     import jax
-    nb = int(Gij.shape[-1])
+    nb = int(Gij.shape[1])
     if not 0 < n_skip < nb:
         raise ValueError(
             "GATE bispinor_transverse_exchange_skip_bands: "
             f"got {n_skip}; want a count in (0, {nb}), the Sigma window's "
             "band count")
-    keep = np.ones((1, nb, 1), dtype=np.float64)
-    keep[:, :n_skip, :] = 0.0
+    keep_shape = (1, nb) + (1,) * (int(Gij.ndim) - 2)
+    keep = np.ones(keep_shape, dtype=np.float64)
+    keep[:, :n_skip] = 0.0
     if print_fn is not None:
         print_fn(f"  Sigma^B: occupied sum without Sigma-window bands "
                  f"[0, {n_skip}) = global bands [{int(slices.b0)}, "

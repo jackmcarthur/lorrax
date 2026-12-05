@@ -14,7 +14,7 @@ from scipy.special import stdtrit
 
 from .targets import (RESPONSE_MAX_KAPPA, RESPONSE_NODE_CAPACITY,
                       RESPONSE_RULE_CAPACITY)
-from .uniform_rule import _map_rows, _pinned_blas_threads
+from .uniform_rule import _cexp, _map_rows, _pinned_blas_threads
 
 _RESPONSE_MAX_KAPPA = RESPONSE_MAX_KAPPA
 # A group's pencil geometry is abandoned after this many more exponentials
@@ -23,49 +23,97 @@ _RESPONSE_MAX_KAPPA = RESPONSE_MAX_KAPPA
 _STAGNATION_NODES = 24
 
 
-def _project(lo, hi, pole, times, decay_rate=0.):
+def _eval_basis_d(d, times, origin, decay_rate):
+    """Evaluate ``(exp(damp - (d-origin)*times), exp(damp))`` via row-blocked SIMD ``_cexp``."""
+    damp = np.minimum(decay_rate * d, 0.)
+    a = np.empty((d.size, times.size), np.complex128)
+
+    def fill(i, j):
+        a[i:j] = _cexp(damp[i:j, None] - (d[i:j, None] - origin) * times)
+
+    _map_rows(fill, d.size, times.size)
+    return a, np.exp(damp)
+
+
+def _project(lo, hi, pole, times, decay_rate=0., *, shared=None, tol=None, max_kappa=None):
     eta = abs(pole.imag)
     span, zp = (hi-lo)/eta, (pole-lo)/eta
-    # Fit rows: 1400 Chebyshev points, or two per node above 700 nodes.  A
-    # closed-form set of ~1640 nodes (ZnO crossing window) is nearly square on
-    # 1400 + 500 rows and oscillates between them; n <= 700 is unchanged, bitwise.
-    ncheb = max(1400, 2*np.size(times))
-    x = np.unique(np.r_[0., span,
-        span/2*(1-np.cos(np.pi*(np.arange(ncheb)+.5)/ncheb)),
-        zp.real+np.linspace(-5, 5, 500)])
-    x = x[(x >= 0) & (x <= span)]
-    f = 1/(x-zp)
     origin = 0. if decay_rate else lo
-    def basis(xx):
-        # Row blocks on the service's pool: each row is the same elementwise
-        # arithmetic as the whole-matrix expression, so the same bytes.
-        d = lo + eta*xx
-        damp = np.minimum(decay_rate*d, 0.)
-        a = np.empty((d.size, times.size), np.complex128)
-        def fill(i, j):
-            a[i:j] = np.exp(damp[i:j, None] - (d[i:j, None]-origin)*times)
-        _map_rows(fill, d.size, times.size)
-        return a, np.exp(damp)
-    a, weight = basis(x)
-    a = a/abs(f[:, None])
+    ncheb = max(1400, 2*np.size(times))
+
+    # Precompute the pole-independent Chebyshev grid and its exponential basis
+    # ONCE per candidate ``times`` across all poles of the group.
+    if shared is not None and "cheb" in shared:
+        d_cheb, a_cheb, w_cheb = shared["cheb"]
+    else:
+        d_cheb = np.unique(np.r_[
+            lo, hi,
+            lo + 0.5*(hi - lo)*(1.0 - np.cos(np.pi*(np.arange(ncheb) + 0.5)/ncheb)),
+        ])
+        a_cheb, w_cheb = _eval_basis_d(d_cheb, times, origin, decay_rate)
+        if shared is not None:
+            shared["cheb"] = (d_cheb, a_cheb, w_cheb)
+
+    d_loc = pole.real + eta * np.linspace(-5.0, 5.0, 500)
+    d_loc = d_loc[(d_loc >= lo) & (d_loc <= hi)]
+    if d_loc.size:
+        a_loc, w_loc = _eval_basis_d(d_loc, times, origin, decay_rate)
+        d_all = np.concatenate((d_cheb, d_loc))
+        _, keep = np.unique(d_all, return_index=True)
+        d_x = d_all[keep]
+        a_raw = np.vstack((a_cheb, a_loc))[keep]
+        weight = np.concatenate((w_cheb, w_loc))[keep]
+    else:
+        d_x, a_raw, weight = d_cheb, a_cheb, w_cheb
+
+    x = (d_x - lo) / eta
+    f = 1.0 / (x - zp)
+    inv_abs_f = 1.0 / np.abs(f)
+    a = a_raw * inv_abs_f[:, None]
     scale = la.norm(a, axis=0)
     if np.any(scale == 0) or not np.isfinite(scale).all():
         return None
-    coeff = la.lstsq(a/scale, weight[:, None]*np.column_stack((f, f*f))/abs(f[:, None]),
-                    cond=1e-14, lapack_driver='gelsd', check_finite=False)[0]/scale[:, None]
-    probe = np.unique(np.r_[x, np.linspace(0, span, 2501)])
-    error = np.zeros(2)
-    # One row-blocked basis for the whole probe; the products stay on the
-    # same 16 row chunks as before (a chunk of rows is a contiguous view).
-    a, weight = basis(probe)
+    a_scaled = a / scale
+    rhs = (weight * inv_abs_f)[:, None] * np.column_stack((f, f * f))
+    # Fast QR + solve_triangular when well-conditioned; gelsd SVD fallback otherwise.
+    q, r = la.qr(a_scaled, mode="economic", check_finite=False)
+    diag_r = np.abs(np.diag(r))
+    if diag_r.size and diag_r.max() > 0.0 and diag_r.min() > 1e-12 * diag_r.max():
+        coeff = la.solve_triangular(r, q.conj().T @ rhs, check_finite=False) / scale[:, None]
+    else:
+        coeff = la.lstsq(a_scaled, rhs, cond=1e-14, lapack_driver='gelsd',
+                         check_finite=False)[0] / scale[:, None]
+
+    mass = np.sum(np.abs(coeff), axis=0)
+    # Check x-grid residual first: x is a subset of probe, so error_probe >= err_x.
+    # Skipping the 2501-pt probe on rejected candidates saves ~70% of exp() work.
+    err_x = np.max(np.abs(a_raw @ coeff - weight[:, None] * np.column_stack((f, f * f))), axis=0)
+    if tol is not None:
+        s_err_x = float(np.max(err_x * [1.0, pole.imag / (2.0 * abs(pole))]))
+        if not (s_err_x <= tol) or not np.isfinite(mass).all() or (
+                max_kappa is not None and mass[0] > max_kappa):
+            return coeff / np.array([eta, eta * eta]), err_x, mass
+
+    # Precompute the pole-independent 2501-pt uniform probe basis ONCE per candidate ``times``.
+    if shared is not None and "unif" in shared:
+        d_unif, a_unif, w_unif = shared["unif"]
+    else:
+        d_unif = np.linspace(lo, hi, 2501)
+        a_unif, w_unif = _eval_basis_d(d_unif, times, origin, decay_rate)
+        if shared is not None:
+            shared["unif"] = (d_unif, a_unif, w_unif)
+
+    error = err_x.copy()
     start = 0
-    for xx in np.array_split(probe, 16):
-        stop = start + xx.size
-        exact = 1/(xx-zp)
-        error = np.maximum(error, np.max(abs(a[start:stop]@coeff
-                       - weight[start:stop, None]*np.column_stack((exact, exact*exact))), axis=0))
+    for dd in np.array_split(d_unif, 16):
+        stop = start + dd.size
+        exact = 1.0 / ((dd - lo) / eta - zp)
+        error = np.maximum(
+            error,
+            np.max(np.abs(a_unif[start:stop] @ coeff
+                          - w_unif[start:stop, None] * np.column_stack((exact, exact * exact))),
+                   axis=0))
         start = stop
-    mass = np.sum(abs(coeff), axis=0)
     return coeff / np.array([eta, eta*eta]), error, mass
 
 
@@ -101,9 +149,11 @@ def _fits_mass(lo, hi, poles, times, tol, decay_rate, order=None, max_kappa=_RES
     order = list(range(len(poles))) if order is None else order
     fits = [None]*len(poles)
     worst = 0.
+    shared = {}
     for position, index in enumerate(list(order)):
         pole = poles[index]
-        fit = _project(lo, hi, pole, times, decay_rate)
+        fit = _project(lo, hi, pole, times, decay_rate,
+                       shared=shared, tol=tol, max_kappa=max_kappa)
         error = np.inf if fit is None else float(np.max(fit[1]*[1., pole.imag/(2*abs(pole))]))
         mass_rejected = fit is not None and error <= tol and fit[2][0] > max_kappa
         if fit is None or not error <= tol or not np.isfinite(fit[2]).all() or mass_rejected:
@@ -230,22 +280,25 @@ def host_pencils(zps, size, columns, steps, rank=RESPONSE_RULE_CAPACITY):
     of the same pairs) may compute them anywhere; :func:`_shared_times` reads
     nothing else of a geometry. Host scipy at the pinned BLAS thread count.
     """
-    ids = np.arange(size)
-    for padding, step in steps:
-        base = -padding+(ids[:, None]+ids[None, :])*step
-        blocks, shifted = [], []
-        for zp in zps:
-            block = 1/(base[:, columns]-zp)
-            scale = 1/la.norm(block)
-            blocks.append(scale*block)
-            shifted.append(scale/(base[:, columns]+step-zp))
-        # The stack is size x (poles*size). Factor its tall adjoint once,
-        # H = R^H Q^H, and take the SVD of the small R^H: the same singular
-        # triplets as a direct SVD of the wide stack, at QR cost.
-        q, r = la.qr(np.hstack(blocks).conj().T, mode="economic", check_finite=False)
-        u, s, wh = la.svd(r.conj().T, check_finite=False)
-        r = min(int(rank), len(s))
-        yield s, u[:, :r].conj().T@(np.hstack(shifted)@q)@wh[:r].conj().T
+    from minimax.uniform_rule import _pinned_blas_threads
+    ids = np.arange(size, dtype=np.float64)
+    cols = np.asarray(columns, dtype=np.float64)
+    with _pinned_blas_threads():
+        for padding, step in steps:
+            base = -padding + (ids[:, None] + cols[None, :]) * step
+            blocks, shifted = [], []
+            for zp in zps:
+                block = 1 / (base - zp)
+                scale = 1 / la.norm(block)
+                blocks.append(scale * block)
+                shifted.append(scale / (base + step - zp))
+            # The stack is size x (poles*columns). Factor its tall adjoint once,
+            # H = R^H Q^H, and take the SVD of the small R^H: the same singular
+            # triplets as a direct SVD of the wide stack, at QR cost.
+            q, r = la.qr(np.hstack(blocks).conj().T, mode="economic", check_finite=False)
+            u, s, wh = la.svd(r.conj().T, check_finite=False)
+            r = min(int(rank), len(s))
+            yield s, u[:, :r].conj().T @ (np.hstack(shifted) @ q) @ wh[:r].conj().T
 
 
 #: The abandon test of a geometry's scan (:func:`_abandoned`). log10(sampled

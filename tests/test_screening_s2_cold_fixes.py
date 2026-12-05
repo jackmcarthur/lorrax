@@ -47,16 +47,19 @@ def test_bucketed_response_pencil_single_compile_and_exact_parity(mesh):
         pytest.skip("bucketed device pencils are disabled on ROCm")
 
     source = DevicePencils()
-    # Four distinct ragged shapes (like Spinor-Si) that all fall in (512, 2048).
+    # Moderate shapes (<= _HOST_PENCIL_MAX_SIZE = 768) run on host SciPy with 0 GPU compiles.
     spinor_shapes = [(300, 16, 114), (320, 24, 82), (290, 5, 269), (310, 11, 151)]
-    compiled = source.prepare(spinor_shapes)
-    assert compiled == 1, f"Expected 1 bucketed compile for 4 ragged shapes, got {compiled}"
+    assert source.prepare(spinor_shapes) == 0, "size <= 768 must use host SciPy (0 compiles)"
 
-    # Verify numerical accuracy against literal NumPy SVD on two distinct ragged shapes
-    # sharing a smaller bucket (512, 512).
+    # Four distinct ragged large shapes (> 768) collapse into ONE coarse GPU bucket (1536, 2048).
+    large_shapes = [(800, 10, 120), (1100, 12, 100), (1460, 8, 180), (950, 16, 90)]
+    compiled = source.prepare(large_shapes)
+    assert compiled == 1, f"Expected 1 bucketed compile for 4 large ragged shapes, got {compiled}"
+
+    # Verify numerical accuracy against literal NumPy SVD on moderate host-path shapes.
     rng = np.random.default_rng(2026)
     test_shapes = [(260, 4, 70), (280, 6, 55)]
-    assert source.prepare(test_shapes) == 1
+    assert source.prepare(test_shapes) == 0
     for f in source._ready.values():
         f.result()
 

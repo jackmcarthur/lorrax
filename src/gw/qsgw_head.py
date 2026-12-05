@@ -448,11 +448,12 @@ def head_band_block(operator, nb_head: int, *, mesh: Mesh, nb_outer: int):
     key = ("head_band_block", id(mesh), int(nb_head), tuple(operator.shape))
     kernel = _KERNEL_CACHE.get(key)
     if kernel is None:
-        keep = np.arange(storage) < int(nb_head)
-        mask = np.asarray(keep[:, None] & keep[None, :])
+        nb_h = int(nb_head)
 
         def block(x):
-            return jnp.where(mask, x[..., :storage, :storage],
+            keep = jnp.arange(storage) < nb_h
+            return jnp.where(keep[:, None] & keep[None, :],
+                             x[..., :storage, :storage],
                              jnp.zeros((), x.dtype))
         kernel = jax.jit(block, out_shardings=NamedSharding(
             mesh, P(*lead, "x", "y")))

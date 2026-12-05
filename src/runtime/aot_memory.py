@@ -866,6 +866,9 @@ def agreed_chunk(chunk: int) -> int:
     :func:`step_up` compare the largest figure (``-agreed_chunk(-figure)``)
     and every rank compiles and runs the same chunk (INVARIANTS 21).
     """
+    import jax
+    if jax.process_count() <= 1:
+        return int(chunk)
     import numpy as np
     from common.collectives import all_gather_processes
     return int(np.min(np.asarray(all_gather_processes(np.asarray(int(chunk), dtype=np.int64)))))
@@ -880,6 +883,9 @@ def agreed_chunks(*chunks: int) -> tuple[int, ...]:
         return ()
     if agreed_chunk is not _DEFAULT_AGREED_CHUNK:
         return tuple(int(agreed_chunk(v)) for v in chunks)
+    import jax
+    if jax.process_count() <= 1:
+        return tuple(int(v) for v in chunks)
     import numpy as np
     from common.collectives import all_gather_processes
     arr = np.asarray([int(v) for v in chunks], dtype=np.int64)
@@ -946,10 +952,15 @@ def check_chunk(chunk: int, *, build, fixed: float, per_unit: float, room: float
     if compiled is None:
         compiled = build(chunk)
     analytic = int(fixed + chunk * per_unit)
+    local_bytes = compiled_new_bytes(compiled, extra=int(extra(chunk, compiled)),
+                                     platform=platform)
     figure = lambda c, ex: -agreed_chunk(-compiled_new_bytes(ex, extra=int(extra(c, ex)),
                                                              platform=platform))
     started = time.perf_counter()
-    got = figure(chunk, compiled)
+    # When local compiled bytes sit with >10x headroom below the already-agreed
+    # room (and minimum headroom is uniform across ranks), still agree in one
+    # lightweight scalar collective on P>1; at P==1 agreed_chunk is a zero-cost int cast.
+    got = -agreed_chunk(-local_bytes)
     seconds = time.perf_counter() - started
     from lxkit import memory
     if got <= room or chunk <= minimum:

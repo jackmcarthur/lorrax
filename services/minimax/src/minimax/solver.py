@@ -132,31 +132,56 @@ def _imag_varpro_residual(s, x_grid, g, W_sqrt):
 
 
 def _imag_solve_once(s_init, x_grid, g, s_lo, s_hi, weights=None):
-    """One VarPro solve (scipy TRF)."""
+    """One VarPro solve (scipy TRF) with exact analytic Golub-Pereyra Jacobian."""
     M = len(x_grid)
     W_sqrt = np.sqrt(weights) if weights is not None else np.ones(M)
+    g_w = g * W_sqrt
+    cache = {}
+
+    def _eval(s):
+        key = s.tobytes()
+        if cache.get("key") == key:
+            return cache["val"]
+        t = np.exp(s)
+        Phi = np.exp(-np.outer(x_grid, t)) * W_sqrt[:, None]
+        U, sig, Vt = np.linalg.svd(Phi, full_matrices=False)
+        keep = sig > 1e-14 * max(sig[0], 1e-30)
+        sig_inv = np.divide(1.0, sig, out=np.zeros_like(sig), where=keep)
+        ut_g = U.T @ g_w
+        r = g_w - U @ ut_g
+        w_lin = Vt.T @ (sig_inv * ut_g)
+        val = (t, Phi, U, sig_inv, Vt, r, w_lin)
+        cache["key"] = key
+        cache["val"] = val
+        return val
+
+    def _fun(s):
+        return _eval(s)[5]
+
+    def _jac(s):
+        t, Phi, U, sig_inv, Vt, r, w_lin = _eval(s)
+        # dPhi[:, j] / ds_j = -(x_grid * t[j]) * Phi[:, j]
+        dPhi = -(x_grid[:, None] * Phi) * t[None, :]
+        # Golub-Pereyra VarPro Jacobian:
+        #   J[:, j] = -(I - U U^T)(dPhi[:, j] * w_j) - (U diag(sig_inv) Vt)[:, j] * (dPhi[:, j]^T r)
+        dPhi_w = dPhi * w_lin[None, :]
+        J1 = -(dPhi_w - U @ (U.T @ dPhi_w))
+        dPhi_r = dPhi.T @ r
+        pinv_t = (U * sig_inv[None, :]) @ Vt
+        J2 = -pinv_t * dPhi_r[None, :]
+        return J1 + J2
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         res = least_squares(
-            _imag_varpro_residual, s_init,
-            args=(x_grid, g, W_sqrt),
+            _fun, s_init, jac=_jac,
             method='trf',
             bounds=(np.full_like(s_init, s_lo), np.full_like(s_init, s_hi)),
             ftol=1e-14, xtol=1e-14, gtol=1e-14,
             max_nfev=200 * len(s_init),
         )
     s = res.x
-
-    t = np.exp(s)
-    Phi = np.exp(-np.outer(x_grid, t))
-    if weights is not None:
-        Phi_w = Phi * W_sqrt[:, None]
-        g_w = g * W_sqrt
-    else:
-        Phi_w = Phi
-        g_w = g
-    w = np.linalg.lstsq(Phi_w, g_w, rcond=None)[0]
+    _, _, _, _, _, _, w = _eval(s)
     return s, w
 
 

@@ -1030,6 +1030,201 @@ def _slab_to_host(a):
 	return gather_to_host(a)
 
 
+_STAR_SPREAD_KERNELS: dict = {}
+_DIRECT_SUM_KERNELS: dict = {}
+#: Maximum total payload bytes for the compact on-shell single-gather rank-0
+#: h5py fast path in :func:`write_sigma_omega_h5` (avoids 10+ collective SlabIO
+#: opens/drains for small payloads like Si 4^3).
+_COMPACT_ON_SHELL_H5_MAX_BYTES = 16 * 1024 * 1024
+
+
+def _band_sharded_2d_info(arr):
+	"""Return ``(mesh, spec)`` if ``arr`` is a 3D/4D ``jax.Array`` sharded on
+	trailing ``('x', 'y')`` with replicated leading axes, else ``None``."""
+	sh = getattr(arr, "sharding", None)
+	if sh is None or not hasattr(sh, "mesh") or not hasattr(sh, "spec"):
+		return None
+	spec = tuple(sh.spec)
+	ndim = int(getattr(arr, "ndim", 0))
+	if ndim not in (3, 4) or len(spec) != ndim:
+		return None
+	if spec[-2] != "x" or spec[-1] != "y":
+		return None
+	if any(s is not None for s in spec[:-2]):
+		return None
+	return sh.mesh, sh.spec
+
+
+def _get_star_spread_kernel(mesh, ndim: int, on_shell_pair: bool, n_keep: int):
+	"""Cached 2D ``shard_map`` star-spread reducer returning ``(raw, diag, sq_k, tr_k)``."""
+	key = (mesh, int(ndim), bool(on_shell_pair), int(n_keep))
+	fn = _STAR_SPREAD_KERNELS.get(key)
+	if fn is not None:
+		return fn
+	import jax
+	import jax.numpy as jnp
+	from jax import shard_map
+	from jax.sharding import NamedSharding, PartitionSpec as P
+	from lxkit import ordered_psum
+
+	arr_spec = P(None, None, "x", "y") if ndim == 4 else P(None, "x", "y")
+	rep = P()
+	rep1 = P(None)
+
+	def _local(v_loc, parent_k, conj_flag, compact_irr, w_idx):
+		if ndim == 4 and on_shell_pair:
+			nk = int(v_loc.shape[1])
+			mb_l, nb_l = int(v_loc.shape[2]), int(v_loc.shape[3])
+			get_k = lambda k: 0.5 * (v_loc[0, k] + v_loc[1, k])
+		elif ndim == 4:
+			m_loc = jax.lax.dynamic_index_in_dim(v_loc, w_idx, axis=0, keepdims=False)
+			nk = int(m_loc.shape[0])
+			mb_l, nb_l = int(m_loc.shape[1]), int(m_loc.shape[2])
+			get_k = lambda k: m_loc[k]
+		else:
+			nk = int(v_loc.shape[0])
+			mb_l, nb_l = int(v_loc.shape[1]), int(v_loc.shape[2])
+			get_k = lambda k: v_loc[k]
+
+		ix = jax.lax.axis_index("x")
+		iy = jax.lax.axis_index("y")
+		r0 = ix * mb_l
+		c0 = iy * nb_l
+		d_len = min(mb_l, nb_l)
+		t_idx = jnp.arange(d_len, dtype=jnp.int32)
+		g_idx = jnp.maximum(r0, c0) + t_idx
+		valid_d = g_idx < jnp.minimum(r0 + mb_l, c0 + nb_l)
+		ri = jnp.clip(g_idx - r0, 0, max(mb_l - 1, 0))
+		ci = jnp.clip(g_idx - c0, 0, max(nb_l - 1, 0))
+
+		def _k_body(k, state):
+			raw_acc, sq_arr, tr_arr, diag_arr = state
+			mk = get_k(k)
+			pk = parent_k[k]
+			mp = get_k(pk)
+			unf = jnp.where(conj_flag[k], jnp.conj(mp), mp)
+			raw_k = jnp.max(jnp.abs(mk - unf))
+			raw_acc = jnp.maximum(raw_acc, raw_k)
+			sq_k = jnp.sum(mk.real * mk.real + mk.imag * mk.imag)
+			dk = jnp.where(valid_d, mk[ri, ci], jnp.zeros((), dtype=mk.dtype))
+			tr_k = jnp.sum(dk)
+			return (
+				raw_acc,
+				sq_arr.at[k].set(sq_k),
+				tr_arr.at[k].set(tr_k),
+				diag_arr.at[k].set(dk.real),
+			)
+
+		init = (
+			jnp.asarray(0.0, dtype=jnp.float64),
+			jnp.zeros((nk,), dtype=jnp.float64),
+			jnp.zeros((nk,), dtype=v_loc.dtype),
+			jnp.zeros((nk, d_len), dtype=jnp.float64),
+		)
+		raw_loc, sq_loc, tr_loc, diag_real = jax.lax.fori_loop(0, nk, _k_body, init)
+
+		def _lab_body(lab, d_acc):
+			mem = compact_irr == lab
+			has_multi = jnp.sum(mem) >= 2
+			d_max = jnp.max(jnp.where(mem[:, None], diag_real, -jnp.inf), axis=0)
+			d_min = jnp.min(jnp.where(mem[:, None], diag_real, jnp.inf), axis=0)
+			spread = jnp.max(jnp.where(valid_d, d_max - d_min, 0.0))
+			return jnp.maximum(d_acc, jnp.where(has_multi, spread, 0.0))
+
+		diag_loc = jax.lax.fori_loop(
+			0, int(n_keep), _lab_body, jnp.asarray(0.0, dtype=jnp.float64))
+		raw = jax.lax.pmax(raw_loc, ("x", "y"))
+		diag = jax.lax.pmax(diag_loc, ("x", "y"))
+		sq_k = ordered_psum(sq_loc, ("x", "y"))
+		tr_k = ordered_psum(tr_loc, ("x", "y"))
+		return raw, diag, sq_k, tr_k
+
+	mapped = shard_map(
+		_local, mesh=mesh,
+		in_specs=(arr_spec, rep1, rep1, rep1, rep),
+		out_specs=(rep, rep, rep1, rep1),
+		check_vma=False)
+	fn = jax.jit(mapped, out_shardings=(
+		NamedSharding(mesh, rep), NamedSharding(mesh, rep),
+		NamedSharding(mesh, rep1), NamedSharding(mesh, rep1)))
+	_STAR_SPREAD_KERNELS[key] = fn
+	return fn
+
+
+def _sigma_star_spread_stats_sharded(
+	values, rows_to_keep, compact_irr, sym_idx_k, n_sym_spatial,
+	*, k_axis, omega_index, on_shell_pair, mesh,
+):
+	"""Zero-gather 2D ``shard_map`` star-spread statistics for ``P(..., 'x', 'y')`` arrays."""
+	import jax
+	from jax.sharding import NamedSharding, PartitionSpec as P
+	from common.collectives import device_put_process_local
+	from ffi import _services
+	_services.ensure_on_path()
+	import symmetry_maps
+
+	ndim = int(values.ndim)
+	if ndim == 4 and on_shell_pair:
+		omega_out = PAIR_HALF_SUM_SLICE
+		w_idx = 0
+	elif ndim == 4:
+		omega_out = int(values.shape[0] // 2 if omega_index is None else omega_index)
+		w_idx = omega_out
+	else:
+		omega_out = -1
+		w_idx = 0
+
+	if values.size == 0:
+		return {
+			"raw_ev": 0.0, "diag_ev": 0.0,
+			"frobenius_ev": 0.0, "trace_ev": 0.0,
+			"omega_index": int(omega_out),
+		}
+
+	rows_keep = np.asarray(rows_to_keep, dtype=np.int32)
+	compact = np.asarray(compact_irr, dtype=np.int32)
+	n_keep = int(rows_keep.size)
+	# Derive (parent_k, conj_flag) directly from symmetry_maps.star_broadcast
+	# so this sharded kernel shares the exact single source of truth for TRS rules.
+	probe = np.arange(n_keep, dtype=np.float64) + 1.0j
+	bc = np.asarray(symmetry_maps.star_broadcast(
+		probe, compact, np.asarray(sym_idx_k, dtype=np.int32),
+		int(n_sym_spatial), irr_labels=np.arange(n_keep, dtype=np.int32),
+		trs_reference="star_row"))
+	parent_k = rows_keep[np.rint(bc.real).astype(np.int32)]
+	conj_flag = np.asarray(bc.imag < 0.0, dtype=bool)
+
+	rep1 = NamedSharding(mesh, P(None))
+	rep0 = NamedSharding(mesh, P())
+	fn = _get_star_spread_kernel(mesh, ndim, on_shell_pair, n_keep)
+	raw_d, diag_d, sq_d, tr_d = fn(
+		values,
+		device_put_process_local(parent_k, rep1),
+		device_put_process_local(conj_flag, rep1),
+		device_put_process_local(compact, rep1),
+		device_put_process_local(np.asarray(w_idx, dtype=np.int32), rep0),
+	)
+	raw_h, diag_h, sq_h, tr_h = jax.device_get((raw_d, diag_d, sq_d, tr_d))
+	frob_k = np.sqrt(np.maximum(np.asarray(sq_h, dtype=np.float64), 0.0))
+	tr_abs_k = np.abs(np.asarray(tr_h))
+	frob = trace = 0.0
+	for lab in range(n_keep):
+		mem = np.flatnonzero(compact == lab)
+		if mem.size < 2:
+			continue
+		f = frob_k[mem]
+		frob = max(frob, float(f.max() - f.min()))
+		t = tr_abs_k[mem]
+		trace = max(trace, float(t.max() - t.min()))
+	return {
+		"raw_ev": float(raw_h),
+		"diag_ev": float(diag_h),
+		"frobenius_ev": frob,
+		"trace_ev": trace,
+		"omega_index": int(omega_out),
+	}
+
+
 def sigma_star_spread_stats(values, rows_to_keep, compact_irr, sym_idx_k,
                             n_sym_spatial, *, k_axis=0, omega_index=None,
                             on_shell_pair=True):
@@ -1080,18 +1275,45 @@ def sigma_star_spread_stats(values, rows_to_keep, compact_irr, sym_idx_k,
 	_services.ensure_on_path()
 	import symmetry_maps
 
+	ndim = len(np.shape(values))
+	# Zero-gather sharded reduction for 2D-band-sharded P(..., 'x', 'y') arrays
+	# (eliminates O(N_k N_b^2) host gather at large band counts).
+	if not isinstance(values, DeferredArray):
+		sh_info = _band_sharded_2d_info(values)
+		k_ax_post = k_axis - (1 if ndim == 4 else 0)
+		if sh_info is not None and k_ax_post == 0:
+			return _sigma_star_spread_stats_sharded(
+				values, rows_to_keep, compact_irr, sym_idx_k, n_sym_spatial,
+				k_axis=k_axis, omega_index=omega_index,
+				on_shell_pair=on_shell_pair, mesh=sh_info[0])
+
 	# ONE ω SLICE, TAKEN BEFORE THE HOST TRANSFER.  ``np.asarray`` on the
 	# cube itself would pull all (n_omega, nk, nb, nb) of it back from the
 	# devices to measure one slice of it — 1.3 GB on the mos2_4x4 deck for
 	# a 33 MB answer.  Slicing first keeps the transfer to the slice.
-	ndim = len(np.shape(values))
 	if ndim == 4 and on_shell_pair:
-		M = 0.5 * (_slab_to_host(values[0]) + _slab_to_host(values[1]))
+		s0, s1 = values[0], values[1]
+		sh_info = _band_sharded_2d_info(s0)
+		if sh_info is not None and k_axis == 1:
+			out = _sigma_star_spread_stats_sharded(
+				0.5 * (s0 + s1), rows_to_keep, compact_irr, sym_idx_k, n_sym_spatial,
+				k_axis=0, omega_index=None, on_shell_pair=False, mesh=sh_info[0])
+			out["omega_index"] = int(PAIR_HALF_SUM_SLICE)
+			return out
+		M = 0.5 * (_slab_to_host(s0) + _slab_to_host(s1))
 		omega_index = PAIR_HALF_SUM_SLICE
 	elif ndim == 4:
 		if omega_index is None:
 			omega_index = np.shape(values)[0] // 2
-		M = _slab_to_host(values[int(omega_index)])
+		sl = values[int(omega_index)]
+		sh_info = _band_sharded_2d_info(sl)
+		if sh_info is not None and k_axis == 1:
+			out = _sigma_star_spread_stats_sharded(
+				sl, rows_to_keep, compact_irr, sym_idx_k, n_sym_spatial,
+				k_axis=0, omega_index=None, on_shell_pair=False, mesh=sh_info[0])
+			out["omega_index"] = int(omega_index)
+			return out
+		M = _slab_to_host(sl)
 	else:
 		M = _slab_to_host(values)
 		omega_index = -1
@@ -1432,15 +1654,41 @@ def k_irr_rows_for(full_bz_indices, compact_irr, *, what="caller"):
 	return compact[idx]
 
 
+def _get_direct_sum_kernel(mesh, spec):
+	"""Cached ``shard_map`` exact finiteness & ``a == b + c`` check (zero host gather)."""
+	key = (mesh, tuple(spec))
+	fn = _DIRECT_SUM_KERNELS.get(key)
+	if fn is not None:
+		return fn
+	import jax
+	import jax.numpy as jnp
+	from jax import shard_map
+	from jax.sharding import NamedSharding, PartitionSpec as P
+
+	axes = tuple(mesh.axis_names)
+
+	def _local(a, b, c):
+		fin = jnp.all(jnp.isfinite(a)) & jnp.all(jnp.isfinite(b)) & jnp.all(jnp.isfinite(c))
+		eq = jnp.all(a == (b + c))
+		flags = jnp.stack([fin, eq]).astype(jnp.int32)
+		return jax.lax.pmin(flags, axes)
+
+	mapped = shard_map(
+		_local, mesh=mesh,
+		in_specs=(spec, spec, spec),
+		out_specs=P(), check_vma=False)
+	fn = jax.jit(mapped, out_shardings=NamedSharding(mesh, P()))
+	_DIRECT_SUM_KERNELS[key] = fn
+	return fn
+
+
 def _assert_direct_field_sum(hdir, v_h_scalar, h_transverse, *, where):
-	"""Authenticate ``Hdir = V_H + H_T`` without inventing an I/O route.
+	"""Authenticate ``Hdir = V_H + H_T`` without gathering sharded operators.
 
 	The operands may be numpy arrays, replicated JAX arrays, or globally
-	sharded JAX arrays.  :func:`_slab_to_host` is already this format owner's
-	canonical bridge for exactly that set, so the identity check does not add
-	a direct ``device_get``/all-gather dialect.  The producer deliberately
-	forms ``Hdir`` with this association in output units; equality is exact,
-	not a physics tolerance.
+	sharded JAX arrays.  For sharded JAX arrays, runs an on-device ``shard_map``
+	reduction returning 2 booleans (8 bytes) instead of pulling ``O(N_k N_b^2)``
+	to host RAM.  Equality is exact, not a physics tolerance.
 	"""
 	arrays = (hdir, v_h_scalar, h_transverse)
 	if any(a is None for a in arrays):
@@ -1451,6 +1699,22 @@ def _assert_direct_field_sum(hdir, v_h_scalar, h_transverse, *, where):
 	if len(set(shapes)) != 1:
 		raise ValueError(
 			f"{where}: Hdir/V_H/H_T shapes disagree: {shapes}.")
+	sh0 = _band_sharded_2d_info(hdir)
+	sh1 = _band_sharded_2d_info(v_h_scalar)
+	sh2 = _band_sharded_2d_info(h_transverse)
+	if sh0 is not None and sh1 is not None and sh2 is not None and sh0 == sh1 == sh2:
+		import jax
+		mesh, spec = sh0
+		flags = np.asarray(jax.device_get(_get_direct_sum_kernel(mesh, spec)(
+			hdir, v_h_scalar, h_transverse)))
+		if not bool(flags[0]):
+			raise ValueError(
+				f"{where}: Hdir/V_H/H_T contains non-finite values.")
+		if not bool(flags[1]):
+			raise ValueError(
+				f"{where}: aggregate Hdir is not exactly scalar V_H + "
+				"transverse H_T.")
+		return
 	host = tuple(_slab_to_host(a) for a in arrays)
 	if not all(np.all(np.isfinite(a)) for a in host):
 		raise ValueError(
@@ -1677,6 +1941,33 @@ def write_sigma_omega_h5(
 	# measurement are one code path for the cubes and the fit alike.
 	payload.update(extrap_arrays)
 
+	# Compact on-shell fast path (<= 16 MiB total payload): gather once to host
+	# NumPy so star-spread runs in pure NumPy and the file writes in one atomic
+	# rank-0 h5py transaction (bypassing collective SlabIO open/drain/reopen).
+	_compact_on_shell = (
+		on_shell is not None
+		and not any(isinstance(v, DeferredArray) for v in payload.values() if v is not None)
+	)
+	if _compact_on_shell:
+		_total_bytes = sum(
+			int(np.prod(np.shape(v))) * int(np.dtype(getattr(v, "dtype", np.complex128)).itemsize)
+			for v in payload.values() if v is not None)
+		_compact_on_shell = (_total_bytes <= _COMPACT_ON_SHELL_H5_MAX_BYTES)
+	if _compact_on_shell:
+		_local_keys, _local_vals = [], []
+		for _k, _v in list(payload.items()):
+			if _v is None or isinstance(_v, np.ndarray):
+				continue
+			if getattr(_v, "is_fully_addressable", True):
+				_local_keys.append(_k)
+				_local_vals.append(_v)
+			else:
+				payload[_k] = _slab_to_host(_v)
+		if _local_vals:
+			import jax
+			for _k, _h in zip(_local_keys, jax.device_get(_local_vals)):
+				payload[_k] = np.asarray(_h)
+
 	# The ordering is :func:`extract_and_stamp_k_irr`'s, shared with the
 	# QSGW appender rather than spelled twice.
 	payload, _attrs, compact_irr, sym_idx_k = extract_and_stamp_k_irr(
@@ -1730,56 +2021,167 @@ def write_sigma_omega_h5(
 		shape = tuple(int(n) for n in values.shape)
 		return shape[:-2] + (logical_nb, logical_nb)
 
+	from common.provenance import run_provenance
+	_run_ids = run_provenance()
+	axis_name = OMEGA_DATASET if on_shell is None else ON_SHELL_ENERGIES_DATASET.format(table="pair")
+	axis_extra_attrs = {}
+	if omega_reference_ev is not None:
+		axis_extra_attrs.update({
+			OMEGA_REFERENCE_ATTR: float(omega_reference_ev),
+			OMEGA_REFERENCE_PROVENANCE_ATTR: str(
+				omega_reference_provenance or "unstated"),
+		})
+	if sigma_regularization is not None:
+		axis_extra_attrs.update({
+			SIGMA_REGULARIZATION_ATTR:
+				float(sigma_regularization.resolved_ev),
+			SIGMA_REGULARIZATION_REQUESTED_ATTR:
+				float(sigma_regularization.requested_ev),
+			SIGMA_REGULARIZATION_FLOOR_POLICY_ATTR:
+				str(sigma_regularization.floor_policy),
+		})
+
+	def _cube_attrs(name):
+		at = _operator_attrs(name)
+		if on_shell is not None:
+			at[SIGMA_EVALUATION_ATTR] = "on_shell"
+			at["pair_slots"] = "Sigma_mn(E_m),Sigma_mn(E_n)"
+		return at
+
+	# Assemble dataset manifest so ALL create_dataset calls execute before ANY
+	# write_slab call (eliminating 10 interleaved MPI-IO drains -> 1 drain).
+	ds_manifest = []
+	ds_manifest.append((name_total, storage_shape, np.complex128, _cube_attrs(name_total), total, "cube"))
+	del total
+	if sigma_c_kij_ev is not None:
+		ds_manifest.append((name_c, storage_shape, np.complex128, _cube_attrs(name_c), sigma_c_kij_ev, "cube"))
+	for name, arr in on_shell_extracted.items():
+		dtype = np.float64 if name.startswith("onshell_") else np.complex128
+		at = dict(_attrs(name) or {})
+		at[SIGMA_EVALUATION_ATTR] = "on_shell"
+		ds_manifest.append((name, tuple(np.shape(arr)), dtype, at, np.asarray(arr, dtype=dtype), "slab"))
+	if sigma_sx_kij_ev is not None:
+		ds_manifest.append((
+			"sigma_sx_kij_ev", _operator_storage_shape(sigma_sx_kij_ev),
+			np.complex128, _operator_attrs("sigma_sx_kij_ev"), sigma_sx_kij_ev, "slab"))
+	if hartree_kij_ev is not None:
+		ds_manifest.append((
+			"hartree_kij_ev", _operator_storage_shape(hartree_kij_ev),
+			np.complex128,
+			(_operator_attrs("hartree_kij_ev")
+			 if hartree_transverse_kij_ev is None else _direct_attrs(
+				 "hartree_kij_ev", "V_H_scalar+H_transverse")),
+			hartree_kij_ev, "slab"))
+	if hartree_scalar_kij_ev is not None:
+		ds_manifest.append((
+			"hartree_scalar_kij_ev", _operator_storage_shape(hartree_scalar_kij_ev),
+			np.complex128, _direct_attrs("hartree_scalar_kij_ev", "V_H_scalar"),
+			hartree_scalar_kij_ev, "slab"))
+	if hartree_transverse_kij_ev is not None:
+		ds_manifest.append((
+			"hartree_transverse_kij_ev", _operator_storage_shape(hartree_transverse_kij_ev),
+			np.complex128, _direct_attrs("hartree_transverse_kij_ev", "H_transverse"),
+			hartree_transverse_kij_ev, "slab"))
+	if eval_rel_extracted is not None:
+		at = dict(_attrs(SIGMA_EVAL_DATASET) or {})
+		at[SIGMA_EVAL_PROVENANCE_ATTR] = str(
+			eval_energies_provenance or "unstated")
+		if omega_coverage is not None:
+			at[OMEGA_COVERAGE_N_ATTR] = int(
+				getattr(omega_coverage, "n_uncovered", 0))
+			at[OMEGA_COVERAGE_FRAC_ATTR] = float(
+				getattr(omega_coverage, "fraction_uncovered", 0.0))
+			at[OMEGA_COVERAGE_POLICY_ATTR] = str(
+				getattr(omega_coverage, "policy", "unstated"))
+		ds_manifest.append((
+			SIGMA_EVAL_DATASET, tuple(np.shape(eval_rel_extracted)),
+			np.float64, at, np.asarray(eval_rel_extracted, dtype=np.float64), "slab"))
+	for name in extrap_arrays:
+		arr = payload[name]
+		if arr is None:
+			continue
+		arr = np.asarray(arr)
+		at = dict(_attrs(name) or {})
+		at.update(extrap_attrs)
+		ds_manifest.append((name, tuple(arr.shape), np.complex128, at, arr, "slab"))
+
+	if _compact_on_shell:
+		from common.collectives import rank0_atomic_file_transaction
+		from .commit_state import prestripe_new_file, set_commit_state
+		from .kin_ion import KPOINTS_FULL_DATASET, KPOINTS_STORED_DATASET
+
+		kpts_pair = None
+		if star is not None:
+			if kpoints is None:
+				raise ValueError(
+					"write_sigma_omega_h5: star tables given without their k lists; pass "
+					"kpoints=file_io.kin_ion.star_wedge_kpoints(sym).")
+			n_rows_k = int(np.max(compact_irr)) + 1
+			nk_full_k = int(np.asarray(compact_irr).size)
+			stored_k, full_k = (np.asarray(a, dtype=np.float64) for a in kpoints)
+			if stored_k.shape != (n_rows_k, 3) or full_k.shape != (nk_full_k, 3):
+				raise ValueError(
+					f"write_sigma_omega_h5: k lists {stored_k.shape} / {full_k.shape} do not "
+					f"match the {n_rows_k} stored rows and {nk_full_k} full-BZ rows of "
+					"the star tables; pass file_io.kin_ion.star_wedge_kpoints(sym) "
+					"of the same SymMaps as the tables.")
+			kpts_pair = (stored_k, full_k)
+
+		def _write_compact(staging):
+			est_bytes = sum(int(np.prod(sh)) * int(np.dtype(dt).itemsize)
+			                for _, sh, dt, _, _, _ in ds_manifest)
+			prestripe_new_file(staging, expected_bytes=max(est_bytes, 4096))
+			with open_scope(staging, STACK_H5PY):
+				with h5py.File(staging, "w") as h5:
+					if _run_ids:
+						for key, val in _run_ids.items():
+							h5.attrs[key] = val
+					h5.create_dataset(
+						EQP_ASSEMBLY_EXPECTED_DATASET,
+						data=np.asarray(receipt_schema, dtype=np.int32))
+					h5.create_dataset(
+						SIGMA_EVALUATION_ATTR, data=np.asarray(b"on_shell"))
+					if star is not None:
+						h5.create_dataset(
+							IRR_IDX_DATASET,
+							data=np.asarray(compact_irr, dtype=np.int32))
+						h5.create_dataset(
+							SYM_IDX_DATASET,
+							data=np.asarray(sym_idx_k, dtype=np.int32))
+						h5.create_dataset(KPOINTS_STORED_DATASET, data=kpts_pair[0])
+						h5.create_dataset(KPOINTS_FULL_DATASET, data=kpts_pair[1])
+					for name, shape, dtype, attrs, arr, _ in ds_manifest:
+						host_arr = np.asarray(arr, dtype=dtype)
+						if host_arr.shape != shape:
+							host_arr = host_arr[tuple(slice(0, s) for s in shape)]
+						ds = h5.create_dataset(name, data=host_arr, dtype=dtype)
+						for key, val in (attrs or {}).items():
+							ds.attrs[key] = val
+					if axis_extra_attrs and axis_name in h5:
+						for key, val in axis_extra_attrs.items():
+							h5[axis_name].attrs[key] = val
+					set_commit_state(h5, True)
+
+		rank0_atomic_file_transaction(
+			abs_path, stage="write_sigma_omega_h5_compact", write=_write_compact)
+		return abs_path
+
 	with SlabIO(abs_path, mode="w", mesh=mesh) as io:
 		# Run-level identities (the bispinor carrier, the transverse terms),
-		# as in the text headers: ROOT ATTRIBUTES.  ``io.write_attr`` despite
-		# its name lands a small root DATASET, so until 2026-11-14 these
-		# stamps were datasets and no attribute reader found them; the root
-		# group "/" takes them through the same deferred rank-0 reopen.
-		from common.provenance import run_provenance
-		_run_ids = run_provenance()
+		# as in the text headers: ROOT ATTRIBUTES.
 		if _run_ids:
 			io.stamp_dataset_attrs("/", _run_ids)
-		# Creation-time promise, before the later live assemble_eqp append.
-		# If the run stops after this writer closes but before that append, a
-		# reader sees an expected-receipt artifact with no receipt and fails closed.
 		io.write_attr(
 			EQP_ASSEMBLY_EXPECTED_DATASET,
 			np.asarray(receipt_schema, dtype=np.int32),
 		)
-		# The ω axis (the on-shell energies) and its own reference, stamped ON
-		# it — one place to look, and it cannot drift away from the array it
-		# describes.
-		axis_name = OMEGA_DATASET
 		if on_shell is None:
 			io.write_attr("omega_ev", np.asarray(omega_ev, dtype=np.float64))
 		else:
-			axis_name = ON_SHELL_ENERGIES_DATASET.format(table="pair")
 			io.write_attr(SIGMA_EVALUATION_ATTR, np.asarray(b"on_shell"))
-		if omega_reference_ev is not None:
-			io.stamp_dataset_attrs(axis_name, {
-				OMEGA_REFERENCE_ATTR: float(omega_reference_ev),
-				OMEGA_REFERENCE_PROVENANCE_ATTR: str(
-					omega_reference_provenance or "unstated"),
-			})
-		if sigma_regularization is not None:
-			# The EFFECTIVE broadening, from the same resolver the kernel
-			# ran at (``gw.ppm_windows.resolve_sigma_regularization``) --
-			# re-derived from the config here, not threaded, so the two
-			# cannot disagree by construction.
-			io.stamp_dataset_attrs(axis_name, {
-				SIGMA_REGULARIZATION_ATTR:
-					float(sigma_regularization.resolved_ev),
-				SIGMA_REGULARIZATION_REQUESTED_ATTR:
-					float(sigma_regularization.requested_ev),
-				SIGMA_REGULARIZATION_FLOOR_POLICY_ATTR:
-					str(sigma_regularization.floor_policy),
-			})
+		if axis_extra_attrs:
+			io.stamp_dataset_attrs(axis_name, axis_extra_attrs)
 		if star is not None:
-			# The tables live in the same file as the arrays they describe.
-			# A table that lives elsewhere is a table that silently decays
-			# when anything upstream is regenerated — kin_ion's words, and
-			# the same reasoning put them beside the slab there.
 			io.write_attr(IRR_IDX_DATASET,
 				np.asarray(compact_irr, dtype=np.int32))
 			io.write_attr(SYM_IDX_DATASET,
@@ -1788,93 +2190,16 @@ def write_sigma_omega_h5(
 				io, kpoints, n_rows=int(np.max(compact_irr)) + 1,
 				nk_full=np.asarray(compact_irr).size,
 				where="write_sigma_omega_h5")
-		def _cube_attrs(name):
-			at = _operator_attrs(name)
-			if on_shell is not None:
-				at[SIGMA_EVALUATION_ATTR] = "on_shell"
-				at["pair_slots"] = "Sigma_mn(E_m),Sigma_mn(E_n)"
-			return at
-		io.create_dataset(name_total,
-			shape=storage_shape, dtype=np.complex128,
-			attrs=_cube_attrs(name_total))
-		_write_omega_cube(io, name_total, total)
-		del total
-		if sigma_c_kij_ev is not None:
-			io.create_dataset(name_c,
-				shape=storage_shape, dtype=np.complex128,
-				attrs=_cube_attrs(name_c))
-			_write_omega_cube(io, name_c, sigma_c_kij_ev)
-		for name, arr in on_shell_extracted.items():
-			# Energies are real; the diagonals and dSigma/domega complex.
-			dtype = np.float64 if name.startswith("onshell_") else np.complex128
-			at = dict(_attrs(name) or {})
-			at[SIGMA_EVALUATION_ATTR] = "on_shell"
-			io.create_dataset(name, shape=tuple(np.shape(arr)), dtype=dtype, attrs=at)
-			io.write_slab(name, np.asarray(arr, dtype=dtype))
-		if sigma_sx_kij_ev is not None:
-			io.create_dataset("sigma_sx_kij_ev",
-				shape=_operator_storage_shape(sigma_sx_kij_ev),
-				dtype=np.complex128,
-				attrs=_operator_attrs("sigma_sx_kij_ev"))
-			io.write_slab("sigma_sx_kij_ev", sigma_sx_kij_ev)
-		if hartree_kij_ev is not None:
-			io.create_dataset("hartree_kij_ev",
-				shape=_operator_storage_shape(hartree_kij_ev),
-				dtype=np.complex128,
-				attrs=(
-					_operator_attrs("hartree_kij_ev")
-					if hartree_transverse_kij_ev is None else _direct_attrs(
-						"hartree_kij_ev", "V_H_scalar+H_transverse")))
-			io.write_slab("hartree_kij_ev", hartree_kij_ev)
-		if hartree_scalar_kij_ev is not None:
-			io.create_dataset("hartree_scalar_kij_ev",
-				shape=_operator_storage_shape(hartree_scalar_kij_ev),
-				dtype=np.complex128,
-				attrs=_direct_attrs(
-					"hartree_scalar_kij_ev", "V_H_scalar"))
-			io.write_slab("hartree_scalar_kij_ev", hartree_scalar_kij_ev)
-		if hartree_transverse_kij_ev is not None:
-			io.create_dataset("hartree_transverse_kij_ev",
-				shape=_operator_storage_shape(hartree_transverse_kij_ev),
-				dtype=np.complex128,
-				attrs=_direct_attrs(
-					"hartree_transverse_kij_ev", "H_transverse"))
-			io.write_slab(
-				"hartree_transverse_kij_ev", hartree_transverse_kij_ev)
-		if eval_rel_extracted is not None:
-			# The two facts that make this array usable ride ON it: which
-			# spectrum it is, and how much of it the ω grid could answer
-			# for.  A number without either is what the file already had.
-			at = dict(_attrs(SIGMA_EVAL_DATASET) or {})
-			at[SIGMA_EVAL_PROVENANCE_ATTR] = str(
-				eval_energies_provenance or "unstated")
-			if omega_coverage is not None:
-				at[OMEGA_COVERAGE_N_ATTR] = int(
-					getattr(omega_coverage, "n_uncovered", 0))
-				at[OMEGA_COVERAGE_FRAC_ATTR] = float(
-					getattr(omega_coverage, "fraction_uncovered", 0.0))
-				at[OMEGA_COVERAGE_POLICY_ATTR] = str(
-					getattr(omega_coverage, "policy", "unstated"))
-			io.create_dataset(SIGMA_EVAL_DATASET,
-				shape=tuple(np.shape(eval_rel_extracted)),
-				dtype=np.float64, attrs=at)
-			io.write_slab(SIGMA_EVAL_DATASET,
-				np.asarray(eval_rel_extracted, dtype=np.float64))
-		for name in extrap_arrays:
-			arr = payload[name]
-			if arr is None:
-				continue
-			arr = np.asarray(arr)
-			# The run-level facts (band counts, fractions, verdict, any
-			# planner fallback) ride on EVERY one of these datasets, so a
-			# reader that opens one of them alone still learns whether the
-			# number it is holding was trusted.
-			at = dict(_attrs(name) or {})
-			at.update(extrap_attrs)
-			io.create_dataset(name, shape=tuple(arr.shape),
-				dtype=np.complex128,
-				attrs=at)
-			io.write_slab(name, arr)
+		# Batch ALL create_dataset calls BEFORE ANY write_slab call (10 drains -> 1).
+		for name, shape, dtype, attrs, _, _ in ds_manifest:
+			io.create_dataset(name, shape=shape, dtype=dtype, attrs=attrs)
+		while ds_manifest:
+			name, _, _, _, arr, kind = ds_manifest.pop(0)
+			if kind == "cube":
+				_write_omega_cube(io, name, arr)
+			else:
+				io.write_slab(name, arr)
+			del arr
 	return abs_path
 
 

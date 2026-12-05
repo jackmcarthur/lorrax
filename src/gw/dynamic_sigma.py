@@ -241,12 +241,12 @@ def _add_head_sigma_diag_grid(
         return add_band_diag_sharded(
             sigma_c_body_omega, head, donate=donate_body)
 
-    n_w, nk, nb = head.shape
-    dense = np.zeros((n_w, nk, nb, nb), dtype=np.complex128)
-    idx = np.arange(nb)
-    dense[:, :, idx, idx] = head
-    return sigma_c_body_omega + jnp.asarray(
-        dense, dtype=sigma_c_body_omega.dtype)
+    # On-device diagonal scatter avoids allocating a full dense (n_w, nk, nb, nb)
+    # host+device buffer (which reaches tens of GB at large nb).
+    nb = int(head.shape[-1])
+    idx = jnp.arange(nb)
+    head_d = jnp.asarray(head, dtype=sigma_c_body_omega.dtype)
+    return sigma_c_body_omega.at[:, :, idx, idx].add(head_d)
 
 
 def sigma_dft_energies_ev(*, wfn, sym, meta, band_slices) -> np.ndarray:

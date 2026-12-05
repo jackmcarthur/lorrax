@@ -1488,6 +1488,108 @@ def slice_psi_to_centroids(psi_X, psi_Y, keep_idx, mu_small_pad, mesh_xy):
 # D3 — the transfer solve
 # ---------------------------------------------------------------------------
 
+def _sharded_transfer_solve(S_SS, S_cross, mesh_xy, *, rcond: float,
+                            axes=("x", "y"), print_fn=print, announce: bool = True):
+    """2-D distributed ``T = S_SS^+ S_cross`` keeping ``S_SS`` and ``V`` at ``P(None,'x','y')``."""
+    import os
+    from common.collectives import gather_to_host
+    from common.gpu_utils import shared_device_room
+    from common import spectral_closure
+    from distrib_la import panel_matmul, plan as linalg_plan, resolve_backend
+
+    ax_x, ax_y = axes
+    face = NamedSharding(mesh_xy, P(None, ax_x, ax_y))
+    gram = jax.lax.with_sharding_constraint(S_SS, face)
+    cross = jax.lax.with_sharding_constraint(S_cross, face)
+    n_mu_s = int(gram.shape[-1])
+    room = shared_device_room("downfold S_SS eigh")
+    try:
+        resolve_backend("eigh", "distributed", mesh_xy, n=n_mu_s, room=room)
+        eigh_backend = "distributed"
+    except (RuntimeError, ValueError):
+        eigh_backend = "auto"
+    w, V = linalg_plan(
+        "eigh", mesh_xy, backend=eigh_backend, n=n_mu_s,
+        batched_route="auto",
+        budget_bytes=room).batched(gram)
+    ev = np.asarray(gather_to_host(w), dtype=np.float64)
+    reports = [rank_criterion.rank_report(
+        ev[q], rcond, label=f"downfold S_SS q={q}", quantity="eigenvalues",
+        n_rows=n_mu_s) for q in range(int(ev.shape[0]))]
+    if announce:
+        announce_ranks(reports, rcond, n_mu_s, print_fn, ev=ev)
+
+    lam_max = jnp.max(w, axis=-1, keepdims=True)
+    keep = w > (float(rcond) * lam_max)
+    keep, sc_pre_j, sc_post_j = spectral_closure.close_keep_mask(
+        w, keep, rtol=spectral_closure.DEFAULT_RTOL)
+    _stats = jax.device_get((
+        jnp.sum(keep, axis=-1),
+        lam_max[..., 0],
+        jnp.min(jnp.where(keep, w, jnp.inf), axis=-1),
+        sc_pre_j,
+        sc_post_j,
+    ))
+    ranks = np.asarray(_stats[0])
+    lmax_h, lminkeep_h = np.asarray(_stats[1]), np.asarray(_stats[2])
+    sc_pre, sc_post = np.asarray(_stats[3]), np.asarray(_stats[4])
+    with np.errstate(divide="ignore", invalid="ignore"):
+        kappa = lmax_h / lminkeep_h
+    _slack = float(np.max(
+        (1.0 + spectral_closure.DEFAULT_RTOL) ** np.maximum(sc_post - sc_pre, 0)))
+    if np.nanmax(kappa) > (1.0 / float(rcond)) * _slack * (1.0 + 1e-9):
+        raise ValueError(
+            f"zeta_projection: achieved amplification "
+            f"{np.nanmax(kappa):.3e} exceeds the cap "
+            f"{1.0/float(rcond):.3e} the rcond={rcond:g} truncation was "
+            f"supposed to enforce (closure slack {_slack:.6f}) — the retained "
+            f"set is not the one the criterion selected.")
+    _bound_q = ranks < n_mu_s
+    if bool(np.any(_bound_q)):
+        _w_dropped = np.max(np.where(_bound_q, n_mu_s - ranks, 0))
+        rank_criterion.certify_numbers(
+            kappa_eff=float(np.nanmax(np.where(_bound_q, kappa, -np.inf))),
+            n_dropped=int(_w_dropped), n_total=n_mu_s,
+            discarded_weight=0.0,
+            kappa_certified=rank_criterion.KAPPA_CERTIFIED_GRAM,
+            quantity="eigenvalues of G_S",
+            site="zeta_projection rank-truncated transfer",
+            mode=os.environ.get(rank_criterion.POLICY_MODE_ENV),
+            cause=(f"the small ζ basis is over-complete on the G-sphere: "
+                   f"μ_S={n_mu_s} with a retained rank as low as "
+                   f"{int(ranks.min())}, and the retained block runs down to "
+                   f"the rcond={rcond:g} cut."),
+            fix=("lower μ_S (the small basis is smaller than it looks), or "
+                 "raise rcond back onto the certified plateau."),
+            log=lambda *a, **k: None)
+    if int(ranks.min()) == 0:
+        raise ValueError(
+            f"zeta_projection: rcond={rcond:g} retained ZERO directions at "
+            f"some q — either the threshold is above λ_max (lower rcond), or "
+            f"the spectral-closure guard dropped a degenerate block that "
+            f"reached λ_max, which leaves nothing above the cut.")
+    w_inv = jnp.where(keep, 1.0 / jnp.where(keep, w, 1.0), 0.0)
+    T_xy = _distributed_transfer_kernel(mesh_xy, axes)(V, w_inv, cross)
+    T_x = _reshard_of(mesh_xy, P(None, None, ax_x))(T_xy)
+    T_y = _reshard_of(mesh_xy, P(None, None, ax_y))(T_xy)
+    return T_x, T_y, reports, ev
+
+
+@lru_cache(maxsize=8)
+def _distributed_transfer_kernel(mesh_xy, axes):
+    from distrib_la import panel_matmul
+    from runtime.tiles import TILE_BYTES
+    ax_x, ax_y = axes
+    face = NamedSharding(mesh_xy, P(None, ax_x, ax_y))
+
+    @partial(jax.jit, out_shardings=face)
+    def _apply(V, w_inv, cross):
+        y = panel_matmul(V, cross, mesh=mesh_xy, panel_bytes=TILE_BYTES, transa="C")
+        return panel_matmul(V, y, mesh=mesh_xy, panel_bytes=TILE_BYTES, weights=w_inv)
+
+    return _apply
+
+
 def build_transfer(S_SS, S_cross, mesh_xy, *, rcond: float,
                    axes=("x", "y"), print_fn=print, announce: bool = True):
     """``T = S_SS⁺ S_cross`` on one q tile — the rank-truncated transfer.
@@ -1495,24 +1597,15 @@ def build_transfer(S_SS, S_cross, mesh_xy, *, rcond: float,
     Parameters
     ----------
     S_SS : (n_q, μ_S, μ_S) complex128 at ``P(None,'x','y')``
-        Gathered to REPLICATED: the one replicated object on this path,
-        ``n_q·μ_S²·16`` bytes per rank, bounded by the q tile and by μ_S, the
-        dimension the downfold makes small.
+        Kept 2-D distributed on multi-device square meshes (``distrib_la``
+        distributed ``eigh`` + ``panel_matmul``), falling back to replicated
+        ``eigh_local`` on 1-device or non-divisible small meshes.
     S_cross : (n_q, μ_S, μ_L) complex128 at ``P(None,'x','y')``
-        Resharded to ``P(None,None,'x')`` for the rank-local solve.
 
     Returns ``(T_x, T_y, per_q_reports, ev)``: ``T`` at ``P(None,None,'x')``
     and ``P(None,None,'y')`` (the second a reshard of the first, so both legs
     of the congruence carry the same numbers), one ``RankReport`` per q, and
     the ``(n_q, μ_S)`` ascending spectrum of ``S_SS`` on every process.
-
-    One eigendecomposition per q — ``distrib_la.eigh_local``, the solve
-    ``common.zeta_projection.least_squares_transfer`` makes — serves the
-    report and the solve; the solve itself (truncation, κ_eff and zero-rank
-    refusals, spectral closure) is ``least_squares_transfer`` verbatim, with
-    the pair-density Gram in place of the ζ-sphere Gram.  Its own log line is
-    suppressed and the downfold prints the authoritative report, built from
-    ``common.rank_criterion`` so the margin and the R19 anchor come with it.
     """
     from common.collectives import gather_to_host
     from distrib_la import eigh_local
@@ -1521,6 +1614,15 @@ def build_transfer(S_SS, S_cross, mesh_xy, *, rcond: float,
     if not (0.0 < float(rcond) < 1.0):
         raise ValueError(
             f"downfold_rcond must lie in (0, 1); got {rcond!r}.")
+
+    px, py = int(mesh_xy.shape[ax_x]), int(mesh_xy.shape[ax_y])
+    n_mu_s = int(S_SS.shape[-1])
+    n_mu_l = int(S_cross.shape[-1])
+    if (int(mesh_xy.size) > 1 and ax_x == "x" and ax_y == "y"
+            and px == py and n_mu_s % px == 0 and n_mu_l % py == 0):
+        return _sharded_transfer_solve(
+            S_SS, S_cross, mesh_xy, rcond=rcond, axes=axes,
+            print_fn=print_fn, announce=announce)
 
     gram = jax.lax.with_sharding_constraint(
         S_SS, NamedSharding(mesh_xy, P(None, None, None)))

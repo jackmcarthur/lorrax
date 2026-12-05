@@ -60,10 +60,37 @@ def augment_odd_laplace(times, x_min, x_max, omega, *, tolerance,
     current = times.copy()
     odd_weights, error = _lawson_weights(base, target)
     while error > tolerance and len(selected) < int(max_extra):
+        eligible = [j for j, value in enumerate(proposal)
+                    if not np.any(np.abs(np.log(value / current)) < 1.0e-9)]
+        if not eligible:
+            break
+        # 1-step orthogonal-complement projection screen: rank all eligible
+        # candidates in O(1) BLAS matmuls and run 60-iter Lawson only on the
+        # top candidates (cuts 48 x 60 -> ~4 x 60 lstsq calls per added node).
+        if len(eligible) > 4:
+            res = target - base @ odd_weights
+            b_scale = np.linalg.norm(base, axis=0)
+            b_scale[b_scale == 0.0] = 1.0
+            q_base, _ = np.linalg.qr(base / b_scale, mode="reduced")
+            cand_cols = pool[:, eligible]
+            p_perp = cand_cols - q_base @ (q_base.T @ cand_cols)
+            norms = np.linalg.norm(p_perp, axis=0)
+            valid_c = norms > 1e-14 * np.linalg.norm(cand_cols, axis=0)
+            # Score by both L2 residual alignment and peak-weighted (L_inf) alignment.
+            safe_n = np.where(valid_c, norms, 1.0)
+            s_l2 = np.where(valid_c, np.abs(p_perp.T @ res) / safe_n, -1.0)
+            w_inf = np.abs(res) ** 2
+            w_inf_n = np.linalg.norm(p_perp * w_inf[:, None], axis=0)
+            s_inf = np.where(
+                valid_c & (w_inf_n > 0.0),
+                np.abs((p_perp * w_inf[:, None]).T @ res) / np.where(w_inf_n > 0.0, w_inf_n, 1.0),
+                -1.0)
+            top_k = set(np.argsort(s_l2)[-3:].tolist()) | set(np.argsort(s_inf)[-3:].tolist())
+            screened = [eligible[k] for k in sorted(top_k) if valid_c[k]] or eligible[:4]
+        else:
+            screened = eligible
         best = None
-        for j, value in enumerate(proposal):
-            if np.any(np.abs(np.log(value / current)) < 1.0e-9):
-                continue
+        for j in screened:
             trial = np.column_stack((base, pool[:, j]))
             weights, trial_error = _lawson_weights(trial, target)
             if best is None or trial_error < best[0]:

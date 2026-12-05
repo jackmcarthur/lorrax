@@ -908,12 +908,13 @@ def response_stream(wfns, meta, *, mesh_xy, q_ids, n_outputs,
 
 def stream_weights(wfns, weights, mesh_xy, *, dtype=None):
     """Restrict small host band weights to raw parents on CPU before device placement."""
-    from common.collectives import replicate_to_mesh
+    from common.collectives import device_put_process_local
 
     arr = np.asarray(weights) if dtype is None else np.asarray(weights, dtype=dtype)
     if wfns.green_parent is not None:
         arr = wfns.green_parent.plan.parent_rows(arr, axis=arr.ndim - 2)
-    return replicate_to_mesh(np.ascontiguousarray(arr), mesh_xy)
+    spec = P(*([None] * arr.ndim))
+    return device_put_process_local(np.ascontiguousarray(arr), NamedSharding(mesh_xy, spec))
 
 
 #: The exact moments' correlations ``(c, a, b)``: sum c * Corr(f E^a, u E^b) with
@@ -986,19 +987,28 @@ def _build_charge_moment_kernel(
     Evaluates all 6 (even) or 10 (even+odd) binomial moment pairs using ONLY the
     8 unique real-weighted t=0 Greens ``G^f_{0..3}`` and ``G^u_{0..3}`` (``real_weights=True``
     gives ``conj_partner=True`` so antiunitary partner GEMMs are eliminated too).
-    Each pair ``(a, b)`` contributes to exactly one moment total, accumulated directly
-    in R-space via mode 11 (``complete=True`` float64 for A0/A1; ``complete=False`` for
-    O0/O1, with ``q_store`` on single-term O0 when available) before 2 (or 3-4)
-    forward FFTs.
+    Uses ``lax.scan`` over ``a`` for ``Gf`` (1 trace) and ``lax.scan`` over ``b`` +
+    ``lax.fori_loop`` over active pairs for ``Gu`` + mode-11 ``kconv`` (1 trace),
+    calling ``scan_passes`` directly rather than ``stream_passes(..., count=1)`` so
+    the body is never double-traced through ``eval_shape`` + ``cond``.
+
+    On CUDA (``kconv.q_store`` True), reuses the already-loaded ``m11q``
+    (``complete=False, rows=unique_q``) executable directly, accumulating in q-space
+    with zero new cubins and zero separate forward FFTs:
+      even: ``FT_k[2*Re(v)](q) = V(q) + conj(V(-q))``
+      odd:  ``conj(V(-q)) - V(q)``
+    Elsewhere (CPU/ROCm/XLA), accumulates in R-space and runs one batched flat-k FFT
+    across all ``n_out`` outputs.
     """
     from common.fft_helpers import make_flat_k_fftn
     from common.wfn_layout import psi_specs
     from distrib_la import gemm_plan
     from symmetry_maps import DeviceLoadTables
     from .greens_function_kernel import build_G_parents, green_right_operand
-    from .subtile_stream import band_complete, stream_passes, window_load, window_rows
+    from .subtile_stream import (
+        _window_table, band_complete, scan_passes, window_load, window_rows,
+    )
     from .w_isdf import _BoundTail, _charge_window_kconv
-    from .wavefunction_bundle import CHI_Q_SPEC
 
     grid = tuple(int(v) for v in kgrid)
     nk = int(np.prod(grid))
@@ -1017,20 +1027,46 @@ def _build_charge_moment_kernel(
 
     gather_q = negate(selected_q) if ordered else selected_q
     reverse_q = selected_q if ordered else negate(selected_q)
-    both_q = np.concatenate([np.asarray(gather_q, np.int32),
-                             np.asarray(reverse_q, np.int32)])
     selected_q_arr = np.asarray(selected_q, np.int32)
+    neg_selected_q_arr = np.asarray(negate(selected_q), np.int32)
     gather_q_arr = np.asarray(gather_q, np.int32)
     reverse_q_arr = np.asarray(reverse_q, np.int32)
+    unique_q_arr, _inv = np.unique(
+        np.concatenate([selected_q_arr, neg_selected_q_arr]), return_inverse=True)
+    unique_q_arr = unique_q_arr.astype(np.int32)
+    sel_q_idx_np = _inv[:nq].astype(np.int32)
+    neg_q_idx_np = _inv[nq:].astype(np.int32)
 
-    kconv_even, arrays = _charge_window_kconv(
-        mesh_xy, grid, k_unfold_plan, R, n_out=1, complete=True)
-    kconv_odd = None
+    # Pair schedule grouped by b in 0..3 so each Gu_b is built ONCE and every
+    # active (a, b) pair runs inside a rolled fori_loop (6 even or 10 ordered).
+    by_b = [[] for _ in range(4)]
+    for o, terms in enumerate(EVEN_MOMENT_TERMS):
+        for c, a, b in terms:
+            by_b[int(b)].append((int(a), int(o), float(c), False))
     if ordered:
-        kconv_odd, arrays = _charge_window_kconv(
-            mesh_xy, grid, k_unfold_plan, R, n_out=1, complete=False)
+        for o, terms in enumerate(ODD_MOMENT_TERMS):
+            for c, a, b in terms:
+                by_b[int(b)].append((int(a), 2 + int(o), float(c), True))
+    max_pairs = max(len(entries) for entries in by_b)
+    pair_count_np = np.asarray([len(entries) for entries in by_b], dtype=np.int32)
+    pair_a_np = np.zeros((4, max_pairs), dtype=np.int32)
+    pair_o_np = np.zeros((4, max_pairs), dtype=np.int32)
+    pair_c_np = np.zeros((4, max_pairs), dtype=np.float64)
+    pair_odd_np = np.zeros((4, max_pairs), dtype=bool)
+    for b, entries in enumerate(by_b):
+        for j, (a, o, c, is_odd) in enumerate(entries):
+            pair_a_np[b, j] = a
+            pair_o_np[b, j] = o
+            pair_c_np[b, j] = c
+            pair_odd_np[b, j] = is_odd
 
-    chi_fftn = make_flat_k_fftn(mesh_xy, grid, CHI_Q_SPEC, norm="ortho")
+    kconv, arrays = _charge_window_kconv(
+        mesh_xy, grid, k_unfold_plan, R, n_out=1, complete=False)
+    use_q_store = bool(getattr(kconv, "q_store", False))
+    chi_fftn_batch = (
+        None if use_q_store else
+        make_flat_k_fftn(mesh_xy, grid, P(None, None, None, None, "x", "y"), norm="ortho")
+    )
     pass_gemm = gemm_plan(
         mesh_xy, m=px * R * ns, k=nb_full, n=n_rmu * ns, nq=nk_shape,
         dtype=jnp.complex128, layout=sum_layout,
@@ -1041,7 +1077,6 @@ def _build_charge_moment_kernel(
 
     PSI_NMU_SPEC, PSI_MUN_SPEC = psi_specs(layout)
     selected_shard = NamedSharding(mesh_xy, P(None, None, "x", "y"))
-    plane_shard = NamedSharding(mesh_xy, P(None, None, None, "x", "y"))
     rep3 = NamedSharding(mesh_xy, P(None, None, None))
     rep0 = NamedSharding(mesh_xy, P())
     tail_shard = tuple(NamedSharding(mesh_xy, a.sharding.spec) for a in arrays)
@@ -1064,9 +1099,7 @@ def _build_charge_moment_kernel(
         else:
             tables = rest[0]
             pass_index = None
-            carry = jax.lax.with_sharding_constraint(
-                jnp.zeros((n_out, nq, n_rmu, n_rmu), dtype=jnp.complex128),
-                selected_shard)
+            carry = None
 
         rows_all, cols_all = (
             band_complete(psi_mun, psi_nmu, mesh_xy)
@@ -1084,8 +1117,18 @@ def _build_charge_moment_kernel(
                 dict(live=jnp.stack([lo, hi]).astype(jnp.int32)),
             )
 
-        def node_rows(ops, _index):
-            psi_p, load, live = ops
+        def _add_slice(acc, idx, delta):
+            def local(a, i, d):
+                i32 = jnp.asarray(i, jnp.int32)
+                prev = jax.lax.dynamic_index_in_dim(a, i32, axis=0, keepdims=False)
+                return jax.lax.dynamic_update_index_in_dim(a, prev + d, i32, axis=0)
+            return jax.shard_map(
+                local, mesh=mesh_xy,
+                in_specs=(P(None, None, "x", "y"), P(), P(None, "x", "y")),
+                out_specs=P(None, None, "x", "y"), check_vma=False)(acc, idx, delta)
+
+        def eval_window(window):
+            psi_p, load, live = prepare(window)
 
             def build_parent(weight, current):
                 # Real t=0 weights -> conj_partner=True on antiunitary plans (zero partner GEMMs).
@@ -1098,68 +1141,123 @@ def _build_charge_moment_kernel(
                                 if sum_layout == "face" and band_ranges is not None else None),
                     right=right)
 
-            # Build the 4 unique occupied parent Greens once for this pass.
-            Gf = [build_parent(wf_stack[a], False).G for a in range(4)]
+            # Build all 4 unique occupied parent Greens Gf[0..3] via a single traced scan.
+            def build_gf(_, w_f):
+                return None, build_parent(w_f, False).G
+            _, Gf = jax.lax.scan(build_gf, None, wf_stack, unroll=1)
 
-            f64 = lambda c: jnp.asarray([c], jnp.float64) * pref
-            c128 = lambda c: jnp.asarray([c], jnp.complex128) * pref
+            # Opaque tiny schedule tables keep loops rolled and avoid HloEvaluator folding.
+            p_cnt, p_a, p_o, p_c, p_odd = jax.lax.optimization_barrier((
+                jnp.asarray(pair_count_np),
+                jnp.asarray(pair_a_np),
+                jnp.asarray(pair_o_np),
+                jnp.asarray(pair_c_np),
+                jnp.asarray(pair_odd_np),
+            ))
+            c128_one = jnp.ones((1,), dtype=jnp.complex128)
 
-            # Stream b = 0, 1, 2, 3: each unique Gu_b built ONCE and paired with its
-            # disjoint binomial moments.
-            Gf, wu_b0 = jax.lax.optimization_barrier((Gf, wu_stack[0]))
-            Gu0 = build_parent(wu_b0, True).G
-            acc_a0 = kconv_even(None, Gf[1], Gu0, f64(-1.0), load=load, **live)
-            acc_a1 = kconv_even(None, Gf[3], Gu0, f64(-1.0), load=load, **live)
-            o0_q = acc_o1 = None
-            if ordered:
-                if getattr(kconv_odd, "q_store", False):
-                    sel = kconv_odd(None, Gf[0], Gu0, c128(1.0), load=load,
-                                    rows=both_q, **live)[0]
-                    o0_q = jnp.conj(sel[:nq]) - sel[nq:]
-                else:
-                    v0 = chi_fftn(kconv_odd(None, Gf[0], Gu0, c128(1.0),
-                                            load=load, **live)[0])
-                    o0_q = (jnp.conj(jnp.take(v0, jnp.asarray(gather_q_arr), axis=0))
-                            - jnp.take(v0, jnp.asarray(reverse_q_arr), axis=0))
-                acc_o1 = kconv_odd(None, Gf[2], Gu0, c128(1.0), load=load, **live)
+            if use_q_store:
+                acc_init = jax.lax.with_sharding_constraint(
+                    jnp.zeros((n_out, nq, px * R, n_rmu), dtype=jnp.complex128),
+                    selected_shard)
+                sel_q_idx = jnp.asarray(sel_q_idx_np)
+                neg_q_idx = jnp.asarray(neg_q_idx_np)
 
-            acc_a0, acc_a1, acc_o1, wu_b1 = jax.lax.optimization_barrier(
-                (acc_a0, acc_a1, acc_o1, wu_stack[1]))
-            Gu1 = build_parent(wu_b1, True).G
-            acc_a0 = kconv_even(acc_a0, Gf[0], Gu1, f64(1.0), load=load, **live)
-            acc_a1 = kconv_even(acc_a1, Gf[2], Gu1, f64(3.0), load=load, **live)
-            if ordered:
-                acc_o1 = kconv_odd(acc_o1, Gf[1], Gu1, c128(-2.0), load=load, **live)
+                def step_b(acc_q, b_in):
+                    b_idx, wu_b = jax.lax.optimization_barrier(b_in)
+                    Gu_b = build_parent(wu_b, True).G
+                    n_p = p_cnt[b_idx]
 
-            acc_a1, acc_o1, wu_b2 = jax.lax.optimization_barrier(
-                (acc_a1, acc_o1, wu_stack[2]))
-            Gu2 = build_parent(wu_b2, True).G
-            acc_a1 = kconv_even(acc_a1, Gf[1], Gu2, f64(-3.0), load=load, **live)
-            if ordered:
-                acc_o1 = kconv_odd(acc_o1, Gf[0], Gu2, c128(1.0), load=load, **live)
+                    def step_j(j, acc):
+                        a_idx, o_idx, c_val, is_odd = jax.lax.optimization_barrier((
+                            p_a[b_idx, j], p_o[b_idx, j], p_c[b_idx, j], p_odd[b_idx, j]))
+                        Gf_a = jax.lax.dynamic_index_in_dim(Gf, a_idx, axis=0, keepdims=False)
+                        sel = kconv(None, Gf_a, Gu_b, c128_one, load=load,
+                                    rows=unique_q_arr, **live)[0]
+                        v_q = jnp.take(sel, sel_q_idx, axis=0)
+                        v_neg_q = jnp.take(sel, neg_q_idx, axis=0)
+                        even_term = v_q + jnp.conj(v_neg_q)
+                        if ordered:
+                            odd_term = jnp.conj(v_neg_q) - v_q
+                            term = jnp.where(is_odd, odd_term, even_term)
+                        else:
+                            term = even_term
+                        delta = term * (c_val * pref).astype(jnp.complex128)
+                        return _add_slice(acc, o_idx, delta)
 
-            acc_a1, wu_b3 = jax.lax.optimization_barrier((acc_a1, wu_stack[3]))
-            Gu3 = build_parent(wu_b3, True).G
-            acc_a1 = kconv_even(acc_a1, Gf[0], Gu3, f64(1.0), load=load, **live)
+                    acc_q = jax.lax.fori_loop(jnp.int32(0), n_p, step_j, acc_q)
+                    return acc_q, None
 
-            # Even moments: FT_k[2*Re(sum c*pref*v_ab)](selected_q) in both orientations.
+                out, _ = jax.lax.scan(
+                    step_b, acc_init, (jnp.arange(4, dtype=jnp.int32), wu_stack), unroll=1)
+                return jax.lax.with_sharding_constraint(out, selected_shard)
+
+            # Fallback R-space accumulator path (CPU / ROCm / XLA): 1 kconv trace + 1 batched FFT.
+            acc_init = jax.lax.with_sharding_constraint(
+                jnp.zeros((n_out, nk, px * R, n_rmu), dtype=jnp.complex128),
+                selected_shard)
+
+            def step_b(acc_r, b_in):
+                b_idx, wu_b = jax.lax.optimization_barrier(b_in)
+                Gu_b = build_parent(wu_b, True).G
+                n_p = p_cnt[b_idx]
+
+                def step_j(j, acc):
+                    a_idx, o_idx, c_val = jax.lax.optimization_barrier((
+                        p_a[b_idx, j], p_o[b_idx, j], p_c[b_idx, j]))
+                    Gf_a = jax.lax.dynamic_index_in_dim(Gf, a_idx, axis=0, keepdims=False)
+                    alpha = jnp.reshape((c_val * pref).astype(jnp.complex128), (1,))
+                    contrib = kconv(None, Gf_a, Gu_b, alpha, load=load, **live)[0]
+                    return _add_slice(acc, o_idx, contrib)
+
+                acc_r = jax.lax.fori_loop(jnp.int32(0), n_p, step_j, acc_r)
+                return acc_r, None
+
+            acc_r, _ = jax.lax.scan(
+                step_b, acc_init, (jnp.arange(4, dtype=jnp.int32), wu_stack), unroll=1)
+            even_r = (2.0 * jnp.real(acc_r[:2])).astype(jnp.complex128)
+            combined_r = jnp.concatenate((even_r, acc_r[2:]), axis=0) if ordered else even_r
+            combined_q = jnp.swapaxes(
+                chi_fftn_batch(jnp.swapaxes(combined_r, 0, 1)), 0, 1)
             sel_q_d = jnp.asarray(selected_q_arr)
-            a0_q = jnp.take(chi_fftn(acc_a0[0].astype(jnp.complex128)), sel_q_d, axis=0)
-            a1_q = jnp.take(chi_fftn(acc_a1[0].astype(jnp.complex128)), sel_q_d, axis=0)
+            even_q = jnp.take(combined_q[:2], sel_q_d, axis=1)
             if ordered:
-                v1 = chi_fftn(acc_o1[0])
-                o1_q = (jnp.conj(jnp.take(v1, jnp.asarray(gather_q_arr), axis=0))
-                        - jnp.take(v1, jnp.asarray(reverse_q_arr), axis=0))
-                out = jnp.stack((a0_q, a1_q, o0_q, o1_q))
+                odd_v = combined_q[2:]
+                odd_q = (jnp.conj(jnp.take(odd_v, jnp.asarray(gather_q_arr), axis=1))
+                         - jnp.take(odd_v, jnp.asarray(reverse_q_arr), axis=1))
+                out = jnp.concatenate((even_q, odd_q), axis=0)
             else:
-                out = jnp.stack((a0_q, a1_q))
-            return jax.lax.with_sharding_constraint(out[None], plane_shard)
+                out = even_q
+            return jax.lax.with_sharding_constraint(out, selected_shard)
 
-        identity = jnp.eye(n_out, dtype=jnp.complex128)[..., None]
-        return stream_passes(
-            carry, mesh=mesh_xy, plan=plan, weights=identity,
-            count=jnp.int32(1), node_rows=node_rows, prepare=prepare,
-            only=pass_index)
+        if stream_pass:
+            if len(plan.windows) == 1:
+                return carry + eval_window(None)
+            w = jax.lax.optimization_barrier(
+                jax.lax.dynamic_index_in_dim(_window_table(plan.windows), pass_index, keepdims=False))
+            return carry + eval_window((w[0], w[1], w[2]))
+
+        if len(plan.windows) == 1:
+            return eval_window(None)
+
+        carry = jax.lax.with_sharding_constraint(
+            jnp.zeros((n_out, nq, n_rmu, n_rmu), dtype=jnp.complex128),
+            selected_shard)
+
+        def add_window(s, lo, hi, acc):
+            out = eval_window((s, lo, hi))
+
+            def local(a, o, s0):
+                s0 = jnp.asarray(s0, jnp.int32)
+                prev = jax.lax.dynamic_slice_in_dim(a, s0, R, axis=2)
+                return jax.lax.dynamic_update_slice_in_dim(a, prev + o, s0, axis=2)
+
+            return jax.shard_map(
+                local, mesh=mesh_xy,
+                in_specs=(P(None, None, "x", "y"), P(None, None, "x", "y"), P()),
+                out_specs=P(None, None, "x", "y"), check_vma=False)(acc, out, s)
+
+        return scan_passes(plan.windows, add_window, carry)
 
     return _BoundTail(integrate, (arrays,))
 
@@ -1339,7 +1437,9 @@ def exact_bare_moments(wfns, meta, *, mesh_xy, q_ids, execute, ordered=False,
                                   mesh_xy, dtype=np.float64)
         wu_stack = stream_weights(wfns, np.stack([u * erel**b for b in range(4)]),
                                   mesh_xy, dtype=np.float64)
-        pref_d = jnp.asarray(pref, dtype=jnp.float64)
+        from common.collectives import device_put_process_local
+        pref_d = device_put_process_local(
+            np.asarray(pref, dtype=np.float64), NamedSharding(mesh_xy, P()))
         if wfns.green_parent is not None:
             band_ranges = _moment_band_ranges(f, u)
             kernel, fixed, _ = _charge_moment_kernel(
@@ -4169,7 +4269,7 @@ MIRROR_TILE_STACKS = 5
 
 
 def _dyson_phase(dyson, solve_slope, roots, held_roots, mesh_xy, layout, *, nq, n, extra=(),
-                 mirrored=False):
+                 mirrored=False, ahead=False):
     """(resident, workspace) bytes per rank of the sample Dyson phase beside a group's carry.
 
     Counted as :func:`_bank_execution` admits them: the compiled arguments
@@ -4181,16 +4281,30 @@ def _dyson_phase(dyson, solve_slope, roots, held_roots, mesh_xy, layout, *, nq, 
     then takes ``(H, Wc, dchi)``.  Beside the operands: temporaries + outputs - donated
     aliases, the dense workspace and the Dyson LU's measured workspace on cuSOLVERMp.  Both at the full parent span ``nq``, the largest a sample solves.  ``mirrored``:
     a partner's χ and dχ/ds rows are collected from unfolded tiles before they
-    are concatenated (two more stacks, plus one tile's unfold).
+    are concatenated (two more stacks, plus one tile's unfold).  When ``ahead=True``,
+    launches background compilation via ``compile_ahead`` and returns ``None`` so
+    Dyson compilation overlaps CPU rule construction.
     """
     from runtime.aot_memory import compiled_new_bytes
     sharding = getattr(roots, "sharding", None)
     if sharding is None or not hasattr(roots, "shape"):
-        return 0, 0
+        return None if ahead else (0, 0)
     face = jax.ShapeDtypeStruct((int(nq), int(n), int(n)), jnp.complex128, sharding=sharding)
     if int(roots.shape[0]) != int(nq):
         raise ValueError(f"Dyson phase roots have {roots.shape[0]} rows, expected {nq}")
     h = roots
+    pair = dyson.pair("face")
+    stages = (((pair, (held_roots,
+                       face, face) + tuple(extra) + ((face,) if extra else ()), 0),)
+              if pair is not None else
+              ((dyson.value, (h, face) + tuple(extra), 1),
+               (solve_slope, (h, face, face), 0)))
+    if ahead:
+        for kernel, args, _ in stages:
+            if isinstance(kernel, _Decided):
+                kernel = kernel.resolve(*args)
+            _compiled(kernel, args, ahead=True)
+        return None
     native = response_dense_workspace(mesh_xy, int(n), int(nq), layout, with_eigh=False)["total"]
     held = 16 * int(nq) * int(n) * int(n) // int(mesh_xy.size)
     if mirrored:
@@ -4199,13 +4313,8 @@ def _dyson_phase(dyson, solve_slope, roots, held_roots, mesh_xy, layout, *, nq, 
     else:
         extra_bytes = 0
     phases = []
-    pair = dyson.pair("face")
-    stages = (((pair, (held_roots,
-                       face, face) + tuple(extra) + ((face,) if extra else ()), extra_bytes),)
-              if pair is not None else
-              ((dyson.value, (h, face) + tuple(extra), held + extra_bytes),
-               (solve_slope, (h, face, face), extra_bytes)))
-    for kernel, args, kept in stages:
+    for kernel, args, has_held in stages:
+        kept = (held if has_held else 0) + extra_bytes
         if isinstance(kernel, _Decided):
             kernel = kernel.resolve(*args)
         executable = _compiled(kernel, args)
@@ -4447,14 +4556,11 @@ def produce_sample_bank(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_i
         support = response_support(wfns, meta, sample_plan, receipt, print_fn=print_fn)
         ledger.live_stages = ambient
         segments = stream_segments(wfns, meta, mesh_xy, len(response_rows), vertex)
-        # After its stream, a group's carry holds while each sample's Dyson
-        # value and slope solve run at every parent at once; a line sample's
-        # solves run inside its line-selection reservation. Count both as the
-        # admissions will (their compiled executables), summed.
-        chosen = (0, 0) if selection is None else (selection_resident, selection_workspace)
-        chosen = tuple(a + b for a, b in zip(chosen, _dyson_phase(
+        # Overlap Dyson XLA compilation on helper threads with CPU rule construction
+        # (response_quadrature does not depend on Dyson memory analysis).
+        _dyson_phase(
             dyson, solve_slope, roots, held, mesh_xy, receipt["algebra"]["linalg"], nq=len(qids), n=n,
-            extra=() if vertex is None else (contact,), mirrored=mirror is not None)))
+            extra=() if vertex is None else (contact,), mirrored=mirror is not None, ahead=True)
         tables_reserved = []
 
         def reserve_kconv_tables():
@@ -4481,6 +4587,12 @@ def produce_sample_bank(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_i
                                          group_size=len(z), print_fn=print_fn))
         plan_cap = (len(z) if rules_pre is None else
                     max(len(g["members"]) for g in rules_pre["groups"]))
+
+        # Collect the already-launched Dyson compilation futures now that rules_pre finished.
+        chosen = (0, 0) if selection is None else (selection_resident, selection_workspace)
+        chosen = tuple(a + b for a, b in zip(chosen, _dyson_phase(
+            dyson, solve_slope, roots, held, mesh_xy, receipt["algebra"]["linalg"], nq=len(qids), n=n,
+            extra=() if vertex is None else (contact,), mirrored=mirror is not None)))
 
         def device_groups():
             """The largest sample group on the devices: the ledger's, then the compiled check
@@ -4571,6 +4683,31 @@ def produce_sample_bank(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_i
             n_outputs=2 * rules["slots"], q_ids=tuple(response_rows),
             band_ranges=rules["band_ranges"], ordered=ordered, vertex=vertex,
             streamed=(stream_bank is not None))
+        # Overlap charge moment kernel compilation with sample-bank GPU execution
+        # (integrate_response_group + line_select) when moments will reuse the device carry.
+        if (vertex is None and stream_bank is None and wfns.green_parent is not None
+                and tuple(response_rows) == tuple(qids)):
+            from file_io.tangential_store import charge_representation
+            if charge_representation(meta) and _charge_moment_passes(wfns, meta, mesh_xy, ordered) is not None:
+                n_mom_out = 4 if ordered else 2
+                mom_carry_bytes = n_mom_out * len(qids) * face_bytes
+                if mom_carry_bytes <= ledger.room_bytes_per_rank(ambient):
+                    _, f_mom, u_mom, _, _ = response_weights(wfns, meta)
+                    mom_ranges = _moment_band_ranges(f_mom, u_mom)
+                    mom_kernel, mom_fixed, _ = _charge_moment_kernel(
+                        wfns, meta, mesh_xy=mesh_xy, q_ids=tuple(qids), ordered=ordered,
+                        band_ranges=mom_ranges, stream_pass=False)
+                    S = jax.ShapeDtypeStruct
+                    n_par = int(wfns.green_parent.plan.n_parent)
+                    nb_full = int(wfns.slices.nb_full)
+                    rep3 = NamedSharding(mesh_xy, P(None, None, None))
+                    rep0 = NamedSharding(mesh_xy, P())
+                    _compiled(mom_kernel, (
+                        *mom_fixed,
+                        S((4, n_par, nb_full), jnp.float64, sharding=rep3),
+                        S((4, n_par, nb_full), jnp.float64, sharding=rep3),
+                        S((), jnp.float64, sharding=rep0),
+                    ), ahead=True)
         if stream_bank is not None:
             pass_carry = 2*rules["slots"]*len(response_rows)*16*max(r*c for r, c, _ in segments[0])
             # The first segment's program places the kconv tables the rest share.
@@ -4740,6 +4877,14 @@ def produce_sample_bank(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_i
         # Every read is one q span: its value and slope rows, the unpack and the prefetch.
         receipt["bank_residence"]["device_bytes_per_rank"] = max(stream_bank.in_flight*pass_carry,
                                                                  3*2*q_width*face_bytes)
+
+    # Overlap first line-selection rSVD XLA compile with group direct-stream GPU execution.
+    if p1 > p0:
+        _pre_sels = list(line_selections.values()) if line_selections else (
+            [selection] if selection is not None else [])
+        for _sel in _pre_sels:
+            if hasattr(_sel, "precompile_ahead"):
+                _sel.precompile_ahead()
 
     for group in rules["groups"]:
         members = [int(m) for m in group["members"]]

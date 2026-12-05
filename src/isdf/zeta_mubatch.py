@@ -101,6 +101,9 @@ def owner_orbit_batches(plan, mu_pad: int, n_ranks: int, *, c_target: int):
         slot_of_packed=np.asarray(bins.packed_to_slot(int(mu_pad)), dtype=np.int32))
 
 
+_BEST_ORBIT_BATCHES_CACHE: dict = {}
+
+
 def best_owner_orbit_batches(plan, mu_pad: int, n_ranks: int, *, c_max: int):
     """The whole-orbit batching with the least padded work, bins of at most ``c_max``.
 
@@ -114,23 +117,39 @@ def best_owner_orbit_batches(plan, mu_pad: int, n_ranks: int, *, c_max: int):
     every bin fits ``c_max`` and the plan prices the widest batch that runs
     (CrI3 24x24 P36: 12-member orbits make the batch 432, not the 36 of
     c_max = 1).
-    The shape search runs the same LPT partition on orbit metadata, then
-    materializes endpoint/wrap tables only at the winning width. Candidate
-    order and the fixed-cost guess of one centroid are unchanged.
+    The shape search runs the same LPT partition on orbit metadata, skipping
+    provably equivalent capacities ``c' in [width, c]`` (monotonicity of LPT
+    bin counts implies identical placement and width) and stopping at the
+    widest orbit, then materializes endpoint/wrap tables only at the winning
+    width.
     """
-    if max(1, int(c_max)) == 1:
+    c_top = max(1, int(c_max))
+    if c_top == 1:
         return owner_orbit_batches(plan, mu_pad, n_ranks, c_target=1)
     from gw.centroid_k_unfold import _partition_orbit_bins, _unfold_orbit_packing
     packing = _unfold_orbit_packing(plan)
+    _, sizes, _ = packing
+    cache_key = (id(plan), int(mu_pad), int(n_ranks), c_top, int(sizes.size), int(sizes.sum()))
+    hit = _BEST_ORBIT_BATCHES_CACHE.get(cache_key)
+    if hit is not None:
+        return hit
+    max_orbit = int(sizes.max()) if sizes.size else 1
+    min_c = min(c_top, max_orbit)
     best = None
-    for c in range(max(1, int(c_max)), 0, -1):
+    c = c_top
+    while c >= min_c:
         _, loads, width = _partition_orbit_bins(packing, 1, c)
-        if best is not None and width > c_max:
-            continue                      # an orbit wider than c: no gain
-        cost = -(-len(loads) // int(n_ranks)) * (width + 1)
-        if best is None or cost < best[0]:
-            best = (cost, c)
-    return owner_orbit_batches(plan, mu_pad, n_ranks, c_target=best[1])
+        if not (best is not None and width > c_top):
+            cost = -(-len(loads) // int(n_ranks)) * (width + 1)
+            if best is None or cost < best[0]:
+                best = (cost, c)
+        # Every c' in [width, c] yields the identical LPT bin count and loads.
+        c = min(c - 1, int(width) - 1)
+    result = owner_orbit_batches(plan, mu_pad, n_ranks, c_target=best[1])
+    if len(_BEST_ORBIT_BATCHES_CACHE) >= 32:
+        _BEST_ORBIT_BATCHES_CACHE.pop(next(iter(_BEST_ORBIT_BATCHES_CACHE)))
+    _BEST_ORBIT_BATCHES_CACHE[cache_key] = result
+    return result
 
 
 def typed_child_G_tables(plan, *, fft_grid, sphere_par, gvec_child,

@@ -754,8 +754,10 @@ def test_w8_tangential_moments_8g_lehmann_parity_and_green_count(
         build_calls.clear()
         direct = owner.exact_bare_moments(
             wfns, meta, mesh_xy=mesh, q_ids=qids, execute=execute, ordered=ordered)[:-1]
-        # Every trace invokes build_G_parents exactly 8 times (4 Gf + 4 Gu), all real_weights=True!
-        assert len(build_calls) >= 8 and len(build_calls) % 8 == 0
+        # W10 lax.scan traces build_G_parents once for Gf (a in 0..3) and once
+        # for Gu (b in 0..3) instead of an 8-way Python unroll — still 8 unique
+        # Green builds at runtime, all with real_weights=True, 1/4 the HLO!
+        assert len(build_calls) >= 2 and len(build_calls) % 2 == 0
         assert all(rw is True for rw in build_calls)
 
         # 2. StreamedBank streamed_moment_totals (width=1 -> n_batch=2)

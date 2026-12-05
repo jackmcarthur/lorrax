@@ -1210,10 +1210,29 @@ def load_parent_psi_G(
         r_mu_dev = device_put_process_local(r_mu, rep)
         w_mu_dev = device_put_process_local(w_mu, rep)
 
+    ns = int(meta.nspinor) if bispinor else int(loader.nspinor)
+    store = host_tile = None
+    gspec_p = P(None, None, None, ('x', 'y'))
+    gspec = NamedSharding(mesh_xy, gspec_p)
+    # Single-chunk device retention with identical band window reuses g_chunk
+    # directly as store (eliminates zero_store + _gslot_insert_kernel executables
+    # and a full store copy).
+    single_chunk_keep = (
+        placement == "device" and nb_c <= w
+        and keep0 == b0 and keep1 == b1 and b0 < int(loader.nbands))
+    if with_faces:
         face_shape = (nk, nb_c, int(meta.nspinor), int(mu_pad))
-        zero_faces = _gslot_zeros_kernel(
-            mesh_xy, (face_shape, face_shape), (PSI_NMU_ACC_SPEC, PSI_MUNT_ACC_SPEC))
-        acc_y, acc_x = _priced_executable(zero_faces, (), "psi_G_store.gslot.zero_faces")()
+        if placement == "device" and not single_chunk_keep:
+            store_shape = (nk, nb_keep, ns, ngk_c)
+            zero_all = _gslot_zeros_kernel(
+                mesh_xy, (face_shape, face_shape, store_shape),
+                (PSI_NMU_ACC_SPEC, PSI_MUNT_ACC_SPEC, gspec_p))
+            acc_y, acc_x, store = _priced_executable(
+                zero_all, (), "psi_G_store.gslot.zero_faces_and_store")()
+        else:
+            zero_faces = _gslot_zeros_kernel(
+                mesh_xy, (face_shape, face_shape), (PSI_NMU_ACC_SPEC, PSI_MUNT_ACC_SPEC))
+            acc_y, acc_x = _priced_executable(zero_faces, (), "psi_G_store.gslot.zero_faces")()
         _, finish = _centroid_face_kernels(
             b0, meta, mu_active_mask, n_rmu, int(mu_pad), b1 - b0, out_X, out_Y,
             stage_X, stage_Y)
@@ -1225,16 +1244,12 @@ def load_parent_psi_G(
                           device=NamedSharding(mesh_xy, PSI_NMU_ACC_SPEC))
         acc_x = jnp.zeros((1, 1, 1, P_), jnp.complex128,
                           device=NamedSharding(mesh_xy, PSI_MUNT_ACC_SPEC))
+        if placement == "device" and not single_chunk_keep:
+            shape = (nk, nb_keep, ns, ngk_c)
+            zero_store = _gslot_zeros_kernel(mesh_xy, (shape,), (gspec_p,))
+            store = _priced_executable(zero_store, (), "psi_G_store.gslot.zero_store")()
 
-    ns = int(meta.nspinor) if bispinor else int(loader.nspinor)
-    store = host_tile = None
-    gspec_p = P(None, None, None, ('x', 'y'))
-    gspec = NamedSharding(mesh_xy, gspec_p)
-    if placement == "device":
-        shape = (nk, nb_keep, ns, ngk_c)
-        zero_store = _gslot_zeros_kernel(mesh_xy, (shape,), (gspec_p,))
-        store = _priced_executable(zero_store, (), "psi_G_store.gslot.zero_store")()
-    elif placement == "host":
+    if placement == "host":
         if len(mesh_xy.local_devices) != 1:
             raise ValueError("load_parent_psi_G(placement='host') wants one "
                              "device per process (the LORRAX launch).")
@@ -1242,6 +1257,34 @@ def load_parent_psi_G(
     ngk_in = int(loader.ngkmax)
     t_read = t_xform = t_keep = 0.0
     import time as _time
+    from common.jax_compile_cache import compile_ahead
+    from common.wfn_transforms import _EXECUTABLES
+    from dataclasses import replace as _replace
+    from common.gpu_utils import device_budget_bytes as _dev_budget
+    from lxkit import memory as _lx_memory
+    from runtime.aot_memory import compiled_price as _compiled_price
+
+    def _start_ahead(kern, args):
+        key = (kern, tuple((tuple(a.shape), str(a.dtype), getattr(a, "sharding", None))
+                           for a in jax.tree.leaves(args)))
+        if key in _EXECUTABLES:
+            return key, None
+        return key, compile_ahead(kern, *args)
+
+    def _finish_priced(key, fut, stage, extra=0):
+        if key not in _EXECUTABLES:
+            _EXECUTABLES[key] = fut.result()
+        compiled = _EXECUTABLES[key]
+        _dev_budget()
+        ranks = len(jax.tree.leaves(compiled.output_shardings)[0].device_set)
+        face = all(isinstance(s, NamedSharding) and set(jax.tree.leaves(tuple(s.spec)))
+                   == set(s.mesh.axis_names) for s in jax.tree.leaves(compiled.output_shardings))
+        price = _replace(_compiled_price(compiled=compiled, ranks=ranks, face=face,
+                         source=stage, extra=int(extra)), increment=True)
+        _lx_memory.admit(stage, price, _lx_memory.room(bucketed=False))
+        _lx_memory.book(price)
+        return compiled
+
     consumers, inserts = {}, {}
     pending = None
     for lo in range(b0, b0 + nb_c, w):
@@ -1251,20 +1294,22 @@ def load_parent_psi_G(
         first, last = max(lo, keep0), min(lo + wc, keep1)
         n_copy = last - first
         chunk_bytes = nk * wc * ns * ngk_c * 16 // P_
+        # Overlap XLA compilation of a2a_faces (and insert) with the HDF5 read below.
+        consumer_pending = None
         if wc not in consumers:
             kern = _gslot_face_kernel(mesh_xy, fft_grid, nk, wc, ns, ngk_c,
                                       int(mu_pad), int(mu_t), with_faces, ngk_in=ngk_in)
             abstract = jax.ShapeDtypeStruct((nk, wc, ns, ngk_in), jnp.complex128,
                 sharding=NamedSharding(mesh_xy, band_sphere_spec()))
             args = (abstract, sidx, kvecs_dev, r_mu_dev, w_mu_dev, acc_y, acc_x, jnp.int32(0))
-            consumers[wc] = _priced_executable(kern, args,
-                "psi_G_store.gslot.a2a_faces", extra=chunk_bytes)
-        if placement == "device" and n_copy > 0 and (wc, n_copy) not in inserts:
+            consumer_pending = _start_ahead(kern, args)
+        insert_pending = None
+        if (placement == "device" and not single_chunk_keep
+                and n_copy > 0 and (wc, n_copy) not in inserts):
             g_abs = jax.ShapeDtypeStruct((nk, wc, ns, ngk_c), jnp.complex128, sharding=gspec)
-            inserts[(wc, n_copy)] = _priced_executable(
+            insert_pending = _start_ahead(
                 _gslot_insert_kernel(mesh_xy, n_copy),
-                (store, g_abs, jnp.int32(0), jnp.int32(0)),
-                "psi_G_store.gslot.keep", extra=chunk_bytes)
+                (store, g_abs, jnp.int32(0), jnp.int32(0)))
         t0 = _time.perf_counter()
         with timing.section("psi_G_store.gslot.read"):
             chunk = load_psi_gflat_padded(
@@ -1274,6 +1319,12 @@ def load_parent_psi_G(
             if chunk is None:          # wholly past the file's bands: zeros
                 continue
         t1 = _time.perf_counter()
+        if consumer_pending is not None:
+            consumers[wc] = _finish_priced(
+                *consumer_pending, "psi_G_store.gslot.a2a_faces", extra=chunk_bytes)
+        if insert_pending is not None:
+            inserts[(wc, n_copy)] = _finish_priced(
+                *insert_pending, "psi_G_store.gslot.keep", extra=chunk_bytes)
         if pending is not None:
             # Depth-1 throttle: previous chunk's GPU work overlapped this read;
             # drain it now so at most one extra chunk is ever live on device.
@@ -1288,8 +1339,12 @@ def load_parent_psi_G(
         with timing.section("psi_G_store.gslot.keep"):
             if placement != "none" and n_copy > 0:
                 if placement == "device":
-                    store = inserts[(wc, n_copy)](
-                        store, g_chunk, jnp.int32(first - lo), jnp.int32(first - keep0))
+                    if single_chunk_keep:
+                        store = g_chunk
+                        g_chunk = None
+                    else:
+                        store = inserts[(wc, n_copy)](
+                            store, g_chunk, jnp.int32(first - lo), jnp.int32(first - keep0))
                     pending = (store, acc_y, acc_x) if with_faces else store
                 elif placement == "host":
                     retained = g_chunk[:, first - lo:last - lo]
