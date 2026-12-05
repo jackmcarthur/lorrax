@@ -770,13 +770,15 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         held_errors_passivity_moments_scope='delivered parent' if keep_parent[slot] else 'unreduced parent',
                         parent_reciprocity=old_gate, reciprocity_scope='delivered model')
                 width = column_extent(int(counts.max()))
-                factor = child[0] if execution == 'face' else to_face(child[0])
-                factors[i] = face_rows(mesh_xy, tuple(range(real)), width)(factor)
+                factors[i] = (
+                    face_rows(mesh_xy, tuple(range(real)), width)(child[0])
+                    if execution == 'face' else
+                    batch_to_face(mesh_xy, real=real, width=width)(child[0]))
                 store_poles[i] = (
                     tuple(device_put_process_local(a, replicated) for a in child[1:]),
                     (int(real), int(width)))
                 store_counts[i] = counts
-                del parent, child, factor
+                del parent, child
                 ledger.live_stages = upstream
             budget.retained_panels = retained_models()
     if ordered_tail:
