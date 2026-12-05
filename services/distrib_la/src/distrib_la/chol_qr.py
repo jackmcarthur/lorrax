@@ -161,15 +161,10 @@ def batched_chol_qr2(A, *, rcond: float | None = None, return_r: bool = True):
         r_flat = r_fast.reshape(n_batch, n, n)
 
         def _fallback_qr_both(_):
-            def _one(args):
-                ai, hi, qi, ri = args
-                return jax.lax.cond(
-                    hi,
-                    lambda _: (qi, ri),
-                    lambda _: tuple(jnp.linalg.qr(ai, mode="reduced")),
-                    None,
-                )
-            qf, rf = jax.lax.map(_one, (a_flat, h_flat, q_flat, r_flat))
+            a_safe = jnp.where(h_flat[:, None, None], eye_mn[None, :, :], a_flat)
+            qf_qr, rf_qr = jax.vmap(lambda ai: jnp.linalg.qr(ai, mode="reduced"))(a_safe)
+            qf = jnp.where(h_flat[:, None, None], q_flat, qf_qr)
+            rf = jnp.where(h_flat[:, None, None], r_flat, rf_qr)
             return qf.reshape(A.shape), rf.reshape(batch_shape + (n, n))
 
         return jax.lax.cond(
@@ -180,15 +175,9 @@ def batched_chol_qr2(A, *, rcond: float | None = None, return_r: bool = True):
         )
 
     def _fallback_qr_only(_):
-        def _one(args):
-            ai, hi, qi = args
-            return jax.lax.cond(
-                hi,
-                lambda _: qi,
-                lambda _: jnp.linalg.qr(ai, mode="reduced")[0],
-                None,
-            )
-        qf = jax.lax.map(_one, (a_flat, h_flat, q_flat))
+        a_safe = jnp.where(h_flat[:, None, None], eye_mn[None, :, :], a_flat)
+        qf_qr = jax.vmap(lambda ai: jnp.linalg.qr(ai, mode="reduced")[0])(a_safe)
+        qf = jnp.where(h_flat[:, None, None], q_flat, qf_qr)
         return qf.reshape(A.shape)
 
     return jax.lax.cond(
@@ -392,17 +381,13 @@ def batched_hermitian_subspace_eigh(
     v_fin = jnp.matmul(x_fin, u_fin)
 
     if fallback_to_eigh:
+        eye_n = jnp.eye(n, dtype=a_flat.dtype)
+
         def _fallback_eigh(_):
-            def _one(args):
-                ai, oki, mui, vi = args
-
-                def _solve_one(_):
-                    w_i, q_i = eigh_local(_sym(ai))
-                    return w_i[::-1][:ell], q_i[:, ::-1][:, :ell]
-
-                return jax.lax.cond(oki, lambda _: (mui, vi), _solve_one, None)
-
-            m_fb, v_fb = jax.lax.map(_one, (a_flat, ok_fin, mu_fin, v_fin))
+            a_safe = jnp.where(ok_fin[:, None, None], eye_n[None, :, :], _sym(a_flat))
+            w_all, q_all = eigh_local(a_safe)
+            m_fb = jnp.where(ok_fin[:, None], mu_fin, w_all[:, ::-1][:, :ell])
+            v_fb = jnp.where(ok_fin[:, None, None], v_fin, q_all[:, :, ::-1][:, :, :ell])
             return m_fb, v_fb, jnp.ones((n_batch,), dtype=bool)
 
         mu_fin, v_fin, ok_fin = jax.lax.cond(

@@ -322,7 +322,7 @@ NATIVE_LOCAL_OPS = ('eigh', 'project', 'reconstruct', 'ortho', 'store', 'gram',
 #: ``"devsize"``: ``active_devsize.cc``, run-time compiled kernels that read the descriptor on
 #: the device (no per-call host sync, owner rule), and :meth:`LocalSubspacePlan._capacity_eigh`
 #: (no ``lorrax_active_subspace_eigh``).
-NATIVE_HANDLERS = {"CUDA": "blas", "ROCM": "devsize"}
+NATIVE_HANDLERS = {"CUDA": "devsize", "ROCM": "devsize"}
 
 
 def native_fields(leg):
@@ -336,9 +336,11 @@ def native_fields(leg):
     cubin_dir = ''
     if handlers == 'devsize':
         from distrib_la.local_eigh import BATCHED_EIGH_ROUTE
-        result = probe_target(BATCHED_EIGH_ROUTE[leg.key].target, leg.key)
-        if not result.ok:
-            raise RuntimeError(f'active subspace capacity eigensolve unavailable: {result}')
+        row = BATCHED_EIGH_ROUTE.get(leg.key)
+        if row is not None:
+            result = probe_target(row.target, leg.key)
+            if not result.ok:
+                raise RuntimeError(f'active subspace capacity eigensolve unavailable: {result}')
         from lxkit import user_cache_dir
         cubin_dir = str(user_cache_dir('active_subspace'))
     return dict(vendor=leg.vendor, handlers=handlers, leg_key=leg.key, cubin_dir=cubin_dir)

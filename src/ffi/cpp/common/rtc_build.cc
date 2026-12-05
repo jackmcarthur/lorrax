@@ -230,27 +230,125 @@ std::string arch_tag(const std::string& arch) {
     return t;
 }
 
+static bool make_dirs(const std::string& dir);
+
+static std::string node_meta_dir() {
+    static const std::string dir = [] {
+        const char* user = std::getenv("USER");
+        return "/tmp/lorrax-" + (user && *user ? std::string(user) : std::to_string(getuid())) + "/rtc-meta";
+    }();
+    return dir;
+}
+
+static std::string stat_token(const std::string& p) {
+    struct stat st{};
+    if (stat(p.c_str(), &st) != 0) return "";
+    std::ostringstream os;
+    os << static_cast<long long>(st.st_dev) << ":" << static_cast<long long>(st.st_ino) << ":"
+       << static_cast<long long>(st.st_mtime) << ":" << static_cast<long long>(st.st_size);
+    return os.str();
+}
+
+static bool node_meta_load(const std::string& tag, const std::string& key_str,
+                           const std::string& expect_tok, std::string* out) {
+    if (expect_tok.empty()) return false;
+    const std::string path = node_meta_dir() + "/" + tag + "_" + hex16(fnv1a(key_str)) + ".meta";
+    const std::string blob = read_file(path);
+    const size_t nl = blob.find('\n');
+    if (nl == std::string::npos) return false;
+    const std::string hdr = blob.substr(0, nl);
+    static constexpr std::string_view kPrefix = "LRXMETA1 ";
+    if (hdr.size() <= kPrefix.size() + 17 || hdr.compare(0, kPrefix.size(), kPrefix) != 0) return false;
+    const size_t sp = hdr.rfind(' ');
+    if (sp == std::string::npos || sp <= kPrefix.size()) return false;
+    const std::string tok = hdr.substr(kPrefix.size(), sp - kPrefix.size());
+    const std::string sig = hdr.substr(sp + 1);
+    if (tok != expect_tok || sig.size() != 16) return false;
+    const std::string payload = blob.substr(nl + 1);
+    if (hex16(fnv1a(payload)) != sig) return false;
+    *out = payload;
+    return true;
+}
+
+static void node_meta_store(const std::string& tag, const std::string& key_str,
+                            const std::string& tok, const std::string& payload) {
+    if (tok.empty()) return;
+    const std::string dir = node_meta_dir();
+    if (!make_dirs(dir)) return;
+    const std::string path = dir + "/" + tag + "_" + hex16(fnv1a(key_str)) + ".meta";
+    std::random_device rd;
+    const std::string tmp = path + ".tmp." + std::to_string(getpid()) + "." +
+                            hex16(rd() ^ (uint64_t(rd()) << 32));
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f) return;
+        f << "LRXMETA1 " << tok << ' ' << hex16(fnv1a(payload)) << '\n';
+        f.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+        if (!f.good()) { f.close(); unlink(tmp.c_str()); return; }
+    }
+    if (rename(tmp.c_str(), path.c_str()) != 0) unlink(tmp.c_str());
+}
+
+// Cache non-empty immutable toolchain version header contents per path (in-process + stat-validated
+// node-local /tmp stamp) so warm cubin lookups and peer ranks do not repeatedly open CFS files.
+static std::string read_version_file_cached(const std::string& path) {
+    static std::mutex mu;
+    static std::map<std::string, std::string> cache;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        auto it = cache.find(path);
+        if (it != cache.end()) return it->second;
+    }
+    const std::string tok = stat_token(path);
+    std::string text;
+    if (!node_meta_load("ver", path, tok, &text)) {
+        text = read_file(path);
+        if (!text.empty()) node_meta_store("ver", path, tok, text);
+    }
+    if (!text.empty()) {
+        std::lock_guard<std::mutex> lock(mu);
+        cache.emplace(path, text);
+    }
+    return text;
+}
+
 #if defined(LRX_LEG_CUDA)
-// The CUDA toolkit include next to the loaded libnvrtc (lib64 or targets/<arch>/lib).
+// The CUDA toolkit include next to the loaded libnvrtc (lib64 or targets/<arch>/lib); cached in-process.
 std::string toolkit_include(std::string* why) {
+    static std::mutex mu;
+    static bool resolved = false;
+    static std::string cached_inc, cached_why;
+    std::lock_guard<std::mutex> lock(mu);
+    if (resolved) {
+        if (cached_inc.empty() && why) *why = cached_why;
+        return cached_inc;
+    }
     Dl_info info{};
     if (!dladdr(reinterpret_cast<void*>(&nvrtcVersion), &info) || !info.dli_fname) {
-        *why = "dladdr(nvrtcVersion) found no library path"; return "";
+        cached_why = "dladdr(nvrtcVersion) found no library path";
+        resolved = true;
+        if (why) *why = cached_why;
+        return "";
     }
     std::string lib(info.dli_fname);
     lib = lib.substr(0, lib.find_last_of('/'));
     for (const char* rel : {"/../include", "/../../include"}) {
         const std::string inc = lib + rel;
-        if (exists(inc + "/cccl/cuda/std/type_traits") || exists(inc + "/cuda/std/type_traits")) return inc;
+        if (exists(inc + "/cccl/cuda/std/type_traits") || exists(inc + "/cuda/std/type_traits")) {
+            cached_inc = inc;
+            resolved = true;
+            return cached_inc;
+        }
     }
-    *why = "no include/cccl/cuda/std/type_traits beside the loaded libnvrtc (" + lib + ")";
+    cached_why = "no include/cccl/cuda/std/type_traits beside the loaded libnvrtc (" + lib + ")";
+    resolved = true;
+    if (why) *why = cached_why;
     return "";
 }
 
 // The nvidia-mathdx wheel's dist-info directory name(s) beside `root`
-// (<site>/nvidia/mathdx -> <site>/nvidia_mathdx-<version>.dist-info): cached
-// once per `root` so repeated mathdx_toolchain calls do not rescan site-packages
-// on CFS/Lustre.  "" when the headers are not a wheel install.
+// (<site>/nvidia/mathdx -> <site>/nvidia_mathdx-<version>.dist-info): cached in-process and via a
+// stat-validated node-local /tmp stamp so peer ranks and repeated runs skip CFS site-packages scans.
 static std::string mathdx_dist_info(const std::string& root) {
     static std::mutex mu;
     static std::map<std::string, std::string> cache;
@@ -258,18 +356,22 @@ static std::string mathdx_dist_info(const std::string& root) {
     auto it = cache.find(root);
     if (it != cache.end()) return it->second;
     const std::string site = root + "/../..";
-    DIR* d = opendir(site.c_str());
-    if (!d) return "";
-    std::vector<std::string> names;
-    while (dirent* e = readdir(d)) {
-        const std::string n(e->d_name);
-        if (n.rfind("nvidia_mathdx-", 0) == 0 && n.size() > 10 && n.substr(n.size() - 10) == ".dist-info")
-            names.push_back(n);
-    }
-    closedir(d);
-    std::sort(names.begin(), names.end());
+    const std::string tok = stat_token(site);
     std::string out;
-    for (const auto& n : names) out += n + ";";
+    if (!node_meta_load("mathdx", root, tok, &out)) {
+        DIR* d = opendir(site.c_str());
+        if (!d) return "";
+        std::vector<std::string> names;
+        while (dirent* e = readdir(d)) {
+            const std::string n(e->d_name);
+            if (n.rfind("nvidia_mathdx-", 0) == 0 && n.size() > 10 && n.substr(n.size() - 10) == ".dist-info")
+                names.push_back(n);
+        }
+        closedir(d);
+        std::sort(names.begin(), names.end());
+        for (const auto& n : names) out += n + ";";
+        node_meta_store("mathdx", root, tok, out);
+    }
     cache.emplace(root, out);
     return out;
 }
@@ -292,7 +394,7 @@ static std::string node_header_stage_path(const std::string& root, const std::st
         uint64_t h = fnv1a("");
         for (const std::string& f : {inc + "/cufftdx/cufftdx_version.hpp", inc + "/commondx/commondx_version.hpp",
                                      root + "/external/cutlass/include/cutlass/version.h", cccl})
-            h = fnv1a(f.substr(f.find_last_of('/') + 1) + "\x1e" + read_file(f), h);
+            h = fnv1a(f.substr(f.find_last_of('/') + 1) + "\x1e" + read_version_file_cached(f), h);
         h = fnv1a("mathdx-dist:" + mathdx_dist_info(root), h);
         const char* user = std::getenv("USER");
         it = paths.emplace(root + "|" + cuda_inc,
@@ -380,42 +482,38 @@ void mathdx_toolchain(const std::string& root, const std::string& cuda_inc, cons
 // directory.  So one image serves every install of one toolchain, and a cache or store built
 // from one checkout is a hit from any other.
 static std::string rtc_identity(const std::string& path) {
-    const size_t slash = path.find_last_of('/');
-    std::string id = slash == std::string::npos ? path : path.substr(slash + 1);
-    struct stat st;
-    if (stat(path.c_str(), &st) == 0) id += "#" + std::to_string(static_cast<long long>(st.st_size));
-    if (slash == std::string::npos) return id;
-    if (DIR* d = opendir((path.substr(0, slash) + "/../../..").c_str())) {
-        std::vector<std::string> names;
-        while (dirent* e = readdir(d)) {
-            const std::string n(e->d_name);
-            if ((n.rfind("nvidia_cuda_nvrtc", 0) == 0 || n.rfind("hiprtc", 0) == 0) &&
-                n.size() > 10 && n.substr(n.size() - 10) == ".dist-info")
-                names.push_back(n);
-        }
-        closedir(d);
-        std::sort(names.begin(), names.end());
-        for (const auto& n : names) id += ";" + n;
-    }
-    return id;
-}
-
-// Cache non-empty immutable toolchain version header contents per path so warm
-// cubin lookups do not re-open 4 header files on CFS/Lustre for every kernel.
-static std::string read_version_file_cached(const std::string& path) {
     static std::mutex mu;
     static std::map<std::string, std::string> cache;
-    {
-        std::lock_guard<std::mutex> lock(mu);
-        auto it = cache.find(path);
-        if (it != cache.end()) return it->second;
+    std::lock_guard<std::mutex> lock(mu);
+    if (auto it = cache.find(path); it != cache.end()) return it->second;
+    const size_t slash = path.find_last_of('/');
+    const std::string lib_tok = stat_token(path);
+    const std::string site = (slash == std::string::npos) ? std::string() : (path.substr(0, slash) + "/../../..");
+    const std::string site_tok = site.empty() ? std::string("nosite") : stat_token(site);
+    const std::string meta_tok = (!lib_tok.empty() && !site_tok.empty()) ? (lib_tok + "|" + site_tok) : std::string();
+    std::string id;
+    if (!node_meta_load("rtcid", path, meta_tok, &id)) {
+        id = slash == std::string::npos ? path : path.substr(slash + 1);
+        struct stat st;
+        if (stat(path.c_str(), &st) == 0) id += "#" + std::to_string(static_cast<long long>(st.st_size));
+        if (slash != std::string::npos) {
+            if (DIR* d = opendir(site.c_str())) {
+                std::vector<std::string> names;
+                while (dirent* e = readdir(d)) {
+                    const std::string n(e->d_name);
+                    if ((n.rfind("nvidia_cuda_nvrtc", 0) == 0 || n.rfind("hiprtc", 0) == 0) &&
+                        n.size() > 10 && n.substr(n.size() - 10) == ".dist-info")
+                        names.push_back(n);
+                }
+                closedir(d);
+                std::sort(names.begin(), names.end());
+                for (const auto& n : names) id += ";" + n;
+            }
+        }
+        node_meta_store("rtcid", path, meta_tok, id);
     }
-    std::string text = read_file(path);
-    if (!text.empty()) {
-        std::lock_guard<std::mutex> lock(mu);
-        cache.emplace(path, text);
-    }
-    return text;
+    cache.emplace(path, id);
+    return id;
 }
 
 uint64_t key(const Program& p, std::string* missing) {

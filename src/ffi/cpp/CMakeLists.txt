@@ -473,7 +473,6 @@ endif()  # LORRAX_FFI_HAVE_PHDF5
 set(LORRAX_FFI_SOURCES
     cusolvermp/c_api.cc
     active_subspace/active_eigh.cc
-    active_subspace/active_ops.cc
     cublas/local_active_gemm_ffi.cc
     cusolvermp/context.cc
     cusolvermp/eigh_ffi.cc
@@ -489,6 +488,9 @@ if(LORRAX_CUFFT_ON)
     add_library(build_kconv_mathdx_cuda OBJECT
         cufft/kconv_mathdx_cuda_ffi.cc
         cufft/kconv_outer_cuda_ffi.cc
+        # Sync-free active-subspace handlers with DEVICE-side descriptors (active_devsize.cc,
+        # NVRTC-built; replaces host-syncing active_ops.cc on the CUDA leg).
+        active_subspace/active_devsize.cc
         # The active-range GEMM with DEVICE-side bounds (active_gemm/: the ROCM leg's
         # leg-neutral source, NVRTC-built here; DMMA f64 on compute capability >= 8.0).
         active_gemm/active_gemm_device_ffi.cc
@@ -507,6 +509,12 @@ if(LORRAX_CUFFT_ON)
         "${CMAKE_CURRENT_SOURCE_DIR}/common"
         "${CMAKE_CURRENT_BINARY_DIR}"
         "${CMAKE_CURRENT_BINARY_DIR}/generated")
+    # The sync-free active-subspace kernels' text for NVRTC (active_subspace/active_dev_src.h.in).
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/active_subspace/active_dev_kernel.h" LRX_ACTIVE_DEV_SRC)
+    configure_file("${CMAKE_CURRENT_SOURCE_DIR}/active_subspace/active_dev_src.h.in"
+                   "${CMAKE_CURRENT_BINARY_DIR}/generated/active_dev_src.h" @ONLY)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+                 "${CMAKE_CURRENT_SOURCE_DIR}/active_subspace/active_dev_kernel.h")
     # The device-bounds active-range GEMM kernel as text for NVRTC (the ROCM leg's same rule).
     file(READ "${CMAKE_CURRENT_SOURCE_DIR}/active_gemm/active_gemm_kernel.h" LRX_ACTIVE_GEMM_SRC)
     configure_file("${CMAKE_CURRENT_SOURCE_DIR}/active_gemm/active_gemm_src.h.in"
@@ -538,6 +546,8 @@ if(LORRAX_CUFFT_ON)
         cufft/fourier_plan.cu
         cufft/fourier_plan_cuda_ffi.cc
     )
+else()
+    list(APPEND LORRAX_FFI_SOURCES active_subspace/active_ops.cc)
 endif()
 if(LORRAX_FFI_HAVE_PHDF5)
     list(APPEND LORRAX_FFI_SOURCES

@@ -148,6 +148,7 @@ from common.collectives import (gather_to_host, process_count, process_rank, psu
                                 replicate_to_mesh)
 from common.log import block, get_logger
 from distrib_la import plan_subspace
+from solvers.davidson import _gather_replicated_tree
 from solvers.davidson_fixed import (BAD_INITIAL, BAD_TOLERANCE, CONVERGED, ITERATION_LIMIT,
                                     NO_DIRECTIONS, NONFINITE, RUNNING, STALLED)
 from solvers.subspace_numerics import _RANK_DROP_RTOL, _rank_whitener
@@ -1129,17 +1130,27 @@ def sp_davidson(
         """A host array every rank holds, as a replicated operand (no collective)."""
         return jnp.asarray(a) if mesh is None else replicate_to_mesh(np.asarray(a), mesh)
 
-    def apply_rows(Pb, MPb, rank):
-        """``M`` on rows ``[0, rank)`` of ``Pb`` in a single unsplit block call.
+    def _bucket_width(width: int) -> int:
+        if width <= 0:
+            return 0
+        return min(nb2, 1 << (width - 1).bit_length())
 
-        Avoiding power-of-two splitting eliminates redundant full-operator
-        (``W_R`` / ``psi``) reads when ``rank`` has multiple set bits (e.g.
-        ``14 = 8 + 4 + 2`` previously read ``W_R`` 3x per iteration).
+    def apply_rows(Pb, MPb, rank):
+        """``M`` on rows ``[0, rank)`` of ``Pb`` in a single bucketed block call.
+
+        Bucketing ``rank`` up to ``min(2 * nb, 2**ceil(log2(rank)))`` keeps a
+        single full-operator pass per iteration (avoiding redundant ``W_R`` /
+        ``psi`` reads from binary splitting) while capping compiled applier
+        widths to ``O(log2(2 * nb))`` instead of compiling a new JIT on every
+        integer rank as roots lock.  Rows ``[rank, bucket)`` of ``Pb`` are
+        strictly zero from ``_real_whiten(..., columns=rank)`` and are ignored
+        by ``alg.extend(..., rank)`` and ``add_panels``.
         """
         width = int(rank)
         if width <= 0:
             return MPb
-        return ops.apply(width)(data, Pb, MPb, np.int32(0))
+        bucket = _bucket_width(width)
+        return ops.apply(bucket)(data, Pb, MPb, np.int32(0))
 
     kind = float if paired else complex
     Mr, S = np.zeros((cap, cap), kind), np.zeros((cap, cap), kind)
@@ -1150,10 +1161,15 @@ def sp_davidson(
         (unpaired: of ``G = V^H K V`` and ``St = V^H Sigma V``); returns False
         on a non-finite panel."""
         if paired:
-            pm, po = (host(a)[:m + rank, :rank] for a in (pm, po))
+            pm_h, po_h = _gather_replicated_tree((pm, po))
+            pm = np.asarray(pm_h)[:m + rank, :rank]
+            po = np.asarray(po_h)[:m + rank, :rank]
             ps = po
         else:
-            pm, ps, po = (host(a)[:m + rank, :rank] for a in (pm, ps, po))
+            pm_h, ps_h, po_h = _gather_replicated_tree((pm, ps, po))
+            pm = np.asarray(pm_h)[:m + rank, :rank]
+            ps = np.asarray(ps_h)[:m + rank, :rank]
+            po = np.asarray(po_h)[:m + rank, :rank]
         if not (np.all(np.isfinite(pm)) and np.all(np.isfinite(ps))):
             return False
         if paired:

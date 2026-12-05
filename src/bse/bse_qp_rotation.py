@@ -96,13 +96,50 @@ def star_parents(irr_idx_k, sym_idx_k, n_sym_spatial, kirr_fullids):
     return parent, antiunitary
 
 
-def star_relation_residuals(M, parent, antiunitary):
+@functools.lru_cache(maxsize=16)
+def _star_relation_residuals_kernel(mesh_xy):
+    """2D-sharded star-relation residual norms ``(nk,)`` without gathering ``(nk, nb, nb)``."""
+    from jax import shard_map
+    from lxkit import ordered_psum
+
+    def _local(m_loc, parent_loc, anti_loc):
+        mp = m_loc[parent_loc]
+        conj = anti_loc[:, None, None]
+        stated = jnp.where(conj, jnp.conj(mp), mp)
+        other = jnp.where(conj, mp, jnp.conj(mp))
+        norm_sq = ordered_psum(jnp.sum(jnp.abs(mp) ** 2, axis=(1, 2)), ("x", "y"))
+        res_sq = ordered_psum(jnp.sum(jnp.abs(m_loc - stated) ** 2, axis=(1, 2)), ("x", "y"))
+        oth_sq = ordered_psum(jnp.sum(jnp.abs(m_loc - other) ** 2, axis=(1, 2)), ("x", "y"))
+        denom = jnp.maximum(jnp.sqrt(norm_sq), jnp.asarray(np.finfo(float).tiny, dtype=jnp.float64))
+        return jnp.sqrt(res_sq) / denom, jnp.sqrt(oth_sq) / denom
+
+    return jax.jit(shard_map(
+        _local, mesh=mesh_xy,
+        in_specs=(P(None, "x", "y"), P(), P()),
+        out_specs=(P(), P()), check_vma=False))
+
+
+def _star_relation_residuals_sharded(M_sh, parent, antiunitary, *, mesh_xy):
+    """Relative Frobenius star residuals of a ``P(None, 'x', 'y')`` stack (returns host ``(nk,)``)."""
+    from common.collectives import device_put_process_local, gather_to_host
+
+    rep = NamedSharding(mesh_xy, P())
+    parent_dev = device_put_process_local(np.asarray(parent, dtype=np.int32), rep)
+    anti_dev = device_put_process_local(np.asarray(antiunitary, dtype=bool), rep)
+    res_dev, oth_dev = _star_relation_residuals_kernel(mesh_xy)(M_sh, parent_dev, anti_dev)
+    res_h, oth_h = (np.asarray(gather_to_host(x), dtype=np.float64) for x in (res_dev, oth_dev))
+    return res_h, oth_h
+
+
+def star_relation_residuals(M, parent, antiunitary, *, mesh_xy=None):
     """Relative residuals of ``M_k = M_p`` (unitary) / ``M_p*`` (antiunitary).
 
     Parameters
     ----------
-    M : (nk, nb, nb) complex — a k-diagonal band matrix on the full BZ.
+    M : (nk, nb, nb) complex — a k-diagonal band matrix on the full BZ,
+        either host NumPy or 2D-sharded ``P(None, 'x', 'y')`` JAX array.
     parent, antiunitary : from :func:`star_parents`.
+    mesh_xy : optional 2D JAX mesh for sharded ``M``.
 
     Returns
     -------
@@ -111,6 +148,11 @@ def star_relation_residuals(M, parent, antiunitary):
         under the opposite rule.  The second is the check's sensitivity: a
         rule the data cannot tell apart from its opposite certifies nothing.
     """
+    if isinstance(M, jax.Array) and isinstance(getattr(M, "sharding", None), NamedSharding):
+        spec = tuple(M.sharding.spec)
+        if len(spec) >= 3 and spec[1] == "x" and spec[2] == "y":
+            mesh = M.sharding.mesh if mesh_xy is None else mesh_xy
+            return _star_relation_residuals_sharded(M, parent, antiunitary, mesh_xy=mesh)
     M = np.asarray(M)
     Mp = M[np.asarray(parent)]
     conj = np.asarray(antiunitary, dtype=bool)[:, None, None]
@@ -174,19 +216,36 @@ def qp_window_from_artifact(U, E, band_range, *, n_occ, n_val, n_cond,
             f"closure against bands above the QP block cannot be checked.")
     val = np.arange(lo, n_occ) - q0
     cond = np.arange(n_occ, hi) - q0
-    weight = np.abs(U) ** 2
+    u_val = np.asarray(U[:, :, val], dtype=np.complex128)
+    u_cond = np.asarray(U[:, :, cond], dtype=np.complex128)
+    return _qp_window_from_columns(
+        u_val, u_cond, E, band_range=(q0, q1), n_occ=n_occ,
+        n_val=n_val, n_cond=n_cond, val=val, cond=cond)
+
+
+def _qp_window_from_columns(u_val, u_cond, E, *, band_range, n_occ, n_val, n_cond, val, cond):
+    """Build the BSE window dict and leakage/cross-gap diagnostics from ``(nv, nc)`` columns only."""
+    q0, _ = (int(b) for b in band_range)
+    lo, hi = n_occ - n_val, n_occ + n_cond
     window = np.concatenate([val, cond])
-    leak = 1.0 - weight[:, lo - q0:hi - q0, :][:, :, window].sum(axis=1)
+    w_val = np.abs(u_val) ** 2
+    w_cond = np.abs(u_cond) ** 2
+    in_win = np.concatenate(
+        [w_val[:, lo - q0:hi - q0, :].sum(axis=1),
+         w_cond[:, lo - q0:hi - q0, :].sum(axis=1)],
+        axis=1,
+    )
+    leak = 1.0 - in_win
     k_leak, i_leak = np.unravel_index(int(np.argmax(leak)), leak.shape)
     split = n_occ - q0
-    theta_vc = np.linalg.norm(U[:, :split, :][:, :, cond], axis=(1, 2))
-    theta_cv = np.linalg.norm(U[:, split:, :][:, :, val], axis=(1, 2))
-    cross = np.concatenate([weight[:, :split, :][:, :, cond].sum(axis=1),
-                            weight[:, split:, :][:, :, val].sum(axis=1)],
+    theta_vc = np.linalg.norm(u_cond[:, :split, :], axis=(1, 2))
+    theta_cv = np.linalg.norm(u_val[:, split:, :], axis=(1, 2))
+    cross = np.concatenate([w_cond[:, :split, :].sum(axis=1),
+                            w_val[:, split:, :].sum(axis=1)],
                            axis=1)
     return {
         "n_val": n_val, "n_cond": n_cond,
-        "U_val": U[:, :, val], "U_cond": U[:, :, cond],
+        "U_val": u_val, "U_cond": u_cond,
         "eps_v": E[:, val], "eps_c": E[:, cond],
         "diagnostics": {
             "dft_window_leakage_max": float(leak.max()),
@@ -252,6 +311,115 @@ def _source_band_matrices(psi_v, psi_c, *, replicated):
             jax.lax.with_sharding_constraint(s_z, replicated))
 
 
+@functools.lru_cache(maxsize=16)
+def _psi_to_face_kernel(mesh_xy, nbp: int, mup: int):
+    sh_out = NamedSharding(mesh_xy, P(None, "x", None, "y"))
+
+    @functools.partial(jax.jit, out_shardings=sh_out)
+    def _prep(psi_v, psi_c):
+        psi = jnp.concatenate([psi_v, psi_c], axis=1)
+        nb = int(psi.shape[1])
+        mu = int(psi.shape[3])
+        if nbp > nb or mup > mu:
+            psi = jnp.pad(psi, ((0, 0), (0, nbp - nb), (0, 0), (0, mup - mu)))
+        return jax.lax.with_sharding_constraint(psi, sh_out)
+
+    return _prep
+
+
+def _source_band_matrices_sharded(psi_v, psi_c, *, mesh_xy):
+    """2D-sharded ``S`` and ``S^z`` on ``P(None, 'x', 'y')`` via ``distrib_la.matmul`` (O(1/P) HBM)."""
+    import distrib_la as dla
+    from runtime.padding import padded_axis
+
+    nb = int(psi_v.shape[1]) + int(psi_c.shape[1])
+    mu = int(psi_v.shape[3])
+    nbp = int(padded_axis(nb, mesh_xy, name="qp star gauge bands").carrier)
+    mup = int(padded_axis(mu, mesh_xy, name="qp star gauge centroids").carrier)
+    psi_4d = _psi_to_face_kernel(mesh_xy, nbp, mup)(psi_v, psi_c)
+    if int(psi_4d.shape[2]) == 2:
+        up_c = jnp.conj(psi_4d[:, :, 0, :])
+        dn_c = jnp.conj(psi_4d[:, :, 1, :])
+        s_up = dla.matmul(up_c, up_c, mesh=mesh_xy, transb="C",
+                          backend="distributed", batched_route="auto")
+        s_dn = dla.matmul(dn_c, dn_c, mesh=mesh_xy, transb="C",
+                          backend="distributed", batched_route="auto")
+        s = s_up + s_dn
+        s_z = s_up - s_dn
+        del up_c, dn_c, s_up, s_dn, psi_4d
+        return s, s_z
+    p_c = jnp.conj(psi_4d[:, :, 0, :])
+    s = dla.matmul(p_c, p_c, mesh=mesh_xy, transb="C",
+                   backend="distributed", batched_route="auto")
+    del p_c, psi_4d
+    return s, s
+
+
+@functools.lru_cache(maxsize=16)
+def _check_unitarity_and_finite_kernel(mesh_xy, nb: int, nbp: int):
+    from jax import lax, shard_map
+
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    bx, by = int(nbp) // px, int(nbp) // py
+
+    def _finite_local(u_loc):
+        ok = jnp.all(jnp.isfinite(u_loc)).astype(jnp.int32)
+        return lax.pmin(ok, ("x", "y"))
+
+    def _unitary_local(g_loc):
+        rx = lax.axis_index("x")
+        ry = lax.axis_index("y")
+        i_glob = rx * bx + jnp.arange(bx, dtype=jnp.int32)
+        j_glob = ry * by + jnp.arange(by, dtype=jnp.int32)
+        live = (i_glob[:, None] < nb) & (j_glob[None, :] < nb)
+        diag = live & (i_glob[:, None] == j_glob[None, :])
+        diff = jnp.where(live[None], g_loc - jnp.where(diag[None], 1.0, 0.0), 0.0)
+        return lax.pmax(jnp.max(jnp.abs(diff)), ("x", "y"))
+
+    return (
+        jax.jit(shard_map(_finite_local, mesh=mesh_xy, in_specs=P(None, "x", "y"),
+                          out_specs=P(), check_vma=False)),
+        jax.jit(shard_map(_unitary_local, mesh=mesh_xy, in_specs=P(None, "x", "y"),
+                          out_specs=P(), check_vma=False)),
+    )
+
+
+@functools.lru_cache(maxsize=16)
+def _scale_u_cols_kernel(mesh_xy):
+    from jax import shard_map
+
+    def _local(u_loc, e_y):
+        return u_loc * e_y[:, None, :]
+
+    return jax.jit(shard_map(
+        _local, mesh=mesh_xy,
+        in_specs=(P(None, "x", "y"), P(None, "y")),
+        out_specs=P(None, "x", "y"), check_vma=False))
+
+
+@functools.lru_cache(maxsize=16)
+def _slice_cols_kernel(mesh_xy, nbp: int):
+    from jax import lax, shard_map
+    from lxkit import ordered_psum
+
+    py = int(mesh_xy.shape["y"])
+    by = int(nbp) // py
+
+    def _local(u_loc, cols_loc):
+        ry = lax.axis_index("y")
+        j0 = ry * by
+        owned = (cols_loc >= j0) & (cols_loc < j0 + by)
+        local_idx = jnp.where(owned, cols_loc - j0, 0)
+        picked = u_loc[:, :, local_idx]
+        masked = jnp.where(owned[None, None, :], picked, 0.0)
+        return ordered_psum(masked, "y")
+
+    return jax.jit(shard_map(
+        _local, mesh=mesh_xy,
+        in_specs=(P(None, "x", "y"), P()),
+        out_specs=P(None, "x", None), check_vma=False))
+
+
 @functools.partial(jax.jit, static_argnames=("sharding",))
 def _rotate_block(psi_v, psi_c, u_val, u_cond, *, sharding):
     """Eq. (2) for the window's valence and conduction columns."""
@@ -279,14 +447,14 @@ def rotate_window_psi(psi_v_src, psi_c_src, qp, mesh_xy, *, log=log.info):
         P(None, None, None, 'x').  The band contraction is local on every
         device; the replicated U columns are ``nk·nb·(nv+nc)·16`` bytes.
     """
-    from common.collectives import device_put_process_local, gather_to_host
+    from common.collectives import device_put_process_local
     replicated = NamedSharding(mesh_xy, P())
     if qp["certify_psi_star"]:
-        S, Sz = _source_band_matrices(psi_v_src, psi_c_src,
-                                      replicated=replicated)
+        S_sh, Sz_sh = _source_band_matrices_sharded(psi_v_src, psi_c_src, mesh_xy=mesh_xy)
         qp["diagnostics"]["psi_star"] = certify_star_gauge(
-            gather_to_host(S), gather_to_host(Sz), qp["parent"],
-            qp["antiunitary"], where=os.path.basename(qp["path"]), log=log)
+            S_sh, Sz_sh, qp["parent"], qp["antiunitary"],
+            where=os.path.basename(qp["path"]), log=log)
+        del S_sh, Sz_sh
     else:
         qp["diagnostics"]["psi_star"] = None
         log("  [qp-rotations] the restart stores psi on every full-BZ k: no "
@@ -445,23 +613,229 @@ def _qp_dipole_program(mesh_xy, split, logical, nc, nv):
     return jax.jit(compute, out_shardings=(NamedSharding(mesh_xy, P(None, None, "x", "y")), face))
 
 
+def _read_qp_rotations_metadata(h5_path: str) -> dict:
+    """Read small metadata and ``E_qp_nk_rydberg`` from ``qp_wfn_rotations.h5`` without loading ``U_mnk``."""
+    from file_io.qp_wfn import (
+        QP_ROT_METADATA_DATASETS,
+        QP_ROT_WFN_FINGERPRINT_ATTR,
+        QP_ROT_WFN_FINGERPRINT_SCHEME_ATTR,
+        _require_wfn_fingerprint,
+    )
+    from file_io.restart_bundle import open_h5_settled, read_qp_rotations_full_bz
+
+    path = os.fspath(h5_path)
+    arrays = read_qp_rotations_full_bz(path, datasets=("E_qp_nk_rydberg",))
+    with open_h5_settled(path, "r") as h5:
+        missing = [name for name in ("U_mnk", "E_qp_nk_rydberg") if name not in h5]
+        missing.extend(name for name in QP_ROT_METADATA_DATASETS if name not in h5)
+        if missing:
+            raise ValueError(
+                f"{os.path.basename(path)} is not a complete QP rotation "
+                f"artifact; missing {sorted(set(missing))}.")
+        if "kirr_to_kfull" not in h5:
+            raise ValueError(
+                f"{os.path.basename(path)} is missing kirr_to_kfull; regenerate "
+                "the QP rotation artifact.")
+
+        def _text(value):
+            return value.decode("ascii") if isinstance(value, bytes) else str(value)
+
+        has_scheme = QP_ROT_WFN_FINGERPRINT_SCHEME_ATTR in h5.attrs
+        has_fingerprint = QP_ROT_WFN_FINGERPRINT_ATTR in h5.attrs
+        if has_scheme != has_fingerprint:
+            raise ValueError(
+                f"{os.path.basename(path)} has an incomplete source-WFN "
+                "identity: fingerprint and scheme attributes must appear together.")
+        if has_fingerprint:
+            scheme = _text(h5.attrs[QP_ROT_WFN_FINGERPRINT_SCHEME_ATTR])
+            fingerprint = _require_wfn_fingerprint(
+                _text(h5.attrs[QP_ROT_WFN_FINGERPRINT_ATTR]),
+                where=f"{os.path.basename(path)} source-WFN fingerprint")
+        else:
+            scheme = fingerprint = None
+        arrays.update({
+            "u_shape": tuple(int(s) for s in h5["U_mnk"].shape),
+            "band_range": np.asarray(h5["band_range"][()], dtype=np.int64),
+            "kpoints_crys": np.asarray(h5["kpoints_crys"][()], dtype=np.float64),
+            "kgrid": np.asarray(h5["kgrid"][()], dtype=np.int64),
+            "kirr_to_kfull": np.asarray(h5["kirr_to_kfull"][()], dtype=np.int64),
+            "source_wfn_fingerprint_scheme": scheme,
+            "source_wfn_fingerprint": fingerprint,
+        })
+    return arrays
+
+
+def _load_u_sharded_and_window(
+    path: str,
+    meta_artifact: dict,
+    *,
+    grid_k: np.ndarray,
+    header: dict,
+    stored_star,
+    parent: np.ndarray,
+    anti: np.ndarray,
+    n_occ: int,
+    n_val: int,
+    n_cond: int,
+    degeneracy_mode: str,
+    degeneracy_tol_ry: float,
+    mesh_xy,
+    log,
+):
+    """Collective ``SlabIO`` read of ``U_mnk`` at ``P(None, 'x', 'y')`` + sharded checks & slicing."""
+    import distrib_la as dla
+    from common.collectives import device_put_process_local, gather_to_host
+    from file_io.kin_ion import broadcast_ibz_to_full_bz
+    from file_io.slab_io import SlabIO
+    from runtime.padding import padded_axis
+
+    name = os.path.basename(path)
+    band_range = np.asarray(meta_artifact["band_range"], dtype=np.int64)
+    if band_range.shape != (2,):
+        raise ValueError(f"{name} band_range has shape {band_range.shape}, expected (2,).")
+    q0, q1 = (int(v) for v in band_range)
+    if q1 <= q0:
+        raise ValueError(f"{name} has empty/reversed QP band range [{q0},{q1}).")
+
+    expected_kpts = np.asarray(grid_k, dtype=np.float64)
+    rot_kpts = np.asarray(meta_artifact["kpoints_crys"], dtype=np.float64)
+    if rot_kpts.shape != expected_kpts.shape:
+        raise ValueError(
+            f"{name} kpoints_crys has shape {rot_kpts.shape}, expected "
+            f"{expected_kpts.shape} from the WFN symmetry service.")
+    if not np.all(np.isfinite(rot_kpts)) or not np.all(np.isfinite(expected_kpts)):
+        raise ValueError(f"{name} kpoints_crys contains non-finite values.")
+    expected_grid = np.asarray(header["grid"], dtype=np.int64)
+    rot_grid = np.asarray(meta_artifact["kgrid"], dtype=np.int64)
+    if (rot_grid.shape != (3,) or expected_grid.shape != (3,)
+            or not np.array_equal(rot_grid, expected_grid)):
+        raise ValueError(
+            f"{name} kgrid {rot_grid.tolist()} does not match the "
+            f"WFN/symmetry kgrid {expected_grid.tolist()}.")
+    dk = rot_kpts - expected_kpts
+    dk -= np.rint(dk)
+    worst_k = float(np.max(np.abs(dk))) if dk.size else 0.0
+    if worst_k > 1.0e-6:
+        bad = int(np.argmax(np.max(np.abs(dk), axis=1)))
+        raise ValueError(
+            f"{name} full-BZ k-point {bad} is {rot_kpts[bad].tolist()}, "
+            f"but the WFN symmetry service has {expected_kpts[bad].tolist()} "
+            f"(periodic max|Delta k|={worst_k:.3e}).")
+
+    E = np.asarray(meta_artifact["E_qp_nk_rydberg"], dtype=np.float64)
+    nk = int(expected_kpts.shape[0])
+    nb = q1 - q0
+    u_shape = meta_artifact["u_shape"]
+    if len(u_shape) != 3 or u_shape[1:] != (nb, nb):
+        raise ValueError(
+            f"{name} U_mnk has shape {u_shape}, expected (*,{nb},{nb}) from band_range.")
+    if stored_star is None and int(u_shape[0]) != nk:
+        raise ValueError(
+            f"{name} U_mnk has shape {u_shape}, expected ({nk},{nb},{nb}) "
+            "from the full k-set and band_range.")
+    if E.shape != (nk, nb):
+        raise ValueError(f"{name} E_qp_nk_rydberg has shape {E.shape}, expected ({nk},{nb}).")
+    if not np.all(np.isfinite(E)):
+        raise ValueError(f"{name} U_mnk/E_qp_nk_rydberg contains non-finite values.")
+
+    n_occ, n_val, n_cond = int(n_occ), int(n_val), int(n_cond)
+    lo, hi = n_occ - n_val, n_occ + n_cond
+    if not (q0 <= lo and hi <= q1 and q0 < n_occ < q1):
+        raise ValueError(
+            f"GATE bse_qp_window_outside_block: got BSE window [{lo}, {hi}) "
+            f"(n_occ {n_occ}); want it inside the QP rotation block "
+            f"[{q0}, {q1}) with the occupied boundary strictly inside.  why: "
+            f"outside the block there are no QP states, only DFT ones.  fix: "
+            f"narrow number_val_bands_fine/number_cond_bands_fine, or rerun the GW with a wider Σ window.")
+
+    nbp = int(padded_axis(nb, mesh_xy, name="qp rotation bands").carrier)
+    nk_stored = int(u_shape[0])
+    with SlabIO(path, mode="r", mesh=mesh_xy) as io:
+        U_stored = io.read_slab(
+            "U_mnk",
+            shape=(nk_stored, nbp, nbp),
+            valid_shape=(nk_stored, nb, nb),
+            partition_spec=P(None, "x", "y"),
+            dtype=np.complex128,
+        )
+    U_sh = (U_stored if stored_star is None
+            else broadcast_ibz_to_full_bz(U_stored, *stored_star))
+    if U_sh is not U_stored:
+        del U_stored
+    if tuple(int(s) for s in U_sh.shape) != (nk, nbp, nbp):
+        raise ValueError(
+            f"{name} unfolded U_mnk has shape {tuple(int(s) for s in U_sh.shape)}, "
+            f"expected ({nk},{nbp},{nbp}).")
+
+    finite_fn, unitary_fn = _check_unitarity_and_finite_kernel(mesh_xy, nb, nbp)
+    if not bool(int(np.asarray(gather_to_host(finite_fn(U_sh))))):
+        raise ValueError(f"{name} U_mnk/E_qp_nk_rydberg contains non-finite values.")
+    G_sh = dla.matmul(U_sh, U_sh, mesh=mesh_xy, transa="C",
+                      backend="distributed", batched_route="auto")
+    residual = float(np.asarray(gather_to_host(unitary_fn(G_sh))))
+    del G_sh
+    if residual > 1.0e-10:
+        raise ValueError(
+            f"{name} U_mnk is not unitary: max|U^H U-I|={residual:.3e} > 1e-10.")
+
+    e_pad = np.zeros((nk, nbp), dtype=np.float64)
+    e_pad[:, :nb] = E
+    e_y = device_put_process_local(e_pad, NamedSharding(mesh_xy, P(None, "y")))
+    U_E = _scale_u_cols_kernel(mesh_xy)(U_sh, e_y)
+    del e_y
+    H_sh = dla.matmul(U_E, U_sh, mesh=mesh_xy, transb="C",
+                      backend="distributed", batched_route="auto")
+    del U_E
+    h_res, h_other = _star_relation_residuals_sharded(H_sh, parent, anti, mesh_xy=mesh_xy)
+    del H_sh
+    if not float(h_res.max()) <= STAR_RELATION_RTOL:
+        k_bad = int(np.argmax(h_res))
+        raise ValueError(
+            f"GATE bse_qp_star_gauge: got H_QP(k) = U E U^H from "
+            f"{name} missing its star image by "
+            f"{h_res.max():.3e} at full-BZ k {k_bad}; want <= "
+            f"{STAR_RELATION_RTOL:.0e}.  why: a star-covariant Σ gives "
+            f"H_QP(gp) = H_QP(p) or H_QP(p)* in the unfolded gauge.")
+
+    n_val, n_cond = resolve_band_window(
+        E, n_occ - q0, n_val, n_cond, tol_ry=degeneracy_tol_ry,
+        mode=degeneracy_mode, where="bse qp_rotations_file (QP ladder)", log=log)
+    lo, hi = n_occ - n_val, n_occ + n_cond
+    if not (q0 <= lo and hi <= q1):
+        raise ValueError(
+            f"GATE bse_qp_window_outside_block: the degeneracy guard widened "
+            f"the window to [{lo}, {hi}), outside the QP block [{q0}, {q1}).")
+    if hi == q1:
+        log(f"  [qp-rotations] the conduction edge {hi} is the Σ-window edge: "
+            f"closure against bands above the QP block cannot be checked.")
+    val = np.arange(lo, n_occ) - q0
+    cond = np.arange(n_occ, hi) - q0
+
+    # Slice ONLY the (nv, nc) BSE columns on device — never gather (nk, nb, nb).
+    rep = NamedSharding(mesh_xy, P())
+    slice_cols = _slice_cols_kernel(mesh_xy, nbp)
+    val_dev = device_put_process_local(val.astype(np.int32), rep)
+    cond_dev = device_put_process_local(cond.astype(np.int32), rep)
+    u_val = np.asarray(gather_to_host(slice_cols(U_sh, val_dev)), dtype=np.complex128)[:, :nb, :]
+    u_cond = np.asarray(gather_to_host(slice_cols(U_sh, cond_dev)), dtype=np.complex128)[:, :nb, :]
+    del U_sh, val_dev, cond_dev
+
+    window = _qp_window_from_columns(
+        u_val, u_cond, E, band_range=(q0, q1), n_occ=n_occ,
+        n_val=n_val, n_cond=n_cond, val=val, cond=cond)
+    return window, (q0, q1), h_res, h_other
+
+
 def load_qp_rotation(restart_file, input_file, qp_rotations_file, *, header,
                      n_occ, n_val, n_cond, degeneracy_mode, degeneracy_tol_ry,
-                     log=log.info):
+                     mesh_xy=None, sym=None, log=log.info):
     """Read, authenticate and window one ``qp_wfn_rotations.h5`` for the BSE.
 
-    Refuses: ``eqp_corrections`` beside it, a QP WFN deck, a restart from another WFN
-    (``file_io.qp_wfn.refuse_conflicting_qp_state_sources``); another WFN's
-    artifact (``authenticate_qp_rotations_source_wfn``); a k frame or a
-    non-unitary U (``validate_qp_rotations_frame``); a block outside the
-    restart's ζ training (``GATE bse_qp_rotation_block``); stored star tables
-    that are not the WFN's (``GATE bse_qp_star_tables``); an artifact
-    ``H_QP(k)`` that is not star-covariant (``GATE bse_qp_star_gauge``); a
-    window outside the block or cut in QP order (:func:`qp_window_from_artifact`).
-
-    Returns the window dict of :func:`qp_window_from_artifact` plus ``path``,
-    ``band_range``, ``n_occ``, the star ``parent``/``antiunitary`` tables and
-    ``certify_psi_star`` (the restart stores ψ on the wedge only).
+    When ``mesh_xy`` is provided, reads ``U_mnk`` via collective ``SlabIO`` at
+    ``P(None, 'x', 'y')``, runs finiteness/unitarity and ``H_QP`` star-relation
+    checks on-device, and slices only the ``(nv, nc)`` BSE columns (never
+    materializing full ``(nk, nb, nb)`` stacks on host or replicated on GPU).
+    When ``mesh_xy`` is ``None``, retains the host-only path.
     """
     from ffi import _services
     _services.ensure_on_path()
@@ -481,10 +855,9 @@ def load_qp_rotation(restart_file, input_file, qp_rotations_file, *, header,
     refuse_conflicting_qp_state_sources(
         wfn_path=wfn_path, qp_rotations_file=path,
         state_artifact_path=restart_file, where="bse qp_rotations_file")
-    artifact = read_qp_rotations_artifact(path)
     wfn = WfnLoader(wfn_path)
-    authenticate_qp_rotations_source_wfn(artifact, wfn, artifact_path=path)
-    sym = wfn.symmetry()
+    if sym is None:
+        sym = wfn.symmetry()
     # The BSE's k rows are the C-order grid; the star tables below index
     # the symmetry service's full-BZ list, so both must be that grid.
     grid_k = _generate_kpts_grid(*(int(n) for n in header["grid"]))
@@ -495,50 +868,87 @@ def load_qp_rotation(restart_file, input_file, qp_rotations_file, *, header,
             f"is not the BSE's C-order {tuple(header['grid'])} grid; want "
             f"the same rows.  why: U, E and the star tables are indexed by "
             f"that list, the restart psi by the grid.")
-    U, E, (q0, q1) = validate_qp_rotations_frame(
-        artifact, kgrid=header["grid"], kpoints_crys=grid_k,
-        artifact_path=path)
-    try:
-        assert_bse_window_in_zeta_training(header, q0, q1)
-    except BseWindowOutsideZetaTrainingError as exc:
-        raise ValueError(
-            f"GATE bse_qp_rotation_block: got QP block [{q0}, {q1}) from "
-            f"{os.path.basename(path)}; want it inside the restart's ζ "
-            f"training.  why: eq. (2) needs every DFT band of the block, and a "
-            f"sliced eigenvector matrix is not unitary.  fix: rerun the GW "
-            f"with nval/ncond covering the block.  ({exc})") from exc
-    if int(header["logical_band_count"]) < q1:
-        raise ValueError(
-            f"GATE bse_qp_rotation_block: got QP block [{q0}, {q1}); the "
-            f"restart stores psi for {int(header['logical_band_count'])} "
-            f"bands only.")
+
     irr, sidx, nss = symmetry_maps.star_tables_of(sym)
     kirr = np.asarray(sym.kirr_fullids, dtype=np.int64)
     stored = read_star_map(path, "U_mnk")
-    if stored is not None and not (
-            np.array_equal(stored[0], irr) and np.array_equal(stored[1], sidx)
-            and int(stored[2]) == int(nss)
-            and np.array_equal(np.asarray(artifact["kirr_to_kfull"]), kirr)):
-        raise ValueError(
-            f"GATE bse_qp_star_tables: got {os.path.basename(path)} unfold "
-            f"tables that differ from the WFN symmetry service's; want the "
-            f"same (irr_idx_k, sym_idx_k, n_sym_spatial, kirr_to_kfull).  "
-            f"why: its off-wedge rows are star images by its own tables.")
     parent, anti = star_parents(irr, sidx, nss, kirr)
-    H = (U * E[:, None, :]) @ np.swapaxes(U.conj(), -1, -2)
-    h_res, h_other = star_relation_residuals(H, parent, anti)
-    if not float(h_res.max()) <= STAR_RELATION_RTOL:
-        k_bad = int(np.argmax(h_res))
-        raise ValueError(
-            f"GATE bse_qp_star_gauge: got H_QP(k) = U E U^H from "
-            f"{os.path.basename(path)} missing its star image by "
-            f"{h_res.max():.3e} at full-BZ k {k_bad}; want <= "
-            f"{STAR_RELATION_RTOL:.0e}.  why: a star-covariant Σ gives "
-            f"H_QP(gp) = H_QP(p) or H_QP(p)* in the unfolded gauge.")
-    window = qp_window_from_artifact(
-        U, E, (q0, q1), n_occ=n_occ, n_val=n_val, n_cond=n_cond,
-        degeneracy_mode=degeneracy_mode, degeneracy_tol_ry=degeneracy_tol_ry,
-        log=log)
+
+    if mesh_xy is not None:
+        meta_artifact = _read_qp_rotations_metadata(path)
+        authenticate_qp_rotations_source_wfn(meta_artifact, wfn, artifact_path=path)
+        q0, q1 = (int(v) for v in np.asarray(meta_artifact["band_range"], dtype=np.int64))
+        try:
+            assert_bse_window_in_zeta_training(header, q0, q1)
+        except BseWindowOutsideZetaTrainingError as exc:
+            raise ValueError(
+                f"GATE bse_qp_rotation_block: got QP block [{q0}, {q1}) from "
+                f"{os.path.basename(path)}; want it inside the restart's ζ "
+                f"training.  why: eq. (2) needs every DFT band of the block, and a "
+                f"sliced eigenvector matrix is not unitary.  fix: rerun the GW "
+                f"with nval/ncond covering the block.  ({exc})") from exc
+        if int(header["logical_band_count"]) < q1:
+            raise ValueError(
+                f"GATE bse_qp_rotation_block: got QP block [{q0}, {q1}); the "
+                f"restart stores psi for {int(header['logical_band_count'])} "
+                f"bands only.")
+        if stored is not None and not (
+                np.array_equal(stored[0], irr) and np.array_equal(stored[1], sidx)
+                and int(stored[2]) == int(nss)
+                and np.array_equal(np.asarray(meta_artifact["kirr_to_kfull"]), kirr)):
+            raise ValueError(
+                f"GATE bse_qp_star_tables: got {os.path.basename(path)} unfold "
+                f"tables that differ from the WFN symmetry service's; want the "
+                f"same (irr_idx_k, sym_idx_k, n_sym_spatial, kirr_to_kfull).  "
+                f"why: its off-wedge rows are star images by its own tables.")
+        window, (q0, q1), h_res, h_other = _load_u_sharded_and_window(
+            path, meta_artifact, grid_k=grid_k, header=header, stored_star=stored,
+            parent=parent, anti=anti, n_occ=n_occ, n_val=n_val, n_cond=n_cond,
+            degeneracy_mode=degeneracy_mode, degeneracy_tol_ry=degeneracy_tol_ry,
+            mesh_xy=mesh_xy, log=log)
+    else:
+        artifact = read_qp_rotations_artifact(path)
+        authenticate_qp_rotations_source_wfn(artifact, wfn, artifact_path=path)
+        U, E, (q0, q1) = validate_qp_rotations_frame(
+            artifact, kgrid=header["grid"], kpoints_crys=grid_k,
+            artifact_path=path)
+        try:
+            assert_bse_window_in_zeta_training(header, q0, q1)
+        except BseWindowOutsideZetaTrainingError as exc:
+            raise ValueError(
+                f"GATE bse_qp_rotation_block: got QP block [{q0}, {q1}) from "
+                f"{os.path.basename(path)}; want it inside the restart's ζ "
+                f"training.  why: eq. (2) needs every DFT band of the block, and a "
+                f"sliced eigenvector matrix is not unitary.  fix: rerun the GW "
+                f"with nval/ncond covering the block.  ({exc})") from exc
+        if int(header["logical_band_count"]) < q1:
+            raise ValueError(
+                f"GATE bse_qp_rotation_block: got QP block [{q0}, {q1}); the "
+                f"restart stores psi for {int(header['logical_band_count'])} "
+                f"bands only.")
+        if stored is not None and not (
+                np.array_equal(stored[0], irr) and np.array_equal(stored[1], sidx)
+                and int(stored[2]) == int(nss)
+                and np.array_equal(np.asarray(artifact["kirr_to_kfull"]), kirr)):
+            raise ValueError(
+                f"GATE bse_qp_star_tables: got {os.path.basename(path)} unfold "
+                f"tables that differ from the WFN symmetry service's; want the "
+                f"same (irr_idx_k, sym_idx_k, n_sym_spatial, kirr_to_kfull).  "
+                f"why: its off-wedge rows are star images by its own tables.")
+        H = (U * E[:, None, :]) @ np.swapaxes(U.conj(), -1, -2)
+        h_res, h_other = star_relation_residuals(H, parent, anti)
+        if not float(h_res.max()) <= STAR_RELATION_RTOL:
+            k_bad = int(np.argmax(h_res))
+            raise ValueError(
+                f"GATE bse_qp_star_gauge: got H_QP(k) = U E U^H from "
+                f"{os.path.basename(path)} missing its star image by "
+                f"{h_res.max():.3e} at full-BZ k {k_bad}; want <= "
+                f"{STAR_RELATION_RTOL:.0e}.  why: a star-covariant Σ gives "
+                f"H_QP(gp) = H_QP(p) or H_QP(p)* in the unfolded gauge.")
+        window = qp_window_from_artifact(
+            U, E, (q0, q1), n_occ=n_occ, n_val=n_val, n_cond=n_cond,
+            degeneracy_mode=degeneracy_mode, degeneracy_tol_ry=degeneracy_tol_ry,
+            log=log)
     rows = header.get("parent_k_rows")
     window.update(
         path=path, band_range=(q0, q1), n_occ=int(n_occ), parent=parent,

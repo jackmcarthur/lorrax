@@ -174,7 +174,7 @@ def _bse_seed_program(ec, ev, seed, *, sharding, nc_log, nv_log, n_eig, n_random
             picks = jnp.arange(physical, dtype=jnp.int64)
         elif n_pick:
             energy = ec[:, :, None]-ev[:, None, :]
-            scores = jnp.where(live & jnp.isfinite(energy) & (energy > 1e-12),
+            scores = jnp.where(live & jnp.isfinite(energy),
                                energy, jnp.inf).reshape(-1)
             ids = jnp.where(live, indices, physical).reshape(-1)
             scores, ids = jax.lax.sort((scores, ids), num_keys=2)
@@ -271,7 +271,8 @@ def resolve_precond_route(route: str, bse_dim: int) -> str:
 # with no W contraction in it at all instead of multiplying by a zero tile.
 @partial(jax.jit, static_argnames=("nk", "sharding", "complex_out", "exchange_channel"))
 def _exact_diagonal_kernel(eps_c, eps_v, psi_c_X, psi_v_Y, W_q0, M,
-                           V_q0, *, nk, sharding, complex_out: bool = False,
+                           V_q0, occupation_weights=None, *, nk, sharding,
+                           complex_out: bool = False,
                            exchange_channel: str = "singlet"):
     dE = eps_c.T[:, None, :] - eps_v.T[None, :, :]          # (c, v, k)
 
@@ -301,11 +302,24 @@ def _exact_diagonal_kernel(eps_c, eps_v, psi_c_X, psi_v_Y, W_q0, M,
 
     if complex_out:
         num = V_x_c if W_d_c is None else (V_x_c - W_d_c)
-        out = dE.astype(num.dtype) + num / nk
+        kernel_diag = num / nk
+        if occupation_weights is not None:
+            from .bse_preconditioner import MASKED_PAIR_RY
+            w2 = (occupation_weights * occupation_weights).astype(kernel_diag.dtype)
+            out = dE.astype(kernel_diag.dtype) + w2 * kernel_diag
+            out = jnp.where(occupation_weights > 0, out,
+                            jnp.asarray(MASKED_PAIR_RY, dtype=out.dtype))
+        else:
+            out = dE.astype(num.dtype) + kernel_diag
     else:
         V_x = jnp.real(V_x_c)
-        out = (dE + V_x / nk if W_d_re is None
-               else dE + (V_x - W_d_re) / nk)
+        kernel_diag = V_x / nk if W_d_re is None else (V_x - W_d_re) / nk
+        if occupation_weights is not None:
+            from .bse_preconditioner import MASKED_PAIR_RY
+            out = dE + occupation_weights * occupation_weights * kernel_diag
+            out = jnp.where(occupation_weights > 0, out, MASKED_PAIR_RY)
+        else:
+            out = dE + kernel_diag
     if sharding is not None:
         out = jax.lax.with_sharding_constraint(out, sharding)
     return out
@@ -387,7 +401,7 @@ def exact_diagonal_memo_stats():
 def build_bse_exact_diagonal(
     eps_c, eps_v, psi_c_X, psi_v_Y, W_q0, M, V_q0, nk: int,
     *, sharding=None, memo: bool = True, complex_out: bool = False,
-    exchange_channel: str = "singlet",
+    exchange_channel: str = "singlet", occupation_weights=None,
 ):
     """``diag(H_BSE)[c, v, k]`` — assembled exactly, once per solve.
 
@@ -469,25 +483,28 @@ def build_bse_exact_diagonal(
         ``complex_out``; same layout as ``ΔE`` either way.
     """
     operands = (eps_c, eps_v, psi_c_X, psi_v_Y, W_q0, M, V_q0)
+    memo_operands = operands if occupation_weights is None else operands + (occupation_weights,)
     # An operand that is ``None`` (``W_q0`` under include_W=False) has no weak
     # reference, so the identity memo cannot express "the same arrays as last
     # time" for it.  Skip the memo outright rather than lean on _DiagMemo.put's
     # un-weakref-able bail-out, which would do the right thing silently.
-    if memo and any(op is None for op in operands):
+    if memo and any(op is None for op in memo_operands):
         memo = False
     # ``complex_out`` is part of the memo key, not just the program key: the two
     # routes return DIFFERENT objects for the same operands, and a memo that
     # ignored the flag would hand a shifted solve Davidson's real diagonal.
-    meta = (int(nk), sharding, bool(complex_out), exchange_channel)
+    meta = (int(nk), sharding, bool(complex_out), exchange_channel,
+            occupation_weights is not None)
     if memo:
-        hit = _DIAG_MEMO.get(meta, operands)
+        hit = _DIAG_MEMO.get(meta, memo_operands)
         if hit is not None:
             return hit
-    out = _exact_diagonal_kernel(*operands, nk=int(nk), sharding=sharding,
+    out = _exact_diagonal_kernel(*operands, occupation_weights=occupation_weights,
+                                 nk=int(nk), sharding=sharding,
                                  complex_out=bool(complex_out),
                                  exchange_channel=exchange_channel)
     if memo:
-        _DIAG_MEMO.put(meta, operands, out)
+        _DIAG_MEMO.put(meta, memo_operands, out)
     return out
 
 
@@ -605,13 +622,6 @@ def _occupation_diagonal_kernel(diag, ec, ev, w, *, sharding=None):
     return out if sharding is None else jax.lax.with_sharding_constraint(out, sharding)
 
 
-@lru_cache(maxsize=16)
-def _mask_start_block_jit(sharding):
-    def _mask(x, w):
-        return jnp.where(w[None] > 0, x, 0)
-    return jax.jit(_mask, out_shardings=sharding)
-
-
 def occupation_diagonal(diag_H, eps_c, eps_v, weights, *, sharding=None):
     """The diagonal of ``A = dE + w K w`` from the unweighted one: ``dE + w^2
     (diag_H - dE)`` on the pairs with ``w > 0`` and
@@ -620,16 +630,111 @@ def occupation_diagonal(diag_H, eps_c, eps_v, weights, *, sharding=None):
     return _occupation_diagonal_kernel(diag_H, eps_c, eps_v, weights, sharding=sharding)
 
 
-def occupation_start_block(eps_c, eps_v, weights, *, n_rows, n_cond, n_val, mesh, sharding):
-    """A start block for a window with occupation weights: ``n_rows`` Gaussian
-    vectors on the physical transitions (:func:`init_bse_subspace` with no
-    unit rows: its lowest-``dE`` unit vectors would sit on masked pairs, whose
-    ``dE`` may be zero or negative), zeroed on the masked pairs.  Every later
-    vector of a Davidson is a combination of images and preconditioned
-    residuals, which the operator keeps at zero there."""
-    X0 = init_bse_subspace(eps_c, eps_v, n_eig=n_rows, n_cond=n_cond, n_val=n_val,
-                           n_random=n_rows, mesh=mesh, sharding=sharding)
-    return _mask_start_block_jit(sharding)(X0, weights)
+@partial(jax.jit, static_argnames=('sharding', 'nc_log', 'nv_log', 'n_rows', 'n_random', 'dtype'))
+def _occupation_seed_program(ec, ev, weights, seed, *, sharding, nc_log, nv_log, n_rows, n_random, dtype):
+    """Lowest-dE active (``weights > 0``) unit vectors plus normalized masked Gaussians."""
+    n_pick = n_rows - n_random
+    mesh = sharding.mesh
+    sh = NamedSharding(mesh, P(None, 'x', 'y', None))
+
+    @partial(jax.shard_map, mesh=mesh,
+             in_specs=(P(None, 'x'), P(None, 'y'), P('x', 'y', None)),
+             out_specs=(P(None, 'x', 'y', None), P()), check_vma=False)
+    def active_unit_rows(ec_loc, ev_loc, w_loc):
+        nk, lc = ec_loc.shape
+        lv = ev_loc.shape[1]
+        physical = nk * nc_log * nv_log
+        c = jnp.arange(lc, dtype=jnp.int64) + jax.lax.axis_index('x') * lc
+        v = jnp.arange(lv, dtype=jnp.int64) + jax.lax.axis_index('y') * lv
+        k = jnp.arange(nk, dtype=jnp.int64)
+        indices = ((k[:, None, None] * nc_log + c[None, :, None]) * nv_log
+                   + v[None, None, :])
+        live = (c[None, :, None] < nc_log) & (v[None, None, :] < nv_log)
+        w_kcv = w_loc.transpose(2, 0, 1)
+        energy = ec_loc[:, :, None] - ev_loc[:, None, :]
+        active = live & (w_kcv > 0) & jnp.isfinite(energy)
+        if n_pick:
+            scores = jnp.where(active, energy, jnp.inf).reshape(-1)
+            ids = jnp.where(active, indices, physical).reshape(-1)
+            scores, ids = jax.lax.sort((scores, ids), num_keys=2)
+            keep = min(n_pick, scores.size)
+            scores = jax.lax.all_gather(scores[:keep], ('x', 'y')).reshape(-1)
+            ids = jax.lax.all_gather(ids[:keep], ('x', 'y')).reshape(-1)
+            scores, ids = jax.lax.sort((scores, ids), num_keys=2)
+            picks_scores = scores[:n_pick]
+            picks = ids[:n_pick]
+            valid_pick = jnp.isfinite(picks_scores)
+        else:
+            picks = jnp.empty((0,), dtype=jnp.int64)
+            valid_pick = jnp.empty((0,), dtype=jnp.bool_)
+        rows = ((indices[None] == picks[:, None, None, None]) & active[None]
+                & valid_pick[:, None, None, None]).transpose(0, 2, 3, 1).astype(dtype)
+        return rows, valid_pick
+
+    unit_rows, valid_pick = active_unit_rows(ec, ev, weights)
+    nk, nc = ec.shape
+    nv = ev.shape[1]
+    shape = (nc, nv, nk)
+    rand_block, _ = _supported_start_block(
+        nc * nv * nk, n_rows, seed, None, vector_shape=shape,
+        support_shape=(nc_log, nv_log, nk),
+        constrain=lambda x: jax.lax.with_sharding_constraint(x, sh))
+    rand_block = rand_block.T.reshape(n_rows, *shape).astype(dtype)
+    rand_block = jnp.where(weights[None] > 0, rand_block, jnp.zeros((), dtype))
+    rnorms = jnp.sqrt(jnp.sum(jnp.abs(rand_block) ** 2, axis=(1, 2, 3), keepdims=True))
+    rand_block = jnp.where(rnorms > 0, rand_block / jnp.maximum(rnorms, 1e-30),
+                           jnp.zeros((), dtype))
+    if n_pick == 0:
+        starts = rand_block
+    elif n_random == 0:
+        starts = jnp.where(valid_pick[:, None, None, None], unit_rows, rand_block)
+    else:
+        picked = jnp.where(valid_pick[:, None, None, None], unit_rows, rand_block[:n_pick])
+        starts = jnp.concatenate((picked, rand_block[n_pick:]), axis=0)
+    return jax.lax.with_sharding_constraint(starts, sharding)
+
+
+def occupation_start_block(eps_c, eps_v, weights, *, n_rows, n_cond, n_val, mesh, sharding,
+                           n_random=0, seed=0, dtype=jnp.complex128):
+    """Start block for a window with occupation weights: lowest-``dE`` active
+    (``weights > 0``) unit vectors with unit-norm masked Gaussian tail fallback.
+
+    Every row is strictly zero on masked (``weights <= 0``) and padded pairs and
+    normalized to unit norm (never unnormalized masked Gaussians)."""
+    if sharding is None:
+        if mesh is None:
+            mesh = single_device_mesh()
+        sharding = NamedSharding(mesh, P(None, 'x', 'y', None))
+    mesh = sharding.mesh
+    nk, nc = eps_c.shape
+    nv = eps_v.shape[1]
+    nc_log = nc if n_cond is None else int(n_cond)
+    nv_log = nv if n_val is None else int(n_val)
+    n_rows = int(n_rows)
+    n_random = max(0, min(int(n_random), n_rows))
+    sc = NamedSharding(mesh, P(None, 'x'))
+    sv = NamedSharding(mesh, P(None, 'y'))
+    sw = NamedSharding(mesh, P('x', 'y', None))
+    ec = device_put_process_local(eps_c, sc)
+    ev = device_put_process_local(eps_v, sv)
+    w = device_put_process_local(weights, sw)
+    return _occupation_seed_program(
+        ec, ev, w, jnp.int64(seed),
+        sharding=sharding, nc_log=nc_log, nv_log=nv_log,
+        n_rows=n_rows, n_random=n_random, dtype=dtype)
+
+
+@lru_cache(maxsize=16)
+def _donated_kfft_kminor_real(mesh: Mesh, kgrid: tuple[int, int, int], spec: P):
+    """Cached donated k-minor IFFT fused with ``jnp.real`` (zero host syncs, direct float64)."""
+    from ffi.fft import make_kfft_kminor as _kfft
+    kfft = _kfft(mesh, kgrid, spec, kind="ifftn", norm="ortho")
+    wsh = NamedSharding(mesh, spec)
+
+    def _ifft_real(w_q):
+        return jnp.real(kfft(w_q))
+
+    return jax.jit(_ifft_real, in_shardings=(wsh,), out_shardings=wsh, donate_argnums=(0,))
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -676,14 +781,23 @@ def payload_w_r(data, mesh_xy, sh, *, include_W=True):
     if not include_W:
         return data["W_q"] if data.get("W_q") is not None else data.get("W_R")
     if data.get("W_R") is None:
-        from common.fft_helpers import get_donated_kfft_kminor
-        from bse.bse_stack_matvec import maybe_real_w_r
-        ifft = get_donated_kfft_kminor(
-            mesh_xy, tuple(int(n) for n in data["W_q"].shape[-3:]), sh.W.spec,
-            kind="ifftn", norm="ortho")
-        w_r = ifft(data["W_q"])
-        data["W_q"] = None      # release the caller-side reference
-        data["W_R"] = maybe_real_w_r(w_r, mesh_xy)
+        kgrid = tuple(int(n) for n in data["W_q"].shape[-3:])
+        if data.get("w_r_static_real"):
+            # Static retarded W0(r, r', w=0) is physically real even under magnetic SOC /
+            # broken TRS: fuse real extraction directly into the donated Mode-5 IFFT
+            # (1 JIT, 0 extra host-sync barriers).
+            ifft_real = _donated_kfft_kminor_real(mesh_xy, kgrid, sh.W.spec)
+            w_r = ifft_real(data["W_q"])
+            data["W_q"] = None
+            data["W_R"] = w_r
+        else:
+            from common.fft_helpers import get_donated_kfft_kminor
+            from bse.bse_stack_matvec import maybe_real_w_r
+            ifft = get_donated_kfft_kminor(
+                mesh_xy, kgrid, sh.W.spec, kind="ifftn", norm="ortho")
+            w_r = ifft(data["W_q"])
+            data["W_q"] = None      # release the caller-side reference
+            data["W_R"] = maybe_real_w_r(w_r, mesh_xy)
     return data["W_R"]
 
 

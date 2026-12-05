@@ -38,6 +38,7 @@ from __future__ import annotations
 import hashlib
 import math
 import os
+from dataclasses import dataclass
 from functools import lru_cache, partial
 from typing import Optional
 
@@ -1391,7 +1392,8 @@ def _unweight_velocity_jit(o_win, u, inv_g):
 
 
 def _position_in_fine_states(v_win, f_win, n_val, newton, *, rule, gap_ry,
-                             chunk=_POSITION_Q_CHUNK):
+                             chunk=_POSITION_Q_CHUNK,
+                             newton_on_device: bool = False):
     r"""⟨ĩ|r̂|j̃⟩ in fine states that are NOT eigenstates of the velocity's H.
 
     With ``eqp_corrections`` the fine states |ĩ⟩ diagonalize the interpolated QP
@@ -1402,8 +1404,10 @@ def _position_in_fine_states(v_win, f_win, n_val, newton, *, rule, gap_ry,
     the c↔v pairs when W does not mix the window's valence and conduction
     rows; ``offblock`` measures that mixing.
 
-    Runs batched ``jax.vmap(jnp.linalg.eigh)`` + einsum on the process-local
-    device rather than a single-threaded host LAPACK loop.
+    Runs batched ``distrib_la.eigh_local`` + einsum on the process-local
+    device rather than a single-threaded host LAPACK loop.  When
+    ``newton_on_device=True``, ``newton(phi_dev)`` runs directly on the device
+    ``phi`` array and returns device ``eps_dev`` without host round-trips.
 
     Returns ``(r_win (3, nq, nb, nb), eps (nq, nb) Ry, offblock (nq,),
     cv_eig_sum)``, the last the Σ|v'_cv/Δε|² of the eigenbasis (the window
@@ -1418,19 +1422,30 @@ def _position_in_fine_states(v_win, f_win, n_val, newton, *, rule, gap_ry,
     from runtime import tiles
     per_q = max(1, 16 * 8 * nb * nb)
     q_step = max(int(chunk), tiles.tile_units(per_q, nq, floor=1))
+
+    def _invert_phi(phi_dev):
+        if newton_on_device:
+            return jnp.asarray(newton(phi_dev), dtype=jnp.float64)
+        eps_val = newton(np.asarray(phi_dev, dtype=np.float64))
+        if isinstance(eps_val, jax.Array):
+            return eps_val.astype(jnp.float64)
+        return jnp.asarray(np.asarray(eps_val, dtype=np.float64), device=dev)
+
     if q_step >= nq:
-        f_dev = jnp.asarray(np.asarray(f_win, dtype=np.complex128), device=dev)
-        v_dev = jnp.asarray(np.asarray(v_win, dtype=np.complex128), device=dev)
+        f_dev = (f_win.astype(jnp.complex128) if isinstance(f_win, jax.Array)
+                 else jnp.asarray(np.asarray(f_win, dtype=np.complex128), device=dev))
+        v_dev = (v_win.astype(jnp.complex128) if isinstance(v_win, jax.Array)
+                 else jnp.asarray(np.asarray(v_win, dtype=np.complex128), device=dev))
         phi, w = _batched_herm_eigh(f_dev)
-        eps = np.asarray(newton(np.asarray(phi, dtype=np.float64)), dtype=np.float64)
-        eps_dev = jnp.asarray(eps, device=dev)
+        eps_dev = _invert_phi(phi)
         r_dev, eps_s, off_dev, cv_sum = _position_finish_jit(
             v_dev, w, eps_dev, n_val=int(n_val), rule=str(rule),
             gap_ry=jnp.asarray(float(gap_ry), dtype=jnp.float64, device=dev))
-        return (np.asarray(r_dev, dtype=np.complex128),
-                np.asarray(eps_s, dtype=np.float64),
-                np.asarray(off_dev, dtype=np.float64),
-                float(cv_sum))
+        r_h, eps_h, off_h, cv_h = jax.device_get((r_dev, eps_s, off_dev, cv_sum))
+        return (np.asarray(r_h, dtype=np.complex128),
+                np.asarray(eps_h, dtype=np.float64),
+                np.asarray(off_h, dtype=np.float64),
+                float(cv_h))
     r_win = np.empty((3, nq, nb, nb), np.complex128)
     eps_all = np.empty((nq, nb), np.float64)
     offblock = np.zeros(nq, np.float64)
@@ -1438,17 +1453,19 @@ def _position_in_fine_states(v_win, f_win, n_val, newton, *, rule, gap_ry,
     gap_dev = jnp.asarray(float(gap_ry), dtype=jnp.float64, device=dev)
     for q0 in range(0, nq, q_step):
         sl = slice(q0, min(nq, q0 + q_step))
-        f_dev = jnp.asarray(np.asarray(f_win[sl], dtype=np.complex128), device=dev)
-        v_dev = jnp.asarray(np.asarray(v_win[:, sl], dtype=np.complex128), device=dev)
+        f_dev = (f_win[sl].astype(jnp.complex128) if isinstance(f_win, jax.Array)
+                 else jnp.asarray(np.asarray(f_win[sl], dtype=np.complex128), device=dev))
+        v_dev = (v_win[:, sl].astype(jnp.complex128) if isinstance(v_win, jax.Array)
+                 else jnp.asarray(np.asarray(v_win[:, sl], dtype=np.complex128), device=dev))
         phi, w = _batched_herm_eigh(f_dev)
-        eps = np.asarray(newton(np.asarray(phi, dtype=np.float64)), dtype=np.float64)
-        eps_dev = jnp.asarray(eps, device=dev)
+        eps_dev = _invert_phi(phi)
         r_dev, eps_s, off_dev, cv_sum = _position_finish_jit(
             v_dev, w, eps_dev, n_val=int(n_val), rule=str(rule), gap_ry=gap_dev)
-        r_win[:, sl] = np.asarray(r_dev, dtype=np.complex128)
-        eps_all[sl] = np.asarray(eps_s, dtype=np.float64)
-        offblock[sl] = np.asarray(off_dev, dtype=np.float64)
-        cv_eig_sum += float(cv_sum)
+        r_h, eps_h, off_h, cv_h = jax.device_get((r_dev, eps_s, off_dev, cv_sum))
+        r_win[:, sl] = np.asarray(r_h, dtype=np.complex128)
+        eps_all[sl] = np.asarray(eps_h, dtype=np.float64)
+        offblock[sl] = np.asarray(off_h, dtype=np.float64)
+        cv_eig_sum += float(cv_h)
     return r_win, eps_all, offblock, cv_eig_sum
 
 
@@ -1493,7 +1510,12 @@ def velocity_weight(energies, e_cut, width):
     return np.where(x > 0.0, -np.expm1(-x * x), 0.0)
 
 
-def _velocity_from_weighted(o_win, f_win, g_of_f, *, where):
+def _velocity_weight_jnp(energies, e_cut: float, width: float):
+    x = (float(e_cut) - energies) / float(width)
+    return jnp.where(x > 0.0, -jnp.expm1(-x * x), 0.0)
+
+
+def _velocity_from_weighted(o_win, f_win, g_of_f, *, where, on_device: bool = False):
     r"""``⟨i|v̂|j⟩`` in the fine window from the interpolated ``g v g``.
 
     ``o_win`` (3, nq, nb, nb) is the window block of the htransform-carried
@@ -1507,10 +1529,16 @@ def _velocity_from_weighted(o_win, f_win, g_of_f, *, where):
     subspace times ``1 − g``, small on the window.
     """
     dev = jax.local_devices()[0]
-    f_dev = jnp.asarray(np.asarray(f_win, dtype=np.complex128), device=dev)
+    f_dev = (f_win.astype(jnp.complex128) if isinstance(f_win, jax.Array)
+             else jnp.asarray(np.asarray(f_win, dtype=np.complex128), device=dev))
     w_dev, u_dev = _batched_herm_eigh(f_dev)
-    g = np.asarray(g_of_f(np.asarray(w_dev, dtype=np.float64)), dtype=np.float64)
-    floor = float(np.min(g.min(axis=-1) / np.maximum(g.max(axis=-1), 1e-300)))
+    if on_device:
+        g_dev = jnp.asarray(g_of_f(w_dev), dtype=jnp.float64)
+        floor = float(jnp.min(jnp.min(g_dev, axis=-1) / jnp.maximum(jnp.max(g_dev, axis=-1), 1e-300)))
+    else:
+        g = np.asarray(g_of_f(np.asarray(w_dev, dtype=np.float64)), dtype=np.float64)
+        floor = float(np.min(g.min(axis=-1) / np.maximum(g.max(axis=-1), 1e-300)))
+        g_dev = jnp.asarray(g, dtype=jnp.float64, device=dev)
     if not floor > DENSIFIED_VELOCITY_WEIGHT_FLOOR:
         raise ValueError(
             f"GATE densified_velocity_weight: got min/max weight {floor:.3e} "
@@ -1519,10 +1547,168 @@ def _velocity_from_weighted(o_win, f_win, g_of_f, *, where):
             f"interpolated as g v g and divided back in the window, and g "
             f"vanishes where unfitted bands enter the fit window; fix: more "
             f"conduction guard bands above the BSE window (raise ncond).")
-    o_dev = jnp.asarray(np.asarray(o_win, dtype=np.complex128), device=dev)
-    inv_g_dev = jnp.asarray(1.0 / g, dtype=np.float64, device=dev)
+    o_dev = (o_win.astype(jnp.complex128) if isinstance(o_win, jax.Array)
+             else jnp.asarray(np.asarray(o_win, dtype=np.complex128), device=dev))
+    inv_g_dev = 1.0 / g_dev
     out_dev = _unweight_velocity_jit(o_dev, u_dev, inv_g_dev)
     return np.asarray(out_dev, dtype=np.complex128), floor
+
+
+@dataclass(frozen=True)
+class _ShardedVelocityParents:
+    """2D band-sharded ``(3, n_parent, nbp, nbp)`` parent velocity tiles."""
+    array: jax.Array
+    nb_fit: int
+
+
+def _read_stored_velocity_sharded(path, *, wfn, wfn_path, sym, mesh, band_range):
+    """Read parent velocity rows directly into 2D-sharded ``P(None, None, 'x', 'y')`` tiles.
+
+    Authenticates the artifact identically to ``bandstructure.orbital.stored_velocity``
+    and uses ``read_dipole_parent_window(..., carrier=nbp)`` so no full
+    ``(n_parent, 3, nb, nb)`` host or replicated device stack is materialized.
+    """
+    from file_io.dipole import velocity_stamp
+    from file_io.restart_bundle import read_dipole_parent_window
+    from runtime.padding import padded_axis
+
+    label, basis_kind, energies = velocity_stamp(path, wfn=wfn, wfn_path=wfn_path)
+    if basis_kind == "qp" and not label.startswith("v_DFT +"):
+        raise ValueError(
+            f"GATE qp_velocity_sigma_term: {path} is a QP-basis velocity "
+            f"labelled {label!r}; want v_DFT + a Sigma term "
+            "(sc_head_update = parallel_transport); why: the DFT velocity "
+            "with QP energies is not d(H_QP)/dk (claim 3218)")
+    rows = np.asarray(sym.kirr_fullids, dtype=np.int64)
+    b0, b1 = (int(b) for b in band_range)
+    nb_fit = b1 - b0
+    nbp = int(padded_axis(nb_fit, mesh, name="densified velocity bands").carrier)
+    parents_sh = read_dipole_parent_window(
+        path, rows, b0, b1, nk_full=int(sym.nk_tot), mesh=mesh, carrier=nbp)
+    return _ShardedVelocityParents(parents_sh, nb_fit), energies[rows], label, path
+
+
+@lru_cache(maxsize=16)
+def _unfold_vel_comp_kernel(mesh_xy: Mesh, weighted: bool):
+    """Unfold ONE polar time-odd velocity component on 2D-sharded ``P(None, None, 'x', 'y')`` tiles."""
+    from jax import shard_map
+
+    in_specs = (
+        (P(None, None, "x", "y"), P(), P(), P(), P(None, "x"), P(None, "y"))
+        if weighted else
+        (P(None, None, "x", "y"), P(), P(), P())
+    )
+
+    def _local(parents_loc, take_loc, trs_loc, rot_alpha, *g_args):
+        acc = jnp.zeros(
+            (take_loc.shape[0], parents_loc.shape[2], parents_loc.shape[3]),
+            dtype=parents_loc.dtype,
+        )
+        for beta in range(3):
+            p_b = parents_loc[beta, take_loc]
+            p_b = jnp.where(trs_loc[:, None, None], jnp.conj(p_b), p_b)
+            acc = acc + rot_alpha[:, beta, None, None] * p_b
+        if weighted:
+            g_x, g_y = g_args
+            acc = acc * (g_x[:, :, None] * g_y[:, None, :])
+        return acc[None, :, :, :]
+
+    return jax.jit(shard_map(
+        _local, mesh=mesh_xy, in_specs=in_specs,
+        out_specs=P(None, None, "x", "y"), check_vma=False))
+
+
+@lru_cache(maxsize=16)
+def _f_diag_op_kernel(mesh_xy: Mesh, nbp: int):
+    """Build 2D-sharded ``(1, nk_co, nbp, nbp)`` diagonal ``f(H)`` operator on device."""
+    from jax import lax, shard_map
+
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    bx, by = int(nbp) // px, int(nbp) // py
+
+    def _local(f_pad):
+        rx = lax.axis_index("x")
+        ry = lax.axis_index("y")
+        i_glob = rx * bx + jnp.arange(bx, dtype=jnp.int32)
+        j_glob = ry * by + jnp.arange(by, dtype=jnp.int32)
+        diag_mask = i_glob[:, None] == j_glob[None, :]
+        f_x = lax.dynamic_slice_in_dim(f_pad, rx * bx, bx, axis=1)
+        mat = jnp.where(
+            diag_mask[None, :, :],
+            f_x[:, :, None].astype(jnp.complex128),
+            jnp.asarray(0.0 + 0.0j, dtype=jnp.complex128),
+        )
+        return mat[None, :, :, :]
+
+    return jax.jit(shard_map(
+        _local, mesh=mesh_xy, in_specs=P(),
+        out_specs=P(None, None, "x", "y"), check_vma=False))
+
+
+@lru_cache(maxsize=16)
+def _on_grid_ref_comp_kernel(mesh_xy: Mesh):
+    """Contract ``W^H O_comp(co) W`` directly from 2D-sharded ``(1, nk_co, nbp, nbp)`` tiles."""
+    from jax import shard_map
+    from lxkit import ordered_psum
+
+    def _local(op_loc, co_loc, wx_loc, wy_loc):
+        op_sub = op_loc[0, co_loc]
+        part = jnp.einsum("nmi,nmp,npj->nij", jnp.conj(wx_loc), op_sub, wy_loc, optimize=True)
+        return ordered_psum(part, ("x", "y"))
+
+    return jax.jit(shard_map(
+        _local, mesh=mesh_xy,
+        in_specs=(P(None, None, "x", "y"), P(), P(None, "x", None), P(None, "y", None)),
+        out_specs=P(), check_vma=False))
+
+
+@partial(jax.jit, static_argnames=("has_state_c",))
+def _on_grid_state_metrics_jit(C, U, C_state, row_mask, *, has_state_c: bool):
+    """Batched on-device ``W``, ``C C^H - I`` defect, and masked singular values ``sigma(W_S)``."""
+    W = jnp.einsum("nma,nai->nmi", jnp.conj(C), U)
+    W_state = jnp.einsum("nma,nai->nmi", jnp.conj(C_state), U) if has_state_c else W
+    gram = jnp.einsum("nma,npa->nmp", C, jnp.conj(C))
+    nb_fit = int(C.shape[1])
+    defect = jnp.max(jnp.abs(gram - jnp.eye(nb_fit, dtype=gram.dtype)[None]))
+    # Inserting zero rows preserves W_S^H W_S and all nb_fi singular values
+    # because row_mask[n] always selects >= nb_fi rows.
+    masked = jnp.where(row_mask[:, :, None], W_state, 0.0)
+    sigmas = jax.vmap(lambda m: jnp.linalg.svd(m, compute_uv=False))(masked)
+    state_dev = jnp.max(jnp.abs(sigmas - 1.0))
+    return W, state_dev, defect
+
+
+@jax.jit
+def _on_grid_rel_dev_jit(O, ref):
+    n = int(O.shape[0])
+    scale = jnp.linalg.norm(ref.reshape(n, -1), axis=1)
+    dev = jnp.linalg.norm((O - ref).reshape(n, -1), axis=1)
+    return jnp.max(dev / jnp.where(scale > 0.0, scale, 1.0))
+
+
+def _match_shared_k_pairs(k_coarse, q_fine):
+    kc = np.asarray(k_coarse, dtype=np.float64)
+    pairs = []
+    for i, q in enumerate(np.asarray(q_fine, dtype=np.float64)):
+        d = kc - q[None, :]
+        d -= np.round(d)
+        hit = np.flatnonzero(np.all(np.abs(d) < 1e-8, axis=1))
+        if hit.size:
+            pairs.append((i, int(hit[0])))
+    if not pairs:
+        raise ValueError(
+            "GATE densified_dipole_on_grid: no fine q coincides with a coarse "
+            "k (Γ is on every uniform grid); want the fine and coarse grids "
+            "of one zone; why: the identity cannot be read; fix: report it.")
+    return (np.asarray([p[0] for p in pairs], dtype=np.int64),
+            np.asarray([p[1] for p in pairs], dtype=np.int64))
+
+
+def _window_row_mask(e_fh: np.ndarray, window_start: int, nb_fi: int) -> np.ndarray:
+    e_sorted = np.sort(e_fh, axis=1)
+    lo = e_sorted[:, window_start] - DENSIFIED_DIPOLE_DEGEN_RY
+    hi = e_sorted[:, window_start + nb_fi - 1] + DENSIFIED_DIPOLE_DEGEN_RY
+    return (e_fh >= lo[:, None]) & (e_fh <= hi[:, None])
 
 
 def densified_dipoles(velocity, *, sym, basis, fine, fh_energies,
@@ -1685,26 +1871,73 @@ def densified_dipoles(velocity, *, sym, basis, fine, fh_energies,
     from bandstructure.orbital import interpolate_band_operator
     from common.collectives import device_put_process_local, gather_to_host
     from common.units import RYD_TO_EV
+    from lxkit import device_put_process_tiles
     from runtime.padding import padded_axis
-    from symmetry_maps import unfold_file_wedge_polar_matrix
+    from symmetry_maps import star_tables_of
 
     parents, e_parent, label, path = velocity
     b0, b1 = (int(b) for b in basis.band_range)
     nb_fit = b1 - b0
-    if tuple(parents.shape[-2:]) != (nb_fit, nb_fit):
-        raise ValueError(
-            f"GATE densified_velocity_bands: {path} supplied operator shape "
-            f"{parents.shape[-2:]}; want ({nb_fit}, {nb_fit}) on the "
-            f"htransform window [{b0},{b1}); read that fitted window before "
-            "unfolding or interpolation.")
+    nbp = int(padded_axis(nb_fit, mesh_xy, name="densified velocity bands").carrier)
+    if isinstance(parents, _ShardedVelocityParents):
+        if int(parents.nb_fit) != nb_fit:
+            raise ValueError(
+                f"GATE densified_velocity_bands: {path} supplied operator shape "
+                f"({parents.nb_fit}, {parents.nb_fit}); want ({nb_fit}, {nb_fit}) "
+                f"on the htransform window [{b0},{b1}); read that fitted window "
+                "before unfolding or interpolation.")
+        parents_sh = parents.array
+        nbp = int(parents_sh.shape[-1])
+        n_parent = int(parents_sh.shape[1])
+    else:
+        if tuple(parents.shape[-2:]) != (nb_fit, nb_fit):
+            raise ValueError(
+                f"GATE densified_velocity_bands: {path} supplied operator shape "
+                f"{parents.shape[-2:]}; want ({nb_fit}, {nb_fit}) on the "
+                f"htransform window [{b0},{b1}); read that fitted window before "
+                "unfolding or interpolation.")
+        parents_np = np.asarray(parents, dtype=np.complex128)
+        n_parent = int(parents_np.shape[0])
+
+        def _parent_tile(idx):
+            c_sl, p_sl, x_sl, y_sl = idx
+            c0, c1, _ = c_sl.indices(3)
+            p0, p1, _ = p_sl.indices(n_parent)
+            x0, x1, _ = x_sl.indices(nbp)
+            y0, y1, _ = y_sl.indices(nbp)
+            tile = np.zeros((c1 - c0, p1 - p0, x1 - x0, y1 - y0), dtype=np.complex128)
+            vx1, vy1 = min(x1, nb_fit), min(y1, nb_fit)
+            if vx1 > x0 and vy1 > y0:
+                tile[:, :, :vx1 - x0, :vy1 - y0] = np.moveaxis(
+                    parents_np[p0:p1, c0:c1, x0:vx1, y0:vy1], 1, 0)
+            return tile
+
+        parents_sh = device_put_process_tiles(
+            (3, n_parent, nbp, nbp),
+            NamedSharding(mesh_xy, P(None, None, "x", "y")),
+            _parent_tile,
+        )
+        del parents_np
+
     nk_co = int(np.prod(coarse_grid))
-    v_full = unfold_file_wedge_polar_matrix(
-        sym, np.asarray(parents))                          # (nk, 3, nb, nb)
-    e_full = np.asarray(e_parent, dtype=np.float64)[
-        np.asarray(sym.irr_idx_k)][:, b0:b1]                   # (nk, nb) Ry
+    irr_k, sym_rows, n_sym_spatial = star_tables_of(sym)
+    if n_parent != int(sym.nk_red):
+        raise ValueError(
+            f"unfold_file_wedge_to_full_bz: operand has {n_parent} rows but "
+            f"the FILE wedge is sym.nk_red = {int(sym.nk_red)}.")
+    rotations = np.asarray(
+        sym.cartesian_action(sym_rows, axial=False, time_odd=True),
+        dtype=np.float64,
+    )
+    if sym_rows.shape != (int(sym.nk_tot),) or rotations.shape != (nk_co, 3, 3):
+        raise ValueError(
+            f"densified_dipoles: invalid polar symmetry table shapes "
+            f"sym_idx_k={sym_rows.shape}, rotations={rotations.shape} for nk={nk_co}.")
+    trs_k = np.asarray(sym_rows >= int(n_sym_spatial), dtype=bool)
+    e_full = np.asarray(e_parent, dtype=np.float64)[irr_k][:, b0:b1]   # (nk, nb_fit) Ry
     f_eps, a_f, n_f, shift = f_transform_eigs(
         jnp.asarray(e_full.T), a_band_index=a_band_index)
-    f_full = np.asarray(f_eps, dtype=np.float64).T             # (nk, nb)
+    f_full = np.asarray(f_eps, dtype=np.float64).T                     # (nk, nb_fit)
     # When the fit window's top band meets an unfitted band, v projected on
     # the window is not smooth in k (the projector jumps where they cross;
     # Si 4³, 36 fitted of 100 bands: v image outer shell 26 % against 1.9 %
@@ -1716,6 +1949,7 @@ def densified_dipoles(velocity, *, sym, basis, fine, fh_energies,
     e_all = np.asarray(e_parent, dtype=np.float64)
     e_cut = float(e_all[:, b1].min()) if e_all.shape[1] > b1 else np.inf
     weight = None
+    g_x = g_y = None
     if e_cut < float(e_all[:, b1 - 1].max()):
         e_win = float(np.sort(e_all[:, b0:b1], axis=1)[:, window_start + nb_win - 1].max())
         if not e_cut > e_win:
@@ -1726,52 +1960,134 @@ def densified_dipoles(velocity, *, sym, basis, fine, fh_energies,
                 f"own states then cross unfitted bands and no smooth weight "
                 f"separates them; fix: raise ncond (more guard bands).")
         weight = (e_cut, 0.5 * (e_cut - e_win))
-        g_full = velocity_weight(e_full, *weight)                 # (nk, nb)
-        v_full = v_full * (g_full[:, None, :, None] * g_full[:, None, None, :])
-
-    # Four band operators on one replicated carrier (64·nk·nb² B per
-    # device, the htransform's own velocity layout): the three weighted
-    # velocity components and f(H) of the velocity's energies.  Band axes
-    # padded to the mesh so the image's (x, y) face divides.
-    nbp = padded_axis(nb_fit, mesh_xy, name="densified velocity bands").carrier
-    ops = np.zeros((4, nk_co, nbp, nbp), np.complex128)
-    ops[:3, :, :nb_fit, :nb_fit] = np.moveaxis(v_full, 1, 0)
-    ops[3][:, np.arange(nb_fit), np.arange(nb_fit)] = f_full
-    ops = device_put_process_local(ops, NamedSharding(mesh_xy, P()))
+        g_full = velocity_weight(e_full, *weight)                      # (nk, nb_fit)
+        g_pad = np.zeros((nk_co, nbp), dtype=np.float64)
+        g_pad[:, :nb_fit] = g_full
+        g_x = device_put_process_local(g_pad, NamedSharding(mesh_xy, P(None, "x")))
+        g_y = device_put_process_local(g_pad, NamedSharding(mesh_xy, P(None, "y")))
 
     q_frac = np.asarray(fine.q_frac, dtype=np.float64)
     nq = int(q_frac.shape[0])
     coeffs = _coefficients_by_q(fine.coeffs_fi, padded_axis(
         nq, mesh_xy, name="densified dipole q carrier").carrier, mesh_xy)
+    coeffs_probe = q_probe = None
+    if probe is not None:
+        q_probe = np.asarray(probe.q_frac, dtype=np.float64)
+        coeffs_probe = _coefficients_by_q(probe.coeffs_fi, padded_axis(
+            int(q_probe.shape[0]), mesh_xy, name="dipole probe q carrier").carrier,
+            mesh_xy)
+
+    # Precompute on-grid shared k-point states W = C_k^* U_q once, so each
+    # streamed 2D-sharded operator component contracts its on-grid reference
+    # block directly on device before being deleted (zero (4, nk, nbp, nbp)
+    # host or replicated-HBM allocation).
+    q_check = q_frac if probe is None else q_probe
+    coeffs_check = fine.coeffs_fi if probe is None else probe.coeffs_fi
+    fi_idx, co_idx = _match_shared_k_pairs(sym.unfolded_kpts, q_check)
+    dev0 = jax.local_devices()[0]
+    U_sub = jnp.asarray(np.asarray(gather_to_host(coeffs_check[fi_idx])), device=dev0)
+    C_sub = jnp.asarray(np.asarray(gather_to_host(basis.ctilde[co_idx])), device=dev0)
+    has_state_c = state_ctilde is not None
+    C_state_sub = (
+        jnp.asarray(np.asarray(gather_to_host(state_ctilde[co_idx])), device=dev0)
+        if has_state_c else C_sub
+    )
+    row_mask = jnp.asarray(
+        _window_row_mask(np.asarray(fh_energies, dtype=np.float64)[co_idx],
+                         int(window_start), int(U_sub.shape[2])),
+        device=dev0,
+    )
+    W_dev, state_dev_jax, defect_jax = _on_grid_state_metrics_jit(
+        C_sub, U_sub, C_state_sub, row_mask, has_state_c=has_state_c)
+    W_np, state_dev_h, defect_h = jax.device_get((W_dev, state_dev_jax, defect_jax))
+    W_np = np.asarray(W_np, dtype=np.complex128)
+    n_shared, _, nb_fi = W_np.shape
+    del U_sub, C_sub, C_state_sub, row_mask, W_dev
+
+    def _w_tile(idx):
+        n_sl, b_sl, i_sl = idx
+        n0, n1, _ = n_sl.indices(n_shared)
+        b0_i, b1_i, _ = b_sl.indices(nbp)
+        i0, i1, _ = i_sl.indices(nb_fi)
+        tile = np.zeros((n1 - n0, b1_i - b0_i, i1 - i0), dtype=np.complex128)
+        vb1 = min(b1_i, nb_fit)
+        if vb1 > b0_i:
+            tile[:, :vb1 - b0_i, :] = W_np[n0:n1, b0_i:vb1, i0:i1]
+        return tile
+
+    W_x = device_put_process_tiles(
+        (n_shared, nbp, nb_fi), NamedSharding(mesh_xy, P(None, "x", None)), _w_tile)
+    W_y = device_put_process_tiles(
+        (n_shared, nbp, nb_fi), NamedSharding(mesh_xy, P(None, "y", None)), _w_tile)
+    del W_np
+
+    rep = NamedSharding(mesh_xy, P())
+    take_dev = device_put_process_local(irr_k.astype(np.int32), rep)
+    trs_dev = device_put_process_local(trs_k, rep)
+    rot_dev = device_put_process_local(rotations, rep)
+    co_dev = device_put_process_local(co_idx.astype(np.int32), rep)
+    f_pad = np.zeros((nk_co, nbp), dtype=np.float64)
+    f_pad[:, :nb_fit] = f_full
+    f_pad_dev = device_put_process_local(f_pad, rep)
+
+    unfold_vel = _unfold_vel_comp_kernel(mesh_xy, weight is not None)
+    f_diag_op = _f_diag_op_kernel(mesh_xy, nbp)
+    ref_comp_fn = _on_grid_ref_comp_kernel(mesh_xy)
+
     locality = {}
 
     def _record(component, operator_R):
         locality[_DIPOLE_IMAGES[component]] = image_locality(
             operator_R, tuple(coarse_grid))
 
-    out = interpolate_band_operator(ops, basis.ctilde, coeffs, q_frac,
-                                    tuple(coarse_grid), mesh_xy,
-                                    B_at_mu=basis.basis_at_nodes,
-                                    image_record_fn=_record)
-    del coeffs
-    if probe is not None:
-        q_probe = np.asarray(probe.q_frac, dtype=np.float64)
-        out_probe = interpolate_band_operator(
-            ops, basis.ctilde, _coefficients_by_q(probe.coeffs_fi, padded_axis(
-                int(q_probe.shape[0]), mesh_xy, name="dipole probe q carrier").carrier,
-                mesh_xy),
-            q_probe, tuple(coarse_grid), mesh_xy, B_at_mu=basis.basis_at_nodes)
-    del ops
+    # Stream one 2D-sharded (1, nk_co, nbp, nbp) operator component at a time
+    # into interpolate_band_operator so peak HBM stays O(nk * nb^2 / P).
+    out_parts = []
+    probe_parts = []
+    ref_parts = []
+    for comp in range(4):
+        if comp < 3:
+            if weight is not None:
+                op_comp = unfold_vel(parents_sh, take_dev, trs_dev, rot_dev[:, comp, :], g_x, g_y)
+            else:
+                op_comp = unfold_vel(parents_sh, take_dev, trs_dev, rot_dev[:, comp, :])
+        else:
+            op_comp = f_diag_op(f_pad_dev)
+        out_parts.append(interpolate_band_operator(
+            op_comp, basis.ctilde, coeffs, q_frac,
+            tuple(coarse_grid), mesh_xy, B_at_mu=basis.basis_at_nodes,
+            image_record_fn=lambda _j, op_R, c=comp: _record(c, op_R)))
+        if probe is not None:
+            probe_parts.append(interpolate_band_operator(
+                op_comp, basis.ctilde, coeffs_probe, q_probe,
+                tuple(coarse_grid), mesh_xy, B_at_mu=basis.basis_at_nodes))
+        ref_parts.append(ref_comp_fn(op_comp, co_dev, W_x, W_y))
+        op_comp.delete()
+        if comp == 2:
+            del parents_sh
+    del coeffs, coeffs_probe, W_x, W_y, take_dev, trs_dev, rot_dev, co_dev, f_pad_dev, g_x, g_y
+
+    out = jnp.concatenate(out_parts, axis=1)
+    del out_parts
+    out_probe = jnp.concatenate(probe_parts, axis=1) if probe is not None else None
+    del probe_parts
+    ref_blocks = jnp.stack(ref_parts, axis=1)
+    del ref_parts
+
     win = np.asarray(gather_to_host(_slice_lead(out, int(nq))))  # (nq, 4, nb, nb)
     f_win = win[:, 3]
     v_win, weight_floor = np.moveaxis(win[:, :3], 1, 0), 1.0
     if weight is not None:
-        def _g_of_f(phi):
-            e, res = newton_inv(a_f, n_f, shift, jnp.asarray(phi))
-            require_newton_converged(float(res), where="densified_dipoles weight")
-            return velocity_weight(np.asarray(e), *weight)
-        v_win, weight_floor = _velocity_from_weighted(v_win, f_win, _g_of_f,
-                                                      where=str(path))
+        _w_res = [0.0]
+
+        def _g_of_f_dev(phi_dev):
+            e_dev, res_dev = newton_inv(a_f, n_f, shift, phi_dev)
+            _w_res[0] = max(_w_res[0], float(res_dev))
+            return _velocity_weight_jnp(e_dev, *weight)
+
+        v_win, weight_floor = _velocity_from_weighted(
+            v_win, f_win, _g_of_f_dev, where=str(path), on_device=True)
+        require_newton_converged(_w_res[0], where="densified_dipoles weight")
     del win
     v_cv = v_win[:, :, n_val:, :n_val]                          # (3, nq, nc, nv)
     lam = np.real(np.einsum("qii->qi", f_win))
@@ -1799,12 +2115,17 @@ def densified_dipoles(velocity, *, sym, basis, fine, fh_energies,
     gap_ry = float(pair_gap_ev) / RYD_TO_EV
     d_alpha_rq = rfix = r_window = None
     if qp_states:
-        def _newton(phi):
-            e, res = newton_inv(a_f, n_f, shift, jnp.asarray(phi))
-            require_newton_converged(float(res), where="densified_dipoles r-fix")
-            return np.asarray(e, dtype=np.float64)
+        _rfix_res = [0.0]
+
+        def _newton_dev(phi_dev):
+            e_dev, res_dev = newton_inv(a_f, n_f, shift, phi_dev)
+            _rfix_res[0] = max(_rfix_res[0], float(res_dev))
+            return e_dev
+
         r_window, eps_eig, offblock, cv_eig_sum = _position_in_fine_states(
-            v_win, f_win, n_val, _newton, rule=pair_rule, gap_ry=gap_ry)
+            v_win, f_win, n_val, _newton_dev, rule=pair_rule, gap_ry=gap_ry,
+            newton_on_device=True)
+        require_newton_converged(_rfix_res[0], where="densified_dipoles r-fix")
         de_eig = eps_eig[:, n_val:, None] - eps_eig[:, None, :n_val]
         if not float(de_eig.min()) > 0.0:
             raise ValueError(
@@ -1849,16 +2170,13 @@ def densified_dipoles(velocity, *, sym, basis, fine, fh_energies,
                f"(relative); large values (strongly band-dependent QP shifts, "
                f"CrI3-type) call for dipole_position_fix")
 
-    if probe is None:
-        on_grid_rel, state_dev, defect, n_on_grid = _dipole_on_grid_identity(
-            out, basis.ctilde, fine.coeffs_fi, ops_host=(v_full, f_full),
-            k_coarse=sym.unfolded_kpts, q_fine=q_frac, window_start=window_start,
-            fh_energies=fh_energies, state_ctilde=state_ctilde)
-    else:
-        on_grid_rel, state_dev, defect, n_on_grid = _dipole_on_grid_identity(
-            out_probe, basis.ctilde, probe.coeffs_fi, ops_host=(v_full, f_full),
-            k_coarse=sym.unfolded_kpts, q_fine=q_probe, window_start=window_start,
-            fh_energies=fh_energies, state_ctilde=state_ctilde)
+    out_check = out if probe is None else out_probe
+    O_sub = jnp.asarray(np.asarray(gather_to_host(out_check[fi_idx])), device=dev0)
+    ref_sub = jnp.asarray(np.asarray(gather_to_host(ref_blocks)), device=dev0)
+    on_grid_rel = float(_on_grid_rel_dev_jit(O_sub, ref_sub))
+    state_dev, defect, n_on_grid = float(state_dev_h), float(defect_h), int(n_shared)
+    del O_sub, ref_sub, ref_blocks
+    if probe is not None:
         del out_probe
     v_window = v_win if full_window else None                   # (3, nq, nb, nb)
     del out, f_win
@@ -1946,73 +2264,83 @@ def _coefficients_by_q(coeffs, carrier, mesh_xy):
     return _sjit(_id_op, NamedSharding(mesh_xy, P(("x", "y"), None, None)))(padded)
 
 
-def _dipole_on_grid_identity(out, ctilde, coeffs, *, ops_host, k_coarse,
-                             q_fine, window_start, fh_energies,
-                             state_ctilde=None):
+def _dipole_on_grid_identity(out, ctilde, coeffs, *, ops_host=None,
+                             ref_blocks=None, k_coarse, q_fine, window_start,
+                             fh_energies, state_ctilde=None):
     """The two on-grid identities of :func:`densified_dipoles`.
 
     ``out`` (carrier, 4, nb_fi, nb_fi) is ``interpolate_band_operator``'s
     output, ``ctilde`` (nk_co, nb_fit, rank), ``coeffs`` (nk_f, rank, nb_fi),
-    ``ops_host = (v_full (nk_co, 3, nb_fit, nb_fit), f_full (nk_co,
-    nb_fit))``.  A fine q matches the coarse row whose ``k_coarse`` equals it
-    modulo a reciprocal lattice vector (to 1e-8), never by assumed order.
-    With ``W = C_k^* U_q`` (nb_fit, nb_fi), the rows ``S_k`` of the coarse
-    states at positions ``[window_start, window_start + nb_fi)`` of
-    ``fh_energies[k]`` sorted (every state within
-    :data:`DENSIFIED_DIPOLE_DEGEN_RY` of the two edge levels included)
-    have ``σ(W_S) = 1``, and the four images are ``W^† O(k) W``.  Only
-    the shared rows are gathered.
-
-    ``state_ctilde`` (default ``ctilde``): the rows the window states are
-    read against, the QP rows of a ``qp_rotations_file`` fH; the images keep
-    ``ctilde``, the operator's own rows (any isometry W serves there).
-
-    Returns ``(image rel deviation, max|σ(W_window) − 1|, max|C Cᴴ − I| over
-    the shared k, n_shared)``.
+    and either ``ref_blocks`` (n_shared, 4, nb_fi, nb_fi) pre-contracted on
+    2D-sharded operator tiles or ``ops_host = (v_full (nk_co, 3, nb_fit, nb_fit),
+    f_full (nk_co, nb_fit))``.  Runs the state-overlap SVD and relative image
+    deviation on device (no host Python SVD loop).
     """
     from common.collectives import gather_to_host
 
-    v_full, f_full = ops_host
-    kc = np.asarray(k_coarse, dtype=np.float64)
-    pairs = []
-    for i, q in enumerate(np.asarray(q_fine, dtype=np.float64)):
-        d = kc - q[None, :]
-        d -= np.round(d)
-        hit = np.flatnonzero(np.all(np.abs(d) < 1e-8, axis=1))
-        if hit.size:
-            pairs.append((i, int(hit[0])))
-    if not pairs:
-        raise ValueError(
-            "GATE densified_dipole_on_grid: no fine q coincides with a coarse "
-            "k (Γ is on every uniform grid); want the fine and coarse grids "
-            "of one zone; why: the identity cannot be read; fix: report it.")
-    fi = np.asarray([p[0] for p in pairs])
-    co = np.asarray([p[1] for p in pairs])
-    U = np.asarray(gather_to_host(coeffs[fi]))                  # (n, rank, nb_fi)
-    C = np.asarray(gather_to_host(ctilde[co]))                  # (n, nb_fit, rank)
-    O = np.asarray(gather_to_host(out[fi]))                     # (n, 4, nb_fi, nb_fi)
+    fi, co = _match_shared_k_pairs(k_coarse, q_fine)
+    dev0 = jax.local_devices()[0]
+    U = jnp.asarray(np.asarray(gather_to_host(coeffs[fi])), device=dev0)
+    C = jnp.asarray(np.asarray(gather_to_host(ctilde[co])), device=dev0)
+    O = jnp.asarray(np.asarray(gather_to_host(out[fi])), device=dev0)
+    has_state_c = state_ctilde is not None
+    C_state = (
+        jnp.asarray(np.asarray(gather_to_host(state_ctilde[co])), device=dev0)
+        if has_state_c else C
+    )
     nb_fi = int(U.shape[2])
-    W = np.einsum("nma,nai->nmi", np.conj(C), U)                # ⟨ψ_m(k)|ψ_i(q)⟩
-    W_state = W if state_ctilde is None else np.einsum(
-        "nma,nai->nmi", np.conj(np.asarray(gather_to_host(state_ctilde[co]))), U)
-    e_fh = np.asarray(fh_energies, dtype=np.float64)[co]          # (n, nb_fit)
-    sigma = []
-    for n_, e_k in enumerate(e_fh):
-        e_sorted = np.sort(e_k)
-        lo = e_sorted[window_start] - DENSIFIED_DIPOLE_DEGEN_RY
-        hi = e_sorted[window_start + nb_fi - 1] + DENSIFIED_DIPOLE_DEGEN_RY
-        rows = np.flatnonzero((e_k >= lo) & (e_k <= hi))
-        sigma.append(np.linalg.svd(W_state[n_, rows], compute_uv=False))
-    sigma = np.concatenate(sigma)
-    gram = np.einsum("nma,npa->nmp", C, np.conj(C))
-    defect = float(np.max(np.abs(gram - np.eye(gram.shape[1])[None])))
-    v_ref = np.einsum("nmi,nxmp,npj->nxij", np.conj(W), v_full[co], W)
-    f_ref = np.einsum("nmi,nm,nmj->nij", np.conj(W), f_full[co], W)
-    ref = np.concatenate([v_ref, f_ref[:, None]], axis=1)
-    scale = np.linalg.norm(ref.reshape(len(pairs), -1), axis=1)
-    dev = np.linalg.norm((O - ref).reshape(len(pairs), -1), axis=1)
-    return (float(np.max(dev / np.where(scale > 0, scale, 1.0))),
-            float(np.max(np.abs(sigma - 1.0))), defect, len(pairs))
+    row_mask = jnp.asarray(
+        _window_row_mask(np.asarray(fh_energies, dtype=np.float64)[co],
+                         int(window_start), nb_fi),
+        device=dev0,
+    )
+    W, state_dev, defect = _on_grid_state_metrics_jit(
+        C, U, C_state, row_mask, has_state_c=has_state_c)
+    if ref_blocks is not None:
+        ref = jnp.asarray(np.asarray(gather_to_host(ref_blocks)), device=dev0)
+    else:
+        v_full, f_full = ops_host
+        v_sub = jnp.asarray(np.asarray(v_full[co], dtype=np.complex128), device=dev0)
+        f_sub = jnp.asarray(np.asarray(f_full[co], dtype=np.float64), device=dev0)
+        v_ref = jnp.einsum("nmi,nxmp,npj->nxij", jnp.conj(W), v_sub, W)
+        f_ref = jnp.einsum("nmi,nm,nmj->nij", jnp.conj(W), f_sub, W)
+        ref = jnp.concatenate([v_ref, f_ref[:, None]], axis=1)
+    on_grid_rel = _on_grid_rel_dev_jit(O, ref)
+    rel_h, sdev_h, def_h = jax.device_get((on_grid_rel, state_dev, defect))
+    return float(rel_h), float(sdev_h), float(def_h), int(fi.size)
+
+
+@lru_cache(maxsize=16)
+def _split_pad_kernel(mesh_xy: Mesh, n_val: int, n_cond: int,
+                      nv_pad: int, nc_pad: int, n_rmu_pad: int):
+    """Module-level cached JIT splitting fine ``(psi, enk)`` into BSE carriers."""
+    x4 = NamedSharding(mesh_xy, P(None, None, None, "x"))
+    y4 = NamedSharding(mesh_xy, P(None, None, None, "y"))
+    rep = NamedSharding(mesh_xy, P())
+
+    @partial(jax.jit, out_shardings=(x4, y4, x4, y4, rep, rep))
+    def _split_pad(psi, enk):
+        # psi (nk_f, n_val+n_cond, ns, n_mu); enk (nk_f, n_val+n_cond).
+        psi_v = psi[:, :n_val]
+        psi_c = psi[:, n_val:n_val + n_cond]
+        psi_v = jnp.pad(psi_v, ((0, 0), (0, nv_pad - n_val), (0, 0),
+                                (0, n_rmu_pad - psi.shape[3])))
+        psi_c = jnp.pad(psi_c, ((0, 0), (0, nc_pad - n_cond), (0, 0),
+                                (0, n_rmu_pad - psi.shape[3])))
+        # ε pad = SIGNED SENTINEL, not zero (module note): ΔE = ε_c − ε_v is
+        # the diagonal of the operator the BSE drivers diagonalise.
+        eps_v = jnp.pad(enk[:, :n_val], ((0, 0), (0, nv_pad - n_val)),
+                        constant_values=-PAD_EPS_GUARD_RY)
+        eps_c = jnp.pad(enk[:, n_val:n_val + n_cond],
+                        ((0, 0), (0, nc_pad - n_cond)),
+                        constant_values=PAD_EPS_GUARD_RY)
+        return (jax.lax.with_sharding_constraint(psi_v, x4),
+                jax.lax.with_sharding_constraint(psi_v, y4),
+                jax.lax.with_sharding_constraint(psi_c, x4),
+                jax.lax.with_sharding_constraint(psi_c, y4),
+                eps_v, eps_c)
+
+    return _split_pad
 
 
 def _interpolate_bse_data_to_grid(
@@ -2206,10 +2534,9 @@ def _interpolate_bse_data_to_grid(
     # its temporaries. Authentication still precedes every velocity field read.
     velocity = None
     if velocity_file is not None:
-        from bandstructure.orbital import stored_velocity
-        velocity = stored_velocity(
+        velocity = _read_stored_velocity_sharded(
             velocity_file, wfn=wfn, wfn_path=_parse_wfn_path(input_file),
-            sym=sym, mesh=mesh_xy, band_range=basis.band_range) + (velocity_file,)
+            sym=sym, mesh=mesh_xy, band_range=basis.band_range)
     ctilde, B_at_mu = basis.ctilde, basis.basis_at_nodes
     if qp_rotations_file is not None:
         # f(H_QP) in the nodal basis: the QP block of the compact rows rotated
@@ -2291,38 +2618,9 @@ def _interpolate_bse_data_to_grid(
         del probe
         del bundle.coeffs_fi, velocity
 
-    x4 = NamedSharding(mesh_xy, P(None, None, None, "x"))
-    y4 = NamedSharding(mesh_xy, P(None, None, None, "y"))
-    rep = NamedSharding(mesh_xy, P())
-
-    @partial(jax.jit, out_shardings=(x4, y4, x4, y4, rep, rep))
-    def _split_pad(psi, enk):
-        # psi (nk_f, n_val+n_cond, ns, n_mu); enk (nk_f, n_val+n_cond).
-        # ``initialize_wfns`` evaluated the sole nodal basis directly
-        # on the resolved child centroid rows, so ``compute_wfns_fi`` and this
-        # split both receive the restart's final μ width.  There is no
-        # parent-width projected-wavefunction route here.
-        psi_v = psi[:, :n_val]
-        psi_c = psi[:, n_val:n_val + n_cond]
-        psi_v = jnp.pad(psi_v, ((0, 0), (0, nv_pad - n_val), (0, 0),
-                                (0, n_rmu_pad - psi.shape[3])))
-        psi_c = jnp.pad(psi_c, ((0, 0), (0, nc_pad - n_cond), (0, 0),
-                                (0, n_rmu_pad - psi.shape[3])))
-        # ε pad = SIGNED SENTINEL, not zero (module note): ΔE = ε_c − ε_v is
-        # the diagonal of the operator the BSE drivers diagonalise.
-        eps_v = jnp.pad(enk[:, :n_val], ((0, 0), (0, nv_pad - n_val)),
-                        constant_values=-PAD_EPS_GUARD_RY)
-        eps_c = jnp.pad(enk[:, n_val:n_val + n_cond],
-                        ((0, 0), (0, nc_pad - n_cond)),
-                        constant_values=PAD_EPS_GUARD_RY)
-        return (jax.lax.with_sharding_constraint(psi_v, x4),
-                jax.lax.with_sharding_constraint(psi_v, y4),
-                jax.lax.with_sharding_constraint(psi_c, x4),
-                jax.lax.with_sharding_constraint(psi_c, y4),
-                eps_v, eps_c)
-
-    psi_v_X, psi_v_Y, psi_c_X, psi_c_Y, eps_v, eps_c = _split_pad(
-        bundle.psi_rmu_Y, bundle.enk_full)
+    psi_v_X, psi_v_Y, psi_c_X, psi_c_Y, eps_v, eps_c = _split_pad_kernel(
+        mesh_xy, int(n_val), int(n_cond), int(nv_pad), int(nc_pad), int(n_rmu_pad)
+    )(bundle.psi_rmu_Y, bundle.enk_full)
     M = jax.lax.with_sharding_constraint(
         compute_pair_amplitude(psi_c_X, psi_v_X),
         NamedSharding(mesh_xy, P(None, "x", "y", None)))

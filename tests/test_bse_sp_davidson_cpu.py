@@ -495,7 +495,9 @@ def test_pair_calls_are_counted_and_kernels_reused(pencils):
     omega, X, Y, info = _solve(p["A"], p["B"], _mesh(1), precond=True, pair=counted, plan_key="accounting")
     assert info["status"] == spd.CONVERGED
     assert seen["signs"] == {1.0}                                       # s = +1 only: K(x) = -i M(i x)
-    assert seen["rows"] == info["pair_calls"]
+    # Power-of-two width bucketing pads each active block to min(2*nb, 2^ceil(log2(rank)))
+    # so at most O(log2(2*nb)) applier widths compile while keeping one operator pass/iter.
+    assert info["pair_calls"] <= seen["rows"] < 2 * info["pair_calls"]
     assert info["pair_calls_start"] == 2 * (N_EIG + MARGIN)
     assert info["pair_calls_per_root"] == info["pair_calls"] / N_EIG
     assert info["pair_calls"] <= info["pair_calls_start"] + 2 * int(np.sum(info["root_corrections"]))
