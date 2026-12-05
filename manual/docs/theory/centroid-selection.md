@@ -1,18 +1,18 @@
 # Centroid selection
 
-`centroid.kmeans_cli` How the ISDF interpolation points are chosen: weighted k-means on a pair-density weight, then column-pivoted QR on a Gaussian sketch, in whole symmetry orbits.
+`centroid.kmeans_cli` How the ISDF interpolation points are chosen: weighted k-means on a pair-density weight, then column-pivoted QR on a Gaussian sketch, in whole symmetry orbits, and on request a Coulomb-weighted refinement off the FFT grid.
 {: .page-summary }
 
 <div class="section-cards"></div>
 
 ## <span class="n">1</span> What is optimized {: #cs-objective }
 
-The points $\br_\mu$ must make the pair densities of the $\zeta$ fit linearly independent and well sampled. Both selection stages read one object, the positive pair-density Gram at $\bq = 0$, over the same band windows the fit uses; the pruning reads it through a random sketch.
+The points $\br_\mu$ must make the pair densities of the $\zeta$ fit linearly independent and well sampled. Both selection stages read one object, the positive pair-density Gram at $\bq = 0$, over the same band windows the fit uses; the pruning reads it through a random sketch. The optional refinement of §6 reads the Gram at every $\bq$, weighted by the Coulomb kernel.
 {: .intro }
 
 <figure class="flowchart" markdown>
 [![ISDF centroid selection](../assets/figures/k1.png)](../assets/figures/k1.png)
-<figcaption><strong>Fig. K1.</strong> Centroid selection. Stage 1 builds the k-means weight $w(\br)$, a power of the Gram diagonal; stage 2 runs weighted Lloyd iterations and closes the candidates under the crystal's symmetry; stages 3 and 4 sketch the pair densities on the candidates and keep whole orbits in blocks by their sketched residual until the $N_\mu$ budget is spent.</figcaption>
+<figcaption><strong>Fig. K1.</strong> Centroid selection. Stage 1 builds the k-means weight $w(\br)$, a power of the Gram diagonal; stage 2 runs weighted Lloyd iterations and closes the candidates under the crystal's symmetry; stages 3 and 4 sketch the pair densities on the candidates and keep whole orbits in blocks by their sketched residual until the $N_\mu$ budget is spent. With `--refine coulomb` a fifth stage, not drawn, moves whole orbits down the Coulomb-weighted fit error (§6).</figcaption>
 </figure>
 
 ### <span class="n">1.1</span> The pair-density Gram {: #cs-gram }
@@ -89,7 +89,7 @@ LORRAX uses $P = 5/6$, so the points follow the feature norm, $n \propto s^{1/2}
 `centroid.kmeans_cli._snap_and_unfold`
 {: .in-code }
 
-Lloyd runs for $M = \lceil 3\,N_\mu \rceil$ candidates (`--oversample`, default 3). When the crystal has more than one spatial operation, it runs on $\lceil M/n_{\mathrm{sym}} \rceil$ orbit representatives; the representatives are snapped to the FFT grid first and then unfolded by the space group, so every orbit lands exactly on grid points. Without symmetry, duplicates after snapping are moved to nearby free grid points.
+Lloyd runs for $M = \lceil 3\,N_\mu \rceil$ candidates (`--oversample`, default 3). When the crystal has more than one spatial operation, it runs on $\lceil M/n_{\mathrm{sym}} \rceil$ orbit representatives; the representatives are snapped to the FFT grid first and then unfolded by the space group, so every orbit lands exactly on grid points. Without symmetry, duplicates after snapping are moved to nearby free grid points. The refinement of §6 moves the points off the grid onto a finer centroid lattice.
 
 ## <span class="n">3</span> Sketched QRCP pruning {: #cs-prune }
 
@@ -133,11 +133,11 @@ Each block gathers the columns $C$ of the $b$ best-scoring orbits (`--sketch-blo
 When the candidates form symmetry orbits, pruning admits orbits, never single points. Each orbit is scored by its mean residual $\langle \hat d \rangle_O$, admitted only if the whole orbit fits in the remaining point budget, and deflated by every member. The written count is therefore at most $N_\mu$, and the output stays orbit-closed.
 
 !!! note
-    Near-greedy pivoting maximizes successive residuals, not the smallest eigenvalue of the final Gram. The trace of the discarded residual is a loss in this training metric, not a bound in meV. Pruning a fixed pool cannot recover a region the k-means left empty, and a healthy $\bq = 0$ Gram does not certify every $C_\bq$ of the fit.
+    Near-greedy pivoting maximizes successive residuals, not the smallest eigenvalue of the final Gram. The trace of the discarded residual is a loss in this training metric, not a bound in meV. Pruning a fixed pool cannot recover a region the k-means left empty, and a healthy $\bq = 0$ Gram does not certify every $C_\bq$ of the fit. The refinement of §6 scores the fit at every $\bq$.
 
 ## <span class="n">4</span> Rank and the target count {: #cs-rank }
 
-The selector reports how many independent directions it certified and a safe budget for the count. Both are written into the centroid file's header and `kmeans.out`.
+The selector reports how many independent directions it certified, a safe budget for the count, and the count that a tolerance on $\Sigma^x$ needs. The first two are written into the centroid file's header and `kmeans.out`; the third is printed in `kmeans.out`.
 {: .intro }
 
 ### <span class="n">4.1</span> Pool rank {: #cs-pool-rank }
@@ -160,7 +160,45 @@ $$
 N_\mu \approx 4S, \qquad S = \big(L^{1/3} + B^{1/3}\big)^3 \tag{4.1}
 $$
 
-No accurate count rule holds across materials. Eq. (4.1) reached 5 meV on every material measured and over-spends by up to about 2.8×; if cost matters, converge $N_\mu$ on your own system. The measurements are on [ISDF §4](isdf.md#isdf-accuracy). Points beyond the pool rank add no direction.
+Eq. (4.1) is the safe bound for points selected without the refinement of §6. It reached 5 meV on every material measured ([ISDF §4](isdf.md#isdf-accuracy)) and over-spends by up to about 2.8×. §4.3 gives the count that a tolerance needs, for refined and for unrefined points. The `budget:` line is printed unchanged with `--refine coulomb`, and points beyond the pool rank add no direction.
+
+### <span class="n">4.3</span> Where the count comes from {: #cs-count }
+
+`centroid.count_rule.phase_space_floor`
+{: .in-code }
+
+The points interpolate $K_\bq$ of Eq. (6.4), the entrywise product of the two windows' density matrices. $N_\mathrm{floor}(J)$ is the size of the best subspace that leaves the residual $J$, a bound derived in Eq. (6.8). Two semiclassical steps evaluate it: eigenvalues are counted by phase-space volume (Weyl [7]), and at each grid point window $X$ fills a Fermi ball of radius $k_X(\br) = (3\pi^2\rho_X(\br))^{1/3}$ (Thomas–Fermi [8]). The symbol of $K_\bq$ is then the overlap volume $n(\br,k)$ of the two balls at separation $k$:
+
+$$
+N_\mathrm{floor}(J) = \int\! d^3r \int\! \frac{d^3k}{(2\pi)^3}\;\theta\Big[\frac{4\pi}{k^2}\,n(\br,k) - \lambda\Big], \qquad \int_{v n<\lambda}\! v\,n \;=\; J \int\! v\,n \tag{4.2}
+$$
+
+The second relation sets the level $\lambda$, with $v=4\pi/k^2$. $\rho_X$ is the density of the bands below the window top $X \in \{L, B\}$, in spinor bands. Eq. (4.2) has no fitted constant, and the $\bk$ grid is not an input.
+
+Four results follow without a fit. Eq. (4.2) is bounded by $\tfrac12\big(L^{1/3}+B^{1/3}\big)^3$, the $S$ of Eq. (4.1), reached when the two densities are proportional. It approaches that edge as $J^{1/3}$: fcc Al gives 20.3, 53.4 and 75.8 functions at $J=10^{-1}$, $10^{-2}$, $10^{-3}$, against 20.0, 53.3 and 78.9 exact. Vacuum is excluded, because $n \le \tfrac{4\pi}{3}k_L^3$ vanishes with the left density. Each semicore band adds about 3 functions.
+
+Beyond $k_L+k_B$ the spectrum decays exponentially, so the overlap is continued as $e^{-k/\kappa}$, matched in value and slope at $k_L+k_B-2\kappa$. The form is argued; the two constants of $\kappa = (3\pi^2/\Omega_\mathrm{mat})^{1/3}\big[0.1425\,N_\mathrm{at}^{1/3} + 0.0157\,\big(L_\mathrm{mat}^{1/3}+B_\mathrm{mat}^{1/3}\big)\big]$ are fitted. $\Omega_\mathrm{mat}$ is the volume where $\rho_L > 10^{-3}$ bohr$^{-3}$, and $L_\mathrm{mat}$, $B_\mathrm{mat}$ count each window's bands inside it.
+
+The production count, which `n_centroids = auto` selects ([centroids](../utilities/centroids.md#count)), adds three factors and a tolerance map:
+
+$$
+N_\mu^{\mathrm{refined}} = 1.10\times1.45\times N_\mathrm{floor}(J_v), \qquad N_\mu^{\mathrm{unrefined}} = 1.65\,N_\mu^{\mathrm{refined}}, \qquad J_v = J_0\,\big(B/N_\mathrm{occ}\big)^{p} \tag{4.3}
+$$
+
+| RMS error of $\Sigma^x$ | $J_0$ | $p$ |
+|---|---|---|
+| 10 meV | $3.10\times10^{-6}$ | 1.43 |
+| 5 meV | $1.16\times10^{-6}$ | 1.34 |
+| 1 meV | $9.4\times10^{-8}$ | 1.34 |
+
+The factor 1.45 (fitted) is what the refined points of §6 need above the best subspace; 1.65 (measured) is what unrefined points need above refined ones. The buffer 1.10 is chosen: the largest shortfall seen in a real compound. $J_0$ and $p$ are fitted per tolerance; the map has no cell-size factor.
+
+By hand, the band-count form $\tfrac12\big[s' + b\,\ln(J_*/J_v)\big]^3$, with $s'^3 = \big[(L-N_\mathrm{sc})^{1/3} + (B_\mathrm{mat}-N_\mathrm{sc})^{1/3}\big]^3 + 6\,N_\mathrm{sc}$, $b = 0.1425\,N_\mathrm{at}^{1/3} + 0.0157\,\big(L^{1/3}+B_\mathrm{mat}^{1/3}\big)$ and $J_* = 1.86\times10^{-4}$, approximates the floor; `kmeans.out` prints it with $B_\mathrm{mat}$ and the semicore electrons $N_\mathrm{sc}$.
+
+!!! note "Measured"
+    Eq. (4.2) with the skin gives the exact floor of 16 spectra (bulk and monolayers) to 7.4 % RMS at $J=10^{-3}$ and 7.6 % at $10^{-4}$ to $10^{-5}$; the band-count form gives 30 % and 8.9 %. Doubling a MoS₂ monolayer's vacuum raises the exact floor by 1 to 5 %; band counts predict 24 to 29 %. In 8-atom cells the floor is within 6 %; refined sets need 1.17 times it without symmetry, 1.55 with 192 operations. A CrI₃ monolayer (windows 144 and 1018; 507 right-window bands inside the material) reaches 5 meV at 1720 to 1840 points refined on a development branch, 2115 unrefined; Eq. (4.3) gives 2185, the band-count form 3100. Its refined sets need 1.46 times the phase-space floor, at 1.9 times the map's residual.
+
+The count is low where hard shells add a steeper tail below $J_v \approx 10^{-5}$ (MoS₂ by a factor 1.8 at $10^{-6}$), and high for antiferromagnetic NiO (21 % at $10^{-3}$) and for solid CH₄, a stress test (20 to 26 %). The counts are the exchange's: with the pole model of $W$ tied to the point count, quasiparticle energies needed 1.4 to 1.8 times more points in NiO and Si.
 
 ## <span class="n">5</span> Symmetry closure {: #cs-symmetry }
 
@@ -180,7 +218,109 @@ On load, the GW run measures whether each operation of the WFN's group permutes 
 
 ### <span class="n">5.3</span> Current-density points {: #cs-current }
 
-`--density-mode current` builds the weight and Gram from the three stacked Dirac-current features, $\sum_i |\Psi^\dagger_{m\bk}\alpha^i\Psi_{n\bk}|^2/\alpha_{\mathrm{FS}}^2$ in place of $|\psi^\dagger_{m\bk}\psi_{n\bk}|^2$, with unit band weights. The pruning sketches each component $Z_i(\br_a) = \langle\Psi^L(\br_a)|\alpha^i|\Psi^R(\br_a)\rangle$ with its own Gaussian draw, so $\mathbb E\,[Y^\dagger Y] = \sum_i Z_i^\dagger Z_i$. It writes `centroids_frac_<N>_current.txt` for `centroids_file_current`. The bispinor fit refuses a current set that is not orbit-closed.
+`--density-mode current` builds the weight and Gram from the three stacked Dirac-current features, $\sum_i |\Psi^\dagger_{m\bk}\alpha^i\Psi_{n\bk}|^2/\alpha_{\mathrm{FS}}^2$ in place of $|\psi^\dagger_{m\bk}\psi_{n\bk}|^2$, with unit band weights. The pruning sketches each component $Z_i(\br_a) = \langle\Psi^L(\br_a)|\alpha^i|\Psi^R(\br_a)\rangle$ with its own Gaussian draw, so $\mathbb E\,[Y^\dagger Y] = \sum_i Z_i^\dagger Z_i$. It writes `centroids_frac_<N>_current.txt` for `centroids_file_current`. The bispinor fit refuses a current set that is not orbit-closed. The refinement of §6 does not apply to a current set (`GATE refine_density_mode`).
+
+## <span class="n">6</span> Coulomb-weighted refinement {: #cs-refine }
+
+With `--refine coulomb` (default `none`) the points start from k-means on the occupied density, and a last stage moves them in whole orbits down the Coulomb energy of the interpolation error at every $\bq$. The selection of §2 and §3 never reads the Coulomb interaction.
+{: .intro }
+
+### <span class="n">6.1</span> The objective {: #cs-refine-objective }
+
+`centroid.refine_objective.value_and_grad`
+{: .in-code }
+
+Let $\phi_\bq(\br)$ have one entry $N_k^{-1/2}\rho_{mn\bk}(\br)$ per pair density $\rho_{mn\bk} = \psi^\dagger_{m\bk}\psi_{n\bk+\bq}$, $m \in L$, $n \in R$, and let $\Phi_\bq$ have the columns $\phi_\bq(\br_\mu)$. With $C_\bq = \Phi_\bq^\dagger\Phi_\bq$, the Gram of the [ζ fit](isdf.md#isdf-normal), the fit is a projection in the space of pairs:
+
+$$
+\zeta_\bq(\br) = C_\bq^{-1}\,\Phi_\bq^\dagger\,\phi_\bq(\br), \qquad \Pi_\bq = \Phi_\bq\,C_\bq^{-1}\,\Phi_\bq^\dagger \tag{6.1}
+$$
+
+ISDF replaces the Coulomb tensor of the pairs, $\mathcal V_\bq = \sum_\bG v(\bq+\bG)\,\phi_\bq(\bG)\,\phi_\bq(\bG)^\dagger$, by $\Pi_\bq\mathcal V_\bq\Pi_\bq$. The loss is the fraction of the trace that the projector does not cover:
+
+$$
+J_v = \frac{\sum_\bq \mathrm{tr}\big[(1-\Pi_\bq)\,\mathcal V_\bq\big]}{\sum_\bq \mathrm{tr}\,\mathcal V_\bq} \tag{6.2}
+$$
+
+$J_v$ is the Coulomb energy of the interpolation errors relative to that of the pair densities, the metric of density fitting [5]. Its numerator bounds every Coulomb integral between two errors.
+
+$J_x$ is Eq. (6.2) restricted to the pairs of $\Sigma^x$, those with an occupied right band, in the fit of the full pair set. The stage minimizes their equal mix, which is chosen and not derived, and prints it as `J`:
+
+$$
+J = \tfrac12\,\big(J_v + J_x\big) \tag{6.3}
+$$
+
+### <span class="n">6.2</span> Kernel and probes {: #cs-refine-kernel }
+
+`centroid.refine_stage.coulomb_table` · `centroid.refine_probes.draw_probes`
+{: .in-code }
+
+The Gram needs no sum over pairs. With $P^X_\bk(\br,\br') = \sum_{n\in X}\psi_{n\bk}(\br)\,\psi^\dagger_{n\bk}(\br')$ the projector on window $X$ and $\mathrm{tr}_\sigma$ the spinor trace:
+
+$$
+K_\bq(\br,\br') = \phi_\bq(\br)^\dagger\,\phi_\bq(\br') = \frac{1}{N_k}\sum_\bk \mathrm{tr}_\sigma\big[P^L_\bk(\br,\br')\,P^R_{\bk+\bq}(\br',\br)\big], \qquad C_\bq = K_\bq(\br_\mu,\br_\nu) \tag{6.4}
+$$
+
+The kernel $v(\bq+\bG)$ is that of the GW run (bare for `sys_dim = 3`, slab-truncated for `sys_dim = 2`), so `-i` is required. The trace is estimated with $n_p$ probes per $\bq$, random functions of covariance $v$:
+
+$$
+\eta_p(\br) = \sum_\bG \sqrt{v(\bq+\bG)}\;\xi_p(\bG)\,e^{i(\bq+\bG)\cdot\br}, \qquad \mathbb E\,\sum_{p=1}^{n_p} \xi_p(\bG)\,\overline{\xi_p(\bG')} = \delta_{\bG\bG'} \tag{6.5}
+$$
+
+With $c_p$ the overlaps $N_k^{-1/2}\langle\eta_p|\rho_{mn\bk}\rangle$ of probe $p$ with every pair density, computed once by FFT:
+
+$$
+\mathrm{tr}\big[(1-\Pi_\bq)\,\mathcal V_\bq\big] \approx \sum_{p=1}^{n_p}\Big(\lVert c_p\rVert^2 - \lVert \Pi_\bq c_p\rVert^2\Big) \tag{6.6}
+$$
+
+The default is $n_p = 16$ (`--refine-probes`): 15 random probes and one on the $\bG$ of the largest $v(\bq+\bG)$, included exactly.
+
+### <span class="n">6.3</span> Moving whole orbits {: #cs-refine-orbits }
+
+`centroid.kmeans_cli.select_points` · `centroid.refine_descent.refine_points`
+{: .in-code }
+
+The descent starts from weighted k-means at $N_\mu$ points on the occupied density (Eq. (1.2) with both windows set to the occupied bands), with no pool and no prune (`--start density`). After the refinement this start agrees with the pool start of §3 in NiO, hBN, an 8-atom Si cell without symmetry and CrI₃: 2.5 against 2.1 meV RMS on $\Sigma^x$ in NiO at 573 points. `--start pool` remains the default without refinement and on the current channel.
+
+The variables of the descent are the displacements $\mathbf u_o$ of one representative per orbit, inside the subspace that its site-symmetry group $\mathcal G_o$ leaves fixed:
+
+$$
+\{\br_\mu\} = \big\{R\,\br_o + \boldsymbol\tau \;:\; \{R|\boldsymbol\tau\} \in \mathcal G\big\}, \qquad \br_o = \br_o^{0} + \mathbf u_o, \qquad R\,\mathbf u_o = \mathbf u_o \ \ \text{for } \{R|\boldsymbol\tau\} \in \mathcal G_o \tag{6.7}
+$$
+
+Every trial representative is placed on a centroid lattice of $483840 = 2^9\cdot3^3\cdot5\cdot7$ points per axis, and the integer action of the atomic space group $\mathcal G$ (§5.1) regenerates its images. L-BFGS stops when $J$ fell by less than 3 % over 5 iterates. Reaching the cap of 60 iterates (`--refine-iterations`) refuses, and no file is written.
+
+The descent never creates or merges orbits, so a set of few orbits depends on its k-means seed: Si at 269 points ends between 1.1 and 18.3 meV over eight seeds. The final $J$ ranks the seeds (rank correlation 0.98 with the error), and the lower-$J$ seed of the first two gives 1.3 meV. A set of fewer than 12 orbits is therefore refined from three seeds, and the lowest $J$ is kept (`--starts`).
+
+### <span class="n">6.4</span> The floor {: #cs-refine-floor }
+
+$\Pi_\bq$ has rank at most $N_\mu$, so by the Eckart–Young theorem [6] no $N_\mu$ points leave less of the trace uncovered than the eigenvalues $\lambda_i$ of $\mathcal V_\bq$ beyond the $N_\mu$ largest:
+
+$$
+J_v \;\ge\; F_v(N_\mu) = \frac{\sum_\bq \sum_{i>N_\mu}\lambda_i(\mathcal V_\bq)}{\sum_\bq \mathrm{tr}\,\mathcal V_\bq} \tag{6.8}
+$$
+
+$F_v$ is not known to be attainable, and the selector does not compute it. §4.3 estimates the count at which it equals a given $J_v$. The descent is local.
+
+!!! note "Measured"
+    Si, $L = 16$, $B = 52$ (spinor bands), 192 points from the pool start: $J$ falls from $3.39\times10^{-3}$ to $7.06\times10^{-5}$ in 43 iterates. The points that refined and unrefined sets need above the floor are in §4.3.
+
+### <span class="n">6.5</span> Cost {: #cs-refine-cost }
+
+On four A100, NiO with 2112 points from the pool start is refined in 22 s, or 28 s without the compiled programs cached, against 128–209 s for the GW run. Every card holds the whole Gram stacks, which grow as $N_\mu^2 N_k$: 4224 points on the $2\times2\times2$ grid peak at 36.4 GB per card, so an 80 GB card tops out near 5080 points there.
+
+The probe projection holds one array per $\bq$, left band and FFT cell on every card, whatever $N_\mu$. A CrI₃ monolayer at 80 Ry on a $3\times3$ grid ($80\times80\times250$ box, 144 left bands) needs 119 GB per card and refuses. Measured with the refiner of a development branch, a refinement of that system took 395 to 572 s on four A100 (277 s of compilation, 85 s for 49 evaluations) at 53 GB per GPU.
+
+### <span class="n">6.6</span> The refined file {: #cs-refine-file }
+
+`centroid.refine_stage.refine_selection` · `file_io.centroids.write_centroid_file`
+{: .in-code }
+
+The rows are written as exact fractions `n1/M n2/M n3/M`, and the header has two more lines, `refine:` and `# centroid lattice: M M M`. A table from the density start has no `pool rank=` line, because nothing is pruned. `lorrax-gw` reads a refined table for the charge set of a scalar or spinor input file.
+
+!!! refuses
+    - Other readers (`GATE centroid_lattice_unported`): the bispinor route, the BSE, static screening, htransform, time-dependent GW, the downfold and exciton bands. The epsmat export refuses the ISDF tensor file fitted on such a table (`GATE isdf_centroid_lattice`).
+    - The stage itself: `GATE refine_wfn_kgrid`, `refine_occupations`, `refine_density_mode`, `refine_coulomb_settings`, `refine_point_count`, `refine_not_converged`, `centroid_orbit_closure` and `centroid_lattice_rescale` (an FFT extent that does not divide 483840, such as 50, 100, 125 or 250). The condition of each is on [centroids](../utilities/centroids.md#refusals).
 
 ## Notation
 
@@ -197,9 +337,25 @@ On load, the GW run measures whether each operation of the WFN's group permutes 
 | $\mathsf G$, $A$ | lattice metric $AA^{\mathsf T}$; lattice vectors as rows |
 | $Z$, $Y$, $r'$ | pair matrix on the candidates; its Gaussian sketch; sketch rows |
 | $t$, $Q$ | directions kept; their orthonormal basis in the sketch |
-| $b$, $\gamma$ | orbits per block; in-block acceptance cut |
+| $b$, $\gamma$ | in §3.2: orbits per block; in-block acceptance cut |
 | $d(\br_a)$, $\hat d(\br_a)$, $\langle \hat d\rangle_O$ | Schur-complement residual; its sketched estimate; the mean over an orbit $O$ |
 | $n_{\mathrm{sym}}$, $\{R\vert\boldsymbol\tau\}$ | number of spatial operations; a Seitz operation |
+| $L$, $B$, $S$ | in §4.2: window widths per Kramers pair, and $S = (L^{1/3}+B^{1/3})^3$; in §4.3: the tops of the left and right windows in spinor bands (a scalar file counts each band twice) |
+| $N_\mathrm{occ}$, $N_\mathrm{at}$ | occupied bands, in spinor bands; atoms in the cell |
+| $N_\mathrm{floor}(J)$ | count at which the floor $F_v$ equals $J$; Eq. (4.2) estimates it |
+| $\rho_X(\br)$, $k_X(\br)$ | in §4.3: density of the bands below the top of window $X \in \{L,B\}$, $\bk$ average and spinor trace, with $\int\rho_X = X$; local Fermi radius $(3\pi^2\rho_X)^{1/3}$ |
+| $n(\br,k)$, $v$, $\lambda$ | in §4.3: overlap volume of the two Fermi balls at separation $k$ (in §2.2 $n(\br)$ is the point density); the kernel $4\pi/k^2$; level that the residual sets |
+| $\kappa$, $\Omega_\mathrm{mat}$, $L_\mathrm{mat}$, $B_\mathrm{mat}$ | tail length of the skin; volume where $\rho_L > 10^{-3}$ bohr$^{-3}$; bands of the left and right windows inside it |
+| $s'$, $b$, $J_*$, $N_\mathrm{sc}$ | by-hand form of §4.3: $L^{1/3}+B_\mathrm{mat}^{1/3}$ with the semicore term; skin per unit of $\ln(1/J_v)$; fitted reference residual, $1.86\times10^{-4}$; semicore electrons, those of shells below each atom's outermost $s$ shell that the pseudopotentials treat as valence |
+| $J_0$, $p$ | constants of the tolerance map, Eq. (4.3) |
+| $\phi_\bq(\br)$, $\Phi_\bq$ | feature vector of the pair densities at $\br$, entries $N_k^{-1/2}\rho_{mn\bk}(\br)$ with $\rho_{mn\bk} = \psi^\dagger_{m\bk}\psi_{n\bk+\bq}$; the matrix of its columns at the points |
+| $C_\bq$, $\Pi_\bq$ | Gram of the fit, $\Phi_\bq^\dagger\Phi_\bq$; projector $\Phi_\bq C_\bq^{-1}\Phi_\bq^\dagger$ in the space of pairs |
+| $\mathcal V_\bq$, $v(\bq+\bG)$, $\lambda_i$ | Coulomb tensor of the pairs; Coulomb kernel of the GW run; eigenvalues of $\mathcal V_\bq$ in descending order |
+| $J_v$, $J_x$, $J$, $F_v$ | uncovered Coulomb fraction over all pairs; over the pairs with an occupied right band; in §6 their equal mix (`J` in the log), in §4.3 a value of the residual $J_v$, in §2.1 the Lloyd objective; the floor of $J_v$ at $N_\mu$ points |
+| $K_\bq(\br,\br')$, $P^X_\bk(\br,\br')$, $\mathrm{tr}_\sigma$ | pair-density kernel at transfer $\bq$, with $K = K_{\bq=0}$; projector on the bands of window $X \in \{L,R\}$; trace over the spinor index |
+| $\eta_p$, $\xi_p$, $n_p$, $c_p$ | probe; its coefficients; probes per $\bq$ (`--refine-probes`, 16); overlaps of the probe with every pair density |
+| $\mathcal G$, $\mathcal G_o$, $\br_o^0$, $\mathbf u_o$ | atomic space group; site-symmetry group, selected position and displacement of the representative of orbit $o$ |
+| $N_k$ | number of k-points of the full grid |
 
 ## References
 
@@ -207,4 +363,8 @@ On load, the GW run measures whether each operation of the WFN's group permutes 
 2. A. Gersho, IEEE Trans. Inf. Theory 25, 373 (1979).
 3. H. Harbrecht, M. Peters, and R. Schneider, Appl. Numer. Math. 62, 428 (2012).
 4. J. Lu and L. Ying, J. Comput. Phys. 302, 329 (2015).
+5. J. L. Whitten, J. Chem. Phys. 58, 4496 (1973).
+6. C. Eckart and G. Young, Psychometrika 1, 211 (1936).
+7. H. Weyl, Math. Ann. 71, 441 (1912).
+8. L. H. Thomas, Proc. Cambridge Philos. Soc. 23, 542 (1927); E. Fermi, Rend. Accad. Naz. Lincei 6, 602 (1927).
 

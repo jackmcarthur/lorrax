@@ -174,7 +174,7 @@ M_s(\br_\mu - \boldsymbol\tau_s) = \br_{\alpha_s(\mu)} + \mathbf L_{s\mu}, \qqua
 \psi_{n\bk}(\br_\mu) = \mathcal U_s\,\mathcal T_s\Big[e^{2\pi i\bar\bk\cdot\mathbf L_{s\mu}}\,\psi_{n\bar\bk}(\br_{\alpha_s(\mu)})\Big] \tag{3.2}
 $$
 
-$\mathcal T_s$ is complex conjugation on an antiunitary row and the identity otherwise. Centroids are FFT-grid points and every operation is commensurate with the grid, so $\alpha_s$ is an exact permutation of a closed set. The image is rounded to grid integers before the wrap is split off, so rounding noise never turns a zero wrap into $-1$. Kernels gather with $\alpha_s$ as tabulated; $\alpha_s^{-1}$ is the table of $g_s^{-1}$, and the two differ for an order-3 operation.
+$\mathcal T_s$ is complex conjugation on an antiunitary row and the identity otherwise. Centroids are rows of a lattice that every operation maps onto itself (the FFT grid, or the finer centroid lattice named in the centroid file), so $\alpha_s$ is an exact permutation of a closed set. The image is rounded to lattice integers before the wrap is split off, so rounding noise never turns a zero wrap into $-1$. Kernels gather with $\alpha_s$ as tabulated; $\alpha_s^{-1}$ is the table of $g_s^{-1}$, and the two differ for an order-3 operation.
 
 ### <span class="n">3.3</span> Spinor factors {: #sym-spinor }
 
@@ -269,7 +269,7 @@ d_s = \max_\mu\,\min_\nu\,\big\| M_s(\br_\mu-\boldsymbol\tau_s) - \br_\nu \big\|
 \text{closed} \iff d_s \le 10^{-5}\ \text{for every } s \tag{5.1}
 $$
 
-The [selector](centroid-selection.md#cs-symmetry) closes its points under the atomic space group of the crystal. A magnetic WFN, whose group is a subgroup of it, sees a closed set. A closed set can still fail to give tables when $N\boldsymbol\tau$ is not integral on the FFT grid or two centroids collide under rounding; the run reports that as its own reason.
+The [selector](centroid-selection.md#cs-symmetry) closes its points under the atomic space group of the crystal. A magnetic WFN, whose group is a subgroup of it, sees a closed set. A closed set can still fail to give tables when $M\boldsymbol\tau$ is not integral on the rows' lattice or two centroids collide under rounding; the run reports that as its own reason.
 
 ### <span class="n">5.2</span> The unreduced run {: #sym-trivial }
 
