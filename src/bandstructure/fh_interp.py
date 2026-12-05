@@ -203,7 +203,8 @@ def streaming_galerkin_solve(wfn, sym, meta, centroid_indices, mesh_xy: Mesh,
                              qr_eps: float = 1.0e-3,
                              basis_path: str | None = None,
                              rank_record_fn=None, *,
-                             wfn_path: str | None = None):
+                             wfn_path: str | None = None,
+                             centroid_lattice=None):
     """Resolve htransform policy around the reusable nodal fit service.
 
     The nodes are :func:`htransform_nodes` (``wfn_path`` is the WFN file the
@@ -217,12 +218,21 @@ def streaming_galerkin_solve(wfn, sym, meta, centroid_indices, mesh_xy: Mesh,
     basis is refit in memory.  With no file the fit is published there.  The
     log names which case applied.  ``None`` fits without any artifact.
     """
+    from isdf.galerkin import KMEANS_ABOVE, NODES_PER_FITTED_BAND
     if log_fn is None:
         log_fn = lambda *args, **kwargs: None
-    nodes = (np.asarray(centroid_indices, dtype=np.int64).reshape(-1, 3)
-             if wfn_path is None else htransform_nodes(
-                 wfn, centroid_indices, band_range, wfn_path=wfn_path,
-                 basis_path=basis_path, log_fn=log_fn))
+    fft_grid = tuple(int(v) for v in meta.fft_grid)
+    cent_lat = (fft_grid if centroid_lattice is None
+                else tuple(int(v) for v in centroid_lattice))
+    centroids_arr = np.asarray(centroid_indices, dtype=np.int64).reshape(-1, 3)
+    want = NODES_PER_FITTED_BAND * (int(band_range[1]) - int(band_range[0]))
+    if wfn_path is None or centroids_arr.shape[0] <= KMEANS_ABOVE * want:
+        nodes, node_lat = centroids_arr, cent_lat
+    else:
+        nodes = htransform_nodes(
+            wfn, centroid_indices, band_range, wfn_path=wfn_path,
+            basis_path=basis_path, log_fn=log_fn)
+        node_lat = fft_grid
     publish = basis_path is not None and not os.path.lexists(basis_path)
     if basis_path is not None and not publish:
         try:
@@ -230,7 +240,8 @@ def streaming_galerkin_solve(wfn, sym, meta, centroid_indices, mesh_xy: Mesh,
                 os.fspath(basis_path), wfn=wfn, meta=meta,
                 centroid_indices=centroid_indices, node_indices=nodes,
                 band_range=band_range, bispinor=bispinor, refit_rcond=qr_eps,
-                mesh_xy=mesh_xy)
+                mesh_xy=mesh_xy, centroid_lattice=cent_lat,
+                node_lattice=node_lat)
         except GalerkinBasisMismatch as exc:
             log_fn(f"  [galerkin-basis] REFIT: {basis_path} was fitted for "
                    f"other inputs ({exc}); fitting in memory, the file is "
@@ -249,6 +260,8 @@ def streaming_galerkin_solve(wfn, sym, meta, centroid_indices, mesh_xy: Mesh,
     basis = fit_galerkin_basis(
         wfn, sym, meta, centroid_indices, mesh_xy, band_range,
         node_indices=nodes,
+        centroid_lattice=cent_lat,
+        node_lattice=node_lat,
         log_fn=log_fn,
         band_chunk_size=band_chunk_size,
         bispinor=bispinor,
@@ -259,7 +272,8 @@ def streaming_galerkin_solve(wfn, sym, meta, centroid_indices, mesh_xy: Mesh,
         write_galerkin_basis(
             os.fspath(basis_path), basis, wfn=wfn, meta=meta,
             centroid_indices=centroid_indices, bispinor=bispinor,
-            refit_rcond=qr_eps, mesh_xy=mesh_xy)
+            refit_rcond=qr_eps, mesh_xy=mesh_xy,
+            centroid_lattice=cent_lat, node_lattice=node_lat)
         log_fn(
             f"  [galerkin-basis] FITTED and published physical rank "
             f"{basis.rank_physical} to {basis_path}")
@@ -1688,7 +1702,7 @@ def initialize_wfns(input_path: str, params: dict, log_fn, eqp_file: str | None 
     ``min_k ‖O[m,:]‖`` = 0.23…0.27 in the α-space overlap, and the on-grid
     tile null reads 1.267 against a 5.0e-02 bracket.
     """
-    from file_io.centroids import load_centroid_basis, refuse_lattice_rows
+    from file_io.centroids import load_centroid_basis
 
     input_dir = os.path.dirname(os.path.abspath(input_path))
 
@@ -1728,7 +1742,6 @@ def initialize_wfns(input_path: str, params: dict, log_fn, eqp_file: str | None 
     centroid_basis = load_centroid_basis(
         centroid_path, tuple(int(x) for x in wfn.fft_grid), sym=sym,
         selection=centroid_subset_idx)
-    refuse_lattice_rows(centroid_basis.lattice, wfn.fft_grid, "Fourier-Hamiltonian interpolation")
     centroid_indices = centroid_basis.centroid_indices
     if not centroid_basis.orbit_closed:
         raise ValueError(
@@ -1867,6 +1880,7 @@ def initialize_wfns(input_path: str, params: dict, log_fn, eqp_file: str | None 
         rank_record_fn=rank_record_fn,
         basis_path=basis_path,
         wfn_path=wfn_file,
+        centroid_lattice=centroid_basis.lattice,
     )
     log_fn(f"Loaded wavefunctions: nk={sym.nk_tot}, "
            f"nb={band_range[1]-band_range[0]}, rank={basis.rank_carrier}")

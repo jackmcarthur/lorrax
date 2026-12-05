@@ -632,7 +632,7 @@ def unfold_parent_faces(faces, restart_file, input_file, mesh_xy, *, family="cha
     """Authenticate canonical parent faces and unfold only the selected BSE bands."""
     from common.centroid_basis import PackedCentroidBasis
     from jax import shard_map
-    from file_io.centroids import load_centroid_basis, refuse_lattice_rows
+    from file_io.centroids import load_centroid_basis
     from file_io.qp_wfn import authenticate_restart_qp_state_source_for_wfn
     from file_io.wfn_basis import centroid_table_md5
     from gw.centroid_k_unfold import build_centroid_k_unfold_plan
@@ -659,7 +659,6 @@ def unfold_parent_faces(faces, restart_file, input_file, mesh_xy, *, family="cha
     path = {"charge": cfg.paths.centroids_file,
             "current": cfg.paths.centroids_file_current}[family]
     centroids = load_centroid_basis(path, wfn.fft_grid, sym=sym)
-    refuse_lattice_rows(centroids.lattice, wfn.fft_grid, "BSE parent reader")
     idx = centroids.centroid_indices
     if digest != centroid_table_md5(idx, centroids.lattice, wfn.fft_grid):
         raise ValueError("BSE parent restart centroid content does not match its deck")
@@ -4501,7 +4500,20 @@ def read_vq_payload(restart_file: str, zeta_file: str, *,
     # pad centroids are inert (zero ψ and ζ rows).
     zx.update(read_coarse_interactions(restart_file, input_file, mesh,
                                        include_interactions=include_interactions))
-    zl = open_zeta(zeta_file, mesh=mesh)
+    from file_io.isdf_header import off_box_lattice
+    from zeta_loader import probe_zeta_file
+    probe_lat = probe_zeta_file(zeta_file).centroid_lattice
+    if input_file is not None:
+        from file_io.centroids import read_centroid_header
+        from file_io.mf_header import read_mf_header
+        from gw.gw_config import LorraxConfig
+        _cfg_vq = LorraxConfig.from_input_file(input_file)
+        _, _deck_lat = read_centroid_header(_cfg_vq.paths.centroids_file)
+        zeta_lat = (None if _deck_lat is None
+                    else off_box_lattice(_deck_lat, read_mf_header(zeta_file).fft_grid))
+    else:
+        zeta_lat = probe_lat
+    zl = open_zeta(zeta_file, mesh=mesh, centroid_lattice=zeta_lat)
     zx["_zeta_loader"] = zl
     zx["ZG"] = _ZetaGTiles(zl, path=zeta_file,
                            mu_carrier=int(zx["psi"].shape[-1]))
@@ -4598,8 +4610,10 @@ def read_vq_payload(restart_file: str, zeta_file: str, *,
     zx["k_int"] = np.rint(zx["qfr_raw"] * kg[None, :]).astype(int) % kg[None, :]
     zx["k_lookup"] = {tuple(v): i for i, v in enumerate(zx["k_int"])}
     assert len(zx["k_lookup"]) == zx["nq"], "duplicate k labels in rk list"
-    dims = np.array([zx["nx"], zx["ny"], zx["nz"]])
-    zx["rmu_frac"] = rmu_idx / dims[None, :]     # centroid frac coords s_μ
+    lat_vq = (np.asarray(zeta_lat, dtype=np.float64)
+              if zeta_lat is not None
+              else np.array([zx["nx"], zx["ny"], zx["nz"]], dtype=np.float64))
+    zx["rmu_frac"] = rmu_idx / lat_vq[None, :]     # centroid frac coords s_μ
     zx["rmu_flat"] = ((rmu_idx[:, 0] * zx["ny"]) + rmu_idx[:, 1]) * zx["nz"] \
         + rmu_idx[:, 2]
     zx["nv"] = int(ifmax.ravel()[0])

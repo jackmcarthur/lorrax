@@ -293,10 +293,22 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
     n_probe = int(args.refine_probes)
     xi = draw_probes(np.sqrt(v), n_random=n_probe - N_DETERMINISTIC_PROBES, n_det=N_DETERMINISTIC_PROBES,
                      seed=int(args.seed))
+    avec = np.asarray(wfn.avec, dtype=np.float64) * float(wfn.alat)                  # bohr, rows = a_i
+    sym_group = None
+    if len(Rinv) > 1:
+        R_mat = np.rint(np.linalg.inv(np.asarray(Rinv, dtype=np.float64))).astype(np.int64)
+        sym_group = (R_mat, np.asarray(Rinv, dtype=np.int64), np.asarray(tau, dtype=np.float64), avec)
+    energies = None
+    wfn_el = getattr(wfn, "energies", None)
+    if wfn_el is not None:
+        el_np = np.asarray(wfn_el, dtype=np.float64)
+        irr_k = np.asarray(sym.irr_idx_k, dtype=np.int64)
+        if el_np.ndim == 3 and el_np.shape[0] >= 1 and el_np.shape[2] >= h1:
+            energies = np.ascontiguousarray(el_np[0, irr_k, h0:h1])
     problem = RefineProblem(
         read_psi_G=lambda k: psi[int(k)], miller=miller, live=live, kpts=kpts, kq=kq_all[qs],
         couplings=None, q_weight=weights, left=(l0 - h0, l1 - h0), right=(r0 - h0, r1 - h0), n_occ=n_occ - h0,
-        ridge_rel=RIDGE_REL)
+        ridge_rel=RIDGE_REL, sym_group=sym_group, energies=energies)
     t_probe = time.perf_counter()
     couplings = project_probes(problem, q_all[qs], probe_miller, xi, fft_grid=fft_grid, mesh=mesh)
     problem = problem._replace(couplings=couplings)
@@ -305,10 +317,10 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
     # descent on the fine invariant lattice; every evaluation at lattice rows
     fine = invariant_lattice(tau)
     refuse_residue_overflow(fft_grid, fine, "kmeans_cli --refine coulomb")              # int32 phase residues
-    avec = np.asarray(wfn.avec, dtype=np.float64) * float(wfn.alat)                  # bohr, rows = a_i
+    use_orbit_grad = len(Rinv) > 1
 
     def objective(trial, lattice):
-        out = value_and_grad(problem, trial, lattice, mesh=mesh)
+        out = value_and_grad(problem, trial, lattice, mesh=mesh, orbit_grad=use_orbit_grad)
         return out.value, out.grad
 
     t_desc = time.perf_counter()
