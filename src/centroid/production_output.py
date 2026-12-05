@@ -167,9 +167,10 @@ def count_rule_lines(rule, *, species, written: int, refined: bool,
     :func:`centroid_budget`'s safe bound, printed last for comparison.
     """
     from .count_rule import (A_ATOM, A_BAND, BUFFER, GAMMA, J_STAR,
-                             TOLERANCES, UNREFINED, count_rule)
-    tol = int(rule.tolerance_mev)
-    j0, p = TOLERANCES[tol]
+                             TOLERANCES, UNREFINED, count_rule, residual_coefficients,
+                             same_tolerance)
+    tol = float(rule.tolerance_mev)
+    j0, p = residual_coefficients(tol)
     n_sc = rule.n_semicore
     if species is None:
         semicore = f"N_sc = {n_sc:g} (--semicore-bands)"
@@ -185,15 +186,16 @@ def count_rule_lines(rule, *, species, written: int, refined: bool,
         ("windows", f"L = {rule.L:g}, B = {rule.B:g} (window tops, spinor "
                     f"bands); N_occ = {rule.n_occ:g}; N_at = {rule.n_atoms}"),
     ]
-    residual = ("residual", f"J_v = {_sci(j0)} (B/N_occ)^{p:g} = "
-                            f"{_sci(rule.residual)} at {tol} meV RMS on Sigma_x")
+    residual = ("residual", f"J_v = {_sci(j0)} (B/N_occ)^{p:.3g} = "
+                            f"{_sci(rule.residual)} at {tol:g} meV RMS on Sigma_x")
     if rule.edge is None:           # the band-count form, step by step
         others = "; ".join(
-            f"{t} meV: {r.refined} refined, {r.unrefined} unrefined"
+            f"{t:g} meV: {r.refined} refined, {r.unrefined} unrefined"
             for t, r in ((t, count_rule(L=rule.L, B=rule.B, n_occ=rule.n_occ,
                                         n_atoms=rule.n_atoms, n_semicore=n_sc,
                                         tolerance_mev=t))
-                         for t in sorted(TOLERANCES, reverse=True) if t != tol))
+                         for t in sorted(TOLERANCES, reverse=True)
+                         if not same_tolerance(t, tol)))
         rows += [
             ("semicore", semicore),
             ("volume", f"s'^3 = [(L - N_sc)^1/3 + (B - N_sc)^1/3]^3 + 6 N_sc = "
@@ -205,7 +207,7 @@ def count_rule_lines(rule, *, species, written: int, refined: bool,
                       f"{rule.floor:.0f}"),
         ]
     else:                           # the count from the two window densities
-        others = "; ".join(f"{t} meV: {r} refined, {u} unrefined"
+        others = "; ".join(f"{t:g} meV: {r} refined, {u} unrefined"
                            for t, r, u in rule.others)
         b_mat = min(rule.B, max(rule.right_material, rule.L))
         hand = count_rule(L=rule.L, B=b_mat, n_occ=rule.n_occ,
@@ -291,7 +293,7 @@ def pool_rank_warning(*, pool: int, written: int, unpicked: float | None,
         predicted = rule.predicted(refined)
         law = (f"  The count rule gives {predicted} "
                f"{'refined' if refined else 'unrefined'} points for "
-               f"{rule.tolerance_mev} meV RMS Sigma_x (written/predicted = "
+               f"{rule.tolerance_mev:g} meV RMS Sigma_x (written/predicted = "
                f"{int(written) / predicted:.2f})"
                + ("." if budget is None else
                   f"; the bound for unrefined points is 4 S = {budget[0]:.0f}."))
@@ -381,14 +383,14 @@ def kmeans_settings_rows(args, *, source) -> list:
     n_c = 0 if auto else int(args.n_centroids)
     m_cand = int(math.ceil(n_c * oversample)) if oversample > 1.0 else n_c
     current = args.density_mode == "current"
-    tolerance = int(getattr(args, "tolerance", 5))
+    tolerance = float(getattr(args, "tolerance", 5))
     start = getattr(args, "start", "auto")
     refined = getattr(args, "refine", "none") == "coulomb"
     resolved = (start if start != "auto" else
                 "density" if refined and not current else "pool")
     rows = [
         Setting("n_centroids", AUTO_COUNT if auto else str(n_c), "cli",
-                f"the count rule's N at {tolerance} meV, set once the "
+                f"the count rule's N at {tolerance:g} meV, set once the "
                 "windows are read" if auto else
                 "point budget: the centroids requested"),
         Setting("oversample", f"{oversample:g}", source("--oversample"),
@@ -437,7 +439,7 @@ def kmeans_settings_rows(args, *, source) -> list:
         rows.append(Setting("starts", str(int(args.starts)), "cli",
                             "k-means seeds refined; the lowest J is kept"))
     if not current:
-        rows.append(Setting("tolerance", f"{tolerance} meV", source("--tolerance"),
+        rows.append(Setting("tolerance", f"{tolerance:g} meV", source("--tolerance"),
                             "count rule: RMS Sigma_x error of the predicted N"))
         semicore = getattr(args, "semicore_bands", None)
         if semicore is not None:

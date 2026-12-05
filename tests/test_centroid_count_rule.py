@@ -41,8 +41,30 @@ def test_tolerances_order_the_count():
     counts = [count_rule(**SI, tolerance_mev=t).refined for t in (10, 5, 1)]
     assert counts == sorted(counts) and len(set(counts)) == 3
     assert set(TOLERANCES) == {1, 5, 10}
-    with pytest.raises(ValueError, match="not one of"):
-        count_rule(**SI, tolerance_mev=2)
+    for bad in (0.5, 10.5, 20):
+        with pytest.raises(ValueError, match="outside 1 to 10 meV"):
+            count_rule(**SI, tolerance_mev=bad)
+
+
+def test_any_tolerance_from_1_to_10_meV():
+    """--tolerance takes any value in the calibrated span: the three calibrated rows exactly, monotone and
+    continuous between them; the parser refuses a number outside the span or a word."""
+    import numpy as np
+    from centroid.count_rule import residual_coefficients, tolerance_argument
+    import argparse
+    for t, coeff in TOLERANCES.items():
+        assert residual_coefficients(t) == coeff and residual_coefficients(float(t)) == coeff
+    grid = np.exp(np.linspace(np.log(1.0), np.log(10.0), 91))
+    counts = [count_rule(**SI, tolerance_mev=t).floor for t in grid]
+    assert all(a >= b for a, b in zip(counts, counts[1:]))          # looser tolerance, fewer points
+    for t in (5.0,):
+        lo = count_rule(**SI, tolerance_mev=t * (1 - 1e-7)).floor
+        hi = count_rule(**SI, tolerance_mev=t * (1 + 1e-7)).floor
+        assert abs(lo - hi) < 1e-3 * hi                                # continuous at a calibrated row
+    assert tolerance_argument("2.5") == 2.5 and tolerance_argument("10") == 10.0
+    for bad in ("0.9", "11", "five"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            tolerance_argument(bad)
 
 
 def test_semicore_count_from_the_atoms():
@@ -170,7 +192,7 @@ def test_command_line_starts():
     assert "--start {auto,density,pool}" in shown.stdout and "--starts" in shown.stdout
     bad = _command_line("0")
     assert bad.returncode == 2 and "n_centroids must be positive" in bad.stderr
-    worse = _command_line("auto", "--tolerance", "2")
+    worse = _command_line("auto", "--tolerance", "20")
     assert worse.returncode == 2 and "--tolerance" in worse.stderr
 
 

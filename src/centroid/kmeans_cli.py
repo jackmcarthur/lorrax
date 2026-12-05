@@ -16,7 +16,7 @@ import argparse
 
 # The parser is built before the runtime starts (see ``__main__`` below), so
 # what it needs is imported here, from a module without the runtime's imports.
-from .count_rule import AUTO_COUNT, count_argument
+from .count_rule import AUTO_COUNT, count_argument, tolerance_argument
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -110,12 +110,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Coulomb probes per q of --refine coulomb: P - 1 "
                         "random, 1 on the largest v_q(G) (default 16). "
                         "--seed seeds them.")
-    p.add_argument("--tolerance", type=int, choices=(1, 5, 10), default=5,
+    p.add_argument("--tolerance", type=tolerance_argument, default=5.0,
                    metavar="MEV",
                    help="RMS error of the bare exchange, in meV, that the "
-                        "count rule aims at: 5 (default), 1 or 10. Sets the "
-                        "predicted N in kmeans.out and the N of 'auto'; an "
-                        "explicit count is used as given.")
+                        "count rule aims at: any value from 1 to 10 (default "
+                        "5; calibrated at 1, 5 and 10). Sets the predicted N "
+                        "in kmeans.out and the N of 'auto'; an explicit count "
+                        "is used as given.")
     p.add_argument("--start", choices=("auto", "density", "pool"),
                    default="auto",
                    help="Start of the selection. 'density': weighted k-means "
@@ -399,7 +400,7 @@ def _count_rule(args, wfn, densities=None):
         n_occ_bands=int(wfn.nelec),
         n_electrons=float(getattr(wfn, "num_electrons", np.nan)),
         atomic_numbers=[int(z) for z in np.asarray(wfn.atom_types)],
-        tolerance_mev=int(args.tolerance),
+        tolerance_mev=float(args.tolerance),
         n_semicore=getattr(args, "semicore_bands", None),
         densities=pair, cell_volume=float(wfn.cell_volume))
 
@@ -673,7 +674,7 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
         rule = counted[0]
         args.n_centroids = rule.predicted(refine)
         row("count", f"auto: {args.n_centroids} = the count rule at "
-                     f"{rule.tolerance_mev} meV for "
+                     f"{rule.tolerance_mev:g} meV for "
                      f"{'refined' if refine else 'unrefined'} points")
     N_c = int(args.n_centroids)
     M_cand = int(np.ceil(N_c * oversample)) if oversample > 1.0 else N_c

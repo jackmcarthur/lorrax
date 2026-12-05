@@ -99,6 +99,49 @@ import numpy as np
 AUTO_COUNT = "auto"
 
 
+def tolerance_argument(text: str) -> float:
+    """``--tolerance``: a number of meV inside :data:`TOLERANCE_RANGE` (parser type, no runtime imports)."""
+    try:
+        value = float(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"--tolerance must be a number of meV, got {text!r}") from exc
+    lo, hi = TOLERANCE_RANGE
+    if not lo <= value <= hi:
+        raise argparse.ArgumentTypeError(
+            f"--tolerance {value:g} meV is outside {lo:g} to {hi:g} meV, the "
+            "range the count rule is calibrated on")
+    return value
+
+
+def residual_coefficients(tolerance_mev: float) -> tuple[float, float]:
+    """``(J_0, p)`` of ``J_v = J_0 (B/N_occ)^p`` at any tolerance in :data:`TOLERANCE_RANGE`.
+
+    The calibrated values at 1, 5 and 10 meV (fitted); between them ``ln J_0`` and ``p`` are linear in
+    ``ln eps`` (a choice: the three fits lie within 10 % in ``J`` of one power law ``J_0 ~ eps^1.5``, and ``N``
+    depends on ``J`` only logarithmically).  Refuses a tolerance outside the range.
+    """
+    eps = float(tolerance_mev)
+    lo, hi = TOLERANCE_RANGE
+    if not lo * (1.0 - 1e-9) <= eps <= hi * (1.0 + 1e-9):
+        raise ValueError(f"count rule: tolerance {eps:g} meV is outside {lo:g} to {hi:g} meV")
+    eps = min(max(eps, lo), hi)
+    nodes = sorted(TOLERANCES)
+    for t in nodes:
+        if abs(eps - t) <= 1e-9 * t:
+            return TOLERANCES[t]
+    a = max(t for t in nodes if t < eps)
+    b = min(t for t in nodes if t > eps)
+    w = (math.log(eps) - math.log(a)) / (math.log(b) - math.log(a))
+    (ja, pa), (jb, pb) = TOLERANCES[a], TOLERANCES[b]
+    return math.exp((1.0 - w) * math.log(ja) + w * math.log(jb)), (1.0 - w) * pa + w * pb
+
+
+def same_tolerance(a: float, b: float) -> bool:
+    """Two tolerances (meV) that are the same number."""
+    return abs(float(a) - float(b)) <= 1e-9 * max(abs(float(a)), abs(float(b)))
+
+
 def count_argument(text: str):
     """The positional ``n_centroids``: a positive integer, or ``auto``.
 
@@ -126,9 +169,11 @@ SEMICORE = 6.0
 GAMMA = 1.45
 BUFFER = 1.10
 UNREFINED = 1.65
-#: Exchange tolerance (meV) -> ``(J_0, p)`` of ``J_v = J_0 (B/N_occ)^p``.
+#: Calibrated exchange tolerances (meV) -> ``(J_0, p)`` of ``J_v = J_0 (B/N_occ)^p``.
 TOLERANCES = {10: (3.10e-6, 1.43), 5: (1.16e-6, 1.34), 1: (9.4e-8, 1.34)}
 DEFAULT_TOLERANCE = 5
+#: Tolerances the rule accepts (meV): the calibrated span.
+TOLERANCE_RANGE = (1.0, 10.0)
 #: The left window is "there" where its density exceeds this (bohr^-3): the
 #: material volume of the skin law, and of the by-hand line of the log.
 MATERIAL_DENSITY = 1.0e-3
@@ -181,7 +226,7 @@ class CountRule:
     n_occ: float
     n_atoms: int
     n_semicore: float
-    tolerance_mev: int
+    tolerance_mev: float
     volume: float        # s'^3
     skin: float          # b
     residual: float      # J_v
@@ -219,18 +264,14 @@ class CountRule:
 
 
 def count_rule(*, L: float, B: float, n_occ: float, n_atoms: int,
-               n_semicore: float, tolerance_mev: int = DEFAULT_TOLERANCE
+               n_semicore: float, tolerance_mev: float = DEFAULT_TOLERANCE
                ) -> CountRule:
-    """The rule at one tolerance; band counts in spinor bands."""
-    if int(tolerance_mev) not in TOLERANCES:
-        raise ValueError(
-            f"count rule: tolerance {tolerance_mev} meV is not one of "
-            f"{sorted(TOLERANCES)}")
+    """The rule at one tolerance (meV, inside :data:`TOLERANCE_RANGE`); band counts in spinor bands."""
+    j0, p = residual_coefficients(tolerance_mev)
     if not (L > 0 and B > 0 and n_occ > 0 and n_atoms > 0):
         raise ValueError(
             f"count rule needs positive L, B, N_occ, N_at; got {L}, {B}, "
             f"{n_occ}, {n_atoms}")
-    j0, p = TOLERANCES[int(tolerance_mev)]
     n_sc = min(max(0.0, float(n_semicore)), float(L), float(B))
     cbrt = lambda x: float(x) ** (1.0 / 3.0)
     volume = (cbrt(L - n_sc) + cbrt(B - n_sc)) ** 3 + SEMICORE * n_sc
@@ -241,7 +282,7 @@ def count_rule(*, L: float, B: float, n_occ: float, n_atoms: int,
     floor = 0.5 * max(0.0, cbrt(volume) + skin * log_term) ** 3
     return CountRule(L=float(L), B=float(B), n_occ=float(n_occ),
                      n_atoms=int(n_atoms), n_semicore=n_sc,
-                     tolerance_mev=int(tolerance_mev), volume=volume,
+                     tolerance_mev=float(tolerance_mev), volume=volume,
                      skin=skin, residual=residual, log_term=log_term,
                      floor=floor)
 
@@ -351,7 +392,7 @@ def phase_space_floor(rho_left, rho_right, cell_volume: float, *,
 
 def count_rule_for_windows(*, left, right, nspinor: int, n_occ_bands: int,
                            n_electrons: float, atomic_numbers,
-                           tolerance_mev: int = DEFAULT_TOLERANCE,
+                           tolerance_mev: float = DEFAULT_TOLERANCE,
                            n_semicore: float | None = None,
                            densities=None, cell_volume: float | None = None):
     """``(rule, species)`` for the selector's windows.
@@ -381,13 +422,14 @@ def count_rule_for_windows(*, left, right, nspinor: int, n_occ_bands: int,
         return rule, species
     if cell_volume is None:
         raise ValueError("count_rule_for_windows: densities need cell_volume")
-    tolerances = sorted(TOLERANCES, reverse=True)
-    residual = {t: TOLERANCES[t][0] * (B / n_occ) ** TOLERANCES[t][1]
-                for t in tolerances}
+    tol = float(tolerance_mev)
+    calibrated = [float(t) for t in sorted(TOLERANCES, reverse=True)]
+    tolerances = [tol] + [t for t in calibrated if not same_tolerance(t, tol)]
+    residual = [residual_coefficients(t)[0] * (B / n_occ) ** residual_coefficients(t)[1] for t in tolerances]
     space = phase_space_floor(
         densities[0], densities[1], cell_volume, left_bands=L, right_bands=B,
-        n_atoms=n_atoms, residuals=[residual[t] for t in tolerances])
-    floor = dict(zip(tolerances, space.floors))
+        n_atoms=n_atoms, residuals=residual)
+    floor = space.floors
     b_mat = min(B, max(space.right_material, L))
     hand = count_rule(L=L, B=b_mat, n_occ=n_occ, n_atoms=n_atoms,
                       n_semicore=n_semicore, tolerance_mev=tolerance_mev)
@@ -395,10 +437,9 @@ def count_rule_for_windows(*, left, right, nspinor: int, n_occ_bands: int,
     hand_floor = 0.5 * max(0.0, hand.volume ** (1.0 / 3.0)
                            + hand.skin * math.log(J_STAR / rule.residual)) ** 3
     others = tuple(
-        (t, int(round(BUFFER * GAMMA * floor[t])),
-         int(round(UNREFINED * BUFFER * GAMMA * floor[t])))
-        for t in tolerances if t != int(tolerance_mev))
-    rule = replace(rule, floor=floor[int(tolerance_mev)], by_hand=hand_floor,
+        (t, int(round(BUFFER * GAMMA * f)), int(round(UNREFINED * BUFFER * GAMMA * f)))
+        for t, f in zip(tolerances[1:], floor[1:]))
+    rule = replace(rule, floor=floor[0], by_hand=hand_floor,
                    edge=space.edge, material_fraction=space.material_fraction,
                    right_material=space.right_material, others=others)
     return rule, species
@@ -408,6 +449,7 @@ __all__ = [
     "A_ATOM", "A_BAND", "AUTO_COUNT", "BUFFER", "CountRule",
     "DEFAULT_TOLERANCE", "GAMMA", "MATERIAL_DENSITY", "PhaseSpace",
     "count_argument", "phase_space_floor",
-    "J_STAR", "SEMICORE", "TESTED", "TOLERANCES", "UNREFINED", "count_rule",
+    "J_STAR", "SEMICORE", "TESTED", "TOLERANCES", "TOLERANCE_RANGE", "UNREFINED", "count_rule",
+    "residual_coefficients", "same_tolerance", "tolerance_argument",
     "count_rule_for_windows", "outer_shell_electrons", "semicore_bands",
 ]
