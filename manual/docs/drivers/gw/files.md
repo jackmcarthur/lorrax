@@ -16,7 +16,7 @@ page: files
 |---|---|---|---|
 | input file | `-i` | user | Its directory is the run directory `<run>`. |
 | `WFN.h5` | `wfn_file` | QE + `pw2bgw`, or [nscf](../nscf/index.md) | BerkeleyGW format. Its content fingerprint is stamped into the ISDF tensor file and `qp_wfn_rotations.h5`. |
-| `centroids_frac_<N>.txt` | `centroids_file` | [centroids](../../utilities/centroids.md) | $N_\mu$ rows. Its content hash is stamped into the ISDF tensor file. |
+| `centroids_frac_<N>.txt` | `centroids_file` | [centroids](../../utilities/centroids.md) | $N_\mu$ rows, on the FFT grid or on the centroid lattice its header names. Its content hash is stamped into the ISDF tensor file. |
 | `centroids_frac_<N>_current.txt` | `centroids_file_current` | [centroids](../../utilities/centroids.md) | Bispinor runs only. |
 | `kin_ion.h5` | `kin_ion_file` | [kin-ion](../../utilities/kin-ion.md) | $\langle m\bk\vert T+V^{\mathrm{ion}}\vert n\bk\rangle$, no Hartree term. |
 | `dipole.h5` | none: fixed name in `<run>` | [dipole](../../utilities/dipole.md) | The $\bq\to0$ head, with `wcoul0_source = s_tensor` (the default); the full head (`head_correction = full`) reads it under either source. |

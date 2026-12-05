@@ -6,8 +6,10 @@ from __future__ import annotations
 import math
 import os
 
-from common.preprocessing_output import results_lines
-from common.report_blocks import Setting
+from common.preprocessing_output import kv_block_lines, results_lines
+from common.report_blocks import Setting, heading
+
+from .count_rule import AUTO_COUNT
 from common.scientific_output import band_range
 
 #: The kmeans TIMING table: ``(label, timing sections...)``.
@@ -26,11 +28,37 @@ def validate_mode_policy(args) -> None:
     switches that change its physical metric."""
     if float(getattr(args, "weight_power", 5.0 / 6.0)) <= 0.0:
         raise ValueError("--weight-power must be positive")
+    semicore = getattr(args, "semicore_bands", None)
+    if semicore is not None and int(semicore) < 0:
+        raise ValueError("--semicore-bands must be >= 0")
+    start = getattr(args, "start", "auto")
+    starts = int(getattr(args, "starts", 0))
+    refined = getattr(args, "refine", "none") == "coulomb"
+    if start == "density" and args.density_mode == "current":
+        raise ValueError(
+            "--start density places points on the occupied charge density; "
+            "--density-mode current keeps --start pool")
+    if starts < 0:
+        raise ValueError("--starts must be >= 0")
+    if starts > 1 and not (refined and start != "pool"):
+        raise ValueError(
+            "--starts compares starts by the J of their refinement; it needs "
+            "--refine coulomb with the density start")
+    if args.n_centroids == AUTO_COUNT:
+        if args.density_mode == "current":
+            raise ValueError(
+                "n_centroids = auto is the charge count rule; "
+                "--density-mode current needs an explicit count")
+        if int(args.sketch_rows) > 0:
+            raise ValueError(
+                "n_centroids = auto resolves the count after the WFN is "
+                "read; leave --sketch-rows at its default")
     if not 0.0 < float(args.sketch_gamma) <= 1.0:
         raise ValueError("--sketch-gamma must lie in (0, 1]")
     if int(args.sketch_rows) < 0 or int(args.sketch_block) < 0:
         raise ValueError("--sketch-rows and --sketch-block must be >= 0")
-    if 0 < int(args.sketch_rows) < int(args.n_centroids):
+    if (args.n_centroids != AUTO_COUNT
+            and 0 < int(args.sketch_rows) < int(args.n_centroids)):
         raise ValueError("--sketch-rows must be at least n_centroids")
     if args.density_mode == "current":
         if args.no_symmetries:
@@ -103,6 +131,116 @@ def resolve_sigma_ncond(args, wfn, print_fn=print) -> None:
         args.sigma_ncond = int(resolve_band_request(deck, wfn, print_fn)["ncond"])
 
 
+#: Below this residual the exact count of crystals with hard shells (Mo
+#: 4s4p4d, the 2p of B and N) leaves the rule: a second, steeper tail.
+HARD_SHELL_RESIDUAL = 1.0e-5
+
+
+def _sci(value: float, digits: int = 2) -> str:
+    """``1.95e-5``: scientific notation without the padded exponent."""
+    mantissa, exponent = f"{float(value):.{digits}e}".split("e")
+    return f"{mantissa}e{int(exponent)}"
+
+
+def _species_text(species) -> str:
+    """``2 Cr x 1 + 6 I x 7``: atoms of each species times their outer-shell
+    electrons."""
+    from file_io.qe_save_reader import _ELEMENTS
+    return " + ".join(
+        f"{n} {_ELEMENTS[z - 1] if 1 <= z <= len(_ELEMENTS) else f'Z={z}'} x {per}"
+        for z, n, per in species)
+
+
+def count_rule_lines(rule, *, species, written: int, refined: bool,
+                     budget=None, auto: bool = False) -> list[str]:
+    """The POINT COUNT RULE block of ``kmeans.out``: the rule's inputs, the
+    floor with where it comes from, the predicted count at the chosen
+    tolerance and at the other two, and this run's count against it.
+
+    ``rule`` and ``species`` come from
+    :func:`centroid.count_rule.count_rule_for_windows`.  With the window
+    densities (``rule.edge`` set) the floor is the phase-space count and the
+    band-count form is printed as the by-hand line, with B replaced by the
+    right-window bands inside the material; without them the block spells
+    out the band-count form (``species`` is ``None`` when
+    ``--semicore-bands`` gave the semicore count).  ``budget`` is
+    :func:`centroid_budget`'s safe bound, printed last for comparison.
+    """
+    from .count_rule import (A_ATOM, A_BAND, BUFFER, GAMMA, J_STAR,
+                             TOLERANCES, UNREFINED, count_rule)
+    tol = int(rule.tolerance_mev)
+    j0, p = TOLERANCES[tol]
+    n_sc = rule.n_semicore
+    if species is None:
+        semicore = f"N_sc = {n_sc:g} (--semicore-bands)"
+    else:
+        outer = sum(n * per for _, n, per in species)
+        semicore = (f"N_sc = {n_sc:g} = {rule.n_occ:g} electrons - {outer} "
+                    f"outer-shell ({_species_text(species)})")
+    predicted = rule.predicted(refined)
+    ratio = int(written) / float(predicted)
+    kind = "refined" if refined else "unrefined"
+    short = "" if ratio * BUFFER >= 1.0 else " (below the rule)"
+    rows = [
+        ("windows", f"L = {rule.L:g}, B = {rule.B:g} (window tops, spinor "
+                    f"bands); N_occ = {rule.n_occ:g}; N_at = {rule.n_atoms}"),
+    ]
+    residual = ("residual", f"J_v = {_sci(j0)} (B/N_occ)^{p:g} = "
+                            f"{_sci(rule.residual)} at {tol} meV RMS on Sigma_x")
+    if rule.edge is None:           # the band-count form, step by step
+        others = "; ".join(
+            f"{t} meV: {r.refined} refined, {r.unrefined} unrefined"
+            for t, r in ((t, count_rule(L=rule.L, B=rule.B, n_occ=rule.n_occ,
+                                        n_atoms=rule.n_atoms, n_semicore=n_sc,
+                                        tolerance_mev=t))
+                         for t in sorted(TOLERANCES, reverse=True) if t != tol))
+        rows += [
+            ("semicore", semicore),
+            ("volume", f"s'^3 = [(L - N_sc)^1/3 + (B - N_sc)^1/3]^3 + 6 N_sc = "
+                       f"{rule.volume:.0f}"),
+            ("skin", f"b = {A_ATOM:g} N_at^1/3 + {A_BAND:g} (L^1/3 + B^1/3) = "
+                     f"{rule.skin:.3f}"),
+            residual,
+            ("floor", f"N_floor = 1/2 [s' + b ln({_sci(J_STAR)}/J_v)]^3 = "
+                      f"{rule.floor:.0f}"),
+        ]
+    else:                           # the count from the two window densities
+        others = "; ".join(f"{t} meV: {r} refined, {u} unrefined"
+                           for t, r, u in rule.others)
+        b_mat = min(rule.B, max(rule.right_material, rule.L))
+        hand = count_rule(L=rule.L, B=b_mat, n_occ=rule.n_occ,
+                          n_atoms=rule.n_atoms, n_semicore=n_sc, tolerance_mev=tol)
+        rows += [
+            ("material", f"left window in {100.0 * rule.material_fraction:.1f} % "
+                         f"of the cell; {rule.right_material:.0f} of {rule.B:g} "
+                         "right-window bands inside it"),
+            residual,
+            ("floor", f"N_floor(J_v) = {rule.floor:.0f}, phase-space count of the "
+                      f"window densities (edge {rule.edge:.0f})"),
+            ("by hand", f"1/2 [s' + b ln({_sci(J_STAR)}/J_v)]^3 = {rule.by_hand:.0f} "
+                        f"with B -> {b_mat:.0f}, N_sc = {n_sc:g}, b = {hand.skin:.3f}"),
+        ]
+    rows += [
+        ("predicted N", f"{rule.refined} refined ({BUFFER:.2f} x {GAMMA:.2f} x "
+                        f"floor); {rule.unrefined} unrefined (x {UNREFINED:.2f})"),
+        ("other tolerances", others),
+        ("this run", f"{int(written)} written, {kind}: {ratio:.2f} x predicted"
+                     + (" (n_centroids = auto)" if auto else short)),
+    ]
+    if rule.residual < HARD_SHELL_RESIDUAL:
+        rows.append(("hard shells", f"J_v below {_sci(HARD_SHELL_RESIDUAL, 0)}: "
+                                    "semicore and 2p shells can need up to twice "
+                                    "the count"))
+    outside = rule.outside_tested()
+    if outside:
+        rows.append(("extrapolated", "outside the tested range: "
+                                     + ", ".join(outside)))
+    if budget is not None:
+        rows.append(("safe budget", f"4 S = {budget[0]:.0f}: bound for unrefined "
+                                    "points on every material measured"))
+    return heading("Point count rule") + kv_block_lines(rows)
+
+
 class CentroidRankNotEstablished(RuntimeWarning):
     """The point budget stopped the select before the pool was spent."""
 
@@ -126,13 +264,22 @@ def centroid_budget(*, left, right, nspinor: int):
     return 4.0 * S, L, B, S
 
 
+def below_count_rule(*, written: int, rule, refined: bool) -> bool:
+    """The written count is below the count rule without its buffer."""
+    from .count_rule import BUFFER
+    return int(written) * BUFFER < rule.predicted(refined)
+
+
 def pool_rank_warning(*, pool: int, written: int, unpicked: float | None,
-                      budget=None) -> str | None:
+                      budget=None, rule=None, refined: bool = False
+                      ) -> str | None:
     """The warning for a select the point budget stopped, else ``None``.
 
     ``unpicked`` is the largest never-picked residual over the floor
     (``prune_candidates_by_sketch``); above 1 the pool still held
     directions when the budget ran out, so the pair-space rank is unmeasured.
+    With ``rule`` (:class:`centroid.count_rule.CountRule`) the message gives
+    the rule's count for this run (``refined`` or not) beside the 4 S bound.
     """
     if unpicked is None or float(unpicked) <= 1.0:
         return None
@@ -140,6 +287,14 @@ def pool_rank_warning(*, pool: int, written: int, unpicked: float | None,
            f"  The safe budget for 5 meV RMS Sigma_x is N_mu ~ 4 S = "
            f"{budget[0]:.0f} (written/budget = "
            f"{int(written) / budget[0]:.2f}).")
+    if rule is not None:
+        predicted = rule.predicted(refined)
+        law = (f"  The count rule gives {predicted} "
+               f"{'refined' if refined else 'unrefined'} points for "
+               f"{rule.tolerance_mev} meV RMS Sigma_x (written/predicted = "
+               f"{int(written) / predicted:.2f})"
+               + ("." if budget is None else
+                  f"; the bound for unrefined points is 4 S = {budget[0]:.0f}."))
     return (f"pair-space rank not established: the point budget stopped the "
             f"sketched QRCP at {int(written)} points while unpicked "
             f"candidates of the {int(pool)}-point pool still carry "
@@ -222,14 +377,25 @@ def kmeans_settings_rows(args, *, source) -> list:
     """The kmeans SETTINGS rows from the parsed command line; ``source(*flags)``
     says whether a flag was given (``ProductionReport.flag_source``)."""
     oversample = float(args.oversample)
-    n_c = int(args.n_centroids)
+    auto = args.n_centroids == AUTO_COUNT
+    n_c = 0 if auto else int(args.n_centroids)
     m_cand = int(math.ceil(n_c * oversample)) if oversample > 1.0 else n_c
     current = args.density_mode == "current"
+    tolerance = int(getattr(args, "tolerance", 5))
+    start = getattr(args, "start", "auto")
+    refined = getattr(args, "refine", "none") == "coulomb"
+    resolved = (start if start != "auto" else
+                "density" if refined and not current else "pool")
     rows = [
-        Setting("n_centroids", str(n_c), "cli",
+        Setting("n_centroids", AUTO_COUNT if auto else str(n_c), "cli",
+                f"the count rule's N at {tolerance} meV, set once the "
+                "windows are read" if auto else
                 "point budget: the centroids requested"),
         Setting("oversample", f"{oversample:g}", source("--oversample"),
-                f"{m_cand} k-means candidates, pruned by sketched QRCP"
+                "not used: the density start places N points"
+                if resolved == "density" else
+                (f"{oversample:g} x N k-means candidates" if auto else
+                 f"{m_cand} k-means candidates") + ", pruned by sketched QRCP"
                 if oversample > 1.0 else "no pruning"),
         Setting("density_mode", str(args.density_mode), source("--density-mode"),
                 "transverse current Gram (gamma^{1,2,3} ISDF)" if current
@@ -263,6 +429,20 @@ def kmeans_settings_rows(args, *, source) -> list:
                         "max(1, 1024 // largest orbit)"))
     rows.append(Setting("sketch_gamma", f"{float(args.sketch_gamma):g}",
                         source("--sketch-gamma"), "in-block acceptance cut"))
+    rows.append(Setting("start", resolved, source("--start"),
+                        "k-means on the occupied density at N; no pool, no prune"
+                        if resolved == "density" else
+                        "k-means on a pool, pruned by sketched QRCP"))
+    if int(getattr(args, "starts", 0)):
+        rows.append(Setting("starts", str(int(args.starts)), "cli",
+                            "k-means seeds refined; the lowest J is kept"))
+    if not current:
+        rows.append(Setting("tolerance", f"{tolerance} meV", source("--tolerance"),
+                            "count rule: RMS Sigma_x error of the predicted N"))
+        semicore = getattr(args, "semicore_bands", None)
+        if semicore is not None:
+            rows.append(Setting("semicore_bands", str(int(semicore)), "cli",
+                                "count rule: N_sc given, not read from the atoms"))
     return rows
 
 
@@ -295,9 +475,10 @@ def kmeans_results_lines(*, requested: int, candidates: int, pool: int,
                          written: int, out_file: str, orbit_aware: bool,
                          n_sym: int, windows, window_label: str,
                          density_mode: str, prune_rank, unpicked,
-                         budget=None, lattice=None, fft_grid=None) -> list[str]:
+                         lattice=None, fft_grid=None) -> list[str]:
     """The kmeans RESULTS block: what was written, the selection funnel, the
-    symmetries, the sampling metric and the measured pair-space rank.
+    symmetries, the sampling metric and the measured pair-space rank (the
+    count against the rule is the POINT COUNT RULE block above it).
     ``lattice`` other than ``fft_grid`` (a refined table) names the rows'
     lattice in the ``symmetries`` row instead of the FFT grid."""
     placed = ("snapped to the FFT grid"
@@ -320,16 +501,13 @@ def kmeans_results_lines(*, requested: int, candidates: int, pool: int,
         ("pair-space rank", rank_text(prune_rank=prune_rank, written=written,
                                       pool=pool, unpicked=unpicked)),
     ]
-    if budget is not None:
-        n_mu, L, B, _ = budget
-        rows.append(("count budget", f"N_mu(5 meV RMS Sigma_x) ~ 4 S = {n_mu:.0f} at "
-                                     f"L={L:g}, B={B:g}; written/budget "
-                                     f"{int(written) / n_mu:.2f}"))
     return results_lines(rows)
 
 
 __all__ = [
+    "below_count_rule",
     "centroid_budget",
+    "count_rule_lines",
     "CentroidRankNotEstablished",
     "format_centroid_header",
     "KMEANS_STAGES",

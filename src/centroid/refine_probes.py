@@ -5,6 +5,14 @@ The trace ``tr[(1 - Pi_q) V_q]``, ``V_q = Z_q^dag v_q Z_q``, is estimated from p
 ``c_p[P] = <rho_P | w_p>`` one has ``E[sum_p c_p c_p^dag] = V_q`` (Eqs. 6-7).  ``draw_probes`` draws ``xi`` (host);
 ``project_probes`` is the mesh program that projects them onto the pair densities.  The interaction ``v_q(G)`` is
 data (``sqrt_v``, from the ``vcoul`` service, head and truncation as GW uses them): no Coulomb formula lives here.
+
+Roofline upgrades (folded from ``e3e9ce011``):
+  1. Hoist probe IFFTs ``w(q, p, r)`` OUT of ``one_kp`` (eliminates ``nk / P`` x redundant probe IFFTs).
+  2. Hoist left-window IFFTs ``u_l(k, r)`` ONCE across all ``q`` (sharded across devices + ``all_gather``
+     when ``n_dev > 1``, eliminating ``nq`` x redundant left IFFTs and blocking ``io_callback`` stalls).
+  3. Wave 11 Fix #4: strict 1-slot cached device-resident ``psi`` shared with ``refine_objective``
+     (zero per-call D2H/H2D bounce; clean byte-guarded fallback to ``io_callback`` when over HBM budget).
+  4. Mesh ``lax.all_to_all`` directly into ``by_q`` sharding (zero GPU-0 gather).
 """
 from __future__ import annotations
 
@@ -17,11 +25,19 @@ from jax.sharding import NamedSharding, PartitionSpec
 
 from common.collectives import device_put_process_local
 from common.fft_helpers import local_fftn3, local_ifftn3
-from .refine_objective import k_minus_q
+from .refine_objective import _psi_shape_cached, _rank_hbm_budget_bytes, _resident_psi_cached, k_minus_q
 
 _STREAM = 777       # offset of the generator seed: the stream of the measured runs of the speed campaign
-_BATCH_BYTES = 5e9  # product boxes of one probe batch per device (the speed campaign's value on an 80 GB A100)
-_KERNEL: dict = {}  # one entry: the projection program of the present reader, mesh and shapes
+_BATCH_BYTES = 5_000_000_000
+_W_HOIST_HBM_FRACTION = 0.15
+_UL_HOIST_HBM_FRACTION = 0.20
+_CL_DEV_HBM_FRACTION = 0.10
+_CR_DEV_HBM_FRACTION = 0.15
+
+_KERNEL: dict = {}          # 1-slot: projection program of the present reader, mesh and shapes
+_PROBE_C_CACHE: dict = {}   # 1-slot: cached device-resident (cr_arg, cl_arg)
+_PROBE_TBL_CACHE: dict = {} # 1-slot: cached device probe index tables
+_SLICE_Q_CACHE: dict = {}   # jitted slice c_pad[:nq] when nq % n_dev != 0
 
 
 def draw_probes(sqrt_v, *, n_random: int, n_det: int, seed: int) -> np.ndarray:
@@ -53,7 +69,7 @@ def _flat(g, grid):
     return (((g[..., 0] % n[0]) * n[1] + (g[..., 1] % n[1])) * n[2] + (g[..., 2] % n[2])).astype(np.int32)
 
 
-def _smooth(n):
+def _smooth(n: int) -> int:
     """Smallest integer ``>= n`` with prime factors 2, 3, 5, 7 only."""
     while True:
         m = n
@@ -72,7 +88,7 @@ def _umklapp(kpts, qpts, kq):
     kpts = np.asarray(kpts, np.float64)
     d = kpts[kinv] + np.asarray(qpts, np.float64)[:, None, :] - kpts[None, :, :]
     g0 = np.rint(d)
-    if np.abs(d - g0).max() > 1e-9:                     # exact nodes: rounding of rationals, ~1e-16
+    if np.abs(d - g0).max() > 1e-9:
         raise ValueError(f"GATE refine_kq_table: got k + q - k[kq] off the integers by {np.abs(d - g0).max():.1e}; "
                          "want a reciprocal lattice vector for every (q, k); why: the umklapp of the projection is an "
                          "integer shift of the sphere; fix: pass the exact grid nodes as kpts and qpts.")
@@ -80,15 +96,10 @@ def _umklapp(kpts, qpts, kq):
 
 
 def _alias_free_box(miller, live, probe_miller, kinv, g0, fft_grid):
-    """Smallest FFT-friendly box on which the projection is the continuous integral (no aliasing).
-
-    Per axis: the extent of the union, over (q, k+q), of the probe sphere and of the difference set
-    ``sphere(k+q) - G0 - sphere(k)``, plus one; then no two of these vectors differ by a box period.  Where that
-    exceeds the file's FFT box the file's size is kept (the same folding as the grid sum on that box).
-    """
+    """Smallest FFT-friendly box on which the projection is the continuous integral (no aliasing)."""
     miller = np.asarray(miller, np.int64)
     big = np.iinfo(np.int64).max
-    lo = np.where(live[..., None], miller, big).min(axis=1)                       # (n_k, 3)
+    lo = np.where(live[..., None], miller, big).min(axis=1)
     hi = np.where(live[..., None], miller, -big).max(axis=1)
     p_lo, p_hi = np.min(probe_miller, axis=0), np.max(probe_miller, axis=0)
     need = np.zeros(3, np.int64)
@@ -99,105 +110,303 @@ def _alias_free_box(miller, live, probe_miller, kinv, g0, fft_grid):
     return tuple(int(min(int(n), _smooth(int(x)))) for n, x in zip(fft_grid, need))
 
 
-# ── the mesh program ─────────────────────────────────────────────────────────────────────────────────────────────────
-def _kernel(read_psi_G, mesh, grid, shapes, left, right, nq, nbt, pb, n_p):
-    """Jitted ``f(kps, kinv, i_r, xi, i_s, i_l, kq) -> c (n_q, n_p, n_k, L, B)``, cached for the present reader.
+# ── 1-slot cached device psi and index tables (Wave 11 Fix #4) ────────────────────────────────────────────────────
+def _get_probe_c_dev(problem, mesh, kps, kps_d, nk: int, nk_pad: int, left, right, n_s: int, n_g_sph: int,
+                     dev_cr: bool, hoist_ul: bool, dev_cl: bool):
+    """1-slot cached device ``(cr_arg, cl_arg)`` reusing ``refine_objective._RESIDENT`` when already loaded."""
+    read_psi_G = problem.read_psi_G
+    axes = tuple(mesh.axis_names)
+    n_dev = int(mesh.devices.size)
+    (l0, l1), (r0, r1) = left, right
+    nl, nb = l1 - l0, r1 - r0
+    key = (id(read_psi_G), mesh, int(nk), int(nk_pad), left, right, bool(dev_cr), bool(hoist_ul), bool(dev_cl))
+    hit = _PROBE_C_CACHE.get(key)
+    if hit is not None and hit[0] is read_psi_G:
+        return hit[1]
 
-    ``shapes = (n_k, n_band, n_s, n_G)``.  ``kps (nk_pad,)``, ``kinv (nk_pad, n_q)``, ``i_r (nk_pad, n_q, n_G)``
-    sharded over all mesh axes (flat k); ``xi (n_q, nbt, pb, n_g)``, ``i_s (n_g,)``, ``i_l (n_k, n_G)``,
-    ``kq (n_q, n_k)`` replicated.  Per right k: psi(G) of the right window at k + q and of the left window at the n_q
-    partners pulled through ``io_callback(read_psi_G)``, then ``F = FFT[IFFT[box psi_mk] IFFT[box xi_p]]`` and
-    ``c = M_r sum_s sum_G' conj(psi_n,k+q,s(G')) F(G' - G0)``; the right-k blocks are re-indexed to ``c[q, p, k]``
-    inside the same program, sharded on q when the device count divides n_q, else replicated.
-    """
+    sh = NamedSharding(mesh, PartitionSpec(axes))
+    rep = NamedSharding(mesh, PartitionSpec())
+    psi_rep = _resident_psi_cached(problem, mesh)
+
+    if dev_cr:
+        if psi_rep is not None:
+            if nk_pad == nk:
+                cr_arg = jax.jit(lambda a: a[:, r0:r1], out_shardings=sh)(psi_rep)
+            else:
+                kps_rep = device_put_process_local(kps, rep)
+                cr_arg = jax.jit(lambda a, i: a[i, r0:r1], out_shardings=sh)(psi_rep, kps_rep)
+        else:
+            sds_r = jax.ShapeDtypeStruct((nb, n_s, n_g_sph), jnp.complex128)
+            fetch_r = lambda kp: np.asarray(read_psi_G(int(kp))[r0:r1], np.complex128)
+
+            def load_r(k_loc):
+                return lax.map(lambda kp: io_callback(fetch_r, sds_r, kp, ordered=False), k_loc)
+
+            cr_arg = jax.jit(shard_map(
+                load_r, mesh=mesh, in_specs=(PartitionSpec(axes),), out_specs=PartitionSpec(axes),
+                check_vma=False))(kps_d)
+    else:
+        cr_arg = device_put_process_local(np.zeros((1,), dtype=np.complex128), rep)
+
+    if hoist_ul and n_dev > 1:
+        if dev_cr and r0 <= l0 and l1 <= r1:
+            cl_arg = jax.jit(lambda a: a[:, l0 - r0:l1 - r0], out_shardings=sh)(cr_arg)
+        elif psi_rep is not None:
+            if nk_pad == nk:
+                cl_arg = jax.jit(lambda a: a[:, l0:l1], out_shardings=sh)(psi_rep)
+            else:
+                kps_rep = device_put_process_local(kps, rep)
+                cl_arg = jax.jit(lambda a, i: a[i, l0:l1], out_shardings=sh)(psi_rep, kps_rep)
+        else:
+            sds_l = jax.ShapeDtypeStruct((nl, n_s, n_g_sph), jnp.complex128)
+            fetch_l = lambda k: np.asarray(read_psi_G(int(k))[l0:l1], np.complex128)
+
+            def load_l_sh(k_loc):
+                return lax.map(lambda k: io_callback(fetch_l, sds_l, k, ordered=False), k_loc)
+
+            cl_arg = jax.jit(shard_map(
+                load_l_sh, mesh=mesh, in_specs=(PartitionSpec(axes),), out_specs=PartitionSpec(axes),
+                check_vma=False))(kps_d)
+    elif dev_cl:
+        if psi_rep is not None:
+            cl_arg = jax.jit(lambda a: a[:, l0:l1], out_shardings=rep)(psi_rep)
+        else:
+            sds_l = jax.ShapeDtypeStruct((nl, n_s, n_g_sph), jnp.complex128)
+            fetch_l = lambda k: np.asarray(read_psi_G(int(k))[l0:l1], np.complex128)
+
+            def load_l_rep():
+                return lax.map(lambda k: io_callback(fetch_l, sds_l, k, ordered=False),
+                               jnp.arange(nk, dtype=jnp.int32))
+
+            cl_arg = jax.jit(shard_map(
+                load_l_rep, mesh=mesh, in_specs=(), out_specs=PartitionSpec(), check_vma=False))()
+    else:
+        cl_arg = device_put_process_local(np.zeros((1,), dtype=np.complex128), rep)
+
+    _PROBE_C_CACHE.clear()                                          # 1-slot cache: release prior mesh immediately
+    _PROBE_C_CACHE[key] = (read_psi_G, (cr_arg, cl_arg))
+    return cr_arg, cl_arg
+
+
+def _get_probe_tables_dev(problem, qpts, probe_miller, fft_grid, mesh, nk: int, nk_pad: int, nq: int, nq_pad: int,
+                          left, right, n_s: int, n_g_sph: int, budget: int):
+    """1-slot cached alias-free grid, hoisting flags, and device index tables for ``project_probes``."""
+    refs = (problem.miller, problem.live, problem.kpts, problem.kq, qpts, probe_miller)
+    axes = tuple(mesh.axis_names)
+    n_dev = int(mesh.devices.size)
+    key = tuple(id(r) for r in refs) + (tuple(int(x) for x in fft_grid), mesh, int(nk_pad), int(nq_pad), left, right)
+    hit = _PROBE_TBL_CACHE.get(key)
+    if hit is not None and all(a is b for a, b in zip(hit[0], refs)):
+        return hit[1]
+
+    miller = np.asarray(problem.miller)
+    live = np.asarray(problem.live, bool)
+    pm = np.asarray(probe_miller, np.int64)
+    kinv, g0 = _umklapp(problem.kpts, qpts, problem.kq)
+    grid = _alias_free_box(miller, live, pm, kinv, g0, fft_grid)
+    m_r = int(np.prod(grid))
+    nl, nb = left[1] - left[0], right[1] - right[0]
+
+    cr_shard_bytes = (nk_pad // n_dev) * nb * n_s * n_g_sph * 16
+    dev_cr = cr_shard_bytes <= int(_CR_DEV_HBM_FRACTION * budget)
+    cl_bytes = nk * nl * n_s * n_g_sph * 16
+    dev_cl = cl_bytes <= int(_CL_DEV_HBM_FRACTION * budget)
+    ul_bytes = nk * nl * n_s * m_r * 16
+    hoist_ul = dev_cl and (ul_bytes <= int(_UL_HOIST_HBM_FRACTION * budget))
+    sh_il = bool(hoist_ul and n_dev > 1)
+
+    i_s = _flat(pm, grid)                                           # (n_g,)
+    a_l = _flat(miller, grid)                                       # (nk, n_G)
+    a_r = np.transpose(_flat(miller[None] - g0[:, :, None, :], grid), (1, 0, 2))  # (nk, nq, n_G)
+    kps = np.arange(nk_pad, dtype=np.int32) % nk
+    q_pad_idx = np.concatenate([np.arange(nq, dtype=np.int32), np.zeros(nq_pad - nq, dtype=np.int32)])
+    kinv_pad = kinv[q_pad_idx]                                      # (nq_pad, nk)
+    a_r_pad = a_r[:, q_pad_idx, :]                                  # (nk, nq_pad, n_G)
+    kq_pad = np.asarray(problem.kq, np.int32)[q_pad_idx]            # (nq_pad, nk)
+
+    sh = NamedSharding(mesh, PartitionSpec(axes))
+    rep = NamedSharding(mesh, PartitionSpec())
+    put_sh = lambda a: device_put_process_local(np.ascontiguousarray(a), sh)
+    put_rep = lambda a: device_put_process_local(np.ascontiguousarray(a), rep)
+    entry = (
+        grid, dev_cr, dev_cl, hoist_ul,
+        kps, put_sh(kps), put_sh(kinv_pad.T[kps]), put_sh(a_r_pad[kps]),
+        put_sh(kq_pad), put_rep(i_s), put_sh(a_l[kps]) if sh_il else put_rep(a_l),
+    )
+    _PROBE_TBL_CACHE.clear()                                        # 1-slot cache: bound HBM
+    _PROBE_TBL_CACHE[key] = (refs, entry)
+    return entry
+
+
+# ── the sharded mesh program ─────────────────────────────────────────────────────────────────────────────────────────
+def _kernel(read_psi_G, mesh, grid, shapes, left, right, nq_pad: int, nbt: int, pb: int, n_p: int,
+            hoist_w: bool, hoist_ul: bool, dev_cr: bool, dev_cl: bool):
+    """Jitted ``shard_map`` computing ``c_pad (nq_pad, n_p, nk, L, B)`` sharded ``by_q`` via ``lax.all_to_all``."""
     n_k, _, ns, ng = shapes
     (l0, l1), (r0, r1) = left, right
     nl, nb = l1 - l0, r1 - r0
-    key = (id(read_psi_G), mesh, tuple(grid), tuple(shapes), tuple(left), tuple(right), nq, nbt, pb, n_p)
+    axes = tuple(mesh.axis_names)
+    n_dev = int(mesh.devices.size)
+    key = (id(read_psi_G), mesh, tuple(grid), tuple(shapes), left, right,
+           int(nq_pad), int(nbt), int(pb), int(n_p), bool(hoist_w), bool(hoist_ul), bool(dev_cr), bool(dev_cl))
     hit = _KERNEL.get(key)
     if hit is not None and hit[0] is read_psi_G:
         return hit[1]
     _KERNEL.clear()
+
     n1, n2, n3 = grid
     m_r = n1 * n2 * n3
-    sds_r = jax.ShapeDtypeStruct((nb, ns, ng), jnp.complex128)
-    sds_l = jax.ShapeDtypeStruct((nq, nl, ns, ng), jnp.complex128)
-    fetch_r = lambda kp: np.asarray(read_psi_G(int(kp))[r0:r1], np.complex128)
-    fetch_l = lambda ks: np.stack([np.asarray(read_psi_G(int(k))[l0:l1], np.complex128) for k in np.asarray(ks)])
-    jj = jnp.repeat(jnp.arange(nq), nbt)
-    bb = jnp.tile(jnp.arange(nbt), nq)
+    need_io_r = not dev_cr
+    need_io_l = (not hoist_ul) and (not dev_cl)
+    sds_r = jax.ShapeDtypeStruct((nb, ns, ng), jnp.complex128) if need_io_r else None
+    sds_l1 = jax.ShapeDtypeStruct((nl, ns, ng), jnp.complex128) if need_io_l else None
+    fetch_r = (lambda kp: np.asarray(read_psi_G(int(kp))[r0:r1], np.complex128)) if need_io_r else None
+    fetch_l1 = (lambda k: np.asarray(read_psi_G(int(k))[l0:l1], np.complex128)) if need_io_l else None
 
-    def body(kps, kinv, i_r, xi, i_s, i_l):
+    def body(kps, kinv, i_r, kq_loc, xi, i_s, i_l, cr_arg, cl_arg):
+        # 1. Hoist probe IFFTs w(q, nbt, pb, n1, n2, n3) ONCE outside one_kp
+        if hoist_w:
+            def _make_w_q(xi_q):
+                def _make_w_b(xi_b):
+                    wb = jnp.zeros((pb, m_r), xi_b.dtype).at[:, i_s].add(xi_b)
+                    return local_ifftn3(wb.reshape(pb, n1, n2, n3))
+
+                return lax.map(_make_w_b, xi_q)
+
+            w_all = lax.map(_make_w_q, xi)
+        else:
+            w_all = None
+
+        # 2. Hoist left-window IFFTs u_l(k, L, ns, n1, n2, n3) ONCE across all q
+        if hoist_ul:
+            def _make_ul_k(ka):
+                cl_k, il_k = ka
+                box = jnp.zeros((nl, ns, m_r), cl_k.dtype).at[:, :, il_k].add(cl_k)
+                return local_ifftn3(box.reshape(nl, ns, n1, n2, n3))
+
+            if n_dev > 1:
+                ul_loc = lax.map(_make_ul_k, (cl_arg, i_l))
+                u_l_all = lax.all_gather(ul_loc, axes, axis=0, tiled=True)[:n_k]
+            else:
+                u_l_all = lax.map(_make_ul_k, (cl_arg[:n_k], i_l[:n_k]))
+        else:
+            u_l_all = None
+
         def one_kp(a):
-            kp, ks, ir = a
-            cr = io_callback(fetch_r, sds_r, kp, ordered=False)                       # (B, n_s, n_G) at k + q
-            cl = io_callback(fetch_l, sds_l, ks, ordered=False)                       # (n_q, L, n_s, n_G) at k
+            if dev_cr:
+                kp, ks, ir, cr = a
+            else:
+                kp, ks, ir = a
+                cr = io_callback(fetch_r, sds_r, kp, ordered=False)
             crc = jnp.conj(cr.reshape(nb, ns * ng)).T
-            box = jax.vmap(lambda c, i: jnp.zeros((nl, ns, m_r), c.dtype).at[:, :, i].add(c))(cl, i_l[ks])
-            u = local_ifftn3(box.reshape(nq, nl, ns, n1, n2, n3))
 
-            def one_task(t):
-                j, b = t
-                wb = jnp.zeros((pb, m_r), cl.dtype).at[:, i_s].add(xi[j, b])
-                w = local_ifftn3(wb.reshape(pb, n1, n2, n3))
-                f = local_fftn3(w[:, None, None] * u[j][None]).reshape(pb * nl, ns, m_r)
-                t_g = jnp.take(f, ir[j], axis=-1).reshape(pb * nl, ns * ng)
-                return (m_r * (t_g @ crc)).reshape(pb, nl, nb)
+            def one_q(q_args):
+                if hoist_w:
+                    k_l, ir_j, w_j = q_args
+                else:
+                    k_l, ir_j, xi_j = q_args
+                if hoist_ul:
+                    u_j = u_l_all[k_l]
+                else:
+                    cl = cl_arg[k_l] if dev_cl else io_callback(fetch_l1, sds_l1, k_l, ordered=False)
+                    box = jnp.zeros((nl, ns, m_r), cl.dtype).at[:, :, i_l[k_l]].add(cl)
+                    u_j = local_ifftn3(box.reshape(nl, ns, n1, n2, n3))
 
-            return lax.map(one_task, (jj, bb))
+                if hoist_w:
+                    def one_batch_w(w_b):
+                        f = local_fftn3(w_b[:, None, None] * u_j[None]).reshape(pb * nl, ns, m_r)
+                        t_g = jnp.take(f, ir_j, axis=-1).reshape(pb * nl, ns * ng)
+                        return (m_r * (t_g @ crc)).reshape(pb, nl, nb)
 
-        return lax.map(one_kp, (kps, kinv, i_r))
+                    return lax.map(one_batch_w, w_j)
 
-    sh, rep = PartitionSpec(tuple(mesh.axis_names)), PartitionSpec()
-    project = shard_map(body, mesh=mesh, in_specs=(sh, sh, sh, rep, rep, rep), out_specs=sh, check_vma=False)
+                def one_batch(xi_jb):
+                    wb = jnp.zeros((pb, m_r), u_j.dtype).at[:, i_s].add(xi_jb)
+                    w = local_ifftn3(wb.reshape(pb, n1, n2, n3))
+                    f = local_fftn3(w[:, None, None] * u_j[None]).reshape(pb * nl, ns, m_r)
+                    t_g = jnp.take(f, ir_j, axis=-1).reshape(pb * nl, ns * ng)
+                    return (m_r * (t_g @ crc)).reshape(pb, nl, nb)
 
-    def program(kps, kinv, i_r, xi, i_s, i_l, kq):
-        o = project(kps, kinv, i_r, xi, i_s, i_l)                                     # (nk_pad, nq nbt, pb, L, B)
-        o = jnp.transpose(o[:n_k].reshape(n_k, nq, nbt * pb, nl, nb)[:, :, :n_p], (1, 2, 0, 3, 4))
-        return jnp.take_along_axis(o, kq[:, None, :, None, None], axis=2)              # c[j, p, k] = o[j, p, k+q]
+                return lax.map(one_batch, xi_j)
 
-    out_sh = NamedSharding(mesh, sh if nq % mesh.devices.size == 0 else rep)
-    f = jax.jit(program, out_shardings=out_sh)
+            q_in = (ks, ir, w_all) if hoist_w else (ks, ir, xi)
+            return lax.map(one_q, q_in)
+
+        kp_in = (kps, kinv, i_r, cr_arg) if dev_cr else (kps, kinv, i_r)
+        out_loc = lax.map(one_kp, kp_in)                            # (nk_loc, nq_pad, nbt, pb, L, B)
+        nk_loc = out_loc.shape[0]
+        out_loc = out_loc.reshape(nk_loc, nq_pad, nbt * pb, nl, nb)[:, :, :n_p]
+
+        # 3. Mesh all_to_all directly into by_q sharding (zero GPU-0 gather)
+        if n_dev > 1:
+            by_q_loc = lax.all_to_all(out_loc, axes, split_axis=1, concat_axis=0, tiled=True)
+        else:
+            by_q_loc = out_loc
+        o = jnp.transpose(by_q_loc[:n_k], (1, 2, 0, 3, 4))          # (nq_loc, n_p, n_k, L, B)
+        return jnp.take_along_axis(o, kq_loc[:, None, :, None, None], axis=2)
+
+    sh, rep = PartitionSpec(axes), PartitionSpec()
+    il_spec = sh if (hoist_ul and n_dev > 1) else rep
+    cr_spec = sh if dev_cr else rep
+    cl_spec = sh if (hoist_ul and n_dev > 1) else rep
+    in_specs = (sh, sh, sh, sh, rep, rep, il_spec, cr_spec, cl_spec)
+    f = jax.jit(shard_map(body, mesh=mesh, in_specs=in_specs, out_specs=sh, check_vma=False))
     _KERNEL[key] = (read_psi_G, f)
     return f
 
 
-def project_probes(problem, qpts, probe_miller, xi, *, fft_grid, mesh):
+def project_probes(problem, qpts, probe_miller, xi, *, fft_grid, mesh, batch=None):
     """Couplings ``c (n_q, P, n_k, L, B) complex128`` of the probes ``xi (n_q, P, n_g)`` (Eq. 6).
 
     ``c[q, p, k, m, n] = (1 / N_r) sum_r psi_mk(r) conj(psi_n,k+q(r)) w_p(r)``,
-    ``w_p(r) = sum_G xi[q, p, G] exp(2 pi i (q + G) . r)``, evaluated as
-    ``c = M_r sum_s sum_G' conj(psi_n,k+q,s(G')) F(G' - G0)``, ``F = FFT[IFFT[box psi_mk] IFFT[box xi_p]]``,
-    ``G0 = k + q - k[kq]`` (exact integers), on the alias-free box (``_alias_free_box``, at most ``fft_grid``),
-    so the number is the continuous integral.  ``problem``: a ``refine_objective.RefineProblem`` (its reader, tables,
-    ``kq`` and windows; couplings unused); ``qpts (n_q, 3)`` crystal, the q of ``problem.kq``; ``probe_miller
-    (n_g, 3)`` int32 the pair sphere.  Every FFT is ``common.fft_helpers.local_{i,}fftn3`` inside the ``shard_map``.
-    Sharding: the right k over all mesh axes by name; the result is sharded on q over all mesh axes when the device
-    count divides ``n_q``, else replicated (the objective pads q itself); never gathered to the host.
+    ``w_p(r) = sum_G xi[q, p, G] exp(2 pi i (q + G) . r)``, evaluated on the alias-free box
+    (``_alias_free_box``, at most ``fft_grid``).  Every FFT is ``common.fft_helpers.local_{i,}fftn3``
+    inside ``shard_map``.  Sharded on q over all mesh axes when the device count divides ``n_q``,
+    else replicated; never gathered to host.
     """
     left = tuple(int(a) for a in problem.left)
     right = tuple(int(a) for a in problem.right)
-    miller, live = np.asarray(problem.miller), np.asarray(problem.live, bool)
-    n_k, n_g_sph = live.shape
+    axes = tuple(mesh.axis_names)
+    n_dev = int(mesh.devices.size)
+    budget = _rank_hbm_budget_bytes(mesh)
+    n_k, n_g_sph = np.asarray(problem.live, bool).shape
     nq, n_p, ng = xi.shape
-    kinv, g0 = _umklapp(problem.kpts, qpts, problem.kq)
-    grid = _alias_free_box(miller, live, np.asarray(probe_miller, np.int64), kinv, g0, fft_grid)
-    m_r = int(np.prod(grid))
-    n_band, n_s = np.shape(problem.read_psi_G(0))[:2]
+    n_band, n_s = _psi_shape_cached(problem)[:2]
     nl = left[1] - left[0]
-    batch = max(1, int(_BATCH_BYTES // (nl * n_s * m_r * 16)))
+    nk_pad = -(-n_k // n_dev) * n_dev
+    nq_pad = -(-nq // n_dev) * n_dev
+
+    (grid, dev_cr, dev_cl, hoist_ul,
+     kps, kps_d, kinv_d, ar_d, kq_d, is_d, il_arg) = _get_probe_tables_dev(
+        problem, qpts, probe_miller, fft_grid, mesh, n_k, nk_pad, nq, nq_pad,
+        left, right, n_s, n_g_sph, budget)
+
+    m_r = int(np.prod(grid))
+    if batch is None:
+        prod_budget = min(_BATCH_BYTES, max(64 << 20, budget // 4))
+        batch = max(1, int(prod_budget // max(1, nl * n_s * m_r * 16)))
     nbt = -(-n_p // min(batch, n_p))
     pb = -(-n_p // nbt)
-    nk_pad = -(-n_k // mesh.devices.size) * mesh.devices.size
-    kps = np.arange(nk_pad, dtype=np.int32) % n_k                 # pad rows repeat real k; dropped in the program
-    i_r = np.transpose(_flat(miller[None] - g0[:, :, None, :], grid), (1, 0, 2))               # (n_k, n_q, n_G)
-    xi_b = np.zeros((nq, nbt * pb, ng), np.complex128)
-    xi_b[:, :n_p] = xi
-    by_k, rep = NamedSharding(mesh, PartitionSpec(tuple(mesh.axis_names))), NamedSharding(mesh, PartitionSpec())
-    f = _kernel(problem.read_psi_G, mesh, grid, (n_k, n_band, n_s, n_g_sph), left, right, nq, nbt, pb, n_p)
-    return f(device_put_process_local(kps, by_k), device_put_process_local(np.ascontiguousarray(kinv.T[kps]), by_k),
-             device_put_process_local(np.ascontiguousarray(i_r[kps]), by_k),
-             device_put_process_local(xi_b.reshape(nq, nbt, pb, ng), rep),
-             device_put_process_local(_flat(probe_miller, grid), rep),
-             device_put_process_local(_flat(miller, grid), rep),
-             device_put_process_local(np.asarray(problem.kq, np.int32), rep))
+
+    xi_b = np.zeros((nq_pad, nbt * pb, ng), np.complex128)
+    xi_b[:nq, :n_p] = xi
+    if nq_pad > nq:
+        xi_b[nq:] = xi_b[0:1]
+
+    w_bytes = nq_pad * nbt * pb * m_r * 16
+    hoist_w = w_bytes <= int(_W_HOIST_HBM_FRACTION * budget)
+
+    rep = NamedSharding(mesh, PartitionSpec())
+    xi_d = device_put_process_local(xi_b.reshape(nq_pad, nbt, pb, ng), rep)
+    cr_arg, cl_arg = _get_probe_c_dev(
+        problem, mesh, kps, kps_d, n_k, nk_pad, left, right, n_s, n_g_sph, dev_cr, hoist_ul, dev_cl)
+
+    f = _kernel(problem.read_psi_G, mesh, grid, (n_k, n_band, n_s, n_g_sph), left, right,
+                nq_pad, nbt, pb, n_p, hoist_w, hoist_ul, dev_cr, dev_cl)
+    c_pad = f(kps_d, kinv_d, ar_d, kq_d, xi_d, is_d, il_arg, cr_arg, cl_arg)
+    if nq_pad == nq:
+        return c_pad
+    slice_key = (mesh, int(nq))
+    if slice_key not in _SLICE_Q_CACHE:
+        _SLICE_Q_CACHE[slice_key] = jax.jit(lambda a: a[:nq], out_shardings=rep)
+    return _SLICE_Q_CACHE[slice_key](c_pad)

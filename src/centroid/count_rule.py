@@ -1,0 +1,413 @@
+"""The count rule for charge ISDF centroids: how many points a tolerance on
+the bare exchange needs.  Pure arithmetic (numpy only);
+``centroid.production_output.count_rule_lines`` prints it in ``kmeans.out``
+and ``kmeans_cli auto`` uses its number.
+
+    N        = BUFFER * GAMMA * N_floor(J_v)      refined, orbit-closed points
+    J_v      = J_0 (B / N_occ)^p
+
+**The floor from the two window densities** (:func:`phase_space_floor`, used
+whenever the selector has the densities).  The points interpolate the
+entrywise product of the two windows' density matrices.  In phase space that
+product is, at each point r, the overlap n(r, k) of two Fermi balls of radii
+k_X(r) = (3 pi^2 rho_X(r))^(1/3), with rho_X the density of the bands of
+window X, and the number of functions needed for a residual J is a level-set
+volume,
+
+    N_floor(J) = int d^3r int d^3k/(2 pi)^3  theta[ (4 pi/k^2) n(r,k) - lam ],
+                 lam set by   int_{v n < lam} v n  =  J  int v n .
+
+The Wigner convolution is exact; counting eigenvalues by phase-space volume
+(Weyl) and filling local Fermi balls (Thomas-Fermi) are semiclassical.  It
+gives the old volume term as a bound, reached when the two densities are
+proportional; a head law N -> S (1 - c J^(1/3))^3 with no constant; nothing
+in vacuum, because n <= (4 pi/3) k_L(r)^3; and about 3 functions per
+semicore band without a term for them.  Beyond the edge k_L + k_B the
+overlap is continued by exp(-k/kappa), value and slope matched at
+k_L + k_B - 2 kappa, with kappa from the skin law of the band-count rule
+(the two fitted constants A_ATOM, A_BAND) evaluated in the material volume
+(rho_L > MATERIAL_DENSITY).  Sixteen exact spectra, bulk, 8-atom cells and
+monolayers at two vacuum sizes: 7.5 % rms for 1e-5 <= J <= 1e-3.  Known
+failures: hard shells below J ~ 1e-5 (MoS2 a factor 1.8 low at 1e-6), solid
+methane +20 to +26 %, antiferromagnetic NiO +21 % at 1e-3.
+
+**The band-count form** (:func:`count_rule` without densities; in
+``kmeans.out`` as the by-hand line with B replaced by the right-window bands
+inside the material):
+
+    N_floor  = (1/2) [ s' + b ln(J*/J_v) ]^3
+    s'^3     = [ (L - N_sc)^(1/3) + (B - N_sc)^(1/3) ]^3 + 6 N_sc
+    b        = A_ATOM N_at^(1/3) + A_BAND (L^(1/3) + B^(1/3))
+
+``L`` and ``B`` are the tops of the left and right pair-density windows and
+``N_occ`` the occupied bands, all in spinor bands (a scalar file counts each
+band twice); ``N_at`` the atoms of the cell.  The k grid is not an input.
+
+Where each piece comes from:
+
+* volume ``s'^3 / 2`` (derived): products of plane waves below two Fermi-like
+  radii fill a sphere of radius ``k_L + k_B``, so the pair space has a sharp
+  edge at ``(L^(1/3) + B^(1/3))^3 / 2`` functions per cell; the ``1/2`` is
+  the Kramers pair.
+* semicore ``N_sc`` (argued, coefficient 6 fitted): electrons of shells below
+  each atom's outermost s shell that the pseudopotentials keep (Na 2s2p: 8;
+  Ga or Br 3d: 10; Ni 3s3p3d: 16).  Their pair densities are atom-like and
+  add a count of their own instead of widening the sphere.  Read here as
+  the electrons minus the outer-shell electrons of the atoms
+  (:func:`semicore_bands`); it is the one quantity that depends on the
+  species.
+* skin ``b ln(J*/J_v)`` (argued, ``A_ATOM``, ``A_BAND``, ``J*`` fitted): past
+  the edge the Coulomb-weighted spectrum of the pair densities falls
+  exponentially, at a rate set by the atoms, so a residual ``J_v`` costs a
+  shell whose thickness grows as the logarithm.
+* residual ``J_v`` (fitted, per tolerance): the fit residual
+  ``J_v = sum tr[(1 - Pi) V] / sum tr V`` at which the RMS error of the bare
+  exchange of the left-window bands reaches the tolerance.
+* ``GAMMA`` = 1.45 (fitted): what refined points need above the best
+  subspace of the same size; ``UNREFINED`` = 1.65 (measured): what the
+  unrefined selection needs above refined points; ``BUFFER`` = 1.10 (owner's
+  choice, 2026-12-04): the largest shortfall seen in a real compound.
+
+The floor against 35 exact spectra of primitive cells: 20 two-atom spectra
+set the skin constants (2.7 % rms), seven set the semicore coefficient
+(4.7 %), eight were blind (6.9 %); all 35: 4.0 %.  Three 8-atom cells (Si
+ideal and with displaced atoms, MgO) came later, within 6 %.  There the
+displaced cell, which has no symmetry, needed fewer refined points than the
+rule gives (below 0.72 of it), and the ideal cell with 192 operations
+needed 0.90 of it; the unrefined selection was erratic in that ideal cell
+and stayed above 5 meV at ``UNREFINED`` times the refined count.  ``TESTED``
+is the range the spectra cover; outside it the rule extrapolates and
+``kmeans.out`` says so.  Counts are the exchange's; quasiparticle energies
+with the pole model tied to the point count have needed up to 1.8 times
+more (manual: theory/isdf.md#isdf-budget).  A CrI3 monolayer with windows
+144 and 1018 (two thirds of the cell vacuum, 507 of the 1018 bands inside
+the material) needed 1720 to 1840 refined points for 5 meV: the band-count
+form gives 3100, the count from the densities 2185.  A factor for the cell
+size in J_v (errors of the occupied partners adding incoherently) was tried
+and over-corrects: CrI3 reaches 5 meV at 1.9 times the J_v above, not 16.
+"""
+
+from __future__ import annotations
+
+import argparse
+import math
+from dataclasses import dataclass, replace
+
+import numpy as np
+
+#: The positional count of ``kmeans_cli`` that asks for the rule's number.
+AUTO_COUNT = "auto"
+
+
+def count_argument(text: str):
+    """The positional ``n_centroids``: a positive integer, or ``auto``.
+
+    Lives here, in a module without the runtime's imports, because the
+    command line builds its parser before the runtime starts.
+    """
+    if str(text).strip().lower() == AUTO_COUNT:
+        return AUTO_COUNT
+    try:
+        value = int(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"n_centroids must be a positive integer or 'auto', got {text!r}"
+        ) from exc
+    if value <= 0:
+        raise argparse.ArgumentTypeError(
+            f"n_centroids must be positive, got {value}")
+    return value
+
+
+A_ATOM = 0.1425
+A_BAND = 0.0157
+J_STAR = 1.855e-4
+SEMICORE = 6.0
+GAMMA = 1.45
+BUFFER = 1.10
+UNREFINED = 1.65
+#: Exchange tolerance (meV) -> ``(J_0, p)`` of ``J_v = J_0 (B/N_occ)^p``.
+TOLERANCES = {10: (3.10e-6, 1.43), 5: (1.16e-6, 1.34), 1: (9.4e-8, 1.34)}
+DEFAULT_TOLERANCE = 5
+#: The left window is "there" where its density exceeds this (bohr^-3): the
+#: material volume of the skin law, and of the by-hand line of the log.
+MATERIAL_DENSITY = 1.0e-3
+#: What the fitted and blind spectra cover: window tops (spinor bands), atoms
+#: per cell, residual.  ``(low, high)`` each.
+TESTED = {"L": (8, 72), "B": (40, 380), "atoms": (1, 8), "J_v": (1e-6, 1e-3)}
+
+#: s and p electrons of the valence period, neutral ground state, Z = 1..86.
+_OUTER_SHELL = (
+    1, 2,
+    1, 2, 3, 4, 5, 6, 7, 8,
+    1, 2, 3, 4, 5, 6, 7, 8,
+    1, 2, 2, 2, 2, 1, 2, 2, 2, 2, 1, 2, 3, 4, 5, 6, 7, 8,
+    1, 2, 2, 2, 1, 1, 2, 1, 1, 0, 1, 2, 3, 4, 5, 6, 7, 8,
+    1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 1, 1, 2, 3, 4, 5, 6, 7, 8,
+)
+
+
+def outer_shell_electrons(z: int) -> int:
+    """Electrons of the outermost s shell and the p shell of the same period
+    in the neutral atom ``z`` (Si: 4, Cr: 1, Ni: 2, Pd: 0)."""
+    z = int(z)
+    if not 1 <= z <= len(_OUTER_SHELL):
+        raise ValueError(
+            f"count rule: no outer-shell count for atomic number {z} "
+            f"(1 to {len(_OUTER_SHELL)}); pass --semicore-bands")
+    return _OUTER_SHELL[z - 1]
+
+
+def semicore_bands(n_electrons: float, atomic_numbers):
+    """``(N_sc, species)``: the electrons the pseudopotentials keep below the
+    atoms' outermost s shells, as ``n_electrons`` minus the outer-shell
+    electrons of the atoms, never negative; ``species`` lists
+    ``(Z, atoms, outer-shell electrons per atom)`` in order of appearance."""
+    counts: dict[int, int] = {}
+    for z in atomic_numbers:
+        counts[int(z)] = counts.get(int(z), 0) + 1
+    species = tuple((z, n, outer_shell_electrons(z)) for z, n in counts.items())
+    outer = sum(n * per for _, n, per in species)
+    return max(0, int(round(float(n_electrons))) - outer), species
+
+
+@dataclass(frozen=True)
+class CountRule:
+    """The rule's inputs and every intermediate, for one tolerance."""
+
+    L: float
+    B: float
+    n_occ: float
+    n_atoms: int
+    n_semicore: float
+    tolerance_mev: int
+    volume: float        # s'^3
+    skin: float          # b
+    residual: float      # J_v
+    log_term: float      # ln(J*/J_v); negative when J_v is above J*
+    floor: float         # N_floor: from the densities when given, else the band-count form
+    by_hand: float | None = None            # band-count floor with B -> right_material (densities given)
+    edge: float | None = None               # sharp edge of the local count, (1/2) int (rho_L^1/3 + rho_R^1/3)^3
+    material_fraction: float | None = None  # Omega_mat / Omega
+    right_material: float | None = None     # right-window bands inside the material
+    others: tuple = ()                      # ((tolerance, refined, unrefined), ...) at the other tolerances
+
+    @property
+    def refined(self) -> int:
+        """Predicted count of refined, orbit-closed points."""
+        return int(round(BUFFER * GAMMA * self.floor))
+
+    @property
+    def unrefined(self) -> int:
+        """Predicted count of the unrefined selection."""
+        return int(round(UNREFINED * BUFFER * GAMMA * self.floor))
+
+    def predicted(self, refined: bool) -> int:
+        return self.refined if refined else self.unrefined
+
+    def outside_tested(self) -> tuple[str, ...]:
+        """The inputs outside ``TESTED``, as ``'B = 1040 (40 to 380)'``."""
+        values = (("L", self.L), ("B", self.B), ("atoms", self.n_atoms),
+                  ("J_v", self.residual))
+        return tuple(
+            f"{name} = {value:.2e} ({TESTED[name][0]:g} to {TESTED[name][1]:g})"
+            if name == "J_v" else
+            f"{name} = {value:g} ({TESTED[name][0]:g} to {TESTED[name][1]:g})"
+            for name, value in values
+            if not TESTED[name][0] <= value <= TESTED[name][1])
+
+
+def count_rule(*, L: float, B: float, n_occ: float, n_atoms: int,
+               n_semicore: float, tolerance_mev: int = DEFAULT_TOLERANCE
+               ) -> CountRule:
+    """The rule at one tolerance; band counts in spinor bands."""
+    if int(tolerance_mev) not in TOLERANCES:
+        raise ValueError(
+            f"count rule: tolerance {tolerance_mev} meV is not one of "
+            f"{sorted(TOLERANCES)}")
+    if not (L > 0 and B > 0 and n_occ > 0 and n_atoms > 0):
+        raise ValueError(
+            f"count rule needs positive L, B, N_occ, N_at; got {L}, {B}, "
+            f"{n_occ}, {n_atoms}")
+    j0, p = TOLERANCES[int(tolerance_mev)]
+    n_sc = min(max(0.0, float(n_semicore)), float(L), float(B))
+    cbrt = lambda x: float(x) ** (1.0 / 3.0)
+    volume = (cbrt(L - n_sc) + cbrt(B - n_sc)) ** 3 + SEMICORE * n_sc
+    skin = A_ATOM * cbrt(n_atoms) + A_BAND * (cbrt(L) + cbrt(B))
+    residual = j0 * (float(B) / float(n_occ)) ** p
+    # The fit runs from J = 1e-3, above J*: the logarithm keeps its sign.
+    log_term = math.log(J_STAR / residual)
+    floor = 0.5 * max(0.0, cbrt(volume) + skin * log_term) ** 3
+    return CountRule(L=float(L), B=float(B), n_occ=float(n_occ),
+                     n_atoms=int(n_atoms), n_semicore=n_sc,
+                     tolerance_mev=int(tolerance_mev), volume=volume,
+                     skin=skin, residual=residual, log_term=log_term,
+                     floor=floor)
+
+
+def _lens(k, r, R):
+    """Overlap volume of two balls of radii ``r <= R`` at separation ``k``."""
+    full = 4.0 * np.pi / 3.0 * r ** 3
+    kk = np.maximum(k, 1e-12)
+    part = (np.pi * (R + r - kk) ** 2
+            * (kk ** 2 + 2.0 * kk * (r + R) - 3.0 * (r - R) ** 2) / (12.0 * kk))
+    return np.where(k <= R - r, full, np.where(k >= R + r, 0.0, part))
+
+
+@dataclass(frozen=True)
+class PhaseSpace:
+    """The count from the two window densities at the residuals asked."""
+
+    residuals: tuple
+    floors: tuple                # N_floor(J) for each residual
+    edge: float                  # (1/2) int (rho_L^1/3 + rho_R^1/3)^3 d^3r
+    material_fraction: float     # Omega_mat / Omega
+    left_material: float         # left-window bands inside the material
+    right_material: float        # right-window bands inside the material
+    tail: float                  # kappa, bohr^-1
+
+
+def phase_space_floor(rho_left, rho_right, cell_volume: float, *,
+                      left_bands: float, right_bands: float, n_atoms: int,
+                      residuals, n_bins: int = 70, n_k: int = 400
+                      ) -> PhaseSpace:
+    """N_floor(J) from the densities of the two band windows (module
+    docstring).
+
+    Parameters
+    ----------
+    rho_left, rho_right : arrays on the FFT grid (any shape, the same), the
+        density of the bands of each window, spinor trace, k average.  Only
+        their shape matters: each is rescaled so that its cell integral is
+        ``left_bands`` / ``right_bands`` (spinor bands).
+    cell_volume : bohr^3.  n_atoms : atoms in the cell (skin law).
+    residuals : the J values asked, each in (0, 1).
+
+    The grid points are binned in ``(ln k_L, ln k_B)`` (``n_bins`` per axis)
+    and each bin's momentum axis is sampled at ``n_k`` points up to its edge
+    plus 30 tail lengths; phase-space cells are then sorted by their
+    Coulomb-weighted overlap.
+    """
+    rl = np.maximum(np.asarray(rho_left, dtype=np.float64).ravel(), 0.0)
+    rb = np.maximum(np.asarray(rho_right, dtype=np.float64).ravel(), 0.0)
+    if rl.size != rb.size or rl.size == 0:
+        raise ValueError("phase_space_floor needs two densities on one grid")
+    omega = float(cell_volume)
+    dv = omega / rl.size
+    if not (rl.sum() > 0.0 and rb.sum() > 0.0 and omega > 0.0):
+        raise ValueError("phase_space_floor needs positive densities and volume")
+    rl = rl * (float(left_bands) / (rl.sum() * dv))
+    rb = rb * (float(right_bands) / (rb.sum() * dv))
+    rb = np.maximum(rb, rl)                  # the right window holds the left one
+    k_l = (3.0 * np.pi ** 2 * rl) ** (1.0 / 3.0)
+    k_b = (3.0 * np.pi ** 2 * rb) ** (1.0 / 3.0)
+    edge = dv * float(np.sum((k_l + k_b) ** 3)) / (6.0 * np.pi ** 2)
+
+    material = rl > MATERIAL_DENSITY
+    if not material.any():
+        material = np.ones_like(material)
+    omega_mat = omega * float(material.mean())
+    l_mat = float(rl[material].sum() * dv)
+    b_mat = float(rb[material].sum() * dv)
+    kappa = ((3.0 * np.pi ** 2 / omega_mat) ** (1.0 / 3.0)
+             * (A_ATOM * float(n_atoms) ** (1.0 / 3.0)
+                + A_BAND * (l_mat ** (1.0 / 3.0) + b_mat ** (1.0 / 3.0))))
+
+    low = max(float(k_l.max()) * 1e-5, 1e-8)
+    a = np.log(np.maximum(k_l, low))
+    b = np.log(np.maximum(k_b, low))
+    hist, ea, eb = np.histogram2d(a, b, bins=int(n_bins))
+    sum_l, _, _ = np.histogram2d(a, b, bins=[ea, eb], weights=k_l)
+    sum_b, _, _ = np.histogram2d(a, b, bins=[ea, eb], weights=k_b)
+    filled = hist > 0
+    volume = hist[filled] * dv
+    r = sum_l[filled] / hist[filled]
+    big = np.maximum(sum_b[filled] / hist[filled], r)
+    k_edge = r + big
+    x = (np.arange(int(n_k)) + 0.5) / int(n_k)
+    k_max = k_edge + 30.0 * kappa
+    k = x[None, :] * k_max[:, None]
+    dk = k_max[:, None] / int(n_k)
+    overlap = _lens(k, r[:, None], big[:, None])
+    k_join = np.maximum(k_edge - 2.0 * kappa, 0.5 * k_edge)[:, None]
+    at_join = _lens(k_join, r[:, None], big[:, None])
+    overlap = np.where(k > k_join, at_join * np.exp(-(k - k_join) / kappa), overlap)
+    weight = 4.0 * np.pi / k ** 2 * overlap
+    cells = volume[:, None] * 4.0 * np.pi * k ** 2 * dk / (2.0 * np.pi) ** 3
+    order = np.argsort(-weight, axis=None)
+    w_sorted = weight.ravel()[order]
+    c_sorted = cells.ravel()[order]
+    count = np.cumsum(c_sorted)
+    covered = np.cumsum(w_sorted * c_sorted)
+    left_out = np.maximum(1.0 - covered / covered[-1], 1e-300)
+    js = tuple(float(j) for j in residuals)
+    floors = tuple(float(np.interp(-math.log(j), -np.log(left_out), count))
+                   for j in js)
+    return PhaseSpace(residuals=js, floors=floors, edge=edge,
+                      material_fraction=omega_mat / omega, left_material=l_mat,
+                      right_material=b_mat, tail=float(kappa))
+
+
+def count_rule_for_windows(*, left, right, nspinor: int, n_occ_bands: int,
+                           n_electrons: float, atomic_numbers,
+                           tolerance_mev: int = DEFAULT_TOLERANCE,
+                           n_semicore: float | None = None,
+                           densities=None, cell_volume: float | None = None):
+    """``(rule, species)`` for the selector's windows.
+
+    ``left`` and ``right`` are 0-based half-open band windows of the file and
+    ``n_occ_bands`` its occupied-band boundary; a scalar file (``nspinor``
+    1) counts each band twice.  ``n_semicore`` (spinor bands) overrides the
+    count read from the atoms; ``species`` is then ``None``.
+
+    ``densities`` = ``(rho_left, rho_right)`` on the FFT grid with
+    ``cell_volume`` (bohr^3) makes the floor the count from the densities
+    (:func:`phase_space_floor`); the band-count form then stays in the rule
+    as ``by_hand``, with B replaced by the right-window bands inside the
+    material.  Without them the floor is the band-count form.
+    """
+    per = 1.0 if int(nspinor) == 2 else 2.0
+    L, B, n_occ = per * int(left[1]), per * int(right[1]), per * int(n_occ_bands)
+    species = None
+    if n_semicore is None:
+        electrons = (float(n_electrons) if math.isfinite(float(n_electrons))
+                     and float(n_electrons) > 0 else n_occ)
+        n_semicore, species = semicore_bands(electrons, atomic_numbers)
+    n_atoms = len(list(atomic_numbers))
+    rule = count_rule(L=L, B=B, n_occ=n_occ, n_atoms=n_atoms,
+                      n_semicore=n_semicore, tolerance_mev=tolerance_mev)
+    if densities is None:
+        return rule, species
+    if cell_volume is None:
+        raise ValueError("count_rule_for_windows: densities need cell_volume")
+    tolerances = sorted(TOLERANCES, reverse=True)
+    residual = {t: TOLERANCES[t][0] * (B / n_occ) ** TOLERANCES[t][1]
+                for t in tolerances}
+    space = phase_space_floor(
+        densities[0], densities[1], cell_volume, left_bands=L, right_bands=B,
+        n_atoms=n_atoms, residuals=[residual[t] for t in tolerances])
+    floor = dict(zip(tolerances, space.floors))
+    b_mat = min(B, max(space.right_material, L))
+    hand = count_rule(L=L, B=b_mat, n_occ=n_occ, n_atoms=n_atoms,
+                      n_semicore=n_semicore, tolerance_mev=tolerance_mev)
+    # the by-hand line keeps the residual of the full windows
+    hand_floor = 0.5 * max(0.0, hand.volume ** (1.0 / 3.0)
+                           + hand.skin * math.log(J_STAR / rule.residual)) ** 3
+    others = tuple(
+        (t, int(round(BUFFER * GAMMA * floor[t])),
+         int(round(UNREFINED * BUFFER * GAMMA * floor[t])))
+        for t in tolerances if t != int(tolerance_mev))
+    rule = replace(rule, floor=floor[int(tolerance_mev)], by_hand=hand_floor,
+                   edge=space.edge, material_fraction=space.material_fraction,
+                   right_material=space.right_material, others=others)
+    return rule, species
+
+
+__all__ = [
+    "A_ATOM", "A_BAND", "AUTO_COUNT", "BUFFER", "CountRule",
+    "DEFAULT_TOLERANCE", "GAMMA", "MATERIAL_DENSITY", "PhaseSpace",
+    "count_argument", "phase_space_floor",
+    "J_STAR", "SEMICORE", "TESTED", "TOLERANCES", "UNREFINED", "count_rule",
+    "count_rule_for_windows", "outer_shell_electrons", "semicore_bands",
+]

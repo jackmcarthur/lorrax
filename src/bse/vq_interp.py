@@ -2161,9 +2161,13 @@ def read_zeta_fit_provenance(zeta_file: str) -> dict | None:
     """
     import json
 
-    from file_io.restart_bundle import (read_isdf_header)
+    from file_io.restart_bundle import read_isdf_header
+    from zeta_loader import probe_zeta_file
     try:
-        prov = read_isdf_header(zeta_file).fit_provenance
+        prov = read_isdf_header(
+            zeta_file,
+            centroid_lattice=probe_zeta_file(zeta_file).centroid_lattice,
+        ).fit_provenance
     except (OSError, KeyError, ValueError):
         return None
     if not prov:

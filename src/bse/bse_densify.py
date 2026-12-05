@@ -308,12 +308,11 @@ def w_tile_centroid_frac(wfn, centroids_file, keep_idx, n_mu: int, *,
     the same array to all three.
     """
     from file_io.commit_state import open_h5_settled
-    import h5py
-    from file_io.centroids import load_centroids
+    from file_io.centroids import read_centroid_table, rows_to_frac
     from file_io.wfn_basis import centroid_table_md5
-    grid = np.asarray(tuple(int(x) for x in wfn.fft_grid), dtype=np.int64)
-    idx = np.asarray(load_centroids(centroids_file, tuple(grid))[1],
-                     dtype=np.int64)
+    grid = tuple(int(x) for x in wfn.fft_grid)
+    _, idx, lattice, _ = read_centroid_table(centroids_file, grid)
+    idx = np.asarray(idx, dtype=np.int64)
     if keep_idx is not None:
         idx = idx[np.asarray(keep_idx, dtype=np.int64)]
     if idx.shape[0] != int(n_mu):
@@ -325,18 +324,18 @@ def w_tile_centroid_frac(wfn, centroids_file, keep_idx, n_mu: int, *,
         receipt = f.attrs.get("centroids_charge_md5")
     if receipt is not None:
         receipt = receipt.decode() if isinstance(receipt, bytes) else str(receipt)
-        if receipt != centroid_table_md5(idx, grid, grid):
+        if receipt != centroid_table_md5(idx, lattice, grid):
             raise ValueError(
                 f"GATE w_pair_centroids: the centroid rows of "
                 f"{centroids_file} are not the μ axis {restart_file} was "
-                f"built on (index digest {centroid_table_md5(idx, grid, grid)} vs "
+                f"built on (index digest {centroid_table_md5(idx, lattice, grid)} vs "
                 f"receipt {receipt}); the W densifier would embed the tile "
                 f"on the wrong positions.")
     else:
         log_fn(f"  w_tile_centroid_frac: {restart_file} carries no "
                f"centroids_charge_md5 receipt; the centroid rows of "
                f"{centroids_file} are not checked against the W tile.")
-    return idx / grid[None, :]
+    return rows_to_frac(idx, lattice)
 
 
 def w_pair_embedding(coarse_grid, wfn, centroid_frac, n_mu_carrier: int,

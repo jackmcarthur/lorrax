@@ -19,7 +19,7 @@ Relative `wfn_file` and `centroids_file` resolve against the input file's direct
 | input file | `-i` | user | The GW input file. Its directory locates the ISDF tensor file. |
 | `isdf_tensors_<N_mu>.h5` | — | gw | The GW run's ISDF tensor file. Exactly one, beside the input file or in its `tmp/`. Read, never written. |
 | `WFN.h5` | `wfn_file` | nscf, or DFT + pw2bgw | Occupied count, cell volume and the check of the ISDF tensor file. Under `kgrid_fine`, the band interpolation. `WFN_qp.h5` from a QSGW run is accepted. |
-| `centroids_frac_<N>.txt` | `centroids_file` | centroids | Its content hash is checked against the ISDF tensor file. Under `kgrid_fine`, the interpolation points. For a downfolded file, the parent table recorded in it. |
+| `centroids_frac_<N>.txt` | `centroids_file` | centroids | Its content hash is checked against the ISDF tensor file. Under `kgrid_fine`, the interpolation points. For a downfolded file, the parent table recorded in it. A table with a `centroid lattice` line (from `--refine coulomb`) refuses (`GATE centroid_lattice_unported`); select without `--refine` for this driver. |
 | `eqp1.dat` | `eqp_corrections` | gw | Diagonal QP energies, on the irreducible wedge (unfolded on load) or on the full zone. Format: [GW files](../gw/files.md#eqp). |
 | `dipole.h5` | `dipole_file` | dipole | Velocity matrix elements and `band_energies`. They give the per-state dipoles, `eigenvalues*_noeh.dat`, `absorption_eh.dat`, `absorption_noeh.dat` and the Haydock seed (TDA). |
 | `dipole_qsgw.h5` | `dipole_file` | gw (QSGW) | Same layout, stamped `basis = qp`. It pairs only with `WFN_qp.h5`. |

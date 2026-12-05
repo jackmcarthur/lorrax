@@ -58,7 +58,7 @@ def reduced_basis(free_projector, avec) -> np.ndarray:
 
 
 def refine_points(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_lattice, max_iters: int,
-                  stop: tuple[int, float]) -> RefineResult:
+                  stop: tuple[int, float], multiplicity_precond: bool = True) -> RefineResult:
     """L-BFGS descent of ``objective`` over the reduced variables of an orbit-closed set.
 
     Parameters
@@ -95,6 +95,10 @@ def refine_points(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_l
     basis = reduced_basis(projector, avec)
     active = np.any(basis != 0.0, axis=1)                                               # (n_orbit, 3) used columns
     sizes = np.bincount(orbit_id)
+    if multiplicity_precond:
+        # Exact orbit-multiplicity preconditioning z_o = sqrt(m_o) t_o so every reduced variable
+        # moves an equal Euclidean total displacement across all images in its orbit.
+        basis = basis / np.sqrt(sizes.astype(np.float64))[:, None, None]
     window, rel = int(stop[0]), float(stop[1])
 
     def rows_at(x):

@@ -80,6 +80,16 @@ def _accumulate_grid_pullback(accumulator, field, pullback, member_weight):
 
 
 @partial(jax.jit, donate_argnums=(0,))
+def _accumulate_density_rows(row_fields, density, row_weights):
+    """``A_g += sum_k W[k, g] tr_sigma D_k`` for one k chunk: the density of
+    one band window.  ``density`` is ``(K, ns, ns, nx, ny, nz)``,
+    ``row_weights`` ``(K, n_rows)``, ``row_fields`` ``(n_rows, nx*ny*nz)``."""
+    rho = jnp.real(jnp.trace(density, axis1=1, axis2=2))
+    return row_fields + jnp.einsum(
+        "kg,kr->gr", row_weights, rho.reshape(rho.shape[0], -1), optimize=True)
+
+
+@partial(jax.jit, donate_argnums=(0,))
 def _accumulate_density_matrix(accumulator, part):
     """Add one band tile, reusing the old running density's buffer."""
     return accumulator + part
@@ -279,8 +289,14 @@ def build_feature_metric_diagonal(
     gamma_mode: str,
     dist_mesh=None,
     verbose: bool = True,
+    return_densities: bool = False,
 ):
     """Build the q=0 feature-Gram diagonal on the WFN FFT grid.
+
+    With ``return_densities`` (charge mode only) the return value is
+    ``(s, (rho_left, rho_right))``: the densities of the two band windows on
+    the FFT grid, ``rho_W(r) = sum_k w_k tr_sigma D_Wk(r)``, from the same
+    sweep (the count rule's inputs, :mod:`centroid.count_rule`).
 
     The returned field is
 
@@ -322,6 +338,8 @@ def build_feature_metric_diagonal(
         raise ValueError(
             "gamma_mode='transverse' requires a two-component Pauli WFN; "
             f"got nspinor={int(wfn.nspinor)}")
+    if return_densities and mode != "charge":
+        raise ValueError("return_densities is defined for gamma_mode='charge'")
     left_range = _validated_range(
         band_range_left, int(wfn.nbands), "band_range_left")
     right_range = _validated_range(
@@ -376,6 +394,8 @@ def build_feature_metric_diagonal(
         mode == "transverse", None).current_lift
     t0 = time.perf_counter()
     row_fields = jnp.zeros((sym_rows.size, n_grid), dtype=jnp.float64)
+    rho_rows = ([jnp.zeros((sym_rows.size, n_grid), dtype=jnp.float64)
+                 for _ in windows] if return_densities else [])
     for c0 in range(0, parents_used.size, k_chunk):
         chunk = tuple(int(p) for p in parents_used[c0:c0 + k_chunk])
         k_spec = IBZRows(chunk)
@@ -408,9 +428,12 @@ def build_feature_metric_diagonal(
                 # this Python reference, never delete its device buffer.
                 del part
             del psi_g
+        chunk_weights = jnp.asarray(row_weights[c0:c0 + k_chunk])
+        for w in range(len(rho_rows)):
+            rho_rows[w] = _accumulate_density_rows(
+                rho_rows[w], density[w], chunk_weights)
         row_fields = _accumulate_metric_rows(
-            row_fields, density[0], density[-1],
-            jnp.asarray(row_weights[c0:c0 + k_chunk]), mode=mode)
+            row_fields, density[0], density[-1], chunk_weights, mode=mode)
         del density
         if verbose:
             log.debug(
@@ -418,6 +441,7 @@ def build_feature_metric_diagonal(
                 f"parents after {time.perf_counter() - t0:.1f}s")
 
     metric_dev = jnp.zeros(n_grid, dtype=jnp.float64)
+    rho_dev = [jnp.zeros(n_grid, dtype=jnp.float64) for _ in rho_rows]
     for slot, row in enumerate(sym_rows):
         pullback = sym.fft_grid_pullback(
             np.asarray([int(row)], dtype=np.int32), fft_grid,
@@ -426,11 +450,14 @@ def build_feature_metric_diagonal(
             raise ValueError(
                 "symmetry-service FFT-grid pullback has the wrong "
                 f"shape: {pullback.shape} != {(1, n_grid)}")
+        index = jnp.asarray(pullback[0], dtype=jnp.int32)
+        one = jnp.asarray(1.0, dtype=jnp.float64)
         metric_dev = _accumulate_grid_pullback(
-            metric_dev, row_fields[slot],
-            jnp.asarray(pullback[0], dtype=jnp.int32),
-            jnp.asarray(1.0, dtype=jnp.float64))
-        del pullback
+            metric_dev, row_fields[slot], index, one)
+        for w in range(len(rho_dev)):
+            rho_dev[w] = _accumulate_grid_pullback(
+                rho_dev[w], rho_rows[w][slot], index, one)
+        del pullback, index
     metric = np.asarray(gather_to_host(metric_dev),
                         dtype=np.float64).reshape(fft_grid)
     scale = float(np.max(np.abs(metric)))
@@ -450,7 +477,11 @@ def build_feature_metric_diagonal(
             f"parents over {int(mesh.devices.size)} band shard(s), "
             f"{sym_rows.size} pullback row(s)) built in "
             f"{time.perf_counter() - t0:.2f}s")
-    return metric
+    if not return_densities:
+        return metric
+    rho = [np.maximum(np.asarray(gather_to_host(field), dtype=np.float64), 0.0)
+           .reshape(fft_grid) for field in rho_dev]
+    return metric, (rho[0], rho[-1])
 
 
 __all__ = [
