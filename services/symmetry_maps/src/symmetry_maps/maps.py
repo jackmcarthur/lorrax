@@ -172,29 +172,36 @@ def find_irreducible_bz_points(full_kgrid_int, sym_mats_k, *, irr_kgrid_int=None
         first_idx = np.sort(first_idx)
         irr_keys = canon_keys[first_idx]
         irr_out = full[first_idx].astype(np.int32)
-        key_to_irr = {int(k): i for i, k in enumerate(irr_keys)}
-        irr_idx = np.fromiter(
-            (key_to_irr[int(k)] for k in canon_keys),
-            dtype=np.int32, count=n_full,
-        )
+        irr_order = np.argsort(irr_keys)
+        irr_keys_sorted = irr_keys[irr_order]
+        irr_pos = np.searchsorted(irr_keys_sorted, canon_keys)
+        irr_idx = irr_order[irr_pos].astype(np.int32)
     else:
         irr_int = np.asarray(irr_kgrid_int, dtype=np.int64) % kg[None, :]
         irr_out = irr_int.astype(np.int32)
         n_irr = int(irr_int.shape[0])
         # Match existing find_symmetry_ops_simple behavior: outer iter over
         # ikbar without break ⇒ HIGHEST ikbar with any match wins, then
-        # lowest sym for that ikbar. Preserves bit-equality with prior code.
-        irr_images = np.einsum('sij,qj->sqi', Smk, irr_int) % kg[None, None, :]
-        irr_image_keys = _key(irr_images)  # (n_sym, n_irr)
+        # lowest sym for that ikbar. Preserves bit-equality with prior code
+        # in O(n_sym * n_irr log(n_sym * n_irr) + n_full log(n_sym * n_irr)).
         irr_idx = np.full(n_full, -1, dtype=np.int32)
         sym_idx_pre = np.full(n_full, -1, dtype=np.int32)
-        for iq in range(n_full):
-            target = int(full_keys[iq])
-            for ikbar in range(n_irr):
-                matches = np.where(irr_image_keys[:, ikbar] == target)[0]
-                if matches.size > 0:
-                    irr_idx[iq] = ikbar
-                    sym_idx_pre[iq] = int(matches[0])
+        if n_irr > 0 and n_sym > 0 and n_full > 0:
+            irr_images = np.einsum('sij,qj->sqi', Smk, irr_int) % kg[None, None, :]
+            irr_image_keys = _key(irr_images)  # (n_sym, n_irr)
+            # Flatten in (ikbar DESC, s ASC) order; stable argsort + left
+            # searchsorted then returns highest ikbar, then lowest s.
+            keys_rev = irr_image_keys.T[::-1, :].reshape(-1)
+            order = np.argsort(keys_rev, kind="stable")
+            sorted_keys = keys_rev[order]
+            pos = np.searchsorted(sorted_keys, full_keys, side="left")
+            in_bounds = pos < sorted_keys.size
+            safe_pos = np.where(in_bounds, pos, 0)
+            matched = in_bounds & (sorted_keys[safe_pos] == full_keys)
+            if np.any(matched):
+                flat_hit = order[safe_pos[matched]]
+                irr_idx[matched] = ((n_irr - 1) - (flat_hit // n_sym)).astype(np.int32)
+                sym_idx_pre[matched] = (flat_hit % n_sym).astype(np.int32)
         if np.any(irr_idx < 0):
             bad = int(np.argmin(irr_idx))
             raise RuntimeError(
@@ -202,20 +209,19 @@ def find_irreducible_bz_points(full_kgrid_int, sym_mats_k, *, irr_kgrid_int=None
                 f"full_kgrid_int[{bad}]={full[bad].tolist()} has no preimage "
                 "under (sym_mats_k, irr_kgrid_int).")
 
-    # Compute sym_idx for the q-side branch (k-side has it from the inner loop).
+    # Compute sym_idx for the q-side branch (k-side has it from the lookup above).
     if irr_kgrid_int is None:
-        sym_idx = np.zeros(n_full, dtype=np.int32)
         irr_images_self = np.einsum('sij,qj->sqi', Smk, full[first_idx]) % kg[None, None, :]
-        irr_image_keys_self = _key(irr_images_self)
-        for iq in range(n_full):
-            target = int(full_keys[iq])
-            ihit = int(irr_idx[iq])
-            matches = np.where(irr_image_keys_self[:, ihit] == target)[0]
-            if matches.size == 0:
-                raise RuntimeError(
-                    f"find_irreducible_bz_points: no sym maps IBZ point "
-                    f"{irr_out[ihit].tolist()} to full point {full[iq].tolist()}.")
-            sym_idx[iq] = int(matches[0])
+        irr_image_keys_self = _key(irr_images_self)  # (n_sym, n_irr)
+        hit_mat = irr_image_keys_self[:, irr_idx] == full_keys[None, :]
+        has_hit = np.any(hit_mat, axis=0)
+        if not np.all(has_hit):
+            bad = int(np.argmin(has_hit))
+            ihit = int(irr_idx[bad])
+            raise RuntimeError(
+                f"find_irreducible_bz_points: no sym maps IBZ point "
+                f"{irr_out[ihit].tolist()} to full point {full[bad].tolist()}.")
+        sym_idx = np.argmax(hit_mat, axis=0).astype(np.int32)
     else:
         sym_idx = sym_idx_pre
 
@@ -1821,24 +1827,38 @@ def unfold_isdf_one_leg(
     if preselected:
         source_slot = np.zeros(n_q_full, dtype=np.int32)
         G_parent_rows = source_gvec[idx]
-        for iq in range(n_q_full):
-            s = int(rows[iq])
-            p = int(idx[iq])
-            S_full = S_all[s]
-            _unimodular_inverse(S_full, s)
+        if n_q_full > 0:
+            used_rows, first_pos = np.unique(rows, return_index=True)
+            used_rows = used_rows[np.argsort(first_pos)]
+            S_used = S_all[used_rows]
+            S_inv = np.rint(np.linalg.inv(S_used.astype(np.float64))).astype(np.int64)
+            eye3 = np.eye(3, dtype=np.int64)
+            ok_uni = np.all(
+                np.einsum('sij,sjk->sik', S_used, S_inv) == eye3[None, :, :],
+                axis=(1, 2),
+            )
+            if not np.all(ok_uni):
+                bad_s = int(used_rows[int(np.argmin(ok_uni))])
+                raise ValueError(
+                    f"unfold_isdf_one_leg: symmetry row {bad_s} is not unimodular.")
             # A preselected carrier need not land at literal target G=0
             # (the tied Coulomb-head columns are an unordered invariant
             # set), but it must still land on an integer reciprocal label
             # at this target q.  Refuse a carrier/table mismatch rather than
             # silently attaching the transformed column to the wrong q row.
-            G_target_f = S_full @ (q_parent[p] + G_parent_rows[iq]) - q_full[iq]
+            G_target_f = (
+                np.einsum('qij,qj->qi', S_all[rows], q_parent[idx] + G_parent_rows)
+                - q_full
+            )
             G_target = np.rint(G_target_f).astype(np.int32)
-            if not np.allclose(
-                    G_target_f, G_target, rtol=0.0, atol=1e-12):
+            bad_g = np.any(np.abs(G_target_f - G_target) > 1e-12, axis=1)
+            if np.any(bad_g):
+                iq = int(np.argmax(bad_g))
                 raise ValueError(
                     "unfold_isdf_one_leg: preselected parent q+G does not "
                     f"map to an integer target G at full q {iq}: "
-                    f"parent={p}, sym={s}, G_target={G_target_f.tolist()}.")
+                    f"parent={int(idx[iq])}, sym={int(rows[iq])}, "
+                    f"G_target={G_target_f[iq].tolist()}.")
     else:
         source_slot = isdf_one_leg_source_slots(
             gvec, sym=sym, sym_idx=rows, q_irr_frac=q_parent, kgrid=kgrid)
@@ -1847,14 +1867,17 @@ def unfold_isdf_one_leg(
     # Spatial tau phase first; the device conjugates this together with
     # zeta and the L phase on antiunitary rows.  This is the same ordering
     # as unfold_psi and makes exp[-i(S Kp).tnp] -> its conjugate there.
-    tau_spatial = np.empty(n_q_full, dtype=np.complex128)
+    s_spatial = rows % n_spatial
     translations = np.asarray(sym.translations, dtype=np.float64)
-    for iq in range(n_q_full):
-        s_spatial = int(rows[iq]) % n_spatial
-        phase = tau_phase_row(
-            S_all[s_spatial], translations[s_spatial],
-            (q_parent[int(idx[iq])] + G_parent_rows[iq])[None, :])
-        tau_spatial[iq] = 1.0 if phase is None else phase[0]
+    tau_rows = translations[s_spatial]
+    has_tau = np.any(np.abs(tau_rows) > 1e-12, axis=1)
+    tau_spatial = np.ones(n_q_full, dtype=np.complex128)
+    if np.any(has_tau):
+        K_parent = q_parent[idx[has_tau]] + G_parent_rows[has_tau]
+        S_sub = np.asarray(S_all[s_spatial[has_tau]], dtype=np.int32)
+        rotated = np.einsum('qij,qj->qi', S_sub, K_parent).astype(np.float64)
+        tau_spatial[has_tau] = np.exp(
+            -1j * np.einsum('qi,qi->q', rotated, tau_rows[has_tau]))
 
     trs = rows >= n_spatial
     R_column = None
@@ -1873,14 +1896,22 @@ def unfold_isdf_one_leg(
     R_sh = NamedSharding(mesh_xy, P(None, None))
     # Promote geometry in the caller's trace, then pass it as nested-kernel
     # arguments. Never close an outer jit over a non-addressable global array,
-    # or assemble traced per-device shards in Python. The placement owner's
-    # tracer branch emits a device reshard; eager local inputs use its shards.
-    source_slot_dev = device_put_process_local(jnp.asarray(source_slot), slot_sh)
-    tau_spatial_dev = device_put_process_local(jnp.asarray(tau_spatial), tau_sh)
-    q_parent_dev = device_put_process_local(jnp.asarray(q_parent), q_parent_sh)
-    wraps_dev = device_put_process_local(jnp.asarray(wraps), wraps_sh)
+    # or assemble traced per-device shards in Python. Eager calls stage host
+    # NumPy tables directly through device_put_process_local_cached (no extra
+    # single-device copy); traced calls promote via jnp.asarray + reshard.
+    in_trace = isinstance(zeta_ibz, jax.core.Tracer)
+
+    def _stage(arr, sh):
+        if in_trace:
+            return device_put_process_local(jnp.asarray(arr), sh)
+        return device_put_process_local_cached(arr, sh)
+
+    source_slot_dev = _stage(source_slot, slot_sh)
+    tau_spatial_dev = _stage(tau_spatial, tau_sh)
+    q_parent_dev = _stage(q_parent, q_parent_sh)
+    wraps_dev = _stage(wraps, wraps_sh)
     if action == 'polar':
-        R_dev = device_put_process_local(jnp.asarray(R_column), R_sh)
+        R_dev = _stage(R_column, R_sh)
     if action == "scalar":
         return fn(
             zeta_ibz, source_slot_dev, tau_spatial_dev,
@@ -2002,33 +2033,44 @@ def mix_lorentz_blocks(blocks, *, sym, sym_idx, mesh_xy, keys=None):
     action = np.asarray(sym.lorentz_action(rows), dtype=np.float64)
     if action.shape != (rows.size, 4, 4):
         raise ValueError("mix_lorentz_blocks: typed Lorentz actions must have shape (n_q,4,4).")
-    if keys is not None:
-        spec = NamedSharding(mesh_xy, P(None, 'x', 'y'))
-        return {(a, b): jax.lax.with_sharding_constraint(sum(
-            jnp.asarray(action[:, a, c] * action[:, b, d])[:, None, None] * value
-            for (c, d), value in blocks.items()
-            if (a == 0) == (c == 0) and (b == 0) == (d == 0)), spec)
-            for a, b in keys
-            if any((a == 0) == (c == 0) and (b == 0) == (d == 0)
-                   for c, d in blocks)}
+    keys_list = None if keys is None else list(keys)
     mix_fn = _mix_lorentz_sector_fn(mesh_xy)
     out = {}
     for left in ((0,), (1, 2, 3)):
         for right in ((0,), (1, 2, 3)):
+            if keys_list is not None:
+                sector_keys = [(a, b) for a, b in keys_list
+                               if a in left and b in right]
+                if not sector_keys:
+                    continue
+                dst_left = tuple(a for a in left
+                                 if any(ka == a for ka, _ in sector_keys))
+                dst_right = tuple(b for b in right
+                                  if any(kb == b for _, kb in sector_keys))
+            else:
+                dst_left, dst_right = left, right
             present = [blocks[a, b] for a in left for b in right if (a, b) in blocks]
             if not present:
                 continue
             sample = present[0]
             if any(v.shape != sample.shape for v in present):
                 raise ValueError("mix_lorentz_blocks: inconsistent extents within a centroid family.")
-            zero = jnp.zeros_like(sample)
-            values = jnp.stack([jnp.stack([blocks.get((a, b), zero)
-                                for b in right]) for a in left])
-            L = jnp.asarray(action[:, left, :][:, :, left])
-            R = jnp.asarray(action[:, right, :][:, :, right])
+            src_left = tuple(c for c in left
+                             if any((c, d) in blocks for d in right))
+            src_right = tuple(d for d in right
+                              if any((c, d) in blocks for c in left))
+            zero = (jnp.zeros_like(sample)
+                    if len(src_left) * len(src_right) > len(present)
+                    else None)
+            values = jnp.stack([jnp.stack([blocks.get((c, d), zero)
+                                for d in src_right]) for c in src_left])
+            L = jnp.asarray(action[:, dst_left, :][:, :, src_left])
+            R = jnp.asarray(action[:, dst_right, :][:, :, src_right])
             mixed = mix_fn(L, R, values)
-            out.update({(a, b): mixed[i, j] for i, a in enumerate(left)
-                        for j, b in enumerate(right)})
+            out.update({(a, b): mixed[i, j] for i, a in enumerate(dst_left)
+                        for j, b in enumerate(dst_right)})
+    if keys_list is not None:
+        return {k: out[k] for k in keys_list if k in out}
     return out
 
 
@@ -3010,34 +3052,74 @@ class SymMaps:
 
     def validate_atomic_symmetries(self, wfn, tol=1e-6):
         """Return a list of failures for spatial symmetries acting on atoms."""
+        from scipy.spatial import cKDTree
+
         atom_crys = np.asarray(wfn.atom_crys, dtype=np.float64)
         atom_types = np.asarray(wfn.atom_types)
+        n_atoms = int(len(atom_crys))
+        ntran = int(wfn.ntran)
         failures = []
+        if n_atoms == 0 or ntran == 0:
+            return failures
 
-        for sym_idx in range(int(wfn.ntran)):
-            rot = np.asarray(np.linalg.inv(wfn.sym_matrices[sym_idx]), dtype=np.int32)
-            tau = np.asarray(wfn.translations[sym_idx], dtype=np.float64) / (2.0 * np.pi)
-            available = list(range(len(atom_crys)))
+        def _wrap01(pts):
+            w = np.mod(np.asarray(pts, dtype=np.float64), 1.0)
+            w[w >= 1.0] = 0.0
+            return w
 
-            for atom_idx, pos in enumerate(atom_crys):
-                transformed = self._wrap_to_bz(rot @ pos + tau)
-                same_species = [j for j in available if atom_types[j] == atom_types[atom_idx]]
-                if not same_species:
-                    failures.append(
-                        f"sym {sym_idx}: atom {atom_idx} has no same-species candidates"
+        atom_wrapped = _wrap01(atom_crys)
+        species_trees = []
+        for sp in np.unique(atom_types):
+            idx_sp = np.flatnonzero(atom_types == sp)
+            tree_sp = cKDTree(atom_wrapped[idx_sp], boxsize=1.0)
+            species_trees.append((idx_sp, tree_sp))
+
+        sym_mats = np.asarray(wfn.sym_matrices[:ntran], dtype=np.float64)
+        rots = np.rint(np.linalg.inv(sym_mats)).astype(np.int64)
+        taus = np.asarray(wfn.translations[:ntran], dtype=np.float64) / (2.0 * np.pi)
+
+        for sym_idx in range(ntran):
+            rot = rots[sym_idx]
+            tau = taus[sym_idx]
+            transformed = self._wrap_to_bz(atom_crys @ rot.T + tau)
+            transformed_q = _wrap01(transformed)
+
+            first_fail = None
+            for idx_sp, tree_sp in species_trees:
+                q_sp = transformed_q[idx_sp]
+                dists, matches = tree_sp.query(q_sp, k=1, p=np.inf)
+                if np.all(dists <= tol) and np.unique(matches).size == matches.size:
+                    continue
+                # Slow path only when a symmetry fails or two atoms of the same
+                # species collide within tol: exact greedy matching in atom_idx
+                # order preserves the first failing atom index and message.
+                used = np.zeros(idx_sp.size, dtype=bool)
+                coords_sp = atom_crys[idx_sp]
+                for local_i, atom_idx in enumerate(idx_sp):
+                    if first_fail is not None and int(atom_idx) >= first_fail:
+                        break
+                    nbrs = tree_sp.query_ball_point(
+                        q_sp[local_i], r=float(tol) + 1e-12, p=np.inf)
+                    free_nbrs = [j for j in nbrs if not used[j]]
+                    if not free_nbrs:
+                        first_fail = int(atom_idx)
+                        break
+                    free_arr = np.asarray(free_nbrs, dtype=np.int64)
+                    metric = np.max(
+                        np.abs(self._periodic_delta(coords_sp[free_arr], transformed[atom_idx])),
+                        axis=1,
                     )
-                    break
+                    best_k = int(np.argmin(metric))
+                    if metric[best_k] > tol:
+                        first_fail = int(atom_idx)
+                        break
+                    used[int(free_arr[best_k])] = True
 
-                candidates = atom_crys[same_species]
-                metric = np.max(np.abs(self._periodic_delta(candidates, transformed)), axis=1)
-                best = int(np.argmin(metric))
-                if metric[best] > tol:
-                    failures.append(
-                        f"sym {sym_idx}: atom {atom_idx} maps to {transformed.tolist()} "
-                        "with no unique same-species match"
-                    )
-                    break
-                available.remove(same_species[best])
+            if first_fail is not None:
+                failures.append(
+                    f"sym {sym_idx}: atom {first_fail} maps to {transformed[first_fail].tolist()} "
+                    "with no unique same-species match"
+                )
 
         return failures
 

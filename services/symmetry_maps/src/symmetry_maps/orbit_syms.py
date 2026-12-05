@@ -744,8 +744,23 @@ def r_action_forward_one(points, Rinv_s, tau_s, *, wrap):
     that index one ``Rinv[s]`` at a time (``centroid/kmeans_isdf.py``'s Lloyd
     kernels).  ``wrap`` is required here for the same reason and carries the
     same meaning; see :func:`r_action_forward`.
+
+    Uses explicit 3-component scalar FMA instead of ``points @ Rinv_s.T`` so
+    XLA fuses the rotation directly into downstream distance kernels without
+    emitting a K=3 cuBLAS GEMM inside scan/fori loops.
     """
-    img = points @ Rinv_s.T + tau_s
+    is_jax = (isinstance(points, (jax.Array, jax.core.Tracer))
+              or isinstance(Rinv_s, (jax.Array, jax.core.Tracer))
+              or isinstance(tau_s, (jax.Array, jax.core.Tracer)))
+    xp = jnp if is_jax else np
+    p = xp.asarray(points)
+    R = xp.asarray(Rinv_s)
+    t = xp.asarray(tau_s)
+    p0, p1, p2 = p[..., 0], p[..., 1], p[..., 2]
+    i0 = p0 * R[0, 0] + p1 * R[0, 1] + p2 * R[0, 2] + t[0]
+    i1 = p0 * R[1, 0] + p1 * R[1, 1] + p2 * R[1, 2] + t[1]
+    i2 = p0 * R[2, 0] + p1 * R[2, 1] + p2 * R[2, 2] + t[2]
+    img = xp.stack((i0, i1, i2), axis=-1)
     return img % 1.0 if wrap else img
 
 
@@ -1256,19 +1271,24 @@ def _min_image_residual(images: np.ndarray, cent: np.ndarray) -> np.ndarray:
     if n_img == 0:
         return out
 
-    def _key(a):
-        k = np.rint((np.asarray(a) % 1.0) * 10 ** _CLOSURE_KEY_DECIMALS)
-        return k.astype(np.int64) % (10 ** _CLOSURE_KEY_DECIMALS)
+    base = 10 ** _CLOSURE_KEY_DECIMALS
 
-    ckey = _key(cent)
-    lut = {}
-    for i in range(int(cent.shape[0])):
-        lut.setdefault(tuple(ckey[i].tolist()), i)
-    ikey = _key(images)
+    def _pack_key(a):
+        k = np.rint((np.asarray(a, dtype=np.float64) % 1.0) * base)
+        k = k.astype(np.int64) % base
+        return (k[:, 0] * base + k[:, 1]) * base + k[:, 2]
+
+    ckey = _pack_key(cent)
+    ikey = _pack_key(images)
     hit_to = np.full(n_img, -1, dtype=np.int64)
-    for i in range(n_img):
-        j = lut.get(tuple(ikey[i].tolist()), -1)
-        hit_to[i] = j
+    if ckey.size > 0:
+        order = np.argsort(ckey, kind="stable")
+        ckey_sorted = ckey[order]
+        pos = np.searchsorted(ckey_sorted, ikey, side="left")
+        in_bounds = pos < ckey_sorted.size
+        safe_pos = np.where(in_bounds, pos, 0)
+        matched = in_bounds & (ckey_sorted[safe_pos] == ikey)
+        hit_to[matched] = order[safe_pos[matched]]
     hit = hit_to >= 0
     if hit.any():
         d = images[hit] - cent[hit_to[hit]]
@@ -1934,8 +1954,6 @@ def project_polar_fft_field(field, sym) -> PolarFFTFieldProjection:
             f"{int(grid_action_numerator[row, out_axis, in_axis])} is not "
             f"divisible by N[{in_axis}]={int(fft_grid[in_axis])}.")
 
-    pullback = fft_grid_pullback_cached(
-        spatial, translations[:n_spatial], fft_grid, validate=True)
     common_denominator = int(np.lcm.reduce(fft_grid))
     tau_common = (
         (tau_grid % fft_grid[None, :])
@@ -2014,10 +2032,35 @@ def project_polar_fft_field(field, sym) -> PolarFFTFieldProjection:
 
     rows = tuple(int(row) for row in active_rows)
     if on_device:
-        projected, norms = _device_group_average(rows, n_spatial)(
-            flat, _device_pullback(pullback), jnp.asarray(rotations))
+        # Exact integer pullback action certified above:
+        # old_a = (src_coeff[s,a,b] * new_b + src_shift[s,a]) mod N_a.
+        # Compute indices on-the-fly inside lax.scan so no (n_sym, n_rtot)
+        # int32 table is permanently cached on GPU and HLO stays O(1).
+        src_coeff_all = grid_action_numerator // fft_grid[None, None, :]
+        spatial_rows = active_rows % n_spatial
+        coeffs_active = (
+            src_coeff_all[spatial_rows] % fft_grid[None, :, None]
+        ).astype(np.int32)
+        shifts_active = (
+            -np.einsum("sab,sb->sa", src_coeff_all[spatial_rows],
+                       tau_grid[spatial_rows])
+        ) % fft_grid[None, :]
+        shifts_active = shifts_active.astype(np.int32)
+        is_anti = (active_rows >= n_spatial)
+        active_rotations = np.ascontiguousarray(
+            rotations[active_rows], dtype=np.float64)
+        grid_shape = (int(fft_grid[0]), int(fft_grid[1]), int(fft_grid[2]))
+        projected, norms = _device_group_average(grid_shape)(
+            flat,
+            jnp.asarray(coeffs_active),
+            jnp.asarray(shifts_active),
+            jnp.asarray(is_anti),
+            jnp.asarray(active_rotations),
+        )
         norms = np.asarray(norms)
     else:
+        pullback = fft_grid_pullback_cached(
+            spatial, translations[:n_spatial], fft_grid, validate=True)
         projected, norms = _group_average(
             flat, pullback, rotations, rows, n_spatial, np)
     tiny = np.finfo(np.float64).tiny
@@ -2243,21 +2286,57 @@ def _group_average(flat, table, rotations, rows, n_spatial, xp):
 
 
 @functools.lru_cache(maxsize=8)
-def _device_group_average(rows, n_spatial):
-    """:func:`_group_average` as one jitted program: one dispatch, one readback."""
-    return jax.jit(lambda flat, table, rotations: _group_average(
-        flat, table, rotations, rows, n_spatial, jnp))
+def _device_group_average(grid_shape: tuple[int, int, int]):
+    """:func:`_group_average` as one ``lax.scan``-based jitted program.
 
+    Computes pullback indices on the fly from the certified integer affine
+    coefficients ``(coeffs, shifts)`` inside ``lax.scan``, eliminating both
+    the 2x96 Python HLO unroll and permanent GPU caching of ``(n_sym, n_rtot)``
+    int32 permutation tables.
+    """
+    nx, ny, nz = (int(v) for v in grid_shape)
+    nyz = ny * nz
 
-_DEVICE_PULLBACKS: dict = {}
+    def _run(flat, coeffs, shifts, is_anti, active_rotations):
+        out_dtype = jnp.result_type(flat.dtype, jnp.float64)
+        flat_c = flat.astype(out_dtype)
+        ix = jnp.arange(nx, dtype=jnp.int32)[:, None, None]
+        iy = jnp.arange(ny, dtype=jnp.int32)[None, :, None]
+        iz = jnp.arange(nz, dtype=jnp.int32)[None, None, :]
 
+        def act(op, operand):
+            coeff, shift, anti, rot = op
+            ox = (coeff[0, 0] * ix + coeff[0, 1] * iy + coeff[0, 2] * iz + shift[0]) % nx
+            oy = (coeff[1, 0] * ix + coeff[1, 1] * iy + coeff[1, 2] * iz + shift[1]) % ny
+            oz = (coeff[2, 0] * ix + coeff[2, 1] * iy + coeff[2, 2] * iz + shift[2]) % nz
+            idx = (ox * nyz + oy * nz + oz).reshape(-1)
+            source = operand[:, idx]
+            source = jnp.where(anti, jnp.conj(source), source)
+            s0, s1, s2 = source[0], source[1], source[2]
+            r0 = rot[0, 0] * s0 + rot[0, 1] * s1 + rot[0, 2] * s2
+            r1 = rot[1, 0] * s0 + rot[1, 1] * s1 + rot[1, 2] * s2
+            r2 = rot[2, 0] * s0 + rot[2, 1] * s1 + rot[2, 2] * s2
+            return jnp.stack((r0, r1, r2), axis=0)
 
-def _device_pullback(table):
-    """The memoised host pullback table, uploaded once per process."""
-    hit = _DEVICE_PULLBACKS.get(id(table))
-    if hit is None or hit[0] is not table:
-        hit = _DEVICE_PULLBACKS[id(table)] = (table, jnp.asarray(table))
-    return hit[1]
+        ops = (coeffs, shifts, is_anti, active_rotations)
+
+        def accum_step(acc, op):
+            return acc + act(op, flat_c), None
+
+        acc, _ = jax.lax.scan(accum_step, jnp.zeros_like(flat_c), ops)
+        projected = acc / jnp.asarray(coeffs.shape[0], dtype=jnp.float64)
+
+        def resid_step(_, op):
+            return None, jnp.linalg.norm(act(op, projected) - projected)
+
+        _, row_norms = jax.lax.scan(resid_step, None, ops)
+        head_norms = jnp.stack((
+            jnp.linalg.norm(flat).astype(jnp.float64),
+            jnp.linalg.norm(projected - flat).astype(jnp.float64),
+        ))
+        return projected, jnp.concatenate((head_norms, row_norms))
+
+    return jax.jit(_run)
 
 
 @functools.lru_cache(maxsize=4)
