@@ -108,9 +108,16 @@ def panel_matmul(a, b, *, mesh, panel_bytes, bounds=None, weights=None, partner=
     per_column = a.dtype.itemsize * q * (m // px + n // py)
     limit = max(1, int(panel_bytes) // per_column)   # at least one column per panel
     width = _interleaved_width(k, px, limit)
+    in_trace = isinstance(a, jax.core.Tracer) or isinstance(b, jax.core.Tracer)
+    if compiler_options is None and in_trace:
+        eff_opts = ()
+    elif compiler_options is None:
+        eff_opts = None
+    else:
+        eff_opts = tuple(sorted(compiler_options.items()))
     kernel = _interleaved_kernel(mesh, q, m, k, n, width, bounds is not None,
                                  weights is not None, bool(partner), transa, transb,
-                                 None if compiler_options is None else tuple(sorted(compiler_options.items())))
+                                 eff_opts)
     args = (a, b)
     if bounds is not None:
         args += (jnp.asarray(bounds, jnp.int32).reshape(q, 2),)
@@ -355,10 +362,13 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
                        out_specs=out, check_vma=False)
     if compiler_options is None and mesh_platform(mesh) == "CUDA" and p > 1 and n_panel > 1:
         # Overlap the prefetched panel all-gathers with the local GEMMs on CUDA
-        # (remat is disabled globally; ROCm disables async collectives to avoid
-        # RCCL cross-communicator deadlock).
+        # (top-level calls only; nested callers pass compiler_options=() to
+        # avoid JAX's top-level-only compiler_options restriction; ROCm keeps
+        # async collectives off to avoid RCCL cross-communicator deadlock).
         options = {"xla_gpu_enable_latency_hiding_scheduler": True}
+    elif not compiler_options:
+        options = None
     else:
-        options = None if compiler_options is None else dict(compiler_options)
+        options = dict(compiler_options)
     return jax.jit(kernel, in_shardings=(face, face) + (rep,) * len(extra),
                    out_shardings=(face,) * n_out if partner else face, compiler_options=options)

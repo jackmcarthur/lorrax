@@ -3882,7 +3882,7 @@ def make_kconv_chi_unfold(mesh: Mesh, kgrid, tables, *, n_out: int, complete: bo
         def _chi_kf_args(t):
             if not use_kf:
                 return ()
-            return klead_unfold_kf(kg, t.lsrc, t.rsrc, ns)
+            return (klead_unfold_kf(t.lsrc, ns), klead_unfold_kf(t.rsrc, ns))
 
         def apply_q(gv, gc, alpha, gvt, gct, conj_src, t, live, qsel):
             out = jax.ShapeDtypeStruct((1, int(qsel.shape[0]), int(gv.shape[1]), int(gv.shape[3])), jnp.complex128)
