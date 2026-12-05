@@ -104,6 +104,7 @@ private:
   LorraxCusolverMpCtx *ctx_;
   bool armed_ = false;
 };
+#ifndef LORRAX_ACTIVE_DEVSIZE_LOCAL
 static ffi::Error project(cudaStream_t stream, B v, B hv, B h, I active, R out,
                           ScratchResult scratch) {
   if (active.dimensions()[0] != 3 || v.dimensions()[0] < 1 ||
@@ -228,6 +229,8 @@ static ffi::Error orthogonalize(cudaStream_t stream, B v, B p, I active, R out,
   return ffi::Error::Success();
 }
 
+#endif // LORRAX_ACTIVE_DEVSIZE_LOCAL
+
 // Two-pass classical Gram-Schmidt for a vector block distributed over every
 // process.  V and P remain process-local; only the count-by-block overlap
 // coefficients cross the all-process NCCL communicator.  A fixed-size range
@@ -324,6 +327,7 @@ static ffi::Error distributed_orthogonalize(
   return streams.finish();
 }
 
+#ifndef LORRAX_ACTIVE_DEVSIZE_LOCAL
 // Apply one distributed Gram-Schmidt correction after JAX has reduced the
 // coefficient matrix.  The vectors are stored as rows by JAX, so cuBLAS sees
 // V as a d-by-capacity column-major matrix and P as d-by-block.  C is already
@@ -490,8 +494,10 @@ static ffi::Error store(cudaStream_t stream, B v, B hv, B p, B hp, I range,
   }
   return ffi::Error::Success();
 }
+#endif // LORRAX_ACTIVE_DEVSIZE_LOCAL
 } // namespace lorrax_ffi::active_subspace
 using namespace lorrax_ffi::active_subspace;
+#ifndef LORRAX_ACTIVE_DEVSIZE_LOCAL
 XLA_FFI_DEFINE_HANDLER_SYMBOL(ActiveSubspaceProjectFfi, project,
                               ffi::Ffi::Bind()
                                   .Ctx<ffi::PlatformStream<cudaStream_t>>()
@@ -520,6 +526,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(ActiveSubspaceOrthoFfi, orthogonalize,
                                   .Ret<B>()
                                   .Ret<B>()
                                   .Ret<Scratch>());
+#endif // LORRAX_ACTIVE_DEVSIZE_LOCAL
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
     ActiveSubspaceDistributedOrthoFfi, distributed_orthogonalize,
@@ -534,6 +541,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Ret<Scratch>()
         .Attr<int64_t>("ctx_key"));
 
+#ifndef LORRAX_ACTIVE_DEVSIZE_LOCAL
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
     ActiveSubspaceSubtractFfi, subtract,
     ffi::Ffi::Bind()
@@ -571,3 +579,4 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(ActiveSubspaceStoreFfi, store,
 XLA_FFI_DEFINE_HANDLER_SYMBOL(ActiveSubspaceGramFfi, gram,
     ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
       .Arg<B>().Arg<B>().Arg<I>().Ret<B>().Ret<Scratch>());
+#endif // LORRAX_ACTIVE_DEVSIZE_LOCAL

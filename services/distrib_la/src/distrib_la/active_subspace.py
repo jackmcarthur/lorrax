@@ -86,9 +86,9 @@ class LocalSubspacePlan:
 
     def _ffi_call(self, *args, **kwargs):
         """``jax.ffi.ffi_call`` with the leg's handler attributes bound (devsize: the
-        run-time compiled kernels' image cache directory; blas: none)."""
+        run-time compiled kernels' image cache directory; blas/distributed_ortho: none)."""
         call = jax.ffi.ffi_call(*args, **kwargs)
-        if self.handlers != 'devsize':
+        if self.handlers != 'devsize' or (args and args[0] == 'lorrax_active_subspace_distributed_ortho'):
             return call
         return lambda *a, **k: call(*a, cubin_dir=self.cubin_dir, **k)
 

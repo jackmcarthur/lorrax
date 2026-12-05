@@ -473,6 +473,7 @@ endif()  # LORRAX_FFI_HAVE_PHDF5
 set(LORRAX_FFI_SOURCES
     cusolvermp/c_api.cc
     active_subspace/active_eigh.cc
+    active_subspace/active_ops.cc
     cublas/local_active_gemm_ffi.cc
     cusolvermp/context.cc
     cusolvermp/eigh_ffi.cc
@@ -510,6 +511,8 @@ if(LORRAX_CUFFT_ON)
         "${CMAKE_CURRENT_BINARY_DIR}"
         "${CMAKE_CURRENT_BINARY_DIR}/generated")
     # The sync-free active-subspace kernels' text for NVRTC (active_subspace/active_dev_src.h.in).
+    set_source_files_properties(active_subspace/active_ops.cc PROPERTIES
+        COMPILE_DEFINITIONS LORRAX_ACTIVE_DEVSIZE_LOCAL)
     file(READ "${CMAKE_CURRENT_SOURCE_DIR}/active_subspace/active_dev_kernel.h" LRX_ACTIVE_DEV_SRC)
     configure_file("${CMAKE_CURRENT_SOURCE_DIR}/active_subspace/active_dev_src.h.in"
                    "${CMAKE_CURRENT_BINARY_DIR}/generated/active_dev_src.h" @ONLY)
@@ -546,8 +549,6 @@ if(LORRAX_CUFFT_ON)
         cufft/fourier_plan.cu
         cufft/fourier_plan_cuda_ffi.cc
     )
-else()
-    list(APPEND LORRAX_FFI_SOURCES active_subspace/active_ops.cc)
 endif()
 if(LORRAX_FFI_HAVE_PHDF5)
     list(APPEND LORRAX_FFI_SOURCES
