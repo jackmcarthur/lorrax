@@ -21,7 +21,27 @@ from .refine_objective import k_minus_q
 
 _STREAM = 777       # offset of the generator seed: the stream of the measured runs of the speed campaign
 _BATCH_BYTES = 5e9  # product boxes of one probe batch per device (the speed campaign's value on an 80 GB A100)
+_BLOCK_BYTES = 12e9  # left-band boxes held at once per device (box and its transform, every q of the k): CrI3 at
+                     # 80 x 80 x 250, 144 left bands, 3 q needed 44 GB for these alone and 119 GB compiled
 _KERNEL: dict = {}  # one entry: the projection program of the present reader, mesh and shapes
+
+
+def _blocks(nl: int, nq: int, ns: int, m_r: int, n_p: int):
+    """``(lb, nlb, pb, nbt)``: left bands per block and blocks, probes per batch and batches.
+
+    The left window is cut into ``nlb`` blocks of ``lb`` bands so that the boxes of one block for every q of a k
+    (``2 nq lb ns m_r`` complex numbers: the box and its inverse transform) stay within ``_BLOCK_BYTES``; a probe
+    batch of ``pb`` probes against one block stays within ``_BATCH_BYTES``.  A window that fits is one block, and the
+    arithmetic is then the same as without blocks.
+    """
+    per_band = 2 * nq * ns * m_r * 16
+    lb = int(min(nl, max(1, _BLOCK_BYTES // per_band)))
+    nlb = -(-nl // lb)
+    lb = -(-nl // nlb)                                   # equal blocks, the last padded by at most nlb - 1 bands
+    batch = max(1, int(_BATCH_BYTES // (lb * ns * m_r * 16)))
+    nbt = -(-n_p // min(batch, n_p))
+    pb = -(-n_p // nbt)
+    return lb, nlb, pb, nbt
 
 
 def draw_probes(sqrt_v, *, n_random: int, n_det: int, seed: int) -> np.ndarray:
@@ -100,20 +120,22 @@ def _alias_free_box(miller, live, probe_miller, kinv, g0, fft_grid):
 
 
 # ── the mesh program ─────────────────────────────────────────────────────────────────────────────────────────────────
-def _kernel(read_psi_G, mesh, grid, shapes, left, right, nq, nbt, pb, n_p):
+def _kernel(read_psi_G, mesh, grid, shapes, left, right, nq, nbt, pb, n_p, lb, nlb):
     """Jitted ``f(kps, kinv, i_r, xi, i_s, i_l, kq) -> c (n_q, n_p, n_k, L, B)``, cached for the present reader.
 
     ``shapes = (n_k, n_band, n_s, n_G)``.  ``kps (nk_pad,)``, ``kinv (nk_pad, n_q)``, ``i_r (nk_pad, n_q, n_G)``
     sharded over all mesh axes (flat k); ``xi (n_q, nbt, pb, n_g)``, ``i_s (n_g,)``, ``i_l (n_k, n_G)``,
     ``kq (n_q, n_k)`` replicated.  Per right k: psi(G) of the right window at k + q and of the left window at the n_q
-    partners pulled through ``io_callback(read_psi_G)``, then ``F = FFT[IFFT[box psi_mk] IFFT[box xi_p]]`` and
-    ``c = M_r sum_s sum_G' conj(psi_n,k+q,s(G')) F(G' - G0)``; the right-k blocks are re-indexed to ``c[q, p, k]``
-    inside the same program, sharded on q when the device count divides n_q, else replicated.
+    partners pulled through ``io_callback(read_psi_G)``, then, block by block of ``lb`` left bands (``nlb`` blocks,
+    :func:`_blocks`), ``F = FFT[IFFT[box psi_mk] IFFT[box xi_p]]`` and ``c = M_r sum_s sum_G' conj(psi_n,k+q,s(G'))
+    F(G' - G0)``; the right-k blocks are re-indexed to ``c[q, p, k]`` inside the same program, sharded on q when the
+    device count divides n_q, else replicated.
     """
     n_k, _, ns, ng = shapes
     (l0, l1), (r0, r1) = left, right
     nl, nb = l1 - l0, r1 - r0
-    key = (id(read_psi_G), mesh, tuple(grid), tuple(shapes), tuple(left), tuple(right), nq, nbt, pb, n_p)
+    nl_pad = lb * nlb
+    key = (id(read_psi_G), mesh, tuple(grid), tuple(shapes), tuple(left), tuple(right), nq, nbt, pb, n_p, lb, nlb)
     hit = _KERNEL.get(key)
     if hit is not None and hit[0] is read_psi_G:
         return hit[1]
@@ -133,18 +155,28 @@ def _kernel(read_psi_G, mesh, grid, shapes, left, right, nq, nbt, pb, n_p):
             cr = io_callback(fetch_r, sds_r, kp, ordered=False)                       # (B, n_s, n_G) at k + q
             cl = io_callback(fetch_l, sds_l, ks, ordered=False)                       # (n_q, L, n_s, n_G) at k
             crc = jnp.conj(cr.reshape(nb, ns * ng)).T
-            box = jax.vmap(lambda c, i: jnp.zeros((nl, ns, m_r), c.dtype).at[:, :, i].add(c))(cl, i_l[ks])
-            u = local_ifftn3(box.reshape(nq, nl, ns, n1, n2, n3))
+            if nl_pad > nl:                                                           # zero bands: zero couplings
+                cl = jnp.pad(cl, ((0, 0), (0, nl_pad - nl), (0, 0), (0, 0)))
+            il = i_l[ks]
 
-            def one_task(t):
-                j, b = t
-                wb = jnp.zeros((pb, m_r), cl.dtype).at[:, i_s].add(xi[j, b])
-                w = local_ifftn3(wb.reshape(pb, n1, n2, n3))
-                f = local_fftn3(w[:, None, None] * u[j][None]).reshape(pb * nl, ns, m_r)
-                t_g = jnp.take(f, ir[j], axis=-1).reshape(pb * nl, ns * ng)
-                return (m_r * (t_g @ crc)).reshape(pb, nl, nb)
+            def one_block(cb):                                                        # (n_q, lb, n_s, n_G)
+                box = jax.vmap(lambda c, i: jnp.zeros((lb, ns, m_r), c.dtype).at[:, :, i].add(c))(cb, il)
+                u = local_ifftn3(box.reshape(nq, lb, ns, n1, n2, n3))
 
-            return lax.map(one_task, (jj, bb))
+                def one_task(t):
+                    j, b = t
+                    wb = jnp.zeros((pb, m_r), cb.dtype).at[:, i_s].add(xi[j, b])
+                    w = local_ifftn3(wb.reshape(pb, n1, n2, n3))
+                    f = local_fftn3(w[:, None, None] * u[j][None]).reshape(pb * lb, ns, m_r)
+                    t_g = jnp.take(f, ir[j], axis=-1).reshape(pb * lb, ns * ng)
+                    return (m_r * (t_g @ crc)).reshape(pb, lb, nb)
+
+                return lax.map(one_task, (jj, bb))                                    # (n_q nbt, pb, lb, B)
+
+            if nlb == 1:
+                return one_block(cl)
+            o = lax.map(one_block, jnp.moveaxis(cl.reshape(nq, nlb, lb, ns, ng), 1, 0))   # (nlb, n_q nbt, pb, lb, B)
+            return jnp.moveaxis(o, 0, 2).reshape(nq * nbt, pb, nl_pad, nb)[:, :, :nl]
 
         return lax.map(one_kp, (kps, kinv, i_r))
 
@@ -185,16 +217,14 @@ def project_probes(problem, qpts, probe_miller, xi, *, fft_grid, mesh):
     m_r = int(np.prod(grid))
     n_band, n_s = np.shape(problem.read_psi_G(0))[:2]
     nl = left[1] - left[0]
-    batch = max(1, int(_BATCH_BYTES // (nl * n_s * m_r * 16)))
-    nbt = -(-n_p // min(batch, n_p))
-    pb = -(-n_p // nbt)
+    lb, nlb, pb, nbt = _blocks(nl, nq, n_s, m_r, n_p)
     nk_pad = -(-n_k // mesh.devices.size) * mesh.devices.size
     kps = np.arange(nk_pad, dtype=np.int32) % n_k                 # pad rows repeat real k; dropped in the program
     i_r = np.transpose(_flat(miller[None] - g0[:, :, None, :], grid), (1, 0, 2))               # (n_k, n_q, n_G)
     xi_b = np.zeros((nq, nbt * pb, ng), np.complex128)
     xi_b[:, :n_p] = xi
     by_k, rep = NamedSharding(mesh, PartitionSpec(tuple(mesh.axis_names))), NamedSharding(mesh, PartitionSpec())
-    f = _kernel(problem.read_psi_G, mesh, grid, (n_k, n_band, n_s, n_g_sph), left, right, nq, nbt, pb, n_p)
+    f = _kernel(problem.read_psi_G, mesh, grid, (n_k, n_band, n_s, n_g_sph), left, right, nq, nbt, pb, n_p, lb, nlb)
     return f(device_put_process_local(kps, by_k), device_put_process_local(np.ascontiguousarray(kinv.T[kps]), by_k),
              device_put_process_local(np.ascontiguousarray(i_r[kps]), by_k),
              device_put_process_local(xi_b.reshape(nq, nbt, pb, ng), rep),

@@ -352,6 +352,34 @@ def test_probe_projection_and_spectrum():
         np.testing.assert_allclose(np.asarray(got), want, atol=1e-11 * scale)
 
 
+def test_probe_projection_in_left_band_blocks(monkeypatch):
+    """The projection cut into blocks of left bands (the memory bound of large boxes: CrI3 needed 119 GB per card in
+    one block) gives the grid sum: blocks of one band, and blocks of four of the six left bands, the last padded with
+    two zero bands; on one device and on four.  ``_blocks`` keeps a window that fits in one block."""
+    from centroid import refine_probes
+    from centroid.refine_probes import draw_probes, project_probes
+    s = _system()
+    probe_miller, _ = complete_probes()
+    flat = np.ravel_multi_index((probe_miller % np.array(BOX)).T, BOX)
+    xi = draw_probes(np.sqrt(np.stack(s.vq)[:, flat]), n_random=7, n_det=1, seed=0)
+    want = brute_couplings(xi, probe_miller)
+    scale = np.abs(want).max()
+    nl = LEFT[1] - LEFT[0]
+    assert refine_probes._blocks(nl, 8, 1, 12 ** 3, 8)[:2] == (nl, 1)              # fits: one block, as before
+    per_band = 2 * 3 * 2 * 1000 * 16
+    monkeypatch.setattr(refine_probes, "_BLOCK_BYTES", 3 * per_band + 1)
+    assert refine_probes._blocks(7, 3, 2, 1000, 16)[:2] == (3, 3)                  # 7 bands: 3 blocks of 3, 2 padded
+    for lb in (1, 4):
+        monkeypatch.setattr(refine_probes, "_blocks",
+                            lambda nl_, nq, ns, m_r, n_p, lb=lb: (lb, -(-nl_ // lb), 2, -(-n_p // 2)))
+        refine_probes._KERNEL.clear()
+        for shape in ((1, 1), (2, 2)):
+            got = project_probes(_problem(None), s.kpts, probe_miller, xi, fft_grid=BOX, mesh=_mesh(shape))
+            assert got.shape == want.shape
+            np.testing.assert_allclose(np.asarray(got), want, atol=1e-11 * scale)
+    refine_probes._KERNEL.clear()
+
+
 def test_slab_kernel_is_the_runs_and_the_objective_weighs_by_it():
     """``sys_dim = 2``: the stage's ``v_q(G)`` (``refine_stage.coulomb_table``, the production V_q builder with the
     deck's keys) is the Ismail-Beigi slab kernel written out here by hand; probes drawn from it reproduce the
