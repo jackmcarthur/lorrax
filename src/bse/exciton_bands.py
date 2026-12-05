@@ -114,6 +114,7 @@ number_cond_bands_fine, number_eigenvalues, solver, eqp_corrections ...).
 from __future__ import annotations
 
 import os
+import threading
 import time
 from functools import partial
 
@@ -289,9 +290,63 @@ def _gather_host(x):
 
 
 from common.collectives import device_put_process_local
-from distrib_la import mesh_key as _mesh_key
+from distrib_la import eigh_local, mesh_key as _mesh_key
 
 _EXB_KERNELS: dict = {}
+
+#: Maximum periodic fractional Q step ``||wrap(Q_i - Q_{prev})||_2`` allowed
+#: for adiabatic warm-start continuation.  Larger jumps (segment corners,
+#: coarse ``--q-per-segment 1`` paths, or discontinuities) cold-start cleanly.
+WARM_START_MAX_DQ = 0.15
+
+#: Minimum normalized conduction Bloch overlap quality required for adiabatic
+#: warm-start continuation (tightened from 0.6 to prevent cross-sector trapping).
+WARM_START_MIN_OVERLAP = 0.85
+
+_MPL_LOCK = threading.Lock()
+_MPL_STATE: dict = {"thread": None, "plt": None, "err": None}
+
+
+def _start_mpl_preimport() -> None:
+    """Start a rank-0 daemon thread to pre-import ``matplotlib.pyplot`` (Agg)
+    behind GPU Davidson compute so ``exb.outputs`` does not stall all ranks."""
+    with _MPL_LOCK:
+        if _MPL_STATE["plt"] is not None or _MPL_STATE["thread"] is not None:
+            return
+
+        def _worker():
+            try:
+                import matplotlib
+                matplotlib.use("Agg")
+                import matplotlib.pyplot as plt
+                _MPL_STATE["plt"] = plt
+            except Exception as exc:                                  # noqa: BLE001
+                _MPL_STATE["err"] = exc
+
+        th = threading.Thread(target=_worker, name="lorrax-mpl-preimport", daemon=True)
+        _MPL_STATE["thread"] = th
+        th.start()
+
+
+def _get_pyplot():
+    """Return ``matplotlib.pyplot`` (Agg), joining the pre-import thread if started."""
+    th = _MPL_STATE["thread"]
+    if th is not None:
+        th.join()
+    if _MPL_STATE["plt"] is not None:
+        return _MPL_STATE["plt"]
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    _MPL_STATE["plt"] = plt
+    return plt
+
+
+def _periodic_dq_norm(q_curr, q_prev) -> float:
+    """Periodic Euclidean distance ``||wrap(q_curr - q_prev)||_2`` in crystal coords."""
+    dq = np.asarray(q_curr, dtype=np.float64) - np.asarray(q_prev, dtype=np.float64)
+    dq -= np.rint(dq)
+    return float(np.linalg.norm(dq))
 
 
 def _q_row_payload_kernel(mesh_xy: Mesh, has_head: bool, has_partner: bool):
@@ -416,29 +471,39 @@ def dedup_star_qpath(Qpath, *, sym=None, kgrids=(), keep_indices=(),
 
 
 def _transport_warm_subspace_kernel(mesh_xy: Mesh, n_cond: int, nc_pad: int,
-                                    out_sharding=None):
-    """Cached JIT: gauge-covariant Bloch overlap transport of Davidson eigenvectors.
+                                    *, n_eig: int = 1, n_solve: int | None = None,
+                                    n_random: int = 5, out_sharding=None):
+    """Cached JIT: gauge-covariant Bloch overlap transport producing a full-rank
+    orthonormal HYBRID Davidson seed ``[W_warm[:n_warm], orth(X0_cold)]``.
 
-    Given converged eigenvectors ``A_prev (n_solve, nc_pad, nv_pad, nk)`` at
-    ``Q_{i-1}`` and conduction wavefunctions ``c_curr, c_prev (nk, nc_pad, ns, n_mu)``
-    at ``Q_i`` and ``Q_{i-1}``, computes the per-k conduction overlap matrix
-        ``S_k[c', c] = <psi_{c', k+Q_i} | psi_{c, k+Q_{i-1}}>``,
-    polar-unitarizes ``S_k = W_k Sigma_k V_k^H -> U_k = W_k V_k^H``, and
-    transports ``A_warm[m, c', v, k] = sum_c U_k[c', c] A_prev[m, c, v, k]``.
-    Because ``U_k`` is strictly unitary on the physical conduction block,
-    ``A_warm`` stays strictly orthonormal (zero rank deficiency) and gauge-covariant
-    across band crossings.  Falls back smoothly to ``X0_cold`` if ``mean(Sigma) < 0.6``
-    (e.g. a discontinuous jump along a multi-branch path).
+    Keeps the top ``n_warm = min(n_eig + 2, n_solve - n_fresh)`` polar-transported
+    eigenvectors from ``Q_{prev}`` (where ``n_fresh = max(4, n_solve // 2)``) and
+    fills the remaining ``n_fresh`` slots by 2-pass CGS + Gram-whitened extraction
+    from ALL ``n_solve`` columns of ``X0_cold`` (preferring fresh lowest-energy
+    and random vectors, with backup columns filling any overlap).  This guarantees
+    full rank and machine-precision orthonormality (zero ``BAD_INITIAL``) while
+    mathematically preventing symmetry-sector trapping.  Falls back cleanly to
+    ``X0_cold`` if ``overlap_quality < WARM_START_MIN_OVERLAP`` (0.85) or if the
+    transported/projected block is ill-conditioned.
     """
     bse_sh = (out_sharding if isinstance(out_sharding, NamedSharding)
               else NamedSharding(mesh_xy, P(None, "x", "y", None)))
-    key = ("warm_transport", _mesh_key(mesh_xy), int(n_cond), int(nc_pad), tuple(bse_sh.spec))
+    key = ("warm_transport_hybrid", _mesh_key(mesh_xy), int(n_cond), int(nc_pad),
+           int(n_eig), None if n_solve is None else int(n_solve),
+           int(n_random), tuple(bse_sh.spec))
     fn = _EXB_KERNELS.get(key)
     if fn is not None:
         return fn
 
     @partial(jax.jit, out_shardings=bse_sh)
     def _transport(A_prev, c_curr, c_prev, X0_cold):
+        ns = int(X0_cold.shape[0]) if n_solve is None else int(n_solve)
+        n_fresh_min = min(ns, max(4, ns // 2))
+        n_warm = max(0, min(int(n_eig) + 2, ns - n_fresh_min))
+        n_fresh = ns - n_warm
+        if n_warm <= 0:
+            return jax.lax.with_sharding_constraint(X0_cold, bse_sh)
+
         s_mat = jnp.einsum(
             "kasx,kbsx->kab",
             jnp.conj(c_curr[:, :n_cond]),
@@ -448,9 +513,6 @@ def _transport_warm_subspace_kernel(mesh_xy: Mesh, n_cond: int, nc_pad: int,
         # Normalize columns/rows of S only through SVD polar projection W @ V^H.
         W, sv, Vh = jnp.linalg.svd(s_mat, full_matrices=False)
         U = jnp.einsum("kac,kcb->kab", W, Vh, optimize=True)
-        # Normalised overlap quality: singular values of <psi_curr | psi_prev>
-        # scaled by geometric mean of wave-function norms so synthetic/unnormalized
-        # test states behave identically to unit-norm physical Bloch states.
         n_cur = jnp.sqrt(jnp.maximum(jnp.sum(jnp.abs(c_curr[:, :n_cond]) ** 2, axis=(2, 3)), 1e-30))
         n_prv = jnp.sqrt(jnp.maximum(jnp.sum(jnp.abs(c_prev[:, :n_cond]) ** 2, axis=(2, 3)), 1e-30))
         scale = jnp.mean(n_cur * n_prv)
@@ -460,10 +522,56 @@ def _transport_warm_subspace_kernel(mesh_xy: Mesh, n_cond: int, nc_pad: int,
             U_pad = jnp.pad(U, ((0, 0), (0, pad_c), (0, pad_c)))
         else:
             U_pad = U
-        A_warm = jnp.einsum("kac,mcvk->mavk", U_pad, A_prev, optimize=True)
-        A_warm = jax.lax.with_sharding_constraint(A_warm, bse_sh)
+
+        # Transport top n_warm converged columns and symmetrically re-orthonormalize.
+        W_raw = jnp.einsum("kac,mcvk->mavk", U_pad, A_prev[:n_warm], optimize=True)
+        G_w = jnp.einsum("acvk,bcvk->ab", jnp.conj(W_raw), W_raw, optimize=True)
+        G_w = 0.5 * (G_w + jnp.conj(G_w.T))
+        ev_w, U_w = eigh_local(G_w)
+        warm_ok = jnp.all(ev_w > 0.25)
+        inv_sqrt_w = jnp.where(ev_w > 1e-12, lax.rsqrt(jnp.maximum(ev_w, 1e-12)), 0.0)
+        T_w = (U_w * inv_sqrt_w[None, :]) @ jnp.conj(U_w.T)
+        W_blk = jnp.einsum("pi,pcvk->icvk", T_w, W_raw, optimize=True)
+
+        # 2-pass CGS of ALL ns columns of X0_cold against W_blk (Grassmann's
+        # theorem guarantees rank(X_p) >= ns - n_warm == n_fresh).
+        C1 = jnp.einsum("acvk,bcvk->ab", jnp.conj(W_blk), X0_cold, optimize=True)
+        X_p = X0_cold - jnp.einsum("ab,acvk->bcvk", C1, W_blk, optimize=True)
+        C2 = jnp.einsum("acvk,bcvk->ab", jnp.conj(W_blk), X_p, optimize=True)
+        X_p = X_p - jnp.einsum("ab,acvk->bcvk", C2, W_blk, optimize=True)
+
+        # Prefer fresh lowest-energy unit transitions + fresh random vectors,
+        # while retaining backup columns (weight 0.25) to preserve full rank if
+        # any preferred vector lies inside span(W_blk).
+        n_rand_eff = min(max(0, int(n_random)), ns)
+        n_unit_avail = ns - n_rand_eff
+        n_rand_keep = min(n_rand_eff, max(2, n_fresh // 2))
+        n_unit_keep = min(n_unit_avail, n_fresh - n_rand_keep)
+        n_rand_keep = min(n_rand_eff, n_fresh - n_unit_keep)
+        pref_np = np.full((ns,), 0.25, dtype=np.float64)
+        if n_unit_keep > 0:
+            pref_np[:n_unit_keep] = 1.0
+        if n_rand_keep > 0:
+            pref_np[ns - n_rand_keep:] = 1.0
+        w_pref = jnp.asarray(pref_np, dtype=X0_cold.real.dtype)
+        X_pw = X_p * w_pref[:, None, None, None]
+
+        G_f = jnp.einsum("acvk,bcvk->ab", jnp.conj(X_pw), X_pw, optimize=True)
+        G_f = 0.5 * (G_f + jnp.conj(G_f.T))
+        ev_f, U_f = eigh_local(G_f)
+        ev_top = ev_f[ns - n_fresh:]
+        U_top = U_f[:, ns - n_fresh:]
+        fresh_ok = ev_top[0] > 1e-10
+        inv_sqrt_f = jnp.where(
+            ev_top > 1e-12, lax.rsqrt(jnp.maximum(ev_top, 1e-12)), 0.0)
+        T_f = U_top * inv_sqrt_f[None, :]
+        X_fresh = jnp.einsum("pj,pcvk->jcvk", T_f, X_pw, optimize=True)
+
+        X_hybrid = jnp.concatenate((W_blk, X_fresh), axis=0)
+        X_hybrid = jax.lax.with_sharding_constraint(X_hybrid, bse_sh)
+        use_warm = (overlap_quality >= WARM_START_MIN_OVERLAP) & warm_ok & fresh_ok
         return jax.lax.with_sharding_constraint(
-            jnp.where(overlap_quality >= 0.6, A_warm, X0_cold), bse_sh)
+            jnp.where(use_warm, X_hybrid, X0_cold), bse_sh)
 
     _EXB_KERNELS[key] = _transport
     return _transport
@@ -479,7 +587,7 @@ def _solve_tda_bse_warm(payload: dict, mesh_xy: Mesh, *, n_eig: int,
                         davidson_margin: int = 8,
                         davidson_margin_tol_Ry=None,
                         davidson_m_max=None,
-                        davidson_n_random_init: int = 0):
+                        davidson_n_random_init: int = 5):
     """TDA BSE Davidson solve matching ``bse_solve.solve_bse_sharded`` with
     optional gauge-covariant adiabatic Q-continuation warm start.
 
@@ -558,7 +666,8 @@ def _solve_tda_bse_warm(payload: dict, mesh_xy: Mesh, *, n_eig: int,
         A_prev, c_prev = warm_prev
         if tuple(A_prev.shape) == tuple(X0.shape):
             X0 = _transport_warm_subspace_kernel(
-                mesh_xy, n_cond, nc_pad, out_sharding=X0.sharding)(
+                mesh_xy, n_cond, nc_pad, n_eig=n_eig, n_solve=n_solve,
+                n_random=davidson_n_random_init, out_sharding=X0.sharding)(
                 A_prev, psi_c_X, c_prev, X0)
 
     m_max_warm = max(int(davidson_m_max) if davidson_m_max
@@ -635,7 +744,7 @@ def build_path_solver_davidson(mesh_xy: Mesh, nkx: int, nky: int, nkz: int,
                                *, n_eig: int, max_iter: int, tol_mev: float, W_q0,
                                cert_rows=(), cert_tol_mev=None, exchange_channel="singlet",
                                full=None, davidson=None, warm_start: bool = True,
-                               q_star_map=None):
+                               q_star_map=None, Qpath=None):
     """The per-Q solver of the band scan, ``solve_path(psi_cQ_X, psi_cQ_Y, eps_cQ, V_Q,
     psi_v_X, psi_v_Y, eps_v, W_R[, D_head, M_Q])`` -> ``(evs (nQ, n_eig), ())``: the
     per-Q lowest ``n_eig`` from
@@ -714,10 +823,28 @@ def build_path_solver_davidson(mesh_xy: Mesh, nkx: int, nky: int, nkz: int,
 
         solved_rows: dict[int, np.ndarray] = {}
         solved_stab: dict[int, tuple] = {}
+        q_coords = (None if Qpath is None
+                    else np.asarray(Qpath, dtype=np.float64).reshape(-1, 3))
         warm_prev = None
+        q_prev = None
         for iQ in solve_indices:
             row_tol = (min(tol_mev, cert_tol_mev)
                        if cert_tol_mev is not None and iQ in cert_rows else tol_mev)
+            if iQ >= n_path:
+                # Certification twin rows always cold-start cleanly.
+                warm_prev = None
+                q_prev = None
+                row_warm = None
+            elif warm_start and warm_prev is not None:
+                if q_coords is not None and iQ < len(q_coords) and q_prev is not None:
+                    row_warm = (
+                        warm_prev
+                        if _periodic_dq_norm(q_coords[iQ], q_prev) <= WARM_START_MAX_DQ
+                        else None)
+                else:
+                    row_warm = warm_prev
+            else:
+                row_warm = None
             i = device_put_process_local(np.int32(iQ), rep)
             sliced = row_kernel(psi_cQ_X, psi_cQ_Y, eps_cQ, V_Q, psi_v_X, i, *extra_args)
             c_X, c_Y, eps_c, v_q, M = sliced[:5]
@@ -750,14 +877,17 @@ def build_path_solver_davidson(mesh_xy: Mesh, nkx: int, nky: int, nkz: int,
                     payload, mesh_xy, n_eig=n_eig, max_iter=max_iter,
                     davidson_tol_Ry=row_tol / RY_TO_MEV,
                     davidson_plan_key="exciton_bands",
-                    warm_prev=warm_prev if warm_start else None,
+                    warm_prev=row_warm if attempt == 0 else None,
                     **tuning)
                 davidson_stop_line(n_eig=n_eig, tol_mev=row_tol, budget=max_iter,
                                    cap="the cap is solver_max_iter", where=f" at Q row {iQ}",
                                    refused="No exciton band file was written.",
                                    fix="raise solver_max_iter, or loosen davidson_tol_mev")
-                if warm_start:
+                if warm_start and iQ < n_path:
                     warm_prev = (evecs, c_X)
+                    q_prev = (q_coords[iQ]
+                              if (q_coords is not None and iQ < len(q_coords))
+                              else None)
                 if cert_tol_mev is None or iQ not in cert_rows:
                     iterations.append(int(n_it))
                     break
@@ -965,6 +1095,9 @@ def _band_solver(args, mesh_xy, nkx, nky, nkz, nc_pad, nv_pad, n_cond, n_val, W_
             q_star_map = (u_idx, inv_idx)
             log.info(f"  [star-dedup] Q-path reduced {nQ_path} -> {u_idx.size} "
                      "inequivalent Q solves")
+    from common.collectives import process_rank
+    if process_rank() == 0 and not getattr(args, "no_plot", False):
+        _start_mpl_preimport()
     return build_path_solver_davidson(
         mesh_xy, nkx, nky, nkz, nc_pad, nv_pad, n_cond, n_val, n_eig=args.n_eig,
         max_iter=(max(30, min(200, n_phys // 2)) if args.max_iter is None
@@ -975,7 +1108,8 @@ def _band_solver(args, mesh_xy, nkx, nky, nkz, nc_pad, nv_pad, n_cond, n_val, W_
         full=(dict(solver=args.full_solver, on_indefinite=args.full_instability)
               if getattr(args, "full_bse", False) else None),
         davidson=_davidson_tuning(args),
-        q_star_map=q_star_map)
+        q_star_map=q_star_map,
+        Qpath=Qpath)
 
 
 def _davidson_tuning(args) -> dict:
@@ -1533,19 +1667,27 @@ def _pair_stack_program(mesh_xy, shape, n_val, n_cond, n_val_pad, n_cond_pad, n_
 
 
 def _conduction_stack_program(mesh_xy, shape, padded):
-    """Geometry-only reshape/pad program; captures no bundle or arrays."""
-    nQ, nk, n_cond, ns, n_rmu = shape
-    n_cond_pad, n_rmu_pad = padded
+    """Geometry-only reshape/pad program; captures no bundle or arrays (cached)."""
+    shape_t = tuple(int(v) for v in shape)
+    padded_t = tuple(int(v) for v in padded)
+    cache = globals().get("_EXB_KERNELS")
+    mk = globals().get("_mesh_key")
+    key = (("conduction_stack", mk(mesh_xy), shape_t, padded_t)
+           if (cache is not None and mk is not None) else None)
+    if key is not None and key in cache:
+        return cache[key]
+    nQ, nk, n_cond, ns, n_rmu = shape_t
+    n_cond_pad, n_rmu_pad = padded_t
     x5 = NamedSharding(mesh_xy, P(None, None, None, None, "x"))
     y5 = NamedSharding(mesh_xy, P(None, None, None, None, "y"))
     rep = NamedSharding(mesh_xy, P())
-    donate = ((0,) if padded == (n_cond, n_rmu) else ())
+    donate = ((0,) if padded_t == (n_cond, n_rmu) else ())
     if n_cond_pad == n_cond:
         donate += (1,)
 
     @partial(jax.jit, out_shardings=(x5, y5, rep), donate_argnums=donate)
     def _stacks(psi, eps):
-        psi = psi.reshape(shape)
+        psi = psi.reshape(shape_t)
         eps = eps.reshape(nQ, nk, n_cond)
         psi = jnp.pad(psi, ((0, 0), (0, 0), (0, n_cond_pad - n_cond),
                             (0, 0), (0, n_rmu_pad - n_rmu)))
@@ -1553,6 +1695,8 @@ def _conduction_stack_program(mesh_xy, shape, padded):
                       constant_values=PAD_EPS_GUARD_RY)
         return psi, psi, eps
 
+    if key is not None:
+        cache[key] = _stacks
     return _stacks
 
 
@@ -2109,6 +2253,8 @@ def build_parser():
                     help="mesh columns; must equal --px, and px*py must be "
                          "the job's device count")
     ap.add_argument("--out-prefix", type=str, default="exciton_bands")
+    ap.add_argument("--no-plot", action="store_true", default=False,
+                    help="skip matplotlib .png plot generation (still writes .dat)")
     ap.add_argument(
         "--report-file", type=str, default=None,
         help="human-readable report (default: <out-prefix>.out)")
@@ -2379,7 +2525,8 @@ def main(argv=None):
          enk_sigma) = ht.initialize_wfns(
              args.input, params, log, mesh_xy=mesh_xy,
              centroid_subset_idx=_fit_subset, wfn_sym=(wfn, sym),
-             rank_record_fn=_path_rank_records.append)
+             rank_record_fn=_path_rank_records.append,
+             basis_path="auto")
         ctilde, B_at_mu = basis.ctilde, basis.basis_at_nodes
         if enk_qp_full is not None:
             # The interpolated leg.  ``initialize_wfns(eqp_file=...)`` is NOT used:
@@ -3046,37 +3193,38 @@ def main(argv=None):
                         + "\niQ s_path Qx Qy Qz Econt_eV"))
             _LOGGER.info(f"Wrote {dat} and {args.out_prefix}_continuum.dat")
 
-            # plot (Agg; no display)
-            import matplotlib
-            matplotlib.use("Agg")
-            import matplotlib.pyplot as plt
-            fig, ax = plt.subplots(figsize=(6.4, 4.4))
-            for b in range(args.n_eig):
-                ax.plot(x_path, evs_path[:nQ_path, b] * RY2EV, lw=1.2, color="C0",
-                        alpha=0.9, label=args.vq_mode if b == 0 else None)
-            ticks = x_path[np.asarray(node_idx, dtype=int)]
-            for xpos in ticks:
-                ax.axvline(xpos, color="k", lw=0.6, alpha=0.3)
-            ax.set_xticks(ticks, labels)
-            ax.set_xlim(x_path[0], x_path[-1])
-            ax.set_ylabel("$E_S(Q)$ (eV)")
-            ax.set_title("Exciton bandstructure (full BSE)" if getattr(args, "full_bse", False)
-                         else "Exciton bandstructure (TDA)")
-            ax.legend(loc="best", fontsize="small")
-            fig.tight_layout()
-            if cert_worst is not None:
-                # ON THE PICTURE ITSELF.  A .dat header travels with the data and
-                # a log travels with nobody; the figure is the thing that ends up
-                # in a talk, and it is the one artefact that must not be able to
-                # arrive without its grade.  ``tight_layout`` first, then the
-                # reserved strip, so the stamp cannot be laid over the axes.
-                fig.subplots_adjust(bottom=0.18)
-                fig.text(0.01, 0.012,
-                         cert_grade_stamp(args.cert_grade, cert_worst),
-                         fontsize=6.5, color="#5A5A5A", ha="left", va="bottom")
-            png = args.out_prefix + ".png"
-            fig.savefig(png, dpi=180)
-            _LOGGER.info(f"Wrote {png}")
+            # plot (Agg; no display — matplotlib pre-imported on rank-0 daemon thread)
+            if not args.no_plot:
+                plt = _get_pyplot()
+                fig, ax = plt.subplots(figsize=(6.4, 4.4))
+                for b in range(args.n_eig):
+                    ax.plot(x_path, evs_path[:nQ_path, b] * RY2EV, lw=1.2, color="C0",
+                            alpha=0.9, label=args.vq_mode if b == 0 else None)
+                ticks = x_path[np.asarray(node_idx, dtype=int)]
+                for xpos in ticks:
+                    ax.axvline(xpos, color="k", lw=0.6, alpha=0.3)
+                ax.set_xticks(ticks, labels)
+                ax.set_xlim(x_path[0], x_path[-1])
+                ax.set_ylabel("$E_S(Q)$ (eV)")
+                ax.set_title("Exciton bandstructure (full BSE)" if getattr(args, "full_bse", False)
+                             else "Exciton bandstructure (TDA)")
+                ax.legend(loc="best", fontsize="small")
+                fig.tight_layout()
+                if cert_worst is not None:
+                    # ON THE PICTURE ITSELF.  A .dat header travels with the data and
+                    # a log travels with nobody; the figure is the thing that ends up
+                    # in a talk, and it is the one artefact that must not be able to
+                    # arrive without its grade.  ``tight_layout`` first, then the
+                    # reserved strip, so the stamp cannot be laid over the axes.
+                    fig.subplots_adjust(bottom=0.18)
+                    fig.text(0.01, 0.012,
+                             cert_grade_stamp(args.cert_grade, cert_worst),
+                             fontsize=6.5, color="#5A5A5A", ha="left", va="bottom")
+                png = args.out_prefix + ".png"
+                fig.savefig(png, dpi=180)
+                _LOGGER.info(f"Wrote {png}")
+            else:
+                _LOGGER.info("Skipped plot (--no-plot)")
 
             timers["outputs"] = time.time() - t_out0
             total = time.time() - t_wall
@@ -3091,16 +3239,18 @@ def main(argv=None):
                          f"{100.0*untimed/max(total,1e-9):5.1f}%")
             _LOGGER.info(f"  {'TOTAL':<22s} {total:9.2f}   100.0%")
 
-        stages.result(f"{os.path.basename(args.out_prefix)}.dat and "
-                      f"{os.path.basename(args.out_prefix)}.png written")
+        stages.result(f"{os.path.basename(args.out_prefix)}.dat"
+                      + (" written" if args.no_plot else
+                         f" and {os.path.basename(args.out_prefix)}.png written"))
         stages.end()
         report.emit_lines(exciton_band_results_lines(
             _path_ev, Qpath[:nQ_path], node_idx, node_labels,
             hermiticity=(f"not tested (Davidson; every Q's residual below "
                          f"{float(args.davidson_tol_mev):g} meV)"),
             certificate=_cert_text,
-            files=f"{os.path.basename(args.out_prefix)}.dat (all levels), "
-                  f"{os.path.basename(args.out_prefix)}.png"))
+            files=(f"{os.path.basename(args.out_prefix)}.dat (all levels)"
+                   + ("" if args.no_plot else
+                      f", {os.path.basename(args.out_prefix)}.png"))))
 
         # LEAVE TOGETHER.  Everything above this line inside ``if _rank0`` — the
         # .dat write, matplotlib — is rank-0 only and

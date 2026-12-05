@@ -61,9 +61,17 @@ from .bse_window import (PAD_EPS_GUARD_RY, _copy_mf_header, _generate_kpts_grid,
 log = get_logger(__name__)
 
 
-@lru_cache(maxsize=16)
+from distrib_la import mesh_key as _mesh_key
+
+_BSE_IO_KERNELS: dict = {}
+
+
 def _pad_max_fn(mesh_xy, n_cond: int, n_val: int):
     """Cached sharded max over discarded pad entries on ``(b, nc_pad, nv_pad, nk)``."""
+    key = ("pad_max", _mesh_key(mesh_xy), int(n_cond), int(n_val))
+    fn = _BSE_IO_KERNELS.get(key)
+    if fn is not None:
+        return fn
     import jax
     import jax.numpy as jnp
     from jax.sharding import NamedSharding, PartitionSpec as P
@@ -77,10 +85,39 @@ def _pad_max_fn(mesh_xy, n_cond: int, n_val: int):
         mag = jnp.abs(arr)
         return jnp.max(jnp.where(ic | iv, mag, jnp.zeros((), dtype=mag.dtype)))
 
-    return jax.jit(_pad_max, out_shardings=rep)
+    fn = _BSE_IO_KERNELS[key] = jax.jit(_pad_max, out_shardings=rep)
+    return fn
 
 
-@lru_cache(maxsize=16)
+def _pad_max_pair_fn(mesh_xy, n_cond: int, n_val: int):
+    """Fused sharded pad-max check over resonant ``X`` and coupling ``Y`` (1 sync)."""
+    key = ("pad_max_pair", _mesh_key(mesh_xy), int(n_cond), int(n_val))
+    fn = _BSE_IO_KERNELS.get(key)
+    if fn is not None:
+        return fn
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    nc, nv = int(n_cond), int(n_val)
+    rep = NamedSharding(mesh_xy, P())
+
+    def _pad_max_pair(x_arr, y_arr):
+        ic = jnp.arange(x_arr.shape[1])[None, :, None, None] >= nc
+        iv = jnp.arange(x_arr.shape[2])[None, None, :, None] >= nv
+        mask = ic | iv
+        mx = jnp.abs(x_arr)
+        my = jnp.abs(y_arr)
+        z = jnp.zeros((), dtype=mx.dtype)
+        return jnp.stack((
+            jnp.max(jnp.where(mask, mx, z)),
+            jnp.max(jnp.where(mask, my, z)),
+        ))
+
+    fn = _BSE_IO_KERNELS[key] = jax.jit(_pad_max_pair, out_shardings=rep)
+    return fn
+
+
 def _bgw_slab_fn(mesh_xy, n_val: int, nv_pad: int, negate: bool = False):
     """Convert sharded ``(b, nc_pad, nv_pad, nk)`` to BGW ``(1, b, nk, nc_pad, nv_pad, 1, 2)``.
 
@@ -88,6 +125,10 @@ def _bgw_slab_fn(mesh_xy, n_val: int, nv_pad: int, negate: bool = False):
     order while keeping the trailing pad ``n_val..nv_pad-1`` at the end so
     ``SlabIO.write_slab`` trims it cleanly to ``(1, b, nk, n_cond, n_val, 1, 2)``.
     """
+    key = ("bgw_slab", _mesh_key(mesh_xy), int(n_val), int(nv_pad), bool(negate))
+    fn = _BSE_IO_KERNELS.get(key)
+    if fn is not None:
+        return fn
     import jax
     import jax.numpy as jnp
     from jax.sharding import NamedSharding, PartitionSpec as P
@@ -108,7 +149,35 @@ def _bgw_slab_fn(mesh_xy, n_val: int, nv_pad: int, negate: bool = False):
         re_im = jnp.stack([jnp.real(t), jnp.imag(t)], axis=-1).astype(jnp.float64)
         return re_im[None, :, :, :, :, None, :]
 
-    return jax.jit(_convert, out_shardings=out_sh)
+    fn = _BSE_IO_KERNELS[key] = jax.jit(_convert, out_shardings=out_sh)
+    return fn
+
+
+def _bgw_slab_pair_fn(mesh_xy, n_val: int, nv_pad: int):
+    """Fused ``(+Y, -Y)`` BGW slab conversion in ONE transpose+gather pass."""
+    key = ("bgw_slab_pair", _mesh_key(mesh_xy), int(n_val), int(nv_pad))
+    fn = _BSE_IO_KERNELS.get(key)
+    if fn is not None:
+        return fn
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    perm = np.array(
+        [int(n_val) - 1 - i if i < int(n_val) else i for i in range(int(nv_pad))],
+        dtype=np.int32,
+    )
+    out_sh = NamedSharding(mesh_xy, P(None, None, None, "x", "y", None, None))
+
+    def _convert_pair(arr):
+        t = jnp.transpose(arr, (0, 3, 1, 2))
+        t = jnp.take(t, jnp.asarray(perm), axis=3)
+        pos = jnp.stack([jnp.real(t), jnp.imag(t)], axis=-1).astype(jnp.float64)
+        pos = pos[None, :, :, :, :, None, :]
+        return pos, -pos
+
+    fn = _BSE_IO_KERNELS[key] = jax.jit(_convert_pair, out_shardings=(out_sh, out_sh))
+    return fn
 
 
 def _write_eigenvectors_skeleton(
@@ -295,18 +364,26 @@ def write_eigenvectors_stream(
 
     # Distributed pad-zero preflight (no host gather of eigenvectors).
     if nc_pad > n_cond or nv_pad > n_val:
-        pad_max = _pad_max_fn(mesh, n_cond, n_val)
-        bad_x = float(gather_to_host(pad_max(X_all)))
-        if bad_x > 1e-12:
-            raise ValueError(
-                f"write_eigenvectors_stream: non-zero amplitude in discarded pad of "
-                f"resonant X (max |pad| = {bad_x:.3e} > 1e-12); refusing silent truncation.")
         if Y_all is not None:
-            bad_y = float(gather_to_host(pad_max(Y_all)))
+            bad_x, bad_y = [
+                float(v) for v in np.asarray(
+                    gather_to_host(_pad_max_pair_fn(mesh, n_cond, n_val)(X_all, Y_all)))
+            ]
+            if bad_x > 1e-12:
+                raise ValueError(
+                    f"write_eigenvectors_stream: non-zero amplitude in discarded pad of "
+                    f"resonant X (max |pad| = {bad_x:.3e} > 1e-12); refusing silent truncation.")
             if bad_y > 1e-12:
                 raise ValueError(
                     f"write_eigenvectors_stream: non-zero amplitude in discarded pad of "
                     f"coupling Y (max |pad| = {bad_y:.3e} > 1e-12); refusing silent truncation.")
+        else:
+            pad_max = _pad_max_fn(mesh, n_cond, n_val)
+            bad_x = float(gather_to_host(pad_max(X_all)))
+            if bad_x > 1e-12:
+                raise ValueError(
+                    f"write_eigenvectors_stream: non-zero amplitude in discarded pad of "
+                    f"resonant X (max |pad| = {bad_x:.3e} > 1e-12); refusing silent truncation.")
 
     evals_ev = np.asarray(gather_to_host(eigenvalues), dtype=np.float64).real[:n_write] * ryd2ev
     dip_host = None
@@ -335,7 +412,7 @@ def write_eigenvectors_stream(
     state_chunk = int(tiles.tile_units(max(bytes_per_state, 1), n_write, floor=1))
 
     to_bgw_pos = _bgw_slab_fn(mesh, n_val, nv_pad, negate=False)
-    to_bgw_neg = _bgw_slab_fn(mesh, n_val, nv_pad, negate=True) if Y_all is not None else None
+    to_bgw_pair = _bgw_slab_pair_fn(mesh, n_val, nv_pad) if Y_all is not None else None
 
     with SlabIO(output_file, mode="a", mesh=mesh) as io:
         io.create_dataset("exciton_data/eigenvectors", shape=shape, dtype=np.float64)
@@ -352,8 +429,7 @@ def write_eigenvectors_stream(
             io.write_slab("exciton_data/eigenvectors", x_slab, offset=off)
             if Y_all is not None:
                 io.write_slab("exciton_data/eigenvectors_left", x_slab, offset=off)
-                y_pos = to_bgw_pos(Y_all[s0:s1])
-                y_neg = to_bgw_neg(Y_all[s0:s1])
+                y_pos, y_neg = to_bgw_pair(Y_all[s0:s1])
                 io.write_slab("exciton_data/eigenvectors_deexcitation", y_pos, offset=off)
                 io.write_slab("exciton_data/eigenvectors_deexcitation_left", y_neg, offset=off)
         io.sync_writes()

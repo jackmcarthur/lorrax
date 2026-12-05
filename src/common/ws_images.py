@@ -231,20 +231,66 @@ def pair_ws_embed(X_R, images: dict, fine_grid, *, pos_b=None, pin=None):
                     (fi[..., 0] * fine[1] + fi[..., 1]) * fine[2] + fi[..., 2],
                     0).astype(np.int32)
     n_c = int(np.prod(coarse))
+    n_t = int(images["img"].shape[1])
+    n_fine = int(np.prod(fine))
     Xc = jnp.moveaxis(X_R.reshape(n, m, n_c), -1, 0)
     tol = float(images["tol"])
 
-    def _class(acc, xs):
-        xc, a_c, b_c, v_c, s_c = xs
-        w = pair_ws_weights(pos, a_c, b_c, v_c, tol, pos_b=pos_b, pin=pin,
-                            dtype=X_R.real.dtype)
-        return keep(acc.at[:, :, s_c].add(xc[:, :, None] * w)), None
+    # Batch classes into chunks of up to 16 to cut full-tensor (n, m, n_fine)
+    # scatter read-modify-write traffic by 8-16x while keeping scratch bounded.
+    from runtime import tiles as _tiles
+    item_bytes = int(np.dtype(X_R.dtype).itemsize)
+    real_bytes = int(np.dtype(X_R.real.dtype).itemsize)
+    per_class_bytes = max(1, n * m * n_t * (item_bytes + real_bytes))
+    budget_bytes = max(int(_tiles.TILE_BYTES) // 2, 1 << 20)
+    chunk = max(1, min(16, n_c, budget_bytes // per_class_bytes))
+    n_chunks = (n_c + chunk - 1) // chunk
+    pad_c = n_chunks * chunk - n_c
 
-    acc0 = keep(jnp.zeros((n, m, int(np.prod(fine))), dtype=X_R.dtype))
-    acc, _ = jax.lax.scan(
-        _class, acc0,
-        (Xc, jnp.asarray(images["a"]), jnp.asarray(images["b"]),
-         jnp.asarray(images["valid"]), jnp.asarray(slot)))
+    a_arr = np.asarray(images["a"], dtype=np.float64)
+    b_arr = np.asarray(images["b"], dtype=np.float64)
+    v_arr = np.asarray(images["valid"], dtype=bool)
+    s_arr = slot
+    if pad_c:
+        Xc = jnp.pad(Xc, ((0, pad_c), (0, 0), (0, 0)))
+        a_arr = np.pad(a_arr, ((0, pad_c), (0, 0)))
+        b_arr = np.pad(b_arr, ((0, pad_c), (0, 0), (0, 0)))
+        v_arr = np.pad(v_arr, ((0, pad_c), (0, 0)), constant_values=False)
+        s_arr = np.pad(s_arr, ((0, pad_c), (0, 0)))
+
+    Xc_ch = Xc.reshape(n_chunks, chunk, n, m)
+    a_ch = jnp.asarray(a_arr.reshape(n_chunks, chunk, n_t))
+    b_ch = jnp.asarray(b_arr.reshape(n_chunks, chunk, n_t, 3))
+    v_ch = jnp.asarray(v_arr.reshape(n_chunks, chunk, n_t))
+    s_ch = jnp.asarray(s_arr.reshape(n_chunks, chunk, n_t))
+    same_pos = pos_b is pos
+
+    def _chunk_scatter(acc, xs):
+        xc_b, a_b, b_b, v_b, s_b = xs
+        s_i = jnp.einsum("ni,bti->nbt", pos, b_b)
+        s_j = s_i if same_pos else jnp.einsum("mi,bti->mbt", pos_b, b_b)
+        d2 = a_b[None, None, :, :] + 2.0 * (s_i[:, None, :, :] - s_j[None, :, :, :])
+        if pin is not None:
+            d2 = keep(d2.reshape(n, m, chunk * n_t)).reshape(n, m, chunk, n_t)
+        d2 = jnp.where(v_b[None, None, :, :], d2, jnp.inf)
+        has_any = jnp.any(v_b, axis=-1, keepdims=True)
+        min_d2 = jnp.min(d2, axis=-1, keepdims=True)
+        w_raw = jnp.where(
+            (has_any & v_b)[None, None, :, :],
+            (d2 <= min_d2 + tol).astype(X_R.real.dtype),
+            0.0,
+        )
+        w = w_raw / jnp.maximum(jnp.sum(w_raw, axis=-1, keepdims=True), 1.0)
+        vals = (jnp.moveaxis(xc_b, 0, -1)[:, :, :, None] * w).reshape(n, m, chunk * n_t)
+        if pin is not None:
+            vals = keep(vals)
+        return keep(acc.at[:, :, s_b.reshape(chunk * n_t)].add(vals)), None
+
+    acc0 = keep(jnp.zeros((n, m, n_fine), dtype=X_R.dtype))
+    if n_chunks == 1:
+        acc, _ = _chunk_scatter(acc0, (Xc_ch[0], a_ch[0], b_ch[0], v_ch[0], s_ch[0]))
+    else:
+        acc, _ = jax.lax.scan(_chunk_scatter, acc0, (Xc_ch, a_ch, b_ch, v_ch, s_ch))
     return keep(acc.reshape((n, m) + fine))
 
 

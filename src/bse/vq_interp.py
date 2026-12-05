@@ -100,6 +100,7 @@ import numpy as np
 
 import jax
 import jax.numpy as jnp
+from jax import lax, shard_map
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from common.collectives import (agree_io_error, device_put_process_local,
@@ -1088,8 +1089,11 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
         if nb_lead in _KERNELS:
             return _KERNELS[nb_lead]
         qb2_b, qb3_b = _qb(nb_lead)
-        _KERNELS[nb_lead] = (_make_eigh_batch(qb2_b, qb3_b),
-                             _make_clean_split(qb3_b))
+        _KERNELS[nb_lead] = (
+            _make_eigh_batch(qb2_b, qb3_b),
+            _make_clean_split(qb3_b),
+            _make_fused_eigh_clean_split(qb2_b, qb3_b),
+        )
         return _KERNELS[nb_lead]
 
     def _make_eigh_batch(qb2, qb3):
@@ -1100,9 +1104,12 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
             return lam, R
         return _eigh_batch
 
-    def _clean_split_body(lam, R, ZGq, v_ref, v_lr, idx, qfr_b, mm=None):
+    def _clean_split_body(lam, R, ZGq, v_ref, v_lr, idx, qfr_b, mm=None,
+                          rmu_in=None, gs_in=None):
         # ``mm``: the face GEMM (distrib_la.matmul) of the face route; None, the q owner's
         # whole-matrix einsums.
+        rmu_loc = rmu if rmu_in is None else rmu_in
+        gs_loc = GS_f if gs_in is None else gs_in
         ZGq = jnp.where(jnp.arange(n_mu)[None, :, None] < n_mu_logical, ZGq, 0)
         # S_q = R g_ε(Λ) R^H  (analytic Tikhonov filter of C_q; §12.3)
         g = lam ** 2 / (lam ** 2
@@ -1127,15 +1134,55 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
         zt_ext = jnp.concatenate(
             [zt, jnp.zeros((zt.shape[0], n_mu, 1), zt.dtype)], axis=2)
         ztg = jnp.take_along_axis(zt_ext, idx[:, None, :], axis=2)
-        qG = qfr_b[:, None, :] + GS_f[None, :, :]        # (b, nG, 3)
-        ph = jnp.exp(2j * jnp.pi * jnp.einsum("mi,bgi->bmg", rmu, qG))
+        qG = qfr_b[:, None, :] + gs_loc[None, :, :]        # (b, nG, 3)
+        ph = jnp.exp(2j * jnp.pi * jnp.einsum("mi,bgi->bmg", rmu_loc, qG))
         return S, V_SRc, ph * ztg
 
     def _make_clean_split(qb3):
         def split(*args):
             S, V, F = _clean_split_body(*args)
             return S, q_to_face(V), F
-        return jax.jit(split, out_shardings=(qb3, NamedSharding(mesh_xy,P(None,'x','y')), qb3))
+        return jax.jit(split, out_shardings=(qb3, NamedSharding(mesh_xy, P(None, 'x', 'y')), qb3))
+
+    def _make_fused_eigh_clean_split(qb2, qb3):
+        """Fused ``face_to_q -> shard_map(hermitize + eigh_local + clean_split) -> q_to_face``."""
+        q_sharded = (qb3.spec == P(("x", "y"), None, None)
+                     and qb2.spec == P(("x", "y"), None))
+
+        if q_sharded:
+            def _local_fused(c_loc, zg_loc, v_ref_l, v_lr_l, idx_l, qfr_l,
+                             rmu_l, gs_l):
+                c_h = 0.5 * (c_loc + jnp.conj(jnp.swapaxes(c_loc, -2, -1)))
+                lam, R = eigh_local(c_h)
+                return _clean_split_body(
+                    lam, R, zg_loc, v_ref_l, v_lr_l, idx_l, qfr_l,
+                    mm=None, rmu_in=rmu_l, gs_in=gs_l)
+
+            _sm_fused = shard_map(
+                _local_fused, mesh=mesh_xy,
+                in_specs=(P(("x", "y"), None, None), P(("x", "y"), None, None),
+                          P(("x", "y"), None), P(("x", "y"), None),
+                          P(("x", "y"), None), P(("x", "y"), None),
+                          P(), P()),
+                out_specs=(P(("x", "y"), None, None), P(("x", "y"), None, None),
+                           P(("x", "y"), None, None)),
+                check_vma=False)
+
+            @partial(jax.jit, out_shardings=(qb3, NamedSharding(mesh_xy, P(None, 'x', 'y')), qb3))
+            def _fused(C_raw, ZGq, v_ref, v_lr, idx, qfr_b):
+                C_q = face_to_q(C_raw)
+                S, V, F = _sm_fused(C_q, ZGq, v_ref, v_lr, idx, qfr_b, rmu, GS_f)
+                return S, q_to_face(V), F
+            return _fused
+
+        @partial(jax.jit, out_shardings=(qb3, NamedSharding(mesh_xy, P(None, 'x', 'y')), qb3))
+        def _fused_rep(C_raw, ZGq, v_ref, v_lr, idx, qfr_b):
+            C_q = face_to_q(C_raw)
+            C_h = 0.5 * (C_q + jnp.conj(jnp.swapaxes(C_q, -2, -1)))
+            lam, R = eigh_local(C_h)
+            S, V, F = _clean_split_body(lam, R, ZGq, v_ref, v_lr, idx, qfr_b)
+            return S, q_to_face(V), F
+        return _fused_rep
 
     # The face route (a mesh backup at every whole-matrix site): a
     # chunk whose q count does not divide the mesh (the q-batched layout degrades to
@@ -1165,12 +1212,13 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
                                                           sharding=NamedSharding(mesh_xy, spec))
 
                 def owners(c, zg, *t):
-                    eigh, split = _kernels(nb)
+                    _eigh, split, fused = _kernels(nb)
                     native = eigh_plan.is_native and distrib_la_batched_route == "auto"
+                    if native:
+                        return fused(c, zg, *t)
                     herm = 0.5 * (c + jnp.conj(transpose_xy(c, mesh_xy)))
-                    lam, R = eigh(herm) if native else eigh_plan.batched(herm)
-                    if not native:
-                        R = face_to_q(R)
+                    lam, R = eigh_plan.batched(herm)
+                    R = face_to_q(R)
                     return split(lam, R, zg, *t)
 
                 def tiles(c, zg, *t):
@@ -1296,48 +1344,56 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
                 V_dev_chunks.append(V_b)
             save_fit_columns(sl, F_b)
             continue
-        (_eigh_batch, _clean_split) = _kernels(nb_lead)
+        (_eigh_batch, _clean_split, _fused_eigh_clean_split) = _kernels(nb_lead)
         qb2, qb3 = _qb(nb_lead)
+        from runtime.aot_memory import compiled_price
         if (eigh_plan.is_native
                 and distrib_la_batched_route == "auto"):
-            lam, R = _eigh_batch(C_herm(sl))
+            c_in = C_q[sl]
+            if not isinstance(c_in, jax.Array):
+                c_in = device_put_process_local(np.asarray(c_in), face3)
+            operands = (
+                c_in,
+                zx["ZG"].read_q_slab(sl.start, nb_lead, sharding=qb3),
+                device_put_process_local(v_ref_all[sl], qb2),
+                device_put_process_local(v_lr_all[sl], qb2),
+                device_put_process_local(idx_all[sl], qb2),
+                device_put_process_local(zx["qfr"][sl], qb2))
+            sig = ("fused", nb_lead, tuple((a.shape, a.dtype, a.sharding) for a in operands))
+            hit = _clean_split_cache.get(sig)
+            if hit is None:
+                executable = _fused_eigh_clean_split.lower(*operands).compile()
+                price = compiled_price(compiled=executable, ranks=ndev, face=True,
+                                       source='VQ fused q-owner eigh+cleaning+face output')
+                _clean_split_cache[sig] = (executable, price)
+            else:
+                executable, price = hit
+            memory.admit('BSE V(q) cleaned chunk', (('staged matrix faces', price),),
+                         memory.room(bucketed=False))
+            S_b, V_b, F_b = executable(*operands)
         else:
-            # Explicit distributed-FFI request.  ``plan.batched`` is the
-            # per-q loop + stack this used to spell out, plus the operand
-            # reshard to the FFI's P(None,'x','y') contract — one call, and
-            # the only thing that changes if a backend ever grows a real
-            # batched eigh is which branch inside the plan runs.  The same
-            # batched post-eigh pipeline follows either way (single source
-            # for the math).
+            # Explicit distributed-FFI request.
             lam, R = eigh_plan.batched(C_herm(sl))
             R = face_to_q(R)
-        # Process-local placement of the host chunks (scorecard AA.1) —
-        # same file / same host tables on every rank, so plain
-        # ``device_put``'s hidden assert_equal all-gather (5 × per chunk)
-        # verifies a tautology.  LORRAX_CHECK_REPLICA=1 re-arms it.
-        #
-        # ζ is read directly into its distributed q-owner layout. A supplied
-        # production mesh requires SlabIO; there is no full-q host fallback.
-        operands = (
-            lam, R,
-            zx["ZG"].read_q_slab(sl.start, nb_lead, sharding=qb3),
-            device_put_process_local(v_ref_all[sl], qb2),
-            device_put_process_local(v_lr_all[sl], qb2),
-            device_put_process_local(idx_all[sl], qb2),
-            device_put_process_local(zx["qfr"][sl], qb2))
-        from runtime.aot_memory import compiled_price
-        sig = (nb_lead, tuple((a.shape, a.dtype, a.sharding) for a in operands))
-        hit = _clean_split_cache.get(sig)
-        if hit is None:
-            executable = _clean_split.lower(*operands).compile()
-            price = compiled_price(compiled=executable, ranks=ndev, face=True,
-                                   source='VQ q-owner cleaning and face output')
-            _clean_split_cache[sig] = (executable, price)
-        else:
-            executable, price = hit
-        memory.admit('BSE V(q) cleaned chunk', (('staged matrix faces', price),),
-                     memory.room(bucketed=False))
-        S_b, V_b, F_b = executable(*operands)
+            operands = (
+                lam, R,
+                zx["ZG"].read_q_slab(sl.start, nb_lead, sharding=qb3),
+                device_put_process_local(v_ref_all[sl], qb2),
+                device_put_process_local(v_lr_all[sl], qb2),
+                device_put_process_local(idx_all[sl], qb2),
+                device_put_process_local(zx["qfr"][sl], qb2))
+            sig = (nb_lead, tuple((a.shape, a.dtype, a.sharding) for a in operands))
+            hit = _clean_split_cache.get(sig)
+            if hit is None:
+                executable = _clean_split.lower(*operands).compile()
+                price = compiled_price(compiled=executable, ranks=ndev, face=True,
+                                       source='VQ q-owner cleaning and face output')
+                _clean_split_cache[sig] = (executable, price)
+            else:
+                executable, price = hit
+            memory.admit('BSE V(q) cleaned chunk', (('staged matrix faces', price),),
+                         memory.room(bucketed=False))
+            S_b, V_b, F_b = executable(*operands)
         # ``_to_host``, not device_get: S_b/V_b/F_b are q-sharded qb3 across
         # the whole mesh, so at P>1 their shards span other processes.  This
         # is the deterministic loop ``_to_host``'s docstring relies on.
@@ -2425,7 +2481,8 @@ def refit_prepare(input_file: str, mesh_xy: Mesh, zx, log_fn=log.debug,
         params, override=distrib_la_batched_route)
     (wfn, sym, meta, _, basis, enk_sigma) = initialize_wfns(
         input_file, params, log_fn, mesh_xy=mesh_xy,
-        n_guard_bands=n_guard, centroid_subset_idx=keep_idx)
+        n_guard_bands=n_guard, centroid_subset_idx=keep_idx,
+        basis_path="auto")
     ctilde, B_at_mu = basis.ctilde, basis.basis_at_nodes
     nk, nb_wide, rank = (int(ctilde.shape[0]), int(ctilde.shape[1]),
                          int(ctilde.shape[2]))
@@ -2812,6 +2869,58 @@ def _refit_chunk_kernels(nk, nb, ns, n_mu, rank, n_band, r_carrier):
     return out
 
 
+_REFIT_BATCHED_Z_KERNELS: dict = {}
+
+
+def _refit_batched_z_kernel(nk: int, nb: int, ns: int, n_mu: int, rank: int,
+                            n_band: int, r_carrier: int, stored: bool):
+    """Fused + Q-batched ``_psi_m + _z_part`` kernel (1 dispatch across all ``b_q``).
+
+    Maps over the ``b_q`` axis inside ONE JIT via ``lax.map`` so ``basis_chunk``
+    and ``psi_n`` stay loop-invariant, ``pm`` is fused directly into ``rho``
+    without returning to Python, and peak memory remains bounded to 1 Q-point.
+    """
+    key = (int(nk), int(nb), int(ns), int(n_mu), int(rank),
+           int(n_band), int(r_carrier), bool(stored))
+    hit = _REFIT_BATCHED_Z_KERNELS.get(key)
+    if hit is not None:
+        return hit
+
+    if stored:
+        @jax.jit
+        def _batched_stored(kqs_stack, psi_zeta_stored, psi_n, X4_stack):
+            pn = psi_n.reshape(nk, n_band, ns, r_carrier)
+
+            def _one(xs):
+                kqs_j, X_part = xs
+                pm = psi_zeta_stored[kqs_j]
+                rho = jnp.einsum("kmsr,knsr->kmnr", jnp.conj(pm), pn, optimize=True)
+                return (jnp.conj(X_part).reshape(nk * nb * n_band, n_mu).T
+                        @ rho.reshape(nk * nb * n_band, r_carrier))
+
+            return lax.map(_one, (kqs_stack, X4_stack))
+
+        _REFIT_BATCHED_Z_KERNELS[key] = _batched_stored
+        return _batched_stored
+
+    @jax.jit
+    def _batched_ht(c_m_stack, basis_chunk, psi_n, X4_stack):
+        basis_3d = basis_chunk.reshape(rank, ns, r_carrier)
+        pn = psi_n.reshape(nk, n_band, ns, r_carrier)
+
+        def _one(xs):
+            c_m_j, X_part = xs
+            pm = jnp.einsum("kam,asr->kmsr", c_m_j, basis_3d, optimize=True)
+            rho = jnp.einsum("kmsr,knsr->kmnr", jnp.conj(pm), pn, optimize=True)
+            return (jnp.conj(X_part).reshape(nk * nb * n_band, n_mu).T
+                    @ rho.reshape(nk * nb * n_band, r_carrier))
+
+        return lax.map(_one, (c_m_stack, X4_stack))
+
+    _REFIT_BATCHED_Z_KERNELS[key] = _batched_ht
+    return _batched_ht
+
+
 def _pad_refit_zeta_for_gflat(zeta, *, n_mu_padded: int, mesh_xy: Mesh):
     """Zero-pad and place one logical ζ slab in the producer's μ layout."""
     n_mu, r_len = (int(v) for v in zeta.shape)
@@ -2946,13 +3055,16 @@ def refit_vq_batch(zx, rst, q_tile_list, mesh_xy: Mesh, log_fn=log.debug,
         qw_batch = qw_uniq[b0:b1]
 
         if m_leg == "stored":
-            kqs_batch = [
+            kqs_batch_np = np.stack([
                 np.array([int(rst["sym"].find_qpoint_index(k_frac - qw_batch[j]))
-                          for k_frac in rst["k_frac"]], dtype=np.int64)
+                          for k_frac in rst["k_frac"]], dtype=np.int32)
                 for j in range(b_q)
-            ]
-            psi_m_batch = [psi_dev[kqs_batch[j]] for j in range(b_q)]
-            c_m_batch = [None] * b_q
+            ], axis=0)
+            kqs_stack_dev = device_put_process_local(kqs_batch_np, rep)
+            psi_m_all = jnp.take(psi_dev, kqs_stack_dev, axis=0)
+            psi_m_batch = [psi_m_all[j] for j in range(b_q)]
+            c_m_stack = None
+            del psi_m_all
         else:
             from bandstructure.bse_setup import compute_wfns_fi
             qm_all = (rst["k_frac"][None, :, :] - qw_batch[:, None, :]).reshape(-1, 3)
@@ -2964,14 +3076,13 @@ def refit_vq_batch(zx, rst, q_tile_list, mesh_xy: Mesh, log_fn=log.debug,
                 return_coeffs=True, n_mu_out=n_mu)
             psi_u = jnp.asarray(bundle.psi_rmu_Y)
             c_u = jnp.asarray(bundle.coeffs_fi)
-            qm_inv_mat = qm_inv.reshape(b_q, nk)
-            psi_m_batch, c_m_batch = [], []
-            for j in range(b_q):
-                idx_dev = device_put_process_local(qm_inv_mat[j], rep)
-                psi_m_batch.append(jnp.take(psi_u, idx_dev, axis=0))
-                c_m_batch.append(jnp.take(c_u, idx_dev, axis=0))
-            del bundle, psi_u, c_u
-            kqs_batch = [None] * b_q
+            qm_inv_dev = device_put_process_local(
+                qm_inv.reshape(b_q, nk).astype(np.int32), rep)
+            psi_m_all = jnp.take(psi_u, qm_inv_dev, axis=0)
+            c_m_stack = jnp.take(c_u, qm_inv_dev, axis=0)
+            psi_m_batch = [psi_m_all[j] for j in range(b_q)]
+            del bundle, psi_u, c_u, psi_m_all, qm_inv_dev
+            kqs_stack_dev = None
 
         X4_batch, B_batch, sphere_idx_batch, gflat_batch = [], [], [], []
         for j in range(b_q):
@@ -2986,6 +3097,8 @@ def refit_vq_batch(zx, rst, q_tile_list, mesh_xy: Mesh, log_fn=log.debug,
                 (1, n_mu_padded, int(GS_j.shape[1])), jnp.complex128,
                 device=gflat_sh))
         del psi_m_batch
+        X4_stack = jnp.stack(X4_batch, axis=0)
+        del X4_batch
 
         # Inverted outer loop: ONE coarse-WFN r-chunk FFT sweep serves all b_q tiles.
         receipt = {} if not np.isfinite(rst["galerkin_rel"]) else None
@@ -2998,24 +3111,25 @@ def refit_vq_batch(zx, rst, q_tile_list, mesh_xy: Mesh, log_fn=log.debug,
             psi_zeta_stored = (
                 jnp.concatenate(tuple(p for _, p in psi_parts), axis=1)
                 if m_leg == "stored" else None)
-            psi_m_fn = (
-                None if m_leg == "stored"
-                else _refit_chunk_kernels(nk, nb, ns, n_mu, rank, 1, r_carrier)[0])
-            for j in range(b_q):
+            Z_acc_stack = None
+            for (b_lo, b_hi), psi_n in psi_parts:
+                n0, n1 = int(b_lo) - zeta_b0, int(b_hi) - zeta_b0
+                z_batch_fn = _refit_batched_z_kernel(
+                    nk, nb, ns, n_mu, rank, n1 - n0, r_carrier,
+                    stored=(m_leg == "stored"))
                 if m_leg == "stored":
-                    pm = psi_zeta_stored[jnp.asarray(kqs_batch[j])]
+                    contrib = z_batch_fn(
+                        kqs_stack_dev, psi_zeta_stored, psi_n,
+                        X4_stack[:, :, :, n0:n1])
                 else:
-                    pm = psi_m_fn(c_m_batch[j], basis_chunk)
-                Z_acc = None
-                for (b_lo, b_hi), psi_n in psi_parts:
-                    n0, n1 = int(b_lo) - zeta_b0, int(b_hi) - zeta_b0
-                    _, z_part = _refit_chunk_kernels(
-                        nk, nb, ns, n_mu, rank, n1 - n0, r_carrier)
-                    contrib = z_part(pm, psi_n, X4_batch[j][:, :, n0:n1])
-                    Z_acc = contrib if Z_acc is None else Z_acc + contrib
-                if Z_acc is None:
-                    raise RuntimeError("refit_vq_batch: empty ζ-window WFN slab")
-                zeta_chunk = apply_zeta(B_batch[j], Z_acc)[0, :, :logical_r]
+                    contrib = z_batch_fn(
+                        c_m_stack, basis_chunk, psi_n,
+                        X4_stack[:, :, :, n0:n1])
+                Z_acc_stack = contrib if Z_acc_stack is None else Z_acc_stack + contrib
+            if Z_acc_stack is None:
+                raise RuntimeError("refit_vq_batch: empty ζ-window WFN slab")
+            for j in range(b_q):
+                zeta_chunk = apply_zeta(B_batch[j], Z_acc_stack[j])[0, :, :logical_r]
                 zeta_chunk = _pad_refit_zeta_for_gflat(
                     zeta_chunk, n_mu_padded=n_mu_padded, mesh_xy=mesh_xy)
                 gflat_batch[j] = accumulate_rchunk_to_gflat(
@@ -3023,8 +3137,8 @@ def refit_vq_batch(zx, rst, q_tile_list, mesh_xy: Mesh, log_fn=log.debug,
                     fft_grid=(zx["nx"], zx["ny"], zx["nz"]), r0=r0,
                     sphere_idx=sphere_idx_batch[j], qvec_frac=qw_batch[j:j + 1],
                     norm="backward")
-                del pm, Z_acc, zeta_chunk
-            del basis_chunk, psi_parts, psi_zeta_stored
+                del zeta_chunk
+            del basis_chunk, psi_parts, psi_zeta_stored, Z_acc_stack
 
         if receipt:
             rst["galerkin_rel"], rst["galerkin_rel_zeta"] = (
@@ -3040,7 +3154,7 @@ def refit_vq_batch(zx, rst, q_tile_list, mesh_xy: Mesh, log_fn=log.debug,
             V_uniq[b0 + j] = coulomb_gram_gflat(
                 gflat_batch[j], v_j, mesh_xy=mesh_xy,
                 n_mu_logical=n_mu_logical, n_mu_out=n_mu_out)
-        del X4_batch, B_batch, c_m_batch, gflat_batch
+        del X4_stack, B_batch, c_m_stack, kqs_stack_dev, gflat_batch
 
     log_fn(f"  [refit-batch] {len(q_raw)} Q ({n_u} unique, q_batch={q_bs}): "
            f"{_time.time() - t0:.1f}s")

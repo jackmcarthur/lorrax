@@ -17,6 +17,7 @@ stored velocity of the WFN's own states (:func:`stored_velocity`) is
 interpolated like any band operator and contracted on the path, and its
 coarse-grid parent rows give the per-cell total (:func:`orbital_totals`).
 """
+import math
 from functools import partial
 
 import jax
@@ -26,11 +27,14 @@ from jax import lax, shard_map
 from jax.sharding import NamedSharding, PartitionSpec as P
 
 from common.collectives import device_put_process_local
-from common.fft_helpers import make_flat_k_ifftn
 from gw.qsgw_head import rotate_velocity_to_qp
 from runtime.padding import pad_axis, padded_axis
 from distrib_la import eigh_local, mesh_key as _mesh_key
-from .fh_interp import _cached as _cached_kernel
+from .fh_interp import (
+    _cached as _cached_kernel,
+    _make_flat_k_ifftn_fast,
+    _newton_inv_masked,
+)
 
 PAULI = np.array([[[0, 1], [1, 0]],
                   [[0, -1j], [1j, 0]],
@@ -303,24 +307,119 @@ def orbital_totals(parents, energies, sym, *, nelec, width_ry, deps_tol_ry):
     return float(mu), weights @ E[:, -1], weights @ np.asarray(m_k) @ projector.T
 
 
+def _unfold_polar_component_2d_kernel(mesh):
+    """On-device 2D-sharded polar time-odd unfold for ONE Cartesian component.
+
+    Consumes IBZ parents ``(n_parent, 3, nb_pad, nb_pad)`` at
+    ``P(None, None, 'x', 'y')`` and emits ONE component
+    ``(1, nk_full, nb_pad, nb_pad)`` at ``P(None, None, 'x', 'y')`` with zero
+    host or GPU ``(3, nk_full, nb, nb)`` replication.
+    """
+    def _build():
+        sh_2d = NamedSharding(mesh, P(None, None, "x", "y"))
+
+        def _local_unfold(p_loc, irr_l, trs_l, rot_a):
+            out_k = (rot_a[:, 0, None, None] * p_loc[irr_l, 0]
+                     + rot_a[:, 1, None, None] * p_loc[irr_l, 1]
+                     + rot_a[:, 2, None, None] * p_loc[irr_l, 2])
+            out_k = jnp.where(trs_l[:, None, None], jnp.conj(out_k), out_k)
+            return out_k[None, ...]
+
+        sm = shard_map(
+            _local_unfold, mesh=mesh,
+            in_specs=(P(None, None, "x", "y"), P(), P(), P()),
+            out_specs=P(None, None, "x", "y"), check_vma=False)
+
+        @partial(jax.jit, out_shardings=sh_2d)
+        def _run(p_2d, irr_d, trs_d, rot_a):
+            return sm(p_2d, irr_d, trs_d, rot_a)
+        return _run
+
+    return _cached_kernel(("unfold_polar_comp_2d", _mesh_key(mesh)), _build)
+
+
+def _pad_parents_2d_kernel(mesh, nb_pad: int):
+    """Pad trailing band axes of device ``parents`` to ``nb_pad`` on ``P(None,None,'x','y')``."""
+    def _build():
+        sh_2d = NamedSharding(mesh, P(None, None, "x", "y"))
+
+        @partial(jax.jit, out_shardings=sh_2d)
+        def _pad(p_win):
+            pad_n = nb_pad - int(p_win.shape[-1])
+            if pad_n > 0:
+                p_win = jnp.pad(p_win, ((0, 0), (0, 0), (0, pad_n), (0, pad_n)))
+            return p_win
+        return _pad
+
+    return _cached_kernel(("pad_parents_2d", _mesh_key(mesh), int(nb_pad)), _build)
+
+
 def path_orbital_moments(parents, sym, window, source_coefficients,
                          path_coefficients, kpath, kgrid, mesh, energies,
                          deps_tol_ry, *, B_at_mu):
     """Wavepacket moments ``(q, 3, band)`` mu_B of the path states.
 
-    The ``window`` of the parent velocity, unfolded by the polar time-odd
-    action (replicated, 48 nk nb^2 B), is interpolated like every band
-    operator and contracted with the path ``energies`` (Ry).
+    Streams one Cartesian velocity component at a time 2D-sharded on
+    ``P(None, None, 'x', 'y')`` from the IBZ parent window directly into
+    :func:`interpolate_band_operator`, never materializing a replicated
+    ``(3, nk_full, nb, nb)`` tensor on host or device.
     """
-    from common.collectives import device_put_process_local, gather_to_host
+    from common.collectives import gather_to_host
     from psp.orbital_response import orbital_moments
-    from symmetry_maps import unfold_file_wedge_polar_matrix
-    velocity = device_put_process_local(np.moveaxis(
-        unfold_file_wedge_polar_matrix(sym, parents[:, :, window, window]),
-        1, 0), NamedSharding(mesh, P()))
-    v_path = gather_to_host(interpolate_band_operator(
-        velocity, source_coefficients, path_coefficients, np.asarray(kpath),
-        kgrid, mesh, B_at_mu=B_at_mu))[:len(energies)]
+    from symmetry_maps import star_tables_of
+
+    p_win = parents[:, :, window, window]
+    n_rows = int(p_win.shape[0])
+    if n_rows != int(sym.nk_red):
+        raise ValueError(
+            f"path_orbital_moments: parents has {n_rows} rows but "
+            f"sym.nk_red = {int(sym.nk_red)}.")
+    irr, sym_rows, n_sym_spatial = star_tables_of(sym)
+    nk_tot = int(sym.nk_tot)
+    if sym_rows.shape != (nk_tot,):
+        raise ValueError(
+            f"path_orbital_moments: sym.sym_idx_k has shape {sym_rows.shape}, "
+            f"expected ({nk_tot},).")
+    rotations = np.asarray(sym.cartesian_action(
+        sym_rows, axial=False, time_odd=True), dtype=np.float64)
+    if rotations.shape != (nk_tot, 3, 3):
+        raise ValueError(
+            f"path_orbital_moments: invalid Cartesian actions shape {rotations.shape}.")
+    trs = (sym_rows >= int(n_sym_spatial))
+
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    p_lcm = math.lcm(px, py)
+    nb_win = int(p_win.shape[-1])
+    nb_pad = -(-nb_win // p_lcm) * p_lcm
+    sh_2d = NamedSharding(mesh, P(None, None, "x", "y"))
+    rep = NamedSharding(mesh, P())
+    if isinstance(p_win, jax.Array):
+        p_win_2d = _pad_parents_2d_kernel(mesh, nb_pad)(p_win)
+    else:
+        p_np = np.asarray(p_win, dtype=np.complex128)
+        if nb_pad > nb_win:
+            p_np = np.pad(p_np, ((0, 0), (0, 0), (0, nb_pad - nb_win),
+                                 (0, nb_pad - nb_win)))
+        p_win_2d = device_put_process_local(p_np, sh_2d)
+        del p_np
+
+    irr_dev = device_put_process_local(irr, rep)
+    trs_dev = device_put_process_local(trs, rep)
+    unfold_fn = _unfold_polar_component_2d_kernel(mesh)
+    kpath_np = np.asarray(kpath)
+    n_q_ret = len(energies)
+    v_parts = []
+    for a in range(3):
+        rot_a = device_put_process_local(rotations[:, a, :], rep)
+        v_a = unfold_fn(p_win_2d, irr_dev, trs_dev, rot_a)
+        vp_a = interpolate_band_operator(
+            v_a, source_coefficients, path_coefficients, kpath_np,
+            kgrid, mesh, B_at_mu=B_at_mu)
+        v_a.delete()
+        v_parts.append(np.asarray(gather_to_host(vp_a))[:n_q_ret])
+        vp_a.delete()
+    p_win_2d.delete()
+    v_path = np.concatenate(v_parts, axis=1)
     return np.asarray(orbital_moments(v_path, energies,
                                       deps_tol_ry=deps_tol_ry)[0])
 
@@ -329,7 +428,7 @@ def _operator_R_ifft_kernel(mesh, kgrid):
     kgrid_t = tuple(int(v) for v in kgrid)
 
     def _build():
-        inverse = make_flat_k_ifftn(
+        inverse = _make_flat_k_ifftn_fast(
             mesh, kgrid_t, P(None, None, None, None, "x", "y"), norm="backward")
 
         @partial(jax.jit, out_shardings=NamedSharding(mesh, P(None, "x", "y")))
@@ -344,7 +443,7 @@ def _operator_R_batch_ifft_kernel(mesh, kgrid):
     kgrid_t = tuple(int(v) for v in kgrid)
 
     def _build():
-        inverse = make_flat_k_ifftn(
+        inverse = _make_flat_k_ifftn_fast(
             mesh, kgrid_t, P(None, None, None, None, "x", "y"), norm="backward")
 
         @partial(jax.jit, out_shardings=NamedSharding(mesh, P(None, None, "x", "y")))
@@ -603,22 +702,49 @@ def grid_moments(fH_R, f_params, operator_R_builders, kgrid, grid,
 
     def _solve_program(route):
         p_idx = jnp.arange(carrier, dtype=jnp.int32) % n_plane
+        axes = tuple(mesh.axis_names)
+        q_mat_sh = NamedSharding(mesh, P(("x", "y"), None, None))
+
+        if route == "q-batched":
+            def _local_plane_solve(fH_q_l, x0_l, fp_l):
+                fH_q_h = 0.5 * (fH_q_l + jnp.swapaxes(fH_q_l, -1, -2).conj())
+                values, vectors, steps_l, block_res_l = top_block_eigh(
+                    fH_q_h, x0_l, (0, n_states))
+                energies, res_l = _newton_inv_masked(
+                    fp_l[0], fp_l[1], fp_l[2], values[:, :n_states].real)
+                steps_g = lax.pmax(steps_l, axis_name=axes)
+                res_pair = lax.pmax(jnp.stack((res_l, block_res_l)), axis_name=axes)
+                return (energies, vectors[:, :, :n_states],
+                        res_pair[0], steps_g, res_pair[1])
+
+            _sharded_plane = shard_map(
+                _local_plane_solve, mesh=mesh,
+                in_specs=(P(("x", "y"), None, None), P(("x", "y"), None, None), P()),
+                out_specs=(P(("x", "y"), None), P(("x", "y"), None, None),
+                           P(), P(), P()),
+                check_vma=False)
+
+            @partial(jax.jit, out_shardings=(plane_q, plane_v, rep, rep, rep))
+            def _solve_q(box_in, ctilde_in, columns_in, Qz_in, iz_in, fp):
+                def one_plane(_, xs):
+                    qz, iz = xs
+                    x0 = jax.lax.with_sharding_constraint(
+                        coarse_start_block(ctilde_in, kgrid, qz, columns_in),
+                        q_mat_sh)
+                    fH_q_raw = node_fourier_grid(
+                        box_in, grid_plan, table, mesh, route="q-batched",
+                        hermitian=False, iz_slice=iz, iz_pad_to=carrier)
+                    return None, _sharded_plane(fH_q_raw, x0, fp)
+
+                _, (E, V, res, steps, block_res) = jax.lax.scan(
+                    one_plane, None, (Qz_in, iz_in), unroll=1)
+                return E, V, jnp.max(res), jnp.max(steps), jnp.max(block_res)
+            return _solve_q
 
         @partial(jax.jit, out_shardings=(plane_q, plane_v, rep, rep, rep))
         def _solve(box_in, ctilde_in, columns_in, Qz_in, iz_in, fp):
             def one_plane(_, xs):
                 qz, iz = xs
-                if route == "q-batched":
-                    x0 = coarse_start_block(ctilde_in, kgrid, qz, columns_in)
-                    fH_q = node_fourier_grid(
-                        box_in, grid_plan, table, mesh, route="q-batched",
-                        iz_slice=iz, iz_pad_to=carrier)
-                    values, vectors, steps, block_res = top_block_eigh(
-                        fH_q, x0, (0, n_states))
-                    energies, residual = newton_inv(
-                        fp[0], fp[1], fp[2], values[:, :n_states].real)
-                    return None, (energies, vectors[:, :, :n_states], residual,
-                                  steps, block_res)
 
                 def one_q(q_one, q_idx):
                     x0 = coarse_start_block(ctilde_in, kgrid, q_one, columns_in)
@@ -642,13 +768,18 @@ def grid_moments(fH_R, f_params, operator_R_builders, kgrid, grid,
 
     columns = device_put_process_local(start_columns(
         rank, int(ctilde.shape[1])), rep)
+    analytic_plane_bytes = (
+        float(carrier // max(int(mesh.size), 1)) * 16.0
+        * (4.0 * float(rank) * float(rank)
+           + 4.0 * float(rank) * float(int(ctilde.shape[1]) + 32)))
     route, _solve = admit_node_route(
         f"moment grid fH(q) WS-FFT top block ({rank}^2)", _solve_program,
         (box_fH, ctilde, columns, Qz, iz_arr, f_params_dev), rank=rank,
         mesh_xy=mesh,
         cache_key=("grid_moments_solve_wsfft", _mesh_key(mesh),
                    tuple(int(v) for v in kgrid), grid_plan["cache_key"],
-                   int(n_states)))
+                   int(n_states)),
+        analytic_bytes=analytic_plane_bytes)
 
     E, V, residual, steps, block_res = _solve(
         box_fH, ctilde, columns, Qz, iz_arr, f_params_dev)
