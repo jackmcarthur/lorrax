@@ -32,8 +32,11 @@ DESCENT_OVERHEAD = 1.3          # NiO, 4224 points: 36.4 GB measured over 29 GB 
 #: ``GROW_SLACK`` times the J_v of the tolerance, at most ``GROW_ROUNDS`` times, each by the ratio of the
 #: phase-space floors at the two residuals, kept between ``GROW_STEP``.  The map J_v(eps) held on every class
 #: measured, also where the count did not (cells with deep kept shells: HfO2, LaAlO3, CsAu, MoS2, 1.05 to 1.74
-#: times short at 5 meV); the check costs one evaluation, a growth round one selection and refinement.
-GROW_SLACK, GROW_ROUNDS, GROW_STEP = 1.15, 3, (1.10, 1.50)
+#: times short at 5 meV), and the refinement's J_v is the exact one (exact / refined J_v 1.01 to 1.16 on seven sets,
+#: Si on 3x3x3 and the MoS2 slab among them).  The check costs one evaluation, a growth round one selection and
+#: refinement.  The floor ratio understates the step for hard shells (HfO2 with 4f: 1.18, 1.10, 1.10 per round, still
+#: 8.5 meV after three), hence at least 1.15 per round and five rounds.
+GROW_SLACK, GROW_ROUNDS, GROW_STEP = 1.15, 5, (1.15, 1.60)
 
 
 def _refuse(name: str, got: str, want: str, why: str, fix: str):
@@ -242,21 +245,19 @@ def _probe_sphere(fft_grid):
     return np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1).reshape(-1, 3)
 
 
-def grow_to_tolerance(args, rule, densities, wfn, sym, receipt, n_written, row, *, place, refine, sys_dim=3):
+def grow_to_tolerance(args, rule, densities, wfn, sym, receipt, n_written, row, *, place, refine):
     """``n_centroids auto`` with the refinement: grow the set while the refinement's J_v exceeds ``GROW_SLACK``
-    times the tolerance's J_v (``rule.residual``).  Bulk cells only (``sys_dim`` 3): for the slab kernel the map is
-    about ten times conservative in J (WSe2 met 1.15 meV at 2.4 times the target), so a slab is checked and kept.  Each round places the density start at ``N`` times the ratio
+    times the tolerance's J_v (``rule.residual``), bulk and slab alike (a MoS2 monolayer kept at 3.2 times its target
+    residual gave 8.3 meV).  Each round places the density start at ``N`` times the ratio
     of the phase-space floors at the two residuals (kept within ``GROW_STEP``) and refines it.  Returns the last
     refined namespace (``rows``, ``lattice``, ``receipt``, with ``grown_from`` and ``rounds`` in the receipt), or
     ``None`` when the first set already meets the tolerance."""
     from .count_rule import phase_space_floor
     target = float(rule.residual)
     j_v = float(receipt.get("j_v_end", 0.0))
-    if not densities or j_v <= GROW_SLACK * target or int(sys_dim) != 3:
+    if not densities or j_v <= GROW_SLACK * target:
         row("count check", f"J_v {j_v:.2e} after the refinement; {target:.2e} needed for "
-                           f"{rule.tolerance_mev:g} meV: kept"
-                           + ("" if j_v <= GROW_SLACK * target or int(sys_dim) == 3 else
-                              " (slab: the map is conservative for the slab kernel)"))
+                           f"{rule.tolerance_mev:g} meV: kept")
         return None
     n0, n_now, best, rounds = int(n_written), int(n_written), None, 0
     while j_v > GROW_SLACK * target and rounds < GROW_ROUNDS:

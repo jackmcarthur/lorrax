@@ -113,8 +113,8 @@ def test_a_step_that_merges_points_is_refused_not_fatal():
 
 def test_auto_count_grows_until_the_tolerances_residual():
     """``n_centroids auto`` with the refinement: a set whose refined J_v already meets the tolerance's J_v (within
-    the slack) is kept; a set 6 times short grows, each step between 1.1 and 1.5 times, until its J_v meets it or
-    the rounds run out (cells with deep kept shells were 1.05 to 1.74 times short of the count)."""
+    the slack) is kept; a set 6 times short grows, each step within GROW_STEP, until its J_v meets it or the rounds
+    run out (cells with deep kept shells were 1.05 to 1.74 times short of the count)."""
     from centroid.refine_stage import GROW_ROUNDS, GROW_SLACK, GROW_STEP, grow_to_tolerance
     rule = SimpleNamespace(residual=1e-5, L=16.0, B=52.0, n_atoms=2, tolerance_mev=5.0)
     dens = {"left": np.ones((12, 12, 12)), "right": np.ones((12, 12, 12))}
@@ -139,7 +139,3 @@ def test_auto_count_grows_until_the_tolerances_residual():
     steps = [b / a for a, b in zip([272] + placed[:-1], placed)]
     assert all(GROW_STEP[0] - 0.01 <= s <= GROW_STEP[1] + 0.01 for s in steps)
     assert got.receipt["j_v_end"] <= GROW_SLACK * rule.residual
-    # a slab is checked, not grown: the map is about ten times conservative for the slab kernel (WSe2)
-    assert grow_to_tolerance(None, rule, dens, wfn, None, {"j_v_end": 6e-5}, 272, row,
-                             place=None, refine=None, sys_dim=2) is None
-    assert "slab" in rows[-1][1]
