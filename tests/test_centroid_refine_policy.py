@@ -1,14 +1,22 @@
-"""Host-side policy of the Coulomb refinement (no device): occupations and fractional translations.
+"""Host-side policy of the Coulomb refinement (no device): when it runs, occupations, translations, the descent.
 
-``refine_stage.occupied_count`` takes an occupation within ``OCC_TOL`` (1e-6) of 0 or 1 as empty or filled, as GW's
-insulator test does, and refuses smeared or k-dependent filling; ``refine_stage.exact_translations`` snaps a
+``refine_stage.refine_policy`` decides ``--refine auto`` before the selection is spent: the refinement runs on the
+charge channel of a scalar or spinor GW input file whose Coulomb settings it reproduces, for an insulator on the
+full uniform k grid, when ``device_bytes_estimate`` fits in 85 % of a card; otherwise ``auto`` writes the pool
+selection with the reason, and ``--refine coulomb`` refuses by name.  ``occupied_count`` takes an occupation within
+``OCC_TOL`` (1e-6) of 0 or 1 as empty or filled, as GW's insulator test does; ``exact_translations`` snaps a
 translation the space-group finder accepted (within 1e-6 of a small fraction) to that fraction, because the point
-lattice needs translations to a hundredth of a step (2e-8 at 484000 points).
+lattice needs translations to a hundredth of a step (2e-8 at 484000 points).  ``refine_points`` treats a trial step
+that would merge two points as a step to refuse, not a run to stop.
 """
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
-from centroid.refine_stage import OCC_TOL, exact_translations, occupied_count
+from centroid import refine_stage
+from centroid.refine_stage import (OCC_TOL, device_bytes_estimate, exact_translations, occupied_count,
+                                   refine_policy)
 
 
 def test_occupations_within_gw_tolerance_count_as_filled():
@@ -27,3 +35,77 @@ def test_translations_snapped_to_exact_fractions():
     assert got[0, 0] == 0.5 and got[0, 1] == 1 / 3 and got[1, 0] == 0.25 and got[1, 1] == 0.0
     assert got[0, 2] == 0.123456 and got[1, 2] == 0.75 - 2e-6      # not a small fraction / too far: unchanged
     assert np.array_equal(exact_translations(got), got)
+
+
+def test_memory_estimate_against_the_measured_cases():
+    """NiO, 4224 points on 2 x 2 x 2 k: 36.4 GB measured per card; CrI3 144/1018 on 3 x 3 x 1 at the predicted
+    2185 points fits an 80 GB card; Si on a 20 x 20 x 20 grid does not, at any useful count."""
+    nio = device_bytes_estimate(n_k=8, n_band=606, n_s=2, n_g=3000, n_points=4224, n_q=8, n_probes=16,
+                                n_left=64, n_right=606, n_dev=4)
+    assert 30e9 < nio < 60e9
+    cri3 = device_bytes_estimate(n_k=9, n_band=1018, n_s=2, n_g=76500, n_points=2185, n_q=9, n_probes=16,
+                                 n_left=144, n_right=1018, n_dev=4)
+    assert cri3 < 0.85 * 80e9
+    si = device_bytes_estimate(n_k=8000, n_band=52, n_s=2, n_g=300, n_points=270, n_q=8000, n_probes=16,
+                               n_left=16, n_right=52, n_dev=4)
+    assert si > 80e9
+
+
+def _args(**over):
+    base = dict(density_mode="scalar", refine_probes=16, refine_iterations=60)
+    base.update(over)
+    return SimpleNamespace(**base)
+
+
+def _wfn():
+    return SimpleNamespace(occs=np.repeat([[1.0] * 4 + [0.0] * 8], 8, axis=0), kgrid=(2, 2, 2), shift=(0, 0, 0),
+                           kvecs=lambda k: np.array(list(np.ndindex(2, 2, 2))) / 2.0, nspinor=2, ngkmax=500)
+
+
+def test_auto_decides_and_coulomb_refuses(monkeypatch):
+    mesh = SimpleNamespace(devices=np.zeros(4))
+    windows, box, group = ((0, 8), (0, 12)), (24, 24, 24), (None, None)
+    call = lambda args, deck, n=100, strict=False: refine_policy(args, _wfn(), deck, windows, box, group, n, mesh,
+                                                                  strict=strict)
+    ok, why = call(_args(density_mode="current"), {"sys_dim": 3})
+    assert not ok and "current" in why
+    ok, why = call(_args(), None)
+    assert not ok and "-i" in why
+    ok, why = call(_args(), {"sys_dim": 3, "bispinor": True})
+    assert not ok and "bispinor" in why
+    with pytest.raises(ValueError, match="GATE refine_bispinor"):
+        call(_args(), {"sys_dim": 3, "bispinor": "true"}, strict=True)
+    # the static conditions pass (stubbed: they need the Coulomb service); memory decides
+    monkeypatch.setattr(refine_stage, "preflight", lambda *a, **k: None)
+    monkeypatch.setattr(refine_stage, "_device_limit", lambda deck: 80e9)
+    assert call(_args(), {"sys_dim": 3}) == (True, None)
+    ok, why = call(_args(), {"sys_dim": 3}, n=200000)
+    assert not ok and "GB per card" in why
+    with pytest.raises(ValueError, match="GATE refine_memory"):
+        call(_args(), {"sys_dim": 3}, n=200000, strict=True)
+    # a refusal of the static conditions becomes the reason under auto, and stays a refusal under coulomb
+    def smeared(*a, **k):
+        raise ValueError("GATE refine_occupations: got: k-point 0 with occupations [0.5]; want: x; why: y; fix: z")
+    monkeypatch.setattr(refine_stage, "preflight", smeared)
+    ok, why = call(_args(), {"sys_dim": 3})
+    assert not ok and why.startswith("refine_occupations: got: k-point 0")
+    with pytest.raises(ValueError, match="GATE refine_occupations"):
+        call(_args(), {"sys_dim": 3}, strict=True)
+
+
+def test_a_step_that_merges_points_is_refused_not_fatal():
+    """Two points pulled together (J = their squared distance): every trial that would put them on one lattice row
+    is refused by the line search; the descent ends with two distinct rows and a lower J."""
+    from centroid.refine_descent import refine_points
+    box, fine = (8, 8, 8), (64, 64, 64)
+    rows = np.array([[1, 1, 1], [5, 5, 5]])
+    ident = np.eye(3, dtype=np.int64)[None]
+
+    def pull(r, lattice):
+        u = r / np.asarray(lattice, dtype=np.float64)
+        d = u[0] - u[1]
+        return float(d @ d) + 1e-3, np.stack([2 * d, -2 * d])
+
+    res = refine_points(pull, rows, box, ident, np.zeros((1, 3)), np.eye(3) * 6.0, fine_lattice=fine,
+                        max_iters=60, stop=(5, 0.03), accept_cap=True)
+    assert len(np.unique(res.rows, axis=0)) == 2 and res.value < res.value_start

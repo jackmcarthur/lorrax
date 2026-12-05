@@ -33,7 +33,7 @@ def validate_mode_policy(args) -> None:
         raise ValueError("--semicore-bands must be >= 0")
     start = getattr(args, "start", "auto")
     starts = int(getattr(args, "starts", 0))
-    refined = getattr(args, "refine", "none") == "coulomb"
+    refined = getattr(args, "refine", "none") in ("coulomb", "auto")
     if start == "density" and args.density_mode == "current":
         raise ValueError(
             "--start density places points on the occupied charge density; "
@@ -43,7 +43,7 @@ def validate_mode_policy(args) -> None:
     if starts > 1 and not (refined and start != "pool"):
         raise ValueError(
             "--starts compares starts by the J of their refinement; it needs "
-            "--refine coulomb with the density start")
+            "--refine coulomb or auto with the density start")
     if args.n_centroids == AUTO_COUNT:
         if args.density_mode == "current":
             raise ValueError(
@@ -386,8 +386,10 @@ def kmeans_settings_rows(args, *, source) -> list:
     current = args.density_mode == "current"
     tolerance = float(getattr(args, "tolerance", 5))
     start = getattr(args, "start", "auto")
-    refined = getattr(args, "refine", "none") == "coulomb"
+    refine = getattr(args, "refine", "none")
+    refined = refine == "coulomb"
     resolved = (start if start != "auto" else
+                "auto" if refine == "auto" and not current else
                 "density" if refined and not current else "pool")
     rows = [
         Setting("n_centroids", AUTO_COUNT if auto else str(n_c), "cli",
@@ -432,9 +434,15 @@ def kmeans_settings_rows(args, *, source) -> list:
                         "max(1, 1024 // largest orbit)"))
     rows.append(Setting("sketch_gamma", f"{float(args.sketch_gamma):g}",
                         source("--sketch-gamma"), "in-block acceptance cut"))
+    rows.append(Setting("refine", refine, source("--refine"),
+                        "coulomb when the run qualifies, else none; RESULTS says which"
+                        if refine == "auto" else
+                        "Coulomb-weighted descent of the orbit-closed set" if refined else
+                        "the selection is written as it is"))
     rows.append(Setting("start", resolved, source("--start"),
                         "k-means on the occupied density at N; no pool, no prune"
                         if resolved == "density" else
+                        "density if the refinement runs, else pool" if resolved == "auto" else
                         "k-means on a pool, pruned by sketched QRCP"))
     if int(getattr(args, "starts", 0)):
         rows.append(Setting("starts", str(int(args.starts)), "cli",
@@ -478,7 +486,7 @@ def kmeans_results_lines(*, requested: int, candidates: int, pool: int,
                          written: int, out_file: str, orbit_aware: bool,
                          n_sym: int, windows, window_label: str,
                          density_mode: str, prune_rank, unpicked,
-                         lattice=None, fft_grid=None) -> list[str]:
+                         lattice=None, fft_grid=None, refinement=None) -> list[str]:
     """The kmeans RESULTS block: what was written, the selection funnel, the
     symmetries, the sampling metric and the measured pair-space rank (the
     count against the rule is the POINT COUNT RULE block above it).
@@ -504,6 +512,8 @@ def kmeans_results_lines(*, requested: int, candidates: int, pool: int,
         ("pair-space rank", rank_text(prune_rank=prune_rank, written=written,
                                       pool=pool, unpicked=unpicked)),
     ]
+    if refinement is not None:
+        rows.append(("refinement", str(refinement)))
     return results_lines(rows)
 
 

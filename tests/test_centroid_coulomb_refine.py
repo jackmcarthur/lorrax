@@ -30,8 +30,8 @@ wavefunction file.  It is the referee the port is judged by; do not edit it to m
     identity, relative to its trace, is rounding (< 1e-9) for the refined set and finite (> 1e-6) once one row is
     moved off its orbit (negative control).
 (d) Every refusal fires by name.
-(e) Off is ``main``: the flag defaults to ``none`` and ``kmeans_cli`` does not import the stage at module level
-    (byte identity of the selection itself is the hsuite's golden comparison).
+(e) The flag defaults to ``auto`` (``refine_stage.refine_policy`` decides; ``tests/test_centroid_refine_policy.py``);
+    ``--refine none`` is the selection without the stage, and ``kmeans_cli`` does not import the stage at module level.
 (f) Slab: with ``sys_dim = 2`` the stage's ``v_q(G)`` (the production V_q builder with the deck's keys) is the
     Ismail-Beigi truncated kernel written out by hand, the probes drawn from it reproduce the truncated ``V_q`` and
     the objective on them is the referee; a Coulomb setting the refinement cannot honour refuses by name.
@@ -575,10 +575,13 @@ def test_tensor_file_of_another_point_set_is_refused():  # needs landing/a2
                 isdf_header.require_centroid_rows(f["isdf"], rows, lattice, BOX)
 
 
-def test_refine_off_is_main():
+def test_refine_default_is_auto_and_none_is_main():
     from centroid import kmeans_cli
     args = kmeans_cli.build_parser().parse_args(["16"])
-    assert args.refine == "none" and args.refine_iterations == 60 and args.refine_probes == 16
+    assert args.refine == "auto" and args.refine_iterations == 60 and args.refine_probes == 16
+    bare = kmeans_cli.build_parser().parse_args([])
+    assert bare.n_centroids == "auto" and bare.refine == "auto"
+    assert kmeans_cli.build_parser().parse_args(["16", "--refine", "none"]).refine == "none"
     with pytest.raises(SystemExit):
         kmeans_cli.build_parser().parse_args(["16", "--refine", "kmeans"])
     tree = ast.parse(Path(kmeans_cli.__file__).read_text())
