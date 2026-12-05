@@ -578,7 +578,7 @@ def test_tensor_file_of_another_point_set_is_refused():  # needs landing/a2
 def test_refine_default_is_auto_and_none_is_main():
     from centroid import kmeans_cli
     args = kmeans_cli.build_parser().parse_args(["16"])
-    assert args.refine == "auto" and args.refine_iterations == 60 and args.refine_probes == 16
+    assert args.refine == "auto" and args.refine_iterations == 200 and args.refine_probes == 16
     bare = kmeans_cli.build_parser().parse_args([])
     assert bare.n_centroids == "auto" and bare.refine == "auto"
     assert kmeans_cli.build_parser().parse_args(["16", "--refine", "none"]).refine == "none"

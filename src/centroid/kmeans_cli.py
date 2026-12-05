@@ -109,9 +109,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "the fine invariant centroid lattice, still closed "
                         "under the crystal's symmetries; a failed condition "
                         "refuses. 'none': the selection is written as it is.")
-    p.add_argument("--refine-iterations", type=int, default=60, metavar="N",
+    p.add_argument("--refine-iterations", type=int, default=200, metavar="N",
                    help="Cap on L-BFGS iterates of --refine coulomb "
-                        "(default 60). Descent stops when J fell by less "
+                        "(default 200). Descent stops when J fell by less "
                         "than 3%% over 5 iterates; reaching the cap first "
                         "refuses (GATE refine_not_converged).")
     p.add_argument("--refine-probes", type=int, default=16, metavar="P",
