@@ -25,9 +25,16 @@ jax.config.update("jax_enable_x64", True)
 _REPO = pathlib.Path(__file__).resolve().parents[1]
 
 
-def _cpu_mesh_1x1() -> Mesh:
-    devs = np.asarray(jax.devices("cpu")[:1]).reshape(1, 1)
+def _mesh_1x1() -> Mesh:
+    """1x1 mesh on the active default backend (CUDA under GPU pytest, CPU under JAX_PLATFORMS=cpu)."""
+    devs = np.asarray(jax.devices()[:1]).reshape(1, 1)
     return Mesh(devs, ("x", "y"))
+
+
+def _maybe_disable_cpu_gemm_ffi(monkeypatch) -> None:
+    """Only disable the CPU-only MKL GEMM gate when running without host FFI on CPU."""
+    if jax.default_backend() == "cpu":
+        monkeypatch.setenv("LORRAX_BANDS_GEMM_FFI", "0")
 
 
 def _put(arr, sharding):
@@ -181,7 +188,7 @@ def test_p1_davidson_m_max_margin_cap_and_margin_lock(monkeypatch):
     """Verify m_max_warm = max(DEFAULT_M_MAX_FACTOR * n_solve, 2*n_solve), margin cap, margin_lock=10.0."""
     from ffi.fft import xla_reference
 
-    monkeypatch.setenv("LORRAX_BANDS_GEMM_FFI", "0")
+    _maybe_disable_cpu_gemm_ffi(monkeypatch)
     with xla_reference():
         import importlib
         from bse import exciton_bands as exb
@@ -203,7 +210,7 @@ def test_p1_davidson_m_max_margin_cap_and_margin_lock(monkeypatch):
                 davidson_margin=8, davidson_margin_tol_mev=None, davidson_m_max=None,
                 deck_named=frozenset(),
             )
-            exb._band_solver(args, _cpu_mesh_1x1(), 2, 2, 2, 4, 4, 4, 4, None)
+            exb._band_solver(args, _mesh_1x1(), 2, 2, 2, 4, 4, 4, 4, None)
             assert captured["davidson"]["davidson_margin"] == expected_margin
 
         # Explicit deck key davidson_margin is honored verbatim even for small n_eig
@@ -214,7 +221,7 @@ def test_p1_davidson_m_max_margin_cap_and_margin_lock(monkeypatch):
             davidson_margin=10, davidson_margin_tol_mev=None, davidson_m_max=None,
             deck_named=frozenset({"davidson_margin"}),
         )
-        exb._band_solver(args_explicit, _cpu_mesh_1x1(), 2, 2, 2, 4, 4, 4, 4, None)
+        exb._band_solver(args_explicit, _mesh_1x1(), 2, 2, 2, 4, 4, 4, 4, None)
         assert captured["davidson"]["davidson_margin"] == 10
 
         # 2. _solve_tda_bse_warm passes m_max = 10 * n_solve (not 10 * n_eig!) and margin_lock = 10.0
@@ -226,7 +233,7 @@ def test_p1_davidson_m_max_margin_cap_and_margin_lock(monkeypatch):
             return real_davidson(*args, **kwargs)
 
         monkeypatch.setattr(dav_mod, "davidson", _spy_davidson)
-        mesh = _cpu_mesh_1x1()
+        mesh = _mesh_1x1()
         nkx, nky, nkz = 2, 2, 2
         nk, nc, nv, nmu = 8, 4, 4, 4
         rng = np.random.default_rng(7)
@@ -274,7 +281,7 @@ def test_p2_ongrid_torus_bypass_and_gauge_invariance(monkeypatch):
     """Verify exact on-grid torus map, sharded stack building, off-grid refusal, and <= 1e-12 eV gauge invariance."""
     from ffi.fft import xla_reference
 
-    monkeypatch.setenv("LORRAX_BANDS_GEMM_FFI", "0")
+    _maybe_disable_cpu_gemm_ffi(monkeypatch)
     with xla_reference():
         from bse import exciton_bands as exb
         from bse.bse_stack_matvec import build_bse_stack_matvec
@@ -302,7 +309,7 @@ def test_p2_ongrid_torus_bypass_and_gauge_invariance(monkeypatch):
         assert exb._ongrid_q_torus_map(Q_off, nkx, nky, nkz, tol=1e-8) is None
 
         # Sharded stack build (both TDA and full_bse) + exact H_Q eigenvalue gauge invariance (spinor ns=2!)
-        mesh = _cpu_mesh_1x1()
+        mesh = _mesh_1x1()
         nc, nv, ns, nmu = 2, 2, 2, 4
         rng = np.random.default_rng(123)
         eps_v = np.sort(-0.8 - 0.3 * rng.random((nk, nv)), axis=1)
@@ -385,7 +392,7 @@ def test_p4_matplotlib_prewarm_and_fixed_margins(monkeypatch):
     """Verify _start_mpl_preimport warms font/mathtext/Agg and tight_layout is removed."""
     from ffi.fft import xla_reference
 
-    monkeypatch.setenv("LORRAX_BANDS_GEMM_FFI", "0")
+    _maybe_disable_cpu_gemm_ffi(monkeypatch)
     with xla_reference():
         from bse import exciton_bands as exb
 
@@ -458,7 +465,7 @@ def test_p5_write_bgw_eigenvalues_noeh_bit_exact_and_single_gather(tmp_path, mon
         assert "\n".join(got_lines) + "\n" == _scalar_ref_text(d_alpha[p])
 
     # 2. write_bgw_eigenvalues_noeh on sharded JAX array: 1 single gather call + bit-exact output!
-    mesh = _cpu_mesh_1x1()
+    mesh = _mesh_1x1()
     d_jax = _put(d_alpha, NamedSharding(mesh, P(None, None, "x", "y")))
     from common import collectives
     gather_calls = []
@@ -505,7 +512,7 @@ def test_p5_dipole_micro_jits_and_bse_applier_weakref():
                                        exciton_dipoles_distributed)
     from bse.bse_stack_matvec import _BseApplier
 
-    mesh = _cpu_mesh_1x1()
+    mesh = _mesh_1x1()
     rng = np.random.default_rng(55)
     d_alpha = rng.standard_normal((3, 8, 4, 4)) + 1j * rng.standard_normal((3, 8, 4, 4))
     d_jax = _put(d_alpha, NamedSharding(mesh, P(None, None, "x", "y")))
@@ -564,7 +571,7 @@ def test_p6_unfold_cache_and_sym_header_forwarding(tmp_path, monkeypatch):
     from symmetry_maps import unfold_wavefunction_local
 
     # 1. _unfold_face_program matches unfold_wavefunction_local and hits lru_cache on repeat
-    mesh = _cpu_mesh_1x1()
+    mesh = _mesh_1x1()
     rb._unfold_face_program.cache_clear()
     rng = np.random.default_rng(17)
     n_par, n_full, nb, ns, nmu = 2, 4, 3, 2, 4

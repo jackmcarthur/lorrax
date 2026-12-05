@@ -681,3 +681,296 @@ def test_sigma_output_compact_batched_gather_and_single_open(tmp_path, monkeypat
     assert open_modes == ["r+"], f"expected single r+ open, got {open_modes}"
     with h5py.File(h5_path, "r") as h5:
         assert np.allclose(h5["sigma_xc_qsgw_kij_ev"][()], qsgw_xc)
+
+
+# ---------------------------------------------------------------------------
+# Live-GPU regression guards: real precompile_*_ahead execution + AST binding
+# ---------------------------------------------------------------------------
+
+def test_zeta_g_precompile_contract_v_ahead_real_execution(tmp_path):
+    """Real ZStore + ZetaG execution of precompile_contract_v_ahead & contract_v cache reuse."""
+    from isdf import zeta_mubatch as zmb
+    from runtime.padding import padded_axis
+
+    mesh = _make_mesh()
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    ndev = int(mesh.size)
+    Q = max(2, ndev)
+    mu = 4 * max(px, py)
+    g_tile = 4 * py
+    n_g = 2 * g_tile
+    n_keep = 2
+    b_size = ndev * 2  # 2 rows per rank per batch
+    n_batch = mu // b_size
+
+    rng = np.random.default_rng(1110)
+    B_np = rng.standard_normal((Q, mu, mu)) + 1j * rng.standard_normal((Q, mu, mu))
+    Z_np = rng.standard_normal((Q, mu, n_g)) + 1j * rng.standard_normal((Q, mu, n_g))
+    v_np = (rng.standard_normal((Q, n_g)) + 1j * rng.standard_normal((Q, n_g))).astype(np.complex128)
+    ngk_np = np.full((Q,), n_g - 1, dtype=np.int32)
+    gvecs_np = np.zeros((Q, 3, n_g), dtype=np.int32)
+    keep_np = np.tile(np.array([[0, 2]], dtype=np.int32), (Q, 1))
+
+    q_ax = padded_axis(Q, ndev, name="test q")
+    g_ax = padded_axis(n_g, g_tile, name="test g")
+    store = zmb.ZStore(
+        mesh=mesh, q_axis=q_ax, mu_pad=mu, g_axis=g_ax,
+        b=b_size, placement="host", n_batch=n_batch,
+    )
+    row_sh = NamedSharding(mesh, P(None, ("x", "y"), None))
+    for beta in range(n_batch):
+        sl = Z_np[:, beta * b_size:(beta + 1) * b_size, :]
+        rows_dev = jax.make_array_from_callback(sl.shape, row_sh, lambda idx, a=sl: a[idx])
+        store.write_batch(beta, rows_dev)
+
+    face_sh = NamedSharding(mesh, P(None, "x", "y"))
+    B_dev = jax.make_array_from_callback(B_np.shape, face_sh, lambda idx: B_np[idx])
+    z0 = zmb.ZetaG(
+        store, mesh=mesh, L_q=B_dev, lu_piv=None,
+        solver_kind="rank_truncate", batched_route="auto",
+        n_rmu_solve=mu, n_rmu=mu, mu_basis=None,
+        ngk_per_q=ngk_np, gvec_components=gvecs_np,
+        path=str(tmp_path / "zeta_q.h5"), print_fn=None,
+    )
+
+    # Exact signature used by src/gw/isdf_fitting.py:_overlap_post_mubatch_compiles
+    # Test both with_zeta_io=False and with_zeta_io=True with real compilation.
+    futs_io = z0.precompile_contract_v_ahead(
+        int(n_keep), with_v=True, with_zeta_io=True, room_hint=1 << 29,
+    )
+    assert len(futs_io) >= 2
+    for f in futs_io:
+        assert f.result() is not None
+
+    futs = z0.precompile_contract_v_ahead(
+        int(n_keep), with_v=True, with_zeta_io=False, room_hint=1 << 29,
+    )
+    assert len(futs) >= 2
+    for f in futs:
+        assert f.result() is not None
+    assert z0._precompiled_face_step_room == (1 << 29)
+
+    step_keys_before = {k for k in zmb._kernel_cache if isinstance(k, tuple) and k[0] == "face_step"}
+    V_dev = z0.contract_v(v_np, keep=keep_np)
+    step_keys_after = {k for k in zmb._kernel_cache if isinstance(k, tuple) and k[0] == "face_step"}
+    assert step_keys_after == step_keys_before, "contract_v missed precompiled _face_step_kernel!"
+
+    V_got = np.asarray(jax.device_get(V_dev))
+    # Dense mathematical reference: zeta = B @ (B^H @ Z), masked by ngk_np, V = conj(zeta) @ diag(v) @ zeta^T
+    V_ref = np.zeros((Q, mu, mu), dtype=np.complex128)
+    for q in range(Q):
+        zeta_q = B_np[q] @ (B_np[q].conj().T @ Z_np[q])
+        zeta_q[:, ngk_np[q]:] = 0.0
+        V_ref[q] = (zeta_q.conj() * v_np[q][None, :]) @ zeta_q.T
+    assert np.max(np.abs(V_got - V_ref)) / max(1.0, np.max(np.abs(V_ref))) < 1e-13
+
+
+def test_tangential_precompile_ahead_real_execution(monkeypatch):
+    """Real execution of tangential constructor/local/line precompile_*_ahead helpers."""
+    import distrib_la
+    from gw import tangential_directions as td, tangential_local as tl
+
+    mesh = _make_mesh()
+    ndev = int(mesh.size)
+    py = int(mesh.shape["y"])
+    n = 16
+    col_fn = lambda k: max(py, ((int(k) + py - 1) // py) * py)
+    recipe = {
+        "infinity_width": 4,
+        "imaginary_width": 4,
+        "multiplet_relative_tolerance": 1e-6,
+        "line_direction_cap": 4,
+        "direction_cutoff": 1e-4,
+    }
+    plan = distrib_la.plan("eigh", mesh, backend="off", n=n)
+
+    # 1. precompile_constructor_entry_ahead (real compilation of all returned futures)
+    futs_entry = td.precompile_constructor_entry_ahead(
+        mesh, n=n, logical_n=n, n_batch=ndev, n_dense_fit=2,
+        recipe=recipe, native_eigh=plan.native_fn,
+    )
+    assert futs_entry, "expected constructor entry ahead futures"
+    for f in futs_entry:
+        assert f.result() is not None
+
+    # 2. LineSelection.precompile_ahead with real rSVD batch kernel lowering & compile
+    monkeypatch.setattr(td, "_RSVD_MIN_N", 16)
+    n_rsvd = 32
+    fam = dict(
+        name="charge", index=0,
+        recipe={**recipe, "line_direction_cap": 4},
+        logical_n=n_rsvd, rows=n_rsvd, cross=False,
+    )
+    sel = td.LineSelection(
+        [fam], lambda v, e: v, mesh_xy=mesh, ordered=False,
+        execution="local", nq=ndev, eigh_backend="off", room=None,
+    )
+    # Use a fresh cap to force non-empty futures even if an earlier test compiled similar shapes
+    futs_sel = sel.precompile_ahead()
+    for f in futs_sel:
+        assert f.result() is not None
+
+    # 3. precompile_reduce_round_ahead + precompile_round_checks_ahead (real compile!)
+    # Even route: infinity = (Q_inf, M1_Q_inf, M3_Q_inf) -> 3 panels.
+    widths = [col_fn(4), col_fn(4)]
+    inf_w = col_fn(4)
+    counts = [[4, 4] for _ in range(ndev)]
+    nodes = [1.0j, 2.0j]
+    inf_counts = [4] * ndev
+    tables = tl.round_tables(
+        counts, widths, nodes, inf_counts, inf_w,
+        column_extent=col_fn, ordered=False, odd_moments=False,
+    )
+    side = int(tables["active"].shape[-1])
+    local_eigh = distrib_la.plan("eigh", mesh, backend="off", n=side)
+    futs_red = tl.precompile_reduce_round_ahead(
+        ndev, n, widths, inf_w, 3, tables,
+        mesh_xy=mesh, native_eigh=local_eigh.native_fn,
+        ordered=False, odd_moments=False, keep_budget=8, all_live=True,
+    )
+    assert futs_red, "expected reduce_round ahead futures"
+    for f in futs_red:
+        assert f.result() is not None
+
+    # Construct real batch-layout model/qi arrays and precompile round_checks
+    bsh = NamedSharding(mesh, P(("x", "y")))
+    k_poles = col_fn(4)
+    model = (
+        jax.make_array_from_callback((ndev, n, k_poles), bsh, lambda idx: np.zeros((ndev, n, k_poles), np.complex128)[idx]),
+        jax.make_array_from_callback((ndev, k_poles), bsh, lambda idx: np.ones((ndev, k_poles), np.float64)[idx]),
+        jax.make_array_from_callback((ndev, k_poles), bsh, lambda idx: np.ones((ndev, k_poles), bool)[idx]),
+    )
+    qi = jax.make_array_from_callback((ndev, n, inf_w), bsh, lambda idx: np.zeros((ndev, n, inf_w), np.complex128)[idx])
+    fut_chk = tl.precompile_round_checks_ahead(
+        model, (), qi, n_held=2,
+        mesh_xy=mesh, native_eigh=local_eigh.native_fn,
+        ordered=False, all_live=True,
+    )
+    if fut_chk is not None:
+        assert fut_chk.result() is not None
+
+    # Ordered route (odd_moments=True): infinity = (Q_inf, M0, M1, M2, M3) -> 5 panels, 2 halves.
+    ord_widths = [col_fn(4)] * 4
+    ord_counts = [[4, 4, 4, 4] for _ in range(ndev)]
+    ord_nodes = [1.0 + 1.0j, 1.0 - 1.0j, -1.0 - 1.0j, -1.0 + 1.0j]
+    ord_tables = tl.round_tables(
+        ord_counts, ord_widths, ord_nodes, inf_counts, inf_w,
+        column_extent=col_fn, ordered=True, odd_moments=True,
+    )
+    ord_side = int(ord_tables["active"].shape[-1])
+    ord_eigh = distrib_la.plan("eigh", mesh, backend="off", n=ord_side)
+    futs_ord = tl.precompile_reduce_round_ahead(
+        ndev, n, ord_widths, inf_w, 5, ord_tables,
+        mesh_xy=mesh, native_eigh=ord_eigh.native_fn,
+        ordered=True, odd_moments=True, keep_budget=8, all_live=True,
+    )
+    assert futs_ord, "expected ordered reduce_round ahead futures"
+    for f in futs_ord:
+        assert f.result() is not None
+    signed = (
+        jax.make_array_from_callback((ndev, n, k_poles), bsh, lambda idx: np.zeros((ndev, n, k_poles), np.complex128)[idx]),
+        jax.make_array_from_callback((ndev, k_poles), bsh, lambda idx: np.ones((ndev, k_poles), np.float64)[idx]),
+        jax.make_array_from_callback((ndev, k_poles), bsh, lambda idx: np.ones((ndev, k_poles), bool)[idx]),
+    )
+    fut_ord_chk = tl.precompile_round_checks_ahead(
+        model, signed, qi, n_held=2,
+        mesh_xy=mesh, native_eigh=ord_eigh.native_fn,
+        ordered=True, all_live=True,
+    )
+    if fut_ord_chk is not None:
+        assert fut_ord_chk.result() is not None
+
+
+def test_wave11_all_precompile_call_signatures_bind():
+    """AST + inspect.signature check across all 14 Wave 11 owned Python files: 0 arg/kwarg mismatches."""
+    import ast
+    import inspect
+    from common import jax_compile_cache as jcc
+    from file_io import sigma_output as so
+    from gw import (
+        gw_init as gi,
+        response_bank as rb,
+        subtile_stream as ss,
+        tangential_directions as td,
+        tangential_local as tl,
+    )
+    from gw.mpa import sigma as ms
+    from isdf import core as ic, zeta_mubatch as zm
+    import runtime as rt
+
+    targets = {
+        "precompile_contract_v_ahead": (zm.ZetaG.precompile_contract_v_ahead, True),
+        "precompile_coulomb_wedge_ahead": (gi.precompile_coulomb_wedge_ahead, False),
+        "precompile_cct_ahead": (ic.precompile_cct_ahead, False),
+        "precompile_charge_factor_ahead": (ic.precompile_charge_factor_ahead, False),
+        "precompile_constructor_entry_ahead": (td.precompile_constructor_entry_ahead, False),
+        "precompile_leading_eigh_ahead": (td.precompile_leading_eigh_ahead, False),
+        "precompile_subspace_eigh_ahead": (td.precompile_subspace_eigh_ahead, False),
+        "precompile_ahead": (td.LineSelection.precompile_ahead, True),
+        "precompile_reduce_round_ahead": (tl.precompile_reduce_round_ahead, False),
+        "precompile_round_checks_ahead": (tl.precompile_round_checks_ahead, False),
+        "_stream_executable": (rb._stream_executable, False),
+        "_compiled_green_placement": (ss._compiled_green_placement, False),
+        "_drain_and_compile_windows": (ms._drain_and_compile_windows, False),
+        "_start_window_compile_ahead": (ms._start_window_compile_ahead, False),
+        "_face_step_kernel": (zm._face_step_kernel, False),
+        "_compile_phase": (zm._compile_phase, False),
+        "_zero_program": (zm._zero_program, False),
+        "_tail_program": (zm._tail_program, False),
+        "_gather_compact_payload_host": (so._gather_compact_payload_host, False),
+        "nccl_warmup": (rt.nccl_warmup, False),
+        "compile_ahead": (jcc.compile_ahead, False),
+    }
+
+    owned = [
+        "services/distrib_la/src/distrib_la/chol_qr.py",
+        "src/gw/response_pencil.py",
+        "src/gw/tangential_constructor.py",
+        "src/gw/tangential_local.py",
+        "src/gw/tangential_directions.py",
+        "src/gw/response_bank.py",
+        "src/gw/isdf_fitting.py",
+        "src/gw/gw_init.py",
+        "src/isdf/core.py",
+        "src/isdf/zeta_mubatch.py",
+        "src/common/psi_G_store.py",
+        "src/gw/mpa/sigma.py",
+        "src/file_io/sigma_output.py",
+        "src/runtime/__init__.py",
+    ]
+
+    errors = []
+    checked = 0
+    for rel in owned:
+        tree = ast.parse((ROOT / rel).read_text())
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            name = (node.func.id if isinstance(node.func, ast.Name)
+                    else node.func.attr if isinstance(node.func, ast.Attribute) else None)
+            if name not in targets:
+                continue
+            fn, is_method = targets[name]
+            sig = inspect.signature(fn)
+            has_star = any(isinstance(a, ast.Starred) for a in node.args)
+            has_dstar = any(kw.arg is None for kw in node.keywords)
+            kwargs = {kw.arg: object() for kw in node.keywords if kw.arg is not None}
+            if has_star or has_dstar:
+                valid_kw = {p.name for p in sig.parameters.values()
+                            if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)}
+                has_var_kw = any(p.kind == p.VAR_KEYWORD for p in sig.parameters.values())
+                if not has_var_kw:
+                    bad = set(kwargs) - valid_kw
+                    if bad:
+                        errors.append(f"{rel}:{node.lineno}: {name} invalid kwargs {bad} (sig={sig})")
+                checked += 1
+                continue
+            pos = ([object()] if is_method else []) + [object()] * len(node.args)
+            try:
+                sig.bind(*pos, **kwargs)
+                checked += 1
+            except TypeError as exc:
+                errors.append(f"{rel}:{node.lineno}: {name}{sig} FAILED bind: {exc}")
+
+    assert checked >= 60, f"expected >= 60 call sites, checked {checked}"
+    assert not errors, "Signature mismatches:\n" + "\n".join(errors)

@@ -3287,7 +3287,7 @@ def compute_sigma_c_mpa_omega_grid(
                             e_par = k_plan.parent_rows(r.E_A)
                             m_par = k_plan.parent_rows(r.window.mask_A)
                             e_abs = S(
-                                tuple(e_par.shape), jnp.asarray(e_par).dtype,
+                                tuple(e_par.shape), e_par.dtype,
                                 sharding=(e_par.format if isinstance(e_par, jax.Array)
                                           else _default_format(e_par.ndim, rep_sh)))
                             sel_dt = (jnp.float64 if r.band_weight is not None else jnp.bool_)
@@ -3318,6 +3318,7 @@ def compute_sigma_c_mpa_omega_grid(
                         on_planned=_on_planned_window0)
                         if sector_context is None else sector_context["synthesis"](
                             reader, ledger, frequencies, schedule))
+                    _on_planned_window0 = _pre_subtile_faces = None
                     log.debug("  " + getattr(synthesis, "path_note",
                                             "route Sigma W synthesis: pair (no per-branch orientation)"))
                 # A sector's caller owns its synthesis lifetime

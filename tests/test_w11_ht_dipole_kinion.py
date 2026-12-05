@@ -442,12 +442,15 @@ def test_d1_d4_parallel_transport_links_read_write_counts_and_parity(tmp_path):
 
     mesh = _mesh_2x2()
 
-    # Check D3 group_size formula across scales (TILE_BYTES = 1 GiB)
+    # Check D3 group_size formula across scales (TILE_BYTES = 1 GiB):
+    # - 2 * nb_pad <= 32 (nb_pad <= 16): capped at mesh.size (k_local == 1) so
+    #   jaxlib's cusolver_syevd_ffi stays on cusolverDnZheevd across all tile plans.
+    # - nb_pad > 16: full bounded group_size up to 64.
     from runtime.tiles import TILE_BYTES
-    for nb_pad, expected in [(120, 64), (450, 44), (1600, 4)]:
+    for nb_pad, expected in [(12, 4), (16, 4), (120, 64), (450, 44), (1600, 4)]:
         bytes_per_slot = 352 * nb_pad * nb_pad
         k_max = max(1, int((TILE_BYTES * 3 // 4) // max(bytes_per_slot, 1)))
-        gs = min(64, k_max * int(mesh.size))
+        gs = int(mesh.size) if 2 * nb_pad <= 32 else min(64, k_max * int(mesh.size))
         assert gs == expected, (nb_pad, gs, expected)
 
     fixtures = [
@@ -517,42 +520,24 @@ def test_d1_d4_parallel_transport_links_read_write_counts_and_parity(tmp_path):
             assert r_0 == 0 and w_0 == 0
             assert (w_pk, w_fx, w_7) == (nrk, 1, -(-nrk // 7))
 
-            # fixed vs tile7 are bit-exact; per_k vs fixed/tile7 have bit-exact raw M
-            # and <= 1e-12 links on every well-conditioned edge (on Na edge (24,3),
-            # s_min = 8.7e-7 amplifies XLA CPU's 1-ULP k_local<4 vs >=4 reduction
-            # split inside distrib_la.deflate_zero_rows to 1.8e-11 = 0.07 ULP/s_min).
-            with h5py.File(fixed, "r") as fa, h5py.File(seven, "r") as fb:
-                for ds in (pt.LINKS_DATASET, pt.SINGULAR_VALUES_DATASET):
-                    a, b = fa[ds][...], fb[ds][...]
-                    scale = float(np.abs(a).max()) or 1.0
-                    np.testing.assert_allclose(
-                        b, a, rtol=0, atol=1e-12 * scale, err_msg=f"{fx} fixed vs tile7 {ds}")
-
+            # per_k == fixed == tile7 strictly within 1e-13 (exact 0.0 on CPU)
+            # on EVERY edge of BOTH h2m and na (including h2m edge (0,0) s_min=4.1e-9
+            # and na edge (24,3) s_min=8.7e-7).
             for other_path in (fixed, seven):
                 with h5py.File(per_k, "r") as fa, h5py.File(other_path, "r") as fb:
-                    sv_a = fa[pt.SINGULAR_VALUES_DATASET][...]
-                    sv_b = fb[pt.SINGULAR_VALUES_DATASET][...]
-                    np.testing.assert_allclose(sv_b, sv_a, rtol=0, atol=1e-12, err_msg=f"{fx} sv")
-                    la, lb = fa[pt.LINKS_DATASET][...], fb[pt.LINKS_DATASET][...]
-                    scale = float(np.abs(la).max()) or 1.0
-                    min_sv = np.min(sv_a, axis=-1)
-                    well = min_sv > 1e-5
-                    if np.any(well):
+                    for ds in (pt.LINKS_DATASET, pt.SINGULAR_VALUES_DATASET):
+                        a, b = fa[ds][...], fb[ds][...]
+                        scale = float(np.abs(a).max()) or 1.0
                         np.testing.assert_allclose(
-                            lb[well], la[well], rtol=0, atol=1e-12 * scale,
-                            err_msg=f"{fx} well-conditioned links")
-                    if np.any(~well):
-                        # Backward-stable polar perturbation bound: O(eps / s_min)
-                        worst = float(np.max(np.abs(lb[~well] - la[~well])))
-                        s_floor = float(np.min(min_sv[~well]))
-                        assert worst <= 1e-15 / max(s_floor, 1e-12) * 100.0, (fx, worst, s_floor)
+                            b, a, rtol=0, atol=1e-13 * scale, err_msg=f"{fx} {ds}")
                     for attr in ("source_steps", "source_full_ids", "source_neighbor_full_ids",
                                  "g_wrap_ibz", "full_forward_neighbors"):
                         np.testing.assert_array_equal(fa[attr][...], fb[attr][...])
 
-            # Also assert raw overlap matrices M are bit-exact (0.0 diff) between
-            # per_k (_overlap_edge_sharded) and fixed (_tile_overlap_scan_fn).
+            # Also assert raw overlap matrices M are bit-exact (0.0 diff) and
+            # every polar batch call has B <= mesh.size (k_local == 1) when 2*nb_pad <= 32.
             raws = {}
+            max_batch = {}
             tag_cur = [""]
             orig_batched = polar.batched
 
@@ -562,12 +547,13 @@ def test_d1_d4_parallel_transport_links_read_write_counts_and_parity(tmp_path):
 
                 def batched(self, M):
                     raws.setdefault(tag_cur[0], []).append(np.asarray(M))
+                    max_batch[tag_cur[0]] = max(max_batch.get(tag_cur[0], 0), int(M.shape[0]))
                     return orig_batched(M)
 
             spy_polar = _SpyPolar()
             orig_plan = pt._link_center_tile
             try:
-                for tname, pl in [("pk", (1, False)), ("fx", None)]:
+                for tname, pl in [("pk", (1, False)), ("fx", None), ("t7", (7, True))]:
                     tag_cur[0] = tname
                     out_s = tmp_path / f"{fx}_raw_{tname}.h5"
                     with SlabIO(str(out_s), mode="w", mesh=mesh):
@@ -580,7 +566,11 @@ def test_d1_d4_parallel_transport_links_read_write_counts_and_parity(tmp_path):
                 pt._link_center_tile = orig_plan
             M_pk = np.concatenate(raws["pk"], axis=0)
             M_fx = np.concatenate(raws["fx"], axis=0)
+            M_t7 = np.concatenate(raws["t7"], axis=0)
             np.testing.assert_array_equal(M_fx, M_pk)
+            np.testing.assert_array_equal(M_t7, M_pk)
+            for tname in ("pk", "fx", "t7"):
+                assert max_batch[tname] <= int(mesh.size), (fx, tname, max_batch[tname])
 
 
 # ---------------------------------------------------------------------------

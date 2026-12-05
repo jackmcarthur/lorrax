@@ -429,9 +429,9 @@ def _fit_mubatch(
             if (precompile_n_keep is not None
                     and z0.solver_kind in ('rank_truncate', 'inverse')):
                 z0.precompile_contract_v_ahead(
+                    int(precompile_n_keep),
                     with_v=True,
-                    need_zt=bool(ch0.write and defer_zeta_write),
-                    n_keep=int(precompile_n_keep),
+                    with_zeta_io=bool(ch0.write and defer_zeta_write),
                     room_hint=room)
             if precompile_sym is not None:
                 from .gw_init import precompile_coulomb_wedge_ahead

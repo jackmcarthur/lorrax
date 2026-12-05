@@ -1098,23 +1098,20 @@ def _gather_compact_payload_host(payload: dict) -> None:
 			for e, h in zip(sharded_entries, fetched[n_direct:])
 		]
 		byte_lens = [int(a.nbytes) for a in local_shards]
-		total_local_bytes = sum(byte_lens)
-		packed = np.empty((total_local_bytes,), dtype=np.uint8)
+		strides = [((nb + 15) & ~15) for nb in byte_lens]
+		total_local_bytes = sum(strides)
+		packed = np.zeros((total_local_bytes,), dtype=np.uint8)
 		off = 0
-		for a, nb_bytes in zip(local_shards, byte_lens):
+		for a, nb_bytes, st_bytes in zip(local_shards, byte_lens, strides):
 			packed[off:off + nb_bytes] = a.view(np.uint8).ravel()
-			off += nb_bytes
-		if total_local_bytes % 8 == 0:
-			gathered_raw = all_gather_processes(packed.view(np.int64))
-			gathered_bytes = np.ascontiguousarray(gathered_raw).view(np.uint8).reshape(
-				nprocs, total_local_bytes)
-		else:
-			gathered_bytes = np.ascontiguousarray(
-				all_gather_processes(packed)).reshape(nprocs, total_local_bytes)
+			off += st_bytes
+		gathered_raw = all_gather_processes(packed.view(np.int64))
+		gathered_bytes = np.ascontiguousarray(gathered_raw).view(np.uint8).reshape(
+			nprocs, total_local_bytes)
 
 		off = 0
-		for (k, v_shape, v_dtype, mesh_v, _), a_loc, nb_bytes in zip(
-			sharded_entries, local_shards, byte_lens
+		for (k, v_shape, v_dtype, mesh_v, _), a_loc, nb_bytes, st_bytes in zip(
+			sharded_entries, local_shards, byte_lens, strides
 		):
 			px, py = int(mesh_v.shape["x"]), int(mesh_v.shape["y"])
 			mb_l, nb_l = v_shape[-2] // px, v_shape[-1] // py
@@ -1128,7 +1125,7 @@ def _gather_compact_payload_host(payload: dict) -> None:
 					tile = gathered_bytes[p_idx, off:off + nb_bytes].view(v_dtype).reshape(loc_shape)
 					out[..., ix * mb_l:(ix + 1) * mb_l, iy * nb_l:(iy + 1) * nb_l] = tile
 			payload[k] = out
-			off += nb_bytes
+			off += st_bytes
 
 	for k in fallback_keys:
 		payload[k] = _slab_to_host(payload[k])

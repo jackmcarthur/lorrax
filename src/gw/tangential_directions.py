@@ -426,9 +426,10 @@ def precompile_subspace_eigh_ahead(mesh, n_batch: int, n: int, width: int, *,
     from jax.sharding import NamedSharding, PartitionSpec as P
     S = jax.ShapeDtypeStruct
     batch_sh = NamedSharding(mesh, P(("x", "y"), None, None))
+    rep_sh = NamedSharding(mesh, P())
     fn = _leading_subspace_batch_kernel(mesh, n, width, ell, float(rcond), float(multiplet_tol))
     return _compile_ahead_once(fn, S((int(n_batch), n, n), jnp.complex128, sharding=batch_sh),
-                               S((), jnp.int32))
+                               S((), jnp.int32, sharding=rep_sh))
 
 
 def precompile_leading_eigh_ahead(mesh, n_batch: int, n: int, width: int, *,
@@ -448,9 +449,10 @@ def precompile_leading_eigh_ahead(mesh, n_batch: int, n: int, width: int, *,
     from jax.sharding import NamedSharding, PartitionSpec as P
     S = jax.ShapeDtypeStruct
     batch_sh = NamedSharding(mesh, P(("x", "y"), None, None))
+    rep_sh = NamedSharding(mesh, P())
     fn = _leading_dense_batch_kernel(mesh, n, native_eigh, "complex128")
     return _compile_ahead_once(fn, S((int(n_batch), n, n), jnp.complex128, sharding=batch_sh),
-                               S((), jnp.int32))
+                               S((), jnp.int32, sharding=rep_sh))
 
 
 def precompile_constructor_entry_ahead(mesh, *, n: int, logical_n: int, n_batch: int,
@@ -545,7 +547,7 @@ def leading_response_directions(matrix, width, **kwargs):
     mat_3d = _flatten_batch_leading(mesh)(matrix) if matrix.ndim == 4 else matrix
     if use_subspace:
         lam_dev, v_dev, ok_dev = _leading_subspace_batch_kernel(
-            mesh, n, max_w, ell, float(rcond), multiplet_tol)(mat_3d, jnp.int32(flat_real))
+            mesh, n, max_w, ell, float(rcond), multiplet_tol)(mat_3d, device_index(mesh, flat_real))
         lam_host, ok_host = jax.device_get((lam_dev, ok_dev))
         lam_host = np.asarray(lam_host, dtype=np.float64)
         ok_host = np.asarray(ok_host, dtype=bool)
@@ -554,7 +556,7 @@ def leading_response_directions(matrix, width, **kwargs):
     else:
         native_eigh = _native_eigh_for_batch(mesh, n, eigh_plan)
         lam_dev, v_dev = _leading_dense_batch_kernel(
-            mesh, n, native_eigh, str(np.dtype(matrix.dtype)))(mat_3d, jnp.int32(flat_real))
+            mesh, n, native_eigh, str(np.dtype(matrix.dtype)))(mat_3d, device_index(mesh, flat_real))
         lam_host = np.asarray(jax.device_get(lam_dev), dtype=np.float64)
         if not np.all(np.isfinite(lam_host)):
             return fallback()
@@ -923,7 +925,7 @@ def _randomized_right_singular_vectors(
     else:
         s_dev, v_dev = _rsvd_batch_kernel(
             mesh, n, ell, cap=cap, tau=tau, multiplet_tol=multiplet_tol
-        )(W, jnp.int32(n_real))
+        )(W, device_index(mesh, n_real))
     s_host = np.asarray(jax.device_get(s_dev), dtype=np.float64)
     if not np.all(np.isfinite(s_host)):
         return fallback()
@@ -1289,8 +1291,10 @@ class LineSelection:
                     tau=float(family["recipe"]["direction_cutoff"]),
                     multiplet_tol=float(family["recipe"]["multiplet_relative_tolerance"]))
                 sh = NamedSharding(self.mesh, P(("x", "y"), None, None))
+                rep_sh = NamedSharding(self.mesh, P())
                 f = _compile_ahead_once(
-                    fn, S((n_batch, n, n), jnp.complex128, sharding=sh), S((), jnp.int32))
+                    fn, S((n_batch, n, n), jnp.complex128, sharding=sh),
+                    S((), jnp.int32, sharding=rep_sh))
                 if f is not None:
                     futures.append(f)
         return futures

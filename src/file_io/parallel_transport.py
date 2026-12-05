@@ -657,7 +657,18 @@ def _write_link_stage(
         nb_pad = int(polar_plan.n)
         bytes_per_slot = 352 * nb_pad * nb_pad
         k_max = max(1, int((TILE_BYTES * 3 // 4) // max(bytes_per_slot, 1)))
-        group_size = min(64, k_max * int(mesh.size))
+        # For dilation 2 * nb_pad <= 32 (nb_pad <= 16), jaxlib's
+        # cusolver_syevd_ffi switches from cusolverDnZheevd (k_local == 1) to
+        # cusolverDnZheevjBatched (k_local > 1), whose O(eps) solver difference
+        # is amplified by 1/s_min on near-singular small-band fixtures (e.g.
+        # h2m s_min = 4.1e-9 -> 8.8e-9 between per_k and fixed tile).  Keep
+        # k_local == 1 (group_size = mesh.size) when 2 * nb_pad <= 32 so every
+        # tile width runs the exact same solver, while production decks
+        # (nb_pad > 16) take the full bounded group_size (up to 64).
+        if 2 * nb_pad <= 32:
+            group_size = int(mesh.size)
+        else:
+            group_size = min(64, k_max * int(mesh.size))
     else:
         group_size = 1
     log.debug(f"  parallel-transport links: {nd*nrk} edges, group={group_size}, "
@@ -792,7 +803,9 @@ def _write_link_stage(
                 neigh_idx_dev = device_put_process_local(neigh_idx_np, rep_sharding)
                 g_idx_dev = device_put_process_local(g_idx_np, rep_sharding)
                 g_val_dev = device_put_process_local(g_val_np, rep_sharding)
-                c_chunk = max(1, group_size // nd)
+                scan_edges = (max(group_size, 64) if 2 * int(polar_plan.n) <= 32
+                              else group_size)
+                c_chunk = max(1, scan_edges // nd)
                 for c0 in range(0, n_c_tile, c_chunk):
                     c1 = min(n_c_tile, c0 + c_chunk)
                     raw_chunk = scan_overlaps(

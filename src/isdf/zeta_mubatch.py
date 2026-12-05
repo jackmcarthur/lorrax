@@ -1270,6 +1270,7 @@ class ZetaG:
         # A charge file is completed by the V pass, with exactly its ζ tiles.
         # The fit owner supplies completeness/provenance after its final batch.
         self.pending_file = None
+        self._precompiled_face_step_room = None
 
     @property
     def factor(self):
@@ -1435,10 +1436,14 @@ class ZetaG:
             tile_shape = _shape(mesh, P(None, 'x', 'y'), (Q, mu, int(st.g_tile)))
         else:
             tile_shape = _shape(mesh, P(_XY, None, None), (int(st.Q_pad), mu, int(st.g_tile)))
+        from common.gpu_utils import shared_device_room
+        raw_room = int(shared_device_room("isdf zeta face apply") if room_hint is None else room_hint)
+        room_q = raw_room if raw_room < (1 << 28) else (raw_room >> 28) << 28
+        self._precompiled_face_step_room = room_q
         step_fn = _face_step_kernel(
             mesh, Q, st.g_tile, bool(with_v),
             inverse=(self.solver_kind == 'inverse'),
-            direct_face=direct_face, need_zt=need_zt, room_hint=room_hint)
+            direct_face=direct_face, need_zt=need_zt, room_hint=room_q)
         v_abs = S((Q, int(st.g_axis.carrier)), jnp.complex128, sharding=rep) if with_v else None
         ngk_abs = S((Q,), jnp.int32, sharding=rep)
         sl_abs = S((Q, n_keep), jnp.int32, sharding=rep)
@@ -1478,11 +1483,15 @@ class ZetaG:
         carry = (_shape(mesh, P(None, 'x', 'y'), (Q, mu, mu)) if with_v else None,
                  _shape(mesh, P(None, _XY, None), (Q, mu, int(sl.shape[1]))))
         direct_face = getattr(st, '_read_layout', 'q') == 'face'
+        from common.gpu_utils import shared_device_room
         need_zt = zeta_io is not None
+        live_room = int(shared_device_room("isdf zeta face apply"))
+        pre_room = getattr(self, '_precompiled_face_step_room', None)
+        step_room = pre_room if (pre_room is not None and live_room >= pre_room) else live_room
         step_fn = _face_step_kernel(
             mesh, Q, st.g_tile, bool(with_v),
             inverse=(self.solver_kind == 'inverse'),
-            direct_face=direct_face, need_zt=need_zt)
+            direct_face=direct_face, need_zt=need_zt, room_hint=step_room)
         _, _, tile_shape, read_peak = _read_programs(st)
         # Launch fused step, zeros, and tail compiles concurrently on helper threads.
         _compile_phase(step_fn, self.factor, tile_shape, v, ngk, sl, t0_dev, *carry, ahead=True)

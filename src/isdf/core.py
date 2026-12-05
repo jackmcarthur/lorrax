@@ -811,25 +811,36 @@ def c_q_from_psi_sm(
         flip_groups = tuple((k, tuple(v)) for k, v in by_flip.items())
         eq_win = bool(equal_windows)
         n_terms_prog = max(2, n_terms)  # >= 2 enables weighted multi_term path even for 1 weighted term
-    wl, wr = jnp.asarray(weight_l, jnp.float64), jnp.asarray(weight_r, jnp.float64)
+    from common.collectives import device_put_process_local
+    rep_sh = NamedSharding(mesh_xy, P())
+
+    def _put_rep(val, dt):
+        if isinstance(val, jax.Array) and getattr(val, "sharding", None) == rep_sh and val.dtype == dt:
+            return val
+        return device_put_process_local(np.asarray(jax.device_get(val), dtype=dt), rep_sh)
+
+    wl = _put_rep(weight_l, np.float64)
+    wr = _put_rep(weight_r, np.float64)
+    gamma_dev = tuple(device_put_process_local(np.asarray(g), rep_sh) for g in gamma)
+    rows_dev = device_put_process_local(np.asarray(rows, np.int32), rep_sh)
+    partners_dev = device_put_process_local(
+        np.empty((0,), np.int32) if partners is None else np.asarray(partners, np.int32),
+        rep_sh)
     fuse_pad = pad_active_mask is not None
     if fuse_pad:
-        from common.collectives import device_put_process_local
         pad_host = ~np.asarray(pad_active_mask, dtype=bool)
         if pad_host.shape != (mu,):
             raise ValueError(
                 f"c_q_from_psi_sm: pad_active_mask has shape {pad_host.shape}, want ({mu},)")
         if n_logical is None:
             raise ValueError("c_q_from_psi_sm: n_logical is required with pad_active_mask")
-        rep_sh = NamedSharding(mesh_xy, P())
         pad_dev = device_put_process_local(pad_host, rep_sh)
         inv_n_dev = device_put_process_local(np.float64(1.0 / float(n_logical)), rep_sh)
-        args = (psi_mun_parent, psi_nmu_parent, wl, wr, gamma, rows,
-                np.empty((0,), np.int32) if partners is None else partners,
-                pad_dev, inv_n_dev)
+        args = (psi_mun_parent, psi_nmu_parent, wl, wr, gamma_dev, rows_dev,
+                partners_dev, pad_dev, inv_n_dev)
     else:
-        args = (psi_mun_parent, psi_nmu_parent, wl, wr, gamma, rows,
-                np.empty((0,), np.int32) if partners is None else partners)
+        args = (psi_mun_parent, psi_nmu_parent, wl, wr, gamma_dev, rows_dev,
+                partners_dev)
     key = ('cct_parent_columns', plan, gemm, tuple(kgrid), tuple(psi_mun_parent.shape),
            str(psi_mun_parent.dtype), fuse_pad, len(rows), partners is not None,
            fft_close, eq_win, n_terms_prog, flip_groups)
