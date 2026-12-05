@@ -76,8 +76,23 @@ def test_semicore_count_from_the_atoms():
     assert n_sc == 86 and species == ((24, 2, 1), (53, 6, 7))
     assert semicore_bands(6, [14, 14])[0] == 0                    # never negative
     assert [outer_shell_electrons(z) for z in (1, 14, 24, 28, 46, 53)] == [1, 4, 1, 2, 0, 7]
-    with pytest.raises(ValueError, match="--semicore-bands"):
-        outer_shell_electrons(92)
+    # every atom to Z = 118 has a count (uranium in UO2 no longer refuses the selection); beyond, a refusal
+    assert [outer_shell_electrons(z) for z in (87, 92, 113, 118)] == [1, 2, 3, 8]
+    assert semicore_bands(14, [92, 8, 8]) == (0, ((92, 1, 2), (8, 2, 6)))
+    for bad in (0, 119):
+        with pytest.raises(ValueError, match="no outer-shell count"):
+            outer_shell_electrons(bad)
+
+
+def test_residual_capped_at_the_tested_top():
+    """Production right windows reach B/N_occ of 100 and more, beyond the fitted 47; the residual map would then
+    exceed the tested 1e-3 (at B/N_occ = 1e4 and 10 meV it exceeds 1, a count of zero).  The count uses at most
+    1e-3, so it errs high, and the out-of-range list says so."""
+    from centroid.count_rule import J_V_MAX
+    wide = count_rule(L=16, B=10000, n_occ=8, n_atoms=2, n_semicore=0, tolerance_mev=10)
+    assert wide.residual == J_V_MAX and wide.refined > count_rule(**SI, tolerance_mev=10).refined
+    assert any("capped at 1e-03" in item for item in wide.outside_tested())
+    assert count_rule(**SI).outside_tested() == ()
 
 
 def test_rule_is_extensive():

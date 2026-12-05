@@ -93,7 +93,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "is at least G times the block's leading score "
                         "(0 < G <= 1; default 0.7).")
     p.add_argument("--refine", choices=("none", "coulomb"), default="none",
-                   help="'coulomb': after the prune, move the orbit-closed "
+                   help="'coulomb': after the selection, move the orbit-closed "
                         "set downhill in the Coulomb-weighted fit residual "
                         "J = (J_v + J_x)/2 of the pair densities of the same "
                         "windows, with the deck's Coulomb kernel (slab "
@@ -132,10 +132,11 @@ def build_parser() -> argparse.ArgumentParser:
                         "lowest J is kept. 0 (default): 3 when the set has "
                         "fewer than 12 orbits, else 1.")
     p.add_argument("--semicore-bands", type=int, default=None, metavar="N",
-                   help="Count rule: spinor bands of shells below the atoms' "
-                        "outermost s shells (N_sc). Default: the file's "
-                        "electrons minus the atoms' outer-shell electrons; "
-                        "give it for a charged cell.")
+                   help="Semicore count N_sc (spinor bands of shells below "
+                        "the atoms' outermost s shells) of the by-hand row of "
+                        "the count block; the count itself does not use it. "
+                        "Default: the file's electrons minus the atoms' "
+                        "outer-shell electrons.")
     return p
 
 

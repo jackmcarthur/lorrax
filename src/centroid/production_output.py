@@ -227,7 +227,8 @@ def count_rule_lines(rule, *, species, written: int, refined: bool,
                         f"floor); {rule.unrefined} unrefined (x {UNREFINED:.2f})"),
         ("other tolerances", others),
         ("this run", f"{int(written)} written, {kind}: {ratio:.2f} x predicted"
-                     + (" (n_centroids = auto)" if auto else short)),
+                     + (" (n_centroids = auto)" if auto else "") + short),
+        ("scope", "Sigma_x RMS over the left window; QP energies needed up to 1.8 x (W pole model)"),
     ]
     if rule.residual < HARD_SHELL_RESIDUAL:
         rows.append(("hard shells", f"J_v below {_sci(HARD_SHELL_RESIDUAL, 0)}: "

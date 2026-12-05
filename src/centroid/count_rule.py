@@ -180,8 +180,13 @@ MATERIAL_DENSITY = 1.0e-3
 #: What the fitted and blind spectra cover: window tops (spinor bands), atoms
 #: per cell, residual.  ``(low, high)`` each.
 TESTED = {"L": (8, 72), "B": (40, 380), "atoms": (1, 8), "J_v": (1e-6, 1e-3)}
+#: Largest residual the count uses: the top of the tested range.  The map J_0 (B/N_occ)^p was fitted up to
+#: B/N_occ = 47; at the right windows of production runs (B/N_occ of 100 and more) it would exceed this, and
+#: at B/N_occ = 1e4 and 10 meV it gives J_v > 1, a count of zero.  Capped, the count errs high.
+J_V_MAX = 1.0e-3
 
-#: s and p electrons of the valence period, neutral ground state, Z = 1..86.
+#: s and p electrons of the valence period, neutral ground state, Z = 1..118 (actinides and 6d atoms counted
+#: like the lanthanides and 5d atoms of period 6: 7s2).
 _OUTER_SHELL = (
     1, 2,
     1, 2, 3, 4, 5, 6, 7, 8,
@@ -190,6 +195,8 @@ _OUTER_SHELL = (
     1, 2, 2, 2, 1, 1, 2, 1, 1, 0, 1, 2, 3, 4, 5, 6, 7, 8,
     1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
     2, 2, 2, 2, 2, 2, 1, 1, 2, 3, 4, 5, 6, 7, 8,
+    1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 4, 5, 6, 7, 8,
 )
 
 
@@ -200,7 +207,7 @@ def outer_shell_electrons(z: int) -> int:
     if not 1 <= z <= len(_OUTER_SHELL):
         raise ValueError(
             f"count rule: no outer-shell count for atomic number {z} "
-            f"(1 to {len(_OUTER_SHELL)}); pass --semicore-bands")
+            f"(1 to {len(_OUTER_SHELL)})")
     return _OUTER_SHELL[z - 1]
 
 
@@ -253,10 +260,12 @@ class CountRule:
 
     def outside_tested(self) -> tuple[str, ...]:
         """The inputs outside ``TESTED``, as ``'B = 1040 (40 to 380)'``."""
+        j0, p = residual_coefficients(self.tolerance_mev)
         values = (("L", self.L), ("B", self.B), ("atoms", self.n_atoms),
-                  ("J_v", self.residual))
+                  ("J_v", j0 * (self.B / self.n_occ) ** p))
         return tuple(
-            f"{name} = {value:.2e} ({TESTED[name][0]:g} to {TESTED[name][1]:g})"
+            f"J_v = {value:.2e} ({TESTED[name][0]:g} to {TESTED[name][1]:g}; "
+            f"{'capped at ' + format(J_V_MAX, '.0e') if value > J_V_MAX else 'used'})"
             if name == "J_v" else
             f"{name} = {value:g} ({TESTED[name][0]:g} to {TESTED[name][1]:g})"
             for name, value in values
@@ -276,7 +285,7 @@ def count_rule(*, L: float, B: float, n_occ: float, n_atoms: int,
     cbrt = lambda x: float(x) ** (1.0 / 3.0)
     volume = (cbrt(L - n_sc) + cbrt(B - n_sc)) ** 3 + SEMICORE * n_sc
     skin = A_ATOM * cbrt(n_atoms) + A_BAND * (cbrt(L) + cbrt(B))
-    residual = j0 * (float(B) / float(n_occ)) ** p
+    residual = min(J_V_MAX, j0 * (float(B) / float(n_occ)) ** p)
     # The fit runs from J = 1e-3, above J*: the logarithm keeps its sign.
     log_term = math.log(J_STAR / residual)
     floor = 0.5 * max(0.0, cbrt(volume) + skin * log_term) ** 3
@@ -425,7 +434,8 @@ def count_rule_for_windows(*, left, right, nspinor: int, n_occ_bands: int,
     tol = float(tolerance_mev)
     calibrated = [float(t) for t in sorted(TOLERANCES, reverse=True)]
     tolerances = [tol] + [t for t in calibrated if not same_tolerance(t, tol)]
-    residual = [residual_coefficients(t)[0] * (B / n_occ) ** residual_coefficients(t)[1] for t in tolerances]
+    residual = [min(J_V_MAX, residual_coefficients(t)[0] * (B / n_occ) ** residual_coefficients(t)[1])
+                for t in tolerances]
     space = phase_space_floor(
         densities[0], densities[1], cell_volume, left_bands=L, right_bands=B,
         n_atoms=n_atoms, residuals=residual)
@@ -446,7 +456,7 @@ def count_rule_for_windows(*, left, right, nspinor: int, n_occ_bands: int,
 
 
 __all__ = [
-    "A_ATOM", "A_BAND", "AUTO_COUNT", "BUFFER", "CountRule",
+    "A_ATOM", "A_BAND", "AUTO_COUNT", "BUFFER", "CountRule", "J_V_MAX",
     "DEFAULT_TOLERANCE", "GAMMA", "MATERIAL_DENSITY", "PhaseSpace",
     "count_argument", "phase_space_floor",
     "J_STAR", "SEMICORE", "TESTED", "TOLERANCES", "TOLERANCE_RANGE", "UNREFINED", "count_rule",

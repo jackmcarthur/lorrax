@@ -23,6 +23,9 @@ import numpy as np
 N_DETERMINISTIC_PROBES = 1      # the largest v_q(G) (the head at q = 0) carried exactly; B_DESIGN section 9
 STOP_RULE = (5, 0.03)           # (iterates, relative decrease of J): speed campaign's default, notes/O.md line 1
 RIDGE_REL = 1e-9                # lambda_q = RIDGE_REL tr(G_q) / N; inherited, tuned by nothing (B_DESIGN 9, 12)
+OCC_TOL = 1e-6                  # an occupation within this of 0 or 1 is filled or empty, as GW's insulator test
+TAU_DENOMINATOR = 48            # largest denominator a fractional translation is snapped to (exact fractions)
+TAU_SNAP_TOL = 1e-6             # ... when it is this close: the space-group finder's own tolerance
 
 
 def _refuse(name: str, got: str, want: str, why: str, fix: str):
@@ -60,20 +63,37 @@ def occupied_count(occupations) -> int:
     """Number of occupied bands, the same at every k: the projector ``D`` of the exchange term ``J_x``.
 
     ``occupations (..., n_k, n_band)`` as the file stores them.  Refuses ``GATE refine_occupations`` unless every
-    entry is 0 or 1 and every k (and spin) fills the same lowest bands: with smeared or k-dependent filling
-    ``D`` is not a projector on a band window and ``J_x`` as defined is not the exchange residual.
+    entry is within ``OCC_TOL`` of 0 or 1 (GW's insulator test) and every k (and spin) fills the same lowest bands:
+    with smeared or k-dependent filling ``D`` is not a projector on a band window and ``J_x`` as defined is not the
+    exchange residual.
     """
     occ = np.asarray(occupations, dtype=np.float64)
     occ = occ.reshape(-1, occ.shape[-1])
     count = int(round(float(occ[0].sum())))
     want = np.arange(occ.shape[-1]) < count
-    bad = np.flatnonzero(np.any(occ != want[None, :], axis=1))
+    bad = np.flatnonzero(np.any(np.abs(occ - want[None, :]) > OCC_TOL, axis=1))
     if bad.size:
         _refuse("refine_occupations", f"k-point {int(bad[0])} with occupations {occ[bad[0]].tolist()}",
-                f"the lowest {count} bands filled (occupation exactly 1) at every k, as at the first",
+                f"the lowest {count} bands filled (occupations within {OCC_TOL:g} of 1 and 0) at every k, as at the first",
                 "J_x is the exchange residual of an occupied band window", "use --refine none for a metal or a "
                 "smeared calculation")
     return count
+
+
+def exact_translations(tau) -> np.ndarray:
+    """``tau (n_sym, 3)`` with every component within ``TAU_SNAP_TOL`` of a fraction of denominator at most
+    ``TAU_DENOMINATOR`` replaced by that fraction (others unchanged).
+
+    The space-group finder accepts translations to 1e-6, the point lattice needs them to a hundredth of a step
+    (2e-8 at 484000 points): a screw axis read as 1/2 + 5e-8 would otherwise refuse the lattice.
+    """
+    from fractions import Fraction
+    t = np.asarray(tau, dtype=np.float64).copy()
+    for idx in np.ndindex(t.shape):
+        frac = Fraction(float(t[idx])).limit_denominator(TAU_DENOMINATOR)
+        if abs(float(frac) - float(t[idx])) <= TAU_SNAP_TOL:
+            t[idx] = float(frac)
+    return t
 
 
 def require_charge_channel(density_mode: str) -> None:
@@ -270,6 +290,7 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
     Rinv, tau = group
     if Rinv is None:
         Rinv, tau = np.eye(3, dtype=np.int64)[None], np.zeros((1, 3))
+    tau = exact_translations(tau)
     kgrid = tuple(int(v) for v in np.asarray(wfn.kgrid).reshape(-1)[:3])
     shift = np.asarray(wfn.shift, dtype=np.float64).reshape(-1)[:3]
     kpts = grid_kpoints(wfn.kvecs(k="full_bz"), kgrid, shift)

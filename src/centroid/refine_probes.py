@@ -22,7 +22,7 @@ from .refine_objective import k_minus_q
 _STREAM = 777       # offset of the generator seed: the stream of the measured runs of the speed campaign
 _BATCH_BYTES = 5e9  # product boxes of one probe batch per device (the speed campaign's value on an 80 GB A100)
 _BLOCK_BYTES = 12e9  # left-band boxes held at once per device (box and its transform, every q of the k): CrI3 at
-                     # 80 x 80 x 250, 144 left bands, 3 q needed 44 GB for these alone and 119 GB compiled
+                     # 80 x 80 x 250, 144 left bands, 9 q (a file without stored operations) needed 119 GB compiled
 _KERNEL: dict = {}  # one entry: the projection program of the present reader, mesh and shapes
 
 
