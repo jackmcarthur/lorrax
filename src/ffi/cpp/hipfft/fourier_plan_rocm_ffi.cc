@@ -61,6 +61,7 @@
 
 #include "../common/ffi_helpers.h"
 #include "../common/c_abi.h"
+#include "../common/fourier_plan_common.h"
 #include "../common/gpu_runtime.h"
 #include "../common/mkl_thread_pin.h"
 #include "../common/rtc_build.h"
@@ -191,47 +192,8 @@ static const Api& api() {
 
 // ---- the remap kernel (fourier_plan.cu's `remap`, hipRTC-built) ---------------------------
 // out[b, o_0, …] = s · in[b, map_0[o_0], …], and 0 where any map entry is < 0.
-struct RemapShape {
-    int d;
-    int64_t batch;
-    int64_t out_ext[3];
-    int64_t in_ext[3];
-    const int32_t* map[3];
-    uint32_t fd_d[3];      // Granlund-Montgomery 32-bit fast-divmod (fd_d[0] == 0: 64-bit fallback)
-    uint32_t fd_mul[3];
-    uint32_t fd_sh1[3];
-    uint32_t fd_sh2[3];
-};
-
-static inline void fill_fast_div32(RemapShape& s, int64_t total) {
-    bool u32 = (total <= 0xffffffffLL);
-    for (int a = 0; a < 3; ++a) {
-        if (a < s.d) {
-            if (s.out_ext[a] < 1 || s.out_ext[a] > 0x7fffffffLL) {
-                u32 = false;
-                s.fd_d[a] = 1u; s.fd_mul[a] = 0u; s.fd_sh1[a] = 0u; s.fd_sh2[a] = 0u;
-            } else {
-                const uint32_t d = static_cast<uint32_t>(s.out_ext[a]);
-                if (d <= 1u) {
-                    s.fd_d[a] = 1u; s.fd_mul[a] = 0u; s.fd_sh1[a] = 0u; s.fd_sh2[a] = 0u;
-                } else {
-                    uint32_t l = 0u, p = 1u;
-                    while (p < d) { p <<= 1; ++l; }
-                    const uint64_t diff = static_cast<uint64_t>(p) - static_cast<uint64_t>(d);
-                    s.fd_d[a] = d;
-                    s.fd_mul[a] = (diff == 0u)
-                        ? 0u
-                        : static_cast<uint32_t>(((diff << 32) / static_cast<uint64_t>(d)) + 1ULL);
-                    s.fd_sh1[a] = 1u;
-                    s.fd_sh2[a] = l - 1u;
-                }
-            }
-        } else {
-            s.fd_d[a] = 1u; s.fd_mul[a] = 0u; s.fd_sh1[a] = 0u; s.fd_sh2[a] = 0u;
-        }
-    }
-    if (!u32) s.fd_d[0] = 0u;
-}
+using lorrax_ffi::fourier_plan_common::RemapShape;
+using lorrax_ffi::fourier_plan_common::fill_fast_div32;
 
 static const char* kRemapSrc = R"__lrx__(
 struct Z { double x, y; };
@@ -586,29 +548,13 @@ struct Plan {
     std::vector<void*> owned;              // device allocations
 };
 
-constexpr int64_t kIntMax = 2147483647LL;
-static bool fits_int(std::initializer_list<int64_t> v) {
-    for (int64_t x : v) if (x < 0 || x > kIntMax) return false;
-    return true;
-}
-constexpr double kPi = 3.14159265358979323846;
+using lorrax_ffi::fourier_plan_common::kIntMax;
+using lorrax_ffi::fourier_plan_common::kPi;
+using lorrax_ffi::fourier_plan_common::fits_int;
+using lorrax_ffi::fourier_plan_common::prod;
 
 static std::mutex g_mu;
 static std::map<std::string, std::unique_ptr<Plan>> g_plans;
-
-// A[j', j] = s·exp(sign·2πi·(o[j']·i[j] mod n)/n), row-major (n_out × n_in).
-static std::vector<Z> fourier_matrix(int64_t n, const int64_t* o, int64_t n_out, const int64_t* in,
-                                     int64_t n_in, int sign, double s) {
-    std::vector<Z> a(size_t(n_out) * size_t(n_in));
-    for (int64_t r = 0; r < n_out; ++r)
-        for (int64_t c = 0; c < n_in; ++c) {
-            int64_t m = ((o[r] % n) * (in[c] % n)) % n;
-            if (2 * m > n) m -= n;
-            const double ang = sign * 2.0 * kPi * double(m) / double(n);
-            a[size_t(r) * n_in + c] = Z{s * std::cos(ang), s * std::sin(ang)};
-        }
-    return a;
-}
 
 template <class T>
 static ffi::Error upload(Plan& p, const std::vector<T>& h, T** dptr) {
@@ -618,12 +564,6 @@ static ffi::Error upload(Plan& p, const std::vector<T>& h, T** dptr) {
     LORRAX_GPU_CHECK(lrx::gpu::memcpy_sync(ptr, h.data(), h.size() * sizeof(T), lrx::gpu::kHostToDevice));
     *dptr = static_cast<T*>(ptr);
     return ffi::Error::Success();
-}
-
-static int64_t prod(const int64_t* e, int d) {
-    int64_t r = 1;
-    for (int a = 0; a < d; ++a) r *= e[a];
-    return r;
 }
 
 // build_plan: the CUDA leg's build_plan without the fused pair (attributes identical).
@@ -705,8 +645,9 @@ static ffi::Error build_plan(Plan& p, int64_t batch, ffi::Span<const int64_t> n,
             Step st;
             st.kind = Step::kGemm;
             st.axis = a;
-            auto h = fourier_matrix(n[a], out_idx.begin() + ooff[a], kout[a], in_idx.begin() + ioff[a],
-                                    kin[a], sign, scale[a]);
+            auto h = fourier_plan_common::fourier_matrix<Z>(
+                n[a], out_idx.begin() + ooff[a], kout[a], in_idx.begin() + ioff[a],
+                kin[a], sign, scale[a]);
             if (auto e = upload(p, h, &st.mat); e.failure()) return e;
             if (alpha_pending) {
                 st.sr = fft_scale;
