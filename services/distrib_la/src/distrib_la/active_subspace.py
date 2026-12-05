@@ -15,7 +15,7 @@ import jax
 import jax.numpy as jnp
 
 from distrib_la.chol_qr import batched_chol_qr2
-from distrib_la.loader import active_eigh_workspace, probe_target
+from distrib_la.loader import probe_target
 from lxkit import device_vendor
 
 
@@ -53,21 +53,16 @@ def _flat(array, *, local_shard=False):
 class LocalSubspacePlan:
     """Resolved complex128 native operations; vector axes are process-local.
 
-    ``vendor`` is the device leg's vendor (``lxkit.LEGS[...].vendor``: ``cuda`` or
-    ``rocm``); it names the plan's backend and never selects code (the lowering
-    platform picks the leg's registered handler).  ``handlers`` is the leg's
-    implementation (:data:`NATIVE_HANDLERS`): ``"blas"`` (CUDA: cuBLAS/cuSOLVERDn
-    on the active dimensions, descriptors read on the host) or ``"devsize"``
-    (ROCM: run-time compiled kernels reading the descriptors on the device -- no
-    per-call host sync -- and the capacity eigensolve, :meth:`_capacity_eigh`).
+    Both CUDA and ROCm legs run the ``"devsize"`` device-descriptor kernels
+    (no per-call host sync) and :meth:`_capacity_eigh`.
     """
     capacity: int
     n_eig: int
-    lwork: int
+    lwork: int = 0
     local_shard: bool = False
     max_block_size: int | None = None
     vendor: str = 'cuda'
-    handlers: str = 'blas'
+    handlers: str = 'devsize'
     leg_key: str = 'CUDA'
     cubin_dir: str = ''
 
@@ -85,10 +80,9 @@ class LocalSubspacePlan:
         return vectors
 
     def _ffi_call(self, *args, **kwargs):
-        """``jax.ffi.ffi_call`` with the leg's handler attributes bound (devsize: the
-        run-time compiled kernels' image cache directory; blas/distributed_ortho: none)."""
+        """``jax.ffi.ffi_call`` binding the run-time kernel image cache dir."""
         call = jax.ffi.ffi_call(*args, **kwargs)
-        if self.handlers != 'devsize' or (args and args[0] == 'lorrax_active_subspace_distributed_ortho'):
+        if args and args[0] == 'lorrax_active_subspace_distributed_ortho':
             return call
         return lambda *a, **k: call(*a, cubin_dir=self.cubin_dir, **k)
 
@@ -97,18 +91,9 @@ class LocalSubspacePlan:
 
     @property
     def workspace_specs(self):
-        """Declared eigensolve and Gram scratch, excluding the caller's arrays."""
+        """Declared Gram scratch, excluding the caller's arrays."""
         cap, b = self.capacity, self.n_eig
-        if self.handlers == 'devsize':   # the capacity eigensolve's scratch is XLA's allocator
-            return {
-                'gram': jax.ShapeDtypeStruct((cap, self.max_block_size or b), jnp.complex128),
-                'blas': jax.ShapeDtypeStruct((4*1024*1024,), jnp.uint8),
-                'qr_r': jax.ShapeDtypeStruct(((self.max_block_size or b),)*2, jnp.complex128),
-            }
         return {
-            'eigh': jax.ShapeDtypeStruct((cap*cap+self.lwork,), jnp.complex128),
-            'eigenvalues': jax.ShapeDtypeStruct((cap,), jnp.float64),
-            'info': jax.ShapeDtypeStruct((1,), jnp.int32),
             'gram': jax.ShapeDtypeStruct((cap, self.max_block_size or b), jnp.complex128),
             'blas': jax.ShapeDtypeStruct((4*1024*1024,), jnp.uint8),
             'qr_r': jax.ShapeDtypeStruct(((self.max_block_size or b),)*2, jnp.complex128),
@@ -116,37 +101,19 @@ class LocalSubspacePlan:
 
     def eigh(self, h, active):
         """Lowest active pairs; missing values are inf and unused columns zero."""
-        cap, b = self.capacity, self.n_eig
+        cap = self.capacity
         if h.shape != (cap, cap) or h.dtype != jnp.complex128:
             raise ValueError('projected Hamiltonian differs from the declared plan')
-        if self.handlers == 'devsize':
-            return self._capacity_eigh(h, active)
-        outputs = (
-            jax.ShapeDtypeStruct((b,), jnp.float64),
-            jax.ShapeDtypeStruct((cap, b), jnp.complex128),
-            *tuple(self.workspace_specs[k] for k in ('eigh', 'eigenvalues', 'info')),
-        )
-        call = self._ffi_call(
-            'lorrax_active_subspace_eigh', outputs,
-            input_layouts=[(1, 0), ()],
-            output_layouts=[(0,), (1, 0), (0,), (0,), (0,)],
-            vmap_method='sequential')
-        e, c, _, _, info = call(self._flat(h), jnp.asarray(active, jnp.int32))
-        e = jnp.where(jnp.arange(b) < active, e, jnp.inf)
-        return jnp.where(info[0] == 0, e, jnp.nan), c
+        return self._capacity_eigh(h, active)
 
     def _capacity_eigh(self, h, active):
-        """The eigensolve with no size read: one rocSOLVER call on the CAPACITY matrix.
+        """Device-side capacity eigensolve with no host size read.
 
-        A is the active block's lower triangle mirrored (the host and XLA routes' matrix);
-        the inactive diagonal holds distinct values in [shift, 2 shift), shift twice the
-        block's Gershgorin bound, so every active eigenvalue sorts first and no padded
-        cluster is degenerate.  rocSOLVER zheevd fails on structured (block-diagonal,
-        real-valued) matrices (``local_eigh`` module docstring), so the solve is of
-        B = H A H with ``local_eigh``'s fixed dense reflector, through its shared
-        per-leg solve policy (native batch 1 inside its measured window, jaxlib
-        outside). A failed or non-finite solve is NaN. C = H C_B is masked to
-        the active block; a scalar active block is answered exactly. Cost O(capacity^3) per call.
+        Mirrors the active block's lower triangle and places distinct shifted
+        diagonal entries in the inactive tail so active eigenvalues sort first.
+        ROCm conjugates by a fixed Householder reflector ``B = H A H`` to avoid
+        rocSOLVER zheevd failures on structured matrices; CUDA solves ``A``
+        directly (saving 2 matrix ops per Davidson iteration).
         """
         from distrib_la.local_eigh import _solve, _reflector
         cap, b = self.capacity, self.n_eig
@@ -159,13 +126,17 @@ class LocalSubspacePlan:
         bound = jnp.max(jnp.sum(jnp.abs(a), axis=1))
         shift = jnp.where(bound > 0, 2 * bound, 1.0)
         a = a + jnp.diag(jnp.where(inside, 0.0, shift * (1.0 + idx / cap))).astype(a.dtype)
-        u = _reflector(cap, jnp.complex128)
-        au = a @ u
-        uau = jnp.real(jnp.vdot(u, au))
-        bm = (a - 2 * u[:, None] * jnp.conj(au)[None, :] - 2 * au[:, None] * jnp.conj(u)[None, :]
-              + 4 * uau * (u[:, None] * jnp.conj(u)[None, :]))
-        w, vb = _solve(bm)
-        c = (vb - 2 * u[:, None] * (jnp.conj(u) @ vb)[None, :])[:, :b]
+        if self.vendor == 'rocm':
+            u = _reflector(cap, jnp.complex128)
+            au = a @ u
+            uau = jnp.real(jnp.vdot(u, au))
+            bm = (a - 2 * u[:, None] * jnp.conj(au)[None, :] - 2 * au[:, None] * jnp.conj(u)[None, :]
+                  + 4 * uau * (u[:, None] * jnp.conj(u)[None, :]))
+            w, vb = _solve(bm)
+            c = (vb - 2 * u[:, None] * (jnp.conj(u) @ vb)[None, :])[:, :b]
+        else:
+            w, v = _solve(a)
+            c = v[:, :b]
         e = w[:b]
         column = jnp.arange(b) < m
         alpha = a[0, 0]
@@ -313,36 +284,28 @@ class LocalSubspacePlan:
 
 #: The handlers every native local plan calls (``distributed_ortho`` is the
 #: opt-in collective one, probed by ``subspace._distribute``).
-NATIVE_LOCAL_OPS = ('eigh', 'project', 'reconstruct', 'ortho', 'store', 'gram',
+NATIVE_LOCAL_OPS = ('project', 'reconstruct', 'ortho', 'store', 'gram',
                     'subtract', 'subtract_gram')
 
-#: The native implementation per device leg -- a backend preference of this service (as
-#: ``subspace.SUBSPACE_ROUTE``).  ``"blas"``: cuBLAS/cuSOLVERDn on the active dimensions
-#: (``active_ops.cc``, ``active_eigh.cc``; each handler reads its descriptor on the host).
-#: ``"devsize"``: ``active_devsize.cc``, run-time compiled kernels that read the descriptor on
-#: the device (no per-call host sync, owner rule), and :meth:`LocalSubspacePlan._capacity_eigh`
-#: (no ``lorrax_active_subspace_eigh``).
+#: Both device legs run ``"devsize"`` (device-side descriptors, no host sync).
 NATIVE_HANDLERS = {"CUDA": "devsize", "ROCM": "devsize"}
 
 
 def native_fields(leg):
     """The plan fields of ``leg``'s native implementation (and probe its targets)."""
     handlers = NATIVE_HANDLERS[leg.key]
-    ops = NATIVE_LOCAL_OPS if handlers == 'blas' else NATIVE_LOCAL_OPS[1:]
-    for op in ops:
+    for op in NATIVE_LOCAL_OPS:
         result = probe_target('lorrax_active_subspace_'+op, leg.key)
         if not result.ok:
             raise RuntimeError(f'active subspace provider unavailable: {result}')
-    cubin_dir = ''
-    if handlers == 'devsize':
-        from distrib_la.local_eigh import BATCHED_EIGH_ROUTE
-        row = BATCHED_EIGH_ROUTE.get(leg.key)
-        if row is not None:
-            result = probe_target(row.target, leg.key)
-            if not result.ok:
-                raise RuntimeError(f'active subspace capacity eigensolve unavailable: {result}')
-        from lxkit import user_cache_dir
-        cubin_dir = str(user_cache_dir('active_subspace'))
+    from distrib_la.local_eigh import BATCHED_EIGH_ROUTE
+    row = BATCHED_EIGH_ROUTE.get(leg.key)
+    if row is not None:
+        result = probe_target(row.target, leg.key)
+        if not result.ok:
+            raise RuntimeError(f'active subspace capacity eigensolve unavailable: {result}')
+    from lxkit import user_cache_dir
+    cubin_dir = str(user_cache_dir('active_subspace'))
     return dict(vendor=leg.vendor, handlers=handlers, leg_key=leg.key, cubin_dir=cubin_dir)
 
 
@@ -377,5 +340,4 @@ def plan_local_subspace(*, capacity: int, n_eig: int, max_block_size: int | None
     fields = native_fields(leg)
     if max_block_size is not None and (not isinstance(max_block_size, int) or not 1 <= max_block_size < 2**31):
         raise ValueError('max_block_size must be a positive Python integer below 2**31')
-    lwork = active_eigh_workspace(capacity, leg.key) if fields['handlers'] == 'blas' else 0
-    return LocalSubspacePlan(capacity, n_eig, lwork, max_block_size=max_block_size, **fields)
+    return LocalSubspacePlan(capacity, n_eig, 0, max_block_size=max_block_size, **fields)

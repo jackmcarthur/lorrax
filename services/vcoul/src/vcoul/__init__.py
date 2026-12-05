@@ -40,10 +40,9 @@ WHO CALLS WHAT
     is the deck-facing wrapper (called by ``gw.head_correction``'s
     HeadResolver in both the epshead and the anisotropic-S(ω) flavour).
     **The slab (``sys_dim = 2``) evaluates it on the exact Wigner--Seitz
-    polygon cubature** ``slab_minibz_photon_cubature`` issues below — ONE
-    q→0 cell-average owner shared with the packed bispinor Γ completion —
-    and reaches the superseded scrambled-Sobol draw only through the named
-    ``rule="sobol_debug"`` (``Q0_RULE_EXACT`` / ``Q0_RULE_SOBOL_DEBUG``).
+    polygon cubature** ``slab_minibz_photon_cubature`` issues below
+    (``Q0_RULE_EXACT``) — ONE q→0 cell-average owner shared with the packed
+    bispinor Γ completion.
     The bulk (``sys_dim = 3``) keeps its incumbent Sobol + Baldereschi
     sphere rule: the polygon construction is two-dimensional.
 ``minibz_voronoi_batches`` / ``minibz_average`` / ``minibz_inscribed_sphere_r2``
@@ -143,8 +142,7 @@ from vcoul.minibz import (
     sample_minibz_qpoints,
     wrap_points_to_voronoi,
 )
-from vcoul.slab_2d import (Q0_RULE_EXACT, Q0_RULE_SOBOL_DEBUG, Slab2D,
-                           SlabQ0Certificate)
+from vcoul.slab_2d import Q0_RULE_EXACT, Slab2D, SlabQ0Certificate
 from vcoul.sphere import (
     bare_coulomb_sphere_indices,
     bare_coulomb_sphere_mask,
@@ -167,8 +165,8 @@ __all__ = [
     # long-range channels (W densification)
     "LRChannels", "lr_channels", "lr_kernel", "ws_shift", "inscribed_radius",
     "Bulk3D", "Slab2D", "Box0D",
-    # the slab q->0 cell-average rule selection (no silent alternative)
-    "Q0_RULE_EXACT", "Q0_RULE_SOBOL_DEBUG", "SlabQ0Certificate",
+    # the slab q->0 cell-average rule
+    "Q0_RULE_EXACT", "SlabQ0Certificate",
     # standalone host quadrature owner
     "GAUSS_LEGENDRE_INTERVAL_PROVENANCE", "gauss_legendre_interval",
     # mini-BZ sampling / averaging

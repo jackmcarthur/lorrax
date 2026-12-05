@@ -34,7 +34,7 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 from jax import shard_map
 from distrib_la.matmul import MATMUL_BACKEND_CHOICES, _mesh_shape, _zeros
 from distrib_la.resolve import mesh_platform
-from distrib_la._active_local import active_local_guard, active_local_route
+from distrib_la._active_local import active_local_route
 
 __all__ = ["GemmPlan", "gemm_plan", "local_gemm_plan"]
 
@@ -76,9 +76,19 @@ def _same_layout(have, want: NamedSharding) -> bool:
             and getattr(have, "mesh", None) == want.mesh)
 
 
+def _validate_plan_scalars(m, k, n, nq, dtype, alpha, beta, *, caller: str):
+    m, k, n, nq = (_as_extent(label, value) for label, value in
+                   (("m", m), ("k", k), ("n", n), ("nq", nq)))
+    dtype = jnp.dtype(dtype)
+    _validate_dtype(dtype)
+    alpha_c, beta_c = _as_scalar("alpha", alpha), _as_scalar("beta", beta)
+    if dtype.kind != "c" and (alpha_c.imag or beta_c.imag):
+        raise ValueError(f"{caller}: alpha/beta must be real for real dtype {dtype}")
+    return m, k, n, nq, dtype, alpha_c, beta_c
+
+
 def _prepare_host_bounds(plan: "GemmPlan", lo, hi):
-    """Validate eager bounds; return them expanded to int32 ``(nq, 2)`` and the
-    immutable int64 attribute form the local CUDA prepared kernel takes."""
+    """Validate eager bounds; return them expanded to read-only int32 ``(nq, 2)``."""
     try:
         indices = tuple(np.asarray(value) for value in (lo, hi))
     except Exception as exc:  # JAX tracers and non-array-like values refuse here.
@@ -101,10 +111,8 @@ def _prepare_host_bounds(plan: "GemmPlan", lo, hi):
         raise ValueError(
             "gemm_plan.prepare_active_range: bounds must fit signed int32")
     expanded = np.broadcast_to(raw, (plan.nq, 2)).astype(np.int32, copy=True)
-    active_bounds = np.asarray(raw, dtype=np.int64).reshape(-1).copy()
     expanded.setflags(write=False)
-    active_bounds.setflags(write=False)
-    return expanded, active_bounds
+    return expanded
 
 
 def _check_operand(plan: "GemmPlan", label: str, x, shape: tuple[int, int, int],
@@ -222,55 +230,25 @@ class GemmPlan:
             return self._fn_no_c(A, B)
         _check_operand(self, "C/out", c_or_out, (self.nq, self.m, self.n),
                       self.out_sharding)
+        if self.beta == 0 and self._fn_no_c is not None:
+            return self._fn_no_c(A, B)
         return self._fn_with_c(A, B, c_or_out)
 
-    def active_range(self, A, B, lo, hi, C=None, *, out=None, weights=None, conj_b=False):
-        """Contract exact intervals, optionally scaling columns by weights[nq,K].
-
-        Construct with ``enable_active_range=True``. Full allocation shapes
-        and output placement stay fixed; bounds are replicated integer scalars
-        or arrays of shape (nq,). Each local product (the face backend's panel
-        products, the local backend's tile) runs over the interval only: the
-        device-bounds kernel on CUDA and ROCm, bounded JAX panels on cpu
-        (``ACTIVE_LOCAL_ROUTE``). Neither route
-        multiplies inactive tails.
-
-        ``conj_b``: contract ``conj(B)`` without forming it -- the device route conjugates on
-        load; every other route conjugates inside its own jit (as a caller's ``jnp.conj``).
-
-        Require 0 <= lo <= hi <= K. Invalid Python integer bounds raise eagerly;
-        invalid traced bounds raise in the native provider or produce an
-        all-NaN result on the callback-free local backend. C/out have the same
-        beta and donation semantics as ``__call__``.
-        """
-        if self._active_fn_with_c is None:
-            raise ValueError("gemm_plan: active_range requires enable_active_range=True")
+    def _dispatch_active(self, A, B, bounds, C, out, weights, *, conj_b: bool, label: str):
         if C is not None and out is not None:
-            raise ValueError("gemm_plan.active_range: pass C or out, not both")
+            raise ValueError(f"{label}: pass C or out, not both")
         if out is not None and self.beta != 0:
-            raise ValueError("gemm_plan.active_range: out= requires beta==0")
+            raise ValueError(f"{label}: out= requires beta==0")
         _check_operand(self, "A", A, (self.nq, self.m, self.k), self.in_sharding_a)
         _check_operand(self, "B", B, (self.nq, self.k, self.n), self.in_sharding_b)
-        if isinstance(lo, int) and isinstance(hi, int) and not 0 <= lo <= hi <= self.k:
-            raise ValueError("gemm_plan.active_range: require 0 <= lo <= hi <= K")
-        indices = tuple(jnp.asarray(v) for v in (lo, hi))
-        if any(v.shape not in ((), (self.nq,)) or not jnp.issubdtype(v.dtype, jnp.integer)
-               for v in indices):
-            raise TypeError("gemm_plan.active_range: bounds must be integer scalars or shape(nq,)")
-        raw_bounds = jnp.stack(jnp.broadcast_arrays(*indices), axis=-1).reshape(-1, 2)
-        # Preserve invalid wide integers as a refusal, rather than wrapping
-        # (e.g. 2**32 to zero) while packing the native int32 operands.
-        valid = jnp.all((raw_bounds >= 0) & (raw_bounds <= self.k))
-        bounds = jnp.broadcast_to(jnp.where(valid, raw_bounds, -1).astype(jnp.int32),
-                                  (self.nq, 2))
         if weights is not None:
             weights = jnp.asarray(weights)
             if self.dtype.kind != "c" and jnp.issubdtype(weights.dtype, jnp.complexfloating):
-                raise TypeError("gemm_plan.active_range: complex weights require a complex plan")
+                raise TypeError(f"{label}: complex weights require a complex plan")
             weights = weights.astype(self.dtype)
             if weights.shape != (self.nq, self.k):
-                raise ValueError("gemm_plan.active_range: weights must have shape(nq,K)")
-        if weights is None:
+                raise ValueError(f"{label}: weights must have shape(nq,K)")
+        else:
             weights = jnp.ones((self.nq, self.k), dtype=self.dtype)
         fn_no_c, fn_with_c = self._active_fn_no_c, self._active_fn_with_c
         if conj_b and self.dtype.kind == "c":
@@ -278,92 +256,53 @@ class GemmPlan:
                 fn_no_c, fn_with_c = self._active_fn_conj_no_c, self._active_fn_conj_with_c
             else:
                 B = jnp.conj(B)
-        active_args = (A, B, bounds, weights)
         c = C if C is not None else out
         if c is None:
             if fn_no_c is None:
-                raise ValueError("gemm_plan.active_range: C is required when beta != 0")
-            return fn_no_c(*active_args)
+                raise ValueError(f"{label}: C is required when beta != 0")
+            return fn_no_c(A, B, bounds, weights)
         _check_operand(self, "C/out", c, (self.nq, self.m, self.n), self.out_sharding)
-        return fn_with_c(*active_args, c)
+        if self.beta == 0 and fn_no_c is not None:
+            return fn_no_c(A, B, bounds, weights)
+        return fn_with_c(A, B, bounds, weights, c)
+
+    def active_range(self, A, B, lo, hi, C=None, *, out=None, weights=None, conj_b=False):
+        """Contract exact intervals, optionally scaling columns by weights[nq,K].
+
+        Construct with ``enable_active_range=True``. Full allocation shapes
+        and output placement stay fixed; bounds are replicated integer scalars
+        or arrays of shape (nq,). Each local product runs over the interval only:
+        the device-bounds kernel on CUDA/ROCm, bounded JAX panels on cpu.
+
+        ``conj_b``: contract ``conj(B)`` without forming it -- the device route
+        conjugates on load; other routes conjugate inside their own jit.
+        """
+        if self._active_fn_with_c is None:
+            raise ValueError("gemm_plan: active_range requires enable_active_range=True")
+        if isinstance(lo, int) and isinstance(hi, int) and not 0 <= lo <= hi <= self.k:
+            raise ValueError("gemm_plan.active_range: require 0 <= lo <= hi <= K")
+        indices = tuple(jnp.asarray(v) for v in (lo, hi))
+        if any(v.shape not in ((), (self.nq,)) or not jnp.issubdtype(v.dtype, jnp.integer)
+               for v in indices):
+            raise TypeError("gemm_plan.active_range: bounds must be integer scalars or shape(nq,)")
+        raw_bounds = jnp.stack(jnp.broadcast_arrays(*indices), axis=-1).reshape(-1, 2)
+        valid = jnp.all((raw_bounds >= 0) & (raw_bounds <= self.k))
+        bounds = jnp.broadcast_to(jnp.where(valid, raw_bounds, -1).astype(jnp.int32),
+                                  (self.nq, 2))
+        return self._dispatch_active(A, B, bounds, C, out, weights,
+                                     conj_b=conj_b, label="gemm_plan.active_range")
 
     def prepare_active_range(self, lo, hi):
-        """Capture eager bounds and return a trace-safe interval callable.
-
-        The returned function has signature
-        ``fn(A, B, C=None, *, out=None, weights=None)``. A local CUDA plan
-        encodes the immutable bounds as FFI attributes, so repeated calls
-        perform no device-to-host bounds transfer; the face backend and the
-        CPU local plan close over the same constant bounds.  Prepared kernels
-        compile on first use and allocate no warmup operands.
-        """
+        """Capture eager bounds and return a trace-safe interval callable
+        ``fn(A, B, C=None, *, out=None, weights=None)`` closing over those constant bounds."""
         if self._active_fn_with_c is None:
             raise ValueError(
                 "gemm_plan: prepare_active_range requires enable_active_range=True")
-        expanded, active_bounds = _prepare_host_bounds(self, lo, hi)
-        constant_bounds = jnp.asarray(expanded, dtype=jnp.int32)
-        a_spec, b_spec, out_spec = (self.in_sharding_a.spec,
-                                    self.in_sharding_b.spec,
-                                    self.out_sharding.spec)
-        platform = mesh_platform(self.mesh)
-        if self.backend == "local" and active_local_route(platform) == "native":
-            from distrib_la._active_local_cuda import (
-                prepared_active_local_cuda,
-                require_prepared_active_local_cuda,
-            )
-            require_prepared_active_local_cuda(platform)
-            local_impl = partial(prepared_active_local_cuda, active_bounds=active_bounds,
-                                 alpha=self.alpha, beta=self.beta)
-            prepared_no_c = None
-            if self.beta == 0:
-                prepared_no_c = jax.jit(shard_map(
-                    lambda a, b, weight: local_impl(a, b, weights=weight),
-                    mesh=self.mesh, in_specs=(a_spec, b_spec, P()),
-                    out_specs=out_spec, check_vma=False))
-                prepared_with_c = lambda a, b, weight, _c: prepared_no_c(a, b, weight)
-            else:
-                prepared_with_c = jax.jit(shard_map(
-                    lambda a, b, weight, c: local_impl(a, b, weights=weight, c=c),
-                    mesh=self.mesh, in_specs=(a_spec, b_spec, P(), out_spec),
-                    out_specs=out_spec, check_vma=False), donate_argnums=(3,))
-        else:
-            active_no_c, active_with_c = self._active_fn_no_c, self._active_fn_with_c
-            prepared_no_c = (None if active_no_c is None else
-                             lambda a, b, weight: active_no_c(a, b, constant_bounds, weight))
-            prepared_with_c = lambda a, b, weight, c: active_with_c(a, b, constant_bounds, weight, c)
+        constant_bounds = jnp.asarray(_prepare_host_bounds(self, lo, hi), dtype=jnp.int32)
 
         def prepared(A, B, C=None, *, out=None, weights=None):
-            if C is not None and out is not None:
-                raise ValueError(
-                    "gemm_plan prepared active_range: pass C or out, not both")
-            if out is not None and self.beta != 0:
-                raise ValueError(
-                    "gemm_plan prepared active_range: out= requires beta==0")
-            _check_operand(self, "A", A, (self.nq, self.m, self.k),
-                           self.in_sharding_a)
-            _check_operand(self, "B", B, (self.nq, self.k, self.n),
-                           self.in_sharding_b)
-            if weights is not None:
-                weights = jnp.asarray(weights)
-                if (self.dtype.kind != "c" and
-                        jnp.issubdtype(weights.dtype, jnp.complexfloating)):
-                    raise TypeError(
-                        "gemm_plan prepared active_range: complex weights require a complex plan")
-                weights = weights.astype(self.dtype)
-                if weights.shape != (self.nq, self.k):
-                    raise ValueError(
-                        "gemm_plan prepared active_range: weights must have shape(nq,K)")
-            else:
-                weights = jnp.ones((self.nq, self.k), dtype=self.dtype)
-            c = C if C is not None else out
-            if c is None:
-                if prepared_no_c is None:
-                    raise ValueError(
-                        "gemm_plan prepared active_range: C is required when beta != 0")
-                return prepared_no_c(A, B, weights)
-            _check_operand(self, "C/out", c, (self.nq, self.m, self.n),
-                           self.out_sharding)
-            return prepared_with_c(A, B, weights, c)
+            return self._dispatch_active(A, B, constant_bounds, C, out, weights,
+                                         conj_b=False, label="gemm_plan prepared active_range")
 
         return prepared
 
@@ -406,13 +345,8 @@ def local_gemm_plan(mesh: Mesh, *, m: int, k: int, n: int, nq: int,
 def _local_plan(mesh: Mesh, *, m, k, n, nq, dtype, alpha, beta,
                 reduction_axis, out_spec, enable_active_range, warmup) -> GemmPlan:
     """:func:`local_gemm_plan`."""
-    m, k, n, nq = (_as_extent(label, value) for label, value in
-                   (("m", m), ("k", k), ("n", n), ("nq", nq)))
-    dtype = jnp.dtype(dtype)
-    _validate_dtype(dtype)
-    alpha, beta = _as_scalar("alpha", alpha), _as_scalar("beta", beta)
-    if dtype.kind != "c" and (alpha.imag or beta.imag):
-        raise ValueError("local_gemm_plan: alpha/beta must be real for real dtype")
+    m, k, n, nq, dtype, alpha, beta = _validate_plan_scalars(
+        m, k, n, nq, dtype, alpha, beta, caller="local_gemm_plan")
     px, py = _mesh_shape(mesh)
     out_spec = P(None, "x", "y") if out_spec is None else out_spec
     flat_columns = (len(out_spec) == 3 and out_spec[1] is None
@@ -443,20 +377,14 @@ def _local_plan(mesh: Mesh, *, m, k, n, nq, dtype, alpha, beta,
     active_impl = None
     if enable_active_range:
         platform = mesh_platform(mesh)
-        if active_local_route(platform) == "native":
-            from distrib_la._active_local_cuda import (active_local_cuda,
-                                                       require_active_local_cuda)
-            require_active_local_cuda(platform)
-            active_impl = (active_local_cuda if active_local_guard(platform) == "cond" else
-                           partial(active_local_cuda, guard=active_local_guard(platform)))
-        elif active_local_route(platform) == "device":
+        if active_local_route(platform) == "device":
             from distrib_la._active_local_device import (active_local_device,
                                                          require_active_local_device)
             require_active_local_device(platform)
             active_impl = active_local_device
         else:
-            from distrib_la._active_local import local_active_impl
-            active_impl = local_active_impl(mesh_platform(mesh))
+            from distrib_la._active_local import active_local_matmul
+            active_impl = active_local_matmul
     a_sh, b_sh, out_sh = (NamedSharding(mesh, spec)
                            for spec in (a_spec, b_spec, out_spec))
     local = partial(_axis_matmul, alpha=alpha, beta=beta, reduction_axis=reduction_axis)
@@ -548,7 +476,7 @@ def _panel_plan(mesh: Mesh, *, m, k, n, nq, dtype, alpha, beta) -> GemmPlan:
     def finish(d, c):
         if alpha != 1:
             d = jnp.asarray(a_scale, dtype) * d
-        return d if c is None else d + jnp.asarray(b_scale, dtype) * c
+        return d if (c is None or beta == 0) else d + jnp.asarray(b_scale, dtype) * c
 
     def product(a, b, bounds=None, weights=None):
         return panel_matmul(a, b, mesh=mesh, panel_bytes=tile, bounds=bounds, weights=weights)
@@ -557,11 +485,11 @@ def _panel_plan(mesh: Mesh, *, m, k, n, nq, dtype, alpha, beta) -> GemmPlan:
 
     @cuda_lhs_jit(mesh)
     def with_c(a, b, c):
-        return finish(product(a, b), c)
+        return finish(product(a, b), None if beta == 0 else c)
 
     @cuda_lhs_jit(mesh)
     def active_with_c(a, b, bounds, w, c):
-        return finish(product(a, b, bounds, w), c)
+        return finish(product(a, b, bounds, w), None if beta == 0 else c)
 
     if beta == 0:
         @cuda_lhs_jit(mesh)
@@ -572,8 +500,7 @@ def _panel_plan(mesh: Mesh, *, m, k, n, nq, dtype, alpha, beta) -> GemmPlan:
         def active_no_c(a, b, bounds, w):
             return finish(product(a, b, bounds, w), None)
     else:
-        no_c = None
-        active_no_c = None
+        no_c = active_no_c = None
     return GemmPlan(mesh=mesh, backend="panel_matmul", m=m, k=k, n=n, nq=nq, dtype=dtype,
                     alpha=alpha, beta=beta, in_sharding_a=face, in_sharding_b=face,
                     out_sharding=face, ctx_handle=0, _fn_with_c=with_c, _fn_no_c=no_c,
@@ -622,15 +549,8 @@ def gemm_plan(
     if out_spec is not None and out_spec != P(None, "x", "y"):
         raise ValueError("gemm_plan: single-axis output requires layout=axis")
     px, py = _mesh_shape(mesh)
-    m, k, n, nq = (_as_extent(label, value) for label, value in
-                   (("m", m), ("k", k), ("n", n), ("nq", nq)))
-    dtype = jnp.dtype(dtype)
-    _validate_dtype(dtype)
-    alpha_c = _as_scalar("alpha", alpha)
-    beta_c = _as_scalar("beta", beta)
-    if dtype.kind != "c" and (alpha_c.imag or beta_c.imag):
-        raise ValueError(
-            f"gemm_plan: alpha/beta must be real for real dtype {dtype}")
+    m, k, n, nq, dtype, alpha_c, beta_c = _validate_plan_scalars(
+        m, k, n, nq, dtype, alpha, beta, caller="gemm_plan")
     requested = str(backend).strip().lower()
     if requested == "off":
         raise ValueError(

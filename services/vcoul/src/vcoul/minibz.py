@@ -1308,6 +1308,40 @@ def iter_minibz_photon_samples(
     return _chunks()
 
 
+def _minibz_reduce_batches(
+    shift_cart, dq_batches, *,
+    kind: str,
+    q0sph2: float,
+    alpha: float | None,
+    zc: float | None,
+    analytic_sphere: bool,
+    adaptive: bool,
+    n_coarse: int,
+    eval_batch,
+    analytic_term=0.0,
+):
+    """Shared BGW two-branch mini-BZ reduction (analytic sphere vs adaptive MC)."""
+    shift = np.asarray(shift_cart, dtype=np.float64)
+    len_shift2 = float(np.dot(shift, shift))
+    head_branch = (len_shift2 < 1e-12) and analytic_sphere
+    per_batch = []
+    for dq in dq_batches:
+        dq = np.asarray(dq, dtype=np.float64)
+        n_tot = dq.shape[0]
+        v, len2 = _minibz_kernel_bare(shift, dq, kind=kind, alpha=alpha, zc=zc)
+        if head_branch:
+            w = np.where(len2 > q0sph2, v, 0.0)
+            val = eval_batch(shift, dq, w, len2, n_tot) + analytic_term
+        else:
+            if adaptive and len_shift2 > 1e-12:
+                n_q = max(1, min(int(round(n_coarse * 4.0 * q0sph2 / len_shift2)), n_tot))
+            else:
+                n_q = n_tot
+            val = eval_batch(shift, dq[:n_q], v[:n_q], len2[:n_q], n_q)
+        per_batch.append(val)
+    return per_batch
+
+
 def minibz_average(
     shift_cart, dq_batches, *,
     kind: str,
@@ -1320,54 +1354,19 @@ def minibz_average(
     adaptive: bool = True,
     n_coarse: int = 250_000,
 ) -> float:
-    """Mini-BZ Voronoi CELL AVERAGE of a bare Coulomb kernel around a shift.
+    """Mini-BZ Voronoi cell average ``<v(shift+δq)>_mBZ`` in bare units (no ``1/celvol``).
 
-    Returns ``<v(shift+δq)>_mBZ`` in **bare** units (``8π·[trunc]·[gauss]/|K|²``,
-    NO ``1/celvol`` — the caller applies its own volume convention: the GW
-    q=0 head keeps bare and divides at injection; the BSE ``eval_vq`` head
-    divides by ``celvol`` to match its stored tile).  ``shift_cart`` is the
-    Cartesian ``Q + G*``; ``dq_batches`` the mini-BZ offset batches from
-    :func:`minibz_voronoi_batches`.  Averaged over the mean of the replicate
-    batches (a free error bar).
-
-    Two BGW branches on ``|shift|²`` (``Common/minibzaverage.f90:35-90``):
-
-    * ``|shift|² < TOL`` and ``analytic_sphere`` (3D only) — the true head:
-      MC of the kernel over δq **outside** the inscribed sphere (divided by
-      the FULL sample count N) **plus** the analytic Baldereschi-Tosatti
-      term ``4·√q0sph2·celvol·N_k/π`` (= ∫_sphere 8π/q² d³q / V_mBZ,
-      ``minibzaverage.f90:79-81``).  The 3D ``1/q²`` singularity is handled
-      analytically inside the sphere, MC only where it is smooth.
-
-    * else — finite ``|shift|`` (or a 2D slab head, whose ``|Q|``-cusp is
-      integrable so it needs no sphere split, ``minibzaverage.f90:97-186``):
-      **pure adaptive MC**, sample count ``N_Q = clamp(round(n_coarse·4·
-      q0sph2/|shift|²), 1, N)`` (``minibzaverage.f90:63-75``); no analytic
-      term.  ``adaptive=False`` uses the full N.
+    Two BGW branches (``Common/minibzaverage.f90:35-186``): Baldereschi-Tosatti
+    analytic inscribed-sphere split when ``|shift|² < 1e-12`` and ``analytic_sphere``
+    (3D only), or adaptive MC on the first ``N_Q`` draws otherwise.
     """
-    len_shift2 = float(np.dot(np.asarray(shift_cart, dtype=np.float64),
-                              np.asarray(shift_cart, dtype=np.float64)))
-    head_branch = (len_shift2 < 1e-12) and analytic_sphere
-    per_batch = []
-    for dq in dq_batches:
-        dq = np.asarray(dq, dtype=np.float64)
-        n_tot = dq.shape[0]
-        v, len2 = _minibz_kernel_bare(shift_cart, dq, kind=kind,
-                                      alpha=alpha, zc=zc)
-        if head_branch:
-            # Baldereschi split: MC OUTSIDE the inscribed sphere (÷ full N),
-            # analytic sphere term added once.
-            outside = len2 > q0sph2
-            mc = float(np.sum(np.where(outside, v, 0.0))) / float(n_tot)
-            analytic = _analytic_sphere_bare_head(q0sph2, celvol, n_kpts)
-            per_batch.append(mc + analytic)
-        else:
-            if adaptive and len_shift2 > 1e-12:
-                n_q = int(round(n_coarse * 4.0 * q0sph2 / len_shift2))
-                n_q = max(1, min(n_q, n_tot))
-            else:
-                n_q = n_tot
-            per_batch.append(float(np.mean(v[:n_q])))
+    analytic = _analytic_sphere_bare_head(q0sph2, celvol, n_kpts)
+    per_batch = _minibz_reduce_batches(
+        shift_cart, dq_batches, kind=kind, q0sph2=q0sph2, alpha=alpha, zc=zc,
+        analytic_sphere=analytic_sphere, adaptive=adaptive, n_coarse=n_coarse,
+        eval_batch=lambda _s, _dq, w, _l2, n: float(np.sum(w)) / float(n),
+        analytic_term=analytic,
+    )
     return float(np.mean(per_batch))
 
 
@@ -1383,92 +1382,23 @@ def minibz_moment_tensor(
     adaptive: bool = True,
     n_coarse: int = 250_000,
 ) -> np.ndarray:
-    """Mini-BZ Voronoi CELL AVERAGE of ``v(q) q_a q_b`` — the (3,3) moment.
+    """Mini-BZ Voronoi cell average ``M_ab = <v(q) q_a q_b>_mBZ`` (real ``(3,3)``, bare units).
 
-    The second moment of the Coulomb kernel over the same cell, on the same
-    draws, in the same **bare** units as :func:`minibz_average` (no
-    ``1/celvol``; the caller applies its own volume convention).  ``q`` is
-    the FULL Cartesian momentum ``shift_cart + δq``, not the offset — the
-    tensor is the coefficient of a dipole bilinear at the cell's own
-    location, so it must carry the cell's absolute position.
-
-    WHY A TENSOR AND NOT A SCALAR.  The BSE exchange head at momentum Q is
-    ``v(q)·|q·d|²`` with ``d`` the transition dipole, and the cell average
-    of that is not ``⟨v⟩·|Q·d|²``.  Because ``d`` is a property of the
-    transition and not of the integration variable, the average factorises
-    exactly:
-
-        ⟨ v(q) |q·d|² ⟩_cell  =  conj(d_a) · M_ab · d_b ,
-        M_ab = ⟨ v(q) q_a q_b ⟩_cell ,
-
-    with no small-q expansion.  Replacing ``M_ab`` by ``⟨v⟩ q̂_a q̂_b |Q|²``
-    — which is what a scalar average amounts to — throws away every
-    direction in the cell but the one sampled point's, AND weights the
-    radius at the sample rather than by ``v``.  The two errors are
-    independent (one angular, one radial), so neither is fixable alone.
-    See ``LT_HEAD_PROBLEM.md`` §2.2 and §3.
-
-    THE TRACE IS A FREE, EXACT DIAGNOSTIC.  In 3D bulk ``v(q) q² = 8π``
-    identically, so
-
-        tr M = 8π   (bare)   =   8π/Ω   after the caller's 1/celvol,
-
-    for any cell shape and any shift.  On the plain-MC branch that holds
-    pointwise and only checks the algebra; on the Baldereschi
-    analytic-sphere branch it is a real test of the estimator, because the
-    analytic term has to supply exactly the trace the MC drops by skipping
-    the inscribed sphere.  Under the 2D slab truncation the same trace
-    becomes ``⟨8π·f2d⟩ → 8π z_c ⟨|q∥|⟩``, which vanishes LINEARLY with the
-    cell, and ``M_zz`` is identically zero for the ``q_z = 0`` slab — the
-    rank-two structure a scalar cannot represent.  No dimensional branch:
-    the geometry arrives entirely through ``kind`` and the draws.
-
-    ESTIMATOR.  Deliberately the same two BGW branches as
-    :func:`minibz_average`, sample for sample, so the tensor and the scalar
-    are the same average of different integrands and can be compared:
-
-    * ``|shift|² < TOL`` and ``analytic_sphere`` (3D only) — MC of
-      ``v·q_a q_b`` OUTSIDE the inscribed sphere divided by the FULL sample
-      count, plus the closed-form sphere term.  The scalar's
-      ``4·√q0sph2·celvol·N_k/π`` has an isotropic tensor twin,
-
-          ∫_{|q|<q0} (8π/q²) q_a q_b d³q / V_mBZ
-              = δ_ab · (4/9π) · q0³ · celvol · N_k ,
-
-      whose trace is exactly the sphere's share of ``8π``, which is why the
-      trace diagnostic closes on this branch.
-    * else — pure adaptive MC on the first ``n_q`` draws, ``n_q`` by the
-      same clamp.
-
-    Returns a real ``(3, 3)`` symmetric ``numpy`` array, meaned over the
-    replicate batches (the same free error bar as the scalar).
+    Uses the same two BGW branches as :func:`minibz_average` (with isotropic
+    Baldereschi sphere term ``δ_ab · (4/9π) q0³ celvol N_k``, preserving ``tr M = 8π``).
     """
-    shift = np.asarray(shift_cart, dtype=np.float64)
-    len_shift2 = float(np.dot(shift, shift))
-    head_branch = (len_shift2 < 1e-12) and analytic_sphere
-    per_batch = []
-    for dq in dq_batches:
-        dq = np.asarray(dq, dtype=np.float64)
-        n_tot = dq.shape[0]
-        v, len2 = _minibz_kernel_bare(shift, dq, kind=kind,
-                                      alpha=alpha, zc=zc)
-        K = shift[None, :] + dq                       # (N, 3) full momentum
-        if head_branch:
-            w = np.where(len2 > q0sph2, v, 0.0)
-            M = (K * w[:, None]).T @ K / float(n_tot)
-            # Baldereschi tensor twin: isotropic, trace = the sphere's share
-            # of 8π, so tr M stays 8π across the split.
-            M = M + np.eye(3) * (4.0 / (9.0 * np.pi)) * q0sph2 ** 1.5 \
-                * float(celvol) * float(n_kpts)
-        else:
-            if adaptive and len_shift2 > 1e-12:
-                n_q = int(round(n_coarse * 4.0 * q0sph2 / len_shift2))
-                n_q = max(1, min(n_q, n_tot))
-            else:
-                n_q = n_tot
-            Kq = K[:n_q]
-            M = (Kq * v[:n_q, None]).T @ Kq / float(n_q)
-        per_batch.append(M)
+    analytic = (np.eye(3) * (4.0 / (9.0 * np.pi)) * q0sph2 ** 1.5
+                * float(celvol) * float(n_kpts))
+
+    def _eval(shift, dq, w, _len2, n):
+        K = shift[None, :] + dq
+        return (K * w[:, None]).T @ K / float(n)
+
+    per_batch = _minibz_reduce_batches(
+        shift_cart, dq_batches, kind=kind, q0sph2=q0sph2, alpha=alpha, zc=zc,
+        analytic_sphere=analytic_sphere, adaptive=adaptive, n_coarse=n_coarse,
+        eval_batch=_eval, analytic_term=analytic,
+    )
     return np.mean(np.stack(per_batch, axis=0), axis=0)
 
 
@@ -1485,78 +1415,24 @@ def minibz_transverse_head_avg(
     n_coarse: int = 250_000,
     eps_K2: float = 1e-30,
 ) -> np.ndarray:
-    """Mini-BZ Voronoi CELL AVERAGE of ``v(q) t_ab(q̂)`` — the bare
-    Coulomb-gauge transverse-projector head, ``t_ab(q̂) = δ_ab − q̂_a q̂_b``.
+    """Mini-BZ Voronoi cell average ``<v(q) (δ_ab − q̂_a q̂_b)>_mBZ`` (real ``(3,3)``, bare units).
 
-    This is the current-current (bispinor TT) analogue of
-    :func:`minibz_average`'s scalar charge head ``⟨v(q)⟩``: the CHARGE
-    structure factor obeys ``M_mn(q→0) → δ_mn`` so its q=0 exchange slot
-    needs only the bare cell average ``⟨v⟩``, but the CURRENT structure
-    factor ``⟨m|α^i|n⟩`` is finite and generically non-diagonal, and the
-    q=0 slot of the bare transverse propagator carries the DIRECTION-
-    DEPENDENT projector ``t_ab(q̂)`` rather than the identity.  A single
-    grid point cannot represent that — ``t_ab`` has no limit as ``q→0`` —
-    so the correct discrete-BZ-sum replacement for the zeroed q=0 slot is
-    this cell average, exactly as ``⟨v⟩`` replaces the zeroed CC slot.
-
-    For an isotropic 3D cell the closed form is
-    ``⟨t_ab⟩_angle = (2/3) δ_ab`` (the projector's trace is 2 in every
-    direction); for the in-plane mini-BZ of a slab it is
-    ``diag(1/2, 1/2, 1)`` — the measured LORRAX reference value
-    (``docs/theory/four-current-head-corrections.md`` §2.1, bi4 deck: 0.4993, 0.5007,
-    1.0000).  Neither closed form is assumed here; both fall out of the
-    same Monte-Carlo estimator ``minibz_average`` already uses, weighted
-    by ``t_ab`` instead of ``1``.
-
-    ``K2_safe`` guards the SAME single degenerate sample any batch can
-    contain — ``shift_cart = 0`` and ``δq = 0`` exactly never occurs on a
-    continuous Sobol/uniform draw, so this only matters for a
-    pathological/test batch; production draws never hit it.
-
-    ESTIMATOR — same two BGW branches as :func:`minibz_average`, sample
-    for sample:
-
-    * ``|shift|² < TOL`` and ``analytic_sphere`` (3D only) — MC of
-      ``v·t_ab`` OUTSIDE the inscribed sphere (÷ full sample count) plus
-      the closed-form isotropic sphere term.  The angular average of
-      ``t_ab`` over a full sphere is ``(2/3)δ_ab`` for ANY radius, so the
-      sphere's analytic contribution is the scalar Baldereschi-Tosatti
-      term (:func:`minibz_average`) times ``(2/3)δ_ab`` — the same
-      factorisation :func:`minibz_moment_tensor` uses for its own
-      isotropic sphere twin.
-    * else — pure adaptive MC on the first ``n_q`` draws (2D slab heads,
-      whose ``|Q|`` cusp is integrable, always take this branch).
-
-    Returns a real ``(3, 3)`` array, meaned over the replicate batches
-    (the same free error bar as :func:`minibz_average`).  Bare units —
-    NO ``1/celvol`` — matching :func:`minibz_average`'s convention; the
-    caller applies its own volume factor at injection.
+    Uses the same two BGW branches as :func:`minibz_average` (with isotropic
+    Baldereschi sphere term ``(2/3) δ_ab · analytic_head``).
     """
-    shift = np.asarray(shift_cart, dtype=np.float64)
-    len_shift2 = float(np.dot(shift, shift))
-    head_branch = (len_shift2 < 1e-12) and analytic_sphere
-    per_batch = []
-    for dq in dq_batches:
-        dq = np.asarray(dq, dtype=np.float64)
-        n_tot = dq.shape[0]
-        v, len2 = _minibz_kernel_bare(shift, dq, kind=kind,
-                                      alpha=alpha, zc=zc)
-        K = shift[None, :] + dq                       # (N, 3) full momentum
+    analytic = (np.eye(3) * (2.0 / 3.0)
+                * _analytic_sphere_bare_head(q0sph2, celvol, n_kpts))
+
+    def _eval(shift, dq, w, len2, n):
+        K = shift[None, :] + dq
         t = transverse_projector(K, len2, eps_K2=eps_K2)
-        if head_branch:
-            outside = len2 > q0sph2
-            w = np.where(outside, v, 0.0)
-            T = np.einsum('n,nab->ab', w, t) / float(n_tot)
-            analytic = _analytic_sphere_bare_head(q0sph2, celvol, n_kpts)
-            T = T + np.eye(3) * (2.0 / 3.0) * analytic
-        else:
-            if adaptive and len_shift2 > 1e-12:
-                n_q = int(round(n_coarse * 4.0 * q0sph2 / len_shift2))
-                n_q = max(1, min(n_q, n_tot))
-            else:
-                n_q = n_tot
-            T = np.einsum('n,nab->ab', v[:n_q], t[:n_q]) / float(n_q)
-        per_batch.append(T)
+        return np.einsum('n,nab->ab', w, t) / float(n)
+
+    per_batch = _minibz_reduce_batches(
+        shift_cart, dq_batches, kind=kind, q0sph2=q0sph2, alpha=alpha, zc=zc,
+        analytic_sphere=analytic_sphere, adaptive=adaptive, n_coarse=n_coarse,
+        eval_batch=_eval, analytic_term=analytic,
+    )
     return np.mean(np.stack(per_batch, axis=0), axis=0)
 
 

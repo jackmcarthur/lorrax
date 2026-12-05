@@ -32,7 +32,6 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 from distrib_la import loader
 from distrib_la._collectives import broadcast_bytes
 from distrib_la._cyclic import cyclic_to_block, largest_divisor, pad_with_sentinels
-from distrib_la._shape import ipiv_local_len
 from jax import shard_map
 from distrib_la.resolve import mesh_key
 
@@ -41,10 +40,7 @@ _LOG = logging.getLogger("lorrax.distrib_la")
 
 __all__ = [
     "CusolverMpBatchedLowerL",
-    "CusolverMpBatchedLU",
     "batched_distributed_cholesky",
-    "batched_distributed_getrf",
-    "batched_distributed_getrs",
     "batched_distributed_potrs",
     "batched_distributed_solve_lu",
     "cholesky_handle_to_natural_L",
@@ -238,8 +234,6 @@ _EIGH_TARGET = "lorrax_cusolvermp_eigh"
 _POTRF_TARGET = "lorrax_cusolvermp_batched_potrf"
 _POTRS_TARGET = "lorrax_cusolvermp_batched_potrs"
 _SOLVE_LU_TARGET = "lorrax_cusolvermp_batched_solve_lu_factors"
-_GETRF_TARGET = "lorrax_cusolvermp_batched_getrf"
-_GETRS_TARGET = "lorrax_cusolvermp_batched_getrs"
 
 # jit(shard_map(...)) cache per signature: eager shard_map re-traces per
 # call; wrapping in jax.jit once amortises it.
@@ -707,140 +701,6 @@ class CusolverMpBatchedLowerL:
     mb: int
     nb: int
     nbatch: int
-
-
-@dataclass(frozen=True)
-class CusolverMpBatchedLU:
-    """Opaque cuSOLVERMp LU factors and their per-rank pivot rows.
-
-    ``raw`` contains the col-major block-cyclic LU bytes at
-    ``P(None, 'y', 'x')``.  ``ipiv`` is sharded over the flattened
-    ``('x','y')`` mesh so every process retains only the pivot row written
-    by cuSOLVERMp.  Neither member leaves :class:`distrib_la.FactorToken`.
-    """
-    raw: jax.Array
-    ipiv: jax.Array
-    mesh: Mesh
-    n: int
-    side: int          # the padded edge the factors live at (lu_layout); n when unpadded
-    mb: int
-    nb: int
-    nbatch: int
-
-
-def batched_distributed_getrf(
-    A: jax.Array,
-    *,
-    mesh: Mesh,
-    one_tile: bool | None = None,
-) -> CusolverMpBatchedLU:
-    """Factor ``A[q]`` once via cuSOLVERMp ``getrf``.
-
-    ``A`` is ``P(None,'x','y')`` and donated.  The returned handle keeps
-    the factors and pivots in their native per-rank layouts; callers use
-    :func:`batched_distributed_getrs` rather than inspecting either.
-    """
-    if A.ndim != 3 or A.shape[1] != A.shape[2]:
-        raise ValueError(
-            f"batched_distributed_getrf: expected (Nq, N, N); got {A.shape}")
-    Px, Py = _validate_mesh(mesh)
-    nq, n = int(A.shape[0]), int(A.shape[1])
-    if n % Px != 0 or n % Py != 0:
-        raise ValueError(
-            f"N={n} must be divisible by Px={Px} and Py={Py}.")
-
-    loader.get_lib("CUDA")
-    ctx_key = context_key(mesh, col_major=False)
-    side, mb, nb = lu_layout(n, Px, Py, one_tile=one_tile)
-    ipiv_len = ipiv_local_len(side, Px, mb)
-    key = ("getrf", _mesh_key(mesh), A.dtype, nq, n, side, mb, nb,
-           int(ctx_key))
-    jit_getrf = _JIT_CACHE.get(key)
-    if jit_getrf is None:
-        _announce_lu("getrf", mesh, nq, n, side, None, mb, nb)
-        LU_local_T = jax.ShapeDtypeStruct((nq, side // Py, side // Px), A.dtype)
-        ipiv_local = jax.ShapeDtypeStruct((nq, ipiv_len), jnp.int64)
-        attrs = dict(nq=nq, n=side, mb=mb, nb=nb,
-                     ipiv_len=ipiv_len, ctx_key=int(ctx_key))
-
-        @partial(shard_map, mesh=mesh,
-                 in_specs=P(None, "x", "y"),
-                 out_specs=(P(None, "y", "x"), P(None, ("x", "y"))),
-                 check_vma=False)
-        def _getrf(local_A):
-            local_A_T = _pad_tile(jnp.transpose(local_A, (0, 2, 1)),
-                                  side // Py, side // Px, eye=True)
-            return jax.ffi.ffi_call(
-                _GETRF_TARGET, (LU_local_T, ipiv_local),
-                input_output_aliases={0: 0},
-            )(local_A_T, **attrs)
-
-        jit_getrf = jax.jit(_getrf, donate_argnums=(0,))
-        _JIT_CACHE[key] = jit_getrf
-
-    LU_raw_T, ipiv = jit_getrf(A)
-    return CusolverMpBatchedLU(
-        raw=LU_raw_T, ipiv=ipiv, mesh=mesh, n=n, side=side, mb=mb, nb=nb,
-        nbatch=nq)
-
-
-def batched_distributed_getrs(
-    LU: CusolverMpBatchedLU,
-    B: jax.Array,
-    *,
-    mesh: Mesh,
-) -> jax.Array:
-    """Back-solve ``A[q] X[q] = B[q]`` from a split CUDA LU handle."""
-    Px, Py = _validate_mesh(mesh)
-    if mesh.axis_names != LU.mesh.axis_names:
-        raise ValueError("getrs mesh axis names don't match the LU handle.")
-    if (B.ndim != 3 or int(B.shape[0]) != LU.nbatch
-            or int(B.shape[1]) != LU.n):
-        raise ValueError(
-            f"batched_distributed_getrs: B must be ({LU.nbatch}, {LU.n}, "
-            f"NRHS); got {B.shape}")
-    if LU.raw.dtype != B.dtype:
-        raise ValueError(f"LU.dtype {LU.raw.dtype} != B.dtype {B.dtype}")
-    nrhs = int(B.shape[2])
-    if nrhs % Py != 0:
-        raise ValueError(f"NRHS={nrhs} must be divisible by Py={Py}.")
-
-    loader.get_lib("CUDA")
-    ctx_key = context_key(mesh, col_major=False)
-    side = LU.side
-    cols, nb_b = rhs_layout(nrhs, Py, LU.mb != side // Px)
-    mb_b = LU.mb
-    ipiv_len = ipiv_local_len(side, Px, LU.mb)
-    key = ("getrs", _mesh_key(mesh), B.dtype, LU.nbatch, LU.n, side, nrhs, cols,
-           LU.mb, LU.nb, mb_b, nb_b, int(ctx_key))
-    jit_getrs = _JIT_CACHE.get(key)
-    if jit_getrs is None:
-        _announce_lu("getrs", mesh, LU.nbatch, LU.n, side, nrhs, LU.mb, LU.nb, mb_b, nb_b, cols)
-        X_local_T = jax.ShapeDtypeStruct(
-            (LU.nbatch, cols // Py, side // Px), B.dtype)
-        attrs = dict(nq=LU.nbatch, n=side, nrhs=cols,
-                     mb_a=LU.mb, nb_a=LU.nb, mb_b=mb_b, nb_b=nb_b,
-                     ipiv_len=ipiv_len, ctx_key=int(ctx_key))
-        live = (LU.n // Px, nrhs // Py)
-
-        @partial(shard_map, mesh=mesh,
-                 in_specs=(P(None, "y", "x"), P(None, ("x", "y")),
-                           P(None, "x", "y")),
-                 out_specs=P(None, "x", "y"),
-                 check_vma=False)
-        def _getrs(local_LU, local_ipiv, local_B):
-            local_B_T = _pad_tile(jnp.transpose(local_B, (0, 2, 1)),
-                                  cols // Py, side // Px, eye=False)
-            X_T = jax.ffi.ffi_call(
-                _GETRS_TARGET, X_local_T,
-                input_output_aliases={2: 0},
-            )(local_LU, local_ipiv, local_B_T, **attrs)
-            return jnp.transpose(X_T, (0, 2, 1))[:, :live[0], :live[1]]
-
-        jit_getrs = jax.jit(_getrs, donate_argnums=(2,))
-        _JIT_CACHE[key] = jit_getrs
-
-    return jit_getrs(LU.raw, LU.ipiv, B)
 
 
 def batched_distributed_cholesky(

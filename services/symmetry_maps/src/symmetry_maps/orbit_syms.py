@@ -1806,16 +1806,13 @@ def project_polar_fft_field(field, sym) -> PolarFFTFieldProjection:
     local ``alpha·A`` operator built from the result is therefore eligible
     for the incumbent star-wedge matrix sweep without another symmetry rule.
     """
-    # A device field is projected where it lives (the arithmetic below is
-    # written once for both array modules); a host field stays on the host.
     on_device = isinstance(field, jax.Array)
-    xp = jnp if on_device else np
     value = field if on_device else np.asarray(field)
     if value.ndim != 4 or value.shape[0] != 3:
         raise ValueError(
             "project_polar_fft_field: field must have shape "
             f"(3,nx,ny,nz); got {value.shape}.")
-    if not bool(xp.all(xp.isfinite(value))):
+    if not on_device and not bool(np.all(np.isfinite(value))):
         raise ValueError("project_polar_fft_field: field contains non-finite values.")
 
     spatial_raw = np.asarray(sym.sym_matrices)
@@ -2008,11 +2005,14 @@ def project_polar_fft_field(field, sym) -> PolarFFTFieldProjection:
             jnp.asarray(active_rotations),
         )
         norms = np.asarray(norms)
+        if not bool(norms[-1]):
+            raise ValueError("project_polar_fft_field: field contains non-finite values.")
+        norms = norms[:-1]
     else:
         pullback = fft_grid_pullback_cached(
             spatial, translations[:n_spatial], fft_grid, validate=True)
         projected, norms = _group_average(
-            flat, pullback, rotations, rows, n_spatial, np)
+            flat, pullback, rotations, rows, n_spatial)
     tiny = np.finfo(np.float64).tiny
     raw_norm = max(float(norms[0]), tiny)
     movement = float(norms[1] / raw_norm)
@@ -2221,25 +2221,24 @@ def fft_grid_pullback_perm(
     return sym_perm.astype(np.int32)
 
 
-def _group_average(flat, table, rotations, rows, n_spatial, xp):
-    """Group average of a flat polar field and its receipt norms, in ``xp``.
+def _group_average(flat, table, rotations, rows, n_spatial):
+    """Host (NumPy) group average of a flat polar field and its receipt norms.
 
-    Returns the projected field and ``[|J|, |P J - J|, |g P J - P J| per row]``;
-    one spelling for the host (numpy) and the device (traced jnp) paths.
+    Returns the projected field and ``[|J|, |P J - J|, |g P J - P J| per row]``.
     """
     def act(row, operand):
         source = operand[:, table[row % n_spatial]]
         if row >= n_spatial:
-            source = xp.conj(source)
+            source = np.conj(source)
         return rotations[row] @ source
 
-    projected = xp.zeros_like(flat, dtype=np.result_type(flat.dtype, np.float64))
+    projected = np.zeros_like(flat, dtype=np.result_type(flat.dtype, np.float64))
     for row in rows:
         projected = projected + act(row, flat)
     projected = projected / float(len(rows))
-    norms = [xp.linalg.norm(flat), xp.linalg.norm(projected - flat)]
-    norms += [xp.linalg.norm(act(row, projected) - projected) for row in rows]
-    return projected, xp.stack(norms) if xp is jnp else np.asarray(norms)
+    norms = [np.linalg.norm(flat), np.linalg.norm(projected - flat)]
+    norms += [np.linalg.norm(act(row, projected) - projected) for row in rows]
+    return projected, np.asarray(norms)
 
 
 @functools.lru_cache(maxsize=8)
@@ -2291,7 +2290,8 @@ def _device_group_average(grid_shape: tuple[int, int, int]):
             jnp.linalg.norm(flat).astype(jnp.float64),
             jnp.linalg.norm(projected - flat).astype(jnp.float64),
         ))
-        return projected, jnp.concatenate((head_norms, row_norms))
+        finite_flag = jnp.all(jnp.isfinite(flat)).astype(jnp.float64)[None]
+        return projected, jnp.concatenate((head_norms, row_norms, finite_flag))
 
     return jax.jit(_run)
 

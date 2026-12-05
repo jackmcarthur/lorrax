@@ -106,7 +106,6 @@ _LIB_PATHS: Dict[str, str] = {}
 # ---------------------------------------------------------------------------
 _CUDA_TARGET_SYMBOLS = {
     "lorrax_active_subspace_store":        "ActiveSubspaceStoreFfi",
-    "lorrax_active_subspace_eigh":         "ActiveSubspaceEighFfi",
     "lorrax_active_subspace_project":      "ActiveSubspaceProjectFfi",
     "lorrax_active_subspace_reconstruct":  "ActiveSubspaceReconstructFfi",
     "lorrax_active_subspace_gram": "ActiveSubspaceGramFfi",
@@ -115,8 +114,6 @@ _CUDA_TARGET_SYMBOLS = {
     "lorrax_active_subspace_subtract": "ActiveSubspaceSubtractFfi",
     "lorrax_active_subspace_subtract_gram": "ActiveSubspaceSubtractGramFfi",
 
-    "lorrax_cublas_local_active_range_gemm": "CublasLocalActiveRangeGemmFfi",
-    "lorrax_cublas_local_active_range_gemm_out": "CublasLocalActiveRangeGemmOutFfi",
     "lorrax_cublas_local_prepared_active_range_gemm": "CublasLocalPreparedActiveRangeGemmFfi",
     # The active-range GEMM with DEVICE-side bounds (cpp/active_gemm/, leg-neutral, run-time
     # compiled; DMMA f64 on compute capability >= 8.0): ACTIVE_LOCAL_ROUTE's "device" row.
@@ -126,8 +123,6 @@ _CUDA_TARGET_SYMBOLS = {
     "lorrax_cusolvermp_batched_potrf":    "CusolverMpBatchedPotrfFfi",
     "lorrax_cusolvermp_batched_potrs":    "CusolverMpBatchedPotrsFfi",
     "lorrax_cusolvermp_batched_solve_lu_factors": "CusolverMpBatchedSolveLuFactorsFfi",
-    "lorrax_cusolvermp_batched_getrf":    "CusolverMpBatchedGetrfFfi",
-    "lorrax_cusolvermp_batched_getrs":    "CusolverMpBatchedGetrsFfi",
 }
 
 # The host variants: the SAME target names registered under platform="cpu"
@@ -140,8 +135,6 @@ _CUDA_TARGET_SYMBOLS = {
 _HOST_TARGET_SYMBOLS = {
     "lorrax_scalapack_eigh":                "ScalapackEighHostFfi",
     "lorrax_scalapack_batched_solve_lu_factors": "ScalapackBatchedSolveLuFactorsHostFfi",
-    "lorrax_scalapack_batched_getrf":       "ScalapackBatchedGetrfHostFfi",
-    "lorrax_scalapack_batched_getrs":       "ScalapackBatchedGetrsHostFfi",
 }
 
 #: Per-platform library spec.  ``build_subdir`` is relative to
@@ -167,7 +160,7 @@ _ROCM_LOCAL_LU_SYMBOLS: dict = {
 _ROCM_ACTIVE_SUBSPACE_SYMBOLS: dict = {
     t: s for t, s in _CUDA_TARGET_SYMBOLS.items()
     if t.startswith("lorrax_active_subspace_")
-    and t not in ("lorrax_active_subspace_distributed_ortho", "lorrax_active_subspace_eigh")}
+    and t != "lorrax_active_subspace_distributed_ortho"}
 #: The local active-range GEMM (cpp/cublas/local_active_gemm_ffi.cc) is leg-neutral: the
 #: ROCM leg compiles the CUDA leg's source on rocBLAS (common/gpu_blas.h), so it exports
 #: the same three symbols (ACTIVE_LOCAL_ROUTE's "native" row on both legs).
@@ -273,8 +266,6 @@ _C_ENTRY_POINTS = (
     "lrx_mesh_init_mpi",
     "lrx_ctx_bind",
     "lrx_ctx_unbind",
-    # cpp/active_subspace/active_eigh.cc: the eigensolver workspace query.
-    "lrx_active_eigh_lwork",
 )
 
 #: platform -> the suffix ``LRX_C_ENTRY`` appends on that leg.
@@ -660,23 +651,3 @@ def dial_key() -> tuple:
     """
     return tuple((spec["env"], os.environ.get(spec["env"]))
                  for _, spec in sorted(_PLATFORMS.items()))
-
-
-def active_eigh_workspace(capacity: int, platform: str = "CUDA") -> int:
-    """Query the declared local eigensolver scratch (complex128 elements) on a device leg.
-
-    No vendor edge escapes here: the leg's library answers through its own (suffixed,
-    ``_bind_c_abi``) ``lrx_active_eigh_lwork``.  A negative answer is the solver's status
-    (ROCM: -1000 = rocBLAS/rocSOLVER not mapped, GATE rocblas-mapped).
-    """
-    lib = get_lib(platform)
-    try:
-        query = lib.lrx_active_eigh_lwork
-    except AttributeError as exc:
-        raise LibraryUnusable(f"active subspace requires a rebuilt {platform} provider") from exc
-    query.argtypes = [ctypes.c_int]
-    query.restype = ctypes.c_int
-    size = int(query(capacity))
-    if size <= 0:
-        raise LibraryUnusable(f"active eigensolver workspace query failed: {size}")
-    return size

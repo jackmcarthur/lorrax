@@ -204,9 +204,8 @@ def _batch_reshard_program(mesh, nb, dtype, alpha, beta, transa, transb, has_c):
 
 def staged_fits(mesh, a_shape, b_shape, dtype, transa, transb, budget_bytes) -> bool:
     """Whether the staged route (each rank's ``ceil(batch/P)`` whole matrices, one local GEMM)
-    fits ``budget_bytes``: its program compiled at the abstract face operands (:func:`route_bytes`,
-    as ``plan.place`` prices route (c)). A batch below the rank count only within
-    ``GATHERED_EIGH_BYTES``: its idle ranks would each hold whole matrices."""
+    fits ``budget_bytes`` analytically (zero throwaway XLA compiles). A batch below the rank
+    count fits only within ``GATHERED_EIGH_BYTES``."""
     from distrib_la.plan import GATHERED_EIGH_BYTES, room_test
     ranks = int(mesh.shape["x"]) * int(mesh.shape["y"])
     price = route_bytes(mesh, tuple(a_shape), tuple(b_shape), str(dtype), str(transa).upper(), str(transb).upper())
@@ -217,25 +216,39 @@ def staged_fits(mesh, a_shape, b_shape, dtype, transa, transb, budget_bytes) -> 
 @lru_cache(maxsize=None)
 def route_bytes(mesh, a_shape, b_shape, dtype, transa="N", transb="N",
                 route=ROUTE_BATCH_RESHARD, backend="off") -> float:
-    """Per-rank bytes :func:`matmul` allocates beside its face operands on ``route``: the
-    program compiled at abstract ``(batch, m, k)`` operands (temp + outputs - alias; never run)."""
-    import math
-    from distrib_la.plan import _program_bytes
+    """Analytic per-rank bytes :func:`matmul` allocates beside its face operands on ``route``.
+
+    Closed-form byte accounting (zero throwaway XLA compiles, exact ``panel_matmul``
+    ``<= K/p`` panel bounds).
+    """
+    from distrib_la._panel_matmul import _interleaved_width
     dt = jnp.dtype(dtype)
-    face = NamedSharding(mesh, P(None, "x", "y"))
-    args = tuple(jax.ShapeDtypeStruct(tuple(s), dt, sharding=face) for s in (a_shape, b_shape))
     ta, tb = str(transa).upper(), str(transb).upper()
-    if str(route).strip().lower() == ROUTE_BATCH_RESHARD and len(a_shape) == 3 and len(b_shape) == 3:
-        resolve_matmul_backend(backend, mesh, batched_route=ROUTE_BATCH_RESHARD)
-        _validate_operands(args[0], args[1], None, ta, tb)
-        alpha_arg = complex(1.0) if dt.kind == "c" else 1.0
-        beta_arg = complex(0.0) if dt.kind == "c" else 0.0
-        fn = _batch_reshard_program(mesh, int(a_shape[0]), dt, alpha_arg, beta_arg, ta, tb, False)
-    else:
-        fn = lambda a, b: matmul(a, b, mesh=mesh, transa=ta, transb=tb,
-                                 backend=backend, batched_route=route)
-    got = _program_bytes(fn, args)
-    return math.inf if got is None else float(got)
+    route_norm = str(route).strip().lower()
+    resolve_matmul_backend(backend, mesh, batched_route=route_norm)
+    a_s, b_s = tuple(int(v) for v in a_shape), tuple(int(v) for v in b_shape)
+    _validate_operands(jax.ShapeDtypeStruct(a_s, dt), jax.ShapeDtypeStruct(b_s, dt), None, ta, tb)
+    px, py = _mesh_shape(mesh)
+    ranks = px * py
+    item = int(dt.itemsize)
+    nb = a_s[0] if len(a_s) == 3 else 1
+    m, k = _op_shape((a_s[-2], a_s[-1]), ta)
+    _, n = _op_shape((b_s[-2], b_s[-1]), tb)
+    face_out = -(-(nb * m * n * item) // ranks)
+    if route_norm == ROUTE_BATCH_RESHARD:
+        share = -(-nb // ranks)
+        whole = share * (m * k + k * n + m * n) * item
+        trans = share * ((m * k if ta != "N" else 0) + (k * n if tb != "N" else 0)) * item
+        stage = share * max(m * k, k * n, m * n) * item
+        return float(whole + trans + stage + face_out)
+    m_loc, n_loc = -(-m // px), -(-n // py)
+    per_col = item * nb * (m_loc + n_loc)
+    limit = max(1, face_out // max(1, per_col))
+    width = _interleaved_width(max(px, k), px, limit)
+    two_panels = 2 * px * width * per_col
+    trans_face = ((nb * m_loc * (-(-k // py)) if ta != "N" else 0)
+                  + (nb * (-(-k // px)) * n_loc if tb != "N" else 0)) * item
+    return float(face_out + two_panels + trans_face)
 
 
 def matmul(

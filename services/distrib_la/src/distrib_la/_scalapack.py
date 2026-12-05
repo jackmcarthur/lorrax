@@ -29,7 +29,6 @@ import jax.numpy as jnp
 from jax.sharding import Mesh, PartitionSpec as P
 
 from jax import shard_map
-from distrib_la._shape import ipiv_local_len
 from distrib_la._mesh_ctx import ensure_registered, context_key, validate_mesh
 from distrib_la.resolve import mesh_key as _mesh_key
 
@@ -38,8 +37,6 @@ __all__ = [
     "distributed_eigh",
     "validate_eigh_mesh",
     "batched_distributed_solve_lu",
-    "batched_distributed_getrf",
-    "batched_distributed_getrs",
 ]
 
 # =========================================================================
@@ -216,12 +213,10 @@ cusolvermp`` instead.
 """
 
 _SOLVE_LU_TARGET = "lorrax_scalapack_batched_solve_lu_factors"
-_GETRF_TARGET = "lorrax_scalapack_batched_getrf"
-_GETRS_TARGET = "lorrax_scalapack_batched_getrs"
 
 
 def _validate_lu_geometry(A, mesh: Mesh, *, what: str):
-    """Shared guard ladder for the LU family (fused solve, getrf, getrs):
+    """Shared guard ladder for the LU family:
     host platform, registered square/1-D mesh, divisibility.  Returns
     ``(Px, Py, nq, n, g)``."""
     if A.ndim != 3 or A.shape[1] != A.shape[2]:
@@ -245,139 +240,6 @@ def _validate_lu_geometry(A, mesh: Mesh, *, what: str):
     if n % gmax != 0:
         raise ValueError(f"N={n} must be divisible by max(Px,Py)={gmax}.")
     return Px, Py, nq, n, n // gmax
-
-
-def batched_distributed_getrf(
-    A: jax.Array,
-    *,
-    mesh: Mesh,
-) -> tuple[jax.Array, jax.Array]:
-    """Factor ``A[q]`` via per-q ScaLAPACK ``pXgetrf``, ONCE — the hoisted
-    transverse ζ factor stage.
-
-    Same sharding contract as :func:`batched_distributed_solve_lu`'s A
-    (``(Nq, N, N)`` at ``P(None,'x','y')``, donated — factored in place),
-    but the factors are RETURNED instead of consumed:
-
-    Returns
-    -------
-    LU : (Nq, N, N) at ``P(None, 'x', 'y')``
-        The block-cyclic L/U factors; each rank's shard is its local
-        block, exactly as ``pXgetrf`` left it.  Feed back VERBATIM into
-        :func:`batched_distributed_getrs` — never reshard it (the values
-        only mean anything in this layout on this grid).
-    ipiv : (Nq, P·ipiv_len) int32 at ``P(None, ('x','y'))``
-        Each rank's own ScaLAPACK ipiv rows (``ipiv_len = LOCr + MB``);
-        opaque, never gathered, never interpreted host-side.
-
-    ``pXgetrf`` on a given matrix is bit-identical whether or not the
-    ``pXgetrs`` follows immediately (same descriptors, same grid), so
-    getrf-once + getrs-per-r-chunk reproduces the fused
-    :func:`batched_distributed_solve_lu` to the bit — gated in
-    ``tests/test_transverse_factor_hoist.py`` (srun leg).
-
-    :func:`distrib_la.factor` is the facade over this pair; it carries the
-    ``(LU, ipiv)`` in an opaque token so "feed back verbatim" stops being a
-    comment and becomes the type.
-    """
-    Px, Py, nq, n, g = _validate_lu_geometry(A, mesh, what="getrf")
-    ensure_registered(mesh)
-    ctx_key = context_key(mesh)
-    ipiv_len = ipiv_local_len(n, Px, g)
-
-    key = ("scalapack_getrf", _mesh_key(mesh), A.dtype,
-           nq, n, g, int(ctx_key))
-    jit_getrf = _JIT_CACHE.get(key)
-    if jit_getrf is None:
-        LU_local_T = jax.ShapeDtypeStruct((nq, n // Py, n // Px), A.dtype)
-        ipiv_local = jax.ShapeDtypeStruct((nq, ipiv_len), jnp.int32)
-        attrs = dict(nq=nq, n=n, g=g, ipiv_len=ipiv_len,
-                     ctx_key=int(ctx_key))
-
-        @partial(shard_map, mesh=mesh,
-                 in_specs=(P(None, "x", "y"),),
-                 out_specs=(P(None, "x", "y"), P(None, ("x", "y"))),
-                 check_vma=False)
-        def _getrf(local_A):
-            local_A_T = jnp.transpose(local_A, (0, 2, 1))
-            LU_T, ipiv = jax.ffi.ffi_call(
-                _GETRF_TARGET, (LU_local_T, ipiv_local),
-                input_output_aliases={0: 0},
-            )(local_A_T, **attrs)
-            return jnp.transpose(LU_T, (0, 2, 1)), ipiv
-
-        jit_getrf = jax.jit(_getrf, donate_argnums=(0,))
-        _JIT_CACHE[key] = jit_getrf
-
-    return jit_getrf(A)
-
-
-def batched_distributed_getrs(
-    LU: jax.Array,
-    ipiv: jax.Array,
-    B: jax.Array,
-    *,
-    mesh: Mesh,
-) -> jax.Array:
-    """Solve ``A[q] X[q] = B[q]`` from the factors of
-    :func:`batched_distributed_getrf` via per-q ScaLAPACK ``pXgetrs`` —
-    the per-r-chunk half of the hoisted transverse factor stage.
-
-    ``LU``/``ipiv`` must arrive EXACTLY as getrf returned them (same
-    mesh, same shardings); ``B`` is ``(Nq, N, NRHS)`` at
-    ``P(None,'x','y')`` with ``NRHS % Py == 0`` (donated — solved in
-    place).  Returns X in B's shape/sharding.
-    """
-    Px, Py, nq, n, g = _validate_lu_geometry(LU, mesh, what="getrs")
-    if (B.ndim != 3 or int(B.shape[0]) != nq or int(B.shape[1]) != n):
-        raise ValueError(
-            f"scalapack getrs: B must be (Nq, N, NRHS) matching LU; "
-            f"got LU={LU.shape}, B={B.shape}")
-    if LU.dtype != B.dtype:
-        raise ValueError(f"LU.dtype {LU.dtype} != B.dtype {B.dtype}")
-    ipiv_len = ipiv_local_len(n, Px, g)
-    P_tot = Px * Py
-    if (ipiv.ndim != 2 or int(ipiv.shape[0]) != nq
-            or int(ipiv.shape[1]) != P_tot * ipiv_len
-            or ipiv.dtype != jnp.int32):
-        raise ValueError(
-            f"scalapack getrs: ipiv must be (Nq, P*ipiv_len) int32 = "
-            f"({nq}, {P_tot * ipiv_len}) as returned by getrf; got "
-            f"{ipiv.shape} {ipiv.dtype}")
-    nrhs = int(B.shape[2])
-    if nrhs % Py != 0:
-        raise ValueError(f"NRHS={nrhs} must be divisible by Py={Py}.")
-
-    ensure_registered(mesh)
-    ctx_key = context_key(mesh)
-    nb_b = nrhs // Py if Py > 1 else nrhs
-
-    key = ("scalapack_getrs", _mesh_key(mesh), LU.dtype,
-           nq, n, nrhs, g, nb_b, int(ctx_key))
-    jit_getrs = _JIT_CACHE.get(key)
-    if jit_getrs is None:
-        X_local_T = jax.ShapeDtypeStruct((nq, nrhs // Py, n // Px), B.dtype)
-        attrs = dict(nq=nq, n=n, nrhs=nrhs, g=g, nb_b=nb_b,
-                     ipiv_len=ipiv_len, ctx_key=int(ctx_key))
-
-        @partial(shard_map, mesh=mesh,
-                 in_specs=(P(None, "x", "y"), P(None, ("x", "y")),
-                           P(None, "x", "y")),
-                 out_specs=P(None, "x", "y"),
-                 check_vma=False)
-        def _getrs(local_LU, local_ipiv, local_B):
-            local_LU_T = jnp.transpose(local_LU, (0, 2, 1))
-            local_B_T = jnp.transpose(local_B, (0, 2, 1))
-            X_T = jax.ffi.ffi_call(
-                _GETRS_TARGET, X_local_T,
-                input_output_aliases={2: 0},
-            )(local_LU_T, local_ipiv, local_B_T, **attrs)
-            return jnp.transpose(X_T, (0, 2, 1))
-
-        jit_getrs = jax.jit(_getrs, donate_argnums=(2,))
-        _JIT_CACHE[key] = jit_getrs
-
-    return jit_getrs(LU, ipiv, B)
 
 
 def batched_distributed_solve_lu(

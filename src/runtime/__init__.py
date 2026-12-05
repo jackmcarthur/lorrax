@@ -271,7 +271,6 @@ def bootstrap(*, platform: str = "gpu") -> None:
     _enforce_blas_spin()
     set_default_env(platform=platform)
     announce_cpu_collectives()
-    skip_gpu_plugin_discovery()
     check_profiler_ranks()
     init_jax_distributed()
     fallback_to_cpu_if_no_gpu_backend()
@@ -495,79 +494,83 @@ _XLA_GPU_AUTOTUNE = {
 
 
 def _xla_flag_value(raw: str, flag: str) -> str | None:
-    """Return the last caller-supplied value of one whitespace XLA flag.
-
-    XLA accepts both ``--name=value`` and ``--name value``.  The environment
-    has no shell quoting stage by the time jaxlib reads it, so splitting on
-    whitespace mirrors the consumer and, importantly, preserves the original
-    string when the flag is already present.  A valueless ``--name`` returns
-    ``"<missing>"``: it is still a caller request and must not be silently
-    repaired into LORRAX's default before XLA can report the malformed flag.
-    """
+    """Return the last caller-supplied value of one whitespace XLA flag (``<missing>`` if valueless)."""
     tokens = (raw or "").split()
     values = []
     for i, token in enumerate(tokens):
         if token.startswith(flag + "="):
             values.append(token.split("=", 1)[1])
         elif token == flag:
-            if i + 1 < len(tokens) and not tokens[i + 1].startswith("--"):
-                values.append(tokens[i + 1])
-            else:
-                values.append("<missing>")
+            values.append(tokens[i + 1] if (i + 1 < len(tokens)
+                          and not tokens[i + 1].startswith("--")) else "<missing>")
     return values[-1] if values else None
 
 
+def _ensure_xla_flag(flag: str, value: str, *, merge_csv: bool = False) -> tuple[str | None, bool]:
+    """Ensure ``flag`` is set in ``XLA_FLAGS`` without clobbering caller settings.
+
+    Returns ``(caller_value, applied)``.  With ``merge_csv=True``, appends
+    ``value`` into any existing comma-separated list for ``flag`` (coalescing
+    repeated tokens so XLA reads all passes).
+    """
+    raw = os.environ.get(_XLA_FLAGS_ENV, "")
+    supplied = _xla_flag_value(raw, flag)
+    if not merge_csv:
+        if supplied is not None:
+            return supplied, False
+        os.environ[_XLA_FLAGS_ENV] = f"{raw} {flag}={value}".strip()
+        return None, True
+    if supplied == "<missing>":
+        return supplied, False
+    items = [p for p in (supplied or "").split(",") if p]
+    if value in items:
+        return supplied, False
+    tokens, kept, i = raw.split(), [], 0
+    while i < len(tokens):
+        if tokens[i].startswith(flag + "="):
+            i += 1
+        elif tokens[i] == flag:
+            i += 2
+        else:
+            kept.append(tokens[i])
+            i += 1
+    kept.append(f"{flag}=" + ",".join(items + [value]))
+    os.environ[_XLA_FLAGS_ENV] = " ".join(kept)
+    return supplied, True
+
+
 def set_default_xla_gpu_autotune(*, platform: str = "gpu") -> dict:
-    """Merge the GPU leg's declared compile flags into ``XLA_FLAGS``.
+    """Merge the GPU leg's ``xla_flag_defaults`` (:data:`lxkit.LEGS`) into ``XLA_FLAGS``.
 
-    The flags and their values are the leg's ``xla_flag_defaults``
-    (:data:`lxkit.LEGS`; evidence in ``docs/architecture/compilation.md``
-    section 3).  CUDA: ``--xla_gpu_autotune_level=0`` (sandbox claims
-    683--684: cold compile shorter, execution inside run-to-run noise).
-    ROCm: see its row.  The leg is the one ``JAX_PLATFORMS`` selects,
-    else the installed plugin's (:func:`_gpu_leg`).  All are GPU-only XLA
-    flags: a forced CPU startup leaves ``XLA_FLAGS`` byte-for-byte unchanged
-    so the host/FFTW chain never depends on a GPU parser accepting them.
-
-    Caller policy always wins, flag by flag.  A flag already present in
-    either accepted spelling is neither rewritten nor appended, and its last
-    value is recorded as caller provenance; a missing one is appended as
-    exactly one token, preserving every unrelated flag.  The returned dict is
-    a copy of the receipt the startup report consumes: ``value`` is the
-    autotune level, ``flags`` every flag the leg declares or the caller set,
-    ``leg`` the leg key.
+    Caller values win flag by flag; forced CPU startup leaves ``XLA_FLAGS`` unchanged.
     """
     if platform not in ("gpu", "cpu"):
         raise ValueError(f"platform must be 'gpu' or 'cpu', got {platform!r}")
 
-    raw = os.environ.get(_XLA_FLAGS_ENV, "")
     leg = _gpu_leg() if platform == "gpu" else None
     declared = dict(leg.xla_flag_defaults) if leg is not None else {}
-    named = [_XLA_GPU_AUTOTUNE_FLAG]
-    names = named + [f for f in declared if f not in named]
-    supplied = {f: _xla_flag_value(raw, f) for f in names}
+    names = [_XLA_GPU_AUTOTUNE_FLAG] + [f for f in declared if f != _XLA_GPU_AUTOTUNE_FLAG]
     flags = {}
     if platform == "cpu":
+        raw = os.environ.get(_XLA_FLAGS_ENV, "")
         for f in names:
-            flags[f] = (supplied[f],
+            sup = _xla_flag_value(raw, f)
+            flags[f] = (sup,
                         "caller-supplied XLA_FLAGS; GPU-only and inactive on this "
-                        "forced CPU startup" if supplied[f] is not None else
+                        "forced CPU startup" if sup is not None else
                         "not applied: forced CPU startup")
         applicable = False
     else:
         default = f"LORRAX default for the {leg.key if leg else '?'} leg (lxkit.LEGS)"
-        additions = []
         for f in names:
-            if supplied[f] is not None:
-                flags[f] = (supplied[f], "caller-supplied XLA_FLAGS")
-            elif f in declared:
-                additions.append(f"{f}={declared[f]}")
-                flags[f] = (declared[f], default)
+            if f in declared:
+                sup, applied = _ensure_xla_flag(f, declared[f])
+                flags[f] = (declared[f], default) if applied else (sup, "caller-supplied XLA_FLAGS")
             else:
-                flags[f] = (None, f"not set: the {leg.key if leg else '?'} leg "
-                                  f"declares no default (lxkit.LEGS)")
-        if additions:
-            os.environ[_XLA_FLAGS_ENV] = " ".join(([raw] if raw else []) + additions)
+                sup = _xla_flag_value(os.environ.get(_XLA_FLAGS_ENV, ""), f)
+                flags[f] = ((sup, "caller-supplied XLA_FLAGS") if sup is not None else
+                            (None, f"not set: the {leg.key if leg else '?'} leg "
+                                   "declares no default (lxkit.LEGS)"))
         applicable = True
     _XLA_GPU_AUTOTUNE.update({
         "value": flags[_XLA_GPU_AUTOTUNE_FLAG][0],
@@ -585,44 +588,9 @@ _XLA_REMAT_PASS = "rematerialization"
 
 
 def disable_xla_rematerialization() -> str:
-    """Turn XLA's HLO rematerialization pass off for every LORRAX program.
-
-    Owner ruling 2026-10-02: the pass is off, always.  When a module's peak
-    is above XLA's memory limit, the pass searches for recomputations and
-    can take hours of compile; on the decks that printed its give-up line it
-    freed nothing.  With it off, a module that does not fit the device is
-    refused by name before it first runs
-    (``runtime.aot_memory.refuse_over_device``, GATE xla_rematerialization).
-    The pass changes nothing on a module that fits, so results are bitwise.
-
-    Merged into ``XLA_FLAGS``, never overwritten: a caller's
-    ``--xla_disable_hlo_passes=a,b`` becomes ``a,b,rematerialization`` in one
-    token (XLA reads the last occurrence of a repeated flag).  A valueless
-    flag is left for XLA to report.  Returns the resolved ``XLA_FLAGS``.
-    """
-    raw = os.environ.get(_XLA_FLAGS_ENV, "")
-    supplied = _xla_flag_value(raw, _XLA_DISABLE_PASSES_FLAG)
-    if supplied == "<missing>":
-        return raw
-    passes = [p for p in (supplied or "").split(",") if p]
-    if _XLA_REMAT_PASS in passes:
-        return raw
-    tokens = raw.split()
-    kept, i = [], 0
-    while i < len(tokens):
-        tok = tokens[i]
-        if tok.startswith(_XLA_DISABLE_PASSES_FLAG + "="):
-            i += 1
-            continue
-        if tok == _XLA_DISABLE_PASSES_FLAG:
-            i += 2
-            continue
-        kept.append(tok)
-        i += 1
-    kept.append(f"{_XLA_DISABLE_PASSES_FLAG}="
-                + ",".join(passes + [_XLA_REMAT_PASS]))
-    os.environ[_XLA_FLAGS_ENV] = " ".join(kept)
-    return os.environ[_XLA_FLAGS_ENV]
+    """Merge ``rematerialization`` into ``--xla_disable_hlo_passes`` in ``XLA_FLAGS``."""
+    _ensure_xla_flag(_XLA_DISABLE_PASSES_FLAG, _XLA_REMAT_PASS, merge_csv=True)
+    return os.environ.get(_XLA_FLAGS_ENV, "")
 
 
 def _x64_requested():
@@ -923,7 +891,6 @@ def set_default_gpu_pool() -> None:
     leg = _gpu_leg()
     if leg is None or not leg.xla_allocator:
         return
-    _check_allocator_env()
     if all(os.environ.get(k) for k in _FRACTION_ENVS):
         raise ValueError(
             f"{_FRACTION_ENVS[0]} and the deprecated {_FRACTION_ENVS[1]} are "
@@ -1090,70 +1057,12 @@ def _gpu_plugin_say(msg: str) -> None:
 
 
 def skip_gpu_plugin_discovery(*, announce: bool = True) -> bool:
-    """When this run cannot use a GPU, stop jax from loading the CUDA plugin.
+    """When this run cannot use a GPU, stub ``jax_plugins`` on ``sys.meta_path``.
 
-    Returns True when the skip is in force.
-
-    WHAT IT COSTS NOT TO DO THIS (measured, job 7882055, fresh Frontera
-    compute node, MoS2 4x4 deck, nb=256)::
-
-        cold start, CUDA plugin discovery ON  ..... 88.2 s to the first
-                                                     physics line
-        same node class, discovery stubbed .......  11.3 s
-        of which ``jax.devices()`` alone ..........  63.9 s  ->  0.06 s
-
-    ``JAX_PLATFORMS=cpu`` does NOT prevent this on its own.
-    ``xla_bridge.backends()`` calls ``_discover_and_register_pjrt_plugins()``
-    BEFORE it looks at ``jax_platforms`` (jax 0.9.1,
-    ``jax/_src/xla_bridge.py:797`` vs ``:808``), discovery imports
-    ``jax_plugins.xla_cuda12``, and the FIRST statement of that module's
-    ``initialize()`` is ``_load_nvidia_libraries()`` -- a ``ctypes`` dlopen of
-    libcudart, libnvrtc, libcublas, libcublasLt, libnccl, libcupti,
-    libcusparse, libcusolver, libcufft, libnvshmem_host and libcudnn.  On a
-    CPU node every one of those is a cold dlopen of a library that will never
-    be used, and it ends in ``cuInit`` failing anyway -- the
-    ``RuntimeError: ... operation cuInit(0) failed`` banner every LORRAX CPU
-    log carries is the receipt.
-
-    WHY IT IS SLOW, since the byte count looks small.  ``mincore(2)`` over the
-    venv right after a cold start (same job) shows only 173 MB resident, 119 MB
-    of it CUDA -- at Lustre's 70 MB/s streaming rate that would be ~2 s.  It is
-    not a bandwidth cost: dlopen relocation faults scattered 4 KB pages, each
-    one a separate Lustre RPC, and it is the RPC latency times tens of
-    thousands of faults that produces the minute.  Removing the libraries from
-    the critical path removes the faults.
-
-    HOW.  A ``sys.meta_path`` finder answers imports under the ``jax_plugins``
-    namespace with a stub module whose ``initialize()`` does nothing.  jax's
-    discovery loop then finds a plugin, calls its ``initialize()``, and gets a
-    no-op; nothing is dlopened and nothing is registered.  No jax file is
-    modified and no package is removed -- the same installed venv still runs
-    GPU jobs, because this arms ONLY when the caller has said CPU and nothing
-    but CPU.
-
-    THE GATE has two arms, and each one is a case where jax was *already*
-    going to end up on CPU -- the skip only lets it find that out before
-    paying, never after:
-
-    1. ``JAX_PLATFORMS`` resolves to exactly ``cpu``.  A GPU backend is
-       forbidden outright, so the plugin can only be dead weight.
-
-    2. ``JAX_PLATFORMS`` asks for a GPU but this node has no visible GPU
-       device of any vendor (:func:`_gpu_is_present`).  jax's own ``backends()`` does
-       ``if platform == "cuda" and not has_visible_nvidia_gpu(): continue``
-       (jax 0.9.1 ``xla_bridge.py:829``) -- it skips CUDA on exactly this
-       test, but only AFTER discovery has dlopened the libraries.  This arm
-       is what makes the fix reach a user who never set ``JAX_PLATFORMS``:
-       ``bootstrap(platform="gpu")`` and every driver's own
-       ``setdefault("JAX_PLATFORMS", "cuda,cpu")`` land here on a CPU node.
-
-       Because arm 2 means "this run is CPU", it does what the demotion in
-       :func:`fallback_to_cpu_if_no_gpu_backend` would have done anyway --
-       pins ``JAX_PLATFORMS=cpu`` and re-states the CPU collectives
-       implementation -- so nothing downstream can tell the difference except
-       the clock.  A run on a real GPU node NEVER reaches arm 2: the device
-       nodes exist, and the CUDA driver cannot work without them.
-
+    Prevents jax's PJRT plugin discovery from cold-dlopening CUDA/ROCm
+    libraries on CPU-only runs (measured 63.9 s on Lustre in job 7882055).
+    Arms when ``JAX_PLATFORMS`` resolves to ``cpu`` or when no GPU device is
+    present on the node; returns True when the skip is in force.
     """
     plat = os.environ.get("JAX_PLATFORMS", "").strip().lower()
     plats = [p.strip() for p in plat.split(",") if p.strip()]
@@ -1569,12 +1478,6 @@ def init_jax_distributed() -> None:
     detection supplies it (Open MPI's ``mpirun``, Kubernetes, Cloud TPU) or
     the launch refuses, naming ``JAX_COORDINATOR_ADDRESS``.
     """
-    # Drivers with the three-call header (gw.kin_ion_io, psp.run_nscf, ...)
-    # reach ``runtime`` here first, and this is still BEFORE anything has
-    # asked jax for a backend -- the only window in which the CPU-only GPU
-    # plugin skip can be armed.  Idempotent and self-gating; a GPU run
-    # (JAX_PLATFORMS != "cpu") passes straight through.
-    skip_gpu_plugin_discovery()
     _refuse_split_launch()
     proc_count = _resolve_proc_count()
     if proc_count <= 1:
@@ -1810,11 +1713,6 @@ def fallback_to_cpu_if_no_gpu_backend() -> None:
     must not silently change the wire under every collective
     (quality-pattern #8).
     """
-    # Last arming point before the first ``jax.devices()`` in the canonical
-    # driver header: this call IS that first backend init, and the CUDA plugin
-    # dlopen happens inside it.  A driver that calls only this piece (no
-    # bootstrap, no init_jax_distributed) still gets the CPU-only skip.
-    skip_gpu_plugin_discovery()
     jax = _import_jax()
     caught = None
     try:
@@ -1922,31 +1820,7 @@ class RuntimeStack:
         return tuple(int(n) for n in self.mesh.devices.shape)
 
     def reshape(self, px: int, py: int, *, print_fn=None):
-        """Replace the startup mesh with a ``px`` x ``py`` one, warmed.
-
-        FOR THE ONE CASE THE STARTUP CALL CANNOT SERVE.  The entry point
-        runs above ``import jax``, so it cannot know a mesh shape that comes
-        from the command line.  ``gw.downfold_cli`` is the one caller
-        (2026-08-27): the BSE drivers used to be the reason this method
-        exists, and since that date they resolve ``--px/--py`` through
-        ``bse.bse_ring_comm.create_mesh_xy_from_flags`` instead, which never
-        reshapes.
-
-        The BSE family now depends on staying out of here.  This swaps
-        ``self.mesh`` without touching ``collectives._CANONICAL_MESHES``, so
-        after a reshape a bare ``resolve_mesh()`` still returns the startup
-        mesh.  ``create_mesh_xy_from_flags``'s omitted arm goes through
-        ``create_mesh_2d`` -> ``resolve_mesh``, so a BSE driver that reshaped
-        would be handed a mesh that is not ``RUNTIME.mesh``.  Unreachable
-        today only because no BSE driver reshapes.
-
-        Not a second mesh in the sense the re-entry guard refuses: the old
-        one is dropped, the new one is warmed by the same
-        :func:`common.collectives.prepare_mesh`, and the swap ANNOUNCES
-        itself, because the startup block above it named the old shape and a
-        report that quietly describes a mesh the run is not using is worse
-        than no report.  A no-op when the shape already matches.
-        """
+        """Replace the startup mesh with a square ``px`` x ``py`` warmed mesh (used by ``gw.downfold_cli``)."""
         say = print_fn if print_fn is not None else _print_rank0
         if (int(px), int(py)) == self.mesh_shape:
             return self.mesh
@@ -2258,7 +2132,8 @@ def initialize_communicator_stack(*, platform: str = "gpu",
                      f"({type(exc).__name__}: {exc}); vendor kernels build on first use")
     _t_cache = time.perf_counter()
     # -- 8 ------------------------------------------------------------------
-    facts = collect_startup_facts(mesh, cache_error=cache_error)
+    facts = collect_startup_facts(mesh, cache_error=cache_error,
+                                  verbose=debug_print_enabled())
     # -- 8a -----------------------------------------------------------------
     enforce_x64(facts["x64"], say=say,
                 where="jax.config.read('jax_enable_x64'), read back off the "
@@ -3097,18 +2972,23 @@ class _StartupFacts(dict):
         super().__setitem__(key, value)
 
 
-def collect_startup_facts(mesh, *, cache_error: str | None = None) -> dict:
+def _collect_blas_tune() -> dict:
+    try:
+        from .blas_env import census as _blas_census
+        _blas_census()          # every copy mapped by now, scipy's included
+    except Exception as exc:                                  # noqa: BLE001
+        _BLAS_TUNE["libs"] = [{"error": f"{type(exc).__name__}: {exc}"}]
+    return dict(_BLAS_TUNE)
+
+
+def collect_startup_facts(mesh, *, cache_error: str | None = None,
+                          verbose: bool = False) -> dict:
     """Everything the startup report states, read from the live process.
 
-    Called once, on every rank (cheap; the report is printed from rank 0
-    only, but collecting everywhere keeps ``RuntimeStack.facts`` meaningful
-    for a per-rank assertion in a test or a probe).
-
-    Every field is wrapped so that a failure to MEASURE something becomes a
-    recorded string rather than an exception: a startup report that can kill
-    the run would be a worse instrument than no report.  Nothing is
-    swallowed -- an unmeasurable field is printed as unmeasurable, with the
-    exception text.
+    When ``verbose=False`` (production), expensive verbose-only probes
+    (``outside_pool_bytes`` + process all-gather, ``/proc/self/maps`` BLAS
+    census, ``_ffi_dial_facts``) are skipped or registered lazily so startup
+    pays no collective or procfs cost that the production preamble discards.
     """
     import jax
     import jaxlib
@@ -3228,7 +3108,7 @@ def collect_startup_facts(mesh, *, cache_error: str | None = None) -> dict:
     f["pool"] = pool
     if f["ffi_platform"] == "CUDA" and local:
         f["device_memory"] = _device_memory_facts(
-            local[0], pool.get("device_total_bytes"))
+            local[0], pool.get("device_total_bytes"), verbose=verbose)
 
     # -- FFI ---------------------------------------------------------------
     plat_key = f["ffi_platform"]
@@ -3237,7 +3117,10 @@ def collect_startup_facts(mesh, *, cache_error: str | None = None) -> dict:
                         else {"platform": plat_key, "path": None, "loaded": False,
                               "no_library": True,
                               "reason": "LORRAX has no leg for this platform"})
-    f["ffi_dials"] = _ffi_dial_facts()
+    if verbose:
+        f["ffi_dials"] = _ffi_dial_facts()
+    else:
+        f.set_lazy("ffi_dials", _ffi_dial_facts)
     f.set_lazy("linalg", lambda m=mesh: _linalg_facts(m))
 
     # -- threads, cache, guards -------------------------------------------
@@ -3254,27 +3137,26 @@ def collect_startup_facts(mesh, *, cache_error: str | None = None) -> dict:
         f["compile_cache"] = {"error": f"{type(exc).__name__}: {exc}"}
     f["compile_cache_error"] = cache_error
     f["malloc_tune"] = dict(_MALLOC_TUNE)
-    try:
-        from .blas_env import census as _blas_census
-        _blas_census()      # every copy mapped by now, scipy's included
-    except Exception as exc:                                  # noqa: BLE001
-        _BLAS_TUNE["libs"] = [{"error": f"{type(exc).__name__}: {exc}"}]
-    f["blas_tune"] = dict(_BLAS_TUNE)
+    if verbose:
+        f["blas_tune"] = _collect_blas_tune()
+    else:
+        f.set_lazy("blas_tune", _collect_blas_tune)
     import sys as _sys
     f["failfast"] = bool(getattr(_sys, "_lorrax_failfast_installed", False))
     return f
 
 
-def _device_memory_facts(device, total) -> dict:
-    """The memory rule on this card and the bytes outside the pool after the
-    communicator warm-up, the maximum over processes (every process enters).
-    A diagnostic only: nothing is sized from it."""
-    import numpy as np
-    from common.collectives import all_gather_processes
-    from .xla_memory import outside_pool_bytes
-    outside = outside_pool_bytes(getattr(device, "local_hardware_id", 0) or 0)
-    worst = int(np.max(np.asarray(all_gather_processes(
-        np.asarray(-1 if outside is None else outside, dtype=np.int64)))))
+def _device_memory_facts(device, total, *, verbose: bool = True) -> dict:
+    """Memory rule on this card; with ``verbose=True``, also max outside-pool
+    bytes across processes after communicator warm-up (diagnostic only)."""
+    worst = -1
+    if verbose:
+        import numpy as np
+        from common.collectives import all_gather_processes
+        from .xla_memory import outside_pool_bytes
+        outside = outside_pool_bytes(getattr(device, "local_hardware_id", 0) or 0)
+        worst = int(np.max(np.asarray(all_gather_processes(
+            np.asarray(-1 if outside is None else outside, dtype=np.int64)))))
     reservation = pool_reservation_bytes(total) if total else None
     from common.gpu_utils import device_budget_bytes
     return {"total": total, "headroom": None if not total else total - reservation,
@@ -3312,377 +3194,107 @@ _RULE = "=" * 78
 
 
 def format_startup_report(f: dict) -> list:
-    """The rank-0 startup block: a list of complete sentences.
-
-    PURE -- a function of ``f`` alone, so every branch is testable without
-    the hardware that produces it.  Sentences, with periods, because the
-    owner reads this block to answer performance questions and a table of
-    bare tokens does not say WHICH of two things happened or why.
-    """
-    L = [_RULE, "  LORRAX runtime — resolved startup configuration", _RULE]
+    """Verbose rank-0 startup block: production preamble plus key-value diagnostics."""
+    L = [_RULE, *format_production_startup_report(f)]
     add = L.append
-
-    # -- topology ----------------------------------------------------------
-    P = f.get("process_count", 1)
-    if P > 1:
-        add(f"  This is rank {f['process_index']} of {P}, and it addresses "
-            f"{f['n_local_devices']} of the {f['n_devices']} devices in the "
-            f"job.")
-    else:
-        add(f"  This is a single-process run with {f['n_devices']} "
-            f"addressable device(s).")
-    add(f"  {f['distributed_form']}.")
-    add(f"  The JAX platform resolved to {f['backend']!r} on devices of kind "
-        f"{f['device_kind']!r}, from JAX_PLATFORMS="
-        f"{f.get('jax_platforms_env')!r}, under jax "
-        f"{f.get('jax_version')} / jaxlib {f.get('jaxlib_version')} with "
-        f"64-bit values "
-        f"{'enabled' if f.get('x64') else 'DISABLED'}.")
-    # The precision line is UNCONDITIONAL, including when it is fine: an
-    # unpinned f32/c64 dot is TF32 on XLA:GPU (1.9e-04 against 3.2e-07
-    # measured) and "no news" must not look like "a good number".
-    _mp = f.get("matmul_precision")
-    if _mp in _MATMUL_PINNED:
-        add(f"  Default matmul precision is pinned to {_mp!r}, so f32 and "
-            f"complex64 dots run at fp32 rather than TensorFloat32; "
-            f"f64/c128 is unaffected either way.")
-    else:
-        add(f"  WARNING: jax_default_matmul_precision resolved to {_mp!r}, "
-            f"which is NOT one of {_MATMUL_PINNED}.  On XLA:GPU every f32 "
-            f"dot — and therefore every complex64 dot, which decomposes into "
-            f"f32 dots — lowers to TensorFloat32 (10-bit mantissa): a "
-            f"measured 1.902e-04 forward error against 3.215e-07 when "
-            f"pinned, on the BSE ladder matvec.  runtime.bootstrap() pins "
-            f"it; a process that reaches this line unpinned did not go "
-            f"through bootstrap.")
-    _at = f.get("xla_gpu_autotune") or {}
-    if _at.get("applicable"):
-        add(f"  XLA GPU autotuning resolved to level {_at.get('value')!r} "
-            f"from {_at.get('provenance')}; the complete resolved "
-            f"XLA_FLAGS value is {_at.get('xla_flags')!r}.")
-    else:
-        add(f"  The XLA GPU autotune level is not active: "
-            f"{_at.get('provenance', 'runtime.set_default_env has not run')}; "
-            f"the complete XLA_FLAGS value is {_at.get('xla_flags')!r}.")
-    gx, gy = (list(f.get("mesh_shape", (1, 1))) + [1, 1])[:2]
-    add(f"  The run's device mesh is {gx}x{gy} over axes "
-        f"{tuple(f.get('mesh_axes', ()))}, and its communicator cliques were "
-        f"warmed before the first physics jit.")
+    P = int(f.get("process_count", 1))
+    mp = f.get("matmul_precision")
+    at = f.get("xla_gpu_autotune") or {}
+    add(f"Distributed    | rank={f.get('process_index', 0)}/{P} | "
+        f"JAX_PLATFORMS={f.get('jax_platforms_env')!r} | {f.get('distributed_form')}")
+    add(f"Precision/XLA  | matmul={mp!r} | XLA_FLAGS={at.get('xla_flags')!r}")
+    if mp not in _MATMUL_PINNED:
+        add(f"WARNING        | jax_default_matmul_precision={mp!r} not in {_MATMUL_PINNED} (TF32 active)")
     el = f.get("elapsed")
     if el:
-        # ``jax_import`` is stated separately because it is the one piece of
-        # this block that is NOT distributed bring-up — it is the Python
-        # import storm, and it used to hide inside the next clause.  Optional
-        # so a probe that hand-builds ``elapsed`` still formats.
-        _ji = el.get("jax_import")
-        _ji_clause = (f"{_ji:.1f} s to import jax itself, " if _ji else "")
-        add(f"  Bringing this stack up took {el['total']:.1f} s in total: "
-            f"{_ji_clause}"
-            f"{el['env_and_distributed']:.1f} s for the environment, "
-            f"jax.distributed and backend init, "
-            f"{el['mesh_and_warmup']:.1f} s to build the mesh and warm its "
-            f"communicators, {el['compile_cache']:.1f} s to arm the compile "
-            f"cache and {el['measurement']:.1f} s to measure everything in "
-            f"this block.")
+        parts = [f"{k}={el[k]:.2f}s" for k in (
+            "jax_import", "env_and_distributed", "mesh_and_warmup",
+            "compile_cache", "measurement", "total") if el.get(k) is not None]
+        add("Startup timing | " + " | ".join(parts))
 
-    # -- demotions ---------------------------------------------------------
-    for d in f.get("demotions", ()):
-        add(f"  DEMOTION: {d}")
-    if P > 1:
-        add("  Demotions listed above are this rank's; a demotion that "
-            "happened only on another rank is announced in that rank's own "
-            "output and does not appear here.")
+    c = f.get("collectives") or {}
+    if c.get("applicable"):
+        add(f"CPU collective | impl={c.get('impl')!r} | wrapper={c.get('wrapper')!r} | "
+            f"finalize_fix={c.get('finalize_fix')!r} | pmi_preloaded={bool(c.get('pmi_preloaded'))}")
+        if c.get("impl") != "mpi":
+            add(f"WARNING        | multi-process CPU collectives on {c.get('impl')!r} (gloo corrupts reduce_scatter)")
+        elif not c.get("wrapper"):
+            add("WARNING        | MPITRAMPOLINE_LIB is unset for MPI CPU collectives")
 
-    # -- transport ---------------------------------------------------------
-    c = f.get("collectives", {})
-    if not c.get("applicable"):
-        if P <= 1:
-            add("  There are no cross-process collectives in this run, so "
-                "JAX_CPU_COLLECTIVES_IMPLEMENTATION does not apply.")
-        else:
-            add("  Cross-process collectives run on NCCL because this is a "
-                "GPU platform, so JAX_CPU_COLLECTIVES_IMPLEMENTATION does "
-                "not apply.")
-    elif c.get("impl") == "mpi":
-        add(f"  Multi-process CPU collectives run on the MPI implementation "
-            f"(JAX_CPU_COLLECTIVES_IMPLEMENTATION=mpi) through the "
-            f"MPItrampoline wrapper "
-            f"{c.get('wrapper') or '<MPITRAMPOLINE_LIB UNSET>'}.")
-        if not c.get("wrapper"):
-            add("  WARNING: MPITRAMPOLINE_LIB is unset, so MPItrampoline has "
-                "no wrapper to load and the MPI transport cannot come up; see "
-                "docs/environment/transports.md.")
-        add(f"  The MPI transport knobs resolved to "
-            f"LORRAX_MPI_FINALIZE_FIX={c.get('finalize_fix')!r} and "
-            f"LORRAX_MPI_FORCE_THREAD_MAIN={c.get('force_thread_main')!r}; "
-            f"the thread-main refusal is handled by warming the cliques from "
-            f"the main thread, so the wrapper override is not required.")
-        if c.get("pmi_preloaded") or c.get("mpich_async_progress") is not None:
-            add(f"  The Cray CPU-MPI launch controls resolved to "
-                f"LD_PRELOAD containing libpmi.so.0="
-                f"{bool(c.get('pmi_preloaded'))} and "
-                f"MPICH_ASYNC_PROGRESS="
-                f"{c.get('mpich_async_progress')!r}.")
-    else:
-        why = ("set to that value" if c.get("impl_was_set")
-               else "unset, and gloo is jax's own default")
-        add(f"  WARNING: multi-process CPU collectives resolved to "
-            f"{c.get('impl')!r} because "
-            f"JAX_CPU_COLLECTIVES_IMPLEMENTATION is {why}.")
-        add("  This is not merely slower: gloo's reduce_scatter is measured "
-            "to return wrong data silently in about 5% of executions, with "
-            "plausible values and a zero exit code, so results from this run "
-            "cannot be trusted (docs/environment/transports.md).")
-
-    # -- allocator, from the client ---------------------------------------
-    pool = f.get("pool", {})
-    st = pool.get("stats") or {}
-    env = pool.get("env")
+    pool = f.get("pool") or {}
+    st, env = pool.get("stats") or {}, pool.get("env")
     is_gpu = f.get("backend") in ("gpu", "cuda", "rocm")
-    if st.get("bytes_limit") or st.get("peak_bytes_in_use") or \
-            st.get("bytes_in_use"):
-        add(f"  The XLA memory pool, read from "
-            f"jax.local_devices()[0].memory_stats() and not from os.environ, "
-            f"reports a limit of {st.get('bytes_limit', 0)/1e9:.2f} GB with "
-            f"{st.get('bytes_in_use', 0)/1e9:.2f} GB in use and a peak of "
-            f"{st.get('peak_bytes_in_use', 0)/1e9:.2f} GB so far.")
+    if st.get("bytes_limit") or st.get("peak_bytes_in_use") or st.get("bytes_in_use"):
+        add(f"XLA pool       | limit={st.get('bytes_limit', 0)/1e9:.2f} GB | "
+            f"in_use={st.get('bytes_in_use', 0)/1e9:.2f} GB | peak={st.get('peak_bytes_in_use', 0)/1e9:.2f} GB")
     elif pool.get("error"):
-        add(f"  The XLA memory pool could not be read from the client "
-            f"({pool['error']}), so no allocator figure is reported.")
-    elif is_gpu:
-        add("  The live client reports no arena accounting at all, so there "
-            "is no XLA pool figure for this run and any memory number it "
-            "prints later came from an nvidia-smi sample of the whole GPU.")
-    else:
-        add(f"  The XLA GPU pool knobs do not apply on the "
-            f"{f.get('backend')} backend, and that backend keeps no arena "
-            f"accounting, so no allocator figure is reported.")
+        add(f"XLA pool       | error={pool['error']}")
     if env is not None and is_gpu:
         total = pool.get("device_total_bytes") or 0
         policy = pool_fraction(total)
         canonical = (env["preallocate"] and env["allocator"] == "cuda_async"
                      and env.get("mem_fraction") == policy)
-        why = (" — LORRAX's GPU pool policy: cudaMallocAsync with its pool "
-               f"reserved at {policy} (runtime.set_default_gpu_pool)"
-               if canonical else
-               " — NOT LORRAX's GPU pool policy (cuda_async, preallocation on, "
-               f"fraction {policy}); a caller exported its own")
-        add(f"  XLA_PYTHON_CLIENT_PREALLOCATE resolved to "
-            f"{'true' if env['preallocate'] else 'false'} (raw "
-            f"{env['preallocate_raw']!r}) and XLA_PYTHON_CLIENT_ALLOCATOR "
-            f"resolved to {env['allocator']!r} (raw "
-            f"{env['allocator_raw']!r}){why}.")
-        if env.get("mem_fraction"):
-            add(f"  The XLA client memory fraction is "
-                f"{env['mem_fraction']} from {env['mem_fraction_var']}.")
-        limit = (pool.get("stats") or {}).get("bytes_limit") or 0
-        if canonical and total:
-            want = float(policy) * total
-            if abs(limit - want) > 0.01 * want:
-                add(f"  WARNING: the live client does NOT hold LORRAX's pool: "
-                    f"bytes_limit {limit/1e9:.2f} GB against {policy}"
-                    f" x {total/1e9:.2f} GB = {want/1e9:.2f} GB.  The CUDA "
-                    f"client was built before runtime.set_default_gpu_pool() "
-                    f"ran (something initialised jax first), so the "
-                    f"environment above is not what the client uses.")
-            else:
-                add(f"  The live client holds the reserved pool: bytes_limit "
-                    f"{limit/1e9:.2f} GB = {policy} x "
-                    f"{total/1e9:.2f} GB.")
+        add(f"Allocator env  | allocator={env['allocator']!r} | preallocate={env['preallocate']} | "
+            f"fraction={env.get('mem_fraction')} ({env.get('mem_fraction_var')}) | canonical={canonical}")
+        limit = st.get("bytes_limit") or 0
+        if canonical and total and abs(limit - float(policy) * total) > 0.01 * float(policy) * total:
+            add(f"WARNING        | live bytes_limit={limit/1e9:.2f} GB != {policy}x{total/1e9:.2f} GB")
         if not env.get("allocator_is_valid"):
-            add(f"  WARNING: XLA_PYTHON_CLIENT_ALLOCATOR="
-                f"{env['allocator_raw']!r} is not a value jaxlib accepts, and "
-                f"jaxlib swallows that error inside CUDA plugin discovery.")
+            add(f"WARNING        | invalid XLA_PYTHON_CLIENT_ALLOCATOR={env['allocator_raw']!r}")
         if env.get("preallocate_looks_like_a_typo"):
-            add(f"  WARNING: XLA_PYTHON_CLIENT_PREALLOCATE="
-                f"{env['preallocate_raw']!r} reads as 'off' to a human but "
-                f"jax's test is case-sensitive, so preallocation is ON.")
+            add(f"WARNING        | case-sensitive XLA_PYTHON_CLIENT_PREALLOCATE={env['preallocate_raw']!r} leaves prealloc ON")
     if pool.get("disagreement"):
-        add(f"  WARNING: {pool['disagreement']}")
-    for line in _device_memory_lines(f.get("device_memory")):
-        add("  " + line)
+        add(f"WARNING        | {pool['disagreement']}")
 
-    # -- FFI ---------------------------------------------------------------
-    lib = f.get("ffi_library", {})
+    lib = f.get("ffi_library") or {}
     if lib.get("loaded"):
-        add(f"  The {lib.get('platform')} FFI library loaded from "
-            f"{lib.get('path')}"
-            + (f", selected by {lib.get('env_var')}."
-               if lib.get("env_value") else
-               f", which is the in-tree default because "
-               f"{lib.get('env_var')} is unset."))
-        # The path is not the identity: stage dirs are hand-named and a
-        # harness can echo one path and export another.  State the BYTES.
-        if lib.get("provenance"):
-            add(f"  FFI build provenance: {lib.get('provenance')}")
-    elif lib.get("no_library"):
-        add(f"  No FFI library exists for {lib.get('platform')!r} devices; "
-            f"their operations run the XLA path.")
+        prov = f" | {lib['provenance']}" if lib.get("provenance") else ""
+        add(f"FFI library    | {lib.get('platform')} | {lib.get('path')}{prov}")
     else:
-        add(f"  No {lib.get('platform')} FFI library could be loaded "
-            f"({lib.get('reason')}).  Startup enforcement refuses this "
-            f"state, so a run printing this line bypassed "
-            f"initialize_communicator_stack — see "
-            f"docs/environment/overview.md for the library build.")
-    # The dial sentences are PLATFORM-AWARE: an enabled dial whose platform
-    # scope excludes this run's backend is not "routed through the FFI
-    # handler" — it does not exist here, and the gate's own enforce() skips
-    # it silently by declared policy (Gate.silent_platform_demote).  Found
-    # by the P1.2 GPU certification (job 7885151): on a CUDA mesh the block
-    # claimed the LORRAX_BANDS_GEMM_FFI contraction rode the FFI handler
-    # while the actual GEMMs ride XLA:GPU's native cuBLAS lowering.
-    _plat_key = f.get("ffi_platform", f.get("backend"))
-    for d in f.get("ffi_dials", ()):
-        if d.get("mode") is None:
-            add(f"  The {d['env']} dial could not be resolved: {d['detail']}.")
-            continue
-        raw = d.get("raw")
-        how = f"set to {raw!r}" if raw not in (None, "") else "unset"
-        plats = tuple(d.get("platforms") or ())
-        if d["enabled"] and plats and _plat_key not in plats:
-            route = (f"rides the platform's native lowering — the dial "
-                     f"exists on {'/'.join(plats)} only and this run's "
-                     f"backend is {f.get('backend')!r}, where startup "
-                     f"enforcement skips it by the gate's declared platform "
-                     f"policy (the native lowering IS the required path "
-                     f"there)")
-        elif d["enabled"]:
-            route = "is routed through the FFI handler (the required layer)"
-        elif d.get("off_policy") == "refuse":
-            route = ("has NOTHING to run — the path has no other "
-                     "implementation and startup enforcement refuses this "
-                     "setting")
-        elif d.get("default") == "off":
-            # An OPT-IN dial, where `off` is the CERTIFIED state.  The
-            # sentence below assumes the required-layer shape (dial defaults
-            # ON, so `off` means somebody opted out of the certified path)
-            # and would be exactly backwards here: it would call the
-            # production path uncertified and imply the run had asked for
-            # something.  Keyed on the DEFAULT, not on a name, so the next
-            # opt-in dial gets the right sentence for free.
-            route = (f"keeps {d.get('off_label', 'the default path')} — "
-                     f"this dial is OPT-IN and off is its certified state")
-        else:
-            route = (f"runs the retained opt-out path "
-                     f"({d.get('off_label', 'native lowering')}), which is "
-                     f"uncertified for production")
-        add(f"  The {d['env']} dial is {how} and resolved to "
-            f"{d['mode']}, so {d['detail']} {route}.")
-    lin = f.get("linalg", {})
+        add(f"FFI library    | {lib.get('platform')} | unloaded ({lib.get('reason')})")
+    dials = [f"{d['env']}={d.get('mode') or 'err'}" for d in f.get("ffi_dials", ())]
+    if dials:
+        add("FFI dials      | " + " | ".join(dials))
+    lin = f.get("linalg") or {}
     if lin.get("error"):
-        add(f"  The distributed dense-linalg facade could not be queried "
-            f"({lin['error']}).")
+        add(f"Distrib LA     | error={lin['error']}")
     else:
-        for op in ("eigh", "cholesky", "solve_lu"):
-            avail = lin.get(op)
-            if avail is None:
-                continue
-            add(f"  The distributed backends available for {op} on this mesh "
-                f"are {', '.join(avail)}; which one runs is the input-file "
-                f"key, not an environment variable.")
+        ops = [f"{op}={','.join(lin[op])}" for op in ("eigh", "cholesky", "solve_lu") if lin.get(op) is not None]
+        if ops:
+            add("Distrib LA     | " + " | ".join(ops))
 
-    # -- threads -----------------------------------------------------------
-    t = f.get("threads", {})
-    add(f"  This process is pinned to {t.get('affinity')} schedulable CPUs "
-        f"({t.get('physical_cores')} physical cores), "
-        f"with OMP_NUM_THREADS={t.get('OMP_NUM_THREADS')!r}, "
-        f"MKL_NUM_THREADS={t.get('MKL_NUM_THREADS')!r} and "
-        f"OPENBLAS_NUM_THREADS={t.get('OPENBLAS_NUM_THREADS')!r}.")
-    add(f"  Inside the FFI handlers the BLAS team size is "
-        f"LORRAX_MKLBLAS_THREADS={t.get('LORRAX_MKLBLAS_THREADS')!r} for the "
-        f"batched GEMM, where unset means the ambient thread count, and "
-        f"a cap of 4 for the ScaLAPACK handlers, because pzheevd measured "
-        f"11.28 s per q at 14 MKL threads against 0.463 s at 4.")
+    t = f.get("threads") or {}
+    add(f"Threads        | OMP={t.get('OMP_NUM_THREADS')!r} | MKL={t.get('MKL_NUM_THREADS')!r} | "
+        f"OPENBLAS={t.get('OPENBLAS_NUM_THREADS')!r} | MKLBLAS_FFI={t.get('LORRAX_MKLBLAS_THREADS')!r}")
     aff = t.get("affinity")
     for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS"):
         val = t.get(name)
         if aff and val and val.strip().isdigit() and int(val) > aff:
-            add(f"  WARNING: {name}={val} exceeds this process's "
-                f"{aff}-CPU affinity, which oversubscribes every threaded "
-                f"library in the run.")
+            add(f"WARNING        | {name}={val} exceeds {aff}-CPU affinity")
 
-    # -- compile cache -----------------------------------------------------
-    cc = f.get("compile_cache", {})
+    cc = f.get("compile_cache") or {}
     if f.get("compile_cache_error"):
-        add(f"  WARNING: the JAX persistent compile cache failed to arm "
-            f"({f['compile_cache_error']}), so every rank will compile every "
-            f"module in this run.")
-    elif cc.get("error"):
-        add(f"  The JAX persistent compile-cache state could not be read "
-            f"({cc['error']}).")
+        add(f"WARNING        | compile cache arm failed: {f['compile_cache_error']}")
     elif cc.get("enabled"):
-        _np = cc.get("n_proc") or 1
-        _share = ("used by this single rank" if int(_np) <= 1 else
-                  f"shared by all {_np} ranks (process 0 writes, every rank "
-                  f"reads; the cross-rank compile agreement refuses a "
-                  f"rank-divergent program by name)")
-        add(f"  The JAX persistent compile cache is enabled at "
-            f"{cc.get('dir')}, {_share}.")
+        add(f"Compile cache  | dir={cc.get('dir')} | n_proc={cc.get('n_proc')}")
     else:
-        # Names the one resolution _resolve_cache_base_dir applies: no other
-        # variable picks a location, so the advice must not suggest one.
-        add("  The JAX persistent compile cache is OFF (ISDF_JAX_CACHE_DIR "
-            "blank, JAX_COMPILATION_CACHE_MAX_SIZE=0, or a directory that "
-            "could not be armed; the [compile-cache] line on stderr says "
-            "which), so every rank compiles every module in this run. Unset "
-            "ISDF_JAX_CACHE_DIR for the runtime default, "
-            "$SCRATCH/.cache/lorrax/jax_compile/<namespace>/np{P}, or set it "
-            "to a directory every rank can read, under which np{P} is "
-            "appended (docs/reference/env_vars.md#2e-compile-cache).")
-    add("  The cache key includes every array shape, so a system size this "
-        "machine has not run before misses every entry no matter how warm "
-        "the cache looks.")
-    if cc.get("compile_agreement_enabled"):
-        deadline_s = float(cc.get("compile_agreement_timeout_s") or 0.0)
-        deadline = (f"a bounded {deadline_s:g}-second deadline"
-                    if deadline_s > 0 else
-                    "no deadline (rank 0 names a missing rank every 60 s)")
-        add(f"  Cross-rank module-compile agreement is ON with {deadline}; "
-            f"each backend compile is fingerprinted before XLA execution.")
-    else:
-        add(f"  Cross-rank module-compile agreement is "
-            f"{cc.get('compile_agreement_reason', 'unavailable')}.")
+        add(f"Compile cache  | OFF ({cc.get('error') or 'disabled'})")
 
-    # -- guards ------------------------------------------------------------
-    if f.get("failfast"):
-        add("  The fail-fast excepthook is installed, so an uncaught "
-            "exception on any rank exits the step non-zero instead of "
-            "leaving its peers blocked in a collective that rank will never "
-            "join.")
-    elif P > 1:
-        add("  WARNING: the fail-fast excepthook is NOT installed, so a "
-            "rank that dies can leave the job hanging and still exit rc=0.")
-    else:
-        add("  The fail-fast excepthook is not installed because a "
-            "single-process run already fails with a traceback and rc=1.")
-    mt = f.get("malloc_tune", {})
-    if mt.get("applied"):
-        add(f"  glibc malloc tuning is in force with M_MMAP_THRESHOLD="
-            f"{mt.get('mmap_mb')} MB and M_TRIM_THRESHOLD="
-            f"{mt.get('trim_mb')} MB, which is the mitigation for the "
-            f"per-r-chunk RSS ramp on long XLA:CPU runs.")
-    elif mt.get("applied") is False:
-        add(f"  WARNING: glibc malloc tuning is NOT in force "
-            f"({mt.get('reason')}), so long XLA:CPU runs regain the RSS ramp "
-            f"that OOM-killed jobs 7874803, 7875070 and 7875071.")
-    else:
-        add("  glibc malloc tuning was never attempted in this process, "
-            "which means set_default_env() did not run and this report is "
-            "describing an environment LORRAX did not configure.")
-    arenas = mt.get("cpu_arenas", {})
-    if arenas.get("applied"):
-        add(f"  CPU glibc arenas are limited to {arenas['maximum']} before "
-            "worker startup to bound retained preprocessing scratch.")
-    bt = f.get("blas_tune", {})
+    mt = f.get("malloc_tune") or {}
+    arenas = (mt.get("cpu_arenas") or {}).get("maximum") if (mt.get("cpu_arenas") or {}).get("applied") else None
+    add(f"Guards         | failfast={bool(f.get('failfast'))} | "
+        f"malloc_tune={mt.get('applied')} (mmap={mt.get('mmap_mb')}MB, trim={mt.get('trim_mb')}MB, arenas={arenas})")
+    if P > 1 and not f.get("failfast"):
+        add("WARNING        | fail-fast excepthook NOT installed")
+    if mt.get("applied") is False:
+        add(f"WARNING        | glibc malloc tuning inactive ({mt.get('reason')})")
+    bt = f.get("blas_tune") or {}
     if bt.get("applied") is False:
-        add(f"  WARNING: OpenBLAS spin tuning is NOT in force ({bt.get('reason')}).")
+        add(f"WARNING        | OpenBLAS spin tuning inactive ({bt.get('reason')})")
     elif bt.get("libs"):
-        add("  OpenBLAS spin tuning (OPENBLAS_THREAD_TIMEOUT as each library "
-            "read it): " + "; ".join(
-                f"{r.get('lib')} {r.get('state')}={r.get('value')} "
-                f"({r.get('witness')})" if "lib" in r else str(r.get("error"))
-                for r in bt["libs"]) + ".")
-    L.extend(_install_verification_lines(f, "  WARNING: "))
+        add("OpenBLAS libs  | " + "; ".join(
+            f"{r.get('lib')} {r.get('state')}={r.get('value')}" if "lib" in r else str(r.get("error"))
+            for r in bt["libs"]))
     L.append(_RULE)
     return L
 
