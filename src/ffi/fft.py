@@ -1,53 +1,13 @@
 """The k-convolution router: one factory per k-axis operation, one backend per platform.
 
-Every k-axis convolution and k-axis transform the physics needs is asked for
-through a factory here (or its ``common.fft_helpers`` re-export).  The factory
-chooses the backend from the mesh's device vendor only, never from an
-environment variable (``docs/architecture/decisions.md#xla-reference``):
+Backend is chosen from the mesh device vendor only (never an env var):
+- CUDA: nvidia-mathdx (NVRTC cuFFTDx fused kernels, disk-cached).
+- cpu: host FFTW3-ABI plan backend (XLA unfolds/spin sums + ``cpp/fftw/``).
+- ROCM: XLA backend except factories with a hipRTC ``cpp/kdft/`` row
+  (``_ROCM_{KLEAD,KBOX,OUTER,PAIR}_TARGETS``).
+- other / ``xla_reference()``: plain XLA (dense DFT GEMM up to ``XLA_KDFT_MAX_NK``,
+  ``jnp.fft`` above), the same-device reference every vendor leg gates against.
 
-    CUDA   nvidia-mathdx: cuFFTDx thread FFTs inside one fused shared-memory
-           pass per k-row, NVRTC-built per (mode, k-grid) and disk-cached
-           (``cpp/cufft/kconv_mathdx_cuda_ffi.cc``).  Kept because it is
-           decisive on memory (``docs/architecture/kconv.md#why-fused``).
-    cpu    the plan backend: the reference composition (the same unfolds,
-           products and spin sums in XLA) with the host FFTW3-ABI flat-k
-           transforms and fused Σ convolution (``cpp/fftw/``).  Kept because it
-           is 3.8-7.4x faster than ``jnp.fft`` at a CrI3 rank tile.
-    ROCM   the XLA backend, except the factories with a kdft row: the k-leading
-           and k-minor pairs (:data:`_ROCM_KLEAD_TARGETS`), the k-box modes 7/9/11
-           (:data:`_ROCM_KBOX_TARGETS`) and the BSE outer load and fused decode
-           (:data:`_ROCM_OUTER_TARGETS`), hipRTC-built per k-grid (``cpp/kdft/``).
-           ``kconv_backend`` stays ``'xla'``; each factory announces its route once.
-    other  the XLA backend: the same composition with XLA's own k-axis
-           transforms (:func:`_kfft`: one dense DFT GEMM on the k axis in place
-           for a grid of at most the leg's ``xla_kdft_max_nk`` points,
-           ``jnp.fft`` above).  It is the reference every vendor route is gated against on
-           the same device (:func:`xla_reference`, ``tests/test_kconv_xla_gate.py``).
-
-    factory                   layout         operation
-    ------------------------  -------------  ----------------------------------------
-    make_fused_conv_kpair     3-D leading    ISDF CCT/ZCT post-pair convolution
-    make_fused_conv_kparent   parent tables  the same with the typed parent load
-    make_fused_conv_kplane    route-G planes the same read from the D-plane FFT output,
-                                             Bloch phase and L/R split applied on load
-    make_kconv_klead          flat leading   Σ / COHSEX  fftn(ifftn(T)·ifftn(W))
-    make_kconv_klead_unfold   parent Green   the Σ one read from the raw-parent G with
-                                             the typed unfold and spin action on load,
-                                             stored at the caller's k rows only
-    make_kconv_lorentz_unfold parent G + W   the four-current Σ: the same load for G and
-                                             for W's irreducible-q parent tile, then the
-                                             γ_i Ĝ γ_j† · Ŵ_ij block sum in R space
-    make_kfft_klead_unfold    wedge interaction  make_kconv_klead's prep (ifftn into R
-                                             space) read from the q wedge
-    make_kconv_kminor         trailing       BSE rung    fftn(ifftn(X)·K_R)
-    make_kfft_klead / _local  flat leading   one transform
-    make_kfft_kminor / _local trailing       one transform
-
-Pick the factory whose k position matches the tile you already hold; a caller
-does not transpose to reach another.  On CUDA a grid the mathdx family cannot
-serve on this device (:func:`mathdx_refusal`: an axis above ``KCONV_AXIS_MAX``,
-a split-arm plane tile beyond the opt-in shared memory, a failed probe compile)
-takes the XLA backend, with one warning.
 Contract: ``docs/architecture/kconv.md``.
 """
 
@@ -97,131 +57,45 @@ __all__ = [
     "PLANE_FFT_GATHER_TARGET", "plane_fft_split", "plane_resident_bytes", "make_plane_fft_gather",
 ]
 
-#: The NVIDIA k-convolution family on nvidia-mathdx (the router's CUDA leg).
+#: NVIDIA mathdx targets (CUDA leg, ``cpp/cufft/kconv_{mathdx,outer}_cuda_ffi.cc``).
 KCONV_PAIR_TARGET = "lorrax_mathdx_kconv_pair"
 KCONV_PARENT_TARGET = "lorrax_mathdx_kconv_parent"
 KCONV_PLANE_TARGET = "lorrax_mathdx_kconv_plane"
 KCONV_KLEAD_TARGET = "lorrax_mathdx_kconv_klead"
-#: Mode 2 with its T formed on the load as a rank-K outer-product sum (the BSE W term's encode):
-#: :func:`make_local_kconv_klead_outer`, cpp/cufft/kconv_outer_cuda_ffi.cc.
 KCONV_KLEAD_OUTER_TARGET = "lorrax_mathdx_kconv_klead_outer"
-#: The outer load with its K-sum pipe chosen (the FMA-pipe build, kept buildable; no route selects it).
 KCONV_KLEAD_OUTER_KSUM_TARGET = "lorrax_mathdx_kconv_klead_outer_ksum"
-#: The same load with the BSE decode's (t, μ) contraction fused into the store (U never stored):
-#: :func:`make_local_kconv_klead_outer_decode`.
 KCONV_KLEAD_OUTER_DECODE_TARGET = "lorrax_mathdx_kconv_klead_outer_decode"
-#: Mode 7 on the parent rows: the conj-on-load partner, the stored x block, and the k-fastest
-#: copies of the endpoint tables its fused single arm reads (:func:`klead_unfold_kf`).  The library
-#: keeps ``..._xblock`` (no copies; its single arm is the chain) for older trees.
 KCONV_KLEAD_UNFOLD_TARGET = "lorrax_mathdx_kconv_klead_unfold_kf"
-#: Mode 8 with W read from its irreducible-q parent tile on the load (the library keeps the V_R
-#: targets for older trees; nothing here calls them).
 KCONV_KLEAD_LORENTZ_TARGET = "lorrax_mathdx_kconv_klead_lorentz_wparent"
 KFFT_KLEAD_UNFOLD_TARGET = "lorrax_mathdx_kfft_klead_unfold"
-#: Mode 11, the chi0 pass read from the raw-parent Green pair (:func:`make_kconv_chi_unfold`).
 KCONV_CHI_UNFOLD_TARGET = "lorrax_mathdx_kconv_chi_unfold"
 KCONV_CHI_UNFOLD_Q_TARGET = "lorrax_mathdx_kconv_chi_unfold_q"
-#: Mode 11 with the four-current channel vertices (:func:`make_kconv_chi_vertex`).
 KCONV_CHI_VERTEX_TARGET = "lorrax_mathdx_kconv_chi_vertex"
 KFFT_KLEAD_TARGET = "lorrax_mathdx_kfft_klead"
 KCONV_KMINOR_TARGET = "lorrax_mathdx_kconv_kminor"
 KFFT_KMINOR_TARGET = "lorrax_mathdx_kfft_kminor"
-#: Mode 10, the route-G plane FFT with gather-on-load (:func:`make_plane_fft_gather`).
 PLANE_FFT_GATHER_TARGET = "lorrax_mathdx_plane_fft_gather"
-#: Every mathdx target; ``require_kconv`` checks them all at startup.
 KCONV_TARGETS = (KCONV_PAIR_TARGET, KCONV_PARENT_TARGET, KCONV_PLANE_TARGET, KCONV_KLEAD_TARGET,
                  KCONV_KLEAD_OUTER_TARGET, KCONV_KLEAD_OUTER_DECODE_TARGET,
                  KCONV_KLEAD_UNFOLD_TARGET, KCONV_KLEAD_LORENTZ_TARGET,
                  KFFT_KLEAD_TARGET, KFFT_KLEAD_UNFOLD_TARGET, KCONV_CHI_UNFOLD_TARGET,
                  KCONV_CHI_UNFOLD_Q_TARGET, KCONV_KMINOR_TARGET, KFFT_KMINOR_TARGET, PLANE_FFT_GATHER_TARGET)
 
-#: The ROCM leg's k-leading pair (cpp/kdft/kdft_klead_ffi.cc): mode 2 and mode 3 by mixed-radix
-#: DFT in LDS, the operations and layouts of KCONV_KLEAD_TARGET / KFFT_KLEAD_TARGET.
+#: ROCM kdft targets (hipRTC, ``cpp/kdft/``).
 KDFT_KCONV_KLEAD_TARGET = "lorrax_kdft_kconv_klead"
 KDFT_KFFT_KLEAD_TARGET = "lorrax_kdft_kfft_klead"
-# kdft measured record (MI250X, one GCD, ROCm 7.14.1, JAX 0.9.1; c128 unless noted; per call; the
-# XLA route = this module's _xla composition inside xla_reference(); gate max |dU|/max|U| <= 2.2e-15
-# c128, 6.3e-7 c64 on 30 grids up to nk = 10240, odd, prime and unit axes included).  XLA's FFT
-# transforms minor axes only, so jnp.fft over the leading k axes is transpose + FFT + transpose
-# per transform.  kdft passes: 1 when the k tile fits a block, else 2*(groups-1)+1 (mode 2) and
-# one per group (mode 3), planned by cpp/kdft/kdft_klead_plan.h, which also holds the per-pass
-# bandwidth fit (1.16 TB/s at W >= 32 columns down to 0.44 at 400-point W = 8 tiles).
-#   k-grid    T (nk, a, mx, b, my)    mode 2 XLA -> kdft ms (x)   mode 3 fftn XLA -> kdft ms (x)
-#   8x8x1     (64, 2, 500, 2, 500)      7.92 ->  3.49 (2.3)        --
-#   6x6x6     (216, 2, 250, 2, 250)    24.99 ->  4.02 (6.2)      10.33 -> 3.04 (3.4)
-#   12x12x1   (144, 2, 300, 2, 300)     7.52 ->  3.65 (2.1)       4.21 -> 2.53 (1.7)
-#   8x8x8     (512, 2, 150, 2, 150)     9.20 ->  4.78 (1.9)       4.64 -> 2.74 (1.7)
-#   12x12x12  (1728, 2, 95, 2, 95)     14.94 ->  7.56 (2.0)       7.34 -> 4.31 (1.7)
-#   16x16x16  (4096, 2, 62, 2, 62)     11.60 ->  9.14 (1.3)       5.90 -> 4.93 (1.2)
-#   64x64x1   (4096, 2, 62, 2, 62)     11.40 ->  6.45 (1.8)       5.79 -> 3.64 (1.6)
-#   20x20x20  (8000, 2, 44, 2, 44)     15.65 ->  9.01 (1.7)       7.70 -> 4.85 (1.6)
-#   90x90x1   (8100, 2, 44, 2, 44)     19.11 ->  7.93 (2.4)       9.39 -> 4.20 (2.2)
-#   97x97x1   (9409, 2, 40, 2, 40)     27.19 -> 18.05 (1.5)      13.23 -> 9.48 (1.4)
-#   32x32x10  (10240, 2, 39, 2, 39)    25.97 ->  8.67 (3.0)      12.93 -> 5.55 (2.3)
-#   128x80x1  (10240, 2, 39, 2, 39)    11.67 ->  9.08 (1.3)       5.80 -> 5.00 (1.2)
-# The single-pass grids match the first, direct-DFT kdft within 3% (8x8x1 3.38, 6x6x6 3.96, 8x8x8
-# 4.66 ms) and beat it at 12x12x1 (4.82 ms).  Not paid on hsuite (5x5x1, launch-bound).
-#: The ROCM leg's k-minor pair (cpp/kdft/kdft_kminor_ffi.cc): modes 4 and 5, the operations and
-#: layouts of KCONV_KMINOR_TARGET / KFFT_KMINOR_TARGET (the BSE rung and the BSE kernel prep).
 KDFT_KCONV_KMINOR_TARGET = "lorrax_kdft_kconv_kminor"
 KDFT_KFFT_KMINOR_TARGET = "lorrax_kdft_kfft_kminor"
-# kdft k-minor record (modes 4/5; MI250X, one GCD, ROCm 7.14.1, JAX 0.9.1; c128; XLA = the same
-# factory inside xla_reference(): the dense DFT GEMM on the minor k axis for nk <= 144, jnp.fft
-# with k moved leading above; gate max|dU|/max|U| <= 1.6e-15 c128, 4.4e-7 c64 on 70 cases, axes to
-# 128 incl. primes 97 and 127, nk to 3904).  Launch: 32 KiB footprint / 512 threads (sweep of
-# {8,16,32,60} KiB x {256,512,1024}); rows per block odd, or a power of two for out_layout 1
-# (cpp/kdft/kdft_kminor_ffi.cc).  "v1" = the first cut's own direct DFT, before kdft_core.h.
-#   tile                              op                 XLA ms   kdft ms (v1)    speedup   GB/s
-#   W (1000,1000, 8,8,1)  1.02 GB     mode 5 ifftn        3.63     1.71 (1.62)     2.1       1196
-#   W (600,600, 12,12,1)  0.83 GB     mode 5 ifftn        4.90     1.37 (1.94)     3.6       1212
-#   W (600,600, 6,6,6)    1.24 GB     mode 5 ifftn       16.33     2.33 (2.14)     7.0       1067
-#   W (300,300, 8,8,8)    0.74 GB     mode 5 ifftn        5.56     1.30 (1.54)     4.3       1137
-#   T (4,500,500,1,1,64)  1.02 GB     mode 4 out_layout 1 8.23     3.13 (2.92)     2.6        655
-#   T (4,300,300,1,1,144) 0.83 GB     mode 4 out_layout 1 10.66    3.49 (4.59)     3.1        475
-#   T (4,250,250,1,1,216) 0.86 GB     mode 4 out_layout 1 28.10    4.10 (3.86)     6.9        422
-#   T (4,150,150,1,1,512) 0.74 GB     mode 4 out_layout 1 10.35    4.03 (3.81)     2.6        366
-# The split arm's out_layout-1 store (its last row pass) orders its blocks by the store's k
-# stride M*16 B, M = d1*d2*d3*d4 (kdft_kminor_plan.h l1_order).  Mode 4, T (4|2, mu, nu, 1, 1, nk)
-# ~1 GB, one GCD, ms per call (pool logs kminfin_final; int3 = kminfin_base1/base2):
-#   grid     M     int3 L1  now L1  L0       grid      M     int3 L1  now L1  L0
-#   128x64   1936  12.46    7.09    7.19     16x16x30  2116  10.10    7.73    6.66
-#   64x64    3600   7.85    5.22    5.31     64x64     4096   8.67    7.38    6.04
-#   16^3     3600   7.61    6.55    5.92     32x32x10  1600   8.28    7.78    6.96
-#   16^3     4096  10.63   10.54    6.72     128x64    4096  12.87   11.44    7.58
-# (the last two: nk*16 B and M*16 B both multiples of 4 KiB, the store's residual).
-#: Factory -> the kdft target that serves it on a ROCm mesh.  A factory with no row takes the
-#: XLA backend there; ``kconv_backend`` stays ``'xla'`` on ROCm, so every unported factory and
-#: every backend-keyed caller (mixed_basis_pair_convolution, greens_function_kernel) is unchanged.
 _ROCM_KLEAD_TARGETS = {"kconv_klead": KDFT_KCONV_KLEAD_TARGET,
                        "kfft_klead": KDFT_KFFT_KLEAD_TARGET,
                        "kconv_kminor": KDFT_KCONV_KMINOR_TARGET,
                        "kfft_kminor": KDFT_KFFT_KMINOR_TARGET}
-#: kdft's verified range (cpp/kdft/kdft_klead_plan.h kNkMax, kAxisMax).  A grid whose k tile does
-#: not fit a block's 64 KiB of LDS is split into axis groups, one HBM pass each (mode 2:
-#: 2*(groups-1)+1 passes), and each axis is a mixed-radix Stockham DFT in LDS (any length; a
-#: prime above 16 is one chunked direct stage), so the bounds are where the gate was run on
-#: MI250X, not an LDS limit: every grid with nk <= 10240 and axes <= 128 (docs/architecture/kconv.md).
 KDFT_NK_MAX = 10240
 KDFT_AXIS_MAX = 128
-#: The k-minor pair's verified range (cpp/kdft/kdft_kminor_ffi.cc, plan kdft_kminor_plan.h): the
-#: single arm (a block owns whole rows) while one row's k tile fits and is the cheaper plan, else
-#: the split arm (row passes over the trailing axis group, k-leading column passes over the
-#: others, the K multiply fused in one; 2*(groups-1)+1 HBM passes for mode 4), so the bounds are
-#: the k-leading pair's: every grid with nk <= 10240 and axes <= 128 (the gate range).
 KDFT_KMINOR_NK_MAX = 10240
 KDFT_KMINOR_AXIS_MAX = 128
-#: The ROCM leg's k-box symmetry unfold (cpp/kdft/kbox_unfold_ffi.cc): mode 7 on the k-box stage
-#: (cufft/kbox_stage.cuh, its line transform the kdft direct DFT under hipRTC), the operands and
-#: layouts of KCONV_KLEAD_UNFOLD_TARGET.  Single arm only (:func:`kdft_kbox_refusal`).
+
 KDFT_KCONV_KLEAD_UNFOLD_TARGET = "lorrax_kdft_kconv_klead_unfold"
-#: Factory -> the ROCM k-box target that serves it (a factory with no row keeps its XLA route,
-#: whose k transforms are the kdft pair above).
-#: The ROCM leg's k-box R-space modes (cpp/kdft/kbox_rspace_ffi.cc, single and split arms): mode 9
-#: (an interaction's inverse transform read from its q wedge) and mode 11 (one chi0 tau node from
-#: the raw-parent Green pair, plain and with the four-current vertices), the operands and layouts
-#: of KFFT_KLEAD_UNFOLD_TARGET / KCONV_CHI_UNFOLD_TARGET / KCONV_CHI_VERTEX_TARGET less
-#: mathdx_root.  The arm rule is :func:`kdft_kbox_arm`; the refusals :func:`kdft_kbox_wedge_refusal`,
-#: :func:`kdft_kbox_chi_refusal`.
 KDFT_KFFT_KLEAD_UNFOLD_TARGET = "lorrax_kdft_kfft_klead_unfold"
 KDFT_KCONV_CHI_UNFOLD_TARGET = "lorrax_kdft_kconv_chi_unfold"
 KDFT_KCONV_CHI_VERTEX_TARGET = "lorrax_kdft_kconv_chi_vertex"
@@ -229,73 +103,32 @@ _ROCM_KBOX_TARGETS = {"kconv_klead_unfold": KDFT_KCONV_KLEAD_UNFOLD_TARGET,
                       "kfft_klead_unfold": KDFT_KFFT_KLEAD_UNFOLD_TARGET,
                       "kconv_chi_unfold": KDFT_KCONV_CHI_UNFOLD_TARGET,
                       "kconv_chi_vertex": KDFT_KCONV_CHI_VERTEX_TARGET}
-#: A block's LDS on gfx90a, the k-box stage's opt-in budget on ROCM (kbox_unfold_ffi.cc kLds).
 KDFT_KBOX_LDS = 64 * 1024
-#: The k-box mode-7 kernel's own axis bound (cpp/kdft/kbox_unfold_ffi.cc kAxisMax): its line
-#: transform is the stage's unrolled direct DFT, so it does not widen with KDFT_AXIS_MAX.
 KDFT_KBOX_AXIS_MAX = 40
-#: Modes 9 and 11's own axis bounds (cpp/kdft/kbox_rspace_ffi.cc kAxisMaxWedge / kAxisMaxChi):
-#: the same direct-DFT line transform on both arms, gated to axis 40 (tests/test_kdft_kbox_gate.py).
 KDFT_KBOX_WEDGE_AXIS_MAX = 40
 KDFT_KBOX_CHI_AXIS_MAX = 40
-#: Modes 9 and 11's nk bound (both arms), the k-lead family's (KDFT_NK_MAX); gated at 40x16x16.
 KDFT_KBOX_RSPACE_NK_MAX = 10240
-#: The k-box arm rule's measured constants (cpp/kdft/kbox_rspace_ffi.cc, one MI250X GCD at a
-#: 128 x 128 tile, pool logs kboxsplit_sweep1 / kboxsplit_sweep2): mode 9's single arm needs a tile
-#: of KDFT_KBOX_WEDGE_MIN_COLS columns (narrower single tiles, e.g. 12x12x1, 6^3, 7^3, ran slower than
-#: the split arm); the split arm takes three passes when its two-pass plane tile holds fewer than
-#: KDFT_KBOX_PLANE_MIN_COLS columns (12^3, 16^3: 1.1-1.4x faster three-pass).
+# Measured MI250X k-box arm thresholds (cpp/kdft/kbox_rspace_ffi.cc).
 KDFT_KBOX_WEDGE_MIN_COLS = 16
 KDFT_KBOX_PLANE_MIN_COLS = 32
-#: Mode 11's single arm also needs KDFT_KBOX_CHI_SINGLE_MIN_LINES lines per axis pass (tile columns x
-#: nk / longest axis; the n_s 1 2-D tiles of 48-80 lines ran 0.91-1.05x XLA, 1.01-1.42x split).
 KDFT_KBOX_CHI_SINGLE_MIN_LINES = 96
-#: Mode 11 on a 2-D grid (nz = 1) keeps the XLA route past this axis (GATE kdft-kbox-chi-2d): the
-#: k-box arms' direct-DFT lines measured 0.72-0.91x the XLA route at 32x32x1, 40x8x1, 40x40x1
-#: (n_s 1, 2; pool log kboxsplit_bench3) and >= 1.12x up to 24x24x1.  A router rule, not a kernel
-#: limit; 3-D grids to axis 40 measured >= 1.10x.
 KDFT_KBOX_CHI_2D_AXIS_MAX = 24
-#: The ROCM leg's outer-product pair (cpp/kdft/kconv_outer_rocm_ffi.cc, the port of
-#: cpp/cufft/kconv_outer_cuda_ffi.cc): the BSE W term's T formed on the load (U and the fused decode's
-#: A), the operands and layouts of KCONV_KLEAD_OUTER_TARGET (K unpadded) and, for the decode, Pc as
-#: the BSE holds it (no fragment tiling).  Rules: :func:`kdft_outer_refusal`,
-#: :func:`kdft_outer_decode_refusal`.
+
 KDFT_KCONV_KLEAD_OUTER_TARGET = "lorrax_kdft_kconv_klead_outer"
 KDFT_KCONV_KLEAD_OUTER_DECODE_TARGET = "lorrax_kdft_kconv_klead_outer_decode"
 _ROCM_OUTER_TARGETS = {"kconv_klead_outer": KDFT_KCONV_KLEAD_OUTER_TARGET,
                        "kconv_klead_outer_decode": KDFT_KCONV_KLEAD_OUTER_DECODE_TARGET}
-#: The outer kernels' axis bound (kconv_outer_rocm_ffi.cc kAxisMax): the stage's direct-DFT line.
 KDFT_OUTER_AXIS_MAX = 40
-#: The fused decode's accumulators per thread (kconv_outer_rocm_ffi.cc kAccMax, complex).
 KDFT_OUTER_ACC_MAX = 32
-# Measured routing (one MI250X GCD, c128, per call, native vs the unfused chain it replaces: the XLA
-# encode einsum + kdft mode 2 [+ the XLA decode einsum]; pool logs kcv_bench1 / kcv_sweep1, 512 threads):
-#   shape (k-grid na mx nb my K nc)       U before -> native ms (x)     A before -> native ms (x)
-#   5x5x1  2  96 2  96 8  8 (8x8 box)     0.114 ->  0.084 (1.37)        0.145 ->  0.422 (0.34)
-#   4x4x4  2 156 2 156 8  8 (2x8 box)     0.492 ->  0.459 (1.07)        0.640 ->  1.067 (0.60)
-#   8x8x1  2 362 2 362 8 14 (2x8 box)     2.371 ->  2.697 (0.88)        2.941 ->  8.188 (0.36)
-#   8x8x1  2 724 2 724 8 14 (2x8 box)     8.082 -> 10.929 (0.74)       11.263 -> 33.886 (0.33)
-# The load is L2-bound where 64 KiB of LDS caps the box below the CUDA kernel's 8 x 8 (the R leg is
-# re-read per x block), and the decode adds a sequential per-pair contraction; so the router sends
-# the outer load to kdft only where the 8 x 8 box fits half the LDS (GATE kdft-kconv-outer-box) and
-# keeps the XLA decode (GATE kdft-kconv-outer-decode-slower).  LORRAX_KDFT_OUTER=all (the gate's and
-# the bench's A/B) routes both wherever the kernels fit.
+# Outer load routes to kdft only when an 8x8 box fits half LDS; decode stays XLA unless LORRAX_KDFT_OUTER=all.
 KDFT_OUTER_BOX_COLS = 64
-#: The ROCM leg's k-box mode 6 (cpp/kdft/kbox_plane_ffi.cc, the port of the mathdx plane mode): the
-#: ISDF route-G pair convolution read from the D-plane FFT output, the operands and attributes of
-#: KCONV_PLANE_TARGET less mathdx_root.  Rule: :func:`kdft_plane_refusal`.
+
 KDFT_KCONV_PLANE_TARGET = "lorrax_kdft_kconv_plane"
-#: Mode 1 (cpp/kdft/kbox_parent_ffi.cc, the port of the mathdx parent mode): the ISDF parent-load pair
-#: convolution, the operands, attributes and centroid_major input layout of KCONV_PARENT_TARGET less
-#: mathdx_root.  Rule: :func:`kdft_parent_refusal`.
 KDFT_KCONV_PARENT_TARGET = "lorrax_kdft_kconv_parent"
-#: Mode 10 (cpp/kdft/plane_gather_ffi.cc, the port of the mathdx kPlaneSrc): the route-G plane FFT read
-#: from its cylinder, the operands and attributes of PLANE_FFT_GATHER_TARGET less mathdx_root.
-#: Rule: :func:`kdft_plane_fft_refusal`.
 KDFT_PLANE_FFT_GATHER_TARGET = "lorrax_kdft_plane_fft_gather"
-_ROCM_PAIR_TARGETS = {"kconv_plane": KDFT_KCONV_PLANE_TARGET, "kconv_parent": KDFT_KCONV_PARENT_TARGET,
+_ROCM_PAIR_TARGETS = {"kconv_plane": KDFT_KCONV_PLANE_TARGET,
+                      "kconv_parent": KDFT_KCONV_PARENT_TARGET,
                       "plane_fft_gather": KDFT_PLANE_FFT_GATHER_TARGET}
-#: Mode 6's axis bound (kbox_plane_ffi.cc kAxisMax): the stage's direct-DFT line.
 KDFT_PLANE_AXIS_MAX = 40
 
 
@@ -427,22 +260,7 @@ _NVRTC_STAGE: list = []
 
 
 def stage_nvrtc_headers() -> str:
-    """Copy NVRTC's header trees to node-local ``/tmp`` once per node; the stage path or "".
-
-    A mathdx build opens about 3200 files (2900 under the wheel's header trees, 1150
-    of them misses along the ``-I`` list; strace, login21 2026-10-23), which on a
-    compute node reading a shared file system is seconds per build.  The copy
-    (``/tmp/lorrax-$USER/nvrtc-include/<key>``: ``nvidia/mathdx/{include,
-    external/cutlass/include}`` and ``cuda_include``; 151 MB, 3.9 s from $SCRATCH)
-    is keyed by the toolchain the image key already hashes (:func:`_nvrtc_stage_key`,
-    the same FNV-1a as ``rtc_build.cc`` ``node_header_stage``), made under a
-    ``flock`` in a helper thread and published by rename with a ``.complete``
-    marker, so no rank waits for it; ``rtc::mathdx_toolchain`` reads headers there
-    once the marker exists, else from the wheel.  The bytes are the same, so neither
-    the image key (include paths are not keyed; the version files stay the wheel's)
-    nor any HLO attribute changes, and no environment variable is written.  Any
-    failure leaves the wheel path in use.
-    """
+    """Copy NVRTC's header trees to node-local ``/tmp`` once per node; returns stage path or ""."""
     import os
     import threading
     if _NVRTC_STAGE:
@@ -680,66 +498,78 @@ def kconv_backend(mesh: Mesh, kgrid=None, *, kminor: bool = False) -> str:
     return "xla"
 
 
-#: Why the kdft family cannot run on this job's devices: set once by :func:`require_kconv`
-#: when its probe fails on any process.
+def _kgrid_attrs(kg, **extra) -> dict:
+    return dict(nkx=np.int64(kg[0]), nky=np.int64(kg[1]), nkz=np.int64(kg[2]), **extra)
+
+
+def _local_mesh_dev(mesh: Mesh):
+    local = [d for d in mesh.devices.flat if d.process_index == jax.process_index()]
+    return local[0] if local else jax.local_devices()[0]
+
+
+#: Why the kdft family cannot run on this job's devices (set once by :func:`require_kconv`).
 _KDFT_DOWN: list = []
 
 
-def kdft_refusal(kgrid) -> str:
-    """Why kdft cannot serve ``kgrid`` ("" when it can): a grid beyond its verified range."""
+def _kdft_grid_refusal(kgrid, axis_max: int, nk_max: int, label: str) -> str:
     kg = tuple(int(v) for v in kgrid)
     nk = kg[0] * kg[1] * kg[2]
-    if max(kg) > KDFT_AXIS_MAX:
-        return (f"GATE kdft-axis: got k-grid {kg}; want every axis <= {KDFT_AXIS_MAX} "
-                f"(kdft's verified range)")
-    if nk > KDFT_NK_MAX:
-        return f"GATE kdft-nk: got nk={nk}; want nk <= {KDFT_NK_MAX} (kdft's verified range)"
+    if max(kg) > axis_max:
+        return f"GATE kdft-axis: got k-grid {kg}; want every axis <= {axis_max} ({label})"
+    if nk > nk_max:
+        return f"GATE kdft-nk: got nk={nk}; want nk <= {nk_max} ({label})"
     return ""
+
+
+def kdft_refusal(kgrid) -> str:
+    """Why kdft cannot serve ``kgrid`` ("" when it can): beyond its verified range."""
+    return _kdft_grid_refusal(kgrid, KDFT_AXIS_MAX, KDFT_NK_MAX, "kdft's verified range")
 
 
 def kdft_kminor_refusal(kgrid) -> str:
-    """Why the k-minor kdft pair cannot serve ``kgrid`` ("" when it can): a grid beyond its
-    verified range (the single and split arms together cover nk <= KDFT_KMINOR_NK_MAX)."""
-    kg = tuple(int(v) for v in kgrid)
-    nk = kg[0] * kg[1] * kg[2]
-    if max(kg) > KDFT_KMINOR_AXIS_MAX:
-        return (f"GATE kdft-axis: got k-grid {kg}; want every axis <= {KDFT_KMINOR_AXIS_MAX} "
-                f"(the k-minor pair's verified range)")
-    if nk > KDFT_KMINOR_NK_MAX:
-        return (f"GATE kdft-nk: got nk={nk}; want nk <= {KDFT_KMINOR_NK_MAX} "
-                f"(the k-minor pair's verified range)")
-    return ""
+    """Why the k-minor kdft pair cannot serve ``kgrid`` ("" when it can)."""
+    return _kdft_grid_refusal(kgrid, KDFT_KMINOR_AXIS_MAX, KDFT_KMINOR_NK_MAX,
+                              "the k-minor pair's verified range")
 
 
-#: Factory -> its kdft refusal rule (default :func:`kdft_refusal`).
 _KDFT_REFUSAL = {"kconv_kminor": kdft_kminor_refusal, "kfft_kminor": kdft_kminor_refusal}
 
 
-def rocm_klead_target(mesh: Mesh, kgrid, factory: str) -> str | None:
-    """The kdft target serving ``factory`` on this mesh, or ``None`` (the XLA backend): a ROCm
-    mesh outside :func:`xla_reference`, kdft not demoted, ``kgrid`` within its verified range
-    (else one warning per grid)."""
+def _rocm_target(mesh: Mesh, target: str | None, why_fn, key: tuple, what: str, *,
+                 fallback: str = "XLA, not kdft", probe: bool = True,
+                 stacklevel: int = 4) -> str | None:
+    """Unified ROCM kdft router: returns ``target`` when usable, else ``None`` (announcing once)."""
     from ffi.gate import mesh_ffi_platform
-    if _XLA_REFERENCE or _KDFT_DOWN or mesh_ffi_platform(mesh) != "ROCM":
+    if _XLA_REFERENCE or _KDFT_DOWN or mesh_ffi_platform(mesh) != "ROCM" or not target:
         return None
-    target = _ROCM_KLEAD_TARGETS.get(factory)
-    why = _KDFT_REFUSAL.get(factory, kdft_refusal)(kgrid) if target else ""
+    if probe:
+        from ffi.common import ffi_loader
+        ok, why = ffi_loader.probe_target(target, "ROCM")
+        why = why_fn() if ok else f"no {target} handler ({why})"
+    else:
+        why = why_fn()
     if why:
         from ffi.gate import announce_once
-        msg = f"[kconv] k-convolution router: ROCM {factory} -> XLA (jnp.fft), not kdft: {why}"
-        if announce_once(("kconv", "kdft", factory, tuple(int(v) for v in kgrid)), msg):
+        msg = f"[kconv] k-convolution router: ROCM {what} -> {fallback}: {why}"
+        if announce_once(key, msg):
             import warnings
-            warnings.warn(msg, RuntimeWarning, stacklevel=3)
+            warnings.warn(msg, RuntimeWarning, stacklevel=stacklevel)
         return None
     _note_rocm_target(target)
     return target
 
 
+def rocm_klead_target(mesh: Mesh, kgrid, factory: str) -> str | None:
+    """The kdft target serving ``factory`` on ``mesh``, or ``None`` (XLA backend)."""
+    kg = tuple(int(v) for v in kgrid)
+    return _rocm_target(mesh, _ROCM_KLEAD_TARGETS.get(factory),
+                        lambda: _KDFT_REFUSAL.get(factory, kdft_refusal)(kg),
+                        ("kconv", "kdft", factory, kg), factory,
+                        fallback="XLA (jnp.fft), not kdft", probe=False, stacklevel=3)
+
+
 def _kbox_single_arm(kgrid, group: int, operands: int, lds: int) -> tuple[int, int]:
-    """``(tr, per_col)`` of the k-box stage's single arm, as ``lrx_kbox::kbox_plan`` (kbox_stage.cuh)
-    decides them for c128 and ``min_tr = 1``: ``tr`` instances of ``group`` columns of ``operands``
-    staged operands per block, 0 when one instance does not fit ``lds``; ``per_col`` is one
-    instance's bytes.  The one mirror of the rule in this module."""
+    """``(tr, per_col)`` of ``lrx_kbox::kbox_plan`` (kbox_stage.cuh) for c128, ``min_tr = 1``."""
     nx, ny, nz = (int(v) for v in kgrid)
     per_col = int(operands) * int(group) * (((nx * ny * (nz | 1)) | 1) * 16)
     lines = nx * ny * nz // max(nx, ny, nz)
@@ -754,11 +584,7 @@ def _kbox_single_arm(kgrid, group: int, operands: int, lds: int) -> tuple[int, i
 
 
 def kdft_kbox_refusal(kgrid, ns: int, lds: int = KDFT_KBOX_LDS) -> str:
-    """Why the ROCM k-box stage cannot serve mode 7 on ``kgrid`` at ``ns`` ("" when it can).
-
-    The stage's single-arm rule (``lrx_kbox::kbox_plan`` with mode 7's arguments: a group of
-    ``ns**2`` columns, one c128 operand, a convolution, ``min_tr = 1``) against a block's LDS,
-    and a tile of at least two columns, as the handler decides; the split arm is not ported."""
+    """Why the ROCM k-box stage cannot serve mode 7 on ``kgrid`` at ``ns`` ("" when it can)."""
     if max(int(v) for v in kgrid) > KDFT_KBOX_AXIS_MAX:
         return (f"GATE kdft-axis: got k-grid {tuple(int(v) for v in kgrid)}; want every axis <= "
                 f"{KDFT_KBOX_AXIS_MAX} (the k-box stage's direct-DFT line transform)")
@@ -777,21 +603,7 @@ def kdft_kbox_refusal(kgrid, ns: int, lds: int = KDFT_KBOX_LDS) -> str:
 
 def kdft_kbox_arm(mode: int, kgrid, ns: int, nsr: int | None = None,
                   lds: int = KDFT_KBOX_LDS) -> tuple[str | None, int]:
-    """``(arm, tile_columns)`` the ROCM k-box handler takes for mode 9 or 11 on ``kgrid``
-    (``arm`` None when none fits), the mirror of ``plan()`` in cpp/kdft/kbox_rspace_ffi.cc:
-
-    * ``"single"``: the stage's single-arm rule (:func:`_kbox_single_arm`: mode 9 a group of
-      ``ns*nsr`` columns, one operand; mode 11 a group of ``ns**2`` columns, two operands), kept for
-      mode 9 at a tile of at least :data:`KDFT_KBOX_WEDGE_MIN_COLS` columns and for mode 11 at a
-      tile of at most half the LDS (two blocks per CU) with at least
-      :data:`KDFT_KBOX_CHI_SINGLE_MIN_LINES` lines per axis pass;
-    * ``"split"`` (two passes): the plane tile of the most whole groups (``ns*nsr`` columns; mode 11
-      one operand's ``ns**2``) a block's LDS holds, ``16 * ((ny*(nz|1))|1)`` B per column;
-    * ``"split3"`` (three passes, ``nz > 1``): where the two-pass tile does not fit or holds fewer
-      than :data:`KDFT_KBOX_PLANE_MIN_COLS` columns; z tiles of one padded z-line per column.
-
-    ``LORRAX_KDFT_KBOX_ARM`` = ``single`` | ``split`` (the rule's passes) | ``split2`` | ``split3``
-    (the gate's and the bench's override) picks that arm where it fits, as the handler does."""
+    """``(arm, tile_columns)`` for ROCM k-box mode 9 or 11 (mirror of ``kbox_rspace_ffi.cc``)."""
     import os
     nx, ny, nz = (int(v) for v in kgrid)
     group = int(ns) * int(ns if nsr is None else nsr)
@@ -817,7 +629,6 @@ def kdft_kbox_arm(mode: int, kgrid, ns: int, nsr: int | None = None,
 
 
 def _kbox_rspace_refusal(mode: int, kg, ns: int, nsr: int | None, lds: int) -> str:
-    """The shared part of modes 9 and 11's rules: the axis, the nk bound and the arms' residency."""
     name = "kdft_kbox_wedge_refusal" if mode == 9 else "kdft_kbox_chi_refusal"
     amax = KDFT_KBOX_WEDGE_AXIS_MAX if mode == 9 else KDFT_KBOX_CHI_AXIS_MAX
     if max(kg) > amax:
@@ -841,35 +652,23 @@ def _kbox_rspace_refusal(mode: int, kg, ns: int, nsr: int | None, lds: int) -> s
 
 
 def kdft_kbox_wedge_refusal(kgrid, ns: int, nsr: int | None = None, lds: int = KDFT_KBOX_LDS) -> str:
-    """Why the ROCM k-box stage cannot serve mode 9 (:func:`make_kfft_klead_unfold`) on ``kgrid``
-    with endpoint widths ``(ns, nsr)`` ("" when it can): an axis beyond
-    :data:`KDFT_KBOX_WEDGE_AXIS_MAX`, nk beyond :data:`KDFT_KBOX_RSPACE_NK_MAX`, or neither arm
-    (:func:`kdft_kbox_arm`) fitting a block's LDS."""
+    """Why ROCM k-box cannot serve mode 9 on ``kgrid`` with widths ``(ns, nsr)`` ("" when it can)."""
     return _kbox_rspace_refusal(9, tuple(int(v) for v in kgrid), ns, nsr, lds)
 
 
 def kdft_kbox_chi_refusal(kgrid, ns: int, lds: int = KDFT_KBOX_LDS) -> str:
-    """Why the ROCM k-box stage cannot serve mode 11 (:func:`make_kconv_chi_unfold`,
-    :func:`make_kconv_chi_vertex`) on ``kgrid`` at ``ns`` ("" when it can): an axis beyond
-    :data:`KDFT_KBOX_CHI_AXIS_MAX`, nk beyond :data:`KDFT_KBOX_RSPACE_NK_MAX`, a 2-D grid axis beyond
-    :data:`KDFT_KBOX_CHI_2D_AXIS_MAX`, or no arm (:func:`kdft_kbox_arm`) fitting a block's LDS."""
+    """Why ROCM k-box cannot serve mode 11 on ``kgrid`` at ``ns`` ("" when it can)."""
     return _kbox_rspace_refusal(11, tuple(int(v) for v in kgrid), ns, None, lds)
 
 
 def kdft_kbox_chi_scratch_bytes(kgrid, ns: int, tile_bytes: int, lds: int = KDFT_KBOX_LDS) -> int:
-    """Per-rank bytes the ROCM mode-11 handler draws from XLA's scratch allocator at run time
-    (the ``scratch_bytes`` it is passed): 0 on the single arm; on the split arm (:func:`kdft_kbox_arm`)
-    a ``(N_k, chunk * 2 ns^2)`` intermediate of at most 1 GiB or one local parent-Green tile,
-    whichever is smaller, and at least one pair's full-k transform (the CUDA family's rule,
-    :func:`chi_unfold_scratch_bytes`).  A runtime allocation: callers price it."""
+    """Per-rank runtime scratch bytes for ROCM mode 11 (0 on single arm)."""
     if not (kdft_kbox_arm(11, kgrid, ns, None, lds)[0] or "").startswith("split"):
         return 0
     nk = int(np.prod([int(v) for v in kgrid]))
-    per_pair = nk * 2 * int(ns) * int(ns) * 16
-    return max(per_pair, min(int(tile_bytes), 1 << 30))
+    return max(nk * 2 * int(ns) * int(ns) * 16, min(int(tile_bytes), 1 << 30))
 
 
-#: Factory -> its k-box refusal rule ``(kgrid, ns, nsr) -> str``.
 _KBOX_REFUSAL = {
     "kconv_klead_unfold": lambda kg, ns, nsr: kdft_kbox_refusal(kg, ns),
     "kfft_klead_unfold": kdft_kbox_wedge_refusal,
@@ -879,32 +678,16 @@ _KBOX_REFUSAL = {
 
 
 def rocm_kbox_target(mesh: Mesh, kgrid, factory: str, ns: int, nsr: int | None = None) -> str | None:
-    """The ROCM k-box target serving ``factory`` on this mesh, or ``None`` (the factory's XLA
-    route): a ROCm mesh outside :func:`xla_reference`, kdft not demoted, and the grid within
-    the factory's rule in ``_KBOX_REFUSAL`` (else one warning per grid).  ``nsr``: mode 9's
-    right endpoint width (default ``ns``)."""
-    from ffi.gate import mesh_ffi_platform
-    if _XLA_REFERENCE or _KDFT_DOWN or mesh_ffi_platform(mesh) != "ROCM":
-        return None
-    target = _ROCM_KBOX_TARGETS.get(factory)
-    why = _KBOX_REFUSAL[factory](kgrid, ns, nsr) if target else ""
-    if why:
-        from ffi.gate import announce_once
-        msg = f"[kconv] k-convolution router: ROCM {factory} -> XLA unfold + kdft, not the k-box stage: {why}"
-        if announce_once(("kconv", "kbox", factory, tuple(int(v) for v in kgrid), int(ns),
-                          int(ns if nsr is None else nsr)), msg):
-            import warnings
-            warnings.warn(msg, RuntimeWarning, stacklevel=3)
-        return None
-    _note_rocm_target(target)
-    return target
+    """The ROCM k-box target serving ``factory`` on ``mesh``, or ``None`` (XLA route)."""
+    kg = tuple(int(v) for v in kgrid)
+    return _rocm_target(mesh, _ROCM_KBOX_TARGETS.get(factory),
+                        lambda: _KBOX_REFUSAL[factory](kg, ns, nsr),
+                        ("kconv", "kbox", factory, kg, int(ns), int(ns if nsr is None else nsr)),
+                        factory, fallback="XLA unfold + kdft, not the k-box stage", probe=False, stacklevel=3)
 
 
 def kdft_outer_tile(kgrid, lds: int = KDFT_KBOX_LDS) -> tuple[int, int]:
-    """``(xb, yb)`` of the ROCM outer load's tile on ``kgrid`` (``(0, 0)`` when none fits), the mirror
-    of ``plan_tile`` in cpp/kdft/kconv_outer_rocm_ffi.cc: the largest XB x YB box (YB = 8 with XB = 8,
-    4, 2, 1, then YB = 4, 2, 1 at XB = 1) of padded c128 columns within half a block's LDS, else
-    within all of it (the CUDA kernel's 8 x 8 bank where it fits)."""
+    """``(xb, yb)`` of ROCM outer-load tile on ``kgrid`` (mirror of ``kconv_outer_rocm_ffi.cc``)."""
     nx, ny, nz = (int(v) for v in kgrid)
     col = 16 * ((nx * ny * (nz | 1)) | 1)
     for budget in (lds // 2, lds):
@@ -915,9 +698,7 @@ def kdft_outer_tile(kgrid, lds: int = KDFT_KBOX_LDS) -> tuple[int, int]:
 
 
 def kdft_outer_refusal(kgrid, lds: int = KDFT_KBOX_LDS) -> str:
-    """Why the ROCM outer load cannot serve ``kgrid`` (\"\" when it can): an axis beyond
-    :data:`KDFT_OUTER_AXIS_MAX`, no tile (:func:`kdft_outer_tile`) in a block's LDS, or (the measured
-    rule, outside ``LORRAX_KDFT_OUTER=all``) an 8 x 8 box beyond half the LDS."""
+    """Why the ROCM outer load cannot serve ``kgrid`` ("" when it can)."""
     kg = tuple(int(v) for v in kgrid)
     if max(kg) > KDFT_OUTER_AXIS_MAX:
         return (f"GATE kdft-axis: got k-grid {kg}; want every axis <= {KDFT_OUTER_AXIS_MAX} "
@@ -934,10 +715,7 @@ def kdft_outer_refusal(kgrid, lds: int = KDFT_KBOX_LDS) -> str:
 
 
 def kdft_outer_decode_refusal(kgrid, n_c: int, lds: int = KDFT_KBOX_LDS) -> str:
-    """:func:`kdft_outer_refusal`, and the fused decode's accumulators: ``ceil(nk * n_c * yb / t)``
-    complex per thread at ``t`` = 512 threads (1024 when that exceeds half the bound) within
-    :data:`KDFT_OUTER_ACC_MAX` (the handler's GATE kdft-kconv-outer-decode-tile); outside
-    ``LORRAX_KDFT_OUTER=all``, ``GATE kdft-kconv-outer-decode-slower`` (the measured rule)."""
+    """Why the ROCM outer-decode kernel cannot serve ``(kgrid, n_c)`` ("" when it can)."""
     why = kdft_outer_refusal(kgrid, lds)
     if why:
         return why
@@ -956,9 +734,7 @@ def kdft_outer_decode_refusal(kgrid, n_c: int, lds: int = KDFT_KBOX_LDS) -> str:
 
 
 def kdft_plane_no(kgrid, ns: int, lds: int = KDFT_KBOX_LDS) -> int:
-    """Output columns per tile of the ROCM mode-6 kernel (0 when none fits), the mirror of
-    ``plan_no`` in cpp/kdft/kbox_plane_ffi.cc: the most (<= 16) whose ``2 ns^2`` padded c128
-    columns each fit half a block's LDS, else all of it."""
+    """Output columns per tile of ROCM mode 6 (mirror of ``kbox_plane_ffi.cc``)."""
     nx, ny, nz = (int(v) for v in kgrid)
     per = 2 * int(ns) ** 2 * 16 * ((nx * ny * (nz | 1)) | 1)
     for budget in (lds // 2, lds):
@@ -968,8 +744,7 @@ def kdft_plane_no(kgrid, ns: int, lds: int = KDFT_KBOX_LDS) -> int:
 
 
 def kdft_plane_refusal(kgrid, ns: int, lds: int = KDFT_KBOX_LDS) -> str:
-    """Why the ROCM mode-6 kernel cannot serve ``kgrid`` at ``ns`` (\"\" when it can): an axis beyond
-    :data:`KDFT_PLANE_AXIS_MAX`, or one output column's ``2 ns^2`` padded columns beyond a block's LDS."""
+    """Why ROCM mode 6 cannot serve ``kgrid`` at ``ns`` ("" when it can)."""
     kg = tuple(int(v) for v in kgrid)
     if max(kg) > KDFT_PLANE_AXIS_MAX:
         return (f"GATE kdft-axis: got k-grid {kg}; want every axis <= {KDFT_PLANE_AXIS_MAX} "
@@ -983,84 +758,38 @@ def kdft_plane_refusal(kgrid, ns: int, lds: int = KDFT_KBOX_LDS) -> str:
 
 
 def rocm_plane_target(mesh: Mesh, kgrid, ns: int) -> str | None:
-    """The ROCM mode-6 target serving :func:`make_fused_conv_kplane` on this mesh, or ``None`` (the XLA
-    route): a ROCm mesh outside :func:`xla_reference`, kdft not demoted, the handler in the loaded
-    library, and :func:`kdft_plane_refusal` empty (else one warning per grid)."""
-    from ffi.gate import mesh_ffi_platform
-    if _XLA_REFERENCE or _KDFT_DOWN or mesh_ffi_platform(mesh) != "ROCM":
-        return None
-    from ffi.common import ffi_loader
-    ok, why = ffi_loader.probe_target(KDFT_KCONV_PLANE_TARGET, "ROCM")
-    why = kdft_plane_refusal(kgrid, ns) if ok else f"no {KDFT_KCONV_PLANE_TARGET} handler ({why})"
-    if why:
-        from ffi.gate import announce_once
-        msg = f"[kconv] k-convolution router: ROCM kconv_plane -> XLA (the plane composition), not kdft: {why}"
-        if announce_once(("kconv", "plane", tuple(int(v) for v in kgrid), int(ns)), msg):
-            import warnings
-            warnings.warn(msg, RuntimeWarning, stacklevel=3)
-        return None
-    _note_rocm_target(KDFT_KCONV_PLANE_TARGET)
-    return KDFT_KCONV_PLANE_TARGET
+    """The ROCM mode-6 target for :func:`make_fused_conv_kplane`, or ``None``."""
+    kg = tuple(int(v) for v in kgrid)
+    return _rocm_target(mesh, KDFT_KCONV_PLANE_TARGET, lambda: kdft_plane_refusal(kg, ns),
+                        ("kconv", "plane", kg, int(ns)), "kconv_plane",
+                        fallback="XLA (the plane composition), not kdft", stacklevel=3)
 
 
 def kdft_parent_refusal(kgrid, ns: int, lds: int = KDFT_KBOX_LDS) -> str:
-    """Why the ROCM mode-1 kernel cannot serve ``kgrid`` at ``ns`` (\"\" when it can).  Its tile is mode 6's
-    (``2 ns^2`` padded operand columns per output column, :func:`kdft_plane_no`), so the bound is too:
-    an axis beyond :data:`KDFT_PLANE_AXIS_MAX`, or one output column beyond a block's LDS."""
+    """Why ROCM mode 1 cannot serve ``kgrid`` at ``ns`` ("" when it can)."""
     why = kdft_plane_refusal(kgrid, ns, lds)
     return why.replace("kdft-kconv-plane-tile", "kdft-kconv-parent-tile").replace("k-box mode 6", "k-box mode 1")
 
 
-def _rocm_pair_target(mesh: Mesh, target: str, why_fn, key: tuple, what: str) -> str | None:
-    """Shared tail of the ROCM pair-family routers: a ROCm mesh outside :func:`xla_reference`, kdft not
-    demoted, ``target`` in the loaded library and ``why_fn()`` empty, else ``None`` with one warning per key."""
-    from ffi.gate import mesh_ffi_platform
-    if _XLA_REFERENCE or _KDFT_DOWN or mesh_ffi_platform(mesh) != "ROCM":
-        return None
-    from ffi.common import ffi_loader
-    ok, why = ffi_loader.probe_target(target, "ROCM")
-    why = why_fn() if ok else f"no {target} handler ({why})"
-    if why:
-        from ffi.gate import announce_once
-        msg = f"[kconv] k-convolution router: ROCM {what} -> XLA, not kdft: {why}"
-        if announce_once(key, msg):
-            import warnings
-            warnings.warn(msg, RuntimeWarning, stacklevel=4)
-        return None
-    _note_rocm_target(target)
-    return target
-
-
 def rocm_parent_target(mesh: Mesh, kgrid, ns: int) -> str | None:
-    """The ROCM mode-1 target serving :func:`make_fused_conv_kparent` on this mesh, or ``None`` (the XLA
-    route): :func:`_rocm_pair_target` with :func:`kdft_parent_refusal`."""
+    """The ROCM mode-1 target for :func:`make_fused_conv_kparent`, or ``None``."""
     kg = tuple(int(v) for v in kgrid)
-    return _rocm_pair_target(mesh, KDFT_KCONV_PARENT_TARGET, lambda: kdft_parent_refusal(kg, ns),
-                             ("kconv", "parent", kg, int(ns)), "kconv_parent (the typed parent load + pair tail)")
+    return _rocm_target(mesh, KDFT_KCONV_PARENT_TARGET, lambda: kdft_parent_refusal(kg, ns),
+                        ("kconv", "parent", kg, int(ns)), "kconv_parent (the typed parent load + pair tail)")
 
 
-#: Mode 10's factor-line bound on ROCM (plane_gather_ffi.cc kFactorMax): the direct DFT of the k-box
-#: stage, the same 40 as the CUDA thread FFT, so :func:`plane_fft_split` serves both legs.
 KDFT_PLANE_FFT_FACTOR_MAX = 40
 KDFT_PLANE_FFT_PB_MAX = 8
-#: Mode 10 routing, measured on one MI250X GCD (tests/test_kdft_parent_gate.py --bench, pool log
-#: kconv_b1b; ms per call, XLA run-concatenate + rocFFT 2-D -> kdft): 25^2 Fe slab (64,25,2,78,2)
-#: 20.00 -> 15.16 (1.32x), 54^2 1.29 -> 0.99 (1.31x), 45^2 3.26x, 40^2 2.36x, 24x30 2.26x, 16^2 1.47x,
-#: 27^2 1.07x; 32^2 0.30 -> 0.32 (0.93x, rocFFT's radix-2 plan): an axis listed here keeps the XLA
-#: route (GATE kdft-plane-slower).  Every other axis with a split above 32 has no split (64, 128).
-#: Tried: the factor line as one direct DFT (M^2 products): 25^2 0.80x, 54^2 0.94x; one register
-#: Cooley-Tukey step (M (R + Q) products, plane_gather_kernel.h line_fft) is what paid.
+# Axes where rocFFT's radix-2 plan beats kdft mode 10 (measured on MI250X: 32^2 0.93x).
 KDFT_PLANE_FFT_SLOW_AXES = (32,)
 
 
 def _kdft_plane_fft_lds(nb: int, nc: int, rows: int, pb: int) -> int:
-    """LDS of ``pb`` resident planes and the kernel's static tables (plane_gather_ffi.cc lds_bytes)."""
     return 16 * nb * (nc | 1) * pb + nb + 4 * max(1, rows) + 8 * pb + 16
 
 
 def kdft_plane_fft_pb(nb: int, nc: int, rows: int, lds: int = KDFT_KBOX_LDS) -> int:
-    """Planes per block of the ROCM mode-10 kernel (0 when none fits), the mirror of ``plan_pb``: the most
-    (<= 8) within half a block's LDS (two blocks per CU), else one plane in all of it."""
+    """Planes per block of ROCM mode 10 (mirror of ``plane_gather_ffi.cc``)."""
     nb, nc, rows = int(nb), int(nc), int(rows)
     pb = max([p for p in range(1, KDFT_PLANE_FFT_PB_MAX + 1) if _kdft_plane_fft_lds(nb, nc, rows, p) <= lds // 2],
              default=0)
@@ -1068,9 +797,7 @@ def kdft_plane_fft_pb(nb: int, nc: int, rows: int, lds: int = KDFT_KBOX_LDS) -> 
 
 
 def kdft_plane_fft_refusal(nb: int, nc: int, rows: int, lds: int = KDFT_KBOX_LDS) -> str:
-    """Why the ROCM mode-10 kernel cannot serve an ``(nb, nc)`` plane with ``rows`` occupied rows (\"\" when
-    it can): an axis with no Good-Thomas split into factors <= 40 (:func:`plane_fft_split`), or a plane
-    beyond a block's LDS."""
+    """Why ROCM mode 10 cannot serve plane ``(nb, nc)`` with ``rows`` occupied rows."""
     nb, nc = int(nb), int(nc)
     if plane_fft_split(nb) is None or plane_fft_split(nc) is None:
         return (f"GATE kdft-plane-split: got plane ({nb},{nc}); want each axis n = n1*n2 with gcd 1 and both "
@@ -1083,40 +810,28 @@ def kdft_plane_fft_refusal(nb: int, nc: int, rows: int, lds: int = KDFT_KBOX_LDS
 
 
 def rocm_plane_fft_target(mesh: Mesh, nb: int, nc: int, rows: int) -> str | None:
-    """The ROCM mode-10 target serving :func:`make_plane_fft_gather` on this mesh, or ``None`` (the XLA
-    route): :func:`_rocm_pair_target` with :func:`kdft_plane_fft_refusal`."""
-    def why():
+    """The ROCM mode-10 target for :func:`make_plane_fft_gather`, or ``None``."""
+    def _why():
         r = kdft_plane_fft_refusal(nb, nc, rows)
         slow = [n for n in (int(nb), int(nc)) if n in KDFT_PLANE_FFT_SLOW_AXES]
         return r or (f"GATE kdft-plane-slower: got plane ({nb},{nc}) with axis {slow[0]}, measured slower than "
                      "the XLA route (ffi.fft.KDFT_PLANE_FFT_SLOW_AXES)" if slow else "")
-    return _rocm_pair_target(mesh, KDFT_PLANE_FFT_GATHER_TARGET, why,
-                             ("plane_fft", "rocm", int(nb), int(nc)), f"plane_fft_gather plane ({nb},{nc})")
+    return _rocm_target(mesh, KDFT_PLANE_FFT_GATHER_TARGET, _why,
+                        ("plane_fft", "rocm", int(nb), int(nc)), f"plane_fft_gather plane ({nb},{nc})")
 
 
 def rocm_outer_target(mesh: Mesh, kgrid, factory: str, n_c: int | None = None) -> str | None:
-    """The ROCM outer target serving ``factory`` (``kconv_klead_outer`` or ``kconv_klead_outer_decode``,
-    the latter with ``n_c``) on this mesh, or ``None``: a ROCm mesh outside :func:`xla_reference`, kdft
-    not demoted, the handler in the loaded library, and the grid within the rule (else one warning
-    per grid: the caller keeps the unfused chain)."""
-    why = rocm_outer_refusal(mesh, kgrid, factory, n_c)
-    if why is None:
-        return None
-    if why:
-        from ffi.gate import announce_once
-        msg = f"[kconv] k-convolution router: ROCM {factory} -> XLA encode + kdft mode 2, not the outer load: {why}"
-        if announce_once(("kconv", "outer", factory, tuple(int(v) for v in kgrid), n_c), msg):
-            import warnings
-            warnings.warn(msg, RuntimeWarning, stacklevel=3)
-        return None
-    target = _ROCM_OUTER_TARGETS[factory]
-    _note_rocm_target(target)
-    return target
+    """The ROCM outer target serving ``factory`` on ``mesh``, or ``None``."""
+    kg = tuple(int(v) for v in kgrid)
+    return _rocm_target(
+        mesh, _ROCM_OUTER_TARGETS[factory],
+        lambda: kdft_outer_decode_refusal(kg, n_c) if n_c is not None else kdft_outer_refusal(kg),
+        ("kconv", "outer", factory, kg, n_c), factory,
+        fallback="XLA encode + kdft mode 2, not the outer load", stacklevel=3)
 
 
 def rocm_outer_refusal(mesh: Mesh, kgrid, factory: str, n_c: int | None = None) -> str | None:
-    """``None`` off a ROCm mesh (or inside :func:`xla_reference`), \"\" when the ROCM outer target
-    serves ``factory`` here, else the reason it does not (no announcement)."""
+    """``None`` off ROCM (or inside :func:`xla_reference`), "" when usable, else refusal reason."""
     from ffi.gate import mesh_ffi_platform
     if _XLA_REFERENCE or mesh_ffi_platform(mesh) != "ROCM":
         return None
@@ -1134,11 +849,7 @@ _KBOX_PREBUILT: set = set()
 
 
 def _kbox_prebuild(mesh: Mesh, mode: int, kg, ns: int, nsr: int, variant: int, live: bool) -> None:
-    """Build and load the ROCM k-box image of mode 9 or 11 on this process's mesh devices when the
-    k-box call is traced, before any XLA program runs it (``lrx_kbox_rspace_prebuild``), so the
-    hipRTC compile and the module load stay off the running program's execute thread
-    (cpp/kdft/kbox_rspace_ffi.cc).  Once per (image, device, arm override).  Raises ``GATE
-    kdft-kbox-build`` with the handler's reason (a grid the router admits always builds)."""
+    """Prebuild/load ROCM k-box mode 9/11 image on this process's mesh devices at trace time."""
     import ctypes
     import os
     devs = sorted({int(getattr(d, "local_hardware_id", d.id)) for d in mesh.devices.flat
@@ -1163,7 +874,6 @@ def _kbox_prebuild(mesh: Mesh, mode: int, kg, ns: int, nsr: int, variant: int, l
 
 
 def _require_kdft_targets() -> None:
-    """Refuse a ROCM library without the kdft targets: a build defect, not a routing condition."""
     for target in (*_ROCM_KLEAD_TARGETS.values(), *_ROCM_KBOX_TARGETS.values()):
         _require_target(target, "ROCM")
 
@@ -1177,42 +887,38 @@ def _probe_kdft_jit(x, cubin_dir: str):
 
 
 def _probe_kdft(mesh: Mesh) -> None:
-    """Build and run the kdft transform once (mode 3, k-grid 2x1x1) on this process's first mesh
-    device: a device hipRTC cannot compile for is found at startup.  Raises ``GATE kdft-probe``."""
-    local = [d for d in mesh.devices.flat if d.process_index == jax.process_index()]
-    dev = local[0] if local else jax.local_devices()[0]
+    dev = _local_mesh_dev(mesh)
     try:
         with jax.default_device(dev):
             y = np.asarray(_probe_kdft_jit(jnp.asarray([[1.0], [0.0]], jnp.complex128), cubin_cache_dir()))
         err = "" if np.allclose(y.ravel(), [1.0, 1.0]) else f"wrong result: FFT [1, 0] -> {y.ravel().tolist()}"
-    except Exception as e:                                          # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
         err = f"{type(e).__name__}: {e}"
     if err:
         raise RuntimeError(f"GATE kdft-probe: got a kdft probe failure on {dev.device_kind}; want the "
                            f"hipRTC-built k-leading transform to compile and run; cause: {err}")
 
 
-def _kdft_rows_call(target, x2, kg, *, forward: bool, scale: float, v=None):
-    """One kdft call on a (nk, rows) tile (mode 3) or T (nk, a, mx, b, my) with V_R (mode 2)."""
-    attrs = dict(nkx=np.int64(kg[0]), nky=np.int64(kg[1]), nkz=np.int64(kg[2]),
-                 scale=np.float64(scale), cubin_dir=cubin_cache_dir())
-    if v is None:
-        attrs["forward"] = np.int64(1 if forward else 0)
-    args = (x2,) if v is None else (x2, v)
-    return jax.ffi.ffi_call(target, jax.ShapeDtypeStruct(x2.shape, x2.dtype),
-                            input_output_aliases={0: 0})(*args, **attrs)
+def _demote_if_any_failed(probe_fn, mesh: Mesh, down_slot: list,
+                           label: str, peer_msg: str, banner: str) -> bool:
+    try:
+        probe_fn(mesh)
+        why = ""
+    except RuntimeError as e:
+        why = str(e)
+    from jax.experimental import multihost_utils
+    if not int(np.max(multihost_utils.process_allgather(np.int32(bool(why))))):
+        return False
+    down_slot[:] = [why or peer_msg]
+    from common.jax_compile_cache import record_demotion
+    record_demotion("kconv", f"{label} -> XLA: {down_slot[0]}")
+    if jax.process_index() == 0:
+        print(f"*** [kconv] DEMOTED: {banner} Cause: {down_slot[0]} ***", flush=True)
+    return True
 
 
 def require_kconv(mesh: Mesh, *, announce: bool = True) -> str:
-    """Startup check of the router's backend on this mesh; returns it or refuses.
-
-    CUDA: compute capability 8.0 or newer on every local device, the
-    nvidia-mathdx wheel, every family target and one probe compile; a failed
-    probe on any process demotes every k-convolution to XLA, announced on
-    rank 0 and recorded (``common.jax_compile_cache.record_demotion``).  cpu:
-    the two host plan targets and one call of each host engine.  The XLA
-    backend needs no library.
-    """
+    """Startup check of the router's backend on this mesh; returns it or refuses."""
     from ffi.gate import announce_once, mesh_ffi_platform
     precondition = _KCONV_DEVICE_PRECONDITION.get(mesh_ffi_platform(mesh))
     if precondition is not None:
@@ -1222,24 +928,12 @@ def require_kconv(mesh: Mesh, *, announce: bool = True) -> str:
         root = mathdx_root()
         for target in KCONV_TARGETS:
             _require_target(target, "CUDA")
-        stage_nvrtc_headers()                     # the leg (and its libnvrtc) is mapped now
-        try:
-            _probe_kconv_compile(mesh)
-            why = ""
-        except RuntimeError as e:
-            why = str(e)
-        # Every process takes the same route: one failed probe sends all to XLA.
-        from jax.experimental import multihost_utils
-        if int(np.max(multihost_utils.process_allgather(np.int32(bool(why))))):
-            _MATHDX_DOWN[:] = [why or "a peer process failed the mathdx probe compile"]
-            from common.jax_compile_cache import record_demotion
-            record_demotion("kconv", f"nvidia-mathdx -> XLA: {_MATHDX_DOWN[0]}")
-            if jax.process_index() == 0:
-                print(f"*** [kconv] DEMOTED: every k-convolution (Sigma, zeta fit, "
-                      f"ladder W) runs on the XLA backend, a full-k copy per call: "
-                      f"several times the fused route's memory and about 2x its "
-                      f"time (docs/architecture/kconv.md#why-fused).  Cause: "
-                      f"{_MATHDX_DOWN[0]} ***", flush=True)
+        stage_nvrtc_headers()
+        if _demote_if_any_failed(
+                _probe_kconv_compile, mesh, _MATHDX_DOWN, "nvidia-mathdx",
+                "a peer process failed the mathdx probe compile",
+                "every k-convolution (Sigma, zeta fit, ladder W) runs on the XLA backend, "
+                "a full-k copy per call (docs/architecture/kconv.md#why-fused). "):
             return kconv_backend(mesh)
         announce_once(("kconv", "backend", backend),
                       f"[kconv] k-convolution router: CUDA -> nvidia-mathdx ({root}); "
@@ -1253,19 +947,10 @@ def require_kconv(mesh: Mesh, *, announce: bool = True) -> str:
                       "[kconv] k-convolution router: cpu -> FFTW3-ABI host plan route",
                       scope="rank0", emit=announce)
     elif mesh_ffi_platform(mesh) == "ROCM" and not _XLA_REFERENCE:
-        try:
-            _probe_kdft(mesh)
-            why = ""
-        except RuntimeError as e:
-            why = str(e)
-        from jax.experimental import multihost_utils
-        if int(np.max(multihost_utils.process_allgather(np.int32(bool(why))))):
-            _KDFT_DOWN[:] = [why or "a peer process failed the kdft probe"]
-            from common.jax_compile_cache import record_demotion
-            record_demotion("kconv", f"kdft -> XLA: {_KDFT_DOWN[0]}")
-            if jax.process_index() == 0:
-                print(f"*** [kconv] DEMOTED: the ROCm k-leading pair runs on the XLA backend. "
-                      f"Cause: {_KDFT_DOWN[0]} ***", flush=True)
+        _demote_if_any_failed(
+            _probe_kdft, mesh, _KDFT_DOWN, "kdft",
+            "a peer process failed the kdft probe",
+            "the ROCm k-leading pair runs on the XLA backend.")
         announce_once(("kconv", "backend", backend),
                       "[kconv] k-convolution router: ROCM -> XLA (jnp.fft k-axis transforms); "
                       + ("k-leading pair also XLA (kdft demoted)" if _KDFT_DOWN else
@@ -1279,8 +964,7 @@ def require_kconv(mesh: Mesh, *, announce: bool = True) -> str:
 
 
 def _require_sm80() -> None:
-    """Refuse a CUDA device below compute capability 8.0: the CUDA library's
-    PTX targets compute_80, and the mathdx kernels use ``cp.async``."""
+    """Refuse a CUDA device below compute capability 8.0 (required for cp.async)."""
     for dev in jax.local_devices():
         cc = str(getattr(dev, "compute_capability", "") or "")
         try:
@@ -1295,11 +979,8 @@ def _require_sm80() -> None:
                 "newer GPU, or on CPU.")
 
 
-
-
-#: Leg key -> the device check :func:`require_kconv` runs before the router's
-#: backend on that leg.  A leg with no row has no device precondition.
 _KCONV_DEVICE_PRECONDITION = {"CUDA": _require_sm80, "ROCM": _require_kdft_targets}
+
 
 @jax.jit
 def _probe_host_fft_jit(x):
@@ -1313,20 +994,16 @@ def _probe_host_gemm_jit(a, b):
 
 
 def _probe_host_engines(mesh: Mesh) -> None:
-    """Run the plan backend's host engines once at startup: a 2-point FFT on
-    the FFTW3-ABI handler and, when ``LORRAX_BANDS_GEMM_FFI`` is on, a 1x1
-    batched GEMM.  The handlers bind their engines at the first call, so a
-    missing engine library refuses here instead of at the first transform."""
+    """Probe the host FFTW3-ABI FFT and (when enabled) CBLAS GEMM engines at startup."""
     from ffi.gemm import gemm_ffi_enabled
-    local = [d for d in mesh.devices.flat if d.process_index == jax.process_index()]
-    with jax.default_device(local[0] if local else jax.local_devices()[0]):
+    with jax.default_device(_local_mesh_dev(mesh)):
         try:
             fft = np.asarray(_probe_host_fft_jit(jnp.asarray([1.0, 0.0], jnp.complex128)))
             gemm = (np.asarray(_probe_host_gemm_jit(jnp.full((1, 1, 1), 2.0), jnp.full((1, 1, 1), 3.0)))
                     if gemm_ffi_enabled() else np.full((1, 1, 1), 6.0))
             err = "" if (np.allclose(fft, [1.0, 1.0]) and np.allclose(gemm, 6.0)) else (
                 f"wrong results: FFT [1, 0] -> {fft.tolist()}, GEMM 2*3 -> {gemm.ravel().tolist()}")
-        except Exception as e:                                      # noqa: BLE001
+        except Exception as e:  # noqa: BLE001
             err = f"{type(e).__name__}: {e}"
     if err:
         raise RuntimeError(
@@ -1494,16 +1171,8 @@ def _write_kconv_ready_stamp(cubin_dir: str, payload: dict | None) -> None:
 
 
 def _probe_kconv_compile(mesh: Mesh) -> None:
-    """Compile and run one tiny mathdx kernel (mode 3, k-grid 2x1x1) on this
-    process's first mesh device (else its first local device), so a device the installed cuFFTDx cannot
-    compile for is found at startup, not at the first k-convolution.  A failure
-    raises ``GATE mathdx-probe`` naming the compute capability; :func:`require_kconv`
-    catches it and every process demotes to the XLA backend, announced and recorded.
-    A content-keyed readiness stamp ``(sm_arch, mathdx_version, nvrtc_version,
-    liblorrax_ffi_sha256)`` in ``cubin_cache_dir()`` skips the throwaway probe on
-    subsequent runs with the exact same GPU and native toolchain."""
-    local = [d for d in mesh.devices.flat if d.process_index == jax.process_index()]
-    dev = local[0] if local else jax.local_devices()[0]
+    """Compile/run one 2x1x1 mathdx kernel at startup, skipped when the content-keyed readiness stamp matches."""
+    dev = _local_mesh_dev(mesh)
     cubin_dir = cubin_cache_dir()
     stamp_payload = _kconv_ready_stamp_payload(dev)
     if _has_valid_kconv_ready_stamp(cubin_dir, stamp_payload):
@@ -1511,7 +1180,7 @@ def _probe_kconv_compile(mesh: Mesh) -> None:
     try:
         with jax.default_device(dev):
             jax.block_until_ready(_probe_kconv_jit(mathdx_root(), cubin_dir))
-    except Exception as e:                                          # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
         from importlib import metadata
         try:
             wheel = metadata.version("nvidia-mathdx")
@@ -1553,23 +1222,8 @@ def _require_target(target: str, platform: str) -> None:
             f"config/perlmutter/{build}) from this tree.")
 
 
-def _mathdx_attrs(kgrid, ns, perm_l, phase_l, perm_r, phase_r, scale) -> dict:
-    kg = _check_kgrid(kgrid, "mathdx")
-    return dict(nkx=np.int64(kg[0]), nky=np.int64(kg[1]), nkz=np.int64(kg[2]),
-                scale=np.float64(scale),
-                perm_l=_check_perm(perm_l, ns, "left"),
-                phase_l=_conv_kpair_phase_codes(phase_l, ns, "left"),
-                perm_r=_check_perm(perm_r, ns, "right"),
-                phase_r=_conv_kpair_phase_codes(phase_r, ns, "right"),
-                **_mathdx_common())
-
-
 def _check_kgrid(kgrid, backend: str) -> tuple[int, int, int]:
-    """Three positive k axes; on the ``mathdx`` leg also at most ``KCONV_AXIS_MAX``.
-
-    The cap is the fp64 cuFFTDx thread-FFT limit, a mathdx constraint: the XLA
-    backend has none.
-    """
+    """Validate three positive k axes (and <= ``KCONV_AXIS_MAX`` on ``mathdx``)."""
     kg = tuple(int(v) for v in kgrid)
     if len(kg) != 3 or min(kg) < 1:
         raise RuntimeError(
@@ -1584,16 +1238,13 @@ def _check_kgrid(kgrid, backend: str) -> tuple[int, int, int]:
 
 
 def _mathdx_common() -> dict:
-    """The two string attributes every mathdx handler takes: the wheel root and
-    the disk cubin cache directory (:func:`cubin_cache_dir`).  Starts the node-local
-    header copy (:func:`stage_nvrtc_headers`), which changes neither."""
+    """String attributes every mathdx handler takes (triggers node-local header staging)."""
     stage_nvrtc_headers()
     return dict(mathdx_root=mathdx_root(), cubin_dir=cubin_cache_dir())
 
 
 def _prewarm_mathdx(mesh: Mesh, kind: str, *ints: int) -> None:
-    """Fire-and-forget background NVRTC precompile into the disk cubin cache at factory construction,
-    overlapping NVRTC with JAX/XLA compilation and distributing sibling builds across peer ranks."""
+    """Fire-and-forget background NVRTC precompile into the disk cubin cache."""
     import ctypes
     try:
         from ffi.common import ffi_loader
@@ -1602,61 +1253,29 @@ def _prewarm_mathdx(mesh: Mesh, kind: str, *ints: int) -> None:
         fn = getattr(lib, sym, None)
         if fn is None:
             return
-        local = [d for d in mesh.devices.flat if d.process_index == jax.process_index()]
-        dev = int(getattr(local[0], "local_hardware_id", 0)) if local else 0
+        dev = int(getattr(_local_mesh_dev(mesh), "local_hardware_id", 0))
         common = _mathdx_common()
         fn.argtypes = [ctypes.c_int] * (1 + len(ints)) + [ctypes.c_char_p, ctypes.c_char_p]
         fn.restype = None
         fn(dev, *(int(v) for v in ints), common["mathdx_root"].encode(), common["cubin_dir"].encode())
-    except Exception:                                         # noqa: BLE001
+    except Exception:  # noqa: BLE001
         pass
 
 
 def cubin_cache_dir() -> str:
-    """Where the compiled mathdx kernels are kept: ``kconv_mathdx/images`` in the per-user
-    cache tree (``lxkit.user_cache_root``: ``$SCRATCH/.cache/lorrax``, else
-    ``~/.cache/lorrax``).
-
-    Always on, and separate from the XLA compile cache
-    (``common.jax_compile_cache``, one namespace per jax, jaxlib, FFI bundle
-    and key schema): this store is small and content-addressed — each image
-    is keyed by the hash of its source, headers, deciding NVRTC options and
-    toolchain (``common/rtc_build.h``), written by tmp+rename and re-hashed
-    on read — so reusing it can never change a result, while rebuilding one
-    image costs about 7 s on every rank that misses
-    (``docs/architecture/compilation.md``, §2).  One
-    directory for every world size: an image depends on the device and the
-    wheel, not on P.  No knob.  The first call of a process seeds it from the
-    release's read-only store (:func:`seed_cubin_cache`).
-    """
+    """Per-user content-addressed disk cache directory for compiled RTC kernels."""
     from lxkit import user_cache_dir
-    # One directory per user for every build and install: each image's file name
-    # carries its full key, which names the RTC library by file name, size and
-    # wheel version but not by location (common/rtc_build.h), so an image built
-    # from one checkout, venv or module is a hit from any other, and one built by
-    # another toolchain can never be read.  (A per-native-closure subdirectory
-    # here made every rebuild of the FFI start cold.)
     d = str(user_cache_dir("kconv_mathdx") / "images")
     seed_cubin_cache(str(CUBIN_STORE), d)
     return d
 
 
-#: The release's read-only image store: ``<source root>/cubin_store``, built once per
-#: architecture at install (``scripts/build_cubin_store.py``); absent in a checkout.
 CUBIN_STORE = Path(__file__).resolve().parents[2] / "cubin_store"
 
 
 @lru_cache(maxsize=None)
 def seed_cubin_cache(store: str, cache: str) -> int:
-    """Link every store image the per-user cache lacks into it, once per process; the count.
-
-    The cache path, which every mathdx call carries as its ``cubin_dir`` attribute (and so
-    in its JAX compile key), never changes: the store only feeds it.  Each link is made
-    under a temporary name and renamed into place, so concurrent ranks cannot tear one; a
-    file already present is kept, and a dangling link (a retired release) is replaced.  The
-    native reader checks each image's key and hash as for any cached file
-    (``common/rtc_build.h``), so a torn or foreign store file is rebuilt into the cache.
-    """
+    """Symlink any missing ``.cubin`` files from ``store`` into ``cache`` atomically; returns count."""
     import os
     import warnings
     try:
@@ -1726,32 +1345,12 @@ def _host_gw_conv_local(kgrid, norm: str | None, mult: float) -> Callable:
     return _local
 
 
-# The XLA backend's k-axis engine.  ``jnp.fft`` over the k axes of a k-leading
-# tile is XLA's FFT op on minor-most dims: a transpose to k-minor, the batched
-# 3-D transform and a transpose back, each a full pass over the tile, and
-# rocFFT's small fp64 transforms (lengths 3-12) run far below bandwidth even
-# k-minor.  A grid this small is cheaper as ONE GEMM with the dense flat-k DFT
-# matrix applied on the axis where k already sits (``F @ X`` k-leading,
-# ``X @ F`` k-minor; F is symmetric): one read and one write of the tile, no
-# layout change.  MI250X GCD, complex128, unnormalised ifftn (pool log
-# screening_t8.out, ``kfft_probe.py``), jnp.fft k-leading vs DFT GEMM:
-#     5x5x1  x 239121 rows  0.947 -> 0.443 ms  (2.1x)   rel.err 9e-16
-#     6x6x1  x 239121       1.498 -> 0.603 ms  (2.5x)           3e-15
-#     4x4x4  x 120000       1.484 -> 0.431 ms  (3.4x)           1e-15
-#     12x12x1 x 60000       1.268 -> 0.589 ms  (2.2x)           7e-15
-# The GEMM costs 8 N_k flops per element, so the rule stops at the largest grid
-# measured; above it ``jnp.fft``'s N_k log N_k wins.  The cap is a per-leg row
-# of this module (a backend preference, so it stays out of lxkit.LEGS): ROCM
-# from the measurement above; cpu so the XLA reference the host gates compare
-# against exercises the engine; CUDA has no row until the A100 crossover is
-# measured, so its XLA route (``xla_reference``, mathdx refusals) keeps
-# ``jnp.fft`` exactly as before.
-#: The largest k-grid (points) the XLA backend transforms as one dense DFT GEMM, by leg key.
+# XLA dense DFT GEMM cap by leg key: avoids transpose+FFT+transpose for small nk (measured 2-3.4x on MI250X).
 XLA_KDFT_MAX_NK = {"ROCM": 144, "cpu": 144}
 
 
 def xla_kdft_max_nk() -> int:
-    """This process's dense-DFT cap: the row of the leg of ``jax.devices()[0]`` (0 = none)."""
+    """Dense-DFT cap for ``jax.devices()[0]``'s leg (0 = always ``jnp.fft``)."""
     from lxkit import leg_for_vendor
     from ffi.gate import device_vendor
     leg = leg_for_vendor(device_vendor(jax.devices()[0]))
@@ -1760,11 +1359,7 @@ def xla_kdft_max_nk() -> int:
 
 @functools.lru_cache(maxsize=None)
 def _kdft_matrix(kg: tuple[int, int, int], kind: str) -> np.ndarray:
-    """The unnormalised flat-k DFT matrix ``F^±`` ``(N_k, N_k)`` of ``kg`` (C order, kx
-    slowest): ``ifftn`` is ``e^{+2πi k·R}``, ``fftn`` ``e^{-2πi k·R}``.  Symmetric; the
-    phase of each axis factor is reduced mod n before ``exp``, so every entry is
-    the correctly rounded root of unity times at most two roundings of the
-    Kronecker product."""
+    """Unnormalised symmetric flat-k DFT matrix ``F^±`` ``(N_k, N_k)`` (C order, kx slowest)."""
     sign = 1.0 if kind == "ifftn" else -1.0
     F = np.ones((1, 1), np.complex128)
     for n in kg:
@@ -1775,13 +1370,10 @@ def _kdft_matrix(kg: tuple[int, int, int], kind: str) -> np.ndarray:
 
 
 def _uses_kdft(kgrid, backend: str) -> bool:
-    """Whether the XLA backend takes the dense DFT GEMM for this grid."""
     return backend == "xla" and int(np.prod([int(v) for v in kgrid])) <= xla_kdft_max_nk()
 
 
 def _kdft(x, kgrid, kind: str, *, kminor: bool):
-    """Unnormalised k transform of ``x`` as one GEMM on its flat-k axis: the leading
-    axis (``x (N_k, *rows)``) or the trailing one (``x (*rows, N_k)``)."""
     kg = tuple(int(v) for v in kgrid)
     nk = kg[0] * kg[1] * kg[2]
     F = jnp.asarray(_kdft_matrix(kg, kind), dtype=jnp.result_type(x.dtype, jnp.complex64))
@@ -1792,9 +1384,7 @@ def _kdft(x, kgrid, kind: str, *, kminor: bool):
 
 
 def _kfft(x_flat, kgrid, kind: str, backend: str):
-    """Unnormalised transform of the leading flat-k axis: the host handler on the
-    plan backend; on the XLA backend the dense DFT GEMM up to the leg's
-    :func:`xla_kdft_max_nk` points (:func:`_kdft`), ``jnp.fft`` above."""
+    """Unnormalised leading flat-k transform (plan -> host FFTW3, small XLA -> dense GEMM, else jnp.fft)."""
     if backend == "plan":
         return _host_flat_k(x_flat, kgrid, kind)
     if _uses_kdft(kgrid, backend):
@@ -1803,25 +1393,17 @@ def _kfft(x_flat, kgrid, kind: str, backend: str):
     kg = tuple(int(v) for v in kgrid)
     norm = "forward" if kind == "ifftn" else "backward"          # both unnormalised
     f = local_ifftn3 if kind == "ifftn" else local_fftn3
-    y = f(x_flat.reshape(kg + tuple(x_flat.shape[1:])), axes=(0, 1, 2), norm=norm)
-    return y.reshape(x_flat.shape)
+    return f(x_flat.reshape(kg + tuple(x_flat.shape[1:])), axes=(0, 1, 2), norm=norm).reshape(x_flat.shape)
 
 
 def _pack_pair_vertices(ns: int, perm_l, phase_l, perm_r, phase_r, vertices=None):
-    """Normalize single-vertex or multi-vertex (1..4) pair convolution attributes.
-
-    Returns ``(vlist, stacked, pl_all, phl_all, pr_all, phr_all)`` where ``vlist`` is a
-    list of ``(perm_l_i, phase_l_c128_i, perm_r_i, phase_r_c128_i)`` tuples and
-    ``pl_all..phr_all`` are concatenated int64 arrays ready for mathdx attributes.
-    """
+    """Normalize 1..4 pair-convolution vertices into ``(vlist, stacked, pl, phl, pr, phr)``."""
     if vertices is None:
-        raw = [(perm_l, phase_l, perm_r, phase_r)]
-        stacked = False
+        raw, stacked = [(perm_l, phase_l, perm_r, phase_r)], False
     else:
-        raw = list(vertices)
+        raw, stacked = list(vertices), True
         if not 1 <= len(raw) <= 4:
             raise ValueError(f"k-conv pair vertices: expected 1..4 vertex tuples, got {len(raw)}")
-        stacked = True
     vlist, pls, phls, prs, phrs = [], [], [], [], []
     for pl, phl, pr, phr in raw:
         pl_a = _check_perm(pl, ns, "left")
@@ -1837,33 +1419,17 @@ def _pack_pair_vertices(ns: int, perm_l, phase_l, perm_r, phase_r, vertices=None
             np.concatenate(prs), np.concatenate(phrs))
 
 
-def _pair_tail(P_l, P_r, kgrid, perm_l, phase_l, perm_r, phase_r, scale, backend):
-    """``s·FFT_k Σ_ab phase_l[a]·phase_r[b]·conj(IFFT_k P_l[:,a,…,b])·IFFT_k P_r[:,π_l a,…,π_r b]``.
-
-    ``P_l``/``P_r`` are flat-k open-spin ``(nk, ns, *rows, ns)``; returns ``(nk, *rows)``.
-    """
-    ns = int(P_l.shape[1])
-    I_l = jnp.conj(_kfft(P_l, kgrid, "ifftn", backend))
-    I_r = _kfft(P_r, kgrid, "ifftn", backend)
-    Z = 0
-    for a in range(ns):
-        for b in range(ns):
-            w = complex(phase_l[a]) * complex(phase_r[b])
-            Z = Z + w * I_l[:, a, ..., b] * I_r[:, int(perm_l[a]), ..., int(perm_r[b])]
-    return _kfft(Z, kgrid, "fftn", backend) * scale
+def _pair_ffi_attrs(kg, scale, pl, phl, pr, phr, build_attrs: dict, **extra) -> dict:
+    return _kgrid_attrs(kg, scale=np.float64(scale), perm_l=pl, phase_l=phl,
+                        perm_r=pr, phase_r=phr, **extra, **build_attrs)
 
 
 def _pair_tail_multi(P_l, P_r, kgrid, vlist, scale, backend, *,
                      close_conj: bool = False, equal_windows: bool = False,
                      q_sel=None, stacked: bool = False):
-    """Multi-vertex / conjugation-closure / equal-windows / q-selected pair tail.
-
-    Uses the exact Fourier identity ``U(q) + conj(U(-q)) = FFT_k[2 Re u(R)](q)``
-    when ``close_conj=True``, and performs half as many inverse FFTs when
-    ``equal_windows=True``.
-    """
+    """Multi-vertex / conj-closure / equal-windows / q-selected pair convolution tail."""
     ns = int(P_l.shape[1])
-    I_r = _kfft(P_l, kgrid, "ifftn", backend) if equal_windows else _kfft(P_r, kgrid, "ifftn", backend)
+    I_r = _kfft(P_l if equal_windows else P_r, kgrid, "ifftn", backend)
     I_l = jnp.conj(I_r) if equal_windows else jnp.conj(_kfft(P_l, kgrid, "ifftn", backend))
     q_arr = None if q_sel is None else jnp.asarray(q_sel, dtype=jnp.int32)
     outs = []
@@ -2070,27 +1636,20 @@ def make_fused_conv_kpair(
     norm: str | None = "forward",
     mult: float = 1.0,
 ) -> Callable:
-    """The ISDF CCT/ZCT post-pair convolution ``fn(A, B) -> U``, routed by platform.
-
-    ``A``/``B`` ``(nkx,nky,nkz, ns, col, mu, ns)`` c128, device-local inside
-    the caller's ``shard_map``; ``U`` ``(nkx,nky,nkz, col, mu)``::
-
-        U = s·FFT_k Σ_ab phase_l[a]·phase_r[b]·conj(IFFT_k A[…,a,…,b])·IFFT_k B[…,π_l a,…,π_r b]
-
-    CUDA: the nvidia-mathdx family; cpu: the plan backend; elsewhere the XLA
-    backend; all return the same contract.
-    """
+    """ISDF CCT/ZCT post-pair convolution ``fn(A, B) -> U`` on ``(nkx,nky,nkz,ns,col,mu,ns)`` c128."""
     ns = int(np.asarray(perm_l).size)
-    nkx, nky, nkz = (int(v) for v in kgrid)
-    nk = nkx * nky * nkz
+    kg = tuple(int(v) for v in kgrid)
+    nk = kg[0] * kg[1] * kg[2]
     scale = conv_kpair_scale(norm, nk, mult)
+    vlist, _, pl_a, phl_a, pr_a, phr_a = _pack_pair_vertices(ns, perm_l, phase_l, perm_r, phase_r)
     backend = kconv_backend(mesh, kgrid)
     if backend == "mathdx" and pair_resident_refusal(kgrid):
         fft, ifft = _staged_pair_ffts(mesh, kgrid)
 
         def _staged(A, B):
-            _check_pair_operands(A, B, (nkx, nky, nkz), ns)
+            _check_pair_operands(A, B, kg, ns)
             Af, Bf = A.reshape((nk,) + A.shape[3:]), B.reshape((nk,) + B.shape[3:])
+
             def component(X, a, b, m, mt, n, nt):
                 return jax.lax.dynamic_slice(X, (0, a, m, n, b), (nk, 1, mt, nt, 1))[:, 0, :, :, 0]
             U = _stream_pair_tiles(
@@ -2102,37 +1661,31 @@ def make_fused_conv_kpair(
         return _staged
     if backend == "mathdx":
         _require_target(KCONV_PAIR_TARGET, "CUDA")
-        attrs = _mathdx_attrs(kgrid, ns, perm_l, phase_l, perm_r, phase_r, scale)
+        attrs = _pair_ffi_attrs(_check_kgrid(kgrid, "mathdx"), scale, pl_a, phl_a, pr_a, phr_a, _mathdx_common())
 
         def _mathdx(A, B):
-            _check_pair_operands(A, B, (nkx, nky, nkz), ns)
+            _check_pair_operands(A, B, kg, ns)
             out = jax.ShapeDtypeStruct(A.shape[:3] + A.shape[4:6], A.dtype)
             return jax.ffi.ffi_call(KCONV_PAIR_TARGET, out)(A, B, **attrs)
         return _mathdx
 
-    return _kpair(kgrid, ns, perm_l, phase_l, perm_r, phase_r, scale, backend)
+    def _xla(A, B):
+        _check_pair_operands(A, B, kg, ns)
+        U = _pair_tail_multi(A.reshape((nk,) + A.shape[3:]), B.reshape((nk,) + B.shape[3:]),
+                             kg, vlist, scale, backend)
+        return U.reshape(A.shape[:3] + A.shape[4:6])
+    return _xla
 
 
 def make_fused_conv_kparent(mesh, kgrid, ns, trailing_shape, *,
                             perm_l=None, phase_l=None, perm_r=None, phase_r=None,
                             centroid_major=False, close_conj: bool = False,
                             equal_windows: bool = False, q_sel=None, vertices=None) -> Callable:
-    """The ISDF parent-load pair convolution ``fn(D_l, D_r, tables, q_rows=None) -> U``, routed by platform.
-
-    ``D_l``/``D_r`` ``(n_parent, ns, mu, ns, nu)`` c128 raw-parent projectors
-    and the ten typed tables of ``isdf.core._parent_conv_tables_local``;
-    ``U`` ``([n_vtx,] n_q, mu, nu)``.  ``centroid_major`` states the physical layout of
-    the D operands (CCT) for the CUDA handler; ``close_conj=True`` fuses the exact
-    conjugation-closure identity ``U(q) + conj(U(-q)) = FFT_k[2 Re u(R)](q)`` in R space;
-    ``equal_windows=True`` halves inverse FFTs when ``D_l == D_r`` and ``coef_l == coef_r``;
-    ``q_sel`` (static) or ``q_rows`` (dynamic s32 1-D) prunes forward (y, x) FFTs and stores
-    only the selected q rows; ``vertices`` packs 1..4 ``(perm_l, phase_l, perm_r, phase_r)``
-    tuples into one shared-IFFT pass.
-    """
+    """ISDF parent-load pair convolution ``fn(D_l, D_r, tables, q_rows=None) -> U``."""
     del trailing_shape
     ns = int(ns)
-    nkx, nky, nkz = (int(v) for v in kgrid)
-    nk = nkx * nky * nkz
+    kg = tuple(int(v) for v in kgrid)
+    nk = kg[0] * kg[1] * kg[2]
     scale = conv_kpair_scale("forward", nk, 1.0)
     close_conj, equal_windows = bool(close_conj), bool(equal_windows)
     vlist, stacked, pl_all, phl_all, pr_all, phr_all = _pack_pair_vertices(
@@ -2146,14 +1699,10 @@ def make_fused_conv_kparent(mesh, kgrid, ns, trailing_shape, *,
                                q_sel=q_static, stacked=stacked)
     if backend == "mathdx":
         _require_target(KCONV_PARENT_TARGET, "CUDA")
-        _prewarm_mathdx(mesh, "grid", 1, nkx, nky, nkz, ns)
-        attrs = dict(nkx=np.int64(nkx), nky=np.int64(nky), nkz=np.int64(nkz),
-                     scale=np.float64(scale),
-                     centroid_major=np.int64(int(bool(centroid_major))
-                                             | (2 if close_conj else 0)
-                                             | (4 if equal_windows else 0)),
-                     perm_l=pl_all, phase_l=phl_all, perm_r=pr_all, phase_r=phr_all,
-                     **_mathdx_common())
+        _prewarm_mathdx(mesh, "grid", 1, *kg, ns)
+        cm = int(bool(centroid_major)) | (2 if close_conj else 0) | (4 if equal_windows else 0)
+        attrs = _pair_ffi_attrs(kg, scale, pl_all, phl_all, pr_all, phr_all, _mathdx_common(),
+                                centroid_major=np.int64(cm))
         layout = (0, 4, 3, 2, 1) if centroid_major else None
 
         def _mathdx(D_l, D_r, tables, q_rows=None):
@@ -2163,9 +1712,8 @@ def make_fused_conv_kparent(mesh, kgrid, ns, trailing_shape, *,
             n_q = nk if qs is None else int(np.asarray(qs).shape[0] if isinstance(qs, np.ndarray) else qs.shape[0])
             shape = ((n_vtx, n_q, D_l.shape[2], D_l.shape[4]) if stacked
                      else (n_q, D_l.shape[2], D_l.shape[4]))
-            out = jax.ShapeDtypeStruct(shape, D_l.dtype)
             return jax.ffi.ffi_call(
-                KCONV_PARENT_TARGET, out,
+                KCONV_PARENT_TARGET, jax.ShapeDtypeStruct(shape, D_l.dtype),
                 input_layouts=(layout, layout, *(None for _ in tables), *(None for _ in extra)),
             )(D_l, D_r, *tables, *extra, **attrs)
         return _mathdx
@@ -2173,33 +1721,30 @@ def make_fused_conv_kparent(mesh, kgrid, ns, trailing_shape, *,
     if not close_conj and not equal_windows and q_static is None and not stacked:
         target = rocm_parent_target(mesh, kgrid, ns)
         if target is not None:
-            fn_rocm = _kdft_parent_fn(target, kgrid, ns, vlist[0][0], vlist[0][1],
-                                      vlist[0][2], vlist[0][3], scale, centroid_major)
+            fn_rocm = _kdft_parent_fn(target, kgrid, ns, *vlist[0], scale, centroid_major)
+
             def _rocm_wrap(D_l, D_r, tables, q_rows=None):
                 u = fn_rocm(D_l, D_r, tables)
                 return u if q_rows is None else jnp.take(u, jnp.asarray(q_rows, dtype=jnp.int32), axis=0)
             return _rocm_wrap
 
-    return _kparent(kgrid, ns, vlist, scale, backend,
-                    close_conj=close_conj, equal_windows=equal_windows,
-                    q_sel=q_static, stacked=stacked)
+    def _xla(D_l, D_r, tables, q_rows=None):
+        _check_parent_operands(D_l, D_r, ns)
+        Pl = _parent_open_spin(D_l, tables, False)
+        Pr = Pl if equal_windows else _parent_open_spin(D_r, tables, True)
+        return _pair_tail_multi(Pl, Pr, kgrid, vlist, scale, backend,
+                                close_conj=close_conj, equal_windows=equal_windows,
+                                q_sel=q_static if q_rows is None else q_rows, stacked=stacked)
+    return _xla
 
 
 def _kdft_parent_fn(target, kgrid, ns, perm_l, phase_l, perm_r, phase_r, scale, centroid_major) -> Callable:
-    """The ROCM mode-1 call of :func:`make_fused_conv_kparent` (the CUDA call's operands, attributes and
-    input layout less ``mathdx_root``).
-
-    Measured on one MI250X GCD against the XLA route (typed parent load + pair tail; pool log kconv_b1,
-    ms per call): 4^3 ns 2, 64 parents, 156^2 per rank (Fe V2 P=4) 4.21 -> 1.71 (2.45x), 312^2 2.28x,
-    78^2 with 8 parents 6.18x, 2^3 1.57x, 1x1x1 1.33x: routed wherever :func:`kdft_parent_refusal` is empty.
-    """
-    nkx, nky, nkz = (int(v) for v in kgrid)
-    nk = nkx * nky * nkz
-    attrs = dict(nkx=np.int64(nkx), nky=np.int64(nky), nkz=np.int64(nkz), scale=np.float64(scale),
-                 centroid_major=np.int64(bool(centroid_major)),
-                 perm_l=_check_perm(perm_l, ns, "left"), phase_l=_conv_kpair_phase_codes(phase_l, ns, "left"),
-                 perm_r=_check_perm(perm_r, ns, "right"), phase_r=_conv_kpair_phase_codes(phase_r, ns, "right"),
-                 cubin_dir=cubin_cache_dir())
+    """ROCM mode-1 call of :func:`make_fused_conv_kparent`."""
+    kg = tuple(int(v) for v in kgrid)
+    nk = kg[0] * kg[1] * kg[2]
+    _, _, pl, phl, pr, phr = _pack_pair_vertices(ns, perm_l, phase_l, perm_r, phase_r)
+    attrs = _pair_ffi_attrs(kg, scale, pl, phl, pr, phr, dict(cubin_dir=cubin_cache_dir()),
+                            centroid_major=np.int64(bool(centroid_major)))
     layout = (0, 4, 3, 2, 1) if centroid_major else None
 
     def _kdft(D_l, D_r, tables):
@@ -2213,24 +1758,10 @@ def _kdft_parent_fn(target, kgrid, ns, perm_l, phase_l, perm_r, phase_r, scale, 
 def make_fused_conv_kplane(mesh, kgrid, ns, *, perm_l=None, phase_l=None, perm_r=None, phase_r=None,
                            close_conj: bool = False, equal_windows: bool = False,
                            q_sel=None, vertices=None) -> Callable:
-    """The route-G pair convolution ``fn(D, F) -> U`` read from the D-plane FFT output.
-
-    ``D`` ``(nk, g, ns, 2c or c, ns, p)`` c128 is the plane transform exactly as
-    ``isdf.zeta_mubatch`` leaves it (``c`` slots when ``equal_windows=True``, else ``2c``
-    with slots ``[0, c)`` L and ``[c, 2c)`` R), ``F`` ``(nk, g, p)`` its Bloch phase;
-    ``U`` ``([n_vtx,] n_q, c, g·p)``::
-
-        P^X_{k,ab}(m, (g,p)) = conj(F[k,g,p] · D[k,g,a,X+m,b,p])      X = 0 | c
-        U = s·FFT_k Σ_ab phase_l[a]·phase_r[b]·conj(IFFT_k P^L_ab)·IFFT_k P^R_{π_l a, π_r b}
-
-    With ``close_conj=True``, applies the exact identity ``U(q)+conj(U(-q)) = FFT_k[2 Re u(R)](q)``
-    in R space before the forward FFT; ``q_sel`` prunes forward (y, x) FFTs and stores only
-    selected IBZ q rows; ``vertices`` packs 1..4 ``(perm_l, phase_l, perm_r, phase_r)`` tuples
-    into one pass sharing the inverse FFTs.
-    """
+    """Route-G pair convolution ``fn(D, F) -> U`` read from the D-plane FFT output."""
     ns = int(ns)
-    nkx, nky, nkz = (int(v) for v in kgrid)
-    nk = nkx * nky * nkz
+    kg = tuple(int(v) for v in kgrid)
+    nk = kg[0] * kg[1] * kg[2]
     scale = conv_kpair_scale("forward", nk, 1.0)
     close_conj, equal_windows = bool(close_conj), bool(equal_windows)
     vlist, stacked, pl_all, phl_all, pr_all, phr_all = _pack_pair_vertices(
@@ -2244,38 +1775,41 @@ def make_fused_conv_kplane(mesh, kgrid, ns, *, perm_l=None, phase_l=None, perm_r
 
         def _staged(D, F):
             c = _check_plane_operands(D, F, nk, ns, equal_windows=equal_windows)
+
             def component(a, b, offset, m, mt, n, nt):
                 cols = n + jnp.arange(nt)
                 gv, pv = cols // D.shape[5], cols % D.shape[5]
                 rows = offset + m + jnp.arange(mt)
                 X = D[jnp.arange(nk)[:, None, None], gv[None, None, :], a,
                       rows[None, :, None], b, pv[None, None, :]]
-                phase = F[:, gv, pv]
-                return jnp.conj(X * phase[:, None, :])
+                return jnp.conj(X * F[:, gv, pv][:, None, :])
             r_off = 0 if equal_windows else c
-            outs = []
-            for pl, phl, pr, phr in vlist:
-                outs.append(_stream_pair_tiles(
-                    kgrid, ns, pl, phl, pr, phr, scale,
-                    lambda a, b, m, mt, n, nt: component(a, b, 0, m, mt, n, nt),
-                    lambda a, b, m, mt, n, nt: component(a, b, r_off, m, mt, n, nt),
-                    (nk, c, D.shape[1] * D.shape[5]), fft, ifft,
-                    close_conj=close_conj, equal_windows=equal_windows, q_sel=q_static))
+            outs = [_stream_pair_tiles(
+                kgrid, ns, pl, phl, pr, phr, scale,
+                lambda a, b, m, mt, n, nt: component(a, b, 0, m, mt, n, nt),
+                lambda a, b, m, mt, n, nt: component(a, b, r_off, m, mt, n, nt),
+                (nk, c, D.shape[1] * D.shape[5]), fft, ifft,
+                close_conj=close_conj, equal_windows=equal_windows, q_sel=q_static)
+                for pl, phl, pr, phr in vlist]
             return jnp.stack(outs, axis=0) if stacked else outs[0]
         return _staged
+
+    native_target = None
     if backend == "mathdx":
         _require_target(KCONV_PLANE_TARGET, "CUDA")
-        _prewarm_mathdx(mesh, "grid", 6, nkx, nky, nkz, ns)
-        attrs = dict(nkx=np.int64(nkx), nky=np.int64(nky), nkz=np.int64(nkz),
-                     scale=np.float64(scale),
-                     perm_l=pl_all, phase_l=phl_all, perm_r=pr_all, phase_r=phr_all,
-                     **_mathdx_common())
+        _prewarm_mathdx(mesh, "grid", 6, *kg, ns)
+        native_target, build_attrs = KCONV_PLANE_TARGET, _mathdx_common()
+    elif not close_conj and not equal_windows and q_static is None and not stacked:
+        target = rocm_plane_target(mesh, kgrid, ns)
+        if target is not None:
+            native_target, build_attrs = target, dict(cubin_dir=cubin_cache_dir())
+    if native_target is not None:
+        attrs = _pair_ffi_attrs(kg, scale, pl_all, phl_all, pr_all, phr_all, build_attrs)
 
-        def _mathdx(D, F):
+        def _native(D, F):
             c = _check_plane_operands(D, F, nk, ns, equal_windows=equal_windows)
             shape = ((n_vtx, n_q, c, D.shape[1] * D.shape[5]) if stacked
                      else (n_q, c, D.shape[1] * D.shape[5]))
-            out = jax.ShapeDtypeStruct(shape, D.dtype)
             if close_conj:
                 q_buf = jnp.empty((0,), jnp.int32) if q_static is None else jnp.asarray(q_static, dtype=jnp.int32)
                 extra = (q_buf, jnp.ones((1,), jnp.int32))
@@ -2283,37 +1817,21 @@ def make_fused_conv_kplane(mesh, kgrid, ns, *, perm_l=None, phase_l=None, perm_r
                 extra = (jnp.asarray(q_static, dtype=jnp.int32),)
             else:
                 extra = ()
-            return jax.ffi.ffi_call(KCONV_PLANE_TARGET, out)(D, F, *extra, **attrs)
-        return _mathdx
-
-    if not close_conj and not equal_windows and q_static is None and not stacked:
-        target = rocm_plane_target(mesh, kgrid, ns)
-        if target is not None:
-            attrs = dict(nkx=np.int64(nkx), nky=np.int64(nky), nkz=np.int64(nkz), scale=np.float64(scale),
-                         perm_l=pl_all, phase_l=phl_all, perm_r=pr_all, phase_r=phr_all,
-                         cubin_dir=cubin_cache_dir())
-
-            def _kdft(D, F):
-                c = _check_plane_operands(D, F, nk, ns, equal_windows=False)
-                out = jax.ShapeDtypeStruct((nk, c, D.shape[1] * D.shape[5]), D.dtype)
-                return jax.ffi.ffi_call(target, out)(D, F, **attrs)
-            return _kdft
+            return jax.ffi.ffi_call(native_target, jax.ShapeDtypeStruct(shape, D.dtype))(D, F, *extra, **attrs)
+        return _native
 
     def _xla(D, F):
         c = _check_plane_operands(D, F, nk, ns, equal_windows=equal_windows)
-        c_dim = int(D.shape[3])
         X = jnp.moveaxis(D * F[:, :, None, None, None, :], 1, 4)    # (k, a, c_dim, b, g, p)
-        X = jnp.conj(jnp.moveaxis(X.reshape(nk, ns, c_dim, ns, -1), 3, 4))
+        X = jnp.conj(jnp.moveaxis(X.reshape(nk, ns, int(D.shape[3]), ns, -1), 3, 4))
         Xl = X[:, :, :c]
-        Xr = Xl if equal_windows else X[:, :, c:]
-        return _pair_tail_multi(Xl, Xr, kgrid, vlist, scale, backend,
+        return _pair_tail_multi(Xl, Xl if equal_windows else X[:, :, c:], kgrid, vlist, scale, backend,
                                 close_conj=close_conj, equal_windows=equal_windows,
                                 q_sel=q_static, stacked=stacked)
     return _xla
 
 
 def _check_plane_operands(D, F, nk: int, ns: int, *, equal_windows: bool = False) -> int:
-    """Shape/dtype contract of :func:`make_fused_conv_kplane`; returns ``c``."""
     if (D.ndim != 6 or F.ndim != 3 or D.dtype != jnp.complex128 or F.dtype != jnp.complex128
             or int(D.shape[0]) != nk or int(D.shape[2]) != ns or int(D.shape[4]) != ns
             or (not equal_windows and int(D.shape[3]) % 2)
@@ -2322,36 +1840,6 @@ def _check_plane_operands(D, F, nk: int, ns: int, *, equal_windows: bool = False
             f"k-conv plane expects c128 D (nk={nk}, g, ns={ns}, {'c' if equal_windows else '2c'}, ns, p) "
             f"and F (nk, g, p); got {D.shape} {D.dtype} / {F.shape} {F.dtype}")
     return int(D.shape[3]) if equal_windows else int(D.shape[3]) // 2
-
-
-def _kpair(kgrid, ns, perm_l, phase_l, perm_r, phase_r, scale, backend) -> Callable:
-    """The plan/XLA-backend ``fn(A, B) -> U`` of :func:`make_fused_conv_kpair`."""
-    kg = tuple(int(v) for v in kgrid)
-    nk = kg[0] * kg[1] * kg[2]
-    pl, pr = _check_perm(perm_l, ns, "left"), _check_perm(perm_r, ns, "right")
-    phl = np.asarray(phase_l, np.complex128).reshape(-1)
-    phr = np.asarray(phase_r, np.complex128).reshape(-1)
-
-    def _xla(A, B):
-        _check_pair_operands(A, B, kg, ns)
-        flat = lambda X: X.reshape((nk,) + tuple(X.shape[3:]))
-        U = _pair_tail(flat(A), flat(B), kg, pl, phl, pr, phr, scale, backend)
-        return U.reshape(A.shape[:3] + A.shape[4:6])
-    return _xla
-
-
-def _kparent(kgrid, ns, vlist, scale, backend, *, close_conj=False, equal_windows=False,
-             q_sel=None, stacked=False) -> Callable:
-    """The plan/XLA-backend ``fn(D_l, D_r, tables, q_rows=None) -> U`` of :func:`make_fused_conv_kparent`."""
-    def _xla(D_l, D_r, tables, q_rows=None):
-        _check_parent_operands(D_l, D_r, ns)
-        Pl = _parent_open_spin(D_l, tables, False)
-        Pr = Pl if equal_windows else _parent_open_spin(D_r, tables, True)
-        qs = q_sel if q_rows is None else q_rows
-        return _pair_tail_multi(Pl, Pr, kgrid, vlist, scale, backend,
-                                close_conj=close_conj, equal_windows=equal_windows,
-                                q_sel=qs, stacked=stacked)
-    return _xla
 
 
 def _check_pair_operands(A, B, kg, ns) -> None:
@@ -2398,29 +1886,51 @@ class KConvStored(NamedTuple):
     apply: Callable
 
 
-def _rows_kfft_call(target, x2, kg, *, forward: bool, scale: float):
-    """One mathdx transform call on a 2-D (nk, rows) or (rows, nk) tile."""
-    attrs = dict(nkx=np.int64(kg[0]), nky=np.int64(kg[1]), nkz=np.int64(kg[2]),
-                 scale=np.float64(scale), forward=np.int64(1 if forward else 0),
-                 **_mathdx_common())
+def _rows_kfft_call(target, x2, kg, *, forward: bool, scale: float, build_attrs: dict):
+    attrs = _kgrid_attrs(kg, scale=np.float64(scale), forward=np.int64(1 if forward else 0), **build_attrs)
     return jax.ffi.ffi_call(target, jax.ShapeDtypeStruct(x2.shape, x2.dtype),
                             input_output_aliases={0: 0})(x2, **attrs)
 
 
 def _check_complex(*xs):
-    """Every operand complex128, or every operand complex64 (the fp32-GMRES BSE
-    arm; mathdx modes 2-5 compile a single-precision image for it).  Never cast."""
+    """Require all operands complex128 or all complex64 (never casts)."""
     dts = {jnp.dtype(x.dtype) for x in xs}
     if len(dts) != 1 or dts.pop() not in (jnp.dtype(jnp.complex128), jnp.dtype(jnp.complex64)):
         raise TypeError(f"the k-convolution router takes all-complex128 or all-complex64 "
                         f"operands; got {[str(x.dtype) for x in xs]} (it never casts)")
 
 
-def make_local_kfft_klead(mesh: Mesh, kgrid, *, kind: str, norm: str | None) -> Callable:
-    """Rank-local ``fn(X) -> Y`` over the LEADING flat-k axis of ``X (nk, *trail)``."""
+def _check_vr_dtype(v_r, label: str) -> None:
+    if jnp.dtype(v_r.dtype) not in (jnp.dtype(jnp.complex128), jnp.dtype(jnp.float64)):
+        raise TypeError(f"{label} expects V_R complex128 or float64, got {v_r.dtype}")
+
+
+def _check_kminor_axes(x, kg) -> None:
+    if tuple(int(v) for v in x.shape[-3:]) != kg:
+        raise ValueError(f"k-minor transform expects trailing k axes {kg}; got {x.shape}")
+
+
+def _check_fft_kind(kind: str) -> None:
     if kind not in ("ifftn", "fftn"):
         raise ValueError(f"kind must be 'ifftn' or 'fftn', got {kind!r}")
-    kg = _check_kgrid(kgrid, kconv_backend(mesh, kgrid))
+
+
+def _resolve_rows_target(mesh: Mesh, kg, *, backend: str, cuda_target: str, rocm_factory: str):
+    """Return ``(target, build_attrs)`` for CUDA mathdx or ROCM kdft rows/conv, else ``(None, None)``."""
+    if backend == "mathdx":
+        _require_target(cuda_target, "CUDA")
+        return cuda_target, _mathdx_common()
+    target = rocm_klead_target(mesh, kg, rocm_factory)
+    if target is not None:
+        return target, dict(cubin_dir=cubin_cache_dir())
+    return None, None
+
+
+def make_local_kfft_klead(mesh: Mesh, kgrid, *, kind: str, norm: str | None) -> Callable:
+    """Rank-local ``fn(X) -> Y`` over the LEADING flat-k axis of ``X (nk, *trail)``."""
+    _check_fft_kind(kind)
+    backend = kconv_backend(mesh, kgrid)
+    kg = _check_kgrid(kgrid, backend)
     nk = kg[0] * kg[1] * kg[2]
     scale = ffi_fft_scale(kind, norm, nk)
     if nk == 1:
@@ -2430,26 +1940,16 @@ def make_local_kfft_klead(mesh: Mesh, kgrid, *, kind: str, norm: str | None) -> 
                 raise ValueError(f"k-leading transform expects leading axis nk=1; got {x.shape}")
             return x
         return _gamma
-    if kconv_backend(mesh, kgrid) == "mathdx":
-        _require_target(KFFT_KLEAD_TARGET, "CUDA")
-
-        def _mathdx(x):
-            _check_complex(x)
-            y = _rows_kfft_call(KFFT_KLEAD_TARGET, x.reshape(nk, -1), kg,
-                                forward=kind == "fftn", scale=scale)
-            return y.reshape(x.shape)
-        return _mathdx
-
-    if kconv_backend(mesh, kgrid) == "plan":
+    if backend == "plan":
         return lambda x: _host_flat_k(x, kg, kind, scale)
-
-    target = rocm_klead_target(mesh, kg, "kfft_klead")
+    target, build_attrs = _resolve_rows_target(mesh, kg, backend=backend,
+                                               cuda_target=KFFT_KLEAD_TARGET, rocm_factory="kfft_klead")
     if target is not None:
-        def _kdft(x):
+        def _native(x):
             _check_complex(x)
-            return _kdft_rows_call(target, x.reshape(nk, -1), kg, forward=kind == "fftn",
-                                   scale=scale).reshape(x.shape)
-        return _kdft
+            return _rows_kfft_call(target, x.reshape(nk, -1), kg, forward=kind == "fftn",
+                                   scale=scale, build_attrs=build_attrs).reshape(x.shape)
+        return _native
 
     def _xla(x):
         _check_complex(x)
@@ -2459,42 +1959,27 @@ def make_local_kfft_klead(mesh: Mesh, kgrid, *, kind: str, norm: str | None) -> 
 
 def make_local_kfft_kminor(mesh: Mesh, kgrid, *, kind: str, norm: str | None) -> Callable:
     """Rank-local ``fn(X) -> Y`` over the three TRAILING k axes of ``X (..., nkx, nky, nkz)``."""
-    if kind not in ("ifftn", "fftn"):
-        raise ValueError(f"kind must be 'ifftn' or 'fftn', got {kind!r}")
-    kg = _check_kgrid(kgrid, kconv_backend(mesh, kgrid, kminor=True))
+    _check_fft_kind(kind)
+    backend = kconv_backend(mesh, kgrid, kminor=True)
+    kg = _check_kgrid(kgrid, backend)
     nk = kg[0] * kg[1] * kg[2]
     scale = ffi_fft_scale(kind, norm, nk)
-    backend = kconv_backend(mesh, kgrid, kminor=True)
-    mathdx = backend == "mathdx"
-    if mathdx:
-        _require_target(KFFT_KMINOR_TARGET, "CUDA")
-    target = None if mathdx else rocm_klead_target(mesh, kg, "kfft_kminor")
+    target, build_attrs = _resolve_rows_target(mesh, kg, backend=backend,
+                                               cuda_target=KFFT_KMINOR_TARGET, rocm_factory="kfft_kminor")
     if target is not None:
-        attrs = dict(nkx=np.int64(kg[0]), nky=np.int64(kg[1]), nkz=np.int64(kg[2]),
-                     scale=np.float64(scale), forward=np.int64(kind == "fftn"),
-                     cubin_dir=cubin_cache_dir())
-
-        def _kdft_kminor(x):
+        def _native(x):
             _check_complex(x)
-            if tuple(int(v) for v in x.shape[-3:]) != kg:
-                raise ValueError(f"k-minor transform expects trailing k axes {kg}; got {x.shape}")
-            x2 = x.reshape(-1, nk)
-            return jax.ffi.ffi_call(target, jax.ShapeDtypeStruct(x2.shape, x2.dtype),
-                                    input_output_aliases={0: 0})(x2, **attrs).reshape(x.shape)
-        return _kdft_kminor
+            _check_kminor_axes(x, kg)
+            return _rows_kfft_call(target, x.reshape(-1, nk), kg, forward=kind == "fftn",
+                                   scale=scale, build_attrs=build_attrs).reshape(x.shape)
+        return _native
 
     def _kminor(x):
         _check_complex(x)
-        if tuple(int(v) for v in x.shape[-3:]) != kg:
-            raise ValueError(f"k-minor transform expects trailing k axes {kg}; got {x.shape}")
-        if mathdx:
-            y = _rows_kfft_call(KFFT_KMINOR_TARGET, x.reshape(-1, nk), kg,
-                                forward=kind == "fftn", scale=scale)
-            return y.reshape(x.shape)
-        if _uses_kdft(kg, backend):                        # the GEMM reads k where it sits
+        _check_kminor_axes(x, kg)
+        if _uses_kdft(kg, backend):
             return _kdft(x, kg, kind, kminor=True) * scale
-        lead = x.reshape(-1, nk).T                        # the transform is k-leading
-        return (_kfft(lead, kg, kind, backend) * scale).T.reshape(x.shape)
+        return (_kfft(x.reshape(-1, nk).T, kg, kind, backend) * scale).T.reshape(x.shape)
     return _kminor
 
 
@@ -2602,31 +2087,14 @@ def plane_resident_bytes(nb: int, nc: int) -> int:
     return 16 * nb * (nc | 1) + 5 * nb + 8 + 16
 
 
+def _check_plane_c128(F) -> None:
+    if jnp.dtype(F.dtype) != jnp.dtype(jnp.complex128):
+        raise TypeError(f"GATE plane-fft-dtype: got F {F.dtype}; want complex128 (mode 10 and "
+                        "its XLA route keep one contract; the kernel is fp64); fix: pass complex128")
+
+
 def make_plane_fft_gather(mesh: Mesh, plane_from_col, n_col: int, plane_shape) -> Callable:
-    """Rank-local ``fn(F) -> Y``: the route-G plane transform read straight from the cylinder.
-
-    ``F (..., n_col)`` c128 holds the occupied cells of an ``(n_b, n_c)``
-    plane; ``plane_from_col (n_b·n_c,)`` (host, static) is each cell's column,
-    ``n_col`` on an empty one.  ``Y (..., n_b, n_c)`` is::
-
-        Y[..., k_b, k_c] = Σ_{b,c} plane[..., b, c] e^{-2πi (b k_b/n_b + c k_c/n_c)},
-        plane = take(F, plane_from_col, axis=-1, mode='fill').reshape(..., n_b, n_c)
-
-    i.e. ``fftn(plane, axes=(-2, -1), norm='backward')``.  ``fn(F, start,
-    size)`` transforms the slab ``F[:, start:start+size]`` of ``F (A, S, ...,
-    n_col)`` in place (``start`` traced, clamped as ``lax.dynamic_slice``
-    clamps; ``size`` static) and returns ``(A, size, ..., n_b, n_c)``.  CUDA: nvidia-mathdx
-    mode 10, which never writes the zero plane: the row FFTs run on the
-    occupied rows only and gather their cells on load, the column FFTs read
-    dead rows as zero, and the plane is stored once.  A plane mode 10 cannot
-    serve (an axis with no thread-FFT split, :func:`plane_fft_split`, or a
-    plane above the device's opt-in shared memory) takes the XLA route
-    (static-run concatenate + cuFFT 2-D), decided here once and announced.
-    ROCM: the port of mode 10 (``cpp/kdft/plane_gather_ffi.cc``, the same splits, factor lines
-    the kdft direct DFT) where :func:`kdft_plane_fft_refusal` is empty, else the XLA route.
-    Elsewhere the XLA route.  The returned function's ``route`` attribute names
-    the one taken (``'mathdx'``, ``'kdft'`` or ``'xla'``).
-    """
+    """Rank-local ``fn(F[, start, size]) -> Y``: route-G 2-D plane FFT gathered from cylinder ``F``."""
     nb, nc = (int(v) for v in plane_shape)
     n_col = int(n_col)
     pfc = np.asarray(plane_from_col, dtype=np.int64).reshape(-1)
@@ -2637,24 +2105,18 @@ def make_plane_fft_gather(mesh: Mesh, plane_from_col, n_col: int, plane_shape) -
                          f"empty); got [{int(pfc.min())}, {int(pfc.max())}]")
     runs = _plane_runs(pfc, n_col)
 
-    def _check_c128(F):
-        if jnp.dtype(F.dtype) != jnp.dtype(jnp.complex128):
-            raise TypeError(f"GATE plane-fft-dtype: got F {F.dtype}; want complex128 (mode 10 and "
-                            "its XLA route keep one contract; the kernel is fp64); fix: pass complex128")
-
     def _xla(F, start=None, size=None):
-        _check_c128(F)
+        _check_plane_c128(F)
         if start is not None:
             F = jax.lax.dynamic_slice_in_dim(F, start, int(size), axis=1)
         z = lambda n: jnp.zeros(F.shape[:-1] + (n,), F.dtype)
         st = jnp.concatenate([F[..., a:e] if a >= 0 else z(e) for a, e in runs], axis=-1)
-        from common.fft_helpers import local_fftn3     # see the import-cycle note
+        from common.fft_helpers import local_fftn3
         return local_fftn3(st.reshape(F.shape[:-1] + (nb, nc)), axes=(-2, -1), norm="backward")
 
     _xla.route = "xla"
     if kconv_backend(mesh) != "mathdx":
-        occ = (pfc < n_col).reshape(nb, nc)
-        n_rows = int(occ.any(axis=1).sum())
+        n_rows = int((pfc < n_col).reshape(nb, nc).any(axis=1).sum())
         target = rocm_plane_fft_target(mesh, nb, nc, n_rows)
         return _xla if target is None else _kdft_plane_fft_fn(target, pfc, n_col, nb, nc)
     from ffi.gate import announce_once
@@ -2677,12 +2139,12 @@ def make_plane_fft_gather(mesh: Mesh, plane_from_col, n_col: int, plane_shape) -
     announce_once(("plane_fft", nb, nc),
                   f"[plane_fft] plane ({nb},{nc}): mathdx mode 10, splits {sb} x {sc}, "
                   f"{rows.size} of {nb} rows occupied", scope="rank0")
-    _mathdx = _plane_gather_call(PLANE_FFT_GATHER_TARGET, attrs, n_col, nb, nc, gidx, rows)
-    _mathdx.route = "mathdx"
-    return _mathdx
+    fn = _plane_gather_call(PLANE_FFT_GATHER_TARGET, attrs, n_col, nb, nc, gidx, rows)
+    fn.route = "mathdx"
+    return fn
+
 
 def _plane_gather_tables(pfc: np.ndarray, n_col: int, nb: int, nc: int):
-    """Mode 10's static row tables: the occupied rows and each of their cells' cylinder column (-1 empty)."""
     occ = (pfc < n_col).reshape(nb, nc)
     rows = np.flatnonzero(occ.any(axis=1)).astype(np.int32)
     gidx = np.where(occ[rows], pfc.reshape(nb, nc)[rows], -1).astype(np.int32)
@@ -2690,11 +2152,8 @@ def _plane_gather_tables(pfc: np.ndarray, n_col: int, nb: int, nc: int):
 
 
 def _plane_gather_call(target, attrs, n_col, nb, nc, gidx, rows) -> Callable:
-    """The mode-10 call shared by both legs: ``fn(F[, start, size])`` with the slab contract."""
     def call(F, start=None, size=None):
-        if jnp.dtype(F.dtype) != jnp.dtype(jnp.complex128):
-            raise TypeError(f"GATE plane-fft-dtype: got F {F.dtype}; want complex128 (mode 10 and "
-                            "its XLA route keep one contract; the kernel is fp64); fix: pass complex128")
+        _check_plane_c128(F)
         if int(F.shape[-1]) != n_col:
             raise ValueError(f"plane FFT expects F (..., n_col={n_col}); got {F.shape}")
         lead = F.shape[:-1]
@@ -2710,7 +2169,6 @@ def _plane_gather_call(target, attrs, n_col, nb, nc, gidx, rows) -> Callable:
 
 
 def _kdft_plane_fft_fn(target, pfc, n_col, nb, nc) -> Callable:
-    """The ROCM mode-10 call of :func:`make_plane_fft_gather` (the CUDA call less ``mathdx_root``)."""
     rows, gidx = _plane_gather_tables(pfc, n_col, nb, nc)
     sb, sc = plane_fft_split(nb), plane_fft_split(nc)
     attrs = dict(nb=np.int64(nb), nc=np.int64(nc), b1=np.int64(sb[0]), c1=np.int64(sc[0]),
@@ -2726,22 +2184,11 @@ def _kdft_plane_fft_fn(target, pfc, n_col, nb, nc) -> Callable:
 
 def make_kconv_klead(mesh: Mesh, kgrid, t_spec: P, w_spec: P, *,
                      norm: str | None = "ortho", mult: float = 1.0) -> KConvStored:
-    """The Σ-family k-LEADING convolution, routed by platform.
-
-    ``U = mult · fftn(ifftn(T) · ifftn(W)[:, None, :, None, :])`` for
-    ``T``/``U`` ``(nk, a, mx, b, my)`` and ``W`` ``(nk, mx, my)`` c128 (flat k
-    leading, specs in the 3-D form).  Returns :class:`KConvStored`.
-
-    CUDA: ``prep`` is the mathdx k-leading transform (``ifftn(W)`` into R space,
-    once per W) and ``apply`` the fused mathdx T·W pass, in place on T.  The XLA
-    backend: the same split in XLA ops.
-    """
+    """Sharded Σ-family k-LEADING convolution ``KConvStored(prep, apply)``."""
     kg = _check_kgrid(kgrid, kconv_backend(mesh, kgrid))
     nk = kg[0] * kg[1] * kg[2]
-    t_flat = validate_flat_spec(t_spec, "T")
-    w_flat = validate_flat_spec(w_spec, "W")
+    t_flat, w_flat = validate_flat_spec(t_spec, "T"), validate_flat_spec(w_spec, "W")
     prep_local, apply_local = _klead_locals(mesh, kg, norm, mult)
-
     prep_sm = _sharded(prep_local, mesh, (w_flat,), w_flat)
     apply_sm = _sharded(apply_local, mesh, (t_flat, w_flat), t_flat)
 
@@ -2756,56 +2203,31 @@ def make_kconv_klead(mesh: Mesh, kgrid, t_spec: P, w_spec: P, *,
         if T.ndim != 5 or int(T.shape[0]) != nk:
             raise ValueError(f"k-leading conv expects T (nk={nk}, a, mx, b, my); got {T.shape}")
         return apply_sm(T, W_prep)
-
     return KConvStored(prep=prep, apply=apply)
 
 
 def make_local_kconv_klead(mesh: Mesh, kgrid, *, norm: str | None = "ortho",
                            mult: float = 1.0) -> Callable:
-    """Rank-local k-LEADING stored-kernel convolution ``fn(T, V_R) -> U`` with the
-    kernel ALREADY in R space on every backend, for code inside a shard_map.
-
-    ``U = mult · fftn(ifftn(T) · V_R[:, None, :, None, :])`` for ``T``/``U``
-    ``(nk, a, mx, b, my)`` and ``V_R`` ``(nk, mx, my)``.  CUDA: mathdx mode 2, the
-    Σ τ pass of :func:`make_kconv_klead`, in place on T. CPU: the same FFTW
-    chunk engine as gw_conv with the stored kernel directly, with bounded
-    per-thread scratch. The BSE W term holds its T k-leading so that the encode and
-    decode are batched ZGEMMs with no T-sized transpose, and calls this factory.
-    """
-    kg = _check_kgrid(kgrid, kconv_backend(mesh, kgrid))
+    """Rank-local k-LEADING stored-kernel convolution ``fn(T, V_R) -> U`` (``V_R`` in R space)."""
+    backend = kconv_backend(mesh, kgrid)
+    kg = _check_kgrid(kgrid, backend)
     nk = kg[0] * kg[1] * kg[2]
     scale = ffi_fft_scale("ifftn", norm, nk) * ffi_fft_scale("fftn", norm, nk) * float(mult)
-    if kconv_backend(mesh, kgrid) == "mathdx":
-        _require_target(KCONV_KLEAD_TARGET, "CUDA")
-        attrs = dict(nkx=np.int64(kg[0]), nky=np.int64(kg[1]), nkz=np.int64(kg[2]),
-                     scale=np.float64(scale))
-
-        def _mathdx(t, v_r):
-            return jax.ffi.ffi_call(
-                KCONV_KLEAD_TARGET, jax.ShapeDtypeStruct(t.shape, t.dtype),
-                input_output_aliases={0: 0})(t, v_r, **attrs, **_mathdx_common())
-        return _mathdx
-
-    target = rocm_klead_target(mesh, kg, "kconv_klead")
-    if target is not None:
-        def _kdft(t, v_r):
-            _check_complex(t, v_r)
-            return _kdft_rows_call(target, t, kg, forward=True, scale=scale, v=v_r)
-        return _kdft
-
-    backend = kconv_backend(mesh, kgrid)
-
     if backend == "plan":
         _require_target(HOST_KCONV_KLEAD_TARGET, "cpu")
-        attrs = dict(nkx=np.int64(kg[0]), nky=np.int64(kg[1]), nkz=np.int64(kg[2]),
-                     scale=np.float64(scale))
+        target, build_attrs = HOST_KCONV_KLEAD_TARGET, {}
+    else:
+        target, build_attrs = _resolve_rows_target(
+            mesh, kg, backend=backend, cuda_target=KCONV_KLEAD_TARGET, rocm_factory="kconv_klead")
+    if target is not None:
+        attrs = _kgrid_attrs(kg, scale=np.float64(scale), **build_attrs)
 
-        def _host_klead_stored(t, v_r):
-            _check_complex(t, v_r)
-            return jax.ffi.ffi_call(
-                HOST_KCONV_KLEAD_TARGET, jax.ShapeDtypeStruct(t.shape, t.dtype),
-                input_output_aliases={0: 0})(t, v_r, **attrs)
-        return _host_klead_stored
+        def _native(t, v_r):
+            if backend != "mathdx":
+                _check_complex(t, v_r)
+            return jax.ffi.ffi_call(target, jax.ShapeDtypeStruct(t.shape, t.dtype),
+                                    input_output_aliases={0: 0})(t, v_r, **attrs)
+        return _native
 
     def _xla(t, v_r):
         t_r = _kfft(t, kg, "ifftn", backend) * scale
@@ -2814,17 +2236,10 @@ def make_local_kconv_klead(mesh: Mesh, kgrid, *, norm: str | None = "ortho",
 
 
 def klead_outer_refusal(mesh: Mesh, kgrid, optin: int | None = None) -> str | None:
-    """``None`` when :func:`make_local_kconv_klead_outer` serves this mesh and grid, else why not.
-
-    CUDA needs the handler in the loaded library and the load's 64-column k-box bank,
-    ``64·16·((nx·ny·(nz|1))|1)`` B, within the opt-in shared memory per block (the handler's
-    GATE mathdx-kconv-outer-tile; ``optin`` defaults to the device's attribute).  ROCM needs the
-    kdft outer handler and :func:`kdft_outer_refusal`'s grid (:func:`rocm_outer_refusal`).  Any
-    other XLA-backend mesh, and every mesh inside :func:`xla_reference`, is always served.  Callers that get a reason keep the unfused encode +
-    :func:`make_local_kconv_klead` chain and say so.
-    """
-    kg = _check_kgrid(kgrid, kconv_backend(mesh, kgrid))
-    if kconv_backend(mesh, kgrid) != "mathdx":
+    """``None`` when :func:`make_local_kconv_klead_outer` serves this mesh and grid, else refusal reason."""
+    backend = kconv_backend(mesh, kgrid)
+    kg = _check_kgrid(kgrid, backend)
+    if backend != "mathdx":
         return rocm_outer_refusal(mesh, kg, "kconv_klead_outer") or None
     from ffi.common import ffi_loader
     ok, why = ffi_loader.probe_target(KCONV_KLEAD_OUTER_TARGET, "CUDA")
@@ -2841,74 +2256,45 @@ def klead_outer_refusal(mesh: Mesh, kgrid, optin: int | None = None) -> str | No
 
 def make_local_kconv_klead_outer(mesh: Mesh, kgrid, *, norm: str | None = "ortho",
                                  mult: float = 1.0) -> Callable:
-    """Rank-local ``fn(L, R, V_R, conj_r=False) -> U``: :func:`make_local_kconv_klead` of ``T = Σ_K L R``.
-
-    ``U = mult · fftn(ifftn(T) · V_R)`` with ``T[k,a,x,b,y] = Σ_K L[k,a,x,K] R[k,K,b,y]`` for
-    ``L`` ``(nk, a, mx, K)``, ``R`` ``(nk, K, b, my)``, ``V_R`` ``(mx, my, nk)`` k-MINOR -- the
-    W_R tile as the BSE builds it, so no transpose is made -- and ``U`` ``(nk, a, mx, b, my)``.  CUDA: the
-    outer-product load (``kconv_outer_cuda_ffi.cc``) forms T in shared memory on the fp64
-    tensor cores and never stores it; the transforms, the kernel multiply and the scaled store
-    are mathdx mode 2's.  Its K sum reproduces XLA's batched ZGEMM of the same contraction bit
-    for bit (A100), so U equals ``make_local_kconv_klead(einsum(L, R), moveaxis(V_R, -1, 0))``.
-    ROCM: the port (``cpp/kdft/kconv_outer_rocm_ffi.cc``) on the k-box stage, the K sum on the FP64
-    FMA pipe (round-off class against the XLA chain; gate 1e-12), K unpadded.  ``conj_r`` (static)
-    reads ``conj(R)`` instead (the BSE right leg is a conjugated wavefunction; reading it from
-    the wavefunction avoids a conjugated copy, bit for bit the explicit ``conj``).  K is zero-padded
-    to a multiple of 4 (the m8n8k4 chunk; exact).  The XLA backend: that composition in XLA.
-    Check :func:`klead_outer_refusal` first.
-    """
-    kg = _check_kgrid(kgrid, kconv_backend(mesh, kgrid))
+    """Rank-local ``fn(L, R, V_R, conj_r=False) -> U``: :func:`make_local_kconv_klead` of ``T = Σ_K L R``."""
+    backend = kconv_backend(mesh, kgrid)
+    kg = _check_kgrid(kgrid, backend)
     nk = kg[0] * kg[1] * kg[2]
     scale = ffi_fft_scale("ifftn", norm, nk) * ffi_fft_scale("fftn", norm, nk) * float(mult)
-    if kconv_backend(mesh, kgrid) == "mathdx":
-        target = KCONV_KLEAD_OUTER_TARGET
-        _require_target(target, "CUDA")
-        attrs = dict(nkx=np.int64(kg[0]), nky=np.int64(kg[1]), nkz=np.int64(kg[2]),
-                     scale=np.float64(scale))
+    if backend == "mathdx":
+        _require_target(KCONV_KLEAD_OUTER_TARGET, "CUDA")
+        native_target, build_attrs, is_cuda = KCONV_KLEAD_OUTER_TARGET, _mathdx_common(), True
+    else:
+        native_target = rocm_outer_target(mesh, kg, "kconv_klead_outer")
+        build_attrs, is_cuda = dict(cubin_dir=cubin_cache_dir()), False
+    if native_target is not None:
+        attrs = _kgrid_attrs(kg, scale=np.float64(scale), **build_attrs)
 
-        def _mathdx(l, r, v_r, conj_r=False):
+        def _native(l, r, v_r, conj_r=False):
+            if not is_cuda:
+                _check_complex(l, r)
+                _check_vr_dtype(v_r, "kconv_klead_outer")
             shape = (l.shape[0], l.shape[1], l.shape[2], r.shape[2], r.shape[3])
-            pad = -l.shape[3] % 4
-            if pad:
-                l = jnp.pad(l, ((0, 0), (0, 0), (0, 0), (0, pad)))
-                r = jnp.pad(r, ((0, 0), (0, pad), (0, 0), (0, 0)))
-            return jax.ffi.ffi_call(target, jax.ShapeDtypeStruct(shape, l.dtype))(
-                l, r, v_r, conj_r=np.int64(bool(conj_r)), **attrs, **_mathdx_common())
-        return _mathdx
-    target = rocm_outer_target(mesh, kg, "kconv_klead_outer")
-    if target is not None:
-        attrs = dict(nkx=np.int64(kg[0]), nky=np.int64(kg[1]), nkz=np.int64(kg[2]),
-                     scale=np.float64(scale), cubin_dir=cubin_cache_dir())
-
-        def _kdft(l, r, v_r, conj_r=False):
-            _check_complex(l, r)
-            if jnp.dtype(v_r.dtype) not in (jnp.dtype(jnp.complex128), jnp.dtype(jnp.float64)):
-                raise TypeError(f"kconv_klead_outer expects V_R complex128 or float64, got {v_r.dtype}")
-            shape = (l.shape[0], l.shape[1], l.shape[2], r.shape[2], r.shape[3])
-            return jax.ffi.ffi_call(target, jax.ShapeDtypeStruct(shape, l.dtype))(
+            if is_cuda:
+                pad = -l.shape[3] % 4
+                if pad:
+                    l = jnp.pad(l, ((0, 0), (0, 0), (0, 0), (0, pad)))
+                    r = jnp.pad(r, ((0, 0), (0, pad), (0, 0), (0, 0)))
+            return jax.ffi.ffi_call(native_target, jax.ShapeDtypeStruct(shape, l.dtype))(
                 l, r, v_r, conj_r=np.int64(bool(conj_r)), **attrs)
-        return _kdft
+        return _native
     apply = make_local_kconv_klead(mesh, kg, norm=norm, mult=mult)
-    xla_kconv = kconv_backend(mesh, kg) == "xla"
 
     def _xla(l, r, v_r, conj_r=False):
         vr = jnp.moveaxis(v_r, -1, 0)
-        if not xla_kconv and not jnp.iscomplexobj(vr):
+        if backend != "xla" and not jnp.iscomplexobj(vr):
             vr = vr.astype(l.dtype)
         return apply(jnp.einsum("kaxK,kKby->kaxby", l, jnp.conj(r) if conj_r else r), vr)
     return _xla
 
 
 def klead_outer_decode_refusal(mesh: Mesh, kgrid, n_c: int, optin: int | None = None) -> str | None:
-    """``None`` when :func:`make_local_kconv_klead_outer_decode` serves this mesh, grid and band count.
-
-    CUDA needs :func:`klead_outer_refusal`'s conditions, the decode handler, the ping-pong's two
-    banks, ``2·64·16·RS`` B, within the opt-in shared memory (the handler stages the V tile beside
-    them when that fits too, else its Mid reads V from L2), and the per-lane accumulator
-    ``ceil(nk/16)·ceil(n_c/8) <= 8`` m8n8 blocks (the handler's GATE mathdx-kconv-outer-decode-tile).
-    ROCM: the kdft decode handler and :func:`kdft_outer_decode_refusal`.  Any other XLA-backend mesh is
-    always served.  Callers that get a reason keep the outer conv + XLA decode.
-    """
+    """``None`` when :func:`make_local_kconv_klead_outer_decode` serves this mesh, grid and ``n_c``."""
     why = klead_outer_refusal(mesh, kgrid, optin)
     if why is not None:
         return why
@@ -2930,6 +2316,18 @@ def klead_outer_decode_refusal(mesh: Mesh, kgrid, n_c: int, optin: int | None = 
     return None
 
 
+def _outer_decode_xla(outer, l, r, v_r, pc, conj_r):
+    if l.ndim == 5 or r.ndim == 5:
+        bt = max(l.shape[0] if l.ndim == 5 else 1, r.shape[0] if r.ndim == 5 else 1)
+
+        def _step(_, i):
+            li = l[i] if l.ndim == 5 else l
+            ri = r[i] if r.ndim == 5 else r
+            return None, jnp.einsum("kctM,ktMsN->kcsN", jnp.conj(pc), outer(li, ri, v_r, conj_r=conj_r))
+        return jax.lax.scan(_step, None, jnp.arange(bt), unroll=1)[1]
+    return jnp.einsum("kctM,ktMsN->kcsN", jnp.conj(pc), outer(l, r, v_r, conj_r=conj_r))
+
+
 # Kernel lessons: the BSE W term's outer-product load and fused decode (numbers: sandbox claim ids).
 # Over plain JAX: one-trial matvec 9.76 -> 4.8 ms against the XLA encode and decode ZGEMMs around
 #   mode 2 (2.0x; 2844, 2874); CrI3 8x8 SOC Haydock step 55.0 -> 13.6 ms with the layout fixes
@@ -2948,109 +2346,43 @@ def klead_outer_decode_refusal(mesh: Mesh, kgrid, n_c: int, optin: int | None = 
 #   58%; 2874).  DMMA and named barriers are CUDA-only; the ROCm port (kconv_outer_rocm_ffi.cc)
 #   keeps the load, the items and the decode's slots on the FMA pipe with one block-wide group.
 def make_local_kconv_klead_outer_decode(mesh: Mesh, kgrid, *, norm: str | None = "ortho") -> tuple:
-    """Rank-local ``(prep, apply)``: :func:`make_local_kconv_klead_outer` with the BSE decode's first
-    contraction fused into its store, so U never reaches HBM.
-
-    ``prep(Pc)`` tiles ``Pc`` (nk, n_c, a, mx) once per matvec (``ψ^X_c``); ``apply(L, R, V_R, Pc_t,
-    conj_r=False)`` returns ``A[k,c,b,y] = Σ_{a,x} conj(Pc[k,c,a,x]) U[k,a,x,b,y]`` (nk, n_c, b, my), with
-    ``U`` the outer conv of ``(L, R, V_R, conj_r)`` -- ``bse_stack_matvec._decode_tm``, the decode's (t, μ) contraction,
-    whose (s, ν) contraction stays the caller's einsum.  CUDA (``kconv_outer_cuda_ffi.cc``): one resident
-    block per SM, two 8-warp groups ping-ponging on two banks; the (phase, item) tiles go round robin
-    so a wave shares one x window in L2, and the tile completing an item sums its partials in phase
-    order (deterministic).  ``L`` and ``R`` are
-    tiled into fragment order per call (K zero-padded to a multiple of 4, μ and ν to 8).  ROCM
-    (``cpp/kdft/kconv_outer_rocm_ffi.cc``): the CUDA decode's items, phases, slots and counter on
-    one block-wide group, the (t, μ) sum in per-thread FMA accumulators; ``prep`` is the identity.
-    The XLA backend: the outer conv and the einsum in XLA.
-    Check :func:`klead_outer_decode_refusal` first.
-    """
-    kg = _check_kgrid(kgrid, kconv_backend(mesh, kgrid))
+    """Rank-local ``(prep, apply)``: outer-product load with BSE ``(t, μ)`` decode fused in store."""
+    backend = kconv_backend(mesh, kgrid)
+    kg = _check_kgrid(kgrid, backend)
     nk = kg[0] * kg[1] * kg[2]
-    if rocm_outer_refusal(mesh, kg, "kconv_klead_outer_decode", 1) == "":   # n_c is checked per call
-        scale = ffi_fft_scale("ifftn", norm, nk) * ffi_fft_scale("fftn", norm, nk)
-        attrs = dict(nkx=np.int64(kg[0]), nky=np.int64(kg[1]), nkz=np.int64(kg[2]), scale=np.float64(scale),
-                     cubin_dir=cubin_cache_dir())
+    scale = ffi_fft_scale("ifftn", norm, nk) * ffi_fft_scale("fftn", norm, nk)
+    if backend != "mathdx":
+        rocm_ok = rocm_outer_refusal(mesh, kg, "kconv_klead_outer_decode", 1) == ""
+        attrs = _kgrid_attrs(kg, scale=np.float64(scale), cubin_dir=cubin_cache_dir()) if rocm_ok else None
+        outer = None if rocm_ok else make_local_kconv_klead_outer(mesh, kg, norm=norm)
 
-        def _prep_kdft(pc):                     # Pc (nk, c, a, mx) as the BSE holds it: no tiling
-            return pc
+        def _apply_non_cuda(l, r, v_r, pc, conj_r=False, *, l_tiled=False, r_tiled=False):
+            l, r = (l[0] if l_tiled else l), (r[0] if r_tiled else r)
+            if rocm_ok:
+                _check_complex(l, r, pc)
+                _check_vr_dtype(v_r, "kconv_klead_outer_decode")
+                target = rocm_outer_target(mesh, kg, "kconv_klead_outer_decode", int(pc.shape[1]))
+                if target is not None:
+                    batched = l.ndim == 5 or r.ndim == 5
+                    if batched:
+                        bt = max(l.shape[0] if l.ndim == 5 else 1, r.shape[0] if r.ndim == 5 else 1)
+                        out_shape = (bt, l.shape[1 if l.ndim == 5 else 0], pc.shape[1], r.shape[-2], r.shape[-1])
+                    else:
+                        out_shape = (l.shape[0], pc.shape[1], r.shape[2], r.shape[3])
+                    return jax.ffi.ffi_call(target, jax.ShapeDtypeStruct(out_shape, l.dtype))(
+                        l, r, v_r, pc, conj_r=np.int64(bool(conj_r)), **attrs)
+                return _outer_decode_xla(make_local_kconv_klead_outer(mesh, kg, norm=norm), l, r, v_r, pc, conj_r)
+            return _outer_decode_xla(outer, l, r, v_r, pc, conj_r)
 
-        def _prep_l_kdft(l):
-            return l, l.shape[-2]
+        _apply_non_cuda.prep_l = lambda l: (l, l.shape[-2])
+        _apply_non_cuda.prep_r = lambda r: (r, r.shape[-1])
+        if rocm_ok:
+            _note_rocm_target(KDFT_KCONV_KLEAD_OUTER_DECODE_TARGET)
+        return (lambda pc: pc), _apply_non_cuda
 
-        def _prep_r_kdft(r):
-            return r, r.shape[-1]
-
-        def _apply_kdft(l, r, v_r, pc, conj_r=False, *, l_tiled=False, r_tiled=False):
-            if l_tiled:
-                l = l[0]
-            if r_tiled:
-                r = r[0]
-            _check_complex(l, r, pc)
-            if jnp.dtype(v_r.dtype) not in (jnp.dtype(jnp.complex128), jnp.dtype(jnp.float64)):
-                raise TypeError(f"kconv_klead_outer_decode expects V_R complex128 or float64, got {v_r.dtype}")
-            batched = l.ndim == 5 or r.ndim == 5
-            target = rocm_outer_target(mesh, kg, "kconv_klead_outer_decode", int(pc.shape[1]))
-            if target is None:                  # announced; the caller checked the refusal first
-                outer = make_local_kconv_klead_outer(mesh, kg, norm=norm)
-                if batched:
-                    bl = l.shape[0] if l.ndim == 5 else 1
-                    br = r.shape[0] if r.ndim == 5 else 1
-                    bt = max(bl, br)
-                    def _step(_, i):
-                        li = l[i] if l.ndim == 5 else l
-                        ri = r[i] if r.ndim == 5 else r
-                        return None, jnp.einsum("kctM,ktMsN->kcsN", jnp.conj(pc), outer(li, ri, v_r, conj_r=conj_r))
-                    _, res = jax.lax.scan(_step, None, jnp.arange(bt), unroll=1)
-                    return res
-                return jnp.einsum("kctM,ktMsN->kcsN", jnp.conj(pc), outer(l, r, v_r, conj_r=conj_r))
-            if batched:
-                bt = max(l.shape[0] if l.ndim == 5 else 1, r.shape[0] if r.ndim == 5 else 1)
-                n_k = l.shape[1 if l.ndim == 5 else 0]
-                nb, my = r.shape[-2], r.shape[-1]
-                out = jax.ShapeDtypeStruct((bt, n_k, pc.shape[1], nb, my), l.dtype)
-            else:
-                out = jax.ShapeDtypeStruct((l.shape[0], pc.shape[1], r.shape[2], r.shape[3]), l.dtype)
-            return jax.ffi.ffi_call(target, out)(l, r, v_r, pc, conj_r=np.int64(bool(conj_r)), **attrs)
-        _apply_kdft.prep_l = _prep_l_kdft
-        _apply_kdft.prep_r = _prep_r_kdft
-        _note_rocm_target(KDFT_KCONV_KLEAD_OUTER_DECODE_TARGET)
-        return _prep_kdft, _apply_kdft
-    if kconv_backend(mesh, kgrid) != "mathdx":
-        outer = make_local_kconv_klead_outer(mesh, kg, norm=norm)
-
-        def _prep_xla(pc):
-            return pc
-
-        def _prep_l_xla(l):
-            return l, l.shape[-2]
-
-        def _prep_r_xla(r):
-            return r, r.shape[-1]
-
-        def _apply_xla(l, r, v_r, pc, conj_r=False, *, l_tiled=False, r_tiled=False):
-            if l_tiled:
-                l = l[0]
-            if r_tiled:
-                r = r[0]
-            if l.ndim == 5 or r.ndim == 5:
-                bl = l.shape[0] if l.ndim == 5 else 1
-                br = r.shape[0] if r.ndim == 5 else 1
-                bt = max(bl, br)
-                def _step(_, i):
-                    li = l[i] if l.ndim == 5 else l
-                    ri = r[i] if r.ndim == 5 else r
-                    return None, jnp.einsum("kctM,ktMsN->kcsN", jnp.conj(pc), outer(li, ri, v_r, conj_r=conj_r))
-                _, res = jax.lax.scan(_step, None, jnp.arange(bt), unroll=1)
-                return res
-            return jnp.einsum("kctM,ktMsN->kcsN", jnp.conj(pc), outer(l, r, v_r, conj_r=conj_r))
-        _apply_xla.prep_l = _prep_l_xla
-        _apply_xla.prep_r = _prep_r_xla
-        return _prep_xla, _apply_xla
     _require_target(KCONV_KLEAD_OUTER_TARGET, "CUDA")
     _require_target(KCONV_KLEAD_OUTER_DECODE_TARGET, "CUDA")
-    scale = ffi_fft_scale("ifftn", norm, nk) * ffi_fft_scale("fftn", norm, nk)
-    attrs = dict(nkx=np.int64(kg[0]), nky=np.int64(kg[1]), nkz=np.int64(kg[2]), scale=np.float64(scale),
-                 ksum=np.int64(0))
+    attrs = _kgrid_attrs(kg, scale=np.float64(scale), ksum=np.int64(0), **_mathdx_common())
 
     def _prep(pc):                              # (nk, c, a, mx) -> (a, nxb, nk, MB, 2, 8, 4)
         n_k, n_c, na, mx = pc.shape
@@ -3058,45 +2390,37 @@ def make_local_kconv_klead_outer_decode(mesh: Mesh, kgrid, *, norm: str | None =
         pc = jnp.pad(pc, ((0, 0), (0, 8 * mb - n_c), (0, 0), (0, 8 * nxb - mx)))
         return pc.reshape(n_k, mb, 8, na, nxb, 2, 4).transpose(3, 4, 0, 1, 5, 2, 6), n_c
 
-    def _prep_l(l):
-        # Lr ([bt,] a, nxb, nk, H, 8, 4) = L[[t,] k, a, 8 xb + g, 4h + t]
-        if l.ndim == 5:
-            bt, n_k, na, mx, kr = l.shape
-            h, nxb = -(-kr // 4), -(-mx // 8)
-            lr = jnp.pad(l, ((0, 0), (0, 0), (0, 0), (0, 8 * nxb - mx), (0, 4 * h - kr)))
-            return lr.reshape(bt, n_k, na, nxb, 8, h, 4).transpose(0, 2, 3, 1, 5, 4, 6), mx
-        n_k, na, mx, kr = l.shape
+    def _prep_l(l):                             # ([bt,] nk, a, mx, kr) -> ([bt,] a, nxb, nk, H, 8, 4)
+        bat = l.shape[:-4]
+        n_k, na, mx, kr = l.shape[-4:]
         h, nxb = -(-kr // 4), -(-mx // 8)
-        lr = jnp.pad(l, ((0, 0), (0, 0), (0, 8 * nxb - mx), (0, 4 * h - kr)))
-        return lr.reshape(n_k, na, nxb, 8, h, 4).transpose(1, 2, 0, 4, 3, 5), mx
+        lr = jnp.pad(l, ((0, 0),) * len(bat) + ((0, 0), (0, 0), (0, 8 * nxb - mx), (0, 4 * h - kr)))
+        o = len(bat)
+        perm = tuple(range(o)) + (o + 1, o + 2, o, o + 4, o + 3, o + 5)
+        return lr.reshape(*bat, n_k, na, nxb, 8, h, 4).transpose(perm), mx
 
-    def _prep_r(r):
-        # Rr ([bt,] b, nyb, nk, H, 8, 4) = R[[t,] k, 4h + t, b, 8 yb + g]
-        if r.ndim == 5:
-            bt, n_k, kr, nb, my = r.shape
-            h, nyb = -(-kr // 4), -(-my // 8)
-            rr = jnp.pad(r, ((0, 0), (0, 0), (0, 4 * h - kr), (0, 0), (0, 8 * nyb - my)))
-            return rr.reshape(bt, n_k, h, 4, nb, nyb, 8).transpose(0, 4, 5, 1, 2, 6, 3), my
-        n_k, kr, nb, my = r.shape
+    def _prep_r(r):                             # ([bt,] nk, kr, b, my) -> ([bt,] b, nyb, nk, H, 8, 4)
+        bat = r.shape[:-4]
+        n_k, kr, nb, my = r.shape[-4:]
         h, nyb = -(-kr // 4), -(-my // 8)
-        rr = jnp.pad(r, ((0, 0), (0, 4 * h - kr), (0, 0), (0, 8 * nyb - my)))
-        return rr.reshape(n_k, h, 4, nb, nyb, 8).transpose(3, 4, 0, 1, 5, 2), my
+        rr = jnp.pad(r, ((0, 0),) * len(bat) + ((0, 0), (0, 4 * h - kr), (0, 0), (0, 8 * nyb - my)))
+        o = len(bat)
+        perm = tuple(range(o)) + (o + 3, o + 4, o, o + 1, o + 5, o + 2)
+        return rr.reshape(*bat, n_k, h, 4, nb, nyb, 8).transpose(perm), my
 
     def _apply(l, r, v_r, pc_t, conj_r=False, *, l_tiled=False, r_tiled=False):
         pcr, n_c = pc_t
         lr, _ = l if l_tiled else _prep_l(l)
         rr, my = r if r_tiled else _prep_r(r)
         l_bat, r_bat = (lr.ndim == 7), (rr.ndim == 7)
-        batched = l_bat or r_bat
-        n_k = lr.shape[3 if l_bat else 2]
-        nb = rr.shape[1 if r_bat else 0]
-        if batched:
+        n_k, nb = lr.shape[3 if l_bat else 2], rr.shape[1 if r_bat else 0]
+        if l_bat or r_bat:
             bt = max(lr.shape[0] if l_bat else 1, rr.shape[0] if r_bat else 1)
             out_shape = (bt, n_k, n_c, nb, my)
         else:
             out_shape = (n_k, n_c, nb, my)
         return jax.ffi.ffi_call(KCONV_KLEAD_OUTER_DECODE_TARGET, jax.ShapeDtypeStruct(out_shape, lr.dtype))(
-            lr, rr, v_r, pcr, conj_r=np.int64(bool(conj_r)), **attrs, **_mathdx_common())
+            lr, rr, v_r, pcr, conj_r=np.int64(bool(conj_r)), **attrs)
     _apply.prep_l = _prep_l
     _apply.prep_r = _prep_r
     return _prep, _apply
@@ -3231,33 +2555,70 @@ def klead_unfold_kf(src, ns: int):
     return jnp.transpose(src.reshape(nk, w // int(ns), int(ns)), (1, 0, 2))
 
 
+def _validate_unfold_tables(mesh: Mesh, nk: int, tables, label: str, *,
+                            check_mesh: bool = True, require_green_pair: bool = False):
+    """Validate UnfoldLoadTables against ``(mesh, nk)``; return ``(ns, spin_host, mesh_shape)``."""
+    if int(tables.row.shape[0]) != nk:
+        raise ValueError(f"{label}: tables cover {tables.row.shape[0]} k, grid has {nk}")
+    if require_green_pair and (int(tables.conj_trs) != 0 or tables.spin_r is not None):
+        raise ValueError(f"{label}: a Green pair's tables use the pair-transpose rule and one spin action")
+    mesh_shape = (int(mesh.shape["x"]), int(mesh.shape["y"]))
+    if check_mesh and tuple(tables.mesh_shape) != mesh_shape:
+        raise ValueError(f"{label}: tables were cut for a {tuple(tables.mesh_shape)} mesh; "
+                         f"this mesh is {mesh_shape}")
+    spin_host = np.asarray(tables.spin)
+    return int(spin_host.shape[-1]), spin_host, mesh_shape
+
+
+def _resolve_load_tables(tables, placed_fields):
+    from symmetry_maps import DeviceLoadTables, local_unfold_load_tables
+    if placed_fields:
+        return tables._replace(**dict(zip(DeviceLoadTables._fields, placed_fields)))
+    return local_unfold_load_tables(tables)
+
+
+def _unpack_live_load(rest, has_live: bool, placed: bool, tables):
+    live, load = (rest[0], rest[1:]) if has_live else (None, rest)
+    return live, _resolve_load_tables(tables, load if placed else ())
+
+
+def _cached_sharded(mesh: Mesh, build_fn: Callable) -> Callable:
+    cache: dict = {}
+
+    def get(*key):
+        fn = cache.get(key)
+        if fn is None:
+            local_fn, in_specs, out_spec = build_fn(*key)
+            fn = cache[key] = _sharded(local_fn, mesh, in_specs, out_spec)
+        return fn
+    return get
+
+
+def _check_green_pair(Gv, Gc, Gvt, Gct, ns: int, label: str):
+    if Gv.ndim != 5 or int(Gv.shape[2]) != ns or int(Gv.shape[4]) != ns or Gc.shape != Gv.shape:
+        raise ValueError(f"{label} expects Gv = Gc (n_parent, mu, {ns}, nu, {ns}); "
+                         f"got {Gv.shape} / {Gc.shape}")
+    if (Gvt is None) != (Gct is None):
+        raise ValueError(f"{label}: pass both partners or neither")
+    conj_src = Gvt is None
+    if conj_src:
+        Gvt, Gct = Gv, Gc
+    elif Gvt.shape != Gv.shape or Gct.shape != Gv.shape:
+        raise ValueError(f"{label}: the partners must match the Greens' shape")
+    return Gvt, Gct, conj_src
+
+
 def make_kconv_klead_unfold(mesh: Mesh, kgrid, tables, *, store_rows, norm: str | None = "ortho",
                             mult: float = 1.0, w_tables=None) -> Callable:
-    """The Σ k-leading convolution read from the RAW-PARENT Green: ``fn(G, Gt, W_prep, ...) -> U``.
-
-    Supports both legacy ``W_prep`` (``w_tables=None``, R-space ``(nk, mu, nu)``) and fused
-    Mode 9->7 scalar interaction unfold (``w_tables`` given: ``W_prep`` is the q-wedge parent
-    tile ``Wp (n_w, mu, nu)`` with optional ``Wt`` and ``w_load`` — no full-k ``W_R`` is
-    materialized to HBM on CUDA!). Also supports multi-bracket rank-6 ``G``
-    ``(B, n_parent, mu, ns, nu, ns)`` -> ``U (B, len(store_rows), ns, nx, ns, nu)``,
-    sharing ``W_R`` across all ``B`` brackets in SMEM/chunk scratch.
-    """
-    from symmetry_maps import (DEVICE_LOAD_SPECS, DeviceLoadTables,
-                               apply_unfold_load_tables_local, local_unfold_load_tables)
+    """Σ k-leading convolution read from raw-parent Green: ``fn(G, Gt, W_prep, ...) -> U``."""
+    from symmetry_maps import DEVICE_LOAD_SPECS, DeviceLoadTables, apply_unfold_load_tables_local
     backend = kconv_backend(mesh, kgrid)
     kg = _check_kgrid(kgrid, backend)
     nk = kg[0] * kg[1] * kg[2]
-    if int(tables.row.shape[0]) != nk:
-        raise ValueError(f"k-leading unfold conv: tables cover {tables.row.shape[0]} k, grid has {nk}")
+    ns, spin_host, mesh_shape = _validate_unfold_tables(mesh, nk, tables, "k-leading unfold conv")
     rows, kout = _store_row_map(store_rows, nk, "k-leading unfold conv")
     n_out = int(rows.size)
-    ns = int(tables.spin.shape[-1])
-    spin_host = np.asarray(tables.spin)
     needs_partner = bool(np.any(np.asarray(tables.trs)))
-    mesh_shape = (int(mesh.shape["x"]), int(mesh.shape["y"]))
-    if tuple(tables.mesh_shape) != mesh_shape:
-        raise ValueError(f"k-leading unfold conv: tables were cut for a {tuple(tables.mesh_shape)} "
-                         f"mesh; this mesh is {mesh_shape}")
     fused_w = w_tables is not None
     w_spin_l = w_spin_r = None
     w_conj = 0
@@ -3273,153 +2634,108 @@ def make_kconv_klead_unfold(mesh: Mesh, kgrid, tables, *, store_rows, norm: str 
         w_needs_partner = bool(np.any(np.asarray(w_tables.trs))) and not w_conj
     si, sf = ffi_fft_scale("ifftn", norm, nk), ffi_fft_scale("fftn", norm, nk)
     stores_rows_in_kernel = False
+
+    def _call_m7(target, g, gt, t, v_r, block, live, extra_args, conj_attr, attrs):
+        multi_br = (g.ndim == 6)
+        if multi_br:
+            n_br, n_par, mx, _, my, _ = (int(v) for v in g.shape)
+            flat = lambda a: a.reshape(n_br, n_par, mx * ns, my * ns)
+        else:
+            n_par, mx, _, my, _ = (int(v) for v in g.shape)
+            flat = lambda a: a.reshape(n_par, mx * ns, my * ns)
+        x0, bx, xs, xn = (0, 0, 0, 0) if block is None else block
+        nx = xn * bx if bx else mx
+        out_shape = (n_br, n_out, ns, nx, ns, my) if multi_br else (n_out, ns, nx, ns, my)
+        return jax.ffi.ffi_call(target, jax.ShapeDtypeStruct(out_shape, g.dtype))(
+            flat(g), flat(gt), t.row, t.trs, t.lsrc, t.rsrc, t.mph, t.nph, t.spin,
+            jnp.asarray(kout), v_r, *extra_args, *(() if live is None else (live,)),
+            conj_src=np.int64(conj_attr), x0=np.int64(x0), bx=np.int64(bx),
+            xs=np.int64(xs), xn=np.int64(xn), **attrs)
+
     if backend == "mathdx":
         use_kf = ns <= 2 and klead_unfold_scratch_bytes(kg, ns, 1, fused_w=fused_w) == 0
         target = KCONV_KLEAD_UNFOLD_TARGET if use_kf else "lorrax_mathdx_kconv_klead_unfold_xblock"
         _require_target(target, "CUDA")
         stores_rows_in_kernel = True
         eff_scale = (si * si if fused_w else si) * sf * float(mult)
-        attrs = dict(nkx=np.int64(kg[0]), nky=np.int64(kg[1]), nkz=np.int64(kg[2]),
-                     scale=np.float64(eff_scale), **_mathdx_common())
+        attrs = _kgrid_attrs(kg, scale=np.float64(eff_scale), **_mathdx_common())
 
         def apply_tables(g, gt, v_r, t, conj_src, block, live, wt=None, tw=None):
-            multi_br = (g.ndim == 6)
-            if multi_br:
-                n_br, n_par, mx, _, my, _ = (int(v) for v in g.shape)
-                flat = lambda a: a.reshape(n_br, n_par, mx * ns, my * ns)
-            else:
-                n_par, mx, _, my, _ = (int(v) for v in g.shape)
-                flat = lambda a: a.reshape(n_par, mx * ns, my * ns)
-            x0, bx, xs, xn = (0, 0, 0, 0) if block is None else block
-            nx = xn * bx if bx else mx
-            out_shape = ((n_br, n_out, ns, nx, ns, my) if multi_br else (n_out, ns, nx, ns, my))
-            out = jax.ShapeDtypeStruct(out_shape, g.dtype)
             kf_args = (klead_unfold_kf(t.lsrc, ns), klead_unfold_kf(t.rsrc, ns)) if use_kf else ()
             if fused_w:
-                w_spin_r_dev = tw.spin if tw.spin_r is None else tw.spin_r
-                w_args = (wt, tw.row, tw.trs, tw.lsrc, tw.rsrc, tw.mph, tw.nph, tw.spin, w_spin_r_dev)
+                w_args = (wt, tw.row, tw.trs, tw.lsrc, tw.rsrc, tw.mph, tw.nph,
+                          tw.spin, tw.spin if tw.spin_r is None else tw.spin_r)
                 conj_attr = int(bool(conj_src)) | (w_conj << 1)
             else:
-                w_args = ()
-                conj_attr = int(bool(conj_src))
-            return jax.ffi.ffi_call(target, out)(
-                flat(g), flat(gt), t.row, t.trs, t.lsrc, t.rsrc, t.mph, t.nph, t.spin,
-                jnp.asarray(kout), v_r, *kf_args, *w_args, *(() if live is None else (live,)),
-                conj_src=np.int64(conj_attr),
-                x0=np.int64(x0), bx=np.int64(bx), xs=np.int64(xs), xn=np.int64(xn), **attrs)
-    elif (kbox := rocm_kbox_target(mesh, kg, "kconv_klead_unfold", ns)) is not None:
-        stores_rows_in_kernel = True
-        attrs = dict(nkx=np.int64(kg[0]), nky=np.int64(kg[1]), nkz=np.int64(kg[2]),
-                     scale=np.float64(si * sf * float(mult)), cubin_dir=cubin_cache_dir())
-        w_ifft_local = make_local_kfft_klead(mesh, kg, kind="ifftn", norm=norm) if fused_w else None
-
-        def apply_tables(g, gt, v_r, t, conj_src, block, live, wt=None, tw=None):
-            if fused_w:
-                Ow = apply_unfold_load_tables_local(
-                    v_r, wt, tw, w_spin_l, None if w_tables.spin_r is None else w_spin_r)
-                v_r = w_ifft_local(Ow.reshape(nk, int(v_r.shape[1]), int(v_r.shape[2])))
-            def _one(g1, gt1):
-                n_par, mx, _, my, _ = (int(v) for v in g1.shape)
-                x0, bx, xs, xn = (0, 0, 0, 0) if block is None else block
-                flat = lambda a: a.reshape(n_par, mx * ns, my * ns)
-                out = jax.ShapeDtypeStruct((n_out, ns, xn * bx if bx else mx, ns, my), g1.dtype)
-                return jax.ffi.ffi_call(kbox, out)(
-                    flat(g1), flat(gt1), t.row, t.trs, t.lsrc, t.rsrc, t.mph, t.nph, t.spin,
-                    jnp.asarray(kout), v_r, *(() if live is None else (live,)),
-                    conj_src=np.int64(bool(conj_src)),
-                    x0=np.int64(x0), bx=np.int64(bx), xs=np.int64(xs), xn=np.int64(xn), **attrs)
-            if g.ndim == 6:
-                return jnp.stack([_one(g[b], gt[b]) for b in range(int(g.shape[0]))], axis=0)
-            return _one(g, gt)
+                w_args, conj_attr = (), int(bool(conj_src))
+            return _call_m7(target, g, gt, t, v_r, block, live, (*kf_args, *w_args), conj_attr, attrs)
     else:
-        _, conv_local = _klead_locals(mesh, kg, norm, mult)
-        # On the host plan backend (gw_conv), conv_local transforms W itself so prep stays in k space.
-        w_prep_local = ((lambda o: o) if backend == "plan"
-                        else make_local_kfft_klead(mesh, kg, kind="ifftn", norm=norm)) if fused_w else None
+        kbox = rocm_kbox_target(mesh, kg, "kconv_klead_unfold", ns)
+        if kbox is not None:
+            stores_rows_in_kernel = True
+            attrs = _kgrid_attrs(kg, scale=np.float64(si * sf * float(mult)), cubin_dir=cubin_cache_dir())
+            w_prep_local = make_local_kfft_klead(mesh, kg, kind="ifftn", norm=norm) if fused_w else None
+        else:
+            _, conv_local = _klead_locals(mesh, kg, norm, mult)
+            w_prep_local = ((lambda o: o) if backend == "plan"
+                            else make_local_kfft_klead(mesh, kg, kind="ifftn", norm=norm)) if fused_w else None
 
         def apply_tables(g, gt, v_r, t, conj_src, block, live, wt=None, tw=None):
             if fused_w:
                 Ow = apply_unfold_load_tables_local(
                     v_r, wt, tw, w_spin_l, None if w_tables.spin_r is None else w_spin_r)
                 v_r = w_prep_local(Ow.reshape(nk, int(v_r.shape[1]), int(v_r.shape[2])))
+
             def _one(g1, gt1):
+                if kbox is not None:
+                    return _call_m7(kbox, g1, gt1, t, v_r, block, live, (), int(bool(conj_src)), attrs)
                 n_par, mx, _, my, _ = (int(v) for v in g1.shape)
                 flat = lambda a: a.reshape(n_par, mx * ns, my * ns)
-                gt1 = jnp.conj(g1) if conj_src else gt1
-                O = apply_unfold_load_tables_local(flat(g1), flat(gt1), t, spin_host)
-                U = jnp.take(conv_local(jnp.transpose(O, (0, 2, 1, 4, 3)), v_r),
-                             jnp.asarray(rows), axis=0)
+                O = apply_unfold_load_tables_local(flat(g1), flat(jnp.conj(g1) if conj_src else gt1), t, spin_host)
+                U = jnp.take(conv_local(jnp.transpose(O, (0, 2, 1, 4, 3)), v_r), jnp.asarray(rows), axis=0)
                 if block is not None:
                     idx = x_block_rows(block)
-                    keep = jnp.asarray(idx < mx)[None, None, :, None, None]
-                    U = jnp.where(keep, jnp.take(U, jnp.asarray(np.minimum(idx, mx - 1)), axis=2), 0)
+                    U = jnp.where(jnp.asarray(idx < mx)[None, None, :, None, None],
+                                  jnp.take(U, jnp.asarray(np.minimum(idx, mx - 1)), axis=2), 0)
                 if live is not None:
                     U = jnp.where(live_row_mask(live, int(U.shape[2]))[None, None, :, None, None], U, 0)
                 return U
-            if g.ndim == 6:
-                return jnp.stack([_one(g[b], gt[b]) for b in range(int(g.shape[0]))], axis=0)
-            return _one(g, gt)
+            return jnp.stack([_one(g[b], gt[b]) for b in range(int(g.shape[0]))], axis=0) if g.ndim == 6 else _one(g, gt)
 
     n_dl = len(DeviceLoadTables._fields)
 
-    def local(g, gt, v_r, *rest, conj_src=False, block=None, has_live=False,
-              placed=False, w_placed=False):
+    def local(g, gt, v_r, *rest, conj_src=False, block=None, has_live=False, placed=False, w_placed=False):
         pos = 0
-        wt = None
-        if fused_w:
-            wt = rest[pos]
-            pos += 1
-        live = None
-        if has_live:
-            live = rest[pos]
-            pos += 1
-        if placed:
-            load = rest[pos:pos + n_dl]
-            pos += n_dl
-            t = tables._replace(**dict(zip(DeviceLoadTables._fields, load)))
-        else:
-            t = local_unfold_load_tables(tables)
-        tw = None
-        if fused_w:
-            if w_placed:
-                wload = rest[pos:pos + n_dl]
-                tw = w_tables._replace(**dict(zip(DeviceLoadTables._fields, wload)))
-            else:
-                tw = local_unfold_load_tables(w_tables)
+        wt = rest[pos] if fused_w else None
+        pos += int(fused_w)
+        live = rest[pos] if has_live else None
+        pos += int(has_live)
+        t = _resolve_load_tables(tables, rest[pos:pos + n_dl] if placed else ())
+        pos += n_dl if placed else 0
+        tw = _resolve_load_tables(w_tables, rest[pos:pos + n_dl] if w_placed else ()) if fused_w else None
         return apply_tables(g, gt, v_r, t, conj_src, block, live, wt=wt, tw=tw)
 
-    sm = {}
+    def _build_sm(multi_br, conj_src, block, placed, w_placed, has_live):
+        g_spec = P(None, None, "x", None, "y", None) if multi_br else P(None, "x", None, "y", None)
+        u_spec = P(None, None, None, "x", None, "y") if multi_br else P(None, None, "x", None, "y")
+        w_spec = P(None, "x", "y")
+        in_specs = ((g_spec, g_spec, w_spec) + ((w_spec,) if fused_w else ())
+                    + ((P(None),) if has_live else ())
+                    + (DEVICE_LOAD_SPECS if placed else ())
+                    + (DEVICE_LOAD_SPECS if (fused_w and w_placed) else ()))
+        return (partial(local, conj_src=conj_src, block=block, has_live=has_live,
+                        placed=placed, w_placed=w_placed), in_specs, u_spec)
 
-    def sharded(multi_br, conj_src, block, placed, w_placed, has_live):
-        key = (multi_br, conj_src, block, placed, w_placed, has_live)
-        if key not in sm:
-            g_spec = P(None, None, "x", None, "y", None) if multi_br else P(None, "x", None, "y", None)
-            u_spec = P(None, None, None, "x", None, "y") if multi_br else P(None, None, "x", None, "y")
-            w_spec = P(None, "x", "y")
-            in_specs = ((g_spec, g_spec, w_spec)
-                        + ((w_spec,) if fused_w else ())
-                        + ((P(None),) if has_live else ())
-                        + (DEVICE_LOAD_SPECS if placed else ())
-                        + (DEVICE_LOAD_SPECS if (fused_w and w_placed) else ()))
-            sm[key] = _sharded(
-                partial(local, conj_src=conj_src, block=block, has_live=has_live,
-                        placed=placed, w_placed=w_placed),
-                mesh, in_specs, u_spec)
-        return sm[key]
+    sharded = _cached_sharded(mesh, _build_sm)
 
-    def apply(G, Gt, W_prep, *, conj_partner=False, rows=None, load=None, live=None,
-              Wt=None, w_load=None):
-        """``conj_partner``: the antiunitary partner is ``conj(G)`` (a Green of real weights),
-        read from ``G`` on the load, so no partner tile exists (``Gt`` must be ``None``)."""
+    def apply(G, Gt, W_prep, *, conj_partner=False, rows=None, load=None, live=None, Wt=None, w_load=None):
         _check_complex(G, W_prep)
         if G.ndim not in (5, 6):
-            raise ValueError(f"k-leading unfold conv expects G ([B,] n_parent, mu, {ns}, nu, {ns}); "
-                             f"got {G.shape}")
+            raise ValueError(f"k-leading unfold conv expects G ([B,] n_parent, mu, {ns}, nu, {ns}); got {G.shape}")
         multi_br = (G.ndim == 6)
-        go = 1 if multi_br else 0
+        go = int(multi_br)
         if int(G.shape[go + 2]) != ns or int(G.shape[go + 4]) != ns:
-            raise ValueError(f"k-leading unfold conv expects G ([B,] n_parent, mu, {ns}, nu, {ns}); "
-                             f"got {G.shape}")
+            raise ValueError(f"k-leading unfold conv expects G ([B,] n_parent, mu, {ns}, nu, {ns}); got {G.shape}")
         if conj_partner and Gt is not None:
             raise ValueError("k-leading unfold conv: conj_partner reads conj(G); pass Gt=None")
         if Gt is None:
@@ -3434,8 +2750,7 @@ def make_kconv_klead_unfold(mesh: Mesh, kgrid, tables, *, store_rows, norm: str 
                                  f"match G {G.shape} and n_w={w_tables.n_parent}")
             if Wt is None:
                 if w_needs_partner:
-                    raise ValueError("k-leading unfold conv (fused W): W tables use pair_transpose, "
-                                     "so Wt is required")
+                    raise ValueError("k-leading unfold conv (fused W): W tables use pair_transpose, so Wt is required")
                 Wt = W_prep
             elif Wt.shape != W_prep.shape:
                 raise ValueError(f"k-leading unfold conv (fused W): Wt {Wt.shape} != Wp {W_prep.shape}")
@@ -3446,12 +2761,10 @@ def make_kconv_klead_unfold(mesh: Mesh, kgrid, tables, *, store_rows, norm: str 
                 raise ValueError(f"k-leading unfold conv: Gt {Gt.shape} / W_prep {W_prep.shape} do not "
                                  f"match G {G.shape} and nk={nk}")
         if (int(G.shape[go]) != int(tables.n_parent)
-                or mu_g * ns != int(tables.lsrc.shape[1])
-                or nu_g * ns != int(tables.rsrc.shape[1])):
+                or mu_g * ns != int(tables.lsrc.shape[1]) or nu_g * ns != int(tables.rsrc.shape[1])):
             raise ValueError(
                 f"k-leading unfold conv: G {G.shape} does not match its tables (n_parent="
-                f"{tables.n_parent}, endpoints {tables.lsrc.shape[1]}/{tables.rsrc.shape[1]} "
-                f"merged over ns={ns})")
+                f"{tables.n_parent}, endpoints {tables.lsrc.shape[1]}/{tables.rsrc.shape[1]} merged over ns={ns})")
         if rows is not None:
             mx = mu_g // mesh_shape[0]
             x0, bx, xs, xn = rows = tuple(int(v) for v in rows)
@@ -3462,9 +2775,7 @@ def make_kconv_klead_unfold(mesh: Mesh, kgrid, tables, *, store_rows, norm: str 
                 rows = None
         return sharded(multi_br, bool(conj_partner and needs_partner), rows,
                        load is not None, w_load is not None, live is not None)(
-            G, Gt, W_prep,
-            *((Wt,) if fused_w else ()),
-            *(() if live is None else (live,)),
+            G, Gt, W_prep, *((Wt,) if fused_w else ()), *(() if live is None else (live,)),
             *(() if load is None else tuple(load)),
             *(() if (not fused_w or w_load is None) else tuple(w_load)))
     apply.stores_rows_in_kernel = stores_rows_in_kernel
@@ -3473,65 +2784,29 @@ def make_kconv_klead_unfold(mesh: Mesh, kgrid, tables, *, store_rows, norm: str 
 
 
 def _vertex_tables(vertices, ns: int, label: str) -> tuple[np.ndarray, np.ndarray]:
-    """``(perm, phase)`` monomial vertices → concatenated perm and phase-code attributes."""
     if not 1 <= len(vertices) <= 4:
         raise ValueError(f"k-conv {label}: 1..4 Lorentz vertices per side, got {len(vertices)}")
     perms = [_check_perm(perm, ns, f"{label} vertex {i}") for i, (perm, _) in enumerate(vertices)]
-    codes = [_conv_kpair_phase_codes(phase, ns, f"{label} vertex {i}")
-             for i, (_, phase) in enumerate(vertices)]
+    codes = [_conv_kpair_phase_codes(phase, ns, f"{label} vertex {i}") for i, (_, phase) in enumerate(vertices)]
     return np.concatenate(perms).astype(np.int64), np.concatenate(codes).astype(np.int64)
 
 
 def make_kconv_lorentz_unfold(mesh: Mesh, kgrid, tables, *, w_tables, left_vertices, right_vertices,
-                              store_rows, norm: str | None = "ortho",
-                              mult: float = 1.0) -> Callable:
-    """The four-current Σ convolution read from the RAW-PARENT Green and W: ``fn(G, Gt, W, Wt) -> U``.
-
-    ``U[k,a,x,b,y] = mult · fftn( Σ_ij (γ_i ifftn(Ĝ) γ_j†)[a,x,b,y] · ifftn(Ŵ)[k,x,i,y,j] )``
-
-    ``Ĝ`` is the full-k Green :func:`make_kconv_klead_unfold` reads from ``G``/``Gt``
-    and ``tables`` (the typed unfold, spin action and spin-major order on the
-    load); ``Ŵ`` the full-q interaction read the same way from its
-    irreducible-q parent tile ``W`` ``(nq_irr, mx, nA, my, nB)`` (centroid-major,
-    ``gw.greens_function_kernel.build_G_parents``'s order) and partner ``Wt``
-    through ``w_tables`` (``symmetry_maps.unfold_load_tables`` of the q plan,
-    ``trs_rule="pair_transpose"``, the endpoints' Lorentz actions as
-    ``spin``/``spin_r``).  ``left_vertices``/``right_vertices`` are the Lorentz
-    vertices ``γ_i``, ``γ_j`` as ``(perm, phase)`` monomial pairs
-    (``common.gamma_matrices.gamma_perm_phase``: ``γ[α,β] = phase[α] δ_{β,perm[α]}``).
-    One transform of the Green serves every block.  Returns ``U``
-    ``(len(store_rows), ns, mx, ns, my)`` at ``P(None,None,'x',None,'y')``, the
-    rows ``store_rows`` of the full-k result.  Neither a full-q W nor a
-    full-grid W_R exists: each tile's W columns are unfolded and transformed on
-    the kernel's load.
-
-    CUDA: nvidia-mathdx mode 8 with the second (W) load; it rounds as mode 9
-    on ``W`` then the V_R kconv call (bit for bit).  Elsewhere the service's
-    reference unfold of both operands and the XLA convolution.  ``load``/``w_load``
-    (``symmetry_maps.DeviceLoadTables`` of ``tables``/``w_tables``, or of a
-    row pass's cut of them): the tables enter as device operands, so the
-    program holds no table constants; without them the host tables are baked.
-    """
-    from symmetry_maps import (DEVICE_LOAD_SPECS, DeviceLoadTables,
-                               apply_unfold_load_tables_local, local_unfold_load_tables)
-    kg = _check_kgrid(kgrid, kconv_backend(mesh, kgrid))
+                              store_rows, norm: str | None = "ortho", mult: float = 1.0) -> Callable:
+    """Four-current Σ convolution read from raw-parent ``G`` and ``W``: ``fn(G, Gt, W, Wt) -> U``."""
+    from symmetry_maps import DEVICE_LOAD_SPECS, DeviceLoadTables, apply_unfold_load_tables_local
+    backend = kconv_backend(mesh, kgrid)
+    kg = _check_kgrid(kgrid, backend)
     nk = kg[0] * kg[1] * kg[2]
-    if int(tables.row.shape[0]) != nk or int(w_tables.row.shape[0]) != nk:
-        raise ValueError(f"k-leading lorentz conv: tables cover {tables.row.shape[0]} k and "
-                         f"{w_tables.row.shape[0]} q, grid has {nk}")
+    ns, spin_host, _ = _validate_unfold_tables(mesh, nk, tables, "k-leading lorentz conv")
+    _, w_spin_l, _ = _validate_unfold_tables(mesh, nk, w_tables, "k-leading lorentz conv")
     if int(w_tables.conj_trs):
         raise ValueError("k-leading lorentz conv: W tables must use the pair_transpose rule")
     rows, kout = _store_row_map(store_rows, nk, "k-leading lorentz conv")
     n_out = int(rows.size)
-    ns = int(tables.spin.shape[-1])
-    spin_host = np.asarray(tables.spin)
-    w_spin_l = np.asarray(w_tables.spin)
     w_spin_r = w_spin_l if w_tables.spin_r is None else np.asarray(w_tables.spin_r)
     needs_partner = bool(np.any(np.asarray(tables.trs)))
-    mesh_shape = (int(mesh.shape["x"]), int(mesh.shape["y"]))
-    if tuple(tables.mesh_shape) != mesh_shape or tuple(w_tables.mesh_shape) != mesh_shape:
-        raise ValueError(f"k-leading lorentz conv: tables were cut for a {tuple(tables.mesh_shape)} "
-                         f"/ {tuple(w_tables.mesh_shape)} mesh; this mesh is {mesh_shape}")
+    w_partner = bool(np.any(np.asarray(w_tables.trs)))
     perm_l, phase_l = _vertex_tables(left_vertices, ns, "left")
     perm_r, phase_r = _vertex_tables(right_vertices, ns, "right")
     na, nb = len(left_vertices), len(right_vertices)
@@ -3541,29 +2816,23 @@ def make_kconv_lorentz_unfold(mesh: Mesh, kgrid, tables, *, w_tables, left_verti
     si, sf = ffi_fft_scale("ifftn", norm, nk), ffi_fft_scale("fftn", norm, nk)
     n_fields = len(DeviceLoadTables._fields)
 
-    def local_tables(loads):
-        # ``loads``: this rank's slices of the placed G then W tables
-        # (DeviceLoadTables fields); without them the host tables are cut here.
-        if not loads:
-            return local_unfold_load_tables(tables), local_unfold_load_tables(w_tables)
-        return (tables._replace(**dict(zip(DeviceLoadTables._fields, loads[:n_fields]))),
-                w_tables._replace(**dict(zip(DeviceLoadTables._fields, loads[n_fields:]))))
-    if kconv_backend(mesh, kgrid) == "mathdx":
+    def _unpack(rest, has_live):
+        live, loads = (rest[0], rest[1:]) if has_live else (None, rest)
+        return (live, _resolve_load_tables(tables, loads[:n_fields]),
+                _resolve_load_tables(w_tables, loads[n_fields:]))
+
+    if backend == "mathdx":
         _require_target(KCONV_KLEAD_LORENTZ_TARGET, "CUDA")
-        attrs = dict(nkx=np.int64(kg[0]), nky=np.int64(kg[1]), nkz=np.int64(kg[2]),
-                     scale_g=np.float64(si), scale_f=np.float64(sf), mult=np.float64(mult),
-                     scale_w=np.float64(si), perm_l=perm_l, phase_l=phase_l, perm_r=perm_r,
-                     phase_r=phase_r, **_mathdx_common())
+        attrs = _kgrid_attrs(kg, scale_g=np.float64(si), scale_f=np.float64(sf), mult=np.float64(mult),
+                             scale_w=np.float64(si), perm_l=perm_l, phase_l=phase_l, perm_r=perm_r,
+                             phase_r=phase_r, **_mathdx_common())
 
         def local(g, gt, w, wt, *rest, conj_src=False, has_live=False):
-            live, loads = (rest[0], rest[1:]) if has_live else (None, rest)
-            t, tw = local_tables(loads)
+            live, t, tw = _unpack(rest, has_live)
             n_par, mx, _, my, _ = (int(d) for d in g.shape)
-            n_w = int(w.shape[0])
             flat = lambda a: a.reshape(n_par, mx * ns, my * ns)
-            wflat = lambda a: a.reshape(n_w, mx * na, my * nb)
-            out = jax.ShapeDtypeStruct((n_out, ns, mx, ns, my), g.dtype)
-            return jax.ffi.ffi_call(KCONV_KLEAD_LORENTZ_TARGET, out)(
+            wflat = lambda a: a.reshape(int(w.shape[0]), mx * na, my * nb)
+            return jax.ffi.ffi_call(KCONV_KLEAD_LORENTZ_TARGET, jax.ShapeDtypeStruct((n_out, ns, mx, ns, my), g.dtype))(
                 flat(g), flat(gt), t.row, t.trs, t.lsrc, t.rsrc, t.mph, t.nph, t.spin,
                 jnp.asarray(kout), wflat(w), wflat(wt), tw.row, tw.trs, tw.lsrc, tw.rsrc,
                 tw.mph, tw.nph, tw.spin, tw.spin_r, *(() if live is None else (live,)),
@@ -3576,55 +2845,36 @@ def make_kconv_lorentz_unfold(mesh: Mesh, kgrid, tables, *, w_tables, left_verti
         right = [(perm_r[j * ns:(j + 1) * ns], quarter[phase_r[j * ns:(j + 1) * ns]]) for j in range(nb)]
 
         def local(g, gt, w, wt, *rest, conj_src=False, has_live=False):
-            live, loads = (rest[0], rest[1:]) if has_live else (None, rest)
-            t, tw = local_tables(loads)
+            live, t, tw = _unpack(rest, has_live)
             n_par, mx, _, my, _ = (int(d) for d in g.shape)
-            n_w = int(w.shape[0])
             flat = lambda a: a.reshape(n_par, mx * ns, my * ns)
-            wflat = lambda a: a.reshape(n_w, mx * na, my * nb)
-            gt = jnp.conj(g) if conj_src else gt
-            O = apply_unfold_load_tables_local(flat(g), flat(gt), t, spin_host)
+            wflat = lambda a: a.reshape(int(w.shape[0]), mx * na, my * nb)
+            O = apply_unfold_load_tables_local(flat(g), flat(jnp.conj(g) if conj_src else gt), t, spin_host)
             green = prep_local(jnp.transpose(O, (0, 2, 1, 4, 3)))
             v_r = prep_local(apply_unfold_load_tables_local(wflat(w), wflat(wt), tw, w_spin_l, w_spin_r))
             total = jnp.zeros_like(green)
             for i, (pl, hl) in enumerate(left):
                 for j, (pr, hr) in enumerate(right):
-                    # gamma_A on the left spin axis, gamma_B^dagger on the right:
-                    # a gather and an exact quarter-turn phase each.
-                    value = (jnp.take(green, jnp.asarray(pl), axis=1)
-                             * jnp.asarray(hl).reshape(1, ns, 1, 1, 1))
-                    value = (jnp.take(value, jnp.asarray(pr), axis=3)
-                             * jnp.asarray(np.conj(hr)).reshape(1, 1, 1, ns, 1))
+                    value = jnp.take(green, jnp.asarray(pl), axis=1) * jnp.asarray(hl).reshape(1, ns, 1, 1, 1)
+                    value = jnp.take(value, jnp.asarray(pr), axis=3) * jnp.asarray(np.conj(hr)).reshape(1, 1, 1, ns, 1)
                     total = total + value * v_r[:, None, :, i, None, :, j]
             U = jnp.take(forward_local(total) * mult, jnp.asarray(rows), axis=0)
-            if live is None:
-                return U
-            return jnp.where(live_row_mask(live, mx)[None, None, :, None, None], U, 0)
+            return U if live is None else jnp.where(live_row_mask(live, mx)[None, None, :, None, None], U, 0)
 
     g_spec = P(None, "x", None, "y", None)
-    sm = {}
-
-    def sharded(c, placed, has_live):
-        if (c, placed, has_live) not in sm:
-            sm[c, placed, has_live] = _sharded(
-                partial(local, conj_src=c, has_live=has_live), mesh,
-                (g_spec, g_spec, g_spec, g_spec) + ((P(None),) if has_live else ())
-                + ((*DEVICE_LOAD_SPECS, *DEVICE_LOAD_SPECS) if placed else ()),
-                P(None, None, "x", None, "y"))
-        return sm[c, placed, has_live]
-    w_partner = bool(np.any(np.asarray(w_tables.trs)))
+    sharded = _cached_sharded(
+        mesh, lambda c, placed, has_live: (
+            partial(local, conj_src=c, has_live=has_live),
+            (g_spec, g_spec, g_spec, g_spec) + ((P(None),) if has_live else ())
+            + ((*DEVICE_LOAD_SPECS, *DEVICE_LOAD_SPECS) if placed else ()),
+            P(None, None, "x", None, "y")))
 
     def apply(G, Gt, W, Wt, *, conj_partner=False, load=None, w_load=None, live=None):
-        """``conj_partner``: as :func:`make_kconv_klead_unfold`'s.  ``Wt`` may be ``None``
-        only when no q row of ``w_tables`` is antiunitary.  ``load``/``w_load``: the
-        placed tables (both or neither).  ``live``: as :func:`make_kconv_klead_unfold`'s
-        (the Green's and W's shared left rows)."""
         if (load is None) != (w_load is None):
             raise ValueError("k-leading lorentz conv: pass both placed loads or neither")
         _check_complex(G, W)
         if G.ndim != 5 or int(G.shape[2]) != ns or int(G.shape[4]) != ns:
-            raise ValueError(f"k-leading lorentz conv expects G (n_parent, mu, {ns}, nu, {ns}); "
-                             f"got {G.shape}")
+            raise ValueError(f"k-leading lorentz conv expects G (n_parent, mu, {ns}, nu, {ns}); got {G.shape}")
         if conj_partner and Gt is not None:
             raise ValueError("k-leading lorentz conv: conj_partner reads conj(G); pass Gt=None")
         if Gt is None:
@@ -3641,13 +2891,10 @@ def make_kconv_lorentz_unfold(mesh: Mesh, kgrid, tables, *, w_tables, left_verti
                 or tuple(W.shape[1:]) != (G.shape[1], na, G.shape[3], nb)
                 or int(W.shape[0]) != int(w_tables.n_parent)):
             raise ValueError(f"k-leading lorentz conv: Gt {Gt.shape} / W {W.shape} / Wt {Wt.shape} do "
-                             f"not match G {G.shape}, ({na}, {nb}) vertices and "
-                             f"{w_tables.n_parent} q parents")
+                             f"not match G {G.shape}, ({na}, {nb}) vertices and {w_tables.n_parent} q parents")
         if (int(G.shape[0]) != int(tables.n_parent)
-                or int(G.shape[1]) * ns != int(tables.lsrc.shape[1])
-                or int(G.shape[3]) * ns != int(tables.rsrc.shape[1])
-                or int(W.shape[1]) * na != int(w_tables.lsrc.shape[1])
-                or int(W.shape[3]) * nb != int(w_tables.rsrc.shape[1])):
+                or int(G.shape[1]) * ns != int(tables.lsrc.shape[1]) or int(G.shape[3]) * ns != int(tables.rsrc.shape[1])
+                or int(W.shape[1]) * na != int(w_tables.lsrc.shape[1]) or int(W.shape[3]) * nb != int(w_tables.rsrc.shape[1])):
             raise ValueError(
                 f"k-leading lorentz conv: G {G.shape} / W {W.shape} do not match their tables "
                 f"(n_parent={tables.n_parent}, endpoints {tables.lsrc.shape[1]}/{tables.rsrc.shape[1]} "
@@ -3659,97 +2906,58 @@ def make_kconv_lorentz_unfold(mesh: Mesh, kgrid, tables, *, w_tables, left_verti
 
 
 def make_kfft_klead_unfold(mesh: Mesh, kgrid, tables, *, norm: str | None = "ortho") -> Callable:
-    """An interaction's R-space operand read from its q WEDGE: ``fn(Wp, Wt=None, load=None) -> Y``.
-
-    ``Wp`` ``(n_wedge, ml, nl)`` c128 at ``P(None,'x','y')`` holds the
-    interaction on the wedge rows (merged endpoints ``ml = mx*n_l``,
-    ``nl = my*n_r``; a scalar W has ``n_l = n_r = 1``, a Lorentz block
-    ``(mx, nA, my, nB)`` flattened); ``Wt`` is its transposed partner, needed
-    only when ``tables`` use the pair-transpose rule on antiunitary rows
-    (``tables.conj_trs = 0``).  ``tables`` are
-    ``symmetry_maps.unfold_load_tables`` of the q wedge; ``load``, when given,
-    is the same tables on the devices (``symmetry_maps.device_load_tables``),
-    read as operands so a consumer's jit holds no table constants.  Returns ``Y``
-    ``(nk, ml, nl)`` at ``P(None,'x','y')``, equal to
-    ``make_kconv_klead(...).prep`` of the full-zone interaction
-    (``unfold_isdf_operator``, then the endpoint actions): the unfold is the
-    transform's load, so the full-zone interaction is never stored.  CUDA:
-    nvidia-mathdx mode 9; ROCM: the k-box stage's mode 9 (``lorrax_kdft_kfft_klead_unfold``,
-    single or split arm, :func:`kdft_kbox_arm`) where :func:`kdft_kbox_wedge_refusal` is empty; elsewhere the service's reference
-    composition, then ``ifftn``.  ``live`` (int32 ``[2]``, replicated): the pass is padded
-    to a scan's largest pass and ``[lo, hi)`` its live left centroid rows; the rest come back zero.
-    """
-    from symmetry_maps import apply_unfold_load_tables_local, local_unfold_load_tables
-    kg = _check_kgrid(kgrid, kconv_backend(mesh, kgrid))
+    """Interaction R-space transform read from its q wedge: ``fn(Wp, Wt=None, load=None, live=None) -> Y``."""
+    from symmetry_maps import DEVICE_LOAD_SPECS, apply_unfold_load_tables_local
+    backend = kconv_backend(mesh, kgrid)
+    kg = _check_kgrid(kgrid, backend)
     nk = kg[0] * kg[1] * kg[2]
-    if int(tables.row.shape[0]) != nk:
-        raise ValueError(f"k-leading unfold fft: tables cover {tables.row.shape[0]} k, grid has {nk}")
-    spin_l = np.asarray(tables.spin)
+    n_l, spin_l, _ = _validate_unfold_tables(mesh, nk, tables, "k-leading unfold fft", check_mesh=False)
     spin_r = spin_l if tables.spin_r is None else np.asarray(tables.spin_r)
-    n_l, n_r = int(spin_l.shape[-1]), int(spin_r.shape[-1])
+    n_r = int(spin_r.shape[-1])
     conj = int(tables.conj_trs)
     needs_partner = bool(np.any(np.asarray(tables.trs))) and not conj
-    if kconv_backend(mesh, kgrid) == "mathdx":
+    if backend == "mathdx":
         _require_target(KFFT_KLEAD_UNFOLD_TARGET, "CUDA")
-        attrs = dict(nkx=np.int64(kg[0]), nky=np.int64(kg[1]), nkz=np.int64(kg[2]),
-                     scale=np.float64(ffi_fft_scale("ifftn", norm, nk)), conj_trs=np.int64(conj),
-                     **_mathdx_common())
+        native_target, build_attrs, is_rocm = KFFT_KLEAD_UNFOLD_TARGET, _mathdx_common(), False
+    else:
+        native_target = rocm_kbox_target(mesh, kg, "kfft_klead_unfold", n_l, n_r)
+        build_attrs, is_rocm = dict(cubin_dir=cubin_cache_dir()), True
+    if native_target is not None:
+        attrs = _kgrid_attrs(kg, scale=np.float64(ffi_fft_scale("ifftn", norm, nk)),
+                             conj_trs=np.int64(conj), **build_attrs)
 
         def apply_tables(w, wt, t, live):
+            if is_rocm:
+                _kbox_prebuild(mesh, 9, kg, n_l, n_r, 0, live is not None)
             out = jax.ShapeDtypeStruct((nk, int(w.shape[1]), int(w.shape[2])), w.dtype)
-            return jax.ffi.ffi_call(KFFT_KLEAD_UNFOLD_TARGET, out)(
-                w, wt, t.row, t.trs, t.lsrc, t.rsrc, t.mph, t.nph, t.spin, t.spin_r,
-                *(() if live is None else (live,)), **attrs)
-    elif (kbox := rocm_kbox_target(mesh, kg, "kfft_klead_unfold", n_l, n_r)) is not None:
-        attrs = dict(nkx=np.int64(kg[0]), nky=np.int64(kg[1]), nkz=np.int64(kg[2]),
-                     scale=np.float64(ffi_fft_scale("ifftn", norm, nk)), conj_trs=np.int64(conj),
-                     cubin_dir=cubin_cache_dir())
-
-        def apply_tables(w, wt, t, live):
-            _kbox_prebuild(mesh, 9, kg, n_l, n_r, 0, live is not None)
-            out = jax.ShapeDtypeStruct((nk, int(w.shape[1]), int(w.shape[2])), w.dtype)
-            return jax.ffi.ffi_call(kbox, out)(
+            return jax.ffi.ffi_call(native_target, out)(
                 w, wt, t.row, t.trs, t.lsrc, t.rsrc, t.mph, t.nph, t.spin, t.spin_r,
                 *(() if live is None else (live,)), **attrs)
     else:
-        # The plan backend's gw_conv apply transforms W itself, so its prep stays in k space.
-        prep_local = ((lambda o: o) if kconv_backend(mesh, kgrid) == "plan"
-                      else make_local_kfft_klead(mesh, kg, kind="ifftn", norm=norm))
+        prep_local = (lambda o: o) if backend == "plan" else make_local_kfft_klead(mesh, kg, kind="ifftn", norm=norm)
 
         def apply_tables(w, wt, t, live):
-            O = apply_unfold_load_tables_local(w, wt, t, spin_l,
-                                               None if tables.spin_r is None else spin_r)
+            O = apply_unfold_load_tables_local(w, wt, t, spin_l, None if tables.spin_r is None else spin_r)
             Y = prep_local(O.reshape(nk, int(w.shape[1]), int(w.shape[2])))
-            if live is None:
-                return Y
-            return jnp.where(live_row_mask(live, int(w.shape[1]) // n_l, n_l)[None, :, None], Y, 0)
+            return Y if live is None else jnp.where(live_row_mask(live, int(w.shape[1]) // n_l, n_l)[None, :, None], Y, 0)
 
     def local(w, wt, *rest, has_live=False, placed=False):
-        live, load = (rest[0], rest[1:]) if has_live else (None, rest)
-        t = (tables._replace(**dict(zip(DeviceLoadTables._fields, load))) if placed
-             else local_unfold_load_tables(tables))
+        live, t = _unpack_live_load(rest, has_live, placed, tables)
         return apply_tables(w, wt, t, live)
 
-    from symmetry_maps import DEVICE_LOAD_SPECS, DeviceLoadTables
     spec = P(None, "x", "y")
-    sm = {}
-
-    def sharded(placed, has_live):
-        if (placed, has_live) not in sm:
-            sm[placed, has_live] = _sharded(
-                partial(local, has_live=has_live, placed=placed), mesh,
-                (spec, spec) + ((P(None),) if has_live else ()) + (DEVICE_LOAD_SPECS if placed else ()),
-                spec)
-        return sm[placed, has_live]
+    sharded = _cached_sharded(
+        mesh, lambda placed, has_live: (
+            partial(local, has_live=has_live, placed=placed),
+            (spec, spec) + ((P(None),) if has_live else ()) + (DEVICE_LOAD_SPECS if placed else ()),
+            spec))
 
     def fn(Wp, Wt=None, load=None, live=None):
         _check_complex(Wp)
         if Wp.ndim != 3 or int(Wp.shape[1]) % n_l or int(Wp.shape[2]) % n_r:
-            raise ValueError(f"k-leading unfold fft expects Wp (n_wedge, mx*{n_l}, my*{n_r}); "
-                             f"got {Wp.shape}")
+            raise ValueError(f"k-leading unfold fft expects Wp (n_wedge, mx*{n_l}, my*{n_r}); got {Wp.shape}")
         if int(Wp.shape[0]) != int(tables.n_parent):
-            raise ValueError(f"k-leading unfold fft: Wp has {Wp.shape[0]} wedge rows, the "
-                             f"tables {tables.n_parent}")
+            raise ValueError(f"k-leading unfold fft: Wp has {Wp.shape[0]} wedge rows, the tables {tables.n_parent}")
         if Wt is None:
             if needs_partner:
                 raise ValueError("k-leading unfold fft: the tables read the transposed partner on "
@@ -3761,196 +2969,164 @@ def make_kfft_klead_unfold(mesh: Mesh, kgrid, tables, *, norm: str | None = "ort
 
 
 def chi_unfold_scratch_bytes(kgrid, ns: int, tile_bytes: int, optin: int | None = None) -> int:
-    """Per-rank bytes mode 11 draws from XLA's scratch allocator at run time.
-
-    The split arm (a pair's ``2 ns^2`` columns do not fit the opt-in shared memory)
-    chunks its pairs through a ``(N_k, chunk·2ns²)``
-    intermediate bounded by ``scratch_bytes``. The default is at most 1 GiB
-    or one local parent-Green tile, whichever is smaller, and at least one
-    pair's full-k transform. Pair chunks own disjoint output entries; their
-    size changes neither the transforms nor the accumulation order. The single pass draws none. A runtime
-    allocation: compiled ``memory_analysis()`` does not count it, so callers price it.
-    """
+    """Per-rank runtime scratch bytes for CUDA mode 11 (0 on single arm)."""
     nx, ny, nz = (int(v) for v in kgrid)
     have = _optin_smem_bytes() if optin is None else int(optin)
     grp = 2 * int(ns) * int(ns)
-    single = have is not None and grp * (((nx * ny * (nz | 1)) | 1) * 16) <= have
-    per_pair = nx * ny * nz * grp * 16
-    return 0 if single else max(per_pair, min(int(tile_bytes), 1 << 30))
+    if have is not None and grp * (((nx * ny * (nz | 1)) | 1) * 16) <= have:
+        return 0
+    return max(nx * ny * nz * grp * 16, min(int(tile_bytes), 1 << 30))
 
 
 def klead_unfold_scratch_bytes(kgrid, ns: int, pairs: int, optin: int | None = None,
                                *, fused_w: bool = False) -> int:
-    """Per-rank bytes one mode-7 call (:func:`make_kconv_klead_unfold`) draws from XLA's
-    scratch allocator at run time, for ``pairs`` stored (μ, ν) pairs of the whole spin group.
-
-    With ``fused_w=True`` (Mode 9->7 scalar W unfold), the single arm reserves an extra
-    column per pair in SMEM (``ns² + 1``) and split arms include the chunk's scalar ``W_R``
-    (``16·N_k`` B/pair) inside the same 1 GiB cap.
-    """
+    """Per-rank runtime scratch bytes for CUDA mode 7 (0 on single arm)."""
     nx, ny, nz = (int(v) for v in kgrid)
     have = _optin_smem_bytes() if optin is None else int(optin)
     grp = int(ns) * int(ns)
-    grp_cols = grp + (1 if fused_w else 0)
-    rs = ((nx * ny * (nz | 1)) | 1) * 16                 # one padded column, bytes
-    if have is not None and grp_cols * rs <= have and (fused_w or grp > 1 or 4 * grp * rs <= have):
+    rs = ((nx * ny * (nz | 1)) | 1) * 16
+    if have is not None and (grp + int(fused_w)) * rs <= have and (fused_w or grp > 1 or 4 * grp * rs <= have):
         return 0
     nk = nx * ny * nz
-    per_pair = nk * grp * 16 + (nk * 16 if fused_w else 0)
+    per_pair = nk * (grp + int(fused_w)) * 16
     if not fused_w and have is not None and int(ns) == 2 and rs <= have:     # arm 2: m7s
-        pr = ((ny * (nz | 1)) | 1) * 16                    # one padded (ky, kz) plane, bytes
-        tile = max(1, have // pr // grp) * grp            # split_plane_tile(wide): columns
+        pr = ((ny * (nz | 1)) | 1) * 16
+        tile = max(1, have // pr // grp) * grp
         if tile * pr + (tile // grp) * 16 <= have and rs + ny * nz * 8 <= have:
             per_pair += nk * 16
     return max(1, min(int(pairs), (1 << 30) // per_pair)) * per_pair
 
 
-#: Mode 11's write protocol (``acc=None``): the acc operand of ``KCONV_CHI_UNFOLD_TARGET`` is a
-#: rank-1 one-element placeholder (not aliased) beside the full ``(n_out, nk, mu, nu)`` result, and
-#: the handler writes ``alpha * chi_tau`` without reading it (``KleadChiUnfoldImpl``); any other
-#: acc operand must have the result's shape.  No attribute: the target's signature is unchanged.
 _CHI_WRITE_PLACEHOLDER = (1,)
 
 
 def chi_q_store_ok(mesh: Mesh, kgrid, ns: int, n_out: int) -> bool:
-    """Whether :func:`make_kconv_chi_unfold`'s ``acc=None, rows=q`` call (the universal q-row
-    store, ``KCONV_CHI_UNFOLD_Q_TARGET``) serves this grid: universal on CUDA (``ns`` in
-    ``{1, 2, 4}``, single and split arms, ``n_out == 1``).  Elsewhere the consumer takes the
-    accumulate call and the flat-k transform."""
+    """True when universal CUDA q-row store (``KCONV_CHI_UNFOLD_Q_TARGET``) serves this grid."""
     return kconv_backend(mesh, kgrid) == "mathdx" and int(ns) in (1, 2, 4) and int(n_out) == 1
 
 
-def make_kconv_chi_unfold(mesh: Mesh, kgrid, tables, *, n_out: int, complete: bool,
-                          norm: str | None = "ortho", scratch_bytes: int | None = None) -> Callable:
-    """One tau node of the chi0 response read from the RAW-PARENT Green pair:
-    ``fn(acc, Gv, Gc, alpha, Gvt=None, Gct=None, load=None) -> acc``.
-
-    ``acc=None`` returns ``alpha[o] * chi_tau`` itself, the update onto exact zeros (bit for bit
-    the call on a zero ``acc``): the CUDA single arm writes it without reading or zero-filling an
-    accumulator; every other route accumulates onto zeros.  ``acc=None, rows=q`` (``n_out`` 1, where
-    ``fn.q_store``) returns ``(1, len(q), mu, nu)``: the rows ``q`` of the flat-k forward transform
-    (``norm``) of that value, bit for bit :func:`make_flat_k_fftn` of it followed by the row gather,
-    formed in the transform's tile with no full-k accumulator (the CUDA fused single arm, ``ns`` 2).
-
-    ``Gv``/``Gc`` ``(n_parent, mu, ns, nu, ns)`` c128 at ``P(None,'x',None,'y',None)`` are the
-    centroid-major parent Greens (``gw.greens_function_kernel.build_G_parents``), NOT
-    conjugated; ``tables`` are their plan's ``symmetry_maps.unfold_load_tables``
-    (``trs_rule="pair_transpose"``).  ``Gvt``/``Gct`` are the partner tiles an antiunitary row
-    reads; ``None`` means the partner is ``conj(G)`` (a Green of real weights), which the load
-    forms from ``G`` itself.  ``acc`` ``(n_out, nk, mu, nu)`` c128 at ``P(None,None,'x','y')``
-    is updated in place (donate it) and ``alpha`` ``(n_out,)`` c128 is replicated:
-
-        acc[o] += alpha[o] * chi_tau,   chi_tau = sum_ab conj(Gc'_ab) Gv'_ab  (+ c.c. if complete)
-
-    with ``G' = ifftn_k(U_k G[row(k)] U_k^dagger)`` (``norm``) the unfolded Green in R space:
-    the response the chi0 minimax kernels accumulate (their ``fftn(conj(G))`` pair, whose
-    product is the same) before the one forward transform after the tau sum.  No full-k Green
-    exists.  ``load``, when given, is the same tables on the devices
-    (``symmetry_maps.device_load_tables``), read as operands so a consumer's jit holds no
-    table constants (baked, they are ~0.57 GB of HLO literal at Fe 20^3 with 1792 centroids).
-    CUDA: nvidia-mathdx mode 11 on the k-box stage (one pass; a chunked split pass on
-    large grids, its intermediate bounded by ``scratch_bytes``); ROCM: the k-box stage's mode 11
-    (``lorrax_kdft_kconv_chi_unfold``, single or split arm, :func:`kdft_kbox_arm`; the split arm's
-    intermediate bounded by ``scratch_bytes``, :func:`kdft_kbox_chi_scratch_bytes`) where
-    :func:`kdft_kbox_chi_refusal` is empty;
-    elsewhere the service's reference composition, then the XLA transforms.
-    """
-    from symmetry_maps import (DEVICE_LOAD_SPECS, apply_unfold_load_tables_local,
-                               local_unfold_load_tables)
-    kg = _check_kgrid(kgrid, kconv_backend(mesh, kgrid))
+def _make_chi_unfold_impl(mesh: Mesh, kgrid, tables, *, label: str, norm: str | None,
+                          scratch_bytes: int | None, n_out: int = 1, complete: bool = False,
+                          left_vertices=None, right_vertices=None, sign_c=None) -> Callable:
+    """Shared implementation of :func:`make_kconv_chi_unfold` and :func:`make_kconv_chi_vertex`."""
+    from symmetry_maps import DEVICE_LOAD_SPECS, apply_unfold_load_tables_local
+    is_vertex = left_vertices is not None
+    backend = kconv_backend(mesh, kgrid)
+    kg = _check_kgrid(kgrid, backend)
     nk = kg[0] * kg[1] * kg[2]
-    if int(tables.row.shape[0]) != nk:
-        raise ValueError(f"k-leading chi unfold: tables cover {tables.row.shape[0]} k, grid has {nk}")
-    if int(tables.conj_trs) != 0 or tables.spin_r is not None:
-        raise ValueError("k-leading chi unfold: a Green pair's tables use the pair-transpose rule "
-                         "and one spin action")
-    ns = int(tables.spin.shape[-1])
-    spin_host = np.asarray(tables.spin)
-    mesh_shape = (int(mesh.shape["x"]), int(mesh.shape["y"]))
-    if tuple(tables.mesh_shape) != mesh_shape:
-        raise ValueError(f"k-leading chi unfold: tables were cut for a {tuple(tables.mesh_shape)} "
-                         f"mesh; this mesh is {mesh_shape}")
-    n_out, complete = int(n_out), bool(complete)
-    si = ffi_fft_scale("ifftn", norm, nk)
-    sf = ffi_fft_scale("fftn", norm, nk)
+    ns, spin_host, _ = _validate_unfold_tables(mesh, nk, tables, label, require_green_pair=True)
+    si, sf = ffi_fft_scale("ifftn", norm, nk), ffi_fft_scale("fftn", norm, nk)
     flat = lambda g: g.reshape(g.shape[0], g.shape[1] * ns, g.shape[3] * ns)
-    q_store = chi_q_store_ok(mesh, kg, ns, n_out)
-    if kconv_backend(mesh, kgrid) == "mathdx":
-        _require_target(KCONV_CHI_UNFOLD_TARGET, "CUDA")
-        use_kf = ns <= 2 and chi_unfold_scratch_bytes(kg, ns, 1) == 0
+    if is_vertex:
+        perm_l, phase_l = _vertex_tables(left_vertices, ns, "chi left")
+        perm_r, phase_r = _vertex_tables(right_vertices, ns, "chi right")
+        na, nb = len(left_vertices), len(right_vertices)
+        if na > 3 or nb > 3:
+            raise ValueError("chi vertex: at most three vertices per side")
+        n_out = na * nb
+        signed = sign_c is not None
+        sign_host = np.ones(nk) if sign_c is None else np.asarray(sign_c, dtype=np.float64).reshape(-1)
+        if sign_host.shape != (nk,) or not np.all(np.abs(sign_host) == 1.0):
+            raise ValueError("chi vertex: sign_c must be (nk,) of +-1")
+        q_store = False
+    else:
+        n_out, complete = int(n_out), bool(complete)
+        q_store = chi_q_store_ok(mesh, kg, ns, n_out)
 
-        def _chi_kf_args(t):
-            if not use_kf:
-                return ()
-            return (klead_unfold_kf(t.lsrc, ns), klead_unfold_kf(t.rsrc, ns))
+    cuda_target = KCONV_CHI_VERTEX_TARGET if is_vertex else KCONV_CHI_UNFOLD_TARGET
+    rocm_factory = "kconv_chi_vertex" if is_vertex else "kconv_chi_unfold"
+    if backend == "mathdx":
+        _require_target(cuda_target, "CUDA")
+        native_target, is_rocm = cuda_target, False
+        use_kf = (not is_vertex) and ns <= 2 and chi_unfold_scratch_bytes(kg, ns, 1) == 0
+    else:
+        native_target = rocm_kbox_target(mesh, kg, rocm_factory, ns)
+        is_rocm, use_kf = native_target is not None, False
 
-        def apply_q(gv, gc, alpha, gvt, gct, conj_src, t, live, qsel):
-            out = jax.ShapeDtypeStruct((1, int(qsel.shape[0]), int(gv.shape[1]), int(gv.shape[3])), jnp.complex128)
-            call = jax.ffi.ffi_call(KCONV_CHI_UNFOLD_Q_TARGET, out)
-            return call(flat(gv), flat(gvt), flat(gc), flat(gct), t.row, t.trs, t.lsrc, t.rsrc,
-                        t.mph, t.nph, t.spin, alpha, qsel,
-                        *(() if live is None else (live,)), *_chi_kf_args(t),
-                        nkx=np.int64(kg[0]), nky=np.int64(kg[1]), nkz=np.int64(kg[2]),
-                        si=np.float64(si), sf=np.float64(sf), conj_trs=np.int64(2 if conj_src else 0),
-                        complete=np.int64(complete), **_mathdx_common())
+    def _chi_kf_args(t):
+        return (klead_unfold_kf(t.lsrc, ns), klead_unfold_kf(t.rsrc, ns)) if use_kf else ()
+
+    apply_q = None
+    if native_target is not None:
+        build_attrs = dict(cubin_dir=cubin_cache_dir()) if is_rocm else _mathdx_common()
+        extra_attrs = (dict(signed_c=np.int64(signed), perm_l=perm_l, phase_l=phase_l,
+                            perm_r=perm_r, phase_r=phase_r, na=np.int64(na), nb=np.int64(nb))
+                       if is_vertex else dict(complete=np.int64(complete)))
+
+        if not is_vertex and not is_rocm:
+            def _apply_q(gv, gc, alpha, gvt, gct, conj_src, t, live, qsel):
+                out = jax.ShapeDtypeStruct((1, int(qsel.shape[0]), int(gv.shape[1]), int(gv.shape[3])), jnp.complex128)
+                return jax.ffi.ffi_call(KCONV_CHI_UNFOLD_Q_TARGET, out)(
+                    flat(gv), flat(gvt), flat(gc), flat(gct), t.row, t.trs, t.lsrc, t.rsrc,
+                    t.mph, t.nph, t.spin, alpha, qsel, *(() if live is None else (live,)), *_chi_kf_args(t),
+                    **_kgrid_attrs(kg, si=np.float64(si), sf=np.float64(sf),
+                                   conj_trs=np.int64(2 if conj_src else 0), complete=np.int64(complete), **build_attrs))
+            apply_q = _apply_q
 
         def apply_tables(acc, gv, gc, alpha, gvt, gct, conj_src, t, live):
-            budget = (int(scratch_bytes) if scratch_bytes is not None
-                      else chi_unfold_scratch_bytes(kg, ns, int(gv.size) * 16))
+            scratch_fn = kdft_kbox_chi_scratch_bytes if is_rocm else chi_unfold_scratch_bytes
+            budget = int(scratch_bytes) if scratch_bytes is not None else scratch_fn(kg, ns, int(gv.size) * 16)
+            if is_rocm:
+                _kbox_prebuild(mesh, 11, kg, ns, ns, 2 if is_vertex else int(complete), live is not None)
+            base_args = (flat(gv), flat(gvt), flat(gc), flat(gct),
+                         t.row, t.trs, t.lsrc, t.rsrc, t.mph, t.nph, t.spin)
+            attrs = _kgrid_attrs(kg, si=np.float64(si), conj_trs=np.int64(2 if conj_src else 0),
+                                 scratch_bytes=np.int64(budget), **extra_attrs, **build_attrs)
+            if is_vertex:
+                call = jax.ffi.ffi_call(native_target, jax.ShapeDtypeStruct(acc.shape, acc.dtype),
+                                        input_output_aliases={13: 0})
+                return call(*base_args, jnp.ones((1,), jnp.complex128), jnp.asarray(sign_host), acc,
+                            *(() if live is None else (live,)), **attrs)
+            real_acc = (alpha.dtype == jnp.float64) if acc is None else (acc.dtype == jnp.float64)
+            if is_rocm:
+                acc_c = (jnp.zeros((n_out, nk, int(gv.shape[1]), int(gv.shape[3])), jnp.complex128)
+                         if acc is None else (acc.astype(jnp.complex128) if real_acc else acc))
+                alpha_c = alpha.astype(jnp.complex128) if real_acc else alpha
+                call = jax.ffi.ffi_call(native_target, jax.ShapeDtypeStruct(acc_c.shape, acc_c.dtype),
+                                        input_output_aliases={12: 0})
+                res = call(*base_args, alpha_c, acc_c, *(() if live is None else (live,)), **attrs)
+                return jnp.real(res) if real_acc else res
             acc_dtype = alpha.dtype if acc is None else acc.dtype
-            if acc is None:                    # write: the placeholder operand, no alias
-                out = jax.ShapeDtypeStruct((n_out, nk, int(gv.shape[1]), int(gv.shape[3])), acc_dtype)
-                call = jax.ffi.ffi_call(KCONV_CHI_UNFOLD_TARGET, out)
+            if acc is None:
+                call = jax.ffi.ffi_call(native_target, jax.ShapeDtypeStruct(
+                    (n_out, nk, int(gv.shape[1]), int(gv.shape[3])), acc_dtype))
                 acc = jnp.zeros(_CHI_WRITE_PLACEHOLDER, acc_dtype)
             else:
-                call = jax.ffi.ffi_call(KCONV_CHI_UNFOLD_TARGET, jax.ShapeDtypeStruct(acc.shape, acc.dtype),
+                call = jax.ffi.ffi_call(native_target, jax.ShapeDtypeStruct(acc.shape, acc.dtype),
                                         input_output_aliases={12: 0})
-            return call(flat(gv), flat(gvt), flat(gc), flat(gct), t.row, t.trs, t.lsrc, t.rsrc,
-                        t.mph, t.nph, t.spin, alpha, acc,
-                        *(() if live is None else (live,)), *_chi_kf_args(t),
-                        nkx=np.int64(kg[0]), nky=np.int64(kg[1]), nkz=np.int64(kg[2]),
-                        si=np.float64(si), conj_trs=np.int64(2 if conj_src else 0),
-                        complete=np.int64(complete), scratch_bytes=np.int64(budget),
-                        **_mathdx_common())
-    elif (kbox := rocm_kbox_target(mesh, kg, "kconv_chi_unfold", ns)) is not None:
-
-        def apply_tables(acc, gv, gc, alpha, gvt, gct, conj_src, t, live):
-            real_acc = (alpha.dtype == jnp.float64) if acc is None else (acc.dtype == jnp.float64)
-            if real_acc:
-                acc_c = (jnp.zeros((n_out, nk, int(gv.shape[1]), int(gv.shape[3])), jnp.complex128)
-                         if acc is None else acc.astype(jnp.complex128))
-                alpha_c = alpha.astype(jnp.complex128)
-            else:
-                acc_c = (jnp.zeros((n_out, nk, int(gv.shape[1]), int(gv.shape[3])), jnp.complex128)
-                         if acc is None else acc)
-                alpha_c = alpha
-            budget = (int(scratch_bytes) if scratch_bytes is not None
-                      else kdft_kbox_chi_scratch_bytes(kg, ns, int(gv.size) * 16))
-            _kbox_prebuild(mesh, 11, kg, ns, ns, int(complete), live is not None)
-            call = jax.ffi.ffi_call(kbox, jax.ShapeDtypeStruct(acc_c.shape, acc_c.dtype),
-                                    input_output_aliases={12: 0})
-            res = call(flat(gv), flat(gvt), flat(gc), flat(gct), t.row, t.trs, t.lsrc, t.rsrc,
-                       t.mph, t.nph, t.spin, alpha_c, acc_c, *(() if live is None else (live,)),
-                       nkx=np.int64(kg[0]), nky=np.int64(kg[1]), nkz=np.int64(kg[2]),
-                       si=np.float64(si), conj_trs=np.int64(2 if conj_src else 0),
-                       complete=np.int64(complete), scratch_bytes=np.int64(budget),
-                       cubin_dir=cubin_cache_dir())
-            return jnp.real(res) if real_acc else res
+            return call(*base_args, alpha, acc, *(() if live is None else (live,)), *_chi_kf_args(t), **attrs)
     else:
         ifft_local = make_local_kfft_klead(mesh, kg, kind="ifftn", norm=norm)
+        if is_vertex:
+            codes = np.asarray([1, 1j, -1, -1j])
+            pl, hl = perm_l.reshape(na, ns), codes[phase_l.reshape(na, ns)]
+            pr, hr = perm_r.reshape(nb, ns), codes[phase_r.reshape(nb, ns)]
 
         def apply_tables(acc, gv, gc, alpha, gvt, gct, conj_src, t, live):
             if conj_src:
                 gvt, gct = jnp.conj(gv), jnp.conj(gc)
-            n_par, mx, _, my, _ = (int(v) for v in gv.shape)
-            real_acc = (alpha.dtype == jnp.float64) if acc is None else (acc.dtype == jnp.float64)
-            acc_dtype = jnp.float64 if real_acc else jnp.complex128
-            if acc is None:
-                acc = jnp.zeros((n_out, nk, mx, my), acc_dtype)
+            _, mx, _, my, _ = (int(v) for v in gv.shape)
 
-            def unfolded(g, gt):
+            def unfolded(g, gt, sign=None):
                 O = apply_unfold_load_tables_local(flat(g), flat(gt), t, spin_host)
+                if sign is not None:
+                    O = O * jnp.asarray(sign)[:, None, None, None, None]
                 return ifft_local(O.reshape(nk, mx * ns, my * ns)).reshape(nk, mx, ns, my, ns)
+
+            if is_vertex:
+                lower = unfolded(gv, gvt)
+                upper = unfolded(gc, gct, sign_host if signed else None)
+                planes = jnp.stack([
+                    jnp.einsum("kxayb,ab,kxayb->kxy",
+                               jnp.conj(upper[:, :, pl[i]][:, :, :, :, pr[j]]),
+                               np.conj(hl[i])[:, None] * hr[j][None, :], lower)
+                    for i in range(na) for j in range(nb)])
+                if live is not None:
+                    planes = jnp.where(live_row_mask(live, mx)[None, None, :, None], planes, 0)
+                return acc + planes
+            real_acc = (alpha.dtype == jnp.float64) if acc is None else (acc.dtype == jnp.float64)
+            if acc is None:
+                acc = jnp.zeros((n_out, nk, mx, my), jnp.float64 if real_acc else jnp.complex128)
             chi = jnp.einsum("kxayb,kxayb->kxy", jnp.conj(unfolded(gc, gct)), unfolded(gv, gvt))
             if complete:
                 chi = (2.0 * jnp.real(chi)) if real_acc else (chi + jnp.conj(chi))
@@ -3958,73 +3134,72 @@ def make_kconv_chi_unfold(mesh: Mesh, kgrid, tables, *, n_out: int, complete: bo
                 chi = jnp.where(live_row_mask(live, mx)[None, :, None], chi, 0)
             return acc + alpha[:, None, None, None] * chi[None]
 
+    g_spec, acc_spec = P(None, "x", None, "y", None), P(None, None, "x", "y")
+    if is_vertex:
+        def local_v(acc, gv, gc, gvt, gct, *rest, conj_src=False, placed=False, has_live=False):
+            live, t = _unpack_live_load(rest, has_live, placed, tables)
+            return apply_tables(acc, gv, gc, None, gvt, gct, conj_src, t, live)
+
+        sharded = _cached_sharded(
+            mesh, lambda conj_src, placed, has_live: (
+                partial(local_v, conj_src=conj_src, placed=placed, has_live=has_live),
+                (acc_spec, g_spec, g_spec, g_spec, g_spec) + ((P(None),) if has_live else ())
+                + (DEVICE_LOAD_SPECS if placed else ()), acc_spec))
+
+        def fn(acc, Gv, Gc, Gvt=None, Gct=None, load=None, live=None):
+            _check_complex(acc, Gv, Gc)
+            Gvt, Gct, conj_src = _check_green_pair(Gv, Gc, Gvt, Gct, ns, label)
+            if tuple(acc.shape) != (n_out, nk, int(Gv.shape[1]), int(Gv.shape[3])):
+                raise ValueError(f"{label}: acc {acc.shape} is not ({n_out}, {nk}, mu, nu)")
+            return sharded(conj_src, load is not None, live is not None)(
+                acc, Gv, Gc, Gvt, Gct, *(() if live is None else (live,)), *(() if load is None else tuple(load)))
+        return fn
+
     def local(acc, gv, gc, alpha, gvt, gct, *rest, conj_src=False, placed=False, has_live=False):
-        live, load = (rest[0], rest[1:]) if has_live else (None, rest)
-        t = (tables._replace(**dict(zip(DeviceLoadTables._fields, load))) if placed
-             else local_unfold_load_tables(tables))
+        live, t = _unpack_live_load(rest, has_live, placed, tables)
         return apply_tables(acc, gv, gc, alpha, gvt, gct, conj_src, t, live)
 
     def local_write(*args, **kw):
         return local(None, *args, **kw)
 
     def local_q(qsel, gv, gc, alpha, gvt, gct, *rest, conj_src=False, placed=False, has_live=False):
-        live, load = (rest[0], rest[1:]) if has_live else (None, rest)
-        t = (tables._replace(**dict(zip(DeviceLoadTables._fields, load))) if placed
-             else local_unfold_load_tables(tables))
+        live, t = _unpack_live_load(rest, has_live, placed, tables)
         return apply_q(gv, gc, alpha, gvt, gct, conj_src, t, live, qsel)
 
-    from symmetry_maps import DeviceLoadTables
-    g_spec, acc_spec = P(None, "x", None, "y", None), P(None, None, "x", "y")
-    sm = {}
-
-    def sharded(conj_src, placed, has_live, write=False):
-        """write: False (acc in place), True (acc=None) or "q" (acc=None, rows=q)."""
-        if (conj_src, placed, has_live, write) not in sm:
-            body = {False: local, True: local_write, "q": local_q}[write]
-            sm[conj_src, placed, has_live, write] = _sharded(
-                partial(body, conj_src=conj_src, placed=placed, has_live=has_live), mesh,
-                {False: (acc_spec,), True: (), "q": (P(None),)}[write]
-                + (g_spec, g_spec, P(None), g_spec, g_spec)
-                + ((P(None),) if has_live else ()) + (DEVICE_LOAD_SPECS if placed else ()), acc_spec)
-        return sm[conj_src, placed, has_live, write]
+    sharded = _cached_sharded(
+        mesh, lambda conj_src, placed, has_live, write=False: (
+            partial({False: local, True: local_write, "q": local_q}[write],
+                    conj_src=conj_src, placed=placed, has_live=has_live),
+            {False: (acc_spec,), True: (), "q": (P(None),)}[write]
+            + (g_spec, g_spec, P(None), g_spec, g_spec)
+            + ((P(None),) if has_live else ()) + (DEVICE_LOAD_SPECS if placed else ()), acc_spec))
 
     def fn(acc, Gv, Gc, alpha, Gvt=None, Gct=None, load=None, live=None, rows=None):
         write = acc is None
         if rows is not None and not (write and q_store):
-            raise ValueError("k-leading chi unfold: rows= takes acc=None on a grid with fn.q_store "
-                             "(CUDA universal m11q, n_out 1)")
+            raise ValueError(f"{label}: rows= takes acc=None on a grid with fn.q_store (CUDA universal m11q, n_out 1)")
         real_acc = (alpha.dtype == jnp.float64) if write else (acc.dtype == jnp.float64)
         if real_acc:
             if not complete or rows is not None:
-                raise ValueError("k-leading chi unfold: float64 acc/alpha requires complete=True and rows=None")
+                raise ValueError(f"{label}: float64 acc/alpha requires complete=True and rows=None")
             if alpha.dtype != jnp.float64 or (not write and acc.dtype != jnp.float64):
-                raise TypeError("k-leading chi unfold: float64 acc and alpha must both have dtype float64")
+                raise TypeError(f"{label}: float64 acc and alpha must both have dtype float64")
             _check_complex(Gv, Gc)
         else:
             _check_complex(*(() if write else (acc,)), Gv, Gc, alpha)
-        if Gv.ndim != 5 or int(Gv.shape[2]) != ns or int(Gv.shape[4]) != ns or Gc.shape != Gv.shape:
-            raise ValueError(f"k-leading chi unfold expects Gv = Gc (n_parent, mu, {ns}, nu, {ns}); "
-                             f"got {Gv.shape} / {Gc.shape}")
+        Gvt, Gct, conj_src = _check_green_pair(Gv, Gc, Gvt, Gct, ns, label)
         acc_shape = (n_out, nk, int(Gv.shape[1]), int(Gv.shape[3])) if write else tuple(acc.shape)
         if acc_shape != (n_out, nk, int(Gv.shape[1]), int(Gv.shape[3])) or alpha.shape != (n_out,):
-            raise ValueError(f"k-leading chi unfold: acc {acc_shape} / alpha {alpha.shape} do not match "
+            raise ValueError(f"{label}: acc {acc_shape} / alpha {alpha.shape} do not match "
                              f"n_out={n_out}, nk={nk} and G {Gv.shape}")
-        if (Gvt is None) != (Gct is None):
-            raise ValueError("k-leading chi unfold: pass both partners or neither")
-        conj_src = Gvt is None
-        if conj_src:
-            Gvt, Gct = Gv, Gc
-        elif Gvt.shape != Gv.shape or Gct.shape != Gv.shape:
-            raise ValueError("k-leading chi unfold: the partners must match the Greens' shape")
         if rows is not None:
             if isinstance(rows, (list, tuple, np.ndarray)):
                 q = np.asarray(rows)
                 if q.ndim != 1 or q.size < 1 or q.min() < 0 or q.max() >= nk:
-                    raise ValueError(f"k-leading chi unfold: rows= takes 1 to n q rows in [0, {nk}); "
-                                     f"got {q.tolist()}")
+                    raise ValueError(f"{label}: rows= takes 1 to n q rows in [0, {nk}); got {q.tolist()}")
                 q = jnp.asarray(q.astype(np.int32))
             else:
-                q = rows                       # a traced operand: the caller's rows (unchecked)
+                q = rows
             return sharded(conj_src, load is not None, live is not None, "q")(
                 q, Gv, Gc, alpha, Gvt, Gct, *(() if live is None else (live,)),
                 *(() if load is None else tuple(load)))
@@ -4035,151 +3210,20 @@ def make_kconv_chi_unfold(mesh: Mesh, kgrid, tables, *, n_out: int, complete: bo
     return fn
 
 
+def make_kconv_chi_unfold(mesh: Mesh, kgrid, tables, *, n_out: int, complete: bool,
+                          norm: str | None = "ortho", scratch_bytes: int | None = None) -> Callable:
+    """Mode 11 χ₀ pass from raw-parent Greens: ``fn(acc, Gv, Gc, alpha, Gvt=None, Gct=None, load=None, live=None, rows=None)``."""
+    return _make_chi_unfold_impl(mesh, kgrid, tables, label="k-leading chi unfold", norm=norm,
+                                 scratch_bytes=scratch_bytes, n_out=n_out, complete=complete)
+
+
 def make_kconv_chi_vertex(mesh: Mesh, kgrid, tables, *, left_vertices, right_vertices,
                           sign_c=None, norm: str | None = "ortho",
                           scratch_bytes: int | None = None) -> Callable:
-    """Mode 11 with channel vertices: ``fn(acc, Gv, Gc, Gvt=None, Gct=None, load=None) -> acc``.
-
-    For channel ``ch = i*nb + j`` of the ``na = len(left_vertices)`` x
-    ``nb = len(right_vertices)`` monomial vertices ``(perm, phase)``
-    (``γ[α,β] = phase[α] δ_{β,perm[α]}``, ``common.gamma_matrices``)::
-
-        acc[ch, k] += sum_ab conj(phase_i[a]) phase_j[b] conj(Gc'[perm_i a, perm_j b]) Gv'_ab
-
-    with ``G'`` the unfolded Green in R space exactly as :func:`make_kconv_chi_unfold`
-    reads it (the same ``tables``, one spin action, a single output weight of 1).
-    ``sign_c`` ``(nk,)`` real +-1, when given, multiplies Gc's unfolded k rows
-    (a Dirac-half quadrant's own sign relative to ``tables``).  ``acc``
-    ``(na*nb, nk, mu, nu)`` at ``P(None,None,'x','y')``, donated.  No full-k
-    Green exists.  ``load``, when given, is the same tables on the devices
-    (``symmetry_maps.device_load_tables``), read as operands so a consumer's
-    jit holds no table constants.  CUDA: nvidia-mathdx mode 11 (LRX_VTX); ROCM: the k-box stage's
-    mode 11 (``lorrax_kdft_kconv_chi_vertex``, single or split arm) where :func:`kdft_kbox_chi_refusal` is
-    empty; elsewhere the service's reference composition.
-    """
-    from symmetry_maps import apply_unfold_load_tables_local, local_unfold_load_tables
-    kg = _check_kgrid(kgrid, kconv_backend(mesh, kgrid))
-    nk = kg[0] * kg[1] * kg[2]
-    if int(tables.row.shape[0]) != nk:
-        raise ValueError(f"chi vertex: tables cover {tables.row.shape[0]} k, grid has {nk}")
-    if int(tables.conj_trs) != 0 or tables.spin_r is not None:
-        raise ValueError("chi vertex: a Green pair's tables use the pair-transpose rule and one spin action")
-    ns = int(tables.spin.shape[-1])
-    spin_host = np.asarray(tables.spin)
-    mesh_shape = (int(mesh.shape["x"]), int(mesh.shape["y"]))
-    if tuple(tables.mesh_shape) != mesh_shape:
-        raise ValueError(f"chi vertex: tables were cut for a {tuple(tables.mesh_shape)} mesh; "
-                         f"this mesh is {mesh_shape}")
-    perm_l, phase_l = _vertex_tables(left_vertices, ns, "chi left")
-    perm_r, phase_r = _vertex_tables(right_vertices, ns, "chi right")
-    na, nb = len(left_vertices), len(right_vertices)
-    if na > 3 or nb > 3:
-        raise ValueError("chi vertex: at most three vertices per side")
-    n_ch = na * nb
-    signed = sign_c is not None
-    sign_host = (np.ones(nk) if sign_c is None else np.asarray(sign_c, dtype=np.float64).reshape(-1))
-    if sign_host.shape != (nk,) or not np.all(np.abs(sign_host) == 1.0):
-        raise ValueError("chi vertex: sign_c must be (nk,) of +-1")
-    si = ffi_fft_scale("ifftn", norm, nk)
-    flat = lambda g: g.reshape(g.shape[0], g.shape[1] * ns, g.shape[3] * ns)
-    if kconv_backend(mesh, kgrid) == "mathdx":
-        _require_target(KCONV_CHI_VERTEX_TARGET, "CUDA")
-
-        def apply_tables(acc, gv, gc, gvt, gct, conj_src, t, live):
-            budget = (int(scratch_bytes) if scratch_bytes is not None
-                      else chi_unfold_scratch_bytes(kg, ns, int(gv.size) * 16))
-            call = jax.ffi.ffi_call(KCONV_CHI_VERTEX_TARGET, jax.ShapeDtypeStruct(acc.shape, acc.dtype),
-                                    input_output_aliases={13: 0})
-            return call(flat(gv), flat(gvt), flat(gc), flat(gct), t.row, t.trs, t.lsrc, t.rsrc,
-                        t.mph, t.nph, t.spin, jnp.ones((1,), jnp.complex128),
-                        jnp.asarray(sign_host), acc, *(() if live is None else (live,)),
-                        nkx=np.int64(kg[0]), nky=np.int64(kg[1]), nkz=np.int64(kg[2]),
-                        si=np.float64(si), conj_trs=np.int64(2 if conj_src else 0),
-                        scratch_bytes=np.int64(budget), signed_c=np.int64(signed),
-                        perm_l=perm_l, phase_l=phase_l, perm_r=perm_r, phase_r=phase_r,
-                        na=np.int64(na), nb=np.int64(nb), **_mathdx_common())
-    elif (kbox := rocm_kbox_target(mesh, kg, "kconv_chi_vertex", ns)) is not None:
-
-        def apply_tables(acc, gv, gc, gvt, gct, conj_src, t, live):
-            budget = (int(scratch_bytes) if scratch_bytes is not None
-                      else kdft_kbox_chi_scratch_bytes(kg, ns, int(gv.size) * 16))
-            _kbox_prebuild(mesh, 11, kg, ns, ns, 2, live is not None)
-            call = jax.ffi.ffi_call(kbox, jax.ShapeDtypeStruct(acc.shape, acc.dtype),
-                                    input_output_aliases={13: 0})
-            return call(flat(gv), flat(gvt), flat(gc), flat(gct), t.row, t.trs, t.lsrc, t.rsrc,
-                        t.mph, t.nph, t.spin, jnp.ones((1,), jnp.complex128),
-                        jnp.asarray(sign_host), acc, *(() if live is None else (live,)),
-                        nkx=np.int64(kg[0]), nky=np.int64(kg[1]), nkz=np.int64(kg[2]),
-                        si=np.float64(si), conj_trs=np.int64(2 if conj_src else 0),
-                        scratch_bytes=np.int64(budget), signed_c=np.int64(signed), perm_l=perm_l,
-                        phase_l=phase_l, perm_r=perm_r, phase_r=phase_r, na=np.int64(na), nb=np.int64(nb),
-                        cubin_dir=cubin_cache_dir())
-    else:
-        ifft_local = make_local_kfft_klead(mesh, kg, kind="ifftn", norm=norm)
-        codes = np.asarray([1, 1j, -1, -1j])
-        pl, hl = perm_l.reshape(na, ns), codes[phase_l.reshape(na, ns)]
-        pr, hr = perm_r.reshape(nb, ns), codes[phase_r.reshape(nb, ns)]
-
-        def apply_tables(acc, gv, gc, gvt, gct, conj_src, t, live):
-            if conj_src:
-                gvt, gct = jnp.conj(gv), jnp.conj(gc)
-            n_par, mx, _, my, _ = (int(v) for v in gv.shape)
-
-            def unfolded(g, gt, sign=None):
-                O = apply_unfold_load_tables_local(flat(g), flat(gt), t, spin_host)
-                if sign is not None:
-                    # sign_c is per full-k row, so it acts on the unfolded k rows before the
-                    # transform to R (mode 11 applies it on its Gc load, at the same point).
-                    O = O * jnp.asarray(sign)[:, None, None, None, None]
-                return ifft_local(O.reshape(nk, mx * ns, my * ns)).reshape(nk, mx, ns, my, ns)
-            lower = unfolded(gv, gvt)
-            upper = unfolded(gc, gct, sign_host if signed else None)
-            planes = []
-            for i in range(na):
-                for j in range(nb):
-                    up = upper[:, :, pl[i]][:, :, :, :, pr[j]]
-                    w = np.conj(hl[i])[:, None] * hr[j][None, :]
-                    planes.append(jnp.einsum("kxayb,ab,kxayb->kxy", jnp.conj(up), w, lower))
-            planes = jnp.stack(planes)
-            if live is not None:
-                planes = jnp.where(live_row_mask(live, mx)[None, None, :, None], planes, 0)
-            return acc + planes
-
-    def local(acc, gv, gc, gvt, gct, *rest, conj_src=False, placed=False, has_live=False):
-        live, load = (rest[0], rest[1:]) if has_live else (None, rest)
-        t = (tables._replace(**dict(zip(DeviceLoadTables._fields, load))) if placed
-             else local_unfold_load_tables(tables))
-        return apply_tables(acc, gv, gc, gvt, gct, conj_src, t, live)
-
-    from symmetry_maps import DEVICE_LOAD_SPECS, DeviceLoadTables
-    g_spec, acc_spec = P(None, "x", None, "y", None), P(None, None, "x", "y")
-    sm = {}
-
-    def sharded(conj_src, placed, has_live):
-        if (conj_src, placed, has_live) not in sm:
-            sm[conj_src, placed, has_live] = _sharded(
-                partial(local, conj_src=conj_src, placed=placed, has_live=has_live), mesh,
-                (acc_spec, g_spec, g_spec, g_spec, g_spec) + ((P(None),) if has_live else ())
-                + (DEVICE_LOAD_SPECS if placed else ()), acc_spec)
-        return sm[conj_src, placed, has_live]
-
-    def fn(acc, Gv, Gc, Gvt=None, Gct=None, load=None, live=None):
-        _check_complex(acc, Gv, Gc)
-        if Gv.ndim != 5 or int(Gv.shape[2]) != ns or int(Gv.shape[4]) != ns or Gc.shape != Gv.shape:
-            raise ValueError(f"chi vertex expects Gv = Gc (n_parent, mu, {ns}, nu, {ns}); "
-                             f"got {Gv.shape} / {Gc.shape}")
-        if tuple(acc.shape) != (n_ch, nk, int(Gv.shape[1]), int(Gv.shape[3])):
-            raise ValueError(f"chi vertex: acc {acc.shape} is not ({n_ch}, {nk}, mu, nu)")
-        if (Gvt is None) != (Gct is None):
-            raise ValueError("chi vertex: pass both partners or neither")
-        conj_src = Gvt is None
-        if conj_src:
-            Gvt, Gct = Gv, Gc
-        elif Gvt.shape != Gv.shape or Gct.shape != Gv.shape:
-            raise ValueError("chi vertex: the partners must match the Greens' shape")
-        return sharded(conj_src, load is not None, live is not None)(
-            acc, Gv, Gc, Gvt, Gct, *(() if live is None else (live,)), *(() if load is None else tuple(load)))
-    return fn
+    """Mode 11 χ₀ pass with channel vertices: ``fn(acc, Gv, Gc, Gvt=None, Gct=None, load=None, live=None) -> acc``."""
+    return _make_chi_unfold_impl(mesh, kgrid, tables, label="chi vertex", norm=norm,
+                                 scratch_bytes=scratch_bytes, left_vertices=left_vertices,
+                                 right_vertices=right_vertices, sign_c=sign_c)
 
 
 def kconv_kminor_out_shape(x_shape, out_layout: int) -> tuple[int, ...]:
@@ -4235,63 +3279,39 @@ def _kminor_out_spec(x_spec: P, out_layout: int) -> P:
 
 def make_local_kconv_kminor(mesh: Mesh, kgrid, *, norm: str | None = "ortho",
                             mult: float = 1.0, out_layout: int = 0) -> Callable:
-    """Rank-local ``fn(X, K_R) -> U`` of :func:`make_kconv_kminor`, for code already
-    inside a shard_map: ``X`` ``(d0, d1, d2, d3, d4, nk)``, ``K_R`` ``(d1, d2, nk)``."""
+    """Rank-local ``fn(X, K_R) -> U`` of :func:`make_kconv_kminor`."""
     if out_layout not in (0, 1):
         raise ValueError(f"out_layout must be 0 or 1, got {out_layout!r}")
-    kg = _check_kgrid(kgrid, kconv_backend(mesh, kgrid, kminor=True))
+    backend = kconv_backend(mesh, kgrid, kminor=True)
+    kg = _check_kgrid(kgrid, backend)
     nk = kg[0] * kg[1] * kg[2]
     scale = ffi_fft_scale("ifftn", norm, nk) * ffi_fft_scale("fftn", norm, nk) * float(mult)
-    if kconv_backend(mesh, kgrid, kminor=True) == "mathdx":
-        _require_target(KCONV_KMINOR_TARGET, "CUDA")
-        attrs = dict(nkx=np.int64(kg[0]), nky=np.int64(kg[1]), nkz=np.int64(kg[2]),
-                     scale=np.float64(scale), out_layout=np.int64(out_layout))
-
-        def _mathdx(x, k_r):
-            _check_complex(x, k_r)
-            out = jax.ShapeDtypeStruct(kconv_kminor_out_shape(x.shape, out_layout), x.dtype)
-            kw = {"input_output_aliases": {0: 0}} if out_layout == 0 else {}
-            return jax.ffi.ffi_call(KCONV_KMINOR_TARGET, out, **kw)(
-                x, k_r, **attrs, **_mathdx_common())
-        return _mathdx
-
-    target = rocm_klead_target(mesh, kg, "kconv_kminor")
-    if target is not None:
-        attrs = dict(nkx=np.int64(kg[0]), nky=np.int64(kg[1]), nkz=np.int64(kg[2]),
-                     scale=np.float64(scale), out_layout=np.int64(out_layout),
-                     cubin_dir=cubin_cache_dir())
-
-        def _kdft_kminor_conv(x, k_r):
-            _check_complex(x, k_r)
-            out = jax.ShapeDtypeStruct(kconv_kminor_out_shape(x.shape, out_layout), x.dtype)
-            kw = {"input_output_aliases": {0: 0}} if out_layout == 0 else {}
-            return jax.ffi.ffi_call(target, out, **kw)(x, k_r, **attrs)
-        return _kdft_kminor_conv
-
-    backend = kconv_backend(mesh, kgrid, kminor=True)
-
     if backend == "plan":
         _require_target(HOST_KCONV_KMINOR_TARGET, "cpu")
-        attrs = dict(nkx=np.int64(kg[0]), nky=np.int64(kg[1]), nkz=np.int64(kg[2]),
-                     scale=np.float64(scale), out_layout=np.int64(out_layout))
+        target, build_attrs = HOST_KCONV_KMINOR_TARGET, {}
+    else:
+        target, build_attrs = _resolve_rows_target(
+            mesh, kg, backend=backend, cuda_target=KCONV_KMINOR_TARGET, rocm_factory="kconv_kminor")
+    if target is not None:
+        attrs = _kgrid_attrs(kg, scale=np.float64(scale), out_layout=np.int64(out_layout), **build_attrs)
+        kw = {"input_output_aliases": {0: 0}} if out_layout == 0 else {}
 
-        def _host_kminor_conv(x, k_r):
+        def _native(x, k_r):
             _check_complex(x, k_r)
             out = jax.ShapeDtypeStruct(kconv_kminor_out_shape(x.shape, out_layout), x.dtype)
-            kw = {"input_output_aliases": {0: 0}} if out_layout == 0 else {}
-            return jax.ffi.ffi_call(HOST_KCONV_KMINOR_TARGET, out, **kw)(x, k_r, **attrs)
-        return _host_kminor_conv
+            return jax.ffi.ffi_call(target, out, **kw)(x, k_r, **attrs)
+        return _native
 
     def _xla(x, k_r):
         _check_complex(x, k_r)
-        if _uses_kdft(kg, backend):                        # k stays minor: no moveaxis passes
+        if _uses_kdft(kg, backend):
             u = _kdft(_kdft(x, kg, "ifftn", kminor=True) * k_r[None, :, :, None, None, :],
                       kg, "fftn", kminor=True) * scale
-            return u if out_layout == 0 else jnp.transpose(u, (0, 5, 3, 1, 4, 2))
-        lead = jnp.moveaxis(x, -1, 0)                      # the transform is k-leading
-        u = _kfft(_kfft(lead, kg, "ifftn", backend)
-                  * jnp.moveaxis(k_r, -1, 0)[:, None, :, :, None, None], kg, "fftn", backend)
-        u = jnp.moveaxis(u * scale, 0, -1)
+        else:
+            lead = jnp.moveaxis(x, -1, 0)
+            u = _kfft(_kfft(lead, kg, "ifftn", backend)
+                      * jnp.moveaxis(k_r, -1, 0)[:, None, :, :, None, None], kg, "fftn", backend)
+            u = jnp.moveaxis(u * scale, 0, -1)
         return u if out_layout == 0 else jnp.transpose(u, (0, 5, 3, 1, 4, 2))
     return _xla
 
@@ -4299,15 +3319,7 @@ def make_local_kconv_kminor(mesh: Mesh, kgrid, *, norm: str | None = "ortho",
 def make_kconv_kminor(mesh: Mesh, kgrid, x_spec: P, k_spec: P, *,
                       norm: str | None = "ortho", mult: float = 1.0,
                       out_layout: int = 0) -> Callable:
-    """The BSE k-MINOR stored-kernel convolution ``fn(X, K_R) -> U``, routed by platform.
-
-    ``U = mult · fftn_k(ifftn_k(X) · K_R[None, :, :, None, None, :])`` for
-    ``X`` ``(d0, d1, d2, d3, d4, nk)`` and ``K_R`` ``(d1, d2, nk)`` already in R
-    space (the caller made it once with :func:`make_kfft_kminor`).  ``U`` has
-    X's layout (``out_layout=0``, in place) or ``(d0, nk, d3, d1, d4, d2)``
-    (``out_layout=1``, emitted by the store).  The k axis of both specs must be
-    replicated and ``K``'s ``(d1, d2)`` must sit on X's mesh axes.
-    """
+    """Sharded BSE k-MINOR stored-kernel convolution ``fn(X, K_R) -> U``."""
     if out_layout not in (0, 1):
         raise ValueError(f"out_layout must be 0 or 1, got {out_layout!r}")
     kg = _check_kgrid(kgrid, kconv_backend(mesh, kgrid, kminor=True))
@@ -4317,8 +3329,8 @@ def make_kconv_kminor(mesh: Mesh, kgrid, x_spec: P, k_spec: P, *,
             or (kax[0], kax[1]) != (xax[1], xax[2]):
         raise ValueError(f"k-minor conv wants X (d0..d4, nk) and K (d1, d2, nk) with k "
                          f"replicated and (d1, d2) on the same mesh axes; got {x_spec} / {k_spec}")
-    _local = make_local_kconv_kminor(mesh, kg, norm=norm, mult=mult, out_layout=out_layout)
-    sm = _sharded(_local, mesh, (x_spec, k_spec), _kminor_out_spec(x_spec, out_layout))
+    sm = _sharded(make_local_kconv_kminor(mesh, kg, norm=norm, mult=mult, out_layout=out_layout),
+                  mesh, (x_spec, k_spec), _kminor_out_spec(x_spec, out_layout))
 
     def conv(X, K_R):
         _check_complex(X, K_R)
@@ -4326,27 +3338,15 @@ def make_kconv_kminor(mesh: Mesh, kgrid, x_spec: P, k_spec: P, *,
             raise ValueError(f"k-minor conv expects X (d0..d4, {nk}) and K (d1, d2, {nk}); "
                              f"got {X.shape} / {K_R.shape}")
         return sm(X, K_R)
-
     return conv
 
 
 # =============================================================================
-# The local Fourier plan's device legs (``common.fourier_plan.LocalFourierPlan``)
+# LocalFourierPlan device legs (``common.fourier_plan.LocalFourierPlan``)
 # =============================================================================
 FOURIER_PLAN_TARGET = "lorrax_fourier_plan_mathdx"
-#: The route row: leg -> the native target of a ``LocalFourierPlan`` with a GEMM stage, and
-#: the build attributes that target takes besides the plan's (``fourier_plan_ffi``).  A leg
-#: with no row takes the plan's XLA leg.  CUDA: cuBLAS GEMM axes, the fused cuBLASDx pair
-#: (``mathdx_root``/``cubin_dir`` from :func:`pair_build_attrs`, ``""`` = no pair), cuFFT
-#: (cpp/cufft/fourier_plan_cuda_ffi.cc).  ROCM: its port, rocBLAS GEMM axes, hipFFT and the
-#: hipRTC remap kernel cached under ``cubin_dir`` (cpp/hipfft/fourier_plan_rocm_ffi.cc).
 FOURIER_PLAN_TARGETS = {"CUDA": FOURIER_PLAN_TARGET, "ROCM": "lorrax_fourier_plan_rocm"}
 _FOURIER_PLAN_ATTRS = {"CUDA": ("mathdx_root", "cubin_dir"), "ROCM": ("cubin_dir",)}
-# The nvidia-mathdx wheels the plan's fused pair is validated with: its NVRTC build
-# defines CCCL's structured-bindings include guard to reconcile the wheel's CUTLASS
-# with CUDA 13's CCCL (fourier_plan_cuda_ffi.cc, pair_kernel).  Another wheel serves
-# every other kernel (the k-convolution family needs only its cuFFTDx headers,
-# require_kconv); a plan built on it runs its GEMM pairs as the cuBLAS chain.
 PAIR_MATHDX_WHEELS = ("25.6.0",)
 
 _FOURIER_PLAN_ANNOUNCE = {
@@ -4357,13 +3357,7 @@ _FOURIER_PLAN_ANNOUNCE = {
 
 
 def require_fourier_plan(mesh: Mesh, *, announce: bool = True) -> str:
-    """Startup check of ``LocalFourierPlan``'s leg on this mesh; returns it or refuses.
-
-    A device leg with a :data:`FOURIER_PLAN_TARGETS` row: its handler must be in the loaded
-    library (the plan's device leg is that one custom call).  CUDA needs no mathdx wheel
-    for it; the fused pair checks its wheel where a plan builds it
-    (:func:`pair_build_attrs`).  cpu: the XLA ops, nothing to probe.
-    """
+    """Startup check of ``LocalFourierPlan``'s leg on ``mesh``."""
     from ffi.gate import announce_once, mesh_ffi_platform
     leg = mesh_ffi_platform(mesh)
     target = FOURIER_PLAN_TARGETS.get(leg)
@@ -4377,10 +3371,7 @@ def require_fourier_plan(mesh: Mesh, *, announce: bool = True) -> str:
 
 
 def fourier_plan_build_attrs(leg: str, *, n_gemm: int) -> dict:
-    """The build attributes of ``leg``'s route row for :func:`fourier_plan_ffi`, for a plan
-    with ``n_gemm`` GEMM axes on a process where the leg is present.  The pair's row
-    (``mathdx_root``): :func:`pair_build_attrs` when a pair is possible, else ``""`` (no pair).
-    ``cubin_dir`` alone (the ROCM remap image): :func:`cubin_cache_dir`."""
+    """Build attributes for ``leg``'s :data:`FOURIER_PLAN_TARGETS` row."""
     names = _FOURIER_PLAN_ATTRS[leg]
     if "mathdx_root" in names:
         pair = pair_build_attrs() if n_gemm >= 2 else {}
@@ -4389,14 +3380,7 @@ def fourier_plan_build_attrs(leg: str, *, n_gemm: int) -> dict:
 
 
 def pair_build_attrs() -> dict:
-    """The fused pair's build attributes for :func:`fourier_plan_ffi`, checked once per plan.
-
-    ``{mathdx_root, cubin_dir}`` when the installed nvidia-mathdx wheel is one of
-    :data:`PAIR_MATHDX_WHEELS`; otherwise ``{}``, announced, and the plan's GEMM
-    pairs run as two cuBLAS GEMMs (the path a pair that does not fit shared memory
-    takes).  A missing wheel refuses as the k-convolution family does
-    (``GATE mathdx-headers``, :func:`mathdx_root`).
-    """
+    """Fused cuBLASDx pair build attributes when installed wheel is in :data:`PAIR_MATHDX_WHEELS`, else ``{}``."""
     from importlib.metadata import PackageNotFoundError, version
     from ffi.gate import announce_once
     root = mathdx_root()
@@ -4415,12 +3399,7 @@ def pair_build_attrs() -> dict:
 
 
 def _fourier_plan_workspace_bytes(x_shape, attrs):
-    """Exact arena of the loaded ROCm plan for these local operands/attributes.
-
-    The native query and execution share the existing plan cache. Cached
-    Fourier matrices are plan metadata; no field or workspace is allocated
-    by this query. Failure never becomes a zero-workspace estimate.
-    """
+    """Exact temporary arena bytes for the loaded ROCm plan (never guesses zero on failure)."""
     import ctypes
     from ffi.common import ffi_loader
     library = ffi_loader.get_lib("ROCM")
@@ -4452,25 +3431,7 @@ def _fourier_plan_workspace_bytes(x_shape, attrs):
 def fourier_plan_ffi(x, *, n, kin, kout, in_idx, out_idx, sup_in, sup_out, gemm, scale,
                      order, sign, leg="CUDA", mathdx_root="", cubin_dir="",
                      pre_kvecs=None, post_kvecs=None):
-    """One custom call of ``leg``'s :data:`FOURIER_PLAN_TARGETS` row over the ``len(n)``
-    trailing axes of ``x`` (row-major in, row-major out; CUDA
-    ``cpp/cufft/fourier_plan_cuda_ffi.cc``, ROCM ``cpp/hipfft/fourier_plan_rocm_ffi.cc``).
-
-    Every attribute is per transform axis in physical order: full extent
-    ``n``, compact extents ``kin``/``kout``, the concatenated supports
-    ``in_idx``/``out_idx`` (identity ranges on an axis without one), the 0/1
-    flags ``sup_in``/``sup_out``/``gemm``, the axis' jnp.fft ``scale``, and
-    ``order``: GEMM axes in execution order with -1 where the FFT group runs.
-    Optional ``pre_kvecs``/``post_kvecs`` (``(n_k, d)`` float64, already carrying
-    the desired phase sign) fold separable Bloch phases ``exp(2πi k·r)`` directly
-    into the plan's remap/FFT stages.
-    CUDA: ``mathdx_root``/``cubin_dir`` build the fused supported pair (the two
-    trailing axes' GEMMs back to back as one cuBLASDx kernel, when a block fits
-    it on the device); ``""`` runs every GEMM through cuBLAS.  ROCM: ``cubin_dir``
-    caches the remap kernel's hipRTC image (``""``: not cached). Its queried
-    arena is an explicit uint8 result, so AOT prices all temporary native
-    banks and vendor work; callers still receive only the physical output.
-    """
+    """Custom call of ``leg``'s :data:`FOURIER_PLAN_TARGETS` row over the ``len(n)`` trailing axes."""
     d = len(n)
     out = jax.ShapeDtypeStruct(tuple(x.shape[:-d]) + tuple(int(k) for k in kout), x.dtype)
     i64 = lambda v: np.ascontiguousarray(v, dtype=np.int64)

@@ -1,20 +1,14 @@
-// info.h — the cuSOLVERMp solvers' info output, read after every call.
-//
-// A cusolverStatus_t reports API and launch errors only. A numerical failure
-// (LAPACK convention info > 0: STEDC non-convergence in syevd, a leading
-// minor that is not positive in potrf, an exactly zero U(i,i) in getrf) and an
-// illegal argument (info < 0) reach the caller only through the device int
-// d_info. Each call zeroes it on the context stream first and copies it to
-// the host after (one int and one stream sync per call; the fused LU gives each
-// of its calls a slot and reads them all once, batched_solve_lu_ffi.cc); a nonzero value
-// returns as an error naming the routine, info, its meaning and the shape,
-// never as a result.
+// info.h — cuSOLVERMp device info reset, single-slot read, and grid-agreed
+// multi-slot read (ncclMax so rank-local pivot failures abort all ranks alike).
 #pragma once
 
 #include <cstdint>
 #include <sstream>
+#include <string>
+#include <vector>
 
 #include <cuda_runtime.h>
+#include <nccl.h>
 
 #include "xla/ffi/api/ffi.h"
 
@@ -28,8 +22,6 @@ inline ::xla::ffi::Error reset_info(LorraxCusolverMpCtx* ctx) {
     return ::xla::ffi::Error::Success();
 }
 
-// The error a nonzero ``info`` returns.  ``positive`` names what info = i > 0 means for this
-// routine; ``q`` is the batch member (-1 for an unbatched call).
 inline ::xla::ffi::Error info_error(LorraxCusolverMpCtx* ctx, const char* routine,
                                     const char* positive, int info, int64_t n, int64_t mb,
                                     int64_t q = -1) {
@@ -48,10 +40,37 @@ inline ::xla::ffi::Error read_info(LorraxCusolverMpCtx* ctx, const char* routine
                                    int64_t q = -1) {
     int info = 0;
     LORRAX_GPU_CHECK(cudaMemcpyAsync(&info, ctx->d_info, sizeof(int),
-                                      cudaMemcpyDeviceToHost, ctx->stream));
+                                     cudaMemcpyDeviceToHost, ctx->stream));
     LORRAX_GPU_CHECK(cudaStreamSynchronize(ctx->stream));
     if (info == 0) return ::xla::ffi::Error::Success();
     return info_error(ctx, routine, positive, info, n, mb, q);
+}
+
+// Reduce n_slots per-call device infos across the grid with ncclMax into
+// d_infos[n_slots..2*n_slots) and read both halves in one D2H + sync.
+// Prefers local nonzero (which may be negative) over positive remote max.
+inline ::xla::ffi::Error read_infos_agreed(LorraxCusolverMpCtx* ctx, int* d_infos,
+                                           int64_t n_slots, const char* who,
+                                           std::vector<int>* out) {
+    out->assign(static_cast<size_t>(n_slots), 0);
+    if (n_slots <= 0) return ::xla::ffi::Error::Success();
+    int* d_max = d_infos + n_slots;
+    if (ncclAllReduce(d_infos, d_max, static_cast<size_t>(n_slots), ncclInt, ncclMax,
+                      ctx->nccl_comm, ctx->stream) != ncclSuccess) {
+        return ::xla::ffi::Error(::xla::ffi::ErrorCode::kInternal,
+                                 std::string(who) + ": ncclAllReduce(infos) failed");
+    }
+    std::vector<int> both(static_cast<size_t>(2 * n_slots), 0);
+    LORRAX_GPU_CHECK(cudaMemcpyAsync(both.data(), d_infos,
+                                     static_cast<size_t>(2 * n_slots) * sizeof(int),
+                                     cudaMemcpyDeviceToHost, ctx->stream));
+    LORRAX_GPU_CHECK(cudaStreamSynchronize(ctx->stream));
+    for (int64_t i = 0; i < n_slots; ++i) {
+        (*out)[static_cast<size_t>(i)] =
+            both[static_cast<size_t>(i)] != 0 ? both[static_cast<size_t>(i)]
+                                              : both[static_cast<size_t>(n_slots + i)];
+    }
+    return ::xla::ffi::Error::Success();
 }
 
 }  // namespace lorrax_ffi::cusolvermp
