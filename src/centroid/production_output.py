@@ -211,7 +211,7 @@ def count_rule_lines(rule, *, species, written: int, refined: bool,
         hand = count_rule(L=rule.L, B=b_mat, n_occ=rule.n_occ,
                           n_atoms=rule.n_atoms, n_semicore=n_sc, tolerance_mev=tol)
         rows += [
-            ("material", f"the left window fills {100.0 * rule.material_fraction:.1f} % "
+            ("material", f"left window in {100.0 * rule.material_fraction:.1f} % "
                          f"of the cell; {rule.right_material:.0f} of {rule.B:g} "
                          "right-window bands inside it"),
             residual,
