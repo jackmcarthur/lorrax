@@ -53,7 +53,8 @@ from common.mtxel_sweep import (SweepGeometry,
                                 sweep_uniform_current_matrix_elements,
                                 vnl_velocity_operator)
 from common.parallel_transport import (
-	WFN_FINGERPRINT_SCHEME, build_g_wrap_lookup, wfn_fingerprint,
+	WFN_FINGERPRINT_SCHEME, build_g_table_index, lookup_g_wrap_indexed,
+	wfn_fingerprint,
 )
 from common.wfn_layout import band_sphere_spec
 from common.wfn_transforms import (
@@ -691,137 +692,140 @@ def compute_finite_q_mtxels(
             vket_vc_loc = jnp.zeros((0, 3, nvc, ns_eff, ngkmax), dtype=jnp.complex128)
         del psi_vc_loc_list, vket_vc_loc_list
 
-        if nproc > 1:
-            if n_k_local < k_per_rank:
-                pad_k = k_per_rank - n_k_local
-                psi_vc_loc = jnp.pad(psi_vc_loc, ((0, pad_k), (0, 0), (0, 0), (0, 0)))
-                vket_vc_loc = jnp.pad(vket_vc_loc, ((0, pad_k), (0, 0), (0, 0), (0, 0), (0, 0)))
-            psi_vc_all = jnp.asarray(
-                all_gather_processes(psi_vc_loc, tiled=True)[:nk_full])
-            vket_vc_all = jnp.asarray(
-                all_gather_processes(vket_vc_loc, tiled=True)[:nk_full])
-            del psi_vc_loc, vket_vc_loc
-        else:
-            psi_vc_all = psi_vc_loc
-            vket_vc_all = vket_vc_loc
+        # Keep wavefunctions O(1/P) sharded across ranks (ZERO full-BZ
+        # all_gather_processes replication!). Valence kets stay resident on
+        # their owning rank while conduction bras ring-shift across ranks.
+        if n_k_local < k_per_rank:
+            pad_k = k_per_rank - n_k_local
+            psi_vc_loc = jnp.pad(psi_vc_loc, ((0, pad_k), (0, 0), (0, 0), (0, 0)))
+            vket_vc_loc = jnp.pad(vket_vc_loc, ((0, pad_k), (0, 0), (0, 0), (0, 0), (0, 0)))
+        psi_v_loc = psi_vc_loc[:, :nv_eff]
+        vket_v_loc = vket_vc_loc[:, :, :nv_eff]
+        psi_c_buf = psi_vc_loc[:, nv_eff:]
+        vket_c_buf = vket_vc_loc[:, :, nv_eff:]
+        del psi_vc_loc, vket_vc_loc
 
-        psi_v_all = psi_vc_all[:, :nv_eff]
-        psi_c_all = psi_vc_all[:, nv_eff:]
-        vket_v_all = vket_vc_all[:, :, :nv_eff]
-        vket_c_all = vket_vc_all[:, :, nv_eff:]
-
-        ngkmax = int(psi_v_all.shape[-1])
-        ns_eff = int(psi_v_all.shape[-2])
-        per_rank = (n_pairs + nproc - 1) // nproc
-        p_lo = min(rank * per_rank, n_pairs)
-        p_hi = min(p_lo + per_rank, n_pairs)
-        n_local = p_hi - p_lo
+        ngkmax = int(psi_v_loc.shape[-1])
+        ns_eff = int(psi_v_loc.shape[-2])
+        n_local_pairs = n_k_local * nq
 
         # Byte-driven pair batch size: aligned bra/vbra buffers per pair are
-        # 4 * nc_eff * ns_eff * ngkmax * 16 B + outputs; identical across ranks.
+        # 4 * (nc + nv) * ns * ngkmax * 16 B + outputs; identical across ranks.
         bytes_per_pair = max(
             1,
             (4 * nc_eff + 4 * nv_eff) * ns_eff * ngkmax * 16
             + (8 * nc_eff * nv_eff) * 16
             + 8 * ngkmax)
-        pair_bs = int(tile_units(bytes_per_pair, max(1, per_rank)))
+        pair_bs = int(tile_units(bytes_per_pair, max(1, k_per_rank * nq)))
 
-        rho_local = np.zeros((per_rank, nc_eff, nv_eff), dtype=np.complex128)
-        v_local = np.zeros((per_rank, 3, nc_eff, nv_eff), dtype=np.complex128)
-        alpha_local = (np.zeros((per_rank, 3, nc_eff, nv_eff), dtype=np.complex128)
-                       if bispinor else None)
-        ward_local = (np.zeros((per_rank, nc_eff, nv_eff), dtype=np.complex128)
-                      if bispinor else None)
+        rho_loc = np.zeros((k_per_rank, nq, nc_eff, nv_eff), dtype=np.complex128)
+        v_loc = np.zeros((k_per_rank, nq, 3, nc_eff, nv_eff), dtype=np.complex128)
+        alpha_loc = (np.zeros((k_per_rank, nq, 3, nc_eff, nv_eff), dtype=np.complex128)
+                     if bispinor else None)
+        ward_loc = (np.zeros((k_per_rank, nq, nc_eff, nv_eff), dtype=np.complex128)
+                    if bispinor else None)
 
+        # Pre-index all nk_full G-tables ONCE for vectorized O(nG log nG) lookup.
         gvecs_np = [np.asarray(gtab.gvecs[ik], dtype=np.int32) for ik in range(nk_full)]
         ngk_np = [int(gtab.ngk[ik]) for ik in range(nk_full)]
+        g_indices = [build_g_table_index(gvecs_np[ik], ngk_np[ik])
+                     for ik in range(nk_full)]
+        kminq_loc = kminq_idx_kq[k_lo:k_hi, :]
 
         pair_progress = LoopProgress(
-            max(1, n_local),
+            max(1, n_local_pairs),
             title="finite-q matrix elements", item_name="(k, q) pair",
             enabled=progress_fn is not None and rank == 0)
         pair_progress.start()
 
-        for loc0 in range(0, n_local, pair_bs):
-            loc1 = min(loc0 + pair_bs, n_local)
-            cnt = loc1 - loc0
-            ik_b = np.zeros((pair_bs,), dtype=np.int32)
-            ikmq_b = np.zeros((pair_bs,), dtype=np.int32)
-            jq_b = np.zeros((cnt,), dtype=np.int32)
-            map_b = np.zeros((pair_bs, ngkmax), dtype=np.int32)
-            mask_b = np.zeros((pair_bs, ngkmax), dtype=bool)
-            for t in range(cnt):
-                gidx = p_lo + loc0 + t
-                jq = gidx // nk_full
-                ik = gidx % nk_full
-                ikmq = int(kminq_idx_kq[ik, jq])
-                jq_b[t] = jq
-                ik_b[t] = ik
-                ikmq_b[t] = ikmq
-                m_arr, m_msk = build_g_wrap_lookup(
-                    gvecs_np[ikmq], gvecs_np[ik], G_wrap_all[jq, ik],
-                    ngk_neighbor=ngk_np[ikmq], ngk_center=ngk_np[ik])
-                map_b[t] = m_arr
-                mask_b[t] = m_msk
-            rho_dev, v_dev, alpha_dev = _batched_cell_overlap_indexed(
-                psi_c_all, psi_v_all, vket_v_all, vket_c_all,
-                jnp.asarray(ik_b, dtype=jnp.int32),
-                jnp.asarray(ikmq_b, dtype=jnp.int32),
-                jnp.asarray(map_b, dtype=jnp.int32),
-                jnp.asarray(mask_b),
-                selected_dirac_current=bool(bispinor),
-            )
-            if bispinor:
-                rho_h, v_h, alpha_h = jax.device_get((rho_dev, v_dev, alpha_dev))
+        for step in range(nproc):
+            owner = (rank - step) % nproc
+            bra_lo = min(owner * k_per_rank, nk_full)
+            bra_hi = min(bra_lo + k_per_rank, nk_full)
+            if n_k_local > 0 and bra_hi > bra_lo:
+                hit_k_off, hit_jq = np.nonzero(
+                    (kminq_loc >= bra_lo) & (kminq_loc < bra_hi))
             else:
-                rho_h, v_h = jax.device_get((rho_dev, v_dev))
-                alpha_h = None
-            rho_slice = np.asarray(rho_h)[:cnt]
-            v_slice = np.asarray(v_h)[:cnt]
-            rho_local[loc0:loc1] = rho_slice
-            v_local[loc0:loc1] = v_slice
-            if bispinor:
-                alpha_slice = np.asarray(alpha_h)[:cnt]
-                alpha_local[loc0:loc1] = alpha_slice
-                e_c_b = energies_full_ry[ikmq_b[:cnt], c_lo:c_hi]
-                e_v_b = energies_full_ry[ik_b[:cnt], v_lo:n_occ]
-                delta_e = e_c_b[:, :, None] - e_v_b[:, None, :]
-                q_c_b = q_cart_all[jq_b]
-                ward_local[loc0:loc1] = (
-                    delta_e * rho_slice
-                    + (2.0 / ALPHA_FS) * np.einsum(
-                        'ba,bamn->bmn', q_c_b, alpha_slice, optimize=True))
-            for _ in range(cnt):
-                pair_progress.step()
+                hit_k_off = hit_jq = np.empty((0,), dtype=np.int64)
+            n_hits = int(hit_k_off.size)
+            for h0 in range(0, n_hits, pair_bs):
+                h1 = min(h0 + pair_bs, n_hits)
+                cnt = h1 - h0
+                k_off_b = hit_k_off[h0:h1]
+                jq_b = hit_jq[h0:h1]
+                ik_g = k_lo + k_off_b
+                ikmq_g = kminq_loc[k_off_b, jq_b]
+                ket_idx_b = np.zeros((pair_bs,), dtype=np.int32)
+                bra_idx_b = np.zeros((pair_bs,), dtype=np.int32)
+                ket_idx_b[:cnt] = k_off_b
+                bra_idx_b[:cnt] = ikmq_g - bra_lo
+                map_b = np.zeros((pair_bs, ngkmax), dtype=np.int32)
+                mask_b = np.zeros((pair_bs, ngkmax), dtype=bool)
+                for t in range(cnt):
+                    ik_i = int(ik_g[t])
+                    ikmq_i = int(ikmq_g[t])
+                    jq_i = int(jq_b[t])
+                    m_arr, m_msk = lookup_g_wrap_indexed(
+                        g_indices[ikmq_i], gvecs_np[ik_i], G_wrap_all[jq_i, ik_i],
+                        ngk_center=ngk_np[ik_i])
+                    map_b[t] = m_arr
+                    mask_b[t] = m_msk
+                rho_dev, v_dev, alpha_dev = _batched_cell_overlap_indexed(
+                    psi_c_buf, psi_v_loc, vket_v_loc, vket_c_buf,
+                    jnp.asarray(ket_idx_b, dtype=jnp.int32),
+                    jnp.asarray(bra_idx_b, dtype=jnp.int32),
+                    jnp.asarray(map_b, dtype=jnp.int32),
+                    jnp.asarray(mask_b),
+                    selected_dirac_current=bool(bispinor),
+                )
+                if bispinor:
+                    rho_h, v_h, alpha_h = jax.device_get((rho_dev, v_dev, alpha_dev))
+                else:
+                    rho_h, v_h = jax.device_get((rho_dev, v_dev))
+                    alpha_h = None
+                rho_slice = np.asarray(rho_h)[:cnt]
+                v_slice = np.asarray(v_h)[:cnt]
+                rho_loc[k_off_b, jq_b] = rho_slice
+                v_loc[k_off_b, jq_b] = v_slice
+                if bispinor:
+                    alpha_slice = np.asarray(alpha_h)[:cnt]
+                    alpha_loc[k_off_b, jq_b] = alpha_slice
+                    e_c_b = energies_full_ry[ikmq_g, c_lo:c_hi]
+                    e_v_b = energies_full_ry[ik_g, v_lo:n_occ]
+                    delta_e = e_c_b[:, :, None] - e_v_b[:, None, :]
+                    q_c_b = q_cart_all[jq_b]
+                    ward_loc[k_off_b, jq_b] = (
+                        delta_e * rho_slice
+                        + (2.0 / ALPHA_FS) * np.einsum(
+                            'ba,bamn->bmn', q_c_b, alpha_slice, optimize=True))
+                for _ in range(cnt):
+                    pair_progress.step()
+            if step + 1 < nproc:
+                from common.mtxel_sweep import ring_shift_process_local
+                psi_c_buf, vket_c_buf = ring_shift_process_local(
+                    psi_c_buf, vket_c_buf, mesh=RUNTIME.mesh)
+        del psi_v_loc, vket_v_loc, psi_c_buf, vket_c_buf
         pair_progress.finish()
 
         if nproc > 1:
-            rho_flat = np.asarray(all_gather_processes(rho_local)).reshape(
-                nproc * per_rank, nc_eff, nv_eff)[:n_pairs]
-            v_flat = np.asarray(all_gather_processes(v_local)).reshape(
-                nproc * per_rank, 3, nc_eff, nv_eff)[:n_pairs]
+            rho_kn = np.asarray(all_gather_processes(rho_loc, tiled=True))[:nk_full]
+            v_kn = np.asarray(all_gather_processes(v_loc, tiled=True))[:nk_full]
             if bispinor:
-                alpha_flat = np.asarray(all_gather_processes(alpha_local)).reshape(
-                    nproc * per_rank, 3, nc_eff, nv_eff)[:n_pairs]
-                ward_flat = np.asarray(all_gather_processes(ward_local)).reshape(
-                    nproc * per_rank, nc_eff, nv_eff)[:n_pairs]
+                alpha_kn = np.asarray(all_gather_processes(alpha_loc, tiled=True))[:nk_full]
+                ward_kn = np.asarray(all_gather_processes(ward_loc, tiled=True))[:nk_full]
         else:
-            rho_flat = rho_local[:n_pairs]
-            v_flat = v_local[:n_pairs]
+            rho_kn = rho_loc[:nk_full]
+            v_kn = v_loc[:nk_full]
             if bispinor:
-                alpha_flat = alpha_local[:n_pairs]
-                ward_flat = ward_local[:n_pairs]
+                alpha_kn = alpha_loc[:nk_full]
+                ward_kn = ward_loc[:nk_full]
 
-        # Reshape (nq, nk_full, ...) -> canonical (..., nk_full, nq) output layout.
-        rho_cvkq = np.moveaxis(
-            rho_flat.reshape(nq, nk_full, nc_eff, nv_eff), (0, 1), (3, 2))
-        v_cvkq = np.moveaxis(
-            v_flat.reshape(nq, nk_full, 3, nc_eff, nv_eff), (0, 1), (4, 3))
+        # Reshape (nk_full, nq, ...) -> canonical (..., nk_full, nq) output layout.
+        rho_cvkq = np.transpose(rho_kn, (2, 3, 0, 1))
+        v_cvkq = np.transpose(v_kn, (2, 3, 4, 0, 1))
         if bispinor:
-            alpha_cvkq = np.moveaxis(
-                alpha_flat.reshape(nq, nk_full, 3, nc_eff, nv_eff), (0, 1), (4, 3))
-            ward_residual_cvkq = np.moveaxis(
-                ward_flat.reshape(nq, nk_full, nc_eff, nv_eff), (0, 1), (3, 2))
+            alpha_cvkq = np.transpose(alpha_kn, (2, 3, 4, 0, 1))
+            ward_residual_cvkq = np.transpose(ward_kn, (2, 3, 0, 1))
 
         if diagnostic_fn is not None:
             for jq, iq_red in enumerate(iq_list):

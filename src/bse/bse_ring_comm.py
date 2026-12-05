@@ -343,144 +343,6 @@ def _ring_perm(axis_size: int) -> tuple[tuple[int, int], ...]:
     return tuple((i, (i + 1) % axis_size) for i in range(axis_size))
 
 
-def _ring_sum_valence(
-    X: jax.Array,
-    psi_v_Y: jax.Array,
-    v_chunk: int,
-    py: int,
-    nu_local: int,
-) -> jax.Array:
-    if py == 1:
-        return jnp.einsum("kvsN,bcvk->bcksN", jnp.conj(psi_v_Y), X)
-    axis_index_y = jnp.asarray(lax.axis_index("y"), dtype=jnp.int32)
-    nk, _, nspinor, _ = psi_v_Y.shape
-    z = jnp.int32(0)
-    perm = _ring_perm(py)
-
-    def term(i, buf):
-        origin = (axis_index_y - jnp.asarray(i, dtype=jnp.int32)) % py
-        v_start = origin * jnp.asarray(v_chunk, dtype=jnp.int32)
-        psi_v_slice = lax.dynamic_slice(
-            psi_v_Y, (z, v_start, z, z), (nk, v_chunk, nspinor, nu_local)
-        )
-        return jnp.einsum("kvsN,bcvk->bcksN", jnp.conj(psi_v_slice), buf)
-
-    def step(i, carry):
-        buf, R = carry
-        buf = lax.ppermute(buf, axis_name="y", perm=perm)
-        return buf, R + term(i, buf)
-
-    _, R_total = lax.fori_loop(1, py, step, (X, term(0, X)))
-    return R_total
-
-
-def _ring_sum_conduction(
-    R: jax.Array,
-    psi_c_X: jax.Array,
-    c_chunk: int,
-    px: int,
-    mu_local: int,
-) -> jax.Array:
-    if px == 1:
-        return jnp.einsum("kctM,bcksN->bMNtsk", psi_c_X, R)
-    axis_index_x = jnp.asarray(lax.axis_index("x"), dtype=jnp.int32)
-    nk, _, nspinor, _ = psi_c_X.shape
-    z = jnp.int32(0)
-    perm = _ring_perm(px)
-
-    def term(i, buf):
-        origin = (axis_index_x - jnp.asarray(i, dtype=jnp.int32)) % px
-        c_start = origin * jnp.asarray(c_chunk, dtype=jnp.int32)
-        psi_c_slice = lax.dynamic_slice(
-            psi_c_X, (z, c_start, z, z), (nk, c_chunk, nspinor, mu_local)
-        )
-        return jnp.einsum("kctM,bcksN->bMNtsk", psi_c_slice, buf)
-
-    def step(i, carry):
-        buf, T = carry
-        buf = lax.ppermute(buf, axis_name="x", perm=perm)
-        return buf, T + term(i, buf)
-
-    _, T_total = lax.fori_loop(1, px, step, (R, term(0, R)))
-    return T_total
-
-
-# ---------------------------------------------------------------------------
-# WHY THE COUPLING (B) ENCODE CANNOT BE A TWO-STAGE RING LIKE THE A ENCODE
-# ---------------------------------------------------------------------------
-# A ring stage ``ppermute``s a buffer along one mesh axis and slices the
-# *stationary* psi at the origin rank's orbital block.  That is only sound if
-# the moving buffer carries NO axis that is sharded on the rotation axis other
-# than the orbital axis being consumed -- a ppermute moves every axis of the
-# buffer, including a zeta (interpolation-vector) axis, and the accumulator it
-# lands in belongs to the LOCAL zeta shard.
-#
-# The A encode satisfies that by construction.  Its stage 1 rings over 'y' to
-# consume v and produces nu from psi_v_Y, but nu is produced INTO the
-# accumulator, which never moves.  Its stage 2 rings over 'x' to consume c
-# while the moving buffer carries nu on 'y' -- orthogonal to the rotation, and
-# every rank in an 'x' row holds the same 'y' shard, so nu survives the trip.
-#
-# The B encode has Henneke's j_c <-> j_v swap on the encode side, so the zeta
-# index produced by contracting c (sharded on 'x') is nu (sharded on 'y') and
-# the one produced by contracting v (sharded on 'y') is mu (sharded on 'x').
-# The pairing is CROSSED, and no ordering of two ring stages avoids rotating an
-# intermediate along the very axis its zeta index lives on.
-#
-# THE FIX: move the communication onto the TRIAL VECTOR, which carries no zeta
-# axis at all.  X is gathered along c on 'x' (X is by far the smallest tensor
-# in this chain -- T carries two zeta axes) and then ring-rotated along 'y' to
-# bring the v blocks round, so mu and nu are both produced into stationary
-# accumulators and never travel.  Collective count stays O(px + py), matching
-# the A encode; the T-sized and R-sized tensors never go on the wire.
-def _ring_sum_B_encode(
-    X: jax.Array,
-    psi_c_Y: jax.Array,
-    psi_v_X: jax.Array,
-    v_chunk: int,
-    px: int,
-    py: int,
-    mu_local: int,
-    nu_local: int,
-) -> jax.Array:
-    """Coupling-block encode ``T(mu,nu,t,s,k) = sum_{c,v} psi_v(mu) X(c,v,k)
-    conj(psi_c(nu))`` -- the c' <-> v' swapped partner of ``_encode_T``.
-
-    Only ``X`` moves: an all-gather over 'x' (the c axis) and a ``py - 1``-step
-    ring over 'y' (the v axis).  ``mu`` and ``nu`` stay on their owning ranks.
-    """
-    # c is contracted in full on every rank: gather the trial vector's
-    # conduction axis once, rather than rotating a partially-contracted R.
-    X_full_c = lax.all_gather(X, "x", axis=1, tiled=True)
-    if py == 1:
-        R = jnp.einsum("kcsN,bcvk->bvksN", jnp.conj(psi_c_Y), X_full_c)
-        return jnp.einsum("kvtM,bvksN->bMNtsk", psi_v_X, R)
-
-    axis_index_y = jnp.asarray(lax.axis_index("y"), dtype=jnp.int32)
-    nk, _, nspinor, _ = psi_c_Y.shape
-    z = jnp.int32(0)
-    perm = _ring_perm(py)
-
-    def term(i, buf):
-        origin = (axis_index_y - jnp.asarray(i, dtype=jnp.int32)) % py
-        v_start = origin * jnp.asarray(v_chunk, dtype=jnp.int32)
-        # buf holds the origin rank's v block for EVERY c; nu is local and
-        # stationary, so conj(psi_c_Y) is this rank's nu shard throughout.
-        R = jnp.einsum("kcsN,bcvk->bvksN", jnp.conj(psi_c_Y), buf)
-        psi_v_slice = lax.dynamic_slice(
-            psi_v_X, (z, v_start, z, z), (nk, v_chunk, nspinor, mu_local)
-        )
-        return jnp.einsum("kvtM,bvksN->bMNtsk", psi_v_slice, R)
-
-    def step(i, carry):
-        buf, T = carry
-        buf = lax.ppermute(buf, axis_name="y", perm=perm)
-        return buf, T + term(i, buf)
-
-    _, T_total = lax.fori_loop(1, py, step, (X_full_c, term(0, X_full_c)))
-    return T_total
-
-
 def _encode_V_density(
     X: jax.Array,
     psi_c_Y: jax.Array,
@@ -650,7 +512,7 @@ def build_bse_ring_matvec_full(
                 rank_total = 2 * min(n_c, n_v)
                 sqrt_nk = jnp.sqrt(jnp.asarray(nk, dtype=X.real.dtype))
 
-                route, conv, fused_r = _w_route(
+                route, _conv, fused_r = _w_route(
                     outer_router, rank_total, mesh_xy, kgrid, n_c,
                     operand_dtypes=(psi_c_X.dtype, psi_v_Y.dtype,
                                     psi_v_A_X.dtype, psi_c_A_Y.dtype, W_R.dtype),
@@ -660,7 +522,7 @@ def build_bse_ring_matvec_full(
                     if klead_outer_decode_refusal(mesh_xy, kgrid, n_v) is None:
                         fused_a = fused_r
                     else:
-                        route = "outer"
+                        route = "xla"
 
                 (bm, nm), (bn, nn) = plan_w_blocks(
                     route, nk=nk, ns=ns, mu_loc=mu_loc, nu_loc=nu_loc,
@@ -682,9 +544,6 @@ def build_bse_ring_matvec_full(
                     R_r = jnp.conj(R_r) if c_r else R_r
                     L_cat = jnp.concatenate([L_r, L_a], axis=-1)
                     R_cat = jnp.concatenate([R_r, R_a], axis=1)
-                    if route == "outer":
-                        U_ij = conv(L_cat, R_cat, W_ij, conj_r=False)
-                        return _decode_tm(U_ij, pc_i), _decode_tm(U_ij, pvA_i)
                     return (
                         _fused_decode(fused_r, L_cat, R_cat, W_ij, pc_i, pc_t_r, False),
                         _fused_decode(fused_a, L_cat, R_cat, W_ij, pvA_i, pv_t_a, False),
@@ -740,26 +599,17 @@ def build_bse_ring_matvec_full(
                 out_specs=(P(None, "x", "y", None), P(None, "x", "y", None)),
             )
         else:
-            if low_mem:
-                def _encode_T(X, psi_c_X, psi_v_Y):
-                    R = _ring_sum_valence(X, psi_v_Y, X.shape[2], py, psi_v_Y.shape[-1])
-                    return _ring_sum_conduction(R, psi_c_X, X.shape[1], px, psi_c_X.shape[-1])
+            def _encode_T(X, psi_c_X, psi_v_Y):
+                X_full_v = lax.all_gather(X, "y", axis=2, tiled=True)
+                R = jnp.einsum("kvsN,bcvk->bcksN", jnp.conj(psi_v_Y), X_full_v)
+                R_full_c = lax.all_gather(R, "x", axis=1, tiled=True)
+                return jnp.einsum("kctM,bcksN->bMNtsk", psi_c_X, R_full_c)
 
-                def _encode_T_B(X, psi_c_Y, psi_v_X):
-                    return _ring_sum_B_encode(X, psi_c_Y, psi_v_X, X.shape[2], px, py,
-                                              psi_v_X.shape[-1], psi_c_Y.shape[-1])
-            else:
-                def _encode_T(X, psi_c_X, psi_v_Y):
-                    X_full_v = lax.all_gather(X, "y", axis=2, tiled=True)
-                    R = jnp.einsum("kvsN,bcvk->bcksN", jnp.conj(psi_v_Y), X_full_v)
-                    R_full_c = lax.all_gather(R, "x", axis=1, tiled=True)
-                    return jnp.einsum("kctM,bcksN->bMNtsk", psi_c_X, R_full_c)
-
-                def _encode_T_B(X, psi_c_Y, psi_v_X):
-                    X_full_c = lax.all_gather(X, "x", axis=1, tiled=True)
-                    X_full = lax.all_gather(X_full_c, "y", axis=2, tiled=True)
-                    R = jnp.einsum("kcsN,bcvk->bvksN", jnp.conj(psi_c_Y), X_full)
-                    return jnp.einsum("kvtM,bvksN->bMNtsk", psi_v_X, R)
+            def _encode_T_B(X, psi_c_Y, psi_v_X):
+                X_full_c = lax.all_gather(X, "x", axis=1, tiled=True)
+                X_full = lax.all_gather(X_full_c, "y", axis=2, tiled=True)
+                R = jnp.einsum("kcsN,bcvk->bvksN", jnp.conj(psi_c_Y), X_full)
+                return jnp.einsum("kvtM,bvksN->bMNtsk", psi_v_X, R)
 
             _T_term_A = _shard_map_fn(
                 _encode_T,

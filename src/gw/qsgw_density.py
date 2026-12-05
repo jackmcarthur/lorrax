@@ -96,6 +96,7 @@ mixing, and is small exactly when that mixing is.
 
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import NamedTuple
 
 import numpy as np
@@ -254,6 +255,22 @@ def rotate_band_axis(X, U, *, mesh: Mesh, axis: int, to_qp: bool,
     return jax.lax.with_sharding_constraint(out, NamedSharding(mesh, out_spec))
 
 
+@lru_cache(maxsize=None)
+def _rotate_band_face_kernel(mesh: Mesh, to_qp: bool, tile_bytes: int):
+    from distrib_la import cuda_lhs_jit, panel_matmul
+    face = NamedSharding(mesh, band_rotation_spec())
+
+    @cuda_lhs_jit(mesh, out_shardings=face)
+    def _run(A_f, U_f):
+        if to_qp:
+            mid = panel_matmul(A_f, U_f, mesh=mesh, panel_bytes=tile_bytes)
+            return panel_matmul(U_f, mid, mesh=mesh, panel_bytes=tile_bytes, transa="C")
+        mid = panel_matmul(A_f, U_f, mesh=mesh, panel_bytes=tile_bytes, transb="C")
+        return panel_matmul(U_f, mid, mesh=mesh, panel_bytes=tile_bytes)
+
+    return _run
+
+
 def rotate_band_matrix(A, U, *, mesh: Mesh, to_qp: bool):
     """``A_QP = U^dagger A_DFT U`` (``to_qp``) or ``A_DFT = U A_QP U^dagger``.
 
@@ -273,23 +290,13 @@ def rotate_band_matrix(A, U, *, mesh: Mesh, to_qp: bool):
             and int(A.shape[-1]) % px == 0
             and int(U.shape[-2]) == int(A.shape[-1])
             and int(U.shape[-1]) == int(A.shape[-1])):
-        from distrib_la import panel_matmul
         from runtime.tiles import TILE_BYTES
 
         face = NamedSharding(mesh, band_rotation_spec())
         dtype = jnp.result_type(A.dtype, U.dtype)
         A_f = jax.lax.with_sharding_constraint(A.astype(dtype), face)
         U_f = jax.lax.with_sharding_constraint(U.astype(dtype), face)
-        if to_qp:
-            # A_QP = U^H @ (A_DFT @ U)
-            mid = panel_matmul(A_f, U_f, mesh=mesh, panel_bytes=TILE_BYTES)
-            out = panel_matmul(U_f, mid, mesh=mesh, panel_bytes=TILE_BYTES,
-                               transa="C")
-        else:
-            # A_DFT = U @ (A_QP @ U^H)
-            mid = panel_matmul(A_f, U_f, mesh=mesh, panel_bytes=TILE_BYTES,
-                               transb="C")
-            out = panel_matmul(U_f, mid, mesh=mesh, panel_bytes=TILE_BYTES)
+        out = _rotate_band_face_kernel(mesh, bool(to_qp), int(TILE_BYTES))(A_f, U_f)
         return jax.lax.with_sharding_constraint(out, face)
 
     A = rotate_band_axis(A, U, mesh=mesh, axis=2,

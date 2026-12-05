@@ -158,11 +158,18 @@ def eigh_plan(mesh, n):
                     budget_bytes=shared_device_room("epsmat eigh"))
 
 
+@functools.lru_cache(maxsize=None)
+def _pm_kernel(mesh, transa: str, transb: str, panel_bytes: int):
+    import distrib_la as dla
+    return dla.cuda_lhs_jit(
+        mesh,
+        functools.partial(dla.panel_matmul, mesh=mesh, panel_bytes=panel_bytes,
+                          transa=transa, transb=transb))
+
+
 def _pm(a, b, mesh, transa="N", transb="N"):
     """``op(a) @ op(b)`` for ``(1, ·, ·)`` faces (distrib_la.panel_matmul)."""
-    import distrib_la as dla
-    return dla.panel_matmul(a, b, mesh=mesh, panel_bytes=PANEL_BYTES,
-                            transa=transa, transb=transb)
+    return _pm_kernel(mesh, transa, transb, int(PANEL_BYTES))(a, b)
 
 
 @functools.lru_cache(maxsize=None)

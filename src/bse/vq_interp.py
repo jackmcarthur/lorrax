@@ -95,24 +95,21 @@ from __future__ import annotations
 import os
 from functools import lru_cache, partial
 
-import h5py
 import numpy as np
 
 import jax
 import jax.numpy as jnp
-from jax import lax, shard_map
+from jax import lax
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from common.collectives import (agree_io_error, device_put_process_local,
-                                device_put_process_tiles, transpose_xy,
-                                xy_tile_mesh)
+                                device_put_process_tiles, transpose_xy)
 from ffi import _services      # noqa: F401  (path bootstrap; dies with the
                                  # owner's workspace fix -- see _services.py)
 
 _services.ensure_on_path()
 
 from distrib_la import plan as linalg_plan                          # noqa: E402
-from distrib_la import eigh_local
 
 # pipeline constants (§13.5 production shape; reference values verbatim)
 ALPHA = 0.30          # Gaussian split width, 1/bohr; broad optimum ~1.5-2x dq
@@ -140,7 +137,6 @@ def relF(a, b):
 # its own copy), so both refuse to shard on most decks.  See
 # common/sharding_fit.py for the measured evidence and the durable fix.
 from common.sharding_fit import fit_sharding as _ns              # noqa: E402
-from common.sharding_fit import legal_spec as _legal_spec        # noqa: E402
 
 # The ζ file's PUBLIC API.  TOP-LEVEL name only: ``zeta_loader.loader`` would be
 # a past-the-API edge and ``tools/lint/test_layering.py`` fails on those.  The
@@ -1018,9 +1014,6 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
     nq, n_mu = zx["nq"], zx["n_mu"]
     ngkmax = zx["ngkmax"]
     ndev = int(mesh_xy.devices.size)
-    from common.staged_reshard import face_to_batch_reshard, batch_to_face_reshard
-    face_to_q = face_to_batch_reshard(mesh_xy)
-    q_to_face = batch_to_face_reshard(mesh_xy)
     if n_mu % ndev:
         raise ValueError('prepare_coarse needs the canonical all-rank centroid carrier')
     n_mu_logical = int(zx.get('n_mu_logical', n_mu))
@@ -1028,36 +1021,12 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
         raise ValueError('prepare_coarse: invalid logical centroid count')
     if keep_host_mirrors:
         _diagnostic_host_bound('prepare_coarse host mirrors', 32*nq*n_mu*n_mu)
-    # ONE resolved plan for the whole q loop: platform / compiled-capability
-    # / coverage / geometry guards all fire here, before any q is touched
-    # (see distrib_la.resolve_backend), and the plan then carries the backend,
-    # operand-sharding contract and the batch behaviour to the call site
-    # below.  auto|off resolve to the q-batched native path.  Hoisted, not
-    # per-chunk: resolution dlopens, and the first FFI call builds a BLACS /
-    # cuSOLVERMp context (scorecard L §5).
-    eigh_plan = linalg_plan(
-        "eigh", mesh_xy, backend=eigh_backend,
-        batched_route=distrib_la_batched_route)
     q_chunk = int(min(q_chunk, nq,
                       max(ndev, ndev * (5e9 // (n_mu * ngkmax * 16 * ndev)))))
     assert np.max(np.abs(zx["qfr"][:, 2])) < 1e-12, "slab pipeline needs q_z=0"
     degrees = lr_fit_degrees(zx, e_cut=fit_ecut) if degrees is None else degrees
     GS = lr_gset(zx, alpha)
     nG = GS.shape[1]
-    # q-batched layout: every device owns whole matrices for its own q.  That
-    # needs nq_chunk % ndev == 0, which a deck with fewer BZ q-points than
-    # devices can never satisfy (4x4x1 => nq=16, at P=64 there is nothing to
-    # split).  _ns degrades to replicated, loudly, in exactly that regime; when
-    # the chunk does divide, the spec is returned unchanged and no HLO moves.
-    # The RAGGED TAIL is fitted separately: nq % q_chunk can leave a short last
-    # chunk that is illegal even when the full ones are legal.
-    def _qb(nb_lead):
-        return (_ns(mesh_xy, P(("x", "y"), None), (nb_lead, n_mu),
-                    "prepare_coarse.qb2"),
-                _ns(mesh_xy, P(("x", "y"), None, None), (nb_lead, n_mu, ngkmax),
-                    "prepare_coarse.qb3"))
-
-    qb2, qb3 = _qb(q_chunk)
 
     # ── host geometry/kernel prep (cheap per-q numpy vector math) ────────
     # v rows zero-padded to ngkmax (``v_sphere_padded``): pad channels
@@ -1079,198 +1048,60 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
                     jnp.asarray(zx["rmu_frac"]), 0)        # (n_μ, 3) trace const
     GS_f = jnp.asarray(GS.T.astype(np.float64))          # (nG, 3) trace const
 
-    # The two batch kernels are built PER DISTINCT CHUNK LENGTH (at most two:
-    # the full q_chunk and the ragged tail), because their shardings depend on
-    # whether that length divides the device count.  Cached, so the compile
-    # count is unchanged when nq % q_chunk == 0 — the common case.
-    _KERNELS: dict = {}
-
-    def _kernels(nb_lead):
-        if nb_lead in _KERNELS:
-            return _KERNELS[nb_lead]
-        qb2_b, qb3_b = _qb(nb_lead)
-        _KERNELS[nb_lead] = (
-            _make_eigh_batch(qb2_b, qb3_b),
-            _make_clean_split(qb3_b),
-            _make_fused_eigh_clean_split(qb2_b, qb3_b),
-        )
-        return _KERNELS[nb_lead]
-
-    def _make_eigh_batch(qb2, qb3):
-        @partial(jax.jit, out_shardings=(qb2, qb3))
-        def _eigh_batch(C):
-            C = face_to_q(C)
-            lam, R = eigh_local(C)
-            return lam, R
-        return _eigh_batch
-
-    def _clean_split_body(lam, R, ZGq, v_ref, v_lr, idx, qfr_b, mm=None,
-                          rmu_in=None, gs_in=None):
-        # ``mm``: the face GEMM (distrib_la.matmul) of the face route; None, the q owner's
-        # whole-matrix einsums.
-        rmu_loc = rmu if rmu_in is None else rmu_in
-        gs_loc = GS_f if gs_in is None else gs_in
-        ZGq = jnp.where(jnp.arange(n_mu)[None, :, None] < n_mu_logical, ZGq, 0)
-        # S_q = R g_ε(Λ) R^H  (analytic Tikhonov filter of C_q; §12.3)
-        g = lam ** 2 / (lam ** 2
-                        + (eps_tik * lam.max(axis=1, keepdims=True)) ** 2)
-        S = (jnp.einsum("bmr,br,bnr->bmn", R, g, jnp.conj(R)) if mm is None
-             else mm(R * g[:, None, :], R, transb="C"))
-        Sc = jnp.conj(S)
-        # V_ref − V_LR from the sphere factors A = ζ̃√v  (V = conj(A)A^T)
-        A_ref = ZGq * jnp.sqrt(v_ref)[:, None, :]
-        A_lr = ZGq * jnp.sqrt(v_lr)[:, None, :]
-        if mm is None:
-            V_delta = jnp.einsum("bmg,bng->bmn", jnp.conj(A_ref), A_ref) \
-                - jnp.einsum("bmg,bng->bmn", jnp.conj(A_lr), A_lr)
-            V_SRc = Sc @ V_delta @ Sc
-            zt = S @ ZGq                     # cleaned ζ̃ on the sphere (rows μ)
-        else:
-            V_delta = (mm(jnp.conj(A_ref), A_ref, transb="T")
-                       - mm(jnp.conj(A_lr), A_lr, transb="T"))
-            V_SRc = mm(mm(Sc, V_delta), Sc)
-            zt = mm(S, ZGq)
-        # (c) phase-factored cleaned form factors on the superset
-        zt_ext = jnp.concatenate(
-            [zt, jnp.zeros((zt.shape[0], n_mu, 1), zt.dtype)], axis=2)
-        ztg = jnp.take_along_axis(zt_ext, idx[:, None, :], axis=2)
-        qG = qfr_b[:, None, :] + gs_loc[None, :, :]        # (b, nG, 3)
-        ph = jnp.exp(2j * jnp.pi * jnp.einsum("mi,bgi->bmg", rmu_loc, qG))
-        return S, V_SRc, ph * ztg
-
-    def _make_clean_split(qb3):
-        def split(*args):
-            S, V, F = _clean_split_body(*args)
-            return S, q_to_face(V), F
-        return jax.jit(split, out_shardings=(qb3, NamedSharding(mesh_xy, P(None, 'x', 'y')), qb3))
-
-    def _make_fused_eigh_clean_split(qb2, qb3):
-        """Fused ``face_to_q -> shard_map(hermitize + eigh_local + clean_split) -> q_to_face``."""
-        q_sharded = (qb3.spec == P(("x", "y"), None, None)
-                     and qb2.spec == P(("x", "y"), None))
-
-        if q_sharded:
-            def _local_fused(c_loc, zg_loc, v_ref_l, v_lr_l, idx_l, qfr_l,
-                             rmu_l, gs_l):
-                c_h = 0.5 * (c_loc + jnp.conj(jnp.swapaxes(c_loc, -2, -1)))
-                lam, R = eigh_local(c_h)
-                return _clean_split_body(
-                    lam, R, zg_loc, v_ref_l, v_lr_l, idx_l, qfr_l,
-                    mm=None, rmu_in=rmu_l, gs_in=gs_l)
-
-            _sm_fused = shard_map(
-                _local_fused, mesh=mesh_xy,
-                in_specs=(P(("x", "y"), None, None), P(("x", "y"), None, None),
-                          P(("x", "y"), None), P(("x", "y"), None),
-                          P(("x", "y"), None), P(("x", "y"), None),
-                          P(), P()),
-                out_specs=(P(("x", "y"), None, None), P(("x", "y"), None, None),
-                           P(("x", "y"), None, None)),
-                check_vma=False)
-
-            @partial(jax.jit, out_shardings=(qb3, NamedSharding(mesh_xy, P(None, 'x', 'y')), qb3))
-            def _fused(C_raw, ZGq, v_ref, v_lr, idx, qfr_b):
-                C_q = face_to_q(C_raw)
-                S, V, F = _sm_fused(C_q, ZGq, v_ref, v_lr, idx, qfr_b, rmu, GS_f)
-                return S, q_to_face(V), F
-            return _fused
-
-        @partial(jax.jit, out_shardings=(qb3, NamedSharding(mesh_xy, P(None, 'x', 'y')), qb3))
-        def _fused_rep(C_raw, ZGq, v_ref, v_lr, idx, qfr_b):
-            C_q = face_to_q(C_raw)
-            C_h = 0.5 * (C_q + jnp.conj(jnp.swapaxes(C_q, -2, -1)))
-            lam, R = eigh_local(C_h)
-            S, V, F = _clean_split_body(lam, R, ZGq, v_ref, v_lr, idx, qfr_b)
-            return S, q_to_face(V), F
-        return _fused_rep
-
-    # The face route (a mesh backup at every whole-matrix site): a
-    # chunk whose q count does not divide the mesh (the q-batched layout degrades to
-    # replicated) or whose whole matrices per q owner do not fit beside what is live runs
-    # with every n_μ x n_μ operand tiled: the eigh in the room through distrib_la's
-    # place() (route (c) where whole matrices fit and are faster, else the whole mesh),
-    # the products by the face GEMM. n_μ tiles the mesh, as C_q's own face does.
+    # Single unified execution path via distrib_la.plan("eigh", batched_route=...)
+    # and distrib_la.matmul(..., batched_route="auto"): no manual 3-way route
+    # split and no dual-compile AOT probe.
     from lxkit import memory
-    from distrib_la import matmul as _face_mm
+    from distrib_la import cuda_lhs_jit, matmul as _face_mm
     from common.gpu_utils import shared_device_room
+    from runtime.padding import padded_axis
     face3 = NamedSharding(mesh_xy, P(None, "x", "y"))
     rep = NamedSharding(mesh_xy, P())
-    _routes: dict = {}
+    zg_sh = NamedSharding(mesh_xy, P(None, ("x", "y"), None))
+    gpad = int(padded_axis(ngkmax, mesh_xy, spec=P(None, "x", "y"), axis=2,
+                           name="VQ interpolation sphere G").carrier)
+    _chunk_programs: dict = {}
 
-    def _on_face(nb):
-        if nb not in _routes:
-            if nb % ndev:
-                _routes[nb] = True
-            else:
-                # Each route's chunk program (eigh and split) compiled at its own layout's
-                # abstract operands (C, its ζ slab and the q tables), never run.
-                from runtime.aot_memory import compiled_price
-                tables = lambda sh: tuple(jax.ShapeDtypeStruct((nb, *a.shape[1:]), a.dtype, sharding=sh)
-                                          for a in (v_ref_all, v_lr_all, idx_all, zx["qfr"]))
-                c_abs = jax.ShapeDtypeStruct((nb, n_mu, n_mu), np.complex128, sharding=face3)
-                zeta = lambda spec: jax.ShapeDtypeStruct((nb, n_mu, ngkmax), np.complex128,
-                                                          sharding=NamedSharding(mesh_xy, spec))
-
-                def owners(c, zg, *t):
-                    _eigh, split, fused = _kernels(nb)
-                    native = eigh_plan.is_native and distrib_la_batched_route == "auto"
-                    if native:
-                        return fused(c, zg, *t)
-                    herm = 0.5 * (c + jnp.conj(transpose_xy(c, mesh_xy)))
-                    lam, R = eigh_plan.batched(herm)
-                    R = face_to_q(R)
-                    return split(lam, R, zg, *t)
-
-                def tiles(c, zg, *t):
-                    plan, herm, split = _face_parts(nb)
-                    return split(*plan.batched(herm(c)), zg, *t)
-                whole = lambda: compiled_price(owners, c_abs, zeta(P(("x", "y"), None, None)),
-                                               *tables(_qb(nb)[0]), ranks=ndev, face=False,
-                                               arguments=True, source="q-owner chunk program")
-                tiled = lambda: compiled_price(tiles, c_abs, zeta(P(None, ("x", "y"), None)),
-                                               *tables(rep), ranks=ndev, face=True,
-                                               arguments=True, source="face chunk program")
-                _routes[nb] = memory.admit(f"BSE V(q) coarse chunk {nb} x {n_mu}^2", (
-                    ("q-batched", whole), ("face", tiled)),
-                    int(shared_device_room("BSE V(q) coarse chunk"))) == "face"
-        return _routes[nb]
-
-    _face_programs: dict = {}
-
-    def _face_parts(nb):
-        # Keyed by the rooms too: the eigh plan and the GEMMs decide their routes in them.
-        rooms = (shared_device_room("BSE V(q) coarse eigh"), int(shared_device_room("BSE V(q) coarse GEMM")))
+    def _chunk_parts(nb):
+        rooms = (shared_device_room("BSE V(q) coarse eigh"),
+                 int(shared_device_room("BSE V(q) coarse GEMM")))
         key = (nb, *map(memory.bucket, rooms))
-        if key not in _face_programs:
-            fplan = linalg_plan("eigh", mesh_xy, backend=eigh_backend, n=n_mu, budget_bytes=rooms[0])
-            mm = partial(_face_mm, mesh=mesh_xy, batched_route="auto", budget_bytes=rooms[1])
+        if key not in _chunk_programs:
+            fplan = linalg_plan("eigh", mesh_xy, backend=eigh_backend, n=n_mu,
+                                batched_route=distrib_la_batched_route,
+                                budget_bytes=rooms[0])
+            mm = partial(_face_mm, mesh=mesh_xy, batched_route="auto",
+                         budget_bytes=rooms[1])
             herm = _hermitize_face3_fn(mesh_xy)
+            out = _ns(mesh_xy, P(None, "x", "y"), (nb, n_mu, n_mu),
+                      "prepare_coarse.face_S")
 
-            out = _ns(mesh_xy, P(None, "x", "y"), (nb, n_mu, n_mu), "prepare_coarse.face_S")
-            from runtime.padding import padded_axis
-            gpad = int(padded_axis(ngkmax, mesh_xy, spec=P(None,'x','y'), axis=2,
-                                  name='VQ interpolation sphere G').carrier)
-
-            @partial(jax.jit, out_shardings=(out, out,
-                NamedSharding(mesh_xy, P(None, ('x', 'y'), None))))
+            @cuda_lhs_jit(mesh_xy, out_shardings=(out, out, zg_sh))
             def split(lam, R, ZGq, v_ref, v_lr, idx, qfr_b):
-                ZGq = jnp.pad(ZGq, ((0,0),(0,0),(0,gpad-ngkmax)))
-                v_ref = jnp.pad(v_ref, ((0,0),(0,gpad-ngkmax)))
-                v_lr = jnp.pad(v_lr, ((0,0),(0,gpad-ngkmax)))
+                if gpad > ngkmax:
+                    ZGq = jnp.pad(ZGq, ((0, 0), (0, 0), (0, gpad - ngkmax)))
+                    v_ref = jnp.pad(v_ref, ((0, 0), (0, gpad - ngkmax)))
+                    v_lr = jnp.pad(v_lr, ((0, 0), (0, gpad - ngkmax)))
                 ZG = jax.lax.with_sharding_constraint(ZGq, face3)
-                return _clean_split_body(lam, R, ZG, v_ref, v_lr, idx, qfr_b, mm=mm)
-            _face_programs[key] = (fplan, herm, split)
-        return _face_programs[key]
+                ZG = jnp.where(jnp.arange(n_mu)[None, :, None] < n_mu_logical, ZG, 0)
+                # S_q = R g_ε(Λ) R^H  (analytic Tikhonov filter of C_q; §12.3)
+                g = lam ** 2 / (lam ** 2
+                                + (eps_tik * lam.max(axis=1, keepdims=True)) ** 2)
+                S = mm(R * g[:, None, :], R, transb="C")
+                Sc = jnp.conj(S)
+                # V_ref − V_LR in ONE GEMM: conj(ZG) * (v_ref - v_lr) @ ZG^T
+                V_delta = mm(jnp.conj(ZG) * (v_ref - v_lr)[:, None, :], ZG, transb="T")
+                V_SRc = mm(mm(Sc, V_delta), Sc)
+                zt = mm(S, ZG)
+                zt_ext = jnp.concatenate(
+                    [zt, jnp.zeros((zt.shape[0], n_mu, 1), zt.dtype)], axis=2)
+                ztg = jnp.take_along_axis(zt_ext, idx[:, None, :], axis=2)
+                qG = qfr_b[:, None, :] + GS_f[None, :, :]
+                ph = jnp.exp(2j * jnp.pi * jnp.einsum("mi,bgi->bmg", rmu, qG))
+                return S, V_SRc, ph * ztg
 
-    def _face_chunk(sl, nb):
-        fplan, herm, split = _face_parts(nb)
-        lam, R = fplan.batched(herm(C_q[sl]))
-        zg = NamedSharding(mesh_xy, P(None, ('x', 'y'), None))
-        return split(lam, R, zx["ZG"].read_q_slab(sl.start, nb, sharding=zg),
-                     device_put_process_local(v_ref_all[sl], rep),
-                     device_put_process_local(v_lr_all[sl], rep),
-                     device_put_process_local(idx_all[sl], rep),
-                     device_put_process_local(zx["qfr"][sl], rep))
+            _chunk_programs[key] = (fplan, herm, split)
+        return _chunk_programs[key]
 
     S_np = (np.empty((nq, n_mu, n_mu), dtype=np.complex128)
             if keep_host_mirrors else None)
@@ -1291,7 +1122,6 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
                          f.transpose(0, 2, 1), 0)
 
     _fit_col_cache: dict = {}
-    _clean_split_cache: dict = {}
 
     def save_fit_columns(sl, f):
         # A reshard, followed only by reads of this process's local μ blocks.
@@ -1320,86 +1150,22 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
         agree_io_error(error, path='VQ local fit',
                        stage=f'vq_interp.fit_columns.{sl.start}.{sl.stop}')
 
-    def C_herm(sl):
-        """Hermitised C_q, PER CHUNK.  ``C_q`` is a device array sharded on the
-        (μ, ν) face (``build_cq`` no longer host-gathers); slicing the q axis
-        (replicated) and hermitising stay ON DEVICE via point-to-point
-        ``transpose_xy`` — no per-proc host copy and no GSPMD all-gather.
-        (numpy ``C_q`` still works — ``xy_tile_mesh`` returns None — preserving
-        the old host path for callers/tests that pass a replicated array.)"""
-        c = C_q[sl]
-        cmesh = xy_tile_mesh(c)
-        if cmesh is not None:
-            return _hermitize_face3_fn(cmesh)(c)
-        return 0.5 * (c + jnp.conj(jnp.swapaxes(c, -2, -1)))
-
     for q0 in range(0, nq, q_chunk):
         sl = slice(q0, min(q0 + q_chunk, nq))
         nb_lead = sl.stop - sl.start
-        if _on_face(nb_lead):
-            S_b, V_b, F_b = _face_chunk(sl, nb_lead)
-            if keep_host_mirrors:
-                S_np[sl], V_SRc_np[sl] = _to_host(S_b), _to_host(V_b)
-            else:
-                V_dev_chunks.append(V_b)
-            save_fit_columns(sl, F_b)
-            continue
-        (_eigh_batch, _clean_split, _fused_eigh_clean_split) = _kernels(nb_lead)
-        qb2, qb3 = _qb(nb_lead)
-        from runtime.aot_memory import compiled_price
-        if (eigh_plan.is_native
-                and distrib_la_batched_route == "auto"):
-            c_in = C_q[sl]
-            if not isinstance(c_in, jax.Array):
-                c_in = device_put_process_local(np.asarray(c_in), face3)
-            operands = (
-                c_in,
-                zx["ZG"].read_q_slab(sl.start, nb_lead, sharding=qb3),
-                device_put_process_local(v_ref_all[sl], qb2),
-                device_put_process_local(v_lr_all[sl], qb2),
-                device_put_process_local(idx_all[sl], qb2),
-                device_put_process_local(zx["qfr"][sl], qb2))
-            sig = ("fused", nb_lead, tuple((a.shape, a.dtype, a.sharding) for a in operands))
-            hit = _clean_split_cache.get(sig)
-            if hit is None:
-                executable = _fused_eigh_clean_split.lower(*operands).compile()
-                price = compiled_price(compiled=executable, ranks=ndev, face=True,
-                                       source='VQ fused q-owner eigh+cleaning+face output')
-                _clean_split_cache[sig] = (executable, price)
-            else:
-                executable, price = hit
-            memory.admit('BSE V(q) cleaned chunk', (('staged matrix faces', price),),
-                         memory.room(bucketed=False))
-            S_b, V_b, F_b = executable(*operands)
-        else:
-            # Explicit distributed-FFI request.
-            lam, R = eigh_plan.batched(C_herm(sl))
-            R = face_to_q(R)
-            operands = (
-                lam, R,
-                zx["ZG"].read_q_slab(sl.start, nb_lead, sharding=qb3),
-                device_put_process_local(v_ref_all[sl], qb2),
-                device_put_process_local(v_lr_all[sl], qb2),
-                device_put_process_local(idx_all[sl], qb2),
-                device_put_process_local(zx["qfr"][sl], qb2))
-            sig = (nb_lead, tuple((a.shape, a.dtype, a.sharding) for a in operands))
-            hit = _clean_split_cache.get(sig)
-            if hit is None:
-                executable = _clean_split.lower(*operands).compile()
-                price = compiled_price(compiled=executable, ranks=ndev, face=True,
-                                       source='VQ q-owner cleaning and face output')
-                _clean_split_cache[sig] = (executable, price)
-            else:
-                executable, price = hit
-            memory.admit('BSE V(q) cleaned chunk', (('staged matrix faces', price),),
-                         memory.room(bucketed=False))
-            S_b, V_b, F_b = executable(*operands)
-        # ``_to_host``, not device_get: S_b/V_b/F_b are q-sharded qb3 across
-        # the whole mesh, so at P>1 their shards span other processes.  This
-        # is the deterministic loop ``_to_host``'s docstring relies on.
+        fplan, herm, split = _chunk_parts(nb_lead)
+        c_in = C_q[sl]
+        if not isinstance(c_in, jax.Array):
+            c_in = device_put_process_local(np.asarray(c_in), face3)
+        lam, R = fplan.batched(herm(c_in))
+        S_b, V_b, F_b = split(
+            lam, R, zx["ZG"].read_q_slab(sl.start, nb_lead, sharding=zg_sh),
+            device_put_process_local(v_ref_all[sl], rep),
+            device_put_process_local(v_lr_all[sl], rep),
+            device_put_process_local(idx_all[sl], rep),
+            device_put_process_local(zx["qfr"][sl], rep))
         if keep_host_mirrors:
-            S_np[sl] = _to_host(S_b)
-            V_SRc_np[sl] = _to_host(V_b)
+            S_np[sl], V_SRc_np[sl] = _to_host(S_b), _to_host(V_b)
         else:
             V_dev_chunks.append(V_b)
         save_fit_columns(sl, F_b)

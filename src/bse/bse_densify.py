@@ -59,8 +59,6 @@ log = get_logger(__name__)
 _LR_CONVERT_CACHE: dict = {}
 
 
-def _stack1_op(rows): return jnp.stack(rows, axis=1)
-def _slice_col_op(ft, a): return ft[:, a]
 def _reorder_lr_op(rows, order): return jnp.take_along_axis(rows, order[:, :, None], axis=1)
 def _pad_q_op(c, carrier): return jnp.pad(c, ((0, carrier - c.shape[0]), (0, 0), (0, 0)))
 def _id_op(c): return c
@@ -938,8 +936,9 @@ def _srlr_terms(restart_file, wfn, sym, meta, params, *, coarse_grid,
     if S_cart is None:
         raise ValueError(f"GATE srlr_head_tensor: no S tensor ({_prov}); the P "
                          "model's head anchor needs S_cart_head or dipole.h5.")
-    from common.collectives import (agree_io_error, device_put_process_tiles,
-                                    psum_replicate)
+    from common.collectives import (agree_io_error, device_put_process_local,
+                                    device_put_process_tiles, psum_replicate)
+    from jax import shard_map
     carrier = int(Ft.shape[-1])
     r_mu_carrier = np.zeros((carrier, 3), dtype=np.float64)
     r_mu_carrier[:n_rmu] = r_mu
@@ -967,6 +966,21 @@ def _srlr_terms(restart_file, wfn, sym, meta, params, *, coarse_grid,
         raise ValueError('srlr: nonfinite distributed form-factor fit residual')
     info['relres_F'] = float(np.sqrt(residual[0]/max(residual[1], 1e-300)))
     mu_sh = NamedSharding(mesh_xy, P(None, None, ('x', 'y')))
+    rep = NamedSharding(mesh_xy, P())
+    m0 = next(iter(local_models.values()))
+    n_mon = int(m0["cF"].shape[0])
+    # Stage compact polynomial coefficients once on device so both coarse and
+    # fine terms() evaluate F_m(q) directly on GPU with zero (n, n_L, mu) H2D copy.
+    cF_dev = device_put_process_tiles(
+        (n_mon, n_L, carrier), mu_sh,
+        lambda idx: local_models[(idx[-1].start or 0, idx[-1].stop or carrier)]["cF"].reshape(
+            n_mon, n_L, (idx[-1].stop or carrier) - (idx[-1].start or 0)))
+    rmu_dev = device_put_process_tiles(
+        (carrier, 3), NamedSharding(mesh_xy, P(('x', 'y'), None)),
+        lambda idx: local_models[(idx[0].start or 0, idx[0].stop or carrier)]["r_mu"])
+    gam_dev = device_put_process_tiles(
+        (n_L, carrier), NamedSharding(mesh_xy, P(None, ('x', 'y'))),
+        lambda idx: local_gamma[(idx[-1].start or 0, idx[-1].stop or carrier)])
 
     def terms(qcs, v):
         n = len(qcs)
@@ -975,30 +989,38 @@ def _srlr_terms(restart_file, wfn, sym, meta, params, *, coarse_grid,
         w = LC.window(qn, r_a, r_b)
         on = np.flatnonzero((w > 0.0) & (qn > 1e-9))
         g = np.flatnonzero(qn <= 1e-9)
-        model = next(iter(local_models.values()))
         if on.size:
-            D[on] = w[on, None, None]*LC.screened_lr(LC.model_P(model, qcs[on]), v[on])
+            D[on] = w[on, None, None]*LC.screened_lr(LC.model_P(m0, qcs[on]), v[on])
         D[g] = D0
-        tiles, error = {}, None
-        try:
-            for key, model in local_models.items():
-                block = np.zeros((n, n_L, key[1]-key[0]), np.complex128)
-                if on.size:
-                    block[on] = LC.model_rows(model, qcs[on])
-                block[g] = local_gamma[key]
-                tiles[key] = block
-        except Exception as exc:
-            error = exc
-        agree_io_error(error, path=restart_file, stage=f'srlr.local_rows.{n}')
-        def tile(index):
-            mu = index[-1]
-            key = (mu.start or 0, mu.stop or carrier)
-            return tiles[key][index[:-1]]
         from lxkit import memory
         memory.admit('srlr model rows', (('owned centroid rows', memory.priced(
             0, 'placed long-range row array', spread=16*n*n_L*carrier,
             ranks=int(mesh_xy.size))),), memory.room(bucketed=False))
-        A = device_put_process_tiles((n, n_L, carrier), mu_sh, tile)
+        has_on, has_g = bool(on.size), bool(g.size)
+        A_on_d = device_put_process_local(
+            LC._monomials(qcs[on, :m0["dim"]], m0["deg"], m0["r_fit"]) if has_on
+            else np.zeros((0, n_mon), np.float64), rep)
+        qc_on_d = device_put_process_local(
+            qcs[on] if has_on else np.zeros((0, 3), np.float64), rep)
+        on_d = device_put_process_local(on.astype(np.int32), rep)
+        g_d = device_put_process_local(g.astype(np.int32), rep)
+
+        def _eval_local(cF_l, rmu_l, gam_l, A_l, qc_l, on_l, g_l):
+            out = jnp.zeros((n, n_L, rmu_l.shape[0]), dtype=jnp.complex128)
+            if has_on:
+                F_on = (jnp.einsum("qm,mlu->qlu", A_l, cF_l)
+                        * jnp.exp(-1j * (qc_l @ rmu_l.T))[:, None, :])
+                out = out.at[on_l].set(F_on)
+            if has_g:
+                out = out.at[g_l].set(gam_l[None])
+            return out
+
+        A = jax.jit(
+            shard_map(_eval_local, mesh=mesh_xy,
+                      in_specs=(P(None, None, ('x', 'y')), P(('x', 'y'), None),
+                                P(None, ('x', 'y')), P(), P(), P(), P()),
+                      out_specs=P(None, None, ('x', 'y')), check_vma=False),
+            out_shardings=mu_sh)(cF_dev, rmu_dev, gam_dev, A_on_d, qc_on_d, on_d, g_d)
         return A, D, on.size
 
     A_c, D_c, n_on_c = terms(qc, v_c)
@@ -1079,22 +1101,28 @@ def _unfold_lr_channels(lr, sym, *, coarse_grid, n_rmu, n_rmu_pad, mesh_xy):
     else:
         tp = t.padded(carrier)
         col_sh = NamedSharding(mesh_xy, P(None, "x"))
-        rows_full = []
         ft_arr = lr["Ft"]
-        is_dev = isinstance(ft_arr, jax.Array)
-        for a in range(n_L):
-            if is_dev:
-                col = _sjit(_slice_col_op, col_sh, ("a",))(ft_arr, a=a)
-            else:
-                col = device_put_process_local(ft_arr[:, a], col_sh)
-            out = unfold_isdf_one_leg(
-                col,
-                source_gvec_components=np.asarray(lr["gvec"][:, a], dtype=np.int32),
-                sym=sym, sym_idx=tp.sym_idx_q, sym_perm=tp.sym_perm,
-                L_table=tp.L_table, q_irr_frac=tp.q_irr_frac, kgrid=tuple(coarse_grid),
-                mesh_xy=mesh_xy, component_action="scalar")
-            rows_full.append(out)
-        Ft = _sjit(_stack1_op, mu3)(tuple(rows_full))                       # (nq, n_L, μ_pad)
+        ft_dev = (ft_arr if isinstance(ft_arr, jax.Array)
+                  else device_put_process_local(ft_arr, mu3))
+        gvecs_all = np.asarray(lr["gvec"], dtype=np.int32)
+
+        @partial(jax.jit, out_shardings=mu3)
+        def _unfold_all_channels(ft_in):
+            # Fuse all n_L channels into ONE XLA compile so the common q·L
+            # phases and output reshard are shared across channels.
+            rows = [
+                unfold_isdf_one_leg(
+                    jax.lax.with_sharding_constraint(ft_in[:, a], col_sh),
+                    source_gvec_components=gvecs_all[:, a],
+                    sym=sym, sym_idx=tp.sym_idx_q, sym_perm=tp.sym_perm,
+                    L_table=tp.L_table, q_irr_frac=tp.q_irr_frac,
+                    kgrid=tuple(coarse_grid), mesh_xy=mesh_xy,
+                    component_action="scalar")
+                for a in range(n_L)
+            ]
+            return jnp.stack(rows, axis=1)
+
+        Ft = _unfold_all_channels(ft_dev)                                   # (nq, n_L, μ_pad)
         nq = Ft.shape[0]
         q_src = tp.q_irr_frac
 
@@ -1588,29 +1616,32 @@ def _read_stored_velocity_sharded(path, *, wfn, wfn_path, sym, mesh, band_range)
 
 
 @lru_cache(maxsize=16)
-def _unfold_vel_comp_kernel(mesh_xy: Mesh, weighted: bool):
-    """Unfold ONE polar time-odd velocity component on 2D-sharded ``P(None, None, 'x', 'y')`` tiles."""
-    from jax import shard_map
+def _unfold_dipole_4comp_kernel(mesh_xy: Mesh, nbp: int, weighted: bool):
+    """Build all 4 2D-sharded ``(4, nk_co, nbp, nbp)`` dipole+f(H) components in ONE kernel."""
+    from jax import lax, shard_map
 
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    bx, by = int(nbp) // px, int(nbp) // py
     in_specs = (
-        (P(None, None, "x", "y"), P(), P(), P(), P(None, "x"), P(None, "y"))
+        (P(None, None, "x", "y"), P(), P(), P(), P(), P(None, "x"), P(None, "y"))
         if weighted else
-        (P(None, None, "x", "y"), P(), P(), P())
+        (P(None, None, "x", "y"), P(), P(), P(), P())
     )
 
-    def _local(parents_loc, take_loc, trs_loc, rot_alpha, *g_args):
-        acc = jnp.zeros(
-            (take_loc.shape[0], parents_loc.shape[2], parents_loc.shape[3]),
-            dtype=parents_loc.dtype,
-        )
-        for beta in range(3):
-            p_b = parents_loc[beta, take_loc]
-            p_b = jnp.where(trs_loc[:, None, None], jnp.conj(p_b), p_b)
-            acc = acc + rot_alpha[:, beta, None, None] * p_b
+    def _local(parents_loc, take_loc, trs_loc, rot_all, f_pad, *g_args):
+        p_t = parents_loc[:, take_loc]  # (3, nk_co, bx, by)
+        p_t = jnp.where(trs_loc[None, :, None, None], jnp.conj(p_t), p_t)
+        vel = jnp.einsum("kab,bkmn->akmn", rot_all, p_t)
         if weighted:
             g_x, g_y = g_args
-            acc = acc * (g_x[:, :, None] * g_y[:, None, :])
-        return acc[None, :, :, :]
+            vel = vel * (g_x[None, :, :, None] * g_y[None, :, None, :])
+        rx, ry = lax.axis_index("x"), lax.axis_index("y")
+        diag_mask = (rx * bx + jnp.arange(bx, dtype=jnp.int32))[:, None] == (
+            ry * by + jnp.arange(by, dtype=jnp.int32))[None, :]
+        f_x = lax.dynamic_slice_in_dim(f_pad, rx * bx, bx, axis=1)
+        f_mat = jnp.where(diag_mask[None], f_x[:, :, None].astype(parents_loc.dtype),
+                          jnp.asarray(0.0, dtype=parents_loc.dtype))
+        return jnp.concatenate((vel, f_mat[None]), axis=0)
 
     return jax.jit(shard_map(
         _local, mesh=mesh_xy, in_specs=in_specs,
@@ -1618,41 +1649,14 @@ def _unfold_vel_comp_kernel(mesh_xy: Mesh, weighted: bool):
 
 
 @lru_cache(maxsize=16)
-def _f_diag_op_kernel(mesh_xy: Mesh, nbp: int):
-    """Build 2D-sharded ``(1, nk_co, nbp, nbp)`` diagonal ``f(H)`` operator on device."""
-    from jax import lax, shard_map
-
-    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
-    bx, by = int(nbp) // px, int(nbp) // py
-
-    def _local(f_pad):
-        rx = lax.axis_index("x")
-        ry = lax.axis_index("y")
-        i_glob = rx * bx + jnp.arange(bx, dtype=jnp.int32)
-        j_glob = ry * by + jnp.arange(by, dtype=jnp.int32)
-        diag_mask = i_glob[:, None] == j_glob[None, :]
-        f_x = lax.dynamic_slice_in_dim(f_pad, rx * bx, bx, axis=1)
-        mat = jnp.where(
-            diag_mask[None, :, :],
-            f_x[:, :, None].astype(jnp.complex128),
-            jnp.asarray(0.0 + 0.0j, dtype=jnp.complex128),
-        )
-        return mat[None, :, :, :]
-
-    return jax.jit(shard_map(
-        _local, mesh=mesh_xy, in_specs=P(),
-        out_specs=P(None, None, "x", "y"), check_vma=False))
-
-
-@lru_cache(maxsize=16)
 def _on_grid_ref_comp_kernel(mesh_xy: Mesh):
-    """Contract ``W^H O_comp(co) W`` directly from 2D-sharded ``(1, nk_co, nbp, nbp)`` tiles."""
+    """Contract ``W^H O(co) W`` across all components directly from 2D-sharded tiles."""
     from jax import shard_map
     from lxkit import ordered_psum
 
     def _local(op_loc, co_loc, wx_loc, wy_loc):
-        op_sub = op_loc[0, co_loc]
-        part = jnp.einsum("nmi,nmp,npj->nij", jnp.conj(wx_loc), op_sub, wy_loc, optimize=True)
+        part = jnp.einsum("nmi,cnmp,npj->ncij", jnp.conj(wx_loc), op_loc[:, co_loc],
+                          wy_loc, optimize=True)
         return ordered_psum(part, ("x", "y"))
 
     return jax.jit(shard_map(
@@ -2029,8 +2033,7 @@ def densified_dipoles(velocity, *, sym, basis, fine, fh_energies,
     f_pad[:, :nb_fit] = f_full
     f_pad_dev = device_put_process_local(f_pad, rep)
 
-    unfold_vel = _unfold_vel_comp_kernel(mesh_xy, weight is not None)
-    f_diag_op = _f_diag_op_kernel(mesh_xy, nbp)
+    unfold_4 = _unfold_dipole_4comp_kernel(mesh_xy, nbp, weight is not None)
     ref_comp_fn = _on_grid_ref_comp_kernel(mesh_xy)
 
     locality = {}
@@ -2039,39 +2042,24 @@ def densified_dipoles(velocity, *, sym, basis, fine, fh_energies,
         locality[_DIPOLE_IMAGES[component]] = image_locality(
             operator_R, tuple(coarse_grid))
 
-    # Stream one 2D-sharded (1, nk_co, nbp, nbp) operator component at a time
-    # into interpolate_band_operator so peak HBM stays O(nk * nb^2 / P).
-    out_parts = []
-    probe_parts = []
-    ref_parts = []
-    for comp in range(4):
-        if comp < 3:
-            if weight is not None:
-                op_comp = unfold_vel(parents_sh, take_dev, trs_dev, rot_dev[:, comp, :], g_x, g_y)
-            else:
-                op_comp = unfold_vel(parents_sh, take_dev, trs_dev, rot_dev[:, comp, :])
-        else:
-            op_comp = f_diag_op(f_pad_dev)
-        out_parts.append(interpolate_band_operator(
-            op_comp, basis.ctilde, coeffs, q_frac,
-            tuple(coarse_grid), mesh_xy, B_at_mu=basis.basis_at_nodes,
-            image_record_fn=lambda _j, op_R, c=comp: _record(c, op_R)))
-        if probe is not None:
-            probe_parts.append(interpolate_band_operator(
-                op_comp, basis.ctilde, coeffs_probe, q_probe,
-                tuple(coarse_grid), mesh_xy, B_at_mu=basis.basis_at_nodes))
-        ref_parts.append(ref_comp_fn(op_comp, co_dev, W_x, W_y))
-        op_comp.delete()
-        if comp == 2:
-            del parents_sh
-    del coeffs, coeffs_probe, W_x, W_y, take_dev, trs_dev, rot_dev, co_dev, f_pad_dev, g_x, g_y
-
-    out = jnp.concatenate(out_parts, axis=1)
-    del out_parts
-    out_probe = jnp.concatenate(probe_parts, axis=1) if probe is not None else None
-    del probe_parts
-    ref_blocks = jnp.stack(ref_parts, axis=1)
-    del ref_parts
+    # Batch all 4 dipole+f(H) components in ONE interpolate_band_operator pass
+    # (4x fewer ctilde / WS-Fourier passes; orbital._component_batch_size still
+    # bounds peak HBM automatically when room is tight).
+    op_4 = (unfold_4(parents_sh, take_dev, trs_dev, rot_dev, f_pad_dev, g_x, g_y)
+            if weight is not None
+            else unfold_4(parents_sh, take_dev, trs_dev, rot_dev, f_pad_dev))
+    del parents_sh
+    out = interpolate_band_operator(
+        op_4, basis.ctilde, coeffs, q_frac,
+        tuple(coarse_grid), mesh_xy, B_at_mu=basis.basis_at_nodes,
+        image_record_fn=_record)
+    out_probe = (interpolate_band_operator(
+        op_4, basis.ctilde, coeffs_probe, q_probe,
+        tuple(coarse_grid), mesh_xy, B_at_mu=basis.basis_at_nodes)
+        if probe is not None else None)
+    ref_blocks = ref_comp_fn(op_4, co_dev, W_x, W_y)
+    op_4.delete()
+    del op_4, coeffs, coeffs_probe, W_x, W_y, take_dev, trs_dev, rot_dev, co_dev, f_pad_dev, g_x, g_y
 
     win = np.asarray(gather_to_host(_slice_lead(out, int(nq))))  # (nq, 4, nb, nb)
     f_win = win[:, 3]

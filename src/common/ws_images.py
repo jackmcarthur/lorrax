@@ -546,18 +546,17 @@ def pair_ws_code(table: dict, rows=None, cols=None) -> np.ndarray:
 
 
 def pair_ws_code_fourier(X_R, table: dict, k, *, code=None, pin=None):
-    """:func:`pair_ws_fourier` from the code table, ``(nk, [n_comp,] n, n)``.
+    """:func:`pair_ws_fourier` from the code table, ``(nk, [n_comp,] m, n)``.
 
     ``X_R`` is CLASS-MAJOR ``(n_c, m, n)`` or component-batched
-    ``(n_c, n_comp, m, n)`` (``ifftn`` R order).  Per k the phases of every
-    class's candidate images are folded into one ``(n_c, nk, n_pat)`` table,
-    then each element gathers its pattern's phase once and multiplies every
-    component: work ``nk * n_c * m * n`` (phase gather amortized across
-    components) and no per-pair weight stack.  ``code`` optionally supplies
-    the ``(n_c, m, n)`` int code already placed on device (e.g. on the
-    tensor's own sharding); ``pin`` constrains the carry inside a jit.
+    ``(n_c, n_comp, m, n)`` (``ifftn`` R order).  Contracts over all ``n_c``
+    classes in one shot per bounded pair slab (when ``pin is None`` — local or
+    inside ``shard_map``) or per bounded ``k`` tile (when ``pin`` preserves
+    unmerged sharded ``(m, n)`` axes), reading ``X_R`` once and writing the
+    output tensor once instead of ``n_c`` HBM read-modify-write passes.
     """
-    keep = pin if pin is not None else (lambda x: x)
+    from runtime.tiles import TILE_BYTES
+
     k = jnp.atleast_2d(jnp.asarray(k, dtype=jnp.float64))
     img = jnp.asarray(table["img"], dtype=jnp.float64)          # (n_c, n_t, 3)
     ph = jnp.where(jnp.asarray(table["valid"])[None],
@@ -575,16 +574,63 @@ def pair_ws_code_fourier(X_R, table: dict, k, *, code=None, pin=None):
         raise ValueError(f"pair_ws_code_fourier: tensor {tuple(X_R.shape)} "
                          f"and code {tuple(code.shape)} disagree")
 
-    def _class(acc, xs):
-        x_c, code_c, lut_c = xs
-        w_c = jnp.take(lut_c, code_c.astype(jnp.int32), axis=1)
-        if batched_comp:
-            return keep(acc + w_c[:, None] * x_c[None]), None
-        return keep(acc + w_c * x_c[None]), None
+    n_c, nk = int(X_R.shape[0]), int(k.shape[0])
+    m_dim, n_dim = int(code.shape[1]), int(code.shape[2])
+    n_comp = int(X_R.shape[1]) if batched_comp else 1
+    out_tail = (n_comp, m_dim, n_dim) if batched_comp else (m_dim, n_dim)
+    out_dtype = jnp.result_type(X_R.dtype, lut.dtype)
+    if nk == 0 or m_dim == 0 or n_dim == 0 or n_c == 0:
+        out0 = jnp.zeros((nk,) + out_tail, dtype=out_dtype)
+        return pin(out0) if pin is not None else out0
 
-    acc0 = keep(jnp.zeros((k.shape[0],) + tuple(X_R.shape[1:]), X_R.dtype))
-    acc, _ = jax.lax.scan(_class, acc0, (X_R, code, lut))
-    return acc
+    item_bytes = int(np.dtype(out_dtype).itemsize)
+    if pin is None:
+        n_pair = m_dim * n_dim
+        budget = min(max(int(TILE_BYTES) // 4, 1 << 20), 64 << 20)
+        slab = max(1, min(n_pair, budget // max(1, n_c * nk * item_bytes)))
+        X_flat = X_R.reshape((n_c, n_comp, n_pair) if batched_comp else (n_c, n_pair))
+        c_flat = code.reshape(n_c, n_pair)
+        sub = 'cqp,ckp->qkp' if batched_comp else 'cqp,cp->qp'
+
+        def _do_slab(x_s, c_s):
+            w_s = jax.vmap(
+                lambda lc, cc: jnp.take(lc, cc.astype(jnp.int32), axis=1))(lut, c_s)
+            return jnp.einsum(sub, w_s, x_s).astype(out_dtype)
+
+        if slab >= n_pair:
+            out_flat = _do_slab(X_flat, c_flat)
+        else:
+            n_slabs = (n_pair + slab - 1) // slab
+            acc0 = jnp.zeros((nk, n_comp, n_pair) if batched_comp else (nk, n_pair),
+                             dtype=out_dtype)
+
+            def _body(i, acc):
+                start = jnp.minimum(i * slab, n_pair - slab)
+                x_s = jax.lax.dynamic_slice_in_dim(X_flat, start, slab, axis=-1)
+                c_s = jax.lax.dynamic_slice_in_dim(c_flat, start, slab, axis=-1)
+                idx = (0, 0, start) if batched_comp else (0, start)
+                return jax.lax.dynamic_update_slice(acc, _do_slab(x_s, c_s), idx)
+
+            out_flat = jax.lax.fori_loop(0, n_slabs, _body, acc0)
+        return out_flat.reshape((nk,) + out_tail)
+
+    k_blk = max(1, min(nk, max(int(TILE_BYTES) // 4, 1 << 20)
+                       // max(1, n_c * m_dim * n_dim * item_bytes)))
+    sub = 'cqmn,ckmn->qkmn' if batched_comp else 'cqmn,cmn->qmn'
+
+    def _do_k(lut_k):
+        w_k = jax.vmap(
+            lambda lc, cc: jnp.take(lc, cc.astype(jnp.int32), axis=1))(lut_k, code)
+        return pin(jnp.einsum(sub, w_k, X_R).astype(out_dtype))
+
+    if k_blk >= nk:
+        return _do_k(lut)
+    n_kblk = (nk + k_blk - 1) // k_blk
+    pad_k = n_kblk * k_blk - nk
+    lut_p = jnp.pad(lut, ((0, 0), (0, pad_k), (0, 0))) if pad_k else lut
+    lut_chunks = lut_p.reshape(n_c, n_kblk, k_blk, lut.shape[2]).swapaxes(0, 1)
+    _, outs = jax.lax.scan(lambda _, lk: (None, _do_k(lk)), None, lut_chunks)
+    return pin(outs.reshape((n_kblk * k_blk,) + out_tail)[:nk])
 
 
 def pair_ws_grid_plan(table: dict, fine_grid, shift=(0.0, 0.0, 0.0)) -> dict:

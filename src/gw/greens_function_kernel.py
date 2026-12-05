@@ -1,6 +1,6 @@
 """Build parent Green operators and transport them with typed local symmetry actions."""
 import dataclasses
-from functools import partial
+from functools import lru_cache
 
 import jax
 
@@ -48,8 +48,6 @@ def face_green_product(A, B, mesh, phases, band_range, n_full=None, partner=Fals
     scheduler (``distrib_la.panel_matmul``'s lessons).  At P16 the exchange
     is most of a build (all-gathers 1.2 of 1.85 ms on CrI3).
     """
-    from distrib_la import panel_matmul
-
     nq, m, nb = (int(v) for v in A.shape)
     n = int(B.shape[-1])
     weight = None if phases is None else phases.astype(A.dtype)
@@ -66,8 +64,17 @@ def face_green_product(A, B, mesh, phases, band_range, n_full=None, partner=Fals
         hi = jnp.clip(hi, 0, nb)
         bounds = jnp.stack([jnp.clip(lo, 0, hi), hi], axis=1)
     tile_bytes = green_panel_bytes(n_rows=int(n_full or nq), m=m, n=n, mesh=mesh)
-    return panel_matmul(A, B, mesh=mesh, panel_bytes=tile_bytes, bounds=bounds, weights=weight,
-                        partner=partner)
+    return _face_green_kernel(mesh, tile_bytes, bool(partner))(A, B, bounds, weight)
+
+
+@lru_cache(maxsize=None)
+def _face_green_kernel(mesh, tile_bytes: int, partner: bool):
+    from distrib_la import cuda_lhs_jit, panel_matmul
+    return cuda_lhs_jit(
+        mesh,
+        lambda a, b, bounds, weights: panel_matmul(
+            a, b, mesh=mesh, panel_bytes=tile_bytes,
+            bounds=bounds, weights=weights, partner=partner))
 
 
 def green_panel_bytes(*, n_rows, m, n, mesh, room=None):

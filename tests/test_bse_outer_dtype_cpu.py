@@ -41,7 +41,7 @@ def test_outer_dtype_owner_and_c64_production_stage(monkeypatch):
     calls=[];token=object()
     route=lambda rank:(calls.append(rank) or token)
     monkeypatch.setattr(B,'klead_outer_decode_refusal',lambda *a:'storedU test')
-    assert B._w_route(route,4,None,(16,16,1),4,operand_dtypes=(jnp.complex128,)*4)==('outer',token,None)
+    assert B._w_route(route,4,None,(16,16,1),4,operand_dtypes=(jnp.complex128,)*4)==('xla',None,None)
     assert calls==[4]
     for dtypes in ((jnp.complex64,)*4,(jnp.complex128,jnp.complex64,jnp.complex128,jnp.complex128),()):
         assert B._w_route(route,4,None,(16,16,1),4,operand_dtypes=dtypes)==('xla',None,None)
