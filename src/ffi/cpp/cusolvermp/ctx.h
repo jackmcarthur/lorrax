@@ -1,122 +1,189 @@
-// ctx.h — shared Ctx struct used by context.cc and eigh_ffi.cc.
+// ctx.h — shared cuSOLVERMp/NCCL context and common FFI helpers.
+// cuSOLVERMp >= 0.9.1 and cuBLASMp >= 0.10.0 are strictly NCCL-native.
 #pragma once
 
+#include <complex>
 #include <cstddef>
+#include <cstdint>
+#include <exception>
 #include <mutex>
+#include <sstream>
 #include <vector>
-#include <cuda_runtime.h>
-#include <nccl.h>
-// LORRAX_FFI_HAVE_CAL defaults to 1 (unset -> Perlmutter/Cray behaviour).
-// The Frontera eigh-only build compiles with -DLORRAX_FFI_HAVE_CAL=0
-// because cuSOLVERMp >= 0.7 (the pip wheels) is NCCL-native and ships no
-// cal.h / libcal.
-#ifndef LORRAX_FFI_HAVE_CAL
-#define LORRAX_FFI_HAVE_CAL 1
-#endif
-#if LORRAX_FFI_HAVE_CAL
-#include <cal.h>
-#endif
-#include <cusolverMp.h>
-#include <cublasmp.h>
+
 #include <cublas_v2.h>
+#include <cublasmp.h>
+#include <cuda_runtime.h>
+#include <cusolverMp.h>
+#include <nccl.h>
+#include <nvtx3/nvToolsExt.h>
+
+#include "xla/ffi/api/ffi.h"
+
+#include "../common/ctx_registry.h"
 
 namespace lorrax_ffi::cusolvermp {
 
-#if LORRAX_FFI_HAVE_CAL
-// "Shim" struct passed through CAL's user-data slot to our three allgather
-// callbacks.  Lives for the lifetime of the LorraxCusolverMpCtx.
-struct CalNcclShim {
-    ncclComm_t    nccl_comm  = nullptr;
-    cudaStream_t  stream     = nullptr;
-    // Scratch device buffer reused across allgathers; grown on demand.
-    void*         d_scratch       = nullptr;
-    size_t        d_scratch_bytes = 0;
-};
-#endif
-
 struct LorraxCusolverMpCtx {
-    // identity
     int rank = -1;
     int world_size = 0;
     int p = 0, q = 0;
     bool grid_layout_col_major = true;
     int local_device_id = 0;
+    int cusolvermp_version = 0;  // MAJOR*10000 + MINOR*100 + PATCH
 
-    // Loaded-library version, MAJOR*1000 + MINOR*100 + PATCH (e.g. 600,
-    // 720, 800).  Read once at create_context via cusolverMpGetVersion.
-    // Used to dispatch CAL vs NCCL comm path in cusolverMpCreateDeviceGrid
-    // and cublasMpGridCreate (the parameter type changed at 0.7.0).
-    int cusolvermp_version = 0;
+    // Owned NCCL / CUDA / cuSOLVERMp resources.
+    ncclComm_t         nccl_comm = nullptr;
+    cudaStream_t       stream    = nullptr;
+    cusolverMpHandle_t handle    = nullptr;
+    cusolverMpGrid_t   grid      = nullptr;
 
-    // owned resources
-    ncclComm_t          nccl_comm  = nullptr;
-    cudaStream_t        stream     = nullptr;
-    cusolverMpHandle_t  handle     = nullptr;
-#if LORRAX_FFI_HAVE_CAL
-    cal_comm_t          cal_comm   = nullptr;   // our CAL wrapper over NCCL
-#endif
-    cusolverMpGrid_t    grid       = nullptr;
-#if LORRAX_FFI_HAVE_CAL
-    CalNcclShim         shim{};                 // stable address — CAL holds a ptr
-#endif
+    // Pooled cross-stream events (created once in create_context; avoids
+    // per-call cudaEventDestroy stalls under cuda_malloc_async).
+    cudaEvent_t ev_xla_in  = nullptr;
+    cudaEvent_t ev_ctx_out = nullptr;
 
-    // Pooled events for cross-stream joins.  Created once in ctor, destroyed
-    // once in dtor.  cudaEventRecord on an already-recorded event just
-    // updates the record point.  Avoids the +750 ms stalls that phdf5 hit
-    // with per-call cudaEventDestroy under cuda_malloc_async (see the
-    // "cudaEventDestroy" note in src/ffi/cpp/phdf5/write_ffi.cc).
-    cudaEvent_t  ev_xla_in  = nullptr;   // signal on xla_stream → wait on ctx
-    cudaEvent_t  ev_ctx_out = nullptr;   // signal on ctx_stream → wait on xla
+    // Persistent high-water-mark workspaces + single-int device info buffer.
+    void*  d_workspace       = nullptr;
+    size_t d_workspace_bytes = 0;
+    void*  h_workspace       = nullptr;
+    size_t h_workspace_bytes = 0;
+    int*   d_info            = nullptr;
 
-    // per-call scratch reused across invocations
-    void*   d_workspace       = nullptr;
-    size_t  d_workspace_bytes = 0;
-    void*   h_workspace       = nullptr;
-    size_t  h_workspace_bytes = 0;
-    int*    d_info            = nullptr;
+    // Lazily initialised cuBLASMp handle + grid sharing nccl_comm and stream.
+    cublasMpHandle_t cublasmp_handle   = nullptr;
+    cublasHandle_t   local_blas_handle = nullptr;
+    cublasMpGrid_t   cublasmp_grid     = nullptr;
 
-    // cuBLASMp handle + grid — shares the CAL comm and CUDA stream with
-    // the cuSOLVERMp side so the two are interoperable in fused FFIs.
-    // Lazily populated by ensure_cublasmp(): the first fused-kernel
-    // call builds the handle/grid, subsequent calls reuse them.
-    cublasMpHandle_t  cublasmp_handle = nullptr;
-    // Local empty-contraction scaling, bound to this context stream.
-    cublasHandle_t local_blas_handle = nullptr;
-    cublasMpGrid_t    cublasmp_grid   = nullptr;
-
-    // The distributed active-subspace operation has its own event pair so a
-    // concurrently submitted cuSolverMp or cuBLASMp operation cannot replace
-    // either cross-stream record before its wait is enqueued.  The mutex also
-    // protects the preallocated host copy of all ranks' [start, count] values.
-    // Callers must still issue communicator operations in the same order on
-    // every rank; a local mutex cannot impose a global order on independent
-    // host threads.
-    cudaEvent_t active_subspace_ev_xla_in = nullptr;
+    // Dedicated event pair + mutex for distributed active-subspace collectives.
+    cudaEvent_t active_subspace_ev_xla_in  = nullptr;
     cudaEvent_t active_subspace_ev_ctx_out = nullptr;
-    std::mutex active_subspace_mutex;
+    std::mutex  active_subspace_mutex;
     std::vector<int32_t> active_subspace_host_ranges;
 };
 
-// Upper bound for persistent cudaMalloc device workspace retained on Ctx
-// across calls (2 GiB; matches kGetrsDefaultCap / kPotrsDefaultCap so large
-// one-off solves never pin multi-GB memory permanently outside XLA's pool).
+// Cap on persistent cudaMalloc device workspace retained on Ctx across calls
+// (2 GiB; keeps stable addresses for NCCL VMM window caching without pinning
+// multi-GB memory permanently outside XLA's pool).
 inline constexpr size_t kMaxPersistentDeviceWorkspaceBytes = size_t(2) << 30;
 
-// Grow (d_workspace, h_workspace) if needed; keeps largest allocation.
 void ensure_workspace(LorraxCusolverMpCtx* ctx, size_t d_need, size_t h_need);
-
-// Ensure ctx->d_workspace holds at least `d_need` bytes (256-byte aligned) up
-// to kMaxPersistentDeviceWorkspaceBytes, reusing the same device address across
-// calls so cuSOLVERMp / NCCL avoids per-call VMM window re-registration
-// (cuMemExport / cuMemImport / cuMemSetAccess).  Returns true and sets *d_out
-// (nullptr when d_need == 0); returns false when d_need exceeds the cap or
-// cudaMalloc fails so callers cleanly fall back to XLA's ScratchAllocator.
-bool try_ensure_device_workspace(LorraxCusolverMpCtx* ctx, size_t d_need,
-                                 void** d_out);
-
-// Lazy-initialise the cuBLASMp handle + grid, sharing the existing CAL
-// comm and CUDA stream with cuSOLVERMp.  No-op on repeat calls.  Callers
-// that don't need cuBLASMp never pay the init cost.  Throws on failure.
+bool try_ensure_device_workspace(LorraxCusolverMpCtx* ctx, size_t d_need, void** d_out);
 void ensure_cublasmp(LorraxCusolverMpCtx* ctx);
+
+// ---- Shared FFI helpers (header-only, hidden via exports_cuda.map *lorrax_ffi*) ----
+struct NvtxRange {
+    explicit NvtxRange(const char* name) { nvtxRangePushA(name); }
+    ~NvtxRange() { nvtxRangePop(); }
+    NvtxRange(const NvtxRange&) = delete;
+    NvtxRange& operator=(const NvtxRange&) = delete;
+};
+
+inline size_t align256(size_t n) { return (n + 255) & ~size_t(255); }
+inline size_t align64(size_t n)  { return (n + 63) & ~size_t(63); }
+
+inline ::xla::ffi::Error cuda_err(const char* what, cudaError_t st)
+{
+    std::ostringstream os;
+    os << "CUDA error (" << what << "): " << cudaGetErrorName(st)
+       << " -- " << cudaGetErrorString(st);
+    return ::xla::ffi::Error(::xla::ffi::ErrorCode::kInternal, os.str());
+}
+
+inline ::xla::ffi::Error cross_stream_wait_pooled(
+    cudaStream_t waiter, cudaStream_t signaller, cudaEvent_t ev,
+    const char* nvtx_tag = nullptr)
+{
+    if (nvtx_tag) nvtxRangePushA(nvtx_tag);
+    cudaError_t st = cudaEventRecord(ev, signaller);
+    if (st == cudaSuccess) st = cudaStreamWaitEvent(waiter, ev, 0);
+    if (nvtx_tag) nvtxRangePop();
+    return st == cudaSuccess ? ::xla::ffi::Error::Success()
+                             : cuda_err("cross_stream_wait_pooled", st);
+}
+
+inline ::xla::ffi::Error resolve_ctx(int64_t ctx_key, const char* who,
+                                     LorraxCusolverMpCtx** out)
+{
+    const int64_t h = ::lorrax_ffi::ctx_registry::resolve(ctx_key, "cusolvermp");
+    *out = reinterpret_cast<LorraxCusolverMpCtx*>(h);
+    if (*out == nullptr) {
+        return ::xla::ffi::Error(::xla::ffi::ErrorCode::kInvalidArgument,
+                                 std::string(who) + ": ctx_handle is null");
+    }
+    return ::xla::ffi::Error::Success();
+}
+
+inline ::xla::ffi::Error ensure_host_workspace(LorraxCusolverMpCtx* ctx, size_t h_need)
+{
+    try {
+        ensure_workspace(ctx, 0, h_need);
+    } catch (const std::exception& ex) {
+        return ::xla::ffi::Error(::xla::ffi::ErrorCode::kResourceExhausted, ex.what());
+    }
+    return ::xla::ffi::Error::Success();
+}
+
+inline ::xla::ffi::Error acquire_device_workspace(
+    LorraxCusolverMpCtx* ctx, ::xla::ffi::ScratchAllocator& scratch,
+    size_t total_bytes, const char* who, void** d_out)
+{
+    *d_out = nullptr;
+    if (total_bytes == 0) return ::xla::ffi::Error::Success();
+    if (!try_ensure_device_workspace(ctx, total_bytes, d_out)) {
+        auto ws_opt = scratch.Allocate(total_bytes);
+        if (!ws_opt.has_value()) {
+            std::ostringstream os;
+            os << who << ": XLA scratch allocator failed to provide "
+               << total_bytes << " bytes (rank " << ctx->rank << ")";
+            return ::xla::ffi::Error(::xla::ffi::ErrorCode::kResourceExhausted, os.str());
+        }
+        *d_out = *ws_opt;
+    }
+    return ::xla::ffi::Error::Success();
+}
+
+// Acquire device workspace + 2*n_slots device int info buffer (zeroed on ctx->stream).
+inline ::xla::ffi::Error acquire_device_workspace_and_infos(
+    LorraxCusolverMpCtx* ctx, ::xla::ffi::ScratchAllocator& scratch,
+    size_t d_ws, int64_t n_slots, const char* who,
+    void** d_work_out, int** d_infos_out)
+{
+    *d_work_out = nullptr;
+    *d_infos_out = nullptr;
+    const size_t work_aligned = align256(d_ws);
+    const size_t info_bytes = n_slots > 0 ? static_cast<size_t>(2 * n_slots) * sizeof(int) : 0;
+    const size_t total = work_aligned + info_bytes;
+    if (total == 0) return ::xla::ffi::Error::Success();
+    void* dev_buf = nullptr;
+    if (auto err = acquire_device_workspace(ctx, scratch, total, who, &dev_buf); !err.success())
+        return err;
+    char* base = static_cast<char*>(dev_buf);
+    if (d_ws > 0) *d_work_out = base;
+    if (info_bytes > 0) {
+        *d_infos_out = reinterpret_cast<int*>(base + work_aligned);
+        if (cudaError_t st = cudaMemsetAsync(*d_infos_out, 0, info_bytes, ctx->stream);
+            st != cudaSuccess)
+            return cuda_err("cudaMemsetAsync(d_infos)", st);
+    }
+    return ::xla::ffi::Error::Success();
+}
+
+template <typename Fn>
+inline ::xla::ffi::Error dispatch_f64_c128(::xla::ffi::DataType dtype,
+                                           const char* who, Fn&& fn)
+{
+    switch (dtype) {
+        case ::xla::ffi::DataType::F64:
+            return fn(static_cast<double*>(nullptr));
+        case ::xla::ffi::DataType::C128:
+            return fn(static_cast<std::complex<double>*>(nullptr));
+        default: {
+            std::ostringstream os;
+            os << who << ": unsupported dtype " << static_cast<int>(dtype)
+               << " (supported: F64, C128)";
+            return ::xla::ffi::Error(::xla::ffi::ErrorCode::kInvalidArgument, os.str());
+        }
+    }
+}
 
 }  // namespace lorrax_ffi::cusolvermp
