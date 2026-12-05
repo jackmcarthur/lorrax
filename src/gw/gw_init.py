@@ -3426,6 +3426,36 @@ def _prepare_fresh_parent_faces(
     		# route-G fit (its planner priced it resident: M_f − Ψ ≥ c_μ·b_min;
     		# ψ streaming is not implemented and refuses by GATE there).
     		from common.psi_G_store import load_parent_psi_G
+    		# Overlap Hartree slice-reshard compilation with WFN.h5 read + centroid DFT.
+    		_fit_br = zeta_contract.fit_band_range or band_slices.full_range
+    		if (not cfg.bispinor
+    				and int(_fit_br[0]) == 0
+    				and 0 < _hartree_nb <= int(_fit_br[1])):
+    			from .hartree import can_retain_occupied_psi_G
+    			from runtime.padding import mesh_divisor, padded_axis
+    			from common.jax_compile_cache import compile_ahead
+    			_nk_h0 = (int(wfn.nkpts) if sym.parent_k_domain == "ibz"
+    					  else int(meta.nk_tot))
+    			_ns_h0 = int(wfn.nspinor)
+    			_ngk_in0 = int(wfn.ngkmax)
+    			_p_h0 = int(mesh_divisor(mesh_xy))
+    			if can_retain_occupied_psi_G(
+    					nk=_nk_h0, nb=_hartree_nb, ns=_ns_h0,
+    					ngkmax=_ngk_in0, mesh=mesh_xy):
+    				_nb_keep0 = int(padded_axis(
+    					int(_fit_br[1]) - int(_fit_br[0]), _p_h0,
+    					name="Hartree precompile store bands").carrier)
+    				_ngk_c0 = int(padded_axis(
+    					_ngk_in0, _p_h0,
+    					name="Hartree precompile G slots").carrier)
+    				_nb_h_pad0 = int(padded_axis(
+    					_hartree_nb, _p_h0, name="Hartree retained bands").carrier)
+    				compile_ahead(
+    					_gslot_to_band_hartree_kernel(
+    						mesh_xy, _hartree_nb, _nb_h_pad0, _ngk_in0),
+    					jax.ShapeDtypeStruct(
+    						(_nk_h0, _nb_keep0, _ns_h0, _ngk_c0), jnp.complex128,
+    						sharding=NamedSharding(mesh_xy, P(None, None, None, ("x", "y")))))
     		_parent_psi = load_parent_psi_G(
     			wfn=wfn, mesh_xy=mesh_xy, meta=meta,
     			band_range=band_slices.full_range,

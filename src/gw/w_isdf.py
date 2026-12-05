@@ -203,7 +203,7 @@ def _charge_window_kconv(mesh_xy, kgrid, plan, rows, *, n_out=1, complete=False)
             from symmetry_maps import device_load_tables
             arrays = tuple(device_load_tables(base, mesh_xy))
         hit = kconv, arrays
-        while len(_CHARGE_KCONV) >= 2:
+        while len(_CHARGE_KCONV) >= 4:
             _CHARGE_KCONV.pop(next(iter(_CHARGE_KCONV)))
         _CHARGE_KCONV[key] = hit
         _release_evicted_programs()

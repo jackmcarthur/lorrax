@@ -77,8 +77,24 @@ def _pencil(zps, columns, padding, step, *, size, rank):
 
 
 def _bucket_extent(n: int) -> int:
-    """Power-of-2 bucket >= n (floor 256) so ragged pencils share one XLA executable."""
-    return max(256, 1 << (max(1, int(n)) - 1).bit_length())
+    """Coarse bucket >= n so ragged pencils share at most 1-2 XLA executables."""
+    n = max(1, int(n))
+    if n <= 1536:
+        return 1536
+    if n <= 3072:
+        return 3072
+    return 1 << (n - 1).bit_length()
+
+
+def _m_bucket_extent(m: int, size_buck: int) -> int:
+    """Coarse column-stack bucket >= m paired with ``size_buck`` (at most 1-2 buckets)."""
+    m = max(1, int(m))
+    base = max(2048, int(size_buck))
+    if m <= base:
+        return base
+    if m <= 2 * base:
+        return 2 * base
+    return 1 << (m - 1).bit_length()
 
 
 def _use_bucketed_pencil() -> bool:
@@ -125,11 +141,12 @@ _PROGRAMS: dict = {}
 
 
 def _compile_key(shape):
-    """Deduplication key for ``(size, poles, columns)``: power-of-2 bucket on CUDA, exact on ROCm."""
+    """Deduplication key for ``(size, poles, columns)``: coarse bucket on CUDA, exact on ROCm."""
     size, poles, columns = (int(v) for v in shape)
     if not _use_bucketed_pencil():
         return ("exact", size, poles, columns)
-    return ("bucket", _bucket_extent(size), _bucket_extent(poles * columns))
+    sb = _bucket_extent(size)
+    return ("bucket", sb, _m_bucket_extent(poles * columns, sb))
 
 
 def _program(key):
@@ -156,10 +173,28 @@ def _program(key):
 
 
 #: Shift pencils at or below this row extent run directly on host SciPy
-#: (``minimax.host_pencils``: <3 ms, full bidiagonal SVD precision, zero XLA
-#: compiles). Larger pencils (e.g. Fe V2 size 1460, ~1.3 s/geometry on CPU)
-#: compile and run on the process's accelerator.
-_HOST_PENCIL_MAX_SIZE = 256
+#: (``minimax.host_pencils`` at pinned BLAS threads: ~12 ms at size 512, full
+#: bidiagonal SVD precision, zero XLA compiles). Larger pencils (e.g. Fe V2
+#: size 1460, ~1.3 s/geometry on CPU) compile and run on the process's
+#: accelerator in at most 1-2 coarse buckets.
+_HOST_PENCIL_MAX_SIZE = 768
+
+
+from contextlib import contextmanager
+
+
+@contextmanager
+def _host_blas_threads():
+    """Temporarily raise BLAS threads for host SciPy QR/SVD on moderate sizes."""
+    import os
+    try:
+        import threadpoolctl
+    except ImportError:
+        yield
+        return
+    avail = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+    with threadpoolctl.threadpool_limits(limits=min(16, max(1, avail)), user_api="blas"):
+        yield
 
 
 class DevicePencils:
@@ -212,24 +247,25 @@ class DevicePencils:
             cols = np.asarray(columns, dtype=np.int64)
             rows = np.arange(size, dtype=np.float64)[:, None]
             rank = min(RESPONSE_RULE_CAPACITY, len(zps_arr) * len(cols), size)
-            for j, (padding, step) in enumerate(steps):
-                base = -float(padding) + (rows + cols[None, :].astype(np.float64)) * float(step)
-                blocks, shifted = [], []
-                for zp in zps_arr:
-                    block = 1.0 / (base - zp)
-                    scale = 1.0 / sla.norm(block)
-                    blocks.append(scale * block)
-                    shifted.append(scale / (base + float(step) - zp))
-                q, r = sla.qr(np.hstack(blocks).conj().T, mode="economic", check_finite=False)
-                u, s, wh = sla.svd(r.conj().T, check_finite=False)
-                rk = min(rank, len(s))
-                s_out = s[:rk]
-                shift = u[:, :rk].conj().T @ (np.hstack(shifted) @ q) @ wh[:rk].conj().T
-                if not (np.isfinite(s_out).all() and np.isfinite(shift).all()):
-                    raise ValueError(
-                        f"GATE response_pencil_finite: the host shift pencil of geometry {j} "
-                        f"(size {size}, {len(zps_arr)} poles) is not finite; refusing.")
-                yield s_out, shift
+            with _host_blas_threads():
+                for j, (padding, step) in enumerate(steps):
+                    base = -float(padding) + (rows + cols[None, :].astype(np.float64)) * float(step)
+                    blocks, shifted = [], []
+                    for zp in zps_arr:
+                        block = 1.0 / (base - zp)
+                        scale = 1.0 / sla.norm(block)
+                        blocks.append(scale * block)
+                        shifted.append(scale / (base + float(step) - zp))
+                    q, r = sla.qr(np.hstack(blocks).conj().T, mode="economic", check_finite=False)
+                    u, s, wh = sla.svd(r.conj().T, check_finite=False)
+                    rk = min(rank, len(s))
+                    s_out = s[:rk]
+                    shift = u[:, :rk].conj().T @ (np.hstack(shifted) @ q) @ wh[:rk].conj().T
+                    if not (np.isfinite(s_out).all() and np.isfinite(shift).all()):
+                        raise ValueError(
+                            f"GATE response_pencil_finite: the host shift pencil of geometry {j} "
+                            f"(size {size}, {len(zps_arr)} poles) is not finite; refusing.")
+                    yield s_out, shift
             return
         shape = (size, len(zps), len(columns))
         key = _compile_key(shape)

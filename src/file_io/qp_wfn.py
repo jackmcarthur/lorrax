@@ -332,6 +332,182 @@ def _wedge_reduction(payload, kirr_to_kfull, star_tables):
     return reduced, worst
 
 
+def _is_sharded_device_array(arr) -> bool:
+    """True iff ``arr`` is a JAX array distributed across more than one shard."""
+    sh = getattr(arr, "sharding", None)
+    if sh is None:
+        return False
+    spec = getattr(sh, "spec", None)
+    if spec is None:
+        return False
+    return any(p is not None for p in spec)
+
+
+def _sharded_wedge_reduction_U(U_full, kirr_to_kfull, star_tables):
+    """Sharded on-device round-trip check for ``U_mnk`` without host gather."""
+    import jax
+    import jax.numpy as jnp
+
+    rows = np.asarray(kirr_to_kfull, dtype=np.int64)
+    irr_idx_k, sym_idx_k, n_sym_spatial = star_tables
+    U_red = U_full[rows]
+    U_back = broadcast_ibz_to_full_bz(U_red, irr_idx_k, sym_idx_k, n_sym_spatial)
+    worst = float(jax.device_get(jnp.max(jnp.abs(U_back - U_full)))) if U_full.size else 0.0
+    return U_red, worst
+
+
+def _write_qp_rotations_h5_collective(
+    filepath: str,
+    U_mnk,
+    *,
+    mesh,
+    payload_host: dict,
+    band_start: int,
+    band_stop: int,
+    kpoints_crys: np.ndarray,
+    nkx: int,
+    nky: int,
+    nkz: int,
+    kpoints_reduced,
+    kirr_to_kfull,
+    k_storage: str,
+    star_tables,
+    provenance: dict,
+    occupation_provenance: dict,
+    source_wfn_scheme: str,
+    source_wfn_fingerprint: str,
+    sc_seed_policy,
+    say,
+) -> str:
+    """COLLECTIVE ``SlabIO`` writer for ``qp_wfn_rotations.h5`` keeping ``U_mnk`` sharded."""
+    from .slab_io import SlabIO
+
+    stored = K_STORAGE_FULL
+    U_to_write = U_mnk
+    kirr_full_bz = (None if kirr_to_kfull is None
+                    else np.asarray(kirr_to_kfull, dtype=np.int32))
+    if k_storage != "full":
+        missing = [n for n, v in (("kirr_to_kfull", kirr_full_bz),
+                                  ("star_tables", star_tables)) if v is None]
+        if missing:
+            raise ValueError(
+                f"write_qp_rotations_h5: k_storage={k_storage!r} needs "
+                f"{missing} and got None.")
+        nk_full = int(U_mnk.shape[0])
+        irr = np.asarray(star_tables[0], dtype=np.int32)
+        if irr.size != nk_full:
+            raise ValueError(
+                f"write_qp_rotations_h5: irr_idx_k describes {irr.size} "
+                f"full-BZ k but the arrays carry {nk_full} rows.")
+        n_star = int(np.unique(irr).size)
+        nk_red = int(kirr_full_bz.size)
+        reasons = []
+        if n_star != nk_red:
+            reasons.append(
+                f"the file wedge has {nk_red} rows but irr_idx_k names only "
+                f"{n_star} distinct parents")
+        reduced_host, worst = _wedge_reduction(payload_host, kirr_full_bz, star_tables)
+        U_red, worst_u = _sharded_wedge_reduction_U(U_mnk, kirr_full_bz, star_tables)
+        worst["U_mnk"] = worst_u
+        bad = {n: d for n, d in worst.items() if d != 0.0}
+        if bad:
+            reasons.append(
+                "the full-BZ rows are not the unfold of the wedge rows ("
+                + ", ".join(f"{n} max|Δ| = {d:.6e}"
+                            for n, d in sorted(bad.items())) + ")")
+        if reasons:
+            detail = "; ".join(reasons)
+            if k_storage == "ibz":
+                raise ValueError(
+                    f"write_qp_rotations_h5: k_storage='ibz' was asked for "
+                    f"and the wedge form is not writable — {detail}.")
+            say(f"  qp_wfn_rotations: k_storage='auto' -> FULL BZ; {detail}.")
+        else:
+            stored = K_STORAGE_IBZ
+            payload_host = reduced_host
+            U_to_write = U_red
+            say(f"  qp_wfn_rotations: k axis REDUCED to the file wedge, "
+                f"{nk_full} -> {len(kirr_full_bz)} rows; the round trip "
+                f"reproduces every dataset exactly (max|Δ| = 0).")
+
+    u_shape = tuple(int(s) for s in U_to_write.shape)
+    root_attrs = {
+        "description": (
+            "QP rotation data for transforming DFT wavefunctions to QP basis. "
+            "U_mnk[k,m,n] = <m_DFT|n_QP>. "
+            "To rotate: c_qp[n,G] = sum_m U[k,m,n] * c_dft[m,G] (i.e. c_qp = U^T @ c_dft)"
+        ),
+        "energy_units": "E_qp_nk_hartree in Hartree, E_qp_nk_rydberg in Rydberg",
+        "band_convention": "0-based indexing; bands [band_start, band_stop) were computed",
+        QP_ROT_WFN_FINGERPRINT_SCHEME_ATTR: source_wfn_scheme,
+        QP_ROT_WFN_FINGERPRINT_ATTR: source_wfn_fingerprint,
+        **provenance,
+        **occupation_provenance,
+    }
+    if kirr_to_kfull is not None:
+        root_attrs["mapping_description"] = (
+            "kirr_to_kfull[ik_red] gives the index into kpoints_crys/U_mnk/E_qp_nk "
+            "for the reduced k-point ik_red from WFN.h5"
+        )
+    ibz_attrs = None
+    if stored == K_STORAGE_IBZ:
+        irr_idx_k, sym_idx_k, n_sym_spatial = star_tables
+        ibz_attrs = {
+            K_STORAGE_ATTR: K_STORAGE_IBZ,
+            K_STORAGE_VERSION_ATTR: K_STORAGE_VERSION,
+            N_SYM_SPATIAL_ATTR: int(n_sym_spatial),
+            "nk_full": int(np.asarray(irr_idx_k).size),
+        }
+
+    with SlabIO(filepath, mode="w", mesh=mesh) as io:
+        io.create_dataset(
+            "U_mnk", shape=u_shape, dtype=np.complex128,
+            attrs=ibz_attrs if ibz_attrs is not None else None)
+        io.write_slab("U_mnk", U_to_write)
+        io.write_attr("E_qp_nk_hartree",
+                      np.asarray(payload_host["E_qp_nk_hartree"], dtype=np.float64))
+        io.write_attr("E_qp_nk_rydberg",
+                      np.asarray(payload_host["E_qp_nk_rydberg"], dtype=np.float64))
+        if QP_ROT_FULL_ENERGIES_DATASET in payload_host:
+            io.write_attr(QP_ROT_FULL_ENERGIES_DATASET,
+                          np.asarray(payload_host[QP_ROT_FULL_ENERGIES_DATASET], dtype=np.float64))
+        if QP_ROT_OCCUPATIONS_DATASET in payload_host:
+            io.write_attr(QP_ROT_OCCUPATIONS_DATASET,
+                          np.asarray(payload_host[QP_ROT_OCCUPATIONS_DATASET], dtype=np.float64))
+        if sc_seed_policy is not None:
+            io.write_attr(f"{QP_ROT_SC_POLICY_GROUP}/{QP_ROT_SC_PROTECTED_DATASET}",
+                          np.asarray(sc_seed_policy["protected_mask"], dtype=np.bool_))
+            io.write_attr(f"{QP_ROT_SC_POLICY_GROUP}/{QP_ROT_SC_IN_RANGE_DATASET}",
+                          np.asarray(sc_seed_policy["in_range_mask"], dtype=np.bool_))
+            fit = sc_seed_policy["active_scissor"]
+            pol_attrs = {"schema": QP_ROT_SC_POLICY_SCHEMA,
+                         "has_active_scissor": bool(fit is not None)}
+            if fit is not None:
+                for name in QP_ROT_SCISSOR_FIELDS:
+                    pol_attrs[name] = fit[name]
+            io.stamp_dataset_attrs(QP_ROT_SC_POLICY_GROUP, pol_attrs)
+        io.write_attr("band_range", np.array([band_start, band_stop], dtype=np.int32))
+        io.write_attr("kpoints_crys", np.asarray(kpoints_crys, dtype=np.float64))
+        io.write_attr("kgrid", np.array([nkx, nky, nkz], dtype=np.int32))
+        if kpoints_reduced is not None:
+            io.write_attr("kpoints_reduced", np.asarray(kpoints_reduced, dtype=np.float64))
+        if kirr_to_kfull is not None:
+            io.write_attr("kirr_to_kfull", np.asarray(kirr_to_kfull, dtype=np.int32))
+        if stored == K_STORAGE_IBZ:
+            irr_idx_k, sym_idx_k, _ = star_tables
+            io.write_attr(IRR_IDX_DATASET, np.asarray(irr_idx_k, dtype=np.int32))
+            io.write_attr(SYM_IDX_DATASET, np.asarray(sym_idx_k, dtype=np.int32))
+            moved = [n for n in QP_ROT_K_DATASETS if n != "U_mnk"]
+            if QP_ROT_FULL_ENERGIES_DATASET in payload_host:
+                moved.append(QP_ROT_FULL_ENERGIES_DATASET)
+            if QP_ROT_OCCUPATIONS_DATASET in payload_host:
+                moved.append(QP_ROT_OCCUPATIONS_DATASET)
+            for name in moved:
+                io.stamp_dataset_attrs(name, ibz_attrs)
+        io.stamp_dataset_attrs("/", root_attrs)
+    return stored
+
+
 def write_qp_rotations_h5(
     filepath: str,
     U_mnk: np.ndarray,
@@ -355,6 +531,7 @@ def write_qp_rotations_h5(
     occupations_kn: np.ndarray = None,
     occupation_state=None,
     sc_seed_policy: dict = None,
+    mesh=None,
 ):
     """Write QP rotation matrices and eigenvalues to HDF5 file.
     
@@ -450,19 +627,19 @@ def write_qp_rotations_h5(
     source_wfn_fingerprint = _require_wfn_fingerprint(
         wfn_fingerprint(source_wfn),
         where="write_qp_rotations_h5 canonical WFN fingerprint")
+    nk_u = int(np.shape(U_mnk)[0])
     payload = {
-        "U_mnk": np.asarray(U_mnk),
         "E_qp_nk_hartree": np.asarray(E_qp_nk),
         "E_qp_nk_rydberg": np.asarray(E_qp_nk) * 2.0,
     }
     if enk_full_nk_ry is not None:
         full_energies = np.asarray(enk_full_nk_ry, dtype=np.float64)
         if (full_energies.ndim != 2
-                or full_energies.shape[0] != U_mnk.shape[0]
+                or full_energies.shape[0] != nk_u
                 or full_energies.shape[1] < int(band_stop)):
             raise ValueError(
                 "write_qp_rotations_h5: enk_full_nk_ry must have shape "
-                f"(nk={U_mnk.shape[0]}, nb>={band_stop}), got "
+                f"(nk={nk_u}, nb>={band_stop}), got "
                 f"{full_energies.shape}.")
         if not np.all(np.isfinite(full_energies)):
             raise ValueError(
@@ -476,10 +653,10 @@ def write_qp_rotations_h5(
         payload[QP_ROT_FULL_ENERGIES_DATASET] = full_energies
     if occupations_kn is not None:
         occupations = np.asarray(occupations_kn, dtype=np.float64)
-        if occupations.ndim != 2 or occupations.shape[0] != U_mnk.shape[0]:
+        if occupations.ndim != 2 or occupations.shape[0] != nk_u:
             raise ValueError(
                 "write_qp_rotations_h5: occupations_kn must have shape "
-                f"(nk={U_mnk.shape[0]}, nb), got {occupations.shape}.")
+                f"(nk={nk_u}, nb), got {occupations.shape}.")
         if occupations.shape[1] < int(band_stop):
             raise ValueError(
                 "write_qp_rotations_h5: occupations_kn does not cover the "
@@ -493,6 +670,20 @@ def write_qp_rotations_h5(
                 "write_qp_rotations_h5: occupations_kn is not the exact "
                 "table bound by occupation_state.")
         payload[QP_ROT_OCCUPATIONS_DATASET] = occupations
+
+    if mesh is not None and _is_sharded_device_array(U_mnk):
+        return _write_qp_rotations_h5_collective(
+            filepath, U_mnk, mesh=mesh, payload_host=payload,
+            band_start=band_start, band_stop=band_stop,
+            kpoints_crys=kpoints_crys, nkx=nkx, nky=nky, nkz=nkz,
+            kpoints_reduced=kpoints_reduced, kirr_to_kfull=kirr_to_kfull,
+            k_storage=k_storage, star_tables=star_tables,
+            provenance=provenance, occupation_provenance=occupation_provenance,
+            source_wfn_scheme=source_wfn_scheme,
+            source_wfn_fingerprint=source_wfn_fingerprint,
+            sc_seed_policy=sc_seed_policy, say=say,
+        )
+    payload["U_mnk"] = np.asarray(U_mnk)
     stored = K_STORAGE_FULL
     kirr_full_bz = (None if kirr_to_kfull is None
                     else np.asarray(kirr_to_kfull, dtype=np.int32))
@@ -840,9 +1031,19 @@ def write_qp_wfn_h5(
     gauge = _orphan_row_gauge(wfn, mesh=mesh, band_start=int(band_start),
                               band_stop=int(band_stop))
     if gauge:
-        U_kmn = np.array(U_kmn, dtype=np.complex128, copy=True)
-        for row, D in gauge.items():
-            U_kmn[row] = D @ U_kmn[row]
+        if _is_sharded_device_array(U_kmn):
+            import jax.numpy as jnp
+            from jax.sharding import NamedSharding, PartitionSpec as P
+            from common.collectives import device_put_process_local
+            for row, D in gauge.items():
+                D_j = device_put_process_local(
+                    np.asarray(D, dtype=np.complex128),
+                    NamedSharding(mesh, P("x", "y")))
+                U_kmn = U_kmn.at[int(row)].set(D_j @ U_kmn[int(row)])
+        else:
+            U_kmn = np.array(U_kmn, dtype=np.complex128, copy=True)
+            for row, D in gauge.items():
+                U_kmn[row] = D @ U_kmn[row]
 
     # THE FILE SAYS WHAT IT IS.  ψ and E in here are a MATCHED PAIR: the
     # rotated orbitals carry the QP eigenvalues that produced the rotation,
@@ -1001,14 +1202,10 @@ def _write_rotated_coefficients(src, dst, *, mesh, U_kmn, band_start,
     One G window at a time: the slab ``(nbands, nspinor, W, 2)`` float64 at
     file offset ``kpt_starts[k0] + g0`` is G-sharded over every mesh axis, so
     rank r reads and writes columns ``[r·w, (r+1)·w)`` of it (``W = P·w``).
-    The k rows are adjacent on the file's G axis (``WfnLoader.kpt_starts`` is
-    by construction the exclusive prefix sum of ``ngk``), so a window holds the
-    ``k_tile`` whole rows :func:`_coefficient_window` admits (one collective
-    read and write per window, not per k); each column carries its row in
-    the window (``-1`` past the last), which picks its ``U``.  ``valid_shape``
-    clips the window to its rows: the pad columns past them read as zero
-    and are never written.  The shape is the same for every window, so the
-    read, the rotation and the write each compile once.
+    When ``U_kmn`` arrives 2-D sharded ``P(None, 'x', 'y')`` on a square
+    multi-device mesh whose axes divide ``nb_active``, each k row is rotated
+    via 2-D SUMMA :func:`distrib_la.panel_matmul` without ever replicating
+    ``(nb_active, nb_active)`` on any GPU.
     """
     from jax.sharding import NamedSharding, PartitionSpec as P
     from common.collectives import device_put_process_local
@@ -1018,6 +1215,17 @@ def _write_rotated_coefficients(src, dst, *, mesh, U_kmn, band_start,
                        shape=(nbands, nspinor, int(np.sum(ngk)), 2),
                        dtype=np.float64)
     nb_active = int(band_stop) - int(band_start)
+    px = int(mesh.shape["x"]) if "x" in getattr(mesh, "axis_names", ()) else 1
+    py = int(mesh.shape["y"]) if "y" in getattr(mesh, "axis_names", ()) else 1
+    if (_is_sharded_device_array(U_kmn)
+            and px == py and px > 1
+            and nb_active % px == 0):
+        _write_rotated_coefficients_sharded_u(
+            src, dst, mesh=mesh, U_kmn=U_kmn,
+            band_start=band_start, band_stop=band_stop,
+            nbands=nbands, nspinor=nspinor, ngk=ngk, kpt_starts=kpt_starts)
+        return
+
     k_tile, width = _coefficient_window(
         mesh, nbands=nbands, nspinor=nspinor, ngkmax=int(np.max(ngk)),
         nb_active=nb_active, nk=nk)
@@ -1044,6 +1252,75 @@ def _write_rotated_coefficients(src, dst, *, mesh, U_kmn, band_start,
                 dtype=np.float64)
             dst.write_slab("wfns/coeffs",
                            rotate(U, device_put_process_local(row, columns), slab),
+                           offset=offset, valid_shape=valid)
+
+
+@functools.lru_cache(maxsize=None)
+def _qp_rotation_sharded_u_kernel(mesh, band_start: int, band_stop: int,
+                                  nspinor: int, width: int):
+    """Rotate one k-point G-slab ``(nbands, ns, W, 2)`` against 2-D sharded ``U_k`` ``(1, nb_a, nb_a)``."""
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from distrib_la import panel_matmul
+    from runtime.tiles import TILE_BYTES
+
+    axes = tuple(mesh.axis_names)
+    slab_spec = P(None, None, axes, None)
+    slab_sh = NamedSharding(mesh, slab_spec)
+    face_sh = NamedSharding(mesh, P(None, "x", "y"))
+    nb_active = int(band_stop) - int(band_start)
+
+    @functools.partial(jax.jit, out_shardings=slab_sh)
+    def _rotate_one_k(U_1k, slab):
+        U_1k = jax.lax.with_sharding_constraint(
+            U_1k.astype(jnp.complex128), face_sh)
+        active = jax.lax.complex(slab[band_start:band_stop, ..., 0],
+                                 slab[band_start:band_stop, ..., 1])
+        # (1, nb_active, nspinor * width) sharded P(None, 'x', 'y')
+        c_2d = jax.lax.with_sharding_constraint(
+            active.reshape((1, nb_active, nspinor * width)), face_sh)
+        # c_rot[n, s*g] = sum_m U[m, n] * c[m, s*g] = (U^T @ c)[n, s*g]
+        rot_2d = panel_matmul(U_1k, c_2d, mesh=mesh, panel_bytes=TILE_BYTES,
+                              transa="T")
+        rot_3d = jax.lax.with_sharding_constraint(
+            rot_2d.reshape((nb_active, nspinor, width)),
+            NamedSharding(mesh, P(None, None, axes)))
+        return slab.at[band_start:band_stop].set(
+            jnp.stack([rot_3d.real, rot_3d.imag], axis=-1))
+
+    return _rotate_one_k
+
+
+def _write_rotated_coefficients_sharded_u(
+    src, dst, *, mesh, U_kmn, band_start, band_stop, nbands, nspinor, ngk, kpt_starts,
+):
+    """Per-k G-slab rotation using 2-D SUMMA ``panel_matmul`` (zero U replication)."""
+    from jax.sharding import PartitionSpec as P
+
+    nk = int(ngk.shape[0])
+    nb_active = int(band_stop) - int(band_start)
+    p = int(mesh.devices.size)
+    _, width = _coefficient_window(
+        mesh, nbands=nbands, nspinor=nspinor, ngkmax=int(np.max(ngk)),
+        nb_active=0, nk=1)
+    # Ensure width is divisible by p (so nspinor * width divides py as well as p).
+    width = max(p, -(-width // p) * p)
+    spec = P(None, None, tuple(mesh.axis_names), None)
+    rotate_k = _qp_rotation_sharded_u_kernel(
+        mesh, int(band_start), int(band_stop), int(nspinor), int(width))
+    for ik in range(nk):
+        n_g = int(ngk[ik])
+        U_1k = U_kmn[ik:ik + 1]
+        for g0 in range(0, n_g, width):
+            w = min(width, n_g - g0)
+            offset = (0, 0, int(kpt_starts[ik]) + g0, 0)
+            valid = (nbands, nspinor, w, 2)
+            slab = src.read_slab(
+                "wfns/coeffs", shape=(nbands, nspinor, width, 2),
+                offset=offset, valid_shape=valid, partition_spec=spec,
+                dtype=np.float64)
+            dst.write_slab("wfns/coeffs", rotate_k(U_1k, slab),
                            offset=offset, valid_shape=valid)
 
 

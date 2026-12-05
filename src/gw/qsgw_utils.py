@@ -853,11 +853,15 @@ def _build_qsgw_sigma_xc_grid(sigma_c_omega_ry, sigma_x_kij_ry, omega, E, mesh_x
     )
     from common.timing import stage_wait
     stage_wait(sigma_xc_qsgw)   # a timing-only wait (LORRAX_STAGE_SYNC)
-    if band_axis is not None and replicated_output:
+    if band_axis is not None:
         from runtime.padding import strip_axis
-        sigma_xc_qsgw = strip_axis(
-            strip_axis(sigma_xc_qsgw, band_axis, axis=-2),
-            band_axis, axis=-1)
+        if replicated_output:
+            sigma_xc_qsgw = strip_axis(
+                strip_axis(sigma_xc_qsgw, band_axis, axis=-2),
+                band_axis, axis=-1)
+        elif band_axis.pad:
+            sigma_xc_qsgw = _strip_qsgw_to_logical(
+                sigma_xc_qsgw, int(band_axis.logical), mesh_xy)
 
     diagnostics = {
         "n_clipped": float(n_clipped),
@@ -886,6 +890,23 @@ def check_on_shell_reads(table_ev, want_ev, *, what):
             f"GATE on_shell_reads ({what}): the on-shell Sigma was evaluated at other "
             f"energies (max |dE| = {drift:.3e} eV, shapes {table.shape} vs {want.shape}); "
             "the read energies must be the ones given to the Sigma sweep")
+
+
+@lru_cache(maxsize=16)
+def _strip_qsgw_kernel(mesh_xy: Mesh, logical_nb: int, keep_sharded: bool):
+    spec = P(None, "x", "y") if keep_sharded else P(None, None, None)
+    return jax.jit(
+        lambda x: x[:, :logical_nb, :logical_nb],
+        out_shardings=NamedSharding(mesh_xy, spec),
+    )
+
+
+def _strip_qsgw_to_logical(arr: jax.Array, logical_nb: int, mesh_xy: Mesh) -> jax.Array:
+    """Strip carrier pad back to ``(nk, logical_nb, logical_nb)`` while keeping
+    ``P(None, 'x', 'y')`` whenever ``logical_nb`` divides the mesh."""
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    keep_sharded = (logical_nb % px == 0 and logical_nb % py == 0)
+    return _strip_qsgw_kernel(mesh_xy, int(logical_nb), keep_sharded)(arr)
 
 
 @lru_cache(maxsize=8)
@@ -960,9 +981,12 @@ def build_qsgw_sigma_xc(
     out = _qsgw_on_shell_kernel(mesh_xy, bool(replicated_output))(sigma_c.pair, sigma_x_kij_ry)
     from common.timing import stage_wait
     stage_wait(out)   # a timing-only wait (LORRAX_STAGE_SYNC)
-    if band_axis is not None and replicated_output:
+    if band_axis is not None:
         from runtime.padding import strip_axis
-        out = strip_axis(strip_axis(out, band_axis, axis=-2), band_axis, axis=-1)
+        if replicated_output:
+            out = strip_axis(strip_axis(out, band_axis, axis=-2), band_axis, axis=-1)
+        elif band_axis.pad:
+            out = _strip_qsgw_to_logical(out, int(band_axis.logical), mesh_xy)
     nk, nb = E.shape
     return out, {
         "n_clipped": float(n_clipped),

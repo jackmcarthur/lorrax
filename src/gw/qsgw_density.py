@@ -259,30 +259,39 @@ def rotate_band_matrix(A, U, *, mesh: Mesh, to_qp: bool):
 
     ``A`` is ``(n_k, nb, nb)`` with axis 1 the bra index and axis 2 the
     ket index; ``U`` is at :func:`band_rotation_spec` and stays there.
-    Two :func:`rotate_band_axis` calls, ket first, with ``conj_u``
-    flipped between them -- see there for why that flip is the one thing
-    no invariance check can catch.
 
-    THE OUTPUT IS SHARDED, ``P(None, free_ax, None)``.  A caller that
-    needs it replicated (the SC carry is read on the host) says so; this
-    function does not, because that gather is the caller's cost and the
-    point here is that ``U`` never pays it.
-
-    Ket first is not arbitrary: it leaves the intermediate's free index
-    on the mesh axis the second call's ``in_spec`` does NOT claim, so the
-    reshard between them is an all-to-all of the TILE, not a gather.
-    Census at nk=8/nb=32 on a 2x2 mesh (job 7889851), one full
-    (nk, nb, nb) = 0.1250 MiB, both directions identical:
-
-        all-reduce         c128[8,32,16]    0.0625 MiB   group=2
-        all-to-all         c128[8,1,16,16]  0.0312 MiB   group=2
-        collective-permute c128[8,16,32]    0.0625 MiB
-        all-reduce         c128[8,16,32]    0.0625 MiB   group=2
-
-    -- ``nb^2/(px*py)`` for the reshard, ``nb^2/px`` for the two psums,
-    and nothing full-size.  The only full-size collective in the shipped
-    seam is the CALLER's gather of the result to replicated.
+    On a square 2-D mesh whose axes divide ``nb``, uses 2-D SUMMA
+    :func:`distrib_la.panel_matmul` so every input, intermediate and output
+    stays 2-D tiled at ``P(None, 'x', 'y')`` (``O(1/P)`` memory per rank
+    instead of ``O(1/sqrt(P))``).  Otherwise falls back to two
+    :func:`rotate_band_axis` contractions (output ``P(None, free_ax, None)``).
     """
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    nd = int(getattr(A, "ndim", np.ndim(A)))
+    if (nd == 3 and px == py and px > 1
+            and int(A.shape[-2]) == int(A.shape[-1])
+            and int(A.shape[-1]) % px == 0
+            and int(U.shape[-2]) == int(A.shape[-1])
+            and int(U.shape[-1]) == int(A.shape[-1])):
+        from distrib_la import panel_matmul
+        from runtime.tiles import TILE_BYTES
+
+        face = NamedSharding(mesh, band_rotation_spec())
+        dtype = jnp.result_type(A.dtype, U.dtype)
+        A_f = jax.lax.with_sharding_constraint(A.astype(dtype), face)
+        U_f = jax.lax.with_sharding_constraint(U.astype(dtype), face)
+        if to_qp:
+            # A_QP = U^H @ (A_DFT @ U)
+            mid = panel_matmul(A_f, U_f, mesh=mesh, panel_bytes=TILE_BYTES)
+            out = panel_matmul(U_f, mid, mesh=mesh, panel_bytes=TILE_BYTES,
+                               transa="C")
+        else:
+            # A_DFT = U @ (A_QP @ U^H)
+            mid = panel_matmul(A_f, U_f, mesh=mesh, panel_bytes=TILE_BYTES,
+                               transb="C")
+            out = panel_matmul(U_f, mid, mesh=mesh, panel_bytes=TILE_BYTES)
+        return jax.lax.with_sharding_constraint(out, face)
+
     A = rotate_band_axis(A, U, mesh=mesh, axis=2,
                          to_qp=to_qp, conj_u=not to_qp)
     return rotate_band_axis(A, U, mesh=mesh, axis=1,

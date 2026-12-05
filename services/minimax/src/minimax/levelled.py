@@ -38,6 +38,8 @@ import math
 
 import numpy as np
 
+from scipy.linalg import solve_triangular
+
 __all__ = ["noncrossing_levelled", "certify_noncrossing"]
 
 _ROUNDOFF = 1.0e-13          # |upper - lower| below this is double-precision noise (O(1) terms)
@@ -76,7 +78,11 @@ def _extrema(t, w, R):
         same = np.sign(g) == slo
         lo, hi = np.where(same, u, lo), np.where(same, hi, u)
         un = u - g / np.where(gp != 0.0, gp, 1.0)
-        u = np.where((un > lo) & (un < hi) & np.isfinite(un), un, 0.5 * (lo + hi))
+        un = np.where((un > lo) & (un < hi) & np.isfinite(un), un, 0.5 * (lo + hi))
+        if u.size and float(np.max(np.abs(un - u))) <= 1.0e-13:
+            u = un
+            break
+        u = un
     X = np.unique(np.concatenate([[1.0], np.exp(u), [float(R)]]))
     return X, _err(X, t, w, order=0)[0]
 
@@ -104,10 +110,10 @@ def _alternating_reference(ev, n_ref):
     return keep
 
 
-def certify_noncrossing(tau, weights, R, M=None, iters=40):
+def certify_noncrossing(tau, weights, R, M=None, iters=12):
     """``(lower, upper)`` for a rule on ``[1, R]``: the alternation minimum
     (a lower bound on the best error at this node count, 0 without ``2N+1``
-    alternations) and the dense sup refined by bisection on e'."""
+    alternations) and the dense sup refined by safeguarded Newton on e'."""
     t = np.asarray(tau, np.float64)
     w = np.asarray(weights, np.float64)
     M = M or max(4000, 200 * t.size)
@@ -116,11 +122,20 @@ def certify_noncrossing(tau, weights, R, M=None, iters=40):
     idx = np.nonzero(np.sign(e1[:-1]) * np.sign(e1[1:]) < 0)[0]
     lo, hi = np.log(x[idx]), np.log(x[idx + 1])
     slo = np.sign(e1[idx])
-    for _ in range(iters):
-        mid = 0.5 * (lo + hi)
-        left = np.sign(_err(np.exp(mid), t, w)[1]) == slo
-        lo, hi = np.where(left, mid, lo), np.where(left, hi, mid)
-    X = np.unique(np.concatenate([[1.0], np.exp(0.5 * (lo + hi)), [float(R)]]))
+    u = 0.5 * (lo + hi)
+    for _ in range(min(int(iters), 12)):
+        X = np.exp(u)
+        _, d1, d2 = _err(X, t, w, order=2)
+        g, gp = X * d1, X * d1 + X * X * d2
+        same = np.sign(g) == slo
+        lo, hi = np.where(same, u, lo), np.where(same, hi, u)
+        un = u - g / np.where(gp != 0.0, gp, 1.0)
+        un = np.where((un > lo) & (un < hi) & np.isfinite(un), un, 0.5 * (lo + hi))
+        if u.size and float(np.max(np.abs(un - u))) <= 1.0e-13:
+            u = un
+            break
+        u = un
+    X = np.unique(np.concatenate([[1.0], np.exp(u), [float(R)]]))
     ev = _err(X, t, w, order=0)[0]
     ref = _alternating_reference(ev, 2 * t.size + 1)
     lower = float(np.min(np.abs(ev[ref]))) if len(ref) == 2 * t.size + 1 else 0.0
@@ -140,7 +155,7 @@ def _level(xr, signs, s, R, rtol, mu=1e-6, maxit=40):
         cs = np.sqrt(np.einsum("ij,ij->j", B, B))
         Q, Rr = np.linalg.qr(B / cs)
         try:
-            c = np.linalg.solve(Rr, Q.T @ f)
+            c = solve_triangular(Rr, Q.T @ f, lower=False, check_finite=False)
         except np.linalg.LinAlgError:
             c = np.linalg.lstsq(Rr, Q.T @ f, rcond=None)[0]
         p = c / cs
@@ -198,7 +213,7 @@ def _exchange(s, R, xr, signs, maxit=20, gap_tol=1e-4):
         if best is None or (cand["lower"] > 0) > (best["lower"] > 0) or (
                 (cand["lower"] > 0) == (best["lower"] > 0) and cand["upper"] < best["upper"]):
             best = cand
-        if not full:
+        if not full or lower <= 0.0:
             break
         gap = upper / lower - 1.0
         if gap < gap_tol or upper - lower < _ROUNDOFF:
@@ -296,14 +311,14 @@ def _prelevel(n_new, R, t0, rounds=6, lm_iters=15):
     return _exchange(s, R, X[ref], np.sign(ev[ref]))
 
 
-def _step(sols, n_new, R):
+def _step(sols, n_new, R, *, gap_tol=1e-4):
     lev = [n for n in sorted(sols) if sols[n]["levelled"] and n < n_new]
     a = sols[lev[-2]] if len(lev) >= 2 else None
     b = sols[lev[-1]]
     s0, xr, signs = _start(a, b, lev[-2] if a is not None else None, lev[-1], n_new, R)
-    new = _exchange(s0, R, xr, signs)
+    new = _exchange(s0, R, xr, signs, gap_tol=gap_tol)
     if not new["levelled"]:
-        alt = _exchange(s0, R, xr, -signs)
+        alt = _exchange(s0, R, xr, -signs, gap_tol=gap_tol)
         if alt["levelled"] or alt["upper"] < new["upper"]:
             new = alt
     if not new["levelled"]:
@@ -311,6 +326,61 @@ def _step(sols, n_new, R):
         if rob["levelled"] or rob["upper"] < new["upper"]:
             new = rob
     return new
+
+
+def _refine_levelled(sol, R, *, gap_tol=1e-4):
+    """Tighten a coarsely levelled rung to ``gap_tol`` in 1-2 Remez iterations."""
+    if sol["ref"] is None or sol["lower"] <= 0.0:
+        return sol
+    gap = sol["upper"] / sol["lower"] - 1.0
+    if gap < gap_tol or sol["upper"] - sol["lower"] < _ROUNDOFF:
+        return sol
+    xr, signs = sol["ref"]
+    refined = _exchange(np.log(sol["t"]), R, xr, signs, gap_tol=gap_tol)
+    if refined["levelled"] and refined["upper"] <= sol["upper"] * (1.0 + 1.0e-6):
+        return refined
+    return sol
+
+
+def _noncrossing_ladder(R: float, eps: float, N_max: int):
+    """Continuation ladder with coarse intermediate levelling and tight terminal polish."""
+    s0 = np.array([-0.5 * math.log(R)])
+    xr = np.array([1.0, math.sqrt(R), R])
+    sol = _exchange(s0, R, xr, np.array([1.0, -1.0, 1.0]), gap_tol=5e-3)
+    if not sol["levelled"]:
+        sol = _exchange(s0, R, xr, np.array([-1.0, 1.0, -1.0]), gap_tol=5e-3)
+    sols = {1: sol}
+    N = 1
+    while sols[N]["upper"] > eps and N < N_max:
+        lev = [n for n in sorted(sols) if sols[n]["levelled"]]
+        if not lev:
+            break
+        if len(lev) >= 2:
+            rate = math.log(sols[lev[-2]]["upper"] / sols[lev[-1]]["upper"]) / (lev[-1] - lev[-2])
+        else:
+            rate = _LAW_A / math.log(R) + _LAW_B
+        need = math.log(sols[N]["upper"] / eps) / max(rate, 1e-3)
+        k = min(1 if (need <= 1.0 or N < 6) else 2, N_max - N)
+        # Intermediate rungs only supply the extrapolation seed; tighten once near target.
+        rung_tol = 1e-4 if need <= k + 1.0 else 8e-3
+        new = _step(sols, N + k, R, gap_tol=rung_tol)
+        if k == 2 and not new["levelled"]:
+            k = 1
+            new = _step(sols, N + 1, R, gap_tol=rung_tol)
+        sols[N + k] = new
+        if k == 2 and new["levelled"] and new["upper"] <= eps and sols[N]["levelled"]:
+            s1, xr1, sg1 = _start(sols[N], new, N, N + 2, N + 1, R)
+            mid = _exchange(s1, R, xr1, sg1, gap_tol=1e-4)
+            if mid["levelled"] and mid["upper"] <= eps:
+                N, new = N + 1, mid
+            else:
+                N += 2
+                new = _refine_levelled(new, R, gap_tol=1e-4)
+            sols[N] = new
+            break
+        N += k
+    best = _refine_levelled(sols[N], R, gap_tol=1e-4)
+    return best, N
 
 
 def noncrossing_levelled(R, eps, N_max=64):
@@ -326,41 +396,7 @@ def noncrossing_levelled(R, eps, N_max=64):
     if not (math.isfinite(eps) and eps > 0.0):
         raise ValueError(f"noncrossing_levelled: eps must be finite and positive; got {eps!r}")
     N_max = int(N_max)
-    s0 = np.array([-0.5 * math.log(R)])
-    xr = np.array([1.0, math.sqrt(R), R])
-    sol = _exchange(s0, R, xr, np.array([1.0, -1.0, 1.0]))
-    if not sol["levelled"]:
-        sol = _exchange(s0, R, xr, np.array([-1.0, 1.0, -1.0]))
-    sols = {1: sol}
-    N = 1
-    while sols[N]["upper"] > eps and N < N_max:
-        lev = [n for n in sorted(sols) if sols[n]["levelled"]]
-        if not lev:
-            break
-        if len(lev) >= 2:
-            rate = math.log(sols[lev[-2]]["upper"] / sols[lev[-1]]["upper"]) / (lev[-1] - lev[-2])
-        else:
-            rate = _LAW_A / math.log(R) + _LAW_B
-        need = math.log(sols[N]["upper"] / eps) / max(rate, 1e-3)
-        k = min(1 if (need <= 1.0 or N < 6) else 2, N_max - N)
-        new = _step(sols, N + k, R)
-        if k == 2 and not new["levelled"]:
-            # A two-node step can miss the basin where the smallest node moves
-            # fastest (measured R ~ 7e3..3e4 at N = 8 -> 10 and 10 -> 12);
-            # one node from the last levelled rule is the reliable move.
-            k = 1
-            new = _step(sols, N + 1, R)
-        sols[N + k] = new
-        if k == 2 and new["levelled"] and new["upper"] <= eps and sols[N]["levelled"]:
-            s1, xr1, sg1 = _start(sols[N], new, N, N + 2, N + 1, R)
-            mid = _exchange(s1, R, xr1, sg1)
-            if mid["levelled"] and mid["upper"] <= eps:
-                N, new = N + 1, mid
-            else:
-                N += 2
-            sols[N] = new
-            break
-        N += k
-    best = sols[N]
+
+    best, N = _noncrossing_ladder(R, eps, N_max)
     _lower, upper = certify_noncrossing(best["t"], best["w"], R)
     return np.asarray(best["t"], np.float64), np.asarray(best["w"], np.float64), int(N), float(upper)

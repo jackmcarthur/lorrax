@@ -358,17 +358,31 @@ def _with_borrowed_green_faces(layout, operands, placed):
 
 
 _GREEN_PLACEMENT_COMPILED: dict = {}
+_GREEN_PLACEMENT_FUTURES: dict = {}
 
 
-def _compiled_green_placement(mesh, layout, operands):
-    """Compile and cache ``green_operand_program(mesh, layout)`` for ``operands``."""
+def _compiled_green_placement(mesh, layout, operands, *, ahead=False):
+    """Compile and cache ``green_operand_program(mesh, layout)`` for ``operands``.
+
+    With ``ahead=True``, lowers on the calling thread in deterministic rank order
+    and launches XLA compilation on a helper thread (``compile_ahead``), returning
+    the future so upstream setup overlaps compilation.
+    """
+    from common.jax_compile_cache import compile_ahead
     program = green_operand_program(mesh, layout)
     key = (program, jax.tree.structure(operands),
            tuple((tuple(a.shape), str(a.dtype), getattr(a, "format", a.sharding))
                  for a in jax.tree.leaves(operands)))
     compiled = _GREEN_PLACEMENT_COMPILED.get(key)
-    if compiled is None:
-        compiled = _GREEN_PLACEMENT_COMPILED[key] = program.lower(*operands).compile()
+    if compiled is not None:
+        return compiled
+    future = _GREEN_PLACEMENT_FUTURES.get(key)
+    if future is None:
+        future = _GREEN_PLACEMENT_FUTURES[key] = compile_ahead(program, *operands)
+    if ahead:
+        return future
+    compiled = _GREEN_PLACEMENT_COMPILED[key] = future.result()
+    _GREEN_PLACEMENT_FUTURES.pop(key, None)
     return compiled
 
 

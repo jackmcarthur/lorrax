@@ -30,6 +30,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
 
@@ -172,12 +173,9 @@ def _live_spacing(d, theta, S, eps, p, p_target):
     return np.minimum(np.pi / (p * horizon), np.abs(d) / p_target)
 
 
-def _edge_points(lo, hi, point, theta, S, eps, p, p_target):
-    """Edge parameters in ``[lo, hi]``, ends included, spaced by
-    ``_live_spacing``: the cumulative sample density is integrated on an
-    auxiliary grid refined toward both ends and ``Re d = 0`` and inverted."""
-    if not hi > lo:
-        return np.array([lo])
+@lru_cache(maxsize=64)
+def _aux_edge_grid(lo: float, hi: float) -> np.ndarray:
+    """Cached auxiliary integration grid on ``[lo, hi]`` shared across rungs."""
     offs = np.geomspace(1e-7 * (hi - lo), hi - lo, 1200)
     aux = [np.linspace(lo, hi, 4001), lo + offs, hi - offs]
     if lo > 0.0:
@@ -185,6 +183,17 @@ def _edge_points(lo, hi, point, theta, S, eps, p, p_target):
     if lo < 0.0 < hi:
         aux += [offs[offs < hi], -offs[offs < -lo]]
     u = np.unique(np.clip(np.concatenate(aux), lo, hi))
+    u.setflags(write=False)
+    return u
+
+
+def _edge_points(lo, hi, point, theta, S, eps, p, p_target):
+    """Edge parameters in ``[lo, hi]``, ends included, spaced by
+    ``_live_spacing``: the cumulative sample density is integrated on an
+    auxiliary grid refined toward both ends and ``Re d = 0`` and inverted."""
+    if not hi > lo:
+        return np.array([lo])
+    u = _aux_edge_grid(float(lo), float(hi))
     density = 1.0 / _live_spacing(point(u), theta, S, eps, p, p_target)
     cum = np.concatenate([[0.0], np.cumsum(0.5 * (density[1:] + density[:-1]) * np.diff(u))])
     pts = np.interp(np.linspace(0.0, cum[-1], max(int(np.ceil(cum[-1])), 2) + 1), cum, u)
@@ -376,6 +385,7 @@ class UniformRule:
     sup_error: float
     kappa_max: float
     seconds: float
+    roundoff_amplification: float | None = None
 
     @property
     def node_count(self) -> int:

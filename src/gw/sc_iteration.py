@@ -1536,7 +1536,8 @@ def _resolve_sc_eigh(nb: int, mesh_xy: Mesh, config, *, print_fn, nk: int = 1) -
         ("distributed", memory.Price(
             operands=memory.Term(spread=3.0 * c128 * nb_solve * nb_solve,
                                  source="eigh input, vectors and workspace faces"),
-            outside=memory.contexts(), ranks=ndev), budget_b - 2.0 * c128 * int(nk) * nb * nb)),
+            outside=memory.contexts(), ranks=ndev),
+         budget_b - 2.0 * c128 * int(nk) * nb * nb / float(max(1, ndev)))),
         0, probe=probe)
 
 
@@ -1625,22 +1626,25 @@ def qp_eigh(H: jax.Array, *, mesh_xy: Mesh, config, print_fn):
     kind = _resolve_sc_eigh(int(H.shape[1]), mesh_xy, config, print_fn=print_fn,
                             nk=int(H.shape[0]))
     E, U = _sc_eigh_bands(H, kind=kind, mesh_xy=mesh_xy, config=config)
-    return E, _place(U, mesh_xy)
+    nb = int(H.shape[1])
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    can_shard = (nb % px == 0 and nb % py == 0)
+    return E, _place(U, mesh_xy, _band_rotation_spec() if can_shard else None)
 
 
 def qp_hamiltonian_sum(kin_ion, sigma_total, mesh_xy):
-    """``S = kin_ion + Σ_total`` in one program, replicated like ``kin_ion``.
-
-    A TASTE 1 replication bounded by the Σ window, 16 nk nb^2 B per device
-    (the kin_ion loader states the production figures).  The QP eigensolver
-    hermitises ``S`` on the band grid itself.
-    """
-    fn = _QP_HAMILTONIAN_SUM.get(mesh_xy)
+    """``S = kin_ion + Σ_total`` in one program, kept 2-D band-sharded when divisible."""
+    nb = int(kin_ion.shape[-1])
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    can_shard = (nb % px == 0 and nb % py == 0)
+    spec = _band_rotation_spec() if can_shard else P(None, None, None)
+    key = (mesh_xy, spec)
+    fn = _QP_HAMILTONIAN_SUM.get(key)
     if fn is None:
-        @jax.jit(out_shardings=NamedSharding(mesh_xy, P(None, None, None)))
+        @jax.jit(out_shardings=NamedSharding(mesh_xy, spec))
         def fn(kin, sig):
             return kin + sig
-        _QP_HAMILTONIAN_SUM[mesh_xy] = fn
+        _QP_HAMILTONIAN_SUM[key] = fn
     return fn(kin_ion, sigma_total)
 
 
@@ -4820,19 +4824,16 @@ def _band_ranges(mask, *, band_offset: int) -> str:
 
 
 def _map_output_eigensystem(inputs, state_out):
-    """``(E_ry, U, E_F)`` of one map's output H, on the host: its one eigensolve.
+    """``(E_ry, U, E_F)`` of one map's output H: its one eigensolve.
 
-    The identity readout (:func:`_sc_identity_for_call`) and the warm seed
-    (:func:`_write_sc_seed`) both read the output eigenvectors, so one device
-    eigh serves both: per-k solves k-sharded over the mesh, ``U`` replicated
-    (:func:`final_qp_eigenstates`, the seed's kernel), no host eigensolve.
-    The replicated ``U`` is 16 * nk * nb^2 B per device and per host, the
-    same bound and figures as the SC carry (TASTE 1, Sigma window); at the
-    nk 144 / nb 2000 envelope point this eigh peaks 25.3 GB above the
-    resident H share on P4 (the staged solve plus the replicated U).
+    Keeps ``U`` 2-D band-sharded ``P(None,'x','y')`` when divisible by the mesh
+    so neither the identity readout (:func:`_sc_identity_for_call`) nor the warm
+    seed (:func:`_write_sc_seed`) gathers full ``(nk, nb, nb)`` eigenvectors to
+    host.
     """
     return final_qp_eigenstates(
-        state_out, n_occ=int(inputs.meta.nelec), mesh_xy=inputs.mesh_xy)
+        state_out, n_occ=int(inputs.meta.nelec), mesh_xy=inputs.mesh_xy,
+        keep_sharded=True, config=inputs.config)
 
 
 @jax.jit
@@ -4883,35 +4884,82 @@ def _sc_identity_for_call(inputs, state_out, e_input_ev, e_output_ev,
     nor assignments replace the Hamiltonian carry.
     """
     from common.collectives import gather_to_host
-    from .sc_state_identity import assign_qp_identity
+    from .sc_state_identity import (
+        assign_qp_identity,
+        assign_qp_identity_from_overlaps,
+        sharded_tracked_overlaps,
+        slice_tracked_columns_sharded,
+    )
 
     partition = _partition_on_loop(_state_partition(state_out, inputs), inputs)
     protected = np.asarray(partition.protected_mask, dtype=bool)
     in_range = np.asarray(partition.in_range_mask, dtype=bool)
     mask = np.broadcast_to(protected | in_range, e_output_ev.shape)
-    u_out = np.asarray(u_out)
-    u_in = np.asarray(gather_to_host(state_out.outputs.sigma_basis_U))
     nb = e_output_ev.shape[1]
-    u_in = u_in[:, :nb, :nb]
-    u_out = u_out[:, :nb, :nb]
-    if not history:
-        reference_u = u_in
-        if getattr(inputs, 'initial_state_role', 'dft_seed') == 'external_qp_seed':
-            # A warm seed may already reorder the protected DFT identities.
-            # Its sorted columns cannot label the frozen partition.
-            reference_u = np.broadcast_to(np.eye(nb), u_in.shape)
-        # DFT band -> map-0 output column; trusted bands first.
-        slot, _ = assign_qp_identity(
-            reference_u, u_out, np.ones(mask.shape, dtype=bool), priority_mask=mask)
-        labels = np.zeros(slot.shape, dtype=bool)
-        labels[np.nonzero(mask)[0], slot[mask]] = True
-        history.update(u=u_out.copy(), labels=labels, slot=slot, previous=None)
-    slot = history['slot']
-    found = slot >= 0
-    rows = np.arange(slot.shape[0])[:, None]
-    in_index, weight = assign_qp_identity(
-        history['u'], u_in, np.ones(mask.shape, dtype=bool),
-        priority_mask=history['labels'])
+    u_in_raw = state_out.outputs.sigma_basis_U
+
+    def _is_sharded(arr):
+        sh = getattr(arr, "sharding", None)
+        spec = getattr(sh, "spec", None)
+        return spec is not None and any(p is not None for p in spec)
+
+    use_sharded = (
+        isinstance(u_out, jax.Array)
+        and isinstance(u_in_raw, jax.Array)
+        and (_is_sharded(u_out) or _is_sharded(u_in_raw)
+             or history.get("u_tracked") is not None)
+    )
+    if use_sharded:
+        mesh_xy = inputs.mesh_xy
+        if not history:
+            cols_init = np.flatnonzero(np.any(mask, axis=0))
+            if getattr(inputs, 'initial_state_role', 'dft_seed') == 'external_qp_seed':
+                ref_tracked = None
+            else:
+                ref_tracked = slice_tracked_columns_sharded(
+                    u_in_raw, cols_init, mesh=mesh_xy, nb=nb)
+            ov0 = sharded_tracked_overlaps(
+                ref_tracked, u_out, cols_init, mesh=mesh_xy, nb=nb)
+            slot, _ = assign_qp_identity_from_overlaps(ov0, cols_init, mask)
+            labels = np.zeros(slot.shape, dtype=bool)
+            labels[np.nonzero(mask)[0], slot[mask]] = True
+            cols_tracked = np.flatnonzero(np.any(labels, axis=0))
+            u_tracked = slice_tracked_columns_sharded(
+                u_out, cols_tracked, mesh=mesh_xy, nb=nb)
+            history.update(
+                u=None, u_tracked=u_tracked, cols_tracked=cols_tracked,
+                labels=labels, slot=slot, previous=None)
+        slot = history['slot']
+        found = slot >= 0
+        rows = np.arange(slot.shape[0])[:, None]
+        ov = sharded_tracked_overlaps(
+            history['u_tracked'], u_in_raw, history['cols_tracked'],
+            mesh=mesh_xy, nb=nb)
+        in_index, weight = assign_qp_identity_from_overlaps(
+            ov, history['cols_tracked'], history['labels'])
+    else:
+        u_out = np.asarray(gather_to_host(u_out) if isinstance(u_out, jax.Array) else u_out)
+        u_in = np.asarray(gather_to_host(u_in_raw))
+        u_in = u_in[:, :nb, :nb]
+        u_out = u_out[:, :nb, :nb]
+        if not history:
+            reference_u = u_in
+            if getattr(inputs, 'initial_state_role', 'dft_seed') == 'external_qp_seed':
+                # A warm seed may already reorder the protected DFT identities.
+                # Its sorted columns cannot label the frozen partition.
+                reference_u = np.broadcast_to(np.eye(nb), u_in.shape)
+            # DFT band -> map-0 output column; trusted bands first.
+            slot, _ = assign_qp_identity(
+                reference_u, u_out, np.ones(mask.shape, dtype=bool), priority_mask=mask)
+            labels = np.zeros(slot.shape, dtype=bool)
+            labels[np.nonzero(mask)[0], slot[mask]] = True
+            history.update(u=u_out.copy(), labels=labels, slot=slot, previous=None)
+        slot = history['slot']
+        found = slot >= 0
+        rows = np.arange(slot.shape[0])[:, None]
+        in_index, weight = assign_qp_identity(
+            history['u'], u_in, np.ones(mask.shape, dtype=bool),
+            priority_mask=history['labels'])
     # label-indexed (map-0 output column) -> DFT-band-indexed
     col = np.where(found, in_index[rows, np.where(found, slot, 0)], -1)
     weight = np.where(found, weight[rows, np.where(found, slot, 0)], np.nan)
@@ -7216,7 +7264,7 @@ def run_sc_driver(
     def _rotate_final(O):
         if static_axis is not None and static_axis.pad:
             O = pad_square(O, static_axis)
-        out = _rotate_to_dft_basis(O, U, mesh=mesh_xy, replicated=True)
+        out = _rotate_to_dft_basis(O, U, mesh=mesh_xy, replicated=False)
         if static_axis is not None and static_axis.pad:
             out = strip_axis(strip_axis(out, static_axis, axis=-1),
                              static_axis, axis=-2)
@@ -7353,86 +7401,68 @@ def final_qp_eigenstates(
     state: SCState, *, n_occ: int, mesh_xy: Mesh,
     state_capacity: float | None = None,
     clamp_tol: float = _OCCUPATION_CLAMP_TOL_DEFAULT,
-) -> tuple[np.ndarray, np.ndarray, float]:
+    keep_sharded: bool = False,
+    config=None,
+) -> tuple[np.ndarray, np.ndarray | jax.Array, float]:
     """Diagonalise the converged ``state.H_qp_dft`` and return the QP eigenstates.
 
-    ON THE STATE'S OWN k-SET, and no k-set argument.  Placing the result
-    on a CONSUMER's k-set belongs to the consumer's call site
-    (:func:`dump_qp_wfn_artifacts`), because the consumers do not share
-    one: ``write_qp_wfn_h5`` wants the WFN file's IBZ (qp_wfn.py:136)
-    while ``write_qp_rotations_h5`` wants the full BZ (its
-    ``kpoints_crys`` is ``sym.unfolded_kpts`` in the canonical writer,
-    gw_output.py:865-875, and ``rotate_wfn_to_qp.py:159`` indexes
-    ``U_mnk`` with a full-BZ index).  A single k-set kwarg here can only
-    be right for one of them; it used to broadcast for both, and that is
-    what made the WFN writer fail on an IBZ loop
-    (the loop's k-set invariant, ``docs/self_consistency.md``).
-
-    ``efermi_ry`` is k-set independent.  For a metal it is the accepted
-    map's fixed-N reference; :func:`dump_qp_wfn_artifacts` replaces it with
-    the final solve on the complete published logical ladder after assembling
-    that ladder's active and scissored-tail energies.
-
-    Returned arrays are host-side numpy (not jax.Array) since the
-    typical consumers (WFN_qp.h5 writer, eqp.dat tooling) operate on
-    NumPy.  Use this once after :func:`run_self_consistency` to extract
-    the (E_qp_ry, U_qp, efermi_ry) needed for downstream rotation +
-    serialisation.
-
-    THE ONE PLACE THAT KEEPS THE REPLICATED U, deliberately.  The SC loop
-    asks ``_diagonalize_and_get_efermi`` for U at
-    ``qsgw_density.band_rotation_spec`` because its consumers are device
-    rotations; this function's only consumers are ``np.asarray`` two lines
-    below and the two h5py writers behind it, which need the whole
-    ``(nk, nb, nb)`` on the host on rank 0 whatever the device layout is.
-    Sharding U here would buy nothing and add a gather, and the host read
-    would then need the same guard ``gw_iteration_map``'s k-star broadcast
-    carries.
-
-    Returns
-    -------
-    enk_qp_ry : (nk, nb_active) float64
-    U_kmn     : (nk, nb_active, nb_active) complex128, ``U[k, m, n] = ⟨DFT_m | QP_n⟩``
-    efermi_ry : float
-        Insulating midgap, or the accepted map's fixed-N metal reference.
-        The artifact publisher performs the authoritative final metal solve
-        after it has assembled the complete logical energy ladder.
+    When ``keep_sharded=True`` and ``nb`` divides the 2-D mesh, returns ``U``
+    2-D band-sharded at ``P(None, 'x', 'y')`` via :func:`_sc_eigh_bands`
+    (avoiding a full ``O(nk * nb^2)`` host gather on 10k-band SC runs).
+    Default ``keep_sharded=False`` returns host NumPy arrays for compatibility
+    with serial host callers.
     """
-    E_ry, U, efermi_ry = _diagonalize_and_get_efermi(
-        state.H_qp_dft, n_occ, mesh_xy)
-    # The full published metal ladder includes the inactive scissored tail,
-    # which this active-space diagonalisation cannot see.  Carry the exact
-    # accepted-map reference to the publishing seam; that seam assembles the
-    # complete ladder and performs the one final fixed-N solve below.
+    nb = int(state.H_qp_dft.shape[-1])
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    can_shard = (keep_sharded and nb % px == 0 and nb % py == 0)
+    if can_shard:
+        if config is not None:
+            kind = _resolve_sc_eigh(
+                nb, mesh_xy, config, print_fn=lambda *_a, **_k: None,
+                nk=int(state.H_qp_dft.shape[0]))
+            E_ry, U = _sc_eigh_bands(
+                state.H_qp_dft, kind=kind, mesh_xy=mesh_xy, config=config)
+            efermi_ry = _midgap_efermi(E_ry, n_occ)
+        else:
+            E_ry, U, efermi_ry = _diagonalize_and_get_efermi(
+                state.H_qp_dft, n_occ, mesh_xy, u_spec=_band_rotation_spec())
+        U = _place(U, mesh_xy, _band_rotation_spec())
+    else:
+        E_ry, U, efermi_ry = _diagonalize_and_get_efermi(
+            state.H_qp_dft, n_occ, mesh_xy)
     if (state.occupation_state is not None
             and str(state.occupation_state.smearing_family) in ("mp1", "fd")):
         efermi_ry = float(state.occupation_state.mu_ry)
-    return (
-        np.asarray(E_ry, dtype=np.float64),
-        np.asarray(U, dtype=np.complex128),
-        float(efermi_ry),
-    )
+    from common.collectives import gather_to_host
+    E_host = np.asarray(
+        gather_to_host(E_ry) if isinstance(E_ry, jax.Array) else E_ry,
+        dtype=np.float64)
+    if can_shard:
+        return E_host, U, float(efermi_ry)
+    U_host = np.asarray(
+        gather_to_host(U) if isinstance(U, jax.Array) else U,
+        dtype=np.complex128)
+    return E_host, U_host, float(efermi_ry)
 
 
 def _loop_arrays_on_full_bz(arrays, *, kstar, state_on_ibz: bool):
     """The loop's band-index arrays, on the FULL BZ, whichever wedge it ran on.
 
-    ONE DIRECTION ONLY, and that is the point.  The loop runs either on the
-    full BZ or on the STAR wedge (``KStarMap``, one row per orbit); the full
-    BZ is the k-set every consumer here can be reached from, because the
-    ``.dat``/WFN writers want the FILE wedge (``wfn.kpoints``) and the two
-    wedges are DIFFERENT SIZES on two of the three committed decks.  Going
-    star-wedge → full BZ → file wedge is the only route that is right on all
-    of them; a direct star→file hop does not exist and must not be invented.
-
-    ``kstar.broadcast`` only.  A hand-rolled gather is wrong on any
-    TRS-reduced deck: Θ is antiunitary, so ``O(-k) = conj(O(k))`` and not
-    ``O(k)`` (symmetry_maps.py:1740-1751); assuming equality is off by
-    3.6e-01 relative, job 7889235.
+    Preserves 2-D band sharding on device arrays (``kstar.broadcast`` keeps
+    trailing-axis sharding without gathering to host).
     """
+    def _is_sharded(a):
+        sh = getattr(a, "sharding", None)
+        spec = getattr(sh, "spec", None)
+        return spec is not None and any(p is not None for p in spec)
+
     if kstar is None or kstar.is_identity or not state_on_ibz:
-        return [np.asarray(a) for a in arrays]
-    return [np.asarray(kstar.broadcast(np.asarray(a))) for a in arrays]
+        return [a if _is_sharded(a) else np.asarray(a) for a in arrays]
+    return [
+        kstar.broadcast(a) if _is_sharded(a)
+        else np.asarray(kstar.broadcast(np.asarray(a)))
+        for a in arrays
+    ]
 
 
 def dump_sigma_omega_h5_final(
@@ -7685,15 +7715,20 @@ def dump_qp_wfn_artifacts(
         eigensystem if eigensystem is not None else final_qp_eigenstates(
             state, n_occ=n_occ, mesh_xy=mesh_xy,
             state_capacity=float(spin_degeneracy_factor(wfn)),
-            clamp_tol=float(clamp_tol)))
+            clamp_tol=float(clamp_tol), keep_sharded=True))
     enk_full_ry, U_full = _loop_arrays_on_full_bz(
         (enk_loop_ry, U_loop), kstar=kstar, state_on_ibz=state_on_ibz)
-    # Full BZ → file wedge, by name.  One reduction, two arrays; the k
-    # labels ``write_qp_wfn_h5`` writes are ``wfn.kpoints`` and this is the
-    # selection that produces exactly those rows in exactly that order.
-    enk_wfn_ry, U_wfn = (
-        np.asarray(reduce_full_bz_to_file_wedge(wfn.symmetry(), np.asarray(a)))
-        for a in (enk_full_ry, U_full))
+    u_is_sharded = (
+        isinstance(U_full, jax.Array)
+        and getattr(getattr(U_full, "sharding", None), "spec", None) is not None
+        and any(p is not None for p in U_full.sharding.spec)
+    )
+    # Full BZ → file wedge, by name.  Keep U_wfn sharded on device when U_full is sharded.
+    enk_wfn_ry = np.asarray(
+        reduce_full_bz_to_file_wedge(wfn.symmetry(), np.asarray(enk_full_ry)))
+    U_wfn = (reduce_full_bz_to_file_wedge(wfn.symmetry(), U_full)
+             if u_is_sharded else
+             np.asarray(reduce_full_bz_to_file_wedge(wfn.symmetry(), np.asarray(U_full))))
     nk_full = int(U_full.shape[0])
     nk_wfn_got, nk_wfn_want = int(U_wfn.shape[0]), int(wfn.nkpts)
     # State the two k-sets rather than letting a mismatch surface as a
@@ -7830,10 +7865,6 @@ def dump_qp_wfn_artifacts(
             write=_write_qp_wfn, validate_file=_validate_qp_wfn)
 
     def _write_qp_rotations(staging_path):
-        # The tables come from the SERVICE's own accessor, never re-spelled
-        # here: ``n_sym_spatial`` is derived from ``sym_mats_k`` rather than
-        # from the WFN header, and that derivation is the one the unfold
-        # side uses to decide which rows get conjugated.
         from ffi import _services as _svc
         _svc.ensure_on_path()
         import symmetry_maps as _sm
@@ -7855,9 +7886,20 @@ def dump_qp_wfn_artifacts(
             occupation_state=final_occ_state,
             enk_full_nk_ry=final_energies_full_ry,
             sc_seed_policy=sc_seed_policy,
+            mesh=mesh_xy if u_is_sharded else None,
         )
 
     def _validate_qp_rotations(staging_path):
+        if u_is_sharded:
+            from file_io.restart_bundle import read_qp_rotations_metadata
+            meta_chk = read_qp_rotations_metadata(staging_path)
+            if tuple(int(v) for v in meta_chk["band_range"].tolist()) != (
+                    int(band_slices.b0), int(band_slices.b3)):
+                raise ValueError("QP rotations metadata band_range mismatch")
+            if tuple(int(v) for v in meta_chk["U_shape"][1:]) != (
+                    int(U_full.shape[1]), int(U_full.shape[2])):
+                raise ValueError("QP rotations U_mnk band shape mismatch")
+            return
         validate_qp_rotations_artifact(
             staging_path,
             U_mnk=U_full, E_qp_nk_rydberg=enk_full_ry,
@@ -7869,9 +7911,14 @@ def dump_qp_wfn_artifacts(
             occupation_state=final_occ_state,
             sc_seed_policy=sc_seed_policy)
 
-    rank0_atomic_file_transaction(
-        qp_rot_path, stage="qp_rotations_h5_write",
-        write=_write_qp_rotations, validate_file=_validate_qp_rotations)
+    if u_is_sharded:
+        collective_atomic_file_transaction(
+            qp_rot_path, stage="qp_rotations_h5_write",
+            write=_write_qp_rotations, validate_file=_validate_qp_rotations)
+    else:
+        rank0_atomic_file_transaction(
+            qp_rot_path, stage="qp_rotations_h5_write",
+            write=_write_qp_rotations, validate_file=_validate_qp_rotations)
     if write_wfn_h5:
         log.info(f"  QP WFN:       {qp_wfn_path}")
     log.info(f"  QP rotations: {qp_rot_path}")

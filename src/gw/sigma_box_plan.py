@@ -608,12 +608,16 @@ def _accept_rule(spec, rule, eps, *, rule_source, noise_amplification=None):
     # the noise mass has a subharmonic logarithm, so its box maximum lies on
     # the boundary: sample the edges at the rule's own horizon
     if noise_amplification is None:
-        noise_cloud = boundary_samples(
-            rule.box, rule.theta_deg, float(np.max(np.abs(rule.times))), eps)
-        noise_rho = (np.abs(noise_cloud) if rule.relative
-                     else float(np.min(noise_cloud.imag)))
-        noise_amplification = rule_roundoff_amplification(
-            rule.times, rule.weights, noise_cloud, noise_rho)
+        cached_mass = getattr(rule, "roundoff_amplification", None)
+        if cached_mass is not None:
+            noise_amplification = float(cached_mass)
+        else:
+            noise_cloud = boundary_samples(
+                rule.box, rule.theta_deg, float(np.max(np.abs(rule.times))), eps)
+            noise_rho = (np.abs(noise_cloud) if rule.relative
+                         else float(np.min(noise_cloud.imag)))
+            noise_amplification = rule_roundoff_amplification(
+                rule.times, rule.weights, noise_cloud, noise_rho)
     noise_bound = noise_amplification * _RUNTIME_NOISE_EPSILON
     if not np.isfinite(noise_bound) or noise_bound > noise_budget:
         raise RuntimeError(

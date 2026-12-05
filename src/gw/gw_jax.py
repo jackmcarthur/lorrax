@@ -1075,13 +1075,12 @@ def _run_oneshot_sigma(
         W_by_role = {}
         photon_response = None
         gc.collect()
-        # Batch replicated small (Sigma_x, V_H) host fetch into a single device
-        # transfer so sanity checks and diagonal extraction share one sync.
+        # Extract only the (nk, nb) bare-X diagonal on device and run sharded
+        # on-device finiteness checks (never gather full O(nk * nb^2) matrices).
         _sx_raw = sigma_result.sigma_x_kij_ry
         _vh_raw = sigma_result.v_h_kij_ry
-        _sx_host = _fast_host_array(_sx_raw)
-        _vh_host = _fast_host_array(_vh_raw)
-        sig_x_diag = np.real(np.diagonal(_sx_host, axis1=1, axis2=2)) * RYD_TO_EV
+        _sx_diag_ry = _batched_static_diags_to_host((_sx_raw,), mesh_xy)[0]
+        sig_x_diag = np.real(_sx_diag_ry) * RYD_TO_EV
         if not config.no_degen_averaging:
             sig_x_diag = average_within_degenerate_sets(
                 sig_x_diag,
@@ -1091,8 +1090,8 @@ def _run_oneshot_sigma(
         log.info(f"  Bare Σ_X diagonal (eV), k=0: "
                + "  ".join(f"{sig_x_diag[0, i]:.4f}" for i in range(min(8, sig_x_diag.shape[1]))))
         from common import sanity
-        sanity.check_finite("Σ_x", _sx_host, print_fn=print0)
-        sanity.check_finite("V_H", _vh_host, print_fn=print0)
+        sanity.check_finite("Σ_x", _sx_raw, print_fn=print0)
+        sanity.check_finite("V_H", _vh_raw, print_fn=print0)
         sanity.check_sign("Σ_x diagonal (eV)", sig_x_diag,
                           expect="negative", print_fn=print0)
         sanity.check_in_range("Σ_x diagonal (eV)", sig_x_diag,
@@ -1612,6 +1611,12 @@ def _averaged_on_shell(operand, config, enk_dft):
     return np.stack(rows + [operand[3]])
 
 
+def _is_sharded_operator(arr) -> bool:
+    sh = getattr(arr, "sharding", None)
+    spec = getattr(sh, "spec", None)
+    return spec is not None and any(p is not None for p in spec)
+
+
 def _assemble_gw_results(
         E_full, U_full, band_slices, config, e_eval_ev, efermi_dft_ev, enk_dft,
         h_transverse, h_transverse_diag_ry, kin_ion, mode,
@@ -1619,8 +1624,20 @@ def _assemble_gw_results(
         sig_coh_diag_ry, sig_h, sig_h_diag_ry, sig_h_scalar, sig_h_scalar_diag_ry, sig_sx,
         sig_sx_diag_ry, sig_x, sig_x_diag_ry, sigma_c_diag_at_dft_ry, sigma_c_odd_at_dft_ev,
         sigma_lorentz_diag_skn_ry, sigma_omega_h5_path, sigma_result,
-        sigma_xc_at_dft_ev, tensors_filename, sigma_c_omega_diag_ev=None, omega_rel_ev=None):
+        sigma_xc_at_dft_ev, tensors_filename, sigma_c_omega_diag_ev=None, omega_rel_ev=None,
+        mesh_xy=None):
     """Produce the existing GW result record from resolved output fields."""
+    _kin_mesh = (mesh_xy if mesh_xy is not None
+                 else getattr(getattr(kin_ion, "sharding", None), "mesh", None))
+    if _is_sharded_operator(kin_ion) and _kin_mesh is not None:
+        kin_ion_diag_ry = _batched_static_diags_to_host((kin_ion,), _kin_mesh)[0]
+        kin_ion_out = kin_ion
+    else:
+        kin_ion_out = np.asarray(_fast_host_array(kin_ion))
+        kin_ion_diag_ry = np.diagonal(kin_ion_out, axis1=1, axis2=2)
+    u_qp_out = (None if U_full is None else
+                (U_full if _is_sharded_operator(U_full)
+                 else np.asarray(_fast_host_array(U_full))))
     results = GWResults(
         sig_sx=sig_sx,
         sig_coh=sig_coh,
@@ -1634,10 +1651,11 @@ def _assemble_gw_results(
         sig_h_scalar_diag_ry=sig_h_scalar_diag_ry,
         h_transverse_diag_ry=h_transverse_diag_ry,
         sig_x_diag_ry=sig_x_diag_ry,
+        kin_ion_diag_ry=kin_ion_diag_ry,
         E_qp_ry=np.asarray(_fast_host_array(E_full)),
-        U_qp=None if U_full is None else np.asarray(_fast_host_array(U_full)),
+        U_qp=u_qp_out,
         E_dft_ry=np.asarray(_fast_host_array(enk_dft)),
-        kin_ion_ry=np.asarray(_fast_host_array(kin_ion)),
+        kin_ion_ry=kin_ion_out,
         band_start=band_slices.b0,
         band_stop=band_slices.b3,
         use_ppm=mode.is_dynamic,
@@ -1666,13 +1684,53 @@ def _write_gw_results(
         _t_out, config, e_eval_ev, final_static_head_terms, grid_debug, head_at_dft_ry,
         input_dir, meta, omega_dft_rel_ev, print0, qp_solver,
         results, rotations_written, sym, wfn, *, sigma_result, band_slices,
-        one_shot):
+        one_shot, mesh_xy=None):
     """Write the QP and diagnostic results on the reporting rank.
 
-    A bispinor one-shot then writes its sector matrices under
-    ``sigma_lorentz_debug_output`` (collective, every rank), AFTER the eqp,
-    sigma and QP files: a failing debug writer must not cost the run them.
+    When ``results.U_qp`` stays 2-D band-sharded on ``mesh_xy``, writes
+    ``qp_wfn_rotations.h5`` collectively through ``SlabIO`` across all ranks
+    before the rank-0 text writers so ``U_qp`` is never gathered to host.
     """
+    _collective_rot = (
+        not rotations_written
+        and results.U_qp is not None
+        and _is_sharded_operator(results.U_qp)
+        and mesh_xy is not None
+    )
+    if _collective_rot:
+        from file_io.qp_wfn import write_qp_rotations_h5
+        from ffi import _services as _svc
+        from .gw_config import qp_solver_semantics
+        _svc.ensure_on_path()
+        import symmetry_maps as _sm
+        semantics = qp_solver_semantics(qp_solver)
+        nkx, nky, nkz = meta.kgrid
+        rotation_U = results.U_qp
+        rotation_E = np.asarray(results.E_qp_ry)
+        if results.sigma_kset == SIGMA_KSET_STAR_WEDGE:
+            rotation_U = _sm.unfold_star_wedge_to_full_bz(sym, rotation_U)
+            rotation_E = np.asarray(
+                _sm.unfold_star_wedge_to_full_bz(sym, rotation_E))
+        write_qp_rotations_h5(
+            os.path.join(input_dir, "qp_wfn_rotations.h5"),
+            U_mnk=rotation_U,
+            E_qp_nk=rotation_E / 2.0,
+            band_start=results.band_start,
+            band_stop=results.band_stop,
+            kpoints_crys=np.asarray(sym.unfolded_kpts, dtype=np.float64),
+            nkx=int(nkx), nky=int(nky), nkz=int(nkz),
+            kpoints_reduced=np.asarray(wfn.kpoints, dtype=np.float64),
+            kirr_to_kfull=np.asarray(wfn.symmetry().kirr_fullids, dtype=np.int32),
+            k_storage=str(config.qp_rotations_k_storage),
+            star_tables=_sm.star_tables_of(wfn.symmetry()),
+            source_wfn=wfn,
+            print_fn=print0,
+            qp_solver=getattr(qp_solver, "value", qp_solver),
+            qp_energy_definition=semantics.energy_definition,
+            sigma_eval_provenance=semantics.sigma_evaluation_provenance,
+            mesh=mesh_xy,
+        )
+        rotations_written = True
     if meta.rank == 0:
         write_freq_debug(
             results, config=config,
@@ -2065,12 +2123,14 @@ def _run_gw_stages(args, _t_main, _pre_main, opened):
 		    sig_coh_diag_ry, sig_h, sig_h_diag_ry, sig_h_scalar, sig_h_scalar_diag_ry, sig_sx,
 		    sig_sx_diag_ry, sig_x, sig_x_diag_ry, sigma_c_diag_at_dft_ry, sigma_c_odd_at_dft_ev,
 		    sigma_lorentz_diag_skn_ry, sigma_omega_h5_path, sigma_result,
-		    sigma_xc_at_dft_ev, tensors_filename, sigma_c_omega_diag_ev, omega_rel_ev)
+		    sigma_xc_at_dft_ev, tensors_filename, sigma_c_omega_diag_ev, omega_rel_ev,
+		    mesh_xy=mesh_xy)
 		_write_gw_results(
 		    _t_out, config, e_eval_ev, final_static_head_terms, grid_debug, head_at_dft_ry, input_dir,
 		    meta, omega_dft_rel_ev, print0, qp_solver, results,
 		    rotations_written, sym, wfn, sigma_result=sigma_result,
-		    band_slices=band_slices, one_shot=sc_result is None)
+		    band_slices=band_slices, one_shot=sc_result is None,
+		    mesh_xy=mesh_xy)
 	(_wall) = _close_timing(_pre_main, _t_main, meta, print0)
 	_report_final_observables(
 	    E_full, band_slices, config, enk_dft, head_sigma_split_skn_ry,

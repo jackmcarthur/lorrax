@@ -249,6 +249,24 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
         read_spec = batch_spec if execution == 'local' else None
         kernels = _round_kernels(mesh_xy, 'batch' if execution == 'local' else 'face')
         to_batch = face_to_batch_reshard(mesh_xy)
+    # Overlap Round-0 direction-selection XLA compiles with RoundReader HDF5 reads.
+    if rounds and execution == 'local':
+        from common.jax_compile_cache import compile_ahead
+        from gw.tangential_directions import precompile_subspace_eigh_ahead
+        _r0_batch = len(rounds[0][0])
+        _bsh = NamedSharding(mesh_xy, P(("x", "y"), None, None))
+        compile_ahead(
+            kernels.hermitian,
+            jax.ShapeDtypeStruct((_r0_batch, n, n), jnp.complex128, sharding=_bsh))
+        _inf_w = min(logical_n, max(1, int(recipe["infinity_width"])))
+        precompile_subspace_eigh_ahead(
+            mesh_xy, _r0_batch, n, _inf_w,
+            multiplet_tol=float(recipe["multiplet_relative_tolerance"]))
+        if dense_fit:
+            _imag_w = min(logical_n, max(1, int(recipe["imaginary_width"])))
+            precompile_subspace_eigh_ahead(
+                mesh_xy, _r0_batch * len(dense_fit), n, _imag_w,
+                multiplet_tol=float(recipe["multiplet_relative_tolerance"]))
     # One read handle per bank for every round (RoundReader): the bank and
     # moments files are opened, and their datasets opened, once.
     with RoundReader(bank["path"], mesh_xy=mesh_xy) as bank_rounds, \

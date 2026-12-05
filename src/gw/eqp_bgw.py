@@ -986,9 +986,9 @@ def make_eqp_bgw(
 
 	nk_irr = kpoints_irr.shape[0]
 
-	# IBZ → full-BZ index map; band_range
-	from file_io.restart_bundle import read_qp_rotations_artifact
-	artifact = read_qp_rotations_artifact(qp_rotations_path)
+	# IBZ → full-BZ index map; band_range (metadata only — never loads U_mnk)
+	from file_io.restart_bundle import read_qp_rotations_metadata
+	artifact = read_qp_rotations_metadata(qp_rotations_path)
 	band_range = artifact["band_range"]
 	kirr_to_kfull = artifact["kirr_to_kfull"]
 	band_start, band_stop = int(band_range[0]), int(band_range[1])
@@ -1126,15 +1126,9 @@ def make_eqp_bgw(
 		      f"(max |E_eval − E_DFT| = "
 		      f"{float(np.max(np.abs(e_eval_ev - e_dft_ev))):.4f} eV)")
 
-	# kin_ion (Ry → eV), pulled on the IBZ wedge directly.
-	#
-	# THROUGH ``read_full_bz_dataset``, not a raw h5py read: the file
-	# stores the IBZ slab and unfolds on read, so a bare
-	# ``kih["kin_ion"]`` here would hand ``kirr_to_kfull`` — full-BZ
-	# indices — an ``(nrk, nb, nb)`` array.  Imported lazily (as
-	# ``gw.sigma_dispatch`` does) so this module stays importable without
-	# pulling in the JAX-dependent file_io stack.
-	from file_io.restart_bundle import (read_kin_ion_full_bz, read_kin_ion_provenance)
+	# kin_ion diagonal (Ry → eV), streamed on the IBZ wedge directly without
+	# loading the full O(nk * nb^2) matrix.
+	from file_io.restart_bundle import (read_kin_ion_diagonal, read_kin_ion_provenance)
 	if bool(read_kin_ion_provenance(kin_ion_path).get("has_hartree", False)):
 		raise ValueError(
 			"post-hoc EQP refuses a retired kin_ion with folded Hartree; "
@@ -1145,11 +1139,13 @@ def make_eqp_bgw(
 	for path in (kin_ion_path, sigma_mnk_path):
 		check_kpoints_against_run(path, kpoints_irr, rows=kirr_to_kfull,
 		                          print_fn=log.info)
-	kin_full = read_kin_ion_full_bz(kin_ion_path)
-	if kin_full.ndim != 3:
-		raise ValueError(f"kin_ion dataset must be (nk, nb, nb); got {kin_full.shape}")
-	kin_irr = kin_full[kirr_to_kfull, band_start:band_stop, band_start:band_stop]
-	kin_ion_diag_ev = np.real(np.diagonal(kin_irr, axis1=1, axis2=2)) * RYD_TO_EV
+	kin_diag_irr = read_kin_ion_diagonal(
+		kin_ion_path,
+		band_start=band_start,
+		band_stop=band_stop,
+		rows=kirr_to_kfull,
+	)
+	kin_ion_diag_ev = np.real(kin_diag_irr) * RYD_TO_EV
 
 	# Sigma payload selection already happened above through its small v5/v6
 	# completed-assembly receipt.

@@ -104,6 +104,37 @@ class GalerkinBasisMismatch(ValueError):
     """
 
 
+class _StaticArrayKey:
+    """Hashable O(1) wrapper around a read-only host NumPy array for JAX pytree aux_data.
+
+    Avoids converting (N_mu, 3) float arrays into nested Python tuples on every
+    JIT dispatch (tree_flatten) while preserving exact value-based equality and
+    cache keys across JAX compilations.
+    """
+    __slots__ = ("array", "_shape", "_dtype", "_digest", "_hash")
+
+    def __init__(self, arr: np.ndarray):
+        import hashlib
+        contiguous = np.ascontiguousarray(arr)
+        self.array = contiguous
+        self._shape = contiguous.shape
+        self._dtype = contiguous.dtype
+        self._digest = hashlib.blake2b(contiguous.view(np.uint8), digest_size=16).digest()
+        self._hash = hash((self._shape, self._dtype, self._digest))
+
+    def __hash__(self) -> int:
+        return self._hash
+
+    def __eq__(self, other: object) -> bool:
+        if self is other:
+            return True
+        if not isinstance(other, _StaticArrayKey):
+            return False
+        return (self._shape == other._shape
+                and self._dtype == other._dtype
+                and self._digest == other._digest)
+
+
 @jax.tree_util.register_pytree_node_class
 class NodalInterp:
     """Nodal values of the fitted states, the node geometry and the targets.
@@ -124,17 +155,28 @@ class NodalInterp:
     """
 
     def __init__(self, nodal, node_frac, lattice_bohr, sys_dim, nspinor,
-                 target=None, target_frac=None):
+                 target=None, target_frac=None, *, _aux_keys=None):
         self.nodal = nodal
-        self.node_frac = np.asarray(node_frac, dtype=np.float64)
-        self.lattice_bohr = np.asarray(lattice_bohr, dtype=np.float64)
+        if _aux_keys is not None:
+            self._node_key, self._lattice_key, self._target_key = _aux_keys
+            self.node_frac = self._node_key.array
+            self.lattice_bohr = self._lattice_key.array
+            self.target_frac = (None if self._target_key is None
+                                else self._target_key.array)
+        else:
+            self.node_frac = np.asarray(node_frac, dtype=np.float64)
+            self.lattice_bohr = np.asarray(lattice_bohr, dtype=np.float64)
+            self._node_key = _StaticArrayKey(self.node_frac)
+            self._lattice_key = _StaticArrayKey(self.lattice_bohr)
+            self.target_frac = (None if target_frac is None else
+                                np.asarray(target_frac, dtype=np.float64))
+            self._target_key = (None if self.target_frac is None else
+                                _StaticArrayKey(self.target_frac))
         self.sys_dim = int(sys_dim)
         self.nspinor = int(nspinor)
-        if (target is None) != (target_frac is None):
+        if (target is None) != (self.target_frac is None):
             raise ValueError("NodalInterp: target and target_frac go together")
         self.target = target
-        self.target_frac = (None if target_frac is None else
-                            np.asarray(target_frac, dtype=np.float64))
 
     @property
     def n_nodes(self) -> int:
@@ -160,18 +202,16 @@ class NodalInterp:
                 int(self.target_positions.shape[0]))
 
     def tree_flatten(self):
-        tf = (None if self.target_frac is None else
-              tuple(map(tuple, self.target_frac.tolist())))
-        aux = (tuple(map(tuple, self.node_frac.tolist())),
-               tuple(map(tuple, self.lattice_bohr.tolist())), self.sys_dim,
-               self.nspinor, tf)
+        aux = (self._node_key, self._lattice_key, self.sys_dim,
+               self.nspinor, self._target_key)
         return (self.nodal, self.target), aux
 
     @classmethod
     def tree_unflatten(cls, aux, children):
-        return cls(children[0], np.asarray(aux[0]), np.asarray(aux[1]),
+        return cls(children[0], aux[0].array, aux[1].array,
                    aux[2], aux[3], target=children[1],
-                   target_frac=None if aux[4] is None else np.asarray(aux[4]))
+                   target_frac=None if aux[4] is None else aux[4].array,
+                   _aux_keys=(aux[0], aux[1], aux[4]))
 
 
 @dataclass(frozen=True)
@@ -599,13 +639,41 @@ def _scale_inv_sqrt_kernel(mesh: Mesh):
 @lru_cache(maxsize=None)
 def _regularize_normal_kernel(mesh: Mesh, n_orb: int):
     from common.collectives import transpose_xy
+    from lxkit import ordered_psum
+    px, py = int(mesh.shape['x']), int(mesh.shape['y'])
+
+    @partial(shard_map, mesh=mesh, in_specs=P('x', 'y'),
+             out_specs=P('x', 'y'), check_vma=False)
+    def _add_ridge_local(a_loc):
+        ix = jax.lax.axis_index('x')
+        iy = jax.lax.axis_index('y')
+        lm, ln = a_loc.shape
+        if px == py and lm == ln:
+            idx = jnp.arange(lm)
+            diag_loc = jnp.where(ix == iy, a_loc[idx, idx],
+                                 jnp.zeros((lm,), a_loc.dtype))
+            tr = ordered_psum(jnp.sum(diag_loc), ('x', 'y'))
+            ridge = (1e-14 * tr / n_orb).astype(a_loc.dtype)
+            g = ix * lm + idx
+            add = jnp.where(ix == iy,
+                            jnp.where(g < n_orb, ridge, jnp.ones((), a_loc.dtype)),
+                            jnp.zeros((), a_loc.dtype))
+            return a_loc.at[idx, idx].add(add)
+        r = ix * lm + jnp.arange(lm)
+        c = iy * ln + jnp.arange(ln)
+        is_diag = r[:, None] == c[None, :]
+        tr = ordered_psum(
+            jnp.sum(jnp.where(is_diag, a_loc, jnp.zeros((), a_loc.dtype))),
+            ('x', 'y'))
+        ridge = (1e-14 * tr / n_orb).astype(a_loc.dtype)
+        diag_val = jnp.where(r[:, None] < n_orb, ridge, jnp.ones((), a_loc.dtype))
+        return a_loc + jnp.where(is_diag, diag_val, jnp.zeros((), a_loc.dtype))
 
     @partial(jax.jit, out_shardings=NamedSharding(mesh, P('x', 'y')),
              donate_argnums=(0,))
     def _regularize(a):
         a = 0.5 * (a + transpose_xy(a, mesh))
-        ridge = 1e-14 * jnp.trace(a) / n_orb
-        return a + jnp.diag(jnp.where(jnp.arange(a.shape[0]) < n_orb, ridge, 1.0))
+        return _add_ridge_local(a)
     return _regularize
 
 
@@ -643,10 +711,27 @@ def _compact_rows_kernel(mesh: Mesh, nb: int):
 
 @lru_cache(maxsize=None)
 def _physical_gram_kernel(mesh: Mesh, nb: int):
-    @partial(jax.jit, out_shardings=NamedSharding(mesh, P(None, 'x', 'y')))
-    def _physical_gram(g):
-        return jnp.conj(g) + jnp.diag((jnp.arange(g.shape[1]) >= nb).astype(g.dtype))[None]
-    return _physical_gram
+    px, py = int(mesh.shape['x']), int(mesh.shape['y'])
+
+    @partial(shard_map, mesh=mesh, in_specs=P(None, 'x', 'y'),
+             out_specs=P(None, 'x', 'y'), check_vma=False)
+    def _local(g_loc):
+        g_loc = jnp.conj(g_loc)
+        ix = jax.lax.axis_index('x')
+        iy = jax.lax.axis_index('y')
+        lm, ln = g_loc.shape[1], g_loc.shape[2]
+        if px == py and lm == ln:
+            idx = jnp.arange(lm)
+            g = ix * lm + idx
+            add = jnp.where(ix == iy, (g >= nb).astype(g_loc.dtype),
+                            jnp.zeros((), g_loc.dtype))
+            return g_loc.at[:, idx, idx].add(add[None, :])
+        r = ix * lm + jnp.arange(lm)
+        c = iy * ln + jnp.arange(ln)
+        is_pad_diag = (r[:, None] == c[None, :]) & (r[:, None] >= nb)
+        return g_loc + is_pad_diag.astype(g_loc.dtype)[None, :, :]
+
+    return jax.jit(_local, out_shardings=NamedSharding(mesh, P(None, 'x', 'y')))
 
 
 @lru_cache(maxsize=None)

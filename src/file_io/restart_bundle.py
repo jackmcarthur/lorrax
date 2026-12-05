@@ -1907,6 +1907,38 @@ def read_lr_channels(filename, *, mesh):
     return out
 
 
+@functools.lru_cache(maxsize=32)
+def _slice_band_window_kernel(sharding, start: int, stop: int):
+    """Zero-comm on-device slice along the replicated band axis."""
+    return jax.jit(lambda x: x[:, start:stop], out_shardings=sharding)
+
+
+def _read_bse_psi_pair(filename, input_file, mesh_xy, val_indices, cond_indices):
+    """Read (psi_v, psi_c) in ONE SlabIO + unfold pass whenever their union is compact."""
+    vi = np.asarray(val_indices, dtype=np.int64)
+    ci = np.asarray(cond_indices, dtype=np.int64)
+    vi_contig = (vi.size > 0
+                 and np.array_equal(vi, np.arange(vi[0], vi[0] + vi.size)))
+    ci_contig = (ci.size > 0
+                 and np.array_equal(ci, np.arange(ci[0], ci[0] + ci.size)))
+    if vi_contig and ci_contig:
+        lo = int(min(vi[0], ci[0]))
+        hi = int(max(vi[-1], ci[-1])) + 1
+        # Single-pass union read whenever the gap is small (BSE val+cond are adjacent).
+        if (hi - lo) <= 2 * int(vi.size + ci.size):
+            union_psi = read_wavefunctions(
+                filename, input_file, mesh_xy, bands=np.arange(lo, hi, dtype=np.int64))
+            sh = union_psi.sharding
+            v = _slice_band_window_kernel(
+                sh, int(vi[0]) - lo, int(vi[0]) - lo + int(vi.size))(union_psi)
+            c = _slice_band_window_kernel(
+                sh, int(ci[0]) - lo, int(ci[0]) - lo + int(ci.size))(union_psi)
+            return v, c
+    v = read_wavefunctions(filename, input_file, mesh_xy, bands=val_indices)
+    c = read_wavefunctions(filename, input_file, mesh_xy, bands=cond_indices)
+    return v, c
+
+
 def read_bse_payload(filename, input_file, mesh_xy, val_indices, cond_indices,
                      *, nohead=False, full_exchange=False, screened_w=None,
                      screened=True, read_psi=True, w_series="w_rpa"):
@@ -1945,8 +1977,8 @@ def read_bse_payload(filename, input_file, mesh_xy, val_indices, cond_indices,
             "screened body supplied by the static response owner")
     v = c = None
     if read_psi:
-        v = read_wavefunctions(filename, input_file, mesh_xy, bands=val_indices)
-        c = read_wavefunctions(filename, input_file, mesh_xy, bands=cond_indices)
+        v, c = _read_bse_psi_pair(
+            filename, input_file, mesh_xy, val_indices, cond_indices)
     grid = tuple(int(n) for n in m["grid"])
     # Γ's exchange tile alone; the full-zone V only when a caller asks for it.
     V0 = read_interaction_gamma(filename, "bare", mesh_xy, nohead=nohead)
@@ -2336,6 +2368,34 @@ def read_qp_state_source_provenance(path) -> dict | None:
             f"{path}: {QP_STATE_SOURCE_DATASET} is not valid UTF-8 JSON") \
             from exc
     return _validate_qp_state_source(record, path=str(path))
+
+
+def read_qp_rotations_metadata(h5_path: str) -> dict:
+    """Read ONLY the small metadata datasets of ``qp_wfn_rotations.h5``.
+
+    Validates that the file carries ``U_mnk``, ``E_qp_nk_rydberg`` and the
+    metadata tables without loading or unfolding the ``O(nk * nb^2)``
+    ``U_mnk`` tensor (307 GB at 10k bands).
+    """
+    from .qp_wfn import QP_ROT_METADATA_DATASETS
+
+    path = os.fspath(h5_path)
+    with open_h5_settled(path, "r") as h5:
+        required = ("U_mnk", "E_qp_nk_rydberg") + tuple(QP_ROT_METADATA_DATASETS)
+        missing = [name for name in required if name not in h5]
+        if missing:
+            raise ValueError(
+                f"{os.path.basename(path)} is not a complete QP rotation "
+                f"artifact; missing {sorted(set(missing))}.")
+        if "kirr_to_kfull" not in h5:
+            raise ValueError(_REGENERATE)
+        return {
+            "band_range": np.asarray(h5["band_range"][()], dtype=np.int64),
+            "kpoints_crys": np.asarray(h5["kpoints_crys"][()], dtype=np.float64),
+            "kgrid": np.asarray(h5["kgrid"][()], dtype=np.int64),
+            "kirr_to_kfull": np.asarray(h5["kirr_to_kfull"][()], dtype=np.int64),
+            "U_shape": tuple(int(s) for s in h5["U_mnk"].shape),
+        }
 
 
 def read_qp_rotations_artifact(h5_path: str) -> dict:
@@ -3983,6 +4043,14 @@ def _load_matrix_submatrix(
 			f"has {nb_total}. Regenerate kin_ion.h5 with at least -n "
 			f"{band_stop}.")
 	nb = band_stop - band_start
+	can_shard = (
+		mesh is not None
+		and "x" in getattr(mesh, "axis_names", ())
+		and "y" in getattr(mesh, "axis_names", ())
+		and nb % int(mesh.shape["x"]) == 0
+		and nb % int(mesh.shape["y"]) == 0
+	)
+	spec = P(None, "x", "y") if can_shard else P(None, None, None)
 	with SlabIO(h5_path, mode="r", mesh=mesh) as io:
 		arr = io.read_slab(
 			dataset,
@@ -3990,7 +4058,7 @@ def _load_matrix_submatrix(
 			offset=(0, band_start, band_start),
 			dtype=jnp.complex128,
 			mesh=mesh,
-			partition_spec=P(None, None, None),
+			partition_spec=spec,
 		)
 	return _unfold_if_ibz(arr, star)
 
@@ -6000,6 +6068,59 @@ def apply_eqp_corrections(
 def read_kin_ion_full_bz(filename):
     """Return the canonical full-zone kinetic plus ionic Hamiltonian."""
     return read_full_bz_dataset(filename, "kin_ion")
+
+
+def read_kin_ion_diagonal(
+    h5_path: str,
+    *,
+    band_start: int,
+    band_stop: int,
+    rows=None,
+    dataset: str = "kin_ion",
+    tile: int = 256,
+) -> np.ndarray:
+    """Read ONLY the diagonal ``kin_ion[k, n, n]`` on ``[band_start, band_stop)``.
+
+    Streams diagonal ``(tile, tile)`` HDF5 blocks for only the stored k-rows
+    referenced by ``rows`` (or all stored rows when ``rows is None``) and
+    unfolds through ``file_io.kin_ion._unfold_if_ibz``, avoiding loading the
+    full ``O(nk * nb^2)`` matrix (307 GB at 10k bands).
+    """
+    from file_io.kin_ion import _unfold_if_ibz
+
+    b0, b1 = int(band_start), int(band_stop)
+    if b1 <= b0 or b0 < 0:
+        raise ValueError(f"Invalid band slice [{b0}, {b1})")
+    nb = b1 - b0
+    step = max(1, min(int(tile), nb))
+    with open_h5_settled(h5_path, "r") as h5:
+        star = _read_star_map_from_handle(h5, dataset, path=h5_path)
+        ds = h5[dataset]
+        if ds.ndim != 3:
+            raise ValueError(f"{dataset} dataset must be (nk, nb, nb); got {ds.shape}")
+        nk_stored, nb_total, nb_total2 = (int(s) for s in ds.shape)
+        if nb_total != nb_total2 or b1 > nb_total:
+            raise ValueError(
+                f"{dataset} shape {ds.shape} incompatible with band slice [{b0}, {b1})")
+        if rows is None:
+            k_need = np.arange(nk_stored, dtype=np.int64)
+        else:
+            row_idx = np.asarray(rows, dtype=np.int64)
+            if star is None:
+                k_need = np.unique(row_idx)
+            else:
+                k_need = np.unique(np.asarray(star[0], dtype=np.int64)[row_idx])
+        diag_irr = np.zeros((nk_stored, nb), dtype=ds.dtype)
+        for off in range(0, nb, step):
+            w = min(step, nb - off)
+            s0, s1 = b0 + off, b0 + off + w
+            for k_row in k_need:
+                blk = np.asarray(ds[int(k_row), s0:s1, s0:s1])
+                diag_irr[int(k_row), off:off + w] = np.diagonal(blk)
+    full_diag = np.asarray(_unfold_if_ibz(diag_irr, star))
+    if rows is None:
+        return full_diag
+    return full_diag[np.asarray(rows, dtype=np.int64)]
 
 
 def _read_isdf_group(f: h5py.File) -> IsdfHeader:

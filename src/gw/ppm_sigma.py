@@ -1259,14 +1259,14 @@ def _compute_invalid_static_sigma(
     ``coulomb_hole = False`` returns the screened-exchange half alone (the
     population-dependent part of a split band sum, :class:`InternalBands`).
     """
-    from .cohsex_sigma import build_Gij
-    Gij = build_Gij(meta, mesh_xy, occupation_state)
+    from .cohsex_sigma import _build_occ_kn
+    Gij = _build_occ_kn(meta, mesh_xy, occupation_state)
     sigma_sx, sigma_coh, W_static = _invalid_static_kernels(
         wfns, Wc0_q, invalid_mask, meta, mesh_xy, q_wedge)
-    sx = _band_sigma_host(sigma_sx(wfns, Gij, W_static), wfns)
+    sx = _mask_band_sigma_sharded(sigma_sx(wfns, Gij, W_static), wfns, mesh_xy)
     if not coulomb_hole:
         return sx
-    coh = _band_sigma_host(sigma_coh(wfns, W_static, None), wfns)
+    coh = _mask_band_sigma_sharded(sigma_coh(wfns, W_static, None), wfns, mesh_xy)
     return sx + coh
 
 
@@ -1285,6 +1285,27 @@ def _invalid_static_kernels(wfns, Wc0_q, invalid_mask, meta, mesh_xy, q_wedge):
     if q_wedge is not None:
         W_static = _dc.replace(q_wedge, values=W_static, trs_rule="conj")
     return sigma_sx, sigma_coh, W_static
+
+
+@lru_cache(maxsize=8)
+def _mask_band_sigma_program(mesh_xy: Mesh, nb_sigma: int):
+    """Zero carrier pad rows/columns past ``nb_sigma`` while keeping ``P(None,'x','y')``."""
+    @partial(jax.jit, out_shardings=NamedSharding(mesh_xy, P(None, "x", "y")))
+    def _mask(sigma_kij):
+        n = int(sigma_kij.shape[-1])
+        keep = jnp.arange(n) < int(nb_sigma)
+        return jnp.where(
+            keep[None, :, None] & keep[None, None, :],
+            sigma_kij.astype(jnp.complex128),
+            jnp.zeros((), jnp.complex128),
+        )
+    return _mask
+
+
+def _mask_band_sigma_sharded(sigma_kij, wfns, mesh_xy: Mesh):
+    """Keep static invalid-pole Σ 2-D sharded on device, zeroed past ``nb_sigma``."""
+    nb = int(wfns.slices.nb_sigma)
+    return _mask_band_sigma_program(mesh_xy, nb)(sigma_kij)
 
 
 def _band_sigma_host(sigma_kij, wfns):
@@ -1415,16 +1436,26 @@ def _ppm_single_pole_program():
 
 
 def _add_static_ppm_term(
-        sigma_c_kij, sigma_static_host, mesh_xy, band_axis: PaddedAxis):
+        sigma_c_kij, sigma_static, mesh_xy, band_axis: PaddedAxis):
     """Add one static invalid-pole term to every cumulative band count."""
     from common.collectives import device_put_process_local
     from runtime.padding import pad_square
 
     static_sharding = NamedSharding(mesh_xy, P(None, "x", "y"))
-    sigma_static_host = pad_square(
-        jnp.asarray(sigma_static_host, dtype=jnp.complex128), band_axis)
-    static = device_put_process_local(
-        np.asarray(sigma_static_host, dtype=np.complex128), static_sharding)
+    if isinstance(sigma_static, jax.Array):
+        if int(sigma_static.shape[-1]) == int(band_axis.carrier):
+            static = jax.lax.with_sharding_constraint(
+                sigma_static.astype(jnp.complex128), static_sharding)
+        else:
+            nb = int(band_axis.logical)
+            padded = pad_square(
+                sigma_static[:, :nb, :nb].astype(jnp.complex128), band_axis)
+            static = jax.lax.with_sharding_constraint(padded, static_sharding)
+    else:
+        sigma_static_padded = pad_square(
+            jnp.asarray(sigma_static, dtype=jnp.complex128), band_axis)
+        static = device_put_process_local(
+            np.asarray(sigma_static_padded, dtype=jnp.complex128), static_sharding)
     return replace(sigma_c_kij, term=static)
 
 
@@ -1607,9 +1638,10 @@ def compute_sigma_c_ppm_omega_grid(
             wfns, ppm.Wc0_q, state.invalid_mask, meta, mesh_xy,
             occupation_state=occupation_state, q_wedge=ppm.q_wedge,
             coulomb_hole=internal is None or internal.coulomb_hole)
+        max_static_ry = float(jax.device_get(jnp.max(jnp.abs(sigma_static_host))))
         log.debug(
             "  PPM invalid modes -> static COHSEX: max|Sigma_static| = "
-            f"{float(np.max(np.abs(sigma_static_host))) * RYD_TO_EV:.4f} eV")
+            f"{max_static_ry * RYD_TO_EV:.4f} eV")
         if plan.n_brackets > 1:
             static_coh_at_counts = np.cumsum(
                 _invalid_static_coh_by_bracket(
@@ -2034,10 +2066,11 @@ def _window_lines(rho, pairing, *, line_carrier, line_sweep, census, head_rows, 
                                  rho - np.einsum("kii->ki", rho)[:, :, None] * np.eye(n_a)[None]))),
                              live=dict(val=int(np.sum(live["val"])), cond=int(np.sum(live["cond"])))))
     if static_limit:
+        from .cohsex_sigma import _build_occ_kn
         wfns_t, meta_t = src["line"][0], src["line"][1]
         sigma_sx, _, W_all = static_kernels(wfns_t, meta_t)
         state = _population_state(src["ib"].weights(src["pop"]), meta_t, src["pop"].shape)
-        sx = np.asarray(gather_to_host(block3(sigma_sx(wfns_t, build_Gij(meta_t, mesh_xy, state),
+        sx = np.asarray(gather_to_host(block3(sigma_sx(wfns_t, _build_occ_kn(meta_t, mesh_xy, state),
                                                        W_all))))
         # the head's static limit is a matrix on a non-diagonal line: it is folded into sx
         out["static_limit"] = dict(sx=sx + h_static, head=np.zeros((nk, n_a)))
@@ -2577,13 +2610,13 @@ def window_sigma_c(wfns, poles, window: dict, plan: dict, *, meta, mesh_xy, omeg
                           np.asarray(gather_to_host(block3(term))))
         out["branch_pair"] = tabs
     if static_limit:
-        from .cohsex_sigma import build_Gij
+        from .cohsex_sigma import _build_occ_kn
         sigma_sx, _, W_all = _invalid_static_kernels(
             wfns_t, poles.Wc0_q if static_limit_wc0 is None else static_limit_wc0, True,
             meta_t, mesh_xy, None if spm else poles.q_wedge)
         state = _population_state(pop if internal_bands is None else
                                   internal_bands.weights(pop), meta_t, pop.shape)
-        sx = sigma_sx(wfns_t, build_Gij(meta_t, mesh_xy, state), W_all)
+        sx = sigma_sx(wfns_t, _build_occ_kn(meta_t, mesh_xy, state), W_all)
         out["static_limit"] = dict(sx=np.asarray(gather_to_host(block3(sx))), head=head_static)
     if omega_ry is not None:
         grid = np.asarray(omega_ry, np.float64)

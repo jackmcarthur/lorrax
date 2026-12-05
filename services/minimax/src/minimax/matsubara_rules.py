@@ -89,46 +89,66 @@ def _pool(beta, delta, nu_max, order):
     return np.concatenate(nodes), len(edges) - 1
 
 
+def _solve_channel_batch(M, sel, rhs_cols, scales):
+    """Single QR factorization of ``M[:, sel]`` solved across all nonzero-scale RHSs."""
+    from scipy import linalg as la
+    n_freq = len(scales)
+    n_sel = len(sel)
+    out = np.zeros((n_freq, n_sel), dtype=np.float64)
+    active = [k for k, s in enumerate(scales) if s != 0.0]
+    if not active:
+        return out
+    A = M[:, sel]
+    norm = np.linalg.norm(A, axis=0)
+    norm[norm == 0.0] = 1.0
+    A_s = A / norm
+    B = np.column_stack([rhs_cols[k] / scales[k] for k in active])
+    q, r = la.qr(A_s, mode="economic", check_finite=False)
+    diag_r = np.abs(np.diag(r))
+    if diag_r.size and diag_r.max() > 0.0 and diag_r.min() > 1e-12 * diag_r.max():
+        sol = la.solve_triangular(r, q.T @ B, check_finite=False)
+    else:
+        sol, *_ = np.linalg.lstsq(A_s, B, rcond=None)
+    for col_i, k in enumerate(active):
+        out[k] = sol[:, col_i] / norm * scales[k]
+    return out
+
+
 def _fit(C, S, targets, sel):
-    """Least-squares weights on the selected columns, one per frequency and channel."""
-    rows = []
-    for (even, odd, s_even, s_odd) in targets:
-        pair = []
-        for M, f, s in ((C, even, s_even), (S, odd, s_odd)):
-            if s == 0.0:
-                pair.append(np.zeros(len(sel)))
-                continue
-            A = M[:, sel]
-            norm = np.linalg.norm(A, axis=0)
-            norm[norm == 0.0] = 1.0
-            c, *_ = np.linalg.lstsq(A / norm, f / s, rcond=None)
-            pair.append(c / norm * s)
-        rows.append(pair[0] + 1j * pair[1])
-    return np.asarray(rows)
+    """Least-squares weights on the selected columns via one QR per channel."""
+    evens = [t[0] for t in targets]
+    odds = [t[1] for t in targets]
+    s_evens = [t[2] for t in targets]
+    s_odds = [t[3] for t in targets]
+    w_even = _solve_channel_batch(C, sel, evens, s_evens)
+    w_odd = _solve_channel_batch(S, sel, odds, s_odds)
+    return w_even + 1j * w_odd
 
 
 def _sup_error(y, beta, tau, W, nus, scales, refine=True):
     """Relative sup errors (even, odd) per frequency on the grid, maxima refined between neighbours."""
+    C_y, S_y = _basis(y, beta, tau)
     out = []
     for k, nu in enumerate(nus):
         s_even, s_odd = scales[k]
-
-        def err(yy):
-            C, S = _basis(yy, beta, tau)
-            even, odd = _targets(yy, beta, nu)
-            e_even = np.abs(C @ W[k].real - even) / s_even
-            e_odd = (np.abs(S @ W[k].imag - odd) / s_odd if s_odd > 0.0
-                     else np.abs(S @ W[k].imag))
-            return e_even, e_odd
-
-        e_even, e_odd = err(y)
+        even, odd = _targets(y, beta, nu)
+        e_even = np.abs(C_y @ W[k].real - even) / s_even
+        e_odd = (np.abs(S_y @ W[k].imag - odd) / s_odd if s_odd > 0.0
+                 else np.abs(S_y @ W[k].imag))
         best = [float(e_even.max()), float(e_odd.max())]
         if refine:
+            def err_fine(yy):
+                Cf, Sf = _basis(yy, beta, tau)
+                ef, of = _targets(yy, beta, nu)
+                return (
+                    np.abs(Cf @ W[k].real - ef) / s_even,
+                    np.abs(Sf @ W[k].imag - of) / s_odd if s_odd > 0.0 else np.abs(Sf @ W[k].imag),
+                )
             for channel, values in enumerate((e_even, e_odd)):
                 for i in np.argsort(values)[-4:]:
                     lo, hi = y[max(i - 1, 0)], y[min(i + 1, y.size - 1)]
                     if hi > lo:
-                        fine = err(np.linspace(lo, hi, 65))[channel]
+                        fine = err_fine(np.linspace(lo, hi, 65))[channel]
                         best[channel] = max(best[channel], float(fine.max()))
         out.append(best)
     return np.asarray(out)

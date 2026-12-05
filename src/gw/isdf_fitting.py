@@ -264,8 +264,9 @@ def _fit_mubatch(
             n_pc=int(plan.p_chunk(int(mb.b))), vertex_terms=vertex_terms,
             equal_windows=equal_windows, zc_static=zt[0])
         kernel = zmb.make_route_g_kernel(**kern_args)
+        from runtime.aot_memory import cached_compile
         with timing.section("zeta_fit.mubatch.compile"):
-            compiled = kernel.lower(*launch_args(0, mb)).compile()
+            compiled = cached_compile(kernel, *launch_args(0, mb))
         builds[int(c_max)] = (mb, c_out, n_blk, kern_args, kernel, compiled)
         return compiled
 

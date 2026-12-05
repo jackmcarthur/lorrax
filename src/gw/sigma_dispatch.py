@@ -752,11 +752,10 @@ def finalize_dynamic_sigma(
             # EQP receipt.  Only the SC path passes False today, and it
             # replaces the field afterwards with the converged write.
             sigma_omega_h5_path = None
-        sig_x_rep = device_put_process_local(
-            sig_x, NamedSharding(mesh_xy, P(None, None, None)))
         sigma_xc_qsgw, qsgw_diag = build_qsgw_sigma_xc(
-            sigma_c, sig_x_rep,
+            sigma_c, sig_x,
             omega_grid_ev, e_qp_rel_ev, mesh_xy,
+            replicated_output=False,
             band_axis=sigma_band_axis,
             out_of_grid=config.sigma.out_of_grid,
         )
@@ -797,7 +796,8 @@ def finalize_dynamic_sigma(
             raw_at_dft_ev = raw_on_shell_diag[ON_SHELL_AT_DFT]
             if twin.pair is not None:
                 sigma_xc_qsgw_unextrap, _ = build_qsgw_sigma_xc(
-                    twin, sig_x_rep, omega_grid_ev, e_qp_rel_ev, mesh_xy,
+                    twin, sig_x, omega_grid_ev, e_qp_rel_ev, mesh_xy,
+                    replicated_output=False,
                     band_axis=sigma_band_axis,
                     out_of_grid=config.sigma.out_of_grid)
         elif hasattr(sigma_c_body_omega_unextrap, "at_omega_slots"):
@@ -841,8 +841,9 @@ def finalize_dynamic_sigma(
                 context="raw Sigma_c at E_DFT (eqp0_raw/eqp1_raw)",
                 print_fn=lambda *args, **kwargs: None)
             sigma_xc_qsgw_unextrap, _ = build_qsgw_sigma_xc(
-                sigma_c_omega_unextrap, sig_x_rep,
+                sigma_c_omega_unextrap, sig_x,
                 omega_grid_ev, e_qp_rel_ev, mesh_xy,
+                replicated_output=False,
                 band_axis=sigma_band_axis,
                 out_of_grid=config.sigma.out_of_grid,
             )
@@ -1615,7 +1616,9 @@ def _compute_mpa_sigma(
             def lorentz_shell(value):
                 shell, _ = build_qsgw_sigma_xc(
                     value.sigma_c_kij, zero_x, config.omega_grid_ev,
-                    e_qp_rel_ev, mesh_xy, band_axis=value.band_axis,
+                    e_qp_rel_ev, mesh_xy,
+                    replicated_output=False,
+                    band_axis=value.band_axis,
                     out_of_grid=config.sigma.out_of_grid)
                 return shell
 

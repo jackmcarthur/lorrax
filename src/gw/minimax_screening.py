@@ -69,6 +69,77 @@ _TINY = 1.0e-12
 #: form makes both tail budgets exact: ``floor(n_valid / 500)``.
 GN_PPM_EXTREME_TAIL_DIVISOR = 500
 
+def _serve_rank0(*, family: str, target: str, range_value: float,
+                 error_bound: float, n_max: int, **family_kw):
+    """Solve on rank 0 via ``minimax.serve`` and broadcast exact bytes on P > 1.
+
+    Zero cross-run disk caching (owner ruling in ``minimax.serving``): every run
+    solves live, but only rank 0 runs the CPU solver and broadcasts the ~2N
+    float64 numbers to peers so all ranks share bit-identical quadrature nodes.
+    """
+    if jax.process_count() <= 1:
+        return _mm.serve(
+            family=family, target=target, range_value=range_value,
+            error_bound=error_bound, n_max=n_max, **family_kw)
+    import base64
+    from common.collectives import rank0_read
+    Provenance = _mm.Provenance
+    Quadrature = _mm.Quadrature
+
+    def _solve_on_rank0():
+        q = _mm.serve(
+            family=family, target=target, range_value=range_value,
+            error_bound=error_bound, n_max=n_max, **family_kw)
+        nodes = np.ascontiguousarray(q.nodes, dtype=np.float64)
+        weights = np.ascontiguousarray(q.weights)
+        p = q.provenance
+        return {
+            "nodes_b64": base64.b64encode(nodes.tobytes()).decode("ascii"),
+            "weights_b64": base64.b64encode(weights.tobytes()).decode("ascii"),
+            "weights_dtype": str(weights.dtype),
+            "family": q.family,
+            "target": q.target,
+            "range_param": q.range_param,
+            "range_value": float(q.range_value),
+            "error_bound": float(q.error_bound),
+            "max_error": float(q.max_error),
+            "kappa0": None if q.kappa0 is None else float(q.kappa0),
+            "kappa1": None if q.kappa1 is None else float(q.kappa1),
+            "prov": {
+                "source": p.source,
+                "table_hash": p.table_hash,
+                "generator_commit": p.generator_commit,
+                "generation_backend": p.generation_backend,
+                "certified": bool(p.certified),
+            },
+        }
+
+    msg = rank0_read(
+        f"minimax:{family}:{target}",
+        stage=f"minimax.serve/{family}/{target}",
+        read=_solve_on_rank0,
+    )
+    nodes = np.frombuffer(
+        base64.b64decode(msg["nodes_b64"]), dtype=np.float64).copy()
+    weights = np.frombuffer(
+        base64.b64decode(msg["weights_b64"]),
+        dtype=np.dtype(msg["weights_dtype"])).copy()
+    p = msg["prov"]
+    return Quadrature(
+        nodes=nodes, weights=weights,
+        family=msg["family"], target=msg["target"],
+        range_param=msg["range_param"], range_value=float(msg["range_value"]),
+        error_bound=float(msg["error_bound"]), max_error=float(msg["max_error"]),
+        kappa0=msg["kappa0"], kappa1=msg["kappa1"],
+        provenance=Provenance(
+            source=p["source"], table_hash=p["table_hash"],
+            generator_commit=p["generator_commit"],
+            generation_backend=p["generation_backend"],
+            certified=bool(p["certified"]),
+        ),
+    )
+
+
 def _scaled_laplace_error_bound(x_min: float, target_error: float) -> float:
     """Convert a physical Laplace-kernel tolerance to the ``[1, R]`` units.
 
@@ -1109,7 +1180,7 @@ def solve_laplace_minimax_interval(
 
     R = x_max / x_min
 
-    served = _mm.serve(
+    served = _serve_rank0(
         family="noncrossing", target="inverse",
         range_value=R, error_bound=scaled_target_error, n_max=max_nodes,
     )
@@ -1204,7 +1275,7 @@ def solve_laplace_minimax_imag_interval(
     # the axis for a certified table, and fall through to the public API's
     # announced escape hatch when it refuses.  A refusal costs an
     # explanation and nothing else; under R1 stage 2 it becomes the error.
-    served = _mm.serve(
+    served = _serve_rank0(
         family="noncrossing_imag", target="inverse_imag",
         range_value=R, error_bound=scaled_target_error, n_max=max_nodes,
         omega_hat=omega_hat,

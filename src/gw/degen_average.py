@@ -66,15 +66,25 @@ def average_within_degenerate_sets(
             f"shape {e.shape}"
         )
     nk, nb = e.shape
-    for k in range(nk):
-        i0 = 0
-        for i in range(1, nb):
-            if abs(e[k, i] - e[k, i - 1]) >= tol_ry:
-                if i - i0 > 1:
-                    out[..., k, i0:i] = out[..., k, i0:i].mean(
-                        axis=-1, keepdims=True)
-                i0 = i
-        if nb - i0 > 1:
-            out[..., k, i0:nb] = out[..., k, i0:nb].mean(
-                axis=-1, keepdims=True)
+    if nk == 0 or nb <= 1:
+        return out
+    breaks = np.abs(np.diff(e, axis=1)) >= tol_ry
+    if np.all(breaks):
+        return out
+    is_start = np.empty((nk, nb), dtype=np.bool_)
+    is_start[:, 0] = True
+    is_start[:, 1:] = breaks
+    starts = np.flatnonzero(is_start.ravel())
+    lengths = np.diff(np.append(starts, nk * nb))
+    multi_groups = lengths > 1
+    if not np.any(multi_groups):
+        return out
+    flat = out.reshape((-1, nk * nb))
+    # Contiguous per-(k, degenerate-group) sums in one C-level reduceat pass,
+    # leaving singleton bands bit-identical.
+    sums = np.add.reduceat(flat, starts, axis=-1)
+    means = sums / lengths[None, :]
+    expanded_means = np.repeat(means, lengths, axis=-1)
+    multi_mask = np.repeat(multi_groups, lengths)
+    flat[:, multi_mask] = expanded_means[:, multi_mask]
     return out

@@ -119,6 +119,7 @@ class GWResults:
     sig_h_scalar_diag_ry: np.ndarray | None = None
     h_transverse_diag_ry: np.ndarray | None = None
     sig_x_diag_ry: np.ndarray | None = None
+    kin_ion_diag_ry: np.ndarray | None = None
     use_ppm: bool = False
     self_consistent: bool = False
     # One-shot results are full-BZ; self-consistent results may be retained
@@ -857,9 +858,13 @@ def write_qp_wfn_oneshot(
     from .gw_config import qp_solver_semantics
     semantics = qp_solver_semantics(qp_solver)
     _qp_wfn_path = os.path.join(input_dir, "WFN_qp.h5")
+    u_is_sharded = (
+        getattr(getattr(U_full, "sharding", None), "spec", None) is not None
+        and any(p is not None for p in U_full.sharding.spec)
+    )
     write_qp_wfn_h5(
         _qp_wfn_path, wfn=wfn,
-        U_kmn=np.asarray(U_full, dtype=np.complex128),
+        U_kmn=U_full if u_is_sharded else np.asarray(U_full, dtype=np.complex128),
         enk_active_qp_ry=np.asarray(E_full, dtype=np.float64),
         band_start=band_slices.b0, band_stop=band_slices.b3,
         mesh=mesh,
@@ -873,6 +878,13 @@ def write_qp_wfn_oneshot(
 # ---------------------------------------------------------------------------
 # Σ-decomposition frequency-debug table
 # ---------------------------------------------------------------------------
+
+def _kin_ion_diag_ry(results: "GWResults") -> np.ndarray:
+    """Return ``(nk, nb)`` diagonal of ``kin_ion_ry`` without gathering a sharded full matrix."""
+    if getattr(results, "kin_ion_diag_ry", None) is not None:
+        return np.asarray(results.kin_ion_diag_ry)
+    return np.diagonal(np.asarray(results.kin_ion_ry), axis1=1, axis2=2)
+
 
 def write_freq_debug(
     results: "GWResults",
@@ -927,8 +939,7 @@ def write_freq_debug(
     use_ppm_c = results.use_ppm and (
         not grid or results.sigma_c_diag_at_dft_ry is not None)
     _e_dft_ev_full = np.asarray(results.E_dft_ry, dtype=np.float64) * RYD_TO_EV
-    _kin_diag_ev = np.real(
-        np.diagonal(np.asarray(results.kin_ion_ry), axis1=1, axis2=2)) * RYD_TO_EV
+    _kin_diag_ev = np.real(_kin_ion_diag_ry(results)) * RYD_TO_EV
     _v_h_diag_ev = np.real(
         _result_matrix_diag(results, "sig_h_scalar")) * RYD_TO_EV
     _h_transverse_diag_ev = (
@@ -1276,8 +1287,9 @@ def write_qsgw_qp_ladders(
         return spec[1] is not None or spec[2] is not None
 
     static_band_sharded = any(_band_sharded(a) for a in (
-        results.sig_h, results.sig_x, results.sig_sx, results.sig_coh))
-    kin_ion = np.asarray(results.kin_ion_ry)
+        results.sig_h, results.sig_x, results.sig_sx, results.sig_coh,
+        results.kin_ion_ry))
+    kin_ion = None if static_band_sharded else np.asarray(results.kin_ion_ry)
     payload: dict[str, np.ndarray] = {}
     omitted: list[str] = []
 
@@ -1864,9 +1876,7 @@ def write_results(
     # file this function writes; the eqp pair is no longer the exception.
     e_dft_ev_full = np.asarray(results.E_dft_ry, dtype=np.float64) * r2e
     e_dft_ev_irr = _wedge(e_dft_ev_full)
-    kin_ion_diag_ev = (
-        np.real(np.diagonal(_wedge(results.kin_ion_ry), axis1=1, axis2=2)) * r2e
-    )
+    kin_ion_diag_ev = np.real(_wedge(_kin_ion_diag_ry(results))) * r2e
     # ── H₀'s sole live G-space Hartree term ───────────────────────────────
     hartree_diag_ev = np.real(_wedge(sig_h_out))
     hartree_scalar_diag_ev = np.real(_wedge(sig_h_scalar_out))
@@ -2100,8 +2110,7 @@ def write_results(
     ):
         # Same live G-space H0 operator used by the eqp writer.
         h0_diag = (
-            np.real(np.diagonal(
-                np.asarray(results.kin_ion_ry), axis1=1, axis2=2)) * r2e
+            np.real(_kin_ion_diag_ry(results)) * r2e
             + np.real(_result_matrix_diag(results, "sig_h")) * r2e)
         g0w0_path = os.path.join(input_dir, "eqp_g0w0.dat")
         # The wedge, like every other text file here.  Its one former

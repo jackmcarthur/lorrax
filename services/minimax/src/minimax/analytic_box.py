@@ -46,6 +46,7 @@ amplification, in the certificate's own currency) is at most ``mass_cap``.
 """
 from __future__ import annotations
 
+from functools import lru_cache
 import math
 import time
 
@@ -104,6 +105,20 @@ def corner_exponent(box):
     return min(_BEND, max(_BEND_MIN, _LEG_PHASE * m / max(rise, 1e-12)))
 
 
+@lru_cache(maxsize=64)
+def _crossing_base_curve(M: float, m: float, c: float, Lam: float, L: float):
+    """Cached base density curve ``(sigma, tau, width, nu_unit)`` reused across rungs."""
+    tau_c = c / m
+    sigma = np.linspace(0.0, Lam, 20001)
+    tau = np.minimum(tau_c, np.maximum(0.0, (Lam - sigma) / m))
+    width = np.maximum(m * (1.0 + tau * m / L), np.minimum(M, (Lam - sigma) / tau_c))
+    nu_unit = np.concatenate(
+        [[0.0], np.cumsum(0.5 * (width[1:] + width[:-1]) * np.diff(sigma))]) / (2.0 * math.pi)
+    for arr in (sigma, tau, width, nu_unit):
+        arr.setflags(write=False)
+    return sigma, tau, width, nu_unit
+
+
 def crossing_nodes(box, eps, rung=0, bend=None):
     """Derived bent-contour nodes ``s`` in units of ``1/im_lo``, and a receipt.
 
@@ -129,11 +144,8 @@ def crossing_nodes(box, eps, rung=0, bend=None):
     floor = 1.0 + _MARGIN_SLOPE * max(2.0, L - c * M / m)
     gamma = min(max(math.sqrt(1.0 + 8.0 * (L + c) / (math.pi * M * Lam)), floor), 1.2)
     gamma *= _LADDER_GROWTH ** rung
-    sigma = np.linspace(0.0, Lam, 20001)
-    tau = np.minimum(tau_c, np.maximum(0.0, (Lam - sigma) / m))
-    width = np.maximum(m * (1.0 + tau * m / L), np.minimum(M, (Lam - sigma) / tau_c))
-    nu = np.concatenate([[0.0], np.cumsum(0.5 * (width[1:] + width[:-1]) * np.diff(sigma))])
-    nu *= gamma / (2.0 * math.pi)
+    sigma, tau, width, nu_unit = _crossing_base_curve(M, m, c, Lam, L)
+    nu = nu_unit * gamma
     n_line = int(math.ceil(nu[-1])) + 1
     at = np.interp(np.arange(n_line, dtype=float), nu, sigma)
     parts = [at - 1j * np.interp(at, sigma, tau)]
@@ -401,4 +413,5 @@ def analytic_box_rule(box, eps, *, mass_cap=83.0, relative=None):
     return UniformRule(
         times=times, weights=weights, box=box, eps=float(eps), relative=bool(relative),
         theta_deg=float(np.rad2deg(theta)), rank=int(degree), sup_error=float(sup),
-        kappa_max=float(kappa), seconds=time.perf_counter() - started)
+        kappa_max=float(kappa), seconds=time.perf_counter() - started,
+        roundoff_amplification=float(mass))

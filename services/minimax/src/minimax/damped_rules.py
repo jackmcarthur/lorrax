@@ -305,11 +305,12 @@ def _damped_rectangle_boundary(g0, g1, f, n_x, n_gamma, *, midpoint):
 
 
 def _damped_rectangle_score(t, h, boundary):
+    from .uniform_rule import _cexp
     worst = 0.0
     for left in range(0, boundary.size, 2048):
         z = boundary[left:left + 2048]
         residual = 1.0 - (
-            z[:, None] * np.exp(-z[:, None] * t[None, :])) @ h
+            z[:, None] * _cexp(-z[:, None] * t[None, :])) @ h
         worst = max(worst, float(np.max(np.abs(residual))))
     return worst
 
@@ -371,13 +372,32 @@ def damped_rectangle_gauss_rule(
     # Positivity and the literal physical eta are unchanged.
     best = None
     starts = []
+    stride = 8
     for tail_fraction in (0.50, 0.70, 0.80, 0.85, 0.90, 0.925, 0.95):
         t_max = np.log(1.0 / (tail_fraction * tol)) / g0
         start = min(cap, max(2, int(np.floor(f * t_max / 4.0))))
         starts.append(start)
         stop = cap if best is None else min(cap, best[0])
-        for candidate in range(start, stop + 1):
-            if _score(candidate, t_max, fit_boundary) > tol:
+        if start > stop:
+            continue
+        # Coarse stride probe to locate the passing bracket, then exact integer
+        # scan inside (prev_fail, coarse_hit] so non-monotone Gauss orders still
+        # return the exact minimum passing order.
+        bracket_hi = None
+        bracket_lo = start
+        cand = start
+        while cand <= stop:
+            if _score(cand, t_max, fit_boundary) <= tol:
+                bracket_hi = cand
+                break
+            bracket_lo = cand + 1
+            if cand == stop:
+                break
+            cand = min(stop, cand + stride)
+        if bracket_hi is None:
+            continue
+        for candidate in range(bracket_lo, stop + 1):
+            if candidate != bracket_hi and _score(candidate, t_max, fit_boundary) > tol:
                 continue
             heldout = _score(candidate, t_max, check_boundary)
             if heldout <= tol:

@@ -340,7 +340,28 @@ def _leading_subspace_batch_kernel(
     return jax.jit(mapped, out_shardings=(rep, out_v, rep))
 
 
-_SUBSPACE_EIGH_MIN_N = 4096
+_SUBSPACE_EIGH_MIN_N = 512
+
+
+def precompile_subspace_eigh_ahead(mesh, n_batch: int, n: int, width: int, *,
+                                   rcond: float | None = None, multiplet_tol: float = 1e-6):
+    """Overlap ``_leading_subspace_batch_kernel`` XLA compile with upstream I/O."""
+    n, width = int(n), int(width)
+    if n < _SUBSPACE_EIGH_MIN_N or width < 1 or width > n:
+        return None
+    oversample = max(32, width // 2)
+    ell = width + oversample
+    if ell >= n // 2:
+        return None
+    if rcond is None:
+        rcond = n * float(np.finfo(np.float64).eps)
+    from common.jax_compile_cache import compile_ahead
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    S = jax.ShapeDtypeStruct
+    batch_sh = NamedSharding(mesh, P(("x", "y"), None, None))
+    fn = _leading_subspace_batch_kernel(mesh, n, width, ell, float(rcond), float(multiplet_tol))
+    return compile_ahead(fn, S((int(n_batch), n, n), jnp.complex128, sharding=batch_sh),
+                         S((), jnp.int32))
 
 
 def leading_response_directions(matrix, width, **kwargs):
@@ -1042,6 +1063,37 @@ class LineSelection:
                 if family["cross"]:
                     line = lines[family["name"]]
                     line["cross"] += self._cross(family, rectangles, line["mirrors"], mirror=True)
+
+    def precompile_ahead(self):
+        """Overlap line-selection rSVD XLA compilation with upstream bank GPU execution."""
+        from common.jax_compile_cache import compile_ahead
+        from jax.sharding import NamedSharding, PartitionSpec as P
+        S = jax.ShapeDtypeStruct
+        px, py = int(self.mesh.shape["x"]), int(self.mesh.shape["y"])
+        n_batch = -(-self.nq // int(self.mesh.size)) * int(self.mesh.size) if self.execution == "local" else self.nq
+        futures = []
+        for family in self.families:
+            n = int(family["rows"])
+            cap = family["recipe"].get("line_direction_cap")
+            if cap is None or n < _RSVD_MIN_N or int(cap) < 1:
+                continue
+            cap = int(cap)
+            ell = cap + max(32, cap // 2)
+            if self.execution == "face":
+                step = math.lcm(px, py)
+                ell = -(-ell // step) * step
+            if ell >= n // 2:
+                continue
+            if self.execution == "face":
+                fn = _rsvd_face_kernel(self.mesh, n, ell)
+                sh = NamedSharding(self.mesh, P(None, "x", "y"))
+                futures.append(compile_ahead(fn, S((n_batch, n, n), jnp.complex128, sharding=sh)))
+            else:
+                fn = _rsvd_batch_kernel(self.mesh, n, ell)
+                sh = NamedSharding(self.mesh, P(("x", "y"), None, None))
+                futures.append(compile_ahead(
+                    fn, S((n_batch, n, n), jnp.complex128, sharding=sh), S((), jnp.int32)))
+        return futures
 
     def eigh_bytes(self):
         """The selection's eigh stack as it runs (eagerly, ``polar._direction_svd_kernel``): the

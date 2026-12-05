@@ -575,17 +575,74 @@ def _replicate_band_sigma(sigma_kij, mesh_xy: Mesh):
 
 
 @lru_cache(maxsize=16)
-def _slice_replicate_sigma_kernel(mesh_xy: Mesh, nb_sigma: int):
-    """Fused slice ``[:, :nb_sigma, :nb_sigma]`` + replicate to ``P(None, None, None)``
-    so padded carrier rows/columns are never replicated."""
+def _slice_band_sigma_kernel(mesh_xy: Mesh, nb_sigma: int, sharded: bool):
+    """Slice ``[:, :nb_sigma, :nb_sigma]`` keeping ``P(None, 'x', 'y')`` when
+    ``nb_sigma`` divides the 2-D mesh, else replicating to ``P(None, None, None)``."""
+    spec = P(None, "x", "y") if sharded else P(None, None, None)
     return jax.jit(
         lambda s: s[:, :nb_sigma, :nb_sigma],
-        out_shardings=NamedSharding(mesh_xy, P(None, None, None)),
+        out_shardings=NamedSharding(mesh_xy, spec),
     )
 
 
 def _finalize_band_sigma(sigma_kij, nb_sigma: int, mesh_xy: Mesh):
-    return _slice_replicate_sigma_kernel(mesh_xy, int(nb_sigma))(sigma_kij)
+    nb = int(nb_sigma)
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    can_shard = (nb % px == 0 and nb % py == 0)
+    return _slice_band_sigma_kernel(mesh_xy, nb, can_shard)(sigma_kij)
+
+
+@lru_cache(maxsize=16)
+def _add_diag_head_kernel(mesh_xy: Mesh, sharded: bool):
+    """Add a ``(nk, nb)`` diagonal head directly onto a ``(nk, nb, nb)`` operator
+    without materializing a dense ``(nk, nb, nb)`` head matrix."""
+    if not sharded:
+        @partial(jax.jit, out_shardings=NamedSharding(mesh_xy, P(None, None, None)))
+        def _add_rep(sig, diag_kn):
+            idx = jnp.arange(sig.shape[-1])
+            return sig.at[:, idx, idx].add(diag_kn.astype(sig.dtype))
+        return _add_rep
+
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+
+    @partial(jax.shard_map, mesh=mesh_xy,
+             in_specs=(P(None, "x", "y"), P(None, None)),
+             out_specs=P(None, "x", "y"), check_vma=False)
+    def _add_local(sig_loc, diag_kn):
+        ix = jax.lax.axis_index("x")
+        iy = jax.lax.axis_index("y")
+        lm, ln = sig_loc.shape[1], sig_loc.shape[2]
+        if px == py and lm == ln:
+            idx = jnp.arange(lm)
+            g = ix * lm + idx
+            d_loc = jnp.take(diag_kn, g, axis=1).astype(sig_loc.dtype)
+            d_loc = jnp.where(ix == iy, d_loc, jnp.zeros_like(d_loc))
+            return sig_loc.at[:, idx, idx].add(d_loc)
+        r = ix * lm + jnp.arange(lm)
+        c = iy * ln + jnp.arange(ln)
+        is_diag = r[:, None] == c[None, :]
+        d_rows = jnp.take(diag_kn, r, axis=1).astype(sig_loc.dtype)
+        return sig_loc + jnp.where(is_diag[None, :, :], d_rows[:, :, None],
+                                   jnp.zeros((), sig_loc.dtype))
+
+    return jax.jit(_add_local, out_shardings=NamedSharding(mesh_xy, P(None, "x", "y")))
+
+
+def _add_diag_head(sig, diag, *, nk_tot: int, mesh_xy: Mesh):
+    """Broadcast + add a 1-D ``(nb,)`` or 2-D ``(nk, nb)`` diagonal head onto ``sig``."""
+    arr = np.asarray(diag, dtype=np.complex128)
+    if arr.ndim == 1:
+        arr = np.broadcast_to(arr[None, :], (int(nk_tot), arr.shape[0]))
+    arr = np.ascontiguousarray(arr)
+    if jax.process_count() > 1:
+        from jax.experimental import multihost_utils
+        arr = np.asarray(multihost_utils.broadcast_one_to_all(arr), dtype=np.complex128)
+    from common.collectives import device_put_process_local
+    diag_j = device_put_process_local(arr, NamedSharding(mesh_xy, P(None, None)))
+    spec = getattr(getattr(sig, "sharding", None), "spec", None)
+    sharded = (spec is not None and len(tuple(spec)) >= 3
+               and (tuple(spec)[1] is not None or tuple(spec)[2] is not None))
+    return _add_diag_head_kernel(mesh_xy, sharded)(sig, diag_j)
 
 
 def _add_static_head(sig_sx, sig_coh, *, static_head_terms, meta, mesh_xy,
@@ -593,12 +650,14 @@ def _add_static_head(sig_sx, sig_coh, *, static_head_terms, meta, mesh_xy,
     """Add the q→0 head correction to SX/COH (no-op if terms is None)."""
     if static_head_terms is None:
         return sig_sx, sig_coh
-    sx_h, coh_h = static_head_terms_to_kij(
-        static_head_terms, nk_tot=meta.nk_tot, do_screened=do_screened)
-    if not do_screened:
-        coh_h = jnp.zeros_like(coh_h)
-    return (sig_sx + _replicate_head(sx_h, mesh_xy),
-            sig_coh + _replicate_head(coh_h, mesh_xy))
+    sx_diag = (static_head_terms.sigma_sx_diag if do_screened
+               else static_head_terms.sigma_x_diag)
+    sig_sx = _add_diag_head(sig_sx, sx_diag, nk_tot=meta.nk_tot, mesh_xy=mesh_xy)
+    if do_screened:
+        sig_coh = _add_diag_head(
+            sig_coh, static_head_terms.sigma_coh_diag,
+            nk_tot=meta.nk_tot, mesh_xy=mesh_xy)
+    return sig_sx, sig_coh
 
 
 # ---------------------------------------------------------------------------
@@ -689,12 +748,9 @@ def compute_cohsex_sigma(
         sig_x = sigma_sx_k(wfns, occ, V_q)
         sig_x = _finalize_band_sigma(sig_x, nb_sigma, mesh_xy)
         if static_head_terms is not None:
-            x_head, _ = static_head_terms_to_kij(
-                static_head_terms, nk_tot=meta.nk_tot, do_screened=False)
-            # Broadcast + process-local replication — same per-rank
-            # roundoff-divergence risk and hidden-assert cost as the SX/COH
-            # heads; see _replicate_head.
-            sig_x = sig_x + _replicate_head(x_head, mesh_xy)
+            sig_x = _add_diag_head(
+                sig_x, static_head_terms.sigma_x_diag,
+                nk_tot=meta.nk_tot, mesh_xy=mesh_xy)
         stage_wait(sig_x)   # a timing-only wait (LORRAX_STAGE_SYNC)
 
         # Bispinor bare exchange: add Σ^B (transverse-only sum over
@@ -702,10 +758,10 @@ def compute_cohsex_sigma(
         # physical occupied/SX component.
         if wfns_transverse is not None and bispinor_v_q_path is not None:
             from .sigma_x_bispinor import compute_sigma_x_bispinor
-            Gij_3d = Gij if Gij is not None else build_Gij(meta, mesh_xy, occupation_state)
+            Gij_occ = Gij if Gij is not None else _build_occ_kn(meta, mesh_xy, occupation_state)
             sig_x_b = compute_sigma_x_bispinor(
                 wfns_transverse=wfns_transverse,
-                Gij=Gij_3d,
+                Gij=Gij_occ,
                 bispinor_v_q_path=bispinor_v_q_path, mu_bases=mu_bases,
                 meta=meta, mesh_xy=mesh_xy,
             )
@@ -765,21 +821,18 @@ def compute_sigma_x(
     stage_wait(sig_x)   # a timing-only wait (LORRAX_STAGE_SYNC)
 
     if static_head_terms is not None:
-        x_head, _ = static_head_terms_to_kij(
-            static_head_terms, nk_tot=meta.nk_tot, do_screened=False)
-        # Broadcast + process-local replication — same per-rank roundoff-
-        # divergence risk and hidden-assert cost as the SX/COH heads; see
-        # _replicate_head.  This is the X_ONLY/PPM production entry.
-        sig_x = sig_x + _replicate_head(x_head, mesh_xy)
+        sig_x = _add_diag_head(
+            sig_x, static_head_terms.sigma_x_diag,
+            nk_tot=meta.nk_tot, mesh_xy=mesh_xy)
         stage_wait(sig_x)   # a timing-only wait (LORRAX_STAGE_SYNC)
 
     sig_x_b = None
     if wfns_transverse is not None and bispinor_v_q_path is not None:
         from .sigma_x_bispinor import compute_sigma_x_bispinor
-        Gij_3d = Gij if Gij is not None else build_Gij(meta, mesh_xy, occupation_state)
+        Gij_occ = Gij if Gij is not None else _build_occ_kn(meta, mesh_xy, occupation_state)
         sig_x_b = compute_sigma_x_bispinor(
             wfns_transverse=wfns_transverse,
-            Gij=Gij_3d,
+            Gij=Gij_occ,
             bispinor_v_q_path=bispinor_v_q_path, mu_bases=mu_bases,
             meta=meta, mesh_xy=mesh_xy,
         )
