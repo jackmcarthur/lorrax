@@ -4509,14 +4509,14 @@ def read_vq_payload(restart_file: str, zeta_file: str, *,
     # lie on their own lattice; the ζ header must record the same one, and
     # the centroid positions are rows / lattice.
     from gw.gw_config import LorraxConfig
-    from file_io.centroids import read_centroid_header, rows_to_frac
-    from file_io.isdf_header import off_box_lattice
+    from file_io.centroids import rows_to_frac
+    from file_io.isdf_header import table_lattice
     from file_io.mf_header import read_mf_header
     box = tuple(int(v) for v in read_mf_header(zeta_file).fft_grid)
-    lattice = read_centroid_header(
-        LorraxConfig.from_input_file(input_file).paths.centroids_file)[1] or box
-    zl = open_zeta(zeta_file, mesh=mesh,
-                   centroid_lattice=off_box_lattice(lattice, box))
+    zeta_lattice = table_lattice(
+        LorraxConfig.from_input_file(input_file).paths.centroids_file, box)
+    lattice = zeta_lattice or box
+    zl = open_zeta(zeta_file, mesh=mesh, centroid_lattice=zeta_lattice)
     zx["_zeta_loader"] = zl
     zx["ZG"] = _ZetaGTiles(zl, path=zeta_file,
                            mu_carrier=int(zx["psi"].shape[-1]))

@@ -108,6 +108,25 @@ def test_tile_positions_tables_and_stamps_agree_on_a_doubled_lattice(tmp_path):
         print_fn=None) == ("", os.path.abspath(fine_path))
 
 
+def test_zeta_readers_without_rows_open_on_the_table_lattice(tmp_path):
+    """What the epsmat export and the V(Q) payload pass as the ζ file's
+    centroid lattice: a box table (no line, or a line naming the box) reads
+    as box cells, the doubled table as its lattice; a ζ fitted on the doubled
+    table opens with it and is refused with the box table, by name."""
+    from file_io.isdf_header import refuse_isdf_lattice, table_lattice
+    box = (12, 10, 18)
+    rows = _distinct_rows(box, 20, 7)
+    (_, box_path, _, _), (_, fine_path, _, fine) = _tables(tmp_path, rows, box)
+    declared = tmp_path / "declared_box.txt"
+    declared.write_text("# centroid lattice: 12 10 18\n" + "".join(
+        "%d/12 %d/10 %d/18\n" % tuple(r) for r in rows))
+    assert table_lattice(box_path, box) is None and table_lattice(declared, box) is None
+    assert table_lattice(fine_path, box) == fine
+    refuse_isdf_lattice(fine, table_lattice(fine_path, box), "ζ of the doubled table")
+    with pytest.raises(ValueError, match="GATE isdf_centroid_lattice"):
+        refuse_isdf_lattice(fine, table_lattice(box_path, box), "ζ read with the box table")
+
+
 def test_exciton_bands_finds_a_downfold_parent_table_on_a_lattice(tmp_path):
     from runtime.jax_support import JaxSupportError
     try:
