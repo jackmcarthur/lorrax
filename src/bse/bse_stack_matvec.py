@@ -1015,7 +1015,7 @@ def _make_w(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, coupling: bool = Fal
     # the band rank K (decided at trace time, announced once), else the local
     # k-leading factory on an XLA-built T; one call per trial.
     kconv = make_local_kconv_klead(mesh_xy, (nkx, nky, nkz), norm="ortho")
-    cast_real_w = kconv_backend(mesh_xy, (nkx, nky, nkz)) != "xla"
+    cast_real_w = (kconv_backend(mesh_xy, (nkx, nky, nkz)) != "xla") or (getattr(kconv, "__name__", "") == "_native")
     outer_route = _make_outer_router(mesh_xy, (nkx, nky, nkz))
 
     def _blocks(k_rank, mu, nu, W_R, operand_dtypes, *, is_coupling: bool):
