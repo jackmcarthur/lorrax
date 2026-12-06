@@ -224,8 +224,8 @@ def _on_shell_fold(acc, parts, c):
     return matrices, diagonals
 
 
-def _on_shell_antihermitian(total, Z):
-    """``(Z - Z†)/(2i)`` for on-shell slots, added to ``total``.
+def _on_shell_antihermitian_delta(Z):
+    """``(Z - Z†)/(2i)`` for on-shell slots.
 
     ``Z†`` at the frequency carried by the ROW index is ``conj(Z[n, m])`` at
     that same frequency, which the COLUMN slot holds: ``Z_L† = conj(Z_Rᵀ)``
@@ -234,11 +234,11 @@ def _on_shell_antihermitian(total, Z):
     """
     def dag(z):
         return jnp.conj(jnp.swapaxes(z, -1, -2))
-    (t_m, t_d), (z_m, z_d) = total, Z
+    z_m, z_d = Z
     matrices = tuple(
-        a + jnp.stack([(z[0] - dag(z[1])) / 2j, (z[1] - dag(z[0])) / 2j])
-        for a, z in zip(t_m, z_m))
-    diagonals = tuple(a + (z - jnp.conj(z)) / 2j for a, z in zip(t_d, z_d))
+        jnp.stack([(z[0] - dag(z[1])) / 2j, (z[1] - dag(z[0])) / 2j])
+        for z in z_m)
+    diagonals = tuple((z - jnp.conj(z)) / 2j for z in z_d)
     return matrices, diagonals
 
 
@@ -281,18 +281,28 @@ def _deferred_window_finish_local(z_mats_loc, z_diags_loc, *, px: int, py: int):
     return tuple(m_out[i] for i in range(n_mat)), tuple(d_out[j] for j in range(n_cnt))
 
 
-@lru_cache(maxsize=16)
 def _device_window_runner(tau_kernel, sharding, antihermitian, reduce, overlap=False,
                           omega_axis=None, deferred_reduce=None):
+    """Cached window runner shared across ``antihermitian=False/True`` (traced 7th arg)."""
+    del antihermitian
+    return _device_window_runner_cached(
+        tau_kernel, sharding, reduce, overlap=overlap,
+        omega_axis=omega_axis, deferred_reduce=deferred_reduce)
+
+
+@lru_cache(maxsize=16)
+def _device_window_runner_cached(tau_kernel, sharding, reduce, overlap=False,
+                                 omega_axis=None, deferred_reduce=None):
     """ONE executable for a whole quadrature window: loop the time nodes on device.
 
     ``pack`` is the window's on-shell coefficient pack (``alpha`` padded to
     the plan's node capacity, the ``own`` mask, ``scal`` and the resident
     ``omega`` tables), so every window of a plan shares one signature and one
     compile.  The node loop runs ``n_active`` iterations; nothing returns to
-    the host between nodes.  An anti-Hermitian window sums its one-sided
-    ``Z`` first and adds ``(Z - Z†)/(2i)`` once
-    (:func:`_on_shell_antihermitian`).
+    the host between nodes.  ``antihermitian`` is a traced bool scalar so
+    both ``project_code == 0`` and ``project_code == 1`` windows share ONE
+    compiled executable, applying ``(Z - Z†)/(2i)`` via ``lax.cond`` after
+    the node loop (:func:`_on_shell_antihermitian_delta`).
 
     ``reduce`` maps each ``sigma(t)`` to ``(matrices, diagonals)``, two tuples
     of arrays, before the fold; ``total`` has that structure
@@ -320,7 +330,10 @@ def _device_window_runner(tau_kernel, sharding, antihermitian, reduce, overlap=F
         return jax.tree.map(
             lambda a: jax.lax.with_sharding_constraint(a, sharding), tree)
 
-    def run(total, tau_arguments, t_nodes, coeff, n_active, active_count):
+    def run(total, tau_arguments, t_nodes, coeff, n_active, active_count,
+            antihermitian=False):
+        anti = jnp.asarray(antihermitian, dtype=jnp.bool_)
+
         def node(i):
             # The node's time and weight are read from the counter once,
             # behind a barrier: remat may otherwise clone a counter-indexed
@@ -403,7 +416,7 @@ def _device_window_runner(tau_kernel, sharding, antihermitian, reduce, overlap=F
             return jax.lax.fori_loop(0, (n_active + 1) // 2, two, acc)
 
         if grid:
-            return _grid_window_tail(total, nodes, antihermitian, reduce, sharding, pinned)
+            return _grid_window_tail(total, nodes, anti, reduce, sharding, pinned)
         if deferred:
             z_zero = (
                 tuple(jax.lax.with_sharding_constraint(
@@ -415,13 +428,15 @@ def _device_window_runner(tau_kernel, sharding, antihermitian, reduce, overlap=F
             )
             z_mats_loc, z_diags_loc = nodes(z_zero)
             Z = finish_window(z_mats_loc, z_diags_loc)
-            if antihermitian:
-                return pinned(_on_shell_antihermitian(total, Z))
-            return pinned(jax.tree.map(lambda a, z: a + z, total, Z))
-        if not antihermitian:
-            return pinned(nodes(total))
-        Z = nodes(pinned(jax.tree.map(jnp.zeros_like, total)))
-        return pinned(_on_shell_antihermitian(total, Z))
+        else:
+            Z = nodes(pinned(jax.tree.map(jnp.zeros_like, total)))
+        delta = jax.lax.cond(
+            anti,
+            lambda z: pinned(_on_shell_antihermitian_delta(z)),
+            lambda z: pinned(z),
+            Z,
+        )
+        return pinned(jax.tree.map(lambda a, d: a + d, total, delta))
 
     options = WINDOW_OVERLAP if overlap else None
     if grid and reduce is None:
@@ -430,21 +445,28 @@ def _device_window_runner(tau_kernel, sharding, antihermitian, reduce, overlap=F
     return jax.jit(run, donate_argnums=(0,), compiler_options=options)
 
 
-def _grid_window_tail(total, nodes, antihermitian, reduce, sharding, pinned):
-    """The grid window's node loop and its anti-Hermitian completion (:func:`_device_window_runner`)."""
-    if not antihermitian:
-        out = nodes(total)
-        return out if reduce is None else pinned(out)
+def _grid_window_tail(total, nodes, anti, reduce, sharding, pinned):
+    """The grid window's node loop and its traced anti-Hermitian completion (:func:`_device_window_runner`)."""
     if reduce is None:
-        Z = jax.lax.with_sharding_constraint(jnp.zeros_like(total), sharding)
-        Z = nodes(Z)
-        return total + (Z - jnp.conj(jnp.swapaxes(Z, -1, -2))) / 2j
-    matrices, diagonals = nodes(pinned(jax.tree.map(jnp.zeros_like, total)))
-    return pinned((
-        tuple(a + (z - jnp.conj(jnp.swapaxes(z, -1, -2))) / 2j
-              for a, z in zip(total[0], matrices)),
-        tuple(a + (z - jnp.conj(z)) / 2j
-              for a, z in zip(total[1], diagonals))))
+        Z = nodes(jax.lax.with_sharding_constraint(jnp.zeros_like(total), sharding))
+        delta = jax.lax.cond(
+            anti,
+            lambda z: (z - jnp.conj(jnp.swapaxes(z, -1, -2))) / 2j,
+            lambda z: z,
+            Z,
+        )
+        return total + delta
+    Z = nodes(pinned(jax.tree.map(jnp.zeros_like, total)))
+    delta = jax.lax.cond(
+        anti,
+        lambda z: pinned((
+            tuple((m - jnp.conj(jnp.swapaxes(m, -1, -2))) / 2j for m in z[0]),
+            tuple((d - jnp.conj(d)) / 2j for d in z[1]),
+        )),
+        lambda z: pinned(z),
+        Z,
+    )
+    return pinned(jax.tree.map(lambda a, d: a + d, total, delta))
 
 
 class DeviceOmegaAccumulator:
@@ -694,10 +716,13 @@ class DeviceOmegaAccumulator:
                    antihermitian=False, overlap=False, compile_only=False):
         """Run (or, ``compile_only``, compile) one window from its device operands."""
         run = _device_window_runner(
-            tau_kernel, self._sharding, bool(antihermitian), self._reduce,
+            tau_kernel, self._sharding, None, self._reduce,
             bool(overlap) and self._gpu, self._omega_axis, self._deferred_reduce)
+        anti_d = device_put_process_local_cached(
+            np.bool_(antihermitian), self._replicated)
         coeff = pack if self.is_grid else dict(pack, omega=self._omega)
-        arguments = (self._total, tuple(tau_arguments), t_pad, coeff, n_active, active_count)
+        arguments = (self._total, tuple(tau_arguments), t_pad, coeff, n_active,
+                     active_count, anti_d)
         key = (run, jax.tree.structure(arguments),
                tuple((tuple(x.shape), str(x.dtype), getattr(x, 'format', x.sharding))
                      for x in jax.tree.leaves(arguments)))

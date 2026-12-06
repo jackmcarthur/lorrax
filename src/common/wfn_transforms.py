@@ -2465,6 +2465,38 @@ def _centroid_stream_kernels(
     return _zero_faces, _zero_parent_faces, _insert_tile, _sample_and_insert_one
 
 
+def _masked_insert_kb(acc, tile, k0, b0, valid_k, valid_b, *, b_axis: int):
+    """Insert ``tile[:valid_k, :valid_b]`` at ``(k0, b0)`` with traced int32 extents.
+
+    Clamps the ``dynamic_update_slice`` start inside ``acc`` and merges against
+    existing rows via a traced mask, so terminal k/band tiles share ONE compiled
+    executable with full tiles without overwriting already-written rows.
+    """
+    nk_a, nb_a = int(acc.shape[0]), int(acc.shape[b_axis])
+    tk = min(int(tile.shape[0]), nk_a)
+    tb = min(int(tile.shape[b_axis]), nb_a)
+    if tk < int(tile.shape[0]):
+        tile = jax.lax.slice_in_dim(tile, 0, tk, axis=0)
+    if tb < int(tile.shape[b_axis]):
+        tile = jax.lax.slice_in_dim(tile, 0, tb, axis=b_axis)
+    zero = jnp.int32(0)
+    k_c = jnp.minimum(k0, jnp.int32(nk_a - tk))
+    b_c = jnp.minimum(b0, jnp.int32(nb_a - tb))
+    dk, db = k0 - k_c, b0 - b_c
+    starts = (k_c, b_c, zero, zero) if b_axis == 1 else (k_c, zero, b_c, zero)
+    old = jax.lax.dynamic_slice(acc, starts, tile.shape)
+    ik = jnp.arange(tk, dtype=jnp.int32)
+    ib = jnp.arange(tb, dtype=jnp.int32)
+    shifted = jnp.take(
+        jnp.take(tile, jnp.clip(ik - dk, 0, tk - 1), axis=0),
+        jnp.clip(ib - db, 0, tb - 1), axis=b_axis)
+    mk = (ik >= dk) & (ik < dk + valid_k)
+    mb = (ib >= db) & (ib < db + valid_b)
+    mask = (mk[:, None, None, None] & mb[None, :, None, None]
+            if b_axis == 1 else mk[:, None, None, None] & mb[None, None, :, None])
+    return jax.lax.dynamic_update_slice(acc, jnp.where(mask, shifted, old), starts)
+
+
 def _centroid_cand_kernels(
         _reshard_centroid_tile, meta, n_rmu_padded, nb_accum, nk_accum, nk_parent,
         nspinor, out_Y):
@@ -2484,14 +2516,10 @@ def _centroid_cand_kernels(
         return jnp.zeros((nk_parent, nb_accum, nspinor, n_rmu_padded),
                          dtype=jnp.complex128)
 
-    @partial(jax.jit, donate_argnums=(0,), out_shardings=out_Y,
-             static_argnames=("valid_k", "valid_b"))
-    def _insert_one(acc_y, psi_rmu_band, k0, b0, *, valid_k, valid_b):
+    @partial(jax.jit, donate_argnums=(0,), out_shardings=out_Y)
+    def _insert_one(acc_y, psi_rmu_band, k0, b0, valid_k, valid_b):
         tile_y, _ = _reshard_centroid_tile(psi_rmu_band)
-        # Slice only after bands have left the mesh (see the X/Y kernel).
-        tile_y = tile_y[:valid_k, :valid_b]
-        zero = jnp.int32(0)
-        return jax.lax.dynamic_update_slice(acc_y, tile_y, (k0, b0, zero, zero))
+        return _masked_insert_kb(acc_y, tile_y, k0, b0, valid_k, valid_b, b_axis=1)
 
     zero_key = (nb_accum, nspinor, n_rmu_padded, out_Y, None)
     _zero_face = _cached_jit(
@@ -2506,7 +2534,7 @@ def _centroid_cand_kernels(
     def _insert_tile(acc_y, acc_x, psi_rmu_band, k0, b0, *, valid_k, valid_b):
         del acc_x
         return _insert_one(acc_y, psi_rmu_band, k0, b0,
-                           valid_k=valid_k, valid_b=valid_b), None
+                           jnp.int32(valid_k), jnp.int32(valid_b)), None
 
     return (lambda: (_zero_face(), None), lambda: (_zero_parent_face(), None),
             _insert_tile)
@@ -2538,22 +2566,11 @@ def _centroid_xy_kernels(
                 dtype=jnp.complex128),
         )
 
-    @partial(
-        jax.jit, donate_argnums=(0, 1), out_shardings=(out_Y, out_X),
-        static_argnames=("valid_k", "valid_b"))
-    def _insert_tile(acc_y, acc_x, psi_rmu_band, k0, b0, *, valid_k, valid_b):
+    @partial(jax.jit, donate_argnums=(0, 1), out_shardings=(out_Y, out_X))
+    def _insert_pair(acc_y, acc_x, psi_rmu_band, k0, b0, valid_k, valid_b):
         tile_y, tile_x = _reshard_centroid_tile(psi_rmu_band)
-        # Slice only after bands have left the mesh. Slicing the band-sharded
-        # input would gather it. Explicit valid extents also prevent XLA's
-        # dynamic-update-slice clamp from moving a terminal tile backwards
-        # over already-written physical rows.
-        tile_y = tile_y[:valid_k, :valid_b]
-        tile_x = tile_x[:valid_k, :, :valid_b]
-        zero = jnp.int32(0)
-        acc_y = jax.lax.dynamic_update_slice(
-            acc_y, tile_y, (k0, b0, zero, zero))
-        acc_x = jax.lax.dynamic_update_slice(
-            acc_x, tile_x, (k0, zero, b0, zero))
+        acc_y = _masked_insert_kb(acc_y, tile_y, k0, b0, valid_k, valid_b, b_axis=1)
+        acc_x = _masked_insert_kb(acc_x, tile_x, k0, b0, valid_k, valid_b, b_axis=2)
         return acc_y, acc_x
 
     # Zero programs capture only integer extents and output shardings, never
@@ -2564,9 +2581,14 @@ def _centroid_xy_kernels(
     _zero_parent_faces = _cached_jit(
         'centroid_zero_parent_faces', (nk_parent, *zero_key), lambda: _zero_parent_faces)
     if getattr(meta, 'mu_basis', None) is None:
-        _insert_tile = _cached_jit(
+        _insert_pair = _cached_jit(
             'centroid_insert_tile', (_reshard_centroid_tile, out_Y, out_X),
-            lambda: _insert_tile)
+            lambda: _insert_pair)
+
+    def _insert_tile(acc_y, acc_x, psi_rmu_band, k0, b0, *, valid_k, valid_b):
+        return _insert_pair(acc_y, acc_x, psi_rmu_band, k0, b0,
+                            jnp.int32(valid_k), jnp.int32(valid_b))
+
     return _zero_faces, _zero_parent_faces, _insert_tile
 
 

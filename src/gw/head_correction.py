@@ -2285,24 +2285,20 @@ def _add_rank1_kgrid_tail(tensor, g0, scalar):
     return tensor.at[..., 0, 0, 0, :, :].add(scalar * g0g0)
 
 
-@jax.jit
-def _add_rank1_2d(V_q0, g0_X, g0_Y, scalar):
-    return V_q0 + scalar * (jnp.conj(g0_X)[:, None] * g0_Y[None, :])
+def _add_rank1_sharded_impl(arr, g0_X, g0_Y, scalar):
+    upd = scalar * (jnp.conj(g0_X)[:, None] * g0_Y[None, :])
+    return arr + upd if arr.ndim == 2 else arr.at[:, :, 0, 0, 0].add(upd)
 
 
-@functools.partial(jax.jit, donate_argnums=(0,))
-def _add_rank1_2d_donate(V_q0, g0_X, g0_Y, scalar):
-    return V_q0 + scalar * (jnp.conj(g0_X)[:, None] * g0_Y[None, :])
+def _add_rank1_both_impl(V_q0, W_q, g0_X, g0_Y, v_scalar, w_scalar):
+    g0g0 = jnp.conj(g0_X)[:, None] * g0_Y[None, :]
+    return V_q0 + v_scalar * g0g0, W_q.at[:, :, 0, 0, 0].add(w_scalar * g0g0)
 
 
-@jax.jit
-def _add_rank1_q0_slice(W_q, g0_X, g0_Y, scalar):
-    return W_q.at[:, :, 0, 0, 0].add(scalar * (jnp.conj(g0_X)[:, None] * g0_Y[None, :]))
-
-
-@functools.partial(jax.jit, donate_argnums=(0,))
-def _add_rank1_q0_slice_donate(W_q, g0_X, g0_Y, scalar):
-    return W_q.at[:, :, 0, 0, 0].add(scalar * (jnp.conj(g0_X)[:, None] * g0_Y[None, :]))
+_add_rank1_sharded = jax.jit(_add_rank1_sharded_impl)
+_add_rank1_sharded_donate = jax.jit(_add_rank1_sharded_impl, donate_argnums=(0,))
+_add_rank1_both = jax.jit(_add_rank1_both_impl)
+_add_rank1_both_donate = jax.jit(_add_rank1_both_impl, donate_argnums=(0, 1))
 
 
 def apply_q0_head_rank1(
@@ -2345,11 +2341,15 @@ def apply_q0_head_rank1_sharded(
         vhead, whead, cell_volume, omega_index,
         dtype=(W_q.dtype if W_q is not None else V_q0.dtype))
 
-    if v_scalar is not None:
-        fn_v = _add_rank1_2d_donate if donate else _add_rank1_2d
-        V_q0 = fn_v(V_q0, g0_X, g0_Y, v_scalar)
-    if W_q is not None and w_scalar is not None:
+    has_v = v_scalar is not None
+    has_w = W_q is not None and w_scalar is not None
+    if has_v and has_w:
+        fn = _add_rank1_both_donate if donate else _add_rank1_both
+        return fn(V_q0, W_q, g0_X, g0_Y, v_scalar, w_scalar)
+    fn = _add_rank1_sharded_donate if donate else _add_rank1_sharded
+    if has_v:
+        V_q0 = fn(V_q0, g0_X, g0_Y, v_scalar)
+    if has_w:
         # W_q layout: (n_μ, n_ν, nkx, nky, nkz). Add to the q=0 slice only.
-        fn_w = _add_rank1_q0_slice_donate if donate else _add_rank1_q0_slice
-        W_q = fn_w(W_q, g0_X, g0_Y, w_scalar)
+        W_q = fn(W_q, g0_X, g0_Y, w_scalar)
     return V_q0, W_q

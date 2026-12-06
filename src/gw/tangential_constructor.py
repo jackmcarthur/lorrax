@@ -115,6 +115,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                                           own_extent_receipts, reduce_round, round_tables,
                                           recipe_panel_widths, recipe_infinity_width, pad_states,
                                           carrier_history, held_round_width, SC_ROUND_HEADROOM,
+                                          FULL_CAPACITY_PENCIL_MAX,
                                           precompile_reduce_round_ahead,
                                           precompile_round_checks_ahead)
         from gw.tangential_capacity import round_padding_output_bytes
@@ -360,12 +361,13 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 infinity_width = recipe_infinity_width(infinity, recipe, column_extent=column_extent,
                                                        logical_n=logical_n)
                 sc_k_cap = getattr(meta, "tangential_k_capacity", None)
-                sc_headroom = SC_ROUND_HEADROOM if sc_k_cap is not None else 0.0
+                multi_round = len(rounds) > 1 or sc_k_cap is not None
                 tables = round_tables(
                     round_counts, widths, [st[0] for st in round_states], infinity_counts, infinity_width,
                     column_extent=column_extent, ordered=ordered, odd_moments=odd_moments,
                     key=("scalar", logical_n, ordered, odd_moments), history=carrier_history(meta),
-                    headroom=sc_headroom)
+                    headroom=SC_ROUND_HEADROOM if multi_round else 0.0,
+                    full_capacity_below=FULL_CAPACITY_PENCIL_MAX if multi_round else 0)
                 side = int(tables["active"].shape[-1])
                 # Resolve before either reduction program is traced; the ledger
                 # warns when the route price is over the budget.
@@ -658,7 +660,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 live_kmax = int(counts[:real].max())
                 live_width = column_extent(live_kmax)
                 sc_k_cap = getattr(meta, "tangential_k_capacity", None)
-                if not common_tail and sc_k_cap is not None:
+                if not common_tail and (sc_k_cap is not None or len(rounds) > 1):
                     export_key = ("scalar_export_width", logical_n, ordered, odd_moments)
                     width = held_round_width(
                         live_width,
@@ -668,7 +670,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         key=export_key,
                         headroom=SC_ROUND_HEADROOM,
                         max_width=column_extent(int(round_model[0].shape[-1])),
-                        events=sc_k_cap.setdefault("_events", []),
+                        events=None if sc_k_cap is None else sc_k_cap.setdefault("_events", []),
                     )
                 else:
                     width = live_width
@@ -769,7 +771,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                             recipe['tail_compression'].get('charge_criterion') else 'discarded-Hankel-sum'),
                         held_errors_passivity_moments_scope='delivered parent' if keep_parent[slot] else 'unreduced parent',
                         parent_reciprocity=old_gate, reciprocity_scope='delivered model')
-                width = column_extent(int(counts.max()))
+                width = column_extent(int(target) if len(rounds) > 1 else int(counts.max()))
                 factors[i] = (
                     face_rows(mesh_xy, tuple(range(real)), width)(child[0])
                     if execution == 'face' else

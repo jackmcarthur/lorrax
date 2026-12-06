@@ -860,13 +860,35 @@ def _get_head_cols_unfold_jit(*, mesh_xy: Mesh, source_g_all: np.ndarray,
 
     sh = NamedSharding(mesh_xy, P(None, None, 'x'))
     n_cols = int(sg.shape[2])
+    n_q_full = int(si.shape[0])
+    # All head columns share one symmetry unfold body; only the non-symmorphic
+    # fractional translation phase varies with G_j - G_0.  Roll across columns
+    # with lax.scan so XLA traces unfold_isdf_one_leg ONCE instead of n_cols times.
+    delta_phase = np.ones((n_cols, n_q_full), dtype=np.complex128)
+    if n_cols > 1:
+        idx = np.asarray(sym.irr_idx_q, dtype=np.int32)
+        n_spatial = int(np.asarray(sym.sym_matrices).shape[0])
+        s_spatial = si % n_spatial
+        tau_rows = np.asarray(sym.translations, dtype=np.float64)[s_spatial]
+        has_tau = np.any(np.abs(tau_rows) > 1e-12, axis=1)
+        if np.any(has_tau):
+            dG_rows = (sg - sg[:, :, 0:1])[idx[has_tau]]      # (n_h, 3, n_cols)
+            S_sub = np.asarray(sym.sym_mats_k, dtype=np.int32)[s_spatial[has_tau]]
+            rot = np.einsum('qij,qjc->qic', S_sub, dG_rows).astype(np.float64)
+            dtau = np.exp(-1j * np.einsum('qic,qi->cq', rot, tau_rows[has_tau]))
+            trs_h = (si[has_tau] >= n_spatial)[None, :]
+            delta_phase[:, has_tau] = np.where(trs_h, np.conj(dtau), dtau)
 
     @partial(jax.jit, in_shardings=(sh,), out_shardings=sh)
     def _unfold_all(masked):
-        cols = [
-            unfold_isdf_one_leg(
-                masked[:, j, :],
-                source_gvec_components=sg[:, :, j],
+        if n_cols == 0:
+            return jnp.zeros((n_q_full, 0, int(masked.shape[2])), dtype=masked.dtype)
+
+        def _step(_, item):
+            col, dp = item
+            out = unfold_isdf_one_leg(
+                col,
+                source_gvec_components=sg[:, :, 0],
                 sym=sym,
                 sym_idx=si,
                 sym_perm=sp,
@@ -876,9 +898,11 @@ def _get_head_cols_unfold_jit(*, mesh_xy: Mesh, source_g_all: np.ndarray,
                 mesh_xy=mesh_xy,
                 component_action="scalar",
             )
-            for j in range(n_cols)
-        ]
-        return jnp.stack(cols, axis=1)
+            return None, out * dp[:, None]
+
+        _, cols = jax.lax.scan(
+            _step, None, (jnp.swapaxes(masked, 0, 1), jnp.asarray(delta_phase)), unroll=1)
+        return jnp.swapaxes(cols, 0, 1)
 
     _HEAD_UNFOLD_CACHE[key] = _unfold_all
     return _unfold_all

@@ -380,6 +380,51 @@ def _report_head_and_photon_policy(config, report):
             report.progress(f"Photon head    : {_head_record}")
 
 
+def _prewarm_gw_kgrid(mesh_xy, wfn, config):
+    """Best-effort NVRTC k-grid prewarm right after WFN open (overlaps centroid/V_q setup)."""
+    try:
+        import math
+        from ffi import fft as ffi_fft
+        prewarm_fn = getattr(ffi_fft, "prewarm_gw_kgrid", None)
+        if prewarm_fn is None:
+            return
+        kgrid = tuple(int(v) for v in wfn.kgrid)
+        ns = 4 if config.bispinor else int(wfn.nspinor)
+        b3 = (int(config.number_bands_protected)
+              if config.number_bands_protected is not None
+              else int(wfn.nelec) + int(config.ncond or 0))
+        zeta_nb = getattr(config, "zeta_nband", None)
+        if zeta_nb is not None:
+            b4 = int(zeta_nb)
+        else:
+            p_side = math.lcm(int(mesh_xy.devices.shape[0]),
+                              int(mesh_xy.devices.shape[1]))
+            b4 = -(-int(config.nband) // p_side) * p_side
+        complete = (b3 != b4)
+        # ISDF Mode 1: in-kernel qsel (bit 4) + close_conj (bit 0) when
+        # left != right, or equal_windows (bit 1, ns != 4) when left == right.
+        pair_variant = (1 if complete else (2 if ns != 4 else 0)) | 16
+        cm = config.compute_mode
+        tangential = (cm is ComputeMode.TANGENTIAL)
+        write_restart = bool(getattr(config, "write_restart_tensors", True))
+        # write_restart_tensors=True triggers W0-for-BSE minimax m11f + mode=3
+        # even in tangential mode.
+        minimax = (
+            cm in (ComputeMode.COHSEX, ComputeMode.GN_PPM,
+                   ComputeMode.HL_PPM, ComputeMode.MPA)
+            or (tangential and write_restart)
+        )
+        prewarm_fn(
+            mesh_xy, kgrid, ns,
+            pair_variant=pair_variant,
+            minimax=minimax,
+            tangential=tangential,
+            include_m7=bool(cm.is_dynamic),
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _load_system_inputs(config, input_dir, mesh_xy, report, print0, _config_provenance):
     """Produce wavefunctions, symmetry, centroid basis and output paths."""
     wfn = WfnLoader(config.paths.wfn_file, mesh=mesh_xy)
@@ -389,6 +434,7 @@ def _load_system_inputs(config, input_dir, mesh_xy, report, print0, _config_prov
     validate_material_inputs(config, material_class)
     log.info(f"  Material class: {material_class} (inferred from WFN occupations)")
     sym = wfn.symmetry()
+    _prewarm_gw_kgrid(mesh_xy, wfn, config)
     config = resolve_optical_config(config, trs_allowed=sym.trs_allowed)
     centroid_basis = load_centroid_basis(
         config.paths.centroids_file, wfn.fft_grid, sym=sym)

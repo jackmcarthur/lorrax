@@ -164,9 +164,13 @@ def carrier_history(meta):
 
 
 #: SC hold headroom for tangential round extents and export widths (+10%).
-#: Pre-seeded on map 0 when ``max_iter > 1`` so minor map-to-map Kmax/rank
-#: shifts never recompile round reduction or export programs on map 1.
+#: Pre-seeded on map 0 when ``max_iter > 1`` (and multi-round one-shot runs) so
+#: minor round-to-round or map-to-map Kmax/rank shifts never recompile reduction
+#: or export programs.
 SC_ROUND_HEADROOM = 0.10
+#: Multi-round pencils at or below this total finite side jump straight to the
+#: recipe panel capacity on Round 0 (local eigh <= ~30 ms vs seconds to recompile).
+FULL_CAPACITY_PENCIL_MAX = 2048
 
 
 def held_round_width(
@@ -270,7 +274,8 @@ def pad_states(states, widths, infinity, infinity_width):
 
 
 def round_tables(counts, widths, nodes, infinity_counts, infinity_width, *, column_extent, ordered,
-                 odd_moments, key=None, history=None, headroom: float = 0.0):
+                 odd_moments, key=None, history=None, headroom: float = 0.0,
+                 full_capacity_below: int = 0):
     """Host column tables of one round: each slot's states packed into its pencil columns.
 
     ``counts`` int [P, A] retained widths per slot and state, ``widths`` the A
@@ -322,6 +327,8 @@ def round_tables(counts, widths, nodes, infinity_counts, infinity_width, *, colu
     selected = max(int(carriers[:, list(half)].sum(axis=1).max()) for half in halves)
     # Never below the selection: an extent function may saturate on a sum.
     extent = min(capacity, max(selected, column_extent(selected)))
+    if int(full_capacity_below) > 0 and capacity * len(halves) <= int(full_capacity_below):
+        extent = max(extent, capacity)
     # The extent tiles the mesh as every carrier does (a face column block per y rank):
     # rounded up to the smallest carrier, a no-op whenever the panels sit on carriers.
     grain = max(1, int(column_extent(1)))
@@ -455,8 +462,7 @@ def pack_round(fields, widths, nodes, infinity, infinity_width, *, extent, halve
         accs, state = _pack_round_place(*key, width, int(halves), int(extent), ladder)(
             accs, tuple(panels[s] for panels in fields), live, state, table, device_index(mesh_xy, s),
             device_index(mesh_xy, half))
-    infinity_ladder = rungs[:int(infinity_width) + 1]
-    out = _pack_round_finish(*key, int(blocks), int(infinity_width), infinity_ladder)(accs, state, live, infinity[0])
+    out = _pack_round_finish(*key, int(blocks), int(infinity_width))(accs, state, live, infinity[0])
     return out
 
 
@@ -527,7 +533,7 @@ def _pack_round_place(mesh_xy, layout, slots, columns, shapes, width, halves, ex
 
 
 @lru_cache(maxsize=None)
-def _pack_round_finish(mesh_xy, layout, slots, columns, shapes, blocks, infinity_width, ladder):
+def _pack_round_finish(mesh_xy, layout, slots, columns, shapes, blocks, infinity_width):
     """The packed columns of :func:`pack_round` back to ``[B, n_k, F]`` and its ``active`` with
     the infinity blocks (the retained count of the infinity directions); accumulators donated."""
     import jax
@@ -863,10 +869,9 @@ def precompile_reduce_round_ahead(
             _pack_round_place(*key, w, halves, extent, ladder),
             accs_abs, panels_abs, live_abs, state_abs, table_abs, idx_abs, idx_abs,
         ))
-    infinity_ladder = rungs[:infinity_width + 1]
     qi_abs = S((slots, n, infinity_width), jnp.complex128, sharding=bsh)
     futs.append(_local_compile_ahead_once(
-        _pack_round_finish(*key, blocks, infinity_width, infinity_ladder),
+        _pack_round_finish(*key, blocks, infinity_width),
         accs_abs, state_abs, live_abs, qi_abs,
     ))
     return [f for f in futs if f is not None]

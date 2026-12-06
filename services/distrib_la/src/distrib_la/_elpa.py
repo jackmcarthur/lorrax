@@ -51,13 +51,15 @@ import jax.numpy as jnp
 from jax import shard_map
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
-from distrib_la import _mesh_ctx
+from distrib_la import _mesh_ctx, loader
 from distrib_la._cyclic import cyclic_to_block, pad_with_sentinels
 from distrib_la.resolve import mesh_key
 
-__all__ = ["distributed_eigh", "eigh_layout", "workspace_bytes", "pool_bytes", "rocblas_bytes"]
+__all__ = ["batched_distributed_eigh", "distributed_eigh", "eigh_layout",
+           "workspace_bytes", "pool_bytes", "rocblas_bytes"]
 
 _EIGH_FFI_TARGET = "lorrax_elpa_eigh"
+_BATCHED_EIGH_FFI_TARGET = "lorrax_elpa_batched_eigh"
 _ALIGN = 256
 
 #: Preferred tile per dtype (measured, module docstring) and the smallest tile used before
@@ -167,39 +169,69 @@ def workspace_bytes(side: int, p: int, dtype, threads: int | None = None) -> int
 def _last_row_coupled(solve, *, mesh=None):
     """``solve`` (an eigh returning ``(W, Q)``, Q's rows the operand's) with the operand's last row coupled.
 
-    ELPA (2026.02.001, 1-stage, AMD GPU) returns wrong pairs when the LAST row is decoupled
-    (a zero-row or sentinel block at the global tail; standalone reproducer, upstream report
-    ELPA_TAIL_BLOCK_UPSTREAM.md, largenmu 2026-10-19), and not when the same block sits at
-    the head or in the middle: swap the last row/column with the last coupled one (O(n)
-    movement) and the vectors' rows back. One swap suffices: the block then ends one row
-    before the tail, where ELPA solves it.
+    Rank-agnostic over ``(..., side, side)`` so batched solves run ONE batched
+    ``ordered_sum`` across the entire stack.  ELPA (2026.02.001, 1-stage, AMD GPU)
+    returns wrong pairs when the LAST row is decoupled (a zero-row or sentinel block
+    at the global tail; standalone reproducer, upstream report ELPA_TAIL_BLOCK_UPSTREAM.md,
+    largenmu 2026-10-19), and not when the same block sits at the head or in the middle:
+    swap the last row/column with the last coupled one (O(n) movement) and the vectors'
+    rows back. One swap suffices: the block then ends one row before the tail, where ELPA solves it.
     """
     def run(a):
         side = a.shape[-1]
         i = jnp.arange(side)
         coupled = jnp.any((a != 0) & (i[:, None] != i[None, :]), axis=-1)
-        j = jnp.where(jnp.any(coupled), side - 1 - jnp.argmax(coupled[::-1]), side - 1)
-        W, Q = solve(_swap(_swap(a, j, 0, mesh=mesh), j, 1, mesh=mesh))
-        return W, _swap(Q, j, 0, mesh=mesh)
+        j = jnp.where(jnp.any(coupled, axis=-1),
+                      side - 1 - jnp.argmax(coupled[..., ::-1], axis=-1), side - 1)
+        W, Q = solve(_swap(_swap(a, j, -2, mesh=mesh), j, -1, mesh=mesh))
+        return W, _swap(Q, j, -2, mesh=mesh)
     return run
 
 
 def _swap(a, j, axis, *, mesh=None):
-    """``a`` with its index ``j`` and its last index exchanged along ``axis`` (0 rows, 1 columns), by
-    selects on the operand's own tiles (no gather): the two lines are masked sums."""
-    n = a.shape[axis]
-    i = jnp.arange(n)
-    at = (lambda k: i[:, None] == k) if axis == 0 else (lambda k: i[None, :] == k)
+    """``a`` ``(..., side, side)`` with index ``j`` and the last index exchanged along ``axis``
+    (rows ``-2``/``0`` or columns ``-1``/``1``), by selects on the operand's own tiles (no gather):
+    the two lines are masked sums."""
+    ax = axis if axis >= 0 else a.ndim + axis
+    n = a.shape[ax]
+    i = jnp.arange(n).reshape((1,) * ax + (n,) + (1,) * (a.ndim - ax - 1))
+    at = lambda k: i == jnp.asarray(k)[..., None, None]
+    spec = P(*((None,) * (a.ndim - 2)), "x", "y")
     def line(k):
         selected = jnp.where(at(k), a, 0)
         if mesh is None:
-            return jnp.sum(selected, axis=axis, keepdims=True)
+            return jnp.sum(selected, axis=ax, keepdims=True)
         # One owner supplies each line entry. Reuse the bounded ordered owner
         # rather than leaving another floating collective to SPMD propagation.
         from lxkit import ordered_sum
-        return ordered_sum(selected, axis=axis, keepdims=True,
-                           mesh=mesh, spec=P('x', 'y'))
+        return ordered_sum(selected, axis=ax, keepdims=True,
+                           mesh=mesh, spec=spec)
     return jnp.where(at(j), line(n - 1), jnp.where(at(n - 1), line(j), a))
+
+
+def _validate_eigh_args(A: jax.Array, mesh: Mesh, *, ndim: int,
+                        block_size: int | None, side: int | None, who: str):
+    if A.ndim != ndim or A.shape[-2] != A.shape[-1]:
+        want = "a square matrix" if ndim == 2 else "(Nq, N, N)"
+        raise ValueError(f"elpa {who}: expected {want}, got {A.shape}")
+    if A.dtype not in (jnp.complex128, jnp.float64):
+        raise ValueError(f"elpa {who}: dtype {A.dtype} (supported: complex128, float64)")
+    p, q = _mesh_ctx.validate_mesh(mesh, require_square=True)
+    n = int(A.shape[-1])
+    if n % p:
+        raise ValueError(f"elpa {who}: n={n} must be divisible by mesh axis size {p}.")
+    if side is None:
+        side, nb = eigh_layout(n, p, A.dtype)
+    else:
+        side = int(side)
+        nb = eigh_layout(side, p, A.dtype)[1]
+    if block_size is not None:
+        nb = int(block_size)
+    local = side // p
+    if side < n or side % p or nb < 1 or nb & (nb - 1) or local % nb:
+        raise ValueError(f"elpa {who}: tile {nb} must be a power of two dividing "
+                         f"the solve tile {local} (side {side}, {p}x{q} mesh).")
+    return p, q, n, side, nb, local
 
 
 def distributed_eigh(A: jax.Array, *, mesh: Mesh, compute_evecs: bool = True,
@@ -213,25 +245,8 @@ def distributed_eigh(A: jax.Array, *, mesh: Mesh, compute_evecs: bool = True,
     ``P('x','y')``.  ``block_size`` must be a power of two dividing ``side/p``; ``side``
     defaults to :func:`eigh_layout`'s.  ELPA's one-stage solver only (module docstring).
     """
-    if A.ndim != 2 or A.shape[0] != A.shape[1]:
-        raise ValueError(f"elpa distributed_eigh: expected a square matrix, got {A.shape}")
-    if A.dtype not in (jnp.complex128, jnp.float64):
-        raise ValueError(f"elpa distributed_eigh: dtype {A.dtype} (supported: complex128, float64)")
-    p, q = _mesh_ctx.validate_mesh(mesh, require_square=True)
-    n = int(A.shape[0])
-    if n % p:
-        raise ValueError(f"elpa distributed_eigh: n={n} must be divisible by mesh axis size {p}.")
-    if side is None:
-        side, nb = eigh_layout(n, p, A.dtype)
-    else:
-        side = int(side)
-        nb = eigh_layout(side, p, A.dtype)[1]
-    if block_size is not None:
-        nb = int(block_size)
-    local = side // p
-    if side < n or side % p or nb < 1 or nb & (nb - 1) or local % nb:
-        raise ValueError(f"elpa distributed_eigh: tile {nb} must be a power of two dividing "
-                         f"the solve tile {local} (side {side}, {p}x{q} mesh).")
+    p, q, n, side, nb, local = _validate_eigh_args(
+        A, mesh, ndim=2, block_size=block_size, side=side, who="distributed_eigh")
     _mesh_ctx.ensure_registered(mesh, _EIGH_FFI_TARGET)
     ctx_key = _mesh_ctx.context_key(mesh)
     key = ("eigh", mesh_key(mesh), A.dtype, n, side, nb, bool(compute_evecs), int(ctx_key),
@@ -271,6 +286,74 @@ def distributed_eigh(A: jax.Array, *, mesh: Mesh, compute_evecs: bool = True,
             return W, jax.lax.with_sharding_constraint(Q, face)
 
         # No donation: plan.DONATES declares eigh as donating nothing.
+        fn = jax.jit(_call if side == n else _padded)
+        _JIT_CACHE[key] = fn
+    return fn(A)
+
+
+def batched_distributed_eigh(
+    A: jax.Array, *, mesh: Mesh, compute_evecs: bool = True,
+    block_size: int | None = None,
+    side: int | None = None,
+) -> Tuple[jax.Array, jax.Array]:
+    """Batched distributed Hermitian eigendecomposition on ELPA (ROCM leg).
+
+    Solves an ``(Nq, N, N)`` stack at ``P(None, 'x', 'y')`` in ONE FFI call with an
+    O(1) single-matrix workspace (``WS_out``), amortizing handle lookup, rocBLAS
+    workspace binding, allocator hook setup, and stream sync once per batch.  Falls
+    back to ``lax.scan`` over :func:`distributed_eigh` when the loaded ROCM library
+    does not export ``lorrax_elpa_batched_eigh``.
+    """
+    p, q, n, side, nb, local = _validate_eigh_args(
+        A, mesh, ndim=3, block_size=block_size, side=side, who="batched_distributed_eigh")
+    nq = int(A.shape[0])
+    if not loader.has_target(_BATCHED_EIGH_FFI_TARGET, "ROCM"):
+        def _one(carry, a):
+            return carry, distributed_eigh(
+                a, mesh=mesh, compute_evecs=compute_evecs,
+                block_size=nb, side=side,
+            )
+        _, (W, Q) = jax.lax.scan(_one, None, A, unroll=1)
+        return W, Q
+    _mesh_ctx.ensure_registered(mesh, _BATCHED_EIGH_FFI_TARGET)
+    ctx_key = _mesh_ctx.context_key(mesh)
+    threads = elpa_threads()
+    key = ("batched_eigh", mesh_key(mesh), A.dtype, nq, n, side, nb,
+           bool(compute_evecs), int(ctx_key), threads)
+    fn = _JIT_CACHE.get(key)
+    if fn is None:
+        back, stedc, other = rocblas_regions(side, p, A.dtype)
+        results = (jax.ShapeDtypeStruct((nq, side), jnp.float64),
+                   jax.ShapeDtypeStruct((nq, local, local), A.dtype),
+                   jax.ShapeDtypeStruct((workspace_bytes(side, p, A.dtype, threads),), jnp.uint8),
+                   jax.ShapeDtypeStruct((nq, local, local), A.dtype))
+        attrs = dict(nq=nq, n=side, nb=nb, ctx_key=int(ctx_key),
+                     compute_evecs=bool(compute_evecs),
+                     pool_bytes=pool_bytes(side, p, A.dtype), rb_back_bytes=back,
+                     rb_stedc_bytes=stedc, rb_other_bytes=other)
+
+        @partial(shard_map, mesh=mesh, in_specs=P(None, "x", "y"),
+                 out_specs=(P(), P(None, "x", "y")), check_vma=False)
+        def _call(local_A):
+            W, Q_T = jax.ffi.ffi_call(_BATCHED_EIGH_FFI_TARGET, results,
+                                      input_output_aliases={0: 3})(
+                jnp.transpose(local_A, (0, 2, 1)), **attrs)[:2]
+            if compute_evecs and nb != local:
+                Q_T = jax.vmap(
+                    lambda z: cyclic_to_block(z, n=side, p=q, mb=nb, axis="y")
+                )(Q_T)
+            return W, jnp.transpose(Q_T, (0, 2, 1))
+
+        face = NamedSharding(mesh, P(None, "x", "y"))
+        _call = _last_row_coupled(_call, mesh=mesh)
+
+        def _padded(a):
+            whole = jax.lax.with_sharding_constraint(
+                jax.vmap(lambda m: pad_with_sentinels(m, side))(a), face)
+            W, Q = _call(whole)
+            W, Q = W[:, side - n:], Q[:, :n, side - n:]
+            return W, jax.lax.with_sharding_constraint(Q, face)
+
         fn = jax.jit(_call if side == n else _padded)
         _JIT_CACHE[key] = fn
     return fn(A)

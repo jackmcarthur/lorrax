@@ -88,32 +88,54 @@ def _round_kernels(mesh, layout="batch"):
     from gw.tangential_execution import face_program, face_matmul
     from gw.tangential_local import _mm as _local_product
     batch, rep = P(('x', 'y')), P()
-    mm = face_matmul(mesh) if layout == 'face' else lambda a,b,**kw: _local_product(a,b,**kw)
+    rep_sh = NamedSharding(mesh, rep)
+    mm = face_matmul(mesh) if layout == 'face' else lambda a, b, **kw: _local_product(a, b, **kw)
     adjoint = lambda a: jnp.conj(jnp.swapaxes(a, -1, -2))
 
     def program(fn, specs, out):
         if layout == 'face':
-            return face_program(fn,mesh)
+            return face_program(fn, mesh)
         return jax.jit(shard_map(fn, mesh=mesh, in_specs=specs, out_specs=out, check_vma=False))
 
     def sample(stack, j):
         # A 3-D stack is one sample with its axis dropped (a line sample): taken as is, no copy.
         return stack if stack.ndim == 3 else jax.lax.dynamic_index_in_dim(stack, j, axis=1, keepdims=False)
 
-    @lru_cache(maxsize=None)
-    def take(indices):
-        return program(lambda w: jnp.take(w, jnp.asarray(indices), axis=1), (batch,), batch)
+    _take = program(lambda w, idx: jnp.take(w, idx, axis=1), (batch, rep), batch)
 
-    @lru_cache(maxsize=None)
+    def take(indices):
+        idx = device_put_process_local_cached(np.asarray(indices, np.int32), rep_sh)
+        return lambda w: _take(w, idx)
+
+    def _act_body(w, dw, j, x, zs, jz, do_conj, use_z, scale_conj, factor):
+        # Output and action of state x at sample j: W x, dW x (adjoints when do_conj);
+        # conjugate and derivative scale are runtime traced args so all 4 ordered
+        # (conjugate, +-2 z / conj z) combinations share ONE compiled GEMM per width.
+        a, d = sample(w, j), sample(dw, j)
+        if layout == 'face':
+            a = jnp.where(do_conj, adjoint(a), a)
+            d = jnp.where(do_conj, adjoint(d), d)
+            out, act_raw = mm(a, x), mm(d, x)
+        else:
+            out, act_raw = jax.lax.cond(
+                do_conj,
+                lambda a, d, x: (mm(a, x, transa="C"), mm(d, x, transa="C")),
+                lambda a, d, x: (mm(a, x), mm(d, x)),
+                a, d, x,
+            )
+        z = jax.lax.dynamic_index_in_dim(zs, jz, axis=0, keepdims=False)
+        z = jnp.where(scale_conj, jnp.conj(z), z)
+        s = jnp.where(use_z, factor * z, jnp.asarray(1.0, jnp.complex128))
+        return out, act_raw * s
+
+    _act = program(_act_body, (batch, batch, rep, batch, rep, rep, rep, rep, rep, rep), (batch, batch))
+
     def act(conjugate, scale=None):
-        # Output and action of state x at sample j: W x, dW x (adjoints for a conjugate state);
-        # the action's scale is formed from the sample point zs[jz] (``_node_scale``).
-        def body(w, dw, j, x, zs, jz):
-            a, d = sample(w, j), sample(dw, j)
-            if conjugate:
-                a, d = adjoint(a), adjoint(d)
-            return mm(a, x), mm(d, x) * _node_scale(zs, jz, scale)
-        return program(body, (batch, batch, rep, batch, rep, rep), (batch, batch))
+        do_conj = device_put_process_local_cached(np.bool_(bool(conjugate)), rep_sh)
+        use_z = device_put_process_local_cached(np.bool_(scale is not None), rep_sh)
+        factor = device_put_process_local_cached(np.float64(0.0 if scale is None else scale[0]), rep_sh)
+        scale_conj = device_put_process_local_cached(np.bool_(False if scale is None else bool(scale[1])), rep_sh)
+        return lambda w, dw, j, x, zs, jz: _act(w, dw, j, x, zs, jz, do_conj, use_z, scale_conj, factor)
 
     @lru_cache(maxsize=None)
     def act_pair(ordered):
@@ -187,19 +209,17 @@ def _round_kernels(mesh, layout="batch"):
     def _apply(m, q):
         return mm(m, q)
 
-    def _neg_herm(a):
-        return -(a + adjoint(a)) / 2
-
-    def _herm(a):
-        return (a + adjoint(a)) / 2
+    _signed_herm = program(lambda a, sign: sign * (a + adjoint(a)) / 2, (batch, rep), batch)
+    _pos1 = device_put_process_local_cached(np.float64(1.0), rep_sh)
+    _neg1 = device_put_process_local_cached(np.float64(-1.0), rep_sh)
 
     def _stack_axis1(*a):
         return jnp.stack(a, axis=1)
 
     return SimpleNamespace(
         take=take, column=column, columns=columns,
-        negative_hermitian=program(_neg_herm, (batch,), batch),
-        hermitian=program(_herm, (batch,), batch),
+        negative_hermitian=lambda a: _signed_herm(a, _neg1),
+        hermitian=lambda a: _signed_herm(a, _pos1),
         interleave=interleave, deinterleave=deinterleave,
         minus_q_partner=minus_q_partner, act=act, act_pair=act_pair,
         apply=program(_apply, (batch, batch), batch),
@@ -253,43 +273,26 @@ def _close_hermitian_cut(row, count, multiplet_tol):
 
 
 @lru_cache(maxsize=32)
-def _flatten_batch_leading(mesh):
-    """Flatten leading batch axes ``[B, S, n, n] -> [B*S, n, n]`` on device (zero-copy)."""
-    batch3 = NamedSharding(mesh, P(("x", "y"), None, None))
-
-    def _flat(a):
-        return a.reshape((-1,) + a.shape[-2:])
-
-    return jax.jit(_flat, out_shardings=batch3)
-
-
-@lru_cache(maxsize=32)
-def _unflatten_batch_leading(mesh, leading: tuple[int, ...]):
-    """Restore leading batch axes ``[B*S, n, r] -> [B, S, n, r]`` on device (zero-copy)."""
-    batch_nd = NamedSharding(mesh, P(("x", "y"), *((None,) * (len(leading) + 1))))
-
-    def _unflat(a):
-        return a.reshape(leading + a.shape[-2:])
-
-    return jax.jit(_unflat, out_shardings=batch_nd)
-
-
-@lru_cache(maxsize=32)
 def _leading_subspace_batch_kernel(
     mesh, n: int, max_width: int, ell: int, rcond: float, multiplet_tol: float,
+    *, ndim: int = 3, herm_sign: float = 0.0,
 ):
-    """Deterministic rank-local block subspace iteration for batch-layout Hermitian ``[B, n, n]``."""
+    """Deterministic rank-local block subspace iteration for batch-layout Hermitian ``[B,(S,)n,n]``."""
     from jax import shard_map
     py = int(mesh.shape["y"])
-    batch = P(("x", "y"), None, None)
+    batch = P(("x", "y"), *((None,) * (int(ndim) - 1)))
     rep = NamedSharding(mesh, P())
     out_v = NamedSharding(mesh, batch)
 
     def _local(a_loc, real_rows):
-        local_b = int(a_loc.shape[0])
+        lead = a_loc.shape[:-2]
+        a_3d = a_loc.reshape((-1, n, n))
+        local_b = int(a_3d.shape[0])
         r = jax.lax.axis_index("x") * py + jax.lax.axis_index("y")
         live = (r * local_b + jnp.arange(local_b)) < real_rows
-        a = jnp.where(live[:, None, None], a_loc, 0.0)
+        a = jnp.where(live[:, None, None], a_3d, 0.0)
+        if herm_sign != 0.0:
+            a = (0.5 * herm_sign) * (a + jnp.conj(jnp.swapaxes(a, -1, -2)))
         lam_loc, v_loc, ok_loc = distrib_la.batched_hermitian_subspace_eigh(
             a,
             max_width,
@@ -302,7 +305,7 @@ def _leading_subspace_batch_kernel(
             return_converged=True,
         )
         lam_loc = jnp.where(live[:, None], lam_loc, 0.0)
-        v_loc = jnp.where(live[:, None, None], v_loc, 0.0)
+        v_loc = jnp.where(live[:, None, None], v_loc, 0.0).reshape(lead + (n, -1))
         lam_all = jax.lax.all_gather(lam_loc, ("x", "y"), axis=0, tiled=True)
         ok_all = jax.lax.all_gather(ok_loc, ("x", "y"), axis=0, tiled=True)
         return lam_all, v_loc, ok_all
@@ -331,26 +334,33 @@ def _compile_ahead_once(fn, *args):
 
 
 @lru_cache(maxsize=32)
-def _leading_dense_batch_kernel(mesh, n: int, native_eigh, dtype_name: str = "complex128"):
-    """Checked rank-local dense Hermitian eigh for batch-layout ``[B, n, n]`` (``n < _SUBSPACE_EIGH_MIN_N``).
+def _leading_dense_batch_kernel(
+    mesh, n: int, native_eigh, dtype_name: str = "complex128",
+    *, ndim: int = 3, herm_sign: float = 0.0,
+):
+    """Checked rank-local dense Hermitian eigh for batch-layout ``[B,(S,)n,n]`` (``n < _SUBSPACE_EIGH_MIN_N``).
 
     Matches :func:`distrib_la.leading_eigenvectors` batch-layout contract bit for
     bit (Hermiticity + finiteness check within ``distrib_la.roundoff_tol``, exact
     zeroing of synthetic rows ``>= real_rows``, descending eigenpairs) while
-    allowing ``compile_ahead`` overlap during ``spole.bank`` and constructor entry.
+    fusing leading-axis flatten/unflatten and optional ``+-Herm`` projection.
     """
     from jax import shard_map
     py = int(mesh.shape["y"])
-    batch = P(("x", "y"), None, None)
+    batch = P(("x", "y"), *((None,) * (int(ndim) - 1)))
     rep = NamedSharding(mesh, P())
     out_v = NamedSharding(mesh, batch)
     tol_herm = float(distrib_la.roundoff_tol(int(n), dtype=np.dtype(dtype_name)))
 
     def _local(a_loc, real_rows):
-        local_b = int(a_loc.shape[0])
+        lead = a_loc.shape[:-2]
+        a_3d = a_loc.reshape((-1, n, n))
+        local_b = int(a_3d.shape[0])
         r = jax.lax.axis_index("x") * py + jax.lax.axis_index("y")
         live = (r * local_b + jnp.arange(local_b)) < real_rows
-        a = jnp.where(live[:, None, None], a_loc, jnp.zeros((), a_loc.dtype))
+        a = jnp.where(live[:, None, None], a_3d, jnp.zeros((), a_loc.dtype))
+        if herm_sign != 0.0:
+            a = (0.5 * herm_sign) * (a + jnp.conj(jnp.swapaxes(a, -1, -2)))
         defect = jnp.max(jnp.abs(a - jnp.conj(jnp.swapaxes(a, -1, -2))), axis=(-2, -1))
         scale = jnp.max(jnp.abs(a), axis=(-2, -1))
         valid = jnp.all(jnp.isfinite(scale) & (defect <= tol_herm * scale))
@@ -365,7 +375,7 @@ def _leading_dense_batch_kernel(mesh, n: int, native_eigh, dtype_name: str = "co
 
         lam_loc, v_loc = jax.lax.cond(valid, _solve, _refuse, a)
         lam_loc = jnp.where(live[:, None], lam_loc, jnp.zeros((), lam_loc.dtype))
-        v_loc = jnp.where(live[:, None, None], v_loc, jnp.zeros((), v_loc.dtype))
+        v_loc = jnp.where(live[:, None, None], v_loc, jnp.zeros((), v_loc.dtype)).reshape(lead + (n, n))
         lam_all = jax.lax.all_gather(lam_loc, ("x", "y"), axis=0, tiled=True)
         return lam_all, v_loc
 
@@ -386,7 +396,8 @@ def _native_eigh_for_batch(mesh, n: int, eigh_plan):
 
 
 def precompile_subspace_eigh_ahead(mesh, n_batch: int, n: int, width: int, *,
-                                   rcond: float | None = None, multiplet_tol: float = 1e-6):
+                                   rcond: float | None = None, multiplet_tol: float = 1e-6,
+                                   n_sub: int | None = None, herm_sign: float = 0.0):
     """Overlap ``_leading_subspace_batch_kernel`` XLA compile with upstream I/O."""
     n, width = int(n), int(width)
     if n < _SUBSPACE_EIGH_MIN_N or width < 1 or width > n:
@@ -397,63 +408,60 @@ def precompile_subspace_eigh_ahead(mesh, n_batch: int, n: int, width: int, *,
         return None
     if rcond is None:
         rcond = n * float(np.finfo(np.float64).eps)
-    from jax.sharding import NamedSharding, PartitionSpec as P
     S = jax.ShapeDtypeStruct
-    batch_sh = NamedSharding(mesh, P(("x", "y"), None, None))
+    ndim = 3 if n_sub is None else 4
+    shape = (int(n_batch), n, n) if n_sub is None else (int(n_batch), int(n_sub), n, n)
+    batch_sh = NamedSharding(mesh, P(("x", "y"), *((None,) * (ndim - 1))))
     rep_sh = NamedSharding(mesh, P())
-    fn = _leading_subspace_batch_kernel(mesh, n, width, ell, float(rcond), float(multiplet_tol))
-    return _compile_ahead_once(fn, S((int(n_batch), n, n), jnp.complex128, sharding=batch_sh),
+    fn = _leading_subspace_batch_kernel(
+        mesh, n, width, ell, float(rcond), float(multiplet_tol), ndim=ndim, herm_sign=float(herm_sign))
+    return _compile_ahead_once(fn, S(shape, jnp.complex128, sharding=batch_sh),
                                S((), jnp.int32, sharding=rep_sh))
 
 
 def precompile_leading_eigh_ahead(mesh, n_batch: int, n: int, width: int, *,
                                   native_eigh=None, rcond: float | None = None,
-                                  multiplet_tol: float = 1e-6):
+                                  multiplet_tol: float = 1e-6,
+                                  n_sub: int | None = None, herm_sign: float = 0.0):
     """Overlap batch-layout leading-eigenvector compile for dense and subspace regimes."""
     n, width = int(n), int(width)
     if width < 1 or width > n:
         return None
     if n >= _SUBSPACE_EIGH_MIN_N:
         return precompile_subspace_eigh_ahead(
-            mesh, n_batch, n, width, rcond=rcond, multiplet_tol=multiplet_tol)
+            mesh, n_batch, n, width, rcond=rcond, multiplet_tol=multiplet_tol,
+            n_sub=n_sub, herm_sign=herm_sign)
     if native_eigh is None:
         native_eigh = distrib_la.plan(
             "eigh", mesh, n=n, backend="off", batched_route="batch_reshard"
         ).native_fn
-    from jax.sharding import NamedSharding, PartitionSpec as P
     S = jax.ShapeDtypeStruct
-    batch_sh = NamedSharding(mesh, P(("x", "y"), None, None))
+    ndim = 3 if n_sub is None else 4
+    shape = (int(n_batch), n, n) if n_sub is None else (int(n_batch), int(n_sub), n, n)
+    batch_sh = NamedSharding(mesh, P(("x", "y"), *((None,) * (ndim - 1))))
     rep_sh = NamedSharding(mesh, P())
-    fn = _leading_dense_batch_kernel(mesh, n, native_eigh, "complex128")
-    return _compile_ahead_once(fn, S((int(n_batch), n, n), jnp.complex128, sharding=batch_sh),
+    fn = _leading_dense_batch_kernel(
+        mesh, n, native_eigh, "complex128", ndim=ndim, herm_sign=float(herm_sign))
+    return _compile_ahead_once(fn, S(shape, jnp.complex128, sharding=batch_sh),
                                S((), jnp.int32, sharding=rep_sh))
 
 
 def precompile_constructor_entry_ahead(mesh, *, n: int, logical_n: int, n_batch: int,
                                        n_dense_fit: int, recipe, native_eigh=None):
     """Overlap Round-0 direction-selection compiles with ``spole.bank`` / HDF5 opens."""
-    from jax.sharding import NamedSharding, PartitionSpec as P
     n, logical_n, n_batch, n_dense_fit = int(n), int(logical_n), int(n_batch), int(n_dense_fit)
     if n_batch < 1 or n < 1:
         return []
-    S = jax.ShapeDtypeStruct
-    kernels = _round_kernels(mesh, "batch")
-    bsh3 = NamedSharding(mesh, P(("x", "y"), None, None))
     tol = float(recipe["multiplet_relative_tolerance"])
     futs = []
-    futs.append(_compile_ahead_once(
-        kernels.hermitian, S((n_batch, n, n), jnp.complex128, sharding=bsh3)))
     inf_w = min(logical_n, max(1, int(recipe["infinity_width"])))
     futs.append(precompile_leading_eigh_ahead(
-        mesh, n_batch, n, inf_w, native_eigh=native_eigh, multiplet_tol=tol))
+        mesh, n_batch, n, inf_w, native_eigh=native_eigh, multiplet_tol=tol, herm_sign=1.0))
     if n_dense_fit > 0:
-        bsh4 = NamedSharding(mesh, P(("x", "y"), None, None, None))
-        s4 = S((n_batch, n_dense_fit, n, n), jnp.complex128, sharding=bsh4)
-        futs.append(_compile_ahead_once(kernels.negative_hermitian, s4))
-        futs.append(_compile_ahead_once(_flatten_batch_leading(mesh), s4))
         imag_w = min(logical_n, max(1, int(recipe["imaginary_width"])))
         futs.append(precompile_leading_eigh_ahead(
-            mesh, n_batch * n_dense_fit, n, imag_w, native_eigh=native_eigh, multiplet_tol=tol))
+            mesh, n_batch, n, imag_w, native_eigh=native_eigh, multiplet_tol=tol,
+            n_sub=n_dense_fit, herm_sign=-1.0))
     return [f for f in futs if f is not None]
 
 
@@ -472,9 +480,22 @@ def leading_response_directions(matrix, width, **kwargs):
     falling back transparently to :func:`distrib_la.leading_eigenvectors`
     otherwise.
     """
+    herm_sign = float(kwargs.pop("herm_sign", 0.0))
+    herm_fallback = kwargs.pop("_herm_fallback", None)
+    min_extent = kwargs.pop("min_extent", None)
     rcond = matrix.shape[-1] * np.finfo(np.float64).eps
-    fallback = lambda: distrib_la.leading_eigenvectors(
-        matrix, width, rcond=rcond, **kwargs)
+
+    def fallback():
+        mat = matrix
+        if herm_sign != 0.0:
+            mat = (herm_fallback(mat) if herm_fallback is not None
+                   else (0.5 * herm_sign) * (mat + jnp.conj(jnp.swapaxes(mat, -1, -2))))
+        fb_kwargs = dict(kwargs)
+        if min_extent is not None and fb_kwargs.get("column_extent") is not None:
+            orig_ce = fb_kwargs["column_extent"]
+            fb_kwargs["column_extent"] = lambda w: max(int(orig_ce(w)), int(min_extent))
+        return distrib_la.leading_eigenvectors(mat, width, rcond=rcond, **fb_kwargs)
+
     eigh_plan = kwargs.get("eigh_plan")
     column_extent = kwargs.get("column_extent")
     if (isinstance(matrix, jax.core.Tracer)
@@ -518,10 +539,10 @@ def leading_response_directions(matrix, width, **kwargs):
         if max_w + oversample < n // 2:
             use_subspace = True
             ell = max_w + oversample
-    mat_3d = _flatten_batch_leading(mesh)(matrix) if matrix.ndim == 4 else matrix
     if use_subspace:
         lam_dev, v_dev, ok_dev = _leading_subspace_batch_kernel(
-            mesh, n, max_w, ell, float(rcond), multiplet_tol)(mat_3d, device_index(mesh, flat_real))
+            mesh, n, max_w, ell, float(rcond), multiplet_tol,
+            ndim=matrix.ndim, herm_sign=herm_sign)(matrix, device_index(mesh, flat_real))
         lam_host, ok_host = jax.device_get((lam_dev, ok_dev))
         lam_host = np.asarray(lam_host, dtype=np.float64)
         ok_host = np.asarray(ok_host, dtype=bool)
@@ -530,7 +551,8 @@ def leading_response_directions(matrix, width, **kwargs):
     else:
         native_eigh = _native_eigh_for_batch(mesh, n, eigh_plan)
         lam_dev, v_dev = _leading_dense_batch_kernel(
-            mesh, n, native_eigh, str(np.dtype(matrix.dtype)))(mat_3d, device_index(mesh, flat_real))
+            mesh, n, native_eigh, str(np.dtype(matrix.dtype)),
+            ndim=matrix.ndim, herm_sign=herm_sign)(matrix, device_index(mesh, flat_real))
         lam_host = np.asarray(jax.device_get(lam_dev), dtype=np.float64)
         if not np.all(np.isfinite(lam_host)):
             return fallback()
@@ -549,14 +571,15 @@ def leading_response_directions(matrix, width, **kwargs):
         counts.append(int(c))
     largest = max(counts) if counts else 0
     extent = int(column_extent(largest))
+    if min_extent is not None:
+        extent = max(extent, int(min_extent))
     if extent < largest or extent < 1 or extent % int(mesh.shape["y"]):
         return fallback()
     from common.collectives import device_put_process_local
     counts_dev = device_put_process_local(
         np.asarray(counts, dtype=np.int64), NamedSharding(mesh, P()))
-    q_out = _rsvd_select_batch_columns(mesh, extent)(v_dev, counts_dev)
+    q_out = _rsvd_select_batch_columns(mesh, extent, matrix.ndim)(v_dev, counts_dev)
     if matrix.ndim == 4:
-        q_out = _unflatten_batch_leading(mesh, leading)(q_out)
         s0, s1 = leading
         spectra = tuple(
             tuple(np.array(lam_host[i * s1 + j, :counts[i * s1 + j]], dtype=np.float64, copy=True)
@@ -585,7 +608,10 @@ def infinity_directions(kernels, m1, width, **kwargs):
     batch-reshard eighs symmetrize their input, so their spectra and vectors
     are unchanged bit for bit; the moment actions keep M1 as stored.
     """
-    return leading_response_directions(kernels.hermitian(m1), width, **kwargs)
+    ce = kwargs.get("column_extent")
+    min_ext = int(ce(int(width))) if ce is not None and isinstance(width, (int, np.integer)) else None
+    return leading_response_directions(
+        m1, width, herm_sign=1.0, _herm_fallback=kernels.hermitian, min_extent=min_ext, **kwargs)
 
 
 def _role_entries(recipe):
@@ -620,16 +646,7 @@ def _close_rsvd_cut(row, count, multiplet_tol):
 
 
 @lru_cache(maxsize=32)
-def _rsvd_batch_kernel(
-    mesh,
-    n: int,
-    ell: int,
-    n_power: int = _RSVD_POWER_STEPS,
-    *,
-    cap: int | None = None,
-    tau: float | None = None,
-    multiplet_tol: float = 1e-6,
-):
+def _rsvd_batch_kernel_impl(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_STEPS):
     """Rank-local block subspace iteration for batch-layout W ``[B, n, n]``.
 
     Runs ``n_power - 1`` pure BLAS-3 CholQR2 power steps ``v <- qr(W^H qr(W v))``
@@ -637,7 +654,6 @@ def _rsvd_batch_kernel(
     ``(2*ell x 2*ell)`` Hermitian dilation ``eigh_local`` on ``R`` (zero ``gesvd``).
     """
     from jax import shard_map
-    from jax.sharding import NamedSharding, PartitionSpec as P
     py = int(mesh.shape["y"])
     batch = P(("x", "y"), None, None)
     rep = NamedSharding(mesh, P())
@@ -681,24 +697,39 @@ def _rsvd_batch_kernel(
     return jax.jit(mapped, out_shardings=(rep, out_v))
 
 
+def _rsvd_batch_kernel(
+    mesh,
+    n: int,
+    ell: int,
+    n_power: int = _RSVD_POWER_STEPS,
+    *,
+    cap: int | None = None,
+    tau: float | None = None,
+    multiplet_tol: float = 1e-6,
+):
+    del cap, tau, multiplet_tol
+    return _rsvd_batch_kernel_impl(mesh, int(n), int(ell), int(n_power))
+
+
 @lru_cache(maxsize=32)
-def _rsvd_select_batch_columns(mesh, extent: int):
-    """Slice/pad batch-layout right singular vectors ``[B, n, ell]`` to ``[B, n, extent]``."""
+def _rsvd_select_batch_columns(mesh, extent: int, ndim: int = 3):
+    """Slice/pad batch-layout vectors ``[B,(S,)n,ell]`` to ``[B,(S,)n,extent]``."""
     from jax import shard_map
-    from jax.sharding import NamedSharding, PartitionSpec as P
     py = int(mesh.shape["y"])
-    batch = P(("x", "y"), None, None)
+    batch = P(("x", "y"), *((None,) * (int(ndim) - 1)))
 
     def _local(v_loc, counts_all):
-        local_b = int(v_loc.shape[0])
+        lead = v_loc.shape[:-2]
+        local_b = int(math.prod(lead))
         r = jax.lax.axis_index("x") * py + jax.lax.axis_index("y")
-        c_loc = jax.lax.dynamic_slice_in_dim(counts_all, r * local_b, local_b, axis=0)
+        c_loc = jax.lax.dynamic_slice_in_dim(counts_all, r * local_b, local_b, axis=0).reshape(lead)
         ell = int(v_loc.shape[-1])
         if extent <= ell:
-            v = v_loc[:, :, :extent]
+            v = v_loc[..., :extent]
         else:
-            v = jnp.pad(v_loc, ((0, 0), (0, 0), (0, extent - ell)))
-        mask = jnp.arange(extent, dtype=jnp.int64)[None, None, :] < c_loc[:, None, None]
+            v = jnp.pad(v_loc, ((0, 0),) * (v_loc.ndim - 1) + ((0, extent - ell),))
+        mask = (jnp.arange(extent, dtype=jnp.int64)[(None,) * (v_loc.ndim - 1) + (slice(None),)]
+                < c_loc[..., None, None])
         return jnp.where(mask, v, 0.0)
 
     return jax.jit(
@@ -909,8 +940,10 @@ def _select(k, W, entries, kind, index, recipe, *, real, eigh_plan, column_exten
             multiplet_tol=tol, real_rows=spectral_rows, max_rank=recipe.get("line_direction_cap"))
     width = min(logical_n, max(1, int(recipe["imaginary_width"])))
     return leading_response_directions(
-        k.negative_hermitian(stack), width, eigh_plan=eigh_plan, column_extent=column_extent,
-        multiplet_tol=tol, real_rows=spectral_rows)
+        stack, width, eigh_plan=eigh_plan, column_extent=column_extent,
+        multiplet_tol=tol, real_rows=spectral_rows,
+        herm_sign=-1.0, _herm_fallback=k.negative_hermitian,
+        min_extent=int(column_extent(width)))
 
 
 def is_face_stack(array):
@@ -1470,11 +1503,11 @@ def _round_partner_directions_many(pairs, cutoff, *, real, kernels, eigh_plan, c
             out.append((_times_zero(q), per_pair[e]))
             continue
         widths = tuple(sizes[s * count + e] for s in range(slots))
-        carrier = int(column_extent(max(widths)))
-        if carrier < int(part.shape[-1]):
-            part = _cut_columns(part.sharding, tuple(part.shape), carrier)(part)
-        if part.shape[-1] < q.shape[-1]:
-            part = _pad_columns(part.sharding, tuple(part.shape), int(q.shape[-1]))(part)
+        target = max(int(column_extent(max(widths))), int(q.shape[-1]))
+        if target < int(part.shape[-1]):
+            part = _cut_columns(part.sharding, target)(part)
+        elif target > int(part.shape[-1]):
+            part = _pad_columns(part.sharding, tuple(part.shape), target)(part)
         out.append((part, widths))
     return out
 
@@ -1486,7 +1519,7 @@ def _times_zero(a):
 
 
 @lru_cache(maxsize=None)
-def _cut_columns(sharding, shape, width):
+def _cut_columns(sharding, width):
     """The leading ``width`` columns of a stack (its zero tail dropped), on its own sharding."""
     def cut_cols(a):
         return a[..., :width]

@@ -42,6 +42,7 @@ _LIB_PATHS: Dict[str, str] = {}
 # XLA FFI handler symbols (plain C via XLA_FFI_DEFINE_HANDLER_SYMBOL), per leg.
 _CUDA_TARGET_SYMBOLS = {
     "lorrax_cusolvermp_eigh": "EighMpFfi",
+    "lorrax_cusolvermp_batched_eigh": "CusolverMpBatchedEighFfi",
     "lorrax_cusolvermp_batched_potrf": "CusolverMpBatchedPotrfFfi",
     "lorrax_cusolvermp_batched_potrs": "CusolverMpBatchedPotrsFfi",
     "lorrax_cusolvermp_batched_solve_lu_factors": "CusolverMpBatchedSolveLuFactorsFfi",
@@ -109,6 +110,7 @@ _ROCM_OWN_TARGET_SYMBOLS = {
     "lorrax_kdft_kfft_kminor": "KDftKfftKminorFfi",
     "lorrax_kdft_kconv_klead_unfold": "KDftKconvKleadUnfoldFfi",
     "lorrax_elpa_eigh": "ElpaEighFfi",
+    "lorrax_elpa_batched_eigh": "ElpaBatchedEighFfi",
     "lorrax_kdft_kfft_klead_unfold": "KDftKfftKleadUnfoldFfi",
     "lorrax_kdft_kconv_chi_unfold": "KDftKconvChiUnfoldFfi",
     "lorrax_kdft_kconv_chi_vertex": "KDftKconvChiVertexFfi",

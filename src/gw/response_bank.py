@@ -508,13 +508,35 @@ def _response_programs(mesh_xy, n, backend, route, pref, ordered, volume):
                         0.5 * congruence(h, b1 + _mm(b0, b0), _mm=_mm))
             return _fn
 
+        def _ordered_recurrence(h, x0, x1, x2, x3, _mm):
+            c0 = x0
+            c1 = x1 + _mm(x0, c0)
+            c2 = x2 + _mm(x0, c1) + _mm(x1, c0)
+            c3 = x3 + _mm(x0, c2) + _mm(x1, c1) + _mm(x2, c0)
+            return (0.5 * congruence(h, c0, _mm=_mm),
+                    0.5 * congruence(h, c1, _mm=_mm),
+                    0.5 * congruence(h, c2, _mm=_mm),
+                    0.5 * congruence(h, c3, _mm=_mm))
+
+        def _ordered_moments_body(_mm):
+            def _fn(h, a0, a1, o0, o1):
+                return _ordered_recurrence(
+                    h, congruence(h, o0, _mm=_mm), congruence(h, a0, _mm=_mm),
+                    congruence(h, o1, _mm=_mm), congruence(h, a1, _mm=_mm), _mm)
+            return _fn
+
+        def _ordered_moments_tail_body(_mm):
+            def _fn(h, x0, x1, o1, a1):
+                return _ordered_recurrence(
+                    h, x0, x1, congruence(h, o1, _mm=_mm), congruence(h, a1, _mm=_mm), _mm)
+            return _fn
+
         _nosolve_specs = {
             "slope": (lambda _mm: lambda h, wc, dchi_raw: derivative(wc + _mm(h, h), dchi_raw, _mm=_mm), 3, 1, (2,)),
             "moments": (_moments_body, 3, 2, (1, 2)),
+            "ordered_moments": (_ordered_moments_body, 5, 4, (1, 2, 3, 4)),
             "term": (lambda _mm: lambda h, chi: congruence(h, chi, _mm=_mm), 2, 1, (1,)),
-            "add_product": (lambda _mm: lambda c, x, y: c + _mm(x, y), 3, 1, ()),
-            "accumulate": (lambda _mm: lambda c, x, y: c + _mm(x, y), 3, 1, (0,)),
-            "half_term": (lambda _mm: lambda h, c: 0.5 * congruence(h, c, _mm=_mm), 2, 1, (1,)),
+            "ordered_moments_tail": (_ordered_moments_tail_body, 5, 4, (1, 2, 3, 4)),
         }
     else:
         _nosolve_specs = {
@@ -533,8 +555,11 @@ def _response_programs(mesh_xy, n, backend, route, pref, ordered, volume):
     if volume is not None:
         moments = None
     elif ordered:
-        moments = SimpleNamespace(**{
-            k: _face_nosolve(k) for k in ("term", "add_product", "accumulate", "half_term")})
+        moments = SimpleNamespace(
+            fused=_face_nosolve("ordered_moments"),
+            term=_face_nosolve("term"),
+            tail=_face_nosolve("ordered_moments_tail"),
+        )
     else:
         moments = _face_nosolve("moments")
 
@@ -558,10 +583,9 @@ def _response_programs(mesh_xy, n, backend, route, pref, ordered, volume):
         elif backend == "distributed" and volume is None:
             if ordered:
                 bound_moments = SimpleNamespace(
+                    fused=_LocalOrFaceProgram(key, "ordered_moments", "bank.dispatch.moment_dyson", ledger),
                     term=_LocalOrFaceProgram(key, "term", "bank.dispatch.moment_dyson", ledger),
-                    add_product=_LocalOrFaceProgram(key, "add_product", "bank.dispatch.moment_dyson", ledger),
-                    accumulate=_LocalOrFaceProgram(key, "accumulate", "bank.dispatch.moment_dyson", ledger),
-                    half_term=_LocalOrFaceProgram(key, "half_term", "bank.dispatch.moment_dyson", ledger),
+                    tail=_LocalOrFaceProgram(key, "ordered_moments_tail", "bank.dispatch.moment_dyson", ledger),
                 )
             else:
                 bound_moments = _LocalOrFaceProgram(key, "moments", "bank.dispatch.moment_dyson", ledger)
@@ -2579,25 +2603,19 @@ def _batch_totals(run, finish, split):
 
 
 def ordered_moments(steps, execute, h, a0, a1, o0, o1, *, support=None):
-    """M0..M3 of an ordered charge bank from its scaled totals, one step per dispatch
-    (``_response_programs``' ordered ``moments``). Every total is consumed: X_k is formed in
-    its total's face, C_k accumulates in a face of its own (X2 and X3 are read again; C4 in
-    X4's), and M_k in C_k's. At most X1..X3, C2, C3, the running C4 and one product's work
-    are live."""
-    xs = [execute(steps.term, (h, v), "moment_dyson") for v in (o0, a0, o1, a1)]
-    if support is not None:
-        # X0 and X1 are still bare and Coulomb-normalized here. The later
-        # physical Mj include the dressed recurrence and two more Coulomb roots.
-        support(xs[0], xs[1])
-    cs = [xs[0]]
-    for k in range(1, 4):
-        c = xs[k]
-        for i in range(k):
-            step = steps.add_product if i == 0 and k < 3 else steps.accumulate
-            c = execute(step, (c, xs[i], cs[k - i - 1]), "moment_dyson")
-        cs.append(c)
-    del xs, c
-    return tuple(execute(steps.half_term, (h, cs.pop(0)), "moment_dyson") for _ in range(4))
+    """M0..M3 of an ordered charge bank from its scaled totals.
+
+    Without a support callback (standard ordered GW), runs in ONE fused program
+    (1 XLA compile and 1 local-batch round-trip instead of 14 dispatches). With
+    ``support`` (``ordered_optical``), forms X0/X1 via ``steps.term``, records
+    their bare support norms, then runs the remaining recurrence and M0..M3 in
+    ``steps.tail``."""
+    if support is None:
+        return execute(steps.fused, (h, a0, a1, o0, o1), "moment_dyson")
+    x0 = execute(steps.term, (h, o0), "moment_dyson")
+    x1 = execute(steps.term, (h, a0), "moment_dyson")
+    support(x0, x1)
+    return execute(steps.tail, (h, x0, x1, o1, a1), "moment_dyson")
 
 
 def streamed_moment_totals(wfns, meta, *, mesh_xy, qids, width, execute, ordered, receipt, root,
@@ -4152,10 +4170,13 @@ class _RowWindow:
     def __init__(self, value, first):
         self.value, self.first = value, int(first)
 
+    def take(self, i, rows, *, conjugate=False):
+        return _MemberRows(self.value, 0).take(i, np.asarray(rows) - self.first, conjugate=conjugate)
+
     def __getitem__(self, key):
         i, rows = key
         # The cached gather program, not eager indexing (several dispatches per take).
-        return _MemberRows(self.value, 0)[i, np.asarray(rows) - self.first]
+        return self.take(i, rows)
 
 
 class _MemberRows:
@@ -4164,18 +4185,22 @@ class _MemberRows:
     def __init__(self, carry, first):
         self.carry, self.first = carry, int(first)
 
-    def __getitem__(self, key):
-        i, rows = key
+    def take(self, i, rows, *, conjugate=False):
         sharding = getattr(self.carry, "sharding", None)
         if not isinstance(sharding, NamedSharding):
-            return _member_rows(self.carry, self.first + int(i), np.asarray(rows))
+            return _member_rows(self.carry, self.first + int(i), np.asarray(rows), np.bool_(bool(conjugate)))
         # The member index and its rows repeat across groups: placed once per
-        # distinct value instead of two host transfers on every take.
+        # distinct value instead of host transfers on every take.
         from common.collectives import device_put_process_local_cached
         rep = NamedSharding(sharding.mesh, P())
         return _member_rows(self.carry,
                             device_put_process_local_cached(np.int64(self.first + int(i)), rep),
-                            device_put_process_local_cached(np.asarray(rows), rep))
+                            device_put_process_local_cached(np.asarray(rows), rep),
+                            device_put_process_local_cached(np.bool_(bool(conjugate)), rep))
+
+    def __getitem__(self, key):
+        i, rows = key
+        return self.take(i, rows)
 
 
 def _parent_row(value, i, mesh_xy):
@@ -4190,10 +4215,57 @@ def _parent_row_program(value, i):
     return jax.lax.dynamic_slice_in_dim(value, i, 1, axis=0)
 
 
+@lru_cache(maxsize=32)
+def _q_span_slice_program(width: int):
+    """Dynamic axis-0 slice of fixed ``width`` (1 compile for all q0 offsets)."""
+    def _slice(a, q0):
+        return jax.lax.dynamic_slice_in_dim(a, q0, width, axis=0)
+    return jax.jit(_slice)
+
+
+def _q_span_slice(a, q0: int, q1: int, mesh_xy):
+    from common.collectives import device_put_process_local_cached
+    return _q_span_slice_program(int(q1 - q0))(
+        a, device_put_process_local_cached(np.int32(q0), NamedSharding(mesh_xy, P())))
+
+
 @jax.jit
-def _member_rows(carry, i, rows):
-    """One program per carry shape and row count; eager indexing is several."""
-    return carry[i, rows]
+def _conj_array(a):
+    return jnp.conj(a)
+
+
+@jax.jit
+def _shift_by_constant_program(a, c, sign):
+    return a + sign * c
+
+
+def _shift_by_constant(a, c, sign: float, mesh_xy):
+    from common.collectives import device_put_process_local_cached
+    return _shift_by_constant_program(
+        a, c, device_put_process_local_cached(np.float64(sign), NamedSharding(mesh_xy, P())))
+
+
+@jax.jit
+def _expand_sample_axis(a):
+    return a[:, None]
+
+
+@jax.jit
+def _squeeze_sample_axis(a):
+    return jnp.squeeze(a, axis=1)
+
+
+@jax.jit
+def _take_axis0(a, rows, do_conj):
+    out = a[rows]
+    return jnp.where(do_conj, jnp.conj(out), out)
+
+
+@jax.jit
+def _member_rows(carry, i, rows, do_conj):
+    """One program per carry shape and row count, with optional fused conjugate."""
+    out = carry[i, rows]
+    return jnp.where(do_conj, jnp.conj(out), out)
 
 
 class _MemberPair:
@@ -4204,13 +4276,23 @@ class _MemberPair:
         self._q_rows = np.asarray(q_rows)
         self._pair = (view[0, self._q_rows], view[1, self._q_rows])
 
-    def __getitem__(self, key):
-        i, rows = key
+    def take(self, i, rows, *, conjugate=False):
         arr = self._pair[int(i)]
         rows_arr = np.asarray(rows)
         if np.array_equal(rows_arr, self._q_rows):
-            return arr
-        return arr[rows_arr]
+            return _conj_array(arr) if conjugate else arr
+        sharding = getattr(arr, "sharding", None)
+        if isinstance(sharding, NamedSharding):
+            from common.collectives import device_put_process_local_cached
+            rep = NamedSharding(sharding.mesh, P())
+            return _take_axis0(arr,
+                               device_put_process_local_cached(rows_arr, rep),
+                               device_put_process_local_cached(np.bool_(bool(conjugate)), rep))
+        return _take_axis0(arr, rows_arr, np.bool_(bool(conjugate)))
+
+    def __getitem__(self, key):
+        i, rows = key
+        return self.take(i, rows)
 
 
 def _member_block(carry, first, mesh_xy):
@@ -4742,21 +4824,23 @@ def produce_sample_bank(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_i
         selected = (partner_qids if partner and not mirrored else qids)[q0:q1]
         rows = np.asarray([row_index[int(q)] for q in selected])
 
-        def chi_rows(fields):
+        def chi_rows(fields, *, conjugate=False):
             """The rows of each field (0 χ, 1 dχ/ds), every field through one mirror call."""
+            view = raw if hasattr(raw, "take") else _MemberRows(raw, 0)
             if not mirrored:
-                return tuple(raw[i, rows] for i in fields)
+                return tuple(view.take(i, rows, conjugate=conjugate) for i in fields)
             # The partner rows are formed in parent tiles (runtime.tiles): one
             # tile's unfold transients beside the collected stacks.
             from runtime.tiles import tile_units
             step = tile_units(MIRROR_TILE_STACKS * len(fields) * face_bytes, len(rows))
-            parts = [mirror(tuple(raw[i, rows[a:a+step]] for i in fields), q0+a,
+            parts = [mirror(tuple(view.take(i, rows[a:a+step]) for i in fields), q0+a,
                             q0+min(a+step, len(rows))) for a in range(0, len(rows), step)]
-            return parts[0] if len(parts) == 1 else tuple(
+            out = parts[0] if len(parts) == 1 else tuple(
                 jnp.concatenate(column, axis=0) for column in zip(*parts))
+            return tuple(_conj_array(x) for x in out) if conjugate else out
         span = (int(q0), int(q1))
         # The whole span solves on the held roots; a slice would be one more face per parent.
-        h = roots if span == (0, len(qids)) else roots[q0:q1]
+        h = roots if span == (0, len(qids)) else _q_span_slice(roots, q0, q1, mesh_xy)
         if constant is None:
             constant = read_constant(span, bank_handle)
         head_update = None
@@ -4776,13 +4860,9 @@ def produce_sample_bank(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_i
         rows_stage, _ = _reserve(meta, "sample_rows", 0, (fields + bool(partner)) * len(rows) * face_bytes,
                                  book=False)
         ledger.live_stages = live_rows + (rows_stage,)
-        chi, *chi_value = chi_rows((1, 0) if need_value else (1,))
-        if partner:
-            chi = jnp.conj(chi)
+        chi, *chi_value = chi_rows((1, 0) if need_value else (1,), conjugate=bool(partner))
         if need_value:
             chi_value, = chi_value
-            if partner:
-                chi_value = jnp.conj(chi_value)
         # The Dyson programs consume their χ rows (donated); the debug census reads them after.
         census_chi = chi_value + 0 if need_value and ordered and tr_odd_census and not partner else None
         if need_value and dyson.pair(layout) is not None:
@@ -4796,17 +4876,17 @@ def produce_sample_bank(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_i
                 value = execute(dyson.value, (h,chi_value)+(() if vertex is None else (contact,)),
                                 "sample_dyson")
                 if vertex is not None:          # charge: constant 0 (no copy of Wc)
-                    value = value - constant
+                    value = _shift_by_constant(value, constant, -1.0, mesh_xy)
             else:
                 io_started = time.monotonic()
                 saved = read_tangential_bank(bank_handle, span, meta=meta, header=header,
                     sample_span=(sample,sample+1), fields=("Wc",))
                 receipt["seconds"]["io"] = receipt["seconds"].get("io",0.)+time.monotonic()-io_started
-                value = saved["Wc"][:,0]
+                value = _squeeze_sample_axis(saved["Wc"])
                 del saved
                 if head_update is not None:
                     value = gamma_add(value, -head_update)
-            w = value if vertex is None else value+constant
+            w = value if vertex is None else _shift_by_constant(value, constant, 1.0, mesh_xy)
             slope = execute(solve_slope, (h, w, chi), "sample_slope")
             del w
         del chi
@@ -5054,9 +5134,11 @@ def produce_sample_bank(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_i
                             del rows
                             io_started = time.monotonic()
                             if need_slope:
-                                write(q_span=span, sample_span=(sample,sample+1), dWc_ds=slope[:,None])
+                                write(q_span=span, sample_span=(sample,sample+1),
+                                      dWc_ds=_expand_sample_axis(slope))
                             if need_value:
-                                write(q_span=span, sample_span=(sample,sample+1), Wc=value[:,None])
+                                write(q_span=span, sample_span=(sample,sample+1),
+                                      Wc=_expand_sample_axis(value))
                             receipt["seconds"]["io"] = receipt["seconds"].get("io",0.)+time.monotonic()-io_started
                             del value, slope
                 receipt["batches"].append(dict(sample=sample, group=members))
