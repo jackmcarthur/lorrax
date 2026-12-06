@@ -155,10 +155,13 @@ class _LocalDysonVariant:
 
 
 def _local_batch_dyson_ws(mesh_xy, n: int, nb: int, dtype) -> int:
-    """Analytic per-rank bytes for one rank-local whole-parent Dyson / slope / moment batch."""
-    ranks = max(1, int(mesh_xy.size))
-    share = -(-int(nb) // ranks)
-    return int(share * _WHOLE_PARENT_MATRICES * int(np.dtype(dtype).itemsize) * int(n) * int(n))
+    """Analytic per-rank bytes for one 1-round rank-local Dyson / slope / moment batch.
+
+    Staged in rounds of at most ``P`` parents (1 whole matrix/rank/round), so
+    working memory is independent of ``ceil(nb / P)`` when ``nb > P``.
+    """
+    del mesh_xy, nb
+    return int(_WHOLE_PARENT_MATRICES * int(np.dtype(dtype).itemsize) * int(n) * int(n))
 
 
 class _RoutedProgramMixin:
@@ -246,9 +249,15 @@ class _Decided(_RoutedProgramMixin):
         ws_local = _local_batch_dyson_ws(mesh, n, nb, x.dtype)
         use_local_batch = False
         reason = f"lu={dec[0]} rounds={dec[2]}"
-        if backend == "distributed" and (int(n) % px == 0 and int(n) % py == 0) and lu.backend == "one_device" and dec[2] == 1:
+        if backend == "distributed" and (int(n) % px == 0 and int(n) % py == 0) and lu.backend == "one_device":
             use_local_batch, reason = lu.admits_local_batch(
-                ws_local, nb=nb, n=n, dtype=x.dtype, room=room)
+                ws_local, nb=min(nb, px * py), n=n, dtype=x.dtype, room=room)
+        q_chunk = nb
+        if not use_local_batch and nb > 1:
+            from .w_isdf import dyson_q_chunk
+            q_chunk = dyson_q_chunk(n, nb, px * py, allocator_room=room)
+            if q_chunk < nb:
+                reason = f"{reason} q_chunk={q_chunk}/{nb}"
         Plan.record_routing_decision(
             stage="bank.dispatch.sample_dyson", op=self.name, shape=f"({nb}, {n}, {n}) {x.dtype}",
             workspace_bytes=ws_local, room_bytes=room,
@@ -256,14 +265,20 @@ class _Decided(_RoutedProgramMixin):
             reason=reason, platform=mesh_platform(mesh),
         )
         signature = tuple((tuple(a.shape), str(a.dtype)) for a in args)
-        route_key = ("local_batch", dec) if use_local_batch else dec
+        if use_local_batch:
+            route_key = ("local_batch", dec)
+        elif q_chunk < nb:
+            route_key = ("q_chunk", q_chunk, dec)
+        else:
+            route_key = dec
         key = (self.builder, self.name, signature, route_key)
         if key not in _VARIANTS:
             builder = _response_programs(*self.builder)
             if use_local_batch:
                 program = _LocalDysonVariant(builder.program_for_local(self.name), lu=lu)
             else:
-                program = builder.program_for(self.name, lu.batched)
+                program = builder.program_for(
+                    self.name, lu.batched, q_chunk=q_chunk if q_chunk < nb else None)
                 program.lu = lu
             _VARIANTS[key] = program
         program = _VARIANTS[key]
@@ -303,13 +318,106 @@ def _response_programs(mesh_xy, n, backend, route, pref, ordered, volume):
     face = NamedSharding(mesh_xy, P(None, "x", "y"))
     key = (mesh_xy, n, backend, route, pref, ordered, volume)
 
+    ranks = int(mesh_xy.size)
+
+    def _local_staged(fn, *, resident=(), layout="face"):
+        """1-round local-batch staging: at most P parents (1 matrix/rank) live per round."""
+        if resident:
+            def _per_row(*local_ops):
+                local_b = max(int(a.shape[0]) for a in local_ops)
+                if local_b <= 1:
+                    return fn(*local_ops)
+
+                def _step(_, i):
+                    row_ops = tuple(a if int(a.shape[0]) == 1
+                                    else jax.lax.dynamic_slice_in_dim(a, i, 1, axis=0)
+                                    for a in local_ops)
+                    return None, fn(*row_ops)
+
+                _, stacked = jax.lax.scan(_step, None, jnp.arange(local_b, dtype=jnp.int32), unroll=1)
+                return jax.tree.map(lambda a: a.reshape((local_b,) + a.shape[2:]), stacked)
+
+            return local_batch(_per_row, mesh_xy, resident=resident, out_layout=layout)
+
+        one_round = local_batch(fn, mesh_xy, out_layout=layout)
+        if layout != "face":
+            return one_round
+
+        @jax.jit
+        def _staged(*operands):
+            nb = max(int(a.shape[0]) for a in operands)
+            if nb <= ranks:
+                return one_round(*operands)
+            n_full, rem = divmod(nb, ranks)
+            sample = tuple(a if int(a.shape[0]) == 1 else a[:ranks] for a in operands)
+            out_shapes = jax.eval_shape(one_round, *sample)
+            accs = jax.tree.map(
+                lambda s: jax.lax.with_sharding_constraint(
+                    jnp.zeros((nb,) + s.shape[1:], s.dtype), face),
+                out_shapes)
+
+            def _round(r, cur):
+                s = r * ranks
+                sl = tuple(a if int(a.shape[0]) == 1
+                           else jax.lax.dynamic_slice_in_dim(a, s, ranks, axis=0)
+                           for a in operands)
+                part = one_round(*sl)
+                return jax.tree.map(
+                    lambda dst, src: jax.lax.dynamic_update_slice_in_dim(dst, src, s, axis=0),
+                    cur, part)
+
+            accs = jax.lax.fori_loop(0, n_full, _round, accs)
+            if rem > 0:
+                accs, *ops_tail = jax.lax.optimization_barrier((accs, *operands))
+                tail = tuple(a if int(a.shape[0]) == 1 else a[n_full * ranks:] for a in ops_tail)
+                tail_part = one_round(*tail)
+                accs = jax.tree.map(
+                    lambda dst, src: dst.at[n_full * ranks:].set(src), accs, tail_part)
+            return accs
+
+        return _staged
+
+    def _chunked_face_body(fn, q_chunk: int, outputs: int, donate: tuple):
+        """Chunk a distributed-face solve body along axis 0 so only ``q_chunk`` parents live at once."""
+        def _wrapped(*args):
+            nb = max(int(a.shape[0]) for a in args)
+            if nb <= q_chunk:
+                return fn(*args)
+            if outputs == 1 and donate == (1,) and int(args[1].shape[0]) == nb:
+                acc = args[1]
+                for q0 in range(0, nb, q_chunk):
+                    q1 = min(q0 + q_chunk, nb)
+                    if q0:
+                        acc, *others = jax.lax.optimization_barrier((acc, args[0], *args[2:]))
+                        a0, rest = others[0], others[1:]
+                    else:
+                        a0, rest = args[0], args[2:]
+                    sl = (a0 if int(a0.shape[0]) == 1 else a0[q0:q1],
+                          acc[q0:q1],
+                          *(a if int(a.shape[0]) == 1 else a[q0:q1] for a in rest))
+                    acc = acc.at[q0:q1].set(fn(*sl))
+                return acc
+            zeros = lambda: jax.lax.with_sharding_constraint(
+                jnp.zeros((nb, n, n), args[0].dtype), face)
+            accs = zeros() if outputs == 1 else tuple(zeros() for _ in range(outputs))
+            cur_args = args
+            for q0 in range(0, nb, q_chunk):
+                q1 = min(q0 + q_chunk, nb)
+                if q0:
+                    accs, *cur_args = jax.lax.optimization_barrier((accs, *cur_args))
+                sl = tuple(a if int(a.shape[0]) == 1 else a[q0:q1] for a in cur_args)
+                part = fn(*sl)
+                accs = jax.tree.map(lambda dst, src: dst.at[q0:q1].set(src), accs, part)
+            return accs
+        return _wrapped
+
     def program(inputs, outputs=1, resident=(), layout="face", donate=()):
         # ``donate``: operands the bank hands over (fresh χ rows and moment totals, read by no
         # one after the call), so their faces hold the temporaries and outputs. The bank runs
         # the whole-chain program (``_compiled``: ``call.lower``), the arguments' last reader.
         def wrap(fn):
             if backend == "off":
-                return local_batch(fn, mesh_xy, resident=resident, out_layout=layout)
+                return _local_staged(fn, resident=resident, layout=layout)
             # The checked LU solves return their status: no host callback.
             return checked_program(fn, mesh_xy, face if outputs == 1 else (face,) * outputs,
                                    in_shardings=(face,) * inputs, donate_argnums=donate)
@@ -377,13 +485,15 @@ def _response_programs(mesh_xy, n, backend, route, pref, ordered, volume):
                 "pair:face": (photon_pair, 5, 2, (), "face", ()),
                 "moments": (photon_moments, 6, 5, (), "face", ())}
 
-    def program_for(name, solve):
+    def program_for(name, solve, q_chunk=None):
         body, inputs, outputs, resident, layout, donate = bodies(solve)[name]
+        if q_chunk is not None and backend != "off":
+            body = _chunked_face_body(body, int(q_chunk), outputs, donate)
         return program(inputs, outputs, resident, layout, donate)(body)
 
     def program_for_local(name):
         body, _inputs, _outputs, _resident, layout, _donate = bodies(jnp.linalg.solve, _mm=mm_local)[name]
-        return local_batch(body, mesh_xy, resident=(), out_layout=layout)
+        return _local_staged(body, resident=(), layout=layout)
 
     local = ({name: program_for(name, jnp.linalg.solve) for name in bodies(jnp.linalg.solve)}
              if backend == "off" else None)
@@ -430,7 +540,7 @@ def _response_programs(mesh_xy, n, backend, route, pref, ordered, volume):
 
     def nosolve_for(name, use_local: bool):
         if use_local:
-            return _LocalDysonVariant(local_batch(_nosolve_specs[name][0](mm_local), mesh_xy, out_layout="face"))
+            return _LocalDysonVariant(_local_staged(_nosolve_specs[name][0](mm_local), layout="face"))
         return _face_nosolve(name)
 
     def bind(ledger):
@@ -1878,23 +1988,6 @@ def _coulomb_algebra_cached(mesh_xy, n_packed, n_logical, layout, room=None):
         tol = float(n_logical * np.finfo(np.float64).eps)
         check_tol = max(1.0e-7, 1.0e3 * float(n_packed) * float(np.finfo(np.float64).eps))
 
-        def _local_one(v_mat):
-            lam, vec = eigh_local(v_mat)
-            scale = jnp.max(jnp.abs(lam))
-            supported = lam > tol * scale
-            root = jnp.sqrt(jnp.where(supported, lam, 0.0))
-            inv = jnp.where(supported, 1.0 / jnp.where(supported, root, 1.0), 0.0)
-            vh = jnp.conj(vec.T)
-            h = (vec * root[None, :]) @ vh
-            hi = (vec * inv[None, :]) @ vh
-            recon = (vec * lam[None, :]) @ vh
-            v_norm = jnp.linalg.norm(v_mat)
-            err = jnp.linalg.norm(v_mat - recon) / jnp.maximum(v_norm, jnp.finfo(np.float64).tiny)
-            finite = jnp.all(jnp.isfinite(lam)) & jnp.all(jnp.isfinite(h)) & jnp.all(jnp.isfinite(hi))
-            bad_solve = (~finite) | ((v_norm > 0.0) & (err > check_tol))
-            neg = jnp.any(lam < -tol * scale)
-            return h, hi, neg, jnp.sum(supported, dtype=jnp.int64), bad_solve
-
         @partial(jax.jit, in_shardings=(face,),
                  out_shardings=((face, face, rep, rep), rep))
         def _local_sqrt_v(value):
@@ -1915,7 +2008,26 @@ def _coulomb_algebra_cached(mesh_xy, n_packed, n_logical, layout, room=None):
                 r = jax.lax.axis_index("x") * py + jax.lax.axis_index("y")
                 real = (r * local_b + jnp.arange(local_b)) < nb
                 v_loc = jnp.where(real[:, None, None], v_loc, 0.0)
-                h_loc, hi_loc, neg_loc, rank_loc, fail_loc = jax.vmap(_local_one)(v_loc)
+                # Direct batched eigh_local on (local_b, n, n): avoids vmap broadcasting
+                # RocsolverBatchedEighFfi's 1D workspace arena and runs a true batched solve.
+                lam, vec = eigh_local(v_loc)
+                scale = jnp.max(jnp.abs(lam), axis=-1, keepdims=True)
+                supported = lam > tol * scale
+                root = jnp.sqrt(jnp.where(supported, lam, 0.0))
+                inv = jnp.where(supported, 1.0 / jnp.where(supported, root, 1.0), 0.0)
+                vh = jnp.conj(jnp.swapaxes(vec, -1, -2))
+                h_loc = (vec * root[:, None, :]) @ vh
+                hi_loc = (vec * inv[:, None, :]) @ vh
+                recon = (vec * lam[:, None, :]) @ vh
+                v_norm = jnp.linalg.norm(v_loc, axis=(-2, -1))
+                err = jnp.linalg.norm(v_loc - recon, axis=(-2, -1)) / jnp.maximum(
+                    v_norm, jnp.finfo(np.float64).tiny)
+                finite = (jnp.all(jnp.isfinite(lam), axis=-1)
+                          & jnp.all(jnp.isfinite(h_loc), axis=(-2, -1))
+                          & jnp.all(jnp.isfinite(hi_loc), axis=(-2, -1)))
+                fail_loc = (~finite) | ((v_norm > 0.0) & (err > check_tol))
+                neg_loc = jnp.any(lam < -tol * scale, axis=-1)
+                rank_loc = jnp.sum(supported, axis=-1, dtype=jnp.int64)
                 neg_any = jnp.any(jnp.where(real, neg_loc, False))
                 fail_any = jnp.any(jnp.where(real, fail_loc, False))
                 if world > 1:

@@ -1801,16 +1801,47 @@ def dyson_sym_pair(h, chi_raw, dchi_raw, *, n: int, pref, mm, solve, eye=None):
     return wc, mm(mm(w, pref * dchi_raw), w)
 
 
+def dyson_q_chunk(n: int, stack: int, ranks: int, budget: float | None = None,
+                  *, contexts: float = 0.0, allocator_room: float | None = None) -> int:
+    """Automatic q-chunk width ``c`` in ``[1, stack]`` for distributed-face Dyson.
+
+    Full-stack distributed Dyson materializes ``6 * stack * M`` face bytes
+    (``V, chi, A, B, A_T, B_T``).  Whenever that fits within 40% of available
+    room, run the full stack in one pass (``c == stack``).  Otherwise shrink
+    ``c`` (down to ``1``) so resident ``V + W_acc`` (``2 * stack * M``) plus
+    one chunk's working tiles (``6 * c * M``) stay within 40% of pool budget
+    and chunk working tiles stay within 40% of ``allocator_room`` when given.
+    """
+    stack = max(1, int(stack))
+    if stack == 1 or (budget is None and allocator_room is None):
+        return stack
+    tile = 16.0 * int(n) * int(n) / max(1, int(ranks))
+    c = stack
+    if budget is not None:
+        comfort = 0.40 * max(0.0, float(budget) - float(contexts))
+        if 6.0 * stack * tile > comfort:
+            extra = max(0.0, comfort - 2.0 * stack * tile)
+            c = min(c, max(1, int(extra // max(1.0, 6.0 * tile))))
+    if allocator_room is not None:
+        comfort_alloc = 0.40 * max(0.0, float(allocator_room))
+        if 4.0 * stack * tile > comfort_alloc:
+            c = min(c, max(1, int(comfort_alloc // max(1.0, 6.0 * tile))))
+    return max(1, min(stack, int(c)))
+
+
 def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
                     mode: str, distrib_la_batched_route: str = "auto",
-                    room: int | None = None):
+                    room: int | None = None, q_chunk: int | None = None):
     """Unified W = (I - pref·V·χ)⁻¹ V solve on ``P(None,'x','y')`` via ``distrib_la``.
 
-    ``mode='local'`` runs one volume-preserving face↔batch ``all_to_all`` via
+    ``mode='local'`` runs 1-round face↔batch ``all_to_all`` staging (rounds of at
+    most ``P`` parents = 1 whole matrix/rank/round when ``Q > P``) via
     :func:`distrib_la.local_batch` + :func:`distrib_la.solve_local`; ``mode='distributed'``
-    builds ``A = I - pref·V·χ`` via one batched :func:`distrib_la.panel_matmul` and solves
-    via :func:`distrib_la.plan` (``solve_lu``, ``batched_route``).  Donates ``chi_flat``;
-    never mutates ``V_flat``.  See docs/theory/bispinor-gw.md#dyson.
+    builds ``A = I - pref·V·χ`` via :func:`distrib_la.panel_matmul` and solves via
+    :func:`distrib_la.plan` (``solve_lu``, ``batched_route``), automatically chunking
+    the ``q`` axis to ``q_chunk`` parents at a time when stacking all ``Q`` exceeds
+    comfortable room.  Donates ``chi_flat``; never mutates ``V_flat``.
+    See docs/theory/bispinor-gw.md#dyson.
     """
     n_ext = int(n_rmu)
     n_log = int(n_rmu_logical)
@@ -1823,7 +1854,8 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
         r = int(room)
         room_key = r if r < (1 << 28) else (r >> 28) << 28
     route_key = str(distrib_la_batched_route) if mode == "distributed" else ""
-    cache_key = (mode, _mesh_key(mesh_xy), int(nq), n_ext, n_log, route_key, room_key)
+    qc_key = None if (mode != "distributed" or q_chunk is None) else max(1, int(q_chunk))
+    cache_key = (mode, _mesh_key(mesh_xy), int(nq), n_ext, n_log, route_key, room_key, qc_key)
     hit = _w_solve_cache.get(cache_key)
     if hit is not None:
         return hit
@@ -1840,10 +1872,30 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
                 n_log, (V_b, chi_b), pad_axes=(-2, -1))
 
         _run = local_batch(_local_dyson, mesh_xy, out_layout="face")
+        ranks = int(mesh_xy.size)
 
         @partial(jax.jit, donate_argnums=(1,), out_shardings=nat)
         def _solve(V_flat: jax.Array, chi_flat: jax.Array, pref: jax.Array) -> jax.Array:
-            return _run(V_flat, pref * chi_flat)
+            nb = int(V_flat.shape[0])
+            if nb <= ranks:
+                return _run(V_flat, pref * chi_flat)
+            # 1-round staging: at most P parents (1 whole matrix/rank) live per round.
+            n_full, rem = divmod(nb, ranks)
+            W_acc = chi_flat
+
+            def _round(r, acc):
+                s = r * ranks
+                V_r = jax.lax.dynamic_slice_in_dim(V_flat, s, ranks, axis=0)
+                chi_r = jax.lax.dynamic_slice_in_dim(acc, s, ranks, axis=0)
+                W_r = _run(V_r, pref * chi_r)
+                return jax.lax.dynamic_update_slice_in_dim(acc, W_r, s, axis=0)
+
+            W_acc = jax.lax.fori_loop(0, n_full, _round, W_acc)
+            if rem > 0:
+                W_acc, V_flat = jax.lax.optimization_barrier((W_acc, V_flat))
+                W_tail = _run(V_flat[n_full * ranks:], pref * W_acc[n_full * ranks:])
+                W_acc = W_acc.at[n_full * ranks:].set(W_tail)
+            return W_acc
 
         _w_solve_cache[cache_key] = _solve
         return _solve
@@ -1884,19 +1936,65 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
             j0 + jnp.arange(n_ext // py)[None, :]).astype(prod.dtype)
         return eye_tile[None, :, :] - prod
 
-    @partial(jax.jit, donate_argnums=(1,), out_shardings=(nat, nat))
-    def _prepare_ab(V_flat, chi_flat, pref):
-        V_m = _mask_face(V_flat)
-        chi_m = _mask_face(pref * chi_flat)
-        panel_cap = max(tile_bytes, min(int(V_flat.shape[0]) * tile_bytes, 256 << 20))
+    def _ab_from_slices(V_c, chi_c, pref, width):
+        V_m = _mask_face(V_c)
+        chi_m = _mask_face(pref * chi_c)
+        panel_cap = max(tile_bytes, min(int(width) * tile_bytes, 256 << 20))
         prod = panel_matmul(V_m, chi_m, mesh=mesh_xy, panel_bytes=panel_cap)
         # Fresh RHS buffer (never alias caller's V_flat — p.batched donates A & B).
         B = jnp.copy(V_m) if n_log == n_ext else V_m
         return _identity_minus(prod), B
 
+    @partial(jax.jit, donate_argnums=(1,), out_shardings=(nat, nat))
+    def _prepare_ab(V_flat, chi_flat, pref):
+        return _ab_from_slices(V_flat, chi_flat, pref, int(V_flat.shape[0]))
+
+    chunk_prep_cache: dict = {}
+    chunk_write_cache: dict = {}
+
+    def _chunk_prep(width: int):
+        fn = chunk_prep_cache.get(width)
+        if fn is None:
+            @partial(jax.jit, out_shardings=(nat, nat))
+            def _prep(V_all, W_all, pref, q0):
+                V_c = jax.lax.dynamic_slice_in_dim(V_all, q0, width, axis=0)
+                chi_c = jax.lax.dynamic_slice_in_dim(W_all, q0, width, axis=0)
+                return _ab_from_slices(V_c, chi_c, pref, width)
+            fn = chunk_prep_cache[width] = _prep
+        return fn
+
+    def _chunk_write(width: int):
+        fn = chunk_write_cache.get(width)
+        if fn is None:
+            @partial(jax.jit, donate_argnums=(0,), out_shardings=nat)
+            def _write(W_all, W_c, q0):
+                return jax.lax.dynamic_update_slice_in_dim(W_all, W_c, q0, axis=0)
+            fn = chunk_write_cache[width] = _write
+        return fn
+
     def _solve_dist(V_flat: jax.Array, chi_flat: jax.Array, pref: jax.Array) -> jax.Array:
-        A, B = _prepare_ab(V_flat, chi_flat, pref)
-        return p.batched(A, B)
+        nb = int(V_flat.shape[0])
+        if qc_key is not None:
+            eff_qc = min(nb, qc_key)
+        elif room_key is not None:
+            eff_qc = dyson_q_chunk(n_ext, nb, px * py, allocator_room=room_key)
+        else:
+            eff_qc = nb
+        if eff_qc >= nb:
+            A, B = _prepare_ab(V_flat, chi_flat, pref)
+            return p.batched(A, B)
+        # q-chunked distributed Dyson: materialize only eff_qc parents in (A, B, A_T, B_T)
+        # simultaneously and update donated chi_flat in place into W.
+        W_acc = chi_flat
+        for q0 in range(0, nb, eff_qc):
+            w = min(eff_qc, nb - q0)
+            q0_i = jnp.int32(q0)
+            A_c, B_c = _chunk_prep(w)(V_flat, W_acc, pref, q0_i)
+            W_c = p.batched(A_c, B_c)
+            del A_c, B_c
+            W_acc = _chunk_write(w)(W_acc, W_c, q0_i)
+            del W_c
+        return W_acc
 
     _w_solve_cache[cache_key] = _solve_dist
     return _solve_dist
@@ -1959,36 +2057,36 @@ def _w_solve_pref_scalar(meta) -> float:
         * float(nspinor_wfnfile))
 
 
-def dyson_route_prices(n, stack, ranks, contexts, lu_workspace=None):
+def dyson_route_prices(n, stack, ranks, contexts, lu_workspace=None, *, q_chunk=None):
     """``(local, distributed)`` :class:`lxkit.memory.Price` of the W Dyson solve of
     ``stack`` q parents at side ``n`` on ``ranks`` devices (:func:`_dyson_route`'s
     admission, and ``gw.stage_inventory``'s).  ``contexts``: the providers'
     contexts the distributed route opens (``lxkit.memory.contexts()``);
     ``lu_workspace``: its provider's solve workspace outside XLA
-    (:func:`dyson_lu_workspace`).
+    (:func:`dyson_lu_workspace`); ``q_chunk``: the distributed route's q-chunk
+    width (default ``stack``, full batch; ``< stack`` from :func:`dyson_q_chunk`).
 
-    The distributed route (:func:`_get_w_solve_fn_distributed`) peaks at the larger of
-    its two phases.  The solve holds V, the scaled χ, A and the zero-padded copy B of V,
-    and cuSOLVERMp's jit (``distrib_la._cusolvermp.batched_distributed_solve_lu``) forms
-    their transposed, padded tiles A_T and B_T before its in-place FFI, so 6 face stacks
-    beside the vendor workspace.  The A-build before it holds V, χ and A, plus one q
-    block's slices, masked copies and product (6 face tiles a q).  Measured on 2x2 at
-    the 60k P = 36 tile (n 20004, 2 q, 10002 a rank, mempool high-water): build 18.50 GB
-    (priced 19.21), relabeled LU 19.66 (6 stacks 19.21 + vendor 0.45), one tile 49.99
-    (19.21 + 32.01)."""
+    Local stages in rounds of at most ``P`` parents (1 whole matrix/rank/round =
+    ``5·16·n²`` beside the face stacks).  Distributed peaks at the larger of its
+    two phases: resident ``V + W_acc`` (``2·stack`` tiles) plus ``A, B, A_T, B_T``
+    for ``q_chunk`` parents (``4·q_chunk`` tiles, reducing to ``6·stack`` when
+    ``q_chunk == stack``) beside the vendor workspace, or the A-build phase
+    (``(2·stack + q_chunk + 6·qb)`` tiles)."""
     from lxkit import memory
     n2 = 16.0 * n * n
     stack = int(stack)
     local_price = memory.Price(operands=memory.Term(
-        spread=3 * stack * n2, grid=lambda p: n2 * (3 * -(-stack // p) + 2),
-        source="V, chi, W faces + whole for ceil(stack/P) parents + one LU pair"), ranks=ranks)
+        spread=3 * stack * n2, grid=lambda p: 5 * n2,
+        source="V, chi, W faces + 1-round whole parent (3) + one LU pair (2)"), ranks=ranks)
     tile = n2 / int(ranks)
-    qb = max(1, min(stack, (128 << 20) // max(1, int(tile))))
+    qc = stack if q_chunk is None else max(1, min(stack, int(q_chunk)))
+    qb = max(1, min(qc, (128 << 20) // max(1, int(tile))))
     ws = lu_workspace or memory.Term()
-    build_over = max(0.0, (3 * stack + 6 * qb) * tile - 6 * stack * tile - ws.at(int(ranks)))
+    lu_tiles = 2 * stack + 4 * qc
+    build_over = max(0.0, (2 * stack + qc + 6 * qb) * tile - lu_tiles * tile - ws.at(int(ranks)))
     mesh_price = memory.Price(operands=memory.Term(
-        spread=6 * stack * n2,
-        source="V, chi, A, B faces + the LU jit's transposed A_T, B_T (6 stacks)"),
+        spread=lu_tiles * n2,
+        source=(f"V, chi faces + A, B, A_T, B_T for q_chunk={qc}/{stack} ({lu_tiles} tiles)")),
         xla=memory.Term(build_over, source=f"A-build q block ({qb} q, 6 tiles a q) beyond the LU"),
         vendor=ws, outside=contexts, ranks=ranks)
     return local_price, mesh_price
@@ -2017,15 +2115,17 @@ def dyson_contexts(platform="CUDA"):
     return memory.contexts(layouts=2 if platform == "CUDA" else 1)
 
 
-def dyson_room(n, stack, ranks, budget, contexts=0.0, allocator_room=None):
+def dyson_room(n, stack, ranks, budget, contexts=0.0, allocator_room=None, *, q_chunk=None):
     """The distributed W Dyson plan's room per rank beside what its solve holds and its provider
     contexts (``contexts`` bytes), capped by the allocator's current room: what its solve plan
     gets as ``budget_bytes`` (the size route's cap, and the room cuSOLVERMp's one tile per rank
     must fit, ``distrib_la._cusolvermp.lu_one_tile``), so the admission prices the layout it runs.
-    The solve holds V, χ, A and B and the LU jit's transposed A_T, B_T of every q
+    The solve holds V, χ and (A, B, A_T, B_T) for ``q_chunk`` parents
     (:func:`dyson_route_prices`); ``lu_one_tile`` prices one q's transposed pair itself, so the
-    room leaves out 6·stack − 2 faces."""
-    faces = 16.0 * n * n * (6 * int(stack) - 2) / int(ranks)
+    room leaves out ``2·stack + 4·q_chunk − 2`` faces (``6·stack − 2`` when unchunked)."""
+    qc = (dyson_q_chunk(n, stack, ranks, budget, contexts=contexts, allocator_room=allocator_room)
+          if q_chunk is None else max(1, min(int(stack), int(q_chunk))))
+    faces = 16.0 * n * n * (2 * int(stack) + 4 * qc - 2) / int(ranks)
     room = max(0, int(budget - faces - float(contexts)))
     return room if allocator_room is None else min(room, int(allocator_room))
 
@@ -2037,9 +2137,9 @@ def _dyson_route(dyson, n, stack, mesh_xy):
     The room goes to the solve plan, so a leg's size route (distrib_la resolve guard
     1b, ``one_device``) cannot put the whole matrices that did not fit back on a rank.
 
-    Local holds V, χ and W whole for its ⌈stack/P⌉ parents and one LU working
-    pair, beside the face-tiled V, χ and W; distributed holds V, χ, A, B and the
-    LU jit's transposed A_T, B_T, or the A-build's q block where that is larger
+    Local stages in rounds of at most P parents (1 whole matrix/rank/round plus one
+    LU pair, beside the face-tiled V, χ and W); distributed chunks the q axis via
+    :func:`dyson_q_chunk` when stacking all Q exceeds comfortable room
     (:func:`dyson_route_prices`), plus its provider's solve workspace outside XLA
     (:func:`dyson_lu_workspace`). Priced from the shapes against the fixed device
     budget; distributed LU room is also capped by the current agreed allocator
@@ -2055,7 +2155,9 @@ def _dyson_route(dyson, n, stack, mesh_xy):
         return ("distributed", None) if dyson == "distributed" else ("local", None)
     platform = mesh_platform(mesh_xy)
     contexts = dyson_contexts(platform)
-    room = dyson_room(n, stack, ranks, budget, contexts.fixed, memory.room())
+    alloc_room = memory.room()
+    qc = dyson_q_chunk(n, stack, ranks, budget, contexts=contexts.fixed, allocator_room=alloc_room)
+    room = dyson_room(n, stack, ranks, budget, contexts.fixed, alloc_room, q_chunk=qc)
     try:
         lu_ws, refused = dyson_lu_workspace(n, mesh_xy.shape['x'], mesh_xy.shape['y'],
                                             platform, room), None
@@ -2065,7 +2167,7 @@ def _dyson_route(dyson, n, stack, mesh_xy):
         if refused is not None:
             raise refused
         return "distributed", room
-    local_price, mesh_price = dyson_route_prices(n, stack, ranks, contexts, lu_ws)
+    local_price, mesh_price = dyson_route_prices(n, stack, ranks, contexts, lu_ws, q_chunk=qc)
 
     def probe():
         from ffi import _services
@@ -2092,10 +2194,14 @@ def _resolve_w_solve_fn(meta, mesh_xy, *, n_rmu, n_rmu_logical=None,
     response sphere): χ₀'s prefactor and the q count come from the caller.
     ``stack`` is the operands' q extent, which prices the local plan
     (:func:`_dyson_route`)."""
+    from common.gpu_utils import device_budget_bytes
+    from distrib_la import mesh_platform
+    from lxkit import memory
     from .gw_config import normalize_w_dyson_solver
     nq = int(meta.nk_tot) if nq is None else int(nq)
+    stack_n = nq if stack is None else int(stack)
     dyson = normalize_w_dyson_solver(dyson_solver)
-    routed, room = _dyson_route(dyson, int(n_rmu), nq if stack is None else int(stack), mesh_xy)
+    routed, room = _dyson_route(dyson, int(n_rmu), stack_n, mesh_xy)
     if routed != dyson:
         # The provider plan, not route (c): staged whole matrices are what did not fit.
         dyson, distrib_la_batched_route = routed, "auto"
@@ -2110,9 +2216,17 @@ def _resolve_w_solve_fn(meta, mesh_xy, *, n_rmu, n_rmu_logical=None,
     n_log = (int(getattr(meta, 'mu_solve_extent', meta.n_rmu))
              if n_rmu_logical is None else int(n_rmu_logical))
 
+    q_chunk = None
+    if dyson == "distributed" and stack_n > 1:
+        ranks = int(mesh_xy.size)
+        contexts = dyson_contexts(mesh_platform(mesh_xy)).fixed if ranks > 1 else 0.0
+        q_chunk = dyson_q_chunk(
+            int(n_rmu), stack_n, ranks, device_budget_bytes(),
+            contexts=contexts, allocator_room=memory.room())
+
     solve_fn = _get_w_solve_fn(
         mesh_xy, nq, n_rmu, n_log, mode=dyson,
-        distrib_la_batched_route=distrib_la_batched_route, room=room)
+        distrib_la_batched_route=distrib_la_batched_route, room=room, q_chunk=q_chunk)
     return solve_fn, jnp.asarray(pref_scalar, dtype=jnp.complex128)
 
 

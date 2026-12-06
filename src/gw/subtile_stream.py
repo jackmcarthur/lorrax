@@ -131,13 +131,14 @@ def plan_passes(tables, mesh, *, ns, row_bytes, chunk_bytes, n_nodes, blocks=(Bl
                     rows=int(R), windows=win, blocks=tuple(blocks))
 
 
-def plan_windows(local_rows, row_bytes, cuts):
+def plan_windows(local_rows, row_bytes, cuts, *, tile_bytes=None):
     """Equal orbit-aligned windows of a scanned pass loop: ``(R, windows)``.
 
     ``g`` is the orbit block, the most common spacing of the admissible cuts
     (``cuts()``, :func:`orbit_cuts`; called only when one tile does not hold
     every row), and ``g·max(1, round(tile_rows / g))`` the orbit-aligned size
-    nearest the tile (:data:`runtime.tiles.TILE_BYTES` over ``row_bytes``).
+    nearest the tile (``tile_bytes`` or :data:`runtime.tiles.TILE_BYTES` over
+    ``row_bytes``).
     Spans of at most that size ending on cuts (a longer one where no cut
     allows less) fix the pass count; the window ``R`` is then the shortest
     longest span that keeps it, so every window is as full as the cuts allow
@@ -149,7 +150,11 @@ def plan_windows(local_rows, row_bytes, cuts):
     """
     from runtime.tiles import tile_units
     L = int(local_rows)
-    rows = tile_units(row_bytes, L)
+    if tile_bytes is None:
+        rows = tile_units(row_bytes, L)
+    else:
+        fit = int(float(tile_bytes) // max(float(row_bytes), 1.0))
+        rows = max(min(1, L), min(L, fit))
     whole = (L, ((0, 0, L),))
     if rows >= L:
         return whole
@@ -583,4 +588,107 @@ def stream_passes(carry, *, mesh, plan, weights, count, node_rows, prepare, only
         s, lo, hi = jax.lax.optimization_barrier((w[0], w[1], w[2]))
         return window_body(acc, (s, lo, hi), False), None
     carry, _ = jax.lax.scan(scan_body, carry, table, unroll=1)
+    return carry
+
+
+@dataclass(frozen=True)
+class TileAxis:
+    """One orbit-aligned tiled axis from :func:`plan_windows`.
+
+    Tile ``i`` slices ``[starts[i], starts[i] + width)`` of the local axis,
+    with live span ``valid[i] = (lo, hi)`` inside ``[0, width)``.
+    """
+    starts: tuple[int, ...]
+    width: int
+    valid: tuple[tuple[int, int], ...]
+
+    @property
+    def windows(self) -> tuple[tuple[int, int, int], ...]:
+        return tuple((s, lo, hi) for s, (lo, hi) in zip(self.starts, self.valid))
+
+    def __len__(self) -> int:
+        return len(self.starts)
+
+
+@dataclass(frozen=True)
+class TileGrid2D:
+    """Composable 2D tile grid over a row :class:`TileAxis` and column :class:`TileAxis`.
+
+    ``col.starts == (0,)`` whenever a 1D row strip fits ``tile_bytes``; the
+    column axis splits automatically only when a single orbit-aligned row
+    window still exceeds ``tile_bytes``.
+    """
+    row: TileAxis
+    col: TileAxis
+
+    @property
+    def is_2d(self) -> bool:
+        return len(self.col.starts) > 1
+
+    @property
+    def tiles(self) -> tuple[tuple[int, int, int, int, int, int], ...]:
+        return tuple(
+            (rs, rlo, rhi, cs, clo, chi)
+            for rs, (rlo, rhi) in zip(self.row.starts, self.row.valid)
+            for cs, (clo, chi) in zip(self.col.starts, self.col.valid)
+        )
+
+    def __len__(self) -> int:
+        return len(self.row.starts) * len(self.col.starts)
+
+
+def _plan_tile_axis(local_len: int, unit_bytes: float, cuts, tile_bytes: float) -> TileAxis:
+    cut_fn = cuts if callable(cuts) else (lambda c=cuts: () if c is None else c)
+    width, win = plan_windows(int(local_len), float(unit_bytes), cut_fn, tile_bytes=tile_bytes)
+    return TileAxis(
+        starts=tuple(int(s) for s, _, _ in win),
+        width=int(width),
+        valid=tuple((int(lo), int(hi)) for _, lo, hi in win),
+    )
+
+
+def plan_tile_grid_2d(mu_loc, nu_loc, row_cuts, col_cuts, bytes_per_pair, tile_bytes=None) -> TileGrid2D:
+    """Automatic 1D->2D orbit-aligned tile grid over ``(mu_loc, nu_loc)``.
+
+    First tiles rows via :func:`plan_windows` at full column width ``nu_loc``.
+    If a single row strip fits ``tile_bytes`` (default :data:`runtime.tiles.TILE_BYTES`),
+    returns ``col.starts == (0,)`` without consulting ``col_cuts``; otherwise
+    cascades automatically to split columns along ``col_cuts``.
+    """
+    from runtime.tiles import TILE_BYTES
+    m, n = int(mu_loc), int(nu_loc)
+    if m < 1 or n < 1:
+        raise ValueError(f"plan_tile_grid_2d requires positive extents, got ({m}, {n})")
+    bound = float(TILE_BYTES if tile_bytes is None else tile_bytes)
+    bpp = float(bytes_per_pair)
+    row = _plan_tile_axis(m, bpp * n, row_cuts, bound)
+    if float(row.width) * float(n) * bpp <= bound:
+        col = TileAxis(starts=(0,), width=n, valid=((0, n),))
+    else:
+        col = _plan_tile_axis(n, bpp * row.width, col_cuts, bound)
+    return TileGrid2D(row=row, col=col)
+
+
+def stream_tile_grid_2d(grid: TileGrid2D, init_acc, body_fn):
+    """Run ``acc = body_fn(acc, (rs, rlo, rhi), (cs, clo, chi))`` over ``grid.tiles``.
+
+    Single ``lax.scan`` over flattened ``(row, col)`` tiles (using
+    :func:`_window_table` for R82 safety), or one direct call with zero scan
+    overhead when ``len(grid.tiles) == 1``.
+    """
+    tiles = grid.tiles
+    if len(tiles) == 1:
+        rs, rlo, rhi, cs, clo, chi = tiles[0]
+        return body_fn(
+            init_acc,
+            (jnp.int32(rs), jnp.int32(rlo), jnp.int32(rhi)),
+            (jnp.int32(cs), jnp.int32(clo), jnp.int32(chi)),
+        )
+    table = _window_table(tiles)
+
+    def step(acc, t):
+        rs, rlo, rhi, cs, clo, chi = jax.lax.optimization_barrier(
+            (t[0], t[1], t[2], t[3], t[4], t[5]))
+        return body_fn(acc, (rs, rlo, rhi), (cs, clo, chi)), None
+    carry, _ = jax.lax.scan(step, init_acc, table, unroll=1)
     return carry

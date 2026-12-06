@@ -313,8 +313,9 @@ def _tangential_contract(b_X, b_Y, weights, *, gemm, layout="face", intervals=No
     # build_G is centroid-major (q, mu, s, nu, s'); the unit spin axes are 2, 4.
     if not partner:
         return value[:, :, 0, :, 0]
-    pair = build_G(*operands(True), phases=weights, layout=layout, gemm=gemm,
-                   band_range=band_range)
+    # conj(b_X) diag(d) b_Y^T = conj(b_X diag(conj(d)) b_Y^H): avoids copying b_X, b_Y.
+    pair = jnp.conj(build_G(*operands(False), phases=jnp.conj(weights), layout=layout,
+                            gemm=gemm, band_range=band_range))
     return value[:, :, 0, :, 0], pair[:, :, 0, :, 0]
 
 
@@ -434,6 +435,244 @@ def _tangential_panel_realizer(meta, header, q_span, *, mesh_xy, tables=None,
     realize_pair.is_identity = False
     realize_pair.accepts_raw_partner = partner_is_untransposed
     return realize_pair
+
+
+def _lg_stabilizers(qids, *, grid, rotations, active):
+    """Authorized little-group stabilizer rows per parent q on ``grid``."""
+    g = np.asarray(grid, dtype=np.int64)
+    denom = int(np.lcm.reduce(g))
+    scaled = np.stack(np.unravel_index(np.asarray(qids, dtype=np.int64), tuple(g)), axis=1) * (denom // g)[None, :]
+    rot = np.asarray(rotations, dtype=np.int64)[active]
+    return [active[np.all((rot @ pt - pt) % denom == 0, axis=1)] for pt in scaled]
+
+
+def _lg_segments(counts, *, tile_bytes):
+    """Exact DP split of little-group step counts into ``(lo, hi, members)`` segments."""
+    counts = np.asarray(counts, dtype=np.int64)
+    b = int(counts.size)
+    overhead = (64 * 2**20) / max(int(tile_bytes), 1)
+    points = [0] + sorted({int(c) for c in counts})
+    best = {0: (0.0, None)}
+    for j in range(1, len(points)):
+        hi = points[j]
+        best[hi] = min(
+            (best[lo][0] + 4.0 * (hi - lo) * (m := int(np.count_nonzero(counts > lo)))
+             + (0.0 if m == b else 2.0 * m + overhead), lo)
+            for lo in points[:j])
+    cuts, pt = [], points[-1]
+    while pt:
+        cuts.append(pt)
+        pt = best[pt][1]
+    bounds = [0] + cuts[::-1]
+    return tuple((lo, hi, tuple(int(p) for p in np.flatnonzero(counts > lo)))
+                 for lo, hi in zip(bounds[:-1], bounds[1:]))
+
+
+def _tangential_lg_cuts(meta, header, q_span, *, mesh_xy, tables=None):
+    """X-shard local row cuts closed under every authorized little-group stabilizer."""
+    from gw.subtile_stream import orbit_cuts
+
+    if tables is None:
+        tables = _tangential_panel_tables(meta, header, q_span, mesh_xy=mesh_xy)
+    _require_local_maps(tables["certificates"])
+    px = int(mesh_xy.shape["x"])
+    qids = np.asarray(header["q_irr_full_idx"])[slice(*q_span)]
+    grid = tuple(int(v) for v in header["grid"])
+    operations = header["operations"]
+    stabilizers = _lg_stabilizers(
+        qids, grid=grid,
+        rotations=operations["rotation"],
+        active=np.asarray(operations["authorized_rows"], dtype=np.int32))
+    used_ops = sorted({int(s) for rows in stabilizers for s in rows})
+    local_x = np.asarray(tables["certificates"]["x"]["local_perm"], dtype=np.int32)
+    return orbit_cuts(local_x[used_ops], px, 1)
+
+
+def synthesize_tangential_row_window(
+    b_X, b_Y, poles2, intervals, E_ref_B, t_node, *, mesh_xy, gemm, s, R,
+    layout="face", weights_fn=_tangential_weights, active_range=True,
+    orientation="pair",
+):
+    """Synthesize raw parent strip ``(W+, W^T)`` on X-local rows ``[s, s + R)``.
+
+    Contracts only the ``R`` rows of ``b_X`` against all ``M`` columns of ``b_Y``,
+    avoiding full-face ``(Q, M, M)`` materialization and ``transpose_xy``.
+    """
+    from gw.subtile_stream import window_rows
+    if orientation not in ("pair", "plus", "transpose"):
+        raise ValueError(f"tangential row synthesis orientation {orientation!r}")
+    b_x_spec = _tangential_factor_specs(layout)[0]
+    b_x_win = window_rows(b_X, mesh_xy, s, int(R), axis=1, spec=b_x_spec)
+    one = (lambda w: jnp.conj(w)) if orientation == "transpose" else (lambda w: w)
+    weights = one(weights_fn(poles2, intervals, E_ref_B, t_node))
+    iv = intervals if active_range else None
+    if orientation == "plus":
+        tile = _tangential_contract(b_x_win, b_Y, weights, gemm=gemm, layout=layout,
+                                    intervals=iv, partner=False)
+        return tile, tile
+    if orientation == "transpose":
+        tile = jnp.conj(_tangential_contract(b_x_win, b_Y, weights, gemm=gemm, layout=layout,
+                                             intervals=iv, partner=False))
+        return tile, tile
+    return _tangential_contract(b_x_win, b_Y, weights, gemm=gemm, layout=layout,
+                                intervals=iv, partner=True)
+
+
+def _tangential_row_realizer(meta, header, q_span, *, mesh_xy, R, tables=None):
+    """Little-group + fixed-q TRS realization on an orbit-aligned ``R``-row window.
+
+    ``realize_window(plus_win, partner_win, s, lo, hi) -> (W_win, Wt_win)``
+    matches ``project_little_group_operator(plus, partner)`` on every live row
+    ``[lo, hi)`` of window ``[s, s + R)`` to machine precision whenever
+    ``s + lo`` and ``s + hi`` are cuts from :func:`_tangential_lg_cuts`.
+    Dead rows outside ``[lo, hi)`` are zeroed.
+    """
+    from jax import shard_map
+    from symmetry_maps import self_negative_q_mask
+    from gw.qgrid_symmetry import tangential_operator_realizer
+
+    if tables is None:
+        tables = _tangential_panel_tables(meta, header, q_span, mesh_xy=mesh_xy)
+    _require_local_maps(tables["certificates"])
+    policy = tables["policy"]
+    qids = np.asarray(header["q_irr_full_idx"])[slice(*q_span)]
+    realize = tangential_operator_realizer(meta, header, q_full_idx=qids, mesh_xy=mesh_xy)
+    trs_measured = bool(getattr(policy, "trs_measured", True))
+    fixed_mask = (np.asarray(self_negative_q_mask(qids, kgrid=policy.kgrid), dtype=bool)
+                  if trs_measured else np.zeros(qids.size, dtype=bool))
+    has_fixed = bool(np.any(fixed_mask))
+    is_identity = bool(getattr(realize, "is_identity", False))
+    R = int(R)
+    spec = P(None, "x", "y")
+
+    def _mask_live(arr, lo, hi):
+        live = (jnp.arange(R) >= lo) & (jnp.arange(R) < hi)
+        return jnp.where(live[None, :, None], arr, jnp.zeros((), arr.dtype))
+
+    if is_identity and not has_fixed:
+        def _id_local(plus, partner, _s, lo, hi):
+            return _mask_live(plus, lo, hi), _mask_live(partner, lo, hi)
+
+        fn = jax.jit(shard_map(
+            _id_local, mesh=mesh_xy, in_specs=(spec, spec, P(), P(), P()),
+            out_specs=(spec, spec), check_vma=False))
+        fn.is_identity = True
+        return fn
+
+    grid = tuple(int(v) for v in header["grid"])
+    qt, operations = header["qirr"], header["operations"]
+    nsp = int(qt["n_sym_spatial"])
+    rotations = np.asarray(operations["rotation"])
+    active = np.asarray(operations["authorized_rows"], dtype=np.int32)
+    perm = np.asarray(tables["packed_perm"], dtype=np.int32)
+    wraps_f64 = np.asarray(tables["wraps"], dtype=np.float64)
+    m = int(perm.shape[1])
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    local_rows, nl = m // px, m // py
+    b = int(qids.size)
+    qfrac_f64 = np.stack(np.unravel_index(qids, grid), axis=1) / np.asarray(grid, dtype=np.float64)[None, :]
+    stabilizers = _lg_stabilizers(qids, grid=grid, rotations=rotations, active=active)
+    identity = [int(s) for s in active if s < nsp
+                and np.array_equal(rotations[s], np.eye(3, dtype=int))
+                and np.array_equal(perm[s], np.arange(m))
+                and np.all(tables["wraps"][s] == 0)]
+    counts = np.asarray([rows.size for rows in stabilizers], dtype=np.int32)
+    steps = int(counts.max())
+    identity_set = set(identity)
+
+    if steps == 1 and all(int(rows[0]) in identity_set for rows in stabilizers):
+        fm = fixed_mask.reshape((-1, 1, 1))
+
+        def _fixed_local(plus, partner, _s, lo, hi):
+            rdtype = jnp.finfo(plus.dtype).dtype
+            avg = jnp.asarray(0.5, rdtype) * (plus + partner)
+            m_a = jnp.asarray(fm)
+            w = jnp.where(m_a, avg, plus)
+            wt = jnp.where(m_a, avg, partner)
+            return _mask_live(w, lo, hi), _mask_live(wt, lo, hi)
+
+        fn = jax.jit(shard_map(
+            _fixed_local, mesh=mesh_xy, in_specs=(spec, spec, P(), P(), P()),
+            out_specs=(spec, spec), check_vma=False))
+        fn.is_identity = False
+        return fn
+
+    ops = np.full((steps, b), identity[0] if identity else int(active[0]), dtype=np.int32)
+    valid = np.zeros((steps, b), dtype=np.float64)
+    for parent, rows in enumerate(stabilizers):
+        ops[:rows.size, parent] = rows
+        valid[:rows.size, parent] = 1.0 / rows.size
+    segments = _lg_segments(counts, tile_bytes=max(16, 16 * R * nl))
+    local_x_np = np.asarray(tables["certificates"]["x"]["local_perm"], dtype=np.int32)
+    local_y_np = np.asarray(tables["certificates"]["y"]["local_perm"], dtype=np.int32)
+
+    def _lg_local(plus, partner, s, lo, hi):
+        x, y = jax.lax.axis_index("x"), jax.lax.axis_index("y")
+        cdtype, rdtype = plus.dtype, jnp.finfo(plus.dtype).dtype
+        wx_all = jax.lax.dynamic_slice_in_dim(jnp.asarray(wraps_f64), x * local_rows + s, R, axis=1)
+        wy_all = jax.lax.dynamic_slice_in_dim(jnp.asarray(wraps_f64), y * nl, nl, axis=1)
+        lx_win = jax.lax.dynamic_slice_in_dim(jnp.asarray(local_x_np), x * local_rows + s, R, axis=1)
+        # Orbit closure guarantees lx_win - s in [lo, hi) for every live row; clip dead rows in-bounds.
+        lx_shifted = jnp.clip(lx_win - s, 0, R - 1)
+        ly_shard = jax.lax.dynamic_slice_in_dim(jnp.asarray(local_y_np), y * nl, nl, axis=1)
+        totals = (jnp.zeros_like(plus),) * 2
+        for seg_lo, seg_hi, members in segments:
+            whole = len(members) == b
+            sel = None if whole else jnp.asarray(members, dtype=jnp.int32)
+            sub_plus = plus if whole else plus[sel]
+            sub_partner = partner if whole else partner[sel]
+            seg_ops_a = jnp.asarray(ops[seg_lo:seg_hi] if whole else ops[seg_lo:seg_hi, list(members)])
+            seg_valid_a = jnp.asarray(
+                valid[seg_lo:seg_hi] if whole else valid[seg_lo:seg_hi, list(members)], dtype=rdtype)
+            seg_q_a = jnp.asarray(qfrac_f64 if whole else qfrac_f64[list(members)])
+            seg_phx = jnp.exp(2j * jnp.pi * jnp.einsum("qi,sqmi->sqm", seg_q_a, wx_all[seg_ops_a])).astype(cdtype)
+            seg_phy = jnp.exp(2j * jnp.pi * jnp.einsum("qi,sqni->sqn", seg_q_a, wy_all[seg_ops_a])).astype(cdtype)
+            seg_phx, seg_phy = jax.lax.optimization_barrier((seg_phx, seg_phy))
+            q_seg = int(sub_plus.shape[0])
+
+            def step(step_idx, accs, sub_plus=sub_plus, sub_partner=sub_partner,
+                     seg_ops_a=seg_ops_a, seg_valid_a=seg_valid_a,
+                     seg_phx=seg_phx, seg_phy=seg_phy, q_seg=q_seg):
+                rows_op, weight = seg_ops_a[step_idx], seg_valid_a[step_idx]
+                anti = rows_op >= nsp
+                phase_x, phase_y = seg_phx[step_idx], seg_phy[step_idx]
+                p_x = jnp.where(anti[:, None], jnp.conj(phase_x), phase_x)
+                p_y = jnp.where(anti[:, None], phase_y, jnp.conj(phase_y))
+                src_x = lx_shifted[rows_op]
+                src_y = ly_shard[rows_op]
+                flat_src = (src_x[:, :, None] * nl + src_y[:, None, :]).reshape(q_seg, -1)
+                out = []
+                for transposed, acc in zip((False, True), accs):
+                    source = (jnp.where(anti[:, None, None], sub_plus, sub_partner) if transposed
+                              else jnp.where(anti[:, None, None], sub_partner, sub_plus))
+                    transformed = jnp.take_along_axis(
+                        source.reshape(q_seg, -1), flat_src, axis=1,
+                        mode="promise_in_bounds").reshape(q_seg, R, nl)
+                    if transposed:
+                        transformed = (jnp.conj(p_y)[:, None, :] * transformed) * jnp.conj(p_x)[:, :, None]
+                    else:
+                        transformed = (p_x[:, :, None] * transformed) * p_y[:, None, :]
+                    out.append(acc + weight[:, None, None] * transformed)
+                return tuple(out)
+
+            if whole:
+                totals = jax.lax.fori_loop(0, seg_hi - seg_lo, step, totals, unroll=1)
+            else:
+                parts = jax.lax.fori_loop(0, seg_hi - seg_lo, step, tuple(t[sel] for t in totals), unroll=1)
+                totals = tuple(t.at[sel].set(v, indices_are_sorted=True, unique_indices=True)
+                               for t, v in zip(totals, parts))
+        if has_fixed:
+            w_out, wt_out = totals
+            avg = jnp.asarray(0.5, rdtype) * (w_out + wt_out)
+            fm_a = jnp.asarray(fixed_mask)[:, None, None]
+            totals = (jnp.where(fm_a, avg, w_out), jnp.where(fm_a, avg, wt_out))
+        return _mask_live(totals[0], lo, hi), _mask_live(totals[1], lo, hi)
+
+    fn = jax.jit(shard_map(
+        _lg_local, mesh=mesh_xy, in_specs=(spec, spec, P(), P(), P()),
+        out_specs=(spec, spec), check_vma=False))
+    fn.is_identity = False
+    return fn
 
 
 def _require_local_maps(certificates):
@@ -796,7 +1035,8 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
                 return panel_cache[o]
 
             panels.append(dict(span=(lo, hi), get_kernel=get_kernel,
-                               identity=identity, static=static, count=count))
+                               identity=identity, static=static, count=count,
+                               tables=tables))
         schedule["native_gemm_workspace_bytes_per_rank"] = native_workspace
         # Per branch: the pair, or (every panel's realization the identity) the one orientation
         # its load reads.  The unread tile slot carries the read one; the load never reads it.
@@ -864,8 +1104,22 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
             # its window table (placed once per Σ call, read on device per window).
             return tangential_intervals(frequencies, np.asarray(indices), np.asarray(bounds))
 
+        row_win_hint = schedule.get("row_window")
+        row_synth_spec = (
+            dict(
+                header=header, layout=layout, width=int(width), n_chunks=int(n_chunks),
+                chunked=bool(chunked), panels=tuple(panels), weights_fn=weights_fn,
+                row_window=int(row_win_hint), nq=int(nq), m=int(m),
+                factor_specs=factor_specs,
+            )
+            if (weights_fn is _tangential_weights and not local and kmax > 0
+                and row_win_hint is not None)
+            else None
+        )
         key = ("scalar-parent", mesh_xy, nq, m, width, n_chunks, ordered, q_wedge.wedge_key(),
                tuple((p["span"], p["count"], p["static"]) for p in panels))
+        if row_synth_spec is not None:
+            key += ("row_window", int(row_win_hint))
         if weights_fn is not _tangential_weights:
             key += (weights_fn.__name__,)
         if on_planned is not None:
@@ -906,6 +1160,7 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
             abs_syn.q_wedge = q_wedge
             abs_syn.branch_orientation = branch_orientation
             abs_syn.w_kernel_for = lambda space: _get_w_kernel(branch_orientation(space))
+            abs_syn._row_synth = row_synth_spec
             on_planned(abs_syn)
     _band_fence('tau.factor_read', sync_ranks=timing.stage_sync())
     with timing.section('tau.factor_read'):
@@ -980,6 +1235,7 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
     synthesis.q_wedge = q_wedge
     synthesis.branch_orientation = branch_orientation
     synthesis.w_kernel_for = lambda space: _get_w_kernel(branch_orientation(space))
+    synthesis._row_synth = row_synth_spec
     def _rows(space):
         trs = hole_trs if (ordered and space == 'val') else particle_trs
         return f"{int(np.sum(trs == 0))}/{int(np.sum(trs == 1))}"
@@ -1044,7 +1300,8 @@ def tangential_static_wc(handle, meta, *, mesh_xy, rows, layout="face"):
     capacity.live_stages = (*ambient, "w0.static_output")
     try:
         schedule = _tangential_memory_schedule(meta, header, mesh_xy=mesh_xy,
-                                                layout=layout, stage="w0")
+                                                layout=layout, stage="w0",
+                                                allow_row_window=False)
         counts = np.asarray(header["K"], np.int64)
         intervals = device_put_process_local(
             np.stack([np.zeros_like(counts), counts], axis=1),
@@ -1111,13 +1368,43 @@ def _w_extents(meta, extents):
 _W_PAIR_TILES = 11.3
 
 
-def _tangential_panel_cost(meta, header, b, c, *, mesh_xy, layout="face", extents=None):
+def tangential_row_window(meta, header, *, mesh_xy, budget=None, cuts=None):
+    """Automatic 1D μ-row window ``R < L`` for tangential W(τ) + ``realize_pair``, or ``None``.
+
+    Returns ``None`` (keep the fast full-face 1-GEMM + ``lorrax_lg_project`` path)
+    when full-face ``realize_pair`` (``_W_PAIR_TILES * Q * M``) fits within the safe
+    envelope ``min(TILE_BYTES, 0.35 * budget)`` (or when no orbit cut splits ``L``);
+    otherwise returns the orbit-aligned row window height ``R < L`` so W(τ) synthesis
+    and ``realize_pair`` run inside the existing 1D μ-row Sigma scan.
+    """
+    from runtime.tiles import TILE_BYTES
+    from gw.subtile_stream import plan_windows
+    rows, cols = _w_extents(meta, None)
+    nq = int(header["n_q_irr"])
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    L, nu = rows // px, cols // py
+    if nq < 1 or L <= 1:
+        return None
+    full_pair = _W_PAIR_TILES * nq * (16 * L * nu)
+    limit = float(TILE_BYTES) if budget is None else min(float(TILE_BYTES), 0.35 * max(0.0, float(budget)))
+    if full_pair <= limit:
+        return None
+    row_w_bytes = int(math.ceil(_W_PAIR_TILES * 16 * nq * nu))
+    cut_fn = cuts if callable(cuts) else (lambda: () if cuts is None else cuts)
+    R, windows = plan_windows(L, row_w_bytes, cut_fn)
+    return int(R) if len(windows) > 1 and int(R) < L else None
+
+
+def _tangential_panel_cost(meta, header, b, c, *, mesh_xy, layout="face", extents=None,
+                           row_window=None):
     """Price the new buffers of one b-parent x c-column synthesis panel.
 
     Coordinator ruling12 separates unchanged spatial/ψ/Σ peak regression
     from this three-U admission.  W stays on the parent rows (the Σ kconv call
     unfolds it on its load), so no child W tile is priced.  ``extents``: a
-    photon sector's ``(rows, cols)`` (:func:`_w_extents`).
+    photon sector's ``(rows, cols)`` (:func:`_w_extents`).  ``row_window``:
+    when synthesizing inside the 1D μ-row pass, the window's local row count ``R``
+    replaces full-shard height ``rows / px`` for the pair and relaid factor copy.
     """
     # Factors and W tiles are mu x mu charge operators (factor spin axis 1)
     # on scalar and two-component decks; G alone carries the spinor axes.
@@ -1145,15 +1432,17 @@ def _tangential_panel_cost(meta, header, b, c, *, mesh_xy, layout="face", extent
     # The scalar window's peak is the W(τ) pair's realization (realize_pair:
     # the little-group realization and the fixed-q TRS projection), past the
     # GEMM: its two output tiles, their masked copies, the projected pair and
-    # the per-group partials, _W_PAIR_TILES parent tiles in all.  The face
-    # GEMM's own panels (distrib_la.panel_matmul, bounded by one tile) are
-    # dead by then; the weights and poles scale with the columns.
-    workspace = _W_PAIR_TILES*b*tile + 8*b + 64*b*c
+    # the per-group partials, _W_PAIR_TILES parent tiles in all.  Under 1D
+    # row-window synthesis, both the pair and the relaid axis factor copy scale
+    # with the window height ``row_window`` instead of the full local height.
+    eff_rows = rows / px if row_window is None else float(min(int(row_window), rows // px))
+    eff_tile = tile if row_window is None else 16 * eff_rows * (cols / py)
+    workspace = _W_PAIR_TILES*b*eff_tile + 8*b + 64*b*c
     if layout == "axis":
         faces = axis_faces
         # The GEMM's relaid copy of one axis factor stays live across the
         # window's node loop, beside the pair.
-        workspace += 16*b*c*rows/px
+        workspace += 16*b*c*eff_rows
     return dict(resident_bytes_per_rank=int(np.ceil(faces)),
                 workspace_bytes_per_rank=int(np.ceil(workspace)))
 
@@ -1200,7 +1489,7 @@ def _tangential_local_price(meta, header, *, mesh_xy, extents=None, factors=1):
 
 
 def tangential_panel_route(meta, header, *, mesh_xy, layout, budget, unit, extents=None,
-                           prefer_axis=True):
+                           prefer_axis=True, row_window=None):
     """``(layout, best)``: the factor placement and synthesis panel the budget admits.
 
     ``best`` is ``(cost, -b·c, b, c)`` (``cost``: panel passes per τ node) for
@@ -1218,7 +1507,8 @@ def tangential_panel_route(meta, header, *, mesh_xy, layout, budget, unit, exten
 
     def workspace(b, c, layout):
         return _tangential_panel_cost(meta,header,b,c,mesh_xy=mesh_xy,
-                                       layout=layout,extents=extents)["workspace_bytes_per_rank"]
+                                       layout=layout,extents=extents,
+                                       row_window=row_window)["workspace_bytes_per_rank"]
 
     def search(layout):
         best = None
@@ -1226,13 +1516,16 @@ def tangential_panel_route(meta, header, *, mesh_xy, layout, budget, unit, exten
             left = budget - _tangential_resident_bytes(
                 meta, header, mesh_xy=mesh_xy, layout=layout, extents=extents)
             return (1, -nq*kmax, nq, kmax) if workspace(nq, kmax, layout) <= left else None
+        rows_w = meta.mu_basis.n_packed
+        eff_tile = (16 * rows_w * rows_w / (px * py) if row_window is None
+                    else 16 * min(int(row_window), rows_w // px) * (rows_w / py))
         for b in range(1,nq+1):
             left = budget - _tangential_resident_bytes(
                 meta, header, mesh_xy=mesh_xy, layout=layout)
             # The physical logical-U bound applies to every NEW projector
             # matrix, even when orbit packing pads the endpoint carrier. The
             # pre-existing full-q Sigma output is accounted separately above.
-            if 16*b*meta.mu_basis.n_packed**2/(px*py) > unit:
+            if b * eff_tile > unit:
                 continue
             # workspace(j column multiples) = intercept + j*slope; both ends are
             # ceilinged byte counts, so a non-positive slope carries no width
@@ -1265,7 +1558,8 @@ def tangential_panel_route(meta, header, *, mesh_xy, layout, budget, unit, exten
 
 
 def _tangential_memory_schedule(meta, header, *, mesh_xy, layout="face", stage="sigma",
-                                 linalg=None, extents=None, factors=1):
+                                 linalg=None, extents=None, factors=1,
+                                 allow_row_window=True):
     """Price the resident factors, size the τ panels from what is left, admit.
 
     The factors are read once per Σ call and stay resident
@@ -1325,9 +1619,16 @@ def _tangential_memory_schedule(meta, header, *, mesh_xy, layout="face", stage="
     budget = math.floor(admission["available_device_bytes_per_rank"]
                         - admission["aggregate_bytes_per_rank"])
     multiple = combined_divisor(px,py)
+    row_win = (
+        tangential_row_window(
+            meta, header, mesh_xy=mesh_xy, budget=budget,
+            cuts=lambda: _tangential_lg_cuts(meta, header, (0, nq), mesh_xy=mesh_xy, tables=tables))
+        if (not sector and allow_row_window) else None
+    )
 
     layout, best = tangential_panel_route(meta, header, mesh_xy=mesh_xy, layout=layout,
-                                          budget=budget, unit=U, extents=extents)
+                                          budget=budget, unit=U, extents=extents,
+                                          row_window=row_win)
     # Where the replicated columns do not fit, whole parents per rank keep
     # the contraction local and move only W (one tile per node), against the
     # face SUMMA's per-node re-gather of every factor panel.
@@ -1357,10 +1658,11 @@ def _tangential_memory_schedule(meta, header, *, mesh_xy, layout="face", stage="
                                                              / (px*py)))
     b,c = (nq,kmax) if sector else (1,multiple) if best is None else best[2:]
     footprint = _tangential_panel_cost(meta,header,b,c,mesh_xy=mesh_xy,layout=layout,
-                                        extents=extents)
+                                        extents=extents,row_window=row_win)
     resident = _tangential_resident_bytes(meta, header, mesh_xy=mesh_xy, layout=layout,
                                            extents=extents)
-    projection_bytes = 16*b*rows_w*cols_w/(px*py)
+    projection_bytes = (16*b*rows_w*cols_w/(px*py) if row_win is None
+                        else 16*b*min(int(row_win), rows_w // px)*(cols_w / py))
     if not sector and projection_bytes > U:
         from lxkit import memory
         memory.admit(f"{stage} parent star (all-P logical bound)",
@@ -1377,6 +1679,7 @@ def _tangential_memory_schedule(meta, header, *, mesh_xy, layout="face", stage="
                 resident_factor_bytes_per_rank=resident,
                 caller_live_bytes_per_rank=caller_bytes,capacity_receipt=receipt,
                 route="local_parent",
+                row_window=row_win,
                 inherited_sigma_peak_status="NOT_MEASURED",
                 projection_matrix_bytes_per_rank=int(projection_bytes))
 
@@ -1567,8 +1870,9 @@ class SynthesisTau:
     """
 
     def __init__(self, spatial, synthesis, right_yr, right_proj, native, stage, meta, key, plans,
-                 kconv_tables=None, overlap=False):
+                 kconv_tables=None, overlap=False, row_spatial_for=None):
         self._spatial, self._synthesis = spatial, synthesis
+        self._row_spatial_for = row_spatial_for
         self.overlap = bool(overlap)
         self._right = (right_yr, right_proj)
         # Mode 7's run-time split-arm scratch (the pass plan's ``scratch``) is outside the
@@ -1592,16 +1896,24 @@ class SynthesisTau:
         orientation = "pair" if space is None or pick is None else pick(space)
         key = (self._key, self._synthesis.key) + (() if orientation == "pair" else (orientation,))
         if key not in _SYNTHESIS_TAU:
-            spatial = self._spatial
-            w_kernel = (self._synthesis.w_kernel if orientation == "pair"
-                        else self._synthesis.w_kernel_for(space))
+            if self._row_spatial_for is not None:
+                row_spatial = self._row_spatial_for(orientation)
 
-            def tau(xn, yr, xr, yn, energies, weight, w_operands, e_ref_a, e_ref_b, kconv_tables, t,
-                    _active):
-                interactions = w_kernel(*w_operands, e_ref_b, t)
-                if kconv_tables is None:
-                    return spatial(xn, yr, xr, yn, energies, weight, e_ref_a, t, interactions)
-                return spatial(xn, yr, xr, yn, energies, weight, e_ref_a, t, interactions, kconv_tables)
+                def tau(xn, yr, xr, yn, energies, weight, w_operands, e_ref_a, e_ref_b, kconv_tables, t,
+                        _active):
+                    return row_spatial(xn, yr, xr, yn, energies, weight, e_ref_a, e_ref_b, t,
+                                       w_operands, kconv_tables)
+            else:
+                spatial = self._spatial
+                w_kernel = (self._synthesis.w_kernel if orientation == "pair"
+                            else self._synthesis.w_kernel_for(space))
+
+                def tau(xn, yr, xr, yn, energies, weight, w_operands, e_ref_a, e_ref_b, kconv_tables, t,
+                        _active):
+                    interactions = w_kernel(*w_operands, e_ref_b, t)
+                    if kconv_tables is None:
+                        return spatial(xn, yr, xr, yn, energies, weight, e_ref_a, t, interactions)
+                    return spatial(xn, yr, xr, yn, energies, weight, e_ref_a, t, interactions, kconv_tables)
             # The plans ride along so the ids in the key cannot be reused.
             _SYNTHESIS_TAU[key] = (self._plans, tau)
         return _SYNTHESIS_TAU[key][1]
@@ -1851,8 +2163,330 @@ def _sigma_window_spec(
     )
 
 
+def _build_scalar_row_synthesis_tau(spec: _SigmaWindowSpec, w_synthesis, prepared, sum_layout, meta, mesh_xy):
+    """Build fused 1D μ-row W(τ) synthesis + ``realize_pair`` inside the Σ row scan.
+
+    Returns ``None`` if no orbit cut splits the local rows (caller keeps full-face).
+    """
+    from common.contract_bands import contract_bands_block_reshard
+    from common.fft_helpers import (kconv_backend, klead_unfold_scratch_bytes,
+                                    make_kconv_klead_unfold, make_kfft_klead_unfold, x_block_rows)
+    from distrib_la import gemm_plan
+    from runtime.tiles import TILE_BYTES
+    from gw.greens_function_kernel import (build_G_parents, has_antiunitary_rows,
+                                           sigma_kconv_scratch, windowed_exp_iEt)
+    from gw.ppm_accumulators import window_pairing
+    from gw.ppm_tau_kernel import (_sigma_row_bytes, _support_band_interval,
+                                   bracket_selectors, sigma_kconv_tables, sigma_pass_bytes)
+    from gw.subtile_stream import (GREEN_ROWS_SPEC, _window_table, orbit_cuts, plan_windows,
+                                   projection_complete, scan_passes, window_green_rows,
+                                   window_load, window_rows, window_tables)
+    from .sector_sigma import _zeros
+
+    rs = getattr(w_synthesis, "_row_synth", None)
+    if rs is None:
+        return None
+    kgrid = (int(meta.nkx), int(meta.nky), int(meta.nkz))
+    nk = int(np.prod(kgrid))
+    _, nb, n_rmu, ns = (int(v) for v in spec.face_kwargs["face_shape"])
+    nb_sig = nb if spec.face_kwargs.get("face_band_extent") is None else int(spec.face_kwargs["face_band_extent"])
+    n_parent = int(spec.k_unfold_plan.n_parent)
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    local_rows, nu = n_rmu // px, n_rmu // py
+    g_tables = spec.k_unfold_plan.unfold_load_tables()
+    pair = dataclasses.replace(w_synthesis.q_wedge, values=None, load=None, trs_rule="pair_transpose")
+    w_tables = pair.load_tables(mesh_xy)
+    n_w = int(w_tables.n_parent)
+    partner = int(has_antiunitary_rows(spec.k_unfold_plan))
+    backend = kconv_backend(mesh_xy, kgrid)
+    use_fused_w_plan = (backend == "mathdx")
+    b_max = max(p["count"] for p in rs["panels"])
+    row_sigma = _sigma_row_bytes(
+        nk=nk, n_parent=n_parent, n_w=n_w, nb=nb, nb_sig=nb_sig,
+        ns=ns, nu=nu, partner=partner, static=False, fused_w=use_fused_w_plan)
+    row_w_extra = int(math.ceil(max(0.0, _W_PAIR_TILES - 2.0) * 16 * b_max * nu))
+    if rs["layout"] == "axis":
+        row_w_extra += 16 * b_max * int(rs["width"])
+
+    def _combined_cuts():
+        g_c = set(orbit_cuts(g_tables.lsrc, px, ns))
+        w_c = set(orbit_cuts(w_tables.lsrc, px, 1))
+        lg_c = set(_tangential_lg_cuts(meta, rs["header"], (0, n_w), mesh_xy=mesh_xy))
+        return sorted(g_c & w_c & lg_c)
+
+    R, windows = plan_windows(local_rows, row_sigma + row_w_extra, _combined_cuts,
+                              tile_bytes=rs.get("tile_bytes"))
+    if len(windows) <= 1 or int(R) >= local_rows:
+        return None
+    R = int(R)
+    w_synthesis.tile_bytes = 16 * n_w * R * nu
+
+    selectors = (None,) if spec.brackets is None else tuple(
+        (int(lo), None if hi is None else int(hi)) for lo, hi in spec.brackets)
+    n_br = len(selectors)
+    mult = -1.0 / np.sqrt(float(nk))
+    tables = window_tables(g_tables, R, px, ns)
+    w_win_tables = window_tables(w_tables, R, px, 1)
+    multi_br_bytes = n_br * (2 + partner) * 16 * n_parent * ns * ns * R * nu
+    can_stack_brackets = (n_br > 1 and multi_br_bytes <= TILE_BYTES)
+    use_fused_w = (backend == "mathdx") or (n_br == 1) or can_stack_brackets
+    kconv9 = None if use_fused_w else make_kfft_klead_unfold(mesh_xy, kgrid, w_tables, norm="ortho")
+    g_gemm = gemm_plan(mesh_xy, m=px * R * ns, k=nb, n=n_rmu * ns, nq=n_parent,
+                       dtype=jnp.complex128, layout=sum_layout, enable_active_range=True,
+                       warmup=False)
+    conv = make_kconv_klead_unfold(mesh_xy, kgrid, tables,
+                                   store_rows=spec.k_unfold_plan.parent_full_rows,
+                                   norm="ortho", mult=mult,
+                                   w_tables=(w_win_tables if use_fused_w else None))
+    sizes = dict(nk=nk, n_parent=n_parent, n_w=n_w, nb=nb, nb_sig=nb_sig, n_rmu=n_rmu, ns=ns,
+                 px=px, py=py, partner=partner, static=False)
+    price = sigma_pass_bytes(
+        **sizes, R=R, passes=len(windows), sum_layout=sum_layout,
+        stores_rows_in_kernel=conv.stores_rows_in_kernel, fused_w=use_fused_w,
+        scratch=lambda rows: (
+            klead_unfold_scratch_bytes(kgrid, ns, int(rows) * int(nu), fused_w=True)
+            if (use_fused_w and backend == "mathdx")
+            else sigma_kconv_scratch(kgrid=kgrid, ns=ns, rows=rows, n_right=nu, mesh=mesh_xy)))
+    output_blocks, stored_rows = price.pop("blocks"), price["stored_rows"]
+    price["new"] = float(price["new"]) + float(R * row_w_extra)
+    fuse_brackets = can_stack_brackets and (output_blocks == (None,))
+    if not fuse_brackets and not use_fused_w_plan and n_br > 1 and use_fused_w:
+        use_fused_w = False
+        kconv9 = make_kfft_klead_unfold(mesh_xy, kgrid, w_tables, norm="ortho")
+        conv = make_kconv_klead_unfold(mesh_xy, kgrid, tables,
+                                       store_rows=spec.k_unfold_plan.parent_full_rows,
+                                       norm="ortho", mult=mult)
+    project = contract_bands_block_reshard(
+        mesh_xy, channels="none", layout="axis", face_shape=(n_parent, nb, px * R, ns),
+        right_face_shape=(n_parent, nb, n_rmu, ns), face_band_extent=nb_sig,
+        row_block=None if output_blocks == (None,) else stored_rows)
+    finish = project.finish
+    defer_finish = bool(spec.defer_finish)
+    energy_windows = bool(spec.face_kwargs.get("energy_windows", False))
+    partial_spec = NamedSharding(mesh_xy, P(None, ("x", "y")))
+
+    panel_row_plans = []
+    for p in rs["panels"]:
+        lo_q, hi_q = p["span"]
+        count = int(p["count"])
+        w_gemm = gemm_plan(mesh_xy, m=px * R, k=rs["width"], n=n_rmu, nq=count,
+                           dtype=np.complex128, layout=rs["layout"],
+                           enable_active_range=True, warmup=False)
+        row_realize = _tangential_row_realizer(
+            meta, rs["header"], (lo_q, hi_q), mesh_xy=mesh_xy, R=R, tables=p["tables"])
+        panel_row_plans.append((lo_q, hi_q, count, w_gemm, row_realize))
+
+    width_k, n_chunks_k, chunked_k = int(rs["width"]), int(rs["n_chunks"]), bool(rs["chunked"])
+    w_layout, weights_fn = rs["layout"], rs["weights_fn"]
+
+    def _make_row_spatial(orientation):
+        def _synth_window(factors_by_panel, poles_by_panel, intervals, e_ref_b, t_node, s, lo, hi):
+            pair_w = None
+            for (lo_q, hi_q, count, w_gemm, row_realize), factors, poles2 in zip(
+                    panel_row_plans, factors_by_panel, poles_by_panel):
+                ranges = intervals[lo_q:hi_q]
+                if pair_w is not None:
+                    pair_w, factors, poles2 = jax.lax.optimization_barrier((pair_w, factors, poles2))
+                if not chunked_k:
+                    raw_plus, raw_part = synthesize_tangential_row_window(
+                        *factors, poles2, jnp.clip(ranges, 0, width_k), e_ref_b, t_node,
+                        mesh_xy=mesh_xy, gemm=w_gemm, s=s, R=R, layout=w_layout,
+                        weights_fn=weights_fn, active_range=True, orientation=orientation)
+                    part = (row_realize(raw_plus, raw_part, s, lo, hi)
+                            if orientation == "pair" else (raw_plus, raw_part))
+                else:
+                    def _chunk(j, acc, factors=factors, poles2=poles2, ranges=ranges, w_gemm=w_gemm):
+                        selected = jnp.clip(ranges - j * width_k, 0, width_k)
+
+                        def _add(acc):
+                            faces, poles_j = jax.lax.optimization_barrier((
+                                tuple(jax.lax.dynamic_index_in_dim(f, j, 0, keepdims=False)
+                                      for f in factors),
+                                jax.lax.dynamic_index_in_dim(poles2, j, 0, keepdims=False)))
+                            p_plus, p_part = synthesize_tangential_row_window(
+                                *faces, poles_j, selected, e_ref_b, t_node,
+                                mesh_xy=mesh_xy, gemm=w_gemm, s=s, R=R, layout=w_layout,
+                                weights_fn=weights_fn, active_range=True, orientation=orientation)
+                            return acc[0] + p_plus, acc[1] + p_part
+                        return jax.lax.cond(jnp.any(selected[:, 1] > selected[:, 0]),
+                                            _add, lambda a: a, acc)
+
+                    raw_plus, raw_part = jax.lax.fori_loop(
+                        0, n_chunks_k, _chunk, (_zeros(mesh_xy, (count, px * R, n_rmu))(),) * 2)
+                    part = (row_realize(raw_plus, raw_part, s, lo, hi)
+                            if orientation == "pair" else (raw_plus, raw_part))
+                if pair_w is None and (lo_q, hi_q) == (0, n_w):
+                    pair_w = part
+                else:
+                    base = (_zeros(mesh_xy, (n_w, px * R, n_rmu))(),) * 2 if pair_w is None else pair_w
+                    pair_w = tuple(b.at[lo_q:hi_q].add(v) for b, v in zip(base, part))
+            return pair_w
+
+        def _bracket_phases(E, sel, ref, t):
+            phases = windowed_exp_iEt(E, 1j * t, None, None, e_ref=ref)
+            sel_r = jnp.reshape(sel, E.shape)
+            if sel_r.dtype == jnp.bool_:
+                return jnp.where(sel_r, phases, jnp.asarray(0.0 + 0.0j, dtype=jnp.complex128))
+            weight = sel_r.astype(jnp.result_type(phases, sel_r))
+            return jnp.where(weight != 0.0, phases * weight, jnp.asarray(0.0 + 0.0j, dtype=jnp.complex128))
+
+        def _green(psi_p, g_right, E, sel, ref, t, bounds, phases):
+            return build_G_parents(
+                psi_p, g_right if sum_layout == "face" else None,
+                phases=phases, layout=sum_layout, gemm=g_gemm,
+                k_unfold_plan=spec.k_unfold_plan, real_weights=False,
+                band_range=bounds, right=g_right if sum_layout == "axis" else None)
+
+        @jax.jit
+        def _kernel(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
+                    E_A, mask_A, E_ref_A, E_ref_B, t_node, w_operands, g_load):
+            factors_by_panel, poles_by_panel, intervals, w_load = w_operands
+            rows_spec = GREEN_ROWS_SPEC if sum_layout == "axis" else P(None, None, "x", "y")
+            right_spec = P(None, None, "y") if sum_layout == "axis" else P(None, "x", None, "y")
+            rows_all = jax.lax.with_sharding_constraint(psi_coh_xn, NamedSharding(mesh_xy, rows_spec))
+            g_right = jax.lax.with_sharding_constraint(psi_coh_yr, NamedSharding(mesh_xy, right_spec))
+            left_all, right_all = projection_complete(psi_proj_xr, psi_proj_yn, mesh_xy)
+            bracket_masks, bracket_ranges, live = bracket_selectors(mask_A, selectors)
+            bracket_bounds = tuple(
+                _support_band_interval(E_A, sel, energy_windows=energy_windows, band_range=br)
+                for sel, br in zip(bracket_masks, bracket_ranges))
+            if spec.brackets is not None:
+                live = [jnp.any(hi > lo) for lo, hi in bracket_bounds]
+            bracket_phases = tuple(_bracket_phases(E_A, sel, E_ref_A, t_node) for sel in bracket_masks)
+            zero = jax.lax.with_sharding_constraint(
+                jnp.zeros((1, px * py * n_parent, nb_sig, nb_sig), jnp.complex128), partial_spec)
+            left = jnp.conj(left_all)
+            output_bounds = (None if output_blocks == (None,) else _window_table(tuple(
+                (b[0], b[0] + (b[3] - 1) * b[2] + b[1]) for b in output_blocks)))
+
+            def _green_window(s):
+                if sum_layout == "axis":
+                    return window_green_rows(rows_all, mesh_xy, s, R)
+                return window_rows(rows_all, mesh_xy, s, R, axis=2, spec=rows_spec)
+
+            def _one_pass(accs, Wp, Wtp, g_rows, left_w, w_pass, g_pass, rows_live):
+                w_prep = None if use_fused_w else kconv9(Wp, Wtp, w_pass, live=rows_live)
+                faces = (left_w, right_all)
+
+                def _call_conv(G_in, Gt_in, *, conj_partner, block_rows=None, live_in=None):
+                    if use_fused_w:
+                        return conv(G_in, Gt_in, Wp, Wt=Wtp, conj_partner=conj_partner,
+                                    rows=block_rows, load=g_pass, w_load=w_pass, live=live_in)
+                    return conv(G_in, Gt_in, w_prep, conj_partner=conj_partner,
+                                rows=block_rows, load=g_pass, live=live_in)
+
+                if fuse_brackets:
+                    g_sharding = NamedSharding(mesh_xy, P(None, "x", None, "y", None))
+                    g_zero = jax.lax.with_sharding_constraint(
+                        jnp.zeros((n_parent, px * R, ns, n_rmu, ns), jnp.complex128), g_sharding)
+                    gs, gts = [], []
+                    for sel, bounds_b, phases_b, live_b in zip(
+                            bracket_masks, bracket_bounds, bracket_phases, live):
+                        def _do(_=None, sel=sel, bounds_b=bounds_b, phases_b=phases_b):
+                            G = _green(g_rows, g_right, E_A, sel, E_ref_A, t_node, bounds_b, phases_b)
+                            return G.G, (G.G if G.transpose is None else G.transpose)
+                        gb, gtb = _do() if live_b is None else jax.lax.cond(live_b, _do, lambda _: (g_zero, g_zero), None)
+                        gs.append(gb)
+                        gts.append(gtb)
+                    sigma_all = _call_conv(jnp.stack(gs, axis=0), jnp.stack(gts, axis=0),
+                                           conj_partner=False, live_in=rows_live)
+                    out = []
+                    for b_i, live_b in enumerate(live):
+                        sig_b = sigma_all[b_i]
+                        out.append(project.accumulate(faces, sig_b, acc=accs[b_i]) if live_b is None
+                                   else jax.lax.cond(live_b, lambda a, s=sig_b: project.accumulate(faces, s, acc=a),
+                                                     lambda a: a, accs[b_i]))
+                    return tuple(out)
+
+                out = []
+                for b_i, (sel, bounds_b, phases_b) in enumerate(
+                        zip(bracket_masks, bracket_bounds, bracket_phases)):
+                    if b_i:
+                        if use_fused_w:
+                            prev, Wp, g_rows = jax.lax.optimization_barrier((tuple(out), Wp, g_rows))
+                        else:
+                            prev, w_prep, g_rows = jax.lax.optimization_barrier((tuple(out), w_prep, g_rows))
+                        out = list(prev)
+
+                    def _add(acc, sel=sel, bounds_b=bounds_b, phases_b=phases_b,
+                             w_prep=w_prep, Wp=Wp, g_rows=g_rows):
+                        G = _green(g_rows, g_right, E_A, sel, E_ref_A, t_node, bounds_b, phases_b)
+                        if output_blocks == (None,):
+                            sigma = _call_conv(G.G, G.transpose, conj_partner=G.conj_partner,
+                                               live_in=rows_live)
+                            return project.accumulate(faces, sigma, acc=acc)
+
+                        def _obody(total, j):
+                            bounds = jax.lax.optimization_barrier(jax.lax.dynamic_index_in_dim(
+                                output_bounds, j, 0, keepdims=False))
+                            lo_b = jnp.maximum(bounds[0], rows_live[0])
+                            live_r = jnp.stack((lo_b, jnp.maximum(lo_b, jnp.minimum(bounds[1], rows_live[1]))))
+
+                            def _blk(total, block_rows):
+                                source_rows = jnp.asarray(x_block_rows(block_rows))
+                                stored_live = jnp.stack((jnp.sum(source_rows < live_r[0]),
+                                                         jnp.sum(source_rows < live_r[1]))).astype(jnp.int32)
+                                sigma = _call_conv(G.G, G.transpose, conj_partner=G.conj_partner,
+                                                   block_rows=block_rows, live_in=stored_live)
+                                return project.accumulate(faces, sigma, rows=block_rows, acc=total)
+                            branches = tuple(partial(_blk, block_rows=blk) for blk in output_blocks)
+                            return jax.lax.switch(j, branches, total), None
+                        return jax.lax.scan(_obody, acc, jnp.arange(len(output_blocks), dtype=jnp.int32),
+                                            unroll=1)[0]
+                    out.append(_add(accs[b_i]) if live[b_i] is None
+                               else jax.lax.cond(live[b_i], _add, lambda a: a, accs[b_i]))
+                return tuple(out)
+
+            def _step(s, lo, hi, accs):
+                Wp, Wtp = _synth_window(factors_by_panel, poles_by_panel, intervals, E_ref_B, t_node, s, lo, hi)
+                return _one_pass(accs, Wp, Wtp, _green_window(s),
+                                 window_rows(left, mesh_xy, s, R, axis=3, live=(lo, hi)),
+                                 window_load(w_load, mesh_xy, s, lo, hi, R),
+                                 window_load(g_load, mesh_xy, s, lo, hi, R, ns),
+                                 jnp.stack([lo, hi]).astype(jnp.int32))
+
+            accs = scan_passes(windows, _step, (zero,) * len(selectors))
+            if defer_finish:
+                if spec.brackets is None:
+                    return jax.lax.with_sharding_constraint(
+                        accs[0][0], NamedSharding(mesh_xy, P(("x", "y"), None, None)))
+                return jax.lax.with_sharding_constraint(
+                    jnp.concatenate(accs, axis=0),
+                    NamedSharding(mesh_xy, P(None, ("x", "y"), None, None)))
+            if spec.brackets is None:
+                return finish(accs[0])
+            return jax.lax.with_sharding_constraint(
+                finish(jnp.concatenate(accs, axis=0), stacked=True),
+                NamedSharding(mesh_xy, P(None, None, "x", "y")))
+
+        _kernel.price = price
+        return _kernel
+
+    orient_cache: dict = {}
+
+    def _row_spatial_for(orientation):
+        if orientation not in orient_cache:
+            orient_cache[orientation] = _make_row_spatial(orientation)
+        return orient_cache[orientation]
+
+    primary = _row_spatial_for("pair")
+    spatial_key = (
+        "scalar-parent-row-synth", mesh_xy, kgrid, spec.brackets, sum_layout,
+        bool(spec.defer_finish), w_synthesis.q_wedge.wedge_key(), R, len(windows),
+        tuple(sorted(spec.face_kwargs.items(), key=lambda kv: kv[0])))
+    log.debug(f"Sigma tangential 1D row synthesis: {len(windows)} row pass(es) of {R}/{local_rows} rows")
+    return SynthesisTau(
+        primary, w_synthesis, prepared[1], prepared[3], w_synthesis.native,
+        "sigma.synthesis.window", meta, spatial_key, (spec.k_unfold_plan,),
+        kconv_tables=sigma_kconv_tables(mesh_xy, spec.k_unfold_plan),
+        overlap=window_pairing(mesh_xy), row_spatial_for=_row_spatial_for)
+
+
 def _build_scalar_synthesis_tau(spec: _SigmaWindowSpec, w_synthesis, prepared, sum_layout, meta, mesh_xy):
     """Build the scalar parent-k :class:`SynthesisTau` (shared by compile-ahead and sweep)."""
+    row_tau = _build_scalar_row_synthesis_tau(spec, w_synthesis, prepared, sum_layout, meta, mesh_xy)
+    if row_tau is not None:
+        return row_tau
     from gw.ppm_accumulators import window_pairing
     from gw.ppm_tau_kernel import sigma_kconv_tables, sigma_pass_price
     kgrid = (int(meta.nkx), int(meta.nky), int(meta.nkz))
