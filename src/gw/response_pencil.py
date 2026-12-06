@@ -99,7 +99,7 @@ def _m_bucket_extent(m: int, size_buck: int) -> int:
 def _use_bucketed_pencil() -> bool:
     """Power-of-2 bucketing on non-ROCm legs (rocSOLVER zheevd fails on padded dilations)."""
     import lxkit
-    return lxkit.device_vendor(jax.devices()[0]) != "amd"
+    return lxkit.device_vendor(jax.devices()[0]) != "rocm"
 
 
 def _pencil_bucketed(zp_flat, col_flat, pole_id, live_col, size_val, padding, step,
