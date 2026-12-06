@@ -8,6 +8,7 @@
 #include <exception>
 #include <mutex>
 #include <sstream>
+#include <string>
 #include <vector>
 
 #include <cublas_v2.h>
@@ -68,7 +69,34 @@ inline constexpr size_t kMaxPersistentDeviceWorkspaceBytes = size_t(2) << 30;
 
 void ensure_workspace(LorraxCusolverMpCtx* ctx, size_t d_need, size_t h_need);
 bool try_ensure_device_workspace(LorraxCusolverMpCtx* ctx, size_t d_need, void** d_out);
+bool release_device_workspace(LorraxCusolverMpCtx* ctx);
+void release_all_device_workspaces();
 void ensure_cublasmp(LorraxCusolverMpCtx* ctx);
+
+inline ::xla::ffi::Error ensure_local_blas(LorraxCusolverMpCtx* ctx)
+{
+    if (!ctx->local_blas_handle) {
+        cublasStatus_t st = cublasCreate(&ctx->local_blas_handle);
+        if (st != CUBLAS_STATUS_SUCCESS) {
+            return ::xla::ffi::Error(::xla::ffi::ErrorCode::kInternal,
+                                     "cublasCreate(local_blas_handle) failed: status=" +
+                                     std::to_string(int(st)));
+        }
+    }
+    cublasStatus_t st = cublasSetStream(ctx->local_blas_handle, ctx->stream);
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        return ::xla::ffi::Error(::xla::ffi::ErrorCode::kInternal,
+                                 "cublasSetStream(local_blas_handle) failed: status=" +
+                                 std::to_string(int(st)));
+    }
+    st = cublasSetPointerMode(ctx->local_blas_handle, CUBLAS_POINTER_MODE_HOST);
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        return ::xla::ffi::Error(::xla::ffi::ErrorCode::kInternal,
+                                 "cublasSetPointerMode(local_blas_handle) failed: status=" +
+                                 std::to_string(int(st)));
+    }
+    return ::xla::ffi::Error::Success();
+}
 
 // ---- Shared FFI helpers (header-only, hidden via exports_cuda.map *lorrax_ffi*) ----
 struct NvtxRange {

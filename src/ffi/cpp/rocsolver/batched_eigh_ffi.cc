@@ -276,8 +276,8 @@ static ffi::Error run(lrx::gpu::Stream stream, ffi::AnyBuffer a,
     }
     FFI_RETURN_IF_ERROR(valid_shape(kind, n, batch, lower, jacobi, tile_bytes));
     if (v->element_type() != dt || v->element_count() != a.element_count() ||
-        w->element_type() != ffi::DataType::F64 || w->element_count() != batch * n ||
-        info->element_count() != batch)
+        w->element_type() != ffi::DataType::F64 || w->element_count() != static_cast<size_t>(batch * n) ||
+        info->element_count() != static_cast<size_t>(batch))
         return ffi::Error(ffi::ErrorCode::kInvalidArgument, "GATE rocsolver-eigh-results: want v like a, f64 w and s32 info");
     if (!n || !batch) {
         if (arena->element_count() != 0)
@@ -293,7 +293,8 @@ static ffi::Error run(lrx::gpu::Stream stream, ffi::AnyBuffer a,
     if (arena->dimensions().size() != 1 || static_cast<size_t>(arena->element_count()) != p.total) {
         std::ostringstream os;
         os << "GATE rocsolver-eigh-workspace: explicit result has " << arena->element_count()
-           << " B, want " << p.total;
+           << " B, want " << p.total << " (n=" << n << ", batch=" << batch
+           << ", arena_rank=" << arena->dimensions().size() << ")";
         return ffi::Error(ffi::ErrorCode::kInvalidArgument, os.str());
     }
     const size_t item = kind == 3 ? 16 : 8;

@@ -28,7 +28,6 @@
 #include <mutex>
 #include <sstream>
 #include <string>
-#include <vector>
 
 #include <mpi.h>
 
@@ -42,6 +41,9 @@
 #include "blacs_grid.h"
 
 namespace lorrax_ffi::scalapack_getrf_getrs {
+
+static_assert(sizeof(int) == sizeof(int32_t) && alignof(int) == alignof(int32_t),
+              "LP64 ScaLAPACK Fortran int must match int32_t");
 
 namespace ffi = ::xla::ffi;
 using lorrax_ffi::mesh::MeshCtx;
@@ -148,12 +150,12 @@ static ffi::Error GetrfImpl(
 
     const int i_n = static_cast<int>(n);
     const int ione = 1;
-    std::vector<int> ipiv(static_cast<size_t>(want));
     for (int64_t iq = 0; iq < nq; ++iq) {
         T* A_slice_ptr = LU_out + iq * A_slice;
+        int32_t* out_row = ipiv_out + iq * ipiv_len;
         int info = 0;
         Getrf<T>::call(&i_n, &i_n, A_slice_ptr, &ione, &ione, desca,
-                       ipiv.data(), &info);
+                       reinterpret_cast<int*>(out_row), &info);
         if (info != 0) {
             std::ostringstream os;
             os << "scalapack pXgetrf (q=" << iq << ") info=" << info
@@ -162,11 +164,9 @@ static ffi::Error GetrfImpl(
                                        : ffi::ErrorCode::kInvalidArgument,
                               os.str());
         }
-        int32_t* out_row = ipiv_out + iq * ipiv_len;
-        for (int64_t i = 0; i < want; ++i)
-            out_row[i] = static_cast<int32_t>(ipiv[i]);
-        for (int64_t i = want; i < ipiv_len; ++i)
-            out_row[i] = 0;
+        if (ipiv_len > want) {
+            std::memset(out_row + want, 0, static_cast<size_t>(ipiv_len - want) * sizeof(int32_t));
+        }
     }
     return ffi::Error::Success();
 }
@@ -271,16 +271,13 @@ static ffi::Error GetrsImpl(
         std::memcpy(X_out, B_in, nq * B_slice * sizeof(T));
     }
 
-    std::vector<int> ipiv(static_cast<size_t>(want));
     for (int64_t iq = 0; iq < nq; ++iq) {
         const T* LU_slice_ptr = LU_in + iq * A_slice;
         T* X_slice_ptr = X_out + iq * B_slice;
-        const int32_t* piv_row = ipiv_in + iq * ipiv_len;
-        for (int64_t i = 0; i < want; ++i)
-            ipiv[i] = static_cast<int>(piv_row[i]);
+        const int* piv_row = reinterpret_cast<const int*>(ipiv_in + iq * ipiv_len);
         info = 0;
         Getrs<T>::call("N", &i_n, &i_nrhs, LU_slice_ptr, &ione, &ione, desca,
-                       ipiv.data(), X_slice_ptr, &ione, &ione, descb, &info);
+                       piv_row, X_slice_ptr, &ione, &ione, descb, &info);
         if (info != 0) {
             std::ostringstream os;
             os << "scalapack pXgetrs (q=" << iq << ") info=" << info;

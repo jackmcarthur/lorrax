@@ -512,9 +512,12 @@ def reshard_rounds_call(op: str, mesh: Mesh, *ops, rounds: int, shifted: bool = 
     """Route (c) on a face stack in ``rounds`` slices of ``m = ceil(B/rounds)`` matrices.
 
     Supports single-operand eigh ops (``eigh``, ``checked_eigh``, ``normal_eigh``)
-    and two-operand ``solve_lu`` (``A, B``). One ``lax.scan`` over slice starts
-    writes each round in place into the face output(s), holding one slice's whole
-    matrices per rank at a time.
+    and two-operand ``solve_lu`` (``A, B``). One ``lax.scan`` (``unroll=1``)
+    over slice starts writes each round in place into the face output(s),
+    holding strictly one slice's whole matrices per rank at a time so peak
+    HBM stays within ``plan._stack_bytes`` (rounds >= 2 are chosen specifically
+    when a single round fills the admitted room, so prefetching round r+1's
+    ``all_to_all`` into the scan carry would double live whole-matrix HBM).
     """
     nb = int(ops[0].shape[0])
     rounds = max(1, min(int(rounds), nb))
@@ -568,7 +571,7 @@ def reshard_rounds_call(op: str, mesh: Mesh, *ops, rounds: int, shifted: bool = 
                                 jax.lax.dynamic_update_slice_in_dim(z_all, z, start, axis=0), face)), None
                 init = (jnp.zeros((nb, n), real),
                         jax.lax.with_sharding_constraint(jnp.zeros_like(a), face))
-                (w, z), _ = jax.lax.scan(body, init, starts)
+                (w, z), _ = jax.lax.scan(body, init, starts, unroll=1)
                 return w, z
         _JIT_CACHE[key] = fn
     return fn(*ops)

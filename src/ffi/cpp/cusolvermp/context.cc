@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -17,6 +19,9 @@
 #include "ctx.h"
 
 namespace lorrax_ffi::cusolvermp {
+
+static std::mutex live_ctx_mu;
+static std::set<LorraxCusolverMpCtx*> live_ctxs;
 
 static void throw_if_cuda(cudaError_t st, const char* what) {
     if (st == cudaSuccess) return;
@@ -139,6 +144,10 @@ int64_t create_context(int rank, int world_size,
         throw_if_cuda(cudaEventCreateWithFlags(ev, cudaEventDisableTiming), label);
     }
     ctx->active_subspace_host_ranges.resize(size_t(2) * size_t(world_size));
+    {
+        std::lock_guard<std::mutex> lock(live_ctx_mu);
+        live_ctxs.insert(ctx);
+    }
 
     return reinterpret_cast<int64_t>(ctx);
 }
@@ -146,6 +155,10 @@ int64_t create_context(int rank, int world_size,
 void destroy_context(int64_t ctx_handle) {
     if (ctx_handle == 0) return;
     auto* ctx = reinterpret_cast<LorraxCusolverMpCtx*>(ctx_handle);
+    {
+        std::lock_guard<std::mutex> lock(live_ctx_mu);
+        live_ctxs.erase(ctx);
+    }
     if (ctx->stream) (void)cudaStreamSynchronize(ctx->stream);
 
     if (ctx->local_blas_handle) { cublasDestroy(ctx->local_blas_handle); ctx->local_blas_handle = nullptr; }
@@ -226,10 +239,31 @@ void ensure_workspace(LorraxCusolverMpCtx* ctx, size_t d_need, size_t h_need) {
     }
 }
 
+bool release_device_workspace(LorraxCusolverMpCtx* ctx) {
+    if (ctx == nullptr || ctx->d_workspace == nullptr) return true;
+    if (ctx->stream != nullptr && cudaStreamSynchronize(ctx->stream) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    (void)cudaFree(ctx->d_workspace);
+    ctx->d_workspace = nullptr;
+    ctx->d_workspace_bytes = 0;
+    return true;
+}
+
+void release_all_device_workspaces() {
+    std::lock_guard<std::mutex> lock(live_ctx_mu);
+    for (LorraxCusolverMpCtx* ctx : live_ctxs) {
+        (void)release_device_workspace(ctx);
+    }
+}
+
 bool try_ensure_device_workspace(LorraxCusolverMpCtx* ctx, size_t d_need, void** d_out) {
     if (d_need == 0) { *d_out = nullptr; return true; }
     const size_t aligned = align256(d_need);
     if (aligned < d_need || aligned > kMaxPersistentDeviceWorkspaceBytes) {
+        // Reclaim any pinned persistent workspace before falling back to XLA's pool.
+        (void)release_device_workspace(ctx);
         *d_out = nullptr;
         return false;
     }
@@ -237,15 +271,9 @@ bool try_ensure_device_workspace(LorraxCusolverMpCtx* ctx, size_t d_need, void**
         *d_out = ctx->d_workspace;
         return true;
     }
-    if (ctx->d_workspace != nullptr) {
-        if (ctx->stream != nullptr && cudaStreamSynchronize(ctx->stream) != cudaSuccess) {
-            (void)cudaGetLastError();
-            *d_out = nullptr;
-            return false;
-        }
-        (void)cudaFree(ctx->d_workspace);
-        ctx->d_workspace = nullptr;
-        ctx->d_workspace_bytes = 0;
+    if (!release_device_workspace(ctx)) {
+        *d_out = nullptr;
+        return false;
     }
     void* ptr = nullptr;
     if (cudaMalloc(&ptr, aligned) != cudaSuccess || ptr == nullptr) {
@@ -271,3 +299,7 @@ int smoke_allreduce_sum(int64_t ctx_handle, uintptr_t device_ptr, int nelems) {
 }
 
 }  // namespace lorrax_ffi::cusolvermp
+
+extern "C" void lrx_cusolvermp_release_workspace() {
+    lorrax_ffi::cusolvermp::release_all_device_workspaces();
+}

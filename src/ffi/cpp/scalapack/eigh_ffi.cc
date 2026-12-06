@@ -46,10 +46,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <sstream>
+#include <tuple>
 #include <type_traits>
-#include <vector>
 
 #include <mpi.h>
 
@@ -73,6 +75,45 @@ struct WorkSizes {
     int lrwork = 1;   // RWORK (pzheevd only)
     int liwork = 1;   // IWORK
 };
+
+struct AlignedFree {
+    void operator()(void* p) const noexcept { std::free(p); }
+};
+
+static inline size_t align64(size_t n) { return (n + 63) & ~size_t(63); }
+
+// Process-lifetime 64-byte-aligned uninitialized host scratch pool, serialized
+// by host_collective_mutex() in EighDispatch.  Avoids per-call vector zero-fill
+// and mmap/munmap page-fault churn.
+static ffi::Error ensure_aligned_pool(size_t need, char** out) {
+    static std::unique_ptr<char, AlignedFree> buf;
+    static size_t cap = 0;
+    const size_t aligned = std::max<size_t>(align64(need), size_t(64));
+    if (aligned < need) {
+        return ffi::Error(ffi::ErrorCode::kResourceExhausted,
+                          "scalapack.eigh: aligned workspace byte span overflow");
+    }
+    if (aligned > cap) {
+        buf.reset();
+        cap = 0;
+        void* p = std::aligned_alloc(64, aligned);
+        if (p == nullptr) {
+            std::ostringstream os;
+            os << "scalapack.eigh: std::aligned_alloc(" << aligned << " B) failed";
+            return ffi::Error(ffi::ErrorCode::kResourceExhausted, os.str());
+        }
+        buf.reset(static_cast<char*>(p));
+        cap = aligned;
+    }
+    *out = buf.get();
+    return ffi::Error::Success();
+}
+
+using WorkKey = std::tuple<int, int, int, int>;  // (ictxt, is_complex, n, g)
+static std::map<WorkKey, WorkSizes>& work_cache() {
+    static std::map<WorkKey, WorkSizes> cache;
+    return cache;
+}
 
 // One templated seam over the two ABIs.  pdsyevd has NO RWORK argument,
 // so the real specialisation ignores rwork/lrwork entirely.
@@ -147,10 +188,16 @@ static ffi::Error EighImpl(
         return ffi::Error(ffi::ErrorCode::kInvalidArgument, os.str());
     }
 
-    // ---- workspace: vendor query, floored by the netlib formulas -----
-    std::vector<T> A_scratch(static_cast<size_t>(slice ? slice : 1));
+    // ---- workspace: cached per (ictxt, dtype, n, g), floored by netlib ----
+    const size_t a_bytes = static_cast<size_t>(slice ? slice : 1) * sizeof(T);
+    const WorkKey wkey{ictxt, std::is_same_v<T, double> ? 0 : 1, i_n, i_g};
     WorkSizes ws;
-    {
+    if (auto it = work_cache().find(wkey); it != work_cache().end()) {
+        ws = it->second;
+    } else {
+        char* query_buf = nullptr;
+        if (auto e = ensure_aligned_pool(a_bytes, &query_buf); !e.success()) return e;
+        T* A_query = reinterpret_cast<T*>(query_buf);
         // NP0/MQ0/NQ0 are the "worst rank" local extents the reference
         // formulas are written against (row/col origin 0).  Compute every
         // size in int64_t and guard before narrowing to LP64 Fortran int32.
@@ -202,7 +249,7 @@ static ffi::Error EighImpl(
         int    iq = 0;
         const int minus1 = -1;
         info = 0;
-        call_evd<T>(&i_n, A_scratch.data(), desc, W_out,
+        call_evd<T>(&i_n, A_query, desc, W_out,
                     Z_out, desc, &wq, &minus1, &rq, &minus1, &iq, &minus1,
                     &info);
         if (info != 0) {
@@ -236,10 +283,11 @@ static ffi::Error EighImpl(
         ws.lwork  = static_cast<int>(std::max<int64_t>(lwork64, 1));
         ws.lrwork = static_cast<int>(std::max<int64_t>(lrwork64, 1));
         ws.liwork = static_cast<int>(std::max<int64_t>(liwork64, 1));
+        work_cache().emplace(wkey, ws);
 
         // Workspace can dwarf the local matrix block on a small grid, and
         // it is invisible to the JAX-side memory planner (it is malloc'd
-        // here, not an XLA buffer).  Driver debug prints it once per call so
+        // here, not an XLA buffer).  Driver debug prints it once per shape so
         // a planner surprise is diagnosable.
         static const bool log_ws = mklpin::debug_print_here();
         if (log_ws) {
@@ -255,22 +303,40 @@ static ffi::Error EighImpl(
         }
     }
 
-    std::vector<T>      work(static_cast<size_t>(ws.lwork));
-    std::vector<double> rwork(static_cast<size_t>(ws.lrwork));
-    std::vector<int>    iwork(static_cast<size_t>(ws.liwork));
+    const size_t w_bytes  = static_cast<size_t>(ws.lwork) * sizeof(T);
+    const size_t rw_bytes = static_cast<size_t>(ws.lrwork) * sizeof(double);
+    const size_t iw_bytes = static_cast<size_t>(ws.liwork) * sizeof(int);
+    const size_t a_span   = align64(a_bytes);
+    const size_t w_span   = align64(w_bytes);
+    const size_t rw_span  = align64(rw_bytes);
+    const size_t iw_span  = align64(iw_bytes);
+    constexpr size_t kMaxSz = std::numeric_limits<size_t>::max();
+    if (a_span < a_bytes || w_span < w_bytes || rw_span < rw_bytes || iw_span < iw_bytes ||
+        a_span > kMaxSz - w_span || a_span + w_span > kMaxSz - rw_span ||
+        a_span + w_span + rw_span > kMaxSz - iw_span) {
+        return ffi::Error(ffi::ErrorCode::kResourceExhausted,
+                          "scalapack.eigh: pooled host workspace byte span overflow");
+    }
+    char* pool_base = nullptr;
+    if (auto e = ensure_aligned_pool(a_span + w_span + rw_span + iw_span, &pool_base); !e.success())
+        return e;
+    T*      A_scratch = reinterpret_cast<T*>(pool_base);
+    T*      work      = reinterpret_cast<T*>(pool_base + a_span);
+    double* rwork     = reinterpret_cast<double*>(pool_base + a_span + w_span);
+    int*    iwork     = reinterpret_cast<int*>(pool_base + a_span + w_span + rw_span);
 
     for (int64_t iq = 0; iq < nq; ++iq) {
         // pXheevd destroys A; stage the (read-only) XLA input.
         if (slice) {
-            std::memcpy(A_scratch.data(), A_in + iq * slice,
+            std::memcpy(A_scratch, A_in + iq * slice,
                         static_cast<size_t>(slice) * sizeof(T));
         }
         info = 0;
-        call_evd<T>(&i_n, A_scratch.data(), desc, W_out + iq * n,
+        call_evd<T>(&i_n, A_scratch, desc, W_out + iq * n,
                     Z_out + iq * slice, desc,
-                    work.data(), &ws.lwork,
-                    rwork.data(), &ws.lrwork,
-                    iwork.data(), &ws.liwork, &info);
+                    work, &ws.lwork,
+                    rwork, &ws.lrwork,
+                    iwork, &ws.liwork, &info);
         if (info != 0) {
             std::ostringstream os;
             os << "scalapack pXheevd (q=" << iq << ") info=" << info
