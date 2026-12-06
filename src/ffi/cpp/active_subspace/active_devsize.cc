@@ -37,10 +37,14 @@ enum Kernel { kPgemm, kReduce, kFillGram, kMirror, kCombine, kStore, kCount };
 static const char* const kNames[kCount] = {"lrx_as_pgemm", "lrx_as_pgemm_reduce",
                                            "lrx_as_fill_gram", "lrx_as_project_mirror",
                                            "lrx_as_combine", "lrx_as_store"};
-constexpr int kNt = 64;          // LRX_NT of the product kernels
+constexpr int kNt = 128;         // LRX_NT of the product/combine kernels (4 warps)
+constexpr int kRa = 32;          // LRX_RA: A rows per product tile
+constexpr int kRb = 16;          // LRX_RB: B rows per product tile
+constexpr int kCm = 16;          // LRX_CM: C rows per combine tile
+constexpr int kCn = 32;          // LRX_CN: V cols per combine tile
 constexpr int kEw = 256;         // threads of the elementwise kernels
-constexpr int kTarget = 1024;    // product work items aimed for (persistent grid)
-constexpr int kTileBytes = 4 * 8 * 16;
+constexpr int kTarget = 512;     // product work items aimed for (persistent grid)
+constexpr int kTileBytes = kRa * kRb * 16;
 
 static ffi::Error fail(const char* gate, const std::string& why,
                        ffi::ErrorCode code = ffi::ErrorCode::kInternal) {
@@ -86,7 +90,7 @@ static ffi::Error kernels(std::string_view cache_dir, const Fns** out) {
 static ffi::Error launch(const Fns* f, Kernel k, long long work, int nt, lrx::gpu::Stream s,
                          void** args) {
     long long grid = (work + nt - 1) / nt;
-    if (k == kPgemm) grid = work;                          // one block per work item, capped
+    if (k == kPgemm || k == kCombine) grid = work;          // one block per work item, capped
     if (grid < 1) grid = 1;
     if (grid > 4096) grid = 4096;
     const rtc::Result r = rtc::driver_api().LaunchKernel(
@@ -107,10 +111,11 @@ static ffi::Error product(const Fns* f, lrx::gpu::Stream s, const void* a, const
     long long d_ = d;
     const void* q_ = q;
     void* args[] = {&a, &b, &out, &part, &q_, &mode_, &cap_, &nbs_, &d_, &budget, &target};
-    FFI_RETURN_IF_ERROR(launch(f, kPgemm, kTarget, kNt, s, args));
+    const long long max_tiles =
+        static_cast<long long>((cap + kRa - 1) / kRa) * (((mode ? cap : nbs) + kRb - 1) / kRb);
+    FFI_RETURN_IF_ERROR(launch(f, kPgemm, max_tiles > kTarget ? max_tiles : kTarget, kNt, s, args));
     void* rargs[] = {&out, &part, &q_, &mode_, &cap_, &nbs_, &d_, &budget, &target};
-    const long long tiles = static_cast<long long>((cap + 3) / 4) * ((mode ? cap : nbs) + 7) / 8 * 32;
-    return launch(f, kReduce, tiles, kEw, s, rargs);
+    return launch(f, kReduce, max_tiles * (kRa * kRb), kEw, s, rargs);
 }
 
 static ffi::Error fill_gram(const Fns* f, lrx::gpu::Stream s, void* out, const int32_t* q,
@@ -127,8 +132,8 @@ static ffi::Error combine(const Fns* f, lrx::gpu::Stream s, void* x, const void*
     int dk_ = dk, mode_ = mode, cap_ = cap, nb_ = nb;
     long long d_ = d;
     void* args[] = {&x, &v, &c, &q_, &dk_, &mode_, &cap_, &nb_, &d_};
-    const long long items = ((d + kNt - 1) / kNt) * ((nb + 7) / 8);
-    return launch(f, kCombine, items * kNt, kNt, s, args);
+    const long long items = ((d + kCn - 1) / kCn) * ((nb + kCm - 1) / kCm);
+    return launch(f, kCombine, items, kNt, s, args);
 }
 
 static bool fits(int64_t n) { return n >= 1 && n <= INT_MAX; }
