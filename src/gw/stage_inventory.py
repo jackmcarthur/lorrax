@@ -212,7 +212,7 @@ def _tangential_route(d: Deck, P: int, *, budget: float) -> dict:
     """The tangential Sigma call's factor layout and synthesis panel (mpa.sigma's own route)."""
     from types import SimpleNamespace
     from gw.mpa.sigma import (_tangential_panel_cost, _tangential_resident_bytes,
-                              tangential_panel_route)
+                              tangential_panel_route, tangential_row_window)
     from runtime.padding import combined_divisor
     px, py = _mesh(P)
     mu = _pad(d.nmu, P)
@@ -221,14 +221,20 @@ def _tangential_route(d: Deck, P: int, *, budget: float) -> dict:
     mesh = SimpleNamespace(shape={"x": px, "y": py}, size=P, axis_names=("x", "y"))
     unit = C16 * d.nk * (d.ns * mu) ** 2 / P               # tangential_recipe's U
     route = d.tangential_route
+    L = mu // px
+    g = max(1, -(-L // 256))
+    row_win = tangential_row_window(meta, header, mesh_xy=mesh, budget=budget,
+                                    cuts=lambda: range(g, L, g))
     layout, best = tangential_panel_route(meta, header, mesh_xy=mesh,
                                           layout="face" if route == "auto" else route,
-                                          budget=budget, unit=unit, prefer_axis=route == "auto")
+                                          budget=budget, unit=unit, prefer_axis=route == "auto",
+                                          row_window=row_win)
     b, c = (1, combined_divisor(px, py)) if best is None else best[2:]
-    return dict(layout=layout, b=b, c=c,
+    return dict(layout=layout, b=b, c=c, row_window=row_win,
                 resident=_tangential_resident_bytes(meta, header, mesh_xy=mesh, layout=layout),
                 workspace=_tangential_panel_cost(meta, header, b, c, mesh_xy=mesh,
-                                                 layout=layout)["workspace_bytes_per_rank"])
+                                                 layout=layout,
+                                                 row_window=row_win)["workspace_bytes_per_rank"])
 
 
 def stage_prices(d: Deck, P: int) -> dict:
@@ -239,7 +245,7 @@ def stage_prices(d: Deck, P: int) -> dict:
 
 @lru_cache(maxsize=4096)
 def _stage_prices(d: Deck, P: int) -> tuple:
-    from gw.w_isdf import dyson_lu_workspace, dyson_room, dyson_route_prices
+    from gw.w_isdf import dyson_lu_workspace, dyson_q_chunk, dyson_room, dyson_route_prices
     u = _units(d, P)
     px, py = _mesh(P)
     M, QM, F, PsiG, n2, mu = u["M"], u["QM"], u["F"], u["PsiG"], u["n2"], u["mu"]
@@ -301,18 +307,23 @@ def _stage_prices(d: Deck, P: int) -> tuple:
                                         "V(q) + faces + chi0", f"wedge slice [{trace}]", P)),)
     # The distributed route adds cuSOLVERMp's solve workspace outside XLA (w_isdf.dyson_lu_workspace:
     # the measured rows at the layout its plan runs in the run's room, w_isdf.dyson_room) and both
-    # cuSOLVERMp contexts (the eigh grid's and the LU grid's); a mesh cuSOLVERMp refuses leaves the
-    # local route.
+    # cuSOLVERMp contexts (the eigh grid's and the LU grid's), chunking the q axis automatically
+    # via w_isdf.dyson_q_chunk when stacking all Q exceeds comfortable room; a mesh cuSOLVERMp
+    # refuses leaves the local route (which stages in 1-round P-sized chunks when Q > P).
     contexts = CONTEXT + SECOND_CONTEXT
+    alloc_room = BUDGET["distributed"] - 3 * d.nq * M - F
+    q_chunk = dyson_q_chunk(mu, d.nq, P, BUDGET["distributed"], contexts=contexts,
+                            allocator_room=alloc_room)
     try:
-        room = dyson_room(mu, d.nq, P, BUDGET["distributed"], contexts,
-                          BUDGET["distributed"] - 3 * d.nq * M - F)
+        room = dyson_room(mu, d.nq, P, BUDGET["distributed"], contexts, alloc_room,
+                          q_chunk=q_chunk)
         lu_ws = (dyson_lu_workspace(mu, px, py, room=room) if P > 1
                  else memory.Term(source="one rank: no mesh LU"))
     except ValueError:
         lu_ws = None
     loc, dist = dyson_route_prices(mu, d.nq, P, memory.Term(
-        contexts, source="lxkit.legs CUDA contexts, both cuSOLVERMp grids"), lu_ws)
+        contexts, source="lxkit.legs CUDA contexts, both cuSOLVERMp grids"), lu_ws,
+        q_chunk=q_chunk)
     # Beside the solve: the faces and, on a slab, the long-range channel's V (chi0's residents).
     beside = _p("W", F + (nV - 1) * QM, 0.0, "faces + the slab's second V(q)", "", P)
     st["W"] = (("local", loc + beside),) + (
@@ -341,18 +352,23 @@ def _stage_prices(d: Deck, P: int) -> tuple:
         # schedule takes (mpa.sigma.tangential_panel_route: replicated pole columns, factors
         # on one mesh axis each, where they fit; else the 2-D face layout, 32 Q mu K / P, in
         # b-parent x c-column panels), priced by its _tangential_resident_bytes /
-        # _tangential_panel_cost.  The window also holds the W(tau) pair on the irreducible q
-        # (2 QM) and the GN-PPM row pass with its excess, which bound the panel from below.
-        # No full-zone G or W is formed (the Sigma load unfolds the pair).
-        # Large-Q memory item (not implemented): synthesizing W(tau) on each row pass's rows
-        # instead of every local row would drop the pair's 2·16·Q·mu²/P to 2·16·Q·R·mu/P.
+        # _tangential_panel_cost.  When full-face realize_pair exceeds the tile/room envelope
+        # (mpa.sigma.tangential_row_window), W(tau) synthesis + realize_pair runs inside the
+        # existing 1D μ-row scan (R rows instead of mu/px), dropping the W pair from 2 QM to
+        # 2·16·Q·R·mu/py and workspace from _W_PAIR_TILES·b·M to _W_PAIR_TILES·b·16·R·mu/py.
         tan = _tangential_route(d, P, budget=BUDGET["local"] - (nV * QM + QM + F))
-        floor = 2 * QM + _sigma_new(d, P, static=False) + 0.04 * d.nk * d.nq * M
+        row_win = tan["row_window"]
+        w_pair = 2 * C16 * d.nq * row_win * (mu // py) if row_win is not None else 2 * QM
+        sigma_new = _sigma_new(d, P, static=False)
+        floor = w_pair + sigma_new + 0.04 * d.nk * d.nq * M
+        ws_total = (tan["workspace"] + w_pair) if row_win is not None else tan["workspace"]
+        panel_desc = (f"1D row-window R={row_win}/{mu // px} synthesis panel b={tan['b']} c={tan['c']}"
+                      if row_win is not None else f"synthesis panel b={tan['b']} c={tan['c']}")
         st["Sigma tau sweep (tangential)"] = (("only", _p(
             "Sigma tau sweep (tangential)", nV * QM + QM + F + tan["resident"],
-            max(tan["workspace"], floor),
+            max(ws_total, floor),
             f"V(q) + B + faces + pole factors ({tan['layout']} layout)",
-            f"synthesis panel b={tan['b']} c={tan['c']} (mpa.sigma._tangential_panel_cost), "
+            f"{panel_desc} (mpa.sigma._tangential_panel_cost), "
             f"at least the W pair + row pass [{trace}]", P)),)
     # sigma.exec beyond the sweep (the report's "Sigma other"): the pole synthesis kernel's
     # temp (<= 2.5 QM) and the fit's output beside the pole pair, and the sweep's band-complete
