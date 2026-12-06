@@ -196,7 +196,7 @@ def test_byte_driven_routing_local_batch_qp_fastpath_qc_tables_and_pruning(mesh2
             mp.setattr(pm, "mesh_platform", lambda _m, p=plat: p)
             mp.setattr(pm, "resolve_eigh_capacity", lambda *a, pv=prov, **k: (pv, None))
             pm._STACK_CLASSES.clear(); pm._STACK_ROUTES.clear()
-            ed = pm.ROUTE_BACKEND_BATCHED if prov == "scalapack" else pm.ROUTE_SCAN
+            ed = pm.ROUTE_BACKEND_BATCHED
             assert pm.plan("eigh", mesh2x2, backend="auto", n=2048, budget_bytes=32 << 30, batched_route="auto").stack_route((8, 2048, 2048), np.complex128).route == pm.ROUTE_BATCH_RESHARD
             assert pm.plan("eigh", mesh2x2, backend="auto", n=6144, budget_bytes=32 << 30, batched_route="auto").stack_route((1, 6144, 6144), np.float64).route == pm.ROUTE_BATCH_RESHARD
             assert pm.plan("eigh", mesh2x2, backend="auto", n=6144, budget_bytes=32 << 30, batched_route="auto").stack_route((1, 6144, 6144), np.complex128).route == ed

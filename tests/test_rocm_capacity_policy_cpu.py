@@ -115,7 +115,7 @@ def test_distributed_elpa_prices_its_arena_once_and_local_routes_keep_scratch(mo
     import jax
     from jax.sharding import Mesh
     from distrib_la import plan, workspace
-    from distrib_la.plan import ROUTE_BATCH_RESHARD, ROUTE_SCAN
+    from distrib_la.plan import ROUTE_BACKEND_BATCHED, ROUTE_BATCH_RESHARD
     mesh=Mesh(np.asarray(jax.devices()[:1]).reshape(1,1),('x','y'))
     monkeypatch.setattr(workspace,'mesh_platform',lambda _mesh:'ROCM')
     workspace.local_eigh_workspace.cache_clear()
@@ -128,7 +128,7 @@ def test_distributed_elpa_prices_its_arena_once_and_local_routes_keep_scratch(mo
             whole_local=replace(provider,backend='one_device')
             for batch in (1,3):
                 shape=(batch,n,n)
-                assert provider.known_route(shape,dtype)==ROUTE_SCAN
+                assert provider.known_route(shape,dtype)==ROUTE_BACKEND_BATCHED
                 assert staged.known_route(shape,dtype)==ROUTE_BATCH_RESHARD
                 assert workspace.workspace_bytes_per_rank(provider,'eigh',(shape,),dtype)==0
                 expected=workspace.local_eigh_workspace(mesh,batch,n,dtype)
@@ -239,7 +239,7 @@ def test_measured_stack_placement_keeps_batches_and_unavailable_provider_local(m
                 policy = pm.plan('eigh', mesh, backend='auto', n=n,
                                  budget_bytes=room, batched_route='auto')
                 assert policy.backend == provider
-                assert policy.stack_route((1,n,n), dtype).route == pm.ROUTE_SCAN
+                assert policy.stack_route((1,n,n), dtype).route == pm.ROUTE_BACKEND_BATCHED
                 for nb in (4, 8):
                     result = policy.stack_route((nb,n,n), dtype)
                     assert result.route == pm.ROUTE_BATCH_RESHARD
@@ -252,7 +252,7 @@ def test_measured_stack_placement_keeps_batches_and_unavailable_provider_local(m
                 for n in (5120, 6144):
                     policy = pm.plan('eigh', mesh, backend='auto', n=n,
                                      budget_bytes=room, batched_route='auto')
-                    expected = pm.ROUTE_BATCH_RESHARD if dtype == np.float64 else pm.ROUTE_SCAN
+                    expected = pm.ROUTE_BATCH_RESHARD if dtype == np.float64 else pm.ROUTE_BACKEND_BATCHED
                     assert policy.stack_route((1,n,n), dtype).route == expected
 
         # Time alone must not select a provider whose own quote is over the
