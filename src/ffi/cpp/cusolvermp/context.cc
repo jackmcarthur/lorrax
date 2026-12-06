@@ -128,8 +128,8 @@ int64_t create_context(int rank, int world_size,
         cusolverMpCreateDeviceGrid(ctx->handle, &ctx->grid, ctx->nccl_comm, p, q, layout),
         "cusolverMpCreateDeviceGrid");
 
-    throw_if_cuda(cudaMalloc(&ctx->d_info, sizeof(int)), "cudaMalloc(d_info)");
-    throw_if_cuda(cudaMemset(ctx->d_info, 0, sizeof(int)), "cudaMemset(d_info)");
+    throw_if_cuda(cudaMalloc(&ctx->d_info, 2 * sizeof(int)), "cudaMalloc(d_info)");
+    throw_if_cuda(cudaMemset(ctx->d_info, 0, 2 * sizeof(int)), "cudaMemset(d_info)");
 
     for (auto [ev, label] : {
              std::pair{&ctx->ev_xla_in, "cudaEventCreate(ev_xla_in)"},

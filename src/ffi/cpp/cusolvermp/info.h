@@ -38,10 +38,18 @@ inline ::xla::ffi::Error info_error(LorraxCusolverMpCtx* ctx, const char* routin
 inline ::xla::ffi::Error read_info(LorraxCusolverMpCtx* ctx, const char* routine,
                                    const char* positive, int64_t n, int64_t mb,
                                    int64_t q = -1) {
-    int info = 0;
-    LORRAX_GPU_CHECK(cudaMemcpyAsync(&info, ctx->d_info, sizeof(int),
+    // Agree across the grid via ncclAllReduce(ncclMax) so a single-rank failure
+    // never deadlocks peer ranks entering the next collective.
+    if (ncclAllReduce(ctx->d_info, ctx->d_info + 1, 1, ncclInt, ncclMax,
+                      ctx->nccl_comm, ctx->stream) != ncclSuccess) {
+        return ::xla::ffi::Error(::xla::ffi::ErrorCode::kInternal,
+                                 std::string(routine) + ": ncclAllReduce(info) failed");
+    }
+    int both[2] = {0, 0};
+    LORRAX_GPU_CHECK(cudaMemcpyAsync(both, ctx->d_info, 2 * sizeof(int),
                                      cudaMemcpyDeviceToHost, ctx->stream));
     LORRAX_GPU_CHECK(cudaStreamSynchronize(ctx->stream));
+    const int info = both[0] != 0 ? both[0] : both[1];
     if (info == 0) return ::xla::ffi::Error::Success();
     return info_error(ctx, routine, positive, info, n, mb, q);
 }

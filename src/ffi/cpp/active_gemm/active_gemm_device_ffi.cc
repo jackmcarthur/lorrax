@@ -233,7 +233,7 @@ static ffi::Error Launch(lrx::gpu::Stream stream, ffi::AnyBuffer a, ffi::AnyBuff
         return double(m) * double(n) / (double((m + t - 1) / t * t) * double((n + t - 1) / t * t));
     };
     const bool small = ks.z32 != nullptr && useful(32) > useful(64) + 0.05 &&
-                       (useful(64) < 0.75 || (m < n ? m : n) <= 256) && (m + 31) / 32 <= 65535;
+                       (m + 31) / 32 <= 65535;
     const int64_t bt = small ? 32 : kTm;
     const bool cj = conj_b != 0 && dt == ffi::DataType::C128;   // real B: conj is the identity
     rtc::Function fn = dt == ffi::DataType::C128
