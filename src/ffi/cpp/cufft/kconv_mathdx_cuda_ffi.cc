@@ -216,16 +216,18 @@ __device__ __forceinline__ void lrx_sincospi2(double dot, double* s_out, double*
 // Mode 1 typed parent load helpers: compute the combined umklapp phase exp(2*pi*i*(dl - dr))
 // and parent indices (p, lm, rn, trs) once per (k, j) item so D is never re-read ns^4 times
 // and phase trig runs once per (k, j) (and skipped when diff == 0.0).
-__device__ __forceinline__ lrx_c2 lrx_parent_phase(
+__device__ __forceinline__ int lrx_parent_ids(
     const ParentTables& t, int k, int m, int n, int& p, int& lm, int& rn, int& trs) {
     p = __ldg(t.irr + k);
     const int op = __ldg(t.sym + k);
     trs = __ldg(t.trs + k);
     lm = __ldg(t.left + op * t.mu + m);
     rn = __ldg(t.right + op * t.nu + n);
-    const double* qp = t.q + 3 * p;
-    const double* Lp = t.L + 3 * (op * t.mu + m);
-    const double* Rp = t.R + 3 * (op * t.nu + n);
+    return op;
+}
+__device__ __forceinline__ lrx_c2 lrx_parent_phase_only(
+    const ParentTables& t, int p, int op, int m, int n) {
+    const double* qp = t.q + 3 * p, *Lp = t.L + 3 * (op * t.mu + m), *Rp = t.R + 3 * (op * t.nu + n);
     const double diff = __ldg(qp + 0) * (__ldg(Lp + 0) - __ldg(Rp + 0))
                       + __ldg(qp + 1) * (__ldg(Lp + 1) - __ldg(Rp + 1))
                       + __ldg(qp + 2) * (__ldg(Lp + 2) - __ldg(Rp + 2));
@@ -233,6 +235,11 @@ __device__ __forceinline__ lrx_c2 lrx_parent_phase(
     lrx_c2 ph;
     lrx_sincospi2(diff, &ph.y, &ph.x);
     return ph;
+}
+__device__ __forceinline__ lrx_c2 lrx_parent_phase(
+    const ParentTables& t, int k, int m, int n, int& p, int& lm, int& rn, int& trs) {
+    const int op = lrx_parent_ids(t, k, m, n, p, lm, rn, trs);
+    return lrx_parent_phase_only(t, p, op, m, n);
 }
 __device__ __forceinline__ long long lrx_parent_index(
     const ParentTables& t, int p, int lm, int rn, int c, int e, int ns) {
@@ -344,29 +351,40 @@ __device__ __forceinline__ void transform3_pair(lrx_c2* abank) {
 #endif
 
 #if LRX_MODE == 1 && LRX_M1_REG
-// Mode 1 warp-register 3D FFT fast path (NK <= 64, pow2 axes <= 8, VTX == 1):
-// keeps abank, bbank, and accum 100% in warp registers via kbox_stage.cuh WarpFft3D (0 SMEM for
-// FFT banks, 0 __syncthreads() inside the (a,b) loop & 3D FFTs), stages only ph_sm (<= 16 KiB)
-// and per-k tables once in a coalesced m-contiguous prologue so SM retains 128+ KiB L1 cache for
-// D_l/D_r at 4-8 CTAs/SM.
+// Mode 1 coalesced SMEM-staged + warp-register 3D FFT fast path (NK <= 64, pow2 <= 8, NS <= 2, VTX == 1).
 #include "kbox_stage.cuh"
-#ifndef LRX_M1_THREADS
-#define LRX_M1_THREADS 128
-#endif
+template <int SL>
+__device__ __forceinline__ int m1_swiz_bk(int j, int bk) {
+    return (NK <= 1) ? 0 : (SL >= 8) ? (bk ^ ((j ^ (bk >> 4)) & 7))
+                         : (SL == 4) ? (bk ^ ((j & 3) ^ ((j & 1) << 2))) : (bk ^ (j & (NK - 1)));
+}
+template <int NS2, int PSTR>
+__device__ __forceinline__ void m1_stage_side(
+    lrx_c2* __restrict__ dst_sm, const lrx_c2* __restrict__ cf_k,
+    lrx_c2 (&v)[NS2], lrx_c2 ph, int trs, int j_off) {
+#pragma unroll
+    for (int ce = 0; ce < NS2; ++ce) { v[ce] = lrx_mul(ph, v[ce]); if (trs) v[ce].y = -v[ce].y; }
+#pragma unroll 1
+    for (int ab = 0; ab < NS2; ++ab) {
+        const lrx_c2* row = cf_k + ab * NS2;
+        lrx_c2 va = {0.0, 0.0};
+#pragma unroll
+        for (int ce = 0; ce < NS2; ++ce) { const lrx_c2 w = lrx_ldg_c2(row + ce); if (w.x != 0.0 || w.y != 0.0) lrx_cmac(va, w, v[ce]); }
+        dst_sm[ab * PSTR + j_off] = {va.x, -va.y};
+    }
+}
 extern "C" __global__ void __launch_bounds__(LRX_M1_THREADS, LRX_PAIR_MINB) lrx_kconv(
     const lrx_c2* __restrict__ ain, const lrx_c2* __restrict__ bin, lrx_c2* __restrict__ uout,
     long long rows, double scale, unsigned long long perm_l, unsigned long long phase_l,
     unsigned long long perm_r, unsigned long long phase_r, ParentTables tables, PlaneTab plane) {
     using WFFT = lrx_kbox::WarpFft3D<NX, NY, NZ, LRX_SM>;
     constexpr int E_REG = WFFT::E_REG, S_LANE = WFFT::S_LANE, LOG_S = WFFT::LOG_S, BPW = WFFT::BPW;
+    constexpr int NS2 = NS * NS, PSTR = RB * NK, HWP = LRX_M1_HWP, A_SPLIT = LRX_M1_ASPLIT;
+    constexpr int N_WARPS = LRX_M1_THREADS / 32, WPG = N_WARPS / A_SPLIT, SPW = BPW >> (HWP ? 1 : 0);
     constexpr auto bm0 = WFFT::init_bitmap();
-    static_assert(RB == (LRX_M1_THREADS / 32) * BPW, "LRX_M1_REG RB must match warps * BPW");
+    static_assert(LRX_M1_THREADS == RB * A_SPLIT * (HWP ? 2 : 1) * S_LANE && (N_WARPS % A_SPLIT) == 0 && (RB % BPW) == 0);
     extern __shared__ lrx_c2 sm[];
-    lrx_c2* ph_sm = sm;
-    lrx_c2* racc_sm = sm + RB * NK;
-    __shared__ int p_sm[NK];
-    __shared__ int op_sm[NK];
-    __shared__ int trs_sm[NK];
+    lrx_c2* a_sm = sm, *b_sm = LRX_EQ_WIN ? a_sm : (sm + NS2 * PSTR);
 #if LRX_QSEL
     __shared__ short q_out_idx[NK];
     if (threadIdx.x == 0) {
@@ -374,138 +392,124 @@ extern "C" __global__ void __launch_bounds__(LRX_M1_THREADS, LRX_PAIR_MINB) lrx_
         for (int r = 0; r < plane.n_q; ++r) q_out_idx[__ldg(plane.qsel + r)] = static_cast<short>(r);
     }
 #endif
-    // Single coalesced prologue: precompute per-k tables and umklapp phase ph_sm[j * NK + bank_k(k)]
-    // (m-contiguous across consecutive j when centroid_major == 1).
-    for (int k = threadIdx.x; k < NK; k += blockDim.x) {
-        p_sm[k] = __ldg(tables.irr + k);
-        op_sm[k] = __ldg(tables.sym + k);
-        trs_sm[k] = __ldg(tables.trs + k);
-    }
-    for (int i = threadIdx.x; i < RB * NK; i += blockDim.x) {
-        const int j = i & (RB - 1), k = i / RB;
-        int m_i, n_i;
-        lrx_c2 ph = {1.0, 0.0};
+    const long long c_str = tables.centroid_major ? 1LL : ((long long)tables.mu * NS * tables.nu);
+    const long long e_str = tables.centroid_major ? ((long long)tables.mu * NS) : (long long)tables.nu;
+    const auto* cf_l_all = reinterpret_cast<const lrx_c2*>(tables.coef_l), *cf_r_all = reinterpret_cast<const lrx_c2*>(tables.coef_r);
+#pragma unroll 1
+    for (int i = threadIdx.x; i < PSTR; i += blockDim.x) {
+        const int j = i & (RB - 1), k = i / RB, j_off = j * NK + m1_swiz_bk<S_LANE>(j, WFFT::bank_k(k));
+        int m_i = 0, n_i = 0, p, lm, rn, trs;
         if (lrx_m1_row_mn(tables, rows, RB, j, m_i, n_i)) {
-            int p_, lm_, rn_, trs_;
-            ph = lrx_parent_phase(tables, k, m_i, n_i, p_, lm_, rn_, trs_);
+            const int op = lrx_parent_ids(tables, k, m_i, n_i, p, lm, rn, trs);
+            const long long base_idx = lrx_parent_index(tables, p, lm, rn, 0, 0, NS);
+            auto load_v = [&](const lrx_c2* src, lrx_c2 (&v)[NS2]) {
+#pragma unroll
+                for (int c = 0; c < NS; ++c)
+#pragma unroll
+                    for (int es = 0; es < NS; ++es) v[c * NS + es] = lrx_ldg_c2(src + base_idx + c * c_str + es * e_str);
+            };
+            lrx_c2 v[NS2];
+            load_v(ain, v);
+            const lrx_c2 ph = lrx_parent_phase_only(tables, p, op, m_i, n_i);
+            m1_stage_side<NS2, PSTR>(a_sm, cf_l_all + (long long)k * (NS2 * NS2), v, ph, trs, j_off);
+            if constexpr (!LRX_EQ_WIN) { load_v(bin, v); m1_stage_side<NS2, PSTR>(b_sm, cf_r_all + (long long)k * (NS2 * NS2), v, ph, trs, j_off); }
+        } else {
+#pragma unroll
+            for (int ab = 0; ab < NS2; ++ab) { a_sm[ab * PSTR + j_off] = {0.0, 0.0}; if constexpr (!LRX_EQ_WIN) b_sm[ab * PSTR + j_off] = {0.0, 0.0}; }
         }
-        ph_sm[j * NK + WFFT::bank_k(k)] = ph;
     }
     __syncthreads();
 
-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    const int sl = lane & (S_LANE - 1);
-    const int j = warp * BPW + (lane >> LOG_S);
-    const int lane_k0 = WFFT::lane_k(bm0, sl);
-    int m = 0, n = 0;
-    const bool valid = lrx_m1_row_mn(tables, rows, RB, j, m, n);
-
-    const long long c_str = tables.centroid_major ? 1LL : ((long long)tables.mu * NS * tables.nu);
-    const long long e_str = tables.centroid_major ? ((long long)tables.mu * NS) : (long long)tables.nu;
-    auto load_reg = [&](lrx_c2 (&r)[E_REG], int s0, int s1, bool is_right) {
-        const lrx_c2* cf_base = reinterpret_cast<const lrx_c2*>(
-            (is_right && !LRX_EQ_WIN) ? tables.coef_r : tables.coef_l) + (s0 * NS + s1) * NS * NS;
-        const lrx_c2* src_ptr = (is_right && !LRX_EQ_WIN) ? bin : ain;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, sl = lane & (S_LANE - 1);
+    const int lane_k0 = WFFT::lane_k(bm0, sl), g = warp / WPG, hw = HWP ? ((lane >> LOG_S) & 1) : 0;
+    const int j_in = (warp % WPG) * SPW + (lane >> (LOG_S + (HWP ? 1 : 0)));
+    constexpr int AB_PER_G = NS2 / A_SPLIT;
+    auto load_sm = [&](lrx_c2 (&r)[E_REG], int ab_id, bool is_right) {
+        const lrx_c2* base = (is_right ? b_sm : a_sm) + ab_id * PSTR + j_in * NK;
 #pragma unroll
-        for (int e = 0; e < E_REG; ++e) {
-            lrx_c2 val = {0.0, 0.0};
-            if (valid) {
-                const int k = lane_k0 | WFFT::reg_k(bm0, e);
-                const int p = p_sm[k], op = op_sm[k], trs = trs_sm[k];
-                const int lm = __ldg(tables.left + op * tables.mu + m);
-                const int rn = __ldg(tables.right + op * tables.nu + n);
-                const lrx_c2 ph = ph_sm[j * NK + sl + e * S_LANE];
-                const lrx_c2* cf = cf_base + (long long)k * (NS * NS * NS * NS);
-                const long long base_idx = tables.centroid_major
-                    ? (((long long)p * tables.nu + rn) * NS * tables.mu + lm) * NS
-                    : (((long long)p * NS * tables.mu + lm) * NS * tables.nu + rn);
-                const lrx_c2* src_k = src_ptr + base_idx;
-#pragma unroll
-                for (int c = 0; c < NS; ++c) {
-#pragma unroll
-                    for (int es = 0; es < NS; ++es) {
-                        const lrx_c2 w = lrx_ldg_c2(cf + c * NS + es);
-                        if (w.x != 0.0 || w.y != 0.0) {
-                            lrx_c2 vv = lrx_mul(ph, lrx_ldg_c2(src_k + c * c_str + es * e_str));
-                            if (trs) vv.y = -vv.y;
-                            lrx_cmac(val, w, vv);
-                        }
-                    }
-                }
-                val.y = -val.y;
-            }
-            r[e] = val;
-        }
+        for (int e = 0; e < E_REG; ++e) r[e] = base[m1_swiz_bk<S_LANE>(j_in, sl + e * S_LANE)];
     };
-
-    bool first_acc = true;
-    for (int a = 0; a < NS; ++a) {
-        const int ap = (perm_l >> (4 * a)) & 15;
-        const int pc_l = (phase_l >> (2 * a)) & 3;
-        for (int b = 0; b < NS; ++b) {
-            const int bp = (perm_r >> (4 * b)) & 15;
-            const int pc = (pc_l + ((phase_r >> (2 * b)) & 3)) & 3;
-            const int ab_id = a * NS + b, p_id = ap * NS + bp;
+    lrx_c2 racc[E_REG];
+    auto acc_term = [&](int e, lrx_c2 t) { if constexpr (AB_PER_G == 1) racc[e] = t; else { racc[e].x += t.x; racc[e].y += t.y; } };
+    if constexpr (AB_PER_G > 1) { for (int e = 0; e < E_REG; ++e) racc[e] = {0.0, 0.0}; }
+#pragma unroll 1
+    for (int ab_id = g * AB_PER_G; ab_id < (g + 1) * AB_PER_G; ++ab_id) {
+        const int a = ab_id / NS, b = ab_id % NS, ap = (perm_l >> (4 * a)) & 15, bp = (perm_r >> (4 * b)) & 15;
+        const int pc = (((phase_l >> (2 * a)) & 3) + ((phase_r >> (2 * b)) & 3)) & 3, p_id = ap * NS + bp;
+        if constexpr (HWP) {
+            lrx_c2 r[E_REG];
+            load_sm(r, hw == 0 ? ab_id : p_id, hw != 0);
+            WFFT::fft_inv(r, sl);
+#pragma unroll
+            for (int e = 0; e < E_REG; ++e) {
+                const lrx_c2 o = {__shfl_xor_sync(0xffffffffu, r[e].x, S_LANE), __shfl_xor_sync(0xffffffffu, r[e].y, S_LANE)};
+                if (hw == 0) acc_term(e, lrx_phase(lrx_mul(lrx_c2{r[e].x, -r[e].y}, o), pc));
+            }
+        } else {
             const bool self = (LRX_EQ_WIN != 0) && (ab_id == p_id);
-            const bool invol = (LRX_EQ_WIN != 0) && !self &&
-                               (((perm_l >> (4 * ap)) & 15) == a) && (((perm_r >> (4 * bp)) & 15) == b);
-            if (invol && ab_id > p_id) continue;
+            const bool invol = (LRX_EQ_WIN != 0) && !self && (((perm_l >> (4 * ap)) & 15) == a) && (((perm_r >> (4 * bp)) & 15) == b);
+            if (invol && ab_id > p_id) {
+                if constexpr (AB_PER_G == 1) { for (int e = 0; e < E_REG; ++e) racc[e] = {0.0, 0.0}; }
+                continue;
+            }
             lrx_c2 ra[E_REG];
-            load_reg(ra, a, b, false);
+            load_sm(ra, ab_id, false);
             WFFT::fft_inv(ra, sl);
             if (self) {
 #pragma unroll
-                for (int e = 0; e < E_REG; ++e) {
-                    const lrx_c2 term = lrx_phase(lrx_c2{ra[e].x * ra[e].x + ra[e].y * ra[e].y, 0.0}, pc);
-                    lrx_c2& dst = racc_sm[j * NK + sl + e * S_LANE];
-                    if (first_acc) dst = term;
-                    else { dst.x += term.x; dst.y += term.y; }
-                }
+                for (int e = 0; e < E_REG; ++e) acc_term(e, lrx_phase(lrx_c2{ra[e].x * ra[e].x + ra[e].y * ra[e].y, 0.0}, pc));
             } else {
                 lrx_c2 rb[E_REG];
-                load_reg(rb, ap, bp, true);
+                load_sm(rb, p_id, true);
                 WFFT::fft_inv(rb, sl);
-                const int pc_rev = invol
-                    ? ((((phase_l >> (2 * ap)) & 3) + ((phase_r >> (2 * bp)) & 3)) & 3) : 0;
+                const int pc_rev = invol ? ((((phase_l >> (2 * ap)) & 3) + ((phase_r >> (2 * bp)) & 3)) & 3) : 0;
 #pragma unroll
                 for (int e = 0; e < E_REG; ++e) {
-                    const lrx_c2 ac = {ra[e].x, -ra[e].y};
-                    lrx_c2 term = lrx_phase(lrx_mul(ac, rb[e]), pc);
-                    if (invol) {
-                        const lrx_c2 bc = {rb[e].x, -rb[e].y};
-                        const lrx_c2 t2 = lrx_phase(lrx_mul(bc, ra[e]), pc_rev);
-                        term.x += t2.x;
-                        term.y += t2.y;
-                    }
-                    lrx_c2& dst = racc_sm[j * NK + sl + e * S_LANE];
-                    if (first_acc) dst = term;
-                    else { dst.x += term.x; dst.y += term.y; }
+                    lrx_c2 term = lrx_phase(lrx_mul(lrx_c2{ra[e].x, -ra[e].y}, rb[e]), pc);
+                    if (invol) { const lrx_c2 t2 = lrx_phase(lrx_mul(lrx_c2{rb[e].x, -rb[e].y}, ra[e]), pc_rev); term.x += t2.x; term.y += t2.y; }
+                    acc_term(e, term);
                 }
             }
-            first_acc = false;
         }
     }
-    lrx_c2 racc[E_REG];
+    int j_fwd = j_in;
+    if constexpr (HWP || A_SPLIT > 1) {
+        __syncthreads();
+        if (hw == 0) {
 #pragma unroll
-    for (int e = 0; e < E_REG; ++e) {
-        racc[e] = racc_sm[j * NK + sl + e * S_LANE];
-#if LRX_CLOSE_CONJ
-        racc[e].x = racc[e].x + racc[e].x;
-        racc[e].y = 0.0;
-#endif
+            for (int e = 0; e < E_REG; ++e) a_sm[(g * RB + j_in) * NK + sl + e * S_LANE] = racc[e];
+        }
+        __syncthreads();
+        j_fwd = threadIdx.x >> LOG_S;
     }
-    WFFT::fft_fwd(racc, sl);
-    if (valid) {
-        const long long row = (long long)m * tables.nu + n;
+    if (j_fwd < RB) {
+        if constexpr (HWP || A_SPLIT > 1) {
 #pragma unroll
-        for (int e = 0; e < E_REG; ++e) {
-            const int k = lane_k0 | WFFT::reg_k(bm0, e);
-#if LRX_QSEL
-            const int r = q_out_idx[k];
-            if (r >= 0) uout[(long long)r * rows + row] = {racc[e].x * scale, racc[e].y * scale};
-#else
-            uout[(long long)k * rows + row] = {racc[e].x * scale, racc[e].y * scale};
+            for (int e = 0; e < E_REG; ++e) {
+                lrx_c2 s = a_sm[j_fwd * NK + sl + e * S_LANE];
+#pragma unroll
+                for (int gg = 1; gg < A_SPLIT; ++gg) { const lrx_c2 t = a_sm[(gg * RB + j_fwd) * NK + sl + e * S_LANE]; s.x += t.x; s.y += t.y; }
+                racc[e] = s;
+            }
+        }
+#if LRX_CLOSE_CONJ
+#pragma unroll
+        for (int e = 0; e < E_REG; ++e) { racc[e].x += racc[e].x; racc[e].y = 0.0; }
 #endif
+        WFFT::fft_fwd(racc, sl);
+        int m = 0, n = 0;
+        if (lrx_m1_row_mn(tables, rows, RB, j_fwd, m, n)) {
+            const long long row = (long long)m * tables.nu + n;
+#pragma unroll
+            for (int e = 0; e < E_REG; ++e) {
+                const int k = lane_k0 | WFFT::reg_k(bm0, e);
+#if LRX_QSEL
+                const int r = q_out_idx[k];
+                if (r >= 0) uout[(long long)r * rows + row] = {racc[e].x * scale, racc[e].y * scale};
+#else
+                uout[(long long)k * rows + row] = {racc[e].x * scale, racc[e].y * scale};
+#endif
+            }
         }
     }
 }
@@ -614,30 +618,25 @@ extern "C" __global__ void __launch_bounds__(256, LRX_PAIR_MINB) lrx_kconv(
 #endif
 #if LRX_MODE == 1 && LRX_M1_STAGE == 1
     lrx_c2* vl_sm = sm + (2 + LRX_VTX) * RB * SP;
-#if !LRX_EQ_WIN
-    lrx_c2* vr_sm = vl_sm + NS * NS * RB * NK;
-#endif
+    lrx_c2* vr_sm = LRX_EQ_WIN ? vl_sm : (vl_sm + NS * NS * RB * NK);
     for (int i = threadIdx.x; i < RB * NK; i += blockDim.x) {
         const int k = i / RB, j = i % RB;
         if (m_row[j] >= 0) {
             int p, lm, rn, trs;
             const lrx_c2 ph = lrx_parent_phase(tables, k, m_row[j], n_row[j], p, lm, rn, trs);
 #pragma unroll
-            for (int c = 0; c < NS; ++c) {
+            for (int c = 0; c < NS; ++c)
 #pragma unroll
                 for (int e = 0; e < NS; ++e) {
-                    const int ce = c * NS + e;
+                    const int dst = (c * NS + e) * (RB * NK) + i;
                     const long long idx = lrx_parent_index(tables, p, lm, rn, c, e, NS);
-                    lrx_c2 vl = lrx_mul(ph, lrx_ldg_c2(ain + idx));
-                    if (trs) vl.y = -vl.y;
-                    vl_sm[ce * (RB * NK) + i] = vl;
-#if !LRX_EQ_WIN
-                    lrx_c2 vr = lrx_mul(ph, lrx_ldg_c2(bin + idx));
-                    if (trs) vr.y = -vr.y;
-                    vr_sm[ce * (RB * NK) + i] = vr;
-#endif
+                    lrx_c2 vl = lrx_mul(ph, lrx_ldg_c2(ain + idx)); if (trs) vl.y = -vl.y;
+                    vl_sm[dst] = vl;
+                    if constexpr (!LRX_EQ_WIN) {
+                        lrx_c2 vr = lrx_mul(ph, lrx_ldg_c2(bin + idx)); if (trs) vr.y = -vr.y;
+                        vr_sm[dst] = vr;
+                    }
                 }
-            }
         }
     }
     __syncthreads();
@@ -645,10 +644,8 @@ extern "C" __global__ void __launch_bounds__(256, LRX_PAIR_MINB) lrx_kconv(
     lrx_c2* ph_sm = sm + (2 + LRX_VTX) * RB * SP;
     for (int i = threadIdx.x; i < RB * NK; i += blockDim.x) {
         const int k = i / RB, j = i % RB;
-        if (m_row[j] >= 0) {
-            int p, lm, rn, trs;
-            ph_sm[i] = lrx_parent_phase(tables, k, m_row[j], n_row[j], p, lm, rn, trs);
-        }
+        int p, lm, rn, trs;
+        if (m_row[j] >= 0) ph_sm[i] = lrx_parent_phase(tables, k, m_row[j], n_row[j], p, lm, rn, trs);
     }
     __syncthreads();
 #endif
@@ -661,11 +658,7 @@ extern "C" __global__ void __launch_bounds__(256, LRX_PAIR_MINB) lrx_kconv(
             (is_right && !LRX_EQ_WIN) ? tables.coef_r : tables.coef_l)
             + ((long long)k * NS * NS + s0 * NS + s1) * NS * NS;
 #if LRX_M1_STAGE == 1
-#if LRX_EQ_WIN
-        const lrx_c2* vsm = vl_sm;
-#else
         const lrx_c2* vsm = is_right ? vr_sm : vl_sm;
-#endif
 #pragma unroll
         for (int ce = 0; ce < NS * NS; ++ce) {
             const lrx_c2 w = lrx_ldg_c2(cf + ce);
@@ -674,28 +667,22 @@ extern "C" __global__ void __launch_bounds__(256, LRX_PAIR_MINB) lrx_kconv(
 #else
         int p, lm, rn, trs;
 #if LRX_M1_STAGE == 2
-        p = __ldg(tables.irr + k);
-        const int op = __ldg(tables.sym + k);
-        trs = __ldg(tables.trs + k);
-        lm = __ldg(tables.left + op * tables.mu + m_row[j]);
-        rn = __ldg(tables.right + op * tables.nu + n_row[j]);
+        lrx_parent_ids(tables, k, m_row[j], n_row[j], p, lm, rn, trs);
         const lrx_c2 ph = ph_sm[i];
 #else
         const lrx_c2 ph = lrx_parent_phase(tables, k, m_row[j], n_row[j], p, lm, rn, trs);
 #endif
         const lrx_c2* src_ptr = (is_right && !LRX_EQ_WIN) ? bin : ain;
 #pragma unroll
-        for (int c = 0; c < NS; ++c) {
+        for (int c = 0; c < NS; ++c)
 #pragma unroll
             for (int e = 0; e < NS; ++e) {
                 const lrx_c2 w = lrx_ldg_c2(cf + c * NS + e);
                 if (w.x == 0.0 && w.y == 0.0) continue;
-                const long long idx = lrx_parent_index(tables, p, lm, rn, c, e, NS);
-                lrx_c2 vv = lrx_mul(ph, lrx_ldg_c2(src_ptr + idx));
+                lrx_c2 vv = lrx_mul(ph, lrx_ldg_c2(src_ptr + lrx_parent_index(tables, p, lm, rn, c, e, NS)));
                 if (trs) vv.y = -vv.y;
                 lrx_cmac(val, w, vv);
             }
-        }
 #endif
         val.y = -val.y;
         return val;
@@ -4655,24 +4642,32 @@ static bool prepare_program(const DevProps& dp, int mode, int nkx, int nky, int 
     const int pair_eq_win = pair ? ((variant >> 1) & 1) : 0;
     const int pair_nvtx = pair ? (1 + ((variant >> 2) & 3)) : 1;
     const int pair_qsel = pair ? ((variant >> 4) & 1) : 0;
-    const bool m1_reg = (mode == 1) && !f32 && (pair_nvtx == 1) &&
+    const bool m1_reg = (mode == 1) && !f32 && (pair_nvtx == 1) && (ns <= 2) &&
                         lrx_kbox::warp_fft3d_eligible(nkx, nky, nkz);
-    constexpr int kM1RegThreads = 128;
+    int m1_reg_threads = 128, m1_hwp = 0, m1_asplit = 1;
     long long row_bytes = (2LL + pair_nvtx) * 16 * sp;
     long long rb = 1;
     int m1_stage = 0, pair_minb = 1;
     long long m1_extra = 0;
     if (m1_reg) {
-        const int max_ax = std::max({nkx, nky, nkz});
-        const int s_lane = nk / max_ax;
-        const int bpw = 32 / s_lane;
-        rb = static_cast<long long>(kM1RegThreads / 32) * bpw;
-        row_bytes = 2LL * nk * 16;                            // ph_sm + lane-private racc_sm (<= 16 KiB for E<=4)
-        const long long reg_stat = 12LL * nk + (pair_qsel ? 2LL * nk : 0LL);
-        const long long blk_smem = rb * row_bytes + reg_stat + dp.smem_rsv;
-        const long long max_b = (max_ax <= 2 || (max_ax <= 4 && ns == 1)) ? 8LL : ((max_ax <= 4) ? 6LL : 4LL);
+        const int max_ax = std::max({nkx, nky, nkz}), s_lane = nk / max_ax, bpw = 32 / s_lane;
+        const int planes = (pair_eq_win ? 1 : 2) * ns * ns;
+        m1_hwp = (!pair_eq_win && (ns == 2 || max_ax == 8)) ? 1 : 0;
+        m1_asplit = (ns == 2) ? (max_ax == 8 ? 4 : ((!pair_eq_win && nk >= 32) || (pair_eq_win && nk >= 64) ? 2 : 1)) : 1;
+        const int lpr = m1_asplit * (m1_hwp ? 2 : 1) * s_lane;
+        m1_reg_threads = std::max(lpr, (ns == 2 && nk >= 32) ? 256 : 128);
+        rb = m1_reg_threads / lpr;
+        while (rb * planes * nk * 16 > 32768 && m1_reg_threads > 128 && (m1_reg_threads / 2) >= lpr)
+            rb = (m1_reg_threads /= 2) / lpr;
+        while (rb < bpw || (rb % bpw != 0) || ((m1_reg_threads / 32) % m1_asplit != 0))
+            rb = (m1_reg_threads *= 2) / lpr;
+        row_bytes = static_cast<long long>(planes) * nk * 16;
+        const long long blk_smem = rb * row_bytes + (pair_qsel ? 2LL * nk : 0LL) + dp.smem_rsv;
+        const long long max_b = (max_ax == 8 && (!m1_hwp || m1_asplit < 4)) ? (m1_reg_threads >= 256 ? 2LL : 4LL)
+            : (max_ax == 8 || (max_ax == 4 && ns == 2 && !m1_hwp && m1_reg_threads >= 256)) ? (m1_reg_threads >= 256 ? 3LL : 6LL)
+            : (m1_reg_threads >= 256 ? 4LL : 8LL);
         pair_minb = static_cast<int>(std::max(1LL, std::min<long long>(
-            {max_b, static_cast<long long>(dp.thr_sm) / kM1RegThreads, dp.smem_sm / std::max(1LL, blk_smem)})));
+            {max_b, static_cast<long long>(dp.thr_sm) / m1_reg_threads, dp.smem_sm / std::max(1LL, blk_smem)})));
         if (pair_minb >= 2 && pair_minb * blk_smem > 65536) out->m1_carve = 100;
     } else if (pair) {
         const long long qsel_stat = pair_qsel
@@ -5012,7 +5007,9 @@ static bool prepare_program(const DevProps& dp, int mode, int nkx, int nky, int 
         defs.push_back("-DLRX_M1_STAGE=" + std::to_string(m1_stage));
         if (m1_reg) {
             defs.push_back("-DLRX_M1_REG=1");
-            defs.push_back("-DLRX_M1_THREADS=" + std::to_string(kM1RegThreads));
+            defs.push_back("-DLRX_M1_THREADS=" + std::to_string(m1_reg_threads));
+            defs.push_back("-DLRX_M1_HWP=" + std::to_string(m1_hwp));
+            defs.push_back("-DLRX_M1_ASPLIT=" + std::to_string(m1_asplit));
         }
     }
     if (pair) {
@@ -5122,7 +5119,7 @@ static bool prepare_program(const DevProps& dp, int mode, int nkx, int nky, int 
     }
     Built& b = out->b;
     b.rb = static_cast<int>(rb);
-    b.threads = m1_reg ? kM1RegThreads : plane_threads;
+    b.threads = m1_reg ? m1_reg_threads : plane_threads;
     b.smem = static_cast<int>(rb * (row_bytes + (mode == 10 ? plane_stage : m1_extra)));
     if (m1_reg) b.arm_name = "m1reg";
     if (kbox_rows || mode == 8) {
