@@ -412,7 +412,7 @@ class OnShellSigma:
         """The difference of two evaluations of one request (the ordered-residue twin)."""
         if other.request is not self.request:
             raise ValueError("OnShellSigma: a difference needs one request")
-        sub = _on_shell_difference_fn(self.mesh_xy)
+        sub = _on_shell_binop_fn(self.mesh_xy, sub=True)
         return replace(self, slots=sub(self.slots, other.slots),
                        pair=None if self.pair is None else sub(self.pair, other.pair))
 
@@ -421,12 +421,13 @@ class OnShellSigma:
         return self
 
 
-@lru_cache(maxsize=8)
-def _on_shell_difference_fn(mesh_xy):
-    def _on_shell_diff(a, b):
-        return a - b
-    return jax.jit(_on_shell_diff,
-                   out_shardings=NamedSharding(mesh_xy, P(None, None, "x", "y")))
+@lru_cache(maxsize=16)
+def _on_shell_binop_fn(mesh_xy, sub: bool = False):
+    def _binop(a, b):
+        if a is None:
+            return None
+        return a - b if sub else a + b
+    return jax.jit(_binop, out_shardings=NamedSharding(mesh_xy, P(None, None, "x", "y")))
 
 
 def is_on_shell(sigma) -> bool:
@@ -566,29 +567,25 @@ class BandCountCube:
         self.diagonals.clear()
         self.slot_diagonals.clear()
 
-    def __sub__(self, other):
+    def _combine(self, other, *, sub: bool):
+        label = "difference" if sub else "sum"
         if self.term is not None or other.term is not None:
-            raise ValueError(
-                "BandCountCube: a difference is taken before the static term")
+            raise ValueError(f"BandCountCube: a {label} is taken before the static term")
+        if not sub and other.request is not self.request:
+            raise ValueError("BandCountCube: a sum needs one on-shell request (or none)")
+        op = (lambda a, b: a - b) if sub else (lambda a, b: a + b)
         return replace(
             self,
-            matrices=[a - b for a, b in zip(self.matrices, other.matrices)],
-            diagonals=[a - b for a, b in zip(self.diagonals, other.diagonals)],
-            slot_diagonals=[a - b for a, b in zip(self.slot_diagonals,
-                                                  other.slot_diagonals)])
+            matrices=[op(a, b) for a, b in zip(self.matrices, other.matrices)],
+            diagonals=[op(a, b) for a, b in zip(self.diagonals, other.diagonals)],
+            slot_diagonals=[op(a, b) for a, b in zip(self.slot_diagonals, other.slot_diagonals)])
+
+    def __sub__(self, other):
+        return self._combine(other, sub=True)
 
     def __add__(self, other):
         """The sum of two sweeps' counts on one plan (the causal branches of one sweep)."""
-        if self.term is not None or other.term is not None:
-            raise ValueError("BandCountCube: a sum is taken before the static term")
-        if other.request is not self.request:
-            raise ValueError("BandCountCube: a sum needs one on-shell request (or none)")
-        return replace(
-            self,
-            matrices=[a + b for a, b in zip(self.matrices, other.matrices)],
-            diagonals=[a + b for a, b in zip(self.diagonals, other.diagonals)],
-            slot_diagonals=[a + b for a, b in zip(self.slot_diagonals,
-                                                  other.slot_diagonals)])
+        return self._combine(other, sub=False)
 
 
 @lru_cache(maxsize=8)
@@ -607,22 +604,12 @@ def _on_shell_static_term_fn(mesh_xy, n_table):
     return jax.jit(add, out_shardings=(spec, spec))
 
 
-@lru_cache(maxsize=8)
-def _on_shell_sum_fn(mesh_xy):
-    spec = NamedSharding(mesh_xy, P(None, None, "x", "y"))
-
-    def _on_shell_add(a, b):
-        return None if a is None else a + b
-
-    return jax.jit(_on_shell_add, out_shardings=spec)
-
-
 def add_on_shell_term(point: OnShellSigma, term) -> OnShellSigma:
     """``point + term``: a static ``(nk, nb, nb)`` term or an on-shell one."""
     if isinstance(term, OnShellSigma):
         if term.request is not point.request:
             raise ValueError("on-shell term: evaluated on a different request")
-        add = _on_shell_sum_fn(point.mesh_xy)
+        add = _on_shell_binop_fn(point.mesh_xy, sub=False)
         return replace(point, slots=add(point.slots, term.slots),
                        pair=(None if point.pair is None else add(point.pair, term.pair)))
     if term.ndim != 3:
@@ -1471,6 +1458,26 @@ def _add_static_term_fn(sharding, donate):
                    donate_argnums=(0,) if donate else ())
 
 
+def _mpa_sweep_kwargs(sigma_cfg, mpa_cfg, screening_diagrams, *,
+                      efermi_ry, request, omega_grid_ry, branches,
+                      fixed_quadrature_session, keep_branches, print_fn,
+                      regularization_width_ry=None):
+    """Shared kwargs for ``compute_sigma_c_mpa_omega_grid`` across PPM and tangential window sweeps."""
+    return dict(
+        request=request, omega_grid_ry=omega_grid_ry, efermi_ry=efermi_ry,
+        regularization_width_ry=(float(sigma_cfg.regularization_ev) / RYD_TO_EV
+                                 if regularization_width_ry is None else regularization_width_ry),
+        edge_factor=float(sigma_cfg.window_edge_factor),
+        quadrature_eps=float(sigma_cfg.quadrature_eps),
+        omega_grid_step_ry=float(sigma_cfg.omega_step_ev) / RYD_TO_EV,
+        pole_batch_size=int(mpa_cfg.pole_batch_size),
+        expected_screening_diagrams=screening_diagrams,
+        sigma_branches=branches,
+        fixed_quadrature_session=fixed_quadrature_session,
+        keep_branches=keep_branches, print_fn=print_fn,
+    )
+
+
 def compute_sigma_c_ppm_omega_grid(
     wfns,
     ppm,
@@ -1664,27 +1671,16 @@ def compute_sigma_c_ppm_omega_grid(
                       state.B_mask, state.invalid_mask):
             if field is not None and not field.is_deleted():
                 field.delete()
+    _map_opt = lambda fn, xs: tuple(None if a is None else fn(a) for a in xs)
+    fields = (Omega_p, B_p, B_odd_p)
     if getattr(meta, 'mu_basis', None) is not None:
-        # Convert q-major fields separately so the existing q-tiled permutation
-        # bounds its scratch. The singleton pole axis is added only afterward.
-        Omega_p = meta.mu_basis.unpack_operator(Omega_p, consume=consume_ppm)
-        B_p = meta.mu_basis.unpack_operator(B_p, consume=consume_ppm)
-        if B_odd_p is not None:
-            B_odd_p = meta.mu_basis.unpack_operator(B_odd_p, consume=consume_ppm)
-    diagram_value = str(getattr(
-        screening_diagrams, "value", screening_diagrams))
-    # In memory, no store (owner 2026-09-23): the executor reads the same
-    # sharded fields a store round trip would have returned.
-    if consume_ppm:
-        pole_axis = _ppm_single_pole_program()
-        Omega_p = pole_axis(Omega_p)
-        B_p = pole_axis(B_p)
-        if B_odd_p is not None:
-            B_odd_p = pole_axis(B_odd_p)
-    else:
-        Omega_p, B_p = Omega_p[None], B_p[None]
-        if B_odd_p is not None:
-            B_odd_p = B_odd_p[None]
+        # Unpack q-major fields separately so q-tiled permutation bounds scratch.
+        fields = _map_opt(lambda a: meta.mu_basis.unpack_operator(a, consume=consume_ppm), fields)
+    diagram_value = str(getattr(screening_diagrams, "value", screening_diagrams))
+    # In memory, no store (owner 2026-09-23): transfer into singleton pole-axis carrier.
+    pole_axis = _ppm_single_pole_program() if consume_ppm else (lambda a: a[None])
+    Omega_p, B_p, B_odd_p = _map_opt(pole_axis, fields)
+    del fields
     poles = MemoryPoleSource(
         Omega_p, B_p, B_odd_p,
         consume=consume_ppm, n_mu_logical=int(meta.n_rmu), mesh_xy=mesh_xy, q_wedge=ppm.q_wedge,
@@ -1719,29 +1715,14 @@ def compute_sigma_c_ppm_omega_grid(
     del state, valid_mask
     result = compute_sigma_c_mpa_omega_grid(
         wfns, poles, meta, mesh_xy,
-        request=request,
-        omega_grid_ry=omega_grid_ry,
-        efermi_ry=efermi_ry,
-        regularization_width_ry=regularization_width_ry,
-        edge_factor=float(sigma_cfg.window_edge_factor),
-        quadrature_eps=float(sigma_cfg.quadrature_eps),
-        omega_grid_step_ry=float(sigma_cfg.omega_step_ev) / RYD_TO_EV,
-        pole_batch_size=int(mpa_cfg.pole_batch_size),
-        expected_screening_diagrams=screening_diagrams,
-        sigma_branches=branches,
-        band_brackets=plan.bounds,
-        band_counts=plan.counts,
-        fixed_quadrature_session=fixed_quadrature_session,
-        # The same fitted box rules as full frequency (owner 2026-09-22): the
-        # analytic fixed-height line rule needed 416 vs 206 (cond:resonant) and
-        # 320 vs 178 (val:resonant) nodes on comparable zero-damping boxes
-        # (CrI3 16x16 GN-PPM 824 tau nodes vs TaAs MPA).
-        analytic_line=False,
-        # No D=0 twin on the GN/HL route: the odd-reference Sigma was a
-        # diagnostic-only second sweep, removed by owner decision 2026-09-23.
-        odd_reference=False, consume_source=consume_ppm,
-        keep_branches=keep_branches,
-        print_fn=print_fn)
+        **_mpa_sweep_kwargs(
+            sigma_cfg, mpa_cfg, screening_diagrams,
+            efermi_ry=efermi_ry, request=request, omega_grid_ry=omega_grid_ry,
+            branches=branches, fixed_quadrature_session=fixed_quadrature_session,
+            keep_branches=keep_branches, print_fn=print_fn,
+            regularization_width_ry=regularization_width_ry),
+        band_brackets=plan.bounds, band_counts=plan.counts,
+        analytic_line=False, odd_reference=False, consume_source=consume_ppm)
     sigma_c_kij = result.sigma_c_kij
     if sigma_static_host is not None:
         sigma_c_kij = _add_static_ppm_term(
@@ -2123,22 +2104,13 @@ def _with_frequencies(request: OnShellRequest, extra_ry) -> OnShellRequest:
 
 @lru_cache(maxsize=16)
 def _window_block_fn(mesh_xy, b_lo, n_a, ndim):
-    """The window block [b_lo, b_lo + n_a)^2 of a band-sharded Sigma, replicated.
-
-    ``ndim`` 4: ``(lead, nk, nb, nb)`` (an on-shell pair, a Sigma(omega) cube);
-    3: ``(nk, nb, nb)`` (a static term).  The block is a few KB, so it moves to
-    every device instead of the whole Sigma window to every host.
-    """
+    """The window block [b_lo, b_lo + n_a)^2 of a band-sharded Sigma, replicated."""
     win = slice(int(b_lo), int(b_lo) + int(n_a))
     rep = NamedSharding(mesh_xy, P())
-    if int(ndim) == 4:
-        def _slice_win4(a):
-            return a[:, :, win, win]
-        return jax.jit(_slice_win4, out_shardings=rep)
 
-    def _slice_win3(a):
-        return a[:, win, win]
-    return jax.jit(_slice_win3, out_shardings=rep)
+    def _slice_win(a):
+        return a[..., win, win]
+    return jax.jit(_slice_win, out_shardings=rep)
 
 
 def _head_branch_rows(head, table_ry, win):
@@ -2176,16 +2148,12 @@ def add_window_parts(a: dict, b: dict) -> dict:
         raise ValueError("GATE window_sigma_parts: the parts' omega frames differ "
                          f"({a['efermi_ry']!r} vs {b['efermi_ry']!r} Ry)")
     out = dict(b)
-    for key in ("pair", "diag", "onshell", "omega"):
+    for key in ("pair", "diag", "onshell", "omega", "branch_pair", "static_limit"):
         if (key in a) != (key in b):
             raise ValueError(f"GATE window_sigma_parts: {key!r} in one part only")
         if key in b:
-            out[key] = a[key] + b[key]
-    for key in ("branch_pair", "static_limit"):
-        if (key in a) != (key in b):
-            raise ValueError(f"GATE window_sigma_parts: {key!r} in one part only")
-        if key in b:
-            out[key] = {name: a[key][name] + b[key][name] for name in b[key]}
+            out[key] = ({name: a[key][name] + b[key][name] for name in b[key]}
+                        if isinstance(b[key], dict) else a[key] + b[key])
     out["sweep"] = dict(b.get("sweep") or {}, parts=[a.get("sweep"), b.get("sweep")])
     return out
 
@@ -2257,15 +2225,14 @@ def _tangential_window_run(wfns_t, source, meta_t, mesh_xy, plan, pop, internal_
         particle_weights=None if cw is None else np.asarray(cw)[:, sel])
     res = compute_sigma_c_mpa_omega_grid(
         wfns_t, model["path"], meta_t, mesh_xy, sigma_w_model="tangential",
-        fit_identity=model["identity"], fit_digest=model["digest"], request=request,
-        omega_grid_ry=None if request is not None else omega_grid_ry, efermi_ry=efermi,
-        regularization_width_ry=float(cfg.regularization_ev) / RYD_TO_EV,
-        edge_factor=float(cfg.window_edge_factor), quadrature_eps=float(cfg.quadrature_eps),
-        omega_grid_step_ry=float(cfg.omega_step_ev) / RYD_TO_EV,
-        pole_batch_size=int(plan["mpa_cfg"].pole_batch_size),
-        expected_screening_diagrams=plan["screening_diagrams"], sigma_branches=branches,
-        fixed_quadrature_session=plan.get("session"), linalg=source.get("linalg"),
-        keep_branches=keep_branches, print_fn=print_fn)
+        fit_identity=model["identity"], fit_digest=model["digest"],
+        **_mpa_sweep_kwargs(
+            cfg, plan["mpa_cfg"], plan["screening_diagrams"],
+            efermi_ry=efermi, request=request,
+            omega_grid_ry=None if request is not None else omega_grid_ry,
+            branches=branches, fixed_quadrature_session=plan.get("session"),
+            keep_branches=keep_branches, print_fn=print_fn),
+        linalg=source.get("linalg"))
     return replace(res, efermi_ry=efermi)
 
 

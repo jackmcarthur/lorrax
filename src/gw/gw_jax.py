@@ -89,7 +89,7 @@ from file_io import (
     load_kin_ion_submatrix, load_centroid_basis, refuse_lattice_rows,
 )
 from wfn_loader import WfnLoader                                    # noqa: E402
-from common import Meta, RYD_TO_EV
+from common import RYD_TO_EV
 from common.log import get_logger, message
 from common.wfn_transforms import get_enk_bandrange
 import common.timing as timing
@@ -104,20 +104,17 @@ from .gw_config import (
 	refuse_unimplemented_compute_mode, uses_dynamic_packed_photon_route,
 	folds_scalar_head, uses_direct_bispinor_tangential_head,
 	uses_full_bispinor_tangential, uses_bare_transverse_tangential,
-	uses_four_spinor_finite_q_charge, uses_static_photon_response,
+	uses_static_photon_response,
 	infer_material_class, resolve_mpa_sampling_alpha, resolve_optical_config,
 	require_deck_keys, validate_material_inputs)
 from .gw_init import (prepare_isdf_and_wavefunctions,
-                      prepare_band_metadata,
-	                  check_band_extrapolation_floor,
-	                  check_band_sum_degeneracy, resolve_zeta_fit_edge,
-	                  zeta_fit_band_ranges)
+                      prepare_band_metadata, zeta_fit_band_ranges)
 from .compute_vcoul import build_bgw_v_grid_fn
 from .minimax_screening import build_static_quadrature
 from .efermi import solve_oneshot_occupations
 from . import quadrature_log
 from .screening import (
-	compute_screening_model, driver_persists_w0, restart_static_w, screening_requests_for)
+	compute_screening_model, driver_persists_w0, screening_requests_for)
 from .sigma_dispatch import (
 	SIGMA_KSET_FULL_BZ, SIGMA_KSET_STAR_WEDGE, compute_sigma_xc,
 	sigma_result_on_kset, validate_band_extrapolation)
@@ -132,7 +129,6 @@ from .head_correction import (
 	format_head_sample_diagnostics,
 	format_static_head_diagnostics,
 )
-from .wavefunction_bundle import BandSlices
 from .production_report import (
 	EQP0_FILE_ROLE,
 	EQP1_FILE_ROLE,
@@ -219,21 +215,8 @@ def _setup_runtime() -> None:
 	moved into ``runtime.initialize_communicator_stack`` at the top of this
 	module. Transport selection no longer depends on parsed configuration.
 	"""
-	# Unconditional since 2026-08-06: there is one transport and it always
-	# needs this MPI.  This used to branch on ``config.backend.slab_io`` --
-	# PHDF5_FFI got a hard refusal here, PHDF5_HOST got a printed warning,
-	# H5PY_ALLGATHER got nothing -- which is why the docstring above says
-	# this step could not move with the rest of the runtime setup.  With one
-	# transport it no longer depends on the parsed config at all.
-	#
-	# NOT swallowed.  This call is the phdf5 FFI's MPI_Init_thread.  If it
-	# fails, every subsequent collective H5Fcreate/H5Dwrite in the run is
-	# either dead or -- worse -- silently singleton, and a singleton-MPI run
-	# under independent I/O produces plausible, wrong-looking-at-nothing
-	# output.  A swallowed bring-up failure here is precisely how "phdf5
-	# works multi-node" and "phdf5 fails multi-node" could BOTH be believed
-	# for months, so it refuses, naming the launcher flag that fixes the
-	# usual cause.
+	# Unconditional MPI_Init_thread bring-up for the single phdf5 transport;
+	# never swallow failures (singleton MPI silently produces corrupt outputs).
 	from ffi.common.ffi_loader import phdf5_init_mpi
 	try:
 		phdf5_init_mpi()
@@ -571,28 +554,15 @@ def _prepare_isdf_carriers(
             f"width={oneshot_occupation_state.smearing_width_ry:.10f} Ry, "
             f"occ_hash={oneshot_occupation_state.occ_hash}")
     if config.sigma.w_model == "tangential" and qp_solver is not QPSolver.SELF_CONSISTENT:
-        from .tangential_recipe import (SUPPORT_READ_PAD_EV, bind_tangential_census,
-                                         resolve_tangential_recipe)
-        from centroid.sampling_metric import full_k_quadrature_weights
-        census_inputs = dict(trs_allowed=sym.trs_allowed,
-                             state_capacity=wfn.occupation_state_capacity,
-                             kweights=full_k_quadrature_weights(wfn, wfn.symmetry()))
-        bind_tangential_census(
-            wfns, meta, occupation_state=oneshot_occupation_state, **census_inputs)
-        from .qp_support import requested_reads_ev, screening_transfer_reads_ev
+        from .sc_iteration import resolve_map_tangential_recipe
         energy, states, frame_mu_ev = _oneshot_requested(
             config, enk_dft, wfn, oneshot_occupation_state, material_class)
-        support_reads_ev = frame_mu_ev + requested_reads_ev(
-            energy, states, config.sigma.omega_step_ev, pad_ev=SUPPORT_READ_PAD_EV)
-        required_reads_ev = screening_transfer_reads_ev(config.sigma, energy, states, frame_mu_ev)
-        meta.tangential_recipe = resolve_tangential_recipe(
-            config, wfns, meta, mesh_xy=mesh_xy, print_fn=print0,
-            support_reads_ev=support_reads_ev, required_reads_ev=required_reads_ev,
-            occupation_state=oneshot_occupation_state)
+        _, census_inputs, support_reads_ev, required_reads_ev = resolve_map_tangential_recipe(
+            config, wfns, meta, mesh_xy=mesh_xy, sym=sym, wfn=wfn,
+            energy_ev=energy, states_mask=states, frame_mu_ev=frame_mu_ev,
+            occupation_state=oneshot_occupation_state, print_fn=print0)
         from .ppm_pipeline import observing_window_source, publish_window_source
         if observing_window_source():
-            # TD-aGW's tangential refit re-resolves this recipe at its own census
-            # (tdagw.dynsig.spm_screening); one empty list test otherwise.
             publish_window_source(recipe_inputs=dict(
                 census_inputs, support_reads_ev=np.array(support_reads_ev, np.float64),
                 required_reads_ev=required_reads_ev))
@@ -660,26 +630,14 @@ def _prepare_oneshot_response(
             and config.screening.source == "compute"
             and not packed_photon_replaces_charge_sigma(config)
             and qp_solver is not QPSolver.SELF_CONSISTENT):
-        from .qsgw_head import build_dft_head_response, head_quadrature_omegas
-        if mode.is_pole_route:
-            from .mpa import sample_plan
-            if config.sigma.w_model == "tangential":
-                from .tangential_head import tangential_head_plan
-                oneshot_mpa_plan = tangential_head_plan(
-                    config, meta.tangential_recipe, material_class=material_class)
-            else:
-                from .mpa.model import make_mpa_plan
-                oneshot_mpa_plan = make_mpa_plan(
-                    config, quad, material_class=material_class)
-            # The fit nodes, then the head's imaginary-axis moment rule.
-            oneshot_omegas = np.asarray(
-                tuple(sample_plan.plan_z(oneshot_mpa_plan))
-                + head_quadrature_omegas(config), dtype=np.complex128)
-        else:
-            oneshot_head_requests = screening_requests_for(mode, config)
-            oneshot_omegas = np.asarray(
-                [complex(r.omega_ry) for r in oneshot_head_requests],
-                dtype=np.complex128)
+        from .qsgw_head import build_dft_head_response
+        from .sc_iteration import _sc_head_frequency_plan
+        _reqs, oneshot_mpa_plan, _head_omegas = _sc_head_frequency_plan(
+            config, quad, material_class=material_class,
+            tangential_recipe=getattr(meta, "tangential_recipe", None),
+            include_static_g0=False)
+        oneshot_head_requests = None if mode.is_pole_route else _reqs
+        oneshot_omegas = np.asarray(_head_omegas, dtype=np.complex128)
         reused_mpa_fit_owns_head = (
             mode.is_pole_route
             and config.mpa.fit_reuse_file is not None)
@@ -775,68 +733,14 @@ def _run_oneshot_screening(
     if qp_solver is QPSolver.SELF_CONSISTENT:
         W_by_role = {}
     else:
-        if uses_static_photon_response(config):
-            if wfns_transverse is None or bispinor_v_q_path is None:
-                raise RuntimeError(
-                    "static packed-photon screening requires the transverse "
-                    "wavefunction "
-                    "bundle and v_q_bispinor.h5; refusing a charge-only W.")
-            _screens_current = packed_photon_screens_current(config)
-            _dynamic_packed = uses_dynamic_packed_photon_route(config)
-            _W_charge = None
-            if not _screens_current or _dynamic_packed:
-                W_by_role = compute_screening_model(
-                    mode, wfns_screening, V_q, quad=quad, e_ref=e_ref, sym=sym,
-                    centroid_indices=centroid_indices, config=config,
-                    meta=meta, mesh_xy=mesh_xy,
-                    run_dir=os.path.join(tmp_dir, "mpa"), wfn=wfn,
-                    wfn_fingerprint_binding=isdf.wfn_fingerprint_binding,
-                    charge_zeta_identity=isdf.charge_zeta_identity,
-                wfns_transverse=wfns_transverse, mu_bases=isdf.mu_bases,
-                bispinor_v_q_path=bispinor_v_q_path,
-                photon_g0_vectors=isdf.photon_g0_vectors,
-                    label="oneshot", head_resolver=head_resolver,
-                    head_channel=getattr(isdf, 'head_channel', None),
-                    mpa_plan=oneshot_mpa_plan,
-                    iteration_head_response=oneshot_head_response,
-                    occupation_state=oneshot_occupation_state,
-                    material_class=material_class,
-                    tensors_filename=tensors_filename,
-                    static_only=not _dynamic_packed,
-                    print_fn=print0)
-                if not _screens_current:
-                    _W_charge = W_by_role.get("static")
-                    if _W_charge is None:
-                        raise RuntimeError(
-                            "the packed bare-transverse route needs the incumbent "
-                            "static W(omega=0) on the charge block; the screening "
-                            "model returned no 'static' role.")
-            from .w_isdf import compute_static_photon_response
-            photon_response = compute_static_photon_response(
-                wfns_screening, wfns_transverse, quad, bispinor_v_q_path,
-                meta, mesh_xy,
-                screen_current=_screens_current,
-                mu_bases=isdf.mu_bases,
-                W_charge=_W_charge,
-                wfn=wfn, config=config,
-                photon_g0_vectors=isdf.photon_g0_vectors,
-                wf_binding_charge=isdf.wf_binding_charge,
-                wf_binding_transverse=isdf.wf_binding_transverse,
-                wfn_fingerprint_binding=isdf.wfn_fingerprint_binding,
-                energy_reference=e_ref,
-                dyson_solver=config.backend.w_dyson_solver,
-                distrib_la_batched_route=(
-                    config.backend.distrib_la_batched_route),
-                print_fn=print0)
-            _W_charge = None
-            if not _dynamic_packed:
-                W_by_role = {}
-            _report_packed_screening(_dynamic_packed, _screens_current, mode, photon_response, report)
-        else:
-            W_by_role = compute_screening_model(
-                mode, wfns_screening, V_q, quad=quad, e_ref=e_ref, sym=sym,
-                centroid_indices=centroid_indices, config=config, meta=meta,
-                mesh_xy=mesh_xy, run_dir=os.path.join(tmp_dir, "mpa"), wfn=wfn,
+        from .sc_iteration import invoke_screening_model
+
+        def _screen(**extra):
+            return invoke_screening_model(
+                compute_screening_model, mode, wfns_screening, V_q,
+                quad=quad, e_ref=e_ref, sym=sym, centroid_indices=centroid_indices,
+                config=config, meta=meta, mesh_xy=mesh_xy,
+                run_dir=os.path.join(tmp_dir, "mpa"), wfn=wfn,
                 wfn_fingerprint_binding=isdf.wfn_fingerprint_binding,
                 charge_zeta_identity=isdf.charge_zeta_identity,
                 wfns_transverse=wfns_transverse, mu_bases=isdf.mu_bases,
@@ -848,8 +752,45 @@ def _run_oneshot_screening(
                 iteration_head_response=oneshot_head_response,
                 occupation_state=oneshot_occupation_state,
                 material_class=material_class,
-                tensors_filename=tensors_filename,
+                tensors_filename=tensors_filename, print_fn=print0, **extra)
+
+        if uses_static_photon_response(config):
+            if wfns_transverse is None or bispinor_v_q_path is None:
+                raise RuntimeError(
+                    "static packed-photon screening requires the transverse "
+                    "wavefunction bundle and v_q_bispinor.h5; refusing a charge-only W.")
+            _screens_current = packed_photon_screens_current(config)
+            _dynamic_packed = uses_dynamic_packed_photon_route(config)
+            _W_charge = None
+            if not _screens_current or _dynamic_packed:
+                W_by_role = _screen(static_only=not _dynamic_packed)
+                if not _screens_current:
+                    _W_charge = W_by_role.get("static")
+                    if _W_charge is None:
+                        raise RuntimeError(
+                            "the packed bare-transverse route needs the incumbent "
+                            "static W(omega=0) on the charge block; the screening "
+                            "model returned no 'static' role.")
+            from .w_isdf import compute_static_photon_response
+            photon_response = compute_static_photon_response(
+                wfns_screening, wfns_transverse, quad, bispinor_v_q_path,
+                meta, mesh_xy,
+                screen_current=_screens_current, mu_bases=isdf.mu_bases,
+                W_charge=_W_charge, wfn=wfn, config=config,
+                photon_g0_vectors=isdf.photon_g0_vectors,
+                wf_binding_charge=isdf.wf_binding_charge,
+                wf_binding_transverse=isdf.wf_binding_transverse,
+                wfn_fingerprint_binding=isdf.wfn_fingerprint_binding,
+                energy_reference=e_ref,
+                dyson_solver=config.backend.w_dyson_solver,
+                distrib_la_batched_route=config.backend.distrib_la_batched_route,
                 print_fn=print0)
+            _W_charge = None
+            if not _dynamic_packed:
+                W_by_role = {}
+            _report_packed_screening(_dynamic_packed, _screens_current, mode, photon_response, report)
+        else:
+            W_by_role = _screen()
         # The rules this stage used, and what it built, under its banner.
         from .production_report import log_chi_rules
         log_chi_rules()
@@ -901,24 +842,13 @@ def _install_oneshot_head(
     """Install the finalized one-shot head samples in their resolver."""
     if (oneshot_head_response is not None
             and not packed_photon_replaces_charge_sigma(config)):
-        if mode.is_pole_route:
-            if W_by_role.get("mpa_fit_reused", False):
-                final_head = None
-                log.info(
-                    "  MPA screening reuse: consuming the certified stored "
-                    "body/head; no second head fold performed.")
-            else:
-                final_head = W_by_role.get("iteration_head")
-                if final_head is None:
-                    raise RuntimeError(
-                        "head_correction=full: MPA screening returned no "
-                        "finalized head samples")
-        else:
-            from .qsgw_head import finalize_iteration_head_samples
-            final_head = finalize_iteration_head_samples(
-                oneshot_head_response, wfn=wfn, meta=meta, config=config,
-                mesh=mesh_xy, requests=oneshot_head_requests,
-                W_by_role=W_by_role)
+        from .sc_iteration import finalize_screening_head
+        final_head = finalize_screening_head(
+            oneshot_head_response, W_by_role, config=config, wfn=wfn, meta=meta,
+            mesh_xy=mesh_xy, requests=oneshot_head_requests, mode=mode,
+            on_reuse_msg=(
+                "  MPA screening reuse: consuming the certified stored "
+                "body/head; no second head fold performed."))
         if final_head is not None:
             head_resolver.install_samples(final_head.samples)
 
@@ -952,23 +882,14 @@ def _persist_screening(
                          "bse_screening_diagrams = w_bse refuses this ISDF tensor file.")
         if (driver_persists_w0(mode, config)
                 and qp_solver is not QPSolver.SELF_CONSISTENT):
-            W_static = restart_static_w(
-                mode, W_by_role, V_q, config=config, meta=meta, mesh_xy=mesh_xy,
-                material_class=material_class, head_source=head_resolver, print_fn=print0,
-                static_solve_inputs=static_solve_inputs)
-            if W_static is None:
-                return
-            with timing.section("gw_jax.persist_w0"):
-                from .gw_output import persist_w0_and_head
-                from .qsgw_head import static_head_wings_host
-                persist_w0_and_head(
-                    W_static, photon_response=photon_response,
-                    head_wings=static_head_wings_host(head_response, mesh_xy),
-                    tensors_filename=tensors_filename, head_resolver=head_resolver,
-                    config=config, meta=meta, mesh_xy=mesh_xy,
-                    sym=sym, centroid_indices=centroid_indices,
-                    static_head_only=mode.is_pole_route,
-                    print_fn=print0)
+            from .sc_iteration import persist_static_w0_artifact
+            persist_static_w0_artifact(
+                mode, W_by_role, V_q,
+                tensors_filename=tensors_filename, head_resolver=head_resolver,
+                config=config, meta=meta, mesh_xy=mesh_xy, sym=sym,
+                centroid_indices=centroid_indices, material_class=material_class,
+                photon_response=photon_response, head_response=head_response,
+                static_solve_inputs=static_solve_inputs, print_fn=print0)
     finally:
         if qp_solver is not QPSolver.SELF_CONSISTENT:
             from .tangential_screening import release_coulomb_cache
@@ -1094,28 +1015,30 @@ def _run_oneshot_sigma(
         W_by_role = {}
         photon_response = None
         gc.collect()
-        # Extract only the (nk, nb) bare-X diagonal on device and run sharded
-        # on-device finiteness checks (never gather full O(nk * nb^2) matrices).
-        _sx_raw = sigma_result.sigma_x_kij_ry
-        _vh_raw = sigma_result.v_h_kij_ry
-        _sx_diag_ry = _batched_static_diags_to_host((_sx_raw,), mesh_xy)[0]
-        sig_x_diag = np.real(_sx_diag_ry) * RYD_TO_EV
-        if not config.no_degen_averaging:
-            sig_x_diag = average_within_degenerate_sets(
-                sig_x_diag,
-                energies_kn_ry=np.asarray(enk_dft, dtype=np.float64),
-                tol_ry=float(config.degen_avg_tol_ry),
-            )
-        log.info(f"  Bare Σ_X diagonal (eV), k=0: "
+        # Extract only the (nk, nb) bare-X diagonal on device and run the
+        # fused sharded Sigma sanity checks (never gather full O(nk * nb^2)).
+        _sx_diag_ry = _batched_static_diags_to_host((sigma_result.sigma_x_kij_ry,), mesh_xy)[0]
+        sig_x_diag = _degen_avg(np.real(_sx_diag_ry) * RYD_TO_EV, config, enk_dft)
+        log.info("  Bare Σ_X diagonal (eV), k=0: "
                + "  ".join(f"{sig_x_diag[0, i]:.4f}" for i in range(min(8, sig_x_diag.shape[1]))))
-        from common import sanity
-        sanity.check_finite("Σ_x", _sx_raw, print_fn=print0)
-        sanity.check_finite("V_H", _vh_raw, print_fn=print0)
-        sanity.check_sign("Σ_x diagonal (eV)", sig_x_diag,
-                          expect="negative", print_fn=print0)
-        sanity.check_in_range("Σ_x diagonal (eV)", sig_x_diag,
-                              -200.0, 0.0, unit="eV", print_fn=print0)
+        from .sc_iteration import _check_sigma_stage
+        _check_sigma_stage(sigma_result, print_fn=print0)
     return (sigma_result, W_by_role, photon_response)
+
+
+def _degen_avg(arr, config, enk_dft, *, head: bool = False, dtype=None):
+    """Average a reporting diagonal within degenerate sets when enabled."""
+    if arr is None or config.no_degen_averaging:
+        return arr
+    val = np.asarray(arr) if dtype is None else np.asarray(arr, dtype=dtype)
+    if head:
+        if val.ndim == 1:
+            val = np.broadcast_to(val, np.asarray(enk_dft).shape)
+        if val.ndim not in (2, 3):
+            raise ValueError(f"head diagnostic has unsupported shape {val.shape}")
+    return average_within_degenerate_sets(
+        val, energies_kn_ry=np.asarray(enk_dft, dtype=np.float64),
+        tol_ry=float(config.degen_avg_tol_ry))
 
 
 def _fast_host_array(arr):
@@ -1316,49 +1239,23 @@ def _sigma_output_fields(
         head_at_dft_ry = head.on_shell(request.tables_ry[request.slot("dft0")])[0]
     # Average extracted reporting arrays only. Keep every full operator
     # intact for diagonalization, including the one-shot Hamiltonian.
-    if not config.no_degen_averaging:
-        if sigma_c_at_dft_ev is not None:
-            sigma_c_at_dft_ev = average_within_degenerate_sets(
-                np.asarray(sigma_c_at_dft_ev, dtype=np.complex128),
-                energies_kn_ry=np.asarray(enk_dft, dtype=np.float64),
-                tol_ry=float(config.degen_avg_tol_ry))
-        def _average_head_diag(diag):
-            arr = np.asarray(diag)
-            if arr.ndim == 1:
-                arr = np.broadcast_to(arr, np.asarray(enk_dft).shape)
-            if arr.ndim in (2, 3):
-                return average_within_degenerate_sets(
-                    arr, energies_kn_ry=np.asarray(enk_dft, dtype=np.float64),
-                    tol_ry=float(config.degen_avg_tol_ry))
-            raise ValueError(
-                f"head diagnostic has unsupported shape {arr.shape}")
-        if final_static_head_terms is not None:
-            import dataclasses
-            final_static_head_terms = dataclasses.replace(
-                final_static_head_terms,
-                sigma_x_diag=_average_head_diag(
-                    final_static_head_terms.sigma_x_diag),
-                sigma_sx_diag=_average_head_diag(
-                    final_static_head_terms.sigma_sx_diag),
-                sigma_sx_minus_x_diag=_average_head_diag(
-                    final_static_head_terms.sigma_sx_minus_x_diag),
-                sigma_coh_diag=_average_head_diag(
-                    final_static_head_terms.sigma_coh_diag),
-            )
-        if head_at_dft_ry is not None:
-            head_at_dft_ry = _average_head_diag(head_at_dft_ry)
-        if grid_debug is not None and grid_debug["head_sigma_diag_w_kn_ry"] is not None:
-            grid_debug["head_sigma_diag_w_kn_ry"] = _average_head_diag(
-                grid_debug["head_sigma_diag_w_kn_ry"])
-        photon_head_sigma_diag_tskn_ry = average_within_degenerate_sets(
-            np.asarray(photon_head_sigma_diag_tskn_ry),
-            energies_kn_ry=np.asarray(enk_dft, dtype=np.float64),
-            tol_ry=float(config.degen_avg_tol_ry))
-    sig_x_diag_ry = _batched_static_diags_to_host((sig_x,), mesh_xy)[0]
-    if not config.no_degen_averaging:
-        sig_x_diag_ry = average_within_degenerate_sets(
-            sig_x_diag_ry, energies_kn_ry=np.asarray(enk_dft, dtype=np.float64),
-            tol_ry=float(config.degen_avg_tol_ry))
+    sigma_c_at_dft_ev = _degen_avg(sigma_c_at_dft_ev, config, enk_dft, dtype=np.complex128)
+    if final_static_head_terms is not None and not config.no_degen_averaging:
+        import dataclasses
+        final_static_head_terms = dataclasses.replace(
+            final_static_head_terms,
+            sigma_x_diag=_degen_avg(final_static_head_terms.sigma_x_diag, config, enk_dft, head=True),
+            sigma_sx_diag=_degen_avg(final_static_head_terms.sigma_sx_diag, config, enk_dft, head=True),
+            sigma_sx_minus_x_diag=_degen_avg(final_static_head_terms.sigma_sx_minus_x_diag, config, enk_dft, head=True),
+            sigma_coh_diag=_degen_avg(final_static_head_terms.sigma_coh_diag, config, enk_dft, head=True),
+        )
+    head_at_dft_ry = _degen_avg(head_at_dft_ry, config, enk_dft, head=True)
+    if grid_debug is not None and grid_debug["head_sigma_diag_w_kn_ry"] is not None:
+        grid_debug["head_sigma_diag_w_kn_ry"] = _degen_avg(
+            grid_debug["head_sigma_diag_w_kn_ry"], config, enk_dft, head=True)
+    photon_head_sigma_diag_tskn_ry = _degen_avg(photon_head_sigma_diag_tskn_ry, config, enk_dft)
+    sig_x_diag_ry = _degen_avg(
+        _batched_static_diags_to_host((sig_x,), mesh_xy)[0], config, enk_dft)
     sigma_xc_at_dft_ev = (
         sig_x_diag_ry * RYD_TO_EV
         + sigma_c_at_dft_ev
@@ -1426,30 +1323,20 @@ def _diagonalize_qp_hamiltonian(
             H_raw = np.asarray(_kin_check) + np.asarray(_sig_check)
             H_qp = 0.5 * (H_raw + np.conj(np.swapaxes(H_raw, -1, -2)))
             E_full, U_full = np.linalg.eigh(H_qp)
-            Plan.record_routing_decision(
-                stage="gw_jax.qp_bands",
-                op="qp_eigh",
-                shape=f"{tuple(H_qp.shape)} {H_qp.dtype}",
-                workspace_bytes=int(H_qp.nbytes) * 3,
-                room_bytes=None,
-                route="replicated",
-                reason=f"nb={int(H_qp.shape[-1])} <= 128 host LAPACK (0 AllReduce)",
-                platform=mesh_platform(mesh_xy),
-            )
+            _route, _ws = "replicated", int(H_qp.nbytes) * 3
+            _reason = f"nb={int(H_qp.shape[-1])} <= 128 host LAPACK (0 AllReduce)"
         else:
             H_qp = qp_hamiltonian_sum(kin_ion, sigma_total, mesh_xy)
             E_full, U_full = qp_eigh(
                 H_qp, mesh_xy=mesh_xy, config=config, print_fn=print0)
-            Plan.record_routing_decision(
-                stage="gw_jax.qp_bands",
-                op="qp_eigh",
-                shape=f"{tuple(H_qp.shape)} {H_qp.dtype}",
-                workspace_bytes=int(np.prod(H_qp.shape)) * int(H_qp.dtype.itemsize) * 3 // max(1, int(mesh_xy.size)),
-                room_bytes=None,
-                route="distributed-face",
-                reason=f"sc.eigh={_requested_eigh}" + (" (forced)" if _force_dist_qp else " (nb > 128 / sharded)"),
-                platform=mesh_platform(mesh_xy),
-            )
+            _route = "distributed-face"
+            _ws = int(np.prod(H_qp.shape)) * int(H_qp.dtype.itemsize) * 3 // max(1, int(mesh_xy.size))
+            _reason = f"sc.eigh={_requested_eigh}" + (" (forced)" if _force_dist_qp else " (nb > 128 / sharded)")
+        Plan.record_routing_decision(
+            stage="gw_jax.qp_bands", op="qp_eigh",
+            shape=f"{tuple(H_qp.shape)} {H_qp.dtype}", workspace_bytes=_ws,
+            room_bytes=None, route=_route, reason=_reason,
+            platform=mesh_platform(mesh_xy))
         _sec_eigh.watch(E_full, U_full)
     _nk_qp = int(np.shape(E_full)[0])
     _nk_full = int(np.prod(np.asarray(wfn.kgrid).reshape(-1)[:3]))
@@ -1522,22 +1409,17 @@ def _sigma_diagnostic_fields(
     if not config.no_degen_averaging:
         (sig_sx_diag_ry, sig_coh_diag_ry, sig_h_scalar_diag_ry,
          h_transverse_diag_ry) = (
-            None if diagonal is None else average_within_degenerate_sets(
-                diagonal, energies_kn_ry=np.asarray(enk_dft, dtype=np.float64),
-                tol_ry=float(config.degen_avg_tol_ry))
-            for diagonal in (sig_sx_diag_ry, sig_coh_diag_ry,
-                             sig_h_scalar_diag_ry, h_transverse_diag_ry))
+            _degen_avg(d, config, enk_dft)
+            for d in (sig_sx_diag_ry, sig_coh_diag_ry,
+                      sig_h_scalar_diag_ry, h_transverse_diag_ry))
         sig_h_diag_ry = (sig_h_scalar_diag_ry if h_transverse_diag_ry is None
                          else sig_h_scalar_diag_ry + h_transverse_diag_ry)
     sigma_lorentz_diag_skn_ry = None
     if sigma_lorentz_skij_ry is not None:
-        sigma_lorentz_diag_skn_ry = np.stack(_batched_static_diags_to_host(
-            tuple(sigma_lorentz_skij_ry[sector] for sector in range(3)), mesh_xy))
-        if not config.no_degen_averaging:
-            sigma_lorentz_diag_skn_ry = average_within_degenerate_sets(
-                sigma_lorentz_diag_skn_ry,
-                energies_kn_ry=np.asarray(enk_dft, dtype=np.float64),
-                tol_ry=float(config.degen_avg_tol_ry))
+        sigma_lorentz_diag_skn_ry = _degen_avg(
+            np.stack(_batched_static_diags_to_host(
+                tuple(sigma_lorentz_skij_ry[sector] for sector in range(3)), mesh_xy)),
+            config, enk_dft)
         if mode.is_dynamic and sigma_xc_at_dft_ev is not None:
             _output_total_ry = np.asarray(sigma_xc_at_dft_ev) / RYD_TO_EV
             sigma_lorentz_diag_skn_ry[0] = (
@@ -1564,18 +1446,8 @@ def _grid_debug_diagonals(grid_debug, config, enk_dft, mesh_xy, sigma_result,
         band_axis=sigma_result.sigma_band_axis,
         host=jax.process_index() == 0)
     if sigma_c_omega_diag_ev is not None:
-        sigma_c_omega_diag_ev = sigma_c_omega_diag_ev * RYD_TO_EV
-    if not config.no_degen_averaging:
-        if sigma_c_omega_diag_ev is not None:
-            sigma_c_omega_diag_ev = average_within_degenerate_sets(
-                sigma_c_omega_diag_ev,
-                energies_kn_ry=np.asarray(enk_dft, dtype=np.float64),
-                tol_ry=float(config.degen_avg_tol_ry))
-        if sigma_c_odd_at_dft_ev is not None:
-            sigma_c_odd_at_dft_ev = average_within_degenerate_sets(
-                np.asarray(sigma_c_odd_at_dft_ev),
-                energies_kn_ry=np.asarray(enk_dft, dtype=np.float64),
-                tol_ry=float(config.degen_avg_tol_ry))
+        sigma_c_omega_diag_ev = _degen_avg(sigma_c_omega_diag_ev * RYD_TO_EV, config, enk_dft)
+    sigma_c_odd_at_dft_ev = _degen_avg(sigma_c_odd_at_dft_ev, config, enk_dft)
     return sigma_c_omega_diag_ev, grid_debug["omega_grid_ev"], sigma_c_odd_at_dft_ev
 
 
@@ -1593,15 +1465,9 @@ def _attach_raw_sigma(results, config, enk_dft, sigma_result):
         raw_at_dft_ev = sigma_result.sigma_c_at_dft_diag_unextrap_ev
         if raw_omega_ry is None or raw_at_dft_ev is None:
             return results
-        raw_omega_ev = np.asarray(raw_omega_ry) * RYD_TO_EV
-        raw_at_dft_ev = np.asarray(raw_at_dft_ev, dtype=np.complex128)
-        if not config.no_degen_averaging:
-            energies = np.asarray(enk_dft, dtype=np.float64)
-            tol = float(config.degen_avg_tol_ry)
-            raw_omega_ev = average_within_degenerate_sets(
-                raw_omega_ev, energies_kn_ry=energies, tol_ry=tol)
-            raw_at_dft_ev = average_within_degenerate_sets(
-                raw_at_dft_ev, energies_kn_ry=energies, tol_ry=tol)
+        raw_omega_ev = _degen_avg(np.asarray(raw_omega_ry) * RYD_TO_EV, config, enk_dft)
+        raw_at_dft_ev = _degen_avg(
+            np.asarray(raw_at_dft_ev, dtype=np.complex128), config, enk_dft)
         return dataclasses.replace(
             results, sigma_c_omega_diag_raw_ev=raw_omega_ev,
             sigma_c_diag_at_dft_raw_ry=raw_at_dft_ev / RYD_TO_EV)
@@ -1622,11 +1488,7 @@ def _averaged_on_shell(operand, config, enk_dft):
     """
     if operand is None or config.no_degen_averaging:
         return operand
-    energies = np.asarray(enk_dft, dtype=np.float64)
-    tol = float(config.degen_avg_tol_ry)
-    rows = [average_within_degenerate_sets(
-        np.asarray(row, dtype=np.complex128), energies_kn_ry=energies, tol_ry=tol)
-        for row in operand[:3]]
+    rows = [_degen_avg(row, config, enk_dft, dtype=np.complex128) for row in operand[:3]]
     return np.stack(rows + [operand[3]])
 
 
@@ -1717,38 +1579,27 @@ def _write_gw_results(
         and mesh_xy is not None
     )
     if _collective_rot:
-        from file_io.qp_wfn import write_qp_rotations_h5
         from ffi import _services as _svc
         from .gw_config import qp_solver_semantics
+        from .sc_iteration import write_qp_rotations_artifact
         _svc.ensure_on_path()
         import symmetry_maps as _sm
         semantics = qp_solver_semantics(qp_solver)
-        nkx, nky, nkz = meta.kgrid
         rotation_U = results.U_qp
         rotation_E = np.asarray(results.E_qp_ry)
         if results.sigma_kset == SIGMA_KSET_STAR_WEDGE:
             rotation_U = _sm.unfold_star_wedge_to_full_bz(sym, rotation_U)
-            rotation_E = np.asarray(
-                _sm.unfold_star_wedge_to_full_bz(sym, rotation_E))
-        write_qp_rotations_h5(
+            rotation_E = np.asarray(_sm.unfold_star_wedge_to_full_bz(sym, rotation_E))
+        write_qp_rotations_artifact(
             os.path.join(input_dir, "qp_wfn_rotations.h5"),
-            U_mnk=rotation_U,
-            E_qp_nk=rotation_E / 2.0,
-            band_start=results.band_start,
-            band_stop=results.band_stop,
-            kpoints_crys=np.asarray(sym.unfolded_kpts, dtype=np.float64),
-            nkx=int(nkx), nky=int(nky), nkz=int(nkz),
-            kpoints_reduced=np.asarray(wfn.kpoints, dtype=np.float64),
-            kirr_to_kfull=np.asarray(wfn.symmetry().kirr_fullids, dtype=np.int32),
-            k_storage=str(config.qp_rotations_k_storage),
-            star_tables=_sm.star_tables_of(wfn.symmetry()),
-            source_wfn=wfn,
-            print_fn=print0,
+            U_mnk=rotation_U, E_qp_ry=rotation_E,
+            band_start=results.band_start, band_stop=results.band_stop,
+            sym=sym, wfn=wfn, kgrid=meta.kgrid,
+            k_storage=config.qp_rotations_k_storage,
+            print_fn=print0, mesh=mesh_xy,
             qp_solver=getattr(qp_solver, "value", qp_solver),
             qp_energy_definition=semantics.energy_definition,
-            sigma_eval_provenance=semantics.sigma_evaluation_provenance,
-            mesh=mesh_xy,
-        )
+            sigma_eval_provenance=semantics.sigma_evaluation_provenance)
         rotations_written = True
     if meta.rank == 0:
         write_freq_debug(
@@ -1821,22 +1672,15 @@ def _report_final_observables(
         sigma_lorentz_diag_skn_ry, sigma_result, *, sym=None, wfn=None):
     """Report the sector summaries, any quadrature or Sigma coverage no stage
     showed, and RESULTS (the band edges and the gap correction)."""
+    def _fmt_sectors(parts_ry):
+        return "; ".join(
+            f"{label} max|diag|={np.max(np.abs(part)):.6e} eV, "
+            f"mean|diag|={np.mean(np.abs(part)):.6e} eV"
+            for label, part in zip(("CC", "CT+TC", "TT"), np.asarray(parts_ry) * RYD_TO_EV))
     if sigma_lorentz_diag_skn_ry is not None:
-        _labels = ("CC", "CT+TC", "TT")
-        _parts_ev = np.asarray(sigma_lorentz_diag_skn_ry) * RYD_TO_EV
-        report.progress(
-            "Sigma blocks   : " + "; ".join(
-                f"{label} max|diag|={np.max(np.abs(part)):.6e} eV, "
-                f"mean|diag|={np.mean(np.abs(part)):.6e} eV"
-                for label, part in zip(_labels, _parts_ev)))
+        report.progress("Sigma blocks   : " + _fmt_sectors(sigma_lorentz_diag_skn_ry))
     if head_sigma_split_skn_ry is not None:
-        _head_parts_ev = np.asarray(head_sigma_split_skn_ry) * RYD_TO_EV
-        report.progress(
-            "Head Sigma     : Gamma-cell contribution; " + "; ".join(
-                f"{label} max|diag|={np.max(np.abs(part)):.6e} eV, "
-                f"mean|diag|={np.mean(np.abs(part)):.6e} eV"
-                for label, part in zip(("CC", "CT+TC", "TT"),
-                                       _head_parts_ev)))
+        report.progress("Head Sigma     : Gamma-cell contribution; " + _fmt_sectors(head_sigma_split_skn_ry))
     if sigma_c_odd_at_dft_ev is not None:
         _odd_abs = np.abs(np.asarray(sigma_c_odd_at_dft_ev))
         # An SC run on shell has no DFT-basis Sigma_c(E_DFT): the share is
@@ -1909,7 +1753,6 @@ def _published_artifacts(rows):
     gate while rank 0's manifest, the only one logged, was clean, the
     concurrent-reopen race ``rank0_read`` documents.
     """
-    import h5py
     from common.collectives import rank0_read
 
     def manifest():

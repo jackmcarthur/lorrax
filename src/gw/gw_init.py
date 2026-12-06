@@ -3060,131 +3060,6 @@ def _gslot_to_band_hartree_kernel(mesh, nb_hartree: int, nb_pad: int, ngk_in: in
     return _convert
 
 
-@lru_cache(maxsize=None)
-def _dual_gslot_face_kernel(
-    mesh, fft_grid: tuple, nk: int, bc_w: int,
-    ns_charge: int, ns_curr: int, ngk_c: int,
-    mu_pad_C: int, mu_t_C: int,
-    mu_pad_T: int, mu_t_T: int,
-    ngk_in: int | None = None,
-):
-    """Single-pass band-sharded 4-spinor ψ → G-slots + BOTH charge & current centroid faces.
-
-    Performs ONE band→G ``all_to_all`` and computes separable 1-D FFT twiddle
-    tables ONCE, then evaluates:
-    - the 4-component current centroid DFT onto ``(acc_y_T, acc_x_T)``, and
-    - the 2-component large-block charge centroid DFT onto ``(acc_y_C, acc_x_C)``
-      (exact zero-fill on spinors 2..3 when ``ns_charge == 4``),
-    eliminating 50% of bispinor WFN.h5 reads, all-to-alls, and charge DFT FLOPs.
-    """
-    from jax import shard_map
-    from jax.sharding import PartitionSpec as P
-    from common.collectives import to_transpose_partner
-    from common.wfn_layout import PSI_NMU_ACC_SPEC, PSI_MUNT_ACC_SPEC
-    from lxkit import ordered_psum_scatter
-
-    nx, ny, nz = fft_grid
-    n_rtot = nx * ny * nz
-    XY = ("x", "y")
-    P_ = int(mesh.size)
-    px = int(mesh.shape["x"])
-    py = int(mesh.shape["y"])
-    if px != py:
-        raise ValueError(f"_dual_gslot_face_kernel: mesh {px}x{py} is not square")
-    ngk_src = ngk_c if ngk_in is None else int(ngk_in)
-    ngk_l = ngk_c // P_
-    n_t_C = mu_pad_C // mu_t_C
-    n_t_T = mu_pad_T // mu_t_T
-    inv_sqrt_n = 1.0 / np.sqrt(float(n_rtot))
-
-    def local(psi, sidx, kvecs, r_mu_C, w_mu_C, r_mu_T, w_mu_T,
-              acc_y_C, acc_x_C, acc_y_T, acc_x_T, b0):
-        if ngk_src < ngk_c:
-            psi = jnp.pad(psi, ((0, 0), (0, 0), (0, 0), (0, ngk_c - ngk_src)))
-        # ONE all-to-all moves (nk, bc_w/P, 4, ngk_c) -> (nk, bc_w, 4, ngk_l).
-        g = jax.lax.all_to_all(psi, XY, split_axis=3, concat_axis=1, tiled=True)
-        p = jax.lax.axis_index("x") * py + jax.lax.axis_index("y")
-        idx = jax.lax.dynamic_slice_in_dim(sidx, p * ngk_l, ngk_l, axis=1)
-        valid = idx < n_rtot
-        c = jnp.where(valid, idx, 0)
-        G = jnp.stack([c // (ny * nz), (c // nz) % ny, c % nz], axis=-1)
-        grid = jnp.asarray((nx, ny, nz), dtype=jnp.float64)
-        tw_x = jnp.exp(2j * jnp.pi * jnp.arange(nx, dtype=jnp.float64) / float(nx))
-        tw_y = jnp.exp(2j * jnp.pi * jnp.arange(ny, dtype=jnp.float64) / float(ny))
-        tw_z = jnp.exp(2j * jnp.pi * jnp.arange(nz, dtype=jnp.float64) / float(nz))
-        r_t_C = r_mu_C.reshape(n_t_C, mu_t_C, 3)
-        r_frac_t_C = (r_mu_C.astype(jnp.float64) / grid[None, :]).reshape(n_t_C, mu_t_C, 3)
-        w_t_C = w_mu_C.reshape(n_t_C, mu_t_C)
-        r_t_T = r_mu_T.reshape(n_t_T, mu_t_T, 3)
-        r_frac_t_T = (r_mu_T.astype(jnp.float64) / grid[None, :]).reshape(n_t_T, mu_t_T, 3)
-        w_t_T = w_mu_T.reshape(n_t_T, mu_t_T)
-
-        def _sample_tiles(a_flat, Gx, Gy, Gz, vk, kv, r_t, r_frac_t, w_t,
-                          n_spin_eff, mu_pad):
-            def one_tile(args):
-                r, r_frac, w = args
-                ex = tw_x[(Gx * r[None, :, 0]) % nx]
-                ey = tw_y[(Gy * r[None, :, 1]) % ny]
-                ez = tw_z[(Gz * r[None, :, 2]) % nz]
-                E = jnp.where(vk[:, None], (ex * ey) * ez, 0.0)
-                bloch = jnp.exp(2j * jnp.pi * jnp.sum(
-                    kv[None, :] * r_frac, axis=-1)) * w * inv_sqrt_n
-                return (a_flat @ E) * bloch[None, :]
-
-            X = jax.lax.map(one_tile, (r_t, r_frac_t, w_t))
-            X = jnp.moveaxis(X, 0, 1).reshape(bc_w, n_spin_eff, mu_pad)
-            Xs = ordered_psum_scatter(X, XY, scatter_dimension=2, tiled=True)
-            return to_transpose_partner(Xs, px), jnp.conj(Xs)
-
-        def one_k(carry, kk):
-            ay_C, ax_C, ay_T, ax_T = carry
-            gk, Gk, vk, kv = g[kk], G[kk], valid[kk], kvecs[kk]
-            Gx, Gy, Gz = Gk[:, 0:1], Gk[:, 1:2], Gk[:, 2:3]
-            z = jnp.int32(0)
-
-            # Current centroid face (all 4 spinor components [ψ_L; ψ_S]).
-            Xy_T, Xx_T = _sample_tiles(
-                gk.reshape(bc_w * ns_curr, ngk_l), Gx, Gy, Gz, vk, kv,
-                r_t_T, r_frac_t_T, w_t_T, ns_curr, mu_pad_T)
-            ay_T = jax.lax.dynamic_update_slice(ay_T, Xy_T[None], (kk, b0, z, z))
-            ax_T = jax.lax.dynamic_update_slice(ax_T, Xx_T[None], (kk, b0, z, z))
-
-            # Charge centroid face (2 large-block spinors ψ_L; exact zeros in 2..3 if ns_charge == 4).
-            Xy_C, Xx_C = _sample_tiles(
-                gk[:, :2, :].reshape(bc_w * 2, ngk_l), Gx, Gy, Gz, vk, kv,
-                r_t_C, r_frac_t_C, w_t_C, 2, mu_pad_C)
-            if ns_charge == 4:
-                Xy_C = jnp.pad(Xy_C, ((0, 0), (0, 2), (0, 0)))
-                Xx_C = jnp.pad(Xx_C, ((0, 0), (0, 2), (0, 0)))
-            ay_C = jax.lax.dynamic_update_slice(ay_C, Xy_C[None], (kk, b0, z, z))
-            ax_C = jax.lax.dynamic_update_slice(ax_C, Xx_C[None], (kk, b0, z, z))
-            return (ay_C, ax_C, ay_T, ax_T), None
-
-        (acc_y_C, acc_x_C, acc_y_T, acc_x_T), _ = jax.lax.scan(
-            one_k, (acc_y_C, acc_x_C, acc_y_T, acc_x_T),
-            jnp.arange(nk, dtype=jnp.int32), unroll=1)
-        return g, acc_y_C, acc_x_C, acc_y_T, acc_x_T
-
-    rep = P()
-    fn = shard_map(
-        local, mesh=mesh,
-        in_specs=(
-            P(None, XY, None, None), rep, rep,
-            rep, rep, rep, rep,
-            PSI_NMU_ACC_SPEC, PSI_MUNT_ACC_SPEC,
-            PSI_NMU_ACC_SPEC, PSI_MUNT_ACC_SPEC,
-            rep,
-        ),
-        out_specs=(
-            P(None, None, None, XY),
-            PSI_NMU_ACC_SPEC, PSI_MUNT_ACC_SPEC,
-            PSI_NMU_ACC_SPEC, PSI_MUNT_ACC_SPEC,
-        ),
-        check_vma=False,
-    )
-    return jax.jit(fn, donate_argnums=(7, 8, 9, 10))
-
-
 def load_dual_centroid_parent_psi_G(
     *,
     wfn,
@@ -3206,36 +3081,19 @@ def load_dual_centroid_parent_psi_G(
 ):
     """Single-pass bispinor WFN.h5 loader producing BOTH charge and current centroid faces + stores.
 
-    Reads each band chunk of ``WFN.h5`` ONCE with ``current_lift``
-    (``[ψ_L; (α/2)σ·(k+G)ψ_L]``), performs ONE band→G all-to-all, samples
-    BOTH the charge centroids (from ``ψ_L``, zeroing lower spinors for the
-    large-block charge carrier) and the current centroids (all 4 spinors),
-    and optionally retains the bounded ``[0, hartree_nb)`` occupied slice on
-    host for :mod:`gw.hartree` so Hartree pays 0 extra WFN.h5 reads.
-
-    When both charge and current ζ fits need a G-slot store, the 4-component
-    current store is spilled to host (1/P per rank) and the lower two spinors
-    are zeroed in-place on device for the charge fit — keeping device HWM
-    equal to a single store while eliminating the second WFN.h5 read and FFT.
+    Delegates WFN streaming, band→G all-to-all, and multi-family centroid DFT
+    to :func:`common.psi_G_store.load_parent_psi_G`, optionally retains the
+    bounded ``[0, hartree_nb)`` occupied slice on host for :mod:`gw.hartree`,
+    and splits the retained 4-spinor G-slot store into charge/current stores
+    (host-spilling current when both are needed so device HWM stays at one store).
     """
-    import time as _time
-    from jax.sharding import NamedSharding, PartitionSpec as P
-    from common.collectives import device_put_process_local, spill_to_host
-    from common.psi_G_store import (
-        ParentPsiG, _gslot_faces_kernel, _gslot_insert_kernel,
-        _gslot_zeros_kernel, _pad_sphere_index)
-    from common.wfn_layout import (
-        band_sphere_spec, PSI_NMU_SPEC, PSI_MUNT_SPEC,
-        PSI_NMU_ACC_SPEC, PSI_MUNT_ACC_SPEC)
-    from common.wfn_transforms import (
-        load_psi_gflat_padded, _centroid_sampling_geometry,
-        _centroid_sampling_shardings, _centroid_face_kernels,
-        _finish_centroid_faces, _priced_executable)
+    from common.collectives import HostSpill
+    from common.psi_G_store import ParentPsiG, _gslot_zeros_kernel, load_parent_psi_G
+    from common.wfn_layout import band_sphere_spec
     from runtime.padding import mesh_divisor, padded_axis
     from runtime.tiles import TILE_BYTES
     from .hartree import can_retain_occupied_psi_G, retain_occupied_psi_G
 
-    P_ = int(mesh_divisor(mesh_xy))
     fft_grid = tuple(int(v) for v in meta_current.fft_grid)
     if tuple(int(v) for v in meta_charge.fft_grid) != fft_grid:
         raise ValueError(
@@ -3247,79 +3105,12 @@ def load_dual_centroid_parent_psi_G(
         raise ValueError(
             f"load_dual_centroid_parent_psi_G: expected ns_curr=4 and "
             f"ns_charge in (2, 4); got ({ns_charge}, {ns_curr})")
-    n_rtot = int(np.prod(fft_grid))
-    b0, b1 = (int(v) for v in band_range)
-    keep0, keep1 = ((b0, b1) if store_band_range is None
-                    else tuple(int(v) for v in store_band_range))
-    if not b0 <= keep0 < keep1 <= b1:
-        raise ValueError(
-            f"load_dual_centroid_parent_psi_G: retained bands {(keep0, keep1)} "
-            f"must lie inside read bands {(b0, b1)}")
 
-    w = padded_axis(int(band_chunk), P_, name="ψ(G) band chunk").carrier
-    nb_c = padded_axis(b1 - b0, P_, name="ψ(G) band carrier").carrier
-    nb_keep = padded_axis(keep1 - keep0, P_, name="ψ(G) retained bands").carrier
-    ngk_in = int(wfn.ngkmax)
-    ngk_c = padded_axis(ngk_in, P_, name="ψ(G) G-slot carrier").carrier
-    ngk_l = ngk_c // P_
+    b0, b1 = (int(v) for v in band_range)
     k_spec = "ibz" if k_domain == "ibz" else "full_bz"
     nk = int(wfn.nkpts) if k_spec == "ibz" else int(meta_current.nk_tot)
-
-    sidx_np = _pad_sphere_index(wfn.box_index(k=k_spec), ngk_c, n_rtot)
-    kvecs = wfn.kvecs(k=k_spec)
-    rep = NamedSharding(mesh_xy, P())
-    sidx = device_put_process_local(sidx_np, NamedSharding(mesh_xy, P(None, None)))
-    kvecs_dev = device_put_process_local(kvecs, NamedSharding(mesh_xy, P(None, None)))
-
-    tile_budget = int(TILE_BYTES // 4 if mu_tile_bytes is None else mu_tile_bytes)
-
-    def _prep_family(meta_f, cent_f, ns_f, label):
-        (_, _, _, _, _, _, _, mu_basis, mu_active_mask, n_rmu, cidx_np, _) = (
-            _centroid_sampling_geometry(
-                (b0, b0 + nb_c), cent_f, k_spec, meta_f, None, False,
-                None, wfn))
-        (_, _, _, _, _, _, stage_Y, stage_X, mu_pad, _) = (
-            _centroid_sampling_shardings(mesh_xy, meta_f, mu_basis, n_rmu, wfn))
-        mu_pad = int(mu_pad)
-        if mu_pad % P_:
-            raise ValueError(
-                f"load_dual_centroid_parent_psi_G ({label}): centroid carrier "
-                f"{mu_pad} does not divide over {P_} ranks")
-        mu_t = max(1, min(mu_pad, tile_budget // (16 * max(ngk_l, 1))))
-        while mu_pad % mu_t:
-            mu_t -= 1
-        r_mu = np.zeros((mu_pad, 3), dtype=np.int32)
-        r_mu[:n_rmu] = cidx_np
-        w_mu = np.zeros((mu_pad,), dtype=np.float64)
-        w_mu[:n_rmu] = 1.0 if mu_active_mask is None else mu_active_mask
-        r_mu_dev = device_put_process_local(r_mu, rep)
-        w_mu_dev = device_put_process_local(w_mu, rep)
-        face_shape = (nk, nb_c, ns_f, mu_pad)
-        zero_faces = _gslot_zeros_kernel(
-            mesh_xy, (face_shape, face_shape),
-            (PSI_NMU_ACC_SPEC, PSI_MUNT_ACC_SPEC))
-        acc_y, acc_x = _priced_executable(
-            zero_faces, (), f"psi_G_store.dual.zero_faces_{label}")()
-        out_Y = NamedSharding(mesh_xy, PSI_NMU_SPEC)
-        out_X = NamedSharding(mesh_xy, PSI_MUNT_SPEC)
-        _, finish = _centroid_face_kernels(
-            b0, meta_f, mu_active_mask, n_rmu, mu_pad, b1 - b0, out_X, out_Y,
-            stage_X, stage_Y)
-        return mu_pad, mu_t, r_mu_dev, w_mu_dev, acc_y, acc_x, finish
-
-    mu_pad_C, mu_t_C, r_mu_C, w_mu_C, acc_y_C, acc_x_C, finish_C = _prep_family(
-        meta_charge, centroid_indices_charge, ns_charge, "charge")
-    mu_pad_T, mu_t_T, r_mu_T, w_mu_T, acc_y_T, acc_x_T, finish_T = _prep_family(
-        meta_current, centroid_indices_current, ns_curr, "current")
-
-    need_store = bool(need_charge_store or need_current_store)
-    gspec_p = P(None, None, None, ("x", "y"))
-    gspec = NamedSharding(mesh_xy, gspec_p)
-    store = None
-    if need_store:
-        zero_store = _gslot_zeros_kernel(
-            mesh_xy, ((nk, nb_keep, ns_curr, ngk_c),), (gspec_p,))
-        store = _priced_executable(zero_store, (), "psi_G_store.dual.zero_store")()
+    ngk_in = int(wfn.ngkmax)
+    P_ = int(mesh_divisor(mesh_xy))
 
     retain_hartree = (
         hartree_nb is not None
@@ -3329,158 +3120,57 @@ def load_dual_centroid_parent_psi_G(
             nk=nk, nb=int(hartree_nb), ns=ns_curr, ngkmax=ngk_in, mesh=mesh_xy)
     )
     nb_h = int(hartree_nb) if retain_hartree else 0
-    hartree_dev = None
-    hartree_spilled = False
+    hartree_state = [None, False]
     if retain_hartree:
         nb_h_pad = int(padded_axis(nb_h, P_, name="Hartree retained bands").carrier)
-        zero_h = _gslot_zeros_kernel(
-            mesh_xy, ((nk, nb_h_pad, ns_curr, ngk_in),), (band_sphere_spec(),))
-        hartree_dev = zero_h()
+        hartree_state[0] = _gslot_zeros_kernel(
+            mesh_xy, ((nk, nb_h_pad, ns_curr, ngk_in),), (band_sphere_spec(),))()
 
-    from common.jax_compile_cache import compile_ahead
-    from common.wfn_transforms import _EXECUTABLES, _cached_jit
-    from common.gpu_utils import device_budget_bytes as _dev_budget
-    from lxkit import memory as _lx_memory
-    from runtime.aot_memory import compiled_price as _compiled_price
-
-    def _start_ahead(kern, args):
-        key = (kern, tuple((tuple(a.shape), str(a.dtype), getattr(a, "sharding", None))
-                           for a in jax.tree.leaves(args)))
-        if key in _EXECUTABLES:
-            return key, None
-        return key, compile_ahead(kern, *args)
-
-    def _finish_priced(key, fut, stage, extra=0):
-        if key not in _EXECUTABLES:
-            _EXECUTABLES[key] = fut.result()
-        compiled = _EXECUTABLES[key]
-        _dev_budget()
-        ranks = len(jax.tree.leaves(compiled.output_shardings)[0].device_set)
-        face = all(isinstance(s, NamedSharding) and set(jax.tree.leaves(tuple(s.spec)))
-                   == set(s.mesh.axis_names) for s in jax.tree.leaves(compiled.output_shardings))
-        price = replace(_compiled_price(compiled=compiled, ranks=ranks, face=face,
-                        source=stage, extra=int(extra)), increment=True)
-        _lx_memory.admit(stage, price, _lx_memory.room(bucketed=False))
-        _lx_memory.book(price)
-        return compiled
-
-    t_read = t_xform = t_keep = 0.0
-    consumers, inserts = {}, {}
-    convert = _gslot_faces_kernel(mesh_xy)
-    _fin_C_kern = _cached_jit(
-        'centroid_finish', (finish_C, int(nk), convert),
-        lambda: jax.jit(lambda y, x: finish_C(*convert(y, x), nk)))
-    _fin_T_kern = _cached_jit(
-        'centroid_finish', (finish_T, int(nk), convert),
-        lambda: jax.jit(lambda y, x: finish_T(*convert(y, x), nk)))
-    finish_C_pending = _start_ahead(_fin_C_kern, (acc_y_C, acc_x_C))
-    finish_T_pending = _start_ahead(_fin_T_kern, (acc_y_T, acc_x_T))
-    pending = None
-    for lo in range(b0, b0 + nb_c, w):
-        if lo >= int(wfn.nbands):
-            continue
-        wc = min(w, b0 + nb_c - lo)
-        first, last = max(lo, keep0), min(lo + wc, keep1)
-        n_copy = last - first
-        chunk_bytes = nk * wc * ns_curr * ngk_c * 16 // P_
-        consumer_pending = None
-        if wc not in consumers:
-            kern = _dual_gslot_face_kernel(
-                mesh_xy, fft_grid, nk, wc, ns_charge, ns_curr, ngk_c,
-                mu_pad_C, mu_t_C, mu_pad_T, mu_t_T, ngk_in=ngk_in)
-            abstract = jax.ShapeDtypeStruct(
-                (nk, wc, ns_curr, ngk_in), jnp.complex128,
-                sharding=NamedSharding(mesh_xy, band_sphere_spec()))
-            args = (
-                abstract, sidx, kvecs_dev, r_mu_C, w_mu_C, r_mu_T, w_mu_T,
-                acc_y_C, acc_x_C, acc_y_T, acc_x_T, jnp.int32(0),
-            )
-            consumer_pending = _start_ahead(kern, args)
-        insert_pending = None
-        if need_store and n_copy > 0 and (wc, n_copy) not in inserts:
-            g_abs = jax.ShapeDtypeStruct(
-                (nk, wc, ns_curr, ngk_c), jnp.complex128, sharding=gspec)
-            insert_pending = _start_ahead(
-                _gslot_insert_kernel(mesh_xy, n_copy),
-                (store, g_abs, jnp.int32(0), jnp.int32(0)))
-
-        t0 = _time.perf_counter()
-        with timing.section("psi_G_store.gslot.read"):
-            chunk = load_psi_gflat_padded(
-                wfn, (lo, min(lo + wc, b1)), mesh_xy=mesh_xy,
-                bispinor=True, pad_to=wc, k=k_spec,
-                sharding=band_sphere_spec(), bispinor_lift=current_lift)
-            if chunk is None:
-                continue
-        t1 = _time.perf_counter()
-
-        if consumer_pending is not None:
-            consumers[wc] = _finish_priced(
-                *consumer_pending, "psi_G_store.dual.a2a_faces", extra=chunk_bytes)
-        if insert_pending is not None:
-            inserts[(wc, n_copy)] = _finish_priced(
-                *insert_pending, "psi_G_store.dual.keep", extra=chunk_bytes)
-
-        if retain_hartree and not hartree_spilled and lo < nb_h:
-            n_h_copy = min(wc, nb_h - lo)
-            hartree_dev = _hartree_band_insert_kernel(mesh_xy, n_h_copy)(
-                hartree_dev, chunk, jnp.int32(lo))
+    def _on_chunk(lo, wc, chunk):
+        if not hartree_state[1] and lo < nb_h:
+            hartree_state[0] = _hartree_band_insert_kernel(mesh_xy, min(wc, nb_h - lo))(
+                hartree_state[0], chunk, jnp.int32(lo))
             if lo + wc >= nb_h:
                 retain_occupied_psi_G(
                     wfn=wfn, k_domain=k_spec, nb_logical=nb_h,
                     bispinor=True, bispinor_lift=current_lift,
-                    mesh=mesh_xy, psi_G=hartree_dev)
-                del hartree_dev
-                hartree_dev = None
-                hartree_spilled = True
+                    mesh=mesh_xy, psi_G=hartree_state[0])
+                hartree_state[0] = None
+                hartree_state[1] = True
 
-        if pending is not None:
-            jax.block_until_ready(pending)
-            pending = None
+    def _fallback_lattice(m_f):
+        return (None if getattr(getattr(m_f, "mu_basis", None), "lattice", None) is not None
+                else fft_grid)
 
-        args = (
-            chunk, sidx, kvecs_dev, r_mu_C, w_mu_C, r_mu_T, w_mu_T,
-            acc_y_C, acc_x_C, acc_y_T, acc_x_T, jnp.int32(lo - b0),
-        )
-        with timing.section("psi_G_store.gslot.a2a_faces"):
-            g_chunk, acc_y_C, acc_x_C, acc_y_T, acc_x_T = consumers[wc](*args)
-            del args, chunk
-        t2 = _time.perf_counter()
-
-        with timing.section("psi_G_store.gslot.keep"):
-            if need_store and n_copy > 0:
-                store = inserts[(wc, n_copy)](
-                    store, g_chunk, jnp.int32(first - lo), jnp.int32(first - keep0))
-                pending = (store, acc_y_C, acc_x_C, acc_y_T, acc_x_T)
-            else:
-                pending = (acc_y_C, acc_x_C, acc_y_T, acc_x_T)
-            del g_chunk
-        t3 = _time.perf_counter()
-        t_read += t1 - t0
-        t_xform += t2 - t1
-        t_keep += t3 - t2
-
-    if retain_hartree and not hartree_spilled and hartree_dev is not None:
+    need_store = bool(need_charge_store or need_current_store)
+    loaded = load_parent_psi_G(
+        wfn=wfn, mesh_xy=mesh_xy, meta=meta_current,
+        band_range=band_range, band_chunk=band_chunk,
+        centroid_indices=centroid_indices_current,
+        centroid_lattice=_fallback_lattice(meta_current),
+        extra_centroid_families=({
+            "meta": meta_charge,
+            "centroid_indices": centroid_indices_charge,
+            "centroid_lattice": _fallback_lattice(meta_charge),
+            "n_spin_sample": 2,
+        },),
+        on_chunk=(_on_chunk if retain_hartree else None),
+        placement=("device" if need_store else "none"),
+        bispinor=True, bispinor_lift=current_lift, k_domain=k_domain,
+        mu_tile_bytes=int(TILE_BYTES // 4 if mu_tile_bytes is None else mu_tile_bytes),
+        store_band_range=store_band_range, print_fn=print_fn,
+    )
+    if retain_hartree and not hartree_state[1] and hartree_state[0] is not None:
         retain_occupied_psi_G(
             wfn=wfn, k_domain=k_spec, nb_logical=nb_h,
             bispinor=True, bispinor_lift=current_lift,
-            mesh=mesh_xy, psi_G=hartree_dev)
-        del hartree_dev
+            mesh=mesh_xy, psi_G=hartree_state[0])
+        hartree_state[0] = None
 
-    for _fin_pend in (finish_C_pending, finish_T_pending):
-        if _fin_pend is not None and _fin_pend[1] is not None:
-            _fk, _ff = _fin_pend
-            if _fk not in _EXECUTABLES:
-                _EXECUTABLES[_fk] = _ff.result()
-    faces_C = _finish_centroid_faces(finish_C, (acc_y_C, acc_x_C), nk, convert=convert)
-    faces_T = _finish_centroid_faces(finish_T, (acc_y_T, acc_x_T), nk, convert=convert)
-
+    store, sidx, kvecs, kept_range = (
+        loaded.psi_G, loaded.sphere_index, loaded.kvecs_frac, loaded.band_range)
     parent_psi_C = parent_psi_T = None
     if need_charge_store and need_current_store:
-        from common.collectives import HostSpill
-        # Copy each local 1/P shard to host for the subsequent current fit,
-        # then transform the live device buffer into the charge store without
-        # a redundant H2D round-trip (donated in-place when ns_charge == 4).
         jax.block_until_ready(store)
         spill_T = HostSpill(
             shape=tuple(int(s) for s in store.shape),
@@ -3489,35 +3179,19 @@ def load_dual_centroid_parent_psi_G(
                     for shard in store.addressable_shards],
         )
         parent_psi_T = _SpilledParentPsiG(
-            spill=spill_T, sphere_index=sidx, kvecs_frac=kvecs,
-            band_range=(keep0, keep1))
-        if ns_charge == 4:
-            store_C = _zero_small_spinors_donate(mesh_xy)(store)
-        else:
-            store_C = _slice_charge_spinors(mesh_xy)(store)
-            store.delete()
-        parent_psi_C = ParentPsiG(
-            store_C, None, sidx, kvecs, (keep0, keep1), None)
-    elif need_charge_store:
-        if ns_charge == 4:
-            store_C = _zero_small_spinors_donate(mesh_xy)(store)
-        else:
-            store_C = _slice_charge_spinors(mesh_xy)(store)
-            store.delete()
-        parent_psi_C = ParentPsiG(
-            store_C, None, sidx, kvecs, (keep0, keep1), None)
+            spill=spill_T, sphere_index=sidx, kvecs_frac=kvecs, band_range=kept_range)
     elif need_current_store:
-        parent_psi_T = ParentPsiG(
-            store, None, sidx, kvecs, (keep0, keep1), None)
-
-    print_fn(
-        f"  ψ(G) dual-centroid one-read: {nk} k × {nb_c} bands × {ngk_c} G slots "
-        f"({b1 - b0} logical) in chunks of {w}; read {t_read:.2f}s, "
-        f"all-to-all + dual centroid DFT {t_xform:.2f}s, keep {t_keep:.2f}s"
-        + (f" (+ Hartree [0,{nb_h}) cached)" if retain_hartree else ""))
+        parent_psi_T = ParentPsiG(store, None, sidx, kvecs, kept_range, None)
+    if need_charge_store:
+        if ns_charge == 4:
+            store_C = _zero_small_spinors_donate(mesh_xy)(store)
+        else:
+            store_C = _slice_charge_spinors(mesh_xy)(store)
+            store.delete()
+        parent_psi_C = ParentPsiG(store_C, None, sidx, kvecs, kept_range, None)
     return SimpleNamespace(
-        faces_charge=faces_C,
-        faces_current=faces_T,
+        faces_charge=loaded.extra_faces[0],
+        faces_current=loaded.faces,
         parent_psi_charge=parent_psi_C,
         parent_psi_current=parent_psi_T,
     )
