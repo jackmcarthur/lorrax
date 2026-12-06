@@ -55,7 +55,7 @@ __all__ = [
     "KCONV_KLEAD_OUTER_TARGET", "klead_outer_refusal", "make_local_kconv_klead_outer",
     "KCONV_KLEAD_OUTER_DECODE_TARGET", "klead_outer_decode_refusal", "make_local_kconv_klead_outer_decode",
     "PLANE_FFT_GATHER_TARGET", "plane_fft_split", "plane_resident_bytes", "make_plane_fft_gather",
-    "prewarm_gw_kgrid", "prewarm_fourier_pair",
+    "prewarm_gw_kgrid", "prewarm_plane_fft", "prewarm_fourier_pair",
 ]
 
 #: NVIDIA mathdx targets (CUDA leg, ``cpp/cufft/kconv_{mathdx,outer}_cuda_ffi.cc``).
@@ -1293,6 +1293,24 @@ def _prewarm_mathdx(mesh: Mesh, kind: str, *ints: int) -> None:
         pass
 
 
+def prewarm_plane_fft(mesh: Mesh, nb: int, nc: int, rows: int) -> None:
+    """Best-effort background NVRTC precompile of mathdx mode-10 plane FFT (CUDA-only)."""
+    try:
+        nb, nc = int(nb), int(nc)
+        if nb < 1 or nc < 1 or kconv_backend(mesh) != "mathdx":
+            return
+        sb = plane_fft_split(nb, allow_noncoprime=True)
+        sc = plane_fft_split(nc, allow_noncoprime=True)
+        if sb is None or sc is None:
+            return
+        have = _optin_smem_bytes()
+        if have is None or plane_resident_bytes(nb, nc) > have:
+            return
+        _prewarm_mathdx(mesh, "plane", nb, nc, sb[0], sc[0], max(1, int(rows)))
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def prewarm_gw_kgrid(
     mesh: Mesh,
     kgrid,
@@ -1302,9 +1320,21 @@ def prewarm_gw_kgrid(
     minimax: bool = False,
     tangential: bool = False,
     include_m7: bool = True,
+    plane_spec: tuple[int, int, int] | None = None,
+    fourier_pair: tuple[int, int, int, int] | None = None,
 ) -> None:
-    """Best-effort background NVRTC precompile of GWJAX kconv cubins at WFN open (CUDA-only)."""
+    """Best-effort background NVRTC precompile of GWJAX kconv + zeta cubins at WFN open (CUDA-only)."""
     try:
+        # Enqueue zeta fourier_pair and mode-10 plane FFT before kconv siblings:
+        # route-G ISDF fitting needs them first, and prewarm_fourier_pair uses
+        # urgent=false so queueing it ahead of kconv siblings ensures Rank 0's
+        # PrewarmPool starts it immediately right at WFN.h5 open.
+        if fourier_pair is not None:
+            n1, k1, n2, k2 = (int(v) for v in fourier_pair)
+            prewarm_fourier_pair(mesh, n1, k1, n2, k2)
+        if plane_spec is not None:
+            nb, nc, rows = (int(v) for v in plane_spec)
+            prewarm_plane_fft(mesh, nb, nc, rows)
         kg = tuple(int(v) for v in kgrid)
         if len(kg) != 3 or min(kg) < 1 or max(kg) > KCONV_AXIS_MAX or math.prod(kg) <= 2:
             return
