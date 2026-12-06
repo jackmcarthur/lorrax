@@ -1582,22 +1582,23 @@ def nccl_warmup(mesh_xy) -> None:
         NamedSharding(mesh_xy, full_spec))
 
     def _local_warm(a):
+        last = a.ndim - 1
         acc = jax.lax.psum(a, ax_names)  # exact-reduce: nccl warmup of zeros
         acc = acc + jax.lax.all_to_all(
-            a, ax_names, split_axis=-1, concat_axis=-1, tiled=True)
-        acc = acc + jax.lax.all_gather(a[..., :1], ax_names, axis=-1, tiled=True)
+            a, ax_names, split_axis=last, concat_axis=last, tiled=True)
+        acc = acc + jax.lax.all_gather(a[..., :1], ax_names, axis=last, tiled=True)
         sc_full = jax.lax.psum_scatter(  # exact-reduce: nccl warmup of zeros
-            a, ax_names, scatter_dimension=a.ndim - 1, tiled=True)
+            a, ax_names, scatter_dimension=last, tiled=True)
         acc = acc + jnp.sum(sc_full, axis=-1, keepdims=True)
         for ax in ax_names:
             if int(mesh_xy.shape[ax]) > 1:
                 acc = acc + jax.lax.psum(a, ax)  # exact-reduce: nccl warmup of zeros
                 acc = acc + jax.lax.all_to_all(
-                    a, ax, split_axis=-1, concat_axis=-1, tiled=True)
-                g_ax = jax.lax.all_gather(a[..., :1], ax, axis=-1, tiled=True)
+                    a, ax, split_axis=last, concat_axis=last, tiled=True)
+                g_ax = jax.lax.all_gather(a[..., :1], ax, axis=last, tiled=True)
                 acc = acc + jnp.sum(g_ax, axis=-1, keepdims=True)
                 s_ax = jax.lax.psum_scatter(  # exact-reduce: nccl warmup of zeros
-                    a, ax, scatter_dimension=a.ndim - 1, tiled=True)
+                    a, ax, scatter_dimension=last, tiled=True)
                 acc = acc + jnp.sum(s_ax, axis=-1, keepdims=True)
         return jnp.sum(acc)
 

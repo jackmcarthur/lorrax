@@ -335,6 +335,7 @@ __device__ __forceinline__ Cplx<R> cmul(Cplx<R> a, Cplx<R> b) {
 }
 template <int N, int M, class R>
 __device__ __forceinline__ Cplx<R> apply_tw(Cplx<R> x, R sgn) {
+    (void)sgn;
     constexpr int m = M % N;
     if constexpr (m == 0) {
         return x;
