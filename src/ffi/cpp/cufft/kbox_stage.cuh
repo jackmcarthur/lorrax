@@ -364,6 +364,7 @@ __device__ __forceinline__ Cplx<R> apply_tw(Cplx<R> x, R sgn) {
 template <int N, class R> __device__ __forceinline__ void line_reg(Cplx<R>* v, R sgn);
 template <int RAD, class R>
 __device__ __forceinline__ void fft_pow2(Cplx<R>* u, R sgn) {
+    (void)sgn;
     if constexpr (RAD == 2) {
         const Cplx<R> a = u[0], b = u[1];
         u[0] = Cplx<R>{a.x + b.x, a.y + b.y};
@@ -385,6 +386,7 @@ __device__ __forceinline__ void fft_pow2(Cplx<R>* u, R sgn) {
 }
 template <int RAD, class R>
 __device__ __forceinline__ void bfly(Cplx<R>* u, R sgn) {
+    (void)sgn;
     if constexpr (RAD == 2 || RAD == 4 || RAD == 8 || RAD == 16 || RAD == 32) {
         fft_pow2<RAD>(u, sgn);
     } else if constexpr (RAD == 3) {
