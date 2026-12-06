@@ -424,6 +424,7 @@ __device__ __forceinline__ void bfly(Cplx<R>* u, R sgn) {
     } else if constexpr (RAD >= 11 && is_prime(RAD)) {
         constexpr int M = RAD - 1;
         constexpr int G = primitive_root(RAD);
+        (void)G;
         Cplx<R> a[M];
         For<0, M>::run([&](auto ri) {
             constexpr int r = decltype(ri)::value;

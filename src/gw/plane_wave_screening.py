@@ -268,7 +268,7 @@ class SphereScreening:
 
     def __init__(self, mesh: Mesh, *, sphere: SphereSet, geometry, sys_dim: int, kgrid,
                  linalg: str = "local", v_head_fn=None):
-        if linalg not in ("local", "distributed"):
+        if linalg not in ("local", "distributed", "auto"):
             raise ValueError(f"SphereScreening: linalg must be 'local' or 'distributed', got {linalg!r}")
         self.mesh = mesh
         self.P = int(mesh.shape["x"]) * int(mesh.shape["y"])

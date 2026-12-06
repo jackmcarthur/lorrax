@@ -200,7 +200,7 @@ def constructor_execution(meta, resolution, recipe, *, mesh, ledger, upstream,
                 logical_n=int(meta.n_rmu), column_extent=column_extent))
     fit = max(1, int(sample_batch))
     selection_faces = int(selection_faces)
-    if resolution.layout not in ('local', 'distributed'):
+    if resolution.layout not in ('local', 'distributed', 'auto'):
         raise ValueError('unsupported resolved constructor linalg layout')
     local = ConstructorCapacity(meta, resolution, mesh_xy=mesh, ledger=ledger,
                                 upstream=upstream, execution='local')

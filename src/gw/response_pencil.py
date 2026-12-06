@@ -172,10 +172,16 @@ def _program(key):
 
 
 #: Shift pencils at or below this row extent run directly on host SciPy
-#: (``minimax.host_pencils``, zero XLA compiles). Larger pencils (> 64) run on
-#: the process's accelerator in coarse buckets [256, 512, 1024, 1536, 2048, 3072]
-#: instead of stalling GPUs in serial host SciPy + pickle all-gathers.
+#: (``minimax.host_pencils``, zero XLA compiles). Larger pencils (> 64 on CUDA)
+#: run on the accelerator in coarse buckets [256, 512, 1024, 1536, 2048, 3072].
+#: On ROCm, keep host SciPy bidiagonal SVD up to 1024 (~15-30 ms, zero compiles)
+#: because rocSOLVER zheevd fails silently on highly degenerate zero-block dilations.
 _HOST_PENCIL_MAX_SIZE = 64
+_ROCM_HOST_PENCIL_MAX_SIZE = 1024
+
+
+def _host_pencil_max_size() -> int:
+    return _HOST_PENCIL_MAX_SIZE if _use_bucketed_pencil() else max(_HOST_PENCIL_MAX_SIZE, _ROCM_HOST_PENCIL_MAX_SIZE)
 
 
 from contextlib import contextmanager
@@ -216,8 +222,9 @@ class DevicePencils:
         shapes at the same point of its program (INVARIANTS 21). Returns the
         number of compiles requested."""
         from common.jax_compile_cache import compile_ahead
+        host_max = _host_pencil_max_size()
         keys = [_compile_key(s) for s in (tuple(map(int, x)) for x in shapes)
-                if s[0] > _HOST_PENCIL_MAX_SIZE]
+                if s[0] > host_max]
         todo = [k for k in dict.fromkeys(keys) if k not in self._ready]
         for key in todo:
             fn, avals = _program(key)
@@ -238,7 +245,7 @@ class DevicePencils:
             raise ValueError("GATE response_pencil_x64: jax_enable_x64 is off, so the device pencil "
                              "would run in complex64 and every rule decision would move; refusing.")
         size = int(size)
-        if size <= _HOST_PENCIL_MAX_SIZE:
+        if size <= _host_pencil_max_size():
             import scipy.linalg as sla
             from minimax import RESPONSE_RULE_CAPACITY
             zps_arr = np.asarray(zps, dtype=np.complex128)
