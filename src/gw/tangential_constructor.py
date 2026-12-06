@@ -24,7 +24,7 @@ from gw.tangential_reduction import ORIENTATION_PAIR_REFUSAL
 
 
 def constructor_route(meta, config, recipe, *, mesh_xy, ledger, upstream, ordered,
-                      odd_moments, nq):
+                      odd_moments, nq, header=None):
     """Resolve local or whole-mesh parent execution for one map's bank.
 
     The single admission the constructor applies before its first bank read,
@@ -44,13 +44,20 @@ def constructor_route(meta, config, recipe, *, mesh_xy, ledger, upstream, ordere
     faces = selection_face_count(recipe, n=int(meta.n_rmu_padded), logical_n=int(meta.n_rmu),
         states=states, rows=int(meta.n_rmu_padded), dense_fields=2, moment_fields=len(moment_fields),
         column_extent=column_extent)
+    line_panel_counts, line_panel_span = None, None
+    if isinstance(header, dict) and isinstance(header.get("line_panels"), dict):
+        panels = header["line_panels"]
+        if isinstance(panels.get("counts"), dict) and "charge" in panels["counts"]:
+            line_panel_counts = panels["counts"]["charge"]
+            line_panel_span = tuple(int(v) for v in panels["sample_span"])
     execution, receipt = constructor_execution(
         meta, linalg_resolution({"linalg": config.backend.linalg}), recipe,
         mesh=mesh_xy, ledger=ledger, upstream=upstream, ordered=ordered,
         odd_moments=odd_moments, selection_faces=faces,
         sample_batch=len(recipe["fit_ids"]) - line_panel_count(recipe), parent_count=int(nq),
         column_extent=column_extent,
-        ritz_budget=recipe.get("pole_budget") if ordered else None)
+        ritz_budget=recipe.get("pole_budget") if ordered else None,
+        line_panel_counts=line_panel_counts, line_panel_span=line_panel_span)
     return execution, receipt, column_extent, faces, moment_fields
 
 
@@ -177,11 +184,13 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
         # ordered bank builds without it and records the moments NOT_MEASURED.
         odd_moments = ordered and bool(header.get("odd_moments", False))
         logical_n = int(meta.n_rmu)
-        from gw.tangential_execution import constructor_side_upper_bound
+        from gw.tangential_execution import (
+            bank_line_panel_half_extents, constructor_side_upper_bound,
+        )
         execution, execution_receipt, column_extent, selection_faces, moment_fields = constructor_route(
             meta, config, recipe, mesh_xy=mesh_xy, ledger=ledger, upstream=upstream,
             ordered=ordered, odd_moments=odd_moments,
-            nq=int(header['bank_shape']['nq']))
+            nq=int(header['bank_shape']['nq']), header=header)
         # Line supports off the imaginary axis arrive as their stored states;
         # the dense fitted samples (imaginary axis) are selected per round.
         line_lo, line_hi = (int(v) for v in header["line_panels"]["sample_span"])
@@ -194,9 +203,13 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
         # mesh even when the deck's default dense policy is local.
         coulomb_config = ({'linalg': 'distributed'}
                           if execution == 'face' else config)
+        bank_line_counts = (header.get("line_panels", {}).get("counts") or {}).get("charge")
         conservative_side = constructor_side_upper_bound(
             recipe, ordered=ordered, odd_moments=odd_moments,
-            logical_n=logical_n, column_extent=column_extent)
+            logical_n=logical_n, column_extent=column_extent,
+            line_panel_counts=bank_line_counts, line_panel_span=(line_lo, line_hi))
+        line_half_per_q = bank_line_panel_half_extents(
+            recipe, header, column_extent=column_extent, family="charge")
         # A face plan waits for its room (face_eigh_room, below).
         eig = budget.eigenplan(n) if execution != 'face' else None
         receipts, factors, store_poles, store_counts, placed = {}, [], [], [], []
@@ -248,27 +261,61 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
         # all ranks. Both take fixed-width rounds from the one schedule
         # (``parent_rounds``); a short last round repeats its last parent.
         face_batch = 1
+        face_carrier = None
         density_gram = recipe.get('density_gram', False)
         if execution == 'face':
             from gw.tangential_capacity import check_eigh_room, face_eigh_room
-            from gw.tangential_execution import face_batch_width, face_ritz_carrier, face_round_compiled_price
+            from gw.tangential_execution import (
+                face_batch_width, face_eigh, face_reduction_bytes,
+                face_ritz_carrier, face_round_compiled_price,
+            )
             keep_budget = recipe.get("pole_budget")
             # The conservative round's infinity carrier and its block in the pencil side
             # (constructor_side_upper_bound), for the width's compiled admission.
             infinity_cap = column_extent(max(1, int(recipe["infinity_width"])))
             infinity_block = (2 * infinity_cap if odd_moments else 0) if ordered else infinity_cap
-            sizing = dict(rows=n, side=conservative_side,
-                          carrier=face_ritz_carrier(mesh_xy, keep_budget))
+            face_carrier = face_ritz_carrier(mesh_xy, keep_budget)
+            sizing = dict(rows=n, side=conservative_side, carrier=face_carrier)
+            # Paired ordered reduction's largest eigh is max(side/2, 2*carrier), never side.
+            face_eigen_side = (
+                max(conservative_side // 2, 2 * min(conservative_side // 2, int(face_carrier)))
+                if ordered and face_carrier is not None else None
+            )
+
+            def _face_compiled_quote(width, room):
+                if int(width) == 1:
+                    # Floor width (cannot step lower): skip the throwaway conservative_side
+                    # XLA compile and use the proven shape upper bound + analytic scratch.
+                    # face_reduce_round still admits and books the ACTUAL compiled executable
+                    # via price_round before execution.
+                    from distrib_la import resharded_eigh_scratch
+                    prog = face_reduction_bytes(
+                        mesh_xy, 1, rows=n, side=conservative_side,
+                        carrier=face_carrier if ordered else None)
+                    if ordered:
+                        hvv = conservative_side // 2
+                        cw = hvv if face_carrier is None else min(hvv, int(face_carrier))
+                        checks = ((hvv, np.complex128), (cw, np.complex128), (2 * cw, np.complex128))
+                    else:
+                        checks = ((conservative_side, np.complex128),)
+                    scratch = resharded_eigh_scratch(
+                        face_eigh(mesh_xy, conservative_side, room=room,
+                                  backend=resolution.eigh_backend), 1, checks)
+                    return prog, scratch
+                return face_round_compiled_price(
+                    mesh_xy, width, rows=n, finite=conservative_side - infinity_block,
+                    infinity_width=infinity_cap, infinities=1 + len(moment_fields),
+                    ordered=ordered, odd_moments=odd_moments, keep_budget=keep_budget,
+                    carrier=face_carrier, density_gram=density_gram,
+                    eigh_backend=resolution.eigh_backend, room=room)
+
             face_batch, execution_receipt['face_batch'] = face_batch_width(
                 meta, resolution, mesh=mesh_xy, ledger=ledger, upstream=upstream,
                 side=conservative_side, nq=1 if ordered_tail else nq,
                 held=execution_receipt['retained_output_upper_bound_bytes_per_rank'],
                 selection=dict(sample_batch=len(dense_fit), selection_faces=selection_faces),
-                compiled=lambda width, room: face_round_compiled_price(
-                    mesh_xy, width, rows=n, finite=conservative_side - infinity_block, infinity_width=infinity_cap,
-                    infinities=1 + len(moment_fields), ordered=ordered, odd_moments=odd_moments,
-                    keep_budget=keep_budget, carrier=sizing['carrier'], density_gram=density_gram,
-                    eigh_backend=resolution.eigh_backend, room=room))
+                eigen_side=face_eigen_side,
+                compiled=_face_compiled_quote)
             # Every face round's reduction is priced at this size.
             budget.program_bytes = execution_receipt['face_batch']['program_bytes_per_rank']
             budget.resharded_eigh_scratch = execution_receipt['face_batch']['resharded_eigh_scratch_per_rank']
@@ -286,6 +333,19 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
         from gw.tangential_local import parent_rounds
         # One fixed width per route; a short last round repeats its last real parent.
         rounds = parent_rounds(header['n_q_irr'], mesh_xy.size if execution == 'local' else face_batch)
+        # On multi-round runs, schedule full rounds in descending order of their
+        # exact bank line-panel width (widest general q first, high-symmetry Gamma
+        # later) so Round 0 discovers the high-water extent once without stepping up
+        # across rounds. Every round stays contiguous; writer_stack restores canonical order.
+        if len(rounds) > 1 and line_half_per_q is not None:
+            full_rounds = [r for r in rounds if r[1] == len(r[0])]
+            tail_rounds = [r for r in rounds if r[1] != len(r[0])]
+            full_rounds.sort(
+                key=lambda r: max(int(line_half_per_q[q]) for q in r[0][:r[1]]),
+                reverse=True,
+            )
+            rounds = full_rounds + tail_rounds
+        global_max_line_half = int(line_half_per_q.max()) if line_half_per_q is not None else 0
         all_rounds_full = all(r == len(r_ids) for r_ids, r, _ in rounds)
         batch_spec = P(("x", "y"))
         read_spec = batch_spec if execution == 'local' else None
@@ -358,16 +418,30 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 # before any panel is allocated.
                 widths = recipe_panel_widths(round_roles[0], round_states, recipe,
                                              column_extent=column_extent, logical_n=logical_n)
-                infinity_width = recipe_infinity_width(infinity, recipe, column_extent=column_extent,
-                                                       logical_n=logical_n)
                 sc_k_cap = getattr(meta, "tangential_k_capacity", None)
                 multi_round = len(rounds) > 1 or sc_k_cap is not None
+                carrier_key = ("scalar", logical_n, ordered, odd_moments)
+                infinity_width = recipe_infinity_width(
+                    infinity, recipe, column_extent=column_extent, logical_n=logical_n,
+                    key=carrier_key if multi_round else None,
+                    history=carrier_history(meta) if multi_round else None,
+                    headroom=0.05 if multi_round else 0.0)
+                round_min_extent = 0
+                if multi_round and line_half_per_q is not None and real > 0:
+                    half_states = len(round_states) // 2 if ordered else len(round_states)
+                    dense_max = max(
+                        max(0, sum(int(column_extent(int(round_counts[s, a])))
+                                   for a in range(half_states)) - int(line_half_per_q[ids[s]]))
+                        for s in range(real)
+                    )
+                    round_min_extent = global_max_line_half + dense_max
                 tables = round_tables(
                     round_counts, widths, [st[0] for st in round_states], infinity_counts, infinity_width,
                     column_extent=column_extent, ordered=ordered, odd_moments=odd_moments,
-                    key=("scalar", logical_n, ordered, odd_moments), history=carrier_history(meta),
+                    key=carrier_key, history=carrier_history(meta),
                     headroom=SC_ROUND_HEADROOM if multi_round else 0.0,
-                    full_capacity_below=FULL_CAPACITY_PENCIL_MAX if multi_round else 0)
+                    full_capacity_below=FULL_CAPACITY_PENCIL_MAX if multi_round else 0,
+                    min_extent=round_min_extent)
                 side = int(tables["active"].shape[-1])
                 # Resolve before either reduction program is traced; the ledger
                 # warns when the route price is over the budget.
@@ -385,10 +459,15 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 # its compiled figure where it runs (face_reduce_round). The eigh rooms below still
                 # subtract the admitted (conservative) program.
                 admitted = budget.program_bytes
+                round_eigen_side = (
+                    max(side // 2, 2 * min(side // 2, int(face_carrier)))
+                    if execution == 'face' and ordered and face_carrier is not None else None
+                )
                 try:
                     budget.program_bytes = 0          # the round program: its compiled figure
-                    reduction_row = budget.plan(side, phase="reduction", padding_output_bytes_per_rank=round_padding_output_bytes(
-                        round_states, infinity, widths, infinity_width), runs_in="spole.gram_reduction")
+                    reduction_row = budget.plan(side, phase="reduction", eigen_side=round_eigen_side,
+                        padding_output_bytes_per_rank=round_padding_output_bytes(
+                            round_states, infinity, widths, infinity_width), runs_in="spole.gram_reduction")
                 finally:
                     budget.program_bytes = admitted
                 round_states, infinity = pad_states(round_states, widths, infinity, infinity_width)

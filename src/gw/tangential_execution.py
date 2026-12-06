@@ -14,21 +14,76 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 from gw.tangential_reduction import face_ritz_carrier
 
 
+def bank_line_panel_half_extents(recipe, header, *, column_extent=lambda width: width,
+                                 family="charge"):
+    """Exact per-parent finite-half column carriers of the bank's stored line panels.
+
+    Reads ``header['line_panels']['counts'][family]`` (already loaded by
+    ``validate_tangential_bank``; zero extra I/O). Returns a 1-D ``int64`` array
+    of length ``nq`` giving each parent's exact stored line-panel contribution to
+    one finite half (``2 * column_extent(count)`` per fitted line role in
+    ``sample_span``), or ``None`` when the header carries no line-panel counts.
+    """
+    if not isinstance(header, dict):
+        return None
+    panels = header.get("line_panels")
+    if not isinstance(panels, dict):
+        return None
+    counts_map = panels.get("counts")
+    if not isinstance(counts_map, dict) or family not in counts_map:
+        return None
+    span = panels.get("sample_span")
+    if not span or len(span) != 2:
+        return None
+    p0, p1 = int(span[0]), int(span[1])
+    if p1 <= p0:
+        return None
+    counts = np.asarray(counts_map[family], dtype=np.int64)
+    if counts.ndim != 2 or counts.shape[0] == 0 or counts.shape[1] != (p1 - p0):
+        return None
+    from gw.tangential_recipe import ROLE_CODES
+    line_code = ROLE_CODES["line"]
+    held = np.asarray(recipe["held"], dtype=bool)
+    roles = np.asarray(recipe["role"], dtype=np.int64)
+    dids = np.asarray(recipe["distinct_id"], dtype=np.int64)
+    mult = np.zeros(p1 - p0, dtype=np.int64)
+    for is_held, role, sid in zip(held, roles, dids):
+        if not is_held and int(role) == line_code and p0 <= int(sid) < p1:
+            mult[int(sid) - p0] += 1
+    out = np.zeros(counts.shape[0], dtype=np.int64)
+    for i in range(p1 - p0):
+        m = int(mult[i])
+        if m <= 0:
+            continue
+        for q in range(counts.shape[0]):
+            c = int(counts[q, i])
+            if c > 0:
+                out[q] += 2 * m * int(column_extent(c))
+    return out
+
+
 def constructor_side_upper_bound(recipe, *, ordered, odd_moments,
                                  logical_n=None,
-                                 column_extent=lambda width: width):
-    """Conservative recipe-only pencil side before any bank array is read.
+                                 column_extent=lambda width: width,
+                                 line_panel_counts=None,
+                                 line_panel_span=None):
+    """Conservative pencil side upper bound before bank arrays are read.
 
     Line supports can contribute conjugate states, and an ordered bank adds a
     mirrored half. Pure-imaginary ordered supports can also contribute the
     independently selected partner direction. Multiplet closure is carried by
-    ``column_extent``. This is an admission bound, never a retained-rank rule.
+    ``column_extent``. When ``line_panel_counts`` and ``line_panel_span`` are
+    supplied from an already-complete bank header, stored line supports use
+    their exact maximum per-parent carrier sum across all ``nq`` parents while
+    dense imaginary/on-axis supports keep their conservative recipe bounds.
+    This is an admission bound, never a retained-rank rule.
     """
     from gw.tangential_recipe import ROLE_CODES
 
     held = np.asarray(recipe['held'], dtype=bool)
     roles = np.asarray(recipe['role'], dtype=np.int64)
-    line = int(np.sum((roles == ROLE_CODES['line']) & ~held))
+    line_code = ROLE_CODES['line']
+    line = int(np.sum((roles == line_code) & ~held))
     imaginary = int(np.sum((roles == ROLE_CODES['imaginary']) & ~held))
     line_cap = recipe.get('line_direction_cap')
     if line_cap is None:
@@ -38,11 +93,41 @@ def constructor_side_upper_bound(recipe, *, ordered, odd_moments,
     line_width = column_extent(max(1, int(line_cap)))
     imaginary_width = column_extent(max(1, int(recipe['imaginary_width'])))
     infinity_width = column_extent(max(1, int(recipe['infinity_width'])))
+    max_stored_line_half = None
+    dense_line = line
+    if line_panel_counts is not None and line_panel_span is not None and len(line_panel_span) == 2:
+        p0, p1 = int(line_panel_span[0]), int(line_panel_span[1])
+        counts = np.asarray(line_panel_counts, dtype=np.int64)
+        if p1 > p0 and counts.ndim == 2 and counts.shape[0] > 0 and counts.shape[1] == (p1 - p0):
+            dids = np.asarray(recipe['distinct_id'], dtype=np.int64)
+            mult = np.zeros(p1 - p0, dtype=np.int64)
+            dense_line = 0
+            for is_held, role, sid in zip(held, roles, dids):
+                if not is_held and int(role) == line_code:
+                    if p0 <= int(sid) < p1:
+                        mult[int(sid) - p0] += 1
+                    else:
+                        dense_line += 1
+            if np.any(mult > 0):
+                per_q = np.zeros(counts.shape[0], dtype=np.int64)
+                for i in range(p1 - p0):
+                    m = int(mult[i])
+                    if m <= 0:
+                        continue
+                    for q in range(counts.shape[0]):
+                        c = int(counts[q, i])
+                        if c > 0:
+                            per_q[q] += 2 * m * int(column_extent(c))
+                max_stored_line_half = int(per_q.max())
+    if max_stored_line_half is not None:
+        line_half = max_stored_line_half + 2 * dense_line * line_width
+    else:
+        line_half = 2 * line * line_width
     if ordered:
-        finite = 4 * (line * line_width + imaginary * imaginary_width)
+        finite = 2 * (line_half + 2 * imaginary * imaginary_width)
         infinity = 2 * infinity_width if odd_moments else 0
     else:
-        finite = 2 * line * line_width + imaginary * imaginary_width
+        finite = line_half + imaginary * imaginary_width
         infinity = infinity_width
     return int(finite + infinity)
 
@@ -169,7 +254,8 @@ def constructor_execution(meta, resolution, recipe, *, mesh, ledger, upstream,
                           parent_count=1, retained_output_families=1,
                           cross_original_sides=None, cross_retained_side=None,
                           column_extent=lambda width: width, ritz_budget=None,
-                          retain_span=False, carry=0):
+                          retain_span=False, carry=0,
+                          line_panel_counts=None, line_panel_span=None):
     """Resolve local or whole-mesh execution once, before a constructor read.
 
     ``selection_faces`` counts the selection's resident [n,n] faces
@@ -197,7 +283,8 @@ def constructor_execution(meta, resolution, recipe, *, mesh, ledger, upstream,
     side = (sum(map(int, cross_original_sides)) if cross_original_sides is not None
             else constructor_side_upper_bound(
                 recipe, ordered=ordered, odd_moments=odd_moments,
-                logical_n=int(meta.n_rmu), column_extent=column_extent))
+                logical_n=int(meta.n_rmu), column_extent=column_extent,
+                line_panel_counts=line_panel_counts, line_panel_span=line_panel_span))
     fit = max(1, int(sample_batch))
     selection_faces = int(selection_faces)
     if resolution.layout not in ('local', 'distributed', 'auto'):

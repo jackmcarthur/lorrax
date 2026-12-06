@@ -409,17 +409,83 @@ def _replicate_batch_vector(v, *, px: int, py: int):
         v, ("x", "y"), axis=0, tiled=True)
 
 
+def _batch_layout_eigh_kernel(op: str, mesh: Mesh, n: int, dtype_name: str):
+    """Canonical ``(P, n, n)`` (one matrix per rank) batch-layout eigh executable.
+
+    Keyed without the outer batch size ``B`` so ``B = P``, ``2*P``, ``3*P``, ...
+    all share ONE compiled eigh executable across the run.
+    """
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    key = ("batch_layout", op, mesh_key(mesh), int(n), str(dtype_name))
+    fn = _JIT_CACHE.get(key)
+    if fn is None:
+        spec = P(("x", "y"), None, None)
+
+        def _body(local, nbatch):
+            W, Z = _local_stack_eigh(op, local, nbatch=nbatch, py=py)
+            return _replicate_batch_vector(W, px=px, py=py), Z
+
+        fn = jax.jit(shard_map(_body, mesh=mesh, in_specs=(spec, P()),
+                               out_specs=(P(), spec), check_vma=False))
+        _JIT_CACHE[key] = fn
+    return fn
+
+
+def _batch_slab_slice(mesh: Mesh):
+    """Extract local slab ``s`` ``(P, n, n)`` from ``(k*P, n, n)`` with zero comms."""
+    key = ("batch_slab_slice", mesh_key(mesh))
+    fn = _JIT_CACHE.get(key)
+    if fn is None:
+        spec = P(("x", "y"), None, None)
+        fn = jax.jit(
+            shard_map(
+                lambda local, s: jax.lax.dynamic_slice_in_dim(local, s, 1, axis=0),
+                mesh=mesh, in_specs=(spec, P()), out_specs=spec, check_vma=False,
+            ),
+            out_shardings=NamedSharding(mesh, spec),
+        )
+        _JIT_CACHE[key] = fn
+    return fn
+
+
+def _batch_slab_join(mesh: Mesh, k: int):
+    """Join ``k`` solved ``(P, n)`` / ``(P, n, n)`` slabs into ``(k*P, ...)`` locally."""
+    k = int(k)
+    key = ("batch_slab_join", mesh_key(mesh), k)
+    fn = _JIT_CACHE.get(key)
+    if fn is None:
+        spec = P(("x", "y"), None, None)
+
+        def _join(*args):
+            ws = args[:k]
+            zs = args[k:]
+            w_all = jnp.stack(ws, axis=1).reshape((-1, ws[0].shape[-1]))
+            z_all = jnp.concatenate(zs, axis=0)
+            return w_all, z_all
+
+        fn = jax.jit(
+            shard_map(
+                _join, mesh=mesh,
+                in_specs=(P(),) * k + (spec,) * k,
+                out_specs=(P(), spec), check_vma=False,
+            ),
+            out_shardings=(NamedSharding(mesh, P()), NamedSharding(mesh, spec)),
+        )
+        _JIT_CACHE[key] = fn
+    return fn
+
+
 def batch_layout_eigh_call(op: str, mesh: Mesh, A, *, real_rows: int | None = None):
     """Route (c) without movement, for an operand already in batch layout.
 
     ``A`` is ``(B, N, N)`` at ``P(('x','y'), None, None)`` with ``B`` a
     multiple of ``Px*Py``: rank ``x*Py + y`` owns rows
-    ``[rank*B/P, (rank+1)*B/P)`` as whole matrices. Each rank solves its
-    whole local stack in one batched call (:func:`_local_stack_eigh`; the
-    stack, its vectors and the batched kernel workspace live at once); rows
-    whose global index is ``>= real_rows`` enter as zeros and their outputs
-    are exact zeros. Eigenvalues return replicated
-    through one ``all_gather``; vectors stay in batch layout. ``op`` is
+    ``[rank*B/P, (rank+1)*B/P)`` as whole matrices. Solves in ``B / P`` slabs
+    through ONE canonical ``(P, N, N)`` compiled executable (zero extra
+    compiles when ``B`` varies across ``P, 2*P, ...``; zero slice/join
+    overhead when ``B == P``); rows whose global index is ``>= real_rows``
+    enter as zeros and their outputs are exact zeros. Eigenvalues return
+    replicated through ``all_gather``; vectors stay in batch layout. ``op`` is
     ``eigh``, ``checked_eigh`` or ``normal_eigh`` (the right singular
     vectors of ``A`` from the N x N eigh of ``A.H @ A``; the spectrum is the
     N singular values, ascending), the same equations as
@@ -432,34 +498,33 @@ def batch_layout_eigh_call(op: str, mesh: Mesh, A, *, real_rows: int | None = No
     if "x" not in axes or "y" not in axes:
         raise ValueError(f"batch layout: expected a mesh with ('x','y'), got {axes!r}")
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    ndev = px * py
     if A.ndim != 3 or int(A.shape[1]) != int(A.shape[2]):
         raise ValueError(f"batch layout {op}: expected A of shape (B,N,N), got {tuple(A.shape)}")
     nb, n = int(A.shape[0]), int(A.shape[1])
-    if nb < 1 or nb % (px * py):
+    if nb < 1 or nb % ndev:
         raise ValueError(
             f"batch layout {op}: the leading batch B={nb} must be a positive multiple of "
-            f"Px*Py={px * py}; synthetic slots are the caller's (pass real_rows)")
+            f"Px*Py={ndev}; synthetic slots are the caller's (pass real_rows)")
     nreal = nb if real_rows is None else int(real_rows)
     if not 1 <= nreal <= nb:
         raise ValueError(f"batch layout {op}: real_rows={real_rows} outside [1, {nb}]")
-    # The real-row count is an operand: one program per (op, stack shape, dtype)
-    # serves every count, and the row mask it builds is the same select either way.
-    key = ("batch_layout", op, mesh_key(mesh), nb, n, str(A.dtype))
-    fn = _JIT_CACHE.get(key)
-    if fn is None:
-        spec = P(("x", "y"), None, None)
-
-        def _body(local, nbatch):
-            W, Z = _local_stack_eigh(op, local, nbatch=nbatch, py=py)
-            return _replicate_batch_vector(W, px=px, py=py), Z
-
-        fn = jax.jit(shard_map(_body, mesh=mesh, in_specs=(spec, P()),
-                               out_specs=(P(), spec), check_vma=False))
-        _JIT_CACHE[key] = fn
-    # The count is placed once per distinct (mesh, count), not transferred on
-    # every call as a host scalar (the run's rounds repeat a few counts).
+    fn = _batch_layout_eigh_kernel(op, mesh, n, str(A.dtype))
     from distrib_la._collectives import device_put_process_local_cached
-    return fn(A, device_put_process_local_cached(np.int32(nreal), NamedSharding(mesh, P())))
+    rep = NamedSharding(mesh, P())
+    k = nb // ndev
+    if k == 1:
+        return fn(A, device_put_process_local_cached(np.int32(nreal), rep))
+    slicer = _batch_slab_slice(mesh)
+    joiner = _batch_slab_join(mesh, k)
+    w_slabs, z_slabs = [], []
+    for s in range(k):
+        slab_real = 0 if nreal <= s else min(ndev, (nreal - 1 - s) // k + 1)
+        a_s = slicer(A, device_put_process_local_cached(np.int32(s), rep))
+        w_s, z_s = fn(a_s, device_put_process_local_cached(np.int32(slab_real), rep))
+        w_slabs.append(w_s)
+        z_slabs.append(z_s)
+    return joiner(*w_slabs, *z_slabs)
 
 
 def batch_reshard_call(
