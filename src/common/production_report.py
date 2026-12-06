@@ -165,7 +165,7 @@ def _legacy_message(text: str) -> tuple[Message, bool]:
             needs="agreement within 5%; the head keeps the injected scale",
             fix="check vhead/whead_0freq overrides, head_minibz_average and "
                 "wcoul0_source against the GW run"), False
-    gate = re.search(r"GATE (\w+):?\s*", body)
+    gate = blocks.GATE_RE.search(body)
     if gate:
         rest = (body[:gate.start()] + body[gate.end():]).strip(" ;:()")
         return Message("WARNING", gate.group(1), rest or gate.group(1)), False
@@ -242,9 +242,8 @@ class ProductionReport:
         for line in lines:
             self.emit(line)
 
-    #: A top-level stage trace line of ``common.timing``: ``[stage hh:mm:ss] -> label``.
     #: A stage entry: a plain trace ``[stage HH:MM:SS] -> name`` or a manual
-    #: stage banner ``[i/N] title`` with its clock at column 100.
+    #: stage banner ``[i/N] title`` with its clock at column 92.
     _STAGE_ENTER = re.compile(
         r"^(?:\[stage \d\d:\d\d:\d\d\] -> |\[\d+/\d+\] )(.+?)(?: {2,}\d\d:\d\d:\d\d)?$")
 

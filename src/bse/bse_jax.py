@@ -199,8 +199,6 @@ def _preview_lanczos(
                                  "padded")
         stage.result(f"psi, W and V on {int(data['n_rmu'])} centroids, "
                      f"{nkx} x {nky} x {nkz} k")
-    nkx = data["nkx"]; nky = data["nky"]; nkz = data["nkz"]
-    nk = nkx * nky * nkz
     nc_pad = int(data["n_cond_pad"])
     nv_pad = int(data["n_val_pad"])
     # The window this run is ACTUALLY solving, read off the loader — which
@@ -272,47 +270,33 @@ def _preview_lanczos(
     stability_rows = ()
     if full_davidson:
         stopped, stability_rows = _full_davidson_report()
-    ryd2ev = 13.6056980659
-    log.info(f"Lowest {n_eig} eigenvalues (Ry): {eigenvalues}")
-    log.info(f"Lowest {n_eig} eigenvalues (eV): {eigenvalues * ryd2ev}")
-
     eigenvalues_host = jax.device_get(eigenvalues).real
-    helicity_lines = ()
-    dipoles = None
+    log.debug(f"Lowest {n_eig} eigenvalues (Ry): {eigenvalues_host}")
+    log.debug(f"Lowest {n_eig} eigenvalues (eV): {eigenvalues_host * RYD_TO_EV}")
 
-    d_alpha = de_op = None
+    helicity_lines = ()
+    dipoles = d_alpha = de_op = dipole_attrs = None
+    n_write = 0
     if dipole_file is not None:
         from file_io.restart_bundle import read_metadata
-        from .absorption_common import window_dipoles, window_transition_energies
+        from .absorption_common import (build_dipole_vector_bse,
+                                        exciton_dipoles_distributed,
+                                        window_dipoles,
+                                        window_transition_energies)
         from .bse_io import resolve_n_occ
         from .bse_window import _parse_wfn_path
         n_occ_dip = (n_occ_eqp if n_occ_eqp is not None else resolve_n_occ(
             read_metadata(restart_file)["energies"], n_occ=n_occ,
             input_file=input_file, wfn=wfn))
-        with timing.section("bse.exciton_dipoles"):
+        with timing.section("bse.exciton_dipoles", announce=True):
             d_alpha, de_cv = window_dipoles(
                 data, dipole_file, n_occ=n_occ_dip,
                 wfn_path=_parse_wfn_path(input_file), wfn=wfn)
-        # The noeh spectra sit at the operator's own (QP) transitions, not at
-        # the velocity's (DFT) energies that divide the dipoles.
-        de_op = window_transition_energies(data)
-        if de_op.shape != tuple(de_cv.shape):
-            raise ValueError(f"window transitions {de_op.shape} vs dipoles {tuple(de_cv.shape)}")
-
-    n_write = 0
-    dipole_attrs = None
-    if dipole_file is not None:
-        # ⟨0|r̂_α|S⟩ per root (every root, for eigenvalues_b*.dat and
-        # the brightest in RESULTS; eigenvectors.h5 keeps the written
-        # states'): the window dipoles Haydock seeds
-        # from (``absorption_common.window_dipoles``: the dipole.h5 slice
-        # at the n_occ the loader and ``eqp_corrections`` settled on, a kgrid_fine
-        # bundle's own, or a qp_rotations_file bundle's QP-basis dipoles),
-        # contracted against the solve's distributed eigenvectors in state
-        # blocks (no gather).
-        from .absorption_common import (build_dipole_vector_bse,
-                                        exciton_dipoles_distributed)
-        with timing.section("bse.exciton_dipoles", announce=True):
+            # The noeh spectra sit at the operator's own (QP) transitions, not at
+            # the velocity's (DFT) energies that divide the dipoles.
+            de_op = window_transition_energies(data)
+            if de_op.shape != tuple(de_cv.shape):
+                raise ValueError(f"window transitions {de_op.shape} vs dipoles {tuple(de_cv.shape)}")
             if data["densified"]:
                 dipole_attrs = {
                     "route": data["dipoles"]["route"],
@@ -323,18 +307,19 @@ def _preview_lanczos(
                 eigenvectors, build_dipole_vector_bse(
                     d_alpha, n_cond_pad=nc_pad, n_val_pad=nv_pad),
                 int(n_eig))
-        stage_row("dipoles", f"<0|r|S> for {int(dipoles.shape[0])} states "
-                             f"from {os.path.basename(str(dipole_file))}")
+        if write_eigs is None:
+            stage_row("dipoles", f"<0|r|S> for {int(dipoles.shape[0])} states "
+                                 f"from {os.path.basename(str(dipole_file))}")
         if helicity_table and report is not None:
-            # Report-only: the per-state σ± strengths of the dipoles just
-            # stored, under the one convention ``inplane_helicity`` owns.
-            # Printed in RESULTS.
             from .absorption_common import helicity_table_lines
             helicity_lines = tuple(helicity_table_lines(
-                eigenvalues_host[:dipoles.shape[0]] * ryd2ev, dipoles, nk))
+                eigenvalues_host[:dipoles.shape[0]] * RYD_TO_EV, dipoles, nk))
     if write_eigs is not None:
         with manual_stage(3, n_stages, "Exciton dipoles and eigenvectors",
                           name="bse.output") as _out:
+            if dipoles is not None:
+                stage_row("dipoles", f"<0|r|S> for {int(dipoles.shape[0])} states "
+                                     f"from {os.path.basename(str(dipole_file))}")
             n_write = n_eig if write_eigs < 0 else min(write_eigs, n_eig)
             from .bse_window import _parse_wfn_path
             with timing.section("bse.write_eigenvectors", announce=True):
@@ -406,12 +391,12 @@ def _preview_lanczos(
                         f"{haydock['eta_ev']:.4f} eV")
 
     # Every root, in BerkeleyGW's own files (with its dipoles when computed).
-    energies_ev = eigenvalues_host[:n_eig] * ryd2ev
+    energies_ev = eigenvalues_host[:n_eig] * RYD_TO_EV
     noeh = None
     if d_alpha is not None:
         from .absorption_common import window_band_energies
         ec_ry, ev_ry = window_band_energies(data)
-        noeh = (ec_ry * ryd2ev, ev_ry * ryd2ev, d_alpha)
+        noeh = (ec_ry * RYD_TO_EV, ev_ry * RYD_TO_EV, d_alpha)
     roots_files = _write_all_roots(
         input_file, energies_ev, dipoles, nk, noeh=noeh,
         polarization=(spectrum or haydock or {}).get("polarization"),
@@ -442,11 +427,19 @@ def _preview_lanczos(
         # stdout keeps the untrimmed table; the main log lists at most 20.
         gap = _window_gap(data, n_val_eff, n_cond_eff)
         kind = "QP" if (eqp_file is not None or qp_rotation is not None) else "DFT"
+        spectra = spectrum_rows(
+            spectrum_files,
+            kind=(spectrum or {}).get("kind", "gaussian"),
+            width_ev=(spectrum or {}).get("width_ev", 0.0), n_states=int(n_eig),
+            complete_ev=float(energies_ev.max()) if energies_ev.size else float("nan"),
+            haydock_files=haydock_files,
+            haydock_eta_ev=(haydock or {}).get("eta_ev", 0.0),
+            haydock_steps=(haydock or {}).get("n_iter", 0))
 
         def results(trim):
             return bse_results_lines(
                 energies_ev,
-                gap=None if gap is None else (gap[0] * ryd2ev, gap[1], kind),
+                gap=None if gap is None else (gap[0] * RYD_TO_EV, gap[1], kind),
                 dipoles=dipoles, n_k=nk, helicity=helicity_lines,
                 eigenvectors=(None if write_eigs is None else
                               f"eigenvectors.h5, {int(n_write)} states"
@@ -456,17 +449,6 @@ def _preview_lanczos(
                             (("q = 0 head", str(data["q0_head_text"])),))
                 + (() if stopped is None else (("eigensolve", stopped),))
                 + tuple(stability_rows) + tuple(spectra))
-        # One row per spectrum file: its line shape (one energy_resolution
-        # feeds a Gaussian or Lorentzian here and a Lorentzian in Haydock) and,
-        # for absorption*_eh.dat, the states it sums and where it is complete.
-        spectra = spectrum_rows(
-            spectrum_files,
-            kind=(spectrum or {}).get("kind", "gaussian"),
-            width_ev=(spectrum or {}).get("width_ev", 0.0), n_states=int(n_eig),
-            complete_ev=float(energies_ev.max()) if energies_ev.size else float("nan"),
-            haydock_files=haydock_files,
-            haydock_eta_ev=(haydock or {}).get("eta_ev", 0.0),
-            haydock_steps=(haydock or {}).get("n_iter", 0))
         _emit_results(report, results(True), results(False))
 
     return {
@@ -615,188 +597,46 @@ def build_parser():
 
 
 def _settings_parser():
-    """The BSE settings and their defaults, one attribute per deck key of
-    ``BSE_KEYS`` (never parsed from a command line).  ``band_degeneracy``
-    takes its choices from ``common.band_degeneracy``."""
+    """The BSE deck-settings schema and defaults (never parsed from CLI)."""
     import argparse
 
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--n-val", type=int, default=4)
     parser.add_argument("--n-cond", type=int, default=4)
-    parser.add_argument("--band-degeneracy", choices=MODES,
-                        default=DEFAULT_MODE,
-                        help="what to do when --n-val/--n-cond cut a "
-                             "degenerate multiplet: 'strict' (the default "
-                             "since 2026-08-10) refuses and names the counts "
-                             "that would work; 'snap' widens the window "
-                             "OUTWARD to the multiplet boundary and says so; "
-                             "'off' proceeds on the cut multiplet.  A widened "
-                             "window is a different calculation, so widening "
-                             "is opt-in.  Same guard, same defaults as "
-                             "bse.exciton_bands.")
+    parser.add_argument("--band-degeneracy", choices=MODES, default=DEFAULT_MODE)
     parser.add_argument("--degeneracy-tol-ry", type=float,
-                        default=DEGENERACY_TOL_RY, dest="degeneracy_tol_ry",
-                        help="'same multiplet' tolerance in Ry (default 1 meV)")
+                        default=DEGENERACY_TOL_RY, dest="degeneracy_tol_ry")
     parser.add_argument("--n-eig", type=int, default=5)
-    parser.add_argument("--tda", action="store_true",
-                        help="Use Tamm-Dancoff approximation (TDA). Default is full non-TDA.")
-    parser.add_argument("--rpa", action="store_true",
-                        help="Use RPA kernel (D+V only), skip W0 term entirely.")
-    parser.add_argument("--bse", action="store_true",
-                        help="Use full BSE kernel (D+V-W). Overrides default RPA.")
-    parser.add_argument(
-        "--write-eigs",
-        nargs="?",
-        const=-1,
-        type=int,
-        help="Write eigenvectors.h5 (optional N, default: n-eig).",
-    )
-    parser.add_argument(
-        "--dipole", default=None, metavar="DIPOLE_H5",
-        help="contract each computed state against this dipole.h5 "
-             "(psp.get_dipole_mtxels, the file the Haydock recursion reads): "
-             "the TDA's X, or both halves of the full BSE's (X, Y), "
-             "sum_t X_t d_t* - Y_t d_t.  <0|r|S> goes to the eigenvalue "
-             "files, the absorption spectra and, with --write-eigs, "
-             "exciton_data/dipoles in eigenvectors.h5.  Under kgrid_fine it "
-             "is the deck (coarse) WFN's dipole.h5: the densifier carries it "
-             "through the htransform into the fine states")
-    parser.add_argument(
-        "--dipole-position-fix", action="store_true",
-        help="kgrid_fine with --eqp: the dipoles are the exact <c|r|v> of the "
-             "fine QP states, from the DFT f(H) eigenbasis of the window "
-             "(bse_densify.densified_dipoles qp_states), instead of "
-             "v/dE_RQ.  Opt in when the logged QP/DFT window mixing is large "
-             "(strongly band-dependent QP shifts, CrI3-type)")
-    parser.add_argument(
-        "--helicity-table", action="store_true",
-        help="with --dipole: add each written state's in-plane circular "
-             "strengths to the report, I+- = |D_x -+ i D_y|^2/(2 N_k) per unit "
-             "cell for D = <0|r|S>, and eta = (I+ - I-)/(I+ + I-); sigma+ is the "
-             "field E0 (cos wt, sin wt, 0), x -> y, counter-clockwise seen "
-             "from +z (absorption_common.inplane_helicity)")
-    parser.add_argument(
-        "--max-lanczos-iter",
-        type=int,
-        default=None,
-        help="Iteration budget (default: auto-scale with problem size, "
-             "max(30, min(200, bse_dim // 2))).  The CAP on Davidson "
-             "iterations; the solve stops at its residual test "
-             "(--davidson-tol-mev).",
-    )
-    parser.add_argument(
-        "--solver",
-        choices=("davidson",),
-        default="davidson",
-        help="Eigensolver for the lowest --n-eig roots: ``davidson``, block "
-             "Davidson with the exact diagonal preconditioner, stopped when "
-             "every root's residual is below --davidson-tol-mev.  The only "
-             "Tamm-Dancoff eigensolver since 2026-11-27.",
-    )
-    parser.add_argument(
-        "--davidson-precond", choices=("bare", "exact", "auto"),
-        default="exact",
-        help="Davidson preconditioner diagonal. ``exact`` (default) divides by "
-             "the assembled diag(H) = dE + (V_x - W_d)/nk (dE + V_x/nk under "
-             "--rpa), which is what BerkeleyGW hands PRIMME; it is assembled "
-             "once per payload and the per-iteration cost is identical to the "
-             "bare route. ``bare`` divides by the transition energy "
-             "dE = E_c - E_v. ``auto`` chooses on the transition-space "
-             "dimension at bse_davidson_helpers.EXACT_PRECOND_AUTO_MIN_DIM.",
-    )
-    parser.add_argument(
-        "--davidson-tol-mev", type=float, default=0.01,
-        help="Davidson stopping rule, meV: every root's residual norm "
-             "||H x - E x|| below it (relative above |E| = 1 Ry).  A residual "
-             "r puts an exact eigenvalue within ||r|| of E, so this bounds "
-             "each root's eigenvalue error; the error is typically "
-             "||r||^2/gap, far below it.  Default 0.01 meV.",
-    )
-    parser.add_argument(
-        "--davidson-margin", type=int, default=8,
-        help="Davidson: extra roots solved above --n-eig (at most half the "
-             "transition space) and not reported; the stop reads the lowest "
-             "--n-eig.  Default 8.",
-    )
-    parser.add_argument(
-        "--davidson-margin-tol-mev", type=float, default=None,
-        help="Davidson: residual (meV) at which a margin root locks: it stays "
-             "in the basis and gets no further correction.  Default: "
-             "--davidson-tol-mev.",
-    )
-    parser.add_argument(
-        "--davidson-olsen", action="store_true",
-        help="Davidson: Olsen-correct the preconditioned direction (project "
-             "out its component along the current Ritz vector). Two batched "
-             "inner products per iteration. This is what makes a SMALL "
-             "--davidson-eps-shift safe.",
-    )
-    parser.add_argument(
-        "--davidson-eps-shift", type=float, default=None,
-        help="Davidson: preconditioner regularisation in Ry. Default 1e-3 "
-             "(= 13.6 meV).",
-    )
-    parser.add_argument(
-        "--davidson-m-max", type=int, default=None,
-        help="Davidson: max subspace dimension before restart. Default "
-             "10*n_eig (measured knee). Memory is 2*m_max trial vectors, "
-             "because Davidson stores V and HV.",
-    )
-    parser.add_argument(
-        "--full-bse-solver", choices=("dense", "davidson"), default="davidson",
-        help="Eigensolver of the full BSE (full_bse = true).  ``davidson`` (the "
-             "default): the structure-preserving block Davidson over the pair "
-             "applier A X + B conj(X) (solvers.bse_sp_davidson), no assembly and no "
-             "size limit, stopped when every root's residual is below "
-             "--davidson-tol-mev.  ``dense``: the reference, A and B assembled, "
-             "host eigensolve, N <= 4096; it reads neither the iteration cap nor "
-             "the Davidson settings.  The Davidson reads solver_max_iter, davidson_tol_mev, "
-             "davidson_margin, davidson_margin_tol_mev, davidson_m_max (basis "
-             "capacity in real-form vectors, default 20 n_eig; storage twice that), "
-             "davidson_precond and davidson_eps_shift.",
-    )
-    parser.add_argument(
-        "--full-bse-instability", choices=("refuse", "continue"), default="refuse",
-        help="full_bse_solver = davidson: what to do when K = [[A, B], [B*, A*]] is "
-             "found not positive definite (an unstable reference state: an imaginary "
-             "or non-positive root).  ``refuse`` (default) stops with the measured "
-             "lam_min.  ``continue`` solves on, reports the unstable root(s) in the "
-             "log and RESULTS, and writes the positive roots above them.",
-    )
-    parser.add_argument(
-        "--haydock-iter", type=int, default=0,
-        help="with --tda --dipole: after the eigensolve, run N steps of the "
-             "Haydock recursion on the same loaded "
-             "payload and kernel, in this process, and write "
-             "--haydock-out-prefix.h5 plus one .dat per polarization.  0 "
-             "(default) = off.  The only Haydock route since the standalone "
-             "bse.absorption_haydock command was retired 2026-12-01.")
-    parser.add_argument("--haydock-pol", default="xyz",
-                        help="with --haydock-iter: Cartesian polarizations to "
-                             "recurse, a subset of 'xyz' (default all); one "
-                             "matvec per polarization per step")
-    parser.add_argument("--haydock-eta-ev", type=float, default=0.1,
-                        help="with --haydock-iter: Lorentzian broadening (eV)")
+    parser.add_argument("--tda", action="store_true")
+    parser.add_argument("--rpa", action="store_true")
+    parser.add_argument("--bse", action="store_true")
+    parser.add_argument("--write-eigs", nargs="?", const=-1, type=int)
+    parser.add_argument("--dipole", default=None)
+    parser.add_argument("--dipole-position-fix", action="store_true")
+    parser.add_argument("--helicity-table", action="store_true")
+    parser.add_argument("--max-lanczos-iter", type=int, default=None)
+    parser.add_argument("--solver", choices=("davidson",), default="davidson")
+    parser.add_argument("--davidson-precond", choices=("bare", "exact", "auto"), default="exact")
+    parser.add_argument("--davidson-tol-mev", type=float, default=0.01)
+    parser.add_argument("--davidson-margin", type=int, default=8)
+    parser.add_argument("--davidson-margin-tol-mev", type=float, default=None)
+    parser.add_argument("--davidson-olsen", action="store_true")
+    parser.add_argument("--davidson-eps-shift", type=float, default=None)
+    parser.add_argument("--davidson-m-max", type=int, default=None)
+    parser.add_argument("--full-bse-solver", choices=("dense", "davidson"), default="davidson")
+    parser.add_argument("--full-bse-instability", choices=("refuse", "continue"), default="refuse")
+    parser.add_argument("--haydock-iter", type=int, default=0)
+    parser.add_argument("--haydock-pol", default="xyz")
+    parser.add_argument("--haydock-eta-ev", type=float, default=0.1)
     parser.add_argument("--haydock-omega-min-ev", type=float, default=0.0)
     parser.add_argument("--haydock-omega-max-ev", type=float, default=15.0)
     parser.add_argument("--haydock-n-omega", type=int, default=1500)
-    parser.add_argument("--haydock-n-spin", type=int, default=1,
-                        help="with --haydock-iter: spin multiplicity of the "
-                             "eps2 prefactor (2 only for collinear "
-                             "spin-polarised); n_spinor is the payload's")
-    parser.add_argument("--haydock-no-eps1", action="store_true",
-                        help="with --haydock-iter: skip the Kramers-Kronig eps1")
-    parser.add_argument("--haydock-out-prefix", default="absorption_haydock",
-                        help="with --haydock-iter: output prefix (h5 and the "
-                             "absorption_haydock_b<1-3>_eh.dat files beside it)")
-    parser.add_argument("--eqp", type=str, default=None, help="QP energy file (eqp1.dat format).")
-    parser.add_argument(
-        "--qp-rotations", default=None, metavar="QP_ROTATIONS_H5",
-        help="the GW run's qp_wfn_rotations.h5: solve in the eigenbasis of "
-             "its H_QP = U diag(E_QP) U^H (rotated psi at the centroids, "
-             "E_QP, rotated dipoles; bse.bse_qp_rotation).  The window "
-             "counts QP states.  Mutually exclusive with eqp_corrections.")
-    parser.add_argument("--n-occ", type=int, default=None, help="Number of occupied bands.")
+    parser.add_argument("--haydock-n-spin", type=int, default=1)
+    parser.add_argument("--haydock-no-eps1", action="store_true")
+    parser.add_argument("--haydock-out-prefix", default="absorption_haydock")
+    parser.add_argument("--eqp", type=str, default=None)
+    parser.add_argument("--qp-rotations", default=None)
+    parser.add_argument("--n-occ", type=int, default=None)
     parser.add_argument("--degeneracy-check-override", action="store_true")
     # TDA (BerkeleyGW's default; full_bse opts out) and the screened kernel
     # (D + w V - W; local_fields = true drops W) are the defaults.
@@ -866,30 +706,6 @@ _SHARED_KEYS = frozenset({
     "energy_resolution", "omega_min_ev", "omega_max_ev", "delta_frequency", "no_eps1",
     "polarization", "lorentzian_broadening", "gaussian_broadening",
 })
-
-#: The settings each route reads, beyond the ones every route reads.  A key
-#: the deck sets on a route that does not read it refuses by name: a route
-#: that drops the QP energies, the root count, the occupations or the solver
-#: settings silently would come back on DFT energies.
-_COMMON_DESTS = {"input", "n_val", "n_cond", "px", "py", "rpa", "bse", "tda"}
-_ROUTE_DESTS = {
-    "lanczos": {
-        "n_eig", "write_eigs", "report_file", "max_lanczos_iter", "solver",
-        "davidson_precond", "davidson_olsen", "davidson_eps_shift",
-        "davidson_m_max", "davidson_tol_mev", "davidson_margin",
-        "davidson_margin_tol_mev",
-        "full_bse_solver", "full_bse_instability",
-        "eqp", "n_occ", "band_degeneracy", "degeneracy_tol_ry", "dipole",
-        "dipole_position_fix", "helicity_table", "qp_rotations", "haydock",
-        "number_iterations", "delta_frequency", "polarization",
-        "lorentzian_broadening", "gaussian_broadening", *(
-            "haydock_" + k for k in ("iter", "pol", "eta_ev", "omega_min_ev",
-                                     "omega_max_ev", "n_omega", "n_spin",
-                                     "no_eps1", "out_prefix"))},
-}
-
-#: The route names the refusals print ("lanczos" is the eigensolve).
-_ROUTE_NAMES = {"lanczos": "eigensolve"}
 
 #: The Davidson settings ``full_bse_solver = davidson`` reads (with the shared
 #: ``davidson_tol_mev`` and ``solver_max_iter``).
@@ -965,27 +781,13 @@ def parse_args(argv=None):
     args.deck_named = frozenset(named)
     by_key = key_of(BSE_KEYS)
     name = lambda dest: "eqp_corrections" if dest == "eqp" else by_key(dest)  # noqa: E731
-    schema_dests = set(vars(schema.parse_args([])))
     route = "lanczos"
-    ignored = sorted(
-        f"`{name(dest)}`" for dest, value in vars(args).items()
-        if dest not in _COMMON_DESTS | _ROUTE_DESTS[route]
-        and name(dest) not in _SHARED_KEYS
-        and dest in schema_dests
-        and (value != schema.get_default(dest)
-             or (dest == "full_bse_solver" and "full_bse_solver" in named)))
-    if ignored:
-        parser.error(
-            f"{', '.join(ignored)} {'is' if len(ignored) == 1 else 'are'} not "
-            f"read by the {_ROUTE_NAMES[route]} route and would be ignored; drop "
-            f"{'it' if len(ignored) == 1 else 'them'} or choose the setting "
-            f"that reads {'it' if len(ignored) == 1 else 'them'}")
     if args.eqp is not None and args.qp_rotations is not None:
         parser.error("eqp_corrections and qp_rotations_file are two descriptions "
                      "of the QP state: the first relabels DFT bands with diagonal "
                      "QP energies, the second rotates them into the eigenbasis of "
                      "H_QP; choose one")
-    if route == "lanczos" and args.tda:
+    if args.tda:
         full_only = sorted(
             f"`{dest}`" for dest in ("full_bse_solver", "full_bse_instability")
             if getattr(args, dest) != schema.get_default(dest)
@@ -996,7 +798,7 @@ def parse_args(argv=None):
                 f"with full_bse = true only (the Tamm-Dancoff eigensolve is selected by "
                 f"`solver`) and would be ignored; set full_bse = true or drop "
                 f"{'it' if len(full_only) == 1 else 'them'}")
-    if route == "lanczos" and not args.tda:
+    else:
         # full_bse = true takes bse_solve.solve_bse_sharded -> bse_nontda.  Its
         # dense solve (full_bse_solver = dense, the reference) reads n_eig and the
         # kernel only; full_bse_solver = davidson (the default) reads

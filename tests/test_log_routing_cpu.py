@@ -57,27 +57,24 @@ def test_session_routes_warnings_progress_and_stage_lines(tmp_path):
     finally:
         sys.stdout = saved_stdout
         uninstall()
-    # Real warnings and [EXC] exits reach the main log; plumbing noise does not.
-    assert got[0] == ("msg", "RuntimeWarning: GATE g: words", logging.WARNING)
-    details = [text for kind, text, *_ in got if kind == "detail"]
-    assert len(details) == 1
-    assert re.search(r"\]   <- bad substep  \d+\.\d s  \[EXC\] ValueError: GATE probe_gate: "
-                     r"refused$", details[0])
-    assert not any("inner substep" in text or "outer" in text for text in details)
-    assert len(got) == 2
-    # Live progress bars, heartbeats and plain INFO stream on the rank console.
+    # Real warnings reach the main log; plumbing noise and [stage ...] [EXC] traces do not.
+    assert got == [("msg", "RuntimeWarning: GATE g: words", logging.WARNING)]
+    # Live progress bars, heartbeats, [EXC] stage traces, and plain INFO stream on the rank console.
     out_lines = console.getvalue().splitlines()
     assert re.match(r"^Started probe at \d\d:\d\d:\d\d\.$", out_lines[0])
     assert all(_BAR.match(line) for line in out_lines[1:3])
     assert out_lines[2].endswith("step 2 / 2 \u00b7 ETA 0 s")
     assert re.match(r"^Finished probe at \d\d:\d\d:\d\d\.  Elapsed: \d+ s\.$", out_lines[3])
     assert ".. still running, 60 s" in out_lines[4]
-    assert out_lines[5] == "rank-log line"
+    assert re.search(r"\]   <- bad substep  \d+\.\d s  \[EXC\] ValueError: GATE probe_gate: "
+                     r"refused$", out_lines[5])
+    assert not any("inner substep" in text or "outer" in text for text in out_lines)
+    assert out_lines[6] == "rank-log line"
     assert warnings.formatwarning is saved_format
     assert log._FALLBACK in logging.getLogger("lorrax").handlers
     assert logging.getLogger("lorrax").propagate
 
-    # Verbose mode routes progress bars, heartbeats and demoted noise to the main log.
+    # Verbose mode routes progress bars, heartbeats, [EXC] traces, and demoted noise to the main log.
     got_v, console_v = [], io.StringIO()
     uninstall_v = log.install_session(
         rank=0, debug=True, stream=console_v,
@@ -91,11 +88,18 @@ def test_session_routes_warnings_progress_and_stage_lines(tmp_path):
         with LoopProgress(1, None, title="probe", item_name="step", enabled=True) as bar:
             bar.step()
         timing._say_stage(timing.heartbeat_line(None, 60.0), heartbeat=True)
+        try:
+            with timing.section("t.bad_v", announce=True, label="bad substep"):
+                raise ValueError("GATE probe-gate: refused")
+        except ValueError:
+            pass
     finally:
         uninstall_v()
     assert any(k == "debug" and "donated buffers" in t for k, t in got_v)
     assert any(k == "detail" and _BAR.match(t) for k, t in got_v)
     assert any(k == "detail" and ".. still running, 60 s" in t for k, t in got_v)
+    assert any(k == "detail" and "[EXC] ValueError: GATE probe-gate: refused" in t
+               for k, t in got_v)
     assert console_v.getvalue() == ""
 
 

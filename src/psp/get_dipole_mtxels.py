@@ -14,7 +14,6 @@ difference validation arm of the V_NL derivative (``psp.vnl_ops``).
 
 import argparse
 import functools
-import re
 from pathlib import Path
 
 # THE startup call (runtime module docstring), before any device is
@@ -45,7 +44,7 @@ from common.preprocessing_output import (
     spin_text, stage_row,
 )
 from common.progress import LoopProgress
-from common.report_blocks import Setting
+from common.report_blocks import GATE_RE, Setting
 from common.scientific_output import band_range, pseudopotential_file_rows
 from common.mtxel_sweep import (SweepGeometry,
                                 dipole_operator,
@@ -132,30 +131,6 @@ def compute_vnl_matrix_from_setup(
 	if psi_G.shape[1] > nspinor_E:
 		psi_G = psi_G[:, :nspinor_E, :]
 	return vnl_ops.vnl_matrix(psi_G, kdata.Z, vnl_ops.preferred_coupling(kdata))
-
-
-def compute_vnl_velocity_cart(
-	wfn_k: jax.Array,
-	Gk_crys: np.ndarray,
-	kpoint_crys: np.ndarray,
-	vnl_setup,
-	*,
-	g_mask=None,
-) -> jax.Array:
-	"""Return dV_NL/dK_cart using the unified JAX VNL path."""
-	kdata = vnl_ops.build_vnl_kdata_from_kvec(
-		np.asarray(kpoint_crys, dtype=float),
-		np.asarray(Gk_crys, dtype=int),
-		vnl_setup,
-		compute_dZ=True,
-	)
-	psi_G = gather_psi_G_from_crys(wfn_k, Gk_crys, g_mask)
-	# Slice to physical spinor components for bispinor wavefunctions
-	nspinor_E = vnl_ops.coupling_nspinor(vnl_setup)
-	if psi_G.shape[1] > nspinor_E:
-		psi_G = psi_G[:, :nspinor_E, :]
-	return vnl_ops.vnl_velocity_matrix(
-		psi_G, kdata.Z, kdata.dZ, vnl_ops.preferred_coupling(kdata))
 
 
 # --------------------------
@@ -423,7 +398,7 @@ def stream_q0_dipole_to_h5(
             nk_ibz, nb, int(meta.nspinor), int(wfn.ngkmax),
             int(mesh.size), float(budget_bytes), max_star_size=max_star)
     k_tile = max(1, min(int(k_tile), nk_ibz))
-    log.info(
+    log.debug(
         f"  [dipole IBZ k-stream] streaming {nk_ibz} IBZ k-points ({nk_full} full BZ) "
         f"in tiles of {k_tile} (nb={nb}, max_star={max_star})")
     kvecs_all = np.asarray(gtab_file.kvecs)
@@ -433,11 +408,11 @@ def stream_q0_dipole_to_h5(
             k1 = min(k0 + k_tile, nk_ibz)
             ibz_rows = tuple(range(k0, k1))
             k_spec = IBZRows(ibz_rows)
-            with timing.section("load_psi_sphere"):
+            with timing.section("load_psi_sphere") as load_sec:
                 psi_tile = wfn.load(
                     bands=(0, nb), k=k_spec,
                     sharding=band_sphere_spec(), bispinor=bispinor)
-                psi_tile.block_until_ready()
+                load_sec.watch(psi_tile)
             geom_tile = SweepGeometry(
                 mesh=mesh, fft_grid=meta.fft_grid,
                 ngkmax=int(psi_tile.shape[3]), nb=nb,
@@ -925,8 +900,8 @@ def _note_parallel_transport_dropped(args, reason) -> None:
     words; the id is kept on ``args`` for the RESULTS row.
     """
     text = " ".join(str(reason).split())
-    gate = re.match(r"GATE (\w+):?\s*(.*)$", text)
-    ident, body = ((gate.group(1), gate.group(2)) if gate
+    gate = GATE_RE.match(text)
+    ident, body = ((gate.group(1), text[gate.end():]) if gate
                    else ("parallel_transport_not_written", text))
     body, _, fix = body.partition("Fix: ")
     warn = (ident.startswith("pt_collapsed_axis")
@@ -1399,11 +1374,11 @@ def _run_capped_pt_velocity(
 ):
     """Run the small protected-band sweep and publish parallel-transport DFT velocity."""
     nk_file = int(sym.nk_red)
-    with timing.section("load_psi_sphere"):
+    with timing.section("load_psi_sphere") as load_sec:
         psi_pt = wfn.load(
             bands=(0, pt_sweep_bands), k="ibz",
             sharding=band_sphere_spec(), bispinor=bispinor)
-        psi_pt.block_until_ready()
+        load_sec.watch(psi_pt)
     geom_pt = SweepGeometry(
         mesh=mesh, fft_grid=meta.fft_grid,
         ngkmax=int(psi_pt.shape[3]), nb=pt_sweep_bands,
@@ -1468,10 +1443,10 @@ def _run_analytic_q0_stage(
             nb_rows=dipole_nb_rows, budget_bytes=dip_budget)
         already_written = True
     else:
-        with timing.section("load_psi_sphere"):
+        with timing.section("load_psi_sphere") as load_sec:
             psi_G = wfn.load(bands=(0, nb), k="ibz",
                              sharding=band_sphere_spec(), bispinor=bispinor)
-            psi_G.block_until_ready()
+            load_sec.watch(psi_G)
         geom = SweepGeometry(mesh=mesh, fft_grid=meta.fft_grid,
                              ngkmax=int(psi_G.shape[3]), nb=nb,
                              ns=int(psi_G.shape[2]), nk=nk_file,
@@ -1548,7 +1523,7 @@ def main(argv=None):
 		# under --skip-vnl), on both producer routes below.
 		_arm = "p + i[V_NL, r] = i[H, r]"
 		if not args.skip_vnl:
-			log.info(f"  velocity assembly: {_arm}")
+			log.debug(f"  velocity assembly: {_arm}")
 		# Resolve WFN relative to input file directory as preferred
 		wfn_path = Path(params.get("wfn_file", "WFN.h5"))
 		if not wfn_path.is_absolute():
@@ -1704,7 +1679,7 @@ def main(argv=None):
 		# uses the file-wedge (ibz) table directly.
 		gtab = (padded_gvectors(wfn, k="full_bz")
 		        if (args.static_gauge_hall_only or args.vnl_mode == "numeric"
-		            or args.with_finite_q or debug)
+		            or args.with_finite_q)
 		        else None)
 
 		# Build unified VNL setup once; radial tables and custom JAX JVPs stay centralized here.
@@ -1745,12 +1720,10 @@ def main(argv=None):
 		_operator = ("p (nonlocal commutator intentionally omitted)"
 					 if args.skip_vnl else _arm)
 		report.settings((
-			Setting("velocity", "p" if args.skip_vnl else _operator.split("  (")[0],
+			Setting("velocity", "p" if args.skip_vnl else "p + i[V_NL, r]",
 					report.flag_source("--skip-vnl"),
 					"the nonlocal commutator is omitted (--skip-vnl)" if args.skip_vnl
-					else "the q = 0 band-to-band Cartesian velocity stored in dipole.h5"
-					+ ("; " + _operator.split("  (")[1].rstrip(")") if "  (" in _operator
-					   else "")),
+					else "q = 0 Cartesian velocity i[H, r] stored in dipole.h5"),
 			Setting("--vnl-mode", str(args.vnl_mode), report.flag_source("--vnl-mode"),
 					"analytic derivative of V_NL" if args.vnl_mode == "analytic"
 					else f"finite-difference V_NL ({args.vnl_num_scheme})"),
@@ -1850,78 +1823,12 @@ def main(argv=None):
 		# the deck's own bands when the sweep runs on the PT outer set.
 		band_energies = band_energies_on_full_bz(wfn, sym, head_nbands)
 
-		def _print_debug_blocks(i, p_cart, vNL_cart):
-			"""Forensic 4x6 tables under the driver's one debug switch."""
-			# Choose up to 6 valence (highest) and up to 4 conduction (lowest) bands
-			nelec = int(wfn.nelec)
-			v_count = min(6, max(0, nelec))
-			c_count = min(4, max(0, nb - nelec))
-			if v_count == 0 or c_count == 0:
-				debug_print("[DEBUG] Skipping 4x6 debug blocks: insufficient v/c "
-							"bands (v_count=", v_count, ", c_count=", c_count, ")")
-				return
-			v_idx = np.arange(nelec - 1, nelec - v_count - 1, -1, dtype=int)  # descending
-			c_idx = np.arange(nelec, nelec + c_count, dtype=int)              # ascending
-			p_x = np.asarray(p_cart[0])
-			full_x = np.asarray(p_cart[0] + vNL_cart[0])
-			mom_block = p_x[np.ix_(c_idx, v_idx)]
-			full_block = full_x[np.ix_(c_idx, v_idx)]
-			debug_print("\n[DEBUG] 4x6 x-direction momentum block (real):")
-			for r in range(mom_block.shape[0]):
-				debug_print(' '.join(f"{np.real(mom_block[r, c]):.5f}" for c in range(mom_block.shape[1])))
-			debug_print("[DEBUG] 4x6 x-direction momentum block (imag):")
-			for r in range(mom_block.shape[0]):
-				debug_print(' '.join(f"{np.imag(mom_block[r, c]):.5f}" for c in range(mom_block.shape[1])))
-			debug_print("[DEBUG] 4x6 x-direction (p + vNL) block (real):")
-			for r in range(full_block.shape[0]):
-				debug_print(' '.join(f"{np.real(full_block[r, c]):.5f}" for c in range(full_block.shape[1])))
-			debug_print("[DEBUG] 4x6 x-direction (p + vNL) block (imag):")
-			for r in range(full_block.shape[0]):
-				debug_print(' '.join(f"{np.imag(full_block[r, c]):.5f}" for c in range(full_block.shape[1])))
-
-			# 2x3 grid of 2x2 Frobenius norms from the 4x6 (p+vNL) block, matching parse_vmtxel.py
-			if full_block.shape[0] >= 4 and full_block.shape[1] >= 6:
-				B00 = full_block[0:2, 0:2]
-				B01 = full_block[0:2, 2:4]
-				B02 = full_block[0:2, 4:6]
-				B10 = full_block[2:4, 0:2]
-				B11 = full_block[2:4, 2:4]
-				B12 = full_block[2:4, 4:6]
-				fn00 = float(np.linalg.norm(B00, ord='fro'))
-				fn01 = float(np.linalg.norm(B01, ord='fro'))
-				fn02 = float(np.linalg.norm(B02, ord='fro'))
-				fn10 = float(np.linalg.norm(B10, ord='fro'))
-				fn11 = float(np.linalg.norm(B11, ord='fro'))
-				fn12 = float(np.linalg.norm(B12, ord='fro'))
-				debug_print("[DEBUG] 2x3 grid of 2x2 Frobenius norms "
-							"(|p+vNL|, x-direction):")
-				debug_print(f"  {fn00:.5f} {fn01:.5f} {fn02:.5f}")
-				debug_print(f"  {fn10:.5f} {fn11:.5f} {fn12:.5f}")
-
 		def _dipole_block(i):
-			"""⟨mk|v|nk⟩ at this run's arm, for ONE k — ``(3, nb, nb)`` on device.
-
-			THE LOCAL PLAN, kept for two callers only: ``--vnl-mode=numeric``
-			(whose finite difference picks its step from THIS k's median |K|
-			on the host, and costs 4–8 extra projector builds per component
-			per k) and the ``LORRAX_DEBUG_PRINT`` table, which needs p and p+v_NL
-			SEPARATELY — the sweep sums them on the ket and no longer has
-			them apart.  The default analytic path is
-			``common.mtxel_sweep``; see the sweep below.
-
-			THE MEMORY CONTRACT, and why the default no longer pays it.  ψ
-			enters through ``load_kpoint_fftbox_local``, which reads and
-			boxes exactly this k: ``nb·nspinor·nx·ny·nz·16`` B, 189 MB on
-			MoS₂ 4×4 at 128 bands.  It is dropped when the block returns.
-			The sweep forms no box at all — 2(k+G)ψ and ∂V_NL/∂K ψ are
-			diagonal in G and a projector sum respectively, so both act on
-			the stored G-sphere.
-			"""
+			"""⟨mk|v|nk⟩ for ONE k (``--vnl-mode=numeric`` finite-difference validation arm)."""
 			wfn_k = load_kpoint_fftbox_local(wfn, meta, i, nb,
 			                                 bispinor=bispinor)
 			kpoint = jnp.asarray(gtab.kvecs[i], dtype=jnp.float64)
 			Gk_crys, g_mask = gtab.at(i)
-			# Momentum per component
 			p_cart = compute_p_operator_k(
 				wfn_k,
 				Gk_crys,
@@ -1931,12 +1838,9 @@ def main(argv=None):
 				float(wfn.blat),
 				g_mask=g_mask,
 			)  # (3, nb, nb)
-			# Nonlocal velocity components via commutator i[r_i, V_NL]
 			if args.skip_vnl:
 				vNL_cart = np.zeros((3, nb, nb), dtype=np.complex128)
-			elif args.vnl_mode == "numeric":
-				# The finite-difference validation arm (psp.vnl_ops); physical
-				# G rows only set its step.
+			else:
 				vNL_cart = vnl_ops.vnl_velocity_finite_difference(
 					lambda k: compute_vnl_matrix_from_setup(
 						wfn_k, Gk_crys, k, vnl_setup, g_mask=g_mask),
@@ -1945,40 +1849,14 @@ def main(argv=None):
 					np.asarray(wfn.bvec, dtype=float) * float(wfn.blat),
 					h=args.vnl_h, h_rel=args.vnl_h_rel,
 					scheme=args.vnl_num_scheme)
-			else:
-				vNL_cart = compute_vnl_velocity_cart(wfn_k, Gk_crys, kpoint, vnl_setup, g_mask=g_mask)
-
-			# Optional debug: print 4x6 x-direction blocks for selected k index
-			if debug and int(i) == int(debug_kindex):
-				_print_debug_blocks(i, p_cart, vNL_cart)
-
 			return p_cart + vNL_cart
 
 		# ⟨mk|v|nk⟩: ONE STORED-k scan with THIS k's bands sharded over every process
-		# (``common.mtxel_sweep``), replacing the k-partitioned
-		# ``gather_k_blocks`` route.  That route took a whole k per rank, so
-		# its wall was one full-band k however large P was and it could not
-		# use more than ``nk`` ranks at all; the scan makes ``nk`` a trip
-		# count and parallel efficiency ``nb_logical/nb_padded``.  Measured
-		# on the sibling V_H sweep, b600-class at P=64, worst rank: 4.975 s /
-		# 10.83 GiB before, 2.162 s / 8.21 GiB after (jobs 7888877, 7888907);
-		# at P = nk it is ~1.45x slower, which is the documented crossover.
-		#
-		# The analytic q=0 operator is covariant and has equal-k endpoints, so its
-		# nonsymmorphic phases cancel.  Sweep only the WFN file wedge, then let the
-		# symmetry service apply antiunitary conjugation and the forward polar
-		# rotation.  Full-grid wavefunctions remain reserved for the finite-q,
-		# uniform-Hall and transport-link paths whose neighbour connectivity truly
-		# needs them.  The three Cartesian components ride ONE sweep; p acts on
-		# each rank's G slab and V_NL is separable, so only ψ crosses the mesh.
+		# (``common.mtxel_sweep``).  Sweep only the WFN file wedge, then let the
+		# symmetry service apply antiunitary conjugation and the forward polar rotation.
 		stages.begin(1, "q = 0 velocity matrix", name="dipole.velocity")
 		pt_path = None
 		pt_capture = CapturedBlock()
-		debug_kindex = min(1, max(0, nk - 1))
-		dipole_progress = LoopProgress(
-			1, title="q=0 velocity matrix construction",
-			item_name="distributed band-matrix sweep")
-		dipole_progress.start()
 		out_path = Path(args.out).resolve()
 		note = ('dipole_cart[3,x,y] = p_i (V_NL skipped, --skip-vnl); '
 		        if args.skip_vnl
@@ -2002,17 +1880,10 @@ def main(argv=None):
 		velocity = None
 		if args.vnl_mode == "numeric":
 			with timing.section("dipole_sweep"):
-				# The validation arm: replicated on the host of every rank,
-				# which SlabIO writes from one canonical copy.
 				velocity = gather_k_blocks(nk, _dipole_block,
 				                           item_shape=(3, nb, nb),
 				                           label="dipole", owner_only=False)
 		else:
-			# Every rank runs the debug block: its jit goes through compile
-			# agreement, so a rank-0-only call hangs P > 1 (INVARIANTS 21).
-			# debug_print already writes on rank 0 only.
-			if debug:
-				_dipole_block(debug_kindex)     # the table, nothing else
 			velocity, pt_path, already_written = _run_analytic_q0_stage(
 				args, out_path=out_path, wfn=wfn, sym=sym, meta=meta,
 				mesh=RUNTIME.mesh, nb=nb, head_nbands=head_nbands,
@@ -2022,8 +1893,6 @@ def main(argv=None):
 				hubbard_stamp=hubbard_stamp, wfn_path=wfn_path,
 				band_energies=band_energies, dipole_attrs=dipole_attrs,
 				params=params, pt_capture=pt_capture)
-		dipole_progress.step()
-		dipole_progress.finish()
 		pt_text = _parallel_transport_outcome(args, pt_path, pt_capture)
 		stages.result(f"<mk|v|nk> on bands {band_range(0, nb)}, {nk} k")
 
@@ -2031,7 +1900,6 @@ def main(argv=None):
 		finite_q = finite_q_text = None
 		if args.with_finite_q:
 			stages.begin(2, "Finite-q matrix elements", name="dipole.finite_q")
-			log.info("\nComputing finite-q matrix elements (SOS pipeline)...")
 			# The stored (reduced-BZ) q: sym.kq_map has one column per stored k.
 			iq_list = finite_q_iq_list(args.iq_list, int(sym.nk_red))
 			with timing.section("finite_q"):
