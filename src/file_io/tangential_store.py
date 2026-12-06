@@ -773,8 +773,15 @@ def model_column_bound(meta, width):
                int(np.ceil(int(width) * (1.0 + _K_HEADROOM))))
 
 
+@lru_cache(maxsize=64)
+def _zeros_program(mesh, spec, shape):
+    def make_zeros():
+        return jnp.zeros(shape, jnp.complex128)
+    return jax.jit(make_zeros, out_shardings=NamedSharding(mesh, spec))
+
+
 def _zeros(mesh, spec, shape):
-    return jnp.zeros(shape, jnp.complex128, device=NamedSharding(mesh, spec))
+    return _zeros_program(mesh, spec, tuple(int(v) for v in shape))()
 
 
 @timing.timed("tangential_store.finalize")
@@ -1831,8 +1838,12 @@ class ResidentBankPayload:
         # stores it; a direction panel is stored whole.
         logical = None if name.startswith("line_") else self._logical[name][-1]
         if self.memory_kind == "device":
-            updated, ok = _resident_update(self.mesh, len(stored), logical, bool(require_finite))(
-                store, A, self._lead(offset))
+            rep = NamedSharding(self.mesh, P())
+            lim = device_put_process_local_cached(
+                np.int32(-1 if logical is None else int(logical)), rep)
+            chk = device_put_process_local_cached(np.bool_(bool(require_finite)), rep)
+            updated, ok = _resident_update(self.mesh, len(stored))(
+                store, A, self._lead(offset), lim, chk)
             self._fields[name] = updated
             if require_finite:
                 self._finite.setdefault(name, []).append(ok)
@@ -1842,11 +1853,14 @@ class ResidentBankPayload:
         if logical is not None:
             A = _resident_mask(self.mesh, A.ndim, logical)(A)
         nq, q0, span = stored[0], offset[0], A.shape[0]
+        rep = NamedSharding(self.mesh, P())
         for k in range(A.shape[1] if A.ndim == 4 else 1):
             lead = offset[1] + k if A.ndim == 4 else 0
             # Returns at once: the store moves the tiles off the device behind it.
-            store.put(0, _tier_tiles(self.mesh, A.shape, k if A.ndim == 4 else None)(A),
-                      [(i, lead * nq + q0 + i) for i in range(span)])
+            tile = (_tier_tiles(self.mesh, True)(
+                        A, device_put_process_local_cached(np.int32(k), rep))
+                    if A.ndim == 4 else _tier_tiles(self.mesh, False)(A))
+            store.put(0, tile, [(i, lead * nq + q0 + i) for i in range(span)])
         self._pending.add(name)
 
     def read_slab(self, name, *, shape, offset, dtype, partition_spec, valid_shape=None):
@@ -1901,12 +1915,16 @@ def _all_finite(mesh):
 
 
 @lru_cache(maxsize=None)
-def _tier_tiles(mesh, shape, k):
-    """A face-tiled field span → its tiles ``[q, 1, R, C]`` for lead index ``k`` (``None``: 3-D)."""
+def _tier_tiles(mesh, is_4d):
+    """A face-tiled field span → its tiles ``[q, 1, R, C]`` for runtime lead index ``k``."""
     spec = NamedSharding(mesh, P(None, None, "x", "y"))
+    if not is_4d:
+        def expand_tile(a):
+            return a[:, None]
+        return jax.jit(expand_tile, out_shardings=spec)
 
-    def take_tile(a):
-        return a[:, None] if k is None else a[:, k][:, None]
+    def take_tile(a, k):
+        return jax.lax.dynamic_slice_in_dim(a, k, 1, axis=1)
     return jax.jit(take_tile, out_shardings=spec)
 
 
@@ -1945,15 +1963,24 @@ def _resident_mask(mesh, ndim, logical):
 
 
 @lru_cache(maxsize=None)
-def _resident_update(mesh, ndim, logical, check_finite=False):
-    """In-place span update fused with optional finiteness check; zero past logical extent."""
+def _resident_update(mesh, ndim):
+    """In-place span update with runtime logical mask and optional finiteness check."""
     spec = NamedSharding(mesh, P(*((None,) * (ndim - 2)), "x", "y"))
     rep = NamedSharding(mesh, P())
 
-    def update(store, value, lead):
-        ok = jnp.all(jnp.isfinite(value)) if check_finite else jnp.asarray(True)
-        if logical is not None:
-            value = _logical_mask(value, logical)
+    def update(store, value, lead, logical_lim, check_finite):
+        ok = jax.lax.cond(
+            check_finite,
+            lambda v: jnp.all(jnp.isfinite(v)),
+            lambda _: jnp.asarray(True),
+            value,
+        )
+        value = jax.lax.cond(
+            logical_lim >= 0,
+            lambda v: _logical_mask(v, logical_lim),
+            lambda v: v,
+            value,
+        )
         zero = jnp.zeros((), lead.dtype)
         start = tuple(lead[i] for i in range(ndim - 2)) + (zero, zero)
         return jax.lax.dynamic_update_slice(store, value, start), ok
@@ -2076,12 +2103,28 @@ class ResidentSectorModel:
                   valid_shape=None, dtype=None):
         if name not in self._fields:
             _refuse(f"{self} has no dataset {name}")
+        store = self._fields[name]
         logical = self._logical[name]
         shape = logical if shape is None else tuple(int(v) for v in shape)
         offset = (0,) * len(shape) if offset is None else tuple(int(v) for v in offset)
         valid = shape if valid_shape is None else tuple(int(v) for v in valid_shape)
-        return _model_read(self.mesh, logical, shape, offset, valid, tuple(partition_spec))(
-            self._fields[name])
+        spec = tuple(partition_spec)
+        raw_spec = tuple(getattr(getattr(store, "sharding", None), "spec", ()))
+        store_spec = raw_spec + (None,) * (len(shape) - len(raw_spec))
+        dyn_axes = tuple(
+            store_spec[a] is None and (a >= len(spec) or spec[a] is None)
+            for a in range(len(shape)))
+        static_slices = tuple(
+            None if dyn_axes[a]
+            else (offset[a], max(offset[a], min(offset[a] + shape[a], logical[a])))
+            for a in range(len(shape)))
+        rep = NamedSharding(self.mesh, P())
+        starts = device_put_process_local_cached(np.asarray(offset, np.int32), rep)
+        eff_valid = device_put_process_local_cached(
+            np.asarray([min(v, max(0, l - o)) for v, l, o in zip(valid, logical, offset)], np.int32),
+            rep)
+        return _model_read(self.mesh, tuple(store.shape), shape, static_slices, spec)(
+            store, starts, eff_valid)
 
 
 @lru_cache(maxsize=None)
@@ -2116,17 +2159,42 @@ def _model_concat(mesh, ndim):
 
 
 @lru_cache(maxsize=None)
-def _model_read(mesh, logical, shape, offset, valid, spec):
-    """SlabIO read semantics: dataset values inside its extent and the valid prefix, zero elsewhere."""
-    def take(store):
-        stop = tuple(min(o + s, n) for o, s, n in zip(offset, shape, logical))
-        value = store[tuple(slice(o, max(o, e)) for o, e in zip(offset, stop))]
-        value = jnp.pad(value, tuple((0, s - v) for s, v in zip(shape, value.shape)))
-        for axis, v in enumerate(valid):
-            if v < shape[axis]:
-                keep = jax.lax.broadcasted_iota(jnp.int32, shape, axis) < v
-                value = jnp.where(keep, value, jnp.zeros((), value.dtype))
-        return value
+def _model_read(mesh, store_shape, shape, static_slices, spec):
+    """SlabIO read semantics with dynamic runtime starts on unsharded axes (zero all-gather)."""
+    ndim = len(shape)
+    static_idx = tuple(
+        slice(None) if sl is None else slice(sl[0], sl[1]) for sl in static_slices)
+    need_static_slice = any(
+        sl is not None and (sl[0] != 0 or sl[1] != store_shape[a])
+        for a, sl in enumerate(static_slices))
+
+    def take(store, starts, eff_valid):
+        value = store[static_idx] if need_static_slice else store
+        pads = []
+        shifts = []
+        for a in range(ndim):
+            if static_slices[a] is None:
+                sz = min(shape[a], store_shape[a])
+                clamped = jnp.minimum(starts[a], store_shape[a] - sz)
+                if sz < store_shape[a]:
+                    value = jax.lax.dynamic_slice_in_dim(value, clamped, sz, axis=a)
+                pads.append((0, shape[a] - sz))
+                shifts.append(starts[a] - clamped)
+            else:
+                lo, hi = static_slices[a]
+                pads.append((0, shape[a] - (hi - lo)))
+                shifts.append(None)
+        if any(p[1] > 0 for p in pads):
+            value = jnp.pad(value, tuple(pads))
+        for a, sh in enumerate(shifts):
+            if sh is not None and shape[a] > 0:
+                idx = jnp.minimum(jnp.arange(shape[a], dtype=jnp.int32) + sh, shape[a] - 1)
+                value = jax.lax.cond(
+                    sh == 0, lambda v: v, lambda v: jnp.take(v, idx, axis=a), value)
+        keep = jnp.ones(shape, dtype=bool)
+        for a in range(ndim):
+            keep = keep & (jax.lax.broadcasted_iota(jnp.int32, shape, a) < eff_valid[a])
+        return jnp.where(keep, value, jnp.zeros((), value.dtype))
     return jax.jit(take, out_shardings=NamedSharding(mesh, P(*spec)))
 
 

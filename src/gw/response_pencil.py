@@ -172,11 +172,12 @@ def _program(key):
 
 
 #: Shift pencils at or below this row extent run directly on host SciPy
-#: (``minimax.host_pencils``, zero XLA compiles). Larger pencils (> 64 on CUDA)
-#: run on the accelerator in coarse buckets [256, 512, 1024, 1536, 2048, 3072].
-#: On ROCm, keep host SciPy bidiagonal SVD up to 1024 (~15-30 ms, zero compiles)
-#: because rocSOLVER zheevd fails silently on highly degenerate zero-block dilations.
-_HOST_PENCIL_MAX_SIZE = 64
+#: (``minimax.host_pencils``, zero XLA compiles; ~3-15 ms up to 256). Larger
+#: pencils (> 256 on CUDA) run on the accelerator in coarse buckets
+#: [512, 1024, 1536, 2048, 3072]. On ROCm, keep host SciPy bidiagonal SVD up to
+#: 1024 (~15-30 ms, zero compiles) because rocSOLVER zheevd fails silently on
+#: highly degenerate zero-block dilations.
+_HOST_PENCIL_MAX_SIZE = 256
 _ROCM_HOST_PENCIL_MAX_SIZE = 1024
 
 
