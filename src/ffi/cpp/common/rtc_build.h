@@ -165,4 +165,14 @@ bool build(const Program& p, const std::string& cache_dir, const std::string& ca
 bool try_precompile(const Program& p, const std::string& cache_dir, const std::string& cache_path,
                     const std::string& key_hex);
 
+// Background disk-cache pre-warming pool: pure CPU compilation via try_precompile (never touches
+// CUDA/HIP driver state), coordinated across ranks via atomic .lock files, with deterministic RAII
+// shutdown so worker threads never outlive static globals.
+struct PrewarmTask {
+    Program prog;
+    std::string dir, path, key_hex;
+};
+void prewarm_enqueue(PrewarmTask task, bool urgent = false);
+void prewarm_drain();
+
 }  // namespace lorrax_ffi::rtc

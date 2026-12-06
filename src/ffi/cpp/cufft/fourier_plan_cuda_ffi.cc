@@ -167,33 +167,44 @@ struct PairKernel {
     int threads = 0, smem = 0, grid = 0;
 };
 
-static ffi::Error pair_kernel(int dev, int64_t n1, int64_t k1, int64_t n2, int64_t k2,
-                              const std::string& root, const std::string& cubin_dir, PairKernel* out) {
-    static std::map<std::tuple<int, int64_t, int64_t, int64_t, int64_t>, PairKernel> built;
-    const auto key = std::make_tuple(dev, n1, k1, n2, k2);
-    if (auto it = built.find(key); it != built.end()) { *out = it->second; return ffi::Error::Success(); }
-    const rtc::DriverApi& api = rtc::driver_api();
-    if (!api.ok) return err("pair: driver API: " + api.err);
+struct PreparedPair {
+    rtc::Program prog;
+    std::string dir, path, key_hex;
+    PairKernel k;
+    int cc_major = 0, cc_minor = 0;
+    ffi::ErrorCode err_code = ffi::ErrorCode::kInternal;
+    std::string err_why;
+};
+
+// Pure-CPU planning shared by pair_kernel() and background pre-warming (no CUDA context/module load).
+static bool prepare_pair_program(int dev, int64_t n1, int64_t k1, int64_t n2, int64_t k2,
+                                 const std::string& root, const std::string& cubin_dir,
+                                 PreparedPair* out) {
+    auto fail_prep = [&](std::string msg, ffi::ErrorCode code = ffi::ErrorCode::kInternal) {
+        out->err_code = code;
+        out->err_why = std::move(msg);
+        return false;
+    };
     int cc_major = 0, cc_minor = 0, sms = 0, smem_sm = 0;
     if (cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
         cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
         cudaDeviceGetAttribute(&smem_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev) != cudaSuccess)
-        return err("pair: cudaDeviceGetAttribute");
+        return fail_prep("pair: cudaDeviceGetAttribute");
     std::string why;
     const std::string cuda_inc = rtc::toolkit_include(&why);
-    if (cuda_inc.empty()) return err("pair: CUDA toolkit headers for NVRTC: " + why);
+    if (cuda_inc.empty()) return fail_prep("pair: CUDA toolkit headers for NVRTC: " + why);
     if (!rtc::exists(root + "/include/cublasdx.hpp"))
-        return ffi::Error(ffi::ErrorCode::kFailedPrecondition,
-                          "lorrax_fourier_plan: GATE mathdx-headers: got no cublasdx.hpp under " + root +
-                              "/include; want the nvidia-mathdx wheel (the fused supported pair is built "
-                              "from its cuBLASDx headers); fix: pip install nvidia-mathdx");
+        return fail_prep("GATE mathdx-headers: got no cublasdx.hpp under " + root +
+                             "/include; want the nvidia-mathdx wheel (the fused supported pair is built "
+                             "from its cuBLASDx headers); fix: pip install nvidia-mathdx",
+                         ffi::ErrorCode::kFailedPrecondition);
     PairKernel k;
     k.smem = int(fpc::pair_smem(n1, k1, n2, k2));
     k.threads = std::min(n1 * k2, n1 * n2) < 128 ? 32 : 128;
     const int per_sm = std::max(1, std::min(smem_sm / (k.smem + 1024), 2048 / k.threads));
     k.grid = sms * per_sm;
-    rtc::Program prog;
+    rtc::Program& prog = out->prog;
     prog.src = kPairSrc;
     prog.name = "lrx_plan_pair.cu";
     // Guard suppresses CCCL 3 / CUTLASS 3.9 tuple_size redeclaration conflict under NVRTC.
@@ -207,18 +218,36 @@ static ffi::Error pair_kernel(int dev, int64_t n1, int64_t k1, int64_t n2, int64
     rtc::mathdx_toolchain(root, cuda_inc, "cublasdx", &prog);
     prog.kernel = "lrx_plan_pair";
     std::string missing;
-    const std::string key_hex = rtc::hex16(rtc::key(prog, &missing));
-    const std::string dir = missing.empty() ? cubin_dir : std::string();
-    std::string path;
-    if (!dir.empty()) {
+    out->key_hex = rtc::hex16(rtc::key(prog, &missing));
+    out->dir = missing.empty() ? cubin_dir : std::string();
+    out->path.clear();
+    if (!out->dir.empty()) {
         std::ostringstream name;
-        name << dir << "/plan_pair_" << n1 << "x" << k1 << "_" << n2 << "x" << k2 << "_sm" << cc_major
-             << cc_minor << "_" << key_hex << ".cubin";
-        path = name.str();
+        name << out->dir << "/plan_pair_" << n1 << "x" << k1 << "_" << n2 << "x" << k2 << "_sm" << cc_major
+             << cc_minor << "_" << out->key_hex << ".cubin";
+        out->path = name.str();
     }
+    out->k = k;
+    out->cc_major = cc_major;
+    out->cc_minor = cc_minor;
+    return true;
+}
+
+static ffi::Error pair_kernel(int dev, int64_t n1, int64_t k1, int64_t n2, int64_t k2,
+                              const std::string& root, const std::string& cubin_dir, PairKernel* out) {
+    static std::map<std::tuple<int, int64_t, int64_t, int64_t, int64_t>, PairKernel> built;
+    const auto key = std::make_tuple(dev, n1, k1, n2, k2);
+    if (auto it = built.find(key); it != built.end()) { *out = it->second; return ffi::Error::Success(); }
+    const rtc::DriverApi& api = rtc::driver_api();
+    if (!api.ok) return err("pair: driver API: " + api.err);
+    PreparedPair prep;
+    if (!prepare_pair_program(dev, n1, k1, n2, k2, root, cubin_dir, &prep))
+        return ffi::Error(prep.err_code, "lorrax_fourier_plan: " + prep.err_why);
+    PairKernel k = prep.k;
     rtc::Image img;
     std::string where, e;
-    if (!rtc::build(prog, dir, path, key_hex, &img, &where, &e)) return err("pair: " + where + ": " + e);
+    if (!rtc::build(prep.prog, prep.dir, prep.path, prep.key_hex, &img, &where, &e))
+        return err("pair: " + where + ": " + e);
     k.fn = img.fn;
     if (k.smem > 49152) {
         const CUresult cr = api.FuncSetAttribute(k.fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, k.smem);
@@ -226,9 +255,9 @@ static ffi::Error pair_kernel(int dev, int64_t n1, int64_t k1, int64_t n2, int64
     }
     if (mklpin::announce_here())
         std::fprintf(stderr, "[fourier_plan] fused pair (%lld,%lld)x(%lld,%lld) sm_%d%d: %s in %.1f ms (%s)\n",
-                     (long long)n1, (long long)k1, (long long)n2, (long long)k2, cc_major, cc_minor,
+                     (long long)n1, (long long)k1, (long long)n2, (long long)k2, prep.cc_major, prep.cc_minor,
                      img.from_disk ? "disk-cache hit" : "NVRTC built", img.ms,
-                     path.empty() ? "not cached" : (img.from_disk || img.stored ? path.c_str() : "store FAILED"));
+                     prep.path.empty() ? "not cached" : (img.from_disk || img.stored ? prep.path.c_str() : "store FAILED"));
     *out = built[key] = k;
     return ffi::Error::Success();
 }
@@ -547,6 +576,23 @@ static ffi::Error run_no_pair(cudaStream_t stream, ffi::ScratchAllocator scratch
 }
 
 }  // namespace lorrax_ffi::fourier_plan
+
+extern "C" void lrx_fourier_plan_prewarm_pair(int dev, int64_t n1, int64_t k1, int64_t n2, int64_t k2,
+                                              const char* mathdx_root, const char* cubin_dir) {
+    if (!mathdx_root || !cubin_dir || !*mathdx_root || !*cubin_dir) return;
+    if (n1 <= 0 || k1 <= 0 || n2 <= 0 || k2 <= 0) return;
+    int optin = 0;
+    if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) return;
+    if (lorrax_ffi::fourier_plan_common::pair_smem(n1, k1, n2, k2) > optin) return;
+    lorrax_ffi::fourier_plan::PreparedPair prep;
+    if (!lorrax_ffi::fourier_plan::prepare_pair_program(dev, n1, k1, n2, k2, mathdx_root, cubin_dir, &prep))
+        return;
+    if (!prep.path.empty() && !lorrax_ffi::rtc::exists(prep.path))
+        lorrax_ffi::rtc::prewarm_enqueue(
+            lorrax_ffi::rtc::PrewarmTask{std::move(prep.prog), std::move(prep.dir),
+                                         std::move(prep.path), std::move(prep.key_hex)},
+            /*urgent=*/false);
+}
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
     LorraxFourierPlanCudaFfi, lorrax_ffi::fourier_plan::run_no_pair,

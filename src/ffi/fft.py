@@ -55,6 +55,7 @@ __all__ = [
     "KCONV_KLEAD_OUTER_TARGET", "klead_outer_refusal", "make_local_kconv_klead_outer",
     "KCONV_KLEAD_OUTER_DECODE_TARGET", "klead_outer_decode_refusal", "make_local_kconv_klead_outer_decode",
     "PLANE_FFT_GATHER_TARGET", "plane_fft_split", "plane_resident_bytes", "make_plane_fft_gather",
+    "prewarm_gw_kgrid", "prewarm_fourier_pair",
 ]
 
 #: NVIDIA mathdx targets (CUDA leg, ``cpp/cufft/kconv_{mathdx,outer}_cuda_ffi.cc``).
@@ -1014,12 +1015,31 @@ def _probe_host_engines(mesh: Mesh) -> None:
 
 
 @partial(jax.jit, static_argnums=(0, 1))
-def _probe_kconv_jit(root: str, cubin_dir: str):
+def _probe_kconv_jit_legacy(root: str, cubin_dir: str):
     x = jnp.zeros((2, 1), jnp.complex128)
     return jax.ffi.ffi_call(
         KFFT_KLEAD_TARGET, jax.ShapeDtypeStruct(x.shape, x.dtype), input_output_aliases={0: 0}
     )(x, nkx=np.int64(2), nky=np.int64(1), nkz=np.int64(1), scale=np.float64(1.0),
       forward=np.int64(1), mathdx_root=root, cubin_dir=cubin_dir)
+
+
+def _probe_kconv_jit(root: str, cubin_dir: str):
+    """Fast (~25 ms) toolchain probe via ctypes; falls back to legacy XLA probe on older .so."""
+    import ctypes
+    from ffi.common import ffi_loader
+    lib = ffi_loader.get_lib("CUDA")
+    fn = getattr(lib, "lrx_kconv_probe_toolchain", None)
+    if fn is None:
+        return _probe_kconv_jit_legacy(root, cubin_dir)
+    dev_obj = jax.config.jax_default_device or jax.local_devices()[0]
+    dev_id = int(getattr(dev_obj, "local_hardware_id", 0) or 0)
+    fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
+    fn.restype = ctypes.c_int
+    err_buf = ctypes.create_string_buffer(2048)
+    rc = fn(dev_id, root.encode(), err_buf, ctypes.sizeof(err_buf))
+    if rc != 0:
+        raise RuntimeError(err_buf.value.decode("utf-8", errors="replace") or f"probe failed (rc={rc})")
+    return None
 
 
 _FFI_FILE_SHA256_CACHE: dict[tuple[str, int, int], str] = {}
@@ -1179,7 +1199,9 @@ def _probe_kconv_compile(mesh: Mesh) -> None:
         return
     try:
         with jax.default_device(dev):
-            jax.block_until_ready(_probe_kconv_jit(mathdx_root(), cubin_dir))
+            res = _probe_kconv_jit(mathdx_root(), cubin_dir)
+            if res is not None:
+                jax.block_until_ready(res)
     except Exception as e:  # noqa: BLE001
         from importlib import metadata
         try:
@@ -1249,15 +1271,83 @@ def _prewarm_mathdx(mesh: Mesh, kind: str, *ints: int) -> None:
     try:
         from ffi.common import ffi_loader
         lib = ffi_loader.get_lib("CUDA")
-        sym = "lrx_kconv_prewarm_plane" if kind == "plane" else "lrx_kconv_prewarm_grid"
+        if kind == "plane":
+            sym, call_ints = "lrx_kconv_prewarm_plane", ints
+        elif kind == "run":
+            sym, call_ints = "lrx_kconv_prewarm_run", ints
+        elif len(ints) == 6 and hasattr(lib, "lrx_kconv_prewarm_run"):
+            mode, nkx, nky, nkz, ns, pair_variant = ints
+            chi_flags = (4 | 8) | (16 if int(mode) == 6 else 0)
+            sym, call_ints = "lrx_kconv_prewarm_run", (nkx, nky, nkz, ns, pair_variant, chi_flags)
+        else:
+            sym, call_ints = "lrx_kconv_prewarm_grid", ints[:5]
         fn = getattr(lib, sym, None)
         if fn is None:
             return
-        dev = int(getattr(_local_mesh_dev(mesh), "local_hardware_id", 0))
+        dev = int(getattr(_local_mesh_dev(mesh), "local_hardware_id", 0) or 0)
         common = _mathdx_common()
-        fn.argtypes = [ctypes.c_int] * (1 + len(ints)) + [ctypes.c_char_p, ctypes.c_char_p]
+        fn.argtypes = [ctypes.c_int] * (1 + len(call_ints)) + [ctypes.c_char_p, ctypes.c_char_p]
         fn.restype = None
-        fn(dev, *(int(v) for v in ints), common["mathdx_root"].encode(), common["cubin_dir"].encode())
+        fn(dev, *(int(v) for v in call_ints), common["mathdx_root"].encode(), common["cubin_dir"].encode())
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def prewarm_gw_kgrid(
+    mesh: Mesh,
+    kgrid,
+    ns: int,
+    *,
+    pair_variant: int,
+    minimax: bool = False,
+    tangential: bool = False,
+    include_m7: bool = True,
+) -> None:
+    """Best-effort background NVRTC precompile of GWJAX kconv cubins at WFN open (CUDA-only)."""
+    try:
+        kg = tuple(int(v) for v in kgrid)
+        if len(kg) != 3 or min(kg) < 1 or max(kg) > KCONV_AXIS_MAX or math.prod(kg) <= 2:
+            return
+        if kconv_backend(mesh, kg) != "mathdx":
+            return
+        chi_flags = (
+            ((1 | 2) if minimax else 0)
+            | (4 if tangential else 0)
+            | (8 if include_m7 else 0)
+        )
+        _prewarm_mathdx(mesh, "run", *kg, int(ns), int(pair_variant), int(chi_flags))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def prewarm_fourier_pair(mesh, n1: int, k1: int, n2: int, k2: int) -> None:
+    """Best-effort background NVRTC precompile of a LocalFourierPlan cuBLASDx pair (CUDA-only)."""
+    import ctypes
+    try:
+        from ffi.common import ffi_loader
+        from ffi.gate import device_vendor, mesh_ffi_platform
+        if mesh is not None:
+            if mesh_ffi_platform(mesh) != "CUDA":
+                return
+        elif device_vendor(jax.devices()[0]) != "nvidia":
+            return
+        attrs = pair_build_attrs()
+        root, cdir = attrs.get("mathdx_root", ""), attrs.get("cubin_dir", "")
+        if not root or not cdir:
+            return
+        stage_nvrtc_headers()
+        lib = ffi_loader.get_lib("CUDA")
+        fn = getattr(lib, "lrx_fourier_plan_prewarm_pair", None)
+        if fn is None:
+            return
+        dev_obj = _local_mesh_dev(mesh) if mesh is not None else jax.local_devices()[0]
+        dev = int(getattr(dev_obj, "local_hardware_id", 0) or 0)
+        fn.argtypes = [
+            ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+            ctypes.c_char_p, ctypes.c_char_p,
+        ]
+        fn.restype = None
+        fn(dev, int(n1), int(k1), int(n2), int(k2), root.encode(), cdir.encode())
     except Exception:  # noqa: BLE001
         pass
 
@@ -1699,7 +1789,9 @@ def make_fused_conv_kparent(mesh, kgrid, ns, trailing_shape, *,
                                q_sel=q_static, stacked=stacked)
     if backend == "mathdx":
         _require_target(KCONV_PARENT_TARGET, "CUDA")
-        _prewarm_mathdx(mesh, "grid", 1, *kg, ns)
+        pair_variant = (int(close_conj) | (2 if equal_windows else 0)
+                        | ((n_vtx - 1) << 2) | (16 if (q_static is not None or close_conj) else 0))
+        _prewarm_mathdx(mesh, "grid", 1, *kg, ns, pair_variant)
         cm = int(bool(centroid_major)) | (2 if close_conj else 0) | (4 if equal_windows else 0)
         attrs = _pair_ffi_attrs(kg, scale, pl_all, phl_all, pr_all, phr_all, _mathdx_common(),
                                 centroid_major=np.int64(cm))
@@ -1797,7 +1889,9 @@ def make_fused_conv_kplane(mesh, kgrid, ns, *, perm_l=None, phase_l=None, perm_r
     native_target = None
     if backend == "mathdx":
         _require_target(KCONV_PLANE_TARGET, "CUDA")
-        _prewarm_mathdx(mesh, "grid", 6, *kg, ns)
+        pair_variant = (int(close_conj) | (2 if equal_windows else 0)
+                        | ((n_vtx - 1) << 2) | (16 if (q_static is not None or close_conj) else 0))
+        _prewarm_mathdx(mesh, "grid", 6, *kg, ns, pair_variant)
         native_target, build_attrs = KCONV_PLANE_TARGET, _mathdx_common()
     elif not close_conj and not equal_windows and q_static is None and not stacked:
         target = rocm_plane_target(mesh, kgrid, ns)

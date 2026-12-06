@@ -8,14 +8,17 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <ctime>
+#include <deque>
 #include <fstream>
 #include <map>
 #include <mutex>
 #include <random>
 #include <sstream>
 #include <thread>
+#include <unordered_set>
 
 #include <dirent.h>
 #include <dlfcn.h>
@@ -692,6 +695,75 @@ bool try_precompile(const Program& p, const std::string& cache_dir, const std::s
     std::string where, err;
     if (!compile_with_stage(p, &image, &where, &err)) return false;
     return disk_store(cache_dir, cache_path, key_hex, image);
+}
+
+namespace {
+class PrewarmPool {
+  public:
+    static PrewarmPool& instance() {
+        static PrewarmPool pool;
+        return pool;
+    }
+    void enqueue(PrewarmTask task, bool urgent = false) {
+        if (task.path.empty() || task.dir.empty() || exists(task.path)) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (stop_ || !seen_.insert(task.path).second) return;
+        if (workers_.empty()) {
+            for (int i = 0; i < 2; ++i) workers_.emplace_back([this] { run(); });
+        }
+        if (urgent) queue_.push_front(std::move(task));
+        else queue_.push_back(std::move(task));
+        cv_.notify_one();
+    }
+    void drain() {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_done_.wait(lk, [this] { return queue_.empty() && active_ == 0; });
+    }
+    ~PrewarmPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            queue_.clear();
+        }
+        cv_.notify_all();
+        for (auto& w : workers_) if (w.joinable()) w.join();
+    }
+  private:
+    void run() {
+        while (true) {
+            PrewarmTask task;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [this] { return stop_ || !queue_.empty(); });
+                if (stop_) return;
+                task = std::move(queue_.front());
+                queue_.pop_front();
+                ++active_;
+            }
+            try_precompile(task.prog, task.dir, task.path, task.key_hex);
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                --active_;
+                if (queue_.empty() && active_ == 0) cv_done_.notify_all();
+            }
+        }
+    }
+    std::mutex mu_;
+    std::condition_variable cv_, cv_done_;
+    std::deque<PrewarmTask> queue_;
+    std::unordered_set<std::string> seen_;
+    std::vector<std::thread> workers_;
+    int active_ = 0;
+    bool stop_ = false;
+};
+}  // namespace
+
+void prewarm_enqueue(PrewarmTask task, bool urgent) {
+    PrewarmPool::instance().enqueue(std::move(task), urgent);
+}
+
+void prewarm_drain() {
+    PrewarmPool::instance().drain();
 }
 
 bool build(const Program& p, const std::string& cache_dir, const std::string& cache_path,

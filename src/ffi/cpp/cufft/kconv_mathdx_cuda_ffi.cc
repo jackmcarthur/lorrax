@@ -21,10 +21,8 @@
 
 #include <algorithm>
 #include <array>
-#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
-#include <deque>
 #include <initializer_list>
 #include <map>
 #include <optional>
@@ -32,9 +30,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <tuple>
-#include <unordered_set>
 #include <vector>
 #include <unistd.h>
 
@@ -103,8 +99,10 @@ using lorrax_ffi::kconv_abi::PlaneGather;
 //  2026-09-06 conv_kparent contract.
 // ---------------------------------------------------------------------------
 static const char* kSrc = R"__lrx__(
+#if !(LRX_MODE == 1 && LRX_M1_REG)
 #include <cufftdx.hpp>
 #include "lrx_async_gather.cuh"
+#endif
 
 // LRX_F32: modes 2-5 also serve complex64 tiles (the fp32-GMRES BSE arm).
 #if LRX_F32
@@ -4981,32 +4979,38 @@ static bool prepare_program(const DevProps& dp, int mode, int nkx, int nky, int 
               "family has no out-of-core arm)";
         return bad("residency", os.str(), ffi::ErrorCode::kInvalidArgument);
     }
-    std::string why;
-    const std::string cuda_inc = toolkit_include(&why);
-    if (cuda_inc.empty()) return bad("CUDA toolkit headers for NVRTC", why);
+    std::string cuda_inc;
     const std::string root(mathdx_root);
-    const std::string inc = root + "/include";
-    if (!exists(inc + "/cufftdx.hpp"))
-        return bad("GATE mathdx-headers",
-                   "got no cufftdx.hpp under " + inc + "; want the nvidia-mathdx wheel; fix: "
-                   "pip install nvidia-mathdx", ffi::ErrorCode::kFailedPrecondition);
+    if (!m1_reg) {
+        std::string why;
+        cuda_inc = toolkit_include(&why);
+        if (cuda_inc.empty()) return bad("CUDA toolkit headers for NVRTC", why);
+        const std::string inc = root + "/include";
+        if (!exists(inc + "/cufftdx.hpp"))
+            return bad("GATE mathdx-headers",
+                       "got no cufftdx.hpp under " + inc + "; want the nvidia-mathdx wheel; fix: "
+                       "pip install nvidia-mathdx", ffi::ErrorCode::kFailedPrecondition);
+    }
     // Options that decide the cubin.  CUFFTDX_DISABLE_CUTLASS_DEPENDENCY skips unused CUTLASS/CuTe
     // headers; omitting --generate-line-info keeps SASS identical while cutting cubin size ~4x
-    // (8 MB -> 2 MB) and NVRTC wall time ~11%.
+    // (8 MB -> 2 MB) and NVRTC wall time ~11%.  Headerless m1reg skips cuFFTDx & external -I paths.
     std::vector<std::string> defs = {
         "--std=c++17", "--device-as-default-execution-space",
-        "-DCUFFTDX_DISABLE_CUTLASS_DEPENDENCY",
+    };
+    if (!m1_reg) defs.push_back("-DCUFFTDX_DISABLE_CUTLASS_DEPENDENCY");
+    defs.insert(defs.end(), {
         "--gpu-architecture=sm_" + std::to_string(cc_major) + std::to_string(cc_minor),
         "-DLRX_MODE=" + std::to_string(mode), "-DLRX_NX=" + std::to_string(nkx),
         "-DLRX_NY=" + std::to_string(nky), "-DLRX_NZ=" + std::to_string(nkz),
         "-DLRX_NS=" + std::to_string(mode == 10 ? plane_c1 : ns), "-DLRX_NSR=" + std::to_string(nsr),
         "-DLRX_RB=" + std::to_string(mode == 10 ? plane_minb : rb),
         "-DLRX_F32=" + std::string(f32 ? "1" : "0"),
-        "-DLRX_SM=" + std::to_string(cc_major * 100 + cc_minor * 10)};
+        "-DLRX_SM=" + std::to_string(cc_major * 100 + cc_minor * 10)});
     if (mode == 1) {
         defs.push_back("-DLRX_M1_STAGE=" + std::to_string(m1_stage));
         if (m1_reg) {
             defs.push_back("-DLRX_M1_REG=1");
+            defs.push_back("-DLRX_M1_NO_CUFFTDX=1");
             defs.push_back("-DLRX_M1_THREADS=" + std::to_string(m1_reg_threads));
             defs.push_back("-DLRX_M1_HWP=" + std::to_string(m1_hwp));
             defs.push_back("-DLRX_M1_ASPLIT=" + std::to_string(m1_asplit));
@@ -5093,13 +5097,13 @@ static bool prepare_program(const DevProps& dp, int mode, int nkx, int nky, int 
     rtc::Program& prog = out->prog;
     prog.src = mode == 10 ? kPlaneSrc : kSrc;
     prog.name = "lrx_kconv_mathdx.cu";
-    if (std::string_view(prog.src).find(ag::kHeaderName) != std::string_view::npos)
+    if (!m1_reg && std::string_view(prog.src).find(ag::kHeaderName) != std::string_view::npos)
         prog.headers = {{ag::kHeaderName, ag::kHeaderSrc}};
     prog.headers.push_back({kconv_abi_src::kHeaderName, kconv_abi_src::kHeaderSrc});
     if (mode == 7 || mode == 8 || mode == 11 || kbox_rows || m1_reg)
         prog.headers.push_back({kbox::kHeaderName, kbox::kHeaderSrc});
     prog.defs = std::move(defs);
-    rtc::mathdx_toolchain(root, cuda_inc, "cufftdx", &prog);
+    if (!m1_reg) rtc::mathdx_toolchain(root, cuda_inc, "cufftdx", &prog);
     prog.kernel = "lrx_kconv";
     if (mode == 7 && m7_arm == 1) prog.entries = {"lrx_kconv_mid", "lrx_kconv_pass"};
     if (mode == 7 && m7_arm == 2) prog.entries = {"lrx_kconv_col"};
@@ -5158,71 +5162,12 @@ static bool prepare_program(const DevProps& dp, int mode, int nkx, int nky, int 
     return true;
 }
 
-// Background NVRTC disk-cache pre-warming pool: pure CPU compilation via rtc::try_precompile
-// (never touches CUDA driver state or g_mu), coordinated across ranks via atomic .lock files,
-// with deterministic RAII shutdown so worker threads never outlive static globals.
-struct PrewarmTask {
-    rtc::Program prog;
-    std::string dir, path, key_hex;
-};
-class PrewarmPool {
-  public:
-    static PrewarmPool& instance() {
-        static PrewarmPool pool;
-        return pool;
-    }
-    void enqueue(PrewarmTask task, bool urgent = false) {
-        if (task.path.empty() || task.dir.empty() || rtc::exists(task.path)) return;
-        std::lock_guard<std::mutex> lk(mu_);
-        if (stop_ || !seen_.insert(task.path).second) return;
-        if (workers_.empty()) {
-            for (int i = 0; i < 3; ++i) workers_.emplace_back([this] { run(); });
-        }
-        if (urgent) queue_.push_front(std::move(task));
-        else queue_.push_back(std::move(task));
-        cv_.notify_one();
-    }
-    void drain() {
-        std::unique_lock<std::mutex> lk(mu_);
-        cv_done_.wait(lk, [this] { return queue_.empty() && active_ == 0; });
-    }
-    ~PrewarmPool() {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            stop_ = true;
-            queue_.clear();
-        }
-        cv_.notify_all();
-        for (auto& w : workers_) if (w.joinable()) w.join();
-    }
-  private:
-    void run() {
-        while (true) {
-            PrewarmTask task;
-            {
-                std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait(lk, [this] { return stop_ || !queue_.empty(); });
-                if (stop_) return;
-                task = std::move(queue_.front());
-                queue_.pop_front();
-                ++active_;
-            }
-            rtc::try_precompile(task.prog, task.dir, task.path, task.key_hex);
-            {
-                std::lock_guard<std::mutex> lk(mu_);
-                --active_;
-                if (queue_.empty() && active_ == 0) cv_done_.notify_all();
-            }
-        }
-    }
-    std::mutex mu_;
-    std::condition_variable cv_, cv_done_;
-    std::deque<PrewarmTask> queue_;
-    std::unordered_set<std::string> seen_;
-    std::vector<std::thread> workers_;
-    int active_ = 0;
-    bool stop_ = false;
-};
+static constexpr int kPrewarmChiM11fWhole = 1 << 0;  // m11f whole-tile v=1 + mode=3
+static constexpr int kPrewarmChiM11fLive  = 1 << 1;  // m11f live v=1|kLiveBit + mode=3
+static constexpr int kPrewarmChiM11q      = 1 << 2;  // m11q v=4 & 4|kLiveBit
+static constexpr int kPrewarmM7ScalarW    = 1 << 3;  // mode=7 scalar W
+static constexpr int kPrewarmTriggerMode6 = 1 << 4;  // internal: trigger_mode=6 (make_fused_conv_kplane)
+static constexpr int kPrewarmChiDefault   = kPrewarmChiM11q | kPrewarmM7ScalarW;
 
 static void enqueue_one(const DevProps& dp, int mode, int nkx, int nky, int nkz, int ns, int nsr,
                         int variant, std::string_view mathdx_root, std::string_view cubin_dir,
@@ -5231,38 +5176,116 @@ static void enqueue_one(const DevProps& dp, int mode, int nkx, int nky, int nkz,
     if (!prepare_program(dp, mode, nkx, nky, nkz, ns, nsr, false, variant, mathdx_root, cubin_dir, &prep))
         return;
     if (!prep.path.empty() && !rtc::exists(prep.path))
-        PrewarmPool::instance().enqueue(PrewarmTask{std::move(prep.prog), std::move(prep.dir),
-                                                    std::move(prep.path), std::move(prep.key_hex)},
-                                        urgent);
+        rtc::prewarm_enqueue(rtc::PrewarmTask{std::move(prep.prog), std::move(prep.dir),
+                                              std::move(prep.path), std::move(prep.key_hex)},
+                             urgent);
 }
 
-// Precompile the sibling GWJAX cubins for (kgrid, ns) in parallel across background threads & peer ranks.
-// The immediate trigger mode starts first (unrotated, urgent) so it never queues behind later stages;
-// the remaining siblings rotate by PID so 4 ranks claim distinct cubins simultaneously with zero duplicates.
+// Precompile the sibling GWJAX cubins for (kgrid, ns, pair_variant, chi_flags) in parallel across
+// background threads & peer ranks.  The immediate trigger mode starts first (unrotated, urgent);
+// the remaining siblings rotate by PID so 4 ranks claim distinct cubins simultaneously.
 static void enqueue_siblings(const DevProps& dp, int trigger_mode, bool include_trigger,
-                             int nkx, int nky, int nkz, int ns,
+                             int nkx, int nky, int nkz, int ns, int pair_variant, int chi_flags,
                              std::string_view mathdx_root, std::string_view cubin_dir) {
     if (cubin_dir.empty() || nkx * nky * nkz <= 2 || ns < 1 || ns > 4) return;
     if (include_trigger && (trigger_mode == 1 || trigger_mode == 6))
-        enqueue_one(dp, trigger_mode, nkx, nky, nkz, ns, ns, 0, mathdx_root, cubin_dir, /*urgent=*/true);
+        enqueue_one(dp, trigger_mode, nkx, nky, nkz, ns, ns, pair_variant, mathdx_root, cubin_dir, /*urgent=*/true);
     struct Spec { int mode, ns, nsr, variant; };
     std::vector<Spec> specs;
-    if (trigger_mode != 6) specs.push_back({6, ns, ns, 0});
-    // Mode 11: universal m11q (variant=4) across all ns in {1,2,4} and both single/split arms;
-    // GWJAX bank.dispatch.direct always passes a padded window `live` operand (kLiveBit).
-    const int v11 = 4 | kLiveBit;
-    specs.push_back({11, ns, ns, v11});
-    // Mode 7 fused with Mode 9 scalar W unfold (kM7WBit; m7f kKfBit when ns<=2 and single-arm fits).
-    const long long rs7 = (static_cast<long long>(nkx) * nky * (nkz | 1) | 1) * 16;
-    const int grp7 = ns * ns + 1;
-    const bool m7_single = grp7 * rs7 <= dp.smem_optin;
-    specs.push_back({7, ns, ns, kM7WBit | ((ns <= 2 && m7_single) ? kKfBit : 0)});
+    if (trigger_mode != 6) specs.push_back({6, ns, ns, pair_variant});
+    if (chi_flags & kPrewarmChiM11fWhole) specs.push_back({11, ns, ns, 1});
+    if (chi_flags & kPrewarmChiM11fLive)  specs.push_back({11, ns, ns, 1 | kLiveBit});
+    if (chi_flags & (kPrewarmChiM11fWhole | kPrewarmChiM11fLive)) specs.push_back({3, 1, 1, 0});
+    if (chi_flags & kPrewarmChiM11q) {
+        specs.push_back({11, ns, ns, 4});
+        specs.push_back({11, ns, ns, 4 | kLiveBit});
+    }
+    if (chi_flags & kPrewarmM7ScalarW) {
+        // Mode 7 fused with Mode 9 scalar W unfold (kM7WBit; m7f kKfBit when ns<=2 and single-arm fits).
+        const long long rs7 = (static_cast<long long>(nkx) * nky * (nkz | 1) | 1) * 16;
+        const int grp7 = ns * ns + 1;
+        const bool m7_single = grp7 * rs7 <= dp.smem_optin;
+        specs.push_back({7, ns, ns, kM7WBit | ((ns <= 2 && m7_single) ? kKfBit : 0)});
+    }
     if (specs.empty()) return;
     const size_t rot = static_cast<size_t>(getpid()) % specs.size();
     for (size_t i = 0; i < specs.size(); ++i) {
         const auto& s = specs[(i + rot) % specs.size()];
         enqueue_one(dp, s.mode, nkx, nky, nkz, s.ns, s.nsr, s.variant, mathdx_root, cubin_dir);
     }
+}
+
+static bool has_int_token(std::string_view text, int val) {
+    const std::string needle = std::to_string(val);
+    auto is_id = [](unsigned char c) {
+        return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+               (c >= 'a' && c <= 'z') || c == '_';
+    };
+    auto is_digit = [](unsigned char c) { return c >= '0' && c <= '9'; };
+    for (size_t pos = text.find(needle); pos != std::string_view::npos;
+         pos = text.find(needle, pos + 1)) {
+        const bool left_ok = (pos == 0) || !is_id(static_cast<unsigned char>(text[pos - 1]));
+        const size_t end = pos + needle.size();
+        const bool right_ok = (end == text.size()) ||
+            (!is_digit(static_cast<unsigned char>(text[end])) && text[end] != '_');
+        if (left_ok && right_ok) return true;
+    }
+    return false;
+}
+
+static int probe_toolchain(int dev, const char* mathdx_root, char* err_buf, int err_cap) {
+    auto set_err = [&](const std::string& msg) -> int {
+        if (err_buf && err_cap > 0) std::snprintf(err_buf, static_cast<size_t>(err_cap), "%s", msg.c_str());
+        return 1;
+    };
+    if (!mathdx_root || !*mathdx_root) return set_err("empty mathdx_root");
+    DevProps dp{};
+    std::string why;
+    if (!get_dev_props(dev, &dp, &why)) return set_err("device attributes: " + why);
+    const int sm = dp.cc_major * 100 + dp.cc_minor * 10;
+    if (sm < 800) {
+        return set_err("device compute capability sm_" + std::to_string(dp.cc_major) +
+                       std::to_string(dp.cc_minor) + " < sm_80");
+    }
+    const DriverApi& api = driver_api();
+    if (!api.ok) return set_err("driver-api resolve: " + api.err);
+    const std::string cuda_inc = toolkit_include(&why);
+    if (cuda_inc.empty()) return set_err("CUDA toolkit headers for NVRTC: " + why);
+    const std::string inc = std::string(mathdx_root) + "/include";
+    if (!exists(inc + "/cufftdx.hpp")) return set_err("missing cufftdx.hpp under " + inc);
+    // Static SM support check in mathdx headers (tolerant fallback if header layout varies).
+    for (const char* rel : {"/cufftdx/operators/sm.hpp", "/commondx/operators/sm.hpp",
+                            "/cufftdx/detail/cufftdx_sm.hpp", "/commondx/detail/sm.hpp",
+                            "/cufftdx/traits/detail/description_traits.hpp"}) {
+        const std::string p = inc + rel;
+        if (!exists(p)) continue;
+        const std::string txt = rtc::read_file(p);
+        if (has_int_token(txt, 800) && has_int_token(txt, 860) && has_int_token(txt, 900) &&
+            !has_int_token(txt, sm)) {
+            return set_err("cuFFTDx header " + p + " does not list sm_" +
+                           std::to_string(dp.cc_major) + std::to_string(dp.cc_minor) +
+                           " (" + std::to_string(sm) + ")");
+        }
+    }
+    CUcontext ctx = nullptr;
+    CUresult cr = api.CtxGetCurrent(&ctx);
+    if (cr != CUDA_SUCCESS || ctx == nullptr) {
+        cudaError_t ce = cudaSetDevice(dev);
+        if (ce != cudaSuccess) return set_err(std::string("cudaSetDevice: ") + cudaGetErrorString(ce));
+        ce = cudaFree(nullptr);
+        if (ce != cudaSuccess) return set_err(std::string("cudaFree(0): ") + cudaGetErrorString(ce));
+        cr = api.CtxGetCurrent(&ctx);
+        if (cr != CUDA_SUCCESS || ctx == nullptr) return set_err("cuCtxGetCurrent: " + err_string(cr));
+    }
+    rtc::Program prog;
+    prog.src = "extern \"C\" __global__ void _lrx_probe(){}\n";
+    prog.name = "lrx_probe.cu";
+    prog.defs = {"--gpu-architecture=sm_" + std::to_string(dp.cc_major) + std::to_string(dp.cc_minor)};
+    prog.kernel = "_lrx_probe";
+    rtc::Image img;
+    std::string where, err;
+    if (!rtc::build(prog, "", "", "", &img, &where, &err)) return set_err(where + ": " + err);
+    return 0;
 }
 
 // nsr: the right endpoint width of mode 9 (0 = ns, every other mode).
@@ -5304,7 +5327,8 @@ static ffi::Error build(int mode, int nkx, int nky, int nkz, int ns, bool f32,
     // compilation of the remaining sibling cubins BEFORE entering rtc::build's lockfile wait so peer
     // ranks compile distinct siblings concurrently instead of sleeping idle on our lock.
     if (!prep.path.empty() && !rtc::exists(prep.path) && (mode == 1 || mode == 6))
-        enqueue_siblings(dp, mode, false, nkx, nky, nkz, ns, mathdx_root, cubin_dir);
+        enqueue_siblings(dp, mode, false, nkx, nky, nkz, ns, prep.variant_clean, kPrewarmChiDefault,
+                         mathdx_root, cubin_dir);
 
     rtc::Image img;
     std::string where, err;
@@ -6441,7 +6465,21 @@ extern "C" void lrx_kconv_prewarm_grid(int dev, int mode, int nkx, int nky, int 
     lorrax_ffi::kconv_mathdx::DevProps dp{};
     std::string why;
     if (!lorrax_ffi::kconv_mathdx::get_dev_props(dev, &dp, &why)) return;
-    lorrax_ffi::kconv_mathdx::enqueue_siblings(dp, mode, true, nkx, nky, nkz, ns, mathdx_root, cubin_dir);
+    lorrax_ffi::kconv_mathdx::enqueue_siblings(dp, mode, true, nkx, nky, nkz, ns, 0,
+                                               lorrax_ffi::kconv_mathdx::kPrewarmChiDefault,
+                                               mathdx_root, cubin_dir);
+}
+
+extern "C" void lrx_kconv_prewarm_run(int dev, int nkx, int nky, int nkz, int ns,
+                                      int pair_variant, int chi_flags,
+                                      const char* mathdx_root, const char* cubin_dir) {
+    if (!mathdx_root || !cubin_dir || !*mathdx_root || !*cubin_dir) return;
+    lorrax_ffi::kconv_mathdx::DevProps dp{};
+    std::string why;
+    if (!lorrax_ffi::kconv_mathdx::get_dev_props(dev, &dp, &why)) return;
+    const int trigger_mode = (chi_flags & lorrax_ffi::kconv_mathdx::kPrewarmTriggerMode6) ? 6 : 1;
+    lorrax_ffi::kconv_mathdx::enqueue_siblings(dp, trigger_mode, true, nkx, nky, nkz, ns,
+                                               pair_variant, chi_flags, mathdx_root, cubin_dir);
 }
 
 extern "C" void lrx_kconv_prewarm_plane(int dev, int nb, int nc, int b1, int c1, int rows,
@@ -6456,7 +6494,11 @@ extern "C" void lrx_kconv_prewarm_plane(int dev, int nb, int nc, int b1, int c1,
 }
 
 extern "C" void lrx_kconv_prewarm_drain() {
-    lorrax_ffi::kconv_mathdx::PrewarmPool::instance().drain();
+    lorrax_ffi::rtc::prewarm_drain();
+}
+
+extern "C" int lrx_kconv_probe_toolchain(int dev, const char* mathdx_root, char* err_buf, int err_cap) {
+    return lorrax_ffi::kconv_mathdx::probe_toolchain(dev, mathdx_root, err_buf, err_cap);
 }
 
 #define LRX_KCONV_GRID_ATTRS \

@@ -122,7 +122,7 @@ inline bool warp_fft3d_eligible(int nx, int ny, int nz) {
 #if defined(__CUDACC__) || defined(__CUDACC_RTC__) || defined(__HIPCC_RTC__)
 namespace lrx_kbox {
 
-#if LRX_KBOX_DIRECT_DFT
+#if LRX_KBOX_DIRECT_DFT || defined(LRX_M1_NO_CUFFTDX)
 enum class fft_direction { forward, inverse };
 #else
 using fft_direction = cufftdx::fft_direction;
@@ -526,6 +526,76 @@ __device__ __forceinline__ void line_fft(C* p, int stride) {
         dft::line_reg<N>(v, sg);
 #pragma unroll
         for (int e = 0; e < N; ++e) { p[e * stride].x = v[e].x; p[e * stride].y = v[e].y; }
+    }
+}
+#elif defined(LRX_M1_NO_CUFFTDX)
+// Headerless exact pow2 radix-2/4/8 line FFT for WarpFft3D (no <cufftdx.hpp>):
+// forward exp(-2*pi*i*j*k/N), inverse exp(+2*pi*i*j*k/N), matching dft::fft_pow2.
+template <int N, fft_direction Dir, class C>
+__device__ __forceinline__ void pow2_line_fft(C* v) {
+    static_assert(N == 1 || N == 2 || N == 4 || N == 8, "pow2_line_fft supports N in {1, 2, 4, 8}");
+    if constexpr (N <= 1) {
+        (void)v;
+    } else if constexpr (N == 2) {
+        const C a = v[0], b = v[1];
+        v[0] = C{a.x + b.x, a.y + b.y};
+        v[1] = C{a.x - b.x, a.y - b.y};
+    } else if constexpr (N == 4) {
+        const C a0{v[0].x + v[2].x, v[0].y + v[2].y};
+        const C a1{v[0].x - v[2].x, v[0].y - v[2].y};
+        const C b0{v[1].x + v[3].x, v[1].y + v[3].y};
+        const C b1{v[1].x - v[3].x, v[1].y - v[3].y};
+        v[0] = C{a0.x + b0.x, a0.y + b0.y};
+        v[2] = C{a0.x - b0.x, a0.y - b0.y};
+        if constexpr (Dir == fft_direction::forward) {
+            v[1] = C{a1.x + b1.y, a1.y - b1.x};
+            v[3] = C{a1.x - b1.y, a1.y + b1.x};
+        } else {
+            v[1] = C{a1.x - b1.y, a1.y + b1.x};
+            v[3] = C{a1.x + b1.y, a1.y - b1.x};
+        }
+    } else {
+        using R = decltype(C::x);
+        C ev[4] = {v[0], v[2], v[4], v[6]};
+        C od[4] = {v[1], v[3], v[5], v[7]};
+        pow2_line_fft<4, Dir>(ev);
+        pow2_line_fft<4, Dir>(od);
+        constexpr R c = R(0.70710678118654752440);
+        C t1, t2, t3;
+        if constexpr (Dir == fft_direction::forward) {
+            t1 = C{c * (od[1].x + od[1].y), c * (od[1].y - od[1].x)};
+            t2 = C{od[2].y, -od[2].x};
+            t3 = C{c * (od[3].y - od[3].x), c * (-od[3].y - od[3].x)};
+        } else {
+            t1 = C{c * (od[1].x - od[1].y), c * (od[1].y + od[1].x)};
+            t2 = C{-od[2].y, od[2].x};
+            t3 = C{c * (-od[3].x - od[3].y), c * (od[3].x - od[3].y)};
+        }
+        v[0] = C{ev[0].x + od[0].x, ev[0].y + od[0].y};
+        v[4] = C{ev[0].x - od[0].x, ev[0].y - od[0].y};
+        v[1] = C{ev[1].x + t1.x, ev[1].y + t1.y};
+        v[5] = C{ev[1].x - t1.x, ev[1].y - t1.y};
+        v[2] = C{ev[2].x + t2.x, ev[2].y + t2.y};
+        v[6] = C{ev[2].x - t2.x, ev[2].y - t2.y};
+        v[3] = C{ev[3].x + t3.x, ev[3].y + t3.y};
+        v[7] = C{ev[3].x - t3.x, ev[3].y - t3.y};
+    }
+}
+
+template <int N, int Arch, fft_direction Dir, class C>
+__device__ __forceinline__ void line_fft(C* p, int stride) {
+    if constexpr (N <= 1) {
+        (void)p;
+        (void)stride;
+    } else if (stride == 1) {
+        pow2_line_fft<N, Dir>(p);
+    } else {
+        C v[N];
+#pragma unroll
+        for (int e = 0; e < N; ++e) v[e] = p[e * stride];
+        pow2_line_fft<N, Dir>(v);
+#pragma unroll
+        for (int e = 0; e < N; ++e) p[e * stride] = v[e];
     }
 }
 #else
@@ -1246,7 +1316,13 @@ struct WarpFft3D {
     __device__ __forceinline__ static void run_axis(C (&r)[E_REG]) {
         if constexpr (N > 1) {
 #pragma unroll
-            for (int g = 0; g < E_REG; g += N) line_fft<N, Arch, Dir>(r + g, 1);
+            for (int g = 0; g < E_REG; g += N) {
+#if defined(LRX_M1_NO_CUFFTDX)
+                pow2_line_fft<N, Dir>(r + g);
+#else
+                line_fft<N, Arch, Dir>(r + g, 1);
+#endif
+            }
         }
     }
 

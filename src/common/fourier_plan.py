@@ -317,12 +317,32 @@ class LocalFourierPlan:
                 _require_target(target, leg_key)
                 # CUDA: a fused pair is possible with two GEMM axes; its wheel is checked here.
                 self._build[leg_key] = fourier_plan_build_attrs(leg_key, n_gemm=len(gemm))
+                if leg_key == "CUDA" and len(gemm) >= 2 and self._build[leg_key].get("mathdx_root"):
+                    self._prewarm_fourier_pair(mesh)
         fft_stages = self.stages
         self.stages = ([(ax, "gemm", A.shape[1], A.shape[0]) for _, ax, A in pre]
                        + fft_stages
                        + [(ax, "gemm", A.shape[1], A.shape[0]) for _, ax, A in post])
         self._in_extent = {ax: (np.asarray(in_support[ax]).size if ax in in_support else n)
                            for n, ax in zip(extents, axes)}
+
+    def _prewarm_fourier_pair(self, mesh) -> None:
+        """Prewarm the CUDA cuBLASDx fused trailing-pair cubin when the schedule fuses (d-2, d-1)."""
+        d = len(self.axes)
+        if d < 2 or not (all(a < 0 for a in self.axes) or all(a >= 0 for a in self.axes)):
+            return
+        phys = sorted(self.axes)
+        pos = {ax: i for i, ax in enumerate(phys)}
+        order = [pos[ax] if kind == "gemm" else -1
+                 for kind, ax, _ in self._ops if kind in ("gemm", "fft")]
+        for i in range(len(order) - 1):
+            a0, a1 = order[i], order[i + 1]
+            if a0 >= 0 and a1 >= 0 and {a0, a1} == {d - 2, d - 1}:
+                _, i1, o1, _, _ = self._axis[phys[d - 2]]
+                _, i2, o2, _, _ = self._axis[phys[d - 1]]
+                from ffi.fft import prewarm_fourier_pair
+                prewarm_fourier_pair(mesh, o1.size, i1.size, o2.size, i2.size)
+                return
 
     def __call__(self, x, start=None, size=None, *,
                  pre_kvecs=None, post_kvecs=None,
