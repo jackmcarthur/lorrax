@@ -26,15 +26,17 @@ from typing import Tuple
 
 import jax
 import jax.numpy as jnp
-from jax.sharding import Mesh, PartitionSpec as P
+from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from jax import shard_map
+from distrib_la._cyclic import cyclic_to_block, largest_divisor, pad_with_sentinels
 from distrib_la._mesh_ctx import ensure_registered, context_key, validate_mesh
 from distrib_la.resolve import mesh_key as _mesh_key
 
 __all__ = [
     "batched_distributed_eigh",
     "distributed_eigh",
+    "eigh_layout",
     "validate_eigh_mesh",
     "batched_distributed_solve_lu",
 ]
@@ -79,8 +81,35 @@ pseudo-inverse) across meshes — never ``Z`` itself.
 
 _EIGH_TARGET = "lorrax_scalapack_eigh"
 
+# Block-cyclic relabeling (Pi A Pi^T) on square grids via distrib_la._cyclic:
+# keeps ScaLAPACK panels in [64, 128] with zero input movement, eliminating
+# trailing-panel load imbalance and MKL's O(N^2/P) lwork blowup / LP64 overflow.
+_BLOCK_MIN = 64
+_BLOCK_MAX = 128
+
 # jit(shard_map) cache per signature — eager shard_map re-traces per call.
 _JIT_CACHE: dict = {}
+
+
+def eigh_layout(n: int, p: int) -> tuple[int, int]:
+    """``(side, nb)``: solve side and square block for ScaLAPACK eigh on a ``p x p`` grid.
+
+    On ``1 x 1``, ``nb = min(n, _BLOCK_MIN)`` with no padding (``Pi = I``).
+    On ``p x p`` (``p > 1``), tiles up to ``_BLOCK_MAX`` stay one tile per rank;
+    larger tiles use the largest divisor in ``[_BLOCK_MIN, _BLOCK_MAX]``, padding
+    at most ``_BLOCK_MIN - 1`` rows per rank with sentinel eigenvalues when none exists.
+    """
+    local = n // p
+    if p == 1:
+        return n, min(local, _BLOCK_MIN)
+    if local <= _BLOCK_MAX:
+        return n, local
+    block = largest_divisor(local, _BLOCK_MAX)
+    if block >= _BLOCK_MIN:
+        return n, block
+    padded = next(m for m in range(local, local + _BLOCK_MIN)
+                  if largest_divisor(m, _BLOCK_MAX) >= _BLOCK_MIN)
+    return p * padded, largest_divisor(padded, _BLOCK_MAX)
 
 
 def validate_eigh_mesh(mesh: Mesh) -> tuple[int, int]:
@@ -100,13 +129,15 @@ def validate_eigh_mesh(mesh: Mesh) -> tuple[int, int]:
 
 
 def batched_distributed_eigh(
-    A: jax.Array, *, mesh: Mesh,
+    A: jax.Array, *, mesh: Mesh, block_size: int | None = None,
 ) -> Tuple[jax.Array, jax.Array]:
     """Eigendecompose every ``A[q]`` with ScaLAPACK's divide & conquer.
 
     One FFI call for the whole stack (the handler loops q internally,
-    reusing one descriptor and one workspace), so ``Nq`` matrices cost one
-    collective-serialisation round, not ``Nq``.
+    reusing one descriptor and one pooled workspace), so ``Nq`` matrices cost
+    one collective-serialisation round, not ``Nq``.  On square grids, applies
+    zero-movement block-cyclic relabeling (``Pi A Pi^T``, :func:`eigh_layout`)
+    and un-permutes eigenvectors via :func:`distrib_la._cyclic.cyclic_to_block`.
 
     See the module docstring for the sharding contract and the gauge
     warning.
@@ -128,50 +159,72 @@ def batched_distributed_eigh(
     if n % gmax != 0:
         raise ValueError(f"N={n} must be divisible by max(Px,Py)={gmax}.")
 
+    if Px == Py:
+        if block_size is not None:
+            side, g = n, int(block_size)
+            if g < 1 or g > side or (Px > 1 and (side // Px) % g != 0):
+                raise ValueError(
+                    f"scalapack eigh: block_size={g} invalid for tile {side // Px} "
+                    f"on {Px}x{Py} mesh.")
+        else:
+            side, g = eigh_layout(n, Px)
+    else:
+        if block_size is not None:
+            raise ValueError(
+                f"scalapack eigh: explicit block_size={block_size} requires a square mesh, "
+                f"got {Px}x{Py}.")
+        side, g = n, n // gmax
+
     ensure_registered(mesh)
     ctx_key = context_key(mesh)
 
-    g = n // gmax                      # square block (MB_A == NB_A)
-
-    key = ("scalapack_eigh", _mesh_key(mesh), A.dtype, nq, n, g,
+    key = ("scalapack_eigh", _mesh_key(mesh), A.dtype, nq, n, side, g,
            int(ctx_key))
     jit_eigh = _JIT_CACHE.get(key)
     if jit_eigh is None:
-        W_out = jax.ShapeDtypeStruct((nq, n), jnp.float64)
+        W_out = jax.ShapeDtypeStruct((nq, side), jnp.float64)
         # Z comes back as ScaLAPACK col-major local blocks = row-major
-        # bytes of the per-rank block of Zᵀ; assembled at P(None,'y','x')
-        # then locally untransposed (the ELPA eigh's trick).
-        Z_local_T = jax.ShapeDtypeStruct((nq, n // Py, n // Px), A.dtype)
-        attrs = dict(nq=nq, n=n, g=g, ctx_key=int(ctx_key))
+        # bytes of the per-rank block of Zᵀ; un-permute cyclic eigenvalue
+        # columns along 'y' (when relabeled on a square grid) then untranspose.
+        Z_local_T = jax.ShapeDtypeStruct((nq, side // Py, side // Px), A.dtype)
+        attrs = dict(nq=nq, n=side, g=g, ctx_key=int(ctx_key))
+        relabel_cyclic = Px == Py and Py > 1 and g != side // Py
 
         @partial(shard_map, mesh=mesh,
                  in_specs=P(None, "x", "y"),
-                 out_specs=(P(), P(None, "y", "x")),
+                 out_specs=(P(), P(None, "x", "y")),
                  check_vma=False)
         def _call(local_A):
-            # Inner transpose: row-major shard → col-major local block
-            # (same convention as every FFI wrapper).
             local_A_T = jnp.transpose(local_A, (0, 2, 1))
-            return jax.ffi.ffi_call(
+            W, Z_T = jax.ffi.ffi_call(
                 _EIGH_TARGET, (W_out, Z_local_T))(local_A_T, **attrs)
+            if relabel_cyclic:
+                Z_T = jax.vmap(
+                    lambda z: cyclic_to_block(z, n=side, p=Py, mb=g, axis="y")
+                )(Z_T)
+            return W, jnp.transpose(Z_T, (0, 2, 1))
 
-        @partial(shard_map, mesh=mesh,
-                 in_specs=P(None, "y", "x"), out_specs=P(None, "x", "y"),
-                 check_vma=False)
-        def _untranspose(local_Z_T):
-            return jnp.transpose(local_Z_T, (0, 2, 1))
+        if side == n:
+            jit_eigh = jax.jit(_call)
+        else:
+            face = NamedSharding(mesh, P(None, "x", "y"))
 
-        def _eigh(A_):
-            W, Z_T = _call(A_)
-            return W, _untranspose(Z_T)
+            def _padded(a):
+                whole = jax.lax.with_sharding_constraint(
+                    jax.vmap(lambda m: pad_with_sentinels(m, side))(a), face)
+                W, Z = _call(whole)
+                W, Z = W[:, side - n:], Z[:, :n, side - n:]
+                return W, jax.lax.with_sharding_constraint(Z, face)
 
-        jit_eigh = jax.jit(_eigh)
+            jit_eigh = jax.jit(_padded)
         _JIT_CACHE[key] = jit_eigh
 
     return jit_eigh(A)
 
 
-def distributed_eigh(A: jax.Array, *, mesh: Mesh) -> Tuple[jax.Array, jax.Array]:
+def distributed_eigh(
+    A: jax.Array, *, mesh: Mesh, block_size: int | None = None,
+) -> Tuple[jax.Array, jax.Array]:
     """Single-matrix form of :func:`batched_distributed_eigh`.
 
     ``A`` is ``(N, N)`` at ``P('x','y')``; returns ``(W, Z)`` with ``W``
@@ -183,7 +236,7 @@ def distributed_eigh(A: jax.Array, *, mesh: Mesh) -> Tuple[jax.Array, jax.Array]
         raise ValueError(
             f"scalapack distributed_eigh: expected a square matrix, "
             f"got {A.shape}")
-    W, Z = batched_distributed_eigh(A[None], mesh=mesh)
+    W, Z = batched_distributed_eigh(A[None], mesh=mesh, block_size=block_size)
     return W[0], Z[0]
 
 
@@ -290,7 +343,17 @@ def batched_distributed_solve_lu(
     ensure_registered(mesh)
     ctx_key = context_key(mesh)
 
-    g = n // gmax                      # square block (MB_A == NB_A)
+    if Px == Py:
+        local = n // Px
+        if Px == 1:
+            g = min(local, _BLOCK_MIN)
+        elif local > _BLOCK_MAX:
+            d = largest_divisor(local, _BLOCK_MAX)
+            g = d if d >= _BLOCK_MIN else local
+        else:
+            g = local
+    else:
+        g = n // gmax                      # square block (MB_A == NB_A)
     nb_b = nrhs // Py if Py > 1 else nrhs
 
     key = ("scalapack_lu", _mesh_key(mesh), A.dtype,

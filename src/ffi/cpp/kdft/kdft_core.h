@@ -83,6 +83,7 @@ template <int P, int M> struct RaderH {
 // Multiply x by w_N^M = exp(sgn * 2 pi i M / N), folding quarter-turn twiddles to zero muls.
 template <int N, int M>
 __device__ __forceinline__ cplx apply_tw(cplx x, real sgn) {
+    (void)sgn;
     constexpr int m = M % N;
     if constexpr (m == 0) {
         return x;
@@ -116,6 +117,7 @@ template <int N> __device__ __forceinline__ void line_reg(cplx* v, real sgn);
 // quarter- and eighth-turn twiddles folded at compile time.
 template <int R>
 __device__ __forceinline__ void fft_pow2(cplx* u, real sgn) {
+    (void)sgn;
     if constexpr (R == 2) {
         const cplx a = u[0], b = u[1];
         u[0] = cplx{a.x + b.x, a.y + b.y};
@@ -144,6 +146,7 @@ __device__ __forceinline__ void fft_pow2(cplx* u, real sgn) {
 //   any other composite R (LDS stage path): direct sum.
 template <int R>
 __device__ __forceinline__ void bfly(cplx* u, real sgn) {
+    (void)sgn;
     if constexpr (R == 2 || R == 4 || R == 8 || R == 16 || R == 32) {
         fft_pow2<R>(u, sgn);
     } else if constexpr (R == 3) {
@@ -381,6 +384,8 @@ __device__ __forceinline__ void line_dft(cplx* s, const cplx* tw, real sgn) {
     if constexpr (ST < PlanOf<N>::v.n) {
         stage<N, S, PlanOf<N>::v.r[ST], PlanOf<N>::v.p[ST], G, W, NT>(s, tw, sgn);
         line_dft<N, S, G, W, NT, ST + 1>(s, tw, sgn);
+    } else {
+        (void)s; (void)tw; (void)sgn;
     }
 }
 

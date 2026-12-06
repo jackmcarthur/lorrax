@@ -244,7 +244,7 @@ def _batched_call(target, a, driver, tile_bytes):
         (jax.ShapeDtypeStruct(a.shape, a.dtype), jax.ShapeDtypeStruct(a.shape[:-1], real),
          jax.ShapeDtypeStruct(a.shape[:-2], jnp.int32),
          jax.ShapeDtypeStruct((arena,), jnp.uint8)),
-        vmap_method="broadcast_all")(a, lower=np.int64(1), jacobi=np.int64(driver.endswith("j")),
+        vmap_method="sequential")(a, lower=np.int64(1), jacobi=np.int64(driver.endswith("j")),
                                      tile_bytes=np.int64(tile_bytes))
     from lxkit import mark_varying, varying_axes
     axes = tuple(sorted(varying_axes(a)))

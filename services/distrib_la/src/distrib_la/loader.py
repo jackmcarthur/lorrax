@@ -123,6 +123,7 @@ _CUDA_TARGET_SYMBOLS = {
     "lorrax_cusolvermp_batched_potrf":    "CusolverMpBatchedPotrfFfi",
     "lorrax_cusolvermp_batched_potrs":    "CusolverMpBatchedPotrsFfi",
     "lorrax_cusolvermp_batched_solve_lu_factors": "CusolverMpBatchedSolveLuFactorsFfi",
+    "lorrax_cusolvermp_batched_solve_lu_rm": "CusolverMpBatchedSolveLuRowMajorFfi",
 }
 
 # The host variants: the SAME target names registered under platform="cpu"
@@ -323,6 +324,10 @@ def _declare_cusolvermp(lib: ctypes.CDLL) -> None:
 
     lib.lrx_destroy_cusolvermp_context.argtypes = [ctypes.c_int64]
     lib.lrx_destroy_cusolvermp_context.restype = None
+
+    if hasattr(lib, "lrx_cusolvermp_release_workspace"):
+        lib.lrx_cusolvermp_release_workspace.argtypes = []
+        lib.lrx_cusolvermp_release_workspace.restype = None
 
 
 def _declare_ctx_registry(lib: ctypes.CDLL) -> None:

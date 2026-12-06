@@ -47,6 +47,7 @@ __all__ = [
     "distributed_eigh",
     "context_key",
     "get_or_init_context",
+    "release_cusolvermp_workspace",
 ]
 
 # =========================================================================
@@ -177,6 +178,29 @@ def context_key(mesh: Mesh, *, col_major: bool = False) -> int:
     return _CTX_KEYS[key]
 
 
+def release_cusolvermp_workspace() -> bool:
+    """Release persistent cuSOLVERMp device workspaces across cached contexts.
+
+    Synchronizes each live context stream and frees its cached ``d_workspace``
+    (up to 2 GiB/rank outside XLA's pool) so subsequent stages (e.g. Sigma/BSE)
+    reclaim HBM.  Returns ``False`` without loading CUDA when no context is open
+    or the loaded library predates ``lrx_cusolvermp_release_workspace``.
+    """
+    if not _CTX_CACHE and loader.loaded_lib_path("CUDA") is None:
+        return False
+    try:
+        lib = loader.get_lib("CUDA")
+    except Exception:                                          # noqa: BLE001
+        return False
+    fn = getattr(lib, "lrx_cusolvermp_release_workspace", None)
+    if fn is None:
+        return False
+    fn.argtypes = []
+    fn.restype = None
+    fn()
+    return True
+
+
 def _atexit_teardown() -> None:
     # Best-effort.  On abnormal exits (signals, segfaults) this may not
     # run, but the OS reclaims GPU memory when the process dies and the
@@ -234,6 +258,7 @@ _EIGH_TARGET = "lorrax_cusolvermp_eigh"
 _POTRF_TARGET = "lorrax_cusolvermp_batched_potrf"
 _POTRS_TARGET = "lorrax_cusolvermp_batched_potrs"
 _SOLVE_LU_TARGET = "lorrax_cusolvermp_batched_solve_lu_factors"
+_SOLVE_LU_RM_TARGET = "lorrax_cusolvermp_batched_solve_lu_rm"
 
 # jit(shard_map(...)) cache per signature: eager shard_map re-traces per
 # call; wrapping in jax.jit once amortises it.
@@ -968,40 +993,64 @@ def batched_distributed_solve_lu(
     cols, nb_b = rhs_layout(nrhs, Py, mb_a != side // Px)
     mb_b = mb_a
 
+    use_rm = nq > 1 and loader.has_target(_SOLVE_LU_RM_TARGET, "CUDA")
     key = ("solve_lu", _mesh_key(mesh), A.dtype,
-           nq, n, side, nrhs, cols, mb_a, nb_a, mb_b, nb_b, int(ctx_key))
+           nq, n, side, nrhs, cols, mb_a, nb_a, mb_b, nb_b, int(ctx_key), use_rm)
     jit_solve = _JIT_CACHE.get(key)
     if jit_solve is None:
         _announce_lu("solve_lu", mesh, nq, n, side, nrhs, mb_a, nb_a, mb_b, nb_b, cols)
-        X_local_T = jax.ShapeDtypeStruct((nq, cols // Py, side // Px), B.dtype)
-        LU_local_T = jax.ShapeDtypeStruct((nq, side // Py, side // Px), A.dtype)
         attrs = dict(nq=nq, n=side, nrhs=cols,
                      mb_a=mb_a, nb_a=nb_a, mb_b=mb_b, nb_b=nb_b,
                      ctx_key=int(ctx_key))
         live = (n // Px, nrhs // Py)
 
-        @partial(shard_map, mesh=mesh,
-                 in_specs=(P(None, "x", "y"), P(None, "x", "y")),
-                 out_specs=P(None, "x", "y"),
-                 check_vma=False)
-        def _solve(local_A, local_B):
-            # A padded tile carries the identity on its padded diagonal and B
-            # zero rows and columns there (lu_layout), so X's live block is
-            # A's solution and its padded rows are zero.
-            local_A_T = _pad_tile(jnp.transpose(local_A, (0, 2, 1)),
-                                  side // Py, side // Px, eye=True)
-            local_B_T = _pad_tile(jnp.transpose(local_B, (0, 2, 1)),
-                                  cols // Py, side // Px, eye=False)
-            # getrf and getrs work in place: the factors overwrite A and X
-            # overwrites B, both declared, so XLA copies an operand only
-            # while something still reads it.
-            X_T, _ = jax.ffi.ffi_call(
-                _SOLVE_LU_TARGET, (X_local_T, LU_local_T),
-                input_output_aliases={0: 1, 1: 0},
-            )(local_A_T, local_B_T, **attrs)
-            return jnp.transpose(X_T, (0, 2, 1))[:, :live[0], :live[1]]
+        if use_rm:
+            # Per-q in-place transpose inside C++ (reusing ONE tile per q instead of
+            # materializing full-batch A_T/B_T/X_T copies in XLA): cuts Dyson peak HBM.
+            X_local = jax.ShapeDtypeStruct((nq, side // Px, cols // Py), B.dtype)
 
-        jit_solve = jax.jit(_solve, donate_argnums=(0, 1))
+            @partial(shard_map, mesh=mesh,
+                     in_specs=(P(None, "x", "y"), P(None, "x", "y")),
+                     out_specs=P(None, "x", "y"),
+                     check_vma=False)
+            def _solve_rm(local_A, local_B):
+                local_A_p = _pad_tile(local_A, side // Px, side // Py, eye=True)
+                local_B_p = _pad_tile(local_B, side // Px, cols // Py, eye=False)
+                X = jax.ffi.ffi_call(
+                    _SOLVE_LU_RM_TARGET, X_local,
+                    input_output_aliases={1: 0},
+                )(local_A_p, local_B_p, **attrs)
+                if live == (side // Px, cols // Py):
+                    return X
+                return X[:, :live[0], :live[1]]
+
+            jit_solve = jax.jit(_solve_rm, donate_argnums=(1,))
+        else:
+            X_local_T = jax.ShapeDtypeStruct((nq, cols // Py, side // Px), B.dtype)
+            LU_local_T = jax.ShapeDtypeStruct((nq, side // Py, side // Px), A.dtype)
+
+            @partial(shard_map, mesh=mesh,
+                     in_specs=(P(None, "x", "y"), P(None, "x", "y")),
+                     out_specs=P(None, "x", "y"),
+                     check_vma=False)
+            def _solve(local_A, local_B):
+                # A padded tile carries the identity on its padded diagonal and B
+                # zero rows and columns there (lu_layout), so X's live block is
+                # A's solution and its padded rows are zero.
+                local_A_T = _pad_tile(jnp.transpose(local_A, (0, 2, 1)),
+                                      side // Py, side // Px, eye=True)
+                local_B_T = _pad_tile(jnp.transpose(local_B, (0, 2, 1)),
+                                      cols // Py, side // Px, eye=False)
+                # getrf and getrs work in place: the factors overwrite A and X
+                # overwrites B, both declared, so XLA copies an operand only
+                # while something still reads it.
+                X_T, _ = jax.ffi.ffi_call(
+                    _SOLVE_LU_TARGET, (X_local_T, LU_local_T),
+                    input_output_aliases={0: 1, 1: 0},
+                )(local_A_T, local_B_T, **attrs)
+                return jnp.transpose(X_T, (0, 2, 1))[:, :live[0], :live[1]]
+
+            jit_solve = jax.jit(_solve, donate_argnums=(0, 1))
         _JIT_CACHE[key] = jit_solve
 
     return jit_solve(A, B)

@@ -1,6 +1,7 @@
 // batched_potrs_ffi.cc — per-q cuSOLVERMp Cholesky triangular solve on the
 // (Px, Py) grid using shared block-cyclic relabeling and chunked RHS selection.
 
+#include <algorithm>
 #include <complex>
 #include <cstdint>
 #include <cstdio>
@@ -33,8 +34,10 @@ using namespace lorrax_ffi::cusolvermp;
 
 struct PotrsPlan {
     cusolverMpMatrixDescriptor_t descA = nullptr;
-    std::map<int64_t, RhsChunk> chunks;
+    RhsChunkCache rhs_chunks;
     uint64_t* d_agree = nullptr;
+    uint64_t agreed_cap_epoch = 0;
+    uint64_t agreed_cap = 0;
 };
 
 static std::mutex plan_mu;
@@ -111,12 +114,28 @@ static ffi::Error BatchedPotrsImpl(
     }
 
     PotrsPlan* plan = nullptr;
+    const int64_t blk = B_local_cols / std::max<int64_t>(1, nb_b_eff);
+    uint64_t cap = 0, cap_epoch = 0;
+    rhs_chunk_cap_and_epoch(n, mrhs, &cap, &cap_epoch);
     int64_t kc = 1;
     const RhsChunk* chunk = nullptr;
     FFI_RETURN_IF_ERROR(potrs_plan<T>(ctx, n, mrhs, mb_a_eff, nb_a_eff, mb_b_eff, nb_b_eff, &plan));
+    if (blk > 1) {
+        bool cap_hit = false;
+        {
+            std::lock_guard<std::mutex> lock(plan_mu);
+            if (plan->agreed_cap_epoch == cap_epoch) { cap = plan->agreed_cap; cap_hit = true; }
+        }
+        if (!cap_hit) {
+            FFI_RETURN_IF_ERROR(agree(ctx, plan->d_agree, &cap, 1, ncclMin, "cusolvermp potrs"));
+            std::lock_guard<std::mutex> lock(plan_mu);
+            plan->agreed_cap = cap;
+            plan->agreed_cap_epoch = cap_epoch;
+        }
+    }
     FFI_RETURN_IF_ERROR(select_rhs_chunk(
-        ctx, plan_mu, plan->chunks, plan->d_agree, mp::CudaDataTypeOf<T>::value,
-        n, mrhs, mb_b_eff, nb_b_eff, kRhsChunkDefaultCap,
+        ctx, plan_mu, plan->rhs_chunks, plan->d_agree, mp::CudaDataTypeOf<T>::value,
+        n, mrhs, mb_b_eff, nb_b_eff, cap,
         "cusolvermp potrs", "cusolverMpPotrs_bufferSize", "potrs.plan_chunk",
         [&](int64_t chunk_nrhs, cusolverMpMatrixDescriptor_t dB, size_t* d, size_t* h) {
             return mp::PotrsBufferSize<T>(
