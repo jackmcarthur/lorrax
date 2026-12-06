@@ -341,6 +341,41 @@ def trs_project_self_negative_q_rows(operator, q_full_idx, *, kgrid):
 _JIT_CACHE: dict = {}
 
 
+def _mesh_content_key(mesh):
+    return (
+        tuple(mesh.axis_names),
+        tuple(int(d.id) for d in mesh.devices.flat),
+        tuple(int(s) for s in mesh.devices.shape),
+    )
+
+
+def _match_2d_operator_sharding(arr):
+    """Return ``(mesh, ax_x, ax_y)`` if ``arr`` is a concrete 3-D array sharded ``P(None, ax_x, ax_y)``."""
+    import jax
+    from jax.sharding import NamedSharding
+
+    if (not isinstance(arr, jax.Array) or isinstance(arr, jax.core.Tracer)
+            or arr.ndim != 3):
+        return None
+    sh = getattr(arr, "sharding", None)
+    if not isinstance(sh, NamedSharding):
+        return None
+    spec = sh.spec
+    if len(spec) != 3 or spec[0] is not None:
+        return None
+    ax_x, ax_y = spec[1], spec[2]
+    if (not isinstance(ax_x, str) or not isinstance(ax_y, str)
+            or ax_x == ax_y):
+        return None
+    mesh = sh.mesh
+    if ax_x not in mesh.shape or ax_y not in mesh.shape:
+        return None
+    px, py = int(mesh.shape[ax_x]), int(mesh.shape[ax_y])
+    if int(arr.shape[1]) % px != 0 or int(arr.shape[2]) % py != 0:
+        return None
+    return mesh, ax_x, ax_y
+
+
 def _trs_project_fn():
     fn = _JIT_CACHE.get("trs_project")
     if fn is None:
@@ -349,7 +384,7 @@ def _trs_project_fn():
 
         @jax.jit
         def fn(a, mask):
-            return jnp.where(mask, 0.5 * (a + jnp.conj(a)), a)
+            return jnp.where(mask, jnp.real(a).astype(a.dtype), a)
 
         _JIT_CACHE["trs_project"] = fn
     return fn
@@ -364,9 +399,8 @@ def _project_and_stats_fn():
 
         @jax.jit
         def fn(a, mask):
-            conj_a = jnp.conj(a)
-            out = jnp.where(mask, 0.5 * (a + conj_a), a)
-            anti = jnp.where(mask, jnp.abs(a - conj_a), 0.0)
+            out = jnp.where(mask, jnp.real(a).astype(a.dtype), a)
+            anti = jnp.where(mask, 2.0 * jnp.abs(jnp.imag(a)), 0.0)
             stats = jnp.stack([
                 jnp.max(anti).astype(jnp.float64),
                 jnp.max(jnp.abs(a)).astype(jnp.float64),
@@ -377,36 +411,167 @@ def _project_and_stats_fn():
     return fn
 
 
-def _covariance_residual_fn():
-    """``(V, p, alpha, qL, antiunitary) -> (max|V|, residual per pair)`` — unfold arithmetic.
+def _project_and_stats_sharded_fn(mesh, ax_x: str, ax_y: str):
+    """Explicit 2-D ``shard_map`` Θ projector + single ``pmax`` (1 all-reduce instead of 4)."""
+    key = ("project_and_stats_sm", _mesh_content_key(mesh), ax_x, ax_y)
+    fn = _JIT_CACHE.get(key)
+    if fn is None:
+        import jax
+        import jax.numpy as jnp
+        from jax import shard_map
+        from jax.sharding import PartitionSpec as P
 
-    ONE compiled module for every sampled (parent, op) pair at a given shape:
-    a ``lax.map`` over the pairs, each a fused double gather, umklapp phase and
-    reduction to one scalar, so one (μ,μ) image is live at a time and none is
-    materialised outside the sharded graph.  Eager operator-by-operator
-    arithmetic here would resolve the gather/transpose shardings by
-    all-gathering the tile onto every rank — the trap
-    ``common.sanity._herm_stats`` documents.
-    """
+        def _body(a, mask):
+            out = jnp.where(mask, jnp.real(a).astype(a.dtype), a)
+            anti = jnp.where(mask, 2.0 * jnp.abs(jnp.imag(a)), 0.0)
+            st = jnp.stack([
+                jnp.max(anti).astype(jnp.float64),
+                jnp.max(jnp.abs(a)).astype(jnp.float64),
+            ])
+            return out, jax.lax.pmax(st, (ax_x, ax_y))
+
+        fn = jax.jit(shard_map(
+            _body, mesh=mesh,
+            in_specs=(P(None, ax_x, ax_y), P()),
+            out_specs=(P(None, ax_x, ax_y), P()),
+            check_vma=False))
+        _JIT_CACHE[key] = fn
+    return fn
+
+
+def _project_partner_fn(measure: bool, ndim: int):
+    """Cached fixed-q pair-transpose projector (works both eagerly and inside outer jit/shard_map)."""
+    key = ("project_partner", bool(measure), int(ndim))
+    fn = _JIT_CACHE.get(key)
+    if fn is None:
+        import jax
+        import jax.numpy as jnp
+
+        axes = tuple(range(1, int(ndim)))
+        if measure:
+            @jax.jit
+            def fn(operator, partner, fixed_1d):
+                mask = fixed_1d.reshape((-1,) + (1,) * (int(ndim) - 1))
+                out = jnp.where(mask, 0.5 * (operator + partner), operator)
+                dev = jnp.sqrt(jnp.sum(jnp.abs(operator - partner) ** 2, axis=axes))
+                scale = jnp.sqrt(jnp.sum(jnp.abs(operator) ** 2, axis=axes))
+                relative = dev / jnp.where(scale > 0, scale, 1.0)
+                return out, jnp.where(fixed_1d, relative, 0.0)
+        else:
+            @jax.jit
+            def fn(operator, partner, fixed_1d):
+                mask = fixed_1d.reshape((-1,) + (1,) * (int(ndim) - 1))
+                return jnp.where(mask, 0.5 * (operator + partner), operator)
+
+        _JIT_CACHE[key] = fn
+    return fn
+
+
+# Tracks ``(shape, dtype_str, n_buf, mesh_key, ax_x, ax_y)`` entries already
+# compiled for the nonlocal covariance kernel so a subsequent shard-local call
+# at the SAME shape reuses the compiled module instead of compiling a second time.
+_COVARIANCE_NONLOCAL_COMPILED: set = set()
+
+
+def _covariance_residual_fn():
+    """``(V, p, alpha, phase, antiunitary, n_valid) -> [max|V|, *devs]`` (arbitrary sharding)."""
     fn = _JIT_CACHE.get("covariance")
     if fn is None:
         import jax
         import jax.numpy as jnp
 
         @jax.jit
-        def fn(V, p, alpha, qL, antiunitary):
-            def one(pair):
-                p, alpha, qL, antiunitary = pair
-                phase = jnp.exp(1j * qL)
-                row = jnp.take(V, p, axis=0)
-                image = jnp.take(jnp.take(row, alpha, axis=0), alpha, axis=1)
-                image = image * (phase[:, None] * jnp.conj(phase)[None, :])
-                image = jnp.where(antiunitary, jnp.conj(image), image)
-                return jnp.max(jnp.abs(image - row)).astype(jnp.float64)
-            return (jnp.max(jnp.abs(V)).astype(jnp.float64),
-                    jax.lax.map(one, (p, alpha, qL, antiunitary)))
+        def fn(V, p_arr, alpha_arr, phase_arr, anti_arr, n_valid):
+            n_buf = int(p_arr.shape[0])
+
+            def step(i, devs):
+                row = V.at[p_arr[i]].get(mode="promise_in_bounds")
+                img = row.at[alpha_arr[i]].get(
+                    mode="promise_in_bounds", unique_indices=True)
+                img = img.at[:, alpha_arr[i]].get(
+                    mode="promise_in_bounds", unique_indices=True)
+                ph = phase_arr[i]
+                img = img * (ph[:, None] * jnp.conj(ph)[None, :])
+                img = jnp.where(anti_arr[i], jnp.conj(img), img)
+                d = jnp.max(jnp.abs(img - row)).astype(jnp.float64)
+                return devs.at[i].set(d)
+
+            devs = jax.lax.fori_loop(
+                0, n_valid[0], step, jnp.zeros((n_buf,), dtype=jnp.float64))
+            scale = jnp.max(jnp.abs(V)).astype(jnp.float64)
+            return jnp.concatenate([scale[None], devs])
 
         _JIT_CACHE["covariance"] = fn
+    return fn
+
+
+def _covariance_residual_sharded_fn(mesh, ax_x: str, ax_y: str, *, is_local: bool):
+    """Explicit 2-D ``shard_map`` covariance residual with host-precomputed phase & 1 ``pmax``.
+
+    Shard-local endpoint maps perform zero collectives inside the loop; nonlocal
+    maps perform clean ``all_gather`` + ``promise_in_bounds`` without GSPMD's
+    collective-permutes, bounds checks, or per-iteration all-reduces.
+    """
+    key = ("covariance_sm", _mesh_content_key(mesh), ax_x, ax_y, bool(is_local))
+    fn = _JIT_CACHE.get(key)
+    if fn is None:
+        import jax
+        import jax.numpy as jnp
+        from jax import shard_map
+        from jax.sharding import PartitionSpec as P
+
+        if is_local:
+            def _body(V_loc, p_arr, lx_loc, ly_loc, phx_loc, phy_loc, anti_arr, n_valid):
+                n_buf = int(p_arr.shape[0])
+
+                def step(i, devs):
+                    row = V_loc.at[p_arr[i]].get(mode="promise_in_bounds")
+                    img = row.at[lx_loc[i]].get(
+                        mode="promise_in_bounds", unique_indices=True)
+                    img = img.at[:, ly_loc[i]].get(
+                        mode="promise_in_bounds", unique_indices=True)
+                    img = img * (phx_loc[i][:, None] * jnp.conj(phy_loc[i])[None, :])
+                    img = jnp.where(anti_arr[i], jnp.conj(img), img)
+                    d = jnp.max(jnp.abs(img - row)).astype(jnp.float64)
+                    return devs.at[i].set(d)
+
+                devs_loc = jax.lax.fori_loop(
+                    0, n_valid[0], step, jnp.zeros((n_buf,), dtype=jnp.float64))
+                scale_loc = jnp.max(jnp.abs(V_loc)).astype(jnp.float64)
+                return jax.lax.pmax(
+                    jnp.concatenate([scale_loc[None], devs_loc]), (ax_x, ax_y))
+        else:
+            def _body(V_loc, p_arr, ax_loc, ay_loc, phx_loc, phy_loc, anti_arr, n_valid):
+                n_buf = int(p_arr.shape[0])
+
+                def step(i, devs):
+                    row = V_loc.at[p_arr[i]].get(mode="promise_in_bounds")
+                    row_x = jax.lax.all_gather(row, ax_x, axis=0, tiled=True)
+                    img_x = row_x.at[ax_loc[i]].get(
+                        mode="promise_in_bounds", unique_indices=True)
+                    img_xy = jax.lax.all_gather(img_x, ax_y, axis=1, tiled=True)
+                    img = img_xy.at[:, ay_loc[i]].get(
+                        mode="promise_in_bounds", unique_indices=True)
+                    img = img * (phx_loc[i][:, None] * jnp.conj(phy_loc[i])[None, :])
+                    img = jnp.where(anti_arr[i], jnp.conj(img), img)
+                    d = jnp.max(jnp.abs(img - row)).astype(jnp.float64)
+                    return devs.at[i].set(d)
+
+                devs_loc = jax.lax.fori_loop(
+                    0, n_valid[0], step, jnp.zeros((n_buf,), dtype=jnp.float64))
+                scale_loc = jnp.max(jnp.abs(V_loc)).astype(jnp.float64)
+                return jax.lax.pmax(
+                    jnp.concatenate([scale_loc[None], devs_loc]), (ax_x, ax_y))
+
+        fn = jax.jit(shard_map(
+            _body, mesh=mesh,
+            in_specs=(
+                P(None, ax_x, ax_y), P(), P(None, ax_x), P(None, ax_y),
+                P(None, ax_x), P(None, ax_y), P(), P(),
+            ),
+            out_specs=P(),
+            check_vma=False))
+        _JIT_CACHE[key] = fn
     return fn
 
 
@@ -1044,12 +1209,99 @@ def little_group_covariance_residual(
         stride = int(np.ceil(n_available / budget))
         pairs = pairs[::stride][:budget]
 
-    # Host tables in, one program and one transfer out for all pairs.
+    # Precompute 1-D umklapp phases on host (removes complex exp/trig from XLA
+    # graph) and pad the pair axis up to the default budget so varying pair
+    # counts <= 64 share one compiled executable.
     ps, ss = (np.asarray(v) for v in zip(*pairs))
+    n_pairs = len(pairs)
     qL = np.stack([2.0 * np.pi * (L_arr[s] @ q_frac[p]) for p, s in pairs])
-    scale, devs = jax.device_get(_covariance_residual_fn()(
-        V_ibz, ps.astype(np.int32), perm[ss], qL, ss >= n_spatial))
-    scale = float(scale)
+    phase_dtype = (np.complex64 if np.dtype(V_ibz.dtype) == np.complex64
+                   else np.complex128)
+    phase = np.exp(1j * qL).astype(phase_dtype)
+    alpha_sel = np.ascontiguousarray(perm[ss], dtype=np.int32)
+    anti_sel = np.asarray(ss >= n_spatial, dtype=bool)
+    ps_i32 = np.asarray(ps, dtype=np.int32)
+
+    if not isinstance(V_ibz, (jax.Array, jax.core.Tracer)):
+        V_np = np.asarray(V_ibz)
+        scale = float(np.max(np.abs(V_np)))
+        devs = np.empty((n_pairs,), dtype=np.float64)
+        for idx_p in range(n_pairs):
+            row = V_np[ps_i32[idx_p]]
+            a = alpha_sel[idx_p]
+            img = row[a[:, None], a[None, :]]
+            ph = phase[idx_p]
+            img = img * (ph[:, None] * np.conj(ph)[None, :])
+            if anti_sel[idx_p]:
+                img = np.conj(img)
+            devs[idx_p] = float(np.max(np.abs(img - row)))
+    else:
+        n_buf = _COVARIANCE_OPS_BUDGET if n_pairs <= _COVARIANCE_OPS_BUDGET else n_pairs
+        n_mu = int(alpha_sel.shape[1])
+
+        def _pad_first(arr, fill=0):
+            if arr.shape[0] == n_buf:
+                return np.ascontiguousarray(arr)
+            out = np.full((n_buf,) + arr.shape[1:], fill, dtype=arr.dtype)
+            out[:arr.shape[0]] = arr
+            return out
+
+        ps_buf = _pad_first(ps_i32, 0)
+        anti_buf = _pad_first(anti_sel, False)
+        phase_buf = _pad_first(phase, 1.0)
+        n_valid = np.array([n_pairs], dtype=np.int32)
+
+        sh_info = _match_2d_operator_sharding(V_ibz)
+        if sh_info is not None:
+            from jax.sharding import NamedSharding, PartitionSpec as P
+            from lxkit import device_put_process_local
+            from .maps import certify_endpoint_locality
+
+            mesh, ax_x, ax_y = sh_info
+            cert_x = certify_endpoint_locality(
+                alpha_sel, mesh=mesh, mesh_axis=ax_x)
+            cert_y = certify_endpoint_locality(
+                alpha_sel, mesh=mesh, mesh_axis=ax_y)
+            is_local = bool(cert_x["is_local"] and cert_y["is_local"])
+            shape_key = (
+                tuple(int(d) for d in V_ibz.shape),
+                np.dtype(V_ibz.dtype).str, n_buf,
+                _mesh_content_key(mesh), ax_x, ax_y,
+            )
+            if is_local and shape_key in _COVARIANCE_NONLOCAL_COMPILED:
+                is_local = False
+            if is_local:
+                ax_buf = _pad_first(
+                    np.asarray(cert_x["local_perm"], dtype=np.int32), 0)
+                ay_buf = _pad_first(
+                    np.asarray(cert_y["local_perm"], dtype=np.int32), 0)
+            else:
+                ax_buf = _pad_first(alpha_sel, 0)
+                ay_buf = ax_buf
+                _COVARIANCE_NONLOCAL_COMPILED.add(shape_key)
+
+            sh_x = NamedSharding(mesh, P(None, ax_x))
+            sh_y = NamedSharding(mesh, P(None, ax_y))
+            sh_r = NamedSharding(mesh, P())
+            packed = np.asarray(jax.device_get(
+                _covariance_residual_sharded_fn(mesh, ax_x, ax_y, is_local=is_local)(
+                    V_ibz,
+                    device_put_process_local(ps_buf, sh_r),
+                    device_put_process_local(ax_buf, sh_x),
+                    device_put_process_local(ay_buf, sh_y),
+                    device_put_process_local(phase_buf, sh_x),
+                    device_put_process_local(phase_buf, sh_y),
+                    device_put_process_local(anti_buf, sh_r),
+                    device_put_process_local(n_valid, sh_r),
+                )), dtype=np.float64)
+        else:
+            alpha_buf = _pad_first(alpha_sel, 0)
+            packed = np.asarray(jax.device_get(
+                _covariance_residual_fn()(
+                    V_ibz, ps_buf, alpha_buf, phase_buf, anti_buf, n_valid,
+                )), dtype=np.float64)
+        scale = float(packed[0])
+        devs = packed[1:1 + n_pairs]
     worst_abs, worst_parent, worst_sym = -1.0, -1, -1
     for (p, s), dev in zip(pairs, devs.tolist()):
         if dev > worst_abs:
@@ -1140,8 +1392,6 @@ class QgridTrsPolicy:
         # At complex time, Θ acts on the residue endpoints, not on the
         # time weight. The supplied partner is W^T at the SAME tau.
         if transposed_partner is not None:
-            import jax.numpy as jnp
-
             if (transposed_partner.shape != operator.shape
                     or transposed_partner.dtype != operator.dtype):
                 raise ValueError("pair-transpose partner must match operator shape/dtype")
@@ -1150,15 +1400,12 @@ class QgridTrsPolicy:
                 raise ValueError("pair-transpose q_full_idx must address every operator row")
             if not self.trs_measured or not np.any(fixed):
                 return operator, None
-            mask = jnp.asarray(fixed).reshape((-1,) + (1,) * (operator.ndim - 1))
-            out = jnp.where(mask, 0.5 * (operator + transposed_partner), operator)
+            fixed_bool = np.asarray(fixed, dtype=bool)
             if not measure:
-                return out, None
-            axes = tuple(range(1, operator.ndim))
-            dev = jnp.sqrt(jnp.sum(jnp.abs(operator - transposed_partner)**2, axis=axes))
-            scale = jnp.sqrt(jnp.sum(jnp.abs(operator)**2, axis=axes))
-            relative = dev / jnp.where(scale > 0, scale, 1.0)
-            return out, jnp.where(jnp.asarray(fixed), relative, 0.0)
+                return _project_partner_fn(False, operator.ndim)(
+                    operator, transposed_partner, fixed_bool), None
+            return _project_partner_fn(True, operator.ndim)(
+                operator, transposed_partner, fixed_bool)
         if not self.trs_measured:
             return operator, None
         fixed = self_negative_q_mask(q_full_idx, kgrid=self.kgrid)
@@ -1172,9 +1419,25 @@ class QgridTrsPolicy:
             return operator, None
         import jax
 
-        mask = np.asarray(fixed).reshape(
+        mask = np.asarray(fixed, dtype=bool).reshape(
             (int(fixed.size),) + (1,) * (operator.ndim - 1))
-        out, stats = _project_and_stats_fn()(operator, mask)
+        if not isinstance(operator, (jax.Array, jax.core.Tracer)):
+            op_np = np.asarray(operator)
+            out = np.where(mask, np.real(op_np).astype(op_np.dtype), op_np)
+            dev = float(np.max(np.where(mask, 2.0 * np.abs(np.imag(op_np)), 0.0)))
+            scale = float(np.max(np.abs(op_np)))
+            return out, (dev / scale) if scale > 0.0 else dev
+        sh_info = _match_2d_operator_sharding(operator)
+        if sh_info is not None:
+            from jax.sharding import NamedSharding, PartitionSpec as P
+            from lxkit import device_put_process_local
+
+            mesh, ax_x, ax_y = sh_info
+            mask_d = device_put_process_local(mask, NamedSharding(mesh, P()))
+            out, stats = _project_and_stats_sharded_fn(mesh, ax_x, ax_y)(
+                operator, mask_d)
+        else:
+            out, stats = _project_and_stats_fn()(operator, mask)
         dev, scale = (float(v) for v in np.asarray(jax.device_get(stats)))
         removed = (dev / scale) if scale > 0.0 else dev
         return out, removed

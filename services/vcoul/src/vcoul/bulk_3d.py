@@ -14,6 +14,12 @@ from vcoul.minibz import (_sample_q0_minibz_qpoints, minibz_average,
 __all__ = ["Bulk3D"]
 
 
+def _isotropic_vq_np(qcart):
+    """Host NumPy ``v(q) = 8 pi/|q|^2`` at every row of ``qcart (n,3)``."""
+    q = np.asarray(qcart, dtype=np.float64)
+    return 8.0 * np.pi / np.einsum("ij,ij->i", q, q)
+
+
 def _isotropic_vq(qcart):
     """Bare ``v(q) = 8 pi/|q|^2`` at every row of ``qcart (n,3)``."""
     denom = jnp.einsum("ij,ij->i", qcart, qcart)
@@ -97,7 +103,9 @@ class Bulk3D:
         return v_qG_single(self, geometry, qvec_wrapped, comps_qG)
 
     def _vq_isotropic(self, qcart):
-        return _isotropic_vq(qcart)
+        if isinstance(qcart, (jax.Array, jax.core.Tracer)):
+            return _isotropic_vq(qcart)
+        return _isotropic_vq_np(qcart)
 
     def q0_average(
         self, geometry: CoulombGeometry, kgrid, *,
@@ -130,54 +138,58 @@ class Bulk3D:
             if S_cart is not None:
                 raise ValueError(
                     "q0_average accepts either static_kappa2 or S_cart, not both")
-            kappa2 = jnp.asarray(static_kappa2, dtype=jnp.complex128)
-            if kappa2.ndim != 0 or float(jnp.real(kappa2)) <= 0.0:
+            kappa2 = np.asarray(static_kappa2, dtype=np.complex128)
+            if kappa2.ndim != 0 or float(np.real(kappa2)) <= 0.0:
                 raise ValueError("static_kappa2 must be one positive scalar")
+            k2 = complex(kappa2)
             wmeans = []
             for rq in batches:
-                q2 = jnp.einsum("qi,qi->q", rq, rq)
-                wmeans.append(jnp.mean(8.0 * jnp.pi / (q2 + kappa2)))
-            wcoul0 = jnp.mean(jnp.stack(wmeans))
-            return vc0_mean.astype(jnp.complex128), wcoul0.astype(jnp.complex128)
+                rq_np = np.asarray(rq, dtype=np.float64)
+                q2 = np.einsum("qi,qi->q", rq_np, rq_np)
+                wmeans.append(np.mean(8.0 * np.pi / (q2 + k2)))
+            wcoul0 = np.complex128(np.mean(wmeans))
+            return (jnp.asarray(np.complex128(vc0_mean)),
+                    jnp.asarray(wcoul0))
 
         if S_cart is not None:
             rows = None if extra_chi is None else (lambda rq: extra_chi(rq)[None])
-            wcoul0 = self._screened_means(batches, [S_cart], rows)[0]
-            return vc0_mean.astype(jnp.complex128), wcoul0.astype(jnp.complex128)
+            wcoul0 = np.complex128(self._screened_means(batches, [S_cart], rows)[0])
+            return (jnp.asarray(np.complex128(vc0_mean)),
+                    jnp.asarray(wcoul0))
 
         # Isotropic Ismail-Beigi gamma fallback (epshead-driven).  Kept for
         # back-compat with older runs that don't compute the dipole tensor.
-        bvec = jnp.asarray(geometry.bvec, dtype=jnp.float64)
-        q0_crys = jnp.asarray((0.001, 0.0, 0.0), dtype=jnp.float64)
-        q0_cart = q0_crys @ bvec
-        q0sq = jnp.dot(q0_cart, q0_cart)
-        vc_q0 = 8.0 * jnp.pi / q0sq
-        eps_real = jnp.asarray(jnp.real(epshead), dtype=jnp.float64)
+        bvec = np.asarray(geometry.bvec, dtype=np.float64)
+        q0_cart = np.array((0.001, 0.0, 0.0), dtype=np.float64) @ bvec
+        q0sq = float(np.dot(q0_cart, q0_cart))
+        vc_q0 = 8.0 * np.pi / q0sq
+        eps_real = float(np.real(np.asarray(epshead)))
         gamma = (1.0 / eps_real - 1.0) / (q0sq * vc_q0)
         # Reuse the last batch's q-points for the screening-fallback estimator.
-        rq_last = batches[-1]
-        qsq = jnp.einsum("ij,ij->i", rq_last, rq_last)
-        vq = 8.0 * jnp.pi / qsq
+        rq_last = np.asarray(batches[-1], dtype=np.float64)
+        qsq = np.einsum("ij,ij->i", rq_last, rq_last)
+        vq = 8.0 * np.pi / qsq
         wq = vq / (1.0 + vq * qsq * gamma)
-        wcoul0 = jnp.mean(wq)
-        return vc0_mean.astype(jnp.complex128), wcoul0.astype(jnp.complex128)
+        wcoul0 = np.complex128(np.mean(wq))
+        return (jnp.asarray(np.complex128(vc0_mean)),
+                jnp.asarray(wcoul0))
 
     def _vc0_mean(self, geometry, kgrid, batches, analytic_sphere):
-        """``<v(q)>_mBZ`` on one draw (Baldereschi sphere split when asked)."""
+        """``<v(q)>_mBZ`` on one draw (Baldereschi sphere split when asked), host NumPy."""
         if analytic_sphere:
             nkx, nky, nkz = kgrid
             bvec = np.asarray(geometry.bvec, dtype=np.float64)
             q0sph2 = minibz_inscribed_sphere_r2(
                 bvec, (nkx, nky, nkz), is_2d=False)
             n_kpts = int(nkx * nky * nkz)
-            return jnp.asarray(minibz_average(
-                np.zeros(3), [np.asarray(b) for b in batches],
+            return np.float64(minibz_average(
+                np.zeros(3), [np.asarray(b, dtype=np.float64) for b in batches],
                 kind="bulk_3d", celvol=float(geometry.cell_volume),
                 n_kpts=n_kpts,
-                q0sph2=q0sph2, analytic_sphere=True), dtype=jnp.float64)
+                q0sph2=q0sph2, analytic_sphere=True))
         # vc0_mean: average v(q) across all sampled q-points, mean over reps.
-        means = [jnp.mean(self._vq_isotropic(rq)) for rq in batches]
-        return jnp.mean(jnp.stack(means))
+        means = [np.mean(_isotropic_vq_np(rq)) for rq in batches]
+        return np.float64(np.mean(means))
 
     def _screened_means(self, batches, S_carts, extra_chi_rows, *, shared=False):
         """Anisotropic screened ``w0 = <v / (1 - v (q.S.q + chi_extra(q)))>`` of every row, mean of batch means: [Z].
@@ -191,30 +203,35 @@ class Bulk3D:
         head's Fermi-surface Lindhard term (velocity atoms x 2^18 points x
         rows x draws) was 13 s per map, repeated on every rank, at Ni 20^3.
         """
-        S = jnp.asarray(np.stack([np.asarray(S, np.complex128) for S in S_carts]))
+        S_np = np.ascontiguousarray(
+            np.stack([np.asarray(s, dtype=np.complex128) for s in S_carts]))
         if not shared or jax.process_count() == 1:
             means = []
             for rq in batches:
-                rq = jnp.asarray(rq)
-                means.append(_screened_rows(rq, S, None if extra_chi_rows is None else extra_chi_rows(rq)))
-            return jnp.mean(jnp.stack(means), axis=0)
+                extra = None if extra_chi_rows is None else extra_chi_rows(rq)
+                means.append(np.asarray(_screened_rows(rq, S_np, extra),
+                                        dtype=np.complex128))
+            return np.mean(np.stack(means, axis=0), axis=0)
         from jax.experimental import multihost_utils
         rank, ranks = jax.process_index(), jax.process_count()
         sums, counts = [], []
         for rq in batches:
             # One share length on every rank (the programs must agree): the
             # last share is padded with a repeated point that the sum masks.
-            n = int(rq.shape[0])
+            rq_np = np.asarray(rq, dtype=np.float64)
+            n = int(rq_np.shape[0])
             m = -(-n // ranks)
             idx = rank * m + np.arange(m)
-            share = jnp.take(jnp.asarray(rq), jnp.asarray(np.minimum(idx, n - 1)), axis=0)
-            sums.append(_screened_sums(
-                share, S, None if extra_chi_rows is None else extra_chi_rows(share),
-                jnp.asarray(idx < n)))
+            share_np = np.ascontiguousarray(rq_np[np.minimum(idx, n - 1)])
+            live_np = idx < n
+            extra = None if extra_chi_rows is None else extra_chi_rows(share_np)
+            sums.append(np.asarray(
+                _screened_sums(share_np, S_np, extra, live_np),
+                dtype=np.complex128))
             counts.append(n)
         total = np.asarray(multihost_utils.process_allgather(
-            np.asarray(jnp.stack(sums), dtype=np.complex128), tiled=False)).sum(axis=0)
-        return jnp.asarray(np.mean(total / np.asarray(counts, np.float64)[:, None], axis=0))
+            np.stack(sums, axis=0), tiled=False), dtype=np.complex128).sum(axis=0)
+        return np.mean(total / np.asarray(counts, dtype=np.float64)[:, None], axis=0)
 
     def q0_average_screened(
         self, geometry: CoulombGeometry, kgrid, *,
@@ -240,8 +257,8 @@ class Bulk3D:
             geometry, (nkx, nky, nkz), nsamples=nsamples, method=method,
             qmc_reps=qmc_reps, analytic_sphere=analytic_sphere, is_2d=False,
         )
-        vc0_mean = self._vc0_mean(geometry, (nkx, nky, nkz), batches,
-                                  analytic_sphere).astype(jnp.complex128)
+        vc0_mean = jnp.asarray(np.complex128(self._vc0_mean(
+            geometry, (nkx, nky, nkz), batches, analytic_sphere)))
         wcoul0 = self._screened_means(batches, list(S_carts), extra_chi_rows, shared=True)
         return vc0_mean, list(np.asarray(wcoul0, dtype=np.complex128))
 

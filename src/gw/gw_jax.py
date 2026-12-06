@@ -380,8 +380,97 @@ def _report_head_and_photon_policy(config, report):
             report.progress(f"Photon head    : {_head_record}")
 
 
-def _prewarm_gw_kgrid(mesh_xy, wfn, config):
-    """Best-effort NVRTC k-grid prewarm right after WFN open (overlaps centroid/V_q setup)."""
+def _derive_zeta_prewarm_specs(mesh_xy, wfn, config, sym, *, include_plane: bool = True):
+    """Derive exact route-G mode-10 plane_spec and adj_plane_fft fourier_pair at WFN open.
+
+    CUDA-only (returns ``(None, None)`` immediately on ROCm/CPU, restart runs, or 0-D boxes).
+    Matches ``isdf_fitting.fit_zeta_to_h5`` + ``zeta_mubatch.make_route_g_kernel`` keys bit-for-bit.
+    """
+    if bool(getattr(config, "restart", False)) or int(getattr(config, "sys_dim", 3)) == 0:
+        return None, None
+    from ffi import fft as ffi_fft
+    if ffi_fft.kconv_backend(mesh_xy) != "mathdx":
+        return None, None
+    fft_grid = tuple(int(v) for v in wfn.fft_grid)
+    if len(fft_grid) != 3 or min(fft_grid) < 1:
+        return None, None
+    from common.wfn_transforms import _plane_geometry, plane_split
+    axis = int(np.argmax(fft_grid))
+    _, (n_b, n_c), (b_ax, c_ax) = _plane_geometry(fft_grid, axis)
+
+    plane_spec = None
+    if include_plane:
+        g_idx = np.asarray(wfn.box_index(k="full_bz"), dtype=np.int32)
+        n_rtot = int(np.prod(fft_grid))
+        valid = g_idx < n_rtot
+        _, inp = plane_split(np.where(valid, g_idx, 0), fft_grid, axis)
+        occ_rows = np.zeros(n_b, dtype=bool)
+        occ_rows[inp[valid] // n_c] = True
+        plane_spec = (n_b, n_c, max(1, int(np.count_nonzero(occ_rows))))
+
+    fourier_pair = None
+    if sym is not None:
+        from common.fourier_plan import gemm_crossover, native_policy
+        dev_kind = str(getattr(mesh_xy.devices.flat[0], "device_kind", ""))
+        n_full, _, kn_max, n_sup = gemm_crossover(dev_kind)
+        restrict_gemm, _ = native_policy(dev_kind)
+        possible_b = (n_b in n_full) or (restrict_gemm and n_b in n_sup)
+        possible_c = (n_c in n_full) or (restrict_gemm and n_c in n_sup)
+        if possible_b and possible_c:
+            from symmetry_maps import bgw_integer_q_to_fractional
+            from vcoul import CoulombGeometry, bare_coulomb_sphere_mask
+            head_cfg = getattr(config, "head", None)
+            zc_cfg = getattr(head_cfg, "zeta_cutoff", None)
+            zeta_cutoff_ry = float(wfn.ecutwfc) if zc_cfg is None else float(zc_cfg)
+            sigma_cfg = getattr(config, "sigma", None)
+            ordered = (getattr(sigma_cfg, "w_accuracy", None) == "ordered_optical")
+            q_ints = sym.kvecs_asints if ordered else sym.q_irr_kgrid_int
+            q_frac = bgw_integer_q_to_fractional(
+                q_ints, tuple(int(v) for v in wfn.kgrid))
+            bvec_f = np.asarray(CoulombGeometry.from_wfn(wfn).bvec, dtype=np.float64)
+            union = None
+            G_int = None
+            for q0 in range(0, int(q_frac.shape[0]), 8):
+                mask_ch, G_int = bare_coulomb_sphere_mask(
+                    fft_grid, bvec_f, q_frac[q0:q0 + 8], zeta_cutoff_ry)
+                ch_any = np.any(mask_ch, axis=0)
+                union = ch_any if union is None else (union | ch_any)
+            if union is not None and G_int is not None and bool(np.any(union)):
+                gv = G_int[union]
+                nb_occ = int(np.unique(gv[:, b_ax] % n_b).size)
+                nc_occ = int(np.unique(gv[:, c_ax] % n_c).size)
+                has_out_sup = (nb_occ < n_b) or (nc_occ < n_c)
+                supported = bool(restrict_gemm and has_out_sup)
+                b_gemm = (
+                    (n_b in n_sup and nb_occ * n_b <= kn_max * n_b * n_b)
+                    if supported else (n_b in n_full)
+                )
+                c_gemm = (
+                    (n_c in n_sup and nc_occ * n_c <= kn_max * n_c * n_c)
+                    if supported else (n_c in n_full)
+                )
+                if nb_occ > 0 and nc_occ > 0 and b_gemm and c_gemm:
+                    fourier_pair = (nb_occ, n_b, nc_occ, n_c)
+    return plane_spec, fourier_pair
+
+
+def _prewarm_zeta_fourier_pair(mesh_xy, wfn, config, sym):
+    """Best-effort re-prewarm of adj_plane_fft fused pair after sym changes (e.g. non-orbit-closed)."""
+    try:
+        from ffi import fft as ffi_fft
+        prewarm_pair = getattr(ffi_fft, "prewarm_fourier_pair", None)
+        if prewarm_pair is None:
+            return
+        _, fourier_pair = _derive_zeta_prewarm_specs(
+            mesh_xy, wfn, config, sym, include_plane=False)
+        if fourier_pair is not None:
+            prewarm_pair(mesh_xy, *fourier_pair)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _prewarm_gw_kgrid(mesh_xy, wfn, config, sym=None):
+    """Best-effort NVRTC k-grid + zeta prewarm right after WFN open (overlaps centroid/V_q setup)."""
     try:
         import math
         from ffi import fft as ffi_fft
@@ -414,12 +503,24 @@ def _prewarm_gw_kgrid(mesh_xy, wfn, config):
                    ComputeMode.HL_PPM, ComputeMode.MPA)
             or (tangential and write_restart)
         )
+        plane_spec, fourier_pair = None, None
+        try:
+            plane_spec, fourier_pair = _derive_zeta_prewarm_specs(
+                mesh_xy, wfn, config, sym)
+        except Exception:  # noqa: BLE001
+            plane_spec, fourier_pair = None, None
+        extra_kw = {}
+        if plane_spec is not None:
+            extra_kw["plane_spec"] = plane_spec
+        if fourier_pair is not None:
+            extra_kw["fourier_pair"] = fourier_pair
         prewarm_fn(
             mesh_xy, kgrid, ns,
             pair_variant=pair_variant,
             minimax=minimax,
             tangential=tangential,
             include_m7=bool(cm.is_dynamic),
+            **extra_kw,
         )
     except Exception:  # noqa: BLE001
         pass
@@ -434,8 +535,8 @@ def _load_system_inputs(config, input_dir, mesh_xy, report, print0, _config_prov
     validate_material_inputs(config, material_class)
     log.info(f"  Material class: {material_class} (inferred from WFN occupations)")
     sym = wfn.symmetry()
-    _prewarm_gw_kgrid(mesh_xy, wfn, config)
     config = resolve_optical_config(config, trs_allowed=sym.trs_allowed)
+    _prewarm_gw_kgrid(mesh_xy, wfn, config, sym=sym)
     centroid_basis = load_centroid_basis(
         config.paths.centroids_file, wfn.fft_grid, sym=sym)
     centroid_sets = [centroid_basis]
@@ -455,6 +556,7 @@ def _load_system_inputs(config, input_dir, mesh_xy, report, print0, _config_prov
                + "; using unreduced parents (n_parent = nk) and full q on the same "
                "parent route. Generate orbit-closed centroids with kmeans to restore reduction.")
         sym = sym.trivial_view()
+        _prewarm_zeta_fourier_pair(mesh_xy, wfn, config, sym)
         diagrams = coerce_screening_diagrams(config.screening.diagrams)
         if diagrams is not ScreeningDiagrams.W_RPA:
             raise ValueError(

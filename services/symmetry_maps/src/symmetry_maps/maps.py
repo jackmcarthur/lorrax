@@ -659,13 +659,32 @@ def unfold_isdf_operator(
             "unfold_isdf_operator: trs_pair_q_ibz is valid only with "
             "trs_rule='pair_transpose'")
 
-    # The centroid permutation/wrap tables remain geometry constants. Only
-    # the small q-selection tables are operands: streaming different q spans
-    # must not compile the same transport again for each span's coordinates.
+    # Pass ALL q-selection and centroid permutation/wrap tables as traced
+    # device operands (placed via device_put_process_local_cached) instead of
+    # closing over NumPy arrays inside the cached JIT.  Closing over (n_sym,
+    # n_mu) tables bakes multi-MB `dense<...>` constants into StableHLO on
+    # every unfold and nested stats program; traced operands drop StableHLO
+    # from >11 MB to ~10 KB while reusing one compiled executable across
+    # distinct geometry tables of the same shape.
     idx_arr = np.asarray(irr_idx, dtype=np.int32)
     sym_arr = np.asarray(sym_idx, dtype=np.int32)
     q_irr_arr = np.asarray(q_irr_frac, dtype=np.float64)
     trs_mask_arr = (sym_arr >= int(n_sym_spatial))
+    use_local_perm = left_local_perm is not None
+    perm_l_src = _compact_perm_array(left_local_perm if use_local_perm else fwd_perm)
+    perm_r_src = _compact_perm_array(right_local_perm if use_local_perm else fwd_perm_right)
+    L_l_src = _compact_wrap_array(L_arr)
+    L_r_src = _compact_wrap_array(L_arr_right)
+    same_perm = (
+        perm_l_src.shape == perm_r_src.shape
+        and perm_l_src.dtype == perm_r_src.dtype
+        and np.array_equal(perm_l_src, perm_r_src)
+    )
+    same_L = (
+        L_l_src.shape == L_r_src.shape
+        and L_l_src.dtype == L_r_src.dtype
+        and np.array_equal(L_l_src, L_r_src)
+    )
     query_size = None
     if q_rows is not None:
         if getattr(q_rows, 'ndim', np.ndim(q_rows)) != 1:
@@ -680,12 +699,12 @@ def unfold_isdf_operator(
             raise ValueError("unfold_isdf_operator: q_rows is outside the full zone")
     fn = _get_unfold_isdf_operator_jit(
         V_q_shape=tuple(int(s) for s in V_q_ibz.shape),
-        fwd_perm_arr=fwd_perm,
-        fwd_perm_right_arr=fwd_perm_right,
+        fwd_perm_arr=perm_l_src,
+        fwd_perm_right_arr=perm_r_src,
         idx_arr=idx_arr,
         sym_arr=sym_arr,
-        L_arr=L_arr,
-        L_right_arr=L_arr_right,
+        L_arr=L_l_src,
+        L_right_arr=L_r_src,
         q_irr_arr=q_irr_arr,
         trs_mask_arr=trs_mask_arr,
         logical_left=logical_left,
@@ -694,15 +713,25 @@ def unfold_isdf_operator(
         trs_rule=trs_rule,
         left_local_perm_arr=left_local_perm,
         right_local_perm_arr=right_local_perm,
+        same_perm=same_perm,
+        same_L=same_L,
         query_size=query_size,
         mesh_xy=mesh_xy)
     q_sh = NamedSharding(mesh_xy, P())
+    geom_host = (
+        (perm_l_src,)
+        + (() if same_perm else (perm_r_src,))
+        + (L_l_src,)
+        + (() if same_L else (L_r_src,))
+    )
     # This owner can also be entered while a larger program is traced. Place
-    # only these small host metadata here, never in the cached factory, so
-    # that neither tracers nor a previous query's arrays enter its cache.
+    # host metadata inside ensure_compile_time_eval, never in the cached
+    # factory, so tracers never leak into process-global caches.
     with jax.ensure_compile_time_eval():
-        q_tables = tuple(device_put_process_local_cached(a, q_sh) for a in
-                         (idx_arr, sym_arr, q_irr_arr, trs_mask_arr))
+        q_tables = tuple(
+            _place_unfold_table(a, q_sh)
+            for a in ((idx_arr, sym_arr, q_irr_arr, trs_mask_arr) + geom_host)
+        )
     if q_rows is not None:
         q_tables += (jnp.asarray(q_rows),)
     if pair_source is not None:
@@ -1146,32 +1175,129 @@ def open_spin_block_coefficient(spin_action_full, a: int, b: int):
     return U[:, int(a), :, None] * jnp.conj(U[:, int(b), None, :])
 
 
+_UNFOLD_TABLE_CACHE: dict = {}
+_UNFOLD_TABLE_CACHE_MAX_ENTRIES = 8
+_UNFOLD_TABLE_CACHE_MAX_BYTES = 16 * 1024 * 1024
+_UNFOLD_TABLE_CACHE_ENTRY_MAX = 8 * 1024 * 1024
+
+
+def _place_unfold_table(host_array, sharding):
+    """Place an unfold host table on device, reusing identical geometry buffers up to 8 MB.
+
+    Small tables (<= 64 KB) delegate to ``device_put_process_local_cached``.
+    Medium compact perm/wrap tables (64 KB..8 MB) use a bounded LRU keyed by
+    blake2b digest so repeated streaming unfolds avoid H2D copies and outer
+    ``@jax.jit`` callers that unfold twice (e.g. q / -q stats) deduplicate
+    their StableHLO constants into a single table.
+    """
+    arr = np.ascontiguousarray(host_array)
+    if arr.nbytes <= 64 * 1024:
+        return device_put_process_local_cached(arr, sharding)
+    if arr.nbytes > _UNFOLD_TABLE_CACHE_ENTRY_MAX:
+        return device_put_process_local(arr, sharding)
+    import hashlib
+    mesh = sharding.mesh
+    key = (
+        tuple(mesh.axis_names),
+        tuple(int(d.id) for d in mesh.devices.flat),
+        tuple(int(s) for s in mesh.devices.shape),
+        sharding.spec,
+        arr.dtype.str,
+        arr.shape,
+        hashlib.blake2b(arr.view(np.uint8), digest_size=16).digest(),
+    )
+    hit = _UNFOLD_TABLE_CACHE.get(key)
+    if hit is not None:
+        # Touch LRU order
+        _UNFOLD_TABLE_CACHE[key] = _UNFOLD_TABLE_CACHE.pop(key)
+        return hit[0]
+    out = device_put_process_local(arr, sharding)
+    nbytes = int(arr.nbytes)
+    _UNFOLD_TABLE_CACHE[key] = (out, nbytes)
+    total = sum(v[1] for v in _UNFOLD_TABLE_CACHE.values())
+    while (len(_UNFOLD_TABLE_CACHE) > _UNFOLD_TABLE_CACHE_MAX_ENTRIES
+           or (total > _UNFOLD_TABLE_CACHE_MAX_BYTES and len(_UNFOLD_TABLE_CACHE) > 1)):
+        _, (_, evicted) = _UNFOLD_TABLE_CACHE.pop(next(iter(_UNFOLD_TABLE_CACHE)))
+        total -= evicted
+    return out
+
+
+def _compact_perm_array(arr) -> np.ndarray:
+    """Pack non-negative centroid permutation tables into int16 when <= 32767, else int32."""
+    a = np.asarray(arr, dtype=np.int32)
+    if a.size == 0:
+        return np.ascontiguousarray(a, dtype=np.int16)
+    lo, hi = int(np.min(a)), int(np.max(a))
+    if 0 <= lo and hi <= 32767:
+        return np.ascontiguousarray(a, dtype=np.int16)
+    return np.ascontiguousarray(a, dtype=np.int32)
+
+
+def _compact_wrap_array(arr) -> np.ndarray:
+    """Pack integer lattice-wrap tables into the narrowest signed int (int8/16/32), else float64."""
+    a = np.asarray(arr)
+    if np.issubdtype(a.dtype, np.integer):
+        ia = a
+    else:
+        af = np.asarray(a, dtype=np.float64)
+        rounded = np.rint(af)
+        if not np.all(af == rounded) or not np.all(np.isfinite(af)):
+            return np.ascontiguousarray(af, dtype=np.float64)
+        if af.size and (float(np.min(rounded)) < -(1 << 31) or float(np.max(rounded)) >= (1 << 31)):
+            return np.ascontiguousarray(af, dtype=np.float64)
+        ia = rounded.astype(np.int64)
+    if ia.size == 0:
+        return np.ascontiguousarray(ia, dtype=np.int8)
+    lo, hi = int(np.min(ia)), int(np.max(ia))
+    if -128 <= lo and hi <= 127:
+        return np.ascontiguousarray(ia, dtype=np.int8)
+    if -32768 <= lo and hi <= 32767:
+        return np.ascontiguousarray(ia, dtype=np.int16)
+    if -(1 << 31) <= lo and hi < (1 << 31):
+        return np.ascontiguousarray(ia, dtype=np.int32)
+    return np.ascontiguousarray(ia, dtype=np.float64)
+
+
 def _get_unfold_isdf_operator_jit(
     *, V_q_shape, fwd_perm_arr, fwd_perm_right_arr, idx_arr, sym_arr,
     L_arr, L_right_arr, q_irr_arr, trs_mask_arr, logical_left,
     logical_right, n_sym_spatial, mesh_xy, left_local_perm_arr=None,
-    right_local_perm_arr=None,
+    right_local_perm_arr=None, same_perm=None, same_L=None,
     trs_rule="conj", q_tile_bytes=256 << 20, query_size=None,
 ):
-    """Cache transport by geometry and shapes; q selections are runtime operands."""
+    """Cache transport by shapes, dtypes and layout; all perm/wrap/q tables are traced operands."""
+    use_local_perm = left_local_perm_arr is not None
+    if same_perm is None:
+        same_perm = (
+            fwd_perm_arr.shape == fwd_perm_right_arr.shape
+            and fwd_perm_arr.dtype == fwd_perm_right_arr.dtype
+            and np.array_equal(fwd_perm_arr, fwd_perm_right_arr)
+        )
+    else:
+        same_perm = bool(same_perm)
+    if same_L is None:
+        same_L = (
+            L_arr.shape == L_right_arr.shape
+            and L_arr.dtype == L_right_arr.dtype
+            and np.array_equal(L_arr, L_right_arr)
+        )
+    else:
+        same_L = bool(same_L)
+
     key = (
         V_q_shape, int(q_tile_bytes),
         query_size,
-        fwd_perm_arr.shape, fwd_perm_arr.tobytes(),
-        fwd_perm_right_arr.shape, fwd_perm_right_arr.tobytes(),
+        use_local_perm, same_perm, same_L,
+        fwd_perm_arr.shape, fwd_perm_arr.dtype.str,
+        None if same_perm else (fwd_perm_right_arr.shape, fwd_perm_right_arr.dtype.str),
         idx_arr.shape,
         sym_arr.shape,
-        L_arr.shape, L_arr.tobytes(),
-        L_right_arr.shape, L_right_arr.tobytes(),
+        L_arr.shape, L_arr.dtype.str,
+        None if same_L else (L_right_arr.shape, L_right_arr.dtype.str),
         q_irr_arr.shape,
         trs_mask_arr.shape,
         int(logical_left), int(logical_right),
-        int(n_sym_spatial),
         str(trs_rule),
-        (None if left_local_perm_arr is None else
-         (left_local_perm_arr.shape, left_local_perm_arr.tobytes())),
-        (None if right_local_perm_arr is None else
-         (right_local_perm_arr.shape, right_local_perm_arr.tobytes())),
         # Content key, not id(): the streaming sigma path hands a fresh
         # mesh handle per pole batch, and an identity key then retraces
         # and recompiles _do_unfold once per batch (observed: banner-only
@@ -1186,18 +1312,7 @@ def _get_unfold_isdf_operator_jit(
     if hit is not None:
         return hit
 
-    # Closure constants stay as host arrays.  This factory can be entered
-    # while a larger caller is itself being traced (for example the first
-    # parent-k chi tau scan).  Creating JAX arrays here would then create
-    # DynamicJaxprTracers and store them in this process-global cache; a later
-    # specialization would fail with UnexpectedTracerError.  NumPy constants
-    # are embedded by the inner trace just as effectively and cannot leak.
-    fwd_perm_j = fwd_perm_arr
-    fwd_perm_right_j = fwd_perm_right_arr
-    L_j = L_arr
-    L_right_j = L_right_arr
-    left_local_perm_j = left_local_perm_arr
-    right_local_perm_j = right_local_perm_arr
+    del n_sym_spatial, right_local_perm_arr
     n_full = int(idx_arr.size) if query_size is None else int(query_size)
     # Memory contract: never exceed 1× single-tile per rank.  Canonical
     # ordering uses volume-preserving all_to_all redistributions.  An
@@ -1206,7 +1321,7 @@ def _get_unfold_isdf_operator_jit(
     n_right_padded = int(V_q_shape[-1])
     Px = int(mesh_xy.shape['x'])
     Py = int(mesh_xy.shape['y'])
-    if (left_local_perm_arr is None
+    if (not use_local_perm
             and (n_left_padded % (Px * Py) != 0
                  or n_right_padded % (Px * Py) != 0)):
         if n_left_padded == n_right_padded:
@@ -1226,7 +1341,9 @@ def _get_unfold_isdf_operator_jit(
     pair_transpose = (trs_rule == "pair_transpose")
     operator_specs = ((P(None, 'x', 'y'), P(None, 'x', 'y')) if pair_transpose
                       else (P(None, 'x', 'y'),))
-    table_specs = (P(),) * (4 if query_size is None else 5)
+    n_geom = (1 if same_perm else 2) + (1 if same_L else 2)
+    n_tables = 4 + n_geom + (0 if query_size is None else 1)
+    table_specs = (P(),) * n_tables
     in_specs = operator_specs + (table_specs,)
 
     @partial(shard_map, mesh=mesh_xy,
@@ -1236,12 +1353,24 @@ def _get_unfold_isdf_operator_jit(
     def _kernel(*operands):
         # Complete-P output, with the unchanged transport executed on bounded
         # q tiles. Full-k parent gather + endpoint gather + phased output used
-        # to coexist (Fe20³/P16:78.8GB), although one output is only26.15GB.
+        # to coexist (Fe20³/P16:78.8GB), although one output is only 26.15GB.
         V_ibz_local = operands[0]
-        idx_j, sym_j, q_irr_j, trs_mask_j = operands[-1][:4]
+        q_tables = operands[-1]
+        idx_j, sym_j, q_irr_j, trs_mask_j = q_tables[:4]
+        off = 4
+        perm_l_tbl = q_tables[off]
+        off += 1
+        if same_perm:
+            perm_r_tbl = perm_l_tbl
+        else:
+            perm_r_tbl = q_tables[off]
+            off += 1
+        L_l_tbl = q_tables[off]
+        off += 1
+        L_r_tbl = L_l_tbl if same_L else q_tables[off]
         valid_rows = None
         if query_size is not None:
-            rows_j = operands[-1][4]
+            rows_j = q_tables[-1]
             valid_rows = (rows_j >= 0) & (rows_j < idx_j.size)
             lookup = jnp.where(valid_rows, rows_j, 0).astype(jnp.int32)
             idx_j = jnp.take(idx_j, lookup, mode='fill', fill_value=0)
@@ -1251,8 +1380,6 @@ def _get_unfold_isdf_operator_jit(
         q_tile = min(n_full, max(1, int(q_tile_bytes) // (16 * mu_local * nu_local)))
 
         def transport(idx_q, sym_q, trs_q):
-            perm_left_q = jnp.take(jnp.asarray(fwd_perm_j), sym_q, axis=0)
-            perm_right_q = jnp.take(jnp.asarray(fwd_perm_right_j), sym_q, axis=0)
             # Gather q axis (replicated → local selection via idx_q).
             if pair_transpose:
                 # ONE source row per full-k row: the partner rows follow the
@@ -1268,19 +1395,23 @@ def _get_unfold_isdf_operator_jit(
             else:
                 V_at_irr = V_ibz_local[idx_q]
 
-            mu_local = n_left_padded // Px
-            nu_local = n_right_padded // Py
             x_idx = jax.lax.axis_index('x')
             y_idx = jax.lax.axis_index('y')
-            left_local_q = (None if left_local_perm_j is None else
-                            jnp.take(jnp.asarray(left_local_perm_j), sym_q, axis=0))
-            right_local_q = (None if right_local_perm_j is None else
-                             jnp.take(jnp.asarray(right_local_perm_j), sym_q, axis=0))
-            V_full_local = _permute_isdf_operator_axes_local(
-                V_at_irr, perm_left_q, perm_right_q,
-                mesh_x=Px, mesh_y=Py,
-                left_local_source_map=left_local_q,
-                right_local_source_map=right_local_q)
+            p_left = jnp.take(perm_l_tbl, sym_q, axis=0).astype(jnp.int32)
+            p_right = (p_left if same_perm
+                       else jnp.take(perm_r_tbl, sym_q, axis=0).astype(jnp.int32))
+            if use_local_perm:
+                V_full_local = _permute_isdf_operator_axes_local(
+                    V_at_irr, None, None,
+                    mesh_x=Px, mesh_y=Py,
+                    left_local_source_map=p_left,
+                    right_local_source_map=p_right)
+            else:
+                V_full_local = _permute_isdf_operator_axes_local(
+                    V_at_irr, p_left, p_right,
+                    mesh_x=Px, mesh_y=Py,
+                    left_local_source_map=None,
+                    right_local_source_map=None)
 
             # Umklapp phase: exp(2π i q_irr · (L_μ − L_ν)).  L_μ here
             # is L_table[s(q), μ] — wrap of centroid μ under sym op
@@ -1288,17 +1419,16 @@ def _get_unfold_isdf_operator_jit(
             # ``reports/trs_sym_audit_2026-05-14/verify_umklapp_user_math.py``.
             # Phase tables are small (~n_q · n_rmu c128 bytes); compute
             # replicated and slice this rank's μ_local / ν_local extent.
-            L_left_per_q = jnp.take(jnp.asarray(L_j), sym_q, axis=0)
-            L_right_per_q = jnp.take(jnp.asarray(L_right_j), sym_q, axis=0)
-            q_per_q = jnp.take(jnp.asarray(q_irr_j), idx_q, axis=0)                        # (n_q_full, 3)
-            qL_left = jnp.einsum(
-                'qi,qmi->qm', q_per_q, L_left_per_q)
-            qL_right = jnp.einsum(
-                'qi,qmi->qm', q_per_q, L_right_per_q)
-            phase_left = jnp.exp(
-                2j * jnp.pi * qL_left.astype(jnp.complex128))
-            phase_right = jnp.exp(
-                2j * jnp.pi * qL_right.astype(jnp.complex128))
+            L_left_per_q = jnp.take(L_l_tbl, sym_q, axis=0).astype(jnp.float64)
+            q_per_q = jnp.take(q_irr_j, idx_q, axis=0)                        # (n_q_full, 3)
+            qL_left = jnp.einsum('qi,qmi->qm', q_per_q, L_left_per_q)
+            phase_left = jnp.exp(2j * jnp.pi * qL_left.astype(jnp.complex128))
+            if same_L:
+                phase_right = phase_left
+            else:
+                L_right_per_q = jnp.take(L_r_tbl, sym_q, axis=0).astype(jnp.float64)
+                qL_right = jnp.einsum('qi,qmi->qm', q_per_q, L_right_per_q)
+                phase_right = jnp.exp(2j * jnp.pi * qL_right.astype(jnp.complex128))
             phase_mu = jax.lax.dynamic_slice_in_dim(
                 phase_left, x_idx * mu_local, mu_local, axis=1)
             phase_nu = jax.lax.dynamic_slice_in_dim(
@@ -1316,18 +1446,18 @@ def _get_unfold_isdf_operator_jit(
             return V_full_local
 
         if q_tile == n_full:
-            out = transport(jnp.asarray(idx_j), jnp.asarray(sym_j), jnp.asarray(trs_mask_j))
+            out = transport(idx_j, sym_j, trs_mask_j)
             return out if valid_rows is None else jnp.where(valid_rows[:, None, None], out, jnp.nan)
 
         def chunk(out, i):
             # A uniform overlapping final tile avoids padding the large output.
             start = jax.lax.optimization_barrier(jnp.minimum(i * q_tile, n_full - q_tile))
             rows = jax.lax.optimization_barrier(jax.lax.dynamic_slice_in_dim(
-                jnp.asarray(idx_j), start, q_tile, axis=0))
+                idx_j, start, q_tile, axis=0))
             syms = jax.lax.optimization_barrier(jax.lax.dynamic_slice_in_dim(
-                jnp.asarray(sym_j), start, q_tile, axis=0))
+                sym_j, start, q_tile, axis=0))
             anti = jax.lax.optimization_barrier(jax.lax.dynamic_slice_in_dim(
-                jnp.asarray(trs_mask_j), start, q_tile, axis=0))
+                trs_mask_j, start, q_tile, axis=0))
             value = transport(rows, syms, anti)
             return jax.lax.dynamic_update_slice(out, value, (start, jnp.int32(0), jnp.int32(0))), None
 
@@ -1885,13 +2015,18 @@ def unfold_isdf_one_leg(
             raise ValueError("unfold_isdf_one_leg: a polar leg must name its component_basis")
         R_column = current_component_action(sym, rows, component_basis)[:, :, source]
 
+    perm_rows_arr = _compact_perm_array(perm[rows])
+    wraps_compact = _compact_wrap_array(wraps)
     fn = _get_unfold_isdf_one_leg_jit(
         zeta_shape=zshape, idx=idx, rows=rows, perm=perm,
-        trs=trs, preselected=preselected, action=action, mesh_xy=mesh_xy)
+        trs=trs, preselected=preselected, action=action, mesh_xy=mesh_xy,
+        perm_rows_dtype=perm_rows_arr.dtype.str,
+        wraps_dtype=wraps_compact.dtype.str)
     slot_sh = NamedSharding(mesh_xy, P(None))
     tau_sh = NamedSharding(mesh_xy, P(None))
     q_parent_sh = NamedSharding(mesh_xy, P(None, None))
     wraps_sh = NamedSharding(mesh_xy, P(None, 'x', None))
+    rep_sh = NamedSharding(mesh_xy, P())
     R_sh = NamedSharding(mesh_xy, P(None, None))
     # Promote geometry in the caller's trace, then pass it as nested-kernel
     # arguments. Never close an outer jit over a non-addressable global array,
@@ -1908,16 +2043,22 @@ def unfold_isdf_one_leg(
     source_slot_dev = _stage(source_slot, slot_sh)
     tau_spatial_dev = _stage(tau_spatial, tau_sh)
     q_parent_dev = _stage(q_parent, q_parent_sh)
-    wraps_dev = _stage(wraps, wraps_sh)
+    wraps_dev = _stage(wraps_compact, wraps_sh)
+    idx_dev = _stage(idx, rep_sh)
+    rows_dev = _stage(rows, rep_sh)
+    perm_rows_dev = _stage(perm_rows_arr, rep_sh)
+    trs_dev = _stage(trs, rep_sh)
     if action == 'polar':
         R_dev = _stage(R_column, R_sh)
     if action == "scalar":
         return fn(
             zeta_ibz, source_slot_dev, tau_spatial_dev,
-            q_parent_dev, wraps_dev)
+            q_parent_dev, wraps_dev,
+            idx_dev, rows_dev, perm_rows_dev, trs_dev)
     return fn(
         zeta_ibz, source_slot_dev, tau_spatial_dev,
         q_parent_dev, wraps_dev,
+        idx_dev, rows_dev, perm_rows_dev, trs_dev,
         R_dev)
 
 
@@ -1926,23 +2067,24 @@ _UNFOLD_ISDF_ONE_LEG_JIT_CACHE: dict = {}
 
 def _get_unfold_isdf_one_leg_jit(
     *, zeta_shape, idx, rows, perm, trs, preselected, action, mesh_xy,
+    perm_rows_dtype="int32", wraps_dtype="float64",
 ):
-    """Content-keyed one-leg action shared by all streamed source legs; see docs/architecture/symmetry_register.md."""
+    """Shape/locality-keyed one-leg action shared by all streamed source legs; all tables are traced operands."""
+    parts = int(mesh_xy.shape['x'])
+    is_local = bool(certify_endpoint_locality(
+        perm[rows], mesh=mesh_xy, mesh_axis='x')['is_local'])
     key = (
-        tuple(zeta_shape), idx.tobytes(), rows.tobytes(),
-        perm.shape, perm.tobytes(), trs.tobytes(), bool(preselected),
-        str(action), id(mesh_xy),
+        tuple(zeta_shape), idx.shape, rows.shape, perm.shape, trs.shape,
+        str(perm_rows_dtype), str(wraps_dtype), is_local,
+        bool(preselected), str(action),
+        tuple(mesh_xy.axis_names),
+        tuple(int(d.id) for d in mesh_xy.devices.flat),
+        tuple(int(s) for s in mesh_xy.devices.shape),
     )
     hit = _UNFOLD_ISDF_ONE_LEG_JIT_CACHE.get(key)
     if hit is not None:
         return hit
 
-    # This factory can first run under an outer trace. Cache only immutable
-    # host geometry, never arrays created as that trace's temporary values.
-    idx_j = np.array(idx, copy=True)
-    rows_j = np.array(rows, copy=True)
-    perm_j = np.array(perm, copy=True)
-    trs_j = np.array(trs, copy=True)
     in_sh = NamedSharding(
         mesh_xy,
         P(None, 'x') if preselected else P(None, ('x', 'y'), None))
@@ -1952,27 +2094,26 @@ def _get_unfold_isdf_one_leg_jit(
     tau_sh = NamedSharding(mesh_xy, P(None))
     q_parent_sh = NamedSharding(mesh_xy, P(None, None))
     wraps_sh = NamedSharding(mesh_xy, P(None, 'x', None))
-
-    parts = int(mesh_xy.shape['x'])
-    is_local = certify_endpoint_locality(perm[rows], mesh=mesh_xy,
-                                         mesh_axis='x')['is_local']
+    rep_sh = NamedSharding(mesh_xy, P())
 
     @partial(shard_map, mesh=mesh_xy, in_specs=(P(None, 'x'), P()),
              out_specs=P(None, 'x'), check_vma=False)
     def permute_rows(leg, source_map):
-        return _permute_isdf_rows_local(leg, source_map, mesh_axis='x',
-                                        parts=parts, is_local=is_local)
+        return _permute_isdf_rows_local(leg, source_map.astype(jnp.int32),
+                                        mesh_axis='x', parts=parts,
+                                        is_local=is_local)
 
     def _spatial(
             zeta, source_slot_runtime, tau_runtime,
-            q_parent_runtime, wraps_runtime):
-        parent = zeta[idx_j]
+            q_parent_runtime, wraps_runtime,
+            idx_runtime, rows_runtime, perm_rows_runtime):
+        parent = zeta[idx_runtime]
         selected = (parent if preselected else jnp.take_along_axis(
             parent, source_slot_runtime[:, None, None], axis=2,
             mode='promise_in_bounds')[:, :, 0])
-        gathered = permute_rows(selected, perm_j[rows_j])
-        q_per_full = q_parent_runtime[idx_j]
-        L_per_full = wraps_runtime[rows_j]
+        gathered = permute_rows(selected, perm_rows_runtime)
+        q_per_full = q_parent_runtime[idx_runtime]
+        L_per_full = wraps_runtime[rows_runtime].astype(jnp.float64)
         qL = jnp.einsum('qi,qmi->qm', q_per_full, L_per_full)
         phase = tau_runtime[:, None] * jnp.exp(-2j * jnp.pi * qL)
         phase = jax.lax.with_sharding_constraint(phase, scalar_sh)
@@ -1982,30 +2123,37 @@ def _get_unfold_isdf_one_leg_jit(
         @partial(
             jax.jit,
             in_shardings=(
-                in_sh, slot_sh, tau_sh, q_parent_sh, wraps_sh),
+                in_sh, slot_sh, tau_sh, q_parent_sh, wraps_sh,
+                rep_sh, rep_sh, rep_sh, rep_sh),
             out_shardings=scalar_sh)
         def _do_unfold(
                 zeta, source_slot_runtime, tau_runtime,
-                q_parent_runtime, wraps_runtime):
+                q_parent_runtime, wraps_runtime,
+                idx_runtime, rows_runtime, perm_rows_runtime, trs_runtime):
             spatial = _spatial(
                 zeta, source_slot_runtime, tau_runtime,
-                q_parent_runtime, wraps_runtime)
-            return jnp.where(trs_j[:, None], jnp.conj(spatial), spatial)
+                q_parent_runtime, wraps_runtime,
+                idx_runtime, rows_runtime, perm_rows_runtime)
+            return jnp.where(trs_runtime[:, None], jnp.conj(spatial), spatial)
     else:
         R_sh = NamedSharding(mesh_xy, P(None, None))
 
         @partial(jax.jit,
                  in_shardings=(
-                     in_sh, slot_sh, tau_sh, q_parent_sh, wraps_sh, R_sh),
+                     in_sh, slot_sh, tau_sh, q_parent_sh, wraps_sh,
+                     rep_sh, rep_sh, rep_sh, rep_sh, R_sh),
                  out_shardings=polar_sh)
         def _do_unfold(
                 zeta, source_slot_runtime, tau_runtime,
-                q_parent_runtime, wraps_runtime, R_column_runtime):
+                q_parent_runtime, wraps_runtime,
+                idx_runtime, rows_runtime, perm_rows_runtime, trs_runtime,
+                R_column_runtime):
             spatial = _spatial(
                 zeta, source_slot_runtime, tau_runtime,
-                q_parent_runtime, wraps_runtime)
+                q_parent_runtime, wraps_runtime,
+                idx_runtime, rows_runtime, perm_rows_runtime)
             scalar = jnp.where(
-                trs_j[:, None], jnp.conj(spatial), spatial)
+                trs_runtime[:, None], jnp.conj(spatial), spatial)
             return jnp.einsum('qi,qm->iqm', R_column_runtime, scalar)
 
     _UNFOLD_ISDF_ONE_LEG_JIT_CACHE[key] = _do_unfold
