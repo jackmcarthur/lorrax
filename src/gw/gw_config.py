@@ -138,6 +138,10 @@ from runtime.xla_memory import (       # noqa: F401
     classify_xla_pool,
     resolve_xla_gpu_memory_env,
 )
+from lxkit import memory as _lx_memory
+DIAGNOSTICS_MODES = _lx_memory.DIAGNOSTICS_MODES
+diagnostics_env = _lx_memory.diagnostics_env
+resolve_diagnostics = _lx_memory.resolve_diagnostics
 
 
 # ---------------------------------------------------------------------------
@@ -869,69 +873,59 @@ def qp_solver_semantics(solver) -> QPSolverSemantics:
 
 
 
-#: The two W Dyson plans (``gw/w_isdf.py``), resolved from ``linalg``
-#: (``LinalgResolution.w_dyson_solver``).
+#: The two W Dyson plans (``gw/w_isdf.py``), resolved from ``linalg``.
 _W_DYSON_PLANS = ("local", "distributed")
 
 
 def normalize_w_dyson_solver(value) -> str:
-    """Normalise a ``solve_w`` Dyson plan name to one of the TWO plans; see docs/dev/gw_config_contracts.md."""
+    """Normalise a ``solve_w`` Dyson plan name to ``local`` or ``distributed``."""
     s = ("auto" if value is None else str(value)).strip().lower()
     if s == "auto":
         return "local"
     if s not in _W_DYSON_PLANS:
         raise ValueError(
             f"W Dyson plan {value!r} invalid; expected local "
-            f"(default; auto is an alias) or distributed, as linalg "
-            f"resolves them.")
+            f"(default; auto is an alias) or distributed, as linalg resolves them.")
     return s
 
 
-#: WHERE the last :func:`eigh_backend_choices` answer came from:
-#: ``"distrib_la.BACKEND_CHOICES"`` (the live import) or ``"fallback (…)"``
-#: naming the ImportError that forced the literal.  A returned tuple cannot
-#: say which, and the two are EQUAL today — so without this the one test
-#: that guards the drift passes identically in both worlds.
+#: WHERE the last :func:`eigh_backend_choices` answer came from.
 EIGH_CHOICES_SOURCE = "not called"
 
 
+def _distrib_la_choices(attr: str):
+    from ffi import _services
+    _services.ensure_on_path()
+    import distrib_la
+    return getattr(distrib_la, attr)
+
+
 def eigh_backend_choices() -> tuple:
-    """The eigh backend names distrib_la accepts, which a resolved backend must be one of; see docs/dev/gw_config_contracts.md."""
+    """The eigh backend names distrib_la accepts."""
     global EIGH_CHOICES_SOURCE
     try:
-        from ffi import _services
-        _services.ensure_on_path()
-        from distrib_la import BACKEND_CHOICES
+        choices = _distrib_la_choices("BACKEND_CHOICES")
     except ImportError as exc:
-        # NARROW, and only around the two IMPORTS.  This used to be a bare
-        # ``except Exception`` wrapped around three failure points AND the
-        # dict subscript, so a KeyError from a public API that renamed the op --
-        # a CONTRACT break -- was indistinguishable from "this tree has no
-        # services/ directory" and was answered with a frozen literal.  The
-        # subscript is outside the guard now: if the public API stops publishing
-        # an ``eigh`` row, that raises here rather than being papered over.
         EIGH_CHOICES_SOURCE = f"fallback ({type(exc).__name__}: {exc})"
         return ("auto", "off", "distributed", "cusolvermp", "scalapack")
     EIGH_CHOICES_SOURCE = "distrib_la.BACKEND_CHOICES"
-    return tuple(BACKEND_CHOICES["eigh"])
+    return tuple(choices["eigh"])
 
 
 DISTRIB_LA_BATCHED_ROUTE_DEFAULT = "batch_reshard"
-
-# The owner-selected automatic band chunk is the floor of the ψ loader's band
-# tile after the numeric deck key is retired; the tile itself is sized from
-# memory_per_device_gb (``gw.gflat_memory_model.loader_band_chunk``).
 AUTOMATIC_BAND_CHUNK_SIZE = 16
+LINALG_CHOICES = ("local", "distributed", "auto")
+_LINALG_PROFILES = {
+    # layout -> (w_dyson_solver, batched_route, eigh_backend, sc_eigh)
+    "local":       ("local",       DISTRIB_LA_BATCHED_ROUTE_DEFAULT, "auto",        "auto"),
+    "auto":        ("local",       "auto",                           "auto",        "auto"),
+    "distributed": ("distributed", "auto",                           "distributed", "distributed"),
+}
 
 
 @dataclass(frozen=True)
 class LinalgResolution:
-    """Internal execution profile selected by the one ``linalg`` deck dial.
-
-    The public vocabulary deliberately stops at layout.  These fields retain
-    the established implementation choices so existing stage code need not
-    become a second interpreter of ``local`` versus ``distributed``.
-    """
+    """Internal execution profile selected by the one ``linalg`` deck dial."""
 
     layout: str
     provenance: str
@@ -946,34 +940,25 @@ _LINALG_RESOLUTION = "_linalg_resolution"
 
 
 def resolve_linalg(params) -> LinalgResolution:
-    """Interpret ``linalg = local | distributed`` exactly once; see docs/dev/gw_config_contracts.md."""
+    """Interpret ``linalg = local | distributed | auto`` exactly once.
+
+    Under ``auto``, ``distrib_la`` selects ``local-batch`` vs ``distributed-face``
+    per stage via unified ``decide_route`` and only opens a distributed vendor
+    context when a stage actually routes to distributed LA.
+    """
     raw = params.get("linalg", "local") if hasattr(params, "get") else "local"
     layout = str("local" if raw is None else raw).strip().lower()
-    if layout not in ("local", "distributed"):
+    profile = _LINALG_PROFILES.get(layout)
+    if profile is None:
         raise ValueError(
-            f"linalg={layout!r} invalid; expected local or distributed.")
+            f"linalg={layout!r} invalid; expected local, distributed, or auto.")
     named = params.get(_DECK_NAMED_KEYS, ()) if hasattr(params, "get") else ()
     provenance = "deck" if "linalg" in named else "default"
-    if layout == "local":
-        return LinalgResolution(
-            layout=layout,
-            provenance=provenance,
-            w_dyson_solver="local",
-            batched_route=DISTRIB_LA_BATCHED_ROUTE_DEFAULT,
-            eigh_backend="auto",
-            sc_eigh="auto",
-            charge_zeta_solve="rank_truncate",
-        )
+    w_dyson, route, eigh, sc_eigh = profile
     return LinalgResolution(
-        layout=layout,
-        provenance=provenance,
-        w_dyson_solver="distributed",
-        batched_route="auto",
-        eigh_backend="distributed",
-        sc_eigh="distributed",
+        layout=layout, provenance=provenance, w_dyson_solver=w_dyson,
+        batched_route=route, eigh_backend=eigh, sc_eigh=sc_eigh,
         charge_zeta_solve="rank_truncate",
-        # ζ is a whole-tile solve on every layout: the charge channel's
-        # route G applies the factor B on each G tile, on its q owners.
     )
 
 
@@ -981,37 +966,26 @@ def linalg_resolution(params) -> LinalgResolution:
     """Return the parser-cached layout profile (resolve hand-built dicts)."""
     resolution = (params.get(_LINALG_RESOLUTION)
                   if hasattr(params, "get") else None)
-    if isinstance(resolution, LinalgResolution):
-        return resolution
-    return resolve_linalg(params)
+    return resolution if isinstance(resolution, LinalgResolution) else resolve_linalg(params)
 
 
 def distrib_la_batched_route_choices() -> tuple[str, ...]:
-    """User-facing batch-route vocabulary from the ``distrib_la`` public API; see docs/dev/gw_config_contracts.md."""
+    """User-facing batch-route vocabulary from the ``distrib_la`` public API."""
     try:
-        from ffi import _services
-        _services.ensure_on_path()
-        from distrib_la import BATCHED_ROUTE_CHOICES
+        return tuple(_distrib_la_choices("BATCHED_ROUTE_CHOICES"))
     except ImportError:
-        # A source-only install can parse decks before services/ is installed.
-        # The service contract test pins this fallback equal to the live list.
         return ("auto", "batch_reshard")
-    return tuple(BATCHED_ROUTE_CHOICES)
 
 
 def resolve_distrib_la_batched_route(
         params, *, override: str | None = None) -> str:
     """Return the batch schedule from the resolved layout or a CLI override."""
-    resolution = linalg_resolution(params)
-    raw = (override if override is not None else
-           resolution.batched_route)
-    route = str(DISTRIB_LA_BATCHED_ROUTE_DEFAULT
-                if raw is None else raw).strip().lower()
+    raw = override if override is not None else linalg_resolution(params).batched_route
+    route = str(DISTRIB_LA_BATCHED_ROUTE_DEFAULT if raw is None else raw).strip().lower()
     choices = distrib_la_batched_route_choices()
     if route not in choices:
         raise ValueError(
-            f"batched route {route!r} invalid; expected "
-            f"{' / '.join(choices)}.")
+            f"batched route {route!r} invalid; expected {' / '.join(choices)}.")
     return route
 
 
@@ -1022,8 +996,7 @@ def resolve_eigh_backend(params) -> str:
     choices = eigh_backend_choices()
     if backend not in choices:
         raise ValueError(
-            f"eigh backend {backend!r} invalid; expected "
-            f"{' / '.join(choices)}.")
+            f"eigh backend {backend!r} invalid; expected {' / '.join(choices)}.")
     return backend
 
 
@@ -1482,70 +1455,16 @@ _DEFAULTS = {
     # 0 (default) = auto (``v_q_g_flat._plan_vq_tiles``: ≤ 4096, capped by
     # LORRAX_COLLECTIVE_CHUNK_MB and the V_q memory budget).
     "vq_g_chunk_size": 0,
-    # The only deck selector for dense-LA placement.  ``resolve_linalg``
-    # expands it once into the established whole-matrix or provider profile;
-    # stage/backend spellings are internal implementation details.
-    "linalg": "local",           # local | distributed
-    # Charge ζ-fit OPT-IN Tikhonov ridge ε (added ON TOP of the fixed
-    # 1e-14·|tr| non-singularity floor, as a fraction of the mean CCT
-    # diagonal tr(C)/n): C_q ← C_q + [1e-14·|tr| + ε·|tr|/n]·I before the
-    # replicated Cholesky.  A per-q SCALAR, so mesh-invariant.  Default 0.0
-    # ⇒ bit-identical to the historical factor (frozen-golden contract).  A
-    # POSITIVE ε conditions a NEAR-SINGULAR CCT (n_μ over-complete for the
-    # system's pair-density rank) so ζ = (C+εI)⁻¹Z stops amplifying the
-    # ULP-level, mesh-dependent pair-density (cuBLAS-GEMM-per-shard-dim)
-    # roundoff into a grid-dependent V_q.  MoS2 6×6 (n_μ=1600) needs ε≈1e-4
-    # to bring cross-grid Re Σ_c agreement from O(10 eV) to ~10 meV.  It
-    # PERTURBS the physical result (the regularised answer is ε-dependent on
-    # this ill-posed fit) — hence opt-in, a physics call.  Env override
-    # LORRAX_ZETA_RIDGE.  See reports/gw_zeta_mesh_invariance_2026-07-20.
+    # The only deck selector for dense-LA placement: local | distributed | auto.
+    "linalg": "local",
+    # Charge ζ-fit opt-in Tikhonov ridge ε (rel. to tr/n); default 0.0.
     "zeta_ridge":           0.0,
-    # Internal charge ζ conditioner (μ_L=0 channel only).  Both public
-    # layouts retain rank_truncate: a rank-revealing eigh pseudo-inverse that
-    # drops eigenvalues
-    # < zeta_rcond·λ_max before inverting, so the near-null directions of
-    # the over-complete charge CCT (n_μ > pair-density rank, κ~1e13) are
-    # removed at the source instead of amplified by plain Cholesky into
-    # O(1) V_q errors that GN-PPM magnifies to tens of eV (the conduction
-    # Σc blow-up / device-count / nband instability).  "cholesky" = the
-    # historical replicated/cuSolverMp Cholesky path (kept as an internal
-    # implementation arm).
-    # The charge ζ back-solve runs on the face; a current channel applies its
-    # whole-tile LU on its q owners (isdf.core.zeta_factor_resident).
-    # Rank-truncation cutoff (relative to λ_max, per q).  DEFAULT 1e-8 —
-    # the LOW end of the over-complete recovery plateau.  An over-complete
-    # basis needs it: at MoS2 4×4/1204c, 1e-10 only partially recovers (MAE
-    # 1.4 eV vs BGW) while the whole 1e-8…1e-4 plateau collapses to ~0.04 eV
-    # — so pick the plateau's low end, because truncation is NOT free on a
-    # well-conditioned basis: bulk Si 4×4×4/960c (the BGW-anchored
-    # si_cohsex_3d gate) does have eigenvalues below the cut, and 1e-6 drifts
-    # its sigTOT by 1.021 meV where 1e-8 costs only 0.054 meV — the identical
-    # over-complete cure at ~20× less drift (sweep table in
-    # docs/docs_gwjax/COHSEX_INPUT.md).
-    # The isdf/core.py + gw/isdf_fitting.py signature defaults IMPORT
-    # ZETA_RCOND_DEFAULT (defined above _DEFAULTS) — one copy, no mirrors.
-    # reports/gw_rank_truncation_2026-07-20 + gw_bandrange_centroids_2026-07-21.
+    # Rank-truncation cutoff (relative to λ_max, per q); canonical constant above.
     "zeta_rcond":           ZETA_RCOND_DEFAULT,
-    # γ̃-double-contract kernel variant inside the monolithic pair
-    # pipeline (see ``common.gamma_matrices.gamma_double_contract``).
-    # Math identical across all three; differ in HLO structure.
-    #   "take"   – jnp.take + element-wise phase mul (default).
-    #   "einsum" – materialise the sparse γ̃ and contract via einsum.
-    #   "scan"   – lax.scan over the (a, b) spin axis pairs.
+    # γ̃-double-contract HLO variant ("take" | "einsum" | "scan"); math identical.
     "gamma_contract_mode": "take",
     # Memory / chunking
     "memory_per_device_gb": 0.0,  # 0 = auto-detect
-    # ISDF
-    # Which of the TWO W Dyson plans solves A·W = V, A = (1 - Vχ₀):
-    #   local (default; auto is an alias)
-    #                per-q pivoted LU inside the q-parallel shard_map.
-    #   distributed  2-D-sharded stacked-GEMM backsolve through the
-    #                distrib_la plan entry point (ScaLAPACK on CPU meshes,
-    #                cuSOLVERMp on CUDA); no rank ever materialises a
-    #                full (μ, μ) tile.  Refuses loudly at resolve time
-    #                on an unsupported mesh/build — never silently
-    #                downgrades to local.
-    # (lu → local with a DeprecationWarning; lstsq was removed.)
     "mc_average_vcoul_body": True,
     # One explicit BerkeleyGW-emulation contract for the metallic q=0 cell.
     # ``exact`` is the shipped LORRAX limit.  ``bgw_q0shift`` bundles the
@@ -3090,6 +3009,9 @@ def _input_storage(
             f"of {QP_ROTATIONS_K_STORAGE}.  This key selects the k-set "
             "qp_wfn_rotations.h5 is STORED on; a value nobody "
             "recognises is not silently read as the default.")
+    diag_env = resolve_diagnostics()
+    diag = ("strict" if diag_env == "strict" else
+            "trace" if (diag_env == "trace" or bool(params["verbose"])) else "off")
     debug = DebugConfig(
         sigma_freq_debug_output=bool(params["sigma_freq_debug_output"]),
         sigma_freq_debug_file=str(params["sigma_freq_debug_file"]),
@@ -3097,6 +3019,7 @@ def _input_storage(
         sigma_omega_grid_debug=bool(params["sigma_omega_grid_debug"]),
         write_wfn_h5=bool(params["write_wfn_h5"]),
         write_w=bool(params["write_w"]),
+        diagnostics=diag,
     )
     bse = BSEConfig(
         get_centroids_fi=bool(params["get_centroids_fi"]),
@@ -4918,7 +4841,7 @@ class MemoryConfig:
 @dataclass(frozen=True)
 class BackendConfig:
     """FFI/linalg backend selection resolved once at startup."""
-    linalg: str              # one public layout dial: local | distributed
+    linalg: str              # one public layout dial: local | distributed | auto
     linalg_provenance: str   # deck | default
     w_dyson_solver: str  # "local" | "distributed" (normalized; W Dyson plan)
     distrib_la_batched_route: str  # "auto" | "batch_reshard"
@@ -4943,13 +4866,10 @@ class DebugConfig:
     #: on-shell evaluation (``gw.ppm_sigma.OnShellSigma``).
     sigma_omega_grid_debug: bool
     write_wfn_h5: bool
-    #: Dump the WHOLE tangential Wc frequency sample bank (every fixed
-    #: sample, plus ``dWc_ds``/M1/M3) to ``<map>_w.h5``.  Debugging only.
-    #: BSE's static W does NOT need this: ``Wc(0) = -b Lambda^-1 b^dagger``
-    #: is exact from ``write_poles``, and no consumer in this tree reads the
-    #: bank.  See ``_DEFAULTS["write_poles"]`` for the derivation and the
-    #: measured 16x size ratio.
+    #: Dump the WHOLE tangential Wc frequency sample bank to ``<map>_w.h5`` (debugging only).
     write_w: bool
+    #: Unified diagnostics level (``off | trace | strict``), mapped from env / ``verbose``.
+    diagnostics: str = "off"
 
 
 @dataclass(frozen=True)

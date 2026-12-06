@@ -420,14 +420,14 @@ def analytic_op_bytes(
         raise ValueError(f"analytic_op_bytes: n must be non-negative, got {n}")
     item = int(np.dtype(dtype).itemsize) if itemsize is None else int(itemsize)
     op_key = str(op).strip().lower()
-    if op_key not in ("eigh", "normal_eigh", "checked_eigh", "solve_lu", "cholesky"):
+    if op_key not in ("eigh", "normal_eigh", "checked_eigh", "solve_lu", "cholesky", "matmul"):
         raise ValueError(f"analytic_op_bytes: unsupported op {op!r}")
 
     if mesh is not None:
         px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
         ranks_eff = px * py
         tile = math.lcm(px, py)
-        n_pad = -(-n // tile) * tile if (include_face and op_key != "solve_lu") else n
+        n_pad = -(-n // tile) * tile if (include_face and op_key not in ("solve_lu", "matmul")) else n
     else:
         ranks_eff = max(1, int(ranks))
         n_pad = n
@@ -435,8 +435,8 @@ def analytic_op_bytes(
     w_eff = n_pad if width is None else int(width)
     if op_key == "solve_lu":
         single_ws = (3 * n_pad * n_pad + 2 * n_pad * w_eff) * item
-    elif op_key == "cholesky":
-        single_ws = CHOLESKY_LOCAL_TILES * n_pad * n_pad * item
+    elif op_key in ("cholesky", "matmul"):
+        single_ws = CHOLESKY_LOCAL_TILES * n_pad * w_eff * item
     else:
         single_ws = BATCH_EIGH_TILES * n_pad * n_pad * item
 
@@ -523,6 +523,26 @@ def room_class(cache, key, room, build):
     return value
 
 
+def _speed_prefers_distributed(nb: int, n: int, ranks: int, dtype) -> tuple[bool, float, float]:
+    """2D communication / utilization speed crossover: ``(prefer_dist, u_local, eta_mp)``.
+
+    ``local-batch`` GPU utilization is ``u = Q / (ceil(Q / P) * P)``; 2D distributed
+    efficiency is ``eta_mp = 0.55 * (n_eff / sqrt(P)) / (n_eff / sqrt(P) + 2500)``,
+    with complex128 FLOP-equivalent side ``n_eff = n * (itemsize / 16)**(2/3)``.
+    When ``Q >= P`` or ``u >= eta_mp``, ``local-batch`` wins (2.5-5x faster, sqrt(P)x
+    less comm); when ``Q < P`` and ``u < eta_mp``, ``distributed-face`` wins on speed.
+    """
+    dt = np.dtype(dtype)
+    nb_i, ranks_i = max(1, int(nb)), max(1, int(ranks))
+    u_local = nb_i / (-(-nb_i // ranks_i) * ranks_i)
+    if ranks_i <= 1 or nb_i >= ranks_i or dt not in (np.dtype("float64"), np.dtype("complex128")):
+        return False, u_local, 0.0
+    n_eff = float(n) * ((dt.itemsize / 16.0) ** (2.0 / 3.0))
+    tile_side = n_eff / math.sqrt(ranks_i)
+    eta_mp = 0.55 * tile_side / (tile_side + 2500.0) if tile_side > 0.0 else 0.0
+    return u_local < eta_mp, u_local, eta_mp
+
+
 def decide_route(
     op: str,
     *,
@@ -547,27 +567,10 @@ def decide_route(
 ) -> RouteDecision:
     """Single source of truth for local-batch vs distributed-face dense-LA routing.
 
-    Pure closed-form byte arithmetic driven by :func:`analytic_op_bytes` (ZERO
-    hardcoded matrix extents, ZERO throwaway XLA compiles, ZERO cross-rank
-    exchanges; uniform across CUDA, ROCm, and CPU):
-
-    1. Explicit vendor backends (``cusolvermp`` / ``scalapack`` / ``elpa``) and
-       checked retries stay on ``distributed-face``.
-    2. Fit check: admit ``local-batch`` (choosing the largest local share / fewest
-       rounds when ``workspace_bytes`` is not pre-computed) iff per-rank working
-       set fits ``room`` (or ``ANALYTIC_TILE_BYTES`` when ``room is None`` on a
-       local/native plan).
-    3. Batch utilization & byte threshold:
-       - Full batch (``nb >= P``): every rank computes independent local solves
-         with zero ``O(n^3)`` synchronization -> stay on ``local-batch`` whenever
-         it fits.
-       - Under-subscribed FP64 batch (``nb < P``) whose single-matrix working set
-         ``analytic_op_bytes(op, n, dtype, width=width)`` exceeds
-         ``SINGLE_MATRIX_DISTRIBUTE_BYTES`` (3.0 GiB = 1.5 * ``ANALYTIC_TILE_BYTES``):
-         prefer ``distributed-face`` whenever ``whole_mesh_available`` is True and
-         the provider's per-rank footprint fits ``room``.
-    4. Overflow (or non-divisible mesh extent): fall back cleanly to
-       ``distributed-face``.
+    Models BOTH the hard HBM capacity wall (staged ``local-batch`` vs ``room``) AND
+    the 2D communication/utilization speed crossover (:func:`_speed_prefers_distributed`),
+    uniformly across CUDA, ROCm, and CPU (zero hardcoded matrix extents, zero throwaway
+    XLA compiles, zero cross-rank exchanges).
     """
     nb_i, n_i = int(nb), int(n)
     dt = np.dtype(dtype)
@@ -575,42 +578,31 @@ def decide_route(
         px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
         ranks_eff = px * py
         plat = mesh_platform(mesh) if platform is None else str(platform)
-        tiles_mesh = (n_i % px == 0 and n_i % py == 0)
+        tiles_mesh = (op == "matmul") or (n_i % px == 0 and n_i % py == 0)
     else:
         ranks_eff = max(1, int(ranks) if ranks is not None else 1)
         plat = "" if platform is None else str(platform)
         tiles_mesh = True
 
-    single_ws = analytic_op_bytes(op, n_i, dt, width=width)
-    fp64_capacity = dt in (np.dtype("float64"), np.dtype("complex128"))
-    shape_str = (
-        f"({nb_i}, {n_i}, {n_i}) {dt.name}" if width is None
-        else f"({nb_i}, {n_i}, {int(width)}) {dt.name}"
-    )
+    single_ws = (int(workspace_bytes) if (op == "matmul" and workspace_bytes is not None)
+                 else analytic_op_bytes(op, n_i, dt, width=width))
+    shape_str = (f"({nb_i}, {n_i}, {n_i}) {dt.name}" if width is None
+                 else f"({nb_i}, {n_i}, {int(width)}) {dt.name}")
     stage_name = f"distrib_la.{op}" if stage is None else str(stage)
 
     def _finish(route: str, local_batch: bool, rounds: int, per_rank: int,
                 ws: int | None, reason: str) -> RouteDecision:
         if record:
             record_routing_decision(
-                stage=stage_name,
-                op=op,
-                shape=shape_str,
-                workspace_bytes=int(ws) if ws is not None else int(single_ws),
+                stage=stage_name, op=op, shape=shape_str,
+                workspace_bytes=int(single_ws if ws is None else ws),
                 room_bytes=None if room is None else int(room),
-                route=route,
-                reason=reason,
-                platform=plat,
+                route=route, reason=reason, platform=plat,
             )
         return RouteDecision(
-            route=route,
-            local_batch=local_batch,
-            rounds=int(rounds),
-            per_rank=int(per_rank),
+            route=route, local_batch=local_batch, rounds=int(rounds), per_rank=int(per_rank),
             workspace_bytes=None if ws is None else int(ws),
-            room_bytes=None if room is None else int(room),
-            reason=reason,
-            platform=plat,
+            room_bytes=None if room is None else int(room), reason=reason, platform=plat,
         )
 
     def _eval_provider() -> int | None:
@@ -626,36 +618,14 @@ def decide_route(
                        workspace_bytes if workspace_bytes is not None else _eval_provider(),
                        "checked retry stays on whole mesh")
 
-    prefer_mesh = (
-        bool(whole_mesh_available)
-        and fp64_capacity
-        and nb_i < ranks_eff
-        and single_ws > SINGLE_MATRIX_DISTRIBUTE_BYTES
-    )
+    speed_dist, u_local, eta_mp = _speed_prefers_distributed(nb_i, n_i, ranks_eff, dt)
+    prefer_mesh = bool(whole_mesh_available) and speed_dist
+    speed_why = (f"speed crossover: u={u_local:.2f} < eta_mp={eta_mp:.2f} "
+                 f"(nb={nb_i}, P={ranks_eff}, n={n_i})")
 
-    # Compound-stage admission path (caller already supplied exact workspace_bytes).
-    if workspace_bytes is not None:
-        ws = int(workspace_bytes)
-        if room is None:
-            if backend in (NATIVE, ONE_DEVICE, None) and ws <= ANALYTIC_TILE_BYTES:
-                return _finish("local-batch", True, 1, -(-nb_i // ranks_eff), ws,
-                               f"ws {ws / (1 << 20):.1f} MiB <= tile target")
-            return _finish("distributed-face", False, 1, 0, ws,
-                           "no room budget on distributed plan")
-        eff_room = int(room)
-        if eff_room <= 0 or not room_test(lambda r, w=ws: w <= r, eff_room):
-            return _finish("distributed-face", False, 1, 0, ws,
-                           f"ws {ws / (1 << 20):.1f} MiB > room {eff_room / (1 << 20):.1f} MiB")
-        if prefer_mesh:
-            return _finish("distributed-face", False, 1, 0, ws,
-                           f"nb={nb_i} < P={ranks_eff} & single-mat ws "
-                           f"{single_ws / (1 << 30):.2f} GiB > "
-                           f"{SINGLE_MATRIX_DISTRIBUTE_BYTES / (1 << 30):.1f} GiB")
-        return _finish("local-batch", True, 1, -(-nb_i // ranks_eff), ws,
-                       f"ws {ws / (1 << 20):.1f} MiB <= room {eff_room / (1 << 20):.1f} MiB")
-
-    # Stack placement path (computes rounds & per-rank share from analytic_op_bytes).
     def _price(rounds: int, tried: int) -> int:
+        if workspace_bytes is not None:
+            return int(workspace_bytes)
         if local_price_fn is not None:
             return int(local_price_fn(rounds, tried))
         return analytic_op_bytes(
@@ -663,64 +633,59 @@ def decide_route(
             mesh=mesh, include_face=True, phase=phase, gathered=gathered,
         )
 
+    def _choose_when_fits(rounds: int, tried: int, price: int, fit_why: str) -> RouteDecision:
+        if not prefer_mesh:
+            return _finish("local-batch", True, rounds, tried, price, fit_why)
+        if provider_bytes is None:
+            return _finish("distributed-face", False, 1, 0, price if workspace_bytes is not None else single_ws,
+                           speed_why)
+        mp = _eval_provider()
+        if mp is not None and (room is None or room_test(lambda r, p=mp: p <= r, int(room))):
+            return _finish("distributed-face", False, 1, 0, mp, speed_why)
+        return _finish("local-batch", True, rounds, tried, price,
+                       "mesh provider exceeds room; local-batch fits")
+
+    tried1 = -(-nb_i // ranks_eff)
     if room is None:
-        tried = -(-nb_i // ranks_eff)
-        ws1 = _price(1, tried)
-        if tiles_mesh and ws1 <= ANALYTIC_TILE_BYTES and not prefer_mesh:
-            return _finish("local-batch", True, 1, tried, ws1,
+        ws1 = _price(1, tried1)
+        allow_no_room = (workspace_bytes is None or backend in (NATIVE, ONE_DEVICE, None))
+        if tiles_mesh and allow_no_room and ws1 <= ANALYTIC_TILE_BYTES and not prefer_mesh:
+            return _finish("local-batch", True, 1, tried1, ws1,
                            f"ws {ws1 / (1 << 20):.1f} MiB <= tile target")
-        if whole_mesh_available:
-            mp = _eval_provider()
-            why = (f"nb={nb_i} < P={ranks_eff} & single-mat ws {single_ws / (1 << 30):.2f} GiB > "
-                   f"{SINGLE_MATRIX_DISTRIBUTE_BYTES / (1 << 30):.1f} GiB"
-                   if prefer_mesh else "no room budget on distributed plan")
-            return _finish("distributed-face", False, 1, 0, mp, why)
-        return _finish("local-batch", True, 1, tried, ws1,
-                       "local-only (no whole-mesh provider)")
+        if whole_mesh_available or workspace_bytes is not None:
+            mp = ws1 if workspace_bytes is not None else _eval_provider()
+            return _finish("distributed-face", False, 1, 0, mp,
+                           speed_why if prefer_mesh else "no room budget on distributed plan")
+        return _finish("local-batch", True, 1, tried1, ws1, "local-only (no whole-mesh provider)")
 
     eff_room = int(room)
-    if tiles_mesh and room_test(lambda r, s=single_ws: s <= r, eff_room):
-        per_rank = -(-nb_i // ranks_eff)
+    if workspace_bytes is not None:
+        ws = int(workspace_bytes)
+        if eff_room <= 0 or not room_test(lambda r, w=ws: w <= r, eff_room):
+            return _finish("distributed-face", False, 1, 0, ws,
+                           f"ws {ws / (1 << 20):.1f} MiB > room {eff_room / (1 << 20):.1f} MiB")
+        return _choose_when_fits(
+            1, tried1, ws,
+            f"ws {ws / (1 << 20):.1f} MiB <= room {eff_room / (1 << 20):.1f} MiB "
+            f"(u={u_local:.2f} >= eta_mp={eta_mp:.2f})")
+
+    if tiles_mesh and eff_room > 0 and room_test(lambda r, s=single_ws: s <= r, eff_room):
+        per_rank = tried1
         while per_rank >= 1:
-            rounds = -(-(-(-nb_i // ranks_eff)) // per_rank)
+            rounds = -(-tried1 // per_rank)
             tried = -(-(-(-nb_i // rounds)) // ranks_eff)
             price = _price(rounds, tried)
             if room_test(lambda r, p=price: p <= r, eff_room):
-                if not prefer_mesh:
-                    return _finish(
-                        "local-batch", True, rounds, tried, price,
-                        f"fits room ({rounds} rd, {tried}/rank; "
-                        f"{'full batch' if nb_i >= ranks_eff else 'below 3.0 GiB threshold'})",
-                    )
-                if provider_bytes is None:
-                    return _finish(
-                        "distributed-face", False, 1, 0, single_ws,
-                        f"nb={nb_i} < P={ranks_eff} & single-mat ws "
-                        f"{single_ws / (1 << 30):.2f} GiB > "
-                        f"{SINGLE_MATRIX_DISTRIBUTE_BYTES / (1 << 30):.1f} GiB",
-                    )
-                mesh_price = _eval_provider()
-                if mesh_price is not None and room_test(lambda r, p=mesh_price: p <= r, eff_room):
-                    return _finish(
-                        "distributed-face", False, 1, 0, mesh_price,
-                        f"nb={nb_i} < P={ranks_eff} & single-mat ws "
-                        f"{single_ws / (1 << 30):.2f} GiB > "
-                        f"{SINGLE_MATRIX_DISTRIBUTE_BYTES / (1 << 30):.1f} GiB",
-                    )
-                return _finish("local-batch", True, rounds, tried, price,
-                               "mesh provider exceeds room; local-batch fits")
+                return _choose_when_fits(
+                    rounds, tried, price,
+                    f"fits room ({rounds} rd, {tried}/rank; "
+                    f"{'full batch' if nb_i >= ranks_eff else f'u={u_local:.2f} >= eta_mp={eta_mp:.2f}'})")
             per_rank = room_test(
-                lambda r, k=per_rank, p=price: min(k - 1, max(1, k * r // p)),
-                eff_room,
-            )
+                lambda r, k=per_rank, p=price: min(k - 1, max(1, k * r // p)), eff_room)
 
     mesh_price = _eval_provider()
-    reason = (
-        f"n={n_i} does not tile mesh"
-        if not tiles_mesh
-        else (f"local single-mat ws {single_ws / (1 << 30):.2f} GiB > room "
-              f"{eff_room / (1 << 30):.2f} GiB")
-    )
+    reason = (f"n={n_i} does not tile mesh" if not tiles_mesh
+              else f"local single-mat ws {single_ws / (1 << 30):.2f} GiB > room {eff_room / (1 << 30):.2f} GiB")
     return _finish("distributed-face", False, 1, 0, mesh_price, reason)
 
 
@@ -992,7 +957,7 @@ def workspace_bytes_per_rank(plan, op, shapes, dtype, *, checked=False) -> int:
             and mesh_platform(plan.mesh) == "CUDA"
             and not _cusolvermp.has_context(plan.mesh)):
         from lxkit import memory
-        if memory.run().get("linalg") == "local":
+        if memory.run().get("linalg", "local") in ("local", "auto"):
             norm_shapes = _ws._shapes(shapes)
             dt = np.dtype(dtype)
             if dt not in (np.dtype("float64"), np.dtype("complex128")):
@@ -1019,18 +984,6 @@ def _analysis_bytes(executable) -> int | None:
         return None
     return (int(stats.temp_size_in_bytes) + int(stats.output_size_in_bytes)
             - int(getattr(stats, "alias_size_in_bytes", 0) or 0))
-
-
-def _round_candidates(nb: int, ranks: int) -> list:
-    """Rounds tried in order: 1, then doubling, up to one matrix per rank per round."""
-    last = max(1, -(-int(nb) // int(ranks)))
-    out, r = [1], 2
-    while r < last:
-        out.append(r)
-        r *= 2
-    if last > 1:
-        out.append(last)
-    return out
 
 
 def eigh_rounds(nb: int, ranks: int, start: int = 1) -> tuple:
@@ -1075,72 +1028,59 @@ def _exchange(tag: str, payload: dict) -> list:
 
 
 def _measured_rounds(p, A, args, single: bool = False):
-    """Analytic byte-driven round selector for ``distributed`` plans resolved to ``one_device``.
+    """Round selector for ``distributed`` plans resolved to ``one_device`` via :func:`decide_route`.
 
-    Pure closed-form byte arithmetic (ZERO disk JSON cache, ZERO KV exchange, ZERO
-    throwaway library compiles; generalizes uniformly to CUDA, ROCm, and CPU):
-
-    1. Compute the analytic per-rank working set for each round count in ``candidates``.
-       Admit the fewest-round candidate whose analytic upper bound fits ``room`` with
-       zero XLA compiles.
-    2. Only inside the razor-thin boundary band where ``one_device_bytes <= room < upper``
-       (exact boundary test), check ``_program_bytes`` + local vendor workspace (memoized
-       in-memory in ``_MEASURED``) and return ``0`` to fall back to the leg's whole-mesh
-       library when even the tightest round overflows ``room``.
+    Admits analytic fit / 2D speed crossover with zero XLA compiles; only inside the
+    boundary band (``single_ws <= room < stack_ws``) verifies actual compiled footprint.
     """
     from distrib_la import resolve as _resolve
     dtypes = (A.dtype,) + tuple(x.dtype for x in args)
     shapes = (tuple(int(s) for s in A.shape),) + tuple(tuple(int(s) for s in x.shape) for x in args)
     room = None if p.budget_bytes is None else int(p.budget_bytes)
+    if room is None:
+        return 1 if single else None
     platform = _resolve.mesh_platform(p.mesh)
     library = _resolve._DISTRIBUTED_DEFAULT.get((p.op, platform))
     px, py = int(p.mesh.shape["x"]), int(p.mesh.shape["y"])
     ranks = px * py
-    nb = 1 if single else int(shapes[0][0])
-    n = int(shapes[0][-1])
-    width = int(shapes[1][-1]) if p.op == "solve_lu" and len(shapes) > 1 else None
-    width_eff = n if width is None else int(width)
-    candidates = [1] if single else _round_candidates(nb, ranks)
-    key = (p.op, _resolve.mesh_key(p.mesh), shapes, tuple(str(d) for d in dtypes),
-           room, p.requested_batched_route, bool(single))
+    nb, n = (1 if single else int(shapes[0][0])), int(shapes[0][-1])
+    width_eff = int(shapes[1][-1]) if p.op == "solve_lu" and len(shapes) > 1 else n
+    dec = decide_route(
+        p.op, nb=nb, n=n, dtype=dtypes[0], mesh=p.mesh, room=room,
+        width=width_eff, whole_mesh_available=True, platform=platform,
+        stage=f"distrib_la.{p.op}", record=True,
+    )
+    if dec.local_batch:
+        key = (p.op, _resolve.mesh_key(p.mesh), shapes, tuple(str(d) for d in dtypes),
+               room, p.requested_batched_route, bool(single))
+        ws = int(dec.workspace_bytes or 0)
+        line = (f"{p.op} 'distributed' {'x'.join(map(str, shapes[0]))} on the "
+                f"{px}x{py} {platform} mesh: analytic "
+                f"({ws / 1e9:.4f} GB <= room {room / 1e9:.2f} GB) "
+                f"-> one_device in {dec.rounds} round(s)")
+        _resolve._SIZE_DECISIONS.setdefault(("measured",) + key, line)
+        _resolve.announce_once(("distrib_la.plan", "measured", key),
+                               f"  [distrib_la.plan] {line}", scope="rank0")
+        return dec.rounds
 
-    if room is None:
-        return 1 if single else None
+    prefer_speed, _, _ = _speed_prefers_distributed(nb, n, ranks, dtypes[0])
+    if prefer_speed and room_test(
+            lambda rr, s=analytic_op_bytes(p.op, n, dtypes[0], width=width_eff): s <= rr, room):
+        try:
+            p._library_plan()
+        except (RuntimeError, ValueError):
+            return decide_route(
+                p.op, nb=nb, n=n, dtype=dtypes[0], mesh=p.mesh, room=room,
+                width=width_eff, whole_mesh_available=False, platform=platform,
+            ).rounds
+        return 0
 
-    def _record_measured(ws: int, route: str, reason: str) -> None:
-        record_routing_decision(
-            stage=f"distrib_la.{p.op}", op=p.op,
-            shape=f"{shapes[0]} {np.dtype(dtypes[0]).name}",
-            workspace_bytes=int(ws), room_bytes=int(room),
-            route=route, reason=reason, platform=platform,
-        )
-
-    for r in candidates:
-        share_r = 1 if single else max(1, -(-(-(-nb // r)) // ranks))
-        upper_r = analytic_op_bytes(
-            p.op, n, dtypes[0], nb=nb, mesh=p.mesh, rounds=r,
-            width=width_eff, include_face=True,
-        )
-        if room_test(lambda rr, u=upper_r: u <= rr, room):
-            line = (f"{p.op} 'distributed' {'x'.join(map(str, shapes[0]))} on the "
-                    f"{px}x{py} {platform} mesh: analytic "
-                    f"({upper_r / 1e9:.4f} GB <= room {room / 1e9:.2f} GB) "
-                    f"-> one_device in {r} round(s)")
-            _resolve._SIZE_DECISIONS.setdefault(("measured",) + key, line)
-            _resolve.announce_once(("distrib_la.plan", "measured", key),
-                                   f"  [distrib_la.plan] {line}", scope="rank0")
-            _record_measured(upper_r, "local-batch",
-                             f"fits room in {r} round(s), {share_r}/rank (analytic)")
-            return r
-
-    # Razor-thin boundary band (one_device_bytes <= room < upper_r): verify actual
-    # compiled one_device footprint + local solver workspace (memoized in memory only).
+    candidates = [1] if single else [r for r, _ in eigh_rounds(nb, ranks)]
     mkey = (p.op, _resolve.mesh_key(p.mesh), shapes, tuple(str(d) for d in dtypes),
             bool(single), tuple(candidates))
     costs = _MEASURED.get(mkey)
     if costs is None:
-        spec = P("x", "y") if single else P(None, "x", "y")
-        face = NamedSharding(p.mesh, spec)
+        face = NamedSharding(p.mesh, P("x", "y") if single else P(None, "x", "y"))
         abstract = tuple(jax.ShapeDtypeStruct(s, d, sharding=face)
                          for s, d in zip(shapes, dtypes))
         costs = {}
@@ -1164,16 +1104,26 @@ def _measured_rounds(p, A, args, single: bool = False):
             if costs.get(r) is not None and room_test(lambda rr, c=costs[r]: c <= rr, room)]
     if fits:
         chosen = fits[0]
-        _record_measured(costs[chosen], "local-batch",
-                         f"boundary check fits in {chosen} round(s)")
+        record_routing_decision(
+            stage=f"distrib_la.{p.op}", op=p.op,
+            shape=f"{shapes[0]} {np.dtype(dtypes[0]).name}",
+            workspace_bytes=int(costs[chosen]), room_bytes=int(room),
+            route="local-batch", reason=f"boundary check fits in {chosen} round(s)",
+            platform=platform,
+        )
         return chosen
     try:
         p._library_plan()
     except (RuntimeError, ValueError):
         return None
-    _record_measured(min(c for c in costs.values() if c is not None),
-                     "distributed-face",
-                     f"one_device exceeds room {room / (1 << 30):.2f} GiB -> {library}")
+    record_routing_decision(
+        stage=f"distrib_la.{p.op}", op=p.op,
+        shape=f"{shapes[0]} {np.dtype(dtypes[0]).name}",
+        workspace_bytes=min(c for c in costs.values() if c is not None),
+        room_bytes=int(room), route="distributed-face",
+        reason=f"one_device exceeds room {room / (1 << 30):.2f} GiB -> {library}",
+        platform=platform,
+    )
     return 0
 
 
@@ -2212,38 +2162,34 @@ class Plan:
 
 
 def _size_routed_library(op: str, requested: str, mesh_xy: Mesh, n, resolved: str) -> bool:
-    """``distributed`` resolved to the leg's library BY SIZE: ``n`` past the leg's
-    one-device row (:data:`distrib_la.resolve.ONE_DEVICE_MAX_N`), or on a room leg
-    (:data:`distrib_la.resolve.ONE_DEVICE_BY_ROOM`, the caller gave no room) past the
-    largest whole matrix the run's planning budget holds (``lxkit.memory.run()``: a value
-    every rank shares; none before the run resolves it, then no bound).  Recorded on the
-    route ledger (:func:`new_stack_routes`) when true.  A shape rule: no exchange."""
+    """True when ``distributed`` exceeded the one-device bound via :func:`decide_route`."""
     from distrib_la import resolve as _resolve
     if (str(requested).strip().lower() != "distributed" or n is None
             or resolved in (NATIVE, ONE_DEVICE)):
         return False
+    from lxkit import memory
     platform = _resolve.mesh_platform(mesh_xy)
-    bound = _resolve.ONE_DEVICE_MAX_N.get((op, platform))
-    if bound is None and (op, platform) in _resolve.ONE_DEVICE_BY_ROOM:
-        from lxkit import memory
-        budget = memory.run().get("budget")
-        bound = None if budget is None else _resolve.one_device_max_n(op, platform, int(budget))
-    if bound is None or int(n) <= int(bound):
+    budget = memory.run().get("budget")
+    bound = _resolve.one_device_max_n(op, platform, None if budget is None else int(budget))
+    if bound is None:
         return False
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    n_i = int(n)
+    dec = decide_route(
+        op, nb=px * py, n=n_i, mesh=mesh_xy, room=analytic_op_bytes(op, int(bound)),
+        workspace_bytes=analytic_op_bytes(op, n_i), platform=platform,
+        stage=f"distrib_la.resolve.{op}", record=False,
+    )
+    if dec.local_batch:
+        return False
     _resolve._SIZE_DECISIONS.setdefault(
-        ("batched-route", op, platform, px, py, int(n)),
-        f"{op} 'distributed' n={int(n)} on the {px}x{py} {platform} mesh: batched route "
-        f"'auto' -> {resolved}'s own entry (n > {bound}: the size route chose {resolved}; "
-        f"the default route (c) would solve each matrix whole on one device)")
+        ("batched-route", op, platform, px, py, n_i),
+        f"{op} 'distributed' n={n_i} on the {px}x{py} {platform} mesh: batched route "
+        f"'auto' -> {resolved}'s own entry (n > {bound}: the size route chose {resolved})")
     record_routing_decision(
-        stage=f"distrib_la.resolve.{op}",
-        op=op,
-        shape=f"n={int(n)} ({px}x{py})",
-        workspace_bytes=analytic_op_bytes(op, int(n)),
-        room_bytes=None,
-        route="distributed-face",
-        reason=f"n={int(n)} > {bound} -> {resolved} (batched_route='auto')",
+        stage=f"distrib_la.resolve.{op}", op=op, shape=f"n={n_i} ({px}x{py})",
+        workspace_bytes=int(dec.workspace_bytes or 0), room_bytes=None,
+        route="distributed-face", reason=f"n={n_i} > {bound} -> {resolved} (batched_route='auto')",
         platform=platform,
     )
     return True

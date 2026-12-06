@@ -118,37 +118,77 @@ def _concat_centres_fn(mesh, nd: int):
 
 @lru_cache(maxsize=None)
 def _tile_overlap_scan_fn(mesh):
-    """Fused tile overlap scan: outer scan over centres, inner scan over directions.
+    """Fused tile overlap scan using O(1/P) G-slab all_to_all + local GEMM + reduce_scatter.
 
-    Reshards each centre sphere to ``P(None, 'x', None, None)`` once per centre
-    and contracts all ``nd`` directions inside one compiled graph, returning
+    Streams centres (outer scan) and directions (inner scan) directly from band-sharded
+    spheres ``P(None, ('x','y'), None, None)``, matching ``common.mtxel_sweep``'s O(1/P)
+    pattern and eliminating the O(1/sqrt(P)) band-gather traffic per tile. Returns
     ``(m_c * nd, nb_pad, nb_pad)`` at ``P(None, 'x', 'y')`` ready for batched polar.
     """
-    sphere_x = NamedSharding(mesh, P(None, "x", None, None))
-    sphere_y = NamedSharding(mesh, P(None, "y", None, None))
-    block_xy = NamedSharding(mesh, P("x", "y"))
+    from common.collectives import warm_mesh_cliques
+    from common.contract_bands import (bands_to_contraction_slabs,
+                                       reduce_scatter_to_band_block)
+    from runtime.tiles import tile_units
+
+    warm_mesh_cliques(mesh)
+    axes = ("x", "y")
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    n_ranks = px * py
+    sphere_spec = band_sphere_spec()
+    sphere_sh = NamedSharding(mesh, sphere_spec)
     out_sh = NamedSharding(mesh, P(None, "x", "y"))
 
-    @partial(jax.jit, out_shardings=out_sh)
-    def _scan_overlaps(center_tile, neighbor_tile, c_indices, neigh_idx, g_idx, g_val):
+    def _scan_body(center_tile, neighbor_tile, c_indices, neigh_idx, g_idx, g_val):
+        nb_loc, ns, ngkmax = (int(v) for v in center_tile.shape[1:])
+        nb_pad = nb_loc * n_ranks
+        nbx, nby = nb_pad // px, nb_pad // py
+        gc = -(-ngkmax // n_ranks) * n_ranks
+        gs = gc // n_ranks
+        row_bytes = 2 * px * nb_pad * int(center_tile.dtype.itemsize)
+        fit = tile_units(row_bytes, nbx)
+        n_panels = -(-nbx // fit)
+        width = -(-nbx // n_panels)
+
+        def _contract_edge(bra_g, ket_g):
+            if n_ranks == 1:
+                return jnp.einsum("bsg,nsg->bn", bra_g, ket_g, optimize=True)
+            if n_panels == 1:
+                part = jnp.einsum("bsg,nsg->bn", bra_g, ket_g, optimize=True)
+                return reduce_scatter_to_band_block(part, px=px, py=py, axes=axes)
+            bra_rows = bra_g.reshape(px, nbx, ns, gs)
+
+            def _panel(j, acc):
+                idx = j * width + jnp.arange(width, dtype=jnp.int32)
+                bra = jnp.take(bra_rows, idx, axis=1, mode="fill", fill_value=0).reshape(
+                    px * width, ns, gs)
+                part = jnp.einsum("bsg,nsg->bn", bra, ket_g, optimize=True)
+                return jax.lax.dynamic_update_slice_in_dim(
+                    acc, reduce_scatter_to_band_block(part, px=px, py=py, axes=axes),
+                    j * width, axis=0)
+
+            return jax.lax.fori_loop(
+                0, n_panels, _panel,
+                jnp.zeros((n_panels * width, nby), bra_g.dtype))[:nbx, :]
+
         def _one_center(_, c_xs):
             c_i, n_ids_c, g_idx_c, g_val_c = c_xs
-            center_xy = jax.lax.dynamic_slice_in_dim(center_tile, c_i, 1, axis=0)
-            center_x = jax.lax.with_sharding_constraint(center_xy, sphere_x)
+            center_loc = jax.lax.dynamic_slice_in_dim(center_tile, c_i, 1, axis=0)
+            center_g = (center_loc[0] if n_ranks == 1 else
+                        bands_to_contraction_slabs(
+                            center_loc, band_axis=1, slab_axis=3, carrier=gc, axes=axes)[0])
+            bra_g = jnp.conj(center_g)
 
             def _one_dir(_, d_xs):
                 n_i, g_i, g_v = d_xs
-                neighbor_xy = jax.lax.dynamic_slice_in_dim(neighbor_tile, n_i, 1, axis=0)
-                neighbor = jnp.take(neighbor_xy, g_i, axis=-1)
+                neighbor_loc = jax.lax.dynamic_slice_in_dim(neighbor_tile, n_i, 1, axis=0)
+                neighbor = jnp.take(neighbor_loc, g_i, axis=-1)
                 neighbor = jnp.where(
                     g_v[None, None, None, :], neighbor,
                     jnp.zeros((), dtype=neighbor.dtype))
-                neighbor_y = jax.lax.with_sharding_constraint(neighbor, sphere_y)
-                raw = jnp.einsum(
-                    "kbsg,knsg->kbn", jnp.conj(center_x), neighbor_y,
-                    optimize=True)[0]
-                raw = jax.lax.with_sharding_constraint(raw, block_xy)
-                return None, raw
+                ket_g = (neighbor[0] if n_ranks == 1 else
+                         bands_to_contraction_slabs(
+                             neighbor, band_axis=1, slab_axis=3, carrier=gc, axes=axes)[0])
+                return None, _contract_edge(bra_g, ket_g)
 
             _, raw_c = jax.lax.scan(_one_dir, None, (n_ids_c, g_idx_c, g_val_c))
             return None, raw_c
@@ -156,6 +196,18 @@ def _tile_overlap_scan_fn(mesh):
         _, raw_all = jax.lax.scan(
             _one_center, None, (c_indices, neigh_idx, g_idx, g_val))
         return raw_all.reshape((-1,) + raw_all.shape[2:])
+
+    per_rank = jax.shard_map(
+        _scan_body, mesh=mesh,
+        in_specs=(sphere_spec, sphere_spec, P(), P(), P(), P()),
+        out_specs=P(None, "x", "y"), check_vma=False)
+
+    @partial(jax.jit, out_shardings=out_sh)
+    def _scan_overlaps(center_tile, neighbor_tile, c_indices, neigh_idx, g_idx, g_val):
+        return per_rank(
+            jax.lax.with_sharding_constraint(center_tile, sphere_sh),
+            jax.lax.with_sharding_constraint(neighbor_tile, sphere_sh),
+            c_indices, neigh_idx, g_idx, g_val)
 
     return _scan_overlaps
 

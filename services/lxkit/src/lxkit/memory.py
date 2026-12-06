@@ -32,6 +32,48 @@ TRACE = os.environ.get("LORRAX_MEMORY_TRACE", "")
 CALIBRATE = STRICT or os.environ.get("LORRAX_MEMORY_RECEIPTS", "") == "calibrate"
 NMU2_REPORT = os.environ.get("LORRAX_NMU2_BACKUP", "") == "report"
 POLL_SECONDS = 0.01                     # the BFC bytes_in_use poll (calibrate only)
+DIAGNOSTICS_MODES = ("off", "trace", "strict")
+
+
+def resolve_diagnostics(mode: Optional[str] = None, *, env=None) -> str:
+    """Resolve unified diagnostics level ``off | trace | strict`` from explicit mode or env."""
+    if mode is not None and str(mode).strip():
+        norm = str(mode).strip().lower()
+        if norm not in DIAGNOSTICS_MODES:
+            raise ValueError(
+                f"diagnostics={mode!r} invalid; expected {' | '.join(DIAGNOSTICS_MODES)}.")
+        return norm
+    src = os.environ if env is None else env
+    truthy = ("1", "true", "yes", "on")
+    if (src.get("LORRAX_MEMORY_STRICT", "").strip().lower() in truthy
+            or src.get("LORRAX_SANITY", "").strip().lower() == "strict"):
+        return "strict"
+    if (src.get("LORRAX_DEBUG_PRINT", "").strip().lower() in truthy
+            or src.get("LORRAX_MEM_DEBUG", "").strip().lower() in truthy
+            or bool(src.get("LORRAX_MEMORY_TRACE", "").strip())
+            or src.get("LORRAX_MEMORY_RECEIPTS", "").strip().lower() == "calibrate"):
+        return "trace"
+    return "off"
+
+
+def diagnostics_env(mode: str, *, trace_path: str = "lorrax_memory_trace.jsonl") -> dict[str, str]:
+    """Map unified ``diagnostics = off | trace | strict`` to canonical LORRAX env-var settings."""
+    norm = resolve_diagnostics(mode)
+    if norm == "off":
+        return {
+            "LORRAX_DEBUG_PRINT": "0",
+            "LORRAX_MEMORY_RECEIPTS": "",
+            "LORRAX_MEMORY_TRACE": "",
+            "LORRAX_MEMORY_STRICT": "0",
+            "LORRAX_SANITY": "warn",
+        }
+    return {
+        "LORRAX_DEBUG_PRINT": "1",
+        "LORRAX_MEMORY_RECEIPTS": "calibrate",
+        "LORRAX_MEMORY_TRACE": str(trace_path),
+        "LORRAX_MEMORY_STRICT": "1" if norm == "strict" else "0",
+        "LORRAX_SANITY": "strict" if norm == "strict" else "warn",
+    }
 
 
 @dataclass(frozen=True)
@@ -563,7 +605,11 @@ def unpriced(what: str, then: str = "priced 0") -> None:
 
 # --- limit, budget, room ---------------------------------------------------------------------------
 def _outside(leg, linalg: str = "local") -> float:
-    """Bytes outside the allocator: the leg's row, plus its providers' contexts if distributed."""
+    """Bytes outside the allocator: the leg's row, plus its providers' contexts if distributed.
+
+    Under ``linalg = auto`` no distributed vendor context is withheld upfront; stages
+    only reserve one (:func:`contexts`) when ``decide_route`` selects distributed LA.
+    """
     return float(leg.outside_allowance) + (float(leg.distributed_context[0]) if linalg == "distributed" else 0.0)
 
 
@@ -574,13 +620,12 @@ def pool_reservation(total: float, leg) -> float:
 
 def contexts(layouts: int = 1) -> Term:
     """The providers' contexts a route opens where the budget did not withhold them: the first
-    (the leg's ``distributed_context``) under ``linalg = local``; each of ``layouts - 1`` further
-    contexts (the leg's ``second_context``: cuSOLVERMp's other grid layout) always, since the
-    budget withholds one."""
+    (the leg's ``distributed_context``) under ``linalg = local | auto``; each of ``layouts - 1``
+    further contexts (the leg's ``second_context``: cuSOLVERMp's other grid layout) always."""
     leg = _leg()
     size, src = getattr(leg, "distributed_context", (0.0, "")) if leg.accelerator else (0.0, "")
     more, more_src = getattr(leg, "second_context", (0.0, "")) if leg.accelerator else (0.0, "")
-    first = size if _RUN.get("linalg", "local") == "local" else 0.0
+    first = size if _RUN.get("linalg", "local") in ("local", "auto") else 0.0
     extra = max(0, int(layouts) - 1) * float(more)
     if not extra:
         return Term(first, source=src)

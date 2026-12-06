@@ -192,40 +192,10 @@ _DISTRIBUTED_DEFAULT = {
     ("solve_lu", "ROCM"): NATIVE2D,
 }
 
-#: ``distributed`` by SIZE — (op, leg) → the largest ``n`` that
-#: ``distributed`` serves with ``one_device`` (each matrix whole on one
-#: device, the leg's native solver).  ONE row per leg that measured it; a
-#: leg without a row keeps its library for every ``n``.  The bound is in
-#: ``n`` and was measured at complex128, the larger of the two dtypes, so
-#: float64 is inside it.  A caller's room still caps the route
-#: (:func:`_size_route`), so a row never puts a matrix on a rank that the
-#: caller found it does not fit.
-#:
-#: ROCM (MI250X GCD, 64 GB; pool logs ``distla_bound1``, ``distla_lubig*``):
-#:   eigh 16384: the one-device program at n = 16384 complex128 takes 42.4 s
-#:     (native 42.1 s; the former 2x2 library 76.4 s), peak 27.9 GB per rank,
-#:     resid 9e-15.  Beyond 16384 ELPA takes over (the capacity route).  16384 is a
-#:     MEASURED-COVERAGE bound, not a correctness one: jnp.linalg.eigh (rocSOLVER
-#:     zheevd) is exact at n = 20480 (60.5 s, peak 35.2 GB, resid 8.4e-15) and
-#:     24576 (120.2 s, 50.75 GB, 8.1e-15) complex128 (pool logs lurc_e_*).
-#:   solve_lu: the CAPACITY of one GCD, a room leg (:data:`ONE_DEVICE_BY_ROOM`) as on CUDA:
-#:     the largest n whose priced one-device program (``_one_device.one_device_bytes``:
-#:     5 n^2 x 16 B, complex128) fits the caller's room.  There is no speed crossover below
-#:     it: one-device (distrib_la.local_lu) vs the former 2x2 library, complex128,
-#:     n = 8192 0.72 vs 3.63 s, 12288 1.53 vs 10.4 s, 16384 4.10 vs 16.1 s; one-device
-#:     20480 6.18 s, 24576 13.3 s, 26624 14.2 s, 28672 22.7 s (peak 52.9 GB,
-#:     resid <= 1.1e-14), 30720 out of memory (pool logs lurc_f_*, lurc_k_*,
-#:     distla_lubigs).  The former 8192 was a correctness cap: rocBLAS trsm's
-#:     in-place path is wrong past a 2^31-byte span (ROCSOLVER_LU_REPORT.md);
-#:     local_lu solves such systems on a span-blocked path, so the native LU is
-#:     exact at every n here.
+#: Leg-measured ceiling for ``distributed`` -> ``one_device`` when not room-bounded.
 ONE_DEVICE_MAX_N = {("eigh", "ROCM"): 16384}
 
-#: ``one_device`` ROUNDS by leg row: the per-rank element allowance of one round (whole
-#: matrices of n x max(n, width) elements up to ROUND_N^2 per rank, at least one), DECOUPLED
-#: from the selection bound above so that a stack's per-rank peak never rises above main's
-#: (owner rule): these are the rows main 4bae15f55 planned its rounds with.  A single matrix
-#: above ROUND_N that ONE_DEVICE_MAX_N selects runs one matrix per rank per round.
+#: Per-round element allowance for ``one_device`` stacks (caps per-rank peak).
 ONE_DEVICE_ROUND_N = {
     ("eigh", "ROCM"):     16384,
     ("solve_lu", "ROCM"): 8192,
@@ -233,22 +203,11 @@ ONE_DEVICE_ROUND_N = {
 
 
 def one_device_round_n(op: str, platform: str, bound: int) -> int:
-    """The rounds' bound for a selection bound ``bound``: ``min(bound, ONE_DEVICE_ROUND_N row)``
-    (the bound itself on a leg without a round row, e.g. a room leg).  A shape rule."""
+    """The rounds' bound for a selection bound ``bound``: ``min(bound, ONE_DEVICE_ROUND_N row)``."""
     r = ONE_DEVICE_ROUND_N.get((op, str(platform)))
     return int(bound) if r is None else min(int(bound), int(r))
 
-#: ``distributed`` by ROOM -- the (op, leg) pairs whose ``one_device`` bound is not a number
-#: but the caller's per-rank room: the largest ``n`` whose one whole matrix's priced program
-#: (:func:`distrib_la._one_device.one_device_bytes`) fits it, and the rounds hold whole
-#: matrices within the same room.  Without a room (or a zero room) the leg's library runs, so
-#: no matrix is ever put on a rank that a caller has not priced; the size ceiling is the
-#: library's.  CUDA: jaxlib's cuSOLVER per device against cuSOLVERMp, measured on A100-SXM4
-#: (P=4 2x2, complex128, ``dla_sweep``): eigh n=312 x64 0.022 s vs 1.97 s, n=8192 x4 2.05 vs
-#: 6.53 s, n=16384 x4 13.7 vs 29.0 s; solve_lu n=312 x64 0.0075 vs 0.307 s, n=8192 x4 0.44 vs
-#: 1.72 s, n=16384 x4 2.88 s (cuSOLVERMp ran out of device memory); residuals <= 1.7e-14 on
-#: both, cuSOLVER's LU exact through 16384 (the rocBLAS trsm defect of distrib_la.local_lu
-#: does not occur there).
+#: (op, leg) pairs whose ``one_device`` bound is derived from the caller's per-rank room.
 ONE_DEVICE_BY_ROOM = frozenset({("eigh", "CUDA"), ("solve_lu", "CUDA"), ("solve_lu", "ROCM")})
 #: ``auto`` cholesky / solve_lu: the leg's FFI candidate on a true-2-D mesh
 #: (else native).  CUDA only: cuSOLVERMp.  A leg without a row resolves
@@ -804,51 +763,40 @@ def one_device_max_n(op: str, platform: str, room: int | None = None) -> int | N
 
 
 def _size_route(op: str, mesh_xy, n, room: int | None = None) -> str | None:
-    """Guard 1b: ``one_device`` when the leg has a size row, ``n`` is known and
-    within it, and (given a ``room``) one whole matrix's analytic working set
-    (:func:`distrib_la.plan.analytic_op_bytes`) fits that room; None (the leg's
-    library) otherwise.  Announced once per decision and recorded in the unified
-    :func:`distrib_la.plan.routing_decisions` ledger."""
+    """Guard 1b: delegate single-matrix HBM admission to :func:`distrib_la.plan.decide_route`."""
     platform = mesh_platform(mesh_xy)
     bound = one_device_max_n(op, platform, room)
     if bound is None or n is None:
         return None
     px, py = _mesh_shape(mesh_xy)
-    # Every room leg has a whole-mesh provider, including pure-JAX ROCM LU.
+    n_i = int(n)
+    by_room = (op, platform) in ONE_DEVICE_BY_ROOM
     library = _DISTRIBUTED_DEFAULT.get((op, platform)) or "no library (refused)"
-    chosen = ONE_DEVICE if int(n) <= bound else library
-    from distrib_la.plan import analytic_op_bytes, record_routing_decision, room_test
-    need = analytic_op_bytes(op, int(n))
-    priced = ""
-    if chosen == ONE_DEVICE and room is not None:
-        if room_test(lambda r, nd=need: nd > int(r), room):
-            chosen = library
-        priced = (f"; one whole matrix {need / 1e9:.2f} GB/rank "
-                  f"{'over' if chosen != ONE_DEVICE else 'within'} room {int(room) / 1e9:.2f} GB")
-    _SIZE_DECISIONS.setdefault(
-        (op, platform, px, py, int(n), None if room is None else int(room)),
-        f"{op} 'distributed' n={int(n)} on the {px}x{py} {platform} mesh: {chosen}, "
-        f"size route ({'room' if (op, platform) in ONE_DEVICE_BY_ROOM else 'ONE_DEVICE_MAX_N'}: "
-        f"n <= {bound} -> {ONE_DEVICE}, larger -> {library}"
-        f"{priced})")
-    record_routing_decision(
-        stage=f"distrib_la.resolve.{op}",
-        op=op,
-        shape=f"n={int(n)} ({px}x{py})",
-        workspace_bytes=int(need),
-        room_bytes=None if room is None else int(room),
-        route="local-batch" if chosen == ONE_DEVICE else "distributed-face",
-        reason=(f"size route: n={int(n)} {'<=' if int(n) <= bound else '>'} {bound} -> {chosen}{priced}"),
-        platform=platform,
+    from distrib_la.plan import analytic_op_bytes, decide_route
+    need = analytic_op_bytes(op, n_i)
+    # Pass the exact caller room on room legs so room_class records tests on that room;
+    # on fixed-cap legs, cap at bound_bytes when room is absent or n exceeds bound.
+    eff_room = (room if (by_room or (room is not None and n_i <= bound))
+                else analytic_op_bytes(op, int(bound)))
+    dec = decide_route(
+        op, nb=px * py, n=n_i, mesh=mesh_xy, room=eff_room,
+        workspace_bytes=need, platform=platform,
+        stage=f"distrib_la.resolve.{op}", record=True,
     )
+    chosen = ONE_DEVICE if (dec.local_batch and n_i <= bound) else library
+    priced = ("" if room is None else
+              f"; one whole matrix {need / 1e9:.2f} GB/rank "
+              f"{'within' if chosen == ONE_DEVICE else 'over'} room {int(room) / 1e9:.2f} GB")
+    src = "room" if by_room else "ONE_DEVICE_MAX_N"
+    _SIZE_DECISIONS.setdefault(
+        (op, platform, px, py, n_i, None if room is None else int(room)),
+        f"{op} 'distributed' n={n_i} on the {px}x{py} {platform} mesh: {chosen}, "
+        f"size route ({src}: n <= {bound} -> {ONE_DEVICE}, larger -> {library}{priced})")
     announce_once(
         ("distrib_la.resolve", op, "size-route", platform, px, py, chosen),
         f"  [distrib_la.resolve] {op} 'distributed' on the {px}x{py} {platform} "
-        f"mesh: size route ({'the room' if (op, platform) in ONE_DEVICE_BY_ROOM else 'leg row ONE_DEVICE_MAX_N'}, n <= {bound} -> "
-        f"'{ONE_DEVICE}', larger -> '{library}'): n={int(n)} -> '{chosen}'.  "
-        f"'{ONE_DEVICE}' solves each matrix whole on one device with the native "
-        f"kernel and returns the caller's P(None,'x','y') layout; an explicit "
-        f"'{library}' is honoured as named{priced}.", scope="rank0")
+        f"mesh: size route ({'the room' if by_room else 'leg row ONE_DEVICE_MAX_N'}, n <= {bound} -> "
+        f"'{ONE_DEVICE}', larger -> '{library}'): n={n_i} -> '{chosen}'{priced}.", scope="rank0")
     return ONE_DEVICE if chosen == ONE_DEVICE else None
 
 

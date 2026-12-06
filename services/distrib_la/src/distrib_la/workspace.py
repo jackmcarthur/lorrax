@@ -9,17 +9,15 @@ import numpy as np
 from distrib_la.resolve import ONE_DEVICE, mesh_platform
 
 
-def provider_contexts(plan):
+def provider_contexts(plan, *, route_decision=None):
     """Extra vendor-grid allowance not already withheld by the run budget.
 
-    Pure-JAX, one-device and panel routes reuse the ordinary leg context.
-    This is current run metadata, never part of a cached executable price.
-    cuSOLVERMp unifies eigh, LU, Cholesky and subspace ops onto a single
-    row-major grid context for the life of the process
-    (``_cusolvermp.get_or_init_context(mesh, col_major=False)``), so only one
-    context layout is priced (``lxkit.memory.contexts(layouts=1)``).
+    Pure-JAX, one-device, local-batch and panel routes reuse the ordinary leg context.
+    Only stages routed to a distributed vendor library charge a vendor context.
     """
     from lxkit import memory
+    if route_decision is not None and getattr(route_decision, "local_batch", False):
+        return memory.Term()
     return memory.contexts() if plan.backend in ("cusolvermp", "scalapack", "elpa") else memory.Term()
 
 
