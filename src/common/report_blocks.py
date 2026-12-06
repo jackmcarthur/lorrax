@@ -335,7 +335,7 @@ def _indented(column: int, text: str) -> list[str]:
 
 
 def message_lines(msg: Message, *, indent: int = 0) -> list[str]:
-    """A message block: kind and text, ``[id]`` ending at column 100, then the
+    """A message block: kind and text, ``[id]`` ending at column 92, then the
     ``found / needs`` line, the free lines and ``fix:``, all at the text column."""
     if msg.kind not in KINDS:
         raise ValueError(f"message_lines: kind {msg.kind!r} is not one of {KINDS}")
@@ -377,7 +377,7 @@ def message_detail(msg: Message) -> str | None:
 def message_repeat_lines(msg: Message, count: int, *, indent: int = 0,
                          detail: str | None = None) -> list[str]:
     """A message whose id was printed in full before: ``<text> again (<count>)``
-    with the ``[id]`` ending at column 100, then ``detail`` (wrapped, never cut)
+    with the ``[id]`` ending at column 92, then ``detail`` (wrapped, never cut)
     when given."""
     tag = f"[{msg.id}]"
     column = indent + TEXT_COL
@@ -433,6 +433,9 @@ def warnings_summary_lines(messages: Sequence[Message]) -> list[str]:
     return lines
 
 
+#: Matches ``GATE <id>[: ]`` including hyphenated and dotted IDs (never a trailing sentence dot).
+GATE_RE = re.compile(r"\bGATE\s+([A-Za-z0-9_]+(?:[.-][A-Za-z0-9_]+)*):?\s*")
+
 #: Clauses of a refusal's text, in LORRAX's ``GATE <id>: lead; got: ...; want:
 #: ...; fix: ...; why: ...`` grammar.
 _CLAUSE = re.compile(r"(?:^|;\s+)(got|want|fix|why|doc):\s*", re.IGNORECASE)
@@ -447,7 +450,7 @@ def message_from_exception(error: BaseException) -> Message:
     stays on stderr.
     """
     raw = " ".join(str(error).split())
-    gate = re.search(r"GATE (\w+):?\s*", raw)
+    gate = GATE_RE.search(raw)
     ident = gate.group(1) if gate else "unclassified"
     body = raw[gate.end():] if gate else raw
     pieces = _CLAUSE.split(body)
@@ -685,7 +688,7 @@ DETAIL_LABEL = 15
 
 def stage_detail(label: str | None, value: str) -> list[str]:
     """A detail row under the current stage: indent 6, ``label`` padded to 15,
-    the value at column 21 and wrapped at 100.  Without a label the value
+    the value at column 21 and wrapped at 92.  Without a label the value
     starts at the indent; each of its own lines is one row.  With a label and a
     value of several lines (a small table under its key) the first line follows
     the label and every further line is kept verbatim at column 21."""
@@ -723,7 +726,7 @@ def timing_lines(rows: Sequence[TimingRow], *, wall: float, compile: str | None 
     ``total run`` row closes the table.  ``device_gb`` is the row's pool
     high-water, the largest over ranks when they were gathered (``n_ranks``).
     Below the table: the compile line, the driver's ``notes`` (each wrapped at
-    100 columns), then ``budget``, ``device peak`` (GB and
+    92 columns), then ``budget``, ``device peak`` (GB and
     the row that set it) and ``host peak`` (largest and smallest GB per rank),
     each only when given.  Fractions are of ``wall``.
     """
@@ -754,12 +757,16 @@ def timing_lines(rows: Sequence[TimingRow], *, wall: float, compile: str | None 
         verdict = ("" if not budget_gb else
                    " (within the budget)" if device_peak[0] <= budget_gb else
                    " (OVER the budget)")
-        lines += kv_lines([("device peak",
-                            f"{device_peak[0]:.2f} GB in {device_peak[1]}{over}{verdict}")])
+        peak_val = wrap_value(
+            f"{device_peak[0]:.2f} GB in {device_peak[1]}{over}{verdict}",
+            first_col=LABEL + 2)
+        lines += kv_lines([("device peak", peak_val[0])]) + peak_val[1:]
     if host_peak is not None:
         high, low = host_peak
-        lines += kv_lines([("host peak", f"{high:.2f} GB per rank{over}" + (
-            f" (min {low:.2f} GB)" if over else ""))])
+        host_val = wrap_value(
+            f"{high:.2f} GB per rank{over}" + (f" (min {low:.2f} GB)" if over else ""),
+            first_col=LABEL + 2)
+        lines += kv_lines([("host peak", host_val[0])]) + host_val[1:]
     return lines
 
 
@@ -857,6 +864,7 @@ def closing_lines(driver: str, status: str, *, ended: datetime, wall_s: float,
 
 
 __all__ = [
+    "GATE_RE",
     "INPUT_STATES",
     "KINDS",
     "LABEL",

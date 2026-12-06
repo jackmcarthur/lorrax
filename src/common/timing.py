@@ -17,7 +17,8 @@ prints::
 
 ``announce=True`` (default) emits 60 s ``.. still running`` heartbeats on rank 0's
 live stream (kept out of the permanent ``.out`` file unless verbose).  Normal
-section ``->``/``<-`` traces are DEBUG; ``[EXC]`` exception exits stay INFO.
+section ``->``/``<-`` traces are DEBUG; ``[EXC]`` exception exits stay INFO on
+the live rank stream and enter the permanent ``.out`` file only when verbose.
 """
 
 from __future__ import annotations
@@ -33,7 +34,7 @@ from contextlib import contextmanager
 from functools import wraps
 from typing import Any, Callable
 
-from common.log import block, get_logger
+from common.log import get_logger
 
 # Stage cadence: LORRAX_DEBUG_PRINT=1 traces section entry/exit up to depth 3;
 # announce=True emits 60 s heartbeats on rank 0's live stream (and [EXC] at INFO).
@@ -112,9 +113,9 @@ def set_memory_sink(sink=None) -> None:
     memory.set_sink(sink)
 
 
-#: The stage-cadence logger; its lines carry the ``stage`` block.
+#: The stage-cadence logger; ``_STAGE_TRACE`` keeps ``[stage ...]`` lines off ``.out`` unless verbose.
 _STAGE_LOG = get_logger("stage")
-_STAGE_BLOCK = block("stage")
+_STAGE_TRACE = {"lorrax": {"block": "stage", "trace": True}}
 
 
 def _trace_level(*, depth: int = 0, manual: bool = False, failed: bool = False) -> int:
@@ -124,7 +125,7 @@ def _trace_level(*, depth: int = 0, manual: bool = False, failed: bool = False) 
 
 def _trace(msg: str, *, level: int = logging.INFO) -> None:
     """One ``[stage hh:mm:ss]`` line at ``level`` (:func:`_trace_level`)."""
-    _STAGE_LOG.log(level, f"[stage {time.strftime('%H:%M:%S')}] {msg}", extra=_STAGE_BLOCK)
+    _STAGE_LOG.log(level, f"[stage {time.strftime('%H:%M:%S')}] {msg}", extra=_STAGE_TRACE)
 
 
 def _safe_trace(msg: str, *, level: int = logging.INFO) -> None:
@@ -786,18 +787,18 @@ def fmt_wall(seconds: float) -> str:
 
 
 def _right_align(left: str, right: str) -> str:
-	"""``left`` with ``right`` ending at column 100 (two spaces at least)."""
+	"""``left`` with ``right`` ending at column 92 (two spaces at least)."""
 	return left + " " * max(STAGE_WIDTH - len(left) - len(right), 2) + right
 
 
 def stage_banner(index: int, total: int, title: str, clock: str) -> str:
-	"""A manual stage's opening line: ``[i/N] title``, the clock ending at column 100."""
+	"""A manual stage's opening line: ``[i/N] title``, the clock ending at column 92."""
 	return _right_align(f"[{int(index)}/{int(total)}] {title}", str(clock))
 
 
 def stage_result(text: str, *, wall_s: float, device_gb: float | None = None) -> str:
 	"""A manual stage's closing line: ``=> text`` at the row indent, then
-	``<wall> · <device peak> GB`` ending at column 100; the wall alone when no
+	``<wall> · <device peak> GB`` ending at column 92; the wall alone when no
 	device peak was measured."""
 	right = fmt_wall(wall_s) + (f" · {float(device_gb):.2f} GB"
 	                           if device_gb is not None else "")

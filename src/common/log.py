@@ -27,12 +27,12 @@ environment alias ``LORRAX_DEBUG_PRINT=1``.  The handlers read it on every
 record, not at install, because a deck may be read after the session opened.
 
 Two blocks are the main log's own cadence and print verbatim at column 0:
-``stage`` (``common.timing``'s ``[i/N]`` banners, ``=>`` lines and ``[EXC]``
-exits, logger ``lorrax.stage``) and, in verbose mode only, ``progress``
-(``LoopProgress``, logger ``lorrax.progress``) and ``.. still running``
-heartbeats (which always stream live on rank 0's stdout without littering
-the permanent ``.out`` file).  A ``memory`` block is held by the report and
-printed only in verbose mode.
+``stage`` (``common.timing``'s ``[i/N]`` banners and ``=>`` lines, logger
+``lorrax.stage``) and, in verbose mode only, ``progress`` (``LoopProgress``,
+logger ``lorrax.progress``), ``.. still running`` heartbeats, and
+``[stage ...]`` section traces including ``[EXC]`` exits (all of which still
+stream live on rank 0's stdout without littering the permanent ``.out`` file).
+A ``memory`` block is held by the report and printed only in verbose mode.
 
 The two handlers are installed once per driver run by
 ``runtime.run_session`` (:func:`install_session`), and only there:
@@ -251,9 +251,9 @@ class MainLogHandler(_QuietHandler):
             blk = fields.get("block")
             if not blk or self.on_detail is None:
                 return False
-            # Live progress bars and heartbeats stay on the rank stream
-            # (stdout / rank0.log) rather than cluttering the permanent .out.
-            if blk == "progress" or fields.get("heartbeat"):
+            # Live progress bars, heartbeats, and [stage ...] traces (incl. [EXC])
+            # stay on the rank stream (stdout / rank0.log) without cluttering .out.
+            if blk == "progress" or fields.get("heartbeat") or fields.get("trace"):
                 return bool(self.verbose())
             return True
         return self.on_debug is not None and bool(self.verbose())

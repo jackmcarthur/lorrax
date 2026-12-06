@@ -71,8 +71,8 @@ def metal_dft_efermi_ry(wfn):
         "output/band_structure/fermi_energy")
     if text is None:
         raise ValueError(
-            f"GATE htransform_metal_fermi_level: got a metal WFN (fractional "
-            f"occupations) with "
+            "GATE htransform_metal_fermi_level: got a metal WFN (fractional "
+            "occupations) with "
             + ("no QE schema that authenticates it" if path is None else
                f"no output/band_structure/fermi_energy in {path}")
             + "; want QE's DFT E_F; why: a metal's bands are written relative "
@@ -222,7 +222,6 @@ def band_character_and_moments(*, colors, moments_grid, velocity, wfn, sym,
     if not colors and not moments_grid and velocity is None:
         return []
     from functools import partial
-    import jax.numpy as jnp
     from gw.degen_average import average_within_degenerate_sets
     from psp.pseudos import load_pseudopotentials
     from .fh_interp import build_fH_R, require_newton_converged
@@ -231,8 +230,10 @@ def band_character_and_moments(*, colors, moments_grid, velocity, wfn, sym,
                           operator_diagonals, orbital_totals,
                           path_orbital_moments, stored_velocity, _operator_R_batch)
 
+    from common.preprocessing_output import kv_block_lines
+
     report.heading("Band character and moments")
-    log = report.emit
+    emit_rows = lambda rows: report.emit_lines(kv_block_lines(rows))
     kgrid = (int(meta.nkx), int(meta.nky), int(meta.nkz))
     nk, nb_fit = int(ctilde.shape[0]), int(ctilde.shape[1])
     band_start = int(result["band_start"])
@@ -268,24 +269,24 @@ def band_character_and_moments(*, colors, moments_grid, velocity, wfn, sym,
         wfn, (band_start, band_start + nb_fit), mesh, sym,
         pseudos=pseudos, channels=channels)
     axis, axis_source = magnetization_axis(wfn)
-    log(f"  [band operators] {len(names)} on {nk} coarse k x {nb_fit} "
-        f"bands: {', '.join(names)}")
-    log(f"  magnetization axis n = ({axis[0]:+.5f}, {axis[1]:+.5f}, "
-        f"{axis[2]:+.5f}) from {axis_source}")
+    emit_rows([
+        ("band operators", f"{len(names)} on {nk} coarse k x {nb_fit} bands: {', '.join(names)}"),
+        ("axis n", f"({axis[0]:+.5f}, {axis[1]:+.5f}, {axis[2]:+.5f}) from {axis_source}"),
+    ])
 
-    def spin_lines(where, mu, m):
-        return [f"  [{where}] E_F = {mu * RYD_TO_EV:.5f} eV (Fermi-Dirac kT = "
-                f"{kT:.5f} Ry, {kT_note}; N = {nelec:g} electrons)",
-                f"  [{where}] sum_occ <sigma> = ({m[0]:+.5f}, {m[1]:+.5f}, "
-                f"{m[2]:+.5f}); along n: {float(axis @ m):+.5f}"]
+    def spin_rows(where, mu, m):
+        return [
+            (f"{where} E_F", f"{mu * RYD_TO_EV:.5f} eV (Fermi-Dirac kT = "
+                             f"{kT:.5f} Ry, {kT_note}; N = {nelec:g} electrons)"),
+            (f"{where} spin", f"sum_occ <sigma> = ({m[0]:+.5f}, {m[1]:+.5f}, "
+                              f"{m[2]:+.5f}); along n: {float(axis @ m):+.5f}"),
+        ]
 
     # Coarse-grid sums: a direct (uninterpolated) check of the grid route.
     diag = np.asarray(gather_to_host(operator_diagonals(ops, nb_fit, mesh)))
     E_k = np.asarray(gather_to_host(enk_sigma), dtype=np.float64).T
     mu_c, sigma_c, _ = occupied_sums(E_k, diag[:3], nelec, kT)
-    for line in spin_lines(f"coarse {kgrid[0]}x{kgrid[1]}x{kgrid[2]}",
-                           mu_c, sigma_c):
-        log(line)
+    emit_rows(spin_rows(f"coarse {kgrid[0]}x{kgrid[1]}x{kgrid[2]}", mu_c, sigma_c))
 
     files = []
     if velocity is not None:
@@ -294,23 +295,20 @@ def band_character_and_moments(*, colors, moments_grid, velocity, wfn, sym,
             width_ry=width, deps_tol_ry=deps_tol)
         top = int(E_par.shape[1])
         spin = -0.5 * 2.00232 * sigma_c          # g_e = 2.00232
-        lines = [
-            f"Orbital moment (modern theory, coarse {kgrid[0]}x{kgrid[1]}x"
-            f"{kgrid[2]}, energies: {energy_source})",
-            f"  velocity: {velocity} = {label}; band_energies of that file",
-            f"  mu = {mu * RYD_TO_EV:+.5f} eV ("
-            + ("T = 0, midgap" if width is None else
-               f"fixed-N Fermi-Dirac, k_B T = {float(width)} Ry") + "); "
-            f"physical moments in mu_B per cell along n",
-            f"  orbital, stored band ceiling {top} (E_c - mu = "
-            f"{(E_top - mu) * RYD_TO_EV:.2f} eV): {float(axis @ m):+.6f}"
-            f"  m = ({m[0]:+.12f}, {m[1]:+.12f}, {m[2]:+.12f})",
-            "  spin -(g_e/2) sum_occ <sigma> (g_e = 2.00232): "
-            f"{float(axis @ spin):+.6f}",
-            f"  spin + orbital at ceiling {top}: "
-            f"{float(axis @ (spin + m)):+.6f}"]
-        for line in lines:
-            log(line)
+        emit_rows([
+            ("orbital moment", f"modern theory, coarse {kgrid[0]}x{kgrid[1]}x{kgrid[2]} "
+                               f"(energies: {energy_source})"),
+            ("velocity", f"{os.path.basename(str(velocity))} ({label})"),
+            ("mu", f"{mu * RYD_TO_EV:+.5f} eV ("
+                   + ("T = 0, midgap" if width is None else
+                      f"fixed-N Fermi-Dirac, k_B T = {float(width)} Ry")
+                   + "); moments in mu_B per cell along n"),
+            ("orbital (n)", f"{float(axis @ m):+.6f} at band ceiling {top} "
+                            f"(E_c - mu = {(E_top - mu) * RYD_TO_EV:.2f} eV)"),
+            ("orbital vec", f"({m[0]:+.12f}, {m[1]:+.12f}, {m[2]:+.12f})"),
+            ("spin (n)", f"{float(axis @ spin):+.6f} (-(g_e/2) sum_occ <sigma>, g_e = 2.00232)"),
+            ("spin + orbital", f"{float(axis @ (spin + m)):+.6f} at ceiling {top}"),
+        ])
     if colors:
         kpath_frac = result["kpath_data"][0]
         if kpath_frac is None:
@@ -331,8 +329,9 @@ def band_character_and_moments(*, colors, moments_grid, velocity, wfn, sym,
             m_n = average_within_degenerate_sets(
                 np.einsum('a,qai->qi', axis, m_path), E_path, deps_tol)
             clip = float(np.percentile(np.abs(m_n), 95))
-            log(f"  [orbital colors] n.m_n clipped at +-{clip:.4f} mu_B (95th "
-                f"percentile; {np.mean(np.abs(m_n) > clip):.1%} of states)")
+            emit_rows([("orbital color",
+                        f"n.m_n clipped at +-{clip:.4f} mu_B (95th percentile; "
+                        f"{np.mean(np.abs(m_n) > clip):.1%} of states)")])
             extra = dict(orbital_moment_path=m_path, orbital_color=m_n,
                          deps_tol_ry=deps_tol)
         for c in colors:
@@ -371,31 +370,24 @@ def band_character_and_moments(*, colors, moments_grid, velocity, wfn, sym,
         builders = partial(_operator_R_batch, ops[:3], wfn_ctilde, kgrid, mesh)
         E, D, residual = grid_moments(
             fH_R, f_params, builders, kgrid, grid, n_return_bands, mesh,
-            B_at_mu=B_at_mu, ctilde=ctilde, log_fn=log)
+            B_at_mu=B_at_mu, ctilde=ctilde, log_fn=report.legacy_print)
         require_newton_converged(float(residual), where="moments grid")
         mu, m, f_top = occupied_sums(
             np.asarray(gather_to_host(E)), np.asarray(gather_to_host(D)),
             nelec, kT)
-        lines = [
-            f"Moments on the {grid[0]}x{grid[1]}x{grid[2]} htransform grid "
-            f"(energies: {energy_source})",
-            "  QE's sign: sum_occ <sigma> = n_up - n_down; the physical spin "
-            "moment is -(g_e/2) mu_B sum_occ <sigma>",
-            f"  magnetization axis n = ({axis[0]:+.5f}, {axis[1]:+.5f}, "
-            f"{axis[2]:+.5f}) from {axis_source}",
-        ] + spin_lines(f"grid {grid[0]}x{grid[1]}x{grid[2]}", mu, m) + [
-            f"  max occupation of the top returned band = {f_top:.2e}",
-        ]
         if f_top > 1e-6:
             raise ValueError(
                 f"GATE htransform_moments_window: the top returned band holds "
                 f"occupation {f_top:.2e} > 1e-6, so the fixed-N sums are "
                 f"biased; fix: raise ncond")
-        stats = jax.local_devices()[0].memory_stats() or {}
-        lines.append(f"  device peak (rank 0, whole run so far): "
-                     f"{stats.get('peak_bytes_in_use', 0) / 2**30:.2f} GiB")
-        for line in lines:
-            log(line)
+        lines = kv_block_lines([
+            ("moments grid", f"{grid[0]}x{grid[1]}x{grid[2]} (energies: {energy_source})"),
+            ("sign", "sum_occ <sigma> = n_up - n_down; physical spin = -(g_e/2) mu_B sum_occ <sigma>"),
+            ("axis n", f"({axis[0]:+.5f}, {axis[1]:+.5f}, {axis[2]:+.5f}) from {axis_source}"),
+            *spin_rows(f"grid {grid[0]}x{grid[1]}x{grid[2]}", mu, m),
+            ("top band occ", f"{f_top:.2e}"),
+        ])
+        report.emit_lines(lines)
         txt = os.path.join(input_dir, "moments.txt")
         if jax.process_index() == 0:
             with open(txt, "w", encoding="utf8") as fh:
@@ -665,7 +657,6 @@ def main(argv=None):
 
         from common import sanity
 
-        from common.progress import LoopProgress
         report.sampling(wfn=wfn, sym=sym)
         stages.begin(1, "Wavefunctions and Galerkin basis", name="htransform.setup")
         _centroid_records = []
@@ -804,9 +795,6 @@ def main(argv=None):
         # same (replicated) energies and used to write the SAME shared-FS file
         # concurrently — a race that can interleave partial writes.  Same idiom
         # as the gw_output/gw_init writers.
-        _write_progress = LoopProgress(
-            1, report.progress, title="interpolated-band output",
-            item_name="file", max_updates=1).start()
         if jax.process_index() == 0:
             os.makedirs(os.path.dirname(output_path), exist_ok=True)
             write_bands_to_file(
@@ -819,8 +807,6 @@ def main(argv=None):
                 energy_reference_ry=result["energy_reference_ry"],
                 energy_zero=result.get("energy_zero"),
             )
-        _write_progress.step()
-        _write_progress.finish()
         stages.result(f"{os.path.basename(output_path)} written"
                       + (f" (+{len(_moment_files)} band-character files)"
                          if _moment_files else ""))

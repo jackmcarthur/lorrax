@@ -252,7 +252,7 @@ def memory_budget_table_lines(
     tile_bytes: int = 2 << 30,
     force_distributed_qp: bool = False,
 ) -> tuple[list[str], list[dict]]:
-    """Build quantum-chemistry-style MEMORY & ROUTING PLAN ASCII tables (<= 100 cols).
+    """Build quantum-chemistry-style MEMORY & ROUTING PLAN ASCII tables (<= 92 cols).
 
     Pure analytic estimator driven solely by exact byte counts (ZERO hardcoded matrix
     extents; generalizes cleanly across CUDA, ROCm, and CPU). Returns
@@ -493,8 +493,8 @@ def chi_rule_name(kind: str, *, single: bool = True) -> str:
 
 def chi_rules_header() -> str:
     """The header of the chi0 rules table (after its 15-wide label column)."""
-    return (f"{'rule':<{_RULE_WIDTH}} {'where':<31}{'nodes':>5}  "
-            f"{'max err':>7}  source")
+    return (f"{'rule':<{_RULE_WIDTH}} {'where':<28} {'nodes':>5} "
+            f"{'max err':>7} source")
 
 
 def chi_rule_detail_row(row: dict, *, single: bool = True) -> str:
@@ -504,22 +504,21 @@ def chi_rule_detail_row(row: dict, *, single: bool = True) -> str:
     name = chi_rule_name(kind, single=single)
     if kind == "direct":
         where = f"z {_ev(row['omega_ry'])} + {_ev(row['varpi_ry'])}i eV"
-        return f"{name:<{_RULE_WIDTH}} {where:<31}{'-':>5}  {'exact':>7}  ordered-pair scan"
+        return f"{name:<{_RULE_WIDTH}} {where:<28} {'-':>5} {'exact':>7} ordered-pair scan"
     if kind == "line":
         count = row["points"]
-        where = (f"varpi {_ev(row['varpi_ry'])} eV, F {_ev(row['freq_max_ry'])} eV, "
-                 f"{count} pt{'' if count == 1 else 's'}")
+        where = f"varpi {_ev(row['varpi_ry'])}, F {_ev(row['freq_max_ry'])} eV ({count}pt)"
         nodes = (f"{row['nodes']}x{row['sweeps']}" if row["sweeps"] > 1
                  else str(row["nodes"]))
-        return (f"{name:<{_RULE_WIDTH}} {where:<31}{nodes:>5}  "
-                f"{'<=' + format(row['target'], '.0e'):>7}  Gauss-Legendre")
+        return (f"{name:<{_RULE_WIDTH}} {where:<28} {nodes:>5} "
+                f"{'<=' + format(row['target'], '.0e'):>7} Gauss-Legendre")
     where = (f"x {_ev(row['x_min'])}-{_ev(row['x_max'])} eV, "
              f"R {row['x_max'] / row['x_min']:.3g}")
     if kind != "static":
         omega = float(row["omega_ry"]) * RYD_TO_EV
-        where = (f"omega {omega:.1f}{'i' if kind == 'imag' else ''} eV, "
+        where = (f"omega {omega:.1f}{'i' if kind == 'imag' else ''}, "
                  f"x {_ev(row['x_min'])}-{_ev(row['x_max'])} eV")
-    return (f"{name:<{_RULE_WIDTH}} {where:<31}{row['nodes']:>5}  {row['error']:>7.1e}  "
+    return (f"{name:<{_RULE_WIDTH}} {where:<28} {row['nodes']:>5} {row['error']:>7.1e} "
             f"{row['source']}")
 
 
@@ -1127,11 +1126,12 @@ def _peak_reader(rows):
 _STAGE_OF = (
     ("setup", ("runtime bring-up", "pre-main + imports", "input + run setup")),
     ("ISDF basis and Coulomb metric", ("zeta", "zeta transverse", "V(q)", "restart load",
-                                       "ISDF setup + I/O")),
-    ("Screening", ("minimax quadrature", "chi0", "W", "spole ", "bank", "bank ",
+                                       "wavefunctions", "ISDF setup + I/O")),
+    ("Screening", ("minimax quadrature", "chi0", "W", "Dyson / W", "tangential model",
+                   "head / wing", "screening setup", "spole ", "bank", "bank ",
                    "screening support", "W persist + q0 head", "SC W response")),
     ("Self-energy", ("Sigma ", "SC Sigma ")),
-    ("Quasiparticle bands", ("mean-field load", "QP solve + diagonalize", "result writes")),
+    ("QP eigensolve", ("mean-field load", "QP solve + diagonalize", "result writes")),
 )
 
 
@@ -1702,26 +1702,6 @@ class GWProductionReport(ProductionReport):
                       and tuple(r.get("path", ()))[:1] == ("gw_jax.screening",)
                       and not any(str(p).startswith("spole.")
                                   for p in r.get("path", ())[:-1])]
-        # Preserve the constructor census names and their execution order.
-        # Waits name the NEXT consumer; they drain PREVIOUS asynchronous work.
-        screening_details = []
-        for name in dict.fromkeys(r["name"] for r in spole_rows):
-            label = name.removeprefix("spole.")
-            if label.startswith("device_wait."):
-                label = "wait before " + label.removeprefix("device_wait.")
-            elif label.startswith("rank_wait."):
-                continue  # all process alignment is one disjoint row below
-            elif label == "passivity_held":
-                label = "passivity + held (fused)"
-            if name == "spole.bank" and any(r["name"].startswith("bank.") for r in rows):
-                screening_details.extend(partition("spole.bank", ("bank.",), "bank"))
-                continue
-            screening_details.append(("spole " + label,
-                total(lambda r: r in spole_rows and r["name"] == name)))
-        screening_details.append(("spole rank synchronization",
-            total(lambda r: r in spole_rows and r["name"].startswith("spole.rank_wait."))))
-        # The minimax rule, the head response and the W persist run inside
-        # the Screening stage of a one-shot run; their own rows own them.
         minimax = outer("gw_jax.minimax_quadrature")
         w_persist = outer("gw_jax.persist_w0", "gw_jax.static_head")
         inside = lambda band: _Band(sum(
@@ -1729,94 +1709,144 @@ class GWProductionReport(ProductionReport):
             if tuple(r.get("path", ()))[:1] == ("gw_jax.screening",)
             and tuple(r.get("path", ())) in band.plus), plus=[
                 p for p in band.plus if p[:1] == ("gw_jax.screening",)])
-        screening_support = (screening_total - chi0 - w_screen
-                             - inside(minimax) - inside(w_persist)
-                             - sum(value for _, value in screening_details)).floor()
 
-        # The dynamic-Sigma executor opens ``sigma.rule_plan`` (box-rule
-        # building, reused within the run by box and tolerance) and ``sigma.tau_sweep`` (the
-        # tau contraction) under gw_jax.sigma or, in a self-consistent run,
-        # under gw_jax.sc_driver. Shared finalization and the fenced setup
-        # phases below are disjoint from the plan and sweep.
         sigma_total = top_level("gw_jax.sigma", "gw_jax.sc_driver")
-        # An SC map's W and its Sigma rule refit (nested in the plan) are
-        # their own rows, so an SC table sums to the wall with named stages.
         sc_w_response = outer_prefixed("sc.w_response")
-        sigma_refit = outer_prefixed("sigma.rule_refit")
-        sigma_plan = outer_prefixed("sigma.rule_plan") - sigma_refit
-        sigma_sweep = outer_prefixed("sigma.tau_sweep")
-        sigma_details = [
-            ("Sigma pending inputs", outer_prefixed("sigma.input_wait")
-             + outer_prefixed("sigma.finalize_input_wait")),
-            ("Sigma exchange", outer_prefixed("sigma.exchange")),
-            ("Sigma Hartree", outer_prefixed("sigma.hartree")),
-            ("Sigma model validation", outer_prefixed("sigma.model_validate")),
-            ("Sigma capacity", outer_prefixed("sigma.capacity")),
-            ("Sigma branches", outer_prefixed("sigma.branches")),
-            ("Sigma census", outer_prefixed("sigma.census")),
-            ("Sigma finalize + writes", outer_prefixed("gw_jax.dynamic_sigma_finalize")),
-        ]
-        sigma_other = (sigma_total - sc_w_response - sigma_refit
-                       - sigma_plan - sigma_sweep
-                       - sum(value for _, value in sigma_details)).floor()
+        setup_rt = total(lambda r: r["name"].startswith("gw_jax.runtime_stack."))
+        setup_imp = top_level("gw_jax.imports")
+        setup_in = top_level("gw_jax.startup")
+        mean_field = outer("gw_jax.kin_ion_load")
+        qp_solve = outer("gw_jax.solve_qp", "gw_jax.qp_eigh")
+        result_writes = outer("gw_jax.output")
+        verbose = self._verbose()
 
-        stages = [
-            ("runtime bring-up", total(lambda r: r["name"].startswith(
-                "gw_jax.runtime_stack."))),
-            ("pre-main + imports", top_level("gw_jax.imports")),
-            ("input + run setup", top_level("gw_jax.startup")),
-            ("zeta", zeta),
-            ("zeta transverse", zeta_transverse),
-            ("V(q)", v_q),
-            ("restart load", restart_load),
-            ("ISDF setup + I/O", isdf_support),
-            ("minimax quadrature", minimax),
-            ("chi0", chi0),
-            ("W", w_screen),
-            *screening_details,
-            ("spole other" if spole_rows else "screening support", screening_support),
-            ("W persist + q0 head", w_persist),
-            ("SC W response", sc_w_response),
-            ("Sigma rule plan", sigma_plan),
-            ("SC Sigma rule refit", sigma_refit),
-            # One row for the sweep; its setup / compile / window split is
-            # the timing.sigma_tau record.
-            ("Sigma tau sweep", sigma_sweep),
-            *sigma_details,
-            ("Sigma other", sigma_other),
-            ("mean-field load", outer("gw_jax.kin_ion_load")),
-            ("QP solve + diagonalize", outer("gw_jax.solve_qp", "gw_jax.qp_eigh")),
-            ("result writes", outer("gw_jax.output")),
-        ]
+        if verbose:
+            screening_details = []
+            for name in dict.fromkeys(r["name"] for r in spole_rows):
+                label = name.removeprefix("spole.")
+                if label.startswith("device_wait."):
+                    label = "wait before " + label.removeprefix("device_wait.")
+                elif label.startswith("rank_wait."):
+                    continue
+                elif label == "passivity_held":
+                    label = "passivity + held (fused)"
+                if name == "spole.bank" and any(r["name"].startswith("bank.") for r in rows):
+                    screening_details.extend(partition("spole.bank", ("bank.",), "bank"))
+                    continue
+                screening_details.append(("spole " + label,
+                    total(lambda r: r in spole_rows and r["name"] == name)))
+            screening_details.append(("spole rank synchronization",
+                total(lambda r: r in spole_rows and r["name"].startswith("spole.rank_wait."))))
+            screening_support = (screening_total - chi0 - w_screen
+                                 - inside(minimax) - inside(w_persist)
+                                 - sum(value for _, value in screening_details)).floor()
+            sigma_refit = outer_prefixed("sigma.rule_refit")
+            sigma_plan = outer_prefixed("sigma.rule_plan") - sigma_refit
+            sigma_sweep = outer_prefixed("sigma.tau_sweep")
+            sigma_details = [
+                ("Sigma pending inputs", outer_prefixed("sigma.input_wait")
+                 + outer_prefixed("sigma.finalize_input_wait")),
+                ("Sigma exchange", outer_prefixed("sigma.exchange")),
+                ("Sigma Hartree", outer_prefixed("sigma.hartree")),
+                ("Sigma model validation", outer_prefixed("sigma.model_validate")),
+                ("Sigma capacity", outer_prefixed("sigma.capacity")),
+                ("Sigma branches", outer_prefixed("sigma.branches")),
+                ("Sigma census", outer_prefixed("sigma.census")),
+                ("Sigma finalize + writes", outer_prefixed("gw_jax.dynamic_sigma_finalize")),
+            ]
+            sigma_other = (sigma_total - sc_w_response - sigma_refit
+                           - sigma_plan - sigma_sweep
+                           - sum(value for _, value in sigma_details)).floor()
+            stages = [
+                ("runtime bring-up", setup_rt),
+                ("pre-main + imports", setup_imp),
+                ("input + run setup", setup_in),
+                ("zeta", zeta),
+                ("zeta transverse", zeta_transverse),
+                ("V(q)", v_q),
+                ("restart load", restart_load),
+                ("ISDF setup + I/O", isdf_support),
+                ("minimax quadrature", minimax),
+                ("chi0", chi0),
+                ("W", w_screen),
+                *screening_details,
+                ("spole other" if spole_rows else "screening support", screening_support),
+                ("W persist + q0 head", w_persist),
+                ("SC W response", sc_w_response),
+                ("Sigma rule plan", sigma_plan),
+                ("SC Sigma rule refit", sigma_refit),
+                ("Sigma tau sweep", sigma_sweep),
+                *sigma_details,
+                ("Sigma other", sigma_other),
+                ("mean-field load", mean_field),
+                ("QP solve + diagonalize", qp_solve),
+                ("result writes", result_writes),
+            ]
+        else:
+            # Default user TIMING table: crisp physics stages only (no internal
+            # spole/bank/Sigma plumbing sub-timers).  Disjoint subtraction from
+            # screening_total keeps peak ownership exact with zero double-counting.
+            bank_names = ("spole.bank", "spole.bank_setup", "spole.screening_setup")
+            spole_bank = total(lambda r: r in spole_rows and r["name"] in bank_names)
+            spole_head = total(lambda r: r in spole_rows and r["name"] == "spole.screening_finalize")
+            spole_model = total(lambda r: r in spole_rows
+                                and r["name"] not in (*bank_names, "spole.screening_finalize"))
+            chi0_band = chi0 + minimax
+            head_band = w_persist + spole_head
+            dyson_band = (screening_total - chi0 - inside(minimax) - inside(w_persist)
+                          - spole_head - spole_model).floor()
+            has_dyson = float(w_screen) >= 0.005 or float(spole_bank) >= 0.005
+            has_other_scr = any(float(b) >= 0.005
+                                for b in (chi0_band, spole_model, head_band, sc_w_response))
+            dyson_label = ("Dyson / W" if has_dyson else
+                           "screening setup" if has_other_scr else "Screening")
+            stages = [
+                ("setup", setup_rt + setup_imp + setup_in),
+                ("zeta", zeta),
+                ("zeta transverse", zeta_transverse),
+                ("V(q)", v_q),
+                ("restart load", restart_load),
+                ("wavefunctions", isdf_support),
+                ("chi0", chi0_band),
+                (dyson_label, dyson_band),
+                ("tangential model", spole_model),
+                ("head / wing", head_band),
+                ("SC W response", sc_w_response),
+                ("Self-energy", (sigma_total - sc_w_response).floor()),
+                ("QP eigensolve", mean_field + qp_solve + result_writes),
+            ]
         # A stage absent in a mode should not occupy a zero-valued report row.
         # Use the table's two-decimal display threshold so a floating-point
         # subtraction residual cannot survive the filter as ``0.00 s``.
         stages = [(name, band) for name, band in stages
                   if float(band) >= 0.005]
         accounted = sum(float(band) for _name, band in stages)
-        stages.append(("other driver work", _Band(
-            max(float(wall) - accounted, 0.0),
-            plus=[tuple(r.get("path", (r["name"],))) for r in rows
-                  if len(r.get("path", (r["name"],))) == 1],
-            minus=[p for _name, band in stages for p in band.plus])))
+        other_s = max(float(wall) - accounted, 0.0)
+        if verbose or other_s >= 0.005 or not stages:
+            stages.append(("other driver work" if verbose else "other", _Band(
+                other_s,
+                plus=[tuple(r.get("path", (r["name"],))) for r in rows
+                      if len(r.get("path", (r["name"],))) == 1],
+                minus=[p for _name, band in stages for p in band.plus])))
         # The table: each stage row is the sum of its parts, its device column
         # the largest pool high-water over the timing nodes the rows own.
         peak_of, n_ranks, host_run = _peak_reader(rows)
-        table = []
+        table, leaves = [], []
         for parent, children in _group_stages(stages):
             parts = []
             for name, band in children:
                 peak, _setter = peak_of(band)
-                parts.append(TimingRow(name, float(band), 1 if parent else 0,
-                                       float(np.nanmax(peak)) / 1e9
-                                       if peak is not None else None))
+                row = TimingRow(name, float(band), 1 if parent else 0,
+                                float(np.nanmax(peak)) / 1e9
+                                if peak is not None else None)
+                parts.append(row)
+                if row.device_gb is not None:
+                    leaves.append(row)
             if parent:
                 gbs = [row.device_gb for row in parts if row.device_gb is not None]
                 table.append(TimingRow(parent, sum(row.seconds for row in parts), 0,
                                        max(gbs) if gbs else None))
             table += parts
-        leaves = [row for row in table if row.device_gb is not None
-                  and (row.depth == 1 or row.label == "other driver work")]
         top = max(leaves, key=lambda row: row.device_gb, default=None)
         from common.log import get_logger, record
         from lxkit import memory
