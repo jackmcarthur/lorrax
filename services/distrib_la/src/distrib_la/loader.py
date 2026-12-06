@@ -120,6 +120,7 @@ _CUDA_TARGET_SYMBOLS = {
     "lorrax_active_gemm_device": "ActiveGemmDeviceFfi",
     "lorrax_active_gemm_device_out": "ActiveGemmDeviceOutFfi",
     "lorrax_cusolvermp_eigh":             "EighMpFfi",
+    "lorrax_cusolvermp_batched_eigh":     "CusolverMpBatchedEighFfi",
     "lorrax_cusolvermp_batched_potrf":    "CusolverMpBatchedPotrfFfi",
     "lorrax_cusolvermp_batched_potrs":    "CusolverMpBatchedPotrsFfi",
     "lorrax_cusolvermp_batched_solve_lu_factors": "CusolverMpBatchedSolveLuFactorsFfi",
@@ -169,7 +170,10 @@ _ROCM_ACTIVE_SUBSPACE_SYMBOLS: dict = {
 #: compiled) is built on both legs: ACTIVE_LOCAL_ROUTE's "device" row, in the CUDA table above.
 #: The ELPA eigh (cpp/elpa/eigh_ffi.cc over config/frontier/build_elpa_hip.sh's ELPA): the
 #: ROCM ``distributed`` eigh above the one-device bound (distrib_la.resolve).  ROCM only.
-_ROCM_ELPA_SYMBOLS: dict = {"lorrax_elpa_eigh": "ElpaEighFfi"}
+_ROCM_ELPA_SYMBOLS: dict = {
+    "lorrax_elpa_eigh": "ElpaEighFfi",
+    "lorrax_elpa_batched_eigh": "ElpaBatchedEighFfi",
+}
 _ROCM_TARGET_SYMBOLS: dict = {**{t: s for t, s in _CUDA_TARGET_SYMBOLS.items()
                                  if t.startswith(("lorrax_cublas_local_", "lorrax_active_gemm_"))},
                               **_ROCM_LOCAL_EIGH_SYMBOLS, **_ROCM_LOCAL_LU_SYMBOLS,

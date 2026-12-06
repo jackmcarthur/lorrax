@@ -1129,9 +1129,11 @@ def _measured_rounds(p, A, args, single: bool = False):
 
 _IMPL: dict[tuple[str, str], dict[str, Any]] = {
     ("eigh", "cusolvermp"):     dict(one="distributed_eigh",
-                                     many=None, post=_eigh_columns),
+                                     many="batched_distributed_eigh",
+                                     post=_eigh_columns),
     ("eigh", "elpa"):           dict(one="distributed_eigh",
-                                     many=None, post=_eigh_columns),
+                                     many="batched_distributed_eigh",
+                                     post=_eigh_columns),
     ("eigh", "scalapack"):      dict(one="distributed_eigh",
                                      many="batched_distributed_eigh",
                                      post=_eigh_columns),
@@ -1731,9 +1733,9 @@ class Plan:
                 self.op, _resolve.mesh_platform(self.mesh), self.budget_bytes))
             if rounds is not None and key == "many":
                 call = functools.partial(call, rounds=int(rounds))      # Plan._decide's
-        if call is not None and self.op == "eigh" and self.backend == "cusolvermp" and key == "one":
-            # Row-major unified context: ask distributed_eigh for true column eigenvectors
-            # directly (local transpose only, skipping _eigh_columns' distributed transpose).
+        if call is not None and self.op == "eigh" and self.backend == "cusolvermp" and key in ("one", "many"):
+            # Row-major unified context: ask distributed_eigh / batched_distributed_eigh for true
+            # column eigenvectors directly (local transpose only, skipping distributed transpose).
             call = partial(call, _columns=True)
             post = lambda _b, lam, Q: (lam, Q)
         else:

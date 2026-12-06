@@ -53,6 +53,7 @@ using lorrax_ffi::cusolvermp::kRhsChunkDefaultCap;
 using lorrax_ffi::cusolvermp::read_infos_agreed;
 using lorrax_ffi::cusolvermp::resolve_ctx;
 using lorrax_ffi::cusolvermp::select_rhs_chunk;
+using lorrax_ffi::cusolvermp::transpose_tile;
 
 static std::mutex room_mu;
 static std::map<std::pair<int64_t, int64_t>, uint64_t> posted_rooms;
@@ -126,39 +127,6 @@ static ffi::Error getrs_chunk(LorraxCusolverMpCtx* ctx, LuPlan& p, int64_t n, in
                                           d_A, 1, 1, p.descA, d_ipiv, d_X, 1, 1, dB, d, h);
         },
         k_out, out);
-}
-
-// Non-conjugate transpose of a col-major (n x m, lda=n) tile into a col-major
-// (m x n, ldc=m) tile via cuBLAS geam: maps row-major (m x n) <-> col-major (m x n).
-template <typename T>
-static ffi::Error transpose_tile(LorraxCusolverMpCtx* ctx, int64_t m, int64_t n,
-                                 const T* src, T* dst) {
-    if (m <= 0 || n <= 0) return ffi::Error::Success();
-    if (m > INT32_MAX || n > INT32_MAX) {
-        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
-                          "cuSOLVERMp LU transpose tile exceeds int32 cuBLAS extent");
-    }
-    const int mi = static_cast<int>(m), ni = static_cast<int>(n);
-    cublasStatus_t st = CUBLAS_STATUS_SUCCESS;
-    if constexpr (std::is_same_v<T, double>) {
-        const double alpha = 1.0, beta = 0.0;
-        st = cublasDgeam(ctx->local_blas_handle, CUBLAS_OP_T, CUBLAS_OP_T,
-                         mi, ni, &alpha, src, ni, &beta, src, ni, dst, mi);
-    } else {
-        const cuDoubleComplex alpha = {1.0, 0.0}, beta = {0.0, 0.0};
-        st = cublasZgeam(ctx->local_blas_handle, CUBLAS_OP_T, CUBLAS_OP_T,
-                         mi, ni, &alpha,
-                         reinterpret_cast<const cuDoubleComplex*>(src), ni,
-                         &beta,
-                         reinterpret_cast<const cuDoubleComplex*>(src), ni,
-                         reinterpret_cast<cuDoubleComplex*>(dst), mi);
-    }
-    if (st != CUBLAS_STATUS_SUCCESS) {
-        return ffi::Error(ffi::ErrorCode::kInternal,
-                          "cublasGeam(LU tile transpose) failed: status=" +
-                          std::to_string(int(st)));
-    }
-    return ffi::Error::Success();
 }
 
 static void debug_lu_layout(const char* kind, int64_t n, int64_t nrhs, int64_t mb_a, int64_t nb_a,

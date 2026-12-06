@@ -22,6 +22,14 @@ inline ::xla::ffi::Error reset_info(LorraxCusolverMpCtx* ctx) {
     return ::xla::ffi::Error::Success();
 }
 
+inline ::xla::ffi::Error reset_infos(LorraxCusolverMpCtx* ctx, int* d_infos, int64_t n_slots) {
+    if (n_slots > 0) {
+        LORRAX_GPU_CHECK(cudaMemsetAsync(
+            d_infos, 0, static_cast<size_t>(n_slots) * sizeof(int), ctx->stream));
+    }
+    return ::xla::ffi::Error::Success();
+}
+
 inline ::xla::ffi::Error info_error(LorraxCusolverMpCtx* ctx, const char* routine,
                                     const char* positive, int info, int64_t n, int64_t mb,
                                     int64_t q = -1) {

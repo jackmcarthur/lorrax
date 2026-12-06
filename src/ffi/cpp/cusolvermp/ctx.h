@@ -2,6 +2,7 @@
 // cuSOLVERMp >= 0.9.1 and cuBLASMp >= 0.10.0 are strictly NCCL-native.
 #pragma once
 
+#include <climits>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
@@ -9,6 +10,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include <cublas_v2.h>
@@ -93,6 +95,40 @@ inline ::xla::ffi::Error ensure_local_blas(LorraxCusolverMpCtx* ctx)
     if (st != CUBLAS_STATUS_SUCCESS) {
         return ::xla::ffi::Error(::xla::ffi::ErrorCode::kInternal,
                                  "cublasSetPointerMode(local_blas_handle) failed: status=" +
+                                 std::to_string(int(st)));
+    }
+    return ::xla::ffi::Error::Success();
+}
+
+// Non-conjugate transpose of a col-major (n x m, lda=n) tile into a col-major
+// (m x n, ldc=m) tile via cuBLAS geam: maps row-major (m x n) <-> col-major (m x n).
+template <typename T>
+inline ::xla::ffi::Error transpose_tile(LorraxCusolverMpCtx* ctx, int64_t m, int64_t n,
+                                        const T* src, T* dst)
+{
+    if (m <= 0 || n <= 0) return ::xla::ffi::Error::Success();
+    if (m > INT32_MAX || n > INT32_MAX) {
+        return ::xla::ffi::Error(::xla::ffi::ErrorCode::kInvalidArgument,
+                                 "cuSOLVERMp transpose tile exceeds int32 cuBLAS extent");
+    }
+    const int mi = static_cast<int>(m), ni = static_cast<int>(n);
+    cublasStatus_t st = CUBLAS_STATUS_SUCCESS;
+    if constexpr (std::is_same_v<T, double>) {
+        const double alpha = 1.0, beta = 0.0;
+        st = cublasDgeam(ctx->local_blas_handle, CUBLAS_OP_T, CUBLAS_OP_T,
+                         mi, ni, &alpha, src, ni, &beta, src, ni, dst, mi);
+    } else {
+        const cuDoubleComplex alpha = {1.0, 0.0}, beta = {0.0, 0.0};
+        st = cublasZgeam(ctx->local_blas_handle, CUBLAS_OP_T, CUBLAS_OP_T,
+                         mi, ni, &alpha,
+                         reinterpret_cast<const cuDoubleComplex*>(src), ni,
+                         &beta,
+                         reinterpret_cast<const cuDoubleComplex*>(src), ni,
+                         reinterpret_cast<cuDoubleComplex*>(dst), mi);
+    }
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        return ::xla::ffi::Error(::xla::ffi::ErrorCode::kInternal,
+                                 "cublasGeam(tile transpose) failed: status=" +
                                  std::to_string(int(st)));
     }
     return ::xla::ffi::Error::Success();

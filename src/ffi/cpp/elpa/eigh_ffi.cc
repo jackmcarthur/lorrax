@@ -363,12 +363,15 @@ struct WsAttrs {
 };
 
 template <typename T>
-static ffi::Error EighImpl(int64_t n, int64_t nb, bool compute_evecs, lrx::gpu::Stream stream,
-                           lorrax_ffi::mesh::MeshCtx* ctx, const T* d_A, T* d_Aio, double* d_W,
-                           T* d_Q, void* d_ws, std::size_t ws_bytes, WsAttrs wa) {
+static ffi::Error EighImpl(int64_t nq, int64_t n, int64_t nb, bool compute_evecs,
+                           lrx::gpu::Stream stream, lorrax_ffi::mesh::MeshCtx* ctx,
+                           const T* d_A, T* d_Aio, double* d_W, T* d_Q,
+                           void* d_ws, std::size_t ws_bytes, WsAttrs wa) {
     constexpr bool cplx = !std::is_same_v<T, double>;
     const int p = ctx->p;
-    if (ctx->q != p)
+    if (nq < 0 || n <= 0)
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument, "elpa.eigh: nq must be >= 0 and n > 0");
+    if (p <= 0 || ctx->q != p)
         return ffi::Error(ffi::ErrorCode::kInvalidArgument, "elpa.eigh: needs a square mesh");
     if (const std::string f = forced_option(); !f.empty())
         return ffi::Error(ffi::ErrorCode::kInvalidArgument,
@@ -379,10 +382,12 @@ static ffi::Error EighImpl(int64_t n, int64_t nb, bool compute_evecs, lrx::gpu::
                           "elpa.eigh: nb must be a power of two dividing N/p "
                           "(ELPA's GPU kernels; otherwise it silently runs them on the host)");
     const int64_t local = n / p;
-    const std::size_t abytes = static_cast<std::size_t>(local) * local * sizeof(T);
+    const std::size_t a_elems = static_cast<std::size_t>(local) * static_cast<std::size_t>(local);
+    const std::size_t abytes = a_elems * sizeof(T);
     if (wa.pool > ws_bytes)
         return ffi::Error(ffi::ErrorCode::kInvalidArgument,
                           "elpa.eigh: workspace smaller than its pool_bytes attribute");
+    if (nq == 0) return ffi::Error::Success();
     auto ce = lrx::gpu::stream_synchronize(stream);
     if (ce != lrx::gpu::kSuccess)
         return ffi::Error(ffi::ErrorCode::kInternal,
@@ -395,14 +400,15 @@ static ffi::Error EighImpl(int64_t n, int64_t nb, bool compute_evecs, lrx::gpu::
     // ELPA destroys its input: A_io is A's buffer (input_output_aliases); copy only if XLA
     // did not alias them (no extra memory: A_io is a separate output then).
     if (static_cast<const void*>(d_Aio) != static_cast<const void*>(d_A)) {
-        ce = lrx::gpu::memcpy_async(d_Aio, d_A, abytes, lrx::gpu::kDeviceToDevice, stream);
+        ce = lrx::gpu::memcpy_async(d_Aio, d_A, static_cast<std::size_t>(nq) * abytes,
+                                    lrx::gpu::kDeviceToDevice, stream);
         if (ce == lrx::gpu::kSuccess) ce = lrx::gpu::stream_synchronize(stream);
         if (ce != lrx::gpu::kSuccess)
             return ffi::Error(ffi::ErrorCode::kInternal,
                               std::string("elpa.eigh: A copy failed: ") + lrx::gpu::error_string(ce));
     }
 
-    // rocBLAS: every handle of this object gets its region of the workspace's tail.
+    // rocBLAS: every handle of this object gets its region of the workspace's tail once per batch.
     std::vector<std::size_t> roff, rlen;
     std::size_t rneed = 0;
     if (!rb_layout(*H, wa.back, wa.stedc, wa.other, ws_bytes - wa.pool, &roff, &rlen, &rneed))
@@ -429,14 +435,34 @@ static ffi::Error EighImpl(int64_t n, int64_t nb, bool compute_evecs, lrx::gpu::
     Pool pool(d_ws, wa.pool, static_cast<std::size_t>(n) * kSmallPerRow * sizeof(T));
     const double t0 = now_s();
     int err = ELPA_OK;
+    int fail_any = 0;
+    int64_t fail_q = -1;
     {
         PoolScope scope(&pool);
-        if constexpr (cplx) {
-            if (compute_evecs) elpa_eigenvectors_double_complex(h, d_Aio, d_W, d_Q, &err);
-            else               elpa_eigenvalues_double_complex(h, d_Aio, d_W, &err);
-        } else {
-            if (compute_evecs) elpa_eigenvectors_double(h, d_Aio, d_W, d_Q, &err);
-            else               elpa_eigenvalues_double(h, d_Aio, d_W, &err);
+        for (int64_t q = 0; q < nq; ++q) {
+            T* A_q = d_Aio + static_cast<std::size_t>(q) * a_elems;
+            double* W_q = d_W + static_cast<std::size_t>(q) * static_cast<std::size_t>(n);
+            T* Q_q = d_Q + static_cast<std::size_t>(q) * a_elems;
+            if constexpr (cplx) {
+                if (compute_evecs) elpa_eigenvectors_double_complex(h, A_q, W_q, Q_q, &err);
+                else               elpa_eigenvalues_double_complex(h, A_q, W_q, &err);
+            } else {
+                if (compute_evecs) elpa_eigenvectors_double(h, A_q, W_q, Q_q, &err);
+                else               elpa_eigenvalues_double(h, A_q, W_q, &err);
+            }
+            if (nq > 1 && q + 1 < nq) {
+                int fail = (err != ELPA_OK);
+                MPI_Allreduce(MPI_IN_PLACE, &fail, 1, MPI_INT, MPI_LOR, H->comm);
+                if (fail) {
+                    fail_any = 1;
+                    fail_q = q;
+                    break;
+                }
+            } else if (err != ELPA_OK) {
+                fail_any = 1;
+                fail_q = q;
+                break;
+            }
         }
         // ELPA's last kernels and copies (eigenvalues, eigenvectors) are on its own
         // streams: complete before XLA reads W and Q or reuses the workspace.
@@ -470,6 +496,10 @@ static ffi::Error EighImpl(int64_t n, int64_t nb, bool compute_evecs, lrx::gpu::
     if (err != ELPA_OK)
         return ffi::Error(ffi::ErrorCode::kInternal,
                           std::string("elpa.eigh: elpa_eigen* returned: ") + elpa_strerr(err));
+    if (fail_any)
+        return ffi::Error(ffi::ErrorCode::kInternal,
+                          "elpa.eigh: peer rank failed in batched elpa_eigen* at q=" +
+                          std::to_string(fail_q));
     if (ce != lrx::gpu::kSuccess)
         return ffi::Error(ffi::ErrorCode::kInternal,
                           std::string("elpa.eigh: DeviceSynchronize failed: ") +
@@ -490,11 +520,11 @@ static ffi::Error EighImpl(int64_t n, int64_t nb, bool compute_evecs, lrx::gpu::
     const char* rep = std::getenv("LORRAX_DEBUG_PRINT");
     if (rep && rep[0] && rep[0] != '0') {
         std::fprintf(stderr,
-            "[elpa.eigh] rank=%d n=%lld nb=%lld %s wall=%.2f pool=%.3fGB pool_hw=%.3fGB "
+            "[elpa.eigh] rank=%d nq=%lld n=%lld nb=%lld %s wall=%.2f pool=%.3fGB pool_hw=%.3fGB "
             "fallbacks=%ld fallback_hw=%.3fGB small_hw=%.6fGB small_live=%.6fGB allocs=%ld "
             "rocblas_handles=%zu rocblas_ws=%.3fGB rocblas_new=%d rocblas_unattached=%.3fGB "
             "degraded=%ld aliased=%d\n",
-            ctx->rank, (long long) n, (long long) nb, cplx ? "c128" : "f64", t1 - t0,
+            ctx->rank, (long long) nq, (long long) n, (long long) nb, cplx ? "c128" : "f64", t1 - t0,
             pool.size / 1e9, pool.hw / 1e9, pool.fallbacks, pool.fb_hw / 1e9, pool.small_hw / 1e9,
             pool.small / 1e9, pool.allocs, H->rb.size() - rb_new, rneed / 1e9, rb_new,
             rb_unattached_bytes / 1e9, d1 - d0,
@@ -503,14 +533,14 @@ static ffi::Error EighImpl(int64_t n, int64_t nb, bool compute_evecs, lrx::gpu::
     return ffi::Error::Success();
 }
 
-static ffi::Error EighDispatch(lrx::gpu::Stream stream, ffi::AnyBuffer A,
-                               ffi::Result<ffi::AnyBuffer> W_out,
-                               ffi::Result<ffi::AnyBuffer> Q_out,
-                               ffi::Result<ffi::AnyBuffer> WS_out,
-                               ffi::Result<ffi::AnyBuffer> A_io,
-                               int64_t n, int64_t nb, int64_t ctx_key,
-                               bool compute_evecs, int64_t pool_bytes, int64_t rb_back_bytes,
-                               int64_t rb_stedc_bytes, int64_t rb_other_bytes) {
+static ffi::Error DispatchCommon(int64_t nq, lrx::gpu::Stream stream, ffi::AnyBuffer A,
+                                 ffi::Result<ffi::AnyBuffer> W_out,
+                                 ffi::Result<ffi::AnyBuffer> Q_out,
+                                 ffi::Result<ffi::AnyBuffer> WS_out,
+                                 ffi::Result<ffi::AnyBuffer> A_io,
+                                 int64_t n, int64_t nb, int64_t ctx_key,
+                                 bool compute_evecs, int64_t pool_bytes, int64_t rb_back_bytes,
+                                 int64_t rb_stedc_bytes, int64_t rb_other_bytes) {
     const int64_t ctx_handle = ::lorrax_ffi::ctx_registry::resolve(ctx_key, "mesh");
     auto* ctx = reinterpret_cast<lorrax_ffi::mesh::MeshCtx*>(ctx_handle);
     if (ctx == nullptr)
@@ -521,6 +551,9 @@ static ffi::Error EighDispatch(lrx::gpu::Stream stream, ffi::AnyBuffer A,
         W_out->element_type() != ffi::DataType::F64)
         return ffi::Error(ffi::ErrorCode::kInvalidArgument,
                           "elpa.eigh: Q must match A's dtype and W must be float64");
+    if (Q_out->size_bytes() != A.size_bytes() || A_io->size_bytes() != A.size_bytes())
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "elpa.eigh: Q and A_io must match A's byte size");
     void* ws = WS_out->untyped_data();
     const std::size_t wsb = WS_out->size_bytes();
     auto* W = static_cast<double*>(W_out->untyped_data());
@@ -530,13 +563,13 @@ static ffi::Error EighDispatch(lrx::gpu::Stream stream, ffi::AnyBuffer A,
                      static_cast<std::size_t>(rb_stedc_bytes), static_cast<std::size_t>(rb_other_bytes)};
     switch (dt) {
         case ffi::DataType::F64:
-            return EighImpl<double>(n, nb, compute_evecs, stream, ctx,
+            return EighImpl<double>(nq, n, nb, compute_evecs, stream, ctx,
                                     static_cast<const double*>(A.untyped_data()),
                                     static_cast<double*>(A_io->untyped_data()), W,
                                     static_cast<double*>(Q_out->untyped_data()), ws, wsb, wa);
         case ffi::DataType::C128:
             return EighImpl<std::complex<double>>(
-                n, nb, compute_evecs, stream, ctx,
+                nq, n, nb, compute_evecs, stream, ctx,
                 static_cast<const std::complex<double>*>(A.untyped_data()),
                 static_cast<std::complex<double>*>(A_io->untyped_data()), W,
                 static_cast<std::complex<double>*>(Q_out->untyped_data()), ws, wsb, wa);
@@ -544,6 +577,32 @@ static ffi::Error EighDispatch(lrx::gpu::Stream stream, ffi::AnyBuffer A,
             return ffi::Error(ffi::ErrorCode::kInvalidArgument,
                               "elpa.eigh: unsupported dtype (supported: F64, C128)");
     }
+}
+
+static ffi::Error EighDispatch(lrx::gpu::Stream stream, ffi::AnyBuffer A,
+                               ffi::Result<ffi::AnyBuffer> W_out,
+                               ffi::Result<ffi::AnyBuffer> Q_out,
+                               ffi::Result<ffi::AnyBuffer> WS_out,
+                               ffi::Result<ffi::AnyBuffer> A_io,
+                               int64_t n, int64_t nb, int64_t ctx_key,
+                               bool compute_evecs, int64_t pool_bytes, int64_t rb_back_bytes,
+                               int64_t rb_stedc_bytes, int64_t rb_other_bytes) {
+    return DispatchCommon(1, stream, A, W_out, Q_out, WS_out, A_io,
+                          n, nb, ctx_key, compute_evecs, pool_bytes,
+                          rb_back_bytes, rb_stedc_bytes, rb_other_bytes);
+}
+
+static ffi::Error BatchedEighDispatch(lrx::gpu::Stream stream, ffi::AnyBuffer A,
+                                      ffi::Result<ffi::AnyBuffer> W_out,
+                                      ffi::Result<ffi::AnyBuffer> Q_out,
+                                      ffi::Result<ffi::AnyBuffer> WS_out,
+                                      ffi::Result<ffi::AnyBuffer> A_io,
+                                      int64_t nq, int64_t n, int64_t nb, int64_t ctx_key,
+                                      bool compute_evecs, int64_t pool_bytes, int64_t rb_back_bytes,
+                                      int64_t rb_stedc_bytes, int64_t rb_other_bytes) {
+    return DispatchCommon(nq, stream, A, W_out, Q_out, WS_out, A_io,
+                          n, nb, ctx_key, compute_evecs, pool_bytes,
+                          rb_back_bytes, rb_stedc_bytes, rb_other_bytes);
 }
 
 }  // namespace lorrax_ffi::elpa_ffi
@@ -557,6 +616,25 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Ret<xla::ffi::AnyBuffer>()              // Q (local block, A's dtype)
         .Ret<xla::ffi::AnyBuffer>()              // workspace (u8): ELPA's pool + rocBLAS regions
         .Ret<xla::ffi::AnyBuffer>()              // A_io: aliased to A, destroyed by ELPA
+        .Attr<int64_t>("n")
+        .Attr<int64_t>("nb")
+        .Attr<int64_t>("ctx_key")
+        .Attr<bool>("compute_evecs")
+        .Attr<int64_t>("pool_bytes")
+        .Attr<int64_t>("rb_back_bytes")
+        .Attr<int64_t>("rb_stedc_bytes")
+        .Attr<int64_t>("rb_other_bytes"));
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    ElpaBatchedEighFfi, lorrax_ffi::elpa_ffi::BatchedEighDispatch,
+    xla::ffi::Ffi::Bind()
+        .Ctx<xla::ffi::PlatformStream<lrx::gpu::Stream>>()
+        .Arg<xla::ffi::AnyBuffer>()              // A (nq, local, local) col-major bytes
+        .Ret<xla::ffi::AnyBuffer>()              // W (nq, N) float64, replicated
+        .Ret<xla::ffi::AnyBuffer>()              // Q (nq, local, local) A's dtype
+        .Ret<xla::ffi::AnyBuffer>()              // workspace (u8): single-matrix pool + rocBLAS regions
+        .Ret<xla::ffi::AnyBuffer>()              // A_io: aliased to A, destroyed by ELPA
+        .Attr<int64_t>("nq")
         .Attr<int64_t>("n")
         .Attr<int64_t>("nb")
         .Attr<int64_t>("ctx_key")

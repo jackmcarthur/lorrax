@@ -41,6 +41,7 @@ _LOG = logging.getLogger("lorrax.distrib_la")
 __all__ = [
     "CusolverMpBatchedLowerL",
     "batched_distributed_cholesky",
+    "batched_distributed_eigh",
     "batched_distributed_potrs",
     "batched_distributed_solve_lu",
     "cholesky_handle_to_natural_L",
@@ -255,6 +256,7 @@ wrapper rejects p != q up front.
 """
 
 _EIGH_TARGET = "lorrax_cusolvermp_eigh"
+_BATCHED_EIGH_TARGET = "lorrax_cusolvermp_batched_eigh"
 _POTRF_TARGET = "lorrax_cusolvermp_batched_potrf"
 _POTRS_TARGET = "lorrax_cusolvermp_batched_potrs"
 _SOLVE_LU_TARGET = "lorrax_cusolvermp_batched_solve_lu_factors"
@@ -513,6 +515,46 @@ def _validate_mesh(mesh: Mesh):
     return Px, Py
 
 
+def _validate_eigh_args(A: jax.Array, mesh: Mesh, *, ndim: int,
+                        compute_evecs: bool, who: str) -> Tuple[int, int, int]:
+    # compute_evecs=False FIRST, before anything expensive (bug L-3).
+    if not compute_evecs:
+        raise RuntimeError(
+            f"cuSOLVERMp {who}: compute_evecs=False is REJECTED "
+            "(bug L-3).  cuSOLVERMp 0.7.2 returns cusolverMpSyevd "
+            "status=7 (CUSOLVER_STATUS_INTERNAL_ERROR) for jobz='N' at "
+            "every n measured — 64/256/1024/4096 on a real 4-process 2x2 "
+            "CUDA mesh, jobid 56447670, _reports/perf_gpu2x2_decomp.json. "
+            "bufferSize succeeds and eigh_ffi.cc only forwards the flag, "
+            "so the defect is the library's.  Pass compute_evecs=True "
+            "(the default) and ignore Q, or use jnp.linalg.eigvalsh.")
+    if A.ndim != ndim or A.shape[-2] != A.shape[-1]:
+        want = "a square matrix" if ndim == 2 else "(Nq, N, N)"
+        raise ValueError(f"{who}: expected {want}, got {A.shape}")
+    p, q = _validate_mesh(mesh)
+    if p != q:
+        raise ValueError(
+            f"{who}: mesh {p}x{q} is not square — "
+            f"cusolverMpSyevd requires mb == nb and DEADLOCKS (no error "
+            f"status) on the rectangular one-tile-per-rank blocks a "
+            f"non-square mesh produces.  Use a square mesh.")
+    n = int(A.shape[-1])
+    if n % p != 0 or n % q != 0:
+        raise ValueError(f"n={n} must be divisible by mesh shape ({p},{q}).")
+    return p, q, n
+
+
+def _resolve_eigh_block(n: int, p: int, side: int | None, block: int | None, who: str) -> Tuple[int, int]:
+    if side is None:
+        side, default = solve_layout(n, p)
+    else:
+        side, default = int(side), _block_size(int(side), p)
+    mb = default if block is None else int(block)
+    if side < n or side % p or (side // p) % mb:
+        raise ValueError(f"{who}: block {mb} does not divide the solve tile {side // p}")
+    return side, mb
+
+
 def distributed_eigh(
     A: jax.Array,
     *,
@@ -535,7 +577,7 @@ def distributed_eigh(
         must be divisible by both axis sizes.
     compute_evecs
         Must be True.  ``False`` (jobz='N') is REFUSED — see the guard
-        below and ``resolve.resolve_backend`` guard 2c (bug L-3).
+        in :func:`_validate_eigh_args` and ``resolve.resolve_backend`` guard 2c (bug L-3).
     block
         The square block edge, a divisor of the solve tile; default
         :func:`solve_layout`'s block. :func:`retry_block` is the smaller
@@ -562,52 +604,25 @@ def distributed_eigh(
         ``P('x','y')``.  ``Q.conj().T`` holds the eigenvectors as
         columns (see the section Layout note).
     """
-    # --- validate ---------------------------------------------------------
-    # compute_evecs=False FIRST, before anything expensive.  The resolver's
-    # guard 2c refuses this too, but it CANNOT be the only place: ``Plan``
-    # forwards **kwargs straight to this wrapper (plan.py:318), so
-    # ``plan("eigh", mesh, backend="cusolvermp")(A, compute_evecs=False)``
-    # reaches here having passed a resolve that never saw the flag.  Same
-    # lesson as bug L-1 in the other direction: a rule enforced in only one
-    # of the two places is a rule with a hole in it.
-    if not compute_evecs:
-        raise RuntimeError(
-            "cuSOLVERMp distributed_eigh: compute_evecs=False is REJECTED "
-            "(bug L-3).  cuSOLVERMp 0.7.2 returns cusolverMpSyevd "
-            "status=7 (CUSOLVER_STATUS_INTERNAL_ERROR) for jobz='N' at "
-            "every n measured — 64/256/1024/4096 on a real 4-process 2x2 "
-            "CUDA mesh, jobid 56447670, _reports/perf_gpu2x2_decomp.json. "
-            "bufferSize succeeds and eigh_ffi.cc only forwards the flag, "
-            "so the defect is the library's.  Pass compute_evecs=True "
-            "(the default) and ignore Q, or use jnp.linalg.eigvalsh.")
-    if A.ndim != 2 or A.shape[0] != A.shape[1]:
-        raise ValueError(f"distributed_eigh: expected a square matrix, "
-                         f"got {A.shape}")
-    p, q = _validate_mesh(mesh)
-    if p != q:
-        raise ValueError(
-            f"distributed_eigh: mesh {p}x{q} is not square — "
-            f"cusolverMpSyevd requires mb == nb and DEADLOCKS (no error "
-            f"status) on the rectangular one-tile-per-rank blocks a "
-            f"non-square mesh produces.  Use a square mesh.")
-    n = int(A.shape[0])
-    if n % p != 0 or n % q != 0:
-        raise ValueError(
-            f"n={n} must be divisible by mesh shape ({p},{q}).")
+    p, q, n = _validate_eigh_args(
+        A, mesh, ndim=2, compute_evecs=compute_evecs, who="distributed_eigh")
+
+    # Prefer the batched async-info handler when exported so single-matrix eigh
+    # also drops cudaStreamSynchronize and agrees on both info < 0 and info > 0.
+    if loader.has_target(_BATCHED_EIGH_TARGET, "CUDA"):
+        W, Q = batched_distributed_eigh(
+            A[None], mesh=mesh, compute_evecs=compute_evecs,
+            block=block, side=side, _columns=_columns,
+        )
+        return W[0], Q[0]
 
     # --- one-time setup per process (lazy, cached) ------------------------
     loader.get_lib("CUDA")                  # load the .so, register targets
     # Unified row-major grid: shares the single process-lifetime cuSOLVERMp
     # context with LU, Cholesky and subspace ops (saves ~1.65 GB/rank HBM).
     ctx_key = context_key(mesh, col_major=False)
-
-    if side is None:
-        side, default = solve_layout(n, p)
-    else:
-        side, default = int(side), _block_size(int(side), p)
-    mb = nb = default if block is None else int(block)
-    if side < n or side % p or (side // p) % mb:
-        raise ValueError(f"distributed_eigh: block {mb} does not divide the solve tile {side // p}")
+    side, mb = _resolve_eigh_block(n, p, side, block, "distributed_eigh")
+    nb = mb
 
     key = ("eigh", _mesh_key(mesh), A.dtype, n, side, mb, nb,
            bool(compute_evecs), bool(_columns), int(ctx_key))
@@ -655,6 +670,97 @@ def distributed_eigh(
                 W, Q = W[side - n:], Q[:n, side - n:]
             else:
                 W, Q = drop_sentinels(W, Q, n)
+            return W, jax.lax.with_sharding_constraint(Q, face)
+
+        jit_eigh = jax.jit(_call if side == n else _padded)
+        _JIT_CACHE[key] = jit_eigh
+
+    return jit_eigh(A)
+
+
+def batched_distributed_eigh(
+    A: jax.Array,
+    *,
+    mesh: Mesh,
+    compute_evecs: bool = True,
+    block: int | None = None,
+    side: int | None = None,
+    _columns: bool = False,
+) -> Tuple[jax.Array, jax.Array]:
+    """Batched distributed Hermitian eigendecomposition via cuSOLVERMp.
+
+    Runs the entire ``(Nq, N, N)`` stack in ONE ``shard_map`` and ONE FFI call
+    with async device ``infos[nq]`` (zero ``cudaStreamSynchronize``).  Failed
+    slices (``info != 0`` on any rank, positive or negative) are agreed via
+    ``jax.lax.pmax(jnp.abs(infos), ("x", "y"))`` and NaN-poisoned in ``W``,
+    automatically tripping ``_checked_eigh`` retry / ``GATE distrib_la_result_check``.
+    Falls back to ``lax.scan`` over :func:`distributed_eigh` on older libraries
+    lacking ``lorrax_cusolvermp_batched_eigh``.
+    """
+    p, q, n = _validate_eigh_args(
+        A, mesh, ndim=3, compute_evecs=compute_evecs, who="batched_distributed_eigh")
+    nq = int(A.shape[0])
+
+    if not loader.has_target(_BATCHED_EIGH_TARGET, "CUDA"):
+        def _one(carry, a):
+            return carry, distributed_eigh(
+                a, mesh=mesh, compute_evecs=compute_evecs,
+                block=block, side=side, _columns=_columns,
+            )
+        _, (W, Q) = jax.lax.scan(_one, None, A, unroll=1)
+        return W, Q
+
+    loader.get_lib("CUDA")
+    ctx_key = context_key(mesh, col_major=False)
+    side, mb = _resolve_eigh_block(n, p, side, block, "batched_distributed_eigh")
+    nb = mb
+
+    key = ("batched_eigh", _mesh_key(mesh), A.dtype, nq, n, side, mb, nb,
+           bool(compute_evecs), bool(_columns), int(ctx_key))
+    jit_eigh = _JIT_CACHE.get(key)
+    if jit_eigh is None:
+        W_local = jax.ShapeDtypeStruct((nq, side), jnp.float64)
+        Q_local = jax.ShapeDtypeStruct((nq, side // p, side // q), A.dtype)
+        infos_local = jax.ShapeDtypeStruct((nq,), jnp.int32)
+        attrs = dict(nq=nq, n=side, mb=mb, nb=nb,
+                     ctx_key=int(ctx_key),
+                     compute_evecs=bool(compute_evecs))
+        across = tuple((r * p + c, c * p + r) for r in range(p) for c in range(p))
+
+        @partial(shard_map,
+                 mesh=mesh,
+                 in_specs=P(None, "x", "y"),
+                 out_specs=(P(), P(None, "x", "y")),
+                 check_vma=False)
+        def _call(local_A):
+            # Handler transposes one (llda, llda) tile per q into scratch (A stays read-only).
+            W, Q, infos = jax.ffi.ffi_call(
+                _BATCHED_EIGH_TARGET, (W_local, Q_local, infos_local),
+            )(local_A, **attrs)
+            # Zero-sync collective info check covering both info > 0 and info < 0.
+            bad = jax.lax.pmax(jnp.abs(infos), ("x", "y")) != 0
+            W = jnp.where(bad[:, None], jnp.nan, W)
+            if mb != side // p:
+                Q = jax.vmap(
+                    lambda z: cyclic_to_block(z, n=side, p=p, mb=mb, axis="y")
+                )(Q)
+            if _columns:
+                return W, jnp.transpose(Q, (0, 2, 1))
+            Q = jnp.conj(Q)
+            if p > 1:
+                Q = jax.lax.ppermute(Q, ("x", "y"), perm=across)
+            return W, Q
+
+        face = NamedSharding(mesh, P(None, "x", "y"))
+
+        def _padded(a):
+            whole = jax.lax.with_sharding_constraint(
+                jax.vmap(lambda m: pad_with_sentinels(m, side))(a), face)
+            W, Q = _call(whole)
+            if _columns:
+                W, Q = W[:, side - n:], Q[:, :n, side - n:]
+            else:
+                W, Q = W[:, side - n:], Q[:, side - n:, :n]
             return W, jax.lax.with_sharding_constraint(Q, face)
 
         jit_eigh = jax.jit(_call if side == n else _padded)
