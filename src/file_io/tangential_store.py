@@ -23,7 +23,9 @@ from runtime.padding import combined_divisor, padded_axis, spec_divisor
 from common import timing
 from common.log import get_logger, record as log_record
 from runtime.renames import disk_name
-from common.collectives import (agree_io_error, device_put_process_local_cached,
+from common.collectives import (agree_io_error, device_put_process_local,
+                                device_put_process_local_cached,
+                                device_put_process_tiles,
                                 process_rank, psum_replicate,
                                 rank0_read, rank0_transaction)
 from file_io.slab_io import SlabIO, mesh_divisible_shape
@@ -418,22 +420,44 @@ def _write_metadata(io, header):
         io.write_attr("operations/" + name, value)
 
 
-@jax.jit
-def _factor_valid(b, poles2, K):
-    """Reduce the factor contract to one scalar without eager array temporaries.
+def _replicated_host(arr) -> np.ndarray:
+    """Read a small replicated device array (or host ndarray) to host without collective gather."""
+    if isinstance(arr, np.ndarray):
+        return arr
+    shards = getattr(arr, "addressable_shards", None)
+    if shards and getattr(getattr(arr, "sharding", None), "is_fully_replicated", False):
+        return np.asarray(shards[0].data)
+    return np.asarray(jax.device_get(arr))
 
-    b keeps its caller's named row/column sharding; poles2 and K carry
-    squared Ry poles and active counts. The result is a replicated boolean.
-    """
-    active = jnp.arange(b.shape[3])[None, :] < K[:, None]
-    return (jnp.all(jnp.isfinite(b)) & jnp.all(jnp.isfinite(poles2))
-          & jnp.all(jnp.where(active, poles2 > 0, poles2 == 1))
-          & jnp.all(jnp.where(active[:, None, None, :], True, b == 0))
-          & jnp.all(jnp.where(active[:, 1:], poles2[:, 1:] >= poles2[:, :-1], True)))
+
+def _live_poles_host(poles, counts) -> np.ndarray:
+    """Apply the inactive-column sentinel ``1.0`` on host for tiny replicated pole tables."""
+    p = np.asarray(_replicated_host(poles), dtype=np.float64)
+    k = np.asarray(_replicated_host(counts), dtype=np.int64)
+    if p.shape[-1] == 0:
+        return np.ones(p.shape, dtype=np.float64)
+    active = np.arange(p.shape[-1], dtype=np.int64)[None, :] < k[:, None]
+    return np.ascontiguousarray(np.where(active, p, 1.0), dtype=np.float64)
+
+
+def _read_poles_host(io, *, shape=None, offset=None, valid_shape=None) -> np.ndarray:
+    """Read tiny replicated ``poles2_ry2`` directly to host (0 XLA compiles on SlabIO)."""
+    if isinstance(io, ResidentSectorModel):
+        arr = io.read_slab("poles2_ry2", shape=shape, offset=offset,
+                           valid_shape=valid_shape, partition_spec=P())
+        return np.asarray(_replicated_host(arr), dtype=np.float64)
+    kwargs = {"partition_spec": P(), "as_numpy": True}
+    if shape is not None:
+        kwargs["shape"] = shape
+    if offset is not None:
+        kwargs["offset"] = offset
+    if valid_shape is not None:
+        kwargs["valid_shape"] = valid_shape
+    return np.asarray(io.read_slab("poles2_ry2", **kwargs), dtype=np.float64)
 
 
 def _poles_valid_host(poles2, K):
-    """The poles/counts part of :func:`_factor_valid` on host arrays (the same predicates)."""
+    """The poles/counts part of factor validation on host arrays (the same predicates)."""
     active = np.arange(poles2.shape[1])[None, :] < K[:, None]
     return bool(np.all(np.isfinite(poles2))
                 & np.all(np.where(active, poles2 > 0, poles2 == 1))
@@ -442,7 +466,7 @@ def _poles_valid_host(poles2, K):
 
 @jax.jit
 def _factor_b_valid(b, K):
-    """The factor part of :func:`_factor_valid`: finite, exact zero past each count."""
+    """The factor part of factor validation: finite, exact zero past each count."""
     active = jnp.arange(b.shape[3])[None, :] < K[:, None]
     return jnp.all(jnp.isfinite(b)) & jnp.all(jnp.where(active[:, None, None, :], True, b == 0))
 
@@ -470,16 +494,13 @@ def _check_factor(b, poles2, K, pending=None, device_counts=None):
         _refuse(f"dtypes {(b.dtype, poles2.dtype, K.dtype)}")
     if b.ndim != 4 or poles2.shape != (b.shape[0], b.shape[3]) or K.shape != (b.shape[0],):
         _refuse("factor/poles/count shape mismatch")
-    if np.any(K < 0) or np.any(K > b.shape[3]):
+    K_h = np.asarray(_replicated_host(K), dtype=np.int64)
+    if np.any(K_h < 0) or np.any(K_h > b.shape[3]):
         _refuse("K outside factor column capacity")
-    if isinstance(poles2, np.ndarray) and isinstance(K, np.ndarray):
-        # Host poles and counts (the digest's chunks): their predicates on the
-        # host, the factor's on the device with the counts placed once.
-        if not _poles_valid_host(poles2, K):
-            _refuse_invalid([False])
-        ok = _factor_b_valid(b, _placed_counts(b, K) if device_counts is None else device_counts)
-    else:
-        ok = _factor_valid(b, poles2, K if device_counts is None else device_counts)
+    poles_h = np.asarray(_replicated_host(poles2), dtype=np.float64)
+    if not _poles_valid_host(poles_h, K_h):
+        _refuse_invalid([False])
+    ok = _factor_b_valid(b, _placed_counts(b, K_h) if device_counts is None else device_counts)
     if pending is not None:
         pending.append(ok)
         return
@@ -673,8 +694,7 @@ def _direct_extent(meta, header, live, *, whole):
 
 def _write_final_batch(io, mesh, basis, header, canonical, poles2, K, lo, extent, device_counts=None):
     """One batch into the final datasets at rows ``[lo, lo + b)``: every column written
-    (the native provider never fills), exact zeros past the carrier, unit poles past K
-    (from ``device_counts`` when the caller has them on the devices)."""
+    (the native provider never fills), exact zeros past the carrier, unit poles past K."""
     spec = P(None, "x", None, "y")
     components = header.get("factor_components", 1)
     # The datasets were created by an earlier transaction, so each write names
@@ -687,26 +707,18 @@ def _write_final_batch(io, mesh, basis, header, canonical, poles2, K, lo, extent
         pad = mesh_divisible_shape((b, basis.n_canonical, components, extent-written), mesh, spec)
         io.write_slab("factor", _zeros(mesh, spec, tuple(pad)), offset=(lo, 0, 0, written),
                       global_shape=shape)
-    counts_d = (
-        device_counts if device_counts is not None
-        else device_put_process_local_cached(
-            np.ascontiguousarray(K, np.int64), NamedSharding(mesh, P())))
-    rows = _final_pole_rows(int(extent))(jnp.asarray(poles2), counts_d)
-    io.write_slab("poles2_ry2", rows, offset=(lo, 0), global_shape=shape[::3])
-    return rows
-
-
-@lru_cache(maxsize=None)
-def _final_pole_rows(extent):
-    """:func:`_write_final_batch`'s pole rows as one program: ``poles2`` cut or padded to
-    ``extent`` with 1.0 and 1.0 past each count (the eager path's operations, value for value;
-    the constants are the program's)."""
-    def rows(poles2, K):
-        active = jnp.arange(extent)[None, :] < K[:, None]
-        poles = jnp.pad(poles2[:, :extent], ((0, 0), (0, max(extent-int(poles2.shape[-1]), 0))),
-                        constant_values=1.0)
-        return jnp.where(active, poles, 1.0)
-    return jax.jit(rows)
+    poles_h = np.asarray(_replicated_host(poles2), dtype=np.float64)
+    k_h = np.asarray(K, dtype=np.int64)
+    ext = int(extent)
+    rows_h = np.ones((int(poles_h.shape[0]), ext), dtype=np.float64)
+    take = min(int(poles_h.shape[-1]), ext)
+    if take:
+        rows_h[:, :take] = poles_h[:, :take]
+    if ext:
+        active = np.arange(ext, dtype=np.int64)[None, :] < k_h[:, None]
+        rows_h = np.ascontiguousarray(np.where(active, rows_h, 1.0), dtype=np.float64)
+    io.write_slab("poles2_ry2", rows_h, offset=(lo, 0), global_shape=shape[::3])
+    return rows_h
 
 
 def _stage_direct(path, header):
@@ -773,6 +785,11 @@ def model_column_bound(meta, width):
                int(np.ceil(int(width) * (1.0 + _K_HEADROOM))))
 
 
+#: Per-rank local byte ceiling below which zero buffers are allocated directly
+#: via per-shard ``device_put_process_tiles`` (0 XLA compiles).
+_HOST_ZERO_TILE_BYTES = 16 << 20
+
+
 @lru_cache(maxsize=64)
 def _zeros_program(mesh, spec, shape):
     def make_zeros():
@@ -781,7 +798,13 @@ def _zeros_program(mesh, spec, shape):
 
 
 def _zeros(mesh, spec, shape):
-    return _zeros_program(mesh, spec, tuple(int(v) for v in shape))()
+    shape = tuple(int(v) for v in shape)
+    sharding = NamedSharding(mesh, spec)
+    local_shape = tuple(int(v) for v in sharding.shard_shape(shape))
+    if int(np.prod(local_shape, dtype=np.int64)) * 16 <= _HOST_ZERO_TILE_BYTES:
+        buf = np.zeros(local_shape, dtype=np.complex128)
+        return device_put_process_tiles(shape, sharding, lambda _idx: buf)
+    return _zeros_program(mesh, spec, shape)()
 
 
 @timing.timed("tangential_store.finalize")
@@ -841,28 +864,27 @@ def _finalize_model(path, *, meta, header, basis=None, device_counts=None):
                 if batch["width"]:
                     factor = io.read_slab(batch["name"] + "/factor",
                         shape=read_shape, offset=(at, 0, 0, 0), partition_spec=spec)
-                    poles = io.read_slab(batch["name"] + "/poles2",
-                        shape=(hi-lo, kmax), offset=(at, 0), partition_spec=P())
+                    poles_h = np.asarray(io.read_slab(batch["name"] + "/poles2",
+                        shape=(hi-lo, kmax), offset=(at, 0), partition_spec=P(),
+                        as_numpy=True), dtype=np.float64)
                 else:
                     factor = _zeros(mesh, spec, tuple(read_shape))
-                    poles = jnp.ones((hi-lo, kmax), jnp.float64)
-                counts_d = device_put_process_local_cached(
-                    np.asarray(header["K"][lo:hi], np.int64), rep)
-                poles = _live_poles(poles, counts_d)
+                    poles_h = np.ones((hi-lo, kmax), dtype=np.float64)
+                poles_h = _live_poles_host(poles_h, np.asarray(header["K"][lo:hi], np.int64))
             with timing.section("write_slab"):
                 io.write_slab("factor", factor, offset=(lo, 0, 0, 0))
-                io.write_slab("poles2_ry2", poles, offset=(lo, 0))
+                io.write_slab("poles2_ry2", poles_h, offset=(lo, 0))
             # Hash the just-written batch while SlabIO's async writer drains it.
             with timing.section("host_digest_hashing"):
                 staged_hashes[lo] = (
                     hi,
                     *_hash_factor_batch(
-                        factor, np.asarray(poles), nmu=nmu,
+                        factor, poles_h, nmu=nmu,
                         components=components, kmax=kmax, mesh=mesh),
                 )
             with timing.section("sync_writes"):
                 io.sync_writes()
-            del factor, poles
+            del factor, poles_h
         io.write_attr("K", np.asarray(header["K"], np.int64))
         _write_header(io, header)
     direct_entry = _INFLIGHT_DIGEST_BATCHES.pop(str(Path(path).resolve()), None)
@@ -1400,11 +1422,19 @@ def read_tangential_census(io, *, header, capacity=None):
     amount = 8 * header["n_q_irr"] * header["Kmax"]
     _admit(capacity, "read_census", amount + 8 * header["n_q_irr"], 2 * amount,
            device_panel=amount, native_host=True, io=io)
-    poles = (io.read_slab("poles2_ry2", partition_spec=P()) if header["Kmax"]
-             else jnp.ones((header["n_q_irr"], 0), jnp.float64))
-    counts = device_put_process_local_cached(
-        np.asarray(header["K"], dtype=np.int64), NamedSharding(io.mesh, P()))
-    return _live_poles(poles, counts), counts
+    rep = NamedSharding(io.mesh, P())
+    counts_h = np.asarray(header["K"], dtype=np.int64)
+    poles_h = (_read_poles_host(io) if header["Kmax"]
+               else np.ones((header["n_q_irr"], 0), dtype=np.float64))
+    poles_h = _live_poles_host(poles_h, counts_h)
+    counts = device_put_process_local_cached(counts_h, rep)
+    return device_put_process_local(poles_h, rep), counts
+
+
+@jax.jit
+def _squeeze_component0(b):
+    """Drop singleton component axis 2 from a packed scalar factor ``(b, mu, 1, K)``."""
+    return b[:, :, 0, :]
 
 
 def read_tangential_matrix(io, q_span, *, meta, header):
@@ -1423,11 +1453,12 @@ def read_tangential_matrix(io, q_span, *, meta, header):
     _check_io_capacity(ledger, io.mesh, header)
     lo, hi = _span(q_span, header["n_q_irr"], "q_span")
     spec = P(None, "x", None, "y")
+    rep = NamedSharding(io.mesh, P())
     if header["Kmax"] == 0:
         _admit(ledger, "empty_matrix", 8 * (hi - lo))
         return (_zeros(io.mesh, P(None, "x", "y"), (hi - lo, basis.n_packed, 0)),
-                jnp.ones((hi - lo, 0), jnp.float64),
-                jnp.zeros(hi - lo, jnp.int64))
+                device_put_process_local_cached(np.ones((hi - lo, 0), np.float64), rep),
+                device_put_process_local_cached(np.zeros(hi - lo, np.int64), rep))
     width = padded_axis(header["Kmax"], io.mesh, name="tangential_K",
                         specs=((spec, 3),)).carrier
     shape = (hi - lo, basis.n_canonical, 1, width)
@@ -1435,15 +1466,14 @@ def read_tangential_matrix(io, q_span, *, meta, header):
     scalar = 32 * (hi - lo) * width
     _admit(ledger, "read_matrix", output + scalar, arg + temporary + output,
            device_panel=max(arg, scalar), native_host=True, io=io)
-    b = io.read_slab("factor", shape=shape, offset=(lo, 0, 0, 0), partition_spec=spec)
+    b = io.read_slab("factor", shape=shape, offset=(lo, 0, 0, 0),
+                     valid_shape=(hi - lo, basis.n_logical, 1, header["Kmax"]),
+                     partition_spec=spec)
     b = basis.pack_axis(b, 1, spec=spec)
-    poles = io.read_slab("poles2_ry2", shape=(hi - lo, width), offset=(lo, 0),
-                         partition_spec=P())
     counts = np.asarray(header["K"][lo:hi], np.int64)
-    rep = NamedSharding(io.mesh, P())
-    counts_d = device_put_process_local_cached(counts, rep)
-    mask_d = device_put_process_local_cached(np.asarray(basis.active_mask, dtype=bool), rep)
-    return _live_face(b, counts_d, mask_d)[:, :, 0, :], _live_poles(poles, counts_d), counts
+    poles_h = _read_poles_host(io, shape=(hi - lo, width), offset=(lo, 0))
+    poles_d = device_put_process_local(_live_poles_host(poles_h, counts), rep)
+    return _squeeze_component0(b), poles_d, counts
 
 
 def face_width(mesh, kmax, column_span=None):
@@ -1489,8 +1519,10 @@ def read_tangential_faces(io, q_span, *, meta, header, column_span=None, basis=N
         shape = (hi-lo,basis.n_packed,components,0)
         faces = {axis: _zeros(io.mesh, P(None,axis,None,"y" if axis == "x" else "x"), shape)
                  for axis in orientations}
-        return (faces.get("x"), faces.get("y"), jnp.ones((hi-lo,0),jnp.float64),
-                jnp.zeros(hi-lo,jnp.int64))
+        rep = NamedSharding(io.mesh, P())
+        return (faces.get("x"), faces.get("y"),
+                device_put_process_local_cached(np.ones((hi-lo,0),np.float64), rep),
+                device_put_process_local_cached(np.zeros(hi-lo,np.int64), rep))
     c0, c1 = _span(column_span or (0,header["Kmax"]), header["Kmax"], "column_span")
     # Selected orientations share one padded pole extent; counts exclude padding.
     width = face_width(io.mesh, header["Kmax"], None if column_span is None else (c0, c1))
@@ -1513,17 +1545,20 @@ def read_tangential_faces(io, q_span, *, meta, header, column_span=None, basis=N
     counts = np.clip(np.asarray(header["K"][lo:hi])-c0,0,c1-c0).astype(np.int64)
     rep = NamedSharding(io.mesh, P())
     counts_d = device_put_process_local_cached(counts, rep)
-    mask_d = device_put_process_local_cached(np.asarray(basis.active_mask, dtype=bool), rep)
     faces = {}
     for axis in orientations:
         spec = P(None,axis,None,"y" if axis == "x" else "x")
         b = io.read_slab("factor", shape=(hi-lo,basis.n_canonical,components,width),
                          offset=(lo,0,0,c0), valid_shape=(hi-lo,basis.n_logical,components,c1-c0),
                          partition_spec=spec)
-        faces[axis] = _live_face(basis.pack_axis(b, 1, spec=spec), counts_d, mask_d)
+        # Finalized models passed _check_factor (exact zero past K[q]) and
+        # read_slab exact-zero-fills past valid_shape (n_logical and c1-c0), so
+        # pack_axis already yields exact zeros on ~active_mask and >= counts[q].
+        faces[axis] = basis.pack_axis(b, 1, spec=spec)
         del b
-    poles = io.read_slab("poles2_ry2", shape=(hi-lo,width), offset=(lo,c0), valid_shape=(hi-lo,c1-c0), partition_spec=P())
-    return (faces.get("x"), faces.get("y"), _live_poles(poles, counts_d), counts_d)
+    poles_h = _read_poles_host(io, shape=(hi-lo,width), offset=(lo,c0), valid_shape=(hi-lo,c1-c0))
+    poles_d = device_put_process_local(_live_poles_host(poles_h, counts), rep)
+    return (faces.get("x"), faces.get("y"), poles_d, counts_d)
 
 
 @partial(jax.jit, donate_argnums=(0,))
@@ -1684,6 +1719,7 @@ class ResidentBankPayload:
         self._fields = {}
         self._logical = {}
         self._stored = {}
+        self._packed_fields = set()
         self._pending = set()
         self._depth, self._read = 0, False
         # name -> replicated device bool: every ``require_finite`` write of the
@@ -1724,6 +1760,7 @@ class ResidentBankPayload:
             for store in self._fields.values():
                 store.release()
         self._fields.clear()
+        self._packed_fields.clear()
         self._finite.clear()
         self.header_json = None
 
@@ -1822,7 +1859,7 @@ class ResidentBankPayload:
     def sync_writes(self):
         return None
 
-    def write_slab(self, name, A, *, offset, require_finite=False):
+    def write_slab(self, name, A, *, offset, require_finite=False, active_mask=None):
         """``require_finite``: the check is deferred to the mask publish
         (:meth:`_refuse_nonfinite_writes`), never a per-write sync."""
         if name not in self._fields:
@@ -1834,26 +1871,37 @@ class ResidentBankPayload:
                 or any(o + s > n for o, s, n in zip(offset, A.shape, stored))
                 or not A.sharding.is_equivalent_to(NamedSharding(self.mesh, self._spec(A.ndim)), A.ndim)):
             _refuse(f"resident bank {name} write must be a face-tiled full-carrier span")
-        # A square operator is zeroed past its logical extent, as the file
-        # stores it; a direction panel is stored whole.
-        logical = None if name.startswith("line_") else self._logical[name][-1]
+        is_line = name.startswith("line_")
+        rep = NamedSharding(self.mesh, P())
+        if is_line:
+            row_m = (np.asarray(active_mask, dtype=bool)
+                     if active_mask is not None else np.ones(stored[-2], dtype=bool))
+            col_m = np.ones(stored[-1], dtype=bool)
+            need_mask = active_mask is not None and not bool(row_m.all())
+        else:
+            if active_mask is not None:
+                row_m = col_m = np.asarray(active_mask, dtype=bool)
+            else:
+                lim = self._logical[name][-1]
+                row_m = col_m = np.arange(stored[-1]) < lim
+            need_mask = not bool(row_m.all())
         if self.memory_kind == "device":
-            rep = NamedSharding(self.mesh, P())
-            lim = device_put_process_local_cached(
-                np.int32(-1 if logical is None else int(logical)), rep)
+            row_d = device_put_process_local_cached(row_m, rep)
+            col_d = device_put_process_local_cached(col_m, rep)
             chk = device_put_process_local_cached(np.bool_(bool(require_finite)), rep)
             updated, ok = _resident_update(self.mesh, len(stored))(
-                store, A, self._lead(offset), lim, chk)
+                store, A, self._lead(offset), row_d, col_d, chk)
             self._fields[name] = updated
             if require_finite:
                 self._finite.setdefault(name, []).append(ok)
             return
         if require_finite:
             self._finite.setdefault(name, []).append(_all_finite(self.mesh)(A))
-        if logical is not None:
-            A = _resident_mask(self.mesh, A.ndim, logical)(A)
+        if need_mask:
+            row_d = device_put_process_local_cached(row_m, rep)
+            col_d = device_put_process_local_cached(col_m, rep)
+            A = _resident_mask_2d(self.mesh, A.ndim)(A, row_d, col_d)
         nq, q0, span = stored[0], offset[0], A.shape[0]
-        rep = NamedSharding(self.mesh, P())
         for k in range(A.shape[1] if A.ndim == 4 else 1):
             lead = offset[1] + k if A.ndim == 4 else 0
             # Returns at once: the store moves the tiles off the device behind it.
@@ -1863,7 +1911,9 @@ class ResidentBankPayload:
             store.put(0, tile, [(i, lead * nq + q0 + i) for i in range(span)])
         self._pending.add(name)
 
-    def read_slab(self, name, *, shape, offset, dtype, partition_spec, valid_shape=None):
+    def read_slab_packed(self, name, *, shape, offset, dtype, partition_spec,
+                         valid_shape=None, basis=None, pack_kind=None):
+        """Read a span and optionally fuse face->batch exchange + local centroid pack."""
         if name not in self._fields:
             _refuse(f"resident bank {name} has no payload")
         store, stored = self._fields[name], self._stored[name]
@@ -1877,25 +1927,60 @@ class ResidentBankPayload:
                 or any(o + s > n for o, s, n in zip(offset, shape, stored))):
             _refuse(f"resident bank {name} read must request full-carrier spans")
         face = self._spec(len(stored))
-        if self.memory_kind == "device":
-            value = _resident_slice(self.mesh, len(stored), shape[:-2])(store, self._lead(offset))
-        else:
-            if name in self._pending:
-                store.commit()
-                self._pending.discard(name)
-            nq, q0, span = stored[0], offset[0], shape[0]
-            leads = range(offset[1], offset[1] + shape[1]) if len(shape) == 4 else (0,)
-            # One load per call, every lead's run in flight together; the next parent
-            # batch's preads start behind it.
-            nxt = q0 + span if q0 + 2 * span <= nq else None
-            value = _tier_lead(self.mesh, len(shape), len(leads))(store.read_runs(
-                [(s * nq + q0, s * nq + q0 + span) for s in leads],
-                then=None if nxt is None else ([(s * nq + nxt, s * nq + nxt + span) for s in leads], None)))
-            self._read = True
-            if not self._depth:
-                self._agree_reads()
         layout = _bank_layout(None if tuple(partition_spec) == tuple(face) else partition_spec)
-        return value if layout == "face" else _to_batch_layout(self.mesh, value)
+        already_packed = name in self._packed_fields
+        eff_pack = (None if (already_packed or basis is None or basis.is_identity)
+                    else pack_kind)
+        if self.memory_kind == "device":
+            full_lead = (tuple(shape[:-2]) == stored[:-2]
+                         and all(o == 0 for o in offset[:-2]))
+            if layout == "face":
+                value = (store if full_lead
+                         else _resident_slice(self.mesh, len(stored), shape[:-2])(
+                             store, self._lead(offset)))
+                if eff_pack == "operator":
+                    return basis.pack_operator(value, spec=face)
+                if eff_pack == "axis2":
+                    return basis.pack_axis(value, 2, spec=face)
+                return value
+            rep = NamedSharding(self.mesh, P())
+            if eff_pack is None:
+                common = target = 0
+                fwd_d = device_put_process_local_cached(np.zeros((0,), np.int32), rep)
+            else:
+                common = max(basis.n_canonical, basis.n_packed)
+                target = basis.n_packed
+                _, fwd = basis._maps(1)
+                fwd_d = device_put_process_local_cached(fwd, rep)
+            lead_d = (device_put_process_local_cached(np.zeros((len(stored) - 2,), np.int32), rep)
+                      if full_lead else self._lead(offset))
+            return _resident_batch_read_pack(
+                self.mesh, len(stored), shape[:-2], full_lead, eff_pack, common, target
+            )(store, lead_d, fwd_d)
+        if name in self._pending:
+            store.commit()
+            self._pending.discard(name)
+        nq, q0, span = stored[0], offset[0], shape[0]
+        leads = range(offset[1], offset[1] + shape[1]) if len(shape) == 4 else (0,)
+        nxt = q0 + span if q0 + 2 * span <= nq else None
+        value = _tier_lead(self.mesh, len(shape), len(leads))(store.read_runs(
+            [(s * nq + q0, s * nq + q0 + span) for s in leads],
+            then=None if nxt is None else ([(s * nq + nxt, s * nq + nxt + span) for s in leads], None)))
+        self._read = True
+        if not self._depth:
+            self._agree_reads()
+        value = value if layout == "face" else _to_batch_layout(self.mesh, value)
+        if eff_pack == "operator":
+            return basis.pack_operator(value, spec=partition_spec)
+        if eff_pack == "axis2":
+            return basis.pack_axis(value, 2, spec=partition_spec)
+        return value
+
+    def read_slab(self, name, *, shape, offset, dtype, partition_spec, valid_shape=None):
+        return self.read_slab_packed(
+            name, shape=shape, offset=offset, dtype=dtype,
+            partition_spec=partition_spec, valid_shape=valid_shape,
+            basis=None, pack_kind=None)
 
     def read_multi(self, requests, *, partition_spec):
         """N :meth:`read_slab` requests: a resident payload is device slices
@@ -1946,41 +2031,32 @@ def _resident_zeros(mesh, shape):
     return _zeros(mesh, P(*((None,) * (len(shape) - 2)), "x", "y"), tuple(shape))
 
 
-def _logical_mask(value, logical):
-    rows = jnp.arange(value.shape[-2])[:, None] < logical
-    cols = jnp.arange(value.shape[-1])[None, :] < logical
-    return jnp.where(rows & cols, value, jnp.zeros((), value.dtype))
-
-
 @lru_cache(maxsize=None)
-def _resident_mask(mesh, ndim, logical):
-    """Zero past the logical extent as the file stores it (host-tier writes)."""
+def _resident_mask_2d(mesh, ndim):
+    """Apply runtime 1D row/col boolean masks on trailing axes (host-tier writes)."""
     spec = NamedSharding(mesh, P(*((None,) * (ndim - 2)), "x", "y"))
 
-    def mask_logical(value):
-        return _logical_mask(value, logical)
-    return jax.jit(mask_logical, out_shardings=spec)
+    def mask_2d(value, row_mask, col_mask):
+        mask = row_mask[:, None] & col_mask[None, :]
+        return jnp.where(mask, value, jnp.zeros((), value.dtype))
+    return jax.jit(mask_2d, out_shardings=spec)
 
 
 @lru_cache(maxsize=None)
 def _resident_update(mesh, ndim):
-    """In-place span update with runtime logical mask and optional finiteness check."""
+    """In-place span update with runtime row/col mask and optional finiteness check."""
     spec = NamedSharding(mesh, P(*((None,) * (ndim - 2)), "x", "y"))
     rep = NamedSharding(mesh, P())
 
-    def update(store, value, lead, logical_lim, check_finite):
+    def update(store, value, lead, row_mask, col_mask, check_finite):
         ok = jax.lax.cond(
             check_finite,
             lambda v: jnp.all(jnp.isfinite(v)),
             lambda _: jnp.asarray(True),
             value,
         )
-        value = jax.lax.cond(
-            logical_lim >= 0,
-            lambda v: _logical_mask(v, logical_lim),
-            lambda v: v,
-            value,
-        )
+        mask = row_mask[:, None] & col_mask[None, :]
+        value = jnp.where(mask, value, jnp.zeros((), value.dtype))
         zero = jnp.zeros((), lead.dtype)
         start = tuple(lead[i] for i in range(ndim - 2)) + (zero, zero)
         return jax.lax.dynamic_update_slice(store, value, start), ok
@@ -1996,6 +2072,57 @@ def _resident_slice(mesh, ndim, lead_shape):
         start = tuple(lead[i] for i in range(ndim - 2)) + (zero, zero)
         return jax.lax.dynamic_slice(store, start, tuple(lead_shape) + tuple(store.shape[-2:]))
     return jax.jit(take, out_shardings=spec)
+
+
+@lru_cache(maxsize=None)
+def _resident_batch_read_pack(mesh, ndim, lead_shape, full_lead, pack_kind, common, target):
+    """Fused (optional slice) + volume-preserving face->batch + optional local centroid pack."""
+    from jax import shard_map
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    p = px * py
+    face_spec = P(*((None,) * (ndim - 2)), "x", "y")
+    batch_spec = P(("x", "y"), *((None,) * (ndim - 1)))
+
+    def body(tile, lead, fwd):
+        if full_lead:
+            x = tile
+        else:
+            zero = jnp.zeros((), lead.dtype)
+            start = tuple(lead[i] for i in range(ndim - 2)) + (zero, zero)
+            x = jax.lax.dynamic_slice(tile, start, tuple(lead_shape) + tuple(tile.shape[-2:]))
+        if p > 1:
+            x = jax.lax.all_to_all(x, ("x", "y"), split_axis=0, concat_axis=0, tiled=True)
+            if ndim == 3:
+                b, m, n = x.shape
+                x = jnp.transpose(
+                    x.reshape(px, py, b // p, m, n), (2, 0, 3, 1, 4)
+                ).reshape(b // p, px * m, py * n)
+            else:
+                b, s, m, n = x.shape
+                x = jnp.transpose(
+                    x.reshape(px, py, b // p, s, m, n), (2, 3, 0, 4, 1, 5)
+                ).reshape(b // p, s, px * m, py * n)
+
+        def _pack_1d(arr, axis):
+            if common > int(arr.shape[axis]):
+                widths = [(0, 0)] * arr.ndim
+                widths[axis] = (0, common - int(arr.shape[axis]))
+                arr = jnp.pad(arr, widths)
+            arr = jnp.take(arr, fwd, axis=axis)
+            if target < common:
+                arr = jax.lax.slice_in_dim(arr, 0, target, axis=axis)
+            return arr
+
+        if pack_kind == "operator":
+            x = _pack_1d(x, ndim - 2)
+            x = _pack_1d(x, ndim - 1)
+        elif pack_kind == "axis2":
+            x = _pack_1d(x, 2)
+        return x
+
+    return jax.jit(shard_map(
+        body, mesh=mesh, in_specs=(face_spec, P(), P()),
+        out_specs=batch_spec, check_vma=False))
 
 
 def _model_carrier(mesh, kmax):
@@ -2866,19 +2993,29 @@ def _write_bank_payload(io, header, meta, prepared):
     """
     q0, q1, rows, pending, line, masks = prepared
     shape, basis = header["bank_shape"], meta.mu_basis
+    keep_packed = (isinstance(io, ResidentBankPayload)
+                   and "photon_layout" not in header
+                   and not basis.is_identity
+                   and int(basis.n_packed) == int(io.carrier))
     for name, array in pending:
         geometry = _sample_field(header, name)
         spec = P(None, None, 'x', 'y') if geometry else P(None, 'x', 'y')
         disk_shape = ((shape["nq"], geometry[2]) if geometry
                       else (shape["nq"],)) + (shape["d"], shape["d"])
         io.create_dataset(name, shape=disk_shape, dtype=np.complex128)
-        canonical = array if "photon_layout" in header else basis.unpack_operator(array, spec=spec)
         offset = (q0, rows[0], 0, 0) if geometry else (q0, 0, 0)
-        io.write_slab(name, canonical, offset=offset, require_finite=True)
-        # SlabIO's write queue owns canonical until drained. Drain each
-        # field so endpoint staging cannot accumulate across fields.
-        io.sync_writes()
-        del canonical
+        if keep_packed:
+            io._packed_fields.add(name)
+            io.write_slab(name, array, offset=offset, require_finite=True,
+                          active_mask=basis.active_mask)
+            io.sync_writes()
+        else:
+            canonical = array if "photon_layout" in header else basis.unpack_operator(array, spec=spec)
+            io.write_slab(name, canonical, offset=offset, require_finite=True)
+            # SlabIO's write queue owns canonical until drained. Drain each
+            # field so endpoint staging cannot accumulate across fields.
+            io.sync_writes()
+            del canonical
         if geometry:
             key, column, _ = geometry
             masks[key][q0:q1, rows[0]:rows[-1] + 1, column] = True
@@ -2891,11 +3028,18 @@ def _write_bank_payload(io, header, meta, prepared):
         spec = P(None, None, "x", "y")
         for family, name, array, counts in arrays:
             charge = "photon_layout" not in header and not name.endswith("_cross")
-            value = basis.unpack_axis(array, 2, spec=spec) if charge else array
-            io.create_dataset(name, shape=(shape["nq"],) + tuple(value.shape[1:]), dtype=np.complex128)
-            io.write_slab(name, value, offset=(q0, 0, 0, 0), require_finite=True)
-            io.sync_writes()
-            del value
+            if charge and keep_packed:
+                io.create_dataset(name, shape=(shape["nq"],) + tuple(array.shape[1:]), dtype=np.complex128)
+                io._packed_fields.add(name)
+                io.write_slab(name, array, offset=(q0, 0, 0, 0), require_finite=True,
+                              active_mask=basis.active_mask)
+                io.sync_writes()
+            else:
+                value = basis.unpack_axis(array, 2, spec=spec) if charge else array
+                io.create_dataset(name, shape=(shape["nq"],) + tuple(value.shape[1:]), dtype=np.complex128)
+                io.write_slab(name, value, offset=(q0, 0, 0, 0), require_finite=True)
+                io.sync_writes()
+                del value
             if not name.endswith("_cross"):
                 panels["width"][family][sample - p0] = int(array.shape[-1])
                 table = np.asarray(panels["counts"][family], np.int64)
@@ -2946,11 +3090,24 @@ def _bank_stack_rows(mesh, spec):
 
 
 @lru_cache(maxsize=None)
-def _bank_concat_columns(mesh, spec):
-    """Retain the bank column join for each mesh and output layout."""
+def _bank_reshape_concat_columns(mesh, spec, prefix, height, width):
+    """Fuse per-column reshape + column concatenation inside one compiled program."""
+    col_shape = tuple(int(v) for v in prefix) + (int(height), int(width))
+
     def concat_cols(*values):
-        return jnp.concatenate(values, axis=-1)
+        return jnp.concatenate([v.reshape(col_shape) for v in values], axis=-1)
     return jax.jit(concat_cols, out_shardings=NamedSharding(mesh, spec))
+
+
+@lru_cache(maxsize=None)
+def _reorder_to_batch(mesh, ndim):
+    """Fuse axis-0 parent reorder + staged face->batch exchange (no eager jnp.take)."""
+    from common.staged_reshard import face_to_batch_reshard
+    if ndim == 3:
+        move = face_to_batch_reshard(mesh)
+        return jax.jit(lambda v, idx: move(jnp.take(v, idx, axis=0)))
+    move = face_to_batch_reshard(mesh, lead=1)
+    return jax.jit(lambda v, idx: jnp.swapaxes(move(jnp.swapaxes(jnp.take(v, idx, axis=0), 0, 1)), 0, 1))
 
 
 @lru_cache(maxsize=None)
@@ -3004,8 +3161,9 @@ def _read_photon_bank_sector(io, name, prefix, offset, spec, header, sector, led
         array = io.read_slabs(name,shape=shape,offsets=np.asarray(offsets,np.int64),
             valid_shapes=np.asarray([shape]*side,np.int64),partition_spec=spec,
             window_axis=len(prefix),dtype=np.complex128)
-        columns.append(array.reshape(prefix+(side*widths[0],widths[1])))
-    return _bank_concat_columns(io.mesh, spec)(*columns)
+        columns.append(array)
+    return _bank_reshape_concat_columns(
+        io.mesh, spec, prefix, side * widths[0], widths[1])(*columns)
 
 
 def _parent_runs(ids, layout, mesh):
@@ -3046,7 +3204,10 @@ def _parent_ids(header, q_span, q_ids):
 def _restore_parent_order(value, ids, layout, contiguous, interval, mesh):
     if layout == "batch" and not contiguous:
         if interval:
-            value = jnp.take(value, np.asarray(ids)-min(ids), axis=0)
+            idx_d = device_put_process_local_cached(
+                np.asarray(ids, np.int32) - np.int32(min(ids)),
+                NamedSharding(mesh, P()))
+            return _reorder_to_batch(mesh, value.ndim)(value, idx_d)
         value = _to_batch_layout(mesh, value)
     return value
 
@@ -3075,20 +3236,33 @@ def _bank_assemble(packed, *, mesh, spec, ids, layout, contiguous, interval):
 
 def _execute_bank_multi(io, ledger, entries, label, *, check_ranks=False):
     """Admit and execute a batch of planned bank reads via one ``io.read_multi``."""
-    specs = {spec for _, spec, _, _, _ in entries}
-    ranks = {len(req["shape"]) for _, _, parts, _, _ in entries for req, _ in parts}
+    specs = {spec for _, spec, _, _, _, _ in entries}
+    ranks = {len(req["shape"]) for _, _, parts, _, _, _ in entries for req, _ in parts}
     if len(specs) != 1 or (check_ranks and len(ranks) != 1):
         _refuse("round sample read needs one layout and one rank for every field and line panel")
     spec, = specs
-    prices = [price for _, _, parts, _, _ in entries for _, price in parts]
+    prices = [price for _, _, parts, _, _, _ in entries for _, price in parts]
     args = [arg for arg, _, _ in prices]
     resident = max(sum(args[k:]) + sum(o for _, o, _ in prices[:k + 1]) for k in range(len(prices)))
     _admit(ledger, label, resident, max(t for _, _, t in prices),
            device_panel=sum(args), native_host=True, io=io)
-    values = io.read_multi([req for _, _, parts, _, _ in entries for req, _ in parts],
+    if isinstance(io, ResidentBankPayload):
+        out = []
+        for _, _, parts, _, assemble, (pack_basis, pack_kind) in entries:
+            packed = [
+                io.read_slab_packed(
+                    req["name"], shape=req["shape"], offset=req["offset"],
+                    dtype=req["dtype"], partition_spec=spec,
+                    valid_shape=req.get("valid_shape"),
+                    basis=pack_basis, pack_kind=pack_kind)
+                for req, _ in parts
+            ]
+            out.append(assemble(packed))
+        return out
+    values = io.read_multi([req for _, _, parts, _, _, _ in entries for req, _ in parts],
                            partition_spec=spec)
     out, k = [], 0
-    for _, _, parts, pack, assemble in entries:
+    for _, _, parts, pack, assemble, _ in entries:
         packed = []
         for j in range(k, k + len(parts)):
             packed.append(pack(values[j]))
@@ -3154,13 +3328,17 @@ def _dense_plan(io, q_span, *, meta, header, sample_span, sample_ids, fields, q_
             parts.append((dict(name=name, shape=prefix + (d, d), valid_shape=prefix + (logical, logical),
                                offset=offset, dtype=np.complex128), price))
 
-        def pack(value, spec=spec):
-            return value if "photon_layout" in header else basis.pack_operator(value, spec=spec)
+        already_packed = isinstance(io, ResidentBankPayload) and name in io._packed_fields
+        pack_kind = (None if ("photon_layout" in header or already_packed or basis.is_identity)
+                     else "operator")
+
+        def pack(value, spec=spec, pack_kind=pack_kind):
+            return value if pack_kind is None else basis.pack_operator(value, spec=spec)
 
         def assemble(packed, spec=spec):
             return _bank_assemble(packed, mesh=mesh, spec=spec, ids=ids,
                                   layout=layout, contiguous=contiguous, interval=interval)
-        entries.append((name, spec, parts, pack, assemble))
+        entries.append((name, spec, parts, pack, assemble, (basis, pack_kind)))
     return ledger, entries
 
 
@@ -3196,7 +3374,7 @@ def read_tangential_bank(io, q_span=None, *, meta, header, sample_span=None, sam
     mesh = meta.mu_basis.mesh_xy
     out = {}
     retained = 0
-    for name, spec, parts, pack, assemble in entries:
+    for name, spec, parts, pack, assemble, (pack_basis, pack_kind) in entries:
         packed = []
         for request, price in parts:
             if sector is not None:
@@ -3208,12 +3386,18 @@ def read_tangential_bank(io, q_span=None, *, meta, header, sample_span=None, sam
             arg, output, temporary = price
             _admit(ledger,"read_bank_"+name,retained+arg+output,temporary,
                    device_panel=arg,native_host=True,io=io)
-            canonical = io.read_slab(
-                name, shape=request["shape"], valid_shape=request["valid_shape"],
-                offset=request["offset"], dtype=np.complex128, partition_spec=spec)
-            packed.append(pack(canonical))
+            if isinstance(io, ResidentBankPayload):
+                packed.append(io.read_slab_packed(
+                    name, shape=request["shape"], valid_shape=request["valid_shape"],
+                    offset=request["offset"], dtype=np.complex128, partition_spec=spec,
+                    basis=pack_basis, pack_kind=pack_kind))
+            else:
+                canonical = io.read_slab(
+                    name, shape=request["shape"], valid_shape=request["valid_shape"],
+                    offset=request["offset"], dtype=np.complex128, partition_spec=spec)
+                packed.append(pack(canonical))
+                del canonical
             retained += output
-            del canonical
         out[name] = assemble(packed)
     return out
 
@@ -3277,33 +3461,43 @@ def _line_panel_plan(io, q_span, *, meta, header, family, sample, cross, q_ids, 
         parts.append((dict(name=name, shape=shape, valid_shape=shape, offset=(q, 0, 0, 0),
                            dtype=np.complex128), price))
 
+    already_packed = isinstance(io, ResidentBankPayload) and name in io._packed_fields
+    pack_kind = ("axis2" if (charge and not already_packed and not basis.is_identity) else None)
+
     def pack(value):
-        return basis.pack_axis(value, 2, spec=spec) if charge else value
+        return basis.pack_axis(value, 2, spec=spec) if pack_kind is not None else value
 
     def assemble(packed):
         counts = np.asarray(panels["counts"][family], np.int64)[ids, sample - p0]
         return (_bank_assemble(packed, mesh=mesh, spec=spec, ids=ids,
                                layout=layout, contiguous=contiguous, interval=interval), counts)
-    return ledger, (name, spec, parts, pack, assemble)
+    return ledger, (name, spec, parts, pack, assemble, (basis, pack_kind))
 
 
 def read_line_panels(io, q_span=None, *, meta, header, family, sample, cross=False,
                      q_ids=None, partition_spec=None):
     """One line sample's panels for one family and their retained counts."""
-    ledger, (name, spec, parts, pack, assemble) = _line_panel_plan(
+    ledger, (name, spec, parts, pack, assemble, (pack_basis, pack_kind)) = _line_panel_plan(
         io, q_span, meta=meta, header=header, family=family, sample=sample, cross=cross,
         q_ids=q_ids, partition_spec=partition_spec)
     packed, retained = [], 0
     for request, (arg, output, temporary) in parts:
         _admit(ledger, "read_" + name, retained + arg + output, temporary,
                device_panel=arg, native_host=True, io=io)
-        value = io.read_slab(request["name"], shape=request["shape"],
-                             valid_shape=request["valid_shape"],
-                             offset=request["offset"], dtype=request["dtype"],
-                             partition_spec=spec)
-        packed.append(pack(value))
+        if isinstance(io, ResidentBankPayload):
+            packed.append(io.read_slab_packed(
+                request["name"], shape=request["shape"],
+                valid_shape=request["valid_shape"],
+                offset=request["offset"], dtype=request["dtype"],
+                partition_spec=spec, basis=pack_basis, pack_kind=pack_kind))
+        else:
+            value = io.read_slab(request["name"], shape=request["shape"],
+                                 valid_shape=request["valid_shape"],
+                                 offset=request["offset"], dtype=request["dtype"],
+                                 partition_spec=spec)
+            packed.append(pack(value))
+            del value
         retained += output
-        del value
     return assemble(packed)
 
 
@@ -3512,12 +3706,12 @@ def export_tangential_outputs(handle, *, meta, config, mesh_xy, source_wfn,
                         offset=(q, 0, 0, 0), partition_spec=spec) if model["Kmax"] else
                         _zeros(mesh_xy, spec, tuple(shape)))
                     b = basis.pack_axis(canonical, 1, spec=spec)
-                    poles = (io.read_slab("poles2_ry2", shape=(1, shape[-1]),
-                        offset=(q, 0), partition_spec=P()) if model["Kmax"] else
-                        jnp.ones((1, 0), jnp.float64))
-                    counts_d = device_put_process_local_cached(
-                        np.asarray([count], np.int64), NamedSharding(mesh_xy, P()))
-                    poles = _live_poles(poles, counts_d)
+                    poles_h = (np.asarray(io.read_slab("poles2_ry2", shape=(1, shape[-1]),
+                        offset=(q, 0), partition_spec=P(), as_numpy=True), dtype=np.float64)
+                        if model["Kmax"] else np.ones((1, 0), np.float64))
+                    poles = device_put_process_local(
+                        _live_poles_host(poles_h, np.asarray([count], np.int64)),
+                        NamedSharding(mesh_xy, P()))
                     write_tangential_model(path, b, poles, np.asarray([count], np.int64),
                         q_span=(q, q+1), meta=meta, tables=tables,
                         recipe=model["recipe"], receipts=dict(identity=handle["identity"],

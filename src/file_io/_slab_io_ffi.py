@@ -883,32 +883,52 @@ def _file_order_plan(shape, vshape, spec, itemsize, p, mesh_axes, ds_shape,
     return None
 
 
-def _piece_schedule(k, vshape, steps, rows):
+def _normalize_spec(spec, ndim: int) -> P:
+    """Normalize a ``PartitionSpec`` to exact length ``ndim`` (trailing ``None`` padded)."""
+    raw = tuple(spec) if spec is not None else ()
+    if len(raw) < ndim:
+        raw = raw + (None,) * (ndim - len(raw))
+    return P(*raw[:ndim])
+
+
+def _zeros_on_sharding(shape: Sequence[int], dtype, sharding: NamedSharding) -> jax.Array:
+    """Allocate a zero-filled global array on ``sharding`` via per-shard tiles (0 XLA compiles)."""
+    shape = tuple(int(s) for s in shape)
+    np_dt = np.dtype(dtype)
+    local_shape = tuple(int(s) for s in sharding.shard_shape(shape))
+    buf = np.zeros(local_shape, dtype=np_dt)
+    return device_put_process_tiles(shape, sharding, lambda _idx: buf)
+
+
+def _piece_schedule(k, vshape, steps, rows, *, clamp_k: bool = False):
     """The ``(idx..., c0)`` loop of a file-order plan as a static mixed radix.
 
     Piece ``j`` of the loop (axes before ``k`` outermost, ``c0`` innermost,
     the order ``_file_order_pieces`` and ``_read_file_rows`` walk) starts at
     ``min(i_a * steps[a], vshape[a] - steps[a])`` on each axis ``a < k`` and at
-    ``ic * rows`` on axis ``k``, where ``(i_0, ..., i_{k-1}, ic)`` are the
-    digits of ``j`` in this radix.  Shape-determining, so it is static: the
-    piece programs compute their slice starts from a device-resident counter
-    and no start vector is placed per piece.
+    ``min(ic * rows, vshape[k] - rows)`` on axis ``k`` when ``clamp_k`` is True
+    (else ``ic * rows``), where ``(i_0, ..., i_{k-1}, ic)`` are the digits of
+    ``j`` in this radix.  Clamping a ragged last ``k`` piece eliminates
+    duplicate tail-height XLA compiles while keeping every write/read strictly
+    inside ``vshape``.
     """
     radix = tuple(-(-int(vshape[a]) // int(steps[a])) for a in range(k))
     lim = tuple(int(vshape[a]) - int(steps[a]) for a in range(k))
+    lim_k = max(0, int(vshape[k]) - int(rows)) if clamp_k else int(vshape[k])
     return (int(k), radix, tuple(int(s) for s in steps), lim,
-            -(-int(vshape[k]) // int(rows)), int(rows))
+            -(-int(vshape[k]) // int(rows)), int(rows), int(lim_k), bool(clamp_k))
 
 
 def _schedule_starts(j, schedule, n):
     """Slice starts of piece ``j`` (a traced int32 scalar) under ``schedule``."""
-    k, radix, steps, lim, nc, rows = schedule
+    k, radix, steps, lim, nc, rows, lim_k, clamp_k = schedule
     starts = [jnp.int32(0)] * n
     rest = j // nc
     for a in reversed(range(k)):
         starts[a] = jnp.minimum((rest % radix[a]) * steps[a], lim[a]).astype(jnp.int32)
         rest = rest // radix[a]
-    starts[k] = ((j % nc) * rows).astype(jnp.int32)
+    raw_k = (j % nc) * rows
+    starts[k] = (jnp.minimum(raw_k, lim_k) if clamp_k else raw_k).astype(jnp.int32)
     return starts
 
 
@@ -1027,15 +1047,17 @@ def _file_order_piece_bytes(value, vshape, plan, mesh, write_bytes):
     shape = tuple(int(d) for d in value.shape)
     spec = value.sharding.spec
     whole = _spec_axes(spec, n)[k] is not None
+    clamp_k = (not whole) and int(vshape[k]) >= int(rows)
     lead_axis = max((a for a in range(k) if int(vshape[a]) > 1), default=None)
     steps = tuple(lead if a == lead_axis else 1 for a in range(k))
-    schedule = _piece_schedule(k, vshape, steps, rows)
+    schedule = _piece_schedule(k, vshape, steps, rows, clamp_k=clamp_k)
     counter = jax.ShapeDtypeStruct((), jnp.int32, sharding=NamedSharding(mesh, P()))
     rows_spec = NamedSharding(mesh, P(*([None] * k), tuple(mesh.axis_names),
                                       *([None] * (n - k - 1))))
     peak = 0
-    for take_k in sorted({shape[k] if whole else min(rows, int(vshape[k]) - c0)
-                          for c0 in range(0, int(vshape[k]), rows)}):
+    for take_k in sorted({shape[k] if whole else (
+            rows if clamp_k else min(rows, int(vshape[k]) - c0))
+            for c0 in range(0, int(vshape[k]), rows)}):
         height = -(-take_k // p) * p
         sizes = steps + (take_k,) + shape[k + 1:]
         take = _file_order_take(mesh, shape, value.dtype, k, sizes, height, spec, schedule)
@@ -1051,9 +1073,10 @@ def _file_order_pieces(A, off, vshape, plan, mesh):
     k, rows, lead = plan
     p = int(mesh.size)
     whole = _spec_axes(A.sharding.spec, A.ndim)[k] is not None
+    clamp_k = (not whole) and int(vshape[k]) >= int(rows)
     lead_axis = max((a for a in range(k) if int(vshape[a]) > 1), default=None)
     steps = [lead if a == lead_axis else 1 for a in range(k)]
-    schedule = _piece_schedule(k, vshape, steps, rows)
+    schedule = _piece_schedule(k, vshape, steps, rows, clamp_k=clamp_k)
     j = _piece_counter(mesh)
     for idx in itertools.product(*(range(0, int(vshape[a]), steps[a]) for a in range(k))):
         # A short last lead block starts earlier, so every piece has one
@@ -1061,14 +1084,19 @@ def _file_order_pieces(A, off, vshape, plan, mesh):
         # re-covers get the bytes an earlier piece already wrote.
         idx = tuple(min(i, int(vshape[a]) - steps[a]) for a, i in enumerate(idx))
         for c0 in range(0, int(vshape[k]), rows):
-            real = min(rows, int(vshape[k]) - c0)
+            if clamp_k:
+                c0_eff = min(c0, int(vshape[k]) - rows)
+                real = rows
+            else:
+                c0_eff = c0
+                real = min(rows, int(vshape[k]) - c0)
             take_k = int(A.shape[k]) if whole else real
             sizes = tuple(steps) + (take_k,) + tuple(int(d) for d in A.shape[k + 1:])
             take = _file_order_take(mesh, tuple(int(d) for d in A.shape), A.dtype, k,
                                     sizes, -(-take_k // p) * p, A.sharding.spec,
                                     schedule)
             p_off = (tuple(int(off[a]) + idx[a] for a in range(k))
-                     + (int(off[k]) + c0,) + tuple(int(o) for o in off[k + 1:]))
+                     + (int(off[k]) + c0_eff,) + tuple(int(o) for o in off[k + 1:]))
             p_valid = tuple(steps) + (real,) + tuple(int(v) for v in vshape[k + 1:])
             piece, j = take(A, j)
             yield piece, p_off, p_valid
@@ -1554,7 +1582,8 @@ def _get_read_sm(mesh, partition_spec, *,
     """One H5Dread per rank into the donated destination (handler ABI 7).
     Returns a jit'd shard_map; identity-stable via lru_cache so JAX's trace
     cache hits on repeat invocation.  ``out_struct`` is the rank's block."""
-    return _read_sm_cached(mesh, partition_spec, mesh_shape=mesh_shape,
+    norm_spec = _normalize_spec(partition_spec, len(axis_count_per_dim))
+    return _read_sm_cached(mesh, norm_spec, mesh_shape=mesh_shape,
                            axis_count_per_dim=axis_count_per_dim,
                            axis_flat=axis_flat)
 
@@ -1577,7 +1606,16 @@ def _read_sm_cached(mesh, partition_spec, *, mesh_shape, axis_count_per_dim,
 #: Per-rank local byte ceiling below which read destinations are allocated via
 #: fresh per-shard ``device_put_process_tiles`` (zero XLA compiles, fresh
 #: donatable device buffers) instead of compiling a dedicated zero-fill kernel.
-_DEST_HOST_ZERO_BYTES = 4 << 20
+_DEST_HOST_ZERO_BYTES = 16 << 20
+#: Per-write and per-handle ceilings for deferring small replicated writes to
+#: rank-0 h5py commit (0 XLA compiles, 0 collective H5Dwrite launches, no
+#: immediate D2H sync inside write_slab).
+_DEFERRED_REPL_WRITE_BYTES = 16 << 20
+_DEFERRED_REPL_WRITE_TOTAL = 32 << 20
+#: Byte ceiling for serving fully-replicated reads via collective
+#: ``phdf5_read_whole`` + host slice/pad + ``device_put_process_local``
+#: (0 XLA compiles).
+_REPL_READ_WHOLE_BYTES = 16 << 20
 
 
 @functools.lru_cache(maxsize=None)
@@ -1709,8 +1747,9 @@ def _get_read_multi_sm(mesh, partition_spec, *, mesh_shape, axis_count_per_dim,
     """
     n = len(out_structs)
     big = max(range(n), key=lambda i: math.prod(out_structs[i].shape))
+    norm_spec = _normalize_spec(partition_spec, len(axis_count_per_dim))
     return _read_multi_sm_cached(
-        mesh, partition_spec, mesh_shape=mesh_shape,
+        mesh, norm_spec, mesh_shape=mesh_shape,
         axis_count_per_dim=axis_count_per_dim, axis_flat=axis_flat,
         n=n, big=big)
 
@@ -1745,7 +1784,10 @@ def _compiled_write(sm, *args):
     The lock makes the
     check-and-build one step for two SlabIO objects on two threads.
     """
-    key = (sm, *((tuple(a.shape), a.dtype, a.sharding,
+    key = (sm, *((tuple(a.shape), a.dtype,
+                  (a.sharding.mesh, _normalize_spec(a.sharding.spec, len(a.shape)))
+                  if isinstance(getattr(a, "sharding", None), NamedSharding)
+                  else a.sharding,
                   bool(getattr(a, "weak_type", False))) for a in args))
     with _COMPILED_WRITES_LOCK:
         compiled = _COMPILED_WRITES.get(key)
@@ -1754,10 +1796,20 @@ def _compiled_write(sm, *args):
     return compiled
 
 
-@functools.lru_cache(maxsize=None)
 def _get_write_sm(mesh, in_specs, *,
                   mesh_shape, axis_count_per_dim, axis_flat,
                   independent):
+    norm_spec = _normalize_spec(in_specs, len(axis_count_per_dim))
+    return _get_write_sm_cached(
+        mesh, norm_spec, mesh_shape=mesh_shape,
+        axis_count_per_dim=axis_count_per_dim, axis_flat=axis_flat,
+        independent=bool(independent))
+
+
+@functools.lru_cache(maxsize=None)
+def _get_write_sm_cached(mesh, in_specs, *,
+                         mesh_shape, axis_count_per_dim, axis_flat,
+                         independent):
     """One H5Dwrite per rank.
     ``independent`` is the transfer mode (:func:`_file_order_plan`)."""
     from ffi.io import ffi_write_call
@@ -1804,20 +1856,40 @@ def _apply_dataset_attrs(h5, pending) -> None:
             ds.attrs[key] = _host_attr_value(value)
 
 
-def _publish_metadata(path, attrs, ds_attrs) -> None:
-    """Publish deferred small metadata and the receipt after data close.
+def _materialize_replicated_host(value) -> np.ndarray:
+    """Read a replicated device array (or host ndarray) to host without cross-process gather."""
+    if isinstance(value, jax.Array):
+        shards = getattr(value, "addressable_shards", None)
+        if shards:
+            return np.asarray(shards[0].data)
+        return np.asarray(jax.device_get(value))
+    return np.asarray(value)
+
+
+def _publish_metadata(path, attrs, ds_attrs, slab_writes=()) -> None:
+    """Publish deferred small metadata, replicated slabs, and the receipt after data close.
 
     Both transports call this only after closing and releasing their data
-    handle successfully. Device metadata is materialized on every rank
-    before rank 0 reopens the file; the completion receipt is written last.
+    handle successfully. Device metadata and deferred replicated slabs are
+    materialized and finite-checked on every rank before rank 0 reopens the
+    file; the completion receipt is written last.
     """
     from common.collectives import rank0_transaction
     from .commit_state import open_h5_settled, set_commit_state
     from .hdf5_owner import STACK_H5PY, open_scope
 
-    deferred_hosts, dataset_attr_hosts = [], []
+    deferred_hosts, dataset_attr_hosts, deferred_slab_hosts = [], [], []
 
     def materialize():
+        for name, off, vshape, value, require_finite in slab_writes:
+            host = _materialize_replicated_host(value)
+            piece = np.ascontiguousarray(host[tuple(slice(0, int(v)) for v in vshape)])
+            if (require_finite and np.issubdtype(piece.dtype, np.inexact)
+                    and not np.isfinite(piece).all()):
+                raise RuntimeError(
+                    f"GATE slab_io_write_finite: got: a non-finite value in {name!r}; "
+                    f"want: finite slab data")
+            deferred_slab_hosts.append((name, off, vshape, piece))
         deferred_hosts.extend((name, np.asarray(jax.device_get(value)))
                               for name, value in attrs)
         dataset_attr_hosts.extend((name, {
@@ -1829,6 +1901,10 @@ def _publish_metadata(path, attrs, ds_attrs) -> None:
                 _journal.op_scope("attr_w", path, stack=_J_H5PY,
                                   mode="a", cnt=(len(attrs), len(ds_attrs))), \
                 open_h5_settled(path, "a") as h5:
+            for name, off, vshape, piece in deferred_slab_hosts:
+                dst_slices = tuple(
+                    slice(int(o), int(o) + int(v)) for o, v in zip(off, vshape))
+                h5[name][dst_slices] = piece
             for name, host in deferred_hosts:
                 if name in h5:
                     del h5[name]
@@ -2111,9 +2187,14 @@ class _FfiBackend(_DatasetGeometry):
             raise
         self._ds_ids: dict[str, int] = {}
         self._geom_init()
-        # Deferred metadata landed by rank-0 h5py reopen after collective H5Fclose.
+        # Deferred metadata and small replicated slabs landed by rank-0 h5py
+        # reopen after collective H5Fclose (0 XLA compiles for replicated metadata).
         self._deferred_attrs: list[tuple[str, object]] = []
         self._deferred_ds_attrs: list[tuple[str, dict]] = []
+        self._deferred_slab_writes: list[tuple[str, tuple[int, ...], tuple[int, ...], object, bool]] = []
+        self._deferred_slab_bytes: int = 0
+        self._deferred_slab_names: set[str] = set()
+        self._phdf5_written_names: set[str] = set()
         # This handle's slot in the process-wide collective lane (_CollectiveLane,
         # bounded queue K=2 to cap retained device write inputs).
         self._dispatcher = _LaneSlot()
@@ -2239,6 +2320,90 @@ class _FfiBackend(_DatasetGeometry):
         from ffi.io import platform_for_handle
         return platform_for_handle(self.fh)
 
+    def _overlay_deferred_host(self, name: str, host_arr: np.ndarray,
+                               off: tuple[int, ...], vshape: tuple[int, ...]) -> np.ndarray:
+        """Overlay any pending deferred replicated writes for ``name`` onto ``host_arr``."""
+        if name not in getattr(self, "_deferred_slab_names", ()):
+            return host_arr
+        from common.collectives import agree_io_error
+        err = None
+        pieces = []
+        for w_name, w_off, w_vshape, val, req_finite in self._deferred_slab_writes:
+            if w_name != name:
+                continue
+            host = _materialize_replicated_host(val)
+            piece = host[tuple(slice(0, int(v)) for v in w_vshape)]
+            if (req_finite and np.issubdtype(piece.dtype, np.inexact)
+                    and not np.isfinite(piece).all() and err is None):
+                err = RuntimeError(
+                    f"GATE slab_io_write_finite: got: a non-finite value in {name!r}; "
+                    f"want: finite slab data")
+            pieces.append((w_off, w_vshape, piece))
+        agree_io_error(err, path=self.path, stage="SlabIO.read_after_write")
+        out = np.array(host_arr, copy=True)
+        for w_off, w_vshape, piece in pieces:
+            dst_sl, src_sl = [], []
+            empty = False
+            for o, v, wo, wv in zip(off, vshape, w_off, w_vshape):
+                lo = max(int(o), int(wo))
+                hi = min(int(o) + int(v), int(wo) + int(wv))
+                if hi <= lo:
+                    empty = True
+                    break
+                dst_sl.append(slice(lo - int(o), hi - int(o)))
+                src_sl.append(slice(lo - int(wo), hi - int(wo)))
+            if not empty:
+                out[tuple(dst_sl)] = piece[tuple(src_sl)].astype(out.dtype, copy=False)
+        return out
+
+    def _flush_deferred_for(self, name: str) -> None:
+        """Flush pending deferred replicated writes for ``name`` via collective PHDF5."""
+        if name not in getattr(self, "_deferred_slab_names", ()):
+            return
+        keep, pending = [], []
+        for entry in self._deferred_slab_writes:
+            if entry[0] == name:
+                pending.append(entry)
+            else:
+                keep.append(entry)
+        self._deferred_slab_writes = keep
+        self._deferred_slab_names.discard(name)
+        ds_shape, _ = self._dataset_geom(name)
+        mesh_shape = tuple(int(self.mesh.shape[ax]) for ax in self.mesh.axis_names)
+        for w_name, w_off, w_vshape, val, req_finite in pending:
+            if isinstance(val, jax.Array):
+                arr = val
+            else:
+                host = np.asarray(val)
+                arr = device_put_process_local(host, _replicated_sharding(self.mesh, host.ndim))
+            self._deferred_slab_bytes = max(0, self._deferred_slab_bytes - int(arr.nbytes))
+            self._dispatch_write(w_name, arr, w_off, w_vshape, ds_shape, mesh_shape,
+                                 independent=False, require_finite=req_finite)
+        self._phdf5_written_names.add(name)
+
+    def _read_replicated_via_whole(self, name: str, ds_shape: tuple[int, ...], dtype,
+                                   off: tuple[int, ...], read_shape: tuple[int, ...],
+                                   vshape: tuple[int, ...], sharding: NamedSharding,
+                                   *, as_numpy: bool = False):
+        """Read a fully-replicated small slab via ``phdf5_read_whole`` (0 XLA compiles)."""
+        np_dt = np.dtype(dtype)
+        if math.prod(read_shape) == 0:
+            host_out = np.zeros(read_shape, dtype=np_dt)
+            return host_out if as_numpy else device_put_process_local(host_out, sharding)
+        whole = self._loader.phdf5_read_whole(
+            self.fh, name, shape=ds_shape, dtype_name=str(np_dt.name),
+            platform=self._platform())
+        if name in getattr(self, "_deferred_slab_names", ()):
+            whole = self._overlay_deferred_host(name, whole, (0,) * len(ds_shape), ds_shape)
+        valid_slice = whole[tuple(
+            slice(int(o), int(o) + int(v)) for o, v in zip(off, vshape))]
+        if tuple(vshape) == tuple(read_shape):
+            host_out = np.ascontiguousarray(valid_slice)
+        else:
+            host_out = np.zeros(read_shape, dtype=np_dt)
+            host_out[tuple(slice(0, int(v)) for v in vshape)] = valid_slice
+        return host_out if as_numpy else device_put_process_local(host_out, sharding)
+
     def read_whole(self, name: str, *, dtype=None):
         """Collectively read a small replicated dataset (including rank-0 scalars) via FFI."""
         self._drain_for_read()
@@ -2248,9 +2413,12 @@ class _FfiBackend(_DatasetGeometry):
             raise RuntimeError(
                 f"SlabIO.read_small({name!r}): loaded FFI library lacks "
                 f"lrx_phdf5_read_whole; rebuild the FFI library.")
-        return self._loader.phdf5_read_whole(
+        out = self._loader.phdf5_read_whole(
             self.fh, name, shape=shape, dtype_name=str(want.name),
             platform=self._platform())
+        if shape and name in getattr(self, "_deferred_slab_names", ()):
+            out = self._overlay_deferred_host(name, out, (0,) * len(shape), shape)
+        return out
 
     def _ds_id(self, name: str, readonly: bool = False) -> int:
         if name in self._ds_ids:
@@ -2309,10 +2477,16 @@ class _FfiBackend(_DatasetGeometry):
         Programs are compiled, never run; no field is dispatched or read.
         """
         from runtime.aot_memory import compiled_new_bytes
+        from .commit_state import COMMIT_STATE
         shape = tuple(int(v) for v in value.shape)
         ds = self._known_shape(name)
         if ds is None:
             raise ValueError("write_device_scratch needs registered dataset geometry")
+        if (name != COMMIT_STATE
+                and isinstance(getattr(value, "sharding", None), NamedSharding)
+                and value.sharding.is_fully_replicated
+                and math.prod(shape) * np.dtype(value.dtype).itemsize <= _DEFERRED_REPL_WRITE_BYTES):
+            return 0
         valid = tuple(min(a, b) for a, b in zip(shape, ds))
         mesh_shape = tuple(self.mesh.shape[a] for a in self.mesh.axis_names)
 
@@ -2341,15 +2515,32 @@ class _FfiBackend(_DatasetGeometry):
         dtype=None,
         require_finite: bool = False,
     ) -> None:
+        from .commit_state import COMMIT_STATE
+        host_in = None
         if not isinstance(A, jax.Array):
             host = np.asarray(A)
             canonical = jax.dtypes.canonicalize_dtype(host.dtype)
             if host.dtype != canonical:
                 host = host.astype(canonical)
-            A = device_put_process_local(host, _replicated_sharding(self.mesh, host.ndim))
-        if (not isinstance(A.sharding, NamedSharding)
-                or A.sharding.mesh is not self.mesh):
-            A = _onto_handle_mesh(A, self.mesh, name)
+            if (name != COMMIT_STATE and self.mode in ("w", "a")
+                    and name not in self._phdf5_written_names
+                    and int(host.nbytes) <= _DEFERRED_REPL_WRITE_BYTES
+                    and self._deferred_slab_bytes + int(host.nbytes) <= _DEFERRED_REPL_WRITE_TOTAL):
+                host_in = host
+            else:
+                A = device_put_process_local(host, _replicated_sharding(self.mesh, host.ndim))
+
+        if host_in is not None:
+            val_dtype = host_in.dtype
+            val_shape = host_in.shape
+            val_sharding = _replicated_sharding(self.mesh, host_in.ndim)
+        else:
+            if (not isinstance(A.sharding, NamedSharding)
+                    or A.sharding.mesh is not self.mesh):
+                A = _onto_handle_mesh(A, self.mesh, name)
+            val_dtype = A.dtype
+            val_shape = A.shape
+            val_sharding = A.sharding
 
         def _auto_create(ds_shape):
             self._drain_pending()
@@ -2359,14 +2550,39 @@ class _FfiBackend(_DatasetGeometry):
                                    mode=self.mode, handle=self.fh):
                 ds_id = self._loader.phdf5_ensure_dataset(
                     self.fh, name, tuple(int(s) for s in ds_shape),
-                    str(jnp.dtype(A.dtype).name),
+                    str(jnp.dtype(val_dtype).name),
                 )
             self._ds_ids[name] = ds_id
-            self._remember_geom(name, ds_shape, A.dtype)
+            self._remember_geom(name, ds_shape, val_dtype)
 
         off, _slab_shape, ds_shape, vshape, mesh_shape = self._resolve_write_geometry(
-            name, slab_shape=A.shape, offset=offset, global_shape=global_shape,
-            valid_shape=valid_shape, create_fn=_auto_create, sharding=A.sharding)
+            name, slab_shape=val_shape, offset=offset, global_shape=global_shape,
+            valid_shape=valid_shape, create_fn=_auto_create, sharding=val_sharding)
+
+        if host_in is not None:
+            if math.prod(vshape) > 0:
+                self._deferred_slab_writes.append(
+                    (name, off, vshape, np.array(host_in, copy=True), bool(require_finite)))
+                self._deferred_slab_bytes += int(host_in.nbytes)
+                self._deferred_slab_names.add(name)
+            return
+
+        if (isinstance(A.sharding, NamedSharding) and A.sharding.is_fully_replicated
+                and name != COMMIT_STATE and self.mode in ("w", "a")
+                and name not in self._phdf5_written_names
+                and int(A.nbytes) <= _DEFERRED_REPL_WRITE_BYTES
+                and self._deferred_slab_bytes + int(A.nbytes) <= _DEFERRED_REPL_WRITE_TOTAL):
+            if math.prod(vshape) > 0:
+                self._deferred_slab_writes.append(
+                    (name, off, vshape, A, bool(require_finite)))
+                self._deferred_slab_bytes += int(A.nbytes)
+                self._deferred_slab_names.add(name)
+            return
+
+        if name in self._deferred_slab_names:
+            self._flush_deferred_for(name)
+        self._phdf5_written_names.add(name)
+
         plan = _write_route(A.shape, vshape, A.sharding.spec,
                             jnp.dtype(A.dtype).itemsize, self.mesh, ds_shape)
         if plan is None:
@@ -2481,8 +2697,21 @@ class _FfiBackend(_DatasetGeometry):
             name, shape=shape, dtype=dtype, offset=offset,
             valid_shape=valid_shape, mesh=mesh, partition_spec=partition_spec)
 
+        _dtype = jnp.dtype(dtype)
+        is_replicated = all(a is None for a in _spec_axes(partition_spec, len(read_shape)))
+        ds_bytes = math.prod(int(s) for s in ds_shape) * _dtype.itemsize
+        if (is_replicated and ds_bytes <= _REPL_READ_WHOLE_BYTES
+                and self._loader.has_phdf5_metadata_api(self._platform())):
+            return self._read_replicated_via_whole(
+                name, ds_shape, _dtype, off, read_shape, vshape, sharding,
+                as_numpy=as_numpy)
+
+        if name in getattr(self, "_deferred_slab_names", ()):
+            self._flush_deferred_for(name)
+            self._drain_for_read()
+
         plan = _file_order_read_plan(read_shape, vshape, partition_spec,
-                                     jnp.dtype(dtype).itemsize, mesh, ds_shape)
+                                     _dtype.itemsize, mesh, ds_shape)
         if plan is not None:
             return self._read_file_rows(name, read_shape, dtype, off, vshape,
                                         mesh, partition_spec, plan)
@@ -2491,7 +2720,7 @@ class _FfiBackend(_DatasetGeometry):
         # sizes of all axes sharding that dim.
         local_shape = _local_block_shape(read_shape, axis_count_per_dim,
                                          axis_flat, mesh_shape)
-        out_struct = jax.ShapeDtypeStruct(local_shape, jnp.dtype(dtype))
+        out_struct = jax.ShapeDtypeStruct(local_shape, _dtype)
 
         ds_id = self._ds_id(name, readonly=True)
         ctx_handle = self.fh
@@ -2506,11 +2735,10 @@ class _FfiBackend(_DatasetGeometry):
             out_struct=out_struct,
         )
 
-        _dtype = jnp.dtype(dtype)
         _global_bytes = int(np.prod(read_shape, dtype=np.int64)) * _dtype.itemsize
         _local_bytes = int(np.prod(local_shape, dtype=np.int64)) * _dtype.itemsize
         if _global_bytes == 0:
-            return jnp.zeros(read_shape, _dtype, device=sharding)
+            return _zeros_on_sharding(read_shape, _dtype, sharding)
         # Handler ABI 7: the destination is allocated here and donated; the
         # control is posted under its address (no control operands).
         dst, = _get_destinations(mesh, (partition_spec,), (tuple(read_shape),), (_dtype,))()
@@ -2537,6 +2765,7 @@ class _FfiBackend(_DatasetGeometry):
         k, rows, lead = plan
         p, n = int(mesh.size), len(shape)
         whole = _spec_axes(spec, n)[k] is not None
+        clamp_k = (not whole) and int(vshape[k]) >= int(rows)
         lead_axis = max((a for a in range(k) if vshape[a] > 1), default=None)
         steps = [lead if a == lead_axis else 1 for a in range(k)]
         file_spec = P(*([None] * k), tuple(mesh.axis_names),
@@ -2549,7 +2778,7 @@ class _FfiBackend(_DatasetGeometry):
         # Computed zeros (no fill value passed as a jit argument).
         result, = _get_destinations(mesh, (spec,), (tuple(int(s) for s in shape),),
                                     (jnp.dtype(dtype),))()
-        schedule = _piece_schedule(k, vshape, steps, rows)
+        schedule = _piece_schedule(k, vshape, steps, rows, clamp_k=clamp_k)
         j = _piece_counter(mesh)
         with _large_read_progress(self.path, name,
                 global_bytes=math.prod(shape) * jnp.dtype(dtype).itemsize,
@@ -2559,7 +2788,12 @@ class _FfiBackend(_DatasetGeometry):
             for idx in itertools.product(*(range(0, vshape[a], steps[a]) for a in range(k))):
                 idx = tuple(min(i, vshape[a] - steps[a]) for a, i in enumerate(idx))
                 for c0 in range(0, vshape[k], rows):
-                    real = min(rows, vshape[k] - c0)
+                    if clamp_k:
+                        c0_eff = min(c0, vshape[k] - rows)
+                        real = rows
+                    else:
+                        c0_eff = c0
+                        real = min(rows, vshape[k] - c0)
                     height = int(shape[k]) if whole else -(-real // p) * p
                     compact = tuple(steps) + (height,) + tuple(vshape[k + 1:])
                     carrier = tuple(steps) + (height,) + tuple(shape[k + 1:])
@@ -2567,7 +2801,7 @@ class _FfiBackend(_DatasetGeometry):
                     read = _get_read_sm(mesh, file_spec, mesh_shape=mesh_shape,
                         axis_count_per_dim=counts, axis_flat=flat,
                         out_struct=jax.ShapeDtypeStruct(tuple(local), jnp.dtype(dtype)))
-                    p_off = tuple(off[a] + idx[a] for a in range(k)) + (off[k] + c0,) + tuple(off[k + 1:])
+                    p_off = tuple(off[a] + idx[a] for a in range(k)) + (off[k] + c0_eff,) + tuple(off[k + 1:])
                     valid = tuple(steps) + (real,) + tuple(vshape[k + 1:])
                     if prev_piece is not None:
                         # The next piece's ReadImpl rewrites ctx->read_buf at
@@ -2611,9 +2845,13 @@ class _FfiBackend(_DatasetGeometry):
                 f"library; fix: rebuild the leg (config/<site>/build_ffi_*.sh).")
         sharding = NamedSharding(mesh, partition_spec)
         ndim = len(tuple(requests[0]["shape"]))
+        is_replicated = all(a is None for a in _spec_axes(partition_spec, ndim))
+        can_read_whole = (is_replicated
+                          and self._loader.has_phdf5_metadata_api(self._platform()))
         axis_count_per_dim, axis_flat = _sharding_to_axis_info(sharding, ndim)
         mesh_shape = tuple(mesh.shape[ax] for ax in mesh.axis_names)
         out, batch, rows, global_shape = [None] * len(requests), [], [], {}
+        need_flush = set()
         for i, req in enumerate(requests):
             name = req["name"]
             ds_shape, ds_dtype = self._dataset_geom(name)
@@ -2632,6 +2870,13 @@ class _FfiBackend(_DatasetGeometry):
                 op="read_multi", name=name, shape=read_shape,
                 axis_count_per_dim=axis_count_per_dim, axis_flat=axis_flat,
                 mesh_shape=mesh_shape)
+            ds_bytes = math.prod(int(s) for s in ds_shape) * dtype.itemsize
+            if can_read_whole and ds_bytes <= _REPL_READ_WHOLE_BYTES:
+                out[i] = self._read_replicated_via_whole(
+                    name, ds_shape, dtype, off, read_shape, vshape, sharding)
+                continue
+            if name in getattr(self, "_deferred_slab_names", ()):
+                need_flush.add(name)
             plan = _file_order_read_plan(read_shape, vshape, partition_spec,
                                          dtype.itemsize, mesh, ds_shape)
             if plan is not None:
@@ -2639,12 +2884,16 @@ class _FfiBackend(_DatasetGeometry):
                 # a large fully distributed payload (synchronous, the same bytes).
                 rows.append((i, name, read_shape, dtype, off, vshape, plan))
             elif math.prod(read_shape) == 0:
-                out[i] = jnp.zeros(read_shape, dtype, device=sharding)
+                out[i] = _zeros_on_sharding(read_shape, dtype, sharding)
             else:
                 global_shape[i] = tuple(int(s) for s in read_shape)
                 batch.append((i, name, off, vshape, jax.ShapeDtypeStruct(
                     _local_block_shape(read_shape, axis_count_per_dim, axis_flat,
                                        mesh_shape), dtype)))
+        if need_flush:
+            for name in sorted(need_flush):
+                self._flush_deferred_for(name)
+            self._drain_for_read()
         for i, name, read_shape, dtype, off, vshape, plan in rows:
             out[i] = self._read_file_rows(name, read_shape, dtype, off, vshape,
                                           mesh, partition_spec, plan)
@@ -2700,6 +2949,8 @@ class _FfiBackend(_DatasetGeometry):
         from ffi.io import read_kchunk_union_sharded
 
         mesh = mesh or self.mesh
+        if name in getattr(self, "_deferred_slab_names", ()):
+            self._flush_deferred_for(name)
         self._drain_for_read()
         (ds_shape, dtype, slab_shape, offsets_t, valid_t,
          axis_count_per_dim, axis_flat, mesh_shape, _divs,
@@ -2851,8 +3102,13 @@ class _FfiBackend(_DatasetGeometry):
         # Phase 1: no process may materialize metadata or publish anything
         # until every process has completed data teardown successfully.
         attrs, ds_attrs = self._deferred_attrs, self._deferred_ds_attrs
+        slab_writes = getattr(self, "_deferred_slab_writes", [])
         self._deferred_attrs, self._deferred_ds_attrs = [], []
-        if self.mode == "r" and (attrs or ds_attrs) and _worker_error is None:
+        self._deferred_slab_writes = []
+        self._deferred_slab_bytes = 0
+        if hasattr(self, "_deferred_slab_names"):
+            self._deferred_slab_names.clear()
+        if self.mode == "r" and (attrs or ds_attrs or slab_writes) and _worker_error is None:
             _worker_error = RuntimeError(
                 "SlabIO mode='r' acquired deferred write metadata; reopen "
                 "the artifact with mode='a' before mutating it")
@@ -2863,5 +3119,5 @@ class _FfiBackend(_DatasetGeometry):
         # make ranks take different collective sequences.
         if self.mode == "r":
             return native_timing
-        _publish_metadata(self.path, attrs, ds_attrs)
+        _publish_metadata(self.path, attrs, ds_attrs, slab_writes)
         return native_timing

@@ -555,12 +555,14 @@ class PsiGStore:
             n_rtot=self.meta.n_rtot,
             product_r_spec=product_r_spec,
         )
+        from common.collectives import device_put_process_local_cached
+        rep = NamedSharding(self.mesh, P())
         kernel = self._rchunk_kernel(r_axis.carrier)
-        r_start_dev = jnp.asarray(r_start, dtype=jnp.int32)
+        r_start_dev = device_put_process_local_cached(np.int32(r_start), rep)
         for bc_idx, bc_range in enumerate(self.band_chunk_ranges):
             psi_band_r = kernel(
                 self.g_index, self.kvecs_frac, r_start_dev,
-                jnp.asarray(bc_idx, dtype=jnp.int32))
+                device_put_process_local_cached(np.int32(bc_idx), rep))
             psi_product_r = finish_r_carrier(psi_band_r)
             yield tuple(int(v) for v in bc_range), psi_product_r
 
@@ -785,7 +787,9 @@ class PsiGStore:
         return fn
 
     def _iter_fullr_rchunks(self, psi_full, r_chunk_ranges, product_r_spec):
+        from common.collectives import device_put_process_local_cached
         from common.wfn_transforms import prepare_rchunk_carrier
+        rep = NamedSharding(self.mesh, P())
         for r_idx, (r0, r1) in enumerate(r_chunk_ranges):
             key = ("carrier", int(r0), int(r1), tuple(product_r_spec))
             if key not in self._rchunk_kernel_cache:
@@ -794,7 +798,7 @@ class PsiGStore:
                     n_rtot=self.meta.n_rtot, product_r_spec=product_r_spec)
             r_axis, _, finish = self._rchunk_kernel_cache[key]
             slab = self._slice_rchunk_kernel(r_axis.carrier)(
-                psi_full, jnp.asarray(int(r0), dtype=jnp.int32))
+                psi_full, device_put_process_local_cached(np.int32(r0), rep))
             last = finish(slab)
             del slab
             yield r_idx, last
@@ -829,10 +833,12 @@ class PsiGStore:
         if self._closed or not self._host_tiles:
             raise RuntimeError(
                 "PsiGStore.iter_bandchunks_rchunks: store is closed")
+        from common.collectives import device_put_process_local_cached
+        rep = NamedSharding(self.mesh, P())
         kernel = self._bandchunk_fullr_kernel(int(k_tile))
         for bc_idx, bc_range in enumerate(self.band_chunk_ranges):
             psi_full = kernel(self.g_index, self.kvecs_frac,
-                              jnp.asarray(bc_idx, dtype=jnp.int32))
+                              device_put_process_local_cached(np.int32(bc_idx), rep))
             for r_idx, slab in self._iter_fullr_rchunks(
                     psi_full, r_chunk_ranges, product_r_spec):
                 yield tuple(int(v) for v in bc_range), r_idx, slab
@@ -1173,7 +1179,11 @@ def load_parent_psi_G(
     chunk is read (e.g. to retain occupied bands for Hartree in the same pass).
     """
     from common import timing
-    from common.collectives import device_put_process_local
+    from common.collectives import (
+        device_put_process_local,
+        device_put_process_local_cached,
+        device_put_process_tiles,
+    )
     from common.wfn_transforms import (
         load_psi_gflat_padded, _centroid_sampling_geometry,
         _centroid_sampling_shardings, _centroid_face_kernels,
@@ -1294,14 +1304,37 @@ def load_parent_psi_G(
     if alloc_store:
         zero_shapes.append((nk, nb_keep, ns, ngk_c))
         zero_specs.append(gspec_p)
+    from common.jax_compile_cache import compile_ahead
+    from common.wfn_transforms import _EXECUTABLES
+    from dataclasses import replace as _replace
+    from common.gpu_utils import device_budget_bytes as _dev_budget
+    from lxkit import memory as _lx_memory
+    from runtime.aot_memory import compiled_price as _compiled_price
+
     accs = ()
     if zero_shapes:
         stage = ("psi_G_store.gslot.zero_faces_and_store" if (with_faces and alloc_store)
                  else "psi_G_store.gslot.zero_faces" if with_faces
                  else "psi_G_store.gslot.zero_store")
-        zero_kern = _gslot_zeros_kernel(mesh_xy, tuple(zero_shapes), tuple(zero_specs))
-        z_out = _priced_executable(zero_kern, (), stage)()
-        z_out = (z_out,) if len(zero_shapes) == 1 else z_out
+        zero_shardings = tuple(NamedSharding(mesh_xy, sp) for sp in zero_specs)
+        local_shapes = tuple(
+            tuple(int(s) for s in shd.shard_shape(sh))
+            for sh, shd in zip(zero_shapes, zero_shardings))
+        total_zero_bytes = sum(
+            int(np.prod(ls, dtype=np.int64)) * 16 for ls in local_shapes)
+        if total_zero_bytes <= (16 << 20):
+            _dev_budget()
+            price = _lx_memory.priced(total_zero_bytes, stage, increment=True)
+            _lx_memory.admit(stage, price, _lx_memory.room(bucketed=False))
+            _lx_memory.book(price)
+            z_out = tuple(
+                device_put_process_tiles(
+                    sh, shd, lambda _idx, b=np.zeros(ls, dtype=np.complex128): b)
+                for sh, shd, ls in zip(zero_shapes, zero_shardings, local_shapes))
+        else:
+            zero_kern = _gslot_zeros_kernel(mesh_xy, tuple(zero_shapes), tuple(zero_specs))
+            z_out = _priced_executable(zero_kern, (), stage)()
+            z_out = (z_out,) if len(zero_shapes) == 1 else z_out
         if alloc_store:
             store = z_out[-1]
             accs = tuple(z_out[:-1])
@@ -1316,12 +1349,6 @@ def load_parent_psi_G(
     ngk_in = int(loader.ngkmax)
     t_read = t_xform = t_keep = 0.0
     import time as _time
-    from common.jax_compile_cache import compile_ahead
-    from common.wfn_transforms import _EXECUTABLES
-    from dataclasses import replace as _replace
-    from common.gpu_utils import device_budget_bytes as _dev_budget
-    from lxkit import memory as _lx_memory
-    from runtime.aot_memory import compiled_price as _compiled_price
 
     def _start_ahead(kern, args):
         key = (kern, tuple((tuple(a.shape), str(a.dtype), getattr(a, "sharding", None))
@@ -1350,10 +1377,14 @@ def load_parent_psi_G(
         from common.wfn_transforms import _cached_jit
         _convert = _gslot_faces_kernel(mesh_xy)
         for i, fin in enumerate(finishes):
+            def _make_finish(_f=fin):
+                def _finish_centroid_family(y, x):
+                    return _f(*_convert(y, x), nk)
+                return jax.jit(_finish_centroid_family)
             _fin_kern = _cached_jit(
-                'centroid_finish', (fin, int(nk), _convert),
-                lambda _f=fin: jax.jit(lambda y, x: _f(*_convert(y, x), nk)))
+                'centroid_finish', (fin, int(nk), _convert), _make_finish)
             finish_pending.append(_start_ahead(_fin_kern, (accs[2 * i], accs[2 * i + 1])))
+    zero_i32 = device_put_process_local_cached(np.int32(0), rep)
     pending = None
     for lo in range(b0, b0 + nb_c, w):
         if lo >= int(loader.nbands):
@@ -1369,14 +1400,14 @@ def load_parent_psi_G(
                                       fam_specs, ngk_in=ngk_in)
             abstract = jax.ShapeDtypeStruct((nk, wc, ns, ngk_in), jnp.complex128,
                 sharding=NamedSharding(mesh_xy, band_sphere_spec()))
-            args = (abstract, sidx, kvecs_dev, jnp.int32(0), *rw_args, *accs)
+            args = (abstract, sidx, kvecs_dev, zero_i32, *rw_args, *accs)
             consumer_pending = _start_ahead(kern, args)
         insert_pending = None
         if alloc_store and n_copy > 0 and (wc, n_copy) not in inserts:
             g_abs = jax.ShapeDtypeStruct((nk, wc, ns, ngk_c), jnp.complex128, sharding=gspec)
             insert_pending = _start_ahead(
                 _gslot_insert_kernel(mesh_xy, n_copy),
-                (store, g_abs, jnp.int32(0), jnp.int32(0)))
+                (store, g_abs, zero_i32, zero_i32))
         t0 = _time.perf_counter()
         with timing.section("psi_G_store.gslot.read"):
             chunk = load_psi_gflat_padded(
@@ -1399,7 +1430,8 @@ def load_parent_psi_G(
             # drain it now so at most one extra chunk is ever live on device.
             jax.block_until_ready(pending)
             pending = None
-        args = (chunk, sidx, kvecs_dev, jnp.int32(lo - b0), *rw_args, *accs)
+        lo_i32 = zero_i32 if lo == b0 else device_put_process_local_cached(np.int32(lo - b0), rep)
+        args = (chunk, sidx, kvecs_dev, lo_i32, *rw_args, *accs)
         executable = consumers[wc]
         with timing.section("psi_G_store.gslot.a2a_faces"):
             out = executable(*args)
@@ -1414,13 +1446,13 @@ def load_parent_psi_G(
                         g_chunk = None
                     else:
                         store = inserts[(wc, n_copy)](
-                            store, g_chunk, jnp.int32(first - lo), jnp.int32(first - keep0))
+                            store, g_chunk,
+                            device_put_process_local_cached(np.int32(first - lo), rep),
+                            device_put_process_local_cached(np.int32(first - keep0), rep))
                     pending = (store, *accs) if with_faces else store
                 elif placement == "host":
-                    retained = g_chunk[:, first - lo:last - lo]
                     host_tile[:, first - keep0:last - keep0] = np.asarray(
-                        retained.addressable_data(0))
-                    del retained
+                        g_chunk.addressable_data(0))[:, first - lo:last - lo]
             elif with_faces:
                 pending = accs
             del g_chunk

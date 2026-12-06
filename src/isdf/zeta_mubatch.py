@@ -340,8 +340,11 @@ def zeta_plane_tables(gvec_components, ngk_per_q, fft_grid, axis, g_axis):
     zc, zc_i = np.unique(np.where(live, col, col[:, :1]), return_inverse=True)
     za, za_i = np.unique(np.where(live, ga, ga[:, :1]), return_inverse=True)
     flat = np.where(live, zc_i.reshape(col.shape) * za.size + za_i.reshape(ga.shape), 0)
-    return (zc.astype(np.int32), za.astype(np.int32),
-            np.asarray(pad_to_axis(flat.astype(np.int32), g_axis, axis=1)))
+    flat32 = flat.astype(np.int32, copy=False)
+    pad_g = int(g_axis.carrier) - int(flat32.shape[1])
+    if pad_g > 0:
+        flat32 = np.pad(flat32, ((0, 0), (0, pad_g)))
+    return zc.astype(np.int32), za.astype(np.int32), np.ascontiguousarray(flat32)
 
 
 def _spin_sandwich(U, d):
@@ -830,7 +833,94 @@ def _compile_phase(fn, *args, ahead: bool = False):
     return _kernel_cache[key]
 
 
+#: Per-rank local byte ceiling below which carry zero buffers allocate via
+#: ``device_put_process_tiles`` (0 XLA compiles).
+_ZERO_TILE_BYTES = 16 << 20
+
+
+class _LocalZeros:
+    """Zero-compile carry allocator matching ``_zero_program``'s call & pricing API."""
+
+    def __init__(self, shapes):
+        self._shapes = shapes
+        self._local_bytes = int(_local_bytes(shapes))
+        self._local_bytes_exact = self._local_bytes
+
+    def memory_analysis(self):
+        from types import SimpleNamespace
+        return SimpleNamespace(
+            output_size_in_bytes=self._local_bytes,
+            temp_size_in_bytes=0,
+            argument_size_in_bytes=0,
+            alias_size_in_bytes=0,
+            generated_code_size_in_bytes=0,
+        )
+
+    def as_text(self):
+        return ""
+
+    def __call__(self):
+        from common.collectives import device_put_process_tiles
+
+        def _alloc(a):
+            if a is None:
+                return None
+            ls = tuple(int(s) for s in a.sharding.shard_shape(a.shape))
+            buf = np.zeros(ls, dtype=np.dtype(a.dtype))
+            return device_put_process_tiles(a.shape, a.sharding, lambda _idx: buf)
+
+        return jax.tree.map(_alloc, self._shapes, is_leaf=lambda x: x is None)
+
+
+class _BoundPhase:
+    """Executable paired with constant placed trailing operands (e.g., basis maps)."""
+
+    def __init__(self, executable, extra):
+        self._executable = executable
+        self._extra = tuple(extra)
+
+    def memory_analysis(self):
+        return self._executable.memory_analysis()
+
+    def as_text(self):
+        return self._executable.as_text()
+
+    def __call__(self, *args):
+        return self._executable(*args, *self._extra)
+
+
+class _IdentityPhase:
+    """No-op finalize phase (zero compiles, zero new bytes)."""
+
+    _local_bytes_exact = 0
+
+    def memory_analysis(self):
+        from types import SimpleNamespace
+        return SimpleNamespace(
+            output_size_in_bytes=0,
+            temp_size_in_bytes=0,
+            argument_size_in_bytes=0,
+            alias_size_in_bytes=0,
+            generated_code_size_in_bytes=0,
+        )
+
+    def as_text(self):
+        return ""
+
+    def __call__(self, x):
+        return x
+
+
+_IDENTITY_PHASE = _IdentityPhase()
+
+
 def _new_bytes(executable):
+    exact = getattr(executable, "_local_bytes_exact", None)
+    if exact is not None:
+        return int(exact)
+    inner = getattr(executable, "_executable", None)
+    if inner is not None:
+        executable = inner
     from runtime.aot_memory import compiled_new_bytes
     return compiled_new_bytes(executable)
 
@@ -854,7 +944,9 @@ def _admit_finalize(mesh, carries, peak, label):
 
 
 def _zero_program(shapes, *, ahead: bool = False):
-    """The admitted carry allocation, compiled and executed as the same program."""
+    """The admitted carry allocation, using zero-compile host tiles when small."""
+    if _local_bytes(shapes) <= _ZERO_TILE_BYTES:
+        return None if ahead else _LocalZeros(shapes)
     key = ('zero_program', jax.tree.structure(shapes),
            tuple((a.shape, str(a.dtype), a.sharding) for a in jax.tree.leaves(shapes)))
     if ahead:
@@ -931,8 +1023,21 @@ def _read_programs(st):
 def _tail_program(zeta, value, *, shell=False, q_owned=True, ahead: bool = False):
     """The actual terminal exchange/unpack, including its output allocation."""
     mesh, Q, basis = zeta.mesh, zeta.store.Q, zeta.mu_basis
-    if not q_owned and basis is None:
+    if not q_owned and (basis is None or basis.is_identity):
         return None if ahead else (None, value)
+    if not q_owned:
+        # Share the exact compiled executable with PackedCentroidBasis so
+        # downstream unpack_operator / unpack_axis calls reuse it directly.
+        from common.centroid_basis import _compiled_basis_store
+        if shell:
+            prog, extra = basis._axis_program(1, P(None, _XY, None), True)
+        else:
+            prog, extra = basis._operator_program(len(value.shape), P(None, 'x', 'y'), True)
+        if ahead:
+            return _compile_phase(prog, value, *extra, ahead=True)
+        ex, out_shape = _compile_phase(prog, value, *extra, ahead=False)
+        _compiled_basis_store(prog, value, ex)
+        return _BoundPhase(ex, extra), out_shape
     key = ('finalize_tail', _mesh_id(mesh), Q, id(basis), bool(shell), bool(q_owned))
     def finish(x):
         if q_owned:
@@ -961,6 +1066,14 @@ def _tail_plan(zetas, V, S, *, q_owned):
 
 def _write_program(zeta, value, *, q_owned):
     mesh, Q, basis = zeta.mesh, zeta.store.Q, zeta.mu_basis
+    if not q_owned and (basis is None or basis.is_identity):
+        return _IDENTITY_PHASE, value
+    if not q_owned:
+        from common.centroid_basis import _compiled_basis_store
+        prog, extra = basis._axis_program(1, P(None, _XY, None), True)
+        ex, out_shape = _compile_phase(prog, value, *extra)
+        _compiled_basis_store(prog, value, ex)
+        return _BoundPhase(ex, extra), out_shape
     key = ('finalize_write', _mesh_id(mesh), Q, id(basis), bool(q_owned))
     def place(x):
         if q_owned:
@@ -1407,21 +1520,26 @@ class ZetaG:
             return _contract_v_group_face([self], ((0, 0),), [v_table], keep, t0)[0]
         # Write-only (or with_v + zeta_io) path for q-local LU factors.
         st, mesh, Q = self.store, self.mesh, self.store.Q
-        from common.collectives import device_put_process_local
-        qngk = device_put_process_local(
-            np.asarray(pad_to_axis(jnp.asarray(self.ngk_per_q, jnp.int32), st.q_axis, axis=0)),
-            NamedSharding(mesh, P(_XY)))
+        from common.collectives import device_put_process_local, device_put_process_local_cached
+        ngk_h = np.asarray(self.ngk_per_q, dtype=np.int32)
+        pad_q = int(st.q_axis.carrier) - int(ngk_h.shape[0])
+        if pad_q > 0:
+            ngk_h = np.pad(ngk_h, (0, pad_q))
+        qngk = device_put_process_local(np.ascontiguousarray(ngk_h), NamedSharding(mesh, P(_XY)))
+        rep0 = NamedSharding(mesh, P())
+        t0_dev = device_put_process_local_cached(np.int32(0), rep0)
         _, _, tile_shape, read_peak = _read_programs(st)
         solve, zt_shape = _compile_phase(
             _q_lu_former(mesh, self.n_rmu_solve, st.g_tile, st.Q_pad),
-            self.factor, tile_shape, qngk, jnp.int32(0))
+            self.factor, tile_shape, qngk, t0_dev)
         writer = _write_program(self, zt_shape, q_owned=True) if zeta_io is not None else None
         peak = _single_pass_peak(_local_bytes(tile_shape), read_peak, _new_bytes(solve), 0, writer, zeta_io)
         _admit_finalize(mesh, (), peak, f"zeta q-owner write G tile {st.g_tile}")
         nxt = st.read_tile(0)
         for t in range(st.n_Gt):
             Zt = nxt
-            zt = solve(self.factor, Zt, qngk, jnp.int32(t))
+            t_dev = t0_dev if t == 0 else device_put_process_local_cached(np.int32(t), rep0)
+            zt = solve(self.factor, Zt, qngk, t_dev)
             del Zt
             if zeta_io is not None:
                 self._write_tile(zeta_io, zt, t * st.g_tile, program=writer[0])
@@ -1482,8 +1600,10 @@ class ZetaG:
         else:
             tile_shape = _shape(mesh, P(_XY, None, None), (int(st.Q_pad), mu, int(st.g_tile)))
         from common.gpu_utils import shared_device_room
-        raw_room = int(shared_device_room("isdf zeta face apply") if room_hint is None else room_hint)
-        room_q = raw_room if raw_room < (1 << 28) else (raw_room >> 28) << 28
+        raw_room = int(shared_device_room("isdf zeta face apply"))
+        if room_hint is not None:
+            raw_room = min(raw_room, int(room_hint))
+        room_q = _face_room(raw_room)
         self._precompiled_face_step_room = room_q
         step_fn = _face_step_kernel(
             mesh, Q, st.g_tile, bool(with_v),
@@ -1506,7 +1626,7 @@ class ZetaG:
         """:meth:`contract_v` for the charge channel's face factor (:mod:`isdf.cplus`): each Z
         tile moves to the face, ζ = B(BᴴZ) is formed there, and V and the shell accumulate in
         their final layouts (V at ``P(None,'x','y')``), so no rank holds a whole (μ, μ) tile."""
-        from common.collectives import device_put_process_local
+        from common.collectives import device_put_process_local, device_put_process_local_cached
         t0 = time.perf_counter()
         st, mesh, Q = self.store, self.mesh, self.store.Q
         keep = np.asarray(keep, dtype=np.int32)
@@ -1521,9 +1641,9 @@ class ZetaG:
             v = device_put_process_local(np.ascontiguousarray(v_np), rep)
         else:
             v = None
-        ngk = device_put_process_local(np.ascontiguousarray(self.ngk_per_q, dtype=np.int32), rep)
-        sl = device_put_process_local(np.ascontiguousarray(keep, dtype=np.int32), rep)
-        t0_dev = device_put_process_local(np.int32(0), rep)
+        ngk = device_put_process_local_cached(np.ascontiguousarray(self.ngk_per_q, dtype=np.int32), rep)
+        sl = device_put_process_local_cached(np.ascontiguousarray(keep, dtype=np.int32), rep)
+        t0_dev = device_put_process_local_cached(np.int32(0), rep)
         mu = int(st.mu_pad)
         carry = (_shape(mesh, P(None, 'x', 'y'), (Q, mu, mu)) if with_v else None,
                  _shape(mesh, P(None, _XY, None), (Q, mu, int(sl.shape[1]))))
@@ -1557,7 +1677,7 @@ class ZetaG:
         nxt = st.read_tile(0)
         for t in range(st.n_Gt):
             Zt = nxt
-            t_dev = t0_dev if t == 0 else device_put_process_local(np.int32(t), rep)
+            t_dev = t0_dev if t == 0 else device_put_process_local_cached(np.int32(t), rep)
             res = e_step(self.factor, Zt, v, ngk, sl, t_dev, V, S)
             del Zt
             if need_zt:
@@ -1648,10 +1768,13 @@ def _face_coulomb_gram(mesh, left, weights, right):
 
 
 def _face_room(room_hint: int | None = None) -> int:
-    """Quantize multi-GiB room budgets into 256 MiB buckets so HBM jitter never misses cache."""
+    """Quantize multi-GiB room budgets to the largest power-of-2 <= raw so transient
+    allocations between precompile_contract_v_ahead and _contract_v_face never miss cache."""
     from common.gpu_utils import shared_device_room
     raw = int(shared_device_room("isdf zeta face apply") if room_hint is None else room_hint)
-    return raw if raw < (1 << 28) else (raw >> 28) << 28
+    if raw < (1 << 28):
+        return raw
+    return 1 << (raw.bit_length() - 1)
 
 
 def _face_acc_body(mesh, g_tile, with_v, zeta, v, ngk, sl, t, V, S, *, need_zt: bool = True):
@@ -1764,24 +1887,35 @@ def _contract_v_group_face(zetas, pairs, v_tables, keep, t0):
     z0, st0 = zetas[0], zetas[0].store
     mesh, Q, mu = z0.mesh, st0.Q, int(st0.mu_pad)
     pairs = tuple((int(a), int(b)) for a, b in pairs)
-    v = jnp.stack([jnp.asarray(pad_to_axis(jnp.asarray(t, dtype=jnp.complex128), st0.g_axis, axis=1))
-                   for t in v_tables])
-    ngk, sl = jnp.asarray(z0.ngk_per_q, jnp.int32), jnp.asarray(np.asarray(keep, np.int32))
+    from common.collectives import device_put_process_local, device_put_process_local_cached
+    rep = NamedSharding(mesh, P())
+    v_padded = []
+    for tbl in v_tables:
+        arr = np.asarray(tbl, dtype=np.complex128)
+        pad_g = int(st0.g_axis.carrier) - int(arr.shape[1])
+        if pad_g > 0:
+            arr = np.pad(arr, ((0, 0), (0, pad_g)))
+        v_padded.append(arr)
+    v = device_put_process_local(np.ascontiguousarray(np.stack(v_padded)), rep)
+    ngk = device_put_process_local_cached(np.ascontiguousarray(z0.ngk_per_q, dtype=np.int32), rep)
+    sl = device_put_process_local_cached(np.ascontiguousarray(keep, dtype=np.int32), rep)
+    t0_dev = device_put_process_local_cached(np.int32(0), rep)
     step = _face_pair_kernel(mesh, int(st0.g_tile), pairs, len(zetas))
     V_shape = tuple(_shape(mesh, P(None, 'x', 'y'), (Q, mu, mu)) for _ in pairs)
     S_shape = tuple(_shape(mesh, P(None, _XY, None), (Q, mu, int(sl.shape[1]))) for _ in zetas)
     carries = V_shape, S_shape
     zeros = _zero_program(carries)
-    from common.collectives import device_put_process_local
-    qngk = device_put_process_local(np.asarray(pad_to_axis(
-        jnp.asarray(z0.ngk_per_q, jnp.int32), st0.q_axis, axis=0)),
-        NamedSharding(mesh, P(_XY)))
+    ngk_q = np.asarray(z0.ngk_per_q, dtype=np.int32)
+    pad_q = int(st0.q_axis.carrier) - int(ngk_q.shape[0])
+    if pad_q > 0:
+        ngk_q = np.pad(ngk_q, (0, pad_q))
+    qngk = device_put_process_local(np.ascontiguousarray(ngk_q), NamedSharding(mesh, P(_XY)))
     programs, formed, peak, held = [], [], 0, 0
     for z in zetas:
         _, _, tile, read_peak = _read_programs(z.store)
         if z.solver_kind == 'lu':
             solve, value = _compile_phase(_q_lu_former(
-                mesh, z.n_rmu_solve, st0.g_tile, st0.Q_pad), z.factor, tile, qngk, jnp.int32(0))
+                mesh, z.n_rmu_solve, st0.g_tile, st0.Q_pad), z.factor, tile, qngk, t0_dev)
             move, applied = _compile_phase(_to_mu_owner(mesh, Q, 'xy'), value)
             chain = max(_new_bytes(solve), _local_bytes(value) + _new_bytes(move))
         elif z.solver_kind in _FACE_KINDS:
@@ -1801,21 +1935,22 @@ def _contract_v_group_face(zetas, pairs, v_tables, keep, t0):
         programs.append((move, solve))
         formed.append(applied)
         held += _local_bytes(applied)
-    step, _ = _compile_phase(step, tuple(formed), v, ngk, sl, jnp.int32(0), *carries)
+    step, _ = _compile_phase(step, tuple(formed), v, ngk, sl, t0_dev, *carries)
     tails, tail_peak = _tail_plan(zetas, V_shape, S_shape, q_owned=False)
     peak = max(peak, held + _new_bytes(step), tail_peak, _new_bytes(zeros) - _local_bytes(carries))
     _admit_finalize(mesh, carries, peak,
                     f"zeta grouped face finalize ({len(zetas)} channels, {len(pairs)} V tiles)")
     V, S = zeros()
     for t in range(st0.n_Gt):
+        t_dev = t0_dev if t == 0 else device_put_process_local_cached(np.int32(t), rep)
         zt = []
         for z, (move, solve) in zip(zetas, programs):
             Z = z.store.read_tile(t)
-            zt.append(move(solve(z.factor, Z, qngk, jnp.int32(t))) if z.solver_kind == 'lu'
+            zt.append(move(solve(z.factor, Z, qngk, t_dev)) if z.solver_kind == 'lu'
                       else solve(z.factor, Z if move is None else move(Z)))
             del Z
         zt = tuple(zt)
-        V, S = step(zt, v, ngk, sl, jnp.int32(t), V, S)
+        V, S = step(zt, v, ngk, sl, t_dev, V, S)
         del zt
     out = [ex(Vp) if ex is not None else Vp for ex, Vp in zip(tails, V)]
     for z, ex, Sa in zip(zetas, tails[len(V):], S):
