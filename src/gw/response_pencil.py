@@ -77,11 +77,10 @@ def _pencil(zps, columns, padding, step, *, size, rank):
 
 
 def _bucket_extent(n: int) -> int:
-    """Coarse bucket >= n so ragged pencils share at most 1-2 XLA executables."""
+    """Power-of-2 bucket >= n so ragged pencils share at most 1-2 XLA executables."""
     n = max(1, int(n))
-    for b in (256, 512, 1024, 1536, 2048, 3072):
-        if n <= b:
-            return b
+    if n <= 256:
+        return 256
     return 1 << (n - 1).bit_length()
 
 
@@ -173,8 +172,8 @@ def _program(key):
 
 #: Shift pencils at or below this row extent run directly on host SciPy
 #: (``minimax.host_pencils``, zero XLA compiles; ~3-15 ms up to 256). Larger
-#: pencils (> 256 on CUDA) run on the accelerator in coarse buckets
-#: [512, 1024, 1536, 2048, 3072]. On ROCm, keep host SciPy bidiagonal SVD up to
+#: pencils (> 256 on CUDA) run on the accelerator in power-of-2 buckets
+#: [512, 1024, 2048, 4096, ...]. On ROCm, keep host SciPy bidiagonal SVD up to
 #: 1024 (~15-30 ms, zero compiles) because rocSOLVER zheevd fails silently on
 #: highly degenerate zero-block dilations.
 _HOST_PENCIL_MAX_SIZE = 256

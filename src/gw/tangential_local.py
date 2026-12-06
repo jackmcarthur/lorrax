@@ -244,16 +244,42 @@ def recipe_panel_widths(roles, states, recipe, *, column_extent, logical_n):
     return widths
 
 
-def recipe_infinity_width(infinity, recipe, *, column_extent, logical_n):
+def recipe_infinity_width(infinity, recipe, *, column_extent, logical_n,
+                          key=None, history=None, headroom: float = 0.0):
     """The infinity block's carrier: the recipe's infinity width, or the block's own width when wider.
 
     The leading directions of M1 close over a boundary multiplet, so a block
     can exceed the recipe width (Na, a metal); as a state panel keeps its
-    wider carrier (``recipe_panel_widths``), so does the block. Decided once,
-    before the tables, and never below the block.
+    wider carrier (``recipe_panel_widths``), so does the block. With ``key``
+    and ``history`` (``carrier_history``) the carrier is grow-only across a
+    model's rounds and SC maps, preventing small multiplet fluctuations from
+    bouncing ``infinity_width`` and ``side`` up and down and recompiling the
+    round and check executables. Decided once, before the tables, and never
+    below the block.
     """
-    return max(column_extent(min(int(logical_n), max(1, int(recipe["infinity_width"])))),
-               int(infinity[0].shape[-1]))
+    import math
+    base_req = min(int(logical_n), max(1, int(recipe["infinity_width"])))
+    actual = int(infinity[0].shape[-1])
+    grain = max(1, int(column_extent(1)))
+    width = max(int(column_extent(base_req)), actual)
+    width = -(-width // grain) * grain
+    if key is not None:
+        if history is None:
+            raise ValueError("recipe_infinity_width: a grow-only width needs the model's carrier history")
+        name = (key, "infinity_width")
+        before = int(history.get(name, (0,))[0])
+        if width > before:
+            if float(headroom) > 0.0:
+                cap = int(column_extent(int(logical_n)))
+                req = max(base_req, actual)
+                target = min(int(logical_n), math.ceil(req * (1.0 + float(headroom))))
+                padded = max(width, int(column_extent(max(1, target))))
+                padded = -(-padded // grain) * grain
+                width = min(cap, padded)
+            history[name] = (width,)
+        else:
+            width = before
+    return width
 
 
 def pad_states(states, widths, infinity, infinity_width):
@@ -275,7 +301,7 @@ def pad_states(states, widths, infinity, infinity_width):
 
 def round_tables(counts, widths, nodes, infinity_counts, infinity_width, *, column_extent, ordered,
                  odd_moments, key=None, history=None, headroom: float = 0.0,
-                 full_capacity_below: int = 0):
+                 full_capacity_below: int = 0, min_extent: int = 0):
     """Host column tables of one round: each slot's states packed into its pencil columns.
 
     ``counts`` int [P, A] retained widths per slot and state, ``widths`` the A
@@ -325,6 +351,8 @@ def round_tables(counts, widths, nodes, infinity_counts, infinity_width, *, colu
                          "would index the next state's panel")
     capacity = max(sum(int(widths[a]) for a in half) for half in halves)
     selected = max(int(carriers[:, list(half)].sum(axis=1).max()) for half in halves)
+    if int(min_extent) > 0:
+        selected = max(selected, min(capacity, int(min_extent)))
     # Never below the selection: an extent function may saturate on a sum.
     extent = min(capacity, max(selected, column_extent(selected)))
     if int(full_capacity_below) > 0 and capacity * len(halves) <= int(full_capacity_below):
@@ -340,7 +368,8 @@ def round_tables(counts, widths, nodes, infinity_counts, infinity_width, *, colu
         before = int(history.get(name, (0,))[0])
         if extent > before:
             if float(headroom) > 0.0:
-                padded = int(np.ceil(extent * (1.0 + float(headroom))))
+                padded_raw = int(np.ceil(extent * (1.0 + float(headroom))))
+                padded = max(padded_raw, int(column_extent(padded_raw)))
                 padded = -(-padded // grain) * grain
                 extent = min(capacity, max(extent, padded))
             history[name] = (extent,)
@@ -452,15 +481,24 @@ def pack_round(fields, widths, nodes, infinity, infinity_width, *, extent, halve
     live = _live_mask(mesh_xy, slots, int(real))
     table = device_points(mesh_xy, nodes)
     per_half = states // int(halves)
-    # The carrier ladder once per round (column_extent is a host call per count): each panel's
-    # and the infinity block's ladder are its leading entries.
-    top = max([int(w) for w in widths] + [int(infinity_width)])
+    # Pad narrower state panels one triplet at a time to ONE common width
+    # ``max_w`` so ``_pack_round_place`` compiles ONCE per round instead of
+    # once per distinct panel width; trailing zero columns leave
+    # ``_retained_count`` and active entries bit-for-bit identical.
+    widths_i = [int(w) for w in widths]
+    max_w = max(widths_i)
+    top = max(max_w, int(infinity_width))
     rungs = tuple(int(column_extent(c)) if c else 0 for c in range(top + 1))
-    for s, width in enumerate(int(w) for w in widths):
-        ladder = rungs[:width + 1]
+    ladder = rungs[:max_w + 1]
+    place = _pack_round_place(*key, max_w, int(halves), int(extent), ladder)
+    for s, width in enumerate(widths_i):
+        panels = tuple(
+            p if width == max_w else _pad_columns(p.sharding, p.shape, max_w)(p)
+            for p in (panels_k[s] for panels_k in fields)
+        )
         half = min(s // per_half, int(halves) - 1)
-        accs, state = _pack_round_place(*key, width, int(halves), int(extent), ladder)(
-            accs, tuple(panels[s] for panels in fields), live, state, table, device_index(mesh_xy, s),
+        accs, state = place(
+            accs, panels, live, state, table, device_index(mesh_xy, s),
             device_index(mesh_xy, half))
     out = _pack_round_finish(*key, int(blocks), int(infinity_width))(accs, state, live, infinity[0])
     return out
@@ -860,15 +898,15 @@ def precompile_reduce_round_ahead(
     live_abs = S((slots,), jnp.bool_, sharding=bsh)
     table_abs = S((len(tables["nodes"]),), jnp.complex128, sharding=rep)
     idx_abs = S((), jnp.int32, sharding=rep)
-    top = max(widths_i + [infinity_width])
+    max_w = max(widths_i)
+    top = max(max_w, infinity_width)
     rungs = tuple(int(column_extent(c)) if c else 0 for c in range(top + 1))
-    for w in dict.fromkeys(widths_i):
-        ladder = rungs[:w + 1]
-        panels_abs = tuple(S((slots, n, w), jnp.complex128, sharding=bsh) for _ in range(3))
-        futs.append(_local_compile_ahead_once(
-            _pack_round_place(*key, w, halves, extent, ladder),
-            accs_abs, panels_abs, live_abs, state_abs, table_abs, idx_abs, idx_abs,
-        ))
+    ladder = rungs[:max_w + 1]
+    panels_abs = tuple(S((slots, n, max_w), jnp.complex128, sharding=bsh) for _ in range(3))
+    futs.append(_local_compile_ahead_once(
+        _pack_round_place(*key, max_w, halves, extent, ladder),
+        accs_abs, panels_abs, live_abs, state_abs, table_abs, idx_abs, idx_abs,
+    ))
     qi_abs = S((slots, n, infinity_width), jnp.complex128, sharding=bsh)
     futs.append(_local_compile_ahead_once(
         _pack_round_finish(*key, blocks, infinity_width),
@@ -891,7 +929,8 @@ def precompile_round_checks_ahead(
     bsh = NamedSharding(mesh_xy, P(BATCH))
     rep = NamedSharding(mesh_xy, P())
     prog = round_checks(mesh_xy, native_eigh, bool(ordered), bool(all_live))
-    model_abs = jax.tree.map(lambda a: S(a.shape, a.dtype, sharding=a.sharding), model)
+    check_model = signed if (ordered and signed) else model
+    model_abs = jax.tree.map(lambda a: S(a.shape, a.dtype, sharding=a.sharding), check_model)
     signed_abs = jax.tree.map(lambda a: S(a.shape, a.dtype, sharding=a.sharding), signed)
     mat_abs = S((slots, n, n), jnp.complex128, sharding=bsh)
     held_abs = S((slots, int(n_held), n, n), jnp.complex128, sharding=bsh)
@@ -1120,25 +1159,29 @@ def check_round(model, signed, inverse_coulomb_sqrt, held, moments, infinity_dir
     from jax.sharding import NamedSharding, PartitionSpec as P
 
     from gw.tangential_execution import is_face
-    if is_face(model[0]):
+    # Ordered checks evaluate ``signed`` only (``model`` is unused in ``_round_check_equations``);
+    # substituting ``signed`` keeps the check program's input signature fixed at ``2 * carrier``
+    # even when the pencil side grows across rounds.
+    check_model = signed if (ordered and signed) else model
+    if is_face(check_model[0]):
         # A face round holds ``real`` physical parents in its leading slots;
         # the gate equations are per parent, so each is checked on its own
         # leading row (no data moves) and the replicated rows are stacked.
         from gw.tangential_execution import (face_check_bytes, face_compiled, face_eigh,
                                               face_round_check_program, plan_room)
-        if eigh_plan.n not in (None, int(model[0].shape[-2])):
+        if eigh_plan.n not in (None, int(check_model[0].shape[-2])):
             raise ValueError('whole-mesh tangential checks need the n x n eigh plan')
         program = lambda plan: face_round_check_program(mesh_xy, bool(ordered), plan, plan_room(plan))
-        n, rows = int(model[0].shape[-2]), []
+        n, rows = int(check_model[0].shape[-2]), []
         for slot in range(int(real)):
             pick = partial(_leading_row, slot=slot)
-            args = (jax.tree.map(pick, model), jax.tree.map(pick, signed),
+            args = (jax.tree.map(pick, check_model), jax.tree.map(pick, signed),
                     pick(inverse_coulomb_sqrt), *(pick(h) for h in held),
                     np.asarray(nodes, np.complex128), np.float64(eta_ry),
                     *(pick(m) for m in moments), pick(infinity_directions))
             if callable(room):
                 # The same deck eigh request as the round's own face plan.
-                eigh_plan, room = face_eigh(mesh_xy, n, room=room(face_check_bytes(mesh_xy, n, int(model[0].shape[-1]))),
+                eigh_plan, room = face_eigh(mesh_xy, n, room=room(face_check_bytes(mesh_xy, n, int(check_model[0].shape[-1]))),
                                             backend=eigh_plan.requested), None
             executable, run = face_compiled(("check", mesh_xy, bool(ordered), eigh_plan), eigh_plan.budget_bytes,
                                             lambda _, plan=eigh_plan: program(plan), args)
@@ -1153,10 +1196,10 @@ def check_round(model, signed, inverse_coulomb_sqrt, held, moments, infinity_dir
     program = round_checks(mesh_xy, eigh_plan.native_fn, bool(ordered), bool(all_live))
     from common.collectives import device_put_process_local_cached
     from gw.tangential_directions import device_points
-    live = _live_mask(mesh_xy, int(model[0].shape[0]), int(real))
+    live = _live_mask(mesh_xy, int(check_model[0].shape[0]), int(real))
     z = device_points(mesh_xy, nodes)
     eta = device_put_process_local_cached(np.float64(eta_ry), replicated)
-    args = (live, model, signed, inverse_coulomb_sqrt, *held, z, eta,
+    args = (live, check_model, signed, inverse_coulomb_sqrt, *held, z, eta,
             *moments, infinity_directions)
     if admit_local is not None:
         from gw.tangential_execution import compiled_for
@@ -1241,28 +1284,34 @@ def _round_check_equations(model, signed, inverse, wc, dw, z, eta, m1, m3, qi,
     # checks pass a plain rank-local function inside shard_map (mesh is None).
     face_mesh = getattr(getattr(eigh, "__self__", None), "mesh", None)
 
-    def sample(args):
-        weight, slope, w, d = args
-        errors, reciprocity, predicted = [], [], []
-        for coefficient, exact in ((weight, w), (slope, d)):
-            value = matmul(factor * coefficient[None, None, :],
-                           factor, transb='C')[0]
-            errors.append(jnp.linalg.norm(value - exact)
-                          / jnp.maximum(jnp.linalg.norm(exact),
-                                        jnp.finfo(jnp.float64).tiny))
-            reciprocity.append({} if ordered else
-                tangential_reciprocity(value, exact, gates=gates, mesh=face_mesh))
-            if return_samples:
-                predicted.append(value)
-        result = (jnp.stack(errors), jax.tree.map(lambda *v: jnp.stack(v), *reciprocity))
-        return (*result, jnp.stack(predicted)) if return_samples else result
-    result = jax.lax.map(sample, (weights, slopes, wc[0], dw[0]))
+    n_held = int(weights.shape[0])
+    coeffs = jnp.concatenate((weights, slopes), axis=0)
+
+    def eval_entry(idx):
+        is_slope = idx >= n_held
+        s_idx = jnp.where(is_slope, idx - n_held, idx)
+        coefficient = jax.lax.dynamic_index_in_dim(coeffs, idx, axis=0, keepdims=False)
+        exact = jax.lax.cond(
+            is_slope,
+            lambda: jax.lax.dynamic_index_in_dim(dw[0], s_idx, axis=0, keepdims=False),
+            lambda: jax.lax.dynamic_index_in_dim(wc[0], s_idx, axis=0, keepdims=False),
+        )
+        value = matmul(factor * coefficient[None, None, :], factor, transb='C')[0]
+        err = (jnp.linalg.norm(value - exact)
+               / jnp.maximum(jnp.linalg.norm(exact), jnp.finfo(jnp.float64).tiny))
+        rec = {} if ordered else tangential_reciprocity(value, exact, gates=gates, mesh=face_mesh)
+        return (err, rec, value) if return_samples else (err, rec)
+
+    result = jax.lax.map(eval_entry, jnp.arange(2 * n_held, dtype=jnp.int32))
     errors, reciprocity = result[:2]
-    rows = lambda a: jnp.swapaxes(a, 0, 1)[None]
+    rows = lambda a: a.reshape((1, 2, n_held))
     defects = _model_diagnostics(moment_model, {'M1': m1, 'M3': m3}, qi,
                                  matmul=matmul)
     checked = (passive, rows(errors), jax.tree.map(rows, reciprocity), defects)
-    return (*checked, result[2]) if return_samples else checked
+    if return_samples:
+        predicted = jnp.swapaxes(result[2].reshape((2, n_held) + result[2].shape[1:]), 0, 1)
+        return (*checked, predicted)
+    return checked
 
 
 @lru_cache(maxsize=None)
