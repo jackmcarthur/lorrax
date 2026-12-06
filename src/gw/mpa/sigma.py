@@ -748,18 +748,25 @@ def _tangential_at_rows(meta, header, rows, *, mesh_xy):
         raise ValueError("GATE tangential_static_w: the whole parent span must "
                          "cover every full q in order")
 
-    def body(W, Wt):
-        return unfold_operator_local(
-            W, irr_idx=tables["parent_rows"][rows], sym_idx=tables["sym_rows"][rows],
-            q_irr_frac=tables["q_frac"],
-            left_local_perm=cert["x"]["local_perm"], left_L_table=tables["wraps"],
-            right_local_perm=cert["y"]["local_perm"], right_L_table=tables["wraps"],
-            n_sym_spatial=tables["n_sym_spatial"],
-            trs_rule="pair_transpose", transposed_parent_local=Wt)
+    key = ("tangential_at_rows",
+           _tangential_static_key(meta, header, tables, mesh_xy=mesh_xy, layout="face"),
+           _static_key(rows))
 
-    spec = P(None, "x", "y")
-    return jax.jit(shard_map(body, mesh=mesh_xy, in_specs=(spec, spec), out_specs=spec,
-                             check_vma=False))
+    def _build():
+        def body(W, Wt):
+            return unfold_operator_local(
+                W, irr_idx=tables["parent_rows"][rows], sym_idx=tables["sym_rows"][rows],
+                q_irr_frac=tables["q_frac"],
+                left_local_perm=cert["x"]["local_perm"], left_L_table=tables["wraps"],
+                right_local_perm=cert["y"]["local_perm"], right_L_table=tables["wraps"],
+                n_sym_spatial=tables["n_sym_spatial"],
+                trs_rule="pair_transpose", transposed_parent_local=Wt)
+
+        spec = P(None, "x", "y")
+        return jax.jit(shard_map(body, mesh=mesh_xy, in_specs=(spec, spec), out_specs=spec,
+                                 check_vma=False))
+
+    return _synthesis_program(key, _build)
 
 
 _SYNTHESIS_PROGRAMS = {}
@@ -873,13 +880,15 @@ def _drain_and_compile_windows(target, entries, *, antihermitian, overlap):
     from common.jax_compile_cache import compile_ahead
     from gw.ppm_accumulators import _WINDOW_COMPILED, _device_window_runner
     pending = []
+    anti_d = device_put_process_local_cached(np.bool_(antihermitian), target._replicated)
     for k, tau_args, t_pad, pack, n_active, active_count in entries:
         run = _device_window_runner(
-            k, target._sharding, bool(antihermitian), target._reduce,
+            k, target._sharding, None, target._reduce,
             bool(overlap) and target._gpu, target._omega_axis,
             target._deferred_reduce)
         coeff = pack if target.is_grid else dict(pack, omega=target._omega)
-        arguments = (target._total, tuple(tau_args), t_pad, coeff, n_active, active_count)
+        arguments = (target._total, tuple(tau_args), t_pad, coeff, n_active,
+                     active_count, anti_d)
         key = _window_compiled_key(run, arguments)
         if key in _WINDOW_COMPILED:
             continue
@@ -1319,11 +1328,17 @@ def tangential_static_wc(handle, meta, *, mesh_xy, rows, layout="face"):
                     if ordered else None)
         face = NamedSharding(mesh_xy, P(None, "x", "y"))
 
-        @partial(jax.jit, out_shardings=face)
-        def static(factors, poles, intervals):
-            W, Wt, _ = synthesis.w_kernel(factors, poles, intervals, (None, None), 0.0, 0.0)
-            plus = plus_at(W, Wt)
-            return plus + (transpose_xy(minus_at(W, Wt), mesh_xy) if ordered else plus)
+        def _build_static():
+            @partial(jax.jit, out_shardings=face)
+            def _static(factors, poles, intervals):
+                W, Wt, _ = synthesis.w_kernel(factors, poles, intervals, (None, None), 0.0, 0.0)
+                plus = plus_at(W, Wt)
+                return plus + (transpose_xy(minus_at(W, Wt), mesh_xy) if ordered else plus)
+            return _static
+
+        static = _synthesis_program(
+            ("tangential_static_wc", synthesis.key, plus_at, minus_at, bool(ordered), mesh_xy),
+            _build_static)
         wc = None
         try:
             wc = static(*synthesis.resident_operands(), intervals)
@@ -2018,20 +2033,27 @@ def _window_parent_inputs(row, plan, sharding):
 
 
 @lru_cache(maxsize=None)
-def _window_selector(weighted, interval):
-    """Current parent-state selector: exact branch support and ``(lo, hi]``.
-
-    Explicit one-window masks without an interval keep their original
-    semantics. A fractional or signed MP weight is multiplied only after
-    the same support/interval selection as the box planner.
-    """
+def _window_selector_cached(weighted: bool):
+    """Unified parent-state selector sharing one executable across bounded and ``(-inf, +inf)`` windows."""
     def select(mask, energy, weight, bounds):
-        selector = (mask & (energy > bounds[0]) & (energy <= bounds[1])
-                    if interval else mask)
+        unbounded = jnp.isneginf(bounds[0]) & jnp.isposinf(bounds[1])
+        selector = mask & (unbounded | ((energy > bounds[0]) & (energy <= bounds[1])))
         if not weighted:
             return selector
         return selector.astype(jnp.float64) * jnp.reshape(weight, selector.shape)
     return jax.jit(select)
+
+
+def _window_selector(weighted, interval=True):
+    """Current parent-state selector: exact branch support and ``(lo, hi]``.
+
+    Explicit one-window masks pass ``(-inf, +inf)`` bounds so both bounded and
+    unbounded windows share one compiled executable while keeping original
+    nonfinite-sentinel semantics. A fractional or signed MP weight is
+    multiplied only after the same support/interval selection as the box planner.
+    """
+    del interval
+    return _window_selector_cached(bool(weighted))
 
 
 def _pack_pole_fields(basis, Omega, B, B_odd, *, consume=False):
@@ -3829,11 +3851,11 @@ def compute_sigma_c_mpa_omega_grid(
                         t_pad_abs = abs_s((spec.tau_capacity,))
                         n_act_abs = abs_s((), jnp.int32)
                         e_ref_abs = abs_s((), jnp.float64)
+                        anti_abs = abs_s((), jnp.bool_)
                         seen = set()
                         for r in plan:
                             k_fn = syn_tau.window_kernel(r.space)
-                            ah = bool(r.window.project_code == 1)
-                            sig = (id(k_fn), ah, bool(r.band_weight is not None))
+                            sig = (id(k_fn), bool(r.band_weight is not None))
                             if sig in seen:
                                 continue
                             seen.add(sig)
@@ -3850,12 +3872,12 @@ def compute_sigma_c_mpa_omega_grid(
                                 prepared_abs[0], prepared_abs[2], e_abs, sel_abs,
                                 e_ref_abs, e_ref_abs, r.space, abs_s(iv0.shape, iv0.dtype))
                             run = _device_window_runner(
-                                k_fn, out_sh, ah, spec.reduce_fn,
+                                k_fn, out_sh, None, spec.reduce_fn,
                                 bool(syn_tau.overlap) and is_gpu, spec.omega_axis,
                                 spec.deferred_reduce)
                             _start_window_compile_ahead(
                                 run, (abs_total, tuple(tau_args), t_pad_abs,
-                                      abs_coeff, n_act_abs, n_act_abs))
+                                      abs_coeff, n_act_abs, n_act_abs, anti_abs))
                 else:
                     _on_planned_window0 = None
 

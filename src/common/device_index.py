@@ -1,33 +1,26 @@
-"""Replicated int32 device scalars made on the device (compiled constants), not placed.
+"""Replicated int32 device scalars placed once per process (0 XLA compiles).
 
-A program that takes an index as a traced argument (a dynamic slice start, a sample id)
-reads it from here: the scalars of one block are the outputs of ONE compiled program per
-(mesh, block), made once per process, so no index crosses from the host per call.
+A program that takes an index as a traced argument (a dynamic slice start, a
+sample id) reads it from here: each scalar is placed once per ``(mesh, i)``
+via :func:`common.collectives.device_put_process_local`, so no XLA program is
+compiled and no index crosses from the host on repeat calls.
 """
 from functools import lru_cache
 
 __all__ = ["device_index"]
 
-#: Device scalar indices are made in blocks of this many (one program per block size).
-_INDEX_BLOCK = 64
-
 
 @lru_cache(maxsize=None)
-def _index_block(mesh_xy, block):
-    """Replicated int32 scalars ``block * B .. (block + 1) * B - 1``, made on the device by one
-    compiled program (constants in the executable: nothing crosses from the host)."""
-    import jax
-    import jax.numpy as jnp
+def _device_index_cached(mesh_xy, i: int):
+    import numpy as np
     from jax.sharding import NamedSharding, PartitionSpec as P
-    rep = NamedSharding(mesh_xy, P())
-    first = block * _INDEX_BLOCK
-    return jax.jit(lambda: tuple(jnp.asarray(first + i, jnp.int32) for i in range(_INDEX_BLOCK)),
-                   out_shardings=(rep,) * _INDEX_BLOCK)()
+    from common.collectives import device_put_process_local
+    return device_put_process_local(np.int32(i), NamedSharding(mesh_xy, P()))
 
 
 def device_index(mesh_xy, i):
-    """The replicated int32 scalar ``i`` on ``mesh_xy``, made on the device once per process."""
+    """The replicated int32 scalar ``i`` on ``mesh_xy``, placed once per process."""
     i = int(i)
     if i < 0:
         raise ValueError("device_index: a non-negative index")
-    return _index_block(mesh_xy, i // _INDEX_BLOCK)[i % _INDEX_BLOCK]
+    return _device_index_cached(mesh_xy, i)

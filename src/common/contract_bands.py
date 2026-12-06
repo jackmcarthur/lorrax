@@ -554,6 +554,12 @@ def _right_channels(O, r, channels: str):
     return jnp.einsum("ksmtn,ktnc->ksmc", O, r)[None]
 
 
+@jax.jit
+def _prepare_axis_faces(psi_l, psi_r):
+    return jnp.conj(psi_l), psi_r
+
+
+@functools.lru_cache(maxsize=None)
 def _band_block_finish(mesh_xy, axes, px, py, nch):
     """``acc`` ``(nch, P·nk, nb, nb)`` partials → ``(nch, nk, m_X, n_Y)``."""
     from jax import shard_map
@@ -751,7 +757,7 @@ def _axis_project_kernel(mesh_xy: Mesh, face_shape, axes, *,
         P(None, None, ax_y, None))
     acc_spec = P(None, (ax_x, ax_y))
 
-    prepare = jax.jit(lambda psi_l, psi_r: (jnp.conj(psi_l), psi_r))
+    prepare = _prepare_axis_faces
 
     def accumulate_body(psi_l, psi_r, O, acc, *, rows):
         if rows is not None:                 # ψ_l(m, μ_x): the block's rows
