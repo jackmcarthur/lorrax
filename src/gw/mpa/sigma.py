@@ -1373,7 +1373,7 @@ def tangential_row_window(meta, header, *, mesh_xy, budget=None, cuts=None):
 
     Returns ``None`` (keep the fast full-face 1-GEMM + ``lorrax_lg_project`` path)
     when full-face ``realize_pair`` (``_W_PAIR_TILES * Q * M``) fits within the safe
-    envelope ``min(TILE_BYTES, 0.35 * budget)`` (or when no orbit cut splits ``L``);
+    envelope ``max(TILE_BYTES, 0.35 * budget)`` (or when no orbit cut splits ``L``);
     otherwise returns the orbit-aligned row window height ``R < L`` so W(τ) synthesis
     and ``realize_pair`` run inside the existing 1D μ-row Sigma scan.
     """
@@ -1386,7 +1386,7 @@ def tangential_row_window(meta, header, *, mesh_xy, budget=None, cuts=None):
     if nq < 1 or L <= 1:
         return None
     full_pair = _W_PAIR_TILES * nq * (16 * L * nu)
-    limit = float(TILE_BYTES) if budget is None else min(float(TILE_BYTES), 0.35 * max(0.0, float(budget)))
+    limit = float(TILE_BYTES) if budget is None else max(float(TILE_BYTES), 0.35 * max(0.0, float(budget)))
     if full_pair <= limit:
         return None
     row_w_bytes = int(math.ceil(_W_PAIR_TILES * 16 * nq * nu))
