@@ -203,14 +203,25 @@ def _batch_reshard_program(mesh, nb, dtype, alpha, beta, transa, transb, has_c):
 
 
 def staged_fits(mesh, a_shape, b_shape, dtype, transa, transb, budget_bytes) -> bool:
-    """Whether the staged route (each rank's ``ceil(batch/P)`` whole matrices, one local GEMM)
-    fits ``budget_bytes`` analytically (zero throwaway XLA compiles). A batch below the rank
-    count fits only within ``GATHERED_EIGH_BYTES``."""
-    from distrib_la.plan import GATHERED_EIGH_BYTES, room_test
-    ranks = int(mesh.shape["x"]) * int(mesh.shape["y"])
-    price = route_bytes(mesh, tuple(a_shape), tuple(b_shape), str(dtype), str(transa).upper(), str(transb).upper())
-    return room_test(lambda r: price <= (int(r) if int(a_shape[0]) >= ranks else min(int(r), GATHERED_EIGH_BYTES)),
-                     budget_bytes)
+    """Whether the staged route wins on HBM + 2D comm/utilization via :func:`distrib_la.plan.decide_route`."""
+    from distrib_la.plan import decide_route
+    ta, tb = str(transa).upper(), str(transb).upper()
+    dt_name = jnp.dtype(dtype).name
+    price = int(route_bytes(mesh, tuple(a_shape), tuple(b_shape), dt_name, ta, tb))
+    nb = int(a_shape[0]) if len(a_shape) == 3 else 1
+    m, k = _op_shape((int(a_shape[-2]), int(a_shape[-1])), ta)
+    _, n = _op_shape((int(b_shape[-2]), int(b_shape[-1])), tb)
+    px, py = _mesh_shape(mesh)
+    return decide_route(
+        "matmul",
+        nb=nb,
+        n=int(round((m * k * n) ** (1.0 / 3.0))),
+        dtype=dtype,
+        mesh=mesh,
+        room=budget_bytes,
+        workspace_bytes=price,
+        whole_mesh_available=(px == py),
+    ).local_batch
 
 
 @lru_cache(maxsize=None)
