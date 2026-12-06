@@ -143,14 +143,12 @@ def report(figures, *, rcond: float, n_log: int,
                     kappa_certified=rank_criterion.KAPPA_CERTIFIED_GRAM, rcond=rcond)
     if "rank" in figures:
         k, mx, mn, kp, dh, lo, mg = figures["rank"]
-        # The "[zeta rank_truncate] n_log=..." text is read by
-        # tests/test_compile_stability_cpu.py and tests/test_zeta_face_rank_truncate.py.
-        log.info(f"[{where}] n_log={n_log} rcond={rcond:.1e} "
-                 f"n_keep/q={k} lam_max/q={mx} lam_min_kept/q={mn} "
-                 f"kappa/q={kp} ldrop_hi/q={dh} lam_min/q={lo} "
-                 f"margin/q={mg}")
-        # The kept rank for the report's ``zeta rank`` row (:func:`take_rank`):
-        # host numbers already read above, so no new read and no sync.
+        # Per-q conditioning arrays are verbose-only; the main log prints the
+        # concise 1-line ``zeta rank`` summary via :func:`take_rank`.
+        log.debug(f"[{where}] n_log={n_log} rcond={rcond:.1e} "
+                  f"n_keep/q={k} lam_max/q={mx} lam_min_kept/q={mn} "
+                  f"kappa/q={kp} ldrop_hi/q={dh} lam_min/q={lo} "
+                  f"margin/q={mg}")
         keep = np.asarray(k).reshape(-1)
         if keep.size:
             _LAST_RANK[:] = [dict(where=str(where), n_log=int(n_log), rcond=float(rcond),

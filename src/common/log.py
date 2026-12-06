@@ -27,13 +27,12 @@ environment alias ``LORRAX_DEBUG_PRINT=1``.  The handlers read it on every
 record, not at install, because a deck may be read after the session opened.
 
 Two blocks are the main log's own cadence and print verbatim at column 0:
-``progress`` (``LoopProgress``, logger ``lorrax.progress``) and ``stage``
-(``common.timing``'s ``[i/N]`` banners, ``=>`` lines and ``.. still running``
-heartbeats, logger ``lorrax.stage``).  A plain section's ``[stage hh:mm:ss]``
-trace is DEBUG, so only the manual stages' banners reach the main log; a
-heartbeat and a line naming an exception (``[EXC]``) stay INFO at any depth.
-A ``memory`` block is held by the report and printed once, in its MEMORY
-MODEL block.
+``stage`` (``common.timing``'s ``[i/N]`` banners, ``=>`` lines and ``[EXC]``
+exits, logger ``lorrax.stage``) and, in verbose mode only, ``progress``
+(``LoopProgress``, logger ``lorrax.progress``) and ``.. still running``
+heartbeats (which always stream live on rank 0's stdout without littering
+the permanent ``.out`` file).  A ``memory`` block is held by the report and
+printed only in verbose mode.
 
 The two handlers are installed once per driver run by
 ``runtime.run_session`` (:func:`install_session`), and only there:
@@ -71,7 +70,9 @@ import warnings
 from typing import Any, Callable, Mapping
 
 __all__ = [
+    "PLUMBING_WARNING_IDS",
     "ROOT",
+    "WARNING_NOISE",
     "MainLogHandler",
     "RankStreamHandler",
     "block",
@@ -88,11 +89,20 @@ ROOT = "lorrax"
 #: The logger :func:`logging.captureWarnings` sends Python warnings to.
 WARNINGS_LOGGER = "py.warnings"
 
-#: Python warnings the main log never shows: optimization hints, not results.
-#: When verbose they are DEBUG records (rank log and main log).
+#: Internal allocator/runtime notices dropped in default mode and kept as DEBUG
+#: when verbose (never physics warnings).
 WARNING_NOISE = (
     "Some donated buffers were not usable",
+    "outside the measured ",
+    "; priced 0",
+    "collective_chunk_floor",
+    "[kconv] cubin store image",
 )
+#: Structured warning ids demoted to DEBUG unless verbose.
+PLUMBING_WARNING_IDS = frozenset({
+    "collective_chunk_floor",
+    "jax_compile_cache_skipped",
+})
 
 
 def get_logger(name: str) -> logging.Logger:
@@ -237,8 +247,15 @@ class MainLogHandler(_QuietHandler):
         if log_record.levelno >= logging.WARNING:
             return True
         if log_record.levelno >= logging.INFO:
-            return (self.on_detail is not None
-                    and bool(fields_of(log_record).get("block")))
+            fields = fields_of(log_record)
+            blk = fields.get("block")
+            if not blk or self.on_detail is None:
+                return False
+            # Live progress bars and heartbeats stay on the rank stream
+            # (stdout / rank0.log) rather than cluttering the permanent .out.
+            if blk == "progress" or fields.get("heartbeat"):
+                return bool(self.verbose())
+            return True
         return self.on_debug is not None and bool(self.verbose())
 
     def emit(self, log_record: logging.LogRecord) -> None:
@@ -334,16 +351,20 @@ class _PrintHandler(_QuietHandler):
 
 
 class _WarningNoise(logging.Filter):
-    """Drop :data:`WARNING_NOISE`, or keep it at DEBUG when verbose."""
+    """Drop :data:`WARNING_NOISE` / :data:`PLUMBING_WARNING_IDS`, or keep at DEBUG when verbose."""
 
     def __init__(self, debug: "bool | Switch") -> None:
         super().__init__()
         self.verbose = _switch(debug)
 
     def filter(self, log_record: logging.LogRecord) -> bool:
-        text = log_record.getMessage()
-        if not any(fragment in text for fragment in WARNING_NOISE):
+        if log_record.levelno != logging.WARNING:
             return True
+        msg_id = fields_of(log_record).get("id")
+        if msg_id not in PLUMBING_WARNING_IDS:
+            text = log_record.getMessage()
+            if not any(fragment in text for fragment in WARNING_NOISE):
+                return True
         if not self.verbose():
             return False
         log_record.levelno, log_record.levelname = logging.DEBUG, "DEBUG"
@@ -397,12 +418,13 @@ def install_session(*, rank: int, debug: "bool | Switch", stream,
     noise = _WarningNoise(debug)
     saved = [(logger, logger.propagate, logger.level) for logger in loggers]
     loggers[0].removeHandler(_FALLBACK)
+    for handler in handlers:
+        handler.addFilter(noise)
     for logger in loggers:
         logger.propagate = False
         logger.setLevel(logging.DEBUG)
         for handler in handlers:
             logger.addHandler(handler)
-    loggers[1].addFilter(noise)
     saved_format = warnings.formatwarning
     warnings.formatwarning = _warning_text
     logging.captureWarnings(True)
@@ -414,12 +436,13 @@ def install_session(*, rank: int, debug: "bool | Switch", stream,
         logging.captureWarnings(False)
         if warnings.formatwarning is _warning_text:
             warnings.formatwarning = saved_format
-        loggers[1].removeFilter(noise)
         for logger, propagate, level in saved:
             for handler in handlers:
                 logger.removeHandler(handler)
             logger.propagate = propagate
             logger.setLevel(level)
+        for handler in handlers:
+            handler.removeFilter(noise)
         for handler in handlers:
             try:
                 handler.flush()

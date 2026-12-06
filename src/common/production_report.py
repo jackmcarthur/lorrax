@@ -29,7 +29,13 @@ from pathlib import Path
 from typing import Iterable
 
 from common import report_blocks as blocks
-from common.log import get_logger, record, record_text
+from common.log import (
+    PLUMBING_WARNING_IDS,
+    WARNING_NOISE,
+    get_logger,
+    record,
+    record_text,
+)
 from common.report_blocks import Message
 from common.scientific_output import (
     abs_path,
@@ -208,6 +214,16 @@ class ProductionReport:
             self._stream = open(self.path, "w", encoding="utf-8", buffering=1)
 
     # ── stream ───────────────────────────────────────────────────────────
+    def _verbose(self) -> bool:
+        """True when verbose/debug output is enabled (flag, deck, or env)."""
+        if self.debug:
+            return True
+        try:
+            from runtime import debug_print_enabled
+            return bool(debug_print_enabled())
+        except Exception:          # noqa: BLE001
+            return False
+
     def close(self) -> None:
         if self._stream is not None:
             self._stream.close()
@@ -268,6 +284,9 @@ class ProductionReport:
         """
         text = sep.join(str(value) for value in args)
         if any(word in text.upper() for word in self._WARNING_WORDS):
+            if any(fragment in text for fragment in WARNING_NOISE):
+                _LEGACY.debug(text)
+                return
             message, quiet = _legacy_message(text)
             self.warn(message, quiet=quiet)
             return
@@ -329,10 +348,8 @@ class ProductionReport:
             self.emit_lines(blocks.stage_detail(None, extra))
 
     def memory_model(self) -> None:
-        """MEMORY MODEL, once: every ``memory`` row the run logged (plan
-        estimates, batch counts, resident arrays), in order; nothing when
-        none was logged."""
-        if self._memory_emitted or not self._memory_rows:
+        """MEMORY MODEL (verbose only): internal ``memory`` planner rows."""
+        if self._memory_emitted or not self._memory_rows or not self._verbose():
             return
         self._memory_emitted = True
         self.heading("Memory model")
@@ -371,6 +388,10 @@ class ProductionReport:
         differs from the one printed last for the id; the full block is a DEBUG
         line and a ``messages.repeats`` record.  An ERROR always prints in full.
         """
+        if (message.kind == "WARNING" and message.id in PLUMBING_WARNING_IDS
+                and not self._verbose()):
+            _LOG.debug(f"[{message.id}] {message.text}")
+            return
         message = self.count(message, quiet=quiet)
         if quiet:
             return
@@ -447,19 +468,19 @@ class ProductionReport:
     def devices(self, *, mesh_role: str | None = None,
                 extras: Iterable[tuple[str, str]] = (),
                 kernels: Iterable[tuple[str, str]] = ()) -> None:
-        """DEVICES (GPUs, mesh, CPU and threads, the memory budget, JAX) from
-        the runtime facts, then MATH KERNELS when ``kernels`` names any."""
+        """DEVICES from runtime facts; MATH KERNELS only in verbose mode."""
+        verbose = self._verbose()
         facts = dict(self.runtime.facts)
         facts.setdefault("n_nodes", _node_count())
         self.heading("Devices")
         self.emit_lines(blocks.devices_lines(facts, mesh_role=mesh_role,
-                                             extras=tuple(extras)))
+                                             extras=tuple(extras), verbose=verbose))
         memory = facts.get("device_memory") or {}
         warning = blocks.device_memory_message(memory) if memory.get("total") else None
         if warning is not None:                     # printed by devices_lines
             self.count(warning)
         kernels = list(kernels)
-        if kernels:
+        if kernels and verbose:
             self.heading("Math kernels")
             self.emit_lines(blocks.math_kernel_lines(kernels))
 
@@ -484,17 +505,18 @@ class ProductionReport:
         return "cli" if named else "default"
 
     def sampling(self, *, wfn, sym, centroids=None, consequence: str | None = None) -> None:
-        """SYMMETRY (operations, time reversal and its NOTE, the operation table)
-        and K POINTS.  ``consequence`` is the driver's line on what it does about
-        time reversal."""
+        """SYMMETRY (concise summary; full op table in verbose) and K POINTS."""
+        verbose = self._verbose()
         receipt = getattr(wfn, "trs_reference", None)
         if receipt is None:
             receipt = getattr(wfn, "density_symmetry", None)
-        tr_lines, note = blocks.time_reversal_lines(receipt, sym, consequence=consequence)
+        tr_lines, note = blocks.time_reversal_lines(
+            receipt, sym, consequence=consequence, verbose=verbose)
         if note is not None:
             tr_lines = tr_lines + blocks.message_lines(note, indent=2)
         self.heading("Symmetry")
-        self.emit_lines(blocks.symmetry_lines(sym, centroids=centroids, tr_lines=tr_lines))
+        self.emit_lines(blocks.symmetry_lines(
+            sym, centroids=centroids, tr_lines=tr_lines, verbose=verbose))
         if note is not None:                        # printed in the block above
             self.count(note)
             check = blocks.time_reversal_check(receipt)
@@ -502,7 +524,7 @@ class ProductionReport:
                 _LOG.debug(check[0], extra=record("symmetry.trs_check", text=check[0],
                                                   **check[1]))
         self.heading("K points")
-        self.emit_lines(blocks.kpoint_lines(wfn, sym))
+        self.emit_lines(blocks.kpoint_lines(wfn, sym, verbose=verbose))
 
     def spectral_compression(self, receipt, *,
                              title: str = "Htransform spectral compression") -> None:

@@ -40,14 +40,6 @@ def band_range(lo: int, hi: int) -> str:
     return _code_band_range(lo, hi)
 
 
-
-def _human_bytes(n_bytes: float) -> str:
-    """GiB above one GiB, MiB below, three significant figures either way."""
-    gib = float(n_bytes) / 2**30
-    if gib >= 1.0:
-        return f"{gib:.3g} GiB"
-    return f"{float(n_bytes) / 2**20:.3g} MiB"
-
 #: What each self-energy ansatz is: its short name and its METHOD sentence.
 _MODE_METHOD = {
     "x_only": ("bare exchange", "bare exchange only (Sigma_x): no screening"),
@@ -62,11 +54,6 @@ _DIM_EFFECT = {
     2: "2D slab: Coulomb truncated along z",
     1: "1D wire: Coulomb truncated in the plane",
     0: "0D: Coulomb truncated in every direction",
-}
-_HEAD_EFFECT = {
-    "full": "q->0 head with local fields",
-    "no_local_fields": "q->0 head without local fields",
-    "off": "no q->0 cell term",
 }
 #: Where the q->0 head's response comes from, by ``wcoul0_source``.
 _HEAD_SOURCE = {
@@ -224,14 +211,13 @@ def method_rows(config) -> list[tuple[str, str]]:
 
 
 def restart_line(config, tensors_file) -> str:
-    """The RESTART block's one line: what the run reads, what it fits fresh,
-    and the restart file it writes (``write_restart_tensors``)."""
+    """One-line restart summary for the METHOD block."""
     name = os.path.join("tmp", os.path.basename(str(tensors_file))) if tensors_file else "-"
     if config.restart:
-        return f"restart = true: zeta and V(q) are read from {name}"
-    text = "restart = false: zeta and V(q) are fitted fresh"
+        return f"from {name} (reuse zeta and V(q))"
+    text = "fresh fit of zeta and V(q)"
     if bool(getattr(config, "write_restart_tensors", False)):
-        text += f"; {name} is written for bse"
+        text += f"; writes {name}"
     return text
 
 
@@ -333,11 +319,11 @@ def memory_budget_table_lines(
         s3_scale = "O(1)"
         s3_tensor = "face SUMMA + LU [q,mu/Px,mu/Py]"
         dyson_route = "distributed-face"
-        dyson_reason = (f"local ws {_fmt_mem_gib(dyson_local_ws)} > room"
-                        if dyson_local_ws > room else "under-subscribed > 3.0 GiB")
+        dyson_reason = (f"ws {_fmt_mem_gib(dyson_local_ws)} > room"
+                        if dyson_local_ws > room else "nq < P, ws > 3 GiB")
     coul_route = "local-batch" if coul_local_ok else "distributed-face"
     coul_reason = (f"fits room (<= {_fmt_mem_gib(room)})" if coul_local_ok
-                   else f"local ws {_fmt_mem_gib(coul_local_ws)} > room")
+                   else f"ws {_fmt_mem_gib(coul_local_ws)} > room")
 
     # 4. Tangential Gram/Ritz reduction
     r_est = mu if mu <= 256 else min(mu, max(64, (mu // 4 // max(px, py)) * max(px, py)))
@@ -360,7 +346,7 @@ def memory_budget_table_lines(
         s4_scale = "O(1)"
         s4_tensor = "face Gram/Ritz [q,R/Px,R/Py]"
         ritz_route = "distributed-face"
-        ritz_reason = f"local ws {_fmt_mem_gib(ritz_local_ws)} > room"
+        ritz_reason = f"ws {_fmt_mem_gib(ritz_local_ws)} > room"
 
     # 5. Sigma (tau sweep)
     sigma_tile_ws = min(tile, c128 * nk * nb_s * mu * ns / ranks)
@@ -383,7 +369,7 @@ def memory_budget_table_lines(
         s6_scale = "O(1)"
         s6_tensor = f"face H_QP [{nk},{nb_s}/Px,{nb_s}/Py]"
         qp_route = "distributed-face"
-        qp_reason = ("forced distributed sc.eigh" if force_distributed_qp
+        qp_reason = ("forced distributed eigh" if force_distributed_qp
                      else f"nb={nb_s} > 128 distributed")
 
     stage_rows = [
@@ -413,11 +399,11 @@ def memory_budget_table_lines(
     lines: list[str] = []
     lines.extend(kv_lines([
         ("device budget",
-         f"{_fmt_mem_gib(budget)}/rank ({px}x{py} {platform} mesh, P={ranks}, "
+         f"{_fmt_mem_gib(budget)}/rank ({px}x{py} {platform}, P={ranks}, "
          f"linalg={layout}, tile={_fmt_mem_gib(tile)})"),
         ("peak bottleneck",
          f"{peak_stage.split('. ', 1)[-1]} ({_fmt_mem_gib(peak_bytes)}/rank, "
-         f"{peak_pct:.1f}% of budget, {_fmt_headroom_gib(peak_headroom)} headroom)"),
+         f"{peak_pct:.0f}%, {_fmt_headroom_gib(peak_headroom)} free)"),
     ]))
     lines.append("")
     stage_table = [
@@ -427,7 +413,7 @@ def memory_budget_table_lines(
     lines.extend(table_lines(
         ("Stage", "Est Peak", "Headroom", "Scaling", "Bottleneck Tensor"),
         stage_table,
-        widths=(22, 10, 10, 10, 38),
+        widths=(22, 9, 10, 10, 35),
         align="lrrll",
     ))
     lines.append("")
@@ -438,33 +424,33 @@ def memory_budget_table_lines(
     lines.extend(table_lines(
         ("Stage / Op", "Shape", "Worksp", "Route", "Reason"),
         route_table,
-        widths=(21, 16, 10, 16, 29),
+        widths=(21, 16, 9, 16, 24),
         align="llrll",
     ))
     return lines, planned_routes
 
 
 def routing_decisions_table_lines(decisions) -> list[str]:
-    """Format realized ``distrib_la.Plan.routing_decisions()`` as a QC-style ASCII table (<= 100 cols)."""
+    """Format realized ``distrib_la.Plan.routing_decisions()`` as a QC-style ASCII table (<= 92 cols)."""
     if not decisions:
         return []
     rows = []
     for d in decisions:
         stage_op = f"{d.stage}"
-        if len(stage_op) > 25:
-            stage_op = stage_op[:22] + "..."
+        if len(stage_op) > 22:
+            stage_op = stage_op[:19] + "..."
         shape = str(d.shape).replace(" complex128", "").replace(" float64", "")
-        if len(shape) > 17:
-            shape = shape[:14] + "..."
+        if len(shape) > 16:
+            shape = shape[:13] + "..."
         ws = _fmt_mem_gib(d.workspace_bytes)
         reason = str(d.reason)
-        if len(reason) > 26:
-            reason = reason[:23] + "..."
+        if len(reason) > 23:
+            reason = reason[:20] + "..."
         rows.append((stage_op, shape, ws, str(d.route), reason))
     return table_lines(
         ("Stage", "Shape", "Worksp", "Route", "Reason"),
         rows,
-        widths=(25, 17, 10, 16, 26),
+        widths=(22, 16, 9, 16, 23),
         align="llrll",
     )
 
@@ -476,7 +462,7 @@ def linalg_memory_line(config, *, n_mu: int, n_q_irr: int, processes: int) -> st
     q_per_rank = (int(n_q_irr) + int(processes) - 1) // int(processes)
     if layout == "local":
         return (f"local: {q_per_rank} whole N_mu x N_mu matrices per rank "
-                f"({_human_bytes(q_per_rank * int(n_mu) ** 2 * 16)})")
+                f"({_fmt_mem_gib(q_per_rank * int(n_mu) ** 2 * 16)})")
     return f"{layout}: N_mu x N_mu matrices 2D-distributed (N_mu = {int(n_mu)})"
 
 
@@ -507,8 +493,8 @@ def chi_rule_name(kind: str, *, single: bool = True) -> str:
 
 def chi_rules_header() -> str:
     """The header of the chi0 rules table (after its 15-wide label column)."""
-    return (f"{'rule':<{_RULE_WIDTH}} {'where':<35}{'nodes':>5}   "
-            f"{'max err':>7}   source")
+    return (f"{'rule':<{_RULE_WIDTH}} {'where':<31}{'nodes':>5}  "
+            f"{'max err':>7}  source")
 
 
 def chi_rule_detail_row(row: dict, *, single: bool = True) -> str:
@@ -518,24 +504,22 @@ def chi_rule_detail_row(row: dict, *, single: bool = True) -> str:
     name = chi_rule_name(kind, single=single)
     if kind == "direct":
         where = f"z {_ev(row['omega_ry'])} + {_ev(row['varpi_ry'])}i eV"
-        return f"{name:<{_RULE_WIDTH}} {where:<35}{'-':>5}   {'exact':>7}   ordered-pair scan"
+        return f"{name:<{_RULE_WIDTH}} {where:<31}{'-':>5}  {'exact':>7}  ordered-pair scan"
     if kind == "line":
         count = row["points"]
         where = (f"varpi {_ev(row['varpi_ry'])} eV, F {_ev(row['freq_max_ry'])} eV, "
-                 f"{count} point{'' if count == 1 else 's'}")
+                 f"{count} pt{'' if count == 1 else 's'}")
         nodes = (f"{row['nodes']}x{row['sweeps']}" if row["sweeps"] > 1
                  else str(row["nodes"]))
-        return (f"{name:<{_RULE_WIDTH}} {where:<35}{nodes:>5}   "
-                f"{'<=' + format(row['target'], '.0e'):>7}   Gauss-Legendre")
+        return (f"{name:<{_RULE_WIDTH}} {where:<31}{nodes:>5}  "
+                f"{'<=' + format(row['target'], '.0e'):>7}  Gauss-Legendre")
     where = (f"x {_ev(row['x_min'])}-{_ev(row['x_max'])} eV, "
              f"R {row['x_max'] / row['x_min']:.3g}")
     if kind != "static":
         omega = float(row["omega_ry"]) * RYD_TO_EV
         where = (f"omega {omega:.1f}{'i' if kind == 'imag' else ''} eV, "
                  f"x {_ev(row['x_min'])}-{_ev(row['x_max'])} eV")
-    # The certificate flag is the ``screening.chi0_rules`` record's; the row
-    # names where the rule came from.
-    return (f"{name:<{_RULE_WIDTH}} {where:<35}{row['nodes']:>5}   {row['error']:>7.1e}   "
+    return (f"{name:<{_RULE_WIDTH}} {where:<31}{row['nodes']:>5}  {row['error']:>7.1e}  "
             f"{row['source']}")
 
 
@@ -616,8 +600,8 @@ def sigma_rule_detail_lines(geometry: dict, *, energies_ev=None) -> tuple[str, l
     parts = [_window_branch(w["name"]) for w in windows]
     w_name = max([6] + [len(p[3]) for p in parts]) + 2
     w_kind = max(len(name) for name in _SIGMA_KIND_NAME.values())
-    header = (f"{'window':<{w_name}}  {'kind':<{w_kind}}  {'sign':<5}  {'Re d / eta':^16}  "
-              f"{'nodes':>5}  {'sup/eps':>7}  {'kappa':>7}  rule")
+    header = (f"{'window':<{w_name}} {'kind':<{w_kind}} {'sign':<5} {'Re d / eta':^16} "
+              f"{'nodes':>5} {'sup/eps':>7} {'kappa':>7} rule")
     rows = [header, underline(header)]
     branch = None
     for (var, op, bound, name), w in zip(parts, windows):
@@ -630,9 +614,9 @@ def sigma_rule_detail_lines(geometry: dict, *, energies_ev=None) -> tuple[str, l
         kind = _SIGMA_KIND_NAME.get(w["kind"], str(w["kind"]))
         ratio = float(w["sup_error"]) / float(w["eps"])
         rows.append(
-            f"{'  ' + name if var else name:<{w_name}}  {kind:<{w_kind}}  {sign:<5}  "
-            f"{fixed(lo)} .. {fixed(hi)}  {int(w['node_count']):>5}  "
-            f"{fixed(ratio):>7}  {float(w['kappa_max']):>7.1e}  "
+            f"{'  ' + name if var else name:<{w_name}} {kind:<{w_kind}} {sign:<5} "
+            f"{fixed(lo)} .. {fixed(hi)} {int(w['node_count']):>5} "
+            f"{fixed(ratio):>7} {float(w['kappa_max']):>7.1e} "
             f"{_rule_source(w['rule_source'])}")
     return head, rows
 
@@ -715,7 +699,7 @@ def head_detail(config) -> str:
     """The stage-2 ``q->0 head`` row: the head correction and its source."""
     head = config.head.correction.value
     if head == "off":
-        return "off: " + _HEAD_EFFECT["off"]
+        return "off: no q->0 cell term"
     source = str(config.head.wcoul0_source)
     return f"{head}, " + ("local fields, " if head == "full" else "no local fields, ") + (
         _HEAD_SOURCE.get(source, f"source {source}"))
@@ -771,21 +755,9 @@ def centroid_file_window(path):
 
 
 def centroid_file_bands(path) -> str:
-    """The bands a centroid file was selected on, ``1-3 x 1-7`` (left x right),
-    from its ``# feature fit: left=(0, 3), right=(0, 7)`` header line; ``-``
-    when the header does not say.  Only the leading comment lines are read."""
-    try:
-        with open(path, encoding="utf-8", errors="replace") as stream:
-            for line in stream:
-                if not line.startswith("#"):
-                    break
-                match = _FEATURE_FIT.search(line)
-                if match and "feature fit" in line:
-                    lo_l, hi_l, lo_r, hi_r = (int(v) for v in match.groups())
-                    return f"{band_range(lo_l, hi_l)} x {band_range(lo_r, hi_r)}"
-    except OSError:
-        pass
-    return "-"
+    """The bands a centroid file was selected on (``left x right``), or ``-``."""
+    window = centroid_file_window(path)
+    return "-" if window is None else f"{band_range(*window[0])} x {band_range(*window[1])}"
 
 
 def _same_path(a, b) -> bool:
@@ -816,7 +788,6 @@ def h5_input_cells(path, kind: str, *, grid=None) -> tuple[str, str, str]:
     from file_io.commit_state import GUARD_SETTLE_S, open_h5_settled
     cells = ["-", "-", "-"]
     try:
-        import h5py
         with open_h5_settled(path, "r", settle_s=GUARD_SETTLE_S) as h5:
             if kind == "kin_ion":
                 attrs = h5["kin_ion"].attrs
@@ -841,10 +812,9 @@ def h5_input_cells(path, kind: str, *, grid=None) -> tuple[str, str, str]:
 
 
 def wavefunction_lines(*, wfn, sym, n_bands: int, band_slices=None,
-                       material_class: str | None = None) -> list[str]:
-    """The WAVEFUNCTIONS block: the reader, the k grid, the bands in the file
-    and those loaded, spinor or scalar wave functions, the FFT grid, and the
-    electrons with the occupied bands."""
+                       material_class: str | None = None,
+                       verbose: bool = False) -> list[str]:
+    """The WAVEFUNCTIONS block: k grid, bands, spinor, FFT grid, and electrons."""
     grid = tuple(int(v) for v in np.asarray(wfn.kgrid).reshape(-1)[:3])
     shift = np.asarray(getattr(wfn, "shift", (0, 0, 0)), dtype=np.float64).reshape(-1)[:3]
     shift_text = ("unshifted" if not np.any(np.abs(shift) > 1e-12) else
@@ -857,15 +827,17 @@ def wavefunction_lines(*, wfn, sym, n_bands: int, band_slices=None,
         b = band_slices
         top = int(getattr(b, "b4_logical", b.b4))
         bands += f"; {band_range(b.b0, top)} loaded"
-        if int(b.b4) != top:
+        if verbose and int(b.b4) != top:
             bands += f", padded to {int(b.b4) - int(b.b0)} rows for the mesh"
     nspinor = int(wfn.nspinor)
     spinor = "spinor wave functions" if nspinor == 2 else "scalar wave functions"
     if not bool(getattr(sym, "trs_allowed", True)):
         spinor += ", time reversal broken"
-    rows = [("reader", str(getattr(wfn, "backend", "unknown"))),
-            ("k grid", f"{grid[0]} x {grid[1]} x {grid[2]}, {shift_text}: {stored}"),
-            ("bands", bands), ("spinor", spinor)]
+    rows = ([("reader", str(getattr(wfn, "backend", "unknown")))] if verbose else []) + [
+        ("k grid", f"{grid[0]} x {grid[1]} x {grid[2]}, {shift_text}: {stored}"),
+        ("bands", bands),
+        ("spinor", spinor),
+    ]
     fft = getattr(wfn, "fft_grid", None)
     if fft is not None:
         fft = [int(v) for v in np.asarray(fft).reshape(-1)[:3]]
@@ -883,20 +855,10 @@ def wavefunction_lines(*, wfn, sym, n_bands: int, band_slices=None,
     return kv_lines(rows)
 
 
-#: The BAND WINDOWS block's one-line reading guide.
-BAND_WINDOWS_NOTE = ("Sigma matrix elements are computed on the QP matrix bands; the chi0 / W "
-                     "and Sigma band sums run over the bands listed.")
-
-
-def band_window_lines(band_slices, zeta_ranges, *, n_electrons: float | None = None
-                      ) -> list[str]:
-    """The BAND WINDOWS rows: which bands each part of the calculation uses,
-    under one line on how to read them.  ``n_electrons`` is accepted and
-    unused (the WAVEFUNCTIONS block states the electrons)."""
+def band_window_lines(band_slices, zeta_ranges, *, n_electrons: float | None = None,
+                      verbose: bool = False) -> list[str]:
+    """The BAND WINDOWS rows: which bands each part of the calculation uses."""
     b = band_slices
-    # ``b4_logical`` is the physical loaded top (tagged_arrays.py); a
-    # band-slices object without it (older producers, test stubs) means
-    # no mesh padding, so the padded top is the logical top.
     b4_logical = int(getattr(b, "b4_logical", b.b4))
     rows = [
         ("occupied", band_range(b.b0, b.b2)),
@@ -906,13 +868,13 @@ def band_window_lines(band_slices, zeta_ranges, *, n_electrons: float | None = N
         ("Sigma sum", band_range(b.b0, min(int(b.b4_sigma), b4_logical))),
         ("zeta fit", f"left {band_range(*zeta_ranges[0])} x "
                      f"right {band_range(*zeta_ranges[1])}"),
-        ("loaded at r_mu", band_range(b.b0, b4_logical)),
     ]
-    if int(b.b4) != b4_logical:
-        rows.append(("band carrier", f"{band_range(b.b0, b.b4)} "
-                                     f"({int(b.b4) - b4_logical} zero-pad rows)"))
-    wrapped = wrap_value(BAND_WINDOWS_NOTE, first_col=2)
-    return ["  " + wrapped[0]] + wrapped[1:] + [""] + kv_lines(rows)
+    if verbose:
+        rows.append(("loaded at r_mu", band_range(b.b0, b4_logical)))
+        if int(b.b4) != b4_logical:
+            rows.append(("band carrier", f"{band_range(b.b0, b.b4)} "
+                                         f"({int(b.b4) - b4_logical} zero-pad rows)"))
+    return kv_lines(rows)
 
 
 # ── RESULTS ──────────────────────────────────────────────────────────────────
@@ -1008,7 +970,8 @@ def results_lines(rows, *, valence_band: int,
     zero = edges[0][1][0]
     title = f"band edges, eV relative to the {edges[0][0]} VBM"
     width = max(44, len(title) + 2, *(len(label) + 2 for label, _, _ in edges))
-    lines = [f"  {title:<{width}}{'VBM (ik, band)':<19}{'CBM (ik, band)':<18}{'gap':>7}"]
+    header = f"  {title:<{width}}{'VBM (ik, band)':<19}{'CBM (ik, band)':<18}{'gap':>7}"
+    lines = [header, underline(header)]
     ref_v, ref_c = edges[0][1][1], edges[0][2][1]
     vb, cb = int(valence_band), int(valence_band) + 1
     for label, (ev, kv), (ec, kc) in edges:
@@ -1016,12 +979,13 @@ def results_lines(rows, *, valence_band: int,
         cell_c = f"{ec - zero:+.3f} ({kc}, {cb})" + ("*" if kc != ref_c else "")
         lines.append(f"  {label:<{width}}{cell_v:<19}{cell_c:<18}{ec - ev:>7.3f}")
     if len(edges) > 1:
-        first_gap = edges[0][2][0] - edges[0][1][0]
-        last_gap = edges[-1][2][0] - edges[-1][1][0]
-        lines += kv_lines([("gap correction", f"{last_gap - first_gap:+.3f} eV "
+        delta = (edges[-1][2][0] - edges[-1][1][0]) - (edges[0][2][0] - edges[0][1][0])
+        if abs(delta) < 5e-4:
+            delta = 0.0
+        lines += kv_lines([("gap correction", f"{delta:+.3f} eV "
                             f"({correction_label or edges[-1][0]} against {edges[0][0]})")])
-    lines.append("  each row gives its own VBM and CBM; an edge whose k differs from "
-                 f"the {edges[0][0]} edge's is marked *")
+    lines.append("  each row gives its own VBM/CBM; an edge at a different k from "
+                 f"{edges[0][0]} is marked *")
     return lines
 
 
@@ -1056,7 +1020,8 @@ def sc_results_lines(dft_row, qsgw_row, run, *, valence_band: int, ef_ev: float 
                               correction_label="QSGW")
         return lines[:-1] + loop + lines[-1:] if len(lines) > 1 else lines + loop
     width = 44
-    lines = [f"  {'band gap':<{width}}{'gap':>7}"]
+    header = f"  {'band gap':<{width}}{'gap':>7}"
+    lines = [header, underline(header)]
     lines += [f"  {name:<{width}}{'metal':>7}" for name in ("DFT", label)]
     where = ("" if ef_ev is None else
              f" (E_F = {float(ef_ev):.5f} eV" + (f", {reference}" if reference else "") + ")")
@@ -1196,6 +1161,33 @@ def _gb_pair(values, width=6):
     return f"{np.nanmax(values) / 1e9:{width}.2f} / {np.nanmin(values) / 1e9:{width}.2f}"
 
 
+_UNCOVERED_RE = re.compile(r"band\s+(\d+):\s*\[([+-]?\d+(?:\.\d+)?),\s*([+-]?\d+(?:\.\d+)?)\]")
+
+
+def _summarize_uncovered_bands(uncovered) -> str:
+    """Compact summary of out-of-grid bands (``bands 1-96 ([-61.32, -23.10] eV)``)."""
+    bands, lows, highs = [], [], []
+    for entry in uncovered:
+        m = _UNCOVERED_RE.search(str(entry))
+        if m:
+            bands.append(int(m.group(1)))
+            lows.append(float(m.group(2)))
+            highs.append(float(m.group(3)))
+    if not bands:
+        return f"{len(uncovered)} bands"
+    bands = sorted(set(bands))
+    ranges, start, prev = [], bands[0], bands[0]
+    for b in bands[1:]:
+        if b == prev + 1:
+            prev = b
+        else:
+            ranges.append(f"{start}-{prev}" if prev > start else str(start))
+            start = prev = b
+    ranges.append(f"{start}-{prev}" if prev > start else str(start))
+    span = f" ([{min(lows):+.2f}, {max(highs):+.2f}] eV)" if lows else ""
+    return f"bands {', '.join(ranges)}{span}"
+
+
 class GWProductionReport(ProductionReport):
     """One clean GW report, owned and written only by process zero."""
 
@@ -1215,21 +1207,14 @@ class GWProductionReport(ProductionReport):
 
     def settings_block(self, *, config, n_mu: int, n_q_irr: int, processes: int,
                        resolved=(), tensors_file=None) -> None:
-        """INPUT FLAGS (the deck's own ``key value`` lines), METHOD (what the
-        run computes, in sentences) and RESTART (what it reads or fits fresh),
-        before any dense data is allocated.  The dense-linalg size is a
-        MEMORY MODEL row; the deck-resolution notes (``resolved``) are DEBUG
-        lines."""
+        """INPUT FLAGS (deck echo) and METHOD (physics + restart)."""
         from common.log import block, get_logger
         log = get_logger(__name__)
         self.flags(deck_flags(getattr(config, "input_file", "") or ""))
         self.heading("Method")
-        for label, value in method_rows(config):
+        for label, value in list(method_rows(config)) + [("restart", restart_line(config, tensors_file))]:
             wrapped = wrap_value(value, first_col=LABEL + 2)
             self.emit_lines(kv_lines([(label, wrapped[0])]) + wrapped[1:])
-        self.heading("Restart")
-        wrapped = wrap_value(restart_line(config, tensors_file), first_col=LABEL + 2)
-        self.emit_lines(kv_lines([("restart", wrapped[0])]) + wrapped[1:])
         log.info(linalg_memory_line(config, n_mu=n_mu, n_q_irr=n_q_irr, processes=processes),
                  extra=block("memory", label="dense linalg"))
         for line in resolved:
@@ -1245,49 +1230,37 @@ class GWProductionReport(ProductionReport):
                 fix="remove density_self_consistent = false from the deck"))
 
     def devices(self, *, config) -> None:
-        """The shared DEVICES rows, then MATH KERNELS: the engines this run's
-        dense linear algebra, k-convolutions and G(tau) GEMM call."""
-        f = self.runtime.facts
-        platform = f.get("ffi_platform", str(f.get("backend", "unknown")).lower())
-        kernels = [("dense linalg", f"{config.backend.linalg} layout")]
-        # The k-convolution router has no dial: it answers by device vendor
-        # (nvidia-mathdx on CUDA, the host plan route on cpu, XLA elsewhere),
-        # so the report names the engine it picks.
-        kconv = {"CUDA": "nvidia-mathdx fused cuFFTDx kernels",
-                 "cpu": "FFTW3-ABI host plan route"}.get(
-                     platform, "XLA, jnp.fft k-axis transforms")
-        kernels.append(("k-convolutions", f"{platform}, {kconv} (zeta fit and Sigma)"))
-        # Report only dials with a caller in this calculation.
-        for dial in f.get("ffi_dials", ()):
-            name = str(dial.get("env", ""))
-            if name != "LORRAX_BANDS_GEMM_FFI":
-                continue
-            if platform not in tuple(dial.get("platforms", ())):
-                state = "NATIVE"
-                implementation = str(dial.get("off_label") or "JAX/XLA lowering")
-            elif dial.get("enabled"):
-                state = "ON"
-                implementation = str(dial.get("target") or "platform FFI kernel")
-            else:
-                state = "OFF"
-                implementation = str(dial.get("off_label") or "default lowering")
-            kernels.append(("G(tau) GEMM", f"{implementation} ({name} = {state})"))
+        """DEVICES; MATH KERNELS only in verbose mode."""
+        kernels = []
+        if self._verbose():
+            f = self.runtime.facts
+            platform = f.get("ffi_platform", str(f.get("backend", "unknown")).lower())
+            kconv = {"CUDA": "nvidia-mathdx fused cuFFTDx kernels",
+                     "cpu": "FFTW3-ABI host plan route"}.get(
+                         platform, "XLA, jnp.fft k-axis transforms")
+            kernels = [
+                ("dense linalg", f"{config.backend.linalg} layout"),
+                ("k-convolutions", f"{platform}, {kconv} (zeta fit and Sigma)"),
+            ]
+            for dial in f.get("ffi_dials", ()):
+                name = str(dial.get("env", ""))
+                if name != "LORRAX_BANDS_GEMM_FFI":
+                    continue
+                if platform not in tuple(dial.get("platforms", ())):
+                    state, impl = "NATIVE", str(dial.get("off_label") or "JAX/XLA lowering")
+                elif dial.get("enabled"):
+                    state, impl = "ON", str(dial.get("target") or "platform FFI kernel")
+                else:
+                    state, impl = "OFF", str(dial.get("off_label") or "default lowering")
+                kernels.append(("G(tau) GEMM", f"{impl} ({name} = {state})"))
         super().devices(mesh_role="centroid axes X x Y", kernels=kernels)
 
     def input_files(self, *, config, wfn, sym, centroids=None, zeta_ranges=None,
                     band_slices=None, material_class=None) -> None:
-        """INPUT FILES: one row per core input this deck reads, then the
-        WAVEFUNCTIONS block.  The WFN row points to that block, which says
-        everything about the file.  Only what is cheap is shown: the centroid
-        set's closure verdict and the bands its header names (against the
-        zeta fit's left window, ``zeta_ranges``), the kin_ion / dipole
-        windows from their HDF5 attributes and dataset shapes (rank zero, no
-        dataset read), and whether the other files exist (their windows are
-        checked where they are read)."""
+        """INPUT FILES (centroids, kin_ion, dipole, transport) and WAVEFUNCTIONS."""
         grid = tuple(int(v) for v in np.asarray(wfn.kgrid).reshape(-1)[:3])
         n_bands = int(np.asarray(wfn.energies).shape[-1])
-        rows = [(os.path.basename(config.paths.wfn_file), "-", "-", "-",
-                 "OK, see WAVEFUNCTIONS")]
+        rows = []
         header_reads = self.rank == 0          # only rank zero prints the table
         centroid_file = config.paths.centroids_file
         if centroids is not None:
@@ -1297,8 +1270,6 @@ class GWProductionReport(ProductionReport):
                      f"WARNING  {int(centroids.n_rmu)} sites, orbit not closed")
             if (closed and window is not None and zeta_ranges is not None
                     and int(window[0][1]) < int(zeta_ranges[0][1])):
-                # Fitted to the bands in the bands cell; the stage-1 WARNING
-                # says what the zeta fit needs.
                 check = "fitted to these bands: not optimized for this run [centroid_window_short]"
             rows.append((os.path.basename(centroid_file), "-" if window is None else
                          f"L {band_range(*window[0])} x R {band_range(*window[1])}",
@@ -1321,12 +1292,13 @@ class GWProductionReport(ProductionReport):
         transport = config.paths.parallel_transport_file
         if transport and os.path.exists(transport):
             rows.append((os.path.basename(transport), "-", "-", "-", "found"))
-        self.heading("Input files")
-        self.emit_lines(input_file_lines(rows))
+        if rows:
+            self.heading("Input files")
+            self.emit_lines(input_file_lines(rows))
         self.heading("Wavefunctions", f"({os.path.basename(config.paths.wfn_file)})")
         self.emit_lines(wavefunction_lines(
             wfn=wfn, sym=sym, n_bands=n_bands, band_slices=band_slices,
-            material_class=material_class))
+            material_class=material_class, verbose=self._verbose()))
 
     @staticmethod
     def trs_consequence(*, config, sym, material_class="insulator") -> str | None:
@@ -1349,10 +1321,10 @@ class GWProductionReport(ProductionReport):
     def bands(self, *, config, wfn, band_slices, zeta_ranges) -> None:
         """BAND WINDOWS: which bands each part of the calculation uses."""
         self.heading("Band windows")
-        self.emit_lines(band_window_lines(band_slices, zeta_ranges))
+        self.emit_lines(band_window_lines(band_slices, zeta_ranges, verbose=self._verbose()))
 
     def memory_and_routing_plan(self, *, config, meta, band_slices, mesh_xy, sym, wfn) -> None:
-        """MEMORY & ROUTING PLAN: upfront QC-style HBM budget, scaling class & LA routing tables."""
+        """MEMORY summary by default; full MEMORY & ROUTING PLAN tables in verbose mode."""
         from common.gpu_utils import device_budget_bytes
         from common.log import get_logger, record
         from distrib_la import mesh_platform
@@ -1380,8 +1352,17 @@ class GWProductionReport(ProductionReport):
             platform=platform, ngkmax=ngkmax, tile_bytes=int(TILE_BYTES),
             force_distributed_qp=force_dist_qp,
         )
-        self.heading("Memory & routing plan")
-        self.emit_lines(lines)
+        if self._verbose():
+            self.heading("Memory & routing plan")
+            self.emit_lines(lines)
+        else:
+            peak_summary = lines[1][LABEL + 2:].replace(" (route G)", "")
+            self.heading("Memory")
+            self.emit_lines(kv_lines([
+                ("budget", f"{_fmt_mem_gib(budget)}/rank ({px}x{py} {platform} mesh, "
+                           f"linalg: {config.backend.linalg})"),
+                ("est. peak", peak_summary),
+            ]))
         get_logger(__name__).debug(
             "memory and routing plan",
             extra=record("memory.routing_plan", budget_bytes=int(budget),
@@ -1389,7 +1370,9 @@ class GWProductionReport(ProductionReport):
         )
 
     def routing_summary(self) -> None:
-        """ROUTING SUMMARY: realized LA & synthesis routing decisions collected during execution."""
+        """ROUTING SUMMARY (verbose only): realized LA & synthesis routing decisions."""
+        if not self._verbose():
+            return
         from distrib_la import Plan
         decisions = Plan.routing_decisions()
         if not decisions:
@@ -1466,9 +1449,9 @@ class GWProductionReport(ProductionReport):
                 fields["status"] = "INCOMPLETE"
                 shortfalls = []
                 if lower_margin < 0.0:
-                    shortfalls.append(f"{-lower_margin:.5f} eV below")
+                    shortfalls.append(f"{-lower_margin:.2f} eV below")
                 if upper_margin < 0.0:
-                    shortfalls.append(f"{-upper_margin:.5f} eV above")
+                    shortfalls.append(f"{-upper_margin:.2f} eV above")
                 rows.append(("coverage", "INCOMPLETE: short by " + " and ".join(shortfalls)
                              + " the requested bands"))
                 coverage = getattr(sigma_result, "omega_coverage", None)
@@ -1481,16 +1464,23 @@ class GWProductionReport(ProductionReport):
                     n_uncovered = int(getattr(
                         coverage, "n_uncovered", default_uncovered))
                     if mask.size:
-                        affected = (f"; Sigma(E_DFT) has {n_uncovered}/"
-                                    f"{mask.size} out-of-grid cells")
-                named = "; ".join(getattr(coverage, "uncovered_bands", ()))
+                        affected = f", {n_uncovered}/{mask.size} out-of-grid states"
+                uncovered = tuple(getattr(coverage, "uncovered_bands", ()) or ())
+                if uncovered:
+                    log.debug("sigma_grid_incomplete bands: " + "; ".join(uncovered))
+                if not uncovered:
+                    detail = f"policy {policy_name}: out-of-grid states use Sigma(omega=0)"
+                elif self._verbose() or len(uncovered) <= 3:
+                    detail = (f"policy {policy_name}: out-of-grid states use Sigma(omega=0) "
+                              f"({'; '.join(uncovered)})")
+                else:
+                    detail = (f"{_summarize_uncovered_bands(uncovered)}; policy {policy_name} "
+                              "(Sigma(omega=0)); set LORRAX_DEBUG_PRINT=1 for per-band list")
                 self.warn(Message(
                     "WARNING", "sigma_grid_incomplete",
                     "the dynamic Sigma grid does not cover every requested band",
-                    found=("grid", "short by " + "; ".join(shortfalls) + affected.replace(
-                        "; ", ", ", 1)),
-                    lines=(f"out-of-range policy {policy_name}: those states use "
-                           "Sigma(omega=0)" + (f" ({named})" if named else ""),),
+                    found=("grid", "short by " + "; ".join(shortfalls) + affected),
+                    lines=(detail,),
                     fix="widen sigma_omega_min_ev / sigma_omega_max_ev, or add a "
                         "sigma_omega_patches_ev window over them"))
 
@@ -1828,50 +1818,27 @@ class GWProductionReport(ProductionReport):
         leaves = [row for row in table if row.device_gb is not None
                   and (row.depth == 1 or row.label == "other driver work")]
         top = max(leaves, key=lambda row: row.device_gb, default=None)
-        notes = []
-        # The "runtime bring-up" row is the sum of these phases; state the
-        # split so a slow bring-up names its phase (Frontier Fe V2 runs ending
-        # 2026-10-15 20:33-21:06 UTC: 11 of 13 took 21-74 s, against 6.9-10.1 s
-        # for 39 of 40 runs outside that window; three lanes, two nodes, and
-        # no phase recorded anywhere).
-        phases = [(str(r["name"])[len("gw_jax.runtime_stack."):], float(r["inclusive"]))
-                  for r in rows if str(r["name"]).startswith("gw_jax.runtime_stack.")]
-        if phases:
-            notes.append("runtime bring-up (rank 0) = " + " + ".join(
-                f"{phase} {seconds:.2f}" for phase, seconds in phases) + " s")
-        if any(r["name"].startswith(("bank.", "tau.")) for r in rows):
-            notes += [
-                "bank real_time/laplace = incumbent G/FFT correlation plus bank coefficient "
-                "carry; these fused clocks are not FFT-only or evidence of a bandwidth limit.",
-                "Sigma tau other is the window executables: W(tau) synthesis, G/W convolution, "
-                "projection and frequency fold in one program. No pure-GEMM or pure-FFT wall "
-                "is inferred.",
-                "device_wait drains preceding work; rank_wait measures process alignment."]
-        from common.timing import stage_sync
-        notes.append("stage walls: " + (
-            "device-attributed (LORRAX_STAGE_SYNC=1: every stage waits for its device work)."
-            if stage_sync() else
-            "host-attributed (no timing-only device waits; device work lands in the first "
-            "later stage that reads it; LORRAX_STAGE_SYNC=1 attributes it)."))
-        if spole_rows:
-            notes.append("spole bands: fenced host walls; wait-before rows drain prior "
-                         "device/effect work, not the named consumer. Rank synchronization is "
-                         "separate. Local passivity/held share one compiled call; their fused "
-                         "wall is not split into invented timings.")
         from common.log import get_logger, record
         from lxkit import memory
-        log = get_logger(__name__)
-        # The clock notes, the Sigma tau split and the table itself are DEBUG
-        # receipts (printed with verbose); the main log keeps the table.
-        log.debug("timing notes: " + " | ".join(notes),
-                  extra=record("timing.notes", notes=notes))
-        if any(r["name"].startswith("tau.") for r in rows):
-            split = partition("sigma.tau_sweep", ("tau.",), "Sigma tau")
-            log.debug("Sigma tau split", extra=record("timing.sigma_tau", rows=[
-                {"label": name, "seconds": float(band)} for name, band in split]))
-        log.debug("timing table", extra=record("timing.stages", wall_s=float(wall), rows=[
-            {"label": row.label, "depth": row.depth, "seconds": row.seconds,
-             "device_gb": row.device_gb} for row in table]))
+        if self._verbose():
+            log = get_logger(__name__)
+            from common.timing import stage_sync
+            phases = [(str(r["name"])[len("gw_jax.runtime_stack."):], float(r["inclusive"]))
+                      for r in rows if str(r["name"]).startswith("gw_jax.runtime_stack.")]
+            notes = []
+            if phases:
+                notes.append("runtime bring-up (rank 0) = " + " + ".join(
+                    f"{p} {s:.2f}" for p, s in phases) + " s")
+            notes.append("stage walls: " + ("device-attributed (LORRAX_STAGE_SYNC=1)"
+                                            if stage_sync() else "host-attributed"))
+            log.debug("timing notes: " + " | ".join(notes), extra=record("timing.notes", notes=notes))
+            if any(r["name"].startswith("tau.") for r in rows):
+                split = partition("sigma.tau_sweep", ("tau.",), "Sigma tau")
+                log.debug("Sigma tau split", extra=record("timing.sigma_tau", rows=[
+                    {"label": name, "seconds": float(band)} for name, band in split]))
+            log.debug("timing table", extra=record("timing.stages", wall_s=float(wall), rows=[
+                {"label": row.label, "depth": row.depth, "seconds": row.seconds,
+                 "device_gb": row.device_gb} for row in table]))
         budget = memory.run().get("budget", 0.0) / 1e9
         self.heading("Timing")
         self.emit_lines(timing_lines(
@@ -1880,9 +1847,12 @@ class GWProductionReport(ProductionReport):
             host_peak=((float(np.nanmax(host_run)) / 1e9, float(np.nanmin(host_run)) / 1e9)
                        if host_run is not None else None),
             n_ranks=n_ranks))
-        self._stage_memory(rows, stages, wall=wall)
-        self._record_routes()
-        self.routing_summary()
+        if self._verbose():
+            self._stage_memory(rows, stages, wall=wall)
+            taken = memory.routes()
+            if taken:
+                get_logger(__name__).debug("routes taken", extra=record("memory.routes", routes=taken))
+            self.routing_summary()
         if top is not None and budget:
             from common.report_blocks import memory_budget_message
             warning = memory_budget_message(top.device_gb, budget, where=top.label)
@@ -1890,33 +1860,8 @@ class GWProductionReport(ProductionReport):
                 self.warn(warning, indent=2)
         self.memory_model()
 
-    @staticmethod
-    def _record_routes() -> None:
-        """Every memory-driven route the run took and how often
-        (``lxkit.memory.routes``), as the ``memory.routes`` record; a route
-        that warned was printed where it happened."""
-        from common.log import get_logger, record
-        from lxkit import memory
-        taken = memory.routes()
-        if taken:
-            get_logger(__name__).debug("routes taken", extra=record(
-                "memory.routes", routes=taken))
-
     def _stage_memory(self, rows, stages, *, wall) -> None:
-        """The device peak of every major stage against its planner's price, and
-        its host peak, as DEBUG receipts (``memory.stages``, ``memory.priced``,
-        ``memory.sizing``; printed with verbose); the main log's TIMING block
-        keeps the budget, the device peak and the host peak.
-
-        A row's peak is the pool high-water mark over the timing nodes it owns
-        (``common.timing``; max and min over ranks).  A priced stage's receipt
-        (``lxkit.memory``) holds its own measured figure: the high-water from the
-        price's booking to the stage's exit, after waits on the work around it.
-
-        The host columns are the process resident high-water mark (``ru_maxrss``,
-        which never falls) at the row's last exit and the rise the row's own
-        intervals caused, each the max over ranks.  No planner prices the host.
-        """
+        """Per-stage device/host memory DEBUG receipts (verbose only)."""
         from common import gpu_utils, timing
         from common.log import get_logger, record
         from lxkit import memory
