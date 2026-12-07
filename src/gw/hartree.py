@@ -229,6 +229,17 @@ def _symmetrize_density_if_needed(rho_r, wfn, *, print_fn=None):
     return rho_sym
 
 
+_LAST_HARTREE_STATS: dict | None = None
+
+
+def take_last_hartree_stats() -> dict | None:
+    """Return and clear the most recent ``hartree_potential_from_rho`` summary."""
+    global _LAST_HARTREE_STATS
+    stats = _LAST_HARTREE_STATS
+    _LAST_HARTREE_STATS = None
+    return stats
+
+
 def hartree_potential_from_rho(
     rho_r: jnp.ndarray,
     wfn,
@@ -246,7 +257,8 @@ def hartree_potential_from_rho(
     scan already projected ``rho_r`` onto the space group, and fetches the
     charge and Hartree-energy reductions in one host transfer.
     """
-    say = print_fn if print_fn is not None else log.info
+    global _LAST_HARTREE_STATS
+    say = print_fn if print_fn is not None else log.debug
     mesh = resolve_mesh(mesh)
     if not already_symmetrized:
         rho_r = _symmetrize_density_if_needed(rho_r, wfn, print_fn=say)
@@ -258,6 +270,7 @@ def hartree_potential_from_rho(
         mesh=mesh, blat=float(wfn.blat), truncation_2d=bool(truncation_2d))
     rho_sum_f, rho_v_sum_f = (float(v) for v in jax.device_get((rho_sum, rho_v_sum)))
     charge = rho_sum_f * volume / ngrid
+    rel = None
     if expected_electrons is not None:
         rel = abs(charge - expected_electrons) / max(1.0, abs(expected_electrons))
         say(
@@ -278,6 +291,13 @@ def hartree_potential_from_rho(
     )
     hartree_energy = 0.5 * rho_v_sum_f * volume / ngrid
     say(f"    Hartree energy (½∫ρV_H) = {hartree_energy:.6f} Ry")
+    _LAST_HARTREE_STATS = {
+        "charge": float(charge),
+        "expected_electrons": (None if expected_electrons is None else float(expected_electrons)),
+        "rel_err": rel,
+        "hartree_energy_ry": float(hartree_energy),
+        "truncation_2d": bool(truncation_2d),
+    }
     return V_H_r
 
 
@@ -626,8 +646,8 @@ def direct_field_matrices(wfn, sym, meta, *, truncation_2d: bool,
                  if hasattr(wfn, "box_index_dev") else wfn.box_index(k=k_spec))
     density_label = ("occupied bands" if exact_unit_occupations else
                      "WFN bands with canonical fractional occupations")
-    log.info(f"\nBuilding valence density from {density_band_stop} "
-             f"{density_label} (P={world}, {nk_irr} star-wedge k of {nk})...")
+    log.debug(f"\nBuilding valence density from {density_band_stop} "
+              f"{density_label} (P={world}, {nk_irr} star-wedge k of {nk})...")
     f_spin = float(wfn.occupation_state_capacity)
     occ, kweights = wedge_density_occupations(
         wfn, sym, k_spec, nb_load, density_band_stop)

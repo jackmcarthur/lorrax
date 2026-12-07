@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import os
 import re
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Mapping, Sequence
@@ -52,11 +53,127 @@ _THREAD_NAMES = (
 )
 
 
+#: Indent and detail column of timestamped stage cards (matching LoopProgress).
+CARD_INDENT = 2
+CARD_DETAIL_COL = 13
+
 # ── primitives ───────────────────────────────────────────────────────────────
 def heading(title: str, suffix: str = "") -> list[str]:
-    """A block heading: one blank line, the title in upper case, a dash rule."""
+    """A block heading: one blank line, the title in upper case, and a uniform
+    full-width dash rule (``WIDTH`` columns)."""
     text = str(title).upper() + (f" {suffix}" if suffix else "")
-    return ["", text, "-" * len(text)]
+    return ["", text, "-" * WIDTH]
+
+
+def fmt_bytes(nbytes: float | int) -> str:
+    """Human-readable decimal byte size (``512 B``, ``14.2 KB``, ``82.4 MB``, ``20.51 GB``)."""
+    n = max(float(nbytes), 0.0)
+    if n >= 1e9:
+        return f"{n / 1e9:.2f} GB"
+    if n >= 1e6:
+        return f"{n / 1e6:.1f} MB"
+    if n >= 1e3:
+        return f"{n / 1e3:.1f} KB"
+    return f"{int(round(n))} B"
+
+
+def fmt_count(value: float, *, max_decimals: int = 2) -> str:
+    """Format a count without trailing zero decimals (``178.000`` -> ``178``)."""
+    val = float(value)
+    if not np.isfinite(val):
+        return str(val)
+    if abs(val - round(val)) < 1e-6:
+        return str(int(round(val)))
+    text = f"{val:.{int(max_decimals)}f}".rstrip("0").rstrip(".")
+    return text
+
+
+def _card_detail_lines(details: Sequence[str | tuple[str, str]], *,
+                       col: int = CARD_DETAIL_COL) -> list[str]:
+    """Render breathable multi-line card details aligned at ``col``."""
+    pairs = [d for d in details if isinstance(d, tuple) and len(d) == 2]
+    key_w = max((len(str(k)) for k, _ in pairs), default=0)
+    pad = " " * col
+    out: list[str] = []
+    for item in details:
+        if isinstance(item, tuple) and len(item) == 2:
+            key, val = str(item[0]), str(item[1])
+            val_col = col + key_w + 3
+            # Keep paths (single long tokens containing '/') unwrapped on one line.
+            if "/" in val and " " not in val.strip():
+                out.append(f"{pad}{key:<{key_w + 2}} {val}".rstrip())
+            else:
+                wrapped = wrap_value(val, first_col=val_col)
+                out.append(f"{pad}{key:<{key_w + 2}} {wrapped[0]}".rstrip())
+                out.extend(wrapped[1:])
+        else:
+            for ln in str(item).splitlines():
+                wrapped = wrap_value(ln, first_col=col)
+                out.append(f"{pad}{wrapped[0]}".rstrip())
+                out.extend(wrapped[1:])
+    return out
+
+
+def milestone_card(
+    title: str,
+    *,
+    elapsed_s: float | None = None,
+    details: Sequence[str | tuple[str, str]] = (),
+    raw_lines: Sequence[str] = (),
+    clock: str | None = None,
+) -> list[str]:
+    """A timestamped compute milestone card, elapsed time right-aligned at col 92."""
+    ts = str(clock) if clock else time.strftime("%H:%M:%S")
+    left = f"{' ' * CARD_INDENT}[{ts}] {title}"
+    right = fmt_wall(elapsed_s) if elapsed_s is not None else ""
+    lines = [right_align(left, right)]
+    lines.extend(_card_detail_lines(details))
+    if raw_lines:
+        if details:
+            lines.append("")
+        pad = " " * CARD_DETAIL_COL
+        for ln in raw_lines:
+            lines.append((pad + str(ln)).rstrip() if str(ln).strip() else "")
+    return lines
+
+
+def file_write_card(
+    filename: str,
+    path: str | None = None,
+    *,
+    size_bytes: int | float | None = None,
+    elapsed_s: float | None = None,
+    dims: str | None = None,
+    verb: str = "Wrote",
+    note: str | None = None,
+    details: Sequence[str | tuple[str, str]] = (),
+    clock: str | None = None,
+) -> list[str]:
+    """A timestamped file-write card with ``<size> · <elapsed>`` right-aligned at col 92."""
+    ts = str(clock) if clock else time.strftime("%H:%M:%S")
+    measured = size_bytes
+    if measured is None and path and os.path.isfile(path):
+        try:
+            measured = os.path.getsize(path)
+        except OSError:
+            measured = None
+    right_parts: list[str] = []
+    if measured is not None:
+        right_parts.append(fmt_bytes(measured))
+    if elapsed_s is not None:
+        right_parts.append(fmt_wall(elapsed_s))
+    suffix = f" ({note})" if note else ""
+    left = f"{' ' * CARD_INDENT}[{ts}] {verb} {filename}{suffix}"
+    lines = [right_align(left, " · ".join(right_parts))]
+    rows: list[str | tuple[str, str]] = []
+    if path:
+        loc_label = "updated at" if str(verb).lower().startswith("update") else "written to"
+        rows.append((loc_label, str(path)))
+    if dims:
+        rows.append(("dimensions", str(dims)))
+    rows.extend(details)
+    lines.extend(_card_detail_lines(rows))
+    return lines
 
 
 def underline(header: str) -> str:
@@ -193,20 +310,25 @@ def header_lines(run: RunFacts) -> list[str]:
     if run.job:
         rows.append(("Job", run.job))
     if run.logs:
-        rows.append(("Logs", " · ".join(run.logs)))
+        rows.append(("Output", " · ".join(run.logs)))
     return title_lines(run.driver, run.purpose) + kv_lines(rows, indent=0)
 
 
-# ── devices ──────────────────────────────────────────────────────────────────
+# ── devices / resources ──────────────────────────────────────────────────────
 def devices_lines(facts: Mapping, *, mesh_role: str | None,
                   extras: Sequence[tuple[str, str]] = (),
                   verbose: bool = False) -> list[str]:
-    """The Devices block's rows from ``runtime.facts``; CPU thread details and
-    JAX/collectives versions appear only when ``verbose=True``."""
+    """The Resources block's rows from ``runtime.facts``; mesh layout and full
+    thread/JAX provenance appear only when ``verbose=True``."""
     p = int(facts.get("process_count", 1))
     nodes = facts.get("n_nodes")
-    ranks = str(p) + (f" on {int(nodes)} node{'' if int(nodes) == 1 else 's'}"
-                      if nodes else "")
+    if nodes:
+        n_nodes = int(nodes)
+        ranks = f"{p} on {n_nodes} node{'' if n_nodes == 1 else 's'}"
+        if n_nodes > 1 and p % n_nodes == 0:
+            ranks += f" ({p // n_nodes} ranks/node)"
+    else:
+        ranks = str(p)
     ndev = int(facts.get("n_devices", 0))
     nlocal = int(facts.get("n_local_devices", 0))
     kind = str(facts.get("device_kind", "unknown"))
@@ -219,16 +341,10 @@ def devices_lines(facts: Mapping, *, mesh_role: str | None,
         devices = ("GPUs", f"{ndev} x {kind}{card}{per_rank}")
     else:
         devices = ("devices", f"{ndev} {backend.upper()} device{'' if ndev == 1 else 's'}{per_rank}")
-    rows = [("MPI ranks", ranks), devices]
-    if mesh_role is not None:
-        mesh = tuple(int(v) for v in facts.get("mesh_shape", (1, 1)))
-        unused = ndev - mesh[0] * mesh[1]
-        noun = "GPU" if gpu else "device"
-        rows.append(("mesh", f"{mesh[0]} x {mesh[1]} ({mesh_role})" + (
-            f"; {unused} {noun}{'' if unused == 1 else 's'} unused" if unused > 0 else "")))
     threads = facts.get("threads") or {}
     affinity = threads.get("affinity")
     physical = threads.get("physical_cores")
+    rows: list[tuple[str, str]] = [("MPI ranks", ranks)]
     if verbose:
         named = []
         for key, short in _THREAD_NAMES:
@@ -245,11 +361,29 @@ def devices_lines(facts: Mapping, *, mesh_role: str | None,
         else:
             cpu = f"{physical} physical cores / {affinity} logical CPUs per rank"
         how = threads.get("rank_threads") or "threads not set by select_gpu.sh"
-        rows.append(("CPU", cpu + (", " + ", ".join(named) if named else "") + f"; {how}"))
-    elif not gpu and (physical is not None or affinity is not None):
-        cpu = (f"{physical} cores per rank" if physical is not None
-               else f"{affinity} CPUs per rank")
-        rows.append(("CPU", cpu))
+        rows.append(("CPU threads", cpu + (", " + ", ".join(named) if named else "") + f"; {how}"))
+    elif physical is not None or affinity is not None:
+        caps = []
+        for key, short in (("OMP_NUM_THREADS", "OMP"),
+                           ("OPENBLAS_NUM_THREADS", "OpenBLAS"),
+                           ("MKL_NUM_THREADS", "MKL")):
+            val = threads.get(key)
+            if val not in (None, ""):
+                m = re.match(r"\s*(\d+)", str(val))
+                if m:
+                    caps.append(f"{short} {m.group(1)}")
+        cpu = (f"{physical} cores/rank" if physical is not None
+               else f"{affinity} CPUs/rank")
+        if caps:
+            cpu += " (" + ", ".join(caps) + ")"
+        rows.append(("CPU threads", cpu))
+    rows.append(devices)
+    if verbose and mesh_role is not None:
+        mesh = tuple(int(v) for v in facts.get("mesh_shape", (1, 1)))
+        unused = ndev - mesh[0] * mesh[1]
+        noun = "GPU" if gpu else "device"
+        rows.append(("mesh", f"{mesh[0]} x {mesh[1]} ({mesh_role})" + (
+            f"; {unused} {noun}{'' if unused == 1 else 's'} unused" if unused > 0 else "")))
     lines = kv_lines(rows)
     if memory.get("total"):
         lines += kv_lines((("memory budget", f"{memory['budget'] / 1e9:.2f} GB per device"),))
@@ -509,7 +643,7 @@ def _qe_antiunitary(sym, n_sym: int):
 
 def time_reversal_lines(receipt, sym, *, consequence: str | None = None,
                         verbose: bool = False) -> tuple[list[str], "Message | None"]:
-    """The ``time reversal`` row and, when it is broken, its NOTE."""
+    """The ``time reversal`` row (concise in default mode; detailed in verbose)."""
     n_sym = int(np.asarray(sym.Rinv_grid).shape[0])
     qe_tr = _qe_antiunitary(sym, n_sym)
     n_anti = 0 if qe_tr is None else int(np.count_nonzero(qe_tr))
@@ -529,21 +663,20 @@ def time_reversal_lines(receipt, sym, *, consequence: str | None = None,
                       else True)
         if holds:
             value = ("used" if allowed else "not used") + (
-                "" if conclusive else " (the density check is inconclusive)")
+                "" if conclusive else " (density check inconclusive)")
         else:
-            value = "not a symmetry alone: " + (
-                f"used only inside the {n_anti} t_rev = 1 operations" if n_anti
-                else "k and -k are sampled apart")
-            qe = str(getattr(receipt, "trs_basis", "")).startswith("qe")
-            note = Message(
-                "NOTE", "time_reversal_broken",
-                (f"QE marks {n_anti} of the {n_sym} operations t_rev = 1 (magnetic)"
-                 if n_anti else "the DFT reference breaks time reversal "
-                 + ("(magnetic QE run)" if qe else "(magnetic)")))
-    if consequence and note is None and LABEL + 2 + len(value) + 2 + len(consequence) <= WIDTH:
-        return kv_lines([("time reversal", f"{value}; {consequence}")]), note
+            value = "broken (magnetic)"
+            if verbose:
+                qe = str(getattr(receipt, "trs_basis", "")).startswith("qe")
+                note = Message(
+                    "NOTE", "time_reversal_broken",
+                    (f"QE marks {n_anti} of the {n_sym} operations t_rev = 1 (magnetic)"
+                     if n_anti else "the DFT reference breaks time reversal "
+                     + ("(magnetic QE run)" if qe else "(magnetic)")))
     lines = kv_lines([("time reversal", value)])
-    if consequence:
+    if verbose and consequence:
+        if note is None and LABEL + 2 + len(value) + 2 + len(consequence) <= WIDTH:
+            return kv_lines([("time reversal", f"{value}; {consequence}")]), note
         lines += _indented(LABEL + 2, consequence)
     return lines, note
 
@@ -596,15 +729,15 @@ def symmetry_lines(sym, *, centroids=None, tr_lines: Sequence[str] = (),
     n_used = sum(u != "unused" for u in used)
     qe_tr = _qe_antiunitary(sym, n_sym)
     details = []
+    if qe_tr is not None and int(np.count_nonzero(qe_tr)):
+        n_anti = int(np.count_nonzero(qe_tr))
+        details.append(f"{n_sym - n_anti} unitary, {n_anti} magnetic antiunitary")
     if fractional:
         details.append(f"{fractional} fractional")
     details.append(f"inversion {', '.join(inversion)}" if inversion else "no inversion")
-    if qe_tr is not None and int(np.count_nonzero(qe_tr)):
-        n_anti = int(np.count_nonzero(qe_tr))
-        details.append(f"{n_sym - n_anti} unitary, {n_anti} antiunitary")
     if n_used != n_sym:
         details.append(f"{n_used}/{n_sym} active")
-    rows = [("operations", f"{n_sym} ({', '.join(details)})")]
+    rows = [("operations", f"{n_sym} ({'; '.join(details)})")]
     if verbose:
         usage = f"all {n_sym} used" if n_used == n_sym else f"{n_used} of {n_sym} used"
         if qe_tr is None:
@@ -618,14 +751,15 @@ def symmetry_lines(sym, *, centroids=None, tr_lines: Sequence[str] = (),
     lines = kv_lines(rows) + list(tr_lines)
     if centroids is not None:
         verdict = centroids.closure
-        n_ops, n_bad = int(verdict.n_sym), int(verdict.n_violating)
-        sites = int(verdict.n_centroids)
-        lines += kv_lines([("centroid orbit",
-                            f"closed ({n_ops - n_bad}/{n_ops} operations on {sites} sites)"
-                            if bool(verdict.closed) else
-                            f"NOT closed ({n_bad}/{n_ops} violate on {sites} sites; "
-                            f"max residual {float(verdict.worst_residual):.1e} at "
-                            f"S{int(verdict.worst_op) + 1:02d})")])
+        if not bool(verdict.closed) or verbose:
+            n_ops, n_bad = int(verdict.n_sym), int(verdict.n_violating)
+            sites = int(verdict.n_centroids)
+            lines += kv_lines([("centroid orbit",
+                                f"closed ({n_ops - n_bad}/{n_ops} operations on {sites} sites)"
+                                if bool(verdict.closed) else
+                                f"NOT closed ({n_bad}/{n_ops} violate on {sites} sites; "
+                                f"max residual {float(verdict.worst_residual):.1e} at "
+                                f"S{int(verdict.worst_op) + 1:02d})")])
     if not verbose:
         return lines
     header = (f"  {'op':<5} {'QE-TR':<6} {'used as':<9} {'R^-1':<32} "
@@ -643,18 +777,20 @@ def symmetry_lines(sym, *, centroids=None, tr_lines: Sequence[str] = (),
 
 
 def kpoint_lines(wfn, sym, *, extra: Mapping[str, Sequence] = {},
-                 verbose: bool = False) -> list[str]:
-    """The K POINTS block: grid summary and stored k points in crystal
+                 verbose: bool = False, show_grid_header: bool = True) -> list[str]:
+    """The K POINTS block: optional grid summary and stored k points in crystal
     coordinates (capped at 20 rows unless ``verbose=True``)."""
-    grid = tuple(int(v) for v in np.asarray(wfn.kgrid).reshape(-1)[:3])
-    shift = _clean(np.asarray(wfn.shift, dtype=np.float64).reshape(-1)[:3], K_DIGITS)
-    shift_text = ("unshifted" if not np.any(shift) else
-                  "shift (" + ", ".join(f"{v:.3f}" for v in shift) + ")")
-    n_full, n_red = int(sym.nk_tot), int(sym.nk_red)
-    head = f"{grid[0]} x {grid[1]} x {grid[2]}, {shift_text}: "
-    lines = kv_lines([("k grid", head + (
-        f"{n_full} k, all stored (no IBZ reduction)" if n_red == n_full
-        else f"{n_full} k in the BZ, {n_red} in the IBZ"))]) + [""]
+    lines: list[str] = []
+    if show_grid_header:
+        grid = tuple(int(v) for v in np.asarray(wfn.kgrid).reshape(-1)[:3])
+        shift = _clean(np.asarray(wfn.shift, dtype=np.float64).reshape(-1)[:3], 2)
+        shift_text = ("unshifted" if not np.any(shift) else
+                      "shift (" + ", ".join(f"{v:.2f}" for v in shift) + ")")
+        n_full, n_red = int(sym.nk_tot), int(sym.nk_red)
+        head = f"{grid[0]} x {grid[1]} x {grid[2]}, {shift_text} ("
+        lines = kv_lines([("k-point grid", head + (
+            f"{n_full} full BZ, all stored)" if n_red == n_full
+            else f"{n_full} full BZ, {n_red} IBZ)"))]) + [""]
     weights = np.asarray(wfn.kweights, dtype=np.float64)
     if float(np.sum(weights)) != 0.0:
         weights = weights / float(np.sum(weights))
@@ -742,29 +878,55 @@ def timing_lines(rows: Sequence[TimingRow], *, wall: float, compile: str | None 
     header = (f"  {'stage':<{width}}{'wall (s)':>11}{'fraction':>11}"
               + (f"{'device GB':>12}" if peaks else ""))
     lines = [header, underline(header)]
-    lines += [line(row.label, row.depth, row.seconds, row.device_gb) for row in rows]
+    for i, row in enumerate(rows):
+        prev_depth = rows[i - 1].depth if i > 0 else 0
+        next_depth = rows[i + 1].depth if i + 1 < len(rows) else 0
+        # Visually separate major stage groups so columns scan cleanly left-to-right.
+        if i > 0 and row.depth == 0 and (prev_depth > 0 or next_depth > 0):
+            lines.append("")
+        lines.append(line(row.label, row.depth, row.seconds, row.device_gb))
+    table_w = len(header) - 2
+    lines.append("  " + "-" * table_w)
     lines.append(f"  {'total run':<{width}}{float(wall):>11.2f}{100.0:>10.2f}%"
                  + (f"{max(peaks):>12.2f}" if peaks else ""))
+    summary_started = False
+    def _ensure_gap():
+        nonlocal summary_started
+        if not summary_started:
+            lines.append("")
+            summary_started = True
+
     if compile:
-        lines.append(f"  {compile}")
+        _ensure_gap()
+        lines += kv_lines([("JAX compile", compile)])
     for note in notes:
+        _ensure_gap()
         wrapped = wrap_value(note, first_col=4)
         lines += ["  " + wrapped[0]] + wrapped[1:]
-    over = f", max over {n_ranks} ranks" if n_ranks and n_ranks > 1 else ""
+    over = f"max over {n_ranks} ranks" if n_ranks and n_ranks > 1 else ""
     if budget_gb:
-        lines += kv_lines([("budget", f"{budget_gb:.2f} GB per device")])
+        _ensure_gap()
+        lines += kv_lines([("memory budget", f"{budget_gb:.2f} GB per device")])
     if device_peak is not None:
-        verdict = ("" if not budget_gb else
-                   " (within the budget)" if device_peak[0] <= budget_gb else
-                   " (OVER the budget)")
+        _ensure_gap()
+        parts = []
+        if over:
+            parts.append(over)
+        if budget_gb:
+            pct = 100.0 * device_peak[0] / budget_gb
+            parts.append(f"{pct:.0f}% of budget" if device_peak[0] <= budget_gb
+                         else f"{pct:.0f}% - OVER budget")
+        detail = f" ({'; '.join(parts)})" if parts else ""
         peak_val = wrap_value(
-            f"{device_peak[0]:.2f} GB in {device_peak[1]}{over}{verdict}",
+            f"{device_peak[0]:.2f} GB in {device_peak[1]}{detail}",
             first_col=LABEL + 2)
         lines += kv_lines([("device peak", peak_val[0])]) + peak_val[1:]
     if host_peak is not None:
+        _ensure_gap()
         high, low = host_peak
+        host_detail = f" (min {low:.2f} GB, max {high:.2f} GB)" if over else ""
         host_val = wrap_value(
-            f"{high:.2f} GB per rank{over}" + (f" (min {low:.2f} GB)" if over else ""),
+            f"{high:.2f} GB per rank{host_detail}",
             first_col=LABEL + 2)
         lines += kv_lines([("host peak", host_val[0])]) + host_val[1:]
     return lines
@@ -828,11 +990,21 @@ def flag_lines(rows: Sequence[tuple[str, str]]) -> list[str]:
 
 
 # ── outputs ──────────────────────────────────────────────────────────────────
+def _file_size_cell(path: str) -> str:
+    if not path or str(path) == "-":
+        return "-"
+    try:
+        if os.path.isfile(path):
+            return fmt_bytes(os.path.getsize(path))
+    except OSError:
+        pass
+    return "-"
+
+
 def output_file_lines(rows: Sequence[tuple[str, str, str]], *, directory: str,
                       next_step: str | None = None) -> list[str]:
-    """The files table: ``role / state / path``, inputs first, paths relative
-    to ``directory``, which the line above the table names (the one place the
-    log states the run directory).
+    """The files table: ``role / state / size / path``, inputs first, paths
+    relative to ``directory`` (the one place the log states the run directory).
 
     ``rows`` are ``(role, state, path)``.  A row whose state is in
     :data:`INPUT_STATES` is an input and prints before the outputs; the order is
@@ -840,12 +1012,20 @@ def output_file_lines(rows: Sequence[tuple[str, str, str]], *, directory: str,
     """
     ordered = sorted(rows, key=lambda row: row[1] not in INPUT_STATES)
     width = min(max([ROLE_MIN] + [len(str(role)) for role, _, _ in ordered]), ROLE_MAX)
-    state_width = max([11] + [len(str(state)) + 1 for _, state, _ in ordered])
-    lines = [f"  paths relative to {os.path.abspath(os.fspath(directory))}", ""]
-    lines += table_lines(
-        ("role", "state", "path"),
-        [(role, state, display_path(path, directory)) for role, state, path in ordered],
-        widths=(width, state_width, 0), align="lll")
+    state_width = max([9] + [len(str(state)) for _, state, _ in ordered])
+    sizes = [_file_size_cell(path) for _, _, path in ordered]
+    size_width = max([8] + [len(s) for s in sizes])
+    lines = [
+        f"  run directory: {os.path.abspath(os.fspath(directory))}",
+        "",
+        f"  {'role':<{width}}  {'state':<{state_width}}  {'size':>{size_width}}  path",
+        f"  {'-' * width}  {'-' * state_width}  {'-' * size_width}  ----",
+    ]
+    for (role, state, path), size in zip(ordered, sizes):
+        lines.append(
+            f"  {str(role):<{width}}  {str(state):<{state_width}}  "
+            f"{size:>{size_width}}  {display_path(path, directory)}".rstrip()
+        )
     if next_step:
         lines.append(f"  {'next':<{LABEL - 1}} {next_step}")
     return lines
@@ -864,6 +1044,8 @@ def closing_lines(driver: str, status: str, *, ended: datetime, wall_s: float,
 
 
 __all__ = [
+    "CARD_DETAIL_COL",
+    "CARD_INDENT",
     "GATE_RE",
     "INPUT_STATES",
     "KINDS",
@@ -880,34 +1062,38 @@ __all__ = [
     "device_memory_message",
     "devices_lines",
     "display_path",
+    "file_write_card",
     "fixed",
     "flag_lines",
-    "math_kernel_lines",
-    "memory_budget_message",
-    "underline",
-    "message_detail",
-    "message_from_exception",
-    "message_lines",
-    "message_repeat_lines",
-    "warning_count",
-    "warnings_summary_lines",
+    "fmt_bytes",
     "fmt_clock",
+    "fmt_count",
     "fmt_wall",
     "header_lines",
     "heading",
     "kpoint_lines",
     "kv_lines",
+    "math_kernel_lines",
+    "memory_budget_message",
+    "message_detail",
+    "message_from_exception",
+    "message_lines",
+    "message_repeat_lines",
+    "milestone_card",
     "output_file_lines",
+    "right_align",
     "settings_lines",
     "stage_banner",
     "stage_detail",
     "stage_result",
     "symmetry_lines",
+    "table_lines",
     "time_reversal_check",
     "time_reversal_lines",
     "timing_lines",
-    "right_align",
-    "table_lines",
     "title_lines",
+    "underline",
+    "warning_count",
+    "warnings_summary_lines",
     "wrap_value",
 ]

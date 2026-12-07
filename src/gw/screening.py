@@ -636,7 +636,7 @@ def compute_screening(
                 config.minimax_config, print_fn=print_fn,
                 with_odd_kernel=_tr_odd)
             if _tr_odd:
-                log.info(
+                log.debug(
                     f"  {_w}: measured time-reversal verdict is BROKEN — "
                     "χ₀(iω_p) is built with ORDERED particle-hole "
                     "orientations (TR-odd anti-Hermitian channel kept; "
@@ -648,7 +648,7 @@ def compute_screening(
                 quad, abs(req.omega_ry.real),
                 config.minimax_config, print_fn=print_fn)
             if _tr_odd:
-                log.info(
+                log.debug(
                     f"  {_w}: measured time-reversal verdict is BROKEN, "
                     "but a REAL-axis probe cannot carry the TR-odd "
                     "residue (W^c(z)^H = W^c(conj z) is Hermitian at real "

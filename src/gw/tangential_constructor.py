@@ -358,11 +358,21 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
         precompile_constructor_entry_ahead(
             mesh_xy, n=n, logical_n=logical_n, n_batch=len(rounds[0][0]),
             n_dense_fit=len(dense_fit), recipe=recipe, native_eigh=eig.native_fn)
+    from common.progress import LoopProgress
+    _n_rounds = len(rounds)
+    _q_tag = "q" if ordered else "IBZ q"
+    _tprog = LoopProgress(
+        max(1, 4 * _n_rounds),
+        title="tangential W pole fit",
+        item_name="phase",
+        max_updates=min(max(1, 4 * _n_rounds), 12),
+    ).start()
     # One read handle per bank for every round (RoundReader): the bank and
     # moments files are opened, and their datasets opened, once.
     with RoundReader(bank["path"], mesh_xy=mesh_xy) as bank_rounds, \
             RoundReader(moments["path"], mesh_xy=mesh_xy) as moment_rounds:
-        for ids, real, slots in rounds:
+        for _r_idx, (ids, real, slots) in enumerate(rounds):
+            _r_pfx = f"round {_r_idx + 1}/{_n_rounds} · " if _n_rounds > 1 else ""
             with phase("batch_admission"):
                 budget.batch_width = len(ids)
                 budget.retained_panels = retained_models()
@@ -407,6 +417,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                     column_extent=column_extent, logical_n=logical_n, ordered=ordered,
                     line_states=line_states)
                 del samples, line, line_states, qi
+            _tprog.step(note=f"{_r_pfx}direction selection")
             with phase("reduction_admission"):
                 infinity_counts = [int(v.shape[-1]) for v in round_infinity_values]
                 budget.retained_panels = retained_models()
@@ -562,6 +573,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                                                for value in round_retained.values()):
                         raise ValueError(f"GATE tangential_retained_moments: got: failed at q={q}; want: projected latent moment identity <=1e-10; why: corrected Ritz algebra")
                 reductions = own_extent_receipts(round_reduction, tables["own"][:real])
+            _tprog.step(note=f"{_r_pfx}Gram / Ritz reduction")
             with phase("coulomb"):
                 budget.batch_width = len(ids)
                 model_row = budget.plan(side, phase="model", sample_batch=len(held_ids))
@@ -623,6 +635,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                     room=lambda price: check_eigh_room(model_row, price),
                     all_live=all_rounds_full)
                 del inverse_sqrt, held, exact
+            _tprog.step(note=f"{_r_pfx}passivity + held checks")
             with phase("gates"):
                 for slot, q in enumerate(ids[:real]):
                     if not passive["passivity"][slot]:
@@ -732,6 +745,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                     del children, round_model, reductions
                     ledger.live_stages = upstream
                     budget.retained_panels = retained_models()
+                _tprog.step(note=f"{_r_pfx}ordered projection complete")
                 continue
             with phase("export_prepare"):
                 # The sorted model is an active prefix: keep the round's widest K, then restore to the face.
@@ -772,6 +786,15 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 del round_model, round_signed, qi, reductions, vectors
                 ledger.live_stages = upstream
                 budget.retained_panels = retained_models()
+            _tprog.step(note=(f"{nq} {_q_tag} complete" if _r_idx + 1 == _n_rounds
+                              else f"{_r_pfx}exported"))
+    _all_k = np.concatenate([np.asarray(c, dtype=np.int64).reshape(-1) for c in store_counts]) if store_counts else np.array([], dtype=np.int64)
+    _t_details = ()
+    if _all_k.size:
+        _k_lo, _k_hi = int(_all_k.min()), int(_all_k.max())
+        _k_span = str(_k_lo) if _k_lo == _k_hi else f"{_k_lo}-{_k_hi}"
+        _t_details = (("poles", f"{_k_span} per q on {nq} {_q_tag} (from {len(dense_fit)} frequency samples)"),)
+    _tprog.finish(details=_t_details)
     if common_tail:
         from gw.tangential_tail import reduce_tail_round, tail_reciprocity_round
         from gw.tangential_recipe import reciprocity_row_verdict, gate_receipt

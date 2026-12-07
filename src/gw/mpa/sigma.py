@@ -3103,8 +3103,8 @@ def _integrate_sigma_batches(
                     if _batch_rows(_row, _batch) is not None:
                         total_tau += len(np.asarray(_row.window.nodes.t))
         progress = LoopProgress(
-            max(1, total_tau), title="Sigma tau sweep",
-            item_name="tau node", max_updates=20)
+            max(1, total_tau), title="correlation Sigma_c tau sweep",
+            item_name="tau node", max_updates=10)
         progress.start()
     for lo, Omega, B, B_odd in batches:
         if not synthesis and getattr(meta, 'mu_basis', None) is not None:
@@ -3357,7 +3357,7 @@ def _integrate_sigma_batches(
         # Synthesis dispatches q sectors; elementwise MPA dispatches poles.
         # Every node runs inside its window's executable, so none is left
         # undispatched.
-        log.info(
+        log.debug(
             f"  MPA Sigma: {n_tau} tau dispatches in {n_sweeps} sweeps "
             f"({n_poles} {'q sectors' if synthesis else 'poles'}, batches of {batch_size}); "
             f"0 undispatched logical tau; "
@@ -3366,7 +3366,7 @@ def _integrate_sigma_batches(
         if max_b or max_d:
             ratio = max_d / max_b if max_b else np.inf
             state = "D=0 twin" if odd_residue_off else "enabled"
-            log.info(
+            log.debug(
                 f"  MPA odd Sigma: measured-broken-TR ordered residues; {state}; "
                 f"max|D|/max|B|={ratio:.12e}")
         return SigmaOmegaResult(
@@ -4112,7 +4112,7 @@ def compute_sigma_c_mpa_omega_grid(
         # cold fits took ~180 s of a 194 s "Sigma" stage while the tau
         # sweep took 6 s (2026-09-03, runs/DEV/122), and the table
         # could not tell them apart.
-        with timing.section("sigma.rule_plan"):
+        with timing.section("sigma.rule_plan") as _sec_rp:
             plan, geometry = plan_sigma_windows(
                 summaries, branches, omega_grid_ry,
                 regularization_width_ry,
@@ -4130,7 +4130,12 @@ def compute_sigma_c_mpa_omega_grid(
                 support_window_ry=support_window_ry, support_top_ev=support_top_ev)
         quadrature_log.record_sigma_plan(geometry)
         from gw.production_report import log_sigma_rules
-        log_sigma_rules(geometry, omega_grid_ry=omega_grid_ry)
+        log_sigma_rules(
+            geometry,
+            omega_grid_ry=omega_grid_ry,
+            efermi_ev=float(efermi_ry) * RYD_TO_EV,
+            elapsed_s=_sec_rp.elapsed,
+        )
         log.debug(
             f"  MPA windows [box]: "
             f"eta={geometry['eta_ry'] * RYD_TO_EV:.4f} eV, "

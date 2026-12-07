@@ -17,7 +17,7 @@ from common import log
 from common import report_blocks as blocks
 from common.production_report import ProductionReport
 
-_BAR = re.compile(r"^\[ \d\d:\d\d:\d\d \| [\u2588\u2591]{10} \| +\d+% \] ")
+_BAR = re.compile(r"^\s+\[ \d\d:\d\d:\d\d \| [\u2588\u2591]{10} \| +\d+% \] ")
 
 
 def test_session_routes_warnings_progress_and_stage_lines(tmp_path):
@@ -57,24 +57,29 @@ def test_session_routes_warnings_progress_and_stage_lines(tmp_path):
     finally:
         sys.stdout = saved_stdout
         uninstall()
-    # Real warnings reach the main log; plumbing noise and [stage ...] [EXC] traces do not.
-    assert got == [("msg", "RuntimeWarning: GATE g: words", logging.WARNING)]
-    # Live progress bars, heartbeats, [EXC] stage traces, and plain INFO stream on the rank console.
+    # Real warnings and framed progress cards reach the main log; plumbing noise
+    # and [stage ...] [EXC] traces stay off .out in default mode.
+    assert ("msg", "RuntimeWarning: GATE g: words", logging.WARNING) in got
+    detail_texts = [t for k, t in [(x[0], x[1]) for x in got] if k == "detail"]
+    assert re.match(r"^  \[\d\d:\d\d:\d\d\] Starting probe \(2 steps\)$", detail_texts[0])
+    assert all(_BAR.match(line) for line in detail_texts[1:3])
+    assert detail_texts[2].endswith("step 2 / 2 \u00b7 ETA 0 s")
+    assert re.match(r"^  \[\d\d:\d\d:\d\d\] Completed probe\s+\d+\.\d s$", detail_texts[3])
+    assert len(detail_texts[3]) == blocks.WIDTH
+    assert not any("still running" in t or "[EXC]" in t for t in detail_texts)
+    # Heartbeats, [EXC] stage traces, and plain INFO stream on the rank console.
     out_lines = console.getvalue().splitlines()
-    assert re.match(r"^Started probe at \d\d:\d\d:\d\d\.$", out_lines[0])
-    assert all(_BAR.match(line) for line in out_lines[1:3])
-    assert out_lines[2].endswith("step 2 / 2 \u00b7 ETA 0 s")
-    assert re.match(r"^Finished probe at \d\d:\d\d:\d\d\.  Elapsed: \d+ s\.$", out_lines[3])
-    assert ".. still running, 60 s" in out_lines[4]
+    assert ".. still running, 60 s" in out_lines[0]
     assert re.search(r"\]   <- bad substep  \d+\.\d s  \[EXC\] ValueError: GATE probe_gate: "
-                     r"refused$", out_lines[5])
+                     r"refused$", out_lines[1])
     assert not any("inner substep" in text or "outer" in text for text in out_lines)
-    assert out_lines[6] == "rank-log line"
+    assert out_lines[2] == "rank-log line"
     assert warnings.formatwarning is saved_format
     assert log._FALLBACK in logging.getLogger("lorrax").handlers
     assert logging.getLogger("lorrax").propagate
 
-    # Verbose mode routes progress bars, heartbeats, [EXC] traces, and demoted noise to the main log.
+    # Verbose mode routes heartbeats, [EXC] traces, and demoted noise to the main log;
+    # single-step LoopProgress suppresses the 1/1 bar and emits only Completed.
     got_v, console_v = [], io.StringIO()
     uninstall_v = log.install_session(
         rank=0, debug=True, stream=console_v,
@@ -96,7 +101,8 @@ def test_session_routes_warnings_progress_and_stage_lines(tmp_path):
     finally:
         uninstall_v()
     assert any(k == "debug" and "donated buffers" in t for k, t in got_v)
-    assert any(k == "detail" and _BAR.match(t) for k, t in got_v)
+    assert not any(k == "detail" and _BAR.match(t) for k, t in got_v)
+    assert any(k == "detail" and "Completed probe" in t for k, t in got_v)
     assert any(k == "detail" and ".. still running, 60 s" in t for k, t in got_v)
     assert any(k == "detail" and "[EXC] ValueError: GATE probe-gate: refused" in t
                for k, t in got_v)
@@ -104,8 +110,9 @@ def test_session_routes_warnings_progress_and_stage_lines(tmp_path):
 
 
 def test_a_run_session_shows_progress_and_banners_in_its_main_log(tmp_path, capsys):
-    """A driver's session: stage banners and warnings go to the main log;
-    progress bars and heartbeats stay on live stdout without littering .out."""
+    """A driver's session: stage banners, framed multi-step progress bars, and
+    warnings go to the main log; 1/1 bars are suppressed and heartbeats stay on
+    live stdout without littering .out."""
     from common import timing
     from common.progress import LoopProgress
     from runtime.run_session import RunSession
@@ -114,9 +121,13 @@ def test_a_run_session_shows_progress_and_banners_in_its_main_log(tmp_path, caps
     with RunSession(runtime, "probe", ProductionReport, str(out), stages=(),
                     driver="probe") as run:
         with timing.manual_stage(1, 1, "Solve", name="probe.solve") as st:
-            with LoopProgress(1, run.report.legacy_print, title="solve",
-                              enabled=True) as bar:
+            with LoopProgress(2, run.report.legacy_print, title="solve",
+                              item_name="iter", enabled=True) as bar:
                 bar.step()
+                bar.step()
+            with LoopProgress(1, run.report.legacy_print, title="single",
+                              enabled=True) as single_bar:
+                single_bar.step()
             timing._say_stage(timing.heartbeat_line(None, 60.0), heartbeat=True)
             st.result("converged")
         lg = log.get_logger("probe")
@@ -126,9 +137,12 @@ def test_a_run_session_shows_progress_and_banners_in_its_main_log(tmp_path, caps
         print("incidental chatter")         # still swapped away in production
         run.complete()
     text = out.read_text().splitlines()
-    assert any(line.startswith("[1/1] Solve") for line in text)
-    assert any("=> converged" in line for line in text)
-    assert not any(_BAR.match(line) or "still running" in line for line in text)
+    assert any(line.startswith("[1/1] Solve") and len(line) == blocks.WIDTH for line in text)
+    assert any("=> converged" in line and len(line) == blocks.WIDTH for line in text)
+    assert any("Starting solve (2 iters)" in line for line in text)
+    assert any(_BAR.match(line) and "iter 2 / 2" in line for line in text)
+    assert any("Completed single" in line for line in text)
+    assert not any("1 / 1" in line or "still running" in line for line in text)
     assert any(line.startswith("WARNING  the probe is short") and line.endswith("[probe_short]")
                for line in text)
     assert any(line.startswith("  WARNING [probe_short]") for line in text)
@@ -234,3 +248,183 @@ def test_gw_report_default_concise_and_verbose_detailed(tmp_path):
         logger.removeHandler(h)
     assert records and all(r.levelno == logging.DEBUG for r in records)
     assert cplus.rank_text(cplus.take_rank()) == "150-152 of 200 kept per q (rcond 1e-08)"
+
+
+def test_gw_report_redesign_contracts(tmp_path):
+    """Verify uniform 92-col width, <size> · <time> consistency, QE-style intro
+    ordering, physical BAND WINDOWS + 5 meV rule, real-time/imaginary-time
+    quadrature table, clean RESULTS without (ik, band), and warning classification."""
+    import h5py
+    from common.production_report import _legacy_message
+    from gw.gw_config import LorraxConfig
+    from gw.production_report import (
+        GWProductionReport,
+        h5_input_cells,
+        sigma_rule_detail_lines,
+    )
+
+    # 1. Unified <size/memory> · <time> order and exact col-92 right-alignment.
+    sr_line = blocks.stage_result("ISDF basis and V(q) ready", wall_s=84.7, device_gb=14.42)
+    assert len(sr_line) == blocks.WIDTH
+    assert sr_line.endswith("14.42 GB \u00b7 84.7 s")
+
+    sample_file = tmp_path / "zeta_q.h5"
+    sample_file.write_bytes(b"x" * 2048)
+    fw_lines = blocks.file_write_card(
+        "zeta_q.h5", str(sample_file), size_bytes=20_510_000_000, elapsed_s=3.2,
+        dims="n_q = 10, n_mu = 4512, n_gvec = 28412", clock="01:29:40",
+    )
+    assert len(fw_lines[0]) == blocks.WIDTH
+    assert fw_lines[0].endswith("20.51 GB \u00b7 3.2 s")
+    assert any("written to" in ln and str(sample_file) in ln for ln in fw_lines[1:])
+    assert any("dimensions" in ln and "n_gvec = 28412" in ln for ln in fw_lines[1:])
+
+    ms_lines = blocks.milestone_card(
+        "Computed valence density and Hartree potential",
+        elapsed_s=2.8,
+        details=(("valence charge", "178.00 e (rel err 1.6e-16)"),
+                 ("Hartree energy", "11382.42 Ry (2D slab truncation)")),
+        clock="01:33:14",
+    )
+    assert len(ms_lines[0]) == blocks.WIDTH
+    assert ms_lines[0].endswith("2.8 s")
+    assert all(len(ln) <= blocks.WIDTH for ln in ms_lines)
+
+    # 2. HDF5 auxiliary file metadata: dipole.h5 reads dipole_cart, parallel_transport.h5 reads links.
+    dip = tmp_path / "dipole.h5"
+    with h5py.File(dip, "w") as f:
+        f.attrs["prov_nspinor"] = 2
+        f.create_dataset("band_energies", data=np.zeros((64, 1212)))
+        ds = f.create_dataset("dipole_cart", data=np.zeros((3, 10, 1212, 1212), dtype=np.uint8))
+        ds.attrs["k_storage"] = "ibz"
+    assert h5_input_cells(str(dip), "dipole", grid=(8, 8, 1)) == (
+        "[1:1212]", "10 IBZ (wedge)", "ok (WFN match)",
+    )
+    pt = tmp_path / "parallel_transport.h5"
+    with h5py.File(pt, "w") as f:
+        f.create_dataset("band_start", data=np.int64(0))
+        f.create_dataset("band_stop", data=np.int64(330))
+        ds = f.create_dataset("links", data=np.zeros((10, 4, 4, 4), dtype=np.uint8))
+        ds.attrs["k_storage"] = "ibz_source_edges"
+    assert h5_input_cells(str(pt), "parallel_transport", grid=(8, 8, 1)) == (
+        "[1:330]", "10 IBZ (links)", "ok (WFN match)",
+    )
+
+    # 3. Quadrature table: real-time / imaginary-time, eta, <= 92 cols at col 13.
+    geom = {
+        "eta_ry": 0.25 / 13.605693,
+        "eps": 1e-4,
+        "n_windows": 2,
+        "distinct_tau_count": 171,
+        "branches": [{
+            "windows": [
+                {"name": "\u03c9\u2265E_F cond:resonant", "kind": "crossing",
+                 "box_ry": [-115.25 * 0.25 / 13.605693, 52.29 * 0.25 / 13.605693],
+                 "eta_ry": 0.25 / 13.605693, "node_count": 164,
+                 "sup_error": 8e-5, "eps": 1e-4, "kappa_max": 12.0, "rule_source": "built"},
+                {"name": "\u03c9\u2265E_F cond:state_tail", "kind": "sign_definite_negative",
+                 "box_ry": [-225.75 * 0.25 / 13.605693, -4.23 * 0.25 / 13.605693],
+                 "eta_ry": 0.25 / 13.605693, "node_count": 7,
+                 "sup_error": 5e-5, "eps": 1e-4, "kappa_max": 3.0, "rule_source": "built"},
+            ]
+        }],
+    }
+    _head, q_rows = sigma_rule_detail_lines(geom, energies_ev=(-175.21, 13.86), verbose=False)
+    assert any("real-time" in r for r in q_rows)
+    assert any("imaginary-time" in r for r in q_rows)
+    assert any("< 1e-4 rel" in r for r in q_rows)
+    assert all(blocks.CARD_DETAIL_COL + len(r) <= blocks.WIDTH for r in q_rows)
+
+    # 4. Warning classification: dual-leg centroid_window_short & implied_vxc_out_of_range.
+    m_cent, q_cent = _legacy_message(
+        "WARNING: centroid file /a/centroids_frac_4500.txt: selection window "
+        "left=(0, 208) ends below the zeta left leg's top 330; right=(0, 657) "
+        "ends below the zeta right leg's top 1212. The zeta fit still trains on "
+        "left=(0, 330) x right=(0, 1212); for best placement regenerate the "
+        "centroids with centroid.kmeans_cli -i <deck>."
+    )
+    assert not q_cent and m_cent.id == "centroid_window_short"
+    assert "protected [1:208]" in m_cent.found[1] and "summed [1:657]" in m_cent.found[1]
+
+    m_vxc, q_vxc = _legacy_message(
+        "*** LORRAX SANITY FAILURE: H0 = kin_ion + V_H[exact, live G-space] is UNPHYSICAL — "
+        "2 of 3300 (k,n) have an implied Vxc outside [-50, 2] eV "
+        "(worst: k=0 n=257, Vxc=-64.009 eV).  eqp0/eqp1/eqp_g0w0 are NOT trustworthy."
+    )
+    assert not q_vxc and m_vxc.id == "implied_vxc_out_of_range"
+    assert "ik = 1, band 258" in m_vxc.found[1]
+
+    # 5. Full report narrative order, shifted k-grid (2 decimals), clean RESULTS, 5 meV rule.
+    deck = tmp_path / "gw.in"
+    deck.write_text("[cohsex]\nsys_dim = 2\ncompute_mode = tangential\nqp_solver = one_shot_dft\n"
+                    "head_correction = full\nnumber_bands = 100\nnval = 20\nncond = 10\n"
+                    "linalg = auto\n")
+    cfg = LorraxConfig.from_input_file(str(deck), resolve_hardware=False,
+                                       runtime_platform="CUDA", print_fn=lambda *a: None)
+    ns = types.SimpleNamespace
+    runtime = ns(process_index=0, process_count=16, facts={
+        "process_count": 16, "n_nodes": 4, "n_devices": 16, "n_local_devices": 1,
+        "device_kind": "NVIDIA A100-SXM4-40GB", "backend": "gpu", "ffi_platform": "CUDA",
+        "mesh_shape": (4, 4),
+        "device_memory": {"total": 42.4e9, "reservation": 35e9, "headroom": 7.4e9,
+                          "budget": 31.47e9, "outside_max": 0.5e9},
+        "threads": {"affinity": 32, "physical_cores": 16,
+                    "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"},
+    })
+    sym = ns(Rinv_grid=np.array([np.eye(3, dtype=np.int32), -np.eye(3, dtype=np.int32)]),
+             translations=np.zeros((2, 3)), active_symmetry_rows=np.arange(2, dtype=np.int32),
+             trs_allowed=False, nk_tot=8, nk_red=4, q_irr_full_idx=np.arange(4),
+             qe_symmetry_binding=ns(antiunitary=np.array([False, True])),
+             qe_operation_antiunitary=np.array([False, True]))
+    e_wfn = np.tile(np.linspace(-20.0, 20.0, 100) / 13.605693, (4, 1))
+    e_wfn[:, 19] = -0.5 / 13.605693
+    e_wfn[:, 20] = +0.5 / 13.605693
+    trs_ref = ns(method="occupied-density-subspace", trs_basis="qe", trs_holds=False,
+                 conclusive=True, trs_coverage=1.0, subspace_residual=0.2,
+                 evidence_counts=(("broken", 1),))
+    wfn = ns(kgrid=(2, 2, 2), shift=(0.5, 0.5, 0.5), kpoints=np.zeros((4, 3)),
+             kweights=np.full(4, 0.25), energies=e_wfn, nspinor=2, nspin=1,
+             backend="wfn_loader", fft_grid=(24, 24, 24), num_electrons=20.0,
+             ngkmax=1000, trs_reference=trs_ref, density_symmetry=None,
+             atomic_numbers=[24, 24, 53, 53, 53, 53, 53, 53])
+    centroids = ns(n_rmu=200, orbit_closed=True,
+                   closure=ns(n_sym=2, n_violating=0, n_centroids=200, closed=True,
+                              worst_residual=0.0, worst_op=0))
+    bs = ns(b0=0, b1=0, b2=20, b3=30, b4=100, b4_logical=100, b4_chi=100, b4_sigma=100)
+    meta = ns(nk_tot=8, b_id_4_chi_user=100, n_rmu=200, n_rmu_padded=208, nspinor=2)
+    out = tmp_path / "redesign.out"
+    rep = GWProductionReport(str(out), runtime=runtime, debug=False, stdout=lambda *a, **k: None)
+    rep.begin(input_file=str(deck))
+    rep.devices(config=cfg)
+    rep.settings_block(config=cfg, n_mu=200, n_q_irr=4, processes=16,
+                       tensors_file=str(tmp_path / "tmp/isdf_tensors_200.h5"))
+    rep.wavefunctions(config=cfg, wfn=wfn, sym=sym, band_slices=bs, material_class="insulator")
+    rep.sampling(wfn=wfn, sym=sym, centroids=centroids,
+                 consequence="MPA chi0: ordered", show_grid_header=False)
+    rep.bands(config=cfg, wfn=wfn, band_slices=bs, zeta_ranges=((0, 30), (0, 100)),
+              centroids=centroids, meta=meta, material_class="insulator")
+    rep.auxiliary_files(config=cfg, wfn=wfn, sym=sym, centroids=centroids,
+                        zeta_ranges=((0, 30), (0, 100)))
+    rep.results(band_slices=bs, e_dft_ry=e_wfn[:, :30],
+                e_qp_ry=e_wfn[:, :30] + np.where(np.arange(30) >= 20, 0.1, 0.0),
+                config=cfg, sym=sym, wfn=wfn)
+    rep.finish(wall=10.0)
+    txt = out.read_text()
+    assert "RESOURCES" in txt and "CPU threads" in txt and "  mesh " not in txt
+    assert "MPA sampling" not in txt
+    assert txt.index("ELECTRONIC STRUCTURE") < txt.index("AUXILIARY INPUT FILES")
+    assert "shift (0.50, 0.50, 0.50)" in txt
+    assert "  bands            100\n" in txt
+    assert "non-collinear two-component" in txt
+    assert "  magnetic         yes\n" in txt
+    assert "  electrons        20\n" in txt
+    assert "insulator (DFT gap 1.000 eV)" in txt
+    assert "  time reversal    broken (magnetic)\n" in txt
+    assert "centroid orbit" not in txt and "not a symmetry alone" not in txt
+    assert "[1:30] x [1:100]" in txt and "protected x summed" in txt and "5 meV rule ~" in txt
+    assert "VBM (ik, band)" not in txt and "d_gap (eV)" in txt and "gap character" in txt
+    for ln in txt.splitlines():
+        if set(ln) == {"-"}:
+            assert len(ln) == blocks.WIDTH
+        if str(tmp_path) not in ln:
+            assert len(ln) <= blocks.WIDTH

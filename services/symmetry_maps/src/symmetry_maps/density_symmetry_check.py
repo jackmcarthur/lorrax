@@ -49,7 +49,6 @@ import itertools
 import json
 import logging
 import os
-import sys
 import time
 import warnings
 from dataclasses import dataclass, field
@@ -1083,12 +1082,11 @@ def _enforce_policy(
     if not announce:
         return
     if _is_reporting_process():
-        _LOG.info(report.summary() + note)
+        _LOG.debug(report.summary() + note)
     if not report.ok:
         detail = "\n  ".join(report.messages)
         text = (f"WFN two-component TRS check FAILED for {report.path}:\n  "
                 f"{detail}")
-        print(f"\n*** {text}\n", file=sys.stderr, flush=True)
         warnings.warn(text, RuntimeWarning)
 
 

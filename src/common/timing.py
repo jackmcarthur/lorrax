@@ -798,10 +798,10 @@ def stage_banner(index: int, total: int, title: str, clock: str) -> str:
 
 def stage_result(text: str, *, wall_s: float, device_gb: float | None = None) -> str:
 	"""A manual stage's closing line: ``=> text`` at the row indent, then
-	``<wall> · <device peak> GB`` ending at column 92; the wall alone when no
+	``<device peak> GB · <wall>`` ending at column 92; the wall alone when no
 	device peak was measured."""
-	right = fmt_wall(wall_s) + (f" · {float(device_gb):.2f} GB"
-	                           if device_gb is not None else "")
+	right = ((f"{float(device_gb):.2f} GB · " if device_gb is not None else "")
+	         + fmt_wall(wall_s))
 	return _right_align(" " * STAGE_INDENT + "=> " + str(text), right)
 
 

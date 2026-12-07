@@ -1589,14 +1589,36 @@ def plan_sigma_windows(
     started = time.perf_counter()
     past = ([] if support_window_ry is None else
             support_reads_past(omega_ry, omega_group, support_window_ry))
-    for item in past:
-        where = "near grid" if item["group"] < 0 else f"coarse window {item['group']}"
-        log.warning(f"  WARNING Sigma reads past the W line support: {where} samples "
-                 f"[{item['samples_ev'][0]:+.3f}, {item['samples_ev'][1]:+.3f}] eV, line sites "
-                 f"placed for reads [{support_window_ry[0] * RYD_TO_EV:+.3f}, "
-                 f"{support_window_ry[1] * RYD_TO_EV:+.3f}] eV (top site "
-                 f"{float(support_top_ev or float('nan')):.3f} eV); W there is the "
-                 "model's extrapolation")
+    near_past = [item for item in past if item["group"] < 0]
+    coarse_past = [item for item in past if item["group"] >= 0]
+    for item in near_past:
+        log.warning(
+            f"  WARNING Sigma reads past the W line support: near grid samples "
+            f"[{item['samples_ev'][0]:+.3f}, {item['samples_ev'][1]:+.3f}] eV, line sites "
+            f"placed for reads [{support_window_ry[0] * RYD_TO_EV:+.3f}, "
+            f"{support_window_ry[1] * RYD_TO_EV:+.3f}] eV (top site "
+            f"{float(support_top_ev or float('nan')):.3f} eV); W there is the "
+            "model's extrapolation"
+        )
+    if coarse_past:
+        from common.log import message
+        c_lo = min(float(item["samples_ev"][0]) for item in coarse_past)
+        c_hi = max(float(item["samples_ev"][1]) for item in coarse_past)
+        s_lo = float(support_window_ry[0]) * RYD_TO_EV
+        s_hi = float(support_window_ry[1]) * RYD_TO_EV
+        n_c = len(coarse_past)
+        log.warning(
+            f"{n_c} coarse semicore window{'' if n_c == 1 else 's'} "
+            f"({c_lo:+.1f} .. {c_hi:+.1f} eV) extrapolate W below active line support",
+            extra=message(
+                "semicore_extrap",
+                kind="NOTE",
+                lines=(
+                    f"active W line support covers {s_lo:+.1f} .. {s_hi:+.1f} eV; "
+                    "deep semicore states evaluate W by analytic pole extrapolation",
+                ),
+            ),
+        )
     eta, tolerance = float(eta_ry), float(eps)
     edge = float(edge_factor)
     if not np.isfinite(eta) or eta <= 0.0:

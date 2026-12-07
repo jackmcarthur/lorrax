@@ -145,18 +145,25 @@ def test_gw_timing_table_default_clean_physics_vs_verbose_breakdown(tmp_path):
 
     # Default TIMING: crisp physics stages only, zero internal sub-timer jargon.
     for expected in (
-        "  setup ", "  ISDF basis and Coulomb metric ", "    zeta ", "    V(q) ",
+        "  setup ", "  ISDF basis and bare Coulomb ", "    zeta fit ",
+        "    bare Coulomb V(q) ", "    wavefunctions + I/O ",
         "  Screening ", "    Dyson / W ", "    tangential model ", "    head / wing ",
-        "  Self-energy ", "  QP eigensolve ", "  total run ",
-        "35.00 GB in Self-energy",
+        "  Self-energy ", "    quadrature rules ", "    correlation (tau sweep) ",
+        "  QP eigensolve + output ", "  total run ",
+        "35.00 GB in correlation (tau sweep)",
     ):
         assert expected in default_txt, f"missing {expected!r} in:\n{default_txt}"
+    # Uniform 92-col heading rule and blank-line group separation.
+    default_lines = default_txt.splitlines()
+    assert "-" * blocks.WIDTH in default_lines
+    assert "" in default_lines[default_lines.index("  setup                                      3.00      3.00%        1.00"):
+                               default_lines.index("  total run                                100.00    100.00%       35.00")]
     for plumbing in (
         "spole bank_setup", "spole other", "bank other", "spole constructor",
         "Sigma census", "Sigma rule plan", "runtime bring-up", "other driver work",
     ):
         assert plumbing not in default_txt
-    assert all(len(ln) <= blocks.WIDTH for ln in default_txt.splitlines())
+    assert all(len(ln) <= blocks.WIDTH for ln in default_lines)
 
     # Verbose TIMING: retains full developer sub-timers.
     for detailed in ("spole bank_setup", "bank dispatch.sample_dyson", "bank other",

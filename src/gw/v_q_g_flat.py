@@ -1215,8 +1215,12 @@ def _compute_V_q_g_flat_tiles(
         memory.book(memory.priced(check.price, f"V(q) q-tile kernel {q_tile} (compiled) + its ζ "
                                   "tiles", increment=True))
         import time as _t
+        from common.progress import LoopProgress
         _read_total = 0.0
         _kernel_total = 0.0
+        _vprog = LoopProgress(
+            n_tiles, title="bare Coulomb V(q) contraction", item_name="q-tile",
+            max_updates=min(n_tiles, 10)).start()
         for t in range(n_tiles):
             q0 = t * q_tile
             qn = min(q_tile, n_q_ibz - q0)
@@ -1254,11 +1258,13 @@ def _compute_V_q_g_flat_tiles(
                 del z_L, z_R, v_tile
             _kernel_total += _t.perf_counter() - _t1
             del zt
+            _vprog.step()
             if verbose and jax.process_index() == 0:
                 log.debug(f"    [{label}] q-tile {t + 1}/{n_tiles} "
                       f"(q {q0}..{q0 + qn - 1}): read={_t1 - _t0:.2f}s "
                       f"kernel={_t.perf_counter() - _t1:.2f}s "
                       f"({(_t.perf_counter() - _t1) / qn:.3f}s/q)")
+        _vprog.finish()
         del compiled_q_tiles
         if verbose and jax.process_index() == 0:
             log.debug(f"    [{label}] {n_q_ibz} IBZ q in {n_tiles} tile(s): "

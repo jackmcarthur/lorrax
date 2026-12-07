@@ -757,8 +757,8 @@ def finalize_dynamic_sigma(
             band_axis=sigma_band_axis,
             out_of_grid=config.sigma.out_of_grid,
         )
-        log.info(f"  QSGW: {int(qsgw_diag['n_clipped'])} clipped "
-                 f"({100*qsgw_diag['frac_clipped']:.1f}%)")
+        log.debug(f"  QSGW: {int(qsgw_diag['n_clipped'])} clipped "
+                  f"({100*qsgw_diag['frac_clipped']:.1f}%)")
 
         sigma_lorentz = None
         if sigma_lorentz_static_skij_ry is not None:
@@ -1348,6 +1348,18 @@ def _static_sigma_channels(
         else:
             sig_x = sigma_x_result
         sig_sx = sig_coh = None
+        if Gij is None:
+            from common.production_report import emit_milestone
+            _sx_shape = tuple(int(d) for d in np.shape(sig_x))
+            _nb_s = int(getattr(meta, "nb_sigma", _sx_shape[-1] if _sx_shape else 0))
+            _nk_s = _sx_shape[0] if _sx_shape else int(getattr(meta, "nk_tot", 0))
+            emit_milestone(
+                "Computed bare exchange Sigma_x",
+                elapsed_s=sec.elapsed,
+                details=(
+                    ("matrix", f"{_nb_s} x {_nb_s} bands on {_nk_s} k"),
+                ),
+            )
     return W_static, sig_x, sig_sx, sig_coh, sigma_lorentz, photon_head_sigma_diag, photon_head_sigma_basis
 
 
@@ -1364,6 +1376,27 @@ def _sigma_hartree_fields(
                 config, meta, band_slices, mesh_xy,
                 wfn=wfn, sym=sym)
             sec.watch(sig_h, h_transverse)
+        if hartree_basis_rotation is None:
+            from common.production_report import emit_milestone
+            from .hartree import take_last_hartree_stats
+            _hstats = take_last_hartree_stats()
+            _hdetails: list[tuple[str, str]] = []
+            if _hstats:
+                _chg = f"{_hstats['charge']:.2f} e"
+                if _hstats.get("rel_err") is not None:
+                    _chg += f" (rel err {_hstats['rel_err']:.1e})"
+                _hdetails.append(("valence charge", _chg))
+                _coul = ("2D slab truncation" if _hstats.get("truncation_2d")
+                         else "3D periodic")
+                _hdetails.append((
+                    "Hartree energy",
+                    f"{_hstats['hartree_energy_ry']:.2f} Ry ({_coul})",
+                ))
+            emit_milestone(
+                "Computed valence density and Hartree potential",
+                elapsed_s=sec.elapsed,
+                details=_hdetails,
+            )
         if sig_h.dtype != sig_x.dtype:
             sig_h = jnp.asarray(sig_h, dtype=sig_x.dtype)
         if hartree_basis_rotation is not None:
@@ -1447,9 +1480,9 @@ def _compute_mpa_sigma(
     head = None
     if head_fit_path is None:
         if sector_handle.get("direct_photon_head") == "first_order_cc_ct_tc_tt":
-            log.info("  tangential photon Γ: first-order direct CC/CT/TC/TT included in sector poles")
+            log.debug("  tangential photon Γ: first-order direct CC/CT/TC/TT included in sector poles")
         else:
-            log.info("  tangential scalar head: OFF by explicit head_correction policy")
+            log.debug("  tangential scalar head: OFF by explicit head_correction policy")
     else:
         head = (head_fit_path if isinstance(head_fit_path, dict) else
                 _bundle_reader.read_head_fit_collective(

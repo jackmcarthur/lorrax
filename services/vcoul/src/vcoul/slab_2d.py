@@ -57,7 +57,7 @@ def _announce_q0_rule(line: str) -> None:
     if line in _Q0_RULE_ANNOUNCED:
         return
     _Q0_RULE_ANNOUNCED.add(line)
-    _LOG.info(line)
+    _LOG.debug(line)
 
 
 class Slab2D:

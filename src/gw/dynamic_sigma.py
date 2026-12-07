@@ -348,7 +348,7 @@ def eval_sigma_c_at_dft_energies(
     else:
         provenance = (OMEGA_REFERENCE_MIDGAP if efermi_ry is None
                       else OMEGA_REFERENCE_FIXED_N_MU)
-    log.info(
+    log.debug(
         f"  omega reference = {efermi_dft_ev:.6f} eV "
         f"({provenance}; VBM={vbm_ev:.6f}, CBM={cbm_ev:.6f})"
     )
@@ -381,10 +381,10 @@ def eval_sigma_c_at_dft_energies(
                              np.where(covered, omega_dft_rel_ev, 0.0),
                              what="Sigma_c at E_DFT")
         if n_uncovered:
-            log.info(f"  omega coverage [Sigma_c at E_DFT (eqp0/eqp1)]: {n_uncovered} of "
-                     f"{omega_dft_rel_ev.size} ({100.0 * frac_uncovered:.1f}%) evaluation "
-                     f"energies outside [{float(grid_ev[0]):.3f}, {float(grid_ev[-1]):.3f}] "
-                     "use Sigma(omega=0).")
+            log.debug(f"  omega coverage [Sigma_c at E_DFT (eqp0/eqp1)]: {n_uncovered} of "
+                      f"{omega_dft_rel_ev.size} ({100.0 * frac_uncovered:.1f}%) evaluation "
+                      f"energies outside [{float(grid_ev[0]):.3f}, {float(grid_ev[-1]):.3f}] "
+                      "use Sigma(omega=0).")
         sigma_c_at_dft_ev = sigma_c.diagonal("dft0", band_axis) * RYD_TO_EV
 
     return (
@@ -506,8 +506,23 @@ def write_sigma_omega(
     the default and every non-extrapolating run — writes exactly the file
     that was written before the feature existed.
     """
+    import time as _time
+    _t_sig_w = _time.perf_counter()
     from file_io import write_sigma_omega_h5
     from .ppm_windows import sigma_regularization_for_config
+
+    def _emit_sigma_written(kind_note: str):
+        from common.production_report import emit_file_written
+        nk_w = (int(kpoints.shape[0]) if kpoints is not None
+                else int(np.shape(sig_x)[0]))
+        nb_w = int(band_axis.logical) if band_axis is not None else int(np.shape(sig_x)[-1])
+        k_tag = "IBZ k" if (sym is not None and nk_w < int(sym.nk_tot)) else "k"
+        emit_file_written(
+            os.path.basename(out_path),
+            os.path.abspath(out_path),
+            elapsed_s=_time.perf_counter() - _t_sig_w,
+            dims=f"{nk_w} {k_tag}, {nb_w} x {nb_w} bands ({kind_note})",
+        )
 
     if v_h_scalar is None:
         if h_transverse is not None:
@@ -596,6 +611,7 @@ def write_sigma_omega(
                 band_axis=band_axis,
                 print_fn=print_fn,
             )
+            _emit_sigma_written(f"{int(np.size(config.omega_grid_ev))} omega grid")
             return out_path
 
         write_sigma_omega_h5(
@@ -621,6 +637,7 @@ def write_sigma_omega(
             band_axis=band_axis,
             print_fn=print_fn,
         )
+        _emit_sigma_written(f"{int(np.size(config.omega_grid_ev))} omega grid")
         return out_path
 
     # The pair in place of an omega cube, and the eqp diagonals the file's
@@ -679,6 +696,7 @@ def write_sigma_omega(
         on_shell=on_shell,
         print_fn=print_fn,
     )
+    _emit_sigma_written("on-shell")
     return out_path
 
 

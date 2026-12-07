@@ -452,7 +452,7 @@ def prepare_green_operands(operands, mesh, build, *, label, compile_only=False,
     if receipt_stage is not None:
         from dataclasses import replace
         memory.book(replace(price, increment=True), stage=receipt_stage)
-    get_logger(__name__).info(f"{label} summed bands: {layout} layout")
+    get_logger(__name__).debug(f"{label} summed bands: {layout} layout")
     prepared = _with_borrowed_green_faces(layout, operands, placement(*operands))
     # Placement scratch must be gone before the consumer's scratch is needed.
     jax.block_until_ready(prepared)
