@@ -235,7 +235,7 @@ def test_w12_nl_eq_nocc_merged_bl_bo_exact_parity():
         ro.device_put_process_local(np.asarray(_ref.FINE, np.int32), rep),
         psi_pack, kq_d, kinv_d, c_kf_d, w_d,
     )
-    u_j, u_jv, u_jx, u_grad = (np.asarray(o.addressable_data(0)) for o in u_out)
+    u_j, u_jv, u_jx, u_grad = (np.asarray(o.addressable_data(0)) for o in u_out[:4])
 
     g_scale = float(np.abs(u_grad).max())
     # Merged 2-slot full-BZ & IBZ match unmerged 3-slot to machine precision
@@ -369,7 +369,7 @@ def test_ibz_k_table_prescreen_hoist_orbit_grad_and_stars():
         ro.device_put_process_local(np.asarray(_ref.FINE, np.int32), rep),
         psi_ibz, meta_dev, perms[0], perms[1], kq_d, kinv_d, c_rot_d, w_d,
     )
-    nh_j, _, _, nh_g = (np.asarray(o.addressable_data(0)) for o in out_nh)
+    nh_j, _, _, nh_g = (np.asarray(o.addressable_data(0)) for o in out_nh[:4])
     ibz_hoist_ref = ro.value_and_grad(prob, rows_closed, _ref.FINE, mesh=one, ibz=True, stream_k=False, use_nufft_psi=False)
     assert abs(float(nh_j) - ibz_hoist_ref.value) < 1e-14 * max(1.0, abs(ibz_hoist_ref.value))
     np.testing.assert_allclose(nh_g, ibz_hoist_ref.grad, rtol=1e-13, atol=1e-13 * g_scale)
