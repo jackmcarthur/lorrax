@@ -142,6 +142,13 @@ def build_parser() -> argparse.ArgumentParser:
                         "the set has fewer than 12 orbits or the cell keeps "
                         "deep shells (the count block's 'hard shells' row), "
                         "else 1.")
+    p.add_argument("--band-weight", type=float, default=0.0, metavar="GAMMA",
+                   help="Experimental, default 0 (off). With --refine coulomb: "
+                        "the descent weighs the pair densities of compact "
+                        "occupied shells below the valence bands more, by "
+                        "(T_shell / T_valence)^GAMMA inside a shell (T: mean "
+                        "kinetic energy); the count check still reads the "
+                        "unweighted J_v. Holds a second copy of psi(G).")
     p.add_argument("--semicore-bands", type=int, default=None, metavar="N",
                    help="Semicore count N_sc (spinor bands of shells below "
                         "the atoms' outermost s shells) of the by-hand row of "
@@ -821,7 +828,7 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
         if prepare_fn is not None and (n_starts > 1 or need_grow)
         else None
     )
-    refine_ctx = None
+    refine_ctx = score_ctx = None
     try:
         candidates = []
         kmeans_kw = {"prepared": prepared_grid} if prepared_grid is not None else {}
@@ -902,6 +909,16 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
                     args, wfn, sym, fft_grid, group=(Rinv, tau),
                     windows=(left, right), deck=getattr(args, "sigma_deck", None),
                     mesh=mesh, log=log)
+            gamma = float(getattr(args, "band_weight", 0.0) or 0.0)
+            if gamma > 0.0:
+                from .refine_stage import band_scale, weighted_context
+                scale, lines = band_scale(refine_ctx, gamma)
+                for line in lines:
+                    row("band weight", line)
+                if np.any(scale != 1.0):
+                    score_ctx = refine_ctx
+                    refine_ctx = weighted_context(score_ctx, scale)
+
             def _refine_lowest(starts_rows):
                 """Refine every start (one per seed) and keep the lowest J: the
                 first placement and every growth round rank their seeds alike."""
@@ -913,7 +930,7 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
                             args, wfn, sym, rows_in, fft_grid, group=(Rinv, tau),
                             windows=(left, right), deck=getattr(args, "sigma_deck", None),
                             mesh=mesh, log=log, accept_cap=(mode == "auto"),
-                            context=refine_ctx)
+                            context=refine_ctx, score_context=score_ctx)
                     tried.append((int(args.seed) + i, int(np.asarray(rows_in).shape[0]),
                                   float(refined.receipt["j_start"]),
                                   float(refined.receipt["j_end"])))
@@ -956,9 +973,10 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
                     n_unique = int(np.asarray(centroid_indices).shape[0])
                     centroids_snapped = centroid_indices / np.asarray(lattice, dtype=float)
     finally:
-        if refine_ctx is not None:
-            refine_ctx.release()
-            refine_ctx = None
+        for ctx_held in (refine_ctx, score_ctx):
+            if ctx_held is not None:
+                ctx_held.release()
+        refine_ctx = score_ctx = None
         if prepared_grid is not None:
             prepared_grid.release()
             prepared_grid = None
