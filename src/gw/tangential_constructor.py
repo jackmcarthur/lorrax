@@ -61,6 +61,24 @@ def constructor_route(meta, config, recipe, *, mesh_xy, ledger, upstream, ordere
     return execution, receipt, column_extent, faces, moment_fields
 
 
+@contextmanager
+def _restored_ledger_room(ledger, live_bytes: int):
+    """Temporarily restore already-counted ``live_bytes`` into ``ledger.room_bytes``
+    when reserving/pricing stages that charge those live arrays explicitly.
+
+    Leaves ``None`` or exhausted (``<= 0``) rooms untouched so an already-exhausted
+    allocator is never artificially raised above zero.
+    """
+    saved_room = ledger.room_bytes
+    if saved_room is not None and saved_room > 0:
+        cap = max(0, ledger.device_budget_bytes_per_rank - ledger.baseline_bytes_per_rank)
+        ledger.room_bytes = min(cap, saved_room + int(live_bytes))
+    try:
+        yield
+    finally:
+        ledger.room_bytes = saved_room
+
+
 def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, residence=None):
     """Construct and write a current-state, bounded-batch real-pole model.
 
@@ -264,72 +282,40 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
         face_carrier = None
         density_gram = recipe.get('density_gram', False)
         if execution == 'face':
-            from gw.tangential_capacity import check_eigh_room, face_eigh_room
+            import distrib_la
+            from gw.tangential_capacity import _shard_bytes, face_eigh_room
             from gw.tangential_execution import (
-                face_batch_width, face_eigh, face_reduction_bytes,
-                face_ritz_carrier, face_round_compiled_price,
+                face_check_bytes, face_reduction_bytes, face_ritz_carrier,
+                staged_eigh, staged_face_batch_width, staged_scalar_bytes, stage_width,
             )
             keep_budget = recipe.get("pole_budget")
-            # The conservative round's infinity carrier and its block in the pencil side
-            # (constructor_side_upper_bound), for the width's compiled admission.
             infinity_cap = column_extent(max(1, int(recipe["infinity_width"])))
-            infinity_block = (2 * infinity_cap if odd_moments else 0) if ordered else infinity_cap
             face_carrier = face_ritz_carrier(mesh_xy, keep_budget)
-            sizing = dict(rows=n, side=conservative_side, carrier=face_carrier)
-            # Paired ordered reduction's largest eigh is max(side/2, 2*carrier), never side.
-            face_eigen_side = (
-                max(conservative_side // 2, 2 * min(conservative_side // 2, int(face_carrier)))
-                if ordered and face_carrier is not None else None
-            )
-
-            def _face_compiled_quote(width, room):
-                if int(width) == 1:
-                    # Floor width (cannot step lower): skip the throwaway conservative_side
-                    # XLA compile and use the proven shape upper bound + analytic scratch.
-                    # face_reduce_round still admits and books the ACTUAL compiled executable
-                    # via price_round before execution.
-                    from distrib_la import resharded_eigh_scratch
-                    prog = face_reduction_bytes(
-                        mesh_xy, 1, rows=n, side=conservative_side,
-                        carrier=face_carrier if ordered else None)
-                    if ordered:
-                        hvv = conservative_side // 2
-                        cw = hvv if face_carrier is None else min(hvv, int(face_carrier))
-                        checks = ((hvv, np.complex128), (cw, np.complex128), (2 * cw, np.complex128))
-                    else:
-                        checks = ((conservative_side, np.complex128),)
-                    scratch = resharded_eigh_scratch(
-                        face_eigh(mesh_xy, conservative_side, room=room,
-                                  backend=resolution.eigh_backend), 1, checks)
-                    return prog, scratch
-                return face_round_compiled_price(
-                    mesh_xy, width, rows=n, finite=conservative_side - infinity_block,
-                    infinity_width=infinity_cap, infinities=1 + len(moment_fields),
-                    ordered=ordered, odd_moments=odd_moments, keep_budget=keep_budget,
-                    carrier=face_carrier, density_gram=density_gram,
-                    eigh_backend=resolution.eigh_backend, room=room)
-
-            face_batch, execution_receipt['face_batch'] = face_batch_width(
-                meta, resolution, mesh=mesh_xy, ledger=ledger, upstream=upstream,
-                side=conservative_side, nq=1 if ordered_tail else nq,
-                held=execution_receipt['retained_output_upper_bound_bytes_per_rank'],
-                selection=dict(sample_batch=len(dense_fit), selection_faces=selection_faces),
-                eigen_side=face_eigen_side,
-                compiled=_face_compiled_quote)
-            # Every face round's reduction is priced at this size.
-            budget.program_bytes = execution_receipt['face_batch']['program_bytes_per_rank']
-            budget.resharded_eigh_scratch = execution_receipt['face_batch']['resharded_eigh_scratch_per_rank']
-            reduction_room = execution_receipt['face_batch'].pop('eigh_room')
-            # distrib_la decides each eigh stack against the room beside the
-            # admitted batch and the retained factors: whole matrices per rank
-            # where they fit, else the whole mesh.
             retained_bound = execution_receipt['retained_output_upper_bound_bytes_per_rank']
-            # The selection row reserves its eigh stacks as native workspace: handed back to them.
+            face_batch, execution_receipt['face_batch'] = staged_face_batch_width(
+                meta, resolution, mesh=mesh_xy, ledger=ledger, upstream=upstream,
+                side=conservative_side, nq=nq, ordered=ordered,
+                carrier=face_carrier, infinity_width=infinity_cap,
+                held=retained_bound,
+                selection=dict(sample_batch=len(dense_fit), selection_faces=selection_faces),
+                max_width=1 if ordered_tail else None)
+            # Keep face_room populated for any face tail-projection eigenplans (common_tail).
             selected = execution_receipt['face_batch']['selection']
-            budget.face_room = face_eigh_room(selected, retained_bound - int(selected['workspace_bytes_per_rank']),
-                                              stage="tangential constructor selection")
+            prior_bound = int(execution_receipt['face_batch']['prior_output_bound_per_rank'])
+            budget.face_room = face_eigh_room(
+                selected,
+                retained_bound - prior_bound - int(selected['workspace_bytes_per_rank']),
+                stage="tangential constructor selection")
             execution_receipt['face_eigh_room_bytes_per_rank'] = dict(selection=int(budget.face_room))
-            eig = budget.eigenplan(n)
+            sel_stack = (face_batch * max(1, len(dense_fit)), n, n)
+            eig = staged_eigh(
+                mesh_xy, sel_stack, int(selected['resident_bytes_per_rank']),
+                ledger=ledger, live=upstream, label="scalar selection",
+                backend=resolution.eigh_backend)
+            # Seed native_queries from the chosen selection plan so budget.plan('selection'|'model')
+            # prices without opening whole-mesh providers when route (c) fits.
+            budget.native_queries[("eigh", ((face_batch, n, n),))] = int(
+                distrib_la.eigh_stack_bytes(eig, (face_batch, n, n), np.complex128, phase="first"))
         from gw.tangential_local import parent_rounds
         # One fixed width per route; a short last round repeats its last real parent.
         rounds = parent_rounds(header['n_q_irr'], mesh_xy.size if execution == 'local' else face_batch)
@@ -444,9 +430,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                     full_capacity_below=FULL_CAPACITY_PENCIL_MAX if multi_round else 0,
                     min_extent=round_min_extent)
                 side = int(tables["active"].shape[-1])
-                # Resolve before either reduction program is traced; the ledger
-                # warns when the route price is over the budget.
-                local_eigh = budget.eigenplan(side)
+                local_eigh = budget.eigenplan(side) if execution == 'local' else None
                 if execution == 'local':
                     # Overlap round_program and pack_round compiles on helper threads
                     # with budget.plan and pad_states.
@@ -456,34 +440,111 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         ordered=ordered, odd_moments=odd_moments,
                         keep_budget=recipe.get("pole_budget"),
                         all_live=all_rounds_full, density_gram=density_gram)
-                # The reservation holds the round's operands; a face round's program is priced by
-                # its compiled figure where it runs (face_reduce_round). The eigh rooms below still
-                # subtract the admitted (conservative) program.
-                admitted = budget.program_bytes
-                round_eigen_side = (
-                    max(side // 2, 2 * min(side // 2, int(face_carrier)))
-                    if execution == 'face' and ordered and face_carrier is not None else None
-                )
-                try:
-                    budget.program_bytes = 0          # the round program: its compiled figure
-                    reduction_row = budget.plan(side, phase="reduction", eigen_side=round_eigen_side,
-                        padding_output_bytes_per_rank=round_padding_output_bytes(
-                            round_states, infinity, widths, infinity_width), runs_in="spole.gram_reduction")
-                finally:
-                    budget.program_bytes = admitted
+                    admitted = budget.program_bytes
+                    try:
+                        budget.program_bytes = 0          # the round program: its compiled figure
+                        reduction_row = budget.plan(
+                            side, phase="reduction",
+                            padding_output_bytes_per_rank=round_padding_output_bytes(
+                                round_states, infinity, widths, infinity_width),
+                            runs_in="spole.gram_reduction")
+                    finally:
+                        budget.program_bytes = admitted
                 round_states, infinity = pad_states(round_states, widths, infinity, infinity_width)
+                if execution == 'face':
+                    # Staged face reduction admission: price stacked intermediates, sub-batch
+                    # stage width, and each independent eigh stack from the round's actual shapes.
+                    ledger.at_phase()
+                    width_r = len(ids)
+                    retained_live = sum(
+                        _shard_bytes(a) for a in {id(a): a for a in budget.retained_panels}.values())
+                    held_inf = sum(_shard_bytes(a) for a in infinity)
+                    held_states = sum(_shard_bytes(a) for st in round_states for a in st[1:])
+                    live_constructor = sum(
+                        _shard_bytes(a) for a in {
+                            id(a): a for a in (
+                                *budget.retained_panels, *infinity,
+                                *(a for st in round_states for a in st[1:]),
+                            )
+                        }.values())
+                    stacks_bytes, boundaries = staged_scalar_bytes(
+                        parents=width_r, ranks=mesh_xy.size, side=side,
+                        carrier=face_carrier, packed=n, ordered=ordered,
+                        infinity_width=infinity_width)
+                    stage_prog = lambda w: face_reduction_bytes(
+                        mesh_xy, int(w), rows=n, side=side,
+                        carrier=face_carrier if ordered else None)
+                    # Hold stage width constant across multi-round runs using the worst-case
+                    # prior-output bound so every round shares one compiled stage shape.
+                    stage_retained = (
+                        max(retained_live, int(execution_receipt['face_batch']['prior_output_bound_per_rank']))
+                        if len(rounds) > 1 else retained_live
+                    )
+                    # ledger.room_bytes already subtracted live_constructor (round_states,
+                    # infinity, retained_panels) which are either explicitly priced below
+                    # or freed by consume_states=True before any eigh runs. Restore them
+                    # (capped at budget - baseline) so stage_width, staged_eigh, and
+                    # eigh_row never double-charge live constructor panels.
+                    with _restored_ledger_room(ledger, live_constructor):
+                        stage = stage_width(
+                            ledger, stacks_bytes + held_inf + held_states + stage_retained,
+                            stage_prog, width_r, live=upstream)
+                        stack_row = ledger.reserve(
+                            f"scalar.staged.stacks.{len(ledger.entries)}",
+                            resident_bytes_per_rank=(
+                                stacks_bytes + held_inf + held_states + retained_live + stage_prog(stage)),
+                            workspace_bytes_per_rank=0, concurrent_with=upstream,
+                            runs_in="spole.gram_reduction")
+                        eigh_labels = ('H_vv', 'Schur', 'reduced') if ordered else ('Gram', 'Ritz')
+                        # consume_states=True releases round_states right after Stage 1 (members),
+                        # before any eigh runs, leaving only infinity + retained_live beside each stack.
+                        beside_eigh = held_inf + retained_live
+                        eigh_plans = tuple(
+                            staged_eigh(
+                                mesh_xy, (width_r, m, m), bound + beside_eigh,
+                                ledger=ledger, live=upstream,
+                                label=f'scalar {label}', backend=resolution.eigh_backend)
+                            for (m, bound), label in zip(boundaries, eigh_labels))
+                    for (m, _), plan in zip(boundaries, eigh_plans):
+                        budget.native_queries[("eigh", ((width_r, int(m), int(m)),))] = int(
+                            distrib_la.eigh_stack_bytes(plan, (width_r, int(m), int(m)), np.complex128, phase="first"))
             with phase("gram_reduction"):
                 if execution == 'face':
-                    from gw.tangential_execution import face_reduce_round
-                    # The room the batch width compiled this program in: a room beside the
-                    # admitted row would hold the program's own stacks twice (room 0).
-                    room = reduction_room
-                    round_model, round_signed, vectors, round_diagnostics = face_reduce_round(
-                        round_states, infinity, tables, mesh=mesh_xy,
-                        budget=budget, ordered=ordered, odd_moments=odd_moments,
-                        keep_budget=keep_budget, eigh_backend=resolution.eigh_backend,
-                        admit=False, room=room, carrier=sizing['carrier'], density_gram=density_gram,
-                        beside=budget.ledger.price(reduction_row), consume_states=True)
+                    from gw.tangential_execution import face_reduce_decoupled
+                    ambient_stages = ledger.live_stages
+                    ledger.live_stages = (*upstream, stack_row['stage'])
+
+                    @contextmanager
+                    def eigh_row(k, plan, stack):
+                        with _restored_ledger_room(ledger, live_constructor):
+                            e_stage = ledger.reserve(
+                                f"scalar.staged.eigh{k}.{len(ledger.entries)}",
+                                resident_bytes_per_rank=(
+                                    boundaries[k][1] + beside_eigh
+                                    + distrib_la.eigh_stack_bytes(plan, stack.shape, stack.dtype, phase="first")),
+                                workspace_bytes_per_rank=0, concurrent_with=upstream,
+                                runs_in="spole.gram_reduction")['stage']
+                        ledger.live_stages = (*upstream, e_stage)
+                        try:
+                            yield
+                        finally:
+                            ledger.live_stages = (*upstream, stack_row['stage'])
+
+                    try:
+                        round_model, round_signed, vectors, round_diagnostics = face_reduce_decoupled(
+                            round_states, infinity, tables, mesh=mesh_xy,
+                            eigh_plans=eigh_plans, width=stage,
+                            ordered=ordered, odd_moments=odd_moments,
+                            keep_budget=keep_budget, retain_span=False,
+                            carrier=face_carrier, density_gram=density_gram,
+                            eigh_rows=eigh_row, consume_states=True)
+                    finally:
+                        ledger.live_stages = ambient_stages
+                    execution_receipt['staged'] = dict(
+                        parents=width_r, side=side, stage=int(stage),
+                        eigh_routes=['c' if p.batched_route == distrib_la.ROUTE_BATCH_RESHARD else 'mesh'
+                                     for p in eigh_plans],
+                        stacks_bytes_per_rank=int(stacks_bytes + held_inf + held_states))
                 else:
                     round_model, round_signed, vectors, round_diagnostics = reduce_round(
                         round_states, infinity, tables, real=real, mesh_xy=mesh_xy,
@@ -615,13 +676,91 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 budget.live((*round_model, *round_signed, qi, inverse_sqrt, *held,
                              *exact.values()))
             with phase("passivity_held"):
-                passive, held_errors, reciprocity, moment_defects = check_round(
-                    round_model, round_signed, inverse_sqrt, held, (exact["M1"], exact["M3"]), qi,
-                    real=real, nodes=[_sample_point(recipe, i) for i in held_ids], eta_ry=recipe["eta_ev"] / RYD_TO_EV,
-                    mesh_xy=mesh_xy, eigh_plan=eig if execution == 'face' else local_eigh, ordered=ordered,
-                    # A face check decides its eighs beside the model phase and its own program.
-                    room=lambda price: check_eigh_room(model_row, price),
-                    all_live=all_rounds_full)
+                if execution == 'face':
+                    from lxkit import memory as _lx_mem
+                    from gw.tangential_capacity import _local_eigenplan
+                    from gw.tangential_execution import face4_to_batch
+                    check_src = round_signed if (ordered and round_signed) else round_model
+                    check_cols = int(check_src[0].shape[-1])
+                    check_price = face_check_bytes(mesh_xy, n, check_cols)
+                    live_passivity = sum(_shard_bytes(a) for a in {
+                        id(a): a for a in (
+                            *budget.retained_panels, *round_model, *round_signed,
+                            qi, inverse_sqrt, *held, *exact.values(),
+                        )
+                    }.values())
+                    with _restored_ledger_room(ledger, live_passivity):
+                        # Batch all `real` parents in parallel via rank-local round_checks
+                        # (1 parent/rank, zero cuSOLVERMp) when 1 < real <= P, the 2-D
+                        # speed crossover favors local-batch, and the batch check fits HBM.
+                        use_batch_check = False
+                        batch_op_bytes = batch_eigh_bytes = 0
+                        if 1 < int(real) <= int(mesh_xy.size):
+                            batch_op_bytes = 16 * (
+                                (3 + 2 * len(held_ids)) * n * n
+                                + n * check_cols
+                                + n * int(qi.shape[-1])
+                            )
+                            local_n = _local_eigenplan(mesh_xy, n)
+                            batch_eigh_bytes = distrib_la.eigh_stack_bytes(
+                                local_n, (int(real), n, n), np.complex128, phase="first")
+                            batch_row = ledger.preview(
+                                resident_bytes_per_rank=live_passivity + batch_op_bytes + batch_eigh_bytes,
+                                workspace_bytes_per_rank=0, concurrent_with=upstream)
+                            if batch_row['device_budget_status'] == 'PASS':
+                                req_str = str(resolution.eigh_backend).strip().lower()
+                                dec_p = distrib_la.decide_route(
+                                    "eigh", nb=int(real), n=n, dtype=np.complex128, mesh=mesh_xy,
+                                    room=max(0, int(batch_row['available_device_bytes_per_rank'])
+                                             - (int(batch_row['aggregate_bytes_per_rank']) - batch_eigh_bytes)),
+                                    workspace_bytes=batch_eigh_bytes,
+                                    whole_mesh_available=(req_str != "off"),
+                                    requested=req_str,
+                                    backend=req_str if req_str in ("cusolvermp", "scalapack", "elpa") else None,
+                                    record=False,
+                                )
+                                use_batch_check = bool(dec_p.local_batch)
+                        if use_batch_check:
+                            _lx_mem.book(
+                                _lx_mem.priced(
+                                    batch_op_bytes + batch_eigh_bytes,
+                                    "batched local passivity check", increment=True,
+                                ),
+                                stage="spole.passivity_held",
+                            )
+                            b_src = tuple(distrib_la.batch_layout(a, mesh_xy) for a in check_src)
+                            b_signed = b_src if (ordered and round_signed) else ()
+                            b_inv = distrib_la.batch_layout(inverse_sqrt, mesh_xy)
+                            f4b = face4_to_batch(mesh_xy)
+                            b_held = tuple(f4b(h) for h in held)
+                            b_moments = (distrib_la.batch_layout(exact["M1"], mesh_xy),
+                                         distrib_la.batch_layout(exact["M3"], mesh_xy))
+                            b_qi = distrib_la.batch_layout(qi, mesh_xy)
+                            passive, held_errors, reciprocity, moment_defects = check_round(
+                                b_src, b_signed, b_inv, b_held, b_moments, b_qi,
+                                real=real, nodes=[_sample_point(recipe, i) for i in held_ids],
+                                eta_ry=recipe["eta_ev"] / RYD_TO_EV,
+                                mesh_xy=mesh_xy, eigh_plan=_local_eigenplan(mesh_xy, n),
+                                ordered=ordered, room=None, all_live=False)
+                            del b_src, b_signed, b_inv, b_held, b_moments, b_qi
+                        else:
+                            check_plan = staged_eigh(
+                                mesh_xy, (1, n, n), live_passivity + check_price,
+                                ledger=ledger, live=upstream, label="scalar passivity",
+                                backend=resolution.eigh_backend)
+                            passive, held_errors, reciprocity, moment_defects = check_round(
+                                round_model, round_signed, inverse_sqrt, held, (exact["M1"], exact["M3"]), qi,
+                                real=real, nodes=[_sample_point(recipe, i) for i in held_ids],
+                                eta_ry=recipe["eta_ev"] / RYD_TO_EV,
+                                mesh_xy=mesh_xy, eigh_plan=check_plan, ordered=ordered,
+                                room=None, all_live=all_rounds_full)
+                else:
+                    passive, held_errors, reciprocity, moment_defects = check_round(
+                        round_model, round_signed, inverse_sqrt, held, (exact["M1"], exact["M3"]), qi,
+                        real=real, nodes=[_sample_point(recipe, i) for i in held_ids],
+                        eta_ry=recipe["eta_ev"] / RYD_TO_EV,
+                        mesh_xy=mesh_xy, eigh_plan=local_eigh, ordered=ordered,
+                        room=None, all_live=all_rounds_full)
                 del inverse_sqrt, held, exact
             with phase("gates"):
                 for slot, q in enumerate(ids[:real]):
@@ -883,6 +1022,10 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
             tuple(p for (p, _), _ in store_poles), tuple(a for (_, a), _ in store_poles))
         budget.batch_width = nq
         budget.retained_panels = ()
+        if execution == 'face':
+            budget.native_queries.setdefault(
+                ("eigh", ((nq, n, n),)),
+                int(distrib_la.eigh_stack_bytes(eig, (nq, n, n), np.complex128, phase="first")))
         budget.plan(width, phase="model")
         budget.live((public_b,))
         del factors

@@ -705,7 +705,7 @@ def room(*, bucketed: bool = True) -> int:
     left = float(_RUN["budget"]) - _in_use()
     if _HOOK["available"] is not None:
         left = min(left, float(_HOOK["available"]()))
-    left = int(_agree(max(0.0, left)))
+    left = int(round(_agree(max(0.0, left))))
     return bucket(left) if bucketed else left
 
 
@@ -857,3 +857,4 @@ def reset(*, run: bool = False) -> None:
         table.clear()
     if run:
         _HOOK["available"] = None
+        _HOOK["agree"] = None

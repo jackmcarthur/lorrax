@@ -78,7 +78,7 @@ different nodes, GCD sets and maps gave identical bits:
 
 That covers ζ (48/48 datasets), the ISDF tensors (20/20), the W model (22/22),
 `sigma_mnk.h5` (12/12) and eqp0/eqp1. The gates were the P=4 hsuite scalar chain
-(9 stages) and `tests/test_ordered_collectives.py`: a bitwise rank-order fold,
+(9 stages) and `tests/unit/test_unit_runtime_and_closure.py`: a bitwise rank-order fold,
 plus agreement with `psum_scatter`/`psum`.
 
 The wall cost was not measurable. Same node, alternating runs: totals

@@ -160,7 +160,7 @@ the `eps0mat.h5` beside `--bgw-eps` or from `--q0-vector`. GATE
 `bsemat_q0_wing_fold` refuses unless $\Omega\hat q_0^{\mathsf T}(S_{\rm eff}-S_{\rm d})\hat q_0
 =\hat q_0^{\mathsf T}LW(\Gamma)R\hat q_0$ to 10⁻³ on the writer's own W, which certifies L's μ
 order and normalisation. In a slab the term is O(q₀), so the option refuses there
-(`bsemat_q0_body_dim`). `tests/test_bsemat_split_cpu.py` checks E8 against the
+(`bsemat_q0_body_dim`). `tests/unit/test_unit_bsemat_and_w0.py` checks E8 against the
 block inverse of a dense G-space q₀ system, and fails an unconjugated R and the
 wrong sign.
 
@@ -172,7 +172,7 @@ reach the centroids through GW's centroid face kernel (`WfnLoader.load(k="ibz")`
 the file's own rows, then `psi_G_store.load_parent_psi_G`, which samples them at
 rows / lattice, on the FFT box or on a finer centroid lattice); the fit is batched over k on the mesh
 and the block polar factors are `distrib_la`'s batched polar, the
-parallel-transport route. `tests/test_bsemat_gauge_cpu.py` holds it to the
+parallel-transport route. `tests/unit/test_unit_centroid_lattice.py` holds it to the
 per-k host fit and fails a re-phased file, a k mismatch and an aliased grid.
 
 ## The downfold stage {#downfold}
@@ -206,7 +206,7 @@ recovers $W_{11}$ only where $e_1\in\mathrm{span}(v^{1/2}Z_S)$, which is
 head_row_S = 1; with μ_S below the number of G that is not guaranteed. The writer
 runs it as a diagnostic: it gates the residual (`bsemat_downfold_head_solve`,
 10⁻⁶) and reports head_row_S and $|W_{11}^S/W_{11}-1|$.
-`tests/test_bsemat_split_cpu.py` checks E9 against the dense partition of
+`tests/unit/test_unit_bsemat_and_w0.py` checks E9 against the dense partition of
 $\rho_S^\dagger W_{\rm PW}\rho_S$. `--mu-small off` builds the rows on the
 parent's centroids.
 
@@ -255,7 +255,7 @@ $e^{i(Q_s+G)\cdot r}$ of $M_{vc}(G)$, which selects the density component of
 momentum $Q-G$; the tile momentum is $+Q$ all the same. At Q = 0 the two
 labels are one tile; at Q ≠ 0, $V(-Q)$ is the time-reversed tile, and E12 with
 it misses the plane-wave exchange (`bsemat_export.exchange_tile_momentum`;
-`tests/test_exciton_exchange_momentum_cpu.py` checks E12 against a plane-wave sum and
+`tests/unit/test_unit_exciton_bands.py` checks E12 against a plane-wave sum and
 fails the $-Q$ tile). The tile comes from `bse.exchange_path.exchange_tiles`, the
 evaluator `bse.exciton_bands` solves with. Both consumers pass the physical
 exciton momentum $Q$ to the same $\mathrm{wrap}(+Q)$ owner. The three cases

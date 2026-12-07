@@ -51,6 +51,7 @@ seconds)`` rows (``exciton_bands`` keeps its own two-column timers).
 """
 from __future__ import annotations
 
+import math
 import os
 import sys
 import time
@@ -63,6 +64,33 @@ __all__ = ["RunSession", "RunStreams", "published_artifacts"]
 
 #: The row this module prepends to a declared stage table.
 RUNTIME_ROW = "runtime + imports"
+
+#: Human-readable names for auto-discovered dot-child timing sections.
+_SUBSTAGE_LABELS = {
+    "wfn_load": "WFN load",
+    "coulomb_table": "Coulomb table",
+    "project_probes": "project probes",
+    "lbfgs_descent": "L-BFGS descent",
+    "sketch": "sketch",
+    "select": "QRCP select",
+}
+
+
+def _format_substage_label(suffix: str) -> str:
+    return _SUBSTAGE_LABELS.get(suffix, suffix.replace("_", " "))
+
+
+def _record_peak(row) -> float | None:
+    """Max-over-ranks device pool high-water (bytes) if gathered, else rank-0."""
+    ranks = row.get("peak_ranks")
+    if ranks is not None:
+        vals = [float(v) for v in ranks if v is not None and math.isfinite(float(v))]
+        if vals:
+            return max(vals)
+    val = row.get("peak")
+    if val is None or not math.isfinite(float(val)):
+        return None
+    return float(val)
 
 
 def _record_pre_main(runtime, prefix: str, pre_main: float | None) -> None:
@@ -234,7 +262,18 @@ class RunSession:
         return self.main_wall + (self._pre_main or 0.0)
 
     def stage_rows(self):
-        """What :meth:`timings` is handed; see the module docstring."""
+        """What :meth:`timings` is handed; see the module docstring.
+
+        Each ``_stages`` entry may be:
+        - flat: ``(label, sec1, sec2, ...)`` (if a single section has immediate
+          dot-suffixed children like ``refine.wfn_load`` in ``records``, they
+          are emitted at ``depth=1`` whenever at least two are nonzero);
+        - roll-up hierarchical: ``(label, [(child_label, sec1, ...), ...])``;
+        - inclusive-parent hierarchical: ``(label, parent_sec, [(child_label, ...), ...])``.
+        Children at ``depth=1`` are emitted only when ``>= 0.005 s`` and at
+        least two nonzero children exist (suppressing tautological single-child
+        nesting), unless ``self.debug`` is enabled.
+        """
         records = timing.records()
         if self._stages is None:
             return records
@@ -246,14 +285,70 @@ class RunSession:
         runtime_s += timing.total(records, f"{self.prefix}.imports")
 
         def peak(names):
-            """This rank's device pool high-water over the named sections (bytes)."""
-            marks = [float(row["peak"]) for row in records
-                     if str(row["name"]) in names and row.get("peak") is not None]
+            marks = [p for row in records
+                     if str(row["name"]) in names
+                     and (p := _record_peak(row)) is not None]
             return max(marks) if marks else None
 
-        return ((RUNTIME_ROW, runtime_s),) + tuple(
-            (label, timing.total(records, *names), peak(set(names)))
-            for label, *names in self._stages)
+        def _child_rows(child_specs):
+            out = []
+            for child_label, *cnames in child_specs:
+                cset = set(cnames)
+                out.append((str(child_label), timing.total(records, *cnames),
+                            peak(cset), 1))
+            return out
+
+        def _keep_children(children):
+            nonzero = [c for c in children if c[1] >= 0.005]
+            if self.debug:
+                return children if children else []
+            return nonzero if len(nonzero) >= 2 else []
+
+        rows: list[tuple] = [(RUNTIME_ROW, runtime_s, None, 0)]
+        for entry in self._stages:
+            label = str(entry[0])
+            rest = entry[1:]
+            if len(rest) == 1 and isinstance(rest[0], (list, tuple)):
+                # Roll-up parent: ("Parent", [("child 1", "sec.a"), ...])
+                children = _child_rows(rest[0])
+                p_secs = sum(c[1] for c in children)
+                c_peaks = [c[2] for c in children if c[2] is not None]
+                rows.append((label, p_secs, max(c_peaks) if c_peaks else None, 0))
+                rows.extend(_keep_children(children))
+            elif (len(rest) == 2 and isinstance(rest[0], str)
+                  and isinstance(rest[1], (list, tuple))):
+                # Inclusive parent with explicit children
+                parent_sec = rest[0]
+                children = _child_rows(rest[1])
+                p_secs = timing.total(records, parent_sec)
+                if p_secs == 0.0 and children:
+                    p_secs = sum(c[1] for c in children)
+                c_peaks = [c[2] for c in children if c[2] is not None]
+                p_peak = peak({parent_sec})
+                all_peaks = ([p_peak] if p_peak is not None else []) + c_peaks
+                rows.append((label, p_secs, max(all_peaks) if all_peaks else None, 0))
+                rows.extend(_keep_children(children))
+            else:
+                names = tuple(str(n) for n in rest)
+                p_secs = timing.total(records, *names)
+                p_peak = peak(set(names))
+                rows.append((label, p_secs, p_peak, 0))
+                if len(names) == 1:
+                    prefix = names[0] + "."
+                    seen: list[str] = []
+                    for r in records:
+                        rname = str(r["name"])
+                        if rname.startswith(prefix) and "." not in rname[len(prefix):]:
+                            if rname not in seen:
+                                seen.append(rname)
+                    if seen:
+                        auto_children = [
+                            (_format_substage_label(rname[len(prefix):]),
+                             timing.total(records, rname), peak({rname}), 1)
+                            for rname in seen
+                        ]
+                        rows.extend(_keep_children(auto_children))
+        return tuple(rows)
 
     # ── output ───────────────────────────────────────────────────────────
     def emit(self, text: str = "", *, end: str = "\n") -> None:
@@ -284,6 +379,11 @@ class RunSession:
         if stages is not None:
             self._stages = stages
         wall = self.wall
+        try:
+            if int(getattr(self.runtime, "process_count", 1)) > 1:
+                timing.gather_peaks()
+        except Exception:          # noqa: BLE001 — observability never kills a run
+            pass
         self._debug_timing_table(wall)
         if self.report is not None:
             self.report.timings(self.stage_rows(), wall=wall)

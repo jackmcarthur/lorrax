@@ -312,6 +312,20 @@ class _SerialBackend(_DatasetGeometry):
 
         ds = self._h5[name]
         want = np.dtype(dtype)
+        if as_numpy:
+            out = np.zeros(tuple(int(s) for s in read_shape), dtype=want)
+            src, dst = [], []
+            empty = False
+            for d in range(len(read_shape)):
+                hi = min(int(read_shape[d]), int(vshape[d]))
+                if hi <= 0:
+                    empty = True
+                    break
+                dst.append(slice(0, hi))
+                src.append(slice(int(off[d]), int(off[d]) + hi))
+            if not empty:
+                out[tuple(dst)] = np.asarray(ds[tuple(src)], dtype=want)
+            return out
         divs = _shard_divisors(
             axis_count_per_dim=axis_count_per_dim, axis_flat=axis_flat,
             mesh_shape=mesh_shape, ndim=len(read_shape))

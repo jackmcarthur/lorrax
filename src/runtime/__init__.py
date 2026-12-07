@@ -2428,45 +2428,46 @@ def finalize_process(rc: int = 0):
         # again): the first call owns the teardown and ends the process.
         return
     _FINALIZE_STARTED = True
-    try:
-        import jax
+    if _STACK is not None or "jax" in sys.modules:
         try:
-            jax.effects_barrier()
-        except Exception as exc:                          # noqa: BLE001
-            _print_rank0(f"  [finalize] effects_barrier failed "
-                         f"({type(exc).__name__}: {exc}); continuing")
-        try:
-            from jax._src import api as _jax_api
-            atexit.unregister(_jax_api.clean_up)
-        except Exception as exc:                          # noqa: BLE001
-            _print_rank0(f"  [finalize] could not unregister jax clean_up "
-                         f"({type(exc).__name__}: {exc}); the hard exit "
-                         f"below still prevents the interpreter-teardown "
-                         f"path")
-        try:
-            # ``jax.distributed.shutdown`` is process-local: rank zero also
-            # owns the coordination service and can remove it as soon as its
-            # own client is closed.  Synchronize immediately beforehand so a
-            # fast rank cannot strand a peer in report/effect completion and
-            # provoke WatchTasksAsync connection-refused noise during an
-            # otherwise clean production shutdown.  This is the shared
-            # collective seam, not a driver-specific sleep or stderr filter.
-            from common.collectives import barrier as _barrier
-            _finalize_barrier_ran = _barrier("runtime.finalize")
-            if _finalize_barrier_ran:
-                # From this point the coordinator cancellation is rank zero
-                # closing its own service, not a peer disappearing mid-run.
-                _begin_clean_shutdown_log_filter()
-        except Exception as exc:                          # noqa: BLE001
-            _print_rank0(f"  [finalize] process barrier failed "
-                         f"({type(exc).__name__}: {exc}); continuing")
-        try:
-            jax.distributed.shutdown()
-        except Exception as exc:                          # noqa: BLE001
-            _print_rank0(f"  [finalize] jax.distributed.shutdown failed "
-                         f"({type(exc).__name__}: {exc}); continuing")
-    except Exception:                                     # jax never imported
-        pass
+            import jax
+            try:
+                jax.effects_barrier()
+            except Exception as exc:                          # noqa: BLE001
+                _print_rank0(f"  [finalize] effects_barrier failed "
+                             f"({type(exc).__name__}: {exc}); continuing")
+            try:
+                from jax._src import api as _jax_api
+                atexit.unregister(_jax_api.clean_up)
+            except Exception as exc:                          # noqa: BLE001
+                _print_rank0(f"  [finalize] could not unregister jax clean_up "
+                             f"({type(exc).__name__}: {exc}); the hard exit "
+                             f"below still prevents the interpreter-teardown "
+                             f"path")
+            try:
+                # ``jax.distributed.shutdown`` is process-local: rank zero also
+                # owns the coordination service and can remove it as soon as its
+                # own client is closed.  Synchronize immediately beforehand so a
+                # fast rank cannot strand a peer in report/effect completion and
+                # provoke WatchTasksAsync connection-refused noise during an
+                # otherwise clean production shutdown.  This is the shared
+                # collective seam, not a driver-specific sleep or stderr filter.
+                from common.collectives import barrier as _barrier
+                _finalize_barrier_ran = _barrier("runtime.finalize")
+                if _finalize_barrier_ran:
+                    # From this point the coordinator cancellation is rank zero
+                    # closing its own service, not a peer disappearing mid-run.
+                    _begin_clean_shutdown_log_filter()
+            except Exception as exc:                          # noqa: BLE001
+                _print_rank0(f"  [finalize] process barrier failed "
+                             f"({type(exc).__name__}: {exc}); continuing")
+            try:
+                jax.distributed.shutdown()
+            except Exception as exc:                          # noqa: BLE001
+                _print_rank0(f"  [finalize] jax.distributed.shutdown failed "
+                             f"({type(exc).__name__}: {exc}); continuing")
+        except Exception:                                     # jax never imported
+            pass
     # Keep stderr filtered while earlier-registered cache/library hooks run.
     # The explicit stop below drains and closes it after every exit hook.
     atexit.unregister(_stop_pjrt_log_filter)
@@ -2553,12 +2554,13 @@ def run_main_and_finalize(main, argv=None) -> None:
             os._exit(1)
         traceback.print_exception(*exc_info)
         rc = 1
-    try:
-        from common.jax_compile_cache import compile_receipt
-        spec = getattr(sys.modules.get("__main__"), "__spec__", None)
-        compile_receipt(f"stage {spec.name if spec is not None else main.__module__}")
-    except Exception:                                      # noqa: BLE001
-        pass
+    if _STACK is not None or "jax" in sys.modules:
+        try:
+            from common.jax_compile_cache import compile_receipt
+            spec = getattr(sys.modules.get("__main__"), "__spec__", None)
+            compile_receipt(f"stage {spec.name if spec is not None else main.__module__}")
+        except Exception:                                      # noqa: BLE001
+            pass
     if rc is None:
         rc = 0
     else:

@@ -1,6 +1,8 @@
 """3D bulk Coulomb: v(q+G) = 8π/|q+G|², no truncation.  This is the default."""
 from __future__ import annotations
 
+import collections
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -12,6 +14,12 @@ from vcoul.minibz import (_sample_q0_minibz_qpoints, minibz_average,
                           minibz_transverse_head_avg)
 
 __all__ = ["Bulk3D"]
+
+#: Bounded LRU cache of bare ``<v(q)>_mBZ`` scalars keyed by draw geometry and
+#: quadrature parameters so repeated ``preflight`` / ``coulomb_table`` / GW head
+#: calls reuse the exact scalar in O(1).
+_VC0_MEAN_CACHE: "collections.OrderedDict" = collections.OrderedDict()
+_VC0_MEAN_CACHE_ENTRIES = 8
 
 
 def _isotropic_vq_np(qcart):
@@ -125,12 +133,16 @@ class Bulk3D:
         # Voronoi fold (BGW ncell=3) for skewed cells.  Default False keeps
         # the historical pure-Sobol average bit-identical.
         nkx, nky, nkz = (int(s) for s in kgrid)
+        kg = (nkx, nky, nkz)
         batches = _sample_q0_minibz_qpoints(
-            geometry, (nkx, nky, nkz), nsamples=nsamples, method=method,
+            geometry, kg, nsamples=nsamples, method=method,
             qmc_reps=qmc_reps, analytic_sphere=analytic_sphere, is_2d=False,
         )
-        vc0_mean = self._vc0_mean(geometry, (nkx, nky, nkz), batches,
-                                  analytic_sphere)
+        vc0_mean = self._vc0_mean_cached(
+            geometry, kg, batches,
+            nsamples=nsamples, method=method, qmc_reps=qmc_reps,
+            analytic_sphere=analytic_sphere,
+        )
 
         if extra_chi is not None and S_cart is None:
             raise ValueError("q0_average: extra_chi adds to q.S.q; pass S_cart")
@@ -173,6 +185,24 @@ class Bulk3D:
         wcoul0 = np.complex128(np.mean(wq))
         return (jnp.asarray(np.complex128(vc0_mean)),
                 jnp.asarray(wcoul0))
+
+    def _vc0_mean_cached(self, geometry, kgrid, batches, *,
+                         nsamples, method, qmc_reps, analytic_sphere):
+        """Cached wrapper over :meth:`_vc0_mean` keyed by exact draw parameters."""
+        bvec_bytes = np.ascontiguousarray(geometry.bvec, dtype=np.float64).tobytes()
+        key = (
+            bvec_bytes, float(geometry.cell_volume), tuple(int(s) for s in kgrid),
+            int(nsamples), str(method).lower(), int(qmc_reps), bool(analytic_sphere),
+        )
+        hit = _VC0_MEAN_CACHE.get(key)
+        if hit is not None:
+            _VC0_MEAN_CACHE.move_to_end(key)
+            return hit
+        val = self._vc0_mean(geometry, kgrid, batches, analytic_sphere)
+        _VC0_MEAN_CACHE[key] = val
+        while len(_VC0_MEAN_CACHE) > _VC0_MEAN_CACHE_ENTRIES:
+            _VC0_MEAN_CACHE.popitem(last=False)
+        return val
 
     def _vc0_mean(self, geometry, kgrid, batches, analytic_sphere):
         """``<v(q)>_mBZ`` on one draw (Baldereschi sphere split when asked), host NumPy."""
@@ -253,12 +283,16 @@ class Bulk3D:
         batch's [Z, n] complex rows live only for this call.
         """
         nkx, nky, nkz = (int(s) for s in kgrid)
+        kg = (nkx, nky, nkz)
         batches = _sample_q0_minibz_qpoints(
-            geometry, (nkx, nky, nkz), nsamples=nsamples, method=method,
+            geometry, kg, nsamples=nsamples, method=method,
             qmc_reps=qmc_reps, analytic_sphere=analytic_sphere, is_2d=False,
         )
-        vc0_mean = jnp.asarray(np.complex128(self._vc0_mean(
-            geometry, (nkx, nky, nkz), batches, analytic_sphere)))
+        vc0_mean = jnp.asarray(np.complex128(self._vc0_mean_cached(
+            geometry, kg, batches,
+            nsamples=nsamples, method=method, qmc_reps=qmc_reps,
+            analytic_sphere=analytic_sphere,
+        )))
         wcoul0 = self._screened_means(batches, list(S_carts), extra_chi_rows, shared=True)
         return vc0_mean, list(np.asarray(wcoul0, dtype=np.complex128))
 

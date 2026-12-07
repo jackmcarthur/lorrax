@@ -45,7 +45,11 @@ from common.collectives import (all_gather_processes, gather_to_host,
                                 process_count, process_rank)
 from common.units import RYD_TO_EV
 from gw.minimax_screening import MinimaxNodes
-from gw.mpa.sigma_windows import SharedSigmaWindow, sigma_pole_edges
+from gw.mpa.sigma_windows import (
+    SharedSigmaWindow,
+    sigma_pole_edges,
+    tangential_intervals,
+)
 from gw.qp_support import SEMICORE_EPS
 from gw.ppm_windows import _SigmaWindow
 from minimax import (
@@ -209,6 +213,23 @@ def _product_geometry(branches, eta, edge_factor):
     }
 
 
+def _is_crossing(branch) -> bool:
+    """Whether ``branch`` carries resonant zero-crossing denominators."""
+    return bool((branch.space == "cond" and not branch.neg_omega_half)
+                or (branch.space == "val" and branch.neg_omega_half))
+
+
+def _branch_piece_subsets(grp):
+    """Disjoint index subsets for near (``< 0``) and each coarse group (``>= 0``)."""
+    subsets = []
+    near_mask = grp < 0
+    if np.any(near_mask):
+        subsets.append(np.nonzero(near_mask)[0])
+    for g in sorted({int(x) for x in grp[grp >= 0]}):
+        subsets.append(np.nonzero(grp == g)[0])
+    return subsets
+
+
 def _state_products(branch, state_edge, edges):
     """The sole owner of the product partition of one branch.
 
@@ -226,10 +247,8 @@ def _state_products(branch, state_edge, edges):
     over the cover-grown range for a sliver of excursion states near
     ``ω = 0`` (Na 8^3 map 0: 1682 -> 39 pairs, fit 477 -> 2 s, claim 2821).
     """
-    crossing = ((branch.space == "cond" and not branch.neg_omega_half)
-                or (branch.space == "val" and branch.neg_omega_half))
     inf = np.inf
-    if crossing:
+    if _is_crossing(branch):
         edge = edges["neg" if branch.neg_omega_half else "pos"]
         half = "neg" if branch.neg_omega_half else "pos"
         return (
@@ -261,6 +280,86 @@ def _pole_bounds(count, lower, upper):
         (lower, upper, -np.inf, -np.inf, np.inf, np.inf),
         dtype=np.float64)
     return np.broadcast_to(bounds, (int(count), 6)).copy()
+
+
+def _edge_selector_names(edge_ry: float) -> tuple[str, str]:
+    """Canonical ``(shallow, deep)`` summary keys for a per-piece pole edge."""
+    key = f"edge:{float(edge_ry):.17g}"
+    return f"shallow:{key}", f"deep:{key}"
+
+
+def pole_edge_selectors(
+    edge_ry: float,
+) -> tuple[tuple[str, np.ndarray], tuple[str, np.ndarray]]:
+    """Return ``((shallow_key, bounds), (deep_key, bounds))`` for one pole edge (Ry)."""
+    edge = float(edge_ry)
+    shallow_key, deep_key = _edge_selector_names(edge)
+    return (
+        (shallow_key, _pole_bounds(1, 0.0, edge)[0]),
+        (deep_key, _pole_bounds(1, edge, np.inf)[0]),
+    )
+
+
+def crossing_pole_edges(
+    branches, omega_ry, eta_ry, *, edge_factor=1.5, omega_group=None,
+) -> tuple[float, ...]:
+    """Distinct per-piece pole edges (Ry) tighter than each crossing half's global edge.
+
+    When ``omega_group`` separates near-grid frequencies (``< 0``) from coarse
+    semicore or high-lying clusters (``>= 0``), each frequency subset ``S`` of a
+    crossing branch only resonates with poles ``a <= max(|omega| in S) + near``.
+    Returns the sorted unique edges strictly below each crossing half's global
+    edge; empty when no coarse frequencies exist on any crossing branch.
+    """
+    if omega_group is None:
+        return ()
+    omega_grid = np.asarray(omega_ry, dtype=np.float64)
+    omega_grp = np.asarray(omega_group, dtype=np.int64).reshape(-1)
+    if omega_grp.shape != omega_grid.shape or not np.any(omega_grp >= 0):
+        return ()
+    branch_rows = list(branches)
+    if not branch_rows:
+        return ()
+    _, geometry = _product_geometry(branch_rows, float(eta_ry), float(edge_factor))
+    base_edges = geometry["pole_edges_ry"]
+    near_margin = float(base_edges["near"])
+    extra = set()
+    for branch in branch_rows:
+        if not _is_crossing(branch):
+            continue
+        half_edge = float(base_edges["neg" if branch.neg_omega_half else "pos"])
+        positions = np.asarray(branch.omega_idx, dtype=np.int64)
+        grp = omega_grp[positions]
+        if not np.any(grp >= 0):
+            continue
+        omega_abs = np.asarray(branch.omega_abs, dtype=np.float64)
+        for idx in _branch_piece_subsets(grp):
+            cand = float(np.max(omega_abs[idx])) + near_margin
+            if cand < half_edge:
+                extra.add(cand)
+    return tuple(sorted(extra))
+
+
+def augment_tangential_pole_summaries(summaries, frequencies, extra_edges):
+    """Attach exact shallow/deep pole extrema for extra per-piece edges (Ry)."""
+    edges = tuple(float(e) for e in extra_edges)
+    if not edges:
+        return summaries
+    augmented = [(int(pole), dict(ev)) for pole, ev in summaries]
+    n_parents = len(frequencies)
+    indices = np.arange(n_parents, dtype=np.int64)
+    for edge in edges:
+        for key, sel_bounds in pole_edge_selectors(edge):
+            intervals = tangential_intervals(
+                frequencies, indices,
+                np.broadcast_to(sel_bounds, (n_parents, 6)))
+            for parent, ev in augmented:
+                lo, hi = intervals[parent]
+                values = frequencies[parent]
+                ev[key] = (
+                    None if lo == hi else
+                    (float(values[lo]), float(values[hi - 1]), 0.0, 0.0))
+    return tuple(augmented)
 
 
 def _box(real_lo, real_hi, gamma_lo, gamma_hi, eta):
@@ -1130,6 +1229,7 @@ def _fit_fixed_sc_rules(
         elif str(previous_class) != named_class:
             session["material_class"] = named_class
             session.pop("rules", None)
+            session.pop("piece_edge_branches", None)
             session["class_flip"] = f"{previous_class}->{named_class}"
     if "rules" in session and (
             float(session["eta_ry"]) != float(eta)
@@ -1357,20 +1457,82 @@ def sigma_box_executor_nodes(
         alpha=np.ascontiguousarray(alpha_exec, dtype=np.complex128))
 
 
+def _group_coarse_runs(groups, eta_of, fixed, law_fn, held_keys, report_window):
+    """Group coarse-window indices into disjoint, admissible runs (``(runs, report)``).
+
+    A multi-group run is admissible iff every group is automatic (not ``fixed``),
+    all groups share one ``eta_of[g]``, and the indices are contiguous.
+    With ``held_keys`` (SC map >= 1), widest held spans are matched first without
+    re-covering any group (preventing 2x double-counting when nested spans coexist
+    in ``session["rules"]``) and inadmissible spans fall back to singletons.
+    Without ``held_keys``, an O(G^2) DP minimizes ``sum(law_fn(run))``, breaking
+    ties by fewer runs.
+    """
+    def _admissible(run):
+        return (
+            len(run) == 1
+            or (not any(fixed[g] for g in run if g < len(fixed))
+                and len({eta_of[g] for g in run}) == 1
+                and run[-1] - run[0] == len(run) - 1)
+        )
+
+    if held_keys is not None:
+        parsed = []
+        for key in held_keys:
+            a, b = (int(x) for x in key.split("g", 1)[1].split("-"))
+            parsed.append((a, b, key))
+        parsed.sort(key=lambda t: (-(t[1] - t[0]), t[0], t[2]))
+        runs, covered = [], set()
+        for a, b, _key in parsed:
+            run = [g for g in groups if a <= g <= b and g not in covered]
+            if run and _admissible(run):
+                runs.append(run)
+                covered.update(run)
+        for g in groups:
+            if g not in covered:
+                runs.append([g])
+        runs.sort(key=lambda r: r[0])
+        return runs, None
+
+    n = len(groups)
+    best = [(0, 0, None)] + [None] * n          # (law, run count, previous cut)
+    for j in range(1, n + 1):
+        for i in range(j, 0, -1):
+            run = groups[i - 1:j]
+            if not _admissible(run):
+                break
+            cand = (best[i - 1][0] + law_fn(run), best[i - 1][1] + 1, i - 1)
+            if best[j] is None or cand[:2] < best[j][:2]:
+                best[j] = cand
+    runs, j = [], n
+    while j > 0:
+        i = best[j][2]
+        runs.append(groups[i:j])
+        j = i
+    runs.reverse()
+    one = (law_fn(groups) if len({eta_of[g] for g in groups}) == 1
+           and not any(fixed[g] for g in groups if g < len(fixed))
+           and groups[-1] - groups[0] == len(groups) - 1 else None)
+    report = {
+        "window": report_window,
+        "coarse_windows": len(groups),
+        "one_window_law": one,
+        "per_window_law": int(sum(law_fn([g]) for g in groups)),
+        "runs": [list(r) for r in runs],
+        "chosen_law": int(sum(law_fn(r) for r in runs)),
+    }
+    return runs, report
+
+
 def _coarse_runs(base_name, owned, positions, frequencies, omega_eta, omega_grp, fixed,
                  states, pole_stats, pole_sign, eta, eps, held_rules):
     """How one product window serves the coarse (semicore) windows it owns.
 
     Returns ``([(suffix, owned indices, eta), ...], report)``.  Near samples
-    keep the plan's eta.  On a crossing window the coarse windows are grouped
-    into runs of adjacent automatic windows of one eta (a user window is a run
-    of its own); the grouping minimizes the summed closed-form node count
-    (:func:`_law_node_count` of the box each run is built on, the request
-    widened and snapped by :func:`_build_box`, at the coarse ``eps``), fewer
-    runs on a tie.  On the build box the law is the certified count of 300 of
-    311 crossing windows in the 2026-09-28/29 receipts (runs/DEV 584-610); the
-    request box missed the 1 % widening, up to 37 nodes on a coarse window.  At SC map 0 the choice is made and the held rule names carry it
-    later.  A sign-definite window serves everything at ``eta``.  O(G^2) laws.
+    keep the plan's eta.  On a crossing window :func:`_group_coarse_runs`
+    groups adjacent automatic windows of one eta by minimizing the summed
+    closed-form node count on the build box (at the coarse ``eps``).  A
+    sign-definite window serves everything at ``eta``.
     """
     grp = omega_grp[positions[owned]]
     if not np.any(grp >= 0):
@@ -1385,8 +1547,12 @@ def _coarse_runs(base_name, owned, positions, frequencies, omega_eta, omega_grp,
         pole_stats=pole_stats, pole_sign=pole_sign, eta_ry=eta)["kind"] == "crossing"
     if (held is None and not crossing) or (held is not None and not held):
         return [("", owned, eta)], None
-    groups = sorted(set(int(g) for g in grp[grp >= 0]))
-    eta_of = {g: float(omega_eta[positions[owned[grp == g]]][0]) for g in groups}
+    groups = sorted({int(g) for g in grp[grp >= 0]})
+    eta_of = {
+        g: (float(eta) if omega_eta is None
+            else float(omega_eta[positions[owned[grp == g]]][0]))
+        for g in groups
+    }
 
     def box_law(run):
         idx = owned[np.isin(grp, run)]
@@ -1395,46 +1561,69 @@ def _coarse_runs(base_name, owned, positions, frequencies, omega_eta, omega_grp,
                                    eta_ry=eta_of[run[0]])
         return _law_node_count(_build_box(spec["box"], eta_of[run[0]], widen=True), eps)
 
-    if held is not None:
-        runs = []
-        for key in held:
-            a, b = (int(x) for x in key.split("g", 1)[1].split("-"))
-            run = [g for g in groups if a <= g <= b]
-            if run:
-                runs.append(run)
-        runs += [[g] for g in groups if not any(g in r for r in runs)]
-    else:
-        n = len(groups)
-        best = [(0, 0, None)] + [None] * n          # (law, run count, previous cut)
-        for j in range(1, n + 1):
-            for i in range(j, 0, -1):
-                run = groups[i - 1:j]
-                if (len(run) > 1 and (any(fixed[g] for g in run if g < len(fixed))
-                                      or len({eta_of[g] for g in run}) > 1
-                                      or run[-1] - run[0] != len(run) - 1)):
-                    break
-                cand = (best[i - 1][0] + box_law(run), best[i - 1][1] + 1, i - 1)
-                if best[j] is None or cand[:2] < best[j][:2]:
-                    best[j] = cand
-        runs, j = [], n
-        while j > 0:
-            i = best[j][2]
-            runs.append(groups[i:j])
-            j = i
-        runs.reverse()
+    runs, report = _group_coarse_runs(groups, eta_of, fixed, box_law, held, base_name)
     for run in runs:
         idx = owned[np.isin(grp, run)]
         pieces.append((f"@eta{eta_of[run[0]] * RYD_TO_EV:.3g}g{run[0]}-{run[-1]}", idx,
                        eta_of[run[0]]))
-    report = None
-    if held is None:
-        one = (box_law(groups) if len({eta_of[g] for g in groups}) == 1
-               and not any(fixed[g] for g in groups if g < len(fixed)) else None)
-        report = {"window": base_name, "coarse_windows": len(groups),
-                  "one_window_law": one,
-                  "per_window_law": int(sum(box_law([g]) for g in groups)),
-                  "runs": [list(r) for r in runs],
-                  "chosen_law": int(sum(box_law(r) for r in runs))}
+    return pieces, report
+
+
+def _coarse_piece_runs(
+    branch_tag, grp, omega_eta, positions, fixed, frequencies, raw_energy,
+    summaries, pole_sign, eta, tolerance, coarse_eps, held_rules, piece_edge_fn,
+):
+    """Partition a crossing branch's frequencies into near + DP-grouped coarse pieces.
+
+    Each frequency piece subsequently splits its own ``(state, pole)`` plane at
+    its own resonant edge ``max(|omega| in piece) + state_edge + excursion``, so
+    near-grid windows never inherit a coarse cluster's pole or state extent.
+    """
+    near_idx = np.nonzero(grp < 0)[0]
+    pieces = [("", near_idx, float(eta), float(tolerance))] if near_idx.size else []
+    groups = sorted({int(g) for g in grp[grp >= 0]})
+    eta_of = {
+        g: (float(eta) if omega_eta is None
+            else float(omega_eta[positions[grp == g]][0]))
+        for g in groups
+    }
+
+    def run_law(run):
+        idx = np.nonzero(np.isin(grp, run))[0]
+        eta_r = eta_of[run[0]]
+        edge_r, s_sel, d_sel = piece_edge_fn(idx)
+        total = 0
+        for lo_s, hi_s, sel in ((-np.inf, edge_r, s_sel),
+                                (edge_r, np.inf, s_sel),
+                                (-np.inf, np.inf, d_sel)):
+            loc = np.nonzero((raw_energy > lo_s) & (raw_energy <= hi_s))[0]
+            pidx, pstats = _pole_rows(summaries, sel)
+            if not loc.size or not pidx.size:
+                continue
+            spec = make_sigma_box_spec(
+                name=f"{branch_tag}:dp", frequencies=frequencies[idx],
+                states=raw_energy[loc], pole_stats=pstats,
+                pole_sign=pole_sign, eta_ry=eta_r)
+            total += _law_node_count(
+                _build_box(spec["box"], eta_r, widen=True), coarse_eps)
+        return total
+
+    held = (None if held_rules is None else sorted({
+        k.split("@", 1)[1]
+        for kind in ("resonant", "state_tail", "pole_tail")
+        for prefix in (f"{branch_tag}:{kind}@",)
+        for k in held_rules
+        if k.startswith(prefix)
+    }))
+    runs, report = _group_coarse_runs(
+        groups, eta_of, fixed, run_law, held, f"{branch_tag}:resonant")
+    for run in runs:
+        idx = np.nonzero(np.isin(grp, run))[0]
+        eta_r = eta_of[run[0]]
+        pieces.append((
+            f"@eta{eta_r * RYD_TO_EV:.3g}g{run[0]}-{run[-1]}",
+            idx, eta_r, float(coarse_eps),
+        ))
     return pieces, report
 
 
@@ -1548,13 +1737,18 @@ def plan_sigma_windows(
         per index, whether the window is a user's (``gw.qp_support``,
         the SC semicore class).  A crossing product window that owns coarse
         samples serves them in their own windows at their own eta, at
-        ``max(eps, qp_support.SEMICORE_EPS)``: :func:`_coarse_runs` groups adjacent automatic windows of
+        ``max(eps, qp_support.SEMICORE_EPS)``: :func:`_group_coarse_runs` groups adjacent automatic windows of
         one eta so that the closed-form node count (:func:`_law_node_count`)
-        is least; a user window is never grouped.  A sign-definite product
-        window serves every frequency it owns at ``eta_ry`` (its node count
-        barely depends on eta).  In an SC run the grouping is decided at map
-        0 and held, so a moving pole never adds a window.  State and pole
-        edges stay at ``eta_ry``.
+        is least; a user window is never grouped.  When per-piece pole edges
+        are available in ``pole_summaries`` and at least one tighter piece is
+        crossing, each frequency piece splits its own ``(state, pole)`` plane
+        at ``max(|omega| in piece) + state_edge + excursion`` and each coarse
+        run's ``state_tail``/``pole_tail`` shares that run's ``eta_r`` and
+        ``coarse_eps`` for broadening continuity across the cut; non-crossing
+        branches and unsplit crossing branches keep sign-definite tails at
+        ``eta_ry``.  In an SC run the grouping is decided at map 0 and held,
+        so a moving pole never adds a window.  State and pole edge margins stay
+        at ``eta_ry``.
 
     Returns
     -------
@@ -1639,11 +1833,21 @@ def plan_sigma_windows(
                  else np.asarray(omega_group, dtype=np.int64).reshape(-1))
     fixed = tuple(bool(x) for x in (group_fixed or ()))
     split_reports = []
-    held_rules = (None if fixed_rule_session is None
+    class_changed = (
+        fixed_rule_session is not None
+        and material_class is not None
+        and fixed_rule_session.get("material_class") is not None
+        and str(fixed_rule_session.get("material_class")) != str(material_class)
+    )
+    held_rules = (None if fixed_rule_session is None or class_changed
                   else fixed_rule_session.get("rules"))
+    held_piece_branches = (
+        None if held_rules is None
+        else set(fixed_rule_session.get("piece_edge_branches", ()))
+    )
     state_rows, geometry = _product_geometry(branch_rows, eta, edge)
 
-    specs, branch_reports = [], []
+    specs, branch_reports, piece_pole_edges, active_piece_branches = [], [], {}, []
     for branch, (state_shape, raw_energy, flat_indices, support) in zip(
             branch_rows, state_rows):
         positions = np.asarray(branch.omega_idx, dtype=np.int64)
@@ -1660,79 +1864,170 @@ def plan_sigma_windows(
             "plan_start": len(specs), "windows": [],
         }
         omega_abs = np.asarray(branch.omega_abs, np.float64)
-        for (name, state_lo, state_hi, selector, pole_lo, pole_hi,
-             omega_lo, omega_hi) in _state_products(
-                 branch, geometry["state_edge_ry"], geometry["pole_edges_ry"]):
-            local = np.nonzero(
-                (raw_energy > state_lo) & (raw_energy <= state_hi))[0]
-            owned = np.nonzero(
-                (omega_abs >= omega_lo) & (omega_abs < omega_hi))[0]
-            pole_indices, pole_stats = _pole_rows(summaries, selector)
-            if not local.size or not owned.size or not pole_indices.size:
-                continue
-            states, state_indices = raw_energy[local], flat_indices[local]
-            base_name = f"{branch.tag}:{name}"
-            pieces, split_report = _coarse_runs(
-                base_name, owned, positions, frequencies, omega_eta, omega_grp, fixed,
-                states, pole_stats, pole_sign, eta, coarse_eps, held_rules)
+        state_cache = {}
+
+        def _select_states(state_lo, state_hi):
+            key = (float(state_lo), float(state_hi))
+            cached = state_cache.get(key)
+            if cached is None:
+                local = np.nonzero(
+                    (raw_energy > state_lo) & (raw_energy <= state_hi))[0]
+                cached = (raw_energy[local], flat_indices[local])
+                state_cache[key] = cached
+            return cached
+
+        def _append_spec(
+            name, suffix, owned_idx, eta_w, eps_w,
+            state_lo, state_hi, states, state_indices,
+            selector, pole_lo, pole_hi, pole_indices, pole_stats,
+            omega_lo, omega_hi,
+        ):
+            eta_w = float(eta_w)
+            spec = make_sigma_box_spec(
+                name=f"{branch.tag}:{name}{suffix}",
+                frequencies=frequencies[owned_idx],
+                states=states, pole_stats=pole_stats,
+                pole_sign=pole_sign, eta_ry=eta_w)
+            if eta_w != eta:
+                spec["eta_ry"] = eta_w
+            if float(eps_w) != tolerance:
+                spec["eps"] = float(eps_w)
+            if (certificate_pole_summaries
+                    and selector in certificate_pole_summaries[0][1]):
+                _, union_stats = _pole_rows(certificate_pole_summaries, selector)
+                union = (make_sigma_box_spec(
+                    name=spec["name"], frequencies=frequencies[owned_idx],
+                    states=states,
+                    pole_stats=union_stats, pole_sign=pole_sign, eta_ry=eta_w)
+                    if union_stats else None)
+                if (union is not None and union["kind"] == spec["kind"]
+                        and _box_contains(union["box"], spec["box"])):
+                    spec.update(box=union["box"],
+                                raw_real_support=union["raw_real_support"],
+                                pole_extent=union["pole_extent"])
+            spec["analytic_line"] = bool(analytic_line)
+            if fixed_pole_support is not None:
+                support_lo = max(0.0, float(pole_lo))
+                support_hi = min(fixed_pole_support, float(pole_hi))
+                if support_hi > support_lo:
+                    spec["sc_support_pole_extent"] = (
+                        support_lo, support_hi, 0.0, 0.0)
+            if (fixed_rule_session is not None
+                    and name in ("bulk", "state_tail", "pole_tail",
+                                 "omega_tail")
+                    and geometry["state_edge_ry"] > 0.0
+                    and (fixed_pole_support is not None or all(
+                        lo >= 0.0 and gamma_lo == gamma_hi == 0.0
+                        for lo, _, gamma_lo, gamma_hi in pole_stats))):
+                # The selectors guarantee this gap for positive real poles,
+                # including scalar W without a sector treatment ceiling
+                # (omega_tail: its |omega| cut follows this map's excursion).
+                # Cover future selector members, not only initial samples.
+                spec["sc_selector_gap_ry"] = (
+                    _BOX_SIGN_FRACTION * geometry["state_edge_ry"])
+            spec.update({
+                "branch": branch,
+                "state_indices": state_indices,
+                "state_shape": state_shape,
+                "state_support": support,
+                "state_interval": (float(state_lo), float(state_hi)),
+                "pole_indices": pole_indices,
+                "pole_bounds": (float(pole_lo), float(pole_hi)),
+                "omega_interval": (float(omega_lo), float(omega_hi)),
+                "omega_abs": omega_abs[owned_idx],
+                "omega_idx": positions[owned_idx],
+                "branch_report": report,
+            })
+            specs.append(spec)
+
+        crossing = _is_crossing(branch)
+        grp = omega_grp[positions]
+        half = "neg" if branch.neg_omega_half else "pos"
+        half_edge = float(geometry["pole_edges_ry"][half])
+        near_margin = float(geometry["pole_edges_ry"]["near"])
+        summary_keys = summaries[0][1]
+
+        def _piece_edge(idx):
+            cand = float(np.max(omega_abs[idx])) + near_margin
+            if cand < half_edge:
+                s_key, d_key = _edge_selector_names(cand)
+                if s_key in summary_keys and d_key in summary_keys:
+                    return cand, s_key, d_key
+            return half_edge, f"shallow:{half}", f"deep:{half}"
+
+        use_piece_edges = False
+        if crossing and np.any(grp >= 0):
+            tighter_subsets = [
+                idx for idx in _branch_piece_subsets(grp)
+                if (cand := float(np.max(omega_abs[idx])) + near_margin) < half_edge
+                and _edge_selector_names(cand)[0] in summary_keys
+                and _edge_selector_names(cand)[1] in summary_keys
+            ]
+            if tighter_subsets:
+                if held_rules is not None:
+                    use_piece_edges = branch.tag in held_piece_branches
+                else:
+                    res_states, _ = _select_states(-np.inf, half_edge)
+                    res_pidx, res_pstats = _pole_rows(summaries, f"shallow:{half}")
+                    use_piece_edges = bool(
+                        res_states.size and res_pidx.size
+                        and any(
+                            make_sigma_box_spec(
+                                name=f"{branch.tag}:resonant",
+                                frequencies=frequencies[idx],
+                                states=res_states, pole_stats=res_pstats,
+                                pole_sign=pole_sign, eta_ry=eta)["kind"] == "crossing"
+                            for idx in tighter_subsets
+                        )
+                    )
+
+        if use_piece_edges:
+            active_piece_branches.append(branch.tag)
+            pieces, split_report = _coarse_piece_runs(
+                branch.tag, grp, omega_eta, positions, fixed, frequencies,
+                raw_energy, summaries, pole_sign, eta, tolerance, coarse_eps,
+                held_rules, _piece_edge)
             if split_report is not None:
                 split_reports.append(split_report)
-            for suffix, owned, eta_w in pieces:
-                eta_w = float(eta_w)
-                spec = make_sigma_box_spec(
-                    name=base_name + suffix, frequencies=frequencies[owned],
-                    states=states, pole_stats=pole_stats,
-                    pole_sign=pole_sign, eta_ry=eta_w)
-                if eta_w != eta:
-                    spec["eta_ry"] = eta_w
-                if suffix:
-                    spec["eps"] = coarse_eps
-                if certificate_pole_summaries is not None:
-                    _, union_stats = _pole_rows(certificate_pole_summaries, selector)
-                    union = (make_sigma_box_spec(
-                        name=spec["name"], frequencies=frequencies[owned],
-                        states=states,
-                        pole_stats=union_stats, pole_sign=pole_sign, eta_ry=eta_w)
-                        if union_stats else None)
-                    if (union is not None and union["kind"] == spec["kind"]
-                            and _box_contains(union["box"], spec["box"])):
-                        spec.update(box=union["box"],
-                                    raw_real_support=union["raw_real_support"],
-                                    pole_extent=union["pole_extent"])
-                spec["analytic_line"] = bool(analytic_line)
-                if fixed_pole_support is not None:
-                    support_lo = max(0.0, float(pole_lo))
-                    support_hi = min(fixed_pole_support, float(pole_hi))
-                    if support_hi > support_lo:
-                        spec["sc_support_pole_extent"] = (
-                            support_lo, support_hi, 0.0, 0.0)
-                if (fixed_rule_session is not None
-                        and name in ("bulk", "state_tail", "pole_tail",
-                                     "omega_tail")
-                        and geometry["state_edge_ry"] > 0.0
-                        and (fixed_pole_support is not None or all(
-                            lo >= 0.0 and gamma_lo == gamma_hi == 0.0
-                            for lo, _, gamma_lo, gamma_hi in pole_stats))):
-                    # The selectors guarantee this gap for positive real poles,
-                    # including scalar W without a sector treatment ceiling
-                    # (omega_tail: its |omega| cut follows this map's excursion).
-                    # Cover future selector members, not only initial samples.
-                    spec["sc_selector_gap_ry"] = (
-                        _BOX_SIGN_FRACTION * geometry["state_edge_ry"])
-                spec.update({
-                    "branch": branch,
-                    "state_indices": state_indices,
-                    "state_shape": state_shape,
-                    "state_support": support,
-                    "state_interval": (float(state_lo), float(state_hi)),
-                    "pole_indices": pole_indices,
-                    "pole_bounds": (float(pole_lo), float(pole_hi)),
-                    "omega_interval": (float(omega_lo), float(omega_hi)),
-                    "omega_abs": omega_abs[owned],
-                    "omega_idx": positions[owned],
-                    "branch_report": report,
-                })
-                specs.append(spec)
+            for suffix, owned, eta_w, eps_w in pieces:
+                edge_p, shallow_sel, deep_sel = _piece_edge(owned)
+                piece_pole_edges[f"{branch.tag}{suffix}"] = float(edge_p)
+                for (name, state_lo, state_hi, selector, pole_lo, pole_hi) in (
+                    ("resonant", -np.inf, edge_p, shallow_sel, 0.0, edge_p),
+                    ("state_tail", edge_p, np.inf, shallow_sel, 0.0, edge_p),
+                    ("pole_tail", -np.inf, np.inf, deep_sel, edge_p, np.inf),
+                ):
+                    states, state_indices = _select_states(state_lo, state_hi)
+                    pole_indices, pole_stats = _pole_rows(summaries, selector)
+                    if not states.size or not pole_indices.size:
+                        continue
+                    _append_spec(
+                        name, suffix, owned, eta_w, eps_w,
+                        state_lo, state_hi, states, state_indices,
+                        selector, pole_lo, pole_hi, pole_indices, pole_stats,
+                        0.0, np.inf)
+        else:
+            for (name, state_lo, state_hi, selector, pole_lo, pole_hi,
+                 omega_lo, omega_hi) in _state_products(
+                     branch, geometry["state_edge_ry"], geometry["pole_edges_ry"]):
+                states, state_indices = _select_states(state_lo, state_hi)
+                owned = np.nonzero(
+                    (omega_abs >= omega_lo) & (omega_abs < omega_hi))[0]
+                pole_indices, pole_stats = _pole_rows(summaries, selector)
+                if not states.size or not owned.size or not pole_indices.size:
+                    continue
+                base_name = f"{branch.tag}:{name}"
+                pieces, split_report = _coarse_runs(
+                    base_name, owned, positions, frequencies, omega_eta, omega_grp, fixed,
+                    states, pole_stats, pole_sign, eta, coarse_eps, held_rules)
+                if split_report is not None:
+                    split_reports.append(split_report)
+                for suffix, owned_p, eta_w in pieces:
+                    _append_spec(
+                        name, suffix, owned_p, eta_w, coarse_eps if suffix else tolerance,
+                        state_lo, state_hi, states, state_indices,
+                        selector, pole_lo, pole_hi, pole_indices, pole_stats,
+                        omega_lo, omega_hi)
         report["plan_stop"] = len(specs)
         report["window_count"] = report["plan_stop"] - report["plan_start"]
         branch_reports.append(report)
@@ -1747,6 +2042,8 @@ def plan_sigma_windows(
             scope=scope, session=fixed_rule_session,
             material_class=material_class,
             occupation_reach_ry=occupation_reach_ry)
+        if fixed_receipt["initialized"]:
+            fixed_rule_session["piece_edge_branches"] = list(active_piece_branches)
     # The (window, tau) pair count is reported, never refused on: the owner
     # eliminated the pair ceiling (2026-09-02).  A count above what a deck
     # can afford is a planning question answered by eps and the window
@@ -1834,6 +2131,8 @@ def plan_sigma_windows(
         "branches": branch_reports,
         "coarse_window_split": split_reports,
     })
+    if piece_pole_edges:
+        geometry["piece_pole_edges_ry"] = piece_pole_edges
     if fixed_rule_session is not None:
         geometry.update({
             "sc_fixed_quadrature": True,
@@ -1876,9 +2175,12 @@ def plan_sigma_windows(
 
 
 __all__ = [
+    "augment_tangential_pole_summaries",
+    "crossing_pole_edges",
     "fit_sigma_box_specs",
     "make_sigma_box_spec",
     "plan_sigma_windows",
+    "pole_edge_selectors",
     "sigma_box_executor_nodes",
     "sigma_rule_scope",
 ]

@@ -508,8 +508,10 @@ def load_parallel_transport_head(
         COLLAPSED_POSITION_DATASET,
         SCHEMA_VERSION,
         VELOCITY_DFT_DATASET,
+        VELOCITY_KINETIC_DATASET,
         load_full_bz_links,
         load_link_singular_values,
+        load_parallel_transport_tensor,
         stored_link_steps,
     )
     from file_io.slab_io import SlabIO
@@ -665,11 +667,9 @@ def load_parallel_transport_head(
             validation["link_relative_error"] = validation[
                 "transition_relative_l2"]
 
-        spec = P(None, None, "x", "y")
         nb_outer = int(ints["band_stop"])
         nb_storage = head_storage_extent(mesh, expected_nb)
         outer_storage = band_storage_extent(mesh, nb_outer)
-        large_shape = (3, int(meta.nk_tot), outer_storage, outer_storage)
         # The stored link steps must be this lattice's link_stencil; an
         # artifact from before the shell (three reduced axes only, schema
         # 3) is refused above by its schema.
@@ -690,15 +690,15 @@ def load_parallel_transport_head(
             io, mesh=mesh, nk=int(meta.nk_tot), nb_storage=outer_storage,
             nb_logical=nb_outer,
         )
-        velocity = head_band_block(io.read_slab(
-            VELOCITY_DFT_DATASET, shape=large_shape, partition_spec=spec
+        velocity = head_band_block(load_parallel_transport_tensor(
+            io, VELOCITY_DFT_DATASET, mesh=mesh, nk=int(meta.nk_tot),
+            nb_storage=outer_storage,
         ), expected_nb, mesh=mesh, nb_outer=nb_outer)
         try:
-            from file_io.parallel_transport import VELOCITY_KINETIC_DATASET
-            velocity_kinetic = head_band_block(io.read_slab(
-                VELOCITY_KINETIC_DATASET, shape=large_shape,
-                partition_spec=spec), expected_nb, mesh=mesh,
-                nb_outer=nb_outer)
+            velocity_kinetic = head_band_block(load_parallel_transport_tensor(
+                io, VELOCITY_KINETIC_DATASET, mesh=mesh, nk=int(meta.nk_tot),
+                nb_storage=outer_storage,
+            ), expected_nb, mesh=mesh, nb_outer=nb_outer)
         except (KeyError, RuntimeError, OSError, ValueError):
             velocity_kinetic = None       # an artifact that predates it
         # Small (O(nk*nb) real) host-resident diagnostic, read in the SAME
@@ -734,9 +734,9 @@ def load_parallel_transport_head(
                     f"{tuple(int(o) for o in stored_orders)} != "
                     f"{want_orders} for kgrid "
                     f"{tuple(int(n) for n in expected_kgrid)}")
-            collapsed_position = io.read_slab(
-                COLLAPSED_POSITION_DATASET, shape=large_shape,
-                partition_spec=spec)
+            collapsed_position = load_parallel_transport_tensor(
+                io, COLLAPSED_POSITION_DATASET, mesh=mesh,
+                nk=int(meta.nk_tot), nb_storage=outer_storage)
 
     expected_prefix = (3, int(meta.nk_tot))
     nd = int(forward_neighbors.shape[1])
@@ -826,6 +826,7 @@ def load_dft_velocity_head(
     from file_io.parallel_transport import (
         SCHEMA_VERSION,
         VELOCITY_DFT_DATASET,
+        load_parallel_transport_tensor,
     )
     from file_io.slab_io import SlabIO
 
@@ -890,10 +891,9 @@ def load_dft_velocity_head(
                 + "\n  - ".join(refusals)
             )
         outer_storage = band_storage_extent(mesh, band_stop)
-        velocity = head_band_block(io.read_slab(
-            VELOCITY_DFT_DATASET,
-            shape=(3, int(meta.nk_tot), outer_storage, outer_storage),
-            partition_spec=P(None, None, "x", "y"),
+        velocity = head_band_block(load_parallel_transport_tensor(
+            io, VELOCITY_DFT_DATASET, mesh=mesh, nk=int(meta.nk_tot),
+            nb_storage=outer_storage,
         ), nb, mesh=mesh, nb_outer=band_stop)
     return DftVelocityHeadData(
         velocity_dft_cart=velocity,
@@ -1278,7 +1278,10 @@ def load_interband_commutator_head(
     :func:`load_dft_velocity_head`'s.
     """
     from common.parallel_transport import band_storage_extent, collapsed_axes
-    from file_io.parallel_transport import COLLAPSED_POSITION_DATASET
+    from file_io.parallel_transport import (
+        COLLAPSED_POSITION_DATASET,
+        load_parallel_transport_tensor,
+    )
     from file_io.slab_io import SlabIO
 
     axes = tuple(int(a) for a in collapsed_axes(wfn.kgrid)) if wfn is not None else ()
@@ -1294,10 +1297,9 @@ def load_interband_commutator_head(
             nb_outer = max(nb_head, int(io.read_small("band_stop", dtype=np.int64)))
             outer_storage = band_storage_extent(mesh, nb_outer)
             try:
-                position = head_band_block(io.read_slab(
-                    COLLAPSED_POSITION_DATASET,
-                    shape=(3, int(meta.nk_tot), outer_storage, outer_storage),
-                    partition_spec=P(None, None, "x", "y")),
+                position = head_band_block(load_parallel_transport_tensor(
+                    io, COLLAPSED_POSITION_DATASET, mesh=mesh,
+                    nk=int(meta.nk_tot), nb_storage=outer_storage),
                     nb_head, mesh=mesh, nb_outer=nb_outer)
             except (KeyError, RuntimeError, OSError, ValueError) as exc:
                 raise ValueError(

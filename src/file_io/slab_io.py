@@ -214,7 +214,7 @@ class SlabIO:
             arr = self._backend.read_slab(
                 name, shape=shape, dtype=dtype, offset=offset,
                 valid_shape=valid_shape,
-                mesh=mesh, partition_spec=partition_spec)
+                mesh=mesh, partition_spec=partition_spec, as_numpy=as_numpy)
         if as_numpy and not isinstance(arr, np.ndarray):
             arr = np.asarray(jax.device_get(arr))
         return arr

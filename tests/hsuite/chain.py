@@ -574,6 +574,15 @@ STAGES = (
     # BSE after SP-full: the final map's W0 = V + Wc_CC(0) (charge sector
     # only; CT/TC/TT are not stored), on the four-component restart.
     ("bse_bisp", "bse.bse_jax", ["-i", "bisp_sc.in", *_P, "--report-file", "bse_bisp.out"]),
+    # Production 1.0 centroid defaults: n_centroids auto + --refine auto against
+    # gnppm.in.  H2- is an insulator (ifmax = 3 at every k) on an IBZ-unfolded
+    # 5x5x1 uniform k-grid with 4 nonsymmorphic spatial operations, so
+    # refine_policy activates Coulomb refinement onto a fine invariant centroid
+    # lattice.  --out-suffix _auto_refine keeps centroids_frac_6.txt and
+    # kmeans.out untouched and preserves all 21 stored reference digests.
+    ("kmeans_auto_refine", "centroid.kmeans_cli",
+     ["auto", "-i", "gnppm.in", "--refine", "auto", "--seed", "42",
+      "--out-suffix", "_auto_refine"]),
     # bcc Na in run/na/.  Its centroids are stored in fixture_na/ (kmeans
     # is covered above): 56 orbit-closed points from `centroid.kmeans_cli 64
     # --seed 42 --oversample 1.5 --fit-window 0:8,0:13` (the zeta legs).
@@ -629,6 +638,9 @@ CHECKS = {
                 "report_floats": ("bsc.out",
                                   r"SC iteration: call=\d+ .*?max\|dE\|=([0-9.e+-]+)")},
     "bse_bisp": {"stdout_floats": BSE_ROOT_ROW},
+    # Self-verified against the written fine centroid lattice, objective descent,
+    # and WFN symmetry orbit closure (no stored .npz reference required).
+    "kmeans_auto_refine": {"auto_refine_centroid": "_auto_refine"},
     "na_dipole": {"h5": ["dipole.h5"]},
     "na_sc": {"eqp": ["na_eqp0.dat", "na_eqp1.dat"],
               "h5": ["na_sigma.h5"],
@@ -639,6 +651,14 @@ CHECKS = {
 # Lines a stage's rank-0 log must show: the production defaults the stage is
 # there to cover, by name, so a default that silently changes fails here.
 REQUIRED_LINES = {
+    "kmeans_auto_refine": (
+        ("refine auto resolves to coulomb",
+         r"coulomb \(auto\)"),
+        ("count auto resolves from count rule",
+         r"auto:\s*\d+\s*=\s*the count rule"),
+        ("Coulomb refinement descends with WFN symmetry closure",
+         r"\[refine\] J .* -> .*closed under the 4 wavefunction operations: True"),
+    ),
     "na_sc": (
         ("partition by number_bands_protected",
          r"QP matrix: bands 1-8 counted \(nval=5, ncond=3\).*coarse \(semicore\) "
@@ -1129,9 +1149,93 @@ def write_full_bse_eqp(run, shift_ev=FULL_BSE_SCISSOR_EV, n_occ=3):
     (run / FULL_BSE_EQP).write_text("\n".join(out) + "\n")
 
 
+def ensure_auto_refine_deck(run):
+    """Ensure ``gnppm.in`` exists for ``kmeans_auto_refine`` (even under ``--only``)."""
+    if not (run / "gnppm.in").is_file():
+        (run / "gnppm.in").write_text(GNPPM_DECK.format(centroids="centroids_frac_6.txt"))
+
+
+def auto_refine_centroid_problems(run, name, suffix):
+    """Verify the ``kmeans_auto_refine`` output file, fine lattice, descent, and symmetry closure.
+
+    Self-verifying check (no stored ``reference/<name>.npz`` needed): checks that
+    ``kmeans<suffix>.out`` and exactly one ``centroids_frac_*<suffix>.txt`` were
+    written, that ``file_io.centroids.read_centroid_table`` reads exact rational
+    rows on a fine invariant lattice strictly finer than the WFN FFT box, that
+    the header's ``refine: coulomb J <j0> -> <j1>`` strictly decreased, and that
+    the refined set is closed under the WFN's spatial symmetry operations.
+    """
+    from file_io.centroids import read_centroid_table
+    from symmetry_maps import CLOSURE_TOL_DEFAULT, verify_centroid_orbit_closure
+    from wfn_loader import WfnLoader
+
+    problems = []
+    report = run / f"kmeans{suffix}.out"
+    if not report.is_file():
+        problems.append(f"{name}: missing report {report.name}")
+    else:
+        rep_text = report.read_text(errors="replace")
+        if "coulomb (auto)" not in rep_text:
+            problems.append(f"{name}: {report.name} lacks 'coulomb (auto)'")
+        if "auto:" not in rep_text:
+            problems.append(f"{name}: {report.name} lacks auto count rule line")
+
+    found = sorted(run.glob(f"centroids_frac_*{suffix}.txt"))
+    if len(found) != 1:
+        return problems + [f"{name}: expected 1 centroids_frac_*{suffix}.txt, found {[p.name for p in found]}"]
+    cpath = found[0]
+    wfn = WfnLoader(str(run / "WFN.h5"))
+    fft_grid = tuple(int(v) for v in wfn.fft_grid)
+    try:
+        frac, rows, lattice, n_rmu = read_centroid_table(str(cpath), fft_grid)
+    except Exception as exc:
+        return problems + [f"{name}: failed to parse {cpath.name}: {exc}"]
+    if n_rmu < 16 or frac.shape != (n_rmu, 3) or not np.isfinite(frac).all():
+        problems.append(f"{name}: invalid centroid table shape={frac.shape} (n_rmu={n_rmu})")
+    if tuple(lattice) == fft_grid or any(
+        int(m) <= int(b) or int(m) % int(b) != 0 for m, b in zip(lattice, fft_grid)
+    ):
+        problems.append(f"{name}: expected refined fine lattice multiple of {fft_grid}, got {lattice}")
+
+    header_lines = []
+    for line in cpath.read_text(encoding="utf-8", errors="replace").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if not s.startswith("#"):
+            break
+        header_lines.append(s)
+    header_text = "\n".join(header_lines)
+    m = re.search(r"refine:\s*coulomb\s+J\s+([0-9.eE+-]+)\s*->\s*([0-9.eE+-]+)", header_text)
+    if not m:
+        problems.append(f"{name}: {cpath.name} header lacks 'refine: coulomb J <j0> -> <j1>'")
+    else:
+        j0, j1 = float(m.group(1)), float(m.group(2))
+        if not (np.isfinite(j0) and np.isfinite(j1) and 0.0 <= j1 < j0):
+            problems.append(f"{name}: expected strict J descent (0 <= j1 < j0), got {j0:.4e} -> {j1:.4e}")
+
+    sym = wfn.symmetry()
+    n_tran = int(np.asarray(sym.sym_matrices).shape[0])
+    verdict = verify_centroid_orbit_closure(
+        rows / np.asarray(lattice, dtype=np.float64),
+        np.asarray(sym.sym_matrices)[:n_tran],
+        tnp=np.asarray(sym.translations)[:n_tran],
+        tol=min(CLOSURE_TOL_DEFAULT, 0.25 / float(max(lattice))),
+    )
+    if not verdict.closed:
+        problems.append(
+            f"{name}: refined set not closed under WFN's {n_tran} ops "
+            f"(worst residual {verdict.worst_residual:.3g})"
+        )
+    return problems
+
+
 # Files the lead writes before a stage, from earlier stages' outputs.
-_PREPARE = {name: write_full_bse_eqp
-            for name in ("bse_full", "bse_full_dense", "exciton_bands_full")}
+_PREPARE = {
+    **{name: write_full_bse_eqp
+       for name in ("bse_full", "bse_full_dense", "exciton_bands_full")},
+    "kmeans_auto_refine": ensure_auto_refine_deck,
+}
 
 
 def reference_missing_line(name, *, written):
@@ -1228,6 +1332,10 @@ def run_chain(out, *, regenerate=False, cache_dir=None, timeout=600,
         problems += missing_lines(where, name)
         if "stdout_twin" in rule:
             problems += stdout_twin_problems(where, name, rule["stdout_twin"])
+        if "auto_refine_centroid" in rule:
+            # Self-verified production centroid default stage (no stored .npz reference).
+            problems += auto_refine_centroid_problems(where, name, rule["auto_refine_centroid"])
+            continue
         if "twin" in rule:
             # Judged against another stage of this run, not a reference.
             problems += twin_problems(where, name, rule["twin"])

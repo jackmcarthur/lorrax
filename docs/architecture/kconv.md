@@ -95,8 +95,8 @@ exist: `LORRAX_KDFT_KBOX_ARM` (`single`|`split`|`split2`|`split3`) and
 `LORRAX_KDFT_OUTER` (`measured`|`all`).
 
 **The XLA reference.** `ffi.fft.xla_reference()` forces the XLA backend on any
-platform for same-device parity gating (`tests/test_kconv_xla_gate.py`,
-`tests/test_kdft_*_gate.py`, relative 1e-12) and timing comparisons.
+platform for same-device parity gating (`tests/gates/test_kconv_xla_gate.py`,
+`tests/gates/test_kdft_*_gate.py`, relative 1e-12) and timing comparisons.
 
 **Startup (`ffi.fft.require_kconv(mesh)`, Wave 17–19.5):**
 Called from `runtime._enforce_required_ffi` (step 6b of
@@ -205,7 +205,7 @@ column stride $(n_{kx}n_{ky}(n_{kz}|1))|1$ avoid SMEM/LDS bank conflicts.
 
 `build()` in `kconv_mathdx_cuda_ffi.cc` picks one arm from `(kgrid, ns, variant,
 device attributes)` and logs `[kconv_mathdx] … arm=<name>` on rank 0
-(`tests/test_kconv_xla_gate.py` `ARM_CASES` pins arms on A100):
+(`tests/gates/test_kconv_xla_gate.py` `ARM_CASES` pins arms on A100):
 
 | mode | arm (`arm=`) | condition (`build()`) | cubic grids A100 / H100 / 99 KiB | note / gain (A100) |
 |---|---|---|---|---|
@@ -394,7 +394,7 @@ never reaches HBM:
   Default measured rule routes outer load only when an 8×8 box fits half LDS
   (`GATE kdft-kconv-outer-box`) and keeps decode on XLA
   (`GATE kdft-kconv-outer-decode-slower`); `LORRAX_KDFT_OUTER=all` overrides
-  both for gating/benchmarking (`tests/test_kdft_outer_gate.py`).
+  both for gating/benchmarking (`tests/gates/test_kdft_outer_gate.py`).
 
 ## 12. Cost {#cost}
 
@@ -476,6 +476,6 @@ Kernel-build failures are sticky per build key
    `LORRAX_FFI_ABI_VERSION` ([FFI layer §8](ffi_layout.md#8-hard-invariants)).
 3. Add a router factory in `src/ffi/fft.py` (native + XLA composition),
    re-export from `common.fft_helpers`, and add a same-device parity case to
-   `tests/test_kconv_xla_gate.py` (and `tests/test_kdft_*_gate.py` for ROCm).
+   `tests/gates/test_kconv_xla_gate.py` (and `tests/gates/test_kdft_*_gate.py` for ROCm).
 4. Record measured speedups and rejected ideas in the comment block above the
    Python factory, never inside the RTC C++ text.

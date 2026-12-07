@@ -21,6 +21,7 @@ held and printed once, as the MEMORY MODEL block after TIMING.
 from __future__ import annotations
 
 import dataclasses
+import math
 import os
 import re
 import sys
@@ -208,15 +209,37 @@ class ProductionReport:
         # ``memory`` block rows, in order, for the MEMORY MODEL block.
         self._memory_rows: list[tuple[str | None, str]] = []
         self._memory_emitted = False
+        self._compile_origin = self._compile_snapshot()
         self._stream = None
         if self.rank == 0:
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
             self._stream = open(self.path, "w", encoding="utf-8", buffering=1)
 
     # ── stream ───────────────────────────────────────────────────────────
+    @staticmethod
+    def _compile_snapshot() -> tuple[float, int, int] | None:
+        """Snapshot ``(fg_wall_s, compiles, hits)`` from the persistent compile cache."""
+        try:
+            from common.jax_compile_cache import compile_cache_stats
+            st = compile_cache_stats()
+            fg = float(st.get("fg_compile_secs", 0.0)) + float(st.get("fg_read_secs", 0.0))
+            return fg, int(st.get("compiles", 0)), int(st.get("hits", 0))
+        except Exception:          # noqa: BLE001 — observability never kills a run
+            return None
+
+    def _compile_summary(self) -> tuple[float, int, int] | None:
+        """Delta ``(fg_wall_s, misses, hits)`` since this report opened."""
+        origin = getattr(self, "_compile_origin", None)
+        now = self._compile_snapshot()
+        if origin is None or now is None:
+            return None
+        return (max(now[0] - origin[0], 0.0),
+                max(now[1] - origin[1], 0),
+                max(now[2] - origin[2], 0))
+
     def _verbose(self) -> bool:
         """True when verbose/debug output is enabled (flag, deck, or env)."""
-        if self.debug:
+        if getattr(self, "debug", False):
             return True
         try:
             from runtime import debug_print_enabled
@@ -537,31 +560,59 @@ class ProductionReport:
         self.heading(title)
         self.emit_lines(htransform_quality_lines(receipt))
 
-    def timings(self, stages: Iterable[tuple], *, wall: float) -> None:
+    def timings(self, stages: Iterable, *, wall: float,
+                hide_zero: bool = True, append_other: bool = True,
+                compile_summary: tuple[float, int, int] | None = None) -> None:
         """The timing table and the memory summary.
 
-        ``stages`` are ``(label, seconds)`` or ``(label, seconds, device peak
-        bytes)`` rows (``RunSession.stage_rows``).  The peaks, the host mark and
-        the budget are this rank's (process zero's); no collective is entered,
-        so a refusal can print the table too.
+        ``stages`` are :class:`blocks.TimingRow` instances or tuples
+        ``(label, seconds[, device_bytes[, depth]])`` (``RunSession.stage_rows``).
+        When ``timing.gather_peaks()`` has populated cross-rank ``*_ranks``
+        arrays (on normal completion), device/host peaks report the max over
+        ranks (labeling ``max over P ranks``); on refusal or single-rank runs
+        it falls back safely to rank 0 without entering a collective.
         """
         from common import timing
-        rows = []
-        for stage in stages:
-            label, seconds = stage[0], float(stage[1])
-            peak = stage[2] if len(stage) > 2 else None
-            rows.append(blocks.TimingRow(str(label), seconds, 0,
-                                         None if peak is None else float(peak) / 1e9))
-        peaked = [row for row in rows if row.device_gb is not None]
+        rows = [blocks._coerce_timing_row(stage) for stage in stages]
+        recs = timing.records()
+        rank_lens = [
+            len(r[k]) for r in recs for k in ("peak_ranks", "host_ranks")
+            if r.get(k) is not None
+        ]
+        n_ranks = max(rank_lens) if rank_lens else 1
+        host_peak = None
+        if n_ranks > 1:
+            per_rank = [float("-inf")] * n_ranks
+            for r in recs:
+                hr = r.get("host_ranks")
+                if hr is None or len(hr) != n_ranks:
+                    continue
+                for idx, val in enumerate(hr):
+                    if val is not None and math.isfinite(float(val)):
+                        per_rank[idx] = max(per_rank[idx], float(val))
+            finite = [v for v in per_rank if math.isfinite(v)]
+            if finite:
+                host_peak = (max(finite) / 1e9, min(finite) / 1e9)
+        if host_peak is None:
+            hosts = [float(r["host"]) for r in recs
+                     if r.get("host") is not None and math.isfinite(float(r["host"]))]
+            if hosts:
+                host_peak = (max(hosts) / 1e9, max(hosts) / 1e9)
+        top_rows = [row for row in rows if row.depth == 0 and row.device_gb is not None]
+        peaked = top_rows or [row for row in rows if row.device_gb is not None]
         top = max(peaked, key=lambda row: row.device_gb, default=None)
-        hosts = [float(r["host"]) for r in timing.records() if r.get("host") is not None]
         facts = getattr(self.runtime, "facts", None) or {}
         budget = float((facts.get("device_memory") or {}).get("budget") or 0.0) / 1e9
+        eff_hide_zero = bool(hide_zero) and not self._verbose()
+        eff_compile = self._compile_summary() if compile_summary is None else compile_summary
         self.heading("Timing")
         self.emit_lines(blocks.timing_lines(
-            rows, wall=float(wall), budget_gb=budget or None,
+            rows, wall=float(wall), compile_summary=eff_compile,
+            hide_zero=eff_hide_zero, append_other=append_other,
+            budget_gb=budget or None,
             device_peak=(top.device_gb, top.label) if top is not None else None,
-            host_peak=(max(hosts) / 1e9, max(hosts) / 1e9) if hosts else None))
+            host_peak=host_peak,
+            n_ranks=n_ranks if n_ranks > 1 else None))
         if top is not None:
             self.memory_budget_check(top.device_gb, top.label)
         self.memory_model()

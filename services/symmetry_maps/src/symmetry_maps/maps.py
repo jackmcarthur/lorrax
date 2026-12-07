@@ -8,6 +8,7 @@
 # GW driver.
 from functools import cached_property, lru_cache, partial
 from dataclasses import dataclass
+from typing import NamedTuple
 
 import numpy as np
 import jax
@@ -2263,7 +2264,7 @@ def spinor_rotation_for_sym_row(U_spinor_spatial, sym_idx, n_sym_spatial, *,
 
 
 def apply_spinor_rotation(U, coeff_last):
-    """Apply a scalar or Pauli-spinor rotation without a general GEMM; see docs/architecture/symmetry_register.md."""
+    """Apply a scalar, Pauli (2c), or block-diagonal Dirac bispinor (4c) rotation without a general GEMM; see docs/architecture/symmetry_register.md."""
     u_shape = np.shape(U)
     coeff_shape = np.shape(coeff_last)
     if len(u_shape) < 2 or len(coeff_shape) < 1:
@@ -2271,10 +2272,10 @@ def apply_spinor_rotation(U, coeff_last):
             "apply_spinor_rotation: expected U(...,a,c) and "
             f"coeff_last(...,c); got shapes {u_shape} and {coeff_shape}")
     ns = int(coeff_shape[-1])
-    if ns not in (1, 2):
+    if ns not in (1, 2, 4):
         raise ValueError(
-            "apply_spinor_rotation: spinor extent must be 1 (scalar/non-SOC) "
-            f"or 2 (SOC); got {ns}")
+            "apply_spinor_rotation: spinor extent must be 1 (scalar/non-SOC), "
+            f"2 (SOC/Pauli), or 4 (Dirac bispinor); got {ns}")
     if tuple(int(x) for x in u_shape[-2:]) != (ns, ns):
         raise ValueError(
             "apply_spinor_rotation: U's final axes must match the "
@@ -2287,11 +2288,23 @@ def apply_spinor_rotation(U, coeff_last):
     coeff_x = xp.asarray(coeff_last)
     if ns == 1:
         return xp.expand_dims(U_x[..., 0, 0] * coeff_x[..., 0], axis=-1)
+    if ns == 2:
+        out0 = (U_x[..., 0, 0] * coeff_x[..., 0]
+                + U_x[..., 0, 1] * coeff_x[..., 1])
+        out1 = (U_x[..., 1, 0] * coeff_x[..., 0]
+                + U_x[..., 1, 1] * coeff_x[..., 1])
+        return xp.stack((out0, out1), axis=-1)
+    # ns == 4: parity-graded Dirac bispinor block-diagonal 2x2 (+) 2x2 action
+    # diag(D_spin(s), det(R_cart(s_bar)) * D_spin(s)) — two 2-component FMA blocks, zero GEMM.
     out0 = (U_x[..., 0, 0] * coeff_x[..., 0]
             + U_x[..., 0, 1] * coeff_x[..., 1])
     out1 = (U_x[..., 1, 0] * coeff_x[..., 0]
             + U_x[..., 1, 1] * coeff_x[..., 1])
-    return xp.stack((out0, out1), axis=-1)
+    out2 = (U_x[..., 2, 2] * coeff_x[..., 2]
+            + U_x[..., 2, 3] * coeff_x[..., 3])
+    out3 = (U_x[..., 3, 2] * coeff_x[..., 2]
+            + U_x[..., 3, 3] * coeff_x[..., 3])
+    return xp.stack((out0, out1, out2, out3), axis=-1)
 
 
 def tau_phase_row(sym_mat_k, tau, g_kbar):
@@ -2336,6 +2349,7 @@ def unfold_psi(
     sym_mats_k,
     translations,
     U_spinor_spatial,
+    R_cart=None,
 ):
     """ψ at one full-BZ k from ψ at its IBZ representative ``kbar``; see docs/architecture/symmetry_register.md."""
     sym_idx = int(sym_idx)
@@ -2379,8 +2393,14 @@ def unfold_psi(
     # the static service application below contracts, so the array itself is
     # the only source that cannot disagree with what is about to be applied.
     ns = int(np.shape(cnk)[1])
+    # For ns=4 bispinors, det(R_cart[s_spatial]) == det(sym_mats_k[s_spatial]) by
+    # similarity invariance of the determinant; use caller-supplied R_cart when given.
+    R_for_parity = (R_cart if R_cart is not None
+                    else (np.asarray(sym_mats_k[:n_sym_spatial], dtype=np.float64)
+                          if ns == 4 else None))
     U_eff = spinor_rotation_for_sym_row(
-        U_spinor_spatial, sym_idx, n_sym_spatial, nspinor=ns)
+        U_spinor_spatial, sym_idx, n_sym_spatial, nspinor=ns,
+        R_cart=R_for_parity)
 
     # Spinor rotation.  For ns=1 (non-SOC) ``U_eff`` genuinely IS the 1x1
     # identity — the helper is told ``ns`` and returns it — so this
@@ -3299,7 +3319,7 @@ class SymMaps:
         return unfold_psi(
             coefficients, sym_idx=row, g_kbar=g_parent,
             sym_mats_k=self.sym_mats_k, translations=self.translations,
-            U_spinor_spatial=self.U_spinor)
+            U_spinor_spatial=self.U_spinor, R_cart=self.R_cart)
 
     @staticmethod
     def get_spinor_rotations(wfn, sym_matrices_cart):
@@ -3838,26 +3858,14 @@ def unfold_file_wedge_band_operator(sym, data, *, trs_rule):
 def unfold_file_wedge_polar_matrix(sym, data, *, component_axis=-3,
                                    time_odd=True, rows=None):
     """FILE-wedge polar band matrix → full BZ, on the input's backend; ``time_odd=False`` for a time-even vector (position); ``rows`` returns only those full-BZ rows; see docs/architecture/symmetry_register.md."""
-    out = unfold_file_wedge_to_full_bz(sym, data, rows=rows)
-    sym_rows = np.asarray(sym.sym_idx_k, dtype=np.int32)
-    rotations = np.asarray(sym.cartesian_action(
-        sym_rows, axial=False, time_odd=bool(time_odd)), dtype=np.float64)
-    if sym_rows.shape != (int(sym.nk_tot),):
-        raise ValueError(
-            "unfold_file_wedge_polar_matrix: sym.sym_idx_k must have one "
-            f"row per full k-point; got {sym_rows.shape}, expected "
-            f"({int(sym.nk_tot)},).")
-    if (rotations.ndim != 3 or rotations.shape[1:] != (3, 3)
-            or rotations.shape[0] != sym_rows.shape[0]):
-        raise ValueError(
-            "unfold_file_wedge_polar_matrix: invalid canonical symmetry-row "
-            f"map {sym_rows.shape} for Cartesian actions {rotations.shape}.")
-    if rows is not None:
-        rotations = rotations[np.asarray(rows, dtype=np.int64)]
-    return apply_band_matrix_symmetry(
-        out,
-        component_mix=rotations,
+    return unfold_vector(
+        sym,
+        data,
+        wedge="file",
+        axial=False,
+        time_odd=bool(time_odd),
         component_axis=component_axis,
+        rows=rows,
     )
 
 
@@ -3867,10 +3875,810 @@ def reduce_full_bz_to_file_wedge(sym, data):
     return _take_rows(data, rows)
 
 
-def unfold_star_wedge_to_full_bz(sym, data):
-    """STAR wedge → full BZ; see docs/architecture/symmetry_register.md."""
+def unfold_star_wedge_to_full_bz(sym, data, *, rows=None):
+    """STAR wedge → full BZ (``rows``: only those full-BZ rows); see docs/architecture/symmetry_register.md."""
     irr, sidx, nss = _star_tables_of(sym)
-    return star_broadcast(data, irr, sidx, nss, trs_reference="star_row")
+    return star_broadcast(data, irr, sidx, nss, trs_reference="star_row",
+                          rows=rows)
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# Canonical flat-IBZ primitives: band gauge sewing, vector/tensor unfolds,
+# and little-group k-orbit partitioning.
+# ─────────────────────────────────────────────────────────────────────────
+
+class BandGaugeSewing(NamedTuple):
+    """Sparse multiplet-block band-gauge sewing table across full-BZ k-points.
+
+    For canonical ``WfnLoader`` gauges (``is_identity=True``), ``diag_phases``
+    and ``blocks_by_k`` are ``None`` and :func:`apply_band_gauge` is an O(1)
+    identity fast-path.  For non-canonical gauges or stabilizer cosets,
+    ``diag_phases`` carries 1x1 phase factors ``(n_k, n_bands)`` and
+    ``blocks_by_k`` stores only degenerate multiplet blocks ``(lo, hi, U)``
+    with ``hi - lo >= 2`` that differ from identity.
+    """
+
+    is_identity: bool
+    n_k: int
+    n_bands: int
+    deg_tol: float
+    multiplet_slices: tuple
+    diag_phases: np.ndarray | None
+    blocks_by_k: tuple | None
+
+    def to_dense(self, rows=None) -> np.ndarray:
+        """Materialize ``(n_sel, n_bands, n_bands)`` complex128 sewing matrices."""
+        sel = (np.arange(self.n_k, dtype=np.int64) if rows is None
+               else np.asarray(rows, dtype=np.int64).reshape(-1))
+        n_sel = int(sel.size)
+        nb = int(self.n_bands)
+        eye = np.eye(nb, dtype=np.complex128)
+        out = np.broadcast_to(eye, (n_sel, nb, nb)).copy()
+        if self.is_identity:
+            return out
+        if self.diag_phases is not None:
+            diag_idx = np.arange(nb)
+            out[:, diag_idx, diag_idx] = self.diag_phases[sel]
+        if self.blocks_by_k is not None:
+            for pos, k in enumerate(sel):
+                for lo, hi, blk in self.blocks_by_k[int(k)]:
+                    out[pos, lo:hi, lo:hi] = blk
+        return out
+
+
+def _energy_multiplet_slices(energies_1d: np.ndarray, deg_tol: float) -> tuple[tuple[int, int], ...]:
+    """Partition band indices ``0..nb-1`` into contiguous energy multiplets."""
+    e = np.asarray(energies_1d, dtype=np.float64).reshape(-1)
+    nb = int(e.size)
+    if nb == 0:
+        return ()
+    slices: list[tuple[int, int]] = []
+    lo = 0
+    for b in range(1, nb):
+        if abs(float(e[b]) - float(e[b - 1])) > deg_tol:
+            slices.append((lo, b))
+            lo = b
+    slices.append((lo, nb))
+    return tuple(slices)
+
+
+def _polar_unitary(block: np.ndarray) -> np.ndarray:
+    """Nearest unitary matrix to ``block`` via SVD polar factor."""
+    u, _, vh = np.linalg.svd(np.asarray(block, dtype=np.complex128), full_matrices=False)
+    return u @ vh
+
+
+def band_gauge_sewing(
+    energies_wedge,
+    psi_ibz=None,
+    *,
+    sym,
+    is_canonical_wfn: bool = True,
+    deg_tol: float = 1.0e-5,
+) -> BandGaugeSewing:
+    """Build a sparse multiplet-block band-gauge sewing table.
+
+    Parameters
+    ----------
+    energies_wedge : array-like, shape (n_k_wedge, n_bands) or (n_k_tot, n_bands)
+        Band eigenvalues on the star wedge, file wedge, or full BZ (in Ry/eV
+        consistent with ``deg_tol``).
+    psi_ibz : array-like or callable, optional
+        When ``is_canonical_wfn=False`` (or when explicitly supplied), either:
+        - ``(nk_tot, nb, nb)`` (or ``(n_wedge, nb, nb)``) gauge matrices
+          projected onto energy multiplets and polar-orthonormalized;
+        - real-space FFT wavefunctions ``(nk_tot, nb, ns, nx, ny, nz)`` or
+          ``(nk_tot, nb, nx, ny, nz)`` used to compute exact multiplet overlaps
+          ``B_g(kbar)_{mn} = <psi_{m,k} | U_g | psi_{n,kbar}>``; or
+        - a callable ``fn(k_full, k_parent_full, sym_row, (lo, hi)) -> (d, d)``
+          returning the sewing block for one multiplet slice.
+    sym : SymMaps
+        Crystal symmetry table.
+    is_canonical_wfn : bool, default=True
+        When True and ``psi_ibz is None``, returns the O(1) identity sewing
+        fast-path valid for ``WfnLoader``'s canonical unfolded gauge.
+    deg_tol : float, default=1.0e-5
+        Adjacent-band energy threshold defining degenerate multiplets.
+
+    Returns
+    -------
+    BandGaugeSewing
+        Sparse multiplet-block sewing table consumed by :func:`apply_band_gauge`
+        and :func:`unfold_vector`.
+    """
+    e_arr = np.asarray(energies_wedge, dtype=np.float64)
+    if e_arr.ndim != 2:
+        raise ValueError(
+            f"band_gauge_sewing: energies_wedge must be 2-D (n_k, n_bands); got {e_arr.shape}."
+        )
+    nk_tot = int(sym.nk_tot)
+    nk_red = int(sym.nk_red)
+    irr, sidx, nss = _star_tables_of(sym)
+    star_rows, star_labels = _star_row_order(irr)
+    n_stars = int(star_labels.size)
+    n_ek, nb = int(e_arr.shape[0]), int(e_arr.shape[1])
+    if n_ek == nk_tot:
+        e_full = e_arr
+    elif n_ek == n_stars and (n_stars != nk_red or n_ek == n_stars):
+        pos = {int(v): i for i, v in enumerate(star_labels)}
+        take = np.array([pos[int(v)] for v in irr], dtype=np.int32)
+        e_full = e_arr[take]
+    elif n_ek == nk_red:
+        e_full = e_arr[irr]
+    else:
+        raise ValueError(
+            f"band_gauge_sewing: energies_wedge leading axis {n_ek} does not match "
+            f"nk_tot={nk_tot}, star wedge={n_stars}, or file wedge nk_red={nk_red}."
+        )
+
+    tol = float(deg_tol)
+    if tol < 0.0 or not np.isfinite(tol):
+        raise ValueError(f"band_gauge_sewing: deg_tol must be finite and >= 0; got {deg_tol!r}.")
+    # Build per-k multiplet slices once per unique wedge row, then broadcast by index.
+    mult_by_k = tuple(_energy_multiplet_slices(e_full[k], tol) for k in range(nk_tot))
+
+    if is_canonical_wfn and psi_ibz is None:
+        return BandGaugeSewing(
+            is_identity=True,
+            n_k=nk_tot,
+            n_bands=nb,
+            deg_tol=tol,
+            multiplet_slices=mult_by_k,
+            diag_phases=None,
+            blocks_by_k=None,
+        )
+
+    if psi_ibz is None:
+        raise ValueError(
+            "band_gauge_sewing: is_canonical_wfn=False requires psi_ibz "
+            "(gauge matrices, real-space wavefunctions, or overlap callable)."
+        )
+
+    kirr_full = np.asarray(sym.kirr_fullids, dtype=np.int32)
+    diag_phases = np.ones((nk_tot, nb), dtype=np.complex128)
+    blocks_by_k_list: list[tuple[tuple[int, int, np.ndarray], ...]] = []
+    id_tol = 1.0e-13
+    all_identity = True
+
+    if callable(psi_ibz):
+        for k in range(nk_tot):
+            k_parent_full = int(kirr_full[int(irr[k])])
+            g_row = int(sidx[k])
+            k_blocks: list[tuple[int, int, np.ndarray]] = []
+            for lo, hi in mult_by_k[k]:
+                d = hi - lo
+                raw_blk = np.asarray(psi_ibz(k, k_parent_full, g_row, (lo, hi)),
+                                     dtype=np.complex128)
+                if raw_blk.shape != (d, d):
+                    raise ValueError(
+                        f"band_gauge_sewing: callable returned shape {raw_blk.shape} "
+                        f"for multiplet ({lo}, {hi}) at k={k}; expected ({d}, {d})."
+                    )
+                u_blk = _polar_unitary(raw_blk)
+                if d == 1:
+                    ph = u_blk[0, 0]
+                    diag_phases[k, lo] = ph
+                    if abs(ph - 1.0) > id_tol:
+                        all_identity = False
+                else:
+                    if float(np.max(np.abs(u_blk - np.eye(d)))) > id_tol:
+                        k_blocks.append((lo, hi, u_blk))
+                        all_identity = False
+            blocks_by_k_list.append(tuple(k_blocks))
+    else:
+        arr = np.asarray(psi_ibz)
+        if arr.ndim == 3 and arr.shape[1:] == (nb, nb):
+            if arr.shape[0] == nk_tot:
+                G_full = arr.astype(np.complex128, copy=False)
+            elif arr.shape[0] == n_stars:
+                G_full = np.asarray(unfold_star_wedge_to_full_bz(sym, arr), dtype=np.complex128)
+            elif arr.shape[0] == nk_red:
+                G_full = np.asarray(unfold_file_wedge_to_full_bz(sym, arr), dtype=np.complex128)
+            else:
+                raise ValueError(
+                    f"band_gauge_sewing: gauge array leading axis {arr.shape[0]} "
+                    f"does not match nk_tot={nk_tot}, star wedge={n_stars}, or nk_red={nk_red}."
+                )
+            for k in range(nk_tot):
+                k_blocks = []
+                for lo, hi in mult_by_k[k]:
+                    d = hi - lo
+                    u_blk = _polar_unitary(G_full[k, lo:hi, lo:hi])
+                    if d == 1:
+                        ph = u_blk[0, 0]
+                        diag_phases[k, lo] = ph
+                        if abs(ph - 1.0) > id_tol:
+                            all_identity = False
+                    else:
+                        if float(np.max(np.abs(u_blk - np.eye(d)))) > id_tol:
+                            k_blocks.append((lo, hi, u_blk))
+                            all_identity = False
+                blocks_by_k_list.append(tuple(k_blocks))
+        elif arr.ndim in (5, 6) and arr.shape[0] == nk_tot and arr.shape[1] == nb:
+            # Real-space FFT wavefunctions: (nk_tot, nb, [ns,] nx, ny, nz).
+            if arr.ndim == 5:
+                psi_r = arr[:, :, None, :, :, :].astype(np.complex128, copy=False)
+            else:
+                psi_r = arr.astype(np.complex128, copy=False)
+            ns = int(psi_r.shape[2])
+            grid = tuple(int(v) for v in psi_r.shape[3:6])
+            n_rtot = int(np.prod(grid))
+            psi_flat = psi_r.reshape(nk_tot, nb, ns, n_rtot)
+            used_rows = np.unique(sidx)
+            pullbacks = sym.fft_grid_pullback(used_rows, grid)
+            pb_map = {int(r): pullbacks[i] for i, r in enumerate(used_rows)}
+            spin_mats = sym.spinor_action(used_rows, nspinor=ns)
+            sp_map = {int(r): np.asarray(spin_mats[i], dtype=np.complex128)
+                      for i, r in enumerate(used_rows)}
+            # Precompute flat fractional coordinates only if any k has nonzero umklapp G0.
+            kpts_full = np.asarray(sym.unfolded_kpts, dtype=np.float64)
+            S_all = np.asarray(sym.sym_mats_k, dtype=np.int64)
+            r_frac_flat = None
+            for k in range(nk_tot):
+                k_par = int(kirr_full[int(irr[k])])
+                g_row = int(sidx[k])
+                is_anti = g_row >= nss
+                pb = pb_map[g_row]
+                U_s = sp_map[g_row]
+                g0 = np.rint(kpts_full[k] - S_all[g_row] @ kpts_full[k_par]).astype(np.int64)
+                umk_ph = None
+                if np.any(g0 != 0):
+                    if r_frac_flat is None:
+                        ix, iy, iz = np.meshgrid(
+                            np.arange(grid[0]) / float(grid[0]),
+                            np.arange(grid[1]) / float(grid[1]),
+                            np.arange(grid[2]) / float(grid[2]),
+                            indexing="ij",
+                        )
+                        r_frac_flat = np.stack(
+                            [ix.ravel(), iy.ravel(), iz.ravel()], axis=1
+                        )
+                    umk_ph = np.exp(-2j * np.pi * (r_frac_flat @ g0.astype(np.float64)))
+                k_blocks = []
+                for lo, hi in mult_by_k[k]:
+                    d = hi - lo
+                    src = psi_flat[k_par, lo:hi][:, :, pb]  # (d, ns, n_rtot)
+                    if is_anti:
+                        src = np.conj(src)
+                    if umk_ph is not None:
+                        src = src * umk_ph[None, None, :]
+                    # Spinor rotate on axis 1
+                    src_rot = np.moveaxis(
+                        apply_spinor_rotation(U_s, np.moveaxis(src, 1, -1)), -1, 1)
+                    dst = psi_flat[k, lo:hi]  # (d, ns, n_rtot)
+                    ov = np.einsum("msr,nsr->mn", np.conj(dst), src_rot)
+                    u_blk = _polar_unitary(ov)
+                    if d == 1:
+                        ph = u_blk[0, 0]
+                        diag_phases[k, lo] = ph
+                        if abs(ph - 1.0) > id_tol:
+                            all_identity = False
+                    else:
+                        if float(np.max(np.abs(u_blk - np.eye(d)))) > id_tol:
+                            k_blocks.append((lo, hi, u_blk))
+                            all_identity = False
+                blocks_by_k_list.append(tuple(k_blocks))
+        else:
+            raise ValueError(
+                "band_gauge_sewing: unsupported psi_ibz shape "
+                f"{arr.shape}; expected (n_k, {nb}, {nb}), "
+                f"({nk_tot}, {nb}, [ns,] nx, ny, nz), or a callable."
+            )
+
+    if all_identity:
+        return BandGaugeSewing(
+            is_identity=True,
+            n_k=nk_tot,
+            n_bands=nb,
+            deg_tol=tol,
+            multiplet_slices=mult_by_k,
+            diag_phases=None,
+            blocks_by_k=None,
+        )
+    return BandGaugeSewing(
+        is_identity=False,
+        n_k=nk_tot,
+        n_bands=nb,
+        deg_tol=tol,
+        multiplet_slices=mult_by_k,
+        diag_phases=diag_phases,
+        blocks_by_k=tuple(blocks_by_k_list),
+    )
+
+
+def _is_identity_gauge(gauge) -> bool:
+    return gauge is None or (isinstance(gauge, BandGaugeSewing) and gauge.is_identity)
+
+
+def _apply_sparse_gauge_np(mat: np.ndarray, gauge: BandGaugeSewing, *,
+                           side: str, sel: np.ndarray) -> np.ndarray:
+    """Apply sparse ``BandGaugeSewing`` on left (``G @ M``) or right (``M @ G^H``) in NumPy."""
+    out = np.array(mat, dtype=np.result_type(mat.dtype, np.complex128), copy=True)
+    if gauge.diag_phases is not None:
+        ph = gauge.diag_phases[sel]  # (n_sel, nb)
+        if side == "left":
+            bshape = (ph.shape[0],) + (1,) * (out.ndim - 3) + (ph.shape[1], 1)
+            out *= ph.reshape(bshape)
+        else:
+            bshape = (ph.shape[0],) + (1,) * (out.ndim - 3) + (1, ph.shape[1])
+            out *= np.conj(ph).reshape(bshape)
+    if gauge.blocks_by_k is not None:
+        for pos, k in enumerate(sel):
+            blks = gauge.blocks_by_k[int(k)]
+            if not blks:
+                continue
+            for lo, hi, u_blk in blks:
+                if side == "left":
+                    # Restore pre-phase slice when diag_phases was identity on this block
+                    out[pos, ..., lo:hi, :] = np.einsum(
+                        "ij,...jb->...ib", u_blk, mat[pos, ..., lo:hi, :])
+                else:
+                    out[pos, ..., :, lo:hi] = np.einsum(
+                        "...aj,ij->...ai", out[pos, ..., :, lo:hi], np.conj(u_blk))
+    return out
+
+
+def apply_band_gauge(matrix, gauge_left, gauge_right=None, *, rows=None):
+    """Apply band-gauge sewing ``G_left @ matrix @ G_right^dagger`` on trailing band axes.
+
+    When both ``gauge_left`` and ``gauge_right`` are ``None`` or canonical
+    identity :class:`BandGaugeSewing` tables, returns ``matrix`` directly in
+    O(1) time with zero copies and zero FLOPs.
+    """
+    right = gauge_left if gauge_right is None else gauge_right
+    if _is_identity_gauge(gauge_left) and _is_identity_gauge(right):
+        return matrix
+
+    is_jax = (isinstance(matrix, (jax.Array, jax.core.Tracer))
+              or isinstance(gauge_left, (jax.Array, jax.core.Tracer))
+              or isinstance(right, (jax.Array, jax.core.Tracer)))
+    xp = jnp if is_jax else np
+    out = xp.asarray(matrix)
+    if out.ndim < 2:
+        raise ValueError(
+            f"apply_band_gauge: matrix must have >= 2 trailing band axes; got shape {out.shape}."
+        )
+    nk_out = int(out.shape[0]) if out.ndim >= 3 else 1
+    sel = (np.arange(nk_out, dtype=np.int64) if rows is None
+           else np.asarray(rows, dtype=np.int64).reshape(-1))
+
+    if not is_jax and isinstance(gauge_left, BandGaugeSewing) and isinstance(right, BandGaugeSewing):
+        squeeze_0 = out.ndim == 2
+        cur = out[None, :, :] if squeeze_0 else out
+        if not gauge_left.is_identity:
+            cur = _apply_sparse_gauge_np(cur, gauge_left, side="left", sel=sel)
+        if not right.is_identity:
+            cur = _apply_sparse_gauge_np(cur, right, side="right", sel=sel)
+        return cur[0] if squeeze_0 else cur
+
+    def _resolve_dense(g):
+        if _is_identity_gauge(g):
+            return None
+        if isinstance(g, BandGaugeSewing):
+            g_arr = xp.asarray(g.to_dense(rows=sel))
+        else:
+            g_arr = xp.asarray(g)
+            if rows is not None and g_arr.ndim >= 3 and g_arr.shape[0] != sel.size:
+                g_arr = g_arr[sel]
+        if g_arr.ndim == 2:
+            return g_arr.reshape((1,) * (out.ndim - 2) + g_arr.shape)
+        if g_arr.ndim == 3:
+            return g_arr.reshape((g_arr.shape[0],) + (1,) * (out.ndim - 3) + g_arr.shape[1:])
+        return g_arr
+
+    gl = _resolve_dense(gauge_left)
+    gr = _resolve_dense(right)
+    if gl is not None:
+        out = gl @ out
+    if gr is not None:
+        out = out @ xp.swapaxes(xp.conj(gr), -1, -2)
+    return out
+
+
+def _unfold_wedge_and_sym_actions(sym, data_wedge, *, wedge: str, rows=None):
+    """Unfold the k-axis from ``'star'`` or ``'file'`` wedge and return full-BZ metadata.
+
+    Returns ``(out, sym_rows, ref_rows, trs_rel)`` where ``ref_rows`` is ``None``
+    for the file wedge and the per-k star reference full-BZ row for the star wedge.
+    """
+    if wedge not in ("star", "file"):
+        raise ValueError(
+            f"wedge must be 'star' or 'file'; got {wedge!r}."
+        )
+    irr, sidx, nss = _star_tables_of(sym)
+    nk_tot = int(sym.nk_tot)
+    if sidx.shape != (nk_tot,):
+        raise ValueError(
+            f"sym.sym_idx_k must have shape ({nk_tot},); got {sidx.shape}."
+        )
+    if wedge == "file":
+        out = unfold_file_wedge_to_full_bz(sym, data_wedge, rows=rows)
+        ref_rows = None
+        trs_rel = (sidx >= nss)
+    else:
+        n_rows = int(np.shape(data_wedge)[0])
+        star_rows, star_labels = _star_row_order(irr)
+        if n_rows != int(star_labels.size):
+            raise ValueError(
+                f"unfold with wedge='star': operand has {n_rows} rows but "
+                f"the STAR wedge has {int(star_labels.size)} orbits "
+                f"(file wedge sym.nk_red={int(sym.nk_red)})."
+            )
+        out = unfold_star_wedge_to_full_bz(sym, data_wedge, rows=rows)
+        ref_rows, trs_rel = _star_conj_flags(irr, sidx, nss)
+    return out, sidx, ref_rows, np.asarray(trs_rel, dtype=bool)
+
+
+def _relative_cartesian_rotations(sym, sym_rows, ref_rows, *, axial: bool,
+                                  time_odd: bool, rows=None) -> np.ndarray:
+    """Per-full-k forward 3x3 Cartesian rotation relative to the wedge reference."""
+    rot = np.asarray(
+        sym.cartesian_action(sym_rows, axial=bool(axial), time_odd=bool(time_odd)),
+        dtype=np.float64,
+    )
+    if rot.ndim != 3 or rot.shape[1:] != (3, 3) or rot.shape[0] != sym_rows.shape[0]:
+        raise ValueError(
+            f"invalid Cartesian action table shape {rot.shape} for sym_rows {sym_rows.shape}."
+        )
+    if ref_rows is not None:
+        # For a star wedge, V[ref] = R(s_ref) C_{s_ref}(V_ibz), so
+        # V[k] = (R(s_k) R(s_ref)^T) C_{s_k XOR s_ref}(V[ref]).
+        rot_ref = rot[ref_rows]
+        rot = np.einsum("kij,klj->kil", rot, rot_ref)
+    if rows is not None:
+        rot = rot[np.asarray(rows, dtype=np.int64)]
+    return rot
+
+
+def _contract_cartesian_axis(arr, rot: np.ndarray, axis: int):
+    """Apply ``rot[k, out, in]`` along ``axis`` (> 0) on NumPy or JAX backend."""
+    is_jax = isinstance(arr, (jax.Array, jax.core.Tracer))
+    xp = jnp if is_jax else np
+    x = xp.asarray(arr)
+    ax = int(axis)
+    if ax < 0:
+        ax += x.ndim
+    if ax <= 0 or ax >= x.ndim:
+        raise ValueError(
+            f"component axis {axis} resolves to {ax}, which must be in [1, {x.ndim})."
+        )
+    if int(x.shape[ax]) != 3:
+        raise ValueError(
+            f"Cartesian component axis {axis} (resolved {ax}) must have extent 3; "
+            f"got shape {x.shape}."
+        )
+    R = xp.asarray(rot, dtype=xp.result_type(x.dtype, xp.float64))
+    moved = xp.moveaxis(x, ax, 1)
+    # Leading axis 0 is k; axis 1 is the 3-component slot; remaining axes pass through untouched.
+    contracted = xp.einsum("koi,ki...->ko...", R, moved)
+    return xp.moveaxis(contracted, 1, ax)
+
+
+def unfold_vector(
+    sym,
+    data_wedge,
+    *,
+    wedge: str = "star",
+    axial: bool = False,
+    time_odd: bool = True,
+    component_axis: int = -3,
+    rows=None,
+    band_gauge=None,
+):
+    """Unfold a Cartesian vector (polar or axial, time-even or time-odd) from IBZ to full BZ.
+
+    Works on both ``"star"`` (``n_orbits`` rows) and ``"file"`` (``sym.nk_red``
+    rows) wedges, on NumPy or JAX (preserving sharding), and for any tensor
+    shape with leading k-axis 0 and a 3-component Cartesian axis ``component_axis``
+    (e.g. ``(nk, 3, nb, nb)`` band matrices with ``component_axis=-3``, or
+    ``(nk, 3)`` / ``(nk, nb, 3)`` vectors with ``component_axis=-1``).
+
+    For operation ``s`` with spatial rotation ``R_fwd(s)`` and antiunitary bit
+    ``theta_s``:
+
+    .. math::
+        V(s k) = (-1)^{\\text{time\\_odd}\\,\\theta_s}
+                 (\\det R_{\\text{fwd}})^{\\text{axial}}
+                 R_{\\text{fwd}}(s)\\, \\mathcal{C}_s(V(k)),
+
+    with relative rotations ``R(s_k) R(s_ref)^T`` and ``theta_k XOR theta_ref``
+    automatically applied on the ``"star"`` wedge when a star's reference row
+    is non-identity.  Optional ``band_gauge`` applies endpoint band sewing via
+    :func:`apply_band_gauge`.
+    """
+    out, sidx, ref_rows, _ = _unfold_wedge_and_sym_actions(
+        sym, data_wedge, wedge=wedge, rows=rows)
+    rotations = _relative_cartesian_rotations(
+        sym, sidx, ref_rows, axial=bool(axial), time_odd=bool(time_odd), rows=rows)
+    if band_gauge is not None:
+        out = apply_band_gauge(out, band_gauge, rows=rows)
+    # Delegate to apply_band_matrix_symmetry when operating on band-matrix layouts
+    # (ndim >= 3 and component_axis before the two trailing band axes) for exact
+    # compatibility with unfold_file_wedge_polar_matrix; otherwise contract directly.
+    ndim = int(np.ndim(out))
+    ax = int(component_axis)
+    if ax < 0:
+        ax += ndim
+    if ndim >= 3 and 0 < ax < ndim - 2:
+        return apply_band_matrix_symmetry(
+            out, component_mix=rotations, component_axis=ax)
+    return _contract_cartesian_axis(out, rotations, ax)
+
+
+def unfold_tensor(
+    sym,
+    data_wedge,
+    *,
+    rank: int = 2,
+    axial=(False, False),
+    time_odd: bool = False,
+    component_axes=(-4, -3),
+    wedge: str = "star",
+    rows=None,
+    band_gauge=None,
+):
+    """Unfold a rank-``r`` Cartesian tensor from ``"star"`` or ``"file"`` wedge to full BZ.
+
+    Applies the exact rank-``r`` space-time tensor transformation:
+
+    .. math::
+        T_{a_1 \\dots a_r}(s k)
+        = (-1)^{\\text{time\\_odd}\\,\\theta_s}
+          \\prod_{m=1}^{r} (\\det R_{\\text{fwd}})^{\\text{axial}_m}
+                           R_{\\text{fwd}, a_m b_m}(s)\\,
+          \\mathcal{C}_s\\big(T_{b_1 \\dots b_r}(k)\\big),
+
+    applying the global time-reversal parity ``(-1)^(time_odd * theta)`` once
+    (never cancelling on even-rank tensors) and contracting each Cartesian axis
+    sequentially via pairwise einsums (no high-arity einsums).
+    """
+    r = int(rank)
+    if r < 1:
+        raise ValueError(f"unfold_tensor: rank must be >= 1; got {rank!r}.")
+    if isinstance(axial, (bool, np.bool_)):
+        axial_flags = (bool(axial),) * r
+    else:
+        axial_flags = tuple(bool(v) for v in axial)
+        if len(axial_flags) != r:
+            raise ValueError(
+                f"unfold_tensor: axial length {len(axial_flags)} must equal rank={r}."
+            )
+    if isinstance(component_axes, (int, np.integer)):
+        axes_raw = (int(component_axes),)
+    else:
+        axes_raw = tuple(int(a) for a in component_axes)
+    if len(axes_raw) != r:
+        raise ValueError(
+            f"unfold_tensor: component_axes length {len(axes_raw)} must equal rank={r}."
+        )
+
+    out, sidx, ref_rows, trs_rel = _unfold_wedge_and_sym_actions(
+        sym, data_wedge, wedge=wedge, rows=rows)
+    if band_gauge is not None:
+        out = apply_band_gauge(out, band_gauge, rows=rows)
+
+    ndim = int(np.ndim(out))
+    norm_axes = tuple(a + ndim if a < 0 else a for a in axes_raw)
+    if len(set(norm_axes)) != r:
+        raise ValueError(
+            f"unfold_tensor: component_axes {axes_raw} (resolved {norm_axes}) must be distinct."
+        )
+    for raw_a, ax in zip(axes_raw, norm_axes):
+        if ax <= 0 or ax >= ndim:
+            raise ValueError(
+                f"unfold_tensor: component axis {raw_a} (resolved {ax}) must be in [1, {ndim})."
+            )
+        if int(np.shape(out)[ax]) != 3:
+            raise ValueError(
+                f"unfold_tensor: axis {raw_a} (resolved {ax}) must have extent 3; "
+                f"got shape {np.shape(out)}."
+            )
+
+    R_polar = _relative_cartesian_rotations(
+        sym, sidx, ref_rows, axial=False, time_odd=False, rows=rows)
+    R_axial = (
+        _relative_cartesian_rotations(
+            sym, sidx, ref_rows, axial=True, time_odd=False, rows=rows)
+        if any(axial_flags) else None
+    )
+    trs_sel = trs_rel[np.asarray(rows, dtype=np.int64)] if rows is not None else trs_rel
+    t_sign = np.where(trs_sel, -1.0, 1.0)[:, None, None] if bool(time_odd) else None
+
+    cur = out
+    for slot, (ax, is_ax) in enumerate(zip(norm_axes, axial_flags)):
+        R_slot = R_axial if is_ax else R_polar
+        if slot == 0 and t_sign is not None:
+            R_slot = R_slot * t_sign
+        cur = _contract_cartesian_axis(cur, R_slot, ax)
+    return cur
+
+
+class LittleGroupKOrbits(NamedTuple):
+    """Partition of the full-BZ k-grid into disjoint orbits under the little group ``G_q``.
+
+    ``G_q = {g in active_rows : S_g q == q (mod Z^3)}`` (with ``S_g = sym.sym_mats_k[g]``
+    already including ``-S`` for antiunitary rows).
+
+    Fields
+    ------
+    q_full_idx : int
+        Full-BZ index of ``q`` in ``sym.kvecs_asints``.
+    lg_sym_idx : (lg_size,) int32
+        Canonical symmetry row indices (indexing ``sym.sym_mats_k``) in ``G_q``.
+    rep_k : (n_orbits,) int32
+        Full-BZ k-index of each disjoint ``G_q``-orbit representative.
+    k_to_orb : (nk_tot,) int32
+        Orbit index in ``[0, n_orbits)`` for every full-BZ ``k``.
+    k_to_lg_op : (nk_tot,) int32
+        Canonical symmetry row ``g`` in ``lg_sym_idx`` such that
+        ``S_g k_rep == k (mod Z^3)``, with the identity row at each representative.
+    orb_weights : (n_orbits,) int32
+        Multiplicity (number of full-BZ k-points) of each orbit; sums to ``nk_tot``.
+    n_orbits : int
+        Total number of disjoint ``G_q``-orbits.
+    lg_size : int
+        Order ``|G_q|`` of the little group.
+    """
+
+    q_full_idx: int
+    lg_sym_idx: np.ndarray
+    rep_k: np.ndarray
+    k_to_orb: np.ndarray
+    k_to_lg_op: np.ndarray
+    orb_weights: np.ndarray
+    n_orbits: int
+    lg_size: int
+
+
+def little_group_k_orbits(sym, q_full_idx: int, *, active_rows=None) -> LittleGroupKOrbits:
+    """Partition full-BZ k-points into disjoint orbits under ``G_q = {g : S_g q == q (mod Z^3)}``.
+
+    Supports both unshifted and shifted uniform k-grids, and both unitary and
+    antiunitary little-group elements authorized by ``active_rows`` (defaulting
+    to ``sym.active_symmetry_rows``).
+    """
+    q_idx = int(q_full_idx)
+    kvecs_int = np.asarray(sym.kvecs_asints, dtype=np.int64)
+    kpts = np.asarray(sym.unfolded_kpts, dtype=np.float64)
+    nk_tot = int(kpts.shape[0])
+    if kvecs_int.ndim != 2 or kvecs_int.shape != (nk_tot, 3):
+        raise ValueError(
+            f"little_group_k_orbits: kvecs_asints shape {kvecs_int.shape} "
+            f"disagrees with unfolded_kpts shape {kpts.shape}."
+        )
+    if q_idx < 0 or q_idx >= nk_tot:
+        raise ValueError(
+            f"little_group_k_orbits: q_full_idx={q_idx} outside [0, {nk_tot})."
+        )
+
+    if hasattr(sym, "_q_map_grid") and sym._q_map_grid is not None:
+        grid = np.asarray(sym._q_map_grid, dtype=np.int64).reshape(3)
+    else:
+        grid = np.max(kvecs_int, axis=0) + 1
+    if grid.shape != (3,) or np.any(grid <= 0) or int(np.prod(grid)) != nk_tot:
+        raise ValueError(
+            f"little_group_k_orbits: invalid kgrid {grid.tolist()} for nk_tot={nk_tot}."
+        )
+
+    mats = np.asarray(sym.sym_mats_k, dtype=np.int64)
+    if mats.ndim != 3 or mats.shape[1:] != (3, 3):
+        raise ValueError(
+            f"little_group_k_orbits: sym_mats_k must have shape (n_sym, 3, 3); got {mats.shape}."
+        )
+    n_sym = int(mats.shape[0])
+    n_spatial = n_sym // 2 if n_sym % 2 == 0 else n_sym
+
+    if active_rows is None:
+        raw_active = getattr(sym, "active_symmetry_rows", np.arange(n_sym, dtype=np.int32))
+    else:
+        raw_active = active_rows
+    act = np.asarray(raw_active, dtype=np.int64).reshape(-1)
+    if (act.size == 0 or np.unique(act).size != act.size
+            or np.any(act < 0) or np.any(act >= n_sym)):
+        raise ValueError(
+            f"little_group_k_orbits: active_rows must be a nonempty unique subset "
+            f"of [0, {n_sym}); got {act.tolist()}."
+        )
+
+    # Exact integer common-denominator stabilizer test: S_g q == q (mod Z^3).
+    denom = int(np.lcm.reduce(grid))
+    q_scaled = kvecs_int[q_idx] * (denom // grid)
+    fixes_q = np.all((mats[act] @ q_scaled - q_scaled) % denom == 0, axis=1)
+    lg_candidates = act[fixes_q]
+
+    # Map S_g k -> full-BZ k-index (handles arbitrary shifted/unshifted grids).
+    lookup = _integer_grid_lookup(kvecs_int, grid)
+    shift_frac = np.mod(kpts[0] - kvecs_int[0].astype(np.float64) / grid, 1.0)
+    # Check uniform shifted grid coordinates; fall back to quantized periodic keys if irregular.
+    is_uniform = (
+        lookup is not None
+        and np.allclose(
+            np.mod(kpts - (shift_frac[None, :] + kvecs_int / grid[None, :]), 1.0),
+            np.round(np.mod(kpts - (shift_frac[None, :] + kvecs_int / grid[None, :]), 1.0)),
+            atol=1.0e-6,
+        )
+    )
+    if not is_uniform:
+        key_scale = np.int64(100_000_000)
+        k_keys = np.mod(np.rint(np.mod(kpts, 1.0) * key_scale).astype(np.int64), key_scale)
+        key_lookup = {tuple(int(v) for v in row): i for i, row in enumerate(k_keys)}
+
+    valid_lg: list[int] = []
+    lg_perms: list[np.ndarray] = []
+    for g in lg_candidates:
+        S = mats[int(g)]
+        img = kpts @ S.T
+        if is_uniform:
+            raw_n = (img - shift_frac[None, :]) * grid[None, :]
+            rnd_n = np.rint(raw_n)
+            if float(np.max(np.abs(raw_n - rnd_n))) > 1.0e-6:
+                continue
+            n_mod = rnd_n.astype(np.int64) % grid[None, :]
+            flat = (n_mod[:, 0] * grid[1] + n_mod[:, 1]) * grid[2] + n_mod[:, 2]
+            perm = lookup[flat]
+        else:
+            img_keys = np.mod(np.rint(np.mod(img, 1.0) * key_scale).astype(np.int64), key_scale)
+            perm = np.fromiter(
+                (key_lookup.get(tuple(int(v) for v in row), -1) for row in img_keys),
+                dtype=np.int32, count=nk_tot,
+            )
+            if np.any(perm < 0):
+                continue
+        if np.unique(perm).size != nk_tot:
+            continue
+        valid_lg.append(int(g))
+        lg_perms.append(perm.astype(np.int32))
+
+    # Order little-group ops: spatial identity first, then remaining spatial, then antiunitary.
+    eye3 = np.eye(3, dtype=np.int64)
+    order = sorted(
+        range(len(valid_lg)),
+        key=lambda i: (
+            0 if (valid_lg[i] < n_spatial and np.array_equal(mats[valid_lg[i]], eye3)) else 1,
+            0 if valid_lg[i] < n_spatial else 1,
+            valid_lg[i],
+        ),
+    )
+    lg_sym_idx = np.asarray([valid_lg[i] for i in order], dtype=np.int32)
+    perms_ordered = [lg_perms[i] for i in order]
+    if lg_sym_idx.size == 0:
+        raise ValueError(
+            f"little_group_k_orbits: no active symmetry row in {act.tolist()} "
+            f"preserves both q_full_idx={q_idx} and the k-grid."
+        )
+
+    k_to_orb = np.full(nk_tot, -1, dtype=np.int32)
+    k_to_lg_op = np.full(nk_tot, -1, dtype=np.int32)
+    rep_k_list: list[int] = []
+
+    for k in range(nk_tot):
+        if k_to_orb[k] >= 0:
+            continue
+        orb = len(rep_k_list)
+        rep_k_list.append(k)
+        for g, perm in zip(lg_sym_idx, perms_ordered):
+            img_k = int(perm[k])
+            if k_to_orb[img_k] < 0:
+                k_to_orb[img_k] = orb
+                k_to_lg_op[img_k] = int(g)
+        if k_to_orb[k] < 0:
+            # Guard in case identity row was excluded from active_rows
+            k_to_orb[k] = orb
+            k_to_lg_op[k] = int(lg_sym_idx[0])
+
+    rep_k = np.asarray(rep_k_list, dtype=np.int32)
+    n_orbits = int(rep_k.size)
+    orb_weights = np.bincount(k_to_orb, minlength=n_orbits).astype(np.int32)
+    return LittleGroupKOrbits(
+        q_full_idx=q_idx,
+        lg_sym_idx=lg_sym_idx,
+        rep_k=rep_k,
+        k_to_orb=k_to_orb,
+        k_to_lg_op=k_to_lg_op,
+        orb_weights=orb_weights,
+        n_orbits=n_orbits,
+        lg_size=int(lg_sym_idx.size),
+    )
 
 
 def star_spread(A_full, irr_idx_k, sym_idx_k, n_sym_spatial):

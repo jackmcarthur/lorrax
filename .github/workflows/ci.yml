@@ -1,0 +1,96 @@
+# Continuous integration for LORRAX:
+#   1. lint      — 15 static AST lint suites, pyflakes F821/F823, input_reference
+#                  drift, >1 MB blob scan, and secrets grep via release_check.sh
+#   2. cpu-tests — CPU unit & subsystem tests on an emulated 2x2 (P=4) host mesh
+#   3. docs      — strict MkDocs build of the documentation site
+name: ci
+
+on:
+  push:
+    branches: [main, "ag/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  lint:
+    name: Static lint & release checks (15 AST gates)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install lint runners
+        run: python3 -m pip install --no-cache-dir pytest pyflakes
+      - name: Run tools/release_check.sh
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ -n "${GITHUB_BASE_REF:-}" ]; then
+            BASE_REF="origin/${GITHUB_BASE_REF}"
+          elif git rev-parse --verify --quiet "origin/main^{commit}" >/dev/null; then
+            BASE_REF="origin/main"
+          else
+            BASE_REF="HEAD~1"
+          fi
+          RC_BASE_REF="$BASE_REF" \
+          LORRAX_PY="$(command -v python3)" \
+          RC_PYFLAKES_PYTHON="$(command -v python3)" \
+          bash tools/release_check.sh
+
+  cpu-tests:
+    name: CPU unit & subsystem tests (P=4 host mesh)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Sync CPU environment
+        run: uv sync --frozen --group dev --group jax
+      - name: Run CPU tests (P=4 emulated 2x2 mesh)
+        env:
+          JAX_PLATFORMS: cpu
+          XLA_FLAGS: "--xla_force_host_platform_device_count=4"
+          OPENBLAS_NUM_THREADS: "1"
+          OMP_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+          HDF5_USE_FILE_LOCKING: "FALSE"
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          if [ -d tests/unit ] || [ -d tests/subsys ]; then
+            TARGETS=()
+            [ -d tests/unit ] && TARGETS+=(tests/unit)
+            [ -d tests/subsys ] && TARGETS+=(tests/subsys)
+            uv run --no-sync pytest -q -p no:cacheprovider "${TARGETS[@]}"
+          else
+            uv run --no-sync pytest -q -p no:cacheprovider tests --ignore=tests/hsuite -k "not gate"
+          fi
+
+  docs:
+    name: Docs build (mkdocs --strict)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install MkDocs dependencies
+        run: |
+          python3 -m pip install --no-cache-dir \
+            "mkdocs>=1.6.1" \
+            "mkdocs-material>=9.6.20" \
+            "mkdocstrings>=0.30.1" \
+            "mkdocstrings-python>=1.18.2"
+      - name: Build documentation site (strict)
+        run: mkdocs build --strict -d "$RUNNER_TEMP/_docs_site"

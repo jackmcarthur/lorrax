@@ -25,7 +25,7 @@ from __future__ import annotations
 import numpy as np
 import jax.numpy as jnp
 from jax.sharding import Mesh
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from ffi import _services      # noqa: F401  (path bootstrap; dies with the
                                  # owner's workspace fix -- see _services.py)
@@ -385,6 +385,211 @@ def candidate_k_schedule(wfn, sym, k_weights, per_k: float):
     return selected_rows, weights, nk, nk_full, k_batch, n_chunks
 
 
+class StarWedgeSketchPlan(NamedTuple):
+    """Star-wedge schedule and candidate permutation tables for ``q=0`` sketching.
+
+    When the candidate pool is orbit-closed under the spatial symmetry rows
+    used by ``sym.sym_idx_k``, the full-BZ ``q=0`` pair Gram is identically
+
+        G_{q=0}[a, a'] = sum_{p in star_wedge} sum_{k in star(p)}
+                             w_k C_{s(k)}[ G_p[alpha_{s0(k)}(a), alpha_{s0(k)}(a')] ],
+
+    for both the charge channel (``ns=1, 2, 4``) and the stacked transverse
+    current channel (``ns=4``, since ``R_cart`` is orthogonal and ``(-1)^2 = 1``
+    under TRS).  Only the ``n_parents`` star-wedge parent faces are loaded,
+    3D-IFFT'd, and GEMM-sketched; every star member is accumulated from its
+    parent's sketch via ``sym_perm`` and optional antiunitary conjugation.
+    """
+    parent_full_rows: np.ndarray     # (n_parents,) int64: identity full-BZ row of each active parent
+    parent_wfn_rows: np.ndarray      # (n_parents,) int32: canonical raw WFN parent IDs (PRNG stream)
+    sym_perm: np.ndarray             # (n_sym_used, M) int32: compact spatial candidate source maps
+    is_identity_perm: bool           # True when every used spatial op acts as identity (e.g. TRS-only)
+    star_len: np.ndarray             # (n_parents,) int32: active star size per parent
+    star_perm_slot: np.ndarray       # (n_parents, max_star) int32: index into ``sym_perm``
+    star_is_trs: np.ndarray          # (n_parents, max_star) bool: antiunitary conjugation flag
+    star_sqrt_w: np.ndarray          # (n_parents, max_star) float64: sqrt(w_k), 0 on padded slots
+    star_k_ids: np.ndarray           # (n_parents, max_star) int32: full-BZ k row (canonical PRNG key)
+    star_k_pos: np.ndarray           # (n_parents, max_star) int32: index in positive-weight full-BZ order
+    n_parents: int
+    nk: int
+    nk_full: int
+    k_batch: int
+    n_chunks: int
+
+
+def candidate_star_wedge_plan(
+    wfn,
+    sym,
+    cand_idx,
+    k_weights,
+    per_k: float,
+) -> StarWedgeSketchPlan | None:
+    """Build a star-wedge ``q=0`` sketch plan when symmetry reduction is exact.
+
+    Returns ``None`` (signalling exact full-BZ fallback) whenever ``sym`` is
+    absent, carries a trivial full-BZ view, yields no reduction
+    (``n_parents >= nk``), lacks an identity full-BZ representative per parent,
+    or ``cand_idx`` is not exactly orbit-closed under the active spatial ops.
+    """
+    if sym is None or getattr(sym, "parent_k_domain", None) == "full_bz":
+        return None
+    from runtime.tiles import tile_units
+    from symmetry_maps import (
+        centroid_source_map_and_wrap,
+        star_tables_of,
+        star_wedge_rows,
+    )
+
+    nk_full = int(sym.nk_tot)
+    weights = (np.full(nk_full, 1.0 / nk_full) if k_weights is None
+               else np.asarray(k_weights, dtype=np.float64))
+    if (weights.shape != (nk_full,) or not np.isfinite(weights).all()
+            or np.any(weights < 0)
+            or not np.isclose(weights.sum(), 1.0, rtol=1e-12, atol=1e-14)):
+        raise ValueError("the candidate sketch needs normalized nonnegative full-BZ k weights")
+
+    selected_rows = np.flatnonzero(weights > 0)
+    nk = int(selected_rows.size)
+    if nk <= 1:
+        return None
+    pos_of_full = np.full(nk_full, -1, dtype=np.int32)
+    pos_of_full[selected_rows] = np.arange(nk, dtype=np.int32)
+
+    wfn_rows, irr_idx_wedge = star_wedge_rows(sym)
+    irr_idx_k, sym_idx_k, n_sym_spatial = star_tables_of(sym)
+    if n_sym_spatial < 1:
+        return None
+
+    # Active stars: those with at least one positive-weight member.
+    active_wfn_rows: list[int] = []
+    active_members: list[np.ndarray] = []
+    for slot, raw_p in enumerate(wfn_rows):
+        members = selected_rows[irr_idx_wedge[selected_rows] == slot]
+        if members.size > 0:
+            active_wfn_rows.append(int(raw_p))
+            active_members.append(members)
+
+    n_parents = len(active_wfn_rows)
+    if n_parents == 0 or n_parents >= nk:
+        return None
+
+    sym_mats = np.asarray(sym.sym_matrices[:n_sym_spatial], dtype=np.int64)
+    translations = np.asarray(sym.translations[:n_sym_spatial], dtype=np.float64)
+    tau_frac = translations / (2.0 * np.pi)
+    eye3 = np.eye(3, dtype=np.int64)
+    id_candidates = [
+        s for s in range(n_sym_spatial)
+        if np.array_equal(sym_mats[s], eye3) and np.all(np.abs(tau_frac[s]) <= 1e-12)
+    ]
+    if not id_candidates:
+        return None
+    id_op = int(id_candidates[0])
+
+    # Exact identity full-BZ row for each active parent so load_candidate_faces
+    # reads and 3D-IFFTs each raw parent directly with zero unfolding overhead.
+    kirr_fullids = getattr(sym, "kirr_fullids", None)
+    parent_full_rows = np.empty(n_parents, dtype=np.int64)
+    for i, p in enumerate(active_wfn_rows):
+        k_rep = -1
+        if kirr_fullids is not None and 0 <= p < len(kirr_fullids):
+            cand_k = int(kirr_fullids[p])
+            if (0 <= cand_k < nk_full
+                    and int(irr_idx_k[cand_k]) == p
+                    and int(sym_idx_k[cand_k]) == id_op):
+                k_rep = cand_k
+        if k_rep < 0:
+            hits = np.flatnonzero((irr_idx_k == p) & (sym_idx_k == id_op))
+            if hits.size == 0:
+                return None
+            k_rep = int(hits[0])
+        parent_full_rows[i] = k_rep
+
+    cand_np = np.asarray(cand_idx, dtype=np.int64)
+    if cand_np.ndim != 2 or cand_np.shape[1] != 3 or cand_np.shape[0] == 0:
+        return None
+    M = int(cand_np.shape[0])
+    fft_grid = tuple(int(v) for v in wfn.fft_grid)
+    grid_arr = np.asarray(fft_grid, dtype=np.int64)
+    if (np.any(cand_np < 0) or np.any(cand_np >= grid_arr[None, :])):
+        return None
+
+    used_sym_all = np.unique(sym_idx_k[selected_rows])
+    used_spatial = np.unique(used_sym_all % n_sym_spatial)
+
+    if used_spatial.size == 1 and int(used_spatial[0]) == id_op:
+        sym_perm_compact = np.arange(M, dtype=np.int32)[None, :]
+        spatial_to_slot = {id_op: 0}
+        is_identity_perm = True
+    else:
+        # Require distinct candidate cells, grid-commensurate translations, and
+        # exact orbit closure under every active spatial operation.
+        flat_keys = (cand_np[:, 0] * grid_arr[1] + cand_np[:, 1]) * grid_arr[2] + cand_np[:, 2]
+        if np.unique(flat_keys).size != M:
+            return None
+        tau_steps = tau_frac[used_spatial] * grid_arr[None, :].astype(np.float64)
+        if np.max(np.abs(tau_steps - np.rint(tau_steps))) > 1e-6:
+            return None
+        try:
+            sym_perm_all, _ = centroid_source_map_and_wrap(
+                cand_np, sym_mats, translations, fft_grid,
+                validate=True, extend_trs=False, required_rows=used_spatial)
+        except (ValueError, RuntimeError):
+            return None
+        # Certify exact fractional coordinate match (catches anisotropic grids
+        # where an integer rotation does not map the grid onto itself).
+        r_frac = cand_np.astype(np.float64) / grid_arr[None, :].astype(np.float64)
+        for s in used_spatial:
+            s_i = int(s)
+            y = np.einsum("ij,mj->mi", sym_mats[s_i].astype(np.float64), r_frac - tau_frac[s_i][None, :])
+            diff = y - r_frac[sym_perm_all[s_i]]
+            if float(np.max(np.abs(diff - np.rint(diff)))) > 1e-9:
+                return None
+        sym_perm_compact = np.ascontiguousarray(sym_perm_all[used_spatial], dtype=np.int32)
+        spatial_to_slot = {int(s): idx for idx, s in enumerate(used_spatial)}
+        is_identity_perm = bool(np.array_equal(
+            sym_perm_compact, np.broadcast_to(np.arange(M, dtype=np.int32), sym_perm_compact.shape)))
+
+    max_star = max(int(m.size) for m in active_members)
+    star_len = np.empty(n_parents, dtype=np.int32)
+    star_perm_slot = np.zeros((n_parents, max_star), dtype=np.int32)
+    star_is_trs = np.zeros((n_parents, max_star), dtype=bool)
+    star_sqrt_w = np.zeros((n_parents, max_star), dtype=np.float64)
+    star_k_ids = np.zeros((n_parents, max_star), dtype=np.int32)
+    star_k_pos = np.zeros((n_parents, max_star), dtype=np.int32)
+    for i, members in enumerate(active_members):
+        m_len = int(members.size)
+        star_len[i] = m_len
+        for j, k_full in enumerate(members):
+            k_i = int(k_full)
+            s_row = int(sym_idx_k[k_i])
+            star_perm_slot[i, j] = spatial_to_slot[s_row % n_sym_spatial]
+            star_is_trs[i, j] = (s_row >= n_sym_spatial)
+            star_sqrt_w[i, j] = float(np.sqrt(weights[k_i]))
+            star_k_ids[i, j] = k_i
+            star_k_pos[i, j] = int(pos_of_full[k_i])
+
+    k_limit = tile_units(per_k, n_parents)
+    n_chunks = -(-n_parents // k_limit)
+    k_batch = -(-n_parents // n_chunks)
+    return StarWedgeSketchPlan(
+        parent_full_rows=parent_full_rows,
+        parent_wfn_rows=np.asarray(active_wfn_rows, dtype=np.int32),
+        sym_perm=sym_perm_compact,
+        is_identity_perm=is_identity_perm,
+        star_len=star_len,
+        star_perm_slot=star_perm_slot,
+        star_is_trs=star_is_trs,
+        star_sqrt_w=star_sqrt_w,
+        star_k_ids=star_k_ids,
+        star_k_pos=star_k_pos,
+        n_parents=n_parents,
+        nk=nk,
+        nk_full=nk_full,
+        k_batch=k_batch,
+        n_chunks=n_chunks,
+    )
+
+
 def load_candidate_faces(
     wfn: "WfnLoader",
     sym: "SymMaps",
@@ -490,8 +695,10 @@ def load_candidate_faces(
 
 
 __all__ = [
+    "StarWedgeSketchPlan",
     "candidate_band_carrier",
     "candidate_k_schedule",
+    "candidate_star_wedge_plan",
     "check_pair_space_window",
     "emit_complete_groups",
     "left_band_slice",

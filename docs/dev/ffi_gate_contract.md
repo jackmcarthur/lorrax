@@ -74,8 +74,8 @@ A vendor with no leg (an unrecognised GPU, a TPU) passes through unmapped, so
 no gate or loader selects a native target there; a declared leg whose `.so` is
 missing or fails closure/ABI attestation refuses by naming its `.so` and fix.
 Before the backend exists, `lxkit.platform_from_env()` reads the same key from
-`JAX_PLATFORMS`. Covered by `tests/test_native_closure.py`,
-`tests/test_kconv_xla_gate.py`, and `tests/test_subsys_kconv_rocm.py`.
+`JAX_PLATFORMS`. Covered by `tests/unit/test_unit_runtime_and_closure.py`,
+`tests/gates/test_kconv_xla_gate.py`, and `tests/subsys/test_subsys_kconv_rocm.py`.
 
 ### Two tiers
 

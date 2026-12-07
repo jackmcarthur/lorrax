@@ -8,7 +8,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.sharding import NamedSharding, PartitionSpec as P
 
-from lxkit import memory
+from lxkit import device_put_process_local_cached, memory
 from distrib_la._result_check import checked_program
 from distrib_la.plan import plan, _exchange
 from distrib_la.resolve import resolve_backend, mesh_platform
@@ -244,6 +244,7 @@ def solve_nonnegative_quadratic(a, b, *, mesh, n_logical, maxiter=None):
     z = jax.ShapeDtypeStruct(c.shape, c.dtype, sharding=c.format)
     inspect = _compile(inspect, (h, c, z, free), mesh, "nonnegative quadratic KKT check")
     finish = _compile(finish, (z, scale), mesh, "nonnegative quadratic result")
+    rep = NamedSharding(mesh, P())
     best, patience = n_logical + 1, 3
     for _ in range(maxiter):
         z = solve(h, c, free)
@@ -261,7 +262,7 @@ def solve_nonnegative_quadratic(a, b, *, mesh, n_logical, maxiter=None):
             patience, use_block = patience - 1, True
         else:
             use_block = False
-        block = jax.device_put(np.array(use_block), NamedSharding(mesh, P()))
+        block = device_put_process_local_cached(np.array(use_block), rep)
         free = pivot(free, bad, block)
     raise RuntimeError("GATE nonnegative_quadratic: principal pivots did not "
                        f"converge after {maxiter} solves ({count} KKT violations)")

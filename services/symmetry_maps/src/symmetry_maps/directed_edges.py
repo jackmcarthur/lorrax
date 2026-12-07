@@ -65,16 +65,15 @@ def _validate_steps(name, steps):
         _refuse(
             "PT-EDGE-SHAPE", f"{name}.shape={out.shape}",
             f"{name}.shape=(n_{name}, 3) with n_{name}>0",
-            "pass one row per directed elementary mesh step",
+            "pass one row per directed mesh step",
         )
-    norms = np.sum(np.abs(out), axis=1)
-    if np.any(norms != 1):
-        bad = int(np.where(norms != 1)[0][0])
+    if np.any(np.all(out == 0, axis=1)):
+        bad = int(np.where(np.all(out == 0, axis=1))[0][0])
         _refuse(
             "PT-EDGE-NONPERMUTATION",
             f"{name}[{bad}]={out[bad].tolist()}",
-            "signed elementary steps with exactly one +/-1 component",
-            "store the full symmetry orbit of elementary mesh directions",
+            "nonzero integer mesh steps whose signed stencil is closed under the reciprocal point group",
+            "remove the zero displacement from the step stencil",
         )
     keys = [tuple(int(x) for x in row) for row in out]
     if len(set(keys)) != len(keys):
@@ -108,12 +107,15 @@ def _flat_ids(rows, kgrid):
             + rows[:, 2]).astype(np.int64)
 
 
-def _shifted_grid_permutations(kgrid, kgrid_shift, sym_mats_k):
+def _shifted_grid_permutations(kgrid, kgrid_shift, sym_mats_k, *, active_rows=None):
     """Return ``perm[s, k]`` after exact shifted-grid validation."""
     full = _grid_rows(kgrid)
     coords = (full + kgrid_shift[None, :]) / kgrid[None, :]
-    perms = np.empty((sym_mats_k.shape[0], full.shape[0]), dtype=np.int32)
-    for isym, sym in enumerate(sym_mats_k):
+    perms = np.full((sym_mats_k.shape[0], full.shape[0]), -1, dtype=np.int32)
+    row_ids = (range(sym_mats_k.shape[0]) if active_rows is None
+               else [int(r) for r in active_rows])
+    for isym in row_ids:
+        sym = sym_mats_k[isym]
         raw = (coords @ sym.T) * kgrid[None, :] - kgrid_shift[None, :]
         rounded = np.rint(raw)
         residual = float(np.max(np.abs(raw - rounded)))
@@ -320,26 +322,213 @@ def q_stencil_orbit_table(
     }
 
 
+def _build_minimal_edge_orbits(
+    *,
+    kg,
+    shift,
+    syms,
+    nss,
+    active_rows,
+    perms,
+    mapped_steps,
+    source_steps_i,
+    target_steps_i,
+    target_start,
+    target_end,
+    preferred_starts=None,
+):
+    """Partition all full-grid target edges into minimal orbits under G x {fwd, rev}."""
+    nk = int(np.prod(kg))
+    n_target = int(target_steps_i.shape[0])
+    shape = (nk, n_target)
+
+    source_step_to_dir = {
+        tuple(int(x) for x in row): j for j, row in enumerate(source_steps_i)
+    }
+    target_step_to_dir = {
+        tuple(int(x) for x in row): d for d, row in enumerate(target_steps_i)
+    }
+    eye3 = np.eye(3, dtype=np.int64)
+    # Order operations: identity first, then spatial (< nss), then antiunitary (>= nss),
+    # so exact self-reversals prefer identity + reverse=True over antiunitary sewing.
+    id_ops = [int(g) for g in active_rows if int(g) < nss and np.array_equal(syms[int(g)], eye3)]
+    sp_ops = [int(g) for g in active_rows if int(g) < nss and int(g) not in id_ops]
+    tr_ops = [int(g) for g in active_rows if int(g) >= nss]
+    search_ops = id_ops + sorted(sp_ops) + sorted(tr_ops)
+
+    # Pre-index mapped step -> target direction for fast O(1) orbit flooding.
+    fwd_td_of = np.full((syms.shape[0], source_steps_i.shape[0]), -1, dtype=np.int32)
+    rev_td_of = np.full((syms.shape[0], source_steps_i.shape[0]), -1, dtype=np.int32)
+    for g in search_ops:
+        for j in range(source_steps_i.shape[0]):
+            m = mapped_steps[g, j]
+            td_f = target_step_to_dir.get(tuple(int(x) for x in m))
+            if td_f is not None:
+                fwd_td_of[g, j] = td_f
+            td_r = target_step_to_dir.get(tuple(int(-x) for x in m))
+            if td_r is not None:
+                rev_td_of[g, j] = td_r
+
+    if preferred_starts is not None:
+        pref_list = [int(k) for k in preferred_starts]
+        pref_set = set(pref_list)
+        k_visit = pref_list + [k for k in range(nk) if k not in pref_set]
+    else:
+        k_visit = list(range(nk))
+    d_in_src = [d for d in range(n_target)
+                if tuple(int(x) for x in target_steps_i[d]) in source_step_to_dir]
+    d_other = [d for d in range(n_target) if d not in d_in_src]
+    d_visit = d_in_src + d_other
+
+    covered = np.zeros(shape, dtype=np.bool_)
+    orbit_idx = np.full(shape, -1, dtype=np.int32)
+    source_direction = np.full(shape, -1, dtype=np.int32)
+    sym_idx = np.full(shape, -1, dtype=np.int32)
+    reverse = np.zeros(shape, dtype=np.bool_)
+    stored_start = np.full(shape, -1, dtype=np.int32)
+    stored_end = np.full(shape, -1, dtype=np.int32)
+
+    rep_starts: list[int] = []
+    rep_ends: list[int] = []
+    rep_dirs: list[int] = []
+    rep_steps: list[np.ndarray] = []
+
+    for k0 in k_visit:
+        for d in d_visit:
+            if covered[k0, d]:
+                continue
+            tkey = tuple(int(x) for x in target_steps_i[d])
+            if tkey in source_step_to_dir:
+                rep_k = k0
+                rep_dir = source_step_to_dir[tkey]
+                rep_end = int(target_end[k0, d])
+            else:
+                neg_key = tuple(-x for x in tkey)
+                if neg_key not in source_step_to_dir:
+                    _refuse(
+                        "PT-EDGE-INCOMPLETE",
+                        f"target_steps[{d}]={target_steps_i[d].tolist()} not in +/-source_steps",
+                        "every target step to lie in the signed closure of source_steps",
+                        "include the missing direction in source_steps",
+                    )
+                rep_k = int(target_end[k0, d])
+                rep_dir = source_step_to_dir[neg_key]
+                rep_end = k0
+
+            orb = len(rep_starts)
+            rep_starts.append(rep_k)
+            rep_ends.append(rep_end)
+            rep_dirs.append(rep_dir)
+            rep_steps.append(source_steps_i[rep_dir].copy())
+
+            for g in search_ops:
+                td_f = int(fwd_td_of[g, rep_dir])
+                if td_f >= 0:
+                    img_k0 = int(perms[g, rep_k])
+                    if not covered[img_k0, td_f]:
+                        if int(perms[g, rep_end]) == int(target_end[img_k0, td_f]):
+                            covered[img_k0, td_f] = True
+                            orbit_idx[img_k0, td_f] = orb
+                            source_direction[img_k0, td_f] = rep_dir
+                            sym_idx[img_k0, td_f] = g
+                            reverse[img_k0, td_f] = False
+                            stored_start[img_k0, td_f] = rep_k
+                            stored_end[img_k0, td_f] = rep_end
+                td_r = int(rev_td_of[g, rep_dir])
+                if td_r >= 0:
+                    img_k0 = int(perms[g, rep_end])
+                    if not covered[img_k0, td_r]:
+                        if int(perms[g, rep_k]) == int(target_end[img_k0, td_r]):
+                            covered[img_k0, td_r] = True
+                            orbit_idx[img_k0, td_r] = orb
+                            source_direction[img_k0, td_r] = rep_dir
+                            sym_idx[img_k0, td_r] = g
+                            reverse[img_k0, td_r] = True
+                            stored_start[img_k0, td_r] = rep_k
+                            stored_end[img_k0, td_r] = rep_end
+
+    if not np.all(covered):
+        flat_bad = int(np.argmax((~covered).ravel()))
+        k_bad, d_bad = divmod(flat_bad, n_target)
+        _refuse(
+            "PT-EDGE-INCOMPLETE",
+            f"minimal orbit cover missed target edge ({k_bad}->{int(target_end[k_bad, d_bad])}, "
+            f"step={target_steps_i[d_bad].tolist()})",
+            "complete directed-edge orbit coverage under active_symmetry_rows",
+            "ensure active_symmetry_rows contains the identity operation and closes the stencil",
+        )
+
+    n_orbits = len(rep_starts)
+    chosen_steps = source_steps_i[source_direction]
+    source_step = np.where(reverse[:, :, None], -chosen_steps, chosen_steps).astype(np.int32)
+    source_start = np.where(reverse, stored_end, stored_start).astype(np.int32)
+    source_end = np.where(reverse, stored_start, stored_end).astype(np.int32)
+    orb_weights = np.bincount(orbit_idx.ravel(), minlength=n_orbits).astype(np.int32)
+    return {
+        "source_row": orbit_idx,
+        "source_direction": source_direction,
+        "sym_idx": sym_idx,
+        "reverse": reverse,
+        "antiunitary": (sym_idx >= nss),
+        "stored_start_full": stored_start,
+        "stored_end_full": stored_end,
+        "source_start_full": source_start,
+        "source_end_full": source_end,
+        "source_step": source_step,
+        "target_start_full": target_start,
+        "target_end_full": target_end,
+        "source_steps": source_steps_i.astype(np.int32),
+        "target_steps": target_steps_i.astype(np.int32),
+        "kgrid": kg.astype(np.int32),
+        "kgrid_shift": shift.copy(),
+        "n_orbits": int(n_orbits),
+        "orbit_idx": orbit_idx,
+        "orbit_rep_start_full": np.asarray(rep_starts, dtype=np.int32),
+        "orbit_rep_end_full": np.asarray(rep_ends, dtype=np.int32),
+        "orbit_rep_direction": np.asarray(rep_dirs, dtype=np.int32),
+        "orbit_rep_step": np.asarray(rep_steps, dtype=np.int32).reshape(n_orbits, 3),
+        "orbit_weights": orb_weights,
+    }
+
+
 def directed_edge_orbit_table(
     *,
     kgrid,
     kgrid_shift,
     sym_mats_k,
-    irr_idx_k,
-    sym_idx_k,
-    source_full_ids,
+    irr_idx_k=None,
+    sym_idx_k=None,
+    source_full_ids=None,
     source_steps,
     n_sym_spatial,
     target_steps=None,
+    active_symmetry_rows=None,
+    minimal_orbits=False,
 ):
     """Build the full-grid lookup for compact directed band-matrix links.
 
-    A stored ``L[kbar, j]`` belongs to the edge
-    ``source_full_ids[kbar] -> source_full_ids[kbar] + source_steps[j]``.
-    For every requested full-grid edge this first uses the frozen point-map
-    row ``(irr_idx_k[start], sym_idx_k[start])``.  If its direction is
-    negative, it uses the endpoint's frozen point-map row and the adjoint of
-    that stored forward link.  A direction is never guessed or rounded.
+    Supports arbitrary nonzero integer stencils whose normalized displacements
+    ``{+/- step / kgrid}`` are closed under the reciprocal point group,
+    including Marzari-Vanderbilt shells on bcc, fcc, and hexagonal cells
+    (e.g. ``(1,1,0)``, ``(1,0,-1)``, ``(1,1,1)``, ``(1,-1,0)``).
+
+    Two modes:
+
+    * **Canonical-endpoint mode** (default when ``source_full_ids`` is given
+      and ``minimal_orbits=False``): a stored ``L[kbar, j]`` belongs to the
+      edge ``source_full_ids[kbar] -> source_full_ids[kbar] + source_steps[j]``.
+      For every requested full-grid edge this uses the frozen point-map row
+      ``(irr_idx_k[start], sym_idx_k[start])``, or if reversed, the endpoint's
+      frozen point-map row and the adjoint of that stored forward link.
+    * **Minimal-orbit mode** (``minimal_orbits=True`` or ``source_full_ids is
+      None``): partitions all requested directed edges ``(k_full, target_step)``
+      into disjoint minimal orbits under ``active_symmetry_rows`` composed with
+      edge reversal ``(k0, k1) <-> (k1, k0)``. Handles Marzari-Vanderbilt shells
+      and TRS-reversed edges cleanly without ``PT-EDGE-INCOMPLETE``, returning
+      the minimal orbit representatives ``orbit_rep_start_full``,
+      ``orbit_rep_end_full``, ``orbit_rep_direction``, ``orbit_rep_step``,
+      ``orbit_idx``, ``orbit_weights``, and ``n_orbits`` in addition to all
+      standard lookup fields.
 
     Parameters
     ----------
@@ -350,18 +539,23 @@ def directed_edge_orbit_table(
         ``(n + kgrid_shift) / kgrid``.
     sym_mats_k : array-like, shape (n_sym, 3, 3)
         Reciprocal-coordinate operations.  TRS rows use ``[S, -S]``.
-    irr_idx_k, sym_idx_k : array-like, shape (n_k_full,)
-        Canonical full-grid point tables from :class:`SymMaps`.
-    source_full_ids : array-like, shape (n_source,)
-        Exact full-grid row of each stored source k.  For raw WFN order this
-        is ``sym.kirr_fullids``, not a star's first occurrence.
+    irr_idx_k, sym_idx_k : array-like, shape (n_k_full,), optional
+        Canonical full-grid point tables from :class:`SymMaps`. Required in
+        canonical-endpoint mode; optional in minimal-orbit mode.
+    source_full_ids : array-like, shape (n_source,), optional
+        Exact full-grid row of each stored source k. When ``None`` (or when
+        ``minimal_orbits=True``), minimal directed-edge orbits are emitted.
     source_steps : array-like, shape (n_source_step, 3)
-        Stored elementary directions.  Link values have shape
-        ``(n_source, n_source_step, ..., n_band_x, n_band_y)``.
+        Stored nonzero integer mesh directions closed under ``+/- S``.
     n_sym_spatial : int
         Number of unitary rows at the front of ``sym_mats_k``.
     target_steps : array-like, shape (n_target_step, 3), optional
         Requested directions.  Default: signed closure of ``source_steps``.
+    active_symmetry_rows : array-like, shape (n_active,), optional
+        Authorized canonical symmetry rows (e.g. ``SymMaps.active_symmetry_rows``).
+        Defaults to all rows of ``sym_mats_k``.
+    minimal_orbits : bool, default=False
+        If True, partition target edges into minimal symmetry + reversal orbits.
 
     Returns
     -------
@@ -420,29 +614,88 @@ def directed_edge_orbit_table(
             "build sym_mats_k through SymMaps rather than reordering it",
         )
 
+    if active_symmetry_rows is None:
+        active_rows = np.arange(syms.shape[0], dtype=np.int64)
+    else:
+        active_rows = _integer_array(
+            "active_symmetry_rows", active_symmetry_rows).reshape(-1)
+        if (active_rows.size == 0
+                or np.unique(active_rows).size != active_rows.size
+                or np.any(active_rows < 0)
+                or np.any(active_rows >= syms.shape[0])):
+            _refuse(
+                "PT-EDGE-SOURCE",
+                f"active_symmetry_rows={active_rows.tolist()}",
+                f"a nonempty unique subset of [0, {syms.shape[0]})",
+                "pass SymMaps.active_symmetry_rows",
+            )
+
     source_steps_i = _validate_steps("source_steps", source_steps)
     target_steps_i = (_signed_closure(source_steps_i) if target_steps is None
                       else _validate_steps("target_steps", target_steps))
     signed_source = {tuple(int(x) for x in row)
                      for row in _signed_closure(source_steps_i)}
-    mapped_steps = np.empty(
+    mapped_steps = np.zeros(
         (syms.shape[0], source_steps_i.shape[0], 3), dtype=np.int64)
-    for isym, sym in enumerate(syms):
+    for isym in active_rows:
+        sym = syms[int(isym)]
         for idir, step in enumerate(source_steps_i):
-            mapped = _mapped_step(step, sym, kg, isym=isym)
-            mapped_steps[isym, idir] = mapped
+            mapped = _mapped_step(step, sym, kg, isym=int(isym))
+            mapped_steps[int(isym), idir] = mapped
             if tuple(int(x) for x in mapped) not in signed_source:
                 _refuse(
                     "PT-EDGE-NONPERMUTATION",
-                    f"sym_mats_k[{isym}] maps {step.tolist()} to "
+                    f"sym_mats_k[{int(isym)}] maps {step.tolist()} to "
                     f"{mapped.tolist()}",
                     f"a signed permutation of source_steps={source_steps_i.tolist()}",
-                    "use an elementary-step basis closed under this point group "
+                    "use a step stencil closed under +/-S for this point group "
                     "or disable link symmetry reduction",
                 )
 
-    perms = _shifted_grid_permutations(kg, shift, syms)
+    perms = _shifted_grid_permutations(
+        kg, shift, syms,
+        active_rows=(None if active_symmetry_rows is None else active_rows),
+    )
     nk = int(np.prod(kg))
+    n_target = target_steps_i.shape[0]
+    shape = (nk, n_target)
+    target_start = np.broadcast_to(
+        np.arange(nk, dtype=np.int32)[:, None], shape).copy()
+    grid_rows = _grid_rows(kg)
+    shifted_by_target = np.asarray([
+        _flat_ids(grid_rows + step[None, :], kg).astype(np.int32)
+        for step in target_steps_i
+    ])
+    target_end = shifted_by_target.T.astype(np.int32)
+
+    use_minimal = bool(minimal_orbits) or (source_full_ids is None)
+    if use_minimal:
+        preferred = None
+        if source_full_ids is not None:
+            src_ids = _integer_array("source_full_ids", source_full_ids).reshape(-1)
+            if src_ids.size == 0 or np.any(src_ids < 0) or np.any(src_ids >= nk):
+                _refuse(
+                    "PT-EDGE-SOURCE",
+                    f"source_full_ids={src_ids.tolist()} for nk={nk}",
+                    "one in-range exact full-grid id per compact source row",
+                    "pass SymMaps.kirr_fullids from the same WFN grid",
+                )
+            preferred = src_ids
+        return _build_minimal_edge_orbits(
+            kg=kg, shift=shift, syms=syms, nss=nss,
+            active_rows=active_rows, perms=perms, mapped_steps=mapped_steps,
+            source_steps_i=source_steps_i, target_steps_i=target_steps_i,
+            target_start=target_start, target_end=target_end,
+            preferred_starts=preferred,
+        )
+
+    if irr_idx_k is None or sym_idx_k is None:
+        _refuse(
+            "PT-EDGE-SHAPE",
+            f"irr_idx_k={irr_idx_k is not None}, sym_idx_k={sym_idx_k is not None}",
+            "both irr_idx_k and sym_idx_k in canonical-endpoint mode",
+            "pass SymMaps.irr_idx_k and sym_idx_k, or set minimal_orbits=True",
+        )
     irr = _integer_array("irr_idx_k", irr_idx_k).reshape(-1)
     sidx = _integer_array("sym_idx_k", sym_idx_k).reshape(-1)
     src_ids = _integer_array("source_full_ids", source_full_ids).reshape(-1)
@@ -491,22 +744,10 @@ def directed_edge_orbit_table(
             "use kirr_fullids, not the first full-BZ star occurrences",
         )
 
-    n_target = target_steps_i.shape[0]
-    shape = (nk, n_target)
-    target_start = np.broadcast_to(
-        np.arange(nk, dtype=np.int32)[:, None], shape).copy()
-
-    grid_rows = _grid_rows(kg)
     shifted_by_source = np.asarray([
         _flat_ids(grid_rows + step[None, :], kg).astype(np.int32)
         for step in source_steps_i
     ])
-    shifted_by_target = np.asarray([
-        _flat_ids(grid_rows + step[None, :], kg).astype(np.int32)
-        for step in target_steps_i
-    ])
-
-    target_end = shifted_by_target.T.astype(np.int32)
 
     # Vectorized forward & adjoint matching over (nk, n_target, n_source).
     fwd_src_row = irr                                                # (nk,)

@@ -33,15 +33,42 @@ if __name__ == "__main__":
 
 from runtime import initialize_communicator_stack
 
-RUNTIME = initialize_communicator_stack()
-
 from common import timing                                    # noqa: E402
 from common.log import get_logger
+from gw.epsmat_config import EPSMAT_DEFAULTS, EpsmatConfig   # noqa: E402
 
 log = get_logger(__name__)
 
-from common.collectives import barrier, process_rank         # noqa: E402
-from gw.epsmat_config import EPSMAT_DEFAULTS, EpsmatConfig   # noqa: E402
+RUNTIME = None
+_DEPS_LOADED = False
+_DEFERRED_EXPORTS = frozenset({"barrier", "process_rank"})
+
+
+def _load_deps():
+    global _DEPS_LOADED
+    if _DEPS_LOADED:
+        return
+    from common.collectives import barrier, process_rank
+
+    _ns = locals()
+    for _k in _DEFERRED_EXPORTS:
+        globals().setdefault(_k, _ns[_k])
+    _DEPS_LOADED = True
+
+
+def _ensure_runtime():
+    global RUNTIME
+    if RUNTIME is None:
+        RUNTIME = initialize_communicator_stack()
+    _load_deps()
+    return RUNTIME
+
+
+def __getattr__(name: str):
+    if name in _DEFERRED_EXPORTS:
+        _load_deps()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = ["build_parser", "main"]
 
@@ -62,15 +89,15 @@ def _json_safe(x):
 
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
-    timing.reset()
-    rank0 = process_rank() == 0
-
     if args.print_schema:
         for key, default in EPSMAT_DEFAULTS.items():
             log.info(f"  {key:<18} {'<required>' if default is None else repr(default)}")
         return 0
     if not args.input:
         build_parser().error("-i/--input is required (an [epsmat] file)")
+    _ensure_runtime()
+    timing.reset()
+    rank0 = process_rank() == 0
     cfg = EpsmatConfig.from_input_file(args.input)
     mesh = RUNTIME.mesh
     log.info("=" * 72)
@@ -116,4 +143,7 @@ def main(argv=None) -> int:
 if __name__ == "__main__":
     from runtime import finalize_process
 
-    finalize_process(main())
+    _rc = main()
+    if RUNTIME is not None:
+        finalize_process(_rc)
+    raise SystemExit(_rc)

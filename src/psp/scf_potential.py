@@ -12,11 +12,10 @@ Two public entry points, one helper:
     V_scf = V_loc + V_H[ρ_val + ρ_core] + V_xc[ρ_val + ρ_core]
 
 - ``build_rho_val_from_wfn(wfn, sym, meta, n_occ)``:
-    Build ρ_val(r) on the FFT grid by streaming over the **full BZ** and
-    accumulating Σ_k Σ_{v<n_occ} |ψ_{v,k}(r)|².  No symmetrisation is
-    required because the full-BZ sum is already invariant under the
-    crystal point group.  Cheaper and more robust than an IBZ sum
-    followed by a symmetrisation pass.
+    Build ρ_val(r) on the FFT grid by streaming over the **star wedge**
+    (``k_ir`` with star weights) and symmetrizing once via
+    ``symmetry_maps.symmetrize_scalar_fft_field`` (matching ``gw.hartree``
+    with ``r_k×`` fewer 3D IFFTs and WFN reads).
 
 Lifted from ``psp/run_nscf._build_potentials`` so both the NSCF driver and
 the Sternheimer driver can share the pipeline without CrystalData
@@ -121,20 +120,19 @@ def build_dft_potentials(
 
 
 # ═══════════════════════════════════════════════════════════════════════
-#  ρ_val from WFN.h5 (full-BZ sum, no symmetrisation)
+#  ρ_val from WFN.h5 (star-wedge sum + scalar FFT-field symmetrisation)
 # ═══════════════════════════════════════════════════════════════════════
 
 def build_rho_val_from_wfn(wfn, sym, meta, n_occ: int, *, verbose: bool = True) -> jax.Array:
-    """Build ρ_val(r) from a WFN.h5 via full-BZ sum over occupied bands.
+    """Build ρ_val(r) from a WFN.h5 via star-wedge sum and scalar symmetrisation.
 
-        ρ_val(r) = (1/N_k) · spin_factor · Σ_{k∈BZ} Σ_{v<n_occ} Σ_s |ψ_{v,k,s}(r)|²
+        ρ_ir(r) = (spin_factor / N_k) · (N_grid / Ω) · Σ_{k̄∈star} w_{k̄} Σ_{v<n_occ} Σ_s |ψ_{v,k̄,s}(r)|²
+        ρ_val(r) = symmetrize_scalar_fft_field(ρ_ir, sym)
 
-    spin_factor = 2 for nspinor=1 (scalar), 1 for nspinor=2 (FR).  The 1/N_k
-    factor comes from the uniform full-BZ weight (k-weights all 1/N_k once
-    symmetry-related k are unfolded).
-
-    The full-BZ sum is exactly invariant under the crystal point group
-    without an explicit ρ(G) star-averaging pass.
+    spin_factor = 2 for nspinor=1 (scalar), 1 for nspinor=2 (FR).  Evaluating
+    only on the star wedge reduces WFN loads and 3D IFFTs by ``r_k×`` while
+    reproducing the full-BZ sum to machine precision via the orbit-stabilizer
+    identity on the occupied subspace.
 
     Parameters
     ----------
@@ -152,9 +150,8 @@ def build_rho_val_from_wfn(wfn, sym, meta, n_occ: int, *, verbose: bool = True) 
     -------
     rho_r : (nx, ny, nz) float64 — ρ_val in e/bohr³.
     """
-    from common.wfn_transforms import load_kpoint_fftbox
-
-    nx, ny, nz = meta.fft_grid
+    nx, ny, nz = (int(v) for v in meta.fft_grid)
+    grid = (nx, ny, nz)
     N_grid = nx * ny * nz
     vol = float(wfn.cell_volume)
     nk_full = int(sym.nk_tot)
@@ -162,18 +159,35 @@ def build_rho_val_from_wfn(wfn, sym, meta, n_occ: int, *, verbose: bool = True) 
     spin_factor = 2 if nspinor == 1 else 1
 
     t0 = time.perf_counter()
-    rho_r = jnp.zeros((nx, ny, nz), dtype=jnp.float64)
-    for ik in range(nk_full):
-        # load_kpoint_fftbox takes an UNFOLDED index and applies symmetry
-        # rotation + fractional-translation phase + spinor rotation internally.
-        psi_box = load_kpoint_fftbox(wfn, sym, meta, ik, n_occ)
-        # Ortho IFFT to real space: <ψ|ψ> = Σ_j|ψ(r_j)|² = 1 per band.
-        psi_r = local_ifftn3(psi_box, axes=(-3, -2, -1), norm='ortho')
-        rho_r = rho_r + jnp.sum(jnp.abs(psi_r) ** 2, axis=(0, 1))
+    if getattr(sym, "parent_k_domain", "ibz") == "full_bz":
+        from common.wfn_transforms import load_kpoint_fftbox
+        rho_r = jnp.zeros(grid, dtype=jnp.float64)
+        for ik in range(nk_full):
+            psi_box = load_kpoint_fftbox(wfn, sym, meta, ik, n_occ)
+            psi_r = local_ifftn3(psi_box, axes=(-3, -2, -1), norm='ortho')
+            rho_r = rho_r + jnp.sum(jnp.abs(psi_r) ** 2, axis=(0, 1))
+        rho_r = rho_r * (spin_factor / nk_full) * (N_grid / vol)
+    else:
+        from common.wfn_transforms import process_local_mesh, to_box
+        from symmetry_maps import star_wedge_rows, symmetrize_scalar_fft_field
+        from wfn_loader import IBZRows
 
-    # Average over full BZ (uniform weights) and convert |ψ|² normalisation to
-    # continuous ρ in e/bohr³ via the N_grid/vol factor (cf. charge_density.py).
-    rho_r = rho_r * (spin_factor / nk_full) * (N_grid / vol)
+        wedge_labels, irr_take = star_wedge_rows(sym)
+        star_weights = np.bincount(
+            np.asarray(irr_take, dtype=np.int64),
+            minlength=int(wedge_labels.size),
+        ).astype(np.float64)
+        local_mesh = process_local_mesh()
+        rho_ir = jnp.zeros(grid, dtype=jnp.float64)
+        for i_orb, ik_ibz in enumerate(wedge_labels):
+            k_spec = IBZRows((int(ik_ibz),))
+            psi = wfn.load_process_local(bands=(0, int(n_occ)), k=k_spec)
+            psi_box = to_box(psi, wfn.box_index(k=k_spec), grid, mesh=local_mesh)[0]
+            psi_r = local_ifftn3(psi_box, axes=(-3, -2, -1), norm='ortho')
+            rho_ir = rho_ir + float(star_weights[i_orb]) * jnp.sum(
+                jnp.abs(psi_r) ** 2, axis=(0, 1))
+        rho_ir = rho_ir * (spin_factor / nk_full) * (N_grid / vol)
+        rho_r = symmetrize_scalar_fft_field(rho_ir, sym)
 
     # This reduction can synchronize a distributed JAX value.  Execute it
     # on every rank even though only a verbose rank prints the result.

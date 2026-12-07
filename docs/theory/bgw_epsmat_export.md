@@ -48,7 +48,7 @@ $$
 
 (E4) is not a fit. It is the plane-wave RPA inverse dielectric matrix of the
 polarizability the GW run used, recovered from the stored $V$ and $W(0)$
-through the Coulomb Gram; χ₀ is never persisted. `tests/test_bgw_epsmat_cpu.py`
+through the Coulomb Gram; χ₀ is never persisted. `tests/unit/test_unit_bgw_export.py`
 checks (E4) against an independent dense inversion $(1-v\chi_0)^{-1}$ in G
 space to 1e-10.
 
@@ -69,7 +69,7 @@ $\operatorname{Re}(Z^\dagger vZ)=Z_+^\dagger vZ_++Z_-^\dagger vZ_-$.
 The unchanged 1e-9 metric gate bounds the discarded quadratic odd contribution;
 a significant odd basis still refuses. Projecting only the Gram check would
 leave (E2) and (E3) inconsistent. Magnetic and non-fixed rows keep their
-original basis. `tests/test_epsmat_theta_basis_cpu.py` checks the full
+original basis. `tests/unit/test_unit_bgw_export.py` checks the full
 plane-wave round trip and the nonrepresentable refusal.
 
 ## 2. Whitening, passivity and what is represented
@@ -145,7 +145,7 @@ therefore the leading sub-block of the full-sphere inverse,
 $(\varepsilon^{-1})_{\varepsilon\varepsilon}$, entry for entry: on Si 4³
 (full sphere 25 Ry, nmtx 560–588; cut 12 Ry, nmtx 178–200 and 181 at q₀) the
 cut file equals the full file's leading block to 1.0 × 10⁻¹⁵.
-`tests/test_bgw_epsmat_cpu.py::test_epsmat_ecut_is_the_leading_sub_block_not_a_reinversion`
+`tests/unit/test_unit_bgw_export.py::test_epsmat_ecut_is_the_leading_sub_block_not_a_reinversion`
 holds the writer to that and fails the re-inversion on the cut G set,
 $(\varepsilon_{\varepsilon\varepsilon})^{-1}$.
 

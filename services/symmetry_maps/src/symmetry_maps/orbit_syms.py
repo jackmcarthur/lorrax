@@ -2328,3 +2328,99 @@ def fft_grid_pullback_cached(sym_matrices, translations, fft_grid, *,
         matrices.tobytes(), matrices.shape, taus.tobytes(), taus.shape,
         grid, bool(validate))
 
+
+@functools.lru_cache(maxsize=8)
+def _device_scalar_symmetrize(is_complex: bool):
+    """Cached ``lax.scan`` scalar FFT-field Reynolds projector (O(1) HLO)."""
+    def _run(flat, perm, is_anti):
+        acc_dtype = jnp.complex128 if is_complex else jnp.float64
+        flat_c = flat.astype(acc_dtype)
+
+        def step(acc, op):
+            p_row, anti = op
+            gathered = jnp.take(flat_c, p_row, axis=-1)
+            if is_complex:
+                gathered = jnp.where(anti, jnp.conj(gathered), gathered)
+            return acc + gathered, None
+
+        acc, _ = jax.lax.scan(step, jnp.zeros_like(flat_c), (perm, is_anti))
+        return (acc / jnp.asarray(perm.shape[0], dtype=jnp.float64)).astype(flat.dtype)
+
+    return jax.jit(_run)
+
+
+def symmetrize_scalar_fft_field(field, sym):
+    r"""Symmetrize a real or complex scalar field on the FFT grid over ``sym``.
+
+    Applies the Reynolds group average over ``sym.active_symmetry_rows`` using
+    the service-owned real-space pullback ``sym.fft_grid_pullback``:
+
+    .. math::
+        \bar{\rho}(\mathbf{r}) = \frac{1}{|G|} \sum_{g \in G}
+        \mathcal{C}_g\!\left(\rho\big(p_g(\mathbf{r})\big)\right).
+
+    Accepts ``(..., nx, ny, nz)`` NumPy or JAX arrays (preserving backend and
+    dtype).  Real fields with full global-TRS active rows deduplicate the
+    duplicate spatial half automatically (2x fewer gathers, bit-exact average).
+    Device arrays execute inside a single cached ``lax.scan`` JIT with O(1) HLO.
+    """
+    on_device = isinstance(field, (jax.Array, jax.core.Tracer))
+    val = field if on_device else np.asarray(field)
+    if val.ndim < 3:
+        raise ValueError(
+            "symmetrize_scalar_fft_field: field must have shape "
+            f"(..., nx, ny, nz); got {val.shape}."
+        )
+    grid = tuple(int(v) for v in val.shape[-3:])
+    if any(n <= 0 for n in grid):
+        raise ValueError(
+            f"symmetrize_scalar_fft_field: FFT grid extents must be positive; got {grid}."
+        )
+
+    n_spatial = int(np.asarray(sym.sym_matrices).shape[0])
+    active = np.asarray(
+        getattr(sym, "active_symmetry_rows", np.arange(n_spatial, dtype=np.int32)),
+        dtype=np.int32,
+    ).reshape(-1)
+    if (active.size == 0 or np.unique(active).size != active.size
+            or np.any(active < 0) or np.any(active >= 2 * n_spatial)):
+        raise ValueError(
+            "symmetrize_scalar_fft_field: SymMaps.active_symmetry_rows must be "
+            f"a nonempty unique subset of [0, {2 * n_spatial}); got {active.tolist()}."
+        )
+
+    is_complex = bool(np.issubdtype(val.dtype, np.complexfloating))
+    if (not is_complex and active.size == 2 * n_spatial
+            and np.array_equal(np.sort(active), np.arange(2 * n_spatial, dtype=np.int32))):
+        rows_use = np.arange(n_spatial, dtype=np.int32)
+    else:
+        rows_use = active
+
+    # Identity fast-path: single spatial identity operation with zero translation.
+    if rows_use.size == 1 and int(rows_use[0]) < n_spatial:
+        r0 = int(rows_use[0])
+        S0 = np.asarray(sym.sym_matrices[r0])
+        t0 = np.asarray(sym.translations[r0], dtype=np.float64)
+        if np.array_equal(S0, np.eye(3, dtype=S0.dtype)) and not np.any(np.abs(t0) > 1.0e-12):
+            return val
+
+    perm = sym.fft_grid_pullback(rows_use, grid, validate=True)
+    is_anti = (rows_use >= n_spatial)
+    lead_shape = val.shape[:-3]
+    flat = val.reshape(lead_shape + (-1,))
+
+    if on_device:
+        out_flat = _device_scalar_symmetrize(is_complex)(
+            flat, jnp.asarray(perm, dtype=jnp.int32), jnp.asarray(is_anti, dtype=jnp.bool_)
+        )
+        return out_flat.reshape(val.shape)
+
+    acc_dtype = np.complex128 if is_complex else np.float64
+    acc = np.zeros(flat.shape, dtype=acc_dtype)
+    for idx_op in range(int(perm.shape[0])):
+        term = flat[..., perm[idx_op]]
+        if is_complex and bool(is_anti[idx_op]):
+            term = np.conj(term)
+        acc += term
+    acc /= float(perm.shape[0])
+    return acc.astype(val.dtype, copy=False).reshape(val.shape)

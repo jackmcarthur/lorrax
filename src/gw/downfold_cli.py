@@ -83,8 +83,6 @@ if __name__ == "__main__":
 
 from runtime import initialize_communicator_stack
 
-RUNTIME = initialize_communicator_stack()
-
 import os                                                    # noqa: E402
 
 from common import timing                                    # noqa: E402
@@ -92,10 +90,39 @@ from common.log import get_logger
 
 log = get_logger(__name__)
 
-from common.collectives import barrier, process_rank         # noqa: E402
-from gw.downfold_config import (                             # noqa: E402
-    DOWNFOLD_DEFAULTS, DownfoldConfig,
-)
+RUNTIME = None
+_DEPS_LOADED = False
+_DEFERRED_EXPORTS = frozenset({
+    "barrier", "process_rank", "DOWNFOLD_DEFAULTS", "DownfoldConfig",
+})
+
+
+def _load_deps():
+    global _DEPS_LOADED
+    if _DEPS_LOADED:
+        return
+    from common.collectives import barrier, process_rank
+    from gw.downfold_config import DOWNFOLD_DEFAULTS, DownfoldConfig
+
+    _ns = locals()
+    for _k in _DEFERRED_EXPORTS:
+        globals().setdefault(_k, _ns[_k])
+    _DEPS_LOADED = True
+
+
+def _ensure_runtime():
+    global RUNTIME
+    if RUNTIME is None:
+        RUNTIME = initialize_communicator_stack()
+    _load_deps()
+    return RUNTIME
+
+
+def __getattr__(name: str):
+    if name in _DEFERRED_EXPORTS:
+        _load_deps()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = ["build_parser", "main"]
 
@@ -148,9 +175,30 @@ def _print_validation_recipe(result) -> None:
              "does NOT answer this.")
 
 
+def _load_downfold_defaults_static() -> dict:
+    """Read ``DOWNFOLD_DEFAULTS`` from sibling source without importing JAX."""
+    import ast
+    from pathlib import Path
+    gw_dir = Path(__file__).resolve().parent
+    ns: dict = {}
+    for fname, target in (("downfold.py", "DEFAULT_RCOND"),
+                          ("downfold_config.py", "DOWNFOLD_DEFAULTS")):
+        tree = ast.parse((gw_dir / fname).read_text(encoding="utf-8"), filename=fname)
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == target for t in node.targets
+            ):
+                exec(compile(ast.Module(body=[node], type_ignores=[]), fname, "exec"), ns)
+                break
+    return ns["DOWNFOLD_DEFAULTS"]
+
+
 def _print_schema() -> None:
+    defaults = (globals()["DOWNFOLD_DEFAULTS"]
+                if "DOWNFOLD_DEFAULTS" in globals()
+                else _load_downfold_defaults_static())
     log.info("[downfold] input-file schema — section [downfold]")
-    for key, default in DOWNFOLD_DEFAULTS.items():
+    for key, default in defaults.items():
         shown = ("<required, no default>" if default is None
                  else ("<empty>" if default == "" else repr(default)))
         log.info(f"  {key:<24} {shown}")
@@ -160,6 +208,13 @@ def _print_schema() -> None:
 
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
+    if args.print_schema:
+        _print_schema()
+        return 0
+    if not args.input:
+        build_parser().error("-i/--input is required (a [downfold] file)")
+
+    _ensure_runtime()
     _pre_main = timing.process_elapsed_s()
     timing.reset()
 
@@ -168,12 +223,6 @@ def main(argv=None) -> int:
     def print0(*a, **kw):
         if rank0:
             print(*a, **kw)
-
-    if args.print_schema:
-        _print_schema()
-        return 0
-    if not args.input:
-        build_parser().error("-i/--input is required (a [downfold] file)")
 
     if _pre_main is not None:
         timing.record("downfold.imports_and_runtime", _pre_main)
@@ -245,4 +294,7 @@ def main(argv=None) -> int:
 if __name__ == "__main__":
     from runtime import finalize_process
 
-    finalize_process(main())
+    _rc = main()
+    if RUNTIME is not None:
+        finalize_process(_rc)
+    raise SystemExit(_rc)

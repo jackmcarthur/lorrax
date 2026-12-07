@@ -205,4 +205,4 @@ The Perlmutter CPU pre-release profile (2026-10-22) verified the cap with
 rank with the default policy and two after the change. At 64 ranks the
 counts were 41 and two. Warmed GEMM time changed by less than one percent;
 the FFT had no measured slowdown. The focused integration check is
-`tests/test_runtime_cpu_arenas.py`.
+`tests/unit/test_unit_runtime_and_closure.py`.

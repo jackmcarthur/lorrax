@@ -35,12 +35,20 @@ from gw.ppm_tau_kernel import (_get_sigma_kij_kernel,
                                get_shared_sigma_tau_kernel)
 from gw.ppm_windows import branches_for_omega_grid
 from gw import quadrature_log
-from gw.sigma_box_plan import RUN_SCOPE, plan_sigma_windows, sigma_rule_scope
+from gw.sigma_box_plan import (
+    RUN_SCOPE,
+    augment_tangential_pole_summaries,
+    crossing_pole_edges,
+    plan_sigma_windows,
+    pole_edge_selectors,
+    sigma_rule_scope,
+)
 from gw.wavefunction_bundle import (
     parent_sigma_operands, sigma_face_kernel_kwargs)
 from runtime.padding import combined_divisor, pad_to_axis, padded_axis
 
-from .sigma_windows import (summarize_sigma_poles,
+from .sigma_windows import (_stats_all_poles,
+                            summarize_sigma_poles,
                             tangential_frequencies,
                             tangential_intervals,
                             summarize_tangential_poles)
@@ -1959,10 +1967,11 @@ def tangential_panel_route(meta, header, *, mesh_xy, layout, budget, unit, exten
         for b in range(1,nq+1):
             left = budget - _tangential_resident_bytes(
                 meta, header, mesh_xy=mesh_xy, layout=layout)
-            # The physical logical-U bound applies to every NEW projector
-            # matrix, even when orbit packing pads the endpoint carrier. The
-            # pre-existing full-q Sigma output is accounted separately above.
-            if b * eff_tile > unit:
+            # The physical logical-U bound applies to multi-parent panels, even
+            # when orbit packing pads the endpoint carrier. Keep b=1 eligible so
+            # a padded Gamma-only (nq=1) supercell sizes c=Kmax (1 chunk) instead
+            # of falling back to c=multiple.
+            if b > 1 and b * eff_tile > unit:
                 continue
             # workspace(j column multiples) = intercept + j*slope; both ends are
             # ceilinged byte counts, so a non-positive slope carries no width
@@ -2068,9 +2077,11 @@ def _tangential_memory_schedule(meta, header, *, mesh_xy, layout="face", stage="
                                           row_window=row_win)
     # Where the replicated columns do not fit, whole parents per rank keep
     # the contraction local and move only W (one tile per node), against the
-    # face SUMMA's per-node re-gather of every factor panel.
-    if layout != "axis" and linalg == "local" and (
-            sector or int(header.get("factor_components", 1)) == 1):
+    # face SUMMA's per-node re-gather of every factor panel. Require at least
+    # half the ranks to hold a parent so sparse-q supercells (e.g. nq=1) stay
+    # on distributed face GEMMs instead of idling P - 1 GPUs.
+    if (layout != "axis" and linalg == "local" and nq >= (px * py) // 2
+            and (sector or int(header.get("factor_components", 1)) == 1)):
         from gw.tangential_execution import whole_parent_execution
         execution, whole_resident, whole_workspace = whole_parent_execution(
             lambda e: (_tangential_local_price(meta, header, mesh_xy=mesh_xy, extents=extents,
@@ -3882,6 +3893,27 @@ def _note_sc_fixed_quadrature(geometry, reasons) -> None:
                                       f"{geometry['n_windows']} windows rebuilt")
 
 
+def _augment_mpa_pole_summaries(slab, Omega, B_res, extra_edges):
+    """Attach exact shallow/deep extrema for extra per-piece pole edges (Ry)."""
+    if not extra_edges:
+        return slab
+    augmented = [(int(pole), dict(ev)) for pole, ev in slab]
+    keys, pending = [], []
+    for edge in extra_edges:
+        for key, sel_bounds in pole_edge_selectors(edge):
+            keys.append(key)
+            pending.append(_stats_all_poles(Omega, B_res, sel_bounds))
+    for key, stats in zip(keys, jax.device_get(pending)):
+        counts, a_lo, a_hi, g_lo, g_hi = (np.asarray(x) for x in stats)
+        for local, (_pole, ev) in enumerate(augmented):
+            ev[key] = (
+                None if not int(counts[local]) else
+                (float(a_lo[local]), float(a_hi[local]),
+                 float(g_lo[local]), float(g_hi[local]))
+            )
+    return tuple(augmented)
+
+
 def compute_sigma_c_mpa_omega_grid(
     wfns,
     fit_src,
@@ -4057,6 +4089,9 @@ def compute_sigma_c_mpa_omega_grid(
         certificate = None
         # A route without a pole census reuses rules across the run's plans.
         rule_scope = RUN_SCOPE
+        extra_edges = crossing_pole_edges(
+            branches, omega_grid_ry, regularization_width_ry,
+            edge_factor=edge_factor, omega_group=omega_group)
         if tangential:
             from file_io.tangential_store import read_tangential_census
             with timing.section("sigma.census"):
@@ -4076,6 +4111,9 @@ def compute_sigma_c_mpa_omega_grid(
                     poles2, counts, branches,
                     regularization_width_ry=regularization_width_ry,
                     edge_factor=edge_factor)
+                if extra_edges:
+                    summaries = augment_tangential_pole_summaries(
+                        summaries, frequencies, extra_edges)
                 if scope is not None:
                     # The certificate boxes come from the same union, so the
                     # map's sector calls request one box set: the first fits
@@ -4084,21 +4122,33 @@ def compute_sigma_c_mpa_omega_grid(
                     union2 = np.ones((len(union_rows), max(1, max(map(len, union_rows)))))
                     for q, row in enumerate(union_rows):
                         union2[q, :len(row)] = np.sort(row)
+                    union_counts_i64 = np.asarray(union_counts, np.int64)
+                    union_freq = (
+                        tangential_frequencies(union2, union_counts_i64)
+                        if extra_edges else None
+                    )
                     certificate = summarize_tangential_poles(
-                        union2, np.asarray(union_counts, np.int64), branches,
+                        union2, union_counts_i64, branches,
                         regularization_width_ry=regularization_width_ry,
                         edge_factor=edge_factor)
+                    if extra_edges:
+                        certificate = augment_tangential_pole_summaries(
+                            certificate, union_freq, extra_edges)
         for lo in (() if tangential else range(0, n_poles, int(pole_batch_size))):
             hi = min(lo + int(pole_batch_size), n_poles)
             Omega, B, B_odd = reader.read(
                 slice(lo, hi), unfold=getattr(reader, "q_wedge", None) is None,
                 return_sharded=True, to_unit="Ry", include_odd=True)
             _refuse_nonfinite_pole_slab(lo, Omega, B, B_odd)
-            summaries.extend(summarize_sigma_poles(
-                Omega, _geometry_residue(B, B_odd), branches,
+            B_res = _geometry_residue(B, B_odd)
+            slab = summarize_sigma_poles(
+                Omega, B_res, branches,
                 regularization_width_ry=regularization_width_ry,
-                edge_factor=edge_factor, pole_offset=lo))
-            del Omega, B, B_odd
+                edge_factor=edge_factor, pole_offset=lo)
+            if extra_edges:
+                slab = _augment_mpa_pole_summaries(slab, Omega, B_res, extra_edges)
+            summaries.extend(slab)
+            del Omega, B, B_odd, B_res
             gc.collect()
         # Overlap Green operand placement compilation with CPU minimax rule planning.
         _pre_subtile_faces = None

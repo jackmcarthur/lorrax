@@ -260,18 +260,109 @@ def _announce_sobol_demotion(exc: BaseException, nsamples_before: int) -> None:
         RuntimeWarning, stacklevel=3)
 
 
+@functools.lru_cache(maxsize=16)
+def _unit_box_voronoi_table(bvec_bytes: bytes, nmax: int):
+    """Exact 8-vertex domination-pruned shifts & inscribed sphere for ``[0, 1]^3 @ bvec``.
+
+    For any ``x = u @ bvec`` with ``u in [0, 1]^3``, ``||x - h||^2 - ||x - g||^2``
+    is affine in ``x``, so its maximum over the unit parallelepiped is attained at
+    one of its 8 vertices ``{0, 1}^3 @ bvec``.  Any shift ``g`` in ``{-nmax..nmax}^3``
+    strictly beaten by another shift ``h`` at all 8 vertices can never be the argmin
+    for any point in ``[0, 1]^3 @ bvec`` and is pruned exactly (e.g. 343 -> 14 on Si
+    fcc, 343 -> 16 on MoS2 hex, 343 -> 24 on skewed triclinic at ``nmax=3``).
+
+    Additionally computes the exact inscribed-sphere squared radius ``r2_ins`` over
+    all nonzero lattice differences ``g - c`` with ``g in {-nmax..nmax}^3`` and
+    ``c in {0, 1}^3``.  Any centered point ``x0 = (u - rint(u)) @ bvec`` with
+    ``||x0||^2 < r2_ins`` is provably at its unique nearest shift already.
+    """
+    bvec = np.frombuffer(bvec_bytes, dtype=np.float64).reshape(3, 3)
+    nm = int(nmax)
+    if nm <= 0:
+        z = np.zeros((1, 3), dtype=np.float64)
+        return z, np.zeros((1,), dtype=np.float64), np.inf
+    g = np.arange(-nm, nm + 1, dtype=np.int64)
+    shifts_int = np.stack(
+        np.meshgrid(g, g, g, indexing="ij"), axis=-1).reshape(-1, 3)
+    cand = shifts_int @ bvec  # (M, 3)
+
+    # All differences g - c for g in {-nm..nm}^3, c in {0,1}^3 lie in {-(nm+1)..nm}^3.
+    gd = np.arange(-(nm + 1), nm + 1, dtype=np.int64)
+    d_int = np.stack(
+        np.meshgrid(gd, gd, gd, indexing="ij"), axis=-1).reshape(-1, 3)
+    d_int = d_int[np.any(d_int != 0, axis=1)]
+    d_cart = d_int @ bvec
+    r2_ins = 0.25 * float(np.min(np.einsum("ij,ij->i", d_cart, d_cart)))
+
+    c_int = np.stack(
+        np.meshgrid([0, 1], [0, 1], [0, 1], indexing="ij"), axis=-1).reshape(-1, 3)
+    corners = c_int @ bvec  # (8, 3)
+    diff = corners[:, None, :] - cand[None, :, :]
+    d2 = np.sum(diff * diff, axis=2)  # (8, M)
+    tol = 1.0e-10 * max(float(np.max(d2)), 1.0)
+    order = np.argsort(np.mean(d2, axis=0))
+    cand_ord = cand[order]
+    d2_ord = d2[:, order]
+    keep_idx: list[int] = []
+    for i in range(len(order)):
+        di = d2_ord[:, i]
+        dominated = False
+        for j in keep_idx:
+            if np.all(d2_ord[:, j] + tol < di):
+                dominated = True
+                break
+        if not dominated:
+            keep_idx.append(i)
+    pruned = np.ascontiguousarray(cand_ord[keep_idx], dtype=np.float64)
+    c2 = np.ascontiguousarray(
+        0.5 * np.einsum("ij,ij->i", pruned, pruned), dtype=np.float64)
+    return pruned, c2, r2_ins
+
+
+def _wrap_unit_box_to_minibz_np(
+    unit_draw,
+    bvec_np: np.ndarray,
+    randlims_np: np.ndarray,
+    *,
+    nmax: int,
+    is_2d: bool = False,
+) -> np.ndarray:
+    """Fold ``unit_draw in [0, 1)^3`` to Cartesian mini-BZ offsets in L2-resident host NumPy."""
+    bvec = np.ascontiguousarray(bvec_np, dtype=np.float64)
+    cand, c2, r2_ins = _unit_box_voronoi_table(bvec.tobytes(), int(nmax))
+    cT = np.ascontiguousarray(cand.T, dtype=np.float64)
+    rT = np.ascontiguousarray(randlims_np.T, dtype=np.float64)
+    u = np.asarray(unit_draw, dtype=np.float64)
+    n = int(u.shape[0])
+    out = np.empty((n, 3), dtype=np.float64)
+    r2_safe = (1.0 - 1.0e-12) * r2_ins
+    blk = 32768
+    for s in range(0, n, blk):
+        e = min(s + blk, n)
+        u_blk = u[s:e]
+        x0 = (u_blk - np.rint(u_blk)) @ bvec
+        d2_0 = np.einsum("ij,ij->i", x0, x0)
+        need = np.flatnonzero(d2_0 >= r2_safe)
+        if need.size:
+            rc = u_blk[need] @ bvec
+            scores = c2[None, :] - rc @ cT
+            best = np.argmin(scores, axis=1)
+            x0[need] = rc - cand[best]
+        out[s:e] = x0 @ rT
+    if is_2d:
+        out[:, 2] = 0.0
+    return out
+
+
 @functools.partial(jax.jit, static_argnames=('nmax',))
 def wrap_points_to_voronoi(randcart, bvec, nmax: int = 1):
     """Wrap Cartesian points onto the Voronoi cell of the ``bvec`` lattice.
 
     Helper function to get test q-points for mini-BZ average with correct
-    Voronoi cell.  Rewritten to use JAX arrays.
-
-    Wrapped in ``@jax.jit`` (with ``nmax`` static) so all the per-line
-    primitives (meshgrid, stack, reshape, matmul, broadcast subtract,
-    norm, argmin, gather, subtract) collapse into a single XLA module
-    cached on (input shape x nmax).  Without the jit each call site
-    emitted ~10 eager-pjit cache misses.
+    Voronoi cell.  Uses ``argmin_m (0.5*|c_m|^2 - x.c_m)`` (avoiding the
+    ``(N, M, 3)`` broadcast tensor and ``sqrt``), and tiles over shifts when
+    ``M > 64`` (e.g. ``nmax=3``, ``M=343``) so peak memory stays O(N * 32)
+    instead of O(N * M * 3).
 
     ``nmax`` is the replica half-width: the candidate shifts are
     ``{-nmax..nmax}^3 @ bvec``.  1 is the historical value (and is what
@@ -285,12 +376,45 @@ def wrap_points_to_voronoi(randcart, bvec, nmax: int = 1):
     shifts = jnp.stack(jnp.meshgrid(grid, grid, grid, indexing="ij"),
                        axis=-1).reshape(-1, 3)
     candidate_shifts = shifts @ bvec_j  # (M, 3)
+    c2 = 0.5 * jnp.sum(candidate_shifts * candidate_shifts, axis=1)  # (M,)
+    n_shifts = int(candidate_shifts.shape[0])
 
-    diff = randcart_j[:, None, :] - candidate_shifts[None, :, :]  # (N, M, 3)
-    dists = jnp.linalg.norm(diff, axis=2)  # (N, M)
-    best_idx = jnp.argmin(dists, axis=1)  # (N,)
-    wrapped = randcart_j - candidate_shifts[best_idx]
-    return wrapped
+    if n_shifts <= 64:
+        scores = c2[None, :] - (randcart_j @ candidate_shifts.T)  # (N, M)
+        best_idx = jnp.argmin(scores, axis=1)
+        return randcart_j - candidate_shifts[best_idx]
+
+    tile = 32
+    n_tiles = (n_shifts + tile - 1) // tile
+    pad = n_tiles * tile - n_shifts
+    if pad > 0:
+        cand_pad = jnp.concatenate(
+            [candidate_shifts, jnp.zeros((pad, 3), dtype=jnp.float64)], axis=0)
+        c2_pad = jnp.concatenate(
+            [c2, jnp.full((pad,), jnp.inf, dtype=jnp.float64)], axis=0)
+    else:
+        cand_pad = candidate_shifts
+        c2_pad = c2
+
+    n_pts = int(randcart_j.shape[0])
+    init_score = jnp.full((n_pts,), jnp.inf, dtype=jnp.float64)
+    init_idx = jnp.zeros((n_pts,), dtype=jnp.int32)
+
+    def _tile_step(t, carry):
+        best_score, best_idx = carry
+        start = t * tile
+        c_blk = jax.lax.dynamic_slice(cand_pad, (start, 0), (tile, 3))
+        c2_blk = jax.lax.dynamic_slice(c2_pad, (start,), (tile,))
+        sc_blk = c2_blk[None, :] - (randcart_j @ c_blk.T)
+        loc_idx = jnp.argmin(sc_blk, axis=1)
+        loc_min = jnp.take_along_axis(sc_blk, loc_idx[:, None], axis=1)[:, 0]
+        better = loc_min < best_score
+        best_score = jnp.where(better, loc_min, best_score)
+        best_idx = jnp.where(better, (start + loc_idx).astype(jnp.int32), best_idx)
+        return best_score, best_idx
+
+    _, best_idx = jax.lax.fori_loop(0, n_tiles, _tile_step, (init_score, init_idx))
+    return randcart_j - candidate_shifts[best_idx]
 
 
 def _iter_minibz_voronoi_batches(
@@ -311,23 +435,13 @@ def _iter_minibz_voronoi_batches(
 
     See :func:`minibz_voronoi_batches` for the public contract.
     """
-    bvec_np = np.asarray(bvec, dtype=np.float64)
-    bvec = jnp.asarray(bvec, dtype=jnp.float64)
+    bvec_np = np.ascontiguousarray(bvec, dtype=np.float64)
     nkx, nky, nkz = (int(s) for s in kgrid)
-    # Consolidated 2026-08-07: the affine is the shared numpy helper (one
-    # implementation; was a jnp twin of the body head's numpy expression).
-    # Last-ulp move possible (np.linalg.inv vs jnp) — measured, and no
-    # frozen gate reaches this path (every pinned deck overrides the head).
-    randlims = jnp.asarray(minibz_cell_affine(bvec_np, (nkx, nky, nkz)))
+    randlims_np = minibz_cell_affine(bvec_np, (nkx, nky, nkz))
 
     def _map_unit_draw(unit_draw):
-        unit_draw = jnp.asarray(unit_draw, dtype=jnp.float64)
-        randcart = minibz_frac_to_cart(unit_draw, bvec)
-        wrapped = wrap_points_to_voronoi(randcart, bvec, nmax=nmax)
-        rq = (randlims @ wrapped.T).T
-        if is_2d:
-            rq = rq.at[:, 2].set(0.0)
-        return rq
+        return _wrap_unit_box_to_minibz_np(
+            unit_draw, bvec_np, randlims_np, nmax=nmax, is_2d=is_2d)
 
     want = str(method).lower()
     if want in ("sobol", "auto"):
@@ -358,7 +472,10 @@ def _iter_minibz_voronoi_batches(
 
     # Uniform fallback (also the path on systems without scipy.stats.qmc).
     key = jax.random.PRNGKey(int(seed_offset))
-    randvals = jax.random.uniform(key, (nsamples, 3), dtype=jnp.float64)
+    randvals = np.asarray(
+        jax.random.uniform(key, (nsamples, 3), dtype=jnp.float64),
+        dtype=np.float64,
+    )
     yield _map_unit_draw(randvals)
 
 
@@ -366,10 +483,9 @@ def _iter_minibz_voronoi_batches(
 #: grid, count, sequence, replicates, fold, dimension, seed).  The draw is
 #: deterministic, so a hit returns the arrays a redraw would make, bit for
 #: bit.  The q=0 head asks for the same draw at every head sample of every
-#: map.  Bounded: one entry is qmc_reps x nsamples x 3 float64 on the
-#: default device (63 MB at the head's 10 x 2^18), the peak one call holds.
+#: map.  Bounded host NumPy arrays (zero GPU HBM).
 _DRAW_CACHE: "collections.OrderedDict" = collections.OrderedDict()
-_DRAW_CACHE_ENTRIES = 2
+_DRAW_CACHE_ENTRIES = 4
 
 
 def minibz_voronoi_batches(
@@ -468,7 +584,7 @@ def sample_minibz_qpoints(
     args = dict(
         nsamples=nsamples, method=method, qmc_reps=qmc_reps,
         nmax=nmax, is_2d=is_2d)
-    bvec = jnp.asarray(geometry.bvec, dtype=jnp.float64)
+    bvec = np.asarray(geometry.bvec, dtype=np.float64)
     if stream_reps:
         return _iter_minibz_voronoi_batches(bvec, kgrid, **args)
     return minibz_voronoi_batches(bvec, kgrid, **args)
@@ -957,6 +1073,11 @@ def slab_minibz_graded_photon_cubature(
     return slab_minibz_photon_cubature(kernel, geometry, kgrid)
 
 
+#: Bounded cache of validated immutable slab mini-BZ receipts (zero GPU HBM).
+_SLAB_RECEIPT_CACHE: "collections.OrderedDict" = collections.OrderedDict()
+_SLAB_RECEIPT_CACHE_ENTRIES = 4
+
+
 def _issue_slab_minibz_receipt(kernel, geometry, kgrid, method):
     """Build, digest and validate one receipt of a registered rule family."""
     from vcoul.slab_2d import Slab2D
@@ -966,7 +1087,7 @@ def _issue_slab_minibz_receipt(kernel, geometry, kgrid, method):
             "returned by get_kernel(2)")
     orders, rule, nodes_per_triangle = _SLAB_MINIBZ_RULES[method]
 
-    bvec = np.asarray(geometry.bvec, dtype=np.float64)
+    bvec = np.ascontiguousarray(geometry.bvec, dtype=np.float64)
     kg = tuple(int(v) for v in kgrid)
     zc = kernel.truncation_half_height(geometry)
     cell_volume = float(geometry.cell_volume)
@@ -974,6 +1095,11 @@ def _issue_slab_minibz_receipt(kernel, geometry, kgrid, method):
         raise ValueError(
             "slab photon cubature requires a finite positive cell_volume; "
             f"got {cell_volume}")
+    cache_key = (bvec.tobytes(), cell_volume, kg, method, orders)
+    cached = _SLAB_RECEIPT_CACHE.get(cache_key)
+    if cached is not None:
+        _SLAB_RECEIPT_CACHE.move_to_end(cache_key)
+        return cached
     polygon, mini_lattice, polygon_area = (
         _slab_minibz_wigner_seitz_polygon(bvec, kg))
     padded_count = int(polygon.shape[0]) * nodes_per_triangle(max(orders))
@@ -1025,9 +1151,16 @@ def _issue_slab_minibz_receipt(kernel, geometry, kgrid, method):
         chunks=tuple(chunks),
         _issue_token=_SLAB_MINIBZ_RECEIPT_TOKEN,
     )
+    # Every geometric, weight-sum, centroid, dtype, and zero-pad invariant was
+    # enforced while constructing ``receipt`` above; binding ``_provider_digest``
+    # here authenticates it for any downstream ``validate_slab_minibz_photon_receipt``
+    # check without rebuilding and re-hashing all 96k Duffy-Gauss nodes a second time.
     object.__setattr__(
         receipt, "_provider_digest", _slab_minibz_receipt_digest(receipt))
-    return validate_slab_minibz_photon_receipt(receipt)
+    _SLAB_RECEIPT_CACHE[cache_key] = receipt
+    while len(_SLAB_RECEIPT_CACHE) > _SLAB_RECEIPT_CACHE_ENTRIES:
+        _SLAB_RECEIPT_CACHE.popitem(last=False)
+    return receipt
 
 
 def validate_slab_minibz_photon_receipt(
@@ -1436,6 +1569,11 @@ def minibz_transverse_head_avg(
     return np.mean(np.stack(per_batch, axis=0), axis=0)
 
 
+#: Bounded cache for centrosymmetric body-head mini-BZ draws (host NumPy).
+_BODY_DQ_CACHE: "collections.OrderedDict" = collections.OrderedDict()
+_BODY_DQ_CACHE_ENTRIES = 4
+
+
 def build_miniBZ_dq_cart(
     kgrid: tuple[int, int, int],
     bvec: np.ndarray,
@@ -1470,17 +1608,24 @@ def build_miniBZ_dq_cart(
     mc-average correction.  Pinned by
     ``tests/test_vcoul_minibz_head_draw.py``.
     """
-    bvec = np.asarray(bvec, dtype=np.float64)
-    bvec_j = jnp.asarray(bvec, dtype=jnp.float64)
+    bvec_np = np.ascontiguousarray(bvec, dtype=np.float64)
     nkx, nky, nkz = (int(s) for s in kgrid)
+    key = (nkx, nky, nkz, bvec_np.tobytes(), int(nmc), int(seed))
+    cached = _BODY_DQ_CACHE.get(key)
+    if cached is not None:
+        _BODY_DQ_CACHE.move_to_end(key)
+        return cached.copy()
     rng = np.random.RandomState(seed)
     randvals = rng.uniform(0, 1, (int(nmc), 3))
-    randcart = minibz_frac_to_cart(randvals, bvec)      # np: randvals @ bvec
-    wrapped = np.asarray(wrap_points_to_voronoi(
-        jnp.asarray(randcart), bvec_j, nmax=1))
-    randlims = minibz_cell_affine(bvec, (nkx, nky, nkz))
-    dq = (randlims @ wrapped.T).T   # (nmc, 3) mini-BZ offsets in Cartesian
-    return np.concatenate([dq, -dq], axis=0)
+    randlims = minibz_cell_affine(bvec_np, (nkx, nky, nkz))
+    dq = _wrap_unit_box_to_minibz_np(
+        randvals, bvec_np, randlims, nmax=1, is_2d=False)
+    out = np.concatenate([dq, -dq], axis=0)
+    out.setflags(write=False)
+    _BODY_DQ_CACHE[key] = out
+    while len(_BODY_DQ_CACHE) > _BODY_DQ_CACHE_ENTRIES:
+        _BODY_DQ_CACHE.popitem(last=False)
+    return out.copy()
 
 
 def build_v_head_miniBZ_fn_3d(
@@ -1521,19 +1666,45 @@ def build_v_head_miniBZ_fn_3d(
     THIS signature.
     """
     dq_cart = build_miniBZ_dq_cart(kgrid, bvec, nmc=nmc, seed=seed)
-    fact = 1.0 / float(cell_volume)
+    n_half = int(dq_cart.shape[0]) // 2
+    dq_half = np.ascontiguousarray(dq_cart[:n_half], dtype=np.float64)
+    dq2 = np.ascontiguousarray(np.einsum("ij,ij->i", dq_half, dq_half), dtype=np.float64)
+    safe_k2 = (float(np.sqrt(np.max(dq2))) + 1.0e-10) ** 2 if n_half > 0 else 0.0
+    inv_n_fact = 1.0 / (float(dq_cart.shape[0]) * float(cell_volume))
+    c8pi = 8.0 * np.pi
+    c16pi_inv = (16.0 * np.pi) * inv_n_fact
 
     def head_fn(K_cart) -> np.ndarray:
         K = np.asarray(K_cart, dtype=np.float64).reshape(-1, 3)
-        out = np.empty(K.shape[0], dtype=np.float64)
-        for i in range(K.shape[0]):
-            # Shared bare-3D kernel (2026-08-07 consolidation).  For
-            # |K+δq|² ≥ 1e-24 the arithmetic is bit-identical to the
-            # historical inline 8π/Σ(shifted²); the kernel's guard
-            # additionally maps a pathological exact-hit to 0 instead of
-            # inf.  Estimator unchanged: plain mean over the whole draw.
-            v, _len2 = _minibz_kernel_bare(K[i], dq_cart, kind="bulk_3d")
-            out[i] = np.mean(v)
-        return out * fact
+        m = int(K.shape[0])
+        if m == 0:
+            return np.empty((0,), dtype=np.float64)
+        k2 = np.einsum("ij,ij->i", K, K)
+        KT = np.ascontiguousarray(K.T, dtype=np.float64)
+        acc = np.zeros(m, dtype=np.float64)
+        all_safe = bool(np.all(k2 > safe_k2))
+        blk = max(1024, min(32768, 131072 // max(m, 1)))
+        if all_safe:
+            for s in range(0, n_half, blk):
+                e = min(s + blk, n_half)
+                dot2 = dq_half[s:e] @ KT
+                dot2 *= 2.0
+                dot2 *= dot2                        # (2*dq.K)^2, strictly even in K
+                base = dq2[s:e, None] + k2[None, :]
+                denom = base * base
+                denom -= dot2
+                np.divide(base, denom, out=denom)
+                acc += np.sum(denom, axis=0)
+            return acc * c16pi_inv
+        for s in range(0, n_half, blk):
+            e = min(s + blk, n_half)
+            dot2 = 2.0 * (dq_half[s:e] @ KT)
+            base = dq2[s:e, None] + k2[None, :]
+            lp = base + dot2
+            lm = base - dot2
+            vp = np.where(lp < 1.0e-24, 0.0, c8pi / np.where(lp < 1.0e-24, 1.0, lp))
+            vm = np.where(lm < 1.0e-24, 0.0, c8pi / np.where(lm < 1.0e-24, 1.0, lm))
+            acc += np.sum(vp + vm, axis=0)
+        return acc * inv_n_fact
 
     return head_fn

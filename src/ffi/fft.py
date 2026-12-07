@@ -1395,7 +1395,10 @@ def prewarm_gw_kgrid(
             prewarm_plane_fft(mesh, nb, nc, rows)
         if fourier_pair is not None:
             n1, k1, n2, k2 = (int(v) for v in fourier_pair)
-            prewarm_fourier_pair(mesh, n1, k1, n2, k2)
+            try:
+                prewarm_fourier_pair(mesh, n1, k1, n2, k2, has_pre_k=True)
+            except TypeError:
+                prewarm_fourier_pair(mesh, n1, k1, n2, k2)
         kg = tuple(int(v) for v in kgrid)
         if (len(kg) == 3 and min(kg) >= 1 and max(kg) <= KCONV_AXIS_MAX
                 and math.prod(kg) > 2 and kconv_backend(mesh, kg) == "mathdx"):
@@ -1409,7 +1412,7 @@ def prewarm_gw_kgrid(
         pass
 
 
-def prewarm_fourier_pair(mesh, n1: int, k1: int, n2: int, k2: int) -> None:
+def prewarm_fourier_pair(mesh, n1: int, k1: int, n2: int, k2: int, *, has_pre_k: bool = False) -> None:
     """Best-effort background NVRTC precompile of a LocalFourierPlan cuBLASDx pair (CUDA-only)."""
     import ctypes
     try:
@@ -1426,11 +1429,20 @@ def prewarm_fourier_pair(mesh, n1: int, k1: int, n2: int, k2: int) -> None:
             return
         stage_nvrtc_headers()
         lib = ffi_loader.get_lib("CUDA")
+        dev_obj = _local_mesh_dev(mesh) if mesh is not None else jax.local_devices()[0]
+        dev = int(getattr(dev_obj, "local_hardware_id", 0) or 0)
+        fn_ex = getattr(lib, "lrx_fourier_plan_prewarm_pair_ex", None) if has_pre_k else None
+        if fn_ex is not None:
+            fn_ex.argtypes = [
+                ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+                ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int,
+            ]
+            fn_ex.restype = None
+            fn_ex(dev, int(n1), int(k1), int(n2), int(k2), root.encode(), cdir.encode(), 1)
+            return
         fn = getattr(lib, "lrx_fourier_plan_prewarm_pair", None)
         if fn is None:
             return
-        dev_obj = _local_mesh_dev(mesh) if mesh is not None else jax.local_devices()[0]
-        dev = int(getattr(dev_obj, "local_hardware_id", 0) or 0)
         fn.argtypes = [
             ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
             ctypes.c_char_p, ctypes.c_char_p,
@@ -3631,10 +3643,18 @@ def fourier_plan_ffi(x, *, n, kin, kout, in_idx, out_idx, sup_in, sup_out, gemm,
         post_arg = (jnp.zeros((0, d), dtype=jnp.float64) if post_kvecs is None
                     else jnp.asarray(post_kvecs, dtype=jnp.float64))
         args = (x, jnp.asarray(pre_kvecs, dtype=jnp.float64), post_arg)
+    ffi_kw = {}
+    if getattr(jax.ffi.ffi_call, "__module__", "").startswith("jax."):
+        # CUDA no-phase custom call handles arbitrary leading batch dims natively; ROCm
+        # workspace size depends on the rank-local batch count so vmap runs sequentially.
+        ffi_kw["vmap_method"] = (
+            "expand_dims" if (leg == "CUDA" and pre_kvecs is None and post_kvecs is None)
+            else "sequential"
+        )
     if leg == "ROCM":
         workspace = jax.ShapeDtypeStruct((_fourier_plan_workspace_bytes(x.shape, attrs),), jnp.uint8)
-        return jax.ffi.ffi_call(FOURIER_PLAN_TARGETS[leg], (out, workspace))(*args, **attrs)[0]
-    return jax.ffi.ffi_call(FOURIER_PLAN_TARGETS[leg], out)(*args, **attrs)
+        return jax.ffi.ffi_call(FOURIER_PLAN_TARGETS[leg], (out, workspace), **ffi_kw)(*args, **attrs)[0]
+    return jax.ffi.ffi_call(FOURIER_PLAN_TARGETS[leg], out, **ffi_kw)(*args, **attrs)
 
 
 # ---------------------------------------------------------------------------------------------

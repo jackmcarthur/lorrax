@@ -15,6 +15,8 @@ The file always covers the protected bands [0, n_occ + ncond), with
 ``nval``/``ncond`` or ``number_bands_protected`` resolved as GW resolves them.
 """
 
+from __future__ import annotations
+
 import argparse
 import os
 
@@ -57,69 +59,110 @@ if __name__ == "__main__":
 # ``gw.sigma_dispatch``'s LAZY import of this module from inside an
 # already-started driver: there it returns the existing stack.
 from runtime import debug_print, initialize_communicator_stack  # noqa: E402
-RUNTIME = initialize_communicator_stack(print_fn=debug_print)
-
-import numpy as np
-import jax.numpy as jnp
-import h5py
-
-from common import Meta
 from common.log import get_logger
+import common.timing as timing
+from runtime.run_session import RunSession                      # noqa: E402
 
 log = get_logger(__name__)
 
-from common.collectives import process_rank_world
-import common.timing as timing
-from common.preprocessing_output import (
-    PreprocessingProductionReport, StageSequence, kin_ion_result_rows,
-    soc_text, spin_text, stage_row,
-)
-from common.report_blocks import Setting
-from common.progress import LoopProgress
-from common.scientific_output import (
-    band_range, pseudopotential_file_rows,
-)
-from wfn_loader import WfnLoader                                    # noqa: E402
-from file_io.kin_ion import star_wedge_kpoints, write_kin_ion
-from file_io.qe_save_reader import dft_sys_dim
-from gw.gw_config import (
-    BispinorGWMode,
-    LorraxConfig,
-    coerce_bispinor_gw_mode,
-    read_lorrax_input as read_cohsex_input,
-)
-from psp.pseudos import load_pseudopotentials, build_atom_pp_assignments
-from psp.dft_operators import padded_gvectors
-from psp.radial.build_projectors_qe import build_local_ionic_potential_on_G_total
-from psp.operator_checks import validate_operator_inputs
-import psp.vnl_ops as vnl_ops
-from runtime.run_session import RunSession                      # noqa: E402
+RUNTIME = None
+_DEPS_LOADED = False
+_DEFERRED_EXPORTS = frozenset({
+    "np", "jnp", "h5py", "Meta", "process_rank_world",
+    "PreprocessingProductionReport", "StageSequence", "kin_ion_result_rows",
+    "soc_text", "spin_text", "stage_row", "Setting", "LoopProgress",
+    "band_range", "pseudopotential_file_rows", "WfnLoader",
+    "star_wedge_kpoints", "write_kin_ion", "dft_sys_dim",
+    "BispinorGWMode", "LorraxConfig", "coerce_bispinor_gw_mode",
+    "read_cohsex_input", "load_pseudopotentials", "build_atom_pp_assignments",
+    "padded_gvectors", "build_local_ionic_potential_on_G_total",
+    "validate_operator_inputs", "vnl_ops",
+    "star_wedge_rows", "star_tables", "broadcast_ibz_to_full_bz",
+    "ExactHartreeMatrices", "compute_hartree_matrix",
+    "_wedge_sweep_kspec", "_wedge_density_occupations",
+    "_gather_indexed_blocks", "_psum_replicate",
+    "replicate_to_mesh", "sweep_local_k",
+})
+
+
+def _load_deps():
+    global _DEPS_LOADED
+    if _DEPS_LOADED:
+        return
+    import numpy as np
+    import jax.numpy as jnp
+    import h5py
+    from common import Meta
+    from common.collectives import (
+        gather_indexed_blocks as _gather_indexed_blocks,
+        process_rank_world,
+        psum_replicate as _psum_replicate,
+        replicate_to_mesh,
+        sweep_local_k,
+    )
+    from common.preprocessing_output import (
+        PreprocessingProductionReport, StageSequence, kin_ion_result_rows,
+        soc_text, spin_text, stage_row,
+    )
+    from common.report_blocks import Setting
+    from common.progress import LoopProgress
+    from common.scientific_output import (
+        band_range, pseudopotential_file_rows,
+    )
+    from wfn_loader import WfnLoader
+    from file_io.kin_ion import (
+        broadcast_star_wedge as broadcast_ibz_to_full_bz,
+        star_wedge_kpoints,
+        write_kin_ion,
+    )
+    from file_io.qe_save_reader import dft_sys_dim
+    from gw.gw_config import (
+        BispinorGWMode,
+        LorraxConfig,
+        coerce_bispinor_gw_mode,
+        read_lorrax_input as read_cohsex_input,
+    )
+    from gw.hartree import (
+        ExactHartreeMatrices,
+        direct_field_matrices as compute_hartree_matrix,
+        star_wedge_kspec as _wedge_sweep_kspec,
+        wedge_density_occupations as _wedge_density_occupations,
+    )
+    from psp.pseudos import load_pseudopotentials, build_atom_pp_assignments
+    from psp.dft_operators import padded_gvectors
+    from psp.radial.build_projectors_qe import build_local_ionic_potential_on_G_total
+    from psp.operator_checks import validate_operator_inputs
+    import psp.vnl_ops as vnl_ops
+    from symmetry_maps import star_wedge_rows, star_wedge_tables as star_tables
+
+    _ns = locals()
+    for _k in _DEFERRED_EXPORTS:
+        globals().setdefault(_k, _ns[_k])
+    _DEPS_LOADED = True
+
+
+def _ensure_runtime():
+    global RUNTIME
+    if RUNTIME is None:
+        RUNTIME = initialize_communicator_stack(print_fn=debug_print)
+    _load_deps()
+    return RUNTIME
+
+
+def _init_rank_world():
+    _ensure_runtime()
+    return process_rank_world()
+
+
+def __getattr__(name: str):
+    if name in _DEFERRED_EXPORTS:
+        _load_deps()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _resolve_against(path: str, base_dir: str) -> str:
     return path if os.path.isabs(path) else os.path.join(base_dir, path)
-
-
-# THE k-SET IS THE STAR WEDGE: one WFN row per symmetry orbit, and the
-# full-BZ table is its star broadcast (a gather, conjugated on the
-# time-reversed rows).  The derivation, the wedge choice and the traps in
-# validating it: docs/architecture/symmetry_register.md §8.  The helpers are
-# the symmetry service's and file_io.kin_ion's; the names below re-export
-# them for gw.dynamic_sigma until the wave after ARCH wave 0 repoints it.
-from symmetry_maps import star_wedge_rows                          # noqa: E402
-from symmetry_maps import star_wedge_tables as star_tables         # noqa: E402
-from file_io.kin_ion import (                                       # noqa: E402
-    broadcast_star_wedge as broadcast_ibz_to_full_bz,
-)
-# The direct (Hartree) field is gw.hartree's; these names stay importable
-# from here for gw.sigma_dispatch, psp.get_DFT_mtxels and the multi-device
-# gates until the wave after ARCH wave 0.
-from gw.hartree import (                                            # noqa: E402
-    ExactHartreeMatrices,
-    direct_field_matrices as compute_hartree_matrix,
-    star_wedge_kspec as _wedge_sweep_kspec,
-    wedge_density_occupations as _wedge_density_occupations,
-)
 
 
 # ---- artifact provenance ---------------------------------------------------
@@ -231,6 +274,7 @@ def _kin_ion_provenance(*, args, wfn, wfn_path, sym, meta, nb, nk_irr,
     nothing.  ``generator_commit`` forks git (~1 s), so only rank 0, whose
     copy is the one SlabIO lands, computes it.
     """
+    _load_deps()
     from common.parallel_transport import (
         WFN_FINGERPRINT_SCHEME, wfn_fingerprint)
     return {
@@ -261,12 +305,14 @@ def _kin_ion_provenance(*, args, wfn, wfn_path, sym, meta, nb, nk_irr,
     }
 
 
-#: The report's major-stage table: ``(label, timing sections...)``.
+#: The report's major-stage table: hierarchical ``(label, children | sections...)``.
 _STAGES = (
     ("wavefunction input", "load_wfn"),
     ("psi(G) sphere read", "load_psi_sphere"),
-    ("local ionic potential", "build_V_loc"),
-    ("nonlocal projectors", "build_V_NL"),
+    ("ionic potentials", (
+        ("local ionic potential", "build_V_loc"),
+        ("nonlocal projectors", "build_V_NL"),
+    )),
     ("T + ionic matrix", "kin_ion"),
     ("artifact write", "write_h5"),
 )
@@ -276,6 +322,7 @@ def _report_run_facts(report, *, wfn, sym, meta, ctx, bispinor, sys_dim,
                       sys_dim_source, nb_eff, nval, nb_window, nband) -> None:
     """SETTINGS, SYSTEM, SYMMETRY, K POINTS and BAND WINDOWS, once the
     operator inputs are validated (print-only)."""
+    _load_deps()
     from psp.pseudos import pseudo_summary_rows
     report.environment(wfn=wfn, lines=(
         "Matrix storage : distributed band blocks on the X x Y mesh",
@@ -312,6 +359,7 @@ def _report_run_facts(report, *, wfn, sym, meta, ctx, bispinor, sys_dim,
 def _degeneracy_check(out_path, wfn, sym, nb_eff) -> dict:
     """Rank 0: does the written operator have the symmetry of these
     wavefunctions?  (``psp.operator_checks.check_degeneracy_consistency``)"""
+    _load_deps()
     from file_io.commit_state import open_h5_settled
     from psp.operator_checks import check_degeneracy_consistency
     en = np.asarray(wfn.energies)
@@ -324,7 +372,7 @@ def _degeneracy_check(out_path, wfn, sym, nb_eff) -> dict:
 
 def main(argv=None):
     args = build_argparser().parse_args(argv)
-    rank, world = process_rank_world()
+    rank, world = _init_rank_world()
     input_dir = os.path.dirname(os.path.abspath(args.input))
     out_path = args.output or os.path.join(input_dir, "kin_ion.h5")
     report_path = (os.path.abspath(args.report_file) if args.report_file else
@@ -620,22 +668,6 @@ def main(argv=None):
             ("input deck", "read", args.input),
         ])
     return 0
-
-
-# ---------------------------------------------------------------------------
-# Forwarding shims — NOT used by anything in this file.
-# ---------------------------------------------------------------------------
-# These four names used to be defined here; they are generic k-partition
-# plumbing and now live in ``common.collectives``.  Two call sites still
-# import them from this module (``gw.sigma_dispatch``,
-# ``tests/test_sanity_gates_jax.py``), which are outside this workstream's
-# file ownership — see requests R3/R4.  Delete this block once both move.
-from common.collectives import (                       # noqa: E402,F401
-    gather_indexed_blocks as _gather_indexed_blocks,
-    psum_replicate as _psum_replicate,
-    replicate_to_mesh,
-    sweep_local_k,
-)
 
 
 if __name__ == "__main__":

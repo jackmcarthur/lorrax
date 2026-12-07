@@ -257,26 +257,71 @@ class HTransformProductionReport(ProductionReport):
             zero=str(result.get("energy_zero", "VBM"))))
 
     def timings(self, records, *, wall: float) -> None:
+        from common.report_blocks import TimingRow
+
         def total(name: str) -> float:
             return sum(float(row["inclusive"]) for row in records
                        if row["name"] == name)
 
-        stages = [
-            ("runtime bring-up", sum(
-                float(row["inclusive"]) for row in records
-                if row["name"].startswith("htransform.runtime_stack."))),
-            ("pre-main + imports", total("htransform.imports")),
-            ("input + Galerkin", total("initialize_wfns")),
-            ("fH construction", total("ht.build_fH_R")),
-            ("WS code table", total("ht.ws_code_table")),
-            ("path prep", total("ht.kpath_prep")),
-            ("path eigensolve", total("ht.kpath_loop")),
-            ("path recovery", total("ht.post_kpath")
-             + total("ht.kpath_host_tail")),
-            ("fine-k wavefunctions", total("wfns_fi")),
+        def peak_gb(*names: str) -> float | None:
+            wanted = set(names)
+            marks = []
+            for row in records:
+                if row["name"] not in wanted:
+                    continue
+                ranks = row.get("peak_ranks")
+                if ranks is not None:
+                    vals = [float(v) for v in ranks if v is not None and np.isfinite(float(v))]
+                    if vals:
+                        marks.append(max(vals))
+                        continue
+                val = row.get("peak")
+                if val is not None and np.isfinite(float(val)):
+                    marks.append(float(val))
+            return max(marks) / 1e9 if marks else None
+
+        verbose = self._verbose()
+        rt_s = sum(float(row["inclusive"]) for row in records
+                   if row["name"].startswith("htransform.runtime_stack."))
+        imp_s = total("htransform.imports")
+        prep_s = total("ht.kpath_prep")
+        loop_s = total("ht.kpath_loop")
+        rec_s = total("ht.post_kpath") + total("ht.kpath_host_tail")
+        kpath_children = [
+            TimingRow("path prep", prep_s, 1, peak_gb("ht.kpath_prep")),
+            TimingRow("path eigensolve", loop_s, 1, peak_gb("ht.kpath_loop")),
+            TimingRow("path recovery", rec_s, 1,
+                      peak_gb("ht.post_kpath", "ht.kpath_host_tail")),
         ]
-        accounted = sum(seconds for _, seconds in stages)
-        stages.append(("other driver work", max(float(wall) - accounted, 0.0)))
+        kpath_gbs = [c.device_gb for c in kpath_children if c.device_gb is not None]
+        ht_gb = peak_gb("h_transform")
+        if ht_gb is not None:
+            kpath_gbs.append(ht_gb)
+        kpath_s = sum(c.seconds for c in kpath_children)
+
+        stages: list[TimingRow] = []
+        if verbose:
+            stages.append(TimingRow("runtime bring-up", rt_s, 0, None))
+            stages.append(TimingRow("pre-main + imports", imp_s, 0, None))
+        else:
+            stages.append(TimingRow("runtime + imports", rt_s + imp_s, 0, None))
+        stages.extend([
+            TimingRow("input + Galerkin", total("initialize_wfns"), 0,
+                      peak_gb("initialize_wfns")),
+            TimingRow("fH construction", total("ht.build_fH_R"), 0,
+                      peak_gb("ht.build_fH_R")),
+            TimingRow("WS code table", total("ht.ws_code_table"), 0,
+                      peak_gb("ht.ws_code_table")),
+            TimingRow("k-path interpolation", kpath_s, 0,
+                      max(kpath_gbs) if kpath_gbs else None),
+        ])
+        nonzero_kpath = [c for c in kpath_children if c.seconds >= 0.005]
+        if verbose:
+            stages.extend(kpath_children)
+        elif len(nonzero_kpath) >= 2:
+            stages.extend(nonzero_kpath)
+        stages.append(TimingRow("fine-k wavefunctions", total("wfns_fi"), 0,
+                                peak_gb("wfns_fi")))
         super().timings(stages, wall=wall)
 
 

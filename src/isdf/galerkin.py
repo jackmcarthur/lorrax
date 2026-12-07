@@ -73,6 +73,7 @@ __all__ = [
     "COUNT_UNREFINED",
     "GalerkinBasis",
     "GalerkinBasisMismatch",
+    "GalerkinIbzUnfold",
     "HTransformNodeBudget",
     "LOWER_MANIFOLD_MIN_GAP_EV",
     "LowerManifoldSplit",
@@ -80,6 +81,7 @@ __all__ = [
     "NODE_METRIC_EPS_TARGET",
     "NODE_METRIC_EPS_WARN",
     "NodalInterp",
+    "build_galerkin_ibz_unfold",
     "find_gapped_lower_manifold_split",
     "fit_galerkin_basis",
     "galerkin_rank_record",
@@ -87,6 +89,9 @@ __all__ = [
     "iter_galerkin_rchunks",
     "read_galerkin_basis",
     "spinor_band_count",
+    "unfold_galerkin_array",
+    "unfold_galerkin_basis",
+    "unfold_galerkin_operator",
     "verify_lower_manifold_split",
     "write_galerkin_basis",
 ]
@@ -167,6 +172,440 @@ class _StaticArrayKey:
                 and self._digest == other._digest)
 
 
+@dataclass(frozen=True)
+class GalerkinIbzUnfold:
+    """Host-side IBZ -> full-BZ unfold tables for an orbit-closed nodal basis.
+
+    Tiny metadata (O(nk_tot + n_sym * n_nodes)) shared across ``galerkin.py``,
+    ``fh_interp.py`` (``resolve_qp_hamiltonian_state`` & ``build_fH_R``), and
+    ``bse_setup.py`` so sampling, metric NNLS, Loewdin, QP rotation, and
+    ``fH_k`` / ``L_k`` contractions execute strictly on ``nk_irr``.
+    """
+
+    nk_tot: int
+    nk_irr: int
+    n_sym_spatial: int
+    n_nodes: int
+    n_targets: int
+    nspinor: int
+    kirr_fullids: np.ndarray
+    irr_idx: np.ndarray
+    sym_idx: np.ndarray
+    star_weights: np.ndarray
+    k_irr_frac: np.ndarray
+    tau_phase: np.ndarray
+    node_perm: np.ndarray
+    node_L: np.ndarray
+    target_perm: np.ndarray | None
+    target_L: np.ndarray | None
+    spin_action_full: np.ndarray
+
+
+class _ObjIdKey:
+    """Hashable identity wrapper for immutable host aux objects inside pytrees."""
+
+    __slots__ = ("obj",)
+
+    def __init__(self, obj) -> None:
+        self.obj = obj
+
+    def __hash__(self) -> int:
+        return id(self.obj)
+
+    def __eq__(self, other) -> bool:
+        return isinstance(other, _ObjIdKey) and self.obj is other.obj
+
+
+def _can_use_ibz_galerkin(wfn, sym) -> bool:
+    """True when ``wfn`` and ``sym`` support authentic IBZ sampling (``nk_irr < nk_tot``)."""
+    if wfn is None or sym is None:
+        return False
+    nk_red = int(getattr(sym, "nk_red", 0) or 0)
+    nk_tot = int(getattr(sym, "nk_tot", 0) or 0)
+    if not (0 < nk_red < nk_tot):
+        return False
+    if int(getattr(wfn, "nkpts", 0) or 0) != nk_red:
+        return False
+    if not (hasattr(sym, "kirr_fullids") and hasattr(sym, "translations")
+            and hasattr(sym, "sym_matrices") and hasattr(sym, "sym_mats_k")
+            and hasattr(sym, "spinor_action") and callable(getattr(wfn, "kvecs", None))):
+        return False
+    return True
+
+
+def build_galerkin_ibz_unfold(
+        wfn, sym, nodes, node_lat, *,
+        centroids=None, cent_lat=None, nspinor: int) -> GalerkinIbzUnfold | None:
+    """Build host IBZ -> full-BZ unfold tables for orbit-closed nodes (and targets)."""
+    if not _can_use_ibz_galerkin(wfn, sym):
+        return None
+    import symmetry_maps
+    irr_idx, sym_idx, n_sp = symmetry_maps.star_tables_of(sym)
+    irr_idx = np.asarray(irr_idx, dtype=np.int32)
+    sym_idx = np.asarray(sym_idx, dtype=np.int32)
+    n_sp = int(n_sp)
+    nk_tot = int(sym.nk_tot)
+    nk_irr = int(sym.nk_red)
+    kirr_fullids = np.asarray(sym.kirr_fullids, dtype=np.int32)
+    if kirr_fullids.shape != (nk_irr,) or irr_idx.shape != (nk_tot,):
+        return None
+    k_irr_frac = np.asarray(wfn.kvecs(k="ibz"), dtype=np.float64)
+    if k_irr_frac.shape != (nk_irr, 3):
+        return None
+    star_weights = np.bincount(irr_idx, minlength=nk_irr).astype(np.float64)
+    sym_mats_k = np.asarray(sym.sym_mats_k, dtype=np.int64)
+    sym_matrices = np.asarray(sym.sym_matrices)[:n_sp]
+    tnp = np.asarray(sym.translations, dtype=np.float64)[:n_sp]
+    # Pure k-dependent nonsymmorphic gauge phase aligning unfold_wavefunction_local
+    # with wfn_loader(k="full_bz") (cancels identically in fH_k / active_k / L_k;
+    # preserved on ctilde for exact phase parity in iter_galerkin_rchunks).
+    k_rot = np.einsum("kab,kb->ka", sym_mats_k[sym_idx].astype(np.float64),
+                      k_irr_frac[irr_idx])
+    tau_phase = np.exp(1j * np.sum(k_rot * tnp[sym_idx % n_sp], axis=-1)).astype(np.complex128)
+
+    node_rows = np.asarray(nodes, dtype=np.int32).reshape(-1, 3)
+    node_perm, node_L = symmetry_maps.centroid_source_map_and_wrap(
+        node_rows, sym_matrices, tnp,
+        np.asarray(node_lat, dtype=np.int32),
+        extend_trs=True, required_rows=sym_idx)
+    node_perm = np.asarray(node_perm, dtype=np.int32)
+    node_L = np.asarray(node_L, dtype=np.int32)
+
+    target_perm = target_L = None
+    n_targets = int(node_rows.shape[0])
+    if centroids is not None:
+        cent_rows = np.asarray(centroids, dtype=np.int32).reshape(-1, 3)
+        n_targets = int(cent_rows.shape[0])
+        target_perm, target_L = symmetry_maps.centroid_source_map_and_wrap(
+            cent_rows, sym_matrices, tnp,
+            np.asarray(cent_lat if cent_lat is not None else node_lat, dtype=np.int32),
+            extend_trs=True, required_rows=sym_idx)
+        target_perm = np.asarray(target_perm, dtype=np.int32)
+        target_L = np.asarray(target_L, dtype=np.int32)
+
+    ns = int(nspinor)
+    spin_action_full = np.asarray(sym.spinor_action(sym_idx, nspinor=ns),
+                                  dtype=np.complex128)
+    return GalerkinIbzUnfold(
+        nk_tot=nk_tot, nk_irr=nk_irr, n_sym_spatial=n_sp,
+        n_nodes=int(node_rows.shape[0]), n_targets=n_targets, nspinor=ns,
+        kirr_fullids=kirr_fullids, irr_idx=irr_idx, sym_idx=sym_idx,
+        star_weights=star_weights, k_irr_frac=k_irr_frac, tau_phase=tau_phase,
+        node_perm=node_perm, node_L=node_L,
+        target_perm=target_perm, target_L=target_L,
+        spin_action_full=spin_action_full,
+    )
+
+
+def _pad_spin_node_maps(perm_pt: np.ndarray, L_pt: np.ndarray,
+                        ns: int, carrier: int) -> tuple[np.ndarray, np.ndarray]:
+    """Expand point maps ``(2*n_sp, n_pts)`` to spin-node maps ``(2*n_sp, carrier)``."""
+    n_sym, n_pts = int(perm_pt.shape[0]), int(perm_pt.shape[1])
+    phys = ns * n_pts
+    perm_sn = np.broadcast_to(np.arange(carrier, dtype=np.int32)[None, :], (n_sym, carrier)).copy()
+    L_sn = np.zeros((n_sym, carrier, 3), dtype=np.int32)
+    unavail = np.all(perm_pt < 0, axis=1)
+    for s in range(ns):
+        sl = slice(s * n_pts, (s + 1) * n_pts)
+        perm_sn[:, sl] = np.where(perm_pt >= 0, s * n_pts + perm_pt, -1)
+        L_sn[:, sl, :] = L_pt
+    perm_sn[unavail] = -1
+    if carrier > phys:
+        perm_sn[unavail, phys:] = -1
+    return perm_sn, L_sn
+
+
+@lru_cache(maxsize=32)
+def _unfold_galerkin_array_kernel(mesh: Mesh, spec: P, nspinor: int,
+                                  n_pts: int, carrier: int, n_sym_spatial: int):
+    """Sharded IBZ -> full-BZ unfold for ``(nk_irr, nb, carrier)`` with O(1/P) HBM."""
+    col_axis = spec[2] if len(spec) >= 3 else None
+    phys = int(nspinor) * int(n_pts)
+
+    if col_axis is None:
+        @partial(jax.jit, out_shardings=NamedSharding(mesh, spec))
+        def _unfold_rep(arr_irr, irr, s_row, k_irr, perm_pt, L_pt, spin_act, tau_ph):
+            anti = s_row >= int(n_sym_spatial)
+            p_k = jnp.take(perm_pt, s_row, axis=0)              # (nk_tot, n_pts)
+            L_k = jnp.take(L_pt, s_row, axis=0).astype(jnp.float64)
+            k_p = jnp.take(k_irr, irr, axis=0)                  # (nk_tot, 3)
+            phase = jnp.exp(2j * jnp.pi * jnp.einsum("ki,kmi->km", k_p, L_k))
+            base = jnp.take(arr_irr, irr, axis=0)               # (nk_tot, nb, carrier)
+            if int(nspinor) == 1:
+                gathered = jnp.take_along_axis(base, p_k[:, None, :], axis=2)
+                y = gathered * phase[:, None, :]
+                y = jnp.where(anti[:, None, None], jnp.conj(y), y)
+                y = y * (spin_act[:, 0, 0] * tau_ph)[:, None, None]
+                if carrier > phys:
+                    y = jnp.pad(y, ((0, 0), (0, 0), (0, carrier - phys)))
+                return y
+            g0 = jnp.take_along_axis(base, p_k[:, None, :], axis=2) * phase[:, None, :]
+            g1 = jnp.take_along_axis(base, (p_k + int(n_pts))[:, None, :], axis=2) * phase[:, None, :]
+            g0 = jnp.where(anti[:, None, None], jnp.conj(g0), g0)
+            g1 = jnp.where(anti[:, None, None], jnp.conj(g1), g1)
+            out0 = (spin_act[:, 0, 0][:, None, None] * g0
+                    + spin_act[:, 0, 1][:, None, None] * g1) * tau_ph[:, None, None]
+            out1 = (spin_act[:, 1, 0][:, None, None] * g0
+                    + spin_act[:, 1, 1][:, None, None] * g1) * tau_ph[:, None, None]
+            out = jnp.concatenate((out0, out1), axis=2)
+            if carrier > phys:
+                out = jnp.pad(out, ((0, 0), (0, 0), (0, carrier - phys)))
+            return out
+        return _unfold_rep
+
+    if isinstance(col_axis, tuple):
+        p_parts = int(np.prod([int(mesh.shape[a]) for a in col_axis]))
+        ring_perm = [(i, (i + 1) % p_parts) for i in range(p_parts)]
+    else:
+        p_parts = int(mesh.shape[col_axis])
+        ring_perm = [(i, (i + 1) % p_parts) for i in range(p_parts)]
+    chunk = int(carrier) // p_parts
+
+    def _axis_id():
+        if isinstance(col_axis, tuple):
+            px_y = int(mesh.shape[col_axis[1]])
+            return jax.lax.axis_index(col_axis[0]) * px_y + jax.lax.axis_index(col_axis[1])
+        return jax.lax.axis_index(col_axis)
+
+    @partial(shard_map, mesh=mesh,
+             in_specs=(spec,) + (P(),) * 7,
+             out_specs=spec, check_vma=False)
+    def _unfold_ring(arr_loc, irr, s_row, k_irr, perm_pt, L_pt, spin_act, tau_ph):
+        me = _axis_id()
+        nk_tot = int(irr.shape[0])
+        nb = int(arr_loc.shape[1])
+        anti = s_row >= int(n_sym_spatial)
+        g_col = me * chunk + jnp.arange(chunk, dtype=jnp.int32)
+        valid = g_col < phys
+        spin_out = jnp.where(valid, g_col // int(n_pts), 0)
+        mu_out = jnp.where(valid, g_col % int(n_pts), 0)
+        p_loc = jnp.take(perm_pt, s_row, axis=0)[:, mu_out]           # (nk_tot, chunk)
+        L_loc = jnp.take(L_pt, s_row, axis=0)[:, mu_out, :].astype(jnp.float64)
+        k_p = jnp.take(k_irr, irr, axis=0)
+        phase = jnp.exp(2j * jnp.pi * jnp.einsum("ki,kmi->km", k_p, L_loc))
+
+        if int(nspinor) == 1:
+            def _step(i, carry):
+                acc, buf = carry
+                owner = (me - i) % p_parts
+                lo = owner * chunk
+                hit = valid[None, :] & (p_loc >= lo) & (p_loc < lo + chunk)
+                idx = jnp.where(hit, p_loc - lo, 0)
+                got = jnp.take_along_axis(buf[irr], idx[:, None, :], axis=2)
+                acc = acc + jnp.where(hit[:, None, :], got, 0.0)
+                buf_next = jax.lax.ppermute(buf, col_axis, ring_perm)
+                return acc, buf_next
+
+            acc0 = jnp.zeros((nk_tot, nb, chunk), dtype=arr_loc.dtype)
+            gathered, _ = jax.lax.fori_loop(0, p_parts, _step, (acc0, arr_loc))
+            y = gathered * phase[:, None, :]
+            y = jnp.where(anti[:, None, None], jnp.conj(y), y)
+            y = y * (spin_act[:, 0, 0] * tau_ph)[:, None, None]
+            return jnp.where(valid[None, None, :], y, 0.0)
+
+        p0_loc = p_loc
+        p1_loc = p_loc + int(n_pts)
+
+        def _step_s2(i, carry):
+            acc0, acc1, buf = carry
+            owner = (me - i) % p_parts
+            lo = owner * chunk
+            hit0 = valid[None, :] & (p0_loc >= lo) & (p0_loc < lo + chunk)
+            hit1 = valid[None, :] & (p1_loc >= lo) & (p1_loc < lo + chunk)
+            idx0 = jnp.where(hit0, p0_loc - lo, 0)
+            idx1 = jnp.where(hit1, p1_loc - lo, 0)
+            b_irr = buf[irr]
+            acc0 = acc0 + jnp.where(hit0[:, None, :],
+                                    jnp.take_along_axis(b_irr, idx0[:, None, :], axis=2), 0.0)
+            acc1 = acc1 + jnp.where(hit1[:, None, :],
+                                    jnp.take_along_axis(b_irr, idx1[:, None, :], axis=2), 0.0)
+            buf_next = jax.lax.ppermute(buf, col_axis, ring_perm)
+            return acc0, acc1, buf_next
+
+        z0 = jnp.zeros((nk_tot, nb, chunk), dtype=arr_loc.dtype)
+        g0, g1, _ = jax.lax.fori_loop(0, p_parts, _step_s2, (z0, z0, arr_loc))
+        g0 = g0 * phase[:, None, :]
+        g1 = g1 * phase[:, None, :]
+        g0 = jnp.where(anti[:, None, None], jnp.conj(g0), g0)
+        g1 = jnp.where(anti[:, None, None], jnp.conj(g1), g1)
+        d0 = spin_act[:, spin_out, 0][:, None, :]
+        d1 = spin_act[:, spin_out, 1][:, None, :]
+        out = (d0 * g0 + d1 * g1) * tau_ph[:, None, None]
+        return jnp.where(valid[None, None, :], out, 0.0)
+
+    return jax.jit(_unfold_ring, out_shardings=NamedSharding(mesh, spec))
+
+
+def unfold_galerkin_array(arr_irr: jax.Array, ibz: GalerkinIbzUnfold,
+                          mesh_xy: Mesh, *, is_target: bool = False) -> jax.Array:
+    """Unfold ``(nk_irr, nb, carrier)`` Galerkin array to full BZ preserving sharding."""
+    if int(arr_irr.shape[0]) == int(ibz.nk_tot):
+        return arr_irr
+    if int(arr_irr.shape[0]) != int(ibz.nk_irr):
+        raise ValueError(
+            f"unfold_galerkin_array: expected {ibz.nk_irr} IBZ rows, got {arr_irr.shape[0]}")
+    sh = getattr(arr_irr, "sharding", None)
+    spec = (sh.spec if isinstance(sh, NamedSharding) else P())
+    if len(spec) < 3:
+        spec = P(*(tuple(spec) + (None,) * (3 - len(spec))))
+    use_target = bool(is_target and ibz.target_perm is not None)
+    perm_pt = ibz.target_perm if use_target else ibz.node_perm
+    L_pt = ibz.target_L if use_target else ibz.node_L
+    n_pts = int(ibz.n_targets if use_target else ibz.n_nodes)
+    carrier = int(arr_irr.shape[2])
+    rep = NamedSharding(mesh_xy, P())
+    fn = _unfold_galerkin_array_kernel(
+        mesh_xy, spec, int(ibz.nspinor), n_pts, carrier, int(ibz.n_sym_spatial))
+    return fn(
+        arr_irr,
+        device_put_process_local(ibz.irr_idx, rep),
+        device_put_process_local(ibz.sym_idx, rep),
+        device_put_process_local(ibz.k_irr_frac, rep),
+        device_put_process_local(perm_pt, rep),
+        device_put_process_local(L_pt, rep),
+        device_put_process_local(ibz.spin_action_full, rep),
+        device_put_process_local(ibz.tau_phase, rep),
+    )
+
+
+@lru_cache(maxsize=16)
+def _spin2_operator_rotate_kernel(mesh: Mesh, n_left: int, n_right: int,
+                                  rank_L: int, rank_R: int):
+    """Apply left ``D_k`` and right ``D_k^H`` 2-spinor rotation on ``P(None,'x','y')``."""
+    from common.staged_reshard import permute_sharded_axis
+    spec = P(None, "x", "y")
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    chunk_l, chunk_r = int(rank_L) // px, int(rank_R) // py
+
+    swap_l = np.arange(rank_L, dtype=np.int32)
+    swap_l[:n_left] = np.arange(n_left, 2 * n_left, dtype=np.int32)
+    swap_l[n_left:2 * n_left] = np.arange(0, n_left, dtype=np.int32)
+
+    swap_r = np.arange(rank_R, dtype=np.int32)
+    swap_r[:n_right] = np.arange(n_right, 2 * n_right, dtype=np.int32)
+    swap_r[n_right:2 * n_right] = np.arange(0, n_right, dtype=np.int32)
+
+    @partial(shard_map, mesh=mesh, in_specs=(spec, spec, P()),
+             out_specs=spec, check_vma=False)
+    def _mix_left(m_loc, m_sw_loc, spin_act):
+        ix = jax.lax.axis_index("x")
+        g_l = ix * chunk_l + jnp.arange(chunk_l, dtype=jnp.int32)
+        valid = g_l < 2 * n_left
+        s = jnp.where(valid, g_l // n_left, 0)
+        d_same = jnp.where(valid[None, :], spin_act[:, s, s], 0.0)
+        d_cross = jnp.where(valid[None, :], spin_act[:, s, 1 - s], 0.0)
+        return d_same[:, :, None] * m_loc + d_cross[:, :, None] * m_sw_loc
+
+    @partial(shard_map, mesh=mesh, in_specs=(spec, spec, P()),
+             out_specs=spec, check_vma=False)
+    def _mix_right(m_loc, m_sw_loc, spin_act):
+        iy = jax.lax.axis_index("y")
+        g_r = iy * chunk_r + jnp.arange(chunk_r, dtype=jnp.int32)
+        valid = g_r < 2 * n_right
+        s = jnp.where(valid, g_r // n_right, 0)
+        d_same = jnp.where(valid[None, :], jnp.conj(spin_act[:, s, s]), 0.0)
+        d_cross = jnp.where(valid[None, :], jnp.conj(spin_act[:, s, 1 - s]), 0.0)
+        return d_same[:, None, :] * m_loc + d_cross[:, None, :] * m_sw_loc
+
+    @partial(jax.jit, out_shardings=NamedSharding(mesh, spec))
+    def _apply(m_sp, spin_act):
+        m_sw_l = permute_sharded_axis(m_sp, 1, swap_l, mesh, spec)
+        m_l = _mix_left(m_sp, m_sw_l, spin_act)
+        m_sw_r = permute_sharded_axis(m_l, 2, swap_r, mesh, spec)
+        return _mix_right(m_l, m_sw_r, spin_act)
+
+    return _apply
+
+
+def unfold_galerkin_operator(op_irr: jax.Array, ibz: GalerkinIbzUnfold,
+                             mesh_xy: Mesh, *, left_is_target: bool = False) -> jax.Array:
+    """Unfold ``(nk_irr, rank_L, rank_R)`` at ``P(None,'x','y')`` to full BZ.
+
+    Uses ``symmetry_maps.unfold_isdf_operator(..., trs_rule='conj')`` for orbit
+    permutation, Bloch wrap phase, and TRS conjugation, followed by the exact
+    2x2 spinor action when ``nspinor == 2``.
+    """
+    import symmetry_maps
+    if int(op_irr.shape[0]) == int(ibz.nk_tot):
+        return op_irr
+    if int(op_irr.shape[0]) != int(ibz.nk_irr):
+        raise ValueError(
+            f"unfold_galerkin_operator: expected {ibz.nk_irr} IBZ rows, got {op_irr.shape[0]}")
+    rank_L, rank_R = int(op_irr.shape[1]), int(op_irr.shape[2])
+    ns = int(ibz.nspinor)
+    use_target = bool(left_is_target and ibz.target_perm is not None)
+    n_left = int(ibz.n_targets if use_target else ibz.n_nodes)
+    n_right = int(ibz.n_nodes)
+    left_perm_sn, left_L_sn = _pad_spin_node_maps(
+        ibz.target_perm if use_target else ibz.node_perm,
+        ibz.target_L if use_target else ibz.node_L, ns, rank_L)
+    if use_target or rank_L != rank_R:
+        right_perm_sn, right_L_sn = _pad_spin_node_maps(
+            ibz.node_perm, ibz.node_L, ns, rank_R)
+    else:
+        right_perm_sn = right_L_sn = None
+    unfolded = symmetry_maps.unfold_isdf_operator(
+        op_irr,
+        irr_idx=ibz.irr_idx,
+        sym_idx=ibz.sym_idx,
+        sym_perm=left_perm_sn,
+        L_table=left_L_sn,
+        q_irr_frac=ibz.k_irr_frac,
+        mesh_xy=mesh_xy,
+        n_sym_spatial=int(ibz.n_sym_spatial),
+        trs_rule="conj",
+        left_logical_extent=ns * n_left,
+        right_logical_extent=ns * n_right,
+        right_sym_perm=right_perm_sn,
+        right_L_table=right_L_sn,
+    )
+    if ns == 2:
+        rep = NamedSharding(mesh_xy, P())
+        spin_dev = device_put_process_local(ibz.spin_action_full, rep)
+        unfolded = _spin2_operator_rotate_kernel(
+            mesh_xy, n_left, n_right, rank_L, rank_R)(unfolded, spin_dev)
+    return unfolded
+
+
+def unfold_galerkin_basis(basis: GalerkinBasis, mesh_xy: Mesh) -> GalerkinBasis:
+    """Return a full-BZ view of an IBZ ``GalerkinBasis`` (retaining ``ibz_unfold``)."""
+    ibz = basis.ibz_unfold
+    if ibz is None or int(basis.ctilde.shape[0]) == int(ibz.nk_tot):
+        return basis
+    from file_io.kin_ion import broadcast_ibz_to_full_bz
+    ctilde_full = unfold_galerkin_array(basis.ctilde, ibz, mesh_xy, is_target=False)
+    nodes = basis.basis_at_nodes
+    nodal_full = (None if nodes.nodal is None else
+                  unfold_galerkin_array(nodes.nodal, ibz, mesh_xy, is_target=False))
+    target_full = (None if nodes.target is None else
+                   unfold_galerkin_array(nodes.target, ibz, mesh_xy, is_target=True))
+    loewdin_full = (None if basis.loewdin is None else
+                    broadcast_ibz_to_full_bz(
+                        basis.loewdin, ibz.irr_idx, ibz.sym_idx, ibz.n_sym_spatial))
+    nodes_full = NodalInterp(
+        nodal_full, nodes.node_frac, nodes.lattice_bohr,
+        nodes.sys_dim, nodes.nspinor,
+        target=target_full, target_frac=nodes.target_frac,
+        rank_carrier=nodes._rank_carrier, n_targets=nodes._n_targets,
+        ibz_unfold=ibz)
+    return GalerkinBasis(
+        ctilde=ctilde_full,
+        basis_at_nodes=nodes_full,
+        rank_physical=basis.rank_physical,
+        band_range=basis.band_range,
+        node_indices=basis.node_indices,
+        loewdin=loewdin_full,
+        node_weights=basis.node_weights,
+        metric_eps=basis.metric_eps,
+        refit_rcond=basis.refit_rcond,
+        n_orbits=basis.n_orbits,
+        fit_seconds=basis.fit_seconds,
+        requested_nodes=basis.requested_nodes,
+        expanded_from=basis.expanded_from,
+        ibz_unfold=ibz,
+    )
+
+
 @jax.tree_util.register_pytree_node_class
 class NodalInterp:
     """Nodal values of the fitted states, the node geometry and the targets.
@@ -188,7 +627,7 @@ class NodalInterp:
 
     def __init__(self, nodal, node_frac, lattice_bohr, sys_dim, nspinor,
                  target=None, target_frac=None, *, rank_carrier=None,
-                 n_targets=None, _aux_keys=None):
+                 n_targets=None, ibz_unfold=None, _aux_keys=None):
         self.nodal = nodal
         if _aux_keys is not None:
             self._node_key, self._lattice_key, self._target_key = _aux_keys
@@ -210,6 +649,8 @@ class NodalInterp:
         if (target is None) != (self.target_frac is None):
             raise ValueError("NodalInterp: target and target_frac go together")
         self.target = target
+        self.ibz_unfold = ibz_unfold
+        self._ibz_key = None if ibz_unfold is None else _ObjIdKey(ibz_unfold)
         if nodal is not None:
             self._rank_carrier = int(nodal.shape[2])
         elif rank_carrier is not None:
@@ -254,15 +695,17 @@ class NodalInterp:
     def tree_flatten(self):
         aux = (self._node_key, self._lattice_key, self.sys_dim,
                self.nspinor, self._target_key,
-               self._rank_carrier, self._n_targets)
+               self._rank_carrier, self._n_targets, self._ibz_key)
         return (self.nodal, self.target), aux
 
     @classmethod
     def tree_unflatten(cls, aux, children):
+        ibz = None if len(aux) < 8 or aux[7] is None else aux[7].obj
         return cls(children[0], aux[0].array, aux[1].array,
                    aux[2], aux[3], target=children[1],
                    target_frac=None if aux[4] is None else aux[4].array,
                    rank_carrier=aux[5], n_targets=aux[6],
+                   ibz_unfold=ibz,
                    _aux_keys=(aux[0], aux[1], aux[4]))
 
 
@@ -300,6 +743,7 @@ class GalerkinBasis:
     fit_seconds: float = 0.0
     requested_nodes: tuple = ()
     expanded_from: int = 0
+    ibz_unfold: GalerkinIbzUnfold | None = None
 
     def __post_init__(self) -> None:
         if self.ctilde.ndim != 3:
@@ -332,10 +776,18 @@ class GalerkinBasis:
     def rank_carrier(self) -> int:
         return int(self.ctilde.shape[2])
 
+    @property
+    def is_ibz(self) -> bool:
+        return (self.ibz_unfold is not None
+                and int(self.ctilde.shape[0]) == int(self.ibz_unfold.nk_irr)
+                and int(self.ibz_unfold.nk_irr) < int(self.ibz_unfold.nk_tot))
+
 
 def galerkin_rank_record(basis: GalerkinBasis, *, meta) -> dict:
     """The node receipt of a fitted or restored basis (host only)."""
-    nk, nb, carrier = (int(n) for n in basis.ctilde.shape)
+    nk_stored, nb, carrier = (int(n) for n in basis.ctilde.shape)
+    nk = (int(basis.ibz_unfold.nk_tot) if basis.ibz_unfold is not None
+          else nk_stored)
     physical = int(basis.rank_physical)
     return {
         "method": "kmeans_nodes",
@@ -412,9 +864,13 @@ def _basis_provenance(*, wfn, meta, centroid_indices, node_indices,
 
 
 def _basis_check(basis: GalerkinBasis, provenance: dict) -> None:
+    nk_expected = (int(basis.ibz_unfold.nk_irr)
+                   if basis.is_ibz else int(provenance["nk"]))
+    if basis.is_ibz and int(basis.ibz_unfold.nk_tot) != int(provenance["nk"]):
+        raise ValueError("Galerkin IBZ basis total k count disagrees with provenance")
     if tuple(basis.band_range) != provenance["band_range"] \
             or tuple(basis.ctilde.shape[:2]) != (
-                provenance["nk"], provenance["nb"]) \
+                nk_expected, provenance["nb"]) \
             or tuple(basis.basis_at_nodes.shape[1:]) != (
                 provenance["nspinor"], provenance["centroid_shape"][0]):
         raise ValueError("Galerkin basis payload disagrees with provenance")
@@ -426,10 +882,12 @@ def _basis_check(basis: GalerkinBasis, provenance: dict) -> None:
 
 
 def _basis_write_meta(io, basis: GalerkinBasis, provenance: dict) -> None:
+    nk_stored = int(basis.ctilde.shape[0])
     integer = {
         "format": [_BASIS_FORMAT], "rank": [basis.rank_physical],
         "band_range": provenance["band_range"],
-        "nk_nb_nspinor": [provenance[k] for k in ("nk", "nb", "nspinor")],
+        "nk_nb_nspinor": [provenance["nk"], provenance["nb"],
+                          provenance["nspinor"], nk_stored],
         "fft_grid": provenance["fft_grid"], "kgrid": provenance["kgrid"],
         "bispinor": [provenance["bispinor"]],
         "centroid_shape": provenance["centroid_shape"],
@@ -536,10 +994,12 @@ def _basis_read_meta(io) -> dict:
         raise GalerkinBasisMismatch(
             f"Galerkin basis node version {text('selection')} is not "
             f"{NODE_SELECTION_VERSION}; it is refit")
+    nk_tot = int(extents[0])
+    nk_stored = int(extents[3]) if extents.size >= 4 else nk_tot
     return {
         "rank": int(small("rank", np.int32)[0]),
         "band_range": tuple(int(n) for n in band),
-        "nk": int(extents[0]), "nb": int(extents[1]),
+        "nk": nk_tot, "nk_stored": nk_stored, "nb": int(extents[1]),
         "nspinor": int(extents[2]),
         "fft_grid": tuple(int(n) for n in small("fft_grid", np.int32)),
         "kgrid": tuple(int(n) for n in small("kgrid", np.int32)),
@@ -568,16 +1028,15 @@ def read_galerkin_basis(path, *, wfn, meta, centroid_indices, node_indices,
                         need_backmap: bool = True,
                         ctilde_spec: P | None = None,
                         centroid_lattice=None,
-                        node_lattice=None) -> GalerkinBasis:
+                        node_lattice=None,
+                        sym=None,
+                        k_storage: str | None = None) -> GalerkinBasis:
     """Collectively validate and read a basis on the caller's target mesh.
 
-    The centroid and node rows are compared with the artifact together with
-    their lattices (``centroid_lattice``, ``node_lattice``, defaulting to
-    ``meta.fft_grid``).  When ``need_backmap=False``, skips reading unread
-    ``nodal``, ``loewdin``, and ``target`` datasets while preserving full
-    provenance and geometry metadata.  ``ctilde_spec`` optionally places
-    ``ctilde`` directly into its consumer layout (e.g. ``P(None, None, 'x')``)
-    to eliminate a post-read reshard.
+    Reads both IBZ (``nk_stored == nk_irr``) and legacy full-BZ
+    (``nk_stored == nk_tot``) ``galerkin_dft.h5`` files seamlessly. When ``sym``
+    is provided, attaches ``ibz_unfold``; when ``k_storage`` is ``"full_bz"``
+    or ``"ibz"``, converts on device as needed.
     """
     import os
     from file_io.slab_io import SlabIO
@@ -596,38 +1055,54 @@ def read_galerkin_basis(path, *, wfn, meta, centroid_indices, node_indices,
         carrier = _rank_carrier(stored["rank"], mesh_xy, extra_rank_pad)
         rows = P(None, None, ("x", "y"))
         c_spec = rows if ctilde_spec is None else ctilde_spec
-        nk, nb = stored["nk"], stored["nb"]
+        nk_stored, nb = int(stored["nk_stored"]), int(stored["nb"])
         # SlabIO's registered shape>dataset contract zero-extends the physical
         # logical dataset directly into the mesh-legal carrier shape.
         ctilde = io.read_slab(
-            _BASIS_ARRAYS[0], shape=(nk, nb, carrier), partition_spec=c_spec)
+            _BASIS_ARRAYS[0], shape=(nk_stored, nb, carrier), partition_spec=c_spec)
         nodal = None
         loewdin = None
         target = None
         if need_backmap:
             nb_pad = -(-nb // int(mesh_xy.shape['x'])) * int(mesh_xy.shape['x'])
             nodal = io.read_slab(
-                _BASIS_ARRAYS[1], shape=(nk, nb, carrier), partition_spec=rows)
+                _BASIS_ARRAYS[1], shape=(nk_stored, nb, carrier), partition_spec=rows)
             loewdin = io.read_slab(
-                _BASIS_ARRAYS[2], shape=(nk, nb_pad, nb_pad),
+                _BASIS_ARRAYS[2], shape=(nk_stored, nb_pad, nb_pad),
                 partition_spec=P(None, 'x', 'y'))
             if stored["targets"]:
                 t_carrier = _rank_carrier(
                     stored["nspinor"] * stored["centroid_shape"][0], mesh_xy, 0)
                 target = io.read_slab(
-                    _BASIS_ARRAYS[3], shape=(nk, nb, t_carrier),
+                    _BASIS_ARRAYS[3], shape=(nk_stored, nb, t_carrier),
                     partition_spec=rows)
     requested = np.asarray(node_indices, dtype=np.int64).reshape(-1, 3)
     kept = requested[stored["node_keep"]]
+    sym_use = sym
+    if sym_use is None and nk_stored < int(stored["nk"]) and callable(getattr(wfn, "symmetry", None)):
+        sym_use = wfn.symmetry()
+    fft_grid = tuple(int(v) for v in meta.fft_grid)
+    cent_lat = fft_grid if centroid_lattice is None else tuple(int(v) for v in centroid_lattice)
+    node_lat = fft_grid if node_lattice is None else tuple(int(v) for v in node_lattice)
+    ibz_unfold = build_galerkin_ibz_unfold(
+        wfn, sym_use, kept, node_lat,
+        centroids=(centroid_indices if stored["targets"] else None),
+        cent_lat=cent_lat, nspinor=stored["nspinor"])
+    if nk_stored < int(stored["nk"]) and (
+            ibz_unfold is None or int(ibz_unfold.nk_irr) != nk_stored):
+        raise GalerkinBasisMismatch(
+            f"Galerkin IBZ basis stores {nk_stored} k rows, incompatible with "
+            f"current WFN symmetry IBZ")
     basis = GalerkinBasis(
         ctilde=ctilde,
         basis_at_nodes=_node_interp(
-            kept, node_lattice, nodal, meta=meta, wfn=wfn,
+            kept, node_lat, nodal, meta=meta, wfn=wfn,
             nspinor=stored["nspinor"], target=target,
             centroid_indices=centroid_indices,
-            centroid_lattice=centroid_lattice,
+            centroid_lattice=cent_lat,
             rank_carrier=carrier,
-            n_targets=stored["centroid_shape"][0]),
+            n_targets=stored["centroid_shape"][0],
+            ibz_unfold=ibz_unfold),
         rank_physical=stored["rank"], band_range=stored["band_range"],
         node_indices=_index_rows(kept), loewdin=loewdin,
         node_weights=stored["node_weights"],
@@ -635,8 +1110,32 @@ def read_galerkin_basis(path, *, wfn, meta, centroid_indices, node_indices,
         refit_rcond=stored["refit_rcond"], n_orbits=stored["n_orbits"],
         fit_seconds=stored["fit_seconds"],
         requested_nodes=(_index_rows(requested)
-                         if len(kept) != len(requested) else ()))
+                         if len(kept) != len(requested) else ()),
+        ibz_unfold=ibz_unfold)
     _basis_check(basis, expected)
+    if k_storage == "full_bz" and basis.is_ibz:
+        basis = unfold_galerkin_basis(basis, mesh_xy)
+    elif (k_storage == "ibz" and ibz_unfold is not None
+          and int(basis.ctilde.shape[0]) == int(ibz_unfold.nk_tot)):
+        kirr = device_put_process_local(ibz_unfold.kirr_fullids, NamedSharding(mesh_xy, P()))
+        _take0 = lambda a: None if a is None else jnp.take(a, kirr, axis=0)
+        nodes = basis.basis_at_nodes
+        basis = GalerkinBasis(
+            ctilde=_take0(basis.ctilde),
+            basis_at_nodes=NodalInterp(
+                _take0(nodes.nodal), nodes.node_frac, nodes.lattice_bohr,
+                nodes.sys_dim, nodes.nspinor,
+                target=_take0(nodes.target), target_frac=nodes.target_frac,
+                rank_carrier=nodes._rank_carrier, n_targets=nodes._n_targets,
+                ibz_unfold=ibz_unfold),
+            rank_physical=basis.rank_physical, band_range=basis.band_range,
+            node_indices=basis.node_indices, loewdin=_take0(basis.loewdin),
+            node_weights=basis.node_weights, metric_eps=basis.metric_eps,
+            refit_rcond=basis.refit_rcond, n_orbits=basis.n_orbits,
+            fit_seconds=basis.fit_seconds,
+            requested_nodes=basis.requested_nodes,
+            expanded_from=basis.expanded_from,
+            ibz_unfold=ibz_unfold)
     return basis
 
 
@@ -660,7 +1159,8 @@ def _index_rows(indices) -> tuple:
 def _node_interp(node_indices, node_lattice, nodal, *, meta, wfn,
                  nspinor: int, target=None, centroid_indices=None,
                  centroid_lattice=None, rank_carrier: int | None = None,
-                 n_targets: int | None = None) -> NodalInterp:
+                 n_targets: int | None = None,
+                 ibz_unfold: GalerkinIbzUnfold | None = None) -> NodalInterp:
     """The :class:`NodalInterp` of the nodes around ``nodal`` (positions
     ``rows / lattice``); with ``target`` the states at the ISDF centroids
     ``centroid_indices`` on ``centroid_lattice``."""
@@ -674,7 +1174,8 @@ def _node_interp(node_indices, node_lattice, nodal, *, meta, wfn,
                        target=target,
                        target_frac=None if target is None else
                        rows_to_frac(rows(centroid_indices), cent_lat),
-                       rank_carrier=rank_carrier, n_targets=n_targets)
+                       rank_carrier=rank_carrier, n_targets=n_targets,
+                       ibz_unfold=ibz_unfold)
 
 
 #: Scratch bound for one streamed normal-equation node-pair block.
@@ -955,24 +1456,28 @@ def _part_residual_kernel(mesh: Mesh, nspinor: int):
 def _quadrature_normal_kernel(mesh: Mesh, width: int, rows: int, padded: int,
                               q: int, nk: int):
     @partial(shard_map, mesh=mesh,
-             in_specs=(P(None, None, None, 'x'), P(None, None, None, 'y'), P('x'), P('y')),
+             in_specs=(P(None, None, None, 'x'), P(None, None, None, 'y'),
+                       P('x'), P('y'), P()),
              out_specs=(P('x', 'y'), P('x')), check_vma=False)
-    def normal(left, right, oi, oj):
+    def normal(left, right, oi, oj, k_weights):
         def add_k(a, k):
+            wk = k_weights[k]
             l = jnp.pad(left[k], ((0, 0), (0, 0), (0, padded - width)))
             li = jnp.pad(oi, (0, padded - width), constant_values=q)
             def add_rows(a, i):
                 start = i * rows
                 part = jax.lax.dynamic_slice_in_dim(l, start, rows, axis=2)
                 dot = jnp.einsum('bsi,btj->sitj', part, jnp.conj(right[k]))
-                block = jnp.sum(jnp.real(dot * jnp.conj(dot)), axis=(0, 2))
+                block = wk * jnp.sum(jnp.real(dot * jnp.conj(dot)), axis=(0, 2))
                 folded = jax.ops.segment_sum(block.T, oj, q).T
                 labels_i = jax.lax.dynamic_slice_in_dim(li, start, rows)
                 return a + jax.ops.segment_sum(folded, labels_i, q), None
             a, _ = jax.lax.scan(add_rows, a, jnp.arange(padded // rows))
             return a, None
         a, _ = jax.lax.scan(add_k, jnp.zeros((q, q), jnp.float64), jnp.arange(nk))
-        norm = jnp.sum(jnp.real(left * jnp.conj(left)), axis=(0, 1, 2))
+        norm = jnp.sum(
+            k_weights[:, None, None, None] * jnp.real(left * jnp.conj(left)),
+            axis=(0, 1, 2))
         return a, jax.ops.segment_sum(norm, oi, q)
     return jax.jit(normal, out_shardings=(NamedSharding(mesh, P('x', 'y')),
                                           NamedSharding(mesh, P('x'))))
@@ -1006,13 +1511,13 @@ def _orbit_pack(labels, p):
     return source.ravel(), point_orbit.ravel(), order, q
 
 
-def _quadrature_normal(phi, labels, mesh, block_bytes):
+def _quadrature_normal(phi, labels, mesh, block_bytes, *, k_weights=None):
     """Fold point-pair normal equations straight into an orbit x/y face.
 
     ``phi`` is ``(nk,nb,ns,n_mu_pad)`` on ``P(None,None,None,'y')``.
-    Each point moves into a whole-orbit-owned block. Only one k and a
-    bounded left-point block of ``sum_b phi_bsi conj(phi_btj)`` is live;
-    neither the point-pair matrix nor the orbit normal matrix is gathered.
+    When ``k_weights`` is given (star multiplicities on IBZ k-points), each
+    parent k-point's orbit-invariant normal contribution is weighted by its
+    star multiplicity for exact equivalence to the full-BZ normal equations.
     """
     from common.staged_reshard import permute_sharded_axis
     p = int(mesh.shape['x'])
@@ -1030,8 +1535,11 @@ def _quadrature_normal(phi, labels, mesh, block_bytes):
     fn = _quadrature_normal_kernel(mesh, width, rows, padded, q, nk)
     oi = device_put_process_local(point_orbit, NamedSharding(mesh, P('x')))
     oj = device_put_process_local(point_orbit, NamedSharding(mesh, P('y')))
+    kw_np = (np.ones((nk,), dtype=np.float64) if k_weights is None
+             else np.asarray(k_weights, dtype=np.float64).reshape(nk))
+    kw_dev = device_put_process_local(kw_np, NamedSharding(mesh, P()))
     a, b = _run_priced('nodal orbit normal equations', fn,
-                        (partner, packed, oi, oj), mesh)
+                        (partner, packed, oi, oj, kw_dev), mesh)
     n_orb = int(np.max(labels)) + 1
     return _regularize_normal_kernel(mesh, n_orb)(a), b, order
 
@@ -1077,7 +1585,7 @@ def _weighted_gram(phi, w, mesh):
 
 
 def _quadrature_metric(phi, labels, *, block_bytes: int = QUADRATURE_BLOCK_BYTES,
-                        mesh_xy=None):
+                        mesh_xy=None, k_weights=None):
     """Orbit-tied nonnegative metric and its distributed band Gram.
 
     ``phi`` is ``(nk,nb,ns,n_mu_pad)`` on ``P(None,None,None,'y')``;
@@ -1094,7 +1602,8 @@ def _quadrature_metric(phi, labels, *, block_bytes: int = QUADRATURE_BLOCK_BYTES
         phi = device_put_process_local(phi, NamedSharding(
             mesh_xy, P(None, None, None, 'y')))
     n_orb = int(np.max(labels)) + 1
-    a, b, order = _quadrature_normal(phi, labels, mesh_xy, block_bytes)
+    a, b, order = _quadrature_normal(phi, labels, mesh_xy, block_bytes,
+                                     k_weights=k_weights)
     solution = solve_nonnegative_quadratic(a, b, mesh=mesh_xy,
                                            n_logical=n_orb)
     packed = np.asarray(gather_to_host(solution))[:n_orb]
@@ -1159,13 +1668,25 @@ def _orbit_labels(indices, lattice, sym, what: str):
     return permutation_orbit_labels(perm), int(sym_matrices.shape[0])
 
 
+@lru_cache(maxsize=16)
+def _reshard_psi_y_fn(mesh_xy: Mesh):
+    """Cached JIT reshard onto ``P(None, None, None, 'y')`` (zero jit-lambda)."""
+    out_sh = NamedSharding(mesh_xy, P(None, None, None, 'y'))
+
+    def _op(a):
+        return a
+
+    return jax.jit(_op, out_shardings=out_sh)
+
+
 def _sample(wfn, meta, indices, lattice, bispinor, mesh_xy, band_range,
-            band_chunk_size):
+            band_chunk_size, *, k_domain: str = "full_bz"):
     """Mesh-legal ``(nk,nb,ns,n_pad)`` y-face samples, without a host gather.
 
-    ``psi_{nk,s}(rows / lattice)`` at every full-zone k through GW's face
-    kernel (``common.psi_G_store.load_parent_psi_G``: one ψ(G) read, a direct
-    sum over each rank's G slots), on the FFT box or off it; returned at
+    ``psi_{nk,s}(rows / lattice)`` at either IBZ parent k (``k_domain="ibz"``)
+    or every full-zone k (``k_domain="full_bz"``) through GW's face kernel
+    (``common.psi_G_store.load_parent_psi_G``: one ψ(G) read, a direct sum over
+    each rank's G slots), on the FFT box or off it; returned at
     ``P(None, None, None, 'y')``.
     """
     from common.psi_G_store import load_parent_psi_G
@@ -1176,11 +1697,10 @@ def _sample(wfn, meta, indices, lattice, bispinor, mesh_xy, band_range,
         band_chunk=int(band_chunk_size),
         centroid_indices=np.asarray(indices, dtype=np.int64),
         centroid_lattice=tuple(int(v) for v in lattice), placement="none",
-        bispinor=bool(bispinor), k_domain="full_bz",
+        bispinor=bool(bispinor), k_domain=str(k_domain),
         print_fn=log.debug).faces
     del psi_x
-    psi_y = jax.jit(lambda a: a, out_shardings=NamedSharding(
-        mesh_xy, P(None, None, None, 'y')))(psi_y)
+    psi_y = _reshard_psi_y_fn(mesh_xy)(psi_y)
     if int(psi_y.shape[2]) != int(meta.nspinor) or int(psi_y.shape[1]) != nb:
         raise ValueError(
             f"fit_galerkin_basis: centroid faces {tuple(psi_y.shape)} do "
@@ -1530,6 +2050,7 @@ def fit_galerkin_basis(
         refit_rcond: float = 1.0e-3,
         extra_rank_pad: int = 0,
         rank_record_fn=None,
+        k_storage: str = "ibz",
 ) -> GalerkinBasis:
     """Sample the fitted window at the nodes (module docstring).
 
@@ -1590,11 +2111,22 @@ def fit_galerkin_basis(
         and ((pool is not None and pool.shape[0] > nodes.shape[0])
              or expand_nodes_fn is not None)
     )
+    use_ibz = _can_use_ibz_galerkin(wfn, sym)
+    sample_k_domain = "ibz" if use_ibz else "full_bz"
+    k_weights = None
+    if use_ibz:
+        import symmetry_maps
+        irr_k, _, _ = symmetry_maps.star_tables_of(sym)
+        k_weights = np.bincount(np.asarray(irr_k, dtype=np.int64),
+                                minlength=int(sym.nk_red)).astype(np.float64)
+
     phi = _sample(wfn, meta, nodes, node_lat, bispinor, mesh_xy,
-                  (b_start, b_end), band_chunk_size)     # (nk, nb, ns, n_mu)
+                  (b_start, b_end), band_chunk_size,
+                  k_domain=sample_k_domain)              # (nk_irr|nk_tot, nb, ns, n_mu)
     t_sample = time.perf_counter() - t0
     try:
-        w, gram = _quadrature_metric(phi, labels, mesh_xy=mesh_xy)
+        w, gram = _quadrature_metric(phi, labels, mesh_xy=mesh_xy,
+                                     k_weights=k_weights)
         inv_half, eps = _loewdin(gram, mesh_xy=mesh_xy, n_bands=nb)
         del gram
     except ValueError:
@@ -1621,10 +2153,12 @@ def fit_galerkin_basis(
                 expanded, node_lat, sym, "expanded nodes")
             exp_phi = _sample(
                 wfn, meta, expanded, node_lat, bispinor, mesh_xy,
-                (b_start, b_end), band_chunk_size)
+                (b_start, b_end), band_chunk_size,
+                k_domain=sample_k_domain)
             try:
                 exp_w, exp_gram = _quadrature_metric(
-                    exp_phi, exp_labels, mesh_xy=mesh_xy)
+                    exp_phi, exp_labels, mesh_xy=mesh_xy,
+                    k_weights=k_weights)
                 exp_inv_half, exp_eps = _loewdin(
                     exp_gram, mesh_xy=mesh_xy, n_bands=nb)
                 del exp_gram
@@ -1683,20 +2217,27 @@ def fit_galerkin_basis(
     if not same:
         target_phi = phi if from_centroids else _sample(
             wfn, meta, centroids, cent_lat, bispinor, mesh_xy,
-            (b_start, b_end), band_chunk_size)
+            (b_start, b_end), band_chunk_size,
+            k_domain=sample_k_domain)
         target_face = _nodal_face(target_phi, np.arange(len(centroids)), mesh_xy)
         target = _compact_rows(target_face, nb, mesh_xy)
         del target_phi, target_face
     del phi
     loewdin = inv_half
+    ibz_unfold = (build_galerkin_ibz_unfold(
+        wfn, sym, nodes, node_lat,
+        centroids=(None if same else centroids), cent_lat=cent_lat,
+        nspinor=nspinor) if use_ibz else None)
     seconds = time.perf_counter() - t0
+    k_desc = (f"{int(sym.nk_red)}/{int(meta.nk_tot)} IBZ k" if use_ibz
+              else f"{int(meta.nk_tot)} k")
     log_fn(
         f"  [nodes] {n_mu} nodes"
         + (" (the ISDF centroids)" if same else
            (f" (the ISDF centroids less {n_zero} zero-weight" if from_centroids
             else " (k-means") + f"; back-map targets: the "
            f"{centroids.shape[0]} ISDF centroids)")
-        + f", {n_orbits} orbit(s) under {n_ops} ops; {int(meta.nk_tot)} k x "
+        + f", {n_orbits} orbit(s) under {n_ops} ops; {k_desc} x "
         f"{nb} bands x {nspinor} spinor; metric eps=max_k||Phi^H W Phi - "
         f"1||_2={eps:.3e}, {n_zero} zero-weight node(s) dropped of "
         f"{requested.shape[0]}; rank {rank_phys} (+"
@@ -1721,7 +2262,7 @@ def fit_galerkin_basis(
         basis_at_nodes=_node_interp(
             nodes, node_lat, nodal, meta=meta, wfn=wfn, nspinor=nspinor,
             target=target, centroid_indices=None if same else centroids,
-            centroid_lattice=cent_lat),
+            centroid_lattice=cent_lat, ibz_unfold=ibz_unfold),
         rank_physical=rank_phys,
         band_range=(b_start, b_end),
         node_indices=_index_rows(nodes),
@@ -1733,7 +2274,10 @@ def fit_galerkin_basis(
         n_orbits=n_orbits,
         fit_seconds=float(seconds),
         expanded_from=int(expanded_from),
+        ibz_unfold=ibz_unfold,
     )
+    if k_storage == "full_bz" and basis.is_ibz:
+        basis = unfold_galerkin_basis(basis, mesh_xy)
     if rank_record_fn is not None:
         rank_record_fn(galerkin_rank_record(basis, meta=meta))
     return basis
@@ -1874,8 +2418,11 @@ def iter_galerkin_rchunks(
     psi_layout = NamedSharding(mesh_xy, P(None, None, None, ('y', 'x')))
     r_divisor = spec_divisor(mesh_xy, row_layout.spec, axis=2)
 
+    ctilde_use = (unfold_galerkin_array(basis.ctilde, basis.ibz_unfold, mesh_xy)
+                  if basis.is_ibz and getattr(source, "k_domain", "full_bz") == "full_bz"
+                  else basis.ctilde)
     phis = [_coefficient_matrix(
-        basis.ctilde, n_nodes=n_nodes, nspinor=nspinor, mesh=mesh_xy,
+        ctilde_use, n_nodes=n_nodes, nspinor=nspinor, mesh=mesh_xy,
         band_range=(int(lo) - b_start, int(hi) - b_start), band_carrier=bc)
         for lo, hi in source.band_chunk_ranges]
     factor = _node_gram_factor(basis, nspinor=nspinor, mesh_xy=mesh_xy,
@@ -1937,7 +2484,7 @@ def iter_galerkin_rchunks(
                 rows = residual_rows.get((lo, hi))
                 if rows is None:
                     rows = _coefficient_matrix(
-                        basis.ctilde, n_nodes=n_nodes, nspinor=nspinor,
+                        ctilde_use, n_nodes=n_nodes, nspinor=nspinor,
                         mesh=mesh_xy, band_range=(lo - b_start, hi - b_start))
                 res2, nrm2 = _run_priced('Galerkin refit residual',
                     _part_residual, (rows, psi, zeta), mesh_xy)

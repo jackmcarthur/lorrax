@@ -76,24 +76,10 @@ _PINNED_LAZY_HUBS = frozenset({
 })
 
 #: Upper-bound ratchet for existing CLI drivers that still call
-#: ``initialize_communicator_stack()`` at module scope (planned 1.0 fix moves each
-#: into ``main()`` / ``if __name__ == "__main__":``).
-#: NEVER add a library/helper module or new CLI entrypoint here.
-_LEGACY_MODULE_LEVEL_RUNTIME_DRIVERS: dict[str, int] = {
-    "src/bandstructure/htransform.py": 1,
-    "src/bse/bse_jax.py": 1,  # 1.0 fix: move into main() / __main__
-    "src/bse/bsemat_cli.py": 1,
-    "src/bse/dump_window_dipoles.py": 1,
-    "src/bse/exciton_bands.py": 1,
-    "src/centroid/kmeans_cli.py": 1,
-    "src/gw/downfold_cli.py": 1,
-    "src/gw/epsmat_cli.py": 1,
-    "src/gw/gw_jax.py": 1,
-    "src/gw/kin_ion_io.py": 1,
-    "src/psp/get_dipole_mtxels.py": 1,
-    "src/psp/run_dense_h.py": 1,
-    "src/tdagw/tdgw_jax.py": 1,
-}
+#: ``initialize_communicator_stack()`` at module scope (1.0 migration complete:
+#: all 13 legacy CLI drivers now initialize inside ``main()`` / ``_ensure_runtime()``).
+#: NEVER add any module here — zero module-level runtime init is now permanent.
+_LEGACY_MODULE_LEVEL_RUNTIME_DRIVERS: dict[str, int] = {}
 
 #: Upper-bound ratchet for legacy ``__init__.py`` files that still carry eager
 #: top-level submodule re-exports (counts may only shrink toward 0).
@@ -647,19 +633,21 @@ def scan_top_level_heavy_imports(source: str, relpath: str) -> list[tuple[int, s
 
 
 def scan_pre_runtime_driver_heavy_imports(source: str, relpath: str) -> list[tuple[int, str]]:
-    """Flag top-level heavy imports appearing BEFORE ``initialize_communicator_stack()`` in a CLI driver."""
+    """Flag top-level heavy imports appearing BEFORE module-level ``initialize_communicator_stack()``."""
     tree = ast.parse(source, filename=relpath)
     hits: list[tuple[int, str]] = []
     for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(stmt, ast.If) and (
+            _is_type_checking_guard(stmt.test) or _is_main_guard(stmt.test)
+        ):
+            continue
         if any(
             isinstance(n, ast.Call) and _call_name(n) == "initialize_communicator_stack"
             for n in ast.walk(stmt)
         ):
             break
-        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            continue
-        if isinstance(stmt, ast.If) and _is_type_checking_guard(stmt.test):
-            continue
         for node in ast.walk(stmt):
             if isinstance(node, ast.Import):
                 for alias in node.names:
@@ -862,6 +850,16 @@ def test_control_no_top_level_numpy_in_preruntimes():
     )
     drv_hits = scan_pre_runtime_driver_heavy_imports(bad_driver, "src/gw/bad_cli.py")
     assert [ln for ln, _ in drv_hits] == [2], drv_hits
+
+    bad_lazy_driver = (
+        "import argparse\n"
+        "from runtime import initialize_communicator_stack\n"
+        "def _ensure_runtime():\n"
+        "    return initialize_communicator_stack()\n"
+        "import numpy as np\n"
+    )
+    lazy_hits = scan_pre_runtime_driver_heavy_imports(bad_lazy_driver, "src/gw/bad_lazy_cli.py")
+    assert [ln for ln, _ in lazy_hits] == [5], lazy_hits
 
 
 # ===========================================================================

@@ -35,7 +35,7 @@ Q0_RULE_EXACT = "wigner_seitz_polygon"
 _Q0_LADDER_RTOL = 1.0e-8
 _Q0_LADDER_ATOL = 1.0e-12
 
-_Q0_RULE_ANNOUNCED: set[str] = set()
+_Q0_RULE_ANNOUNCED: set[object] = set()
 
 #: A service is independently installable and imports no ``common.log``: it logs on the
 #: ``lorrax.`` namespace directly (the handlers in ``common.log`` sit on that root).
@@ -52,11 +52,12 @@ class SlabQ0Certificate:
     final_error_ratio: float
 
 
-def _announce_q0_rule(line: str) -> None:
-    """Name the q→0 rule that answered, once per process."""
-    if line in _Q0_RULE_ANNOUNCED:
+def _announce_q0_rule(line: str, *, key=None) -> None:
+    """Name the q→0 rule that answered, once per process per geometry/rule key."""
+    dedup_key = line if key is None else key
+    if dedup_key in _Q0_RULE_ANNOUNCED:
         return
-    _Q0_RULE_ANNOUNCED.add(line)
+    _Q0_RULE_ANNOUNCED.add(dedup_key)
     _LOG.info(line)
 
 
@@ -238,6 +239,118 @@ class Slab2D:
             geometry, kgrid, S_cart=S_cart, epshead=epshead,
             certificate_fn=certificate_fn)
 
+    def q0_average_screened(
+        self, geometry: CoulombGeometry, kgrid, *,
+        S_carts,
+        extra_chi_rows=None,
+        rule: str = Q0_RULE_EXACT,
+        nsamples: int = 2**18,
+        method: str = "sobol",
+        qmc_reps: int = 10,
+        analytic_sphere: bool = False,
+        certificate_fn=None,
+    ):
+        """Vectorized ``q0_average`` over many ``S_cart`` tensors on one cached receipt.
+
+        Returns ``(vc0_mean, [wcoul0_0, ...])`` matching
+        :meth:`~vcoul.bulk_3d.Bulk3D.q0_average_screened`.
+        """
+        del nsamples, method, qmc_reps
+        if extra_chi_rows is not None:
+            raise NotImplementedError(
+                "extra_chi_rows (the metallic finite-q intraband response) is "
+                "defined for the 3D bulk head only")
+        if rule != Q0_RULE_EXACT:
+            raise ValueError(
+                "GATE slab_q0_rule_unknown: the slab q->0 cell average has "
+                f"one rule; got rule={rule!r}, want {Q0_RULE_EXACT!r}.  "
+                f"Fix: drop the argument to take {Q0_RULE_EXACT!r}.  "
+                "doc: docs/services/vcoul.md.")
+        if analytic_sphere:
+            raise ValueError(
+                "GATE slab_q0_analytic_sphere_unavailable: "
+                "head_minibz_average/analytic_sphere is unsupported for slabs; "
+                f"got analytic_sphere=True, want False.  The rule {Q0_RULE_EXACT!r} "
+                "integrates the exact Wigner-Seitz cell, and there is no "
+                "Baldereschi-Tosatti sphere in 2D (the slab head is a |q| "
+                "cusp, not a 1/q^2 pole).  Fix: unset head_minibz_average on "
+                "a sys_dim=2 deck.  doc: docs/services/vcoul.md.")
+        base_kernel = self if type(self) is Slab2D else Slab2D()
+        receipt = slab_minibz_photon_cubature(
+            base_kernel, geometry, tuple(int(s) for s in kgrid))
+        S_list = [np.asarray(s, dtype=np.complex128) for s in S_carts]
+        n_rows = len(S_list)
+        if n_rows > 0:
+            S_arr = np.stack(S_list, axis=0)  # (Z, 3, 3)
+            # Pack the symmetric quadratic form q^T S q into 6 monomials so
+            # all Z rows evaluate via two small real BLAS GEMMs per chunk.
+            S6 = np.stack((
+                S_arr[:, 0, 0],
+                S_arr[:, 1, 1],
+                S_arr[:, 2, 2],
+                S_arr[:, 0, 1] + S_arr[:, 1, 0],
+                S_arr[:, 0, 2] + S_arr[:, 2, 0],
+                S_arr[:, 1, 2] + S_arr[:, 2, 1],
+            ), axis=0)  # (6, Z)
+            S6_re = np.ascontiguousarray(S6.real, dtype=np.float64)
+            S6_im = np.ascontiguousarray(S6.imag, dtype=np.float64)
+        else:
+            S6_re = S6_im = None
+
+        ladder = []
+        for chunk in receipt.chunks:
+            n_valid = int(chunk.physical_count)
+            weight = np.asarray(
+                chunk.sample_weight[:n_valid], dtype=np.float64)
+            q_cart = np.asarray(chunk.q_cart[:n_valid], dtype=np.float64)
+            v = np.asarray(chunk.D_raw[:n_valid, 0, 0], dtype=np.float64)
+            measure = float(np.sum(weight))
+            if not np.isfinite(measure) or measure <= 0.0:
+                raise ValueError(
+                    "GATE slab_q0_polygon_measure: cubature_measure got: "
+                    f"{measure!r} at order={chunk.order}; want: finite and "
+                    "> 0; why: the slab q->0 cell average requires a "
+                    "positive normalized polygon measure.")
+            wv = weight * v
+            vc0 = complex(float(np.sum(wv)) / measure)
+            if n_rows == 0:
+                wcoul0_vec = None
+            else:
+                wcoul0_vec = np.zeros(n_rows, dtype=np.complex128)
+                wv_norm = wv / measure
+                q_blk = max(512, min(8192, 65536 // max(n_rows, 1)))
+                for s in range(0, n_valid, q_blk):
+                    e = min(s + q_blk, n_valid)
+                    qb = q_cart[s:e]
+                    qx, qy, qz = qb[:, 0], qb[:, 1], qb[:, 2]
+                    Q6 = np.stack(
+                        (qx * qx, qy * qy, qz * qz, qx * qy, qx * qz, qy * qz),
+                        axis=1,
+                    )
+                    qSq = (Q6 @ S6_re) + 1j * (Q6 @ S6_im)
+                    qSq *= -v[s:e, None]
+                    qSq += 1.0
+                    np.reciprocal(qSq, out=qSq)
+                    wcoul0_vec += wv_norm[s:e] @ qSq
+            ladder.append((int(chunk.order), vc0, wcoul0_vec))
+
+        vc0_mean = ladder[-1][1]
+        wcoul0_final = ladder[-1][2]
+        certificate = self._require_q0_ladder_converged(receipt, ladder)
+        if certificate_fn is not None:
+            certificate_fn(certificate)
+        if not np.isfinite(vc0_mean) or (
+                wcoul0_final is not None and not np.all(np.isfinite(wcoul0_final))):
+            raise ValueError(
+                "GATE slab_q0_polygon_nonfinite: q0_cell_average got: "
+                f"<v>={vc0_mean!r}; want: all finite; "
+                "why: non-finite Coulomb heads cannot enter screening.")
+        out_list = (
+            [] if wcoul0_final is None
+            else list(np.asarray(wcoul0_final, dtype=np.complex128))
+        )
+        return jnp.asarray(vc0_mean, dtype=jnp.complex128), out_list
+
     def _q0_average_wigner_seitz(
         self, geometry: CoulombGeometry, kgrid, *, S_cart, epshead,
         certificate_fn=None,
@@ -308,19 +421,22 @@ class Slab2D:
                 previous, current = ladder[index - 1][slot], ladder[index][slot]
                 if previous is None or current is None:
                     continue
-                delta = abs(current - previous)
-                scale = max(abs(previous), abs(current))
-                values = np.asarray(
-                    (delta, scale, abs(current)), dtype=np.float64)
-                if not np.all(np.isfinite(values)):
+                prev_arr = np.asarray(previous)
+                curr_arr = np.asarray(current)
+                delta = np.abs(curr_arr - prev_arr)
+                scale = np.maximum(np.abs(prev_arr), np.abs(curr_arr))
+                curr_abs = np.abs(curr_arr)
+                if not (np.all(np.isfinite(delta))
+                        and np.all(np.isfinite(scale))
+                        and np.all(np.isfinite(curr_abs))):
                     raise ValueError(
                         "GATE slab_q0_polygon_nonfinite: ladder_diagnostics "
                         f"got: delta={delta!r}, scale={scale!r}, "
-                        f"current_abs={abs(current)!r}; want: all finite; "
+                        f"current_abs={curr_abs!r}; want: all finite; "
                         "why: the fixed cubature ladder needs a valid "
                         "convergence certificate.")
                 component_ratios.append(
-                    delta / (_Q0_LADDER_ATOL + _Q0_LADDER_RTOL * scale))
+                    float(np.max(delta / (_Q0_LADDER_ATOL + _Q0_LADDER_RTOL * scale))))
             if component_ratios:
                 ratios.append(max(component_ratios))
         if not ratios:
@@ -338,13 +454,22 @@ class Slab2D:
                 f"(atol={_Q0_LADDER_ATOL:.1e}, rtol={_Q0_LADDER_RTOL:.1e}).  "
                 "The provider ladder is fixed; refusing the head rather than "
                 "accepting a caller dial.")
+        # Dedup key excludes per-frequency ``error_ratio`` so multi-frequency
+        # / multi-tensor slab runs announce the cubature rule once per process.
+        announce_key = (
+            Q0_RULE_EXACT,
+            len(receipt.polygon_vertices),
+            tuple(int(v) for v in receipt.orders),
+            tuple(int(v) for v in receipt.physical_counts),
+        )
         _announce_q0_rule(
             f"[vcoul] q0_average rule = {Q0_RULE_EXACT} (production): exact "
             f"Wigner-Seitz polygon, {len(receipt.polygon_vertices)} edges, "
             f"orders {receipt.orders}, nodes {receipt.physical_counts}; "
             f"<v>={ladder[-1][1].real:.9g} a.u.; ladder error_ratio="
             f"{ratios[-1]:.3e} (<= 1 required).  Same receipt the packed "
-            "Gamma completion consumes.")
+            "Gamma completion consumes.",
+            key=announce_key)
         return SlabQ0Certificate(
             orders=tuple(int(v) for v in receipt.orders),
             physical_counts=tuple(int(v) for v in receipt.physical_counts),

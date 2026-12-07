@@ -11,6 +11,7 @@ import numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from common.collectives import device_put_process_local
+import common.timing as timing
 from runtime.padding import pad_axis, padded_mu_extent
 from common.band_degeneracy import (DEFAULT_MODE, DEGENERACY_TOL_RY,
                                     resolve_band_window)
@@ -264,6 +265,7 @@ def load_bse_data_from_restart_sharded(
     inject_head: bool = True,
     inject_w_head: bool | None = None,
     load_v_full: bool = False,
+    load_v_qirr: bool = False,
     native_grid_only: bool = False,
     kgrid_fine=None,
     w_head_densify=None,
@@ -374,6 +376,12 @@ def load_bse_data_from_restart_sharded(
     if native_grid_only and kgrid_fine is not None:
         raise ValueError("native_grid_only=True does not accept an explicit kgrid_fine; "
                          "choose the native restart grid or an optical fine grid")
+    if eqp_file is not None and not os.path.isfile(eqp_file):
+        raise FileNotFoundError(
+            f"GATE bse_missing_eqp: eqp_corrections file not found: {eqp_file}")
+    if qp_rotations_file is not None and not os.path.isfile(qp_rotations_file):
+        raise FileNotFoundError(
+            f"GATE bse_missing_qp_rotations: qp_rotations_file not found: {qp_rotations_file}")
     if exchange_channel is None:
         exchange_channel = "singlet"
         if input_file is not None and os.path.isfile(input_file):
@@ -398,10 +406,11 @@ def load_bse_data_from_restart_sharded(
             _read_lorrax_input_quietly(input_file) if input_file else None)
     # ONE rank-0 metadata open + broadcast (consolidates MPA check + metadata +
     # W0 provenance + wavefunction/parent receipts into a single serial open).
-    header = rank0_read_payload(
-        restart_file, stage="bse_loading.read_metadata",
-        read=lambda: read_metadata(restart_file, w_series=w_series),
-        mesh=mesh_xy)
+    with timing.section("bse.load.restart_io"):
+        header = rank0_read_payload(
+            restart_file, stage="bse_loading.read_metadata",
+            read=lambda: read_metadata(restart_file, w_series=w_series),
+            mesh=mesh_xy)
     if need_W:
         if ("gw_compute_mode" in header
                 and getattr(refuse_mpa_static_w, "__module__", "") == "file_io.restart_bundle"):
@@ -430,8 +439,9 @@ def load_bse_data_from_restart_sharded(
         if header["head_vector"] is None:
             raise ValueError("GATE bse_static_w_head_vector: missing ISDF G=0 vector; regenerate the restart")
         from gw.static_screening import build_static_w_from_restart
-        screened_w, built_head, cell_volume = build_static_w_from_restart(
-            restart_file, input_file, mesh_xy, print_fn=_log0)
+        with timing.section("bse.load.static_w_build"):
+            screened_w, built_head, cell_volume = build_static_w_from_restart(
+                restart_file, input_file, mesh_xy, print_fn=_log0)
         w0_ready = True
     n_occ = resolve_n_occ(enk_full, n_occ=n_occ, input_file=input_file,
         fermi_energy=fermi_energy if fermi_energy != 0.0 else None, wfn=wfn)
@@ -505,11 +515,34 @@ def load_bse_data_from_restart_sharded(
         g0_Y = device_put_process_local(g0, NamedSharding(mesh_xy, P("y")))
     # A pending densification replaces ψ and M whole (the fine htransform
     # builds both), so the coarse ψ is not read at all.
-    psi_v_X, psi_c_X, V_q0, W_q, V_q_full = read_bse_payload(
-        restart_file, input_file, mesh_xy, read_val, read_cond,
-        nohead=use_nohead, full_exchange=load_v_full, screened_w=screened_w,
-        screened=need_W, read_psi=not densify_pending, w_series=w_series,
-        sym=sym, header=header_for_payload)
+    # When qp_rotation holds IBZ U_mnk matching the restart's parent k rows,
+    # rotate the IBZ parents BEFORE star-unfolding so we only unfold the
+    # (nv, nc) rotated window instead of the entire Σ block [q0, q1).
+    rotate_before_unfold = (
+        qp_rotation is not None
+        and not densify_pending
+        and bool(qp_rotation.get("u_is_ibz", False))
+        and header.get("parent_k_rows") is not None
+        and int(np.size(header["parent_k_rows"])) < int(nkx * nky * nkz)
+        and np.array_equal(
+            np.asarray(header["parent_k_rows"], dtype=np.int64),
+            np.asarray(qp_rotation["kirr"], dtype=np.int64))
+    )
+    want_v_qirr = bool(load_v_qirr and not load_v_full)
+    payload_kwargs = dict(
+        nohead=use_nohead, full_exchange=bool(load_v_full or want_v_qirr),
+        screened_w=screened_w, screened=need_W, read_psi=not densify_pending,
+        w_series=w_series, sym=sym, header=header_for_payload)
+    if want_v_qirr:
+        payload_kwargs["full_exchange_mode"] = "qirr"
+    if rotate_before_unfold:
+        payload_kwargs["unfold_psi"] = False
+    with timing.section("bse.load.restart_io"):
+        psi_v_X, psi_c_X, V_q0, W_q, V_q_loaded = read_bse_payload(
+            restart_file, input_file, mesh_xy, read_val, read_cond,
+            **payload_kwargs)
+    V_q_irr = V_q_loaded if want_v_qirr else None
+    V_q_full = None if want_v_qirr else V_q_loaded
     screened_w = None                # relaid out as W_q: one W layout survives
     if not need_W:
         W_q = no_w_operand(mesh_xy)
@@ -517,6 +550,11 @@ def load_bse_data_from_restart_sharded(
         from .bse_qp_rotation import rotate_window_psi
         psi_v_X, psi_c_X = rotate_window_psi(
             psi_v_X, psi_c_X, qp_rotation, mesh_xy, log=_log0)
+        if rotate_before_unfold:
+            from file_io.restart_bundle import unfold_parent_faces
+            psi_v_X, psi_c_X = unfold_parent_faces(
+                (psi_v_X, psi_c_X), restart_file, input_file, mesh_xy,
+                family="charge", sym=sym, header=header_for_payload)
 
     if pad_bands:
         # ψ pad = 0 (bilinear ⇒ inert, and it is what decouples the pad
@@ -580,11 +618,13 @@ def load_bse_data_from_restart_sharded(
             whead=whead if need_whead else False, w_series=w_series)
         # whead goes on a SCREENED W or nowhere — same gate, same helper,
         # as the single-device loader.  Freshly loaded V_q0/W_q are donated so
-        # the rank-1 update runs in place without copying the 5D W_q tile.
+        # the rank-1 update runs in place without copying the 5D W_q tile
+        # (unless a test stub supplied shared caller-owned arrays).
+        can_donate = getattr(read_bse_payload, "__module__", "") == "file_io.restart_bundle"
         V_q0, W_q, q0_head_ry, head_str = _inject_q0_head(
             V_q0, W_q, g0_X, g0_Y, vhead, whead, cell_volume,
             w0_ready=w0_ready, nk=nkx * nky * nkz, q0_head=q0_head,
-            defer_whead=defer_whead, donate=True)
+            defer_whead=defer_whead, donate=can_donate)
         q0_head_text = q0_head_absent_text(
             vhead, whead if need_whead else None, head_src)
         if q0_head_text is None:
@@ -614,6 +654,7 @@ def load_bse_data_from_restart_sharded(
         "W_q": W_q,
         "V_q0": V_q0,
         "V_q_full": V_q_full,
+        "V_q_irr": V_q_irr,
         "g0_X": g0_X,
         "g0_Y": g0_Y,
         "nkx": nkx,
@@ -642,7 +683,8 @@ def load_bse_data_from_restart_sharded(
     }
     # The bundle holds the only references: the densifier pops the coarse W
     # and frees it once the fine W exists.
-    W_q = V_q0 = V_q_full = None
+    V_q_irr_coarse = V_q_irr if densify_pending else None
+    W_q = V_q0 = V_q_full = V_q_irr = None
 
     # ── kgrid_fine coarse→fine densification ─────────────────────────────
     # Unset or == the coarse grid → the coarse bundle above is returned
@@ -653,25 +695,29 @@ def load_bse_data_from_restart_sharded(
             raise ValueError(
                 "kgrid_fine densification needs input_file (cohsex.in) to run "
                 "the htransform ψ/ε and vq_interp V_Q interpolation.")
-        data = _interpolate_bse_data_to_grid(
-            data, fine_grid, restart_file, input_file, mesh_xy,
-            head_channel=head_channel,
-            distrib_la_batched_route=distrib_la_batched_route,
-            htransform_a_band=htransform_a_band,
-            htransform_rank_record_fn=htransform_rank_record_fn,
-            htransform_quality_record_fn=htransform_quality_record_fn,
-            eqp_file=None if eqp_file is None else os.path.abspath(eqp_file),
-            qp_rotations_file=(None if qp_rotation is None
-                               else qp_rotation["path"]),
-            velocity_file=(None if velocity_file is None
-                           else os.path.abspath(velocity_file)),
-            velocity_full_window=bool(velocity_full_window),
-            velocity_pair_rule=str(velocity_pair_rule),
-            velocity_position_fix=bool(velocity_position_fix),
-            velocity_pair_gap_ev=float(velocity_pair_gap_ev),
-            fine_shift=fine_shift,
-            wfn=wfn,
-            sym=sym)
+        with timing.section("bse.load.densify"):
+            data = _interpolate_bse_data_to_grid(
+                data, fine_grid, restart_file, input_file, mesh_xy,
+                head_channel=head_channel,
+                distrib_la_batched_route=distrib_la_batched_route,
+                htransform_a_band=htransform_a_band,
+                htransform_rank_record_fn=htransform_rank_record_fn,
+                htransform_quality_record_fn=htransform_quality_record_fn,
+                eqp_file=None if eqp_file is None else os.path.abspath(eqp_file),
+                qp_rotations_file=(None if qp_rotation is None
+                                   else qp_rotation["path"]),
+                velocity_file=(None if velocity_file is None
+                               else os.path.abspath(velocity_file)),
+                velocity_full_window=bool(velocity_full_window),
+                velocity_pair_rule=str(velocity_pair_rule),
+                velocity_position_fix=bool(velocity_position_fix),
+                velocity_pair_gap_ev=float(velocity_pair_gap_ev),
+                fine_shift=fine_shift,
+                wfn=wfn,
+                sym=sym)
+        if V_q_irr_coarse is not None and data.get("V_q_coarse") is None:
+            data["V_q_coarse"] = V_q_irr_coarse
+        V_q_irr_coarse = None
     # A densified bundle's ε already carry ``eqp_file``; the drivers re-slice
     # the coarse restart's QP energies only when this is False.
     data["densified"] = bool(densify_pending)

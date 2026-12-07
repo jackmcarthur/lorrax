@@ -227,8 +227,8 @@ uses `STATUS_NAMES` (`CONVERGED`, `ITERATION_LIMIT`, `STALLED`,
 `orth_err`, `sigma_err`, `paired`, and `seconds`. Verified against dense
 oracles to $\le 4\times 10^{-14}$ eV (definite, 240 transitions, 1 and 4
 devices) and $\le 5\times 10^{-12}$ eV (unstable roots) in
-`tests/test_bse_sp_davidson_cpu.py`, `tests/test_bse_sp_davidson_unpaired_cpu.py`,
-`tests/test_bse_full_davidson_cpu.py`, and `tests/test_bse_full_finite_q_cpu.py`.
+`tests/unit/test_unit_bse_sp_davidson.py`, `tests/unit/test_unit_bse_sp_davidson.py`,
+`tests/unit/test_unit_bse_full_davidson.py`, and `tests/unit/test_unit_bse_finite_q.py`.
 
 ## Consumers
 

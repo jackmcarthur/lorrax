@@ -179,12 +179,8 @@ if __name__ == "__main__":
 
 from runtime import debug_print, initialize_communicator_stack  # noqa: E402
 
-RUNTIME = initialize_communicator_stack(print_fn=debug_print)
-
 import json  # noqa: E402
 import time  # noqa: E402
-
-import jax   # noqa: E402
 
 import common.timing as timing  # noqa: E402
 from common.log import get_logger  # noqa: E402
@@ -192,16 +188,46 @@ from runtime.run_session import _record_pre_main  # noqa: E402
 
 log = get_logger(__name__)
 
+RUNTIME = None
+_DEPS_LOADED = False
+_DEFERRED_EXPORTS = frozenset({"jax"})
+
+
+def _load_deps():
+    global _DEPS_LOADED
+    if _DEPS_LOADED:
+        return
+    import jax
+
+    globals().setdefault("jax", jax)
+    _DEPS_LOADED = True
+
+
+def _ensure_runtime():
+    global RUNTIME
+    if RUNTIME is None:
+        RUNTIME = initialize_communicator_stack(print_fn=debug_print)
+    _load_deps()
+    return RUNTIME
+
+
+def __getattr__(name: str):
+    if name in _DEFERRED_EXPORTS:
+        _load_deps()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 def main(argv=None) -> int:
-    _t_main = time.perf_counter()
-    _pre_main = timing.process_elapsed_s()
-    timing.reset()
-    _record_pre_main(RUNTIME, "bsemat", _pre_main)    # bsemat.runtime_stack.<phase>, bsemat.imports
     ap = build_parser()
     a = ap.parse_args(argv)
     kernel_settings(ap, a)
     files = file_combinations(ap, a)
+    _ensure_runtime()
+    _t_main = time.perf_counter()
+    _pre_main = timing.process_elapsed_s()
+    timing.reset()
+    _record_pre_main(RUNTIME, "bsemat", _pre_main)    # bsemat.runtime_stack.<phase>, bsemat.imports
     from .bse_ring_comm import create_mesh_2d
     from .bsemat_export import output_spec, run_bsemat_exports
     outputs = [output_spec(f["path"], extended=f["kernel"] == "extended",

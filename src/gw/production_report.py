@@ -1786,14 +1786,20 @@ class GWProductionReport(ProductionReport):
             # Default user TIMING table: crisp physics stages only (no internal
             # spole/bank/Sigma plumbing sub-timers).  Disjoint subtraction from
             # screening_total keeps peak ownership exact with zero double-counting.
+            spole_chi0 = outer("spole.chi0")
+            head_dft = total(
+                lambda r: r["name"] == "gw.head_dft"
+                and "spole.screening_finalize" not in tuple(r.get("path", ()))[:-1]
+                and "gw.head_dft" not in tuple(r.get("path", ()))[:-1])
             bank_names = ("spole.bank", "spole.bank_setup", "spole.screening_setup")
             spole_bank = total(lambda r: r in spole_rows and r["name"] in bank_names)
             spole_head = total(lambda r: r in spole_rows and r["name"] == "spole.screening_finalize")
             spole_model = total(lambda r: r in spole_rows
                                 and r["name"] not in (*bank_names, "spole.screening_finalize"))
-            chi0_band = chi0 + minimax
-            head_band = w_persist + spole_head
-            dyson_band = (screening_total - chi0 - inside(minimax) - inside(w_persist)
+            chi0_band = chi0 + minimax + spole_chi0
+            head_band = w_persist + spole_head + head_dft
+            dyson_band = (screening_total - chi0 - inside(minimax) - inside(spole_chi0)
+                          - inside(w_persist) - inside(head_dft)
                           - spole_head - spole_model).floor()
             has_dyson = float(w_screen) >= 0.005 or float(spole_bank) >= 0.005
             has_other_scr = any(float(b) >= 0.005
@@ -1828,6 +1834,27 @@ class GWProductionReport(ProductionReport):
                 plus=[tuple(r.get("path", (r["name"],))) for r in rows
                       if len(r.get("path", (r["name"],))) == 1],
                 minus=[p for _name, band in stages for p in band.plus])))
+        # Optional hierarchical children for default mode (emitted only when at
+        # least two nonzero children exist, suppressing single-child tautology).
+        extra_children: dict[str, list[tuple[str, _Band]]] = {}
+        if not verbose:
+            tang_sub = [
+                ("Gram / Ritz eigensolve", outer("spole.gram_reduction")),
+                ("passivity + held checks", outer("spole.passivity_held")),
+                ("ordered optical projection", outer("spole.ordered_optical_projection")),
+            ]
+            tang_sub = [(lbl, b) for lbl, b in tang_sub if float(b) >= 0.005]
+            if len(tang_sub) >= 2:
+                extra_children["tangential model"] = tang_sub
+            sigma_sub = [
+                ("Hartree + exchange",
+                 outer_prefixed("sigma.hartree") + outer_prefixed("sigma.exchange")),
+                ("quadrature rules", outer_prefixed("sigma.rule_plan")),
+                ("correlation (tau sweep)", outer_prefixed("sigma.tau_sweep")),
+            ]
+            sigma_sub = [(lbl, b) for lbl, b in sigma_sub if float(b) >= 0.005]
+            if len(sigma_sub) >= 2:
+                extra_children["Self-energy"] = sigma_sub
         # The table: each stage row is the sum of its parts, its device column
         # the largest pool high-water over the timing nodes the rows own.
         peak_of, n_ranks, host_run = _peak_reader(rows)
@@ -1836,18 +1863,29 @@ class GWProductionReport(ProductionReport):
             parts = []
             for name, band in children:
                 peak, _setter = peak_of(band)
-                row = TimingRow(name, float(band), 1 if parent else 0,
+                row_depth = 1 if parent else 0
+                row = TimingRow(name, float(band), row_depth,
                                 float(np.nanmax(peak)) / 1e9
                                 if peak is not None else None)
                 parts.append(row)
                 if row.device_gb is not None:
                     leaves.append(row)
+                for sub_name, sub_band in extra_children.get(name, ()):
+                    sub_peak, _ = peak_of(sub_band)
+                    parts.append(TimingRow(
+                        sub_name, float(sub_band), row_depth + 1,
+                        float(np.nanmax(sub_peak)) / 1e9
+                        if sub_peak is not None else None))
             if parent:
-                gbs = [row.device_gb for row in parts if row.device_gb is not None]
-                table.append(TimingRow(parent, sum(row.seconds for row in parts), 0,
-                                       max(gbs) if gbs else None))
+                gbs = [row.device_gb for row in parts
+                       if row.depth == 1 and row.device_gb is not None]
+                table.append(TimingRow(
+                    parent, sum(row.seconds for row in parts if row.depth == 1), 0,
+                    max(gbs) if gbs else None))
             table += parts
-        top = max(leaves, key=lambda row: row.device_gb, default=None)
+        top_candidates = (leaves if verbose else
+                          [r for r in table if r.depth == 0 and r.device_gb is not None] or leaves)
+        top = max(top_candidates, key=lambda row: row.device_gb, default=None)
         from common.log import get_logger, record
         from lxkit import memory
         if self._verbose():
@@ -1872,7 +1910,9 @@ class GWProductionReport(ProductionReport):
         budget = memory.run().get("budget", 0.0) / 1e9
         self.heading("Timing")
         self.emit_lines(timing_lines(
-            table, wall=float(wall), budget_gb=budget or None,
+            table, wall=float(wall), compile_summary=self._compile_summary(),
+            hide_zero=not verbose, append_other=False,
+            budget_gb=budget or None,
             device_peak=(top.device_gb, top.label) if top is not None else None,
             host_peak=((float(np.nanmax(host_run)) / 1e9, float(np.nanmin(host_run)) / 1e9)
                        if host_run is not None else None),

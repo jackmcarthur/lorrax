@@ -12,12 +12,16 @@ from common.report_blocks import Setting, heading
 from .count_rule import AUTO_COUNT
 from common.scientific_output import band_range
 
-#: The kmeans TIMING table: ``(label, timing sections...)``.
+#: The kmeans TIMING table: hierarchical ``(label, children | sections...)``.
 KMEANS_STAGES = (
-    ("wavefunction setup", "setup.wfn_io"),
-    ("feature weight", "setup.weight"),
-    ("weighted k-means", "kmeans"),
-    ("orbit snap and unfold", "snap_unfold"),
+    ("WFN & feature weight", (
+        ("wavefunction setup", "setup.wfn_io"),
+        ("feature weight", "setup.weight"),
+    )),
+    ("weighted k-means", (
+        ("Lloyd iterations", "kmeans"),
+        ("orbit snap and unfold", "snap_unfold"),
+    )),
     ("Lloyd-state release", "release_before_prune"),
     ("sketch and QRCP prune", "prune"),
 )

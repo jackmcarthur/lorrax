@@ -56,6 +56,9 @@ reads the planes ``[start, start + size)`` of axis 1 of ``Fa`` in place.
 
 from __future__ import annotations
 
+import itertools
+import math
+import re
 from typing import Mapping
 
 import numpy as np
@@ -76,8 +79,9 @@ from common.fft_helpers import local_fftn3, local_ifftn3
 # axis never takes the GEMM (1-D 1.14–6.1× at 1e3–1e5 lines, 2-D/3-D grids 1.2–82×).  A supported
 # axis's FFT arm pays the zero-fill embed, the transform and the restriction;
 # the GEMM does all three in one pass: one way 0.50–0.82 and round trip
-# 0.45–0.87 of the FFT arm on 16³–96³ and 24²–128² boxes.  12³ loses (1.16:
-# launch-bound batched GEMMs), hence the floor at 16.
+# 0.45–0.87 of the FFT arm on 16³–64³ and 32²–64² boxes (larger boxes N > 64
+# take staged pruned 1-D cuFFT / 2-D cuFFT).  12³ loses (1.16: launch-bound batched GEMMs),
+# hence the floor at 16.
 #
 # A supported axis also needs a small support.  The GEMM costs K = n_in·n_out/N
 # multiply-adds per grid element and the FFT arm about one pass, so the row's
@@ -98,8 +102,8 @@ from common.fft_helpers import local_fftn3, local_ifftn3
 # and an emulated ZGEMM row is unmeasured.
 # Two optional entries follow (absent: the A100 behaviour).  The fifth: whether an axis with
 # only an OUTPUT support (a restriction) may take the GEMM (default True).  The sixth: whether
-# the FFT arm runs on the device leg too (default False: a plan with no GEMM stage takes the
-# XLA leg, as A100 measured).
+# the monolithic FFT arm runs on the device leg too (default False: a plan with no GEMM stage
+# and no staged pruned 1-D FFT takes the XLA leg, as A100 measured).
 #
 # MI250X (one GCD), complex128, ``lorrax_fourier_plan_rocm`` against the XLA leg
 # (pool log fplan_h2probe2, sweep at ~64 MB per box batch, K/N ~ 0.52): an input-support
@@ -110,11 +114,44 @@ from common.fft_helpers import local_fftn3, local_ifftn3
 # leg.  Full axes stay FFT (unmeasured as GEMMs); the K/N bound is A100's (MI250X measured at
 # 0.52 only).
 GEMM_CROSSOVER: dict[str, tuple] = {
-    "NVIDIA A100": (range(0), range(16, 129), 0.54, range(32, 129)),
+    # NVIDIA A100 / Hopper / Blackwell:
+    # 3D supported-axis GEMM covers N in 16..64 (K/N <= 0.54): measured 1.16-2.22x faster
+    # on A100 (Fe 25^3, Si 36^3, CrI3 56^2x189 via cuBLAS ZGEMM / cuBLASDx kPair);
+    # larger 3D axes (N > 64) or higher K/N (> 0.54) route to staged pruned 1D cuFFT.
+    # 1D/2D supports cap at N in 32..64 (matching _NVIDIA_FALLBACK & 3D range): Mode-1 untiled
+    # cuBLASDx kPair wins at <=64 (1.18x at 64x64), whereas Mode-3 row-tiled 80x80/90x90 is
+    # ~0.8x slower than 2D cuFFT + gather and incurs ~15s NVRTC cold compile.
+    "NVIDIA A100": (range(0), range(16, 65), 0.54, range(32, 65)),
+    "NVIDIA H100": (range(0), range(16, 65), 0.54, range(32, 65)),
+    "NVIDIA H200": (range(0), range(16, 65), 0.54, range(32, 65)),
+    "NVIDIA GH200": (range(0), range(16, 65), 0.54, range(32, 65)),
+    "NVIDIA B200": (range(0), range(16, 65), 0.54, range(32, 65)),
     "AMD Instinct MI250X": (range(0), range(12, 81), 0.54, range(16, 129), False, True),
+    "AMD Instinct MI300A": (range(0), range(12, 81), 0.54, range(16, 129), False, True),
+    "AMD Instinct MI300X": (range(0), range(12, 81), 0.54, range(16, 129), False, True),
 }
 
+# Conservative fallbacks for future unrecognized NVIDIA / AMD data-center GPUs
+# (weak-FP64 consumer/inference parts keep full FFT).
+_NVIDIA_FALLBACK = (range(0), range(16, 65), 0.54, range(32, 65))
+_AMD_FALLBACK = (range(0), range(12, 65), 0.54, range(16, 81), False, True)
+_WEAK_FP64_TOKENS = ("GeForce", "RTX", "Quadro", "L4", "L40", "T4", "A10", "A16", "A40", "B300", "GB300")
+_WEAK_FP64_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:" + "|".join(re.escape(t) for t in _WEAK_FP64_TOKENS) + r")(?![0-9])"
+)
+
 _NORMS = (None, "backward", "ortho", "forward")
+
+
+def _crossover_row(device_kind: str) -> tuple:
+    row = next((r for p, r in GEMM_CROSSOVER.items() if device_kind.startswith(p)), None)
+    if row is not None:
+        return row
+    if device_kind.startswith("NVIDIA ") and not _WEAK_FP64_RE.search(device_kind):
+        return _NVIDIA_FALLBACK
+    if device_kind.startswith("AMD "):
+        return _AMD_FALLBACK
+    return ()
 
 
 def _axis_scale(n: int, sign: int, norm: str | None) -> float:
@@ -143,8 +180,7 @@ def dft_matrix(n: int, out_idx, in_idx, *, sign: int, scale: float = 1.0,
 def gemm_crossover(device_kind: str) -> tuple[range, range, float, range]:
     """``(full-axis N range, supported-axis N range, max supported n_in·n_out/N²,
     supported-axis N range of a 1- or 2-axis plan)`` taking the GEMM."""
-    row = next((r for p, r in GEMM_CROSSOVER.items() if device_kind.startswith(p)),
-               (range(0), range(0)))
+    row = _crossover_row(device_kind) or (range(0), range(0))
     return (row[0], row[1], row[2] if len(row) > 2 else 1.0,
             row[3] if len(row) > 3 else row[1])
 
@@ -152,7 +188,7 @@ def gemm_crossover(device_kind: str) -> tuple[range, range, float, range]:
 def native_policy(device_kind: str) -> tuple[bool, bool]:
     """``(restriction axes may take the GEMM, the FFT arm runs on the device leg)`` of the
     device's GEMM_CROSSOVER row (its optional fifth and sixth entries; ``(True, False)``)."""
-    row = next((r for p, r in GEMM_CROSSOVER.items() if device_kind.startswith(p)), ())
+    row = _crossover_row(device_kind)
     return (bool(row[4]) if len(row) > 4 else True, bool(row[5]) if len(row) > 5 else False)
 
 
@@ -184,6 +220,103 @@ def _process_leg() -> str:
     return next((k for k, leg in LEGS.items() if leg.vendor == vendor), "cpu")
 
 
+def _staged_fft_plan(
+    d: int,
+    f_slots: list[int],
+    n_ext: list[int],
+    cur_ext: list[int],
+    kout_ext: list[int],
+    is_gemm: list[bool],
+    sup_in: list[bool],
+    sup_out: list[bool],
+) -> list[int] | None:
+    """Mirror ``fourier_plan_common.h``'s transpose-aware staged-FFT cost search.
+
+    Returns the winning physical-slot order when staged pruned 1-D FFTs beat a
+    monolithic multi-D FFT (``staged_cost <= mono_cost``), else ``None``.
+    """
+    has_in = any(sup_in[i] and cur_ext[i] < n_ext[i] for i in f_slots)
+    has_out = any(sup_out[i] and kout_ext[i] < n_ext[i] for i in f_slots)
+    if len(f_slots) < 2 or not (has_in or has_out):
+        return None
+    # Small L2-resident pure-FFT output-only (box->sphere) boxes (<= 1 MiB/wfn) with moderate fill
+    # (e.g. Si 32^3, 19^3/32^3 = 0.209) run faster as one monolithic multi-D FFT than
+    # 3-stage 1D FFT + 3 transposes (0.589 ms vs 0.797 ms on A100).
+    fft_full_vol = math.prod(n_ext[i] for i in f_slots)
+    fft_out_vol = math.prod(kout_ext[i] for i in f_slots)
+    if (not any(is_gemm) and not has_in and has_out
+            and fft_full_vol <= 65536 and float(fft_out_vol) > 0.16 * float(fft_full_vol)):
+        return None
+    full_ext = [cur_ext[i] if is_gemm[i] else n_ext[i] for i in range(d)]
+    fin_ext = [cur_ext[i] if is_gemm[i] else kout_ext[i] for i in range(d)]
+    v_in = float(math.prod(cur_ext))
+    v_full = float(math.prod(full_ext))
+    v_out = float(math.prod(fin_ext))
+    mono_cost = (
+        (v_in + v_full if has_in else 0.0)
+        + 2.0 * float(len(f_slots)) * v_full
+        + (2.0 * v_out if has_out else 0.0)
+    )
+    best_cost = mono_cost
+    best_seq: list[int] | None = None
+    for seq in itertools.permutations(sorted(f_slots)):
+        layout = list(range(d))
+        ext = list(cur_ext)
+        need_e = [not is_gemm[i] and sup_in[i] for i in range(d)]
+        need_r = [not is_gemm[i] and sup_out[i] for i in range(d)]
+        cost = 0.0
+
+        def _emit_remap(next_layout: list[int], r_ax: int, e_ax: int) -> None:
+            nonlocal cost, layout, ext
+            perm_diff = any(next_layout[p] != layout[p] for p in range(d))
+            do_r = r_ax >= 0 and need_r[r_ax]
+            do_e = e_ax >= 0 and need_e[e_ax]
+            if not perm_diff and not do_r and not do_e:
+                return
+            iv = float(math.prod(ext))
+            next_ext = [1] * d
+            for p in range(d):
+                lax = next_layout[p]
+                sp = layout.index(lax)
+                if do_r and lax == r_ax:
+                    next_ext[p] = kout_ext[lax]
+                    need_r[lax] = False
+                elif do_e and lax == e_ax:
+                    next_ext[p] = n_ext[lax]
+                    need_e[lax] = False
+                else:
+                    next_ext[p] = ext[sp]
+            ov = float(math.prod(next_ext))
+            cost += min(iv, ov) + ov
+            layout = next_layout
+            ext = next_ext
+
+        prev_ax = -1
+        for k, fax in enumerate(seq):
+            if layout[d - 1] == fax:
+                next_l = list(layout)
+            elif d == 2:
+                next_l = [layout[1], layout[0]]
+            elif k + 1 == len(seq) and fax == 2:
+                next_l = [0, 1, 2]
+            elif layout[0] == fax:
+                next_l = [layout[1], layout[2], layout[0]]
+            elif is_gemm[layout[0]]:
+                next_l = [layout[0], layout[2], layout[1]]
+            else:
+                next_l = [layout[2], layout[0], layout[1]]
+            _emit_remap(next_l, prev_ax, fax)
+            cost += 2.0 * float(math.prod(ext))
+            prev_ax = fax
+        _emit_remap(list(range(d)), prev_ax, -1)
+        if any(need_e) or any(need_r):
+            continue
+        if cost <= mono_cost and (best_seq is None or cost < best_cost - 1e-6):
+            best_cost = cost
+            best_seq = list(seq)
+    return best_seq
+
+
 class LocalFourierPlan:
     """A jnp.fft-convention transform over ``axes`` with optional supports.
 
@@ -194,14 +327,16 @@ class LocalFourierPlan:
     ``out_perm`` returns ``jnp.transpose(y, out_perm)`` instead of ``y``.
     ``device_kind`` defaults to the kind of ``mesh``'s first device, else
     ``jax.devices()[0]``'s (it chooses GEMM axes only, never correctness).
-    A plan with a GEMM stage chooses its leg when the call is lowered, from the
-    platform it is lowered for (``jax.lax.platform_dependent``): one custom call on a
-    leg with a route row (``ffi.fft.FOURIER_PLAN_TARGETS``: ``lorrax_fourier_plan_mathdx``
-    on CUDA, ``lorrax_fourier_plan_rocm`` on ROCM), XLA ops elsewhere, so a CPU
-    operand in a GPU process takes the XLA leg.  A plan without one takes the XLA
-    leg everywhere (``plan.leg == 'xla'``, set at construction).  The fused pair's
-    nvidia-mathdx wheel is checked at construction (``ffi.fft.pair_build_attrs``).  Contract on every platform: complex128, at most three
-    transform axes (``GATE fourier-plan-contract`` otherwise).
+    A plan with a GEMM stage, staged pruned 1-D FFT, or ``native_fft`` chooses
+    its leg when the call is lowered, from the platform it is lowered for
+    (``jax.lax.platform_dependent``): one custom call on a leg with a route row
+    (``ffi.fft.FOURIER_PLAN_TARGETS``: ``lorrax_fourier_plan_mathdx`` on CUDA,
+    ``lorrax_fourier_plan_rocm`` on ROCM), XLA ops elsewhere, so a CPU operand
+    in a GPU process takes the XLA leg.  A pure monolithic FFT plan without
+    ``native_fft`` takes the XLA leg everywhere (``plan.leg == 'xla'``, set at
+    construction).  The fused pair's nvidia-mathdx wheel is checked at
+    construction (``ffi.fft.pair_build_attrs``).  Contract on every platform:
+    complex128, at most three transform axes (``GATE fourier-plan-contract`` otherwise).
     ``plan.stages`` lists ``(axis, 'gemm'|'fft', n_in, n_out)`` in execution
     order on both legs.  ``in_gather`` (with
     the caller's ``mesh``) is the cylinder-plane form of the module docstring;
@@ -291,21 +426,50 @@ class LocalFourierPlan:
             if ax in out_support:
                 take.append(("take", ax, o_idx.astype(np.int32)))
             self.stages.append((ax, "fft", i_idx.size, o_idx.size))
-        # Shrinking GEMMs first, then the FFT group (its embeddings, one
-        # multidimensional transform, its restrictions), expanding GEMMs last;
+        # Shrinking GEMMs first, then the FFT group (staged pruned 1D FFTs when
+        # per-axis supports cut intermediate volume/HBM below a monolithic multi-D
+        # FFT, else embed -> one multi-D transform -> restrict), expanding GEMMs last;
         # within a ratio the last-listed axis first.
         rank = {ax: -i for i, ax in enumerate(axes)}       # minor-most listed axis first
         order = sorted(range(len(gemm)), key=lambda s: (gemm[s][0], rank[gemm[s][1]]))
         pre = [("gemm", gemm[s][1], gemm[s][2]) for s in order if gemm[s][0] < 1]
         post = [("gemm", gemm[s][1], gemm[s][2]) for s in order if gemm[s][0] >= 1]
-        mid = embed + ([("fft", tuple(fft), None)] if fft else []) + take
+        self._staged_fft = False
+        if len(fft) >= 2:
+            d = len(axes)
+            phys = sorted(axes) if (all(a < 0 for a in axes) or all(a >= 0 for a in axes)) else list(axes)
+            gemm_set = {ax for _, ax, _ in pre} | {ax for _, ax, _ in post}
+            pre_set = {ax for _, ax, _ in pre}
+            n_ext = [self._axis[a][0] for a in phys]
+            cur_ext = [self._axis[a][2].size if a in pre_set else self._axis[a][1].size for a in phys]
+            kout_ext = [self._axis[a][2].size for a in phys]
+            is_gemm = [a in gemm_set for a in phys]
+            sup_in = [self._axis[a][3] for a in phys]
+            sup_out = [self._axis[a][4] for a in phys]
+            f_slots = [i for i, a in enumerate(phys) if a not in gemm_set]
+            best_seq = _staged_fft_plan(d, f_slots, n_ext, cur_ext, kout_ext, is_gemm, sup_in, sup_out)
+            if best_seq is not None:
+                embed_by = {ax: pos for _, ax, pos in embed}
+                take_by = {ax: oidx for _, ax, oidx in take}
+                staged_ops = []
+                for slot in best_seq:
+                    a = phys[slot]
+                    if self._axis[a][3]:
+                        staged_ops.append(("embed", a, embed_by[a]))
+                    staged_ops.append(("fft1d", a, None))
+                    if self._axis[a][4]:
+                        staged_ops.append(("take", a, take_by[a]))
+                self._staged_fft = True
+                mid = [("fft_staged", tuple(staged_ops), None)]
+            else:
+                mid = embed + [("fft", tuple(fft), None)] + take
+        else:
+            mid = embed + ([("fft", tuple(fft), None)] if fft else []) + take
         self._ops = pre + mid + post
         self.out_perm = None if out_perm is None else tuple(int(a) for a in out_perm)
-        # A plan with no GEMM stage takes the XLA leg on every platform: on A100 the CUDA
-        # leg's FFT arm (remap embed + cuFFT) is 1.20-1.33x the XLA leg's take-embed + cuFFT
-        # on 24²-80² and 24³-64³ sphere->box plans, with cuFFT itself equal (claim 2786).
-        # MI250X measured the reverse (GEMM_CROSSOVER's sixth entry): its FFT arm runs on the device leg.
-        self.leg = None if gemm or native_fft else "xla"
+        # Plans with a GEMM stage, staged pruned 1D FFT, or native_fft (ROCm) take the
+        # device custom-call leg; pure full-box FFTs on CUDA stay on XLA (zero wrapper overhead).
+        self.leg = None if (gemm or native_fft or self._staged_fft) else "xla"
         # Every device leg with a route row (ffi.fft.FOURIER_PLAN_TARGETS) is a branch of the
         # lowering-time choice; a present leg's handler must be loaded before lowering.
         # Only a leg present in this process (the mesh's, else any of its devices) is a branch:
@@ -327,14 +491,14 @@ class LocalFourierPlan:
                            for n, ax in zip(extents, axes)}
 
     def _prewarm_fourier_pair(self, mesh) -> None:
-        """Prewarm the CUDA cuBLASDx fused trailing-pair cubin when the schedule fuses (d-2, d-1)."""
+        """Prewarm the CUDA cuBLASDx fused trailing-pair cubin when a 2D schedule fuses (0, 1)."""
         d = len(self.axes)
-        if d < 2 or not (all(a < 0 for a in self.axes) or all(a >= 0 for a in self.axes)):
+        if d != 2 or not (all(a < 0 for a in self.axes) or all(a >= 0 for a in self.axes)):
             return
         phys = sorted(self.axes)
         pos = {ax: i for i, ax in enumerate(phys)}
         order = [pos[ax] if kind == "gemm" else -1
-                 for kind, ax, _ in self._ops if kind in ("gemm", "fft")]
+                 for kind, ax, _ in self._ops if kind in ("gemm", "fft", "fft_staged")]
         for i in range(len(order) - 1):
             a0, a1 = order[i], order[i + 1]
             if a0 >= 0 and a1 >= 0 and {a0, a1} == {d - 2, d - 1}:
@@ -446,6 +610,16 @@ class LocalFourierPlan:
             if kind == "fft":
                 x = fft(x, axes=tuple(a % nd for a in ax), norm=self.norm)
                 continue
+            if kind == "fft_staged":
+                for sub_kind, sub_ax, sub_A in ax:
+                    p = sub_ax % nd
+                    if sub_kind == "embed":
+                        x = jnp.take(x, jnp.asarray(sub_A), axis=p, mode="fill", fill_value=0)
+                    elif sub_kind == "fft1d":
+                        x = fft(x, axes=(p,), norm=self.norm)
+                    else:
+                        x = jnp.take(x, jnp.asarray(sub_A), axis=p)
+                continue
             p = ax % nd
             if kind == "embed":         # one gather; out-of-range K reads zero
                 x = jnp.take(x, jnp.asarray(A), axis=p, mode="fill", fill_value=0)
@@ -478,7 +652,7 @@ class LocalFourierPlan:
         for kind, ax, _ in self._ops:
             if kind == "gemm":
                 order.append(pos[ax])
-            elif kind == "fft":
+            elif kind in ("fft", "fft_staged"):
                 order.append(-1)
         # ROCm keeps its workspace query independent of runtime Bloch phases; when the plan
         # starts with a GEMM stage, fold pre-phase on the input before invoking the custom call.
@@ -496,17 +670,30 @@ class LocalFourierPlan:
             return kv if sgn == 1 else (-kv)
         pre_arg = _orient_kvecs(pre_kvecs, pre_phase_sign)
         post_arg = _orient_kvecs(post_kvecs, post_phase_sign)
-        y = fourier_plan_ffi(
-            x, n=[c[0] for c in cols], kin=[c[1].size for c in cols],
+        ffi_kw = dict(
+            n=[c[0] for c in cols], kin=[c[1].size for c in cols],
             kout=[c[2].size for c in cols], in_idx=np.concatenate([c[1] for c in cols]),
             out_idx=np.concatenate([c[2] for c in cols]), sup_in=[int(c[3]) for c in cols],
             sup_out=[int(c[4]) for c in cols],
             gemm=[int(by_pos[p] in gemm_axes) for p in phys],
             scale=[_axis_scale(c[0], self.sign, self.norm) for c in cols], order=order,
             sign=self.sign, leg=leg,
-            pre_kvecs=pre_arg, post_kvecs=post_arg,
             **(self._build[leg] if leg in self._build else
-               fourier_plan_build_attrs(leg, n_gemm=self._n_gemm)))
+               fourier_plan_build_attrs(leg, n_gemm=self._n_gemm)),
+        )
+        if pre_arg is None and post_arg is None:
+            @jax.custom_jvp
+            def _linear_ffi(z):
+                return fourier_plan_ffi(z, **ffi_kw)
+
+            @_linear_ffi.defjvp
+            def _linear_ffi_jvp(primals, tangents):
+                (z,), (z_dot,) = primals, tangents
+                return _linear_ffi(z), _linear_ffi(z_dot)
+
+            y = _linear_ffi(x)
+        else:
+            y = fourier_plan_ffi(x, pre_kvecs=pre_arg, post_kvecs=post_arg, **ffi_kw)
         if phys != trailing:
             y = jnp.moveaxis(y, trailing, phys)
         if self.out_perm is not None:

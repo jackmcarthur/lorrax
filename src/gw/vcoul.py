@@ -109,12 +109,15 @@ def compute_q0_averages_screened(
 	Returns ``(vc0_mean, [wcoul0_i])``.  ``extra_chi_rows(q)`` gives every
 	row's ``chi_extra`` [Z, n] on one draw batch ``q`` [n, 3] (3D bulk only).
 	The 3D bulk evaluates all rows in one program per draw batch
-	(``vcoul.Bulk3D.q0_average_screened``); each row equals its own
+	(``vcoul.Bulk3D.q0_average_screened``), and the 2D slab evaluates all
+	rows in one vectorized pass on its cached polygon cubature receipt
+	(``vcoul.Slab2D.q0_average_screened``); each row equals its own
 	:func:`compute_q0_averages` call up to round-off.  Other dimensions keep
 	one call per row.
 	"""
 	S_carts = list(S_carts)
-	if int(getattr(meta, 'sys_dim', 3)) == 3:
+	sys_dim = int(getattr(meta, 'sys_dim', 3))
+	if sys_dim == 3:
 		from .coulomb import get_kernel
 		return get_kernel(3).q0_average_screened(
 			wfn, meta, S_carts=S_carts, extra_chi_rows=extra_chi_rows,
@@ -124,6 +127,24 @@ def compute_q0_averages_screened(
 		raise NotImplementedError(
 			"extra_chi (the metallic finite-q intraband response) is "
 			"defined for the 3D bulk head only")
+	if sys_dim == 2:
+		if not S_carts:
+			return None, []
+		from .coulomb import get_kernel
+		from vcoul import CoulombGeometry, Slab2D as _ServiceSlab2D
+		kernel = get_kernel(2)
+		if type(kernel).q0_average_screened is _ServiceSlab2D.q0_average_screened:
+			return _ServiceSlab2D.q0_average_screened(
+				kernel,
+				CoulombGeometry.from_wfn(wfn),
+				(meta.nkx, meta.nky, meta.nkz),
+				S_carts=S_carts,
+				nsamples=nsamples, method=method, qmc_reps=qmc_reps,
+				analytic_sphere=analytic_sphere)
+		return kernel.q0_average_screened(
+			wfn, meta, S_carts=S_carts,
+			nsamples=nsamples, method=method, qmc_reps=qmc_reps,
+			analytic_sphere=analytic_sphere)
 	rows = [compute_q0_averages(
 		wfn, jnp.asarray(0.0, dtype=jnp.float64), meta, S_cart=S,
 		nsamples=nsamples, method=method, qmc_reps=qmc_reps,

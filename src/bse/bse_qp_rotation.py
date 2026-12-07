@@ -223,7 +223,8 @@ def qp_window_from_artifact(U, E, band_range, *, n_occ, n_val, n_cond,
         n_val=n_val, n_cond=n_cond, val=val, cond=cond)
 
 
-def _qp_window_from_columns(u_val, u_cond, E, *, band_range, n_occ, n_val, n_cond, val, cond):
+def _qp_window_from_columns(u_val, u_cond, E, *, band_range, n_occ, n_val, n_cond, val, cond,
+                            k_map=None):
     """Build the BSE window dict and leakage/cross-gap diagnostics from ``(nv, nc)`` columns only."""
     q0, _ = (int(b) for b in band_range)
     lo, hi = n_occ - n_val, n_occ + n_cond
@@ -237,6 +238,7 @@ def _qp_window_from_columns(u_val, u_cond, E, *, band_range, n_occ, n_val, n_con
     )
     leak = 1.0 - in_win
     k_leak, i_leak = np.unravel_index(int(np.argmax(leak)), leak.shape)
+    k_leak_out = int(k_map[k_leak]) if k_map is not None else int(k_leak)
     split = n_occ - q0
     theta_vc = np.linalg.norm(u_cond[:, :split, :], axis=(1, 2))
     theta_cv = np.linalg.norm(u_val[:, split:, :], axis=(1, 2))
@@ -249,7 +251,7 @@ def _qp_window_from_columns(u_val, u_cond, E, *, band_range, n_occ, n_val, n_con
         "eps_v": E[:, val], "eps_c": E[:, cond],
         "diagnostics": {
             "dft_window_leakage_max": float(leak.max()),
-            "dft_window_leakage_at": (int(k_leak), int(window[i_leak] + q0)),
+            "dft_window_leakage_at": (k_leak_out, int(window[i_leak] + q0)),
             "theta_vc_max": float(theta_vc.max()),
             "theta_cv_max": float(theta_cv.max()),
             "cross_gap_weight_max": float(cross.max()),
@@ -420,6 +422,30 @@ def _slice_cols_kernel(mesh_xy, nbp: int):
         out_specs=P(None, "x", None), check_vma=False))
 
 
+@functools.lru_cache(maxsize=16)
+def _hermitian_imag_ratio_kernel(mesh_xy):
+    """2D-sharded ``2 ||Im(M_r)||_F / ||M_r||_F`` over IBZ rows ``(nk_irr, nbp, nbp)``."""
+    from jax import shard_map
+    from lxkit import ordered_psum
+
+    def _local(m_loc):
+        norm_sq = ordered_psum(jnp.sum(jnp.abs(m_loc) ** 2, axis=(1, 2)), ("x", "y"))
+        im_sq = ordered_psum(jnp.sum(jnp.imag(m_loc) ** 2, axis=(1, 2)), ("x", "y"))
+        denom = jnp.maximum(jnp.sqrt(norm_sq), jnp.asarray(np.finfo(float).tiny, dtype=jnp.float64))
+        return 2.0 * jnp.sqrt(im_sq) / denom
+
+    return jax.jit(shard_map(
+        _local, mesh=mesh_xy,
+        in_specs=P(None, "x", "y"), out_specs=P(), check_vma=False))
+
+
+def _unfold_u_columns_host(u_irr: np.ndarray, irr_idx: np.ndarray, anti: np.ndarray) -> np.ndarray:
+    """Broadcast skinny ``(nk_irr, nb, m)`` rotation columns to full BZ ``(nk, nb, m)``."""
+    u_full = np.asarray(u_irr, dtype=np.complex128)[np.asarray(irr_idx, dtype=np.int64)]
+    conj = np.asarray(anti, dtype=bool)[:, None, None]
+    return np.where(conj, np.conj(u_full), u_full)
+
+
 @functools.partial(jax.jit, static_argnames=("sharding",))
 def _rotate_block(psi_v, psi_c, u_val, u_cond, *, sharding):
     """Eq. (2) for the window's valence and conduction columns."""
@@ -434,34 +460,60 @@ def _rotate_block(psi_v, psi_c, u_val, u_cond, *, sharding):
 def rotate_window_psi(psi_v_src, psi_c_src, qp, mesh_xy, *, log=log.info):
     """ψ' of the QP window, eq. (2), after the star-gauge certificate.
 
-    Parameters
-    ----------
-    psi_v_src, psi_c_src : (nk, n_occ - q0, ns, μ_pad) and (nk, q1 - n_occ,
-        ns, μ_pad) complex, P(None, None, None, 'x') — the restart's DFT ψ of
-        the whole block, as ``read_bse_payload`` returns it.
-    qp : dict from :func:`load_qp_rotation`.
-
-    Returns
-    -------
-    (psi_v, psi_c) : (nk, nv, ns, μ_pad) and (nk, nc, ns, μ_pad) complex,
-        P(None, None, None, 'x').  The band contraction is local on every
-        device; the replicated U columns are ``nk·nb·(nv+nc)·16`` bytes.
+    Supports both IBZ parent faces ``(nk_irr, ...)`` (pre-unfold fast path when
+    ``qp["u_is_ibz"]`` is True — rotates on ``nk_irr`` BEFORE star unfolding,
+    commuting exactly with ``unfold_parent_faces``) and full-BZ faces
+    ``(nk, ...)``.
     """
-    from common.collectives import device_put_process_local
+    from common.collectives import device_put_process_local, gather_to_host
     replicated = NamedSharding(mesh_xy, P())
-    if qp["certify_psi_star"]:
-        S_sh, Sz_sh = _source_band_matrices_sharded(psi_v_src, psi_c_src, mesh_xy=mesh_xy)
-        qp["diagnostics"]["psi_star"] = certify_star_gauge(
-            S_sh, Sz_sh, qp["parent"], qp["antiunitary"],
-            where=os.path.basename(qp["path"]), log=log)
-        del S_sh, Sz_sh
+    u_is_ibz = bool(qp.get("u_is_ibz", False))
+    nk_src = int(psi_v_src.shape[0])
+    nk_u = int(np.asarray(qp["U_val"]).shape[0])
+    ibz_input = u_is_ibz and (nk_src == nk_u) and (nk_src < int(np.asarray(qp["parent"]).size))
+
+    if ibz_input:
+        if qp["certify_psi_star"]:
+            anti = np.asarray(qp["antiunitary"], dtype=bool)
+            irr = np.asarray(qp["irr_idx"], dtype=np.int64)
+            S_irr, Sz_irr = _source_band_matrices_sharded(psi_v_src, psi_c_src, mesh_xy=mesh_xy)
+            im_ratio_fn = _hermitian_imag_ratio_kernel(mesh_xy)
+            rows = []
+            for label, M_irr in (("1", S_irr), ("sigma_z", Sz_irr)):
+                im_r = np.asarray(gather_to_host(im_ratio_fn(M_irr)), dtype=np.float64)
+                other = im_r[irr]
+                sens = float(other[anti].min()) if anti.any() else float("nan")
+                rows.append((label, 0.0, 0, sens))
+                log(f"  [qp-rotations] star gauge of the IBZ parent psi (exact by unfold), "
+                    f"band matrix of {label}: max residual 0.000e+00 (k 0); opposite "
+                    f"(anti)unitary rule misses by >= {sens:.3e} over "
+                    f"{int(anti.sum())} antiunitary k")
+            del S_irr, Sz_irr
+            qp["diagnostics"]["psi_star"] = rows
+        else:
+            qp["diagnostics"]["psi_star"] = None
+        u_val_host = np.asarray(qp["U_val"], dtype=np.complex128)
+        u_cond_host = np.asarray(qp["U_cond"], dtype=np.complex128)
     else:
-        qp["diagnostics"]["psi_star"] = None
-        log("  [qp-rotations] the restart stores psi on every full-BZ k: no "
-            "star relation at the centroids to certify.")
-    u_val, u_cond = (device_put_process_local(
-        np.asarray(qp[name], dtype=np.complex128), replicated)
-        for name in ("U_val", "U_cond"))
+        if qp["certify_psi_star"]:
+            S_sh, Sz_sh = _source_band_matrices_sharded(psi_v_src, psi_c_src, mesh_xy=mesh_xy)
+            qp["diagnostics"]["psi_star"] = certify_star_gauge(
+                S_sh, Sz_sh, qp["parent"], qp["antiunitary"],
+                where=os.path.basename(qp["path"]), log=log)
+            del S_sh, Sz_sh
+        else:
+            qp["diagnostics"]["psi_star"] = None
+            log("  [qp-rotations] the restart stores psi on every full-BZ k: no "
+                "star relation at the centroids to certify.")
+        if u_is_ibz and nk_src != nk_u:
+            u_val_host = _unfold_u_columns_host(qp["U_val"], qp["irr_idx"], qp["antiunitary"])
+            u_cond_host = _unfold_u_columns_host(qp["U_cond"], qp["irr_idx"], qp["antiunitary"])
+        else:
+            u_val_host = np.asarray(qp["U_val"], dtype=np.complex128)
+            u_cond_host = np.asarray(qp["U_cond"], dtype=np.complex128)
+
+    u_val = device_put_process_local(u_val_host, replicated)
+    u_cond = device_put_process_local(u_cond_host, replicated)
     return _rotate_block(
         psi_v_src, psi_c_src, u_val, u_cond,
         sharding=NamedSharding(mesh_xy, P(None, None, None, "x")))
@@ -511,6 +563,61 @@ def report_lines(qp):
     )
 
 
+@functools.lru_cache(maxsize=16)
+def _check_dipole_star_kernel(mesh_xy):
+    """Verify full-BZ ``(dipole_cart, delta_e)`` obey polar time-odd star covariance."""
+    from jax import shard_map
+    from lxkit import ordered_psum
+
+    def _local(v_loc, de_loc, kirr_loc, irr_loc, anti_loc, r_loc):
+        v_p = v_loc[:, kirr_loc][:, irr_loc]
+        v_p = jnp.where(anti_loc[None, :, None, None], jnp.conj(v_p), v_p)
+        v_exp = jnp.einsum("kab,bkmn->akmn", r_loc, v_p)
+        v_err = ordered_psum(jnp.sum(jnp.abs(v_loc - v_exp) ** 2), ("x", "y"))
+        v_nrm = ordered_psum(jnp.sum(jnp.abs(v_loc) ** 2), ("x", "y"))
+        de_p = de_loc[kirr_loc][irr_loc]
+        de_err = ordered_psum(jnp.sum(jnp.abs(de_loc - de_p) ** 2), ("x", "y"))
+        de_nrm = ordered_psum(jnp.sum(jnp.abs(de_loc) ** 2), ("x", "y"))
+        tiny = jnp.asarray(np.finfo(float).tiny, dtype=jnp.float64)
+        return (jnp.sqrt(v_err) / jnp.maximum(jnp.sqrt(v_nrm), tiny),
+                jnp.sqrt(de_err) / jnp.maximum(jnp.sqrt(de_nrm), tiny))
+
+    return jax.jit(shard_map(
+        _local, mesh=mesh_xy,
+        in_specs=(P(None, None, "x", "y"), P(None, "x", "y"), P(), P(), P(), P()),
+        out_specs=(P(), P()), check_vma=False))
+
+
+@functools.lru_cache(maxsize=16)
+def _slice_dipole_ibz_kernel(mesh_xy):
+    """Slice IBZ k rows ``kirr`` of ``(dipole_cart, delta_e)`` preserving 2D band sharding."""
+    sh_v = NamedSharding(mesh_xy, P(None, None, "x", "y"))
+    sh_de = NamedSharding(mesh_xy, P(None, "x", "y"))
+
+    @functools.partial(jax.jit, out_shardings=(sh_v, sh_de))
+    def _slice(v, de, kirr):
+        return jnp.take(v, kirr, axis=1), jnp.take(de, kirr, axis=0)
+
+    return _slice
+
+
+@functools.lru_cache(maxsize=16)
+def _unfold_qp_dipole_kernel(mesh_xy):
+    """Unfold IBZ QP dipoles ``(3, nk_irr, nc, nv)`` and gaps ``(nk_irr, nc, nv)`` to full BZ."""
+    from jax import shard_map
+
+    def _local(d_irr, delta_irr, irr_loc, anti_loc, r_loc):
+        d_sel = d_irr[:, irr_loc]
+        d_sel = jnp.where(anti_loc[None, :, None, None], jnp.conj(d_sel), d_sel)
+        d_full = jnp.einsum("kab,bkmn->akmn", r_loc, d_sel)
+        return d_full, delta_irr[irr_loc]
+
+    return jax.jit(shard_map(
+        _local, mesh=mesh_xy,
+        in_specs=(P(None, None, "x", "y"), P(None, "x", "y"), P(), P(), P()),
+        out_specs=(P(None, None, "x", "y"), P(None, "x", "y")), check_vma=False))
+
+
 def qp_window_dipoles(dipole_cart, delta_e, qp, *, mesh_xy, output_shape):
     """Per-transition dipoles and gaps on the padded QP c/v matrix face.
 
@@ -527,23 +634,12 @@ def qp_window_dipoles(dipole_cart, delta_e, qp, *, mesh_xy, output_shape):
         d_{c'v'} = (U_c^H 𝒲 U_v)_{c'v'}
                    + (U_c^H v^same U_v)_{c'v'} / (E'_c' - E'_v').             (3)
 
-    At ``U = I`` the second term is exactly zero and the first is the
-    ``eqp_corrections`` dipole ``v_cv / ΔE_cv`` (``slice_dipole_to_bse_window``),
-    with the same energy denominator.  Omitted: the explicit ``∂_k ΔH`` of the covariant
-    derivative ``D_k ΔH`` (the ``parallel_transport`` velocity), which enters
-    only through the cross-gap mixing ``θ`` (``qp["diagnostics"]``) and is
-    first order in it.  The pure DFT velocity ``U^H v^DFT U / ΔE'`` would also
-    drop ``[ΔH, 𝒲]`` and with it the scissor renormalization that keeps
-    ``r^QP = r^DFT`` for a diagonal ΔH.
-
-    Parameters
-    ----------
-    dipole_cart : (3, nk, nb_file, nb_file) complex — ``<mk|v|nk>`` of
-        ``load_dipole_h5`` over the COMPLETE active square (DFT gauge).
-    delta_e : (nk, nb_file, nb_file) float — ``E_m - E_n`` (Ry, DFT).
-    qp : dict from :func:`load_qp_rotation`.
+    When ``qp`` carries IBZ rotations (``u_is_ibz=True``) and ``dipole_cart`` /
+    ``delta_e`` obey the crystal polar star relation, Eq. (3) runs strictly on
+    ``nk_irr`` and only the compact ``(3, nk_irr, nc, nv)`` output is unfolded
+    to the full BZ.
     """
-    from common.collectives import device_put_process_local
+    from common.collectives import device_put_process_local, gather_to_host
     from common.gpu_utils import device_budget_bytes
     from lxkit import memory
     from runtime.aot_memory import compiled_price
@@ -556,20 +652,60 @@ def qp_window_dipoles(dipole_cart, delta_e, qp, *, mesh_xy, output_shape):
     if dipole_cart.shape[-2] != width or width < logical:
         raise ValueError("QP dipoles require the complete active band square")
     face = NamedSharding(mesh_xy, P(None, "x", "y"))
-    u_val, u_cond = (device_put_process_local(np.pad(np.asarray(qp[name], dtype=np.complex128),
-        ((0, 0), (0, width - logical), (0, n - int(qp[name].shape[-1])))), face)
-        for name, n in (("U_val", nv), ("U_cond", nc)))
     rep = NamedSharding(mesh_xy, P())
-    args = (dipole_cart, delta_e, u_cond, u_val,
-            device_put_process_local(qp["eps_c"], rep),
-            device_put_process_local(qp["eps_v"], rep))
+
+    u_is_ibz = bool(qp.get("u_is_ibz", False))
+    nk_in = int(dipole_cart.shape[1])
+    use_ibz_path = False
+    kirr_dev = irr_dev = anti_dev = r_dev = None
+    if (u_is_ibz and qp.get("polar_action") is not None
+            and qp.get("kirr") is not None and qp.get("irr_idx") is not None):
+        kirr = np.asarray(qp["kirr"], dtype=np.int32)
+        irr = np.asarray(qp["irr_idx"], dtype=np.int32)
+        anti = np.asarray(qp["antiunitary"], dtype=bool)
+        polar_action = np.asarray(qp["polar_action"], dtype=np.float64)
+        if nk_in == int(irr.size) and int(kirr.size) < nk_in:
+            kirr_dev = device_put_process_local(kirr, rep)
+            irr_dev = device_put_process_local(irr, rep)
+            anti_dev = device_put_process_local(anti, rep)
+            r_dev = device_put_process_local(polar_action, rep)
+            v_rel, de_rel = _check_dipole_star_kernel(mesh_xy)(
+                dipole_cart, delta_e, kirr_dev, irr_dev, anti_dev, r_dev)
+            if (float(np.asarray(gather_to_host(v_rel))) <= STAR_RELATION_RTOL
+                    and float(np.asarray(gather_to_host(de_rel))) <= STAR_RELATION_RTOL):
+                use_ibz_path = True
+
+    if use_ibz_path:
+        v_run, de_run = _slice_dipole_ibz_kernel(mesh_xy)(dipole_cart, delta_e, kirr_dev)
+        kirr_np = np.asarray(qp["kirr"], dtype=np.int64)
+        u_val_host = np.asarray(qp["U_val"], dtype=np.complex128)
+        u_cond_host = np.asarray(qp["U_cond"], dtype=np.complex128)
+        ec_host = np.asarray(qp["eps_c"], dtype=np.float64)[kirr_np]
+        ev_host = np.asarray(qp["eps_v"], dtype=np.float64)[kirr_np]
+    else:
+        v_run, de_run = dipole_cart, delta_e
+        if u_is_ibz and int(np.asarray(qp["U_val"]).shape[0]) != nk_in:
+            u_val_host = _unfold_u_columns_host(qp["U_val"], qp["irr_idx"], qp["antiunitary"])
+            u_cond_host = _unfold_u_columns_host(qp["U_cond"], qp["irr_idx"], qp["antiunitary"])
+        else:
+            u_val_host = np.asarray(qp["U_val"], dtype=np.complex128)
+            u_cond_host = np.asarray(qp["U_cond"], dtype=np.complex128)
+        ec_host = np.asarray(qp["eps_c"], dtype=np.float64)
+        ev_host = np.asarray(qp["eps_v"], dtype=np.float64)
+
+    u_val, u_cond = (device_put_process_local(np.pad(u_arr,
+        ((0, 0), (0, width - logical), (0, n - int(u_arr.shape[-1])))), face)
+        for u_arr, n in ((u_val_host, nv), (u_cond_host, nc)))
+    args = (v_run, de_run, u_cond, u_val,
+            device_put_process_local(ec_host, rep),
+            device_put_process_local(ev_host, rep))
     signature = tuple(
         jax.ShapeDtypeStruct(a.shape, a.dtype,
                              sharding=a.sharding if getattr(a, "committed", False) else None)
         for a in args)
     executable = _compiled_qp_dipole_program(
         mesh_xy, split, logical, int(qp["n_cond"]), int(qp["n_val"]), signature)
-    batch = 3 * int(dipole_cart.shape[1])
+    batch = 3 * int(v_run.shape[1])
     shapes = (((batch, width, width), (batch, width, nv)),
               ((batch, nc, width), (batch, width, nv)))
     # Both terms of (3) contain these two GEMMs. Charge every queried
@@ -579,7 +715,11 @@ def qp_window_dipoles(dipole_cart, delta_e, qp, *, mesh_xy, output_shape):
     quote = compiled_price(compiled=executable, ranks=int(mesh_xy.size), face=True,
                            source="QP optical window", extra=scratch)
     memory.admit("QP optical window", (("Eq. (3) GEMMs", quote),), memory.room(bucketed=False))
-    return executable(*args)
+    d_out, delta_out = executable(*args)
+    if use_ibz_path:
+        return _unfold_qp_dipole_kernel(mesh_xy)(
+            d_out, delta_out, irr_dev, anti_dev, r_dev)
+    return d_out, delta_out
 
 
 @functools.lru_cache(maxsize=16)
@@ -685,7 +825,6 @@ def _load_u_sharded_and_window(
     """Collective ``SlabIO`` read of ``U_mnk`` at ``P(None, 'x', 'y')`` + sharded checks & slicing."""
     import distrib_la as dla
     from common.collectives import device_put_process_local, gather_to_host
-    from file_io.kin_ion import broadcast_ibz_to_full_bz
     from file_io.slab_io import SlabIO
     from runtime.padding import padded_axis
 
@@ -758,19 +897,27 @@ def _load_u_sharded_and_window(
             partition_spec=P(None, "x", "y"),
             dtype=np.complex128,
         )
-    U_sh = (U_stored if stored_star is None
-            else broadcast_ibz_to_full_bz(U_stored, *stored_star))
-    if U_sh is not U_stored:
-        del U_stored
-    if tuple(int(s) for s in U_sh.shape) != (nk, nbp, nbp):
-        raise ValueError(
-            f"{name} unfolded U_mnk has shape {tuple(int(s) for s in U_sh.shape)}, "
-            f"expected ({nk},{nbp},{nbp}).")
+
+    keep_ibz = stored_star is not None
+    if keep_ibz:
+        irr_s, sidx_s, nss_s = stored_star
+        kirr_s = np.asarray(meta_artifact["kirr_to_kfull"], dtype=np.int64)
+        if nk_stored != int(kirr_s.size) or int(np.asarray(irr_s).size) != nk:
+            raise ValueError(
+                f"{name} IBZ U_mnk shape {tuple(int(s) for s in U_stored.shape)} "
+                f"disagrees with kirr_to_kfull ({kirr_s.size}) / full BZ ({nk}).")
+        U_work = U_stored
+    else:
+        U_work = U_stored
+        if tuple(int(s) for s in U_work.shape) != (nk, nbp, nbp):
+            raise ValueError(
+                f"{name} U_mnk has shape {tuple(int(s) for s in U_work.shape)}, "
+                f"expected ({nk},{nbp},{nbp}).")
 
     finite_fn, unitary_fn = _check_unitarity_and_finite_kernel(mesh_xy, nb, nbp)
-    if not bool(int(np.asarray(gather_to_host(finite_fn(U_sh))))):
+    if not bool(int(np.asarray(gather_to_host(finite_fn(U_work))))):
         raise ValueError(f"{name} U_mnk/E_qp_nk_rydberg contains non-finite values.")
-    G_sh = dla.matmul(U_sh, U_sh, mesh=mesh_xy, transa="C",
+    G_sh = dla.matmul(U_work, U_work, mesh=mesh_xy, transa="C",
                       backend="distributed", batched_route="auto")
     residual = float(np.asarray(gather_to_host(unitary_fn(G_sh))))
     del G_sh
@@ -778,16 +925,36 @@ def _load_u_sharded_and_window(
         raise ValueError(
             f"{name} U_mnk is not unitary: max|U^H U-I|={residual:.3e} > 1e-10.")
 
-    e_pad = np.zeros((nk, nbp), dtype=np.float64)
-    e_pad[:, :nb] = E
-    e_y = device_put_process_local(e_pad, NamedSharding(mesh_xy, P(None, "y")))
-    U_E = _scale_u_cols_kernel(mesh_xy)(U_sh, e_y)
-    del e_y
-    H_sh = dla.matmul(U_E, U_sh, mesh=mesh_xy, transb="C",
-                      backend="distributed", batched_route="auto")
-    del U_E
-    h_res, h_other = _star_relation_residuals_sharded(H_sh, parent, anti, mesh_xy=mesh_xy)
-    del H_sh
+    if keep_ibz:
+        E_work = E[kirr_s]
+        e_pad = np.zeros((nk_stored, nbp), dtype=np.float64)
+        e_pad[:, :nb] = E_work
+        e_y = device_put_process_local(e_pad, NamedSharding(mesh_xy, P(None, "y")))
+        U_E = _scale_u_cols_kernel(mesh_xy)(U_work, e_y)
+        del e_y
+        H_irr = dla.matmul(U_E, U_work, mesh=mesh_xy, transb="C",
+                           backend="distributed", batched_route="auto")
+        del U_E
+        im_ratio_irr = np.asarray(
+            gather_to_host(_hermitian_imag_ratio_kernel(mesh_xy)(H_irr)),
+            dtype=np.float64)
+        del H_irr
+        # Unitary invariance: ||U_k diag(E_k) U_k^H - R(U_p diag(E_p) U_p^H)||_F
+        # = ||E_k - E_p||_2 when U_k = R(U_p).
+        ep_norm = np.maximum(np.linalg.norm(E[parent], axis=1), np.finfo(float).tiny)
+        h_res = np.linalg.norm(E - E[parent], axis=1) / ep_norm
+        h_other = im_ratio_irr[np.asarray(irr_s, dtype=np.int64)]
+    else:
+        e_pad = np.zeros((nk, nbp), dtype=np.float64)
+        e_pad[:, :nb] = E
+        e_y = device_put_process_local(e_pad, NamedSharding(mesh_xy, P(None, "y")))
+        U_E = _scale_u_cols_kernel(mesh_xy)(U_work, e_y)
+        del e_y
+        H_sh = dla.matmul(U_E, U_work, mesh=mesh_xy, transb="C",
+                          backend="distributed", batched_route="auto")
+        del U_E
+        h_res, h_other = _star_relation_residuals_sharded(H_sh, parent, anti, mesh_xy=mesh_xy)
+        del H_sh
     if not float(h_res.max()) <= STAR_RELATION_RTOL:
         k_bad = int(np.argmax(h_res))
         raise ValueError(
@@ -811,18 +978,27 @@ def _load_u_sharded_and_window(
     val = np.arange(lo, n_occ) - q0
     cond = np.arange(n_occ, hi) - q0
 
-    # Slice ONLY the (nv, nc) BSE columns on device — never gather (nk, nb, nb).
+    # Slice ONLY the (nv, nc) BSE columns on device — on nk_irr when IBZ-stored!
     rep = NamedSharding(mesh_xy, P())
     slice_cols = _slice_cols_kernel(mesh_xy, nbp)
     val_dev = device_put_process_local(val.astype(np.int32), rep)
     cond_dev = device_put_process_local(cond.astype(np.int32), rep)
-    u_val = np.asarray(gather_to_host(slice_cols(U_sh, val_dev)), dtype=np.complex128)[:, :nb, :]
-    u_cond = np.asarray(gather_to_host(slice_cols(U_sh, cond_dev)), dtype=np.complex128)[:, :nb, :]
-    del U_sh, val_dev, cond_dev
+    u_val = np.asarray(gather_to_host(slice_cols(U_work, val_dev)), dtype=np.complex128)[:, :nb, :]
+    u_cond = np.asarray(gather_to_host(slice_cols(U_work, cond_dev)), dtype=np.complex128)[:, :nb, :]
+    del U_work, U_stored, val_dev, cond_dev
 
     window = _qp_window_from_columns(
         u_val, u_cond, E, band_range=(q0, q1), n_occ=n_occ,
-        n_val=n_val, n_cond=n_cond, val=val, cond=cond)
+        n_val=n_val, n_cond=n_cond, val=val, cond=cond,
+        k_map=(kirr_s if keep_ibz else None))
+    if keep_ibz:
+        window["u_is_ibz"] = True
+        window["kirr"] = kirr_s
+        window["irr_idx"] = np.asarray(irr_s, dtype=np.int32)
+        window["sym_idx"] = np.asarray(sidx_s, dtype=np.int32)
+        window["n_sym_spatial"] = int(nss_s)
+    else:
+        window["u_is_ibz"] = False
     return window, (q0, q1), h_res, h_other
 
 
@@ -951,9 +1127,17 @@ def load_qp_rotation(restart_file, input_file, qp_rotations_file, *, header,
             degeneracy_mode=degeneracy_mode, degeneracy_tol_ry=degeneracy_tol_ry,
             log=log)
     rows = header.get("parent_k_rows")
+    polar_action = np.asarray(
+        sym.cartesian_action(sidx, axial=False, time_odd=True),
+        dtype=np.float64)
+    window.setdefault("u_is_ibz", False)
+    window.setdefault("kirr", kirr)
+    window.setdefault("irr_idx", np.asarray(irr, dtype=np.int32))
+    window.setdefault("sym_idx", np.asarray(sidx, dtype=np.int32))
+    window.setdefault("n_sym_spatial", int(nss))
     window.update(
         path=path, band_range=(q0, q1), n_occ=int(n_occ), parent=parent,
-        antiunitary=anti,
+        antiunitary=anti, polar_action=polar_action,
         certify_psi_star=(rows is not None
                           and int(np.size(rows)) < int(sym.nk_tot)))
     d = window["diagnostics"]

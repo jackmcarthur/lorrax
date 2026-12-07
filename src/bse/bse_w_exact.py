@@ -70,7 +70,6 @@ from .bse_ring_comm import (
 from .bse_preconditioner import compute_pair_amplitude
 from common.collectives import (device_put_process_local, gather_to_host,
                                 rank0_transaction)
-from common import rank_criterion
 import common.timing as timing
 from common.log import get_logger
 
@@ -156,6 +155,30 @@ def _roll_k_index(q, nkx, nky, nkz):
     return idx
 
 
+@lru_cache(maxsize=8)
+def _squeeze_v_q0_fn(mesh_xy: Mesh):
+    """Extract leading tile ``(1, μ, ν) -> (μ, ν)`` on ``P('x', 'y')``."""
+    sh = make_bse_shardings(mesh_xy)
+    in_sh = NamedSharding(mesh_xy, P(None, "x", "y"))
+
+    def _squeeze(v3):
+        return v3[0]
+
+    return jax.jit(_squeeze, in_shardings=(in_sh,), out_shardings=sh.V)
+
+
+def _extract_v_q_tile(data, q, mesh_xy: Mesh):
+    """Extract a single finite-q ``V(q)`` tile on ``P('x', 'y')`` from ``V_q_irr`` or ``V_q_full``."""
+    nkx, nky, nkz = int(data["nkx"]), int(data["nky"]), int(data["nkz"])
+    qx, qy, qz = int(q[0]) % nkx, int(q[1]) % nky, int(q[2]) % nkz
+    v_irr = data.get("V_q_irr")
+    if v_irr is not None:
+        q_flat = (qx * nky + qy) * nkz + qz
+        row = v_irr.unfold(mesh_xy, rows=np.asarray([q_flat], dtype=np.int32))
+        return _squeeze_v_q0_fn(mesh_xy)(row)
+    return data["V_q_full"][:, :, qx, qy, qz]
+
+
 @lru_cache(maxsize=None)
 def _finite_q_physical_fn(mesh_xy: Mesh, has_v_full: bool):
     """Fused finite-q physical R/A roll + pair-amplitude program (1 compile per q wedge)."""
@@ -188,18 +211,15 @@ def _finite_q_physical_fn(mesh_xy: Mesh, has_v_full: bool):
 
 
 @lru_cache(maxsize=None)
-def _finite_q_folded_fn(mesh_xy: Mesh):
+def _finite_q_folded_fn(mesh_xy: Mesh, has_v_full: bool = True):
     """Fused finite-q folded-RPA roll + vertex-flip program (1 compile per q wedge)."""
     sh = make_bse_shardings(mesh_xy)
-    out_sh = (sh.V, sh.psi_x, sh.psi_y, sh.psi_x, sh.psi_y, sh.psi_x, sh.psi_y, sh.eps, sh.M)
+    out_sh = (sh.psi_x, sh.psi_y, sh.psi_x, sh.psi_y, sh.psi_x, sh.psi_y, sh.eps, sh.M)
+    if has_v_full:
+        out_sh = (sh.V,) + out_sh
 
     @partial(jax.jit, out_shardings=out_sh)
-    def _build(psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c, V_full, idx, q_idx):
-        z = jnp.int32(0)
-        V_q0 = jax.lax.dynamic_slice(
-            V_full, (z, z, q_idx[0], q_idx[1], q_idx[2]),
-            (V_full.shape[0], V_full.shape[1], 1, 1, 1),
-        )[:, :, 0, 0, 0]
+    def _build(psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c, idx, V_full=None, q_idx=None):
         psi_c_X_q = jnp.take(psi_c_X, idx, axis=0)
         psi_c_Y_q = jnp.take(psi_c_Y, idx, axis=0)
         psi_c_X_c = jnp.conj(psi_c_X_q)
@@ -208,8 +228,16 @@ def _finite_q_folded_fn(mesh_xy: Mesh):
         psi_v_Y_c = jnp.conj(psi_v_Y)
         eps_c_r = jnp.take(eps_c, idx, axis=0)
         M = compute_pair_amplitude(psi_c_X_c, psi_v_X_c)
-        return (V_q0, psi_c_X_c, psi_c_Y_c, psi_v_X_c, psi_v_Y_c,
-                psi_c_X_q, psi_c_Y_q, eps_c_r, M)
+        res = (psi_c_X_c, psi_c_Y_c, psi_v_X_c, psi_v_Y_c,
+               psi_c_X_q, psi_c_Y_q, eps_c_r, M)
+        if has_v_full:
+            z = jnp.int32(0)
+            V_q0 = jax.lax.dynamic_slice(
+                V_full, (z, z, q_idx[0], q_idx[1], q_idx[2]),
+                (V_full.shape[0], V_full.shape[1], 1, 1, 1),
+            )[:, :, 0, 0, 0]
+            return (V_q0,) + res
+        return res
 
     return _build
 
@@ -260,15 +288,16 @@ def build_finite_q_data(data, q, mesh_xy, *, physical_branches=False):
     Requires ``data`` loaded with ``load_v_full=True`` (a physical Gamma
     payload may use its existing V_q0).
     """
-    if data.get("V_q_full") is None and not (physical_branches and not any(q)):
+    has_v_full = data.get("V_q_full") is not None
+    has_v_irr = data.get("V_q_irr") is not None
+    if not has_v_full and not has_v_irr and not (physical_branches and not any(q)):
         raise ValueError(
-            "build_finite_q_data needs the full V tensor; load the restart with "
-            "load_bse_data_from_restart_sharded(..., load_v_full=True).")
+            "build_finite_q_data needs V_q_irr or V_q_full; load the restart with "
+            "load_bse_data_from_restart_sharded(..., load_v_qirr=True) or load_v_full=True.")
     nkx, nky, nkz = int(data["nkx"]), int(data["nky"]), int(data["nkz"])
     qx, qy, qz = int(q[0]), int(q[1]), int(q[2])
     rep = NamedSharding(mesh_xy, P())
     dq = dict(data)
-    has_v_full = data.get("V_q_full") is not None
     q_idx = (device_put_process_local(
         np.asarray([qx % nkx, qy % nky, qz % nkz], dtype=np.int32), rep)
         if has_v_full else None)
@@ -285,7 +314,8 @@ def build_finite_q_data(data, q, mesh_xy, *, physical_branches=False):
                 data["psi_c_X"], data["psi_c_Y"], data["psi_v_X"], data["psi_v_Y"],
                 data["eps_c"], data["eps_v"], idx, data["V_q_full"], q_idx)
         else:
-            dq["V_q0"] = data["V_q0"]
+            dq["V_q0"] = (_extract_v_q_tile(data, q, mesh_xy)
+                          if has_v_irr else data["V_q0"])
             (dq["psi_c_X"], dq["psi_c_Y"], dq["psi_v_A_X"], dq["psi_v_A_Y"],
              dq["eps_c"], dq["eps_v_A"], dq["M"], dq["M_A"]) = fn(
                 data["psi_c_X"], data["psi_c_Y"], data["psi_v_X"], data["psi_v_Y"],
@@ -296,458 +326,28 @@ def build_finite_q_data(data, q, mesh_xy, *, physical_branches=False):
         dq["physical_branches"] = True
         return dq
     # THE ROLL IS A DEVICE GATHER THROUGH A RUNTIME INDEX (see _roll_k_index),
-    # fused with the vertex conjugation, dynamic V_q_full slice, and M rebuild
-    # into ONE jitted program compiled once per q wedge (no per-q slice
-    # recompile and no host round trip).
+    # fused with the vertex conjugation, dynamic V_q_full slice (or single-q
+    # QirrOperator unfold), and M rebuild into ONE jitted program compiled once
+    # per q wedge (no per-q slice recompile and no host round trip).
     idx = device_put_process_local(_roll_k_index((qx, qy, qz), nkx, nky, nkz), rep)
     psi_c_Y_src = data.get("psi_c_Y", data["psi_c_X"])
-    (dq["V_q0"], dq["psi_c_X"], dq["psi_c_Y"], dq["psi_v_X"], dq["psi_v_Y"],
-     dq["psi_c_W_X"], dq["psi_c_W_Y"], dq["eps_c"], dq["M"]) = _finite_q_folded_fn(mesh_xy)(
-        data["psi_c_X"], psi_c_Y_src, data["psi_v_X"], data["psi_v_Y"],
-        data["eps_c"], data["V_q_full"], idx, q_idx)
+    if has_v_full:
+        (dq["V_q0"], dq["psi_c_X"], dq["psi_c_Y"], dq["psi_v_X"], dq["psi_v_Y"],
+         dq["psi_c_W_X"], dq["psi_c_W_Y"], dq["eps_c"], dq["M"]) = _finite_q_folded_fn(
+            mesh_xy, True)(
+            data["psi_c_X"], psi_c_Y_src, data["psi_v_X"], data["psi_v_Y"],
+            data["eps_c"], idx, data["V_q_full"], q_idx)
+    else:
+        dq["V_q0"] = _extract_v_q_tile(data, q, mesh_xy)
+        (dq["psi_c_X"], dq["psi_c_Y"], dq["psi_v_X"], dq["psi_v_Y"],
+         dq["psi_c_W_X"], dq["psi_c_W_Y"], dq["eps_c"], dq["M"]) = _finite_q_folded_fn(
+            mesh_xy, False)(
+            data["psi_c_X"], psi_c_Y_src, data["psi_v_X"], data["psi_v_Y"],
+            data["eps_c"], idx)
     dq["psi_v_W_X"] = data["psi_v_X"]
     dq["psi_v_W_Y"] = data["psi_v_Y"]
     dq["vertex_flipped"] = True
     return dq
-
-
-def _canonical_phase(vec_flat):
-    """Deterministic phase for one band function: the largest-|entry| element
-    (lowest index on exact ties — np.argmax) is made real-positive.  This is
-    the 'largest-element phase-fixing' convention of the determinism contract:
-    the phase depends on the FUNCTION, not on how upstream happened to phase
-    it, so the same WFN yields the same phased band up to upstream jitter."""
-    k = int(np.argmax(np.abs(vec_flat)))
-    a = vec_flat[k]
-    m = abs(a)
-    return vec_flat * (np.conj(a) / m) if m > 0 else vec_flat
-
-
-def _canonical_subspace_basis(Psi):
-    """Span-anchored deterministic orthonormal basis of a degenerate block.
-
-    ``Psi`` is (m, L) — m orthonormal states, L = flattened samples.  The
-    returned basis depends only on span(Psi) plus fixed conventions — NOT on
-    the incoming basis realization, which upstream GPU nondeterminism varies
-    run to run (the registered defect: iteration counts varying, one spurious
-    refusal).  Construction: project coordinate probes e_j into the span in
-    FIXED index order (coefficients c_j = Psi conj at e_j — for orthonormal
-    rows the projector coefficients are Psi[:, j]), Gram-Schmidt in that
-    order in coefficient space (Euclidean = the band metric), skip probes
-    whose residual is below 1e-6 of the block scale, then canonical-phase
-    each resulting function.  No eigh/SVD anywhere: decompositions realize
-    degenerate-subspace freedom chaotically; fixed-order projections do not."""
-    m, L = Psi.shape
-    scale = float(np.linalg.norm(Psi) / np.sqrt(m))
-    cols = []
-    for j in range(L):
-        c = np.conj(Psi[:, j])          # coefficients of P e_j in the basis
-        for u in cols:
-            c = c - u * np.vdot(u, c)
-        n = float(np.linalg.norm(c))
-        if n > 1e-6 * scale:
-            cols.append(c / n)
-            if len(cols) == m:
-                break
-    if len(cols) != m:                   # pragma: no cover
-        raise ValueError(
-            "GATE trs_gauge_canonical_basis_deficient: fixed-order probes "
-            f"spanned {len(cols)}/{m} of a degenerate block — numerically "
-            "collapsed block. doc: bse_w_exact.enforce_trs_pair_gauge")
-    V = np.stack(cols, axis=1)           # (m, m) unitary
-    out = V.T @ Psi
-    for r in range(m):
-        out[r] = _canonical_phase(out[r])
-    return out
-
-
-# A stored scalar WFN block enters the TRIM identity on TWO legs:
-#
-#     conj(Psi_0 + dPsi) - (Psi_0 + dPsi) C
-#       = conj(dPsi) - dPsi C,
-#
-# so a unitary exact conjugation map C gives the max-norm construction-error
-# bound 2*delta.  This is about the payload and therefore independent of the
-# ladder frequency.  Measured on the 66-band scalar-Si production WFN, the
-# raw [61,64) block's independent little-group covariance floor is
-# 8.98913428e-9; the two-leg prediction is 1.79782686e-8.  Rounding the input
-# envelope to 1e-8 gives a 2e-8 bar (11.2% above that prediction).  Nested
-# payload prefixes measure 7.36e-10 / 1.55e-9 / 1.327e-8 at 8/20/64 bands:
-# widening adds independently constructed, increasingly high-energy blocks
-# under the gate's maximum; it does not add an omega-dependent W error.
-#
-# This is deliberately NOT a projection or a symmetrization of a W/operator
-# tile.  The raw payload identity is still measured and structural missing-
-# partner failures remain O(1) (1.553e-1 relative on the edge-60 control).
-_TRS_WFN_CONSTRUCTION_RTOL = 1.0e-8
-_TRS_BLOCK_CONJ_RTOL = 2.0 * _TRS_WFN_CONSTRUCTION_RTOL
-
-
-#: Bar on ``max|VᴴV − I|`` for a canonical TRIM-block rotation.  The rotation
-#: is built by a small fixed-order Gram–Schmidt in f64, so a healthy block
-#: lands at ~1e-14; 1e-8 holds six decades of margin.
-#:
-#: WHY IT EXISTS.  Relaxing the probe-acceptance floor from an absolute 1e-6
-#: to a RELATIVE test (``rank_criterion.probe_is_independent``, floor
-#: sqrt(eps)) is the repair for a valid deck being refused — but a relative
-#: floor is also more permissive, and a probe accepted at the floor is a
-#: direction built out of round-off.  This is the certification that makes
-#: the relaxation safe, and it is affordable because m is a degenerate-block
-#: size (2, 4, 6): an ``m x m`` product, priced before enabling.
-#:
-#: WHAT IT CERTIFIES, exactly: that the rotation is unitary, hence that the
-#: canonicalized block SPANS THE SAME SUBSPACE as the input.  It does NOT
-#: certify that the block is Kramers- or conj-closed — the exact gates above
-#: do that, and nothing here weakens them.
-_TRIM_ROTATION_UNITARITY_BAR = 1.0e-8
-
-
-def _refuse_unless_rotation_is_unitary(V, *, where, kind):
-    """Refuse a canonical TRIM rotation that is not numerically unitary."""
-    G = V.conj().T @ V
-    err = float(np.abs(G - np.eye(G.shape[0])).max())
-    if err <= _TRIM_ROTATION_UNITARITY_BAR:
-        return
-    raise ValueError(
-        f"GATE trs_gauge_canonical_rotation_not_unitary: the {kind} rotation "
-        f"for {where} has max|VᴴV − I| = {err:.6e}, above the "
-        f"{_TRIM_ROTATION_UNITARITY_BAR:.1e} bar.  A non-unitary rotation "
-        f"does not preserve the block's span, so the canonicalized states "
-        f"are not the eigenstates they replace.  The usual cause is a probe "
-        f"accepted at the relative independence floor "
-        f"({rank_criterion.PROBE_RTOL:.3e}) — i.e. a direction built out of "
-        f"round-off, which means the block genuinely does not span. "
-        "doc: bse_w_exact.enforce_trs_pair_gauge")
-
-
-def _realize_trim_block(Psi, *, where="a TRIM block"):
-    """Deterministic REAL basis of a conj-closed scalar block at a TRIM point.
-
-    ``Psi`` is (mu, m) columns.  ``conj(Psi) = Psi C`` (C unitary
-    complex-symmetric under exact TRS; refusal below otherwise).  Real
-    vectors are built as ``r = c + C conj(c)`` (fixed by the antiunitary
-    involution: ``C conj(r) = r`` using ``C conj(C) = 1``) from FIXED-ORDER
-    coordinate probes, Gram-Schmidt in fixed order, sign-fixed by the
-    largest element — span-anchored and decomposition-free, per the
-    determinism contract (same WFN -> same canonical gauge).
-
-    ``where`` names the k point and band block in any refusal — a gate that
-    says a block was deficient without saying WHICH block is a dead end for
-    the operator.
-
-    THE ACCEPTANCE TEST IS RELATIVE, not an absolute norm floor.  See
-    :func:`_kramers_canonicalize_trim_block`, which had the measured failure,
-    and ``common/rank_criterion.probe_is_independent``."""
-    C, _, _, _ = np.linalg.lstsq(Psi, np.conj(Psi), rcond=None)
-    misclose = float(np.abs(np.conj(Psi) - Psi @ C).max())
-    scale = float(np.abs(Psi).max())
-    threshold = _TRS_BLOCK_CONJ_RTOL * max(scale, 1e-300)
-    if misclose > threshold:
-        raise ValueError(
-            "GATE trs_gauge_block_not_conj_closed: a degenerate block at a "
-            f"TRIM k-point is not closed under conjugation (residual "
-            f"{misclose:.3e} on scale {scale:.3e}, relative "
-            f"{misclose / max(scale, 1e-300):.3e} versus the two-leg "
-            f"payload-construction bar {_TRS_BLOCK_CONJ_RTOL:.3e}). "
-            "A degenerate partner "
-            "probably sits outside the band window; widen the window or run "
-            "with w_rpa. doc: bse_w_exact.enforce_trs_pair_gauge")
-    C = 0.5 * (C + C.T)
-    m = C.shape[0]
-    cols = []
-    probes = np.conj(Psi.T)              # (m, mu): probes[:, j] = Psi^dag e_j
-    # Every probe's PRE-deflation norm, so the acceptance test below is
-    # relative to a scale the block itself supplies.
-    R_all = probes + C @ np.conj(probes)             # (m, mu)
-    n0_all = np.linalg.norm(R_all, axis=0)
-    probe_scale = float(n0_all.max()) if n0_all.size else 0.0
-    n_rej_max = 0.0
-    rel_rej_max = 0.0
-    for j in range(Psi.shape[0]):
-        r = R_all[:, j].copy()
-        for u in cols:
-            r = r - u * np.vdot(u, r)
-        n = float(np.linalg.norm(r))
-        if rank_criterion.probe_is_independent(
-                n, float(n0_all[j]), probe_scale):
-            cols.append(r / n)
-            if len(cols) == m:
-                break
-        else:
-            n_rej_max = max(n_rej_max, n)
-            rel_rej_max = max(rel_rej_max,
-                              n / max(float(n0_all[j]), probe_scale, 1e-300))
-    if len(cols) != m:
-        raise ValueError(
-            "GATE trs_gauge_canonical_basis_deficient: real-structure probes "
-            f"spanned {len(cols)}/{m} of {where}.  Largest REJECTED residual "
-            f"norm {n_rej_max:.6e} (relative {rel_rej_max:.3e}); probe scale "
-            f"{probe_scale:.6e}; relative floor "
-            f"{rank_criterion.PROBE_RTOL:.3e}.  The test is RELATIVE (see "
-            "common/rank_criterion.probe_is_independent), so this is a "
-            "statement about the block, not about the system size. "
-            "doc: bse_w_exact.enforce_trs_pair_gauge")
-    V = np.stack(cols, axis=1)
-    _refuse_unless_rotation_is_unitary(V, where=where, kind="real-structure")
-    out = Psi @ V                        # columns are real functions
-    for r in range(m):
-        col = out[:, r]
-        k = int(np.argmax(np.abs(col)))
-        if col[k].real < 0:
-            out[:, r] = -col
-    return out
-
-
-def _kramers_canonicalize_trim_block(Psi, R, *, where="a TRIM block"):
-    """Deterministic Kramers-canonical pairing at a spinor TRIM point.
-
-    ``Psi`` is (m, ns, mu), m EVEN.  ``phi_{2j+1} = Theta phi_{2j}``, with
-    phi_{2j} chosen from FIXED-ORDER coordinate probes projected into the
-    remaining subspace, canonical-phased — span-anchored, decomposition-free
-    (determinism contract; the previous argmax-pivot greedy realized GPU
-    input jitter as a different gauge per run).
-
-    THE ACCEPTANCE FLOOR IS RELATIVE, AND THAT IS THE FIX.  Until 2026-08-22
-    a probe was accepted on ``norm > 1e-6`` — an ABSOLUTE floor on a
-    coefficient vector whose scale is ``|psi|`` at ONE sample point, i.e.
-    falling like ``1/sqrt(N_mu)``.  That is a system-size-dependent refusal
-    wearing a numerical constant's clothes: it passes on a fixture and
-    refuses on the production deck.  MEASURED (register 2026-08-20): a
-    regenerated 4x4x4 LiF spinor WFN that passes the independent
-    density-symmetry audit (TRS=HOLDS, magnetization residual 1.42e-13, all
-    48/48 spatial operations at max residual 6.31e-12), has a clean 70-band
-    edge (1.406 meV) and clears the Theta-closure gate above, was refused
-    here with ``Kramers probes spanned 0/2 of a TRIM block`` — every
-    fixed-order projected probe discarded by that floor, and the message
-    named neither the k point, nor the band block, nor the rejected norm.
-
-    Both are repaired: the test routes through
-    ``common/rank_criterion.probe_is_independent`` (relative to the probe's
-    own norm and to the largest probe norm in the family), and ``where``
-    carries the k point and band block into the refusal.  The exact
-    Kramers/Theta gates above are UNCHANGED — this is a numerical-rank
-    decision, not a physics one, and nothing here bypasses a physics gate.
-    """
-    m = Psi.shape[0]
-    if m % 2:
-        raise ValueError(
-            "GATE trs_gauge_kramers_odd_block: a degenerate block at a TRIM "
-            f"point has ODD size {m} on a spinor deck — Kramers requires even "
-            "multiplicity, so either the degeneracy grouping tolerance split "
-            "a pair or the deck breaks TRS. doc: bse_w_exact.enforce_trs_pair_gauge")
-    F = Psi.reshape(m, -1).T                        # (ns*mu, m)
-    Th = np.stack([_theta(Psi[j:j + 1], R)[0] for j in range(m)]).reshape(m, -1).T
-    S, _, _, _ = np.linalg.lstsq(F, Th, rcond=None)
-    misclose = float(np.abs(Th - F @ S).max())
-    scale = float(np.abs(F).max())
-    if misclose > 1e-8 * max(scale, 1e-300):
-        raise ValueError(
-            "GATE trs_gauge_block_not_theta_closed: a degenerate TRIM block "
-            f"is not closed under Theta = i*sigma_y*K (residual {misclose:.3e} "
-            f"on scale {scale:.3e}); a Kramers partner probably sits outside "
-            "the band window. doc: bse_w_exact.enforce_trs_pair_gauge")
-    cols = []
-    L = F.shape[0]
-    # The probe family's own scale: every probe is one row of F, so the
-    # largest row norm is the natural reference and it tracks |psi| at the
-    # sample points rather than an absolute constant.
-    n0_all = np.linalg.norm(F, axis=1)
-    probe_scale = float(n0_all.max()) if n0_all.size else 0.0
-    n_rej_max = 0.0
-    rel_rej_max = 0.0
-    jprobe = 0
-    while len(cols) < m and jprobe < L:
-        j_here = jprobe
-        c1 = np.conj(F[jprobe, :])                  # probe e_j's coefficients
-        jprobe += 1
-        for u in cols:
-            c1 = c1 - u * np.vdot(u, c1)
-        n = float(np.linalg.norm(c1))
-        if not rank_criterion.probe_is_independent(
-                n, float(n0_all[j_here]), probe_scale):
-            n_rej_max = max(n_rej_max, n)
-            rel_rej_max = max(
-                rel_rej_max,
-                n / max(float(n0_all[j_here]), probe_scale, 1e-300))
-            continue
-        c1 = c1 / n
-        # canonical phase from the resulting FUNCTION's largest sample
-        f1 = F @ c1
-        a = f1[int(np.argmax(np.abs(f1)))]
-        c1 = c1 * (np.conj(a) / abs(a))
-        c2 = S @ np.conj(c1)
-        c2 = c2 - c1 * np.vdot(c1, c2)
-        c2 = c2 / np.linalg.norm(c2)
-        cols += [c1, c2]
-    if len(cols) != m:
-        raise ValueError(
-            "GATE trs_gauge_canonical_basis_deficient: Kramers probes "
-            f"spanned {len(cols)}/{m} of {where} after exhausting all {L} "
-            f"fixed-order coordinate probes.\n"
-            f"  largest REJECTED residual norm {n_rej_max:.6e} "
-            f"(relative {rel_rej_max:.3e} against the probe's own norm / "
-            f"the family scale {probe_scale:.6e}); relative floor "
-            f"{rank_criterion.PROBE_RTOL:.3e}.\n"
-            f"  This test is RELATIVE (common/rank_criterion."
-            f"probe_is_independent), so a small ABSOLUTE norm is not by "
-            f"itself a reason to be here: an absolute floor is a "
-            f"system-size-dependent refusal, and the one that used to live "
-            f"here (1e-6) discarded every probe on a VALID fully "
-            f"relativistic LiF WFN.\n"
-            f"  If this fires now, the block genuinely does not span: the "
-            f"Theta-closure gate above passed, so suspect a Kramers partner "
-            f"outside the band window or a degeneracy grouping tolerance "
-            f"that merged two blocks.\n"
-            "  doc: bse_w_exact.enforce_trs_pair_gauge, "
-            "docs/architecture/rank_truncation_policy.md §3")
-    V = np.stack(cols, axis=1)
-    _refuse_unless_rotation_is_unitary(V, where=where, kind="Kramers")
-    return np.tensordot(V.T, Psi, axes=(1, 0))
-
-
-def _theta(psi_k, R):
-    """Theta psi for one k-slot (nb, ns, mu): R on the spin axis, conj."""
-    return np.einsum("st,btm->bsm", R, np.conj(psi_k))
-
-
-def _trs_fix_band_array(psi, eps, grid, *, label):
-    """psi (nk, nb, ns, mu), eps (nk, nb) -> TRS/Kramers pair gauge on copies.
-
-    For every k-pair (k, -k) the -k states are REPLACED by ``Theta psi(k)``
-    (``Theta = i sigma_y K`` for spinors, plain K for scalars — any eigenbasis
-    of H(-k) may be, since the assembled W is invariant under unitary mixing
-    within the band window).  At TRIM points (k == -k) each degenerate block
-    is rotated to real functions (scalar) or to the Kramers-canonical pairing
-    (spinor).  Energies are symmetrized after an agreement check.
-
-    Note the sigma_y itself is INVISIBLE to the ladder operator: every
-    contraction it performs is a spin-singlet s-summed bilinear
-    ``sum_s conj(psi^s) phi^s``, and R real-orthogonal cancels there
-    identically — which is WHY the scalar derivation (w_ladder step 8)
-    carries over.  R is kept so the overwritten arrays are genuine H(-k)
-    eigenstates, not just operator-equivalent ones."""
-    nk = psi.shape[0]
-    ns = psi.shape[2]
-    from symmetry_maps import spinor_rotation_for_sym_row
-    R = spinor_rotation_for_sym_row(
-        np.eye(2)[None], 1, 1, nspinor=ns, R_cart=np.eye(3)[None])
-    psi = psi.copy()
-    eps = eps.copy()
-    idx = np.arange(nk).reshape(grid)
-    coords = np.stack(np.unravel_index(np.arange(nk), grid), axis=1)
-    neg = idx[tuple(((-coords) % np.array(grid)).T)]
-    de = float(np.abs(eps - eps[neg]).max())
-    if de > 1e-6:
-        raise ValueError(
-            f"GATE trs_gauge_energies_disagree: eps_{label}(k) vs "
-            f"eps_{label}(-k) differ by {de:.3e} Ry — the deck's k-grid is "
-            "not TRS-consistent, so the conj-pattern anti-resonant channel "
-            "has no exact gauge. doc: bse_w_exact.enforce_trs_pair_gauge")
-    eps = 0.5 * (eps + eps[neg])
-    for k in range(nk):
-        kn = int(neg[k])
-        if k < kn:
-            # Canonicalize the SOURCE slot first — span-anchored degenerate
-            # blocks + largest-element band phases — so the Theta-overwrite
-            # propagates a run-invariant gauge.  Upstream GPU nondeterminism
-            # realizes degenerate subspaces differently per run (registered
-            # defect: varying iteration counts, one spurious refusal); the
-            # canonical gauge depends only on the spans and the fixed
-            # conventions, so the same WFN yields the same output up to
-            # upstream jitter magnitude, and identical input is bit-identical.
-            e = eps[k]
-            b0 = 0
-            while b0 < e.size:
-                b1 = b0 + 1
-                while b1 < e.size and e[b1] - e[b1 - 1] < 1e-8:
-                    b1 += 1
-                if b1 - b0 > 1:
-                    blk = psi[k, b0:b1].reshape(b1 - b0, -1)
-                    psi[k, b0:b1] = _canonical_subspace_basis(blk).reshape(
-                        psi[k, b0:b1].shape)
-                else:
-                    flat = _canonical_phase(psi[k, b0].reshape(-1))
-                    psi[k, b0] = flat.reshape(psi[k, b0].shape)
-                b0 = b1
-            psi[kn] = _theta(psi[k], R)
-        elif k == kn:
-            e = eps[k]
-            b0 = 0
-            while b0 < e.size:
-                b1 = b0 + 1
-                while b1 < e.size and e[b1] - e[b1 - 1] < 1e-8:
-                    b1 += 1
-                # Name the k point and the band block in any refusal: the
-                # registered LiF failure reported "0/2 of a TRIM block" and
-                # an operator had no way to find which one.
-                _where = (f"the {label}-manifold TRIM block at k={k} "
-                          f"(grid index), bands [{b0}, {b1}) of "
-                          f"{int(e.size)}")
-                if ns == 1:
-                    blk = psi[k, b0:b1, 0, :].T      # (mu, m)
-                    psi[k, b0:b1, 0, :] = _realize_trim_block(
-                        blk, where=_where).T
-                else:
-                    psi[k, b0:b1] = _kramers_canonicalize_trim_block(
-                        psi[k, b0:b1], R, where=_where)
-                b0 = b1
-    return psi, eps
-
-
-def enforce_trs_pair_gauge(data, mesh_xy):
-    """Fix the Bloch gauge to ``psi(-k) = conj(psi(k))`` — the LADDER's need.
-
-    Why this exists: the ladder operator's anti-resonant channel is built by
-    the conj-pattern ``K^AA = conj(K^RR)`` on the SAME +q-rolled arrays (the
-    step-4 hybrid row, ``w_ladder`` derivation).  That identification of the
-    code's Y labels with the physical de-excitation pairs at ``-q`` is an
-    antiunitary TRS fold, and it is EXACT only in the gauge
-    ``psi(-k) = conj(psi(k))``.  The diagonalizer's gauge is arbitrary, so on
-    a raw deck the Y channel carries wrong-gauge content — invisible at q=0
-    (the two channels share one transition space there), invisible to per-q
-    hermiticity (``conj(K_d)`` is Hermitian in ANY gauge), invisible to the
-    RPA (the ring is a band-window-invariant dyad and D is real), and
-    measured as a 1.043e-03 violation of ``W(-q) = conj(W(q))`` by the
-    FIRST-PRINCIPLES dense ladder operator itself on the gnppm 2v2c fixture
-    (2026-08-16; the production number on the closure fixture was 3.579e-04,
-    claim 0215).  Fixing the gauge is a pure basis choice: every
-    gauge-invariant object (RPA W, hermiticity, band energies, densities) is
-    unchanged, which is why the RPA arm never needed it.
-
-    SPINORS are handled by the same machinery with ``Theta = i sigma_y K``
-    (Kramers pair gauge): the ladder operator's every contraction is a
-    spin-singlet s-summed bilinear ``sum_s conj(psi^s) phi^s``, in which the
-    real-orthogonal ``i sigma_y`` cancels IDENTICALLY — so the scalar step-8
-    derivation carries over unchanged once the pair gauge is enforced, and a
-    "drop the sigma_y" red twin is a NO-OP by the same theorem (sigma_y is
-    observable only in eigenstate validity, which the wholesale pair
-    overwrite makes moot).  TRIM points get the Kramers-canonical pairing
-    ``phi_{2j+1} = Theta phi_{2j}`` per degenerate block (even multiplicity
-    enforced).
-
-    Cost: one host pass over psi_c/psi_v (same class as the per-q host roll
-    in :func:`build_finite_q_data`); O(nk nb ns mu) + an eigh or Kramers
-    sweep per degenerate TRIM block.  Returns a shallow copy with psi/eps/M
-    slots replaced.
-    """
-    grid = (int(data["nkx"]), int(data["nky"]), int(data["nkz"]))
-    sh = make_bse_shardings(mesh_xy)
-    out = dict(data)
-    psi_c, eps_c = _trs_fix_band_array(
-        gather_to_host(data["psi_c_X"]), np.asarray(jax.device_get(data["eps_c"])),
-        grid, label="c")
-    psi_v, eps_v = _trs_fix_band_array(
-        gather_to_host(data["psi_v_X"]), np.asarray(jax.device_get(data["eps_v"])),
-        grid, label="v")
-    out["psi_c_X"] = device_put_process_local(psi_c, sh.psi_x)
-    out["psi_c_Y"] = device_put_process_local(psi_c, sh.psi_y)
-    out["psi_v_X"] = device_put_process_local(psi_v, sh.psi_x)
-    out["psi_v_Y"] = device_put_process_local(psi_v, sh.psi_y)
-    out["eps_c"] = device_put_process_local(eps_c, sh.eps)
-    out["eps_v"] = device_put_process_local(eps_v, sh.eps)
-    out["M"] = jax.lax.with_sharding_constraint(
-        compute_pair_amplitude(out["psi_c_X"], out["psi_v_X"]), sh.M)
-    return out
 
 
 def _symmetry_tables(input_file: str, *, wfn=None):
@@ -1473,7 +1073,7 @@ def main(argv=None) -> None:
         data = load_bse_data_from_restart_sharded(
             restart_file, n_val=n_val, n_cond=n_cond, mesh_xy=mesh_xy,
             input_file=args.input, inject_head=False,
-            load_v_full=(args.compare_wq or args.w_omega_chain), w_series="w_rpa")
+            load_v_qirr=(args.compare_wq or args.w_omega_chain), w_series="w_rpa")
 
     n_rmu = int(data["V_q0"].shape[0])
     nlog = int(data["n_rmu"])
@@ -1531,7 +1131,7 @@ def main(argv=None) -> None:
             qx, qy, qz = q
             with timing.section("w_exact.wq_build"):
                 W0 = gather_to_host(data["W_q"][:, :, qx, qy, qz])
-                Vq = gather_to_host(data["V_q_full"][:, :, qx, qy, qz])
+                Vq = gather_to_host(dq["V_q0"])
                 st["T"] = W0 - Vq
                 st["cols"], _ = _select_compare_cols(
                     st["T"], nlog, args.n_cols, args.seed)
@@ -1626,7 +1226,7 @@ def main(argv=None) -> None:
             qx, qy, qz = int(q[0]), int(q[1]), int(q[2])
             dq = build_finite_q_data(data, (qx, qy, qz), mesh_xy)
             W0q = gather_to_host(data["W_q"][:, :, qx, qy, qz])
-            Vq = gather_to_host(data["V_q_full"][:, :, qx, qy, qz])
+            Vq = gather_to_host(dq["V_q0"])
             Tq = W0q - Vq
             colsq, _ = _select_compare_cols(Tq, nlog, args.n_cols, args.seed)
             with timing.section("w_exact.chain_qfinite"):

@@ -15,7 +15,9 @@ namespace lorrax_ffi::fourier_plan {
 namespace {
 
 using lorrax_ffi::fourier_plan_common::FastDiv32;
+using lorrax_ffi::fourier_plan_common::RemapT2D;
 using lorrax_ffi::fourier_plan_common::make_fast_div32;
+using lorrax_ffi::fourier_plan_common::match_remap_t2d;
 
 struct FastDiv32Triple {
     FastDiv32 ax[3];
@@ -73,9 +75,9 @@ __device__ __forceinline__ void lrx_sincospi2(double dot, double* s_out, double*
 template <bool U32>
 __device__ __forceinline__ int64_t decode_axes(
     int64_t idx, const RemapShape& sh, const FastDiv32Triple& fd,
-    int64_t& src, int64_t& stride, bool& zero, int64_t& o0, int64_t& o1, int64_t& o2) {
+    int64_t& src, bool& zero, int64_t& o0, int64_t& o1, int64_t& o2) {
     (void)fd;
-    src = 0; stride = 1; zero = false; o0 = 0; o1 = 0; o2 = 0;
+    src = 0; zero = false; o0 = 0; o1 = 0; o2 = 0;
     if constexpr (U32) {
         uint32_t rem = static_cast<uint32_t>(idx);
 #pragma unroll
@@ -85,8 +87,7 @@ __device__ __forceinline__ int64_t decode_axes(
                 rem = fast_divmod32(rem, fd.ax[a], o);
                 const int64_t j = sh.map[a] ? int64_t(sh.map[a][o]) : int64_t(o);
                 zero |= (j < 0);
-                src += j * stride;
-                stride *= sh.in_ext[a];
+                src += j * sh.in_stride[a];
                 if (a == 2) o2 = int64_t(o); else if (a == 1) o1 = int64_t(o); else o0 = int64_t(o);
             }
         }
@@ -100,8 +101,7 @@ __device__ __forceinline__ int64_t decode_axes(
                 rem /= sh.out_ext[a];
                 const int64_t j = sh.map[a] ? int64_t(sh.map[a][o]) : o;
                 zero |= (j < 0);
-                src += j * stride;
-                stride *= sh.in_ext[a];
+                src += j * sh.in_stride[a];
                 if (a == 2) o2 = o; else if (a == 1) o1 = o; else o0 = o;
             }
         }
@@ -114,11 +114,47 @@ __global__ void remap(const cuDoubleComplex* __restrict__ in, cuDoubleComplex* _
                       RemapShape sh, FastDiv32Triple fd, int64_t total, double sr, double si) {
     const int64_t step = int64_t(gridDim.x) * blockDim.x;
     for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < total; i += step) {
-        int64_t src, stride, o0, o1, o2;
+        int64_t src, o0, o1, o2;
         bool zero;
-        const int64_t b = decode_axes<U32>(i, sh, fd, src, stride, zero, o0, o1, o2);
-        const cuDoubleComplex v = zero ? make_cuDoubleComplex(0.0, 0.0) : in[src + b * stride];
+        const int64_t b = decode_axes<U32>(i, sh, fd, src, zero, o0, o1, o2);
+        const cuDoubleComplex v = zero ? make_cuDoubleComplex(0.0, 0.0) : in[src + b * sh.in_vol];
         out[i] = apply_scale<UNIT_SCALE>(v, sr, si);
+    }
+}
+
+// Coalesced 16x16 SMEM-tiled 2D transpose + fused embed/restrict + scale:
+//   in (B', R_in, C_in) -> out (B', C_out, R_out)
+//   out[b, co, ro] = scale * in[b, map_r(ro), map_c(co)]  (0 if either < 0).
+template <bool UNIT_SCALE>
+__global__ void __launch_bounds__(256)
+remap_t2d(const cuDoubleComplex* __restrict__ in, cuDoubleComplex* __restrict__ out,
+          RemapT2D t2d, int64_t tiles_c, int64_t tiles_r, int64_t total_tiles,
+          double sr, double si) {
+    __shared__ cuDoubleComplex tile[16][17];
+    for (int64_t tidx = int64_t(blockIdx.x); tidx < total_tiles; tidx += int64_t(gridDim.x)) {
+        const int64_t tr = tidx % tiles_r;
+        const int64_t tmp = tidx / tiles_r;
+        const int64_t tc = tmp % tiles_c;
+        const int64_t b = tmp / tiles_c;
+        const int64_t ro0 = tr * 16;
+        const int64_t co0 = tc * 16;
+        const int64_t ro = ro0 + int64_t(threadIdx.y);
+        const int64_t co = co0 + int64_t(threadIdx.x);
+        if (ro < t2d.r_out && co < t2d.c_out) {
+            const int64_t ri = t2d.map_r ? int64_t(t2d.map_r[ro]) : ro;
+            const int64_t ci = t2d.map_c ? int64_t(t2d.map_c[co]) : co;
+            const cuDoubleComplex v = (ri < 0 || ci < 0)
+                ? make_cuDoubleComplex(0.0, 0.0)
+                : in[(b * t2d.r_in + ri) * t2d.c_in + ci];
+            tile[threadIdx.y][threadIdx.x] = apply_scale<UNIT_SCALE>(v, sr, si);
+        }
+        __syncthreads();
+        const int64_t co_w = co0 + int64_t(threadIdx.y);
+        const int64_t ro_w = ro0 + int64_t(threadIdx.x);
+        if (co_w < t2d.c_out && ro_w < t2d.r_out) {
+            out[(b * t2d.c_out + co_w) * t2d.r_out + ro_w] = tile[threadIdx.x][threadIdx.y];
+        }
+        __syncthreads();
     }
 }
 
@@ -147,11 +183,11 @@ __global__ void remap_phase_sep(const cuDoubleComplex* __restrict__ in, cuDouble
     for (int t = threadIdx.x; t < ntot; t += blockDim.x) {
         int o = t;
         const int32_t* pm_a = pa.pm[0];
-        double inv_a = pa.inv_n[0], kv_a = kv[0];
+        double inv_a = pa.inv_n[0], kv_a = kv[sh.k_ax[0]];
         if (t >= off2) {
-            o = t - off2; pm_a = pa.pm[2]; inv_a = pa.inv_n[2]; kv_a = kv[2];
+            o = t - off2; pm_a = pa.pm[2]; inv_a = pa.inv_n[2]; kv_a = kv[sh.k_ax[2]];
         } else if (t >= off1) {
-            o = t - off1; pm_a = pa.pm[1]; inv_a = pa.inv_n[1]; kv_a = kv[1];
+            o = t - off1; pm_a = pa.pm[1]; inv_a = pa.inv_n[1]; kv_a = kv[sh.k_ax[1]];
         }
         const int64_t ca = pm_a ? int64_t(pm_a[o]) : int64_t(o);
         const double dot = kv_a * (double(ca) * inv_a);
@@ -164,9 +200,9 @@ __global__ void remap_phase_sep(const cuDoubleComplex* __restrict__ in, cuDouble
     const int64_t base_b = k_idx * pa.k_stride;
     const int64_t step = int64_t(gridDim.x) * blockDim.x;
     for (int64_t li = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; li < per_k; li += step) {
-        int64_t src, stride, o0, o1, o2;
+        int64_t src, o0, o1, o2;
         bool zero;
-        const int64_t lb = decode_axes<U32>(li, sh, fd, src, stride, zero, o0, o1, o2);
+        const int64_t lb = decode_axes<U32>(li, sh, fd, src, zero, o0, o1, o2);
         if (zero) {
             out[base_i + li] = make_cuDoubleComplex(0.0, 0.0);
             continue;
@@ -180,7 +216,7 @@ __global__ void remap_phase_sep(const cuDoubleComplex* __restrict__ in, cuDouble
             const double2 p2 = ph_s[off2 + int(o2)];
             ph = make_double2(ph.x * p2.x - ph.y * p2.y, ph.x * p2.y + ph.y * p2.x);
         }
-        const cuDoubleComplex v = in[src + (base_b + lb) * stride];
+        const cuDoubleComplex v = in[src + (base_b + lb) * sh.in_vol];
         const cuDoubleComplex pv = make_cuDoubleComplex(v.x * ph.x - v.y * ph.y,
                                                         v.x * ph.y + v.y * ph.x);
         out[base_i + li] = apply_scale<UNIT_SCALE>(pv, sr, si);
@@ -193,9 +229,9 @@ __global__ void remap_phase(const cuDoubleComplex* __restrict__ in, cuDoubleComp
                             const double* __restrict__ kvecs, int64_t total, double sr, double si) {
     const int64_t step = int64_t(gridDim.x) * blockDim.x;
     for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < total; i += step) {
-        int64_t src, stride, o0, o1, o2;
+        int64_t src, o0, o1, o2;
         bool zero;
-        const int64_t b = decode_axes<U32>(i, sh, fd, src, stride, zero, o0, o1, o2);
+        const int64_t b = decode_axes<U32>(i, sh, fd, src, zero, o0, o1, o2);
         if (zero) {
             out[i] = make_cuDoubleComplex(0.0, 0.0);
             continue;
@@ -215,18 +251,18 @@ __global__ void remap_phase(const cuDoubleComplex* __restrict__ in, cuDoubleComp
         }
         const double* kv = kvecs + k_idx * sh.d;
         const int64_t c0 = pa.pm[0] ? int64_t(pa.pm[0][o0]) : o0;
-        double phi = kv[0] * (double(c0) * pa.inv_n[0]);
+        double phi = kv[sh.k_ax[0]] * (double(c0) * pa.inv_n[0]);
         if (sh.d > 1) {
             const int64_t c1 = pa.pm[1] ? int64_t(pa.pm[1][o1]) : o1;
-            phi += kv[1] * (double(c1) * pa.inv_n[1]);
+            phi += kv[sh.k_ax[1]] * (double(c1) * pa.inv_n[1]);
         }
         if (sh.d > 2) {
             const int64_t c2 = pa.pm[2] ? int64_t(pa.pm[2][o2]) : o2;
-            phi += kv[2] * (double(c2) * pa.inv_n[2]);
+            phi += kv[sh.k_ax[2]] * (double(c2) * pa.inv_n[2]);
         }
         double sp = 0.0, cp = 1.0;
         if (phi != 0.0) lrx_sincospi2(phi, &sp, &cp);
-        const cuDoubleComplex v = in[src + b * stride];
+        const cuDoubleComplex v = in[src + b * sh.in_vol];
         const cuDoubleComplex pv = make_cuDoubleComplex(v.x * cp - v.y * sp, v.x * sp + v.y * cp);
         out[i] = apply_scale<UNIT_SCALE>(pv, sr, si);
     }
@@ -257,14 +293,30 @@ void launch_remap(const void* in, void* out, const RemapShape& sh, double sr, do
     int64_t total = sh.batch;
     for (int a = 0; a < sh.d; ++a) total *= sh.out_ext[a];
     if (total == 0) return;
+    const bool unit = (sr == 1.0 && si == 0.0);
+    const auto* in_p = static_cast<const cuDoubleComplex*>(in);
+    auto* out_p = static_cast<cuDoubleComplex*>(out);
+    RemapT2D t2d{};
+    if (match_remap_t2d(sh, &t2d)) {
+        const int64_t tiles_c = (t2d.c_out + 15) / 16;
+        const int64_t tiles_r = (t2d.r_out + 15) / 16;
+        const int64_t total_tiles = t2d.batch * tiles_c * tiles_r;
+        int64_t blocks = total_tiles;
+        if (blocks > 65535LL * 64) blocks = 65535LL * 64;
+        const dim3 block(16u, 16u, 1u);
+        if (unit)
+            remap_t2d<true><<<unsigned(blocks), block, 0, stream>>>(
+                in_p, out_p, t2d, tiles_c, tiles_r, total_tiles, sr, si);
+        else
+            remap_t2d<false><<<unsigned(blocks), block, 0, stream>>>(
+                in_p, out_p, t2d, tiles_c, tiles_r, total_tiles, sr, si);
+        return;
+    }
     const int threads = 256;
     int64_t blocks = (total + threads - 1) / threads;
     if (blocks > 65535LL * 64) blocks = 65535LL * 64;
     bool u32 = false;
     const FastDiv32Triple fd = make_fast_div_triple(sh, total, u32);
-    const bool unit = (sr == 1.0 && si == 0.0);
-    const auto* in_p = static_cast<const cuDoubleComplex*>(in);
-    auto* out_p = static_cast<cuDoubleComplex*>(out);
     if (unit) {
         if (u32) remap<true, true><<<unsigned(blocks), threads, 0, stream>>>(in_p, out_p, sh, fd, total, sr, si);
         else     remap<true, false><<<unsigned(blocks), threads, 0, stream>>>(in_p, out_p, sh, fd, total, sr, si);

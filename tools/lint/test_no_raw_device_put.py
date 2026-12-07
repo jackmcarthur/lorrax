@@ -35,7 +35,6 @@ SANCTIONED_OWNERS = frozenset({
 #: sites outside the cleaned modules.  Counts may only shrink toward 0.
 _LEGACY_RATCHET: dict[str, int] = {
     "services/distrib_la/src/distrib_la/_result_check.py": 1,
-    "services/distrib_la/src/distrib_la/nonnegative.py": 1,
     "services/symmetry_maps/src/symmetry_maps/density_symmetry_check.py": 3,
     "services/symmetry_maps/src/symmetry_maps/maps.py": 1,
     "services/wfn_loader/src/wfn_loader/loader.py": 3,

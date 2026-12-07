@@ -813,13 +813,21 @@ def build_vnl_setup(
 
     # Determine q_max
     if q_max is None:
-        if hasattr(wfn, "ecutwfc"):
+        if getattr(wfn, "ecutwfc", None) is not None:
             q_max = float(np.sqrt(float(wfn.ecutwfc)))
         else:
             from psp.dft_operators import padded_gvectors
-            tab = padded_gvectors(wfn, k="full_bz")
+            k_spec = "ibz"
+            if sym is not None and getattr(sym, "parent_k_domain", "ibz") != "full_bz":
+                from symmetry_maps import star_wedge_rows
+                from wfn_loader import IBZRows
+                rows, _ = star_wedge_rows(sym)
+                n_red = int(getattr(wfn, "nkpts", rows.size))
+                if not (int(rows.size) == n_red and np.array_equal(rows, np.arange(n_red))):
+                    k_spec = IBZRows(tuple(int(r) for r in rows))
+            tab = padded_gvectors(wfn, k=k_spec)
             q_max = 0.0
-            for ik in range(sym.nk_tot):
+            for ik in range(int(tab.kvecs.shape[0])):
                 G_pad, g_mask = tab.at(ik)
                 kvec = np.asarray(tab.kvecs[ik], dtype=float)
                 K_cart = (G_pad.astype(float) + kvec[None, :]) @ B

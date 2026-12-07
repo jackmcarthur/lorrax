@@ -33,19 +33,48 @@ import json
 import os
 import subprocess
 
-# THE startup call (runtime module docstring), before any device is touched.
-from runtime import debug_print, initialize_communicator_stack
-RUNTIME = initialize_communicator_stack(print_fn=debug_print)
-
-import jax  # noqa: E402
-import numpy as np  # noqa: E402
-
-from common.band_degeneracy import DEFAULT_MODE, DEGENERACY_TOL_RY, MODES  # noqa: E402
-
-from .bse_densify import DENSIFIED_POSITION_PAIR_RULES  # noqa: E402
+from runtime import debug_print, initialize_communicator_stack, read_verbose_switches
 from common.log import get_logger
+from common.units import RYD_TO_EV
 
 log = get_logger(__name__)
+
+RUNTIME = None
+_DEPS_LOADED = False
+_DEFERRED_EXPORTS = frozenset({
+    "jax", "np", "DEFAULT_MODE", "DEGENERACY_TOL_RY", "MODES",
+    "DENSIFIED_POSITION_PAIR_RULES",
+})
+
+
+def _load_deps():
+    global _DEPS_LOADED
+    if _DEPS_LOADED:
+        return
+    import jax
+    import numpy as np
+    from common.band_degeneracy import DEFAULT_MODE, DEGENERACY_TOL_RY, MODES
+    from .bse_densify import DENSIFIED_POSITION_PAIR_RULES
+
+    _ns = locals()
+    for _k in _DEFERRED_EXPORTS:
+        globals().setdefault(_k, _ns[_k])
+    _DEPS_LOADED = True
+
+
+def _ensure_runtime():
+    global RUNTIME
+    if RUNTIME is None:
+        RUNTIME = initialize_communicator_stack(print_fn=debug_print)
+    _load_deps()
+    return RUNTIME
+
+
+def __getattr__(name: str):
+    if name in _DEFERRED_EXPORTS:
+        _load_deps()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _head():
@@ -60,6 +89,7 @@ def _head():
 
 def check_eigenvectors(eigenvectors_h5, d_alpha):
     """``max|P − stored| / max|stored|`` of ``P = exciton_dipole_projections(A, d_alpha)``."""
+    _load_deps()
     from .absorption_common import (exciton_dipole_projections, load_eigenvectors_h5,
                                     load_exciton_dipoles_h5)
     _, A, _ = load_eigenvectors_h5(eigenvectors_h5)
@@ -70,6 +100,8 @@ def check_eigenvectors(eigenvectors_h5, d_alpha):
 
 
 def main(argv=None):
+    raw_argv = None if argv is None else list(argv)
+    read_verbose_switches(raw_argv)
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("-i", "--input", required=True, help="the BSE run's deck (with kgrid_fine)")
     ap.add_argument("--n-val", type=int, required=True)
@@ -77,11 +109,11 @@ def main(argv=None):
     ap.add_argument("--n-occ", type=int, default=None)
     ap.add_argument("--dipole", required=True, help="the coarse WFN's dipole.h5 (as --dipole)")
     ap.add_argument("--eqp", default=None, help="eqp1.dat (as --eqp)")
-    ap.add_argument("--band-degeneracy", choices=MODES, default=DEFAULT_MODE)
-    ap.add_argument("--degeneracy-tol-ry", type=float, default=DEGENERACY_TOL_RY)
+    ap.add_argument("--band-degeneracy", choices=("strict", "snap", "off"), default="strict")
+    ap.add_argument("--degeneracy-tol-ry", type=float, default=1.0e-3 / RYD_TO_EV)
     ap.add_argument("--full-window", action="store_true",
                     help="also write v_window, r_window, e_dft_window")
-    ap.add_argument("--pair-rule", choices=DENSIFIED_POSITION_PAIR_RULES, default="mask")
+    ap.add_argument("--pair-rule", choices=("mask", "cut", "cv"), default="mask")
     ap.add_argument("--pair-gap-ev", type=float, default=0.05)
     ap.add_argument("--dipole-position-fix", action="store_true",
                     help="as bse_jax --dipole-position-fix (exact r of the fine QP states)")
@@ -89,7 +121,8 @@ def main(argv=None):
     ap.add_argument("--check-eigenvectors", default=None,
                     help="eigenvectors.h5 of the BSE run to re-contract")
     ap.add_argument("--check-key", default="d_alpha", choices=("d_alpha", "d_alpha_rq"))
-    args = ap.parse_args(argv)
+    args = ap.parse_args(raw_argv)
+    _ensure_runtime()
 
     from file_io.restart_bundle import _find_restart_file
     from .bse_io import load_bse_data_from_restart_sharded

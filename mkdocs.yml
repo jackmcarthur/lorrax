@@ -57,6 +57,7 @@ extra_javascript:
 
 nav:
   - Home: index.md
+  - Master index: master_index.md
   - Use:
       - Quickstart: quickstart.md
       - Installation:
@@ -133,6 +134,7 @@ nav:
       - Dense solves and GEMMs on P devices: architecture/dense_linear_algebra.md
       - Rank truncation: architecture/rank_truncation_policy.md
       - Symmetry register: architecture/symmetry_register.md
+      - Coulomb centroid refinement: architecture/coulomb_refinement.md
       - Charge zeta fit (route G): architecture/zeta_fit_mubatch.md
       - Face-psi zeta fitting: architecture/zeta_fit_face_psi_cct.md
       - Fractional chi0 response face: architecture/fractional_chi0_response_face.md

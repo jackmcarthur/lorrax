@@ -76,7 +76,12 @@ import numpy as np
 
 from common import Meta
 from common.log import get_logger, message
-from common.wfn_transforms import load_kpoint_fftbox
+from common.wfn_transforms import (
+    CompactSphereTransform,
+    active_sphere_transform,
+    compact_sphere_context,
+    load_kpoint_fftbox,
+)
 from wfn_loader import WfnLoader                                    # noqa: E402
 from psp.dft_operators import setup_H_k_from_kvec
 from psp.h_dft import make_apply_H
@@ -107,10 +112,23 @@ def _gather_box_at_G(box: jax.Array, G_int: jax.Array) -> jax.Array:
     return box[..., ix, iy, iz]
 
 
+def _box_to_real_ortho(box: jax.Array, *, ctx_tx: CompactSphereTransform | None = None) -> jax.Array:
+    """Ortho IFFT of a G-box to real space; prunes via ``ctx_tx`` when active and c128."""
+    grid = tuple(int(v) for v in box.shape[-3:])
+    if box.dtype == jnp.complex128:
+        if ctx_tx is not None and not ctx_tx.is_full:
+            return ctx_tx.plan_to_rbox(norm='ortho')(ctx_tx.extract_compact_from_box(box))
+        from common.fourier_plan import LocalFourierPlan
+        return LocalFourierPlan(grid, (-3, -2, -1), sign=+1, norm='ortho')(box)
+    return local_ifftn3(box, axes=(-3, -2, -1), norm='ortho')
+
+
 def build_sternheimer_source_preQ(
     U_box_k: jax.Array,
     Gkminq_int: jax.Array,
     V_pert_real: jax.Array,
+    *,
+    sphere_tx: CompactSphereTransform | None = None,
 ) -> jax.Array:
     """V_pert(r)·u_{v,k_s}(r) gathered on the (k-q) G-sphere — BEFORE Q-projection.
 
@@ -118,8 +136,20 @@ def build_sternheimer_source_preQ(
     Q_{k-q} with a Q that varies with q (needed when unfreezing the
     projector for ∂χ/∂q — see ``chi_col_contrib_at_kvec_traced``).
     """
-    u_r = local_ifftn3(U_box_k, axes=(-3, -2, -1), norm='ortho')
+    grid = tuple(int(v) for v in U_box_k.shape[-3:])
+    ctx_tx = sphere_tx if sphere_tx is not None else active_sphere_transform(grid)
+    u_r = _box_to_real_ortho(U_box_k, ctx_tx=ctx_tx)
     Vu_r = V_pert_real[None, None, :, :, :] * u_r
+    if Vu_r.dtype == jnp.complex128:
+        out_tx = (ctx_tx if ctx_tx is not None
+                  else CompactSphereTransform.from_gvecs(
+                      Gkminq_int[:, 0], Gkminq_int[:, 1], Gkminq_int[:, 2], grid))
+        if out_tx is not None and not out_tx.is_full:
+            Vu_c = out_tx.plan_to_gsphere(norm='ortho')(Vu_r)
+            return out_tx.gather_gvecs(Vu_c, Gkminq_int[:, 0], Gkminq_int[:, 1], Gkminq_int[:, 2])
+        from common.fourier_plan import LocalFourierPlan
+        Vu_box = LocalFourierPlan(grid, (-3, -2, -1), sign=-1, norm='ortho')(Vu_r)
+        return _gather_box_at_G(Vu_box, Gkminq_int)
     Vu_box = local_fftn3(Vu_r, axes=(-3, -2, -1), norm='ortho')
     return _gather_box_at_G(Vu_box, Gkminq_int)
 
@@ -129,6 +159,8 @@ def build_sternheimer_source(
     Gkminq_int: jax.Array,         # (ngk_p, 3)
     V_pert_real: jax.Array,        # (nx, ny, nz) complex
     Q_kminq,
+    *,
+    sphere_tx: CompactSphereTransform | None = None,
 ) -> jax.Array:
     """Build  b_v = Q_{k-q} · V_pert(r) · u_{v,k}  on the (k-q) G-sphere.
 
@@ -156,13 +188,8 @@ def build_sternheimer_source(
     -------
     b : (nv, nspinor, ngk_p) complex — in range(Q_{k-q}).
     """
-    # Ortho IFFT maps the G-box to the cell-periodic part u_{v,k}(r).
-    u_r = local_ifftn3(U_box_k, axes=(-3, -2, -1), norm='ortho')
-    # Multiply by V_pert(r) elementwise.
-    Vu_r = V_pert_real[None, None, :, :, :] * u_r
-    # Back to G-box, then gather on the (k-q) sphere.
-    Vu_box = local_fftn3(Vu_r, axes=(-3, -2, -1), norm='ortho')
-    Vu_G = _gather_box_at_G(Vu_box, Gkminq_int)
+    Vu_G = build_sternheimer_source_preQ(
+        U_box_k, Gkminq_int, V_pert_real, sphere_tx=sphere_tx)
     return Q_kminq(Vu_G)
 
 
@@ -172,6 +199,8 @@ def accumulate_chi_density(
     Gkminq_int: jax.Array,         # (ngk_p, 3)
     fft_grid,
     phase_unwrap: jax.Array | None = None,  # (nx, ny, nz) e^{-i G_wrap·r}; default 1
+    *,
+    sphere_tx: CompactSphereTransform | None = None,
 ) -> jax.Array:
     """Return the (nx,ny,nz) real-space contribution  Σ_v u_{v,k}(r) ·
     conj(δu^{q,\\mathrm{naive}}_{v,k}(r))  for the χ_{G'0}(q,0) induced density.
@@ -182,15 +211,34 @@ def accumulate_chi_density(
     naive Bloch momentum — putting its Fourier content into the correct G-slot
     of the chi column.
     """
-    u_r = local_ifftn3(U_box_k, axes=(-3, -2, -1), norm='ortho')
+    grid = tuple(int(v) for v in fft_grid)
+    nx, ny, nz = grid
+    ctx_tx = sphere_tx if sphere_tx is not None else active_sphere_transform(grid)
+    u_r = _box_to_real_ortho(U_box_k, ctx_tx=ctx_tx)
     nv, nspinor, _ = delta_u_G.shape
-    nx, ny, nz = fft_grid
-    ix = jnp.mod(Gkminq_int[:, 0], nx)
-    iy = jnp.mod(Gkminq_int[:, 1], ny)
-    iz = jnp.mod(Gkminq_int[:, 2], nz)
-    du_box = jnp.zeros((nv, nspinor, nx, ny, nz), dtype=delta_u_G.dtype)
-    du_box = du_box.at[:, :, ix, iy, iz].set(delta_u_G)
-    du_wrap_r = local_ifftn3(du_box, axes=(-3, -2, -1), norm='ortho')
+    if delta_u_G.dtype == jnp.complex128:
+        du_tx = (ctx_tx if ctx_tx is not None
+                 else CompactSphereTransform.from_gvecs(
+                     Gkminq_int[:, 0], Gkminq_int[:, 1], Gkminq_int[:, 2], grid))
+        if du_tx is not None and not du_tx.is_full:
+            du_c = du_tx.scatter_gvecs(
+                delta_u_G, Gkminq_int[:, 0], Gkminq_int[:, 1], Gkminq_int[:, 2])
+            du_wrap_r = du_tx.plan_to_rbox(norm='ortho')(du_c)
+        else:
+            from common.fourier_plan import LocalFourierPlan
+            ix = jnp.mod(Gkminq_int[:, 0], nx)
+            iy = jnp.mod(Gkminq_int[:, 1], ny)
+            iz = jnp.mod(Gkminq_int[:, 2], nz)
+            du_box = jnp.zeros((nv, nspinor, nx, ny, nz), dtype=delta_u_G.dtype)
+            du_box = du_box.at[:, :, ix, iy, iz].add(delta_u_G)
+            du_wrap_r = LocalFourierPlan(grid, (-3, -2, -1), sign=+1, norm='ortho')(du_box)
+    else:
+        ix = jnp.mod(Gkminq_int[:, 0], nx)
+        iy = jnp.mod(Gkminq_int[:, 1], ny)
+        iz = jnp.mod(Gkminq_int[:, 2], nz)
+        du_box = jnp.zeros((nv, nspinor, nx, ny, nz), dtype=delta_u_G.dtype)
+        du_box = du_box.at[:, :, ix, iy, iz].add(delta_u_G)
+        du_wrap_r = local_ifftn3(du_box, axes=(-3, -2, -1), norm='ortho')
     # Gauge conversion wrapped → naive.
     if phase_unwrap is not None:
         du_naive_r = phase_unwrap[None, None, :, :, :] * du_wrap_r
@@ -202,8 +250,21 @@ def accumulate_chi_density(
 def project_density_to_Gsphere(
     delta_n_r: jax.Array,          # (nx, ny, nz) complex
     G_out_int: jax.Array,          # (ng_out, 3) int32 — target G' list
+    *,
+    sphere_tx: CompactSphereTransform | None = None,
 ) -> jax.Array:
     """FFT δn(r) and gather at target G' indices.  Ortho FFT."""
+    grid = tuple(int(v) for v in delta_n_r.shape[-3:])
+    if delta_n_r.dtype == jnp.complex128:
+        out_tx = (sphere_tx if sphere_tx is not None
+                  else CompactSphereTransform.from_gvecs(
+                      G_out_int[:, 0], G_out_int[:, 1], G_out_int[:, 2], grid))
+        if out_tx is not None and not out_tx.is_full:
+            cbox = out_tx.plan_to_gsphere(norm='ortho')(delta_n_r)
+            return out_tx.gather_gvecs(cbox[None], G_out_int[:, 0], G_out_int[:, 1], G_out_int[:, 2])[0]
+        from common.fourier_plan import LocalFourierPlan
+        box = LocalFourierPlan(grid, (-3, -2, -1), sign=-1, norm='ortho')(delta_n_r)
+        return _gather_box_at_G(box[None], G_out_int)[0]
     box = local_fftn3(delta_n_r, axes=(-3, -2, -1), norm='ortho')
     return _gather_box_at_G(box[None], G_out_int)[0]
 
@@ -1083,6 +1144,8 @@ def run_sternheimer(
     Gz_full       = jnp.stack([H_cache[ik][0].Gz     for ik in range(nk_full)], axis=0)
     Gk_int_full   = jnp.stack([H_cache[ik][1]        for ik in range(nk_full)], axis=0)
     kvec_kmq_full = jnp.asarray(kpts_all, dtype=jnp.float64)
+    sphere_tx_all = CompactSphereTransform.from_gvecs(
+        Gx_full, Gy_full, Gz_full, fft_grid_static, mask=mask_full)
 
     # ψ on FFT box (donatable through the chi pipeline).
     U_box_full    = psi_box_full[:, :n_occ]                              # (nk, nv, ns, nx, ny, nz)
@@ -1206,19 +1269,20 @@ def run_sternheimer(
         qvec_j = jnp.asarray(qvec, dtype=jnp.float64)
 
         t_q = time.perf_counter()
-        if with_derivatives:
-            chi_col, dchi_col = _chi_at_q_jit(
-                qvec_j, kminq_idx_j, Gprime_j, with_derivs=True)
-            chi_col.block_until_ready()
-            dchi_col.block_until_ready()
-            chi_col_np = np.asarray(chi_col)
-            dchi_col_np = np.asarray(dchi_col)
-        else:
-            chi_col = _chi_at_q_jit(
-                qvec_j, kminq_idx_j, Gprime_j, with_derivs=False)
-            chi_col.block_until_ready()
-            chi_col_np = np.asarray(chi_col)
-            dchi_col_np = None
+        with compact_sphere_context(sphere_tx_all):
+            if with_derivatives:
+                chi_col, dchi_col = _chi_at_q_jit(
+                    qvec_j, kminq_idx_j, Gprime_j, with_derivs=True)
+                chi_col.block_until_ready()
+                dchi_col.block_until_ready()
+                chi_col_np = np.asarray(chi_col)
+                dchi_col_np = np.asarray(dchi_col)
+            else:
+                chi_col = _chi_at_q_jit(
+                    qvec_j, kminq_idx_j, Gprime_j, with_derivs=False)
+                chi_col.block_until_ready()
+                chi_col_np = np.asarray(chi_col)
+                dchi_col_np = None
         # ── Sanity print ──
         if verbose:
             dt = time.perf_counter() - t_q
@@ -1279,13 +1343,14 @@ def run_sternheimer(
             )
 
         t_S = time.perf_counter()
-        S_per_k = _s_at_q0_jit(
-            kvec_k_stack, Gk_int_full, mask_full,
-            Gx_full, Gy_full, Gz_full,
-            U_kmq_G_full, eps_v_stack_S, precond_stack_S,
-            V_scf, vnl_E_super_jnp, alpha_pv_j, bdot,
-            U_extra_G_full, eps_extra_full,
-        )
+        with compact_sphere_context(sphere_tx_all):
+            S_per_k = _s_at_q0_jit(
+                kvec_k_stack, Gk_int_full, mask_full,
+                Gx_full, Gy_full, Gz_full,
+                U_kmq_G_full, eps_v_stack_S, precond_stack_S,
+                V_scf, vnl_E_super_jnp, alpha_pv_j, bdot,
+                U_extra_G_full, eps_extra_full,
+            )
         S_per_k.block_until_ready()
         S_hess_crys = prefactor_st_val * np.asarray(jnp.sum(S_per_k, axis=0))
         # ── Canonicalise to the Cartesian q²-coefficient ──────────────────

@@ -53,6 +53,65 @@ _PRODUCER_TOKEN = object()
 HALL_SOURCE_NONE = "none: sigma_H = 0 (no static_gauge_hall_file)"
 
 
+@dataclass(frozen=True)
+class _ParentCurrentFace:
+    """Compact parent-k diagonal current carrier for ``fermi_dirac_current_drude``.
+
+    Holds ``j^A = psi^dagger alpha_A psi`` strictly on irreducible parent k
+    (``n_parent``) without unfolding to the full Brillouin zone, while
+    supporting band/k-mask scaling (``face * live[:, None, :]``) used by
+    ``gw.response_bank`` before contracting the ``q = 0`` Drude sum.
+    """
+
+    face: jax.Array            # left: (n_parent, 3, mu_packed, nb); right: (n_parent, nb, 3, mu_packed)
+    plan: object               # CentroidKUnfoldPlan
+    basis: object              # PackedCentroidBasis | None
+    layout: PhotonBasisLayout
+    side: str                  # "left" | "right"
+    mask: jax.Array | None = None  # optional (nk_full, nb) band/k weight mask
+
+    @property
+    def ndim(self) -> int:
+        return 3
+
+    @property
+    def dtype(self):
+        return self.face.dtype
+
+    @property
+    def shape(self) -> tuple[int, int, int]:
+        nk = int(self.plan.n_full)
+        packed = int(self.layout.packed_extent)
+        if self.side == "left":
+            return (nk, packed, int(self.face.shape[3]))
+        return (nk, int(self.face.shape[1]), packed)
+
+    def _apply_mask(self, other) -> "_ParentCurrentFace":
+        arr = jnp.asarray(other)
+        nk = int(self.plan.n_full)
+        nb = int(self.face.shape[3] if self.side == "left" else self.face.shape[1])
+        if arr.ndim == 0:
+            m = jnp.broadcast_to(arr, (nk, nb))
+        elif self.side == "left" and arr.ndim == 3 and arr.shape == (nk, 1, nb):
+            m = arr[:, 0, :]
+        elif self.side == "right" and arr.ndim == 3 and arr.shape == (nk, nb, 1):
+            m = arr[:, :, 0]
+        else:
+            raise ValueError(
+                "GATE photon_contact_current: parent current carrier mask must "
+                f"broadcast over centroid axis; got {tuple(arr.shape)} for {self.side}")
+        combined = m if self.mask is None else self.mask * m
+        return _ParentCurrentFace(
+            face=self.face, plan=self.plan, basis=self.basis,
+            layout=self.layout, side=self.side, mask=combined)
+
+    def __mul__(self, other) -> "_ParentCurrentFace":
+        return self._apply_mask(other)
+
+    def __rmul__(self, other) -> "_ParentCurrentFace":
+        return self._apply_mask(other)
+
+
 def fermi_dirac_current_drude(current_faces, occupation_state, *,
                               state_capacity, cell_volume, kweights, mesh_xy):
     r"""Return centroid-resolved D from the bank's diagonal current densities.
@@ -64,10 +123,13 @@ def fermi_dirac_current_drude(current_faces, occupation_state, *,
 
     Parameters
     ----------
-    current_faces : tuple of jax.Array
+    current_faces : tuple of jax.Array or _ParentCurrentFace
         Diagonal transition densities at the same endpoints as the stream:
         ``[k,mu,band]`` at ``P(None,'x','y')`` and ``[k,band,nu]`` at
-        ``P(None,'x','y')``. Only linear-size carriers redistribute.
+        ``P(None,'x','y')``, or the parent-k carriers issued by
+        :func:`photon_diagonal_current_faces` (contracted directly on
+        ``N_kir`` parents and rotated by operation class without unfolding
+        ``j^A`` to the full BZ).
     occupation_state : OccupationState
         The bank's FD occupations and smearing width in Ry.
     state_capacity : float
@@ -96,7 +158,188 @@ def fermi_dirac_current_drude(current_faces, occupation_state, *,
             or np.any(weights < 0) or not np.isclose(weights.sum(), 1, rtol=0, atol=1e-12)):
         raise ValueError("GATE photon_contact_state: invalid FD scale, volume or k weights")
     weight = (capacity / volume) * jnp.asarray(weights)[:, None] * f * (1-f) / width
+    if isinstance(left, _ParentCurrentFace) or isinstance(right, _ParentCurrentFace):
+        if (not isinstance(left, _ParentCurrentFace)
+                or not isinstance(right, _ParentCurrentFace)
+                or left.side != "left" or right.side != "right"
+                or left.plan is not right.plan or left.layout != right.layout):
+            raise ValueError("GATE photon_contact_current: mismatched parent current carriers")
+        if left.mask is not None:
+            weight = weight * left.mask
+        if right.mask is not None:
+            weight = weight * jnp.conj(right.mask)
+        return _drude_from_parent_faces(left, right, weight, mesh_xy)
     return _drude_contract(mesh_xy)(left, right, weight)
+
+
+def _drude_from_parent_faces(left: _ParentCurrentFace, right: _ParentCurrentFace,
+                             weight: jax.Array, mesh_xy: Mesh) -> jax.Array:
+    """Contract ``q = 0`` TT Drude matrix directly on irreducible parents + op classes."""
+    from gw.photon_layout import pack_photon_response_tiles
+
+    plan = left.plan
+    irr = np.asarray(plan.irr_idx, dtype=np.int32)
+    sym_rows = np.asarray(plan.sym_idx, dtype=np.int32)
+    n_parent = int(plan.n_parent)
+    n_sym_spatial = int(plan.n_sym_spatial)
+    ops, class_of_row = np.unique(sym_rows, return_inverse=True)
+    ops = ops.astype(np.int32)
+    class_of_row = class_of_row.astype(np.int32)
+    n_cls = int(ops.size)
+    anti = (ops >= n_sym_spatial)
+    local_perm = np.asarray(plan.centroid_local_perm, dtype=np.int32)[ops]
+    if np.any(local_perm < 0):
+        raise ValueError(
+            "fermi_dirac_current_drude: selected operation row has no centroid action.")
+    R_ops = np.asarray(
+        plan.sym.cartesian_action(ops, axial=False, time_odd=True),
+        dtype=np.float64)                                      # (C, 3, 3)
+
+    counts = np.zeros((n_cls, n_parent), dtype=np.float64)
+    np.add.at(counts, (class_of_row, irr), 1.0)
+    parent_rep_row = np.zeros(n_parent, dtype=np.int32)
+    parent_used = np.zeros(n_parent, dtype=bool)
+    for p in range(n_parent):
+        hits = np.flatnonzero(irr == p)
+        if hits.size:
+            parent_rep_row[p] = int(hits[0])
+            parent_used[p] = True
+    rep_row_of_k = parent_rep_row[irr]
+
+    # Group parents by identical per-class multiplicity signature so each group
+    # flushes through the C operations once (typically 1..7 distinct star types).
+    groups: dict[tuple[int, ...], list[int]] = {}
+    for p in range(n_parent):
+        sig = tuple(int(v) for v in counts[:, p])
+        groups.setdefault(sig, []).append(p)
+    p_order = np.empty(n_parent, dtype=np.int32)
+    is_group_end = np.zeros(n_parent, dtype=bool)
+    flush_counts = np.zeros((n_parent, n_cls), dtype=np.float64)
+    pos = 0
+    for members in groups.values():
+        for p in members:
+            p_order[pos] = p
+            pos += 1
+        is_group_end[pos - 1] = True
+        flush_counts[pos - 1] = counts[:, members[0]]
+
+    rep_sh = NamedSharding(mesh_xy, P())
+    stage = lambda a: device_put_process_local(np.ascontiguousarray(a), rep_sh)
+    D_tt = _drude_parent_contract(mesh_xy)(
+        left.face, right.face, weight,
+        stage(irr), stage(class_of_row), stage(anti),
+        stage(local_perm), stage(R_ops),
+        stage(parent_rep_row), stage(parent_used), stage(rep_row_of_k),
+        stage(p_order), stage(is_group_end), stage(flush_counts),
+    )                                                          # (9, mu_packed, mu_packed)
+    if left.basis is not None:
+        D_tt = left.basis.unpack_operator(D_tt, spec=P(None, "x", "y"))
+    tiles = {
+        (A + 1, B + 1): D_tt[A * 3 + B : A * 3 + B + 1]
+        for A in range(3) for B in range(3)
+    }
+    return pack_photon_response_tiles(tiles, 1, left.layout, mesh_xy)[0]
+
+
+@lru_cache(maxsize=8)
+def _drude_parent_contract(mesh_xy):
+    """Contract TT Drude ``(9, mu, nu)`` at ``P(None,'x','y')`` from parent-k current faces.
+
+    For star-invariant real weights (every physical FD occupation table),
+    runs exactly ``N_kir`` parent GEMMs and applies the polar Cartesian
+    rotation + shard-local centroid pullback once per distinct star group.
+    Non-star-invariant or complex weights fall back cleanly to a class scan
+    that still never unfolds ``j^A`` to the full BZ.
+    """
+    from jax import shard_map
+
+    def _body(j_L, j_R, weight, irr, class_of_row, anti, local_perm, R_ops,
+              parent_rep_row, parent_used, rep_row_of_k,
+              p_order, is_group_end, flush_counts):
+        # j_L: (n_parent, 3, mu_x, nb), j_R: (n_parent, nb, 3, mu_y), weight: (nk_full, nb)
+        n_parent = j_L.shape[0]
+        n_cls = R_ops.shape[0]
+        mu_x = j_L.shape[2]
+        mu_y = j_R.shape[3]
+        x0 = jax.lax.axis_index("x") * mu_x
+        y0 = jax.lax.axis_index("y") * mu_y
+        perm_x = jax.lax.dynamic_slice_in_dim(local_perm, x0, mu_x, axis=1)  # (C, mu_x)
+        perm_y = jax.lax.dynamic_slice_in_dim(local_perm, y0, mu_y, axis=1)  # (C, mu_y)
+        out_dtype = jnp.result_type(j_L.dtype, j_R.dtype, weight.dtype, jnp.complex128)
+        zero_mat = jnp.zeros((3, 3, mu_x, mu_y), dtype=out_dtype)
+
+        def _apply_class_ops(M_cur, cnt_vec):
+            def _add_op(acc, item):
+                cnt_c, is_anti, px, py, Rc = item
+                M_op = jnp.where(is_anti, jnp.conj(M_cur), M_cur)
+                M_perm = jnp.take(jnp.take(M_op, px, axis=2), py, axis=3)
+                rot = jnp.einsum("Aa,Bb,abmv->ABmv", Rc, Rc, M_perm)
+                return acc + cnt_c * rot, None
+            acc_delta, _ = jax.lax.scan(
+                _add_op, zero_mat, (cnt_vec, anti, perm_x, perm_y, R_ops), unroll=1)
+            return acc_delta
+
+        def _star_invariant_branch(_):
+            w_par = jnp.where(parent_used[:, None], jnp.real(weight[parent_rep_row]), 0.0)
+
+            def _step(carry, item):
+                D_acc, M_cur = carry
+                p, flush_now, cnt_vec = item
+                M_cur = M_cur + jnp.einsum(
+                    "amn,n,nbv->abmv", j_L[p], w_par[p], j_R[p].conj())
+
+                def _do_flush(args):
+                    d_in, m_in = args
+                    return d_in + _apply_class_ops(m_in, cnt_vec), zero_mat
+
+                D_acc, M_cur = jax.lax.cond(
+                    flush_now, _do_flush, lambda args: args, (D_acc, M_cur))
+                return (D_acc, M_cur), None
+
+            (D_out, _), _ = jax.lax.scan(
+                _step, (zero_mat, zero_mat),
+                (p_order, is_group_end, flush_counts), unroll=1)
+            return D_out
+
+        def _general_branch(_):
+            w_eff = jnp.where(anti[class_of_row][:, None], jnp.conj(weight), weight)
+            W_cp = jnp.zeros(
+                (n_cls, n_parent, weight.shape[1]), dtype=out_dtype
+            ).at[class_of_row, irr].add(w_eff)
+
+            def _cls_step(D_acc, item):
+                W_c, is_anti, px, py, Rc = item
+
+                def _par_step(M_c, p_idx):
+                    return M_c + jnp.einsum(
+                        "amn,n,nbv->abmv", j_L[p_idx], W_c[p_idx], j_R[p_idx].conj()), None
+
+                M_c, _ = jax.lax.scan(
+                    _par_step, zero_mat, jnp.arange(n_parent, dtype=jnp.int32), unroll=1)
+                M_op = jnp.where(is_anti, jnp.conj(M_c), M_c)
+                M_perm = jnp.take(jnp.take(M_op, px, axis=2), py, axis=3)
+                rot = jnp.einsum("Aa,Bb,abmv->ABmv", Rc, Rc, M_perm)
+                return D_acc + rot, None
+
+            D_out, _ = jax.lax.scan(
+                _cls_step, zero_mat, (W_cp, anti, perm_x, perm_y, R_ops), unroll=1)
+            return D_out
+
+        tol = 1e-13 * (1.0 + jnp.abs(weight))
+        is_star_inv = (
+            jnp.all(jnp.abs(weight - weight[rep_row_of_k]) <= tol)
+            & jnp.all(jnp.abs(jnp.imag(weight)) <= tol)
+        )
+        D_tt = jax.lax.cond(is_star_inv, _star_invariant_branch, _general_branch, None)
+        return D_tt.reshape(9, mu_x, mu_y)
+
+    in_specs = (
+        P(None, None, "x", None), P(None, None, None, "y"), P(),
+        P(), P(), P(), P(), P(), P(), P(), P(), P(), P(), P(),
+    )
+    return jax.jit(shard_map(
+        _body, mesh=mesh_xy, in_specs=in_specs,
+        out_specs=P(None, "x", "y"), check_vma=False))
 
 
 @lru_cache(maxsize=8)
@@ -114,17 +357,15 @@ def _drude_contract(mesh_xy):
 
 
 def photon_diagonal_current_faces(vertex, *, mesh_xy, layout, wfn_layout="face"):
-    """Contract psi-dagger J psi at each centroid of the stream endpoints, at full k.
+    """Contract psi-dagger J psi at each centroid of the stream endpoints.
 
     ``vertex`` is ``prepare_photon_carriers``'s endpoints.  The current
     density ``j^A = psi^dagger alpha_A psi`` is formed on the current
-    family's raw parents and transported to full k as the polar time-odd
-    vector it is: the typed action's centroid pullback with
-    ``SymMaps.cartesian_action`` in place of the spin action and no Bloch
-    phase (``symmetry_maps.unfold_wavefunction_local``); no psi face is
-    unfolded.  Returned in the canonical ``layout``: ``[k, mu, band]`` and
-    ``[k, band, nu]``; the charge channel and internal padding are exactly
-    zero, so their outer product has TT support only.
+    family's raw parents.  When a k-unfold plan is present, the compact
+    parent-k carriers are returned directly (no full-BZ unfold of ``j^A``)
+    for exact parent-k + operation-class contraction in
+    :func:`fermi_dirac_current_drude`.  Without a plan, the canonical packed
+    ``[k, mu, band]`` and ``[k, band, nu]`` arrays are returned directly.
     """
     from common.wfn_layout import psi_specs
     from gw.photon_layout import pack_photon_faces
@@ -132,19 +373,17 @@ def photon_diagonal_current_faces(vertex, *, mesh_xy, layout, wfn_layout="face")
     families = vertex.families
     plan = families.plans[1]
     nmu_spec, mun_spec = psi_specs(wfn_layout)
-    tables = ()
+    currents = _current_density_program(mesh_xy, mun_spec, nmu_spec)
+    left, right = currents(vertex.mun[1], vertex.nmu[1])
+    basis = families.bases[1] if families.bases is not None else None
     if plan is not None:
-        rows = np.asarray(plan.sym_idx)
-        tables = (np.asarray(plan.irr_idx), rows, np.asarray(plan.k_parent_frac),
-                  np.asarray(plan.centroid_local_perm),
-                  np.zeros(np.shape(plan.L_table), np.float64),
-                  np.asarray(plan.sym.cartesian_action(rows, axial=False, time_odd=True),
-                             dtype=np.complex128))
-    currents = _current_density_program(mesh_xy, mun_spec, nmu_spec, len(tables),
-                                        None if plan is None else int(plan.n_sym_spatial))
-    left, right = currents(vertex.mun[1], vertex.nmu[1], *tables)
-    if families.bases is not None:
-        basis = families.bases[1]
+        return (
+            _ParentCurrentFace(face=left, plan=plan, basis=basis,
+                               layout=layout, side="left"),
+            _ParentCurrentFace(face=right, plan=plan, basis=basis,
+                               layout=layout, side="right"),
+        )
+    if basis is not None:
         left = basis.unpack_axis(left, 2, spec=mun_spec)
         right = basis.unpack_axis(right, 3, spec=nmu_spec)
     def zero(face, axis, spec):
@@ -161,8 +400,8 @@ def photon_diagonal_current_faces(vertex, *, mesh_xy, layout, wfn_layout="face")
 
 
 @lru_cache(maxsize=8)
-def _current_density_program(mesh_xy, mun_spec, nmu_spec, n_tables, n_sym_spatial):
-    """psi^dagger alpha_A psi on both endpoint faces, unfolded to full k: one program per layout.
+def _current_density_program(mesh_xy, mun_spec, nmu_spec):
+    """psi^dagger alpha_A psi on both parent endpoint faces: one program per layout.
 
     The contact is built at every SC map; a program built per call was
     traced and lowered again each map.
@@ -171,29 +410,16 @@ def _current_density_program(mesh_xy, mun_spec, nmu_spec, n_tables, n_sym_spatia
     from common.gamma_matrices import gamma_apply, gamma_perm_phase
     from jax import shard_map
     from gw.photon_layout import TRANSVERSE
-    from symmetry_maps import unfold_wavefunction_local
 
     def density(face, spin_axis):
         return jnp.stack([jnp.sum(jnp.conj(face) * gamma_apply(
             face, *gamma_perm_phase(A), axis=spin_axis), axis=spin_axis)
             for A in TRANSVERSE], axis=spin_axis)
 
-    def to_full_k(value, spin_axis, mu_axis, mesh_axis, *tables):
-        if not tables:
-            return value
-        irr, sym, kfrac, perm, wraps, mix = tables
-        return unfold_wavefunction_local(
-            value, irr_idx=irr, sym_idx=sym, k_irr_frac=kfrac, local_perm=perm,
-            L_table=wraps, spin_action_full=mix, n_sym_spatial=n_sym_spatial,
-            spin_axis=spin_axis, mu_axis=mu_axis, mesh_axis=mesh_axis)
-
-    table_specs = (P(),) * n_tables
-
-    @partial(shard_map, mesh=mesh_xy, in_specs=(mun_spec, nmu_spec) + table_specs,
+    @partial(shard_map, mesh=mesh_xy, in_specs=(mun_spec, nmu_spec),
              out_specs=(mun_spec, nmu_spec), check_vma=False)
-    def currents(mun, nmu, *tables):
-        return (to_full_k(density(mun, 1), 1, 2, "x", *tables),
-                to_full_k(density(nmu, 2), 2, 3, "y", *tables))
+    def currents(mun, nmu):
+        return density(mun, 1), density(nmu, 2)
     return jax.jit(currents)
 
 

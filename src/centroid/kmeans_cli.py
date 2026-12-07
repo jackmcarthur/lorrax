@@ -154,59 +154,93 @@ if __name__ == "__main__":
     refuse_bad_argv(build_parser())
 
 
-# THE startup call (runtime module docstring): env defaults, fail-fast
-# hook, jax.distributed, GPU-or-CPU resolution, the run's clique-warmed
-# ('x','y') mesh, compile cache, rank-0 report.  MUST precede any import
-# that pulls in jax, so JAX_ENABLE_X64 etc. take effect.  This driver's
-# mesh POLICY stays in ``centroid.distribution.build_mesh`` (latency
-# floor); when that policy shards, ``resolve_mesh`` hands it
-# back this same startup mesh, not a second one.
 from runtime import (
     debug_print,
     debug_print_enabled,
     initialize_communicator_stack,
 )
-RUNTIME = initialize_communicator_stack(print_fn=debug_print)
 
 import gc
 import os
 import time
 import warnings
 
-import jax
-import numpy as np
-
-from wfn_loader import WfnLoader                                    # noqa: E402
 from common import timing
-from common.collectives import process_rank
 from common.log import get_logger, message, record
 from runtime.run_session import RunSession
 
-from . import distribution as dist
-from . import kmeans_isdf as _kmeans_isdf
-from .kmeans_isdf import (
-    BOHR_TO_ANG,
-    _decide_init_method,
-    _warn_dense_grid_regime,
-    weighted_kmeans_jax,
-    snap_centroids_to_grid,
-    ensure_unique_centroids,
-    _restore_orbit_pool,
-)
-from .production_output import (
-    KMEANS_STAGES,
-    below_count_rule,
-    centroid_budget,
-    count_rule_lines,
-    format_centroid_header,
-    kmeans_results_lines,
-    kmeans_settings_rows,
-    pool_rank_warning,
-    prune_band_ranges,
-    resolve_sigma_ncond,
-    sketch_pruning_label,
-    validate_mode_policy,
-)
+# Historical progress messages are forensic detail: DEBUG, in the rank log
+# under LORRAX_DEBUG_PRINT.  The few facts a run's reader wants are INFO.
+log = get_logger(__name__)
+
+RUNTIME = None
+_DEPS_LOADED = False
+_DEFERRED_EXPORTS = frozenset({
+    "jax", "np", "WfnLoader", "process_rank", "dist", "_kmeans_isdf",
+    "BOHR_TO_ANG", "_decide_init_method", "_warn_dense_grid_regime",
+    "weighted_kmeans_jax", "snap_centroids_to_grid", "ensure_unique_centroids",
+    "_restore_orbit_pool", "KMEANS_STAGES", "below_count_rule",
+    "centroid_budget", "count_rule_lines", "format_centroid_header",
+    "kmeans_results_lines", "kmeans_settings_rows", "pool_rank_warning",
+    "prune_band_ranges", "resolve_sigma_ncond", "sketch_pruning_label",
+    "validate_mode_policy", "symmetry_maps",
+})
+
+
+def _load_deps():
+    global _DEPS_LOADED
+    if _DEPS_LOADED:
+        return
+    import jax
+    import numpy as np
+    import symmetry_maps
+    from wfn_loader import WfnLoader
+    from common.collectives import process_rank
+    from . import distribution as dist
+    from . import kmeans_isdf as _kmeans_isdf
+    from .kmeans_isdf import (
+        BOHR_TO_ANG,
+        _decide_init_method,
+        _warn_dense_grid_regime,
+        weighted_kmeans_jax,
+        snap_centroids_to_grid,
+        ensure_unique_centroids,
+        _restore_orbit_pool,
+    )
+    from .production_output import (
+        KMEANS_STAGES,
+        below_count_rule,
+        centroid_budget,
+        count_rule_lines,
+        format_centroid_header,
+        kmeans_results_lines,
+        kmeans_settings_rows,
+        pool_rank_warning,
+        prune_band_ranges,
+        resolve_sigma_ncond,
+        sketch_pruning_label,
+        validate_mode_policy,
+    )
+
+    _ns = locals()
+    for _k in _DEFERRED_EXPORTS:
+        globals().setdefault(_k, _ns[_k])
+    _DEPS_LOADED = True
+
+
+def _ensure_runtime():
+    global RUNTIME
+    if RUNTIME is None:
+        RUNTIME = initialize_communicator_stack(print_fn=debug_print)
+    _load_deps()
+    return RUNTIME
+
+
+def __getattr__(name: str):
+    if name in _DEFERRED_EXPORTS:
+        _load_deps()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _release_lloyd_before_prune(*arrays) -> None:
@@ -217,6 +251,7 @@ def _release_lloyd_before_prune(*arrays) -> None:
     already copied the centroid coordinates and candidate indices to the host.
     Make that lifecycle boundary explicit and report BFC's measured effect.
     """
+    _load_deps()
     def _bytes_in_use():
         used_values = []
         for device in jax.local_devices():
@@ -250,15 +285,6 @@ def _release_lloyd_before_prune(*arrays) -> None:
         )
     log.debug("Released completed Lloyd/preparation device state before prune "
               f"WFN transfer{memory_note}")
-
-
-# Reachable through the one service-path bootstrap above; gated by
-# tests/test_service_path_bootstrap.py.
-import symmetry_maps                                            # noqa: E402
-
-# Historical progress messages are forensic detail: DEBUG, in the rank log
-# under LORRAX_DEBUG_PRINT.  The few facts a run's reader wants are INFO.
-log = get_logger(__name__)
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -365,6 +391,7 @@ def _resolve_symmetry(args, wfn):
     """
     if args.no_symmetries:
         return None, None, None, 1, False
+    _load_deps()
     from symmetry_maps import recover_atomic_space_group
     R, Rinv, tau = recover_atomic_space_group(
         np.asarray(wfn.avec), np.asarray(wfn.atom_crys),
@@ -420,6 +447,7 @@ def _count_rule(args, wfn, densities=None):
     two window densities; without them it is the band-count form."""
     if args.density_mode == "current":
         return None
+    _load_deps()
     from .count_rule import count_rule_for_windows
     resolve_sigma_ncond(args, wfn, log.debug)
     left, right, _ = prune_band_ranges(args, *_resolve_sigma_window(args, wfn))
@@ -438,6 +466,7 @@ def _count_rule(args, wfn, densities=None):
 def _window_densities(args, wfn, sym, dist_mesh, out) -> None:
     """Fill ``out`` with the densities of the two pair-density windows when
     the k-means weight was built on other windows (the density start)."""
+    _load_deps()
     from .sampling_metric import build_feature_metric_diagonal
     left, right, _ = prune_band_ranges(args, *_resolve_sigma_window(args, wfn))
     _, pair = build_feature_metric_diagonal(
@@ -447,7 +476,7 @@ def _window_densities(args, wfn, sym, dist_mesh, out) -> None:
 
 
 def _resolve_weight(args, wfn, sym, R, tau, dist_mesh=None, windows=None,
-                    densities=None, density_windows=None):
+                    densities=None, density_windows=None, psi_stash=None):
     """Build the feature-row norm used by both k-means and pruning.
 
     The cheap stage uses ``sqrt(diag(G))`` for the exact left/right windows
@@ -466,6 +495,7 @@ def _resolve_weight(args, wfn, sym, R, tau, dist_mesh=None, windows=None,
     carries the Σ conduction window (deck ``ncond``) as well as every
     occupied band, so the c×c' pairs Σ reads are weighted too.
     """
+    _load_deps()
     n_val, n_cond = _resolve_sigma_window(args, wfn)
     resolve_sigma_ncond(args, wfn, log.info)
     left_range, right_range, range_label = prune_band_ranges(
@@ -483,13 +513,17 @@ def _resolve_weight(args, wfn, sym, R, tau, dist_mesh=None, windows=None,
     keep = densities is not None and mode == "charge"
     metric_kw = {}
     fallback_densities = False
-    if density_windows is not None and keep:
+    if (density_windows is not None and keep) or (psi_stash is not None and mode == "charge"):
         import inspect
-        if "density_windows" in inspect.signature(build_feature_metric_diagonal).parameters:
-            metric_kw["density_windows"] = density_windows
-        else:
-            keep = False
-            fallback_densities = True
+        sig_params = inspect.signature(build_feature_metric_diagonal).parameters
+        if density_windows is not None and keep:
+            if "density_windows" in sig_params:
+                metric_kw["density_windows"] = density_windows
+            else:
+                keep = False
+                fallback_densities = True
+        if psi_stash is not None and mode == "charge" and "retain_psi_out" in sig_params:
+            metric_kw["retain_psi_out"] = psi_stash
     metric_diagonal = build_feature_metric_diagonal(
         wfn, sym, left_range, right_range, gamma_mode=mode,
         dist_mesh=dist_mesh,
@@ -531,6 +565,7 @@ def _snap_and_unfold(centroids_frac, lattice, weight, orbit_aware,
 
     Returns ``(indices (n, 3) int64, fractional (n, 3), n_unique, orbit_id)``.
     """
+    _load_deps()
     if orbit_aware:
         indices, orbit_id = symmetry_maps.unfold_orbits_on_lattice(
             symmetry_maps.snap_representatives_to_lattice(
@@ -577,6 +612,7 @@ def _prune(args, wfn, sym, mesh, cand_idx, orbit_id, n_unique, N_c):
     ``(indices, rank, unpicked)``, the last the largest never-picked residual
     over the floor (at most 1: the pool is spent).
     """
+    _load_deps()
     from .sampling_metric import full_k_quadrature_weights
     from .sketch_select import prune_candidates_by_sketch
 
@@ -658,6 +694,7 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
     caller.  ``stages`` (the driver's
     ``common.preprocessing_output.StageSequence``) opens the main log's
     ``[i/N]`` stages; the last stays open for the caller's file write."""
+    _load_deps()
     from types import SimpleNamespace
     from common.preprocessing_output import stage_row
     keep_weight = bool(args.plot) if keep_weight is None else bool(keep_weight)
@@ -707,18 +744,21 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
         stages.total = _stage_total(args)
 
     # The weight, and from the same sweep the densities of the two
-    # pair-density windows, which the count rule reads.
+    # pair-density windows, which the count rule reads (and sharded psi stash for --refine coulomb).
     densities = {} if args.density_mode == "scalar" else None
+    psi_stash = {} if (refine and args.density_mode == "scalar") else None
     with timing.section("setup.weight"):
         if density_start:
             occupied = ((0, int(n_val)), (0, int(n_val)))
             prune_left, prune_right, _ = prune_band_ranges(args, n_val, n_cond)
             weight, weight_label, weight_band_ranges = _resolve_weight(
                 args, wfn, sym, R, tau, dist_mesh=mesh, windows=occupied,
-                densities=densities, density_windows=(prune_left, prune_right))
+                densities=densities, density_windows=(prune_left, prune_right),
+                psi_stash=psi_stash)
         else:
             weight, weight_label, weight_band_ranges = _resolve_weight(
-                args, wfn, sym, R, tau, dist_mesh=mesh, densities=densities)
+                args, wfn, sym, R, tau, dist_mesh=mesh, densities=densities,
+                psi_stash=psi_stash)
     counted = _count_rule(args, wfn, densities)
 
     auto = args.n_centroids == AUTO_COUNT
@@ -893,10 +933,16 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
             stages.begin(stages.total, "Coulomb refinement", name="centroid.refine")
             left, right, _ = prune_band_ranges(args, n_val, n_cond)
             with timing.section("refine"):
+                import inspect
+                ctx_kw = ({"preloaded_psi": psi_stash}
+                          if (psi_stash is not None and "preloaded_psi" in inspect.signature(prepare_refine_context).parameters)
+                          else {})
                 refine_ctx = prepare_refine_context(
                     args, wfn, sym, fft_grid, group=(Rinv, tau),
                     windows=(left, right), deck=getattr(args, "sigma_deck", None),
-                    mesh=mesh, log=log)
+                    mesh=mesh, log=log, **ctx_kw)
+                if psi_stash is not None:
+                    psi_stash.clear()
             best = None
             for i in range(len(candidates)):
                 rows_in = centroid_indices if i == 0 else candidates[i][0]
@@ -947,6 +993,9 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
                     n_unique = int(np.asarray(centroid_indices).shape[0])
                     centroids_snapped = centroid_indices / np.asarray(lattice, dtype=float)
     finally:
+        if psi_stash is not None:
+            psi_stash.clear()
+            psi_stash = None
         if refine_ctx is not None:
             refine_ctx.release()
             refine_ctx = None
@@ -970,6 +1019,7 @@ def _place_density_start(args, n_points, avec_ang, weight, mesh, mesh_axis, fft_
                          prepared_init_method: str | None = None):
     """The density start at ``n_points``: weighted k-means on the occupied-density weight, snap and unfold, no
     pool and no prune; ``(rows (n, 3) on fft_grid, n_unique)``, as the first placement of :func:`select_points`."""
+    _load_deps()
     target = int(np.ceil(n_points / n_sym)) if orbit_aware else int(n_points)
     target = min(max(target, 1), n_rtot)
     init_method, _ = _decide_init_method(int(n_points), n_rtot)
@@ -994,6 +1044,7 @@ def orbit_kmeans_points(wfn_path, n_points: int, *, fit_window, seed: int = 0):
     (``((l0, l1), (r0, r1))`` bands), with the ISDF bundle's settings
     (the crystal's symmetries, the default over-sampling and prune).  Every
     rank must enter; the result is the same on every rank."""
+    _load_deps()
     (l0, l1), (r0, r1) = fit_window
     args = build_parser().parse_args([
         str(int(n_points)), "--seed",
@@ -1025,6 +1076,7 @@ def _out_suffix(args) -> str:
 
 def main():
     args = build_parser().parse_args()
+    _ensure_runtime()
     validate_mode_policy(args)
     # The report carries the SAME suffix as the table it describes.  A charge
     # and a current selection are routinely run in one directory (the deck
@@ -1046,6 +1098,7 @@ def main():
 
 def _select_and_report(args, run, stages):
     """Select, write the centroid table, and close ``kmeans<suffix>.out``."""
+    _load_deps()
     # (the compile cache was armed at import, by step 7 of
     # initialize_communicator_stack)
     report = run.report

@@ -116,60 +116,124 @@ from __future__ import annotations
 import os
 import threading
 import time
-from functools import partial
+from functools import lru_cache, partial, wraps
 
-# THE startup call (runtime module docstring): env defaults, SLURM-aware
-# ``jax.distributed.initialize``, CPU fallback, the run's clique-warmed
-# square ('x','y') mesh, compile cache, rank-0 report.  Must run
-# BEFORE this module's own ``import jax`` and any ``jax.devices()`` /
-# mesh creation so a multi-node srun yields the full global device set,
-# and before ``import numpy``: importing runtime is what sets
-# OPENBLAS_THREAD_TIMEOUT, which OpenBLAS reads in the constructor that
-# runs with numpy (runtime.tune_blas_threading; enforced by
-# tests/test_runtime_blas_env.py).
-# This driver names ``--px/--py``; ``create_mesh_xy_from_flags(px, py)`` in
-# main() hands back this startup mesh when they are omitted (the default
-# since 2026-08-27) and refuses any explicit shape that is not it, so the
-# mesh every NamedSharding embeds is the one the report above describes.
 from runtime import debug_print, initialize_communicator_stack
 
-import numpy as np                                                  # noqa: E402
-
-RUNTIME = initialize_communicator_stack(print_fn=debug_print)
-
-import jax
-import jax.numpy as jnp
-from jax import lax
-from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
-
-from common.band_degeneracy import DEFAULT_MODE, DEGENERACY_TOL_RY, MODES
 from common.log import get_logger, message, record
-from common.preprocessing_output import (ScientificProductionReport,
-                                         StageSequence, stage_row)
 from common.provenance import lorrax_version, provenance_header
-from common.report_blocks import Setting
-from common.scientific_output import abs_path, band_range, policy
 from runtime.run_session import RunSession
-from .bse_davidson_helpers import payload_w_r
-from .bse_stack_matvec import maybe_real_w_r
-from .bse_head import head_shifted_eps_c
 from .bse_deck import (DeckError, Key, check_fine_grid_keys, deck_params, deck_source,
                        eqp_file, read_settings, refuse_retired_keys,
                        refuse_retired_solver, spin_kernel)
 from .bse_deck import _FALSE as _DECK_FALSE
-from .bse_io import (load_bse_data_from_restart_sharded, decimate_W_q_to_subgrid, w_pair_embedding, resolve_w_head_densify, PAD_EPS_GUARD_RY)
-from file_io.restart_bundle import (_find_restart_file)
-from .bse_ring_comm import create_mesh_xy_from_flags, make_bse_shardings
 
 log = get_logger(__name__)
 _LOGGER = log     # the module logger, where a ``log`` parameter or local shadows it
-from .bse_preconditioner import compute_pair_amplitude
-from .exchange_path import (exchange_tiles, exchange_tile_momentum, path_routes)
-from .bse_window import (apply_eqp_to_bse_window,
-                         require_valence_pad_guard)
-from . import vq_interp
-from .report_lines import (exciton_band_results_lines, galerkin_rows,
-                           locality_rows, path_node_lines)
+
+RUNTIME = None
+_DEPS_LOADED = False
+_DEFERRED_EXPORTS = frozenset({
+    "np", "jax", "jnp", "lax", "Mesh", "NamedSharding", "P",
+    "DEFAULT_MODE", "DEGENERACY_TOL_RY", "MODES",
+    "ScientificProductionReport", "StageSequence", "stage_row",
+    "Setting", "abs_path", "band_range", "policy",
+    "payload_w_r", "maybe_real_w_r", "head_shifted_eps_c",
+    "load_bse_data_from_restart_sharded", "decimate_W_q_to_subgrid",
+    "w_pair_embedding", "resolve_w_head_densify", "PAD_EPS_GUARD_RY",
+    "_find_restart_file", "create_mesh_xy_from_flags", "make_bse_shardings",
+    "compute_pair_amplitude", "exchange_tiles", "exchange_tile_momentum",
+    "path_routes", "apply_eqp_to_bse_window", "require_valence_pad_guard",
+    "vq_interp", "exciton_band_results_lines", "galerkin_rows",
+    "locality_rows", "path_node_lines",
+    "device_put_process_local", "eigh_local", "_mesh_key",
+})
+
+
+def _load_deps():
+    global _DEPS_LOADED
+    if _DEPS_LOADED:
+        return
+    import numpy as np
+    import jax
+    import jax.numpy as jnp
+    from jax import lax
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from common.band_degeneracy import DEFAULT_MODE, DEGENERACY_TOL_RY, MODES
+    from common.collectives import device_put_process_local
+    from common.preprocessing_output import (ScientificProductionReport,
+                                             StageSequence, stage_row)
+    from common.report_blocks import Setting
+    from common.scientific_output import abs_path, band_range, policy
+    from distrib_la import eigh_local, mesh_key as _mesh_key
+    from file_io.restart_bundle import _find_restart_file
+    from .bse_davidson_helpers import payload_w_r
+    from .bse_stack_matvec import maybe_real_w_r
+    from .bse_head import head_shifted_eps_c
+    from .bse_io import (load_bse_data_from_restart_sharded, decimate_W_q_to_subgrid,
+                         w_pair_embedding, resolve_w_head_densify, PAD_EPS_GUARD_RY)
+    from .bse_ring_comm import create_mesh_xy_from_flags, make_bse_shardings
+    from .bse_preconditioner import compute_pair_amplitude
+    from .exchange_path import (exchange_tiles, exchange_tile_momentum, path_routes)
+    from .bse_window import (apply_eqp_to_bse_window, require_valence_pad_guard)
+    from . import vq_interp
+    from .report_lines import (exciton_band_results_lines, galerkin_rows,
+                               locality_rows, path_node_lines)
+
+    _ns = locals()
+    for _k in _DEFERRED_EXPORTS:
+        globals().setdefault(_k, _ns[_k])
+    _DEPS_LOADED = True
+
+
+def _ensure_runtime():
+    global RUNTIME
+    if RUNTIME is None:
+        RUNTIME = initialize_communicator_stack(print_fn=debug_print)
+    _load_deps()
+    return RUNTIME
+
+
+def _lazy_jit(*jit_args, **jit_kwargs):
+    """Defer ``jax.jit`` decoration until first call so import stays JAX-free."""
+    def _decorate(fn):
+        def _compile():
+            _load_deps()
+            compiled = _wrapped._compiled
+            if compiled is None:
+                compiled = jax.jit(fn, *jit_args, **jit_kwargs)
+                _wrapped._compiled = compiled
+            return compiled
+
+        @wraps(fn)
+        def _wrapped(*args, **kwargs):
+            return _compile()(*args, **kwargs)
+
+        _wrapped._compiled = None
+        _wrapped.lower = lambda *a, **kw: _compile().lower(*a, **kw)
+        _wrapped.trace = lambda *a, **kw: _compile().trace(*a, **kw)
+        _wrapped.clear_cache = lambda: (
+            _wrapped._compiled.clear_cache() if _wrapped._compiled is not None else None
+        )
+        return _wrapped
+    return _decorate
+
+
+def _open_session(report_path, timers):
+    _ensure_runtime()
+    return RunSession(
+        RUNTIME, "exciton_bands", ScientificProductionReport, report_path,
+        stages=lambda: _exciton_stage_rows(timers),
+        driver="exb", purpose="exciton bandstructure")
+
+
+def __getattr__(name: str):
+    if name == "EXB_KEYS":
+        return _exb_keys()
+    if name in _DEFERRED_EXPORTS:
+        _load_deps()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 RY2EV = 13.6056980659
 # PAD_EPS_GUARD_RY is imported, not defined: it belongs at the loader seam
@@ -287,9 +351,6 @@ def _gather_host(x):
     return gather_to_host(x)
 
 
-from common.collectives import device_put_process_local
-from distrib_la import eigh_local, mesh_key as _mesh_key
-
 _EXB_KERNELS: dict = {}
 
 #: Maximum periodic fractional Q step ``||wrap(Q_i - Q_{prev})||_2`` allowed
@@ -354,6 +415,7 @@ def _get_pyplot():
 
 def _periodic_dq_norm(q_curr, q_prev) -> float:
     """Periodic Euclidean distance ``||wrap(q_curr - q_prev)||_2`` in crystal coords."""
+    _load_deps()
     dq = np.asarray(q_curr, dtype=np.float64) - np.asarray(q_prev, dtype=np.float64)
     dq -= np.rint(dq)
     return float(np.linalg.norm(dq))
@@ -361,6 +423,7 @@ def _periodic_dq_norm(q_curr, q_prev) -> float:
 
 def _q_row_payload_kernel(mesh_xy: Mesh, has_head: bool, has_partner: bool):
     """Fused, cached per-Q slice + pair-amplitude kernel (replaces 5–8 jits/Q)."""
+    _load_deps()
     key = ("q_row_payload", _mesh_key(mesh_xy), bool(has_head), bool(has_partner))
     if key in _EXB_KERNELS:
         return _EXB_KERNELS[key]
@@ -394,6 +457,7 @@ def _ongrid_q_torus_map(Qpath: np.ndarray, nkx: int, nky: int, nkz: int,
     Entry ``torus_idx[iQ, ik]`` is the flat C-order index of ``(k_ik + Q_iQ) mod 1``
     on ``(nkx, nky, nkz)``, matching LORRAX's periodic Bloch convention.
     """
+    _load_deps()
     q_arr = np.asarray(Qpath, dtype=np.float64)
     grid = np.array([int(nkx), int(nky), int(nkz)], dtype=np.int64)
     nk = int(grid[0] * grid[1] * grid[2])
@@ -422,6 +486,7 @@ def _ongrid_q_torus_map(Qpath: np.ndarray, nkx: int, nky: int, nkz: int,
 
 def _ongrid_q_stack_program(mesh_xy: Mesh, full_bse: bool):
     """Cached sharded torus-permutation program for exact on-grid ``Q+k`` stacks."""
+    _load_deps()
     key = ("ongrid_q_stacks", _mesh_key(mesh_xy), bool(full_bse))
     fn = _EXB_KERNELS.get(key)
     if fn is not None:
@@ -454,6 +519,7 @@ def _build_ongrid_q_stacks(data: dict, torus_idx: np.ndarray, mesh_xy: Mesh,
     """Exact on-grid ``(psi_cQ_X, psi_cQ_Y, eps_cQ, partner)`` by permuting
     resident restart wavefunctions and energies along ``torus_idx`` (zero
     htransform Galerkin solve, zero host round-trip)."""
+    _load_deps()
     idx_dev = device_put_process_local(
         np.asarray(torus_idx, dtype=np.int32), NamedSharding(mesh_xy, P()))
     fn = _ongrid_q_stack_program(mesh_xy, full_bse)
@@ -469,14 +535,50 @@ def _build_ongrid_q_stacks(data: dict, torus_idx: np.ndarray, mesh_xy: Mesh,
     return cX, cY, ec, partner
 
 
+def _prepare_qpath_star_dedup(Qpath, data, sym, *, kgrid_bse, w_coarse_grid, log):
+    """Resolve exchange-tile grid and run early Q-star dedup before Stage 2."""
+    _load_deps()
+    V_ongrid = data.get("V_q_full")
+    kgrid_vq = kgrid_bse
+    vq_src = "the bundle grid"
+    if V_ongrid is None and data.get("V_q_irr") is not None:
+        V_ongrid = data["V_q_irr"]
+    if V_ongrid is None and data.get("V_q_coarse") is not None:
+        V_ongrid = data["V_q_coarse"]
+        kgrid_vq = np.asarray(data["V_q_coarse_grid"], dtype=np.int64)
+        vq_src = "the COARSE restart grid (kgrid_fine densification)"
+    dedup_kgrids = [kgrid_bse, kgrid_vq]
+    if w_coarse_grid is not None:
+        wcg = tuple(int(s) for s in w_coarse_grid.split(","))
+        if len(wcg) == 3:
+            dedup_kgrids.append(np.asarray(wcg, dtype=np.int64))
+    q_star_u, q_star_inv = dedup_star_qpath(Qpath, sym=sym, kgrids=tuple(dedup_kgrids))
+    Qpath_u = Qpath[q_star_u]
+    nQ_path, nQ_u = int(Qpath.shape[0]), int(Qpath_u.shape[0])
+    if nQ_u < nQ_path:
+        log(f"  [star-dedup] Q-path reduced {nQ_path} -> {nQ_u} "
+            "inequivalent Q before Stage 2 (htransform), Stage 3 (V_Q), and Stage 5 (Davidson)")
+    return (Qpath_u, nQ_u, q_star_u, q_star_inv, V_ongrid, kgrid_vq, vq_src,
+            tuple(dedup_kgrids))
+
+
+def _expand_solver_stability(solver, q_star_inv, nQ_u: int, nQ_path: int) -> None:
+    """Expand per-unique-Q full-BSE stability records back to the full Q path."""
+    if nQ_u < nQ_path and getattr(solver, "stability", None):
+        st = list(solver.stability)
+        solver.stability[:] = [st[int(q_star_inv[j])] for j in range(nQ_path)] + st[nQ_u:]
+
+
 def _ongrid_bypass_stacks(
     args, wfn, data, Qpath, x_path, node_idx, node_labels, *,
     mesh_xy, nkx, nky, nkz, n_val, n_cond, nv_pad, nc_pad, n_rmu,
     centroids_path, keep_idx, t_setup0, tick, stage_row, stages, log,
+    Qpath_full=None,
 ):
     """Exact on-grid ``Q+k`` bypass when every ``k + Q mod 1`` lands on
     ``(nkx, nky, nkz)`` within ``1e-8`` fractional units, else ``None``.
     """
+    _load_deps()
     need_w_coarse_meta = (
         args.w_coarse_grid is not None
         and tuple(int(x) for x in args.w_coarse_grid.split(",")) != (nkx, nky, nkz)
@@ -486,11 +588,13 @@ def _ongrid_bypass_stacks(
     torus_idx = _ongrid_q_torus_map(Qpath, nkx, nky, nkz, tol=1e-8)
     if torus_idx is None:
         return None
+    q_report = Qpath if Qpath_full is None else Qpath_full
     nQ = int(Qpath.shape[0])
+    nQ_report = int(q_report.shape[0])
     nk = int(nkx) * int(nky) * int(nkz)
     tick("htransform_setup", t_setup0)
     stage_row("Q path", "\n".join(
-        [f"{nQ} points"] + path_node_lines(Qpath, node_idx, node_labels)))
+        [f"{nQ_report} points"] + path_node_lines(q_report, node_idx, node_labels)))
     t0 = time.time()
     nelec = int(wfn.nelec)
     stage_row("BSE bands", f"valence {band_range(nelec - n_val, nelec)}, "
@@ -527,6 +631,7 @@ def _dedup_path_q_list(Qpath: np.ndarray, k_frac: np.ndarray,
     int32 such that ``(q_full[i] - q_uniq[inv_idx[i]])`` is integer within ``tol``.
     Preserves first-appearance order deterministically.
     """
+    _load_deps()
     q_full = (np.asarray(Qpath, dtype=np.float64)[:, None, :]
               + np.asarray(k_frac, dtype=np.float64)[None, :, :]).reshape(-1, 3)
     if q_full.shape[0] == 0:
@@ -544,6 +649,7 @@ def _dedup_path_q_list(Qpath: np.ndarray, k_frac: np.ndarray,
 
 def _grid_invariant_sym_mats(sym, kgrids=()):
     """Return active reciprocal-space symmetry matrices preserving every grid in ``kgrids``."""
+    _load_deps()
     if sym is None:
         return np.eye(3, dtype=np.int64)[None, :, :]
     sym_mats_k = getattr(sym, "sym_mats_k", None)
@@ -584,6 +690,7 @@ def dedup_star_qpath(Qpath, *, sym=None, kgrids=(), keep_indices=(),
     ``len(inv_idx) == len(Qpath)`` and ``unique_idx[inv_idx[i]]`` naming the
     solved representative of path row ``i``.
     """
+    _load_deps()
     q_arr = np.asarray(Qpath, dtype=np.float64).reshape(-1, 3)
     nQ = int(q_arr.shape[0])
     if nQ == 0:
@@ -621,6 +728,7 @@ def _polar_unitary_and_mean_sv(s_mat):
     tiny cuSOLVER SVD launches) with exact ``lax.cond`` SVD fallback whenever
     unitarity residual exceeds ``1e-12`` (ill-conditioned or singular blocks).
     """
+    _load_deps()
     nb = int(s_mat.shape[-1])
     idx = jnp.arange(nb)
     abs_s = jnp.abs(s_mat)
@@ -676,6 +784,7 @@ def _transport_warm_subspace_kernel(mesh_xy: Mesh, n_cond: int, nc_pad: int,
     ``X0_cold`` if ``overlap_quality < WARM_START_MIN_OVERLAP`` (0.85) or if the
     transported/projected block is ill-conditioned.
     """
+    _load_deps()
     bse_sh = (out_sharding if isinstance(out_sharding, NamedSharding)
               else NamedSharding(mesh_xy, P(None, "x", "y", None)))
     key = ("warm_transport_hybrid", _mesh_key(mesh_xy), int(n_cond), int(nc_pad),
@@ -771,6 +880,7 @@ def _build_exchange_tiles(Qpath, *, route, mesh_xy, V_q0, V_ongrid, kgrid_vq,
                           head_mbz=False, alpha=None, cert_idx=(),
                           log_fn=log.info):
     """Build exchange tiles along ``Qpath`` using loop-inverted ``refit_vq_batch`` on ``refit``."""
+    _load_deps()
     if route != "refit":
         return exchange_tiles(
             Qpath, route=route, mesh_xy=mesh_xy, V_q0=V_q0, V_ongrid=V_ongrid,
@@ -803,11 +913,12 @@ def _build_exchange_tiles(Qpath, *, route, mesh_xy, V_q0, V_ongrid, kgrid_vq,
         V_rows[iQ] = _hermitize(V_refit, mesh_xy)
     for iQ in cert_idx:
         ix, iy, iz = _tile_index(exchange_tile_momentum(Qpath[iQ]), kgrid_vq)
-        if mesh_xy is None:
+        if mesh_xy is None and not hasattr(V_ongrid, "unfold"):
             V_rows.append(_hermitize(
                 device_put_process_local(V_ongrid[:, :, ix, iy, iz], grid_xy), None))
         else:
-            V_rows.append(_slice_ongrid_herm(V_ongrid, ix, iy, iz, mesh_xy))
+            V_rows.append(_slice_ongrid_herm(
+                V_ongrid, ix, iy, iz, mesh_xy, kgrid_vq=kgrid_vq))
     if mesh_xy is None:
         V_stack = device_put_process_local(
             jnp.stack(V_rows, axis=0), NamedSharding(mesh_xy, P(None, "x", "y")))
@@ -842,6 +953,7 @@ def build_path_solver_davidson(mesh_xy: Mesh, nkx: int, nky: int, nkz: int,
     exact same tolerance.  When ``q_star_map=(unique_idx, inv_idx)`` is given,
     star-equivalent path rows reuse their solved representative's eigenvalues.
     """
+    _load_deps()
     from common.collectives import replicate_to_mesh
     from .bse_solve import RY_TO_MEV, davidson_stop_line, solve_bse_sharded
     from solvers.davidson import LAST_RUN
@@ -1074,6 +1186,7 @@ def _path_stacks(args, bundle, data, nQ, nk, n_rmu, mesh_xy, *, q_inv=None):
     conduction states with the head-shifted diagonal.  When ``q_inv`` is given
     from :func:`_dedup_path_q_list`, expands deduplicated ``(Q+k) mod 1`` rows
     back onto ``(nQ * nk)`` preserving sharding."""
+    _load_deps()
     from types import SimpleNamespace
     if q_inv is not None and int(bundle.enk_full.shape[0]) != int(nQ) * int(nk):
         inv_np = np.asarray(q_inv, dtype=np.int32)
@@ -1098,6 +1211,7 @@ def _path_stacks(args, bundle, data, nQ, nk, n_rmu, mesh_xy, *, q_inv=None):
 
 def _take_axis0_sharded(arr, rows_np: np.ndarray):
     """Gather axis-0 rows preserving ``arr``'s NamedSharding (zero all-gather)."""
+    _load_deps()
     sh = getattr(arr, "sharding", None)
     if not isinstance(sh, NamedSharding):
         return jnp.take(arr, jnp.asarray(rows_np, dtype=jnp.int32), axis=0)
@@ -1117,6 +1231,7 @@ def _take_rows(rows, psi_cQ_X, psi_cQ_Y, eps_cQ, partner):
     """The scan's rows ``rows`` of the conduction stacks (certification twins
     and refit rows reuse their Q's caches), and of the partner's valence
     stacks in place."""
+    _load_deps()
     rows_np = np.asarray(rows, dtype=np.int32)
     if partner is not None:
         partner.update({key: _take_axis0_sharded(partner[key], rows_np)
@@ -1128,6 +1243,7 @@ def _take_rows(rows, psi_cQ_X, psi_cQ_Y, eps_cQ, partner):
 
 def _stability_summary(solver, nQ):
     """``(iq, lam_min_mev, n_unstable)`` for full-BSE Davidson, or ``None``."""
+    _load_deps()
     stab = np.asarray(getattr(solver, "stability", ()), dtype=float).reshape(-1, 2)[:nQ]
     if not (stab.size and np.all(np.isfinite(stab[:, 0]))):
         return None
@@ -1175,6 +1291,7 @@ def _band_solver(args, mesh_xy, nkx, nky, nkz, nc_pad, nv_pad, n_cond, n_val, W_
                  *, cert_rows=(), Qpath=None, sym=None, kgrids=(), head_mbz=False):
     """The per-Q lowest-``n_eig`` solver of the band scan: the Davidson (cap
     ``max(30, min(200, n_phys // 2))`` iterations)."""
+    _load_deps()
     n_phys = int(n_cond) * int(n_val) * nkx * nky * nkz
     if cert_rows:
         log.info(f"  [refit-cert] Davidson residual for both comparison rows: "
@@ -1185,7 +1302,7 @@ def _band_solver(args, mesh_xy, nkx, nky, nkz, nc_pad, nv_pad, n_cond, n_val, W_
         nQ_path = int(np.shape(Qpath)[0])
         path_certs = [int(i) for i in cert_rows if int(i) < nQ_path]
         u_idx, inv_idx = dedup_star_qpath(
-            Qpath, sym=(None if head_mbz else sym), kgrids=kgrids,
+            Qpath, sym=sym, kgrids=kgrids,
             keep_indices=path_certs)
         if u_idx.size < nQ_path:
             q_star_map = (u_idx, inv_idx)
@@ -1265,6 +1382,7 @@ def build_head_dipole_operand(args, nk, nc_pad, nv_pad, n_val, n_cond,
     ``GATE dipole_format_version`` refuses older files); the head is
     quadratic in ``d``, so an older operator would enter at full strength.
     """
+    _load_deps()
     from .absorption_common import build_dipole_vector_bse
     from common.collectives import gather_to_host
     from file_io.restart_bundle import (load_dipole_h5)
@@ -1319,6 +1437,7 @@ def resolve_isdf_basis(restart_file, params, input_file, *, n_rmu_bundle,
     The deck is still honoured when it names a readable table of the right
     size, so a user who has arranged their own is not overruled.
     """
+    _load_deps()
     from file_io import read_downfold_provenance
 
     input_dir = os.path.dirname(os.path.abspath(input_file))
@@ -1443,6 +1562,7 @@ def _certify_refit_against_stored(cert_idx, Qpath, evs_refit_route,
     plot: a certification whose numbers do not travel with the data is a
     claim, not a record.
     """
+    _load_deps()
     if grade not in CERT_TOL_BY_GRADE:
         raise SystemExit(
             f"exciton_bands: cert grade {grade!r} is not one of "
@@ -1585,6 +1705,8 @@ def require_zeta_for_interp(restart_file, vq_mode, kgrid) -> str:
     and permits IBZ rows. Inspect only scalar/header counts here, leaving the
     existing payload and fit-identity gates with their owners.
     """
+    if "_load_deps" in globals():
+        _load_deps()
     if vq_mode == "ongrid":
         return ""
     path = os.path.join(os.path.dirname(os.path.abspath(restart_file)),
@@ -1607,13 +1729,26 @@ def require_zeta_for_interp(restart_file, vq_mode, kgrid) -> str:
             raise SystemExit(
                 f"exciton_bands: ζ has {storage['n_q']} rows for a {full}-q grid: {path}")
         if vq_mode == 'interp' and storage['n_q'] != full:
-            raise SystemExit(
-                f"exciton_bands: --vq-mode={vq_mode} requires full-BZ ζ "
-                f"storage, but {path} contains {storage['n_q']} of {full} q "
-                "rows. Use --vq-mode=refit for an IBZ-stored producer "
-                "(choose --refit-window=bse for the deck's fitted window), "
-                "or --vq-mode=ongrid for stored coarse-grid exchange tiles. "
-                "No path wavefunctions have been constructed.")
+            ibz_v_ok = False
+            if os.path.isfile(restart_file):
+                try:
+                    from file_io.commit_state import open_h5_settled
+                    from symmetry_maps import dataset_q_storage
+                    with open_h5_settled(restart_file, "r") as fh:
+                        if "V_qmunu" in fh:
+                            st = dataset_q_storage(fh["V_qmunu"])
+                            ibz_v_ok = (st == "ibz"
+                                        and int(fh["V_qmunu"].shape[0]) == int(storage['n_q']))
+                except Exception:                                  # noqa: BLE001
+                    ibz_v_ok = False
+            if not ibz_v_ok:
+                raise SystemExit(
+                    f"exciton_bands: --vq-mode={vq_mode} requires full-BZ ζ "
+                    f"storage, but {path} contains {storage['n_q']} of {full} q "
+                    "rows. Use --vq-mode=refit for an IBZ-stored producer "
+                    "(choose --refit-window=bse for the deck's fitted window), "
+                    "or --vq-mode=ongrid for stored coarse-grid exchange tiles. "
+                    "No path wavefunctions have been constructed.")
         return path
     prov = None
     try:
@@ -1638,7 +1773,7 @@ def require_zeta_for_interp(restart_file, vq_mode, kgrid) -> str:
           f"that lands on the {nx}x{ny}x{nz} BSE grid.")
 
 
-@partial(jax.jit, static_argnames=("n_val", "n_cond"))
+@_lazy_jit(static_argnames=("n_val", "n_cond"))
 def _continuum_threshold_ry(eps_cQ, eps_v, *, n_val, n_cond):
     """min_kcv(E_c(k+Q)-E_v(k)), excluding padded bands, one value per Q.
 
@@ -1736,6 +1871,7 @@ def build_pair_stacks(bundle, nQ, nk, n_val, n_cond, n_val_pad, n_cond_pad, n_rm
 
 def _pair_stack_program(mesh_xy, shape, n_val, n_cond, n_val_pad, n_cond_pad, n_rmu_pad):
     """Fused, cached conduction + valence slice/pad program for a joint bundle."""
+    _load_deps()
     nQ, nk, n_bands, ns, n_rmu = shape
     key = ("pair_stack", _mesh_key(mesh_xy), shape,
            int(n_val), int(n_cond), int(n_val_pad), int(n_cond_pad), int(n_rmu_pad))
@@ -1768,6 +1904,8 @@ def _pair_stack_program(mesh_xy, shape, n_val, n_cond, n_val_pad, n_cond_pad, n_
 
 def _conduction_stack_program(mesh_xy, shape, padded):
     """Geometry-only reshape/pad program; captures no bundle or arrays (cached)."""
+    if "_load_deps" in globals():
+        _load_deps()
     shape_t = tuple(int(v) for v in shape)
     padded_t = tuple(int(v) for v in padded)
     cache = globals().get("_EXB_KERNELS")
@@ -1802,6 +1940,7 @@ def _conduction_stack_program(mesh_xy, shape, padded):
 
 def _gate_stats_kernel(mesh_xy: Mesh, nc: int, has_indices: bool):
     """Cached on-device gate kernel (normalizes the tiny Gram matrix, not psi)."""
+    _load_deps()
     key = ("gate_stats", _mesh_key(mesh_xy), int(nc), bool(has_indices))
     fn = _EXB_KERNELS.get(key)
     if fn is not None:
@@ -1844,6 +1983,7 @@ def _gate_stats_on_device(
     collective at all.  Pad slots are exact zeros on both ψ legs, so the padded μ
     extent is carried through rather than sliced.
     """
+    _load_deps()
     has_idx = htransform_k_indices is not None
     kernel = _gate_stats_kernel(mesh_xy, int(nc), has_idx)
     if has_idx:
@@ -1863,6 +2003,7 @@ def _local(x):
     every process holds the whole thing, so this IS the full array; unlike
     ``gather_to_host`` it cannot issue (or refuse) a communicator request.
     """
+    _load_deps()
     return np.asarray(jax.device_get(x.addressable_data(0))
                       if hasattr(x, "addressable_data") else x)
 
@@ -1895,6 +2036,7 @@ def gate_htransform_vs_stored(
     ``kgrid_fine`` path compares every fine-grid row because its general
     loader has already densified the complete BSE bundle.
     """
+    _load_deps()
     paired = (htransform_k_indices is not None, stored_k_indices is not None)
     if paired[0] != paired[1]:
         raise ValueError(
@@ -2021,6 +2163,8 @@ _PROBE_TICK = None      # instrument: set by an out-of-tree profiling probe
 def settings_rows(args, *, source) -> tuple:
     """The exciton-band SETTINGS rows from the command line and the deck;
     ``source(*names)`` says where each came from."""
+    from common.report_blocks import Setting
+    from common.scientific_output import policy
     return (
         Setting("--vq-mode", str(args.vq_mode), source("--vq-mode"),
                 "exchange V_Q of the finite-Q BSE (D_Q + V_Q - W); other "
@@ -2066,31 +2210,40 @@ def _settings_source(args):
 
 
 #: Deck key -> setting: the BSE keys this driver shares with bse.bse_jax
-#: (BerkeleyGW absorption.x names).  The exciton-band flags stay on the
-#: command line.
-EXB_KEYS = {
-    "number_val_bands_fine": Key("n_val", "int"),
-    "number_cond_bands_fine": Key("n_cond", "int"),
-    "band_degeneracy": Key("band_degeneracy", choices=tuple(MODES)),
-    "degeneracy_check_override": Key("degeneracy_check_override", "bool"),
-    "degeneracy_tol_ry": Key("degeneracy_tol_ry", "float"),
-    "number_eigenvalues": Key("n_eig", "int"),
-    "solver": Key("solver", choices=("davidson",)),
-    "davidson_tol_mev": Key("davidson_tol_mev", "float"),
-    "solver_max_iter": Key("max_iter", "int"),
-    "dipole_file": Key("dipole", "path"),
-    # The Davidson's tuning keys, as bse.bse_jax reads them (both Davidsons).
-    "davidson_precond": Key("davidson_precond", choices=("exact", "bare", "auto")),
-    "davidson_olsen": Key("davidson_olsen", "bool"),
-    "davidson_eps_shift": Key("davidson_eps_shift", "float"),
-    "davidson_margin": Key("davidson_margin", "int"),
-    "davidson_margin_tol_mev": Key("davidson_margin_tol_mev", "float"),
-    "davidson_m_max": Key("davidson_m_max", "int"),
-    # The full (non-Tamm-Dancoff) BSE at every Q, bse.bse_jax's three keys.
-    "full_bse": Key("full_bse", "bool"),
-    "full_bse_solver": Key("full_solver", choices=("dense", "davidson")),
-    "full_bse_instability": Key("full_instability", choices=("refuse", "continue")),
-}
+_EXB_KEYS_CACHE = None
+
+
+def _exb_keys() -> dict:
+    """Deck keys shared with ``bse.bse_jax`` (built lazily to keep import heavy-free)."""
+    if "EXB_KEYS" in globals():
+        return globals()["EXB_KEYS"]
+    global _EXB_KEYS_CACHE
+    if _EXB_KEYS_CACHE is None:
+        from common.band_degeneracy import MODES
+        _EXB_KEYS_CACHE = {
+            "number_val_bands_fine": Key("n_val", "int"),
+            "number_cond_bands_fine": Key("n_cond", "int"),
+            "band_degeneracy": Key("band_degeneracy", choices=tuple(MODES)),
+            "degeneracy_check_override": Key("degeneracy_check_override", "bool"),
+            "degeneracy_tol_ry": Key("degeneracy_tol_ry", "float"),
+            "number_eigenvalues": Key("n_eig", "int"),
+            "solver": Key("solver", choices=("davidson",)),
+            "davidson_tol_mev": Key("davidson_tol_mev", "float"),
+            "solver_max_iter": Key("max_iter", "int"),
+            "dipole_file": Key("dipole", "path"),
+            # The Davidson's tuning keys, as bse.bse_jax reads them (both Davidsons).
+            "davidson_precond": Key("davidson_precond", choices=("exact", "bare", "auto")),
+            "davidson_olsen": Key("davidson_olsen", "bool"),
+            "davidson_eps_shift": Key("davidson_eps_shift", "float"),
+            "davidson_margin": Key("davidson_margin", "int"),
+            "davidson_margin_tol_mev": Key("davidson_margin_tol_mev", "float"),
+            "davidson_m_max": Key("davidson_m_max", "int"),
+            # The full (non-Tamm-Dancoff) BSE at every Q, bse.bse_jax's three keys.
+            "full_bse": Key("full_bse", "bool"),
+            "full_bse_solver": Key("full_solver", choices=("dense", "davidson")),
+            "full_bse_instability": Key("full_instability", choices=("refuse", "continue")),
+        }
+    return _EXB_KEYS_CACHE
 
 #: Deck keys of ``bse.bse_jax`` that change the Hamiltonian and that this
 #: driver cannot honour: named in a deck, they refuse (every other key the
@@ -2105,6 +2258,7 @@ EXB_UNSERVED_KEYS = {
 def _settings_defaults():
     """The defaults of the settings :data:`EXB_KEYS` fills."""
     import argparse
+    from common.band_degeneracy import DEFAULT_MODE, DEGENERACY_TOL_RY, MODES
     ap = argparse.ArgumentParser(allow_abbrev=False)
     ap.add_argument("--n-val", type=int, default=4)
     ap.add_argument("--n-cond", type=int, default=4)
@@ -2198,6 +2352,20 @@ def _check_full_bse_keys(settings, named) -> None:
                                 "stability matrix.")
 
 
+def _wfn_path_from_deck(input_file: str, params=None) -> str:
+    """Resolve ``wfn_file`` beside ``input_file`` without importing ``bse_window`` (JAX)."""
+    input_dir = os.path.dirname(os.path.abspath(input_file))
+    raw = params if params is not None else deck_params(input_file)[0]
+    wfn_file = str(raw.get("wfn_file", "WFN.h5") or "WFN.h5").strip()
+    return wfn_file if os.path.isabs(wfn_file) else os.path.join(input_dir, wfn_file)
+
+
+def _deck_settings_with_runtime(ap, args):
+    """Start runtime after CLI parsing and before ``deck_settings`` opens HDF5."""
+    _ensure_runtime()
+    return deck_settings(ap, args)
+
+
 def deck_settings(ap, args):
     """``args`` with the deck's shared BSE keys filled in; a key it cannot use refuses."""
     settings_ap = _settings_defaults()
@@ -2206,7 +2374,7 @@ def deck_settings(ap, args):
         refuse_retired_keys(params, named)
         refuse_retired_solver(params, named)
         settings, named = read_settings(
-            args.input, settings_ap.parse_args([]), EXB_KEYS,
+            args.input, settings_ap.parse_args([]), _exb_keys(),
             required=("number_val_bands_fine", "number_cond_bands_fine"),
             params=params, named=named)
         from gw.gw_config import require_deck_keys
@@ -2219,8 +2387,7 @@ def deck_settings(ap, args):
                                 f"{settings.band_degeneracy}")
             settings.band_degeneracy = "off"
         check_fine_grid_keys(params, named)
-        from .bse_window import _parse_wfn_path
-        kernel = spin_kernel(params, named, _parse_wfn_path(args.input))
+        kernel = spin_kernel(params, named, _wfn_path_from_deck(args.input, params))
         if not kernel["include_w"]:
             raise DeckError("bse.exciton_bands solves the screened BSE (D_Q + w V_Q - W): "
                             "drop local_fields")
@@ -2296,7 +2463,7 @@ def build_parser():
                     metavar="N",
                     help="guard bands the refit's htransform (fH) window "
                          "carries ABOVE the window zeta' is fitted on "
-                         f"(default {vq_interp.REFIT_N_GUARD_DEFAULT}).  THE "
+                         "(default 4; vq_interp.REFIT_N_GUARD_DEFAULT).  THE "
                          "TWO-WINDOW CONTRACT: f(eps) is identically zero for "
                          "eps >= max_k eps of fH's OWN top band, so pinning "
                          "the two windows together asks compute_wfns_fi for "
@@ -2345,8 +2512,8 @@ def build_parser():
                          "conduction caches land in the f'->0 compression zone "
                          "(a large default a from a dispersive top guard band "
                          "can collapse off-grid eps_c(k+Q) by eV).")
-    ap.add_argument("--alpha", type=float, default=vq_interp.ALPHA)
-    ap.add_argument("--eps-tik", type=float, default=vq_interp.EPS_TIK)
+    ap.add_argument("--alpha", type=float, default=0.30)  # matches vq_interp.ALPHA
+    ap.add_argument("--eps-tik", type=float, default=1e-4)  # matches vq_interp.EPS_TIK
     ap.add_argument("--px", type=int, default=None,
                     help="mesh rows; default = the run's square startup mesh")
     ap.add_argument("--py", type=int, default=None,
@@ -2386,6 +2553,7 @@ def _w_tile_gauge(wfn, centroids_path, keep_idx, n_rmu, restart_file, log):
 def _record_htransform_receipts(key: str, rank_records=(), quality_records=()) -> None:
     """The htransform receipts as one stage row each (``report_lines``); the
     whole receipt goes to the JSON sidecar under ``key``."""
+    _load_deps()
     from common.scientific_output import (htransform_quality_lines,
                                           spectral_compression_lines)
     for receipt in rank_records:
@@ -2400,28 +2568,71 @@ def _record_htransform_receipts(key: str, rank_records=(), quality_records=()) -
             stage_row(label, value)
 
 
-def main(argv=None):
-    # A function-local import: gw_config parses decks, and this module is
-    # imported by things that do not.
-    from gw.gw_config import (
-        linalg_resolution,
-        read_lorrax_input,
-        resolve_band_request,
-        resolve_distrib_la_batched_route,
-        resolve_eigh_backend,
-    )
+#: Mapping from legacy exciton_bands timer tokens to ``common.timing`` sections
+#: for attaching per-stage device peak bytes without renaming column-1 tokens
+#: (live campaign harnesses parse ``htransform_psi_cQ`` from column 1/2).
+_EXB_TIMER_SECTIONS = {
+    "load_bse": ("exb.load_bse",),
+    "htransform_setup": ("exb.htransform",),
+    "htransform_psi_cQ": ("exb.htransform",),
+    "gamma_gate": ("exb.htransform",),
+    "vq_prepare": ("exb.exchange",),
+    "refit_prepare_and_null": ("exb.exchange",),
+    "vq_eval": ("exb.exchange",),
+    "w_r_and_build": ("exb.direct_kernel",),
+    "solve_scan_cold": ("exb.solve",),
+    "outputs": ("exb.outputs",),
+}
 
+
+def _exciton_stage_rows(timers: dict[str, float]) -> tuple[tuple[str, float, float | None], ...]:
+    """Build 3-tuple TIMING rows ``(label, seconds, device_bytes)`` from
+    ``timers`` and ``common.timing.records()`` so the ``device GB`` column and
+    ``device peak`` appear while keeping ``htransform_psi_cQ`` intact."""
+    _load_deps()
+    import common.timing as _timing
+
+    peak_by_name: dict[str, float] = {}
+    for row in _timing.records():
+        name = str(row["name"])
+        ranks = row.get("peak_ranks")
+        val = None
+        if ranks is not None:
+            vals = [float(v) for v in ranks if v is not None and np.isfinite(float(v))]
+            if vals:
+                val = max(vals)
+        if val is None and row.get("peak") is not None and np.isfinite(float(row["peak"])):
+            val = float(row["peak"])
+        if val is not None:
+            prev = peak_by_name.get(name)
+            peak_by_name[name] = val if prev is None else max(prev, val)
+    rows = []
+    for name, sec in timers.items():
+        secs = _EXB_TIMER_SECTIONS.get(name, (name,))
+        marks = [peak_by_name[s] for s in secs if s in peak_by_name]
+        rows.append((name, float(sec), max(marks) if marks else None))
+    return tuple(rows)
+
+
+def main(argv=None):
     ap = build_parser()
     args = ap.parse_args(argv)
-    check_solver_flags(deck_settings(ap, args), args)
+    check_solver_flags(_deck_settings_with_runtime(ap, args), args)
 
     report_path = os.path.abspath(
         args.report_file if args.report_file else args.out_prefix + ".out")
     timers: dict[str, float] = {}
-    with RunSession(RUNTIME, "exciton_bands", ScientificProductionReport,
-                    report_path, stages=lambda: tuple(timers.items()),
-                    driver="exb", purpose="exciton bandstructure") as run, \
+    with _open_session(report_path, timers) as run, \
             StageSequence(6) as stages:
+        # A function-local import: gw_config parses decks, and this module is
+        # imported by things that do not.
+        from gw.gw_config import (
+            linalg_resolution,
+            read_lorrax_input,
+            resolve_band_request,
+            resolve_distrib_la_batched_route,
+            resolve_eigh_backend,
+        )
         report = run.report
         log = _LOGGER.debug          # helper chatter: forensic detail
         report.begin(input_file=args.input)
@@ -2558,7 +2769,7 @@ def main(argv=None):
             # a refit run that did not ask for it reached its own gate and refused
             # itself for the bundle "carrying none" — measured, job 56612363 step
             # .60, the first time the refit ever got that far.
-            load_v_full=(args.vq_mode in ("ongrid", "refit")),
+            load_v_qirr=(args.vq_mode in ("ongrid", "refit")),
             sym=sym,
             degeneracy_mode=args.band_degeneracy,
             degeneracy_tol_ry=args.degeneracy_tol_ry,
@@ -2615,26 +2826,35 @@ def main(argv=None):
             restart_file, params, args.input, n_rmu_bundle=n_rmu, log=log)
         params["centroids_file"] = centroids_path
 
-        # ── htransform setup + Q path (with exact on-grid Q+k bypass) ────────
+        # ── htransform setup + Q path (with early Q-star dedup + on-grid bypass) ─
         t0 = time.time()
         kpath_frac, x_path, node_idx, node_labels, _gp = ht.initialize_kpath(wfn, params)
         Qpath = np.asarray(kpath_frac, dtype=np.float64)
         nQ_path = Qpath.shape[0]
         nQ = nQ_path
-        log(f"Q path: {nQ_path} path points, nodes at {list(map(int, node_idx))} labels {node_labels}")
+        kgrid_bse = np.array([nkx, nky, nkz], dtype=np.int64)
+        (Qpath_u, nQ_u, q_star_u, q_star_inv, V_ongrid, kgrid_vq, vq_src,
+         dedup_kgrids) = _prepare_qpath_star_dedup(
+            Qpath, data, sym, kgrid_bse=kgrid_bse,
+            w_coarse_grid=args.w_coarse_grid, log=log)
+        _star_reduced = nQ_u < nQ_path
+        log(f"Q path: {nQ_path} path points ({nQ_u} star-inequivalent), "
+            f"nodes at {list(map(int, node_idx))} labels {node_labels}")
         meta = None
         _bypass = _ongrid_bypass_stacks(
-            args, wfn, data, Qpath, x_path, node_idx, node_labels,
+            args, wfn, data, Qpath_u, x_path, node_idx, node_labels,
             mesh_xy=mesh_xy, nkx=nkx, nky=nky, nkz=nkz, n_val=n_val, n_cond=n_cond,
             nv_pad=nv_pad, nc_pad=nc_pad, n_rmu=n_rmu, centroids_path=centroids_path,
-            keep_idx=keep_idx, t_setup0=t0, tick=tick, stage_row=stage_row, stages=stages, log=log)
+            keep_idx=keep_idx, t_setup0=t0, tick=tick, stage_row=stage_row, stages=stages, log=log,
+            Qpath_full=Qpath)
         if _bypass is not None:
-            psi_cQ_X, psi_cQ_Y, eps_cQ, partner, continuum_ry = _bypass
+            psi_cQ_X, psi_cQ_Y, eps_cQ, partner, continuum_ry_u = _bypass
         else:
             _path_rank_records = []
             wfn, sym, meta, _mesh, basis, enk_sigma = ht.initialize_wfns(
                 args.input, params, log, mesh_xy=mesh_xy, centroid_subset_idx=keep_idx,
-                wfn_sym=(wfn, sym), rank_record_fn=_path_rank_records.append, basis_path="auto")
+                wfn_sym=(wfn, sym), rank_record_fn=_path_rank_records.append, basis_path="auto",
+                k_storage="ibz")
             ctilde, B_at_mu = basis.ctilde, basis.basis_at_nodes
             if enk_qp_full is not None:
                 _b0, _b1 = int(wfn.nelec) - int(params["nval"]), int(wfn.nelec) + int(params["ncond"])
@@ -2665,7 +2885,7 @@ def main(argv=None):
                 if keep_idx is not None else os.path.basename(str(centroids_path))))
             k_frac = np.stack(np.meshgrid(np.arange(nkx) / nkx, np.arange(nky) / nky,
                                           np.arange(nkz) / nkz, indexing="ij"), axis=-1).reshape(-1, 3)
-            q_list, _q_inv = _dedup_path_q_list(Qpath, k_frac)
+            q_list, _q_inv = _dedup_path_q_list(Qpath_u, k_frac)
             _path_quality_records = []
             bundle = compute_wfns_fi(
                 ctilde=ctilde, B_at_mu=B_at_mu, enk_sigma=enk_sigma,
@@ -2680,16 +2900,18 @@ def main(argv=None):
                     f"exciton_bands htransform returned {len(_path_quality_records)} interpolation-quality receipts; expected one")
             _record_htransform_receipts("exciton_bands.path_htransform", quality_records=_path_quality_records)
             psi_cQ_X, psi_cQ_Y, eps_cQ, partner = _path_stacks(
-                args, bundle, data, nQ, nk, n_rmu, mesh_xy, q_inv=_q_inv)
-            continuum_ry = _continuum_threshold_ry(eps_cQ, data["eps_v"], n_val=n_val, n_cond=n_cond)
+                args, bundle, data, nQ_u, nk, n_rmu, mesh_xy, q_inv=_q_inv)
+            continuum_ry_u = _continuum_threshold_ry(eps_cQ, data["eps_v"], n_val=n_val, n_cond=n_cond)
             del bundle, ctilde, B_at_mu, enk_sigma
             tick("htransform_psi_cQ", t0)
-            iGamma = [i for i in range(nQ) if np.linalg.norm(Qpath[i] - np.round(Qpath[i])) < 1e-9]
+            iGamma = [i for i in range(nQ_u) if np.linalg.norm(Qpath_u[i] - np.round(Qpath_u[i])) < 1e-9]
             if iGamma:
                 t0 = time.time()
                 gate_htransform_vs_stored(psi_cQ_X[iGamma[0]], eps_cQ[iGamma[0]], data, mesh_xy, log=log)
                 tick("gamma_gate", t0)
-            stages.result(f"psi_c(k+Q), eps_c(k+Q) of {n_cond} conduction bands at {nQ} Q x {nk} k")
+            stages.result(f"psi_c(k+Q), eps_c(k+Q) of {n_cond} conduction bands at {nQ_u} unique Q ({nQ_path} path) x {nk} k")
+        continuum_ry = (_take_axis0_sharded(continuum_ry_u, q_star_inv)
+                        if _star_reduced else continuum_ry_u)
         stages.begin(3, "Exchange kernel V_Q", name="exb.exchange")
 
         # ── V_Q tiles ─ ONE shared arbitrary-Q model build.  The kgrid_fine
@@ -2717,21 +2939,6 @@ def main(argv=None):
                 f"exciton_bands: --refit-window=bse only means anything under "
                 f"--vq-mode=refit, and this run is --vq-mode={args.vq_mode}: in "
                 f"ongrid/interp no refit runs at all.")
-        kgrid_bse = np.array([nkx, nky, nkz], dtype=np.int64)
-        # WHICH GRID INDEXES THE EXCHANGE TILES.  Normally the bundle's own.  After
-        # a ``kgrid_fine`` coarse→fine densification the bundle's grid is the FINE
-        # one but the stored tiles are still the COARSE ones — exact where they
-        # exist (V_{μν}(q) is a ζ/G-sphere object and never sees the k-grid) and
-        # simply ABSENT at a fine q that is not a coarse q.  So the on-grid Q set
-        # is the coarse grid on a densified bundle, and the refusal below says so
-        # instead of letting a ``None`` subscript speak for it.
-        V_ongrid = data.get("V_q_full")
-        kgrid_vq = kgrid_bse
-        vq_src = "the bundle grid"
-        if V_ongrid is None and data.get("V_q_coarse") is not None:
-            V_ongrid = data["V_q_coarse"]
-            kgrid_vq = np.asarray(data["V_q_coarse_grid"], dtype=np.int64)
-            vq_src = "the COARSE restart grid (kgrid_fine densification)"
         if ongrid:
             if V_ongrid is None:
                 raise SystemExit(
@@ -2758,7 +2965,7 @@ def main(argv=None):
                     f"--q-per-segment 1 restores the deck's own counts exactly; "
                     f"the dense path is what needs the full-BZ ζ.")
             log(f"  exchange: EXACT on-grid tiles V_qmunu[wrap(+Q)] "
-                f"({nQ} Q, all on the "
+                f"({nQ_u} unique Q of {nQ_path} path, all on the "
                 f"{kgrid_vq[0]}x{kgrid_vq[1]}x{kgrid_vq[2]} grid = {vq_src}) "
                 f"— no interpolation")
             head_mbz = False
@@ -2798,7 +3005,7 @@ def main(argv=None):
                                                  vqm.coeffs_packed)
         tick("vq_prepare", t0)
         stage_row("exchange", (
-            f"exact stored tiles at {nQ} on-grid Q points" if ongrid else
+            f"exact stored tiles at {nQ_u} unique ({nQ_path} path) on-grid Q points" if ongrid else
             "per-Q ISDF refit with the producer Coulomb service" if pure_refit else
             "arbitrary-Q interpolation with exact stored Γ tile"))
         stage_row("exchange head", (
@@ -2808,6 +3015,7 @@ def main(argv=None):
         # ── the per-Q refit state + ITS GATE, before any tile is used ─────────
         rst = None
         zx_fit = zx
+        cert_idx_u: list[int] = []
         cert_idx: list[int] = []
         if pure_refit:
             t0 = time.time()
@@ -2821,11 +3029,6 @@ def main(argv=None):
                                           n_guard=args.refit_guard_bands,
                                           distrib_la_batched_route=(
                                               args.distrib_la_batched_route))
-            # THE ζ THE REFIT ACTUALLY FITS IN.  Identical to ``zx`` under
-            # ``--refit-window=zeta``; a band-axis sub-window VIEW of it under
-            # ``bse``.  Every refit_vq call below takes this, not ``zx`` — handing
-            # it the unsliced bundle would fit ζ' on the wrong band count with no
-            # shape error (the pair-density axes are contracted away).
             zx_fit = rst["zx_fit"]
             if V_ongrid is None:
                 raise SystemExit(
@@ -2834,26 +3037,12 @@ def main(argv=None):
                     "there is nothing to check the off-grid tiles against.  Load a "
                     "bundle with the exchange tensor, or use --vq-mode=ongrid.")
             if args.refit_window == "zeta":
-                # CERTIFY ON THE POPULATION THE PATH ACTUALLY TRAVERSES.
-                # ``refit_ongrid_null``'s own default q_list is Γ plus the three
-                # coarse q FURTHEST from Γ — a deliberate pick of the
-                # head-dominated and zone-boundary slots, and it is the same
-                # shape of four-point sample that
-                # ``2026-08-11-refit-vq-sharded-fetch-and-cert-grades.md`` §4
-                # showed had missed the worst point by a factor of 27 on the
-                # windowed route: v(Q) ~ 1/|Q|² amplifies a ζ-fit error most at
-                # SMALL |Q|, and the small-|Q| tiles are exactly the ones
-                # "furthest from Γ" excludes.  So the null is additionally taken
-                # at every distinct coarse tile this path lands on, de-duplicated
-                # by tile momentum — the same population the ``bse``-window
-                # branch below certifies its contracted object on.  This only
-                # ADDS q to a gate; no bracket is touched.
-                _frac = Qpath[:nQ_path] * kgrid_vq[None, :]
+                _frac = Qpath_u * kgrid_vq[None, :]
                 _on = (np.max(np.abs(_frac - np.round(_frac)), axis=1) < 1e-6)
                 _seen, _qlist = set(), []
                 for _i in np.nonzero(_on)[0]:
                     _key = tuple(int(v) for v in
-                                 (np.round(exchange_tile_momentum(Qpath[_i]) * kgrid_vq).astype(int)
+                                 (np.round(exchange_tile_momentum(Qpath_u[_i]) * kgrid_vq).astype(int)
                                   % kgrid_vq))
                     if _key not in _seen:
                         _seen.add(_key)
@@ -2869,58 +3058,27 @@ def main(argv=None):
                         _seen.add(_key)
                         _qlist.append(_key)
                 log(f"  [refit-null] tile null over {len(_qlist)} coarse q: every "
-                    f"distinct on-grid tile of the {nQ_path}-Q path, plus the "
+                    f"distinct on-grid tile of the {nQ_u}-unique-Q path, plus the "
                     f"function's own default sample (Γ and the three q furthest "
                     f"from it).  The path's small-|Q| tiles are the ones the "
                     f"default sample cannot reach and the ones 1/|Q|² amplifies.")
-                # ``zx_fit``, NOT ``zx``: identical on a stock bundle, and on a
-                # ``zeta_nband``-decoupled one it is the producer's own ζ-fit
-                # window sliced out of a wider stored band axis.  Handing the
-                # unsliced bundle to the gate would refit ζ' on bands the
-                # producer never fitted and then compare the result to the
-                # producer's tiles — a refusal with no defect behind it.
                 vq_interp.refit_ongrid_null(zx_fit, rst, V_ongrid, kgrid_vq,
                                             mesh_xy, log_fn=log, q_list=_qlist)
-            # THE CONTRACTED CERTIFICATION — for BOTH windows, and for different
-            # reasons.  Under ``bse`` it is the ONLY gate: ζ' is fitted on the BSE
-            # window, so it is not the producer's ζ and cannot return the
-            # producer's TILES; that identity is gone and re-tuning its bracket
-            # would be widening a comparison with no reason to hold.  Under
-            # ``zeta`` the tile null above already certifies the TILES, and this
-            # certifies, in the units the curve is published in, the object the
-            # driver actually delivers — a 5.0e-02 RELATIVE bracket on a tile is
-            # not a meV statement about an eigenvalue, and the eigenvalue is the
-            # deliverable.  It is strictly ADDITIVE there: it relaxes nothing, and
-            # a run that passes the tile null and fails this one was never
-            # certified by the tile null.
-            #
-            # Every path Q that lands on the coarse exchange-tile grid gets a TWIN
-            # solve row carrying the producer's own stored tile, and the two
-            # eigenvalue sets are compared after the scan
-            # (``_certify_refit_against_stored``).  CERTIFY WHERE CONSUMED: the
-            # refit's only consumer is that contraction, the twins ride the same
-            # single-compile scan, and they reuse the path's own conduction
-            # caches, so the gate costs no cache and no compile — only |cert|
-            # extra Davidson solves.
-            frac = Qpath[:nQ_path] * kgrid_vq[None, :]
+            frac = Qpath_u * kgrid_vq[None, :]
             on_grid = (np.max(np.abs(frac - np.round(frac)), axis=1) < 1e-6)
-            finite = (np.linalg.norm(Qpath[:nQ_path]
-                                     - np.round(Qpath[:nQ_path]), axis=1)
+            finite = (np.linalg.norm(Qpath_u - np.round(Qpath_u), axis=1)
                       >= 1e-9)
-            cert_idx = [int(i) for i in np.nonzero(on_grid & finite)[0]]
-            # De-duplicate by TILE momentum: a path that passes through the
-            # same coarse q twice (Γ appears twice on Γ–X–W–L–Γ–Σ, and its
-            # neighbours can repeat) would otherwise pay for the same
-            # comparison more than once.
+            cert_idx_u = [int(i) for i in np.nonzero(on_grid & finite)[0]]
             seen, uniq = set(), []
-            for i in cert_idx:
-                key = tuple(np.round(exchange_tile_momentum(Qpath[i]) * kgrid_vq).astype(int)
+            for i in cert_idx_u:
+                key = tuple(np.round(exchange_tile_momentum(Qpath_u[i]) * kgrid_vq).astype(int)
                             % kgrid_vq)
                 if key not in seen:
                     seen.add(key)
                     uniq.append(i)
-            cert_idx = uniq
-            if not cert_idx and args.refit_window == "bse":
+            cert_idx_u = uniq
+            cert_idx = [int(q_star_u[i]) for i in cert_idx_u]
+            if not cert_idx_u and args.refit_window == "bse":
                 raise SystemExit(
                     f"exciton_bands --refit-window=bse: not one of the "
                     f"{nQ_path} path Q is a FINITE point of the "
@@ -2934,11 +3092,7 @@ def main(argv=None):
                     f"grid — the standard Γ–X–W–L–Γ–Σ corners all are — or "
                     f"run --refit-window=zeta on a bundle whose parent basis "
                     f"spans nk·nb_ζ.")
-            if not cert_idx:
-                # ζ-window run with no shared Q.  NOT a refusal: the tile null
-                # above is this mode's certification and it has already run.  Said
-                # out loud so nobody reads a missing ``# refit-cert:`` stamp as a
-                # gate that was skipped.
+            if not cert_idx_u:
                 log(f"  [refit-cert] none of the {nQ_path} path Q is a finite "
                     f"point of the "
                     f"{kgrid_vq[0]}x{kgrid_vq[1]}x{kgrid_vq[2]} exchange-tile "
@@ -2967,45 +3121,41 @@ def main(argv=None):
             tick("refit_prepare_and_null", t0)
 
         t0 = time.time()
-        # V_Q at every solve row.  Row order, fixed by exchange_tiles:
-        #   [0, nQ)                                   the path
-        #   [nQ, nQ + n_cert)                         certification twins, stored
-        #                                             tile at cert_idx[j]
+        # V_Q at every unique solve row.  Row order, fixed by exchange_tiles:
+        #   [0, nQ_u)                                 unique star representatives
+        #   [nQ_u, nQ_u + n_cert)                     certification twins, stored
+        #                                             tile at cert_idx_u[j]
         route = "ongrid" if ongrid else "refit" if pure_refit else "interp"
         V_stack, M_stack, head_scalars, n_eval_calls = _build_exchange_tiles(
-            Qpath, route=route,
+            Qpath_u, route=route,
             mesh_xy=mesh_xy, V_q0=data["V_q0"], V_ongrid=V_ongrid,
             kgrid_vq=kgrid_vq, n_rmu=n_rmu, n_rmu_pad=n_rmu_pad,
             refit=(zx_fit, rst) if pure_refit else None,
             interp=(None if ongrid or pure_refit else
                     (zx, prep, eval_vq, pinvF, coeffs_packed)),
-            head_mbz=head_mbz, alpha=args.alpha, cert_idx=cert_idx,
+            head_mbz=head_mbz, alpha=args.alpha, cert_idx=cert_idx_u,
             log_fn=log)
         if pure_refit:
-            log(f"  exchange: per-Q ζ REFIT at all {n_eval_calls} finite Q "
+            log(f"  exchange: per-Q ζ REFIT at all {n_eval_calls} finite unique Q "
                 f"(compute-don't-interpolate; Γ keeps the production q=0 tile), "
                 + ("certified against the stored V_qmunu by the on-grid tile null "
                    "above" if args.refit_window == "zeta" else
                    f"ζ' on bands {rst['window_abs']}; certification is the "
                    f"contracted eigenvalue gate after the scan"))
-        n_cert = len(cert_idx)
-        n_solve = nQ + n_cert
+        n_cert = len(cert_idx_u)
+        n_solve = nQ_u + n_cert
         for iQ, hv, trM in head_scalars[:4]:
             log(f"  [head-tensor] Q#{iQ}: <v_LR>_mBZ = {hv:.6f}, "
                 f"tr M_ab = {trM * RY2EV:.6e} eV/bohr^2")
         if len(head_scalars) > 4:
             log(f"  [head-tensor] ... {len(head_scalars)} Q in total")
         tick("vq_eval", t0)
-        stages.result(f"V_Q tiles at {nQ} Q" + (f" (+{n_cert} certification twins)"
-                                                if n_cert else ""))
+        stages.result(f"V_Q tiles at {nQ_u} unique Q ({nQ_path} path)" + (
+            f" (+{n_cert} certification twins)" if n_cert else ""))
 
-        # cert twins reuse their Q's conduction caches: extend the scan xs in the
-        # row order fixed above.  This is what makes the twin an exchange-only
-        # comparison — the ψ_c(k+Q), ε_c(k+Q) operands are literally the same
-        # rows, not a recomputation of them.
-        if cert_idx:
+        if cert_idx_u:
             psi_cQ_X, psi_cQ_Y, eps_cQ = _take_rows(
-                list(range(nQ)) + list(cert_idx), psi_cQ_X, psi_cQ_Y, eps_cQ, partner)
+                list(range(nQ_u)) + list(cert_idx_u), psi_cQ_X, psi_cQ_Y, eps_cQ, partner)
 
         # ── W_R once (the k-convolution router's k-minor factory), then the single-compile scan ──
         stages.begin(4, "Direct kernel W_R and the Q-scan solver",
@@ -3097,9 +3247,9 @@ def main(argv=None):
                                          NamedSharding(mesh_xy, P())))
         solver = _band_solver(args, mesh_xy, nkx, nky, nkz, nc_pad, nv_pad,
                               n_cond, n_val, W_q0,
-                              cert_rows=tuple(cert_idx) + tuple(range(nQ, nQ + n_cert)),
-                              Qpath=Qpath, sym=(sym if (ongrid or pure_refit) else None),
-                              kgrids=(kgrid_bse, kgrid_vq), head_mbz=head_mbz)
+                              cert_rows=tuple(cert_idx_u) + tuple(range(nQ_u, nQ_u + n_cert)),
+                              Qpath=Qpath_u, sym=sym,
+                              kgrids=tuple(dedup_kgrids), head_mbz=head_mbz)
         tick("w_r_and_build", t0)
         stages.result(f"W_R on {nkx} x {nky} x {nkz}; "
                       + (f"full BSE, {args.full_solver} solver, " if partner is not None else
@@ -3114,7 +3264,8 @@ def main(argv=None):
                                     data["psi_v_X"], data["psi_v_Y"],
                                     data["eps_v"], W_R, *head_args,
                                     **({} if partner is None else {"partner": partner}))
-        _log_stability(solver, nQ, log)
+        _expand_solver_stability(solver, q_star_inv, nQ_u, nQ_path)
+        _log_stability(solver, nQ_path, log)
         # THE ONLY HOST FETCH LEFT IN THIS DRIVER, and it issues no collective:
         # ``evs_dev`` is the per-Q Davidson roots table, replicated across the
         # mesh, so it takes the service's replicated arm (a local buffer read).
@@ -3124,11 +3275,12 @@ def main(argv=None):
         evs_all = _gather_host(evs_dev)                   # (n_solve, n_eig) Ry
         t_first = time.time() - t_c0
         tick("solve_scan_cold", t_c0)
-        log(f"solve_path: cold {t_first:.2f}s (incl. ONE compile) over {n_solve} Q")
+        log(f"solve_path: cold {t_first:.2f}s (incl. ONE compile) over {n_solve} unique Q ({nQ_path} path)")
         # (The Davidson route is priced in bse_solve.)
         t_out0 = time.time()
 
-        evs_path = evs_all[:nQ]
+        evs_u = evs_all[:nQ_u]
+        evs_path = evs_u[q_star_inv] if _star_reduced else evs_u
 
         # ── THE CONTRACTED CERTIFICATION, before a single number is written.
         #    Refit route (already in ``evs_path``) against stored route (the twin
@@ -3137,7 +3289,7 @@ def main(argv=None):
         cert_rows, cert_worst = [], None
         if cert_idx:
             cert_rows, cert_worst = _certify_refit_against_stored(
-                cert_idx, Qpath, evs_path, evs_all[nQ:nQ + n_cert],
+                cert_idx, Qpath, evs_path, evs_all[nQ_u:nQ_u + n_cert],
                 kgrid_vq, log=log, grade=args.cert_grade,
                 window_mode=args.refit_window)
             # PROVENANCE.  The run's own rank-0 block is what outranks every page
@@ -3375,6 +3527,8 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    from runtime.cli_seam import refuse_bad_argv
+    refuse_bad_argv(build_parser())
     # ``runtime.finalize_process``, not a bare ``SystemExit``: the explicit
     # ``wfn.close()`` above removes the collective from ``__del__``, and this
     # removes the SECOND unordered collective — ``ffi.io._atexit_close_all``,

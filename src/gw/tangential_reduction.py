@@ -733,6 +733,153 @@ def reduce_tangential_pencil(pencil, active_columns, *, eigh, matmul, gates, kee
     return (b, poles, active), diagnostics, scale[:, :, None] * coefficients
 
 
+def even_members(pencil, active_columns, *, rounding=None, matrix_sharding=None,
+                 density_gram=False, r_inf=0):
+    """Stage 1 (TRS-even): equilibrate (G, H, O); ``g_eq`` goes to the first eigh."""
+    g, h, output = pencil
+    output_norm = None if rounding is None else jnp.linalg.norm(output, axis=-2)
+    diagonal = _face_diagonal_real(g, matrix_sharding)
+    diagonal_ok = jnp.all(jnp.where(active_columns,
+                                    jnp.isfinite(diagonal) & (diagonal > 0),
+                                    diagonal == 0), axis=-1)
+    scale = jnp.where(active_columns,
+                      1 / jnp.sqrt(jnp.where(diagonal > 0, diagonal, 1)), 0)
+    if density_gram:
+        scale = _density_gram_scale(g, h, diagonal, output_norm, rounding["points"], active_columns)
+    rounding_bound = (
+        jnp.zeros(diagonal.shape[:1], dtype=diagonal.dtype) if rounding is None
+        else gram_rounding_floor(scale, rounding, output_norm,
+                                 finite=int(rounding["points"].shape[-1]),
+                                 matrix_sharding=matrix_sharding)
+    )
+    out = dict(
+        g_eq=_matrix_layout(scale[:, :, None] * g * scale[:, None, :], matrix_sharding),
+        h_eq=_matrix_layout(scale[:, :, None] * h * scale[:, None, :], matrix_sharding),
+        output_eq=_matrix_layout(output * scale[:, None, :], matrix_sharding),
+        scale=scale,
+        diagonal_ok=diagonal_ok,
+        rounding_bound=rounding_bound,
+    )
+    if int(r_inf) > 0:
+        out["g_inf"] = _matrix_layout(g[..., -int(r_inf):], matrix_sharding)
+    return out
+
+
+def even_keep_stage(stage, gamma, u, *, matmul, gates, keep_budget=None,
+                    matrix_sharding=None, carrier=None):
+    """Stage 2 (TRS-even): normalized-Gram keep cut, metric correction, and Ritz matrix ``t``."""
+    g_eq, h_eq, output_eq = stage["g_eq"], stage["h_eq"], stage["output_eq"]
+    scale = stage["scale"]
+    gram_eigh_finite = jnp.all(jnp.isfinite(gamma), axis=-1) & jnp.all(jnp.isfinite(u), axis=(-2, -1))
+    largest = gamma[:, -1]
+    ratio = gamma[:, 0] / jnp.where(largest > 0, largest, 1)
+    side = int(gamma.shape[-1])
+    fixed = -gates["normalized_gram_validity"]["threshold"] * jnp.maximum(largest, 0)
+    factor = float(gates["gram_rounding_validity"]["threshold"]["bound_factor"])
+    floor = jnp.maximum(fixed, factor * stage["rounding_bound"] + side * _UNIT_ROUNDOFF * jnp.maximum(largest, 0))
+    gram_ok = ((largest > 0) & jnp.all(jnp.isfinite(gamma), axis=-1)
+               & (gamma[:, 0] >= -floor))
+    keep = gamma > gates["normalized_gram_keep"]["threshold"] * largest[:, None]
+    keep = keep & (largest[:, None] > 0) & _within_budget(gamma, keep_budget)
+    count = jnp.sum(keep, axis=-1, dtype=jnp.int64)
+    width = side
+    if keep_budget is not None:
+        if int(keep_budget) < 0:
+            raise ValueError("a tangential pole budget must be nonnegative")
+        if carrier is None:
+            carrier = (keep_budget if matrix_sharding is None else
+                       face_ritz_carrier(matrix_sharding.mesh, keep_budget))
+        width = min(side, max(1, int(carrier)))
+        if width < min(side, int(keep_budget)):
+            raise ValueError("the reciprocal Ritz carrier must hold the full pole budget")
+    kept, values = keep[:, -width:], gamma[:, -width:]
+    z = _matrix_layout(u[..., -width:] * (kept / jnp.sqrt(jnp.where(kept, values, 1)))[:, None, :],
+                       matrix_sharding)
+    del u
+    metric = matmul(z, matmul(g_eq, z), transa="C")
+    null_identity = diagonal_like(~kept, metric)
+    correction, metric_ok, metric_diagnostics = _metric_inverse_root(
+        hermitian_part(metric) + null_identity, matmul=matmul, matrix_sharding=matrix_sharding,
+        tolerance=gates["retained_subspace_moments"]["threshold"], reference_side=side)
+    z = matmul(z, correction) * kept[:, None, :]
+    del correction
+    metric = matmul(z, matmul(g_eq, z), transa="C")
+    h_z = matmul(z, matmul(h_eq, z), transa="C")
+    t_phys = hermitian_part(h_z)
+    sentinel = -(jnp.linalg.norm(t_phys, axis=(-2, -1)) + 1)
+    spread = 1 + jnp.arange(side - width, side, dtype=sentinel.dtype) / side
+    t = _matrix_layout(t_phys + null_identity * (sentinel[:, None] * spread[None, :])[:, None, :],
+                       matrix_sharding)
+    del null_identity
+    o_z = _matrix_layout(matmul(output_eq, z), matrix_sharding)
+    wanted_metric = diagonal_like(kept, metric)
+    retained_metric_relative = (jnp.linalg.norm(metric - wanted_metric, axis=(-2, -1))
+                                / jnp.sqrt(jnp.maximum(count, 1)))
+    out = dict(
+        t=t, metric=_matrix_layout(metric, matrix_sharding), h_z=_matrix_layout(h_z, matrix_sharding),
+        o_z=o_z,
+        gram_eigh_finite=gram_eigh_finite,
+        diagonal_ok=stage["diagonal_ok"],
+        gram_ok=gram_ok, ratio=ratio,
+        gram_floor_relative=floor / jnp.where(largest > 0, largest, 1),
+        gram_spectrum_relative=gamma / jnp.where(largest > 0, largest, 1)[:, None],
+        count=count,
+        gram_condition=largest / jnp.min(jnp.where(keep, gamma, jnp.inf), axis=-1),
+        metric_ok=metric_ok,
+        retained_metric_relative=retained_metric_relative,
+    )
+    if "g_inf" in stage:
+        out["z_g_inf"] = _matrix_layout(matmul(scale[:, :, None] * z, stage["g_inf"], transa="C"),
+                                        matrix_sharding)
+    for k, v in metric_diagnostics.items():
+        out["m_" + k] = v
+    return out
+
+
+def even_output_stage(stage, poles, rotation, *, matmul, gates, matrix_sharding=None):
+    """Stage 3 (TRS-even): Ritz model, zero policy, Z-projected retained moments, and sorted columns."""
+    from gw.tangential_gates import apply_tangential_zero_policy, sort_tangential_columns
+
+    o_z, metric, h_z = stage["o_z"], stage["metric"], stage["h_z"]
+    count = stage["count"]
+    width = int(poles.shape[-1])
+    ritz_eigh_finite = (stage["gram_eigh_finite"] & jnp.all(jnp.isfinite(poles), axis=-1)
+                        & jnp.all(jnp.isfinite(rotation), axis=(-2, -1)))
+    active = jnp.arange(width)[None, :] >= width - count[:, None]
+    b = matmul(o_z, rotation * active[:, None, :]) * active[:, None, :]
+    poles = jnp.where(active, poles, 1.0)
+    model = (b, poles, active)
+    reduction = {k[2:]: v for k, v in stage.items() if k.startswith("m_")}
+    reduction.update({
+        "gram_diagonal_positive": stage["diagonal_ok"],
+        "gram_valid": stage["gram_ok"],
+        "gram_min_relative": stage["ratio"],
+        "gram_floor_relative": stage["gram_floor_relative"],
+        "gram_spectrum_relative": stage["gram_spectrum_relative"],
+        "retained_rank": count,
+        "gram_condition": stage["gram_condition"],
+        "retained_metric_positive": stage["metric_ok"],
+        "retained_metric_relative": stage["retained_metric_relative"],
+        "ritz_eigh_finite": ritz_eigh_finite,
+    })
+    model, zero = apply_tangential_zero_policy(model, gates=gates)
+    retained = {}
+    if "z_g_inf" in stage:
+        _, poles_z, active_z = model
+        rot_act = rotation * active_z[:, None, :]
+        a = matmul(rot_act, stage["z_g_inf"], transa="C")
+        u_proj = matmul(rot_act, a)
+        for name, operator, weight in (("M1", metric, jnp.ones_like(poles_z)), ("M3", h_z, poles_z)):
+            exact = matmul(u_proj, matmul(operator, u_proj), transa="C") / 2
+            reconstructed = matmul(a, a * weight[:, :, None], transa="C") / 2
+            norm = jnp.linalg.norm(exact, axis=(-2, -1))
+            defect = jnp.linalg.norm(reconstructed - exact, axis=(-2, -1))
+            retained[name] = jnp.where(norm > 0, defect / jnp.where(norm > 0, norm, 1),
+                                       jnp.where(defect == 0, 0, jnp.inf))
+    model, permutation = sort_tangential_columns(model, matrix_sharding=matrix_sharding)
+    return model, (), (reduction, zero, retained, permutation)
+
+
 ORIENTATION_PAIR_REFUSAL = ("GATE tangential_orientation_pair: got: finite columns not in mirrored halves; want: [X(z); X(-z)] on one direction set and paired k0/k1 columns; why: the ordered cut acts in the paired basis")
 
 

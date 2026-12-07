@@ -40,9 +40,11 @@ namespace lorrax_ffi::fourier_plan_rocm {
 namespace ffi = ::xla::ffi;
 namespace fpc = ::lorrax_ffi::fourier_plan_common;
 using fpc::RemapShape;
+using fpc::RemapT2D;
 using fpc::fill_fast_div32;
 using fpc::fits_int;
 using fpc::kIntMax;
+using fpc::match_remap_t2d;
 using fpc::prod;
 
 static ffi::Error err(const std::string& what) {
@@ -177,9 +179,11 @@ static const char* kRemapPhaseSrc = R"__lrx__(
 struct Z { double x, y; };
 struct RemapShape {
     int d;
+    int k_ax[3];
     long long batch;
     long long out_ext[3];
-    long long in_ext[3];
+    long long in_stride[3];
+    long long in_vol;
     const int* map[3];
     unsigned int fd_d[3];
     unsigned int fd_mul[3];
@@ -213,7 +217,7 @@ lrx_plan_remap_phase(const Z* __restrict__ in, Z* __restrict__ out, RemapShape s
     const bool real_scale = (si == 0.0);
     const long long step = (long long)gridDim.x * blockDim.x;
     for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += step) {
-        long long src = 0, stride = 1, b = 0;
+        long long src = 0, b = 0;
         long long coord[3] = {0, 0, 0};
         bool zero = false;
         if (use_u32) {
@@ -225,13 +229,12 @@ lrx_plan_remap_phase(const Z* __restrict__ in, Z* __restrict__ out, RemapShape s
                     rem = lrx_fast_divmod32(rem, sh.fd_d[a], sh.fd_mul[a], sh.fd_sh1[a], sh.fd_sh2[a], o);
                     const long long j = sh.map[a] ? (long long)sh.map[a][o] : (long long)o;
                     zero |= (j < 0);
-                    src += j * stride;
-                    stride *= sh.in_ext[a];
+                    src += j * sh.in_stride[a];
                     if (has_phase) coord[a] = pd.pm[a] ? (long long)pd.pm[a][o] : (long long)o;
                 }
             }
             b = (long long)rem;
-            src += b * stride;
+            src += b * sh.in_vol;
         } else {
             long long rem = i;
             for (int a = sh.d - 1; a >= 0; --a) {
@@ -239,12 +242,11 @@ lrx_plan_remap_phase(const Z* __restrict__ in, Z* __restrict__ out, RemapShape s
                 rem /= sh.out_ext[a];
                 const long long j = sh.map[a] ? (long long)sh.map[a][o] : o;
                 zero |= (j < 0);
-                src += j * stride;
-                stride *= sh.in_ext[a];
+                src += j * sh.in_stride[a];
                 if (has_phase) coord[a] = pd.pm[a] ? (long long)pd.pm[a][o] : o;
             }
             b = rem;
-            src += b * stride;
+            src += b * sh.in_vol;
         }
         if (zero) {
             out[i] = Z{0.0, 0.0};
@@ -266,7 +268,7 @@ lrx_plan_remap_phase(const Z* __restrict__ in, Z* __restrict__ out, RemapShape s
             double phi = 0.0;
 #pragma unroll
             for (int a = 0; a < 3; ++a) {
-                if (a < sh.d) phi += kv[a] * ((double)coord[a] * pd.inv_n[a]);
+                if (a < sh.d) phi += kv[sh.k_ax[a]] * ((double)coord[a] * pd.inv_n[a]);
             }
             double sp = 0.0, cp = 1.0;
             sincospi(2.0 * phi, &sp, &cp);
@@ -278,6 +280,99 @@ lrx_plan_remap_phase(const Z* __restrict__ in, Z* __restrict__ out, RemapShape s
     }
 }
 )__lrx__";
+
+static const char* kRemapT2DSrc = R"__lrx__(
+struct Z { double x, y; };
+struct RemapT2D {
+    long long batch;
+    long long r_in;
+    long long c_in;
+    long long c_out;
+    long long r_out;
+    const int* map_c;
+    const int* map_r;
+};
+extern "C" __global__ void __launch_bounds__(256)
+lrx_plan_remap_t2d(const Z* __restrict__ in, Z* __restrict__ out, RemapT2D t2d,
+                   long long tiles_c, long long tiles_r, long long total_tiles,
+                   double sr, double si) {
+    __shared__ Z tile[16][17];
+    const bool unit = (sr == 1.0 && si == 0.0);
+    const bool real_scale = (si == 0.0);
+    for (long long tidx = (long long)blockIdx.x; tidx < total_tiles; tidx += (long long)gridDim.x) {
+        const long long tr = tidx % tiles_r;
+        const long long tmp = tidx / tiles_r;
+        const long long tc = tmp % tiles_c;
+        const long long b = tmp / tiles_c;
+        const long long ro0 = tr * 16;
+        const long long co0 = tc * 16;
+        const long long ro = ro0 + (long long)threadIdx.y;
+        const long long co = co0 + (long long)threadIdx.x;
+        if (ro < t2d.r_out && co < t2d.c_out) {
+            const long long ri = t2d.map_r ? (long long)t2d.map_r[ro] : ro;
+            const long long ci = t2d.map_c ? (long long)t2d.map_c[co] : co;
+            Z v = (ri < 0 || ci < 0) ? Z{0.0, 0.0} : in[(b * t2d.r_in + ri) * t2d.c_in + ci];
+            if (!unit) v = real_scale ? Z{sr * v.x, sr * v.y} : Z{sr * v.x - si * v.y, sr * v.y + si * v.x};
+            tile[threadIdx.y][threadIdx.x] = v;
+        }
+        __syncthreads();
+        const long long co_w = co0 + (long long)threadIdx.y;
+        const long long ro_w = ro0 + (long long)threadIdx.x;
+        if (co_w < t2d.c_out && ro_w < t2d.r_out) {
+            out[(b * t2d.c_out + co_w) * t2d.r_out + ro_w] = tile[threadIdx.x][threadIdx.y];
+        }
+        __syncthreads();
+    }
+}
+)__lrx__";
+
+static ffi::Error remap_t2d_kernel(int dev, const std::string& cache_dir, rtc::Function* out) {
+    static std::mutex mu;
+    static std::map<int, rtc::Function> built;
+    std::lock_guard<std::mutex> lk(mu);
+    if (auto it = built.find(dev); it != built.end()) { *out = it->second; return ffi::Error::Success(); }
+    const rtc::DriverApi& dapi = rtc::driver_api();
+    if (!dapi.ok) return err("remap_t2d: module API: " + dapi.err);
+    std::string arch;
+    LORRAX_GPU_CHECK(lrx::gpu::device_arch(dev, &arch));
+    rtc::Program prog;
+    prog.src = kRemapT2DSrc;
+    prog.name = "lrx_plan_remap_t2d.hip";
+    prog.kernel = "lrx_plan_remap_t2d";
+    prog.defs = {rtc::kOptOption, "-std=c++17", rtc::arch_option(arch)};
+    std::string missing;
+    const std::string key_hex = rtc::hex16(rtc::key(prog, &missing));
+    const std::string dir = missing.empty() ? cache_dir : std::string();
+    const std::string path =
+        dir.empty() ? std::string() : dir + "/plan_remap_t2d_" + rtc::arch_tag(arch) + "_" + key_hex + rtc::kImageExt;
+    rtc::Image img;
+    std::string where, e;
+    if (!rtc::build(prog, dir, path, key_hex, &img, &where, &e)) return err("remap_t2d: " + where + ": " + e);
+    if (mklpin::announce_here())
+        std::fprintf(stderr, "[fourier_plan] ROCM remap_t2d kernel %s: %s in %.1f ms (%s)\n", arch.c_str(),
+                     img.from_disk ? "disk-cache hit" : "hipRTC built", img.ms,
+                     path.empty() ? "not cached" : (img.from_disk || img.stored ? path.c_str() : "store FAILED"));
+    *out = built[dev] = img.fn;
+    return ffi::Error::Success();
+}
+
+static ffi::Error launch_remap_t2d(rtc::Function fn, const void* in, void* out, const RemapT2D& t2d,
+                                   double sr, double si, lrx::gpu::Stream stream) {
+    long long tiles_c = (t2d.c_out + 15) / 16;
+    long long tiles_r = (t2d.r_out + 15) / 16;
+    long long total_tiles = t2d.batch * tiles_c * tiles_r;
+    if (total_tiles == 0) return ffi::Error::Success();
+    long long blocks = std::min<long long>(total_tiles, 65535LL * 64);
+    const void* X = in;
+    void* Y = out;
+    RemapT2D desc = t2d;
+    void* args[] = {&X, &Y, &desc, &tiles_c, &tiles_r, &total_tiles, &sr, &si};
+    const rtc::Result r = rtc::driver_api().LaunchKernel(fn, unsigned(blocks), 1, 1, 16u, 16u, 1u, 0,
+                                                         reinterpret_cast<rtc::Stream>(stream), args, nullptr);
+    if (r != rtc::kOk)
+        return err(std::string(LRX_MODULE_API "ModuleLaunchKernel (remap_t2d): ") + rtc::err_string(r));
+    return ffi::Error::Success();
+}
 
 static ffi::Error remap_kernel(int dev, const std::string& cache_dir, rtc::Function* out) {
     static std::mutex mu;
@@ -351,6 +446,8 @@ struct Step {
     int64_t loops = 1, loop_stride = 0;
     size_t work = 0;
     int64_t in_ext[3]{}, out_ext[3]{};
+    int dst_slot = -1;
+    bool in_place = false;
 };
 
 struct Plan {
@@ -416,6 +513,8 @@ static ffi::Error build_plan(Plan& p, int64_t batch, const fpc::PlanAttrs& a, in
     for (const fpc::SchedStep& ss : sched.steps) {
         Step st;
         st.sr = ss.sr;
+        st.dst_slot = ss.dst_slot;
+        st.in_place = ss.in_place;
         for (int b = 0; b < d; ++b) { st.in_ext[b] = ss.in_ext[b]; st.out_ext[b] = ss.out_ext[b]; }
         if (ss.kind == fpc::SchedStep::kGemm) {
             st.kind = Step::kGemm;
@@ -428,9 +527,11 @@ static ffi::Error build_plan(Plan& p, int64_t batch, const fpc::PlanAttrs& a, in
             st.kind = Step::kRemap;
             st.remap.d = d;
             st.remap.batch = batch;
+            st.remap.in_vol = ss.in_vol;
             for (int ax = 0; ax < d; ++ax) {
-                st.remap.in_ext[ax] = ss.in_ext[ax];
                 st.remap.out_ext[ax] = ss.out_ext[ax];
+                st.remap.in_stride[ax] = ss.in_stride[ax];
+                st.remap.k_ax[ax] = ss.k_ax[ax];
                 if (!ss.maps[ax].empty()) {
                     int32_t* dm = nullptr;
                     if (auto e = upload(p, ss.maps[ax], &dm); e.failure()) return e;
@@ -622,13 +723,21 @@ static ffi::Error run(lrx::gpu::Stream stream, ffi::AnyBuffer x, ffi::RemainingA
     if (ph.pre_k != nullptr && !fuse_pre && !pre_before_fft && !p->steps.empty())
         return bad("ROCm pre_kvecs requires leading remap or FFT step (apply pre-phase before leading GEMM)");
 
-    bool need_remap = (ph.pre_k != nullptr || ph.post_k != nullptr), any_gemm = false;
-    for (const Step& st : p->steps) {
-        need_remap |= (st.kind == Step::kRemap);
+    bool need_remap = (ph.pre_k != nullptr || ph.post_k != nullptr), need_t2d = false, any_gemm = false;
+    for (size_t i = 0; i < p->steps.size(); ++i) {
+        const Step& st = p->steps[i];
+        const bool last = (i + 1 == p->steps.size());
+        if (st.kind == Step::kRemap) {
+            RemapT2D dummy{};
+            const bool phased = (i == 0 && fuse_pre) || (last && fuse_post);
+            if (!phased && match_remap_t2d(st.remap, &dummy)) need_t2d = true;
+            else need_remap = true;
+        }
         any_gemm |= (st.kind == Step::kGemm);
     }
-    rtc::Function remap_fn = nullptr;
+    rtc::Function remap_fn = nullptr, remap_t2d_fn = nullptr;
     if (need_remap) FFI_RETURN_IF_ERROR(remap_kernel(dev, std::string(cubin_dir), &remap_fn));
+    if (need_t2d) FFI_RETURN_IF_ERROR(remap_t2d_kernel(dev, std::string(cubin_dir), &remap_t2d_fn));
 
     void* work = std::max(p->max_work, p->rb_ws) ? arena + offsets[0] : nullptr;
     void* buf[2] = {p->buf_elems[0] ? arena + offsets[1] : nullptr,
@@ -646,11 +755,10 @@ static ffi::Error run(lrx::gpu::Stream stream, ffi::AnyBuffer x, ffi::RemainingA
         static constexpr double kUnitInv[3] = {1.0, 1.0, 1.0};
         static constexpr const int32_t* kNullPm[3] = {nullptr, nullptr, nullptr};
         const void* src = x.untyped_data();
-        int which = 0;
         for (size_t i = 0; i < p->steps.size(); ++i) {
             Step& st = p->steps[i];
             const bool last = (i + 1 == p->steps.size());
-            void* dst = last ? y->untyped_data() : buf[which];
+            void* dst = (st.dst_slot < 0) ? y->untyped_data() : buf[st.dst_slot];
             if (st.kind == Step::kGemm) {
                 std::string refusal;
                 const RbStatus s = gemm_step(A, dh->h, st, d, batch, src, dst, &refusal);
@@ -660,19 +768,26 @@ static ffi::Error run(lrx::gpu::Stream stream, ffi::AnyBuffer x, ffi::RemainingA
                                std::to_string(st.axis) + " (" + A.rocblas_path + ")");
             } else if (st.kind == Step::kRemap) {
                 if (i == 0 && fuse_pre) {
-                    const int32_t* pm[3] = {
-                        st.remap.map[0] ? nullptr : p->in_pos[0],
-                        st.remap.map[1] ? nullptr : p->in_pos[1],
-                        st.remap.map[2] ? nullptr : p->in_pos[2],
-                    };
+                    double inv_p[3] = {1.0, 1.0, 1.0};
+                    const int32_t* pm[3] = {nullptr, nullptr, nullptr};
+                    for (int ax = 0; ax < d; ++ax) {
+                        const int lax = st.remap.k_ax[ax];
+                        inv_p[ax] = p->inv_n[lax];
+                        pm[ax] = st.remap.map[ax] ? nullptr : p->in_pos[lax];
+                    }
                     FFI_RETURN_IF_ERROR(launch_remap_phase(remap_fn, src, dst, st.remap, st.sr, st.si,
-                                                           ph.pre_k, ph.pre_stride, p->inv_n, pm, stream));
+                                                           ph.pre_k, ph.pre_stride, inv_p, pm, stream));
                 } else if (last && fuse_post) {
                     FFI_RETURN_IF_ERROR(launch_remap_phase(remap_fn, src, dst, st.remap, st.sr, st.si,
                                                            ph.post_k, ph.post_stride, p->inv_n, p->out_pos, stream));
                 } else {
-                    FFI_RETURN_IF_ERROR(launch_remap_phase(remap_fn, src, dst, st.remap, st.sr, st.si,
-                                                           nullptr, 1, kUnitInv, kNullPm, stream));
+                    RemapT2D t2d{};
+                    if (remap_t2d_fn != nullptr && match_remap_t2d(st.remap, &t2d)) {
+                        FFI_RETURN_IF_ERROR(launch_remap_t2d(remap_t2d_fn, src, dst, t2d, st.sr, st.si, stream));
+                    } else {
+                        FFI_RETURN_IF_ERROR(launch_remap_phase(remap_fn, src, dst, st.remap, st.sr, st.si,
+                                                               nullptr, 1, kUnitInv, kNullPm, stream));
+                    }
                 }
             } else {
                 if (i == 0 && pre_before_fft) {
@@ -692,7 +807,6 @@ static ffi::Error run(lrx::gpu::Stream stream, ffi::AnyBuffer x, ffi::RemainingA
             }
             LORRAX_GPU_CHECK(lrx::gpu::peek_at_last_error());
             src = dst;
-            which ^= 1;
         }
         if (p->steps.empty()) {
             if (ph.pre_k != nullptr) {

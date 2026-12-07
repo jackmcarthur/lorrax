@@ -773,6 +773,59 @@ def _close_rsvd_cut(row, count, multiplet_tol):
     return count
 
 
+def _rsvd_max_extra(n: int, ell: int) -> int:
+    """FLOP-breakeven cap on extra rSVD subspace-iteration rounds."""
+    return max(1, min(
+        _RSVD_MAX_EXTRA_ROUNDS,
+        int(math.ceil(0.6 * float(n) / max(1.0, float(ell)) / float(_RSVD_EXTRA_CHUNK))),
+    ))
+
+
+def _rsvd_certify_residuals(s_cur, res_col, *, n: int, ell: int, k_cert: int, live=None):
+    """Per-row rSVD residual certification with backward IEEE-754 rounding floor.
+
+    Adding ``32 * sqrt(n) * eps * s_max`` to the column tolerance prevents chasing
+    sub-epsilon rounding noise on small singular values (e.g. ``s_j ~ 1e-4 * s_0`` at
+    ``n = 4512``) while preserving ``< 1e-12`` subspace accuracy and Takagi closure.
+    Returns ``(ok, worst_ratio, rho)``.
+    """
+    tiny = float(np.finfo(np.float64).tiny)
+    eps = float(np.finfo(np.float64).eps)
+    roundoff_floor = 32.0 * math.sqrt(float(n)) * eps
+    idx = jnp.arange(ell)[None, :]
+    s_max = jnp.max(s_cur, axis=-1, keepdims=True)
+    ref_s = s_cur[:, k_cert - 1:k_cert]
+    near_cut = (idx >= k_cert - 1) & (
+        jnp.abs(s_cur - ref_s) <= 1e-3 * jnp.maximum(ref_s, s_cur)
+    )
+    last_mult = jnp.max(jnp.where(near_cut, idx, k_cert - 1), axis=-1, keepdims=True)
+    guard_end = jnp.minimum(ell - 1, last_mult + 1)
+    req = (idx <= guard_end) & ((s_cur > 1e-4 * s_max) | (idx == 0))
+    tol_col = jnp.maximum(_RSVD_RESIDUAL_TOL * s_cur + roundoff_floor * s_max, tiny)
+    worst_ratio = jnp.max(jnp.where(req, res_col / tol_col, 0.0), axis=-1)
+    ok = (s_max[:, 0] <= 0.0) | (jnp.isfinite(worst_ratio) & (worst_ratio <= 1.0))
+    if live is not None:
+        ok = (~live) | ok
+    s_edge = s_cur[:, ell - 1]
+    s_req_min = jnp.min(jnp.where(req, s_cur, jnp.inf), axis=-1)
+    rho = jnp.where(
+        jnp.isfinite(s_req_min) & (s_req_min > 0.0),
+        jnp.minimum((s_edge / jnp.maximum(s_req_min, tiny)) ** 2, 1.0),
+        0.0,
+    )
+    return ok, worst_ratio, rho
+
+
+def _rsvd_need_more(ok, worst_ratio, rho, rnd, max_extra: int):
+    """True when another subspace-iteration chunk can plausibly certify remaining rows."""
+    rem_steps = jnp.maximum(0, (max_extra - rnd) * _RSVD_EXTRA_CHUNK).astype(jnp.float64)
+    can_reach = ok | (
+        jnp.isfinite(worst_ratio)
+        & (worst_ratio * jnp.power(jnp.maximum(rho, 1e-30), rem_steps) <= 100.0)
+    )
+    return (~jnp.all(ok)) & jnp.all(can_reach) & (rnd < max_extra)
+
+
 @lru_cache(maxsize=32)
 def _rsvd_batch_kernel_impl(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_STEPS):
     """Self-certified rank-local block subspace iteration for batch-layout W ``[B, n, n]``.
@@ -780,11 +833,11 @@ def _rsvd_batch_kernel_impl(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_S
     Runs ``n_power - 1`` pure BLAS-3 CholQR2 power steps ``v <- qr(W^H qr(W v))``
     followed by a ``(2*ell x 2*ell)`` Hermitian dilation ``eigh_local`` on ``R``
     (zero ``gesvd``), then certifies the exact right-singular residual
-    ``||W^H u_j - s_j v_j||_2 / s_j <= _RSVD_RESIDUAL_TOL`` so complex-symmetric
-    conjugate-port closure (``span(W V) = span(conj(V))``) is preserved to
-    machine precision.  Unconverged rows iterate extra power chunks and, if
-    still uncertified, fall back transparently inside ``lax.cond`` to exact
-    ``eigh_local(W^H W)`` (zero overhead on well-separated spectra).
+    ``||W^H u_j - s_j v_j||_2`` against backward-stable machine precision so
+    complex-symmetric conjugate-port closure (``span(W V) = span(conj(V))``) is
+    preserved to machine precision.  Unconverged rows iterate extra power chunks
+    and, if still uncertified, fall back transparently inside ``lax.cond`` to
+    exact ``eigh_local(W^H W)`` (zero overhead on well-separated spectra).
     """
     from jax import shard_map
     py = int(mesh.shape["y"])
@@ -793,7 +846,7 @@ def _rsvd_batch_kernel_impl(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_S
     out_v = NamedSharding(mesh, batch)
     n_iters = max(0, int(n_power) - 1)
     k_cert = _rsvd_cert_width(ell)
-    tiny = float(np.finfo(np.float64).tiny)
+    max_extra = _rsvd_max_extra(n, ell)
 
     def _local(w_loc, real_rows):
         local_b = int(w_loc.shape[0])
@@ -808,7 +861,6 @@ def _rsvd_batch_kernel_impl(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_S
         v_init = jnp.broadcast_to(v0[None], (local_b, n, ell))
         eye2 = jnp.eye(2 * ell, dtype=jnp.complex128)
         sqrt2 = jnp.asarray(math.sqrt(2.0), dtype=jnp.float64)
-        idx = jnp.arange(ell)[None, :]
 
         def _power_step(_, v_cur):
             u_cur = distrib_la.batched_chol_qr2(jnp.matmul(w, v_cur), return_r=False)
@@ -823,43 +875,35 @@ def _rsvd_batch_kernel_impl(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_S
             w_d, evec_d = distrib_la.eigh_local(dil)
             s_cur = jnp.where(live[:, None], jnp.maximum(w_d[:, ::-1][:, :ell], 0.0), 0.0)
             top_d = sqrt2 * evec_d[:, :, ::-1][:, :, :ell]
-            u_cur = jnp.matmul(q_u, top_d[:, :ell, :])
+            # Reuse wh_q = W^H @ q_u both for certification (wh_u = wh_q @ top_u)
+            # and as the first free power step if an extra round is needed.
+            wh_q = jnp.matmul(wh, q_u)
+            wh_u = jnp.matmul(wh_q, top_d[:, :ell, :])
             v_rot = jnp.matmul(v_cur, top_d[:, ell:, :])
-            res_col = jnp.linalg.norm(
-                jnp.matmul(wh, u_cur) - v_rot * s_cur[:, None, :], axis=-2
-            )
-            s_max = jnp.max(s_cur, axis=-1, keepdims=True)
-            ref_s = s_cur[:, k_cert - 1:k_cert]
-            near_cut = (idx >= k_cert - 1) & (
-                jnp.abs(s_cur - ref_s) <= 1e-3 * jnp.maximum(ref_s, s_cur)
-            )
-            last_mult = jnp.max(jnp.where(near_cut, idx, k_cert - 1), axis=-1, keepdims=True)
-            guard_end = jnp.minimum(ell - 1, last_mult + 1)
-            req = (idx <= guard_end) & ((s_cur > 1e-4 * s_max) | (idx == 0))
-            denom = jnp.maximum(jnp.maximum(s_cur, 1e-5 * s_max), tiny)
-            rel_res = jnp.max(jnp.where(req, res_col / denom, 0.0), axis=-1)
-            ok = (
-                (~live)
-                | (s_max[:, 0] <= 0.0)
-                | (jnp.isfinite(rel_res) & (rel_res <= _RSVD_RESIDUAL_TOL))
-            )
-            return v_cur, s_cur, v_rot, ok
+            res_col = jnp.linalg.norm(wh_u - v_rot * s_cur[:, None, :], axis=-2)
+            ok, worst_ratio, rho = _rsvd_certify_residuals(
+                s_cur, res_col, n=n, ell=ell, k_cert=k_cert, live=live)
+            return wh_q, s_cur, v_rot, ok, worst_ratio, rho
 
         v_start = jax.lax.fori_loop(0, n_iters, _power_step, v_init) if n_iters > 0 else v_init
-        v_cur0, s0, v_rot0, ok0 = _extract_and_certify(v_start)
+        wh_q0, s0, v_rot0, ok0, ratio0, rho0 = _extract_and_certify(v_start)
 
         def _need_more(carry):
-            _, _, _, ok, rnd = carry
-            return (~jnp.all(ok)) & (rnd < _RSVD_MAX_EXTRA_ROUNDS)
+            _, _, _, ok, worst_ratio, rho, rnd = carry
+            return _rsvd_need_more(ok, worst_ratio, rho, rnd, max_extra)
 
         def _extra_round(carry):
-            v_cur, _, _, _, rnd = carry
-            v_next = jax.lax.fori_loop(0, _RSVD_EXTRA_CHUNK, _power_step, v_cur)
-            v_c, s_c, v_r, ok_c = _extract_and_certify(v_next)
-            return v_c, s_c, v_r, ok_c, rnd + 1
+            wh_q_cur, _, _, _, _, _, rnd = carry
+            v_step1 = distrib_la.batched_chol_qr2(wh_q_cur, return_r=False)
+            v_next = (
+                jax.lax.fori_loop(0, _RSVD_EXTRA_CHUNK - 1, _power_step, v_step1)
+                if _RSVD_EXTRA_CHUNK > 1 else v_step1
+            )
+            wh_qc, s_c, v_r, ok_c, ratio_c, rho_c = _extract_and_certify(v_next)
+            return wh_qc, s_c, v_r, ok_c, ratio_c, rho_c, rnd + 1
 
-        _, s_loc, v_loc, ok_fin, _ = jax.lax.while_loop(
-            _need_more, _extra_round, (v_cur0, s0, v_rot0, ok0, jnp.int32(0))
+        _, s_loc, v_loc, ok_fin, _, _, _ = jax.lax.while_loop(
+            _need_more, _extra_round, (wh_q0, s0, v_rot0, ok0, ratio0, rho0, jnp.int32(0))
         )
 
         def _exact_fallback(_):
@@ -941,7 +985,6 @@ def _rsvd_face_kernel(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_STEPS):
     rep = NamedSharding(mesh, P())
     m_loc, k_loc = n // px, ell // py
     k_cert = _rsvd_cert_width(ell)
-    tiny = float(np.finfo(np.float64).tiny)
 
     def _probe_local(w_ref):
         b = int(w_ref.shape[0])
@@ -994,73 +1037,82 @@ def _rsvd_face_kernel(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_STEPS):
             y = mm(y, t_face)
         return y
 
-    @partial(jax.jit, out_shardings=(rep, face))
+    max_extra = _rsvd_max_extra(n, ell)
+    sqrt2 = jnp.asarray(math.sqrt(2.0), dtype=jnp.float64)
+
+    def _agree_bool(flag):
+        # Agree scalar/vector booleans across all mesh ranks (pmin) so 1-ULP
+        # rank-local eigh_local differences can never diverge NCCL/RCCL collectives.
+        return shard_map(
+            lambda c: jax.lax.pmin(c, ("x", "y")),
+            mesh=mesh, in_specs=P(), out_specs=P(), check_vma=False,
+        )(flag.astype(jnp.int32)).astype(jnp.bool_)
+
+    @distrib_la.cuda_lhs_jit(mesh, out_shardings=(rep, face))
     def _run(w):
         omega = shard_map(
             _probe_local, mesh=mesh, in_specs=(P(None, "x", "y"),),
             out_specs=P(None, "x", "y"), check_vma=False)(w)
-        idx = jnp.arange(ell)[None, :]
+        n_b = int(w.shape[0])
+
+        def _power_step(_, v_cur):
+            return _ortho(mm(w, _ortho(mm(w, v_cur)), transa="C"))
 
         def _extract_and_certify(v_cur):
+            # Jordan-Wielandt Hermitian dilation on R = Q_u^H (W V) avoids Y^H Y
+            # condition-number squaring and reuses wh_q = W^H Q_u for free extra steps.
             y = mm(w, v_cur)
-            gy = shard_map(
+            q_u = _ortho(y)
+            r_u = shard_map(
                 _gather_small, mesh=mesh, in_specs=(P(None, "x", "y"),),
-                out_specs=P(), check_vma=False)(mm(y, y, transa="C"))
-            gy = 0.5 * (gy + jnp.conj(jnp.swapaxes(gy, -1, -2)))
-            lam, u = distrib_la.eigh_local(gy)
-            lam = lam[:, ::-1]
-            u = u[:, :, ::-1]
-            s = jnp.sqrt(jnp.maximum(lam, 0.0))
-            t_face = shard_map(
+                out_specs=P(), check_vma=False)(mm(q_u, y, transa="C"))
+            dil = jnp.zeros((n_b, 2 * ell, 2 * ell), dtype=jnp.complex128)
+            dil = dil.at[:, :ell, ell:].set(r_u)
+            dil = dil.at[:, ell:, :ell].set(jnp.conj(jnp.swapaxes(r_u, -1, -2)))
+            w_d, evec_d = distrib_la.eigh_local(dil)
+            s = jnp.maximum(w_d[:, ::-1][:, :ell], 0.0)
+            top_d = sqrt2 * evec_d[:, :, ::-1][:, :, :ell]
+            top_u_face = shard_map(
                 _tile_small, mesh=mesh, in_specs=(P(),),
-                out_specs=P(None, "x", "y"), check_vma=False)(u)
-            v_right = mm(v_cur, t_face)
-            s_max = jnp.max(s, axis=-1, keepdims=True)
-            s_floor = jnp.maximum(1e-5 * s_max, tiny)
-            inv_s = jnp.where(s > s_floor, 1.0 / jnp.maximum(s, s_floor), 0.0)
-            u_inv_face = shard_map(
+                out_specs=P(None, "x", "y"), check_vma=False)(top_d[:, :ell, :])
+            top_v_face = shard_map(
                 _tile_small, mesh=mesh, in_specs=(P(),),
-                out_specs=P(None, "x", "y"), check_vma=False)(u * inv_s[:, None, :])
-            u_left = mm(y, u_inv_face)
-            wh_u = mm(w, u_left, transa="C")
+                out_specs=P(None, "x", "y"), check_vma=False)(top_d[:, ell:, :])
+            wh_q = mm(w, q_u, transa="C")
+            wh_u = mm(wh_q, top_u_face)
+            v_right = mm(v_cur, top_v_face)
             v_scaled = shard_map(
                 _scale_face_cols, mesh=mesh, in_specs=(P(None, "x", "y"), P()),
                 out_specs=P(None, "x", "y"), check_vma=False)(v_right, s)
             res_col = shard_map(
                 _col_norms_face, mesh=mesh, in_specs=(P(None, "x", "y"),),
                 out_specs=P(), check_vma=False)(wh_u - v_scaled)
-            ref_s = s[:, k_cert - 1:k_cert]
-            near_cut = (idx >= k_cert - 1) & (
-                jnp.abs(s - ref_s) <= 1e-3 * jnp.maximum(ref_s, s)
-            )
-            last_mult = jnp.max(jnp.where(near_cut, idx, k_cert - 1), axis=-1, keepdims=True)
-            guard_end = jnp.minimum(ell - 1, last_mult + 1)
-            req = (idx <= guard_end) & ((s > 1e-4 * s_max) | (idx == 0))
-            rel_res = jnp.max(jnp.where(req, res_col / jnp.maximum(s, s_floor), 0.0), axis=-1)
-            ok = (s_max[:, 0] <= 0.0) | (jnp.isfinite(rel_res) & (rel_res <= _RSVD_RESIDUAL_TOL))
-            return v_cur, s, v_right, ok
+            ok, worst_ratio, rho = _rsvd_certify_residuals(
+                s, res_col, n=n, ell=ell, k_cert=k_cert)
+            return wh_q, s, v_right, ok, worst_ratio, rho
 
-        v = _ortho(mm(w, mm(w, omega), transa="C"))
-        v = jax.lax.fori_loop(
-            0, n_power - 1,
-            lambda _, v_cur: _ortho(mm(w, mm(w, v_cur), transa="C")), v)
-        v0, s0, vr0, ok0 = _extract_and_certify(v)
+        v_init = _ortho(omega)
+        v = jax.lax.fori_loop(0, max(0, int(n_power) - 1), _power_step, v_init) if int(n_power) > 1 else v_init
+        wh_q0, s0, vr0, ok0, ratio0, rho0 = _extract_and_certify(v)
 
         def _need_more(carry):
-            _, _, _, ok, rnd = carry
-            return (~jnp.all(ok)) & (rnd < 4)
+            _, _, _, ok, worst_ratio, rho, rnd = carry
+            return _agree_bool(_rsvd_need_more(ok, worst_ratio, rho, rnd, max_extra))
 
         def _extra_round(carry):
-            v_cur, _, _, _, rnd = carry
-            v_next = jax.lax.fori_loop(
-                0, _RSVD_EXTRA_CHUNK,
-                lambda _, vc: _ortho(mm(w, mm(w, vc), transa="C")), v_cur)
-            vc, sc, vrc, okc = _extract_and_certify(v_next)
-            return vc, sc, vrc, okc, rnd + 1
+            wh_q_cur, _, _, _, _, _, rnd = carry
+            v_step1 = _ortho(wh_q_cur)
+            v_next = (
+                jax.lax.fori_loop(0, _RSVD_EXTRA_CHUNK - 1, _power_step, v_step1)
+                if _RSVD_EXTRA_CHUNK > 1 else v_step1
+            )
+            wh_qc, sc, vrc, okc, ratio_c, rho_c = _extract_and_certify(v_next)
+            return wh_qc, sc, vrc, okc, ratio_c, rho_c, rnd + 1
 
-        _, s, v_right, ok_fin, _ = jax.lax.while_loop(
-            _need_more, _extra_round, (v0, s0, vr0, ok0, jnp.int32(0))
+        _, s, v_right, ok_fin, _, _, _ = jax.lax.while_loop(
+            _need_more, _extra_round, (wh_q0, s0, vr0, ok0, ratio0, rho0, jnp.int32(0))
         )
+        ok_fin = _agree_bool(ok_fin)
         # Signal uncertified rows via NaN so _randomized_right_singular_vectors falls back to exact eigh.
         s = jnp.where(ok_fin[:, None], s, jnp.nan)
         return s, v_right
