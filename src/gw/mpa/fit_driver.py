@@ -44,6 +44,7 @@ protocol grid they were evaluated on is stamped beside them.
 from __future__ import annotations
 
 
+import concurrent.futures
 import functools
 import os
 import time
@@ -78,93 +79,317 @@ def _fit_eig(solve):
     return "lapack" if solve == "thiele" else _FIT_EIG
 
 
-@functools.lru_cache(maxsize=None)
-def _scalar_fit_kernel(n_p, guard_items, rcond, solve):
-    """One replicated scalar fit using the selected stamped policy."""
-    import jax
-    import jax.numpy as jnp
-
-    guards = dict(guard_items)
-    n = int(n_p)
-    eig = _fit_eig(solve)
-
-    @jax.jit
-    def _kernel(samples, z):
-        return pade_fit.fit_mpa_poles(
-            samples, z, n, guards=guards, rcond=float(rcond),
-            eig=eig, solve=solve)
-
-    return _kernel
+def _host_eigvals(M):
+    n = M.shape[0]
+    if not np.all(np.isfinite(M)):
+        return np.full((n,), np.nan + 1j * np.nan, dtype=np.complex128)
+    try:
+        return np.linalg.eigvals(M).astype(np.complex128, copy=False)
+    except np.linalg.LinAlgError:
+        return np.full((n,), np.nan + 1j * np.nan, dtype=np.complex128)
 
 
-def _scalar_kernel(n_p, guards, rcond, solve):
-    resolved = pade_fit._resolve_guards(guards)
-    pade_fit._check_solve_mode(solve)
-    return _scalar_fit_kernel(int(n_p), tuple(sorted(resolved.items())), float(rcond), solve)
+def _host_svd(A, *, compute_uv=True):
+    m, k = A.shape
+    r = min(m, k)
+    if not np.all(np.isfinite(A)):
+        s_nan = np.full((r,), np.nan, dtype=np.float64)
+        if not compute_uv:
+            return s_nan
+        return (
+            np.full((m, r), np.nan + 1j * np.nan, dtype=np.complex128),
+            s_nan,
+            np.full((r, k), np.nan + 1j * np.nan, dtype=np.complex128),
+        )
+    try:
+        return np.linalg.svd(A, full_matrices=False, compute_uv=compute_uv)
+    except np.linalg.LinAlgError:
+        s_nan = np.full((r,), np.nan, dtype=np.float64)
+        if not compute_uv:
+            return s_nan
+        return (
+            np.full((m, r), np.nan + 1j * np.nan, dtype=np.complex128),
+            s_nan,
+            np.full((r, k), np.nan + 1j * np.nan, dtype=np.complex128),
+        )
+
+
+def _host_solve(A, rhs):
+    if not (np.all(np.isfinite(A)) and np.all(np.isfinite(rhs))):
+        return np.full(rhs.shape, np.nan + 1j * np.nan, dtype=np.complex128)
+    try:
+        return np.linalg.solve(A, rhs)
+    except np.linalg.LinAlgError:
+        return np.full(rhs.shape, np.nan + 1j * np.nan, dtype=np.complex128)
+
+
+def _host_loewner_pencil(w, x_hat, n):
+    lam, mu = x_hat[0:2 * n:2], x_hat[1:2 * n:2]
+    f_l, f_r = w[0:2 * n:2], w[1:2 * n:2]
+    gap = lam[:, None] - mu[None, :]
+    gap = np.where(np.abs(gap) > 0.0, gap, 1.0)
+    L = (f_l[:, None] - f_r[None, :]) / gap
+    sL = (lam[:, None] * f_l[:, None] - mu[None, :] * f_r[None, :]) / gap
+    return L, sL
+
+
+def _host_companion_roots(c_coeffs):
+    n = c_coeffs.shape[0]
+    comp = np.zeros((n, n), dtype=np.complex128)
+    if n > 1:
+        comp[1:, :-1] = np.eye(n - 1, dtype=np.complex128)
+    comp[:, -1] = -c_coeffs
+    return _host_eigvals(comp)
+
+
+def _host_cond2(A):
+    s = _host_svd(A, compute_uv=False)
+    s_max, s_min = float(s[0]), float(s[-1])
+    cond = (s_max / s_min) if s_min > 0.0 else (np.nan if np.isnan(s_min) else np.inf)
+    return float(cond), s_max, s_min
+
+
+def _host_backward_error(A, rhs, sol):
+    num = float(np.linalg.norm(A @ sol - rhs))
+    den = float(np.linalg.norm(A) * np.linalg.norm(sol) + np.linalg.norm(rhs))
+    return float(num / (den if den > 0.0 else 1.0))
+
+
+def _host_residue_lstsq(x_hat, w, b_hat, valid, x_max, Omega, rcond):
+    denom = x_hat[:, None] - b_hat[None, :]
+    safe = np.where(np.abs(denom) > 0.0, denom, 1.0)
+    M = np.where(valid[None, :], 1.0 / safe, 0.0 + 0.0j)
+    u, s, vh = _host_svd(M, compute_uv=True)
+    cutoff = float(rcond) * s[0]
+    s_inv = np.where(s > cutoff, 1.0 / np.where(s > 0.0, s, 1.0), 0.0)
+    a_hat = vh.conj().T @ (s_inv.astype(np.complex128) * (u.conj().T @ w))
+    a_hat = np.where(valid, a_hat, 0.0 + 0.0j)
+    a = a_hat * np.complex128(x_max)
+    two_om = 2.0 * Omega
+    two_om = np.where(np.abs(two_om) > 0.0, two_om, 1.0)
+    return np.where(valid, a / two_om, 0.0 + 0.0j)
+
+
+def _host_eval_mpa_model(Omega, B, z, valid):
+    b = np.where(valid, B, 0.0 + 0.0j)
+    denom = z[:, None] ** 2 - Omega[None, :] ** 2
+    safe = np.where(np.abs(denom) > 0.0, denom, 1.0)
+    terms = np.where(
+        np.abs(denom) > 0.0,
+        (2.0 * Omega[None, :] * b[None, :]) / safe,
+        0.0 + 0.0j,
+    )
+    return np.sum(terms, axis=-1)
+
+
+def _fit_scalar_host(wc, z, n, cfg, rcond, solve):
+    """Pure host NumPy/LAPACK scalar MPA fit — 0 XLA compiles, <1 ms."""
+    rcond = float(rcond)
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        x = z * z
+        x_max = float(np.max(np.abs(x)))
+        if not (x_max > 0.0):
+            x_max = 1.0
+        x_hat = x / np.complex128(x_max)
+
+        cond_retained = None
+        rank_retained = None
+        if solve == "loewner":
+            L, sL = _host_loewner_pencil(wc, x_hat, n)
+            u, s, vh = _host_svd(L, compute_uv=True)
+            s_max, s_min = float(s[0]), float(s[-1])
+            retained = s > rcond * s_max
+            s_inv = np.where(retained, 1.0 / np.where(s > 0.0, s, 1.0), 0.0)
+            L_pinv = vh.conj().T @ (s_inv.astype(np.complex128)[:, None] * u.conj().T)
+            cond = (s_max / s_min) if s_min > 0.0 else (np.nan if np.isnan(s_min) else np.inf)
+            rank_retained = int(np.sum(retained))
+            retained_smin = float(np.min(np.where(retained, s, np.inf)))
+            cond_retained = (s_max / retained_smin) if rank_retained > 0 else np.inf
+            X = L_pinv @ sL
+            b_hat = _host_eigvals(X)
+            bwd = _host_backward_error(L, sL, X)
+            cond_support = cond_denominator = cond
+            bwd_support = bwd_denominator = bwd
+        elif solve == "companion":
+            wm = float(np.max(np.abs(x[:n])))
+            if not (wm > 0.0):
+                wm = 1.0
+            y = x / np.complex128(wm)
+            powers = np.arange(n)
+            Y = y[:, None] ** powers[None, :]
+            Y1, Y2 = Y[:n], Y[n:]
+            w1, w2 = wc[:n], wc[n:]
+            x1, x2 = x[:n], x[n:]
+            M1 = -w1[:, None] * Y1
+            M2 = -w2[:, None] * Y2
+            v1 = w1 * (x1 ** n)
+            v2 = w2 * (x2 ** n)
+            eye = np.eye(n, dtype=np.complex128)
+            Y1_inv = _host_solve(Y1, eye)
+            transfer = Y2 @ Y1_inv
+            denominator = transfer @ M1 - M2
+            rhs = transfer @ v1 - v2
+            b_vec = _host_solve(denominator, rhs)
+            c_coeffs = b_vec / (np.complex128(wm) ** powers)
+            b_hat = _host_companion_roots(c_coeffs) / np.complex128(x_max)
+            cond_support, _, _ = _host_cond2(Y1)
+            cond_denominator, _, _ = _host_cond2(denominator)
+            bwd_support = _host_backward_error(Y1, eye, Y1_inv)
+            bwd_denominator = _host_backward_error(denominator, rhs, b_vec)
+            cond = float(np.maximum(cond_support, cond_denominator))
+            bwd = float(np.maximum(bwd_support, bwd_denominator))
+        else:
+            c = wc.copy()
+            d_m1 = np.zeros((n + 1,), dtype=np.complex128)
+            d_m1[0] = 1.0
+            d_m2 = d_m1.copy()
+            d = d_m1.copy()
+            for i in range(1, 2 * n):
+                c_prev = c.copy()
+                c[i:] = (c_prev[i - 1] - c_prev[i:]) / ((x[i:] - x[i - 1]) * c_prev[i:])
+                ci = c[i]
+                d = d_m1 - x[i - 1] * ci * d_m2
+                d[1:] = d[1:] + ci * d_m2[:-1]
+                d_m2, d_m1 = d_m1, d
+            b_hat = _host_companion_roots(d[:n] / d[n]) / np.complex128(x_max)
+            L, _ = _host_loewner_pencil(wc, x_hat, n)
+            cond, _, _ = _host_cond2(L)
+            cond_support = cond_denominator = cond
+            bwd = bwd_support = bwd_denominator = 0.0
+
+        b_hat_raw = b_hat.copy()
+        scale = float(np.sqrt(x_max))
+        Omega_raw = np.sqrt(b_hat * np.complex128(x_max))
+        valid_all = np.ones((n,), dtype=bool)
+        if solve == "thiele":
+            B_raw = _host_residue_lstsq(
+                x_hat, wc, b_hat, valid_all, x_max, Omega_raw, rcond)
+            raw_model = _host_eval_mpa_model(Omega_raw, B_raw, z, valid_all)
+            raw_num = float(np.linalg.norm(raw_model - wc))
+            raw_den = float(np.linalg.norm(raw_model) + np.linalg.norm(wc))
+            bwd = float(raw_num / (raw_den if raw_den > 0.0 else 1.0))
+            bwd_support = bwd_denominator = bwd
+
+        fired_reflection = np.zeros((n,), dtype=bool)
+        fired_time_order = np.zeros((n,), dtype=bool)
+        if cfg["reflection"]:
+            fired_reflection = np.real(b_hat) < 0.0
+            b_hat = np.where(fired_reflection, -np.conj(b_hat), b_hat)
+        if cfg["time_order"]:
+            fired_time_order = np.imag(b_hat) > 0.0
+            b_hat = np.where(fired_time_order, np.conj(b_hat), b_hat)
+
+        Omega = np.sqrt(b_hat * np.complex128(x_max))
+        order = np.lexsort((np.imag(Omega), np.real(Omega)))
+        Omega = Omega[order]
+        b_hat = b_hat[order]
+        fired_reflection = fired_reflection[order]
+        fired_time_order = fired_time_order[order]
+
+        valid = np.ones((n,), dtype=bool)
+        fired_null = np.zeros((n,), dtype=bool)
+        fired_coincident = np.zeros((n,), dtype=bool)
+        fired_range = np.zeros((n,), dtype=bool)
+        if cfg["prune_null"]:
+            fired_null = (np.abs(b_hat) < cfg["null_pole_floor"]) & valid
+            valid = valid & ~fired_null
+        if cfg["prune_coincident"]:
+            dist = np.abs(Omega[:, None] - Omega[None, :])
+            earlier = np.tri(n, n, k=-1, dtype=bool)
+            close = (dist <= cfg["coincident_tol"] * scale) & earlier & valid[None, :]
+            fired_coincident = np.any(close, axis=1) & valid
+            valid = valid & ~fired_coincident
+        if cfg["prune_out_of_range"]:
+            lo = cfg["range_factor_lo"] * scale
+            hi = cfg["range_factor_hi"] * scale
+            bad = (
+                (np.real(Omega) <= 0.0)
+                | (np.abs(Omega) < lo)
+                | (np.real(Omega) > hi)
+                | (np.abs(np.imag(Omega)) > cfg["width_ratio_max"] * np.real(Omega))
+                | ~np.isfinite(np.abs(Omega))
+            )
+            fired_range = bad & valid
+            valid = valid & ~fired_range
+
+        any_correction = bool(
+            np.any(fired_reflection) or np.any(fired_time_order)
+            or np.any(fired_coincident) or np.any(fired_range)
+            or np.any(fired_null)
+        )
+        solve_b_hat = b_hat if any_correction else b_hat_raw
+        solve_Omega = Omega if any_correction else Omega_raw
+        solve_valid = valid if any_correction else valid_all
+        B_solve = _host_residue_lstsq(
+            x_hat, wc, solve_b_hat, solve_valid, x_max, solve_Omega, rcond)
+        B = B_solve if any_correction else B_solve[order]
+        B = np.where(valid, B, 0.0 + 0.0j)
+        model = _host_eval_mpa_model(Omega, B, z, valid)
+        resid = np.abs(model - wc)
+
+    if not np.any(valid):
+        raise ValueError("scalar MPA head fit rejected every pole")
+    fitted = {
+        "Omega_p": np.asarray(Omega, dtype=np.complex128)[valid],
+        "B_p": np.asarray(B, dtype=np.complex128)[valid],
+        "condition": float(cond),
+        "condition_support": float(cond_support),
+        "condition_denominator": float(cond_denominator),
+        "backward_error": float(bwd),
+        "backward_error_support": float(bwd_support),
+        "backward_error_denominator": float(bwd_denominator),
+        "max_abs_residual": float(np.max(resid)),
+        "n_valid": int(np.sum(valid)),
+        "solve": solve,
+        "affine": solve == "loewner",
+        "eig": "lapack",
+        "rcond": float(rcond),
+    }
+    if solve == "loewner":
+        fitted.update(
+            condition_retained=float(cond_retained),
+            rank_retained=int(rank_retained))
+    return fitted
 
 
 def compile_scalar_fit_ahead(n_p, solve, *, guards=None, rcond=1.0e-13):
-    """Submit :func:`fit_scalar_samples`' fit for ``n_p`` poles to a helper thread's compile.
+    """Validate scalar fit settings and return a resolved future (host path, 0 XLA compiles).
 
-    Its operands are the ``2 n_p`` samples and points, fixed by the deck, so a
-    caller that knows the deck can have it compiled long before the head's
-    samples exist; the fit's live call then finds it compiled.
+    Scalar fits operate on a single ``(2*n_p,)`` vector and execute directly on
+    the host in NumPy/LAPACK in < 1 ms without compiling any XLA program.
     """
-    import jax
-    import jax.numpy as jnp
-    from common.jax_compile_cache import compile_ahead
-    sample = jax.ShapeDtypeStruct((2 * int(n_p),), jnp.complex128)
-    return compile_ahead(_scalar_kernel(n_p, guards, rcond, solve), sample, sample)
+    n = int(n_p)
+    if n < 1:
+        raise ValueError(
+            f"GATE n_p_positive: n_p={n_p!r} is not a positive integer. "
+            "FALSE case: int(n_p) >= 1.")
+    pade_fit._resolve_guards(guards)
+    pade_fit._check_solve_mode(solve)
+    float(rcond)
+    fut = concurrent.futures.Future()
+    fut.set_result(None)
+    return fut
 
 
 def fit_scalar_samples(
     Wc, z_samples, n_p, *, guards=None, rcond=1.0e-13,
     solve="loewner",
 ):
-    """Fit one scalar Wc sample vector with the body driver's exact policy."""
-    import jax
-    import jax.numpy as jnp
-
+    """Fit one scalar Wc sample vector on the host with the body driver's exact policy."""
     n = int(n_p)
+    if n < 1:
+        raise ValueError(
+            f"GATE n_p_positive: n_p={n_p!r} is not a positive integer. "
+            "FALSE case: int(n_p) >= 1.")
     z = np.asarray(z_samples, dtype=np.complex128)
     wc = np.asarray(Wc, dtype=np.complex128)
     if z.shape != (2 * n,) or wc.shape != z.shape:
         raise ValueError(
             "scalar MPA head requires Wc and z with shape (2*n_p,); "
             f"got Wc={wc.shape}, z={z.shape}, n_p={n}")
-    kernel = _scalar_kernel(n, guards, rcond, solve)
-    Omega, B, diagnostics = kernel(
-        jnp.asarray(wc), jnp.asarray(z))
-    Omega, B, diagnostics = jax.device_get((Omega, B, diagnostics))
-    valid = np.asarray(diagnostics["valid"], dtype=bool)
-    if not np.any(valid):
-        raise ValueError("scalar MPA head fit rejected every pole")
-    fitted = {
-        "Omega_p": np.asarray(Omega, dtype=np.complex128)[valid],
-        "B_p": np.asarray(B, dtype=np.complex128)[valid],
-        "condition": float(np.asarray(diagnostics["cond_pade"])),
-        "condition_support": float(
-            np.asarray(diagnostics["cond_support"])),
-        "condition_denominator": float(
-            np.asarray(diagnostics["cond_denominator"])),
-        "backward_error": float(np.asarray(diagnostics["backward_error"])),
-        "backward_error_support": float(
-            np.asarray(diagnostics["backward_error_support"])),
-        "backward_error_denominator": float(
-            np.asarray(diagnostics["backward_error_denominator"])),
-        "max_abs_residual": float(
-            np.asarray(diagnostics["max_abs_residual"])),
-        "n_valid": int(np.asarray(diagnostics["n_valid"])),
-        "solve": solve,
-        "affine": solve == "loewner",
-        "eig": _fit_eig(solve),
-        "rcond": float(rcond),
-    }
-    if solve == "loewner":
-        fitted.update(
-            condition_retained=float(np.asarray(diagnostics["cond_retained"])),
-            rank_retained=int(np.asarray(diagnostics["rank_retained"])))
-    return fitted
+    cfg = pade_fit._resolve_guards(guards)
+    pade_fit._check_solve_mode(solve)
+    return _fit_scalar_host(wc, z, n, cfg, rcond, solve)
 
 
 @functools.lru_cache(maxsize=None)
