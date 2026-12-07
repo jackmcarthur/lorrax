@@ -533,108 +533,8 @@ def prepare_refine_context(args, wfn, sym, fft_grid, *, group, windows, deck, me
     )
 
 
-#: ``--band-weight GAMMA`` (experimental, 0 = off).  The exchange error of a band is first order in its fit residual
-#: times its own exchange integral, and J weighs every pair density alike, so compact semicore bands end with the
-#: largest errors (CsAu at 5 meV asked: Au 5p 23 meV where the valence bands have 2.8 meV).  With GAMMA > 0 the descent
-#: runs on wavefunctions scaled band by band, which weighs the pair density of bands m, n by ``(s_m s_n)^2``.  Bands are
-#: grouped by gaps that hold at every k; a group of left-window bands below the valence group gets
-#: ``s = (T_g / T_val)^(GAMMA / 4)``, ``T`` the group's mean kinetic energy (compactness: exchange integrals scale as
-#: the inverse radius, the square root of T), so a pair density inside one shell weighs ``(T_g / T_val)^GAMMA``
-#: times more.  The receipt's J_v and J_x, which the count check reads, stay those of the unweighted problem.
-BAND_GAP_RY = 0.5 / 13.605693
-
-
-def band_scale(ctx: RefineContext, gamma: float):
-    """Scale factors of ``--band-weight`` for the hull bands of ``ctx``: ``(scale (n_band,) float64, lines)``.
-
-    ``scale`` is 1 everywhere when ``gamma <= 0``, the file has no energies, or no gap separates a group from the
-    valence group inside the left window.  ``lines`` say what was done, one per group that is scaled.  The factors
-    are rounded to six digits so that every process scales by the same numbers.
-    """
-    n_k, n_band = int(ctx.psi.shape[0]), int(ctx.psi.shape[1])
-    scale = np.ones(n_band)
-    if gamma <= 0.0:
-        return scale, []
-    if ctx.energies is None:
-        return scale, ["no band energies in the file: unit weights"]
-    l0, l1 = (int(v) for v in ctx.left_rel)
-    top = min(int(ctx.n_occ_rel), l1) - 1                               # highest occupied band of the left window
-    e = np.asarray(ctx.energies, dtype=np.float64)[:, :n_band]         # (n_k, n_band) Ry
-    lo, hi = e.min(axis=0), e.max(axis=0)
-    cuts = [l0] + [b + 1 for b in range(l0, top) if lo[b + 1] - hi[b] > BAND_GAP_RY] + [top + 1]
-    groups = [(cuts[i], cuts[i + 1]) for i in range(len(cuts) - 1)]
-    if top <= l0 or len(groups) < 2:
-        return scale, ["one group of occupied left-window bands (no gap below the valence bands): unit weights"]
-    bvec = 2.0 * np.pi * np.linalg.inv(np.asarray(ctx.avec, dtype=np.float64)).T       # rows b_i, bohr^-1
-    kin = np.zeros(top + 1 - l0)
-    for k in range(n_k):
-        g = (np.asarray(ctx.kpts[k], dtype=np.float64)[None, :] + ctx.miller[k]) @ bvec
-        g2 = np.where(ctx.live[k], np.einsum("ga,ga->g", g, g), 0.0)                   # (n_G,)
-        kin += 0.5 * (np.sum(np.abs(ctx.psi[k, l0:top + 1]) ** 2, axis=1) @ g2)       # Ha per band
-    kin /= n_k
-    a_val, b_val = groups[-1]
-    t_val = float(np.mean(kin[a_val - l0:b_val - l0]))
-    lines = []
-    for a, b in groups[:-1]:
-        t_g = float(np.mean(kin[a - l0:b - l0]))
-        if t_g <= t_val:
-            continue
-        f = float(f"{(t_g / t_val) ** (gamma / 4.0):.6g}")
-        scale[a:b] = f
-        lines.append(f"bands {a + 1}-{b} (hull): T {t_g:.2f} Ha against {t_val:.2f} Ha of the valence group; "
-                     f"s = {f:g}, pair weight in the shell {f ** 4:.3g}")
-    return scale, lines or ["no group more compact than the valence group: unit weights"]
-
-
-def weighted_context(ctx: RefineContext, scale) -> RefineContext:
-    """A copy of ``ctx`` whose wavefunctions are scaled band by band (``scale (n_band,)``): the same windows, tables
-    and lattice, its own probe cache and a second host copy of psi(G)."""
-    from dataclasses import replace
-    psi_w = ctx.psi * np.asarray(scale, dtype=np.float64)[None, :, None, None]
-
-    def _read_psi_k(k):
-        return psi_w[int(k)]
-
-    return replace(ctx, psi=psi_w, read_psi_G=_read_psi_k, by_q_key={})
-
-
-def _problem_of(ctx: RefineContext, args, wfn, sym, rows, fft_grid, deck, mesh):
-    """``(qs, weights, use_ibz, n_g, problem, seconds of the projection)`` of ``ctx`` for the q set of ``rows``: one
-    per star (service-certified operations) or all, v_q(G) of the GW run on the box sphere; projected once per q set
-    and context."""
-    import time
-
-    from .refine_objective import RefineProblem
-    from .refine_probes import draw_probes, project_probes
-
-    n_probe = int(args.refine_probes)
-    qs, weights, use_ibz = q_stars(sym, rows, fft_grid)
-    q_key = (bool(use_ibz), tuple(int(x) for x in qs))
-    cached = ctx.by_q_key.get(q_key)
-    if cached is not None:
-        qs, weights, use_ibz, n_g, problem, _ = cached
-        return qs, weights, use_ibz, n_g, problem, 0.0
-    v = coulomb_table(deck, wfn, ctx.q_all[qs], ctx.probe_miller_all)
-    keep = np.any(v > 0.0, axis=0)
-    probe_miller, v = ctx.probe_miller_all[keep], v[:, keep]
-    n_g = int(len(probe_miller))
-    xi = draw_probes(np.sqrt(v), n_random=n_probe - N_DETERMINISTIC_PROBES, n_det=N_DETERMINISTIC_PROBES,
-                     seed=int(args.seed))
-    extra = {"k_hint": ctx.k_hint} if "k_hint" in RefineProblem._fields else {}
-    problem = RefineProblem(
-        read_psi_G=ctx.read_psi_G, miller=ctx.miller, live=ctx.live, kpts=ctx.kpts, kq=ctx.kq_all[qs],
-        couplings=None, q_weight=weights, left=ctx.left_rel, right=ctx.right_rel, n_occ=ctx.n_occ_rel,
-        ridge_rel=RIDGE_REL, sym_group=ctx.sym_group, energies=ctx.energies, **extra)
-    t_p0 = time.perf_counter()
-    couplings = project_probes(problem, ctx.q_all[qs], probe_miller, xi, fft_grid=fft_grid, mesh=mesh)
-    problem = problem._replace(couplings=couplings)
-    t_probe = time.perf_counter() - t_p0
-    ctx.by_q_key[q_key] = (qs, weights, use_ibz, n_g, problem, t_probe)
-    return qs, weights, use_ibz, n_g, problem, t_probe
-
-
 def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, mesh, log, accept_cap=False,
-                     context: RefineContext | None = None, score_context: RefineContext | None = None):
+                     context: RefineContext | None = None):
     """``kmeans_cli --refine coulomb``: the orbit-closed selection moved downhill in J (module docstring).
 
     Parameters
@@ -649,9 +549,6 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
     accept_cap : keep the last iterate when the iteration cap comes first (``--refine auto``).
     context : optional :class:`RefineContext` built by :func:`prepare_refine_context` to share wavefunctions,
         probe projections, and device caches across starts and growth rounds.
-    score_context : with ``--band-weight``, the unweighted context while ``context`` holds the scaled
-        wavefunctions: the descent runs on ``context``, and the receipt's ``j_v_end`` and ``j_x_end`` are one
-        evaluation of the unweighted problem at the refined rows (``weighted`` keeps the descent's own three).
 
     Returns ``SimpleNamespace(rows (N, 3) int64, lattice (M1, M2, M3), receipt dict)``; ``rows`` keep the input
     order and N.  Refuses (B_DESIGN section 8): ``refine_density_mode``, ``refine_wfn_kgrid``,
@@ -665,7 +562,8 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
     from symmetry_maps import CLOSURE_TOL_DEFAULT, verify_centroid_orbit_closure
 
     from .refine_descent import refine_points
-    from .refine_objective import value_and_grad
+    from .refine_objective import RefineProblem, value_and_grad
+    from .refine_probes import draw_probes, project_probes
 
     t0 = time.perf_counter()
     ctx = (prepare_refine_context(args, wfn, sym, fft_grid, group=group, windows=windows, deck=deck, mesh=mesh, log=log)
@@ -673,7 +571,30 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
     Rinv, tau, fine = ctx.Rinv, ctx.tau, ctx.fine
     n_probe = int(args.refine_probes)
 
-    qs, weights, use_ibz, n_g, problem, t_probe = _problem_of(ctx, args, wfn, sym, rows, fft_grid, deck, mesh)
+    # q: one per star (service-certified operations) or all; v_q(G) of the GW run on the box sphere
+    qs, weights, use_ibz = q_stars(sym, rows, fft_grid)
+    q_key = (bool(use_ibz), tuple(int(x) for x in qs))
+    cached = ctx.by_q_key.get(q_key)
+    if cached is not None:
+        qs, weights, use_ibz, n_g, problem, _ = cached
+        t_probe = 0.0
+    else:
+        v = coulomb_table(deck, wfn, ctx.q_all[qs], ctx.probe_miller_all)
+        keep = np.any(v > 0.0, axis=0)
+        probe_miller, v = ctx.probe_miller_all[keep], v[:, keep]
+        n_g = int(len(probe_miller))
+        xi = draw_probes(np.sqrt(v), n_random=n_probe - N_DETERMINISTIC_PROBES, n_det=N_DETERMINISTIC_PROBES,
+                         seed=int(args.seed))
+        extra = {"k_hint": ctx.k_hint} if "k_hint" in RefineProblem._fields else {}
+        problem = RefineProblem(
+            read_psi_G=ctx.read_psi_G, miller=ctx.miller, live=ctx.live, kpts=ctx.kpts, kq=ctx.kq_all[qs],
+            couplings=None, q_weight=weights, left=ctx.left_rel, right=ctx.right_rel, n_occ=ctx.n_occ_rel,
+            ridge_rel=RIDGE_REL, sym_group=ctx.sym_group, energies=ctx.energies, **extra)
+        t_p0 = time.perf_counter()
+        couplings = project_probes(problem, ctx.q_all[qs], probe_miller, xi, fft_grid=fft_grid, mesh=mesh)
+        problem = problem._replace(couplings=couplings)
+        t_probe = time.perf_counter() - t_p0
+        ctx.by_q_key[q_key] = (qs, weights, use_ibz, n_g, problem, t_probe)
 
     # descent on the fine invariant lattice, a multiple of the FFT box on every axis; every evaluation at lattice rows
     use_orbit_grad = len(Rinv) > 1
@@ -724,17 +645,7 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
     else:
         final = value_and_grad(problem, res.rows, res.lattice, mesh=mesh, orbit_grad=use_orbit_grad)
         j_v_end, j_x_end = float(final.j_v), float(final.j_x)
-    weighted = None
-    if score_context is not None:            # --band-weight: the count check reads the unweighted residuals
-        weighted = (float(res.value), float(j_v_end), float(j_x_end))
-        plain, t_plain = _problem_of(score_context, args, wfn, sym, rows, fft_grid, deck, mesh)[4:]
-        final = value_and_grad(plain, res.rows, res.lattice, mesh=mesh, orbit_grad=use_orbit_grad)
-        j_v_end, j_x_end = float(final.j_v), float(final.j_x)
-        t_probe += t_plain
-        log.info(f"  [refine] band-weighted descent: J' -> {weighted[0]:.6e} (J'_v {weighted[1]:.3e}, J'_x "
-                 f"{weighted[2]:.3e}); unweighted at the refined rows: J {float(final.value):.6e}, J_v {j_v_end:.3e}, "
-                 f"J_x {j_x_end:.3e}")
-    receipt = dict(j_start=res.value_start, j_end=res.value, j_v_end=j_v_end, j_x_end=j_x_end, weighted=weighted,
+    receipt = dict(j_start=res.value_start, j_end=res.value, j_v_end=j_v_end, j_x_end=j_x_end,
                    evals=res.n_evals, iterates=len(hist) - 1,
                    last_decrease=float(last), stop=res.stop, probes=(n_probe - N_DETERMINISTIC_PROBES, N_DETERMINISTIC_PROBES),
                    q_eval=len(qs), n_q=len(ctx.q_all), use_ibz=use_ibz, seed=int(args.seed), sys_dim=int(deck["sys_dim"]),
