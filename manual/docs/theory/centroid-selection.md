@@ -187,7 +187,7 @@ $$
 
 The factor 1.45 (fitted) is what the refined points of §6 need above the best subspace; 1.65 (measured) is what unrefined points need above refined ones. The buffer 1.10 is chosen: the largest shortfall seen in a real compound. The map from the tolerance $\epsilon$ (1 to 10 meV) to the residual is fitted on 122 refined sets of 27 light-atom crystals, there with the RMS error of $\Sigma^x$ over the whole left window: within one set $\epsilon \propto J^{1/2}$, as for a norm of the fit error, and across sets $J \propto \epsilon^{1.73}$. It has no cell-size factor, and $J_v$ is capped at $10^{-3}$, the top of the tested residuals.
 
-`auto` writes the count of Eq. (4.3) as it is. Measured at that count with the selector's default starts (§6.3), refined, 5 meV asked: the bare exchange of the bands within 10 eV of the gap is at 0.7 to 7.3 meV on sixteen cells, ten light-atom crystals (hBN the highest) and six whose pseudopotentials keep deep shells (HfO₂ with and without Hf 4f in the valence, LaAlO₃, CsAu, MoS₂ and WSe₂ monolayers: 1.7 to 5.1 meV). The error falls about as $N_\mu^{-5}$ near 5 meV, so the count each cell needs is 0.67 to 1.08 times Eq. (4.3). The levels of the kept shells themselves, 10 to 100 eV below the gap, are outside the tolerance: they converge later and shell by shell, 1 to 45 meV at the count (La 5s 44, Au 5s 27, Hf 4f 13 to 18) and under 9 meV at 1.15 times it, the Hf 4f levels 16 meV. The residual $J_v$ of a refined set does not order the near-gap error across materials (NaBr and hBN meet the $J_v$ of Eq. (4.3) at 7 to 9 meV; the heavy cells sit at 2 to 4 times theirs with 3 to 5 meV), so the selector does not grow a set on it.
+`auto` writes the count of Eq. (4.3) as it is. Measured at that count with the selector's defaults (§6.3), refined, 5 meV asked: the bare exchange of the bands within 10 eV of the gap is at 1.0 to 6.0 meV on fifteen cells, fourteen at or under 5: nine light-atom crystals (hBN the highest, 5.95) and six whose pseudopotentials keep deep shells (HfO₂ with and without Hf 4f in the valence, LaAlO₃, CsAu, MoS₂ and WSe₂ monolayers: 1.4 to 4.7 meV). From the best of three or ten seeds, with the error falling about as $N_\mu^{-5}$ near 5 meV, the count each cell needs is 0.67 to 1.08 times Eq. (4.3). The levels of the kept shells themselves, 10 to 100 eV below the gap, are outside the tolerance: they converge later and shell by shell, 1 to 45 meV at the count (La 5s 44, Au 5s 27, Hf 4f 13 to 18) and under 9 meV at 1.15 times it, the Hf 4f levels 16 meV. The residual $J_v$ of a refined set does not order the near-gap error across materials (NaBr and hBN meet the $J_v$ of Eq. (4.3) at 7 to 9 meV; the heavy cells sit at 2 to 4 times theirs with 3 to 5 meV), so the selector does not grow a set on it; §6.7 gives the reason and the estimate it uses instead.
 
 By hand, the band-count form $\tfrac12\big[s' + b\,\ln(J_*/J_v)\big]^3$, with $s'^3 = \big[(L-N_\mathrm{sc})^{1/3} + (B_\mathrm{mat}-N_\mathrm{sc})^{1/3}\big]^3 + 6\,N_\mathrm{sc}$, $b = 0.1425\,N_\mathrm{at}^{1/3} + 0.0157\,\big(L^{1/3}+B_\mathrm{mat}^{1/3}\big)$ and $J_* = 1.86\times10^{-4}$, approximates the floor; `kmeans.out` prints it with $B_\mathrm{mat}$ and the semicore electrons $N_\mathrm{sc}$.
 
@@ -286,7 +286,7 @@ $$
 
 Every trial representative is placed on a centroid lattice that contains the FFT box on every axis and that every operation maps onto itself: $483840 = 2^9\cdot3^3\cdot5\cdot7$ points per axis wherever the box divides it, otherwise the multiple of the box extents nearest that size (484000 for an $80\times80\times250$ box; `symmetry_maps.fine_lattice`), and the integer action of the atomic space group $\mathcal G$ (§5.1) regenerates its images. L-BFGS stops when $J$ fell by less than 3 % over 5 iterates. Reaching the cap of 200 iterates (`--refine-iterations`) refuses under `--refine coulomb`, and no file is written; under `auto` the last iterate is kept. A trial step that would put two points on one lattice row is refused by the line search, which shortens the step.
 
-The descent never creates or merges orbits, so a set of few orbits depends on its k-means seed, and the seed then decides more than the count. Si at 240 points is 5 orbits of 48: ten seeds end between $J=2.4\times10^{-6}$ and $5.7\times10^{-5}$, five of them at the upper value. NaH at 218 points, also 5 orbits, gave 12.9 meV from the best of three seeds and 2.0 meV from the best of ten; NaBr, 11 orbits, 8.5 and 0.7 meV. Between 12 and 48 orbits, one seed on HfO₂, LaAlO₃, CsAu and a MoS₂ monolayer gave 1.4 to 22.6 meV and the best of three 3.2 to 5.1; CrI₃, 182 orbits, gave $J$ within 16 % over three seeds. The final $J$ ranks the seeds where they differ much (rank correlation 0.98 with the error in Si), not always: NaBr has two sets of equal $J$ at 0.7 and 8.5 meV. The density start is therefore refined from ten seeds below 12 orbits, three below 48 and one above, and the lowest $J$ is kept (`--starts`).
+The descent never creates or merges orbits, so a set keeps its k-means seed, and at the count of Eq. (4.3) the seed decides more than the count. Two seeds of one cell differ by 1.1 to 13 times in the near-gap exchange error (NaBr 0.66 and 8.54 meV; NaH, 5 orbits of 48, 2.0 to 34 meV over ten seeds; CsAu 3.4 and 22.6); 15 % more points change it by 2. The final $J$ does not rank the seeds (§6.7). Seeds are therefore refined one after another until the estimate of §6.7 meets the tolerance, at most ten below 12 orbits and three otherwise, and the lowest estimate is written (`--starts`). On fifteen cells this takes 1.8 seeds on average and ends at 1.0 to 6.0 meV for 5 asked; hBN is the one above 5, because none of its seeds passes.
 
 ### <span class="n">6.4</span> The floor {: #cs-refine-floor }
 
@@ -305,9 +305,9 @@ $F_v$ is not known to be attainable, and the selector does not compute it. §4.3
 
 On four A100, NiO with 2112 points from the pool start is refined in 12 s, against 128–209 s for the GW run. Every card holds the whole Gram stacks, which grow as $N_\mu^2 N_k$: 4224 points on the $2\times2\times2$ grid peak at 36.4 GB per card, so an 80 GB card tops out near 5080 points there.
 
-The probe projection works through the left window in blocks, so that the boxes of one block stay within 12 GB per card (`refine_probes._blocks`); a window that fits is one block. A CrI₃ monolayer at 80 Ry on a $3\times3$ grid ($80\times80\times250$ box, windows 144 and 1018, 9 $\bq$) is refined at the 2187 points of Eq. (4.3) in 407 s on one node with four A100: 36 s of projection and 159 s of descent (43 evaluations), at 42 GB per card and 53 GB of host memory per rank. Before the blocks it needed 119 GB per card. Before the selection is spent, `--refine auto` estimates the stage's memory per card (the Gram stacks, the wavefunctions of the window hull and the couplings) and does not refine above 85 % of a card; a $20\times20\times20$ grid is far beyond that. Points refined on a coarser grid of the same cell serve a denser one in part: at 280 points on $4\times4\times4$, MgO gives 8.2 meV with points refined on $3\times3\times3$, 4.9 with points refined on $4\times4\times4$ and 143 with unrefined points (Si at 272 points on $3\times3\times3$: 4.4, 1.8 and 73).
+The probe projection works through the left window in blocks, so that the boxes of one block stay within 12 GB per card (`refine_probes._blocks`); a window that fits is one block. A CrI₃ monolayer at 80 Ry on a $3\times3$ grid ($80\times80\times250$ box, windows 144 and 1018, 9 $\bq$) is refined at the 2187 points of Eq. (4.3) in 155 s on one node with four A100: 31 s of projection and 89 s of descent (47 evaluations), at 44 GB per card and 51 GB of host memory per rank. One seed is refined there, because its estimate (§6.7) meets the tolerance. Before the blocks it needed 119 GB per card. Before the selection is spent, `--refine auto` estimates the stage's memory per card (the Gram stacks, the wavefunctions of the window hull and the couplings) and does not refine above 85 % of a card; a $20\times20\times20$ grid is far beyond that. Points refined on a coarser grid of the same cell serve a denser one in part: at 280 points on $4\times4\times4$, MgO gives 8.2 meV with points refined on $3\times3\times3$, 4.9 with points refined on $4\times4\times4$ and 143 with unrefined points (Si at 272 points on $3\times3\times3$: 4.4, 1.8 and 73).
 
-A faster implementation of the same descent, by another author, is on a development branch (`ag/kmeans-bfgs-opt-20261204`, `tools/isdf_placement/`): projection one $\bq$ partner at a time, wavefunctions and Gram matrices distributed over the cards by $\bk$ and streamed, the irreducible wedge of $\bk$, and a non-uniform FFT for the probe series. It is the model for the next steps of this stage at large $N_\mu$ and dense grids.
+The descent uses the irreducible wedge of $\bk$ where the set is closed under the operations, and pads the point count to a multiple of 64 so that seeds share one compiled program. Its first implementation took 407 s on the CrI₃ case above.
 
 ### <span class="n">6.6</span> The refined file {: #cs-refine-file }
 
@@ -319,6 +319,36 @@ The rows are written as exact fractions `n1/M1 n2/M2 n3/M3`, and the header has 
 !!! refuses
     - Readers of FFT-box points only (`GATE centroid_lattice_unported`): the bispinor route and time-dependent GW. `--refine auto` does not refine for a bispinor input file.
     - The stage under `--refine coulomb`: `GATE refine_bispinor`, `refine_memory`, `refine_wfn_kgrid`, `refine_occupations`, `refine_density_mode`, `refine_coulomb_settings`, `refine_point_count`, `refine_not_converged` and `centroid_orbit_closure`. Under `auto` the same conditions select the unrefined pool start instead. The condition of each is on [centroids](../utilities/centroids.md#refusals).
+
+### <span class="n">6.7</span> The exchange error of a band {: #cs-refine-score }
+
+`centroid.refine_objective._band_caps` · `centroid.refine_stage.exchange_score`
+{: .in-code }
+
+$J$ does not rank two point sets by the exchange error of the bands near the gap, because that error holds a term that no trace can hold. For the pair $P = (m\bk,\,n\,\bk{+}\bq)$ the fit replaces the diagonal element $(\mathcal V_\bq)_{PP}$ by that of $\Pi_\bq\mathcal V_\bq\Pi_\bq$, so the exchange of band $m$ at $\bk$ changes by
+
+$$
+\delta\Sigma^x_{m\bk} = -\sum_\bq\,\sum_{n\,\in\,\mathrm{occ}}\Big[\big(\Pi_\bq\mathcal V_\bq\Pi_\bq\big)_{PP} - \big(\mathcal V_\bq\big)_{PP}\Big] \tag{6.9}
+$$
+
+With $Q_\bq = 1-\Pi_\bq$,
+
+$$
+\Pi\,\mathcal V\,\Pi - \mathcal V \;=\; -\,Q\,\mathcal V\,Q \;-\; \big(\Pi\,\mathcal V\,Q + Q\,\mathcal V\,\Pi\big) \tag{6.10}
+$$
+
+The first term is the Coulomb norm of the residual, of second order in it; summed over the pairs with an occupied right band it is the numerator of $J_x$. The second is a cross term between the fit and its residual, of first order and of either sign. Its trace over all pairs vanishes, $\mathrm{tr}\,\Pi\mathcal V Q = 0$, but its diagonal elements do not. On a model crystal at $J = 4\times10^{-6}$ the cross term of a band is 20 to 50 times its norm term.
+
+The probes of §6.2 give both terms. Each evaluation already solves for $a_p = C_\bq^{-1}\Phi_\bq^\dagger c_p$, so the fitted overlaps $\hat c_p = \Pi_\bq c_p = \Phi_\bq a_p$ cost one more product, and
+
+$$
+\big(\Pi_\bq\mathcal V_\bq\Pi_\bq\big)_{PP} - \big(\mathcal V_\bq\big)_{PP} \;\approx\; \sum_{p=1}^{n_p}\Big(\lvert\hat c_{pP}\rvert^2 - \lvert c_{pP}\rvert^2\Big) \tag{6.11}
+$$
+
+The kernel carries its units, so Eq. (6.9) with Eq. (6.11) is in meV. With one $\bq$ per star the sum over a star at $\bk$ equals the sum over the orbit of $\bk$ at the representative $\bq$, so the sums are averaged over the orbit of each $\bk$. The cost is $N_q N_k\,n_p\,L\,N_\mathrm{occ}\,N_\mu$ per evaluation, about 1 % of it. The stage prints the RMS over $\bk$ and the bands within 10 eV of the gap as `exchange error`, and the selector ranks the seeds by it (§6.3).
+
+!!! note "Measured"
+    82 refined sets of eleven cells, six or ten seeds each, against the exact exchange: estimate over exact is 0.88, 1.03 and 1.19 at the 10th, 50th and 90th percentile (probe noise adds in quadrature). The rank correlation with the exact error over the seeds of a cell is 0.77 to 1.00, against $-0.54$ to 0.89 for $J$. No set passes 5 meV by the estimate and fails it exactly; three fail by the estimate at 5.1 to 5.2 meV with 4.8 to 4.9 exact.
 
 ## Notation
 

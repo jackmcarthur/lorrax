@@ -63,7 +63,7 @@ This spin-traced density is the charge density that standard GW screens, and the
 <figcaption><strong>Fig. K1.</strong> The pool start and its consumer, top to bottom: the feature weight $w(\br)$ from the band-window densities; weighted Lloyd k-means for an oversampled candidate pool; the Gaussian sketch of the pair densities on the candidates; the blocked column-pivoted QR, which keeps whole symmetry orbits until the point budget is spent; and the $\zeta$ fit on the selected points.</figcaption>
 </figure>
 
-By default the points are refined (`--refine auto`). They start from weighted k-means on the occupied charge density at `n_centroids` points, with no pool and no prune (`--start density`). The refinement then moves one representative per orbit down the Coulomb energy of the fit error of the two band windows, and writes the set on a finer centroid lattice ([Centroid selection §6](../theory/centroid-selection.md#cs-refine)). A set of fewer than 12 orbits is refined from three k-means seeds, and the lowest fit error is kept. The fit that consumes the points is on [ISDF and V(q)](../theory/isdf.md).
+By default the points are refined (`--refine auto`). They start from weighted k-means on the occupied charge density at `n_centroids` points, with no pool and no prune (`--start density`). The refinement then moves one representative per orbit down the Coulomb energy of the fit error of the two band windows, and writes the set on a finer centroid lattice ([Centroid selection §6](../theory/centroid-selection.md#cs-refine)). The refinement also estimates the exchange error of the bands near the gap, and k-means seeds are tried until that estimate meets the tolerance ([`--starts`](#--starts)). The fit that consumes the points is on [ISDF and V(q)](../theory/isdf.md).
 
 Where the refinement does not run, the selection is the pool start of Fig. K1 (`--start pool`): on the current channel, with `--refine none`, and where `auto` declines (no input file, a bispinor input file, a metal, a WFN without the full uniform $\bk$ grid, or a memory estimate above 85 % of a card); the `refinement` row of `kmeans.out` gives the reason. Lloyd's algorithm places $\lceil 3\,N_\mu\rceil$ candidates on the FFT grid where the weight $s(\br) = \sum_\bk w_\bk\,\rho^L_\bk(\br)\,\rho^R_\bk(\br)$ of the two band windows is large, in whole orbits of the crystal's space group ([Centroid selection §5](../theory/centroid-selection.md#cs-symmetry)). Column-pivoted QR on a Gaussian sketch of the candidates' pair densities then admits the orbits that add the most independent directions, until $N_\mu$ points are used ([Centroid selection](../theory/centroid-selection.md)).
 
@@ -83,9 +83,9 @@ $$
 
 This $N$ is for refined points; unrefined points need 1.65 times more. $B$ is the top of the right window and $N_\mathrm{occ}$ the occupied bands, in spinor bands. $\epsilon$ is the tolerance (`--tolerance`, 5 meV by default, any value from 1 to 10): the RMS error of the bare exchange $\Sigma^x$ of the bands within 10 eV of the gap. The $\bk$ grid is not an input.
 
-`auto` writes this count as it is. Measured at the count with the default starts, refined, 5 meV asked: 0.7 to 7.3 meV on sixteen cells, ten light-atom crystals (hBN the highest) and six whose pseudopotentials keep deep shells (HfO₂ with and without Hf 4f in the valence, LaAlO₃, CsAu, MoS₂ and WSe₂ monolayers: 1.7 to 5.1 meV). The error falls about as $N^{-5}$, so the count each cell needs is 0.67 to 1.08 times the one given. The levels of the kept shells themselves, 10 to 100 eV below the gap, are outside the tolerance: they converge later and shell by shell, 1 to 45 meV at the count and under 9 meV at 1.15 times it (the Hf 4f levels 16 meV). For those levels, give a larger count as a number.
+`auto` writes this count as it is. Measured at the count with the defaults, refined, 5 meV asked: 1.0 to 6.0 meV on fifteen cells, fourteen of them at or under 5. Nine are light-atom crystals (hBN the highest, 5.95) and six have pseudopotentials that keep deep shells (HfO₂ with and without Hf 4f in the valence, LaAlO₃, CsAu, MoS₂ and WSe₂ monolayers: 1.4 to 4.7 meV). The levels of the kept shells themselves, 10 to 100 eV below the gap, are outside the tolerance: they converge later and shell by shell, 1 to 45 meV at the count and under 9 meV at 1.15 times it (the Hf 4f levels 16 meV). For those levels, give a larger count as a number.
 
-Where the set has few symmetry orbits the k-means draw matters more than the count, because the refinement never moves a point from one orbit to another. The density start is therefore placed and refined from several seeds, and the lowest $J$ is written: ten seeds below 12 orbits, three below 48, one above ([`--starts`](#--starts)). NaH, five orbits of 48 points, gave 12.9 meV from the best of three seeds and 2.0 meV from the best of ten; one seed on the heavy cells gave 1.4 to 22.6 meV where the best of three gave 3.2 to 5.1.
+The k-means draw matters more than the count, because the refinement never moves a point from one orbit to another: two draws of one cell differ by 1.1 to 13 times in this error, and 15 % more points change it by 2. The fit error $J$ does not tell a good draw from a bad one (NaBr has two sets of equal $J$ at 0.66 and 8.54 meV). The refinement therefore estimates the error itself, from the probes it already holds, and `kmeans.out` prints it as `exchange error` ([Centroid selection §6.7](../theory/centroid-selection.md#cs-refine-score)). Seeds are refined one after another until the estimate meets the tolerance, at most ten for a set of fewer than 12 orbits and three otherwise, and the lowest estimate is written ([`--starts`](#--starts)). Against the exact exchange of 82 refined sets the estimate is within 0.88 to 1.19 times (10th to 90th percentile), and no set passed by the estimate that fails exactly. Where no seed meets the tolerance (hBN) the row says so; a larger count lowers the error, by about half for 1.15 times the points.
 
 `auto`, the default when no count is given, selects this number. `kmeans.out` prints the count for the windows of the run, here silicon with the input file of the [recipes](#recipes): the left window is the 8 occupied bands and the right window every one of the 64 bands of the file.
 
@@ -106,7 +106,7 @@ POINT COUNT RULE
 ```
 
 !!! note "Measured"
-    The count reproduces the exact floor of 16 band-window sets to 7.6 % RMS between residuals $10^{-5}$ and $10^{-3}$. A CrI₃ monolayer with windows 144 and 1018 got 2187 refined points and 2.3 meV from them, in 171 s on one node with four A100; 1700 points gave 6.9 meV. The count is the exchange's: quasiparticle energies needed 1.4 to 1.8 times more points in NiO and Si. The `hard shells` row says what the kept shells' own levels have at the count; the `safe budget` row is $4S$ of [ISDF §4.1](../theory/isdf.md#isdf-budget).
+    The count reproduces the exact floor of 16 band-window sets to 7.6 % RMS between residuals $10^{-5}$ and $10^{-3}$. A CrI₃ monolayer with windows 144 and 1018 got 2187 refined points and 2.3 meV from them, with a refinement of 141 to 155 s on one node with four A100; 1700 points gave 6.9 meV. The count is the exchange's: quasiparticle energies needed 1.4 to 1.8 times more points in NiO and Si. The `hard shells` row says what the kept shells' own levels have at the count; the `safe budget` row is $4S$ of [ISDF §4.1](../theory/isdf.md#isdf-budget).
 
 ## Running {: #run }
 
@@ -158,21 +158,18 @@ Each line below is one calculation. Open it to see the input file and the comman
           start 2        seed 1: 240 grid points
           ...
           start 10       seed 9: 240 grid points
-          => 10 starts of about 240 grid points after orbit unfold and FFT snap  2.7 s
+          => 10 starts of about 240 grid points after orbit unfold and FFT snap  3.6 s
     [3/3] Coulomb refinement
-          start 1        seed 0, 240 points: J 1.1340e-03 -> 3.5914e-06
-          start 2        seed 1, 240 points: J 6.9514e-04 -> 1.0643e-05
-          start 3        seed 2, 240 points: J 2.4532e-03 -> 5.6802e-05
-          ...
-          start 6        seed 5, 240 points: J 2.6030e-04 -> 2.3771e-06
-          ...
-          start 10       seed 9, 240 points: J 4.2748e-04 -> 4.1039e-06
-          J              2.6030e-04 -> 2.3771e-06 in 57 evaluations, lattice (483840, 483840,
-                         483840); the lowest J of 10 starts
-          => 240 centroids written to centroids_frac_240.txt closed under the crystal's symmetries  4.7 s
+          start 1        seed 0, 240 points: J 1.1340e-03 -> 3.5914e-06; exchange error near the
+                         gap 1.00 meV (probe estimate)
+          J              1.1340e-03 -> 3.5914e-06 in 65 evaluations, lattice (483840, 483840,
+                         483840)
+          exchange error 1.00 meV rms (max 2.64) over k and the 8 bands within 10 eV of the gap,
+                         estimated from the probes; 5 meV asked
+          => 240 centroids written to centroids_frac_240.txt closed under the crystal's symmetries  3.2 s
     ```
 
-    (progress lines of the k-means and of each descent are left out) and `kmeans.out` ends its RESULTS with `refinement  coulomb (auto): J 2.603e-04 -> 2.377e-06, J_v 4.396e-06, stopped by: rule`. The sixth seed ended lowest; five of the ten ended more than twenty times higher. On one node with four A100 the whole step took 39 s, of which the ten refinements took 5 s and the start of the runtime 19 s.
+    (progress lines of the k-means and of the descent are left out) and `kmeans.out` ends its RESULTS with `refinement  coulomb (auto): J 1.134e-03 -> 3.591e-06, J_v 6.681e-06, estimated exchange error near the gap 1.00 meV, stopped by: rule`. The set has 5 orbits, so ten seeds are placed; the first one meets the tolerance, and only it is refined. On one node with four A100 the whole step took 28 s, of which the refinement took 3 s and the start of the runtime 11 s.
 
     Set `centroids_file` in the GW input file as usual. GW, the BSE (also on `kgrid_fine`), the static-W rebuild, the downfold, exciton bands, the Fourier-Hamiltonian interpolation and the BerkeleyGW exports read the refined table. A bispinor input file and time-dependent GW read FFT-box points only: for them `auto` does not refine. A $\zeta$ file or ISDF tensor file in the run directory that was fitted on other points stops the run (`GATE isdf_centroid_lattice`): move it away and the run fits again.
 
@@ -250,9 +247,9 @@ Where the selection starts. `density` runs weighted k-means on the occupied char
 {: .kw-values }
 
 ### `--starts` {: .kw data-type="int" data-default="0 (auto)" }
-Number of k-means seeds tried by the density start with `--refine coulomb`: `--seed`, `--seed` + 1, and so on. Each start is refined, and the one with the lowest $J$ is written.
+k-means seeds tried by the density start with `--refine coulomb`: `--seed`, `--seed` + 1, and so on. Each seed is refined and scored by the estimated exchange error of the bands within 10 eV of the gap (the `exchange error` row), and the lowest estimate is written.
 
-`0` takes 10 for a set of fewer than 12 orbits, 3 below 48 orbits and 1 otherwise. Each start costs one refinement.
+`0` tries seeds until the estimate meets `--tolerance`, at most 10 for a set of fewer than 12 orbits and at most 3 otherwise. A number $K$ tries exactly $K$. Each seed costs one refinement.
 {: .kw-details }
 
 **Selection**
@@ -347,7 +344,7 @@ Feature family used by both k-means and pruning. `scalar` is the charge density 
 :   The $N$ written points in fractional crystal coordinates, one point per line: on the FFT grid as `%.6f` fractions, or, after `--refine coulomb`, as exact rows `n1/M n2/M n3/M` of the centroid lattice given in the header's last line, `# centroid lattice: M M M`. A header of `#` lines records the source WFN, the band windows, the requested and written counts, the symmetry closure, the safe budget $4S$ and, for the pool start, the pool rank. A refined table also records the descent of the start it wrote in a `refine:` line. Written in the working directory by rank 0.
 
 `kmeans<suffix>.out`
-:   Run report: architecture, settings, the stages, the [point count](#count) for the run's windows, results, file paths, phase timings and any warnings. When several starts are refined, the refinement stage lists the $J$ of each.
+:   Run report: architecture, settings, the stages, the [point count](#count) for the run's windows, results, file paths, phase timings and any warnings. The refinement stage lists each seed tried with its $J$ and its estimated exchange error, and the `exchange error` row gives the estimate of the set written against the tolerance.
 
 </div>
 
