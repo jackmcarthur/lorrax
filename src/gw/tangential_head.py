@@ -153,11 +153,12 @@ def _realized_gamma_body(mesh, realize, route, ordered=False):
 
 
 @lru_cache(maxsize=None)
-def _factored_gamma_head_fold(mesh, ordered=False, has_sym=True):
+def _factored_gamma_head_fold(mesh, ordered=False, has_sym=True, v_indexed=False):
     """Exact 3x3 head fold ``Y (V + Pi_G[Wc(z)]) Z / Omega`` without materializing W(Gamma, z).
 
     Evaluates all ``n_w`` frequencies in one sharded pass over the already-resident
-    ``V_gamma`` (``[n_mu, n_mu]`` at ``P('x','y')``) and factor ``b`` (``[1, n_mu, K]``
+    ``V_gamma`` (``[n_mu, n_mu]`` at ``P('x','y')``, or extracted in-kernel from
+    ``V_values[q0_idx]`` when ``v_indexed=True``) and factor ``b`` (``[1, n_mu, K]``
     at ``P(None,'x','y')``) in ``O(3 n_w N_mu K)`` FLOPs instead of materializing
     ``n_w`` dense ``N_mu x N_mu`` matrices.  At ``q = Gamma``, umklapp phases are
     identically 1 and ``Pi_G`` averages ``P_g Wc P_g^T`` (unitary ``g``) and
@@ -181,8 +182,7 @@ def _factored_gamma_head_fold(mesh, ordered=False, has_sym=True):
     def _gather_z(z_loc):
         return jax.lax.all_gather(z_loc, "y", axis=-2, tiled=True)
 
-    @partial(jax.jit, out_shardings=rep)
-    def fold_all(z_nodes, y_x, z_y, v_gamma, b, poles, counts, perms, anti, volume):
+    def _fold_body(z_nodes, y_x, z_y, v_gamma, b, poles, counts, perms, anti, volume):
         bare = shard_map(
             _bare_local, mesh=mesh,
             in_specs=(P(None, None, "x"), face2, P(None, "y", None)),
@@ -287,6 +287,18 @@ def _factored_gamma_head_fold(mesh, ordered=False, has_sym=True):
             )(b, poles, counts, z_nodes, y_x, z_full)
 
         return (bare + wc_fold) / volume
+
+    if v_indexed:
+        @partial(jax.jit, out_shardings=rep)
+        def fold_all_indexed(z_nodes, y_x, z_y, v_values, q0_idx, b, poles, counts, perms, anti, volume):
+            v_gamma = jax.lax.dynamic_index_in_dim(v_values, q0_idx, axis=0, keepdims=False)
+            return _fold_body(z_nodes, y_x, z_y, v_gamma, b, poles, counts, perms, anti, volume)
+
+        return fold_all_indexed
+
+    @partial(jax.jit, out_shardings=rep)
+    def fold_all(z_nodes, y_x, z_y, v_gamma, b, poles, counts, perms, anti, volume):
+        return _fold_body(z_nodes, y_x, z_y, v_gamma, b, poles, counts, perms, anti, volume)
 
     return fold_all
 
@@ -425,53 +437,85 @@ def build_tangential_head(handle, header, V_q, wfns, meta, config, *,
             q_full_idx=np.asarray([0]), mesh_xy=mesh_xy)
         with open_tangential_model(handle["path"], mesh_xy=mesh_xy) as io:
             b, poles, counts = read_tangential_matrix(io, (iq, iq+1), meta=meta, header=header)
+        from jax.sharding import NamedSharding, PartitionSpec as P
+        from common.collectives import (device_put_process_local,
+                                        device_put_process_local_cached)
         from symmetry_maps import QirrOperator
         from .qsgw_head import _metal_intraband, _static_rows
-        from .head_correction import scaled_head_fold
-        # q = 0 is its own orbit: its wedge row is the full-zone row.
-        v_gamma = QirrOperator.of(V_q).representative_row(0)
+        # q = 0 is its own orbit: extract its row inside _factored_gamma_head_fold
+        # (0 slice compiles); only materialize 2D v_gamma if static_metal_indices exist.
+        v_op = QirrOperator.of(V_q)
+        q0_hits = np.flatnonzero(np.asarray(v_op.full_rows) == 0)
+        v_has_q0_row = (v_op.values.ndim == 3 and q0_hits.size == 1 and int(v_op.sym_idx[0]) == 0)
+        q0_rep = int(q0_hits[0]) if v_has_q0_row else -1
+        v_gamma = None if v_has_q0_row else v_op.representative_row(0)
+        v_mu_r, v_mu_c = int(v_op.values.shape[-2]), int(v_op.values.shape[-1])
         intraband = _metal_intraband(response)
         static_flags = _static_rows(points, config, metal=intraband is not None)
         static_metal_indices = [i for i, sf in enumerate(static_flags) if sf and intraband is not None]
-        dyn_indices = [i for i in range(len(points)) if i not in static_metal_indices]
+        static_metal_set = set(static_metal_indices)
+        dyn_indices = [i for i in range(len(points)) if i not in static_metal_set]
         resident = int(b.size*b.dtype.itemsize//mesh_xy.size + poles.size*8)
+        rep_sh = NamedSharding(mesh_xy, P())
         if dyn_indices:
             if response.Y_x is None or response.Z_y is None:
                 raise ValueError("body-screened QSGW head requested without head/body wings")
-            if (int(v_gamma.shape[-2]) != int(response.Y_x.shape[-1])
-                    or int(v_gamma.shape[-1]) != int(response.Z_y.shape[-2])):
+            if (v_mu_r != int(response.Y_x.shape[-1])
+                    or v_mu_c != int(response.Z_y.shape[-2])):
                 raise ValueError(
                     "QSGW head-wing centroid extents do not match W(Gamma): "
-                    f"Y={response.Y_x.shape}, W={v_gamma.shape}, Z={response.Z_y.shape}")
+                    f"Y={response.Y_x.shape}, W={(v_mu_r, v_mu_c)}, Z={response.Z_y.shape}")
             perms, anti, has_sym = _gamma_stabilizer_tables(meta, header)
-            fold_fn = _factored_gamma_head_fold(mesh_xy, ordered=ordered, has_sym=has_sym)
-            all_dyn = len(dyn_indices) == len(points)
-            idx_arr = None if all_dyn else np.asarray(dyn_indices, dtype=np.int32)
-            z_dyn = jnp.asarray([nodes[i] for i in dyn_indices], dtype=jnp.complex128)
-            y_dyn = response.Y_x if all_dyn else response.Y_x[idx_arr]
-            z_y_dyn = response.Z_y if all_dyn else response.Z_y[idx_arr]
-            fold_dyn = fold_fn(
-                z_dyn, y_dyn, z_y_dyn, v_gamma, b, poles, counts,
-                jnp.asarray(perms, dtype=jnp.int32), jnp.asarray(anti, dtype=bool),
-                jnp.asarray(float(meta.cell_volume), dtype=jnp.float64),
-            )
-            s_direct_dyn = response.S_direct if all_dyn else response.S_direct[idx_arr]
-            if response.fold_scale is None:
-                s_eff_dyn = s_direct_dyn + fold_dyn
+            # Fold all len(points) rows in ONE kernel without slicing Y_x/Z_y on device;
+            # static-metal rows use a finite dummy node and are discarded on host.
+            z_all_np = np.asarray(
+                [1j if i in static_metal_set else nodes[i] for i in range(len(points))],
+                dtype=np.complex128)
+            z_all_dev = device_put_process_local(z_all_np, rep_sh)
+            perms_dev = device_put_process_local_cached(np.asarray(perms, dtype=np.int32), rep_sh)
+            anti_dev = device_put_process_local_cached(np.asarray(anti, dtype=bool), rep_sh)
+            vol_dev = device_put_process_local_cached(np.float64(meta.cell_volume), rep_sh)
+            if v_has_q0_row:
+                fold_fn = _factored_gamma_head_fold(
+                    mesh_xy, ordered=ordered, has_sym=has_sym, v_indexed=True)
+                q0_dev = device_put_process_local_cached(np.int32(q0_rep), rep_sh)
+                fold_dev = fold_fn(
+                    z_all_dev, response.Y_x, response.Z_y, v_op.values, q0_dev,
+                    b, poles, counts, perms_dev, anti_dev, vol_dev)
             else:
-                fs_dyn = response.fold_scale if all_dyn else response.fold_scale[idx_arr]
-                s_eff_dyn = scaled_head_fold(s_direct_dyn, fold_dyn, fs_dyn)
-            for k, i in enumerate(dyn_indices):
-                factored_s_by_idx[i] = s_eff_dyn[k]
+                fold_fn = _factored_gamma_head_fold(
+                    mesh_xy, ordered=ordered, has_sym=has_sym, v_indexed=False)
+                fold_dev = fold_fn(
+                    z_all_dev, response.Y_x, response.Z_y, v_gamma,
+                    b, poles, counts, perms_dev, anti_dev, vol_dev)
+            fold_host = np.asarray(jax.device_get(fold_dev), dtype=np.complex128)
+            s_direct_host = np.asarray(
+                jax.device_get(response.S_direct)
+                if isinstance(response.S_direct, jax.Array) else response.S_direct,
+                dtype=np.complex128)
+            if response.fold_scale is None:
+                s_eff_all = s_direct_host + fold_host
+            else:
+                M_host = np.asarray(
+                    jax.device_get(response.fold_scale)
+                    if isinstance(response.fold_scale, jax.Array) else response.fold_scale,
+                    dtype=np.complex128)
+                s_eff_all = s_direct_host + 0.5 * (
+                    M_host @ fold_host + fold_host @ np.swapaxes(M_host, -1, -2))
+            for i in dyn_indices:
+                factored_s_by_idx[i] = s_eff_all[i]
         if static_metal_indices:
+            v_gamma_3d = (v_op.values[q0_rep:q0_rep + 1] if v_has_q0_row
+                          else v_gamma[None])
             # A metal's static row dresses W(Gamma, 0) through metal_static_gamma_body
             # (requires the single dense N_mu x N_mu matrix at z = 0). Reuse the
             # compiled executable rather than discarding the AOT compile.
             route = _gamma_gemm_route(mesh_xy, b.shape,
                                       ledger.room_bytes_per_rank(ambient) - resident)
             evaluate = _realized_gamma_body(mesh_xy, realize, route, ordered)
-            args = (b, poles, counts, v_gamma[None])
-            evaluate_compiled = evaluate.lower(jnp.asarray(1j, jnp.complex128), *args).compile()
+            args = (b, poles, counts, v_gamma_3d)
+            evaluate_compiled = evaluate.lower(
+                device_put_process_local_cached(np.complex128(1j), rep_sh), *args).compile()
             stats = evaluate_compiled.memory_analysis()
             if stats is None:
                 raise ValueError("GATE tangential_head: matrix evaluation memory unavailable")
@@ -509,7 +553,8 @@ def build_tangential_head(handle, header, V_q, wfns, meta, config, *,
                 continue
             total = None
             if full:
-                value = evaluate_compiled(jnp.asarray(nodes[index], jnp.complex128), *args)
+                value = evaluate_compiled(
+                    device_put_process_local(np.complex128(nodes[index]), rep_sh), *args)
                 total = value[0]
             if response is None:
                 samples.append(head_resolver.at(point))

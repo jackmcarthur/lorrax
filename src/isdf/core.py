@@ -122,9 +122,11 @@ def complete_ordered_pair_normal_equations(normal_eq, q_neg_idx):
 	if (isinstance(sharding, NamedSharding) and len(sharding.spec) >= 1
 			and sharding.spec[0] is None
 			and any(axis is not None for axis in sharding.spec[1:])):
+		from common.collectives import device_put_process_local_cached
+		neg_dev = device_put_process_local_cached(neg, NamedSharding(sharding.mesh, P()))
 		return _ordered_pair_normal_equations_sharded(
-			normal_eq, jnp.asarray(neg), sharding)
-	return _ordered_pair_normal_equations(normal_eq, jnp.asarray(neg))
+			normal_eq, neg_dev, sharding)
+	return _ordered_pair_normal_equations(normal_eq, neg)
 
 
 def _conv_kpair_static_gamma(gamma, ns: int):
@@ -375,14 +377,17 @@ def c_q_downfold(
 
 		_pair_pipeline_sm_cache[cache_key] = fn
 
+	if lhs_id or rhs_id:
+		from common.collectives import device_put_process_local_cached
+		_rep = NamedSharding(mesh_xy, P())
+		_id_perm = device_put_process_local_cached(np.arange(ns, dtype=np.int32), _rep)
+		_id_phase = device_put_process_local_cached(np.ones(ns, dtype=np.complex128), _rep)
 	if lhs_id:
-		perm_L = jnp.arange(ns, dtype=jnp.int32)
-		phase_L = jnp.ones(ns, dtype=jnp.complex128)
+		perm_L, phase_L = _id_perm, _id_phase
 	else:
 		perm_L, phase_L = gamma_L
 	if rhs_id:
-		perm_R = jnp.arange(ns, dtype=jnp.int32)
-		phase_R = jnp.ones(ns, dtype=jnp.complex128)
+		perm_R, phase_R = _id_perm, _id_phase
 	else:
 		perm_R, phase_R = gamma_R
 
@@ -419,10 +424,75 @@ def _is_fft_negation(q_neg, kgrid) -> bool:
     return np.array_equal(np.asarray(q_neg, dtype=np.int32).reshape(-1), fft_neg)
 
 
+def _cct_plan_host_tables(plan, width: int, ns: int):
+    """Build host NumPy CCT symmetry/tile tables so they pass as traced device operands."""
+    native_plan, parity = plan.dirac_halves() if ns == 4 else (plan, None)
+    mu_tiles, permutations, wraps = native_plan.cct_column_tiles(width)
+    hs = min(ns, 2)
+    U = np.asarray(native_plan.spin_action_full, dtype=np.complex128)
+    coef = np.stack(
+        [U[:, a, :, None] * np.conj(U[:, b, None, :])
+         for a in range(hs) for b in range(hs)],
+        axis=1,
+    ).reshape(int(native_plan.n_full), hs * hs, hs * hs)
+    wraps_arr = np.asarray(wraps)
+    wraps_arr = (wraps_arr.astype(np.int32, copy=False)
+                 if np.issubdtype(wraps_arr.dtype, np.integer)
+                 else wraps_arr.astype(np.float64, copy=False))
+    L_arr = np.asarray(native_plan.L_table)
+    L_arr = (L_arr.astype(np.int32, copy=False)
+             if np.issubdtype(L_arr.dtype, np.integer)
+             else L_arr.astype(np.float64, copy=False))
+    return (
+        np.asarray(mu_tiles, dtype=np.int32),
+        np.asarray(permutations, dtype=np.int32),
+        wraps_arr,
+        np.asarray(native_plan.centroid_local_perm, dtype=np.int32),
+        L_arr,
+        np.asarray(native_plan.irr_idx, dtype=np.int32),
+        np.asarray(native_plan.sym_idx, dtype=np.int32),
+        np.asarray(native_plan.k_parent_frac, dtype=np.float64),
+        (np.asarray(native_plan.sym_idx) >= int(native_plan.n_sym_spatial)).astype(np.int32),
+        coef,
+        (np.asarray(parity, dtype=np.float64) if ns == 4 else np.empty((0,), dtype=np.float64)),
+    )
+
+
+def _cct_plan_table_specs():
+    return (
+        P(None, 'y', None),
+        P(None, 'y', None, None),
+        P(None, 'y', None, None, None),
+        P(None, 'x'),
+        P(None, 'x', None),
+        P(), P(), P(), P(), P(), P(),
+    )
+
+
+def _cct_plan_table_shardings(mesh):
+    return tuple(NamedSharding(mesh, spec) for spec in _cct_plan_table_specs())
+
+
+def _cct_plan_tables_abstract(plan, width: int, ns: int, mesh):
+    host = _cct_plan_host_tables(plan, width, ns)
+    shs = _cct_plan_table_shardings(mesh)
+    return tuple(jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=sh)
+                 for a, sh in zip(host, shs))
+
+
+def _cct_plan_tables_device(plan, width: int, ns: int, mesh):
+    from common.collectives import device_put_process_local_cached
+    host = _cct_plan_host_tables(plan, width, ns)
+    shs = _cct_plan_table_shardings(mesh)
+    return tuple(device_put_process_local_cached(a, sh)
+                 for a, sh in zip(host, shs))
+
+
 def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
                         *, init_zero: bool = False, fuse_pad_diag: bool = False,
                         fft_close: bool = False, equal_windows: bool = False,
-                        n_terms: int = 1, flip_groups: tuple[tuple[int, ...], ...] | None = None):
+                        n_terms: int = 1, flip_groups: tuple[tuple[int, ...], ...] | None = None,
+                        traced_tables: bool = False):
     """One SUMMA/typed-parent column stream; all cached closures are metadata.
 
     When ``fft_close=True`` (``q_neg`` is exact Fourier negation ``-q mod kgrid``),
@@ -434,6 +504,8 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
     For ``ns == 4`` with multiple ``(w, gamma_L, gamma_R)`` terms sharing a Dirac
     ``(flip_L, flip_R)`` block (e.g. circular current channels), ``dl``/``dr`` are
     hoisted across all terms in the group (zero extra memory, 2x-4x fewer SUMMA GEMMs).
+    When ``traced_tables=True``, the symmetry/tile tables are passed as traced
+    sharded device operands instead of baked as inline StableHLO constants.
     """
     from distrib_la import gemm_plan
     from common.fft_helpers import make_fused_conv_kparent
@@ -443,8 +515,12 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
     ml, nl, nk = mu // px, mu // py, math.prod(kgrid)
     hs = min(ns, 2)
     native_plan, parity = plan.dirac_halves() if ns == 4 else (plan, None)
-    mu_tiles, permutations, wraps = native_plan.cct_column_tiles(width)
-    nt, _, width = mu_tiles.shape
+    if traced_tables:
+        nt, width = native_plan.cct_column_shape(width)
+        mu_tiles = permutations = wraps = None
+    else:
+        mu_tiles, permutations, wraps = native_plan.cct_column_tiles(width)
+        nt, _, width = mu_tiles.shape
     layout = 'face' if gemm.in_sharding_a.spec == P(None, 'x', 'y') else 'axis'
     tiled_gemm = gemm_plan(mesh, m=hs*mu, n=hs*width*py, k=nb, nq=np_,
                            dtype=dtype, backend=gemm.backend,
@@ -471,44 +547,89 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
     if flip_groups is None:
         flip_groups = (((0, 0), tuple(range(int(n_terms)))),)
 
-    @partial(shard_map, mesh=mesh, in_specs=(nmu.spec, P()), out_specs=nmu.spec, check_vma=False)
-    def take_columns(pn, beta):
-        idx = jnp.asarray(mu_tiles)[beta, jax.lax.axis_index('y')]
-        valid = idx >= 0
-        local = jnp.maximum(idx - jax.lax.axis_index('y') * nl, 0)
-        return jnp.take(pn, local, axis=3) * valid[None, None, None, :]
+    if traced_tables:
+        tbl_specs = _cct_plan_table_specs()
+        tbl_sh = _cct_plan_table_shardings(mesh)
 
-    @partial(shard_map, mesh=mesh,
-             in_specs=(pair_spec, pair_spec, P(), P(), P(), P(), P(), P()),
-             out_specs=out.spec, check_vma=False)
-    def tail(dl, dr, beta, h, g, gamma, qrows, partners):
-        lp, lL, _, _ = _parent_local_tables(native_plan, native_plan.centroid_local_perm,
-                                            native_plan.L_table, ml, nl)
-        y = jax.lax.axis_index('y')
-        tables = _parent_conv_tables_local(native_plan, lp, lL,
-                   jnp.asarray(permutations)[beta, y], jnp.asarray(wraps)[beta, y])
-        if ns == 4:
-            perm, phase, flip = gamma
-            uh, ug = h ^ flip[0], g ^ flip[1]
-            tables = (*tables[:-2], tables[-2] * jnp.where(h == g, 1., jnp.asarray(parity))[:, None, None],
-                       tables[-1] * jnp.where(uh == ug, 1., jnp.asarray(parity))[:, None, None])
-            vl = (perm[0], jax.lax.dynamic_slice_in_dim(phase[0], 2*h, 2))
-            vr = (perm[1], jax.lax.dynamic_slice_in_dim(phase[1], 2*g, 2))
-            tables = _parent_conv_vertices(tables, vl, vr)
-        if in_kernel_qsel:
-            return pair(dl, dr, tables, q_rows=qrows)
-        result = pair(dl, dr, tables)
-        selected = jnp.take(result, jnp.asarray(qrows), axis=0)
-        if complete:
-            selected = selected + jnp.conj(jnp.take(result, jnp.asarray(partners), axis=0))
-        return selected
+        @partial(shard_map, mesh=mesh, in_specs=(nmu.spec, P(), tbl_specs[0]),
+                 out_specs=nmu.spec, check_vma=False)
+        def take_columns(pn, beta, mu_tiles_loc):
+            idx = mu_tiles_loc[beta, 0]
+            valid = idx >= 0
+            local = jnp.maximum(idx - jax.lax.axis_index('y') * nl, 0)
+            return jnp.take(pn, local, axis=3) * valid[None, None, None, :]
 
-    @partial(shard_map, mesh=mesh, in_specs=(out.spec, out.spec, P()),
-             out_specs=out.spec, check_vma=False)
-    def put_columns(c, u, beta):
-        idx = jnp.asarray(mu_tiles)[beta, jax.lax.axis_index('y')]
-        idx = jnp.where(idx >= 0, idx - jax.lax.axis_index('y') * nl, nl)
-        return c.at[:, :, idx].set(u, mode='drop', unique_indices=True)
+        @partial(shard_map, mesh=mesh,
+                 in_specs=(pair_spec, pair_spec, P(), P(), P(), P(), P(), P(), tbl_specs[1:]),
+                 out_specs=out.spec, check_vma=False)
+        def tail(dl, dr, beta, h, g, gamma, qrows, partners, tail_tables):
+            (perms_loc, wraps_loc, lp, lL,
+             irr_idx, sym_idx, k_parent_frac, is_trs, coef, parity_dev) = tail_tables
+            tables = (irr_idx, sym_idx, lp, perms_loc[beta, 0],
+                      lL.astype(jnp.float64), wraps_loc[beta, 0].astype(jnp.float64),
+                      k_parent_frac, is_trs, coef, coef)
+            if ns == 4:
+                perm, phase, flip = gamma
+                uh, ug = h ^ flip[0], g ^ flip[1]
+                tables = (*tables[:-2],
+                          tables[-2] * jnp.where(h == g, 1., parity_dev)[:, None, None],
+                          tables[-1] * jnp.where(uh == ug, 1., parity_dev)[:, None, None])
+                vl = (perm[0], jax.lax.dynamic_slice_in_dim(phase[0], 2*h, 2))
+                vr = (perm[1], jax.lax.dynamic_slice_in_dim(phase[1], 2*g, 2))
+                tables = _parent_conv_vertices(tables, vl, vr)
+            if in_kernel_qsel:
+                return pair(dl, dr, tables, q_rows=qrows)
+            result = pair(dl, dr, tables)
+            selected = jnp.take(result, jnp.asarray(qrows), axis=0)
+            if complete:
+                selected = selected + jnp.conj(jnp.take(result, jnp.asarray(partners), axis=0))
+            return selected
+
+        @partial(shard_map, mesh=mesh, in_specs=(out.spec, out.spec, P(), tbl_specs[0]),
+                 out_specs=out.spec, check_vma=False)
+        def put_columns(c, u, beta, mu_tiles_loc):
+            idx = mu_tiles_loc[beta, 0]
+            idx = jnp.where(idx >= 0, idx - jax.lax.axis_index('y') * nl, nl)
+            return c.at[:, :, idx].set(u, mode='drop', unique_indices=True)
+    else:
+        @partial(shard_map, mesh=mesh, in_specs=(nmu.spec, P()), out_specs=nmu.spec, check_vma=False)
+        def take_columns(pn, beta):
+            idx = jnp.asarray(mu_tiles)[beta, jax.lax.axis_index('y')]
+            valid = idx >= 0
+            local = jnp.maximum(idx - jax.lax.axis_index('y') * nl, 0)
+            return jnp.take(pn, local, axis=3) * valid[None, None, None, :]
+
+        @partial(shard_map, mesh=mesh,
+                 in_specs=(pair_spec, pair_spec, P(), P(), P(), P(), P(), P()),
+                 out_specs=out.spec, check_vma=False)
+        def tail(dl, dr, beta, h, g, gamma, qrows, partners):
+            lp, lL, _, _ = _parent_local_tables(native_plan, native_plan.centroid_local_perm,
+                                                native_plan.L_table, ml, nl)
+            y = jax.lax.axis_index('y')
+            tables = _parent_conv_tables_local(native_plan, lp, lL,
+                       jnp.asarray(permutations)[beta, y], jnp.asarray(wraps)[beta, y])
+            if ns == 4:
+                perm, phase, flip = gamma
+                uh, ug = h ^ flip[0], g ^ flip[1]
+                tables = (*tables[:-2], tables[-2] * jnp.where(h == g, 1., jnp.asarray(parity))[:, None, None],
+                           tables[-1] * jnp.where(uh == ug, 1., jnp.asarray(parity))[:, None, None])
+                vl = (perm[0], jax.lax.dynamic_slice_in_dim(phase[0], 2*h, 2))
+                vr = (perm[1], jax.lax.dynamic_slice_in_dim(phase[1], 2*g, 2))
+                tables = _parent_conv_vertices(tables, vl, vr)
+            if in_kernel_qsel:
+                return pair(dl, dr, tables, q_rows=qrows)
+            result = pair(dl, dr, tables)
+            selected = jnp.take(result, jnp.asarray(qrows), axis=0)
+            if complete:
+                selected = selected + jnp.conj(jnp.take(result, jnp.asarray(partners), axis=0))
+            return selected
+
+        @partial(shard_map, mesh=mesh, in_specs=(out.spec, out.spec, P()),
+                 out_specs=out.spec, check_vma=False)
+        def put_columns(c, u, beta):
+            idx = jnp.asarray(mu_tiles)[beta, jax.lax.axis_index('y')]
+            idx = jnp.where(idx >= 0, idx - jax.lax.axis_index('y') * nl, nl)
+            return c.at[:, :, idx].set(u, mode='drop', unique_indices=True)
 
     if fuse_pad_diag:
         from lxkit import ordered_psum
@@ -526,9 +647,12 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
             mask = (on_diag & pad_here[:, None]).astype(c.dtype)
             return c + scale[:, None, None] * mask[None]
 
-    def _run_body(c0, pm, pn, wl, wr, gamma, qrows, partners):
+    def _run_body(c0, pm, pn, wl, wr, gamma, qrows, partners, plan_tables=None):
+        mu_t_arg = (plan_tables[0],) if traced_tables else ()
+        tail_t_arg = (plan_tables[1:],) if traced_tables else ()
+
         def tile(c, beta):
-            pn_tile = take_columns(pn, beta)
+            pn_tile = take_columns(pn, beta, *mu_t_arg)
             def projector(w, h, g):
                 left = (jax.lax.dynamic_slice_in_dim(pm, 2*h, 2, axis=1) if ns == 4 else pm)
                 right = (jax.lax.dynamic_slice_in_dim(pn_tile, 2*g, 2, axis=2) if ns == 4 else pn_tile)
@@ -554,7 +678,7 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
                             acc = total
                             for ti in grp:
                                 g_ti = (tp_all[ti], tph_all[ti], tfl_all[ti])
-                                acc = acc + tw_all[ti] * tail(dl, dr, beta, h, g, g_ti, qrows, partners)
+                                acc = acc + tw_all[ti] * tail(dl, dr, beta, h, g, g_ti, qrows, partners, *tail_t_arg)
                             return acc, None
                         u = jax.lax.scan(quarter_grp, u, jnp.asarray(((0,0),(0,1),(1,0),(1,1)), jnp.int32),
                                          unroll=1)[0]
@@ -564,19 +688,30 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
                         uh, ug = h ^ gamma[2][0], g ^ gamma[2][1]
                         dl = projector(wl, h, g)
                         dr = dl if equal_windows else projector(wr, uh, ug)
-                        return total + tail(dl, dr, beta, h, g, gamma, qrows, partners), None
+                        return total + tail(dl, dr, beta, h, g, gamma, qrows, partners, *tail_t_arg), None
                     u = jax.lax.scan(quarter, zero, jnp.asarray(((0,0),(0,1),(1,0),(1,1)), jnp.int32), unroll=1)[0]
             else:
                 dl = projector(wl, 0, 0)
                 dr = dl if equal_windows else projector(wr, 0, 0)
-                u = tail(dl, dr, beta, 0, 0, gamma, qrows, partners)
+                u = tail(dl, dr, beta, 0, 0, gamma, qrows, partners, *tail_t_arg)
                 if multi_term:
                     u = jnp.sum(gamma[0]) * u
-            return put_columns(c, u, beta), None
+            return put_columns(c, u, beta, *mu_t_arg), None
         return jax.lax.scan(tile, c0, jnp.arange(nt, dtype=jnp.int32), unroll=1)[0]
 
     if init_zero:
-        if fuse_pad_diag:
+        if traced_tables:
+            if fuse_pad_diag:
+                @partial(jax.jit, in_shardings=(mun, nmu, rep, rep, rep, rep, rep, rep, rep, tbl_sh), out_shardings=out)
+                def run(pm, pn, wl, wr, gamma, qrows, partners, pad_rows_full, inv_n, plan_tables):
+                    c0 = jax.lax.with_sharding_constraint(jnp.zeros((nq, mu, mu), dtype), out)
+                    return apply_pad_diag(_run_body(c0, pm, pn, wl, wr, gamma, qrows, partners, plan_tables), pad_rows_full, inv_n)
+            else:
+                @partial(jax.jit, in_shardings=(mun, nmu, rep, rep, rep, rep, rep, tbl_sh), out_shardings=out)
+                def run(pm, pn, wl, wr, gamma, qrows, partners, plan_tables):
+                    c0 = jax.lax.with_sharding_constraint(jnp.zeros((nq, mu, mu), dtype), out)
+                    return _run_body(c0, pm, pn, wl, wr, gamma, qrows, partners, plan_tables)
+        elif fuse_pad_diag:
             @partial(jax.jit, in_shardings=(mun, nmu, rep, rep, rep, rep, rep, rep, rep), out_shardings=out)
             def run(pm, pn, wl, wr, gamma, qrows, partners, pad_rows_full, inv_n):
                 c0 = jax.lax.with_sharding_constraint(jnp.zeros((nq, mu, mu), dtype), out)
@@ -682,7 +817,7 @@ def precompile_cct_ahead(
         plan, tuple(kgrid), gemm, mun_shape, jnp.dtype(jnp.complex128), nq,
         bool(has_partners), width, init_zero=True, fuse_pad_diag=bool(fuse_pad_diag),
         fft_close=bool(fft_close), equal_windows=eq_win,
-        n_terms=n_terms_prog, flip_groups=flip_groups)
+        n_terms=n_terms_prog, flip_groups=flip_groups, traced_tables=True)
     nmu_spec, mun_spec = psi_specs(layout)
     mun_sh, nmu_sh, rep_sh = NamedSharding(mesh_xy, mun_spec), NamedSharding(mesh_xy, nmu_spec), NamedSharding(mesh_xy, P())
     S = jax.ShapeDtypeStruct
@@ -708,7 +843,8 @@ def precompile_cct_ahead(
     )
     if fuse_pad_diag:
         args = (*args, S((mu,), jnp.bool_, sharding=rep_sh), S((), jnp.float64, sharding=rep_sh))
-    fut = compile_ahead(run, *args)
+    tables_abs = _cct_plan_tables_abstract(plan, width, ns, mesh_xy)
+    fut = compile_ahead(run, *args, tables_abs)
     _isdf_ahead_futures[variant_key] = (fut, zero, meta_prog)
     return fut
 
@@ -830,9 +966,11 @@ def c_q_from_psi_sm(
                         plan, tuple(kgrid), gemm, tuple(psi_mun_parent.shape),
                         psi_mun_parent.dtype, len(rows), partners is not None, width,
                         init_zero=True, fuse_pad_diag=fuse_pad, fft_close=fft_close,
-                        equal_windows=eq_win, n_terms=n_terms_prog, flip_groups=flip_groups)
+                        equal_windows=eq_win, n_terms=n_terms_prog, flip_groups=flip_groups,
+                        traced_tables=True)
+                    tables_abs = _cct_plan_tables_abstract(plan, width, ns, mesh_xy)
                     try:
-                        executable = run.lower(*args).compile()
+                        executable = run.lower(*args, tables_abs).compile()
                         need = -agreed_chunk(-compiled_new_bytes(executable))
                     except ModuleDoesNotFit:
                         executable, need = None, 1 << 62
@@ -851,7 +989,8 @@ def c_q_from_psi_sm(
         _isdf_pipeline_cache, ('cct_room', key), room, decide)
     source = f"CCT {len(rows)}/{nk} q rows, {meta['tiles']} symmetry-closed column tiles"
     memory.admit(source, [(source, memory.priced(0, source, spread=need*world, ranks=world))], room)
-    return executable(*args)
+    tables_dev = _cct_plan_tables_device(plan, meta['width'], ns, mesh_xy)
+    return executable(*args, tables_dev)
 
 
 def _identity_pad_block_diagonal(
@@ -912,8 +1051,35 @@ def _policy_mode():
 
 def _close_the_cut(spectrum, keep, *, where: str):
     """Move a ζ rank cut off any degenerate block it slices, by DROPPING the block; ``(keep, figures)``, the figures for :func:`_report_the_cut`; see docs/architecture/zeta_fit_face_psi_cct.md."""
-    keep_new, n_pre, n_post = spectral_closure.close_keep_mask(
-        spectrum, keep, rtol=spectral_closure.DEFAULT_RTOL)
+    v = jnp.asarray(spectrum)
+    keep = jnp.asarray(keep, dtype=bool)
+    n = v.shape[-1]
+    n_pre = jnp.sum(keep, axis=-1)
+    if n < 2:
+        return keep, {"closure": (n_pre, n_pre)}
+    # Ascending PSD spectrum from ``eigh`` with suffix keep mask
+    # ``lam > rcond * lam_max``: walk upward from cut ``c = n - n_pre`` to the
+    # first broken relative link — exact parity with
+    # ``spectral_closure.close_keep_mask(..., direction='drop_block')`` without
+    # compiling bitonic-sort or prefix-scan kernels into the charge factor.
+    rtol = float(spectral_closure.DEFAULT_RTOL)
+    c = n - n_pre
+    pos = jnp.arange(n - 1)
+    drop_edge = jnp.max(jnp.where(keep, 0.0, jnp.abs(v)), axis=-1)
+    lo = jnp.where(
+        pos == (c - 1)[..., None],
+        drop_edge[..., None],
+        jnp.abs(v[..., :-1]),
+    )
+    hi = jnp.abs(v[..., 1:])
+    scale = jnp.maximum(hi, lo)
+    linked = (scale > 0.0) & (jnp.abs(hi - lo) <= rtol * scale)
+    gap_above = (~linked) & (pos >= (c - 1)[..., None])
+    first_gap = jnp.min(jnp.where(gap_above, pos, n - 1), axis=-1)
+    interior = (c > 0) & (c < n)
+    c_new = jnp.where(interior, first_gap + 1, c)
+    keep_new = jnp.arange(n) >= c_new[..., None]
+    n_post = jnp.sum(keep_new, axis=-1)
     return keep_new, {"closure": (n_pre, n_post)}
 
 
@@ -979,13 +1145,16 @@ def _certify_the_cut(spectrum, keep, *, kappa_certified, exclude=None):
     # distributed tier's identity pad.  They are removed from EVERY
     # reduction rather than being called kept or dropped, because either
     # label makes a finding a function of the device count.
-    phys = jnp.ones(mag.shape, dtype=bool) if exclude is None else ~exclude
-    mag = jnp.where(phys, mag, 0.0)
-    keep = keep & phys
+    if exclude is None:
+        n_drop = jnp.sum(~keep, axis=-1)
+    else:
+        phys = ~exclude
+        mag = jnp.where(phys, mag, 0.0)
+        keep = keep & phys
+        n_drop = jnp.sum(phys & ~keep, axis=-1)
     mag_max = jnp.max(mag, axis=-1)
     mag_min_kept = jnp.min(jnp.where(keep, mag, jnp.inf), axis=-1)
     kappa = mag_max / mag_min_kept
-    n_drop = jnp.sum(phys & ~keep, axis=-1)
     tot = jnp.sum(mag, axis=-1)
     dropped_w = jnp.sum(jnp.where(keep, 0.0, mag), axis=-1) / jnp.where(
         tot > 0.0, tot, 1.0)
@@ -1127,8 +1296,9 @@ def _charge_factor_program(C_q, mesh_xy, n_log, rcond, room, rounds=None,
             eig = plan("eigh", mesh_xy, n=int(n), budget_bytes=room)
         @partial(checked_program, mesh=mesh_xy, out_shardings=(face, rep), in_shardings=(face,))
         def _fn(C):
-            live = jnp.arange(int(n)) < n_log
-            C = jnp.where(live[:, None] & live[None, :], C, 0)
+            if int(n_log) < int(n):
+                live = jnp.arange(int(n)) < n_log
+                C = jnp.where(live[:, None] & live[None, :], C, 0)
             B, figures = cplus.factor(C, rcond=rcond, rank_log=True, n_log=n_log,
                 eigh=lambda c: eig.batched(c, cut=rcond, _rounds=rounds))
             return B, figures

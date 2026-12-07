@@ -1820,8 +1820,8 @@ def _plan_transverse_zeta(
             raise AssertionError(
                 "a bispinor zeta contract must carry three transverse "
                 "reuse verdicts")
-        _cent_T_idx = jnp.asarray(
-            zeta_contract.centroids_transverse, dtype=jnp.int32)
+        _cent_T_idx = np.asarray(
+            zeta_contract.centroids_transverse, dtype=np.int32)
         if not all(_reuse_T):
             _n_q_selected_T = (
                 int(np.asarray(sym.q_irr_full_idx).shape[0])
@@ -2560,13 +2560,14 @@ def precompile_coulomb_wedge_ahead(
                 futs.append(_COULOMB_AHEAD[sel_key])
     else:
         n_q_sel = int(n_q_full) if n_q_full is not None else int(meta.nk_tot)
-    pack = _pack_coulomb_program(basis, spec)
-    pack_shape = (n_q_sel, mu_canon, mu_canon)
-    pack_key = ('pack', basis, spec, pack_shape, face)
-    if pack_key not in _COULOMB_AHEAD:
-        _COULOMB_AHEAD[pack_key] = compile_ahead(
-            pack, S(pack_shape, jnp.complex128, sharding=face))
-        futs.append(_COULOMB_AHEAD[pack_key])
+    if basis is not None and not getattr(basis, 'is_identity', False):
+        pack = _pack_coulomb_program(basis, spec)
+        pack_shape = (n_q_sel, mu_canon, mu_canon)
+        pack_key = ('pack', basis, spec, pack_shape, face)
+        if pack_key not in _COULOMB_AHEAD:
+            _COULOMB_AHEAD[pack_key] = compile_ahead(
+                pack, S(pack_shape, jnp.complex128, sharding=face))
+            futs.append(_COULOMB_AHEAD[pack_key])
     return futs
 
 
@@ -2619,6 +2620,9 @@ def _coulomb_on_wedge(V_selected, *, q_tables, meta):
     from lxkit import memory
     from runtime.aot_memory import agreed_chunk, compiled_new_bytes
     basis = getattr(meta, 'mu_basis', None)
+    if basis is None or getattr(basis, 'is_identity', False):
+        return (QirrOperator.of(V_selected) if q_tables is None
+                else QirrOperator(values=V_selected, **q_tables))
     spec = V_selected.sharding.spec
     pack = _pack_coulomb_program(basis, spec)
     pack_key = ('pack', basis, spec, tuple(V_selected.shape), V_selected.sharding)
@@ -2637,6 +2641,23 @@ def _coulomb_on_wedge(V_selected, *, q_tables, meta):
             else QirrOperator(values=packed, **q_tables))
 
 
+def _gamma_row_and_trace(values, q0_rep: int = 0):
+    """Extract row ``values[q0_rep]`` and its real trace in one small cached JIT."""
+    if isinstance(values, jax.Array) and hasattr(getattr(values, 'sharding', None), 'mesh'):
+        from jax.sharding import NamedSharding, PartitionSpec as P
+        from common.collectives import device_put_process_local_cached
+        mesh = values.sharding.mesh
+        q0_idx = device_put_process_local_cached(
+            np.int32(q0_rep), NamedSharding(mesh, P()))
+        trace_dev, gamma = _gamma_row_trace_program(mesh, int(values.shape[-1]))(
+            values, q0_idx)
+        return gamma, float(np.asarray(jax.device_get(trace_dev)))
+    gamma = values[int(q0_rep)]
+    if isinstance(gamma, np.ndarray):
+        return gamma, float(np.trace(gamma).real)
+    return gamma, float(ordered_sum(jnp.diagonal(gamma)).real)
+
+
 def _finalize_vq_views(
         G0_all, V_q_raw, head_channel, meta, photon_g0_vectors, print_fn):
     """Validate every canonical q row before restart I/O and wedge packing."""
@@ -2652,9 +2673,8 @@ def _finalize_vq_views(
         stats, pair, gamma, _vq0_trace, herm = _canonical_coulomb_stats(
             V_q_raw, tuple(meta.kgrid), return_gamma_checks=True)
     else:
-        stats, pair, gamma = None, None, V_q_raw[0]
-        _vq0_trace = float(ordered_sum(jnp.diagonal(gamma)).real)
-        herm = None
+        stats, pair, herm = None, None, None
+        gamma, _vq0_trace = _gamma_row_and_trace(V_q_raw, 0)
     log.debug(f"    V_q=0 trace: {_vq0_trace:.4f}")
     from common import sanity
     if stats is None:
@@ -2677,20 +2697,12 @@ def _finalize_vq_views(
     return V_q_raw, G0, head_channel, photon_g0_vectors
 
 
-@lru_cache(maxsize=8)
-def _canonical_coulomb_stats_program(key, mesh, width, dtype, finite_check, pair_check):
-    """One fixed-width exact all-q + Gamma statistics program; cached metadata only."""
+def _gamma_trace_fn(mesh, n_mu: int):
+    """Exact real trace of an ``(n_mu, n_mu)`` operator sharded on ``P('x', 'y')``."""
     from jax import shard_map
-    from jax.sharding import NamedSharding, PartitionSpec as P
-    from common import sanity
-    template = key.rebuild(None)
-    n_mu = int(template.sym_perm.shape[-1])
+    from jax.sharding import PartitionSpec as P
     px, py = int(mesh.shape['x']), int(mesh.shape['y'])
-    spec = NamedSharding(mesh, P(None, 'x', 'y'))
-    shape = (width, n_mu, n_mu)
-    finite = sanity.finite_stats_program(shape, dtype, spec) if finite_check else None
-    sharded_diag = (n_mu % px == 0 and n_mu % py == 0)
-    if sharded_diag:
+    if n_mu % px == 0 and n_mu % py == 0:
         rx, ry = n_mu // px, n_mu // py
 
         def _trace_local(a):
@@ -2699,10 +2711,35 @@ def _canonical_coulomb_stats_program(key, mesh, width, dtype, finite_check, pair
             loc = jnp.sum(jnp.where(rows[:, None] == cols[None, :], a, 0))
             return ordered_psum(loc, ('x', 'y')).real
 
-        gamma_trace = shard_map(_trace_local, mesh=mesh, in_specs=P('x', 'y'),
-                                out_specs=P(), check_vma=False)
-    else:
-        gamma_trace = lambda a: ordered_sum(jnp.diagonal(a)).real
+        return shard_map(_trace_local, mesh=mesh, in_specs=P('x', 'y'),
+                         out_specs=P(), check_vma=False)
+    return lambda a: ordered_sum(jnp.diagonal(a)).real
+
+
+@lru_cache(maxsize=8)
+def _gamma_row_trace_program(mesh, n_mu: int):
+    """Cached table-free Gamma row extract + real trace (~2 KB HLO, no unfold)."""
+    gamma_trace = _gamma_trace_fn(mesh, int(n_mu))
+
+    @jax.jit
+    def gamma_stats(values, q0_idx):
+        g0 = jax.lax.dynamic_index_in_dim(values, q0_idx, axis=0, keepdims=False)
+        return jnp.asarray(gamma_trace(g0), jnp.float64), g0
+
+    return gamma_stats
+
+
+@lru_cache(maxsize=8)
+def _canonical_coulomb_stats_program(key, mesh, width, dtype, finite_check, pair_check):
+    """One fixed-width exact all-q + Gamma statistics program; cached metadata only."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from common import sanity
+    template = key.rebuild(None)
+    n_mu = int(template.sym_perm.shape[-1])
+    spec = NamedSharding(mesh, P(None, 'x', 'y'))
+    shape = (width, n_mu, n_mu)
+    finite = sanity.finite_stats_program(shape, dtype, spec) if finite_check else None
+    gamma_trace = _gamma_trace_fn(mesh, n_mu)
 
     @jax.jit
     def stats(values, rows, negative, valid):
@@ -2733,9 +2770,12 @@ def _canonical_coulomb_stats(operator, kgrid, *, reciprocity=True,
                              return_gamma_checks=False):
     """Exact full-zone finite/reciprocity/Gamma totals in one compiled program.
 
-    The canonical parents remain ``V_qirr(mu_X,nu_Y)``. At most one bounded
-    q/−q panel pair is transported by the shared symmetry owner, and the
-    ``start == 0`` panel returns ``gamma = forward[0]`` together with its
+    The canonical parents remain ``V_qirr(mu_X,nu_Y)``. When sanity checks are
+    disabled and ``q = 0`` is carried by an identity representative row, read
+    ``values[q0_rep]`` and its trace directly via ``_gamma_row_trace_program``
+    (zero unfold / zero closed-over symmetry tables). Otherwise at most one
+    bounded q/−q panel pair is transported by the shared symmetry owner, and
+    the ``start == 0`` panel returns ``gamma = forward[0]`` together with its
     trace and Hermiticity residual without a second compilation.
     """
     from symmetry_maps import QirrTables, QirrOperator, q_negation_index
@@ -2754,10 +2794,15 @@ def _canonical_coulomb_stats(operator, kgrid, *, reciprocity=True,
         operator.sym_perm, operator.L_table, operator.n_sym_spatial))
     if not operator.same_wedge(authenticated):
         raise ValueError("GATE bare_coulomb_q_identity: invalid representative rows")
+    checks = sanity.sanity_enabled()
+    size = operator.n_full * int(values.shape[-2]) * int(values.shape[-1])
+    if not checks and int(operator.sym_idx[0]) == 0:
+        gamma, vq0_trace = _gamma_row_and_trace(values, int(operator.irr_idx[0]))
+        out = ((0, 0, 0.0, size), (0.0, 0.0), gamma)
+        return (*out, vq0_trace, (0.0, 0.0)) if return_gamma_checks else out
     replicated = NamedSharding(mesh, P())
     programs = {}
     widths = []
-    checks = sanity.sanity_enabled()
     n_queries = operator.n_full if checks else 1  # only the always-live q0 trace
     width = min(64, n_queries)
     while width not in widths:
@@ -2798,7 +2843,6 @@ def _canonical_coulomb_stats(operator, kgrid, *, reciprocity=True,
             del first
         totals[:2] += numbers[:2]
         totals[2:5] = np.maximum(totals[2:5], numbers[2:5])
-    size = operator.n_full * int(values.shape[-2]) * int(values.shape[-1])
     out = ((int(totals[0]), int(totals[1]), float(totals[2]), size),
            (float(totals[3]), float(totals[4])), gamma)
     return (*out, vq0_trace, herm) if return_gamma_checks else out
@@ -3129,7 +3173,7 @@ def load_dual_centroid_parent_psi_G(
     def _on_chunk(lo, wc, chunk):
         if not hartree_state[1] and lo < nb_h:
             hartree_state[0] = _hartree_band_insert_kernel(mesh_xy, min(wc, nb_h - lo))(
-                hartree_state[0], chunk, jnp.int32(lo))
+                hartree_state[0], chunk, np.int32(lo))
             if lo + wc >= nb_h:
                 retain_occupied_psi_G(
                     wfn=wfn, k_domain=k_spec, nb_logical=nb_h,
@@ -3328,7 +3372,7 @@ def _prepare_fresh_parent_faces(
     				and 0 < _hartree_nb <= int(_fit_br[1])):
     			from .hartree import can_retain_occupied_psi_G
     			from runtime.padding import mesh_divisor, padded_axis
-    			from common.jax_compile_cache import compile_ahead
+    			from common.jax_compile_cache import compile_ahead_once
     			_nk_h0 = (int(wfn.nkpts) if sym.parent_k_domain == "ibz"
     					  else int(meta.nk_tot))
     			_ns_h0 = int(wfn.nspinor)
@@ -3346,7 +3390,7 @@ def _prepare_fresh_parent_faces(
     				_nb_h_pad0 = int(padded_axis(
     					_hartree_nb, _p_h0, name="Hartree retained bands").carrier)
     				from jax.sharding import NamedSharding, PartitionSpec as P
-    				compile_ahead(
+    				compile_ahead_once(
     					_gslot_to_band_hartree_kernel(
     						mesh_xy, _hartree_nb, _nb_h_pad0, _ngk_in0),
     					jax.ShapeDtypeStruct(
@@ -3721,15 +3765,16 @@ def _read_authenticated_restart(
     from common import sanity
     from symmetry_maps import QirrOperator
     if isinstance(V_qmunu, QirrOperator):
-        stats, _, gamma = _canonical_coulomb_stats(V_qmunu, tuple(meta.kgrid),
-                                                 reciprocity=False)
+        stats, _, gamma, _vq0_trace, _ = _canonical_coulomb_stats(
+            V_qmunu, tuple(meta.kgrid), reciprocity=False,
+            return_gamma_checks=True)
         sanity.report_finite_stats("restart V_q", stats, print_fn=print0)
     else:
-        gamma = V_qmunu[0]
+        gamma, _vq0_trace = _gamma_row_and_trace(V_qmunu, 0)
         sanity.check_finite("restart V_q", V_qmunu, print_fn=print0)
     sanity.check_positive(
     	"restart V_q[q=0] trace",
-        float(jnp.trace(gamma).real), print_fn=print0)
+        _vq0_trace, print_fn=print0)
     sanity.check_finite("restart ψ (psi_parent_y)",
                         rs.psi_nmu_parent, print_fn=print0)
     sanity.check_finite("restart ψ (psi_parent_y_mun)",

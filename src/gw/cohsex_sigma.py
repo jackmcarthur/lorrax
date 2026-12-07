@@ -127,15 +127,20 @@ def build_Gij(meta, mesh_xy: Mesh, occupation_state=None) -> jax.Array:
         Gij, NamedSharding(mesh_xy, P(None, None, None)))
 
 
-def _resolve_Gij(Gij, meta, mesh_xy: Mesh, occupation_state, *, compact: bool = False):
+def _resolve_Gij(Gij, meta, mesh_xy: Mesh, occupation_state, *, compact: bool = False,
+                 host: bool = False):
     """The ONE place the static Σ entries decide their occupation projector.
 
     ``Gij`` supplied by the caller still wins — the SC-COHSEX loop iterates
     on its own projector.  With ``compact=True`` and ``Gij is None``, returns
     the 2-D ``(nk, nb_sigma)`` weight vector instead of materialising an
-    ``O(nk * nb_sigma^2)`` replicated diagonal matrix.
+    ``O(nk * nb_sigma^2)`` replicated diagonal matrix.  With ``host=True`` and
+    ``Gij is None``, keeps the compact vector as a host NumPy array so parent
+    row selection and padding run without an extra device roundtrip/compile.
     """
     if Gij is None:
+        if host:
+            return _occ_weights_1d(meta, occupation_state)
         return (_build_occ_kn(meta, mesh_xy, occupation_state) if compact
                 else build_Gij(meta, mesh_xy, occupation_state))
     if occupation_state is not None:
@@ -389,12 +394,32 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
         window = sigma_band_axis(int(nb_window), mesh_xy, ansatz="static")
     band_extent = None if window is None else window.carrier
 
+    _windowed_pair = (
+        None if window is None else jax.jit(
+            lambda psi_left, psi_right: (
+                pad_to_axis(psi_left, window, axis=1),
+                pad_to_axis(psi_right, window, axis=3),
+            )
+        )
+    )
+
+    def _window_noop(psi_left, psi_right) -> bool:
+        return (window is None
+                or (int(window.logical) == int(window.carrier)
+                    and int(psi_left.shape[1]) == int(window.carrier)
+                    and int(psi_right.shape[3]) == int(window.carrier)))
+
     def _windowed(psi_left, psi_right):
         """The projection endpoints cut to the output window (bands on axes 1 and 3)."""
-        if window is None:
+        if _window_noop(psi_left, psi_right):
             return psi_left, psi_right
         return (pad_to_axis(psi_left, window, axis=1),
                 pad_to_axis(psi_right, window, axis=3))
+
+    def _windowed_eager(psi_left, psi_right):
+        if _window_noop(psi_left, psi_right):
+            return psi_left, psi_right
+        return _windowed_pair(psi_left, psi_right)
 
     if k_unfold_plan is not None:
         # The Σ τ node's own kernel (ppm_tau_kernel._sigma_subtile_kernel) at τ = 0
@@ -407,42 +432,77 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
         # conj(G), read on the load: no partner tile.
         from ffi import _services
         _services.ensure_on_path()
+        from common.collectives import (device_put_process_local,
+                                        device_put_process_local_cached)
         from symmetry_maps import unfold_file_wedge_band_operator
         from .ppm_tau_kernel import _get_sigma_kij_kernel, sigma_kconv_tables
         _sym = k_unfold_plan.sym
         _face_shape = tuple(int(v) for v in face_shape)
+        _rep_sh = NamedSharding(mesh_xy, P())
+        _nk_full = int(_sym.nk_tot)
 
         static_nodes = {}
         static_compiled = {}
 
-        def _parent_sigma(wfns, weights, interaction, prefactor, g_load):
+        def _parent_sigma(wfns, weights, interaction, prefactor, g_load, *,
+                          finalize_nb=None, head_diag=None):
             """One admitted static node, sharing the dynamic sum-band layout chooser."""
             from .wavefunction_bundle import parent_sigma_operands
             from .ppm_tau_kernel import sigma_pass_price
             from .subtile_stream import prepare_green_operands
             g_mun, g_nmu, proj_nmu, proj_mun, _, _ = parent_sigma_operands(wfns)
-            faces = (g_mun, g_nmu, *_windowed(proj_nmu, proj_mun))
+            faces = (g_mun, g_nmu, *_windowed_eager(proj_nmu, proj_mun))
+            nb_fin = None if finalize_nb is None else int(finalize_nb)
+            pref_dev = device_put_process_local_cached(np.float64(prefactor), _rep_sh)
+            if nb_fin is None:
+                diag_dev = device_put_process_local_cached(np.empty((0, 0), np.complex128), _rep_sh)
+            elif head_diag is None:
+                diag_dev = device_put_process_local_cached(
+                    np.zeros((_nk_full, nb_fin), np.complex128),
+                    NamedSharding(mesh_xy, P(None, None)))
+            else:
+                diag_dev = _prepare_diag_head(head_diag, nk_tot=_nk_full, mesh_xy=mesh_xy)
 
             def build(sum_layout, prepared):
-                key = (sum_layout, interaction.wedge_key())
+                key = (sum_layout, interaction.wedge_key(), nb_fin)
                 if key not in static_nodes:
                     kernel = _get_sigma_kij_kernel(
                         mesh_xy=mesh_xy, kgrid=kgrid, layout=layout,
                         face_shape=_face_shape, face_band_extent=band_extent,
                         k_unfold_plan=k_unfold_plan, q_wedge=interaction, static=True,
                         sum_layout=sum_layout)
+                    if nb_fin is None:
+                        @jax.jit
+                        def node(operands, weights, interaction, g_load, pref, _diag):
+                            zero = jnp.zeros((), jnp.float64)
+                            parent_rows = kernel(
+                                *operands, jnp.zeros(weights.shape, jnp.float64), weights,
+                                zero, zero, interaction.values, None, interaction.load, g_load)
+                            return pref * unfold_file_wedge_band_operator(
+                                _sym, parent_rows, trs_rule="transpose")
+                    else:
+                        px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+                        can_shard = (nb_fin % px == 0 and nb_fin % py == 0)
+                        out_sh = NamedSharding(
+                            mesh_xy, P(None, "x", "y") if can_shard else P(None, None, None))
 
-                    @jax.jit
-                    def node(operands, weights, interaction, g_load):
-                        zero = jnp.zeros((), jnp.float64)
-                        parent_rows = kernel(
-                            *operands, jnp.zeros(weights.shape, jnp.float64), weights,
-                            zero, zero, interaction.values, None, interaction.load, g_load)
-                        return unfold_file_wedge_band_operator(
-                            _sym, parent_rows, trs_rule="transpose")
+                        @partial(jax.jit, out_shardings=out_sh)
+                        def node(operands, weights, interaction, g_load, pref, diag_kn):
+                            zero = jnp.zeros((), jnp.float64)
+                            parent_rows = kernel(
+                                *operands, jnp.zeros(weights.shape, jnp.float64), weights,
+                                zero, zero, interaction.values, None, interaction.load, g_load)
+                            out = pref * unfold_file_wedge_band_operator(
+                                _sym, parent_rows, trs_rule="transpose")
+                            out = out[:, :nb_fin, :nb_fin]
+                            if can_shard:
+                                out = jax.lax.with_sharding_constraint(out, out_sh)
+                                return _add_diag_head_kernel(mesh_xy, True)(out, diag_kn)
+                            idx = jnp.arange(nb_fin)
+                            return out.at[:, idx, idx].add(diag_kn.astype(out.dtype))
                     static_nodes[key] = (node, int(sigma_pass_price(kernel)["scratch"]))
                 node, native = static_nodes[key]
-                args = (prepared, weights, interaction, g_load)
+                args = (prepared, weights, interaction, g_load, pref_dev, diag_dev)
                 ckey = (node, jax.tree.structure(args),
                         tuple((tuple(x.shape), str(x.dtype), getattr(x, "format", x.sharding))
                               for x in jax.tree.leaves(args)))
@@ -452,7 +512,7 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                 return compiled, [compiled], native
 
             _, prepared, compiled = prepare_green_operands(faces, mesh_xy, build, label="Sigma")
-            return prefactor * compiled(prepared, weights, interaction, g_load)
+            return compiled(prepared, weights, interaction, g_load, pref_dev, diag_dev)
 
         def _with_tables(op):
             """The interaction with its conj-rule load tables on the devices, and the
@@ -462,27 +522,42 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                                  f"rule; got trs_rule={op.trs_rule!r}")
             return op.with_load(mesh_xy), sigma_kconv_tables(mesh_xy, k_unfold_plan)
 
-        @jax.jit
         def occupied_weights(wfns, Gij):
-            return k_unfold_plan.parent_rows(
-                _occ_diag_full(Gij, wfns.slices.nb_sigma, nb_full))
+            nb_sig = int(wfns.slices.nb_sigma)
+            if nb_sig > nb_full:
+                raise ValueError(
+                    f"_occ_diag_full: nb_sigma={nb_sig} exceeds nb_full={nb_full}")
+            g_np = np.asarray(jax.device_get(Gij) if isinstance(Gij, jax.Array) else Gij)
+            diag = g_np if g_np.ndim == 2 else np.diagonal(g_np, axis1=1, axis2=2)
+            pad_w = (np.pad(diag, ((0, 0), (0, nb_full - nb_sig)))
+                     if nb_full > nb_sig else np.ascontiguousarray(diag))
+            parent_w = np.ascontiguousarray(k_unfold_plan.parent_rows(pad_w))
+            return device_put_process_local(parent_w, _rep_sh)
 
-        @partial(jax.jit, static_argnames=("ri_bands",))
         def coh_weights(wfns, *, ri_bands=None):
             s = wfns.slices
             bands = (s.sigma_sum if ri_bands is None
                      else slice(int(ri_bands[0]), int(ri_bands[1])))
-            return wfns.green_parent.band_mask(bands)
+            n_par, nb_p = (int(v) for v in wfns.green_parent.enk.shape)
+            lo = int(bands.start or 0)
+            hi = int(bands.stop if bands.stop is not None else nb_p)
+            row = ((np.arange(nb_p) >= lo) & (np.arange(nb_p) < hi)).astype(np.float64)
+            mask = np.broadcast_to(row[None, :], (n_par, nb_p)).copy()
+            return device_put_process_local_cached(mask, _rep_sh)
 
-        def warmed_sx(wfns, Gij, W_q):
+        def warmed_sx(wfns, Gij, W_q, *, finalize_nb=None, head_diag=None):
             W, g_load = _with_tables(interaction_operator(W_q))
-            return _parent_sigma(wfns, occupied_weights(wfns, Gij), W, 1.0, g_load)
+            return _parent_sigma(wfns, occupied_weights(wfns, Gij), W, 1.0, g_load,
+                                 finalize_nb=finalize_nb, head_diag=head_diag)
 
-        def warmed_coh(wfns, W_q, V_q, *, ri_bands=None):
+        def warmed_coh(wfns, W_q, V_q, *, ri_bands=None, finalize_nb=None, head_diag=None):
             W, g_load = _with_tables(interaction_operator(W_q))
             return _parent_sigma(wfns, coh_weights(wfns, ri_bands=ri_bands),
-                                 _hole_interaction(W, V_q), -0.5, g_load)
+                                 _hole_interaction(W, V_q), -0.5, g_load,
+                                 finalize_nb=finalize_nb, head_diag=head_diag)
 
+        warmed_sx._supports_fused_finalize = True
+        warmed_coh._supports_fused_finalize = True
         return warmed_sx, warmed_coh
 
     # Full-k faces (no parent plan): the face Green and the static convolution.
@@ -595,8 +670,8 @@ def _add_diag_head_kernel(mesh_xy: Mesh, sharded: bool):
     return jax.jit(_add_local, out_shardings=NamedSharding(mesh_xy, P(None, "x", "y")))
 
 
-def _add_diag_head(sig, diag, *, nk_tot: int, mesh_xy: Mesh):
-    """Broadcast + add a 1-D ``(nb,)`` or 2-D ``(nk, nb)`` diagonal head onto ``sig``."""
+def _prepare_diag_head(diag, *, nk_tot: int, mesh_xy: Mesh):
+    """Broadcast + place a 1-D ``(nb,)`` or 2-D ``(nk, nb)`` diagonal head on device."""
     arr = np.asarray(diag, dtype=np.complex128)
     if arr.ndim == 1:
         arr = np.broadcast_to(arr[None, :], (int(nk_tot), arr.shape[0]))
@@ -605,7 +680,12 @@ def _add_diag_head(sig, diag, *, nk_tot: int, mesh_xy: Mesh):
         from jax.experimental import multihost_utils
         arr = np.asarray(multihost_utils.broadcast_one_to_all(arr), dtype=np.complex128)
     from common.collectives import device_put_process_local
-    diag_j = device_put_process_local(arr, NamedSharding(mesh_xy, P(None, None)))
+    return device_put_process_local(arr, NamedSharding(mesh_xy, P(None, None)))
+
+
+def _add_diag_head(sig, diag, *, nk_tot: int, mesh_xy: Mesh):
+    """Broadcast + add a 1-D ``(nb,)`` or 2-D ``(nk, nb)`` diagonal head onto ``sig``."""
+    diag_j = _prepare_diag_head(diag, nk_tot=nk_tot, mesh_xy=mesh_xy)
     spec = getattr(getattr(sig, "sharding", None), "spec", None)
     sharded = (spec is not None and len(tuple(spec)) >= 3
                and (tuple(spec)[1] is not None or tuple(spec)[2] is not None))
@@ -690,34 +770,46 @@ def compute_cohsex_sigma(
     upstream in ``ppm_sigma`` and is only collapsed into a replicated
     Σ_xc^QSGW after the energy-domain contraction.
     """
-    occ = _resolve_Gij(Gij, meta, mesh_xy, occupation_state, compact=True)
-
     kgrid = meta.kgrid
     nk_tot = int(meta.nk_tot)
     sigma_sx_k, sigma_coh_k = _make_cohsex_kernels(
         mesh_xy, kgrid, nk_tot, **_face_kwargs(wfns))
-
-    sig_sx  = sigma_sx_k(wfns, occ, W_q)
-    sig_coh = sigma_coh_k(wfns, W_q, V_q)
+    fused = bool(getattr(sigma_sx_k, "_supports_fused_finalize", False))
+    occ = _resolve_Gij(Gij, meta, mesh_xy, occupation_state, compact=True, host=fused)
     nb_sigma = wfns.slices.nb_sigma
-    sig_sx  = _finalize_band_sigma(sig_sx, nb_sigma, mesh_xy)
-    sig_coh = _finalize_band_sigma(sig_coh, nb_sigma, mesh_xy)
-    sig_sx, sig_coh = _add_static_head(
-        sig_sx, sig_coh,
-        static_head_terms=static_head_terms,
-        meta=meta, mesh_xy=mesh_xy, do_screened=do_screened)
+    if fused:
+        sx_diag = (None if static_head_terms is None else
+                   (static_head_terms.sigma_sx_diag if do_screened
+                    else static_head_terms.sigma_x_diag))
+        coh_diag = (None if (static_head_terms is None or not do_screened)
+                    else static_head_terms.sigma_coh_diag)
+        sig_sx = sigma_sx_k(wfns, occ, W_q, finalize_nb=nb_sigma, head_diag=sx_diag)
+        sig_coh = sigma_coh_k(wfns, W_q, V_q, finalize_nb=nb_sigma, head_diag=coh_diag)
+    else:
+        sig_sx  = sigma_sx_k(wfns, occ, W_q)
+        sig_coh = sigma_coh_k(wfns, W_q, V_q)
+        sig_sx  = _finalize_band_sigma(sig_sx, nb_sigma, mesh_xy)
+        sig_coh = _finalize_band_sigma(sig_coh, nb_sigma, mesh_xy)
+        sig_sx, sig_coh = _add_static_head(
+            sig_sx, sig_coh,
+            static_head_terms=static_head_terms,
+            meta=meta, mesh_xy=mesh_xy, do_screened=do_screened)
     from common.timing import stage_wait
     stage_wait(sig_sx, sig_coh)
 
     sig_x = None
     sig_x_b = None
     if compute_bare_x:
-        sig_x = sigma_sx_k(wfns, occ, V_q)
-        sig_x = _finalize_band_sigma(sig_x, nb_sigma, mesh_xy)
-        if static_head_terms is not None:
-            sig_x = _add_diag_head(
-                sig_x, static_head_terms.sigma_x_diag,
-                nk_tot=meta.nk_tot, mesh_xy=mesh_xy)
+        if fused:
+            x_diag = None if static_head_terms is None else static_head_terms.sigma_x_diag
+            sig_x = sigma_sx_k(wfns, occ, V_q, finalize_nb=nb_sigma, head_diag=x_diag)
+        else:
+            sig_x = sigma_sx_k(wfns, occ, V_q)
+            sig_x = _finalize_band_sigma(sig_x, nb_sigma, mesh_xy)
+            if static_head_terms is not None:
+                sig_x = _add_diag_head(
+                    sig_x, static_head_terms.sigma_x_diag,
+                    nk_tot=meta.nk_tot, mesh_xy=mesh_xy)
         stage_wait(sig_x)   # a timing-only wait (LORRAX_STAGE_SYNC)
 
         # Bispinor bare exchange: add Σ^B (transverse-only sum over
@@ -778,20 +870,26 @@ def compute_sigma_x(
     :func:`compute_cohsex_sigma`: ``None`` is insulating and bit-exact,
     a state puts ``diag(f)`` into Σ_X.
     """
-    occ = _resolve_Gij(Gij, meta, mesh_xy, occupation_state, compact=True)
     sigma_sx_k, _ = _make_cohsex_kernels(
         mesh_xy, meta.kgrid, int(meta.nk_tot), **_face_kwargs(wfns))
-    sig_x = sigma_sx_k(wfns, occ, V_q)
+    fused = bool(getattr(sigma_sx_k, "_supports_fused_finalize", False))
+    occ = _resolve_Gij(Gij, meta, mesh_xy, occupation_state, compact=True, host=fused)
     nb_sigma = wfns.slices.nb_sigma
-    sig_x = _finalize_band_sigma(sig_x, nb_sigma, mesh_xy)
     from common.timing import stage_wait
-    stage_wait(sig_x)   # a timing-only wait (LORRAX_STAGE_SYNC)
-
-    if static_head_terms is not None:
-        sig_x = _add_diag_head(
-            sig_x, static_head_terms.sigma_x_diag,
-            nk_tot=meta.nk_tot, mesh_xy=mesh_xy)
+    if fused:
+        x_diag = None if static_head_terms is None else static_head_terms.sigma_x_diag
+        sig_x = sigma_sx_k(wfns, occ, V_q, finalize_nb=nb_sigma, head_diag=x_diag)
         stage_wait(sig_x)   # a timing-only wait (LORRAX_STAGE_SYNC)
+    else:
+        sig_x = sigma_sx_k(wfns, occ, V_q)
+        sig_x = _finalize_band_sigma(sig_x, nb_sigma, mesh_xy)
+        stage_wait(sig_x)   # a timing-only wait (LORRAX_STAGE_SYNC)
+
+        if static_head_terms is not None:
+            sig_x = _add_diag_head(
+                sig_x, static_head_terms.sigma_x_diag,
+                nk_tot=meta.nk_tot, mesh_xy=mesh_xy)
+            stage_wait(sig_x)   # a timing-only wait (LORRAX_STAGE_SYNC)
 
     sig_x_b = None
     if wfns_transverse is not None and bispinor_v_q_path is not None:
