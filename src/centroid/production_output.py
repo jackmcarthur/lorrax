@@ -231,8 +231,9 @@ def count_rule_lines(rule, *, species, written: int, refined: bool,
         ("other tolerances", others),
         ("this run", f"{int(written)} written, {kind}: {ratio:.2f} x predicted"
                      + (" (n_centroids = auto)" if auto else "") + short),
-        ("scope", "Sigma_x RMS of the bands within 10 eV of the gap (0.7-7.3 meV at 5 asked on 16 cells); "
-                  "QP energies needed up to 1.8 x (W pole model)"),
+        ("scope", "Sigma_x RMS of the bands within 10 eV of the gap (1.0-6.0 meV at 5 asked on 15 cells, 14 at "
+                  "or under 5; the refinement's exchange error row is this run's estimate); QP energies needed "
+                  "up to 1.8 x (W pole model)"),
     ]
     heavy = hard_shell_atoms(n_sc, [z for z, n, _ in species] if species else [])
     if heavy:

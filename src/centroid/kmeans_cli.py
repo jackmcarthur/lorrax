@@ -622,17 +622,28 @@ def _prune(args, wfn, sym, mesh, cand_idx, orbit_id, n_unique, N_c):
 #: of the bands within 10 eV of the gap (``refine_stage.exchange_score``)
 #: meets ``--tolerance``: at most ``FEW_ORBIT_STARTS`` seeds below
 #: ``FEW_ORBITS`` orbits, else at most ``MORE_STARTS``; the lowest estimate
-#: is written.  ``--starts K`` tries exactly K.  The descent never creates
-#: or merges orbits, so a set keeps its draw, and at the predicted count the
-#: draw decides more than the count: two draws of one cell differ by 1.1 to
-#: 13 times in the near-gap error (NaBr 0.66 and 8.54 meV), 15 % more
-#: points by 2.  J does not rank the draws (rank correlation with the exact
-#: error over 6 to 10 seeds of eleven cells: -0.54 to +0.89): it holds the
-#: size of the fit residual, and a band's exchange error is led by a cross
-#: term between the fit and its residual that the sum over all pairs
-#: cancels.  The estimate holds that term (+0.77 to +1.00 on the same
-#: seeds).  A start costs one descent; the estimate costs about 1 % of one
-#: evaluation.
+#: is written.  ``--starts K`` tries exactly K.
+#:
+#: Why seeds: the descent never creates or merges orbits, so a set keeps its
+#: draw, and at the predicted count the draw decides more than the count.
+#: Two draws of one cell differ by 1.1 to 13 times in the near-gap error
+#: (NaBr 0.66 and 8.54 meV); 15 % more points change it by 2.
+#:
+#: Why not J: it holds the size of the fit residual, and a band's exchange
+#: error is led by a cross term between the fit and its residual that the
+#: sum over all pairs cancels.  Over 6 to 10 seeds of eleven cells, against
+#: the exact exchange (82 sets, 2026-12-07): the rank correlation of the
+#: near-gap error with J is -0.54 to +0.89, with the estimate +0.77 to
+#: +1.00; estimate over exact is 0.88 / 1.03 / 1.19 at the 10th / 50th /
+#: 90th percentile; no set passed 5 meV by the estimate and failed it
+#: exactly, three failed by the estimate at 5.1 to 5.2 with 4.8 to 4.9
+#: exact.
+#:
+#: What it gives: at the predicted count, 5 meV asked, fifteen cells end at
+#: 1.0 to 6.0 meV, fourteen at or under 5 (hBN 5.95: none of its seeds
+#: passes), with 1.8 seeds tried on average.  A start costs one descent; the
+#: estimate is part of every evaluation (unmeasurable above 300 points,
+#: about 0.2 s per start below).
 FEW_ORBITS, FEW_ORBIT_STARTS = 12, 10
 MORE_STARTS = 3
 
