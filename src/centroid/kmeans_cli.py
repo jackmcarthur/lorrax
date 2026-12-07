@@ -173,6 +173,8 @@ from runtime.run_session import RunSession
 # under LORRAX_DEBUG_PRINT.  The few facts a run's reader wants are INFO.
 log = get_logger(__name__)
 
+from typing import TYPE_CHECKING
+
 RUNTIME = None
 _DEPS_LOADED = False
 _DEFERRED_EXPORTS = frozenset({
@@ -185,6 +187,18 @@ _DEFERRED_EXPORTS = frozenset({
     "prune_band_ranges", "resolve_sigma_ncond", "sketch_pruning_label",
     "validate_mode_policy", "symmetry_maps",
 })
+
+if TYPE_CHECKING:
+    from typing import Any
+    _LAZY: Any = None
+    jax = np = WfnLoader = process_rank = dist = _kmeans_isdf = _LAZY
+    BOHR_TO_ANG = _decide_init_method = _warn_dense_grid_regime = _LAZY
+    weighted_kmeans_jax = snap_centroids_to_grid = ensure_unique_centroids = _LAZY
+    _restore_orbit_pool = KMEANS_STAGES = below_count_rule = _LAZY
+    centroid_budget = count_rule_lines = format_centroid_header = _LAZY
+    kmeans_results_lines = kmeans_settings_rows = pool_rank_warning = _LAZY
+    prune_band_ranges = resolve_sigma_ncond = sketch_pruning_label = _LAZY
+    validate_mode_policy = symmetry_maps = _LAZY
 
 
 def _load_deps():

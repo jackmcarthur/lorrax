@@ -188,9 +188,16 @@ from runtime.run_session import _record_pre_main  # noqa: E402
 
 log = get_logger(__name__)
 
+from typing import TYPE_CHECKING  # noqa: E402
+
 RUNTIME = None
 _DEPS_LOADED = False
 _DEFERRED_EXPORTS = frozenset({"jax"})
+
+if TYPE_CHECKING:
+    from typing import Any
+    _LAZY: Any = None
+    jax = _LAZY
 
 
 def _load_deps():

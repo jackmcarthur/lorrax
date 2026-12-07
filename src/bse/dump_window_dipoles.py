@@ -39,12 +39,20 @@ from common.units import RYD_TO_EV
 
 log = get_logger(__name__)
 
+from typing import TYPE_CHECKING
+
 RUNTIME = None
 _DEPS_LOADED = False
 _DEFERRED_EXPORTS = frozenset({
     "jax", "np", "DEFAULT_MODE", "DEGENERACY_TOL_RY", "MODES",
     "DENSIFIED_POSITION_PAIR_RULES",
 })
+
+if TYPE_CHECKING:
+    from typing import Any
+    _LAZY: Any = None
+    jax = np = DEFAULT_MODE = DEGENERACY_TOL_RY = MODES = _LAZY
+    DENSIFIED_POSITION_PAIR_RULES = _LAZY
 
 
 def _load_deps():

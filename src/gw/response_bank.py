@@ -5528,7 +5528,7 @@ def produce_sample_bank(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_i
                 progress.step()
             io_started = time.monotonic()
         receipt["seconds"]["io"] += time.monotonic()-io_started
-        del raw_group, take
+        raw_group = take = None
     progress.finish()
     if stream_bank is not None:
         for key, value in stream_bank.seconds.items():
@@ -5563,7 +5563,7 @@ def produce_sample_bank(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_i
                                node_evaluations=receipt["correlation_count"],
                                groups=len(rules["groups"]), seconds=dict(receipt["seconds"]),
                                residence=dict(residence)))
-    del roots, held
+    roots = held = None
     ledger.live_stages = caller_live
     receipt["stream_passes"] = len(rules["groups"])
     receipt["batch_reason"] = ("one stream per sample group; each Green pair serves every member's value, "

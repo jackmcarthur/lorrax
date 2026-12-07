@@ -23,6 +23,8 @@ from runtime.run_session import RunSession
 # ``logger``, not ``log``: the functions below name their report sink ``log``.
 logger = get_logger(__name__)
 
+from typing import TYPE_CHECKING
+
 RUNTIME = None
 _DEPS_LOADED = False
 _DEFERRED_EXPORTS = frozenset({
@@ -33,6 +35,16 @@ _DEFERRED_EXPORTS = frozenset({
     "compact_galerkin_state", "h_transform", "initialize_kpath",
     "initialize_wfns", "resolve_qp_hamiltonian_state", "setup_wfn_and_sym",
 })
+
+if TYPE_CHECKING:
+    from typing import Any
+    _LAZY: Any = None
+    np = jax = gather_to_host = infer_material_class = linalg_resolution = _LAZY
+    read_cohsex_input = resolve_distrib_la_batched_route = _LAZY
+    resolve_eigh_backend = StageSequence = HTransformProductionReport = _LAZY
+    GALERKIN_BASIS_FILE = _build_mesh_xy = band_window = _LAZY
+    compact_galerkin_state = h_transform = initialize_kpath = _LAZY
+    initialize_wfns = resolve_qp_hamiltonian_state = setup_wfn_and_sym = _LAZY
 
 
 def _load_deps():
@@ -657,7 +669,7 @@ def main(argv=None):
                 or args.moments_grid):
             _missing.append("K_POINTS crystal_b is required")
         if _missing:
-            parser.error("\n".join(_missing))
+            build_parser().error("\n".join(_missing))
         # The deck's linalg dial selects the eigensolver and the batch route.
         eigh_backend = resolve_eigh_backend(params)
         distrib_la_batched_route = resolve_distrib_la_batched_route(params)

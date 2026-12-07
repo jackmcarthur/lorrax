@@ -90,11 +90,18 @@ from common.log import get_logger
 
 log = get_logger(__name__)
 
+from typing import TYPE_CHECKING  # noqa: E402
+
 RUNTIME = None
 _DEPS_LOADED = False
 _DEFERRED_EXPORTS = frozenset({
     "barrier", "process_rank", "DOWNFOLD_DEFAULTS", "DownfoldConfig",
 })
+
+if TYPE_CHECKING:
+    from typing import Any
+    _LAZY: Any = None
+    barrier = process_rank = DOWNFOLD_DEFAULTS = DownfoldConfig = _LAZY
 
 
 def _load_deps():

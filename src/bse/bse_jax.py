@@ -17,6 +17,8 @@ from .bse_deck import (DeckError, Key, check_dipole_operator, check_fine_grid_ke
 
 log = get_logger(__name__)
 
+from typing import TYPE_CHECKING
+
 RUNTIME = None
 _DEPS_LOADED = False
 _DEFERRED_EXPORTS = frozenset({
@@ -26,6 +28,15 @@ _DEFERRED_EXPORTS = frozenset({
     "_find_restart_file", "write_eigenvectors_stream", "bse_results_lines",
     "galerkin_rows", "locality_rows", "spectrum_rows", "window_direct_gap",
 })
+
+if TYPE_CHECKING:
+    from typing import Any
+    _LAZY: Any = None
+    jax = DEFAULT_MODE = DEGENERACY_TOL_RY = MODES = _LAZY
+    ScientificProductionReport = manual_stage = stage_row = Setting = _LAZY
+    policy = bgw_spin_kernel = create_mesh_2d = create_mesh_xy_from_flags = _LAZY
+    _find_restart_file = write_eigenvectors_stream = bse_results_lines = _LAZY
+    galerkin_rows = locality_rows = spectrum_rows = window_direct_gap = _LAZY
 
 
 def _load_deps():

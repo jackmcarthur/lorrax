@@ -40,6 +40,8 @@ from common.log import get_logger
 
 log = get_logger(__name__)
 
+from typing import TYPE_CHECKING
+
 RUNTIME = None
 _DEPS_LOADED = False
 _DEFERRED_EXPORTS = frozenset({
@@ -51,6 +53,17 @@ _DEFERRED_EXPORTS = frozenset({
     "dense_h_bytes", "validate_dense_h_inputs", "load_pseudopotentials",
     "build_dft_potentials", "WfnLoader",
 })
+
+if TYPE_CHECKING:
+    from typing import Any
+    _LAZY: Any = None
+    np = jax = jnp = shard_map = P = distrib_la = _LAZY
+    gather_to_host = process_count = process_rank = psum_replicate = _LAZY
+    single_device_mesh = device_budget_bytes = resolve_device_budget_gb = _LAZY
+    CrystalData = write_complete_wfn_h5 = dense_matrix_k = _LAZY
+    dense_matrix_k_sharded = setup_H_k_from_kvec = reorder_to_qe = _LAZY
+    dense_h_bytes = validate_dense_h_inputs = load_pseudopotentials = _LAZY
+    build_dft_potentials = WfnLoader = _LAZY
 
 
 def _load_deps():

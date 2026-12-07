@@ -1816,6 +1816,7 @@ def _write_link_stage(
                  np.asarray(table["orbit_weights"], dtype=np.int32)),
                 ("g_wrap_ibz", wraps[:, None, :]),
                 ("full_forward_neighbors", full_plus),
+                ("links_symmetry_reduced", np.int32(1)),
                 ("links_minimal_orbits", np.int32(1)),
             )
         else:
@@ -1825,6 +1826,7 @@ def _write_link_stage(
                 ("source_neighbor_full_ids", full_plus),
                 ("g_wrap_ibz", wraps.reshape(nk, nd, 3)),
                 ("full_forward_neighbors", full_plus),
+                ("links_symmetry_reduced", np.int32(0)),
                 ("links_minimal_orbits", np.int32(0)),
             )
         if not defer_attrs:
@@ -1873,13 +1875,10 @@ def _write_connection_stage(
     del directed_edge_orbit_table, apply_band_matrix_symmetry
     nb = int(nbands)
     nb_storage = band_storage_extent(mesh, nb)
-    kgrid = tuple(int(n) for n in np.asarray(wfn.kgrid).reshape(3))
-    reduced = link_symmetry_reduction_applies(sym, kgrid, wfn=wfn, nbands=nb)
     table = edge_table
     sewing = edge_sewing
-    if reduced and table is None:
-        table = _minimal_edge_orbit_table(sym, wfn, source_steps)
-    elif not reduced and int(source_full.size) != int(sym.nk_tot):
+    reduced = table is not None
+    if not reduced and int(source_full.size) != int(sym.nk_tot):
         raise ValueError(
             "unreduced link storage must cover the full BZ; got "
             f"{int(source_full.size)} source rows for nk_tot={int(sym.nk_tot)}")
@@ -1919,6 +1918,12 @@ def _write_connection_stage(
                 sewing = _compute_minimal_edge_sewing_tables(
                     wfn=wfn, sym=sym, mesh=mesh, table=table,
                     orb_wraps=orb_wraps, nb=nb, bispinor=False)
+                if sewing is None:
+                    raise RuntimeError(
+                        "parallel-transport connection stage received a reduced "
+                        "edge_table whose top stabilizer multiplet is truncated "
+                        f"at nbands={nb}; _write_link_stage should have fallen "
+                        "back to full-BZ links")
             full_target_major = _unfold_minimal_orbit_links(
                 source_links,
                 mesh=mesh,

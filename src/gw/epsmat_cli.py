@@ -39,9 +39,16 @@ from gw.epsmat_config import EPSMAT_DEFAULTS, EpsmatConfig   # noqa: E402
 
 log = get_logger(__name__)
 
+from typing import TYPE_CHECKING  # noqa: E402
+
 RUNTIME = None
 _DEPS_LOADED = False
 _DEFERRED_EXPORTS = frozenset({"barrier", "process_rank"})
+
+if TYPE_CHECKING:
+    from typing import Any
+    _LAZY: Any = None
+    barrier = process_rank = _LAZY
 
 
 def _load_deps():

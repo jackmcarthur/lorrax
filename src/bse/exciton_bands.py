@@ -131,6 +131,8 @@ from .bse_deck import _FALSE as _DECK_FALSE
 log = get_logger(__name__)
 _LOGGER = log     # the module logger, where a ``log`` parameter or local shadows it
 
+from typing import TYPE_CHECKING
+
 RUNTIME = None
 _DEPS_LOADED = False
 _DEFERRED_EXPORTS = frozenset({
@@ -148,6 +150,23 @@ _DEFERRED_EXPORTS = frozenset({
     "locality_rows", "path_node_lines",
     "device_put_process_local", "eigh_local", "_mesh_key",
 })
+
+if TYPE_CHECKING:
+    from typing import Any
+    _LAZY: Any = None
+    np = jax = jnp = lax = Mesh = NamedSharding = P = _LAZY
+    DEFAULT_MODE = DEGENERACY_TOL_RY = MODES = _LAZY
+    ScientificProductionReport = StageSequence = stage_row = _LAZY
+    Setting = abs_path = band_range = policy = _LAZY
+    payload_w_r = maybe_real_w_r = head_shifted_eps_c = _LAZY
+    load_bse_data_from_restart_sharded = decimate_W_q_to_subgrid = _LAZY
+    w_pair_embedding = resolve_w_head_densify = PAD_EPS_GUARD_RY = _LAZY
+    _find_restart_file = create_mesh_xy_from_flags = make_bse_shardings = _LAZY
+    compute_pair_amplitude = exchange_tiles = exchange_tile_momentum = _LAZY
+    path_routes = apply_eqp_to_bse_window = require_valence_pad_guard = _LAZY
+    vq_interp = exciton_band_results_lines = galerkin_rows = _LAZY
+    locality_rows = path_node_lines = _LAZY
+    device_put_process_local = eigh_local = _mesh_key = _LAZY
 
 
 def _load_deps():

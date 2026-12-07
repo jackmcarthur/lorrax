@@ -1090,6 +1090,7 @@ def test_parent_loader_prices_before_read_and_rechecks_cached_programs(monkeypat
                 return np.where(ba+lo < hi, values(ka, ba+lo, sa, ga), 0)
             return jax.make_array_from_callback(shape, NamedSharding(mesh, sharding), owned)
 
+    cache_size = 0
     for repeat in range(2):
         events.clear()
         programs.clear()

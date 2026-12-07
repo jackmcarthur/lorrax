@@ -43,9 +43,16 @@ from runtime import debug_print, initialize_communicator_stack
 from runtime.run_session import RunSession
 from tdagw.td_config import read_td_deck
 
+from typing import TYPE_CHECKING
+
 RUNTIME = None
 _DEPS_LOADED = False
 _DEFERRED_EXPORTS = frozenset({"stages", "TdReport", "log_path", "efield_function"})
+
+if TYPE_CHECKING:
+    from typing import Any
+    _LAZY: Any = None
+    stages = TdReport = log_path = efield_function = _LAZY
 
 
 def _load_deps():

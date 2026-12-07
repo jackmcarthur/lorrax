@@ -65,6 +65,8 @@ from runtime.run_session import RunSession                      # noqa: E402
 
 log = get_logger(__name__)
 
+from typing import TYPE_CHECKING  # noqa: E402
+
 RUNTIME = None
 _DEPS_LOADED = False
 _DEFERRED_EXPORTS = frozenset({
@@ -83,6 +85,24 @@ _DEFERRED_EXPORTS = frozenset({
     "_gather_indexed_blocks", "_psum_replicate",
     "replicate_to_mesh", "sweep_local_k",
 })
+
+if TYPE_CHECKING:
+    from typing import Any
+    _LAZY: Any = None
+    np = jnp = h5py = Meta = process_rank_world = _LAZY
+    PreprocessingProductionReport = StageSequence = kin_ion_result_rows = _LAZY
+    soc_text = spin_text = stage_row = Setting = LoopProgress = _LAZY
+    band_range = pseudopotential_file_rows = WfnLoader = _LAZY
+    star_wedge_kpoints = write_kin_ion = dft_sys_dim = _LAZY
+    BispinorGWMode = LorraxConfig = coerce_bispinor_gw_mode = _LAZY
+    read_cohsex_input = load_pseudopotentials = build_atom_pp_assignments = _LAZY
+    padded_gvectors = build_local_ionic_potential_on_G_total = _LAZY
+    validate_operator_inputs = vnl_ops = _LAZY
+    star_wedge_rows = star_tables = broadcast_ibz_to_full_bz = _LAZY
+    ExactHartreeMatrices = compute_hartree_matrix = _LAZY
+    _wedge_sweep_kspec = _wedge_density_occupations = _LAZY
+    _gather_indexed_blocks = _psum_replicate = _LAZY
+    replicate_to_mesh = sweep_local_k = _LAZY
 
 
 def _load_deps():

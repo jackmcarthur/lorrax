@@ -26,6 +26,8 @@ from runtime.run_session import RunSession
 
 log = get_logger(__name__)
 
+from typing import TYPE_CHECKING
+
 RUNTIME = None
 _DEPS_LOADED = False
 _DEFERRED_EXPORTS = frozenset({
@@ -50,6 +52,30 @@ _DEFERRED_EXPORTS = frozenset({
 	"band_energies_on_full_bz", "finite_q_payload", "wfn_psi_basis",
 	"write_dipole", "complete_parallel_transport", "publish_dft_velocity",
 })
+
+if TYPE_CHECKING:
+	from typing import Any
+	_LAZY: Any = None
+	np = jax = jnp = IBZRows = WfnLoader = _LAZY
+	KStarMap = apply_band_matrix_symmetry = little_group_k_orbits = _LAZY
+	star_broadcast = star_tables_of = unfold_vector = _LAZY
+	gather_k_blocks = CapturedBlock = PreprocessingProductionReport = _LAZY
+	StageSequence = dipole_result_rows = parallel_transport_text = _LAZY
+	soc_setting = soc_text = spin_text = stage_row = LoopProgress = _LAZY
+	GATE_RE = Setting = band_range = pseudopotential_file_rows = _LAZY
+	SweepGeometry = dipole_operator = sweep_matrix_elements = _LAZY
+	sweep_uniform_current_matrix_elements = vnl_velocity_operator = _LAZY
+	WFN_FINGERPRINT_SCHEME = build_g_table_index = lookup_g_wrap_indexed = _LAZY
+	wfn_fingerprint = band_sphere_spec = ALPHA_FS = _LAZY
+	gamma_apply = gamma_perm_phase = Meta = _LAZY
+	BispinorGWMode = LorraxConfig = coerce_bispinor_gw_mode = _LAZY
+	read_cohsex_input = resolve_distrib_la_batched_route = _LAZY
+	resolve_eigh_backend = resolve_four_current_representation = _LAZY
+	load_pseudopotentials = print_atomic_structure = _LAZY
+	padded_gvectors = gather_psi_G_from_crys = momentum_matrix_k = _LAZY
+	vnl_ops = DIPOLE_BASIS_ATTR = DipoleSlabWriter = _LAZY
+	band_energies_on_full_bz = finite_q_payload = wfn_psi_basis = _LAZY
+	write_dipole = complete_parallel_transport = publish_dft_velocity = _LAZY
 
 
 def _load_deps():

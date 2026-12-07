@@ -1028,7 +1028,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 int(distrib_la.eigh_stack_bytes(eig, (nq, n, n), np.complex128, phase="first")))
         budget.plan(width, phase="model")
         budget.live((public_b,))
-        del factors
+        factors = None
     with phase("writer"):
         target, model_residence = output, dict(residence="file")
         if residence is not None:

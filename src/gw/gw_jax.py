@@ -79,6 +79,8 @@ from . import quadrature_log
 
 log = get_logger(__name__)
 
+from typing import TYPE_CHECKING
+
 RUNTIME = None
 _DEPS_LOADED = False
 _DEFERRED_EXPORTS = frozenset({
@@ -111,6 +113,38 @@ _DEFERRED_EXPORTS = frozenset({
 	"write_qp_wfn_oneshot", "write_oneshot_sigma_lorentz",
 	"write_qsgw_qp_ladders", "write_results",
 })
+
+if TYPE_CHECKING:
+	from typing import Any
+	_LAZY: Any = None
+	np = jax = jnp = _LAZY
+	load_kin_ion_submatrix = load_centroid_basis = refuse_lattice_rows = _LAZY
+	WfnLoader = get_enk_bandrange = _LAZY
+	ComputeMode = HeadCorrection = LorraxConfig = QPSolver = _LAZY
+	ScreeningDiagrams = coerce_screening_diagrams = _LAZY
+	incumbent_bispinor_head_record = packed_bare_transverse_route = _LAZY
+	packed_photon_replaces_charge_sigma = packed_photon_screens_current = _LAZY
+	refuse_unimplemented_compute_mode = uses_dynamic_packed_photon_route = _LAZY
+	folds_scalar_head = uses_direct_bispinor_tangential_head = _LAZY
+	uses_full_bispinor_tangential = uses_bare_transverse_tangential = _LAZY
+	uses_static_photon_response = infer_material_class = _LAZY
+	resolve_mpa_sampling_alpha = resolve_optical_config = _LAZY
+	require_deck_keys = validate_material_inputs = _LAZY
+	prepare_isdf_and_wavefunctions = prepare_band_metadata = _LAZY
+	zeta_fit_band_ranges = build_bgw_v_grid_fn = build_static_quadrature = _LAZY
+	solve_oneshot_occupations = compute_screening_model = _LAZY
+	driver_persists_w0 = screening_requests_for = _LAZY
+	SIGMA_KSET_FULL_BZ = SIGMA_KSET_STAR_WEDGE = compute_sigma_xc = _LAZY
+	sigma_result_on_kset = validate_band_extrapolation = _LAZY
+	solve_qp = extract_sigma_diag_logical = average_within_degenerate_sets = _LAZY
+	HeadResolver = compute_static_head_terms_from_sample = _LAZY
+	format_head_sample_diagnostics = format_static_head_diagnostics = _LAZY
+	EQP0_FILE_ROLE = EQP1_FILE_ROLE = QP_ROTATIONS_FILE_ROLE = _LAZY
+	QP_WFN_FILE_ROLE = GWProductionReport = head_detail = _LAZY
+	log_stage_row = v_q_detail = w_roles_detail = _LAZY
+	GWResults = print_system_summary = write_freq_debug = _LAZY
+	write_qp_wfn_oneshot = write_oneshot_sigma_lorentz = _LAZY
+	write_qsgw_qp_ladders = write_results = _LAZY
 
 
 def _load_deps():
