@@ -926,6 +926,7 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
                                           f"{tried[-1][3]:.4e}; exchange error "
                                           f"near the gap {tried[-1][4]:.2f} meV "
                                           f"(probe estimate)")
+                _dump_start(args, i, refined, fft_grid)
                 if best is None or (float(refined.receipt["j_end"])
                                     < float(best.receipt["j_end"])):
                     best = refined
@@ -970,6 +971,25 @@ def orbit_kmeans_points(wfn_path, n_points: int, *, fit_window, seed: int = 0):
     validate_mode_policy(args)
     args.sigma_ncond = None
     return select_points(args, str(wfn_path), keep_weight=False).indices
+
+
+def _dump_start(args, i, refined, fft_grid) -> None:
+    """DIAGNOSTIC (not for main): with ``LORRAX_CENTROID_DUMP_STARTS=1`` rank 0 writes every start's refined
+    set as ``centroids_start<i>_seed<s>.txt`` and its per-band probe estimates as ``..._bands.txt``."""
+    import os
+    if os.environ.get("LORRAX_CENTROID_DUMP_STARTS", "") != "1" or process_rank() != 0:
+        return
+    from file_io.centroids import write_centroid_file
+    r = refined.receipt
+    stem = f"centroids_start{i + 1}_seed{int(args.seed) + i}"
+    write_centroid_file(f"{stem}.txt", refined.rows, refined.lattice, fft_grid,
+                        header=f"diagnostic dump of start {i + 1}: J {r['j_end']:.6e}, J_v {r['j_v_end']:.6e}, "
+                               f"J_x {r['j_x_end']:.6e}, probe exchange error near the gap {r['x_near']:.4f} meV")
+    np.savetxt(f"{stem}_bands.txt", np.column_stack([r["x_signed"], r["x_resid"]]),
+               header=f"left band: signed probe estimate, residual norm (meV, k-mean); J {r['j_end']:.6e} "
+                      f"J_v {r['j_v_end']:.6e} J_x {r['j_x_end']:.6e} near_rms {r['x_near']:.4f} "
+                      f"near_max {r['x_near_max']:.4f} all_rms {r['x_all']:.4f} near_resid {r['x_near_resid']:.4f} "
+                      f"near_sx_eV {r['x_near_sx']:.4f} near_bands {r['x_near_bands']}")
 
 
 def _refinement_text(args, receipt) -> str:
