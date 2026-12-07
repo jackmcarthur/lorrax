@@ -81,9 +81,11 @@ $$
 N = 1.10 \times 1.45 \times N_\mathrm{floor}(J_v), \qquad J_v = 1.16\times10^{-6}\,\Big(\frac{\epsilon}{5\ \mathrm{meV}}\Big)^{1.73}\Big(\frac{B}{N_\mathrm{occ}}\Big)^{1.34}
 $$
 
-This $N$ is for refined points; unrefined points need 1.65 times more. $B$ is the top of the right window and $N_\mathrm{occ}$ the occupied bands, in spinor bands. $\epsilon$ is the tolerance (`--tolerance`, 5 meV by default, any value from 1 to 10): the RMS error of the bare exchange $\Sigma^x$ over the left window. The $\bk$ grid is not an input.
+This $N$ is for refined points; unrefined points need 1.65 times more. $B$ is the top of the right window and $N_\mathrm{occ}$ the occupied bands, in spinor bands. $\epsilon$ is the tolerance (`--tolerance`, 5 meV by default, any value from 1 to 10): the RMS error of the bare exchange $\Sigma^x$ of the bands within 10 eV of the gap. The $\bk$ grid is not an input.
 
-The refinement also checks the count. It measures the residual $J_v$ of the set it writes; while that exceeds 1.15 times the residual of the tolerance, `auto` places the set again with more points (the ratio of the floors at the two residuals, 1.15 to 1.6 times per round, at most five rounds) and refines it, and `kmeans.out` gets a `count check` row per round. Cells whose pseudopotentials keep deep shells (a shell below the valence with principal quantum number 4 or more, as in Mo, Hf, La, Cs or Au) need it: there the count alone was 1.05 to 1.74 times short of 5 meV. Measured with the defaults: LaAlO₃ grew from 1016 to 1267 points and HfO₂ with Hf 5s5p from 763 to 970, both to 2.2 meV; CsAu (3.3 meV) and Si (2.6 meV, and 4.2 meV on a $3\times3\times3$ grid) were kept. HfO₂ with 4f in the valence grew in four rounds from 890 to 1590 points (2.1 meV) and a MoS₂ monolayer in three from 479 to 730 (2.4 meV). A count given as a number is used as it is.
+`auto` writes this count as it is. Measured at the count with the default starts, refined, 5 meV asked: 0.7 to 7.3 meV on sixteen cells, ten light-atom crystals (hBN the highest) and six whose pseudopotentials keep deep shells (HfO₂ with and without Hf 4f in the valence, LaAlO₃, CsAu, MoS₂ and WSe₂ monolayers: 1.7 to 5.1 meV). The error falls about as $N^{-5}$, so the count each cell needs is 0.67 to 1.08 times the one given. The levels of the kept shells themselves, 10 to 100 eV below the gap, are outside the tolerance: they converge later and shell by shell, 1 to 45 meV at the count and under 9 meV at 1.15 times it (the Hf 4f levels 16 meV). For those levels, give a larger count as a number.
+
+Where the set has few symmetry orbits the k-means draw matters more than the count, because the refinement never moves a point from one orbit to another. The density start is therefore placed and refined from several seeds, and the lowest $J$ is written: ten seeds below 12 orbits, three below 48, one above ([`--starts`](#--starts)). NaH, five orbits of 48 points, gave 12.9 meV from the best of three seeds and 2.0 meV from the best of ten; one seed on the heavy cells gave 1.4 to 22.6 meV where the best of three gave 3.2 to 5.1.
 
 `auto`, the default when no count is given, selects this number. `kmeans.out` prints the count for the windows of the run, here silicon with the input file of the [recipes](#recipes): the left window is the 8 occupied bands and the right window every one of the 64 bands of the file.
 
@@ -98,12 +100,13 @@ POINT COUNT RULE
   predicted N      240 refined (1.10 x 1.45 x floor); 395 unrefined (x 1.65)
   other tolerances 10 meV: 207 refined, 341 unrefined; 1 meV: 329 refined, 543 unrefined
   this run         240 written, refined: 1.00 x predicted (n_centroids = auto)
-  scope            Sigma_x RMS over the left window; QP energies needed up to 1.8 x (W pole model)
+  scope            Sigma_x RMS of the bands within 10 eV of the gap (0.7-7.3 meV at 5 asked
+                   on 16 cells); QP energies needed up to 1.8 x (W pole model)
   safe budget      4 S = 432: bound for unrefined points on every material measured
 ```
 
 !!! note "Measured"
-    The count reproduces the exact floor of 16 band-window sets to 7.6 % RMS between residuals $10^{-5}$ and $10^{-3}$. At 5 meV the refined sets of light-atom crystals needed 0.72 to 1.13 times the count. A CrI₃ monolayer with windows 144 and 1018 got 2187 refined points and 2.2 meV from them, in 407 s on one node with four A100; 1700 points gave 6.9 meV. The count is the exchange's: quasiparticle energies needed 1.4 to 1.8 times more points in NiO and Si. The `hard shells` row flags cells with deep kept shells; the `safe budget` row is $4S$ of [ISDF §4.1](../theory/isdf.md#isdf-budget).
+    The count reproduces the exact floor of 16 band-window sets to 7.6 % RMS between residuals $10^{-5}$ and $10^{-3}$. A CrI₃ monolayer with windows 144 and 1018 got 2187 refined points and 2.3 meV from them, in 171 s on one node with four A100; 1700 points gave 6.9 meV. The count is the exchange's: quasiparticle energies needed 1.4 to 1.8 times more points in NiO and Si. The `hard shells` row says what the kept shells' own levels have at the count; the `safe budget` row is $4S$ of [ISDF §4.1](../theory/isdf.md#isdf-budget).
 
 ## Running {: #run }
 
@@ -146,25 +149,30 @@ Each line below is one calculation. Open it to see the input file and the comman
     python -m centroid.kmeans_cli -i gw.in
     ```
 
-    With nothing else on the command line the count is `auto` at 5 meV and the refinement is `auto`. Here the run qualifies (the charge channel of a spinor input file, an insulator on the full $2\times2\times2$ grid), so the points start from k-means on the occupied charge density and are refined in whole orbits of the crystal's 48 operations, down the Coulomb-weighted fit error $J$ of [Centroid selection §6](../theory/centroid-selection.md#cs-refine). The set has 5 orbits, fewer than 12, so three k-means seeds are refined and the lowest $J$ is written. The refinement needs `-i`: its kernel is the one the GW run builds from the same input file, and the three keys above are the least it needs. The run prints
+    With nothing else on the command line the count is `auto` at 5 meV and the refinement is `auto`. Here the run qualifies (the charge channel of a spinor input file, an insulator on the full $2\times2\times2$ grid), so the points start from k-means on the occupied charge density and are refined in whole orbits of the crystal's 48 operations, down the Coulomb-weighted fit error $J$ of [Centroid selection §6](../theory/centroid-selection.md#cs-refine). The set has 5 orbits, fewer than 12, so ten k-means seeds are refined and the lowest $J$ is written. The refinement needs `-i`: its kernel is the one the GW run builds from the same input file, and the three keys above are the least it needs. The run prints
 
     ```text
     [2/3] Weighted k-means
           target         240 candidates = 5 orbit representatives x 48 operations
           start 1        seed 0: 240 grid points
           start 2        seed 1: 240 grid points
-          start 3        seed 2: 240 grid points
-          => 3 starts of about 240 grid points after orbit unfold and FFT snap                     7.1 s
+          ...
+          start 10       seed 9: 240 grid points
+          => 10 starts of about 240 grid points after orbit unfold and FFT snap  2.7 s
     [3/3] Coulomb refinement
-          start 1        seed 0, 240 points: J 1.1340e-03 -> 3.8601e-06
-          start 2        seed 1, 240 points: J 6.9514e-04 -> 3.6888e-06
-          start 3        seed 2, 240 points: J 2.4532e-03 -> 5.6741e-05
-          J              6.9514e-04 -> 3.6888e-06 in 32 evaluations, lattice (483840, 483840, 483840);
-                         the lowest J of 3 starts
-          => 240 centroids written to centroids_frac_240.txt closed under the crystal's symmetries  49.2 s
+          start 1        seed 0, 240 points: J 1.1340e-03 -> 3.5914e-06
+          start 2        seed 1, 240 points: J 6.9514e-04 -> 1.0643e-05
+          start 3        seed 2, 240 points: J 2.4532e-03 -> 5.6802e-05
+          ...
+          start 6        seed 5, 240 points: J 2.6030e-04 -> 2.3771e-06
+          ...
+          start 10       seed 9, 240 points: J 4.2748e-04 -> 4.1039e-06
+          J              2.6030e-04 -> 2.3771e-06 in 57 evaluations, lattice (483840, 483840,
+                         483840); the lowest J of 10 starts
+          => 240 centroids written to centroids_frac_240.txt closed under the crystal's symmetries  4.7 s
     ```
 
-    and `kmeans.out` ends its RESULTS with `refinement  coulomb (auto): J 6.951e-04 -> 3.689e-06, stopped by: rule`. The second seed ended lowest; the third ended fifteen times higher. On 64 CPU cores the whole step took 175 s, of which the three refinements took 49 s and the start of the runtime 72 s.
+    (progress lines of the k-means and of each descent are left out) and `kmeans.out` ends its RESULTS with `refinement  coulomb (auto): J 2.603e-04 -> 2.377e-06, J_v 4.396e-06, stopped by: rule`. The sixth seed ended lowest; five of the ten ended more than twenty times higher. On one node with four A100 the whole step took 39 s, of which the ten refinements took 5 s and the start of the runtime 19 s.
 
     Set `centroids_file` in the GW input file as usual. GW, the BSE (also on `kgrid_fine`), the static-W rebuild, the downfold, exciton bands, the Fourier-Hamiltonian interpolation and the BerkeleyGW exports read the refined table. A bispinor input file and time-dependent GW read FFT-box points only: for them `auto` does not refine. A $\zeta$ file or ISDF tensor file in the run directory that was fitted on other points stops the run (`GATE isdf_centroid_lattice`): move it away and the run fits again.
 
@@ -173,7 +181,7 @@ Each line below is one calculation. Open it to see the input file and the comman
     python -m centroid.kmeans_cli -i gw.in --tolerance 2
     ```
 
-    `--tolerance` is the RMS error of the bare exchange that the count aims at: 5 meV by default, any value from 1 to 10 meV. The `other tolerances` row of the count block in `kmeans.out` lists the counts at 10, 5 and 1 meV. A number in place of the count is used as given, and the block then says how it compares with the count; it is not grown.
+    `--tolerance` is the RMS error of the bare exchange of the bands within 10 eV of the gap that the count aims at: 5 meV by default, any value from 1 to 10 meV. The `other tolerances` row of the count block in `kmeans.out` lists the counts at 10, 5 and 1 meV. A number in place of the count is used as given, and the block then says how it compares with the count.
 
 ??? treatment recipe "I want the selection without the refinement."
     ```bash
@@ -244,7 +252,7 @@ Where the selection starts. `density` runs weighted k-means on the occupied char
 ### `--starts` {: .kw data-type="int" data-default="0 (auto)" }
 Number of k-means seeds tried by the density start with `--refine coulomb`: `--seed`, `--seed` + 1, and so on. Each start is refined, and the one with the lowest $J$ is written.
 
-`0` takes 3 for a set of fewer than 12 orbits and 1 otherwise. Each start costs one refinement.
+`0` takes 10 for a set of fewer than 12 orbits, 3 below 48 orbits and 1 otherwise. Each start costs one refinement.
 {: .kw-details }
 
 **Selection**
@@ -285,7 +293,7 @@ When `n_centroids` exceeds $0.1\,N_r$ ($N_r$ the number of FFT grid points), the
 **Point count**
 
 ### `--tolerance` {: .kw data-type="float" data-default="5" }
-RMS error of the bare exchange, in meV, that the count rule aims at: any value from 1 to 10. Sets the predicted count printed in `kmeans.out` and the count of `auto`; a number given as `n_centroids` is used as it is.
+RMS error of the bare exchange of the bands within 10 eV of the gap, in meV, that the count rule aims at: any value from 1 to 10. Sets the predicted count printed in `kmeans.out` and the count of `auto`; a number given as `n_centroids` is used as it is.
 
 ### `--semicore-bands` {: .kw data-type="int" data-default="from the atoms" }
 The semicore count $N_\mathrm{sc}$, in spinor bands, of the `by hand` row of the count block in `kmeans.out`; the count itself does not use it. By default it is the electrons of the file minus the outer-shell electrons of its atoms; give it for a charged cell.
