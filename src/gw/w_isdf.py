@@ -18,7 +18,11 @@ from common.log import get_logger, message
 log = get_logger(__name__)
 
 from common.bispinor_init import NO_PAIR_DIRAC_CURRENT_MODEL
-from common.collectives import device_put_process_local
+from common.collectives import (
+    device_put_process_local,
+    device_put_process_local_cached,
+    device_put_process_tiles,
+)
 from common.jax_compile_cache import ensure_jax_compile_cache
 from runtime.padding import (
     authenticate_padded_axis,
@@ -1986,9 +1990,10 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
         # q-chunked distributed Dyson: materialize only eff_qc parents in (A, B, A_T, B_T)
         # simultaneously and update donated chi_flat in place into W.
         W_acc = chi_flat
+        rep0 = NamedSharding(mesh_xy, P())
         for q0 in range(0, nb, eff_qc):
             w = min(eff_qc, nb - q0)
-            q0_i = jnp.int32(q0)
+            q0_i = device_put_process_local_cached(np.int32(q0), rep0)
             A_c, B_c = _chunk_prep(w)(V_flat, W_acc, pref, q0_i)
             W_c = p.batched(A_c, B_c)
             del A_c, B_c
@@ -2227,7 +2232,8 @@ def _resolve_w_solve_fn(meta, mesh_xy, *, n_rmu, n_rmu_logical=None,
     solve_fn = _get_w_solve_fn(
         mesh_xy, nq, n_rmu, n_log, mode=dyson,
         distrib_la_batched_route=distrib_la_batched_route, room=room, q_chunk=q_chunk)
-    return solve_fn, jnp.asarray(pref_scalar, dtype=jnp.complex128)
+    return solve_fn, device_put_process_local_cached(
+        np.asarray(pref_scalar, dtype=np.complex128), NamedSharding(mesh_xy, P()))
 
 
 def _require_w_operand_geometry(V_q, chi0_q, meta, mesh_xy, *,
@@ -2299,16 +2305,30 @@ def _chi_parent_face_kwargs(wfns) -> dict:
     return green_face_kernel_kwargs(wfns)
 
 
+def _place_on_carrier(arr, carrier_ref, *, cached: bool = True):
+    """Place a small host control array replicated on ``carrier_ref``'s mesh (0 XLA compiles)."""
+    sh = getattr(carrier_ref, "sharding", None)
+    if isinstance(sh, NamedSharding):
+        rep = NamedSharding(sh.mesh, P())
+        return (device_put_process_local_cached(arr, rep) if cached
+                else device_put_process_local(arr, rep))
+    return jnp.asarray(arr)
+
+
 def _chi_layout_operands(wfns, eref):
     """Select face operands and physical valence/conduction masks for the minimax response."""
     s = wfns.slices
-    eref_j = jnp.asarray(eref, dtype=wfns.enk.dtype)
     carrier = wfns.green_parent
     if carrier is None:
         carrier = wfns
     mask_v = carrier.band_mask(s.val)
     mask_c = carrier.band_mask(s.cond)
-    enk_full = carrier.enk - eref_j
+    eref_f = float(eref)
+    if eref_f == 0.0:
+        enk_full = carrier.enk
+    else:
+        enk_h = np.asarray(jax.device_get(carrier.enk), dtype=np.dtype(carrier.enk.dtype)) - eref_f
+        enk_full = _place_on_carrier(enk_h, carrier.enk, cached=False)
     return (carrier.psi_mun, carrier.psi_nmu,
             mask_v, mask_c, enk_full)
 
@@ -2350,14 +2370,15 @@ def _gap_edges(wfns, energy_reference):
 
 def _minimax_chi_operands(wfns, eref, vmax, cmin, t, alpha):
     """Pack complex128 nodes with the face operands and the two edge references."""
+    ref = wfns.enk
     nodes = MinimaxNodes(
-        t=jnp.asarray(t, dtype=jnp.complex128),
-        alpha=jnp.asarray(alpha, dtype=jnp.complex128),
+        t=_place_on_carrier(np.asarray(t, dtype=np.complex128), ref),
+        alpha=_place_on_carrier(np.asarray(alpha, dtype=np.complex128), ref),
     )
     return (
         nodes, *_chi_layout_operands(wfns, eref),
-        jnp.asarray(vmax, dtype=jnp.float64),
-        jnp.asarray(cmin, dtype=jnp.float64),
+        _place_on_carrier(np.asarray(vmax, dtype=np.float64), ref),
+        _place_on_carrier(np.asarray(cmin, dtype=np.float64), ref),
     )
 
 
@@ -2720,9 +2741,11 @@ def compute_chi0_matsubara(wfns, meta, mesh_xy, *, occupation_state, nu_indices,
     carrier = wfns.green_parent if wfns.green_parent is not None else wfns
     weights = -np.asarray(rule["weights"], dtype=np.complex128)
     n_out = int(weights.shape[0])
+    rep = NamedSharding(mesh_xy, P())
     nodes = MinimaxNodes(
-        t=jnp.asarray(rule["t"], dtype=jnp.complex128),
-        alpha=jnp.asarray(weights[0] if n_out == 1 else weights, dtype=jnp.complex128))
+        t=device_put_process_local_cached(np.asarray(rule["t"], dtype=np.complex128), rep),
+        alpha=device_put_process_local_cached(
+            np.asarray(weights[0] if n_out == 1 else weights, dtype=np.complex128), rep))
     ensure_jax_compile_cache()
     kgrid = (int(meta.nkx), int(meta.nky), int(meta.nkz))
     kernel = _get_chi_minimax_kernel(
@@ -2731,7 +2754,8 @@ def compute_chi0_matsubara(wfns, meta, mesh_xy, *, occupation_state, nu_indices,
     values = kernel(
         nodes, carrier.psi_mun, carrier.psi_nmu, carrier.enk,
         carrier.band_mask(slice(0, live_stop)),
-        jnp.asarray(beta, dtype=jnp.float64), jnp.asarray(mu, dtype=jnp.float64))
+        device_put_process_local_cached(np.asarray(beta, dtype=np.float64), rep),
+        device_put_process_local_cached(np.asarray(mu, dtype=np.float64), rep))
     return values[0] if n_out == 1 else values
 
 
@@ -2794,9 +2818,10 @@ def compute_no_pair_dirac_current_blocks(
     # kernel adds the exact forward and reverse ordered transitions before
     # the final q FFT; retaining the historical -2 here would double count.
     alpha_chi = -1.0 * np.asarray(quad.alpha, dtype=np.float64) * np.exp(-tau * E_gap)
+    rep = NamedSharding(mesh_xy, P())
     nodes = MinimaxNodes(
-        t=jnp.asarray(tau, dtype=jnp.complex128),
-        alpha=jnp.asarray(alpha_chi, dtype=jnp.complex128),
+        t=device_put_process_local_cached(np.asarray(tau, dtype=np.complex128), rep),
+        alpha=device_put_process_local_cached(np.asarray(alpha_chi, dtype=np.complex128), rep),
     )
 
     from .wavefunction_bundle import green_face_kernel_kwargs
@@ -2808,18 +2833,35 @@ def compute_no_pair_dirac_current_blocks(
         k_unfold_plan=(left.plan, right.plan))
     mask_v = left.plan.parent_rows(wfns_left.band_mask(s.val))
     mask_c = left.plan.parent_rows(wfns_left.band_mask(s.cond))
+    if eref == 0.0:
+        left_enk = left.enk
+    else:
+        left_enk = _place_on_carrier(
+            np.asarray(jax.device_get(left.enk), dtype=np.dtype(left.enk.dtype)) - eref,
+            left.enk, cached=False)
     args = (nodes, left.psi_mun, right.psi_nmu, mask_v, mask_c,
-            left.enk - jnp.asarray(eref, dtype=left.enk.dtype),
-            jnp.asarray(vmax, dtype=jnp.float64), jnp.asarray(cmin, dtype=jnp.float64))
+            left_enk,
+            device_put_process_local_cached(np.asarray(vmax, dtype=np.float64), rep),
+            device_put_process_local_cached(np.asarray(cmin, dtype=np.float64), rep))
     from common.gamma_matrices import gamma_perm_phase
     vertices = []
     for A, B in vertex_pairs:
         perm_l, phase_l = gamma_perm_phase(A)
         perm_r, phase_r = gamma_perm_phase(B)
-        vertices.append((perm_l, jnp.conj(phase_l), perm_r, jnp.conj(phase_r)))
+        vertices.append((
+            device_put_process_local_cached(np.asarray(perm_l, dtype=np.int32), rep),
+            device_put_process_local_cached(np.conj(np.asarray(phase_l, dtype=np.complex128)), rep),
+            device_put_process_local_cached(np.asarray(perm_r, dtype=np.int32), rep),
+            device_put_process_local_cached(np.conj(np.asarray(phase_r, dtype=np.complex128)), rep),
+        ))
     full = kernel(*args, tuple(vertices))
-    rows = jnp.asarray(left.plan.sym.q_irr_full_idx)
-    return tuple(jnp.take(block, rows, axis=0) for block in full)
+    rows = device_put_process_local_cached(np.asarray(left.plan.sym.q_irr_full_idx, dtype=np.int32), rep)
+    return tuple(_take_q_rows_jit(block, rows) for block in full)
+
+
+@jax.jit
+def _take_q_rows_jit(block, rows):
+    return jnp.take(block, rows, axis=0)
 
 
 _WARD_SUBTRACTED_NO_PAIR = "ward_subtracted_no_pair"
@@ -3524,38 +3566,43 @@ def _chi0_fractional_contour_args(
     # Invert occupations before masking so excluded bands retain zero weight.
     nb_full = int(wfns.slices.nb_full)
     idx = np.arange(nb_full)
-    f_ind = jnp.asarray(
-        (idx >= f_slice.start) & (idx < f_slice.stop), dtype=occ_full.dtype)
-    u_ind = jnp.asarray(
-        (idx >= u_slice.start) & (idx < u_slice.stop), dtype=occ_full.dtype)
-    occ_f_face = occ_full * f_ind[None, :]
-    occ_u_face = (1.0 - occ_full) * u_ind[None, :]
+    occ_h = np.asarray(jax.device_get(occ_full), dtype=np.float64)
+    f_ind = ((idx >= f_slice.start) & (idx < f_slice.stop)).astype(np.float64)
+    u_ind = ((idx >= u_slice.start) & (idx < u_slice.stop)).astype(np.float64)
+    occ_f_h = np.ascontiguousarray(occ_h * f_ind[None, :], dtype=np.float64)
+    occ_u_h = np.ascontiguousarray((1.0 - occ_h) * u_ind[None, :], dtype=np.float64)
+    ref = wfns.enk
+    t_d = _place_on_carrier(np.asarray(time_nodes, dtype=np.float64), ref)
+    proj_d = _place_on_carrier(np.asarray(projection_rows, dtype=np.complex128), ref, cached=False)
+    eref_d = _place_on_carrier(np.asarray(eref, dtype=np.float64), ref)
     carrier = wfns.green_parent
     if carrier is not None:
         # Raw parents: the packed parent faces and the parents' rows of
         # the (star-invariant) energy and weight tables; the kernel built
         # with the matching ``k_unfold_plan`` transports G to full k.
         plan = carrier.plan
+        occ_f_face = _place_on_carrier(occ_f_h, ref, cached=False)
+        occ_u_face = _place_on_carrier(occ_u_h, ref, cached=False)
         args = (
-            jnp.asarray(time_nodes, dtype=jnp.float64),
-            jnp.asarray(projection_rows, dtype=jnp.complex128),
+            t_d,
+            proj_d,
             carrier.psi_mun,
             carrier.psi_nmu,
             carrier.enk,
             plan.parent_rows(occ_f_face),
             plan.parent_rows(occ_u_face),
-            jnp.asarray(eref, dtype=jnp.float64),
+            eref_d,
         )
         return args, z_values.size
     args = (
-        jnp.asarray(time_nodes, dtype=jnp.float64),
-        jnp.asarray(projection_rows, dtype=jnp.complex128),
+        t_d,
+        proj_d,
         wfns.psi_mun,
         wfns.psi_nmu,
         wfns.enk,
-        occ_f_face,
-        occ_u_face,
-        jnp.asarray(eref, dtype=jnp.float64),
+        _place_on_carrier(occ_f_h, ref, cached=False),
+        _place_on_carrier(occ_u_h, ref, cached=False),
+        eref_d,
     )
     return args, z_values.size
 
@@ -3810,22 +3857,22 @@ def compute_chi0_direct_fractional(
     ordered=False,
 ):
     """Exact finite-occupation chi0 at selected nonzero complex frequencies; see docs/architecture/fractional_chi0_response_face.md."""
-    e = jnp.asarray(wfns.enk, dtype=jnp.float64)
-    f = jnp.asarray(occupation_state.f_kn, dtype=jnp.float64)
-    if f.shape != e.shape:
+    e_host = np.asarray(jax.device_get(wfns.enk), dtype=np.float64)
+    f_all_host = np.asarray(jax.device_get(occupation_state.f_kn), dtype=np.float64)
+    if f_all_host.shape != e_host.shape:
         raise ValueError(
-            f"direct fractional chi occupations {f.shape} do not match energies {e.shape}")
-    if int(e.shape[0]) != int(meta.nk_tot):
+            f"direct fractional chi occupations {f_all_host.shape} do not match energies {e_host.shape}")
+    if int(e_host.shape[0]) != int(meta.nk_tot):
         raise ValueError(
-            f"direct fractional chi has nk={e.shape[0]}, expected meta.nk_tot={meta.nk_tot}")
-    nb = int(e.shape[1])
+            f"direct fractional chi has nk={e_host.shape[0]}, expected meta.nk_tot={meta.nk_tot}")
+    nb = int(e_host.shape[1])
     nb_log = nb if nb_logical is None else int(nb_logical)
     if not (0 < nb_log <= nb):
         raise ValueError(f"direct fractional chi needs 0 < nb_logical <= {nb}; got {nb_logical}")
     kmq = np.asarray(kminq_rows, dtype=np.int32)
-    if kmq.ndim != 2 or kmq.shape[1] != int(e.shape[0]):
+    if kmq.ndim != 2 or kmq.shape[1] != int(e_host.shape[0]):
         raise ValueError(
-            f"direct fractional chi kminq_rows must have shape (n_q, nk={e.shape[0]}); got {kmq.shape}")
+            f"direct fractional chi kminq_rows must have shape (n_q, nk={e_host.shape[0]}); got {kmq.shape}")
     if ordered:
         if not np.all(np.sort(kmq, axis=1) == np.arange(kmq.shape[1])[None, :]):
             raise ValueError(
@@ -3857,20 +3904,28 @@ def compute_chi0_direct_fractional(
     psi_mun_in, psi_nmu_in = (
         (wfns.psi_mun, wfns.psi_nmu) if carrier is None
         else (carrier.psi_mun, carrier.psi_nmu))
-    f_host = np.asarray(jax.device_get(f[:, :nb_log]), dtype=np.float64)
+    f_host = f_all_host[:, :nb_log]
     occ_cols = np.nonzero(np.any(np.abs(f_host) > 0.0, axis=0))[0]
     unocc_cols = np.nonzero(np.any(np.abs(1.0 - f_host) > 0.0, axis=0))[0]
     if occ_cols.size == 0 or unocc_cols.size == 0:
         nmu_x, nmu_y = int(psi_mun_in.shape[2]), int(psi_nmu_in.shape[3])
-        values = jax.jit(
-            lambda: jnp.zeros((z.size, kmq.shape[0], nmu_x, nmu_y), dtype=jnp.complex128),
-            out_shardings=NamedSharding(mesh_xy, P(None, None, "x", "y")))()
-        return values[0] if z.size == 1 else values
+        zshape = (kmq.shape[0], nmu_x, nmu_y) if z.size == 1 else (z.size, kmq.shape[0], nmu_x, nmu_y)
+        zspec = P(None, "x", "y") if z.size == 1 else P(None, None, "x", "y")
+        zsharding = NamedSharding(mesh_xy, zspec)
+        local_z = tuple(int(s) for s in zsharding.shard_shape(zshape))
+        if int(np.prod(local_z, dtype=np.int64)) * 16 <= (16 << 20):
+            buf = np.zeros(local_z, dtype=np.complex128)
+            return device_put_process_tiles(zshape, zsharding, lambda _idx: buf)
+        return jax.jit(lambda: jnp.zeros(zshape, dtype=jnp.complex128),
+                       out_shardings=zsharding)()
     occ_lo, occ_hi = int(occ_cols[0]), int(occ_cols[-1]) + 1
     unocc_lo, unocc_hi = int(unocc_cols[0]), int(unocc_cols[-1]) + 1
     bpad = nb_full - nb
-    e_full = jnp.pad(e, ((0, 0), (0, bpad))) if bpad else e
-    f_full = jnp.pad(f, ((0, 0), (0, bpad))) if bpad else f
+    rep = NamedSharding(mesh_xy, P())
+    e_full_h = np.pad(e_host, ((0, 0), (0, bpad))) if bpad else e_host
+    f_full_h = np.pad(f_all_host, ((0, 0), (0, bpad))) if bpad else f_all_host
+    e_full = device_put_process_local(np.ascontiguousarray(e_full_h), rep)
+    f_full = device_put_process_local(np.ascontiguousarray(f_full_h), rep)
     tables = () if plan is None else _parent_face_unfold_operands(plan, mesh_xy)[0]
     kernel = _get_chi_fractional_q_kernel_face(
         mesh_xy, nb_full=nb_full, occ_lo=occ_lo, occ_hi=occ_hi,
@@ -3878,8 +3933,10 @@ def compute_chi0_direct_fractional(
         n_z=z.size, n_q=kmq.shape[0], k_unfold_plan=plan, layout=wfns.layout,
         ordered=ordered)
     started = time.monotonic()
-    values = kernel(psi_mun_in, psi_nmu_in, jnp.asarray(kmq), e_full, f_full,
-                    jnp.asarray(z), *tables)
+    values = kernel(psi_mun_in, psi_nmu_in,
+                    device_put_process_local_cached(kmq, rep),
+                    e_full, f_full,
+                    device_put_process_local_cached(z, rep), *tables)
     if progress_fn is not None:
         values.block_until_ready()
         progress_fn(len(kmq), len(kmq), time.monotonic() - started)
