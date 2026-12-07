@@ -33,6 +33,7 @@ _BLOCK_BYTES = 12e9  # left-band boxes held at once per device (box and its tran
                      # 80 x 80 x 250, 144 left bands, 9 q (a file without stored operations) needed 119 GB compiled
 _W_HOIST_HBM_FRACTION = 0.15
 _UL_HOIST_HBM_FRACTION = 0.20
+_UL_BLK_HOIST_HBM_FRACTION = 0.15
 _CL_DEV_HBM_FRACTION = 0.10
 _CR_DEV_HBM_FRACTION = 0.15
 
@@ -42,19 +43,22 @@ _PROBE_TBL_CACHE: dict = {} # 1-slot: cached device probe index tables
 _SLICE_Q_CACHE: dict = {}   # jitted slice c_pad[:nq] when nq % n_dev != 0
 
 
-def _blocks(nl: int, nq: int, ns: int, m_r: int, n_p: int):
+def _blocks(nl: int, nq: int, ns: int, m_r: int, n_p: int, *,
+            block_bytes: float | None = None, batch_bytes: float | None = None):
     """``(lb, nlb, pb, nbt)``: left bands per block and blocks, probes per batch and batches.
 
     The left window is cut into ``nlb`` blocks of ``lb`` bands so that the boxes of one block for every q of a k
-    (``2 nq lb ns m_r`` complex numbers: the box and its inverse transform) stay within ``_BLOCK_BYTES``; a probe
-    batch of ``pb`` probes against one block stays within ``_BATCH_BYTES``.  A window that fits is one block, and the
-    arithmetic is then the same as without blocks.
+    (``2 nq lb ns m_r`` complex numbers: the box and its inverse transform) stay within ``block_bytes``
+    (default ``_BLOCK_BYTES``); a probe batch of ``pb`` probes against one block stays within ``batch_bytes``
+    (default ``_BATCH_BYTES``).  A window that fits is one block, and the arithmetic is then the same as without blocks.
     """
+    b_bytes = _BLOCK_BYTES if block_bytes is None else block_bytes
+    p_bytes = _BATCH_BYTES if batch_bytes is None else batch_bytes
     per_band = 2 * nq * ns * m_r * 16
-    lb = int(min(nl, max(1, _BLOCK_BYTES // per_band)))
+    lb = int(min(nl, max(1, b_bytes // per_band)))
     nlb = -(-nl // lb)
     lb = -(-nl // nlb)                                   # equal blocks, the last padded by at most nlb - 1 bands
-    batch = max(1, int(_BATCH_BYTES // (lb * ns * m_r * 16)))
+    batch = max(1, int(p_bytes // (lb * ns * m_r * 16)))
     nbt = -(-n_p // min(batch, n_p))
     pb = -(-n_p // nbt)
     return lb, nlb, pb, nbt
@@ -248,7 +252,7 @@ def _get_probe_tables_dev(problem, qpts, probe_miller, fft_grid, mesh, nk: int, 
     put_sh = lambda a: device_put_process_local(np.ascontiguousarray(a), sh)
     put_rep = lambda a: device_put_process_local(np.ascontiguousarray(a), rep)
     il_rep = put_rep(a_l)
-    il_sh = put_sh(a_l[kps]) if (hoist_ul and n_dev > 1) else il_rep
+    il_sh = put_sh(a_l[kps]) if (dev_cl and n_dev > 1) else il_rep
     entry = (
         grid, dev_cr, dev_cl, hoist_ul,
         kps, put_sh(kps), put_sh(kinv_pad.T[kps]), put_sh(a_r_pad[kps]),
@@ -261,11 +265,14 @@ def _get_probe_tables_dev(problem, qpts, probe_miller, fft_grid, mesh, nk: int, 
 
 # ── the sharded mesh program ─────────────────────────────────────────────────────────────────────────────────────────
 def _kernel(read_psi_G, mesh, grid, shapes, left, right, nq_pad: int, nbt: int, pb: int, n_p: int,
-            lb: int, nlb: int, hoist_w: bool, hoist_ul: bool, dev_cr: bool, dev_cl: bool):
+            lb: int, nlb: int, hoist_w: bool, hoist_ul: bool, dev_cr: bool, dev_cl: bool,
+            hoist_ul_blk: bool = False):
     """Jitted ``shard_map`` computing ``c_pad (nq_pad, n_p, nk, L, B)`` sharded ``by_q`` via ``lax.all_to_all``.
 
     When ``nlb > 1`` (:func:`_blocks`), left bands are streamed in ``nlb`` blocks of ``lb`` bands so
     large real-space boxes (e.g. CrI3 80x80x250, 144 left bands) stay strictly within device HBM.
+    When ``hoist_ul_blk`` is set, the left-band block loop sits outside ``(kp, q)`` so every left band
+    is 3D-IFFT'd once per run instead of ``nq_pad`` times.
     """
     n_k, _, ns, ng = shapes
     (l0, l1), (r0, r1) = left, right
@@ -275,7 +282,7 @@ def _kernel(read_psi_G, mesh, grid, shapes, left, right, nq_pad: int, nbt: int, 
     n_dev = int(mesh.devices.size)
     key = (id(read_psi_G), mesh, tuple(grid), tuple(shapes), tuple(left), tuple(right),
            int(nq_pad), int(nbt), int(pb), int(n_p), int(lb), int(nlb),
-           bool(hoist_w), bool(hoist_ul), bool(dev_cr), bool(dev_cl))
+           bool(hoist_w), bool(hoist_ul), bool(dev_cr), bool(dev_cl), bool(hoist_ul_blk))
     hit = _KERNEL.get(key)
     if hit is not None and hit[0] is read_psi_G:
         return hit[1]
@@ -284,103 +291,153 @@ def _kernel(read_psi_G, mesh, grid, shapes, left, right, nq_pad: int, nbt: int, 
     n1, n2, n3 = grid
     m_r = n1 * n2 * n3
     need_io_r = not dev_cr
-    need_io_l = (not hoist_ul) and (not dev_cl)
+    need_io_l = (not hoist_ul) and (not hoist_ul_blk) and (not dev_cl)
     sds_r = jax.ShapeDtypeStruct((nb, ns, ng), jnp.complex128) if need_io_r else None
     sds_l1 = jax.ShapeDtypeStruct((nl, ns, ng), jnp.complex128) if need_io_l else None
     fetch_r = (lambda kp: np.asarray(read_psi_G(int(kp))[r0:r1], np.complex128)) if need_io_r else None
     fetch_l1 = (lambda k: np.asarray(read_psi_G(int(k))[l0:l1], np.complex128)) if need_io_l else None
 
     def body(kps, kinv, i_r, kq_loc, xi, i_s, i_l, cr_arg, cl_arg):
-        # 1. Hoist probe IFFTs w(q, nbt, pb, n1, n2, n3) ONCE outside one_kp
+        # 1. Hoist probe IFFTs w(q, ..., pb, n1, n2, n3) ONCE outside one_kp
         if hoist_w:
-            def _make_w_q(xi_q):
-                def _make_w_b(xi_b):
-                    wb = jnp.zeros((pb, m_r), xi_b.dtype).at[:, i_s].add(xi_b)
+            if nbt == 1:
+                def _make_w_q1(xi_q):
+                    wb = jnp.zeros((pb, m_r), xi_q.dtype).at[:, i_s].add(xi_q)
                     return local_ifftn3(wb.reshape(pb, n1, n2, n3))
 
-                return lax.map(_make_w_b, xi_q)
+                w_all = lax.map(_make_w_q1, xi[:, 0])               # (nq_pad, pb, n1, n2, n3)
+            else:
+                def _make_w_q(xi_q):
+                    def _make_w_b(xi_b):
+                        wb = jnp.zeros((pb, m_r), xi_b.dtype).at[:, i_s].add(xi_b)
+                        return local_ifftn3(wb.reshape(pb, n1, n2, n3))
 
-            w_all = lax.map(_make_w_q, xi)
+                    return lax.map(_make_w_b, xi_q)
+
+                w_all = lax.map(_make_w_q, xi)                      # (nq_pad, nbt, pb, n1, n2, n3)
         else:
             w_all = None
 
-        # 2. Hoist left-window IFFTs u_l(k, L, ns, n1, n2, n3) ONCE across all q
-        if hoist_ul:
-            def _make_ul_k(ka):
-                cl_k, il_k = ka
-                box = jnp.zeros((nl, ns, m_r), cl_k.dtype).at[:, :, il_k].add(cl_k)
-                return local_ifftn3(box.reshape(nl, ns, n1, n2, n3))
+        def _eval_u(u_blk, n_blk: int, ir_j, q_probe, crc):
+            if hoist_w:
+                def one_batch_w(w_b):
+                    f = local_fftn3(w_b[:, None, None] * u_blk[None]).reshape(pb * n_blk, ns, m_r)
+                    t_g = jnp.take(f, ir_j, axis=-1).reshape(pb * n_blk, ns * ng)
+                    out = lax.dot_general(t_g, crc, (((1,), (1,)), ((), ())))
+                    return (m_r * out).reshape(pb, n_blk, nb)
 
-            if n_dev > 1:
-                ul_loc = lax.map(_make_ul_k, (cl_arg, i_l))
-                u_l_all = lax.all_gather(ul_loc, axes, axis=0, tiled=True)[:n_k]
-            else:
-                u_l_all = lax.map(_make_ul_k, (cl_arg[:n_k], i_l[:n_k]))
-        else:
-            u_l_all = None
+                if nbt == 1:
+                    return one_batch_w(q_probe)[None]
+                return lax.map(one_batch_w, q_probe)
 
-        def one_kp(a):
-            if dev_cr:
-                kp, ks, ir, cr = a
-            else:
-                kp, ks, ir = a
-                cr = io_callback(fetch_r, sds_r, kp, ordered=False)
-            crc = jnp.conj(cr.reshape(nb, ns * ng))                         # (nb, ns*ng), no transpose copy
+            def one_batch(xi_jb):
+                wb = jnp.zeros((pb, m_r), u_blk.dtype).at[:, i_s].add(xi_jb)
+                w = local_ifftn3(wb.reshape(pb, n1, n2, n3))
+                f = local_fftn3(w[:, None, None] * u_blk[None]).reshape(pb * n_blk, ns, m_r)
+                t_g = jnp.take(f, ir_j, axis=-1).reshape(pb * n_blk, ns * ng)
+                out = lax.dot_general(t_g, crc, (((1,), (1,)), ((), ())))
+                return (m_r * out).reshape(pb, n_blk, nb)
 
-            def one_q(q_args):
-                if hoist_w:
-                    k_l, ir_j, w_j = q_args
-                else:
-                    k_l, ir_j, xi_j = q_args
-
-                def _eval_u(u_blk, n_blk: int):
-                    if hoist_w:
-                        def one_batch_w(w_b):
-                            f = local_fftn3(w_b[:, None, None] * u_blk[None]).reshape(pb * n_blk, ns, m_r)
-                            t_g = jnp.take(f, ir_j, axis=-1).reshape(pb * n_blk, ns * ng)
-                            out = lax.dot_general(t_g, crc, (((1,), (1,)), ((), ())))
-                            return (m_r * out).reshape(pb, n_blk, nb)
-
-                        return lax.map(one_batch_w, w_j)
-
-                    def one_batch(xi_jb):
-                        wb = jnp.zeros((pb, m_r), u_blk.dtype).at[:, i_s].add(xi_jb)
-                        w = local_ifftn3(wb.reshape(pb, n1, n2, n3))
-                        f = local_fftn3(w[:, None, None] * u_blk[None]).reshape(pb * n_blk, ns, m_r)
-                        t_g = jnp.take(f, ir_j, axis=-1).reshape(pb * n_blk, ns * ng)
-                        out = lax.dot_general(t_g, crc, (((1,), (1,)), ((), ())))
-                        return (m_r * out).reshape(pb, n_blk, nb)
-
-                    return lax.map(one_batch, xi_j)
-
-                if hoist_ul:
-                    return _eval_u(u_l_all[k_l], nl)
-
-                cl = cl_arg[k_l] if dev_cl else io_callback(fetch_l1, sds_l1, k_l, ordered=False)
-                il_k = i_l[k_l]
-                if nlb == 1:
-                    box = jnp.zeros((nl, ns, m_r), cl.dtype).at[:, :, il_k].add(cl)
-                    u_j = local_ifftn3(box.reshape(nl, ns, n1, n2, n3))
-                    return _eval_u(u_j, nl)
-
-                if nl_pad > nl:                                             # zero bands: zero couplings
-                    cl = jnp.pad(cl, ((0, nl_pad - nl), (0, 0), (0, 0)))
-
-                def one_block(cb):
-                    box = jnp.zeros((lb, ns, m_r), cb.dtype).at[:, :, il_k].add(cb)
-                    u_b = local_ifftn3(box.reshape(lb, ns, n1, n2, n3))
-                    return _eval_u(u_b, lb)                                 # (nbt, pb, lb, nb)
-
-                o = lax.map(one_block, cl.reshape(nlb, lb, ns, ng))         # (nlb, nbt, pb, lb, nb)
-                return jnp.moveaxis(o, 0, 2).reshape(nbt, pb, nl_pad, nb)[:, :, :nl]
-
-            q_in = (ks, ir, w_all) if hoist_w else (ks, ir, xi)
-            return lax.map(one_q, q_in)
+            if nbt == 1:
+                return one_batch(q_probe[0])[None]
+            return lax.map(one_batch, q_probe)
 
         kp_in = (kps, kinv, i_r, cr_arg) if dev_cr else (kps, kinv, i_r)
-        out_loc = lax.map(one_kp, kp_in)                            # (nk_loc, nq_pad, nbt, pb, L, B)
-        nk_loc = out_loc.shape[0]
-        out_loc = out_loc.reshape(nk_loc, nq_pad, nbt * pb, nl, nb)[:, :, :n_p]
+        probe_all = w_all if hoist_w else xi
+
+        if hoist_ul_blk:
+            # 2a. Hoist left-window IFFTs one block at a time OUTSIDE (kp, q):
+            # every left band is 3D-IFFT'd once across all q instead of nq_pad times.
+            cl_pad = (jnp.pad(cl_arg, ((0, 0), (0, nl_pad - nl), (0, 0), (0, 0)))
+                      if nl_pad > nl else cl_arg)
+
+            def one_blk(b):
+                cl_b = lax.dynamic_slice_in_dim(cl_pad, b * lb, lb, axis=1)
+
+                def _make_ub_k(ka):
+                    cb_k, il_k = ka
+                    box = jnp.zeros((lb, ns, m_r), cb_k.dtype).at[:, :, il_k].add(cb_k)
+                    return local_ifftn3(box.reshape(lb, ns, n1, n2, n3))
+
+                if n_dev > 1:
+                    ub_loc = lax.map(_make_ub_k, (cl_b, i_l))
+                    u_b_all = lax.all_gather(ub_loc, axes, axis=0, tiled=True)[:n_k]
+                else:
+                    u_b_all = lax.map(_make_ub_k, (cl_b[:n_k], i_l[:n_k]))
+
+                def one_kp_blk(a):
+                    if dev_cr:
+                        kp, ks, ir, cr = a
+                    else:
+                        kp, ks, ir = a
+                        cr = io_callback(fetch_r, sds_r, kp, ordered=False)
+                    crc = jnp.conj(cr.reshape(nb, ns * ng))
+
+                    def one_q_blk(q_args):
+                        k_l, ir_j, q_probe = q_args
+                        return _eval_u(u_b_all[k_l], lb, ir_j, q_probe, crc)
+
+                    return lax.map(one_q_blk, (ks, ir, probe_all))
+
+                out_b = lax.map(one_kp_blk, kp_in)                  # (nk_loc, nq_pad, nbt, pb, lb, nb)
+                nk_loc = out_b.shape[0]
+                return out_b.reshape(nk_loc, nq_pad, nbt * pb, lb, nb)[:, :, :n_p]
+
+            out_blks = lax.map(one_blk, jnp.arange(nlb, dtype=jnp.int32))  # (nlb, nk_loc, nq_pad, n_p, lb, nb)
+            nk_loc = out_blks.shape[1]
+            out_loc = jnp.moveaxis(out_blks, 0, 3).reshape(nk_loc, nq_pad, n_p, nl_pad, nb)[:, :, :, :nl]
+        else:
+            # 2b. Hoist full left-window IFFTs u_l(k, L, ns, n1, n2, n3) ONCE across all q, or stream
+            if hoist_ul:
+                def _make_ul_k(ka):
+                    cl_k, il_k = ka
+                    box = jnp.zeros((nl, ns, m_r), cl_k.dtype).at[:, :, il_k].add(cl_k)
+                    return local_ifftn3(box.reshape(nl, ns, n1, n2, n3))
+
+                if n_dev > 1:
+                    ul_loc = lax.map(_make_ul_k, (cl_arg, i_l))
+                    u_l_all = lax.all_gather(ul_loc, axes, axis=0, tiled=True)[:n_k]
+                else:
+                    u_l_all = lax.map(_make_ul_k, (cl_arg[:n_k], i_l[:n_k]))
+            else:
+                u_l_all = None
+
+            def one_kp(a):
+                if dev_cr:
+                    kp, ks, ir, cr = a
+                else:
+                    kp, ks, ir = a
+                    cr = io_callback(fetch_r, sds_r, kp, ordered=False)
+                crc = jnp.conj(cr.reshape(nb, ns * ng))             # (nb, ns*ng), no transpose copy
+
+                def one_q(q_args):
+                    k_l, ir_j, q_probe = q_args
+                    if hoist_ul:
+                        return _eval_u(u_l_all[k_l], nl, ir_j, q_probe, crc)
+
+                    cl = cl_arg[k_l] if dev_cl else io_callback(fetch_l1, sds_l1, k_l, ordered=False)
+                    il_k = i_l[k_l]
+                    if nlb == 1:
+                        box = jnp.zeros((nl, ns, m_r), cl.dtype).at[:, :, il_k].add(cl)
+                        u_j = local_ifftn3(box.reshape(nl, ns, n1, n2, n3))
+                        return _eval_u(u_j, nl, ir_j, q_probe, crc)
+
+                    if nl_pad > nl:                                 # zero bands: zero couplings
+                        cl = jnp.pad(cl, ((0, nl_pad - nl), (0, 0), (0, 0)))
+
+                    def one_block(cb):
+                        box = jnp.zeros((lb, ns, m_r), cb.dtype).at[:, :, il_k].add(cb)
+                        u_b = local_ifftn3(box.reshape(lb, ns, n1, n2, n3))
+                        return _eval_u(u_b, lb, ir_j, q_probe, crc)  # (nbt, pb, lb, nb)
+
+                    o = lax.map(one_block, cl.reshape(nlb, lb, ns, ng))  # (nlb, nbt, pb, lb, nb)
+                    return jnp.moveaxis(o, 0, 2).reshape(nbt, pb, nl_pad, nb)[:, :, :nl]
+
+                return lax.map(one_q, (ks, ir, probe_all))
+
+            out_loc = lax.map(one_kp, kp_in)                        # (nk_loc, nq_pad, nbt, pb, L, B)
+            nk_loc = out_loc.shape[0]
+            out_loc = out_loc.reshape(nk_loc, nq_pad, nbt * pb, nl, nb)[:, :, :n_p]
 
         # 3. Mesh all_to_all directly into by_q sharding (zero GPU-0 gather); fused k-perm + transpose
         if n_dev > 1:
@@ -392,9 +449,10 @@ def _kernel(read_psi_G, mesh, grid, shapes, left, right, nq_pad: int, nbt: int, 
             jnp.arange(kq_loc.shape[0], dtype=jnp.int32), kq_loc)
 
     sh, rep = PartitionSpec(axes), PartitionSpec()
-    il_spec = sh if (hoist_ul and n_dev > 1) else rep
+    shard_cl = (hoist_ul or hoist_ul_blk) and n_dev > 1
+    il_spec = sh if shard_cl else rep
     cr_spec = sh if dev_cr else rep
-    cl_spec = sh if (hoist_ul and n_dev > 1) else rep
+    cl_spec = sh if shard_cl else rep
     in_specs = (sh, sh, sh, sh, rep, rep, il_spec, cr_spec, cl_spec)
     f = jax.jit(shard_map(body, mesh=mesh, in_specs=in_specs, out_specs=sh, check_vma=False))
     _KERNEL[key] = (read_psi_G, f)
@@ -428,9 +486,16 @@ def project_probes(problem, qpts, probe_miller, xi, *, fft_grid, mesh, batch=Non
         left, right, n_s, n_g_sph, budget)
 
     m_r = int(np.prod(grid))
+    eff_block = min(_BLOCK_BYTES, 0.28 * budget)
+    eff_batch = min(_BATCH_BYTES, 0.14 * budget)
+    prod_budget = max(64 << 20, min(int(eff_batch), budget // 4))
     if batch is None:
         lb, nlb, pb, nbt = _blocks(nl, nq, n_s, m_r, n_p)
-        prod_budget = max(64 << 20, budget // 4)
+        per_band = 2 * nq * n_s * m_r * 16
+        if lb * per_band > eff_block:
+            lb = int(min(nl, max(1, eff_block // per_band)))
+            nlb = -(-nl // lb)
+            lb = -(-nl // nlb)
         if pb * lb * n_s * m_r * 16 > prod_budget:
             pb_cap = max(1, int(prod_budget // max(1, lb * n_s * m_r * 16)))
             nbt = -(-n_p // min(pb_cap, n_p))
@@ -441,7 +506,23 @@ def project_probes(problem, qpts, probe_miller, xi, *, fft_grid, mesh, batch=Non
         pb = -(-n_p // nbt)
 
     hoist_ul = bool(hoist_ul_raw and nlb == 1)
-    il_arg = il_sh if (hoist_ul and n_dev > 1) else il_rep
+    hoist_ul_blk = False
+    if (not hoist_ul) and dev_cl and nq_pad > 1:
+        one_blk_band_bytes = n_k * n_s * m_r * 16
+        lb_h = int((_UL_BLK_HOIST_HBM_FRACTION * budget) // max(1, one_blk_band_bytes))
+        if lb_h >= 1:
+            hoist_ul_blk = True
+            if lb_h < lb:
+                lb = lb_h
+                nlb = -(-nl // lb)
+                lb = -(-nl // nlb)
+                if batch is None and nbt > 1:
+                    pb_cap = max(1, int(prod_budget // max(1, lb * n_s * m_r * 16)))
+                    nbt = -(-n_p // min(pb_cap, n_p))
+                    pb = -(-n_p // nbt)
+
+    shard_cl = bool((hoist_ul or hoist_ul_blk) and dev_cl)
+    il_arg = il_sh if (shard_cl and n_dev > 1) else il_rep
 
     xi_b = np.zeros((nq_pad, nbt * pb, ng), np.complex128)
     xi_b[:nq, :n_p] = xi
@@ -454,10 +535,11 @@ def project_probes(problem, qpts, probe_miller, xi, *, fft_grid, mesh, batch=Non
     rep = NamedSharding(mesh, PartitionSpec())
     xi_d = device_put_process_local(xi_b.reshape(nq_pad, nbt, pb, ng), rep)
     cr_arg, cl_arg = _get_probe_c_dev(
-        problem, mesh, kps, kps_d, n_k, nk_pad, left, right, n_s, n_g_sph, dev_cr, hoist_ul, dev_cl)
+        problem, mesh, kps, kps_d, n_k, nk_pad, left, right, n_s, n_g_sph, dev_cr, shard_cl, dev_cl)
 
     f = _kernel(problem.read_psi_G, mesh, grid, (n_k, n_band, n_s, n_g_sph), left, right,
-                nq_pad, nbt, pb, n_p, lb, nlb, hoist_w, hoist_ul, dev_cr, dev_cl)
+                nq_pad, nbt, pb, n_p, lb, nlb, hoist_w, hoist_ul, dev_cr, dev_cl,
+                hoist_ul_blk=hoist_ul_blk)
     c_pad = f(kps_d, kinv_d, ar_d, kq_d, xi_d, is_d, il_arg, cr_arg, cl_arg)
     if nq_pad == nq:
         return c_pad

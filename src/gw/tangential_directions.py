@@ -20,7 +20,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.sharding import NamedSharding, PartitionSpec as P
 
-from common.collectives import device_put_process_local_cached
+from common.collectives import device_put_process_local_cached, ordered_psum
 from common.device_index import device_index
 
 
@@ -965,7 +965,7 @@ def _rsvd_face_kernel(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_STEPS):
     def _col_norms_face(diff_face):
         # diff_face is (b, n/px, ell/py) sharded on ('x', 'y') -> replicated (b, ell)
         sq_loc = jnp.sum(jnp.real(diff_face * jnp.conj(diff_face)), axis=-2)
-        sq_x = jax.lax.psum(sq_loc, "x")
+        sq_x = ordered_psum(sq_loc, "x")
         return jnp.sqrt(jax.lax.all_gather(sq_x, "y", axis=-1, tiled=True))
 
     def _scale_face_cols(v_face, s_rep):

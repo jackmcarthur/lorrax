@@ -18,7 +18,11 @@ Host side (L1): no ``jax.sharding`` here; the mesh programs are ``refine_objecti
 """
 from __future__ import annotations
 
+from dataclasses import dataclass, field
+
 import numpy as np
+
+_VHEAD_CACHE: dict = {}         # bounded (max 2 entries) cache of q0_average bare head scalar
 
 N_DETERMINISTIC_PROBES = 1      # the largest v_q(G) (the head at q = 0) carried exactly; B_DESIGN section 9
 STOP_RULE = (5, 0.03)           # (iterates, relative decrease of J): speed campaign's default, notes/O.md line 1
@@ -194,9 +198,18 @@ def _coulomb_values(deck, wfn, qpts, miller, sys_dim, compute_v_q_per_G, v_head_
         override = resolve_head_override(deck, 0.0)        # GW's rule: vhead counts only beside whead_0freq
         vhead = None if override is None else override.vc0
         if vhead is None:
-            vhead = get_kernel(sys_dim).q0_average(
-                geometry, kgrid, epshead=1.0,
-                **({"analytic_sphere": True} if bool(deck.get("head_minibz_average", False)) else {}))[0]
+            analytic_sphere = bool(deck.get("head_minibz_average", False))
+            bvec_bytes = np.ascontiguousarray(geometry.bvec, dtype=np.float64).tobytes()
+            vhead_key = (int(sys_dim), bvec_bytes, float(geometry.cell_volume), kgrid, analytic_sphere)
+            vhead = _VHEAD_CACHE.get(vhead_key)
+            if vhead is None:
+                raw = get_kernel(sys_dim).q0_average(
+                    geometry, kgrid, epshead=1.0,
+                    **({"analytic_sphere": True} if analytic_sphere else {}))[0]
+                vhead = float(np.real(complex(raw)))
+                if len(_VHEAD_CACHE) >= 2:
+                    _VHEAD_CACHE.clear()
+                _VHEAD_CACHE[vhead_key] = vhead
         v[zero] = float(np.real(complex(vhead))) / geometry.cell_volume
     return v
 
@@ -281,20 +294,41 @@ def grow_to_tolerance(args, rule, densities, wfn, sym, receipt, n_written, row, 
 
 
 def device_bytes_estimate(*, n_k: int, n_band: int, n_s: int, n_g: int, n_points: int, n_q: int,
-                          n_probes: int, n_left: int, n_right: int, n_dev: int) -> float:
+                          n_probes: int, n_left: int, n_right: int, n_dev: int,
+                          limit_bytes: float | None = None) -> float:
     """Estimated peak bytes per card of the refinement (complex128 arrays; an estimate, not a bound).
 
-    Descent: three Gram stacks ``3 n_k (n_s N)^2``, psi(G) of the window hull on every card ``n_k n_band n_s n_G``,
+    Descent: three Gram stacks ``3 n_k (n_s N)^2``, psi(G) of the window hull ``n_k n_band n_s n_G``,
     the wavefunctions at the points and their adjoint ``2 n_k n_band n_s N``, the couplings ``n_q P n_k L B``
-    (divided over the cards when they divide ``n_q``), times ``DESCENT_OVERHEAD``.  Projection: psi(G), the
-    couplings and 1.5 times the block budgets of ``refine_probes``.  The larger of the two.
+    times ``DESCENT_OVERHEAD``.  Projection: psi(G), the couplings and the block budgets of ``refine_probes``.
+    When ``limit_bytes`` is given (live ``refine_policy``), accounts for the kernels' actual multi-GPU
+    k/q sharding (``shard_mode='k'`` when replicated ``psi`` exceeds 15% of HBM), ``stream_k='auto'``
+    (streaming Grams instead of holding ``3 n_k (n_s N)^2`` when over 25% of HBM), and adaptive probe
+    block budgets.  The larger of the two.
     """
     from .refine_probes import _BATCH_BYTES, _BLOCK_BYTES
     c16 = 16.0
-    psi = n_k * n_band * n_s * n_g * c16
-    couplings = n_q * n_probes * n_k * n_left * n_right * c16 / (n_dev if n_q % max(n_dev, 1) == 0 else 1)
-    descent = (3 * n_k * (n_s * n_points) ** 2 * c16 + psi + 2 * n_k * n_band * n_s * n_points * c16 + couplings)
-    projection = psi + couplings + 1.5 * (_BLOCK_BYTES + _BATCH_BYTES)
+    nd = max(int(n_dev), 1)
+    psi_full = n_k * n_band * n_s * n_g * c16
+    if limit_bytes is None:
+        couplings = n_q * n_probes * n_k * n_left * n_right * c16 / (nd if n_q % nd == 0 else 1)
+        descent = (3 * n_k * (n_s * n_points) ** 2 * c16 + psi_full
+                   + 2 * n_k * n_band * n_s * n_points * c16 + couplings)
+        projection = psi_full + couplings + 1.5 * (_BLOCK_BYTES + _BATCH_BYTES)
+        return max(DESCENT_OVERHEAD * descent, projection)
+
+    lim = float(limit_bytes)
+    nk_loc = -(-int(n_k) // nd)
+    nq_loc = -(-int(n_q) // nd)
+    psi_dev = (nk_loc * n_band * n_s * n_g * c16) if (nd > 1 and psi_full > 0.15 * lim) else psi_full
+    couplings = nq_loc * n_probes * n_k * n_left * n_right * c16
+    grams_full = 3 * n_k * (n_s * n_points) ** 2 * c16
+    # stream_k='auto' activates above 25% HBM, leaving only per-q Cholesky + adjoint (4 nq_loc N^2).
+    grams_dev = (4 * nq_loc * (n_points ** 2) * c16) if grams_full > 0.25 * lim else grams_full
+    descent = grams_dev + psi_dev + 2 * n_k * n_band * n_s * n_points * c16 + couplings
+    blk_b = min(float(_BLOCK_BYTES), 0.15 * lim)
+    bat_b = min(float(_BATCH_BYTES), 0.14 * lim)
+    projection = psi_dev + couplings + 1.25 * (blk_b + bat_b)
     return max(DESCENT_OVERHEAD * descent, projection)
 
 
@@ -367,7 +401,7 @@ def refine_policy(args, wfn, deck, windows, fft_grid, group, n_points, mesh, *, 
         est = device_bytes_estimate(
             n_k=n_k, n_band=max(l1, r1) - min(l0, r0), n_s=int(wfn.nspinor), n_g=int(wfn.ngkmax),
             n_points=int(n_points), n_q=n_k, n_probes=int(args.refine_probes), n_left=l1 - l0, n_right=r1 - r0,
-            n_dev=int(mesh.devices.size))
+            n_dev=int(mesh.devices.size), limit_bytes=limit)
         if est > DEVICE_FRACTION * limit:
             return skip("refine_memory", f"about {est / 1e9:.0f} GB per card for {int(n_points)} points on {n_k} k "
                         f"({limit / 1e9:.0f} GB available)", f"at most {DEVICE_FRACTION:.0%} of a card",
@@ -399,65 +433,74 @@ def preflight(args, wfn, deck, windows) -> None:
     coulomb_table(deck, wfn, np.zeros((1, 3)), np.zeros((1, 3), dtype=np.int32))
 
 
-def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, mesh, log, accept_cap=False):
-    """``kmeans_cli --refine coulomb``: the orbit-closed selection moved downhill in J (module docstring).
+@dataclass
+class RefineContext:
+    """Shared host tables, wavefunction reader, and per-q-set probe cache across starts and growth rounds."""
+    Rinv: np.ndarray
+    tau: np.ndarray
+    kpts: np.ndarray
+    k_node_dev: float
+    left_rel: tuple[int, int]
+    right_rel: tuple[int, int]
+    n_occ_rel: int
+    psi: np.ndarray | None
+    read_psi_G: object
+    miller: np.ndarray
+    live: np.ndarray
+    kq_all: np.ndarray
+    q_all: np.ndarray
+    probe_miller_all: np.ndarray
+    avec: np.ndarray
+    sym_group: tuple | None
+    energies: np.ndarray | None
+    k_hint: tuple | None
+    fine: tuple[int, int, int]
+    by_q_key: dict = field(default_factory=dict)
 
-    Parameters
-    ----------
-    args : the selector's namespace (``density_mode``, ``seed``, ``refine_iterations``, ``refine_probes``).
-    wfn, sym : the loader and its ``SymMaps``.
-    rows : ``(N, 3) int64`` the selection, closed under ``group``, on ``fft_grid``.
-    group : ``(Rinv (n_sym, 3, 3) int, tau (n_sym, 3))`` the decorated atomic group of the selection
-        (``u' = Rinv u + tau``), or ``(None, None)`` for a literal set (identity only).
-    windows : ``((l0, l1), (r0, r1))`` 0-based half-open band windows (the selection's prune windows).
-    deck : the GW deck (:func:`coulomb_table`).  mesh : the run's ``('x', 'y')`` mesh.  log : rank-0 logger.
-    accept_cap : keep the last iterate when the iteration cap comes first (``--refine auto``).
+    def release(self) -> None:
+        """Drop cached problem couplings and host wavefunction references."""
+        self.by_q_key.clear()
+        self.psi = None
+        self.read_psi_G = None
 
-    Returns ``SimpleNamespace(rows (N, 3) int64, lattice (M1, M2, M3), receipt dict)``; ``rows`` keep the input
-    order and N.  Refuses (B_DESIGN section 8): ``refine_density_mode``, ``refine_wfn_kgrid``,
-    ``refine_occupations``, ``refine_coulomb_settings``, ``centroid_orbit_closure`` (input not closed under
-    ``group``; or the result not closed under the wavefunction's operations when the input was),
-    ``refine_point_count``, ``refine_not_converged``.
+
+def prepare_refine_context(args, wfn, sym, fft_grid, *, group, windows, deck, mesh, log) -> RefineContext:
+    """Build a reusable :class:`RefineContext` shared across all ``n_starts`` and ``grow_to_tolerance`` rounds.
+
+    Loads ``psi(G)`` once with a stable ``read_psi_G`` function identity so every 1-slot cache in
+    ``refine_objective`` and ``refine_probes`` hits across repeated :func:`refine_selection` calls.
     """
-    import time
-    from types import SimpleNamespace
-
     from common.gvec_fft_box import box_cells_to_miller, refuse_nyquist_slots, refuse_residue_overflow
-    from symmetry_maps import CLOSURE_TOL_DEFAULT, fine_lattice, verify_centroid_orbit_closure
+    from symmetry_maps import fine_lattice
 
-    from .refine_descent import refine_points
-    from .refine_objective import RefineProblem, value_and_grad
-    from .refine_probes import draw_probes, project_probes
-
-    t0 = time.perf_counter()
     preflight(args, wfn, deck, windows)
     Rinv, tau = group
     if Rinv is None:
         Rinv, tau = np.eye(3, dtype=np.int64)[None], np.zeros((1, 3))
+    else:
+        Rinv = np.asarray(Rinv, dtype=np.int64)
     tau = exact_translations(tau)
     kgrid = tuple(int(v) for v in np.asarray(wfn.kgrid).reshape(-1)[:3])
     shift = np.asarray(wfn.shift, dtype=np.float64).reshape(-1)[:3]
-    kpts = grid_kpoints(wfn.kvecs(k="full_bz"), kgrid, shift)
+    kvecs_full = np.asarray(wfn.kvecs(k="full_bz"), dtype=np.float64)
+    kpts = grid_kpoints(kvecs_full, kgrid, shift)
+    k_node_dev = float(np.max(np.abs(kvecs_full - kpts)))
     n_occ = occupied_count(wfn.occs)
     (l0, l1), (r0, r1) = windows
     h0, h1 = min(l0, r0), max(l1, r1)
 
     # psi(G) of the window hull for every full-zone k, host-resident once (read behind io_callback)
     psi = np.asarray(wfn.load_process_local(bands=(h0, h1), k="full_bz"))         # (n_k, n_band, n_s, n_G)
+
+    def _read_psi_k(k):
+        return psi[int(k)]
+
     cells = np.asarray(wfn.box_index(k="full_bz"))
     refuse_nyquist_slots(cells, fft_grid, "kmeans_cli --refine coulomb")
     miller, live = box_cells_to_miller(cells, fft_grid)
 
-    # q: one per star (service-certified operations) or all; v_q(G) of the GW run on the box sphere
     kq_all, q_all = _pair_q_table(kpts, kgrid, shift)
-    qs, weights, use_ibz = q_stars(sym, rows, fft_grid)
-    probe_miller = _probe_sphere(fft_grid)
-    v = coulomb_table(deck, wfn, q_all[qs], probe_miller)
-    keep = np.any(v > 0.0, axis=0)
-    probe_miller, v = probe_miller[keep], v[:, keep]
-    n_probe = int(args.refine_probes)
-    xi = draw_probes(np.sqrt(v), n_random=n_probe - N_DETERMINISTIC_PROBES, n_det=N_DETERMINISTIC_PROBES,
-                     seed=int(args.seed))
+    probe_miller_all = _probe_sphere(fft_grid)
     avec = np.asarray(wfn.avec, dtype=np.float64) * float(wfn.alat)                  # bohr, rows = a_i
     sym_group = None
     if len(Rinv) > 1:
@@ -470,26 +513,103 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
         irr_k = np.asarray(sym.irr_idx_k, dtype=np.int64)
         if el_np.ndim == 3 and el_np.shape[0] >= 1 and el_np.shape[2] >= h1:
             energies = np.ascontiguousarray(el_np[0, irr_k, h0:h1])
-    problem = RefineProblem(
-        read_psi_G=lambda k: psi[int(k)], miller=miller, live=live, kpts=kpts, kq=kq_all[qs],
-        couplings=None, q_weight=weights, left=(l0 - h0, l1 - h0), right=(r0 - h0, r1 - h0), n_occ=n_occ - h0,
-        ridge_rel=RIDGE_REL, sym_group=sym_group, energies=energies)
-    t_probe = time.perf_counter()
-    couplings = project_probes(problem, q_all[qs], probe_miller, xi, fft_grid=fft_grid, mesh=mesh)
-    problem = problem._replace(couplings=couplings)
-    t_probe = time.perf_counter() - t_probe
-
-    # descent on the fine invariant lattice, a multiple of the FFT box on every axis; every evaluation at lattice rows
+    irr_idx_k = getattr(sym, "irr_idx_k", None)
+    sym_idx_k = getattr(sym, "sym_idx_k", None)
+    k_hint = (
+        (np.asarray(irr_idx_k, dtype=np.int32), np.asarray(sym_idx_k, dtype=np.int32))
+        if irr_idx_k is not None and sym_idx_k is not None
+        else None
+    )
     fine = fine_lattice(fft_grid, Rinv, tau)
     refuse_residue_overflow(fft_grid, fine, "kmeans_cli --refine coulomb")              # int32 phase residues
+    return RefineContext(
+        Rinv=Rinv, tau=tau, kpts=kpts, k_node_dev=k_node_dev,
+        left_rel=(l0 - h0, l1 - h0), right_rel=(r0 - h0, r1 - h0), n_occ_rel=n_occ - h0,
+        psi=psi, read_psi_G=_read_psi_k, miller=miller, live=live,
+        kq_all=kq_all, q_all=q_all, probe_miller_all=probe_miller_all,
+        avec=avec, sym_group=sym_group, energies=energies, k_hint=k_hint, fine=fine,
+    )
+
+
+def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, mesh, log, accept_cap=False,
+                     context: RefineContext | None = None):
+    """``kmeans_cli --refine coulomb``: the orbit-closed selection moved downhill in J (module docstring).
+
+    Parameters
+    ----------
+    args : the selector's namespace (``density_mode``, ``seed``, ``refine_iterations``, ``refine_probes``).
+    wfn, sym : the loader and its ``SymMaps``.
+    rows : ``(N, 3) int64`` the selection, closed under ``group``, on ``fft_grid``.
+    group : ``(Rinv (n_sym, 3, 3) int, tau (n_sym, 3))`` the decorated atomic group of the selection
+        (``u' = Rinv u + tau``), or ``(None, None)`` for a literal set (identity only).
+    windows : ``((l0, l1), (r0, r1))`` 0-based half-open band windows (the selection's prune windows).
+    deck : the GW deck (:func:`coulomb_table`).  mesh : the run's ``('x', 'y')`` mesh.  log : rank-0 logger.
+    accept_cap : keep the last iterate when the iteration cap comes first (``--refine auto``).
+    context : optional :class:`RefineContext` built by :func:`prepare_refine_context` to share wavefunctions,
+        probe projections, and device caches across starts and growth rounds.
+
+    Returns ``SimpleNamespace(rows (N, 3) int64, lattice (M1, M2, M3), receipt dict)``; ``rows`` keep the input
+    order and N.  Refuses (B_DESIGN section 8): ``refine_density_mode``, ``refine_wfn_kgrid``,
+    ``refine_occupations``, ``refine_coulomb_settings``, ``centroid_orbit_closure`` (input not closed under
+    ``group``; or the result not closed under the wavefunction's operations when the input was),
+    ``refine_point_count``, ``refine_not_converged``.
+    """
+    import time
+    from types import SimpleNamespace
+
+    from symmetry_maps import CLOSURE_TOL_DEFAULT, verify_centroid_orbit_closure
+
+    from .refine_descent import refine_points
+    from .refine_objective import RefineProblem, value_and_grad
+    from .refine_probes import draw_probes, project_probes
+
+    t0 = time.perf_counter()
+    ctx = (prepare_refine_context(args, wfn, sym, fft_grid, group=group, windows=windows, deck=deck, mesh=mesh, log=log)
+           if context is None else context)
+    Rinv, tau, fine = ctx.Rinv, ctx.tau, ctx.fine
+    n_probe = int(args.refine_probes)
+
+    # q: one per star (service-certified operations) or all; v_q(G) of the GW run on the box sphere
+    qs, weights, use_ibz = q_stars(sym, rows, fft_grid)
+    q_key = (bool(use_ibz), tuple(int(x) for x in qs))
+    cached = ctx.by_q_key.get(q_key)
+    if cached is not None:
+        qs, weights, use_ibz, n_g, problem, _ = cached
+        t_probe = 0.0
+    else:
+        v = coulomb_table(deck, wfn, ctx.q_all[qs], ctx.probe_miller_all)
+        keep = np.any(v > 0.0, axis=0)
+        probe_miller, v = ctx.probe_miller_all[keep], v[:, keep]
+        n_g = int(len(probe_miller))
+        xi = draw_probes(np.sqrt(v), n_random=n_probe - N_DETERMINISTIC_PROBES, n_det=N_DETERMINISTIC_PROBES,
+                         seed=int(args.seed))
+        extra = {"k_hint": ctx.k_hint} if "k_hint" in RefineProblem._fields else {}
+        problem = RefineProblem(
+            read_psi_G=ctx.read_psi_G, miller=ctx.miller, live=ctx.live, kpts=ctx.kpts, kq=ctx.kq_all[qs],
+            couplings=None, q_weight=weights, left=ctx.left_rel, right=ctx.right_rel, n_occ=ctx.n_occ_rel,
+            ridge_rel=RIDGE_REL, sym_group=ctx.sym_group, energies=ctx.energies, **extra)
+        t_p0 = time.perf_counter()
+        couplings = project_probes(problem, ctx.q_all[qs], probe_miller, xi, fft_grid=fft_grid, mesh=mesh)
+        problem = problem._replace(couplings=couplings)
+        t_probe = time.perf_counter() - t_p0
+        ctx.by_q_key[q_key] = (qs, weights, use_ibz, n_g, problem, t_probe)
+
+    # descent on the fine invariant lattice, a multiple of the FFT box on every axis; every evaluation at lattice rows
     use_orbit_grad = len(Rinv) > 1
+    last_eval: dict[bytes, tuple[float, float]] = {}
 
     def objective(trial, lattice):
         out = value_and_grad(problem, trial, lattice, mesh=mesh, orbit_grad=use_orbit_grad)
+        key = np.ascontiguousarray(trial, dtype=np.int64).tobytes()
+        if key in last_eval:
+            last_eval.pop(key)
+        elif len(last_eval) >= 32:
+            last_eval.pop(next(iter(last_eval)))
+        last_eval[key] = (float(out.j_v), float(out.j_x))
         return out.value, out.grad
 
     t_desc = time.perf_counter()
-    res = refine_points(objective, rows, fft_grid, Rinv, tau, avec, fine_lattice=fine,
+    res = refine_points(objective, rows, fft_grid, Rinv, tau, ctx.avec, fine_lattice=fine,
                         max_iters=int(args.refine_iterations), stop=STOP_RULE, accept_cap=accept_cap)
     t_desc = time.perf_counter() - t_desc
     # every rank ran the host descent on the replicated J and gradient: one set, or a refusal (32-byte digests)
@@ -517,20 +637,25 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
                 "this is a bug of the refinement: report it; --refine none writes the selection")
     hist = res.history
     last = (hist[-1 - STOP_RULE[0]] - hist[-1]) / hist[-1 - STOP_RULE[0]] if len(hist) > STOP_RULE[0] else 0.0
-    final = value_and_grad(problem, res.rows, res.lattice, mesh=mesh)       # J_v and J_x of the rows written
-    receipt = dict(j_start=res.value_start, j_end=res.value, j_v_end=float(final.j_v), j_x_end=float(final.j_x),
+    hit = last_eval.get(np.ascontiguousarray(res.rows, dtype=np.int64).tobytes())
+    if hit is not None:
+        j_v_end, j_x_end = hit
+    else:
+        final = value_and_grad(problem, res.rows, res.lattice, mesh=mesh, orbit_grad=use_orbit_grad)
+        j_v_end, j_x_end = float(final.j_v), float(final.j_x)
+    receipt = dict(j_start=res.value_start, j_end=res.value, j_v_end=j_v_end, j_x_end=j_x_end,
                    evals=res.n_evals, iterates=len(hist) - 1,
                    last_decrease=float(last), stop=res.stop, probes=(n_probe - N_DETERMINISTIC_PROBES, N_DETERMINISTIC_PROBES),
-                   q_eval=len(qs), n_q=len(q_all), use_ibz=use_ibz, seed=int(args.seed), sys_dim=int(deck["sys_dim"]),
-                   n_g=int(len(probe_miller)), lattice=tuple(res.lattice), closed_wfn_ops=bool(verdict[1].closed),
+                   q_eval=len(qs), n_q=len(ctx.q_all), use_ibz=use_ibz, seed=int(args.seed), sys_dim=int(deck["sys_dim"]),
+                   n_g=n_g, lattice=tuple(res.lattice), closed_wfn_ops=bool(verdict[1].closed),
                    n_wfn_ops=n_tran, n_set_ops=int(len(Rinv)), seconds=time.perf_counter() - t0,
                    seconds_probes=t_probe, seconds_descent=t_desc,
-                   k_node_dev=float(np.max(np.abs(np.asarray(wfn.kvecs(k="full_bz")) - kpts))))
+                   k_node_dev=ctx.k_node_dev)
     log.info(f"  [refine] J {res.value_start:.6e} -> {res.value:.6e} in {res.n_evals} evaluations "
              f"({len(hist) - 1} iterates, stopped by: {res.stop}; last {STOP_RULE[0]}-iterate decrease {last:.3g}, "
              f"rule < {STOP_RULE[1]:g}); "
-             f"probes {n_probe - N_DETERMINISTIC_PROBES}+{N_DETERMINISTIC_PROBES} on {len(probe_miller)} G, "
-             f"q {len(qs)}/{len(q_all)} ({'stars of the certified operations' if use_ibz else 'full grid'}), "
+             f"probes {n_probe - N_DETERMINISTIC_PROBES}+{N_DETERMINISTIC_PROBES} on {n_g} G, "
+             f"q {len(qs)}/{len(ctx.q_all)} ({'stars of the certified operations' if use_ibz else 'full grid'}), "
              f"sys_dim {int(deck['sys_dim'])}; lattice {res.lattice}; closed under the {n_tran} wavefunction "
              f"operations: {verdict[1].closed}; {receipt['seconds']:.1f} s (probes {t_probe:.1f} s, "
              f"descent {t_desc:.1f} s); stored k off the grid nodes by at most {receipt['k_node_dev']:.2e}")

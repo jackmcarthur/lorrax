@@ -19,6 +19,7 @@ algorithm needs live in :mod:`centroid.distribution`, not here.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from functools import lru_cache, partial
 
 import numpy as np
@@ -49,6 +50,10 @@ KMEANS_VERSION = "kmeans-isdf-v4"   # v4: orbit Lloyd sums over grid orbits
 # PBC distance: lattice-aware min-image offset table
 # ─────────────────────────────────────────────────────────────────────────
 
+_MIN_IMAGE_OFFSETS_CACHE: dict[tuple[bytes, int], np.ndarray] = {}
+_MIN_IMAGE_OFFSETS_CACHE_MAX = 64
+
+
 def build_min_image_offsets(metric_tensor, search_radius: int = 1) -> np.ndarray:
     """Complete offset table for the closest image of a centred displacement.
 
@@ -66,14 +71,22 @@ def build_min_image_offsets(metric_tensor, search_radius: int = 1) -> np.ndarray
     inequality over the cube, unlike sampling displacements on a mesh.
     """
     import itertools as _it
-    G = np.asarray(metric_tensor, dtype=np.float64)
+    G = np.ascontiguousarray(metric_tensor, dtype=np.float64)
+    R = int(search_radius)
+    cache_key = None
+    if G.shape == (3, 3) and R >= 0:
+        cache_key = (G.tobytes(), R)
+        hit = _MIN_IMAGE_OFFSETS_CACHE.get(cache_key)
+        if hit is not None:
+            _MIN_IMAGE_OFFSETS_CACHE[cache_key] = _MIN_IMAGE_OFFSETS_CACHE.pop(cache_key)
+            return hit.copy()
+
     if (G.shape != (3, 3) or not np.all(np.isfinite(G))
             or not np.allclose(G, G.T, rtol=1e-12, atol=0.0)):
         raise ValueError("min-image metric must be a finite symmetric 3x3 matrix")
     G = (G + G.T) / 2
     if np.linalg.eigvalsh(G)[0] <= 0:
         raise ValueError("min-image metric must be positive definite")
-    R = int(search_radius)
     if R < 0:
         raise ValueError("search_radius must be nonnegative")
 
@@ -132,8 +145,15 @@ def build_min_image_offsets(metric_tensor, search_radius: int = 1) -> np.ndarray
         if np.any(min_difference >= 0):
             keep[i] = False
     kept = candidates[keep].astype(np.int32)
-    return np.concatenate((np.zeros((1, 3), dtype=np.int32),
-                           kept[np.any(kept != 0, axis=1)]), axis=0)
+    result = np.concatenate((np.zeros((1, 3), dtype=np.int32),
+                             kept[np.any(kept != 0, axis=1)]), axis=0)
+    if cache_key is not None:
+        cached = result.copy()
+        cached.flags.writeable = False
+        _MIN_IMAGE_OFFSETS_CACHE[cache_key] = cached
+        while len(_MIN_IMAGE_OFFSETS_CACHE) > _MIN_IMAGE_OFFSETS_CACHE_MAX:
+            _MIN_IMAGE_OFFSETS_CACHE.pop(next(iter(_MIN_IMAGE_OFFSETS_CACHE)))
+    return result
 
 
 def _quadform_G(dx, dy, dz, g00, g01, g02, g11, g12, g22):
@@ -671,6 +691,10 @@ def _orbit_lloyd_step(positions, reps, rho, metric, offsets,
 # Full Lloyd loop — iterates to convergence on device
 # ─────────────────────────────────────────────────────────────────────────
 
+_LLOYD_LOOP_CACHE: dict = {}
+_LLOYD_LOOP_CACHE_MAX = 16
+
+
 def make_lloyd_loop(
     mesh,
     n_c: int,
@@ -698,13 +722,40 @@ def make_lloyd_loop(
     member of a point orbit has the same orbit distances and the same
     rep-frame displacement, so the accumulators are unchanged.
     """
-    offsets = static_offsets(offsets)
-    tol_sq = jnp.float64(tolerance) ** 2
+    n_c = int(n_c)
+    max_steps = int(max_steps)
+    tol_f = float(tolerance)
+    c_block = int(c_block)
+    offsets_t = offsets if isinstance(offsets, tuple) else static_offsets(offsets)
+    axis_key = (mesh_axis,) if isinstance(mesh_axis, str) else tuple(mesh_axis)
     orbit_aware = R is not None
     if orbit_aware:
-        R = jnp.asarray(R, dtype=jnp.int32)
-        Rinv = jnp.asarray(Rinv, dtype=jnp.int32)
-        tau = jnp.asarray(tau, dtype=jnp.float64)
+        if Rinv is None or tau is None:
+            raise ValueError("orbit mode requires all of (R, Rinv, tau)")
+        R_np = np.ascontiguousarray(R, dtype=np.int32)
+        Rinv_np = np.ascontiguousarray(Rinv, dtype=np.int32)
+        tau_np = np.ascontiguousarray(tau, dtype=np.float64)
+        sym_key = (
+            R_np.shape, R_np.tobytes(),
+            Rinv_np.shape, Rinv_np.tobytes(),
+            tau_np.shape, tau_np.tobytes(),
+        )
+    else:
+        sym_key = None
+
+    cache_key = (mesh, n_c, max_steps, tol_f, offsets_t, c_block, axis_key, sym_key)
+    hit = _LLOYD_LOOP_CACHE.get(cache_key)
+    if hit is not None:
+        _LLOYD_LOOP_CACHE[cache_key] = _LLOYD_LOOP_CACHE.pop(cache_key)
+        return hit
+
+    tol_sq = jnp.float64(tol_f) ** 2
+    if orbit_aware:
+        R_arr = jnp.asarray(R_np, dtype=jnp.int32)
+        Rinv_arr = jnp.asarray(Rinv_np, dtype=jnp.int32)
+        tau_arr = jnp.asarray(tau_np, dtype=jnp.float64)
+    else:
+        R_arr = Rinv_arr = tau_arr = None
 
     def iterate(positions, centroids, rho, metric):
         def not_converged(state):
@@ -715,12 +766,12 @@ def make_lloyd_loop(
             c, step, _ = state
             if orbit_aware:
                 new_c, movement_sq = _orbit_lloyd_step(
-                    positions, c, rho, metric, offsets,
-                    R, Rinv, tau, n_c, c_block, mesh_axis,
+                    positions, c, rho, metric, offsets_t,
+                    R_arr, Rinv_arr, tau_arr, n_c, c_block, mesh_axis,
                 )
             else:
                 new_c, movement_sq = _lloyd_step(
-                    positions, c, rho, metric, offsets,
+                    positions, c, rho, metric, offsets_t,
                     n_c, c_block, mesh_axis,
                 )
             return new_c, step + 1, jnp.max(movement_sq)
@@ -730,8 +781,12 @@ def make_lloyd_loop(
             (centroids, jnp.int32(0), jnp.float64(jnp.inf)),
         )
 
-    return dist.grid_parallel_loop(
+    run = dist.grid_parallel_loop(
         mesh, iterate, grid_axis=mesh_axis, who="make_lloyd_loop")
+    _LLOYD_LOOP_CACHE[cache_key] = run
+    while len(_LLOYD_LOOP_CACHE) > _LLOYD_LOOP_CACHE_MAX:
+        _LLOYD_LOOP_CACHE.pop(next(iter(_LLOYD_LOOP_CACHE)))
+    return run
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -879,6 +934,152 @@ def _weighted_random_indices(rho_flat, key, *, n_c):
         key, rho_flat.shape[0], shape=(n_c,), p=probability, replace=False)
 
 
+@dataclass
+class PreparedKMeansGrid:
+    """Reusable device-resident grid, metric, and symmetry tables for k-means.
+
+    Created once via :func:`prepare_kmeans_grid` and passed to repeated
+    :func:`weighted_kmeans_jax` calls (multi-start seeds, growth rounds) so
+    the FFT grid and orbit-reduced points are uploaded once instead of per
+    call.  Call :meth:`release` once done to free all owned device buffers.
+    """
+    offsets: tuple[tuple[int, int, int], ...]
+    metric_tensor: jax.Array
+    reduced: tuple[np.ndarray, np.ndarray] | None
+    use_orbit_init: bool
+    need_full_grid: bool
+    positions: jax.Array | None
+    rho_flat: jax.Array | None
+    grid: object
+    lloyd_positions: jax.Array
+    lloyd_rho: jax.Array
+    lloyd_grid: object
+    init_positions: jax.Array
+    init_rho: jax.Array
+    init_grid: object
+    n_grid_logical: int
+    n_grid_padded: int
+    orbit_aware: bool
+    shape: tuple[int, int, int]
+    R_np: np.ndarray | None = None
+    Rinv_np: np.ndarray | None = None
+    tau_np: np.ndarray | None = None
+    Rinv_dev: jax.Array | None = None
+    tau_dev: jax.Array | None = None
+
+    def release(self) -> None:
+        """Delete all owned device buffers cleanly (idempotent)."""
+        seen: set[int] = set()
+        for attr in (
+            "positions", "rho_flat",
+            "lloyd_positions", "lloyd_rho",
+            "init_positions", "init_rho",
+            "metric_tensor", "Rinv_dev", "tau_dev",
+        ):
+            arr = getattr(self, attr, None)
+            if isinstance(arr, jax.Array) and id(arr) not in seen:
+                seen.add(id(arr))
+                if not arr.is_deleted():
+                    arr.delete()
+
+
+def prepare_kmeans_grid(
+    avec,
+    rho,
+    *,
+    mesh,
+    mesh_axis: str | tuple[str, ...] = 'x',
+    init_method: str = 'kpp',
+    R=None,
+    Rinv=None,
+    tau=None,
+    return_labels: bool = True,
+    orbit_init: bool | None = None,
+) -> PreparedKMeansGrid:
+    """Precompute and upload reusable device grid and symmetry state for k-means."""
+    if init_method not in ('kpp', 'random'):
+        raise ValueError(f"init_method must be 'kpp' or 'random', got {init_method!r}")
+    orbit_aware = R is not None
+    if orbit_aware and (Rinv is None or tau is None):
+        raise ValueError("orbit mode requires all of (R, Rinv, tau)")
+
+    avec_np = np.asarray(avec, dtype=np.float64)
+    metric_np = avec_np @ avec_np.T
+    offsets = static_offsets(build_min_image_offsets(metric_np))
+    metric_tensor = dist.place(jnp.asarray(metric_np, dtype=jnp.float64), mesh)
+
+    if orbit_aware:
+        R_np = np.ascontiguousarray(R, dtype=np.int32)
+        Rinv_np = np.ascontiguousarray(Rinv, dtype=np.int32)
+        tau_np = np.ascontiguousarray(tau, dtype=np.float64)
+        Rinv_dev = dist.place(Rinv_np, mesh)
+        tau_dev = dist.place(tau_np, mesh)
+        log.debug(f"PBC min-image offsets: {len(offsets)} (1 ⇒ orthorhombic); "
+                  f"orbit mode: on (n_sym={int(R_np.shape[0])})")
+    else:
+        R_np = Rinv_np = tau_np = Rinv_dev = tau_dev = None
+        log.debug(f"PBC min-image offsets: {len(offsets)} (1 ⇒ orthorhombic); "
+                  "orbit mode: off")
+
+    shape = tuple(int(n) for n in rho.shape)
+    # Orbit mode: reduce to one grid point per spatial orbit BEFORE k-means++
+    # on production grids (>65,536 points, or when orbit_init=True) as well as
+    # always in Lloyd.  Small regression grids (<=65,536 points, e.g. hsuite)
+    # preserve exact full-grid PRNG draw ordering while Lloyd still uses the
+    # orbit-reduced representatives.
+    reduced = (grid_orbit_representatives(rho, Rinv_np, tau_np, R=R_np)
+               if orbit_aware else None)
+    use_orbit_init = (reduced is not None) and (
+        bool(orbit_init) if orbit_init is not None else int(rho.size) > 65536
+    )
+    need_full_grid = (not use_orbit_init) or (init_method != 'kpp') or return_labels
+    if need_full_grid:
+        positions, rho_flat, grid = dist.place_grid(rho, mesh, mesh_axis)
+        n_grid_logical, n_grid_padded = grid.logical, grid.carrier
+    else:
+        positions = rho_flat = grid = None
+        n_grid_logical = int(rho.size)
+        n_grid_padded = n_grid_logical
+
+    if reduced is not None:
+        lloyd_positions, lloyd_rho, lloyd_grid = dist.place_points(
+            reduced[0], reduced[1], shape, mesh, mesh_axis)
+        log.debug(f"Orbit-reduced grid: {reduced[0].size} grid-orbit "
+                  f"representatives of {n_grid_logical} points")
+    else:
+        lloyd_positions, lloyd_rho, lloyd_grid = positions, rho_flat, grid
+
+    init_positions, init_rho, init_grid = (
+        (lloyd_positions, lloyd_rho, lloyd_grid) if use_orbit_init
+        else (positions, rho_flat, grid)
+    )
+    return PreparedKMeansGrid(
+        offsets=offsets,
+        metric_tensor=metric_tensor,
+        reduced=reduced,
+        use_orbit_init=use_orbit_init,
+        need_full_grid=need_full_grid,
+        positions=positions,
+        rho_flat=rho_flat,
+        grid=grid,
+        lloyd_positions=lloyd_positions,
+        lloyd_rho=lloyd_rho,
+        lloyd_grid=lloyd_grid,
+        init_positions=init_positions,
+        init_rho=init_rho,
+        init_grid=init_grid,
+        n_grid_logical=n_grid_logical,
+        n_grid_padded=n_grid_padded,
+        orbit_aware=orbit_aware,
+        shape=shape,
+        R_np=R_np,
+        Rinv_np=Rinv_np,
+        tau_np=tau_np,
+        Rinv_dev=Rinv_dev,
+        tau_dev=tau_dev,
+    )
+
+
 def weighted_kmeans_jax(
     avec,
     rho,
@@ -895,6 +1096,7 @@ def weighted_kmeans_jax(
     tau=None,
     return_labels: bool = True,
     orbit_init: bool | None = None,
+    prepared: PreparedKMeansGrid | None = None,
 ):
     """Density-weighted PBC k-means over the real-space FFT grid.
 
@@ -912,6 +1114,10 @@ def weighted_kmeans_jax(
     symmetry image, so the final set is closed under the point group.
     Pass the table from ``orbit_syms.real_space_action_tables(wfn, sym)``.
 
+    When ``prepared`` (from :func:`prepare_kmeans_grid`) is supplied, its
+    pre-placed device arrays are reused without uploading or deleting them
+    (the caller is responsible for calling ``prepared.release()`` once done).
+
     Returns:
         labels  : cluster assignment for each grid point, or ``None`` when
             ``return_labels=False`` skips the final nearest-centroid pass.
@@ -925,124 +1131,109 @@ def weighted_kmeans_jax(
     """
     if init_method not in ('kpp', 'random'):
         raise ValueError(f"init_method must be 'kpp' or 'random', got {init_method!r}")
-    orbit_aware = R is not None
-    if orbit_aware and (Rinv is None or tau is None):
-        raise ValueError("orbit mode requires all of (R, Rinv, tau)")
 
-    avec_np = np.asarray(avec, dtype=np.float64)
-    metric_np = avec_np @ avec_np.T
-    offsets = static_offsets(build_min_image_offsets(metric_np))
-    metric_tensor = jnp.asarray(metric_np, dtype=jnp.float64)
-    log.debug(f"PBC min-image offsets: {len(offsets)} (1 ⇒ orthorhombic); "
-              f"orbit mode: {'on (n_sym=' + str(int(R.shape[0])) + ')' if orbit_aware else 'off'}")
-
-    Nx, Ny, Nz = rho.shape
-    metric_tensor = dist.place(metric_tensor, mesh)
-
-    # Orbit mode: reduce to one grid point per spatial orbit BEFORE k-means++
-    # on production grids (>65,536 points, or when orbit_init=True) as well as
-    # always in Lloyd.  Small regression grids (<=65,536 points, e.g. hsuite)
-    # preserve exact full-grid PRNG draw ordering while Lloyd still uses the
-    # orbit-reduced representatives.
-    reduced = (grid_orbit_representatives(rho, Rinv, tau, R=R) if orbit_aware
-               else None)
-    use_orbit_init = (reduced is not None) and (
-        bool(orbit_init) if orbit_init is not None else int(rho.size) > 65536
-    )
-    need_full_grid = (not use_orbit_init) or (init_method != 'kpp') or return_labels
-    if need_full_grid:
-        positions, rho_flat, grid = dist.place_grid(rho, mesh, mesh_axis)
-        n_grid_logical, n_grid_padded = grid.logical, grid.carrier
-    else:
-        positions = rho_flat = None
-        n_grid_logical = int(rho.size)
-        n_grid_padded = n_grid_logical
-
-    if reduced is not None:
-        lloyd_positions, lloyd_rho, lloyd_grid = dist.place_points(
-            reduced[0], reduced[1], rho.shape, mesh, mesh_axis)
-        log.debug(f"Orbit-reduced grid: {reduced[0].size} grid-orbit "
-                  f"representatives of {n_grid_logical} points")
-    else:
-        lloyd_positions, lloyd_rho, lloyd_grid = positions, rho_flat, grid
-
-    init_positions, init_rho, init_grid = (
-        (lloyd_positions, lloyd_rho, lloyd_grid) if use_orbit_init
-        else (positions, rho_flat, grid)
-    )
-
-    log.debug(f"Grid: {Nx}×{Ny}×{Nz} = {n_grid_logical} points; N_c = {N_c}")
-
-    with timing.section("init"):
-        if init_method == 'kpp':
-            centroids = kmeans_pp_init(
-                init_positions, init_rho, metric_tensor, N_c,
-                jax.random.PRNGKey(seed), offsets=offsets,
-                Rinv=Rinv if orbit_aware else None,
-                tau=tau if orbit_aware else None,
-                n_logical=init_grid.logical,
-                mesh=mesh, mesh_axis=mesh_axis,
-            )
-        else:
-            idx = _weighted_random_indices(
-                rho_flat, jax.random.PRNGKey(seed), n_c=N_c)
-            centroids = dist.grid_points(positions, idx, mesh, mesh_axis)
-        centroids.block_until_ready()
-
-    if need_full_grid and n_grid_padded != n_grid_logical:
-        log.debug(
-            "K-means grid mesh padding: "
-            f"{n_grid_logical} -> {n_grid_padded} points "
-            f"(divisor {grid.divisor}); tail weights are zero"
+    owns_prepared = prepared is None
+    if owns_prepared:
+        prepared = prepare_kmeans_grid(
+            avec, rho, mesh=mesh, mesh_axis=mesh_axis,
+            init_method=init_method, R=R, Rinv=Rinv, tau=tau,
+            return_labels=return_labels, orbit_init=orbit_init,
         )
-    centroids = dist.place(centroids, mesh)
 
-    lloyd = make_lloyd_loop(
-        mesh, N_c, max_steps, tolerance, offsets,
-        R=R, Rinv=Rinv, tau=tau,
-        c_block=_pick_c_block(N_c), mesh_axis=mesh_axis,
-    )
-    with timing.section("lloyd"):
-        centroids, steps, max_mv_sq = lloyd(
-            lloyd_positions, centroids, lloyd_rho, metric_tensor,
+    temp_full_arrays: tuple[jax.Array, jax.Array] | None = None
+    try:
+        offsets = prepared.offsets
+        metric_tensor = prepared.metric_tensor
+        orbit_aware = prepared.orbit_aware
+        reduced = prepared.reduced
+        Nx, Ny, Nz = prepared.shape
+        positions, rho_flat, grid = prepared.positions, prepared.rho_flat, prepared.grid
+        lloyd_positions, lloyd_rho = prepared.lloyd_positions, prepared.lloyd_rho
+        init_positions, init_rho, init_grid = (
+            prepared.init_positions, prepared.init_rho, prepared.init_grid
         )
-        centroids.block_until_ready()
-    if reduced is not None:
-        lloyd_positions.delete()
-        lloyd_rho.delete()
-    steps = int(steps)
-    log.info(f"Lloyd: {steps} steps, max movement = "
-             f"{float(jnp.sqrt(max_mv_sq)):.6f}")
+        n_grid_logical, n_grid_padded = (
+            prepared.n_grid_logical, prepared.n_grid_padded
+        )
+        need_full_now = (init_method != 'kpp') or return_labels
+        if need_full_now and positions is None:
+            positions, rho_flat, grid = dist.place_grid(rho, mesh, mesh_axis)
+            n_grid_logical, n_grid_padded = grid.logical, grid.carrier
+            temp_full_arrays = (positions, rho_flat)
 
-    labels = None
-    if return_labels:
-        with timing.section("assign_labels"):
-            if orbit_aware:
-                labels, _ = _assign_labels_orbit_nearest(
-                    positions, centroids, metric_tensor, N_c,
-                    c_block=_pick_c_block(N_c), offsets=offsets,
-                    Rinv=Rinv, tau=tau,
+        log.debug(f"Grid: {Nx}×{Ny}×{Nz} = {n_grid_logical} points; N_c = {N_c}")
+
+        with timing.section("init"):
+            if init_method == 'kpp':
+                centroids = kmeans_pp_init(
+                    init_positions, init_rho, metric_tensor, N_c,
+                    jax.random.PRNGKey(seed), offsets=offsets,
+                    Rinv=prepared.Rinv_dev if orbit_aware else None,
+                    tau=prepared.tau_dev if orbit_aware else None,
+                    n_logical=init_grid.logical,
+                    mesh=mesh, mesh_axis=mesh_axis,
                 )
             else:
-                labels = assign_labels_chunked(
-                    positions, centroids, metric_tensor, N_c,
-                    c_block=_pick_c_block(N_c), offsets=offsets,
-                )
-            if n_grid_padded != n_grid_logical:
-                # Preserve the sharding-compatible padded shape, but make the
-                # non-grid tail impossible to mistake for a physical cluster
-                # assignment in any downstream inspection or pruning path.
-                labels = labels.at[n_grid_logical:].set(-1)
-            labels.block_until_ready()
+                idx = _weighted_random_indices(
+                    rho_flat, jax.random.PRNGKey(seed), n_c=N_c)
+                centroids = dist.grid_points(positions, idx, mesh, mesh_axis)
+            centroids.block_until_ready()
 
-    max_mv_sq_host = float(max_mv_sq)
-    # These placed arrays are the completed Lloyd working set.  They are
-    # not returned and dist.place created independent device buffers, so
-    # release them before the caller begins centroid snapping/pruning.
-    for work_array in (positions, rho_flat, metric_tensor):
-        if work_array is not None:
-            work_array.delete()
-    return labels, centroids, steps, max_mv_sq_host
+        if (positions is not None) and n_grid_padded != n_grid_logical:
+            log.debug(
+                "K-means grid mesh padding: "
+                f"{n_grid_logical} -> {n_grid_padded} points "
+                f"(divisor {grid.divisor}); tail weights are zero"
+            )
+        centroids = dist.place(centroids, mesh)
+
+        lloyd = make_lloyd_loop(
+            mesh, N_c, max_steps, tolerance, offsets,
+            R=prepared.R_np, Rinv=prepared.Rinv_np, tau=prepared.tau_np,
+            c_block=_pick_c_block(N_c), mesh_axis=mesh_axis,
+        )
+        with timing.section("lloyd"):
+            centroids, steps, max_mv_sq = lloyd(
+                lloyd_positions, centroids, lloyd_rho, metric_tensor,
+            )
+            centroids.block_until_ready()
+        if owns_prepared and reduced is not None:
+            lloyd_positions.delete()
+            lloyd_rho.delete()
+        steps = int(steps)
+        log.info(f"Lloyd: {steps} steps, max movement = "
+                 f"{float(jnp.sqrt(max_mv_sq)):.6f}")
+
+        labels = None
+        if return_labels:
+            with timing.section("assign_labels"):
+                if orbit_aware:
+                    labels, _ = _assign_labels_orbit_nearest(
+                        positions, centroids, metric_tensor, N_c,
+                        c_block=_pick_c_block(N_c), offsets=offsets,
+                        Rinv=prepared.Rinv_dev, tau=prepared.tau_dev,
+                    )
+                else:
+                    labels = assign_labels_chunked(
+                        positions, centroids, metric_tensor, N_c,
+                        c_block=_pick_c_block(N_c), offsets=offsets,
+                    )
+                if n_grid_padded != n_grid_logical:
+                    # Preserve the sharding-compatible padded shape, but make the
+                    # non-grid tail impossible to mistake for a physical cluster
+                    # assignment in any downstream inspection or pruning path.
+                    labels = labels.at[n_grid_logical:].set(-1)
+                labels.block_until_ready()
+
+        max_mv_sq_host = float(max_mv_sq)
+        return labels, centroids, steps, max_mv_sq_host
+    finally:
+        if temp_full_arrays is not None:
+            for arr in temp_full_arrays:
+                if not arr.is_deleted():
+                    arr.delete()
+        if owns_prepared:
+            prepared.release()
 
 
 # ─────────────────────────────────────────────────────────────────────────

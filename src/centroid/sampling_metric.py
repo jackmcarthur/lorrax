@@ -79,6 +79,12 @@ def _accumulate_grid_pullback(accumulator, field, pullback, member_weight):
     return accumulator + member_weight * field.reshape(-1)[pullback]
 
 
+@jax.jit
+def _spin_trace(density):
+    """Return ``Re tr_sigma(density)`` for ``(K, ns, ns, nx, ny, nz)``."""
+    return jnp.real(jnp.trace(density, axis1=1, axis2=2))
+
+
 @partial(jax.jit, donate_argnums=(0,))
 def _accumulate_density_rows(row_fields, density, row_weights):
     """``A_g += sum_k W[k, g] tr_sigma D_k`` for one k chunk: the density of
@@ -90,9 +96,33 @@ def _accumulate_density_rows(row_fields, density, row_weights):
 
 
 @partial(jax.jit, donate_argnums=(0,))
+def _accumulate_scalar_density_rows(row_fields, rho_k, row_weights):
+    """``A_g += sum_k W[k, g] rho_k`` for one k chunk.
+
+    ``rho_k`` is ``(K, nx, ny, nz)`` float64, ``row_weights`` ``(K, n_rows)``,
+    ``row_fields`` ``(n_rows, nx*ny*nz)``.
+    """
+    return row_fields + jnp.einsum(
+        "kg,kr->gr", row_weights, rho_k.reshape(rho_k.shape[0], -1),
+        optimize=True)
+
+
+@partial(jax.jit, donate_argnums=(0,))
 def _accumulate_density_matrix(accumulator, part):
     """Add one band tile, reusing the old running density's buffer."""
     return accumulator + part
+
+
+def _add_to_slots(accumulators, slots, part):
+    """Accumulate ``part`` into each slot in ``slots`` without aliasing buffers."""
+    used = False
+    for slot in slots:
+        if accumulators[slot] is None:
+            accumulators[slot] = part if not used else jnp.copy(part)
+            used = True
+        else:
+            accumulators[slot] = _accumulate_density_matrix(
+                accumulators[slot], part)
 
 
 def _validated_range(band_range, nbands: int, name: str) -> tuple[int, int]:
@@ -240,6 +270,7 @@ def _metric_chunk_plan(
     ngkmax: int,
     n_grid: int,
     n_windows: int,
+    n_scalar_windows: int = 0,
 ) -> tuple[int, int, int]:
     """Return ``(k_chunk, band_chunk, budget_bytes)`` for the metric scan.
 
@@ -259,13 +290,15 @@ def _metric_chunk_plan(
     from runtime.tiles import TILE_BYTES
 
     c128 = np.dtype(np.complex128).itemsize
+    f64 = np.dtype(np.float64).itemsize
     budget = 2 * TILE_BYTES
     per_band = 2 * int(ns) * int(n_grid) * c128
     local_bands = max(1, (budget // 2) // per_band)
     band_chunk = int(min(int(n_bands), local_bands * int(n_band_shards)))
     local_chunk = -(-band_chunk // int(n_band_shards))
     per_k = (local_chunk * int(ns) * int(ngkmax) * c128
-             + 2 * int(n_windows) * int(ns) ** 2 * int(n_grid) * c128)
+             + 2 * int(n_windows) * int(ns) ** 2 * int(n_grid) * c128
+             + 2 * int(n_scalar_windows) * int(n_grid) * f64)
     if per_k > budget // 2:
         # One k runs: this route band-shards psi but does not spatially
         # shard the replicated D_k(r).
@@ -290,13 +323,20 @@ def build_feature_metric_diagonal(
     dist_mesh=None,
     verbose: bool = True,
     return_densities: bool = False,
+    density_windows: tuple[tuple[int, int], tuple[int, int]] | None = None,
 ):
     """Build the q=0 feature-Gram diagonal on the WFN FFT grid.
 
     With ``return_densities`` (charge mode only) the return value is
     ``(s, (rho_left, rho_right))``: the densities of the two band windows on
     the FFT grid, ``rho_W(r) = sum_k w_k tr_sigma D_Wk(r)``, from the same
-    sweep (the count rule's inputs, :mod:`centroid.count_rule`).
+    sweep (the count rule's inputs, :mod:`centroid.count_rule`).  When
+    ``density_windows=(d_left, d_right)`` is given alongside
+    ``return_densities=True``, ``s`` is built for
+    ``(band_range_left, band_range_right)`` while ``(rho_left, rho_right)``
+    are built for ``density_windows`` in one single WFN load sweep, one 3D
+    IFFT per disjoint band segment (scalar-only outside the metric windows),
+    and one symmetry pullback pass.
 
     The returned field is
 
@@ -338,12 +378,26 @@ def build_feature_metric_diagonal(
         raise ValueError(
             "gamma_mode='transverse' requires a two-component Pauli WFN; "
             f"got nspinor={int(wfn.nspinor)}")
+    if density_windows is not None and not return_densities:
+        raise ValueError("density_windows requires return_densities=True")
     if return_densities and mode != "charge":
         raise ValueError("return_densities is defined for gamma_mode='charge'")
     left_range = _validated_range(
         band_range_left, int(wfn.nbands), "band_range_left")
     right_range = _validated_range(
         band_range_right, int(wfn.nbands), "band_range_right")
+    if density_windows is not None:
+        if len(density_windows) != 2:
+            raise ValueError(
+                "density_windows must be a pair of (left, right) band ranges")
+        rho_left_range = _validated_range(
+            density_windows[0], int(wfn.nbands), "density_windows[0]")
+        rho_right_range = _validated_range(
+            density_windows[1], int(wfn.nbands), "density_windows[1]")
+    elif return_densities:
+        rho_left_range, rho_right_range = left_range, right_range
+    else:
+        rho_left_range = rho_right_range = None
 
     fft_grid = tuple(int(v) for v in wfn.fft_grid)
     n_grid = int(np.prod(fft_grid))
@@ -372,19 +426,46 @@ def build_feature_metric_diagonal(
         for row, weight in zip(*star_plan[int(parent)]):
             row_weights[i, row_slot[int(row)]] += float(weight)
 
-    windows = ((left_range,) if left_range == right_range
-               else (left_range, right_range))
-    union_lo = min(left_range[0], right_range[0])
-    union_hi = max(left_range[1], right_range[1])
+    metric_windows = ((left_range,) if left_range == right_range
+                      else (left_range, right_range))
+    rho_windows = (() if not return_densities else
+                   ((rho_left_range,) if rho_left_range == rho_right_range
+                    else (rho_left_range, rho_right_range)))
+    extra_rho_windows: list[tuple[int, int]] = []
+    rho_sources: list[tuple[str, int]] = []
+    for rw in rho_windows:
+        if rw in metric_windows:
+            rho_sources.append(("metric", metric_windows.index(rw)))
+        else:
+            rho_sources.append(("scalar", len(extra_rho_windows)))
+            extra_rho_windows.append(rw)
+    extra_rho_tuple = tuple(extra_rho_windows)
+
+    edges = sorted({b for w in (*metric_windows, *extra_rho_tuple) for b in w})
+    segments = []
+    for s0, s1 in zip(edges[:-1], edges[1:]):
+        m_slots = tuple(i for i, (a, b) in enumerate(metric_windows)
+                        if a <= s0 and s1 <= b)
+        s_slots = tuple(i for i, (a, b) in enumerate(extra_rho_tuple)
+                        if a <= s0 and s1 <= b)
+        if m_slots or s_slots:
+            segments.append((s0, s1, m_slots, s_slots))
+
+    union_lo = edges[0]
+    union_hi = edges[-1]
     k_chunk, band_chunk, budget = _metric_chunk_plan(
         n_parents=int(parents_used.size), n_bands=union_hi - union_lo,
         n_band_shards=int(mesh.devices.size), ns=ns,
-        ngkmax=int(wfn.ngkmax), n_grid=n_grid, n_windows=len(windows))
+        ngkmax=int(wfn.ngkmax), n_grid=n_grid,
+        n_windows=len(metric_windows),
+        n_scalar_windows=len(extra_rho_tuple))
     log.debug(
         f"  {mode} metric plan: {len(parents_used)} parent(s) in "
         f"chunks of {k_chunk}, bands [{union_lo},{union_hi}) in chunks "
         f"of {band_chunk} over {int(mesh.devices.size)} band shard(s); "
-        f"{len(windows)} density matrix window(s), "
+        f"{len(metric_windows)} density matrix window(s), "
+        f"{len(extra_rho_tuple)} extra scalar window(s), "
+        f"{len(segments)} disjoint segment(s), "
         f"{sym_rows.size} symmetry row(s); budget "
         f"{budget / 2**30:.2f} GiB/rank")
 
@@ -394,15 +475,20 @@ def build_feature_metric_diagonal(
         mode == "transverse", None).current_lift
     t0 = time.perf_counter()
     row_fields = jnp.zeros((sym_rows.size, n_grid), dtype=jnp.float64)
-    rho_rows = ([jnp.zeros((sym_rows.size, n_grid), dtype=jnp.float64)
-                 for _ in windows] if return_densities else [])
+    rho_rows = [jnp.zeros((sym_rows.size, n_grid), dtype=jnp.float64)
+                for _ in rho_windows]
     for c0 in range(0, parents_used.size, k_chunk):
         chunk = tuple(int(p) for p in parents_used[c0:c0 + k_chunk])
         k_spec = IBZRows(chunk)
         box_index = wfn.box_index(k=k_spec, cache=False)
-        density = [None] * len(windows)
+        metric_density = [None] * len(metric_windows)
+        scalar_density = [None] * len(extra_rho_tuple)
         for lo in range(union_lo, union_hi, band_chunk):
             hi = min(lo + band_chunk, union_hi)
+            active_segs = [seg for seg in segments
+                           if seg[0] < hi and seg[1] > lo]
+            if not active_segs:
+                continue
             bands = np.arange(lo, hi)
             with timing.section("metric.load"):
                 psi_g = wfn.load(bands=(lo, hi), k=k_spec,
@@ -410,31 +496,47 @@ def build_feature_metric_diagonal(
                                  bispinor=(mode == "transverse"),
                                  bispinor_lift=current_lift)
                 psi_g.block_until_ready()
-            for w, (w_lo, w_hi) in enumerate(windows):
-                unit = ((bands >= w_lo) & (bands < w_hi)).astype(np.float64)
+            for s0, s1, m_slots, s_slots in active_segs:
+                unit = ((bands >= s0) & (bands < s1)).astype(np.float64)
                 if not unit.any():
                     continue
+                need_matrix = bool(m_slots) and (ns > 1)
                 part = rho_from_wfns(
                     psi_g, np.broadcast_to(unit, (len(chunk), unit.size)),
                     np.ones(len(chunk)), mesh=mesh, box_index=box_index,
                     fft_grid=fft_grid, cell_volume=cell_volume,
-                    spin_degeneracy=1.0, return_spin_density_matrix=ns > 1,
+                    spin_degeneracy=1.0,
+                    return_spin_density_matrix=need_matrix,
                     per_k=True, memory_budget_bytes=budget)
-                if ns == 1:                      # the 1x1 matrix is rho_k
-                    part = part[:, None, None].astype(jnp.complex128)
-                density[w] = (part if density[w] is None
-                              else _accumulate_density_matrix(density[w], part))
-                # The first part is the running density itself. Drop only
+                if m_slots:
+                    part_mat = (part[:, None, None].astype(jnp.complex128)
+                                if ns == 1 else part)
+                    _add_to_slots(metric_density, m_slots, part_mat)
+                    if s_slots:
+                        scalar_part = (_spin_trace(part) if ns > 1 else part)
+                        _add_to_slots(scalar_density, s_slots, scalar_part)
+                        del scalar_part
+                    del part_mat
+                else:
+                    # Extra scalar-only window segment: rho_from_wfns returns
+                    # (K, nx, ny, nz) float64 directly (4x less HBM for ns=2).
+                    _add_to_slots(scalar_density, s_slots, part)
+                # The first part may be the running density itself. Drop only
                 # this Python reference, never delete its device buffer.
                 del part
             del psi_g
         chunk_weights = jnp.asarray(row_weights[c0:c0 + k_chunk])
-        for w in range(len(rho_rows)):
-            rho_rows[w] = _accumulate_density_rows(
-                rho_rows[w], density[w], chunk_weights)
+        for w, (kind, slot) in enumerate(rho_sources):
+            if kind == "metric":
+                rho_rows[w] = _accumulate_density_rows(
+                    rho_rows[w], metric_density[slot], chunk_weights)
+            else:
+                rho_rows[w] = _accumulate_scalar_density_rows(
+                    rho_rows[w], scalar_density[slot], chunk_weights)
         row_fields = _accumulate_metric_rows(
-            row_fields, density[0], density[-1], chunk_weights, mode=mode)
-        del density
+            row_fields, metric_density[0], metric_density[-1],
+            chunk_weights, mode=mode)
+        del metric_density, scalar_density
         if verbose:
             log.debug(
                 f"    [{mode} metric] {c0 + len(chunk)}/{len(parents_used)} "

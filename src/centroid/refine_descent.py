@@ -96,6 +96,9 @@ def refine_points(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_l
     u0 = rows0[rep_index] / m
     images = (np.einsum("sab,ob->soa", A, rows0[rep_index]) + t[:, None, :]) % m
     op = np.argmax(np.all(images[:, orbit_id, :] == rows0[None], axis=-1), axis=0)      # one operation rep -> row i
+    A_op = np.ascontiguousarray(A[op])                                                  # (N, 3, 3) int64
+    t_op = np.ascontiguousarray(t[op])                                                  # (N, 3) int64
+    Rinv_op = np.ascontiguousarray(Rinv[op], dtype=np.float64)                          # (N, 3, 3) float64
     basis = reduced_basis(projector, avec)
     active = np.any(basis != 0.0, axis=1)                                               # (n_orbit, 3) used columns
     sizes = np.bincount(orbit_id)
@@ -110,28 +113,39 @@ def refine_points(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_l
         t_full[active] = x
         reps = snap_representatives_to_lattice(u0 + np.einsum("oab,ob->oa", basis, t_full), fine, Rinv, tau,
                                                stabilizer=stabilizer)
-        new = (np.einsum("iab,ib->ia", A[op], reps[orbit_id]) + t[op]) % m
+        new = (np.einsum("iab,ib->ia", A_op, reps[orbit_id]) + t_op) % m
         if np.unique((new[:, 0] * m[1] + new[:, 1]) * m[2] + new[:, 2]).size != len(new):
             return None                     # a representative reached another orbit or a symmetry element
         return new
 
     def pull(grad):
         g_rep = np.zeros(active.shape)
-        np.add.at(g_rep, orbit_id, np.einsum("iba,ib->ia", Rinv[op], np.asarray(grad, dtype=np.float64)))
+        np.add.at(g_rep, orbit_id, np.einsum("iba,ib->ia", Rinv_op, np.asarray(grad, dtype=np.float64)))
         return np.einsum("oab,oa->ob", basis, g_rep)[active]
 
     evals: list[tuple[np.ndarray, float]] = []
     iterates: list[tuple[np.ndarray, float]] = []
+    trial_cache: dict[bytes, tuple[float, np.ndarray]] = {}
 
     def fun(x):
         trial = rows_at(x)
         if trial is None:                   # merged points: far uphill, so the line search shortens the step
             return 10.0 * (evals[0][1] if evals else 1.0) + 1.0, np.zeros(x.shape)
-        value, grad = objective(trial, fine)
-        evals.append((x.copy(), float(value)))
+        key = np.ascontiguousarray(trial, dtype=np.int64).tobytes()
+        hit = trial_cache.get(key)
+        if hit is not None:
+            val, g_red = hit
+        else:
+            value, grad = objective(trial, fine)
+            val = float(value)
+            g_red = pull(grad)
+            if len(trial_cache) >= 8:
+                trial_cache.pop(next(iter(trial_cache)))
+            trial_cache[key] = (val, g_red)
+        evals.append((x.copy(), val))
         if not iterates:
             iterates.append(evals[0])
-        return float(value), pull(grad)
+        return val, g_red.copy()
 
     def accepted(xk):
         iterates.append(next(e for e in reversed(evals) if np.array_equal(e[0], xk)))

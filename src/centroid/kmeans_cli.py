@@ -183,6 +183,7 @@ from common.log import get_logger, message, record
 from runtime.run_session import RunSession
 
 from . import distribution as dist
+from . import kmeans_isdf as _kmeans_isdf
 from .kmeans_isdf import (
     BOHR_TO_ANG,
     _decide_init_method,
@@ -446,7 +447,7 @@ def _window_densities(args, wfn, sym, dist_mesh, out) -> None:
 
 
 def _resolve_weight(args, wfn, sym, R, tau, dist_mesh=None, windows=None,
-                    densities=None):
+                    densities=None, density_windows=None):
     """Build the feature-row norm used by both k-means and pruning.
 
     The cheap stage uses ``sqrt(diag(G))`` for the exact left/right windows
@@ -480,15 +481,27 @@ def _resolve_weight(args, wfn, sym, R, tau, dist_mesh=None, windows=None,
         f"{channel}); [{range_label}], unit band weights")
     from .sampling_metric import build_feature_metric_diagonal
     keep = densities is not None and mode == "charge"
+    metric_kw = {}
+    fallback_densities = False
+    if density_windows is not None and keep:
+        import inspect
+        if "density_windows" in inspect.signature(build_feature_metric_diagonal).parameters:
+            metric_kw["density_windows"] = density_windows
+        else:
+            keep = False
+            fallback_densities = True
     metric_diagonal = build_feature_metric_diagonal(
         wfn, sym, left_range, right_range, gamma_mode=mode,
         dist_mesh=dist_mesh,
         verbose=(debug_print_enabled() and process_rank() == 0),
         return_densities=keep,
+        **metric_kw,
     )
     if keep:
         metric_diagonal, pair = metric_diagonal
         densities["left"], densities["right"] = pair
+    elif fallback_densities:
+        _window_densities(args, wfn, sym, dist_mesh, densities)
     if R is not None:
         from .charge_density import symmetrize_on_grid
         metric_diagonal = symmetrize_on_grid(metric_diagonal, R, tau)
@@ -676,6 +689,7 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
 
     R, Rinv, tau, n_sym, orbit_aware = _resolve_symmetry(args, wfn)
     n_val, n_cond = _resolve_sigma_window(args, wfn)
+    resolve_sigma_ncond(args, wfn, log.debug)
     reason = None
     if mode != "none":      # whether the refinement runs, decided before the selection is spent
         from .refine_stage import refine_policy
@@ -698,9 +712,10 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
     with timing.section("setup.weight"):
         if density_start:
             occupied = ((0, int(n_val)), (0, int(n_val)))
+            prune_left, prune_right, _ = prune_band_ranges(args, n_val, n_cond)
             weight, weight_label, weight_band_ranges = _resolve_weight(
-                args, wfn, sym, R, tau, dist_mesh=mesh, windows=occupied)
-            _window_densities(args, wfn, sym, mesh, densities)
+                args, wfn, sym, R, tau, dist_mesh=mesh, windows=occupied,
+                densities=densities, density_windows=(prune_left, prune_right))
         else:
             weight, weight_label, weight_band_ranges = _resolve_weight(
                 args, wfn, sym, R, tau, dist_mesh=mesh, densities=densities)
@@ -790,116 +805,154 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
     row("target", f"{M_cand} candidates = {kmeans_target} orbit representatives "
                   f"x {n_sym} operations" if orbit_aware else
                   f"{kmeans_target} candidates (literal points)")
-    candidates = []
-    for i in range(n_starts):
-        with timing.section("kmeans") as kmeans_section:
-            labels, centroids, _lloyd_steps, _lloyd_move_sq = weighted_kmeans_jax(
-                avec_ang, weight, N_c=kmeans_target, seed=int(args.seed) + i,
-                mesh=mesh, mesh_axis=mesh_axis,
-                init_method=init_method,
-                R=R, Rinv=Rinv, tau=tau,
-                return_labels=False,
-            )
-            # The host materialises ``centroids`` immediately below.  Watch every
-            # returned device value here so this phase measures completion rather
-            # than asynchronous dispatch; this is one semantic boundary, not an
-            # inner-loop synchronization point.
-            kmeans_section.watch(
-                labels, centroids, _lloyd_steps, _lloyd_move_sq)
-        centroids_frac = np.asarray(centroids)
+    need_grow = bool(auto and density_start and refine and counted is not None)
+    prepare_fn = getattr(_kmeans_isdf, "prepare_kmeans_grid", None)
+    prepared_grid = (
+        prepare_fn(
+            avec_ang, weight, mesh=mesh, mesh_axis=mesh_axis,
+            init_method=init_method, R=R, Rinv=Rinv, tau=tau,
+            return_labels=False,
+        )
+        if prepare_fn is not None and (n_starts > 1 or need_grow)
+        else None
+    )
+    refine_ctx = None
+    try:
+        candidates = []
+        kmeans_kw = {"prepared": prepared_grid} if prepared_grid is not None else {}
+        for i in range(n_starts):
+            with timing.section("kmeans") as kmeans_section:
+                labels, centroids, _lloyd_steps, _lloyd_move_sq = weighted_kmeans_jax(
+                    avec_ang, weight, N_c=kmeans_target, seed=int(args.seed) + i,
+                    mesh=mesh, mesh_axis=mesh_axis,
+                    init_method=init_method,
+                    R=R, Rinv=Rinv, tau=tau,
+                    return_labels=False,
+                    **kmeans_kw,
+                )
+                # The host materialises ``centroids`` immediately below.  Watch every
+                # returned device value here so this phase measures completion rather
+                # than asynchronous dispatch; this is one semantic boundary, not an
+                # inner-loop synchronization point.
+                kmeans_section.watch(
+                    labels, centroids, _lloyd_steps, _lloyd_move_sq)
+            centroids_frac = np.asarray(centroids)
 
-        with timing.section("snap_unfold"):
-            candidates.append(
-                _snap_and_unfold(centroids_frac, fft_grid, weight, orbit_aware,
-                                 Rinv, tau, n_sym, M_cand))
-        if n_starts > 1:
-            row(f"start {i + 1}", f"seed {int(args.seed) + i}: "
-                                  f"{int(candidates[-1][2])} grid points")
-    centroid_indices, centroids_snapped, n_unique, orbit_id_arr = candidates[0]
+            with timing.section("snap_unfold"):
+                candidates.append(
+                    _snap_and_unfold(centroids_frac, fft_grid, weight, orbit_aware,
+                                     Rinv, tau, n_sym, M_cand))
+            if n_starts > 1:
+                row(f"start {i + 1}", f"seed {int(args.seed) + i}: "
+                                      f"{int(candidates[-1][2])} grid points")
+        if prepared_grid is not None and not need_grow:
+            prepared_grid.release()
+            prepared_grid = None
+        centroid_indices, centroids_snapped, n_unique, orbit_id_arr = candidates[0]
 
-    stages.result((f"{n_starts} starts of about {int(n_unique)} grid points"
-                   if n_starts > 1 else
-                   f"{'start' if density_start else 'pool'} of {int(n_unique)} "
-                   "grid points") + " after "
-                  + ("orbit unfold and " if orbit_aware else "") + "FFT snap")
-    pruned = False
-    prune_rank = unpicked = None
-    n_pool = int(n_unique)
-    if stages.total - refine == 3:
-        stages.begin(3, "Sketched QRCP selection", name="centroid.select")
-    if oversample > 1.0 and n_unique > N_c:
-        release_arrays = [labels, centroids]
-        # ``weight`` is also the plot payload.  Retain it when plotting, but
-        # otherwise release it before the prune reloads the WFN windows.
-        if not keep_weight:
-            release_arrays.append(weight)
-        with timing.section("release_before_prune"):
-            _release_lloyd_before_prune(*release_arrays)
-        del release_arrays, labels, centroids
-        if not keep_weight:
-            weight = None
-        centroid_indices, rank, unpicked = _prune(
-            args, wfn, sym, mesh, centroid_indices, orbit_id_arr,
-            n_unique, N_c)
-        n_unique = int(centroid_indices.shape[0])
-        centroids_snapped = centroid_indices.astype(float) / np.asarray(fft_grid)
-        pruned = True
-        prune_rank = int(rank)
+        stages.result((f"{n_starts} starts of about {int(n_unique)} grid points"
+                       if n_starts > 1 else
+                       f"{'start' if density_start else 'pool'} of {int(n_unique)} "
+                       "grid points") + " after "
+                      + ("orbit unfold and " if orbit_aware else "") + "FFT snap")
+        pruned = False
+        prune_rank = unpicked = None
+        n_pool = int(n_unique)
+        if stages.total - refine == 3:
+            stages.begin(3, "Sketched QRCP selection", name="centroid.select")
+        if oversample > 1.0 and n_unique > N_c:
+            release_arrays = [labels, centroids]
+            # ``weight`` is also the plot payload.  Retain it when plotting, but
+            # otherwise release it before the prune reloads the WFN windows.
+            if not keep_weight:
+                release_arrays.append(weight)
+            with timing.section("release_before_prune"):
+                _release_lloyd_before_prune(*release_arrays)
+            del release_arrays, labels, centroids
+            if not keep_weight:
+                weight = None
+            centroid_indices, rank, unpicked = _prune(
+                args, wfn, sym, mesh, centroid_indices, orbit_id_arr,
+                n_unique, N_c)
+            n_unique = int(centroid_indices.shape[0])
+            centroids_snapped = centroid_indices.astype(float) / np.asarray(fft_grid)
+            pruned = True
+            prune_rank = int(rank)
 
-        log.info(f"  [point rank] {rank}/{n_unique} delivered centroid "
-                 "directions certified; rank deficiency is reported")
-        row("pivots", f"{int(rank)} independent of {n_unique} kept, from the "
-                      f"{n_pool}-point pool")
-    elif stages.total - refine == 3:
-        row("pruning", f"not needed: the pool holds {n_pool} <= {N_c} points")
+            log.info(f"  [point rank] {rank}/{n_unique} delivered centroid "
+                     "directions certified; rank deficiency is reported")
+            row("pivots", f"{int(rank)} independent of {n_unique} kept, from the "
+                          f"{n_pool}-point pool")
+        elif stages.total - refine == 3:
+            row("pruning", f"not needed: the pool holds {n_pool} <= {N_c} points")
 
-    lattice, receipt = fft_grid, None
-    tried = []
-    if refine:
-        from .refine_stage import refine_selection
-        stages.begin(stages.total, "Coulomb refinement", name="centroid.refine")
-        left, right, _ = prune_band_ranges(args, n_val, n_cond)
-        best = None
-        for i in range(len(candidates)):
-            rows_in = centroid_indices if i == 0 else candidates[i][0]
+        lattice, receipt = fft_grid, None
+        tried = []
+        if refine:
+            from .refine_stage import prepare_refine_context, refine_selection
+            stages.begin(stages.total, "Coulomb refinement", name="centroid.refine")
+            left, right, _ = prune_band_ranges(args, n_val, n_cond)
             with timing.section("refine"):
-                refined = refine_selection(
-                    args, wfn, sym, rows_in, fft_grid, group=(Rinv, tau),
+                refine_ctx = prepare_refine_context(
+                    args, wfn, sym, fft_grid, group=(Rinv, tau),
                     windows=(left, right), deck=getattr(args, "sigma_deck", None),
-                    mesh=mesh, log=log, accept_cap=(mode == "auto"))
-            tried.append((int(args.seed) + i, int(np.asarray(rows_in).shape[0]),
-                          float(refined.receipt["j_start"]),
-                          float(refined.receipt["j_end"])))
-            if len(candidates) > 1:
-                row(f"start {i + 1}", f"seed {tried[-1][0]}, {tried[-1][1]} "
-                                      f"points: J {tried[-1][2]:.4e} -> "
-                                      f"{tried[-1][3]:.4e}")
-            if best is None or (float(refined.receipt["j_end"])
-                                < float(best.receipt["j_end"])):
-                best = refined
-        centroid_indices, lattice, receipt = (
-            best.rows, best.lattice, best.receipt)
-        n_unique = int(np.asarray(centroid_indices).shape[0])
-        centroids_snapped = centroid_indices / np.asarray(lattice, dtype=float)
-        row("J", f"{receipt['j_start']:.4e} -> {receipt['j_end']:.4e} in "
-                 f"{receipt['evals']} evaluations, lattice {lattice}"
-                 + (f"; the lowest J of {len(candidates)} starts"
-                    if len(candidates) > 1 else ""))
-        if auto and density_start and counted is not None:
-            from .refine_stage import grow_to_tolerance
-            grown = grow_to_tolerance(
-                args, counted[0], densities, wfn, sym, receipt, n_unique, row,
-                place=lambda n_new: _place_density_start(
-                    args, n_new, avec_ang, weight, mesh, mesh_axis, fft_grid, n_rtot,
-                    orbit_aware, R, Rinv, tau, n_sym),
-                refine=lambda rows_in: refine_selection(
-                    args, wfn, sym, rows_in, fft_grid, group=(Rinv, tau),
-                    windows=(left, right), deck=getattr(args, "sigma_deck", None),
-                    mesh=mesh, log=log, accept_cap=(mode == "auto")))
-            if grown is not None:
-                centroid_indices, lattice, receipt = grown.rows, grown.lattice, grown.receipt
-                n_unique = int(np.asarray(centroid_indices).shape[0])
-                centroids_snapped = centroid_indices / np.asarray(lattice, dtype=float)
+                    mesh=mesh, log=log)
+            best = None
+            for i in range(len(candidates)):
+                rows_in = centroid_indices if i == 0 else candidates[i][0]
+                with timing.section("refine"):
+                    refined = refine_selection(
+                        args, wfn, sym, rows_in, fft_grid, group=(Rinv, tau),
+                        windows=(left, right), deck=getattr(args, "sigma_deck", None),
+                        mesh=mesh, log=log, accept_cap=(mode == "auto"),
+                        context=refine_ctx)
+                tried.append((int(args.seed) + i, int(np.asarray(rows_in).shape[0]),
+                              float(refined.receipt["j_start"]),
+                              float(refined.receipt["j_end"])))
+                if len(candidates) > 1:
+                    row(f"start {i + 1}", f"seed {tried[-1][0]}, {tried[-1][1]} "
+                                          f"points: J {tried[-1][2]:.4e} -> "
+                                          f"{tried[-1][3]:.4e}")
+                if best is None or (float(refined.receipt["j_end"])
+                                    < float(best.receipt["j_end"])):
+                    best = refined
+            centroid_indices, lattice, receipt = (
+                best.rows, best.lattice, best.receipt)
+            n_unique = int(np.asarray(centroid_indices).shape[0])
+            centroids_snapped = centroid_indices / np.asarray(lattice, dtype=float)
+            row("J", f"{receipt['j_start']:.4e} -> {receipt['j_end']:.4e} in "
+                     f"{receipt['evals']} evaluations, lattice {lattice}"
+                     + (f"; the lowest J of {len(candidates)} starts"
+                        if len(candidates) > 1 else ""))
+            if need_grow:
+                from .refine_stage import grow_to_tolerance
+
+                def _refine_grown(rows_in):
+                    with timing.section("refine"):
+                        return refine_selection(
+                            args, wfn, sym, rows_in, fft_grid, group=(Rinv, tau),
+                            windows=(left, right), deck=getattr(args, "sigma_deck", None),
+                            mesh=mesh, log=log, accept_cap=(mode == "auto"),
+                            context=refine_ctx)
+
+                grown = grow_to_tolerance(
+                    args, counted[0], densities, wfn, sym, receipt, n_unique, row,
+                    place=lambda n_new: _place_density_start(
+                        args, n_new, avec_ang, weight, mesh, mesh_axis, fft_grid, n_rtot,
+                        orbit_aware, R, Rinv, tau, n_sym,
+                        prepared=prepared_grid, prepared_init_method=init_method),
+                    refine=_refine_grown)
+                if grown is not None:
+                    centroid_indices, lattice, receipt = grown.rows, grown.lattice, grown.receipt
+                    n_unique = int(np.asarray(centroid_indices).shape[0])
+                    centroids_snapped = centroid_indices / np.asarray(lattice, dtype=float)
+    finally:
+        if refine_ctx is not None:
+            refine_ctx.release()
+            refine_ctx = None
+        if prepared_grid is not None:
+            prepared_grid.release()
+            prepared_grid = None
 
     return SimpleNamespace(
         wfn=wfn, indices=np.asarray(centroid_indices, dtype=np.int64),
@@ -913,15 +966,23 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
 
 
 def _place_density_start(args, n_points, avec_ang, weight, mesh, mesh_axis, fft_grid, n_rtot,
-                         orbit_aware, R, Rinv, tau, n_sym):
+                         orbit_aware, R, Rinv, tau, n_sym, prepared=None,
+                         prepared_init_method: str | None = None):
     """The density start at ``n_points``: weighted k-means on the occupied-density weight, snap and unfold, no
     pool and no prune; ``(rows (n, 3) on fft_grid, n_unique)``, as the first placement of :func:`select_points`."""
     target = int(np.ceil(n_points / n_sym)) if orbit_aware else int(n_points)
     target = min(max(target, 1), n_rtot)
     init_method, _ = _decide_init_method(int(n_points), n_rtot)
+    use_prepared = prepared is not None and (
+        prepared_init_method is None
+        or prepared_init_method == init_method
+        or prepared_init_method == "random"
+    )
+    kmeans_kw = {"prepared": prepared} if use_prepared else {}
     _labels, centroids, _steps, _move = weighted_kmeans_jax(
         avec_ang, weight, N_c=target, seed=int(args.seed), mesh=mesh, mesh_axis=mesh_axis,
-        init_method=init_method, R=R, Rinv=Rinv, tau=tau, return_labels=False)
+        init_method=init_method, R=R, Rinv=Rinv, tau=tau, return_labels=False,
+        **kmeans_kw)
     rows, _snapped, n_unique, _orbit_id = _snap_and_unfold(
         np.asarray(centroids), fft_grid, weight, orbit_aware, Rinv, tau, n_sym, int(n_points))
     return rows, int(n_unique)
