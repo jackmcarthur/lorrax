@@ -1,43 +1,37 @@
 # Iterative eigensolvers
 
-LORRAX finds a few extremal eigenpairs of large operators it never stores as
-matrices: the plane-wave Kohn–Sham Hamiltonian of the NSCF step (Davidson) and
-the BSE Hamiltonian (Davidson, and for the full problem the
-[structure-preserving Davidson](#structure-preserving-davidson)). This page
-describes `src/solvers/`'s planned
-Davidson solvers: their API, their fixed-capacity storage, and the
-results they certify. It is for a developer calling or changing a solver.
-Read [the active subspace](../services/distrib_la/subspace.md) first: the
-solvers keep their basis in its fixed-capacity buffers and do all their dense
-algebra through its plans.
+LORRAX computes extremal eigenpairs of matrix-free operators via `src/solvers/`:
+planned block Davidson for the NSCF Kohn–Sham Hamiltonian and Tamm–Dancoff BSE,
+and structure-preserving block Davidson for the full (non-TDA) BSE at $Q = 0$
+and finite $Q$. All dense basis algebra runs through
+[`distrib_la`'s active subspace](../services/distrib_la/subspace.md) on
+fixed-capacity buffers.
+
+## What lives here & when to reuse it
+
+| Task | Entry point | Source module | Vector sharding contract | Complexity / caveats |
+|---|---|---|---|---|
+| Matrix-free Hermitian lowest eigenpairs (composable, 1 `while_loop`) | `plan_davidson`, `plan_local_davidson`, `DavidsonPlan`, `DavidsonInfo` | `solvers.davidson_fixed` | `NamedSharding` with axis 0 unsharded, vector axes over all nontrivial mesh axes (or single device) | `complex128`; fixed capacity $M$; 2-tier block dispatch ($\le 2$ traced widths of `apply_h`); supports soft locking (`lock_converged`) & margin roots (`n_converge`, `margin_lock`) |
+| Host convenience wrapper for planned Davidson | `davidson`, `LAST_RUN` | `solvers.davidson` | Same as `plan_davidson` (pass distributed arrays in `data=`) | Caches up to 8 plans by `plan_key`; default capacity `min(prod(vs), max(10*n_eig, 2*n_eig))`; returns host eigenvalues + distributed vectors |
+| Full (non-TDA) BSE lowest roots (paired $Q=0$ or unpaired finite-$Q$) | `sp_davidson`, `sp_diagonal_precond`, `basis_capacity`, `STATUS_NAMES` | `solvers.bse_sp_davidson` | Same as `plan_davidson` (unpaired inserts unsharded pair axis of size 2 after row axis) | Host loop over fixed-shape `plan_subspace` kernels; single-pass power-of-2 bucketed applier; handles indefinite $\mathcal K$ (`on_indefinite='refuse'\|'continue'`) and Olsen preconditioning |
+| Lightweight spectral-bounds Lanczos | `simple_lanczos_eig` | `solvers.lanczos` | Single-vector matvec | Python loop with full reorthogonalization + free $\alpha$-Hermiticity gate (`ALPHA_HERM_RTOL = 1e-9`); used by `solvers.dos` (jitted block Lanczos retired 2026-11-27) |
+| Galerkin-Ritz pseudobands (v2) | `ritz_pseudobands_v2`, `PseudobandsResult` | `solvers.pseudobands_v2` | Local k-point wavefunctions | Uses `distrib_la.chol_qr2`; `solvers.pseudobands` v1 is retired (`GATE pseudobands_v1_retired`) |
+| Gram rank whitening | `_rank_whitener` | `solvers.subspace_numerics` | Small replicated `(b, b)` Gram | Shared relative-cutoff whitener for both Davidson solvers |
 
 ## Why fixed capacity
 
-A Krylov or Davidson basis grows by a block per iteration, but under `jit`
-every array shape is fixed when the program compiles. Both solvers therefore
-allocate the basis once at its maximum size, the capacity $M$, and carry the
-number of rows in use as a traced integer. The whole solve is one compiled
-`lax.while_loop` (or `fori_loop`), so a solve at a different k-point, or of a
-different Hamiltonian of the same shape, reuses the executable. Each dense
-operation (projection, Gram, eigensolve, reconstruction, orthogonalization)
-runs over the active rows only, so arithmetic follows the basis in use, not
-$M$; the unused tail is allocated but never read or cleared.
+Under `jax.jit`, array shapes are compile-time constants while a Davidson basis
+grows every iteration. Both solvers allocate basis $V$ and images $HV$ once at
+capacity $M$ and carry the active row count as a traced scalar. Every dense
+subspace call (`store`, `project`, `gram`, `eigh`, `reconstruct`,
+`orthogonalize`) touches only the active rows—with zero per-call host sync on
+both CUDA and ROCm (`active_devsize`)—so arithmetic tracks the active basis
+while executables reuse across k-points and Hamiltonians of the same shape.
 
 ## Planned Davidson {#planned-davidson}
 
-`solvers.plan_davidson(apply_h, precondition, *, n_eig, capacity,
-vector_shape, vector_sharding=None)` builds a `complex128` block Davidson
-solver for the `n_eig` lowest eigenpairs; `plan_local_davidson` is the same
-solver on one device. It requires `1 ≤ n_eig ≤ prod(vector_shape)` and
-`capacity ≥ min(2·n_eig, prod(vector_shape))`. Storage capacity is capped at
-the declared vector-space dimension, including any padding: more independent
-vectors cannot exist. This matters for near/full-spectrum solves, where an
-unreachable larger capacity also enlarges the ROCm capacity eigensolve.
-Corrections are limited to the available basis slots; an exhausted full space
-that still fails its true-residual test returns `NO_DIRECTIONS`, not convergence.
-
 ```python
-from solvers import plan_local_davidson
+from solvers import plan_davidson, plan_local_davidson
 from solvers.davidson_fixed import CONVERGED
 
 # apply_h(data, vectors) -> vectors
@@ -49,349 +43,197 @@ values, vectors, info = exe(data, initial, 1e-8, 100)        # per Hamiltonian
 assert int(info.status) == CONVERGED
 ```
 
-- **Operator data is an argument, not a closure.** `data` is a pytree of the
-  Hamiltonian's arrays, so one executable serves every k-point; a new plan
-  inside a k-point loop recompiles. `lower` accepts `jax.ShapeDtypeStruct`
-  leaves, so the buffer schedule can be inspected before the arrays exist.
-- **Shapes.** `initial` and the returned vectors are `(n_eig, *vector_shape)`,
-  one eigenvector per row. `solve(data, initial, tolerance=1e-8,
-  max_iterations=100, stall_patience=0)`: tolerance, iteration budget and
-  stall patience are traced, not compilation keys.
-- **One iteration.** Solve the projected eigenproblem on the active block,
-  reconstruct the Ritz vectors $x$ and their images $Hx$, form residuals
-  $r = Hx - \lambda x$, precondition them, orthogonalize the corrections
-  against the basis by CGS2, whiten them and drop dependent directions (a
-  relative Gram cutoff, `solvers/subspace_numerics.py`), apply $H$ to the
-  retained ones, store both and extend the projected matrix by the new rows
-  and columns only. When the next block would exceed the capacity, the basis
-  restarts from the current Ritz vectors.
-- **The operator callback** must accept full `n_eig` blocks and power-of-two
-  tail widths: a partial block of `r` corrections is applied as exact
-  power-of-two pieces, so no padded vector is ever multiplied. For
-  independent per-k solves the callbacks must contain no inter-rank
-  collective, because solves stop at different iterations.
-- **Distributed vectors.** `vector_sharding=NamedSharding(mesh, P(None, "x",
-  "y", None))` keeps the row axis replicated and every vector on all ranks;
-  CGS2 uses two batched coefficient reductions and no vector is gathered.
-- **Host API.** `solvers.davidson.davidson` delegates to the same
-  implementation. Pass `data=payload` and callbacks that take the payload
-  first when arrays are distributed, since JAX cannot close over
-  non-addressable arrays. `solvers.davidson.LAST_RUN` holds the final
-  snapshot and its status.
+**Signature:**
+`plan_davidson(apply_h, precondition, *, n_eig, capacity, vector_shape, vector_sharding=None, lock_converged=False, n_converge=None, margin_lock=1.0) -> DavidsonPlan`
+(`plan_local_davidson` is the one-device specialization with the same algorithm).
 
-**What a return certifies.** `DavidsonInfo` holds `status`, `iterations`,
-`matvecs` (the initial block included), `restarts`, `active_size` and the
-per-root `residuals`. `CONVERGED` means every residual norm is below
-`tolerance·max(1, |λ|)`. The other statuses are `ITERATION_LIMIT`,
-`NO_DIRECTIONS` (every correction was dependent), `BAD_INITIAL`, `NONFINITE`,
-`BAD_TOLERANCE` and `STALLED` (`stall_patience > 0` iterations without a 1 %
-reduction of the largest residual). Read the status on every return: a bad
-initial block or a zero iteration budget returns values that are not
-certified Ritz pairs.
+- **Capacity and validation:** requires `1 <= n_eig <= prod(vector_shape)` and
+  `capacity >= min(2 * n_eig, prod(vector_shape))`. `capacity` is capped at
+  `prod(vector_shape)` (preventing unreachable oversizing on near-full-spectrum
+  solves). Corrections are clipped to remaining basis slots; an exhausted space
+  failing its residual check returns `NO_DIRECTIONS`.
+- **Operator data as argument:** pass Hamiltonian arrays in `data` (never
+  capture distributed arrays in closures), so one executable serves every
+  k-point and `solve.lower(...)` works on `ShapeDtypeStruct`s.
+- **Solve signature:** `plan.solve(data, initial, tolerance=1e-8, max_iterations=100, stall_patience=0)`
+  with `initial (n_eig, *vector_shape)` `complex128`. `tolerance`,
+  `max_iterations`, and `stall_patience` are traced scalars (not compile keys).
+- **Soft locking and margin roots:**
+  - `lock_converged=True` stops generating corrections for passing roots while
+    keeping them in the basis and re-checking their true residuals every step.
+  - `n_converge` (`<= n_eig`) restricts the convergence and stall checks to the
+    lowest `n_converge` roots; the remaining `n_eig - n_converge` are margin
+    roots guarding boundary multiplets.
+  - `margin_lock >= 1.0` (with `lock_converged=True` and `n_converge < n_eig`)
+    locks margin roots once their residual drops below `margin_lock * tolerance`.
+- **2-tier active block dispatch (`_active_blocks`):** instead of tracing an
+  $O(\log_2 n_{\mathrm{eig}})$ binary-tail ladder, `apply_h` is traced at **at
+  most two widths**: full `n_eig` and one power-of-two small tier
+  `_tail_block_width(n_eig)` ($\le \lfloor n_{\mathrm{eig}}/4\rfloor$, min 1).
+  For `rank > n_eig // 2`, it promotes to one full-width call (zero-padded tail
+  masked out by the solver); for `1 <= rank <= n_eig // 2`, it issues
+  `ceil(rank / small)` calls at width `small`. `apply_h` must accept both
+  widths and contain no cross-rank collectives for independent per-k solves.
+- **One iteration:** projected `subspace.eigh` → `reconstruct` Ritz vectors $x$
+  and $Hx$ → true residuals $r = Hx - \lambda x$ → `precondition` → CGS2
+  `orthogonalize` against basis (or Ritz block on restart) → `_whiten` via
+  `_rank_whitener` + `normalizer.normalize` → 2-tier `apply_h` → `store` and
+  incremental `project`. Restarts from current Ritz vectors when
+  `active + n_eig > capacity`.
+- **Host API (`solvers.davidson.davidson`):** delegates to `plan_davidson` with
+  `plan_key` caching (up to 8 plans), `data=` passthrough, optional 2- or 3-arg
+  preconditioner, and `LAST_RUN` final snapshot. Raises on `BAD_INITIAL`,
+  `BAD_TOLERANCE`, and `NONFINITE`.
 
-**Memory.** The basis and its images hold `2·capacity·prod(vector_shape)`
-`complex128` elements, the projected matrix `capacity²` and the coefficient
-block `capacity·n_eig`; `plan.workspace_specs` adds the subspace provider's
-scratch. Capacity-sized buffers are updated in place and never pass through a
-conditional output, which would copy them; only correction-sized blocks do.
-`memory_analysis()` of the compiled solve reports the XLA schedule; native
-context memory, allocator reservations and allocations inside the operator
-callback are outside it.
+**Status contract (`DavidsonInfo`):** holds `status`, `iterations`, `matvecs`
+(initial block included), `restarts`, `active_size`, and `residuals`. Status
+codes: `CONVERGED` (all tested residuals `< tolerance * max(1, |λ|)`),
+`ITERATION_LIMIT`, `NO_DIRECTIONS`, `BAD_INITIAL`, `NONFINITE`, `BAD_TOLERANCE`,
+`STALLED` (`stall_patience > 0` steps without a 1% worst-residual drop). Always
+inspect `info.status`.
+
+**Memory:** `2 * capacity * prod(vector_shape)` `complex128` for `basis` and
+`images`, `capacity²` for `projected`, `capacity * n_eig` for `coefficients`,
+plus `subspace.workspace_specs` and `normalizer.workspace_specs` (exposed via
+`plan.workspace_specs`). Capacity buffers update in place and never cross
+`lax.cond` outputs.
 
 ## Structure-preserving Davidson {#structure-preserving-davidson}
 
-`solvers.bse_sp_davidson.sp_davidson(apply_pair, X0, *, precondition=None,
-data=(), n_converge=None, capacity=None, max_iter=100, tol=1e-8,
-stall_patience=20, lock_converged=True, margin_lock=1.0,
-on_indefinite="refuse", metric_tol=1e-8, refusal_notes=None, plan_key=None, verbose=True,
-paired=True, precondition_vectors=False)`
-finds the lowest roots of the full (non-Tamm–Dancoff) Bethe–Salpeter problem
+`solvers.bse_sp_davidson.sp_davidson(apply_pair, X0, *, precondition=None, data=(), n_converge=None, capacity=None, max_iter=100, tol=1e-8, stall_patience=20, lock_converged=True, margin_lock=1.0, on_indefinite='refuse', metric_tol=1e-8, refusal_notes=None, plan_key=None, verbose=True, paired=True, precondition_vectors=False)`
+solves the lowest roots of the full (non-TDA) BSE problem (`full_bse_solver = davidson`;
+[BSE](bse.md#solvers)):
 
 $$H\begin{pmatrix}X\\Y\end{pmatrix}=\omega\begin{pmatrix}X\\Y\end{pmatrix},\qquad
-H=\begin{pmatrix}A&B\\-\bar B&-\bar A\end{pmatrix},\qquad A=A^\dagger,\quad B=B^{\mathsf T},$$
+H=\begin{pmatrix}A&B\\-\bar B&-\bar A\end{pmatrix},\qquad A=A^\dagger,\quad B=B^{\mathsf T},\qquad X^\dagger X - Y^\dagger Y = 1.$$
 
-with the pairs normalised $X^\dagger X-Y^\dagger Y=1$. It is the solver behind
-`full_bse_solver = davidson` ([BSE](bse.md#solvers)). The form below, with
-$B = B^{\mathsf T}$ and $\pm\omega$ pairs, is `paired=True`; at a finite pair
-momentum it does not hold, and [the unpaired form](#the-unpaired-form)
-(`paired=False`) takes over. Its only access to the
-operator is the real-linear pair applier (`bse_stack_matvec.build_bse_stack_pair_matvec`),
+**Paired form (`paired=True`, default at $Q = 0$).** Accesses the operator only
+through the real-linear pair applier (`bse_stack_matvec.build_bse_stack_pair_matvec`)
+at sign $s = +1$:
 
-$$M(x)=Ax+B\bar x=\mathrm{pair}(x,+1),\qquad \mathrm{pair}(x,-1)=-\mathrm i\,M(\mathrm i x), \tag{1}$$
+$$M(x) = Ax + B\bar x = \mathrm{pair}(x, +1), \qquad \mathrm{pair}(x, -1) = -\mathrm i\,M(\mathrm i x). \tag{1}$$
 
-so only the sign $s=+1$ is ever applied. One trial vector through `pair` is
-one **pair call**.
+With real-orthonormal basis $\mathrm{Re}(W^\dagger W) = I$ and trial space
+$\mathrm{span}_{\mathbb C}\{[w_j;\bar w_j]\}$ ($Z = [W; \bar W]$),
+$\mathcal K = \begin{pmatrix}A&B\\\bar B&\bar A\end{pmatrix}$, and
+$\Sigma = \mathrm{diag}(I, -I)$:
 
-**The method.** The basis vectors $w_j\in\mathbb C^N$ are orthonormal in the
-real inner product, $\mathrm{Re}(W^\dagger W)=I$, and the trial space is
-$\mathrm{span}_{\mathbb C}\{[w_j;\bar w_j]\}$. With
-$\mathcal K=\begin{pmatrix}A&B\\\bar B&\bar A\end{pmatrix}$ and
-$\Sigma=\mathrm{diag}(I,-I)$,
+$$Z^\dagger Z = 2I,\qquad Z^\dagger\mathcal K Z = 2M_r,\qquad Z^\dagger\Sigma Z = 2\mathrm i S,\qquad
+M_r = \mathrm{Re}(W^\dagger M W),\quad S = \mathrm{Im}(W^\dagger W). \tag{2}$$
 
-$$Z=\begin{pmatrix}W\\\bar W\end{pmatrix},\qquad Z^\dagger Z=2I,\quad
-Z^\dagger\mathcal KZ=2M_r,\quad Z^\dagger\Sigma Z=2\mathrm iS,\qquad
-M_r=\mathrm{Re}(W^\dagger MW),\quad S=\mathrm{Im}(W^\dagger W). \tag{2}$$
+The Galerkin pencil
 
-$M_r$ is real symmetric and $S$ real antisymmetric. The Galerkin projection
-of $Hz=\omega z$ on $z=Zc$ is
+$$M_r\,c = \omega\,(\mathrm i S)\,c \tag{3}$$
 
-$$M_r\,c=\omega\,(\mathrm iS)\,c, \tag{3}$$
+is solved on host via Shao et al. (LAA 488, 2016, Alg. 1): $M_r = L L^{\mathsf T}$,
+Hermitian $\mathrm i L^{-1} S L^{-\mathsf T}$ has eigenvalues $\pm 1/\omega$,
+and $c = L^{-\mathsf T} y / \sqrt{2/\omega}$. Ritz pairs, residuals, and
+corrections (no extra pair call for residuals) are:
 
-solved on the host by Shao et al., Linear Algebra Appl. 488 (2016) 148,
-Algorithm 1: $M_r=LL^{\mathsf T}$, the Hermitian $\mathrm iL^{-1}SL^{-\mathsf T}$
-has the eigenvalues $\pm1/\omega$, and $c=L^{-\mathsf T}y/\sqrt{2/\omega}$. The
-Ritz vectors, their residual and the correction of an open root are
+$$X = \sum_j c_j w_j,\qquad Y = \overline{\sum_j \bar c_j w_j},\qquad
+X_i^\dagger X_j - Y_i^\dagger Y_j = c_i^\dagger (2\mathrm i S) c_j = \delta_{ij}, \tag{4}$$
 
-$$X=\sum_jc_jw_j,\qquad Y=\overline{\sum_j\bar c_jw_j},\qquad
-X_i^\dagger X_j-Y_i^\dagger Y_j=c_i^\dagger(2\mathrm iS)c_j=\delta_{ij}, \tag{4}$$
+$$R_X = \sum_j c_j M w_j - \omega X,\qquad R_Y = -\overline{\sum_j \bar c_j M w_j} - \omega Y,\qquad
+\rho = \frac{(\lVert R_X\rVert^2 + \lVert R_Y\rVert^2)^{1/2}}{(\lVert X\rVert^2 + \lVert Y\rVert^2)^{1/2}}, \tag{5}$$
 
-$$R_X=\sum_jc_j\,Mw_j-\omega X,\qquad R_Y=-\overline{\sum_j\bar c_j\,Mw_j}-\omega Y,\qquad
-\rho=\frac{\big(\lVert R_X\rVert^2+\lVert R_Y\rVert^2\big)^{1/2}}{\big(\lVert X\rVert^2+\lVert Y\rVert^2\big)^{1/2}}, \tag{5}$$
+$$t_X = \frac{R_X}{D - \omega + \epsilon},\qquad t_Y = -\frac{R_Y}{D + \omega + \epsilon},\qquad
+a = t_X + \bar t_Y,\qquad b = -\mathrm i\,(t_X - \bar t_Y). \tag{6}$$
 
-$$t_X=\frac{R_X}{D-\omega+\epsilon},\qquad t_Y=-\frac{R_Y}{D+\omega+\epsilon},\qquad
-a=t_X+\bar t_Y,\qquad b=-\mathrm i\,(t_X-\bar t_Y). \tag{6}$$
+Restart rotates onto the real span of the Ritz block with zero pair calls:
 
-The residual needs no pair call. $D$ is the real diagonal of $A$: the diagonal
-of $H$ is $[D;-D]$, because $A$ is Hermitian and $B$ sits in the off-diagonal
-blocks. $a$ and $b$ are the two real-form components of $[t_X;t_Y]$, scaled by
-one real factor per root; adding both puts the correction and its partner
-$[\bar t_Y;\bar t_X]$ into the trial space for two pair calls. A root passes
-when $\rho<\mathrm{tol}\cdot\max(1,|\omega|)$, the planned Davidson's rule
-($\lVert z\rVert_2^2=1+2\lVert Y\rVert^2$ replaces $\lVert x\rVert=1$). When
-the next block would not fit the capacity, the basis restarts on the real
-form of the Ritz block,
+$$Q = \mathrm{orth}_{\mathbb R}[\mathrm{Re}\,C,\ \mathrm{Im}\,C],\qquad
+W \leftarrow Q^{\mathsf T} W,\quad MW \leftarrow Q^{\mathsf T} MW,\quad
+M_r \leftarrow Q^{\mathsf T} M_r Q,\quad S \leftarrow Q^{\mathsf T} S Q. \tag{7}$$
 
-$$Q=\mathrm{orth}_{\mathbb R}\,[\mathrm{Re}\,C,\ \mathrm{Im}\,C],\qquad
-W\leftarrow Q^{\mathsf T}W,\quad MW\leftarrow Q^{\mathsf T}MW,\quad
-M_r\leftarrow Q^{\mathsf T}M_rQ,\quad S\leftarrow Q^{\mathsf T}SQ, \tag{7}$$
+Because $M$ is real-linear, Gram–Schmidt (`_real_cgs2` built from `gram` +
+`reconstruct`), whitening (`_rank_whitener`), and restarts use real
+coefficients only.
 
-which spans the Ritz vectors and their partners and costs no pair call.
+**Guarantees & indefinite $\mathcal K$.** When $\mathcal K \succ 0$, Ritz values
+are real, come in exact $\pm$ pairs, bound exact roots from above, and
+$\lambda_{\min}(M_r) \ge \lambda_{\min}(\mathcal K)$ gives a free stability
+margin. Relative asymmetry of $\mathrm{Re}(P^\dagger M P)$ above `metric_tol`
+refuses (`GATE sp_davidson_operator`). When
+$\lambda_{\min}(M_r) \le 10^{-13}\max_i |(M_r)_{ii}|$:
+- `on_indefinite='refuse'` (default) raises `GATE sp_davidson_definite`.
+- `on_indefinite='continue'` separates unstable (complex) and non-positive
+  positive-type roots via a host QZ solve (using `ROOT_NOISE = 100.0` near zero)
+  and solves the remaining stable roots via Cholesky on the better-conditioned
+  $S$- or $M_r$-orthogonal complement. Returned order: unstable roots (scaled
+  to $X^\dagger X + Y^\dagger Y = 1$), non-positive real roots, positive roots.
 
-**Real coefficients only.** $M$ is not complex-linear, so every coefficient
-that multiplies a basis vector whose image is carried along is real: the
-Gram–Schmidt coefficients $\mathrm{Re}(W^\dagger p)$, the whitening of the
-real Gram matrix, the rotation (7). The plan's `orthogonalize` uses complex
-coefficients and is not used; the module's `_real_cgs2` is `gram`, its real
-part, `reconstruct` and a subtraction on the same plan. The rank rule is
-`solvers.subspace_numerics._rank_whitener` on the real Gram matrix.
+<a id="the-unpaired-form"></a>**The unpaired form (`paired=False`).** At finite
+pair momentum $Q \ne 0$, conjugation symmetry generally fails, leaving the
+Hermitian pencil
 
-**What it guarantees when $\mathcal K\succ0$.** $M_r$ is the compression of
-$\mathcal K$, so (3) is a Hermitian definite pencil: the Ritz values are real,
-come in exact $\pm$ pairs, and the $j$-th positive one is at or above the
-$j$-th exact root. The normalisation (4) holds to rounding, inside a
-degenerate multiplet too. $\lambda_{\min}(M_r)\ge\lambda_{\min}(\mathcal K)$ is
-the stability margin, free every iteration; it equals
-$\lambda_{\min}(\mathcal K)$ once the softest mode is among the roots.
-$\mathrm{Re}(P^\dagger MP)$ of each new block is symmetric exactly when
-$A=A^\dagger$ and $B=B^{\mathsf T}$: its relative asymmetry above `metric_tol`
-refuses (`GATE sp_davidson_operator`); the check runs on every block, the start block first.
+$$\mathcal K z = \Omega\,\Sigma z,\qquad
+\mathcal K = \begin{pmatrix}A&B\\B^\dagger&A'\end{pmatrix} = \mathcal K^\dagger,\qquad
+\Sigma = \mathrm{diag}(I, -I). \tag{8}$$
 
-**When $\mathcal K$ is not positive definite.** A projected $M_r$ with
-$\lambda_{\min}\le10^{-13}\max_i|(M_r)_{ii}|$ is a certificate that
-$\mathcal K$ is not positive definite: the reference state is unstable, and
-some root is imaginary, complex, or real and not positive. `on_indefinite =
-"refuse"` (the default) raises `GATE sp_davidson_definite` with
-$\lambda_{\min}(M_r)$ at the iteration where the sign first showed, the
-iteration, and the option that continues. That number is an upper bound of
-$\lambda_{\min}(\mathcal K)$, not a converged value: a NiO state unstable by
-$-72$ meV was refused at $-41$ meV in iteration 5.
-`"continue"` solves on. A general (QZ) solve of the small pencil identifies
-the unstable sector: complex roots, one representative with
-$\mathrm{Im}\,\omega>0$, $\mathrm{Re}\,\omega\ge0$ per pair or quadruplet, and
-real roots of positive type ($c^\dagger\mathrm iSc>0$) with $\omega\le0$.
-A root near zero is fixed only to $\varepsilon s^2/|\omega|$, $s$ the scale of
-$M_r$, so the real part of a non-real root counts as zero below a multiple of
-that (`ROOT_NOISE`): an imaginary root with a rounding-negative real part is
-still the representative of its pair. Degenerate representatives each take
-their own partner.
-Eigenvectors of roots that are not conjugate partners are $M_r$- and
-$S$-orthogonal. With $K$ the real span of the sector and its partners, the
-complement $\{d:K^{\mathsf T}Sd=0\}=\{d:K^{\mathsf T}M_rd=0\}$ therefore holds
-the stable roots only, $M_r$ is positive definite on it, and the Cholesky
-solve gives the stable roots with all of the properties above. The better
-conditioned of the two descriptions is used: $M_rK$ loses
-$\varepsilon/|\lambda|$ digits in a soft direction of the sector, and the
-stable roots then stall at that level. Real roots of negative norm are
-$\Sigma$-orthonormalised inside a multiplet (a general solve returns any basis
-of it). The returned order is unstable roots, non-positive
-real roots, positive roots; an unstable root has $X^\dagger X-Y^\dagger Y=0$
-and is scaled to $X^\dagger X+Y^\dagger Y=1$. The restart keeps the unstable
-eigenvectors and their partners.
+`apply_pair(data, Z)` applies complex-linear $\mathcal K$ to pair rows
+`Z = [X; Y]` of shape `(b, 2, *vs)` (1 row = 2 pair calls). Basis vectors
+$v_j = [x_j; y_j]$ are complex-orthonormal; projected Hermitian $G = V^\dagger \mathcal K V$
+and $\tilde S = V^\dagger \Sigma V$ solve $G c = \Omega \tilde S c$ via complex
+Cholesky ($G = L L^\dagger$, $L^{-1}\tilde S L^{-\dagger}$ eigenvalues
+$1/\Omega$). Start block is `[X0; 0]`; capacity counts pair vectors (half the
+real-form count, same storage). Under `on_indefinite='continue'`, negative-type
+roots at $\Omega \ge 0$ (from $-Q$) are kept in the basis for $G$-definiteness
+without being returned. Known unpaired limits (stress run 2026-11-27): exact
+diagonal operators with small margin can stop on an invariant subspace;
+$\lambda_{\min}$ bounds $\mathcal K$ only over the explored positive-type
+space; positive-definite $\mathcal K$ with $0 < \lambda_{\min} < 10^{-13}\max|G_{ii}|$
+is classified indefinite.
 
-<a id="the-unpaired-form"></a>**The unpaired form** (`paired=False`). The method above rests on
-$HJ=-JH$ with $J[X;Y]=[\bar Y;\bar X]$: the lower-right block of $H$ is $-\bar A$. At a pair momentum
-$Q\ne0$ it is $-\overline{A(-Q)}$ and the lower-left block is $-B(Q)^\dagger$, so the symmetry holds only
-where a symmetry of the crystal links $Q$ and $-Q$ and the two orbital sets are in matching gauges.
-What always holds is
+<a id="olsen-correction"></a>**The Olsen correction**
+(`sp_diagonal_precond(olsen=True)` with `sp_davidson(precondition_vectors=True)`):
+given $t = (H_D - \Omega)^{-1} r$ and $u = (H_D - \Omega)^{-1} z$, subtracts the
+$\Sigma$-component along the Ritz pair:
 
-$$\mathcal K z=\Omega\,\Sigma z,\qquad
-\mathcal K=\begin{pmatrix}A&B\\B^\dagger&A'\end{pmatrix}=\mathcal K^\dagger,\qquad
-\Sigma=\mathrm{diag}(I,-I), \tag{8}$$
+$$\epsilon = \frac{z^\dagger \Sigma t}{z^\dagger \Sigma u},\qquad t_{\mathrm{Olsen}} = t - \epsilon u,\qquad z^\dagger \Sigma\, t_{\mathrm{Olsen}} = 0.$$
 
-whose roots are the excitations $\Omega_i(Q)>0$ with $z^\dagger\Sigma z>0$ and
-$-\Omega_i(-Q)<0$ with $z^\dagger\Sigma z<0$: there are no $\pm$ pairs. The solver runs the same loop
-on (8). `apply_pair(data, Z)` is $\mathcal K$ on pair rows $Z=[X;Y]$, shape $(b,2,\dots)$,
-complex-linear; one row costs two pair calls in the BSE. The basis rows are whole pairs
-$v_j=[x_j;y_j]$, orthonormal in the complex inner product, with images $\mathcal Kv_j$, and every
-coefficient is complex. The projected matrices are $G=V^\dagger\mathcal KV$ (Hermitian, the
-compression of $\mathcal K$) and $\tilde S=V^\dagger\Sigma V$ (Hermitian). The Ritz problem
-$Gc=\Omega\tilde Sc$ is solved as in (3): $G=LL^\dagger$, and the Hermitian
-$L^{-1}\tilde SL^{-\dagger}$ has the eigenvalues $1/\Omega$, positive for roots of positive type. With
-$z=\sum_jc_jv_j$ and $c_i^\dagger\tilde Sc_j=\delta_{ij}$, that is $X_i^\dagger X_j-Y_i^\dagger Y_j=\delta_{ij}$.
-The start block is $[X_0;0]$. Each open root adds one row per iteration, its preconditioned residual
-$[t_X;t_Y]$, with $H_D=\mathrm{diag}(D,-D')$ and $D'$ the diagonal of $A'$. A restart is a unitary
-rotation onto the Ritz vectors and the special sector below, with no pair call. The capacity counts
-pair vectors; a request in real-form vectors (`davidson_m_max`) is halved, so the storage is the
-same.
+Applies to both paired and unpaired forms (and reduces to TDA Olsen at $Y=0$),
+making small `epsilon_shift` safe.
 
-One row is one application of $\mathcal K$, two pair calls, so the calls per open root and iteration
-equal the paired form's two. What the unpaired form does not have is the partner direction
-$Jv_j$, which the paired form adds for nothing. The certificate is unchanged,
-$\lambda_{\min}(G)\ge\lambda_{\min}(\mathcal K)$. `info['paired']` says which form ran, and
-`info['pair_calls']` counts two per applied row.
+**Host loop on fixed-capacity buffers.** Because the small projected solve
+needs real/complex Cholesky, triangular solves, and (for indefinite $\mathcal K$)
+QZ on host, the outer iteration runs on host while all vector storage remains
+fixed-shape on device via `plan_subspace` (`store`, `gram`, `reconstruct`),
+reused across solves via `plan_key`. Rank 0's host projected solve is broadcast
+to every rank (`_from_rank0`) so host LAPACK rounding cannot diverge control
+flow.
 
-For an indefinite $\mathcal K$ (`on_indefinite="continue"`) a general (QZ) solve of the small pencil
-separates three classes: (a) complex roots, which come in conjugate pairs, the member with
-$\mathrm{Im}\,\Omega>0$ returned; (b) real roots of positive type at $\Omega\le0$, returned and
-counted in `n_negative`; (c) real roots of negative type at $\Omega\ge0$, the $-Q$ problem's
-non-positive roots, kept in the basis so that $G$ is positive definite on the rest and not returned.
-The stable roots come from the Cholesky route on the $\tilde S$-orthogonal complement of the three.
+**Single-pass power-of-two bucketed applier (`apply_rows`).** To apply $M$ (or
+$\mathcal K$) to `rank` new rows without recompiling for every integer `rank`
+or running multiple operator passes per iteration, `apply_rows` rounds `rank`
+up to a single bucket width $\min(2 n_b, 2^{\lceil\log_2(\mathrm{rank})\rceil})$
+(zero-padded rows `[rank, bucket)` are ignored by `extend` and `add_panels`),
+keeping one full-operator pass per iteration and $O(\log_2(2 n_b))$ compiled
+applier shapes.
 
-<a id="olsen-correction"></a>**The Olsen correction** (`sp_diagonal_precond(olsen=True)` with
-`sp_davidson(precondition_vectors=True)`; the preconditioner then takes the Ritz pair). With
-$t=(H_D-\Omega)^{-1}r$ and $u=(H_D-\Omega)^{-1}z$ the correction is $t-\epsilon u$,
-
-$$\epsilon=\frac{z^\dagger\Sigma t}{z^\dagger\Sigma u},\qquad z^\dagger\Sigma\,(t-\epsilon u)=0,$$
-
-which removes the component along the Ritz pair in the metric $\Sigma$: $(\Sigma z)^\dagger$ is the
-left eigenvector of $H=\Sigma\mathcal K$. With $Y=0$ it is the Tamm–Dancoff Olsen correction
-(`bse_davidson_helpers.bse_diagonal_precond`). It makes a small `epsilon_shift` safe. It applies to
-both forms.
-
-**A host loop on planned buffers.** The planned Davidson above is one
-`lax.while_loop` because its only dense step is a Hermitian eigensolve that
-`distrib_la` serves on every device leg, and because NSCF runs it once per
-k-point. Here the projected problem needs a real Cholesky factor, triangular
-solves and, for an unstable reference state, a general complex eigensolve.
-JAX has no device kernel for the last and `distrib_la` no per-leg route for
-the others, so one `while_loop` would need a host callback every iteration or
-a second, host-side copy of the iteration for the unstable case. The solve is
-one per run, a few tens of iterations of $2n_{open}$ pair calls each. The loop
-is therefore on the host: per iteration three kernel dispatches (four at a
-restart), the applier's power-of-two pieces and one small host solve. Shapes
-stay fixed all the same. $W$, $MW$ and every block
-have a fixed capacity, the kernels are the plan's `store`, `gram` and
-`reconstruct` with traced counts, so nothing recompiles as the basis grows,
-and `plan_key` reuses the kernel set across solves. Every process runs the
-loop on the same replicated small arrays; rank 0's host solve is taken by
-every rank through one all-reduce per iteration (`_from_rank0`, the identity
-in one process), so a host LAPACK that rounds differently from rank to rank
-cannot split the control flow.
-
-| step | plan operation | collectives (optimized HLO, 2×2 CPU mesh) |
+| step (paired form) | `plan_subspace` op | collectives (2×2 mesh) |
 |---|---|---|
 | Ritz vectors, residuals, corrections (4)–(6) | `reconstruct`, row norms | two all-reduces of $(n_b,)$ norms |
-| orthogonalise the $2n_b$ corrections | `gram` and `reconstruct` twice, twice; block `gram` twice | six ordered reductions: four $(M, 2n_b)$ and two $(2n_b, 2n_b)$ coefficient matrices |
-| apply $M$ to the kept rows | the caller's applier, power-of-two widths | the applier's own |
-| store, new panels of $M_r$ and $S$ | `store`, `gram` twice | two ordered reductions of $(M, 2n_b)$ |
+| real CGS2 on $2 n_b$ corrections | `gram`, `reconstruct` (2×2); block `gram` (2×) | six `ordered_psum`s: four $(M, 2n_b)$ + two $(2n_b, 2n_b)$ |
+| apply $M$ to kept rows | single bucketed applier call | applier's own |
+| store & extend $M_r, S$ | `store`, `gram` (2×; 3× unpaired) | two `ordered_psum`s of $(M, 2n_b)$ (three unpaired) |
 | restart (7) | `reconstruct`, `store` | none |
 
-$M$ is the capacity and $n_b$ the block (roots and margin roots). An ordered
-reduction is `lxkit.ordered_psum`: the per-rank partials of a coefficient
-matrix are gathered and summed in rank order. No vector is gathered and no
-vector-sized array is replicated: the largest array in any kernel's optimized
-HLO is a rank's own tile of the basis
-(`tests/test_bse_sp_davidson_cpu.py`, CPU provider; the device legs run the
-same `DistributedSubspacePlan` with their native tile kernels).
-
-The table is the paired form's. The unpaired form runs the same planned operations (`store`, `gram`,
-`reconstruct`) with complex coefficients, and a block still has $2n_b$ rows: the corrections fill the
-first $n_b$, and a restart may fill all of them. Its `extend` returns a third panel, $V^\dagger\mathcal
-KP$, $V^\dagger\Sigma P$ and $V^\dagger P$ where the paired form returns $V^\dagger MP$ and $V^\dagger
-P$, so the store step makes three ordered reductions instead of two. Its collectives were not
-tabulated from the optimized HLO.
-
-**What a return certifies.** `sp_davidson` returns `(omega, X, Y, info)`;
-`X` and `Y` are `(n_b, *vector_shape)` in the layout of `X0`. `info['status']`
-is `CONVERGED` only when the lowest `n_tested` roots pass (5); the other
-statuses (`ITERATION_LIMIT`, `STALLED`, `NO_DIRECTIONS`) are returned, not
-raised, and the caller's gate refuses on them (`bse_nontda`, `GATE
-nontda_davidson_converged`). `info` also holds `pair_calls` (the
-$2n_b$ of the start block included), `pair_calls_per_root`,
-`root_corrections`, `restarts`, `lam_min`, `indefinite_at`, `n_unstable`,
-`n_negative`, `metric_asym`, `orth_err` and the measured `sigma_err`
-$=\max|X_i^\dagger X_j-Y_i^\dagger Y_j-\delta_{ij}|$. Under `"continue"` the
-unstable and non-positive roots take block rows; `n_stable_tested` is the
-number of positive roots certified, and a caller that needs `n_converge` of
-them gives the block that many margin rows (`GATE nontda_davidson_block`).
-
-The unpaired form has three limits of its own, from a stress run against dense `eig`
-(2026-11-27; the operator, its routes, padding and gates passed without findings).
-(1) Its start block is $[X_0; 0]$ with unit vectors at the lowest $D$, while the roots of a
-decoupled operator order by $(D - D')/2 + \sqrt{((D + D')/2)^2 - |B_{tt}|^2}$. On operators whose
-blocks are exactly diagonal it stopped `CONVERGED` in two iterations on the invariant subspace of
-its unit vectors and returned a root up to 0.1 eV too high at the default margin of eight (26
-cases; 1.4 to 5.5 eV with fewer unit vectors than a multiplet's copies or a soft mode at a high
-diagonal). Every rotated operator (648 solves) gave the roots or a flagged stop. (2)
-$\lambda_{\min}$ bounds $\lambda_{\min}(\mathcal K)$ only over the space built: an indefinite
-$\mathcal K$ whose unstable direction is a root of negative type at $\Omega > 0$ returned
-`CONVERGED` under `refuse` with a positive $\lambda_{\min}$ and the right positive roots. The
-paired form cannot miss this (its start spans both sectors and the soft mode is its lowest root);
-the unpaired form would need one guard root of negative type, which it does not solve for. (3) A
-positive definite $\mathcal K$ with $0 < \lambda_{\min} < 10^{-13}$ of its largest diagonal entry
-is treated as not definite (both forms, the floor above); under `continue` its soft root is then
-logged with the special roots and not returned with the positive ones.
-
-`CONVERGED` certifies eigenpairs, not that they are the lowest. As for the
-planned Davidson, a root whose eigenvector neither the start block nor the
-corrections reach is not found. The BSE start block (the lowest transitions
-and five random vectors) reaches every symmetry sector. One case defeats it:
-an exactly diagonal operator, where a unit start vector is an exact
-eigenvector and the diagonal preconditioner returns the Ritz vector itself.
-There a start with fewer low-transition vectors than requested roots (a margin
-below five) converged to higher eigenpairs in 47 of 432 stress solves, and in
-none of 144 at the default margin of eight. The same stress run met `STALLED`
-with exact roots when a multiplet was larger than the block (3 of 100), and at
-$\lambda_{\min}=-10^{-12}$ of the scale, below what the pencil resolves.
-
-**Memory.** $W$ and $MW$ hold $2M$ vectors; $M$ counts real-form vectors and
-defaults to $20\,n_{converge}$ (the depth in iterations of the planned
-Davidson's $10\,n_{eig}$, twice its vectors), at least six blocks. The host
-holds $M_r$ and $S$, $2M^2$ reals. In the unpaired form the capacity counts pair vectors and the
-request is halved: $W$ and $\mathcal KW$ hold the same number of transition vectors, and the host holds
-$G$ and $\tilde S$, complex.
-
-**Measured, and where** (CPU, JAX 0.12, 2026-11-27; the GPU runs at 4 and 16
-ranks on NiO are reported with the route in [bse.md](bse.md)). On the synthetic pencils of `tests/bse_full_oracle.py` at
-240 transitions, on one device and on four emulated devices, the roots are
-within $4\times10^{-14}$ eV of the dense oracle for a positive definite
-$\mathcal K$; within $10^{-11}$ eV, the soft root included, with a soft mode
-down to $\lambda_{\min}=10^{-11}$ Ry; and the unstable roots (one or two
-imaginary pairs, a complex quadruplet, a negative real root) within
-$5\times10^{-12}$ eV (`tests/test_bse_sp_davidson_cpu.py`). The soft root of
-a stored matrix is itself defined only to
-$\varepsilon\lVert A\rVert/2\omega_1$ ($5\times10^{-10}$ eV at
-$\lambda_{\min}=10^{-9}$ Ry): the dense oracle and this solver sit that far
-from the analytic value, together. On the 128-transition spinor payload
-(8 roots and 8 margin roots, 0.01 meV) it takes 15 iterations and 436 pair
-calls, 54.5 per root, against 207 applications of $A$, 25.9 per root, for the
-planned Davidson on the Tamm–Dancoff problem (a factor 2.1;
-`tests/test_bse_full_davidson_cpu.py`).
-
-The unpaired form, on the same footing (CPU, the dense `eig` of $\Sigma\mathcal K$ as the reference,
-`tests/test_bse_sp_davidson_unpaired_cpu.py`, and `tests/test_bse_full_finite_q_cpu.py` for the
-payload): on synthetic pencils of 240 transitions its roots are
-within $4\times10^{-14}$ eV on one device and on the 2×2 mesh. On a symmetric pencil it takes 232
-pair calls for 6 roots against 248 for the paired form, and on the 128-transition payload at $Q=0$,
-with the partner set equal to the payload's own orbitals, 328 against 376, with the same roots. With
-the Olsen correction on that payload the roots are unchanged: 436 pair calls without it, 438 with it
-at `epsilon_shift` $10^{-3}$ Ry and 452 at $10^{-6}$ Ry; at finite $Q$ it takes 328 with and without.
+**Return & verification.** Returns `(omega, X, Y, info)`. `info['status']`
+uses `STATUS_NAMES` (`CONVERGED`, `ITERATION_LIMIT`, `STALLED`,
+`NO_DIRECTIONS`, `INDEFINITE`, `NOT_SYMMETRIC`, etc.); callers gate on
+`CONVERGED` (`bse_nontda`: `GATE nontda_davidson_converged`). `info` reports
+`pair_calls`, `pair_calls_per_root`, `root_corrections`, `restarts`, `lam_min`,
+`indefinite_at`, `n_unstable`, `n_negative`, `n_stable_tested`, `metric_asym`,
+`orth_err`, `sigma_err`, `paired`, and `seconds`. Verified against dense
+oracles to $\le 4\times 10^{-14}$ eV (definite, 240 transitions, 1 and 4
+devices) and $\le 5\times 10^{-12}$ eV (unstable roots) in
+`tests/test_bse_sp_davidson_cpu.py`, `tests/test_bse_sp_davidson_unpaired_cpu.py`,
+`tests/test_bse_full_davidson_cpu.py`, and `tests/test_bse_full_finite_q_cpu.py`.
 
 ## Consumers
 
 | solver | caller | operator |
 |---|---|---|
-| planned Davidson | `psp.run_nscf` ([NSCF Hamiltonian](nscf_hamiltonian.md)); `bse.bse_solve` (`solver = davidson`, the default; also `bse.exciton_bands` per $Q$) | $H_k$ on the G sphere; the BSE Hamiltonian |
-| structure-preserving Davidson | `bse.bse_nontda` (`full_bse = true` with `full_bse_solver = davidson`; `bse.exciton_bands` per $Q$) | the full BSE pair applier $AX+B\bar X$; at a finite pair momentum the Hermitian $\mathcal K$ on pair rows, unpaired form |
-
-Which BSE solver each CLI flag selects is [BSE](bse.md).
+| planned Davidson (`plan_davidson` / `davidson`) | `psp.run_nscf` ([NSCF Hamiltonian](nscf_hamiltonian.md)); `bse.bse_solve` (`solver = davidson`, default); `bse.exciton_bands` per $Q$ | $H_k$ on the $G$ sphere; TDA BSE Hamiltonian |
+| structure-preserving Davidson (`sp_davidson`) | `bse.bse_nontda` (`full_bse = true`, `full_bse_solver = davidson`); `bse.exciton_bands` per $Q$ | full BSE pair applier $AX + B\bar X$ (`paired=True`) or Hermitian $\mathcal K$ on pair rows (`paired=False`) |
+| `simple_lanczos_eig` | `solvers.dos.estimate_spectrum` | spectral bounds for DOS windowing |

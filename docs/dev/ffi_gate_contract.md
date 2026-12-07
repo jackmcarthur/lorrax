@@ -2,24 +2,42 @@
 
 One resolver for every env-gated, rank-local FFI capability: a handler called
 inside somebody else's `shard_map`, holding no communicator. Source:
-`services/lxkit/src/lxkit/gate.py`; `src/ffi/gate.py` re-exports it with the
-probe bound to `ffi_loader.probe_target`. The one gate defaults on, and a missing library refuses at
-startup; XLA is the reference path a gated handler is checked against
+`services/lxkit/src/lxkit/gate.py` (stdlib-only at import); `src/ffi/gate.py`
+re-exports the same objects with `Gate.probe` bound to `ffi_loader.probe_target`.
+The one gate defaults on, and a missing library refuses at startup; XLA is the
+reference path every native handler is gated against
 ([decisions](../architecture/decisions.md#xla-reference)).
+
+## Available gate & startup entry points — reuse instead of re-implementing
+
+| helper / object | module | role |
+|---|---|---|
+| `Gate` (`mode`, `enabled`, `platform_ok`, `require`, `resolve`, `enforce`) | `ffi.gate` / `lxkit.gate` | strict grammar, rank-disciplined announce-or-refuse for rank-local env dials |
+| `device_vendor`, `mesh_ffi_platform`, `platform_from_env`, `dial_key`, `rank_id`, `rank0`, `announce_once` | `ffi.gate` / `lxkit.gate` | vendor/leg detection (never inspect `device.platform == "gpu"`), cache keys, rank-0/local logs |
+| `GATE`, `gemm_ffi_enabled`, `require_gemm_ffi`, `gemm_batch` | `ffi.gemm` | `LORRAX_BANDS_GEMM_FFI` (CPU-only host CBLAS batched GEMM for `contract_bands`) |
+| `require_kconv`, `kconv_backend`, `stage_nvrtc_headers`, `require_fourier_plan` | `ffi.fft` | vendor-selected startup enforcement, readiness stamps, KV-store demotion, non-blocking header staging |
+| `is_lg_project_available`, `lg_project_local`, `xla_reference` | `ffi.lg_project` | dial-free probe + call for `lorrax_lg_project` (CUDA/ROCm/CPU) |
+| `locate_library`, `open_and_attest`, `native_closure_identity` | `lxkit.native_provider` | ABI-15 + dependency-closure enforcement (`dl_iterate_phdr` + node-local SHA-256 cache) |
+
+## Active `Gate` dials
 
 | gate | declared in | platforms | default | `=0` (`off_policy`) |
 |---|---|---|---|---|
 | `LORRAX_BANDS_GEMM_FFI` | `ffi/gemm.py` | cpu | `on` | `fallback`: announced, uncertified XLA einsum arm, retained because `extra="minor"` cannot ride a batched GEMM ([vendor GEMM](vendor_gemm_service.md)) |
 
-On CUDA the dial does not exist (`silent_platform_demote`): XLA's dot already
-calls cuBLAS. The k-convolution router is not a `Gate`:
-`ffi.fft.kconv_backend(mesh)` returns `mathdx` on CUDA, `plan` on cpu and
-`xla` elsewhere, and `require_kconv(mesh)` checks the nvidia-mathdx wheel and
-its targets (CUDA) or the host plan targets (cpu) at startup
-([k-convolution router](../architecture/kconv.md#router)).
-Every operation's engines, gate and code: the
-[kernel operations](../architecture/ffi_layout.md#kernel-operations) table;
-every target: the [kernel catalog](../architecture/ffi_layout.md#kernel-catalog).
+On GPU legs (`CUDA`, `ROCM`) this dial does not exist (`silent_platform_demote`):
+XLA's dot already calls cuBLAS / rocBLAS.
+
+**Non-`Gate` startup routes (`runtime._enforce_required_ffi`, step 6b):**
+- **k-convolution (`ffi.fft.require_kconv(mesh)`):** vendor-selected, never an env dial.
+  - `CUDA` (`mathdx`): enforces sm_80+ (`GATE cuda-sm80`), `nvidia-mathdx` headers (`GATE mathdx-headers`), all `KCONV_TARGETS`, then verifies the content-keyed readiness stamp or runs the fast (~25 ms) ctypes `lrx_kconv_probe_toolchain`. For `gw.*`/`bse.*` drivers, startup kicks off non-blocking `stage_nvrtc_headers()` into `/tmp`.
+  - `ROCM` (`xla` router with `kdft` factories): requires `_ROCM_KLEAD_TARGETS` + `_ROCM_KBOX_TARGETS`, then checks `_probe_kdft`'s content-keyed readiness stamp `(device_kind, hiprtc_version, liblorrax_ffi_rocm_sha256)` before running the 2×1×1 hipRTC probe.
+  - Both GPU probes use `_demote_if_any_failed` over `common.collectives.all_gather_processes` (host KV-store gather — no GPU collective program) so any per-rank failure demotes every rank uniformly to XLA and logs via `common.jax_compile_cache.record_demotion`.
+  - `cpu` (`plan`): requires `lorrax_mklfft_flat_k` and `lorrax_mklfft_gw_conv` and runs `_probe_host_engines` (2-point FFT + 1×1 GEMM when `LORRAX_BANDS_GEMM_FFI` is on; refuses `GATE plan-engine`).
+- **`LocalFourierPlan` (`ffi.fft.require_fourier_plan(mesh)`):** probes `FOURIER_PLAN_TARGETS[leg]` (`lorrax_fourier_plan_mathdx` on `CUDA`, `lorrax_fourier_plan_rocm` on `ROCM`).
+
+Every operation's engines, gate and code: [kernel operations](../architecture/ffi_layout.md#kernel-operations);
+every target: [kernel catalog](../architecture/ffi_layout.md#kernel-catalog).
 
 ## API
 
@@ -53,10 +71,11 @@ client (`lxkit.device_vendor`: `client.platform`, `client.platform_version`,
 vendor, and maps it to its leg's key in `lxkit.LEGS`: `cpu` -> `cpu`,
 `cuda` -> `CUDA`, `rocm` -> `ROCM` ([platform legs](../architecture/ffi_layout.md#platform-legs)).
 A vendor with no leg (an unrecognised GPU, a TPU) passes through unmapped, so
-no gate or loader selects a native target there; a leg whose library is not
-built (ROCM today) is refused by naming its `.so`.
+no gate or loader selects a native target there; a declared leg whose `.so` is
+missing or fails closure/ABI attestation refuses by naming its `.so` and fix.
 Before the backend exists, `lxkit.platform_from_env()` reads the same key from
-`JAX_PLATFORMS`. Tests: `tests/test_platform_vendor.py`, `tests/test_platform_legs.py`.
+`JAX_PLATFORMS`. Covered by `tests/test_native_closure.py`,
+`tests/test_kconv_xla_gate.py`, and `tests/test_subsys_kconv_rocm.py`.
 
 ### Two tiers
 

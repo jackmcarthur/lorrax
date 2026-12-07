@@ -46,9 +46,9 @@ Call it synchronously on every rank, outside any trace.
 
 | `layout` | operands | mechanism | collectives | consumers |
 |---|---|---|---|---|
-| `legacy` | ψ band axis replicated going in (`psi_xr`, `psi_yn`) | one `shard_map`: right GEMM → `psum_scatter('y')` → left GEMM → `psum_scatter('x')` | two, the large one on `'y'` | `bse.bse_ring_comm` (`extra="leading"`), `common.zeta_projection` |
-| `face` | band-distributed ψ (`psi_nmu`, `psi_mun`, 1/P); square mesh | the operator never moves. `prepare`: transpose `ppermute` of each ψ tile, then an `all_to_all` over `'y'` into the ψ_l slab (all bands, `μ/P`). `accumulate`, per band chunk sized against one local operator tile: ψ_r chunk `all_gather('x')`, local `T = O·ψ_r`, `psum_scatter('y')` of T onto the slab's μ piece, slab contraction into a rank-local `(nb, nb)` partial. `finish`: `reduce_scatter_to_band_block` | per rank `16·nk·[nb·ns·(μ_l+μ_r)/p + nb² + 3·nb·ns·μ/P]` bytes; transients ≤ one operator tile | GW Σ (`gw.ppm_tau_kernel`, `cohsex_sigma`, `photon_sigma`, `mpa.sector_sigma`) on the band-distributed ψ carrier |
-| `axis` | every band local, centroid split over one mesh axis | local slab contraction into the partial, then `reduce_scatter_to_band_block` | one, `nb²` per rank | axis-layout ψ carriers (none in production) |
+| `legacy` | ψ band axis replicated going in (`psi_xr`, `psi_yn`) | one `shard_map`: right GEMM → `ordered_psum_scatter('y')` → left GEMM → `ordered_psum_scatter('x')` | two, the large one on `'y'` | `bse.bse_ring_comm` (`extra="leading"`), `common.zeta_projection` |
+| `face` | band-distributed ψ (`psi_nmu`, `psi_mun`, 1/P); square mesh | the operator never moves. `prepare`: transpose `ppermute` of each ψ tile, then an `all_to_all` over `'y'` into the ψ_l slab (all bands, `μ/P`). `accumulate`, per band chunk sized against one local operator tile: ψ_r chunk `all_gather('x')`, local `T = O·ψ_r`, `ordered_psum_scatter('y')` of T onto the slab's μ piece, slab contraction into a rank-local `(nb, nb)` partial. `finish`: `reduce_scatter_to_band_block` | per rank `16·nk·[nb·ns·(μ_l+μ_r)/p + nb² + 3·nb·ns·μ/P]` bytes; transients ≤ one operator tile | GW Σ (`gw.cohsex_sigma`, `gw.photon_sigma`, `gw.mpa.sector_sigma`, `gw.wavefunction_bundle`, `gw.plane_wave_pipeline`) on the band-distributed ψ carrier |
+| `axis` | every band local, centroid split over one mesh axis | local slab contraction into the partial, then `reduce_scatter_to_band_block` (deferred across compacted brackets on square meshes) | one, `nb²` per rank | `gw.ppm_tau_kernel` τ row-pass stream and axis-layout ψ carriers |
 
 Face and axis require `face_shape`, refuse any `extra` other than `"none"`
 (call once per slice instead), and accept `channels ∈ {"none", "split_reim"}`.
@@ -94,15 +94,21 @@ so `split_reim` with `extra` refuses; stack `(Re O, Im O)` yourself as a real
 
 ```
 right    = contract (s', ν_local) of O_local with ψ_right_local
-right_rs = psum_scatter(right, 'y', scatter_dim=n)     # large payload
+right_rs = ordered_psum_scatter(right, 'y', scatter_dimension=n)   # large payload
 left     = contract (s, μ_local) of conj(ψ_left_local) with right_rs
-out      = psum_scatter(left, 'x', scatter_dim=m)      # small payload
+out      = ordered_psum_scatter(left, 'x', scatter_dimension=m)    # small payload
 ```
 
-Each `psum_scatter` completes a μ or ν reduction and tiles a band axis in the
-same collective. A single-stage form needs either the replicated `(m, n, k)`
-result or a `(μ, μ)` gather. The body lives inside one `shard_map`, so the SPMD
-partitioner cannot re-plan it into replicated intermediates.
+Each `ordered_psum_scatter` (`lxkit.ordered_psum_scatter`, gated by
+`tools/lint/test_reduction_lint.py` for placement-independent determinism)
+completes a μ or ν reduction and tiles a band axis in the same collective. A
+single-stage form needs either the replicated `(m, n, k)` result or a `(μ, μ)`
+gather. The body lives inside one `shard_map`, so the SPMD partitioner cannot
+re-plan it into replicated intermediates. For pure layout changes without a
+contraction (`face_to_batch_reshard`, `batch_to_face_reshard`,
+`band_to_product_r_reshard`, `permute_sharded_axis`, `shard_local_slice_pad`,
+`shard_local_update`), use the movement-only sibling `common.staged_reshard`
+([support-module index](../architecture/support_modules_index.md#collectives-reshard)).
 
 ## Encoded policies
 

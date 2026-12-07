@@ -1,10 +1,38 @@
 # Start-up, environment and caches
 
-This page owns the start-up contracts for the process environment, CPU malloc
+This page owns the start-up order, process environment freeze, CPU malloc
 arenas, concurrent on-disk caches, and the pairing of a checkout with its FFI
-libraries. The start-up steps themselves
-and their costs are in [Compilation](compilation.md#3-xla-programs). The
-variables are in the [registry](../reference/env_vars.md).
+libraries. XLA compilation and its costs are in
+[Compilation](compilation.md#3-xla-programs). The variables are in the
+[registry](../reference/env_vars.md).
+
+## 0 Startup order (`runtime.initialize_communicator_stack`) {#startup-order}
+
+Every driver calls `runtime.initialize_communicator_stack()` once at module top,
+before importing `jax` (`src/runtime/__init__.py:1934`). The order is load-bearing:
+
+| step | owner | what it guarantees |
+|---|---|---|
+| 0 | `install_failfast_excepthook` | uncaught per-rank error exits rc=1 immediately so peer collectives do not hang |
+| 0a | `runtime.source_closure.ensure_source_closure` | stdlib-only source/installed closure seal; calls `importlib.invalidate_caches()` only if `sys.path` changes or a lookup misses, and reads installed `top_level.txt` directly |
+| 1–5 | `runtime.bootstrap` | OpenBLAS spin guard, `set_default_env`, CPU collectives announcement, `jax.distributed.initialize`, first `jax.devices()` (freezes platform & allocator), failfast + ordered exit, `matmul` precision=`highest`, `jax_disallow_mesh_context_manager=True` |
+| 5b–5d | `jax_support.enforce`, `_enforce_cpu_mpi_thread_multiple`, `_enforce_gpu_placement`, `install_compile_agreement` | refuses unsupported JAX/JAXLIB, sub-`MPI_THREAD_MULTIPLE` CPU MPI, multi-GPU-per-rank or mixed-GPU jobs (exchanged via host KV store, zero GPU collectives), and installs cross-rank compile agreement |
+| 5e | `_open_device_leg_before_collectives` | opens the device FFI leg & enforces its dependency closure before NCCL/RCCL opens site network plugins; on ROCm runs synchronous `rocblas_initialize(void)` preload |
+| 6 | `common.jax_compile_cache.ensure_jax_compile_cache` | arms the persistent compile cache **before** mesh warmup and FFI probes so startup JITs hit disk on warm runs; single-node jobs short-circuit writer election to rank 0 with zero KV barriers or probe files |
+| 7 | `common.collectives.prepare_mesh` | builds the square `('x','y')` mesh, warms CPU/MPI cliques (`warm_mesh_cliques`) and GPU/NCCL channels (`runtime.nccl_warmup`: **6 ops** in one fused `jit(shard_map)` — `psum` + `all_to_all` over full mesh, `'x'`, `'y'`) |
+| 7a | `_enforce_required_ffi` | verifies required FFI targets and probes (riding the step-6 compile cache); launches non-blocking `ffi.fft.stage_nvrtc_headers()` only for `gw.*`/`bse.*` drivers (skipped when headers are already node-local); CUDA `_kconv_ready_stamp` and ROCm `_kdft_ready_stamp` skip warm probes |
+| 7b | `runtime.vendor_kernels` + `runtime.env_guard` | arms persistent vendor kernel stores (rocFFT), resolves `OPENBLAS_NUM_THREADS`, then **freezes `os.environ` additions** (§1) |
+| 8–8a | `collect_startup_facts` + `enforce_x64` | builds the live startup report (`ffi_library`, `ffi_dials`, `linalg` stay lazy unless `LORRAX_DEBUG_PRINT=1`), re-verifies `x64 = True` |
+
+**Lazy package imports and host KV-store startup gathers.** To keep cold startup
+light, `common/__init__.py`, `file_io/__init__.py`, `vcoul/__init__.py`,
+`minimax/__init__.py`, and `zeta_loader/__init__.py` use PEP 562 `__getattr__`
+lazy re-exports (`centroid/count_rule.py` likewise defers `numpy`, and
+`lxkit.legs.installed_plugin_names` memoizes `jax_plugins` scans). Small
+startup/metadata gathers (`_enforce_gpu_placement`, `ffi.fft._demote_if_any_failed`,
+`symmetry_maps.density_symmetry_check`, and `common.collectives.all_gather_processes`
+up to 64 KiB) use the host JAX coordination KV store instead of GPU
+`multihost_utils.process_allgather`.
 
 ## 1 The environment freezes at step 7b {#env-freeze}
 
@@ -102,9 +130,11 @@ is removed and the target is untouched. Use it for every new cache file.
 | cache | key | read check | publication |
 |---|---|---|---|
 | hipRTC / NVRTC kernel images (`common/rtc_build.cc`: kdft, active_gemm, active_subspace, kconv) | FNV over source, headers, defines, version files, RTC version and path; the kconv store is one directory per native closure identity (`kconv_mathdx/ffi-<12 hex>`) | magic + key + payload hash; a refused image is deleted and rebuilt | unique tmp + rename |
+| kconv / kdft startup ready stamps (`ffi.fft`: CUDA `kconv_ready`, ROCm `rocm_kdft`) | CUDA: compute capability, mathdx wheel + header SHA, NVRTC version, `liblorrax_ffi.so` SHA; ROCm: `device_kind`, `hiprtc_version`, `liblorrax_ffi_rocm.so` SHA | JSON schema + full content-key match; any mismatch re-runs the probe | `atomic_write_bytes` |
+| node-local native SHA-256 cache (`lxkit.native_provider`, `/tmp/lorrax-<uid>/native_sha256_v1.json`) | `(realpath, st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)` with a 50 ms racy-stat guard; large native `.so` files (≥ 1 MiB, max 512 entries), paired with 4-thread parallel `_prefetch_sha256` and zero-disk-fault live ELF SONAME inspection via `dl_iterate_phdr()` | user-private `0o700` dir (non-symlink, uid-checked), JSON schema + 64-hex SHA check; misses re-hash | `fcntl.flock(LOCK_EX)` + unique tmp + `os.replace` |
 | `wfn_trs` stamps (`symmetry_maps.density_symmetry_check`, in `lxkit.user_cache_dir("wfn_trs")`) | WFN identity, a module-source digest, algorithm version, nocc, tolerance; schema `wfn-trs-stamp-v2` | SHA-256 of the report, then a type and range check | `atomic_write_bytes` |
 | rocFFT kernel snapshot | rocFFT's, in one store per native closure identity (`rocfft/ffi-<12 hex>`) | rocFFT's | copy + merge + fsync + `os.replace` |
-| JAX compile cache | namespace keyed by the jax version and the location-free native closure identity (content hashes, not install paths: `…_ffi-<12 hex>_k3`); an explicit `ISDF_JAX_CACHE_DIR` is split by the same tag | JAX's | prune by atomic rename into `.trash` |
+| JAX compile cache | namespace keyed by the jax version and the location-free native closure identity (content hashes, not install paths: `…_ffi-<12 hex>_k3`, memoized across steps 6/7b/8 and skipping unloaded host leg on GPU); an explicit `ISDF_JAX_CACHE_DIR` is split by the same tag | JAX's | single-node short-circuit to rank 0; multi-node node-local elects local rank 0; prune by atomic rename into `.trash` |
 
 A `wfn_trs` stamp holds only the time-reversal verdict, but a hit skips the
 measurement and hands `trs_holds` to `WfnLoader`. A stale verdict would

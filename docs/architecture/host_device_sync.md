@@ -68,11 +68,10 @@ python tools/transfer_census.py summarize OUT_DIR --rank 0        # -> OUT_DIR/c
 | `sync:block_until_ready`, `sync:jax.block_until_ready` | the array method and the function |
 | `compile:*` | `jax_log_compiles` records: trace, executable-cache miss, persistent-cache hit |
 
-The hooks are JAX 0.9.1's. `XCENSUS_NO_FASTPATH=1` (the default) routes every jit
+The hooks target JAX 0.9 / 0.12. `XCENSUS_NO_FASTPATH=1` (the default) routes every jit
 call through Python dispatch, so repeated host arguments are seen; results stay
 bit-identical and the wall grows ~2–3 %, so a census wall is not a stage wall.
-JAX 0.9.1 does not read `JAX_TRANSFER_GUARD_*` from the environment;
-`XCENSUS_GUARD=log` sets the C++ guard through `jax.config`, as a count
+`XCENSUS_GUARD=log` sets the C++ transfer guard through `jax.config`, as a count
 cross-check. The census does not see `make_array_from_callback`, XLA's own While
 and cond predicate reads, or syncs inside FFI handlers. Count those with a
 vendor API trace (rocprofv3 on ROCm; on CUDA, nsys with one NVTX range per
@@ -110,7 +109,10 @@ exists so that later ones are not added.
 readers, timing bands). It uses the coordination-service barrier
 (`wait_at_barrier`, one id per use, 1800 s deadline), not a device all-gather.
 Without a distributed client it falls back to the device barrier and prints
-`GATE barrier_coordination` once.
+`GATE barrier_coordination` once. Small host metadata gathers (≤ 64 KiB via
+`common.collectives.all_gather_processes`, plus startup placement checks,
+FFI probe demotions, and `symmetry_maps.density_symmetry_check`) likewise run
+over the host coordination KV store with zero device syncs or XLA compiles.
 
 ## 4 `transfer_guard` gates {#transfer-guard}
 
@@ -143,7 +145,15 @@ returns the same device array afterwards. `common.collectives` and
 `device_put_process_local` itself is the sanctioned placement of a
 process-replicated host table. It declares each process's shards instead of
 letting `jax.device_put` assert cross-process equality with an all-gather
-(`LORRAX_CHECK_REPLICA=1` restores the assertion).
+(`LORRAX_CHECK_REPLICA=1` restores the assertion; `tools/lint/test_no_raw_device_put.py`
+statically forbids new raw `jax.device_put` calls outside `lxkit.placement` and
+`common.collectives`). Two focused helpers complement it:
+- `common.device_index.device_index(mesh_xy, i)`: caches replicated `int32`
+  device scalars once per `(mesh_xy, i)` with 0 XLA compiles, for traced dynamic
+  slice starts or sample IDs.
+- `common.host_read.host_tree(tree)`: packs a pytree of small replicated device
+  arrays into one contiguous byte buffer and brings all leaves to the host in a
+  single D2H read, bit for bit.
 
 ## 6 Decisions on the device, one word to the host {#device-decisions}
 
@@ -163,19 +173,22 @@ host must have them.
 
 ## 7 Loops and conditionals, both legs {#loops}
 
-XLA's GPU thunks are the same on both legs (XLA 3cc8846c, the jax-v0.9.1 pin).
+XLA's GPU thunks are the same on both legs (JAX 0.9 / 0.12).
 `WhileThunk` with a known trip count loops on the host without reading the
 predicate. Otherwise every trip copies the predicate to the host and calls
 `BlockHostUntilDone`. `ConditionalThunk` does the same once per execution.
 
-Command buffers (CUDA graphs) do not change this by default. The default
-`xla_gpu_enable_command_buffer` at that pin is FUSION, CUBLAS, CUBLASLT,
-CUSTOM_CALL, CUDNN, DYNAMIC_SLICE_FUSION: WHILE and CONDITIONAL are not in it
-(`xla/debug_options_flags.cc`; checked on the installed jaxlib 0.9.1 through
-the dumped `.debug_options`). No LORRAX FFI handler declares command-buffer
-compatibility, so a LORRAX custom call also ends a captured graph. On CUDA the
-loop predicates therefore go to the host exactly as on ROCm, unless a deck adds
-WHILE and CONDITIONAL to the flag and the body is capturable.
+Command buffers (CUDA graphs) do not change this by default: `WHILE` and
+`CONDITIONAL` are not in the default `xla_gpu_enable_command_buffer` set, and
+no LORRAX FFI handler declares command-buffer compatibility, so a LORRAX custom
+call also ends a captured graph. On CUDA the loop predicates therefore go to the
+host exactly as on ROCm, unless a deck adds `WHILE` and `CONDITIONAL` to the
+flag and the body is capturable.
+
+For Σ band extrapolation (`use_band_extrapolation`), `gw.ppm_tau_kernel`,
+`gw.mpa.sigma`, and `gw.mpa.sector_sigma` compact live brackets per τ node into
+a single `jax.lax.fori_loop(0, n_live, ...)`, executing only live brackets and
+skipping mode-7 convolutions on empty brackets completely.
 
 Fe V2 measured at P=1 on ROCm (rocprofv3, lane lsync):
 - The Σ window node loop: 1650 τ nodes, 1676 DtoH / 1664 syncs, 1.01 per trip.
@@ -229,6 +242,6 @@ there in this form ([SlabIO](slab_io.md#api)):
 
 | site | CUDA | ROCm |
 |---|---|---|
-| Σ active-range GEMM (`ACTIVE_LOCAL_ROUTE`) | `native`: bounds D2H + stream sync per call (`cublas/local_active_gemm_ffi.cc`), two guard conds per call | `device`: bounds read on the device, 0 ([ROCm leg](rocm_leg.md#active-gemm)) |
-| distributed eigh / LU at small n (`distrib_la.resolve`) | cuSOLVERMp at every n: `info` D2H + sync per call, per stack member in the batched handlers | one-device route (eigh n ≤ 16384, LU n ≤ 8192); no in-handler sync |
-| active subspace (`NATIVE_HANDLERS`) | `blas`: descriptor D2H + sync per call | `devsize`: descriptors read on the device |
+| Σ active-range GEMM (`ACTIVE_LOCAL_ROUTE`) | `device`: NVRTC FP64 DMMA active-range kernel reads bounds on the device, 0 host syncs | `device`: hipRTC FP64 MFMA active-range kernel reads bounds on the device, 0 host syncs ([ROCm leg](rocm_leg.md#active-gemm)) |
+| distributed eigh / LU (`distrib_la.resolve`, `plan`) | cuSOLVERMp batched eigh (`lorrax_cusolvermp_batched_eigh`, `ROUTE_BACKEND_BATCHED`, also preferred for single-matrix eigh): async device `infos[nq]` + `jax.lax.pmax`, 0 `cudaStreamSynchronize`; cuSOLVERMp LU `read_info` agrees via `ncclAllReduce`; small `n` follows unified `decide_route` / batch-reshard | one-device route (eigh `n ≤ 16384`, LU `n ≤ 8192`) with 0 in-handler sync; ELPA batched eigh (`lorrax_elpa_batched_eigh`) uses async device `infos` |
+| active subspace (`NATIVE_HANDLERS`) | `devsize`: descriptors read on the device, 0 host syncs | `devsize`: descriptors read on the device, 0 host syncs |

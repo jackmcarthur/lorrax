@@ -1,161 +1,151 @@
 # Substrate services
 
-*Which capabilities are services, which of them expose a backend choice to
-the caller, and the boundary a caller must not cross. Each service's caller
-contract lives on its own page, linked from the inventory. Levels and import
-rules are on [the three levels](layers.md); the vendor library behind each
-routine, and the gate that proves it built, is on [the FFI layer](ffi_layout.md).*
+*Which capabilities are services, which expose a backend choice to callers, the
+layering boundary, and where to grab canonical 2D-mesh routines instead of
+rewriting them. Individual service contracts live on their own pages; levels
+and import rules are on [the three levels](layers.md); native FFI bindings and
+build gates are on [the FFI layer](ffi_layout.md).*
+
+## Reuse this for… (canonical 2D-mesh routines)
+
+| task | exact symbol | module | mesh sharding (`('x','y')`) | inputs → outputs |
+|---|---|---|---|---|
+| Driver startup & the one 2D square mesh | `initialize_communicator_stack()` | `runtime` | builds `RUNTIME.mesh` (`px == py`) | `platform='gpu'|'cpu'` → `RuntimeStack` (call before `import jax`) |
+| Load `WFN.h5` ψ(G) band-sharded | `WfnLoader(path, mesh=mesh_xy).load(...)` | `wfn_loader` | `P(None, ('x','y'), None, None)` | `(bands, k)` → `(n_k, nb_pad, ns, ngkmax)` c128 (+ `.box_index_dev`, `.kvecs`) |
+| One-pass G-slot ψ(G) store + centroid faces | `load_parent_psi_G(...)` | `common.psi_G_store` | G-slot `P(None,None,None,('x','y'))`; faces `P(None,'x',None,'y')` / `P(None,None,'x','y')` | `(wfn, mesh_xy, meta, band_range, ...)` → `ParentPsiG` (supports off-box `centroid_lattice`, `on_chunk`) |
+| Real-space charge/current/spin density `ρ(r)` | `rho_from_wfns(...)` | `gw.qsgw_density` | in `P(None,('x','y'),None,None)` + opt `U` `P(None,'x','y')`; out replicated | `(psi_G, occ, kweights, mesh, box_index, fft_grid, ...)` → `ρ(r)` `(nx,ny,nz)` / 4-current / `(ns,ns,nx,ny,nz)` |
+| G-space charge density `ρ(G)` on FFT box | `rho_r_to_G(rho_r, *, mesh=mesh_xy)` | `gw.qsgw_density` | replicated 3D FFT (`make_sharded_fftn_3d`, `norm='backward'`) | `rho_r` `(nx,ny,nz)` → `rho_G` `(nx,ny,nz)` c128 |
+| Hartree potential `V_H(r)` & `⟨mk\|V_H\|nk⟩` | `hartree_potential_from_rho`, `direct_field_matrices` | `gw.hartree` | `V_H(r)` replicated; `⟨m\|V_H\|n⟩` `P(None,'x','y')` (`return_sharded=True`) | `(rho_r, wfn)` → `V_H(r)` Ry; `(wfn, sym, meta)` → `ExactHartreeMatrices` |
+| Band-window densities & q=0 feature metric | `build_feature_metric_diagonal(...)` | `centroid.sampling_metric` | band-sharded via `rho_from_wfns(..., per_k=True)` | `(wfn, sym, left, right, gamma_mode, dist_mesh)` → `s(r)` (+ optional `(rho_L, rho_R)`) |
+| G-flat ψ → FFT box / r-space / centroids / r-chunks | `to_box`, `to_rbox`, `to_rmu`, `to_rchunk`, `load_centroids_band_chunked` | `common.wfn_transforms` | preserves band sharding `P(None,('x','y'),None,...)`; `LocalFourierPlan` / `local_ifftn3` | `(psi_G, box_index, fft_grid, mesh=mesh_xy, ...)` → sharded box/r/centroid array |
+| Collective sharded HDF5 slab read/write | `SlabIO(path, *, mode, mesh)` | `file_io.slab_io` | any `NamedSharding` on `mesh` | `write_slab` / `read_slab` / `read_slabs` / `read_multi` / `read_small` |
+| Read `zeta_q.h5` G-flat slabs | `ZetaLoader(path, mesh=mesh_xy).read_zeta_G_slab(...)` | `zeta_loader` | `P(None, ('x','y'), None)` | `(q_offset, q_count, mu_offset, mu_count)` → `(Q, μ, ngkmax)` c128 |
+| Distributed dense LA, 2D SUMMA, active-range GEMM, subspace | `plan`, `matmul`, `gemm_plan`, `panel_matmul`, `plan_subspace`, `plan_orthogonalization` | `distrib_la` | 2D face `P(None,'x','y')` or `P('x','y')` | `(op, mesh, backend=...)` → trace-safe callable / plan |
+| k-axis convolutions & spatial 3D FFTs | `make_kconv_*` / `make_kfft_*`; `local_{i,}fftn3` / `LocalFourierPlan` | `ffi.fft`; `common.fft_helpers`, `common.fourier_plan` | k-axis replicated inside `shard_map`; spatial local | fused cuFFTDx (CUDA) / hipRTC `kdft` (ROCm) / FFTW3 (CPU) |
+| IBZ ⇄ full-BZ crystal symmetry & unfolds | `SymMaps`, `KStarMap`, `unfold_isdf_operator`, `QirrOperator`, `device_load_tables` | `symmetry_maps` | `P(None,'x','y')` operators; `P(None,'x')`/`P(None,'y')` load tables | `(wfn)` / `(V_q_ibz, ...)` → canonical tables & unfolded tiles |
+| Bare/truncated Coulomb tables & q→0 cell averages | `CoulombGeometry.from_wfn`, `get_kernel`, `v_qG_table`, `lr_channels`, `scalar_resolvent_head` | `vcoul` | host NumPy (+ jitted Voronoi fold / distributed `Bulk3D.q0_average_screened`) | `(kernel, q_frac, gvec_components, geometry=...)` → `v(q+G)` `(n_q, ngkmax)` f64 |
+| Frequency quadrature rules (screening, Σ, tangential, Matsubara) | `serve`, `analytic_box_rule`, `response_group_rules`, `ResponseGroupTree`, `response_laplace_rule`, `matsubara_response_rule`, `damped_line_rule` | `minimax` | host NumPy/SciPy (pure node builders) | domain & tolerance → certified nodes/weights/rules |
+| Rank-ordered reductions, zero-allgather placement & memory admission | `ordered_psum`, `ordered_psum_scatter`, `device_put_process_local`, `memory.admit` | `lxkit` (re-exported in `common.collectives`) | inside `shard_map` / process-local | deterministic sums across ranks; process-local staging; byte-budget admission |
 
 ## What a service is {#what-is-a-service}
 
 A capability is a service when it has all four of:
 
-1. **An interface a caller can use without knowing the backend.** The caller
-   states *what* in its own vocabulary (a path, a mesh, a spec, an operand),
-   never *how*.
+1. **An interface a caller can use without knowing the backend.** Callers state
+   *what* (a path, a mesh, a spec, an operand), never *how*.
 2. **A stated guarantee strong enough to design against.** SlabIO: nothing
    larger than one rank's tile is materialised. `distrib_la`: a resolved
-   backend name is a promise, so the call cannot fail for an availability
-   reason.
-3. **Something that varies underneath, per machine**: a vendor library, a
-   transport, a driver generation. Where nothing varies, the module is a
-   helper, not a service.
-4. **A gate proving it built right**, or a stated admission that there is
-   none.
+   backend name is a promise that cannot fail for availability reasons.
+3. **Something that varies underneath, per machine** (vendor library,
+   transport, driver generation). Where nothing varies, the module is a helper
+   or single-owner service.
+4. **A gate proving it built right**, or a stated admission that there is none.
 
 ## The service inventory {#inventory}
 
 ### Backend services
 
-| service | the call a caller makes | varies underneath | caller picks the backend? | contract |
+| service | the call a caller makes | varies underneath | caller picks backend? | contract |
 |---|---|---|---|---|
-| **`file_io.slab_io`** | `SlabIO(path, *, mode, mesh)` → `create_dataset` / `write_slab` / `read_slab` / `read_slabs` | the phdf5 handler, its MPI and HDF5, Lustre striping, collective buffering | **no**, by design ([below](#choice)) | [SlabIO](slab_io.md) |
-| **`ffi.io`** | `open_file(path, *, mesh, mode)` → `write_sharded_slab` / `read_sharded_slab` / `read_kchunk_union_sharded` | CUDA or host library, from the mesh's devices | no | [FFI layer §5](ffi_layout.md); SlabIO is its only transport consumer |
-| **`ffi.fft`** (entered through `common.fft_helpers`) | the k-convolution router's factories (`make_fused_conv_kpair`, `make_kconv_klead`, `make_kfft_klead`, …) and `make_flat_k_fft` | nvidia-mathdx on CUDA; FFTW3-ABI plans on cpu; the XLA backend (`jnp.fft`) elsewhere | no: the device vendor decides, and no variable or deck key selects a route | [k-convolution family](kconv.md#router) |
-| **`ffi.gemm`** | `gemm_batch(a3, b3)` inside the caller's own `shard_map` | the CBLAS provider, and whether it has a batched entry | no: `LORRAX_BANDS_GEMM_FFI` is on/off, cpu only | `src/ffi/gemm.py` |
-| **`distrib_la`** | `plan(op, mesh_xy, *, backend=…)` → `plan(A_tile)` / `plan.batched(A_stack)`, plus `matmul`, `gemm_plan` | ScaLAPACK, cuSOLVERMp, ELPA or native, per op, machine and mesh geometry; GEMM is `panel_matmul` in XLA | **yes**, by design, through the `linalg` deck key ([below](#choice)) | [`distrib_la`](../services/distrib_la/api.md) |
-| **`wfn_loader`** | `WfnLoader(path, *, mesh=None, backend='auto')` | `eager` (h5py) or `phdf5` (one collective read through `SlabIO.read_slabs`) | escape hatch only: `LORRAX_WFN_BACKEND` | [`wfn_loader`](../services/wfn_loader.md) |
-| **`ffi.common.ffi_loader`** over `lxkit.native_provider` | `get_lib(platform)`, `probe_target(target, platform)` | which library pair: a sealed bundle or a build tree | no: `LORRAX_FFI_SO` / `LORRAX_FFI_HOST_SO` pin a path, and a pin that is not a file refuses | [how a run selects the pair](../installation/ffi-build.md#loader) |
-| **`common.collectives`** | `prepare_mesh()`, `gather_k_blocks()` | NCCL on CUDA; MPI on CPU | no: the CPU transport is a deployment fact | [transports](../environment/transports.md) |
-| **`runtime`** | `initialize_communicator_stack()` | allocator, plugin discovery, CPU or GPU backend, network transport | no | [below](#runtime) |
-| **`common.jax_compile_cache`** | called once by `runtime` | filesystem, world size, jaxlib generation | no | — |
+| **`file_io.slab_io`** | `SlabIO(path, *, mode, mesh)` → `create_dataset` / `write_slab` / `read_slab` / `read_slabs` / `read_multi`, plus `StreamedBank` | PHDF5 FFI on CUDA / ROCm / CPU (or emulated-CPU `_SerialBackend`), MPI/HDF5, Lustre striping, DVS gate | **no**, by design ([below](#choice)) | [SlabIO](slab_io.md) |
+| **`ffi.io`** | `open_file(path, *, mesh, mode)` → `ffi_write_call` / `ffi_read_call` / `ffi_read_multi_call` / `read_kchunk_union_sharded` | CUDA (`liblorrax_ffi.so`), ROCm (`liblorrax_ffi_rocm.so`), or CPU (`liblorrax_ffi_host.so`) leg from mesh devices | no | [FFI layer §5](ffi_layout.md); `SlabIO` is its only transport consumer |
+| **`ffi.fft`** (entered through `common.fft_helpers`) | `make_fused_conv_kpair`, `make_kconv_klead*`, `make_kfft_klead*`, `make_kconv_chi_*`, `make_plane_fft_gather`, `make_flat_k_fft` | CUDA `nvidia-mathdx` (cuFFTDx); ROCm hipRTC `cpp/kdft/` (modes up to axis 40/128); CPU FFTW3-ABI; plain XLA elsewhere | no: device vendor decides | [k-convolution family](kconv.md#router) |
+| **`ffi.gemm`** | `gemm_batch(a3, b3)` inside caller's `shard_map` | host CBLAS provider (`lorrax_mklblas_gemm_batch`) | no: `LORRAX_BANDS_GEMM_FFI` is CPU on/off opt-out only | `src/ffi/gemm.py` |
+| **`distrib_la`** | `plan(op, mesh_xy, *, backend=…)` → `plan(A)` / `plan.batched(A)`, plus `matmul`, `gemm_plan`, `panel_matmul`, `plan_subspace`, `plan_orthogonalization` | ScaLAPACK/PBLAS (CPU), cuSOLVERMp + `active_gemm_device` (CUDA), ELPA / rocSOLVER + `active_gemm_device` (ROCm), or native XLA | **yes**, via deck key `linalg` ([below](#choice)) | [`distrib_la`](../services/distrib_la/api.md) |
+| **`wfn_loader`** | `WfnLoader(path, *, mesh=None, backend='auto', qe_schema=None)` | `eager` (per-rank h5py) or `phdf5` (`SlabIO.read_slabs` + on-device unfold) | escape hatch only: `LORRAX_WFN_BACKEND` | [`wfn_loader`](../services/wfn_loader.md) |
+| **`ffi.common.ffi_loader`** over `lxkit.native_provider` | `get_lib(platform)`, `probe_target(target, platform)` | sealed bundle vs build tree across CUDA/ROCm/CPU; Wave 19.5 node-local flock-locked SHA-256 cache + `dl_iterate_phdr()` SONAME inspection | no (`LORRAX_FFI_SO` / `_HOST_SO` pin an explicit file path) | [how a run selects the pair](../installation/ffi-build.md#loader) |
+| **`common.collectives`** | `prepare_mesh()`, `gather_k_blocks()`, `spill_to_host()`/`restore_from_host()`, `agree_io_error()`, `rank0_read()`, `rank0_transaction()` | NCCL (CUDA), RCCL (ROCm), MPI (CPU); `ordered_psum*` and `device_put_process_local*` from `lxkit` | no: transport is a deployment fact | [transports](../environment/transports.md) |
+| **`runtime`** | `initialize_communicator_stack()` | allocator, plugin discovery, CUDA/ROCm/CPU leg, network transport, compile cache | no | [below](#runtime) |
+| **`common.jax_compile_cache`** | `ensure_jax_compile_cache()`, `install_compile_agreement()` (called by `runtime`) | filesystem, world size, jaxlib generation, 1-node writer short-circuit | no | [compilation](compilation.md) |
 
 ### Single-owner services
 
-These packages under `services/` hold one source of truth two or more drivers
-need. Nothing varies underneath them per machine, so they carry no backend
-choice; they are services for property 1 and for the public-API rule below.
+Packages under `services/` that hold one source of truth shared across drivers
+(no backend choice; strict top-level public API):
 
 | package | owns | contract |
 |---|---|---|
-| `symmetry_maps` | IBZ↔full-BZ tables, star maps, unfolds, the 2c TRS check | [`symmetry_maps`](../services/symmetry_maps.md) |
-| `minimax` | certified quadrature tables and their refusals | [`minimax`](../services/minimax.md) |
-| `vcoul` | bare and truncated Coulomb kernels | [`vcoul`](../services/vcoul.md) |
-| `zeta_loader` | the `zeta_q.h5` format and its readers; collective reads go through SlabIO | [`zeta_loader`](../services/zeta_loader.md) |
-| `lxkit` | native-provider attestation, the gate and probe vocabulary, launcher and placement policy | `services/lxkit/` |
+| `symmetry_maps` | IBZ ⇄ full-BZ tables (`SymMaps`), star maps, sharded/device-table unfolds, directed edges, refined centroid lattices, 2c TRS check (Wave 19.5 host KV-store gather) | [`symmetry_maps`](../services/symmetry_maps.md) |
+| `minimax` | runtime quadrature rules (screening, Σ boxes, tangential response trees, Matsubara, damped MPA) and their certificates; lazy SciPy | [`minimax`](../services/minimax.md) |
+| `vcoul` | 3D/2D/0D Coulomb kernels, exact slab WS polygon q→0 cubature, bulk mini-BZ head, LR channels, BGW parity; Wave 19.5 PEP 562 lazy `__init__.py` | [`vcoul`](../services/vcoul.md) |
+| `zeta_loader` | `zeta_q.h5` format probe (zero-JAX), header surface (rank-0 broadcast), collective `SlabIO` slab/union reads, local h5py reads | [`zeta_loader`](../services/zeta_loader.md) |
+| `lxkit` | stdlib-only foundation: `memory` (`admit`/`book`/`room`), `legs` (CUDA/ROCm/CPU), `native_provider` (closure attestation & node-local SHA-256 cache), `collectives` (`ordered_psum*`), `placement` (`device_put_process_local*`), `gate`, `probe`, `cache` (`atomic_write_bytes`) | `services/lxkit/` |
 
 ### The runtime entry {#runtime}
 
-`runtime.initialize_communicator_stack()` is called once, at the top of a
-driver, above the driver's own `import jax`. In order it installs the
-fail-fast excepthook, seals the source closure, sets the environment before
-jax reads it (including the one GPU pool policy), selects the CPU-collectives
-transport, runs `jax.distributed` (auto-detected when `SLURM_NTASKS > 1`),
-picks GPU or CPU, enforces the JAX generation, builds the run's mesh with
-every communicator created, enforces the required FFI backends, enables the
-compile cache and prints the rank-0 startup report. It returns a `RuntimeStack` whose `mesh` is the run's
-mesh; never build a second one. `runtime.finalize_process(rc)` is the
-sanctioned driver exit. The startup report and its debug form are described
-in the [environment overview](../environment/overview.md#startup-block);
-knob spellings are in [`env_vars.md`](../reference/env_vars.md). A dial missing from
-the report is a defect.
+`runtime.initialize_communicator_stack()` is called **once**, at the top of a
+driver **above `import jax`**, in this load-bearing order (Wave 19.5):
+
+- `0`–`5`: install fail-fast excepthook, seal source closure, set env defaults
+  (x64, GPU pool policy, glibc malloc, CPU plugin skip), select CPU collectives
+  transport, run `jax.distributed.initialize()`, resolve CUDA/ROCm/CPU backend.
+- `5b`–`5e`: enforce supported JAX generation, verify CPU `MPI_THREAD_MULTIPLE`
+  and 1-GPU-per-process placement, install cross-rank compile agreement, open
+  the device FFI leg and preload native BLAS code objects **before** the first
+  NCCL/RCCL communicator binds site plugins.
+- `6`–`7b`: arm `ensure_jax_compile_cache()` **ahead of** `prepare_mesh()` so
+  `warm_mesh_cliques` / `nccl_warmup` (trimmed to 6 ops) hit the persistent
+  compile cache on warm runs; enforce required FFI gates (`_enforce_required_ffi`)
+  and leg vendor first-use policies (`runtime.vendor_kernels`).
+- `8`–`8a`: print rank-0 startup report and verify resolved `jax_enable_x64`.
+
+It returns a `RuntimeStack` whose `.mesh` is the run's one square `('x','y')`
+mesh; never construct a second mesh. Exit via `runtime.finalize_process(rc)`.
+Report format: [environment overview](../environment/overview.md#startup-block);
+knobs: [`env_vars.md`](../reference/env_vars.md).
 
 ### Backends are not services {#ffilinalg}
 
-`distrib_la._scalapack`, `._elpa` and `._cusolvermp` are backends of the
-`distrib_la` public API. Call sites reach them through `distrib_la.backend_module()`
-or a plan; a `src/` import of one fails `tools/lint/test_layering.py`.
-The distrib_la benches in `services/distrib_la/bench/` import
-`distrib_la._cusolvermp` directly.
+`distrib_la._scalapack`, `._elpa`, `._cusolvermp`, `._active_local_device`, and
+`local_eigh` (rocSOLVER) are internal backends behind `distrib_la`'s public
+API; importing a submodule from `src/` fails `tools/lint/test_layering.py`.
 
-`ffi.gate` is the mechanism, not a service: `lxkit.gate`, the resolver behind
-the environment dial `LORRAX_BANDS_GEMM_FFI` and the owner of the vendor
-platform key. `distrib_la` does not use its dials, because its choice
-comes from the deck and it resolves once from arguments.
+`ffi.gate` wraps `lxkit.gate` (backing `LORRAX_BANDS_GEMM_FFI` and
+`mesh_ffi_platform`); `distrib_la` resolves from its deck key and arguments
+without env dials.
 
-Not services, although callers find them beside the services:
-`common.contract_bands`, `common.staged_reshard` and `common.sharding_fit`
-(movement patterns with no vendor library; `contract_bands` consumes
-`ffi.gemm`), `common.timing` (instrumentation), `runtime.xla_memory` (a
-read-only mirror of jaxlib's environment parse).
+Movement/instrumentation helpers beside the services (not services):
+`common.contract_bands`, `common.staged_reshard`, `common.sharding_fit`,
+`common.timing`, `runtime.xla_memory`.
 
 ## Which services expose a choice, and which hide one {#choice}
 
-**SlabIO hides the choice.** A caller states a path, a mode, a mesh and
-logical shapes, and gets tiles. There is no `backend=` argument and no deck
-key, because every alternative moved the same bytes to the same place at
-equal or worse cost: a rank-0 gather is an out-of-memory at the design size,
-not a slow tier ([`decisions.md`](decisions.md), 2026-08-05). A deployment that
-cannot serve the tile path refuses at open.
+- **SlabIO hides the choice.** No `backend=` argument or deck key; any
+  gathering alternative OOMs at production scale ([`decisions.md`](decisions.md)
+  2026-08-05). Missing PHDF5 FFI refuses at open.
+- **`distrib_la` exposes the choice.** The deck key
+  `linalg = local | distributed | auto` chooses dense-stage layout without env
+  dials. Explicit requests refuse rather than silently downgrade; `auto` picks
+  via `decide_route` / byte pricing and announces on rank 0
+  ([`distrib_la` backends](../services/distrib_la/backends.md#the-deck-dial)).
+- **`wfn_loader` exposes an escape hatch.** `LORRAX_WFN_BACKEND` (`eager` or
+  `phdf5`) is allowed only because both backends are tested bit-identical.
+- **FFT and GEMM hide backend choice.** `ffi.fft` routes purely by device
+  vendor; `LORRAX_BANDS_GEMM_FFI=0` is a CPU-only announced XLA fallback
+  ([XLA reference ruling](decisions.md#xla-reference)).
 
-**`distrib_la` exposes the choice.** The one deck key `linalg = local |
-distributed` chooses the layout of every dense stage, and the package reads
-no environment. The environment grants capability (which `.so`); the deck
-makes the choice. The backends have different costs for
-different shapes: the native q-batched path solves many small matrices at
-once, the distributed backends spread one large matrix over the mesh, and
-only the caller knows which it holds. An explicit request never demotes; only
-`auto` demotes, with a rank-0 announcement naming geometry or capability as
-the cause. The vocabularies and the resolution policy are on the
-[`distrib_la` backends](../services/distrib_la/backends.md#the-deck-dial) page.
-
-**`wfn_loader` exposes an escape hatch.** `LORRAX_WFN_BACKEND` (`eager` or
-`phdf5`) is defensible only because a parity test holds the two backends
-byte-identical: the choice cannot change an answer.
-
-**The FFT and GEMM paths expose no backend choice.** The k-convolution router
-picks its backend from the device vendor alone. `LORRAX_BANDS_GEMM_FFI` is a
-capability switch on cpu; `=0` selects an announced XLA fallback. A vendor
-route is kept only where it beats the XLA path
-([XLA reference ruling](decisions.md#xla-reference)).
-
-**The rule.** Expose a choice only where the alternatives have different
-costs that the call site, not the deployment, can judge, and then either hold
-the alternatives to a parity contract or document the cost difference.
-Deployment facts (which MPI, which HDF5, which FFTW3 `.so`) belong to the
-environment and to [the FFI layer](ffi_layout.md); call-site facts (many small
-tiles or one large one) belong in the deck.
+**The rule:** expose a choice only where alternatives have distinct costs that
+the call site (not deployment) must judge, backed by a parity contract or
+explicit cost trade-off.
 
 ## The boundary {#boundary}
 
-[The three levels](layers.md) assigns each service its level (`lxkit` and
-`distrib_la` are L3; the single-owner packages take the L1 default), and
-imports run downhill only. Three rules hold at every call site:
+[The three levels](layers.md) assigns service levels (`lxkit` and `distrib_la`
+are L3; single-owner services default to L1), with downhill-only imports:
 
-* **The package is the public API.** A `src/` module imports a service's top-level
-  package, never a submodule (`tools/lint/test_layering.py` rule 6).
-* **Drivers never name a backend.** The backend is chosen inside a service,
-  from a deck key or the mesh platform.
-* **Announce or refuse.** A demotion is announced from the rank it happened
-  on; an explicit request that cannot be honoured raises with the reason and
-  the fix. Resolve-time checks (platform, geometry, handler probe, grammar)
-  fire when a factory or plan is built; trace-time checks (dtype, rank,
-  extents) fire inside the returned callable.
+- **The package is the public API.** `src/` imports top-level service packages
+  only (`tools/lint/test_layering.py` rule 6).
+- **Drivers never name a backend.** Backend resolution stays inside the service.
+- **Announce or refuse.** Demotions announce; impossible explicit requests
+  refuse with reason and fix. Resolve-time checks run at factory/plan creation;
+  trace-time checks run on operand dtype/rank/extent.
 
 ## Adding a service
 
-One module owns the pattern. Use a typed `Gate` or explicit parameters, never
-loose environment reads. Refuse at resolve time where the fact is known
-there, and at trace time where it is not. Make every announcement greppable
-and rank-disciplined. A factory-time dial goes into `ffi.FFI_DIAL_ENV` and
-`ffi.ffi_dial_key()`, so it enters kernel cache keys and the compile cache's
-cross-rank fingerprint.
-`tools/lint/test_layering.py` enforces the level.
-
-Decide explicitly whether the caller picks the backend, and record why.
-Default to *no*: a dial whose settings are "correct" and "worse in every
-measured respect" is not a choice, and each one costs a router, a vocabulary,
-a deck key and a refusal per entry point. Add the row to the
-[inventory](#inventory), the operation and its gate to the
-[kernel operations](ffi_layout.md#kernel-operations) table, and each
-machine's library to [the FFI layer §3a](ffi_layout.md#3a-the-dependency-matrix).
+Use a typed `lxkit.Gate` or explicit parameters (never loose env reads). Refuse
+at resolve time where known, trace time otherwise. Keep announcements greppable
+and rank-disciplined. Put factory-time dials into `ffi.FFI_DIAL_ENV` /
+`ffi.ffi_dial_key()` so compile caches fingerprint them. Update the
+[inventory](#inventory),
+[kernel operations](ffi_layout.md#kernel-operations), and
+[dependency matrix](ffi_layout.md#3a-the-dependency-matrix).

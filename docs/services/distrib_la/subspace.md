@@ -1,230 +1,168 @@
 # distrib_la: the active subspace
 
-Iterative eigensolvers (Davidson, Lanczos) grow a basis of vectors, project
-the operator into it and diagonalize the small projected matrix. Under `jit`
-every array shape is fixed at compilation, while the basis grows at run time.
-This page describes the `distrib_la` plans that reconcile the two: buffers of
-fixed capacity, of which only an active prefix or window is ever computed on.
-It is for someone writing or debugging an iterative solver; the solvers
-themselves are [Iterative eigensolvers](../../architecture/iterative_eigensolvers.md),
-and the layouts and promise semantics are [the API](api.md).
+Iterative eigensolvers grow a basis of vectors under `jax.jit`, where array
+shapes are static while the active basis size changes at every iteration. This
+page documents `distrib_la`'s fixed-capacity active-subspace and CGS2
+orthogonalization plans, which allocate buffers once at capacity $M$ and
+compute only on runtime `[start, start+count)` rows. The solvers built on them
+are [Iterative eigensolvers](../../architecture/iterative_eigensolvers.md); mesh
+layouts and promise semantics are in [the API](api.md).
+
+## What lives here & when to reuse it
+
+| Task | Entry point | Source module | Sharding contract | Complexity / caveats |
+|---|---|---|---|---|
+| Full active-subspace plan (local or distributed) | `distrib_la.plan_subspace` | `distrib_la.subspace` | Row axis 0 unsharded; vector axes cover every nontrivial mesh axis | `complex128` + JAX x64 required; CUDA & ROCm both use zero-sync `devsize` kernels |
+| One-device native GPU subspace plan | `distrib_la.plan_local_subspace`, `LocalSubspacePlan` | `distrib_la.active_subspace` | Single-device operands (refuses distributed/CPU via `GATE subspace_native`) | 7 `devsize` handlers (`active_devsize.cc`) + `_capacity_eigh`; zero per-call host sync |
+| Standalone CGS2 orthogonalization | `distrib_la.plan_orthogonalization` | `distrib_la.subspace` | Same as `plan_subspace` | Omits eigensolver/QR state; `native_collectives=True` is CUDA-only (`cuda_nccl`) |
+| Route query | `distrib_la.subspace_route`, `SUBSPACE_ROUTE` | `distrib_la.subspace` | Process leg key (`cpu`/`CUDA`/`ROCM`) | `{"cpu": "host", "CUDA": "native", "ROCM": "native"}`, fallback `"xla"` |
 
 ## The objects
 
-A plan fixes three integers before tracing: the **capacity** $M$ (the most
-vectors the basis can hold), the Ritz count `n_eig` (the eigenpairs returned)
-and the maximum **block width** $b$ (the most vectors added or orthogonalized
-at once; `max_block_size`, default `n_eig`). Every array below is `complex128`
-and allocated once at its full size.
+A plan fixes three Python integers before tracing: **capacity** $M$, Ritz
+count `n_eig`, and maximum **block width** $b$ (`max_block_size`, default
+`n_eig`). Every array is `complex128` and allocated once at full capacity:
 
 | object | shape | meaning |
 |---|---|---|
-| basis $V$ | `(M, *vector_shape)` | basis vectors as rows; rows past the active count are never read |
-| images $HV$ | `(M, *vector_shape)` | the operator applied to each basis row |
+| basis $V$ | `(M, *vector_shape)` | basis vectors as rows; inactive rows are never read (may hold NaN) |
+| images $HV$ | `(M, *vector_shape)` | operator applied to each basis row |
 | projected matrix $H$ | `(M, M)` | $H_{ij} = \langle v_i \vert H \vert v_j\rangle$ on the active block |
-| block $P$ | `(b', *vector_shape)`, $b' \le b$ | new directions (corrections, Krylov block) |
+| block $P$ | `(b', *vector_shape)`, $b' \le b$ | new directions / corrections |
 | coefficients $C$ | `(M, b')` | overlaps $\bar V P^{\mathsf T}$, or Ritz coefficients `(M, n_eig)` |
 
-The run-time state is a pair of integer scalars, `start` and `count` (or the
-active size `active`), naming the rows in use. They are traced values, so
-changing them never recompiles; changing $M$, $b$ or `vector_shape` does.
-`vector_shape` is the caller's: `(n,)` for a flat vector, `(n_spinor,
-n_G)` for a plane-wave band, `(n_c, n_v, n_k)` for a BSE trial vector. When the
-vectors are distributed, `vector_sharding` is a `NamedSharding` whose first
-(row) axis is unsharded and whose vector axes cover every mesh axis of extent
-above 1, so no vector is ever held whole by fewer than all ranks.
+Runtime window indices (`start`, `count`, `active`) are traced integer scalars,
+so growing the basis never triggers recompilation. When distributed,
+`vector_sharding` must be a `NamedSharding` with axis 0 unsharded (`None`) and
+trailing axes partitioning across every mesh axis of extent $> 1$ (no vector
+is ever gathered onto fewer than all ranks).
 
-## Planning
+## Planning and routes
 
 ```python
 from distrib_la import plan_subspace
 
 plan = plan_subspace(capacity=M, n_eig=k, vector_sharding=sharding,
                      max_block_size=b, native_collectives=False)
-print(plan.workspace_specs)          # scratch the plan adds, before lowering
+print(plan.workspace_specs)   # declared scratch before lowering
 ```
 
-`plan_subspace(*, capacity, n_eig, vector_sharding=None, max_block_size=None,
-native_collectives=False)` checks `1 ≤ n_eig ≤ capacity < 2³¹`, JAX x64 and the
-sharding rule above, then resolves one provider from the process's platform
-leg. The per-leg row is `distrib_la.subspace.SUBSPACE_ROUTE` (a backend
-preference of this service, like `COMPLEX_EIGH_ROUTE`; `subspace_route()` reads
-it); a vendor with no leg takes the XLA route:
+`plan_subspace(*, capacity, n_eig, vector_sharding=None, max_block_size=None, native_collectives=False)`
+validates `1 <= n_eig <= capacity < 2**31`, `jax_enable_x64`, and
+`vector_sharding`, then selects a provider from `SUBSPACE_ROUTE`
+(`{"cpu": "host", "CUDA": "native", "ROCM": "native"}`, unknown vendor → `"xla"`):
 
-| route | leg | provider | how the operations run |
+| route | leg | plan class | mechanism |
 |---|---|---|---|
-| `native` | CUDA, ROCM | `LocalSubspacePlan` | the `lorrax_active_subspace_*` handlers on the active dimensions only; implementation per leg `active_subspace.NATIVE_HANDLERS`: cuBLAS and cuSolverDn (CUDA, `blas`), run-time compiled kernels reading the window on the device (ROCM, `devsize`, `active_devsize.cc`) |
-| `xla` | reference; a vendor with no leg | `XlaSubspacePlan` | device products on the active window (power-of-two row slices, no padded rows enter arithmetic) and `eigh_local` on the active block; no host callback |
-| `host` | cpu | `CpuSubspacePlan` | NumPy BLAS/LAPACK inside `jax.pure_callback` on the active rows |
-| — | any, `vector_sharding` over more than one device | `DistributedSubspacePlan` | wraps the provider in `shard_map`: each rank works on its own vector tile and only coefficient matrices are summed across the mesh |
+| `native` | CUDA, ROCm | `LocalSubspacePlan` | 7 run-time-compiled device-descriptor handlers (`active_devsize.cc`, `NATIVE_HANDLERS = {"CUDA": "devsize", "ROCM": "devsize"}`) reading `[start, count]` on device + `_capacity_eigh` — **zero per-call host sync** |
+| `xla` | reference / unmapped leg | `XlaSubspacePlan` | Power-of-two row-slice device products (`_active_local.interval_rows`, width $\le 256$) + `eigh_local` on static extents $64, 128, \dots, M$; no host callback |
+| `host` | CPU | `CpuSubspacePlan` | Active-slice NumPy BLAS/LAPACK via `jax.pure_callback` (uses `np.asarray` views to avoid CPU dispatch deadlocks) |
+| distributed wrapper | any (`mesh.size > 1`) | `DistributedSubspacePlan` | Wraps local plan in `shard_map`; each rank operates on its vector tile and sums only `(M, b')` / `(M, M)` coefficients via `lxkit.ordered_psum` |
 
-**The XLA route.** `gram`, `reconstruct` and `orthogonalize` slice only the
-selected rows: the interval is cut into power-of-two widths (at most 256), each
-a statically shaped product chosen by `lax.switch`; the whole buffer is one
-product. `project` multiplies the new image rows against the whole basis and
-keeps the first `active` rows of the result (a product row reads only its own
-basis row, so a NaN tail is still excluded). `eigh` solves the smallest of the
-static extents 64, 128, … below `capacity`, then `capacity`, that holds the
-active block. The inactive diagonal is shifted to twice the block's Gershgorin
-bound, so those eigenvalues sort above every active one. Arithmetic therefore
-stays within a factor two of the active size above 64. Invalid run-time windows
-return NaN (a traced program cannot raise); the native and host routes raise.
-It is the reference every native row is gated against
-(`tests/test_subspace_native_gate.py`, tol 1e-12 relative to the XLA result on
-the same device). ROCm took it from 2026-10-15 (the host route cost bse 517
-callbacks at P=4 and made the solver jits uncacheable) until the native port.
+**Zero-sync GPU native route (`LocalSubspacePlan`).** Both CUDA and ROCm run
+the same leg-neutral `devsize` handlers (`src/ffi/cpp/active_subspace/active_devsize.cc`,
+compiled via NVRTC/hipRTC and cached under `user_cache_dir('active_subspace')`):
 
-**The ROCM native route has no per-call host sync.** Its handlers
-(`active_devsize.cc`) read `start`/`count` (and `m`, `columns`,
-`compute_image`) on the device: tall-skinny product kernels with fixed-order
-k-split partials in the declared `blas` scratch, a thread-per-entry combine,
-`project` as one product plus a conjugate-transpose mirror. An invalid window
-poisons the outputs with NaN (as the XLA route) instead of raising. The
-eigensolve reads no size either: the capacity matrix (active block, inactive
-diagonal distinct values in [2b, 4b), b the block's Gershgorin bound) is
-reflected (rocSOLVER `zheevd` fails on structured complex matrices) and solved
-through the shared `local_eigh` per-leg policy: the native batch-1 target
-inside its measured window, jaxlib outside it. The capacity path must respect
-that window too: a later 72×72 correction Gram near the identity returned
-nonfinite native eigenvectors with `info=0`, while jaxlib solved the same
-reflected matrix. No rank threshold or driver window is changed. Inactive
-rows still receive finite high sentinels before the solve; missing output
-values remain `+∞` and unused vectors zero. The provider workspace is priced
-by `local_eigh_workspace`, including the jaxlib route outside the native
-window; cost remains O(capacity³) per call.
-`lorrax_active_subspace_eigh` and `_distributed_ortho` are CUDA-only.
+- `NATIVE_LOCAL_OPS` probes **7** targets: `lorrax_active_subspace_{project, reconstruct, ortho, store, gram, subtract, subtract_gram}` (the eigensolve runs through `_capacity_eigh` rather than a custom FFI handler).
+- Every op reads its `[start, count]` / `[active, columns, compute_image, start]`
+  descriptor on the device with zero D2H copy and zero stream sync; invalid
+  runtime windows poison outputs with NaN (matching `XlaSubspacePlan`).
+- **`_capacity_eigh`:** mirrors the active block's lower triangle, fills the
+  inactive diagonal with distinct shifted sentinels in $[2b, 4b)$ ($b$ the
+  block's Gershgorin bound) so active eigenvalues sort first, and solves via
+  `local_eigh._solve` (ROCm conjugates by the fixed Householder reflector
+  $H A H$; CUDA solves directly without reflector). Missing eigenvalues return
+  `+inf` and unused columns zero. Cost is $O(M^3)$ per call with zero host sync.
+- `plan_local_subspace(*, capacity, n_eig, max_block_size=None)` resolves the
+  one-device native plan directly, refusing CPU (`GATE subspace_native`) or any
+  missing handler with no silent fallback.
 
-`plan_local_subspace(*, capacity, n_eig, max_block_size=None)` is the
-one-device native plan of the process's device leg alone; it refuses on a CPU
-process (GATE subspace_native) and when any of the eight handlers (`eigh`,
-`project`, `reconstruct`, `ortho`, `store`, `gram`, `subtract`,
-`subtract_gram`) is missing, naming it. There is no CPU or XLA fallback for a
-device process with a missing handler, because either would hide a cost the caller planned around.
+`tests/test_subspace_native_gate.py` gates the native CUDA/ROCm plans against
+`XlaSubspacePlan` to `1e-12` relative on the same device.
 
 ## The operations
 
-Each operation touches only the active rows, so cost follows the basis size
-in use, not the capacity.
-
-| method | computes | data that moves between ranks |
+| method | computes | cross-rank communication |
 |---|---|---|
-| `store(V, HV, P, HP, start, count)` | writes `count` new rows at `start`, in place (input/output aliased) | none |
-| `project(V, HV, active, H, start, count)` | the new rows and columns of $H$ against the first `active` rows | the new panel only, `psum`'d |
-| `gram(V, P, active, start=)` | $C = \bar V_{[start, start+active)} P^{\mathsf T}$ | `(M, b')` coefficients, `psum`'d |
-| `eigh(H, active)` | the lowest `n_eig` eigenpairs of the leading `active × active` block; missing values are `+∞`, unused columns zero | none (replicated input) |
-| `reconstruct(V, HV, C, active, template, columns=, compute_image=, start=)` | $X = C^{\mathsf T} V$ and $HX = C^{\mathsf T} HV$ over the active rows | none |
-| `orthogonalize(V, P, active, start=)` | CGS2 of $P$ against the selected rows (below) | coefficients only |
-| `qr(P)` | reduced QR of a block (`batched_chol_qr2` locally, `distributed_chol_qr2` / TSQR when distributed) | small Gram / R factors |
-| `normalize(P, rank)` | whitens the first `rank` rows of a correction block by a second Gram | through `project`/`eigh` |
+| `store(V, HV, P, HP, start, count)` | writes `count` rows at `start` in place (aliased) | none |
+| `project(V, HV, active, H, start, count)` | new rows/cols of $H$ against `[0, active)` | new panel only, `ordered_psum` |
+| `gram(V, P, active, *, start=0)` | $C = \bar V_{[start, start+active)} P^{\mathsf T}$ | `(M, b')` coefficients, `ordered_psum` |
+| `eigh(H, active)` | lowest `n_eig` pairs of leading `active × active` block (missing `+inf`, unused cols `0`) | none (replicated `H`) |
+| `reconstruct(V, HV, C, active, template, *, columns=None, compute_image=True, start=0)` | $X = C^{\mathsf T} V$, $HX = C^{\mathsf T} HV$ on active rows | none |
+| `orthogonalize(V, P, active, *, start=0)` | CGS2 of `P` against `[start, start+active)` | coefficients only |
+| `qr(P)` | reduced QR via `batched_chol_qr2` (local) or `distributed_chol_qr2` (distributed) | small `(b', b')` Gram (or stacked $R$ on TSQR fallback) |
+| `normalize(P, rank)` | second-Gram whitening of the first `rank` rows (square block-sized plan) | via `project` |
 
-`project` reduces only the new panel because $H$ is already replicated:
-re-summing the old block would multiply it by the rank count.
-
-**CholQR2 and TSQR.** All four subspace plans (`LocalSubspacePlan`,
-`CpuSubspacePlan`, `XlaSubspacePlan`, `DistributedSubspacePlan`) delegate `qr`
-to `distrib_la.chol_qr`: local tall-skinny blocks run `batched_chol_qr2`
-(two-pass Cholesky-QR2 using GEMM + `potrf` + `trsm`, replacing slow sequential
-Householder `geqrf`/`orgqr`), and distributed blocks run `distributed_chol_qr2`
-(two-pass distributed Gram all-reduce + Cholesky, falling back automatically to
-TSQR on rank-deficient or ill-conditioned blocks whenever a Cholesky factor is
-non-finite or non-PD). Both paths preserve $\lVert Q^\dagger Q - I\rVert \le
-10^{-13}$ and exact subspace projection parity $\le 10^{-12}$, including on
-rank-deficient or zero inputs. When TSQR runs on the fallback path, each rank
-factors its local tile, gathers only the reduced $R$ factors (`(P·b, b)`, the
-`qr_stacked_r` scratch), takes the QR of that small stack and applies each
-rank's slice of its $Q$ to the local factor. A tile with fewer entries than the
-block width contributes its reduced height.
+**CholQR2 with TSQR fallback.** Every plan's `qr` delegates to
+`distrib_la.chol_qr`: local blocks run `batched_chol_qr2` (two-pass
+GEMM + Cholesky + `triangular_solve`, falling back to `jnp.linalg.qr` when
+ill-conditioned), and distributed blocks run `distributed_chol_qr2` (reducing
+only `(b', b')` Gram via `lxkit.ordered_psum`, entering exact TSQR
+synchronously on every rank if Cholesky fails or loses orthogonality). Both
+maintain $\lVert Q^\dagger Q - I\rVert \le 10^{-13}$.
 
 ## CGS2 orthogonalization {#cgs2}
 
-$$
-C = \bar Q\,P^{\mathsf T}, \qquad P \leftarrow P - C^{\mathsf T} Q,
-$$
+$$C = \bar Q\,P^{\mathsf T}, \qquad P \leftarrow P - C^{\mathsf T} Q,$$
 
-applied twice, with $Q$ the selected basis rows $[start, start+count)$ and the
-vector axes flattened. Two passes bound the projection round-off; they cannot
-repair a basis that is not orthonormal or a different inner product (the
-symplectic BSE orthogonalization is a separate operation). The operation does
-not normalize $P$, detect its rank, or orthogonalize vectors within the block;
-`qr` and `normalize` do that. An empty interval returns $P$ unchanged, and
-inactive basis rows may hold NaNs.
+applied twice against basis rows $Q = V_{[start, start+count)}$. Does not
+normalize `P` or orthogonalize within `P` (`qr`/`normalize` do that); an empty
+interval leaves `P` unchanged; inactive basis rows may contain NaN.
 
-`plan_subspace(...).orthogonalize` is one route. For a caller that needs CGS2
-without an eigensolver, `plan_orthogonalization(*, capacity, max_block_size,
-vector_sharding=None, native_collectives=False)` returns the callable alone,
-with no eigensolver workspace:
+For standalone CGS2 without eigensolver/QR state, call
+`plan_orthogonalization(*, capacity, max_block_size, vector_sharding=None, native_collectives=False)`:
 
 ```python
 from distrib_la import plan_orthogonalization
 
 ortho = plan_orthogonalization(capacity=512, max_block_size=32,
                                vector_sharding=sharding)
-# basis (512, *vector_shape), block (b ≤ 32, *vector_shape), complex128
-block = ortho(basis, block, count, start=start)   # start, count may be traced
+block = ortho(basis, block, count, start=start)   # complex128; start/count traced
 ```
 
-Operands must be `complex128` with `basis.shape[0] == capacity`, matching
-vector shapes and `1 ≤ block.shape[0] ≤ max_block_size`. `start` and `count`
-must agree across ranks, and every rank must issue the calls in the same
-order. `ortho.backend` names the resolved implementation:
+`start` and `count` must agree across ranks. `ortho.backend` reports the
+resolved implementation:
 
-| `backend` | when | mechanism |
+| `ortho.backend` | when | mechanism |
 |---|---|---|
-| `cuda` / `rocm` | one GPU | local cuBLAS / rocBLAS CGS2, block input aliased to the output |
-| `cuda_jax_collectives` / `rocm_jax_collectives` | distributed GPU (default) | local Gram; an in-place subtraction fused with the next Gram; a final in-place subtraction; two JAX `psum`s of the fixed `capacity × b` coefficients |
-| `cuda_nccl` | distributed CUDA GPU (the ROCM leg refuses by GATE subspace_native_collectives: the handler needs cuSOLVERMp's NCCL context), `native_collectives=True`, one GPU per process on the whole `('x','y')` mesh | one native handler updates the block in place and all-reduces only the `count × b` active coefficients per pass; a fixed-size exchange first checks that every rank holds the same interval |
-| `xla_jax_collectives` | distributed, XLA route | device products on local tiles; two JAX `psum`s of the fixed `capacity × b` coefficients per pass |
-| `xla` | one device, XLA route | both passes as device products |
-| `jax_collectives` | distributed CPU | host callbacks on local tiles, capacity-sized JAX coefficient reductions |
-| `cpu_callback` | one CPU device | both passes in one NumPy callback |
+| `cuda` / `rocm` | one GPU | `lorrax_active_subspace_ortho` (`devsize`, zero host sync, `P` aliased) |
+| `cuda_jax_collectives` / `rocm_jax_collectives` | distributed GPU (default) | local `gram` → `ordered_psum` → fused `subtract_gram` (`P` aliased) → `ordered_psum` → `subtract` (`devsize`, zero host sync) |
+| `cuda_nccl` | distributed CUDA with `native_collectives=True` (1 GPU/process on full `('x','y')` mesh; ROCm refuses with `GATE subspace_native_collectives`) | `lorrax_active_subspace_distributed_ortho` (`active_ops.cc`): reuses cuSOLVERMp's NCCL context, checks range agreement via a fixed-size exchange, all-reduces only the `count × b'` active coefficients per pass |
+| `xla` / `xla_jax_collectives` | XLA route (1 device / distributed) | `XlaSubspacePlan` device products (+ two `ordered_psum`s when distributed) |
+| `cpu_callback` / `jax_collectives` | CPU (1 device / distributed) | NumPy `pure_callback` on local tiles (+ two `ordered_psum`s when distributed) |
 
-The local subtraction handlers retain the declared aliases when available. If
-the compiler supplies a separate block output because the input is still live,
-they first copy that block on the same device stream; a separate next-Gram
-output is initialized in full after consuming the input coefficients. No
-additional hidden buffer is allocated by either handler.
-
-`native_collectives=True` is opt-in because the NCCL context it reuses (the
-service's cuSOLVERMp context) has its own setup time and device memory;
-planning with it is collective, and its calls must not come from concurrent
-host threads. Each route probes its handlers at planning
-(`lorrax_active_subspace_ortho`; `_gram`, `_subtract`, `_subtract_gram`;
-`_distributed_ortho`) and refuses by name when one is missing.
+`native_collectives=True` is opt-in because it initializes cuSOLVERMp's NCCL
+context (collective at plan time, not safe from concurrent host threads, and
+adds host range checks/stream synchronization on that context).
 
 ## Memory and synchronization
 
-`workspace_specs` lists the XLA-owned scratch a plan adds, so a caller can
-admit it before lowering:
+`workspace_specs` declares XLA-owned scratch added by the plan:
 
-| entry | shape | purpose |
-|---|---|---|
-| `eigh` | `M² + lwork` complex128 | the projected eigensolve; `lwork` is cuSolverDn's query at planning |
-| `eigenvalues`, `info` | `M` float64, one int32 | eigensolve outputs |
-| `gram` | `(M, b)` complex128 | coefficients |
-| `blas` | 4 MiB | cuBLAS workspace bound to each call's stream |
-| `qr_r`, `qr_stacked_r` | `(b, b)`, `(P·b, b)` complex128 | QR factors |
-| `orthogonalization_ranges` | `2P` int32 | the `cuda_nccl` interval check |
+| entry | shape & dtype | present on | purpose |
+|---|---|---|---|
+| `gram` | `(M, b)` `complex128` | `LocalSubspacePlan` (+ `DistributedSubspacePlan`) | local overlap coefficients |
+| `blas` | `(4 MiB,)` `uint8` | `LocalSubspacePlan` (+ `DistributedSubspacePlan`) | k-split partials scratch (`devsize`) / cuBLAS scratch (`cuda_nccl`) |
+| `qr_r` | `(b, b)` `complex128` | `LocalSubspacePlan` (+ `DistributedSubspacePlan`) | local QR factor |
+| `qr_stacked_r` | `(P·b, b)` `complex128` | `DistributedSubspacePlan` | TSQR fallback gathered $R$ factors |
+| `orthogonalization_ranges` | `(2P,)` `int32` | `DistributedSubspacePlan` with `cuda_nccl` only | cross-rank interval agreement check |
 
-The XLA route declares none (its scratch is XLA temporaries). Native
-context allocations, CPU callback temporaries and host LAPACK workspace are not
-in it either; read the compiled schedule from
-`memory_analysis()`. An undonated block must stay unchanged, so XLA may copy
-it; a surrounding `jit` can donate it when the caller no longer needs it.
-
-Every CUDA operation copies its small `start`/`count` descriptor to the host
-and synchronizes the stream before calling cuBLAS or cuSolverDn with those
-dimensions. A solver loop is therefore fully staged in one executable but is
-not a host-free CUDA graph. On CPU the callbacks give fixed compiled shapes and
-active arithmetic, but their host transfers and LAPACK workspace are outside
-the memory contract.
+`XlaSubspacePlan` and `CpuSubspacePlan` declare `{}` (their scratch is XLA
+temporaries or host LAPACK memory). On GPU, every local `devsize` op and
+`_capacity_eigh` runs **without** per-call host synchronization; only the
+opt-in `cuda_nccl` handler synchronizes for its NCCL range check, and CPU
+`pure_callback` transfers to host. Inspect full buffer schedules via
+`executable.memory_analysis()`.
 
 ## Consumers
 
-Planned Davidson (`solvers.davidson_fixed`, used by `psp.run_nscf`), block
-and single-vector Lanczos (`solvers.lanczos`), used by `bse.bse_solve` and
-`bse.exciton_bands`, all take their plan from `plan_subspace`
-([Iterative eigensolvers](../../architecture/iterative_eigensolvers.md)).
-The structure-preserving Davidson of the full BSE (`solvers.bse_sp_davidson`)
-takes two plans (capacity, and one block) and calls `store`, `gram` and
-`reconstruct` from a host loop, one compiled program per step; it takes the
-real part of each Gram matrix and never calls `orthogonalize` or `eigh`.
+- **Planned block Davidson** (`solvers.davidson_fixed`, used by `psp.run_nscf`,
+  `bse.bse_solve`, and `bse.exciton_bands`) allocates two plans (capacity $M$
+  and block $b$) from `plan_subspace`.
+- **Structure-preserving Davidson** (`solvers.bse_sp_davidson`, used by
+  `bse.bse_nontda` and `bse.exciton_bands`) uses `store`, `gram`, and
+  `reconstruct` from two `plan_subspace` plans in a host loop with fixed-shape
+  buffers (it never calls `orthogonalize` or `eigh`).
+
+*(Note: jitted block Lanczos was retired on 2026-11-27; `solvers.lanczos.simple_lanczos_eig`
+is a standalone Python loop for DOS bounds and does not use `plan_subspace`.)*
