@@ -283,7 +283,8 @@ def test_shared_prewarm_pool_hoisted_and_rocm_portable():
     assert "struct PrewarmTask" in rtc_h
     assert "void prewarm_enqueue(PrewarmTask task, bool urgent = false);" in rtc_h
     assert "void prewarm_drain();" in rtc_h
-    assert "for (int i = 0; i < 2; ++i) workers_.emplace_back" in rtc_cc
+    assert "std::clamp(hw / 4u, 2u, 4u)" in rtc_cc
+    assert "for (int i = 0; i < n_workers; ++i) workers_.emplace_back" in rtc_cc
     assert "class PrewarmPool" not in kconv_cc
     assert "rtc::prewarm_enqueue(" in kconv_cc
     assert "lorrax_ffi::rtc::prewarm_drain();" in kconv_cc

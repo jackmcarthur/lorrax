@@ -5188,11 +5188,14 @@ static void enqueue_siblings(const DevProps& dp, int trigger_mode, bool include_
                              int nkx, int nky, int nkz, int ns, int pair_variant, int chi_flags,
                              std::string_view mathdx_root, std::string_view cubin_dir) {
     if (cubin_dir.empty() || nkx * nky * nkz <= 2 || ns < 1 || ns > 4) return;
-    if (include_trigger && (trigger_mode == 1 || trigger_mode == 6))
+    if (include_trigger && (trigger_mode == 1 || trigger_mode == 6)) {
         enqueue_one(dp, trigger_mode, nkx, nky, nkz, ns, ns, pair_variant, mathdx_root, cubin_dir, /*urgent=*/true);
+        if (trigger_mode != 6)
+            enqueue_one(dp, 6, nkx, nky, nkz, ns, ns, pair_variant, mathdx_root, cubin_dir, /*urgent=*/true);
+    }
     struct Spec { int mode, ns, nsr, variant; };
     std::vector<Spec> specs;
-    if (trigger_mode != 6) specs.push_back({6, ns, ns, pair_variant});
+    if (!include_trigger && trigger_mode != 6) specs.push_back({6, ns, ns, pair_variant});
     if (chi_flags & kPrewarmChiM11fWhole) specs.push_back({11, ns, ns, 1});
     if (chi_flags & kPrewarmChiM11fLive)  specs.push_back({11, ns, ns, 1 | kLiveBit});
     if (chi_flags & (kPrewarmChiM11fWhole | kPrewarmChiM11fLive)) specs.push_back({3, 1, 1, 0});

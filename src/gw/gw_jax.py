@@ -202,7 +202,7 @@ class _GWStages:
 		return False
 
 
-def _setup_runtime() -> None:
+def _setup_runtime(mesh_xy=None) -> None:
 	"""Pre-init MPI for the one parallel-HDF5 transport.
 
 	**phdf5 ``MPI_Init_thread``**: when the slab-IO backend is the phdf5
@@ -232,6 +232,14 @@ def _setup_runtime() -> None:
 			f"non-parallel writer to fall back to and that is deliberate; "
 			f"see docs/architecture/slab_io.md."
 		) from exc
+	if mesh_xy is not None:
+		try:
+			from ffi.fft import stage_nvrtc_headers
+			from ffi.gate import mesh_ffi_platform
+			if mesh_ffi_platform(mesh_xy) == "CUDA":
+				stage_nvrtc_headers()
+		except Exception:  # noqa: BLE001
+			pass
 
 
 def _compute_static_head(
@@ -2033,7 +2041,7 @@ def _run_gw_stages(args, _t_main, _pre_main, opened):
 	    _config_provenance, do_screened) = opened
 	_report_head_and_photon_policy(config, report)
 	mesh_xy = RUNTIME.mesh
-	_setup_runtime()
+	_setup_runtime(mesh_xy)
 	from file_io.hdf5_owner import probe as _hdf5_probe
 	_hdf5_probe("startup", print_fn=print0)
 	(

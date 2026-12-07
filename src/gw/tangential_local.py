@@ -481,25 +481,19 @@ def pack_round(fields, widths, nodes, infinity, infinity_width, *, extent, halve
     live = _live_mask(mesh_xy, slots, int(real))
     table = device_points(mesh_xy, nodes)
     per_half = states // int(halves)
-    # Pad narrower state panels one triplet at a time to ONE common width
-    # ``max_w`` so ``_pack_round_place`` compiles ONCE per round instead of
-    # once per distinct panel width; trailing zero columns leave
-    # ``_retained_count`` and active entries bit-for-bit identical.
+    # Keep each distinct panel width native (e.g. narrow 72-col line panels vs
+    # 288-col imaginary panels): ``precompile_reduce_round_ahead`` already
+    # precompiles every distinct width concurrently on background threads (0 ms
+    # foreground), avoiding 4x scatter overhead and extra padding allocations.
     widths_i = [int(w) for w in widths]
-    max_w = max(widths_i)
-    top = max(max_w, int(infinity_width))
+    top = max(max(widths_i), int(infinity_width))
     rungs = tuple(int(column_extent(c)) if c else 0 for c in range(top + 1))
-    ladder = rungs[:max_w + 1]
-    place = _pack_round_place(*key, max_w, int(halves), int(extent), ladder)
     for s, width in enumerate(widths_i):
-        panels = tuple(
-            p if width == max_w else _pad_columns(p.sharding, p.shape, max_w)(p)
-            for p in (panels_k[s] for panels_k in fields)
-        )
+        ladder = rungs[:width + 1]
         half = min(s // per_half, int(halves) - 1)
-        accs, state = place(
-            accs, panels, live, state, table, device_index(mesh_xy, s),
-            device_index(mesh_xy, half))
+        accs, state = _pack_round_place(*key, width, int(halves), int(extent), ladder)(
+            accs, tuple(panels[s] for panels in fields), live, state, table,
+            device_index(mesh_xy, s), device_index(mesh_xy, half))
     out = _pack_round_finish(*key, int(blocks), int(infinity_width))(accs, state, live, infinity[0])
     return out
 
@@ -898,15 +892,15 @@ def precompile_reduce_round_ahead(
     live_abs = S((slots,), jnp.bool_, sharding=bsh)
     table_abs = S((len(tables["nodes"]),), jnp.complex128, sharding=rep)
     idx_abs = S((), jnp.int32, sharding=rep)
-    max_w = max(widths_i)
-    top = max(max_w, infinity_width)
+    top = max(max(widths_i), infinity_width)
     rungs = tuple(int(column_extent(c)) if c else 0 for c in range(top + 1))
-    ladder = rungs[:max_w + 1]
-    panels_abs = tuple(S((slots, n, max_w), jnp.complex128, sharding=bsh) for _ in range(3))
-    futs.append(_local_compile_ahead_once(
-        _pack_round_place(*key, max_w, halves, extent, ladder),
-        accs_abs, panels_abs, live_abs, state_abs, table_abs, idx_abs, idx_abs,
-    ))
+    for w in dict.fromkeys(widths_i):
+        ladder = rungs[:w + 1]
+        panels_abs = tuple(S((slots, n, w), jnp.complex128, sharding=bsh) for _ in range(3))
+        futs.append(_local_compile_ahead_once(
+            _pack_round_place(*key, w, halves, extent, ladder),
+            accs_abs, panels_abs, live_abs, state_abs, table_abs, idx_abs, idx_abs,
+        ))
     qi_abs = S((slots, n, infinity_width), jnp.complex128, sharding=bsh)
     futs.append(_local_compile_ahead_once(
         _pack_round_finish(*key, blocks, infinity_width),

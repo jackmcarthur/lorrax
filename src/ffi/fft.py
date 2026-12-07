@@ -1325,10 +1325,18 @@ def prewarm_gw_kgrid(
 ) -> None:
     """Best-effort background NVRTC precompile of GWJAX kconv + zeta cubins at WFN open (CUDA-only)."""
     try:
-        # Enqueue urgent zeta_mubatch kconv kernels (mode=1, mode=6) FIRST, then
-        # mode=10 plane FFT (also urgent), then fourier_pair (needed later in V(q)).
-        # PrewarmPool workers immediately grab mode=1/6 and mode=10 during setup/WFN
-        # load so mode=6 never waits behind a 7 s fourier_pair compile.
+        # Enqueue the slowest zeta-critical kernels (mode=10 plane FFT and
+        # LocalFourierPlan cuBLASDx pair, ~7-10 s each) FIRST as urgent tasks,
+        # immediately followed by kconv run (mode=1 & mode=6 urgent, then
+        # screening/sigma siblings). With 4 PrewarmPool workers per rank, all 4
+        # zeta cubins + all 6 screening/sigma siblings start compiling in
+        # parallel at t=0 across peer ranks with zero queue inversion.
+        if plane_spec is not None:
+            nb, nc, rows = (int(v) for v in plane_spec)
+            prewarm_plane_fft(mesh, nb, nc, rows)
+        if fourier_pair is not None:
+            n1, k1, n2, k2 = (int(v) for v in fourier_pair)
+            prewarm_fourier_pair(mesh, n1, k1, n2, k2)
         kg = tuple(int(v) for v in kgrid)
         if (len(kg) == 3 and min(kg) >= 1 and max(kg) <= KCONV_AXIS_MAX
                 and math.prod(kg) > 2 and kconv_backend(mesh, kg) == "mathdx"):
@@ -1338,12 +1346,6 @@ def prewarm_gw_kgrid(
                 | (8 if include_m7 else 0)
             )
             _prewarm_mathdx(mesh, "run", *kg, int(ns), int(pair_variant), int(chi_flags))
-        if plane_spec is not None:
-            nb, nc, rows = (int(v) for v in plane_spec)
-            prewarm_plane_fft(mesh, nb, nc, rows)
-        if fourier_pair is not None:
-            n1, k1, n2, k2 = (int(v) for v in fourier_pair)
-            prewarm_fourier_pair(mesh, n1, k1, n2, k2)
     except Exception:  # noqa: BLE001
         pass
 

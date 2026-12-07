@@ -420,12 +420,13 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                                              column_extent=column_extent, logical_n=logical_n)
                 sc_k_cap = getattr(meta, "tangential_k_capacity", None)
                 multi_round = len(rounds) > 1 or sc_k_cap is not None
+                use_headroom = (sc_k_cap is not None) or (execution == 'face' and multi_round)
                 carrier_key = ("scalar", logical_n, ordered, odd_moments)
                 infinity_width = recipe_infinity_width(
                     infinity, recipe, column_extent=column_extent, logical_n=logical_n,
                     key=carrier_key if multi_round else None,
                     history=carrier_history(meta) if multi_round else None,
-                    headroom=0.05 if multi_round else 0.0)
+                    headroom=0.05 if use_headroom else 0.0)
                 round_min_extent = 0
                 if multi_round and line_half_per_q is not None and real > 0:
                     half_states = len(round_states) // 2 if ordered else len(round_states)
@@ -439,7 +440,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                     round_counts, widths, [st[0] for st in round_states], infinity_counts, infinity_width,
                     column_extent=column_extent, ordered=ordered, odd_moments=odd_moments,
                     key=carrier_key, history=carrier_history(meta),
-                    headroom=SC_ROUND_HEADROOM if multi_round else 0.0,
+                    headroom=SC_ROUND_HEADROOM if use_headroom else 0.0,
                     full_capacity_below=FULL_CAPACITY_PENCIL_MAX if multi_round else 0,
                     min_extent=round_min_extent)
                 side = int(tables["active"].shape[-1])

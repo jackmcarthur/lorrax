@@ -403,6 +403,38 @@ def _leading_dense_batch_kernel(
 
 
 @lru_cache(maxsize=16)
+def _flatten_batch_leading(mesh):
+    """Flatten batch-layout ``(B, S, n, n)`` -> ``(B*S, n, n)`` rank-locally (zero comms)."""
+    from jax import shard_map
+    in_spec = P(("x", "y"), None, None, None)
+    out_spec = P(("x", "y"), None, None)
+
+    def _flat(a_loc):
+        return a_loc.reshape((-1,) + a_loc.shape[-2:])
+
+    return jax.jit(
+        shard_map(_flat, mesh=mesh, in_specs=(in_spec,), out_specs=out_spec, check_vma=False),
+        out_shardings=NamedSharding(mesh, out_spec),
+    )
+
+
+@lru_cache(maxsize=32)
+def _unflatten_batch_leading(mesh, leading_local: tuple[int, ...]):
+    """Restore rank-local ``(local_b*S, n, r)`` -> ``(local_b, S, n, r)`` (zero comms)."""
+    from jax import shard_map
+    in_spec = P(("x", "y"), None, None)
+    out_spec = P(("x", "y"), *((None,) * (len(leading_local) + 1)))
+
+    def _unflat(a_loc):
+        return a_loc.reshape(leading_local + a_loc.shape[-2:])
+
+    return jax.jit(
+        shard_map(_unflat, mesh=mesh, in_specs=(in_spec,), out_specs=out_spec, check_vma=False),
+        out_shardings=NamedSharding(mesh, out_spec),
+    )
+
+
+@lru_cache(maxsize=16)
 def _take_batch_slab(mesh, ndim: int):
     """Extract local slab ``s`` ``(P, n, n)`` from batch-layout ``(B,[S,]n,n)`` (zero comms)."""
     from jax import shard_map
@@ -448,8 +480,8 @@ def _native_eigh_for_batch(mesh, n: int, eigh_plan):
 def precompile_subspace_eigh_ahead(mesh, n_batch: int, n: int, width: int, *,
                                    rcond: float | None = None, multiplet_tol: float = 1e-6,
                                    n_sub: int | None = None, herm_sign: float = 0.0):
-    """Overlap canonical ``(P, n, n)`` ``_leading_subspace_batch_kernel`` XLA compile with I/O."""
-    del n_batch, n_sub, herm_sign
+    """Overlap batched ``(n_flat, n, n)`` ``_leading_subspace_batch_kernel`` XLA compile with I/O."""
+    del herm_sign
     n, width = int(n), int(width)
     bucket = _subspace_bucket(n, width)
     if bucket is None:
@@ -458,7 +490,8 @@ def precompile_subspace_eigh_ahead(mesh, n_batch: int, n: int, width: int, *,
     if rcond is None:
         rcond = n * float(np.finfo(np.float64).eps)
     S = jax.ShapeDtypeStruct
-    shape = (int(mesh.size), n, n)
+    n_flat = int(n_batch) * (int(n_sub) if n_sub is not None else 1)
+    shape = (n_flat, n, n)
     batch_sh = NamedSharding(mesh, P(("x", "y"), None, None))
     rep_sh = NamedSharding(mesh, P())
     fn = _leading_subspace_batch_kernel(
@@ -596,44 +629,38 @@ def leading_response_directions(matrix, width, **kwargs):
         native_eigh = _native_eigh_for_batch(mesh, n, eigh_plan)
         kernel = _leading_dense_batch_kernel(
             mesh, n, native_eigh, str(np.dtype(matrix.dtype)))
-    if k == 1:
-        if use_subspace:
-            lam_dev, v_dev, ok_dev = kernel(matrix, device_index(mesh, flat_real), herm_dev)
-            lam_host, ok_host = jax.device_get((lam_dev, ok_dev))
-            lam_host = np.asarray(lam_host, dtype=np.float64)
-            ok_host = np.asarray(ok_host, dtype=bool)
-            if not np.all(ok_host) or not np.all(np.isfinite(lam_host)):
-                return fallback()
-        else:
-            lam_dev, v_dev = kernel(matrix, device_index(mesh, flat_real), herm_dev)
-            lam_host = np.asarray(jax.device_get(lam_dev), dtype=np.float64)
-            if not np.all(np.isfinite(lam_host)):
-                return fallback()
+    if use_subspace:
+        # Keep the full (n_flat, n, n) batch intact for subspace iteration so
+        # multi-sample stacks (e.g. 4 imaginary samples) saturate wide GPU CUs
+        # in one batched GEMM/eigh dispatch (M1 and imag already have distinct
+        # native (cert_w, ell), so slabbing saved 0 compiles while hurting ROCm).
+        mat_3d = _flatten_batch_leading(mesh)(matrix) if matrix.ndim == 4 else matrix
+        lam_dev, v_dev, ok_dev = kernel(mat_3d, device_index(mesh, flat_real), herm_dev)
+        lam_host, ok_host = jax.device_get((lam_dev, ok_dev))
+        lam_host = np.asarray(lam_host, dtype=np.float64)
+        ok_host = np.asarray(ok_host, dtype=bool)
+        if not np.all(ok_host) or not np.all(np.isfinite(lam_host)):
+            return fallback()
+        v_slabs = [v_dev]
+    elif k == 1:
+        lam_dev, v_dev = kernel(matrix, device_index(mesh, flat_real), herm_dev)
+        lam_host = np.asarray(jax.device_get(lam_dev), dtype=np.float64)
+        if not np.all(np.isfinite(lam_host)):
+            return fallback()
         v_slabs = [v_dev]
     else:
         slicer = _take_batch_slab(mesh, matrix.ndim)
-        lam_slabs, v_slabs, ok_slabs = [], [], []
+        lam_slabs, v_slabs = [], []
         for s in range(k):
             slab_real = 0 if flat_real <= s else min(ndev, (flat_real - 1 - s) // k + 1)
             a_s = slicer(matrix, device_index(mesh, s))
-            if use_subspace:
-                lam_s, v_s, ok_s = kernel(a_s, device_index(mesh, slab_real), herm_dev)
-                ok_slabs.append(ok_s)
-            else:
-                lam_s, v_s = kernel(a_s, device_index(mesh, slab_real), herm_dev)
+            lam_s, v_s = kernel(a_s, device_index(mesh, slab_real), herm_dev)
             lam_slabs.append(lam_s)
             v_slabs.append(v_s)
-        if use_subspace:
-            lam_hosts, ok_hosts = jax.device_get((tuple(lam_slabs), tuple(ok_slabs)))
-            ok_host = np.stack([np.asarray(x, dtype=bool) for x in ok_hosts], axis=1).reshape(-1)
-            lam_host = np.stack([np.asarray(x, dtype=np.float64) for x in lam_hosts], axis=1).reshape((n_flat, -1))
-            if not np.all(ok_host) or not np.all(np.isfinite(lam_host)):
-                return fallback()
-        else:
-            lam_hosts = jax.device_get(tuple(lam_slabs))
-            lam_host = np.stack([np.asarray(x, dtype=np.float64) for x in lam_hosts], axis=1).reshape((n_flat, -1))
-            if not np.all(np.isfinite(lam_host)):
-                return fallback()
+        lam_hosts = jax.device_get(tuple(lam_slabs))
+        lam_host = np.stack([np.asarray(x, dtype=np.float64) for x in lam_hosts], axis=1).reshape((n_flat, -1))
+        if not np.all(np.isfinite(lam_host)):
+            return fallback()
     counts = []
     for i in range(n_flat):
         if i >= flat_real or widths_flat[i] == 0:
@@ -655,9 +682,12 @@ def leading_response_directions(matrix, width, **kwargs):
         return fallback()
     from common.collectives import device_put_process_local
     selector = _rsvd_select_batch_columns(mesh, extent, 3)
-    if k == 1:
+    if use_subspace or k == 1:
         counts_dev = device_put_process_local(np.asarray(counts, dtype=np.int64), rep_sh)
         q_out = selector(v_slabs[0], counts_dev)
+        if matrix.ndim == 4:
+            leading_local = (leading[0] // ndev, *leading[1:])
+            q_out = _unflatten_batch_leading(mesh, leading_local)(q_out)
     else:
         sel_slabs = []
         for s in range(k):

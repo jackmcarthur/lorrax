@@ -404,8 +404,10 @@ def test_w18_tangential_directions_unified_dense_and_subspace(mesh2x2, monkeypat
         wf.put(s_8_np, mesh2x2, P(("x", "y"), None, None)), 64,
         eigh_plan=ep_sub, column_extent=ce, real_rows=5, herm_sign=0.0)
 
+    # Batched subspace keeps full (n_flat, n, n) dispatch (s_im_np & s_8_np both
+    # have n_flat=8 and share ONE compile despite different ndim & herm_sign!).
     heavy_sub = [c for c in compiles if c[1] > 20_000]
-    assert len(heavy_sub) == 1, f"expected 1 subspace compile across 3 calls, got {heavy_sub}"
+    assert len(heavy_sub) == 2, f"expected 2 subspace compiles (n_flat=4 and n_flat=8), got {heavy_sub}"
     assert td._subspace_bucket(1104, 137) == (137, 205)
     assert td._subspace_bucket(1104, 273) == (273, 409)
     for i in range(world):
@@ -546,8 +548,13 @@ def test_w18_pack_round_single_place_compile_and_parity(mesh2x2, monkeypatch):
             extent=int(tabs["extent"]), halves=2 if ordered else 1,
             blocks=int(tabs["blocks"]), real=real, mesh_xy=mesh2x2, column_extent=ce,
         )
+        # Native-width pack_round avoids 4x padding of narrow line panels;
+        # ordered=True repeats each distinct width twice (3 distinct widths -> 3 compiles).
         heavy_place = [c for c in compiles if c[1] > 10_000]
-        assert len(heavy_place) == 1, f"pack_round(ordered={ordered}) compiled _pack_round_place {len(heavy_place)}x"
+        assert len(heavy_place) == len(set(widths)), (
+            f"pack_round(ordered={ordered}) compiled _pack_round_place {len(heavy_place)}x, "
+            f"expected {len(set(widths))}"
+        )
 
         # Bit-for-bit parity against round_tables + pack_panels!
         ref_packed = tl.pack_panels(fields_d, tabs["order"], widths, mesh_xy=mesh2x2, layout="batch")

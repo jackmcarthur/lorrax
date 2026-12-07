@@ -709,7 +709,9 @@ class PrewarmPool {
         std::lock_guard<std::mutex> lk(mu_);
         if (stop_ || !seen_.insert(task.path).second) return;
         if (workers_.empty()) {
-            for (int i = 0; i < 2; ++i) workers_.emplace_back([this] { run(); });
+            const unsigned hw = std::thread::hardware_concurrency();
+            const int n_workers = static_cast<int>(std::clamp(hw / 4u, 2u, 4u));
+            for (int i = 0; i < n_workers; ++i) workers_.emplace_back([this] { run(); });
         }
         if (urgent) queue_.push_front(std::move(task));
         else queue_.push_back(std::move(task));

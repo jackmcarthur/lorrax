@@ -591,7 +591,7 @@ extern "C" void lrx_fourier_plan_prewarm_pair(int dev, int64_t n1, int64_t k1, i
         lorrax_ffi::rtc::prewarm_enqueue(
             lorrax_ffi::rtc::PrewarmTask{std::move(prep.prog), std::move(prep.dir),
                                          std::move(prep.path), std::move(prep.key_hex)},
-            /*urgent=*/false);
+            /*urgent=*/true);
 }
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
