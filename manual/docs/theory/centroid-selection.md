@@ -308,10 +308,8 @@ $F_v$ is not known to be attainable, and the selector does not compute it. §4.3
 ### <span class="n">6.5</span> Cost {: #cs-refine-cost }
 
 On four A100, NiO with 2112 points from the pool start is refined in 22 s, or 28 s without the compiled programs cached, against 128–209 s for the GW run. Every card holds the whole Gram stacks, which grow as $N_\mu^2 N_k$: 4224 points on the $2\times2\times2$ grid peak at 36.4 GB per card, so an 80 GB card tops out near 5080 points there.
-<!-- 36.4 GB and 5080 points: stage B landing note, item B1 (measured and estimated on the landed code). 128–209 s: the same note (data/cold_sel.txt, data/ref_main.json); 22 s and 28 s: leg Bst1 (21.9 s warm, 27.6 s cold). -->
 
 The probe projection holds one array per $\bq$, left band and FFT cell on every card, whatever $N_\mu$. A CrI₃ monolayer at 80 Ry on a $3\times3$ grid ($80\times80\times250$ box, 144 left bands) needs 119 GB per card and refuses. Measured with the refiner of a development branch, a refinement of that system took 395 to 572 s on four A100 (277 s of compilation, 85 s for 49 evaluations) at 53 GB per GPU.
-<!-- 395 to 572 s, 277 s, 84.7 s for 49 evaluations, 53.31 GB: CRI3_REFINED.md of 2026-12-04 (place_fast_cli.py of ag/kmeans-bfgs-opt-20261204 at 4381d1d51; sets of 1200 to 2100 points on 2 nodes x 2 A100). -->
 
 ### <span class="n">6.6</span> The refined file {: #cs-refine-file }
 

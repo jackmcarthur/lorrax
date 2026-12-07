@@ -28,6 +28,43 @@ Cleanup and consolidation pass with zero physics or numerical changes.
   communicator stack once and executes `kin_ion`, `dipole`, `gw`, `bse`, `htransform`, and/or
   `exciton_bands` in-process with `gc.collect()` between stages.
 
+## 2026-12-05 — `kmeans_cli`: the point count from the window densities; `--refine coulomb` starts from the occupied density
+
+Without `--refine` an explicit count writes the same centroid file as before, byte for byte, and no
+deck or file has to change. With `--refine coulomb` the refined table changes (see the last item).
+
+- **The count.** `kmeans.out` has a new block, POINT COUNT RULE, before RESULTS: the number of
+  points that a tolerance on the bare exchange needs for the run's windows, and this run's count
+  against it. The floor is the phase-space volume of the pair kernel, computed from the densities
+  of the two band windows on the FFT grid (`centroid.count_rule.phase_space_floor`): the overlap
+  of two local Fermi balls of radii `(3 pi^2 rho_X(r))^(1/3)`, Coulomb-weighted, above the level
+  the residual sets. Vacuum bands cost nothing and semicore shells need no term. Then
+  `N = 1.10 x 1.45 x N_floor(J_v)` for refined points and 1.65 times more unrefined, with
+  `J_v = J_0 (B/N_occ)^p` fitted per tolerance. The block also prints the share of the cell the
+  left window fills, the right-window bands inside it, and a band-count form to check by hand.
+- **New arguments.** `n_centroids` may be `auto` (the block's number: refined with
+  `--refine coulomb`, unrefined otherwise; the charge channel only). `--tolerance {1,5,10}` (meV
+  RMS on Sigma_x, default 5) picks the tolerance of the block and of `auto`.
+  `--semicore-bands N` sets the semicore count of the by-hand line (default: the file's electrons
+  minus the atoms' outer-shell electrons). `--start {auto,density,pool}` and `--starts K`: next
+  item.
+- **The start under `--refine coulomb`.** The default start is now `--start density`: weighted
+  k-means on the occupied bands at `n_centroids`, with no pool and no prune; the refinement then
+  moves the points with the full windows. A set of fewer than 12 orbits is placed from three
+  k-means seeds (`seed`, `seed + 1`, `seed + 2`), each is refined, and the lowest J is written
+  (`--starts K` sets the number). `--start pool` is the selection as before (k-means on a 3N
+  pool, sketched QRCP) and stays the default without refinement and for
+  `--density-mode current`. After the refinement the two starts give the same J and the same
+  exchange error in NiO, hBN, an 8-atom cell without symmetry and a CrI3 monolayer; in Si at
+  about 270 points the seeds differ and the lowest-J start is the better one.
+- **Other changes to `kmeans.out`.** SETTINGS has rows `start` and `tolerance`. The RESULTS row
+  `count budget` (4 S) is the last row of the new block. The pair-space-rank message quotes the
+  count rule beside 4 S and is a WARNING only when the written count is below the rule; otherwise
+  a NOTE. The centroid file header is unchanged.
+- **Results that move.** A table made with `--refine coulomb` and no `--start` is a different
+  point set than before this change (same J within the scatter of seeds); `--start pool`
+  reproduces the earlier table byte for byte. Nothing else moves.
+
 ## 2026-12-03 — `kmeans_cli --refine coulomb`: Coulomb-weighted refinement of the ISDF points
 
 New, off by default. With `--refine none` (the default) the selector writes the same centroid file
