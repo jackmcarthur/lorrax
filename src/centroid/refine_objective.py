@@ -102,12 +102,14 @@ class RefineValue(NamedTuple):
     """``value`` J (Eq. 5), ``j_v`` (Eq. 3), ``j_x`` (Eq. 4): floats, dimensionless; ``grad (N, 3) float64`` dJ/du
     (crystal), the same on every rank.
 
-    ``band_caps (L, 3) float64``: per left band ``m``, summed over q (weights ``q_weight``), k, the occupied right
-    bands ``n`` and the probes, ``[sum |c|^2, sum |c^|^2, Re sum conj(c) c^]`` with ``c^ = C^dag a`` the fitted
-    couplings (:func:`_band_caps`).  With ``Sigma_x`` of band ``m`` proportional to ``-sum |c|^2``, column 1 minus
-    column 0 estimates the signed error of the fitted exchange of the band (summed over k), and
-    ``col0 - 2 col2 + col1`` is the band's share of the numerator of ``J_x``.  Bands of one degenerate multiplet
-    are resolved only as their sum (the IBZ route rotates the couplings inside multiplets)."""
+    ``band_caps (n_k, L, 3) float64``: per k and left band ``m``, summed over q (weights ``q_weight``), the
+    occupied right bands ``n`` and the probes, ``[sum |c|^2, sum |c^|^2, Re sum conj(c) c^]`` with
+    ``c^ = C^dag a`` the fitted couplings (:func:`_band_caps`).  With ``Sigma_x`` of ``(m, k)`` proportional to
+    ``-sum |c|^2``, column 1 minus column 0 estimates the signed error of its fitted exchange, and
+    ``col0 - 2 col2 + col1`` summed over k and m is the numerator of ``J_x``.  With one q per star the rows are
+    the exchange sums of ``(m, k)`` only after their mean over the k of each orbit (the sum over a star of q at k
+    is the sum over the orbit of k at the representative q).  Bands of one degenerate multiplet are resolved only
+    as their sum (the IBZ route rotates the couplings inside multiplets)."""
     value: float
     j_v: float
     j_x: float
@@ -1358,27 +1360,26 @@ def _solve_adjoint(g, gd, bm, bdm, wv, wx, ridge_rel, m_logical=None, return_a: 
 
 
 def _band_caps(x_src, kq_row, c_q, a, plan: _WindowPlan, ibz_x=None, budget: int = 1 << 34):
-    """Per-left-band exchange sums of one q -> ``(L, 3) float64`` (forward only, no adjoint).
+    """Exchange sums of one q per k and left band -> ``(n_k, L, 3) float64`` (forward only, no adjoint).
 
     ``c_q (n_k, B, L, P)`` the couplings of the q, ``a (M, P)`` the fit coefficients of :func:`_solve_adjoint`.
     With ``C[mu; k, m, n] = sum_s conj(x_m,k(s, mu)) x_n,k+q(s, mu)`` (so ``b = C c``) the fitted couplings are
-    ``c^[k, m, n, p] = sum_mu conj(C[mu; k, m, n]) a[mu, p]``; the columns are, summed over k, the occupied right
-    bands ``n`` and the probes ``p``: ``sum |c|^2``, ``sum |c^|^2``, ``Re sum conj(c) c^``.  Summed over the left
-    bands, ``col0 - 2 col2 + col1`` is ``norm_x - cap_x`` of the q.  Cost ``n_k P L n_occ n_s M``.
+    ``c^[k, m, n, p] = sum_mu conj(C[mu; k, m, n]) a[mu, p]``; the columns are, summed over the occupied right
+    bands ``n`` and the probes ``p``: ``sum |c|^2``, ``sum |c^|^2``, ``Re sum conj(c) c^``.  Summed over k and the
+    left bands, ``col0 - 2 col2 + col1`` is ``norm_x - cap_x`` of the q.  Cost ``n_k P L n_occ n_s M``.
     """
     nk = kq_row.shape[0]
     ns, m = x_src.shape[2], x_src.shape[3]
     (l0, l1), (r0, _) = plan.left, plan.right
     nl, no = l1 - l0, plan.no
     npr = c_q.shape[3]
-    zero = jnp.zeros((nl, 3), jnp.float64)
     if no == 0:
-        return zero
+        return jnp.zeros((nk, nl, 3), jnp.float64)
     per_k = max(1, (nl * npr + nl + no) * ns * m * 16 + 2 * no * nl * npr * 16)
     k_blk = max(1, min(nk, int(0.10 * int(budget)) // per_k))
     a_t = a.T                                                                     # (P, M)
 
-    def tile(acc, ch):
+    def tile(ch):
         ik_blk, kp_blk, c_blk = ch
         b_k = ik_blk.shape[0]
         x_l = _get_x_slice_blk(x_src, ik_blk, l0, l1, ibz_x)                     # (b_k, L, ns, M)
@@ -1387,13 +1388,13 @@ def _band_caps(x_src, kq_row, c_q, a, plan: _WindowPlan, ibz_x=None, budget: int
         c_hat = lax.dot_general(jnp.conj(x_o).reshape(b_k, no, ns * m), y,
                                 (((2,), (2,)), ((0,), (0,)))).reshape(b_k, no, nl, npr)
         c_o = c_blk[:, :no]                                                       # (b_k, no, L, P)
-        t0 = jnp.sum(jnp.abs(c_o) ** 2, axis=(0, 1, 3))
-        t1 = jnp.sum(jnp.abs(c_hat) ** 2, axis=(0, 1, 3))
-        t2 = jnp.sum(jnp.real(jnp.conj(c_o) * c_hat), axis=(0, 1, 3))
-        return acc + jnp.stack([t0, t1, t2], axis=1)
+        t0 = jnp.sum(jnp.abs(c_o) ** 2, axis=(1, 3))
+        t1 = jnp.sum(jnp.abs(c_hat) ** 2, axis=(1, 3))
+        t2 = jnp.sum(jnp.real(jnp.conj(c_o) * c_hat), axis=(1, 3))
+        return jnp.stack([t0, t1, t2], axis=2)                                   # (b_k, L, 3)
 
     arrays = (jnp.arange(nk, dtype=jnp.int32), kq_row, c_q)
-    return _scan_tiles_reduce(tile, zero, arrays, nk, k_blk)
+    return _map_chunks(tile, arrays, nk, k_blk)
 
 
 def _b_adjoint(xb_l, xb_r, x_src, kq_row, kinv_row, c_q, bb, bdb, plan: _WindowPlan,
@@ -1742,8 +1743,8 @@ def _fast_q_loop(x_src, g_src, kq, c, w, wv, wx, plan: _WindowPlan, ridge_rel: f
                  stream_k: bool = False, ibz_x=None, ibz_g=None, m_logical=None, budget: int = 1 << 34):
     """Fused per-q pipeline: tiled forward Gram/b -> Cholesky solve -> zero-scatter b-adjoint (1 q live at a time).
 
-    Returns ``xb`` and ``(cv, cx, qqd, caps)`` per local q, each already weighted by ``w_q``; ``caps (n_q, L, 3)``
-    are the per-left-band exchange sums of :func:`_band_caps`."""
+    Returns ``xb`` and ``(cv, cx, qqd, caps)`` per local q, each already weighted by ``w_q``;
+    ``caps (n_q, n_k, L, 3)`` are the exchange sums of :func:`_band_caps`."""
     nq_loc, nk = kq.shape
     nb, ns, m = x_src.shape[1], x_src.shape[2], x_src.shape[3]
     (l0, l1), (r0, r1) = plan.left, plan.right

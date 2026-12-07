@@ -45,7 +45,7 @@ def validate_mode_policy(args) -> None:
         raise ValueError("--starts must be >= 0")
     if starts > 1 and not (refined and start != "pool"):
         raise ValueError(
-            "--starts compares starts by the J of their refinement; it needs "
+            "--starts compares starts by their refinement's estimate of the exchange error; it needs "
             "--refine coulomb or auto with the density start")
     if args.n_centroids == AUTO_COUNT:
         if args.density_mode == "current":
@@ -456,7 +456,7 @@ def kmeans_settings_rows(args, *, source) -> list:
                         "k-means on a pool, pruned by sketched QRCP"))
     if int(getattr(args, "starts", 0)):
         rows.append(Setting("starts", str(int(args.starts)), "cli",
-                            "k-means seeds refined; the lowest J is kept"))
+                            "k-means seeds refined; the lowest estimated exchange error is kept"))
     if not current:
         rows.append(Setting("tolerance", f"{tolerance:g} meV", source("--tolerance"),
                             "count rule: RMS Sigma_x error of the predicted N"))

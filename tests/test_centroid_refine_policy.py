@@ -112,8 +112,8 @@ def test_a_step_that_merges_points_is_refused_not_fatal():
 
 
 def test_exchange_score_and_near_gap_bands():
-    """The probe estimate of a set's exchange error: which bands count, the unit, the two parts."""
-    from centroid.refine_stage import RY_EV, exchange_score, near_gap_bands
+    """The probe estimate of a set's exchange error: which bands count, the unit, the orbit mean."""
+    from centroid.refine_stage import RY_EV, exchange_score, near_gap_bands, orbit_mean
 
     ev = np.array([-40.0, -40.0, -12.0, -6.0, -3.0, 0.0, 2.0, 5.0]) / RY_EV
     e = np.tile(ev, (4, 1))
@@ -121,12 +121,41 @@ def test_exchange_score_and_near_gap_bands():
     assert near_gap_bands(e, (1, 8), 6).tolist() == [False, False, True, True, True, True, True]
     assert near_gap_bands(None, (1, 8), 6) is None and near_gap_bands(e, (1, 8), 0) is None
 
-    # 4 k, q weights summing to 4: one unit of a band's sums is RY_EV / 16 eV of its k-mean |Sigma_x|
-    caps = np.array([[16.0, 16.016, 16.0], [16.0, 15.984, 15.99], [32.0, 32.0, 31.9]])
-    got = exchange_score(caps, np.array([True, True, False]), n_k=4, q_weight_sum=4.0)
-    np.testing.assert_allclose(got["signed"], [RY_EV, -RY_EV, 0.0], atol=1e-9)             # meV
-    np.testing.assert_allclose(got["resid"], np.array([0.016, 0.004, 0.2]) * 1e3 * RY_EV / 16, rtol=1e-9)
-    np.testing.assert_allclose([got["near_rms"], got["near_max"], got["near_sx"]], [RY_EV, RY_EV, RY_EV], rtol=1e-9)
-    np.testing.assert_allclose(got["all_rms"], RY_EV * np.sqrt(2.0 / 3.0), rtol=1e-9)
+    # q weights summing to 4: one unit of the sums of (m, k) is RY_EV / 4 eV of |Sigma_x|.  Two k, three bands.
+    u = 4.0 / 1e3                                             # the sums that make 1 meV * RY_EV
+    caps = np.zeros((2, 3, 3))
+    caps[..., 0] = 16.0
+    caps[0, :, 1] = 16.0 + np.array([3.0, -1.0, 0.0]) * u     # signed (meV / RY_EV): k0 = [3, -1, 0]
+    caps[1, :, 1] = 16.0 + np.array([-1.0, -1.0, 8.0]) * u    #                       k1 = [-1, -1, 8]
+    caps[..., 2] = 16.0
+    near = np.array([True, True, False])
+    got = exchange_score(caps, near, q_weight_sum=4.0)
+    np.testing.assert_allclose(got["signed"], RY_EV * np.array([[3.0, -1.0, 0.0], [-1.0, -1.0, 8.0]]), rtol=1e-9)
+    np.testing.assert_allclose(got["near_rms"], RY_EV * np.sqrt((9 + 1 + 1 + 1) / 4.0), rtol=1e-9)
+    np.testing.assert_allclose(got["near_max"], 3.0 * RY_EV, rtol=1e-9)
+    np.testing.assert_allclose(got["near_kmean"], RY_EV * np.sqrt((1.0 + 1.0) / 2.0), rtol=1e-9)   # k-means 1, -1
+    np.testing.assert_allclose(got["all_rms"], RY_EV * np.sqrt((9 + 1 + 0 + 1 + 1 + 64) / 6.0), rtol=1e-9)
+    np.testing.assert_allclose(got["near_sx"], RY_EV * 16.0 / 4.0, rtol=1e-9)
     assert got["near_bands"] == 2
-    assert exchange_score(caps, None, n_k=4, q_weight_sum=4.0)["near_bands"] == 3      # no energies: every band
+    assert exchange_score(caps, None, q_weight_sum=4.0)["near_bands"] == 3              # no energies: every band
+
+    # one q per star: both k in one orbit, the sums are averaged over it before anything is read
+    np.testing.assert_allclose(orbit_mean(caps, np.array([7, 7]))[0], caps.mean(axis=0))
+    star = exchange_score(caps, near, q_weight_sum=4.0, k_class=np.array([7, 7]))
+    np.testing.assert_allclose(star["near_rms"], RY_EV * 1.0, rtol=1e-9)                # [1, -1] at both k
+    np.testing.assert_allclose(star["near_kmean"], star["near_rms"], rtol=1e-12)
+    two = exchange_score(caps, near, q_weight_sum=4.0, k_class=np.array([0, 1]))        # orbits of one k: no change
+    np.testing.assert_allclose(two["signed"], got["signed"], rtol=1e-12)
+
+
+def test_exchange_row_says_how_the_start_was_chosen():
+    """The stage's exchange error row: met at the first start, met later, not met, or --starts K."""
+    from centroid import kmeans_cli
+    r = dict(x_near=3.21, x_near_max=9.5, x_near_bands=36)
+    head = "3.21 meV rms (max 9.50) over k and the 36 bands within 10 eV of the gap, estimated from the probes; 5 meV asked"
+    assert kmeans_cli._exchange_text(r, 5.0, 1, 3, True, False) == head
+    assert kmeans_cli._exchange_text(r, 5.0, 2, 3, True, False) == head + "; start 2 is the first to meet it"
+    assert kmeans_cli._exchange_text(r, 5.0, 6, 6, False, True) == head + "; the lowest of 6 starts"
+    late = kmeans_cli._exchange_text(dict(r, x_near=6.1), 5.0, 3, 3, False, False)
+    assert "the lowest of 3 starts, none meets it" in late and "a larger count lowers it" in late
+    assert kmeans_cli.FEW_ORBITS == 12 and kmeans_cli.FEW_ORBIT_STARTS == 10 and kmeans_cli.MORE_STARTS == 3

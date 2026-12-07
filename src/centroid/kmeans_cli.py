@@ -137,9 +137,13 @@ def build_parser() -> argparse.ArgumentParser:
                         "the charge channel, pool otherwise.")
     p.add_argument("--starts", type=int, default=0, metavar="K",
                    help="Density start with --refine coulomb: k-means seeds "
-                        "tried (seed, seed + 1, ...); each is refined and the "
-                        "lowest J is kept. 0 (default): 10 when the set has "
-                        "fewer than 12 orbits, 3 below 48 orbits, else 1.")
+                        "(seed, seed + 1, ...). Each is refined and scored by "
+                        "the refinement's estimate of the exchange error of "
+                        "the bands within 10 eV of the gap. K: all K are "
+                        "tried and the lowest estimate is written. 0 "
+                        "(default): seeds are tried until the estimate meets "
+                        "--tolerance, at most 10 when the set has fewer than "
+                        "12 orbits, else at most 3.")
     p.add_argument("--semicore-bands", type=int, default=None, metavar="N",
                    help="Semicore count N_sc (spinor bands of shells below "
                         "the atoms' outermost s shells) of the by-hand row of "
@@ -613,22 +617,24 @@ def _prune(args, wfn, sym, mesh, cand_idx, orbit_id, n_unique, N_c):
 # Main
 # ─────────────────────────────────────────────────────────────────────────
 
-#: Under the density start the set is placed and refined from several
-#: k-means seeds and the lowest J is written (``--starts`` overrides):
-#: ``FEW_ORBIT_STARTS`` below ``FEW_ORBITS`` orbits, ``SOME_ORBIT_STARTS``
-#: below ``SOME_ORBITS``, else one.  The descent never creates or merges
-#: orbits, so a set of few orbits keeps its draw, and the draw decides more
-#: than the count does.  Bands within 10 eV of the gap, 5 meV asked, at the
-#: predicted count: NaH (5 orbits of 48) ends 38 times apart in J over ten
-#: seeds, 2.0 meV from the best of ten against 12.9 from the best of three;
-#: NaBr (11 orbits) 0.7 against 8.5; CsAu, LaAlO3, HfO2 (18 to 21 orbits)
-#: and a MoS2 monolayer (40) 1.4 to 22.6 meV from one seed and 3.2 to 5.1
-#: from the best of three.  CrI3 (182 orbits) gave J of 4.6, 5.3 and 4.8e-6
-#: over three seeds at 2.6 times the cost, so large sets keep one start.  A
-#: start costs one descent, and the sets that get several are small (at
-#: most 576 and 2304 points with 48 operations).
+#: Under the density start the set is placed and refined from one k-means
+#: seed after another until the refinement's estimate of the exchange error
+#: of the bands within 10 eV of the gap (``refine_stage.exchange_score``)
+#: meets ``--tolerance``: at most ``FEW_ORBIT_STARTS`` seeds below
+#: ``FEW_ORBITS`` orbits, else at most ``MORE_STARTS``; the lowest estimate
+#: is written.  ``--starts K`` tries exactly K.  The descent never creates
+#: or merges orbits, so a set keeps its draw, and at the predicted count the
+#: draw decides more than the count: two draws of one cell differ by 1.1 to
+#: 13 times in the near-gap error (NaBr 0.66 and 8.54 meV), 15 % more
+#: points by 2.  J does not rank the draws (rank correlation with the exact
+#: error over 6 to 10 seeds of eleven cells: -0.54 to +0.89): it holds the
+#: size of the fit residual, and a band's exchange error is led by a cross
+#: term between the fit and its residual that the sum over all pairs
+#: cancels.  The estimate holds that term (+0.77 to +1.00 on the same
+#: seeds).  A start costs one descent; the estimate costs about 1 % of one
+#: evaluation.
 FEW_ORBITS, FEW_ORBIT_STARTS = 12, 10
-SOME_ORBITS, SOME_ORBIT_STARTS = 48, 3
+MORE_STARTS = 3
 
 
 class _NoStages:
@@ -654,8 +660,9 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
     pair-density windows, weighted k-means in orbits on an oversampled pool,
     snap and unfold, then the sketched QRCP prune.  ``density`` (the default
     with ``--refine coulomb``): weight on the occupied bands alone, weighted
-    k-means at ``n_centroids``, no pool and no prune; in a set of few orbits
-    several seeds are placed and refined and the lowest J is kept.  With
+    k-means at ``n_centroids``, no pool and no prune; seeds are placed and
+    refined until the estimated exchange error of the bands near the gap
+    meets the tolerance (``FEW_ORBITS``), the lowest estimate is kept.  With
     ``--refine coulomb`` the set is then moved downhill in J with the full
     windows (:mod:`centroid.refine_stage`).
 
@@ -803,14 +810,14 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
             f"{n_rtot} logical FFT-grid points")
         kmeans_target = n_rtot
 
-    # A set of few orbits keeps a memory of its k-means seed through the
-    # refinement (orbits are never created or merged); the refiner's own J
-    # ranks the seeds, so place a few and keep the lowest.
-    n_starts = 1
+    # A set keeps a memory of its k-means seed through the refinement
+    # (orbits are never created or merged).  Place a few seeds; the refiner
+    # scores each and stops at the first that meets the tolerance.
+    n_starts, starts_fixed = 1, False
     if density_start and refine:
+        starts_fixed = int(getattr(args, "starts", 0)) > 0
         n_starts = int(getattr(args, "starts", 0)) or (
-            FEW_ORBIT_STARTS if kmeans_target < FEW_ORBITS
-            else SOME_ORBIT_STARTS if kmeans_target < SOME_ORBITS else 1)
+            FEW_ORBIT_STARTS if kmeans_target < FEW_ORBITS else MORE_STARTS)
 
     stages.begin(2, "Weighted k-means", name="centroid.kmeans")
     row("target", f"{M_cand} candidates = {kmeans_target} orbit representatives "
@@ -907,7 +914,8 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
                     args, wfn, sym, fft_grid, group=(Rinv, tau),
                     windows=(left, right), deck=getattr(args, "sigma_deck", None),
                     mesh=mesh, log=log)
-            best = None
+            best, met = None, False
+            asked = float(getattr(args, "tolerance", 5.0))
             for i in range(len(candidates)):
                 rows_in = centroid_indices if i == 0 else candidates[i][0]
                 with timing.section("refine"):
@@ -927,17 +935,22 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
                                           f"near the gap {tried[-1][4]:.2f} meV "
                                           f"(probe estimate)")
                 _dump_start(args, i, refined, fft_grid)
-                if best is None or (float(refined.receipt["j_end"])
-                                    < float(best.receipt["j_end"])):
+                if best is None or (float(refined.receipt["x_near"])
+                                    < float(best.receipt["x_near"])):
                     best = refined
+                # the first start whose estimate meets the tolerance is
+                # written; --starts K tries all K
+                if not starts_fixed and tried[-1][4] <= asked:
+                    met = True
+                    break
             centroid_indices, lattice, receipt = (
                 best.rows, best.lattice, best.receipt)
             n_unique = int(np.asarray(centroid_indices).shape[0])
             centroids_snapped = centroid_indices / np.asarray(lattice, dtype=float)
             row("J", f"{receipt['j_start']:.4e} -> {receipt['j_end']:.4e} in "
-                     f"{receipt['evals']} evaluations, lattice {lattice}"
-                     + (f"; the lowest J of {len(candidates)} starts"
-                        if len(candidates) > 1 else ""))
+                     f"{receipt['evals']} evaluations, lattice {lattice}")
+            row("exchange error", _exchange_text(
+                receipt, asked, len(tried), len(candidates), met, starts_fixed))
     finally:
         if refine_ctx is not None:
             refine_ctx.release()
@@ -985,11 +998,26 @@ def _dump_start(args, i, refined, fft_grid) -> None:
     write_centroid_file(f"{stem}.txt", refined.rows, refined.lattice, fft_grid,
                         header=f"diagnostic dump of start {i + 1}: J {r['j_end']:.6e}, J_v {r['j_v_end']:.6e}, "
                                f"J_x {r['j_x_end']:.6e}, probe exchange error near the gap {r['x_near']:.4f} meV")
-    np.savetxt(f"{stem}_bands.txt", np.column_stack([r["x_signed"], r["x_resid"]]),
-               header=f"left band: signed probe estimate, residual norm (meV, k-mean); J {r['j_end']:.6e} "
+    np.savetxt(f"{stem}_bands.txt", np.asarray(r["x_signed"]).T,
+               header=f"rows: left bands, columns: k; signed probe estimate (meV); J {r['j_end']:.6e} "
                       f"J_v {r['j_v_end']:.6e} J_x {r['j_x_end']:.6e} near_rms {r['x_near']:.4f} "
-                      f"near_max {r['x_near_max']:.4f} all_rms {r['x_all']:.4f} near_resid {r['x_near_resid']:.4f} "
-                      f"near_sx_eV {r['x_near_sx']:.4f} near_bands {r['x_near_bands']}")
+                      f"near_max {r['x_near_max']:.4f} near_kmean {r['x_near_kmean']:.4f} all_rms {r['x_all']:.4f} "
+                      f"near_resid {r['x_near_resid']:.4f} near_sx_eV {r['x_near_sx']:.4f} "
+                      f"near_bands {r['x_near_bands']}")
+
+
+def _exchange_text(receipt, asked, n_tried, n_max, met, fixed) -> str:
+    """The ``exchange error`` row of the refinement stage: the estimate of the set written, against the
+    tolerance, and how many starts it took."""
+    text = (f"{receipt['x_near']:.2f} meV rms (max {receipt['x_near_max']:.2f}) over k and the "
+            f"{receipt['x_near_bands']} bands within 10 eV of the gap, estimated from the probes; "
+            f"{asked:g} meV asked")
+    if fixed:
+        return text + (f"; the lowest of {n_tried} starts" if n_tried > 1 else "")
+    if met:
+        return text + (f"; start {n_tried} is the first to meet it" if n_tried > 1 else "")
+    return text + (f"; the lowest of {n_tried} starts, none meets it" if n_tried > 1 else
+                   "; not met") + ": a larger count lowers it (1.15 times the points about halve the error)"
 
 
 def _refinement_text(args, receipt) -> str:
@@ -997,7 +1025,8 @@ def _refinement_text(args, receipt) -> str:
     how = "auto" if getattr(args, "refine_mode", "none") == "auto" else "--refine coulomb"
     if receipt is not None:
         return (f"coulomb ({how}): J {receipt['j_start']:.3e} -> {receipt['j_end']:.3e}, "
-                f"J_v {receipt.get('j_v_end', float('nan')):.3e}, stopped by: {receipt['stop']}")
+                f"J_v {receipt.get('j_v_end', float('nan')):.3e}, estimated exchange error near the gap "
+                f"{receipt.get('x_near', float('nan')):.2f} meV, stopped by: {receipt['stop']}")
     if getattr(args, "refine_mode", "none") == "auto":
         return f"none (auto): {getattr(args, 'refine_reason', None) or 'not run'}"
     return "none (--refine none)"
